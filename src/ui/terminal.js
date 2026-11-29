@@ -20,6 +20,7 @@ import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
 import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
+import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
 import { rdmaNics } from '../engine/roce.js';
 import { dockerDeliver } from '../engine/docker.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
@@ -257,6 +258,7 @@ export function buildTerminal(ctx, body) {
     if (c === 'help' || c === '?') {
       HELP.forEach((x) => print(x, 'dim'));
       if (rdmaNics(dev).length) RDMA_HELP.forEach((x) => print(x, 'dim'));
+      if ((dev.mounts || []).length) NFS_HELP.forEach((x) => print(x, 'dim'));
       if (dev.web && dev.web.acme) print('  sudo certbot certificates / sudo certbot renew [--dry-run]   Let\'s Encrypt 的憑證與續約（HTTP-01 要從網際網路連得到 TCP 80）', 'dim');
       if ((dev.apps || []).includes('api')) print('  curl -k -u 帳號:密碼 -H "Accept: application/yang-data+json" https://<IP>/restconf/data/…   呼叫 REST API（-X 方法、-d 內容、-i 顯示標頭）', 'dim');
       if ((dev.apps || []).includes('api')) print('  netconf-console2 --host=<IP> --port=830 -u 帳號 -p 密碼 --hello | --get-config   NETCONF（SSH 的 830 埠；edit-config 用 API 分頁）', 'dim');
@@ -309,6 +311,8 @@ export function buildTerminal(ctx, body) {
     else if (isEnvLine(dev, c, line)) envCmd(app, dev, c, args, line, print, () => ctx.commit(false));
     // BMC：這台用多少電、每個電源供應器的狀態
     else if (c === 'ipmitool') ipmiCmd(app, dev, args, sudo, print, linuxDate(plainStamp(st(), dev)));
+    // NFS：mount、umount、df、showmount、nfsstat、cat /etc/fstab、dd（寫入測試）
+    else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (c === 'ethtool') ethtool(args, sudo);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
     else if (c === 'dhclient') dhclient(args, sudo, line);

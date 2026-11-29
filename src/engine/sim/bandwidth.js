@@ -10,6 +10,7 @@ import { linkInfo } from '../model.js';
 import { parseIp } from '../ip.js';
 import { transact } from './transact.js';
 import { hash } from './core.js';
+import { ckptFlows, ckptResult } from '../ckpt.js';
 
 /** 一條背景流量的來源埠：整條連線從頭到尾是同一個（不然照埠雜湊的 ECMP 每次重算都會換一條路） */
 export const flowSport = (f) => +f.sport || 49152 + (hash('flow/' + f.id) % 16384);
@@ -104,14 +105,16 @@ export function flowsTick(state) {
   const camFlows = Object.values(state.devices).filter((d) => d.cam && d.cam.nvr && +d.cam.mbps > 0 && !(state.down || {})[d.id] && !(state.rt.off || {})[d.id])
     .map((d) => ({ id: 'cam:' + d.id, from: d.id, ip: d.cam.nvr, port: 554, mbps: +d.cam.mbps, label: `${d.name} 的影像`, cam: true }));
   state.rt.cams = Object.fromEntries(camFlows.map((f) => [f.from, f]));
-  const flows = [...(state.flows || []).filter((f) => f.on !== false && state.devices[f.from]), ...camFlows];
+  // 訓練工作寫 checkpoint：每台節點一條往 NFS 掛載來源的流量（能跑多快就跑多快），結果整理在 state.rt.ckpt
+  const ck = ckptFlows(state);
+  const flows = [...(state.flows || []).filter((f) => f.on !== false && state.devices[f.from]), ...camFlows, ...ck.flows];
   // 已經停掉（或刪掉）的流量：不再記它走哪條路，之後重新開始不算「被切斷」
   if (dyn.fpath) { const act = new Set(flows.map((f) => f.id)); for (const k of Object.keys(dyn.fpath)) if (!act.has(k)) delete dyn.fpath[k]; }
   // 1. 每條流量走哪一條路
   const items = [];
   for (const f of flows) {
     const ip = typeof f.ip === 'number' ? f.ip : parseIp(f.ip || '');
-    const res = ip == null ? null : transact(state, f.from, { proto: 'tcp', dst: ip, dport: +f.port || 5201, sport: flowSport(f), quiet: true });
+    const res = ip == null ? null : transact(state, f.from, { proto: 'tcp', dst: ip, dport: +f.port || 5201, sport: flowSport(f), quiet: true, ...(f.bulk ? { bulk: f.bulk } : {}) }); // f.bulk = 'up'：資料是從這一端送出去的（寫入），MTU 的問題出在去程
     if (!res || !res.ok) { f.rt = { mbps: 0, why: res ? res.reason : '目的位址不正確' }; noteCut(state, f, null, 0, f.rt.why); continue; }
     // TCP 的 SYN 與 ACK 走同一條路：每一段只算一次
     const once = new Set();
@@ -176,6 +179,7 @@ export function flowsTick(state) {
     noteCut(state, f, path.segs, x.rate, '');
     if (dt > 0) for (const h of hops) countBytes(state, h, (x.rate * 1e6 * dt) / 8);
   }
+  ckptResult(state, ck.flows, ck.bad);
   // 沿路塞滿的出口（送出端是交換器或路由器、而且不只這一條流在用）：挑最擠的那一個。要等每一段有幾條流都數完才知道
   for (const x of items) {
     let sat = null;

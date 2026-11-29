@@ -10,6 +10,7 @@ import { consoleTab, remoteOnlyInfo, needsConsole } from './panel-console.js';
 import { hasPsuSlots } from '../engine/power.js';
 import { breakoutCard } from './panel-breakout.js';
 import { nxQosTab, hostRoceField } from './panel-roce.js';
+import { nfsTab, hasNfsTab } from './panel-nfs.js';
 import { openAnnot } from './annot.js';
 import { eigrpCard } from './panel-eigrp.js';
 import * as CAM from './panel-cam.js';
@@ -738,7 +739,7 @@ function baseTabs(dev) {
       return [T.net, dev.vpnClient && ['vpn', 'VPN', X.vpnClientTab], dev.dhcpScopes && ['dhcp', 'DHCP 服務', X.dhcpScopesTab],
       dev.radiusServer && ['radius', 'RADIUS', M.radiusServerTab], dev.ad && ['ad', 'Active Directory', M.adTab], dev.mail && ['mail', '郵件伺服器', M.mailServerTab], dev.mailClient && ['mailc', '郵件', M.mailClientTab], dev.tacacsServer && ['tacacs', 'TACACS+', M.tacacsServerTab], isDnsServer(dev) && ['dns', 'DNS', dnsTab],
       dev.ups && ['ups', 'UPS', upsTab],
-      dev.web && ['web', '網站', webTab], dev.docker && ['docker', 'Docker', dockerTab],
+      dev.web && ['web', '網站', webTab], dev.docker && ['docker', 'Docker', dockerTab], hasNfsTab(dev) && ['nfs', '儲存', nfsTab],
       (dev.services || []).some((s) => s.proto === 'udp' && s.port === 514) && ['syslog', 'Syslog', M.syslogTab],
       (isTftp(dev) || isFtp(dev) || isScp(dev)) && ['files', '檔案', OPS.filesTab], dev.nms && ['nms', '網管', OPS.nmsTab], dev.cucm && ['cucm', 'CUCM', V.cucmTab],
       (dev.apps || []).includes('api') && ['api', 'API', AUTO.apiTab], dev.dnac && ['dnac', 'Catalyst Center', AUTO.dnacTab], ((dev.apps || []).includes('ansible') || dev.ansible) && ['ansible', 'Ansible', AUTO.ansibleTab], dev.tf && ['tf', 'Terraform', AUTO.terraformTab],

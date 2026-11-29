@@ -9,9 +9,9 @@ import { editorSection } from './editor.js';
 import { SAVE_VER, migrateState } from '../engine/migrate.js';
 
 const VENDOR = /^(Cisco|TP-Link|Ubiquiti|Fortinet|NETGEAR|ASUS|Dell|Lenovo|Apple|HP|Synology|VMware|Hikvision|F5|ZTE|APC|Juniper|MikroTik|Aruba) /;
-const HOST_NAME = { ups: 'UPS', pc: 'PC', laptop: '筆電', phone: '手機', printer: '印表機', wprinter: '無線印表機', nas: 'NAS', tower: '伺服器', rack1u: '機架伺服器', gpusrv: 'GPU 伺服器', vm: 'VM', ipcam: '攝影機', nvr: 'NVR' };
+const HOST_NAME = { ups: 'UPS', pc: 'PC', laptop: '筆電', phone: '手機', printer: '印表機', wprinter: '無線印表機', nas: 'NAS', tower: '伺服器', rack1u: '機架伺服器', gpusrv: 'GPU 伺服器', stornode: '儲存節點', vm: 'VM', ipcam: '攝影機', nvr: 'NVR' };
 const GROUPS = [
-  ['終端設備', ['pc', 'laptop', 'phone', 'printer', 'nas', 'tower', 'rack1u', 'gpusrv']],
+  ['終端設備', ['pc', 'laptop', 'phone', 'printer', 'nas', 'tower', 'rack1u', 'gpusrv', 'stornode']],
   ['監控', ['ipcam', 'nvr']],
   ['交換器', ['hub4', 'sw5', 'sw8', 'c2960', 'c2960p', 'c9300', 'ex2300', 'cx6100', 'n93180', 'n9332', 'n9364', 'n9332d']],
   ['路由器與防火牆', ['ont', 'homerouter', 'hex', 'erx', 'isr4321', 'isr4331', 'fg60f', 'fg100f']],
@@ -185,6 +185,7 @@ export function installSandbox(app, hooks) {
     // 伺服器預設就開著常見的服務，才能拿來測 HTTPS / SSH
     const services = SERVER_MODELS.includes(model) ? [{ proto: 'tcp', port: 443, name: 'HTTPS 網站' }, { proto: 'tcp', port: 80, name: 'HTTP 網站' }, { proto: 'tcp', port: 22, name: 'SSH' }] : [];
     const d = makeDevice(model, id, { name, pos, dhcp: m.kind === 'host', services });
+    if (model === 'stornode') d.exports = [{ path: '/export/data', tb: 80, used: 0 }]; // 儲存節點預設匯出一個目錄
     if (m.kind === 'internet') setLine(d, 'line1', { type: 'dhcp', gw: '203.0.113.1', assign: '203.0.113.' + (20 + n) });
     if (isIos(d)) saveStartup(d); // 新設備的 startup-config 是空白的原廠設定
     st.devices[id] = d;

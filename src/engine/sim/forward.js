@@ -836,12 +836,13 @@ export function forward(state, ctx, startId, pkt) {
       const len = ipLen(pkt);
       for (let k = 0; k < tgt.path.length && len > 1500; k++) {
         const h = tgt.path[k], to = state.devices[h.to], last = k === tgt.path.length - 1;
-        let lim = h.wifi ? WIFI_MTU : Infinity;
+        let lim = h.wifi ? WIFI_MTU : Infinity, out = null;
         if (!last) {
           lim = Math.min(lim, l2Mtu(state, to, h.toPort));
-          if (isNexus(to)) lim = Math.min(lim, l2Mtu(state, to, tgt.path[k + 1].fromPort)); // Nexus 每個埠各自的 MTU：出去的埠也要夠大
+          // Nexus 每個埠各自的 MTU：出去的埠也要夠大（進來的埠收得下、出去的埠送不出去：問題在出去的那個埠）
+          if (isNexus(to)) { const o = l2Mtu(state, to, tgt.path[k + 1].fromPort); if (o < lim && len <= lim) out = tgt.path[k + 1].fromPort; lim = Math.min(lim, o); }
         } else lim = Math.min(lim, rxMtu(state, to, tgt.iface));
-        if (len > lim) { giant = { k, lim, to, port: h.toPort }; break; }
+        if (len > lim) { giant = { k, lim, to, port: out || h.toPort, ...(out ? { egress: true } : {}) }; break; }
       }
     }
     const path = giant ? tgt.path.slice(0, giant.k + 1) : tgt.path;
@@ -888,7 +889,9 @@ export function forward(state, ctx, startId, pkt) {
       if (!QUIET) countGiant(state, giant.to.id, giant.port);
       const pl = (giant.to.ports.find((p) => p.id === giant.port) || {}).label || giant.port || '';
       const who = giant.to.kind === 'host' || giant.k === tgt.path.length - 1 ? `${giant.to.name} 的網卡` : giant.to.name;
-      const reason = `${who}（${pl}）收到 ${ipLen(pkt) + 14} 位元組的訊框，超過它能收的 MTU ${giant.lim}：當成 giant 直接丟掉。第二層的設備不會回報 ICMP，送的人完全不知道，只能等到逾時`;
+      const reason = giant.egress
+        ? `${who} 要把 ${ipLen(pkt) + 14} 位元組的訊框從 ${pl} 送出去，但那個埠的 MTU 只有 ${giant.lim}：直接丟掉。第二層的設備不會回報 ICMP，送的人完全不知道，只能等到逾時`
+        : `${who}（${pl}）收到 ${ipLen(pkt) + 14} 位元組的訊框，超過它能收的 MTU ${giant.lim}：當成 giant 直接丟掉。第二層的設備不會回報 ICMP，送的人完全不知道，只能等到逾時`;
       log.push({ dev: giant.to.id, kind: 'drop', text: reason });
       return { ok: false, dev: giant.to.id, reason, l2: true, mtu: giant.lim };
     }

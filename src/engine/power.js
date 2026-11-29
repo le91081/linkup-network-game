@@ -19,9 +19,9 @@
 /** 有兩個電源槽的型號與 PSU 的料號 */
 export const PSU_MODEL = {
   c9300: 'PWR-C1-715WAC', n93180: 'NXA-PAC-650W-PE', n9332: 'NXA-PAC-1100W-PE', n9364: 'NXA-PAC-2KW-PE', n9332d: 'NXA-PAC-1500W-PE', c9800: 'C9800-AC-750W',
-  fg100f: 'SP-FG100F-PS', rack1u: 'PSU 800W', esxi: 'PSU 800W', gpusrv: 'PSU 2800W Titanium',
+  fg100f: 'SP-FG100F-PS', rack1u: 'PSU 800W', esxi: 'PSU 800W', gpusrv: 'PSU 2800W Titanium', stornode: 'PSU 1100W',
 };
-export const PSU_WATTS = { c9300: 715, n93180: 650, n9332: 1100, n9364: 2000, n9332d: 1500, c9800: 750, fg100f: 150, rack1u: 800, esxi: 800, gpusrv: 2800 };
+export const PSU_WATTS = { c9300: 715, n93180: 650, n9332: 1100, n9364: 2000, n9332d: 1500, c9800: 750, fg100f: 150, rack1u: 800, esxi: 800, gpusrv: 2800, stornode: 1100 };
 export const hasPsuSlots = (d) => !!PSU_MODEL[d.model];
 /** 幾個電源槽：GPU 伺服器四個（2 + 2），其他兩個 */
 export const psuSlots = (d) => (d && d.model === 'gpusrv' ? 4 : 2);
@@ -30,7 +30,7 @@ export const newPsu = (d) => (psuSlots(d) === 4
   : [{ on: true, feed: 'A' }, { on: false, feed: '' }]);
 export const FEEDS = ['A', 'B'];
 /** 每台設備的耗電（W）。有兩個電源供應器時各分一半；只剩一個就全部壓在那一個上。GPU 伺服器是訓練中（滿載）的數字 */
-export const DRAW = { c9300: 150, n93180: 220, n9332: 320, n9364: 810, n9332d: 640, c9800: 120, fg100f: 60, rack1u: 300, esxi: 380, gpusrv: 5200 };
+export const DRAW = { c9300: 150, n93180: 220, n9332: 320, n9364: 810, n9332d: 640, c9800: 120, fg100f: 60, rack1u: 300, esxi: 380, gpusrv: 5200, stornode: 520 };
 /** GPU 伺服器沒有在跑訓練的時候 */
 export const GPU_IDLE_W = 1600;
 const clkOf = (state, d) => (state && state.dyn && state.dyn.clk && state.dyn.clk[d.id]) || null;

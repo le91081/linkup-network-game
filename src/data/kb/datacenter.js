@@ -414,7 +414,11 @@ export const DATACENTER = [
       '儲存系統通常是平行檔案系統或物件儲存：資料分散在很多台儲存節點上，用戶端同時向很多台讀寫。協定上常見 NVMe-oF（把 NVMe 的指令放在 RDMA 或 TCP 上送）。',
     ],
     fig: { type: 'table', head: ['', '讀資料集', '寫 checkpoint'], rows: [['型態', '很多小的隨機讀取', '少數很大的循序寫入'], ['時間', '整個訓練過程都在讀', '定期一次，幾分鐘'], ['瓶頸', 'IOPS、延遲', '吞吐量'], ['網路的影響', '讀太慢 → GPU 使用率掉', '寫太慢 → 訓練暫停得更久']] },
-    pit: ['和後端的 RDMA 共用一張網路：寫 checkpoint 的那幾分鐘，訓練的流量被擠掉。', 'MTU 沒有整條路一致：儲存流量最常用 9000，路上有一段是 1500，大區塊的讀寫就卡住或變得很慢。', '只規劃了儲存節點的埠，沒有算 Leaf 的上行：儲存機櫃的超額訂閱比要另外算，它的流量比一般機櫃集中得多。', '用 ping 與小檔案測試：要用實際的區塊大小與並行數量測。'],
+    pit: ['和後端的 RDMA 共用一張網路：寫 checkpoint 的那幾分鐘，訓練的流量被擠掉。', 'MTU 沒有整條路一致：儲存流量最常用 9000，路上有一段是 1500，大區塊的讀寫就卡住或變得很慢。', '只規劃了儲存節點的埠，沒有算 Leaf 的上行：儲存機櫃的超額訂閱比要另外算，它的流量比一般機櫃集中得多。', '用 ping 與小檔案測試：要用實際的區塊大小與並行數量測。', '掛載用了儲存節點在前端（或管理）網路的位址：流量走前端的線，儲存網路完全沒用到。df -h 看掛的是哪個位址，mount 的 clientaddr= 是自己用哪個位址去連。', '所有的用戶端都掛同一個資料位址：流量全擠在一個埠上，其他的資料埠是空的。'],
+    cmd: [
+      { v: 'Linux（訓練節點）', c: ['df -h /ckpt', 'mount', 'showmount -e 10.30.0.5', 'sudo umount /ckpt', 'sudo mount -t nfs 10.30.0.5:/export/ckpt /ckpt', 'ping -M do -s 8972 10.30.0.5', 'dd if=/dev/zero of=/ckpt/test bs=1M count=10000 oflag=direct'] },
+      { v: 'Cisco NX-OS（儲存的 Leaf）', c: ['interface ethernet 1/32', ' mtu 9216', 'show interface ethernet 1/32'] },
+    ],
     see: ['ai-fabric', 'mtu', 'rdma-roce', 'clos-fabric', 'dpu-smartnic'],
     deep: [
       {

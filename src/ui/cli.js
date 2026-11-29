@@ -1898,7 +1898,7 @@ function ifaceDetail(st, d, p) {
     `     0 watchdog, ${c.imc} multicast, 0 pause input`, '     0 input packets with dribble condition detected',
     `     ${c.op} packets output, ${c.ob} bytes, 0 underruns`, `     ${c.late} output errors, ${c.coll} collisions, 1 interface resets`,
     '     0 unknown protocol drops', `     0 babbles, ${c.late} late collision, 0 deferred`, '     0 lost carrier, 0 no carrier, 0 pause output', '     0 output buffer failures, 0 output buffers swapped out',
-    ...(c.giants ? ['', `（giants 是收到比 MTU（${mtu}）還大的訊框，被直接丟掉：對面開了 Jumbo Frame，這一端沒有）`] : []),
+    ...(c.giants ? ['', `（giants 是比這個埠的 MTU（${mtu}）還大的訊框，被直接丟掉：對面、或同一台交換器上封包進來的那個埠開了 Jumbo Frame，這個埠沒有）`] : []),
     ...(c.crc || c.late ? ['', `（${c.crc ? 'CRC 錯誤與 runts 代表收到的訊框是壞的' : ''}${c.crc && c.late ? '；' : ''}${c.late ? 'late collision 代表這一端是半雙工，卻在訊框送到一半之後才撞到' : ''} — 典型的 duplex mismatch 或線路品質問題）`] : [])];
 }
 

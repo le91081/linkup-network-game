@@ -7379,6 +7379,120 @@ console.log('\n資料中心：維護模式（GIR）、BGP isolate、連線有沒
   }
 }
 
+console.log('\nAI 資料中心：儲存節點、NFS 掛載、checkpoint 的寫入');
+{
+  const sim = await import('../src/engine/sim.js');
+  const M = await import('../src/engine/model.js');
+  const C = await import('../src/engine/ckpt.js');
+  const { nfsCmd, isNfsLine } = await import('../src/ui/term-nfs.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const fresh = () => {
+    const lv = LEVELS.find((x) => x.id === 'l200'), s = lv.setup(), out = [];
+    // 主機終端機的一行指令（只有 NFS 相關的）：有改到設定就重新計算
+    const sh = (dv, line) => {
+      out.length = 0;
+      const t = line.split(/\s+/), sudo = t[0] === 'sudo';
+      if (sudo) t.shift();
+      let ch = false;
+      const hit = isNfsLine(t[0], t.slice(1)) && nfsCmd({ state: s }, s.devices[dv], t[0], t.slice(1), sudo, line, (l) => out.push(l), () => { ch = true; });
+      if (ch) settle(s);
+      return hit ? out.join('\n') : null;
+    };
+    const S = iosSession(() => s.devices.st, () => s); S.exec('enable');
+    const cli = (lines) => lines.flatMap((l) => { const o = []; const r = iosRun({ state: s }, 'st', S, l, (x) => o.push(x)); if (r && r.changed) settle(s); return o; }).join('\n');
+    const ev = () => sim.evaluate(s, lv.objectives);
+    return { lv, s, sh, cli, passes: () => ev().map((r) => (r.pass ? 1 : 0)).join(''), why: (n) => ev()[n].reason || '', ck: (id) => s.rt.ckpt[id], remount: (n, src) => { C.mountOf(s.devices['gpu' + n], '/ckpt').src = src; } };
+  };
+  {
+    // 型號與小工具
+    const d = M.makeDevice('stornode', 'x', {}), g = M.makeDevice('gpusrv', 'g', {});
+    ok(d.ports.map((p) => p.id + ':' + M.portSpeed(d, p)).join() === 'data1:100000,data2:100000,eth0:25000,eth1:25000' && d.services.some((x) => x.proto === 'tcp' && x.port === 2049) && d.ifaces.length === 4 && M.portSpeed(g, g.ports[0]) === 25000,
+      '儲存節點（Dell PowerScale F710）：兩個 100G 的資料埠、兩個 25G 的前端埠，預設開著 NFS；GPU 伺服器的前端埠是 25G');
+    const p = C.parseNfsSrc('10.30.0.5:/export/ckpt/');
+    ok(p && p.ip === parseIp('10.30.0.5') && p.exp === '/export/ckpt' && C.parseNfsSrc('storage:/export/ckpt') === null && C.parseNfsSrc('10.30.0.5') === null && C.parseNfsSrc('') === null
+      && C.fmtSecs(68) === '68 秒' && C.fmtSecs(136.2) === '2 分 16 秒' && C.fmtSecs(624.4) === '10 分 24 秒' && C.fmtSecs(4000) === '1 小時 6 分' && C.fmtSecs(Infinity) === '寫不完',
+      'NFS 來源的寫法（<IP>:/目錄）與秒數的寫法');
+  }
+  {
+    // 開場：/ckpt 掛的是儲存節點在前端的位址
+    const { s, sh, passes, why, ck } = fresh();
+    ok(s.ckpt.nodes.every((id) => ck(id).mbps === 5125 && Math.round(ck(id).secs) === 624 && ck(id).nic === 'eth0' && ck(id).via.includes('fe') && ck(id).server === 'stor') && Math.round(C.ckptTime(s)) === 624
+      && s.flows[0].rt.mbps === 3000 && s.flows[0].rt.sat && s.flows[0].rt.sat.dev === 'fe' && s.flows[0].rt.sat.n === 5,
+      '開場：四台的 checkpoint 都從 eth0 走前端，和登入節點的流量擠在一條 25G 上，每台 5.1 Gbps、要 10 分 24 秒');
+    ok(passes() === '0001000' && /GPU-1 的 \/ckpt 掛的是 10\.10\.0\.50：那是儲存節點在前端網路的位址/.test(why(2)) && /每台節點寫一次 checkpoint 要 10 分 24 秒（5\.1 Gbps），超過 120 秒。瓶頸：FE-ToR ↔ 儲存節點（25 Gbps 全雙工，和其他 4 條流量平分）/.test(why(5))
+      && /FE-ToR 的 Eth1\/9 被 5 條流量塞滿/.test(why(6)) && /ST-Leaf 要把 \d+ 位元組的訊框從 Eth1\/32 送出去，但那個埠的 MTU 只有 1500/.test(why(4)),
+      '關卡的說明：掛錯位址、寫多久與瓶頸在哪、前端被塞滿、data2 那個埠的 MTU（出去的埠太小，訊息指到出去的那個埠）');
+    const df = sh('gpu1', 'df -h'), mnt = sh('gpu1', 'mount');
+    ok(/^Filesystem +Size +Used Avail Use% Mounted on\n\/dev\/nvme0n1p2 +1\.8T +212G +1\.5T +13% \/\n10\.10\.0\.50:\/export\/ckpt +80T +31T +49T +39% \/ckpt$/.test(df) && sh('gpu1', 'df -h /ckpt').split('\n').length === 2
+      && /^10\.10\.0\.50:\/export\/ckpt on \/ckpt type nfs4 \(rw,relatime,vers=4\.2,.*,clientaddr=10\.10\.0\.11,local_lock=none,addr=10\.10\.0\.50\)$/m.test(mnt) && /10\.10\.0\.11 是 eth0 的位址/.test(mnt)
+      && /^10\.10\.0\.50:\/export\/ckpt {2}\/ckpt {2}nfs {2}defaults,_netdev {2}0 {2}0$/m.test(sh('gpu1', 'cat /etc/fstab')) && /^\/ckpt from 10\.10\.0\.50:\/export\/ckpt\n Flags:\trw,.*clientaddr=10\.10\.0\.11/.test(sh('gpu1', 'nfsstat -m')),
+      'df -h、mount（clientaddr 是自己用哪個位址去連）、cat /etc/fstab、nfsstat -m');
+    ok(/^Export list for 10\.30\.0\.5:\n\/export\/ckpt \*\n\/export\/datasets \*$/.test(sh('gpu1', 'showmount -e 10.30.0.5')) && /clnt_create: RPC: Unable to receive/.test(sh('gpu1', 'showmount -e 10.30.0.99')) && /用法/.test(sh('gpu1', 'showmount'))
+      && /10485760000 bytes \(10 GB, 9\.8 GiB\) copied, 16\.\d+ s, 641 MB\/s\n.*大約是 5\.1 Gbps：400 GB 的 checkpoint 要 10 分 24 秒/.test(sh('gpu1', 'dd if=/dev/zero of=/ckpt/test bs=1M count=10000 oflag=direct')) && /No such file or directory/.test(sh('gpu1', 'dd if=/dev/zero of=/tmp/x bs=1M count=10'))
+      && sh('gpu1', 'ls') === null,
+      'showmount -e 列出匯出的目錄；dd 量到的就是 checkpoint 現在的速率');
+  }
+  {
+    // 重新掛載：錯誤訊息與成功
+    const { s, sh, ck } = fresh();
+    ok(/must be superuser to unmount/.test(sh('gpu1', 'umount /ckpt')) && sh('gpu1', 'sudo umount /ckpt') === '' && C.mountOf(s.devices.gpu1, '/ckpt').off === true && !/ckpt/.test(sh('gpu1', 'df -h')) && /目前沒有掛上/.test(ck('gpu1').why)
+      && /not mounted/.test(sh('gpu1', 'sudo umount /ckpt')) && Math.round(ck('gpu2').mbps) === 6833,
+      'umount 要 sudo；卸載之後這台沒有地方寫（其他三台分到的頻寬變多）');
+    ok(/must be superuser to use mount/.test(sh('gpu1', 'mount -t nfs 10.30.0.5:/export/ckpt /ckpt')) && /access denied by server while mounting 10\.30\.0\.5:\/export\/nope/.test(sh('gpu1', 'sudo mount -t nfs 10.30.0.5:/export/nope /ckpt'))
+      && /mount\.nfs: No route to host/.test(sh('gpu1', 'sudo mount -t nfs 10.30.0.99:/export/ckpt /ckpt')) && /mount\.nfs: Connection refused/.test(sh('gpu1', 'sudo mount -t nfs 10.10.0.20:/export/ckpt /ckpt'))
+      && /mount point does not exist/.test(sh('gpu1', 'sudo mount -t nfs 10.30.0.5:/export/ckpt /nowhere')) && /Failed to resolve server/.test(sh('gpu1', 'sudo mount -t nfs storage:/export/ckpt /ckpt')) && C.mountOf(s.devices.gpu1, '/ckpt').off === true,
+      'mount 的錯誤：沒有 sudo、沒有匯出那個目錄、位址沒有人、對方沒開 NFS、掛載點不存在、名稱解析不了');
+    ok(/掛上了：從 eth0（10\.10\.0\.11）/.test(sh('gpu1', 'sudo mount /ckpt')) && ck('gpu1').mbps === 5125 && sh('gpu1', 'sudo umount /ckpt') === ''
+      && /掛上了：從 stor1（10\.30\.0\.11）連到 儲存節點/.test(sh('gpu1', 'sudo mount -t nfs 10.30.0.5:/export/ckpt /ckpt')) && /is busy or already mounted/.test(sh('gpu1', 'sudo mount -t nfs 10.30.0.6:/export/ckpt /ckpt'))
+      && ck('gpu1').mbps === 94000 && Math.round(ck('gpu1').secs) === 34 && ck('gpu1').nic === 'stor1' && !ck('gpu1').via.includes('fe') && /clientaddr=10\.30\.0\.11/.test(sh('gpu1', 'mount')),
+      'sudo mount /ckpt 照 /etc/fstab 掛回去；換成儲存網路的位址之後從 stor1 出去，一台獨佔 100G');
+    // 沒有掛載的主機也能用這些指令
+    ok(sh('login', 'mount').split('\n').length === 1 && /掛上了：從 eth0/.test(sh('login', 'sudo mount -t nfs 10.10.0.50:/export/datasets /datasets')) && /^10\.10\.0\.50:\/export\/datasets +200T +142T +58T +71% \/datasets$/m.test(sh('login', 'df -h /datasets')),
+      '登入節點掛資料集的目錄：df 顯示儲存節點那個目錄的大小');
+  }
+  {
+    // 修的過程：全部掛 data1 → 分到 data2（MTU 沒開）→ 修 MTU
+    const { s, sh, cli, passes, why, ck, remount } = fresh();
+    for (const n of [1, 2, 3, 4]) remount(n, '10.30.0.5:/export/ckpt');
+    settle(s);
+    ok(s.ckpt.nodes.every((id) => ck(id).mbps === 23500 && Math.round(ck(id).secs) === 136 && ck(id).nic === 'stor1') && passes() === '0011001' && !s.flows[0].rt.sat
+      && /每台節點寫一次 checkpoint 要 2 分 16 秒（23\.5 Gbps），超過 120 秒。瓶頸：ST-Leaf ↔ 儲存節點（100 Gbps 全雙工，和其他 3 條流量平分）/.test(why(5)),
+      '四台都掛 data1：前端沒事了，但一個 100G 的埠四台分，還是要 2 分 16 秒');
+    remount(3, '10.30.0.6:/export/ckpt'); remount(4, '10.30.0.6:/export/ckpt');
+    settle(s);
+    ok(ck('gpu1').mbps === 47000 && ck('gpu3').mbps === 0 && /9000 位元組的資料區段被丟掉：ST-Leaf 要把 9014 位元組的訊框從 Eth1\/32 送出去，但那個埠的 MTU 只有 1500/.test(ck('gpu3').why) && C.ckptTime(s) === Infinity
+      && /GPU-3 的 checkpoint 寫不進去/.test(why(5)) && /卡住不動/.test(sh('gpu3', 'dd if=/dev/zero of=/ckpt/test bs=1M count=10000 oflag=direct')) && passes() === '0011001',
+      '兩台改掛 data2：掛得上，但大的區段在 ST-Leaf 的 Eth1/32 被丟掉，寫不進去（dd 卡住）');
+    // 錯的修法：把節點的 MTU 改回 1500
+    for (const n of [3, 4]) s.devices['gpu' + n].ifaces.find((i) => i.id === 'stor1').mtu = 1500;
+    settle(s);
+    ok(ck('gpu3').mbps > 40000 && passes()[5] === '1' && passes()[4] === '0', '把節點的 MTU 降回 1500：寫得進去了，但儲存網路不再是整條路 Jumbo Frame（那一項過不了）');
+    for (const n of [3, 4]) s.devices['gpu' + n].ifaces.find((i) => i.id === 'stor1').mtu = 9000;
+    const before = cli(['show interface ethernet 1/32']);
+    cli(['configure terminal', 'interface ethernet 1/32', 'mtu 9216', 'end']);
+    ok(/MTU 1500 bytes/.test(before) && /MTU 9216 bytes/.test(cli(['show interface ethernet 1/32'])) && s.ckpt.nodes.every((id) => ck(id).mbps === 47000 && Math.round(ck(id).secs) === 68) && Math.round(C.ckptTime(s)) === 68
+      && Math.round(sim.linkUtil(s, 'stor', 'data1').mbps) === 94000 && Math.round(sim.linkUtil(s, 'stor', 'data2').mbps) === 94000 && !(sim.linkUtil(s, 'stor', 'eth0').mbps > 3001),
+      'ST-Leaf 的 Eth1/32 補上 mtu 9216：兩個資料埠各兩台，每台 47 Gbps、68 秒');
+    ok(passes() === '0011111', '還沒作答：五個檢查都通過');
+    s.answers = { nic: 'eth0', need: '107' };
+    ok(passes() === '1111111', '22-7：七個目標都通過');
+    s.answers = { nic: 'stor1', need: '27' };
+    ok(passes() === '0011111', '兩題觀察題答錯');
+  }
+  {
+    // 節點關機、工作停掉
+    const { s, ck } = fresh();
+    s.down = { gpu2: true }; settle(s);
+    ok(/沒有開機/.test(ck('gpu2').why) && C.ckptTime(s) === Infinity && Math.round(ck('gpu1').mbps) === 6833, '節點關機：它的 checkpoint 寫不了，其他三台照寫');
+    s.down = {}; s.ckpt.on = false; settle(s);
+    ok(Object.keys(s.rt.ckpt).length === 0 && !s.flows[0].rt.sat && !(sim.linkUtil(s, 'fe', 'Eth1/9').mbps > 3001), '工作沒有在寫 checkpoint：前端只剩登入節點的流量');
+    delete s.ckpt; settle(s);
+    ok(s.rt.ckpt === undefined, '沒有訓練工作的關卡：不會多出 checkpoint 的結果');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

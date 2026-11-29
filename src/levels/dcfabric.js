@@ -4,8 +4,9 @@ import { CATALOG, linkInfo, makeDevice as D, makeState, peerOf, portSpeed } from
 import { fecAdmin, fecOper } from '../engine/fec.js';
 import { aloneProjection, resetBreaker } from '../engine/power.js';
 import { mount } from '../engine/rack.js';
-import { parseIp } from '../engine/ip.js';
+import { fmtIp, parseIp } from '../engine/ip.js';
 import { iosSession } from '../engine/ios.js';
+import { fmtSecs, mountOf, parseNfsSrc } from '../engine/ckpt.js';
 import { linkUtil, recompute, settle } from '../engine/sim.js';
 import { hostRoce, jobQps, nxNoDrop } from '../engine/roce.js';
 import { LSH_TEXT, dlbCfg, dlbPending, dlbRunning, lshOf } from '../engine/ecmp.js';
@@ -1024,5 +1025,140 @@ export const LEVELS98 = [
       s.answers = { kw: '31', cool: 'air' };
     },
     recap: ['一櫃的耗電用滿載的數字算，而且要拿去和「一路」PDU 的額定比：A、B 兩路各自都要撐得住全部，持續負載不超過額定的 80%。', '電源線平均分到兩路；一個機櫃放不下就分櫃。用掉的電都變成熱：到了一櫃 30 – 40 kW，氣冷到頂，要改用水冷。'],
+  },
+  {
+    id: 'l200', chapter: 22, title: '檢查點一寫，訓練就停住', subtitle: '儲存網路：掛載的位址決定流量走哪一張網路、寫入的頻寬怎麼估、用戶端要分散到每個資料埠、MTU 整條路一致',
+    tags: ['儲存網路', 'checkpoint', 'NFS', 'Jumbo Frame', 'MTU', 'AI', '容量規劃'],
+    brief: '四台節點的訓練工作每小時寫一次 checkpoint。使用者抱怨：每到整點，GPU 的使用率掉到零，要十分鐘才回來；同一時間登入節點也變得很卡。這一關把時間停在寫入的那幾分鐘：四台節點正在同時寫。找出 checkpoint 為什麼寫這麼久，讓它在 120 秒內寫完，而且不影響前端的使用者。',
+    given: [
+      ['訓練工作', 'GPU-1 – GPU-4，每小時寫一次 checkpoint：每台 400 GB，寫到 /ckpt · 寫完之前訓練是停住的 · 目標：120 秒內寫完'],
+      ['儲存節點', '匯出 /export/ckpt · 儲存網路：data1 10.30.0.5、data2 10.30.0.6（各 100G）· 前端網路：eth0 10.10.0.50（25G，給登入節點的使用者用）'],
+      ['節點', '前端 eth0 10.10.0.1x（25G，閘道 10.10.0.1）· 儲存 stor1 10.30.0.1x（100G，MTU 9000，不設閘道）'],
+      ['儲存網路的規範', '整條路 Jumbo Frame：主機的 MTU 9000、ST-Leaf 每個埠 mtu 9216'],
+      ['這張圖省略的', '後端的 rail（GPU 之間的 RDMA）與帶外管理：和這一關無關'],
+    ],
+    learn: [
+      { t: 'checkpoint：為什麼訓練會停', d: '訓練每隔一段時間把模型的狀態整個寫出去，節點壞了才能從上一個 checkpoint 接著跑，不必從頭來。寫的時候所有節點同時寫、而且寫完之前訓練是停住的：幾百 GB 寫多久，昂貴的 GPU 就空等多久。這是典型的「平常沒事、一寫就塞」的流量。' },
+      { t: '掛載的位址決定走哪一張網路', d: '主機照「目的位址」選網路卡：位址在哪一張網路卡直連的網段，就從那一張出去。儲存節點通常有好幾個位址（前端一個、儲存網路上好幾個）；/ckpt 掛的是它在前端的位址，流量就走前端的 25G，儲存網路接得再好也沒用到。df -h 看掛的是哪個位址，mount 的 clientaddr= 是自己用哪個位址去連。' },
+      { t: '寫入的頻寬怎麼估', d: 'checkpoint 的大小 ÷ 可以接受的寫入時間，再乘以同時寫的節點數。400 GB × 8 ÷ 120 秒 ≈ 27 Gbps，四台同時就是 107 Gbps。拿這個數字去對照儲存節點那一端的埠與 Leaf 的上行：儲存的流量比一般機櫃集中得多，瓶頸通常在儲存那一側。' },
+      { t: '把用戶端分散到每一個資料埠', d: '儲存節點有兩個 100G 的資料埠、各有一個位址。全部的節點都掛同一個位址，流量就全擠在那一個埠上，另一個埠是空的。實際的儲存系統用 DNS 輪流回不同的位址（例如 PowerScale 的 SmartConnect），或由平行檔案系統的用戶端自己分散；原理都是讓每個資料埠分到差不多的用戶端。' },
+      { t: 'MTU 要整條路一致', d: '儲存的流量是大區塊的循序讀寫，通常全程用 Jumbo Frame（MTU 9000）。路上有一個埠還是 1500：掛載會成功、ls 與小檔案都正常（封包很小），一寫大檔就卡住不動 —— 大的訊框被交換器直接丟掉，沒有人會通知送的人。ping -M do -s 8972 才測得出來。' },
+      { t: '怎麼量', d: '不要用 ping 與小檔案判斷儲存網路好不好。dd if=/dev/zero of=/ckpt/test bs=1M count=10000 oflag=direct 用大區塊寫一次，看每秒寫多少；流量熱圖看流量實際走哪幾條線；儲存節點那一端看每個資料埠有誰在寫。' },
+    ],
+    setup() {
+      const set = (d, id, v) => Object.assign(d.ifaces.find((i) => i.id === id), { mode: 'static', mask: '255.255.255.0', ...v });
+      const node = (n, pos) => D('gpusrv', 'gpu' + n, {
+        name: 'GPU-' + n, host: 'gpu-' + n, pos,
+        init(d) {
+          set(d, 'eth0', { ip: `10.10.0.${10 + n}`, gateway: '10.10.0.1' });
+          set(d, 'stor1', { ip: `10.30.0.${10 + n}`, mtu: 9000 });
+          // 上線的時候照著文件掛了儲存節點的「主機位址」：那是它在前端網路的位址
+          d.mounts = [{ path: '/ckpt', src: '10.10.0.50:/export/ckpt' }];
+        },
+      });
+      const s = makeState([
+        // 前端的交換器畫在節點上面、儲存的畫在下面，登入節點與儲存節點在兩側：兩張網路的線不會交叉
+        D('n93180', 'fe', { name: 'FE-ToR', pos: [0, -8] }), D('n9332', 'st', { name: 'ST-Leaf', pos: [0, 8] }),
+        ...[1, 2, 3, 4].map((n) => node(n, [-12.5 + n * 5, 0])),
+        D('rack1u', 'login', { name: '登入節點', host: 'login', pos: [-14, 0], ip: '10.10.0.20', gw: '10.10.0.1' }),
+        D('stornode', 'stor', {
+          name: '儲存節點', host: 'storage', pos: [14, 0],
+          init(d) {
+            set(d, 'data1', { ip: '10.30.0.5', mtu: 9000 }); set(d, 'data2', { ip: '10.30.0.6', mtu: 9000 }); set(d, 'eth0', { ip: '10.10.0.50', gateway: '10.10.0.1' });
+            d.exports = [{ path: '/export/ckpt', tb: 80, used: 31 }, { path: '/export/datasets', tb: 200, used: 142 }];
+          },
+        }),
+      ], [
+        ...[1, 2, 3, 4].flatMap((n) => [[`fe:Eth1/${n}`, `gpu${n}:eth0`], [`st:Eth1/${n}`, `gpu${n}:stor1`]]),
+        ['fe:Eth1/9', 'stor:eth0'], ['fe:Eth1/10', 'login:eth0'], ['st:Eth1/31', 'stor:data1'], ['st:Eth1/32', 'stor:data2'],
+      ]);
+      recompute(s);
+      const edge = ['spanning-tree port type edge'];
+      cfg(s, 'fe', ['feature interface-vlan', 'vlan 10', 'name FRONTEND', 'exit', 'interface ethernet 1/1-4', 'switchport access vlan 10', ...edge, 'exit', 'interface ethernet 1/9-10', 'switchport access vlan 10', ...edge, 'exit', 'interface Vlan10', 'ip address 10.10.0.1/24', 'no shutdown']);
+      // data2 是後來才接上的：那個埠只設了 VLAN，漏了 mtu 9216
+      cfg(s, 'st', ['vlan 30', 'name STORAGE', 'exit', 'interface ethernet 1/1-4', 'switchport access vlan 30', 'mtu 9216', ...edge, 'exit', 'interface ethernet 1/31', 'description storage data1', 'switchport access vlan 30', 'mtu 9216', ...edge, 'exit',
+        'interface ethernet 1/32', 'description storage data2', 'switchport access vlan 30', ...edge]);
+      s.ckpt = { path: '/ckpt', gb: 400, nodes: ['gpu1', 'gpu2', 'gpu3', 'gpu4'], limit: 120, every: 3600 };
+      s.flows = [{ id: 'user', from: 'login', ip: '10.10.0.50', port: 2049, mbps: 3000, label: '研究員在登入節點上整理資料集', on: true }];
+      settle(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'nic', label: '開場的時候，GPU-1 寫 checkpoint 的流量從哪一張網路卡出去？',
+        tip: 'GPU-1 的終端機：df -h /ckpt 看掛的是哪個位址；mount 的 clientaddr= 是自己用哪個位址去連；ip route get <那個位址> 看從哪一張網路卡出去。',
+        options: [
+          { v: 'stor1', t: 'stor1（儲存，100G）', why: '那是它應該走的路。但主機是照目的位址選網路卡的：/ckpt 掛的位址不在 stor1 的網段裡。' },
+          { v: 'eth0', t: 'eth0（前端，25G）' },
+          { v: 'rdma1', t: 'rdma1（後端）', why: '後端只給 GPU 之間的 RDMA 用，上面沒有儲存節點的位址。' },
+          { v: 'both', t: 'eth0 與 stor1 各一半', why: '主機不會自己把一條連線分到兩張網路卡上：一個目的位址只走一條路。' },
+        ],
+        answer: 'eth0',
+        explain: '/ckpt 掛的是 10.10.0.50 —— 儲存節點在前端網路的位址。10.10.0.0/24 是 eth0 直連的網段，所以四台節點的 checkpoint 全擠在前端那條 25G 上，和登入節點的使用者搶；stor1 的 100G 完全沒用到。儲存網路有沒有接好，和流量走不走它是兩回事：看的是掛載的位址。',
+      },
+      {
+        type: 'ask', id: 'need', label: '每台節點的 checkpoint 是 400 GB，四台同時寫，要在 120 秒內寫完：儲存節點那一端至少要收得下多少？',
+        tip: '大小 ÷ 時間 × 同時寫的節點數。GB 是位元組，網路的頻寬是位元：要乘以 8。',
+        options: [
+          { v: '13', t: '約 13 Gbps', why: '少了「× 8」：400 GB 是位元組，換成位元是 3200 Gb。' },
+          { v: '27', t: '約 27 Gbps', why: '那是一台節點需要的（400 × 8 ÷ 120）。四台同時寫，要乘以四。' },
+          { v: '107', t: '約 107 Gbps' },
+          { v: '400', t: '400 Gbps（每台 100G × 4）', why: '那是節點那一端最多送得出來的量，不是「120 秒內寫完」需要的量。' },
+        ],
+        answer: '107',
+        explain: '400 GB × 8 = 3200 Gb，÷ 120 秒 ≈ 27 Gbps 一台，四台同時就是約 107 Gbps。一條 100G 實際跑得到 94 Gbps 左右：只用一個資料埠不夠，兩個資料埠（188 Gbps）才夠 —— 而且節點要分散掛到兩個位址上，流量才會分到兩個埠。',
+      },
+      {
+        type: 'check', label: '四台節點的 /ckpt 都掛在儲存網路的位址上：checkpoint 從 stor1 出去，不經過前端',
+        test(s) {
+          for (const n of [1, 2, 3, 4]) {
+            const d = dev(s, 'gpu' + n), m = mountOf(d, '/ckpt'), r = (s.rt.ckpt || {})['gpu' + n] || {};
+            if (!m || m.off) return `${d.name} 的 /ckpt 沒有掛上：checkpoint 沒有地方寫（sudo mount -t nfs 10.30.0.5:/export/ckpt /ckpt）`;
+            const p = parseNfsSrc(m.src);
+            if (!p) return `${d.name} 的 /ckpt 來源「${m.src}」看不懂：寫成 <IP>:/export/ckpt`;
+            if (fmtIp(p.ip) === '10.10.0.50') return `${d.name} 的 /ckpt 掛的是 10.10.0.50：那是儲存節點在前端網路的位址，流量從 eth0 出去、和使用者搶 25G 的線。改掛儲存網路的位址（10.30.0.5 或 10.30.0.6）`;
+            if (!['10.30.0.5', '10.30.0.6'].includes(fmtIp(p.ip)) || p.exp !== '/export/ckpt') return `${d.name} 的 /ckpt 掛的是 ${m.src}：儲存節點在儲存網路的位址是 10.30.0.5（data1）與 10.30.0.6（data2），匯出的目錄是 /export/ckpt`;
+            if (r.nic && r.nic !== 'stor1') return `${d.name} 的 checkpoint 還是從 ${r.nic} 出去：stor1 的位址要在 10.30.0.0/24，才會是直連的網段`;
+          }
+          return true;
+        },
+      },
+      { type: 'ping', from: 'gpu1', ip: '10.30.0.5', size: 8972, df: true, label: '儲存網路是 Jumbo Frame：GPU-1 到 data1（ping -M do -s 8972 10.30.0.5）' },
+      { type: 'ping', from: 'gpu3', ip: '10.30.0.6', size: 8972, df: true, label: '每一個資料埠都是：GPU-3 到 data2（ping -M do -s 8972 10.30.0.6）' },
+      {
+        type: 'check', label: '四台節點寫一次 checkpoint（400 GB）都不超過 120 秒',
+        test(s) {
+          const c = s.ckpt, r = s.rt.ckpt || {};
+          const slow = c.nodes.map((id) => [id, r[id]]).filter(([, x]) => !x || !(x.secs <= c.limit));
+          if (!slow.length) return true;
+          const [id, x] = slow[0], d = dev(s, id);
+          if (!x || x.why || !(x.mbps > 0)) return `${d.name} 的 checkpoint 寫不進去：${(x && x.why) || '沒有掛載'}。寫完之前訓練是停住的`;
+          return `${slow.length === c.nodes.length ? '每台節點' : slow.map(([i]) => dev(s, i).name).join('、')}寫一次 checkpoint 要 ${fmtSecs(x.secs)}（${(x.mbps / 1000).toFixed(1)} Gbps），超過 ${c.limit} 秒。瓶頸：${x.where || '還在算'}`;
+        },
+      },
+      {
+        type: 'check', label: '寫 checkpoint 的時候，前端網路沒有被塞滿：登入節點的使用者不受影響',
+        test(s) {
+          const u = (s.flows || []).find((f) => f.id === 'user');
+          if (!u || u.on === false) return '登入節點那條流量被關掉了：它是用來確認前端有沒有受影響的，要開著';
+          if (!u.rt || u.rt.why) return `登入節點連不到儲存節點（10.10.0.50）：${(u.rt && u.rt.why) || '還沒有結果'}`;
+          if (u.rt.sat) return `寫 checkpoint 的時候，${dev(s, u.rt.sat.dev).name} 的 ${u.rt.sat.port} 被 ${u.rt.sat.n} 條流量塞滿：研究員在登入節點上讀資料集，封包一直被丟、一直重送。checkpoint 不應該經過前端網路`;
+          const front = Object.entries(s.rt.ckpt || {}).find(([, r]) => (r.via || []).includes('fe'));
+          if (front) return `${dev(s, front[0]).name} 的 checkpoint 還經過 FE-ToR：前端是給使用者與排程用的`;
+          return u.rt.mbps >= 2900 ? true : `登入節點的流量只跑得到 ${u.rt.mbps} Mbps（${u.rt.where}）`;
+        },
+      },
+    ],
+    hints: [
+      '先看流量走哪裡。GPU-1 的終端機：df -h /ckpt（來源是 10.10.0.50，儲存節點在前端的位址）、mount（clientaddr=10.10.0.11 是 eth0 的位址）。2D 拓撲圖的流量熱圖：FE-ToR 到儲存節點那條 25G 是滿的，ST-Leaf 那邊完全沒有流量。節點的「儲存」分頁有同樣的資訊，也可以直接改來源。',
+      '每台節點：sudo umount /ckpt，再 sudo mount -t nfs 10.30.0.5:/export/ckpt /ckpt（或在「儲存」分頁改來源）。四台都掛 10.30.0.5 的話，一條 100G 四台分，每台 23.5 Gbps、要 2 分 16 秒：把 GPU-3、GPU-4 改掛 10.30.0.6（data2）。儲存節點的「儲存」分頁看得到每個資料埠現在有誰在寫。',
+      '改掛 data2 的兩台寫不進去：GPU-3 上 ping -M do -s 8972 10.30.0.6 不通（一般的 ping 會通）。ST-Leaf 的 CLI：show interface ethernet 1/32 的 MTU 是 1500、giants 一直增加（Eth1/31 是 9216）。configure terminal → interface ethernet 1/32 → mtu 9216。',
+    ],
+    solve(s) {
+      for (const n of [1, 2, 3, 4]) mountOf(dev(s, 'gpu' + n), '/ckpt').src = `10.30.0.${n <= 2 ? 5 : 6}:/export/ckpt`;
+      typeIn(s, 'st', ['enable', 'configure terminal', 'interface ethernet 1/32', 'mtu 9216', 'end', 'copy running-config startup-config']);
+      s.answers = { nic: 'eth0', need: '107' };
+    },
+    recap: ['流量走哪一張網路，看的是目的位址：儲存要掛它在儲存網路上的位址，checkpoint 才不會擠到前端。', '寫入的頻寬 = 大小 ÷ 可以接受的時間 × 同時寫的節點數；用戶端要分散到每個資料埠，整條路的 MTU 要一致。'],
   },
 ];
