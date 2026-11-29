@@ -48,7 +48,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 16. 工程品質 | 8 | 1 | 0 | 0 |
 | **合計** | **212** | **1** | **0** | **5** |
 
-另外：關卡 198 關（第 17 節）、證照條目涵蓋情形（第 18 節）、建議的實作順序（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
+另外：關卡 199 關（第 17 節）、證照條目涵蓋情形（第 18 節）、建議的實作順序（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；第 15 節的手機與平板、多語系、無障礙、主題從規劃中移除，不做。
 
@@ -297,7 +297,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 | 功能 | 狀態 | 說明 |
 | --- | --- | --- |
-| 關卡 | ✅ | 22 章 198 關（清單見第 17 節） |
+| 關卡 | ✅ | 22 章 199 關（清單見第 17 節） |
 | 任務目標 | ✅ | ping、TCP、UDP、DHCP、設定檢查、故障演練、IPv6 ping、傳輸速率、遠端登入（SSH / Telnet 帳號密碼）、IP 電話註冊、通話品質 (MOS)、HTTPS（連得上之後還要通過憑證驗證）、路徑（一定要經過 / 不能經過某台設備）；TCP 的目標交握完還會送一個裝滿的資料區段（設了 DF），MTU 的問題才看得出來 |
 | 觀察題 | ✅ | 任務目標的一種（`type: 'ask'`，engine/ask.js）：玩家觀察之後作答，不是把網路弄通。單選、複選、填空（MAC、IP、埠名、數字，比對前先正規化）；正確答案由關卡給的函式從目前的網路算出來（換了接線、VLAN，答案跟著變）；每個錯的選項有自己的說明，填空題可以針對常見的錯誤答案給回饋；答案存在 `state.answers`（存檔、復原、參考解法都看得到）。作答馬上判定，不影響其他目標的結果 → 第 18 章 |
 | 提示與星等 | ✅ | 每關 3 個提示，看一個少一顆星 |
@@ -360,7 +360,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 ## 17. 關卡規劃
 
-### 現有的 198 關
+### 現有的 199 關
 
 | 章 | 關卡 |
 | --- | --- |
@@ -384,7 +384,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 18 封包實驗室 | 信封換了幾次？（封裝：MAC 只管一段、IP 管全程、TTL）、交換器怎麼知道往哪送？（MAC 學習、泛洪、過期，用 MAC 位址表找埠）、廣播會傳到哪裡？（廣播網域與碰撞網域）、敲門的三個步驟（TCP 三向交握、埠號、被拒絕與逾時）、外面看到的你是誰？（NAT 的轉換表） |
 | 19 進階實作 | 多一台路由器，要多打五條 neighbor（iBGP route reflector）、備援線路比主線還忙（BGP 的 local-preference / MED / community）、一台更新伺服器，兩家客戶都要用（L3VPN extranet）、兩台核心各做各的（STP / HSRP / EtherChannel 對齊）、兩條專線，只有慢的那條在跑（EIGRP 彙總、variance、種子 metric）、兩個路由協定、兩個交界（雙向重分配的迴圈、管理距離、路由標籤）、鏡像埠上，要看的封包一個都沒有（SPAN / RSPAN）、核心一被掃，SSH 就進不去（CoPP）、4G 備援照流量計費，平常要關著（EEM） |
 | 20 專家情境 | 接手的第一天：六張工單（企業骨幹：OSPF 多區域、預設路由主備、NAT、DMVPN + IPsec、ACL）、業者的夜班：骨幹上的四張工單（LDP、VPNv4 route reflector、PE-CE 靜態路由、route-target） |
-| 21 大型資料中心 | 只用到一台 Spine（eBGP underlay、maximum-paths、Leaf 的 AS 重複）、機櫃塞滿之後（超額訂閱比、加上行、兩台之間好幾個 BGP 鄰居關係、速率不同的等價路徑） |
+| 21 大型資料中心 | 只用到一台 Spine（eBGP underlay、maximum-paths、Leaf 的 AS 重複）、機櫃塞滿之後（超額訂閱比、加上行、兩台之間好幾個 BGP 鄰居關係、速率不同的等價路徑）、維護一台 Spine，一條連線都不能斷（NX-OS 的維護模式與 BGP isolate、先引流再重開機、有沒有存檔決定開機回來的模式、快照對照） |
 | 22 AI 資料中心 | Rail 接錯了（GPU 叢集的後端網路、LLDP 對線、Jumbo Frame）、一台 GPU 伺服器，四張網路（前端 / 後端 / 儲存 / BMC、只有前端設閘道）、訓練一跑就掉速（無損乙太網路：分類、no-drop、PFC、ECN、PFC watchdog）、八條大象流，擠在兩條線上（ECMP 照流分不照量分、雜湊要算進埠、每條連線多開幾個 QP、DLB）、一櫃四十千瓦（每櫃用多少電、A / B 兩路各自要撐得住全部、斷路器的 80%、分櫃、為什麼要水冷）、400G 的線，三公尺就到頂（DAC / AEC / AOC / 光模組的距離、MPO 極性、FEC 兩端要一致、400G 拆 4 × 100G） |
 
 ### 規劃中的關卡
@@ -459,6 +459,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | 29（已完成） | 第 22 章補上 22-4 八條大象流，擠在兩條線上。引擎：ECMP 的雜湊改成 Nexus 每台各算各的、連第四層的埠一起算（engine/ecmp.js，`ip load-sharing`、`show ip load-sharing`、`show routing hash`）；RoCE 的每個 QP 各有 UDP 來源埠、各自雜湊（`NCCL_IB_QPS_PER_CONNECTION`、`rdma res show qp`）；動態負載平衡（`hardware profile dlb`，新機型 Nexus 9364C-GX，要重新開機才生效）；訓練流量算進流量熱圖與介面計數器，熱圖的數字自動錯開；多張網路卡的主機綁定出口、`ip route` 列出靜態路由。第 21 章補上 21-2 機櫃塞滿之後：背景流量標出「經過塞滿的線路」，兩台交換器之間多條線各自的 BGP 鄰居關係都算一條路（原本只留一個） | 補強資料中心與 AI 網路的負載分擔 |
 | 30（已完成） | 第 22 章補上 22-6 一櫃四十千瓦。引擎：機櫃的 PDU 與斷路器（跳脫、復歸、連鎖）、GPU 伺服器的四個電源供應器與閒置 / 滿載的耗電、斷電過的設備電回來要重新開機；機櫃立面圖顯示每一路 PDU 的負載與「一路斷電時另一路要扛多少」；`ipmitool` | 補強資料中心的電力與容量規劃 |
 | 31（已完成） | 第 22 章補上 22-5 400G 的線，三公尺就到頂。引擎：QSFP-DD 的埠與 Nexus 9332D-GX2B、線材的距離上限照速率（DAC / AEC / AOC）、400G 的光模組與 MPO 極性、FEC（兩端要一致）、400G 拆成 4 × 100G、有 CRC 的線路拖慢 RDMA；線材選單可以換線材與極性；`fec`、`show interface fec`、`ethtool --show-fec` | 補強資料中心的實體層 |
+| 32（已完成） | 第 21 章補上 21-3 維護一台 Spine，一條連線都不能斷。引擎：BGP 的 isolate、NX-OS 的維護模式（system mode maintenance、show system mode、show maintenance profile、快照與 show snapshots compare）、背景流量有沒有被切斷的偵測、reload 時提醒還有流量經過。順手修的：關卡自己存過檔的設備，前任管理員留下的預設設定也算在存檔裡（一開場 reload 不再問要不要存檔）；Spine 把 Leaf 送回來的路當成迴圈丟掉是正常的，show ip bgp summary 不再提 | 維運：有備援不代表可以隨時拔 |
 | 暫停 | 遊戲系統（第 14 節）：成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 | 剩下 | VXLAN / EVPN 的實作關卡（要先有 VTEP 的封裝）、流量型的 DoS 與 SYN cookie、Wi-Fi 的空中時間與最低資料速率（同頻干擾與頻道寬度已經在 5-4）；CCNA v2.0（預計 2027 年 2 月）上路後重新檢查第 18 節的對照表 | 需要引擎先有對應的功能，或等外部的改版 |
 
@@ -480,7 +481,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | --- | --- | --- | --- | --- |
 | 21-1 只用到一台 Spine | 新的機房用 eBGP 當 underlay（每台 Leaf 一個 AS、Spine 共用一個 AS）。上線後流量全部擠在 Spine-1，Spine-2 的埠幾乎是空的；另外有兩台 Leaf 互相看不到對方的網段 | RFC 7938 的編號方式、`maximum-paths`、AS path 不一樣長時不算等價（`bestpath as-path multipath-relax`）、兩台 Leaf 用了同一個 AS 會被迴圈偵測丟掉 | BGP 的多路徑（maximum-paths、multipath-relax） | ✅ |
 | 21-2 機櫃塞滿之後 | 機櫃裡六台 25G 的伺服器，Leaf-1 的上行卻只有上線時暫時接的兩條 25G（3:1）。夜間備份一開始（四台同時全速送到另一個機櫃），兩條上行都塞滿，線上服務的流量經過塞滿的線路。100G 的線已經到了 | 超額訂閱比怎麼算（3:1；48 個 25G 配兩條 100G 是 6:1）、平常靠「不會同時用」、塞住時小流量也跟著被丟、加上行還是限速、ECMP 不看頻寬（25G 與 100G 混用時慢的先滿）、故障時剩多少。只限速過不了（備份跑不完） | 背景流量標出經過塞滿的出口；兩台之間多條線各一個 BGP 鄰居關係都算一條路；Nexus 上 TCP 流量照埠雜湊 | ✅ |
-| 21-3 維護一台 Spine，一條連線都不能斷 | 要升級 Spine-2 的韌體。直接重開會讓正在跑的連線斷一下 | 先把流量引走再動手（BGP 的 graceful shutdown / AS path prepend、OSPF 的 max-metric），確認沒有流量才重開，回來之後再放流量 | BGP 的 GSHUT community 或 max-metric；failover 目標的 keep（已有） | ⬜ |
+| 21-3 維護一台 Spine，一條連線都不能斷 | Spine-2 要重新開機一次。四條交易連線有兩條正走 Spine-2（來回同一台）：直接 reload，那兩條就被切斷 | 先把流量引走再動手：`system mode maintenance`（BGP isolate：鄰居還連著，但收到 0 筆路由），用流量熱圖與 Leaf 的路由表確認沒有流量才 reload；沒存檔開機回來是正常模式，存檔的話回來還在維護模式，檢查過再 `no system mode maintenance` 並存檔。兩題觀察題（Leaf 看到的鄰居狀態、沒存檔開機回來的模式） | BGP 的 isolate、NX-OS 的維護模式與快照（engine/nxgir.js）、背景流量「被切斷」的偵測（state.dyn.outages）、開機次數（clk.boots） | ✅ |
 | 21-4 兩個機櫃要同一個網段 | 資料庫叢集要求兩台主機在同一個 VLAN，但它們在不同的 Leaf 底下，中間是第三層 | VXLAN 的封裝、VTEP、VNI 與 VLAN 的對應、BUM 流量怎麼送、MTU 要多 50 bytes | VTEP 的封裝與解封裝、第二層的虛擬鏈路 | ⬜ |
 | 21-5 閘道跟著虛擬機走 | 虛擬機搬到另一個機櫃之後，閘道還在原本的 Leaf：流量繞一大圈 | EVPN 的控制層（Type-2 / Type-3 / Type-5）、anycast gateway、ARP suppression、symmetric IRB | EVPN（要先有 21-4） | ⬜ |
 | 21-6 一次上線八台 Leaf | 新的一排機櫃到貨。一台一台打設定要兩天，而且一定會打錯 | 設定範本與變數（單一事實來源）、ZTP、先 --check 再套用、上線前的自動驗證 | Ansible 與範本（已有，第 15 章），要補 NX-OS 的模組 | ⬜ |
@@ -529,6 +530,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | GPU 伺服器 | 新型號（四張 GPU 的機型）：2 個前端埠、4 個後端埠（每張 GPU 一個）、2 個儲存埠、BMC；每個埠各自的位址，伺服器會送 LLDP；後端與儲存的埠是 RDMA 的網路卡（mlx5_0 – mlx5_5）。八張 GPU 的機型還沒有 | ✅ |
 | 無損乙太網路 | NX-OS 的 type qos / network-qos / queuing 三種政策與 system qos、埠上的 `priority-flow-control mode on | off | auto`（auto 靠 DCBX）、PFC watchdog；伺服器網路卡的 trust、PFC、ToS、ECN；訓練流量照 max-min 分配，塞住的出口往回逐跳檢查分類、no-drop、PFC，再看 ECN：掉封包、只靠 PFC（連帶暫停）、只有 ECN、兩個都有四種結果；計數器隨時間累加（engine/roce.js、engine/nxqos.js）。沒有模擬緩衝區的大小與 PFC 死結 | ✅ |
 | 400G 的交換器與線材 | Nexus 9332D-GX2B（32 × 400G QSFP-DD，QSFP28 的線插得進去）；線材的距離照速率（DAC 400G 是 3 公尺、AEC 7、AOC 30），400G 的被動銅纜超過兩成以內是燈亮但有 CRC；400G-SR8 / DR4 / FR4 與 100G-DR 的光模組，兩端的種類要一樣，平行光纖看 MPO 的極性；400G 拆成 4 × 100G；FEC 分 RS / FC / 關閉三個家族，兩端不一致連線起不來（NX-OS 的 `fec`、`show interface fec`，主機的 `ethtool --show-fec` / `--set-fec`）；線材選單可以直接換線材、光模組與極性。沒有 OSFP、800G、FEC 的計數器 | ✅ |
+| 不中斷的維護 | NX-OS 的 `system mode maintenance`（GIR）：BGP 的 `isolate`（鄰居留著、學來的路由收回去、自己的網段 MED 調到最大；`include-local` 全部收回）、`(maint-mode)` 提示、`show system mode` / `show maintenance profile`、進出維護模式的快照與 `show snapshots compare`；背景流量原本走的線路斷了（重開機、關機、shutdown、拔線）或整條不通，就記一筆「被切斷」，`reload` 時提醒。沒有自訂 profile、shutdown 模式、timeout、OSPF 的 isolate | ✅ |
 | ECMP 的雜湊與 DLB | Nexus 照 `ip load-sharing address …` 指定的欄位與每台自己的 universal-id 算雜湊（預設連第四層的埠一起算；IOS 維持只看位址）；`show ip load-sharing`、`show routing hash`。RoCE 的每個 QP 有自己的 UDP 來源埠（照兩端的 QP 編號算，和 Linux 核心同一個算法），各自被雜湊；主機上 `NCCL_IB_QPS_PER_CONNECTION` 決定一條連線開幾個、`rdma res show qp` 看得到。`hardware profile dlb`（Nexus 9364C-GX，要重新開機）：flowlet 把流放到最不忙的出口，per-packet 平均分散但 RDMA 會亂序。訓練流量算進流量熱圖與介面的計數器。沒有模擬真正的雜湊演算法、flowlet 的時間、static-pinning（engine/ecmp.js、engine/nxecmp.js、engine/roce.js） | ✅ |
 | 每一路電的容量 | 機櫃自己的 A、B 兩路 PDU（三相 415 V，16 / 32 / 63 A）：負載超過額定斷路器就跳脫並記住，要人去復歸；跳了之後負載壓到另一路，可能連鎖。GPU 伺服器四個電源供應器（有電的要夠供應整台）、閒置 1.6 kW / 訓練中 5.2 kW；斷電過的設備電回來要重新開機，開機時只用閒置的電。機櫃立面圖顯示每一路的負載、跳脫與復歸，檢查「一路斷電時另一路要扛多少」；`ipmitool`。斷路器是超過就立刻跳，沒有模擬啟動突波與三相不平衡（engine/power.js、engine/rack.js） | ✅ |
 | VXLAN / EVPN | VTEP、VNI、第二層的虛擬鏈路、BGP 的 l2vpn evpn address-family | ⬜ |
@@ -541,4 +543,5 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 4. 無損乙太網路 → 22-3（已完成）。
 5. ECMP 的雜湊與每條流的頻寬 → 22-4、21-2（都已完成）。21-2 的規模照畫得出來的做：六台 25G 的伺服器配兩條 25G 的上行就是 3:1，48 個埠接滿的算法放在觀察題。查證過的語法：NX-OS 10.5 的 Unicast Routing Configuration Guide —— `ip load-sharing address { destination port destination | source-destination [ port source-destination ] | source } [ universal-id ] [ rotate ] [ concatenation ]`、`show ip load-sharing`、`show routing hash <來源> <目的> [<來源埠> <目的埠>] [vrf]`（範例輸出只到 for route: 那一行，底下的路由是照 NX-OS 的 show ip route 格式補的）、`hardware profile dlb` 與底下的 `dlb-interface`、`mode flowlet | per-packet`、`flowlet-aging`、`dre-thresholds`、`mac-address`（CloudScale 的 9300-FX3 / GX / GX2 / H1 / H2R，要重新開機）。`show hardware profile dlb` 文件只說有哪四個欄位（Configured / Applied 的介面清單與模式），沒有範例輸出：畫面的排版是自己排的。
 6. 400G 與電力的容量 → 22-5、22-6（都已完成）。NX-OS 的 `fec ?` 選項（auto、fc-fec、off、rs-cons16、rs-fec、rs-ieee）與 `show interface fec` 的欄位（Name / Ifindex / Admin-fec / Oper-fec / Status / Speed / Type）查過 Interfaces Configuration Guide 10.5 與社群的輸出；每一欄的寬度與 Oper-fec 的大小寫是照社群貼出來的輸出排的。
-7. VXLAN / EVPN → 21-4、21-5、22-8（工程最大，放最後）。
+7. 不中斷的維護 → 21-3（已完成）。查證過的語法與輸出：NX-OS 10.5 的 System Management Configuration Guide（Graceful Insertion and Removal）—— `system mode maintenance [dont-generate-profile | timeout | shutdown | on-reload reset-reason]`、提示 `Do you want to continue (y/n)? [no]`、`Generating a snapshot before going into maintenance mode`、`Applying : …`、`Maintenance mode operation successful.`、`The after_maintenance snapshot will be generated in 120 seconds`、`show system mode` 的 `System Mode: Maintenance`、`(maint-mode)` 提示、「想讓維護模式跨過重開機要 copy running-config startup-config」、BGP 的 isolate 預設只收回學來的路由（自己的網段 MED 調到最大），`include-local` 才全部收回；`show snapshots` 的三欄與 `compare … summary` 的 basic summary / interfaces 兩段照文件的範例。文件範例裡省略的列（ipv4 paths）與 system-internal-snapshot 這個說明文字是照記憶補的，沒有逐字查到。
+8. VXLAN / EVPN → 21-4、21-5、22-8（工程最大，放最後）。

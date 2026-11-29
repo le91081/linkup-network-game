@@ -286,6 +286,8 @@ console.log('\nCLI 設定指令');
       if (lv.reelect) { for (const x of Object.values(s2.devices).filter((y) => y.rt && y.rt.ospf)) type(s2, x.id, ['clear ip ospf process', 'yes']); recompute(s2); }
       // 有些設定要存檔、重新開機才生效（Catalyst 2960 的 system mtu jumbo）：工程師貼完也會這樣做
       if ((lv.pasteReload || []).includes(d.id)) { type(s2, d.id, ['write memory', 'reload', '']); recompute(s2); }
+      // 把設備換成全新的那一刻，經過它的連線當然會斷：那是這個測試自己造成的，不算在關卡的「有沒有切斷連線」裡
+      delete s2.dyn.outages;
       const got = runningConfig(s2, s2.devices[d.id]);
       const a = want.filter(keep), b = got.filter(keep);
       n++;
@@ -7233,6 +7235,147 @@ console.log('\n資料中心：BGP 多路徑、NX-OS 的 BGP 語法、GPU 伺服�
       s2.answers = { reach: ['aoc', 'smf'], watts: '320' };
       ok(sim.evaluate(s2, lv2.objectives).every((r) => r.pass), '22-5 的另一種做法：AOC、單模光纖加 DR4、往 Spine-3 兩端換成 FR4（LC 接頭，不用管 MPO 的極性）、網路卡明確設成 rs');
     }
+  }
+}
+
+console.log('\n資料中心：維護模式（GIR）、BGP isolate、連線有沒有被切斷');
+{
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const sim = await import('../src/engine/sim.js');
+  const { makeDevice: D, makeState: MS } = await import('../src/engine/model.js');
+  const { transitFlows } = await import('../src/engine/ops.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  // 每下一個指令只重新計算一次（不快轉）：重開機、引流的先後順序才看得出來
+  const tools = (s) => {
+    const sessions = new Map();
+    const sess = (dv) => { if (!sessions.has(dv)) { sessions.set(dv, iosSession(() => s.devices[dv], () => s)); sessions.get(dv).exec('enable'); } return sessions.get(dv); };
+    const run = (dv, line) => { const out = []; const r = iosRun({ state: s }, dv, sess(dv), line, (l) => out.push(l)); if (r && r.changed) sim.recompute(s); return out; };
+    const cli = (dv, lines) => lines.flatMap((l) => run(dv, l)).join('\n');
+    const rc = (dv) => [].concat(runningConfig(s, s.devices[dv])).join('\n');
+    const prompt = (dv) => sess(dv).prompt();
+    const relogin = (dv) => sessions.delete(dv);
+    return { cli, rc, prompt, relogin };
+  };
+  const fresh = () => { const lv = LEVELS.find((x) => x.id === 'l199'), s = lv.setup(); return { lv, s, ...tools(s), passes: () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join(''), why: (n) => sim.evaluate(s, lv.objectives)[n].reason || '' }; };
+  const via = (s) => s.flows.map((f) => (f.rt.mbps >= 1900 ? f.rt.via.filter((x) => /^s/.test(x)).join('+') : 'X')).join(',');
+  const cuts = (s) => (s.dyn.outages || []).map((o) => `${o.id}:${o.how}${o.dev ? '@' + o.dev : ''}`).join(' ');
+  const boot = (s) => { sim.settle(s); sim.settle(s); };
+  {
+    const { s, cli, passes } = fresh();
+    ok(via(s) === 's1,s2,s2,s1' && s.flows.every((f) => f.rt.via.length === 3) && transitFlows(s, 's2').join() === '交易連線 Web-1 → DB-2,交易連線 Web-2 → DB-1' && transitFlows(s, 's1').length === 2 && transitFlows(s, 'l1').length === 4 && transitFlows(s, 'web1').length === 0,
+      '開場：四條交易連線兩條走 Spine-1、兩條走 Spine-2（來回同一台）；f.rt.via 記下中途經過的設備');
+    ok(passes() === '00000' && !cuts(s) && !/AS_PATH loop/.test(cli('s2', ['show ip bgp summary'])) && /System Mode: Normal/.test(cli('s2', ['show system mode'])),
+      '開場五個目標都還沒過；Spine 把 Leaf 送回來的路當成迴圈丟掉是正常的（自己本來就有路），show ip bgp summary 不再提');
+  }
+  {
+    // 沒有引流就重開機：連線被切斷
+    const { s, cli, passes, why } = fresh();
+    const out = cli('s2', ['reload', '']);
+    ok(/重開機的那一刻還有 2 條流量正從這台經過，被切斷了：交易連線 Web-1 → DB-2、交易連線 Web-2 → DB-1/.test(out) && cuts(s) === 'tx12:boot@s2 tx21:boot@s2' && via(s) === 's1,s1,s1,s1',
+      '直接 reload：CLI 提醒有兩條流量被切斷；state.dyn.outages 記下那兩條（另外兩條本來就走 Spine-1，沒事）；之後 ECMP 改走 Spine-1');
+    ok(/Spine-2 還在開機/.test(why(1)) && /Spine-2 重新開機的那一刻，還有 2 條連線正走那條路，被切斷了：交易連線 Web-1 → DB-2、交易連線 Web-2 → DB-1。.*按「重置」重新來過/.test(why(2)), '關卡的說明：哪兩條、什麼時候被切斷的');
+    boot(s);
+    ok(passes() === '01001' && s.dyn.clk.s2.boots === 1 && via(s) === 's1,s2,s2,s1' && s.dyn.outages.length === 2, '開機回來流量自己分回去（原本的路都還在，不算切斷），但已經發生的中斷留在紀錄裡：第三個目標過不了');
+  }
+  {
+    // 其他會切斷連線的動作：關機、關掉介面、把路由收光
+    const a = fresh();
+    a.s.down = { s2: true }; sim.recompute(a.s);
+    ok(cuts(a.s) === 'tx12:off@s2 tx21:off@s2' && /Spine-2 關機的那一刻/.test(a.why(2)), '按電源鈕關機：一樣是切斷');
+    const b = fresh();
+    b.cli('l1', ['configure terminal', 'interface ethernet 1/50', 'shutdown', 'end']);
+    ok(cuts(b.s) === 'tx12:link tx21:link' && /^(l1:Eth1\/50|s2:Eth1\/1)$/.test(b.s.dyn.outages[0].link) && /那條線路斷掉的那一刻/.test(b.why(2)) && via(b.s) === 's1,s1,s1,s1', '把還有流量的上行 shutdown：切斷（記下是哪一條線）');
+    const c = fresh();
+    c.cli('s1', ['configure terminal', 'router bgp 65000', 'isolate', 'end']);
+    ok(!cuts(c.s) && via(c.s) === 's2,s2,s2,s2', '只隔離 Spine-1：流量全部改走 Spine-2，沒有切斷');
+    c.cli('s2', ['configure terminal', 'router bgp 65000', 'isolate', 'end']);
+    ok(cuts(c.s) === 'tx11:blocked tx12:blocked tx21:blocked tx22:blocked' && via(c.s) === 'X,X,X,X' && /路由被收光、整條不通的那一刻，還有 4 條連線/.test(c.why(2)), '兩台 Spine 都隔離：沒有路了，四條都斷');
+    const d = fresh();
+    d.s.flows[1].on = false; sim.recompute(d.s);
+    d.s.down = { s2: true }; sim.recompute(d.s);
+    d.s.flows[1].on = true; sim.recompute(d.s);
+    ok(cuts(d.s) === 'tx21:off@s2', '已經停掉的流量不算被切斷（之後重新開始也不算）');
+  }
+  {
+    // 正確的做法（不存檔）：維護模式 → 確認 → reload，開機回來是 Normal
+    const { s, cli, rc, prompt, relogin, passes } = fresh();
+    cli('s2', ['configure terminal']);
+    const ask = cli('s2', ['system mode maintenance']);
+    ok(/^Following configuration will be applied:\n\nrouter bgp 65000\n {2}isolate\n\nDo you want to continue \(y\/n\)\? \[no\] $/.test(ask) && prompt('s2') === '' && /Maintenance mode operation aborted\./.test(cli('s2', ['n'])) && !s.devices.s2.mmode && prompt('s2') === 'Spine-2(config)#',
+      'system mode maintenance：先列出會套用的設定再問；答 n 就取消');
+    cli('s2', ['system mode maintenance']);
+    const done = cli('s2', ['y']);
+    ok(/Generating a snapshot before going into maintenance mode\n\nStarting to apply commands\.\.\.\n\nApplying : router bgp 65000\nApplying : {3}isolate\n\nMaintenance mode operation successful\./.test(done) && s.devices.s2.mmode === true && s.devices.s2.bgp.isolate === true
+      && prompt('s2') === 'Spine-2(maint-mode)(config)#' && /System is already in maintenance mode\./.test(cli('s2', ['system mode maintenance'])) && /沒有做/.test(cli('s2', ['system mode maintenance shutdown'])),
+      '答 y：拍快照、套用 isolate；命令列的提示多了 (maint-mode)；再下一次說已經在維護模式；shutdown 等選項沒有做');
+    cli('s2', ['end']);
+    ok(prompt('s2') === 'Spine-2(maint-mode)#' && /System Mode: Maintenance/.test(cli('s2', ['show system mode'])) && /^router bgp 65000\n {2}router-id 10\.255\.0\.2\n {2}isolate$/m.test(rc('s2'))
+      && /\[Normal Mode\]\nrouter bgp 65000\n {2}no isolate\n\n\[Maintenance Mode\]\nrouter bgp 65000\n {2}isolate/.test(cli('s2', ['show maintenance profile'])) && /^\[Maintenance Mode\]\nrouter bgp 65000\n {2}isolate$/.test(cli('s2', ['show maintenance profile maintenance-mode']))
+      && /^before_maintenance {8}\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d \d{4} {2}system-internal-snapshot$/m.test(cli('s2', ['show snapshots'])),
+      'show system mode、running-config 的 isolate、show maintenance profile、show snapshots（before_maintenance）');
+    const sum = cli('l1', ['show ip bgp summary']);
+    ok(/^10\.0\.2\.0 .* 0$/m.test(sum) && /^10\.0\.1\.0 .* 1$/m.test(sum) && via(s) === 's1,s1,s1,s1' && !cuts(s) && transitFlows(s, 's2').length === 0 && s.devices.s2.rt.bgp.peers.every((p) => p.state === 'Established' && p.pfx === 1)
+      && s.devices.l1.rt.routes.filter((r) => r.type === 'B' && !r.bad).map((r) => r.iface.id).join() === 'Eth1/49',
+      'Leaf-1 看到的 Spine-2：鄰居關係還在，收到 0 筆；流量全部改走 Spine-1，沒有切斷；Spine-2 自己還是收得到路由');
+    ok(passes() === '00000', '還沒重開機：目標都還沒過');
+    const out = cli('s2', ['reload', 'no', '']);
+    ok(!/被切斷/.test(out) && !cuts(s) && s.rt.booting.s2 === 240 && passes() === '00100', '引流之後才 reload：沒有流量經過，沒有切斷（第三個目標先過了）');
+    boot(s); relogin('s2');
+    ok(!s.devices.s2.mmode && !s.devices.s2.bgp.isolate && prompt('s2') === 'Spine-2#' && /System Mode: Normal/.test(cli('s2', ['show system mode'])) && via(s) === 's1,s2,s2,s1' && !cuts(s) && s.dyn.clk.s2.boots === 1
+      && /before_maintenance/.test(cli('s2', ['show snapshots'])),
+      '沒存檔：開機回來是 Normal，BGP 一建立流量就分回來了（快照存在 bootflash，重開機不會消失）');
+    s.answers = { nbr: 'est0', boot: 'normal' };
+    ok(passes() === '11111', '不存檔的做法也過關（startup-config 裡本來就沒有維護模式）');
+    s.answers = { nbr: 'idle', boot: 'maint' };
+    ok(passes() === '01101', '兩題觀察題答錯');
+  }
+  {
+    // 比較穩的做法：存檔，開機回來還在維護模式，檢查過再放流量
+    const { s, cli, prompt, relogin, passes, why } = fresh();
+    cli('s2', ['configure terminal', 'system mode maintenance', 'y', 'end', 'copy running-config startup-config', 'reload', '']);
+    boot(s); relogin('s2');
+    ok(s.devices.s2.mmode && prompt('s2') === 'Spine-2(maint-mode)#' && via(s) === 's1,s1,s1,s1' && !cuts(s) && s.devices.s2.rt.bgp.peers.every((p) => p.state === 'Established') && /Spine-2 還在維護模式/.test(why(4)),
+      '存檔之後 reload：開機回來還是 Maintenance，鄰居都連上了但沒有流量');
+    ok(/% Snapshot after_maintenance not found\n.*要等離開維護模式/.test(cli('s2', ['show snapshots compare before_maintenance after_maintenance'])), '還在維護模式：after_maintenance 還沒有');
+    // 維護的時候順手把一條上行關掉了（忘了打開）
+    cli('s2', ['configure terminal', 'interface ethernet 1/2', 'shutdown', 'exit']);
+    const leave = cli('s2', ['no system mode maintenance']) + '\n' + cli('s2', ['y']);
+    ok(/Following configuration will be applied:\n\nrouter bgp 65000\n {2}no isolate\n\nDo you want to continue \(y\/n\)\? \[no\] \n\nStarting to apply commands\.\.\.\n\nApplying : router bgp 65000\nApplying : {3}no isolate\n\nMaintenance mode operation successful\.\n\nThe after_maintenance snapshot will be generated in 120 seconds\nAfter that time, please use 'show snapshots compare before_maintenance after_maintenance' to check the health of the system/.test(leave)
+      && !s.devices.s2.mmode && prompt('s2') === 'Spine-2(config)#' && /System is already in normal mode\./.test(cli('s2', ['no system mode maintenance'])),
+      'no system mode maintenance：套用 no isolate，120 秒後拍 after_maintenance');
+    cli('s2', ['end']);
+    ok(/還要 120 秒/.test(cli('s2', ['show snapshots'])) && /% Snapshot after_maintenance not found\n.*還要 120 秒/.test(cli('s2', ['show snapshots compare before_maintenance after_maintenance summary'])) && sim.pendingOf(s).some((p) => p.kind === 'snapshot'), '120 秒還沒到：快照還沒拍（時鐘旁看得到在等）');
+    sim.settle(s);
+    const cmp = cli('s2', ['show snapshots compare before_maintenance after_maintenance summary']);
+    ok(/^feature {25}before_maintenance {2}after_maintenance {3}changed$/m.test(cmp) && /^# of eth interfaces up {16}2 {19}1 {13}\*$/m.test(cmp) && /^# of eth interfaces down {14}31 {18}32 {12}\*$/m.test(cmp) && /^# of ipv4 routes vrf default {10}6 {19}3 {13}\*$/m.test(cmp)
+      && /^# of eth interfaces {19}33 {18}33 {12}$/m.test(cmp) && /BGP 的鄰居：維護前 2 個 Established，之後 1 個/.test(cmp) && !/真的設備不加 summary/.test(cmp) && /真的設備不加 summary/.test(cli('s2', ['show snapshots compare before_maintenance after_maintenance'])),
+      'show snapshots compare：少了一條上行、路由少了三筆，變動的那幾列有 *');
+    ok(/Leaf-1 往 Spine-2 的上行沒有流量|速率不對|不通/.test(why(4)) || via(s) !== 's1,s2,s2,s1', '少一條上行：Spine-2 到不了 Leaf-2，流量沒有回來');
+    cli('s2', ['configure terminal', 'interface ethernet 1/2', 'no shutdown', 'end']);
+    sim.settle(s);
+    ok(via(s) === 's1,s2,s2,s1' && !cuts(s) && /startup-config 裡還是維護模式/.test(why(4)), '上行打開、流量回來了；但 startup-config 裡還是維護模式');
+    cli('s2', ['copy running-config startup-config']);
+    s.answers = { nbr: 'est0', boot: 'normal' };
+    ok(passes() === '11111', '存檔之後五個目標都通過');
+  }
+  {
+    // isolate 的細節：自己發出的網段照送（MED 最大）；include-local 才全部收回來
+    const { s, cli, rc } = fresh();
+    cli('l2', ['configure terminal', 'router bgp 65102', 'isolate', 'end']);
+    const t = (dv) => s.devices[dv].rt.bgp.table.filter((r) => r.net === parseIp('10.1.2.0'));
+    ok(t('s1').length === 1 && t('s1')[0].med === 4294967295 && via(s) === 's1,s2,s2,s1' && !cuts(s) && /^ {2}isolate$/m.test(rc('l2')) && !s.devices.l2.mmode && /System Mode: Normal\n.*手動下了 isolate/.test(cli('l2', ['show system mode'])),
+      'Leaf 手動 isolate：自己的網段還是發布出去（MED 調到最大），唯一的路還在，連線沒有斷；系統模式還是 Normal');
+    cli('l2', ['configure terminal', 'router bgp 65102', 'isolate include-local', 'end']);
+    ok(t('s1').length === 0 && via(s) === 'X,X,X,X' && /^ {2}isolate include-local$/m.test(rc('l2')) && cuts(s).split(' ').every((x) => /blocked/.test(x)), 'isolate include-local：連自己的網段也收回來，後面的伺服器就到不了');
+    cli('l2', ['configure terminal', 'router bgp 65102', 'no isolate', 'end']);
+    ok(t('s1').length === 1 && !t('s1')[0].med && via(s) === 's1,s2,s2,s1' && !/isolate/.test(rc('l2')), 'no isolate：放回去');
+    // IOS 沒有這些指令
+    const s2 = MS([D('isr4331', 'r', { name: 'R' })], []);
+    sim.recompute(s2);
+    const T = tools(s2);
+    ok(/NX-OS 的指令/.test(T.cli('r', ['configure terminal', 'system mode maintenance'])) && /NX-OS 的指令/.test(T.cli('r', ['router bgp 65001', 'isolate'])) && !s2.devices.r.mmode && !(s2.devices.r.bgp || {}).isolate
+      && /Nexus 才有/.test(T.cli('r', ['end', 'show system mode'])), 'IOS 的路由器沒有維護模式與 isolate');
   }
 }
 

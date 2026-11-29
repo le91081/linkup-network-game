@@ -45,6 +45,7 @@ import { showVpc, showVpcKeepalive, showVpcConsistency } from './cli-vpc.js';
 import { showPfc, showQueuing, showPfcQueue, showNxPolicy, showPolicySystem, showNxClassMap } from './cli-roce.js';
 import { showLoadSharing, showRoutingHash, showDlb, showReloadPending } from './cli-ecmp.js';
 import { showFec } from './cli-fec.js';
+import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
 import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs } from '../engine/ios.js';
 import { ipMtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
@@ -59,6 +60,7 @@ const isTunIf = (i) => i.bind && i.bind.t === 'gre';
 const isSw = (d) => !!d.sw && d.sw.mode === 'vlan';
 const dotMac = (m) => m.replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
 const RX_ROUTING_HASH = /^sh(?:o(?:w)?)?\s+routing\s+(?:ip\s+)?hash(?:\s+(.*))?$/i;
+const RX_SNAP_COMPARE = /^sh(?:o(?:w)?)?\s+snap(?:s(?:h(?:o(?:t(?:s)?)?)?)?)?\s+comp(?:a(?:r(?:e)?)?)?\s+(\S+)\s+(\S+)(?:\s+(sum\w*))?$/i;
 const hms = (s) => { s = Math.max(0, Math.floor(s)); return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':'); };
 const upText = (s) => {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
@@ -951,6 +953,11 @@ const SHOW = {
   'show interface fec': (st, d) => showFec(st, d),
   'show hardware profile dlb': (st, d) => showDlb(st, d),
   'show system config reload-pending': (st, d) => showReloadPending(st, d),
+  'show system mode': (st, d) => showSystemMode(st, d),
+  'show maintenance profile': (st, d) => showMaintProfile(st, d),
+  'show maintenance profile maintenance-mode': (st, d) => showMaintProfile(st, d, 'maintenance-mode'),
+  'show maintenance profile normal-mode': (st, d) => showMaintProfile(st, d, 'normal-mode'),
+  'show snapshots': (st, d) => showSnapshots(st, d),
   'show port-channel summary': (st, d) => SHOW['show etherchannel summary'](st, d),
   'show switch detail': (st, d) => showSwitchDetail(st, d),
   'show switch stack-ports': (st, d) => showStackPorts(st, d),
@@ -2169,6 +2176,9 @@ function showOrPing(app, devId, line, print) {
     // show routing hash <來源> <目的> [<來源埠> <目的埠>] [vrf <名稱>]：這一條流會被雜湊到哪一條路
     const rh = line.trim().match(RX_ROUTING_HASH);
     if (rh) { showRoutingHash(st, d, rh[1] || '').forEach(hint); return true; }
+    // show snapshots compare <快照 1> <快照 2> [summary]：維護前後的對照
+    const sc = line.trim().match(RX_SNAP_COMPARE);
+    if (sc) { showSnapCompare(st, d, sc[1], sc[2], !!sc[3]).forEach(hint); return true; }
   }
   // show archive config differences [A [B]]、show archive log config all | user <名稱>
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && (tok[1] || '').length >= 3 && 'archive'.startsWith(tok[1]) && tok[2] && tok[2].length >= 3) {

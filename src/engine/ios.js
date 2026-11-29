@@ -16,7 +16,8 @@ import { transfer, configFile, ensureFlash, flashFree, flashPath, fsName, IMAGES
 import { recompute, ospfOn, ikeVer, isTun, tunMode, transact } from './sim.js';
 import { parseMethods, METHOD_TEXT, aaaAuthorize, aaaAccount } from './aaa.js';
 import { tpOf, urlTarget, caCert, validityError, issue, certHex, hexCert } from './pki.js';
-import { logEvent, markReboot, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock } from './ops.js';
+import { logEvent, markReboot, transitFlows, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock } from './ops.js';
+import { girCommands, inMaint } from './nxgir.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
 import { NXE_PROMPT, NXE_HELP, nxeCommands, nxeLines } from './nxecmp.js';
@@ -44,7 +45,7 @@ const ripVers = (v) => { const l = [...new Set(String(v || '').split(/\s+/).filt
 /** 這台設備是不是跑 IOS（有 running / startup 兩份設定） */
 export const isIos = (dev) => !dev.locked && CATALOG[dev.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind);
 // fw（正在跑的韌體）與 flash 裡的檔案不是設定：重新開機、還原設定都不會動到它們
-const KEEP = new Set(['id', 'model', 'kind', 'pos', 'ports', 'rt', 'startup', 'locked', 'note', 'fw', 'flash', 'fwNext', 'install']);
+const KEEP = new Set(['id', 'model', 'kind', 'pos', 'ports', 'rt', 'startup', 'locked', 'note', 'fw', 'flash', 'fwNext', 'install', 'snapshots', 'snapDue']);
 const snapshot = (dev) => JSON.stringify(Object.fromEntries(Object.entries(dev).filter(([k]) => !KEEP.has(k))), (k, v) => (k === 'rt' ? undefined : v));
 /** write memory：把目前的設定存成 startup-config */
 export function saveStartup(dev) { dev.startup = snapshot(dev); }
@@ -523,7 +524,7 @@ const HELP = {
   exec: ['configure terminal    進入設定模式', 'show ...              查看狀態（輸入 show ? 列出全部）', 'ping <IP>             測試連線',
     'write memory          把 running-config 存成 startup-config（沒存檔的設定重新開機後會消失）', 'reload                重新開機，回到 startup-config'],
   config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
-    'router ospf 1', 'router bgp <AS>', 'route-map / ip prefix-list / ip as-path access-list', 'ip dhcp pool <名稱> / ip dhcp excluded-address <起> <迄>', 'ip nat inside source list 1 interface <介面> overload',
+    'router ospf 1', 'router bgp <AS>', 'system mode maintenance / no system mode maintenance（Nexus：維護之前先把流量引走；router bgp 底下也可以單獨下 isolate）', 'route-map / ip prefix-list / ip as-path access-list', 'ip dhcp pool <名稱> / ip dhcp excluded-address <起> <迄>', 'ip nat inside source list 1 interface <介面> overload',
     'ip nat inside source static <內部 IP> <公用 IP>', 'ip access-list extended <名稱>', 'spanning-tree vlan <清單> priority <值>',
     'ip dhcp snooping / ip arp inspection vlan <清單>', 'line vty 0 4', 'ntp server / logging host / snmp-server community', 'archive → path flash:<名稱> / maximum <n> / write-memory / log config → logging enable / notify syslog / hidekeys', 'cdp run / no cdp run / lldp run / cdp timer / lldp timer', 'class-map / policy-map（QoS）', 'mls qos（Catalyst 2960）', 'do <show 指令>、end、exit'],
   if: ['ip address <IP> <遮罩> | ip address dhcp', 'shutdown / no shutdown', 'switchport mode access|trunk|dynamic auto|dynamic desirable', 'switchport nonegotiate', 'switchport voice vlan <ID>', 'no cdp enable / no lldp transmit / no lldp receive', 'service-policy input | output <政策>', 'mls qos trust dscp | cos | device cisco-phone', 'auto qos voip cisco-phone', 'power inline auto | never', 'switchport access vlan <ID>',
@@ -711,6 +712,8 @@ export function iosSession(getDev, getState, who = null) {
   const NXQ = nxqCommands({ dev, err, S, each, enter: (m, c) => enter(m, c) });
   // NX-OS 的 ECMP：ip load-sharing 與 hardware profile dlb（指令表在 nxecmp.js）
   const NXE = nxeCommands({ dev, err, enter: (m, c) => enter(m, c) });
+  // NX-OS 的維護模式（GIR）：system mode maintenance 與 BGP 的 isolate（指令表在 nxgir.js）
+  const GIR = girCommands({ dev, err, S, getState });
   const IF = [
     ...NXQ.ifc,
     ['description <...>', ([t]) => each((x) => { if (x.pc) x.pc.desc = t; else if (x.iface) x.iface.desc = t; })],
@@ -1496,6 +1499,7 @@ export function iosSession(getDev, getState, who = null) {
   const CONFIG = [
     ...NXQ.config,
     ...NXE.config,
+    ...GIR.config,
     ['hostname <name>', ([name]) => {
       // 真的 IOS：開頭要是字母、結尾是字母或數字，中間只能有字母、數字與連字號，最長 63 個字
       if (!/^[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(name)) return err('% Hostname contains one or more illegal characters.（主機名稱開頭要是英文字母，只能用英文字母、數字與連字號，最長 63 個字）');
@@ -3864,6 +3868,7 @@ export function iosSession(getDev, getState, who = null) {
       ['router-id <ip>', ([ip]) => (parseIp(ip) == null ? err('用法：router-id <A.B.C.D>') : void (dev().bgp.rid = ip))],
       ['bestpath as-path multipath-relax', () => { dev().bgp.relax = true; }],
       ['no bestpath as-path multipath-relax', () => { delete dev().bgp.relax; }],
+      ...GIR.bgp,
       ['neighbor <ip>', ([ip]) => { if (parseIp(ip) == null) return err('用法：neighbor <IP 位址>'); if (!isNexus(dev())) return err(`% Incomplete command.（IOS 的寫法是 neighbor ${ip} remote-as <AS>）`); enter('nxbgpnbr', ip); return undefined; }],
       ['bgp router-id <ip>', ([ip]) => (parseIp(ip) == null ? err('用法：bgp router-id <A.B.C.D>') : void (dev().bgp.rid = ip))],
       ['no bgp router-id [...]', () => { delete dev().bgp.rid; }],
@@ -4350,10 +4355,13 @@ export function iosSession(getDev, getState, who = null) {
   };
 
   const doReload = (out) => {
+    // 重開機的那一刻還有流量從這台經過：正在路上的封包會被丟掉，那些連線就斷了（維護之前要先把流量引走）
+    const cut = transitFlows(getState(), dev().id);
     restoreStartup(dev());
     markReboot(getState(), dev().id); // 記憶體裡的表（ARP、MAC、紀錄…）全部消失，時鐘也重新開始
     S.mode = 'exec'; S.cur = null; S.pending = null;
     out.push('', '*** 設備重新開機中 ***', '', `${hostName(dev())} 大約 ${bootTime(dev())} 秒後開機完成，設定會從 startup-config 載入。這段時間它和關機沒有兩樣。`);
+    if (cut.length) out.push(`（重開機的那一刻還有 ${cut.length} 條流量正從這台經過，被切斷了：${cut.slice(0, 4).join('、')}${cut.length > 4 ? '…' : ''}。維護之前要先把流量引走，確認沒有流量再動手）`);
     return { out, changed: true, reloaded: true };
   };
 
@@ -5005,7 +5013,7 @@ export function iosSession(getDev, getState, who = null) {
   return {
     exec,
     complete,
-    prompt: () => ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? 'rommon 1 >' : S.pending ? '' : hostName(dev()) + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : PROMPT[S.mode])),
+    prompt: () => ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? 'rommon 1 >' : S.pending ? '' : hostName(dev()) + (inMaint(dev()) ? '(maint-mode)' : '') + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : PROMPT[S.mode])),
     get pending() { return S.pending; },
     help: () => HELP[S.mode] || [],
     get mode() { return S.mode; },
@@ -5032,6 +5040,7 @@ function nxBgpLines(dev) {
   const b = dev.bgp, o = [`router bgp ${b.asn}`];
   if (b.rid) o.push(`  router-id ${b.rid}`);
   if (b.relax) o.push('  bestpath as-path multipath-relax');
+  if (b.isolate) o.push(b.isolate === 'all' ? '  isolate include-local' : '  isolate');
   o.push('  address-family ipv4 unicast');
   for (const x of b.networks) o.push(`    network ${fmtIp(x.net)}/${x.bits}`);
   for (const r of b.redist || []) o.push('   ' + redistLine(r, 'bgp'));

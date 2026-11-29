@@ -36,6 +36,7 @@ import * as DG from './panel-diag.js';
 import * as OPS from './panel-ops.js';
 import * as V from './panel-voice.js';
 import { bgpCard } from './panel-bgp.js';
+import { girCard } from './panel-gir.js';
 import * as TR from './panel-track.js';
 import * as VZ from './panel-virt.js';
 import * as LTM from './panel-ltm.js';
@@ -463,6 +464,8 @@ function routesTab(ctx, body) {
   }
   const bc = bgpCard(ctx);
   if (bc) body.append(bc);
+  const gc = girCard(ctx);
+  if (gc) body.append(gc);
   for (const c of [redistCard(ctx), pbrCard(ctx)]) if (c) body.append(c);
   body.append(routeTable(ctx));
   if (ctx.state.v6 && dev.kind === 'router') M.v6Routes(ctx, body);

@@ -262,6 +262,128 @@ export const LEVELS98 = [
     recap: ['超額訂閱比 = 下行總頻寬 ÷ 上行總頻寬。平常靠「不會同時用」撐著；備份、複寫、訓練這種同時全速的流量會把它打回原形。', '加上行時，同一組等價路徑要用同樣速率的線（ECMP 不看頻寬）；容量要連一條上行故障的情況一起算。'],
   },
   {
+    id: 'l199', chapter: 21, title: '維護一台 Spine，一條連線都不能斷', subtitle: '先把流量引走再動手：NX-OS 的維護模式（BGP isolate）、確認沒有流量才重開機、回來檢查過再放流量',
+    tags: ['維護', 'GIR', 'BGP', 'isolate', 'Spine-Leaf', 'ECMP', 'Nexus', 'reload'],
+    brief: 'Spine-2 今晚要重新開機一次（韌體升級的最後一步）。兩台 Spine 平常各扛一半的流量：四條交易系統的連線從 Web 伺服器連到資料庫，其中兩條（Web-1 → DB-2、Web-2 → DB-1）正走 Spine-2。直接重開機，那兩條連線上正在送的封包就丟了，交易系統會報錯。請讓 Spine-2 重新開機，過程中沒有任何一條連線被切斷；維護完成之後，兩台 Spine 要回到一起分擔流量的狀態。',
+    given: [
+      ['架構', 'eBGP underlay：Spine-1、Spine-2 是 AS 65000 · Leaf-1 是 65101（Web-1、Web-2）· Leaf-2 是 65102（DB-1、DB-2）· 每台 Leaf 的 maximum-paths 是 4'],
+      ['流量', '四條交易連線：Web-1、Web-2 各連 DB-1 與 DB-2（TCP 5432，每條約 2 Gbps），照來源埠雜湊到兩台 Spine，來回走同一台'],
+      ['要做的事', 'Spine-2 重新開機一次（reload）'],
+      ['規範', '動手的那一刻，Spine-2 上不能有流量經過 · 維護結束後 Spine-2 回到正常模式，並且存檔'],
+    ],
+    learn: [
+      { t: '為什麼不能直接重開', d: '設備一斷電，正在它身上轉送的封包就沒了；鄰居要等介面掉下來、把路由撤掉、ECMP 重新分配，這中間送過去的封包全部被丟掉。就算只有幾百毫秒，對交易系統就是一批逾時與重試。有備援的架構不代表「隨時拔掉哪一台都沒事」，只代表「可以安排它不在的時候沒事」。' },
+      { t: '先引走，再動手 (drain)', d: '維護之前先讓這台設備「還活著、但沒有人把流量送給它」。做法是讓它不再把學到的路由發布給鄰居：鄰居算路徑時就不會經過它，ECMP 自動把流量改走另一台。這時它的介面還是亮的、BGP 的鄰居關係也還在 —— 正在路上的封包照樣送得完，新的流量已經不來了。' },
+      { t: 'NX-OS 的維護模式 (GIR)', d: 'system mode maintenance（Graceful Insertion and Removal）會對每個路由協定下 isolate。router bgp 底下的 isolate：從別人學來的路由全部收回去，鄰居關係維持 Established；自己發出的網段照送，但 MED 調到最大，變成最差的一條路。命令列的提示會多出 (maint-mode)，show system mode 看現在是 Normal 還是 Maintenance。維護完成後 no system mode maintenance 把它放回去。' },
+      { t: '確認沒有流量才動手', d: '下完指令不代表流量已經走光：先看。Leaf 上 show ip bgp summary（這台 Spine 那一列還連著，但收到 0 筆）、show ip route 往別的機櫃只剩一個下一站；流量熱圖上往它的線沒有流量。確認之後才 reload。' },
+      { t: '回來檢查過，再放流量', d: 'isolate 寫在 running-config 裡：沒有存檔就重開機，開機回來是正常模式，BGP 一建立就開始收流量，來不及檢查。進維護模式之後先存檔（copy running-config startup-config），開機回來還是 Maintenance：確認鄰居都連上、路由都收齊，再離開維護模式，最後再存一次檔。進出維護模式時系統各拍一張快照，show snapshots compare before_maintenance after_maintenance 對照維護前後少了什麼。' },
+      { t: '其他引流的方法', d: '沒有維護模式的設備，用路由政策達到同樣的效果：BGP 把發布出去的路由加長 AS path（prepend），或帶上 GRACEFUL_SHUTDOWN 的 community（鄰居把 local preference 降到 0）；OSPF 用 max-metric router-lsa 把自己的 cost 調到最大。原理都一樣：還連著，但變成最差的一條路。' },
+    ],
+    setup() {
+      const srv = (id, name, ip, pos, extra = {}) => D('rack1u', id, { name, host: id, pos, ip, gw: ip.replace(/\.\d+$/, '.1'), ...extra });
+      const PG = [{ proto: 'tcp', port: 5432, name: 'postgresql' }];
+      const s = makeState([
+        D('n9332', 's1', { name: 'Spine-1', pos: [-5, -9] }), D('n9332', 's2', { name: 'Spine-2', pos: [5, -9] }),
+        // 兩台 Leaf 開機時系統挑的 universal-id（ECMP 雜湊的種子）：四條連線剛好兩條走 Spine-2，而且來回同一台
+        D('n93180', 'l1', { name: 'Leaf-1', pos: [-7, -3], init(d) { d.uid = 2417765304; } }), D('n93180', 'l2', { name: 'Leaf-2', pos: [7, -3], init(d) { d.uid = 3301188415; } }),
+        srv('web1', 'Web-1', '10.1.1.11', [-10, 3]), srv('web2', 'Web-2', '10.1.1.12', [-4, 3]),
+        srv('db1', 'DB-1', '10.1.2.11', [4, 3], { services: PG }), srv('db2', 'DB-2', '10.1.2.12', [10, 3], { services: PG }),
+      ], [
+        ['s1:Eth1/1', 'l1:Eth1/49'], ['s1:Eth1/2', 'l2:Eth1/49'], ['s2:Eth1/1', 'l1:Eth1/50'], ['s2:Eth1/2', 'l2:Eth1/50'],
+        ['l1:Eth1/1', 'web1:eth0'], ['l1:Eth1/2', 'web2:eth0'], ['l2:Eth1/1', 'db1:eth0'], ['l2:Eth1/2', 'db2:eth0'],
+      ]);
+      recompute(s);
+      for (const n of [1, 2]) {
+        cfg(s, 'l' + n, ['feature bgp', 'feature interface-vlan', 'vlan 10', 'name SERVERS', 'exit',
+          'interface ethernet 1/1-2', 'switchport access vlan 10', 'spanning-tree port type edge', 'exit', 'interface Vlan10', `ip address 10.1.${n}.1/24`, 'no shutdown', 'exit',
+          ...l3('Ethernet1/49', `10.0.1.${n * 2 - 1}/31`), ...l3('Ethernet1/50', `10.0.2.${n * 2 - 1}/31`),
+          `router bgp ${65100 + n}`, `router-id 10.255.1.${n}`, 'address-family ipv4 unicast', `network 10.1.${n}.0/24`, 'maximum-paths 4', 'exit',
+          ...nbr(`10.0.1.${n * 2 - 2}`, 65000), ...nbr(`10.0.2.${n * 2 - 2}`, 65000)]);
+      }
+      for (const k of [1, 2]) {
+        cfg(s, 's' + k, ['feature bgp', ...[1, 2].flatMap((n) => l3(`Ethernet1/${n}`, `10.0.${k}.${n * 2 - 2}/31`)),
+          'router bgp 65000', `router-id 10.255.0.${k}`, 'address-family ipv4 unicast', 'exit', ...[1, 2].flatMap((n) => nbr(`10.0.${k}.${n * 2 - 1}`, 65100 + n))]);
+      }
+      s.flows = ['web1', 'web2'].flatMap((w, a) => ['db1', 'db2'].map((d, b) => ({ id: `tx${a + 1}${b + 1}`, from: w, ip: `10.1.2.${11 + b}`, port: 5432, mbps: 2000, label: `交易連線 Web-${a + 1} → DB-${b + 1}`, on: true })));
+      settle(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'nbr', label: 'Spine-2 進入維護模式之後，Leaf-1 上看到它（10.0.2.0）的 BGP 鄰居關係是什麼樣子？',
+        tip: 'Spine-2：configure terminal → system mode maintenance → y。然後在 Leaf-1 上 show ip bgp summary，看 10.0.2.0 那一列的最後一欄（State/PfxRcd）。',
+        options: [
+          { v: 'est0', t: '還連著（Established），但從它收到的路由變成 0 筆' },
+          { v: 'idle', t: '變成 Idle：鄰居關係斷了', why: 'isolate 不會拆掉鄰居關係。把鄰居關係拆掉的是 neighbor … shutdown：拆掉的那一刻 Spine-2 自己也忘了路由，還在路上的封包可能被丟掉。' },
+          { v: 'same', t: '完全沒有變化，路由數量也一樣', why: '路由數量會變：Spine-2 把學來的路由都收回去了，所以 Leaf 才不會再把流量送給它。' },
+        ],
+        answer: 'est0',
+        explain: '這就是「還連著，但沒有人把流量送給它」：最後一欄是數字（代表 Established），而且是 0。Leaf 的路由表裡往另一個機櫃只剩 Spine-1 一個下一站，ECMP 自動把流量都改走那一邊。',
+      },
+      {
+        type: 'check', label: 'Spine-2 重新開機過了',
+        test(s) {
+          if ((s.rt.booting || {}).s2 > 0) return `Spine-2 還在開機（大約還要 ${Math.ceil(s.rt.booting.s2)} 秒，可以按時鐘旁的快轉）`;
+          if ((s.down || {}).s2) return 'Spine-2 現在是關機的：按電源鈕開機';
+          return (((s.dyn || {}).clk || {}).s2 || {}).boots > 0 ? true : 'Spine-2 還沒有重新開機：先把流量引走，再到它的 CLI 下 reload';
+        },
+      },
+      {
+        type: 'check', label: '從頭到尾，沒有任何一條交易連線被切斷',
+        test(s) {
+          const cut = ((s.dyn || {}).outages || []).filter((o) => /^tx/.test(o.id));
+          if (cut.length) {
+            const o = cut[0], same = cut.filter((x) => x.at === o.at), name = (id) => (s.devices[id] || {}).name || id;
+            const when = o.how === 'boot' ? `${name(o.dev)} 重新開機的那一刻` : o.how === 'off' ? `${name(o.dev)} 關機的那一刻` : o.how === 'link' ? `${name(o.link.split(':')[0])} 的 ${o.link.split(':')[1]} 那條線路斷掉的那一刻` : '路由被收光、整條不通的那一刻';
+            return `${when}，還有 ${same.length} 條連線正走那條路，被切斷了：${same.map((x) => x.label).join('、')}。動手之前要先把流量引走（Spine-2：system mode maintenance），確認沒有流量再重開機。這一次的中斷已經發生了：按「重置」重新來過`;
+          }
+          return (((s.dyn || {}).clk || {}).s2 || {}).boots > 0 || (s.rt.booting || {}).s2 > 0 ? true : '還沒有動手：Spine-2 還沒有重新開機';
+        },
+      },
+      {
+        type: 'ask', id: 'boot', label: '進了維護模式之後「沒有存檔」就 reload，Spine-2 開機回來會是什麼模式？',
+        tip: 'system mode maintenance 做的事，是在 running-config 的 router bgp 底下加一行 isolate（show running-config | section bgp）。重新開機載入的是 startup-config。',
+        options: [
+          { v: 'normal', t: 'Normal：isolate 只寫在 running-config，沒存檔，重開機就不見了' },
+          { v: 'maint', t: 'Maintenance：維護模式會自己記住，要 no system mode maintenance 才會離開', why: '要存檔才記得住。Cisco 的設定步驟裡，進維護模式之後的 copy running-config startup-config 寫的是：想讓維護模式跨過重新開機才需要這一步。' },
+          { v: 'shut', t: '介面全部是 shutdown，要一個一個打開', why: '那是 system mode maintenance shutdown（把協定與介面全部關掉，會中斷流量）。預設的做法是 isolate，不會動介面。' },
+        ],
+        answer: 'normal',
+        explain: '沒存檔的話，開機完成、BGP 一建立，它就開始收流量了 —— 來不及先檢查。比較穩的做法：進維護模式之後存檔，開機回來還是 Maintenance；確認鄰居、路由都對了，再 no system mode maintenance，最後再存一次檔。',
+      },
+      {
+        type: 'check', label: '維護結束：Spine-2 回到正常模式並存檔，四條連線照常，兩台 Spine 都在分擔流量',
+        test(s) {
+          const d = dev(s, 's2');
+          if (!((((s.dyn || {}).clk || {}).s2 || {}).boots > 0)) return 'Spine-2 還沒有重新開機';
+          if ((s.down || {}).s2 || (s.rt.booting || {}).s2 > 0) return 'Spine-2 還沒有開機完成';
+          if (d.mmode || (d.bgp && d.bgp.isolate)) return 'Spine-2 還在維護模式（BGP isolate）：流量全部壓在 Spine-1 上，它一出事就沒有備援。確認鄰居都連上之後：configure terminal → no system mode maintenance';
+          for (const f of s.flows || []) if (!f.rt || f.rt.why || f.rt.mbps < 1900) return `${f.label}${f.rt && f.rt.why ? ' 不通：' + f.rt.why : ' 的速率不對'}`;
+          const idle = [['Eth1/49', 'Spine-1'], ['Eth1/50', 'Spine-2']].find(([p]) => !((linkUtil(s, 'l1', p) || {}).mbps > 0));
+          if (idle) return `Leaf-1 往 ${idle[1]} 的上行沒有流量：${idle[1] === 'Spine-2' ? 'Spine-2 的 BGP 鄰居關係還沒建立好（開機完成後大約十秒），或它還沒有把路由發布出來' : '流量全部走另一台'}`;
+          const st = d.startup ? JSON.parse(d.startup) : null;
+          if (st && (st.mmode || (st.bgp && st.bgp.isolate))) return 'Spine-2 的 startup-config 裡還是維護模式：下次重新開機回來又會是隔離的。離開維護模式之後要再存一次檔（copy running-config startup-config）';
+          return true;
+        },
+      },
+    ],
+    hints: [
+      'Spine-2 的 CLI：enable → configure terminal → system mode maintenance → y。命令列的提示會多出 (maint-mode)，show system mode 是 Maintenance。這時 Leaf-1 上 show ip bgp summary 的 10.0.2.0 還連著（最後一欄是數字），但數字是 0；show ip route 10.1.2.0 只剩 10.0.1.0（Spine-1）一個下一站。2D 拓撲圖的流量熱圖上，往 Spine-2 的線已經沒有流量。',
+      '確認沒有流量之後，在 Spine-2 上 end → copy running-config startup-config（讓它開機回來還在維護模式）→ reload → 按 Enter 確認。開機大約四分鐘，可以按時鐘旁的快轉。',
+      '開機回來之後 show system mode（Maintenance）、show ip bgp summary（兩個鄰居都連上了）。確認之後 configure terminal → no system mode maintenance → y → end → copy running-config startup-config。兩分鐘後 show snapshots compare before_maintenance after_maintenance 可以對照維護前後有沒有少東西；熱圖上兩台 Spine 都有流量才算結束。',
+    ],
+    solve(s) {
+      typeIn(s, 's2', ['enable', 'configure terminal', 'system mode maintenance', 'y', 'end', 'copy running-config startup-config']);
+      settle(s);
+      typeIn(s, 's2', ['enable', 'reload', '']);
+      settle(s); settle(s);
+      typeIn(s, 's2', ['enable', 'configure terminal', 'no system mode maintenance', 'y', 'end', 'copy running-config startup-config']);
+      settle(s);
+      s.answers = { nbr: 'est0', boot: 'normal' };
+    },
+    recap: ['有備援不代表可以隨時拔：維護之前先把流量引走（NX-OS 的 system mode maintenance / BGP isolate），確認沒有流量再動手。', '引流的原理都一樣：設備還連著，但不再發布路由（或變成最差的一條路）。維護完確認鄰居與路由都回來，再把它放回去、存檔。'],
+  },
+  {
     id: 'l192', chapter: 22, title: 'Rail 接錯了', subtitle: 'GPU 叢集的後端網路：每張 GPU 一條 rail、用 LLDP 對線、整條路的 MTU',
     tags: ['GPU', 'AI', 'rail', '後端網路', 'LLDP', 'MTU', 'Jumbo Frame', 'Nexus'],
     brief: '新的 GPU 叢集昨天上架：三台訓練節點，每台四張 GPU，每張 GPU 有一個後端的 100G 埠（rdma1 – rdma4）。後端網路照 rail 的方式接：所有節點的 rdma1 都接到 Leaf-R1、rdma2 都接到 Leaf-R2…。今天第一個訓練工作一啟動就失敗：GPU-3 的第 2、3 張 GPU 連不到其他節點；另外，rail 4 上的大封包傳不過去，小封包卻沒事。機房的人說線「都有插、燈都有亮」。請找出接錯的線與設定，讓四條 rail 全部可以用。',

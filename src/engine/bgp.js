@@ -320,9 +320,12 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
         const cA = bgpCfg(A), cB = bgpCfg(B), ib = s.ibgp;
         const sent = [];
         // 預設路由：neighbor x default-originate（ISP 送給客戶的通常就是這一條）
-        if (nA.defOrig) sent.push({ net: 0, bits: 0, aspath: [], origin: 'i', nh: aIp, comm: [] });
+        if (nA.defOrig && !cA.isolate) sent.push({ net: 0, bits: 0, aspath: [], origin: 'i', nh: aIp, comm: [] });
         for (const r of Object.values(best[A.id])) {
           if (r.from === B.id) continue; // 不送回給學到它的那個鄰居
+          // isolate（NX-OS 的維護模式）：鄰居關係維持 Established，但從別人學來的路全部收回去 —— 別台算路徑時就不會再經過這一台。
+          // 自己發出的路照送，只是變成最差的一條（eBGP 的 MED 調到最大、iBGP 的 local-preference 調到最小）；isolate include-local 連自己的也收回來
+          if (cA.isolate && (cA.isolate === 'all' || !r.local)) continue;
           const comm = r.comm || [];
           if (comm.includes(NO_ADV)) continue; // no-advertise：不送給任何鄰居
           if (!ib && comm.includes(NO_EXPORT)) continue; // no-export：不送出這個 AS
@@ -337,18 +340,19 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
           if (nA.plOut && !plHit(A, nA.plOut, x)) continue;
           if (nA.flOut && !flHit(A, nA.flOut, x)) continue;
           if (nA.rmOut) { x = applyRm(A, nA.rmOut, x); if (!x) continue; if (!nA.sendComm) x.comm = []; }
+          if (cA.isolate) { if (ib) x.lp = 0; else x.med = 4294967295; }
           sent.push(x);
         }
         // 送出去之前：eBGP 加上自己的 AS（再加上 route-map 指定的 prepend）；iBGP 不加
         const recv = [];
         const ridB = bgpRid(B);
-        (s.loops ||= {})[A.id] = 0; // 這一輪被當成迴圈丟掉的筆數（show ip bgp summary 會提到）
+        (s.loops ||= {})[A.id] = []; // 這一輪被當成迴圈丟掉的網段（丟掉之後自己就沒有路的，show ip bgp summary 會提到）
         for (const r of sent) {
           let path = ib ? [...(r.prepend || []), ...r.aspath] : [cA.asn, ...(r.prepend || []), ...r.aspath];
           // as-override（MPLS 業者的 PE）：送給客戶之前，把路徑裡客戶自己的 AS 換成業者的 AS
           if (!ib && nA.asOverride) path = path.map((a) => (+a === +cB.asn ? cA.asn : a));
           // 路徑裡已經有自己的 AS：迴圈，丟掉（allowas-in n：最多允許出現 n 次）
-          if (!ib && path.filter((a) => +a === +cB.asn).length > (+nB.allowAs || 0)) { (s.loops ||= {})[A.id] = (s.loops[A.id] || 0) + 1; continue; }
+          if (!ib && path.filter((a) => +a === +cB.asn).length > (+nB.allowAs || 0)) { s.loops[A.id].push(r.net + '/' + r.bits); continue; }
           if (ib && (r.originator === ridB || (r.cluster || []).includes(ridB))) continue; // 反射回來的：ORIGINATOR_ID 或 CLUSTER_LIST 裡有自己
           let x = { net: r.net, bits: r.bits, aspath: path, origin: r.origin, med: r.med, lp: ib ? r.lp ?? 100 : 100, weight: 0, nh: r.nh, from: A.id, peerRid: bgpRid(A), peerIp: aIp, comm: r.comm || [],
             ...(ib ? { ibgp: true, fromClient: !!nB.rrClient } : {}), ...(r.originator != null ? { originator: r.originator, cluster: r.cluster } : {}) };
@@ -412,7 +416,8 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
       const o = s ? (s.a === d ? s.b : s.a) : null;
       p.pfx = o && p.state === 'Established' ? ((ribIn[d.id] || {})[o.id + '>' + parseIp(p.ip)] || []).length : 0;
       p.sent = s && s.sent ? s.sent[d.id] || 0 : 0;
-      p.loops = o && s.loops ? s.loops[o.id] || 0 : 0;
+      // 被當成迴圈丟掉、而且自己也沒有別條路的網段（Spine-Leaf 裡 Leaf 把另一台 Spine 的路送回來被丟掉是正常的：自己本來就有路，不用提）
+      p.loops = o && s.loops ? (s.loops[o.id] || []).filter((k) => !b[k]).length : 0;
       if (o) p.peerRid = bgpRid(o);
     }
   }

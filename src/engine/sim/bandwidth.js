@@ -53,9 +53,44 @@ const dirKey = (h) => h.cable + '>' + h.to;
  * state.flows = [{ id, from, ip, port, mbps（想要的速率）, label, on }]
  * 依路徑上每一段剩下的頻寬分配（小的先滿足，近似 TCP 的公平分享），算進介面計數器，
  * 也記在 state.rt.load：之後的 iperf3、檔案傳輸會和它們搶同一條線。
- * 每一條的結果在 f.rt：{ mbps, where（瓶頸）, full（沒拿到想要的量）, sat（沿路塞滿的交換器 / 路由器出口） }。
+ * 每一條的結果在 f.rt：{ mbps, where（瓶頸）, full（沒拿到想要的量）, sat（沿路塞滿的交換器 / 路由器出口）, via（中途經過的設備，去程與回程都算） }。
  * sat：自己要的量拿到了，但和別人共用的那一段已經滿了 —— 佇列一直是滿的，封包會被丟掉、重送，回應時間變長
  */
+/** 一條流量走過的每一段（去程與回程都算）：[送出端的設備, 埠, 對面的設備]；via：中途經過的設備（不含起點與終點） */
+function pathOf(f, res) {
+  const segs = [], seen = new Set(), devs = new Set();
+  let last = null;
+  for (const h of res.hops) {
+    if (h.wave || h.proto === 'arp' || !h.cable || h.wifi) continue;
+    if (!h.reply) last = h.to;
+    devs.add(h.from); devs.add(h.to);
+    const k = h.from + ':' + h.fromPort;
+    if (!seen.has(k)) { seen.add(k); segs.push([h.from, h.fromPort, h.to]); }
+  }
+  devs.delete(f.from); devs.delete(last);
+  return { segs, via: [...devs] };
+}
+/**
+ * 連線有沒有被「切斷」：上一次還在跑的流量，這一次它原本走的某一段線路斷了（設備關機、重新開機、介面被關掉、線被拔掉），
+ * 或是整條不通了 —— 正在路上的封包被丟掉，這條連線就斷了。
+ * 先把流量引走（路由改走別條，原本的線路都還在）不算：封包一個都沒有掉。
+ * 記在 state.dyn.outages = [{ at, id, label, how: 'boot' | 'off' | 'link' | 'blocked', dev?, link?, why? }]（最多留 40 筆），關卡可以檢查
+ */
+function noteCut(state, f, segs, rate, why) {
+  const dyn = state.dyn, rt = state.rt, prev = (dyn.fpath ||= {})[f.id];
+  if (prev) {
+    const gone = (x) => !!(state.down || {})[x] || (rt.booting || {})[x] > 0 || !!(rt.off || {})[x];
+    const dead = prev.find(([from, port, to]) => !rt.links[from + ':' + port] || gone(from) || gone(to));
+    if (dead || !(rate > 0)) {
+      const dev = dead ? [dead[0], dead[2]].find(gone) || null : null;
+      const list = (dyn.outages ||= []);
+      list.push({ at: state.clock || 0, id: f.id, label: f.label || f.id, how: dev ? ((rt.booting || {})[dev] > 0 ? 'boot' : 'off') : dead ? 'link' : 'blocked',
+        ...(dev ? { dev } : {}), ...(dead ? { link: dead[0] + ':' + dead[1] } : {}), ...(why ? { why } : {}) });
+      if (list.length > 40) list.shift();
+    }
+  }
+  if (rate > 0 && segs && segs.length) dyn.fpath[f.id] = segs; else delete dyn.fpath[f.id];
+}
 export function flowsTick(state) {
   const dyn = state.dyn, now = state.clock;
   const dt = dyn.flowT == null ? 0 : Math.max(0, now - dyn.flowT);
@@ -70,12 +105,14 @@ export function flowsTick(state) {
     .map((d) => ({ id: 'cam:' + d.id, from: d.id, ip: d.cam.nvr, port: 554, mbps: +d.cam.mbps, label: `${d.name} 的影像`, cam: true }));
   state.rt.cams = Object.fromEntries(camFlows.map((f) => [f.from, f]));
   const flows = [...(state.flows || []).filter((f) => f.on !== false && state.devices[f.from]), ...camFlows];
+  // 已經停掉（或刪掉）的流量：不再記它走哪條路，之後重新開始不算「被切斷」
+  if (dyn.fpath) { const act = new Set(flows.map((f) => f.id)); for (const k of Object.keys(dyn.fpath)) if (!act.has(k)) delete dyn.fpath[k]; }
   // 1. 每條流量走哪一條路
   const items = [];
   for (const f of flows) {
     const ip = typeof f.ip === 'number' ? f.ip : parseIp(f.ip || '');
     const res = ip == null ? null : transact(state, f.from, { proto: 'tcp', dst: ip, dport: +f.port || 5201, sport: flowSport(f), quiet: true });
-    if (!res || !res.ok) { f.rt = { mbps: 0, why: res ? res.reason : '目的位址不正確' }; continue; }
+    if (!res || !res.ok) { f.rt = { mbps: 0, why: res ? res.reason : '目的位址不正確' }; noteCut(state, f, null, 0, f.rt.why); continue; }
     // TCP 的 SYN 與 ACK 走同一條路：每一段只算一次
     const once = new Set();
     const hops = res.hops.filter((h) => !h.wave && !h.reply && h.proto !== 'arp' && h.cable && !h.wifi && !once.has(dirKey(h)) && once.add(dirKey(h)));
@@ -134,7 +171,9 @@ export function flowsTick(state) {
     });
     const pol = x.cons.find((c) => cap[c.key] - (used[c.key] || 0) <= 1e-6);
     if (pol) where = pol.where;
-    f.rt = { mbps: Math.round(x.rate * 10) / 10, where, full: x.rate < x.want - 0.5, ...(pol ? { policed: true } : {}) };
+    const path = pathOf(f, res);
+    f.rt = { mbps: Math.round(x.rate * 10) / 10, where, full: x.rate < x.want - 0.5, ...(pol ? { policed: true } : {}), via: path.via };
+    noteCut(state, f, path.segs, x.rate, '');
     if (dt > 0) for (const h of hops) countBytes(state, h, (x.rate * 1e6 * dt) / 8);
   }
   // 沿路塞滿的出口（送出端是交換器或路由器、而且不只這一條流在用）：挑最擠的那一個。要等每一段有幾條流都數完才知道

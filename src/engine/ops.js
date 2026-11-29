@@ -17,6 +17,7 @@ import { discTick, heardVia } from './disc.js';
 import { debugTick } from './debug.js';
 import { dlbCfg } from './ecmp.js';
 import { powerOff } from './power.js';
+import { girTick } from './nxgir.js';
 
 export const SIM_EPOCH = Date.UTC(2026, 0, 5, 1, 0, 0); // 模擬世界開始的那一刻：2026-01-05 09:00（UTC+8）
 const FACTORY = Date.UTC(1993, 2, 1, 0, 0, 0); // 沒有硬體時鐘的 IOS 交換器，每次開機都從這一刻算起
@@ -317,6 +318,17 @@ function pruneVty(state) {
 
 // ───────────────────────── 重新開機 ─────────────────────────
 
+/** 現在有哪些流量「經過」這台設備（不是起點也不是終點）：背景的 TCP 流量與訓練的 RDMA 流量。回傳名稱的陣列 */
+export function transitFlows(state, devId) {
+  const out = [];
+  for (const f of state.flows || []) if (f.on !== false && f.rt && f.rt.mbps > 0 && (f.rt.via || []).includes(devId)) out.push(f.label || f.id);
+  const run = state.rt && state.rt.roce;
+  for (const f of (run && run.flows) || []) {
+    if (!f.ok || !(f.gbps > 0)) continue;
+    if ((run.subs || []).some((x) => (x.conn === f || (x.conn && x.conn.id === f.id)) && x.gbps > 0 && (x.links || []).slice(1).some((l) => l.from === devId))) out.push(f.label || f.id);
+  }
+  return out;
+}
 /** reload 指令：下一次計算時把這台設備當成剛開機 */
 export function markReboot(state, devId) {
   if (!state.dyn) return;
@@ -384,7 +396,7 @@ export function opsBefore(state) {
     c.off = dead || undefined;
     if (dead) delete c.up;
     if (c.up != null) {
-      if (now >= c.up) { c.boot = c.up; c.restarted = true; delete c.up; } // 開機完成：時鐘從這一刻重新開始
+      if (now >= c.up) { c.boot = c.up; c.restarted = true; c.boots = (c.boots || 0) + 1; delete c.up; } // 開機完成：時鐘從這一刻重新開始（c.boots：關卡開始之後重新開機過幾次）
       else booting[d.id] = c.up - now;
     }
     if (d.kind === 'internet') ensureInetNtp(d);
@@ -670,6 +682,7 @@ export function opsAfter(state) {
   ntpTick(state, boot);
   archiveTick(state, boot);
   discTick(state);
+  girTick(state); // NX-OS 的維護模式：離開之後 120 秒拍 after_maintenance 快照
   for (const d of Object.values(state.devices)) {
     if (!d.mgmt || !(isIos(d) || d.kind === 'firewall')) continue;
     const c = (dyn.clk[d.id] ||= {});

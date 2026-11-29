@@ -1,12 +1,15 @@
 // 關卡定義共用的小工具（建立狀態、解題、檢查）
 import { addCable, peerOf } from '../engine/model.js';
 import { isCiscoOs } from '../engine/files.js';
+import { iosDirty, saveStartup } from '../engine/ios.js';
 
 /**
  * 每一關的設備都已經由「前任管理員」設好的東西（index.js 在每一關的 setup() 之後套用；
  * 關卡自己另外建的狀態，例如拿來產生 Git 歷史的舊版網路，也要套用才會一樣）
  */
 export function levelDefaults(s) {
+  // 關卡自己存過檔、而且存的就是現在這份設定的設備：下面補上的東西也算在存檔裡（不然一開場 reload 就會問「設定改過了，要不要存檔」）
+  const saved = Object.values(s.devices).filter((d) => d.startup != null && s.rt && !iosDirty(s, d));
   // spanning-tree portfast default：接終端設備的埠一連上就開始轉送。原廠預設是關閉的（要等 30 秒），在自由模式放一台新的交換器就會遇到。
   for (const d of Object.values(s.devices)) if (d.sw && d.sw.stp && d.sw.stp.portfastDefault == null) d.sw.stp.portfastDefault = true;
   // 遠端管理：網域名稱、SSH 用的 RSA 金鑰、vty 用本機帳號登入（login local）。
@@ -17,6 +20,7 @@ export function levelDefaults(s) {
     if (d.mgmt.vtyLogin === undefined) d.mgmt.vtyLogin = 'local';
     if (d.mgmt.snmp === undefined) { d.mgmt.snmp = 'v2c'; d.mgmt.community ||= 'public'; } // 前任留下的 SNMP v2c public
   }
+  for (const d of saved) saveStartup(d);
   return s;
 }
 

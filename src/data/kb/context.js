@@ -30,7 +30,7 @@ export const KB_CONTEXT = {
   '虛擬 IP': [{ when: /VPN|遠端|坐在辦公室/, to: 'ssl-vpn' }, { when: /負載平衡|virtual server/, to: 'lb' }], // SSL-VPN 發給用戶端的位址、負載平衡器的 VIP；其他才是 FHRP 的
   負載平衡: [{ when: /ESXi|IP hash|虛擬埠|網卡|teaming|vSwitch|上行/, to: 'nic-teaming' }, { when: /不等成本|variance/, to: 'eigrp' }, { when: /ECMP|等價|雜湊|maximum-paths|動態負載平衡|flowlet|Spine/, to: 'ecmp' }],
   健康檢查: [{ not: /電腦通過|802\.1X|合規|posture/ }], // 802.1X 的電腦健康狀態，不是負載平衡器探測伺服器
-  維護模式: [{ need: /ESXi|虛擬機|主機進入|vMotion|遷移/ }], // 網路設備的維護模式不是 ESXi 的
+  維護模式: [{ when: /NX-OS|GIR|isolate|system mode|Spine|BGP|引流|maint-mode|Maintenance|快照|snapshots/, to: 'ops-scale' }, { tag: /GIR|isolate/, to: 'ops-scale' }, { need: /ESXi|虛擬機|主機進入|vMotion|遷移/ }], // 網路設備的維護模式（NX-OS 的 GIR）不是 ESXi 的
   埠號: [{ not: /Bridge ID|比埠號|埠的編號/ }],
   主備: [{ need: /防火牆|FortiGate|HA|heartbeat|次要機/ }], // 兩條線路、兩台 hub 的主備不是防火牆 HA
   流量控制: [{ not: /PFC|優先權|pause|暫停|802\.3x/ }], // 鏈路層的流量控制（PFC、pause）不是 TCP 的視窗 // STP 比的是埠的編號，不是 TCP / UDP 的連接埠號碼

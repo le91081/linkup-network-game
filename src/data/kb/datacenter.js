@@ -434,7 +434,7 @@ export const DATACENTER = [
   },
   {
     id: 'ops-scale', t: '大規模的維運', en: 'Operating Networks at Scale', cat: 'dc',
-    keys: ['ZTP', '單一事實來源', 'source of truth', 'drain', 'graceful shutdown', 'blast radius', '故障範圍'], tags: ['ZTP', '自動化', '維護', 'drain', '範本'],
+    keys: ['ZTP', '單一事實來源', 'source of truth', 'drain', 'graceful shutdown', 'blast radius', '故障範圍', 'GIR', 'system mode maintenance', '引流'], tags: ['ZTP', '自動化', '維護', 'drain', '範本', 'GIR'],
     sum: '設備到了幾百台，「登入每一台打指令」不再可行，也不安全。設定從一份資料產生、設備上架自己取得設定、變更分批套用、維護之前先把流量引走 —— 這些流程比任何單一的技術都重要。',
     body: [
       '單一事實來源 (source of truth)：機櫃、設備、埠、位址、AS 編號都記在一個資料庫裡，設定檔由範本加上這些資料產生。要改網路就改資料，不是改設備；設備上的設定和產生出來的不一樣，就是有人手動動過。',
@@ -442,11 +442,12 @@ export const DATACENTER = [
     ],
     fig: { type: 'table', head: ['做法', '解決什麼'], rows: [['範本 + 資料產生設定', '每一台都一樣，不會有人為的打字錯誤'], ['ZTP', '上架不必帶筆電，換機只要換硬體'], ['分批套用（先一台、再一個 pod、再全部）', '錯誤的變更只影響一小部分'], ['變更前後的自動檢查', '鄰居數、路由數、錯誤計數在變更後應該和之前一樣'], ['先引流再維護 (drain)', '升級與更換不影響正在跑的連線']] },
     pit: ['自動化把錯誤也放大：一份錯的範本可以在幾分鐘內打掛整個機房。分批與自動回復是必要的，不是加分。', '資料庫和實際的網路不一致：開始自動化之前要先對帳，之後禁止手動改設備。', '維護時直接重開：流量有幾秒到幾十秒的中斷，長連線全部斷掉。', 'ZTP 的 DHCP 與檔案伺服器沒有備援：整排機櫃斷電復電之後沒有一台起得來。'],
+    cmd: [{ v: 'Cisco NX-OS（維護模式，GIR）', c: ['system mode maintenance', 'show system mode', 'show maintenance profile', 'copy running-config startup-config', 'reload', 'no system mode maintenance', 'show snapshots compare before_maintenance after_maintenance summary', 'router bgp 65000', '  isolate'] }],
     see: ['ansible', 'config-mgmt', 'dc-bgp', 'oob', 'dc-telemetry', 'firmware'],
     deep: [
       {
         h: '先引流再動手',
-        list: ['BGP：讓這台設備送出的路由帶上 graceful shutdown 的 community（65535:0），鄰居把這些路的 local-preference 降到最低；或在送出時加長 AS path。流量慢慢移到其他路徑，不會掉封包。', 'OSPF：max-metric router-lsa，把自己的鏈路成本宣告成最大值。', '確認介面上已經沒有流量、沒有還在跑的連線，才開始升級。', '回來的時候反過來：先確認鄰居與路由都正常，再把流量放回來。', '有些平台把這整套包成一個指令（維護模式）。'],
+        list: ['BGP：讓這台設備送出的路由帶上 graceful shutdown 的 community（65535:0），鄰居把這些路的 local-preference 降到最低；或在送出時加長 AS path。流量慢慢移到其他路徑，不會掉封包。', 'OSPF：max-metric router-lsa，把自己的鏈路成本宣告成最大值。', '確認介面上已經沒有流量、沒有還在跑的連線，才開始升級。', '回來的時候反過來：先確認鄰居與路由都正常，再把流量放回來。', '有些平台把這整套包成一個指令。NX-OS 的 system mode maintenance（Graceful Insertion and Removal，GIR）：對每個路由協定下 isolate —— BGP 把學來的路由收回去、鄰居關係留著，自己發出的網段照送但 MED 調到最大；OSPF 送出最大的 metric。命令列的提示多出 (maint-mode)。', 'isolate 只寫在 running-config：沒存檔就重開機，回來是正常模式，BGP 一建立就開始收流量。想先檢查再放流量，進維護模式之後要存檔。', '進出維護模式時系統各拍一張快照（介面、路由的數量），show snapshots compare 對照維護前後少了什麼。'],
       },
       {
         h: '縮小故障的範圍',
