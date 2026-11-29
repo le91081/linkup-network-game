@@ -536,6 +536,6 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 2. BGP 多路徑與 NX-OS 的 BGP 語法 → 21-1（已完成）。
 3. GPU 伺服器的型號 → 22-1、22-2（已完成）。
 4. 無損乙太網路 → 22-3（已完成）。
-5. ECMP 的雜湊與每條流的頻寬 → 22-4、21-2。
+5. ECMP 的雜湊與每條流的頻寬 → 22-4、21-2（下一步）。已經查過的：引擎現在的雜湊只看來源與目的位址（`lookupRoute`），每台設備算出來的都一樣；NX-OS 的寫法是 `ip load-sharing address { destination port destination | source-destination [ port source-destination ] }`，`show ip load-sharing` 列出 Universal-id（隨機種子）與 Load-share mode，`show routing hash <來源> <目的>` 看某一對位址會走哪一條。RoCE 的訓練流量（engine/roce.js 的 `state.rdma`）要改成帶 UDP 的來源埠一起雜湊；每個連線開幾個 QP（NCCL 的 `NCCL_IB_QPS_PER_CONNECTION`）決定熵有多少。還沒查證的：`show routing hash` 的完整輸出格式、Nexus 9000 動態負載平衡 (DLB / flowlet) 的設定指令 —— 查不到原廠文件就只放在知識庫與觀察題，不做成可以打的指令。21-2 的規模（48 台伺服器）畫不出來，要決定怎麼用少數幾台代表。
 6. 400G 與電力的容量 → 22-5、22-6。
 7. VXLAN / EVPN → 21-4、21-5、22-8（工程最大，放最後）。
