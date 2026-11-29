@@ -1,15 +1,15 @@
 // 第二十一章：大型資料中心；第二十二章：AI 資料中心（GPU 叢集）。設計見 PLAN.md 第 20 節。
 // 交換器是 Nexus（NX-OS 的語法），設定全部用 CLI 打進去，和玩家在 CLI 分頁看到的 running-config 一致。
-import { makeDevice as D, makeState, peerOf } from '../engine/model.js';
+import { linkInfo, makeDevice as D, makeState, peerOf } from '../engine/model.js';
 import { parseIp } from '../engine/ip.js';
 import { iosSession } from '../engine/ios.js';
-import { recompute, settle } from '../engine/sim.js';
+import { linkUtil, recompute, settle } from '../engine/sim.js';
 import { hostRoce, jobQps, nxNoDrop } from '../engine/roce.js';
 import { LSH_TEXT, dlbCfg, dlbPending, dlbRunning, lshOf } from '../engine/ecmp.js';
 import { dev, ifc, link, WEB } from './util.js';
 
 export const CHAPTERS15 = [
-  { id: 21, title: '大型資料中心', desc: '幾百台交換器的 Clos 架構：用 eBGP 當 underlay、每一條上行都要用到、超額訂閱、不中斷的維護。' },
+  { id: 21, title: '大型資料中心', desc: '幾百台交換器的 Clos 架構：用 eBGP 當 underlay、每一條上行都要用到、超額訂閱與上行的容量、不中斷的維護。' },
   { id: 22, title: 'AI 資料中心', desc: 'GPU 叢集的網路：前端、後端、儲存、管理四張網路，rail 的接法，RDMA 需要的無損乙太網路（PFC 與 ECN），以及大象流遇上 ECMP 的雜湊。' },
 ];
 
@@ -119,6 +119,144 @@ export const LEVELS98 = [
       for (const [id, k] of [['s1', 1], ['s2', 2]]) cfg(s, id, ['router bgp 65000', `neighbor 10.0.${k}.5`, 'remote-as 65103']);
     },
     recap: ['資料中心的 eBGP：Spine 共用一個 AS、每台 Leaf 自己一個；AS 重複會被迴圈偵測丟掉。', 'BGP 預設只用一條最佳路徑：要 maximum-paths 才會同時用所有的 Spine。'],
+  },
+  {
+    id: 'l196', chapter: 21, title: '機櫃塞滿之後', subtitle: '超額訂閱：下行總頻寬 ÷ 上行總頻寬；加上行、速率不同的等價路徑、故障時剩多少',
+    tags: ['超額訂閱', 'Spine-Leaf', 'Clos', 'ECMP', 'BGP', 'Nexus', '流量熱圖'],
+    brief: 'Leaf-1 這個機櫃上線時只有兩台 Web 伺服器，100G 的光模組又還沒到貨，所以先用兩條 25G 接上 Spine。後來機櫃裡塞進了四台應用伺服器，每台都是 25G。現在每天凌晨夜間備份一開始（四台同時把資料送到另一個機櫃的備份伺服器），網站就變慢、使用者抱怨逾時。100G 的線與光模組已經到了：Leaf-1 的 Eth1/49、Eth1/50 與兩台 Spine 的 Eth1/49 都還空著。請讓備份與線上服務可以同時跑：備份不能慢到天亮前跑不完，線上服務的流量不能經過塞滿的線路。',
+    given: [
+      ['機櫃 A（Leaf-1，AS 65101）', 'Eth1/1 – 1/2：Web-1、Web-2 · Eth1/3 – 1/6：App-1 – App-4，每台 25G · VLAN 10：10.1.1.0/24'],
+      ['現在的上行（25G）', 'Leaf-1 Eth1/47 ↔ Spine-1 Eth1/1：10.0.1.0/31 · Leaf-1 Eth1/48 ↔ Spine-2 Eth1/1：10.0.2.0/31'],
+      ['新的上行（100G）', 'Leaf-1 Eth1/49 ↔ Spine-1 Eth1/49：10.0.1.4/31 · Leaf-1 Eth1/50 ↔ Spine-2 Eth1/49：10.0.2.4/31（Spine 用偶數的那個位址，AS 65000）'],
+      ['機櫃 B（Leaf-2）', '資料庫 10.1.2.11 · 備份伺服器 10.1.2.21 – 24 · 上行已經是兩條 100G'],
+      ['流量', '夜間備份：App-n → 10.1.2.(20+n)，能送多快就送多快 · 線上服務：Web-1、Web-2 → 資料庫，各約 6 Gbps'],
+      ['規範', '備份期間每一條上行的使用率不超過 80% · 每台的備份至少 20 Gbps（不然天亮前跑不完）'],
+    ],
+    learn: [
+      { t: '超額訂閱比怎麼算', d: '下行總頻寬 ÷ 上行總頻寬。這台 Leaf 接了六台 25G 的伺服器，下行 150G；上行兩條 25G 是 50G：3:1。同一款交換器 48 個 25G 的埠全部接滿、六個 100G 的埠全部當上行是 1200:600 = 2:1；上行只接兩條 100G 就是 6:1。' },
+      { t: '3:1 為什麼平常沒事', d: '伺服器很少同時把網路卡跑滿，交換器是靠「大家不會同時用」省下上行的錢（統計多工）。一般的應用機櫃 3:1 是常見的設計值。但「同時」正是備份、資料庫複寫、AI 訓練的特徵：時間一到每一台都全速送，超額訂閱的那一部分就是實實在在塞住的量。所以儲存與 AI 的網路要做到 1:1。' },
+      { t: '塞住的時候誰受害', d: '上行滿了，佇列不分是備份還是使用者的請求，一樣排隊、一樣被丟。備份只是慢一點；使用者的請求掉一個封包就要等重送，感覺就是「網站逾時」。線上的流量明明很小，卻是最先被抱怨的。' },
+      { t: '加上行，還是把流量錯開', d: '加上行是把分母變大：直接，但要埠、線與光模組。其他的做法：備份限速或錯開時間（分子變小，但可能跑不完）、QoS 讓線上的流量先走（不增加容量，只決定誰先被犧牲）、備份走自己的一張網路。先算出需要多少，再決定。' },
+      { t: 'ECMP 不看頻寬', d: '四條等價的路，雜湊就是每條分到差不多四分之一的流，不管那條線是 25G 還是 100G。新舊兩種速率的上行一起用，25G 的那兩條先塞滿，100G 的還很空。同一組等價路徑要用同樣速率的線：舊的線要退出（shutdown 或拔掉）。照頻寬比例分的做法叫加權 ECMP（UCMP），這個模擬沒有。' },
+      { t: '故障的時候也要算', d: '兩條上行壞一條，剩下的那條要扛全部：平常每條 53%，壞一條就是 106%。規範訂「不超過 80%」是留給突發與成長；要撐得住一條上行故障，平常就得在 50% 以下，或再多接幾條。' },
+      { t: '怎麼驗證', d: '2D 拓撲圖的「流量熱圖」看每條線的使用率。Leaf-1：show interface ethernet 1/47（output rate）、show ip route 10.1.2.0（有幾個下一站）、show ip bgp summary。伺服器的設定頁「持續傳輸」會寫每一條流量目前的速率、瓶頸在哪一段、有沒有經過塞滿的線路。' },
+    ],
+    setup() {
+      const srv = (id, name, ip, pos, extra = {}) => D('rack1u', id, { name, host: id, pos, ip, gw: ip.replace(/\.\d+$/, '.1'), ...extra });
+      // 備份伺服器兩張網路卡都收資料（各一個位址，預設閘道只設在第一張）
+      const bak = (n, pos) => D('rack1u', 'bak' + n, {
+        name: '備份伺服器 ' + n, host: 'backup-' + n, pos, services: [{ proto: 'tcp', port: 873, name: 'rsync' }],
+        init(d) {
+          Object.assign(d.ifaces[0], { mode: 'static', ip: `10.1.2.${19 + n * 2}`, mask: '255.255.255.0', gateway: '10.1.2.1' });
+          Object.assign(d.ifaces[1], { mode: 'static', ip: `10.1.2.${20 + n * 2}`, mask: '255.255.255.0' });
+        },
+      });
+      const s = makeState([
+        D('n93180', 's1', { name: 'Spine-1', pos: [-4, -10] }), D('n93180', 's2', { name: 'Spine-2', pos: [6, -10] }),
+        // Leaf-1 開機時系統挑的 universal-id（ECMP 雜湊的種子）
+        D('n93180', 'l1', { name: 'Leaf-1', pos: [-8, -3], init(d) { d.uid = 1734519118; } }), D('n93180', 'l2', { name: 'Leaf-2', pos: [11, -3] }),
+        srv('web1', 'Web-1', '10.1.1.11', [-15.5, 3.5]), srv('web2', 'Web-2', '10.1.1.12', [-12.5, 3.5]),
+        ...[1, 2, 3, 4].map((k) => srv('app' + k, 'App-' + k, `10.1.1.${20 + k}`, [-12.5 + k * 3, 3.5])),
+        srv('db', '資料庫', '10.1.2.11', [7, 3.5], { services: [{ proto: 'tcp', port: 5432, name: 'postgresql' }] }), bak(1, [11, 3.5]), bak(2, [15, 3.5]),
+      ], [
+        ['l1:Eth1/47', 's1:Eth1/1'], ['l1:Eth1/48', 's2:Eth1/1'], ['l2:Eth1/49', 's1:Eth1/50'], ['l2:Eth1/50', 's2:Eth1/50'],
+        ['l1:Eth1/1', 'web1:eth0'], ['l1:Eth1/2', 'web2:eth0'], ...[1, 2, 3, 4].map((k) => [`l1:Eth1/${2 + k}`, `app${k}:eth0`]),
+        ['l2:Eth1/1', 'db:eth0'], ['l2:Eth1/2', 'bak1:eth0'], ['l2:Eth1/3', 'bak1:eth1'], ['l2:Eth1/4', 'bak2:eth0'], ['l2:Eth1/5', 'bak2:eth1'],
+      ]);
+      recompute(s);
+      // ups：[埠, 自己的位址]（/31，Spine 是偶數的那一個）
+      const leaf = (id, n, ports, ups) => cfg(s, id, ['feature bgp', 'feature interface-vlan', 'vlan 10', 'name SERVERS', 'exit',
+        `interface ethernet 1/1-${ports}`, 'switchport access vlan 10', 'spanning-tree port type edge', 'exit', 'interface Vlan10', `ip address 10.1.${n}.1/24`, 'no shutdown', 'exit',
+        ...ups.flatMap(([p, ip]) => l3(p, `${ip}/31`)),
+        `router bgp ${65100 + n}`, `router-id 10.255.1.${n}`, 'address-family ipv4 unicast', `network 10.1.${n}.0/24`, 'maximum-paths 4', 'exit',
+        ...ups.flatMap(([, ip]) => nbr(ip.replace(/\d+$/, (x) => +x - 1), 65000))]);
+      leaf('l1', 1, 6, [['Ethernet1/47', '10.0.1.1'], ['Ethernet1/48', '10.0.2.1']]);
+      leaf('l2', 2, 5, [['Ethernet1/49', '10.0.1.3'], ['Ethernet1/50', '10.0.2.3']]);
+      for (const k of [1, 2]) {
+        cfg(s, 's' + k, ['feature bgp', ...l3('Ethernet1/1', `10.0.${k}.0/31`), ...l3('Ethernet1/50', `10.0.${k}.2/31`),
+          'router bgp 65000', `router-id 10.255.0.${k}`, 'address-family ipv4 unicast', 'maximum-paths 4', 'exit', ...nbr(`10.0.${k}.1`, 65101), ...nbr(`10.0.${k}.3`, 65102)]);
+      }
+      s.flows = [
+        ...[1, 2, 3, 4].map((k) => ({ id: 'bak' + k, from: 'app' + k, ip: `10.1.2.${20 + k}`, port: 873, mbps: 25000, label: `夜間備份 App-${k}`, on: true })),
+        { id: 'web1', from: 'web1', ip: '10.1.2.11', port: 5432, mbps: 6000, label: '線上服務 Web-1 → 資料庫', on: true },
+        { id: 'web2', from: 'web2', ip: '10.1.2.11', port: 5432, mbps: 6000, label: '線上服務 Web-2 → 資料庫', on: true },
+      ];
+      settle(s); // 開場就是已經上線、BGP 都建好的樣子
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'ratio', input: 'number', label: '先算一下：Leaf-1 一開始的超額訂閱比是幾比 1？（下行是六台伺服器的埠，上行是往 Spine 的兩條 25G）',
+        tip: '下行總頻寬 ÷ 上行總頻寬。每個埠的速率在 2D 拓撲圖上把滑鼠停在線上看得到，或 Leaf-1 的 CLI：show interface status。',
+        answer: '3',
+        explain: '下行 6 × 25G = 150G，上行 2 × 25G = 50G：3:1。一般的應用機櫃這個比例通常沒事，因為伺服器不會同時跑滿；但夜間備份正好是「同時跑滿」。',
+        miss: '下行：6 台 × 25G。上行：2 條 × 25G。兩個相除。',
+      },
+      {
+        type: 'ask', id: 'full', input: 'number', label: '同一款交換器（48 個 25G 的埠、6 個 100G 的埠）：48 個埠全部接滿伺服器、上行只接兩條 100G，是幾比 1？',
+        answer: '6',
+        explain: '48 × 25G = 1200G，2 × 100G = 200G：6:1。六個 100G 的埠全部當上行才是 2:1。機櫃會越塞越滿，上行要跟著規劃，不是等塞車了才想到。',
+        miss: '48 × 25G 除以 2 × 100G。',
+      },
+      {
+        type: 'check', label: '備份進行中，線上服務（Web-1、Web-2 → 資料庫）照樣各有 6 Gbps，而且沒有經過塞滿的線路',
+        test(s) {
+          for (const id of ['web1', 'web2']) {
+            const f = (s.flows || []).find((x) => x.id === id), r = f && f.on !== false ? f.rt : null;
+            if (!r) return `線上服務的流量（${id === 'web1' ? 'Web-1' : 'Web-2'} → 資料庫）被關掉了：網站要照常服務`;
+            if (r.why) return `${f.label} 不通：${r.why}`;
+            if (r.mbps < 5900) return `${f.label} 只有 ${(r.mbps / 1000).toFixed(1)} Gbps（要 6 Gbps）：瓶頸在 ${r.where}`;
+            if (r.sat) return `${f.label} 經過 ${dev(s, r.sat.dev).name} 的 ${r.sat.port}：這條線已經塞滿（${r.sat.n} 條流量在搶 ${Math.round(r.sat.mbps / 1000)} Gbps），佇列一直是滿的，使用者的請求會被丟掉、重送`;
+          }
+          return true;
+        },
+      },
+      {
+        type: 'check', label: '夜間備份跑得完：四台都在 20 Gbps 以上',
+        test(s) {
+          for (const k of [1, 2, 3, 4]) {
+            const f = (s.flows || []).find((x) => x.id === 'bak' + k), r = f && f.on !== false ? f.rt : null;
+            if (!r) return `App-${k} 的夜間備份被關掉了：備份還是要跑`;
+            if (r.why) return `${f.label} 不通：${r.why}`;
+            if (r.mbps < 20000) return `${f.label} 只有 ${(r.mbps / 1000).toFixed(1)} Gbps（要 20 Gbps 以上）${f.mbps < 20000 ? '：備份被限速了，天亮前跑不完' : r.where ? `：瓶頸在 ${r.where}` : ''}`;
+          }
+          return true;
+        },
+      },
+      {
+        type: 'check', label: '符合規範：備份期間 Leaf-1 往 Spine 的每一條上行，使用率都不超過 80%',
+        test(s) {
+          const d = dev(s, 'l1');
+          // 使用率用線路的標稱速率算，和流量熱圖上看到的數字一樣（TCP 跑滿一條線大約是 94%）
+          const ups = d.ports.map((p) => ({ p, o: peerOf(s, 'l1', p.id), u: linkUtil(s, 'l1', p.id), li: linkInfo(s, 'l1', p.id) })).filter((x) => x.o && /^s\d$/.test(x.o.dev) && x.u && x.li)
+            .map((x) => ({ ...x, pct: (x.u.mbps / x.li.speed) * 100 }));
+          if (!ups.length) return 'Leaf-1 沒有任何一條通的上行';
+          const speeds = new Set(ups.map((x) => x.li.speed));
+          const hot = ups.filter((x) => x.pct > 80).sort((a, b) => b.pct - a.pct)[0];
+          if (hot) {
+            const total = ups.reduce((a, x) => a + x.u.mbps, 0), room = ups.reduce((a, x) => a + x.li.speed, 0), cool = ups.slice().sort((a, b) => a.pct - b.pct)[0];
+            const why = speeds.size > 1 ? '往 Spine 的等價路徑裡有 25G 也有 100G。ECMP 不看頻寬，每條路分到差不多的流，慢的那條先塞滿（show ip route 10.1.2.0 看有幾個下一站）'
+              : total <= room * 0.8 ? `${cool.p.id} 卻只有 ${Math.round(cool.pct)}%。容量是夠的，但流量分得不均：ECMP 是照流分的，幾條大的備份剛好被雜湊到同一條`
+                : '上行不夠，下行想送的比上行送得出去的多';
+            return `Leaf-1 的 ${hot.p.id}（往 ${dev(s, hot.o.dev).name}，${hot.u.note}）使用率 ${Math.round(hot.pct)}%：${why}`;
+          }
+          return true;
+        },
+      },
+      { type: 'failover', label: 'Spine-1 整台故障：Web-1 照樣連得到資料庫', down: ['s1'], test: { type: 'tcp', from: 'web1', to: 'db', port: 5432 } },
+    ],
+    hints: [
+      '2D 拓撲圖打開「流量熱圖」：Leaf-1 往兩台 Spine 的線都是 94%（TCP 把一條線跑滿大約就是這個數字），而它們只有 25G。點一台 App 伺服器，設定頁的「持續傳輸」寫著備份只跑到 8 Gbps 多、瓶頸在 Leaf-1 ↔ Spine；Web 伺服器的 6 Gbps 雖然有到，但經過的是塞滿的線。下行 6 × 25G，上行 2 × 25G。',
+      '把 100G 的線接上：Leaf-1 的 Eth1/49 ↔ Spine-1 的 Eth1/49、Leaf-1 的 Eth1/50 ↔ Spine-2 的 Eth1/49。Leaf-1：interface ethernet 1/49 → no switchport → ip address 10.0.1.5/31 → no shutdown（Eth1/50 用 10.0.2.5/31）；router bgp 65101 → neighbor 10.0.1.4 → remote-as 65000 → address-family ipv4 unicast（10.0.2.4 也一樣）。Spine-1：interface ethernet 1/49 → no switchport → ip address 10.0.1.4/31 → no shutdown；router bgp 65000 → neighbor 10.0.1.5 → remote-as 65101 → address-family ipv4 unicast。Spine-2 用 10.0.2.4/31 與 neighbor 10.0.2.5。',
+      '新的線通了之後 show ip route 10.1.2.0 有四個下一站：25G 與 100G 一起分流量，25G 的那條還是塞滿。讓舊的上行退出：Leaf-1 上 interface ethernet 1/47-48 → shutdown（或直接把那兩條線拔掉）。只剩兩條 100G 之後每條大約 53%。',
+    ],
+    solve(s) {
+      link(s, 'l1:Eth1/49', 's1:Eth1/49'); link(s, 'l1:Eth1/50', 's2:Eth1/49');
+      cfg(s, 'l1', [...l3('Ethernet1/49', '10.0.1.5/31'), ...l3('Ethernet1/50', '10.0.2.5/31'), 'router bgp 65101', ...nbr('10.0.1.4', 65000), ...nbr('10.0.2.4', 65000), 'exit', 'interface ethernet 1/47-48', 'shutdown']);
+      for (const k of [1, 2]) cfg(s, 's' + k, [...l3('Ethernet1/49', `10.0.${k}.4/31`), 'router bgp 65000', ...nbr(`10.0.${k}.5`, 65101)]);
+      s.answers = { ratio: '3', full: '6' };
+    },
+    recap: ['超額訂閱比 = 下行總頻寬 ÷ 上行總頻寬。平常靠「不會同時用」撐著；備份、複寫、訓練這種同時全速的流量會把它打回原形。', '加上行時，同一組等價路徑要用同樣速率的線（ECMP 不看頻寬）；容量要連一條上行故障的情況一起算。'],
   },
   {
     id: 'l192', chapter: 22, title: 'Rail 接錯了', subtitle: 'GPU 叢集的後端網路：每張 GPU 一條 rail、用 LLDP 對線、整條路的 MTU',

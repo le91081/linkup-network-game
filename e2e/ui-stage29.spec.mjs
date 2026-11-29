@@ -1,4 +1,4 @@
-// 第 29 階段：ECMP 的雜湊（22-4 八條大象流）—— NX-OS 的 ip load-sharing、每個 QP 的 UDP 來源埠、動態負載平衡，兩種螢幕大小都跑
+// 第 29 階段：ECMP 的雜湊（22-4 八條大象流）與超額訂閱（21-2 機櫃塞滿之後）—— NX-OS 的 ip load-sharing、每個 QP 的 UDP 來源埠、動態負載平衡、兩台之間好幾條上行，兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id) {
@@ -108,4 +108,47 @@ test('22-4：DLB 要重新開機才生效；flowlet 把八條流平分，per-pac
   await page.evaluate(() => { const app = window.linkup; app.tick(300); app.settleNow(); });
   expect(await page.evaluate(() => window.linkup.state.rt.roce.flows.map((f) => f.state).join())).toBe(Array(8).fill('reorder').join());
   expect((await runAll(page))[3]).toBe(false);
+});
+
+test('21-2：上行塞滿時伺服器的「持續傳輸」會寫出來；接上 100G、退掉 25G 之後六個目標通過', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l196');
+  expect(await runAll(page)).toEqual([false, false, false, false, false, true]);
+  // 伺服器的設定頁：備份被上行卡住；線上流量有拿到，但經過塞滿的線
+  await pick(page, 'app1');
+  await tab(page, '網路設定');
+  const flows = page.locator('#panel .card', { hasText: '持續傳輸' });
+  await expect(flows).toContainText('目前 8750 Mbps，想要 25000：瓶頸在 Leaf-1 ↔ Spine');
+  await pick(page, 'web1');
+  await tab(page, '網路設定');
+  await expect(page.locator('#panel .card', { hasText: '持續傳輸' })).toContainText(/目前 6000 Mbps。但它經過的 Leaf-1 的 Eth1\/4[78] 已經塞滿（3 條流量在搶）/);
+  expect(await scan(page, '#panel', '伺服器的持續傳輸（塞滿的線路）')).toEqual([]);
+  // 熱圖：兩條 25G 的上行都是 94%
+  await page.evaluate(() => window.linkup.toggle2d(true));
+  await page.locator('#topo2d .t2-tools button', { hasText: '流量熱圖' }).click();
+  await expect(page.locator('#topo2d .t2-heat').filter({ hasText: /^94%$/ })).toHaveCount(2);
+  await page.evaluate(() => window.linkup.toggle2d(false));
+  // 接上兩條 100G，設位址與 BGP（接線的操作在別的測試裡驗過了）
+  expect(await page.evaluate(() => { const app = window.linkup; return [app.connect('l1', 'Eth1/49', 's1', 'Eth1/49'), app.connect('l1', 'Eth1/50', 's2', 'Eth1/49')].filter(Boolean); })).toEqual([]);
+  const cfg = async (id, ...cmds) => { await pick(page, id); await tab(page, 'CLI'); await typeCmd(page, 'enable', 'configure terminal', ...cmds, 'end'); };
+  await cfg('l1', 'interface ethernet 1/49', 'no switchport', 'ip address 10.0.1.5/31', 'no shutdown', 'interface ethernet 1/50', 'no switchport', 'ip address 10.0.2.5/31', 'no shutdown',
+    'router bgp 65101', 'neighbor 10.0.1.4', 'remote-as 65000', 'address-family ipv4 unicast', 'exit', 'exit', 'neighbor 10.0.2.4', 'remote-as 65000', 'address-family ipv4 unicast');
+  for (const k of [1, 2]) await cfg('s' + k, 'interface ethernet 1/49', 'no switchport', `ip address 10.0.${k}.4/31`, 'no shutdown', 'router bgp 65000', `neighbor 10.0.${k}.5`, 'remote-as 65101', 'address-family ipv4 unicast');
+  await page.evaluate(() => window.linkup.settleNow());
+  // 四條等價：25G 的那條還是滿的
+  await pick(page, 'l1');
+  await tab(page, 'CLI');
+  await typeCmd(page, 'enable', 'show ip route 10.1.2.0', 'show ip bgp summary');
+  const out = page.locator('#panel .term-out');
+  for (const nh of ['10.0.1.0', '10.0.1.4', '10.0.2.0', '10.0.2.4']) await expect(out).toContainText(`${nh}, from ${nh}`);
+  expect(await page.evaluate(() => window.linkup.level.objectives[4].test(window.linkup.state))).toMatch(/Eth1\/48.*使用率 94%：往 Spine 的等價路徑裡有 25G 也有 100G/);
+  expect(await scan(page, '#panel', 'Nexus 的 CLI（四個下一站）')).toEqual([]);
+  // 舊的上行退出
+  await typeCmd(page, 'configure terminal', 'interface ethernet 1/47-48', 'shutdown', 'end');
+  await page.evaluate(() => { const app = window.linkup; app.settleNow(); app.state.answers = { ratio: '3', full: '6' }; });
+  expect(await runAll(page)).toEqual([true, true, true, true, true, true]);
+  await pick(page, 'web1');
+  await tab(page, '網路設定');
+  await expect(page.locator('#panel .card', { hasText: '持續傳輸' })).toContainText('目前 6000 Mbps');
+  await expect(page.locator('#panel .card', { hasText: '持續傳輸' })).not.toContainText('已經塞滿');
 });

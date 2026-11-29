@@ -52,7 +52,9 @@ const dirKey = (h) => h.cable + '>' + h.to;
  * 背景流量（例如夜間備份）：每一條持續地從一台主機送資料到另一個位址。
  * state.flows = [{ id, from, ip, port, mbps（想要的速率）, label, on }]
  * 依路徑上每一段剩下的頻寬分配（小的先滿足，近似 TCP 的公平分享），算進介面計數器，
- * 也記在 state.rt.load：之後的 iperf3、檔案傳輸會和它們搶同一條線
+ * 也記在 state.rt.load：之後的 iperf3、檔案傳輸會和它們搶同一條線。
+ * 每一條的結果在 f.rt：{ mbps, where（瓶頸）, full（沒拿到想要的量）, sat（沿路塞滿的交換器 / 路由器出口） }。
+ * sat：自己要的量拿到了，但和別人共用的那一段已經滿了 —— 佇列一直是滿的，封包會被丟掉、重送，回應時間變長
  */
 export function flowsTick(state) {
   const dyn = state.dyn, now = state.clock;
@@ -134,6 +136,16 @@ export function flowsTick(state) {
     if (pol) where = pol.where;
     f.rt = { mbps: Math.round(x.rate * 10) / 10, where, full: x.rate < x.want - 0.5, ...(pol ? { policed: true } : {}) };
     if (dt > 0) for (const h of hops) countBytes(state, h, (x.rate * 1e6 * dt) / 8);
+  }
+  // 沿路塞滿的出口（送出端是交換器或路由器、而且不只這一條流在用）：挑最擠的那一個。要等每一段有幾條流都數完才知道
+  for (const x of items) {
+    let sat = null;
+    x.hops.forEach((h, n) => {
+      const k = dirKey(h), from = state.devices[h.from];
+      if (!from || from.kind === 'host' || (count[k] || 0) < 2 || cap[k] - (used[k] || 0) > cap[k] * 0.02) return;
+      if (!sat || count[k] > sat.n) sat = { dev: h.from, port: h.fromPort, n: count[k], mbps: Math.round(x.caps[n].mbps) };
+    });
+    if (sat) x.f.rt.sat = sat;
   }
   // NetFlow：有開 NetFlow 的路由器記下每條流量；匯出到收集器（UDP 送得到才算）
   if (dt > 0 && items.length) {

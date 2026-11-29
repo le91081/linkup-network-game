@@ -301,7 +301,7 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
     }
   }
   // 3. 路徑向量：一輪一輪地把最佳路徑送給鄰居，直到沒有變化
-  const ribIn = {}; // 設備 → 鄰居 id → [路由]
+  const ribIn = {}; // 設備 → 鄰居關係（鄰居的 id + 它的位址：兩台之間可以有好幾條線、各建一個鄰居關係）→ [路由]
   const best = {}; // 設備 → '網段' → 路由
   const pick = (d) => {
     const cands = {};
@@ -362,8 +362,9 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
           x.valid = !!p; x.igp = p ? p.metric : 0;
           recv.push(x);
         }
-        const prev = JSON.stringify(((ribIn[B.id] ||= {})[A.id]) || []);
-        ribIn[B.id][A.id] = recv;
+        const rk = A.id + '>' + aIp;
+        const prev = JSON.stringify(((ribIn[B.id] ||= {})[rk]) || []);
+        ribIn[B.id][rk] = recv;
         if (prev !== JSON.stringify(recv)) changed = true;
         s.sent = s.sent || {}; s.sent[A.id] = sent.length;
       }
@@ -409,7 +410,7 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
     for (const p of d.rt.bgp.peers) {
       const s = sessions.find((x) => (x.a === d && x.bIp === parseIp(p.ip)) || (x.b === d && x.aIp === parseIp(p.ip)));
       const o = s ? (s.a === d ? s.b : s.a) : null;
-      p.pfx = o && p.state === 'Established' ? ((ribIn[d.id] || {})[o.id] || []).length : 0;
+      p.pfx = o && p.state === 'Established' ? ((ribIn[d.id] || {})[o.id + '>' + parseIp(p.ip)] || []).length : 0;
       p.sent = s && s.sent ? s.sent[d.id] || 0 : 0;
       p.loops = o && s.loops ? s.loops[o.id] || 0 : 0;
       if (o) p.peerRid = bgpRid(o);

@@ -276,8 +276,9 @@ console.log('\nCLI 設定指令');
       // RSA 金鑰、韌體與 flash 不在設定檔裡：當作同一台設備換回原本的設定
       // SNMPv3 的使用者也一樣：IOS 不會把它寫進 running-config
       if (d.mgmt && s2.devices[d.id].mgmt) { s2.devices[d.id].mgmt.sshKey = d.mgmt.sshKey; if (d.mgmt.snmpUser) s2.devices[d.id].mgmt.snmpUser = { ...d.mgmt.snmpUser }; }
-      // 電源供應器是硬體（裝了幾個、插在哪一路），也不在設定檔裡；堆疊的成員與優先權存在成員自己的 ROMMON 變數裡
-      for (const k of ['fw', 'flash', 'psu', 'stack']) if (d[k]) s2.devices[d.id][k] = JSON.parse(JSON.stringify(d[k]));
+      // 電源供應器是硬體（裝了幾個、插在哪一路），也不在設定檔裡；堆疊的成員與優先權存在成員自己的 ROMMON 變數裡；
+      // Nexus 自己挑的 ECMP 雜湊種子（universal-id）也不在設定檔裡
+      for (const k of ['fw', 'flash', 'psu', 'stack', 'uid']) if (d[k]) s2.devices[d.id][k] = JSON.parse(JSON.stringify(d[k]));
       recompute(s2);
       const errs = type(s2, d.id, ['configure terminal', ...want, 'end']);
       recompute(s2);
@@ -6968,6 +6969,67 @@ console.log('\n資料中心：BGP 多路徑、NX-OS 的 BGP 語法、GPU 伺服�
       const pick = (sp) => sim.lookupRoute(L, b, a, '', false, { proto: 'tcp', sport: sp, dport: 443 }).iface.id;
       const seen = new Set(Array.from({ length: 40 }, (_, k) => pick(40000 + k)));
       ok(seen.size === 2 && pick(40001) === pick(40001) && sim.lookupRoute(L, b, a, '', false, { proto: 'icmp', sport: 7, dport: 0 }).iface.id === sim.lookupRoute(L, b, a, '', false, { proto: 'icmp', sport: 999, dport: 0 }).iface.id, 'Nexus：TCP 的連線照來源埠分散到兩台 Spine；ICMP 沒有埠（識別碼不算），同一對位址永遠同一條');
+    }
+  }
+  // ── 21-2 機櫃塞滿之後：超額訂閱、兩台之間好幾個 BGP 鄰居關係、速率不同的等價路徑 ──
+  {
+    const { linkUtil } = await import('../src/engine/sim.js');
+    const { link: wire } = await import('../src/levels/util.js');
+    const fresh = () => { const lv = LEVELS.find((x) => x.id === 'l196'), s = lv.setup(); settle(s); return { lv, s }; };
+    const util = (s, p) => { const u = linkUtil(s, 'l1', p); return u ? Math.round(u.util) : null; };
+    const flow = (s, id) => s.flows.find((f) => f.id === id).rt;
+    const L3 = (port, ip) => [`interface ${port}`, 'no switchport', `ip address ${ip}`, 'no shutdown', 'exit'];
+    const NB = (ip, as) => [`neighbor ${ip}`, `remote-as ${as}`, 'address-family ipv4 unicast', 'exit', 'exit'];
+    /** 接上兩條 100G、設好位址與 BGP（舊的 25G 不動） */
+    const addUplinks = (s, cli) => {
+      wire(s, 'l1:Eth1/49', 's1:Eth1/49'); wire(s, 'l1:Eth1/50', 's2:Eth1/49');
+      cli('l1', ['configure terminal', ...L3('Ethernet1/49', '10.0.1.5/31'), ...L3('Ethernet1/50', '10.0.2.5/31'), 'router bgp 65101', ...NB('10.0.1.4', 65000), ...NB('10.0.2.4', 65000), 'end']);
+      for (const k of [1, 2]) cli('s' + k, ['configure terminal', ...L3('Ethernet1/49', `10.0.${k}.4/31`), 'router bgp 65000', ...NB(`10.0.${k}.5`, 65101), 'end']);
+      settle(s);
+    };
+    {
+      const { lv, s } = fresh();
+      const { cli, hops } = tools(s);
+      ok(util(s, 'Eth1/47') === 100 && util(s, 'Eth1/48') === 100 && [1, 2, 3, 4].every((k) => flow(s, 'bak' + k).mbps === 8750 && flow(s, 'bak' + k).full && /Leaf-1 ↔ Spine-\d（25 Gbps 全雙工，和其他 2 條流量平分）/.test(flow(s, 'bak' + k).where)), '21-2 開場：兩條 25G 的上行都是 100%，每條上面兩個備份加一條線上流量；備份只有 8.75 Gbps');
+      ok(['web1', 'web2'].every((id) => flow(s, id).mbps === 6000 && !flow(s, id).full && flow(s, id).sat && flow(s, id).sat.dev === 'l1' && flow(s, id).sat.n === 3) && /^Eth1\/4[78]$/.test(flow(s, 'web1').sat.port), '線上流量要的 6 Gbps 有拿到，但經過的是塞滿的上行（三條流在搶）：標記出來');
+      ok(/經過 Leaf-1 的 Eth1\/4[78]：這條線已經塞滿（3 條流量在搶 24 Gbps）/.test(lv.objectives[2].test(s)) && /夜間備份 App-1 只有 8\.8 Gbps（要 20 Gbps 以上）：瓶頸在 Leaf-1 ↔ Spine/.test(lv.objectives[3].test(s)) && /使用率 94%：上行不夠/.test(lv.objectives[4].test(s)), '三個檢查各自說明：線上流量經過塞滿的線、備份太慢、上行不夠');
+      ok(hops('l1', '10.1.2.0') === 'Eth1/47,Eth1/48', '開場的路由：往機櫃 B 兩個下一站（兩條 25G）');
+      // 只限速：線上流量沒事了，但備份跑不完
+      for (const k of [1, 2, 3, 4]) s.flows.find((f) => f.id === 'bak' + k).mbps = 5000;
+      settle(s);
+      ok(lv.objectives[2].test(s) === true && util(s, 'Eth1/47') < 80 && /備份被限速了，天亮前跑不完/.test(lv.objectives[3].test(s)), '把備份限速到 5 Gbps：上行不塞了、線上流量沒事，但備份的目標不過（限速不是這一關的答案）');
+      for (const k of [1, 2, 3, 4]) s.flows.find((f) => f.id === 'bak' + k).mbps = 25000;
+      // 加上 100G 的線，舊的 25G 還留著：四條等價，慢的那條塞滿
+      addUplinks(s, cli);
+      ok(hops('l1', '10.1.2.0') === 'Eth1/47,Eth1/48,Eth1/49,Eth1/50' && s.devices.l1.rt.bgp.peers.length === 4 && s.devices.l1.rt.bgp.peers.every((p) => p.state === 'Established' && p.pfx === 1) && s.devices.s1.rt.bgp.peers.filter((p) => p.remoteAs === 65101 || p.remoteAs === '65101').length === 2,
+        '兩台交換器之間接兩條線、各建一個 BGP 鄰居關係：兩條都算一條路（往機櫃 B 四個下一站），每個鄰居各收到 1 筆');
+      ok(util(s, 'Eth1/48') === 100 && util(s, 'Eth1/47') === 0 && util(s, 'Eth1/49') === 25 && util(s, 'Eth1/50') === 31 && flow(s, 'bak1').mbps === 8750 && flow(s, 'bak4').mbps === 8750 && flow(s, 'bak2').mbps === 23500 && flow(s, 'web2').sat && !flow(s, 'web1').sat,
+        '25G 與 100G 一起當等價路徑：ECMP 不看頻寬，兩個備份加一條線上流量被分到 25G 的 Eth1/48（100%），100G 的那兩條只有 25% 與 31%');
+      ok(/有 25G 也有 100G。ECMP 不看頻寬/.test(lv.objectives[4].test(s)) && /Eth1\/48（往 Spine-2，25 Gbps 全雙工）使用率 94%/.test(lv.objectives[4].test(s)) && /Web-2 → 資料庫 經過 Leaf-1 的 Eth1\/48/.test(lv.objectives[2].test(s)), '檢查指出等價路徑裡速率不一樣');
+      // 舊的上行退出
+      cli('l1', ['configure terminal', 'interface ethernet 1/47-48', 'shutdown', 'end']);
+      settle(s);
+      ok(hops('l1', '10.1.2.0') === 'Eth1/49,Eth1/50' && util(s, 'Eth1/49') === 56 && util(s, 'Eth1/50') === 56 && [1, 2, 3, 4].every((k) => flow(s, 'bak' + k).mbps === 23500) && ['web1', 'web2'].every((id) => flow(s, id).mbps === 6000 && !flow(s, id).sat), '舊的 25G 退出之後：兩條 100G 各 56%，備份每台 23.5 Gbps（網路卡的上限），線上流量不再經過塞滿的線');
+      s.answers = { ratio: '3', full: '6' };
+      ok(sim.evaluate(s, lv.objectives).every((x) => x.pass), '21-2：用 CLI 一步一步做完，六個目標都通過');
+      // 換一個雜湊的種子：容量夠，但三個備份擠到同一條
+      const seeds = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
+      let uneven = '';
+      for (const u of seeds) { s.devices.l1.lsh = { mode: 'sdp', seed: u }; settle(s); const r = lv.objectives[4].test(s); if (r !== true) { uneven = r; break; } }
+      ok(/容量是夠的，但流量分得不均：ECMP 是照流分的/.test(uneven) && /卻只有 \d+%/.test(uneven), '手動換 universal-id 把流量重新洗牌：某些種子會讓三個備份擠到同一條 100G，檢查說明是分得不均、不是容量不夠');
+    }
+    {
+      // 也可以直接把舊的線拔掉；只接一條 100G 的話撐不住 Spine 故障以外的規範
+      const { lv, s } = fresh();
+      const { cli } = tools(s);
+      addUplinks(s, cli);
+      const { removeCable } = await import('../src/engine/model.js');
+      for (const c of s.cables.filter((x) => (x.a.dev === 'l1' && /^Eth1\/4[78]$/.test(x.a.port)) || (x.b.dev === 'l1' && /^Eth1\/4[78]$/.test(x.b.port))).map((x) => x.id)) removeCable(s, c);
+      settle(s);
+      s.answers = { ratio: '3', full: '6' };
+      ok(sim.evaluate(s, lv.objectives).every((x) => x.pass), '21-2 的另一種做法：接上 100G 之後把兩條 25G 的線拔掉，一樣通過');
+      const ev = (() => { const { lv: l2, s: s2 } = fresh(); s2.answers = { ratio: '6', full: '3' }; return sim.evaluate(s2, l2.objectives); })();
+      ok(!ev[0].pass && !ev[1].pass && !ev[2].pass && !ev[3].pass && !ev[4].pass && ev[5].pass, '開場：算錯的觀察題不算過；Spine-1 故障時連線本來就還通（另一條 25G）');
     }
   }
 }

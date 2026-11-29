@@ -185,7 +185,8 @@ export function flowsCard(ctx) {
         if (f.on === false) return note('muted', '已暫停。');
         if (!r) return null;
         if (r.why) return note('warn', `送不出去：${r.why}`);
-        return note(r.full ? 'warn' : 'ok', `目前 ${r.mbps} Mbps${r.full ? `，想要 ${f.mbps}：瓶頸在 ${r.where}` : ''}`);
+        const satDev = r.sat && state.devices[r.sat.dev];
+        return note(r.full || r.sat ? 'warn' : 'ok', `目前 ${r.mbps} Mbps${r.full ? `，想要 ${f.mbps}：瓶頸在 ${r.where}` : ''}${r.sat && !r.full && satDev ? `。但它經過的 ${satDev.name} 的 ${r.sat.port} 已經塞滿（${r.sat.n} 條流量在搶）：佇列一直是滿的，封包會被丟掉、重送，回應時間變長` : ''}`);
       }),
       h('div', { class: 'addrow' }, del(() => { state.flows = all.filter((x) => x !== f); ctx.commit(true); }, '刪除這個傳輸'))));
   }
