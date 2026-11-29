@@ -14,7 +14,7 @@
 import { macList } from './sim/core.js';
 
 /** MAC 位址表的容量（整台交換器共用一張表，不分 VLAN） */
-export const CAM_SIZE = { sw5: 2048, sw8: 4096, homerouter: 1024, c2960: 8192, c2960p: 8192, c9300: 32768, n93180: 92160, n9332: 92160, n9364: 92160 };
+export const CAM_SIZE = { sw5: 2048, sw8: 4096, homerouter: 1024, c2960: 8192, c2960p: 8192, c9300: 32768, n93180: 92160, n9332: 92160, n9364: 92160, n9332d: 92160 };
 export const camSize = (d) => CAM_SIZE[d.model] || 8192;
 /** macof 大約的速率：每秒送出這麼多個不同的來源 MAC */
 export const MACOF_PPS = 3000;

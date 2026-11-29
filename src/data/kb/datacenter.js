@@ -302,6 +302,10 @@ export const DATACENTER = [
     ],
     fig: { type: 'table', head: ['種類', '距離（400G 的量級）', '特性'], rows: [['DAC（被動銅纜）', '約 3 公尺以內', '最便宜、不耗電、延遲最低；又粗又硬'], ['ACC / AEC（主動銅纜）', '約 5 – 7 公尺', '線比較細；AEC 有重定時的晶片，比較貴'], ['AOC（主動光纜）', '幾十公尺', '兩端的模組和光纖做在一起，不能分開換'], ['SR8 / SR4（多模）', '約 100 公尺', '機房內；用 MPO 接頭'], ['DR4（單模，四芯並行）', '500 公尺', '可以拆成 4×100G；MPO 接頭'], ['FR4（單模，一對光纖）', '2 公里', '四個波長合在一對光纖裡；LC 接頭']] },
     pit: ['FEC 不一致：一端 RS-FEC、一端關掉，或種類不同，線路不會起來（或一直有錯誤）。拆成 4×100G 時特別容易發生。', '把 QSFP-DD 的模組硬塞進 OSFP 的埠（或反過來）：外型不一樣，插不進去。', 'DAC 買太長：超過規格的長度，燈可能會亮，但錯誤率很高。', 'MPO 的極性與芯數（MPO-12、MPO-16）、端面的研磨角度（APC / UPC）弄錯：燈不亮。', '沒有算光模組的耗電與散熱：一個 400G 的模組十瓦上下，32 個埠就是三百多瓦。'],
+    cmd: [
+      { v: 'Cisco NX-OS', c: ['interface breakout module 1 port 1 map 100g-4x', 'interface ethernet 1/1/1', ' fec rs-fec', 'show interface fec', 'show interface status'] },
+      { v: 'Linux（節點的網路卡）', c: ['ethtool --show-fec rdma1', 'sudo ethtool --set-fec rdma1 encoding rs', 'ethtool -S rdma1'] },
+    ],
     see: ['transceiver', 'cabling', 'crc', 'rail-design', 'dc-power-cooling'],
     deep: [
       {

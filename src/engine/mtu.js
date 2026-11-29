@@ -27,7 +27,7 @@ export const PPPOE_OVERHEAD = 8;
 /** 802.11 的一個訊框最多 2304 位元組：無線網路不能跑 Jumbo Frame */
 export const WIFI_MTU = 2304;
 
-const NEXUS = new Set(['n93180', 'n9332', 'n9364']);
+const NEXUS = new Set(['n93180', 'n9332', 'n9364', 'n9332d']);
 export const isNexus = (d) => NEXUS.has(d.model);
 export const isCat2960 = (d) => d.kind === 'mswitch' && /^c2960/.test(d.model);
 export const isCat9300 = (d) => d.model === 'c9300';

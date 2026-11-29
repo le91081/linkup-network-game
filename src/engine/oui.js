@@ -45,13 +45,13 @@ const BY_MODEL = {
   bigip: 'f5', ups: 'apc', esxi: 'intel', vm: 'vmware',
   hub4: 'netgear', sw5: 'tplink', sw8: 'tplink', homerouter: 'asus', ap: 'ubiquiti', ap6e: 'ubiquiti', ont: 'zte',
   hex: 'mikrotik', erx: 'ubiquiti', isr4321: 'cisco', isr4331: 'cisco', c2960: 'cisco', c2960p: 'cisco', c9300: 'cisco',
-  n93180: 'cisco', n9332: 'cisco', n9364: 'cisco', c9800: 'cisco', c9120: 'cisco', cx6100: 'aruba', ex2300: 'juniper',
+  n93180: 'cisco', n9332: 'cisco', n9364: 'cisco', n9332d: 'cisco', c9800: 'cisco', c9120: 'cisco', cx6100: 'aruba', ex2300: 'juniper',
   fg60f: 'fortinet', fg100f: 'fortinet', metroe: 'juniper', metroelan: 'juniper', internet: 'juniper', tgw: 'aws', vpc: 'aws',
 };
 
 // 會跑 STP 的交換器：同一家的都用同一組廠商碼（同一批採購的交換器本來就常常是同一組），
 // 這樣優先權一樣時「MAC 最小的當根橋」只看後半段，結果不會因為抽到哪一組廠商碼而變
-export const ONE_OUI = new Set(['c2960', 'c2960p', 'c9300', 'n93180', 'n9332', 'n9364', 'cx6100', 'ex2300', 'metroe', 'metroelan']);
+export const ONE_OUI = new Set(['c2960', 'c2960p', 'c9300', 'n93180', 'n9332', 'n9364', 'n9332d', 'cx6100', 'ex2300', 'metroe', 'metroelan']);
 
 /** 這個型號的這個介面用哪一家的廠商碼（筆電的無線網卡是另外一家做的） */
 export function ouiKey(model, key) {

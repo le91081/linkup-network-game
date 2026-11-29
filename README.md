@@ -120,6 +120,8 @@ npm run build    # 輸出到 dist/
 - **光纖數據機 (ONT)**：出廠是路由模式（自己撥 PPPoE、做 NAT、LAN 發 192.168.1.x），後面再接路由器就是兩層 NAT；「運作模式」改成橋接，數據機沒有自己的 IP，後面的路由器穿過它撥 PPPoE。從外面連進來、沒有連接埠轉發的連線，會說明是在哪一層 NAT 被擋下。
 - **UPS**：APC Smart-UPS 1500 供應 A 或 B 路（可以加外接電池組）。「UPS」分頁看負載、停電時撐多久，也可以模擬市電中斷：有 UPS 的那一路靠電池撐，沒有的那一路馬上斷電；負載超過額定就過載停止輸出，電池用完設備就關機。設備的「電源」分頁看得到兩路電的狀態。
 - **機櫃的 PDU 與斷路器**：機櫃可以有自己的 A、B 兩路 PDU（三相 415 V，16 / 32 / 63 A：11.5 / 23 / 45.3 kW）。裝在這個機櫃的設備，電源線接 A 路就是接這個機櫃 A 路的 PDU；負載超過額定，斷路器就跳脫，接在上面的電源供應器全部沒電、負載壓到另一路（另一路可能跟著跳）。跳脫之後要先把負載降下來，再到「機櫃立面圖」把它推回去（復歸）；原因沒排除就推回去，設備開機、工作一起來又會跳，畫面會跳通知。機櫃立面圖顯示每一路現在的負載與額定，下方的檢查會算「一路斷電時另一路要扛多少」。
+- **400G 與線材的距離**：Nexus 9332D-GX2B 有 32 個 400G 的 QSFP-DD 埠（QSFP28 的線與模組也插得進去，跑 100G）。線材照速率有距離上限：被動銅纜 DAC 在 400G 是 3 公尺（100G 以下 5 公尺）、主動式銅纜 AEC 7 公尺、主動式光纜 AOC 30 公尺；400G 的被動銅纜只超過兩成以內時燈會亮，但一直有 CRC 錯誤。光模組多了 400G-SR8（多模 100 公尺）、400G-DR4（單模 500 公尺，平行光纖）、400G-FR4（單模 2 公里，一對光纖）與 100G-DR；兩端的種類要一樣，平行光纖的 MPO 跳線要用 Type-B。點場景裡的線可以換線材、換光模組、換 MPO 的極性。400G 的埠可以拆成 4 × 100G（`interface breakout module 1 port <n> map 100g-4x`，或「連接埠」分頁的 breakout 卡片）。
+- **FEC**：25G 以上的線路兩端要用同一種 FEC，不一致就是線是好的、燈卻不亮。400G 一定是 RS-FEC（關不掉）、100G 預設 RS-FEC、25G 預設 FC-FEC。Nexus：介面底下的 `fec auto | fc-fec | off | rs-cons16 | rs-fec | rs-ieee`、`show interface fec`（設定的與實際在用的）；伺服器：`ethtool --show-fec <網路卡>`、`sudo ethtool --set-fec <網路卡> encoding auto | off | rs | baser`。訓練流量經過有 CRC 錯誤的線路會掉到四分之一（PFC 與 ECN 救不了線路本身的錯誤）。
 - **GPU 伺服器的電**：四個 2800 W 的電源供應器（2 + 2），有電的要夠供應整台才會運作；閒置約 1.6 kW、有訓練工作在跑約 5.2 kW。斷電過的設備電回來要重新開機，開機期間只用閒置的電。節點的終端機：`sudo ipmitool dcmi power reading`（BMC 量到的瓦數）、`sudo ipmitool sdr type "Power Supply"`（每個電源供應器的狀態與備援）。
 - **vMotion**：虛擬化主機可以新增 VMkernel 介面卡（vmk1…）並啟用 vMotion。「虛擬機器」分頁選目的主機、按「遷移 (vMotion)」：先做相容性檢查（兩台的 vMotion 介面卡真的連一次 TCP 8000、目的主機要有同名的連接埠群組與空的虛擬埠），通過就把虛擬機器搬過去。和 vCenter 一樣只比對群組的名稱，不比對 VLAN。
 - **Nexus 的 mgmt0**：Nexus 有帶外管理埠 mgmt0，在 vrf management 裡。NX-OS 的寫法：`vrf context management` → `ip route 0.0.0.0/0 <閘道>`、`interface mgmt0` → `vrf member management` → `ip address <IP>/<長度>`、`logging server <IP> 6 use-vrf management`、`ntp server <IP> use-vrf management`；running-config 也照 NX-OS 的格式。
@@ -156,7 +158,7 @@ npm run build    # 輸出到 dist/
 - **評分**：過關時依實際作答時間（畫面在前景、沒有開對話框才算；標準時間是 3 分鐘加上每個目標 1.5 分鐘）、看了幾個提示、跑了幾次完整測試給 S / A / B / C 與分數，關卡選單上顯示最佳等級。設定變更的次數只列出來參考。
 - **關卡編輯器**：自由模式的「關卡設計」可以寫關卡名稱、任務說明、提示，指定哪些設備鎖定（玩家看得到、不能設定），然後試玩、存成自訂關卡、或匯出成關卡檔分享；關卡選單的「自訂關卡」可以遊玩、匯出、刪除與匯入。
 
-## 關卡（22 章 197 關）
+## 關卡（22 章 198 關）
 
 | 章節 | 關卡數 | 主題 |
 | --- | --- | --- |
@@ -181,7 +183,7 @@ npm run build    # 輸出到 dist/
 | 19 進階實作 | 9 | CCNP 等級，除了會通還要符合設計上的要求（用 check 目標驗證）。iBGP 的 route reflector（六台路由器不做全網狀、client 與非 client、next-hop-self）；BGP 的流量工程（local-preference、MED、community 與 no-export，業者的路由器不能動）；MPLS L3VPN 的共用服務（extranet 的 route-target 設計、同一台 PE 上的 VRF 互相匯入）；園區核心的對齊（STP 根橋、HSRP Active、EtherChannel 與 track 要在同一台）；EIGRP 的彙總只設在一條線上（最長前綴把流量全拉到慢的那條、彙總的 Null0、variance 的不等價負載分擔、重分配的種子 metric）；OSPF 與 EIGRP 在兩個交界做雙向重分配（EIGRP 外部的 170 輸給倒回來的 OSPF E2：封包繞圈；`distance ospf external` 或路由標籤加 `distribute-list … in`；用種子 metric 決定主線與備援）；SPAN 設錯地方與方向、改用 RSPAN 把鏡像送到別台交換器上的感測器；核心路由器被 ICMP 洪水灌到 SSH 進不去，用 CoPP 分類限速（路由協定、管理、其他 ICMP 各一個 class）；照流量計費的 4G 備援平常關著，用 EEM 在主線不通時自動打開、恢復後關掉 |
 | 20 專家情境 | 2 | CCIE 風格的多張工單：一張大拓撲、好幾個互相獨立（有的還互相遮住）的故障，加上不能違反的設計限制。企業骨幹（OSPF 多區域與 totally stubby、預設路由的主備、NAT、DMVPN + IPsec、ACL 的順序，不准加靜態路由）；業者骨幹（核心少了一段 LDP：路由都在封包卻不通、VPNv4 的 route reflector 只有一台是 client、PE-CE 的靜態路由沒有重分配、route-target 打錯，PE 之間不准直接建鄰居、兩家客戶位址重疊又要互相看不到） |
 | 21 大型資料中心 | 2 | 幾百台交換器的 Clos 架構怎麼運作。用 eBGP 當 underlay（Nexus、NX-OS 的語法）：Spine 共用一個 AS、每台 Leaf 一個；BGP 預設只用一條最佳路徑，要 `maximum-paths` 才會同時用所有的 Spine；兩台 Leaf 用了同一個 AS 會被迴圈偵測丟掉；鄰居的 remote-as 寫錯停在 Idle。規劃中的關卡（超額訂閱、不中斷的維護、VXLAN / EVPN）見 PLAN.md 第 20 節 超額訂閱：一個機櫃的下行 150G、上行只有兩條 25G（3:1），夜間備份一開始上行就塞滿，線上服務的流量跟著被丟；接上 100G 的上行（兩台交換器之間各多一個 BGP 鄰居關係），再讓 25G 的舊線退出 —— ECMP 不看頻寬，速率不同的等價路徑會讓慢的那條先塞滿。 |
-| 22 AI 資料中心 | 5 | GPU 叢集的網路。訓練節點每張 GPU 一個後端的 100G 埠，照 rail 接線（每台節點的第 k 個埠接同一台 Leaf）；兩條線插反之後燈照樣亮，要用 LLDP 逐埠核對；RDMA 的網路全程 Jumbo Frame，Nexus 的 MTU 是每個介面各自設定。一台節點接四張網路（前端、後端、儲存、帶外管理的 BMC），各接各的交換器，主機只有前端設預設閘道，`ip route get` 看封包從哪一張網路卡出去。無損乙太網路：三台節點同時送給一台就塞車，RoCE 要不掉封包得分類、no-drop、每一跳的 PFC（交換器的埠與網路卡的 `mlnx_qos`）都對；只靠 PFC 會連沒塞車的流一起暫停，要加 ECN；一張壞掉的網路卡一直送 pause 會拖垮整條 rail，PFC watchdog 把它隔開。大象流與 ECMP：一櫃一台 Leaf、四台 Spine 的後端網路帳面上是 1:1，八條連線卻擠在兩條上行 —— ECMP 是照流分、不是照量分；雜湊要把第四層的埠算進去（`ip load-sharing`），每條連線要多開幾個 QP 才有熵（`NCCL_IB_QPS_PER_CONNECTION`），或讓交換器看負載挑路（DLB 的 flowlet 模式；per-packet 會讓 RDMA 的封包亂序）。GPU 機櫃的電：六台節點訓練時一共 31 kW，電源線有三條插在同一路，那一路的斷路器先跳；兩路平均分之後平常沒事，但一路斷電時另一路要扛全部、跟著跳 —— A、B 兩路各自都要撐得住整櫃，持續負載不超過額定的 80%，一個機櫃放不下就分櫃。規劃中的關卡（400G 的線）見 PLAN.md 第 20 節 |
+| 22 AI 資料中心 | 6 | GPU 叢集的網路。訓練節點每張 GPU 一個後端的 100G 埠，照 rail 接線（每台節點的第 k 個埠接同一台 Leaf）；兩條線插反之後燈照樣亮，要用 LLDP 逐埠核對；RDMA 的網路全程 Jumbo Frame，Nexus 的 MTU 是每個介面各自設定。一台節點接四張網路（前端、後端、儲存、帶外管理的 BMC），各接各的交換器，主機只有前端設預設閘道，`ip route get` 看封包從哪一張網路卡出去。無損乙太網路：三台節點同時送給一台就塞車，RoCE 要不掉封包得分類、no-drop、每一跳的 PFC（交換器的埠與網路卡的 `mlnx_qos`）都對；只靠 PFC 會連沒塞車的流一起暫停，要加 ECN；一張壞掉的網路卡一直送 pause 會拖垮整條 rail，PFC watchdog 把它隔開。大象流與 ECMP：一櫃一台 Leaf、四台 Spine 的後端網路帳面上是 1:1，八條連線卻擠在兩條上行 —— ECMP 是照流分、不是照量分；雜湊要把第四層的埠算進去（`ip load-sharing`），每條連線要多開幾個 QP 才有熵（`NCCL_IB_QPS_PER_CONNECTION`），或讓交換器看負載挑路（DLB 的 flowlet 模式；per-packet 會讓 RDMA 的封包亂序）。GPU 機櫃的電：六台節點訓練時一共 31 kW，電源線有三條插在同一路，那一路的斷路器先跳；兩路平均分之後平常沒事，但一路斷電時另一路要扛全部、跟著跳 —— A、B 兩路各自都要撐得住整櫃，持續負載不超過額定的 80%，一個機櫃放不下就分櫃。400G 的線：被動銅纜在 400G 只有 3 公尺，超過很多沒有燈、只超過一點點是燈亮但一直有 CRC 錯誤（RDMA 掉到四分之一）；相鄰的機櫃換 AEC、跨排換 AOC 或光模組；平行光纖的 MPO 跳線要用 Type-B；網路卡把 FEC 關掉的話兩端不一致、連線起不來。規劃中的關卡（VXLAN / EVPN）見 PLAN.md 第 20 節 |
 
 ## 學習輔助
 
@@ -532,7 +534,8 @@ CCNP 的兩張依 Cisco 公布的考試大綱（ENCOR v1.2、ENARSI v1.1）；CC
 - FortiGate 的安全設定檔只有網頁過濾（FortiGuard 類別，網站的類別是關卡設定的；沒有 URL 清單、評等覆寫、警告 / 驗證動作）與三種內建的 SSL 檢查（no-inspection、certificate-inspection、deep-inspection；沒有豁免清單與自訂設定檔）；應用程式控管依埠號或網址的主機名稱辨識少數幾個應用程式（BitTorrent、Tor、Facebook、YouTube、Steam），IPS 只有幾個代表性的攻擊特徵（Log4Shell、SQL injection、Shellshock）與依嚴重程度封鎖；DNS 過濾依 FortiGuard 類別把名稱換成 208.91.112.55（沒有 DoH 的偵測、安全搜尋與自訂網域清單），防毒只比對關卡放在網站上的病毒（EICAR 測試檔），沒有沙箱、郵件與檔案類型過濾。
 - IOS 的 Zone-Based Firewall 只在路由器上（match protocol 認得常用的協定，用埠號判斷、沒有深層檢查）；沒有 parameter-map（逾時、半開連線上限）、沒有 L7 的 inspect 政策、沒有 zone 內的政策；GUI 只編輯「一個協定清單 + inspect / pass」的簡化政策。時間型 ACL、Reflexive ACL 還沒有。
 - Console 線不畫在 3D 場景上，接上之後就是那台設備的命令列（沒有 line con 0 的密碼與 exec-timeout、沒有斷線的 BREAK 與密碼復原）；只有標成「在機房裡」的設備不能從面板直接設定，其他設備的 CLI 分頁也當成 Console。
-- breakout 只有 Nexus 的 QSFP 埠（25g-4x、10g-4x）：分歧線在場景裡畫成四條獨立的線；沒有 40G 的 QSFP+ 與 Catalyst 的 breakout。
+- breakout 只有 Nexus 的 QSFP 埠（25g-4x、10g-4x）與 QSFP-DD 埠（100g-4x）：分歧線在場景裡畫成四條獨立的線；沒有 40G 的 QSFP+、8 × 50G 與 Catalyst 的 breakout。
+- 線材與 FEC：FEC 只分成 RS、FC、關閉三個家族比對（RS-FEC 的幾種變體當成相容），沒有修正前的錯誤率與 FEC 的計數器；被動銅纜「超過一點點」固定是兩成以內、只有 400G 才有這個灰色地帶；AEC、AOC 的耗電只有數字，沒有算進設備的用電；沒有 OSFP 與 800G。
 - 電源：每個 PSU 接哪一路、機櫃的 PDU 與斷路器（只有三相 415 V 的三種規格）。沒有 PDU 的插座數、三相之間平不平衡、啟動的突波，斷路器是「超過額定就立刻跳」（真的斷路器看超過多少、持續多久）；耗電只有 GPU 伺服器分閒置與滿載，其他設備是固定的數字。只有防火牆 FG-100F、Catalyst 9300、Nexus、9800、機架伺服器有兩個電源槽，GPU 伺服器有四個。散熱（氣冷、水冷）只在知識庫與觀察題裡。
 - VTP 只有版本 1 / 2（沒有版本 3 的 primary server、沒有 VTP pruning）；同步是立即的；VTP 的設定和 server 的 VLAN 為了方便貼回而印在 running-config（真的 IOS 存在 vlan.dat，server / client 模式的 VLAN 不會出現在 running-config）。
 - FortiGate 的 HA 只有兩台一組的 Active-Passive：heartbeat 要兩台直接對接（不能經過交換器）、換手是立即的（沒有 hello 計時與 GARP 的時間差）、沒有 Active-Active、虛擬叢集、管理介面 (ha-mgmt-interface) 與 `execute ha manage`；HA uptime 簡化成「本來就是主要機的那台」。
@@ -630,6 +633,7 @@ src/engine/   模擬引擎（不依賴瀏覽器，可直接用 Node 測試）
   nxqos.js        NX-OS 的 QoS 指令表（type qos / network-qos / queuing、system qos、埠上的 PFC）與 running-config
   ecmp.js         ECMP 的雜湊（NX-OS 的 ip load-sharing：看哪些欄位、每台的種子）與動態負載平衡 (DLB) 的設定
   nxecmp.js       NX-OS 的 ip load-sharing 與 hardware profile dlb 的指令表與 running-config
+  fec.js          FEC：每個埠設定的與實際在用的種類、兩端對不對得上
   junos.js        Juniper 的 Junos：候選設定、commit、套用到交換器
   mplsvpn.js      業者的 MPLS L3VPN：VPNv4 路由、route reflector 的反射、route-target 匯入（含同一台 PE 上的 VRF 之間）、LDP 鄰居
   patch.js        配線架：前後同一孔相通、端對端的連線

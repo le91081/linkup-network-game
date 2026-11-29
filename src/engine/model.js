@@ -3,10 +3,12 @@ import { JUNOS_DEFAULT, applyJunos } from './junos.js';
 import { parseIp } from './ip.js';
 import { newVpc } from './cloud.js';
 import { opticsOf, opticLink, rejectsOptic } from './optics.js';
+import { fecMismatch } from './fec.js';
 
 const rj = (id, label = id, extra) => ({ id, label, media: 'rj45', ...extra });
 const sfp = (id, label = id) => ({ id, label, media: 'sfp' });
 const qsfp = (id, label = id) => ({ id, label, media: 'qsfp' });
+const qsfpdd = (id, label = id) => ({ id, label, media: 'qsfpdd' });
 /** 虛擬網卡：只能接在虛擬化主機的虛擬埠上 */
 const virt = (id, label = id) => ({ id, label, media: 'virt' });
 const seq = (n, f, from = 1) => Array.from({ length: n }, (_, i) => f(i + from));
@@ -15,18 +17,34 @@ export const MEDIA = {
   rj45: { name: 'RJ45', cable: 'Cat6 網路線', color: 0x4f9cf9 },
   sfp: { name: 'SFP+/SFP28', cable: 'DAC 直連銅纜', color: 0xf5b547 },
   qsfp: { name: 'QSFP28', cable: '100G 光纖', color: 0x35d6c1 },
+  qsfpdd: { name: 'QSFP-DD', cable: '400G 線材', color: 0x7ee0ff },
   virt: { name: '虛擬網卡', cable: '虛擬連線', color: 0xb48cff },
 };
 
 /** 線材種類：最大傳輸距離（公尺）與適用的接頭 */
 export const CABLES = {
   cat6: { name: 'Cat6 銅纜', max: 100, media: ['rj45'], color: 0x4f9cf9 },
-  dac: { name: 'DAC 直連銅纜', max: 5, media: ['sfp', 'qsfp'], color: 0xf5b547 },
-  mmf: { name: '多模光纖 (OM4) + SR 收發器', max: 300, media: ['sfp', 'qsfp'], color: 0x35d6c1 },
-  smf: { name: '單模光纖 (OS2) + LR 收發器', max: 10000, media: ['sfp', 'qsfp'], color: 0xf7e04a },
+  // 被動式的銅纜：速率越高能拉的距離越短（400G 大約 3 公尺）。稍微超過一點燈還會亮，但錯誤多到 FEC 修不完
+  dac: { name: 'DAC 直連銅纜', max: 5, bySpeed: [[400000, 3]], media: ['sfp', 'qsfp', 'qsfpdd'], color: 0xf5b547, watts: 0.1 },
+  // 主動式銅纜：接頭裡有晶片把訊號重新整理過（retimer），比被動式的細、拉得比較遠
+  aec: { name: 'AEC 主動式銅纜', max: 7, media: ['qsfp', 'qsfpdd'], color: 0xff9f6b, watts: 5 },
+  // 主動式光纜：兩端的光模組和光纖做死在一起，不用管接頭的清潔與極性
+  aoc: { name: 'AOC 主動式光纜', max: 30, media: ['sfp', 'qsfp', 'qsfpdd'], color: 0x8fe3a2, watts: 7 },
+  mmf: { name: '多模光纖 (OM4) + SR 收發器', max: 300, media: ['sfp', 'qsfp', 'qsfpdd'], color: 0x35d6c1 },
+  smf: { name: '單模光纖 (OS2) + LR 收發器', max: 10000, media: ['sfp', 'qsfp', 'qsfpdd'], color: 0xf7e04a },
   virtual: { name: '虛擬連線（主機內部）', max: Infinity, media: ['virt'], color: 0xb48cff },
 };
 export const cableKinds = (media) => Object.keys(CABLES).filter((k) => CABLES[k].media.includes(media));
+/** 這種線材在這個速率下最長可以拉幾公尺 */
+export function cableMax(kind, speed = 0) {
+  const k = CABLES[kind] || CABLES.dac;
+  for (const [sp, m] of k.bySpeed || []) if (speed >= sp) return m;
+  return k.max;
+}
+/** 被動銅纜超過上限一點點（兩成以內）：燈還會亮，但訊號太弱、錯誤很多 */
+export const DAC_MARGIN = 1.2;
+/** QSFP28 的模組插得進 QSFP-DD 的埠（向下相容）：兩種接頭可以用同一條線接起來 */
+export const mediaFits = (a, b) => a === b || [a, b].sort().join() === 'qsfp,qsfpdd';
 export const cableKind = (c) => c.kind || ((c.media || 'rj45') === 'rj45' ? 'cat6' : c.media === 'virt' ? 'virtual' : 'dac');
 /** 兩台設備之間的佈線距離（公尺）。關卡沒有特別指定時視為同一個機房內的 3 公尺 */
 export const pairDist = (state, a, b) => (state.dist && state.dist[[a, b].sort().join('|')]) || 3;
@@ -244,6 +262,10 @@ export const CATALOG = {
   n9364: {
     kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 9364C-GX',
     tagline: 'AI 後端的 Leaf / Spine · 64×100G QSFP28 · 支援動態負載平衡 (DLB)', ports: [...seq(64, (i) => qsfp('Eth1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
+  },
+  n9332d: {
+    kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 9332D-GX2B',
+    tagline: '400G 的 Leaf / Spine · 32×400G QSFP-DD（可以拆成 4×100G）· 支援動態負載平衡 (DLB)', ports: [...seq(32, (i) => qsfpdd('Eth1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
   },
   c9800: {
     kind: 'wlc', shape: 'switch-r', vendor: 'Cisco', title: 'Cisco Catalyst 9800-L',
@@ -484,11 +506,13 @@ export function addCable(state, aDev, aPort, bDev, bPort, kind) {
   if (aDev === bDev) return '不能把線接回同一台設備';
   const pa = portOf(A, aPort), pb = portOf(B, bPort);
   if (!pa || !pb) return '找不到連接埠';
-  if (pa.media !== pb.media) return `接頭規格不同（${MEDIA[pa.media].name} ↔ ${MEDIA[pb.media].name}）${[pa.media, pb.media].sort().join() === 'qsfp,sfp' ? '。QSFP28 的埠可以用 breakout 拆成 4 個 25G / 10G 的子埠（Nexus：interface breakout module 1 port <n> map 25g-4x），再用分歧線接 SFP28' : ''}`;
+  if (!mediaFits(pa.media, pb.media)) return `接頭規格不同（${MEDIA[pa.media].name} ↔ ${MEDIA[pb.media].name}）${[pa.media, pb.media].sort().join() === 'qsfp,sfp' ? '。QSFP28 的埠可以用 breakout 拆成 4 個 25G / 10G 的子埠（Nexus：interface breakout module 1 port <n> map 25g-4x），再用分歧線接 SFP28' : ''}`;
   if (cableAt(state, aDev, aPort)) return `${A.name} 的 ${pa.label} 已經插了線`;
   if (cableAt(state, bDev, bPort)) return `${B.name} 的 ${pb.label} 已經插了線`;
-  const k = kind && CABLES[kind] && CABLES[kind].media.includes(pa.media) ? kind : pa.media === 'rj45' ? 'cat6' : pa.media === 'virt' ? 'virtual' : 'dac';
-  state.cables.push({ id: 'c' + state.seq++, a: { dev: aDev, port: aPort }, b: { dev: bDev, port: bPort }, media: pa.media, kind: k });
+  // QSFP28 的埠接 QSFP-DD 的埠：用的是 QSFP28 的線
+  const cm = pa.media === pb.media ? pa.media : 'qsfp';
+  const k = kind && CABLES[kind] && CABLES[kind].media.includes(cm) ? kind : cm === 'rj45' ? 'cat6' : cm === 'virt' ? 'virtual' : 'dac';
+  state.cables.push({ id: 'c' + state.seq++, a: { dev: aDev, port: aPort }, b: { dev: bDev, port: bPort }, media: cm, kind: k });
   return null;
 }
 
@@ -517,7 +541,7 @@ export function primaryIp(dev) {
 export const isIp = (s) => parseIp(s) != null;
 
 // ── 連接埠速率 ──
-const MEDIA_SPEED = { rj45: 1000, sfp: 10000, qsfp: 100000, virt: 10000 };
+const MEDIA_SPEED = { rj45: 1000, sfp: 10000, qsfp: 100000, qsfpdd: 400000, virt: 10000 };
 const SFP_SPEED = { rack1u: 25000, esxi: 25000, n93180: 25000, c2960: 1000, c2960p: 1000 };
 export const portSpeed = (dev, p) => (p.speed ? p.speed : dev.kind === 'hub' ? 10 : p.media === 'sfp' ? SFP_SPEED[dev.model] || 10000 : MEDIA_SPEED[p.media]); // breakout 拆出來的子埠有自己的速率
 export const fmtSpeed = (m) => (m >= 1000 ? m / 1000 + ' Gbps' : m + ' Mbps');
@@ -539,11 +563,11 @@ export function fiberLink(state, c) {
   const pa = portOf(A, c.a.port), pb = portOf(B, c.b.port);
   if (!pa || !pb) return null;
   const sa = portSpeed(A, pa), sb = portSpeed(B, pb);
-  const optics = opticsOf(c, sa, sb, pa.media);
+  const optics = opticsOf(c, sa, sb, pa.media, pb.media);
   for (const [d, k] of [[A, 'a'], [B, 'b']]) {
     if (!d.sw && rejectsOptic(d, optics[k], (CATALOG[d.model] || {}).vendor)) return { optics, link: { down: `${d.name} 不接受第三方的收發器 ${optics[k]}（%PHY-4-UNSUPPORTED_TRANSCEIVER）：換成原廠的，或設定 service unsupported-transceiver` } };
   }
-  return { optics, link: opticLink(c, { optics, portA: sa, portB: sb, media: pa.media, nameA: `${A.name} 的 ${pa.label}`, nameB: `${B.name} 的 ${pb.label}` }, cableDist(state, c)) };
+  return { optics, link: opticLink(c, { optics, portA: sa, portB: sb, media: pa.media, mediaA: pa.media, mediaB: pb.media, nameA: `${A.name} 的 ${pa.label}`, nameB: `${B.name} 的 ${pb.label}` }, cableDist(state, c)) };
 }
 
 /**
@@ -588,10 +612,19 @@ export function linkInfo(state, devId, pid) {
   const fo = cab && fiberLink(state, cab);
   if (fo) {
     if (fo.link.down) return { down: fo.link.down };
+    const sp = Math.min(max, fo.link.speed), fw = fecMismatch(A, pid, B, peer.port, sp);
+    if (fw) return { down: fw, fec: true };
     const m = fo.link.marginal;
-    return { ...done(Math.min(max, fo.link.speed), 'full', 'full'), optic: fo, crcAt: m ? { dev: cab[m].dev, port: cab[m].port } : null };
+    return { ...done(sp, 'full', 'full'), optic: fo, crcAt: m ? { dev: cab[m].dev, port: cab[m].port } : null };
   }
-  if (pa.media !== 'rj45') return done(max, 'full', 'full'); // DAC：速率由埠決定，一律全雙工
+  if (pa.media !== 'rj45') {
+    // DAC、AEC、AOC：速率由埠決定，一律全雙工。兩端的 FEC 要一樣
+    const fw = pa.media === 'virt' ? null : fecMismatch(A, pid, B, peer.port, max);
+    if (fw) return { down: fw, fec: true };
+    // 被動銅纜超過上限一點點：燈會亮，但訊號太弱，錯誤多到 FEC 修不完（CRC 錯誤）
+    const kind = cab ? cableKind(cab) : 'dac', lim = cableMax(kind, max), meters = cab ? cableDist(state, cab) : 0;
+    return kind === 'dac' && meters > lim ? { ...done(max, 'full', 'full'), crcAt: { dev: cab.b.dev, port: cab.b.port }, longDac: { meters, max: lim } } : done(max, 'full', 'full');
+  }
   const ca = phyConfig(A, pid), cb = phyConfig(B, peer.port);
   if (broken && (ca.speed === 1000 || cb.speed === 1000)) return { down: '速率被寫死成 1000 Mbps，但這條網路線有線對斷了（1000BASE-T 要四對線都正常），連線建立不起來' };
   if (ca.speed != null && cb.speed != null && ca.speed !== cb.speed) return { down: `兩端的速率設定不同（${A.name} 是 ${ca.speed} Mbps、${B.name} 是 ${cb.speed} Mbps），連線建立不起來` };

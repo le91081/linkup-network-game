@@ -1,8 +1,8 @@
 // HUD：頂端列、任務面板、封包追蹤主控台、各種對話框
 import { h, icon, button, toast, faceplate } from './dom.js';
 import { LEVELS, CHAPTERS } from '../levels/index.js';
-import { CATALOG, CABLES, cableKinds, cableKind, pairDist, cableAt, portOf, removeCable, linkInfo, fiberLink } from '../engine/model.js';
-import { OPTICS, FIBER } from '../engine/optics.js';
+import { CATALOG, CABLES, cableKinds, cableKind, cableMax, mediaFits, pairDist, cableAt, portOf, portSpeed, removeCable, linkInfo, fiberLink } from '../engine/model.js';
+import { OPTICS, FIBER, formFits } from '../engine/optics.js';
 import { fmtIp } from '../engine/ip.js';
 import { pendingOf, fmtDur } from '../engine/sim.js';
 import { renderSandbox } from './sandbox.js';
@@ -353,10 +353,9 @@ function fiberBox(app, c, A, B, x, y) {
   const st = app.state, f = fiberLink(st, c);
   if (!f) return null;
   const reopen = () => { app.changed(); app.renderPanel(); openCableMenu(app, c.id, x, y); };
-  const media = portOf(A, c.a.port).media;
   const end = (k, D) => {
-    const o = OPTICS[f.optics[k]] || {};
-    const sel = h('select', { class: 'inp sel xcvr-sel', title: '更換這一端的收發器' }, Object.entries(OPTICS).filter(([, x]) => x.form === media).map(([pn, x]) =>
+    const o = OPTICS[f.optics[k]] || {}, media = portOf(D, c[k].port).media, sp = portSpeed(D, portOf(D, c[k].port));
+    const sel = h('select', { class: 'inp sel xcvr-sel', title: '更換這一端的收發器' }, Object.entries(OPTICS).filter(([, x]) => formFits(x.form, media) && x.speed <= sp && x.fiber === c.kind).map(([pn, x]) =>
       h('option', { value: pn, selected: pn === f.optics[k], text: `${pn}（${x.type}${x.vendor !== 'Cisco' ? '・第三方' : ''}）` })));
     sel.addEventListener('change', () => { c.optics = { ...(c.optics || {}), ...f.optics, [k]: sel.value }; toast(`${D.name}：換上 ${sel.value}`); reopen(); });
     const rx = !f.link.down && f.link.rx ? f.link.rx[k] : null;
@@ -366,6 +365,10 @@ function fiberBox(app, c, A, B, x, y) {
   return h('div', { class: 'xcvr-box' },
     end('a', A), end('b', B),
     f.link.marginal && h('span', { class: 'note warn', text: '收到的光太弱：燈有亮，但訊框有 CRC 錯誤、會掉封包。常見的原因是接頭髒了、光纖彎太多或太長。' }),
+    // 平行光纖的收發器（MPO 接頭）：跳線的極性
+    (OPTICS[f.optics.a] || {}).mpo || (OPTICS[f.optics.b] || {}).mpo ? h('label', { class: 'xcvr-end', 'data-polarity': '1' }, h('span', { class: 'mono', text: 'MPO 跳線的極性' }),
+      (() => { const ps = h('select', { class: 'inp sel kind-sel', title: '平行光纖的收發器之間要用 Type-B（交叉）' }, [['B', 'Type-B（交叉：一端的第 1 芯接到另一端的第 12 芯）'], ['A', 'Type-A（直通：第 1 芯接第 1 芯）']].map(([v, t]) => h('option', { value: v, selected: (c.polarity || 'B') === v, text: t })));
+        ps.addEventListener('change', () => { if (ps.value === 'B') delete c.polarity; else c.polarity = 'A'; toast(`換成 Type-${ps.value} 的 MPO 跳線`); reopen(); }); return ps; })()) : null,
     button('清潔兩端的光纖接頭', { ic: 'check', small: true, onclick: () => { const was = c.dirty && Object.keys(c.dirty).length; delete c.dirty; toast(was ? '用光纖清潔筆清過兩端的接頭：髒污清掉了' : '用光纖清潔筆清過兩端的接頭（本來就是乾淨的）'); reopen(); } }));
 }
 
@@ -377,10 +380,18 @@ export function openCableMenu(app, cableId, x, y) {
   const A = st.devices[c.a.dev], B = st.devices[c.b.dev];
   const li = !st.rt.why[c.id] && st.rt.cable[c.id] !== 'down' && linkInfo(st, c.a.dev, c.a.port);
   const fiber = !!fiberLink(st, c);
-  popover = h('div', { class: 'popover', style: { left: Math.min(x + 6, innerWidth - 300) + 'px', top: Math.min(y + 10, innerHeight - 190) + 'px' } },
+  const pA = portOf(A, c.a.port), pB = portOf(B, c.b.port), spd = pA && pB ? Math.min(portSpeed(A, pA), portSpeed(B, pB)) : 0;
+  const lim = cableMax(cableKind(c), spd);
+  // 換線材：同一種接頭可以用的線（銅纜、主動式、光纖）
+  const kinds = cableKinds(c.media || 'rj45');
+  const kindSel = kinds.length > 1 ? h('select', { class: 'inp sel kind-sel', 'data-kind': '1', title: '換成另一種線材' }, kinds.map((k) => { const m = cableMax(k, spd); return h('option', { value: k, selected: k === cableKind(c), text: `${CABLES[k].name}（${k === 'mmf' || k === 'smf' ? '距離看收發器' : `最長 ${m} 公尺`}）` }); })) : null;
+  if (kindSel) kindSel.addEventListener('change', () => { c.kind = kindSel.value; delete c.optics; delete c.polarity; delete c.dirty; toast(`換成 ${CABLES[c.kind].name}`); app.changed(); app.renderPanel(); openCableMenu(app, c.id, x, y); });
+  popover = h('div', { class: 'popover cable', style: { left: Math.max(8, Math.min(x + 6, innerWidth - 412)) + 'px', top: Math.min(y + 10, innerHeight - 190) + 'px' } },
     h('b', { text: fiber ? FIBER[c.kind] : CABLES[cableKind(c)].name }),
     h('span', { class: 'mono', text: `${A.name} [${portOf(A, c.a.port).label}]  ↔  ${B.name} [${portOf(B, c.b.port).label}]` }),
-    h('span', { class: 'muted', style: { fontSize: '12px' }, text: `兩端相距 ${pairDist(st, A.id, B.id)} 公尺 · ${fiber ? '能跑多遠由兩端的收發器決定' : `這種線材最長 ${CABLES[cableKind(c)].max} 公尺`}` }),
+    h('span', { class: 'muted', style: { fontSize: '12px' }, text: `兩端相距 ${pairDist(st, A.id, B.id)} 公尺 · ${fiber ? '能跑多遠由兩端的收發器決定' : `這種線材${lim !== CABLES[cableKind(c)].max ? `在 ${spd / 1000}G ` : ''}最長 ${lim} 公尺`}` }),
+    kindSel,
+    li && li.longDac && h('span', { class: 'note warn', text: `被動銅纜拉了 ${li.longDac.meters} 公尺，這個速率最長 ${li.longDac.max} 公尺：燈有亮，但訊號太弱，錯誤多到 FEC 修不完，訊框有 CRC 錯誤。換成主動式的線（AEC、AOC）或光纖。` }),
     li && h('span', { class: 'muted', style: { fontSize: '12px' }, text: `自動協商：${li.text}` }),
     +c.cir > 0 && h('span', { class: 'note warn', text: `電信業者的線路（例如 Metro Ethernet）：實體連線 ${li ? li.speed + ' Mbps' : ''}，合約頻寬只有 ${c.cir} Mbps。送超過合約的量，多出來的會在業者那端被管制丟掉 (policing)，語音也不例外；要在自己這端整形 (shape) 到合約以內。` }),
     li && li.half && h('span', { class: 'note warn', text: '半雙工：同一時間只能有一端傳送，否則會碰撞 (CSMA/CD)。' }),
@@ -401,7 +412,7 @@ export function openPortPick(app, aId, bId) {
   const st = app.state;
   const A = st.devices[aId], B = st.devices[bId];
   const free = (d) => d.ports.filter((p) => !cableAt(st, d.id, p.id));
-  const first = (d, media) => free(d).find((p) => p.media === media);
+  const first = (d, media) => free(d).find((p) => p.media === media) || free(d).find((p) => mediaFits(p.media, media));
   const pick = { a: null, b: null };
   let kind = null;
   for (const pa of free(A)) {
@@ -414,31 +425,34 @@ export function openPortPick(app, aId, bId) {
       h('div', { class: 'ttl' }, h('b', { text: d.name }), h('span', { text: CATALOG[d.model].title }), h('em', { text: pick[key] ? portOf(d, pick[key]).label : '請選擇連接埠' })),
       faceplate(st, d, {
         selected: pick[key],
-        pickable: (p) => (cableAt(st, d.id, p.id) ? '已經插了線' : free(od).some((q) => q.media === p.media) ? true : '對方沒有相同規格的空埠'),
+        pickable: (p) => (cableAt(st, d.id, p.id) ? '已經插了線' : free(od).some((q) => mediaFits(q.media, p.media)) ? true : '對方沒有相同規格的空埠'),
         onPick: (p) => {
           pick[key] = p.id;
           const o = pick[okey] && portOf(od, pick[okey]);
-          if (!o || o.media !== p.media) pick[okey] = first(od, p.media)?.id || null;
+          if (!o || !mediaFits(o.media, p.media)) pick[okey] = first(od, p.media)?.id || null;
           draw();
         },
       }));
     const ok = pick.a && pick.b;
-    const kinds = ok ? cableKinds(portOf(A, pick.a).media) : [];
+    const ma = ok ? portOf(A, pick.a) : null, mb = ok ? portOf(B, pick.b) : null;
+    const spd = ok ? Math.min(portSpeed(A, ma), portSpeed(B, mb)) : 0;
+    const kinds = ok ? cableKinds(ma.media === mb.media ? ma.media : 'qsfp') : [];
     if (!kinds.includes(kind)) kind = kinds[0];
     const dist = pairDist(st, aId, bId);
+    const maxOf = (k) => cableMax(k, spd);
     const kindSel = kinds.length > 1 && h('select', { class: 'inp sel', onchange: (e) => { kind = e.target.value; draw(); } },
-      kinds.map((k) => h('option', { value: k, selected: k === kind, text: `${CABLES[k].name}（最長 ${CABLES[k].max >= 1000 ? CABLES[k].max / 1000 + ' 公里' : CABLES[k].max + ' 公尺'}）` })));
-    const tooFar = ok && dist > CABLES[kind].max;
+      kinds.map((k) => h('option', { value: k, selected: k === kind, text: `${CABLES[k].name}（最長 ${maxOf(k) >= 1000 ? maxOf(k) / 1000 + ' 公里' : maxOf(k) + ' 公尺'}）` })));
+    const tooFar = ok && dist > maxOf(kind);
     const go = button('接上網路線', { ic: 'cable', kind: 'primary', onclick: () => { closeModal(); app.connect(aId, pick.a, bId, pick.b, kind); } });
     go.disabled = !ok;
     dlg.replaceChildren(...[
       h('h2', { text: '選擇連接埠' }),
-      h('p', { class: 'muted', text: '亮綠燈的埠已經插了線。不同規格的接頭（RJ45 / SFP / QSFP）不能互接。' }),
+      h('p', { class: 'muted', text: '亮綠燈的埠已經插了線。不同規格的接頭（RJ45 / SFP / QSFP）不能互接；QSFP28 的線可以插在 QSFP-DD 的埠上（跑 100G）。' }),
       side(A, 'a', B, 'b'), side(B, 'b', A, 'a'),
       ok && h('div', { class: 'pp-cable' },
         h('label', { class: 'field' }, h('span', { class: 'f-label', text: `線材 · 這兩台設備相距 ${dist} 公尺` }),
-          kindSel || h('div', { class: 'inp', style: { display: 'flex', alignItems: 'center' }, text: `${CABLES[kind].name}（最長 ${CABLES[kind].max} 公尺）` })),
-        tooFar && h('div', { class: 'note warn', text: `${CABLES[kind].name}最長只能拉 ${CABLES[kind].max} 公尺，接上去也不會有燈號。${kinds.length > 1 ? '請換一種線材。' : '這個距離需要改用光纖（SFP 埠）。'}` })),
+          kindSel || h('div', { class: 'inp', style: { display: 'flex', alignItems: 'center' }, text: `${CABLES[kind].name}（最長 ${maxOf(kind)} 公尺）` })),
+        tooFar && h('div', { class: 'note warn', text: `${CABLES[kind].name}${maxOf(kind) !== CABLES[kind].max ? `在 ${spd / 1000}G ` : ''}最長只能拉 ${maxOf(kind)} 公尺，${kind === 'dac' && dist <= maxOf(kind) * 1.2 && spd >= 400000 ? '超過一點點：燈會亮，但會一直有 CRC 錯誤。' : '接上去也不會有燈號。'}${kinds.length > 1 ? '請換一種線材。' : '這個距離需要改用光纖（SFP 埠）。'}` })),
       h('div', { class: 'd-actions' }, button('取消', { kind: 'ghost', onclick: closeModal }), go)].filter(Boolean));
   };
   draw();

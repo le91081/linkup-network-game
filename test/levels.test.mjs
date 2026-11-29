@@ -7114,6 +7114,126 @@ console.log('\n資料中心：BGP 多路徑、NX-OS 的 BGP 語法、GPU 伺服�
       ok(!Object.keys(s.rt.pdus).length && !Object.keys(s.rt.off).length && rk.rackPower(s, 'A').pdu === undefined && rk.rackPower(s, 'A').pct > 100, '機櫃沒有設定 PDU：不檢查容量、不會跳（只在機櫃圖上用舊的 16 A 估算提醒）');
     }
   }
+  // ── 22-5 400G 的線：QSFP-DD、線材的距離（DAC / AEC / AOC）、400G 的光模組與 MPO 極性、FEC、400G 拆成 4 × 100G ──
+  {
+    const M = await import('../src/engine/model.js');
+    const F = await import('../src/engine/fec.js');
+    const O = await import('../src/engine/optics.js');
+    const { breakoutPort, unbreakoutPort, breakoutMapsFor } = await import('../src/engine/breakout.js');
+    const { xcvrType } = await import('../src/ui/cli-fec.js');
+    ok(M.cableMax('dac', 400000) === 3 && M.cableMax('dac', 100000) === 5 && M.cableMax('dac', 25000) === 5 && M.cableMax('aec', 400000) === 7 && M.cableMax('aoc', 400000) === 30 && M.cableKinds('qsfpdd').join() === 'dac,aec,aoc,mmf,smf' && M.cableKinds('sfp').join() === 'dac,aoc,mmf,smf' && M.cableKinds('rj45').join() === 'cat6',
+      '線材的距離上限：被動銅纜在 400G 是 3 公尺（100G 以下 5 公尺）、AEC 7 公尺、AOC 30 公尺；QSFP-DD 的埠五種線都能用');
+    ok(M.mediaFits('qsfp', 'qsfpdd') && M.mediaFits('qsfpdd', 'qsfp') && !M.mediaFits('sfp', 'qsfpdd') && !M.mediaFits('rj45', 'sfp') && O.formFits('qsfp', 'qsfpdd') && !O.formFits('qsfpdd', 'qsfp')
+      && O.defaultOptic('smf', 'qsfpdd', 400000) === 'QDD-400G-DR4-S' && O.defaultOptic('mmf', 'qsfpdd', 400000) === 'QDD-400G-SR8-S' && O.defaultOptic('smf', 'qsfp', 100000) === 'QSFP-100G-LR4-S' && O.defaultOptic('smf', 'qsfpdd', 100000) === 'QSFP-100G-LR4-S',
+      'QSFP28 的線與模組插得進 QSFP-DD 的埠（反過來不行）；400G 的單模預設是 DR4、多模是 SR8，100G 的預設不變');
+    ok(F.fecDefault(400000) === 'rs' && F.fecDefault(100000) === 'rs' && F.fecDefault(25000) === 'fc' && F.fecDefault(10000) === 'off' && !F.fecApplies(10000) && F.FEC_NX['rs-ieee'] === 'rs' && F.FEC_HOST.baser === 'fc', 'FEC 的預設：400G 與 100G 是 RS-FEC、25G 是 FC-FEC、10G 以下沒有');
+    {
+      // 一台 400G 的交換器：拆埠、設定 FEC
+      const s = MS([D('n9332d', 'a', { name: 'A' }), D('n9332d', 'b', { name: 'B' }), D('n9332', 'c', { name: 'C' }), D('gpusrv', 'g', { name: 'G' })], []);
+      recomputeNow(s);
+      const A = s.devices.a;
+      ok(A.ports.filter((p) => p.media === 'qsfpdd').length === 32 && M.portSpeed(A, A.ports[0]) === 400000 && breakoutMapsFor('qsfpdd').join() === '100g-4x' && breakoutMapsFor('qsfp').join() === '25g-4x,10g-4x', 'Nexus 9332D-GX2B：32 個 400G 的 QSFP-DD 埠');
+      ok(/400G 的 QSFP-DD 埠：map 要是 100g-4x/.test(breakoutPort(s, A, 'Eth1/1', '25g-4x')) && breakoutPort(s, A, 'Eth1/1', '100g-4x') === null && A.ports.slice(0, 4).every((p, n) => p.id === `Eth1/1/${n + 1}` && p.media === 'qsfp' && p.speed === 100000)
+        && /100G 的 QSFP28 埠：map 要是 25g-4x 或 10g-4x/.test(breakoutPort(s, s.devices.c, 'Eth1/1', '100g-4x')), '400G 的埠只能拆成 4 × 100G（子埠是 QSFP28）；100G 的埠只能拆成 4 × 25G / 10G');
+      ok(/^interface breakout module 1 port 1 map 100g-4x$/m.test([].concat(runningConfig(s, A)).join('\n')) && unbreakoutPort(s, A, 'Eth1/1') === null && A.ports[0].id === 'Eth1/1' && A.ports[0].media === 'qsfpdd' && !A.breakout, '合回去：還是 400G 的 QSFP-DD 埠');
+      breakoutPort(s, A, 'Eth1/1', '100g-4x');
+      const { cli, rc } = tools(s);
+      // QSFP28 接 QSFP-DD：跑 100G
+      ok(M.addCable(s, 'a', 'Eth1/2', 'c', 'Eth1/1', 'dac') === null && s.cables[0].media === 'qsfp' && /SFP/.test(M.addCable(s, 'a', 'Eth1/3', 'g', 'eth0') || '') && M.addCable(s, 'a', 'Eth1/1/1', 'g', 'rdma1', 'dac') === null && M.addCable(s, 'a', 'Eth1/3', 'b', 'Eth1/3') === null, 'QSFP28 的埠可以接 QSFP-DD 的埠（用 QSFP28 的線）；SFP 的埠不行');
+      settle(s);
+      ok(M.linkInfo(s, 'a', 'Eth1/2').speed === 100000 && M.linkInfo(s, 'a', 'Eth1/3').speed === 400000 && M.linkInfo(s, 'a', 'Eth1/1/1').speed === 100000, '速率：QSFP-DD 對 QSFP28 是 100G、兩端都是 QSFP-DD 是 400G、拆出來的子埠 100G');
+      const e = cli('a', ['configure terminal', 'interface ethernet 1/3', 'fec off', 'fec fc-fec', 'fec rs-fec', 'exit', 'interface ethernet 1/2', 'fec rs-ieee', 'fec bogus', 'fec off', 'end']);
+      ok((e.match(/ERROR: FEC validation failed on eth1\/3 due to incompatible configured speed or transceiver type/g) || []).length === 2 && /一定要 RS-FEC/.test(e) && /ERROR: FEC validation failed on eth1\/2 .*rs-ieee 是 25G \/ 50G 用的/.test(e) && /用法：fec auto \| fc-fec \| off \| rs-cons16 \| rs-fec \| rs-ieee/.test(e),
+        'fec 指令：400G 只收 auto 與 rs-fec（關不掉）；25G 用的種類不能設在 100G 上；不認得的寫法顯示用法');
+      ok(/^interface Ethernet1\/3\n(?: .*\n)* fec rs-fec$/m.test(rc('a')) && /^interface Ethernet1\/2\n(?: .*\n)* fec off$/m.test(rc('a')) && F.fecAdmin(A, 'Eth1/2') === 'off' && F.fecOper(A, 'Eth1/2', 100000) === 'off' && F.fecOper(A, 'Eth1/3', 400000) === 'rs', 'running-config 有 fec 那一行；100G 可以關、400G 實際上永遠是 RS-FEC');
+      settle(s);
+      const li = M.linkInfo(s, 'a', 'Eth1/2');
+      ok(li.down && li.fec && /兩端的 FEC 不一致：A 的 Eth1\/2 是 關閉（設定成 off），C 的 Eth1\/1 是 RS-FEC（auto）/.test(li.down) && !s.rt.links['a:Eth1/2'] && s.rt.cable[s.cables[0].id] === 'down', '一端把 FEC 關掉：兩端不一致，連線建立不起來（線是好的、燈不亮）');
+      const sf = cli('a', ['show interface fec']);
+      ok(/^Name +Ifindex +Admin-fec +Oper-fec +Status +Speed +Type$/m.test(sf) && /^Eth1\/2 +0x1a\w+ +off +auto +notconnect +100G +QSFP-100G-CR$/m.test(sf) && /^Eth1\/3 +0x1a\w+ +Rs-fec +Rs-fec +connected +400G +QSFP-DD-400G-CR$/m.test(sf) && /^Eth1\/1\/1 +0x1a\w+ +auto +Rs-fec +connected +100G +QSFP-100G-CR$/m.test(sf) && /Eth1\/2：兩端的 FEC 不一致/.test(sf),
+        'show interface fec：設定的與實際在用的 FEC、狀態、速率、插的是哪一種線；不一致的那個埠會說明');
+      cli('a', ['configure terminal', 'interface ethernet 1/2', 'no fec', 'end']); settle(s);
+      ok(!!s.rt.links['a:Eth1/2'] && !/fec off/.test(rc('a')), 'no fec：回到 auto，連線恢復');
+      // 主機那一端
+      const gi = s.devices.g.ifaces.find((i) => i.id === 'rdma1');
+      gi.fec = 'baser'; settle(s);
+      ok(/G 的 rdma1 是 FC-FEC（設定成 baser）/.test(M.linkInfo(s, 'a', 'Eth1/1/1').down) && F.fecOper(s.devices.g, 'rdma1', 100000) === 'fc', '節點的網路卡設成 BaseR（FC-FEC）、交換器是 RS-FEC：一樣不通');
+      delete gi.fec; settle(s);
+      // 距離：被動銅纜在 400G 超過 3 公尺
+      s.dist = { 'a|b': 3.5 }; settle(s);
+      let l3 = M.linkInfo(s, 'a', 'Eth1/3');
+      ok(!l3.down && l3.crcAt && l3.crcAt.dev === 'b' && l3.longDac.meters === 3.5 && l3.longDac.max === 3 && !!s.rt.links['a:Eth1/3'], '400G 的被動銅纜拉 3.5 公尺（上限 3 公尺）：燈會亮，但一直有 CRC 錯誤');
+      s.dist = { 'a|b': 4 }; settle(s);
+      ok(!s.rt.links['a:Eth1/3'] && /DAC 直連銅纜在 400G 最長只能拉 3 公尺，但這兩台設備相距 4 公尺/.test(s.rt.why[s.cables.find((c) => c.a.port === 'Eth1/3').id]), '再長就沒有燈號，原因寫出這個速率的上限');
+      const c3 = s.cables.find((c) => c.a.port === 'Eth1/3');
+      c3.kind = 'aec'; settle(s); l3 = M.linkInfo(s, 'a', 'Eth1/3');
+      ok(!l3.down && !l3.crcAt && xcvrType(s, A, A.ports.find((p) => p.id === 'Eth1/3')) === 'QSFP-DD-400G-AEC', '換成 AEC（7 公尺）：通了，沒有 CRC');
+      s.dist = { 'a|b': 15 }; settle(s);
+      ok(/AEC 主動式銅纜最長只能拉 7 公尺/.test(s.rt.why[c3.id]), 'AEC 拉 15 公尺：不通');
+      c3.kind = 'aoc'; settle(s);
+      ok(!!s.rt.links['a:Eth1/3'] && xcvrType(s, A, A.ports.find((p) => p.id === 'Eth1/3')) === 'QSFP-DD-400G-AOC', 'AOC（30 公尺）：通');
+      // 光纖與光模組
+      c3.kind = 'smf'; c3.polarity = 'A'; settle(s);
+      ok(/MPO 跳線的極性不對（Type-A，直通）/.test(M.linkInfo(s, 'a', 'Eth1/3').down) && M.fiberLink(s, c3).optics.a === 'QDD-400G-DR4-S', '單模光纖預設插 400G-DR4（平行光纖）：MPO 跳線用了直通的 Type-A，沒有燈');
+      delete c3.polarity; settle(s);
+      ok(M.linkInfo(s, 'a', 'Eth1/3').speed === 400000 && M.linkInfo(s, 'a', 'Eth1/3').optic.link.rx.a === -3.7 && /QSFP-DD-400G-DR4/.test(cli('a', ['show interface fec'])), 'Type-B：通了；收到的光 -3.7 dBm（靈敏度 -5.9）');
+      c3.optics = { a: 'QDD-400G-FR4-S', b: 'QDD-400G-DR4-S' }; settle(s);
+      ok(/兩端的收發器接法不同（QDD-400G-FR4-S 是一對光纖、LC 接頭，QDD-400G-DR4-S 是平行光纖、MPO-12 接頭）/.test(M.linkInfo(s, 'a', 'Eth1/3').down), '一端 FR4、一端 DR4：接頭與訊號都不一樣，不通');
+      c3.optics = { a: 'QDD-400G-FR4-S', b: 'QDD-400G-FR4-S' }; c3.polarity = 'A'; settle(s);
+      ok(M.linkInfo(s, 'a', 'Eth1/3').speed === 400000, '兩端都 FR4（一對光纖、LC 接頭）：通，而且沒有 MPO 極性的問題');
+      s.dist = { 'a|b': 1500 }; settle(s);
+      ok(!M.linkInfo(s, 'a', 'Eth1/3').down, 'FR4 拉 1.5 公里：通');
+      c3.optics = { a: 'QDD-400G-DR4-S', b: 'QDD-400G-DR4-S' }; delete c3.polarity; settle(s);
+      ok(/400GBASE-DR4 最長 500 公尺/.test(M.linkInfo(s, 'a', 'Eth1/3').down), 'DR4 拉 1.5 公里：超過 500 公尺，不通');
+      // 100G 的兩種單模模組不能混用
+      const c2 = s.cables[0];
+      c2.kind = 'smf'; c2.optics = { a: 'QSFP-100G-DR-S', b: 'QSFP-100G-LR4-S' }; settle(s);
+      ok(/兩端的收發器訊號不一樣（QSFP-100G-DR-S 是 單一波長的 PAM4、QSFP-100G-LR4-S 是 四個波長的 NRZ）/.test(M.linkInfo(s, 'a', 'Eth1/2').down), '100G-DR（單一波長）對 100G-LR4（四個波長）：速率一樣也不通');
+      c2.optics = { a: 'QSFP-100G-DR-S', b: 'QSFP-100G-DR-S' }; settle(s);
+      ok(M.linkInfo(s, 'a', 'Eth1/2').speed === 100000 && /400G 的 QSFP-DD 的收發器，插不進這個埠|QSFP-DD 的收發器，插不進這個埠/.test((() => { c2.optics = { a: 'QDD-400G-DR4-S', b: 'QDD-400G-DR4-S' }; settle(s); return M.linkInfo(s, 'a', 'Eth1/2').down; })()), '兩端都 100G-DR：通；QSFP-DD 的模組插不進 QSFP28 的埠');
+    }
+    {
+      // 22-5：開場與每一步
+      const fresh = () => { const lv = LEVELS.find((x) => x.id === 'l198'), s = lv.setup(); settle(s); return { lv, s }; };
+      const { lv, s } = fresh();
+      const { cli } = tools(s);
+      const cab = (pid) => s.cables.find((c) => c.a.dev === 'l1' && c.a.port === pid);
+      const flows = () => s.rt.roce.flows.map((f) => (f.ok ? `${Math.round(f.gbps)}/${f.state}` : 'X')).join(' ');
+      const passes = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+      ok(flows() === '25/crc X' && passes() === '000000' && /Spine-1 的 Eth1\/1 一直有 CRC 錯誤（被動銅纜拉了 3\.5 公尺，這個速率最長 3 公尺，訊號太弱）/.test(s.rt.roce.flows[0].why) && /PFC 與 ECN 管的是塞車，救不了線路本身的錯誤/.test(s.rt.roce.flows[0].why) && /兩端的 FEC 不一致/.test(s.rt.roce.flows[1].why),
+        '22-5 開場：唯一亮著的上行有 CRC 錯誤，GPU-1 的流量只剩四分之一；GPU-2 的網路卡因為 FEC 不一致沒有連線');
+      const st = cli('l1', ['show interface status']);
+      ok(/^Eth1\/29 +connected/m.test(st) && /^Eth1\/30 +notconnect/m.test(st) && /^Eth1\/31 +notconnect/m.test(st) && /^Eth1\/1\/2 +notconnect/m.test(st), 'show interface status：三條上行只有一條 connected');
+      sim.advance(s, 20);
+      ok(+(/(\d+) CRC/.exec(cli('s1', ['show interface ethernet 1/1'])) || [0, 0])[1] > 100, 'Spine-1 那一端的 CRC 計數器一直在增加');
+      const ev = sim.evaluate(s, lv.objectives);
+      ok(/Eth1\/29（往 Spine-1）燈有亮，但一直有 CRC 錯誤：被動銅纜拉了 3\.5 公尺，400G 最長 3 公尺/.test(ev[1].reason) && /GPU-2 的 rdma1 把 FEC 關掉了（設定是 off）/.test(ev[3].reason), '檢查說明是哪一條線、為什麼');
+      cab('Eth1/29').kind = 'aec'; settle(s);
+      ok(flows() === '100/full X' && /Eth1\/30（往 Spine-2）沒有燈號：DAC 直連銅纜在 400G 最長只能拉 3 公尺，但這兩台設備相距 15 公尺/.test(sim.evaluate(s, lv.objectives)[1].reason), 'Spine-1 換 AEC：GPU-1 的流量回到 100 Gbps；接著指出往 Spine-2 的銅纜太長');
+      cab('Eth1/30').kind = 'aec'; settle(s);
+      ok(/AEC 主動式銅纜最長只能拉 7 公尺/.test(sim.evaluate(s, lv.objectives)[1].reason), '往 Spine-2 換 AEC：15 公尺還是不夠');
+      cab('Eth1/30').kind = 'aoc'; settle(s);
+      ok(/Eth1\/31（往 Spine-3）沒有燈號：MPO 跳線的極性不對/.test(sim.evaluate(s, lv.objectives)[1].reason), '換 AOC 通了；接著指出往 Spine-3 的 MPO 極性');
+      delete cab('Eth1/31').polarity; settle(s);
+      ok(passes() === '010000' && s.devices.l1.rt.bgp.peers.every((p) => p.state === 'Established'), '三條上行都通、BGP 都建立了');
+      // 錯的修法：把 Leaf 那一端的 FEC 也關掉
+      cli('l1', ['configure terminal', 'interface ethernet 1/1/2', 'fec off', 'end']);
+      ok(flows() === '100/full 100/full' && passes() === '011010' && /Leaf-1 的 Eth1\/1\/2 把 FEC 關掉了（設定是 off）/.test(sim.evaluate(s, lv.objectives)[3].reason), '把 Leaf 那一端也關掉 FEC：連線起來了，但不符合規範');
+      cli('l1', ['configure terminal', 'interface ethernet 1/1/2', 'no fec', 'end']);
+      delete s.devices.gpu2.ifaces.find((i) => i.id === 'rdma1').fec; settle(s);
+      s.answers = { reach: ['smf', 'aoc'], watts: '320' };
+      ok(passes() === '111111', '22-5：逐項修好、作答（複選題的順序不拘），六個目標都通過');
+      s.answers = { reach: ['aoc', 'smf', 'aec'], watts: '32' };
+      ok(passes() === '011110', '複選多選了 AEC、瓦數算錯：兩題觀察題不過');
+      // 另一種做法：往 Spine-2 用光纖
+      const { lv: lv2, s: s2 } = fresh();
+      const cab2 = (pid) => s2.cables.find((c) => c.a.dev === 'l1' && c.a.port === pid);
+      cab2('Eth1/29').kind = 'aoc'; cab2('Eth1/30').kind = 'smf'; cab2('Eth1/31').optics = { a: 'QDD-400G-FR4-S', b: 'QDD-400G-FR4-S' };
+      s2.devices.gpu2.ifaces.find((i) => i.id === 'rdma1').fec = 'rs'; settle(s2);
+      s2.answers = { reach: ['aoc', 'smf'], watts: '320' };
+      ok(sim.evaluate(s2, lv2.objectives).every((r) => r.pass), '22-5 的另一種做法：AOC、單模光纖加 DR4、往 Spine-3 兩端換成 FR4（LC 接頭，不用管 MPO 的極性）、網路卡明確設成 rs');
+    }
+  }
 }
 
 // ── 題庫與證照對照表的資料檢查 ──

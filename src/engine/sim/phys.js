@@ -4,7 +4,7 @@ import { patchThrough } from '../patch.js';
 import { prepVpc, lagIdentity } from '../vpc.js';
 import { stackPortDown } from '../stack.js';
 import { stpPrio, isMst, mstKey, bpduFilterIf, bpduGuardOn, loopGuardOn , udldOn } from '../stpcfg.js';
-import { CABLES, CATALOG, DTP_MODELS, POE_CLASS_W, cableDist, cableKind, linkInfo, fiberLink, looseNext } from '../model.js';
+import { CABLES, CATALOG, DAC_MARGIN, DTP_MODELS, POE_CLASS_W, cableDist, cableKind, cableMax, linkInfo, fiberLink, looseNext, portOf, portSpeed } from '../model.js';
 import { rejectsOptic } from '../optics.js';
 import { cdpOn, lldpRxOn, lldpTxOn, speaksCdp } from '../disc.js';
 import { spanDest } from '../wire.js';
@@ -72,10 +72,13 @@ export function prepPhysical(state) {
       else if (adm) rt.why[c.id] = `${adm[0].name} 的 ${(adm[0].ports.find((p) => p.id === adm[1]) || {}).label || adm[1]} 被停用 (shutdown)`;
       continue;
     }
+    // 線材的距離上限看速率（被動銅纜在 400G 只有 3 公尺）；被動銅纜超過一點點還會亮燈，但有 CRC 錯誤（見 linkInfo）
     const kind = CABLES[cableKind(c)], meters = cableDist(state, c);
-    if (meters > kind.max && !fiberLink(state, c)) {
+    const ppa = portOf(A, c.a.port), ppb = portOf(B, c.b.port), sp = ppa && ppb ? Math.min(portSpeed(A, ppa), portSpeed(B, ppb)) : 0;
+    const lim = cableMax(cableKind(c), sp);
+    if (meters > lim * (cableKind(c) === 'dac' && sp >= 400000 ? DAC_MARGIN : 1) && !fiberLink(state, c)) {
       rt.cable[c.id] = 'down';
-      rt.why[c.id] = `${kind.name}最長只能拉 ${kind.max} 公尺，但這兩台設備相距 ${meters} 公尺`;
+      rt.why[c.id] = `${kind.name}${lim !== kind.max ? `在 ${sp / 1000}G ` : ''}最長只能拉 ${lim} 公尺，但這兩台設備相距 ${meters} 公尺`;
       continue;
     }
     const neg = linkInfo(state, A.id, c.a.port);

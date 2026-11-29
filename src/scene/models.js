@@ -67,7 +67,7 @@ function portGrid(dev, W, H) {
   const size = Math.min(cw * 0.78, ch * 0.74);
   return dev.ports.map((p, i) => {
     const col = Math.floor(i / rows), row = i % rows;
-    const pw = p.media === 'qsfp' ? size * 1.15 : size, ph = p.media === 'rj45' ? size : size * 0.62;
+    const pw = p.media === 'qsfp' || p.media === 'qsfpdd' ? size * 1.15 : size, ph = p.media === 'rj45' ? size : size * 0.62;
     // 孔的中心比格子中心低 2 像素，上方留給燈號
     return { id: p.id, media: p.media, cx: padX + cw * (col + 0.5), cy: padY + ch * (row + 0.5) + 2, pw, ph };
   });

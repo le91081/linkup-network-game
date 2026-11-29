@@ -187,7 +187,7 @@ export function roceRun(state, flows, send, opt = {}) {
   const pq = (dev, pid, g) => (port(dev, pid).byQ[g] ||= { tx: 0, drop: 0, ecn: 0, wd: 0 });
   const stormSet = new Set(opt.storm || []);
   for (const d of Object.values(state.devices)) if (isHost(d)) for (const i of d.ifaces) if (i.roce && i.roce.storm) stormSet.add(d.id + ':' + i.id);
-  const cap = {}, linkOf = {};
+  const cap = {}, linkOf = {}, crcLinks = {};
   const qpsOf = jobQps(state, flows || []);
   // 每張網路卡上一共有幾個 QP 在送：DLB 估每一個 QP 大概多重（網路卡的速率平分）
   const perNic = {};
@@ -281,6 +281,8 @@ export function roceRun(state, flows, send, opt = {}) {
           const li = linkInfo(state, l.from, l.fromPort);
           cap[l.key] = li && !li.down ? li.speed / 1000 : 0;
           linkOf[l.key] = l;
+          // 這一段一直有 CRC 錯誤（銅纜太長、光太弱、接觸不良）：壞掉的訊框被丟掉
+          if (li && !li.down && li.crcAt) crcLinks[l.key] = { dev: li.crcAt.dev, port: li.crcAt.port, why: li.longDac ? `被動銅纜拉了 ${li.longDac.meters} 公尺，這個速率最長 ${li.longDac.max} 公尺，訊號太弱` : li.copperCrc ? '線材接觸不良' : '收到的光太弱' };
         }
         const nic = links[0].fromPort, rc = hostRoce(S, nic), last = links[links.length - 1];
         subs.push({ id: `${f.id}#${n}${parts.length > 1 ? '.' + parts.indexOf(p) : ''}`, conn: out, qp: n, from: f.from, to: f.to, label: f.label, dst, ok: true, gbps: 0, ideal: 0, state: 'full', why: '', failDev: f.from,
@@ -437,6 +439,14 @@ export function roceRun(state, flows, send, opt = {}) {
     if (!changed) break;
   }
 
+  // 線路本身有 CRC 錯誤：不是塞車，是訊框在線上壞掉了。交換器把壞的訊框丟掉，RDMA 一樣當成掉封包、整段重傳
+  for (const f of live) {
+    const bad = f.links.map((l) => crcLinks[l.key]).find(Boolean);
+    if (!bad || f.state === 'drop') continue;
+    f.state = 'crc'; f.gbps = f.ideal * 0.25; f.failDev = bad.dev; f.where = { dev: bad.dev, port: bad.port };
+    f.dropPps = ((f.ideal * 1e9) / (8 * ROCE_PKT)) * 0.002;
+    f.why = `${nm(state, bad.dev)} 的 ${bad.port} 一直有 CRC 錯誤（${bad.why}）：壞掉的訊框整個被丟掉，RDMA 把它當成掉封包、從那一個開始整段重傳 (go-back-N)，只剩 ${gb(f.gbps)} Gbps。PFC 與 ECN 管的是塞車，救不了線路本身的錯誤`;
+  }
   // DLB 的 per-packet 模式：同一個 QP 的封包分散到好幾條路，到達的順序會亂。
   // RoCE 的 RC QP 收到順序不對的封包就當成掉了（回 NAK），送端從那一個開始整段重傳
   for (const f of live) {
@@ -501,7 +511,7 @@ export function roceRun(state, flows, send, opt = {}) {
     });
   }
   // 把每個 QP 的結果加總回它的那一條連線：速率相加，狀態看最糟的那一個
-  const RANK2 = { full: 0, ok: 1, victim: 2, pause: 3, 'ecn-only': 4, reorder: 5, drop: 6, blocked: 7, storm: 8, wd: 9, dead: 10 };
+  const RANK2 = { full: 0, ok: 1, victim: 2, pause: 3, 'ecn-only': 4, reorder: 5, crc: 6, drop: 7, blocked: 8, storm: 9, wd: 10, dead: 11 };
   const sum = (list, k) => list.reduce((a, x) => a + (x[k] || 0), 0);
   for (const c of res) {
     if (!c.ok) continue;
@@ -527,7 +537,7 @@ export function roceRun(state, flows, send, opt = {}) {
 export function flowLine(state, f) {
   const name = f.label || `${nm(state, f.from)} → ${nm(state, f.to)}`;
   if (!f.ok) return `${name}：不通（${f.why}）`;
-  const tail = { full: '沒有塞車', ok: '塞車的地方有 ECN，送端自己降速', pause: '靠 PFC 暫停上游', victim: '被別人的 PFC 拖慢', 'ecn-only': '有 ECN、沒有 PFC', drop: '掉封包、重傳', reorder: '封包亂序、整段重傳', storm: 'PFC storm', blocked: '被 PFC storm 堵住', wd: 'watchdog 關掉了佇列', dead: '網路卡故障' }[f.state] || '';
+  const tail = { full: '沒有塞車', ok: '塞車的地方有 ECN，送端自己降速', pause: '靠 PFC 暫停上游', victim: '被別人的 PFC 拖慢', 'ecn-only': '有 ECN、沒有 PFC', drop: '掉封包、重傳', reorder: '封包亂序、整段重傳', crc: '線路有 CRC 錯誤、重傳', storm: 'PFC storm', blocked: '被 PFC storm 堵住', wd: 'watchdog 關掉了佇列', dead: '網路卡故障' }[f.state] || '';
   return `${name}：${gb(f.gbps)} Gbps（理想 ${gb(f.ideal)}）${(f.qps || []).length > 1 ? ` · ${f.qps.length} 個 QP` : ''}${tail ? ' · ' + tail : ''}`;
 }
 

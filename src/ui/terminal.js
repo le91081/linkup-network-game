@@ -3,7 +3,8 @@ import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
 import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, unreachOf } from '../engine/sim.js';
 import { rttSamples, pingStats, linuxMs, ispRows } from '../engine/latency.js';
-import { linkInfo } from '../engine/model.js';
+import { linkInfo, portSpeed } from '../engine/model.js';
+import { FEC_HOST, fecApplies, fecOper } from '../engine/fec.js';
 import { lookupRoute } from '../engine/sim.js';
 import { redirectRows, redirectRoute, clearRedirects } from '../engine/redirect.js';
 import { cacheRows, cacheFlush, ptrName } from '../engine/dns.js';
@@ -308,7 +309,7 @@ export function buildTerminal(ctx, body) {
     else if (isEnvLine(dev, c, line)) envCmd(app, dev, c, args, line, print, () => ctx.commit(false));
     // BMC：這台用多少電、每個電源供應器的狀態
     else if (c === 'ipmitool') ipmiCmd(app, dev, args, sudo, print, linuxDate(plainStamp(st(), dev)));
-    else if (c === 'ethtool') ethtool(args);
+    else if (c === 'ethtool') ethtool(args, sudo);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
     else if (c === 'dhclient') dhclient(args, sudo, line);
     else if (c === 'update-ca-certificates' || (c === 'cp' && /corp-root-ca|ca-certificates/.test(line)) || (c === 'ls' && /ca-certificates|\/etc\/ssl\/certs/.test(line))) caCmd(c, args, sudo);
@@ -772,7 +773,32 @@ export function buildTerminal(ctx, body) {
   }
 
   /** ethtool eth0：速率、雙工、有沒有連線；ethtool -S eth0：網卡的計數器 */
-  function ethtool(args) {
+  function ethtool(args, sudo) {
+    // FEC：ethtool --show-fec <網路卡>、sudo ethtool --set-fec <網路卡> encoding auto | off | rs | baser
+    if (args[0] === '--show-fec' || args[0] === '--set-fec') {
+      const fi = args[1] && ifOf(args[1]);
+      if (!args[1]) { print('ethtool: bad command line argument(s)', 'bad'); print('  ↳ 用法：ethtool --show-fec rdma1、sudo ethtool --set-fec rdma1 encoding rs', 'hint'); return; }
+      if (!fi || !fi.bind.port) { print('netlink error: no device matches name (offset 24)', 'bad'); print('netlink error: No such device', 'bad'); return; }
+      const pp = dev.ports.find((q) => q.id === fi.bind.port), sp = pp ? portSpeed(dev, pp) : 0;
+      if (!fecApplies(sp)) { print('netlink error: Operation not supported', 'bad'); print(`  ↳ ${fi.id} 是 ${sp >= 1000 ? sp / 1000 + 'G' : sp + 'M'} 的網路卡：10G 以下沒有 FEC`, 'hint'); return; }
+      if (args[0] === '--set-fec') {
+        const v = (args[args.indexOf('encoding') + 1] || '').toLowerCase();
+        if (args.indexOf('encoding') < 0 || !(v in FEC_HOST)) { print('ethtool: bad command line argument(s)', 'bad'); print('  ↳ 用法：sudo ethtool --set-fec ' + fi.id + ' encoding auto | off | rs | baser', 'hint'); return; }
+        if (!sudo) { print('netlink error: Operation not permitted', 'bad'); print('  ↳ 改網路卡的設定要 root：前面加 sudo', 'hint'); return; }
+        if (v === 'baser' && sp >= 100000) { print('netlink error: Invalid argument', 'bad'); print('  ↳ BaseR（FC-FEC）是 25G / 50G 用的：100G 用 rs', 'hint'); return; }
+        if (v === 'auto') delete fi.fec; else fi.fec = v;
+        ctx.commit(false);
+        return;
+      }
+      const li2 = linkInfo(st(), dev.id, fi.bind.port), act = fecOper(dev, fi.bind.port, li2 && !li2.down ? li2.speed : sp), cfgd = fi.fec || 'auto';
+      const nm = { auto: 'Auto', off: 'Off', rs: 'RS', baser: 'BaseR' }, an = { rs: 'RS', fc: 'BaseR', off: 'Off' };
+      print(`FEC parameters for ${fi.id}:`, 'pre');
+      print(`Supported/Configured FEC encodings: ${nm[cfgd]}`, 'pre');
+      print(`Active FEC encoding: ${li2 && !li2.down ? an[act] : 'None'}`, li2 && li2.down ? 'warn' : 'pre');
+      if (li2 && li2.fec) print('  ↳ ' + li2.down, 'hint');
+      else print('  ↳ RS 是 RS-FEC（100G 預設）、BaseR 是 FC-FEC（25G 預設）。兩端要用同一種：對面是交換器的話，看它的 show interface fec', 'hint');
+      return;
+    }
     const S = args.includes('-S') || args.includes('--statistics'), name = args.find((a) => !a.startsWith('-')), i = name && ifOf(name);
     if (!name) { print('ethtool: bad command line argument(s)', 'bad'); print('  ↳ 用法：ethtool eth0（速率、雙工、有沒有連線）、ethtool -S eth0（收送與錯誤的計數器）', 'hint'); return; }
     if (!i) { print('netlink error: no device matches name (offset 24)', 'bad'); print('netlink error: No such device', 'bad'); return; }

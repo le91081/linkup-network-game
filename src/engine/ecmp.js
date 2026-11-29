@@ -73,7 +73,7 @@ export const ecmpHash = (d, src, dst, pkt) => (isNexus(d) ? nxHash(d, src, dst, 
 // ───────────────────────── 動態負載平衡 (DLB) ─────────────────────────
 
 /** 支援 DLB 的機型：CloudScale 的 9300-FX3 / GX / GX2 / H1 / H2R（NX-OS 10.5(1)F 起） */
-const DLB_MODELS = new Set(['n9364']);
+const DLB_MODELS = new Set(['n9364', 'n9332d']);
 export const dlbSupported = (d) => DLB_MODELS.has(d.model);
 export const DLB_AGING = 500;
 export const DLB_DRE = [30, 20, 15, 10, 10, 10, 5];

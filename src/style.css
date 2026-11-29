@@ -815,7 +815,9 @@ textarea.code.api-hdr { min-height: 52px; height: 52px; }
 .tac-cmd { grid-column: 1 / -1; color: #c8d2ea; padding-left: 64px; overflow-wrap: anywhere; }
 .xcvr-box { display: grid; gap: 8px; margin: 4px 0; }
 .xcvr-end { display: grid; gap: 3px; }
-.xcvr-sel { font-size: 12px; padding: 4px 6px; }
+.xcvr-sel, .kind-sel { font-size: 12px; padding: 4px 6px; max-width: 100%; }
+.popover.cable { width: 400px; max-width: calc(100vw - 24px); }
+.popover.cable .note { overflow-wrap: anywhere; }
 .tl.git { white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; tab-size: 4; }
 .tl.git.hunk { color: #7dd3fc; }
 .tl.git.commit { color: #fde68a; }

@@ -6,7 +6,7 @@ import { Scene3D } from './scene/scene.js';
 import { LEVELS } from './levels/index.js';
 import { recompute, runObjective, advance, settle, pendingOf, fmtDur } from './engine/sim.js';
 import { takeScriptNews } from './engine/script.js';
-import { cloneState, addCable, cableAt, portOf } from './engine/model.js';
+import { cloneState, addCable, cableAt, mediaFits, portOf } from './engine/model.js';
 import { SAVE_VER, migrateState, migrateStore } from './engine/migrate.js';
 import { installShortcuts } from './ui/keys.js';
 import { sfx } from './ui/sound.js';
@@ -292,7 +292,7 @@ const app = {
     if (!fb.length) return toast(`${B.name} 已經沒有空的連接埠`, 'bad');
     let pair = null;
     for (const pa of fa) {
-      const pb = fb.find((q) => q.media === pa.media);
+      const pb = fb.find((q) => q.media === pa.media) || fb.find((q) => mediaFits(q.media, pa.media));
       if (pb) { pair = [pa, pb]; break; }
     }
     if (!pair) return toast(`${A.name} 與 ${B.name} 的接頭規格不同，無法直接對接`, 'bad');

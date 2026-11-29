@@ -1,6 +1,7 @@
 // 第二十一章：大型資料中心；第二十二章：AI 資料中心（GPU 叢集）。設計見 PLAN.md 第 20 節。
 // 交換器是 Nexus（NX-OS 的語法），設定全部用 CLI 打進去，和玩家在 CLI 分頁看到的 running-config 一致。
-import { CATALOG, linkInfo, makeDevice as D, makeState, peerOf } from '../engine/model.js';
+import { CATALOG, linkInfo, makeDevice as D, makeState, peerOf, portSpeed } from '../engine/model.js';
+import { fecAdmin, fecOper } from '../engine/fec.js';
 import { aloneProjection, resetBreaker } from '../engine/power.js';
 import { mount } from '../engine/rack.js';
 import { parseIp } from '../engine/ip.js';
@@ -12,7 +13,7 @@ import { dev, ifc, link, WEB } from './util.js';
 
 export const CHAPTERS15 = [
   { id: 21, title: '大型資料中心', desc: '幾百台交換器的 Clos 架構：用 eBGP 當 underlay、每一條上行都要用到、超額訂閱與上行的容量、不中斷的維護。' },
-  { id: 22, title: 'AI 資料中心', desc: 'GPU 叢集的網路：前端、後端、儲存、管理四張網路，rail 的接法，RDMA 需要的無損乙太網路（PFC 與 ECN）、大象流遇上 ECMP 的雜湊，以及一櫃幾十千瓦的電。' },
+  { id: 22, title: 'AI 資料中心', desc: 'GPU 叢集的網路：前端、後端、儲存、管理四張網路，rail 的接法，RDMA 需要的無損乙太網路（PFC 與 ECN）、大象流遇上 ECMP 的雜湊、一櫃幾十千瓦的電，以及 400G 的線材與 FEC。' },
 ];
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
@@ -668,6 +669,134 @@ export const LEVELS98 = [
       s.answers = { used: '2', sport: String(jobQps(s, s.rdma)['g1n1-g2'][0].sport), entropy: 'same' };
     },
     recap: ['ECMP 照流分、不照量分：流很少又很大的時候，幾條流撞在同一條上行是常態，1:1 的頻寬一樣會塞。', '解法是增加熵（每條連線多開幾個 QP，而且雜湊要把埠算進去）、讓交換器看負載挑路（DLB 的 flowlet），或用 rail 的接法讓流量不必經過 Spine。'],
+  },
+  {
+    id: 'l198', chapter: 22, title: '400G 的線，三公尺就到頂', subtitle: '被動銅纜、AEC、AOC 與光模組各自拉多遠；MPO 的極性；兩端的 FEC 要一致；400G 拆成 4 × 100G',
+    tags: ['400G', 'QSFP-DD', 'DAC', 'AOC', 'FEC', 'MPO', 'breakout', 'Nexus', 'GPU'],
+    brief: '新的後端網路全部換成 400G：兩台 Leaf 與三台 Spine 都是 Nexus 9332D-GX2B，GPU 節點的 100G 網路卡用 400G 拆成四條的分歧線接上 Leaf。機櫃 B 那一側已經驗收；機櫃 A 是另一組人接的，Leaf-1 的三條上行有兩條燈不亮、亮的那一條一直在累積 CRC 錯誤，GPU-2 的網路卡也沒有連線。訓練工作（GPU-1 → GPU-3、GPU-2 → GPU-4）現在一條只有四分之一的速率、一條不通。請把機櫃 A 的線路修到和機櫃 B 一樣。',
+    given: [
+      ['距離', 'Leaf-1 ↔ Spine-1：3.5 公尺（隔壁機櫃，走上方的線槽）· Leaf-1 ↔ Spine-2、Spine-3：15 公尺（網路設備那一排）· 節點到自己機櫃的 Leaf：2 公尺'],
+      ['Leaf-1 的上行', 'Eth1/29 ↔ Spine-1（被動銅纜）· Eth1/30 ↔ Spine-2（被動銅纜）· Eth1/31 ↔ Spine-3（單模光纖 + 400G-DR4）'],
+      ['節點', 'Leaf 的 Eth1/1 拆成 4 × 100G：Eth1/1/1、Eth1/1/2 各接一台節點的 rdma1（100G 的被動銅纜）'],
+      ['手邊的線材', '被動銅纜 DAC · 主動式銅纜 AEC · 主動式光纜 AOC · 單模光纖（400G-DR4、400G-FR4 的光模組）· MPO 跳線有 Type-A 與 Type-B'],
+      ['規範', '100G 與 400G 的埠一律用 RS-FEC，兩端都不能關'],
+      ['怎麼換線', '點場景裡的那條線：可以換線材、換兩端的光模組、換 MPO 跳線的極性'],
+    ],
+    learn: [
+      { t: '速率越高，銅纜越短', d: '被動式的銅纜（DAC）就是兩個接頭加一條銅線：最便宜、不耗電、延遲最低。但訊號的頻率越高，在銅線裡衰減得越快：10G 可以拉 7 公尺，100G 大約 5 公尺，400G 只剩 3 公尺上下。同一個機櫃裡的節點到 Leaf 剛好夠；跨機櫃就不行了。' },
+      { t: '稍微超過一點，比完全不通更麻煩', d: '超過很多：燈不亮，一看就知道。只超過一點點：燈會亮、ping 也通，但收到的訊號已經很弱，錯誤多到 FEC 修不完，壞掉的訊框被丟掉（CRC 錯誤一直增加）。RDMA 一掉封包就整段重傳，速率剩一小部分 —— 而且 PFC、ECN 都救不了，因為這不是塞車。' },
+      { t: '主動式的線：AEC 與 AOC', d: 'AEC（主動式銅纜）的接頭裡有晶片把訊號重新整理過，400G 可以到 7 公尺，線也比較細，適合相鄰的機櫃。AOC（主動式光纜）把兩顆光模組和光纖做成一條，30 公尺上下，不用管接頭的清潔與極性；缺點是壞了整條換、穿線槽時接頭很大。兩種都要耗電（每端幾瓦）。' },
+      { t: '光模組與光纖', d: '再遠就用光模組：400G-SR8 走多模光纖 100 公尺；400G-DR4 走單模 500 公尺，四條通道各走一對纖芯（MPO 接頭），也可以拆成四條 100G；400G-FR4 把四個波長合進一對光纖（LC 接頭），2 公里。每顆 10 W 上下：32 個埠插滿就是三百多瓦，都變成熱。兩端的種類要一樣，DR4 對 FR4 是不通的。' },
+      { t: 'MPO 的極性', d: '平行光纖的收發器（SR4、SR8、DR4）每一條通道有自己的發射與接收纖芯，而且兩端的排列一模一樣。跳線如果是直通的（Type-A：第 1 芯接第 1 芯），就變成發的對到發的。要用交叉的 Type-B（第 1 芯接到第 12 芯）。接錯了不會壞，就是完全沒有燈。' },
+      { t: 'FEC 兩端要一致', d: '高速的線路本來就會有位元錯誤，靠 FEC（前向錯誤更正）在收端修掉。400G 的訊號（PAM4）一定要 RS-FEC，關不掉；100G 預設也是 RS-FEC；25G 預設是比較輕的 FC-FEC。兩端用的不一樣，收端解不開對方的編碼，連線就建立不起來 —— 線是好的、燈卻不亮。交換器：show interface fec；節點：ethtool --show-fec rdma1。' },
+      { t: '400G 拆成 4 × 100G', d: '一個 400G 的埠本來就是好幾條通道並排。NX-OS 的 interface breakout module 1 port 1 map 100g-4x 把它拆成 Eth1/1/1 – Eth1/1/4 四個 100G 的埠，用一條分歧線接四台節點：Leaf 的埠數等於變成四倍。' },
+      { t: '怎麼驗證', d: 'Leaf-1：show interface status（哪些埠 connected）、show interface ethernet 1/29（CRC 的計數器）、show interface fec（設定的與實際在用的 FEC、插的是哪一種線）。節點：ethtool rdma1、ethtool --show-fec rdma1。點場景裡的線可以看線材、距離與兩端的光模組。' },
+    ],
+    setup() {
+      const node = (n, rack, pos, fec) => D('gpusrv', 'gpu' + n, {
+        name: 'GPU-' + n, host: 'gpu-' + n, pos,
+        init(d) { Object.assign(d.ifaces.find((i) => i.id === 'rdma1'), { mode: 'static', ip: `10.20.${rack}.${10 + n}`, mask: '255.255.255.0', gateway: `10.20.${rack}.1`, mtu: 9000, ...(fec ? { fec } : {}) }); },
+      });
+      const s = makeState([
+        ...[1, 2, 3].map((k) => D('n9332d', 's' + k, { name: 'Spine-' + k, pos: [-12 + k * 6, -10] })),
+        D('n9332d', 'l1', { name: 'Leaf-1', pos: [-9, -3] }), D('n9332d', 'l2', { name: 'Leaf-2', pos: [9, -3] }),
+        // GPU-2 的映像檔是舊的：網路卡的 FEC 還留著當年 25G 時代關掉的設定
+        node(1, 1, [-13, 4]), node(2, 1, [-5, 4], 'off'), node(3, 2, [5, 4]), node(4, 2, [13, 4]),
+      ], []);
+      s.dist = { 'l1|s1': 3.5, 'l1|s2': 15, 'l1|s3': 15, 'l2|s1': 15, 'l2|s2': 15, 'l2|s3': 3.5, 'gpu1|l1': 2, 'gpu2|l1': 2, 'gpu3|l2': 2, 'gpu4|l2': 2 };
+      recompute(s);
+      for (const id of ['l1', 'l2']) cfg(s, id, ['interface breakout module 1 port 1 map 100g-4x']);
+      // 機櫃 A：兩條被動銅纜（一條太長一點、一條長太多）、一條光纖用了直通的 MPO 跳線
+      link(s, 'l1:Eth1/29', 's1:Eth1/1', 'dac'); link(s, 'l1:Eth1/30', 's2:Eth1/1', 'dac'); link(s, 'l1:Eth1/31', 's3:Eth1/1', 'smf');
+      s.cables[s.cables.length - 1].polarity = 'A';
+      // 機櫃 B：已經驗收
+      link(s, 'l2:Eth1/29', 's1:Eth1/2', 'aoc'); link(s, 'l2:Eth1/30', 's2:Eth1/2', 'aoc'); link(s, 'l2:Eth1/31', 's3:Eth1/2', 'aec');
+      link(s, 'l1:Eth1/1/1', 'gpu1:rdma1', 'dac'); link(s, 'l1:Eth1/1/2', 'gpu2:rdma1', 'dac');
+      link(s, 'l2:Eth1/1/1', 'gpu3:rdma1', 'dac'); link(s, 'l2:Eth1/1/2', 'gpu4:rdma1', 'dac');
+      recompute(s);
+      const up = (port, ip) => [`interface ${port}`, 'no switchport', 'mtu 9216', `ip address ${ip}`, 'no shutdown', 'exit'];
+      for (const n of [1, 2]) {
+        cfg(s, 'l' + n, ['feature bgp', 'feature interface-vlan', 'vlan 10', 'name BACKEND', 'exit',
+          'interface ethernet 1/1/1-2', 'switchport access vlan 10', 'mtu 9216', 'spanning-tree port type edge', 'exit',
+          'interface Vlan10', `ip address 10.20.${n}.1/24`, 'mtu 9216', 'no shutdown', 'exit',
+          ...[1, 2, 3].flatMap((k) => up(`Ethernet1/${28 + k}`, `10.0.${k}.${n * 2 - 1}/31`)),
+          `router bgp ${65100 + n}`, `router-id 10.255.1.${n}`, 'address-family ipv4 unicast', `network 10.20.${n}.0/24`, 'maximum-paths 4', 'exit',
+          ...[1, 2, 3].flatMap((k) => nbr(`10.0.${k}.${n * 2 - 2}`, 65000))]);
+      }
+      for (const k of [1, 2, 3]) {
+        cfg(s, 's' + k, ['feature bgp', ...[1, 2].flatMap((n) => up(`Ethernet1/${n}`, `10.0.${k}.${n * 2 - 2}/31`)),
+          'router bgp 65000', `router-id 10.255.0.${k}`, 'address-family ipv4 unicast', 'exit', ...[1, 2].flatMap((n) => nbr(`10.0.${k}.${n * 2 - 1}`, 65100 + n))]);
+      }
+      s.rdma = [
+        { id: 'g1-g3', from: 'gpu1', nic: 'rdma1', to: 'gpu3', toNic: 'rdma1', label: 'GPU-1 → GPU-3' },
+        { id: 'g2-g4', from: 'gpu2', nic: 'rdma1', to: 'gpu4', toNic: 'rdma1', label: 'GPU-2 → GPU-4' },
+      ];
+      settle(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'reach', multi: true, label: 'Leaf-1 到 Spine-2 是 15 公尺。下面哪些線材在 400G 拉得到？（複選）',
+        tip: '點場景裡的線，換線材的選單會列出每一種在這個速率最長多少。',
+        options: [
+          { v: 'dac', t: '被動銅纜 (DAC)' },
+          { v: 'aec', t: '主動式銅纜 (AEC)' },
+          { v: 'aoc', t: '主動式光纜 (AOC)' },
+          { v: 'smf', t: '單模光纖 + 400G-DR4 的光模組' },
+        ],
+        answer: ['aoc', 'smf'],
+        explain: '400G 的被動銅纜大約 3 公尺、AEC 7 公尺，都不夠；AOC 30 公尺上下、DR4 的光模組 500 公尺，都可以。同一排機櫃內用銅纜，跨排就要用光。',
+      },
+      {
+        type: 'check', label: 'Leaf-1 往三台 Spine 的上行都有連線，而且沒有 CRC 錯誤',
+        test(s) {
+          for (const [pid, k] of [['Eth1/29', 1], ['Eth1/30', 2], ['Eth1/31', 3]]) {
+            const o = peerOf(s, 'l1', pid);
+            if (!o || o.dev !== 's' + k) return `Leaf-1 的 ${pid} 沒有接到 Spine-${k}`;
+            const li = linkInfo(s, 'l1', pid), c = s.cables.find((x) => x.id === o.cable);
+            if (!s.rt.links['l1:' + pid]) return `Leaf-1 的 ${pid}（往 Spine-${k}）沒有燈號：${s.rt.why[o.cable] || (li && li.down) || '沒有連線'}`;
+            if (li && li.crcAt) return `Leaf-1 的 ${pid}（往 Spine-${k}）燈有亮，但一直有 CRC 錯誤：${li.longDac ? `被動銅纜拉了 ${li.longDac.meters} 公尺，400G 最長 ${li.longDac.max} 公尺，訊號弱到 FEC 修不完` : c && c.dirty ? '光纖的接頭髒了' : '收到的訊號太弱'}`;
+          }
+          return true;
+        },
+      },
+      { type: 'rdma', label: '訓練工作的兩條連線都跑滿 100 Gbps' },
+      {
+        type: 'check', label: '符合規範：100G 與 400G 的埠兩端都是 RS-FEC',
+        test(s) {
+          for (const c of s.cables) {
+            const A = dev(s, c.a.dev), B = dev(s, c.b.dev), pa = A.ports.find((p) => p.id === c.a.port), pb = B.ports.find((p) => p.id === c.b.port);
+            if (!pa || !pb) continue;
+            const sp = Math.min(portSpeed(A, pa), portSpeed(B, pb));
+            for (const [d, p] of [[A, pa], [B, pb]]) {
+              if (sp >= 100000 && fecOper(d, p.id, sp) !== 'rs') return `${d.name} 的 ${d.sw ? p.label : p.id} 把 FEC ${fecOper(d, p.id, sp) === 'off' ? '關掉了' : '改成了 FC-FEC'}（設定是 ${fecAdmin(d, p.id)}）：100G 的線路沒有 RS-FEC，位元錯誤會直接變成壞掉的訊框。兩端都改回 RS-FEC（或 auto）`;
+            }
+          }
+          return true;
+        },
+      },
+      { type: 'failover', label: 'Spine-1 故障：訓練照常（另外兩條上行真的能用）', down: ['s1'], test: { type: 'rdma' } },
+      {
+        type: 'ask', id: 'watts', input: 'number', label: '一台 Leaf 的 32 個埠如果全部插 400G-DR4 的光模組（每顆約 10 W），光是光模組就用多少瓦？',
+        answer: '320',
+        explain: '32 × 10 W = 320 W，比整台交換器本身的耗電少不了多少，而且全部變成熱。被動銅纜幾乎不耗電：能用銅纜的距離就用銅纜，是省錢也是省電。',
+        miss: '32 個埠 × 每顆 10 W。',
+      },
+    ],
+    hints: [
+      'Leaf-1：show interface status 與 show interface fec。Eth1/29 是 connected，但 show interface ethernet 1/29 的 CRC 一直在增加；Eth1/30、Eth1/31 是 notconnect。點場景裡 Leaf-1 ↔ Spine-1 的那條線：被動銅纜在 400G 最長 3 公尺，這裡是 3.5 公尺 —— 換成 AEC（7 公尺）。Leaf-1 ↔ Spine-2 是 15 公尺：換成 AOC，或單模光纖。',
+      'Leaf-1 ↔ Spine-3 已經是單模光纖加 400G-DR4，距離也夠，卻沒有燈：點那條線，MPO 跳線的極性是 Type-A（直通）。DR4 是平行光纖，要用 Type-B（交叉）。',
+      'GPU-2 的終端機：ethtool --show-fec rdma1，Configured 是 Off；Leaf-1 的 show interface fec 裡 Eth1/1/2 是 auto（100G 就是 RS-FEC）。兩端不一樣，連線建立不起來。sudo ethtool --set-fec rdma1 encoding rs（或 auto）。不要反過來把 Leaf 那一端也關掉：規範要求 RS-FEC。',
+    ],
+    solve(s) {
+      const cab = (pid) => s.cables.find((c) => c.a.dev === 'l1' && c.a.port === pid);
+      cab('Eth1/29').kind = 'aec';
+      cab('Eth1/30').kind = 'aoc';
+      delete cab('Eth1/31').polarity;
+      delete ifc(s, 'gpu2', 'rdma1').fec;
+      s.answers = { reach: ['aoc', 'smf'], watts: '320' };
+    },
+    recap: ['線材照距離選：同一個機櫃用被動銅纜（400G 大約 3 公尺），相鄰的機櫃用 AEC，跨排用 AOC 或光模組。稍微超過一點的銅纜最難查：燈會亮，但一直有 CRC 錯誤。', '平行光纖的 MPO 跳線要用 Type-B；兩端的光模組種類與 FEC 都要一致，不一致就是線是好的、燈卻不亮。'],
   },
   {
     id: 'l197', chapter: 22, title: '一櫃四十千瓦', subtitle: 'GPU 機櫃的電：每櫃用多少、A / B 兩路各自要撐得住全部、斷路器的 80%、為什麼要水冷',

@@ -44,6 +44,7 @@ import { showSwitch, showSwitchDetail, showStackPorts, showRedundancy, stackChas
 import { showVpc, showVpcKeepalive, showVpcConsistency } from './cli-vpc.js';
 import { showPfc, showQueuing, showPfcQueue, showNxPolicy, showPolicySystem, showNxClassMap } from './cli-roce.js';
 import { showLoadSharing, showRoutingHash, showDlb, showReloadPending } from './cli-ecmp.js';
+import { showFec } from './cli-fec.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
 import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs } from '../engine/ios.js';
 import { ipMtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
@@ -947,6 +948,7 @@ const SHOW = {
   'show policy-map type queuing': (st, d) => showNxPolicy(st, d, 'que'),
   'show class-map type qos': (st, d) => showNxClassMap(st, d),
   'show ip load-sharing': (st, d) => showLoadSharing(st, d),
+  'show interface fec': (st, d) => showFec(st, d),
   'show hardware profile dlb': (st, d) => showDlb(st, d),
   'show system config reload-pending': (st, d) => showReloadPending(st, d),
   'show port-channel summary': (st, d) => SHOW['show etherchannel summary'](st, d),
@@ -1879,7 +1881,7 @@ function ifaceDetail(st, d, p) {
     `  MTU ${mtu} bytes, BW ${i ? eigrpBw(st, d, i) : speed * 1000} Kbit/sec, DLY ${i ? eigrpDly(st, d, i) : 10} usec,`,
     `     reliability ${inErr && c.ip ? Math.max(1, Math.round(255 * (1 - Math.min(1, inErr / Math.max(1, c.ip + inErr))))) : 255}/255, txload ${load(c.outRate)}/255, rxload ${load(c.inRate)}/255`,
     '  Encapsulation ARPA, loopback not set', '  Keepalive set (10 sec)',
-    `  ${dup}, ${speed >= 1000 ? speed / 1000 + '000' : speed}Mb/s, media type is ${p.media === 'rj45' ? '10/100/1000BaseTX' : (() => { const x = xcvrAt(st, d, p.id, fiberLink); return x ? MEDIA_TYPE[x.pn] || x.pn : p.media === 'qsfp' ? 'QSFP 100G CU' : 'SFP-10GBase-CU'; })()}`,
+    `  ${dup}, ${speed >= 1000 ? speed / 1000 + '000' : speed}Mb/s, media type is ${p.media === 'rj45' ? '10/100/1000BaseTX' : (() => { const x = xcvrAt(st, d, p.id, fiberLink); return x ? MEDIA_TYPE[x.pn] || x.pn : p.media === 'qsfpdd' ? 'QSFP-DD 400G CU' : p.media === 'qsfp' ? 'QSFP 100G CU' : 'SFP-10GBase-CU'; })()}`,
     `  Last input ${ago(c.lastIn)}, output ${ago(c.lastOut)}, output hang never`,
     `  Last clearing of "show interface" counters ${clr == null ? 'never' : hms(st.clock - clr)}`,
     '  Input queue: 0/75/0/0 (size/max/drops/flushes); Total output drops: 0', '  Queueing strategy: fifo', '  Output queue: 0/40 (size/max)',
@@ -2156,6 +2158,8 @@ function showOrPing(app, devId, line, print) {
   {
     const hint = (l) => print(l, l.startsWith('（') ? 'hint' : 'pre');
     if (/^sh(?:o(?:w)?)?\s+int(?:erface)?\s+priority-flow-control(?:\s+detail)?$/i.test(line.trim())) { showPfc(st, d).forEach(hint); return true; }
+    // show interface fec：要搶在「show interface <介面名稱>」之前
+    if (/^sh(?:o(?:w)?)?\s+int(?:erface)?\s+fec$/i.test(line.trim())) { showFec(st, d).forEach(hint); return true; }
     const q = line.trim().match(/^sh(?:o(?:w)?)?\s+queuing\s+interface\s+(.+)$/i);
     if (q) { showQueuing(st, d, portByName(d, q[1])).forEach(hint); return true; }
     const pf = line.trim().match(/^sh(?:o(?:w)?)?\s+int(?:erface)?\s+(.+?)\s+priority-flow-control$/i);

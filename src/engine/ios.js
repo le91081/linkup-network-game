@@ -20,6 +20,8 @@ import { logEvent, markReboot, setClock, SEVERITY, bootTime, longIf, localUsers,
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
 import { NXE_PROMPT, NXE_HELP, nxeCommands, nxeLines } from './nxecmp.js';
+import { FEC_NX } from './fec.js';
+import { peerOf, portSpeed } from './model.js';
 import { genKey } from './remote.js';
 import { fhrpProto, fhrpGroup, fhrpPreempt } from './track.js';
 import { setEemRunner, eemActions } from './eem.js';
@@ -863,6 +865,23 @@ export function iosSession(getDev, getState, who = null) {
     // ICMP Redirect：預設開著
     ['ip redirects', () => onL3((i) => { delete i.redirects; })],
     ['no ip redirects', () => onL3((i) => { i.redirects = false; })],
+    // NX-OS：這個埠用哪一種 FEC（兩端要一樣）
+    ['fec <mode>', ([m]) => {
+      const d = dev(), v = m.toLowerCase();
+      if (!isNexus(d)) return err('% Invalid input detected：fec 是 NX-OS 介面底下的指令（Nexus）');
+      if (!(v in FEC_NX)) return err('用法：fec auto | fc-fec | off | rs-cons16 | rs-fec | rs-ieee');
+      return each((t) => {
+        if (!t.pc || !t.port || t.po) return err(`% ${t.name}：fec 只能設在實體的乙太網路埠上`);
+        const o = peerOf(getState(), d.id, t.port.id), od = o && getState().devices[o.dev], op = od && od.ports.find((x) => x.id === o.port);
+        const sp = op ? Math.min(portSpeed(d, t.port), portSpeed(od, op)) : portSpeed(d, t.port), bad = `ERROR: FEC validation failed on ${String(t.port.label).toLowerCase()} due to incompatible configured speed or transceiver type`;
+        if (sp < 25000) return err(`${bad}（這是 ${sp / 1000}G 的埠：10G 以下沒有 FEC）`);
+        if (sp >= 400000 && v !== 'auto' && v !== 'rs-fec') return err(`${bad}（400G 的每一條通道都是 PAM4，一定要 RS-FEC：關不掉、也換不了別種）`);
+        if (sp >= 100000 && (v === 'fc-fec' || v === 'rs-ieee' || v === 'rs-cons16')) return err(`${bad}（${v} 是 25G / 50G 用的；100G 用 rs-fec）`);
+        if (v === 'auto') delete t.pc.fec; else t.pc.fec = v;
+        return undefined;
+      });
+    }],
+    ['no fec [...]', () => (isNexus(dev()) ? each((t) => { if (t.pc) delete t.pc.fec; return undefined; }) : err('% Invalid input detected：fec 是 NX-OS 介面底下的指令'))],
     ['mtu <n>', ([n]) => {
       const d = dev(), v = +n;
       if (!/^\d+$/.test(n)) return err('用法：mtu <位元組>');
@@ -5439,9 +5458,9 @@ export function runningConfig(state, dev) {
     if (pc && isSw(dev)) {
       const phy = [pc.speed && pc.speed !== 'auto' ? ` speed ${pc.speed}` : null, pc.duplex && pc.duplex !== 'auto' ? ` duplex ${pc.duplex}` : null].filter(Boolean);
       const nd = portNd(dev, p.id), ndl = [nd.cdp === false ? ' no cdp enable' : null, nd.tx === false ? ' no lldp transmit' : null, nd.rx === false ? ' no lldp receive' : null].filter(Boolean);
-      const def = pc.mode === defaultPortMode(dev.model) && pc.vlan === 1 && pc.native === 1 && (!pc.allowed || pc.allowed === 'all') && !pc.voice && !pc.noneg && !pc.qosTrust && !pc.trustDevice && !pc.poe && !ndl.length && !pc.shut && !peer && !pc.trust && !(+pc.lag > 0) && !(pc.ps && pc.ps.on) && !pc.storm && !pc.protected && !pc.raGuard && !pc.pvHost && !pc.pvMap && !/^pvlan/.test(pc.mode) && !pc.bpduguard && !pc.rootguard && pc.bpdufilter == null && pc.loopguard == null && !pc.dot1x && !phy.length && pc.portfast == null && !pc.desc && !pc.mtu && !nxqPortSet(pc);
+      const def = pc.mode === defaultPortMode(dev.model) && pc.vlan === 1 && pc.native === 1 && (!pc.allowed || pc.allowed === 'all') && !pc.voice && !pc.noneg && !pc.qosTrust && !pc.trustDevice && !pc.poe && !ndl.length && !pc.shut && !peer && !pc.trust && !(+pc.lag > 0) && !(pc.ps && pc.ps.on) && !pc.storm && !pc.protected && !pc.raGuard && !pc.pvHost && !pc.pvMap && !/^pvlan/.test(pc.mode) && !pc.bpduguard && !pc.rootguard && pc.bpdufilter == null && pc.loopguard == null && !pc.dot1x && !phy.length && pc.portfast == null && !pc.desc && !pc.mtu && !pc.fec && !nxqPortSet(pc);
       if (def) continue;
-      o.push(`interface ${longIf(p.label)}`, ...desc, ...phy, ...(+pc.mtu ? [` mtu ${+pc.mtu}`] : []));
+      o.push(`interface ${longIf(p.label)}`, ...desc, ...phy, ...(+pc.mtu ? [` mtu ${+pc.mtu}`] : []), ...(pc.fec ? [` fec ${pc.fec}`] : []));
       o.push(...nxqPortLines(pc));
       if (pc.mode === 'routed') {
         const i = dev.ifaces.find((x) => x.bind.t === 'port' && x.bind.port === p.id);
