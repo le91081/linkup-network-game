@@ -63,7 +63,7 @@ export function macOf(devId, key, model, idx = 0) {
 }
 // ── 作業系統：送出的封包一開始的 TTL、用戶端連線用的來源埠，各家不一樣 ──
 // 遊戲裡的電腦與伺服器都是 Linux（終端機是 bash：ip addr、ip route、ping、traceroute…）
-const TTL255 = new Set(['isr4321', 'isr4331', 'c2960', 'c2960p', 'c9300', 'n93180', 'n9332', 'c9800', 'fg60f', 'fg100f', 'bigip', 'metroe', 'metroelan']);
+const TTL255 = new Set(['isr4321', 'isr4331', 'c2960', 'c2960p', 'c9300', 'n93180', 'n9332', 'n9364', 'c9800', 'fg60f', 'fg100f', 'bigip', 'metroe', 'metroelan']);
 /** 'net'（Cisco IOS / NX-OS、FortiOS、BIG-IP）或 'linux'（電腦、伺服器、手機、NAS、印表機、Junos、RouterOS…） */
 export const osOf = (dev) => (dev && dev.kind !== 'host' && TTL255.has(dev.model) ? 'net' : 'linux');
 /**

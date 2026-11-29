@@ -43,6 +43,7 @@ import { PLATFORM as PID_OF } from '../engine/dnac.js';
 import { showSwitch, showSwitchDetail, showStackPorts, showRedundancy, stackChassis } from './cli-stack.js';
 import { showVpc, showVpcKeepalive, showVpcConsistency } from './cli-vpc.js';
 import { showPfc, showQueuing, showPfcQueue, showNxPolicy, showPolicySystem, showNxClassMap } from './cli-roce.js';
+import { showLoadSharing, showRoutingHash, showDlb, showReloadPending } from './cli-ecmp.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
 import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs } from '../engine/ios.js';
 import { ipMtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
@@ -56,6 +57,7 @@ const pad = (s, n) => String(s).padEnd(n);
 const isTunIf = (i) => i.bind && i.bind.t === 'gre';
 const isSw = (d) => !!d.sw && d.sw.mode === 'vlan';
 const dotMac = (m) => m.replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
+const RX_ROUTING_HASH = /^sh(?:o(?:w)?)?\s+routing\s+(?:ip\s+)?hash(?:\s+(.*))?$/i;
 const hms = (s) => { s = Math.max(0, Math.floor(s)); return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':'); };
 const upText = (s) => {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
@@ -944,6 +946,9 @@ const SHOW = {
   'show policy-map type network-qos': (st, d) => showNxPolicy(st, d, 'nq'),
   'show policy-map type queuing': (st, d) => showNxPolicy(st, d, 'que'),
   'show class-map type qos': (st, d) => showNxClassMap(st, d),
+  'show ip load-sharing': (st, d) => showLoadSharing(st, d),
+  'show hardware profile dlb': (st, d) => showDlb(st, d),
+  'show system config reload-pending': (st, d) => showReloadPending(st, d),
   'show port-channel summary': (st, d) => SHOW['show etherchannel summary'](st, d),
   'show switch detail': (st, d) => showSwitchDetail(st, d),
   'show switch stack-ports': (st, d) => showStackPorts(st, d),
@@ -2157,6 +2162,9 @@ function showOrPing(app, devId, line, print) {
     if (pf) { const p = portByName(d, pf[1]); if (p) showPfc(st, d, p).forEach(hint); else print('% Invalid interface', 'warn'); return true; }
     const pm = line.trim().match(/^sh(?:o(?:w)?)?\s+policy-map\s+type\s+(qos|network-qos|queuing)\s+(\S+)$/i);
     if (pm) { showNxPolicy(st, d, { qos: 'qos', 'network-qos': 'nq', queuing: 'que' }[pm[1].toLowerCase()], pm[2]).forEach(hint); return true; }
+    // show routing hash <來源> <目的> [<來源埠> <目的埠>] [vrf <名稱>]：這一條流會被雜湊到哪一條路
+    const rh = line.trim().match(RX_ROUTING_HASH);
+    if (rh) { showRoutingHash(st, d, rh[1] || '').forEach(hint); return true; }
   }
   // show archive config differences [A [B]]、show archive log config all | user <名稱>
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && (tok[1] || '').length >= 3 && 'archive'.startsWith(tok[1]) && tok[2] && tok[2].length >= 3) {

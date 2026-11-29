@@ -70,7 +70,10 @@ export const DATACENTER = [
     ],
     fig: { type: 'table', head: ['做法', '怎麼分', '代價'], rows: [['靜態雜湊（預設）', '五元組算一次，永遠走同一條', '大象流會撞在一起'], ['flowlet / 動態負載平衡', '同一條流只要中間停頓夠久，下一段可以換一條比較空的路', '要交換器支援，停頓太短就換不了'], ['封包層級的分散 (spraying)', '每個封包各走各的', '會亂序：兩端要能處理（新的傳輸層才行）'], ['加權 ECMP', '頻寬不一樣的路照比例分', '設定與維護比較複雜']] },
     pit: ['每一層都用同一個雜湊函數：第一層已經把某些流分到「第一條」，下一層算出來的還是「第一條」，一半的路永遠沒有流量（雜湊極化）。每一層的種子要不一樣。', '雜湊只看第三層：兩台主機之間不管開幾條連線都走同一條路。要把第四層的埠算進去。', '以為加線就能解決大象流：線變多，撞在一起的機率下降，但只要流的數量不比線多很多，還是會撞。'],
-    cmd: [{ v: 'Cisco NX-OS', c: ['ip load-sharing address source-destination port source-destination', 'show ip load-sharing', 'show routing hash 10.1.1.10 10.2.1.20 ip-proto 17 sport 49152 dport 4791'] }],
+    cmd: [
+      { v: 'Cisco NX-OS', c: ['ip load-sharing address source-destination port source-destination', 'show ip load-sharing', 'show routing hash 10.1.1.10 10.2.1.20 49152 4791', 'hardware profile dlb', ' dlb-interface Eth1/49,Eth1/50,Eth1/51,Eth1/52', ' mode flowlet', 'show hardware profile dlb'] },
+      { v: 'Linux（RoCE 的節點）', c: ['rdma res show qp', 'export NCCL_IB_QPS_PER_CONNECTION=4'] },
+    ],
     see: ['clos-fabric', 'dc-bgp', 'rdma-roce', 'rail-design', 'etherchannel'],
     deep: [
       {
@@ -84,7 +87,7 @@ export const DATACENTER = [
       },
       {
         h: '怎麼查',
-        list: ['每一條上行的使用率差很多（一條 90%、一條 5%）：先懷疑雜湊。', '交換器通常有指令可以問「這個五元組會走哪一條」，用它確認，不要猜。', '同一台設備的 port-channel 與 ECMP 是兩次雜湊：兩邊都要看。'],
+        list: ['每一條上行的使用率差很多（一條 90%、一條 5%）：先懷疑雜湊。', '交換器通常有指令可以問「這條流會走哪一條」（NX-OS：show routing hash <來源> <目的> <來源埠> <目的埠>），用它確認，不要猜。', 'RoCE 的來源埠是照兩端的 QP 編號算出來的：節點上 rdma res show qp 看有幾個 QP。一條連線只有一個 QP 就只有一個來源埠；NCCL_IB_QPS_PER_CONNECTION 可以讓每條連線多開幾個。', 'NX-OS 的動態負載平衡是 hardware profile dlb（特定機型，改了要重新開機）：flowlet 模式照負載挑路，per-packet 模式會讓封包亂序。', '同一台設備的 port-channel 與 ECMP 是兩次雜湊：兩邊都要看。'],
         note: 'ECMP 分的是「流的數量」不是「位元數」。這一句話可以解釋機房裡大部分「明明有四條線，為什麼只有一條在塞」的問題。',
       },
     ],

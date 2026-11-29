@@ -15,6 +15,8 @@
 //   主機的網路卡（Mellanox / NVIDIA 的 mlnx_qos）：iface.roce = { trust: 'pcp' | 'dscp', pfc: [3], tos: 106, ecn: true, storm: true }
 //     出廠值是 trust pcp、PFC 全關、ToS 0、ECN（DCQCN）開著；storm 是網路卡故障、一直送 pause
 //   訓練工作的流量：state.rdma = [{ id, from, nic, to, toNic, label }]（每一條都是「能送多快就送多快」的大象流）
+//   主機：d.nccl = { qps: 4 }（NCCL_IB_QPS_PER_CONNECTION：一條連線開幾個 QP，預設 1）。每個 QP 的 UDP 來源埠不一樣，
+//     中間的交換器做 ECMP 時各自雜湊（engine/ecmp.js）：一條連線可以分散到好幾條上行
 //
 // 模型：
 //   1. 每一條流先照 max-min 公平分配算出「理想的速率」（每段線路的容量平分給經過它的流）。
@@ -32,6 +34,9 @@
 import { linkInfo } from './model.js';
 import { fmtIp, parseIp } from './ip.js';
 import { isNexus } from './mtu.js';
+import { hash } from './sim/core.js';
+import { countBytes } from './wire.js';
+import { LSH_TEXT, dlbRunning, ecmpHash, lshOf } from './ecmp.js';
 
 export const ROCE_PORT = 4791;
 /** RoCE 的資料封包大小（位元組）：RDMA 的 MTU 4096 加上各層的標頭 */
@@ -128,6 +133,43 @@ export function maxMin(flows, cap) {
   return rate;
 }
 
+// ───────────────────────── QP 與 UDP 來源埠 ─────────────────────────
+
+/** RoCEv2 的 UDP 來源埠落在 0xC000 – 0xFFFF */
+export const ROCE_SPORT_MIN = 0xc000;
+/** 一條連線最多開幾個 QP（NCCL 本身的上限是 128；這個模擬算到 16） */
+export const NCCL_QPS_MAX = 16;
+/** 這台主機上的訓練工作，每條連線開幾個 QP（NCCL_IB_QPS_PER_CONNECTION，預設 1） */
+export const ncclQps = (d) => Math.max(1, Math.min(NCCL_QPS_MAX, Math.floor(+((d && d.nccl) || {}).qps || 1)));
+
+/**
+ * RoCEv2 封包的 UDP 來源埠：Linux 核心照兩端的 QP 編號算出來（rdma_get_udp_sport）。
+ * 它只是給中間的交換器做 ECMP 用的「熵」：同一個 QP 的每個封包來源埠都一樣，不同的 QP 不一樣。
+ */
+export function roceSport(lqpn, rqpn) {
+  let v = BigInt(lqpn >>> 0) * BigInt(rqpn >>> 0);
+  v ^= v >> 20n;
+  v ^= v >> 40n;
+  const fl = Number(v & 0xfffffn);
+  return ((fl & 0x3fff) ^ ((fl & 0xfc000) >> 14)) | ROCE_SPORT_MIN;
+}
+
+/**
+ * 一個訓練工作裡每條連線的 QP：{ 連線的 id: [{ lqpn, rqpn, sport }] }。
+ * QP 的編號是每張網路卡各自依序發的（和真的驅動程式一樣是連號），送端的那台決定一條連線開幾個
+ */
+export function jobQps(state, flows) {
+  const next = {};
+  const alloc = (dev, nic) => { const k = dev + ':' + nic; if (next[k] == null) next[k] = 0x100 + (hash('qpn/' + k) % 0x300); return next[k]++; };
+  const out = {};
+  for (const f of flows || []) {
+    const S = state.devices[f.from], n = f.qps ? Math.max(1, Math.min(NCCL_QPS_MAX, +f.qps)) : ncclQps(S);
+    out[f.id] = [];
+    for (let k = 0; k < n; k++) { const lqpn = alloc(f.from, f.nic || ''), rqpn = alloc(f.to, f.toNic || ''); out[f.id].push({ lqpn, rqpn, sport: roceSport(lqpn, rqpn) }); }
+  }
+  return out;
+}
+
 const gb = (v) => (Math.round(v * 10) / 10).toString();
 const nm = (state, id) => (state.devices[id] || {}).name || id;
 const isHost = (d) => !!d && !d.sw;
@@ -146,33 +188,110 @@ export function roceRun(state, flows, send, opt = {}) {
   const stormSet = new Set(opt.storm || []);
   for (const d of Object.values(state.devices)) if (isHost(d)) for (const i of d.ifaces) if (i.roce && i.roce.storm) stormSet.add(d.id + ':' + i.id);
   const cap = {}, linkOf = {};
+  const qpsOf = jobQps(state, flows || []);
+  // 每張網路卡上一共有幾個 QP 在送：DLB 估每一個 QP 大概多重（網路卡的速率平分）
+  const perNic = {};
+  for (const f of flows || []) perNic[f.from + ':' + (f.nic || '')] = (perNic[f.from + ':' + (f.nic || '')] || 0) + (qpsOf[f.id] || []).length;
+  const dlbLoad = {};
+
+  // ── 每一個 QP 走哪一條路 ──
+  // 一條連線的每個 QP 各有自己的 UDP 來源埠，沿路每一台做 ECMP 的設備各自替它挑出口。
+  // 做了同樣選擇的 QP 走的是同一條路：把走過的選擇記成一棵樹（節點 = 某台設備的一組等價路徑），每一種走法只實際送一次。
+  const mkNode = (t) => ({ dev: t.dev, src: t.src, dst: t.dst, n: t.n, ports: t.ports, shares: t.shares, kids: [] });
+  /** 照 prefix 的選擇實際送一次（之後遇到沒選過的群組先走第一條），把沿路的節點接到這條連線的樹上 */
+  const explore = (c, prefix) => {
+    const trail = [];
+    const choose = (d, ties, pick, src, dst) => {
+      const k = trail.length, i = k < prefix.length && prefix[k] < ties.length ? prefix[k] : 0;
+      trail.push({ dev: d.id, src, dst, n: ties.length, i, ports: ties.map((r) => (r.iface && r.iface.bind && r.iface.bind.t === 'port' ? r.iface.bind.port : r.iface ? r.iface.id : '')), shares: ties.some((r) => r.share > 1) ? ties.map((r) => r.share || 1) : null });
+      return ties[i];
+    };
+    const r = send(c.from, { proto: 'icmp', dst: c.dst, ...(c.srcIp != null ? { srcIp: c.srcIp, oif: c.oif } : {}), size: 4096, df: true, quiet: true, ecmp: { sport: 0, dport: ROCE_PORT, choose } });
+    let node = (c.tree ||= trail.length ? mkNode(trail[0]) : { leaf: r });
+    trail.forEach((t, k) => { if (!node.leaf) node = node.kids[t.i] ||= k + 1 < trail.length ? mkNode(trail[k + 1]) : { leaf: r }; });
+  };
+  const nodeAt = (c, prefix) => {
+    for (let tries = 0; tries < 2; tries++) {
+      let node = c.tree;
+      for (const i of prefix) { if (!node || node.leaf) break; node = node.kids[i]; }
+      if (node) return node;
+      explore(c, prefix);
+    }
+    return { leaf: { ok: false, reason: '算不出這條流會走哪一條路', hops: [] } };
+  };
+  /** 這台設備替這條流在這一組等價路徑裡挑哪一條。回傳索引；-1 = 每個封包各自挑（DLB 的 per-packet 模式） */
+  const pickAt = (node, l4, w) => {
+    const d = state.devices[node.dev], dlb = isNexus(d) ? dlbRunning(state, d) : null;
+    const h = ecmpHash(d, node.src, node.dst, { ecmp: l4 });
+    if (dlb && dlb.ifs.length && node.ports.every((p) => dlb.ifs.includes(p))) {
+      if (dlb.mode === 'per-packet') return -1;
+      // flowlet：新的一批封包挑當下最不忙的出口（一樣忙的就照雜湊挑）
+      const L = (j) => dlbLoad[node.dev + ':' + node.ports[j]] || 0;
+      let best = h % node.n;
+      for (let k = 1; k < node.n; k++) { const j = (h + k) % node.n; if (L(j) < L(best) - 1e-9) best = j; }
+      dlbLoad[node.dev + ':' + node.ports[best]] = L(best) + w;
+      return best;
+    }
+    if (node.shares) { let n = h % node.shares.reduce((a, b) => a + b, 0); for (let k = 0; k < node.n; k++) { n -= node.shares[k]; if (n < 0) return k; } }
+    return h % node.n;
+  };
+  /** 把一個 QP（權重 w）放到路上：通常是一條路；經過 per-packet 的群組會分成好幾份。結果放進 out：[{ r, w, spray }] */
+  const place = (c, l4, w, out) => {
+    const go = (prefix, share, spray, picks) => {
+      for (let guard = 0; guard < 16; guard++) {
+        const node = nodeAt(c, prefix);
+        if (node.leaf) { out.push({ r: node.leaf, share, spray, picks }); return; }
+        const i = pickAt(node, l4, w * share);
+        if (i < 0) { for (let j = 0; j < node.n; j++) go([...prefix, j], share / node.n, spray || { dev: node.dev, n: node.n }, [...picks, { dev: node.dev, ports: node.ports, i: j, spray: true }]); return; }
+        prefix = [...prefix, i]; picks = [...picks, { dev: node.dev, ports: node.ports, i }];
+      }
+    };
+    go([], 1, null, []);
+  };
+
+  const live = [];
   const res = (flows || []).map((f) => {
     const S = state.devices[f.from], T = state.devices[f.to];
-    const out = { ...f, ok: false, gbps: 0, ideal: 0, state: 'down', why: '', links: [], failDev: f.from };
+    const out = { ...f, ok: false, gbps: 0, ideal: 0, state: 'down', why: '', links: [], failDev: f.from, qps: [] };
     if (!S || !T) return { ...out, why: '找不到設備' };
     const tIf = f.toNic ? T.ifaces.find((i) => i.id === f.toNic) : null, sIf = f.nic ? S.ifaces.find((i) => i.id === f.nic) : null;
     const dst = f.ip ? parseIp(f.ip) : tIf && tIf.rt.ip != null ? tIf.rt.ip : null;
     if (dst == null) return { ...out, why: `${T.name} 的 ${f.toNic || '網路卡'} 還沒有位址`, failDev: f.to };
-    const r = send(f.from, { proto: 'icmp', dst, ...(sIf && sIf.rt.ip != null ? { srcIp: sIf.rt.ip } : {}), size: 4096, df: true, quiet: true });
     out.dst = dst;
-    if (!r.ok) return { ...out, why: r.reason, failDev: r.failDev || f.from, log: r.log };
-    const links = [];
-    for (const h of r.hops) {
-      if (h.reply || h.wave || h.proto !== 'icmp' || !h.cable) continue;
-      const key = h.cable + '>' + h.to;
-      if (links.some((l) => l.key === key)) continue;
-      links.push({ key, cable: h.cable, from: h.from, fromPort: h.fromPort, to: h.to, toPort: h.toPort });
+    const c = { from: f.from, dst, srcIp: sIf && sIf.rt.ip != null ? sIf.rt.ip : null, oif: sIf ? sIf.id : null, tree: null };
+    const li0 = sIf ? linkInfo(state, f.from, sIf.bind && sIf.bind.port ? sIf.bind.port : sIf.id) : null;
+    const list = qpsOf[f.id] && qpsOf[f.id].length ? qpsOf[f.id] : [{ lqpn: 0, rqpn: 0, sport: ROCE_SPORT_MIN }];
+    const w = (li0 && !li0.down ? li0.speed / 1000 : 100) / Math.max(1, perNic[f.from + ':' + (f.nic || '')] || list.length);
+    const subs = [];
+    for (let n = 0; n < list.length; n++) {
+      const parts = [];
+      place(c, { sport: list[n].sport, dport: ROCE_PORT }, w, parts);
+      for (const p of parts) {
+        const r = p.r;
+        if (!r.ok) return { ...out, why: list.length > 1 && n > 0 ? `${list.length} 個 QP 裡，UDP 來源埠 ${list[n].sport} 的那一個被分到不通的路：${r.reason}` : r.reason, failDev: r.failDev || f.from, log: r.log };
+        const links = [];
+        for (const h of r.hops) {
+          if (h.reply || h.wave || h.proto !== 'icmp' || !h.cable) continue;
+          const key = h.cable + '>' + h.to;
+          if (links.some((l) => l.key === key)) continue;
+          links.push({ key, cable: h.cable, from: h.from, fromPort: h.fromPort, to: h.to, toPort: h.toPort });
+        }
+        if (!links.length) return { ...out, why: `${S.name} 到 ${fmtIp(dst)} 沒有經過任何線路` };
+        for (const l of links) {
+          const li = linkInfo(state, l.from, l.fromPort);
+          cap[l.key] = li && !li.down ? li.speed / 1000 : 0;
+          linkOf[l.key] = l;
+        }
+        const nic = links[0].fromPort, rc = hostRoce(S, nic), last = links[links.length - 1];
+        subs.push({ id: `${f.id}#${n}${parts.length > 1 ? '.' + parts.indexOf(p) : ''}`, conn: out, qp: n, from: f.from, to: f.to, label: f.label, dst, ok: true, gbps: 0, ideal: 0, state: 'full', why: '', failDev: f.from,
+          links, nic, rc, dscp: rc.tos >> 2, toNicPort: last.toPort, rcDst: hostRoce(T, last.toPort), spray: p.spray, picks: p.picks, nqp: list.length });
+      }
     }
-    if (!links.length) return { ...out, why: `${S.name} 到 ${fmtIp(dst)} 沒有經過任何線路` };
-    for (const l of links) {
-      const li = linkInfo(state, l.from, l.fromPort);
-      cap[l.key] = li && !li.down ? li.speed / 1000 : 0;
-      linkOf[l.key] = l;
-    }
-    const nic = links[0].fromPort, rc = hostRoce(S, nic), last = links[links.length - 1];
-    return { ...out, ok: true, state: 'full', links, nic, rc, dscp: rc.tos >> 2, toNicPort: last.toPort, rcDst: hostRoce(T, last.toPort) };
+    live.push(...subs);
+    const first = subs[0];
+    return Object.assign(out, { ok: true, state: 'full', links: first.links, nic: first.nic, toNicPort: first.toNicPort, qps: list.map((q) => ({ ...q })) });
   });
-  const live = res.filter((f) => f.ok);
+  // 從這裡開始，「一條流」是交換器看到的一條流：一個 QP（per-packet 的時候是它在某一條路上的那一份）
   const keysOf = (f) => f.links.map((l) => l.key);
   const ideal = maxMin(live.map(keysOf), cap);
   live.forEach((f, i) => { f.ideal = ideal[i]; f.gbps = ideal[i]; });
@@ -233,6 +352,25 @@ export function roceRun(state, flows, send, opt = {}) {
     // hit：真的被這一段卡住的流（沒有它會更快）；through：經過這個佇列的每一條流（佇列滿了丟封包是不分誰的）
     if (offered > cap[key] + 1e-6) cong.push({ key, l, offered, through: live.filter((f) => keysOf(f).includes(key)), hit: live.filter((f, i) => keysOf(f).includes(key) && free[i] > f.ideal + 1e-6) });
   }
+  /** 這條流在某台交換器是被 ECMP 分到這個出口的：同一組等價路徑裡每個出口各有幾條流 */
+  const ecmpAt = (f, devId, portId) => {
+    const p = (f.picks || []).find((x) => x.dev === devId && x.ports[x.i] === portId);
+    if (!p || p.spray) return null;
+    const key = p.ports.join(','), counts = Object.fromEntries(p.ports.map((x) => [x, 0]));
+    for (const g of live) for (const q of g.picks || []) if (q.dev === devId && q.ports.join(',') === key) counts[q.ports[q.i]]++;
+    return { ports: p.ports, counts };
+  };
+  /** 分得不均的時候的說明（分得均、或這裡不是 ECMP 挑的出口就是空字串） */
+  const ecmpNote = (f, X, portId) => {
+    const e = ecmpAt(f, X.id, portId);
+    if (!e) return '';
+    const mine = e.counts[portId], least = Math.min(...Object.values(e.counts));
+    if (mine - least < 2) return '';
+    const idle = e.ports.filter((p) => e.counts[p] === 0), light = e.ports.filter((p) => e.counts[p] === least);
+    const mode = isNexus(X) ? lshOf(X).mode : 'sd';
+    return `${X.name} 往那邊有 ${e.ports.length} 條一樣好的路（${e.ports.join('、')}），這一條流被雜湊分到 ${portId}：上面擠了 ${mine} 條流，${idle.length ? `${idle.join('、')} 卻完全沒有流量` : `${light.join('、')} 只有 ${least} 條`}。ECMP 是照流分、不是照量分：雜湊只看封包的欄位，不看哪一條路現在有多忙`
+      + (f.nqp > 1 && mode !== 'sdp' && mode !== 'dp' ? `。這條連線開了 ${f.nqp} 個 QP（各有不同的 UDP 來源埠），但 ${X.name} 的雜湊沒有把埠算進去（ip load-sharing ${LSH_TEXT[mode]}）：同一對位址的 QP 全部走同一條` : '');
+  };
   const RANK = { full: 0, ok: 1, pause: 2, 'ecn-only': 3, drop: 4 };
   for (const c of cong) {
     const X = state.devices[c.l.from], pps = ((c.offered - cap[c.key]) * 1e9) / (8 * ROCE_PKT), n = c.through.length;
@@ -263,12 +401,12 @@ export function roceRun(state, flows, send, opt = {}) {
         pq(X.id, c.l.fromPort, g).ecn += f.markPps;
         addDrop(f, br, f.dropPps);
       } else if (st === 'ok') {
-        f.gbps = f.ideal * 0.98; f.why = '';
+        f.gbps = f.ideal * 0.98; f.why = ecmpNote(f, X, c.l.fromPort); if (f.why) { f.failDev = X.id; f.where = { dev: X.id, port: c.l.fromPort }; }
         f.markPps = (((cap[c.key] * 1e9) / (8 * ROCE_PKT)) * 0.01) / n;
         pq(X.id, c.l.fromPort, g).ecn += f.markPps;
       } else {
         f.gbps = f.ideal; f.failDev = X.id; f.where = { dev: X.id, port: c.l.fromPort };
-        f.why = `${where}。封包沒有掉，但靠的是 PFC 把上游整個暫停：${ecnWhy}`;
+        f.why = `${where}。封包沒有掉，但靠的是 PFC 把上游整個暫停：${ecnWhy}`; { const note = ecmpNote(f, X, c.l.fromPort); if (note) f.why += '。' + note; }
         // 往回每一跳：下游送 pause、上游收 pause
         f.pauseHz = 400 + Math.round(1500 * (c.offered / cap[c.key] - 1));
         for (let j = k; j >= 1; j--) { port(f.links[j].from, f.links[j - 1].toPort).txPause += f.pauseHz / n; port(f.links[j - 1].from, f.links[j - 1].fromPort).rxPause += f.pauseHz / n; }
@@ -291,12 +429,22 @@ export function roceRun(state, flows, send, opt = {}) {
           const U = state.devices[f.links[j].from];
           g.gbps = f.gbps; g.vk = gj; g.failDev = f.at.dev; g.where = { dev: f.at.dev, port: f.at.port };
           g.why = `自己的路上沒有塞車，但和「${f.label || nm(state, f.from) + ' → ' + nm(state, f.to)}」共用 ${U.name} 的 ${f.links[j].fromPort}：那一條在 ${nm(state, f.at.dev)} 的 ${f.at.port} 塞住，PFC 把整個 priority ${cos} 暫停，不分是哪一條流（head-of-line blocking）。理想是 ${gb(g.ideal)} Gbps，只剩 ${gb(g.gbps)} Gbps。${f.ecnWhy || ''}`;
-          if (g.state !== 'victim') { g.state = 'victim'; g.victimOf = f.id; g.at = f.at; g.ecnWhy = f.ecnWhy; }
+          if (g.state !== 'victim') { g.state = 'victim'; g.victimOf = f.conn.id; g.at = f.at; g.ecnWhy = f.ecnWhy; }
           changed = true;
         }
       }
     }
     if (!changed) break;
+  }
+
+  // DLB 的 per-packet 模式：同一個 QP 的封包分散到好幾條路，到達的順序會亂。
+  // RoCE 的 RC QP 收到順序不對的封包就當成掉了（回 NAK），送端從那一個開始整段重傳
+  for (const f of live) {
+    if (!f.spray || ['drop', 'ecn-only'].includes(f.state)) continue;
+    const X = state.devices[f.spray.dev];
+    f.state = 'reorder'; f.gbps = f.ideal * 0.3; f.failDev = f.spray.dev; f.where = { dev: f.spray.dev };
+    f.oosPps = ((f.ideal * 1e9) / (8 * ROCE_PKT)) * 0.02;
+    f.why = `${X.name} 的 DLB 是 per-packet 模式：同一條流的封包被分散到 ${f.spray.n} 條上行，每條路的延遲不一樣，到達的順序會亂。RoCE 的 RC QP 收到順序不對的封包就當成掉了、回 NAK，送端從那一個開始整段重傳 (go-back-N)，只剩 ${gb(f.gbps * f.spray.n)} Gbps 左右。per-packet 要搭配能重組亂序封包的網路卡；這一批網路卡要用 flowlet 模式`;
   }
 
   // PFC storm：故障的網路卡一直送 pause
@@ -352,16 +500,35 @@ export function roceRun(state, flows, send, opt = {}) {
       pq(l.from, l.fromPort, j >= 1 ? qgAt(f, l.from) : 0).tx += (f.gbps * 1e9) / (8 * ROCE_PKT);
     });
   }
-  for (const f of res) { delete f.rc; delete f.rcDst; delete f.counted; }
-  return { flows: res, ports, cong: cong.map((c) => ({ dev: c.l.from, port: c.l.fromPort, offered: c.offered, cap: cap[c.key] })) };
+  // 把每個 QP 的結果加總回它的那一條連線：速率相加，狀態看最糟的那一個
+  const RANK2 = { full: 0, ok: 1, victim: 2, pause: 3, 'ecn-only': 4, reorder: 5, drop: 6, blocked: 7, storm: 8, wd: 9, dead: 10 };
+  const sum = (list, k) => list.reduce((a, x) => a + (x[k] || 0), 0);
+  for (const c of res) {
+    if (!c.ok) continue;
+    const subs = live.filter((x) => x.conn === c);
+    const worst = subs.reduce((a, b) => ((RANK2[b.state] || 0) > (RANK2[a.state] || 0) ? b : a));
+    Object.assign(c, {
+      gbps: sum(subs, 'gbps'), ideal: sum(subs, 'ideal'), state: worst.state, failDev: worst.failDev, where: worst.where, at: worst.at, ecnWhy: worst.ecnWhy, victimOf: worst.victimOf,
+      markPps: sum(subs, 'markPps'), dropPps: sum(subs, 'dropPps'), pauseHz: sum(subs, 'pauseHz'), oosPps: sum(subs, 'oosPps'),
+    });
+    c.why = worst.why && c.qps.length > 1 ? `${c.qps.length} 個 QP 一共 ${gb(c.gbps)} Gbps。其中 UDP 來源埠 ${c.qps[worst.qp].sport} 的那一個：${worst.why}` : worst.why;
+    c.qps.forEach((q, n) => {
+      const mine = subs.filter((x) => x.qp === n);
+      q.gbps = sum(mine, 'gbps');
+      // 這個 QP 沿路從哪些交換器的哪個埠出去（per-packet 的時候有好幾條）
+      q.paths = mine.map((x) => x.links.slice(1).map((l) => ({ dev: l.from, port: l.fromPort })));
+    });
+  }
+  const subs = live.map((x) => { const y = { ...x, conn: x.conn.id }; delete y.rc; delete y.rcDst; delete y.counted; return y; });
+  return { flows: res, subs, ports, cong: cong.map((c) => ({ dev: c.l.from, port: c.l.fromPort, offered: c.offered, cap: cap[c.key], n: c.through.length })) };
 }
 
 /** 每一條流一行的說明（任務的紀錄、終端機用） */
 export function flowLine(state, f) {
   const name = f.label || `${nm(state, f.from)} → ${nm(state, f.to)}`;
   if (!f.ok) return `${name}：不通（${f.why}）`;
-  const tail = { full: '沒有塞車', ok: '塞車的地方有 ECN，送端自己降速', pause: '靠 PFC 暫停上游', victim: '被別人的 PFC 拖慢', 'ecn-only': '有 ECN、沒有 PFC', drop: '掉封包、重傳', storm: 'PFC storm', blocked: '被 PFC storm 堵住', wd: 'watchdog 關掉了佇列', dead: '網路卡故障' }[f.state] || '';
-  return `${name}：${gb(f.gbps)} Gbps（理想 ${gb(f.ideal)}）${tail ? ' · ' + tail : ''}`;
+  const tail = { full: '沒有塞車', ok: '塞車的地方有 ECN，送端自己降速', pause: '靠 PFC 暫停上游', victim: '被別人的 PFC 拖慢', 'ecn-only': '有 ECN、沒有 PFC', drop: '掉封包、重傳', reorder: '封包亂序、整段重傳', storm: 'PFC storm', blocked: '被 PFC storm 堵住', wd: 'watchdog 關掉了佇列', dead: '網路卡故障' }[f.state] || '';
+  return `${name}：${gb(f.gbps)} Gbps（理想 ${gb(f.ideal)}）${(f.qps || []).length > 1 ? ` · ${f.qps.length} 個 QP` : ''}${tail ? ' · ' + tail : ''}`;
 }
 
 /**
@@ -385,8 +552,17 @@ export function roceTick(state, send) {
     if (!p.wdShut && c.shut) delete c.shut;
   }
   for (const k of Object.keys(dyn.ports)) if (!run.ports[k] && dyn.ports[k].shut) delete dyn.ports[k].shut;
+  // 訓練流量也算進每一段線路的負載（流量熱圖、之後的速度測試）與介面的計數器
+  const load = (state.rt.load ||= {}), cnt = (state.rt.loadN ||= {});
+  for (const x of run.subs) {
+    for (const l of x.links) {
+      load[l.key] = (load[l.key] || 0) + x.gbps * 1000; cnt[l.key] = (cnt[l.key] || 0) + 1;
+      if (dt > 0) countBytes(state, l, (x.gbps * 1e9 * dt) / 8);
+    }
+  }
   for (const f of run.flows) {
-    const c = (dyn.flows[f.id] ||= { mark: 0, drop: 0, pause: 0, bytes: 0 });
+    const c = (dyn.flows[f.id] ||= { mark: 0, drop: 0, pause: 0, bytes: 0, oos: 0 });
+    c.oos = (c.oos || 0) + (f.oosPps || 0) * dt;
     c.mark += (f.markPps || 0) * dt; c.drop += (f.dropPps || 0) * dt; c.pause += (f.pauseHz || 0) * dt; c.bytes += f.gbps * 1e9 / 8 * dt;
   }
 }
@@ -407,8 +583,8 @@ export function nicCounters(state, devId, ifId) {
   for (const f of (run && run.flows) || []) {
     const c = dyn[f.id];
     if (!c) continue;
-    if (f.from === devId && f.nic === ifId) { o.cnpHandled += c.mark; o.seqErr += c.drop; o.txBytes += c.bytes; }
-    if (f.to === devId && f.toNicPort === ifId) { o.cnpSent += c.mark; o.ecnMarked += c.mark; o.oos += c.drop; o.rxBytes += c.bytes; }
+    if (f.from === devId && f.nic === ifId) { o.cnpHandled += c.mark; o.seqErr += c.drop + (c.oos || 0); o.txBytes += c.bytes; }
+    if (f.to === devId && f.toNicPort === ifId) { o.cnpSent += c.mark; o.ecnMarked += c.mark; o.oos += c.drop + (c.oos || 0); o.rxBytes += c.bytes; }
   }
   return o;
 }

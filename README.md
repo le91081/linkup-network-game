@@ -154,7 +154,7 @@ npm run build    # 輸出到 dist/
 - **評分**：過關時依實際作答時間（畫面在前景、沒有開對話框才算；標準時間是 3 分鐘加上每個目標 1.5 分鐘）、看了幾個提示、跑了幾次完整測試給 S / A / B / C 與分數，關卡選單上顯示最佳等級。設定變更的次數只列出來參考。
 - **關卡編輯器**：自由模式的「關卡設計」可以寫關卡名稱、任務說明、提示，指定哪些設備鎖定（玩家看得到、不能設定），然後試玩、存成自訂關卡、或匯出成關卡檔分享；關卡選單的「自訂關卡」可以遊玩、匯出、刪除與匯入。
 
-## 關卡（22 章 194 關）
+## 關卡（22 章 195 關）
 
 | 章節 | 關卡數 | 主題 |
 | --- | --- | --- |
@@ -179,7 +179,7 @@ npm run build    # 輸出到 dist/
 | 19 進階實作 | 9 | CCNP 等級，除了會通還要符合設計上的要求（用 check 目標驗證）。iBGP 的 route reflector（六台路由器不做全網狀、client 與非 client、next-hop-self）；BGP 的流量工程（local-preference、MED、community 與 no-export，業者的路由器不能動）；MPLS L3VPN 的共用服務（extranet 的 route-target 設計、同一台 PE 上的 VRF 互相匯入）；園區核心的對齊（STP 根橋、HSRP Active、EtherChannel 與 track 要在同一台）；EIGRP 的彙總只設在一條線上（最長前綴把流量全拉到慢的那條、彙總的 Null0、variance 的不等價負載分擔、重分配的種子 metric）；OSPF 與 EIGRP 在兩個交界做雙向重分配（EIGRP 外部的 170 輸給倒回來的 OSPF E2：封包繞圈；`distance ospf external` 或路由標籤加 `distribute-list … in`；用種子 metric 決定主線與備援）；SPAN 設錯地方與方向、改用 RSPAN 把鏡像送到別台交換器上的感測器；核心路由器被 ICMP 洪水灌到 SSH 進不去，用 CoPP 分類限速（路由協定、管理、其他 ICMP 各一個 class）；照流量計費的 4G 備援平常關著，用 EEM 在主線不通時自動打開、恢復後關掉 |
 | 20 專家情境 | 2 | CCIE 風格的多張工單：一張大拓撲、好幾個互相獨立（有的還互相遮住）的故障，加上不能違反的設計限制。企業骨幹（OSPF 多區域與 totally stubby、預設路由的主備、NAT、DMVPN + IPsec、ACL 的順序，不准加靜態路由）；業者骨幹（核心少了一段 LDP：路由都在封包卻不通、VPNv4 的 route reflector 只有一台是 client、PE-CE 的靜態路由沒有重分配、route-target 打錯，PE 之間不准直接建鄰居、兩家客戶位址重疊又要互相看不到） |
 | 21 大型資料中心 | 1 | 幾百台交換器的 Clos 架構怎麼運作。用 eBGP 當 underlay（Nexus、NX-OS 的語法）：Spine 共用一個 AS、每台 Leaf 一個；BGP 預設只用一條最佳路徑，要 `maximum-paths` 才會同時用所有的 Spine；兩台 Leaf 用了同一個 AS 會被迴圈偵測丟掉；鄰居的 remote-as 寫錯停在 Idle。規劃中的關卡（超額訂閱、不中斷的維護、VXLAN / EVPN）見 PLAN.md 第 20 節 |
-| 22 AI 資料中心 | 3 | GPU 叢集的網路。訓練節點每張 GPU 一個後端的 100G 埠，照 rail 接線（每台節點的第 k 個埠接同一台 Leaf）；兩條線插反之後燈照樣亮，要用 LLDP 逐埠核對；RDMA 的網路全程 Jumbo Frame，Nexus 的 MTU 是每個介面各自設定。一台節點接四張網路（前端、後端、儲存、帶外管理的 BMC），各接各的交換器，主機只有前端設預設閘道，`ip route get` 看封包從哪一張網路卡出去。無損乙太網路：三台節點同時送給一台就塞車，RoCE 要不掉封包得分類、no-drop、每一跳的 PFC（交換器的埠與網路卡的 `mlnx_qos`）都對；只靠 PFC 會連沒塞車的流一起暫停，要加 ECN；一張壞掉的網路卡一直送 pause 會拖垮整條 rail，PFC watchdog 把它隔開。規劃中的關卡（大象流與 ECMP、400G 的線、每櫃的電力）見 PLAN.md 第 20 節 |
+| 22 AI 資料中心 | 4 | GPU 叢集的網路。訓練節點每張 GPU 一個後端的 100G 埠，照 rail 接線（每台節點的第 k 個埠接同一台 Leaf）；兩條線插反之後燈照樣亮，要用 LLDP 逐埠核對；RDMA 的網路全程 Jumbo Frame，Nexus 的 MTU 是每個介面各自設定。一台節點接四張網路（前端、後端、儲存、帶外管理的 BMC），各接各的交換器，主機只有前端設預設閘道，`ip route get` 看封包從哪一張網路卡出去。無損乙太網路：三台節點同時送給一台就塞車，RoCE 要不掉封包得分類、no-drop、每一跳的 PFC（交換器的埠與網路卡的 `mlnx_qos`）都對；只靠 PFC 會連沒塞車的流一起暫停，要加 ECN；一張壞掉的網路卡一直送 pause 會拖垮整條 rail，PFC watchdog 把它隔開。大象流與 ECMP：一櫃一台 Leaf、四台 Spine 的後端網路帳面上是 1:1，八條連線卻擠在兩條上行 —— ECMP 是照流分、不是照量分；雜湊要把第四層的埠算進去（`ip load-sharing`），每條連線要多開幾個 QP 才有熵（`NCCL_IB_QPS_PER_CONNECTION`），或讓交換器看負載挑路（DLB 的 flowlet 模式；per-packet 會讓 RDMA 的封包亂序）。規劃中的關卡（400G 的線、每櫃的電力）見 PLAN.md 第 20 節 |
 
 ## 學習輔助
 
@@ -192,7 +192,7 @@ npm run build    # 輸出到 dist/
 - **2D 邏輯拓撲圖**：頂端列的按鈕切換（T 鍵）。每台設備用網路圖慣用的符號（路由器、交換器、L3 交換器、防火牆、基地台、伺服器…）加上位址；線上兩端的埠與 VLAN；Access 埠的線照 VLAN 上色（左下角的圖例列出每個 VLAN 的顏色與名稱，可以關掉）、Trunk 畫粗；同一對設備之間的好幾條線會錯開。線路狀態、無線與虛擬連線、VPN 通道，以及最近一次測試走過的路徑。執行測試時封包也在 2D 圖上跑，旁邊標著協定（ARP 廣播、ICMP 請求、TCP 443 · SYN…），到站的設備閃一下。滾輪縮放、拖曳平移、雙擊回到全圖，點設備開啟設定。
 - **3D 場景的標示**：設備的名稱標籤前面是設備種類的圖示（顏色代表狀態）；封包動畫的每一段都標出協定、埠號與三向交握的步驟；失敗原因的說明泡泡不會跑到兩側面板底下。
 - **文件產出**：2D 拓撲圖上方的「匯出圖片」把目前的拓撲圖（含位址、標註與關卡名稱）存成 SVG（向量，可以用 draw.io、Visio、Inkscape 再修改）或兩倍解析度的 PNG；「IP 位址表」列出每台設備每個介面的位址、網段、來源（固定 / DHCP）、預設閘道、VLAN、VRF 與說明，另有網段摘要，可以複製後直接貼到試算表或下載 CSV（Excel 打得開的 UTF-8）。
-- **流量熱圖**：2D 拓撲圖上方的「流量熱圖」把每條線照目前的使用率上色（綠 < 40%、黃 < 70%、橘 < 90%、紅），越忙畫得越粗，線的中間標出 Mbps 與百分比；背景流量、攝影機的影像、iperf 都算在內，一眼就看得到瓶頸在哪一段。
+- **流量熱圖**：2D 拓撲圖上方的「流量熱圖」把每條線照目前的使用率上色（綠 < 40%、黃 < 70%、橘 < 90%、紅），越忙畫得越粗，線的中間標出 Mbps 與百分比；背景流量、攝影機的影像、iperf 都算在內，一眼就看得到瓶頸在哪一段。 RDMA 的訓練流量也算在內。線很多的時候（例如 Leaf 與 Spine 之間的全網狀）只標使用率，數字會自動錯開，流量看滑鼠停在線上的說明。
 - **參考解法**：提示都看完之後可以看參考解法改了哪些地方（Cisco 設備是 running-config 的差異），或讓它示範一次：重置、套用、自動跑一次測試，示範不計星。
 - **錯題本**：測驗、過關小考、模擬考答錯的題目照間隔重複排程（1 → 3 → 7 → 14 → 30 天），頂端列的「測驗」會顯示到期的題數。
 
@@ -264,6 +264,7 @@ CCNP 的兩張依 Cisco 公布的考試大綱（ENCOR v1.2、ENARSI v1.1）；CC
 - **CoPP**：`control-plane` → `service-policy input <政策>`；policy-map 的 class 可以 `police rate <n> pps` 或 `drop`；ACL 的協定可以寫 `ospf`、`eigrp`。`show policy-map control-plane` 列出每個 class 通過與丟掉的量，`show processes cpu` 看 CPU。
 - **EEM**：`event manager applet <名稱>` → `event syslog pattern "<正規表示式>"` 或 `event track <編號> state up | down | any`，`action <標籤> cli command "<指令>"`、`action <標籤> syslog msg "<文字>"`。applet 從使用者模式開始（第一步要 `enable`），標籤照字串排序。`show event manager policy registered`、`show event manager history events`。
 - **NX-OS 的 QoS（無損乙太網路）**：`class-map type qos [match-all | match-any] <名稱>` → `match dscp <值…>` / `match cos <值…>`；`policy-map type qos <名稱>` → `class <名稱>` → `set qos-group <0-7>`；`policy-map type network-qos <名稱>` → `class type network-qos c-8q-nq3` → `pause pfc-cos 3`、`mtu 9216`；`policy-map type queuing <名稱>` → `class type queuing c-out-8q-q3` → `bandwidth remaining percent <n>`、`priority level <n>`、`random-detect minimum-threshold <n> kbytes maximum-threshold <n> kbytes drop-probability <n> weight <n> ecn`；`system qos` → `service-policy type network-qos <政策>`、`service-policy type queuing output <政策>`、`service-policy type qos input <政策>`；介面的 `priority-flow-control mode on | off | auto`、`service-policy type qos input <政策>`；全域的 `priority-flow-control watch-dog-interval on`。Nexus 上沒寫 type 的 `class-map` / `policy-map` 就是 type qos；內建的類別名稱（c-8q-nq1 – 7、c-out-8q-q1 – 7）裡的數字是 qos-group；還在用的政策刪不掉。`show interface priority-flow-control`、`show queuing interface <埠>`、`show queuing pfc-queue`、`show policy-map system [type network-qos | type queuing]`、`show policy-map type qos | network-qos | queuing [名稱]`、`show class-map type qos`。另外 NX-OS 的 `interface ethernet 1/1-3`（範圍，不用寫 range）與 `spanning-tree port type edge`（就是 PortFast）。
+- **NX-OS 的 ECMP**：`ip load-sharing address { destination port destination | source-destination [ port source-destination ] | source } [ universal-id <種子> ] [ rotate <1-63> ] [ concatenation ]`（預設是 source-destination port source-destination，種子由系統挑）、`no ip load-sharing address`；`hardware profile dlb` → `dlb-interface Eth1/49,Eth1/50,…`（只收第三層的實體埠）、`mode flowlet | per-packet`、`flowlet-aging <微秒>`、`dre-thresholds level-1 <%> … level-7 <%>`、`mac-address <MAC>`，都要存檔再 `reload` 才生效（Nexus 9364C-GX 才支援）。`show ip load-sharing`、`show routing hash <來源> <目的> [<來源埠> <目的埠>] [vrf <名稱>]`、`show hardware profile dlb`（Configured 與 Applied）、`show system config reload-pending`。
 - **BGP 多路徑與 NX-OS 的寫法**：`maximum-paths <n>`、`maximum-paths ibgp <n>`、`bgp bestpath as-path multipath-relax`；`show ip bgp` 把多路徑標成 `*m`。L3 交換器也能跑 BGP。Nexus 要先 `feature bgp`，設定是巢狀的：`router bgp` → `address-family ipv4 unicast`（`network 10.1.1.0/24`、`maximum-paths 4`）、`neighbor <IP>` → `remote-as <AS>` → `address-family ipv4 unicast`（`allowas-in`、`route-map … in` 等），running-config 也是這個格式。
 - **MPLS VPN 的 BGP**：`address-family vpnv4` 底下的 `neighbor <ip> route-reflector-client`（和 IPv4 的分開設）、`neighbor <ip> allowas-in [次數]`（AS_PATH 裡可以出現自己的 AS，預設 3 次）、`neighbor <ip> as-override`（送給客戶之前把客戶的 AS 換成自己的）；`show ip bgp summary` 會寫出有幾筆因為 AS_PATH loop 被丟掉。業者的骨幹（VRF、MPLS 標籤、VPNv4）不模擬，用一台 PE 代表。
 - **IPv6**：`show ipv6 route [ospf | static | connected | local | <位址或前綴>]`（IOS 原樣的格式，含 L 與 FF00::/8）、`show ipv6 interface [brief | <介面>]`（加入的多點傳送群組、RA 的設定、主機要用 SLAAC 還是 DHCPv6）、`show ipv6 ospf [neighbor | interface brief]`、`show ipv6 dhcp pool | binding | interface`、`show ipv6 access-list`（命中次數與序號）、`clear ipv6 ospf process`、`clear ipv6 dhcp binding *`；`ipv6 route` 可以寫「出口介面 + link-local 下一站」與管理距離。主機上有 `sudo dhclient -6 eth0`，`traceroute`、`curl`、`telnet` 都可以用 IPv6 位址（網址寫成 `http://[2001:db8::10]/`）；用名稱 `ping` 時有 AAAA、電腦也有全域 IPv6 就用 IPv6（`ping -4` / `ping -6` 指定），`curl` 用 Happy Eyeballs。Tunnel 上也能設 IPv6 位址、跑 OSPFv3。
@@ -499,7 +500,17 @@ CCNP 的兩張依 Cisco 公布的考試大綱（ENCOR v1.2、ENARSI v1.1）；CC
 - **管理存取**：FortiGate 每個介面各自決定開放 ping / HTTPS / SSH / SNMP / HTTP / Telnet。
 - **故障模擬**：任何設備都可以關機，路由器的介面與交換器的連接埠可以 `shutdown`；錯誤訊息會指出是哪一台關機或哪個介面被停用。
 
+## ECMP 的雜湊與動態負載平衡
+
+- **每台交換器各算各的**：好幾條一樣好的路，Nexus 照 `ip load-sharing` 指定的欄位（預設是來源與目的位址加上第四層的來源與目的埠）和自己的種子（Universal-id，每一台都不一樣）算雜湊，同一條流永遠走同一條。只寫 `address source-destination` 就不看埠：同一對位址之間開再多連線都走同一條。IOS 的設備維持 CEF 的 per-destination（只看位址）。ICMP 沒有埠，同一對位址永遠同一條；TCP / UDP 的每一條連線來源埠不同，可能走不同的路（背景流量的來源埠整條連線固定）。
+- **RoCE 的熵在 UDP 來源埠**：RoCEv2 的目的埠固定是 4791，來源埠是核心照兩端的 QP 編號算出來的（和 Linux 的 `rdma_get_udp_sport` 同一個算法，落在 49152 – 65535）。訓練工作的每條連線預設只開一個 QP；GPU 伺服器上 `export NCCL_IB_QPS_PER_CONNECTION=4`（或「網路設定」裡「訓練工作」的 QP 數，1 – 16）讓每條連線開好幾個，每個 QP 各自被雜湊。`rdma res show qp` 列出每個 QP 與它的來源埠，拿去 Nexus 上 `show routing hash <來源> <目的> <來源埠> 4791` 就知道它被分到哪一條上行。
+- **照流分、不是照量分**：流很少又很大的時候，幾條流撞在同一條上行是常態。測試結果會說哪一台把這條流分到哪個埠、上面擠了幾條、哪幾條是空的；雜湊沒看埠而連線開了好幾個 QP 也會指出來。訓練流量算進每一段線路的負載（流量熱圖）與介面的計數器（`show interface` 的 output rate）。
+- **動態負載平衡 (DLB)**：Nexus 9364C-GX 的 `hardware profile dlb`，把幾條第三層的上行交給 DLB，要存檔再重新開機才生效（`show hardware profile dlb` 的 Configured 與 Applied）。flowlet 模式：每條流放到當下最不忙的出口，不再看雜湊。per-packet 模式：每個封包各自挑出口，流量最平均，但封包會亂序 —— RoCE 的 RC QP 把亂序當成掉封包、整段重傳，速率只剩三成，網路卡的 out_of_sequence 會一直增加。
+- **多張網路卡的主機**：RDMA 的裝置綁在某一張網路卡上，從哪一張的位址送出去就從哪一張出去（好幾張網路卡都有路到同一個目的地時不會走錯）；主機的靜態路由在 `ip route` 看得到。
+
 ## 模擬的範圍與簡化
+
+- ECMP 的雜湊不是 Nexus 晶片裡真正的演算法：同樣的位址與埠，在真的設備上會被分到哪一條和這裡不會一樣（`show routing hash` 的結果和這個模擬的轉送是一致的）。rotate 與 concatenation 只當成雜湊的另一個輸入；沒有做 exclude-l3-proto 與特定機型的 lb-keyshift。DLB 的 flowlet 是「放流量的時候挑最不忙的出口」，沒有模擬 flowlet-aging 的時間與 DRE 的七個等級（設定收得進去、不影響結果）；per-packet 固定剩下三成；沒有做 static-pinning 與 Silicon One 的 policy-driven 模式。一條連線最多算 16 個 QP（NCCL 本身的上限是 128）。
 
 - 無損乙太網路是「算結果」的模型，不是一個一個封包排隊：丟封包的流固定剩下理想速率的 25%、只有 ECN 沒有 PFC 是 70%、ECN 與 PFC 都有是 98%；只靠 PFC 時，被拖慢的流降到和塞住的那一條一樣快。pause 的次數、丟棄與 ECN 標記的數量是依超出的流量估的，用來看「有沒有、在哪裡」，不是實際設備會出現的數字。沒有模擬緩衝區的大小（headroom、xoff 的門檻）、PFC 的死結、DCQCN 的參數、CNP 走哪一個佇列；PFC watchdog 沒有自動恢復的計時。Nexus 之間的 DCBX 只看兩邊有沒有 no-drop 的類別；伺服器一律不跑 DCBX。
 - GPU 伺服器的 BMC 在模擬裡是主機的一張網路卡（真的 BMC 是主機板上獨立的一台小電腦，有自己的作業系統與路由表）。
@@ -612,6 +623,8 @@ src/engine/   模擬引擎（不依賴瀏覽器，可直接用 Node 測試）
   vpc.js          Nexus 的 vPC：peer-link、peer-keepalive、角色、一致性檢查
   roce.js         無損乙太網路（RoCEv2）：分類、no-drop、PFC、ECN 的逐跳檢查，訓練流量的分配，PFC storm 與 watchdog，計數器
   nxqos.js        NX-OS 的 QoS 指令表（type qos / network-qos / queuing、system qos、埠上的 PFC）與 running-config
+  ecmp.js         ECMP 的雜湊（NX-OS 的 ip load-sharing：看哪些欄位、每台的種子）與動態負載平衡 (DLB) 的設定
+  nxecmp.js       NX-OS 的 ip load-sharing 與 hardware profile dlb 的指令表與 running-config
   junos.js        Juniper 的 Junos：候選設定、commit、套用到交換器
   mplsvpn.js      業者的 MPLS L3VPN：VPNv4 路由、route reflector 的反射、route-target 匯入（含同一台 PE 上的 VRF 之間）、LDP 鄰居
   patch.js        配線架：前後同一孔相通、端對端的連線

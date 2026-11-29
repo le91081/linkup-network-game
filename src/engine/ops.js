@@ -15,6 +15,7 @@ import { ensureFlash, bootPick, isCiscoOs, IMAGES } from './files.js';
 import { nmsTick, queueTrap, flushTraps } from './snmp.js';
 import { discTick, heardVia } from './disc.js';
 import { debugTick } from './debug.js';
+import { dlbCfg } from './ecmp.js';
 
 export const SIM_EPOCH = Date.UTC(2026, 0, 5, 1, 0, 0); // 模擬世界開始的那一刻：2026-01-05 09:00（UTC+8）
 const FACTORY = Date.UTC(1993, 2, 1, 0, 0, 0); // 沒有硬體時鐘的 IOS 交換器，每次開機都從這一刻算起
@@ -323,7 +324,7 @@ export function markReboot(state, devId) {
 
 /** 從按下電源（或 reload）到可以開始工作要多久（秒） */
 const BOOT_TIME = {
-  hub4: 2, sw5: 5, sw8: 5, homerouter: 60, ap: 60, erx: 60, c2960: 120, c2960p: 120, isr4321: 180, isr4331: 180, c9300: 240, n93180: 240, n9332: 240,
+  hub4: 2, sw5: 5, sw8: 5, homerouter: 60, ap: 60, erx: 60, c2960: 120, c2960p: 120, isr4321: 180, isr4331: 180, c9300: 240, n93180: 240, n9332: 240, n9364: 240,
   fg60f: 70, fg100f: 90, pc: 30, laptop: 20, phone: 20, printer: 30, wprinter: 30, nas: 90, tower: 90, rack1u: 150, gpusrv: 240, ipphone: 90,
   c9800: 360, c9120: 150, // 9800-L 開機大約六分鐘；AP 開機之後還要再花半分鐘找 WLC、加入
 };
@@ -359,6 +360,7 @@ export function opsBefore(state) {
     const c = (dyn.clk[d.id] ||= {});
     if (c.boot == null) c.boot = first ? now - UPTIME0 : now;
     if (d.sw && c.jumbo == null) c.jumbo = +d.sw.jumbo || 1500; // 目前生效的 Jumbo MTU（Catalyst 2960 改了要重新開機）
+    if (c.dlb === undefined) c.dlb = dlbCfg(d); // 目前生效的動態負載平衡（hardware profile dlb 要重新開機才換）
     const dead = !!down[d.id];
     ensureFlash(d);
     // 按下 reload，或剛從關機變成開機：記憶體清空，開始計算開機時間
@@ -367,6 +369,7 @@ export function opsBefore(state) {
       delete c.rommon;
       if (d.fwNext) { d.fw = d.fwNext; delete d.fwNext; } // FortiGate：新韌體在重新開機時生效
       if (d.sw) c.jumbo = +d.sw.jumbo || 1500; // system mtu jumbo 在重新開機時生效
+      c.dlb = dlbCfg(d); // hardware profile dlb 在重新開機時生效
       // Cisco：依 boot system 的順序找映像檔，都找不到就停在 ROMMON
       const b = isCiscoOs(d) && d.flash ? bootPick(d) : null;
       if (b && b.rommon) { c.rommon = { why: b.rommon, notes: b.notes }; c.up = Infinity; }

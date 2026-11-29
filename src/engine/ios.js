@@ -19,6 +19,7 @@ import { tpOf, urlTarget, caCert, validityError, issue, certHex, hexCert } from 
 import { logEvent, markReboot, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock } from './ops.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
+import { NXE_PROMPT, NXE_HELP, nxeCommands, nxeLines } from './nxecmp.js';
 import { genKey } from './remote.js';
 import { fhrpProto, fhrpGroup, fhrpPreempt } from './track.js';
 import { setEemRunner, eemActions } from './eem.js';
@@ -115,6 +116,7 @@ export const ERR_RECOVERY_CAUSES = ['arp-inspection', 'bpduguard', 'channel-misc
 const TYPES = { gi: 'gigabitethernet', te: 'tengigabitethernet', fa: 'fastethernet', eth: 'ethernet' };
 const PROMPT = {
   ...NXQ_PROMPT,
+  ...NXE_PROMPT,
   eigrp: '(config-router)#', rip: '(config-router)#', trange: '(config-time-range)#', mstcfg: '(config-mst)#', keychain: '(config-keychain)#', kckey: '(config-keychain-key)#',
   zone: '(config-sec-zone)#', zpair: '(config-sec-zone-pair)#', icmap: '(config-cmap)#', ipmap: '(config-pmap)#', ipmapc: '(config-pmap-c)#',
   exec: '#', config: '(config)#', if: '(config-if)#', vlan: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
@@ -515,6 +517,7 @@ function parseAclRule0(tok) {
 
 const HELP = {
   ...NXQ_HELP,
+  ...NXE_HELP,
   exec: ['configure terminal    進入設定模式', 'show ...              查看狀態（輸入 show ? 列出全部）', 'ping <IP>             測試連線',
     'write memory          把 running-config 存成 startup-config（沒存檔的設定重新開機後會消失）', 'reload                重新開機，回到 startup-config'],
   config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
@@ -704,6 +707,8 @@ export function iosSession(getDev, getState, who = null) {
 
   // NX-OS 的 QoS（無損乙太網路）：指令表在 nxqos.js
   const NXQ = nxqCommands({ dev, err, S, each, enter: (m, c) => enter(m, c) });
+  // NX-OS 的 ECMP：ip load-sharing 與 hardware profile dlb（指令表在 nxecmp.js）
+  const NXE = nxeCommands({ dev, err, enter: (m, c) => enter(m, c) });
   const IF = [
     ...NXQ.ifc,
     ['description <...>', ([t]) => each((x) => { if (x.pc) x.pc.desc = t; else if (x.iface) x.iface.desc = t; })],
@@ -1471,6 +1476,7 @@ export function iosSession(getDev, getState, who = null) {
   };
   const CONFIG = [
     ...NXQ.config,
+    ...NXE.config,
     ['hostname <name>', ([name]) => {
       // 真的 IOS：開頭要是字母、結尾是字母或數字，中間只能有字母、數字與連字號，最長 63 個字
       if (!/^[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(name)) return err('% Hostname contains one or more illegal characters.（主機名稱開頭要是英文字母，只能用英文字母、數字與連字號，最長 63 個字）');
@@ -2991,6 +2997,7 @@ export function iosSession(getDev, getState, who = null) {
   const viaBgp = (tok) => { const x = run(SUB.bgp, tok, []); return x.hit ? x.r : err(`% Invalid command（${tok.filter((w) => w !== 'neighbor').slice(-3).join(' ')}）`); };
   const SUB = {
     ...NXQ.sub,
+    ...NXE.sub,
     if: IF,
     vlan: [
       ['name <...>', ([name]) => {
@@ -5171,7 +5178,7 @@ export function runningConfig(state, dev) {
     for (const k of keys.slice().sort((a, b) => a.id - b.id)) o.push(` key ${k.id}`, ...(k.str ? [`  key-string ${k.str}`] : []));
     o.push('!');
   }
-  if (isNexus(dev)) o.push(...nxqLines(dev)); // NX-OS 的三種 QoS 政策與 system qos
+  if (isNexus(dev)) o.push(...nxeLines(dev), ...nxqLines(dev)); // NX-OS：ECMP 的雜湊與 DLB、三種 QoS 政策與 system qos
   // QoS：class-map 與 policy-map
   for (const [name, m] of Object.entries(dev.classMaps || {})) {
     o.push(`class-map match-${m.any ? 'any' : 'all'} ${name}`);

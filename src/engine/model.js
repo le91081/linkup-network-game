@@ -241,6 +241,10 @@ export const CATALOG = {
     kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 9332C',
     tagline: 'Spine / 核心交換器 · 32×100G QSFP28', ports: [...seq(32, (i) => qsfp('Eth1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
   },
+  n9364: {
+    kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 9364C-GX',
+    tagline: 'AI 後端的 Leaf / Spine · 64×100G QSFP28 · 支援動態負載平衡 (DLB)', ports: [...seq(64, (i) => qsfp('Eth1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
+  },
   c9800: {
     kind: 'wlc', shape: 'switch-r', vendor: 'Cisco', title: 'Cisco Catalyst 9800-L',
     tagline: '無線控制器 (WLC) · 4×10G 上行', ports: seq(4, (i) => rj('Te0/1/' + i), 0),

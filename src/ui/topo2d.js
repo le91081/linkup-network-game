@@ -151,6 +151,7 @@ export function renderTopo(app, svg, rect) {
   };
   const parts = [];
   const placed = []; // 已經放好的埠名標籤（避免疊在一起）
+  const heats = []; // 流量熱圖的標籤：等線和埠名都畫完再放，才知道哪裡有空位
   const vlans = app.t2vlan === false ? new Map() : vlanMap(st);
   // 線路（「看不到接線」的關卡不畫）
   // 同一對設備之間有好幾條線（EtherChannel、一個 VLAN 一條線）：往兩旁錯開，不要疊成一條
@@ -179,7 +180,7 @@ export function renderTopo(app, svg, rect) {
       // 流量熱圖：線的顏色與粗細照使用率，中間標出目前的流量
       const L = cableLoad(st, c), col = heatColor(L.pct);
       parts.push(`<line class="t2-link heat" style="stroke:${col};stroke-width:${2.5 + (L.pct / 100) * 5}" x1="${e.pa.x}" y1="${e.pa.y}" x2="${e.pb.x}" y2="${e.pb.y}"><title>${esc(`${tip}\n目前 ${fmtMbps(L.mbps)}（${Math.round(L.pct)}%，${L.speed >= 1000 ? L.speed / 1000 + ' Gbps' : L.speed + ' Mbps'} 線路）`)}</title></line>`);
-      if (L.mbps >= 0.5) parts.push(`<text class="t2-heat" x="${(e.pa.x + e.pb.x) / 2}" y="${(e.pa.y + e.pb.y) / 2 - 6}" fill="${col}">${esc(`${fmtMbps(L.mbps)} · ${Math.round(L.pct)}%`)}</text>`);
+      if (L.mbps >= 0.5) heats.push({ pa: e.pa, dx: e.dx, dy: e.dy, col, full: `${fmtMbps(L.mbps)} · ${Math.round(L.pct)}%`, pct: `${Math.round(L.pct)}%` });
     } else parts.push(`<line class="${cls}"${vc && !hot.has(c.id) && !flood ? ` style="stroke:${vc.color}"` : ''} x1="${e.pa.x}" y1="${e.pa.y}" x2="${e.pb.x}" y2="${e.pb.y}"><title>${esc(tip + (vc ? `\nVLAN ${acc}${vc.name ? '（' + vc.name + '）' : ''}` : trunk ? '\nTrunk：同時載好幾個 VLAN' : ''))}</title></line>`);
     // 兩端的埠名
     for (const [end, t, dev] of [[c.a, e.ta, A], [c.b, e.tb, B]]) {
@@ -200,6 +201,24 @@ export function renderTopo(app, svg, rect) {
       placed.push({ x, y, w });
       const pv = portVlan(dev, end.port), pcol = typeof pv === 'number' && vlans.get(pv);
       parts.push(`<g class="t2-port ${cs}${pv === 'trunk' ? ' trunk' : ''}${pcol ? ' vl' : ''}"${pcol ? ` style="--vc:${pcol.color}"` : ''}><rect x="${x - w / 2}" y="${y - 8}" width="${w}" height="16" rx="5"/><text x="${x}" y="${y + 3.6}">${esc(tag)}</text></g>`);
+    }
+  }
+  // 流量熱圖的數字：線少的時候標「流量 · 使用率」；線很多（例如 Leaf 與 Spine 之間的全網狀）只標使用率，流量看滑鼠停在線上的說明。
+  // 從線的中間開始找不會和別的標籤疊在一起的位置
+  {
+    const dense = heats.length > 10, boxes = placed.map((q) => ({ x: q.x, y: q.y, w: q.w, h: 16 }));
+    for (const L of heats) {
+      const text = dense ? L.pct : L.full, w = tw(text, 11, 6.4) + 6;
+      let at = null;
+      for (const t of [0.5, 0.4, 0.6, 0.32, 0.68, 0.25, 0.75, 0.18, 0.82]) {
+        const x = L.pa.x + L.dx * t, y = L.pa.y + L.dy * t - 6;
+        if (!at) at = { x, y };
+        if (!boxes.some((q) => Math.abs(q.x - x) < (q.w + w) / 2 + 1 && Math.abs(q.y - (y - 4)) < (q.h + 12) / 2)) { at = { x, y }; break; }
+      }
+      // 並排的幾條線（同一對設備之間）數字一樣：標一次就好
+      if (boxes.some((q) => q.text === text && Math.abs(q.x - at.x) < w + 14 && Math.abs(q.y - (at.y - 4)) < 14)) continue;
+      boxes.push({ x: at.x, y: at.y - 4, w, h: 12, text });
+      parts.push(`<text class="t2-heat" x="${at.x}" y="${at.y}" fill="${L.col}">${esc(text)}</text>`);
     }
   }
   // 無線：基地台到用戶端的虛線

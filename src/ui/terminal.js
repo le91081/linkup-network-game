@@ -18,7 +18,7 @@ import { transact6, dhcp6Trace, duidOf, iaidOf } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
-import { RDMA_CMDS, RDMA_HELP, isEcnSysfs, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
+import { RDMA_CMDS, RDMA_HELP, envCmd, isEcnSysfs, isEnvLine, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
 import { rdmaNics } from '../engine/roce.js';
 import { dockerDeliver } from '../engine/docker.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
@@ -304,6 +304,8 @@ export function buildTerminal(ctx, body) {
     else if (c === 'uname') print(args.some((a) => /^-\w*a/.test(a)) ? `Linux ${HOST} 6.8.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC x86_64 x86_64 x86_64 GNU/Linux` : 'Linux');
     // RDMA 網路卡的工具（GPU 伺服器）：mlnx_qos、cma_roce_tos、rdma、ib_write_bw、ECN 的 sysfs
     else if (RDMA_CMDS.has(c) || isEcnSysfs(line)) rdmaCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(false));
+    // 訓練工作的環境變數（NCCL_IB_QPS_PER_CONNECTION）：export、unset、env、printenv、echo $NCCL_…
+    else if (isEnvLine(dev, c, line)) envCmd(app, dev, c, args, line, print, () => ctx.commit(false));
     else if (c === 'ethtool') ethtool(args);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
     else if (c === 'dhclient') dhclient(args, sudo, line);
@@ -646,7 +648,10 @@ export function buildTerminal(ctx, body) {
       for (const i of dev.ifaces) if (i.rt && i.rt.ip != null && i.rt.gw != null) print(`default via ${fmtIp(i.rt.gw)} dev ${i.id} proto ${i.mode === 'dhcp' ? 'dhcp' : 'static'}`, 'pre');
       for (const i of dev.ifaces) if (i.rt && i.rt.ip != null) print(`${fmtIp((i.rt.ip & (i.rt.bits ? 0xffffffff << (32 - i.rt.bits) : 0)) >>> 0)}/${i.rt.bits} dev ${i.id} proto kernel scope link src ${fmtIp(i.rt.ip)}`, 'pre');
       if (dev.docker) print(`172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1${ctrs.length ? '' : ' linkdown'}`, 'pre');
-      if (!dev.ifaces.some((i) => i.rt && i.rt.ip != null && i.rt.gw != null)) print('  ↳ 沒有 default 那一行：這台沒有預設閘道，只到得了同一個網段', 'hint');
+      // 靜態路由（ip route add … via … dev …）：例如多張網路卡的伺服器，後端的網段各走各的網路卡
+      const statics = ((dev.rt || {}).routes || []).filter((r) => r.type === 'S' && r.bits > 0 && !r.bad && r.iface && r.via != null);
+      for (const r of statics) print(`${fmtIp(r.net)}/${r.bits} via ${fmtIp(r.via)} dev ${r.iface.id}`, 'pre');
+      if (!dev.ifaces.some((i) => i.rt && i.rt.ip != null && i.rt.gw != null)) print(statics.length ? '  ↳ 沒有 default 那一行：這台沒有預設閘道，只到得了直連的網段與上面列出的靜態路由' : '  ↳ 沒有 default 那一行：這台沒有預設閘道，只到得了同一個網段', 'hint');
       return;
     }
     if (is('neighbour') || is('neighbor')) {

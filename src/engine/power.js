@@ -12,15 +12,15 @@
 
 /** 有兩個電源槽的型號與 PSU 的料號 */
 export const PSU_MODEL = {
-  c9300: 'PWR-C1-715WAC', n93180: 'NXA-PAC-650W-PE', n9332: 'NXA-PAC-1100W-PE', c9800: 'C9800-AC-750W',
+  c9300: 'PWR-C1-715WAC', n93180: 'NXA-PAC-650W-PE', n9332: 'NXA-PAC-1100W-PE', n9364: 'NXA-PAC-2KW-PE', c9800: 'C9800-AC-750W',
   fg100f: 'SP-FG100F-PS', rack1u: 'PSU 800W', esxi: 'PSU 800W',
 };
-export const PSU_WATTS = { c9300: 715, n93180: 650, n9332: 1100, c9800: 750, fg100f: 150, rack1u: 800, esxi: 800 };
+export const PSU_WATTS = { c9300: 715, n93180: 650, n9332: 1100, n9364: 2000, c9800: 750, fg100f: 150, rack1u: 800, esxi: 800 };
 export const hasPsuSlots = (d) => !!PSU_MODEL[d.model];
 export const newPsu = () => [{ on: true, feed: 'A' }, { on: false, feed: '' }];
 export const FEEDS = ['A', 'B'];
 /** 平常的耗電（瓦）：一台設備實際用的電，遠低於電源供應器的額定 */
-export const DRAW = { c9300: 150, n93180: 220, n9332: 320, c9800: 120, fg100f: 60, rack1u: 300, esxi: 380 };
+export const DRAW = { c9300: 150, n93180: 220, n9332: 320, n9364: 810, c9800: 120, fg100f: 60, rack1u: 300, esxi: 380 };
 const ups = (state, feed) => Object.values(state.devices).find((d) => d.ups && d.ups.feed === feed && !(state.down || {})[d.id]);
 /** UPS 的電池能量 (Wh)：型號的內建電池，加上外接的電池組 */
 export const upsWh = (spec, u) => spec.wh * (1 + (+u.ext || 0));

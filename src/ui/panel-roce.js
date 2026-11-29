@@ -6,7 +6,7 @@ import { h } from './dom.js';
 import { inp, sel, seg, toggle, field, note, cardHead, badge, grid2, isNum } from './form.js';
 import { isNexus } from '../engine/mtu.js';
 import { nxqSimple, nxqSetSimple } from '../engine/nxqos.js';
-import { ROCE_DEFAULT, hostRoce, hostPrio, pfcOper, nxClassify, nxNoDrop, rdmaNics, mlxName, roceCounters } from '../engine/roce.js';
+import { ROCE_DEFAULT, hostRoce, hostPrio, ncclQps, pfcOper, nxClassify, nxNoDrop, rdmaNics, mlxName, roceCounters } from '../engine/roce.js';
 import { peerOf } from '../engine/model.js';
 import { showPolicySystem, showNxPolicy, showNxClassMap } from './cli-roce.js';
 
@@ -72,9 +72,24 @@ export function nxLosslessCard(ctx) {
 }
 
 /** GPU 伺服器：每一張 RDMA 網路卡的 QoS（放在「網路設定」那張網路卡的卡片裡） */
+/** GPU 伺服器：訓練工作（NCCL）每條連線開幾個 QP。放在第一張 RDMA 網路卡的上面 */
+function ncclField(ctx) {
+  const { dev, state } = ctx;
+  const n = ncclQps(dev), run = (state.rt || {}).roce;
+  const sent = ((run && run.flows) || []).filter((f) => f.ok && f.from === dev.id);
+  return h('div', { class: 'roce-nic', 'data-nccl': '1' },
+    h('div', { class: 'line' }, h('b', { text: '訓練工作（NCCL）' }), sent.length ? badge('on', `${sent.length} 條連線 · ${sent.reduce((a, f) => a + f.qps.length, 0)} 個 QP`) : null),
+    grid2(field('每條連線的 QP 數', sel(ctx, () => String(n), (v) => { if (+v === 1) delete dev.nccl; else dev.nccl = { ...(dev.nccl || {}), qps: +v }; }, [1, 2, 4, 8, 16].map((k) => [String(k), k === 1 ? '1（預設）' : String(k)]), { rerender: true }),
+      'NCCL_IB_QPS_PER_CONNECTION：每個 QP 的 UDP 來源埠不一樣，交換器的 ECMP 才有東西可以分')));
+}
 export function hostRoceField(ctx, i) {
   const { dev, state } = ctx;
   if (!rdmaNics(dev).includes(i)) return null;
+  if (rdmaNics(dev)[0] === i && (state.rdma || []).some((f) => f.from === dev.id)) return h('div', {}, ncclField(ctx), hostRoceFieldOne(ctx, i));
+  return hostRoceFieldOne(ctx, i);
+}
+function hostRoceFieldOne(ctx, i) {
+  const { dev, state } = ctx;
   const r = hostRoce(dev, i.id), prio = hostPrio(r);
   const set = (patch) => { i.roce = { ...ROCE_DEFAULT, ...(i.roce || {}), ...patch }; };
   const c = roceCounters(state, dev.id, i.bind.port || i.id);

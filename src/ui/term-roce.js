@@ -3,7 +3,7 @@
 // 設定存在每一張網路卡的 iface.roce（格式見 engine/roce.js）
 import { parseIp, fmtIp } from '../engine/ip.js';
 import { transact } from '../engine/sim.js';
-import { ROCE_DEFAULT, hostRoce, hostPrio, rdmaNics, mlxName, nicCounters, roceRun, roceCounters } from '../engine/roce.js';
+import { NCCL_QPS_MAX, ROCE_DEFAULT, hostRoce, hostPrio, ncclQps, rdmaNics, mlxName, nicCounters, roceRun, roceCounters } from '../engine/roce.js';
 
 export const RDMA_CMDS = new Set(['ibdev2netdev', 'rdma', 'mlnx_qos', 'cma_roce_tos', 'ib_write_bw', 'ib_send_bw', 'ibv_devinfo', 'show_gids']);
 /** 這一行是不是在讀寫 ECN 的 sysfs（cat …/ecn/… 或 echo 1 | sudo tee …/ecn/…） */
@@ -13,8 +13,47 @@ export const RDMA_HELP = [
   '  mlnx_qos -i rdma1       這張網路卡的 trust（pcp / dscp）與 PFC；sudo mlnx_qos -i rdma1 --trust dscp --pfc 0,0,0,1,0,0,0,0',
   '  cma_roce_tos -d mlx5_0  RoCE 封包的 ToS（DSCP 26 + ECT 是 106）；sudo cma_roce_tos -d mlx5_0 -t 106',
   '  rdma statistic show     RoCE 的計數器：CNP、out_of_sequence（掉封包之後的重傳）',
+  '  rdma res show qp        訓練工作開的 Queue Pair 與它們的 UDP 來源埠；export NCCL_IB_QPS_PER_CONNECTION=4 改一條連線開幾個',
   '  ib_write_bw -d mlx5_0 <IP> --report_gbits   量 RDMA 的傳輸速率（和正在跑的訓練流量一起搶）',
 ];
+/** NCCL 的環境變數：每條連線開幾個 QP */
+export const NCCL_VAR = 'NCCL_IB_QPS_PER_CONNECTION';
+/** 這一行是不是在讀寫環境變數（export / unset / env / printenv / echo $NCCL_…）：只有有 RDMA 網路卡的主機才處理 */
+export const isEnvLine = (dev, c, line) => rdmaNics(dev).length > 0 && (/^(export|unset|env|printenv)$/.test(c) || (c === 'echo' && /\$\{?NCCL_/.test(line)));
+
+/** export NCCL_IB_QPS_PER_CONNECTION=4、unset、env、printenv、echo $NCCL_IB_QPS_PER_CONNECTION */
+export function envCmd(app, dev, c, args, line, print, commit) {
+  const cur = dev.nccl && dev.nccl.qps ? String(dev.nccl.qps) : null;
+  const host = dev.host || dev.id;
+  const base = [['SHELL', '/bin/bash'], ['USER', 'user'], ['HOME', '/home/user'], ['HOSTNAME', host], ['LANG', 'C.UTF-8'], ['PATH', '/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'], ['CUDA_HOME', '/usr/local/cuda']];
+  const all = cur ? [...base, [NCCL_VAR, cur]] : base;
+  if (c === 'env' || (c === 'printenv' && !args.length)) { for (const [k, v] of all) print(`${k}=${v}`, 'pre'); return true; }
+  if (c === 'printenv') { const hit = all.find(([k]) => k === args[0]); if (hit) print(hit[1], 'pre'); return true; }
+  if (c === 'echo') {
+    const m = line.match(/\$\{?(NCCL_\w+)\}?/);
+    print(m && m[1] === NCCL_VAR && cur ? cur : '', 'pre');
+    if (!cur) print(`  ↳ 沒有設定：NCCL 的預設是每條連線 1 個 QP。export ${NCCL_VAR}=4 可以改`, 'hint');
+    return true;
+  }
+  if (c === 'unset') {
+    if (args[0] === NCCL_VAR && dev.nccl) { delete dev.nccl; commit(); print(`  ↳ 回到 NCCL 的預設：每條連線 1 個 QP`, 'hint'); }
+    return true;
+  }
+  // export
+  const m = args.join(' ').match(/^(\w+)=["']?([^"']*)["']?$/);
+  if (!args.length) { for (const [k, v] of all) print(`declare -x ${k}="${v}"`, 'pre'); return true; }
+  if (!m) { print(`-bash: export: \`${args.join(' ')}': not a valid identifier`, 'bad'); return true; }
+  if (m[1] !== NCCL_VAR) { print(`  ↳ 這個模擬只認得 ${NCCL_VAR}（訓練工作每條連線開幾個 QP）；其他的環境變數設了也沒有作用`, 'hint'); return true; }
+  if (!/^\d+$/.test(m[2]) || +m[2] < 1) { print(`  ↳ ${NCCL_VAR} 要是 1 以上的整數（NCCL 的上限是 128）`, 'hint'); return true; }
+  const n = Math.min(NCCL_QPS_MAX, +m[2]);
+  dev.nccl = { ...(dev.nccl || {}), qps: n };
+  if (n === 1) delete dev.nccl;
+  commit();
+  if (+m[2] > NCCL_QPS_MAX) print(`  ↳ NCCL 本身最多 128 個，這個模擬算到 ${NCCL_QPS_MAX} 個：當成 ${NCCL_QPS_MAX}`, 'hint');
+  print(`  ↳ 訓練工作重新啟動：從這台送出去的每條連線開 ${n} 個 QP。每個 QP 的 UDP 來源埠不一樣（rdma res show qp 看得到），交換器的 ECMP 才有東西可以分 —— 前提是它的雜湊有把第四層的埠算進去`, 'hint');
+  return true;
+}
+
 const nicOf = (dev, name) => rdmaNics(dev).find((i) => i.id === name) || null;
 const byMlx = (dev, name) => rdmaNics(dev).find((i) => mlxName(dev, i.id) === name) || null;
 const set = (i, patch) => { i.roce = { ...ROCE_DEFAULT, ...(i.roce || {}), ...patch }; };
@@ -73,6 +112,30 @@ export function rdmaCmd(app, dev, c, args, sudo, line, print, commit) {
       const any = nics.map((i) => nicCounters(st, dev.id, i.id));
       if (any.some((x) => x.oos || x.seqErr)) print('  ↳ out_of_sequence（收端）/ packet_seq_err（送端收到 NAK）：路上掉了封包，RDMA 從掉的那一個開始整段重傳 (go-back-N)。無損的網路這兩個數字不該增加', 'hint');
       if (any.some((x) => x.cnpSent || x.cnpHandled)) print('  ↳ np_ecn_marked_roce_packets / np_cnp_sent：收到被交換器標記 ECN 的封包、回了 CNP；rp_cnp_handled：送端收到 CNP、自己降速 (DCQCN)。有在增加表示 ECN 有在運作', 'hint');
+      return true;
+    }
+    if (sub === 'res' || sub === 'resource') {
+      // rdma res [show qp]：正在跑的訓練工作在這台開的 QP（送出去的與收進來的）
+      const run = (st.rt || {}).roce, what = (args.slice(1).find((a) => a !== 'show') || '').toLowerCase();
+      const mine = [];
+      for (const f of (run && run.flows) || []) {
+        if (!f.ok) continue;
+        for (const q of f.qps || []) {
+          if (f.from === dev.id) mine.push({ i: nicOf(dev, f.nic), l: q.lqpn, r: q.rqpn, q, f, tx: true });
+          if (f.to === dev.id) mine.push({ i: nicOf(dev, f.toNicPort || f.toNic), l: q.rqpn, r: q.lqpn, q, f, tx: false });
+        }
+      }
+      if (what !== 'qp') {
+        nics.forEach((i, k) => { const n = mine.filter((x) => x.i === i).length; print(`${k}: ${mlxName(dev, i.id)}: pd ${n ? 4 : 3} cq ${n ? n + 5 : 5} qp ${n} cm_id 0 mr ${n * 2} ctx ${n ? 1 : 0} srq 2`, 'pre'); });
+        print('  ↳ qp 是這張網路卡上開著的 Queue Pair 數量。rdma res show qp 列出每一個', 'hint');
+        return true;
+      }
+      const psn = (n) => (n * 2654435761) % 0xffffff;
+      for (const x of mine) if (x.i) print(`link ${mlxName(dev, x.i.id)}/1 lqpn ${x.l} rqpn ${x.r} type RC state RTS rq-psn ${psn(x.r)} sq-psn ${psn(x.l)} path-mig-state MIGRATED pdn 12 pid 4177 comm python3`, 'pre');
+      const sent = (run && run.flows || []).filter((f) => f.ok && f.from === dev.id);
+      for (const f of sent) print(`  ↳ ${f.nic} → ${(st.devices[f.to] || {}).name || f.to}（${fmtIp(f.dst)}）：${f.qps.length} 個 QP，UDP 來源埠 ${f.qps.map((q) => q.sport).join('、')}，目的埠 4791`, 'hint');
+      if (sent.length) print(`  ↳ RoCEv2 的 UDP 來源埠是核心照兩端的 QP 編號（lqpn、rqpn）算出來的：同一個 QP 的封包都一樣，不同的 QP 不一樣。它是給交換器做 ECMP 用的「熵」。一條連線開幾個 QP 看 ${NCCL_VAR}（現在是 ${ncclQps(dev)}）；Nexus 上 show routing hash <來源位址> <目的位址> <來源埠> 4791 可以看某一個 QP 會被分到哪一條上行`, 'hint');
+      else if (!mine.length) print('  ↳ 現在沒有訓練工作在用這台的 RDMA 網路卡', 'hint');
       return true;
     }
     print('Usage: rdma [ OPTIONS ] OBJECT { COMMAND | help }', 'pre'); print('where  OBJECT := { dev | link | resource | system | statistic | help }', 'pre');

@@ -16,6 +16,7 @@ import { transact } from './transact.js';
 import { greLines, greReach, greRecursion, isTun, nhrpRoutes, tunIfaces } from './gre.js';
 import { prepTunnels } from './tunnels.js';
 import { sdwanOn, sdwanRoutes } from '../sdwan.js';
+import { ecmpHash } from '../ecmp.js';
 
 // ───────────────────────── 位址取得 / 路由表 ─────────────────────────
 
@@ -393,11 +394,13 @@ function buildRoutes(state, d) {
 }
 
 /**
- * 最長相符，再比管理距離、metric。好幾條一樣好的路（等價多路徑）：依來源與目的位址雜湊挑一條，
- * 同一對位址永遠走同一條（CEF 的 per-destination load sharing），不同的主機會分散到不同的路。
+ * 最長相符，再比管理距離、metric。好幾條一樣好的路（等價多路徑）：照雜湊挑一條，同一條流永遠走同一條。
+ * IOS 只看來源與目的位址（CEF 的 per-destination load sharing），每一台算出來的都一樣；
+ * Nexus 照 ip load-sharing 的設定（預設連第四層的埠一起算），每一台的種子不一樣（engine/ecmp.js）。
+ * pkt：要轉送的封包（拿它的埠來雜湊）。pkt.ecmp.choose(d, ties, pick) 可以改掉雜湊挑的那一條（動態負載平衡用）。
  * 最符合的是指向 Null0 的丟棄路由：預設當成沒有路（回傳 null）；null0 = true 才回傳那一筆（轉送時用來說明原因）
  */
-export function lookupRoute(d, ip, src, vrf = '', null0 = false) {
+export function lookupRoute(d, ip, src, vrf = '', null0 = false, pkt = null) {
   let best = null;
   const ties = [];
   for (const r of d.rt.routes) {
@@ -407,12 +410,23 @@ export function lookupRoute(d, ip, src, vrf = '', null0 = false) {
   }
   if (best && best.null0) return null0 ? best : null;
   if (ties.length > 1 && src != null) {
-    const h = hash(fmtIp(src) + '>' + fmtIp(ip));
+    const h = ecmpHash(d, src, ip, pkt);
+    let pick = ties[h % ties.length];
     // 不等價負載分擔（EIGRP variance）：照 traffic share count 的比例分配
-    if (ties.some((r) => r.share > 1)) { let n = h % ties.reduce((a, r) => a + (r.share || 1), 0); for (const r of ties) { n -= r.share || 1; if (n < 0) return r; } }
-    return ties[h % ties.length];
+    if (ties.some((r) => r.share > 1)) { let n = h % ties.reduce((a, r) => a + (r.share || 1), 0); for (const r of ties) { n -= r.share || 1; if (n < 0) { pick = r; break; } } }
+    const choose = pkt && pkt.ecmp && pkt.ecmp.choose;
+    return (choose && choose(d, ties, pick, src, ip)) || pick;
   }
   return best;
+}
+/**
+ * 綁定出口的網路卡（RDMA 的裝置綁在某一張網路卡上、ping -I）：只看從那張網路卡出去的路由。
+ * 一台主機有好幾張網路卡都到得了同一個目的地時，從哪一張的位址送出去，就從哪一張出去
+ */
+export function lookupRouteOn(d, ip, ifId, vrf = '') {
+  const all = d.rt.routes;
+  d.rt.routes = all.filter((r) => r.iface && r.iface.id === ifId);
+  try { return lookupRoute(d, ip, undefined, vrf, true); } finally { d.rt.routes = all; }
 }
 /** 某個目的地所有等價的路（給 show ip route 與 traceroute 用） */
 export function routesTo(d, ip, vrf = '') {

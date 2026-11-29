@@ -48,7 +48,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 16. 工程品質 | 8 | 1 | 0 | 0 |
 | **合計** | **212** | **1** | **0** | **5** |
 
-另外：關卡 194 關（第 17 節）、證照條目涵蓋情形（第 18 節）、建議的實作順序（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
+另外：關卡 195 關（第 17 節）、證照條目涵蓋情形（第 18 節）、建議的實作順序（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；第 15 節的手機與平板、多語系、無障礙、主題從規劃中移除，不做。
 
@@ -297,7 +297,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 | 功能 | 狀態 | 說明 |
 | --- | --- | --- |
-| 關卡 | ✅ | 22 章 194 關（清單見第 17 節） |
+| 關卡 | ✅ | 22 章 195 關（清單見第 17 節） |
 | 任務目標 | ✅ | ping、TCP、UDP、DHCP、設定檢查、故障演練、IPv6 ping、傳輸速率、遠端登入（SSH / Telnet 帳號密碼）、IP 電話註冊、通話品質 (MOS)、HTTPS（連得上之後還要通過憑證驗證）、路徑（一定要經過 / 不能經過某台設備）；TCP 的目標交握完還會送一個裝滿的資料區段（設了 DF），MTU 的問題才看得出來 |
 | 觀察題 | ✅ | 任務目標的一種（`type: 'ask'`，engine/ask.js）：玩家觀察之後作答，不是把網路弄通。單選、複選、填空（MAC、IP、埠名、數字，比對前先正規化）；正確答案由關卡給的函式從目前的網路算出來（換了接線、VLAN，答案跟著變）；每個錯的選項有自己的說明，填空題可以針對常見的錯誤答案給回饋；答案存在 `state.answers`（存檔、復原、參考解法都看得到）。作答馬上判定，不影響其他目標的結果 → 第 18 章 |
 | 提示與星等 | ✅ | 每關 3 個提示，看一個少一顆星 |
@@ -360,7 +360,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 ## 17. 關卡規劃
 
-### 現有的 194 關
+### 現有的 195 關
 
 | 章 | 關卡 |
 | --- | --- |
@@ -385,7 +385,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 19 進階實作 | 多一台路由器，要多打五條 neighbor（iBGP route reflector）、備援線路比主線還忙（BGP 的 local-preference / MED / community）、一台更新伺服器，兩家客戶都要用（L3VPN extranet）、兩台核心各做各的（STP / HSRP / EtherChannel 對齊）、兩條專線，只有慢的那條在跑（EIGRP 彙總、variance、種子 metric）、兩個路由協定、兩個交界（雙向重分配的迴圈、管理距離、路由標籤）、鏡像埠上，要看的封包一個都沒有（SPAN / RSPAN）、核心一被掃，SSH 就進不去（CoPP）、4G 備援照流量計費，平常要關著（EEM） |
 | 20 專家情境 | 接手的第一天：六張工單（企業骨幹：OSPF 多區域、預設路由主備、NAT、DMVPN + IPsec、ACL）、業者的夜班：骨幹上的四張工單（LDP、VPNv4 route reflector、PE-CE 靜態路由、route-target） |
 | 21 大型資料中心 | 只用到一台 Spine（eBGP underlay、maximum-paths、Leaf 的 AS 重複） |
-| 22 AI 資料中心 | Rail 接錯了（GPU 叢集的後端網路、LLDP 對線、Jumbo Frame）、一台 GPU 伺服器，四張網路（前端 / 後端 / 儲存 / BMC、只有前端設閘道）、訓練一跑就掉速（無損乙太網路：分類、no-drop、PFC、ECN、PFC watchdog） |
+| 22 AI 資料中心 | Rail 接錯了（GPU 叢集的後端網路、LLDP 對線、Jumbo Frame）、一台 GPU 伺服器，四張網路（前端 / 後端 / 儲存 / BMC、只有前端設閘道）、訓練一跑就掉速（無損乙太網路：分類、no-drop、PFC、ECN、PFC watchdog）、八條大象流，擠在兩條線上（ECMP 照流分不照量分、雜湊要算進埠、每條連線多開幾個 QP、DLB） |
 
 ### 規劃中的關卡
 
@@ -456,6 +456,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | 26（已完成） | 進階內容：第 19 章進階實作（6 關）與第 20 章專家情境（2 關，多張工單）；知識庫 141 → 154 則，66 則加上「深入了解」與小節目錄；證照地圖加上 CCNP ENCOR / ENARSI 與 CCIE EI。引擎補上：Null0 丟棄路由（靜態、EIGRP 彙總、OSPF area range）、EIGRP 的 traffic share 與依比例分流、路由標籤與 redistribute … route-map、distance（OSPF / EIGRP）、OSPF 的 distribute-list … in、default-information originate 的 always / metric / metric-type、VPNv4 的 route reflector、同一台 PE 上 VRF 之間的 RT 匯入、track 可以追蹤交換器的埠；主機的終端機全部改成 Linux（iproute2、dig、ss…） | 想練 CCNP / CCIE 等級的題目；知識庫原本每則只有簡短說明 |
 | 27（已完成） | 第 19 章補上 SPAN / RSPAN、CoPP、EEM 三關與引擎；第 21 章大型資料中心、第 22 章 AI 資料中心各一關（設計與後續的關卡見第 20 節）；知識庫新增「資料中心與 AI 網路」十六篇（154 → 170 則）。引擎補上：RSPAN、control-plane 的限速與 CPU 模型、EEM applet、BGP 多路徑、L3 交換器與 Nexus 的 BGP（NX-OS 的巢狀語法）、GPU 伺服器（多張後端網路卡、送 LLDP） | 想練大型機房與 GPU 叢集；CCNP / CCIE 還缺的三個條目 |
 | 28（已完成） | 第 22 章補上兩關：22-2 一台 GPU 伺服器，四張網路；22-3 訓練一跑就掉速。引擎補上無損乙太網路（engine/roce.js：訓練流量的 max-min 分配、分類 → no-drop → PFC → ECN 的逐跳檢查、PFC 連帶暫停、PFC storm 與 watchdog、依時間累加的計數器）、NX-OS 的三種 QoS 政策與 system qos（engine/nxqos.js，CLI 與圖形介面同一份設定）、伺服器的 RDMA 網路卡與工具（mlnx_qos、cma_roce_tos、rdma、ib_write_bw）、`rdma` 任務目標（含 PFC storm 的故障演練）；GPU 伺服器多了兩個儲存的埠；NX-OS 的 `interface ethernet 1/1-3` 與 `spanning-tree port type edge` | 第 20 節實作順序的第 3、4 步 |
+| 29（已完成） | 第 22 章補上 22-4 八條大象流，擠在兩條線上。引擎：ECMP 的雜湊改成 Nexus 每台各算各的、連第四層的埠一起算（engine/ecmp.js，`ip load-sharing`、`show ip load-sharing`、`show routing hash`）；RoCE 的每個 QP 各有 UDP 來源埠、各自雜湊（`NCCL_IB_QPS_PER_CONNECTION`、`rdma res show qp`）；動態負載平衡（`hardware profile dlb`，新機型 Nexus 9364C-GX，要重新開機才生效）；訓練流量算進流量熱圖與介面計數器，熱圖的數字自動錯開；多張網路卡的主機綁定出口、`ip route` 列出靜態路由 | 補強資料中心與 AI 網路的負載分擔 |
 | 暫停 | 遊戲系統（第 14 節）：成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 | 剩下 | VXLAN / EVPN 的實作關卡（要先有 VTEP 的封裝）、流量型的 DoS 與 SYN cookie、Wi-Fi 的空中時間與最低資料速率（同頻干擾與頻道寬度已經在 5-4）；CCNA v2.0（預計 2027 年 2 月）上路後重新檢查第 18 節的對照表 | 需要引擎先有對應的功能，或等外部的改版 |
 
@@ -489,7 +490,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | 22-1 Rail 接錯了 | 每台節點四張 GPU，後端的埠應該各接一台 Leaf（一條 rail 一台）。有一台節點的兩條線插反了：燈都亮，但那兩張 GPU 碰不到其他節點；另外有一個埠沒有開 Jumbo Frame | 後端網路為什麼獨立、rail 的接法為什麼讓同編號的 GPU 一跳就到、用 LLDP 逐埠對線、MTU 要整條路一致 | GPU 伺服器的型號（四個後端埠、送 LLDP）、Nexus 每個介面的 MTU（已有） | ✅ |
 | 22-2 一台 GPU 伺服器，四張網路 | 新的 GPU 節點上架。它有前端、後端（每張 GPU 一張網路卡）、儲存、BMC 四種網路卡，接錯一條訓練就起不來 | 前端 / 後端 / 儲存 / 帶外管理各自的用途與設計目標；用 LLDP 對線；後端為什麼要獨立一張網路 | GPU 伺服器的型號（多張網路卡）、觀察題（已有） | ✅ |
 | 22-3 訓練一跑就掉速 | RoCEv2 的訓練流量時快時慢。交換器的計數器顯示有封包被丟掉，RDMA 一掉封包就整段重傳 | 無損乙太網路：PFC 只開在 RDMA 的那個優先權、ECN 的門檻（先標記、再暫停）、DSCP 要一路信任到底、兩端的設定要一致；PFC storm 與 watchdog | PFC、ECN 標記、無損佇列的逐跳檢查（roce.js）、rdma 目標 | ✅ |
-| 22-4 八條大象流，擠在兩條線上 | 四條上行，但訓練的流量只走其中兩條：RoCE 的流量很少、很大，雜湊撞在一起 | ECMP 是照流分、不是照量分；大象流的熵太低；用 UDP 來源埠增加熵、動態負載平衡（flowlet）、封包層級的分散，或乾脆用 rail 避開 | ECMP 的雜湊納入第四層的埠、每條流的頻寬模型 | ⬜ |
+| 22-4 八條大象流，擠在兩條線上 | 三個機櫃、一櫃一台 Leaf（Nexus 9364C-GX）、四台 Spine，帳面上 1:1。GPU-1 的四張網路卡各送兩條連線（往 GPU-2、GPU-3），八條全部擠在 Leaf-1 的兩條上行，每條只有一半的速率。Leaf 的範本把負載分擔寫成 `address source-destination`（不看埠） | ECMP 是照流分、不是照量分；雜湊要有東西可以分（UDP 來源埠 = QP）而且要算進去；只改雜湊或只加 QP 都不夠；DLB 的 flowlet 與 per-packet；用 rail 避開。三題觀察題（幾條上行在用、第一個 QP 的來源埠、不看埠時 QP 怎麼走） | ECMP 的雜湊（engine/ecmp.js）、每個 QP 各自雜湊（roce.js）、DLB（要重新開機） | ✅ |
 | 22-5 400G 的線，三公尺就到頂 | 新的後端網路全部用 400G。有幾條線燈不亮，有幾條一直有 CRC 錯誤 | DAC / ACC / AEC / AOC 與光模組各自的距離與耗電、400G 拆成 4×100G、兩端的 FEC 要一致、MPO 的極性 | 400G 的埠與線材型號、FEC（optics.js、breakout.js 已有 100G 的部分） | ⬜ |
 | 22-6 一櫃四十千瓦 | GPU 機櫃一開機，A 路的斷路器就跳了；B 路單獨也撐不住 | 每櫃的耗電怎麼估、A / B 兩路各自要撐得住全部、PDU 與斷路器的額定值、為什麼到了這個密度要用水冷 | 每一路的容量上限（power.js 目前只算 UPS 的額定瓦數） | ⬜ |
 | 22-7 檢查點一寫，訓練就停住 | 每隔一小時寫一次 checkpoint，那幾分鐘 GPU 的使用率掉到零 | 儲存網路要獨立、MTU 要整條路一致（9000）、儲存的頻寬怎麼估 | 已有（MTU、speed 目標、QoS） | ⬜ |
@@ -526,7 +527,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | GPU 伺服器 | 新型號（四張 GPU 的機型）：2 個前端埠、4 個後端埠（每張 GPU 一個）、2 個儲存埠、BMC；每個埠各自的位址，伺服器會送 LLDP；後端與儲存的埠是 RDMA 的網路卡（mlx5_0 – mlx5_5）。八張 GPU 的機型還沒有 | ✅ |
 | 無損乙太網路 | NX-OS 的 type qos / network-qos / queuing 三種政策與 system qos、埠上的 `priority-flow-control mode on | off | auto`（auto 靠 DCBX）、PFC watchdog；伺服器網路卡的 trust、PFC、ToS、ECN；訓練流量照 max-min 分配，塞住的出口往回逐跳檢查分類、no-drop、PFC，再看 ECN：掉封包、只靠 PFC（連帶暫停）、只有 ECN、兩個都有四種結果；計數器隨時間累加（engine/roce.js、engine/nxqos.js）。沒有模擬緩衝區的大小與 PFC 死結 | ✅ |
 | 400G 的交換器與線材 | 新型號（32×400G）、DAC 的長度上限、FEC 的種類 | ⬜ |
-| ECMP 的雜湊 | 雜湊納入來源與目的埠；每條流佔多少頻寬、撞在一起時各分到多少 | ⬜ |
+| ECMP 的雜湊與 DLB | Nexus 照 `ip load-sharing address …` 指定的欄位與每台自己的 universal-id 算雜湊（預設連第四層的埠一起算；IOS 維持只看位址）；`show ip load-sharing`、`show routing hash`。RoCE 的每個 QP 有自己的 UDP 來源埠（照兩端的 QP 編號算，和 Linux 核心同一個算法），各自被雜湊；主機上 `NCCL_IB_QPS_PER_CONNECTION` 決定一條連線開幾個、`rdma res show qp` 看得到。`hardware profile dlb`（Nexus 9364C-GX，要重新開機）：flowlet 把流放到最不忙的出口，per-packet 平均分散但 RDMA 會亂序。訓練流量算進流量熱圖與介面的計數器。沒有模擬真正的雜湊演算法、flowlet 的時間、static-pinning（engine/ecmp.js、engine/nxecmp.js、engine/roce.js） | ✅ |
 | 每一路電的容量 | PDU / 斷路器的額定安培數，超過就跳電 | ⬜ |
 | VXLAN / EVPN | VTEP、VNI、第二層的虛擬鏈路、BGP 的 l2vpn evpn address-family | ⬜ |
 
@@ -536,6 +537,6 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 2. BGP 多路徑與 NX-OS 的 BGP 語法 → 21-1（已完成）。
 3. GPU 伺服器的型號 → 22-1、22-2（已完成）。
 4. 無損乙太網路 → 22-3（已完成）。
-5. ECMP 的雜湊與每條流的頻寬 → 22-4、21-2（下一步）。已經查過的：引擎現在的雜湊只看來源與目的位址（`lookupRoute`），每台設備算出來的都一樣；NX-OS 的寫法是 `ip load-sharing address { destination port destination | source-destination [ port source-destination ] }`，`show ip load-sharing` 列出 Universal-id（隨機種子）與 Load-share mode，`show routing hash <來源> <目的>` 看某一對位址會走哪一條。RoCE 的訓練流量（engine/roce.js 的 `state.rdma`）要改成帶 UDP 的來源埠一起雜湊；每個連線開幾個 QP（NCCL 的 `NCCL_IB_QPS_PER_CONNECTION`）決定熵有多少。還沒查證的：`show routing hash` 的完整輸出格式、Nexus 9000 動態負載平衡 (DLB / flowlet) 的設定指令 —— 查不到原廠文件就只放在知識庫與觀察題，不做成可以打的指令。21-2 的規模（48 台伺服器）畫不出來，要決定怎麼用少數幾台代表。
+5. ECMP 的雜湊與每條流的頻寬 → 22-4（已完成）、21-2。查證過的語法：NX-OS 10.5 的 Unicast Routing Configuration Guide —— `ip load-sharing address { destination port destination | source-destination [ port source-destination ] | source } [ universal-id ] [ rotate ] [ concatenation ]`、`show ip load-sharing`、`show routing hash <來源> <目的> [<來源埠> <目的埠>] [vrf]`（範例輸出只到 for route: 那一行，底下的路由是照 NX-OS 的 show ip route 格式補的）、`hardware profile dlb` 與底下的 `dlb-interface`、`mode flowlet | per-packet`、`flowlet-aging`、`dre-thresholds`、`mac-address`（CloudScale 的 9300-FX3 / GX / GX2 / H1 / H2R，要重新開機）。`show hardware profile dlb` 文件只說有哪四個欄位（Configured / Applied 的介面清單與模式），沒有範例輸出：畫面的排版是自己排的。
 6. 400G 與電力的容量 → 22-5、22-6。
 7. VXLAN / EVPN → 21-4、21-5、22-8（工程最大，放最後）。

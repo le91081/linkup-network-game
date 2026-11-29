@@ -17,7 +17,7 @@ import { answerMac, arpTtl, floodPorts, l2Explore, learnPath, learns, macAgeOf, 
 import { daiBlock } from './auth.js';
 import { findTunnel } from './tunnels.js';
 import { ldpId, mplsOn } from '../mplsvpn.js';
-import { lookupRoute } from './l3.js';
+import { lookupRoute, lookupRouteOn } from './l3.js';
 import { GRE_OVERHEAD, greRx, greTarget, isTun, nhrpRedirect, tunMode } from './gre.js';
 import { haLostNote } from '../ha.js';
 import { zbfActive, zbfCheck, zbfNeeds } from '../zbf.js';
@@ -625,7 +625,7 @@ export function forward(state, ctx, startId, pkt) {
     // 主機的目的地快取：之前收到 ICMP Redirect 的目的地，直接送給 Redirect 指定的下一站
     const rdRoute = !inIf && !cloud && dev.kind === 'host' && !vrfNow ? redirectRoute(state, dev, pkt.dst) : null;
     if (rdRoute) log.push({ dev: dev.id, kind: 'info', text: `${dev.name} 的目的地快取：之前收到 ${state.devices[rdRoute.redirect.by] ? state.devices[rdRoute.redirect.by].name : '路由器'} 的 ICMP Redirect，往 ${fmtIp(pkt.dst)} 直接送給 ${fmtIp(rdRoute.via)}（不經過預設閘道）` });
-    let route = (pbrName && pbrRoute(dev, pbrName, pkt, vrfNow, log)) || (cloud ? cloud.out : rdRoute || lookupRoute(dev, pkt.dst, pkt.src, vrfNow, true));
+    let route = (pbrName && pbrRoute(dev, pbrName, pkt, vrfNow, log)) || (cloud ? cloud.out : rdRoute || (!inIf && pkt.oif && lookupRouteOn(dev, pkt.dst, pkt.oif, vrfNow)) || lookupRoute(dev, pkt.dst, pkt.src, vrfNow, true, pkt));
     // SD-WAN：查到的是 SD-WAN 的預設路由，就由 SD-WAN 規則挑成員（沒有符合的規則：照來源位址分散）
     if (route && route.sdwan != null) {
       const pk = sdwanPick(state, dev, pkt);

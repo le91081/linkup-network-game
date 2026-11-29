@@ -13,7 +13,7 @@ export const isCiscoOs = (d) => !d.locked && CATALOG[d.model] && CATALOG[d.model
 
 // ───────────────────────── 映像檔 ─────────────────────────
 
-export const PLATFORM = { c2960: 'c2960cx', c2960p: 'c2960cx', isr4321: 'isr4300', isr4331: 'isr4300', c9300: 'cat9k', n93180: 'n9k', n9332: 'n9k', fg60f: 'FGT_60F', fg100f: 'FGT_100F' };
+export const PLATFORM = { c2960: 'c2960cx', c2960p: 'c2960cx', isr4321: 'isr4300', isr4331: 'isr4300', c9300: 'cat9k', n93180: 'n9k', n9332: 'n9k', n9364: 'n9k', fg60f: 'FGT_60F', fg100f: 'FGT_100F' };
 export const PLATFORM_NAME = { c2960cx: 'Catalyst 2960-CX', isr4300: 'ISR 4300', isr4400: 'ISR 4400', cat9k: 'Catalyst 9300', n9k: 'Nexus 9000', FGT_60F: 'FortiGate 60F', FGT_100F: 'FortiGate 100F' };
 
 function hex(s, n) {

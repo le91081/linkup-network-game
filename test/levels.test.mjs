@@ -6826,6 +6826,150 @@ console.log('\n資料中心：BGP 多路徑、NX-OS 的 BGP 語法、GPU 伺服�
       ok(/stor1 設了預設閘道/.test(sim.runObjective(s4, lv3.objectives[6]).reason) && s4.devices.gpu2.ports.length === 9, '22-2：儲存的網路卡多設了閘道會被指出來；GPU 伺服器一共九個網路孔');
     }
   }
+  // ── ECMP 的雜湊（ip load-sharing）、每個 QP 的 UDP 來源埠、動態負載平衡（hardware profile dlb）──
+  {
+    const { roceRun, roceSport, jobQps, nicCounters, ncclQps } = await import('../src/engine/roce.js');
+    const { nxHash, lshOf, dlbRunning, dlbPending } = await import('../src/engine/ecmp.js');
+    const { parseLsh, parseIfList } = await import('../src/engine/nxecmp.js');
+    const { rdmaCmd, envCmd, isEnvLine } = await import('../src/ui/term-roce.js');
+    const { flowSport } = await import('../src/engine/sim/bandwidth.js');
+    const near = (a, b, e = 0.06) => Math.abs(a - b) < e;
+    // 雜湊本身
+    {
+      const A = { id: 'a', model: 'n9364' }, B = { id: 'b', model: 'n9364' }, src = parseIp('10.20.1.11'), dst = parseIp('10.20.2.11');
+      const spread = (d, n = 64) => new Set(Array.from({ length: n }, (_, k) => nxHash(d, src, dst, { sport: 49152 + k * 37, dport: 4791 }) % 4)).size;
+      const vec = (d) => Array.from({ length: 24 }, (_, k) => nxHash(d, src, dst, { sport: 50000 + k, dport: 4791 }) % 4).join('');
+      ok(lshOf(A).mode === 'sdp' && lshOf(A).rotate === 32 && lshOf(A).auto && lshOf(A).seed !== lshOf(B).seed && vec(A) !== vec(B) && vec(A) === vec({ ...A }), '每台 Nexus 自己挑的 universal-id 不一樣：同一批流在兩台交換器上的分法不同；同一台每次算都一樣');
+      ok(spread(A) === 4 && spread({ ...A, lsh: { mode: 'sd' } }) === 1 && spread({ ...A, lsh: { mode: 's' } }) === 1 && spread({ ...A, lsh: { mode: 'dp' } }) === 1, '預設的模式把埠算進去：不同的來源埠分散到四條路；address source-destination、source、destination port destination 不看來源埠');
+      ok(vec({ ...A, lsh: { mode: 'sdp', seed: 12345 } }) !== vec(A) && vec({ ...A, lsh: { mode: 'sdp', rotate: 16 } }) !== vec(A), '換 universal-id 或 rotate：同一批流重新洗牌');
+      ok(roceSport(351, 422) === 49811 && [1, 2, 3, 500, 70000].every((n) => { const p = roceSport(n, n + 71); return p >= 0xc000 && p <= 0xffff; }) && roceSport(352, 423) !== roceSport(351, 422), 'RoCEv2 的 UDP 來源埠照兩端的 QP 編號算，落在 49152 – 65535；不同的 QP 不一樣');
+      const p = (t) => parseLsh(t);
+      ok(p('source-destination port source-destination').mode === 'sdp' && p('source-destination').mode === 'sd' && p('destination port destination').mode === 'dp' && p('source').mode === 's'
+        && p('source-destination port source-destination universal-id 99 rotate 16 concatenation').seed === 99 && p('source-destination rotate 16').rotate === 16 && p('source-destination concatenation').concat === true
+        && p('bogus') === null && p('source-destination port') === null && p('source-destination rotate 64') === null && p('source-destination universal-id 0') === null, 'ip load-sharing address 的語法：四種模式、universal-id、rotate（1 – 63）、concatenation');
+      const sw = { ports: [{ id: 'Eth1/49' }, { id: 'Eth1/50' }, { id: 'Eth1/51' }] };
+      ok(parseIfList(sw, 'Eth1/49,Eth1/50').ids.join() === 'Eth1/49,Eth1/50' && parseIfList(sw, 'ethernet 1/49-51').ids.length === 3 && parseIfList(sw, 'Eth1/49, Eth1/99').bad.join() === 'Eth1/99' && parseIfList(sw, 'Vlan10').bad.length === 1, 'dlb-interface 的清單：逗號分開、可以寫範圍；不存在的埠會被指出來');
+      ok(flowSport({ id: 'backup' }) === flowSport({ id: 'backup' }) && flowSport({ id: 'backup' }) >= 49152 && flowSport({ id: 'x', sport: 40000 }) === 40000, '背景流量的來源埠整條連線固定（不然每次重算都會換一條路）');
+    }
+    const fresh = () => { const lv = LEVELS.find((x) => x.id === 'l195'), s = lv.setup(); settle(s); return { lv, s }; };
+    const run = (s, opt) => roceRun(s, s.rdma, (from, spec) => sim.transact(s, from, spec), opt);
+    const ups = (r) => ['Eth1/49', 'Eth1/50', 'Eth1/51', 'Eth1/52'].map((p) => r.subs.filter((x) => x.links.some((l) => l.from === 'l1' && l.fromPort === p)).length).join('-');
+    const slow = (r) => Math.min(...r.flows.map((f) => (f.ok ? f.gbps : 0)));
+    const SDP = 'ip load-sharing address source-destination port source-destination';
+    {
+      // 22-4：開場與各種修法
+      const { lv, s } = fresh();
+      const { cli, rc } = tools(s);
+      let r = run(s);
+      ok(r.flows.length === 8 && r.flows.every((f) => f.ok && f.state === 'ok' && near(f.gbps, 24.5) && f.qps.length === 1) && ups(r) === '4-4-0-0', '22-4 開場：八條連線擠在 Leaf-1 的兩條上行（各四條），每條只有 24.5 Gbps；網路是無損的，沒有封包被丟掉');
+      ok(/Leaf-1 往那邊有 4 條一樣好的路/.test(r.flows[0].why) && /Eth1\/51、Eth1\/52 卻完全沒有流量/.test(r.flows[0].why) && /照流分、不是照量分/.test(r.flows[0].why) && r.flows[0].failDev === 'l1', '原因說明哪一台、擠在哪個埠、哪幾條是空的');
+      ok(r.subs.every((x) => x.links[0].fromPort === x.nic && x.links.length === 4) && r.flows.every((f) => f.links[0].fromPort === f.nic), '多張網路卡的主機：從哪一張網路卡的位址送，就從哪一張出去（四跳：網路卡 → Leaf → Spine → Leaf → 網路卡）');
+      const cab = (a, b) => s.cables.find((c) => (c.a.dev === a && c.b.dev === b) || (c.a.dev === b && c.b.dev === a)).id;
+      ok(near(s.rt.load[cab('s1', 'l1') + '>s1'], 98000, 5) && near(s.rt.load[cab('s2', 'l1') + '>s2'], 98000, 5) && !s.rt.load[cab('s3', 'l1') + '>s3'] && !s.rt.load[cab('s4', 'l1') + '>s4'], '訓練流量算進每一段線路的負載（流量熱圖看得到）：兩條上行 98 Gbps、另外兩條是 0');
+      sim.advance(s, 20);
+      const outRate = (p) => +(/5 minute output rate (\d+) bits\/sec/.exec(cli('l1', ['show interface ethernet ' + p])) || [0, -1])[1];
+      ok(outRate('1/49') > 5e10 && outRate('1/50') > 5e10 && outRate('1/51') < 1e6 && outRate('1/52') < 1e6, 'show interface 的 output rate 也看得到：Eth1/49 是 98 Gbps、Eth1/51 是 0');
+      const ls = cli('l1', ['show ip load-sharing']);
+      ok(/^IPv4\/IPv6 ECMP load sharing:$/m.test(ls) && /^Universal-id \(Random Seed\): 2913458696$/m.test(ls) && /^Load-share mode : address source-destination$/m.test(ls) && /^Rotate: 32$/m.test(ls) && /不看第四層的埠/.test(ls), 'show ip load-sharing：種子、模式（少了 port）、rotate');
+      const rh = cli('l1', ['show routing hash 10.20.1.11 10.20.2.11 49811 4791']);
+      ok(/^load-share mode: address source-destination$/m.test(rh) && /^Universal-id seed: 0xada7da08$/m.test(rh) && /^Hash for VRF "default"$/m.test(rh) && /^Hashing to path \*10\.0\.1\.0 \(hash: 0x[0-9a-f]{2}\), for route:$/m.test(rh)
+        && /^10\.20\.2\.0\/24, ubest\/mbest: 4\/0$/m.test(rh) && (rh.match(/^ {4}\*via 10\.0\.\d\.0, Eth1\/(49|5[0-2]), \[20\/0\], [\d:]+, bgp-65101, external, tag 65000$/gm) || []).length === 4 && /埠不算在雜湊裡/.test(rh), 'show routing hash：這條流被分到哪一個下一站、四條等價的路；模式不看埠的時候會提醒');
+      ok(cli('l1', ['show routing hash 10.20.1.11 10.20.2.11 60000 4791']).includes('Hashing to path *10.0.1.0') && /用法/.test(cli('l1', ['show routing hash 10.20.1.11'])) && /No route to 10\.99\.0\.1/.test(cli('l1', ['show routing hash 10.20.1.11 10.99.0.1'])), '不看埠的模式：換哪一個來源埠都是同一條；沒有路由、參數不夠各有訊息');
+      // 只加 QP：沒有用
+      s.devices.gpu1.nccl = { qps: 4 }; settle(s);
+      r = run(s);
+      ok(ups(r) === '16-16-0-0' && near(slow(r), 24.5) && r.flows[0].qps.length === 4 && /這條連線開了 4 個 QP/.test(r.flows[0].why) && /雜湊沒有把埠算進去（ip load-sharing address source-destination）/.test(r.flows[0].why) && /4 個 QP 一共 24\.5 Gbps/.test(r.flows[0].why), '只把每條連線改成 4 個 QP：雜湊不看埠，32 條流還是擠在同樣的兩條上行');
+      ok(!sim.runObjective(s, lv.objectives[3]).pass && /只有 24\.5 Gbps（要 40 Gbps 以上）/.test(sim.runObjective(s, lv.objectives[3]).reason), '目標的失敗原因寫出速率與門檻');
+      // 只改雜湊：也不夠
+      s.devices.gpu1.nccl = { qps: 1 };
+      cli('l1', ['configure terminal', SDP, 'end']);
+      r = run(s);
+      ok(ups(r) === '2-1-3-2' && near(slow(r), 33.3, 0.1) && !/ip load-sharing/.test(rc('l1')) && /^Load-share mode : address source-destination port source-destination$/m.test(cli('l1', ['show ip load-sharing'])), '只把雜湊改回預設（含埠）、每條連線一個 QP：八條流重新洗牌，還是有三條擠一條的（33 Gbps）；預設的模式不會出現在 running-config');
+      ok(new Set([49811, 50601, 51361, 52155, 52919, 53701].map((p) => (cli('l1', [`show routing hash 10.20.1.11 10.20.2.11 ${p} 4791`]).match(/Hashing to path \*(\S+)/) || [])[1])).size >= 2, 'show routing hash：模式含埠之後，不同的來源埠會被分到不同的路');
+      // 兩個都改
+      s.devices.gpu1.nccl = { qps: 2 }; settle(s); r = run(s);
+      ok(ups(r) === '1-2-8-5' && slow(r) < 30, '2 個 QP：十六條流剛好分得更不均（照流分是看運氣的）');
+      s.devices.gpu1.nccl = { qps: 4 }; settle(s); r = run(s);
+      ok(ups(r) === '8-8-9-7' && slow(r) > 47 && r.flows.every((f) => f.gbps < 52) && sim.runObjective(s, lv.objectives[3]).pass, '4 個 QP：32 條流分到四條上行是 8-8-9-7，每條連線 47 – 51 Gbps');
+      s.devices.gpu1.nccl = { qps: 16 }; settle(s); r = run(s);
+      ok(r.subs.length === 128 && slow(r) > 48 && ncclQps(s.devices.gpu1) === 16 && ncclQps({ nccl: { qps: 99 } }) === 16 && ncclQps({}) === 1, '16 個 QP：128 條流，每條連線都接近 50 Gbps');
+      // 種子、rotate
+      cli('l1', ['configure terminal', SDP + ' universal-id 12345 rotate 16', 'end']);
+      ok(/^ip load-sharing address source-destination port source-destination universal-id 12345 rotate 16$/m.test(rc('l1')) && /Random Seed\): 12345$/m.test(cli('l1', ['show ip load-sharing'])) && /^Rotate: 16$/m.test(cli('l1', ['show ip load-sharing'])) && /Universal-id seed: 0x00003039/.test(cli('l1', ['show routing hash 10.20.1.11 10.20.2.11'])), '指定 universal-id 與 rotate：running-config、show ip load-sharing、show routing hash 都看得到');
+      ok(/用法：ip load-sharing address/.test(cli('l1', ['configure terminal', 'ip load-sharing address bogus', 'end'])) && lshOf(s.devices.l1).seed === 12345, '語法不對：顯示用法，設定不變');
+      cli('l1', ['configure terminal', 'no ip load-sharing address', 'end']);
+      ok(!s.devices.l1.lsh && lshOf(s.devices.l1).seed === 2913458696 && !/ip load-sharing/.test(rc('l1')), 'no ip load-sharing address：回到預設（系統挑的種子）');
+    }
+    {
+      // 主機的終端機：rdma res show qp、NCCL_IB_QPS_PER_CONNECTION
+      const { s } = fresh();
+      const out = [];
+      const sh = (dv, line) => { out.length = 0; let ch = false; const [c, ...args] = line.split(/\s+/); const d = s.devices[dv]; const commit = () => { ch = true; };
+        if (isEnvLine(d, c, line)) envCmd({ state: s }, d, c, args, line, (l) => out.push(l), commit); else rdmaCmd({ state: s }, d, c, args, false, line, (l) => out.push(l), commit);
+        if (ch) settle(s); return out.join('\n'); };
+      const q1 = sh('gpu1', 'rdma res show qp');
+      ok((q1.match(/^link mlx5_\d\/1 lqpn \d+ rqpn \d+ type RC state RTS /gm) || []).length === 8 && /^link mlx5_0\/1 lqpn 351 rqpn 422 type RC state RTS/m.test(q1) && /rdma1 → GPU-2（10\.20\.2\.11）：1 個 QP，UDP 來源埠 49811，目的埠 4791/.test(q1), 'rdma res show qp：每個 QP 一行（兩端的 QP 編號），說明列出每條連線的 UDP 來源埠');
+      ok(/^0: mlx5_0: pd \d+ cq \d+ qp 2 /m.test(sh('gpu1', 'rdma res')) && /^0: mlx5_0: .* qp 1 /m.test(sh('gpu2', 'rdma res')) && (sh('gpu2', 'rdma res show qp').match(/^link /gm) || []).length === 4, 'rdma res：每張網路卡開了幾個 QP（送端每張兩條連線、收端每張一條）');
+      ok(sh('gpu1', 'echo $NCCL_IB_QPS_PER_CONNECTION').startsWith('\n') && /預設是每條連線 1 個 QP/.test(out.join('\n')) && !/NCCL/.test(sh('gpu1', 'env')), '還沒設定：echo 是空的、env 裡沒有這個變數');
+      ok(/每條連線開 4 個 QP/.test(sh('gpu1', 'export NCCL_IB_QPS_PER_CONNECTION=4')) && s.devices.gpu1.nccl.qps === 4 && sh('gpu1', 'echo $NCCL_IB_QPS_PER_CONNECTION') === '4' && /^NCCL_IB_QPS_PER_CONNECTION=4$/m.test(sh('gpu1', 'env')) && sh('gpu1', 'printenv NCCL_IB_QPS_PER_CONNECTION') === '4', 'export NCCL_IB_QPS_PER_CONNECTION=4：設定生效，echo / env / printenv 都看得到');
+      const q4 = sh('gpu1', 'rdma res show qp');
+      ok((q4.match(/^link /gm) || []).length === 32 && /rdma1 → GPU-2（10\.20\.2\.11）：4 個 QP，UDP 來源埠 49811、\d+、\d+、\d+，目的埠 4791/.test(q4) && jobQps(s, s.rdma)['g1n1-g2'].length === 4 && jobQps(s, s.rdma)['g1n1-g2'][0].sport === 49811, '4 個 QP：一條連線四個來源埠；第一個 QP 的編號與來源埠和原本一樣');
+      ok(/當成 16/.test(sh('gpu1', 'export NCCL_IB_QPS_PER_CONNECTION=64')) && s.devices.gpu1.nccl.qps === 16 && /1 以上的整數/.test(sh('gpu1', 'export NCCL_IB_QPS_PER_CONNECTION=abc')) && s.devices.gpu1.nccl.qps === 16 && /只認得/.test(sh('gpu1', 'export FOO=1')), '超過上限當成 16；不是數字、別的變數不會改到設定');
+      sh('gpu1', 'unset NCCL_IB_QPS_PER_CONNECTION');
+      ok(!s.devices.gpu1.nccl && run(s).subs.length === 8 && !isEnvLine(s.devices.l1, 'env', 'env'), 'unset：回到每條連線一個 QP');
+    }
+    {
+      // 動態負載平衡（DLB）
+      const { lv, s } = fresh();
+      const { cli, rc } = tools(s);
+      ok(/不支援動態負載平衡/.test(cli('s1', ['configure terminal', 'hardware profile dlb', 'end'])) && !s.devices.s1.dlb && /不支援動態負載平衡/.test(cli('s1', ['show hardware profile dlb'])), 'Nexus 9332C 不支援 DLB：指令與 show 都說明要哪些機型');
+      const o1 = cli('l1', ['configure terminal', 'hardware profile dlb', 'dlb-interface Eth1/1', 'dlb-interface Eth1/49,Eth1/99', 'dlb-interface Eth1/49,Eth1/50,Eth1/51,Eth1/52', 'flowlet-aging 600', 'dre-thresholds level-1 15 level-2 20 level-3 30 level-4 15 level-5 10 level-6 5 level-7 5', 'dre-thresholds level-1 50 level-2 20 level-3 30 level-4 15 level-5 10 level-6 5 level-7 5', 'mac-address ff:ff:ff:ff:ff:ff', 'mac-address aa:bb:cc:dd:ee:02', 'mode bogus', 'static-pinning', 'end']);
+      ok(/Eth1\/1 不是第三層的實體埠/.test(o1) && /Invalid interface：Eth1\/99/.test(o1) && /要重新開機才生效/.test(o1) && /加起來要是 100（現在是 135）/.test(o1) && /不能是廣播或多點傳送/.test(o1) && /用法：mode flowlet \| per-packet/.test(o1) && /沒有做 static-pinning/.test(o1), 'hardware profile dlb：只收第三層的實體埠、門檻要加起來 100、MAC 不能是多點傳送，設定完提醒要重新開機');
+      ok(/^hardware profile dlb\n {2}dlb-interface Eth1\/49,Eth1\/50,Eth1\/51,Eth1\/52\n {2}dre-thresholds level-1 15 level-2 20 level-3 30 level-4 15 level-5 10 level-6 5 level-7 5\n {2}flowlet-aging 600\n {2}mac-address aa:bb:cc:dd:ee:02$/m.test(rc('l1')), 'running-config：hardware profile dlb 與底下的設定（預設的 mode flowlet 不印）');
+      let d1 = cli('l1', ['show hardware profile dlb']);
+      ok(/Configured Interface-list : Eth1\/49,Eth1\/50,Eth1\/51,Eth1\/52/.test(d1) && /Applied Interface-list +: None/.test(d1) && /Configured DLB mode +: flowlet/.test(d1) && /Applied DLB mode +: None/.test(d1) && dlbPending(s, s.devices.l1) && !dlbRunning(s, s.devices.l1)
+        && /Configuration pending reload:\n {2}hardware profile dlb\n {4}dlb-interface Eth1\/49,Eth1\/50,Eth1\/51,Eth1\/52\n {4}mode flowlet/.test(cli('l1', ['show system config reload-pending'])) && ups(run(s)) === '4-4-0-0', '還沒重新開機：Configured 有、Applied 沒有，show system config reload-pending 列出來；流量照舊');
+      ok(/hardware profile dlb 還沒有生效/.test(lv.objectives[4].test(s)), '關卡的檢查：DLB 設了還沒重新開機會被指出來');
+      cli('l1', ['copy running-config startup-config', 'reload', 'y']);
+      sim.advance(s, 300); settle(s);
+      d1 = cli('l1', ['show hardware profile dlb']);
+      let r = run(s);
+      ok(/Applied Interface-list +: Eth1\/49,Eth1\/50,Eth1\/51,Eth1\/52/.test(d1) && /Applied DLB mode +: flowlet/.test(d1) && !dlbPending(s, s.devices.l1) && /No pending configuration/.test(cli('l1', ['show system config reload-pending'])), '存檔、reload 之後：Applied 和 Configured 一樣');
+      ok(ups(r) === '2-2-2-2' && r.flows.every((f) => f.state === 'full' && near(f.gbps, 50)) && sim.runObjective(s, lv.objectives[3]).pass && /DLB 的群組不適用/.test(cli('l1', ['show routing hash 10.20.1.11 10.20.2.11 49811 4791'])), 'flowlet 模式：每條流挑當下最不忙的出口，八條流剛好每條上行兩條、每條 50 Gbps（雜湊還是不看埠也沒關係）；show routing hash 提醒它對 DLB 的群組不適用');
+      ok(/Leaf-2 的負載分擔模式還是 address source-destination/.test(lv.objectives[4].test(s)), '關卡的檢查：三台 Leaf 要一致，只做一台不算');
+      // per-packet：封包亂序
+      cli('l1', ['enable', 'configure terminal', 'hardware profile dlb', 'mode per-packet', 'end', 'copy running-config startup-config', 'reload', 'y']);
+      sim.advance(s, 300); settle(s);
+      r = run(s);
+      ok(/ {2}mode per-packet$/m.test(rc('l1')) && r.flows.every((f) => f.state === 'reorder' && near(f.gbps, 15)) && r.subs.length === 32 && ups(r) === '8-8-8-8' && /per-packet 模式/.test(r.flows[0].why) && /整段重傳/.test(r.flows[0].why) && r.flows[0].failDev === 'l1', 'per-packet 模式：每條流平均分散到四條上行，但封包亂序、RDMA 整段重傳，只剩 15 Gbps');
+      sim.advance(s, 10);
+      ok(nicCounters(s, 'gpu2', 'rdma1').oos > 1000 && nicCounters(s, 'gpu1', 'rdma1').seqErr > 1000 && /per-packet/.test(lv.objectives[4].test(s)) && /per-packet 模式/.test(sim.runObjective(s, lv.objectives[3]).reason), '亂序算進網路卡的計數器（out_of_sequence、packet_seq_err）；關卡的檢查指出 per-packet 不符合規範');
+      cli('l1', ['enable', 'configure terminal', 'no hardware profile dlb', 'end', 'copy running-config startup-config', 'reload', 'y']);
+      sim.advance(s, 300); settle(s);
+      ok(!s.devices.l1.dlb && !dlbRunning(s, s.devices.l1) && !/hardware profile/.test(rc('l1')) && ups(run(s)) === '4-4-0-0', 'no hardware profile dlb 加上重新開機：回到照雜湊分');
+    }
+    {
+      // 另一種解法：三台 Leaf 都交給 DLB
+      const { lv, s } = fresh();
+      const { cli } = tools(s);
+      for (const id of ['l1', 'l2', 'l3']) cli(id, ['configure terminal', 'hardware profile dlb', 'dlb-interface Eth1/49,Eth1/50,Eth1/51,Eth1/52', 'end', 'copy running-config startup-config', 'reload', 'y']);
+      sim.advance(s, 300); settle(s);
+      s.answers = { used: '2', sport: '49811', entropy: 'same' };
+      ok(sim.evaluate(s, lv.objectives).every((x) => x.pass), '22-4 的另一種解法：三台 Leaf 的上行都交給 DLB（flowlet），五個目標都通過');
+      const { s: s2, lv: lv2 } = fresh();
+      s2.answers = { used: '4', sport: '49811', entropy: 'spread' };
+      const ev = sim.evaluate(s2, lv2.objectives);
+      ok(!ev[0].pass && ev[1].pass && !ev[2].pass && !ev[3].pass && !ev[4].pass, '觀察題：答錯不算過；UDP 來源埠那一題照現在的工作算');
+    }
+    {
+      // 一般的 TCP 流量在 Nexus 上也照埠雜湊；IOS 的設備維持只看位址
+      const lv = LEVELS.find((x) => x.id === 'l191'), s = lv.setup(); lv.solve(s); settle(s);
+      const L = s.devices.l1, a = parseIp('10.1.1.10'), b = parseIp('10.1.3.10');
+      const pick = (sp) => sim.lookupRoute(L, b, a, '', false, { proto: 'tcp', sport: sp, dport: 443 }).iface.id;
+      const seen = new Set(Array.from({ length: 40 }, (_, k) => pick(40000 + k)));
+      ok(seen.size === 2 && pick(40001) === pick(40001) && sim.lookupRoute(L, b, a, '', false, { proto: 'icmp', sport: 7, dport: 0 }).iface.id === sim.lookupRoute(L, b, a, '', false, { proto: 'icmp', sport: 999, dport: 0 }).iface.id, 'Nexus：TCP 的連線照來源埠分散到兩台 Spine；ICMP 沒有埠（識別碼不算），同一對位址永遠同一條');
+    }
+  }
 }
 
 // ── 題庫與證照對照表的資料檢查 ──

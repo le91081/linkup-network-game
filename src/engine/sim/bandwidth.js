@@ -9,6 +9,10 @@ import { countBytes, countBcast } from '../wire.js';
 import { linkInfo } from '../model.js';
 import { parseIp } from '../ip.js';
 import { transact } from './transact.js';
+import { hash } from './core.js';
+
+/** 一條背景流量的來源埠：整條連線從頭到尾是同一個（不然照埠雜湊的 ECMP 每次重算都會換一條路） */
+export const flowSport = (f) => +f.sport || 49152 + (hash('flow/' + f.id) % 16384);
 
 // ───────────────────────── 頻寬 ─────────────────────────
 
@@ -68,7 +72,7 @@ export function flowsTick(state) {
   const items = [];
   for (const f of flows) {
     const ip = typeof f.ip === 'number' ? f.ip : parseIp(f.ip || '');
-    const res = ip == null ? null : transact(state, f.from, { proto: 'tcp', dst: ip, dport: +f.port || 5201, quiet: true });
+    const res = ip == null ? null : transact(state, f.from, { proto: 'tcp', dst: ip, dport: +f.port || 5201, sport: flowSport(f), quiet: true });
     if (!res || !res.ok) { f.rt = { mbps: 0, why: res ? res.reason : '目的位址不正確' }; continue; }
     // TCP 的 SYN 與 ACK 走同一條路：每一段只算一次
     const once = new Set();

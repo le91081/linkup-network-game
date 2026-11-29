@@ -3,13 +3,14 @@
 import { makeDevice as D, makeState, peerOf } from '../engine/model.js';
 import { parseIp } from '../engine/ip.js';
 import { iosSession } from '../engine/ios.js';
-import { recompute } from '../engine/sim.js';
-import { hostRoce, nxNoDrop } from '../engine/roce.js';
+import { recompute, settle } from '../engine/sim.js';
+import { hostRoce, jobQps, nxNoDrop } from '../engine/roce.js';
+import { LSH_TEXT, dlbCfg, dlbPending, dlbRunning, lshOf } from '../engine/ecmp.js';
 import { dev, ifc, link, WEB } from './util.js';
 
 export const CHAPTERS15 = [
   { id: 21, title: '大型資料中心', desc: '幾百台交換器的 Clos 架構：用 eBGP 當 underlay、每一條上行都要用到、超額訂閱、不中斷的維護。' },
-  { id: 22, title: 'AI 資料中心', desc: 'GPU 叢集的網路：前端、後端、儲存、管理四張網路，rail 的接法，RDMA 需要的無損乙太網路（PFC 與 ECN）。' },
+  { id: 22, title: 'AI 資料中心', desc: 'GPU 叢集的網路：前端、後端、儲存、管理四張網路，rail 的接法，RDMA 需要的無損乙太網路（PFC 與 ECN），以及大象流遇上 ECMP 的雜湊。' },
 ];
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
@@ -19,6 +20,8 @@ const l3 = (port, ip) => [`interface ${port}`, 'no switchport', `ip address ${ip
 /** NX-OS 的 BGP 鄰居（巢狀的寫法） */
 const nbr = (ip, as) => [`neighbor ${ip}`, `remote-as ${as}`, 'address-family ipv4 unicast', 'exit', 'exit'];
 /** 這台設備往某個 /24 的 BGP 路由（放進路由表的那幾筆） */
+/** Leaf 往 Spine 的四條上行 */
+const UP4 = ['Eth1/49', 'Eth1/50', 'Eth1/51', 'Eth1/52'];
 const bgpTo = (s, id, net) => ((dev(s, id).rt || {}).routes || []).filter((r) => !r.bad && r.type === 'B' && r.net === parseIp(net) && r.bits === 24);
 
 export const LEVELS98 = [
@@ -404,5 +407,126 @@ export const LEVELS98 = [
       s.answers = { qg: '0' };
     },
     recap: ['RoCE 要不掉封包：分類（type qos）、no-drop（network-qos 的 pause pfc-cos）、每一跳的 PFC（交換器的埠與網路卡）缺一不可。', 'ECN 先、PFC 墊底：只靠 PFC 會連沒塞車的流一起暫停；PFC watchdog 讓一張壞掉的網路卡拖不垮整張網路。'],
+  },
+  {
+    id: 'l195', chapter: 22, title: '八條大象流，擠在兩條線上', subtitle: 'ECMP 是照流分、不是照量分：雜湊看哪些欄位、UDP 來源埠的熵、動態負載平衡 (DLB)',
+    tags: ['ECMP', '雜湊', '大象流', 'RoCEv2', 'Queue Pair', 'DLB', 'flowlet', 'Nexus', 'GPU'],
+    brief: '三個機櫃的 GPU 叢集，後端網路是「一櫃一台 Leaf」加四台 Spine：每台 Leaf 往下四條 100G、往上也是四條 100G，帳面上是 1:1，不應該塞車。但訓練一開始，GPU-1 同時把資料送給 GPU-2 與 GPU-3（四張網路卡各兩條連線，一共八條），每一條都只有預期的一半。監控上 Leaf-1 的四條上行有兩條跑滿、另外兩條是空的。這張網路已經是無損的（PFC 與 ECN 都設好了），沒有封包被丟掉。請讓八條連線都跑到 40 Gbps 以上（平分的話每條 50 Gbps）。',
+    given: [
+      ['拓撲', 'Leaf-n 的 Eth1/1 – 1/4 接 GPU-n 的 rdma1 – rdma4 · Eth1/49 – 1/52 接 Spine-1 – 4'],
+      ['位址', 'GPU-n 的 rdmaK：10.20.n.(10+K)/24，閘道是 Leaf-n 的 Vlan10（10.20.n.1）· Leaf-n ↔ Spine-k：10.0.k.(2n−2)/31'],
+      ['訓練工作', 'GPU-1 的 rdmaK → GPU-2 的 rdmaK、GPU-1 的 rdmaK → GPU-3 的 rdmaK（K = 1 – 4）· RoCEv2，UDP 目的埠 4791'],
+      ['機型', 'Leaf：Nexus 9364C-GX（支援動態負載平衡 DLB）· Spine：Nexus 9332C'],
+      ['規範', '三台 Leaf 的負載分擔設定要一致 · RDMA 的封包不能亂序'],
+      ['維護時段', '現在可以重新開機任何一台交換器，訓練工作會自己重連'],
+    ],
+    learn: [
+      { t: 'ECMP 是照流分，不是照量分', d: '好幾條一樣好的路，交換器對每個封包算一個雜湊值（位址、埠…）來挑。同一條流每次算出來都一樣、永遠走同一條路，封包才不會亂序。但雜湊不知道每條流有多大，也不看哪條路現在多忙。幾千條小流量時每條路會差不多；AI 訓練的流量是「很少、很大」（大象流）：八條流分到四條路，剛好每條兩個的機率不到 4%。' },
+      { t: '熵：雜湊要有東西可以分', d: 'RoCEv2 的目的埠固定是 4791，能變的只有 UDP 來源埠 —— 核心照兩端的 QP（Queue Pair）編號算出來，同一個 QP 的封包都一樣。一條連線只開一個 QP，就只有一個來源埠。NCCL_IB_QPS_PER_CONNECTION=4 讓每條連線開四個 QP、四個來源埠：交換器看到的流從 8 條變成 32 條，每條小了、數量多了，分起來就平均得多。' },
+      { t: '雜湊看哪些欄位', d: 'NX-OS 的 ip load-sharing address source-destination port source-destination（預設）會把第四層的埠算進去；只寫 address source-destination 就只看位址，同一對位址之間開再多 QP 也全部走同一條。show ip load-sharing 看模式與種子（Universal-id）；show routing hash <來源> <目的> <來源埠> <目的埠> 看某一條流被分到哪一條。' },
+      { t: '種子與雜湊極化', d: '每台交換器的 Universal-id 都不一樣。如果兩層交換器用同樣的雜湊與種子，上一層分到同一條路的流，到下一層又會全部挑到同一個位置（雜湊極化）。換一個種子可以讓現在這幾條流重新洗牌，但那只是運氣：下一個工作的 QP 編號不一樣，又會撞在一起。' },
+      { t: '動態負載平衡 (DLB)', d: 'flowlet 模式：一條流中間停頓超過一小段時間（flowlet-aging）之後，下一批封包換一條路也不會亂序；交換器替它挑當下最不忙的那一條。per-packet 模式：每個封包各自挑路，最平均，但到達的順序會亂 —— RoCE 的 RC QP 把亂序當成掉封包、整段重傳，除非網路卡能重組。NX-OS：hardware profile dlb → dlb-interface …，要重新開機才生效。' },
+      { t: '乾脆避開：rail 的接法', d: '22-1 的 rail-optimized 設計把同編號的 GPU 接到同一台 Leaf：同一條 rail 的流量一跳就到，根本不經過 Spine，也就沒有 ECMP 撞在一起的問題。這一關是一櫃一台 Leaf 的接法，跨機櫃的流量全部要過 Spine，所以負載分擔做得好不好直接決定訓練的速度（整個工作等的是最慢的那一條連線）。' },
+      { t: '怎麼驗證', d: 'Leaf：show ip load-sharing、show routing hash、show hardware profile dlb、show interface ethernet 1/49（output rate）；2D 拓撲圖的「流量熱圖」看每條上行的使用率。GPU 節點：rdma res show qp（每個 QP 與它的 UDP 來源埠）、echo $NCCL_IB_QPS_PER_CONNECTION。' },
+    ],
+    setup() {
+      const node = (n, pos) => D('gpusrv', 'gpu' + n, {
+        name: 'GPU-' + n, host: 'gpu-' + n, pos,
+        init(d) {
+          for (const k of [1, 2, 3, 4]) Object.assign(d.ifaces.find((i) => i.id === 'rdma' + k), { mode: 'static', ip: `10.20.${n}.${10 + k}`, mask: '255.255.255.0', mtu: 9000, roce: { trust: 'dscp', pfc: [3], tos: 106, ecn: true } });
+          // 後端的網段走各自的網路卡出去（預設閘道留給前端的網路卡）
+          d.routes = [1, 2, 3, 4].map((k) => ({ dst: '10.20.0.0', mask: '255.255.0.0', via: `10.20.${n}.1`, outIf: 'rdma' + k, ad: '' }));
+        },
+      });
+      const s = makeState([
+        ...[1, 2, 3, 4].map((k) => D('n9332', 's' + k, { name: 'Spine-' + k, pos: [-15 + k * 6, -10] })),
+        // Leaf-1 開機時系統挑的 universal-id（每一台都不一樣）
+        ...[1, 2, 3].map((n) => D('n9364', 'l' + n, { name: 'Leaf-' + n, pos: [-24 + n * 12, -3], init(d) { if (n === 1) d.uid = 2913458696; } })),
+        node(1, [-12, 4]), node(2, [0, 4]), node(3, [12, 4]),
+      ], [
+        ...[1, 2, 3, 4].flatMap((k) => [1, 2, 3].map((n) => [`s${k}:Eth1/${n}`, `l${n}:Eth1/${48 + k}`])),
+        ...[1, 2, 3].flatMap((n) => [1, 2, 3, 4].map((k) => [`gpu${n}:rdma${k}`, `l${n}:Eth1/${k}`])),
+      ]);
+      recompute(s);
+      // 無損乙太網路：每一台都一樣（上一關的成果）
+      const qos = ['class-map type qos match-all RDMA', 'match dscp 26', 'exit',
+        'policy-map type qos QOS_MARKING', 'class RDMA', 'set qos-group 3', 'exit', 'exit',
+        'policy-map type network-qos QOS_NETWORK', 'class type network-qos c-8q-nq3', 'pause pfc-cos 3', 'mtu 9216', 'exit', 'class type network-qos c-8q-nq-default', 'mtu 9216', 'exit', 'exit',
+        'policy-map type queuing QOS_EGRESS', 'class type queuing c-out-8q-q3', 'bandwidth remaining percent 50', 'random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0 ecn', 'exit',
+        'class type queuing c-out-8q-q-default', 'bandwidth remaining percent 50', 'exit', 'exit',
+        'system qos', 'service-policy type network-qos QOS_NETWORK', 'service-policy type queuing output QOS_EGRESS', 'service-policy type qos input QOS_MARKING', 'exit',
+        'priority-flow-control watch-dog-interval on'];
+      const up = (port, ip) => [`interface ${port}`, 'no switchport', 'mtu 9216', `ip address ${ip}`, 'no shutdown', 'exit'];
+      for (const n of [1, 2, 3]) {
+        cfg(s, 'l' + n, ['feature bgp', 'feature interface-vlan', 'vlan 10', 'name BACKEND', 'exit', ...qos,
+          'interface ethernet 1/1-4', 'switchport access vlan 10', 'mtu 9216', 'spanning-tree port type edge', 'priority-flow-control mode on', 'exit',
+          'interface Vlan10', `ip address 10.20.${n}.1/24`, 'mtu 9216', 'no shutdown', 'exit',
+          ...[1, 2, 3, 4].flatMap((k) => up(`Ethernet1/${48 + k}`, `10.0.${k}.${n * 2 - 1}/31`)),
+          // 範本是從舊的校園網路改來的：雜湊只看位址
+          'ip load-sharing address source-destination',
+          `router bgp ${65100 + n}`, `router-id 10.255.1.${n}`, 'address-family ipv4 unicast', `network 10.20.${n}.0/24`, 'maximum-paths 4', 'exit',
+          ...[1, 2, 3, 4].flatMap((k) => nbr(`10.0.${k}.${n * 2 - 2}`, 65000))]);
+      }
+      for (const k of [1, 2, 3, 4]) {
+        cfg(s, 's' + k, ['feature bgp', ...qos, ...[1, 2, 3].flatMap((n) => up(`Ethernet1/${n}`, `10.0.${k}.${n * 2 - 2}/31`)),
+          'router bgp 65000', `router-id 10.255.0.${k}`, 'address-family ipv4 unicast', 'exit', ...[1, 2, 3].flatMap((n) => nbr(`10.0.${k}.${n * 2 - 1}`, 65100 + n))]);
+      }
+      s.rdma = [2, 3].flatMap((t) => [1, 2, 3, 4].map((k) => ({ id: `g1n${k}-g${t}`, from: 'gpu1', nic: 'rdma' + k, to: 'gpu' + t, toNic: 'rdma' + k, label: `GPU-1 rdma${k} → GPU-${t}` })));
+      settle(s); // 開場就是已經上線、BGP 都建好的樣子
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'used', input: 'number', label: '先看症狀（動手修之前）：Leaf-1 往 Spine 的四條上行（Eth1/49 – 1/52），有幾條在送訓練的流量？',
+        tip: '切到 2D 拓撲圖（右上角的按鈕，或按 T），打開「流量熱圖」：每一條線標出使用率。或 Leaf-1 的 CLI：show interface ethernet 1/49，看 output rate，四條各看一次（計數器要等幾秒才有數字）。',
+        answer: '2',
+        explain: '路由表裡四條路都在（show ip route 看得到四個下一站），路由沒有問題。流量走哪一條是雜湊決定的：開場時八條流的雜湊值只落在兩個位置上，另外兩條上行完全是空的。',
+        miss: (s, got) => (String(got).trim() === '4' ? '現在四條都在送，表示已經修好了。這一題問的是一開始的症狀：四條上行裡只有一半有流量' : '四條上行各看一次：流量熱圖上有顏色的、或 show interface 的 output rate 不是 0 的才算。'),
+      },
+      {
+        type: 'ask', id: 'sport', input: 'number', label: 'GPU-1 的 rdma1 → GPU-2 這條連線，第一個 QP 送出去的封包，UDP 來源埠是多少？',
+        tip: 'GPU-1 的終端機：rdma res show qp。每個 QP 一行（lqpn、rqpn 是兩端的 QP 編號），下面的說明列出每條連線的 UDP 來源埠。拿到之後可以在 Leaf-1 上 show routing hash 10.20.1.11 10.20.2.11 <來源埠> 4791，看這個 QP 被分到哪一條上行。',
+        answer: (s) => String(((jobQps(s, s.rdma || [])['g1n1-g2'] || [])[0] || {}).sport || ''),
+        explain: 'RoCEv2 的目的埠永遠是 4791，交換器分不出誰是誰；能拿來分的只有來源埠。它是核心照兩端的 QP 編號算出來的：同一個 QP 的每個封包都一樣（所以永遠走同一條路），不同的 QP 不一樣。',
+        miss: 'rdma res show qp 的說明裡，rdma1 → GPU-2 那一行的第一個數字（在 49152 – 65535 之間）。',
+      },
+      {
+        type: 'ask', id: 'entropy', label: 'Leaf 一開始的負載分擔模式是 address source-destination。同一對位址之間開 4 個 QP（UDP 來源埠各不相同），它們在 Leaf-1 會怎麼走？',
+        tip: 'Leaf-1：show ip load-sharing。想實際試的話：GPU-1 上 export NCCL_IB_QPS_PER_CONNECTION=4，再看熱圖有沒有變。',
+        options: [
+          { v: 'same', t: '四個 QP 全部走同一條上行' },
+          { v: 'spread', t: '分散到不同的上行', why: '這個模式的雜湊只看來源與目的位址，埠不算在內：四個 QP 的位址一樣，算出來的值也一樣。' },
+          { v: 'rr', t: '每個封包輪流走四條上行', why: 'ECMP 預設是照流分，不是每個封包輪流（那樣封包會亂序）。' },
+        ],
+        answer: 'same',
+        explain: '雜湊要有東西可以分（熵），而且要把它算進去：QP 再多，雜湊不看埠就沒有用。反過來，雜湊看了埠、但每條連線只有一個 QP，也只有八條流可以分。',
+      },
+      { type: 'rdma', min: 40, label: '八條連線都跑到 40 Gbps 以上（平分是每條 50 Gbps）' },
+      {
+        type: 'check', label: '符合規範：三台 Leaf 的負載分擔一致（雜湊有算進第四層的埠，或上行交給 DLB 的 flowlet 模式）',
+        test(s) {
+          for (const n of [1, 2, 3]) {
+            const d = dev(s, 'l' + n), run = dlbRunning(s, d), want = dlbCfg(d);
+            if (want && want.mode === 'per-packet') return `${d.name} 的 DLB 設成 per-packet：同一條流的封包會分散到好幾條路、到達的順序會亂，RDMA 會把它當成掉封包。規範要求不能亂序（用 flowlet）`;
+            if (want && dlbPending(s, d)) return `${d.name} 的 hardware profile dlb 還沒有生效：要 copy running-config startup-config 之後 reload（show hardware profile dlb 的 Applied 還是舊的）`;
+            if (run && UP4.every((p) => run.ifs.includes(p))) continue;
+            if (run && run.ifs.length) return `${d.name} 的 dlb-interface 只有 ${run.ifs.join('、')}：四條上行（Eth1/49 – 1/52）都要在清單裡，才是同一個 DLB 的群組`;
+            if (lshOf(d).mode !== 'sdp') return `${d.name} 的負載分擔模式還是 ${LSH_TEXT[lshOf(d).mode]}：雜湊沒有把第四層的埠算進去（ip load-sharing address source-destination port source-destination）`;
+          }
+          return true;
+        },
+      },
+    ],
+    hints: [
+      'Leaf-1：show ip route 10.20.2.0 有四個下一站，路由沒有問題。show ip load-sharing 的 Load-share mode 是 address source-destination —— 沒有 port，雜湊只看位址。2D 拓撲圖的流量熱圖上，Leaf-1 往 Spine-1、Spine-2 是滿的，往 Spine-3、Spine-4 是空的。',
+      '做法一（兩個地方都要改）：三台 Leaf 都下 configure terminal → ip load-sharing address source-destination port source-destination；GPU-1 的終端機 export NCCL_IB_QPS_PER_CONNECTION=4（或「網路設定」裡「訓練工作」的 QP 數）。只改雜湊：八條流重新洗牌，還是有三條擠一條的；只加 QP：雜湊不看埠，一點用都沒有。',
+      '做法二（交給交換器看負載）：三台 Leaf 都下 hardware profile dlb → dlb-interface Eth1/49,Eth1/50,Eth1/51,Eth1/52（mode 維持預設的 flowlet）→ end → copy running-config startup-config → reload → y。開機回來後 show hardware profile dlb 的 Applied 會列出這四個埠。不要用 mode per-packet：RDMA 的封包會亂序。',
+    ],
+    solve(s) {
+      for (const n of [1, 2, 3]) cfg(s, 'l' + n, ['ip load-sharing address source-destination port source-destination']);
+      dev(s, 'gpu1').nccl = { qps: 4 };
+      s.answers = { used: '2', sport: String(jobQps(s, s.rdma)['g1n1-g2'][0].sport), entropy: 'same' };
+    },
+    recap: ['ECMP 照流分、不照量分：流很少又很大的時候，幾條流撞在同一條上行是常態，1:1 的頻寬一樣會塞。', '解法是增加熵（每條連線多開幾個 QP，而且雜湊要把埠算進去）、讓交換器看負載挑路（DLB 的 flowlet），或用 rail 的接法讓流量不必經過 Spine。'],
   },
 ];
