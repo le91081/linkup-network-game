@@ -5343,7 +5343,7 @@ export function runningConfig(state, dev) {
     // PPPoE 的實體介面：位址、NAT、MTU 都在 Dialer 上
     else if (i.mode === 'pppoe' || i.dialPool != null) { l.push(' no ip address', ' pppoe enable group global', ` pppoe-client dial-pool-number ${i.dialPool ?? 1}`); return l; }
     else if (i.bind.t === 'dialer') l.push(...(i.dialer.negotiated ? [' ip address negotiated'] : [' no ip address']));
-    else if (i.ip && parseMask(i.mask) != null) l.push(vst === 'ctx' ? ` ip address ${i.ip}/${parseMask(i.mask)}` : ` ip address ${i.ip} ${fmtMask(parseMask(i.mask))}`);
+    else if (i.ip && parseMask(i.mask) != null) l.push(vst === 'ctx' || isNexus(dev) ? ` ip address ${i.ip}/${parseMask(i.mask)}` : ` ip address ${i.ip} ${fmtMask(parseMask(i.mask))}`);
     else l.push(' no ip address');
     if (i.mpls) l.push(' mpls ip');
     if (i.nvi) l.push(' ip nat enable');

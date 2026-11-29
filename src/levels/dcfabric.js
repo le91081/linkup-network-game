@@ -5,7 +5,8 @@ import { fecAdmin, fecOper } from '../engine/fec.js';
 import { aloneProjection, resetBreaker } from '../engine/power.js';
 import { mount } from '../engine/rack.js';
 import { fmtIp, parseIp } from '../engine/ip.js';
-import { iosSession } from '../engine/ios.js';
+import { iosDirty, iosSession } from '../engine/ios.js';
+import { runPlaybook } from '../engine/automation.js';
 import { fmtSecs, mountOf, parseNfsSrc } from '../engine/ckpt.js';
 import { linkUtil, recompute, settle } from '../engine/sim.js';
 import { hostRoce, jobQps, nxNoDrop } from '../engine/roce.js';
@@ -383,6 +384,163 @@ export const LEVELS98 = [
       s.answers = { nbr: 'est0', boot: 'normal' };
     },
     recap: ['有備援不代表可以隨時拔：維護之前先把流量引走（NX-OS 的 system mode maintenance / BGP isolate），確認沒有流量再動手。', '引流的原理都一樣：設備還連著，但不再發布路由（或變成最差的一條路）。維護完確認鄰居與路由都回來，再把它放回去、存檔。'],
+  },
+  {
+    id: 'l201', chapter: 21, title: '一次上線八台 Leaf', subtitle: '設定從資料與範本產生：先 --check、先套一台再全部、上線前自動驗證、再跑一次應該什麼都不改',
+    tags: ['Ansible', '範本', 'Jinja2', 'NX-OS', '自動化', 'ZTP', 'Spine-Leaf', 'BGP'],
+    brief: '新的一排機櫃到貨，八台 Leaf 已經上架、接好線。一台一台登入打設定要兩天，而且一定有人打錯。控制主機上已經有同事寫好的 Ansible：資料、範本、playbook 都在。請照變更流程把八台一次上線 —— 同事提醒過：他寫完還沒有實際跑過。',
+    given: [
+      ['新的一排機櫃', 'leaf1 – leaf8：線都接好了。ZTP 只給了主機名稱、管理埠的位址（10.99.0.11 – 18）與帳號；兩台 Spine 那一端已經預先設好'],
+      ['控制主機上的檔案', 'inventory.ini（八台與它們的編號 id）· group_vars/leaf.yml（共用的資料）· templates/leaf.j2（範本）· site.yml（套用範本）· validate.yml（上線前的檢查）'],
+      ['位址怎麼算', 'Leaf 編號 n：AS 65100 + n · 伺服器網段 10.1.n.0/24 · 往 Spine-k 的上行 10.0.k.(2n−1)/31'],
+      ['變更流程（規定）', '先 --check · 第一次真的套用只能一台（--limit）· validate.yml 通過才能全部套用 · 最後再跑一次確認 changed=0'],
+      ['既有的機櫃', 'Leaf-A（AS 65109，10.1.9.0/24，上面有 App-A 10.1.9.10）：拿來驗證新的 Leaf 連不連得到'],
+    ],
+    learn: [
+      { t: '為什麼不能一台一台打', d: '八台 Leaf 的設定九成一樣，只有編號、AS、位址不同。手動打八次，一定有一台少一行或抄錯位址，而且很難發現是哪一台。設備到了幾百台，「登入每一台打指令」不再可行，也不安全。' },
+      { t: '資料與範本分開', d: '每一台不一樣的值（編號）寫在資料裡，一樣的結構寫在範本裡，設定檔由兩者算出來。能從編號算出來的值（AS、位址）就不要再手打一次：資料只寫一個地方，才不會這裡改了那裡沒改。要改網路就改資料或範本，不是登入設備去改。' },
+      { t: '先試再做：--check 與 --diff', d: 'ansible-playbook --check 連上每一台、比對現在的設定，算出「會改什麼」但不真的送出去；加 --diff 列出每台會多出哪幾行。連不上的設備、打錯的位址在這一步就會現形，設備一行都還沒被動到。' },
+      { t: '先一台，再全部', d: '範本的錯和手動打錯不一樣：每一台都會錯在同一個地方，影響範圍是整批。所以第一次只套用一台（--limit leaf1），驗證過再放大到全部。這一台叫金絲雀 (canary)：它出事，其他七台還沒有碰。' },
+      { t: '上線前的自動驗證', d: '設定送得進去不代表網路是對的。validate.yml 登入每一台，用 show 指令的輸出檢查結果：BGP 的鄰居都建立了嗎、往別的機櫃是不是兩個下一站。until / retries / delay 讓它等網路收斂再判斷。人眼看八台會漏，程式不會。' },
+      { t: '冪等：再跑一次應該什麼都不改', d: '模組先看設備現在的設定，只送出還沒有的那幾行。全部套用之後再跑一次，PLAY RECAP 應該全部是 changed=0：表示設備已經和範本一致。如果每跑一次都 changed，通常是範本的寫法和 running-config 的寫法不一樣（縮寫、遮罩的格式）。' },
+      { t: 'ZTP：第一份設定從哪裡來', d: '全新的交換器沒有位址，Ansible 連不上。零接觸佈建（ZTP，Nexus 叫 POAP）：設備開機後用 DHCP 取得管理位址與一個腳本的位置，自己下載最基本的設定（主機名稱、管理位址、帳號）。之後才輪到 Ansible 接手。這一關的八台已經做完這一步。' },
+    ],
+    setup() {
+      const INVENTORY = ['[leaf]', ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => `leaf${n} ansible_host=10.99.0.${n === 7 ? 71 : 10 + n} id=${n}`), '', '[leaf:vars]',
+        'ansible_connection=ansible.netcommon.network_cli', 'ansible_network_os=cisco.nxos.nxos', 'ansible_user=admin', 'ansible_password=Fabric#2026', ''].join('\n');
+      const GROUP_VARS = ['# 整座 fabric 共用的資料。每台 Leaf 自己的編號（id）在 inventory.ini，其他的值都從 id 算出來', 'spine_asn: 65000', 'spines:', '  - { n: 1, name: Spine-1 }', '  - { n: 2, name: Spine-2 }', 'server_vlan: 10', ''].join('\n');
+      const LEAF_J2 = [
+        '{# 一台 Leaf 的設定。id 是這台的編號（inventory.ini），AS、位址都從它算出來 #}',
+        'feature bgp', 'feature interface-vlan', 'vlan {{ server_vlan }}', '  name SERVERS', 'interface Vlan{{ server_vlan }}', '  ip address 10.1.{{ id }}.1/24', '  no shutdown',
+        'interface Ethernet1/1', '  switchport access vlan {{ server_vlan }}', '  spanning-tree port type edge',
+        '{% for s in spines %}', 'interface Ethernet1/{{ 48 + s.n }}', '  description to {{ s.name }}', '  no switchport', '  ip address 10.0.{{ s.n }}.{{ id | int * 2 - 1 }}/31', '{% endfor %}',
+        'router bgp {{ 65100 + id | int }}', '  router-id 10.255.1.{{ id }}', '  address-family ipv4 unicast', '    network 10.1.{{ id }}.0/24',
+        '{% for s in spines %}', '  neighbor 10.0.{{ s.n }}.{{ id | int * 2 - 2 }}', '    remote-as {{ spine_asn }}', '    address-family ipv4 unicast', '{% endfor %}', ''].join('\n');
+      const SITE = ['- name: 新機櫃的 Leaf：從範本產生設定', '  hosts: leaf', '  gather_facts: false', '  tasks:', '    - name: 套用 leaf.j2', '      cisco.nxos.nxos_config:', '        src: leaf.j2', '        save_when: modified', ''].join('\n');
+      const VALIDATE = ['- name: 上線前的檢查', '  hosts: leaf', '  gather_facts: false', '  tasks:',
+        '    - name: BGP 的鄰居關係（等它建立，最多 30 秒）', '      cisco.nxos.nxos_command:', '        commands: show ip bgp summary', '      register: bgp',
+        "      until: \"'BGP router identifier' in bgp.stdout[0] and 'never' not in bgp.stdout[0]\"   # BGP 有起來，而且沒有鄰居的 Up/Down 還是 never", '      retries: 6', '      delay: 5',
+        '    - name: 往既有機櫃（10.1.9.0/24）的路由', '      cisco.nxos.nxos_command:', '        commands: show ip route 10.1.9.0', '      register: route',
+        '    - name: 兩台 Spine 都要用到（兩個下一站）', '      ansible.builtin.assert:', '        that:', "          - \"'10.0.1.' in route.stdout[0]\"", "          - \"'10.0.2.' in route.stdout[0]\"", '        fail_msg: 往 10.1.9.0/24 沒有同時用到兩台 Spine', ''].join('\n');
+      const NEW = [1, 2, 3, 4, 5, 6, 7, 8];
+      const s = makeState([
+        D('n9332', 's1', { name: 'Spine-1', pos: [-5, -8] }), D('n9332', 's2', { name: 'Spine-2', pos: [5, -8] }),
+        ...NEW.map((n) => D('n93180', 'l' + n, { name: 'leaf' + n, host: 'leaf' + n, pos: [-17.5 + n * 3.5, 0] })),
+        D('n93180', 'la', { name: 'Leaf-A', pos: [14.5, 0] }),
+        D('c2960', 'oob', { name: 'OOB-SW', pos: [-2, 8] }),
+        D('pc', 'ctl', {
+          name: 'Ansible 控制主機', pos: [-10, 8], ip: '10.99.0.5',
+          init(d) { d.apps = ['ansible']; d.ansible = { inventory: INVENTORY, playbook: SITE, file: 'site.yml', files: { 'validate.yml': VALIDATE, 'group_vars/leaf.yml': GROUP_VARS, 'templates/leaf.j2': LEAF_J2 }, books: ['validate.yml'] }; },
+        }),
+        D('rack1u', 'appa', { name: 'App-A', host: 'app-a', pos: [14.5, 6], ip: '10.1.9.10', gw: '10.1.9.1' }),
+        D('rack1u', 'app8', { name: 'App-8', host: 'app-8', pos: [10.5, 6], ip: '10.1.8.10', gw: '10.1.8.1' }),
+      ], [
+        ...NEW.flatMap((n) => [[`s1:Eth1/${n}`, `l${n}:Eth1/49`], [`s2:Eth1/${n}`, `l${n}:Eth1/50`], [`l${n}:mgmt0`, `oob:Gi0/${n}`]]),
+        ['s1:Eth1/9', 'la:Eth1/49'], ['s2:Eth1/9', 'la:Eth1/50'], ['ctl:eth0', 'oob:Gi0/10'], ['la:Eth1/1', 'appa:eth0'], ['l8:Eth1/1', 'app8:eth0'],
+      ]);
+      recompute(s);
+      const all = [...NEW, 9];
+      for (const k of [1, 2]) {
+        cfg(s, 's' + k, ['feature bgp', ...all.flatMap((n) => l3(`Ethernet1/${n}`, `10.0.${k}.${n * 2 - 2}/31`)),
+          'router bgp 65000', `router-id 10.255.0.${k}`, 'address-family ipv4 unicast', 'exit', ...all.flatMap((n) => nbr(`10.0.${k}.${n * 2 - 1}`, 65100 + n))]);
+      }
+      cfg(s, 'la', ['feature bgp', 'feature interface-vlan', 'vlan 10', 'name SERVERS', 'exit', 'interface ethernet 1/1', 'switchport access vlan 10', 'spanning-tree port type edge', 'exit', 'interface Vlan10', 'ip address 10.1.9.1/24', 'no shutdown', 'exit',
+        ...l3('Ethernet1/49', '10.0.1.17/31'), ...l3('Ethernet1/50', '10.0.2.17/31'),
+        'router bgp 65109', 'router-id 10.255.1.9', 'address-family ipv4 unicast', 'network 10.1.9.0/24', 'maximum-paths 4', 'exit', ...nbr('10.0.1.16', 65000), ...nbr('10.0.2.16', 65000)]);
+      // 新的 Leaf：ZTP 只給了主機名稱、管理埠的位址與帳號
+      for (const n of NEW) cfg(s, 'l' + n, ['interface mgmt0', `ip address 10.99.0.${10 + n}/24`, 'no shutdown', 'exit', 'username admin privilege 15 secret Fabric#2026']);
+      settle(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'check', label: '加上 --check 跑完，PLAY RECAP 裡 leaf1 那一行寫 changed=1。這時候 leaf1 的設定改了嗎？',
+        tip: '控制主機的「Ansible」分頁勾 --check 執行，再到 leaf1 的 CLI 下 show running-config 看有沒有多出 router bgp。',
+        options: [
+          { v: 'yes', t: '改了：changed 就是已經改完', why: '--check 是檢查模式：模組連上設備、比對現在的設定、算出要下的指令，但不送出去。changed=1 的意思是「真的跑的話會改」。' },
+          { v: 'no', t: '沒有：--check 只算出「會改什麼」，一行都沒有送到設備' },
+          { v: 'half', t: '改了，但還沒有存檔，重新開機就會不見', why: '那是「套用了但 save_when 沒有存檔」的情況。--check 連 running-config 都沒有動。' },
+        ],
+        answer: 'no',
+        explain: '檢查模式下 Ansible 還是會登入每一台（所以連不上的、位址打錯的會現形），但只做比對。changed=1 是預告，不是結果。加上 --diff 可以看到每台會多出哪幾行。',
+      },
+      {
+        type: 'check', label: '照變更流程：第一次真的套用之前跑過 --check，而且第一次只套用一台',
+        test(s) {
+          const a = (s.dyn || {}).ansible || {}, f = a.firstApply;
+          if (!f) return a.checked ? '已經用 --check 試過了。下一步：--limit 填 leaf1，只套用一台' : '還沒有開始：先加 --check 跑一次 site.yml，看它打算改什麼';
+          if (!f.checked) return '第一次真的套用之前沒有先跑 --check：不知道它會改什麼就直接改了。變更流程規定先試再做 —— 按「重置」重新來過';
+          if (f.hosts > 1) return `第一次真的套用就是 ${f.hosts} 台一起：範本如果有錯，${f.hosts} 台會錯在同一個地方。變更流程規定第一次只套用一台（--limit leaf1），驗證過再放大 —— 按「重置」重新來過`;
+          return true;
+        },
+      },
+      {
+        type: 'check', label: '八台 Leaf 都上線：兩台 Spine 的 BGP 鄰居都建立，往既有的機櫃（10.1.9.0/24）有兩個下一站',
+        test(s) {
+          for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) {
+            const d = dev(s, 'l' + n), b = d.rt.bgp;
+            if (!d.bgp || !b) return `leaf${n} 還沒有設定（上面沒有 router bgp）：site.yml 還沒有套用到它${n === 7 ? '。它在 --check 的時候是不是 UNREACHABLE？' : ''}`;
+            const down = b.peers.find((p) => p.state !== 'Established');
+            if (b.peers.length < 2 || down) return `leaf${n} 的 BGP 鄰居還沒有都建立${down ? `（${down.ip}：${down.state}${down.why ? '，' + down.why : ''}）` : ''}`;
+            const hops = d.rt.routes.filter((r) => !r.bad && r.type === 'B' && r.net === parseIp('10.1.9.0') && r.bits === 24).length;
+            if (hops < 2) return `leaf${n} 往 10.1.9.0/24 只有 ${hops} 個下一站：BGP 預設只用一條最佳路徑。範本的 address-family ipv4 unicast 底下少了 maximum-paths —— 八台都錯在同一個地方`;
+          }
+          return true;
+        },
+      },
+      {
+        type: 'check', label: 'validate.yml 對八台都跑過，而且全部通過（failed=0）',
+        test(s) {
+          const runs = (((s.dyn || {}).ansible || {}).runs || []).filter((r) => r.file === 'validate.yml' && !r.check), full = runs.filter((r) => Object.keys(r.recap).length >= 8), last = full[full.length - 1];
+          if (!runs.length) return '還沒有跑過 validate.yml：設定送得進去不代表網路是對的';
+          if (!last) return `validate.yml 只對一部分的 Leaf 跑過（${Object.keys(runs[runs.length - 1].recap).join('、')}）：全部套用之後，把 --limit 清空再對八台跑一次`;
+          const bad = Object.entries(last.recap).filter(([, r]) => r.failed || r.unreachable).map(([h]) => h);
+          return bad.length ? `最後一次對八台跑 validate.yml，有 ${bad.length} 台沒有通過：${bad.join('、')}` : true;
+        },
+      },
+      { type: 'ping', from: 'app8', ip: '10.1.9.10', label: '新機櫃的伺服器 App-8 連得到既有機櫃的 App-A（10.1.9.10）' },
+      {
+        type: 'check', label: '再跑一次 site.yml，八台都是 changed=0，而且設定都存檔了',
+        test(s) {
+          const runs = (((s.dyn || {}).ansible || {}).runs || []).filter((r) => r.file === 'site.yml' && !r.check), full = runs.filter((r) => Object.keys(r.recap).length >= 8), last = full[full.length - 1];
+          if (!runs.length) return '還沒有套用 site.yml';
+          if (!last) return 'site.yml 還沒有對八台一起執行過：leaf1 驗證通過之後，把 --limit 清空再跑';
+          const hosts = Object.entries(last.recap), bad = hosts.filter(([, r]) => r.failed || r.unreachable).map(([h]) => h);
+          if (bad.length) return `最後一次對八台跑 site.yml，有 ${bad.length} 台失敗：${bad.join('、')}`;
+          const chg = hosts.filter(([, r]) => r.changed).map(([h]) => h);
+          if (chg.length) return `最後一次對八台跑 site.yml，還有 ${chg.length} 台是 changed（${chg.join('、')}）：再跑一次。全部是 changed=0，才表示設備已經和範本一致`;
+          const dirty = [1, 2, 3, 4, 5, 6, 7, 8].find((n) => iosDirty(s, dev(s, 'l' + n)));
+          return dirty ? `leaf${dirty} 的設定還沒有存檔（running-config 和 startup-config 不一樣）：site.yml 的 save_when: modified 會存，再跑一次` : true;
+        },
+      },
+      {
+        type: 'ask', id: 'blast', label: '範本少了一行，和手動設定時漏打一行，後果差在哪裡？',
+        tip: '把 validate.yml 對 leaf1 跑一次，想想如果一開始就八台一起套用會怎樣。',
+        options: [
+          { v: 'none', t: '沒有差別：都是一台設備少一行', why: '手動漏打只影響那一台；範本是每一台都照它產生。' },
+          { v: 'all', t: '範本的錯會出現在每一台：影響範圍是整批，所以要先套一台、驗證過再放大' },
+          { v: 'safe', t: '範本比較安全：錯了 Ansible 會自動改回來', why: 'Ansible 只是照範本把設備變成那個樣子。範本錯了，它會很有效率地把每一台都變成錯的。' },
+        ],
+        answer: 'all',
+        explain: '自動化把一致性放大，也把錯誤放大：一份錯的範本可以在幾分鐘內讓整排機櫃錯在同一個地方。所以變更要分批（先一台、再一排、再全部），每一批之間用自動驗證把關。',
+      },
+    ],
+    hints: [
+      '控制主機的「Ansible」分頁：先勾 --check 執行 site.yml。leaf7 是 UNREACHABLE —— inventory.ini 裡它的 ansible_host 打成 10.99.0.71，應該是 10.99.0.17。改好再跑一次 --check（加 --diff 可以看到每台會多出哪幾行）。',
+      '取消 --check，--limit 填 leaf1 執行 site.yml：只有 leaf1 被設定。接著點 validate.yml、一樣 --limit leaf1 執行：最後一個 task 失敗，往 10.1.9.0/24 只有一個下一站。範本 templates/leaf.j2 的 address-family ipv4 unicast 底下少了「    maximum-paths 4」（和 network 那一行對齊）。補上之後 site.yml、validate.yml 再對 leaf1 各跑一次。',
+      'leaf1 通過之後把 --limit 清空：site.yml 對八台執行，再跑 validate.yml，八台都要 failed=0。最後 site.yml 再跑一次，PLAY RECAP 全部是 changed=0。',
+    ],
+    solve(s) {
+      const a = dev(s, 'ctl').ansible;
+      a.inventory = a.inventory.split('10.99.0.71').join('10.99.0.17');
+      a.files['templates/leaf.j2'] = a.files['templates/leaf.j2'].split('    network 10.1.{{ id }}.0/24\n').join('    network 10.1.{{ id }}.0/24\n    maximum-paths 4\n');
+      const run = (o = {}) => runPlaybook(s, 'ctl', { inventory: a.inventory, playbook: o.book ? a.files[o.book] : a.playbook, file: o.book || a.file, files: a.files, check: !!o.check, limit: o.limit || '' });
+      run({ check: true });
+      run({ limit: 'leaf1' }); run({ book: 'validate.yml', limit: 'leaf1' });
+      run(); run({ book: 'validate.yml' }); run();
+      s.answers = { check: 'no', blast: 'all' };
+    },
+    recap: ['設定從資料與範本產生：每台不一樣的只有資料，能算出來的值不要手打第二次。', '自動化把錯誤也放大：先 --check、先套一台、用自動驗證把關，最後再跑一次確認 changed=0。'],
   },
   {
     id: 'l192', chapter: 22, title: 'Rail 接錯了', subtitle: 'GPU 叢集的後端網路：每張 GPU 一條 rail、用 LLDP 對線、整條路的 MTU',

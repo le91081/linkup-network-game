@@ -107,12 +107,13 @@ export function ansibleCmd(app, dev, line, print) {
   const sw = shellWords(line);
   if (sw.err) { print(`-bash: ${sw.err}`, 'bad'); return; }
   const w = sw.words.slice(1);
-  const o = { check: false, verbose: false, limit: '' };
+  const o = { check: false, verbose: false, diff: false, limit: '' };
   let inv = null, book = null, syntax = false;
   for (let i = 0; i < w.length; i++) {
     const x = w[i];
     if (x === '-i' || x === '--inventory') inv = w[++i];
     else if (x === '-C' || x === '--check') o.check = true;
+    else if (x === '-D' || x === '--diff') o.diff = true;
     else if (/^-v+$/.test(x) || x === '--verbose') o.verbose = true;
     else if (x === '-l' || x === '--limit') o.limit = w[++i] || '';
     else if (x === '--syntax-check') syntax = true;
@@ -120,11 +121,13 @@ export function ansibleCmd(app, dev, line, print) {
     else book = x;
   }
   if (!book) { print('usage: ansible-playbook [-h] [--version] [-v] [-i INVENTORY] [--check] [--limit SUBSET] playbook [playbook ...]', 'dim'); print('ansible-playbook: error: the following arguments are required: playbook', 'bad'); return; }
-  if (book !== a.file) { print(`ERROR! the playbook: ${book} could not be found`, 'bad'); print(`  ↳ 這台主機上的 playbook 是 ${a.file}（用 ls 看看）`, 'hint'); return; }
+  const books = [a.file, ...(a.books || []).filter((b) => b in (a.files || {}))];
+  if (!books.includes(book)) { print(`ERROR! the playbook: ${book} could not be found`, 'bad'); print(`  ↳ 這台主機上的 playbook 是 ${books.join('、')}（用 ls 看看）`, 'hint'); return; }
+  o.book = book;
   if (inv == null) { print('[WARNING]: No inventory was parsed, only implicit localhost is available', 'warn'); print('[WARNING]: provided hosts list is empty, only localhost is available. Note that the implicit localhost does not match \'all\'', 'warn'); print('  ↳ 要用 -i inventory.ini 指定 inventory', 'hint'); return; }
   if (!['inventory.ini', 'inventory', 'hosts', 'hosts.ini'].includes(inv)) { print(`[WARNING]: Unable to parse /home/netops/${inv} as an inventory source`, 'warn'); print('  ↳ inventory 的檔名是 inventory.ini', 'hint'); return; }
   if (syntax) {
-    try { parseYaml(a.playbook); print(''); print(`playbook: ${a.file}`); } catch (e) { yamlErrorText(e, a.file).forEach((l, n) => print(l, n === 0 ? 'bad' : 'pre')); }
+    try { parseYaml(book === a.file ? a.playbook : a.files[book]); print(''); print(`playbook: ${book}`); } catch (e) { yamlErrorText(e, book).forEach((l, n) => print(l, n === 0 ? 'bad' : 'pre')); }
     return;
   }
   const r = ansibleRun(app, dev.id, o);
@@ -161,16 +164,30 @@ export function netconfCmd(app, dev, line, print) {
 /** Linux 控制主機上的幾個檔案指令 */
 export function fileCmd(dev, c, args, print) {
   const a = dev.ansible;
-  const files = { 'inventory.ini': a.inventory, [a.file]: a.playbook };
-  if (c === 'ls') { print(Object.keys(files).join('  ')); return true; }
+  const files = { 'inventory.ini': a.inventory, [a.file]: a.playbook, ...(a.files || {}) };
+  if (c === 'ls') {
+    // 目錄（templates/、group_vars/）只列名字；ls <目錄> 列裡面的檔案
+    const dir = (args.find((x) => !x.startsWith('-')) || '').replace(/\/+$/, '');
+    const names = Object.keys(files);
+    if (dir && dir !== '.') {
+      const inside = names.filter((n) => n.startsWith(dir + '/')).map((n) => n.slice(dir.length + 1));
+      if (inside.length) print(inside.join('  '));
+      else if (names.includes(dir)) print(dir);
+      else print(`ls: cannot access '${dir}': No such file or directory`, 'bad');
+      return true;
+    }
+    print([...new Set(names.map((n) => (n.includes('/') ? n.split('/')[0] : n)))].sort().join('  '));
+    return true;
+  }
   if (c === 'cat' || c === 'less' || c === 'more') {
     if (!args[0]) { print(`${c}: missing operand`, 'bad'); return true; }
+    if (Object.keys(files).some((n) => n.startsWith(args[0].replace(/\/+$/, '') + '/'))) { print(`${c}: ${args[0]}: Is a directory`, 'bad'); return true; }
     if (!(args[0] in files)) { print(`${c}: ${args[0]}: No such file or directory`, 'bad'); return true; }
     for (const l of files[args[0]].replace(/\n$/, '').split('\n')) print(l, 'pre');
     return true;
   }
   if (c === 'ansible' && args[0] === '--version') { ['ansible [core 2.16.3]', '  config file = /home/netops/ansible.cfg', '  python version = 3.11.6', '  jinja version = 3.1.3', '  libyaml = True'].forEach((l) => print(l, 'pre')); return true; }
-  if (c === 'ansible-galaxy' && args[0] === 'collection' && args[1] === 'list') { ['# /home/netops/.ansible/collections/ansible_collections', 'Collection        Version', '----------------- -------', 'ansible.netcommon 6.1.1', 'ansible.utils     3.1.0', 'cisco.ios         8.0.0'].forEach((l) => print(l, 'pre')); return true; }
+  if (c === 'ansible-galaxy' && args[0] === 'collection' && args[1] === 'list') { ['# /home/netops/.ansible/collections/ansible_collections', 'Collection        Version', '----------------- -------', 'ansible.netcommon 6.1.1', 'ansible.utils     3.1.0', 'cisco.ios         8.0.0', 'cisco.nxos        8.1.0'].forEach((l) => print(l, 'pre')); return true; }
   return false;
 }
 

@@ -139,6 +139,9 @@ h1, h2, h3, p { margin: 0; }
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 3px; gap: 3px; border-radius: 11px; background: rgba(6, 10, 22, 0.6); border: 1px solid var(--line); }
 .seg button { height: 30px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-weight: 600; font-size: 12.5px; }
 .seg button:hover { color: var(--text); }
+/* 檔案很多的時候（Ansible 控制主機的變數檔、範本）：換行排，每個按鈕照字數的寬度 */
+.seg.wrap { display: flex; flex-wrap: wrap; }
+.seg.wrap button { flex: 1 1 auto; padding: 0 10px; font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
 /* 證照地圖：六張證照排成兩列 */
 .seg.certs { grid-auto-flow: row; grid-template-columns: repeat(3, 1fr); }
 .seg.certs button { height: auto; min-height: 30px; padding: 5px 8px; line-height: 1.3; }

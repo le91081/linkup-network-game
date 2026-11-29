@@ -17,10 +17,18 @@ export const CLOUD = [
     see: ['restconf', 'config-mgmt'],
   },
   {
-    id: 'ansible', t: 'Ansible', en: 'Ansible', cat: 'cloud', keys: ['Ansible', 'playbook', '冪等'], tags: ['Ansible', 'YAML', 'playbook', '冪等', 'network_cli'],
+    id: 'ansible', t: 'Ansible', en: 'Ansible', cat: 'cloud', keys: ['Ansible', 'playbook', '冪等', 'Jinja2', 'nxos_config', 'ios_config', '--check'], tags: ['Ansible', 'YAML', 'playbook', '冪等', 'network_cli', '範本', 'Jinja2'],
     sum: '用 YAML 寫的 playbook 描述「設備應該是什麼樣子」，Ansible 透過 SSH 連上去，只改不一樣的地方：同一個 playbook 跑幾次結果都一樣（冪等）。',
-    body: ['不用在設備上裝代理程式（agentless）。網路設備用 network_cli 連線，例如 ios_config 模組；執行結果 changed 表示這次真的改了東西，ok 表示本來就對了。YAML 的縮排很重要。'],
-    see: ['restconf', 'terraform', 'config-mgmt'],
+    body: ['不用在設備上裝代理程式（agentless）。網路設備用 network_cli 連線，例如 ios_config 模組；執行結果 changed 表示這次真的改了東西，ok 表示本來就對了。YAML 的縮排很重要。',
+      '設備多了之後，設定不再一台一台寫：每台不一樣的值放在資料裡（inventory 的主機變數、group_vars、host_vars），一樣的結構寫成 Jinja2 範本，設定由兩者算出來。nxos_config / ios_config 的 src: 指定範本：先在控制主機上算成設定，再和設備的 running-config 逐行比對，只送出還沒有的那幾行。',
+      '先試再做：--check 只算出會改什麼、不送出去，--diff 列出每台會多哪幾行，--limit 只對一部分的主機。範本的錯會出現在每一台，所以第一次只套一台，用另一個 playbook（show 指令加 assert）自動驗證，通過再放大。'],
+    pit: ['範本的寫法和 running-config 的寫法不一樣（縮寫、遮罩的格式、多一個空白）：每跑一次都 changed，永遠不冪等。', 'inventory 的值都是字串：拿來做加減要先 | int，不然是「字串加數字」的錯誤。', '沒有先 --check、也沒有先套一台就全部套用：一份錯的範本幾分鐘內讓整排機櫃錯在同一個地方。', 'ansible_network_os 和設備實際的作業系統不合（Nexus 寫成 ios）：連得上，但等不到預期的提示字元，最後是 command timeout。', '設定送進去就當成完成：沒有驗證鄰居關係與路由，也沒有再跑一次確認 changed=0。'],
+    cmd: [
+      { v: '控制主機', c: ['ansible-playbook -i inventory.ini site.yml --check --diff', 'ansible-playbook -i inventory.ini site.yml --limit leaf1', 'ansible-playbook -i inventory.ini validate.yml --limit leaf1', 'ansible-playbook -i inventory.ini site.yml'] },
+      { v: 'playbook（NX-OS）', c: ['- hosts: leaf', '  gather_facts: false', '  tasks:', '    - cisco.nxos.nxos_config:', '        src: leaf.j2', '        save_when: modified'] },
+      { v: '範本（Jinja2）', c: ['router bgp {{ 65100 + id | int }}', '{% for s in spines %}', '  neighbor 10.0.{{ s.n }}.{{ id | int * 2 - 2 }}', '    remote-as {{ spine_asn }}', '{% endfor %}'] },
+    ],
+    see: ['restconf', 'terraform', 'config-mgmt', 'ops-scale', 'dc-bgp'],
   },
   {
     id: 'terraform', t: 'Terraform 與 IaC', en: 'Terraform / Infrastructure as Code', cat: 'cloud', keys: ['Terraform', 'IaC', '基礎架構即程式碼', 'drift', 'terraform plan'], tags: ['Terraform', 'IaC', 'drift'],

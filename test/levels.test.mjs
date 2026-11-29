@@ -1,5 +1,6 @@
 // 自動驗證：每個關卡「初始狀態不會過關」且「套用參考解法後全部目標通過」
 import { LEVELS } from '../src/levels/index.js';
+import '../src/ui/cli.js'; // show 指令的輸出在 UI 那一層：先載入，Ansible 的 nxos_command 才拿得到（和在瀏覽器裡一樣）
 import { recompute as recomputeNow, settle, advance, pendingOf, evaluate, transact } from '../src/engine/sim.js';
 
 // 引擎有模擬時鐘：改完設定之後，STP、OSPF、VRRP 都需要時間收斂。
@@ -7490,6 +7491,180 @@ console.log('\nAI 資料中心：儲存節點、NFS 掛載、checkpoint 的寫�
     ok(Object.keys(s.rt.ckpt).length === 0 && !s.flows[0].rt.sat && !(sim.linkUtil(s, 'fe', 'Eth1/9').mbps > 3001), '工作沒有在寫 checkpoint：前端只剩登入節點的流量');
     delete s.ckpt; settle(s);
     ok(s.rt.ckpt === undefined, '沒有訓練工作的關卡：不會多出 checkpoint 的結果');
+  }
+}
+
+console.log('\n自動化：Jinja2 範本、階層式設定的比對、NX-OS 的 Ansible 模組');
+{
+  const sim = await import('../src/engine/sim.js');
+  const J = await import('../src/engine/jinja.js');
+  const A = await import('../src/engine/automation.js');
+  const { runningConfig, iosDirty } = await import('../src/engine/ios.js');
+  const { ansibleCmd, fileCmd } = await import('../src/ui/term-auto.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const R = (text, vars) => J.renderTemplate(text, vars, A.evalExpr, A.cond);
+  const err = (fn) => { try { fn(); return ''; } catch (e) { return e.message; } };
+  {
+    // 範本
+    ok(R('hostname {{ name }}\nvlan {{ v }}\n', { name: 'leaf1', v: 10 }) === 'hostname leaf1\nvlan 10' && R('{# 註解 #}\na\n  {# 行內 #}b {{ x }}\n', { x: 1 }) === 'a\n  b 1',
+      '{{ 變數 }} 換成值；只有註解的那一行整行拿掉');
+    const t = '{% for s in spines %}\ninterface Ethernet1/{{ 48 + s.n }}\n  description {{ loop.index }}/{{ loop.length }}{% if loop.first %} first{% endif %}{% if loop.last %} last{% endif %}\n{% endfor %}\nend';
+    ok(R(t, { spines: [{ n: 1 }, { n: 2 }] }) === 'interface Ethernet1/49\n  description 1/2 first\ninterface Ethernet1/50\n  description 2/2 last\nend',
+      '{% for %}：每一圈有 loop.index / first / last；只有區塊標籤的那一行不留空行');
+    const c = '{% if role == "spine" %}\nspine\n{% elif role == "leaf" %}\nleaf {{ id }}\n{% else %}\nother\n{% endif %}';
+    ok(R(c, { role: 'spine' }) === 'spine' && R(c, { role: 'leaf', id: 3 }) === 'leaf 3' && R(c, { role: 'x' }) === 'other' && R('{% for k in d %}\n{{ k }}\n{% endfor %}', { d: { a: 1, b: 2 } }) === 'a\nb', '{% if %} / {% elif %} / {% else %}；for 跑字典是跑它的鍵');
+    ok(/Jinja was looking for the following tags: 'endfor'/.test(err(() => R('{% for x in l %}\n{{ x }}', { l: [1] }))) && /'endif'/.test(err(() => R('{% if a %}\nx', { a: 1 }))) && /unknown tag 'endfor'/.test(err(() => R('x\n{% endfor %}', {})))
+      && /unknown tag 'macro'/.test(err(() => R('{% macro x() %}', {}))) && /'nope' is undefined/.test(err(() => R('{{ nope }}', {}))) && /'int' object is not iterable/.test(err(() => R('{% for x in n %}{% endfor %}', { n: 5 })))
+      && /expected 'end of print statement'/.test(err(() => R('a {{ b', { b: 1 }))) && J.checkTemplate('{% for x in l %}\n').line === 1 && J.checkTemplate('{% for x in l %}\n{% endfor %}') === null,
+      '範本的錯誤：少了 endfor / endif、多出來的 endfor、不認得的標籤、變數沒有定義、for 的對象不是清單、{{ 沒有結束');
+    // 運算
+    const ev = (e, v) => A.evalExpr(e, v);
+    ok(ev('65100 + id | int', { id: '3' }) === 65103 && ev('id | int * 2 - 1', { id: '3' }) === 5 && ev('id | int * 2 - 2', { id: '1' }) === 0 && ev("'10.0.' ~ k ~ '.1'", { k: 2 }) === '10.0.2.1' && ev("'a' + 'b'", {}) === 'ab' && ev('a - b', { a: 5, b: 2 }) === 3,
+      '運算：加、減、乘（filter 比運算優先）、~ 接字串');
+    ok(/can only concatenate str \(not "int"\) to str/.test(err(() => ev("'10.0.' + k", { k: 2 }))) && /unsupported operand type\(s\) for \+: 'int' and 'str'/.test(err(() => ev('65100 + id', { id: '3' })))
+      && ev('hosts.sw-c.vlan', { hosts: { 'sw-c': { vlan: 7 } } }) === 7 && ev("x | default('a - b')", {}) === 'a - b',
+      '字串加數字是錯的（inventory 的值都是字串，要 | int）；名稱裡的連字號、引號裡的運算子不會被當成運算');
+  }
+  {
+    // 階層式的比對
+    const run = ['hostname leaf1', 'feature bgp', '!', 'interface Ethernet1/49', ' description to Spine-1', ' no switchport', ' ip address 10.0.1.1/31', '!', 'router bgp 65101', '  router-id 10.255.1.1', '  address-family ipv4 unicast', '    network 10.1.1.0/24',
+      '  neighbor 10.0.1.0', '    remote-as 65000', '    address-family ipv4 unicast', 'end'];
+    const d = (cand) => J.configDiff(J.configTree(run), J.configTree(cand));
+    ok(J.configTree(run).length === 5 && J.configTree(run)[3].kids[1].kids[0].line === 'network 10.1.1.0/24' && d(['feature bgp', 'interface Ethernet1/49', '  no switchport', '  ip address 10.0.1.1/31']).length === 0,
+      '設定切成樹（縮排幾格都可以，! 與空行略過）；範本要的都有了就什麼都不送');
+    const a = d(['router bgp 65101', '  address-family ipv4 unicast', '    network 10.1.1.0/24', '    maximum-paths 4', '  neighbor 10.0.1.0', '    remote-as 65000', '  neighbor 10.0.2.0', '    remote-as 65000', '    address-family ipv4 unicast', 'vlan 10', '  name SERVERS']);
+    ok(a.join('|') === 'router bgp 65101|address-family ipv4 unicast|maximum-paths 4|router bgp 65101|neighbor 10.0.2.0|remote-as 65000|address-family ipv4 unicast|vlan 10|name SERVERS'
+      && a.pretty.join('|') === 'router bgp 65101|  address-family ipv4 unicast|    maximum-paths 4|  neighbor 10.0.2.0|    remote-as 65000|    address-family ipv4 unicast|vlan 10|  name SERVERS',
+      '少的那幾行連同上層一起送（換一個分支就從最上層重新進去）；給人看的版本照階層縮排、上層只印一次');
+    ok(d(['interface Ethernet1/49', '  ip address 10.0.1.1 255.255.255.254']).join('|') === 'interface Ethernet1/49|ip address 10.0.1.1 255.255.255.254' && J.nestLines(['router bgp 1', 'address-family ipv4 unicast'], ['maximum-paths 4']).join('|') === 'router bgp 1| address-family ipv4 unicast|  maximum-paths 4',
+      '寫法和 running-config 不一樣（遮罩的格式）就會被當成沒有：每跑一次都再送一次');
+  }
+  const fresh = () => {
+    const lv = LEVELS.find((x) => x.id === 'l201'), s = lv.setup(), a = s.devices.ctl.ansible;
+    const run = (o = {}) => A.runPlaybook(s, 'ctl', { inventory: a.inventory, playbook: o.pb ?? (o.book ? a.files[o.book] : a.playbook), file: o.book || a.file, files: a.files, check: !!o.check, diff: !!o.diff, verbose: !!o.verbose, limit: o.limit || '' });
+    const text = (r) => r.lines.map((l) => l.t).join('\n');
+    const fixInv = () => { a.inventory = a.inventory.split('10.99.0.71').join('10.99.0.17'); };
+    const fixTpl = () => { a.files['templates/leaf.j2'] = a.files['templates/leaf.j2'].split('    network 10.1.{{ id }}.0/24\n').join('    network 10.1.{{ id }}.0/24\n    maximum-paths 4\n'); };
+    const ev = () => sim.evaluate(s, lv.objectives);
+    return { lv, s, a, run, text, fixInv, fixTpl, passes: () => ev().map((r) => (r.pass ? 1 : 0)).join(''), why: (n) => ev()[n].reason || '' };
+  };
+  {
+    // --check 與 --diff：一行都沒有送到設備
+    const { s, run, text, passes, why } = fresh();
+    ok(/^interface mgmt0\n(?: .*\n)* ip address 10\.99\.0\.11\/24$/m.test(runningConfig(s, s.devices.l1).join('\n')) && !s.devices.l1.bgp && passes() === '0000000' && /還沒有開始：先加 --check/.test(why(1)),
+      '開場：新的 Leaf 只有管理埠的位址（Nexus 的 running-config 用 10.99.0.11/24 的寫法）；七個目標都還沒過');
+    const r = run({ check: true, diff: true }), t = text(r);
+    ok(r.rc === 4 && r.recap.leaf1.changed === 1 && r.recap.leaf7.unreachable === 1 && /fatal: \[leaf7\]: UNREACHABLE!/.test(t) && /Timeout connecting to 10\.99\.0\.71/.test(t) && !s.devices.l1.bgp && s.dyn.ansible.checked === true && !s.dyn.ansible.firstApply,
+      '--check：七台是 changed（預告）、leaf7 連不上（inventory 的位址打錯）；設備上什麼都沒變');
+    ok(/^\+router bgp 65101\n\+ {2}router-id 10\.255\.1\.1\n\+ {2}address-family ipv4 unicast\n\+ {4}network 10\.1\.1\.0\/24\n\+ {2}neighbor 10\.0\.1\.0\n\+ {4}remote-as 65000\n\+ {4}address-family ipv4 unicast\n\+ {2}neighbor 10\.0\.2\.0$/m.test(t)
+      && (t.match(/^\+router bgp 65101$/gm) || []).length === 1 && /^\+ {2}ip address 10\.0\.2\.15\/31$/m.test(t) && /共 28 行，加 --diff 列出全部/.test(t) && !/maximum-paths/.test(t) && /已經用 --check 試過了。下一步：--limit 填 leaf1/.test(why(1)),
+      '--diff：照階層列出每台會多出哪幾行（leaf8 的位址是從 id 算出來的）');
+  }
+  {
+    // 沒有照流程
+    const a = fresh();
+    a.fixInv(); a.run();
+    ok(a.s.dyn.ansible.firstApply.hosts === 8 && a.s.dyn.ansible.firstApply.checked === false && /第一次真的套用之前沒有先跑 --check/.test(a.why(1)), '沒有 --check 就直接套用：流程那一項過不了');
+    const b = fresh();
+    b.fixInv(); b.run({ check: true }); b.run(); sim.settle(b.s);
+    ok(b.s.dyn.ansible.firstApply.hosts === 8 && /第一次真的套用就是 8 台一起：範本如果有錯，8 台會錯在同一個地方/.test(b.why(1)) && /leaf1 往 10\.1\.9\.0\/24 只有 1 個下一站.*八台都錯在同一個地方/.test(b.why(2)),
+      '有 --check 但第一次就八台一起：範本的錯出現在每一台');
+  }
+  {
+    // 照流程：一台 → 驗證失敗 → 修範本 → 一台 → 八台
+    const { s, run, text, fixInv, fixTpl, passes, why } = fresh();
+    fixInv(); run({ check: true });
+    let r = run({ limit: 'leaf1' });
+    ok(r.rc === 0 && r.recap.leaf1.changed === 1 && Object.keys(r.recap).length === 1 && s.devices.l1.bgp.asn === 65101 && !s.devices.l2.bgp && s.dyn.ansible.firstApply.hosts === 1 && s.dyn.ansible.firstApply.checked && !iosDirty(s, s.devices.l1)
+      && /^interface Ethernet1\/49\n description to Spine-1\n no switchport\n ip address 10\.0\.1\.1\/31$/m.test(runningConfig(s, s.devices.l1).join('\n')),
+      '--limit leaf1：只有 leaf1 被設定，而且存檔了（save_when: modified）');
+    r = run({ limit: 'leaf1' });
+    ok(r.recap.leaf1.changed === 0 && r.recap.leaf1.ok === 1 && /^ok: \[leaf1\]$/m.test(text(r)), '再跑一次：ok、changed=0（冪等）');
+    const t0 = s.clock;
+    r = run({ book: 'validate.yml', limit: 'leaf1' });
+    ok(r.rc === 2 && (text(r).match(/FAILED - RETRYING: \[leaf1\]: BGP 的鄰居關係（等它建立，最多 30 秒） \(\d retries left\)\./g) || []).length === 2 && r.waited === 10 && s.clock === t0 + 10
+      && /"msg": "往 10\.1\.9\.0\/24 沒有同時用到兩台 Spine"/.test(text(r)) && r.recap.leaf1.failed === 1 && r.recap.leaf1.ok === 2,
+      'validate.yml：until / retries 等 BGP 建立（模擬的時間真的走了 10 秒）；最後的 assert 抓到只有一個下一站');
+    ok(passes() === '0100000' && /validate\.yml 只對一部分的 Leaf 跑過（leaf1）/.test(why(3)), '流程那一項過了；其他的還沒有');
+    fixTpl();
+    r = run({ check: true, diff: true, limit: 'leaf1' });
+    ok(/^changed: \[leaf1\]\n\+router bgp 65101\n\+ {2}address-family ipv4 unicast\n\+ {4}maximum-paths 4\n/m.test(text(r)) && /router bgp 65101 \/ address-family ipv4 unicast \/ maximum-paths 4$/m.test(text(r)), '補上 maximum-paths 之後 --check --diff：只多那一行（連同它的上層）');
+    run({ limit: 'leaf1' });
+    r = run({ book: 'validate.yml', limit: 'leaf1' });
+    ok(r.rc === 0 && r.recap.leaf1.ok === 3 && /All assertions passed/.test(text(r)), 'leaf1 驗證通過');
+    r = run();
+    ok(r.rc === 0 && Object.values(r.recap).filter((x) => x.changed).length === 7 && r.recap.leaf1.changed === 0 && s.devices.l8.bgp.asn === 65108 && s.devices.l8.rt.routes.filter((x) => x.type === 'B' && !x.bad && x.net === parseIp('10.1.9.0')).length === 0, '對八台執行：leaf1 已經好了（ok），其他七台 changed');
+    ok(/最後一次對八台跑 site\.yml，還有 7 台是 changed/.test(why(5)), '還要再跑一次確認 changed=0');
+    r = run({ book: 'validate.yml' });
+    ok(r.rc === 0 && Object.values(r.recap).every((x) => x.ok === 3 && !x.failed) && s.devices.l8.rt.routes.filter((x) => x.type === 'B' && !x.bad && x.net === parseIp('10.1.9.0')).length === 2, 'validate.yml 對八台都通過：每台往既有的機櫃都是兩個下一站');
+    r = run();
+    ok(Object.values(r.recap).every((x) => x.changed === 0 && x.ok === 1) && [1, 2, 3, 4, 5, 6, 7, 8].every((n) => !iosDirty(s, s.devices['l' + n])), '再跑一次 site.yml：八台都是 changed=0，設定都存檔了');
+    s.answers = { check: 'no', blast: 'all' };
+    ok(passes() === '1111111', '21-6：七個目標都通過');
+    run({ book: 'validate.yml', limit: 'leaf2' }); run({ limit: 'leaf3' });
+    ok(passes() === '1111111', '之後再對單一台跑不影響結果（看的是最後一次對八台跑的）');
+    s.answers = { check: 'yes', blast: 'safe' };
+    ok(passes() === '0111110', '兩題觀察題答錯');
+    // nxos_config 的 lines / parents、nxos_command、facts
+    const pb = (tasks, extra = '') => `- hosts: leaf\n${extra}  tasks:\n${tasks}`;
+    r = run({ limit: 'leaf1', pb: pb('    - cisco.nxos.nxos_config:\n        lines:\n          - maximum-paths 8\n        parents:\n          - router bgp 65101\n          - address-family ipv4 unicast\n', '  gather_facts: false\n') });
+    ok(r.recap.leaf1.changed === 1 && s.devices.l1.bgp.maxPaths === 8 && iosDirty(s, s.devices.l1), 'nxos_config 的 lines + parents（兩層）：送出去了；沒有 save_when 就不存檔');
+    r = run({ limit: 'leaf1', pb: pb('    - cisco.nxos.nxos_config:\n        lines:\n          - maximum-paths 8\n        parents:\n          - router bgp 65101\n          - address-family ipv4 unicast\n        save_when: modified\n', '  gather_facts: false\n') });
+    ok(r.recap.leaf1.changed === 1 && !iosDirty(s, s.devices.l1), '再跑一次：設定沒有要改的，但 save_when: modified 發現還沒存檔，存了（所以是 changed）');
+    r = run({ limit: 'leaf1', pb: pb('    - cisco.nxos.nxos_command:\n        commands: configure terminal\n', '  gather_facts: false\n') });
+    ok(/nxos_command does not support running config mode commands\. {2}Please use nxos_config instead/.test(text(r)), 'nxos_command 不能下設定模式的指令');
+    r = run({ limit: 'leaf1', pb: pb('    - ansible.builtin.debug:\n        var: ansible_net_system\n    - ansible.builtin.debug:\n        var: ansible_net_hostname\n') });
+    ok(/"ansible_net_system": "nxos"/.test(text(r)) && /"ansible_net_hostname": "leaf1"/.test(text(r)) && /^TASK \[Gathering Facts\]/m.test(text(r)), 'Gathering Facts：Nexus 回報 ansible_net_system 是 nxos');
+    r = run({ limit: 'leaf1', pb: pb("    - cisco.nxos.nxos_command:\n        commands: show ip bgp summary\n      register: x\n      until: \"'nope' in x.stdout[0]\"\n      retries: 2\n      delay: 3\n", '  gather_facts: false\n') });
+    ok(/Retries exhausted/.test(text(r)) && /"attempts": 3/.test(text(r)) && /試了 3 次（每次隔 3 秒）/.test(text(r)) && r.waited === 6, 'until 的條件一直不成立：試完次數之後失敗');
+    // 終端機
+    const out = [], P = (l) => out.push(l), app = { state: s, showTrace() {}, tick() {} };
+    fileCmd(s.devices.ctl, 'ls', [], P); fileCmd(s.devices.ctl, 'ls', ['templates'], P); fileCmd(s.devices.ctl, 'cat', ['templates'], P); fileCmd(s.devices.ctl, 'cat', ['group_vars/leaf.yml'], P); fileCmd(s.devices.ctl, 'ls', ['nope'], P);
+    ok(out[0] === 'group_vars  inventory.ini  site.yml  templates  validate.yml' && out[1] === 'leaf.j2' && /Is a directory/.test(out[2]) && out.includes('spine_asn: 65000') && /cannot access 'nope'/.test(out[out.length - 1]), '終端機：ls（目錄只列名字）、ls templates、cat 目錄、cat 變數檔');
+    out.length = 0;
+    ansibleCmd(app, s.devices.ctl, 'ansible-playbook -i inventory.ini validate.yml --limit leaf2', P);
+    ansibleCmd(app, s.devices.ctl, 'ansible-playbook -i inventory.ini site.yml --check --diff -l leaf2', P);
+    ansibleCmd(app, s.devices.ctl, 'ansible-playbook -i inventory.ini nope.yml', P);
+    ansibleCmd(app, s.devices.ctl, 'ansible-playbook -i inventory.ini validate.yml --syntax-check', P);
+    ok(out.some((l) => /^PLAY \[上線前的檢查\]/.test(l)) && out.some((l) => /^leaf2 .* ok=3 /.test(l)) && out.some((l) => /這台主機上的 playbook 是 site\.yml、validate\.yml/.test(l)) && out.includes('playbook: validate.yml'),
+      '終端機：ansible-playbook 可以跑第二個 playbook、--diff、-l；不存在的 playbook 會列出有哪些');
+  }
+  {
+    // inventory 與檔案的錯誤
+    const { s, a, run, text, fixInv } = fresh();
+    fixInv();
+    a.inventory = a.inventory.split('ansible_network_os=cisco.nxos.nxos').join('ansible_network_os=cisco.ios.ios');
+    let r = run({ check: true, limit: 'leaf1' });
+    ok(/network os cisco\.ios\.ios is not supported by cisco\.nxos\.nxos_config/.test(text(r)) && /Nexus 用 cisco\.nxos 的模組/.test(text(r)), 'inventory 寫 cisco.ios.ios 卻用 nxos 的模組：說明要用哪一種');
+    r = run({ check: true, limit: 'leaf1', pb: '- hosts: leaf\n  gather_facts: false\n  tasks:\n    - cisco.ios.ios_config:\n        lines:\n          - feature bgp\n' });
+    ok(/command timeout triggered, timeout value is 30 secs\./.test(text(r)) && /leaf1 跑的是 NX-OS，inventory 卻寫 ansible_network_os=cisco\.ios\.ios/.test(text(r)), 'inventory 說是 IOS、設備其實是 NX-OS：等不到提示字元（command timeout）');
+    a.inventory = a.inventory.split('ansible_network_os=cisco.ios.ios').join('ansible_network_os=junos');
+    ok(/network os junos is not supported/.test(text(run({ check: true, limit: 'leaf1' }))), '不認得的 ansible_network_os');
+    a.inventory = a.inventory.split('ansible_network_os=junos').join('ansible_network_os=cisco.nxos.nxos');
+    r = run({ check: true, limit: 'leaf1', pb: a.playbook.split('src: leaf.j2').join('src: nope.j2') });
+    ok(/Could not find or access 'nope\.j2'/.test(text(r)) && /控制主機上沒有 nope\.j2 這個範本檔/.test(text(r)), 'src 指到不存在的範本');
+    const keep = a.files['templates/leaf.j2'];
+    a.files['templates/leaf.j2'] = keep.split('{% endfor %}\nrouter bgp').join('router bgp');
+    ok(/template error while templating string: .*Jinja was looking for the following tags: 'endfor'/.test(text(run({ check: true, limit: 'leaf1' }))), '範本少了 endfor');
+    a.files['templates/leaf.j2'] = keep.split('{{ spine_asn }}').join('{{ spine_as }}');
+    r = run({ check: true, limit: 'leaf1' });
+    ok(/template error while templating string: 'spine_as' is undefined/.test(text(r)) && /範本 templates\/leaf\.j2 用到的變數沒有定義/.test(text(r)), '範本用到沒有定義的變數');
+    a.files['templates/leaf.j2'] = keep.split('65100 + id | int').join('65100 + id');
+    ok(/unsupported operand type\(s\) for \+: 'int' and 'str'/.test(text(run({ check: true, limit: 'leaf1' }))), 'inventory 的 id 是字串：沒有 | int 就不能拿來加');
+    a.files['templates/leaf.j2'] = keep;
+    const gv = a.files['group_vars/leaf.yml'];
+    a.files['group_vars/leaf.yml'] = gv + '  bad: [\n';
+    r = run({ check: true, limit: 'leaf1' });
+    ok(r.rc === 4 && /group_vars\/leaf\.yml/.test(text(r)), 'group_vars 的 YAML 寫壞了：直接停下來，指出是哪個檔案');
+    a.files['group_vars/leaf.yml'] = gv;
+    r = run({ check: true, limit: 'leaf1', pb: '- hosts: leaf\n  gather_facts: false\n  vars_files:\n    - nope.yml\n  tasks:\n    - ansible.builtin.debug:\n        msg: hi\n' });
+    ok(/ERROR! vars file nope\.yml was not found/.test(text(r)), 'vars_files 指到不存在的檔案');
+    a.files['extra.yml'] = 'server_vlan: 20\n';
+    r = run({ check: true, diff: true, limit: 'leaf1', pb: a.playbook.split('  tasks:').join('  vars_files:\n    - extra.yml\n  tasks:') });
+    ok(/^\+vlan 20$/m.test(text(r)) && /^\+interface Vlan20$/m.test(text(r)), 'vars_files 的值蓋過 group_vars');
+    a.files['host_vars/leaf1.yml'] = 'server_vlan: 30\n';
+    ok(/^\+vlan 30$/m.test(text(run({ check: true, diff: true, limit: 'leaf1' }))) && /^\+vlan 10$/m.test(text(run({ check: true, diff: true, limit: 'leaf2' }))), 'host_vars/<主機>.yml 只影響那一台');
+    void s;
   }
 }
 

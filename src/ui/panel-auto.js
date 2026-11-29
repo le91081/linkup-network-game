@@ -5,6 +5,7 @@ import { fmtIp } from '../engine/ip.js';
 import { restconf, netconf } from '../engine/restconf.js';
 import { runPlaybook, MODULES } from '../engine/automation.js';
 import { parseYaml, YamlError } from '../engine/yaml.js';
+import { checkTemplate } from '../engine/jinja.js';
 import { IOS_XE, iosSession, hostName } from '../engine/ios.js';
 import { inventory, tplVars, tplLatest, tplCommit, tplDeploy } from '../engine/dnac.js';
 import { iosRun } from './cli.js';
@@ -287,7 +288,9 @@ const CLS = { head: 'cmd', ok: 'ok', chg: 'warn', bad: 'bad', skip: 'dim', hint:
 export function ansibleRun(app, devId, o = {}) {
   const st = app.state, d = st.devices[devId], a = d.ansible;
   const show = (state, id, sess, line) => { const out = []; iosRun({ state }, id, sess, line, (t) => out.push(t)); return out; };
-  const r = runPlaybook(st, devId, { inventory: a.inventory, playbook: a.playbook, file: a.file, check: !!o.check, verbose: !!o.verbose, limit: o.limit || '', show });
+  // 控制主機上可以有第二個 playbook（a.books 列出 a.files 裡哪幾個是 playbook）；o.book 指定要跑哪一個
+  const book = o.book && o.book !== a.file && (a.books || []).includes(o.book) ? o.book : a.file;
+  const r = runPlaybook(st, devId, { inventory: a.inventory, playbook: book === a.file ? a.playbook : a.files[book], file: book, files: a.files || {}, check: !!o.check, verbose: !!o.verbose, diff: !!o.diff, limit: o.limit || '', show });
   // 畫面上播放一條連線：有失敗的就播失敗的那一條
   const tr = r.traces.find((t) => !t.res.ok) || r.traces[0];
   if (tr) app.showTrace(`${d.name} → ${tr.host}（SSH）`, tr.res.log, tr.res.hops, tr.res);
@@ -302,21 +305,31 @@ export function ansibleTab(ctx, body) {
   const ui = ((app.ansUi ||= {})[dev.id] ||= { file: 'pb', check: false, verbose: false, limit: '', out: null });
   const rerender = () => app.renderPanel();
   body.append(h('p', { class: 'tip', text: 'Ansible 控制主機：inventory 列出受管的設備與登入方式，playbook 用 YAML 描述要的結果。執行時會用 SSH 一台一台登入設備下指令，最後的 PLAY RECAP 列出每台的結果。' }));
-  const key = ui.file === 'inv' ? 'inventory' : 'playbook';
-  const area = h('textarea', { class: 'code ans-edit', rows: 14, spellcheck: 'false', value: a[key], wrap: 'off' });
+  // 其他的檔案（變數檔、範本、第二個 playbook）放在 a.files：ui.file 是 'f:' 加上檔名
+  const extra = Object.keys(a.files || {});
+  if (ui.file.startsWith('f:') && !extra.includes(ui.file.slice(2))) ui.file = 'pb';
+  const fname = ui.file.startsWith('f:') ? ui.file.slice(2) : null;
+  const get = () => (fname ? a.files[fname] : a[ui.file === 'inv' ? 'inventory' : 'playbook']);
+  const put = (v) => { if (fname) a.files[fname] = v; else a[ui.file === 'inv' ? 'inventory' : 'playbook'] = v; };
+  // 要跑哪一個 playbook：正在看的那個檔案是 playbook 就跑它，不然跑上一次選的
+  const books = [a.file, ...(a.books || []).filter((b) => extra.includes(b))];
+  if (ui.file === 'pb') ui.book = a.file; else if (fname && books.includes(fname)) ui.book = fname;
+  if (!books.includes(ui.book)) ui.book = a.file;
+  const area = h('textarea', { class: 'code ans-edit', rows: 14, spellcheck: 'false', value: get(), wrap: 'off' });
   const lint = h('div', { class: 'api-lint' });
   const doLint = () => {
     if (ui.file === 'inv') { lint.replaceChildren(); return; }
+    if (fname && /\.j2$/.test(fname)) { const e = checkTemplate(area.value); lint.replaceChildren(e ? note('warn', `${e.line ? `第 ${e.line} 行：` : ''}${e.message}`) : note('ok', '範本的區塊都有成對（for / endfor、if / endif）')); return; }
     try { parseYaml(area.value); lint.replaceChildren(note('ok', 'YAML 語法正確')); } catch (e) { lint.replaceChildren(note('warn', e instanceof YamlError ? `第 ${e.line} 行第 ${e.col} 欄：${e.message}` : e.message)); }
   };
   area.addEventListener('keydown', (e) => { if (codeKey(area, e)) doLint(); ownKeys(e); });
   area.addEventListener('input', doLint);
-  area.addEventListener('change', () => { a[key] = area.value; ctx.commit(false); });
-  const fileBtn = (id, label) => h('button', { type: 'button', class: ui.file === id ? 'on' : '', onclick: () => { a[key] = area.value; ui.file = id; ctx.commit(false); rerender(); } }, label);
-  const cmd = () => `ansible-playbook -i inventory.ini ${a.file}${ui.check ? ' --check' : ''}${ui.verbose ? ' -v' : ''}${ui.limit ? ' --limit ' + ui.limit : ''}`;
+  area.addEventListener('change', () => { put(area.value); ctx.commit(false); });
+  const fileBtn = (id, label) => h('button', { type: 'button', class: ui.file === id ? 'on' : '', onclick: () => { put(area.value); ui.file = id; ctx.commit(false); rerender(); } }, label);
+  const cmd = () => `ansible-playbook -i inventory.ini ${ui.book}${ui.check ? ' --check' : ''}${ui.diff ? ' --diff' : ''}${ui.verbose ? ' -v' : ''}${ui.limit ? ' --limit ' + ui.limit : ''}`;
   const cmdEl = h('div', { class: 'api-curl mono', text: '$ ' + cmd() });
   const run = () => {
-    a[key] = area.value;
+    put(area.value);
     const r = ansibleRun(app, dev.id, ui);
     ui.out = { cmd: cmd(), lines: r.lines, rc: r.rc };
     ui.scrollToOut = true;
@@ -325,8 +338,9 @@ export function ansibleTab(ctx, body) {
   };
   // 執行鈕放在編輯框上面：編輯框很高，放在下面要捲很久才按得到
   const bar = h('div', { class: 'ans-bar' }, cmdEl, button('執行', { ic: 'play', kind: 'primary', small: true, onclick: run }));
-  body.append(h('div', { class: 'card' }, h('div', { class: 'seg' }, fileBtn('inv', 'inventory.ini'), fileBtn('pb', a.file)), bar, area, lint,
+  body.append(h('div', { class: 'card' }, h('div', { class: 'seg' + (extra.length ? ' wrap' : '') }, fileBtn('inv', 'inventory.ini'), fileBtn('pb', a.file), ...extra.map((n) => fileBtn('f:' + n, n))), bar, area, lint,
     h('div', { class: 'toggles' },
+      extra.length ? h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: !!ui.diff, onchange: (e) => { ui.diff = e.target.checked; cmdEl.textContent = '$ ' + cmd(); } }), h('i'), h('span', { text: '--diff：列出每台設備會多出哪幾行設定' })) : null,
       h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: ui.check, onchange: (e) => { ui.check = e.target.checked; cmdEl.textContent = '$ ' + cmd(); } }), h('i'), h('span', { text: '--check：只算出要改什麼，不真的改（乾跑）' })),
       h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: ui.verbose, onchange: (e) => { ui.verbose = e.target.checked; cmdEl.textContent = '$ ' + cmd(); } }), h('i'), h('span', { text: '-v：顯示每個 task 的結果（例如送出的指令）' }))),
     h('label', { class: 'field' }, h('span', { class: 'f-label', text: '--limit（只對這些主機執行，空白表示全部）' }),

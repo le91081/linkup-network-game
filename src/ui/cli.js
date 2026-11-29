@@ -45,6 +45,7 @@ import { showVpc, showVpcKeepalive, showVpcConsistency } from './cli-vpc.js';
 import { showPfc, showQueuing, showPfcQueue, showNxPolicy, showPolicySystem, showNxClassMap } from './cli-roce.js';
 import { showLoadSharing, showRoutingHash, showDlb, showReloadPending } from './cli-ecmp.js';
 import { showFec } from './cli-fec.js';
+import { registerShow } from '../engine/automation.js';
 import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
 import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs } from '../engine/ios.js';
@@ -2637,3 +2638,6 @@ export function buildCli(ctx, body) {
   draw();
   setTimeout(() => input.focus(), 30);
 }
+
+// Ansible 的 nxos_command / ios_command 要拿到完整的 show 輸出：把這裡的指令處理登記給引擎（關卡的示範解法、測試都用得到）
+registerShow((state, id, sess, line) => { const out = []; iosRun({ state }, id, sess, line, (t) => out.push(t)); return out; });
