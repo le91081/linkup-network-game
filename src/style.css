@@ -1451,3 +1451,12 @@ body.guide-fold { --side-r: 44px; }
 .kbr-toc-i:hover { background: var(--card-2); color: var(--text); }
 .kbr-toc-i i { flex: none; font: 700 10.5px var(--mono); font-style: normal; color: var(--accent); }
 .kbr-toc-i span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ───────── 無損乙太網路（RoCE）：Nexus 的卡片與伺服器網路卡的 QoS ───────── */
+.thead.c-roce, .trow.c-roce { grid-template-columns: 64px 82px 46px minmax(0, 1fr); align-items: center; column-gap: 10px; }
+.trow.c-roce .cnt { grid-column: 1 / -1; font-size: 11px; padding: 0 0 4px 2px; }
+.trow.c-roce .switch { font-size: 12px; }
+.trow.c-roce .link { margin-left: 0; white-space: nowrap; text-overflow: ellipsis; }
+.card.roce .toggles { margin: 2px 0 4px; }
+.roce-nic { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.roce-nic .line b { font-size: 12.5px; }

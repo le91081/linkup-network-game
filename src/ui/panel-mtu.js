@@ -18,7 +18,7 @@ export function hostMtuField(ctx, i) {
   if (!jumboCapable(ctx.dev) || i.bind.t === 'wlan') return null;
   const cur = +i.mtu || 1500;
   return field('MTU', sel(ctx, () => String(cur), (v) => { if (+v === 1500) delete i.mtu; else i.mtu = +v; },
-    opts(cur, [['1500', '1500（預設）'], ['9000', '9000（Jumbo Frame：sudo ip link set eth0 mtu 9000）']]), { rerender: true }),
+    opts(cur, [['1500', '1500（預設）'], ['9000', `9000（Jumbo Frame：sudo ip link set ${i.id} mtu 9000）`]]), { rerender: true }),
   cur > 1500 ? '同一個網段裡，交換器和另一端也都要開 Jumbo Frame，只開一邊大的封包會被丟掉' : null);
 }
 

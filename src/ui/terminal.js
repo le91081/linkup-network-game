@@ -18,6 +18,8 @@ import { transact6, dhcp6Trace, duidOf, iaidOf } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
+import { RDMA_CMDS, RDMA_HELP, isEcnSysfs, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
+import { rdmaNics } from '../engine/roce.js';
 import { dockerDeliver } from '../engine/docker.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
 import { httpStatus } from '../engine/ltm.js';
@@ -253,6 +255,7 @@ export function buildTerminal(ctx, body) {
     const c = (cmd || '').toLowerCase();
     if (c === 'help' || c === '?') {
       HELP.forEach((x) => print(x, 'dim'));
+      if (rdmaNics(dev).length) RDMA_HELP.forEach((x) => print(x, 'dim'));
       if (dev.web && dev.web.acme) print('  sudo certbot certificates / sudo certbot renew [--dry-run]   Let\'s Encrypt 的憑證與續約（HTTP-01 要從網際網路連得到 TCP 80）', 'dim');
       if ((dev.apps || []).includes('api')) print('  curl -k -u 帳號:密碼 -H "Accept: application/yang-data+json" https://<IP>/restconf/data/…   呼叫 REST API（-X 方法、-d 內容、-i 顯示標頭）', 'dim');
       if ((dev.apps || []).includes('api')) print('  netconf-console2 --host=<IP> --port=830 -u 帳號 -p 密碼 --hello | --get-config   NETCONF（SSH 的 830 埠；edit-config 用 API 分頁）', 'dim');
@@ -299,6 +302,8 @@ export function buildTerminal(ctx, body) {
     else if (c === 'hostname') print(HOST);
     else if (c === 'whoami') print(sudo ? 'root' : USER);
     else if (c === 'uname') print(args.some((a) => /^-\w*a/.test(a)) ? `Linux ${HOST} 6.8.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC x86_64 x86_64 x86_64 GNU/Linux` : 'Linux');
+    // RDMA 網路卡的工具（GPU 伺服器）：mlnx_qos、cma_roce_tos、rdma、ib_write_bw、ECN 的 sysfs
+    else if (RDMA_CMDS.has(c) || isEcnSysfs(line)) rdmaCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(false));
     else if (c === 'ethtool') ethtool(args);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
     else if (c === 'dhclient') dhclient(args, sudo, line);
@@ -771,6 +776,7 @@ export function buildTerminal(ctx, body) {
       print('NIC statistics:', 'pre');
       for (const [k, v] of [['rx_packets', x.ip], ['tx_packets', x.op], ['rx_bytes', x.ib], ['tx_bytes', x.ob], ['rx_broadcast', x.ibc], ['rx_multicast', x.imc], ['tx_broadcast', x.obc], ['tx_multicast', x.omc],
         ['rx_crc_errors', x.crc], ['rx_short_length_errors', x.runts], ['rx_long_length_errors', x.giants || 0], ['tx_window_errors', x.late], ['collisions', x.coll || 0]]) print(`     ${k}: ${v}`, v && /error|collision/.test(k) ? 'bad' : 'pre');
+      for (const [k, v] of rdmaEthtoolLines(st(), dev, i)) print(`     ${k}: ${v}`, 'pre');
       if (x.crc || x.runts) print('  ↳ rx_crc_errors / rx_short_length_errors：收到的訊框是壞的 — 線材、水晶頭、光功率，或對面是半雙工撞出來的碎片', 'hint');
       if (x.late) print('  ↳ tx_window_errors 是 late collision：這一端是半雙工，卻在訊框送到一半之後才撞到 — 雙工不一致的典型症狀', 'hint');
       if (x.giants) print('  ↳ rx_long_length_errors：收到比網卡的 MTU 還大的訊框（對面開了 Jumbo Frame，這台沒有）', 'hint');

@@ -42,6 +42,7 @@ import { xcvrAt, xcvrSerial, MEDIA_TYPE } from '../engine/optics.js';
 import { PLATFORM as PID_OF } from '../engine/dnac.js';
 import { showSwitch, showSwitchDetail, showStackPorts, showRedundancy, stackChassis } from './cli-stack.js';
 import { showVpc, showVpcKeepalive, showVpcConsistency } from './cli-vpc.js';
+import { showPfc, showQueuing, showPfcQueue, showNxPolicy, showPolicySystem, showNxClassMap } from './cli-roce.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
 import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs } from '../engine/ios.js';
 import { ipMtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
@@ -933,6 +934,16 @@ const SHOW = {
   'show vpc': (st, d) => showVpc(st, d),
   'show vpc brief': (st, d) => showVpc(st, d),
   'show vpc peer-keepalive': (st, d) => showVpcKeepalive(st, d),
+  // NX-OS 的無損乙太網路（PFC、ECN、三種 QoS 政策）
+  'show interface priority-flow-control': (st, d) => showPfc(st, d),
+  'show queuing pfc-queue': (st, d) => showPfcQueue(st, d),
+  'show policy-map system': (st, d) => showPolicySystem(st, d),
+  'show policy-map system type network-qos': (st, d) => showPolicySystem(st, d, 'nq'),
+  'show policy-map system type queuing': (st, d) => showPolicySystem(st, d, 'que'),
+  'show policy-map type qos': (st, d) => showNxPolicy(st, d, 'qos'),
+  'show policy-map type network-qos': (st, d) => showNxPolicy(st, d, 'nq'),
+  'show policy-map type queuing': (st, d) => showNxPolicy(st, d, 'que'),
+  'show class-map type qos': (st, d) => showNxClassMap(st, d),
   'show port-channel summary': (st, d) => SHOW['show etherchannel summary'](st, d),
   'show switch detail': (st, d) => showSwitchDetail(st, d),
   'show switch stack-ports': (st, d) => showStackPorts(st, d),
@@ -1040,6 +1051,7 @@ const SHOW = {
     return o;
   },
   'show class-map': (st, d) => {
+    if (isNexus(d)) return showNxClassMap(st, d);
     const all = Object.entries(d.classMaps || {});
     const o = [' Class Map match-any class-default (id 0)', '   Match any ', ''];
     for (const [name, m] of all) {
@@ -1050,6 +1062,7 @@ const SHOW = {
     return o;
   },
   'show policy-map': (st, d) => {
+    if (isNexus(d)) return [...showNxPolicy(st, d, 'qos'), ...showNxPolicy(st, d, 'que'), ...showNxPolicy(st, d, 'nq')];
     const all = Object.entries(d.policyMaps || {});
     if (!all.length) return ['（還沒有任何 policy-map）'];
     const o = [];
@@ -2133,6 +2146,17 @@ function showOrPing(app, devId, line, print) {
       for (const l of epcShow(st, d, name, bi > 0 ? ((tok[bi + 1] || 'brief').startsWith('d') ? 'detailed' : 'brief') : null)) print(l);
       return true;
     }
+  }
+  // NX-OS 的 QoS：show queuing interface <埠>、show interface <埠> priority-flow-control、show policy-map type <種類> <名稱>
+  {
+    const hint = (l) => print(l, l.startsWith('（') ? 'hint' : 'pre');
+    if (/^sh(?:o(?:w)?)?\s+int(?:erface)?\s+priority-flow-control(?:\s+detail)?$/i.test(line.trim())) { showPfc(st, d).forEach(hint); return true; }
+    const q = line.trim().match(/^sh(?:o(?:w)?)?\s+queuing\s+interface\s+(.+)$/i);
+    if (q) { showQueuing(st, d, portByName(d, q[1])).forEach(hint); return true; }
+    const pf = line.trim().match(/^sh(?:o(?:w)?)?\s+int(?:erface)?\s+(.+?)\s+priority-flow-control$/i);
+    if (pf) { const p = portByName(d, pf[1]); if (p) showPfc(st, d, p).forEach(hint); else print('% Invalid interface', 'warn'); return true; }
+    const pm = line.trim().match(/^sh(?:o(?:w)?)?\s+policy-map\s+type\s+(qos|network-qos|queuing)\s+(\S+)$/i);
+    if (pm) { showNxPolicy(st, d, { qos: 'qos', 'network-qos': 'nq', queuing: 'que' }[pm[1].toLowerCase()], pm[2]).forEach(hint); return true; }
   }
   // show archive config differences [A [B]]、show archive log config all | user <名稱>
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && (tok[1] || '').length >= 3 && 'archive'.startsWith(tok[1]) && tok[2] && tok[2].length >= 3) {

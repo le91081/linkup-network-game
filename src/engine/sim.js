@@ -21,6 +21,7 @@ import { capwapTick, prepWifi, wlcVlans } from './sim/wifi.js';
 import { computeAuth } from './sim/auth.js';
 import { dnsList, hash, ifaceMac, isVlanSw, vrfOf } from './sim/core.js';
 import { flowsTick } from './sim/bandwidth.js';
+import { roceTick } from './roce.js';
 import { computeDos, dosLog } from './dos.js';
 import { computeCopp } from './copp.js';
 import { eemDrain } from './eem.js';
@@ -141,6 +142,11 @@ export function recompute(state) {
     state.rt.ltmOk = true; // 路由算好了：負載平衡器的健康檢查從這裡開始算一次就留著用
     background(state, { isBridge: isBridgePort, ospfOn, uptime0: UPTIME0 });
     flowsTick(state);
+    // 訓練工作的 RDMA 流量（無損乙太網路）：pause、丟棄、ECN 標記累加到計數器；watchdog 關掉佇列時記一筆
+    if ((state.rdma || []).length) {
+      roceTick(state, (from, spec) => transact(state, from, spec));
+      for (const e of (state.rt.roce && state.rt.roce.events) || []) logEvent(state, state.devices[e.dev], 2, 'TAHUSD-SLOT1-2-TAHUSD_SYSLOG_PFCWD_QUEUE_SHUTDOWN', `Queue ${e.cos[0]} of ${e.port.replace(/^Eth/, 'Ethernet')} is shutdown due to PFC watchdog timer expiring`);
+    } else if (state.rt.roce) delete state.rt.roce;
     // DoS：攻擊流量打不打得到、有沒有被 DoS 政策丟掉（要等路由與政策都算好）
     if ((state.attacks || []).length) {
       state.rt.dos = computeDos(state, (from, spec) => transact(state, from, spec));

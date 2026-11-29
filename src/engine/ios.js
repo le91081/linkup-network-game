@@ -18,6 +18,7 @@ import { parseMethods, METHOD_TEXT, aaaAuthorize, aaaAccount } from './aaa.js';
 import { tpOf, urlTarget, caCert, validityError, issue, certHex, hexCert } from './pki.js';
 import { logEvent, markReboot, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock } from './ops.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
+import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
 import { genKey } from './remote.js';
 import { fhrpProto, fhrpGroup, fhrpPreempt } from './track.js';
 import { setEemRunner, eemActions } from './eem.js';
@@ -113,6 +114,7 @@ const isSw = (d) => !!d.sw && d.sw.mode === 'vlan';
 export const ERR_RECOVERY_CAUSES = ['arp-inspection', 'bpduguard', 'channel-misconfig', 'dhcp-rate-limit', 'dtp-flap', 'gbic-invalid', 'inline-power', 'link-flap', 'loopback', 'mac-limit', 'pagp-flap', 'port-mode-failure', 'psecure-violation', 'security-violation', 'sfp-config-mismatch', 'storm-control', 'udld', 'vmps'];
 const TYPES = { gi: 'gigabitethernet', te: 'tengigabitethernet', fa: 'fastethernet', eth: 'ethernet' };
 const PROMPT = {
+  ...NXQ_PROMPT,
   eigrp: '(config-router)#', rip: '(config-router)#', trange: '(config-time-range)#', mstcfg: '(config-mst)#', keychain: '(config-keychain)#', kckey: '(config-keychain-key)#',
   zone: '(config-sec-zone)#', zpair: '(config-sec-zone-pair)#', icmap: '(config-cmap)#', ipmap: '(config-pmap)#', ipmapc: '(config-pmap-c)#',
   exec: '#', config: '(config)#', if: '(config-if)#', vlan: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
@@ -512,6 +514,7 @@ function parseAclRule0(tok) {
 }
 
 const HELP = {
+  ...NXQ_HELP,
   exec: ['configure terminal    進入設定模式', 'show ...              查看狀態（輸入 show ? 列出全部）', 'ping <IP>             測試連線',
     'write memory          把 running-config 存成 startup-config（沒存檔的設定重新開機後會消失）', 'reload                重新開機，回到 startup-config'],
   config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
@@ -699,7 +702,10 @@ export function iosSession(getDev, getState, who = null) {
     ['no ip nhrp shortcut', () => onTun((i) => { if (i.nhrp) delete i.nhrp.shortcut; tidyNhrp(i); })],
   ];
 
+  // NX-OS 的 QoS（無損乙太網路）：指令表在 nxqos.js
+  const NXQ = nxqCommands({ dev, err, S, each, enter: (m, c) => enter(m, c) });
   const IF = [
+    ...NXQ.ifc,
     ['description <...>', ([t]) => each((x) => { if (x.pc) x.pc.desc = t; else if (x.iface) x.iface.desc = t; })],
     ['no description [...]', () => each((x) => { if (x.pc) delete x.pc.desc; else if (x.iface) delete x.iface.desc; })],
     ['ip address dhcp', () => onL3((i) => { i.mode = 'dhcp'; })],
@@ -1241,6 +1247,10 @@ export function iosSession(getDev, getState, who = null) {
     ['no ipv6 nd raguard [...]', () => onL2((pc) => { delete pc.raGuard; })],
     ['spanning-tree portfast [...]', ([opt]) => onL2((pc) => { pc.portfast = !(opt || '').toLowerCase().startsWith('dis'); })],
     ['no spanning-tree portfast', () => onL2((pc) => { delete pc.portfast; })],
+    // NX-OS：spanning-tree port type edge [trunk]（就是 PortFast）、port type normal
+    ['spanning-tree port type edge [...]', () => (isNexus(dev()) ? onL2((pc) => { pc.portfast = true; }) : err('% Invalid input detected：port type edge 是 NX-OS 的寫法（IOS 用 spanning-tree portfast）'))],
+    ['spanning-tree port type normal', () => onL2((pc) => { delete pc.portfast; })],
+    ['no spanning-tree port type [...]', () => onL2((pc) => { delete pc.portfast; })],
     ['spanning-tree bpduguard <x>', ([x]) => onL2((pc) => { pc.bpduguard = 'enable'.startsWith(x.toLowerCase()); })],
     ['udld port [...]', ([x]) => { const m = String(x || '').trim().toLowerCase(); if (m && !['aggressive', 'disable'].some((k) => k.startsWith(m))) return err('用法：udld port [aggressive | disable]'); return onL2((pc) => { pc.udld = !m ? 'normal' : 'aggressive'.startsWith(m) ? 'aggressive' : 'disable'; }); }],
     ['no udld port [...]', () => onL2((pc) => { delete pc.udld; })],
@@ -1460,6 +1470,7 @@ export function iosSession(getDev, getState, who = null) {
     return (x) => (x.vrf || '') === v && x.dst === net && parseMask(x.mask || '') === maskBits(mask) && (!via || x.via === via) && (!outIf || x.outIf === outIf);
   };
   const CONFIG = [
+    ...NXQ.config,
     ['hostname <name>', ([name]) => {
       // 真的 IOS：開頭要是字母、結尾是字母或數字，中間只能有字母、數字與連字號，最長 63 個字
       if (!/^[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(name)) return err('% Hostname contains one or more illegal characters.（主機名稱開頭要是英文字母，只能用英文字母、數字與連字號，最長 63 個字）');
@@ -1528,6 +1539,7 @@ export function iosSession(getDev, getState, who = null) {
     }],
     ['no zone-pair security <name>', ([n]) => { const z = dev().zbf; if (!z || !z.pairs[n]) return err(`Zone-pair ${n} does not exist`); delete z.pairs[n]; tidyZbf(); return undefined; }],
     ['class-map <...>', ([rest]) => {
+      if (isNexus(dev())) return NXQ.cmap(rest); // NX-OS：沒寫 type 就是 type qos
       const t = rest.split(/\s+/), any = /^match-any$/i.test(t[0]), all = /^match-all$/i.test(t[0]);
       const name = any || all ? t[1] : t[0];
       if (!name) return err('用法：class-map [match-any | match-all] <名稱>');
@@ -1538,7 +1550,7 @@ export function iosSession(getDev, getState, who = null) {
       return undefined;
     }],
     ['no class-map <...>', ([rest]) => { const name = rest.split(/\s+/).pop(); const d = dev(); if (!(d.classMaps || {})[name]) return err(`class-map ${name} not configured`); delete d.classMaps[name]; return undefined; }],
-    ['policy-map <name>', ([name]) => { const d = dev(); (d.policyMaps ||= {})[name] ||= []; enter('pmap', { pm: name }); return undefined; }],
+    ['policy-map <name>', ([name]) => { if (isNexus(dev())) return NXQ.pmap('qos', name); const d = dev(); (d.policyMaps ||= {})[name] ||= []; enter('pmap', { pm: name }); return undefined; }],
     ['no policy-map <name>', ([name]) => {
       const d = dev();
       if (!(d.policyMaps || {})[name]) return err(`policy-map ${name} not configured`);
@@ -1577,6 +1589,8 @@ export function iosSession(getDev, getState, who = null) {
     }],
     ['interface range <...>', ([text]) => { const r = resolveRange(dev(), text); if (isErr(r)) return r; enter('if', r); return undefined; }],
     ['interface <...>', ([text]) => {
+      // NX-OS：interface ethernet 1/1-3、interface ethernet 1/1, ethernet 1/5 就是一個範圍（不用寫 range）
+      if (isNexus(dev()) && /^e[a-z]*\s*[\d/]+\s*(-\s*\d+|,)/i.test(text)) { const r = resolveRange(dev(), text); if (isErr(r)) return r; enter('if', r); return undefined; }
       // interface port-channel N：設定套用到它全部的成員埠（NX-OS 的 vpc N、vpc peer-link 也在這裡下）
       const po = text.toLowerCase().replace(/\s+/g, '').match(/^po(?:rt-?channel)?(\d+)$/);
       if (po && isSw(dev())) {
@@ -2976,6 +2990,7 @@ export function iosSession(getDev, getState, who = null) {
   /** NX-OS 的子模式把一行轉成 IOS 的寫法，交給 router bgp 的那一組指令處理 */
   const viaBgp = (tok) => { const x = run(SUB.bgp, tok, []); return x.hit ? x.r : err(`% Invalid command（${tok.filter((w) => w !== 'neighbor').slice(-3).join(' ')}）`); };
   const SUB = {
+    ...NXQ.sub,
     if: IF,
     vlan: [
       ['name <...>', ([name]) => {
@@ -4475,6 +4490,7 @@ export function iosSession(getDev, getState, who = null) {
     if (match(tok, 'exit') && S.mode === 'bgp' && S.bgpAf) { S.bgpAf = null; return done(false); }
     if (match(tok, 'exit') && S.mode === 'nxbgpnbraf') { S.mode = 'nxbgpnbr'; return done(false); }
     if (match(tok, 'exit') && (S.mode === 'nxbgpnbr' || S.mode === 'nxbgpaf')) { S.mode = 'bgp'; S.cur = null; return done(false); }
+    if (match(tok, 'exit') && NXQ_UP[S.mode]) { const [pm, pc] = NXQ_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && S.mode === 'pmapc') { S.mode = 'pmap'; S.cur = { pm: S.cur.pm }; return done(false); }
     if (match(tok, 'exit') && S.mode === 'ipmapc') { S.mode = 'ipmap'; S.cur = { pm: S.cur.pm }; return done(false); }
     if (match(tok, 'exit') && S.mode === 'kckey') { S.mode = 'keychain'; S.cur = S.cur.chain; return done(false); }
@@ -4506,7 +4522,7 @@ export function iosSession(getDev, getState, who = null) {
     let res = trySub ? run(SUB[S.mode], tok, out) : { hit: false };
     let viaSub = res.hit;
     // 巢狀的子模式不認得的指令，先往上一層找（例如貼上設定時 log config 底下接著 archive 的 path）
-    const UP = { nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
+    const UP = { ...NXQ_UP, nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
     if (!res.hit && trySub && UP[S.mode]) {
       const [pm, pc] = UP[S.mode], prev = S.mode, prevCur = S.cur;
       S.mode = pm; S.cur = pc(prevCur);
@@ -5155,6 +5171,7 @@ export function runningConfig(state, dev) {
     for (const k of keys.slice().sort((a, b) => a.id - b.id)) o.push(` key ${k.id}`, ...(k.str ? [`  key-string ${k.str}`] : []));
     o.push('!');
   }
+  if (isNexus(dev)) o.push(...nxqLines(dev)); // NX-OS 的三種 QoS 政策與 system qos
   // QoS：class-map 與 policy-map
   for (const [name, m] of Object.entries(dev.classMaps || {})) {
     o.push(`class-map match-${m.any ? 'any' : 'all'} ${name}`);
@@ -5415,9 +5432,10 @@ export function runningConfig(state, dev) {
     if (pc && isSw(dev)) {
       const phy = [pc.speed && pc.speed !== 'auto' ? ` speed ${pc.speed}` : null, pc.duplex && pc.duplex !== 'auto' ? ` duplex ${pc.duplex}` : null].filter(Boolean);
       const nd = portNd(dev, p.id), ndl = [nd.cdp === false ? ' no cdp enable' : null, nd.tx === false ? ' no lldp transmit' : null, nd.rx === false ? ' no lldp receive' : null].filter(Boolean);
-      const def = pc.mode === defaultPortMode(dev.model) && pc.vlan === 1 && pc.native === 1 && (!pc.allowed || pc.allowed === 'all') && !pc.voice && !pc.noneg && !pc.qosTrust && !pc.trustDevice && !pc.poe && !ndl.length && !pc.shut && !peer && !pc.trust && !(+pc.lag > 0) && !(pc.ps && pc.ps.on) && !pc.storm && !pc.protected && !pc.raGuard && !pc.pvHost && !pc.pvMap && !/^pvlan/.test(pc.mode) && !pc.bpduguard && !pc.rootguard && pc.bpdufilter == null && pc.loopguard == null && !pc.dot1x && !phy.length && pc.portfast == null && !pc.desc && !pc.mtu;
+      const def = pc.mode === defaultPortMode(dev.model) && pc.vlan === 1 && pc.native === 1 && (!pc.allowed || pc.allowed === 'all') && !pc.voice && !pc.noneg && !pc.qosTrust && !pc.trustDevice && !pc.poe && !ndl.length && !pc.shut && !peer && !pc.trust && !(+pc.lag > 0) && !(pc.ps && pc.ps.on) && !pc.storm && !pc.protected && !pc.raGuard && !pc.pvHost && !pc.pvMap && !/^pvlan/.test(pc.mode) && !pc.bpduguard && !pc.rootguard && pc.bpdufilter == null && pc.loopguard == null && !pc.dot1x && !phy.length && pc.portfast == null && !pc.desc && !pc.mtu && !nxqPortSet(pc);
       if (def) continue;
       o.push(`interface ${longIf(p.label)}`, ...desc, ...phy, ...(+pc.mtu ? [` mtu ${+pc.mtu}`] : []));
+      o.push(...nxqPortLines(pc));
       if (pc.mode === 'routed') {
         const i = dev.ifaces.find((x) => x.bind.t === 'port' && x.bind.port === p.id);
         o.push(...(p.mgmt ? [] : [' no switchport']), ...(i ? l3lines(i) : []), ...(p.mgmt && !isNexus(dev) ? [' negotiation auto'] : []), ...ndl); // 帶外管理埠本來就不是交換埠（Nexus 的 mgmt0 沒有 negotiation auto）
@@ -5436,8 +5454,9 @@ export function runningConfig(state, dev) {
         if (pc.trustDevice) o.push(' mls qos trust device cisco-phone');
         if (pc.qosTrust) o.push(` mls qos trust ${pc.qosTrust}`);
         if (pc.poe === 'never') o.push(' power inline never');
-        if (pc.mode === 'trunk') { if (pc.portfast === true) o.push(' spanning-tree portfast trunk'); }
-        else if (pc.portfast === true) o.push(' spanning-tree portfast');
+        // NX-OS 的寫法是 port type edge（同一件事：接主機的埠不用等 listening / learning）
+        if (pc.mode === 'trunk') { if (pc.portfast === true) o.push(isNexus(dev) ? ' spanning-tree port type edge trunk' : ' spanning-tree portfast trunk'); }
+        else if (pc.portfast === true) o.push(isNexus(dev) ? ' spanning-tree port type edge' : ' spanning-tree portfast');
         else if (pc.portfast === false && stp0.portfastDefault) o.push(' spanning-tree portfast disable');
       }
       if (pc.mode !== 'routed') o.push(...ndl);

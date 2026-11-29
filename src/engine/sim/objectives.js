@@ -16,6 +16,7 @@ import { throughput } from './bandwidth.js';
 import { transact, flowSend } from './transact.js';
 import { httpStatus } from '../ltm.js';
 import { askCheck } from '../ask.js';
+import { roceRun, flowLine } from '../roce.js';
 
 // ───────────────────────────── 任務目標 ─────────────────────────────
 
@@ -31,6 +32,8 @@ import { askCheck } from '../ask.js';
  *    keep:{ from, ip, port } 取代 test：故障之前先建立 TCP 連線，故障之後在同一條連線上繼續送資料（連線表要跟著換手）
  *  { type:'http'|'https', … } 連得上之後還要看網站回應的狀態碼（4xx、5xx 算失敗）；https 還要驗證憑證
  *  { type:'ask', id, options | input, answer } 觀察題：玩家看懂網路之後作答，答案存在 state.answers（見 engine/ask.js）
+ *  { type:'rdma', flows?, ratio?, storm?:['設備:網路卡'], only?:[流的 id] } 訓練工作的 RDMA 流量（預設是 state.rdma）：每一條都要跑到理想速率的 ratio（預設 0.95）以上；
+ *    storm 是故障演練（那張網路卡一直送 PFC pause），這時只看和它無關的流（見 engine/roce.js）
  *  tries: n 同一個測試做 n 次（例如使用者重新整理好幾次：負載平衡器每次可能交給不同的伺服器），每一次都要通過
  */
 export function runObjective(state, o) {
@@ -207,6 +210,21 @@ export function runObjective(state, o) {
     r.log.unshift({ dev: (o.down || [])[0] || (o.cut || [[]])[0][0], kind: 'info', text: `故障演練：${what.join('、')}${took ? `；${fmtDur(took)}後網路重新收斂，再進行測試` : ''}` });
     if (!r.pass && r.reason) r.reason = `故障演練（${what.join('、')}）：${r.reason}`;
     return r;
+  }
+  if (o.type === 'rdma') {
+    // 訓練工作的 RDMA 流量：每一條（或 only 指定的那幾條）都要跑到理想速率的 ratio 以上
+    const flows = o.flows || state.rdma || [];
+    const run = roceRun(state, flows, (from, spec) => transact(state, from, spec), { storm: o.storm || [] });
+    const ratio = o.ratio ?? 0.95, dead = new Set((o.storm || []).map((x) => x.split(':')[0]));
+    const want = run.flows.filter((f) => (o.only ? o.only.includes(f.id) : !dead.has(f.from) && !dead.has(f.to)));
+    const need = (f) => f.min ?? o.min ?? f.ideal * ratio;
+    const bad = want.find((f) => !f.ok) || want.find((f) => f.gbps + 1e-6 < need(f));
+    const log = [];
+    if ((o.storm || []).length) log.push({ dev: o.storm[0].split(':')[0], kind: 'info', text: `故障演練：${o.storm.map((x) => { const [d, n] = x.split(':'); return `${state.devices[d].name} 的 ${n} 故障，一直送 PFC pause`; }).join('、')}` });
+    for (const f of run.flows) log.push({ dev: f.ok && f.gbps + 1e-6 >= need(f) ? f.from : f.failDev || f.from, kind: !want.includes(f) ? 'info' : f.ok && f.gbps + 1e-6 >= need(f) ? 'ok' : 'drop', text: flowLine(state, f) + (f.why && want.includes(f) && !(f.ok && f.gbps + 1e-6 >= need(f)) ? '。' + f.why : '') });
+    const name = (f) => f.label || `${state.devices[f.from].name} → ${state.devices[f.to].name}`;
+    const reason = !bad ? '' : !bad.ok ? `「${name(bad)}」不通：${bad.why}` : `「${name(bad)}」只有 ${Math.round(bad.gbps * 10) / 10} Gbps（要 ${Math.round(need(bad) * 10) / 10} Gbps 以上）：${bad.why}`;
+    return { pass: !bad, ok: !bad, reason, failDev: bad ? bad.failDev || bad.from : null, log, hops: [], rdma: run };
   }
   const from = state.devices[o.from];
   const log = [], hops = [];

@@ -1,10 +1,11 @@
 // 第二十一章：大型資料中心；第二十二章：AI 資料中心（GPU 叢集）。設計見 PLAN.md 第 20 節。
 // 交換器是 Nexus（NX-OS 的語法），設定全部用 CLI 打進去，和玩家在 CLI 分頁看到的 running-config 一致。
-import { makeDevice as D, makeState } from '../engine/model.js';
+import { makeDevice as D, makeState, peerOf } from '../engine/model.js';
 import { parseIp } from '../engine/ip.js';
 import { iosSession } from '../engine/ios.js';
 import { recompute } from '../engine/sim.js';
-import { dev, WEB } from './util.js';
+import { hostRoce, nxNoDrop } from '../engine/roce.js';
+import { dev, ifc, link, WEB } from './util.js';
 
 export const CHAPTERS15 = [
   { id: 21, title: '大型資料中心', desc: '幾百台交換器的 Clos 架構：用 eBGP 當 underlay、每一條上行都要用到、超額訂閱、不中斷的維護。' },
@@ -125,7 +126,7 @@ export const LEVELS98 = [
       ['節點的位址', 'GPU-n 的 rdmak：10.20.k.(10+n)，例如 GPU-3 的 rdma2 是 10.20.2.13'],
       ['MTU', '後端網路全程 Jumbo Frame：節點的埠 9000、交換器的埠 9216'],
       ['Leaf 與 Spine', 'Leaf-R1 – R4 的 Eth1/31、1/32 上行到 Spine-1、Spine-2（eBGP，已經正常）'],
-      ['這一關沒有', '前端（eth0 / eth1）與 BMC 的網路不在這張圖上：它們接在另外的交換器'],
+      ['這一關沒有', '前端（eth0 / eth1）、儲存（stor1 / stor2）與 BMC 的網路不在這張圖上：它們接在另外的交換器（下一關）'],
     ],
     learn: [
       { t: '後端網路是 GPU 專用的', d: '一台訓練節點同時接四張網路：前端（使用者與排程）、後端（GPU 之間交換資料）、儲存、帶外管理。後端只跑 GPU 對 GPU 的 RDMA 流量，要求不掉封包、延遲穩定、超額訂閱比 1:1，所以獨立一組交換器，每張 GPU 配一個專用的埠。' },
@@ -202,5 +203,206 @@ export const LEVELS98 = [
       cfg(s, 'r4', ['interface Ethernet1/2', 'mtu 9216']);
     },
     recap: ['rail：每台節點的第 k 個後端埠接同一台 Leaf，同編號的 GPU 一跳就到。上架後用 LLDP 逐埠核對，燈亮不代表接對。', 'RDMA 的網路全程 Jumbo Frame：Nexus 的 MTU 是每個介面各自設定。'],
+  },
+  {
+    id: 'l193', chapter: 22, title: '一台 GPU 伺服器，四張網路', subtitle: '前端、後端、儲存、帶外管理：各接各的交換器，各有各的設計目標',
+    tags: ['GPU', 'AI', '前端網路', '後端網路', '儲存網路', '帶外管理', 'BMC', 'LLDP', 'Jumbo Frame'],
+    brief: '第二台訓練節點 GPU-2 今天上架。它背後有九個網路孔，分屬四張網路：前端（eth0、eth1）、後端（rdma1 – rdma4，每張 GPU 一個）、儲存（stor1、stor2）、帶外管理（BMC）。上一班的同事只來得及把後端的四條線接好、設好位址就下班了。請照機櫃的配線表把剩下三張網路接起來、設好位址：排程主機要派得了工作給它、它要讀得到儲存節點上的資料集、管理員要能從帶外網路連到它的 BMC。',
+    given: [
+      ['前端（使用者、排程、下載套件）', 'GPU-2 的 eth0 → FE-ToR 的 Eth1/2 · 10.10.0.12/24 · 閘道 10.10.0.1 · 排程主機 10.10.0.5'],
+      ['後端（GPU 之間的 RDMA）', '已經接好：rdmak → Leaf-Rk 的 Eth1/2 · 10.20.k.12/24 · MTU 9000 · 不設閘道'],
+      ['儲存（資料集、checkpoint）', 'GPU-2 的 stor1 → ST-Leaf 的 Eth1/50 · 10.30.0.12/24 · MTU 9000 · 不設閘道 · 儲存節點 10.30.0.5'],
+      ['帶外管理（BMC：開關機、遠端主控台）', 'GPU-2 的 BMC → OOB-SW 的 Gi0/3 · 10.99.0.12/24 · 管理工作站 10.99.0.5'],
+      ['這張圖省略的', '備援用的第二條線（eth1、stor2）與 Spine：每張網路只畫一台交換器'],
+    ],
+    learn: [
+      { t: '為什麼一台機器要接四張網路', d: '四種流量的要求完全不一樣，混在一起誰都做不好。前端：使用者登入、排程派工作、下載套件與模型，流量小但要連得到外面。後端：GPU 之間交換梯度，量最大、不能掉封包、延遲要穩。儲存：讀資料集、寫 checkpoint，一陣一陣的大流量。帶外管理：機器當掉時還要能開關機、看主控台。' },
+      { t: '後端網路：每張 GPU 一個埠', d: '後端是整座叢集最貴的一張網路：超額訂閱比 1:1（下行有多少頻寬，上行就給多少）、全程 Jumbo Frame、為 RDMA 做成無損。它只給 GPU 用，不接閘道、不連外面 —— 訓練的流量不會、也不該離開這張網路。' },
+      { t: '儲存網路為什麼也要獨立', d: '訓練每隔一段時間寫一次 checkpoint，幾十 GB 一次倒出去。如果和後端共用，那幾分鐘 GPU 之間的 RDMA 就被擠到；如果和前端共用，使用者的連線全部變慢。儲存的網段一樣不設閘道：節點和儲存在同一個網段直接講話。' },
+      { t: '帶外管理是保命用的', d: 'BMC（Dell 叫 iDRAC）是主機板上一台獨立的小電腦，自己有網路孔與位址。作業系統當掉、網路卡設壞了，都還能從 BMC 重開機、看螢幕。所以它接在另外一台交換器上，和其他三張網路沒有任何線相連：前面的網路全掛了，這裡還是通的。' },
+      { t: '一台多張網路卡，只有一個預設閘道', d: '預設閘道只設在前端的網路卡上。儲存與後端的網段都是直連的，不需要閘道；每張網路卡都設閘道的話，主機會有好幾條預設路由，回程封包可能從另一張網路卡出去，被防火牆或反向路徑檢查丟掉。ip route get <目的地> 可以看主機實際會從哪一張網路卡送出去。' },
+    ],
+    setup() {
+      const node = (n, pos, full) => D('gpusrv', 'gpu' + n, {
+        name: 'GPU-' + n, host: 'gpu-' + n, pos,
+        init(d) {
+          const set = (id, v) => Object.assign(d.ifaces.find((i) => i.id === id), { mode: 'static', mask: '255.255.255.0', ...v });
+          for (const k of [1, 2, 3, 4]) set('rdma' + k, { ip: `10.20.${k}.${10 + n}`, mtu: 9000 });
+          if (!full) return;
+          set('eth0', { ip: `10.10.0.${10 + n}`, gateway: '10.10.0.1' });
+          set('stor1', { ip: `10.30.0.${10 + n}`, mtu: 9000 });
+          set('bmc', { ip: `10.99.0.${10 + n}` });
+        },
+      });
+      const cables = [['fe:Eth1/1', 'gpu1:eth0'], ['fe:Eth1/3', 'sched:eth0'], ['st:Eth1/1', 'nfs:eth0'], ['st:Eth1/49', 'gpu1:stor1'], ['oob:Gi0/1', 'admin:eth0'], ['oob:Gi0/2', 'gpu1:bmc']];
+      for (const k of [1, 2, 3, 4]) for (const n of [1, 2]) cables.push([`gpu${n}:rdma${k}`, `r${k}:Eth1/${n}`]);
+      const s = makeState([
+        D('n93180', 'fe', { name: 'FE-ToR', pos: [-16.5, -7] }),
+        ...[1, 2, 3, 4].map((k) => D('n9332', 'r' + k, { name: 'Leaf-R' + k, pos: [-15.5 + k * 5, -7] })),
+        D('n93180', 'st', { name: 'ST-Leaf', pos: [10.5, -7] }),
+        D('c2960', 'oob', { name: 'OOB-SW', pos: [16.5, -7] }),
+        node(1, [-5.5, 2], true), node(2, [4.5, 2], false),
+        D('rack1u', 'sched', { name: '排程主機', host: 'sched', pos: [-16.5, 0], ip: '10.10.0.5', gw: '10.10.0.1' }),
+        D('rack1u', 'nfs', { name: '儲存節點', host: 'storage', pos: [10.5, 0], ip: '10.30.0.5', init(d) { d.ifaces[0].mtu = 9000; } }),
+        D('pc', 'admin', { name: '管理工作站', pos: [16.5, 0], ip: '10.99.0.5' }),
+      ], cables);
+      recompute(s);
+      const edge = ['spanning-tree port type edge'];
+      cfg(s, 'fe', ['feature interface-vlan', 'vlan 10', 'name FRONTEND', 'exit', 'interface ethernet 1/1-3', 'switchport access vlan 10', ...edge, 'exit', 'interface Vlan10', 'ip address 10.10.0.1/24', 'no shutdown']);
+      cfg(s, 'st', ['vlan 30', 'name STORAGE', 'exit', 'interface ethernet 1/1', 'switchport access vlan 30', 'mtu 9216', ...edge, 'exit', 'interface ethernet 1/49-50', 'switchport access vlan 30', 'mtu 9216', ...edge]);
+      for (const k of [1, 2, 3, 4]) cfg(s, 'r' + k, ['vlan 10', `name RAIL-${k}`, 'exit', 'interface ethernet 1/1-2', 'switchport access vlan 10', 'mtu 9216', ...edge]);
+      cfg(s, 'oob', ['vlan 99', 'name OOB-MGMT', 'exit', 'interface range gi0/1 - 4', 'switchport mode access', 'switchport access vlan 99', 'spanning-tree portfast']);
+      recompute(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'lldp', input: 'port', label: '先核對同事接的線：Leaf-R3 的 Eth1/2 對面，是 GPU-2 的哪一個埠？',
+        tip: 'Leaf-R3 的 CLI：show lldp neighbors。GPU 伺服器會送 LLDP，交換器看得到每個埠對面是哪一台、哪一個埠。',
+        answer: (s) => { const p = peerOf(s, 'r3', 'Eth1/2'); return p ? p.port : 'rdma3'; },
+        explain: 'rail 3 的 Leaf 接的是每台節點的第 3 個後端埠（rdma3）：同編號的 GPU 接同一台 Leaf，彼此一跳就到。',
+        miss: '在 Leaf-R3 上 show lldp neighbors，Port ID 那一欄就是對面的埠。',
+      },
+      {
+        type: 'check', label: '照配線表接線：前端、儲存、BMC 各接到自己那張網路的交換器',
+        test(s) {
+          for (const [nic, sw, port, what] of [['eth0', 'fe', 'Eth1/2', '前端'], ['stor1', 'st', 'Eth1/50', '儲存'], ['bmc', 'oob', 'Gi0/3', '帶外管理']]) {
+            const o = peerOf(s, 'gpu2', nic), S = dev(s, sw);
+            if (!o) return `GPU-2 的 ${nic}（${what}）還沒有接線：照配線表接到 ${S.name} 的 ${port}`;
+            if (o.dev !== sw) return `GPU-2 的 ${nic} 是${what}網路的埠，卻接到 ${dev(s, o.dev).name}：四張網路各有各的交換器，${what}的要接 ${S.name}`;
+            if (o.port !== port) return `GPU-2 的 ${nic} 接在 ${S.name} 的 ${o.port}，配線表寫的是 ${port}（只有那個埠設好了 VLAN 與 MTU）`;
+          }
+          return true;
+        },
+      },
+      { type: 'ping', from: 'sched', ip: '10.10.0.12', label: '前端：排程主機連得到 GPU-2（10.10.0.12）' },
+      { type: 'ping', from: 'gpu2', ip: '10.30.0.5', size: 8972, df: true, label: '儲存：GPU-2 用 Jumbo Frame 讀得到儲存節點（ping -M do -s 8972 10.30.0.5）' },
+      { type: 'ping', from: 'admin', ip: '10.99.0.12', label: '帶外管理：管理工作站連得到 GPU-2 的 BMC（10.99.0.12）' },
+      {
+        type: 'ask', id: 'path', label: 'GPU-2 讀儲存節點（10.30.0.5）上的資料集，封包從哪一個埠出去？',
+        tip: '位址都設好之後，在 GPU-2 的終端機輸入 ip route get 10.30.0.5：dev 後面就是送出去的網路卡。',
+        options: [
+          { v: 'eth0', t: 'eth0（前端，經過閘道）', why: '10.30.0.0/24 是 stor1 直連的網段，直連的路由比預設閘道明確。如果真的從 eth0 出去，表示 stor1 還沒有設位址。' },
+          { v: 'rdma1', t: 'rdma1（後端）', why: '後端只有 10.20.k.0/24 四個網段，只給 GPU 之間的 RDMA 用。' },
+          { v: 'stor1', t: 'stor1（儲存）' },
+          { v: 'bmc', t: 'BMC', why: 'BMC 是另一台獨立的小電腦，只接帶外管理的網路。' },
+        ],
+        answer: 'stor1',
+        explain: '10.30.0.0/24 是 stor1 直連的網段，所以不用閘道、直接從 stor1 送出去。四張網路各走各的網路卡，靠的就是「每張網路卡一個直連的網段，只有前端有預設閘道」。',
+      },
+      {
+        type: 'check', label: '預設閘道只設在前端的 eth0：儲存、後端與 BMC 的網段都是直連的',
+        test(s) {
+          const d = dev(s, 'gpu2'), bad = d.ifaces.find((i) => i.id !== 'eth0' && i.gateway);
+          if (bad) return `GPU-2 的 ${bad.id} 設了預設閘道（${bad.gateway}）：一台主機只要一個預設閘道，放在前端。${bad.id} 的網段是直連的，設了閘道反而會多出一條預設路由，封包可能從錯的網路卡出去`;
+          return ifc(s, 'gpu2', 'eth0').gateway === '10.10.0.1' ? true : 'GPU-2 的 eth0 還沒有設預設閘道（10.10.0.1）：下載套件、連到其他網段都要從前端出去';
+        },
+      },
+    ],
+    hints: [
+      '從 GPU-2 拖曳到交換器就可以接線，跳出來的視窗選兩端的埠：eth0 ↔ FE-ToR 的 Eth1/2、stor1 ↔ ST-Leaf 的 Eth1/50、BMC ↔ OOB-SW 的 Gi0/3。埠的型式不一樣（前端是 SFP28、儲存與後端是 QSFP28、BMC 是 RJ45），接錯交換器通常連線都插不上。',
+      'GPU-2 的「網路設定」：eth0 手動設定 10.10.0.12 / 255.255.255.0 / 閘道 10.10.0.1；stor1 設 10.30.0.12 / 255.255.255.0，閘道留空，MTU 改成 9000；BMC 設 10.99.0.12 / 255.255.255.0，閘道留空。',
+      '兩題觀察題：Leaf-R3 的 CLI 下 show lldp neighbors，Eth1/2 那一列的 Port ID 是 rdma3。GPU-2 的終端機下 ip route get 10.30.0.5，會看到 dev stor1（直連的網段，不經過閘道）。',
+    ],
+    solve(s) {
+      link(s, 'gpu2:eth0', 'fe:Eth1/2'); link(s, 'gpu2:stor1', 'st:Eth1/50'); link(s, 'gpu2:bmc', 'oob:Gi0/3');
+      Object.assign(ifc(s, 'gpu2', 'eth0'), { mode: 'static', ip: '10.10.0.12', mask: '255.255.255.0', gateway: '10.10.0.1' });
+      Object.assign(ifc(s, 'gpu2', 'stor1'), { mode: 'static', ip: '10.30.0.12', mask: '255.255.255.0', mtu: 9000 });
+      Object.assign(ifc(s, 'gpu2', 'bmc'), { mode: 'static', ip: '10.99.0.12', mask: '255.255.255.0' });
+      s.answers = { lldp: 'rdma3', path: 'stor1' };
+    },
+    recap: ['一台訓練節點接四張網路：前端、後端、儲存、帶外管理，各有各的交換器與設計目標。', '多張網路卡的主機只設一個預設閘道（前端）；其他網路都是直連的網段。'],
+  },
+  {
+    id: 'l194', chapter: 22, title: '訓練一跑就掉速', subtitle: '無損乙太網路：分類、no-drop、PFC 要一路到底；ECN 先、PFC 墊底；PFC watchdog',
+    tags: ['RoCEv2', 'RDMA', 'PFC', 'ECN', 'DCQCN', '無損乙太網路', 'PFC watchdog', 'Nexus', 'GPU'],
+    brief: '四台訓練節點的後端網路（rail 1）上線之後，訓練速度只有預期的三分之一。訓練到「彙整梯度」那一步時，GPU-1、GPU-2、GPU-3 同時把資料送給 GPU-4，交換器的計數器顯示有封包被丟掉 —— RDMA 一掉封包就整段重傳。廠商給的範本已經套在 Leaf-R1 上，但 Eth1/3 是上週才加的埠，GPU-2 用的也是比較舊的作業系統映像檔。請把這張網路做成真正的無損，再確保一張網路卡故障不會拖垮整條 rail。',
+    given: [
+      ['規範', 'RoCEv2 的封包標 DSCP 26（ToS 106）· 放在 priority 3 · 只有 priority 3 不丟封包'],
+      ['節點的後端網路卡', 'trust dscp · PFC 只開 priority 3 · ECN（DCQCN）出廠就開著'],
+      ['Leaf-R1', 'Eth1/n 接 GPU-n 的 rdma1 · 政策：QOS_MARKING（分類）、QOS_NETWORK（no-drop）、QOS_EGRESS（佇列）'],
+      ['訓練工作的流量', 'GPU-1、GPU-2、GPU-3 → GPU-4（三條擠一個埠）；另外 GPU-1 → GPU-2 一條'],
+      ['ECN 的門檻（廠商建議）', 'minimum-threshold 150 kbytes · maximum-threshold 3000 kbytes · drop-probability 7 · weight 0'],
+      ['這一關只看 rail 1', '另外三條 rail 的設定一模一樣'],
+    ],
+    learn: [
+      { t: 'RDMA 為什麼這麼怕掉封包', d: 'RoCEv2 把 RDMA 包在 UDP（埠 4791）裡，傳輸層沒有 TCP 那種細緻的重傳：收端發現少了一個封包就回 NAK，送端從那一個開始整段重送 (go-back-N)。只要千分之一的封包被丟掉，速率就掉一大截。所以後端網路要做成「無損」：寧可請上游暫停，也不丟。' },
+      { t: 'NX-OS 的三種政策各管一件事', d: 'type qos：分類，看 DSCP 把封包放進某個 qos-group（套在封包進來的埠）。type network-qos：整台交換器的行為，哪一個 qos-group 是 no-drop（pause pfc-cos）；只能套在 system qos。type queuing：出口的佇列，頻寬與 ECN 的門檻。三個都對，RoCE 才會真的走進不丟的那個佇列。' },
+      { t: 'PFC 要一路到底', d: 'PFC（802.1Qbb）是一跳一跳的：佇列快滿時對上游送 pause，只暫停某一個優先權。它要成立有三個條件 —— 交換器把 RoCE 分到 no-drop 的類別、進來的那個埠開著 PFC、上游（網路卡）也在同一個優先權開著 PFC 而且認得這是哪個優先權（trust dscp）。任何一環沒有，佇列滿了還是丟。' },
+      { t: 'ECN 先、PFC 墊底', d: 'PFC 暫停的是整個優先權，不分哪一條流：一條流塞住，和它共用同一段線路的其他流一起被停住 (head-of-line blocking)。ECN 則是佇列一開始排隊就在封包上做記號，收端回 CNP，送端只把「那一條」流降速 (DCQCN)。兩個都要：平常靠 ECN，PFC 只在突然擠進來的那一瞬間接住。' },
+      { t: 'PFC storm 與 watchdog', d: '網路卡或驅動程式故障時，可能不停地送 pause。交換器照著停下來，往它的佇列永遠送不出去、緩衝區塞滿，於是再對自己的上游送 pause…一張壞掉的網路卡可以讓整張網路停擺。PFC watchdog 發現某個佇列被暫停太久就把它關掉（丟掉往那個埠的封包），把災情限制在那一台。' },
+      { t: '怎麼驗證', d: 'Leaf：show interface priority-flow-control（每個埠的模式、有沒有運作、pause 的次數）、show queuing interface ethernet 1/4（每個 qos-group 送了多少、丟了多少）、show policy-map system、show queuing pfc-queue。節點：mlnx_qos -i rdma1、rdma statistic show（out_of_sequence、CNP）、ib_write_bw。' },
+    ],
+    setup() {
+      const node = (n, pos) => D('gpusrv', 'gpu' + n, {
+        name: 'GPU-' + n, host: 'gpu-' + n, pos,
+        // GPU-2 是舊的映像檔：網路卡還是出廠的 trust pcp
+        init(d) { Object.assign(d.ifaces.find((i) => i.id === 'rdma1'), { mode: 'static', ip: `10.20.1.${10 + n}`, mask: '255.255.255.0', mtu: 9000, roce: { trust: n === 2 ? 'pcp' : 'dscp', pfc: [3], tos: 106, ecn: true } }); },
+      });
+      const s = makeState([
+        D('n9332', 'r1', { name: 'Leaf-R1', pos: [0, -6] }),
+        node(1, [-12, 2]), node(2, [-4, 2]), node(3, [4, 2]), node(4, [12, 2]),
+      ], [1, 2, 3, 4].map((n) => [`gpu${n}:rdma1`, `r1:Eth1/${n}`]));
+      recompute(s);
+      const port = ['switchport access vlan 10', 'mtu 9216', 'spanning-tree port type edge'];
+      cfg(s, 'r1', ['vlan 10', 'name RAIL-1', 'exit',
+        'class-map type qos match-all RDMA', 'match dscp 26', 'exit',
+        'policy-map type qos QOS_MARKING', 'class RDMA', 'set qos-group 3', 'exit', 'exit',
+        'policy-map type network-qos QOS_NETWORK', 'class type network-qos c-8q-nq3', 'pause pfc-cos 3', 'mtu 9216', 'exit', 'class type network-qos c-8q-nq-default', 'mtu 9216', 'exit', 'exit',
+        // 佇列的政策只分了頻寬，沒有 ECN
+        'policy-map type queuing QOS_EGRESS', 'class type queuing c-out-8q-q3', 'bandwidth remaining percent 50', 'exit', 'class type queuing c-out-8q-q-default', 'bandwidth remaining percent 50', 'exit', 'exit',
+        'system qos', 'service-policy type network-qos QOS_NETWORK', 'service-policy type queuing output QOS_EGRESS', 'exit',
+        'interface ethernet 1/1-2', ...port, 'priority-flow-control mode on', 'service-policy type qos input QOS_MARKING', 'exit',
+        'interface ethernet 1/4', ...port, 'priority-flow-control mode on', 'service-policy type qos input QOS_MARKING', 'exit',
+        // 上週才加的埠：只設了 VLAN 與 MTU
+        'interface ethernet 1/3', ...port]);
+      s.rdma = [
+        { id: 'g1-g4', from: 'gpu1', nic: 'rdma1', to: 'gpu4', toNic: 'rdma1', label: 'GPU-1 → GPU-4' },
+        { id: 'g2-g4', from: 'gpu2', nic: 'rdma1', to: 'gpu4', toNic: 'rdma1', label: 'GPU-2 → GPU-4' },
+        { id: 'g3-g4', from: 'gpu3', nic: 'rdma1', to: 'gpu4', toNic: 'rdma1', label: 'GPU-3 → GPU-4' },
+        { id: 'g1-g2', from: 'gpu1', nic: 'rdma1', to: 'gpu2', toNic: 'rdma1', label: 'GPU-1 → GPU-2' },
+      ];
+      recompute(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'qg', input: 'number', label: '先看症狀：Leaf-R1 的 Eth1/4 上，被丟掉的封包（Tail Drop）落在哪一個 QOS GROUP？',
+        tip: 'Leaf-R1 的 CLI：show queuing interface ethernet 1/4。每個 QOS GROUP 一個表格，看 WRED/AFD & Tail Drop Pkts 那一列哪一個不是 0（計數器隨時間累加，等幾秒再看）。',
+        answer: '0',
+        explain: 'RoCE 應該在 qos-group 3（no-drop），丟掉的封包卻出現在 qos-group 0：有一條流沒有被分類，掉進預設的佇列。分類是在封包「進來的那個埠」做的 —— 哪一個埠沒有套用 QOS_MARKING？',
+        miss: 'show queuing interface ethernet 1/4 的輸出裡，每個 QOS GROUP 各有一個表格；Tail Drop 不是 0 的那一個就是答案。',
+      },
+      { type: 'rdma', only: ['g1-g4', 'g2-g4', 'g3-g4'], label: '三台節點同時送給 GPU-4：每一條都拿到公平的頻寬（約 33 Gbps），沒有封包被丟掉' },
+      { type: 'rdma', only: ['g1-g2'], label: 'GPU-1 → GPU-2 這一條不會被別人的塞車拖慢（約 65 Gbps）' },
+      {
+        type: 'check', label: '符合規範：每張後端網路卡都是 trust dscp、PFC 只開 priority 3、ToS 106；Leaf-R1 只有 priority 3 不丟',
+        test(s) {
+          for (const n of [1, 2, 3, 4]) {
+            const d = dev(s, 'gpu' + n), r = hostRoce(d, 'rdma1');
+            if (r.trust !== 'dscp') return `${d.name} 的 rdma1 還是 trust pcp：RoCE 的封包沒有 VLAN 標籤，網路卡把它當成 priority 0，交換器對 priority 3 送的 pause 它不會理（mlnx_qos -i rdma1 可以看）`;
+            if (r.pfc.length !== 1 || r.pfc[0] !== 3) return `${d.name} 的 rdma1 的 PFC 開在 ${r.pfc.length ? 'priority ' + r.pfc.join('、') : '沒有任何優先權'}：規範是只開 priority 3`;
+            if (r.tos !== 106) return `${d.name} 的 rdma1 的 RoCE ToS 是 ${r.tos}：規範是 106（DSCP 26 加上 ECT，交換器才能標記 ECN）`;
+          }
+          const nd = nxNoDrop(dev(s, 'r1')), cos = Object.values(nd);
+          if (cos.length !== 1 || cos[0] !== 3) return `Leaf-R1 的 no-drop 是 ${cos.length ? 'priority ' + cos.join('、') : '沒有'}：規範是只有 priority 3（全部都不丟的話，一般流量塞車也會把上游暫停）`;
+          return true;
+        },
+      },
+      { type: 'rdma', storm: ['gpu4:rdma1'], label: 'GPU-4 的網路卡故障、一直送 pause：GPU-1 → GPU-2 的訓練流量照常' },
+    ],
+    hints: [
+      'GPU-2 的終端機：mlnx_qos -i rdma1，第二行是 Priority trust state: pcp（其他三台是 dscp）。sudo mlnx_qos -i rdma1 --trust dscp，或在「網路設定」的 rdma1 把信任改成 dscp。trust 是 pcp 的時候，交換器送的 pause 攔不住它，Leaf-R1 的 Eth1/2 進來的緩衝區會滿。',
+      'Leaf-R1：show interface priority-flow-control，Eth1/3 是 Auto / Off（其他埠是 On / On）；show running-config 裡 Eth1/3 也少了 service-policy type qos input QOS_MARKING。configure terminal → interface ethernet 1/3 → priority-flow-control mode on → service-policy type qos input QOS_MARKING。',
+      '到這裡封包不丟了，但 GPU-1 → GPU-2 還是被拖慢：只靠 PFC 會把整個 priority 3 暫停。開 ECN：policy-map type queuing QOS_EGRESS → class type queuing c-out-8q-q3 → random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0 ecn。最後一項是故障演練：設定模式下 priority-flow-control watch-dog-interval on。',
+    ],
+    solve(s) {
+      ifc(s, 'gpu2', 'rdma1').roce.trust = 'dscp';
+      cfg(s, 'r1', ['interface ethernet 1/3', 'priority-flow-control mode on', 'service-policy type qos input QOS_MARKING', 'exit',
+        'policy-map type queuing QOS_EGRESS', 'class type queuing c-out-8q-q3', 'random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0 ecn', 'exit', 'exit',
+        'priority-flow-control watch-dog-interval on']);
+      s.answers = { qg: '0' };
+    },
+    recap: ['RoCE 要不掉封包：分類（type qos）、no-drop（network-qos 的 pause pfc-cos）、每一跳的 PFC（交換器的埠與網路卡）缺一不可。', 'ECN 先、PFC 墊底：只靠 PFC 會連沒塞車的流一起暫停；PFC watchdog 讓一張壞掉的網路卡拖不垮整張網路。'],
   },
 ];

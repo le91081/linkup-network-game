@@ -1,6 +1,6 @@
 # LinkUp 功能規劃
 
-最後更新：2026-11-24
+最後更新：2026-11-29
 
 README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應該做到什麼、目前做到哪裡、還差多少」。
 每完成或新增一項功能，請同時更新這裡的狀態。
@@ -39,16 +39,16 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 7. 無線網路 | 10 | 0 | 0 | 0 |
 | 8. IPv6 | 8 | 0 | 0 | 0 |
 | 9. 高可用 | 11 | 0 | 0 | 0 |
-| 10. 時間、效能與流量 | 11 | 0 | 0 | 0 |
+| 10. 時間、效能與流量 | 12 | 0 | 0 | 0 |
 | 11. 設備管理與維運 | 18 | 0 | 0 | 0 |
 | 12. 自動化、雲端與虛擬化 | 6 | 0 | 0 | 0 |
 | 13. 設備型錄 | 13 | 0 | 0 | 0 |
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 8 | 1 | 0 | 0 |
-| **合計** | **211** | **1** | **0** | **5** |
+| **合計** | **212** | **1** | **0** | **5** |
 
-另外：關卡 192 關（第 17 節）、證照條目涵蓋情形（第 18 節）、建議的實作順序（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
+另外：關卡 194 關（第 17 節）、證照條目涵蓋情形（第 18 節）、建議的實作順序（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；第 15 節的手機與平板、多語系、無障礙、主題從規劃中移除，不做。
 
@@ -235,6 +235,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 開機時間 | ✅ | 依機型 2 秒到 4 分鐘；按下電源或 `reload` / `execute reboot` 之後，這段時間和關機一樣 |
 | 流量互相擠壓 | ✅ | 背景流量依路徑上剩下的頻寬分配（小的先滿足、其餘平分，近似 TCP 公平分享）；`iperf3` 與檔案傳輸會和它們搶頻寬 |
 | QoS | ✅ | MQC：class-map、policy-map（priority / LLQ、bandwidth、fair-queue、queue-limit、set dscp、police、shape 加子政策）、service-policy；Catalyst 2960 的 `mls qos`、trust 與 CoS→DSCP 對照表、AutoQoS；營運商的 CIR 管制；`show policy-map interface`。沒有 WRED、交換器的出口佇列、FortiGate 的流量整形 |
+| 無損乙太網路（RoCEv2） | ✅ | 訓練工作的 RDMA 流量（`state.rdma`）照 max-min 分配；塞住的出口往回逐跳檢查分類（NX-OS 的 type qos）、no-drop（network-qos 的 `pause pfc-cos`）、PFC（交換器的埠與伺服器的網路卡，auto 靠 DCBX）、ECN（queuing 的 `random-detect … ecn` 與兩端的 DCQCN）：掉封包只剩四分之一、只靠 PFC 會連帶暫停同一個優先權的其他流 (head-of-line blocking)、ECN 加 PFC 才是無損又不互相拖累；PFC storm 一路回堵，PFC watchdog 關掉卡住的佇列；`show interface priority-flow-control`、`show queuing interface`、`show queuing pfc-queue`、`show policy-map system`；伺服器的 `mlnx_qos`、`cma_roce_tos`、`rdma statistic`、`ib_write_bw`；`rdma` 任務目標與 storm 的故障演練 → 22-3。沒有緩衝區大小、PFC 死結、DCQCN 的參數 |
 | 排程事件 | ✅ | 關卡劇本 `s.script`：時間到了切斷 / 修好線路、開關背景流量，跳出通知，線路的說明寫出原因；快轉到收斂不會特地跳過去（→ 12-4） |
 | 流量產生器與流量圖 | ✅ | 主機可以新增持續傳輸；網管畫面有每條線路的使用率與趨勢；2D 拓撲圖的「流量熱圖」：每條線依比較忙的方向著色（綠、黃、橘、紅）、越忙越粗，中間標出 Mbps 與使用率 |
 
@@ -296,7 +297,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 | 功能 | 狀態 | 說明 |
 | --- | --- | --- |
-| 關卡 | ✅ | 22 章 192 關（清單見第 17 節） |
+| 關卡 | ✅ | 22 章 194 關（清單見第 17 節） |
 | 任務目標 | ✅ | ping、TCP、UDP、DHCP、設定檢查、故障演練、IPv6 ping、傳輸速率、遠端登入（SSH / Telnet 帳號密碼）、IP 電話註冊、通話品質 (MOS)、HTTPS（連得上之後還要通過憑證驗證）、路徑（一定要經過 / 不能經過某台設備）；TCP 的目標交握完還會送一個裝滿的資料區段（設了 DF），MTU 的問題才看得出來 |
 | 觀察題 | ✅ | 任務目標的一種（`type: 'ask'`，engine/ask.js）：玩家觀察之後作答，不是把網路弄通。單選、複選、填空（MAC、IP、埠名、數字，比對前先正規化）；正確答案由關卡給的函式從目前的網路算出來（換了接線、VLAN，答案跟著變）；每個錯的選項有自己的說明，填空題可以針對常見的錯誤答案給回饋；答案存在 `state.answers`（存檔、復原、參考解法都看得到）。作答馬上判定，不影響其他目標的結果 → 第 18 章 |
 | 提示與星等 | ✅ | 每關 3 個提示，看一個少一顆星 |
@@ -359,7 +360,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 ## 17. 關卡規劃
 
-### 現有的 192 關
+### 現有的 194 關
 
 | 章 | 關卡 |
 | --- | --- |
@@ -384,7 +385,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 19 進階實作 | 多一台路由器，要多打五條 neighbor（iBGP route reflector）、備援線路比主線還忙（BGP 的 local-preference / MED / community）、一台更新伺服器，兩家客戶都要用（L3VPN extranet）、兩台核心各做各的（STP / HSRP / EtherChannel 對齊）、兩條專線，只有慢的那條在跑（EIGRP 彙總、variance、種子 metric）、兩個路由協定、兩個交界（雙向重分配的迴圈、管理距離、路由標籤）、鏡像埠上，要看的封包一個都沒有（SPAN / RSPAN）、核心一被掃，SSH 就進不去（CoPP）、4G 備援照流量計費，平常要關著（EEM） |
 | 20 專家情境 | 接手的第一天：六張工單（企業骨幹：OSPF 多區域、預設路由主備、NAT、DMVPN + IPsec、ACL）、業者的夜班：骨幹上的四張工單（LDP、VPNv4 route reflector、PE-CE 靜態路由、route-target） |
 | 21 大型資料中心 | 只用到一台 Spine（eBGP underlay、maximum-paths、Leaf 的 AS 重複） |
-| 22 AI 資料中心 | Rail 接錯了（GPU 叢集的後端網路、LLDP 對線、Jumbo Frame） |
+| 22 AI 資料中心 | Rail 接錯了（GPU 叢集的後端網路、LLDP 對線、Jumbo Frame）、一台 GPU 伺服器，四張網路（前端 / 後端 / 儲存 / BMC、只有前端設閘道）、訓練一跑就掉速（無損乙太網路：分類、no-drop、PFC、ECN、PFC watchdog） |
 
 ### 規劃中的關卡
 
@@ -454,6 +455,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | 25（已完成） | 學習體驗：關卡選單重做（章節導覽、搜尋、學習路線）、觀察題與第 18 章封包實驗室（封裝、MAC 學習、廣播網域、TCP、NAT）、DNS 轉送器（→ 3-7）、SYN flood 與 FortiGate 的 DoS 政策（→ 6-21）、2D 拓撲圖的設備符號 / VLAN 配色 / 封包動畫、3D 的埠名標示與協定標籤、收合學習筆記；知識庫補 12 則、題庫補 21 題（含 CCNA 5.2） | 關卡多到找不到下一步；基礎觀念原本只有文字，沒有動手觀察的關卡 |
 | 26（已完成） | 進階內容：第 19 章進階實作（6 關）與第 20 章專家情境（2 關，多張工單）；知識庫 141 → 154 則，66 則加上「深入了解」與小節目錄；證照地圖加上 CCNP ENCOR / ENARSI 與 CCIE EI。引擎補上：Null0 丟棄路由（靜態、EIGRP 彙總、OSPF area range）、EIGRP 的 traffic share 與依比例分流、路由標籤與 redistribute … route-map、distance（OSPF / EIGRP）、OSPF 的 distribute-list … in、default-information originate 的 always / metric / metric-type、VPNv4 的 route reflector、同一台 PE 上 VRF 之間的 RT 匯入、track 可以追蹤交換器的埠；主機的終端機全部改成 Linux（iproute2、dig、ss…） | 想練 CCNP / CCIE 等級的題目；知識庫原本每則只有簡短說明 |
 | 27（已完成） | 第 19 章補上 SPAN / RSPAN、CoPP、EEM 三關與引擎；第 21 章大型資料中心、第 22 章 AI 資料中心各一關（設計與後續的關卡見第 20 節）；知識庫新增「資料中心與 AI 網路」十六篇（154 → 170 則）。引擎補上：RSPAN、control-plane 的限速與 CPU 模型、EEM applet、BGP 多路徑、L3 交換器與 Nexus 的 BGP（NX-OS 的巢狀語法）、GPU 伺服器（多張後端網路卡、送 LLDP） | 想練大型機房與 GPU 叢集；CCNP / CCIE 還缺的三個條目 |
+| 28（已完成） | 第 22 章補上兩關：22-2 一台 GPU 伺服器，四張網路；22-3 訓練一跑就掉速。引擎補上無損乙太網路（engine/roce.js：訓練流量的 max-min 分配、分類 → no-drop → PFC → ECN 的逐跳檢查、PFC 連帶暫停、PFC storm 與 watchdog、依時間累加的計數器）、NX-OS 的三種 QoS 政策與 system qos（engine/nxqos.js，CLI 與圖形介面同一份設定）、伺服器的 RDMA 網路卡與工具（mlnx_qos、cma_roce_tos、rdma、ib_write_bw）、`rdma` 任務目標（含 PFC storm 的故障演練）；GPU 伺服器多了兩個儲存的埠；NX-OS 的 `interface ethernet 1/1-3` 與 `spanning-tree port type edge` | 第 20 節實作順序的第 3、4 步 |
 | 暫停 | 遊戲系統（第 14 節）：成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 | 剩下 | VXLAN / EVPN 的實作關卡（要先有 VTEP 的封裝）、流量型的 DoS 與 SYN cookie、Wi-Fi 的空中時間與最低資料速率（同頻干擾與頻道寬度已經在 5-4）；CCNA v2.0（預計 2027 年 2 月）上路後重新檢查第 18 節的對照表 | 需要引擎先有對應的功能，或等外部的改版 |
 
@@ -485,8 +487,8 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | 關卡 | 情境 | 學到什麼 | 需要的引擎功能 | 狀態 |
 | --- | --- | --- | --- | --- |
 | 22-1 Rail 接錯了 | 每台節點四張 GPU，後端的埠應該各接一台 Leaf（一條 rail 一台）。有一台節點的兩條線插反了：燈都亮，但那兩張 GPU 碰不到其他節點；另外有一個埠沒有開 Jumbo Frame | 後端網路為什麼獨立、rail 的接法為什麼讓同編號的 GPU 一跳就到、用 LLDP 逐埠對線、MTU 要整條路一致 | GPU 伺服器的型號（四個後端埠、送 LLDP）、Nexus 每個介面的 MTU（已有） | ✅ |
-| 22-2 一台 GPU 伺服器，四張網路 | 新的 GPU 節點上架。它有前端、後端（每張 GPU 一張網路卡）、儲存、BMC 四種網路卡，接錯一條訓練就起不來 | 前端 / 後端 / 儲存 / 帶外管理各自的用途與設計目標；用 LLDP 對線；後端為什麼要獨立一張網路 | GPU 伺服器的型號（多張網路卡）、觀察題（已有） | ⬜ |
-| 22-3 訓練一跑就掉速 | RoCEv2 的訓練流量時快時慢。交換器的計數器顯示有封包被丟掉，RDMA 一掉封包就整段重傳 | 無損乙太網路：PFC 只開在 RDMA 的那個優先權、ECN 的門檻（先標記、再暫停）、DSCP 要一路信任到底、兩端的設定要一致；PFC storm 與 watchdog | PFC、ECN 標記、無損佇列的逐跳檢查（roce.js）、rdma 目標 | ⬜ |
+| 22-2 一台 GPU 伺服器，四張網路 | 新的 GPU 節點上架。它有前端、後端（每張 GPU 一張網路卡）、儲存、BMC 四種網路卡，接錯一條訓練就起不來 | 前端 / 後端 / 儲存 / 帶外管理各自的用途與設計目標；用 LLDP 對線；後端為什麼要獨立一張網路 | GPU 伺服器的型號（多張網路卡）、觀察題（已有） | ✅ |
+| 22-3 訓練一跑就掉速 | RoCEv2 的訓練流量時快時慢。交換器的計數器顯示有封包被丟掉，RDMA 一掉封包就整段重傳 | 無損乙太網路：PFC 只開在 RDMA 的那個優先權、ECN 的門檻（先標記、再暫停）、DSCP 要一路信任到底、兩端的設定要一致；PFC storm 與 watchdog | PFC、ECN 標記、無損佇列的逐跳檢查（roce.js）、rdma 目標 | ✅ |
 | 22-4 八條大象流，擠在兩條線上 | 四條上行，但訓練的流量只走其中兩條：RoCE 的流量很少、很大，雜湊撞在一起 | ECMP 是照流分、不是照量分；大象流的熵太低；用 UDP 來源埠增加熵、動態負載平衡（flowlet）、封包層級的分散，或乾脆用 rail 避開 | ECMP 的雜湊納入第四層的埠、每條流的頻寬模型 | ⬜ |
 | 22-5 400G 的線，三公尺就到頂 | 新的後端網路全部用 400G。有幾條線燈不亮，有幾條一直有 CRC 錯誤 | DAC / ACC / AEC / AOC 與光模組各自的距離與耗電、400G 拆成 4×100G、兩端的 FEC 要一致、MPO 的極性 | 400G 的埠與線材型號、FEC（optics.js、breakout.js 已有 100G 的部分） | ⬜ |
 | 22-6 一櫃四十千瓦 | GPU 機櫃一開機，A 路的斷路器就跳了；B 路單獨也撐不住 | 每櫃的耗電怎麼估、A / B 兩路各自要撐得住全部、PDU 與斷路器的額定值、為什麼到了這個密度要用水冷 | 每一路的容量上限（power.js 目前只算 UPS 的額定瓦數） | ⬜ |
@@ -521,8 +523,8 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | 功能 | 做法 | 狀態 |
 | --- | --- | --- |
 | BGP 多路徑 | `maximum-paths <n>`（eBGP）、`maximum-paths ibgp <n>`、`bgp bestpath as-path multipath-relax`：最佳路徑之外，條件一樣好的路也放進路由表。L3 交換器也能跑 BGP，Nexus 用 NX-OS 的巢狀語法（`feature bgp`） | ✅ |
-| GPU 伺服器 | 新型號（四張 GPU 的機型）：2 個前端埠、4 個後端埠（每張 GPU 一個）、BMC；每個埠各自的位址，伺服器會送 LLDP。八張 GPU 與儲存埠的機型還沒有 | ✅ |
-| 無損乙太網路 | 交換器的埠：`priority-flow-control mode on`、哪個優先權不丟、ECN 的門檻、信任 DSCP；RDMA 的流量逐跳檢查，任何一跳不是無損就算出掉速的程度 | ⬜ |
+| GPU 伺服器 | 新型號（四張 GPU 的機型）：2 個前端埠、4 個後端埠（每張 GPU 一個）、2 個儲存埠、BMC；每個埠各自的位址，伺服器會送 LLDP；後端與儲存的埠是 RDMA 的網路卡（mlx5_0 – mlx5_5）。八張 GPU 的機型還沒有 | ✅ |
+| 無損乙太網路 | NX-OS 的 type qos / network-qos / queuing 三種政策與 system qos、埠上的 `priority-flow-control mode on | off | auto`（auto 靠 DCBX）、PFC watchdog；伺服器網路卡的 trust、PFC、ToS、ECN；訓練流量照 max-min 分配，塞住的出口往回逐跳檢查分類、no-drop、PFC，再看 ECN：掉封包、只靠 PFC（連帶暫停）、只有 ECN、兩個都有四種結果；計數器隨時間累加（engine/roce.js、engine/nxqos.js）。沒有模擬緩衝區的大小與 PFC 死結 | ✅ |
 | 400G 的交換器與線材 | 新型號（32×400G）、DAC 的長度上限、FEC 的種類 | ⬜ |
 | ECMP 的雜湊 | 雜湊納入來源與目的埠；每條流佔多少頻寬、撞在一起時各分到多少 | ⬜ |
 | 每一路電的容量 | PDU / 斷路器的額定安培數，超過就跳電 | ⬜ |
@@ -532,8 +534,8 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 
 1. 知識庫的新分類與十六篇文章（不需要引擎，先讓觀念上線；已完成）。
 2. BGP 多路徑與 NX-OS 的 BGP 語法 → 21-1（已完成）。
-3. GPU 伺服器的型號 → 22-1（已完成）、22-2。
-4. 無損乙太網路 → 22-3（下一步：NX-OS 的 network-qos / queuing / qos 三種政策、每個埠的 `priority-flow-control mode on`、`show interface priority-flow-control`；RDMA 的流量逐跳檢查分類、PFC、ECN 三件事）。
+3. GPU 伺服器的型號 → 22-1、22-2（已完成）。
+4. 無損乙太網路 → 22-3（已完成）。
 5. ECMP 的雜湊與每條流的頻寬 → 22-4、21-2。
 6. 400G 與電力的容量 → 22-5、22-6。
 7. VXLAN / EVPN → 21-4、21-5、22-8（工程最大，放最後）。

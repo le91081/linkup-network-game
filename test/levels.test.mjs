@@ -6611,6 +6611,151 @@ console.log('\n資料中心：BGP 多路徑、NX-OS 的 BGP 語法、GPU 伺服�
     sim.advance(s, 35); // 等下一次 LLDP 的通告（每 30 秒）
     ok(/^GPU-3 +Eth1\/3 +120 +S +rdma2$/m.test(cli('r2', ['show lldp neighbors'])), '下一次通告之後，Leaf-R2 的 Eth1/3 看到的是 rdma2');
   }
+  // ── 無損乙太網路（RoCEv2）：分類、no-drop、PFC、ECN、PFC watchdog；NX-OS 的三種 QoS 政策 ──
+  {
+    const { roceRun, pfcOper, roceCounters, nicCounters, maxMin } = await import('../src/engine/roce.js');
+    const { nxqSimple, nxqSetSimple } = await import('../src/engine/nxqos.js');
+    const { rdmaCmd } = await import('../src/ui/term-roce.js');
+    const near = (a, b) => Math.abs(a - b) < 0.06;
+    ok(maxMin([['a', 'c'], ['b', 'c'], ['a', 'd']], { a: 100, b: 100, c: 100, d: 100 }).every((v) => near(v, 50)) && near(maxMin([['a', 'x'], ['b', 'x'], ['c', 'x'], ['a', 'y']], { a: 100, b: 100, c: 100, x: 100, y: 100 })[3], 66.7), 'max-min 公平分配：三條擠一個埠各拿三分之一，同一張網路卡上另一條拿剩下的');
+    {
+      const lv = LEVELS.find((x) => x.id === 'l194'), s = lv.setup(); settle(s);
+      const { cli, rc } = tools(s);
+      const run = (opt) => roceRun(s, s.rdma, (from, spec) => sim.transact(s, from, spec), opt);
+      const states = (r) => r.flows.map((f) => f.state).join(',');
+      const of = (r, id) => r.flows.find((f) => f.id === id);
+      let r = run();
+      ok(states(r) === 'pause,drop,drop,victim' && near(of(r, 'g2-g4').gbps, 8.3) && near(of(r, 'g1-g2').gbps, 33.3) && near(of(r, 'g1-g2').ideal, 66.7), '開場：網路卡 trust pcp 的、沒有分類的那兩條掉封包（只剩四分之一）；無損的那一條靠 PFC，同一張網路卡上的另一條被拖慢');
+      ok(/trust pcp/.test(of(r, 'g2-g4').why) && of(r, 'g2-g4').failDev === 'gpu2' && /Eth1\/3 沒有套用 type qos 的政策/.test(of(r, 'g3-g4').why) && /head-of-line/.test(of(r, 'g1-g2').why), '原因指到是哪一台、哪一個埠、少了哪一環');
+      const pf = cli('r1', ['show interface priority-flow-control']);
+      ok(!pfcOper(s, 'r1', 'Eth1/3').oper && pfcOper(s, 'r1', 'Eth1/1').cos.join() === '3' && /^Ethernet1\/3 +Auto Off/m.test(pf) && /^Ethernet1\/1 +On +On +\(8\)/m.test(pf), 'PFC 的模式 auto 靠 DCBX 協商：對面是伺服器就不會運作；on 的埠 VL bmap 是 8（priority 3）');
+      sim.advance(s, 10);
+      const c4 = roceCounters(s, 'r1', 'Eth1/4'), c2 = roceCounters(s, 'r1', 'Eth1/2');
+      ok(c4.byQ[0].drop > 1e6 && !c4.byQ[3].drop && c4.byQ[3].tx > 1e6 && c2.dropIn > 1e6 && c2.txPause > 1000 && roceCounters(s, 'r1', 'Eth1/1').txPause > 1000, '計數器隨時間累加，分 qos-group：沒分類的丟在 qos-group 0；上游不理 pause 的丟在進來的緩衝區（pause 照送）');
+      const q4 = cli('r1', ['show queuing interface ethernet 1/4']);
+      ok(/QOS GROUP 0[\s\S]*?Tail Drop Pkts \| +[1-9]\d+\|[\s\S]*QOS GROUP 3[\s\S]*?Tail Drop Pkts \| +0\|/.test(q4) && /PFC_COS QOS_Group/.test(q4) && /qos-group 3 的佇列沒有開 ECN/.test(q4), 'show queuing interface：每個 QOS GROUP 一張表，Tail Drop 出現在 qos-group 0');
+      const nic = [];
+      rdmaCmd({ state: s }, s.devices.gpu4, 'rdma', ['statistic', 'show'], false, 'rdma statistic show', (l) => nic.push(l), () => {});
+      ok(nicCounters(s, 'gpu4', 'rdma1').oos > 1e6 && /out_of_sequence [1-9]\d+/.test(nic[0]) && /go-back-N/.test(nic.join('\n')), '收端的網路卡：out_of_sequence 一直增加（rdma statistic show）');
+      // 一步一步修
+      const out = [];
+      const sh = (dv, c, args, sudo, line) => { out.length = 0; let changed = false; rdmaCmd({ state: s }, s.devices[dv], c, args, sudo, line, (l) => out.push(l), () => { changed = true; }); if (changed) settle(s); return out.join('\n'); };
+      ok(/Priority trust state: pcp/.test(sh('gpu2', 'mlnx_qos', ['-i', 'rdma1'], false, 'mlnx_qos -i rdma1')) && /Operation not permitted/.test(sh('gpu2', 'mlnx_qos', ['-i', 'rdma1', '--trust', 'dscp'], false, 'mlnx_qos -i rdma1 --trust dscp')) && s.devices.gpu2.ifaces.find((i) => i.id === 'rdma1').roce.trust === 'pcp', 'mlnx_qos：看得到 trust 是 pcp；沒有 sudo 改不了');
+      ok(/Priority trust state: dscp/.test(sh('gpu2', 'mlnx_qos', ['-i', 'rdma1', '--trust', 'dscp'], true, 'sudo mlnx_qos -i rdma1 --trust dscp')) && /prio:3 dscp:31,30,29,28,27,26,25,24,/.test(out.join('\n')) && /enabled +0 +0 +0 +1 +0/.test(out.join('\n')), 'sudo mlnx_qos --trust dscp：改好之後列出 dscp2prio 與 PFC 的表');
+      r = run();
+      ok(states(r) === 'pause,pause,drop,victim' && near(of(r, 'g2-g4').gbps, 33.3), 'GPU-2 改成 trust dscp：那一條不再掉封包');
+      cli('r1', ['configure terminal', 'interface ethernet 1/3', 'service-policy type qos input QOS_MARKING', 'end']);
+      r = run();
+      ok(of(r, 'g3-g4').state === 'drop' && /Eth1\/3 沒有 PFC/.test(of(r, 'g3-g4').why), '補上分類還不夠：那個埠的 PFC 沒有運作，佇列滿了沒辦法叫上游暫停');
+      cli('r1', ['configure terminal', 'interface ethernet 1/3', 'priority-flow-control mode on', 'end']);
+      r = run();
+      ok(states(r) === 'pause,pause,pause,victim' && near(of(r, 'g1-g2').gbps, 33.3) && !Object.values(r.ports).some((p) => p.dropIn || Object.values(p.byQ).some((q) => q.drop)), '全程無損、沒有 ECN：沒有封包被丟，但 GPU-1 → GPU-2 還是被 PFC 拖慢');
+      cli('r1', ['configure terminal', 'policy-map type queuing QOS_EGRESS', 'class type queuing c-out-8q-q3', 'random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0', 'end']);
+      ok(of(run(), 'g1-g4').state === 'pause' && /少了最後的 ecn/.test(cli('r1', ['show queuing interface ethernet 1/4'])), 'random-detect 少了 ecn：超過門檻是丟不是標記，RoCE 的送端不會降速');
+      cli('r1', ['configure terminal', 'policy-map type queuing QOS_EGRESS', 'class type queuing c-out-8q-q3', 'random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0 ecn', 'end']);
+      r = run();
+      ok(states(r) === 'ok,ok,ok,full' && near(of(r, 'g1-g2').gbps, 66.7) && near(of(r, 'g1-g4').gbps, 32.7) && !Object.values(r.ports).some((p) => p.txPause), '開了 ECN：擠在一起的三條自己降速，另一條拿回 66.7 Gbps，PFC 不再觸發');
+      sim.advance(s, 10);
+      sh('gpu1', 'rdma', ['statistic', 'show'], false, 'rdma statistic show');
+      ok(roceCounters(s, 'r1', 'Eth1/4').byQ[3].ecn > 1000 && nicCounters(s, 'gpu4', 'rdma1').cnpSent > 1000 && /rp_cnp_handled [1-9]/.test(out.join('\n')), 'ECN 的計數器：交換器標記、收端回 CNP、送端處理 CNP');
+      // PFC storm 與 watchdog
+      r = run({ storm: ['gpu4:rdma1'] });
+      ok(states(r) === 'storm,storm,storm,blocked' && /PFC storm/.test(of(r, 'g1-g2').why) && r.ports['r1:Eth1/4'].stuck, 'GPU-4 的網路卡一直送 pause：往它的佇列卡住，往回暫停上游，連 GPU-1 → GPU-2 都停了');
+      cli('r1', ['configure terminal', 'priority-flow-control watch-dog-interval on', 'end']);
+      r = run({ storm: ['gpu4:rdma1'] });
+      ok(states(r) === 'wd,wd,wd,full' && near(of(r, 'g1-g2').gbps, 66.7) && r.ports['r1:Eth1/4'].wdShut.join() === '3', 'PFC watchdog：關掉卡住的佇列，其他節點之間照常');
+      s.devices.gpu4.ifaces.find((i) => i.id === 'rdma1').roce.storm = true; settle(s);
+      ok(/TAHUSD_SYSLOG_PFCWD_QUEUE_SHUTDOWN: Queue 3 of Ethernet1\/4 is shutdown/.test(cli('r1', ['show logging'])) && /Ethernet1\/4 +Enabled \(0x8\) +- - - Y - - - -/.test(cli('r1', ['show queuing pfc-queue'])), '網路卡真的故障時：交換器的紀錄有 watchdog 關掉佇列的訊息，show queuing pfc-queue 標出是哪一個');
+      delete s.devices.gpu4.ifaces.find((i) => i.id === 'rdma1').roce.storm; settle(s);
+      s.answers = { qg: '0' };
+      ok(sim.evaluate(s, lv.objectives).every((x) => x.pass), '一步一步用指令修完：五個目標都通過');
+      // running-config 是 NX-OS 的寫法，整份貼到另一台 Nexus 上得到一樣的設定
+      const cfgText = rc('r1');
+      ok(/^class-map type qos match-all RDMA\n {2}match dscp 26$/m.test(cfgText) && /^policy-map type network-qos QOS_NETWORK\n {2}class type network-qos c-8q-nq3\n {4}pause pfc-cos 3\n {4}mtu 9216$/m.test(cfgText) && /^system qos\n {2}service-policy type queuing output QOS_EGRESS\n {2}service-policy type network-qos QOS_NETWORK$/m.test(cfgText)
+        && /^interface Ethernet1\/3\n description to gpu-3\n mtu 9216\n priority-flow-control mode on\n service-policy type qos input QOS_MARKING\n/m.test(cfgText) && /^ spanning-tree port type edge$/m.test(cfgText) && /^priority-flow-control watch-dog-interval on$/m.test(cfgText), 'running-config：三種政策、system qos、埠上的 PFC 與分類、port type edge');
+      const s2 = MS([D('n9332', 'x', { name: 'X' })]); settle(s2);
+      const S2 = iosSession(() => s2.devices.x, () => s2); S2.exec('enable'); S2.exec('configure terminal');
+      const bad = cfgText.split('\n').filter((l) => S2.exec(l).out.some((x) => /^%/.test(x)) && /qos|queuing|class |pause|random|priority-flow|bandwidth|set /.test(l));
+      const canon = (o) => JSON.stringify(o, (k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((x) => [x, v[x]])) : v));
+      ok(!bad.length && canon(s2.devices.x.nxq) === canon(s.devices.r1.nxq) && s2.devices.x.sw.ports['Eth1/3'].pfc === 'on' && s2.devices.x.sw.ports['Eth1/3'].qosIn === 'QOS_MARKING', 'running-config 貼回另一台 Nexus：QoS 的設定一模一樣');
+      // 圖形介面用的簡化視圖讀到的就是 CLI 打的設定
+      const m = nxqSimple(s.devices.r1);
+      ok(m.cos === 3 && m.qg === 3 && m.dscp === 26 && m.markPolicy === 'QOS_MARKING' && m.ecn.min === 150 && m.ecn.max === 3000 && m.wd === true, '圖形介面讀到 CLI 打的設定：priority 3、DSCP 26、ECN 的門檻、watchdog');
+    }
+    {
+      // 圖形介面在一台空的 Nexus 上設定：產生的是同一套政策，CLI 看得到
+      const s = MS([D('n93180', 'n', { name: 'N9K' }), D('c9300', 'c', { name: 'C9300' })], [['n:Eth1/1', 'c:Te1/1/1']]); settle(s);
+      const { cli, rc } = tools(s);
+      nxqSetSimple(s.devices.n, { cos: 3 }); nxqSetSimple(s.devices.n, { dscp: 26 }); nxqSetSimple(s.devices.n, { ecn: true }); nxqSetSimple(s.devices.n, { wd: true });
+      const t = rc('n');
+      ok(/^policy-map type network-qos QOS_NETWORK\n {2}class type network-qos c-8q-nq3\n {4}pause pfc-cos 3/m.test(t) && /^class-map type qos match-all RDMA\n {2}match dscp 26\npolicy-map type qos QOS_MARKING\n {2}class RDMA\n {4}set qos-group 3$/m.test(t) && /random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0 ecn/.test(t) && /^system qos\n {2}service-policy type queuing output QOS_EGRESS\n {2}service-policy type network-qos QOS_NETWORK$/m.test(t), '圖形介面設定之後，running-config 是完整的三種政策');
+      nxqSetSimple(s.devices.n, { ecn: false }); nxqSetSimple(s.devices.n, { cos: null });
+      ok(nxqSimple(s.devices.n).cos === null && !nxqSimple(s.devices.n).ecn && !/pause pfc-cos|random-detect/.test(rc('n')), '圖形介面關掉 no-drop 與 ECN：對應的那兩行消失');
+      // CLI 的錯誤訊息與限制
+      ok(/找不到 class-map type network-qos RDMA/.test(cli('n', ['configure terminal', 'policy-map type network-qos NQ', 'class type network-qos RDMA'])) && /Nexus 9000 的寫法是 pause pfc-cos/.test(cli('n', ['class type network-qos c-8q-nq3', 'pause no-drop']))
+        && /只能套在 system qos/.test(cli('n', ['exit', 'exit', 'interface ethernet 1/1', 'service-policy type network-qos NQ'])) && /policy-map NOPE 不存在/.test(cli('n', ['service-policy type qos input NOPE', 'end'])), 'network-qos 只認內建的類別、只能套在 system qos；不存在的政策套不上去');
+      cli('n', ['configure terminal', 'class-map RDMA2', 'match dscp af31 46', 'match cos 3', 'exit', 'policy-map MARK2', 'class RDMA2', 'set qos-group 3', 'exit', 'exit', 'interface ethernet 1/1-2', 'service-policy type qos input MARK2', 'end']);
+      ok(/^class-map type qos match-all RDMA2\n {2}match dscp 26,46\n {2}match cos 3$/m.test(rc('n')) && s.devices.n.sw.ports['Eth1/2'].qosIn === 'MARK2' && /is in use/.test(cli('n', ['configure terminal', 'no policy-map type qos MARK2'])) && /is in use/.test(cli('n', ['no class-map type qos RDMA2', 'end'])), 'NX-OS 沒寫 type 就是 type qos；interface ethernet 1/1-2 是範圍；還在用的政策與 class-map 刪不掉');
+      ok(/NX-OS 的寫法/.test(cli('c', ['configure terminal', 'class-map type qos X'])) && /NX-OS 的寫法/.test(cli('c', ['system qos'])) && /NX-OS 的寫法/.test(cli('c', ['interface Te1/1/1', 'priority-flow-control mode on', 'end'])) && /這是 NX-OS 的指令/.test(cli('c', ['show interface priority-flow-control'])), 'Catalyst（IOS）沒有這些指令：錯誤訊息說明這是 NX-OS 的寫法');
+      ok(/default-nq-policy/.test(cli('c', ['show policy-map system'])) === false && /default-nq-policy[\s\S]*c-8q-nq-default/.test(cli('n', ['configure terminal', 'system qos', 'no service-policy type network-qos', 'end', 'show policy-map system type network-qos'])), '沒有套用 network-qos 的政策時，show policy-map system 是系統預設的 default-nq-policy');
+    }
+    {
+      // 兩層的網路：PFC 要每一跳都成立；Nexus 之間 auto 會用 DCBX 協商出來
+      const gpu = (n) => D('gpusrv', 'g' + n, { name: 'G' + n, init(d) { Object.assign(d.ifaces.find((i) => i.id === 'rdma1'), { mode: 'static', ip: `10.20.1.${10 + n}`, mask: '255.255.255.0', mtu: 9000, roce: { trust: 'dscp', pfc: [3], tos: 106, ecn: true } }); } });
+      const s = MS([D('n9332', 'a', { name: 'Leaf-A' }), D('n9332', 'b', { name: 'Leaf-B' }), D('n9332', 'sp', { name: 'Spine' }), gpu(1), gpu(3), gpu(4)],
+        [['g1:rdma1', 'a:Eth1/1'], ['a:Eth1/31', 'sp:Eth1/1'], ['sp:Eth1/2', 'b:Eth1/31'], ['g3:rdma1', 'b:Eth1/3'], ['g4:rdma1', 'b:Eth1/4']]);
+      settle(s);
+      const { cli } = tools(s);
+      const QOS = ['class-map type qos match-all RDMA', 'match dscp 26', 'exit', 'policy-map type qos MARK', 'class RDMA', 'set qos-group 3', 'exit', 'exit',
+        'policy-map type network-qos NQ', 'class type network-qos c-8q-nq3', 'pause pfc-cos 3', 'exit', 'exit',
+        'policy-map type queuing QUE', 'class type queuing c-out-8q-q3', 'random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0 ecn', 'exit', 'exit',
+        'system qos', 'service-policy type network-qos NQ', 'service-policy type queuing output QUE', 'service-policy type qos input MARK', 'exit'];
+      const L2 = ['switchport access vlan 10', 'mtu 9216', 'spanning-tree port type edge'];
+      cli('a', ['configure terminal', 'vlan 10', 'exit', ...QOS, 'interface ethernet 1/1', ...L2, 'priority-flow-control mode on', 'exit', 'interface ethernet 1/31', ...L2, 'end']);
+      cli('b', ['configure terminal', 'vlan 10', 'exit', ...QOS, 'interface ethernet 1/3-4', ...L2, 'priority-flow-control mode on', 'exit', 'interface ethernet 1/31', ...L2, 'end']);
+      cli('sp', ['configure terminal', 'vlan 10', 'exit', 'interface ethernet 1/1-2', ...L2, 'end']);
+      settle(s);
+      const flows = [{ id: 'far', from: 'g1', nic: 'rdma1', to: 'g3', toNic: 'rdma1' }, { id: 'near', from: 'g4', nic: 'rdma1', to: 'g3', toNic: 'rdma1' }];
+      let r = roceRun(s, flows, (from, spec) => sim.transact(s, from, spec));
+      const far = () => r.flows.find((f) => f.id === 'far');
+      ok(far().links.length === 4 && far().state === 'ecn-only' && far().failDev === 'b' && /Leaf-B 的 Eth1\/31 沒有 PFC/.test(far().why) && r.flows.find((f) => f.id === 'near').state === 'ok', '兩層：Spine 還沒有 no-drop 的類別，Leaf 的上行協商不出 PFC —— 經過 Spine 的那一條只有 ECN 沒有 PFC，同一台 Leaf 上的另一條不受影響');
+      cli('sp', ['configure terminal', ...QOS, 'end']); settle(s);
+      r = roceRun(s, flows, (from, spec) => sim.transact(s, from, spec));
+      ok(pfcOper(s, 'b', 'Eth1/31').oper && pfcOper(s, 'sp', 'Eth1/2').mode === 'auto' && far().state === 'ok', 'Spine 補上三種政策：Nexus 之間的 auto 用 DCBX 協商出 PFC，整條路都無損');
+      cli('sp', ['configure terminal', 'interface ethernet 1/1', 'priority-flow-control mode off', 'end']); settle(s);
+      r = roceRun(s, flows, (from, spec) => sim.transact(s, from, spec));
+      ok(far().state === 'ecn-only' && far().failDev === 'sp' && /Spine 的 Eth1\/1 沒有 PFC/.test(far().why), '中間一跳關掉 PFC：往回暫停的那條鏈在 Spine 斷掉');
+    }
+    {
+      // 沒有 RDMA 網路卡的主機、其他的主機工具
+      const lv = LEVELS.find((x) => x.id === 'l194'), s = lv.setup(); lv.solve(s); settle(s);
+      const out = [];
+      const sh = (dv, c, args, sudo, line) => { out.length = 0; let ch = false; rdmaCmd({ state: s }, s.devices[dv], c, args, sudo, line, (l) => out.push(l), () => { ch = true; }); if (ch) settle(s); return out.join('\n'); };
+      ok(/^mlx5_0 port 1 ==> rdma1 \(Up\)$/m.test(sh('gpu1', 'ibdev2netdev', [], false, 'ibdev2netdev')) && /mlx5_4 port 1 ==> stor1 \(Down\)/.test(out.join('\n')) && /link mlx5_0\/1 state ACTIVE physical_state LINK_UP netdev rdma1/.test(sh('gpu1', 'rdma', ['link'], false, 'rdma link')), 'ibdev2netdev、rdma link：RDMA 的裝置對應到哪一張網路卡（後端四張 + 儲存兩張）');
+      ok(sh('gpu1', 'cma_roce_tos', ['-d', 'mlx5_0'], false, 'cma_roce_tos -d mlx5_0') === '106' && /Permission denied/.test(sh('gpu1', 'cma_roce_tos', ['-d', 'mlx5_0', '-t', '0'], false, 'cma_roce_tos -d mlx5_0 -t 0')) && /ECN 欄位是 0/.test(sh('gpu1', 'cma_roce_tos', ['-d', 'mlx5_0', '-t', '104'], true, 'sudo cma_roce_tos -d mlx5_0 -t 104')), 'cma_roce_tos：看與改 RoCE 的 ToS（要 sudo）');
+      sh('gpu1', 'cma_roce_tos', ['-d', 'mlx5_0', '-t', '0'], true, 'sudo cma_roce_tos -d mlx5_0 -t 0');
+      ok(/沒有標 DSCP（ToS 0）/.test(sim.runObjective(s, lv.objectives[1]).reason), 'ToS 改回 0：RoCE 的封包沒有標記，交換器只能放進預設的佇列');
+      sh('gpu1', 'cma_roce_tos', ['-d', 'mlx5_0', '-t', '106'], true, 'sudo cma_roce_tos -d mlx5_0 -t 106');
+      ok(sh('gpu1', 'cat', ['/sys/class/net/rdma1/ecn/roce_np/enable/3'], false, 'cat /sys/class/net/rdma1/ecn/roce_np/enable/3') === '1' && /Permission denied/.test(sh('gpu1', 'echo', ['0', '>', '/sys/class/net/rdma1/ecn/roce_rp/enable/3'], false, 'echo 0 > /sys/class/net/rdma1/ecn/roce_rp/enable/3'))
+        && /關掉了/.test(sh('gpu1', 'echo', ['0', '|', 'sudo', 'tee', '/sys/class/net/rdma1/ecn/roce_rp/enable/3'], false, 'echo 0 | sudo tee /sys/class/net/rdma1/ecn/roce_rp/enable/3')) && /GPU-1 的 rdma1 關掉了 ECN/.test(sim.runObjective(s, lv.objectives[2]).reason), 'ECN 的 sysfs 開關：關掉之後這張網路卡的流只能靠 PFC');
+      sh('gpu1', 'echo', ['1', '|', 'sudo', 'tee', '/sys/class/net/rdma1/ecn/roce_rp/enable/3'], false, 'echo 1 | sudo tee /sys/class/net/rdma1/ecn/roce_rp/enable/3');
+      const bw = sh('gpu2', 'ib_write_bw', ['-d', 'mlx5_0', '10.20.1.13', '--report_gbits'], false, 'ib_write_bw -d mlx5_0 10.20.1.13 --report_gbits');
+      ok(/RDMA_Write BW Test/.test(bw) && /Device +: mlx5_0/.test(bw) && /^ 65536 +\d+ +[\d.]+ +66\.67 /m.test(bw) && /一起分/.test(bw) && /Couldn't connect to 10\.20\.1\.99/.test(sh('gpu2', 'ib_write_bw', ['10.20.1.99'], false, 'ib_write_bw 10.20.1.99')), 'ib_write_bw：和正在跑的訓練流量一起分（這張網路卡剩下的 66.67 Gbps）；對方不存在連不上');
+      const lv3 = LEVELS.find((x) => x.id === 'l193'), s3 = lv3.setup(); settle(s3);
+      const o3 = [];
+      rdmaCmd({ state: s3 }, s3.devices.sched, 'mlnx_qos', ['-i', 'eth0'], false, 'mlnx_qos -i eth0', (l) => o3.push(l), () => {});
+      ok(/command not found/.test(o3[0]) && /沒有支援 RDMA 的網路卡/.test(o3[1]), '一般的伺服器沒有 RDMA 的網路卡：mlnx_qos 是 command not found');
+      // 22-2：接錯交換器、每張網路卡都設閘道
+      const { link } = await import('../src/levels/util.js');
+      link(s3, 'gpu2:stor1', 'r1:Eth1/5'); settle(s3);
+      ok(/stor1 是儲存網路的埠，卻接到 Leaf-R1/.test(sim.runObjective(s3, lv3.objectives[1]).reason) === false && /eth0（前端）還沒有接線/.test(sim.runObjective(s3, lv3.objectives[1]).reason), '22-2：配線表的檢查照順序說明缺哪一條');
+      link(s3, 'gpu2:eth0', 'fe:Eth1/2'); settle(s3);
+      ok(/stor1 是儲存網路的埠，卻接到 Leaf-R1/.test(sim.runObjective(s3, lv3.objectives[1]).reason), '22-2：儲存的埠接到後端的 Leaf，檢查會指出接錯了哪一張網路');
+      lv3.solve(lv3.setup());
+      const s4 = lv3.setup(); lv3.solve(s4); s4.devices.gpu2.ifaces.find((i) => i.id === 'stor1').gateway = '10.30.0.1'; settle(s4);
+      ok(/stor1 設了預設閘道/.test(sim.runObjective(s4, lv3.objectives[6]).reason) && s4.devices.gpu2.ports.length === 9, '22-2：儲存的網路卡多設了閘道會被指出來；GPU 伺服器一共九個網路孔');
+    }
+  }
 }
 
 // ── 題庫與證照對照表的資料檢查 ──
