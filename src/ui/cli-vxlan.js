@@ -1,0 +1,93 @@
+// NX-OS 的 VXLAN show 指令：show nve peers、show nve vni [ingress-replication]、show nve interface [nve1] [detail]、show vxlan、show interface nve1
+// 欄位照 Cisco Nexus 9000 NX-OS VXLAN Configuration Guide 的範例（show nve peers、show nve vni 與它的 Codes、
+// show nve vni ingress-replication、show nve interface nve1 detail 的第一行）。show vxlan 的兩欄與 show interface nve1 是照記憶寫的。
+// 每個指令後面用括號補一行說明：哪個對端為什麼沒有起來。
+import { isNexus } from '../engine/mtu.js';
+import { fmtIp } from '../engine/ip.js';
+import { uptimeOf } from '../engine/ops.js';
+
+const NOT = ['% Invalid command at \'^\' marker.（這是 NX-OS 的指令：Nexus 才有）'];
+const pad = (s, n) => String(s).padEnd(n);
+const two = (n) => String(n).padStart(2, '0');
+const hms = (s) => `${two(Math.floor(s / 3600) % 100)}:${two(Math.floor((s % 3600) / 60))}:${two(Math.floor(s % 60))}`;
+const off = (d) => (!(d.features || {})['nv overlay'] ? ['% Invalid command at \'^\' marker.（還沒有啟用 feature nv overlay）'] : null);
+const rt = (d) => (d.rt && d.rt.nve) || { up: false, why: '還沒有 interface nve1', vnis: [] };
+/** 對端的清單（同一個位址只列一次） */
+function peersOf(d) {
+  const m = new Map();
+  for (const e of rt(d).vnis) for (const p of e.peers) { const x = m.get(p.ip) || { ip: p.ip, up: false, why: p.why, vnis: [] }; x.up ||= p.up; if (p.up) x.why = ''; x.vnis.push(e.vni); m.set(p.ip, x); }
+  return [...m.values()].sort((a, b) => (a.ip >>> 0) - (b.ip >>> 0));
+}
+
+export function showNvePeers(st, d) {
+  if (!isNexus(d)) return NOT;
+  if (off(d)) return off(d);
+  const ps = peersOf(d), up = Math.min(uptimeOf(st, d), st.clock || 0);
+  const o = ['Interface Peer-IP                                 State LearnType Uptime   Router-Mac', '--------- --------------------------------------  ----- --------- -------- -----------------'];
+  for (const p of ps.filter((x) => x.up)) o.push(pad('nve1', 10) + pad(fmtIp(p.ip), 40) + pad('Up', 6) + pad('DP', 10) + pad(hms(up), 9) + 'n/a');
+  const down = ps.filter((x) => !x.up);
+  if (!rt(d).up) o.push('', `（nve1 沒有起來：${rt(d).why}）`);
+  else if (down.length) o.push('', ...down.map((p) => `（${fmtIp(p.ip)} 沒有列出來：${p.why}）`));
+  else if (!ps.length) o.push('', '（沒有任何對端：member vni 底下用 ingress-replication protocol static 與 peer-ip 列出對面的 VTEP）');
+  return o;
+}
+
+const CODES = ['Codes: CP - Control Plane        DP - Data Plane', '       UC - Unconfigured         SA - Suppress ARP', '       S-ND Suppress ND', '       SU - Suppress Unknown Unicast', '       Xconn - Crossconnect',
+  '       MS-IR - Multisite Ingress Replication', '       HYB - Hybrid IRB mode', ''];
+export function showNveVni(st, d) {
+  if (!isNexus(d)) return NOT;
+  if (off(d)) return off(d);
+  const o = [...CODES, 'Interface VNI      Multicast-group   State Mode Type [BD/VRF]      Flags', '--------- -------- ----------------- ----- ---- ------------------ -----'];
+  const notes = [];
+  for (const e of rt(d).vnis) {
+    o.push(pad('nve1', 10) + pad(e.vni, 9) + pad(e.mode === 'mcast' ? e.mcast : e.mode === 'static' ? 'UnicastStatic' : 'n/a', 18) + pad(e.up ? 'Up' : 'Down', 6) + pad('DP', 5) + `L2 [${e.vlan ?? '-'}]`);
+    if (!e.up) notes.push(`（VNI ${e.vni} 是 Down：${e.why}）`);
+    else if (e.mode === 'none') notes.push(`（VNI ${e.vni}：沒有設定廣播怎麼送（ingress-replication protocol static），ARP 這種廣播送不到別台 VTEP）`);
+  }
+  if (!rt(d).vnis.length) notes.push(d.nve ? '（nve1 底下還沒有 member vni）' : '（還沒有 interface nve1）');
+  return notes.length ? [...o, '', ...notes] : o;
+}
+
+export function showNveIr(st, d) {
+  if (!isNexus(d)) return NOT;
+  if (off(d)) return off(d);
+  const o = ['Interface VNI      Replication List  Up Time', '--------- -------- ----------------- -------', ''];
+  const up = Math.min(uptimeOf(st, d), st.clock || 0), notes = [];
+  for (const e of rt(d).vnis) {
+    for (const p of e.peers) {
+      if (p.up) o.push(pad('nve1', 10) + pad(e.vni, 9) + pad(fmtIp(p.ip), 18) + hms(up));
+      else notes.push(`（VNI ${e.vni} 的對端 ${fmtIp(p.ip)} 沒有列出來：${p.why}）`);
+    }
+  }
+  return notes.length ? [...o, '', ...notes] : o;
+}
+
+export function showNveInterface(st, d, detail) {
+  if (!isNexus(d)) return NOT;
+  if (off(d)) return off(d);
+  if (!d.nve) return ['% Invalid interface：還沒有 interface nve1'];
+  const r = rt(d), lo = d.nve.lo;
+  const o = [`Interface: nve1, State: ${r.up ? 'Up' : 'Down'}, encapsulation: VXLAN`, ' VPC Capability: VPC-VIP-Only [not-notified]', ` Local Router MAC: ${(d.ifaces.find((i) => i.rt && i.rt.mac) || { rt: { mac: '0000.0000.0000' } }).rt.mac}`, ' Host Learning Mode: Data-Plane',
+    ` Source-Interface: ${lo != null ? `loopback${lo}` : 'none'} (primary: ${r.ip != null ? fmtIp(r.ip) : '0.0.0.0'}, secondary: 0.0.0.0)`];
+  if (detail) o.push(' Source Interface State: ' + (r.up ? 'Up' : 'Down'), ' Virtual RMAC Advertisement: No', ' NVE Flags: ', ' Interface Handle: 0x49000001', ' Source Interface hold-down-time: 180', ' Source Interface hold-up-time: 30', ' Remaining hold-down time: 0 seconds');
+  if (!r.up) o.push('', `（nve1 是 Down：${r.why}）`);
+  else if (r.note) o.push('', `（${r.note}）`);
+  return o;
+}
+
+export function showVxlan(st, d) {
+  if (!isNexus(d)) return NOT;
+  if (!(d.features || {})['vn-segment-vlan-based']) return ['% Invalid command at \'^\' marker.（還沒有啟用 feature vn-segment-vlan-based）'];
+  const vl = (d.sw.vlans || []).filter((v) => v.vni).sort((a, b) => a.id - b.id);
+  const o = ['Vlan            VN-Segment', '====            ==========', ...vl.map((v) => pad(v.id, 16) + v.vni)];
+  if (!vl.length) o.push('', '（還沒有任何 VLAN 對應到 VNI：vlan <編號> 底下 vn-segment <VNI>）');
+  return o;
+}
+
+export function showIntNve(st, d) {
+  if (!isNexus(d)) return NOT;
+  if (!d.nve) return ['% Invalid interface：還沒有 interface nve1'];
+  const r = rt(d);
+  return [`nve1 is ${r.up ? 'up' : 'down'}`, `admin state is ${d.nve.shut === false ? 'up' : 'down'},  Hardware: NVE`, '  MTU 9216 bytes', '  Encapsulation VXLAN', '  Auto-mdix is turned off', '  RX', '    ucast: 0 pkts, 0 bytes - mcast: 0 pkts, 0 bytes', '  TX', '    ucast: 0 pkts, 0 bytes - mcast: 0 pkts, 0 bytes',
+    ...(r.up ? [] : ['', `（nve1 是 down：${r.why}）`])];
+}

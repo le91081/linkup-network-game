@@ -30,6 +30,7 @@ import { prepMcast } from './sim/mcast.js';
 export { isMcast, snoopOn, querierOf } from './sim/mcast.js';
 import { prepDtp, prepLag, prepPhysical, prepStp, prepStpTimers, prepVoice, stpTopologyChange } from './sim/phys.js';
 import { prepTunnels } from './sim/tunnels.js';
+import { prepNve, isNvePort, nvePortUp } from './vxlan.js';
 import { sessionTtl } from './sim/forward.js';
 import { scriptTick } from './script.js';
 import { prepHa, haIdle, haMacs } from './ha.js';
@@ -311,6 +312,7 @@ function computePass(state, auth) {
     }
   }
   prepTunnels(state);
+  prepNve(state); // VXLAN：路由算好了才知道每台 VTEP 到不到得了對端
   // 介面斷線時，從那個介面學到的 ARP 項目會被清掉
   for (const d of devs) {
     const cache = state.dyn.arp[d.id];
@@ -327,7 +329,7 @@ function computePass(state, auth) {
     const tbl = state.dyn.mac[d.id];
     if (tbl) {
       if (down[d.id] || state.rt.off[d.id]) delete state.dyn.mac[d.id];
-      else for (const [k, e] of Object.entries(tbl)) if (now - e.t >= macAgeOf(d) || (e.port !== 'wlan' && !state.rt.links[d.id + ':' + e.port]) || flush.has(k.slice(0, k.lastIndexOf('|')))) delete tbl[k];
+      else for (const [k, e] of Object.entries(tbl)) if (now - e.t >= macAgeOf(d) || (isNvePort(e.port) ? !nvePortUp(d, e.port) : e.port !== 'wlan' && !state.rt.links[d.id + ':' + e.port]) || flush.has(k.slice(0, k.lastIndexOf('|')))) delete tbl[k];
     }
     // 連線表：閒置太久的項目移除
     const ct = state.dyn.ct[d.id];

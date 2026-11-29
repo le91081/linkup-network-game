@@ -21,6 +21,7 @@ import { girCommands, inMaint } from './nxgir.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
 import { NXE_PROMPT, NXE_HELP, nxeCommands, nxeLines } from './nxecmp.js';
+import { NXV_PROMPT, NXV_HELP, NXV_UP, nxvCommands, nxvFeatureOff, nveLines } from './nxvxlan.js';
 import { FEC_NX } from './fec.js';
 import { peerOf, portSpeed } from './model.js';
 import { genKey } from './remote.js';
@@ -120,6 +121,7 @@ const TYPES = { gi: 'gigabitethernet', te: 'tengigabitethernet', fa: 'fastethern
 const PROMPT = {
   ...NXQ_PROMPT,
   ...NXE_PROMPT,
+  ...NXV_PROMPT,
   eigrp: '(config-router)#', rip: '(config-router)#', trange: '(config-time-range)#', mstcfg: '(config-mst)#', keychain: '(config-keychain)#', kckey: '(config-keychain-key)#',
   zone: '(config-sec-zone)#', zpair: '(config-sec-zone-pair)#', icmap: '(config-cmap)#', ipmap: '(config-pmap)#', ipmapc: '(config-pmap-c)#',
   exec: '#', config: '(config)#', if: '(config-if)#', vlan: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
@@ -521,6 +523,7 @@ function parseAclRule0(tok) {
 const HELP = {
   ...NXQ_HELP,
   ...NXE_HELP,
+  ...NXV_HELP,
   exec: ['configure terminal    進入設定模式', 'show ...              查看狀態（輸入 show ? 列出全部）', 'ping <IP>             測試連線',
     'write memory          把 running-config 存成 startup-config（沒存檔的設定重新開機後會消失）', 'reload                重新開機，回到 startup-config'],
   config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
@@ -714,6 +717,8 @@ export function iosSession(getDev, getState, who = null) {
   const NXE = nxeCommands({ dev, err, enter: (m, c) => enter(m, c) });
   // NX-OS 的維護模式（GIR）：system mode maintenance 與 BGP 的 isolate（指令表在 nxgir.js）
   const GIR = girCommands({ dev, err, S, getState });
+  // NX-OS 的 VXLAN：vn-segment、interface nve1（指令表在 nxvxlan.js）
+  const NXV = nxvCommands({ dev, err, S, enter: (m, c) => enter(m, c) });
   const IF = [
     ...NXQ.ifc,
     ['description <...>', ([t]) => each((x) => { if (x.pc) x.pc.desc = t; else if (x.iface) x.iface.desc = t; })],
@@ -1500,6 +1505,7 @@ export function iosSession(getDev, getState, who = null) {
     ...NXQ.config,
     ...NXE.config,
     ...GIR.config,
+    ...NXV.config,
     ['hostname <name>', ([name]) => {
       // 真的 IOS：開頭要是字母、結尾是字母或數字，中間只能有字母、數字與連字號，最長 63 個字
       if (!/^[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(name)) return err('% Hostname contains one or more illegal characters.（主機名稱開頭要是英文字母，只能用英文字母、數字與連字號，最長 63 個字）');
@@ -1798,11 +1804,11 @@ export function iosSession(getDev, getState, who = null) {
     ['feature <...>', ([f]) => {
       if (!isNexus(dev())) return err('% Invalid input detected：feature 是 NX-OS 的指令（Nexus）');
       const k = f.trim().toLowerCase();
-      if (!['vpc', 'lacp', 'interface-vlan', 'ospf', 'hsrp', 'lldp', 'bgp'].includes(k)) return err(`% 這個模擬沒有 feature ${k}`);
+      if (!['vpc', 'lacp', 'interface-vlan', 'ospf', 'hsrp', 'lldp', 'bgp', 'nv overlay', 'vn-segment-vlan-based'].includes(k)) return err(`% 這個模擬沒有 feature ${k}`);
       (dev().features ||= {})[k] = true;
       return undefined;
     }],
-    ['no feature <...>', ([f]) => { if (dev().features) delete dev().features[f.trim().toLowerCase()]; return undefined; }],
+    ['no feature <...>', ([f]) => { const k = f.trim().toLowerCase(); if (dev().features) delete dev().features[k]; nxvFeatureOff(dev(), k); return undefined; }],
     ['vrf context <v>', ([v]) => {
       if (!isNexus(dev())) return err('% Invalid input detected：vrf context 是 NX-OS 的指令（IOS 用 vrf definition）');
       const vs = (dev().vrfs ||= {});
@@ -3021,8 +3027,10 @@ export function iosSession(getDev, getState, who = null) {
   const SUB = {
     ...NXQ.sub,
     ...NXE.sub,
+    ...NXV.sub,
     if: IF,
     vlan: [
+      ...NXV.vlan,
       ['name <...>', ([name]) => {
         // 真的 IOS：VLAN 名稱是 1 – 32 個 ASCII 字元，中間不能有空白
         if (/\s/.test(name)) return err("% Invalid input detected at '^' marker.（VLAN 名稱不能有空白，用連字號或底線代替）");
@@ -4525,6 +4533,7 @@ export function iosSession(getDev, getState, who = null) {
     if (match(tok, 'exit') && S.mode === 'nxbgpnbraf') { S.mode = 'nxbgpnbr'; return done(false); }
     if (match(tok, 'exit') && (S.mode === 'nxbgpnbr' || S.mode === 'nxbgpaf')) { S.mode = 'bgp'; S.cur = null; return done(false); }
     if (match(tok, 'exit') && NXQ_UP[S.mode]) { const [pm, pc] = NXQ_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
+    if (match(tok, 'exit') && NXV_UP[S.mode]) { const [pm, pc] = NXV_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && S.mode === 'pmapc') { S.mode = 'pmap'; S.cur = { pm: S.cur.pm }; return done(false); }
     if (match(tok, 'exit') && S.mode === 'ipmapc') { S.mode = 'ipmap'; S.cur = { pm: S.cur.pm }; return done(false); }
     if (match(tok, 'exit') && S.mode === 'kckey') { S.mode = 'keychain'; S.cur = S.cur.chain; return done(false); }
@@ -4556,7 +4565,7 @@ export function iosSession(getDev, getState, who = null) {
     let res = trySub ? run(SUB[S.mode], tok, out) : { hit: false };
     let viaSub = res.hit;
     // 巢狀的子模式不認得的指令，先往上一層找（例如貼上設定時 log config 底下接著 archive 的 path）
-    const UP = { ...NXQ_UP, nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
+    const UP = { ...NXQ_UP, ...NXV_UP, nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
     if (!res.hit && trySub && UP[S.mode]) {
       const [pm, pc] = UP[S.mode], prev = S.mode, prevCur = S.cur;
       S.mode = pm; S.cur = pc(prevCur);
@@ -5147,7 +5156,7 @@ export function runningConfig(state, dev) {
     // VTP：真的 IOS 把這些存在 vlan.dat，這裡為了貼回設定方便印在 running-config；client 的 VLAN 由 server 同步，不印
     const vt = vtpCapable(dev) ? vtpOf(dev) : null;
     if (vt && (vt.domain || vt.mode !== 'server' || vt.pass || vt.ver !== 1)) o.push(...(vt.domain ? [`vtp domain ${vt.domain}`] : []), ...(vt.mode !== 'server' ? [`vtp mode ${vt.mode}`] : []), ...(vt.ver !== 1 ? [`vtp version ${vt.ver}`] : []), ...(vt.pass ? [`vtp password ${vt.pass}`] : []), '!');
-    if (!(vt && vt.mode === 'client')) for (const v of sw.vlans.slice().sort((a, b) => a.id - b.id)) if (v.id !== 1) o.push(`vlan ${v.id}`, ...(v.pvlan ? [` private-vlan ${v.pvlan}`] : []), ...(v.pvlan === 'primary' && (v.assoc || []).length ? [` private-vlan association ${v.assoc.join(',')}`] : []), ` name ${v.name.replace(/\s+/g, '_')}`, ...(v.rspan ? [' remote-span'] : []));
+    if (!(vt && vt.mode === 'client')) for (const v of sw.vlans.slice().sort((a, b) => a.id - b.id)) if (v.id !== 1) o.push(`vlan ${v.id}`, ...(v.pvlan ? [` private-vlan ${v.pvlan}`] : []), ...(v.pvlan === 'primary' && (v.assoc || []).length ? [` private-vlan association ${v.assoc.join(',')}`] : []), ` name ${v.name.replace(/\s+/g, '_')}`, ...(v.rspan ? [' remote-span'] : []), ...(v.vni ? [` vn-segment ${v.vni}`] : []));
     if (sw.tagNative) o.push('!', 'vlan dot1q tag native');
     for (const [n, p] of Object.entries(sw.raPolicies || {})) o.push('!', `ipv6 nd raguard policy ${n}`, ` device-role ${p.role || 'host'}`);
     // 和真的 Catalyst 一樣，errdisable recovery 印在 spanning-tree 前面
@@ -5607,6 +5616,7 @@ export function runningConfig(state, dev) {
     if (r.auto === false) o.push(' no auto-summary');
     o.push('!');
   }
+  if (isNexus(dev)) o.push(...nveLines(dev)); // VXLAN 的通道端點
   if (dev.bgp && dev.bgp.asn) {
     const b = dev.bgp;
     if (isNexus(dev)) o.push(...nxBgpLines(dev), '!');

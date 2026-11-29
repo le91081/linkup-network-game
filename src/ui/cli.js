@@ -45,6 +45,7 @@ import { showVpc, showVpcKeepalive, showVpcConsistency } from './cli-vpc.js';
 import { showPfc, showQueuing, showPfcQueue, showNxPolicy, showPolicySystem, showNxClassMap } from './cli-roce.js';
 import { showLoadSharing, showRoutingHash, showDlb, showReloadPending } from './cli-ecmp.js';
 import { showFec } from './cli-fec.js';
+import { showNvePeers, showNveVni, showNveIr, showNveInterface, showVxlan, showIntNve } from './cli-vxlan.js';
 import { registerShow } from '../engine/automation.js';
 import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
@@ -61,7 +62,8 @@ const isTunIf = (i) => i.bind && i.bind.t === 'gre';
 const isSw = (d) => !!d.sw && d.sw.mode === 'vlan';
 const dotMac = (m) => m.replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
 const RX_ROUTING_HASH = /^sh(?:o(?:w)?)?\s+routing\s+(?:ip\s+)?hash(?:\s+(.*))?$/i;
-const RX_SNAP_COMPARE = /^sh(?:o(?:w)?)?\s+snap(?:s(?:h(?:o(?:t(?:s)?)?)?)?)?\s+comp(?:a(?:r(?:e)?)?)?\s+(\S+)\s+(\S+)(?:\s+(sum\w*))?$/i;
+const RX_INT_NVE = /^sh(?:o(?:w)?)?\s+int(?:e(?:r(?:f(?:a(?:c(?:e)?)?)?)?)?)?\s+nve\s*1$/i;
+const RX_SNAP_COMPARE =/^sh(?:o(?:w)?)?\s+snap(?:s(?:h(?:o(?:t(?:s)?)?)?)?)?\s+comp(?:a(?:r(?:e)?)?)?\s+(\S+)\s+(\S+)(?:\s+(sum\w*))?$/i;
 const hms = (s) => { s = Math.max(0, Math.floor(s)); return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':'); };
 const upText = (s) => {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
@@ -955,6 +957,14 @@ const SHOW = {
   'show hardware profile dlb': (st, d) => showDlb(st, d),
   'show system config reload-pending': (st, d) => showReloadPending(st, d),
   'show system mode': (st, d) => showSystemMode(st, d),
+  'show nve peers': (st, d) => showNvePeers(st, d),
+  'show nve vni': (st, d) => showNveVni(st, d),
+  'show nve vni ingress-replication': (st, d) => showNveIr(st, d),
+  'show nve interface': (st, d) => showNveInterface(st, d, false),
+  'show nve interface nve1': (st, d) => showNveInterface(st, d, false),
+  'show nve interface nve1 detail': (st, d) => showNveInterface(st, d, true),
+  'show vxlan': (st, d) => showVxlan(st, d),
+  'show interface nve1': (st, d) => showIntNve(st, d),
   'show maintenance profile': (st, d) => showMaintProfile(st, d),
   'show maintenance profile maintenance-mode': (st, d) => showMaintProfile(st, d, 'maintenance-mode'),
   'show maintenance profile normal-mode': (st, d) => showMaintProfile(st, d, 'normal-mode'),
@@ -2178,6 +2188,8 @@ function showOrPing(app, devId, line, print) {
     const rh = line.trim().match(RX_ROUTING_HASH);
     if (rh) { showRoutingHash(st, d, rh[1] || '').forEach(hint); return true; }
     // show snapshots compare <快照 1> <快照 2> [summary]：維護前後的對照
+    // show interface nve1 / nve 1：要搶在「show interface <介面名稱>」之前
+    if (RX_INT_NVE.test(line.trim())) { showIntNve(st, d).forEach(hint); return true; }
     const sc = line.trim().match(RX_SNAP_COMPARE);
     if (sc) { showSnapCompare(st, d, sc[1], sc[2], !!sc[3]).forEach(hint); return true; }
   }

@@ -2,7 +2,7 @@
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { vpcBlocks } from '../vpc.js';
 import { pinnedUplink } from '../virt.js';
-import { parseIp, parseVlanList } from '../ip.js';
+import { fmtIp, parseIp, parseVlanList } from '../ip.js';
 import { spanDest } from '../wire.js';
 import { DROP, bridgeKey, isTrunk, isVlanSw, macList, phoneEgress, phoneIngress } from './core.js';
 import { staticMac, camFull, camSize, bogusMacs, stormLimit } from '../l2sec.js';
@@ -174,6 +174,17 @@ export function l2Explore(state, devId, iface, opts = {}) {
       if (inner != null && t == null) emit(d, pid, inner, path);
       else emit(d, pid, t, path, inner);
     }
+    // VXLAN：這個 VLAN 對應到一個 VNI → 訊框包進 UDP，經過 underlay 送給每一台對端的 VTEP，從那邊對應的 VLAN 繼續泛洪。
+    // 從 NVE 收進來的不再送回 NVE（split horizon）；underlay 的每一段帶著 vx 與 over（外層多出來的 50 位元組）
+    const vn = inner == null && exceptPort !== 'nve' && d.rt.nve && d.rt.nve.up ? d.rt.nve.vnis.find((x) => x.up && x.vlan === key) : null;
+    if (vn) {
+      for (const p of vn.peers) {
+        const R = p.up ? state.devices[p.dev] : null;
+        if (!R || !p.hops.length) continue;
+        const vx = { vni: vn.vni, a: { dev: d.id, ip: d.rt.nve.ip, key }, b: { dev: R.id, ip: p.ip, key: p.rvlan } };
+        flood(R, p.rvlan, 'nve', [...path, ...p.hops.map((h) => ({ cable: h.cable, from: h.from, fromPort: h.fromPort, to: h.to, toPort: h.toPort, tag: null, vx, over: 50 }))], null, null);
+      }
+    }
     // Wi-Fi mesh 的無線回程：像一條看不見的 Trunk，把訊框（連同 VLAN）原封不動帶到相鄰的基地台
     for (const nb of (rt.meshNb && rt.meshNb[d.id]) || []) {
       if (exceptPort === 'mesh:' + nb || !state.devices[nb]) continue;
@@ -316,7 +327,7 @@ export function learnPath(state, path, mac, done) {
   const keys = [];
   for (const h of path) {
     if (done) {
-      const id = h.wifi ? 'w|' + h.from + '|' + h.to : h.to + '|' + h.toPort + '|' + h.tag;
+      const id = h.wifi ? 'w|' + h.from + '|' + h.to : h.to + '|' + h.toPort + '|' + h.tag + (h.vx ? '|vx' + h.vx.vni + '>' + h.vx.b.dev : '');
       if (done.has(id)) { keys.push(null); continue; }
       done.add(id);
     }
@@ -326,6 +337,9 @@ export function learnPath(state, path, mac, done) {
       // 無線用戶端 → 基地台：學在無線介面上
       const c = (state.rt.clients[h.to] || []).find((x) => x.dev === h.from);
       if (c) { key = c.key; macLearn(state, d, key, mac, 'wlan'); }
+    } else if (h.vx) {
+      // VXLAN 的 underlay：中途的設備只看外層，不學裡面的 MAC；拆封裝的那一台把它學在 nve1（括號裡是對端 VTEP 的位址）
+      if (d && d.sw && h.to === h.vx.b.dev) { key = h.vx.b.key; macLearn(state, d, key, mac, `nve1(${fmtIp(h.vx.a.ip)})`); }
     } else if (d && d.sw && isBridgePort(d, h.toPort)) {
       const k = ingressKey(d, h.toPort, h.tag, null, {});
       if (k !== DROP) { key = k; macLearn(state, d, key, mac, h.toPort); }
@@ -335,7 +349,7 @@ export function learnPath(state, path, mac, done) {
   return keys;
 }
 /** 同一條路反過來走 */
-export const reversed = (path) => [...path].reverse().map((h) => ({ ...h, from: h.to, fromPort: h.toPort, to: h.from, toPort: h.fromPort }));
+export const reversed = (path) => [...path].reverse().map((h) => ({ ...h, from: h.to, fromPort: h.toPort, to: h.from, toPort: h.fromPort, ...(h.vx ? { vx: { ...h.vx, a: h.vx.b, b: h.vx.a } } : {}) }));
 
 /** 不認得目的 MAC 時，訊框還會被送往哪些埠（進來的埠和原本就要走的埠除外） */
 export function floodPorts(state, sw, key, inPort, outPort) {

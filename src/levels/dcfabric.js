@@ -386,6 +386,128 @@ export const LEVELS98 = [
     recap: ['有備援不代表可以隨時拔：維護之前先把流量引走（NX-OS 的 system mode maintenance / BGP isolate），確認沒有流量再動手。', '引流的原理都一樣：設備還連著，但不再發布路由（或變成最差的一條路）。維護完確認鄰居與路由都回來，再把它放回去、存檔。'],
   },
   {
+    id: 'l202', chapter: 21, title: '兩個機櫃要同一個網段', subtitle: 'VXLAN：把第二層的訊框包進 UDP 送過第三層的 fabric —— VTEP、VNI、對端怎麼知道、underlay 的 MTU 要多 50',
+    tags: ['VXLAN', 'VTEP', 'VNI', 'overlay', 'underlay', 'MTU', 'Nexus', 'Spine-Leaf'],
+    brief: '資料庫叢集的兩台主機 DB-1、DB-2 要在同一個網段（10.50.0.0/24）：心跳與浮動位址都靠第二層的廣播。但它們放在不同的機櫃，中間的 fabric 全部是第三層的路由，VLAN 拉不過去。同事決定用 VXLAN，Leaf-1 那一端已經設好了；請把 Leaf-2 也設起來，讓兩台資料庫互相連得到，而且複寫用的大封包傳得過去。',
+    given: [
+      ['資料庫叢集', 'DB-1（Leaf-1 的 Eth1/1）10.50.0.11/24 · DB-2（Leaf-2 的 Eth1/1）10.50.0.12/24 · 兩邊都是 VLAN 50 · 不設閘道'],
+      ['VXLAN 的規劃', 'VLAN 50 ↔ VNI 10050 · VTEP 的位址用 loopback0：Leaf-1 是 10.255.1.1、Leaf-2 是 10.255.1.2 · 廣播用 ingress replication，對端一台一台列出來'],
+      ['Leaf-1（已經設好，可以對照）', 'feature nv overlay、feature vn-segment-vlan-based · vlan 50 → vn-segment 10050 · interface nve1：no shutdown、source-interface loopback0、member vni 10050 → ingress-replication protocol static → peer-ip 10.255.1.2'],
+      ['underlay', 'eBGP：Spine 是 AS 65000，Leaf-1 是 65101、Leaf-2 是 65102 · 每台 Leaf 要把自己的 loopback0 發布出去，對面才送得到'],
+      ['MTU 的規範', 'VXLAN 封裝多 50 位元組：fabric 的每一條線（Leaf 的 Eth1/49-50、Spine 的 Eth1/1-2）都設成 mtu 9216'],
+    ],
+    learn: [
+      { t: '為什麼 VLAN 拉不過去', d: 'Spine-Leaf 的 fabric 每一條線都是第三層：這樣才能用 ECMP 把所有的 Spine 都用上、任何一條線斷了都只是少一條路。代價是 VLAN 出不了機櫃。但叢集的心跳、浮動位址、虛擬機器搬家都要求「在同一個網段」。' },
+      { t: 'VXLAN 怎麼做', d: '進來的 Leaf 把整個乙太網路訊框當成資料，外面再包一層 VXLAN 標頭、UDP（目的埠 4789）與 IP，送給對面的 Leaf；對面拆開，把原本的訊框放回對應的 VLAN。中間的 Spine 只看到兩台 Leaf 之間的 UDP 封包，照一般的路由轉送，完全不知道裡面是什麼。做封裝與解封裝的那一台叫 VTEP。' },
+      { t: 'VNI：跨機櫃的網段編號', d: 'VLAN 編號只有 12 位元（4094 個），而且只在一台交換器裡有意義。VXLAN 用 24 位元的 VNI（一千六百多萬個）代表「哪一個網段」：每台 Leaf 自己把某個 VLAN 對應到 VNI（vlan 50 底下 vn-segment 10050）。兩邊的 VLAN 編號可以不同，VNI 要一樣。' },
+      { t: 'VTEP 的位址要 underlay 送得到', d: 'VTEP 用一個 loopback 的位址當外層封包的來源（interface nve1 的 source-interface）。loopback 不會因為哪一條線斷了就消失，而且從任何一台 Spine 都到得了 —— 前提是 underlay 的路由協定有把它發布出去。show nve peers 看得到對端有沒有起來。' },
+      { t: '廣播怎麼辦', d: 'ARP 這種廣播沒有「目的 VTEP」。最單純的做法是 ingress replication：每個 VNI 列出所有對端的 VTEP（peer-ip），廣播就複製一份給每一台。對端收到之後學到「這個 MAC 在那台 VTEP 後面」（show mac address-table 的埠是 nve1(對端位址)），之後的單點傳送就只送給那一台。這叫 flood-and-learn。' },
+      { t: 'MTU 要多 50', d: '外層多了乙太網路 14、IP 20、UDP 8、VXLAN 8，一共 50 位元組。主機照常送 1500 的封包，到了 underlay 是 1550：fabric 的線如果還是 1500，小的封包（ping、ARP）都會通，裝滿的封包（傳檔、複寫）卻被直接丟掉，而且沒有人會通知主機。所以 fabric 一律開 Jumbo Frame（9216）。' },
+      { t: '手動列對端撐不了多久', d: '兩台 Leaf 互相列一行就好；二十台就是每台列十九行，新增一台要改二十台。大的 fabric 用 BGP EVPN：每台 VTEP 用 BGP 告訴大家「我有哪些 VNI、哪些 MAC 在我後面」，對端的清單自動產生，也不必靠廣播去學。' },
+    ],
+    setup() {
+      const srv = (id, name, ip, pos) => D('rack1u', id, { name, host: id, pos, ip, services: [{ proto: 'tcp', port: 5432, name: 'postgresql' }] });
+      const s = makeState([
+        D('n9332', 's1', { name: 'Spine-1', pos: [-5, -9] }), D('n9332', 's2', { name: 'Spine-2', pos: [5, -9] }),
+        D('n93180', 'l1', { name: 'Leaf-1', pos: [-8, -2] }), D('n93180', 'l2', { name: 'Leaf-2', pos: [8, -2] }),
+        srv('db1', 'DB-1', '10.50.0.11', [-8, 5]), srv('db2', 'DB-2', '10.50.0.12', [8, 5]),
+      ], [
+        ['s1:Eth1/1', 'l1:Eth1/49'], ['s1:Eth1/2', 'l2:Eth1/49'], ['s2:Eth1/1', 'l1:Eth1/50'], ['s2:Eth1/2', 'l2:Eth1/50'],
+        ['l1:Eth1/1', 'db1:eth0'], ['l2:Eth1/1', 'db2:eth0'],
+      ]);
+      recompute(s);
+      for (const n of [1, 2]) {
+        cfg(s, 'l' + n, ['feature bgp', 'vlan 50', 'name DB-CLUSTER', 'exit', 'interface ethernet 1/1', 'switchport access vlan 50', 'spanning-tree port type edge', 'exit',
+          'interface loopback0', `ip address 10.255.1.${n}/32`, 'exit',
+          ...l3('Ethernet1/49', `10.0.1.${n * 2 - 1}/31`), ...l3('Ethernet1/50', `10.0.2.${n * 2 - 1}/31`),
+          // Leaf-2 的 loopback0 還沒有發布出去：別台不知道 10.255.1.2 在哪裡
+          `router bgp ${65100 + n}`, `router-id 10.255.1.${n}`, 'address-family ipv4 unicast', ...(n === 1 ? ['network 10.255.1.1/32'] : []), 'maximum-paths 4', 'exit',
+          ...nbr(`10.0.1.${n * 2 - 2}`, 65000), ...nbr(`10.0.2.${n * 2 - 2}`, 65000)]);
+      }
+      for (const k of [1, 2]) {
+        cfg(s, 's' + k, ['feature bgp', ...[1, 2].flatMap((n) => l3(`Ethernet1/${n}`, `10.0.${k}.${n * 2 - 2}/31`)),
+          'router bgp 65000', `router-id 10.255.0.${k}`, 'address-family ipv4 unicast', 'exit', ...[1, 2].flatMap((n) => nbr(`10.0.${k}.${n * 2 - 1}`, 65100 + n))]);
+      }
+      // Leaf-1：同事已經設好的 VXLAN
+      cfg(s, 'l1', ['feature nv overlay', 'feature vn-segment-vlan-based', 'vlan 50', 'vn-segment 10050', 'exit', 'interface nve1', 'no shutdown', 'source-interface loopback0', 'member vni 10050', 'ingress-replication protocol static', 'peer-ip 10.255.1.2']);
+      settle(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'check', label: 'Leaf-2 的 VTEP 設好了：VLAN 50 對應到 VNI 10050，nve1 起來了，兩台 Leaf 互相看得到對方',
+        test(s) {
+          const L1 = dev(s, 'l1'), L2 = dev(s, 'l2'), f = L2.features || {};
+          if (!f['nv overlay'] || !f['vn-segment-vlan-based']) return 'Leaf-2 還沒有啟用 VXLAN 的功能：feature nv overlay、feature vn-segment-vlan-based（可以對照 Leaf-1 的 show running-config）';
+          const v = (L2.sw.vlans || []).find((x) => x.id === 50);
+          if (!v || +v.vni !== 10050) return `Leaf-2 的 VLAN 50 ${v && v.vni ? `對應到 VNI ${v.vni}：兩台的 VNI 要一樣（10050）` : '還沒有對應到 VNI：vlan 50 底下 vn-segment 10050'}`;
+          const n = L2.rt.nve;
+          if (!L2.nve || !n) return 'Leaf-2 還沒有 interface nve1：這是 VXLAN 的通道端點（VTEP）';
+          if (!n.up) return `Leaf-2 的 nve1 沒有起來：${n.why}`;
+          const e = n.vnis.find((x) => x.vni === 10050);
+          if (!e) return 'Leaf-2 的 nve1 底下還沒有 member vni 10050';
+          if (!e.up) return `Leaf-2 的 VNI 10050 沒有起來：${e.why}`;
+          const p = e.peers.find((x) => fmtIp(x.ip) === '10.255.1.1');
+          if (!p) return 'Leaf-2 的 VNI 10050 還沒有列出對端：member vni 10050 底下 ingress-replication protocol static、peer-ip 10.255.1.1（Leaf-1 的 VTEP 位址）。不列的話，DB-2 送出的 ARP 到不了 Leaf-1';
+          if (!p.up) return `Leaf-2 看不到 Leaf-1 這個對端：${p.why}`;
+          const q = ((L1.rt.nve || { vnis: [] }).vnis.find((x) => x.vni === 10050) || { peers: [] }).peers.find((x) => fmtIp(x.ip) === '10.255.1.2');
+          return q && q.up ? true : `Leaf-1 看不到 Leaf-2 這個對端：${q ? q.why : 'Leaf-1 的設定被改掉了'}（Leaf-1 的 show nve peers）`;
+        },
+      },
+      { type: 'ping', from: 'db1', ip: '10.50.0.12', label: 'DB-1 連得到 DB-2（10.50.0.12）：同一個網段，中間隔著路由' },
+      { type: 'ping', from: 'db2', ip: '10.50.0.11', label: 'DB-2 連得到 DB-1（10.50.0.11）' },
+      {
+        type: 'ask', id: 'outer', label: 'DB-1 送給 DB-2 的封包經過 Spine 的時候，Spine 看到的「目的 IP 位址」是誰？',
+        tip: 'ping 通了之後看封包追蹤：路徑後面的 [VXLAN VNI 10050：… → …] 就是外層的來源與目的。',
+        options: [
+          { v: 'db2', t: '10.50.0.12（DB-2）', why: '那是裡面那一層的目的位址。Spine 的路由表裡根本沒有 10.50.0.0/24：它看到的是外層。' },
+          { v: 'vtep', t: '10.255.1.2（Leaf-2 的 loopback0，它的 VTEP 位址）' },
+          { v: 'p2p', t: '10.0.1.3（Leaf-2 接 Spine-1 那條線的位址）', why: '外層的目的地是 VTEP 的位址（loopback），不是某一條線的位址：這樣不管走哪一台 Spine 都送得到。' },
+          { v: 'bcast', t: '廣播位址：Spine 把它送給每一台 Leaf', why: 'VXLAN 的外層是單點傳送（ingress replication 也是一台一台各送一份），Spine 只是照路由表轉送。' },
+        ],
+        answer: 'vtep',
+        explain: '外層是 Leaf-1 的 VTEP（10.255.1.1）送給 Leaf-2 的 VTEP（10.255.1.2）的 UDP 封包，目的埠 4789。Spine 只需要知道怎麼到每台 Leaf 的 loopback —— 所以 loopback 一定要發布進 underlay 的路由。',
+      },
+      { type: 'ping', from: 'db1', ip: '10.50.0.12', size: 1472, df: true, label: '裝滿的封包也過得去：DB-1 送 1500 位元組給 DB-2（ping -M do -s 1472 10.50.0.12）' },
+      { type: 'tcp', from: 'db1', to: 'db2', port: 5432, label: '資料庫的複寫連線（TCP 5432）傳得了資料' },
+      {
+        type: 'check', label: 'fabric 的每一條線都放得下 VXLAN：兩台 Leaf 的上行與兩台 Spine 的埠都是 mtu 9216',
+        test(s) {
+          for (const [id, ports] of [['l1', ['Eth1/49', 'Eth1/50']], ['l2', ['Eth1/49', 'Eth1/50']], ['s1', ['Eth1/1', 'Eth1/2']], ['s2', ['Eth1/1', 'Eth1/2']]]) {
+            const d = dev(s, id), bad = ports.find((p) => (+((d.sw.ports[p] || {}).mtu) || 1500) < 1550);
+            if (bad) return `${d.name} 的 ${bad} 還是 MTU ${+((d.sw.ports[bad] || {}).mtu) || 1500}：裝滿的封包封裝之後是 1550，從這裡過不去。現在沒走到這條線，換一台 Spine（或另一條流）就會走到：fabric 的每一條線都要開（interface ethernet ${ports.map((p) => p.slice(3)).join(', ethernet ')} → mtu 9216）`;
+          }
+          return true;
+        },
+      },
+      {
+        type: 'ask', id: 'mtu', label: '主機送的封包最大 1500 位元組。fabric 每一條線的 MTU「至少」要多少，VXLAN 才不會丟？',
+        tip: '外層多了哪些標頭：乙太網路 14、IP 20、UDP 8、VXLAN 8。',
+        options: [
+          { v: '1500', t: '1500：和主機一樣就好', why: '封裝之後是 1550。1500 的線只放得下裡面 1450 以內的封包：ping 與 ARP 會通，傳檔會卡住。' },
+          { v: '1518', t: '1518：多一個乙太網路的標頭與檢查碼', why: '那是一般乙太網路訊框的大小。VXLAN 多的是一整組外層標頭，一共 50 位元組。' },
+          { v: '1550', t: '1550：多 50 位元組的外層標頭' },
+          { v: '3000', t: '3000：兩層封包所以要兩倍', why: '只有標頭多了一層，資料還是同一份。' },
+        ],
+        answer: '1550',
+        explain: '14 + 20 + 8 + 8 = 50，所以至少 1550。實務上不會剛好設 1550：fabric 一律開到設備的上限（Nexus 是 9216），之後主機要用 Jumbo Frame 也不必再動 underlay。',
+      },
+    ],
+    hints: [
+      'Leaf-2 的 CLI，照 Leaf-1 的設定做一遍（Leaf-1：show running-config）：configure terminal → feature nv overlay → feature vn-segment-vlan-based → vlan 50 → vn-segment 10050 → exit → interface nve1 → no shutdown → source-interface loopback0 → member vni 10050 → ingress-replication protocol static → peer-ip 10.255.1.1。',
+      '設完之後 show nve peers 還是空的，下面會說原因：underlay 到不了對端。Leaf-1 的 show ip route 10.255.1.2 沒有這條路 —— Leaf-2 的 loopback0 沒有發布進 BGP。Leaf-2：router bgp 65102 → address-family ipv4 unicast → network 10.255.1.2/32。等十秒左右兩邊的 show nve peers 都是 Up，DB-1 就 ping 得到 DB-2 了。',
+      '一般的 ping 會通，ping -M do -s 1472 不通：封裝之後是 1550，fabric 的線還是 1500。四台都要改：Leaf-1、Leaf-2 的 interface ethernet 1/49-50 → mtu 9216；Spine-1、Spine-2 的 interface ethernet 1/1-2 → mtu 9216。',
+    ],
+    solve(s) {
+      typeIn(s, 'l2', ['enable', 'configure terminal', 'feature nv overlay', 'feature vn-segment-vlan-based', 'vlan 50', 'vn-segment 10050', 'exit', 'interface nve1', 'no shutdown', 'source-interface loopback0',
+        'member vni 10050', 'ingress-replication protocol static', 'peer-ip 10.255.1.1', 'exit', 'exit', 'exit', 'router bgp 65102', 'address-family ipv4 unicast', 'network 10.255.1.2/32', 'end', 'copy running-config startup-config']);
+      for (const [id, ports] of [['l1', '1/49-50'], ['l2', '1/49-50'], ['s1', '1/1-2'], ['s2', '1/1-2']]) typeIn(s, id, ['enable', 'configure terminal', `interface ethernet ${ports}`, 'mtu 9216', 'end', 'copy running-config startup-config']);
+      settle(s);
+      s.answers = { outer: 'vtep', mtu: '1550' };
+    },
+    recap: ['VXLAN 把第二層的訊框包進 UDP 送過第三層的 fabric：兩個機櫃可以在同一個網段，中間的設備只看得到 VTEP 之間的封包。', 'VTEP 的 loopback 要發布進 underlay；fabric 每一條線的 MTU 要比主機大 50 以上（直接開 9216）。'],
+  },
+  {
     id: 'l201', chapter: 21, title: '一次上線八台 Leaf', subtitle: '設定從資料與範本產生：先 --check、先套一台再全部、上線前自動驗證、再跑一次應該什麼都不改',
     tags: ['Ansible', '範本', 'Jinja2', 'NX-OS', '自動化', 'ZTP', 'Spine-Leaf', 'BGP'],
     brief: '新的一排機櫃到貨，八台 Leaf 已經上架、接好線。一台一台登入打設定要兩天，而且一定有人打錯。控制主機上已經有同事寫好的 Ansible：資料、範本、playbook 都在。請照變更流程把八台一次上線 —— 同事提醒過：他寫完還沒有實際跑過。',

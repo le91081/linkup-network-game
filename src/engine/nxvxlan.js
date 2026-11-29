@@ -1,0 +1,139 @@
+// NX-OS 的 VXLAN 指令：vlan 底下的 vn-segment、interface nve1 與它底下的 member vni、ingress-replication、peer-ip。
+// 設定存在 d.sw.vlans[k].vni 與 d.nve（格式見 vxlan.js）。這裡是 CLI 的指令表，由 ios.js 接進去。
+//
+// 語法照 Cisco Nexus 9000 NX-OS VXLAN Configuration Guide：
+//   feature nv overlay
+//   feature vn-segment-vlan-based
+//   vlan 50
+//     vn-segment 10050
+//   interface nve1
+//     no shutdown
+//     source-interface loopback0
+//     member vni 10050
+//       ingress-replication protocol static
+//         peer-ip 10.255.1.2
+// 沒有做的：member vni … mcast-group（記得住，但 underlay 沒有 PIM，VNI 起不來）、host-reachability protocol bgp（EVPN）、
+//          suppress-arp、associate-vrf（L3VNI）、global 開頭的設定。
+import { isNexus } from './mtu.js';
+import { parseIp } from './ip.js';
+
+// 這個檔案只放設定與指令（ios.js 會引入）：不能引入 vxlan.js，那邊會拉進整個轉送引擎，造成循環引入
+export const VNI_MAX = 16777214;
+
+export const NXV_PROMPT = { nve: '(config-if-nve)#', nvevni: '(config-if-nve-vni)#', nveir: '(config-if-nve-vni-ingr-rep)#' };
+/** 子模式的上一層：exit 回到哪裡 */
+export const NXV_UP = { nvevni: ['nve', () => null], nveir: ['nvevni', (c) => c] };
+export const NXV_HELP = {
+  nve: ['no shutdown / shutdown', 'source-interface loopback<編號>（VTEP 的位址：外層封包的來源，underlay 要送得到）', 'member vni <VNI>（這台要處理哪些 VNI；底下再設定廣播怎麼送）', 'show nve peers、show nve vni、show nve interface 看狀態'],
+  nvevni: ['ingress-replication protocol static（廣播一台一台複製給列出來的對端；底下用 peer-ip 列）', 'mcast-group <群組位址>（用多點傳送送廣播：underlay 要跑 PIM，這個模擬沒有）'],
+  nveir: ['peer-ip <對端 VTEP 的位址>（它 nve1 的 source-interface 的位址）', 'no peer-ip <位址>'],
+};
+const NOT_NX = '% Invalid input detected：這是 NX-OS 的指令（Nexus）';
+
+/** 關掉 feature 的時候，跟著拿掉它的設定（和真的 NX-OS 一樣） */
+export function nxvFeatureOff(d, k) {
+  if (k === 'nv overlay') delete d.nve;
+  if (k === 'vn-segment-vlan-based' && d.sw) for (const v of d.sw.vlans || []) delete v.vni;
+}
+
+export function nxvCommands({ dev, err, S, enter }) {
+  const feat = (k) => !!(dev().features || {})[k];
+  const nve = () => (dev().nve ||= { shut: true, lo: null, members: [] });
+  const enterNve = () => {
+    const d = dev();
+    if (!isNexus(d)) return err(NOT_NX);
+    if (!feat('nv overlay')) return err("% Invalid command at '^' marker.（先啟用 feature nv overlay：NVE 介面是 VXLAN 的通道端點）");
+    nve();
+    enter('nve', null);
+    return undefined;
+  };
+  const member = ([vni, rest]) => {
+    if (!/^\d+$/.test(vni) || +vni < 1 || +vni > VNI_MAX) return err(`% Invalid VNI：member vni <1-${VNI_MAX}>`);
+    const n = nve();
+    let m = n.members.find((x) => +x.vni === +vni);
+    if (!m) { m = { vni: +vni, ir: null, peers: [], mcast: null }; n.members.push(m); n.members.sort((a, b) => a.vni - b.vni); }
+    const t = String(rest || '').trim().split(/\s+/).filter(Boolean);
+    if (t.length) {
+      if (t[0] === 'associate-vrf') return err('% 這個模擬還沒有 L3VNI（member vni … associate-vrf 是 VXLAN 路由用的）');
+      if (!'mcast-group'.startsWith(t[0]) || parseIp(t[1] || '') == null) return err('用法：member vni <VNI> [mcast-group <群組位址>]');
+      m.mcast = t[1]; m.ir = null;
+    }
+    enter('nvevni', m);
+    return m.mcast ? '（mcast-group：廣播用多點傳送送給同一個群組的 VTEP，underlay 要跑 PIM。這個網路沒有 PIM，VNI 不會起來；改用 ingress-replication protocol static）' : undefined;
+  };
+  const nveCmds = [
+    ['no shutdown', () => { nve().shut = false; }],
+    ['shutdown', () => { nve().shut = true; }],
+    ['source-interface <...>', ([text]) => {
+      const m = text.toLowerCase().replace(/\s+/g, '').match(/^lo(?:opback)?(\d+)$/);
+      if (!m) return err('% Invalid interface：source-interface 要是 Loopback（source-interface loopback0）。VTEP 的位址不能綁在實體介面上：那條線斷了，整台 VTEP 就不見了');
+      nve().lo = +m[1];
+      return dev().ifaces.some((i) => i.bind.t === 'loop' && i.bind.n === +m[1]) ? undefined : `（loopback${m[1]} 還不存在：先 interface loopback${m[1]} 給它一個 /32 的位址，並且讓 underlay 的路由協定把它發布出去）`;
+    }],
+    ['no source-interface [...]', () => { nve().lo = null; }],
+    ['member vni <vni> [...]', member],
+    ['no member vni <vni> [...]', ([vni]) => { const n = nve(); n.members = n.members.filter((x) => +x.vni !== +vni); enter('nve', null); }],
+    ['host-reachability protocol bgp', () => err('% 這個模擬還沒有 BGP EVPN（host-reachability protocol bgp 是讓 BGP 來告訴大家哪個 MAC 在哪台 VTEP 後面）。現在用 flood-and-learn：member vni 底下 ingress-replication protocol static')],
+  ];
+  const vniCmds = [
+    ['ingress-replication protocol <p>', ([p]) => {
+      if ('bgp'.startsWith(p.toLowerCase())) return err('% ingress-replication protocol bgp 要搭配 BGP EVPN（對端由 BGP 告知），這個模擬還沒有：用 static 自己列出對端');
+      if (!'static'.startsWith(p.toLowerCase())) return err('用法：ingress-replication protocol static');
+      S.cur.ir = 'static'; S.cur.mcast = null;
+      enter('nveir', S.cur);
+      return undefined;
+    }],
+    ['no ingress-replication [...]', () => { S.cur.ir = null; S.cur.peers = []; }],
+    ['mcast-group <ip>', ([ip]) => {
+      if (parseIp(ip) == null || (parseIp(ip) >>> 28) !== 14) return err('用法：mcast-group <多點傳送的群組位址，224.0.0.0 – 239.255.255.255>');
+      S.cur.mcast = ip; S.cur.ir = null;
+      return '（mcast-group 要 underlay 跑 PIM：這個網路沒有，VNI 不會起來）';
+    }],
+    ['no mcast-group [...]', () => { S.cur.mcast = null; }],
+    ['suppress-arp', () => err('% suppress-arp 要搭配 BGP EVPN（VTEP 替遠端的主機回 ARP），這個模擬還沒有')],
+  ];
+  const irCmds = [
+    ['peer-ip <ip>', ([ip]) => {
+      if (parseIp(ip) == null) return err('用法：peer-ip <對端 VTEP 的 IP 位址>');
+      if (!S.cur.peers.includes(ip)) S.cur.peers.push(ip);
+      return undefined;
+    }],
+    ['no peer-ip <ip>', ([ip]) => { S.cur.peers = S.cur.peers.filter((x) => x !== ip); }],
+  ];
+  return {
+    config: [
+      ['interface nve1', enterNve],
+      ['interface nve <n>', ([n]) => (+n === 1 ? enterNve() : err('% NVE 介面只有一個：interface nve1'))],
+      ['no interface nve1', () => { delete dev().nve; }],
+      ['no interface nve <n>', () => { delete dev().nve; }],
+    ],
+    vlan: [
+      ['vn-segment <vni>', ([vni]) => {
+        const d = dev();
+        if (!isNexus(d)) return err(NOT_NX);
+        if (!feat('vn-segment-vlan-based')) return err("% Invalid command at '^' marker.（先啟用 feature vn-segment-vlan-based：VLAN 才能對應到 VNI）");
+        if (!/^\d+$/.test(vni) || +vni < 4096 || +vni > VNI_MAX + 1) return err('% Invalid VN-Segment：vn-segment <4096-16777215>');
+        if (S.cur.id === 1) return err('% VLAN 1 不能對應到 VNI');
+        const other = d.sw.vlans.find((v) => v !== S.cur && +v.vni === +vni);
+        if (other) return err(`ERROR: VN-Segment ${vni} is already mapped to VLAN ${other.id}（一個 VNI 在一台交換器上只能對應一個 VLAN）`);
+        S.cur.vni = +vni;
+        return undefined;
+      }],
+      ['no vn-segment [...]', () => { delete S.cur.vni; }],
+    ],
+    sub: { nve: nveCmds, nvevni: [...vniCmds, ...nveCmds], nveir: [...irCmds, ...vniCmds, ...nveCmds] },
+  };
+}
+
+/** running-config：interface nve1 那一段 */
+export function nveLines(d) {
+  const n = d.nve;
+  if (!n) return [];
+  const o = ['interface nve1', n.shut === false ? ' no shutdown' : ' shutdown'];
+  if (n.lo != null) o.push(` source-interface loopback${n.lo}`);
+  for (const m of n.members || []) {
+    o.push(m.mcast ? ` member vni ${m.vni} mcast-group ${m.mcast}` : ` member vni ${m.vni}`);
+    if (m.ir === 'static') { o.push('  ingress-replication protocol static'); for (const p of m.peers || []) o.push(`   peer-ip ${p}`); }
+  }
+  return [...o, '!'];
+}

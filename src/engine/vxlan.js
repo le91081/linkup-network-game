@@ -1,0 +1,101 @@
+// VXLAN：把第二層的訊框包進 UDP（目的埠 4789），經過第三層的 underlay 送到另一台 VTEP，在那裡拆開、放回對應的 VLAN。
+// 兩個機櫃中間隔著路由，還是可以在同一個網段。
+//
+// 設定（Nexus）：
+//   d.features['nv overlay']、d.features['vn-segment-vlan-based']
+//   d.sw.vlans[k].vni     vlan 底下的 vn-segment：這個 VLAN 對應到哪一個 VNI（24 位元的網段編號）
+//   d.nve = { shut, lo（source-interface loopback 的編號）, members: [{ vni, ir: 'static' | null, peers: ['10.255.1.2'…], mcast: '239.1.1.1' | null }] }
+// 執行期（prepNve，路由都算好之後）：
+//   d.rt.nve = { up, why, ip（來源位址）, vnis: [{ vni, vlan, up, why, mode, peers: [{ ip, up, why, dev, rvlan, hops }] }] }
+//   hops 是外層封包從這台 VTEP 走到對端的那幾段線路。sim/l2.js 泛洪到對應 VNI 的 VLAN 時，把這幾段接在路徑後面
+//   （每一段帶著 vx 與 over: 50），再從對端的那個 VLAN 繼續泛洪：之後的 ARP、轉送、MTU 檢查、動畫都照一般的路徑處理。
+//
+// 做的是 flood-and-learn 加上靜態的 ingress replication（每個 VNI 自己列出對端的 VTEP，BUM 流量一台一台複製過去）。
+// 沒有做的：多點傳送的 underlay（mcast-group 需要 PIM）、BGP EVPN、vPC 的 anycast VTEP、VXLAN 的路由（L3VNI）、
+//          外層 UDP 來源埠的熵（每個對端只算一條 underlay 的路，同一對 VTEP 之間的流量都畫在同一條上行）、
+//          在路由算好之前就需要第二層的東西（DHCP、OSPF 的鄰居）不會跨過 VXLAN。
+import { fmtIp, parseIp } from './ip.js';
+import { isNexus } from './mtu.js';
+import { setQuiet } from './sim/core.js';
+import { forward } from './sim/forward.js';
+
+export const VXLAN_PORT = 4789;
+/** 外層多出來的標頭：乙太網路 14 + IP 20 + UDP 8 + VXLAN 8 */
+export const VXLAN_OVERHEAD = 50;
+
+export const nveOf = (d) => (d && d.nve ? d.nve : null);
+export const vniOfVlan = (d, vid) => { const v = d.sw && (d.sw.vlans || []).find((x) => x.id === +vid); return v && v.vni ? +v.vni : null; };
+export const srcIface = (d) => (d.nve && d.nve.lo != null ? d.ifaces.find((i) => i.bind.t === 'loop' && i.bind.n === +d.nve.lo) || null : null);
+
+/** 外層封包（UDP 4789）從這台 VTEP 送得到對端嗎：回傳沿路的每一段線路 */
+function underlay(state, d, src, dst) {
+  const prev = setQuiet(true);
+  try {
+    const ctx = { ct: {}, log: [], hops: [], l3: [] };
+    const r = forward(state, ctx, d.id, { proto: 'udp', src, dst, sport: 49152 + ((src ^ dst) & 0x3fff), dport: VXLAN_PORT, ttl: 255, outer: true });
+    if (!r.ok) return { ok: false, why: r.reason || `到不了 ${fmtIp(dst)}` };
+    const seen = new Set();
+    const hops = ctx.hops.filter((h) => h.cable && !h.wave && !h.reply && h.proto !== 'arp' && !seen.has(h.cable + '>' + h.to) && seen.add(h.cable + '>' + h.to))
+      .map((h) => ({ cable: h.cable, from: h.from, fromPort: h.fromPort, to: h.to, toPort: h.toPort }));
+    return { ok: true, dev: r.dev, hops };
+  } finally { setQuiet(prev); }
+}
+
+/** 路由都算好之後：每台 VTEP 的 NVE 介面、每個 VNI、每個對端的狀態 */
+export function prepNve(state) {
+  const dead = (d) => !!(state.down || {})[d.id] || !!state.rt.off[d.id];
+  const vteps = Object.values(state.devices).filter((d) => d.nve && isNexus(d) && !dead(d));
+  for (const d of vteps) {
+    const n = d.nve, f = d.features || {}, src = srcIface(d);
+    const rt = (d.rt.nve = { up: false, why: '', ip: null, vnis: [] });
+    if (!f['nv overlay']) rt.why = '沒有啟用 feature nv overlay';
+    else if (n.shut !== false) rt.why = 'nve1 還是 shutdown（interface nve1 底下 no shutdown）';
+    else if (n.lo == null) rt.why = 'nve1 還沒有設定 source-interface（source-interface loopback0）';
+    else if (!src) rt.why = `source-interface loopback${n.lo} 這個介面不存在`;
+    else if (src.rt.ip == null) rt.why = `loopback${n.lo} 沒有 IP 位址：VTEP 要有一個位址當外層封包的來源`;
+    else if (!src.rt.link) rt.why = `loopback${n.lo} 是 shutdown`;
+    else { rt.up = true; rt.ip = src.rt.ip; if (src.rt.bits !== 32) rt.note = `loopback${n.lo} 的遮罩不是 /32：VTEP 的來源位址建議用 /32 的主機位址`; }
+    for (const m of n.members || []) {
+      const v = (d.sw.vlans || []).find((x) => +x.vni === +m.vni);
+      const e = { vni: +m.vni, vlan: v ? v.id : null, up: false, why: '', mode: m.mcast ? 'mcast' : m.ir === 'static' ? 'static' : 'none', mcast: m.mcast || null, peers: [] };
+      if (!rt.up) e.why = rt.why;
+      else if (!f['vn-segment-vlan-based']) e.why = '沒有啟用 feature vn-segment-vlan-based';
+      else if (!v) e.why = `沒有任何 VLAN 對應到 VNI ${m.vni}（vlan <編號> 底下 vn-segment ${m.vni}）`;
+      else if (m.mcast) e.why = `mcast-group ${m.mcast} 要 underlay 跑 PIM 才送得出廣播，這個網路沒有：改用 ingress-replication protocol static 列出對端`;
+      else e.up = true;
+      rt.vnis.push(e);
+    }
+  }
+  for (const d of vteps) {
+    for (const e of d.rt.nve.vnis) {
+      if (!e.up) continue;
+      const m = d.nve.members.find((x) => +x.vni === e.vni);
+      for (const text of (m.ir === 'static' && m.peers) || []) {
+        const ip = parseIp(text), p = { ip, up: false, why: '', dev: null, rvlan: null, hops: [] };
+        e.peers.push(p);
+        if (ip === d.rt.nve.ip) { p.why = '這是自己的位址：peer-ip 要寫對面那一台 VTEP 的位址'; continue; }
+        const u = underlay(state, d, d.rt.nve.ip, ip);
+        if (!u.ok) { p.why = `underlay 到不了 ${fmtIp(ip)}：${u.why}`; continue; }
+        const R = state.devices[u.dev], rn = R && R.rt.nve;
+        p.dev = u.dev; p.hops = u.hops;
+        if (!rn) p.why = `${R ? R.name : fmtIp(ip)} 不是 VTEP（上面沒有 interface nve1）`;
+        else if (!rn.up) p.why = `${R.name} 的 nve1 沒有起來：${rn.why}`;
+        else if (rn.ip !== ip) p.why = `${R.name} 的 VTEP 位址是 ${fmtIp(rn.ip)}，不是 ${fmtIp(ip)}：peer-ip 要寫它 nve1 的 source-interface 的位址`;
+        else {
+          const re = rn.vnis.find((x) => x.vni === e.vni);
+          if (!re) p.why = `${R.name} 的 nve1 沒有 member vni ${e.vni}：兩台的 VNI 要一樣，封包送過去會被丟掉`;
+          else if (!re.up) p.why = `${R.name} 的 VNI ${e.vni} 沒有起來：${re.why}`;
+          else { p.up = true; p.rvlan = re.vlan; }
+        }
+      }
+    }
+  }
+}
+
+/** MAC 位址表裡學在 nve1(對端位址) 的項目還有沒有效（對端還是通的） */
+export function nvePortUp(d, port) {
+  const m = String(port).match(/^nve1\(([\d.]+)\)$/), ip = m ? parseIp(m[1]) : null;
+  const rt = d.rt && d.rt.nve;
+  return !!(rt && rt.up && ip != null && rt.vnis.some((e) => e.up && e.peers.some((p) => p.ip === ip && p.up)));
+}
+export const isNvePort = (port) => typeof port === 'string' && port.startsWith('nve1(');
