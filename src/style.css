@@ -961,6 +961,13 @@ table.ipplan td { padding: 5px 8px; border-top: 1px solid var(--line); white-spa
 .rack { flex: none; width: 300px; }
 .r-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 13px; }
 .r-head .muted { font-size: 11.5px; margin-left: auto; }
+.r-pdus { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+.r-pdu { display: flex; align-items: center; gap: 8px; font-size: 11.5px; padding: 3px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.09); }
+.r-pdu.hot { border-color: #ff9f43; color: #ffc98a; }
+.r-pdu.trip { border-color: #ff5d6c; color: #ff9aa4; }
+.r-pdu select { margin-left: auto; font-size: 11px; padding: 1px 4px; background: transparent; color: inherit; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 6px; }
+.r-pdu select:disabled { opacity: 0.55; }
+.r-pdu .btn { margin-left: auto; padding: 1px 10px; }
 .r-frame { padding: 8px 10px 8px 30px; border-radius: 6px; background: linear-gradient(90deg, #1a1f2c, #262d3d 8%, #262d3d 92%, #1a1f2c); border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: inset 0 0 0 4px #141824; max-height: 62vh; overflow-y: auto; }
 .r-body { position: relative; background: repeating-linear-gradient(0deg, #0c0f17 0 14px, #121624 14px 15px); }
 .r-u { position: absolute; left: 0; right: 0; }

@@ -1,6 +1,8 @@
 // 第二十一章：大型資料中心；第二十二章：AI 資料中心（GPU 叢集）。設計見 PLAN.md 第 20 節。
 // 交換器是 Nexus（NX-OS 的語法），設定全部用 CLI 打進去，和玩家在 CLI 分頁看到的 running-config 一致。
-import { linkInfo, makeDevice as D, makeState, peerOf } from '../engine/model.js';
+import { CATALOG, linkInfo, makeDevice as D, makeState, peerOf } from '../engine/model.js';
+import { aloneProjection, resetBreaker } from '../engine/power.js';
+import { mount } from '../engine/rack.js';
 import { parseIp } from '../engine/ip.js';
 import { iosSession } from '../engine/ios.js';
 import { linkUtil, recompute, settle } from '../engine/sim.js';
@@ -10,7 +12,7 @@ import { dev, ifc, link, WEB } from './util.js';
 
 export const CHAPTERS15 = [
   { id: 21, title: '大型資料中心', desc: '幾百台交換器的 Clos 架構：用 eBGP 當 underlay、每一條上行都要用到、超額訂閱與上行的容量、不中斷的維護。' },
-  { id: 22, title: 'AI 資料中心', desc: 'GPU 叢集的網路：前端、後端、儲存、管理四張網路，rail 的接法，RDMA 需要的無損乙太網路（PFC 與 ECN），以及大象流遇上 ECMP 的雜湊。' },
+  { id: 22, title: 'AI 資料中心', desc: 'GPU 叢集的網路：前端、後端、儲存、管理四張網路，rail 的接法，RDMA 需要的無損乙太網路（PFC 與 ECN）、大象流遇上 ECMP 的雜湊，以及一櫃幾十千瓦的電。' },
 ];
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
@@ -666,5 +668,110 @@ export const LEVELS98 = [
       s.answers = { used: '2', sport: String(jobQps(s, s.rdma)['g1n1-g2'][0].sport), entropy: 'same' };
     },
     recap: ['ECMP 照流分、不照量分：流很少又很大的時候，幾條流撞在同一條上行是常態，1:1 的頻寬一樣會塞。', '解法是增加熵（每條連線多開幾個 QP，而且雜湊要把埠算進去）、讓交換器看負載挑路（DLB 的 flowlet），或用 rail 的接法讓流量不必經過 Spine。'],
+  },
+  {
+    id: 'l197', chapter: 22, title: '一櫃四十千瓦', subtitle: 'GPU 機櫃的電：每櫃用多少、A / B 兩路各自要撐得住全部、斷路器的 80%、為什麼要水冷',
+    tags: ['電力', 'PDU', '斷路器', 'A / B 饋線', 'GPU', '機櫃', '水冷'],
+    brief: '新的 GPU 機櫃上線：六台訓練節點裝在機櫃 A，每台四個電源供應器。昨天通電時一切正常（節點閒置），今天訓練工作一啟動，A 路的斷路器就跳了，六台節點全部黑掉。機房每個機櫃有 A、B 兩路 PDU，各是三相 415 V / 32 A，這棟樓給不出更大的。旁邊的機櫃 B 是空的，PDU 的規格一樣。請讓訓練跑起來，而且任何一路電斷掉（PDU 維護、跳電）訓練都不能停。',
+    given: [
+      ['節點', 'Dell PowerEdge XE8640（4 × GPU）· 四個 2800 W 的電源供應器，兩個就夠整台用（2 + 2）· 閒置約 1.6 kW，訓練中約 5.2 kW · 每台 4U'],
+      ['每個機櫃的電', 'A、B 兩路 PDU，各是三相 415 V / 32 A：額定 23 kW，超過就跳脫 · 機房規定持續負載不超過額定的 80%（18.4 kW）'],
+      ['機櫃 A', 'GPU-1 – GPU-6、Leaf-R1（後端的交換器，約 0.3 kW）· 機櫃 B 是空的，同樣的兩路 PDU'],
+      ['現在的接法', '接電的人把每台節點四條電源線裡的三條，都插在比較近的那一邊（A 路）'],
+      ['規範', '任何一路斷電，另一路單獨扛也不能超過額定的 80%'],
+    ],
+    learn: [
+      { t: '一櫃用多少電', d: '把每台設備「實際會用到」的功率加起來：不是電源供應器的額定（四個 2800 W 不代表它用 11 kW），也不是閒置時量到的數字。GPU 伺服器閒置與訓練中差三倍以上，要用滿載的數字算。六台 × 5.2 kW 就是 31 kW；一般的伺服器機櫃才 5 – 10 kW。' },
+      { t: 'A / B 兩路，各自要撐得住全部', d: '兩路電平常各分一半，看起來每一路都很輕鬆。但備援的意義是「一路斷了，另一路扛全部」：設計時要用整櫃的耗電去對一路 PDU 的額定，不是用一半。平常兩路各 68%、加起來 136% 的機櫃，一路跳了另一路一定跟著跳 —— 那不是備援，是一起倒。' },
+      { t: '電源線要平均分', d: '一台有四個電源供應器（2 + 2）的伺服器，兩個接 A、兩個接 B。全部插在近的那一邊：那一路的負載多一半，先跳；跳了之後剩下的那一個電源供應器撐不起整台，節點直接關機。' },
+      { t: '斷路器的 80%', d: '斷路器的額定是「瞬間可以到」，不是「可以一直跑在這裡」：持續的負載照規定不超過額定的 80%，多的留給啟動的突波、溫度升高與量測誤差。跳脫之後要先把負載降下來，再去把它推回去；原因沒排除就推回去，只會再跳一次。' },
+      { t: '為什麼到這個密度要水冷', d: '用掉的電幾乎全部變成熱。空氣能帶走的熱有限：一個機櫃大約到 30 – 40 kW，風量與噪音就到頂了，再上去風還沒吹到後面的 GPU 就已經是熱的。所以高密度的 GPU 機櫃改用冷板式水冷：水直接流過 GPU 上的冷板，再由機櫃旁的 CDU 把熱交給冰水主機。同樣體積的水帶走的熱是空氣的三千多倍。' },
+      { t: '怎麼驗證', d: '工具列的「機櫃」：每個機櫃 A、B 兩路 PDU 現在的負載與額定、哪一個跳脫了（可以推回去），下方的檢查會算「一路斷電時另一路要扛多少」；把節點拿起來可以裝到另一個機櫃。節點的「電源」分頁：四個電源供應器各接哪一路。節點的終端機：sudo ipmitool dcmi power reading（現在用多少瓦）、sudo ipmitool sdr type "Power Supply"。' },
+    ],
+    setup() {
+      const node = (n) => D('gpusrv', 'gpu' + n, {
+        name: 'GPU-' + n, host: 'gpu-' + n, pos: [-17.5 + n * 5, 3],
+        init(d) {
+          Object.assign(d.ifaces.find((i) => i.id === 'rdma1'), { mode: 'static', ip: `10.20.1.${10 + n}`, mask: '255.255.255.0', mtu: 9000, roce: { trust: 'dscp', pfc: [3], tos: 106, ecn: true } });
+          // 四條電源線，三條插在近的那一邊
+          d.psu = [{ on: true, feed: 'A' }, { on: true, feed: 'A' }, { on: true, feed: 'A' }, { on: true, feed: 'B' }];
+          d.rack = 'A'; d.u = 1 + (n - 1) * 4;
+        },
+      });
+      const s = makeState([
+        D('n9332', 'r1', { name: 'Leaf-R1', pos: [0, -6], init(d) { d.psu = [{ on: true, feed: 'A' }, { on: true, feed: 'B' }]; d.rack = 'A'; d.u = 40; } }),
+        ...[1, 2, 3, 4, 5, 6].map(node),
+      ], [1, 2, 3, 4, 5, 6].map((n) => [`gpu${n}:rdma1`, `r1:Eth1/${n}`]));
+      const pdu = () => ({ A: { amps: 32 }, B: { amps: 32 } });
+      s.racks = [{ id: 'A', name: '機櫃 A', u: 42, pdu: pdu(), pduLocked: true }, { id: 'B', name: '機櫃 B', u: 42, pdu: pdu(), pduLocked: true }];
+      recompute(s);
+      cfg(s, 'r1', ['vlan 10', 'name RAIL-1', 'exit',
+        'class-map type qos match-all RDMA', 'match dscp 26', 'exit',
+        'policy-map type qos QOS_MARKING', 'class RDMA', 'set qos-group 3', 'exit', 'exit',
+        'policy-map type network-qos QOS_NETWORK', 'class type network-qos c-8q-nq3', 'pause pfc-cos 3', 'mtu 9216', 'exit', 'class type network-qos c-8q-nq-default', 'mtu 9216', 'exit', 'exit',
+        'policy-map type queuing QOS_EGRESS', 'class type queuing c-out-8q-q3', 'bandwidth remaining percent 50', 'random-detect minimum-threshold 150 kbytes maximum-threshold 3000 kbytes drop-probability 7 weight 0 ecn', 'exit',
+        'class type queuing c-out-8q-q-default', 'bandwidth remaining percent 50', 'exit', 'exit',
+        'system qos', 'service-policy type network-qos QOS_NETWORK', 'service-policy type queuing output QOS_EGRESS', 'service-policy type qos input QOS_MARKING', 'exit',
+        'priority-flow-control watch-dog-interval on',
+        'interface ethernet 1/1-6', 'switchport access vlan 10', 'mtu 9216', 'spanning-tree port type edge', 'priority-flow-control mode on']);
+      // 訓練工作：每台送給下一台（一圈）。工作一啟動，六台都是滿載
+      s.rdma = [1, 2, 3, 4, 5, 6].map((n) => ({ id: `g${n}`, from: 'gpu' + n, nic: 'rdma1', to: 'gpu' + ((n % 6) + 1), toNic: 'rdma1', label: `GPU-${n} → GPU-${(n % 6) + 1}` }));
+      settle(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'kw', input: 'number', label: '先算一下：六台節點在訓練時一共用多少電？（kW，取整數）',
+        tip: '「已知資訊」有每台訓練中的耗電。節點開著的時候，終端機的 sudo ipmitool dcmi power reading 會顯示現在用多少瓦；工具列的「機櫃」把滑鼠停在設備上也看得到。',
+        answer: ['31', '31.2'],
+        explain: '6 × 5.2 kW = 31.2 kW。這個數字要拿去和「一路」PDU 的額定比（23 kW），不是和兩路加起來的 46 kW 比：一路斷了，另一路要自己扛全部。',
+        miss: (s, got) => (+got >= 9 && +got <= 10 ? '那是閒置的數字（6 × 1.6 kW）。昨天通電時沒有跳，就是因為節點是閒置的；要用訓練中的 5.2 kW 算' : +got > 60 ? '那是電源供應器的額定（每台 4 × 2800 W）：額定不是實際用掉的電' : '每台訓練中約 5.2 kW，一共六台。'),
+      },
+      {
+        type: 'check', label: '六台節點與交換器都有電，沒有任何一個斷路器處於跳脫的狀態',
+        test(s) {
+          const trip = Object.values((s.rt || {}).pdus || {}).find((p) => p.tripped);
+          if (trip) return `${trip.why}。先把這一路的負載降下來（電源線平均分到兩路、節點分到兩個機櫃），再到「機櫃」把斷路器推回去`;
+          for (const id of ['r1', 'gpu1', 'gpu2', 'gpu3', 'gpu4', 'gpu5', 'gpu6']) if ((s.rt.off || {})[id]) return (s.rt.offWhy || {})[id] || `${dev(s, id).name} 沒有電`;
+          return true;
+        },
+      },
+      { type: 'rdma', label: '訓練工作跑起來：六條連線都通' },
+      { type: 'failover', label: 'A 路斷電（PDU 維護或跳電）：訓練照常', feed: ['A'], test: { type: 'rdma' } },
+      { type: 'failover', label: 'B 路斷電：訓練照常', feed: ['B'], test: { type: 'rdma' } },
+      {
+        type: 'check', label: '符合規範：任何一路斷電，另一路單獨扛也不超過 PDU 額定的 80%',
+        test(s) {
+          const alone = aloneProjection(s, CATALOG), kwt = (w) => (Math.round(w / 100) / 10).toFixed(1);
+          const worst = Object.values(alone).filter((a) => a.load > 0).sort((x, y) => y.pct - x.pct)[0];
+          if (!worst) return '機櫃的 PDU 上沒有任何負載：節點都沒有電';
+          const r = (s.racks || []).find((x) => x.id === worst.rack), other = worst.feed === 'A' ? 'B' : 'A';
+          if (worst.pct > 80) return `${r.name}：${other} 路斷電時，${worst.feed} 路的 PDU 要扛 ${kwt(worst.load)} kW，是額定 ${kwt(worst.cap)} kW 的 ${worst.pct}%${worst.pct > 100 ? '：會跟著跳脫，整櫃全黑' : '：撐得住，但超過 80%'}。一個機櫃放不下這麼多台，要分到兩個機櫃`;
+          return true;
+        },
+      },
+      {
+        type: 'ask', id: 'cool', label: '這個機櫃滿載是 31 kW，新一代的節點還會更高。為什麼到了這個密度，機房要改用水冷？',
+        options: [
+          { v: 'air', t: '用掉的電幾乎都變成熱，空氣能帶走的熱有限：一櫃大約 30 – 40 kW 就到頂了' },
+          { v: 'pdu', t: '水冷的機櫃用電比較少，PDU 就不會跳', why: '水冷省的是風扇與空調的電，節點本身用的電差不多；PDU 要扛的還是那麼多。' },
+          { v: 'noise', t: '主要是為了降低風扇的噪音', why: '噪音是氣冷到極限的副作用，不是原因：就算不管噪音，風量也帶不走那麼多熱。' },
+        ],
+        answer: 'air',
+        explain: '31 kW 的電進去，就有 31 kW 的熱要出來。氣冷的機櫃到 30 – 40 kW 左右，風還沒吹到後排的 GPU 就已經是熱的；冷板式水冷讓水直接流過 GPU，同樣體積的水帶走的熱是空氣的三千多倍。',
+      },
+    ],
+    hints: [
+      '工具列的「機櫃」：機櫃 A 的 A 路 PDU 顯示跳脫，原因寫著負載 23.6 kW、超過額定的 23 kW。點任何一台節點的「電源」分頁：四個電源供應器有三個接在 A 路。六台 × 5.2 kW × 3/4 再加上交換器的一半，就超過 23 kW；跳了之後每台只剩 B 路的一個電源供應器（2800 W），撐不起 5200 W，整台關機。',
+      '每台節點的「電源」分頁：改成兩個接 A 路、兩個接 B 路。然後到「機櫃」把 A 路的斷路器推回去（復歸）。節點開機要幾分鐘（可以按時鐘旁的快轉）。這樣訓練跑得起來，兩路各約 15.8 kW。',
+      '但一路斷電時，另一路要自己扛 31.5 kW，超過 23 kW：一樣全黑。這棟樓給不出更大的 PDU，所以一個機櫃放不下六台：在「機櫃」把三台節點拿起來，裝到機櫃 B。每櫃三台是 15.6 kW，一路單獨扛大約是額定的 68%。',
+    ],
+    solve(s) {
+      for (const n of [1, 2, 3, 4, 5, 6]) dev(s, 'gpu' + n).psu = [{ on: true, feed: 'A' }, { on: true, feed: 'A' }, { on: true, feed: 'B' }, { on: true, feed: 'B' }];
+      for (const n of [4, 5, 6]) { const why = mount(s, dev(s, 'gpu' + n), 'B', 1 + (n - 4) * 4); if (why) throw new Error(why); }
+      resetBreaker(s, 'A', 'A'); resetBreaker(s, 'A', 'B');
+      s.answers = { kw: '31', cool: 'air' };
+    },
+    recap: ['一櫃的耗電用滿載的數字算，而且要拿去和「一路」PDU 的額定比：A、B 兩路各自都要撐得住全部，持續負載不超過額定的 80%。', '電源線平均分到兩路；一個機櫃放不下就分櫃。用掉的電都變成熱：到了一櫃 30 – 40 kW，氣冷到頂，要改用水冷。'],
   },
 ];

@@ -7032,6 +7032,88 @@ console.log('\n資料中心：BGP 多路徑、NX-OS 的 BGP 語法、GPU 伺服�
       ok(!ev[0].pass && !ev[1].pass && !ev[2].pass && !ev[3].pass && !ev[4].pass && ev[5].pass, '開場：算錯的觀察題不算過；Spine-1 故障時連線本來就還通（另一條 25G）');
     }
   }
+  // ── 22-6 一櫃四十千瓦：機櫃的 PDU 與斷路器、GPU 伺服器的四個電源供應器、斷電之後重新開機 ──
+  {
+    const pw = await import('../src/engine/power.js');
+    const rk = await import('../src/engine/rack.js');
+    const { CATALOG, makeDevice: mk } = await import('../src/engine/model.js');
+    const { ipmiCmd } = await import('../src/ui/term-roce.js');
+    const fresh = () => { const lv = LEVELS.find((x) => x.id === 'l197'), s = lv.setup(); return { lv, s }; };
+    const pdu = (s, k) => s.rt.pdus[k];
+    const gpus = ['gpu1', 'gpu2', 'gpu3', 'gpu4', 'gpu5', 'gpu6'];
+    const even = (s) => { for (const id of gpus) s.devices[id].psu = [{ on: true, feed: 'A' }, { on: true, feed: 'A' }, { on: true, feed: 'B' }, { on: true, feed: 'B' }]; };
+    const passes = (s, lv) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+    ok(pw.pduWatts(32) === 23001 && pw.pduWatts(63) === 45283 && pw.pduWatts(16) === 11500 && pw.psuSlots({ model: 'gpusrv' }) === 4 && pw.psuSlots({ model: 'c9300' }) === 2
+      && pw.newPsu({ model: 'gpusrv' }).map((p) => p.feed).join('') === 'AABB' && pw.newPsu({ model: 'n9332' }).filter((p) => p.on).length === 1 && pw.hasPsuSlots({ model: 'gpusrv' }),
+      '三相 415 V 的 PDU：32 A 是 23 kW、63 A 是 45.3 kW；GPU 伺服器四個電源供應器（預設 A、A、B、B），其他設備兩個');
+    {
+      const { lv, s } = fresh();
+      ok(pdu(s, 'A:A').tripped && /機櫃 A 的 A 路 PDU 的斷路器跳脫：負載 23\.6 kW，超過額定的 23\.0 kW（32 A）/.test(pdu(s, 'A:A').why) && !pdu(s, 'A:B').tripped && pdu(s, 'A:B').load === 320
+        && gpus.every((id) => s.rt.off[id]) && !s.rt.off.r1 && /有電的電源供應器只剩 1 個（每個 2800 W），撐不起整台的 5200 W，整台關機（機櫃 A 的 A 路 PDU 的斷路器跳脫/.test(s.rt.offWhy.gpu1) && passes(s, lv) === '0000000',
+        '22-6 開場：六台各有三個電源供應器接 A 路，訓練一啟動 A 路是 23.6 kW、超過 23 kW，斷路器跳脫；剩下 B 路的一個撐不起 5200 W，節點關機（交換器兩路都有接，還開著）');
+      ok(/斷路器跳脫/.test(rk.rackIssues(s).map((i) => i.text).join()) && rk.rackPower(s, 'A').pdu.A.tripped && rk.rackPower(s, 'A').pdu.B.load === 320 && rk.rackPower(s, 'B').pdu.A.cap === 23001 && rk.rackPower(s, 'A').w === 31520,
+        '機櫃的檢查列出跳脫的斷路器；rackPower 回報每一路 PDU 的負載與額定、整櫃滿載 31.5 kW');
+      // 原因沒排除就推回去：節點開機（閒置的耗電），工作一起來又跳
+      pw.resetBreaker(s, 'A', 'A'); sim.recompute(s);
+      ok(!pdu(s, 'A:A').tripped && pdu(s, 'A:A').load === 7360 && gpus.every((id) => s.rt.booting[id] > 200 && !s.rt.off[id]) && pw.drawOf(s, s.devices.gpu1) === 1600 && pw.fullDraw(s, s.devices.gpu1) === 5200,
+        '直接把斷路器推回去：節點通電、開始開機，開機時只用閒置的 1.6 kW（A 路 7.4 kW），暫時沒事');
+      settle(s);
+      ok(pdu(s, 'A:A').tripped && gpus.every((id) => s.rt.off[id]) && (s.scriptNews || []).some((n) => /斷路器跳脫：負載 23\.6 kW/.test(n.text) && n.tone === 'bad'), '開機完成、訓練一起來：負載回到 23.6 kW，又跳了（畫面會跳通知）');
+      // 電源線平均分，但 A 路還跳著：全部壓到 B 路
+      even(s); sim.recompute(s);
+      ok(pdu(s, 'A:A').tripped && !pdu(s, 'A:B').tripped && pdu(s, 'A:B').load === 9920 && gpus.every((id) => s.rt.booting[id] > 0), '電源線改成兩路各兩個（A 路還跳著）：節點靠 B 路的兩個電源供應器開機，B 路 9.9 kW');
+      settle(s);
+      ok(pdu(s, 'A:A').tripped && pdu(s, 'A:B').tripped && /B 路 PDU 的斷路器跳脫：負載 31\.5 kW/.test(pdu(s, 'A:B').why) && s.rt.off.r1 && gpus.every((id) => s.rt.off[id]) && /兩路都斷電了/.test(s.rt.offWhy.r1),
+        '沒有把 A 路推回去就等到訓練起來：整櫃 31.5 kW 全壓在 B 路，B 路也跳了，連交換器一起全黑（一路單獨撐不住）');
+      // 兩路都推回去
+      pw.resetBreaker(s, 'A', 'A'); sim.recompute(s);
+      ok(!pdu(s, 'A:A').tripped && pdu(s, 'A:A').load === 9920 && s.rt.booting.r1 > 0 && gpus.every((id) => s.rt.booting[id] > 0), '先推回 A 路：節點與交換器重新開機（斷電過的設備電回來要重開），開機時 A 路 9.9 kW');
+      pw.resetBreaker(s, 'A', 'B'); settle(s);
+      ok(!pdu(s, 'A:A').tripped && !pdu(s, 'A:B').tripped && pdu(s, 'A:A').load === 15760 && pdu(s, 'A:B').load === 15760 && pdu(s, 'A:A').pct === 69 && !Object.keys(s.rt.off).length && passes(s, lv).slice(1, 3) === '11',
+        '開機完成之前把 B 路也推回去：兩路各 15.8 kW（69%），訓練跑得起來');
+      const ev = sim.evaluate(s, lv.objectives);
+      ok(!ev[3].pass && /故障演練（A 路斷電）/.test(ev[3].reason) && /B 路 PDU 的斷路器跳脫：負載 31\.5 kW/.test(ev[3].reason) && !ev[4].pass && /137%：會跟著跳脫，整櫃全黑/.test(ev[5].reason),
+        '但一路斷電時另一路要扛 31.5 kW（137%）：故障演練裡另一路跟著跳、訓練中斷；規範的檢查說明要分櫃');
+      ok(/A 路一斷電，B 路的 PDU 要扛 31\.5 kW，超過額定的 23\.0 kW/.test(rk.rackIssues(s).map((i) => i.text).join()) && Object.values(pw.aloneProjection(s, CATALOG)).filter((a) => a.rack === 'A').every((a) => a.pct === 137 && a.trips), '機櫃的檢查也算「一路斷電時另一路要扛多少」');
+      // 4 + 2：撐得住但超過 80%
+      for (const [id, u] of [['gpu5', 1], ['gpu6', 5]]) rk.mount(s, s.devices[id], 'B', u);
+      settle(s);
+      const ev2 = sim.evaluate(s, lv.objectives);
+      ok(ev2[3].pass && ev2[4].pass && !ev2[5].pass && /機櫃 A：[AB] 路斷電時，[AB] 路的 PDU 要扛 21\.1 kW，是額定 23\.0 kW 的 92%：撐得住，但超過 80%/.test(ev2[5].reason) && pdu(s, 'B:A').load === 5200,
+        '搬兩台到機櫃 B（4 + 2）：一路斷電時機櫃 A 是 21.1 kW（92%），不會跳，但不符合 80% 的規範');
+      rk.mount(s, s.devices.gpu4, 'B', 9); settle(s);
+      s.answers = { kw: '31.2', cool: 'air' };
+      ok(passes(s, lv) === '1111111' && Object.values(pw.aloneProjection(s, CATALOG)).every((a) => a.pct <= 69 && !a.trips) && !rk.rackIssues(s).some((i) => i.kind === 'bad'), '3 + 3：每櫃 15.6 kW，一路單獨扛是 68 – 69%，七個目標都通過（kW 答 31 或 31.2 都算）');
+      s.answers = { kw: '10', cool: 'pdu' };
+      ok(passes(s, lv) === '0111110', '觀察題答錯不算過');
+    }
+    {
+      // PDU 的規格、閒置的節點、ipmitool
+      const { s } = fresh();
+      even(s); s.racks[0].pdu.A.amps = 63; s.racks[0].pdu.B.amps = 63; pw.resetBreaker(s, 'A', 'A'); settle(s);
+      ok(pdu(s, 'A:A').cap === 45283 && !pdu(s, 'A:A').tripped && Object.values(pw.aloneProjection(s, CATALOG)).filter((a) => a.rack === 'A').every((a) => a.pct === 70), '換成 63 A 的 PDU（這一關鎖住不能換）：一路單獨扛 31.5 kW 是 70%，六台放得下');
+      const out = [];
+      const sh = (line, sudo) => { out.length = 0; ipmiCmd({ state: s }, s.devices.gpu1, line.split(/\s+/).slice(1), sudo, (l) => out.push(l), 'Sun Nov 29 03:12:44 CST 2026'); return out.join('\n'); };
+      ok(/Permission denied/.test(sh('ipmitool dcmi power reading', false)) && /Instantaneous power reading: +5200 Watts/.test(sh('ipmitool dcmi power reading', true)) && /IPMI timestamp: +Sun Nov 29 03:12:44 CST 2026/.test(out.join('\n')) && /Power reading state is: +activated/.test(out.join('\n')),
+        'sudo ipmitool dcmi power reading：訓練中是 5200 W；沒有 sudo 讀不到 BMC');
+      const sdr = sh('ipmitool sdr type "Power Supply"', true);
+      ok((sdr.match(/^PS\d Status +\| 8[5-8]h \| ok  \| 10\.\d \| Presence detected$/gm) || []).length === 4 && /PS Redundancy +\| 77h \| ok  \|  7\.1 \| Fully Redundant/.test(sdr), 'ipmitool sdr type "Power Supply"：四個電源供應器都有電，Fully Redundant');
+      s.feeds = { A: false }; settle(s);
+      ok(/PS1 Status .* Power Supply AC lost/.test(sh('ipmitool sdr type "Power Supply"', true)) && /Redundancy Lost$/m.test(out.join('\n')) && !s.rt.off.gpu1, 'A 路斷電：兩個電源供應器 AC lost、Redundancy Lost，節點靠 B 路的兩個繼續跑');
+      delete s.feeds; s.rdma = []; settle(s);
+      ok(pw.drawOf(s, s.devices.gpu1) === 1600 && pw.psuNeed(s, s.devices.gpu1) === 1 && /Instantaneous power reading: +1600 Watts/.test(sh('ipmitool dcmi power reading', true)) && /閒置/.test(out.join('\n')) && pdu(s, 'A:A').load === 4960,
+        '沒有訓練工作：每台 1.6 kW，一個電源供應器就夠');
+      const pc = mk('pc', 'pcx', { name: 'PC' });
+      out.length = 0; ipmiCmd({ state: s }, pc, ['dcmi', 'power', 'reading'], true, (l) => out.push(l), '');
+      ok(/command not found/.test(out.join('\n')), '一般的電腦沒有 BMC：ipmitool 是 command not found');
+    }
+    {
+      // 沒有 PDU 的機櫃、沒有上架的設備：和以前一樣不檢查容量
+      const { s } = fresh();
+      delete s.racks[0].pdu; delete s.racks[1].pdu; delete s.dyn.pduTrip; settle(s);
+      ok(!Object.keys(s.rt.pdus).length && !Object.keys(s.rt.off).length && rk.rackPower(s, 'A').pdu === undefined && rk.rackPower(s, 'A').pct > 100, '機櫃沒有設定 PDU：不檢查容量、不會跳（只在機櫃圖上用舊的 16 A 估算提醒）');
+    }
+  }
 }
 
 // ── 題庫與證照對照表的資料檢查 ──

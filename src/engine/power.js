@@ -2,49 +2,120 @@
 //
 // d.psu = [{ on: 有沒有裝, feed: 'A' | 'B' | '' }]（沒有 d.psu 的設備當作一直有電，和以前一樣）
 // state.feeds = { A: false } 代表 A 路斷電（故障演練或關卡劇本）
-// 任何一個「有裝、有接、那一路有電」的 PSU 就夠整台運作；全部沒電 → 設備關機（state.rt.off）
+// 有電的 PSU 加起來供得起整台就運作（一般的設備一個就夠；GPU 伺服器四個裡要兩個）；不夠 → 設備關機（state.rt.off）
 // 兩個 PSU 都接在同一路，看起來有備援，那一路一跳照樣全黑
 //
 // UPS：d.ups = { feed: 'A', ext: 外接電池組的數量 } 這台 UPS 供應 A 路（沒有 UPS 的那一路就是直接接市電）
 // state.utility === false 代表市電中斷（state.utilityAt 是開始的時間）：有 UPS 的那一路靠電池撐，沒有 UPS 的那一路馬上斷電
 // 電池撐多久：電池的能量 (Wh) × 0.9（換流器的效率）÷ 這一路的負載 (W)。負載是接在這一路的每個電源供應器分到的耗電：
 // 兩個 PSU 都有電時各分一半，另一路斷了就全部壓在這一路。負載超過 UPS 的額定瓦數就過載，直接停止輸出
+//
+// 機櫃的 PDU：state.racks[n].pdu = { A: { amps: 32 }, B: { amps: 32 } }（三相 415 V；沒有 pdu 的機櫃不檢查容量，和以前一樣）。
+// 裝在這個機櫃的設備，電源線接 A 路就是接這個機櫃 A 路的 PDU。PDU 的負載超過額定，斷路器就跳脫：
+// 接在上面的電源供應器全部沒電，負載壓到另一路（另一路可能跟著跳）。跳脫之後要有人把負載降下來、再把斷路器推回去
+// （state.dyn.pduTrip['機櫃:A'] 記著；resetBreaker）。
+// 耗電：GPU 伺服器閒置與訓練中差很多（drawOf）。
 
 /** 有兩個電源槽的型號與 PSU 的料號 */
 export const PSU_MODEL = {
   c9300: 'PWR-C1-715WAC', n93180: 'NXA-PAC-650W-PE', n9332: 'NXA-PAC-1100W-PE', n9364: 'NXA-PAC-2KW-PE', c9800: 'C9800-AC-750W',
-  fg100f: 'SP-FG100F-PS', rack1u: 'PSU 800W', esxi: 'PSU 800W',
+  fg100f: 'SP-FG100F-PS', rack1u: 'PSU 800W', esxi: 'PSU 800W', gpusrv: 'PSU 2800W Titanium',
 };
-export const PSU_WATTS = { c9300: 715, n93180: 650, n9332: 1100, n9364: 2000, c9800: 750, fg100f: 150, rack1u: 800, esxi: 800 };
+export const PSU_WATTS = { c9300: 715, n93180: 650, n9332: 1100, n9364: 2000, c9800: 750, fg100f: 150, rack1u: 800, esxi: 800, gpusrv: 2800 };
 export const hasPsuSlots = (d) => !!PSU_MODEL[d.model];
-export const newPsu = () => [{ on: true, feed: 'A' }, { on: false, feed: '' }];
+/** 幾個電源槽：GPU 伺服器四個（2 + 2），其他兩個 */
+export const psuSlots = (d) => (d && d.model === 'gpusrv' ? 4 : 2);
+export const newPsu = (d) => (psuSlots(d) === 4
+  ? [{ on: true, feed: 'A' }, { on: true, feed: 'A' }, { on: true, feed: 'B' }, { on: true, feed: 'B' }]
+  : [{ on: true, feed: 'A' }, { on: false, feed: '' }]);
 export const FEEDS = ['A', 'B'];
-/** 平常的耗電（瓦）：一台設備實際用的電，遠低於電源供應器的額定 */
-export const DRAW = { c9300: 150, n93180: 220, n9332: 320, n9364: 810, c9800: 120, fg100f: 60, rack1u: 300, esxi: 380 };
-const ups = (state, feed) => Object.values(state.devices).find((d) => d.ups && d.ups.feed === feed && !(state.down || {})[d.id]);
-/** UPS 的電池能量 (Wh)：型號的內建電池，加上外接的電池組 */
+/** 每台設備的耗電（W）。有兩個電源供應器時各分一半；只剩一個就全部壓在那一個上。GPU 伺服器是訓練中（滿載）的數字 */
+export const DRAW = { c9300: 150, n93180: 220, n9332: 320, n9364: 810, c9800: 120, fg100f: 60, rack1u: 300, esxi: 380, gpusrv: 5200 };
+/** GPU 伺服器沒有在跑訓練的時候 */
+export const GPU_IDLE_W = 1600;
+const clkOf = (state, d) => (state && state.dyn && state.dyn.clk && state.dyn.clk[d.id]) || null;
+/** 這台設備是不是還在開機（電剛回來、或剛按下電源） */
+const bootingNow = (state, d) => { const c = clkOf(state, d); return !!(c && c.up != null); };
+/** 剛才沒有電、或還在開機：工作還沒起來 */
+const coldNow = (state, d) => { const c = clkOf(state, d); return !!(c && (c.up != null || c.off)); };
+/** 這台設備運作起來之後的耗電：GPU 伺服器有訓練工作要跑（state.rdma 裡有它）就是滿載 */
+export function fullDraw(state, d) {
+  if (d.model === 'gpusrv') return ((state && state.rdma) || []).some((f) => f && f.on !== false && (f.from === d.id || f.to === d.id)) ? DRAW.gpusrv : GPU_IDLE_W;
+  return DRAW[d.model] || 100;
+}
+/** 這台設備現在的耗電：GPU 伺服器剛通電、還在開機的時候工作還沒起來，是閒置的耗電 */
+export const drawOf = (state, d) => (d.model === 'gpusrv' && coldNow(state, d) ? GPU_IDLE_W : fullDraw(state, d));
+/** 要幾個有電的電源供應器才供得起整台（照運作起來之後的耗電算：不夠的話不開機，免得一跑起來就斷電） */
+export const psuNeed = (state, d) => Math.max(1, Math.ceil(fullDraw(state, d) / (PSU_WATTS[d.model] || Infinity)));
+
+// ── 機櫃的 PDU ──
+export const PDU_VOLTS = 415;
+export const PDU_AMPS = [16, 32, 63];
+/** 三相 PDU 的額定功率（W）：√3 × 線電壓 × 電流 */
+export const pduWatts = (amps) => Math.round(1.732 * PDU_VOLTS * (+amps || 0));
+export const pduKey = (rackId, f) => rackId + ':' + f;
+const kw = (w) => (Math.round(w / 100) / 10).toFixed(1);
+/** 把跳脫的斷路器推回去（負載還是太大的話，下一次計算會再跳） */
+export function resetBreaker(state, rackId, f) {
+  if (state.dyn && state.dyn.pduTrip) delete state.dyn.pduTrip[pduKey(rackId, f)];
+}
+
+const ups = (state, f) => Object.values(state.devices).find((d) => d.ups && d.ups.feed === f && !(state.down || {})[d.id]) || null;
 export const upsWh = (spec, u) => spec.wh * (1 + (+u.ext || 0));
 
 /**
- * 每一路電現在的狀態：{ A: { up, src: 'utility' | 'battery' | 'none', ups, load, runtime（分鐘）, left（分鐘）, why } }
- * 先假設每一路都有電算負載，再把電池耗盡、過載的那一路拿掉重算（兩路互相影響：一路沒電，負載都壓到另一路）
+ * 電力的狀態：
+ *   feeds  每一路電：{ A: { up, src: 'utility' | 'battery' | 'none', ups, load, runtime（分鐘）, left（分鐘）, why } }
+ *   pdus   每個機櫃的 PDU：{ '機櫃:A': { rack, feed, amps, cap, load, tripped, why } }
+ * 先假設每一路都有電算負載，再把電池耗盡、過載、跳脫的拿掉重算（互相影響：一路沒電，負載都壓到另一路）。
+ * opt.latch：斷路器跳脫要記下來（真正的計算才記；「如果停電會怎樣」的預估不記）
+ * opt.full：每台都用運作起來之後的耗電算（還在開機的不打折）；opt.ignoreTrips：不看已經跳脫的斷路器 —— 問的是「設計上撐不撐得住」
  */
-export function feedStatus(state, CATALOG) {
+export function powerStatus(state, CATALOG, opt = {}) {
   const feeds = state.feeds || {}, out = {};
   const util = state.utility !== false, el = util ? 0 : Math.max(0, (state.clock || 0) - (state.utilityAt ?? state.clock ?? 0));
   // 斷掉的那一路就一直是斷的（記下斷掉的原因與當時的負載）；活著的那幾路再重算負載，直到不再有新的一路斷掉
   const dead = {};
   for (const f of FEEDS) if (feeds[f] === false) dead[f] = { up: false, src: 'none', ups: null, load: 0, runtime: null, left: null, why: `${f} 路斷電（PDU 或電箱跳脫）` };
   if (!util) for (const f of FEEDS) if (!dead[f] && !ups(state, f)) dead[f] = { up: false, src: 'none', ups: null, load: 0, runtime: null, left: null, why: `市電中斷，${f} 路沒有 UPS` };
-  for (let k = 0; k < 4; k++) {
-    // 每一路的負載：每台設備的耗電平均分給它「還有電的那幾路」
+  // 機櫃的 PDU 與已經跳脫的斷路器
+  const pdus = {};
+  for (const r of state.racks || []) {
+    for (const f of FEEDS) {
+      if (!r.pdu || !r.pdu[f]) continue;
+      const amps = +r.pdu[f].amps || 32;
+      pdus[pduKey(r.id, f)] = { rack: r.id, feed: f, amps, cap: pduWatts(amps), load: 0, tripped: false, why: '', name: `${r.name} 的 ${f} 路 PDU` };
+    }
+  }
+  const latch = (opt.ignoreTrips ? null : state.dyn && state.dyn.pduTrip) || {};
+  for (const [k, p] of Object.entries(pdus)) if (latch[k]) { p.tripped = true; p.why = latch[k].why || `${p.name} 的斷路器跳脫`; p.peak = latch[k].load; }
+  const pduOf = (d, p) => { const k = d.rack ? pduKey(d.rack, p.feed) : null; return k && pdus[k] ? pdus[k] : null; };
+  const livePsus = (d) => d.psu.filter((p) => { if (!p.on || !p.feed || dead[p.feed]) return false; const x = pduOf(d, p); return !(x && x.tripped); });
+  for (let k = 0; k < 16; k++) {
+    // 每一路的負載：每台設備的耗電平均分給它「還有電的那幾個電源供應器」；電源供應器不夠的設備整台關機，不耗電
     const load = Object.fromEntries(FEEDS.map((f) => [f, 0]));
+    for (const p of Object.values(pdus)) p.load = 0;
     for (const d of Object.values(state.devices)) {
-      if (!d.psu || (state.down || {})[d.id]) continue;
-      const live = d.psu.filter((p) => p.on && p.feed && !dead[p.feed]);
-      for (const p of live) load[p.feed] += (DRAW[d.model] || 100) / live.length;
+      // 關機的設備不耗電；還在開機的照樣在用電（計算時它被當成關機，但電源是開著的）
+      if (!d.psu || ((state.down || {})[d.id] && !bootingNow(state, d))) continue;
+      const live = livePsus(d), w = opt.full ? fullDraw(state, d) : drawOf(state, d);
+      if (live.length < psuNeed(state, d)) continue;
+      for (const p of live) { load[p.feed] += w / live.length; const x = pduOf(d, p); if (x) x.load += w / live.length; }
     }
     let changed = false;
+    // PDU 的斷路器：負載超過額定就跳。一次跳最嚴重的那一個，再重算（負載會壓到另一路）
+    const over = Object.entries(pdus).filter(([, p]) => !p.tripped && p.load > p.cap).sort((a, b) => b[1].load / b[1].cap - a[1].load / a[1].cap)[0];
+    if (over) {
+      const [key, p] = over;
+      p.tripped = true; p.peak = Math.round(p.load);
+      p.why = `${p.name} 的斷路器跳脫：負載 ${kw(p.load)} kW，超過額定的 ${kw(p.cap)} kW（${p.amps} A）`;
+      if (opt.latch && state.dyn) {
+        (state.dyn.pduTrip ||= {})[key] = { at: state.clock || 0, why: p.why, load: p.peak };
+        // 畫面上跳一則通知（一開場就跳著的不用）
+        if (!state.dyn.boot && !(state.scriptNews || []).some((x) => x.text === p.why)) (state.scriptNews ||= []).push({ text: p.why, tone: 'bad' });
+      }
+      continue;
+    }
     for (const f of FEEDS) {
       if (dead[f]) { out[f] = dead[f]; continue; }
       const u = ups(state, f), spec = u && CATALOG[u.model].ups;
@@ -60,11 +131,42 @@ export function feedStatus(state, CATALOG) {
     if (!changed) break;
   }
   for (const f of FEEDS) if (dead[f]) out[f] = dead[f];
+  for (const p of Object.values(pdus)) { p.load = Math.round(p.load); p.pct = p.cap ? Math.round((p.load / p.cap) * 100) : 0; }
+  return { feeds: out, pdus };
+}
+/**
+ * 現在沒有電的設備（有電的電源供應器不夠）：{ 設備 id: true }。
+ * 算開機時間之前就要知道（engine/ops.js）：斷電的設備電回來之後要重新開機。
+ * 斷路器在這裡就要記下跳脫：這時候看到的是設備「還在跑」的耗電；等它們被當成斷電之後，耗電就降下來了
+ */
+export function powerOff(state, CATALOG) {
+  const res = powerStatus(state, CATALOG, { latch: true }), out = {};
+  const view = { ...state, rt: { ...(state.rt || {}), feeds: res.feeds, pdus: res.pdus } };
+  for (const d of Object.values(state.devices)) {
+    if (!d.psu || !d.psu.length) continue;
+    if (psuState(view, d).filter((x) => x.ok).length < psuNeed(state, d)) out[d.id] = true;
+  }
   return out;
 }
+/** 每一路電現在的狀態（見 powerStatus 的 feeds） */
+export const feedStatus = (state, CATALOG) => powerStatus(state, CATALOG).feeds;
 
 /** 如果現在停電：每一路會怎樣（給圖形介面預估：平常的負載會低估，因為另一路斷了負載會全部壓過來） */
 export const outageProjection = (state, CATALOG) => feedStatus({ ...state, utility: false, utilityAt: state.clock }, CATALOG);
+
+/**
+ * 如果某一路斷電，機櫃的另一個 PDU 要扛多少：{ '機櫃:B': { load, cap, pct, trips } }（A 路斷電時看 B，反過來也算）。
+ * 不看已經跳脫的斷路器（問的是「設計上撐不撐得住」）
+ */
+export function aloneProjection(state, CATALOG) {
+  const out = {};
+  for (const f of FEEDS) {
+    const other = FEEDS.find((x) => x !== f);
+    const r = powerStatus({ ...state, feeds: { ...(state.feeds || {}), [other]: false } }, CATALOG, { ignoreTrips: true, full: true });
+    for (const [k, p] of Object.entries(r.pdus)) if (p.feed === f) out[k] = { rack: p.rack, feed: f, cap: p.cap, load: p.tripped ? p.peak : p.load, pct: Math.round(((p.tripped ? p.peak : p.load) / p.cap) * 100), trips: p.tripped };
+  }
+  return out;
+}
 
 /** 每個 PSU 的狀態：{ ok, why } */
 export function psuState(state, d) {
@@ -75,31 +177,44 @@ export function psuState(state, d) {
     const fs = (state.rt && state.rt.feeds) || null;
     if (fs && fs[p.feed] && !fs[p.feed].up) return { ok: false, present: true, why: fs[p.feed].why || `${p.feed} 路斷電` };
     if (feeds[p.feed] === false) return { ok: false, present: true, why: `${p.feed} 路斷電` };
+    const pdu = d.rack && state.rt && state.rt.pdus ? state.rt.pdus[pduKey(d.rack, p.feed)] : null;
+    if (pdu && pdu.tripped) return { ok: false, present: true, why: pdu.why };
     if (fs && fs[p.feed] && fs[p.feed].src === 'battery') return { ok: true, present: true, why: `接在 ${p.feed} 路（UPS 電池供電，還剩約 ${fs[p.feed].left} 分鐘）` };
     return { ok: true, present: true, why: `接在 ${p.feed} 路` };
   });
 }
 
-/** 在實體層之前呼叫：PSU 全部沒電的設備當作關機 */
+/** 在實體層之前呼叫：有電的電源供應器不夠的設備當作關機 */
 export function prepPower(state, CATALOG) {
-  state.rt.feeds = feedStatus(state, CATALOG);
+  const res = powerStatus(state, CATALOG, { latch: true });
+  state.rt.feeds = res.feeds;
+  state.rt.pdus = res.pdus;
   // 市電中斷：UPS 的電池用完的時間點（讓時間往前走時會重新計算）
   for (const [f, x] of Object.entries(state.rt.feeds)) if (x.src === 'battery' && x.left > 0) state.rt.pending.push({ at: (state.clock || 0) + x.left * 60, dev: x.ups, kind: 'power', text: `${f} 路的 UPS 電池即將耗盡` });
   for (const d of Object.values(state.devices)) {
     if (!d.psu || !d.psu.length) continue;
     const st = psuState(state, d);
     d.rt.psu = st;
-    if (st.some((x) => x.ok)) continue;
+    const okN = st.filter((x) => x.ok).length, need = psuNeed(state, d);
+    if (okN >= need) continue;
     state.rt.off[d.id] = true;
+    // 這一刻就斷電了：馬上記下來（不等下一次計算），之後電回來才知道要重新開機、開機時只用閒置的電
+    const c = clkOf(state, d);
+    if (c) { c.off = true; delete c.up; }
     const on = (d.psu || []).filter((p) => p.on && p.feed).map((p) => p.feed);
-    const fw = [...new Set(on)].map((f) => (state.rt.feeds[f] && state.rt.feeds[f].why) || `${f} 路斷電`);
-    (state.rt.offWhy ||= {})[d.id] = `${d.name} 沒有電：${on.length ? `它的電源供應器都接在 ${[...new Set(on)].join('、')} 路，${fw.length > 1 ? '兩路都' : '這一路'}斷電了（${fw.join('；')}）` : '沒有任何接上電的電源供應器'}`;
+    // 每一路沒電的原因：機櫃的 PDU 跳脫、那一路斷電、UPS 沒電
+    const whyOf = (f) => { const p = d.rack ? state.rt.pdus[pduKey(d.rack, f)] : null; return (p && p.tripped && p.why) || (state.rt.feeds[f] && state.rt.feeds[f].why) || `${f} 路斷電`; };
+    const deadFeeds = [...new Set(st.map((x, n) => (!x.ok && d.psu[n].on && d.psu[n].feed ? d.psu[n].feed : null)).filter(Boolean))];
+    const fw = (okN > 0 ? deadFeeds : [...new Set(on)]).map(whyOf);
+    (state.rt.offWhy ||= {})[d.id] = okN > 0
+      ? `${d.name} 沒有電：有電的電源供應器只剩 ${okN} 個（每個 ${PSU_WATTS[d.model]} W），撐不起整台的 ${fullDraw(state, d)} W，整台關機（${fw.join('；')}）`
+      : `${d.name} 沒有電：${on.length ? `它的電源供應器都接在 ${[...new Set(on)].join('、')} 路，${fw.length > 1 ? '兩路都' : '這一路'}斷電了（${fw.join('；')}）` : '沒有任何接上電的電源供應器'}`;
   }
 }
 
 /** 只剩一個 PSU 在供電（沒有備援）：給圖形介面與 show 指令提醒用 */
 export const singlePower = (state, d) => !!d.psu && psuState(state, d).filter((x) => x.ok).length === 1;
-/** 兩個 PSU 是不是接在不同的兩路 */
+/** 電源供應器是不是接在不同的兩路 */
 export const dualFed = (d) => !!d.psu && new Set(d.psu.filter((p) => p.on && p.feed).map((p) => p.feed)).size >= 2;
 
 /** show environment power（Catalyst 9300 與 Nexus 的格式不同） */

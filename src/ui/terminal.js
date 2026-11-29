@@ -18,7 +18,7 @@ import { transact6, dhcp6Trace, duidOf, iaidOf } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
-import { RDMA_CMDS, RDMA_HELP, envCmd, isEcnSysfs, isEnvLine, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
+import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
 import { rdmaNics } from '../engine/roce.js';
 import { dockerDeliver } from '../engine/docker.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
@@ -306,6 +306,8 @@ export function buildTerminal(ctx, body) {
     else if (RDMA_CMDS.has(c) || isEcnSysfs(line)) rdmaCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(false));
     // 訓練工作的環境變數（NCCL_IB_QPS_PER_CONNECTION）：export、unset、env、printenv、echo $NCCL_…
     else if (isEnvLine(dev, c, line)) envCmd(app, dev, c, args, line, print, () => ctx.commit(false));
+    // BMC：這台用多少電、每個電源供應器的狀態
+    else if (c === 'ipmitool') ipmiCmd(app, dev, args, sudo, print, linuxDate(plainStamp(st(), dev)));
     else if (c === 'ethtool') ethtool(args);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
     else if (c === 'dhclient') dhclient(args, sudo, line);

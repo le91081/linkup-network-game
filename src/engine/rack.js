@@ -1,8 +1,10 @@
 // 機櫃立面圖：每台機架式設備裝在哪一個機櫃的第幾 U（U1 在最下面）。
 // 這只是實體的位置，不影響封包；檢查的是放不放得下、重的有沒有放下面、一個機櫃的電力夠不夠。
 // state.racks = [{ id: 'A', name: '機櫃 A', u: 42 }]；設備上 d.rack = 'A'、d.u = 最下面那一 U
+// 機櫃可以有自己的 PDU：{ pdu: { A: { amps: 32 }, B: { amps: 32 } }, pduLocked: true（機房只給得起這個規格，不能換）}：
+// 裝在裡面的設備，電源線接 A 路就是接這個機櫃 A 路的 PDU，負載超過額定斷路器會跳（engine/power.js）
 import { CATALOG } from './model.js';
-import { DRAW } from './power.js';
+import { DRAW, FEEDS, aloneProjection, pduKey, pduWatts } from './power.js';
 
 export const RACK_U = 42;
 export const PDU_W = 3680; // 一條 16 A / 230 V 的 PDU
@@ -116,10 +118,21 @@ export function autoRack(state) {
   return n;
 }
 
-/** 一個機櫃的耗電（W）與 PDU 的負載 */
+/**
+ * 一個機櫃的耗電（W）與 PDU 的負載。
+ * 機櫃有自己的 PDU 時多回傳 pdu：{ A: { amps, cap, load, pct, tripped, why }, B: … }（現在實際的負載，來自 state.rt.pdus）
+ */
 export function rackPower(state, rackId) {
   const w = rackSlots(state, rackId).filter((s) => !(state.down || {})[s.d.id]).reduce((t, s) => t + wattsOf(s.d), 0);
-  return { w, pct: Math.round((w / PDU_W) * 100) };
+  const r = rackList(state).find((x) => x.id === rackId);
+  if (!r || !r.pdu) return { w, pct: Math.round((w / PDU_W) * 100) };
+  const pdu = {};
+  for (const f of FEEDS) {
+    if (!r.pdu[f]) continue;
+    const x = ((state.rt || {}).pdus || {})[pduKey(rackId, f)], cap = pduWatts(r.pdu[f].amps);
+    pdu[f] = x ? { amps: x.amps, cap: x.cap, load: x.load, pct: x.pct, tripped: x.tripped, why: x.why } : { amps: +r.pdu[f].amps, cap, load: 0, pct: 0, tripped: false, why: '' };
+  }
+  return { w, pct: Math.max(0, ...Object.values(pdu).map((p) => p.pct)), pdu };
 }
 /** 兩端在不同機櫃的線（要走機櫃上方的線槽） */
 export function crossRackCables(state) {
@@ -137,6 +150,21 @@ export function rackIssues(state) {
       const hit = slots.find((x) => x !== s && x.u <= s.top && x.top >= s.u && x.d.id < s.d.id);
       if (hit) out.push({ rack: r.id, kind: 'bad', text: `${s.d.name} 和 ${hit.d.name} 疊在同一個位置` });
       if (s.d.model === 'ups' && s.u > Math.ceil(r.u / 3)) out.push({ rack: r.id, kind: 'warn', text: `${s.d.name} 裝在 U${s.u}：UPS 的電池很重（約 30 公斤），要放在機櫃最下面，不然重心太高，上下架也危險` });
+    }
+    if (r.pdu) {
+      // 有自己的 PDU：跳脫的斷路器、現在的負載、一路斷電時另一路撐不撐得住
+      const p = rackPower(state, r.id), alone = aloneProjection(state, CATALOG);
+      const kwt = (w) => (Math.round(w / 100) / 10).toFixed(1);
+      for (const f of FEEDS) {
+        const x = p.pdu[f];
+        if (!x) continue;
+        if (x.tripped) { out.push({ rack: r.id, kind: 'bad', text: `${x.why}。先把負載降下來（分散到另一路、或搬到別的機櫃），再把斷路器推回去` }); continue; }
+        if (x.pct >= 80) out.push({ rack: r.id, kind: 'warn', text: `${r.name} 的 ${f} 路 PDU 現在 ${kwt(x.load)} kW，是額定 ${kwt(x.cap)} kW 的 ${x.pct}%：持續負載不要超過 80%` });
+        const a = alone[pduKey(r.id, f)], other = FEEDS.find((y) => y !== f);
+        if (a && a.pct > 100) out.push({ rack: r.id, kind: 'bad', text: `${r.name}：${other} 路一斷電，${f} 路的 PDU 要扛 ${kwt(a.load)} kW，超過額定的 ${kwt(a.cap)} kW —— 會跟著跳脫，整櫃全黑。A、B 兩路各自都要撐得住全部` });
+        else if (a && a.pct > 80) out.push({ rack: r.id, kind: 'warn', text: `${r.name}：${other} 路斷電時，${f} 路的 PDU 要扛 ${kwt(a.load)} kW（額定的 ${a.pct}%）：撐得住，但超過 80% 的持續負載` });
+      }
+      continue;
     }
     const p = rackPower(state, r.id);
     if (p.pct >= 80) out.push({ rack: r.id, kind: p.pct >= 100 ? 'bad' : 'warn', text: `${r.name} 用電 ${p.w} W，是 PDU（16 A）的 ${p.pct}%：持續負載不要超過 80%，要再拉一條 PDU 或分到別的機櫃` });

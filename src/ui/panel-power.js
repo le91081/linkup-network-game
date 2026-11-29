@@ -1,26 +1,32 @@
 // 「電源」分頁：兩個電源供應器 (PSU) 裝了沒、各接哪一路電
 import { h } from './dom.js';
 import { toggle, field, note, cardHead, badge, seg } from './form.js';
-import { PSU_MODEL, PSU_WATTS, newPsu, psuState, dualFed, FEEDS, upsWh, outageProjection } from '../engine/power.js';
+import { PSU_MODEL, PSU_WATTS, newPsu, psuState, psuNeed, drawOf, dualFed, FEEDS, upsWh, outageProjection, pduKey } from '../engine/power.js';
 import { CATALOG } from '../engine/model.js';
 import { inp, isNum, kv } from './form.js';
 
 export function powerTab(ctx, body) {
   const { dev, state } = ctx;
   body.append(h('p', { class: 'tip', text: '機房的電通常分成 A、B 兩路（不同的 PDU、UPS、電箱）。有兩個電源供應器的設備，兩個要分別接在不同的路：任何一路斷電（跳電、維修）都還有另一路撐著。兩個都插在同一路，看起來有備援，那一路一跳照樣全黑。' }));
-  const psu = dev.psu || newPsu();
-  const edit = () => (dev.psu ||= newPsu());
+  const psu = dev.psu || newPsu(dev);
+  const edit = () => (dev.psu ||= newPsu(dev));
   const st = psuState(state, { ...dev, psu });
-  const okN = st.filter((x) => x.ok).length;
-  body.append(h('div', { class: 'card power' }, cardHead('電源供應器', badge(okN >= 2 && dualFed({ psu }) ? 'on' : okN ? 'warn' : 'off', okN >= 2 && dualFed({ psu }) ? 'A / B 兩路備援' : okN ? '沒有備援' : '沒有電')),
-    note('muted', `型號 ${PSU_MODEL[dev.model]}（每個 ${PSU_WATTS[dev.model]} W，一個就夠整台用）`),
+  const okN = st.filter((x) => x.ok).length, need = psuNeed(state, dev);
+  // 備援：任何一路斷電之後，剩下的電源供應器還供得起整台
+  const redundant = okN >= need && FEEDS.every((f) => psu.filter((p, n) => st[n].ok && p.feed !== f).length >= need);
+  const rack = dev.rack && (state.racks || []).find((r) => r.id === dev.rack && r.pdu);
+  body.append(h('div', { class: 'card power' }, cardHead('電源供應器', badge(redundant ? 'on' : okN >= need ? 'warn' : 'off', redundant ? 'A / B 兩路備援' : okN >= need ? '沒有備援' : okN ? '電源不夠' : '沒有電')),
+    note('muted', need > 1 || psu.length > 2 ? `型號 ${PSU_MODEL[dev.model]}（每個 ${PSU_WATTS[dev.model]} W）。這台現在約用 ${drawOf(state, dev)} W：要 ${need} 個有電的才供得起整台，所以 A、B 兩路各接 ${Math.max(need, psu.length / 2)} 個` : `型號 ${PSU_MODEL[dev.model]}（每個 ${PSU_WATTS[dev.model]} W，一個就夠整台用）`),
+    rack ? note('muted', `裝在${rack.name}：電源線接的是這個機櫃的 PDU（${FEEDS.filter((f) => rack.pdu[f]).map((f) => { const x = ((state.rt || {}).pdus || {})[pduKey(rack.id, f)]; return x ? `${f} 路${x.tripped ? '跳脫' : ` ${(x.load / 1000).toFixed(1)} / ${(x.cap / 1000).toFixed(1)} kW`}` : f; }).join('、')}）`) : null,
     ...psu.map((p, n) => h('div', { class: 'psu-row' },
       h('b', { class: 'mono', text: `PSU ${n + 1}` }),
       toggle(ctx, () => p.on, (v) => { const x = edit()[n]; x.on = v; if (!v) x.feed = ''; }, '已安裝', { rerender: true }),
       p.on && field('電源線接到', seg(ctx, () => p.feed || '', (v) => { edit()[n].feed = v; }, [['A', 'A 路'], ['B', 'B 路'], ['', '沒接']])),
       h('span', { class: 'psu-st ' + (st[n].ok ? 'ok' : 'bad'), text: st[n].ok ? `● ${st[n].why}` : `○ ${st[n].why}` }))),
-    okN >= 2 && !dualFed({ psu }) ? note('warn', '兩個電源供應器都接在同一路：那一路斷電，整台還是會關機。') : null,
-    okN === 1 ? note('warn', '只有一個電源供應器在供電：這一路斷電（或這個 PSU 壞掉），整台就會關機。') : null),
+    need === 1 && okN >= 2 && !dualFed({ psu }) ? note('warn', '兩個電源供應器都接在同一路：那一路斷電，整台還是會關機。') : null,
+    need === 1 && okN === 1 ? note('warn', '只有一個電源供應器在供電：這一路斷電（或這個 PSU 壞掉），整台就會關機。') : null,
+    need > 1 && okN >= need && !redundant ? note('warn', `電源線沒有平均分：其中一路斷電之後，剩下的電源供應器不到 ${need} 個，撐不起整台。A、B 兩路各接 ${need} 個。`) : null,
+    need > 1 && okN < need && okN > 0 ? note('warn', `有電的電源供應器只有 ${okN} 個，要 ${need} 個才供得起整台：這台現在是關機的。`) : null),
   feedsCard(ctx));
 }
 

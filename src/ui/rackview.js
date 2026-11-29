@@ -6,6 +6,7 @@ import { floorPlan } from './floorplan.js';
 import {
   rackList, rackSlots, unracked, mountOf, mount, unmount, canMount, addRack, removeRack, autoRack, rackPower, rackIssues, crossRackCables, wattsOf, PDU_W,
 } from '../engine/rack.js';
+import { FEEDS, PDU_AMPS, pduKey, resetBreaker } from '../engine/power.js';
 
 const UH = 15; // 每 U 的高度（px）
 const VENDOR = { Cisco: 'v-cisco', Juniper: 'v-juniper', Aruba: 'v-aruba', Fortinet: 'v-forti', Dell: 'v-dell', VMware: 'v-dell', F5: 'v-f5', APC: 'v-apc', 配線架: 'v-patch', MikroTik: 'v-mt', Ubiquiti: 'v-mt', ZTE: 'v-mt', 'TP-Link': 'v-mt', ASUS: 'v-mt', Synology: 'v-dell', Hikvision: 'v-dell', 電信業者: 'v-carrier' };
@@ -34,6 +35,24 @@ export function openRacks(app, tab = 'rack') {
     commit(`${d.name} 裝在 ${rackList(st()).find((r) => r.id === rackId).name} 的 U${at}${m.ru > 1 ? '–U' + (at + m.ru - 1) : ''}`);
   };
 
+  const kw = (w) => (Math.round(w / 100) / 10).toFixed(1);
+  /** 機櫃的一路 PDU：現在的負載與額定；跳脫的可以推回去 */
+  const pduEl = (r, f, x) => {
+    const pick = h('select', { title: 'PDU 的規格（三相 415 V）', onchange: (e) => { r.pdu[f].amps = +e.target.value; commit(`${r.name} 的 ${f} 路 PDU 換成 ${e.target.value} A`); } }, PDU_AMPS.map((a) => h('option', { value: String(a), text: a + ' A' })));
+    pick.value = String(x.amps);
+    pick.disabled = !!r.pduLocked;
+    if (r.pduLocked) pick.title = '機房只給得起這個規格的電，不能換';
+    return h('div', { class: 'r-pdu' + (x.tripped ? ' trip' : x.pct >= 80 ? ' hot' : ''), 'data-pdu': pduKey(r.id, f), title: x.tripped ? x.why : `${f} 路 PDU：三相 415 V / ${x.amps} A，額定 ${kw(x.cap)} kW（持續負載不要超過 80%）` },
+      h('b', { text: `${f} 路` }),
+      h('span', { class: 'mono', text: x.tripped ? '斷路器跳脫' : `${kw(x.load)} / ${kw(x.cap)} kW · ${x.pct}%` }),
+      x.tripped ? h('button', { type: 'button', class: 'btn sm', onclick: () => {
+        resetBreaker(st(), r.id, f);
+        app.changed();
+        const again = ((st().rt || {}).pdus || {})[pduKey(r.id, f)];
+        toast(again && again.tripped ? `推回去馬上又跳了：${again.why}` : `${r.name} ${f} 路的斷路器推回去了`, again && again.tripped ? 'bad' : undefined);
+        draw();
+      } }, '復歸') : pick);
+  };
   const rackEl = (r) => {
     const slots = rackSlots(st(), r.id), used = slots.reduce((t, s) => t + s.ru, 0), pw = rackPower(st(), r.id);
     const body = h('div', { class: 'r-body' + (held ? ' holding' : ''), style: { height: r.u * UH + 'px' } });
@@ -50,8 +69,9 @@ export function openRacks(app, tab = 'rack') {
       }, h('b', { text: s.d.name }), s.ru > 1 || !s.shelf ? h('span', { class: 'r-model', text: c.title.replace(/^(Cisco|Juniper|Aruba|Fortinet|Dell|F5|APC|VMware) /, '') }) : null, leds(st(), s.d)));
     }
     return h('div', { class: 'rack' },
-      h('div', { class: 'r-head' }, h('b', { text: r.name }), h('span', { class: 'muted mono', text: `${used} / ${r.u}U · ${pw.w} W（PDU ${pw.pct}%）` }),
+      h('div', { class: 'r-head' }, h('b', { text: r.name }), h('span', { class: 'muted mono', text: pw.pdu ? `${used} / ${r.u}U · 滿載 ${kw(pw.w)} kW` : `${used} / ${r.u}U · ${pw.w} W（PDU ${pw.pct}%）` }),
         !slots.length ? h('button', { type: 'button', class: 'btn ghost icon', title: '拆掉這個空的機櫃', onclick: () => { removeRack(st(), r.id); commit(); } }, icon('trash', 14)) : null),
+      pw.pdu ? h('div', { class: 'r-pdus' }, FEEDS.filter((f) => pw.pdu[f]).map((f) => pduEl(r, f, pw.pdu[f]))) : null,
       h('div', { class: 'r-frame' }, body));
   };
 

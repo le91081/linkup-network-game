@@ -16,6 +16,7 @@ import { nmsTick, queueTrap, flushTraps } from './snmp.js';
 import { discTick, heardVia } from './disc.js';
 import { debugTick } from './debug.js';
 import { dlbCfg } from './ecmp.js';
+import { powerOff } from './power.js';
 
 export const SIM_EPOCH = Date.UTC(2026, 0, 5, 1, 0, 0); // 模擬世界開始的那一刻：2026-01-05 09:00（UTC+8）
 const FACTORY = Date.UTC(1993, 2, 1, 0, 0, 0); // 沒有硬體時鐘的 IOS 交換器，每次開機都從這一刻算起
@@ -356,12 +357,14 @@ function wipe(state, d) {
 export function opsBefore(state) {
   const dyn = state.dyn, down = state.down || {}, first = !!dyn.boot, now = state.clock;
   const booting = {};
+  // 電源供應器沒有電的設備和關機一樣：電回來之後要重新開機（第一次計算時的狀態當作早就這樣了）
+  const noPower = powerOff(state, CATALOG);
   for (const d of Object.values(state.devices)) {
     const c = (dyn.clk[d.id] ||= {});
     if (c.boot == null) c.boot = first ? now - UPTIME0 : now;
     if (d.sw && c.jumbo == null) c.jumbo = +d.sw.jumbo || 1500; // 目前生效的 Jumbo MTU（Catalyst 2960 改了要重新開機）
     if (c.dlb === undefined) c.dlb = dlbCfg(d); // 目前生效的動態負載平衡（hardware profile dlb 要重新開機才換）
-    const dead = !!down[d.id];
+    const dead = !!down[d.id] || !!noPower[d.id];
     ensureFlash(d);
     // 按下 reload，或剛從關機變成開機：記憶體清空，開始計算開機時間
     if (!dead && (c.reload || c.off)) {
