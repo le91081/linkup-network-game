@@ -4,7 +4,8 @@
 // - 文字裡的名詞連結：滑鼠移上去看摘要、點一下開文章
 import { h, icon, button } from './dom.js';
 import { CATS, CONCEPTS, CONCEPT, KB_INDEX } from '../data/kb/index.js';
-import { splitTerms, levelConcepts, conceptLevels, searchConcepts } from '../data/kb/match.js';
+import { splitTerms, levelConcepts, conceptLevels, searchConcepts, levelHint } from '../data/kb/match.js';
+export { levelHint };
 import { LEVELS } from '../levels/index.js';
 import { parseIp, fmtIp } from '../engine/ip.js';
 
@@ -15,9 +16,12 @@ export const kbState = (app) => (app.kb ||= { tab: 'mission', id: null, q: '', b
 export const kbDocked = (app) => !!(app.store && app.store.kbDock);
 
 // ───────────── 名詞連結 ─────────────
-/** 把一段文字裡提到的觀念變成連結（每個觀念只連第一次出現的地方）。skip：不要連的觀念（文章自己） */
-export function linkText(text, skip) {
-  return splitTerms(KB_INDEX, String(text ?? ''), skip).map((s) => (s.id
+/**
+ * 把一段文字裡提到的觀念變成連結（每個觀念只連第一次出現的地方）。skip：不要連的觀念（文章自己）；
+ * hint：這段文字的主題（關卡用 levelHint(lv)、文章用它的標題與關鍵字），同一個詞有好幾種意思時用來判斷
+ */
+export function linkText(text, skip, hint = '') {
+  return splitTerms(KB_INDEX, String(text ?? ''), skip, hint).map((s) => (s.id
     ? h('span', { class: 'kterm', 'data-k': s.id, tabindex: '0', role: 'button', text: s.text })
     : s.text));
 }
@@ -90,7 +94,7 @@ export function installKb(app, h2) {
 const catName = (id) => (CATS.find((c) => c.id === id) || {}).name || id;
 
 function row(app, c, current) {
-  return h('button', { type: 'button', class: 'kb-row' + (current ? ' cur' : ''), onclick: () => openConcept(app, c.id) },
+  return h('button', { type: 'button', class: 'kb-row' + (current ? ' cur' : ''), onclick: () => openConcept(app, c.id, artHint(c)) },
     h('span', { class: 'kb-row-h' }, h('b', { text: c.t }), c.en && h('small', { text: c.en })),
     h('span', { class: 'kb-row-s', text: c.sum }));
 }
@@ -138,14 +142,16 @@ function figure(f) {
   return null;
 }
 
+/** 文章的主題（標題、關鍵字、標籤）：文章裡同一個詞有好幾種意思時，用來判斷連到哪一則 */
+const artHint = (c) => [c.t, ...(c.keys || []), ...(c.tags || [])].join(' | ');
 /** 文章的本文：段落、圖、步驟、常見的錯誤、指令（兩種顯示方式共用） */
 const textBlocks = (c) => [
-  ...(c.body || []).map((p) => h('p', { class: 'kb-p' }, linkText(p, c.id))),
+  ...(c.body || []).map((p) => h('p', { class: 'kb-p' }, linkText(p, c.id, artHint(c)))),
   ...[].concat(c.fig || []).map(figure),
   c.steps && h('div', { class: 'kb-box' }, h('b', { class: 'kb-box-t', text: c.steps.t }),
-    h('ol', { class: 'kb-steps' }, c.steps.items.map((x) => h('li', null, linkText(x, c.id))))),
+    h('ol', { class: 'kb-steps' }, c.steps.items.map((x) => h('li', null, linkText(x, c.id, artHint(c)))))),
   c.pit && c.pit.length && h('div', { class: 'kb-box warn' }, h('b', { class: 'kb-box-t' }, icon('bulb', 14), '常見的錯誤'),
-    h('ul', { class: 'kb-pit' }, c.pit.map((x) => h('li', null, linkText(x, c.id))))),
+    h('ul', { class: 'kb-pit' }, c.pit.map((x) => h('li', null, linkText(x, c.id, artHint(c)))))),
   c.cmd && c.cmd.length && h('div', { class: 'kb-cmds' }, c.cmd.map((x) => h('div', { class: 'kb-cmd' }, h('span', { class: 'kb-cmd-v', text: x.v }), h('pre', { text: x.c.join('\n') })))),
   deepBlocks(c),
 ];
@@ -160,11 +166,11 @@ function deepBlocks(c) {
     h('h2', { class: 'kb-deep-h' }, h('span', { text: '深入了解' }), h('small', { text: `${c.deep.length} 個主題` })),
     c.deep.map((s, n) => h('section', { class: 'kb-deep-s', id: deepId(c, n) },
       h('h3', null, h('i', { text: String(n + 1).padStart(2, '0') }), h('span', { text: s.h })),
-      (s.p || []).map((x) => h('p', { class: 'kb-p' }, linkText(x, c.id))),
-      s.list && h('ul', { class: 'kb-pit kb-deep-l' }, s.list.map((x) => h('li', null, linkText(x, c.id)))),
+      (s.p || []).map((x) => h('p', { class: 'kb-p' }, linkText(x, c.id, artHint(c)))),
+      s.list && h('ul', { class: 'kb-pit kb-deep-l' }, s.list.map((x) => h('li', null, linkText(x, c.id, artHint(c))))),
       s.table && figure({ type: 'table', ...s.table }),
       s.code && h('div', { class: 'kb-cmds' }, [].concat(s.code).map((x) => h('div', { class: 'kb-cmd' }, h('span', { class: 'kb-cmd-v', text: x.v }), h('pre', { text: x.c.join('\n') })))),
-      s.note && h('div', { class: 'kb-box kb-deep-n' }, h('b', { class: 'kb-box-t' }, icon('bulb', 14), '實務與考試的重點'), h('p', { class: 'kb-p' }, linkText(s.note, c.id))))));
+      s.note && h('div', { class: 'kb-box kb-deep-n' }, h('b', { class: 'kb-box-t' }, icon('bulb', 14), '實務與考試的重點'), h('p', { class: 'kb-p' }, linkText(s.note, c.id, artHint(c)))))));
 }
 /** 「在這些關卡練習」的關卡按鈕 */
 function levelChips(app, c, max) {
@@ -210,7 +216,7 @@ function drawReader(keepNav) {
   if (cur) k.open[cur.cat] = true; // 正在看的文章所在的分類一定是展開的
   if (!keepNav && reader.q.value !== k.q) reader.q.value = k.q; // 不是正在打字：搜尋框跟著狀態（開文章時會清掉）
   if (!keepNav) {
-    const item = (c) => h('button', { type: 'button', class: 'kbr-item' + (cur && c.id === cur.id ? ' on' : ''), title: c.sum, onclick: () => openConcept(app, c.id) }, c.t);
+    const item = (c) => h('button', { type: 'button', class: 'kbr-item' + (cur && c.id === cur.id ? ' on' : ''), title: c.sum, onclick: () => openConcept(app, c.id, artHint(c)) }, c.t);
     const mine = levelKb(app.level);
     const keep = nav.scrollTop;
     nav.replaceChildren(...[
@@ -228,7 +234,7 @@ function drawReader(keepNav) {
     const on = nav.querySelector('.kbr-item.on');
     if (on && (on.offsetTop < nav.scrollTop || on.offsetTop > nav.scrollTop + nav.clientHeight - 40)) nav.scrollTop = Math.max(0, on.offsetTop - nav.clientHeight / 3);
   }
-  const card = (c) => h('button', { type: 'button', class: 'kbr-card', onclick: () => openConcept(app, c.id) },
+  const card = (c) => h('button', { type: 'button', class: 'kbr-card', onclick: () => openConcept(app, c.id, artHint(c)) },
     h('span', { class: 'kbr-card-h' }, h('b', null, c.t, c.deep && c.deep.length ? h('em', { class: 'kbr-deep-tag', title: `有「深入了解」：${c.deep.length} 個主題`, text: '深入' }) : null), c.en && h('small', { text: c.en })), h('span', { class: 'kbr-card-s', text: c.sum }));
   let kids;
   if (k.q.trim()) {

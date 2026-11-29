@@ -53,7 +53,7 @@ export const BASICS = [
     see: ['arp', 'routing-table', 'fhrp'],
   },
   {
-    id: 'private-ip', t: '私有位址', en: 'Private address (RFC 1918)', cat: 'basics', keys: ['私有位址', '私有 IP', '公用位址', '公用 IP', 'RFC 1918'], tags: ['公用 IP', '公用 IP 區段'],
+    id: 'private-ip', t: '私有位址與公用位址', en: 'Private address (RFC 1918)', cat: 'basics', keys: ['私有位址', '私有 IP', '公用位址', '公用 IP', 'RFC 1918'], tags: ['公用 IP', '公用 IP 區段'],
     sum: '10.0.0.0/8、172.16.0.0/12、192.168.0.0/16 只能在內部使用，網際網路上不會轉送，出去之前要 NAT 成公用位址。',
     body: [
       '公用位址全世界唯一，由 ISP 分配；私有位址每間公司、每個家庭都可以重複使用。內部的設備上網時，出口的路由器或防火牆用 NAT 把來源換成公用位址。',
@@ -92,7 +92,7 @@ export const BASICS = [
     see: ['mac', 'gateway', 'dai'],
   },
   {
-    id: 'broadcast-domain', t: '廣播網域', en: 'Broadcast domain', cat: 'basics', keys: ['廣播網域', '碰撞網域'],
+    id: 'broadcast-domain', t: '廣播網域與碰撞網域', en: 'Broadcast domain', cat: 'basics', keys: ['廣播網域', '碰撞網域'],
     sum: '一個廣播封包（ARP、DHCP）會送到的範圍：同一個 VLAN 就是同一個廣播網域，路由器會把廣播擋下來。',
     body: [
       '交換器的每個埠是一個獨立的碰撞網域（全雙工就沒有碰撞），但同一個 VLAN 的所有埠是同一個廣播網域。Hub 則是整台一個碰撞網域。',
@@ -129,7 +129,7 @@ export const BASICS = [
     see: ['tcp-udp', 'nat', 'acl'],
   },
   {
-    id: 'icmp', t: 'ICMP、ping 與 traceroute', en: 'ICMP', cat: 'basics', keys: ['ICMP', 'ping', 'traceroute', 'tracert'], tags: ['ICMP', 'traceroute'],
+    id: 'icmp', t: 'ICMP、ping 與 traceroute', en: 'ICMP', cat: 'basics', keys: ['ICMP', 'ping', 'traceroute', 'tracert'], tags: ['TTL', 'ICMP', 'traceroute'],
     sum: 'ICMP 是網路層的「回報」訊息：ping 用 echo 測試通不通，traceroute 利用 TTL 一站一站找出路徑。',
     body: [
       '每個 IP 封包都有 TTL，每經過一台路由器減 1，減到 0 就丟掉並回報「TTL 逾時」。traceroute 先送 TTL 1、再送 TTL 2…，每一站回報的位址就是路徑。',

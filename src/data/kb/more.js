@@ -68,7 +68,7 @@ export const MORE = [
     see: ['tcp-udp', 'stateful-fw', 'ngfw', 'acl', 'proxy'],
   },
   {
-    id: 'zero-trust', t: '零信任', en: 'Zero Trust / ZTNA / SASE', cat: 'security', keys: ['零信任', 'Zero Trust', 'ZTNA', 'SASE', '微分段'],
+    id: 'zero-trust', t: '零信任', en: 'Zero Trust / ZTNA / SASE', cat: 'security', keys: ['零信任', 'Zero Trust', 'ZTNA', 'SASE', '微分段'], tags: ['最小權限'],
     sum: '不因為「人在公司內部網路」就信任：每一次存取都要驗證身分與設備狀態，只給這一次需要的最小權限。',
     body: [
       '傳統的做法是把防線放在邊界：外面不可信、裡面可信。一旦有一台內部的電腦被入侵（或有人連上 VPN），整個內部網路就攤在它面前。零信任把「信任」從網路位置換成身分。',

@@ -6117,6 +6117,76 @@ console.log('\n知識庫：資料與名詞連結');
   ok(M.searchConcepts(CONCEPTS, '子介面')[0].id === 'subif' && M.searchConcepts(CONCEPTS, 'router-on-a-stick')[0].id === 'subif' && M.searchConcepts(CONCEPTS, 'dora').some((c) => c.id === 'dhcp'), '搜尋：中文名稱、英文說法、關鍵字（DORA）都找得到');
   const l08 = LEVELS.find((x) => x.id === 'l08');
   ok(M.levelConcepts(KB_INDEX, CONCEPTS, l08).slice(0, 3).some((c) => c.id === 'subif') && M.conceptLevels(KB_INDEX, CONCEPT.subif, LEVELS).includes(l08), '跨 VLAN 路由那一關會用到「子介面」，「子介面」的文章也列出這一關');
+  // ── 名詞連結看上下文：同一個詞在別的意思下出現時不連，或改連到對的那一則（規則在 data/kb/context.js） ──
+  {
+    const { KB_CONTEXT } = await import('../src/data/kb/context.js');
+    const ctxBad = [];
+    for (const [k, rules] of Object.entries(KB_CONTEXT)) {
+      if (!KB_INDEX.map.has(k)) ctxBad.push(`「${k}」不是任何一則的關鍵字`);
+      for (const r of rules) {
+        if (r.to != null && !CONCEPT[r.to]) ctxBad.push(`「${k}」改連到不存在的 ${r.to}`);
+        if (!(r.not || r.need || ((r.when || r.tag) && r.to))) ctxBad.push(`「${k}」有一條規則寫得不完整`);
+        for (const re of [r.not, r.when, r.need, r.tag]) if (re && re.global) ctxBad.push(`「${k}」的規則不能用 g 旗標（test 會記住位置）`);
+      }
+    }
+    ok(!ctxBad.length, `上下文規則 ${Object.keys(KB_CONTEXT).length} 個關鍵字：都是現有的關鍵字、改連的目標都存在${ctxBad.length ? '：' + ctxBad.slice(0, 4).join('；') : ''}`);
+    // [文字, 關鍵字, 應該連到哪一則（null = 不連）, 這段文字所在關卡的主題]
+    const cases = [
+      ['新增 VLAN 10 SALES、20 RD、30 GUEST', 'RD', null],
+      ['VLAN 20（名稱 RD）。名稱只是給人看的', 'RD', null],
+      ['SW-RD：ipv6 nd raguard attach-policy', 'RD', null],
+      ['FD、RD 與 feasible successor', 'RD', 'eigrp'],
+      ['RD（route distinguisher）讓重疊的路由在 MP-BGP 裡不一樣', 'RD', 'mpls'],
+      ['weighted：依權重分配。主機的設定完全不用改', '重分配', null],
+      ['把靜態路由重分配進 OSPF', '重分配', 'redistribution'],
+      ['流量熱圖看得到哪幾段被串流佔滿', '熱圖', null],
+      ['收到的光功率，單位 dBm。比收發器的靈敏度低就有 CRC', 'dBm', 'transceiver'],
+      ['視訊會議需要 -67 dBm 以上的訊號', 'dBm', 'rssi'],
+      ['動態 NAT（位址池）', '位址池', 'nat'],
+      ['DHCP 伺服器就會從位址池借一個給它', '位址池', 'dhcp'],
+      ['位址池用完', '位址池', 'nat', 'NAT | NAT pool | PAT | 十點以後進公司的人都上不了網'],
+      ['固定 IP 要避開位址池', '位址池', 'dhcp', 'DHCP | 家用路由器 | 自動發 IP'],
+      ['virtual server 的位址 (VIP)。負載平衡器收下連線', 'VIP', 'lb'],
+      ['MX 指向的公用位址要用 VIP 轉到郵件伺服器', 'VIP', 'port-forward'],
+      ['撥入後會拿到一個公司內部的虛擬 IP，就像人坐在辦公室一樣', '虛擬 IP', 'ssl-vpn'],
+      ['收不到 Master 的訊息就立刻接手虛擬 IP', '虛擬 IP', 'fhrp'],
+      ['ESXi 預設的負載平衡：每個虛擬埠固定走一張上行', '負載平衡', 'nic-teaming'],
+      ['把一台實體交換器切成好幾台「虛擬交換器」', '虛擬交換器', null],
+      ['Docker 在主機裡建一台虛擬交換器 docker0', '虛擬交換器', 'docker'],
+      ['多點傳送又變成泛洪。讓一台交換器擔任 querier', '泛洪', 'igmp-snooping'],
+      ['查不到目的 MAC 就泛洪到同一個 VLAN 的其他埠', '泛洪', 'mac-table'],
+      ['電信業者的技術人員裝好光纖數據機', '光纖', null],
+      ['多模光纖便宜，單模光纖拉得遠；光纖的種類和收發器要一致', '光纖', 'cabling'],
+      ['YANG 的路徑：data/<模組>:<容器>/<清單>=<鍵>', '容器', null],
+      ['適合不能出錯的傳輸：網頁、檔案、SSH、資料庫', 'SSH', null],
+      ['管理設備一律用 SSH (TCP 22)，不用 Telnet', 'SSH', 'hardening'],
+      ['放行需要的服務：DNS 53、TFTP 69、Syslog 514', 'TFTP', null],
+      ['用 TFTP 把 running-config 備份到伺服器', 'TFTP', 'config-mgmt'],
+      ['route-map PBR-BACKUP permit 10', 'PBR', null],
+      ['set group-name "FGT-HA"', 'HA', null],
+      ['兩台 Nexus 各自有自己的設定和控制平面', '控制平面', null],
+      ['沒有這條政策就被隱含拒絕', '隱含拒絕', 'stateful-fw'],
+      ['RDMA 一掉封包就整段重送 (go-back-N)', '重送', 'rdma-roce'],
+      ['大家輪流發射（CSMA/CA）', 'CA', null],
+      ['佇列到門檻就把封包標成 CE，收端回 CNP', 'CE', 'ecn-dcqcn'],
+      ['一律經過總公司（Hub-and-Spoke），不另外拉通道', 'Hub-and-Spoke', null],
+    ];
+    const wrong = cases.filter(([text, k, want, hint]) => {
+      const segs = M.splitTerms(KB_INDEX, text, null, hint || '').filter((x) => x.id), hit = segs.find((x) => x.text === k);
+      // 每一則在一段文字裡只連第一次：前面已經有別的詞連到同一則（「光功率」→ 收發器），這個詞就不會再連，也不算錯
+      return hit ? hit.id !== want : want != null && !segs.some((x) => x.id === want);
+    });
+    ok(!wrong.length, `名詞連結看上下文（${cases.length} 個例子）：部門名稱 RD、依權重分配、光功率的 dBm、NAT 的位址池、負載平衡器的 VIP、設備名稱裡的縮寫…${wrong.length ? '。連錯的：' + wrong.slice(0, 4).map((w) => `「${w[0].slice(0, 18)}」的 ${w[1]}`).join('；') : ''}`);
+    // 關卡：這一關用到的觀念不能混進不相干的
+    const chips = (id) => M.levelConcepts(KB_INDEX, CONCEPTS, LEVELS.find((x) => x.id === id), 10).map((c) => c.id);
+    const not = [['l173', 'dns'], ['l192', 'sdn'], ['l193', 'sdn'], ['l54', 'dmvpn'], ['l10', 'metro-e'], ['l128', 'rack'], ['l69', 'span'], ['l138', 'ecmp'], ['l150', 'cabling'], ['l131', 'dhcp'], ['l06', 'vswitch'], ['l148', 'restconf'], ['l155', 'sdn'], ['l129', 'mpls']];
+    const must = [['l173', 'mac'], ['l192', 'rail-design'], ['l194', 'pfc'], ['l54', 'ipsec'], ['l131', 'nat'], ['l62', 'sdn'], ['l86', 'private-vlan'], ['l181', 'bgp-community'], ['l71', 'dns'], ['l129', 'eigrp'], ['l155', 'vpc']];
+    const off = [...not.filter(([lv, c]) => chips(lv).includes(c)).map(([lv, c]) => `${lv} 不該有 ${c}`), ...must.filter(([lv, c]) => !chips(lv).includes(c)).map(([lv, c]) => `${lv} 少了 ${c}`)];
+    ok(!off.length, `這一關用到的觀念：標籤撞名（AI、TTL、community、MTU）要內文也提到才算，只帶到一次的詞不列${off.length ? '。' + off.join('；') : ''}`);
+    const weak = LEVELS.filter((lv) => { const all = M.levelConceptScores(KB_INDEX, CONCEPTS, lv), shown = M.levelConcepts(KB_INDEX, CONCEPTS, lv, 10); return shown.some((c) => all.find((x) => x.c === c).s < 2) && shown.length > 3; });
+    ok(!weak.length && LEVELS.every((lv) => M.levelConcepts(KB_INDEX, CONCEPTS, lv, 10).length >= 1), '觀念清單只列 2 分以上的（標籤、學習卡標題、或內文好幾段都提到）；不到三個才用只提到一次的補');
+    ok(chips('l86').includes('private-vlan') && !chips('l86').includes('bgp-community') && !chips('l181').includes('private-vlan'), '同一個標籤 community：飯店那一關是 Private VLAN，BGP 那一關是 BGP community');
+  }
 }
 console.log('\nNetFlow 與 QoS 的 police');
 {

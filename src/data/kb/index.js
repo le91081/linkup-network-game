@@ -31,6 +31,7 @@ import { MORE } from './more.js';
 import { ADVANCED } from './advanced.js';
 import { DATACENTER } from './datacenter.js';
 import { buildIndex } from './match.js';
+import { KB_CONTEXT } from './context.js';
 import { DEEP_ROUTING } from './deep-routing.js';
 import { DEEP_SWITCHING } from './deep-switching.js';
 import { DEEP_WAN } from './deep-wan.js';
@@ -57,4 +58,4 @@ export const CONCEPTS = [...BASICS, ...SERVICES, ...SWITCHING, ...ROUTING, ...SE
 export const DEEP = { ...DEEP_ROUTING, ...DEEP_SWITCHING, ...DEEP_WAN, ...DEEP_SECURITY, ...DEEP_SERVICES };
 for (const c of CONCEPTS) if (DEEP[c.id]) c.deep = DEEP[c.id];
 export const CONCEPT = Object.fromEntries(CONCEPTS.map((c) => [c.id, c]));
-export const KB_INDEX = buildIndex(CONCEPTS);
+export const KB_INDEX = buildIndex(CONCEPTS, KB_CONTEXT);

@@ -1,7 +1,7 @@
 // 知識庫：自動化、雲端與虛擬化
 export const CLOUD = [
   {
-    id: 'restconf', t: 'REST API 與 RESTCONF', en: 'REST API / RESTCONF / YANG', cat: 'cloud', keys: ['RESTCONF', 'REST API', 'YANG', 'JSON'], tags: ['RESTCONF', 'YANG', 'REST API', 'JSON', 'curl', 'Token'],
+    id: 'restconf', t: 'REST API 與 RESTCONF', en: 'REST API / RESTCONF / YANG', cat: 'cloud', keys: ['RESTCONF', 'REST API', 'YANG'], tags: ['HTTPS', 'RESTCONF', 'YANG', 'REST API', 'JSON', 'Token'],
     sum: '用 HTTPS 的 GET / PUT / PATCH / DELETE 讀寫設備的設定；資料的結構由 YANG 模型定義，內容用 JSON（或 XML）表示。',
     body: [
       'GET 讀取、POST 新增、PUT 整個取代、PATCH 只改指定的欄位、DELETE 刪除。回應碼：200 / 201 / 204 成功，401 沒有驗證，404 路徑錯了，409 已經存在，400 格式錯了。',

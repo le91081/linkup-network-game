@@ -231,7 +231,7 @@ export const ADVANCED = [
   },
   {
     id: 'data-formats', t: 'JSON、XML、YAML 與 REST', en: 'Data Encoding & REST APIs', cat: 'cloud',
-    keys: ['YAML', 'XML', 'HTTP 狀態碼', '資料格式'], tags: ['JSON', 'YAML', 'XML', 'REST'],
+    keys: ['JSON', 'YAML', 'XML', 'HTTP 狀態碼', '資料格式'], tags: ['JSON', 'YAML', 'XML', 'REST'],
     sum: '機器之間交換設定與狀態用的三種文字格式，以及 REST API 的動詞與狀態碼。看得懂格式、看得懂回應碼，是自動化的第一步。',
     body: [
       'CLI 的輸出是給人看的，程式要靠切字串去猜，版本一換就壞。API 回傳結構化的資料：每個值有名字、有型別、有層次，程式直接拿來用。三種格式表達的是同樣的東西（物件、清單、字串、數字），只是寫法不同。',

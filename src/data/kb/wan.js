@@ -1,7 +1,7 @@
 // 知識庫：VPN 與廣域網路
 export const WAN = [
   {
-    id: 'ipsec', t: 'IPsec', en: 'IPsec site-to-site VPN', cat: 'wan', keys: ['IPsec', 'IKE', 'IKEv2', 'ESP', 'PSK', '預先共用金鑰', '第一階段', '第二階段', 'crypto map', 'transform-set', 'proxy ID', 'crypto ACL', '站對站'], tags: ['IPsec', 'IKE', 'IKEv2', 'Site-to-Site', '站對站 VPN', 'crypto ACL', 'transform-set', 'show crypto', 'NAT 例外', 'rsa-sig'],
+    id: 'ipsec', t: 'IPsec', en: 'IPsec site-to-site VPN', cat: 'wan', keys: ['IPsec', 'IKE', 'IKEv2', 'ESP', 'PSK', '預先共用金鑰', '第一階段', '第二階段', 'crypto map', 'transform-set', 'proxy ID', 'crypto ACL', '站對站'], tags: ['Hub-and-Spoke', 'IPsec', 'IKE', 'IKEv2', 'Site-to-Site', '站對站 VPN', 'crypto ACL', 'transform-set', 'show crypto', 'NAT 例外', 'rsa-sig'],
     sum: '兩個據點的路由器或防火牆在網際網路上建立加密通道：先用 IKE 互相驗證、談好加密方式，之後符合範圍的封包包進 ESP 加密送給對方。',
     body: [
       '第一階段（IKE SA）：雙方驗證身分（預先共用金鑰或憑證）、協商加密 / 雜湊 / DH 群組，兩端的提案要有一組完全一樣。第二階段（IPsec SA）：談好用什麼保護資料，以及哪些流量要加密（本地與遠端網段，兩端要互為鏡像）。',
@@ -65,7 +65,7 @@ export const WAN = [
     see: ['vrf', 'bgp', 'metro-e'],
   },
   {
-    id: 'metro-e', t: 'Metro Ethernet', en: 'Carrier Ethernet (E-Line / E-LAN)', cat: 'wan', keys: ['Metro Ethernet', 'E-Line', 'E-LAN', 'EPL', 'EVPL', 'EVC', 'L2PT', 'CE-VLAN'], tags: ['Metro Ethernet', 'E-Line', 'EVPL', 'E-LAN', 'L2PT', '專線'],
+    id: 'metro-e', t: 'Metro Ethernet', en: 'Carrier Ethernet (E-Line / E-LAN)', cat: 'wan', keys: ['Metro Ethernet', 'E-Line', 'E-LAN', 'EPL', 'EVPL', 'EVC', 'L2PT', 'CE-VLAN'], tags: ['Metro Ethernet', 'E-Line', 'EVPL', 'E-LAN', 'L2PT'],
     sum: '業者提供第二層的專線：E-Line 是點對點、E-LAN 是多點（像一台很大的交換器）。EPL 整個埠透通；EVPL 依 VLAN 標籤（CE-VLAN）區分服務。',
     body: [
       'EVPL 只收指定 CE-VLAN 的訊框：路由器要用 dot1Q 子介面送出帶標籤的訊框，不帶標籤的會被業者丟掉。業者的 MTU 通常有 1522（多了標籤的空間）。',

@@ -1,7 +1,7 @@
 // 知識庫：高可用與維運
 export const OPS = [
   {
-    id: 'troubleshooting', t: '故障排除的方法', en: 'Troubleshooting methodology', cat: 'ops', keys: ['故障排除', '封包追蹤'], tags: ['故障排除', '除錯', 'show 指令'],
+    id: 'troubleshooting', t: '故障排除的方法', en: 'Troubleshooting methodology', cat: 'ops', keys: ['故障排除', '封包追蹤'], tags: ['封包擷取', '故障排除', '除錯', 'show 指令'],
     sum: '先確定症狀與範圍，再一層一層縮小：從實體層往上、或從中間（ping 閘道）切一半，每次只改一個地方並重新測試。',
     body: [
       '問對問題：誰不通（一台、一個網段、全部）？到哪裡不通（同網段、閘道、外面）？什麼時候開始的、最近改了什麼？',

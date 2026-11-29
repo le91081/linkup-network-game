@@ -75,7 +75,7 @@ export const SWITCHING = [
     see: ['portfast', 'stp-guards', 'mst', 'etherchannel'],
   },
   {
-    id: 'mst', t: 'MST', en: 'Multiple Spanning Tree (802.1s)', cat: 'switching', keys: ['MST', 'MSTP', 'spanning-tree mst'], tags: ['MST', 'instance'],
+    id: 'mst', t: 'MST', en: 'Multiple Spanning Tree (802.1s)', cat: 'switching', keys: ['MST', 'MSTP', 'spanning-tree mst'], tags: ['MST', 'instance', '負載分擔'],
     sum: '把很多 VLAN 對應到少數幾個 instance，每個 instance 一棵樹：不用像 PVST+ 每個 VLAN 一棵，也能讓不同 VLAN 走不同的線（負載分擔）。',
     body: ['同一個 MST region 的交換器，region 名稱、revision 與 VLAN 對應表都要一模一樣，不然會被當成不同的 region，彼此之間只用一棵樹（CST）溝通。'],
     cmd: [{ v: 'Cisco IOS', c: ['spanning-tree mode mst', 'spanning-tree mst configuration', ' name CORP', ' revision 1', ' instance 1 vlan 10,20', ' instance 2 vlan 30,40', 'spanning-tree mst 1 priority 4096'] }],

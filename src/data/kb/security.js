@@ -38,7 +38,7 @@ export const SECURITY = [
     see: ['acl', 'stateful-fw'],
   },
   {
-    id: 'port-security', t: 'Port Security', en: 'Port security', cat: 'security', keys: ['Port Security', 'port-security', 'sticky'], tags: ['Port Security'],
+    id: 'port-security', t: 'Port Security', en: 'Port security', cat: 'security', keys: ['Port Security', 'port-security', 'sticky'], tags: ['err-disabled', 'Port Security'],
     sum: '限制一個交換器埠能出現哪些、幾個 MAC 位址：超過或出現陌生的 MAC 就依設定丟掉、記錄，或把埠關掉（err-disabled）。',
     body: ['sticky 讓交換器把學到的 MAC 記進設定（要 write memory 才會保存）。違規動作：protect（默默丟掉）、restrict（丟掉並記錄）、shutdown（關掉埠，預設）。'],
     cmd: [{ v: 'Cisco IOS', c: ['interface Gi0/5', ' switchport mode access', ' switchport port-security', ' switchport port-security maximum 2', ' switchport port-security mac-address sticky', ' switchport port-security violation restrict', 'show port-security interface Gi0/5'] }],
@@ -88,7 +88,7 @@ export const SECURITY = [
     see: ['aaa', 'oob'],
   },
   {
-    id: 'ngfw', t: 'NGFW', en: 'Next-generation firewall', cat: 'security', keys: ['NGFW', '網頁過濾', 'SSL 檢查', 'IPS', '應用程式控管', 'DNS 過濾', '防毒', 'UTM'], tags: ['NGFW', '網頁過濾', 'SSL 檢查', 'IPS', '應用程式控管', 'DNS 過濾', '防毒', 'FortiGuard'],
+    id: 'ngfw', t: 'NGFW', en: 'Next-generation firewall', cat: 'security', keys: ['NGFW', '網頁過濾', 'SSL 檢查', 'IPS', '應用程式控管', 'DNS 過濾', '防毒', 'UTM'], tags: ['FortiGate', 'NGFW', '網頁過濾', 'SSL 檢查', 'IPS', '應用程式控管', 'DNS 過濾', '防毒', 'FortiGuard'],
     sum: '除了位址與連接埠，還看得懂內容：依網址分類過濾、辨識應用程式、比對攻擊特徵（IPS）、掃毒；HTTPS 的內容要先做 SSL 檢查才看得到。',
     body: [
       'SSL 檢查分兩種：certificate inspection 只看憑證與 SNI（知道是哪個網站，看不到內容）；deep inspection 在中間解密再加密，要讓用戶端信任防火牆的 CA，不然瀏覽器會警告。',
