@@ -859,7 +859,7 @@ export function forward(state, ctx, startId, pkt) {
         + (path.some((h) => h.vx) ? `　[VXLAN VNI ${[...new Set(path.filter((h) => h.vx).map((h) => h.vx.vni))].join(',')}：${[...new Set(path.filter((h) => h.vx).map((h) => `${fmtIp(h.vx.a.ip)} → ${fmtIp(h.vx.b.ip)}`))].join('、')}]` : '')
         + (tgt.path.some((h) => h.wifi) ? '　[Wi-Fi]' : ''),
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
-      frame: { smac: outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}) },
+      frame: { smac: outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}) },
     });
     // 沿路的交換器從進來的埠學到來源 MAC。目的 MAC 不在表裡（太久沒看到而過期）的話，只能往整個 VLAN 泛洪
     const keys = learnPath(state, path, outIf.rt.mac);

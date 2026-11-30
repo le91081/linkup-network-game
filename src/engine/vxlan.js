@@ -17,7 +17,7 @@
 import { fmtIp, parseIp } from './ip.js';
 import { isNexus } from './mtu.js';
 import { setQuiet } from './sim/core.js';
-import { forward } from './sim/forward.js';
+import { findOwner, forward } from './sim/forward.js';
 
 export const VXLAN_PORT = 4789;
 /** 外層多出來的標頭：乙太網路 14 + IP 20 + UDP 8 + VXLAN 8 */
@@ -74,6 +74,9 @@ export function prepNve(state) {
         const ip = parseIp(text), p = { ip, up: false, why: '', dev: null, rvlan: null, hops: [] };
         e.peers.push(p);
         if (ip === d.rt.nve.ip) { p.why = '這是自己的位址：peer-ip 要寫對面那一台 VTEP 的位址'; continue; }
+        // 這個位址是一台沒有 NVE 的設備的（例如 Spine 的介面位址）：外層封包送到了也沒有人拆
+        const owner = findOwner(state, ip);
+        if (owner && !owner.nve) { p.why = `${owner.name} 不是 VTEP（上面沒有 interface nve1）：peer-ip 要寫對面那台 Leaf 的 VTEP 位址，也就是它 nve1 的 source-interface 的位址`; continue; }
         const u = underlay(state, d, d.rt.nve.ip, ip);
         if (!u.ok) { p.why = `underlay 到不了 ${fmtIp(ip)}：${u.why}`; continue; }
         const R = state.devices[u.dev], rn = R && R.rt.nve;

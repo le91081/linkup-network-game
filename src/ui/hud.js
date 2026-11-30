@@ -336,6 +336,8 @@ function openFrame(l, state, x, y) {
         f.proto === 'tcp' ? (f.ack ? '旗標 ACK：三向交握的第三步，連線建立完成' : f.reply ? '旗標 SYN + ACK：三向交握的第二步' : '旗標 SYN：三向交握的第一步，請求建立連線') : 'UDP 不建立連線，直接送出');
   popover = h('div', { class: 'popover frame', style: { left: Math.max(12, Math.min(x - 60, innerWidth - 404)) + 'px' } },
     h('div', { class: 'fr-head' }, h('b', { text: '封包檢視' }), h('span', { text: `${state.devices[l.dev]?.name || ''} 送出的這一段` })),
+    // VXLAN：兩台 VTEP 之間多了一層外層標頭，中間的設備只看得到這一層
+    f.vx && layer(3, 'VXLAN 的外層（兩台 VTEP 之間才有）', `${fmtIp(f.vx.src)}  →  ${fmtIp(f.vx.dst)} · UDP 4789 · VNI ${f.vx.vni}`, '進來的 Leaf 把下面這整個訊框包進 UDP，中間的 Spine 只看得到這一層，照一般的路由轉送；對面的 Leaf 拆開之後才是原本的訊框。外層一共多 50 位元組'),
     layer(2, f.wifi ? '乙太網路 / 802.11 無線' : '乙太網路', `${f.smac}  →  ${f.dmac}`,
       f.tags.length ? `經過 Trunk 時帶著 802.1Q 標籤：VLAN ${f.tags.join('、')}` : '來源 MAC → 目的 MAC，只在這一段線路上有效'),
     layer(3, 'IPv4', `${fmtIp(f.src)}  →  ${fmtIp(f.dst)}`, `TTL ${f.ttl} · 協定號 ${f.ssl ? '6（TCP）' : `${PROTO_NO[f.proto]}（${f.proto.toUpperCase()}）`}`),

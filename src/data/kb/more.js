@@ -113,8 +113,12 @@ export const MORE = [
       '封裝多了 50 個位元組（外層的乙太網路、IP、UDP 與 VXLAN 標頭），底層網路的 MTU 要開大（通常 9000 以上），不然主機送 1500 的封包會被丟掉。',
     ],
     fig: { type: 'fields', title: 'VXLAN 封裝（由外到內）', rows: [{ l: '外層乙太網路', n: '14' }, { l: '外層 IP', n: '20', d: '來源、目的是兩端的 VTEP' }, { l: 'UDP', n: '8', d: '目的埠 4789' }, { l: 'VXLAN', n: '8', d: 'VNI（24 位元）' }, { l: '原本的訊框', n: '…', w: 3, d: '主機的 MAC、VLAN、IP 都在裡面' }] },
-    pit: ['底層的 MTU 沒有加大：小封包都通，大的傳輸失敗。', '兩端的 VNI 對不起來：同一個 VLAN 編號在兩邊對應到不同的 VNI，主機互相看不到。', '把 VXLAN 當成加密：它只是封裝，內容沒有加密。'],
-    cmd: [{ v: 'Cisco NX-OS', c: ['feature nv overlay', 'feature vn-segment-vlan-based', 'vlan 10', ' vn-segment 10010', 'interface nve1', ' source-interface loopback0', ' host-reachability protocol bgp', ' member vni 10010'] }],
+    pit: ['底層的 MTU 沒有加大：小封包都通，大的傳輸失敗。', '兩端的 VNI 對不起來：同一個 VLAN 編號在兩邊對應到不同的 VNI，主機互相看不到。', '把 VXLAN 當成加密：它只是封裝，內容沒有加密。', 'VTEP 的 loopback 沒有發布進 underlay 的路由：對面的外層封包不知道往哪裡送，對端一直起不來（show nve peers 是空的）。', '手動列對端（ingress replication）時漏了一台：那一台後面的主機收不到 ARP，只有它不通。'],
+    cmd: [
+      { v: 'Cisco NX-OS（對端自己列：flood-and-learn）', c: ['feature nv overlay', 'feature vn-segment-vlan-based', 'vlan 50', ' vn-segment 10050', 'interface nve1', ' no shutdown', ' source-interface loopback0', ' member vni 10050', '  ingress-replication protocol static', '   peer-ip 10.255.1.2'] },
+      { v: 'Cisco NX-OS（查看）', c: ['show nve peers', 'show nve vni', 'show nve interface nve1 detail', 'show vxlan', 'show mac address-table'] },
+      { v: 'Cisco NX-OS（對端由 BGP EVPN 告知）', c: ['interface nve1', ' host-reachability protocol bgp', ' member vni 10050', '  ingress-replication protocol bgp'] },
+    ],
     see: ['encapsulation', 'vlan', 'mtu', 'bgp', 'vswitch', 'net-design'],
   },
   {

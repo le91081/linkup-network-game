@@ -7668,6 +7668,145 @@ console.log('\n自動化：Jinja2 範本、階層式設定的比對、NX-OS 的 
   }
 }
 
+console.log('\n大型資料中心：VXLAN（VTEP、VNI、ingress replication、underlay 的 MTU）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { makeDevice: D, makeState: MS } = await import('../src/engine/model.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const tools = (s) => {
+    const sessions = new Map();
+    const sess = (dv) => { if (!sessions.has(dv)) { sessions.set(dv, iosSession(() => s.devices[dv], () => s)); sessions.get(dv).exec('enable'); } return sessions.get(dv); };
+    const cli = (dv, lines) => lines.flatMap((l) => { const out = []; const r = iosRun({ state: s }, dv, sess(dv), l, (x) => out.push(x)); if (r && r.changed) settle(s); return out; }).join('\n');
+    const rc = (dv) => [].concat(runningConfig(s, s.devices[dv])).join('\n');
+    const ping = (from, ip, size) => transact(s, from, { proto: 'icmp', dst: parseIp(ip), ...(size ? { size, df: true } : {}) });
+    const via = (r) => [...new Set(r.hops.filter((h) => !h.reply && h.proto === 'icmp').map((h) => h.from))].join('>');
+    const peer = (dv, vni, ip) => ((s.devices[dv].rt.nve || { vnis: [] }).vnis.find((x) => x.vni === vni) || { peers: [] }).peers.find((p) => p.ip === parseIp(ip)) || { up: false, why: '(no peer)' };
+    const macs = (dv) => Object.entries(s.dyn.mac[dv] || {}).map(([k, e]) => k.split('|')[0] + ':' + e.port).sort().join(' ');
+    return { cli, rc, ping, via, peer, macs, prompt: (dv) => sess(dv).prompt() };
+  };
+  const VX = (peer) => ['configure terminal', 'feature nv overlay', 'feature vn-segment-vlan-based', 'vlan 50', 'vn-segment 10050', 'exit', 'interface nve1', 'no shutdown', 'source-interface loopback0', 'member vni 10050', 'ingress-replication protocol static', `peer-ip ${peer}`, 'end'];
+  const LO = ['configure terminal', 'router bgp 65102', 'address-family ipv4 unicast', 'network 10.255.1.2/32', 'end'];
+  const fresh = () => { const lv = LEVELS.find((x) => x.id === 'l202'), s = lv.setup(); const ev = () => sim.evaluate(s, lv.objectives); return { lv, s, ...tools(s), passes: () => ev().map((r) => (r.pass ? 1 : 0)).join(''), why: (n) => ev()[n].reason || '' }; };
+  {
+    // 指令
+    const { s, cli, rc, prompt } = fresh();
+    ok(/先啟用 feature vn-segment-vlan-based/.test(cli('l2', ['configure terminal', 'vlan 50', 'vn-segment 10050'])) && /先啟用 feature nv overlay/.test(cli('l2', ['interface nve1'])) && !s.devices.l2.nve && /還沒有啟用 feature nv overlay/.test(cli('l2', ['end', 'show nve peers'])),
+      '沒有啟用 feature 之前：vn-segment、interface nve1、show nve 都不認得');
+    cli('l2', ['configure terminal', 'feature nv overlay', 'feature vn-segment-vlan-based', 'vlan 50']);
+    ok(/Invalid VN-Segment/.test(cli('l2', ['vn-segment 100'])) && cli('l2', ['vn-segment 10050']) === '' && /VN-Segment 10050 is already mapped to VLAN 50/.test(cli('l2', ['vlan 60', 'vn-segment 10050'])) && s.devices.l2.sw.vlans.find((v) => v.id === 50).vni === 10050,
+      'vn-segment：範圍 4096 以上；一個 VNI 在一台上只能對應一個 VLAN');
+    cli('l2', ['interface nve1']);
+    ok(prompt('l2') === 'Leaf-2(config-if-nve)#' && s.devices.l2.nve.shut === true && /source-interface 要是 Loopback/.test(cli('l2', ['source-interface ethernet 1/49'])) && /loopback9 還不存在/.test(cli('l2', ['source-interface loopback 9']))
+      && cli('l2', ['no shutdown', 'source-interface loopback0']) === '' && s.devices.l2.nve.lo === 0,
+      'interface nve1：預設是 shutdown；source-interface 只收 Loopback');
+    cli('l2', ['member vni 10050']);
+    ok(prompt('l2') === 'Leaf-2(config-if-nve-vni)#' && /要搭配 BGP EVPN/.test(cli('l2', ['ingress-replication protocol bgp'])) && /要搭配 BGP EVPN/.test(cli('l2', ['suppress-arp'])) && /還沒有 BGP EVPN/.test(cli('l2', ['host-reachability protocol bgp']))
+      && /還沒有 L3VNI/.test(cli('l2', ['member vni 50001 associate-vrf'])),
+      'EVPN 才有的指令（ingress-replication protocol bgp、suppress-arp、host-reachability、associate-vrf）會說明還沒有');
+    cli('l2', ['member vni 10050', 'ingress-replication protocol static']);
+    ok(prompt('l2') === 'Leaf-2(config-if-nve-vni-ingr-rep)#' && /用法：peer-ip/.test(cli('l2', ['peer-ip abc'])) && cli('l2', ['peer-ip 10.255.1.1', 'peer-ip 10.255.1.1', 'peer-ip 10.255.1.9', 'no peer-ip 10.255.1.9']) === '' && s.devices.l2.nve.members[0].peers.join() === '10.255.1.1',
+      'ingress-replication protocol static 底下用 peer-ip 列對端（重複的不會多一筆，no peer-ip 拿掉）');
+    cli('l2', ['exit']); const p1 = prompt('l2'); cli('l2', ['exit']); const p2 = prompt('l2'); cli('l2', ['exit']);
+    ok(p1 === 'Leaf-2(config-if-nve-vni)#' && p2 === 'Leaf-2(config-if-nve)#' && prompt('l2') === 'Leaf-2(config)#', 'exit 一層一層往上');
+    cli('l2', ['end']);
+    ok(/^feature nv overlay\nfeature vn-segment-vlan-based$/m.test(rc('l2')) && /^vlan 50\n name DB-CLUSTER\n vn-segment 10050$/m.test(rc('l2'))
+      && /^interface nve1\n no shutdown\n source-interface loopback0\n member vni 10050\n {2}ingress-replication protocol static\n {3}peer-ip 10\.255\.1\.1$/m.test(rc('l2')), 'running-config：feature、vlan 底下的 vn-segment、interface nve1 的階層');
+    ok(/mcast-group：廣播用多點傳送/.test(cli('l2', ['configure terminal', 'interface nve1', 'member vni 10050 mcast-group 239.1.1.1', 'end'])) && /^nve1 +10050 +239\.1\.1\.1 +Down/m.test(cli('l2', ['show nve vni'])) && /要 underlay 跑 PIM/.test(cli('l2', ['show nve vni'])),
+      'member vni … mcast-group：記得住，但 underlay 沒有 PIM，VNI 是 Down');
+    cli('l2', ['configure terminal', 'no feature vn-segment-vlan-based', 'no feature nv overlay', 'end']);
+    ok(!s.devices.l2.nve && !s.devices.l2.sw.vlans.some((v) => v.vni) && !/nve1|vn-segment/.test(rc('l2')), 'no feature：連同它的設定一起拿掉');
+    const s2 = MS([D('c9300', 'c', { name: 'C' })], []); settle(s2);
+    const T = tools(s2);
+    ok(/NX-OS 的指令/.test(T.cli('c', ['configure terminal', 'vlan 50', 'vn-segment 10050'])) && /Nexus 才有/.test(T.cli('c', ['end', 'show nve peers'])), 'Catalyst 沒有這些指令');
+  }
+  {
+    // 關卡的流程
+    const { s, cli, ping, via, peer, macs, passes, why } = fresh();
+    ok(passes() === '00000000' && !ping('db1', '10.50.0.12').ok && /Leaf-2 不是 VTEP（上面沒有 interface nve1）/.test(peer('l1', 10050, '10.255.1.2').why) && /Leaf-2 還沒有啟用 VXLAN 的功能/.test(why(0)),
+      '開場：Leaf-1 設好了，但對面的 Leaf-2 還不是 VTEP；DB-1 連不到 DB-2');
+    cli('l2', VX('10.255.1.1'));
+    ok(peer('l2', 10050, '10.255.1.1').up && !peer('l1', 10050, '10.255.1.2').up && !ping('db1', '10.50.0.12').ok && !ping('db2', '10.50.0.11').ok && /Leaf-1 看不到 Leaf-2 這個對端：underlay 到不了 10\.255\.1\.2/.test(why(0))
+      && /10\.255\.1\.2 沒有列出來：underlay 到不了/.test(cli('l1', ['show nve peers'])),
+      'Leaf-2 設好 VXLAN，但 loopback 沒有發布：Leaf-2 看得到 Leaf-1，Leaf-1 的外層封包卻送不到 10.255.1.2，兩邊都不通');
+    cli('l2', LO);
+    const a = ping('db1', '10.50.0.12'), b = ping('db2', '10.50.0.11');
+    ok(a.ok && b.ok && /^db1>l1>s[12]>l2$/.test(via(a)) && a.hops.some((h) => h.vx && h.vx.vni === 10050 && h.over === 50 && h.from === 'l1') && a.log.some((l) => /\[VXLAN VNI 10050：10\.255\.1\.1 → 10\.255\.1\.2\]/.test(l.text || ''))
+      && peer('l1', 10050, '10.255.1.2').up && passes() === '11100000',
+      'loopback 發布之後：兩邊互相 ping 得到；路徑經過一台 Spine，封包追蹤標出 VXLAN 的外層位址');
+    ok(/50:Eth1\/1/.test(macs('l1')) && /50:nve1\(10\.255\.1\.2\)/.test(macs('l1')) && /50:nve1\(10\.255\.1\.1\)/.test(macs('l2')) && !macs('s1') && !macs('s2')
+      && /^ +50 +[0-9a-f.]+ +DYNAMIC +nve1\(10\.255\.1\.2\)$/m.test(cli('l1', ['show mac address-table'])),
+      'MAC 位址表：對面的主機學在 nve1(對端位址)；Spine 什麼都沒學到（它只看外層）');
+    const pe = cli('l1', ['show nve peers']), vn = cli('l1', ['show nve vni']);
+    ok(/^Interface Peer-IP +State LearnType Uptime +Router-Mac$/m.test(pe) && /^nve1 +10\.255\.1\.2 +Up +DP +\d\d:\d\d:\d\d n\/a$/m.test(pe) && /^Codes: CP - Control Plane {8}DP - Data Plane$/m.test(vn) && /^nve1 +10050 +UnicastStatic +Up +DP +L2 \[50\]$/m.test(vn)
+      && /^nve1 +10050 +10\.255\.1\.2 +\d\d:\d\d:\d\d$/m.test(cli('l1', ['show nve vni ingress-replication'])) && /^Interface: nve1, State: Up, encapsulation: VXLAN$/m.test(cli('l1', ['show nve interface nve1 detail']))
+      && /Source-Interface: loopback0 \(primary: 10\.255\.1\.1/.test(cli('l1', ['show nve interface'])) && /^50 +10050$/m.test(cli('l1', ['show vxlan'])) && /^nve1 is up$/m.test(cli('l1', ['show interface nve1'])),
+      'show nve peers、show nve vni（含 Codes）、show nve vni ingress-replication、show nve interface、show vxlan、show interface nve1');
+    // MTU：封裝之後多 50
+    const big = ping('db1', '10.50.0.12', 1500), fit = ping('db1', '10.50.0.12', 1450);
+    ok(!big.ok && /Leaf-1 要把 1564 位元組的訊框從 Eth1\/(49|50) 送出去，但那個埠的 MTU 只有 1500：直接丟掉（裡面的封包是 1500 位元組，VXLAN 封裝之後多了 50/.test(big.reason) && fit.ok
+      && !transact(s, 'db1', { proto: 'tcp', dst: parseIp('10.50.0.12'), dport: 5432, bulk: 'up' }).ok && passes() === '11100000',
+      'underlay 還是 1500：1450 以內的封包會過，裝滿的 1500 在 Leaf-1 的上行被丟掉（訊息說明多了 50）；TCP 傳資料也卡住');
+    cli('l1', ['configure terminal', 'interface ethernet 1/49-50', 'mtu 9216', 'end']); cli('l2', ['configure terminal', 'interface ethernet 1/49-50', 'mtu 9216', 'end']); cli('s1', ['configure terminal', 'interface ethernet 1/1-2', 'mtu 9216', 'end']);
+    ok(/Spine-2 的 Eth1\/1 還是 MTU 1500/.test(why(6)) && passes()[6] === '0', '只開了兩台 Leaf 與 Spine-1：那一項會指出 Spine-2 的埠還沒開');
+    s.down = { s2: true }; settle(s);
+    const v1 = ping('db1', '10.50.0.12', 1500);
+    ok(v1.ok && via(v1) === 'db1>l1>s1>l2', 'Spine-2 壞了：VXLAN 的外層照 underlay 的路由全部改走 Spine-1（那一台開了大 MTU，裝滿的封包也過）');
+    s.down = { s1: true }; settle(s);
+    ok(via(ping('db1', '10.50.0.12')) === 'db1>l1>s2>l2' && !ping('db1', '10.50.0.12', 1500).ok, 'Spine-1 壞了：改走 Spine-2，一般的 ping 會通，但那一台沒開大 MTU，裝滿的封包不通');
+    s.down = {}; settle(s);
+    cli('s2', ['configure terminal', 'interface ethernet 1/1-2', 'mtu 9216', 'end']);
+    ok(passes() === '11101110', '四台都開了 mtu 9216：六個檢查都通過');
+    s.answers = { outer: 'vtep', mtu: '1550' };
+    ok(passes() === '11111111', '21-4：八個目標都通過');
+    s.answers = { outer: 'db2', mtu: '1500' };
+    ok(passes() === '11101110', '兩題觀察題答錯');
+    // 兩台 Spine 都壞了：對端不見，學在 nve1 的 MAC 也清掉
+    s.down = { s1: true, s2: true }; settle(s);
+    ok(!peer('l1', 10050, '10.255.1.2').up && !/nve1/.test(macs('l1')) && /50:Eth1\/1/.test(macs('l1')) && !ping('db1', '10.50.0.12').ok, 'underlay 全斷：對端 Down，學在 nve1 的 MAC 清掉，本機埠的還在');
+  }
+  {
+    // 各種設錯的情形
+    const { s, cli, ping, peer } = fresh();
+    cli('l2', VX('10.255.1.1')); cli('l2', LO);
+    ok(ping('db1', '10.50.0.12').ok, '（基準：設好之後會通）');
+    cli('l2', ['configure terminal', 'vlan 50', 'no vn-segment', 'vn-segment 10051', 'interface nve1', 'no member vni 10050', 'member vni 10051', 'ingress-replication protocol static', 'peer-ip 10.255.1.1', 'end']);
+    ok(/Leaf-2 的 nve1 沒有 member vni 10050：兩台的 VNI 要一樣/.test(peer('l1', 10050, '10.255.1.2').why) && /Leaf-1 的 nve1 沒有 member vni 10051/.test(peer('l2', 10051, '10.255.1.1').why) && !ping('db1', '10.50.0.12').ok, '兩邊的 VNI 不一樣：對端起不來，不通');
+    // VLAN 編號不同、VNI 相同：可以
+    cli('l2', ['configure terminal', 'interface nve1', 'no member vni 10051', 'exit', 'vlan 50', 'no vn-segment', 'vlan 60', 'vn-segment 10050', 'exit', 'interface ethernet 1/1', 'switchport access vlan 60', 'exit',
+      'interface nve1', 'member vni 10050', 'ingress-replication protocol static', 'peer-ip 10.255.1.1', 'end']);
+    ok(ping('db1', '10.50.0.12').ok && peer('l1', 10050, '10.255.1.2').up && /^nve1 +10050 +UnicastStatic +Up +DP +L2 \[60\]$/m.test(cli('l2', ['show nve vni'])), '兩邊的 VLAN 編號不同（50 與 60）、VNI 一樣：通');
+    cli('l2', ['configure terminal', 'interface nve1', 'shutdown', 'end']);
+    ok(/Leaf-2 的 nve1 沒有起來：nve1 還是 shutdown/.test(peer('l1', 10050, '10.255.1.2').why) && /^Interface: nve1, State: Down/m.test(cli('l2', ['show nve interface'])) && /nve1 是 Down：nve1 還是 shutdown/.test(cli('l2', ['show nve interface'])) && !ping('db1', '10.50.0.12').ok,
+      '對面的 nve1 是 shutdown');
+    cli('l2', ['configure terminal', 'interface nve1', 'no shutdown', 'end']);
+    cli('l1', ['configure terminal', 'interface nve1', 'member vni 10050', 'ingress-replication protocol static', 'no peer-ip 10.255.1.2', 'peer-ip 10.255.1.1', 'peer-ip 10.0.1.0', 'end']);
+    ok(/這是自己的位址/.test(peer('l1', 10050, '10.255.1.1').why) && /Spine-1 不是 VTEP/.test(peer('l1', 10050, '10.0.1.0').why) && ping('db2', '10.50.0.11').ok === false, 'peer-ip 寫成自己的位址、寫成一台不是 VTEP 的設備：都會說明');
+    cli('l1', ['configure terminal', 'interface nve1', 'member vni 10050', 'ingress-replication protocol static', 'no peer-ip 10.255.1.1', 'no peer-ip 10.0.1.0', 'peer-ip 10.255.1.2', 'end']);
+    cli('l1', ['configure terminal', 'interface loopback0', 'shutdown', 'end']);
+    ok(/loopback0 是 shutdown/.test(s.devices.l1.rt.nve.why) && !ping('db1', '10.50.0.12').ok, 'VTEP 的 loopback 被關掉：nve1 跟著 Down');
+  }
+  {
+    // 三台 VTEP 互相列對端：廣播各收到一份，不會繞圈
+    const s = MS([D('n9332', 'sp', { name: 'Spine' }), ...[1, 2, 3].map((n) => D('n93180', 'v' + n, { name: 'VTEP-' + n })), ...[1, 2, 3].map((n) => D('rack1u', 'h' + n, { name: 'H' + n, ip: `10.50.0.${n}` }))],
+      [...[1, 2, 3].flatMap((n) => [[`sp:Eth1/${n}`, `v${n}:Eth1/49`], [`v${n}:Eth1/1`, `h${n}:eth0`]])]);
+    settle(s);
+    const T = tools(s);
+    T.cli('sp', ['configure terminal', ...[1, 2, 3].flatMap((n) => [`interface ethernet 1/${n}`, 'no switchport', `ip address 10.0.0.${n * 2 - 2}/31`, 'no shutdown', 'exit']), 'end']);
+    for (const n of [1, 2, 3]) {
+      T.cli('v' + n, ['configure terminal', 'feature nv overlay', 'feature vn-segment-vlan-based', 'vlan 50', 'vn-segment 10050', 'exit', 'interface ethernet 1/1', 'switchport access vlan 50', 'exit',
+        'interface loopback0', `ip address 10.255.1.${n}/32`, 'exit', 'interface ethernet 1/49', 'no switchport', `ip address 10.0.0.${n * 2 - 1}/31`, 'no shutdown', 'exit', `ip route 0.0.0.0 0.0.0.0 10.0.0.${n * 2 - 2}`,
+        'interface nve1', 'no shutdown', 'source-interface loopback0', 'member vni 10050', 'ingress-replication protocol static', ...[1, 2, 3].filter((k) => k !== n).map((k) => `peer-ip 10.255.1.${k}`), 'end']);
+      T.cli('sp', ['configure terminal', `ip route 10.255.1.${n} 255.255.255.255 10.0.0.${n * 2 - 1}`, 'end']);
+    }
+    const dom = sim.l2Explore(s, 'h1', s.devices.h1.ifaces[0]);
+    ok(T.ping('h1', '10.50.0.2').ok && T.ping('h2', '10.50.0.3').ok && T.ping('h3', '10.50.0.1').ok && !dom.storm && dom.filter((e) => e.dev === 'h2' || e.dev === 'h3').length === 2
+      && /^nve1 +10\.255\.1\.2 +Up/m.test(T.cli('v1', ['show nve peers'])) && /^nve1 +10\.255\.1\.3 +Up/m.test(T.cli('v1', ['show nve peers'])),
+      '三台 VTEP 互相列對端：每台主機都互通，廣播到每一台各一份，不會被當成迴圈（從 NVE 收到的不再送回 NVE）');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');
