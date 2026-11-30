@@ -110,7 +110,7 @@ export const CATALOG = {
   // 舊型的無線攝影機：Wi-Fi 只有 2.4 GHz，訊號弱的時候退到很低的速率（802.11b 的 1 / 2 / 5.5 / 11 Mbps）。用變壓器供電，也有網路孔
   wificam: {
     kind: 'host', shape: 'camera', vendor: 'Hikvision', title: 'Hikvision DS-2CD2412F-IW',
-    tagline: '舊型的無線攝影機 · Wi-Fi 只有 2.4 GHz（802.11b/g/n）· 也有網路孔', ports: [rj('eth0', 'LAN')], wlan: true, wifiOld: true, cam: true, wifiCaps: ['open', 'wep', 'wpa2'],
+    tagline: '舊型的無線攝影機 · Wi-Fi 只有 2.4 GHz（802.11b/g/n）· 也有網路孔', ports: [rj('eth0', 'LAN')], wlan: true, wifiOld: true, wiredFirst: true, cam: true, wifiCaps: ['open', 'wep', 'wpa2'],
     services: [{ proto: 'tcp', port: 554, name: 'RTSP 影像串流' }, { proto: 'tcp', port: 443, name: '網頁管理 (HTTPS)' }],
   },
   nvr: {

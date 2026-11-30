@@ -8281,6 +8281,78 @@ console.log('\n流量型的 DoS：線路被灌滿、業者的黑洞（RTBH）、
   }
 }
 
+console.log('\nWi-Fi 的空中時間：最低資料速率、信標、低速的用戶端');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { addCable, CATALOG } = await import('../src/engine/model.js');
+  const { beaconAir } = await import('../src/engine/sim/wifi.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const fresh = () => {
+    const lv = LEVELS.find((x) => x.id === 'l206'), s = lv.setup();
+    settle(s);
+    const ev = () => { settle(s); return sim.evaluate(s, lv.objectives); };
+    const wl = (id) => s.devices[id].ifaces.find((x) => x.bind.t === 'wlan').rt;
+    const air = (band = '2.4GHz') => sim.airOf(s, s.devices.ap, band);
+    const speed = () => { settle(s); return sim.runObjective(s, lv.objectives[1]); };
+    const cam = () => ((s.rt.cams || {}).cam || {}).rt || { mbps: 0, why: '' };
+    return { lv, s, wl, air, speed, cam, passes: () => ev().map((r) => (r.pass ? 1 : 0)).join(''), why: (n) => ev()[n].reason || '' };
+  };
+  {
+    const { s, wl, air, speed, cam, passes, why } = fresh();
+    const A = air();
+    ok(passes() === '000000' && wl('nb').assoc.band === '2.4GHz' && wl('nb').assoc.rate === 144 && wl('cam').assoc.rate === 2 && wl('cam').assoc.old === true && wl('cam').assoc.band === '2.4GHz'
+      && Math.abs(A.beacon - 0.208) < 0.002 && A.ssids === 8 && A.low === 1 && A.users.length === 1 && A.users[0].dev === 'cam' && Math.abs(A.users[0].air - 0.79) < 0.01 && A.used === 0.98,
+      '開場：六個目標都還沒過；筆電的連線速率 144 Mbps、舊攝影機只有 2 Mbps；8 個 SSID 的信標佔兩成、攝影機佔將近八成');
+    const r = speed();
+    ok(!r.pass && r.speed.mbps < 2 && /AP 有 98% 的空中時間被佔掉了：停車場的攝影機 用 2 Mbps 的連線速率在送 0\.8 Mbps 的資料（佔 79%）、8 個 SSID 的信標用 1 Mbps 送（佔 21%）/.test(r.reason)
+      && cam().mbps === 0.8 && /連線速率只有 2 Mbps/.test(cam().where) && /NVR 只收到 0\.8 Mbps（要 2 Mbps）/.test(why(2)),
+      '筆電只剩 1 Mbps 左右，原因說得出是誰佔了多少；攝影機自己也送不完（要 2 Mbps，只送得出 0.8）');
+    ok(Math.abs(beaconAir(1) - 0.026) < 0.0005 && Math.abs(beaconAir(12) - 0.004) < 0.0005 && sim.lowRate(s.devices.ap, '5GHz') === 6 && sim.lowRate(s.devices.ap, '2.4GHz') === 1 && sim.MIN_RATES.join() === '1,6,12,24'
+      && CATALOG.wificam.wifiOld && CATALOG.wificam.wlan && s.devices.cam.cam.mbps === 2,
+      '一個 SSID 的信標：1 Mbps 時佔 2.6%、12 Mbps 時 0.4%；5 GHz 最低是 6 Mbps；舊型的無線攝影機有 Wi-Fi 也有網路孔');
+    // 靠近基地台、用 5 GHz 的設備不受影響
+    s.devices.nb.pos = [1.5, 1.5]; settle(s);
+    const near = speed();
+    ok(wl('nb').assoc.band === '5GHz' && near.pass && near.speed.mbps > 300 && air('5GHz').users.length === 0 && air('5GHz').beacon < 0.06, '筆電拿到基地台旁邊（改用 5 GHz）：攝影機只有 2.4 GHz、5 GHz 的信標最低用 6 Mbps，不受影響');
+  }
+  {
+    // 最低資料速率
+    const { s, wl, air, speed, cam, passes, why } = fresh();
+    s.devices.ap.wifi.minRate = 12;
+    const p = passes(), sp = speed();
+    ok(p === '010100' && !wl('cam').assoc && /AP 的最低資料速率是 12 Mbps，停車場的攝影機 在這個位置（-74 dBm）只撐得起 2 Mbps/.test(wl('cam').note) && sp.speed.mbps === 72 && Math.abs(air().beacon - 0.032) < 0.002 && air().low === 12 && wl('nb').assoc.rate === 144
+      && cam().mbps === 0 && /NVR 收不到攝影機的影像/.test(why(2)) && /基地台不讓這麼慢的設備連上來/.test(why(2)) && sim.lowRate(s.devices.ap, '5GHz') === 12,
+      '最低資料速率調到 12 Mbps：信標從兩成降到 3%，撐不到 12 Mbps 的攝影機被拒絕（筆電恢復，錄影斷了）');
+    s.devices.cam.pos = [-3, 0]; settle(s);
+    const a2 = wl('cam').assoc;
+    ok(a2 && a2.rate === 54 && cam().mbps === 2 && Math.abs(air().users[0].air - 2 / 27) < 0.005 && speed().speed.mbps >= 60, '攝影機移到訊號好的地方：連線速率 54 Mbps，過得了最低資料速率，同樣 2 Mbps 的影像只佔 7% 的時間（筆電還有六十幾 Mbps）');
+    s.devices.ap.wifi.minRate = 24; settle(s);
+    ok(wl('nb').assoc && wl('nb').assoc.rate === 144 && wl('cam').assoc && wl('cam').assoc.rate === 54, '一般的用戶端在涵蓋範圍內都在 58 Mbps 以上，最低資料速率調到 24 Mbps 也不受影響');
+  }
+  {
+    // 接線、清 SSID
+    const { s, wl, air, speed, cam, passes } = fresh();
+    ok(addCable(s, 'cam', 'eth0', 'sw', 'Gi0/5') == null && passes() === '001000' && !wl('cam').assoc && /有線優先，Wi-Fi 自動關閉/.test(wl('cam').note) && cam().mbps === 2 && air().users.length === 0,
+      '攝影機接上網路線：有線優先，Wi-Fi 自己關掉，NVR 收到完整的 2 Mbps');
+    const r = speed();
+    ok(!r.pass && r.speed.mbps === 57 && /AP 有 21% 的空中時間被佔掉了：8 個 SSID 的信標用 1 Mbps 送（佔 21%）/.test(r.reason), '攝影機不佔了，但 8 個 SSID 的信標還是用掉兩成：筆電只有 57 Mbps');
+    const all = s.devices.ap.wifi.ssids;
+    s.devices.ap.wifi.ssids = all.slice(0, 4);
+    const four = speed();
+    s.devices.ap.wifi.ssids = all.slice(0, 3);
+    const three = speed();
+    s.devices.ap.wifi.ssids = all;
+    s.devices.ap.wifi.minRate = 6;
+    const six = speed();
+    ok(four.speed.mbps === 65 && three.pass && three.speed.mbps === 72 && six.pass && six.speed.mbps === 72 && Math.abs(air().beacon - 0.048) < 0.002, 'SSID 減到 3 個（或最低資料速率調到 6 Mbps）信標就不再拖慢；留 4 個、用 1 Mbps 送還是佔掉一成');
+    const x = fresh();
+    x.lv.solve(x.s);
+    ok(x.passes() === '111111' && x.s.devices.ap.wifi.ssids.map((y) => y.name).join() === 'Corp,Guest' && x.s.devices.ap.wifi.minRate === 12 && x.speed().speed.mbps === 72, '參考解法：最低資料速率 12 Mbps、只留 Corp 與 Guest、攝影機接線，六個目標通過');
+    x.s.devices.ap.wifi.ssids = x.s.devices.ap.wifi.ssids.filter((y) => y.name !== 'Guest');
+    ok(/Guest 不見了/.test(x.why(4)), 'SSID 清過頭（Guest 也刪了）：目標會指出少了哪一個');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

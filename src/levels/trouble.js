@@ -1,5 +1,5 @@
 // 第十章：故障排除。網路都已經「設定好了」，只是有人改壞了 — 找出問題並修正。
-import { makeDevice as D, makeState, setLine, removeCable } from '../engine/model.js';
+import { makeDevice as D, makeState, setLine, removeCable, newSsid } from '../engine/model.js';
 import { parseIp, fmtIp } from '../engine/ip.js';
 import { transact, macOf } from '../engine/sim.js';
 import { dev, ifc, swp, link, WEB } from './util.js';
@@ -9,6 +9,8 @@ export const CHAPTERS4 = [
 ];
 
 const NAS_MAC = macOf('nas', 'eth0', 'nas');
+/** 「Wi-Fi 很慢」那一關的基地台：歷年來加上去的 SSID，真的有人用的只有前兩個 */
+const WIFI_SSIDS = ['Corp', 'Guest', 'IoT', 'Corp-Test', 'Printer-Setup', 'Event-2019', 'Corp-Legacy', 'Demo'];
 /** 印表機送修期間，它的 192.168.1.10 已經被 DHCP 發給了 PC-1（租約還沒到期） */
 function seedLease(s) {
   s.leases['rt/Gi0/0/1'] = { 'pc-1/eth0': parseIp('192.168.1.10') };
@@ -252,5 +254,114 @@ export const LEVELS4 = [
       link(s, 'pc-1:eth0', 'acc:Gi0/1');
     },
     recap: ['效能問題先看實體層：速率、雙工、線材，還有路徑上有沒有舊設備。', 'show interfaces status 裡的 a-full / a-1000 是協商出來的結果；前面沒有 a- 的就是有人寫死的。'],
+  },
+];
+
+// 第 10 章後來補上的關卡：index.js 最後才把它放進清單，排在整章的最後（前面那些關卡的編號才不會跟著變）
+export const LEVELS99 = [
+  {
+    id: 'l206', chapter: 10, title: 'Wi-Fi 很慢', subtitle: '空中時間：無線是大家輪流用的。一台慢的設備、一堆沒在用的 SSID，就能把整台基地台拖垮；最低資料速率',
+    tags: ['Wi-Fi', '空中時間', '最低資料速率', 'SSID', '信標', '故障排除'],
+    brief: '會議室的同事抱怨 Wi-Fi 慢到連簡報都傳不上去。筆電的訊號有三格、連線速率顯示 144 Mbps，量出來卻只有 1 Mbps 左右。基地台沒有壞、交換器的埠也是 1 Gbps。這台基地台歷年來被加了一堆 SSID，還有一支停車場的舊攝影機也連在上面。請找出時間都被誰用掉了，讓會議室恢復正常，而且攝影機的錄影不能斷。',
+    given: [
+      ['有線', '10.0.0.0/24：NAS 10.0.0.20（檔案分享，TCP 445）· NVR 10.0.0.10 · SW 的 Gi0/5 – Gi0/8 是空的'],
+      ['基地台', 'AP 接在 SW 的 Gi0/1，2.4 GHz 頻道 6 · 目前有 8 個 SSID，真的有人在用的只有 Corp（員工）與 Guest（訪客）'],
+      ['會議室的筆電', '連 Corp，離基地台比較遠，用的是 2.4 GHz（連線速率 144 Mbps）'],
+      ['停車場的攝影機', '舊型的無線攝影機，連 IoT 這個 SSID，把 2 Mbps 的影像送到 NVR。它有網路孔，有線的位址 10.0.0.61 已經設好，只是沒有接線'],
+      ['驗收', '筆電到 NAS 量得到 65 Mbps 以上；NVR 收得到攝影機完整的 2 Mbps；基地台的最低資料速率 12 Mbps 以上、SSID 不超過 3 個'],
+    ],
+    learn: [
+      { t: '無線是輪流用的', d: '同一個頻道上，同一時間只能有一台在送，其他人（包括基地台）都得等。所以 Wi-Fi 的容量不是「幾 Mbps」，而是「時間」：每一台佔掉多少空中時間 (airtime)。連線速率 144 Mbps 只代表「輪到你的時候」送得多快，輪不到就是零。' },
+      { t: '慢的設備拖累所有人', d: '同樣送 1 MB 的資料，用 144 Mbps 送只要幾十毫秒，用 2 Mbps 送要好幾秒 —— 這段時間整個頻道都被它佔著。一支訊號很弱、只撐得起 2 Mbps 的舊攝影機要送 2 Mbps 的影像，它自己送不完（畫面會卡），而且把基地台的時間用光，別人只剩零頭。' },
+      { t: '信標也要時間', d: '每個 SSID 每秒送十次信標 (beacon)，而且要用「最低的基本速率」送，好讓最遠、最舊的設備也聽得懂。最低速率是 1 Mbps 的時候，一個 SSID 就佔掉大約 2.6% 的時間；八個 SSID 是兩成，什麼資料都還沒傳。附近同頻道的基地台也一樣在佔。所以 SSID 的數量要少（一般建議三、四個以內），用 VLAN 與 802.1X 去分，不要一個用途開一個 SSID。' },
+      { t: '最低資料速率', d: '把基地台的最低資料速率從 1 Mbps 調到 12 Mbps：信標變短十幾倍；連線速率撐不到 12 Mbps 的設備連不上來，等於把涵蓋範圍縮小到「訊號夠好的地方」，遠處的設備會去找更近的基地台。代價是真的很舊（只會 802.11b）或離得太遠的設備不能用了。' },
+      { t: '能接線的就接線', d: '不會移動的設備（攝影機、印表機、電視、桌上型電腦）有網路孔就接線：它們不必再和手機、筆電搶空中時間，自己也穩定得多。' },
+      { t: '怎麼看', d: '基地台的「無線電」分頁列出 2.4 GHz 與 5 GHz 的空中時間：信標佔多少、哪一台設備佔多少。用戶端的終端機跑 iperf3，結果會說最慢的一段是誰造成的。5 GHz 沒有 802.11b，最低就是 6 Mbps，而且這裡的攝影機只有 2.4 GHz：離基地台近、用 5 GHz 的設備不受影響。' },
+    ],
+    setup() {
+      const wl = (d, ip) => Object.assign(d.ifaces.find((x) => x.bind.t === 'wlan'), { mode: 'static', ip, mask: '255.255.255.0' });
+      const s = makeState([
+        D('c2960p', 'sw', { name: 'SW', pos: [0, -6.5] }),
+        D('ap', 'ap', {
+          name: 'AP', pos: [0, 0],
+          init(d) {
+            d.wifi.ch24 = 6;
+            d.wifi.ssids = WIFI_SSIDS.map((n) => newSsid({ name: n, sec: n === 'Guest' ? 'open' : 'wpa2', pass: n === 'Guest' ? '' : `Pass#${n}2026`, isolate: n === 'Guest' }));
+          },
+        }),
+        D('nas', 'nas', { name: 'NAS', pos: [-6, -6.5], ip: '10.0.0.20', services: [{ proto: 'tcp', port: 445, name: '檔案分享 (SMB)' }] }),
+        D('nvr', 'nvr', { name: 'NVR', pos: [6, -6.5], ip: '10.0.0.10' }),
+        D('laptop', 'nb', { name: '會議室的筆電', pos: [5.3, 5.3], wifi: { ssid: 'Corp', pass: 'Pass#Corp2026' }, init(d) { wl(d, '10.0.0.50'); } }),
+        D('wificam', 'cam', { name: '停車場的攝影機', pos: [-8, 0], ip: '10.0.0.61', wifi: { ssid: 'IoT', pass: 'Pass#IoT2026' }, init(d) { wl(d, '10.0.0.60'); d.cam = { nvr: '10.0.0.10', mbps: 2 }; } }),
+      ], [['sw:Gi0/1', 'ap:eth0'], ['sw:Gi0/2', 'nas:eth0'], ['sw:Gi0/3', 'nvr:eth0']]);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'air', label: '還沒動手之前：筆電的連線速率是 144 Mbps、訊號也不差，量出來卻只有 1 Mbps 左右。最主要的原因是什麼？',
+        tip: '筆電的終端機跑 iperf3 -c 10.0.0.20，看最後一行說最慢的一段是什麼；再看基地台「無線電」分頁的空中時間。',
+        options: [
+          { v: 'rssi', t: '訊號太弱：筆電離基地台太遠', why: '訊號是 -71 dBm，連線速率 144 Mbps：輪到它的時候送得很快。問題是幾乎輪不到。' },
+          { v: 'air', t: '空中時間被用光了：慢的攝影機與一堆信標佔住頻道，筆電幾乎輪不到' },
+          { v: 'port', t: '基地台接的交換器埠只有 100 Mbps', why: '那個埠是 1 Gbps。就算是 100 Mbps，也不會只剩 1 Mbps。' },
+          { v: 'ch', t: '和隔壁的基地台用了同一個頻道', why: '這裡只有一台基地台，「無線電」分頁也沒有顯示頻道干擾。' },
+        ],
+        answer: 'air',
+        explain: '連線速率只是「輪到你的時候」的速度。攝影機用 2 Mbps 的速率送影像，佔掉將近八成的時間；八個 SSID 的信標用 1 Mbps 送，再佔兩成。筆電分到的時間只剩 2%。',
+      },
+      { type: 'speed', from: 'nb', to: 'nas', port: 445, min: 65, label: '會議室的筆電到 NAS 跑得到 65 Mbps 以上' },
+      {
+        type: 'check', label: '攝影機的錄影沒有斷：NVR 收得到完整的 2 Mbps',
+        test(s) {
+          const c = dev(s, 'cam'), f = (s.rt.cams || {}).cam, r = f && f.rt, w = c.ifaces.find((x) => x.bind.t === 'wlan');
+          if (r && r.mbps >= +c.cam.mbps - 0.2) return true;
+          if (+c.cam.mbps < 2) return '攝影機的位元率被調低了：畫質要維持 2 Mbps';
+          if (r && r.mbps > 0) return `NVR 只收到 ${r.mbps} Mbps（要 ${c.cam.mbps} Mbps），畫面會卡：${r.where || '路上有一段送不出這麼多'}`;
+          return `NVR 收不到攝影機的影像：${w && w.rt && w.rt.note ? w.rt.note : (r && r.why) || '攝影機沒有連上網路'}。它有網路孔，有線的位址（10.0.0.61）已經設好：從攝影機拖曳到 SW 接一條線，用 SW 空的埠（Gi0/5 – Gi0/8）`;
+        },
+      },
+      {
+        type: 'check', label: '基地台的最低資料速率是 12 Mbps 以上：信標變短，太慢的設備連不上來',
+        test(s) {
+          const m = +dev(s, 'ap').wifi.minRate || 1;
+          return m >= 12 ? true : `AP 的最低資料速率是 ${m} Mbps：信標與廣播都用這個速率送，而且只撐得起 ${m} Mbps 的設備也連得上來拖慢大家。AP →「無線電」分頁 → 最低資料速率 → 12 Mbps`;
+        },
+      },
+      {
+        type: 'check', label: '沒在用的 SSID 清掉了：不超過 3 個，Corp 與 Guest 還在',
+        test(s) {
+          const list = dev(s, 'ap').wifi.ssids.filter((x) => !x.off), names = list.map((x) => x.name);
+          const gone = ['Corp', 'Guest'].filter((n) => !names.includes(n));
+          if (gone.length) return `${gone.join('、')} 不見了：員工與訪客還在用這兩個 SSID`;
+          return list.length <= 3 ? true : `AP 還有 ${list.length} 個 SSID（${names.join('、')}）：每一個都要一直送信標。只留真的有人用的（AP →「無線網路」分頁，把不用的刪掉）`;
+        },
+      },
+      {
+        type: 'ask', id: 'min', label: '把最低資料速率從 1 Mbps 調到 12 Mbps，會發生什麼事？',
+        tip: '調完之後看基地台「無線電」分頁的空中時間，以及停車場攝影機的無線狀態。',
+        options: [
+          { v: 'fast', t: '每一台設備的連線速率都變成 12 Mbps 以上，所以比較快', why: '設備的連線速率是訊號決定的，不會因為這個設定變快。撐不到 12 Mbps 的是被拒絕，不是被加速。' },
+          { v: 'both', t: '信標變短（佔的時間少十幾倍）；連線速率撐不到 12 Mbps 的設備連不上來，涵蓋範圍等於變小' },
+          { v: 'far', t: '基地台的發射功率變大，訊號傳得更遠', why: '和功率無關。實際上是相反的效果：只有訊號夠好的地方才連得上。' },
+          { v: 'ssid', t: '基地台會自動關掉沒有人用的 SSID', why: 'SSID 要自己刪。這個設定只決定信標用多快的速率送、多慢的設備可以連。' },
+        ],
+        answer: 'both',
+        explain: '最低的基本速率決定信標與廣播用多快的速率送，也決定「多慢的設備可以連」。調高之後空中時間省下來，慢的設備被擋在外面：它們要嘛去找更近的基地台，要嘛改接網路線。',
+      },
+    ],
+    hints: [
+      '筆電的終端機：iperf3 -c 10.0.0.20。最後一行會說最慢的一段是筆電到 AP 的 Wi-Fi，而且 AP 的空中時間有 98% 被佔掉：停車場的攝影機佔將近八成、8 個 SSID 的信標佔兩成。AP 的「無線電」分頁也看得到同樣的數字。',
+      'AP →「無線電」分頁 → 最低資料速率改成 12 Mbps。信標從兩成降到 3% 左右，筆電馬上恢復；但攝影機在那個位置只撐得起 2 Mbps，被基地台拒絕了，NVR 收不到影像。',
+      '攝影機有網路孔：在場景上從攝影機拖曳到 SW 就可以接線，連接埠選攝影機的 LAN 與 SW 的 Gi0/5。它有線優先，Wi-Fi 會自己關掉，NVR 收到完整的 2 Mbps。',
+      'AP →「無線網路」分頁：只留 Corp 與 Guest（IoT 原本是給攝影機用的，接線之後也不需要了），其他的刪掉。',
+    ],
+    solve(s) {
+      const ap = dev(s, 'ap');
+      ap.wifi.minRate = 12;
+      ap.wifi.ssids = ap.wifi.ssids.filter((x) => ['Corp', 'Guest'].includes(x.name));
+      link(s, 'cam:eth0', 'sw:Gi0/5');
+      s.answers = { air: 'air', min: 'both' };
+    },
+    recap: ['Wi-Fi 的容量是時間：一台用很低的速率在送的設備、一堆 SSID 的信標，都會把空中時間用光，其他人連線速率再高也輪不到。', 'SSID 只留需要的幾個；最低資料速率調到 12 Mbps 左右，讓信標變短、把太慢的設備擋在外面；不會移動的設備能接線就接線。'],
   },
 ];

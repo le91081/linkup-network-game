@@ -241,6 +241,8 @@ export function prepWifi(state) {
       if (i.bind.t !== 'wlan') continue;
       const w = i.wifi || {};
       if (!w.ssid) { i.rt.note = '尚未選擇無線網路'; continue; }
+      // 有線優先的設備（攝影機）：網路線接上、有連線，Wi-Fi 就自己關掉
+      if ((CATALOG[d.model] || {}).wiredFirst && d.ports.some((p) => rt.links[d.id + ':' + p.id])) { i.rt.note = '已經接了網路線：這台設備有線優先，Wi-Fi 自動關閉'; delete assocMem[d.id + '/' + i.id]; continue; }
       const caps = CATALOG[d.model].wifiCaps || ['open', 'wep', 'wpa2', 'wpa3'];
       let best = null, why = `找不到無線網路「${w.ssid}」— 不在任何基地台的訊號範圍內`;
       const cands = [];
