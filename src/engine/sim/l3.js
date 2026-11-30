@@ -361,7 +361,7 @@ function buildRoutes(state, d) {
     if (s.track != null && s.track !== '' && !trackUp(state, d, s.track).up) continue; // 追蹤的物件 Down：這條路由從路由表撤掉
     if (via == null) {
       // ip route <網段> <遮罩> Null0：丟棄路由（配合 BGP 的 network、彙總，或把不要的流量丟掉）
-      if (s.outIf === 'Null0') { r.push({ net: netOf(dst, bits), bits, via: null, iface: NULL0, type: 'S', ad: Math.max(1, +s.ad || 1), metric: 0, vrf: s.vrf || '', exitIf: true, null0: true }); continue; }
+      if (s.outIf === 'Null0') { r.push({ net: netOf(dst, bits), bits, via: null, iface: NULL0, type: 'S', ad: Math.max(1, +s.ad || 1), metric: 0, vrf: s.vrf || '', exitIf: true, null0: true, ...(s.tag != null ? { tag: +s.tag } : {}) }); continue; }
       // ip route <網段> <遮罩> Tunnel0：只寫出口介面（點對點的介面不需要下一站）
       const out = s.outIf ? d.ifaces.find((x) => x.id === s.outIf) : null;
       // ip route 0.0.0.0 0.0.0.0 Dialer1：PPPoE 的點對點連線，下一站就是 ISP 那一端
@@ -383,7 +383,7 @@ function buildRoutes(state, d) {
     const out = s.outIf ? d.ifaces.find((x) => x.id === s.outIf) : null;
     const i = s.outIf ? (out && on(out) ? out : null) : d.ifaces.find((x) => on(x) && vrfOf(x) === (s.global ? '' : v));
     r.push({
-      net: netOf(dst, bits), bits, via, iface: i || null, type: 'S', ad: Math.max(1, +s.ad || 1), metric: 0, vrf: v,
+      net: netOf(dst, bits), bits, via, iface: i || null, type: 'S', ad: Math.max(1, +s.ad || 1), metric: 0, vrf: v, ...(s.tag != null ? { tag: +s.tag } : {}),
       ...(i && vrfOf(i) !== v ? { leak: vrfOf(i) || 'global' } : {}), ...(s.outIf ? { exitIf: true } : {}),
       bad: i ? null : s.outIf ? (!out ? `出口介面 ${s.outIf} 不存在` : !up(out) ? `出口介面 ${out.label} 沒有 IP 或沒有連線` : `下一站 ${fmtIp(via)} 不在 ${out.label} 的網段上`)
         : `下一站 ${fmtIp(via)} 不在${s.global ? '全域路由表的' : v ? ` VRF ${v} 的` : '任何已連線的'}直連網段上`,

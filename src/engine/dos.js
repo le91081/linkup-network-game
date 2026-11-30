@@ -6,8 +6,14 @@
 //   沒有被丟掉：目的主機那個埠的半開連線佇列被塞滿，新的 TCP 連線排不進去（sim/forward.js 的 deliver 會擋）。
 // DoS 政策：d.dos = [{ id, name, iface, on, anomaly: { tcp_syn_flood: { on, action: 'pass' | 'block', threshold } } }]
 //   threshold：每秒送往同一個目的位址的封包數。超過之後 action 是 pass 只記錄（FortiOS 的預設值），block 才丟掉。
-// 結果：state.rt.dos = { list: [攻擊的狀況], hit: { '主機 id|埠': 攻擊 } }
+// 結果：state.rt.dos = { list: [攻擊的狀況], hit: { '主機 id|埠': 攻擊 }, load: { '線路>收的那一端': Mbps } }
+//
+// 灌滿線路的洪水（volumetric）：攻擊多一個 mbps。它不在乎有沒有人收，只看沿路每一段線路被它佔掉多少：
+//   每一段最多只送得出那條線的速率（多的在送出去的那一端就被丟了），一直到它被丟掉的那一台為止（防火牆的 DoS 政策、ACL、黑洞路由）。
+//   所以在自己的設備上丟，前面那條線還是滿的；業者在它那一端丟（RTBH，見 bgp.js 的 BLACKHOLE），線路才空得出來。
+// 主機的 SYN cookie：d.sysctl['net.ipv4.tcp_syncookies']（Linux 預設 1）。開著的主機被 SYN flood 打，佇列滿了改用 cookie 回應，新的連線照樣進得來。
 import { parseIp } from './ip.js';
+import { linkInfo } from './model.js';
 
 /** 這個模擬認得的異常種類：[FortiOS 的名稱, 中文, 預設門檻（每秒封包數）] */
 export const ANOMALIES = [
@@ -22,6 +28,19 @@ export const HALFOPEN = 10;
 /** 連線表的容量（筆） */
 export const SESSION_MAX = { fg60f: 700000, fg100f: 1500000 };
 
+/** Linux 主機和 TCP 連線佇列有關的核心參數：預設值與範圍 */
+export const SYSCTL_KEYS = {
+  'net.ipv4.tcp_syncookies': { def: 1, range: [0, 2] },
+  'net.ipv4.tcp_max_syn_backlog': { def: 4096, range: [1, 2147483647] },
+  'net.ipv4.tcp_synack_retries': { def: 5, range: [0, 255] },
+  'net.core.somaxconn': { def: 4096, range: [0, 2147483647] },
+};
+export const sysctlOf = (d, k) => (d.sysctl && d.sysctl[k] != null ? d.sysctl[k] : SYSCTL_KEYS[k].def);
+/** 這台有沒有 SYN cookie 可以用：一般的主機（Linux），而且沒有被關掉 */
+export const synCookies = (d) => !!d && d.kind === 'host' && +sysctlOf(d, 'net.ipv4.tcp_syncookies') > 0;
+/** 正在打這台主機的 SYN flood（到得了、沒有被路上的防火牆丟掉）：[{ id, port, pps }] */
+export const synFloodOn = (state, d) => ((state.rt && state.rt.dos) || { list: [] }).list.filter((e) => e.kind === 'syn' && e.reach && !e.stop && e.victim === d.id).map((e) => ({ id: e.id, port: e.port, pps: e.pps }));
+
 export const anomalyOf = (pol, name) => ({ on: false, action: 'pass', threshold: DEFAULT[name], ...((pol.anomaly || {})[name] || {}) });
 export const newDosPolicy = (d, iface) => ({ id: Math.max(0, ...(d.dos || []).map((p) => +p.id || 0)) + 1, name: '', iface, on: true, anomaly: {} });
 export const fmtCount = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
@@ -33,13 +52,14 @@ const fmtN = fmtCount;
  *   { id, label, kind, anomaly, ip, port, pps, reach, why, victim, cables, seen: [{ dev, iface, policy, on, action, threshold, over, drop }], stop }
  */
 export function computeDos(state, probe) {
-  const out = { list: [], hit: {} };
+  const out = { list: [], hit: {}, load: {} };
   for (const a of state.attacks || []) {
     if (!a || a.on === false || a.cp || !state.devices[a.from]) continue; // cp：打設備自己的洪水，在 copp.js 處理
     const dst = parseIp(a.ip || ''), anomaly = KIND[a.kind || 'syn'] || 'tcp_syn_flood';
     if (dst == null) continue;
-    const r = probe(a.from, { proto: 'tcp', dst, dport: a.port, quiet: true, flood: true });
-    const e = { id: a.id, label: a.label || '', kind: a.kind || 'syn', anomaly, ip: a.ip, port: a.port, pps: +a.pps || 0, reach: !!r.ok, why: r.ok ? '' : r.reason || '', victim: null, cables: [], seen: [], stop: null };
+    const kind = a.kind || 'syn';
+    const r = probe(a.from, { proto: kind === 'udp' ? 'udp' : kind === 'icmp' ? 'icmp' : 'tcp', dst, dport: a.port, quiet: true, flood: true });
+    const e = { id: a.id, label: a.label || '', kind, anomaly, ip: a.ip, port: a.port, pps: +a.pps || 0, mbps: +a.mbps || 0, reach: !!r.ok, why: r.ok ? '' : r.reason || '', victim: null, cables: [], seen: [], stop: null };
     // 路上的每一台 FortiGate：進來的那個介面有沒有 DoS 政策
     const reqHops = (r.hops || []).filter((h) => h.cable && !h.reply && !h.wave);
     for (const hop of r.l3 || []) {
@@ -58,7 +78,28 @@ export function computeDos(state, probe) {
     // 攻擊流量走過的線：被某台防火牆丟掉的話，只畫到那一台為止
     for (const h of reqHops) { if (!e.cables.includes(h.cable)) e.cables.push(h.cable); if (e.stop && h.to === e.stop.dev) break; }
     if (!r.ok && r.failDev) { const n = reqHops.findIndex((h) => h.to === r.failDev); if (n >= 0) e.cables = [...new Set(reqHops.slice(0, n + 1).map((h) => h.cable))]; }
-    if (e.reach && !e.stop && r.responder && e.kind === 'syn') { e.victim = r.responder; out.hit[r.responder + '|' + a.port] = e; }
+    if (e.reach && !e.stop && r.responder && e.kind === 'syn') {
+      e.victim = r.responder;
+      // 主機開著 SYN cookie：佇列滿了改用 cookie 回應，新的連線照樣進得來
+      if (synCookies(state.devices[r.responder])) e.cookies = true; else out.hit[r.responder + '|' + a.port] = e;
+    }
+    // 灌滿線路：沿路每一段被佔掉多少（走到被丟掉的那一台為止；每一段最多只送得出那條線的速率）
+    if (e.mbps > 0) {
+      let rate = e.mbps;
+      const endAt = e.stop ? e.stop.dev : !r.ok ? r.failDev : null;
+      e.loads = [];
+      for (const h of reqHops) {
+        const li = linkInfo(state, h.from, h.fromPort);
+        if (!li || li.down) break;
+        const sent = Math.min(rate, li.speed), k = h.cable + '>' + h.to;
+        out.load[k] = (out.load[k] || 0) + sent;
+        e.loads.push({ cable: h.cable, from: h.from, fromPort: h.fromPort, to: h.to, toPort: h.toPort, mbps: sent, cap: li.speed, offered: rate });
+        rate = sent;
+        if (endAt && h.to === endAt) break;
+      }
+      // 被丟在來源那一台（業者的黑洞）：一段線路都沒有佔到
+      e.dropAt = endAt || (r.ok ? null : a.from);
+    }
     out.list.push(e);
   }
   return out;

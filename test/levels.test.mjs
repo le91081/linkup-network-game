@@ -8202,6 +8202,85 @@ console.log('\nAI 資料中心：多租戶（VRF、L3VNI、Type-5、共用服務
   }
 }
 
+console.log('\n流量型的 DoS：線路被灌滿、業者的黑洞（RTBH）、主機的 SYN cookie');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { kernCmd } = await import('../src/ui/term-kern.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const fresh = () => {
+    const lv = LEVELS.find((x) => x.id === 'l205'), s = lv.setup();
+    settle(s);
+    const sessions = new Map();
+    const sess = (dv) => { if (!sessions.has(dv)) { sessions.set(dv, iosSession(() => s.devices[dv], () => s)); sessions.get(dv).exec('enable'); } return sessions.get(dv); };
+    const cli = (dv, lines) => lines.flatMap((l) => { const out = []; const r = iosRun({ state: s }, dv, sess(dv), l, (x) => out.push(x)); if (r && r.changed) settle(s); return out; }).join('\n');
+    const ev = () => sim.evaluate(s, lv.objectives);
+    const sh = (dv, line) => { const [w0, ...rest] = line.split(/\s+/), sudo = w0 === 'sudo', c = sudo ? rest[0] : w0, args = sudo ? rest.slice(1) : rest, out = []; kernCmd({ state: s }, s.devices[dv], c, args, sudo, line, (t) => out.push(t), () => settle(s)); return out.join('\n'); };
+    const dos = (id) => s.rt.dos.list.find((e) => e.id === id);
+    const loads = (id) => (dos(id).loads || []).map((h) => `${h.from}>${h.to}:${h.mbps}`).join(' ');
+    return { lv, s, cli, sh, dos, loads, rc: (dv) => [].concat(runningConfig(s, s.devices[dv])).join('\n'), passes: () => ev().map((r) => (r.pass ? 1 : 0)).join(''), why: (n) => ev()[n].reason || '', speed: () => sim.runObjective(s, lv.objectives[2]) };
+  };
+  {
+    const { s, cli, loads, dos, passes, why, speed } = fresh();
+    ok(passes() === '000000' && /只跑得到 \d+ Mbps/.test(why(2)) && /整條線被洪水流量灌滿了/.test(why(2)) && /API 伺服器 的 TCP 443 正被 SYN flood 塞滿/.test(why(3)) && /R1 還沒有 192\.0\.2\.10\/32 這條路/.test(why(1)) && speed().speed.mbps < 30,
+      '開場：六個目標都還沒過；辦公室的下載只剩幾十 Mbps（專線被灌滿），API 被 SYN flood 塞住');
+    ok(loads('udp') === 'inet>r1:1000 r1>sw:1000 sw>web:1000' && dos('udp').dropAt === 'web' && dos('udp').mbps === 4000 && s.rt.flood[Object.keys(s.rt.flood)[0]] === 1000 && !dos('syn').loads,
+      '4 Gbps 的洪水進 1 Gbps 的線：每一段最多只佔得到那條線的速率，一路到被打的那台主機');
+    for (let k = 0; k < 6; k++) sim.advance(s, 10);
+    const si = cli('r1', ['show interfaces GigabitEthernet0/0/0']), u = sim.linkUtil(s, 'r1', 'Gi0/0/0');
+    ok(/rxload 255\/255/.test(si) && /5 minute input rate 10[0-9]{8} bits\/sec/.test(si) && u.util === 100 && u.mbps >= 1000, 'show interfaces 的 input rate 貼著線路的上限、rxload 255/255；線路的使用率是 100%');
+    cli('r1', ['configure terminal', 'access-list 100 deny udp any host 192.0.2.10', 'access-list 100 permit ip any any', 'interface GigabitEthernet0/0/0', 'ip access-group 100 in', 'end']);
+    ok(loads('udp') === 'inet>r1:1000' && dos('udp').dropAt === 'r1' && !speed().pass && /整條線被洪水流量灌滿了/.test(speed().reason),
+      '在 R1 進來的方向加 ACL：洪水到 R1 就被丟了，後面的線空出來，但專線還是滿的，下載一樣慢');
+  }
+  {
+    // 一步一步做黑洞
+    const { s, cli, rc, loads, dos, passes, why, speed } = fresh();
+    cli('r1', ['configure terminal', 'ip route 192.0.2.10 255.255.255.255 Null0 tag 666', 'ip route 192.0.2.99 255.255.255.255 Null0', 'end']);
+    const w1 = why(1), tagOk = /^ip route 192\.0\.2\.10 255\.255\.255\.255 Null0 tag 666$/m.test(rc('r1')) && /^ {2}Tag 666$/m.test(cli('r1', ['show ip route 192.0.2.10'])) && /Route tag 666/.test(cli('r1', ['show ip route 192.0.2.10']));
+    cli('r1', ['configure terminal', 'route-map RTBH permit 10', 'match tag 666', 'exit', 'router bgp 65010', 'redistribute static route-map RTBH', 'end']);
+    const w2 = why(1), tbl = s.devices.r1.rt.bgp.table.filter((r) => r.local && r.bits === 32).map((r) => r.net).length;
+    cli('r1', ['configure terminal', 'route-map RTBH permit 10', 'set community 65535:666', 'end']);
+    const w3 = why(1), stillFull = !speed().pass;
+    cli('r1', ['configure terminal', 'router bgp 65010', 'neighbor 203.0.113.1 send-community', 'end']);
+    const sp = speed(), t = transact(s, 'inet', { proto: 'tcp', dst: parseIp('192.0.2.10'), dport: 443 }), in50 = transact(s, 'inet', { proto: 'icmp', dst: parseIp('192.0.2.50') });
+    ok(tagOk && /沒有進 BGP/.test(w1) && tbl === 1 && /沒有帶 community 65535:666/.test(w2) && /neighbor 203\.0\.113\.1 send-community/.test(w3) && stillFull,
+      '靜態路由的 tag（ip route … Null0 tag 666）、route-map 的 match tag 只挑那一條；少了 set community、少了 send-community，目標各說出缺哪一步');
+    ok(passes()[1] === '1' && sp.pass && sp.speed.mbps > 900 && loads('udp') === '' && dos('udp').dropAt === 'inet' && !t.ok && /帶著黑洞的 community 65535:666（RTBH）/.test(t.reason) && in50.ok
+      && /Community: 4294902426/.test(cli('r1', ['show ip bgp 192.0.2.10'])) && s.devices.inet.rt.routes.some((r) => r.rtbh === 'r1' && r.bits === 32),
+      '黑洞生效：業者在自己這一端丟掉往 192.0.2.10 的流量，專線空出來（下載回到 900 Mbps 以上），那個位址從外面連不到，其他的照常');
+    // 黑洞開太大
+    cli('r1', ['configure terminal', 'ip route 192.0.2.16 255.255.255.240 Null0 tag 666', 'end']);
+    const api = transact(s, 'inet', { proto: 'tcp', dst: parseIp('192.0.2.20'), dport: 443 });
+    ok(/業者把 192\.0\.2\.16\/28 也當成黑洞了/.test(why(1)) && !api.ok && /RTBH/.test(api.reason), '把別的網段也帶著黑洞的 community 發布出去：那個範圍從外面全部連不到，目標會指出是哪一段');
+  }
+  {
+    // SYN cookie
+    const { s, sh, dos, passes } = fresh();
+    const d0 = sh('api', 'dmesg'), n0 = sh('api', 'nstat');
+    const deny = sh('api', 'sysctl -w net.ipv4.tcp_syncookies=1'), bad = sh('api', 'sudo sysctl -w net.ipv4.tcp_syncookies=9'), off = passes()[3], noCookie = !dos('syn').cookies;
+    const set = sh('api', 'sudo sysctl -w net.ipv4.tcp_syncookies=1');
+    settle(s);
+    ok(/Possible SYN flooding on port 443\. Dropping request\./.test(d0) && /TcpExtListenDrops +450000/.test(n0) && /TcpExtSyncookiesSent +0 /.test(n0) && /permission denied on key "net\.ipv4\.tcp_syncookies"/.test(deny) && /Invalid argument/.test(bad) && off === '0' && noCookie,
+      'SYN cookie 關著：dmesg 是 Dropping request、nstat 的 ListenDrops 一直增加；改核心參數要 sudo、值要在範圍內');
+    ok(/^net\.ipv4\.tcp_syncookies = 1$/m.test(set) && s.devices.api.sysctl['net.ipv4.tcp_syncookies'] === 1 && passes()[3] === '1' && dos('syn').cookies === true && /Sending cookies\./.test(sh('api', 'dmesg')) && /TcpExtSyncookiesSent +450000/.test(sh('api', 'nstat'))
+      && /TcpExtListenDrops +0 /.test(sh('api', 'nstat')) && /^net\.ipv4\.tcp_syncookies = 1\nnet\.ipv4\.tcp_max_syn_backlog = 4096/.test(sh('api', 'sysctl -a')) && sh('api', 'cat /proc/sys/net/ipv4/tcp_syncookies') === '1' && /LISTEN +0 +4096 +0\.0\.0\.0:443/.test(sh('api', 'ss -ltn')),
+      '打開 SYN cookie：SYN flood 還在，新的連線照樣進得來；dmesg 變成 Sending cookies，nstat 的 SyncookiesSent 在增加');
+    delete s.devices.api.sysctl; settle(s);
+    const dflt = passes()[3];
+    const l179 = LEVELS.find((x) => x.id === 'l179').setup(); settle(l179);
+    ok(dflt === '1' && l179.devices.web.sysctl['net.ipv4.tcp_syncookies'] === 0 && Object.keys(l179.rt.dos.hit).length === 1, 'Linux 預設就開著 SYN cookie（沒有特別設定的主機撐得住）；6-21 的網站伺服器是關著的，照樣被塞滿');
+  }
+  {
+    // 洪水比線路小：只佔掉一部分
+    const { s, lv, speed } = fresh();
+    s.attacks[0].mbps = 400; settle(s);
+    const r = sim.runObjective(s, { ...lv.objectives[2], min: 600 });
+    ok(speed().pass && !r.pass && /其中約 400 Mbps 被洪水流量佔掉/.test(r.reason) && s.rt.dos.list[0].loads[0].mbps === 400, '洪水比線路小：線路沒有滿，正常的流量拿得到剩下的頻寬');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

@@ -142,19 +142,20 @@ export function recompute(state) {
     prepMcast(state);
     state.rt.ltmOk = true; // 路由算好了：負載平衡器的健康檢查從這裡開始算一次就留著用
     background(state, { isBridge: isBridgePort, ospfOn, uptime0: UPTIME0 });
+    // DoS：攻擊流量打不打得到、有沒有被 DoS 政策丟掉（要等路由與政策都算好）
+    if ((state.attacks || []).length) {
+      state.rt.dos = computeDos(state, (from, spec) => transact(state, from, spec));
+      state.rt.flood = state.rt.dos.load; // 洪水流量在每一段線路上佔掉的頻寬（sim/bandwidth.js 的 linkCap 會扣掉）
+      // 打設備自己位址的洪水：看 CoPP 放多少進 CPU
+      if (state.attacks.some((a) => a && a.cp)) { const cp = computeCopp(state, (from, spec) => transact(state, from, spec)); state.rt.copp = cp.byDev; state.rt.dos.list.push(...cp.list); }
+      dosLog(state, (d, sev, forti) => logEvent(state, d, sev, '', '', forti));
+    }
     flowsTick(state);
     // 訓練工作的 RDMA 流量（無損乙太網路）：pause、丟棄、ECN 標記累加到計數器；watchdog 關掉佇列時記一筆
     if ((state.rdma || []).length) {
       roceTick(state, (from, spec) => transact(state, from, spec));
       for (const e of (state.rt.roce && state.rt.roce.events) || []) logEvent(state, state.devices[e.dev], 2, 'TAHUSD-SLOT1-2-TAHUSD_SYSLOG_PFCWD_QUEUE_SHUTDOWN', `Queue ${e.cos[0]} of ${e.port.replace(/^Eth/, 'Ethernet')} is shutdown due to PFC watchdog timer expiring`);
     } else if (state.rt.roce) delete state.rt.roce;
-    // DoS：攻擊流量打不打得到、有沒有被 DoS 政策丟掉（要等路由與政策都算好）
-    if ((state.attacks || []).length) {
-      state.rt.dos = computeDos(state, (from, spec) => transact(state, from, spec));
-      // 打設備自己位址的洪水：看 CoPP 放多少進 CPU
-      if (state.attacks.some((a) => a && a.cp)) { const cp = computeCopp(state, (from, spec) => transact(state, from, spec)); state.rt.copp = cp.byDev; state.rt.dos.list.push(...cp.list); }
-      dosLog(state, (d, sev, forti) => logEvent(state, d, sev, '', '', forti));
-    }
     opsAfter(state);
   } finally {
     if (realDown === undefined) delete state.down; else state.down = realDown;

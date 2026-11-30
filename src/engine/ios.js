@@ -1462,7 +1462,7 @@ export function iosSession(getDev, getState, who = null) {
    * ip route 後面的參數：[出口介面] <下一站> [global] [管理距離] [name …] [track …] [permanent]。
    * 回傳 { via, outIf, global, ad, track } 或錯誤。vrf：這條路由放進哪個 VRF（global 只能和 vrf 一起用）
    */
-  const ROUTE_USAGE = '用法：ip route [vrf <名稱>] <目的網段> <遮罩> [出口介面] <下一站 IP> [global] [管理距離] [track <物件>]';
+  const ROUTE_USAGE = '用法：ip route [vrf <名稱>] <目的網段> <遮罩> [出口介面] <下一站 IP | Null0> [global] [管理距離] [tag <數字>] [track <物件>]';
   const routeCmd = (net, mask, via, rest, vrf = '') => {
     if (parseIp(net) == null || maskBits(mask) == null) return err(ROUTE_USAGE);
     const w = String(rest || '').split(/\s+/).filter(Boolean);
@@ -1479,9 +1479,10 @@ export function iosSession(getDev, getState, who = null) {
       if (parseIp(w[0] || '') == null && !isTun(i) && i.bind.t !== 'dialer') return err(`% 寫了出口介面 ${i.label}，後面還要接下一站的 IP（乙太網路介面只寫出口介面要靠 Proxy ARP，這個模擬不支援；點對點的 Tunnel 介面可以只寫介面）`);
       outIf = i.id; via = parseIp(w[0] || '') != null ? w.shift() : '';
     }
-    let ad = '', track = null, global = false;
+    let ad = '', track = null, global = false, tag = null;
     for (let k = 0; k < w.length; k++) {
-      if (/^\d+$/.test(w[k]) && !ad) ad = w[k];
+      if (/^tag$/i.test(w[k]) && /^\d+$/.test(w[k + 1] || '')) tag = +w[++k];
+      else if (/^\d+$/.test(w[k]) && !ad) ad = w[k];
       else if (/^global$/i.test(w[k])) global = true;
       else if (/^track$/i.test(w[k]) && /^\d+$/.test(w[k + 1] || '')) track = +w[++k];
       else if (/^name$/i.test(w[k]) && w[k + 1]) k++;
@@ -1491,7 +1492,7 @@ export function iosSession(getDev, getState, who = null) {
     if (global && !vrf) return err('% global 只能用在 ip route vrf <名稱> …：表示下一站要到全域的路由表找');
     if (global && outIf) return err('% 寫了出口介面就不用再加 global（出口介面本身決定下一站在哪個路由表）');
     if (ad && !(+ad >= 1 && +ad <= 255)) return err('管理距離必須是 1 – 255');
-    return { via, outIf, global, ad, track };
+    return { via, outIf, global, ad, track, tag };
   };
   /** 同一條靜態路由（目的網段、遮罩、下一站、出口介面都一樣）：重打一次只更新管理距離與 track */
   const sameRoute = (x, v, net, mask, r) => (x.vrf || '') === v && x.dst === net && parseMask(x.mask || '') === maskBits(mask) && x.via === r.via && (x.outIf || null) === (r.outIf || null) && !!x.global === !!r.global;
@@ -1502,6 +1503,7 @@ export function iosSession(getDev, getState, who = null) {
     if (r.global) e.global = true; else delete e.global;
     e.ad = r.ad || '';
     if (r.track != null) e.track = r.track; else delete e.track;
+    if (r.tag != null) e.tag = r.tag; else delete e.tag;
     if (!cur) d.routes.push(e);
   };
   /** no ip route … 後面的 [出口介面] [下一站]：沒寫下一站就刪掉這個網段所有的靜態路由 */
@@ -5701,7 +5703,7 @@ export function runningConfig(state, dev) {
     const oi = r.outIf === 'Null0' ? { label: 'Null0' } : r.outIf && dev.ifaces.find((x) => x.id === r.outIf);
     if (!r.dst || (!r.via && !oi)) continue; // 沒有下一站的只有「ip route … Tunnel0」與「ip route … Null0」
     if (r.vrf && ((dev.vrfs || {})[r.vrf] || {}).style === 'ctx') continue; // NX-OS：寫在 vrf context 底下
-    o.push(`ip route ${r.vrf ? 'vrf ' + r.vrf + ' ' : ''}${r.dst} ${parseMask(r.mask || '') != null ? fmtMask(parseMask(r.mask)) : r.mask} ${oi ? longIf(oi.label) + (r.via ? ' ' : '') : ''}${r.via || ''}${r.global ? ' global' : ''}${+r.ad > 1 ? ' ' + r.ad : ''}${r.track != null && r.track !== '' ? ' track ' + r.track : ''}`);
+    o.push(`ip route ${r.vrf ? 'vrf ' + r.vrf + ' ' : ''}${r.dst} ${parseMask(r.mask || '') != null ? fmtMask(parseMask(r.mask)) : r.mask} ${oi ? longIf(oi.label) + (r.via ? ' ' : '') : ''}${r.via || ''}${r.global ? ' global' : ''}${+r.ad > 1 ? ' ' + r.ad : ''}${r.tag != null ? ' tag ' + r.tag : ''}${r.track != null && r.track !== '' ? ' track ' + r.track : ''}`);
   }
   { const X = (dev.nf || {}).export; if (X && X.ver) o.push(`ip flow-export version ${X.ver}`); if (X && X.src) { const x = dev.ifaces.find((y) => y.id === X.src); o.push(`ip flow-export source ${x ? longIf(x.label) : X.src}`); } if (X && X.ip) o.push(`ip flow-export destination ${X.ip} ${X.port}`); }
   if (dev.localPolicy) o.push(`ip local policy route-map ${dev.localPolicy}`);

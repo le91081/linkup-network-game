@@ -319,6 +319,12 @@ export function countBcast(state, h, bytes) {
   countFrame(state, h.from, h.fromPort, h.to, h.toPort, { dmac: BCAST }, Math.max(1, Math.round(bytes / 64)), bytes, true);
 }
 
+/** 洪水流量：只算計數器，單一方向（沒有人回） */
+export function countFlood(state, h, bytes) {
+  if (!h.cable || bytes <= 0) return;
+  countFrame(state, h.from, h.fromPort, h.to, h.toPort, { dmac: '' }, Math.max(1, Math.round(bytes / 1414)), bytes, true);
+}
+
 /** iperf3 之類的大量資料：只算計數器（不逐一擷取） */
 export function onBulk(state, hops, mbps, secs, retr) {
   const seen = new Set();

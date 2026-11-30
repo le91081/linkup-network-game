@@ -63,8 +63,10 @@ export const MORE = [
       '應用層：看起來像正常的請求（一直查很慢的頁面），流量不大但把伺服器拖垮。要靠 WAF、速率限制與驗證機制。',
     ],
     steps: { t: 'SYN flood 與 SYN cookie', items: ['攻擊者用偽造的來源位址送出大量 SYN。', '伺服器回 SYN-ACK，把這條半開的連線記在佇列裡，等不會回來的 ACK。', '佇列滿了：正常使用者的 SYN 被丟掉，網站「連不上」。', '開了 SYN cookie：伺服器不保留狀態，把必要的資訊編進 SYN-ACK 的序號裡；真正的用戶端回 ACK 時才建立連線。', '防火牆的 DoS 政策可以再限制每個來源每秒的新連線數。'] },
-    pit: ['DoS 政策掛錯介面（要掛在攻擊進來的那一個），或動作還是預設的 pass：只記錄，沒有丟。', '以為有防火牆就擋得住流量型攻擊：線路在防火牆前面就滿了。', '自己的 DNS / NTP 伺服器對全世界開放遞迴查詢：會被拿去當放大攻擊的跳板。', '沒有做來源位址檢查（uRPF、BCP 38）：偽造來源的封包才出得去。'],
-    cmd: [{ v: 'FortiGate', c: ['config firewall DoS-policy', ' edit 1', '  set interface "wan1"', '  config anomaly', '   edit "tcp_syn_flood"', '    set status enable', '    set action block', '    set threshold 2000', 'diagnose ips anomaly list'] }],
+    pit: ['DoS 政策掛錯介面（要掛在攻擊進來的那一個），或動作還是預設的 pass：只記錄，沒有丟。', '以為有防火牆就擋得住流量型攻擊：線路在防火牆前面就滿了。', '黑洞開太大：把整個網段帶著黑洞的 community 發布出去，等於自己把全部的服務下線。只發布被打的那個 /32。', '照舊的調校文章把 net.ipv4.tcp_syncookies 設成 0：一波小小的 SYN flood 就讓服務連不上。', '自己的 DNS / NTP 伺服器對全世界開放遞迴查詢：會被拿去當放大攻擊的跳板。', '沒有做來源位址檢查（uRPF、BCP 38）：偽造來源的封包才出得去。'],
+    cmd: [{ v: 'FortiGate', c: ['config firewall DoS-policy', ' edit 1', '  set interface "wan1"', '  config anomaly', '   edit "tcp_syn_flood"', '    set status enable', '    set action block', '    set threshold 2000', 'diagnose ips anomaly list'] },
+      { v: 'Cisco IOS（請業者黑洞被打的位址：RTBH）', c: ['ip route 192.0.2.10 255.255.255.255 Null0 tag 666', 'route-map RTBH permit 10', ' match tag 666', ' set community 65535:666', 'router bgp 65010', ' redistribute static route-map RTBH', ' neighbor 203.0.113.1 send-community', 'show ip bgp 192.0.2.10'] },
+      { v: 'Linux（SYN cookie）', c: ['sysctl net.ipv4.tcp_syncookies', 'sudo sysctl -w net.ipv4.tcp_syncookies=1', 'dmesg', 'nstat', 'ss -ltn'] }],
     see: ['tcp-udp', 'stateful-fw', 'ngfw', 'acl', 'proxy'],
   },
   {

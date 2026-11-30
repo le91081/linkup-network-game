@@ -1454,8 +1454,8 @@ function routeEntry(st, d, rs) {
   if (r.type === 'C' || r.type === 'L') {
     o.push(`  Known via "connected", distance 0, metric 0 (connected${r.type === 'C' ? ', via interface' : ''})`, '  Routing Descriptor Blocks:', `  * directly connected, via ${longIf(r.iface.label)}`, metricLine(0));
   } else if (r.type === 'S' || r.type === 'D') {
-    o.push(`  Known via "static", distance ${r.ad}, metric 0${def ? ', candidate default path' : ''}`, '  Routing Descriptor Blocks:');
-    rs.forEach((x, k) => o.push(`  ${k ? ' ' : '*'} ${x.via != null ? fmtIp(x.via) : `directly connected, via ${longIf(x.iface.label)}`}`, metricLine(0)));
+    o.push(`  Known via "static", distance ${r.ad}, metric 0${def ? ', candidate default path' : ''}`, ...(r.tag != null ? [`  Tag ${r.tag}`] : []), '  Routing Descriptor Blocks:');
+    rs.forEach((x, k) => o.push(`  ${k ? ' ' : '*'} ${x.via != null ? fmtIp(x.via) : `directly connected, via ${longIf(x.iface.label)}`}`, metricLine(0), ...(x.tag != null ? [`      Route tag ${x.tag}`] : [])));
   } else if (r.type === 'O' && r.null0) {
     o.push('  Known via "ospf 1", distance 110, metric 0, type intra area', '  Routing Descriptor Blocks:', '  * directly connected, via Null0', metricLine(0), '（area range 自動產生的丟棄路由：彙總的範圍裡沒有更明確的路時，封包在這裡丟掉）');
   } else if (r.type === 'O') {

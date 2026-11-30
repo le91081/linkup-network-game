@@ -5,7 +5,7 @@ import { callsTick } from '../voice.js';
 import { classify, egressOf, markAlong, policyOf } from '../qos.js';
 import { nfAccount } from '../netflow.js';
 import { findOwner } from './forward.js';
-import { countBytes, countBcast } from '../wire.js';
+import { countBytes, countBcast, countFlood } from '../wire.js';
 import { linkInfo } from '../model.js';
 import { parseIp } from '../ip.js';
 import { transact } from './transact.js';
@@ -37,6 +37,12 @@ export function linkCap(state, h, eff = 0.94) {
   // 這段線路被廣播或多點傳送佔掉了（狂送廣播的設備、泛洪的 IPTV 串流）：TCP 只拿得到剩下的
   const bc = ((state.rt && state.rt.bcast) || {})[h.cable + '>' + h.to] || 0;
   if (bc > 0.5) c = { ...c, mbps: Math.max(1, c.mbps - bc), note: `${c.note}，但其中約 ${Math.round(Math.min(bc, c.mbps))} Mbps 被${((state.rt && state.rt.mcast) || {})[h.cable + '>' + h.to] >= bc * 0.5 ? '多點傳送的串流（沒有被 IGMP snooping 擋下）' : '廣播封包'}佔掉`, loss: Math.max(c.loss, bc >= c.mbps * 0.8 ? 8 : 1), retr: Math.max(c.retr, bc >= c.mbps * 0.8 ? 300 : 20) };
+  // 這段線路被洪水流量灌滿了（流量型的 DoS）：送的量比線路大，正常的封包和攻擊的封包一起被丟，TCP 幾乎跑不動
+  const fl = ((state.rt && state.rt.flood) || {})[h.cable + '>' + h.to] || 0;
+  if (fl > 0.5) {
+    const full = fl >= li.speed * 0.98;
+    c = { ...c, mbps: full ? Math.max(1, c.mbps * 0.02) : Math.max(1, c.mbps - fl), note: `${c.note}，但${full ? '整條線被洪水流量灌滿了' : `其中約 ${Math.round(fl)} Mbps 被洪水流量佔掉`}（流量型的 DoS：送過來的量比線路大，正常的封包在進這條線之前就和攻擊的封包一起被丟掉）`, loss: Math.max(c.loss, full ? 60 : 5), retr: Math.max(c.retr, full ? 2400 : 200) };
+  }
   // 整形 (shape)：自己把送出去的速率壓在設定值以下
   const eg = egressOf(state, h);
   if (eg && eg.shape != null && eg.shape * 0.95 < c.mbps) c = { ...c, mbps: eg.shape * 0.95, note: `${c.note}，整形 (shape) 到 ${eg.shape} Mbps` };
@@ -100,6 +106,8 @@ export function flowsTick(state) {
   state.rt.load = load; state.rt.loadN = count; state.rt.qload = qload;
   // 多點傳送的串流（固定速率）：也算進每一段的負載（流量熱圖看得到）
   for (const [k, v] of Object.entries(state.rt.mcast || {})) load[k] = (load[k] || 0) + v;
+  // 洪水流量（流量型的 DoS）：一樣算進每一段的負載
+  for (const [k, v] of Object.entries(state.rt.flood || {})) load[k] = (load[k] || 0) + v;
   const Q = (dk, h) => { const q = (qload[dk] ||= { offered: 0, fixed: 0, rate: 0, elastic: [], byCls: {} }); if (h && !q.h) q.h = h; return q; };
   // 網路攝影機的影像串流：每台往自己的 NVR 送（d.cam = { nvr, mbps }），結果記在 state.rt.cams[攝影機]
   const camFlows = Object.values(state.devices).filter((d) => d.cam && d.cam.nvr && +d.cam.mbps > 0 && !(state.down || {})[d.id] && !(state.rt.off || {})[d.id])
@@ -210,6 +218,8 @@ export function flowsTick(state) {
     const [A, B] = c.a.dev === to ? [c.b, c.a] : [c.a, c.b];
     countBcast(state, { cable, from: A.dev, fromPort: A.port, to: B.dev, toPort: B.port }, (mbps * 1e6 * dt) / 8);
   }
+  // 洪水流量：算進每一段線路的計數器（show interfaces 的 input rate 看得到）
+  if (dt > 0) for (const e of ((state.rt.dos || {}).list || [])) for (const h of e.loads || []) countFlood(state, h, (h.mbps * 1e6 * dt) / 8);
   // 進行中的通話：每個方向一條固定速率的語音流量，品質看沿路每個出口佇列的狀況
   callsTick(state, Q, dt);
   // 壅塞的佇列一直在丟封包：累計起來給 show policy-map interface 的 total drops
@@ -249,9 +259,15 @@ export function throughput(state, hops, mss = 1460, down = false) {
   let best = Infinity, where = '', dev = null, loss = 0, retr = 0;
   const eff = 0.94 * (payloadRatio(mss) / payloadRatio(1460)); // MSS 1460（MTU 1500）跑得到 94%，Jumbo Frame 大約 98%
   const seen = new Set();
+  let ack = null; // ACK 走的那個方向上，被洪水流量灌滿的那一段
   for (const h of hops) {
     // down：資料從伺服器往用戶端送（下載），看回程那幾段
-    if (h.wave || (down ? !h.reply : h.reply) || h.proto === 'arp' || h.proto === 'dhcp') continue;
+    if (h.wave || h.proto === 'arp' || h.proto === 'dhcp') continue;
+    if (down ? !h.reply : h.reply) {
+      const fl = h.cable ? ((state.rt && state.rt.flood) || {})[dirKey(h)] || 0 : 0, li = fl ? linkInfo(state, h.from, h.fromPort) : null;
+      if (!ack && li && fl >= li.speed * 0.98) ack = h; // 第一段被灌滿的（最靠近來源的那一條）
+      continue;
+    }
     let mbps, note;
     if (h.mesh) {
       // Wi-Fi mesh 的無線回程
@@ -283,6 +299,8 @@ export function throughput(state, hops, mss = 1460, down = false) {
     if (mbps < best) { best = mbps; dev = h.from; where = `${state.devices[h.from].name} ↔ ${state.devices[h.to].name}（${note}）`; }
   }
   if (best === Infinity) return { mbps: 0, where: '', dev: null, loss: 0, retr: 0 };
+  // 資料走的方向是空的，但 ACK 回來的那條線被灌滿：ACK 掉了大半，送的那一端一直等、一直重送，只跑得到三成左右
+  if (ack && best > 5) { best *= 0.3; dev = ack.from; loss = Math.max(loss, 20); retr = Math.max(retr, 900); where = `${state.devices[ack.from].name} ↔ ${state.devices[ack.to].name}（資料走的方向沒有塞，但 ACK 回來的那個方向被洪水流量灌滿了：ACK 掉了大半，傳送端一直在等、一直重送）`; }
   if (hops.some((h) => h.proto === 'esp' || h.natt)) best *= 0.9; // 加密與多一層標頭的負擔
   else if (hops.some((h) => h.proto === 'gre')) best *= 0.98; // GRE 多 24 位元組的標頭
   return { mbps: best >= 10 ? Math.round(best) : Math.round(best * 10) / 10, where, dev, loss, retr };

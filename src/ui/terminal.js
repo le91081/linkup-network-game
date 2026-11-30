@@ -21,6 +21,7 @@ import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAn
 import { dockerCmd } from './term-docker.js';
 import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
 import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
+import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
 import { rdmaNics } from '../engine/roce.js';
 import { dockerDeliver } from '../engine/docker.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
@@ -66,7 +67,7 @@ const HELP = [
   '  curl http(s)://<主機>[:埠]   開網頁：HTTPS 會驗證憑證（-k 略過、-v 看憑證、-I 只看標頭、-L 跟著轉址）',
   '  nc -zv <IP> <埠>        測試某個 TCP 連接埠通不通（telnet <IP> <埠> 也可以）',
   '  ssh <帳號>@<IP>         登入網路設備的命令列（加密）。輸入 exit 登出；telnet <IP> 是明文的，帳號密碼在線路上看得到',
-  '  iperf3 -c <IP>          量測到另一台主機的實際傳輸速率（跑 10 秒）',
+  '  iperf3 -c <IP> [-R]     量測到另一台主機的實際傳輸速率（跑 10 秒；-R 反過來：對方送、這台收，也就是下載的方向）',
   '  date / timedatectl      這台電腦的時間、NTP 同步的狀態（sudo timedatectl set-ntp true 打開自動校時）',
   '  sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   安裝公司的根憑證（ls /etc/ssl/certs 看信任哪些）',
   '  clear                   清除畫面',
@@ -259,6 +260,7 @@ export function buildTerminal(ctx, body) {
       HELP.forEach((x) => print(x, 'dim'));
       if (rdmaNics(dev).length) RDMA_HELP.forEach((x) => print(x, 'dim'));
       if ((dev.mounts || []).length) NFS_HELP.forEach((x) => print(x, 'dim'));
+      if ((dev.services || []).some((x) => x.proto === 'tcp')) KERN_HELP.forEach((x) => print(x, 'dim'));
       if (dev.web && dev.web.acme) print('  sudo certbot certificates / sudo certbot renew [--dry-run]   Let\'s Encrypt 的憑證與續約（HTTP-01 要從網際網路連得到 TCP 80）', 'dim');
       if ((dev.apps || []).includes('api')) print('  curl -k -u 帳號:密碼 -H "Accept: application/yang-data+json" https://<IP>/restconf/data/…   呼叫 REST API（-X 方法、-d 內容、-i 顯示標頭）', 'dim');
       if ((dev.apps || []).includes('api')) print('  netconf-console2 --host=<IP> --port=830 -u 帳號 -p 密碼 --hello | --get-config   NETCONF（SSH 的 830 埠；edit-config 用 API 分頁）', 'dim');
@@ -313,6 +315,8 @@ export function buildTerminal(ctx, body) {
     else if (c === 'ipmitool') ipmiCmd(app, dev, args, sudo, print, linuxDate(plainStamp(st(), dev)));
     // NFS：mount、umount、df、showmount、nfsstat、cat /etc/fstab、dd（寫入測試）
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
+    // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat、ss -ltn
+    else if (isKernLine(c, args)) kernCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (c === 'ethtool') ethtool(args, sudo);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
     else if (c === 'dhclient') dhclient(args, sudo, line);
@@ -451,15 +455,17 @@ export function buildTerminal(ctx, body) {
       const ip = parseIp(t || '');
       if (ip == null) print('用法：iperf3 -c <伺服器 IP>', 'warn');
       else {
+        const rev = args.some((x) => x === '-R' || x === '--reverse'); // 反方向：資料是對方送過來的
         const res = transact(st(), dev.id, { proto: 'tcp', dst: ip, dport: 5201 });
         app.showTrace(`${dev.name}> ${line}`, res.log, res.hops, res);
         if (!res.ok) { print(`iperf3: error - unable to connect to server: ${res.phase === 'reply' ? 'Connection timed out' : 'No route to host'}`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
         else {
-          const m = throughput(st(), res.hops);
+          const m = throughput(st(), res.hops, res.mss, rev);
           onBulk(st(), res.hops, m.mbps, 10, m.retr); // 10 秒內實際送了多少資料：計數器跟著增加
           const amt = (mbps) => { const mb = (mbps * 10) / 8; return mb >= 1000 ? (mb / 1000).toFixed(2) + ' GBytes' : mb >= 1 ? mb.toFixed(1) + ' MBytes' : (mb * 1000).toFixed(0) + ' KBytes'; };
           const rate = (mbps) => (mbps >= 1 ? `${mbps} Mbits/sec` : `${Math.round(mbps * 1000)} Kbits/sec`);
           print(`Connecting to host ${fmtIp(ip)}, port 5201`);
+          if (rev) print(`Reverse mode, remote host ${fmtIp(ip)} is sending`);
           print(`[  5] local ${fmtIp(res.srcIp)} port ${res.sport} connected to ${fmtIp(ip)} port 5201`, 'pre');
           print('[ ID] Interval           Transfer     Bitrate         Retr', 'pre');
           print(`[  5]   0.00-10.00  sec  ${amt(m.mbps).padStart(11)}  ${rate(m.mbps).padEnd(15)} ${String(m.retr).padStart(4)}   sender`, m.retr ? 'bad' : 'ok');
@@ -1302,3 +1308,4 @@ export function buildTerminal(ctx, body) {
   draw();
   setTimeout(() => input.focus(), 30);
 }
+ 

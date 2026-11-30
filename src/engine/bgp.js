@@ -58,6 +58,8 @@ export function bgpAccepts(d, src) {
 
 // ───────────────────────── community ─────────────────────────
 
+/** RFC 7999 的 BLACKHOLE community（65535:666）：請上游把往這個網段的流量丟掉（RTBH） */
+export const BLACKHOLE = 0xffff029a;
 export const WELL_KNOWN = { internet: 0, 'no-export': 0xffffff01, 'no-advertise': 0xffffff02, 'local-as': 0xffffff03 };
 /** community 的文字（65000:100、no-export…）→ 32 位元的數字；格式不對回傳 null */
 export function parseComm(s) {
@@ -295,8 +297,9 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
         if (r.bad || r.vrf || r.bits === 0 || out.some((x) => x.net === r.net && x.bits === r.bits)) continue;
         if (!(rd.src === 'static' ? r.type === 'S' : rd.src === 'connected' ? r.type === 'C' : rd.src === 'ospf' ? ospfInternal(r) || (r.type === 'C' && r.iface && ospfOn(d, r.iface)) : false)) continue; // 跑 OSPF 的直連網段也算 OSPF 的路（和 IOS 一樣）
         let med = rd.metric != null ? +rd.metric : rd.src === 'ospf' ? r.metric : 0; // 從 OSPF 來的路，MED 是原本的 cost
-        if (rd.rm) { const st = rmRoute(d, rd.rm, r); if (!st) continue; if (st.med != null) med = +st.med; }
-        out.push({ net: r.net, bits: r.bits, aspath: [], origin: '?', local: true, weight: 32768, nh: 0, from: null, med, redist: rd.src, valid: true });
+        let comm = null;
+        if (rd.rm) { const st = rmRoute(d, rd.rm, r); if (!st) continue; if (st.med != null) med = +st.med; if (st.comm) comm = st.comm.map(parseComm).filter((v) => v != null && v !== 0); }
+        out.push({ net: r.net, bits: r.bits, aspath: [], origin: '?', local: true, weight: 32768, nh: 0, from: null, med, redist: rd.src, valid: true, ...(comm ? { comm } : {}) });
       }
     }
   }
@@ -388,7 +391,8 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
       if (r.local) continue;
       const p = igpTo(d, r.nh);
       if (!p) continue;
-      const put = (x, px) => d.rt.routes.push({ net: x.net, bits: x.bits, via: px.via, iface: px.iface, type: 'B', ad: x.ibgp ? AD_IBGP : AD_EBGP, metric: r.med || 0, aspath: x.aspath, bnh: x.nh, ...(x.ibgp ? { ibgp: true } : {}) });
+      // 業者（網際網路那一端）：客戶送來的路由帶著 BLACKHOLE community → 往這個網段的封包在業者這裡就丟掉
+      const put = (x, px) => d.rt.routes.push({ net: x.net, bits: x.bits, via: px.via, iface: px.iface, type: 'B', ad: x.ibgp ? AD_IBGP : AD_EBGP, metric: r.med || 0, aspath: x.aspath, bnh: x.nh, ...(x.ibgp ? { ibgp: true } : {}), ...(isInet(d) && (x.comm || []).includes(BLACKHOLE) ? { rtbh: x.from } : {}) });
       put(r, p);
       // 多路徑（maximum-paths）：到最佳路徑的比較都平手的路也放進路由表。AS path 預設要一模一樣，
       // bestpath as-path multipath-relax 之後只要一樣長；下一站不一樣才算另一條路

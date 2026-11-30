@@ -639,6 +639,10 @@ export function forward(state, ctx, startId, pkt) {
       // VXLAN EVPN 的租戶 VRF：說得出是哪一台的哪個 VRF 有這個網段、為什麼沒有匯入
       return drop((vrfNow && evpnVrfWhy(state, dev, vrfNow, pkt.dst)) || noRouteReason(state, dev, pkt.dst));
     }
+    if (route.rtbh) {
+      const cust = state.devices[route.rtbh];
+      return drop(`${dev.name} 把往 ${fmtIp(pkt.dst)} 的封包丟掉了：${cust ? cust.name : '客戶'} 用 BGP 發布了 ${fmtIp(route.net)}/${route.bits}，帶著黑洞的 community 65535:666（RTBH）。往這個位址的流量在業者的網路裡就被丟掉，不會再進客戶的線路 —— 代價是它從外面完全連不到`);
+    }
     if (route.null0) {
       D('packet', `IP: s=${fmtIp(pkt.src)} (${inIf ? longIf(inIf.label) : 'local'}), d=${fmtIp(pkt.dst)} (Null0), len ${ipLen(pkt)}, discard`);
       return drop(`${dev.name}：往 ${fmtIp(pkt.dst)} 最符合的路由是 ${fmtIp(route.net)}/${route.bits} → Null0（${route.type === 'S' ? '靜態的丟棄路由' : '彙總自動產生的丟棄路由：彙總的範圍裡沒有這個位址更明確的路'}），封包在這裡丟掉`);
