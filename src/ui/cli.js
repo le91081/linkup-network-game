@@ -46,6 +46,7 @@ import { showPfc, showQueuing, showPfcQueue, showNxPolicy, showPolicySystem, sho
 import { showLoadSharing, showRoutingHash, showDlb, showReloadPending } from './cli-ecmp.js';
 import { showFec } from './cli-fec.js';
 import { showNvePeers, showNveVni, showNveIr, showNveInterface, showVxlan, showIntNve } from './cli-vxlan.js';
+import { showEvpnSummary, showEvpnTable, showL2routeMac, showL2routeMacIp, showArpSuppression } from './cli-evpn.js';
 import { registerShow } from '../engine/automation.js';
 import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
@@ -62,6 +63,7 @@ const isTunIf = (i) => i.bind && i.bind.t === 'gre';
 const isSw = (d) => !!d.sw && d.sw.mode === 'vlan';
 const dotMac = (m) => m.replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
 const RX_ROUTING_HASH = /^sh(?:o(?:w)?)?\s+routing\s+(?:ip\s+)?hash(?:\s+(.*))?$/i;
+const RX_EVPN_VNI = /^sh(?:o(?:w)?)?\s+bgp\s+l2vpn\s+evpn\s+vni-id\s+(\d+)$/i;
 const RX_INT_NVE = /^sh(?:o(?:w)?)?\s+int(?:e(?:r(?:f(?:a(?:c(?:e)?)?)?)?)?)?\s+nve\s*1$/i;
 const RX_SNAP_COMPARE =/^sh(?:o(?:w)?)?\s+snap(?:s(?:h(?:o(?:t(?:s)?)?)?)?)?\s+comp(?:a(?:r(?:e)?)?)?\s+(\S+)\s+(\S+)(?:\s+(sum\w*))?$/i;
 const hms = (s) => { s = Math.max(0, Math.floor(s)); return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':'); };
@@ -702,6 +704,7 @@ const SHOW = {
     for (const x of reflexLists(st, d)) o.push(`Reflexive IP access list ${x.name}`, ...x.rows.map((e) => `     permit ${e.proto} ${ph(e.src, e.sport)} ${ph(e.dst, e.dport)}${e.hits ? ` (${e.hits} matches)` : ''} (time left ${e.left})`));
     return o.length ? o : ['沒有設定任何 ACL'];
   },
+  'show ip arp': (st, d) => SHOW['show arp'](st, d),
   'show arp': (st, d) => {
     const o = [pad('Protocol', 10) + pad('Address', 18) + pad('Age (min)', 11) + pad('Hardware Addr', 17) + 'Type'];
     for (const i of d.ifaces) if (i.rt && i.rt.ip != null) o.push(pad('Internet', 10) + pad(fmtIp(i.rt.ip), 18) + pad('-', 11) + pad(dotMac(i.rt.mac), 17) + 'ARPA');
@@ -796,10 +799,11 @@ const SHOW = {
       `${b.table.length} path entries using ${b.table.length * 136} bytes of memory`, '',
       pad('Neighbor', 16) + pad('V', 5) + pad('AS', 9) + pad('MsgRcvd', 8) + pad('MsgSent', 8) + pad('TblVer', 9) + pad('InQ', 5) + pad('OutQ', 5) + pad('Up/Down', 9) + 'State/PfxRcd'];
     const msgs = (p) => Math.max(1, Math.floor(p.up / 60)) + 3;
-    for (const p of b.peers) o.push(pad(p.ip, 16) + pad(4, 5) + pad(p.remoteAs, 9) + pad(p.state === 'Established' ? msgs(p) : 0, 8) + pad(p.state === 'Established' ? msgs(p) + 1 : 0, 8) + pad(10 + b.table.length, 9) + pad(0, 5) + pad(0, 5)
+    for (const p of b.peers.filter((x) => x.v4 !== false)) o.push(pad(p.ip, 16) + pad(4, 5) + pad(p.remoteAs, 9) + pad(p.state === 'Established' ? msgs(p) : 0, 8) + pad(p.state === 'Established' ? msgs(p) + 1 : 0, 8) + pad(10 + b.table.length, 9) + pad(0, 5) + pad(0, 5)
       + pad(p.state === 'Established' ? hms(p.up) : 'never', 9) + (p.state === 'Established' ? String(p.pfx) : p.state));
-    const bad = b.peers.filter((p) => p.state !== 'Established' && p.why);
+    const bad = b.peers.filter((p) => p.state !== 'Established' && p.why && p.v4 !== false);
     if (bad.length) o.push('', ...bad.map((p) => `（${p.ip}：${p.why}）`));
+    if (b.peers.some((p) => p.v4 === false)) o.push('', `（${b.peers.filter((p) => p.v4 === false).map((p) => p.ip).join('、')} 底下只有 address-family l2vpn evpn，不交換 IPv4 的路由：看 show bgp l2vpn evpn summary）`);
     const loop = b.peers.filter((p) => p.state === 'Established' && p.loops);
     if (loop.length) o.push('', ...loop.map((p) => `（${p.ip} 送來的 ${p.loops} 筆路，AS_PATH 裡已經有自己的 AS ${b.asn}，當成迴圈丟掉了 (AS_PATH loop)。MPLS VPN 的據點用同一個 AS 時要 neighbor ${p.ip} allowas-in，或請業者 as-override）`));
     return o;
@@ -964,6 +968,11 @@ const SHOW = {
   'show nve interface nve1': (st, d) => showNveInterface(st, d, false),
   'show nve interface nve1 detail': (st, d) => showNveInterface(st, d, true),
   'show vxlan': (st, d) => showVxlan(st, d),
+  'show bgp l2vpn evpn': (st, d) => showEvpnTable(st, d, null),
+  'show bgp l2vpn evpn summary': (st, d) => showEvpnSummary(st, d),
+  'show l2route evpn mac all': (st, d) => showL2routeMac(st, d),
+  'show l2route evpn mac-ip all': (st, d) => showL2routeMacIp(st, d),
+  'show ip arp suppression-cache detail': (st, d) => showArpSuppression(st, d),
   'show interface nve1': (st, d) => showIntNve(st, d),
   'show maintenance profile': (st, d) => showMaintProfile(st, d),
   'show maintenance profile maintenance-mode': (st, d) => showMaintProfile(st, d, 'maintenance-mode'),
@@ -2190,6 +2199,9 @@ function showOrPing(app, devId, line, print) {
     // show snapshots compare <快照 1> <快照 2> [summary]：維護前後的對照
     // show interface nve1 / nve 1：要搶在「show interface <介面名稱>」之前
     if (RX_INT_NVE.test(line.trim())) { showIntNve(st, d).forEach(hint); return true; }
+    // show bgp l2vpn evpn vni-id <VNI>：只看某一個 VNI
+    const ev = line.trim().match(RX_EVPN_VNI);
+    if (ev) { showEvpnTable(st, d, +ev[1]).forEach(hint); return true; }
     const sc = line.trim().match(RX_SNAP_COMPARE);
     if (sc) { showSnapCompare(st, d, sc[1], sc[2], !!sc[3]).forEach(hint); return true; }
   }
@@ -2562,7 +2574,16 @@ export function iosRun(app, devId, sess, line, print) {
       for (const x of body) { if (!/^\s/.test(x[0]) || !secs.length) secs.push([x]); else secs[secs.length - 1].push(x); }
       for (const [head, ...kids] of secs) {
         if (re.test(head[0])) keep.push(head, ...kids);
-        else { const m = kids.filter(([t]) => re.test(t)); if (m.length) keep.push(head, ...m); }
+        else {
+          const m = [];
+          for (let k = 0; k < kids.length; k++) {
+            if (!re.test(kids[k][0])) continue;
+            m.push(kids[k]);
+            const ind = kids[k][0].search(/\S/);
+            while (k + 1 < kids.length && kids[k + 1][0].search(/\S/) > ind) m.push(kids[++k]);
+          }
+          if (m.length) keep.push(head, ...m);
+        }
       }
     } else { print(`Number of lines which match regexp = ${body.filter(([t]) => re.test(t)).length}`, 'dim'); return res; }
     for (const [t, c] of keep) print(t, c);

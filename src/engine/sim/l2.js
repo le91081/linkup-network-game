@@ -8,6 +8,7 @@ import { DROP, bridgeKey, isTrunk, isVlanSw, macList, phoneEgress, phoneIngress 
 import { staticMac, camFull, camSize, bogusMacs, stormLimit } from '../l2sec.js';
 import { linkInfo } from '../model.js';
 import { greExplore } from './gre.js';
+import { evpnMacPort, evpnMacs } from '../evpn.js';
 
 // ───────────────────────────── L2 ─────────────────────────────
 
@@ -151,6 +152,8 @@ export function l2Explore(state, devId, iface, opts = {}) {
     if (inner == null) {
       for (const i of d.ifaces) {
         if (i === iface || (hv && /^vmk\d+$/.test(i.id) && !mine(i.id))) continue;
+        // anycast gateway：從 VXLAN 進來的訊框不交給這個 VLAN 介面（每台 Leaf 都有一樣的閘道，只有主機接著的那一台回答）
+        if (exceptPort === 'nve' && i.anycast && d.anycastMac && i.bind.t === 'svi') continue;
         const pvSvi = i.bind.t === 'svi' && d.sw.mode === 'vlan' && (i.pvMap || []).map(Number).includes(+key) && pvPrimaryOf(d, key) === i.bind.vlan;
         if ((i.bind.t === 'svi' && d.sw.mode === 'vlan' && i.bind.vlan === key) || pvSvi || (i.bind.t === 'bridge' && key === bridgeKey(d))) {
           out.push({ dev: d.id, iface: i, path });
@@ -316,7 +319,8 @@ export function macKnown(state, d, key, mac) {
   const st = d.sw && d.sw.mode === 'vlan' && staticMac(d, key === 'u' ? 1 : key, mac);
   if (st) return st.drop ? null : { port: st.port, t: state.clock, static: true };
   const e = (state.dyn.mac[d.id] || {})[key + '|' + mac];
-  return e && state.clock - e.t < macAgeOf(d) ? e : null;
+  if (e && state.clock - e.t < macAgeOf(d)) return e;
+  return evpnMacPort(state, d, key, mac); // BGP EVPN 告知的：這個 MAC 在哪一台 VTEP 後面
 }
 
 /**
@@ -339,7 +343,8 @@ export function learnPath(state, path, mac, done) {
       if (c) { key = c.key; macLearn(state, d, key, mac, 'wlan'); }
     } else if (h.vx) {
       // VXLAN 的 underlay：中途的設備只看外層，不學裡面的 MAC；拆封裝的那一台把它學在 nve1（括號裡是對端 VTEP 的位址）
-      if (d && d.sw && h.to === h.vx.b.dev) { key = h.vx.b.key; macLearn(state, d, key, mac, `nve1(${fmtIp(h.vx.a.ip)})`); }
+      // host-reachability protocol bgp：遠端的 MAC 由 BGP EVPN 告知，不從收到的封包學（也不會學到別台的 anycast gateway MAC）
+      if (d && d.sw && h.to === h.vx.b.dev) { key = h.vx.b.key; if (!(d.nve && d.nve.hostBgp)) macLearn(state, d, key, mac, `nve1(${fmtIp(h.vx.a.ip)})`); }
     } else if (d && d.sw && isBridgePort(d, h.toPort)) {
       const k = ingressKey(d, h.toPort, h.tag, null, {});
       if (k !== DROP) { key = k; macLearn(state, d, key, mac, h.toPort); }
@@ -382,7 +387,14 @@ export function macRows(state, d) {
   for (const [k, e] of Object.entries((state.dyn && state.dyn.mac && state.dyn.mac[d.id]) || {})) {
     const cut = k.indexOf('|'), key = k.slice(0, cut), mac = k.slice(cut + 1), old = state.clock - e.t;
     if (old >= age || rows.some((r) => r.mac === mac && r.vlan === vlan(key))) continue;
+    if (d.nve && d.nve.hostBgp && String(e.port).startsWith('nve1(')) continue; // 改用 BGP EVPN 之前從封包學到的：不再算數
     rows.push({ vlan: vlan(key), mac, port: e.port, label: label(e.port), type: 'DYNAMIC', age: Math.floor(old), left: Math.ceil(age - old) });
+  }
+  // BGP EVPN 告知的遠端 MAC：埠是 nve1(那台 VTEP 的位址)，不會老化（對面收回路由才消失）
+  for (const m of evpnMacs(state, d)) {
+    if (rows.some((r) => r.mac === m.mac && r.vlan === m.vlan)) continue;
+    const port = `nve1(${fmtIp(m.nh)})`;
+    rows.push({ vlan: m.vlan, mac: m.mac, port, label: port, type: 'DYNAMIC', evpn: true });
   }
   rows.sort((a, b) => a.vlan - b.vlan || a.label.localeCompare(b.label, 'en', { numeric: true }) || a.mac.localeCompare(b.mac));
   // MAC flooding：表的其他空間全是攻擊工具亂造的位址，學在攻擊者的那個埠

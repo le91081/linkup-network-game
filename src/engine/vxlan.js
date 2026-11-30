@@ -10,14 +10,16 @@
 //   hops 是外層封包從這台 VTEP 走到對端的那幾段線路。sim/l2.js 泛洪到對應 VNI 的 VLAN 時，把這幾段接在路徑後面
 //   （每一段帶著 vx 與 over: 50），再從對端的那個 VLAN 繼續泛洪：之後的 ARP、轉送、MTU 檢查、動畫都照一般的路徑處理。
 //
-// 做的是 flood-and-learn 加上靜態的 ingress replication（每個 VNI 自己列出對端的 VTEP，BUM 流量一台一台複製過去）。
-// 沒有做的：多點傳送的 underlay（mcast-group 需要 PIM）、BGP EVPN、vPC 的 anycast VTEP、VXLAN 的路由（L3VNI）、
+// 對端怎麼知道有兩種：靜態的 ingress replication（每個 VNI 自己列出對端的 VTEP，flood-and-learn），
+// 或 BGP EVPN（ingress-replication protocol bgp：對端是匯入的 Type-3 路由的下一站，見 evpn.js）。BUM 流量都是一台一台複製過去。
+// 沒有做的：多點傳送的 underlay（mcast-group 需要 PIM）、vPC 的 anycast VTEP、VXLAN 的路由（L3VNI）、
 //          外層 UDP 來源埠的熵（每個對端只算一條 underlay 的路，同一對 VTEP 之間的流量都畫在同一條上行）、
 //          在路由算好之前就需要第二層的東西（DHCP、OSPF 的鄰居）不會跨過 VXLAN。
 import { fmtIp, parseIp } from './ip.js';
 import { isNexus } from './mtu.js';
 import { setQuiet } from './sim/core.js';
 import { findOwner, forward } from './sim/forward.js';
+import { evpnOn, evpnPeers, prepEvpn } from './evpn.js';
 
 export const VXLAN_PORT = 4789;
 /** 外層多出來的標頭：乙太網路 14 + IP 20 + UDP 8 + VXLAN 8 */
@@ -57,22 +59,27 @@ export function prepNve(state) {
     else { rt.up = true; rt.ip = src.rt.ip; if (src.rt.bits !== 32) rt.note = `loopback${n.lo} 的遮罩不是 /32：VTEP 的來源位址建議用 /32 的主機位址`; }
     for (const m of n.members || []) {
       const v = (d.sw.vlans || []).find((x) => +x.vni === +m.vni);
-      const e = { vni: +m.vni, vlan: v ? v.id : null, up: false, why: '', mode: m.mcast ? 'mcast' : m.ir === 'static' ? 'static' : 'none', mcast: m.mcast || null, peers: [] };
+      const e = { vni: +m.vni, vlan: v ? v.id : null, up: false, why: '', mode: m.mcast ? 'mcast' : m.ir === 'static' ? 'static' : m.ir === 'bgp' ? 'bgp' : 'none', mcast: m.mcast || null, peers: [], ...(n.hostBgp ? { cp: true } : {}), ...(m.arpSup ? { arpSup: true } : {}) };
       if (!rt.up) e.why = rt.why;
       else if (!f['vn-segment-vlan-based']) e.why = '沒有啟用 feature vn-segment-vlan-based';
       else if (!v) e.why = `沒有任何 VLAN 對應到 VNI ${m.vni}（vlan <編號> 底下 vn-segment ${m.vni}）`;
       else if (m.mcast) e.why = `mcast-group ${m.mcast} 要 underlay 跑 PIM 才送得出廣播，這個網路沒有：改用 ingress-replication protocol static 列出對端`;
+      else if (n.hostBgp && !evpnOn(d)) e.why = 'nve1 設了 host-reachability protocol bgp，但全域沒有 nv overlay evpn';
       else e.up = true;
       rt.vnis.push(e);
     }
   }
+  prepEvpn(state); // BGP EVPN：每台收到哪些 VTEP 的路由
   for (const d of vteps) {
     for (const e of d.rt.nve.vnis) {
       if (!e.up) continue;
       const m = d.nve.members.find((x) => +x.vni === e.vni);
-      for (const text of (m.ir === 'static' && m.peers) || []) {
-        const ip = parseIp(text), p = { ip, up: false, why: '', dev: null, rvlan: null, hops: [] };
+      const list = m.ir === 'static' ? (m.peers || []).map((text) => ({ ip: parseIp(text) })) : m.ir === 'bgp' ? evpnPeers(state, d, e.vni) : [];
+      for (const src of list) {
+        const ip = src.ip, p = { ip, up: false, why: '', dev: null, rvlan: null, hops: [], ...(m.ir === 'bgp' ? { cp: true, src: src.src } : {}) };
         e.peers.push(p);
+        // BGP 告知的下一站不是原本那台 VTEP：中途有人把下一站改成自己了（eBGP 的預設行為）
+        if (src.nhBy) { const by = state.devices[src.nhBy], o = state.devices[src.src]; p.why = `BGP 說 ${o.name} 的下一站是 ${fmtIp(ip)}，但那是 ${by.name}（它轉送的時候把下一站改成自己了，eBGP 預設會這樣）。VXLAN 的封包會送到 ${by.name}，它不是 VTEP、拆不開。${by.name} 往 Leaf 的 neighbor → address-family l2vpn evpn 底下要套一個 set ip next-hop unchanged 的 route-map（out）`; continue; }
         if (ip === d.rt.nve.ip) { p.why = '這是自己的位址：peer-ip 要寫對面那一台 VTEP 的位址'; continue; }
         // 這個位址是一台沒有 NVE 的設備的（例如 Spine 的介面位址）：外層封包送到了也沒有人拆
         const owner = findOwner(state, ip);

@@ -467,7 +467,7 @@ export function switchStatus(ctx, body) {
     const rows = macRows(state, dev);
     if (!rows.length) return note('muted', `還沒有學到任何 MAC 位址。交換器要收到訊框才會記下來源的 MAC（讓電腦 ping 一下就會出現），${macAgeOf(dev)} 秒沒有再看到就會忘記。`);
     return rows.map((r) => h('div', { class: 'line' }, h('b', { class: 'mono', text: r.label }), h('span', { class: 'mono', text: r.mac }),
-      h('span', { class: 'muted', style: { marginLeft: 'auto' }, text: r.type === 'STATIC' ? `VLAN ${r.vlan} · 靜態` : `VLAN ${r.vlan} · ${r.age} 秒前 · 剩 ${r.left} 秒` })));
+      h('span', { class: 'muted', style: { marginLeft: 'auto' }, text: r.type === 'STATIC' ? `VLAN ${r.vlan} · 靜態` : r.evpn ? `VLAN ${r.vlan} · BGP EVPN 告知（不會老化）` : `VLAN ${r.vlan} · ${r.age} 秒前 · 剩 ${r.left} 秒` })));
   })));
   body.append(h('div', { class: 'card' }, cardHead('Port-channel'), ctx.live(() => {
     const e = Object.entries(dev.rt.lag);

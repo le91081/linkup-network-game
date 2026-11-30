@@ -57,7 +57,7 @@ export function bgpCard(ctx) {
     h('div', { class: 'acl-h' }, h('span', { text: '鄰居' }), h('em', { text: 'eBGP 只和直連的鄰居建立關係；iBGP（同一個 AS）通常用 Loopback 建立' })),
     b.neighbors.map((n, k) => h('div', { class: 'qos-pm' },
       h('div', { class: 'line' }, h('b', { class: 'mono', text: n.ip }), h('span', { class: 'chip tiny', text: +n.remoteAs === +b.asn ? 'iBGP' : 'eBGP' }),
-        h('span', { style: { marginLeft: 'auto' } }, ctx.live(() => { const p = ((dev.rt.bgp || {}).peers || []).find((x) => x.ip === n.ip); return p ? badge(p.state === 'Established' ? 'on' : 'warn', p.state === 'Established' ? `Established · 收到 ${p.pfx} 筆` : p.state) : null; })),
+        h('span', { style: { marginLeft: 'auto' } }, ctx.live(() => { const p = ((dev.rt.bgp || {}).peers || []).find((x) => x.ip === n.ip); return p ? badge(p.state === 'Established' ? 'on' : 'warn', p.state === 'Established' ? (p.v4 === false ? 'Established · 只有 l2vpn evpn' : `Established · 收到 ${p.pfx} 筆`) : p.state) : null; })),
         del(() => { b.neighbors.splice(k, 1); ctx.commit(true); })),
       ctx.live(() => { const p = ((dev.rt.bgp || {}).peers || []).find((x) => x.ip === n.ip); return p && p.state !== 'Established' && p.why ? note('warn', p.why) : null; }),
       grid2(

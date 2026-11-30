@@ -12,8 +12,13 @@
 //     member vni 10050
 //       ingress-replication protocol static
 //         peer-ip 10.255.1.2
-// 沒有做的：member vni … mcast-group（記得住，但 underlay 沒有 PIM，VNI 起不來）、host-reachability protocol bgp（EVPN）、
-//          suppress-arp、associate-vrf（L3VNI）、global 開頭的設定。
+// BGP EVPN（對端由 BGP 告知，見 nxevpn.js 與 evpn.js）：
+//   interface nve1
+//     host-reachability protocol bgp
+//     member vni 10010
+//       suppress-arp
+//       ingress-replication protocol bgp
+// 沒有做的：member vni … mcast-group（記得住，但 underlay 沒有 PIM，VNI 起不來）、associate-vrf（L3VNI）、global 開頭的設定。
 import { isNexus } from './mtu.js';
 import { parseIp } from './ip.js';
 
@@ -24,8 +29,8 @@ export const NXV_PROMPT = { nve: '(config-if-nve)#', nvevni: '(config-if-nve-vni
 /** 子模式的上一層：exit 回到哪裡 */
 export const NXV_UP = { nvevni: ['nve', () => null], nveir: ['nvevni', (c) => c] };
 export const NXV_HELP = {
-  nve: ['no shutdown / shutdown', 'source-interface loopback<編號>（VTEP 的位址：外層封包的來源，underlay 要送得到）', 'member vni <VNI>（這台要處理哪些 VNI；底下再設定廣播怎麼送）', 'show nve peers、show nve vni、show nve interface 看狀態'],
-  nvevni: ['ingress-replication protocol static（廣播一台一台複製給列出來的對端；底下用 peer-ip 列）', 'mcast-group <群組位址>（用多點傳送送廣播：underlay 要跑 PIM，這個模擬沒有）'],
+  nve: ['no shutdown / shutdown', 'source-interface loopback<編號>（VTEP 的位址：外層封包的來源，underlay 要送得到）', 'host-reachability protocol bgp（哪個 MAC 在哪台 VTEP 後面由 BGP EVPN 告知，不靠廣播去學）', 'member vni <VNI>（這台要處理哪些 VNI；底下再設定廣播怎麼送）', 'show nve peers、show nve vni、show nve interface 看狀態'],
+  nvevni: ['ingress-replication protocol static（廣播一台一台複製給列出來的對端；底下用 peer-ip 列）', 'ingress-replication protocol bgp（對端的清單由 BGP EVPN 自動產生）', 'suppress-arp（遠端主機的 ARP 由這台代答，不必送到每一台 VTEP）', 'mcast-group <群組位址>（用多點傳送送廣播：underlay 要跑 PIM，這個模擬沒有）'],
   nveir: ['peer-ip <對端 VTEP 的位址>（它 nve1 的 source-interface 的位址）', 'no peer-ip <位址>'],
 };
 const NOT_NX = '% Invalid input detected：這是 NX-OS 的指令（Nexus）';
@@ -73,12 +78,21 @@ export function nxvCommands({ dev, err, S, enter }) {
     ['no source-interface [...]', () => { nve().lo = null; }],
     ['member vni <vni> [...]', member],
     ['no member vni <vni> [...]', ([vni]) => { const n = nve(); n.members = n.members.filter((x) => +x.vni !== +vni); enter('nve', null); }],
-    ['host-reachability protocol bgp', () => err('% 這個模擬還沒有 BGP EVPN（host-reachability protocol bgp 是讓 BGP 來告訴大家哪個 MAC 在哪台 VTEP 後面）。現在用 flood-and-learn：member vni 底下 ingress-replication protocol static')],
+    ['host-reachability protocol bgp', () => {
+      if (!dev().nvEvpn) return err("% Invalid command at '^' marker.（先在全域設定 nv overlay evpn：開啟 VXLAN 的 EVPN 控制層）");
+      nve().hostBgp = true;
+      return undefined;
+    }],
+    ['no host-reachability protocol [...]', () => { const n = nve(); delete n.hostBgp; for (const m of n.members) { if (m.ir === 'bgp') m.ir = null; delete m.arpSup; } }],
   ];
   const vniCmds = [
     ['ingress-replication protocol <p>', ([p]) => {
-      if ('bgp'.startsWith(p.toLowerCase())) return err('% ingress-replication protocol bgp 要搭配 BGP EVPN（對端由 BGP 告知），這個模擬還沒有：用 static 自己列出對端');
-      if (!'static'.startsWith(p.toLowerCase())) return err('用法：ingress-replication protocol static');
+      if ('bgp'.startsWith(p.toLowerCase())) {
+        if (!nve().hostBgp) return err('% ingress-replication protocol bgp 要搭配 BGP EVPN：先在 interface nve1 底下設定 host-reachability protocol bgp');
+        S.cur.ir = 'bgp'; S.cur.peers = []; S.cur.mcast = null;
+        return undefined;
+      }
+      if (!'static'.startsWith(p.toLowerCase())) return err('用法：ingress-replication protocol static | bgp');
       S.cur.ir = 'static'; S.cur.mcast = null;
       enter('nveir', S.cur);
       return undefined;
@@ -90,7 +104,9 @@ export function nxvCommands({ dev, err, S, enter }) {
       return '（mcast-group 要 underlay 跑 PIM：這個網路沒有，VNI 不會起來）';
     }],
     ['no mcast-group [...]', () => { S.cur.mcast = null; }],
-    ['suppress-arp', () => err('% suppress-arp 要搭配 BGP EVPN（VTEP 替遠端的主機回 ARP），這個模擬還沒有')],
+    ['suppress-arp', () => { if (!nve().hostBgp) return err('% suppress-arp 要搭配 BGP EVPN（VTEP 靠 BGP 告知的 MAC 與 IP 替遠端的主機回 ARP）：先在 interface nve1 底下設定 host-reachability protocol bgp'); S.cur.arpSup = true; return undefined; }],
+    ['suppress-arp disable', () => { delete S.cur.arpSup; }],
+    ['no suppress-arp [...]', () => { delete S.cur.arpSup; }],
   ];
   const irCmds = [
     ['peer-ip <ip>', ([ip]) => {
@@ -130,9 +146,12 @@ export function nveLines(d) {
   const n = d.nve;
   if (!n) return [];
   const o = ['interface nve1', n.shut === false ? ' no shutdown' : ' shutdown'];
+  if (n.hostBgp) o.push(' host-reachability protocol bgp');
   if (n.lo != null) o.push(` source-interface loopback${n.lo}`);
   for (const m of n.members || []) {
     o.push(m.mcast ? ` member vni ${m.vni} mcast-group ${m.mcast}` : ` member vni ${m.vni}`);
+    if (m.arpSup) o.push('  suppress-arp');
+    if (m.ir === 'bgp') o.push('  ingress-replication protocol bgp');
     if (m.ir === 'static') { o.push('  ingress-replication protocol static'); for (const p of m.peers || []) o.push(`   peer-ip ${p}`); }
   }
   return [...o, '!'];

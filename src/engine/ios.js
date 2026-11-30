@@ -22,6 +22,7 @@ import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
 import { NXE_PROMPT, NXE_HELP, nxeCommands, nxeLines } from './nxecmp.js';
 import { NXV_PROMPT, NXV_HELP, NXV_UP, nxvCommands, nxvFeatureOff, nveLines } from './nxvxlan.js';
+import { NXEV_PROMPT, NXEV_HELP, NXEV_UP, NXEV_EXIT, nxevCommands, evpnLines, bgpEvpnLines, nbrEvpnLines } from './nxevpn.js';
 import { FEC_NX } from './fec.js';
 import { peerOf, portSpeed } from './model.js';
 import { genKey } from './remote.js';
@@ -122,6 +123,7 @@ const PROMPT = {
   ...NXQ_PROMPT,
   ...NXE_PROMPT,
   ...NXV_PROMPT,
+  ...NXEV_PROMPT,
   eigrp: '(config-router)#', rip: '(config-router)#', trange: '(config-time-range)#', mstcfg: '(config-mst)#', keychain: '(config-keychain)#', kckey: '(config-keychain-key)#',
   zone: '(config-sec-zone)#', zpair: '(config-sec-zone-pair)#', icmap: '(config-cmap)#', ipmap: '(config-pmap)#', ipmapc: '(config-pmap-c)#',
   exec: '#', config: '(config)#', if: '(config-if)#', vlan: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
@@ -524,6 +526,7 @@ const HELP = {
   ...NXQ_HELP,
   ...NXE_HELP,
   ...NXV_HELP,
+  ...NXEV_HELP,
   exec: ['configure terminal    進入設定模式', 'show ...              查看狀態（輸入 show ? 列出全部）', 'ping <IP>             測試連線',
     'write memory          把 running-config 存成 startup-config（沒存檔的設定重新開機後會消失）', 'reload                重新開機，回到 startup-config'],
   config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
@@ -719,8 +722,11 @@ export function iosSession(getDev, getState, who = null) {
   const GIR = girCommands({ dev, err, S, getState });
   // NX-OS 的 VXLAN：vn-segment、interface nve1（指令表在 nxvxlan.js）
   const NXV = nxvCommands({ dev, err, S, enter: (m, c) => enter(m, c) });
+  // NX-OS 的 BGP EVPN：nv overlay evpn、address-family l2vpn evpn、evpn → vni、anycast gateway（指令表在 nxevpn.js）
+  const NXEV = nxevCommands({ dev, err, S, enter: (m, c) => enter(m, c), colonMac });
   const IF = [
     ...NXQ.ifc,
+    ...NXEV.svi.map(([pat, fn]) => [pat, () => each((t) => (t.iface && t.iface.bind.t === 'svi' ? fn(t.iface) : err(`${t.name} 不是 VLAN 介面：fabric forwarding mode anycast-gateway 要設在 interface vlan <編號> 底下`)))]),
     ['description <...>', ([t]) => each((x) => { if (x.pc) x.pc.desc = t; else if (x.iface) x.iface.desc = t; })],
     ['no description [...]', () => each((x) => { if (x.pc) delete x.pc.desc; else if (x.iface) delete x.iface.desc; })],
     ['ip address dhcp', () => onL3((i) => { i.mode = 'dhcp'; })],
@@ -1506,6 +1512,7 @@ export function iosSession(getDev, getState, who = null) {
     ...NXE.config,
     ...GIR.config,
     ...NXV.config,
+    ...NXEV.config,
     ['hostname <name>', ([name]) => {
       // 真的 IOS：開頭要是字母、結尾是字母或數字，中間只能有字母、數字與連字號，最長 63 個字
       if (!/^[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(name)) return err('% Hostname contains one or more illegal characters.（主機名稱開頭要是英文字母，只能用英文字母、數字與連字號，最長 63 個字）');
@@ -1804,7 +1811,7 @@ export function iosSession(getDev, getState, who = null) {
     ['feature <...>', ([f]) => {
       if (!isNexus(dev())) return err('% Invalid input detected：feature 是 NX-OS 的指令（Nexus）');
       const k = f.trim().toLowerCase();
-      if (!['vpc', 'lacp', 'interface-vlan', 'ospf', 'hsrp', 'lldp', 'bgp', 'nv overlay', 'vn-segment-vlan-based'].includes(k)) return err(`% 這個模擬沒有 feature ${k}`);
+      if (!['vpc', 'lacp', 'interface-vlan', 'ospf', 'hsrp', 'lldp', 'bgp', 'nv overlay', 'vn-segment-vlan-based', 'fabric forwarding'].includes(k)) return err(`% 這個模擬沒有 feature ${k}`);
       (dev().features ||= {})[k] = true;
       return undefined;
     }],
@@ -3028,6 +3035,7 @@ export function iosSession(getDev, getState, who = null) {
     ...NXQ.sub,
     ...NXE.sub,
     ...NXV.sub,
+    ...NXEV.sub,
     if: IF,
     vlan: [
       ...NXV.vlan,
@@ -3856,7 +3864,10 @@ export function iosSession(getDev, getState, who = null) {
       ['redistribute <...>', ([r]) => viaBgp(['redistribute', ...String(r).split(/\s+/)])],
     ],
     nxbgpnbr: [
-      ['address-family ipv4 [...]', () => { S.mode = 'nxbgpnbraf'; return undefined; }],
+      ...NXEV.nbr,
+      ['address-family ipv4 [...]', () => { const n = (dev().bgp.neighbors || []).find((x) => x.ip === S.cur); if (n) { delete n.afNone; delete n.v4; } S.mode = 'nxbgpnbraf'; return undefined; }],
+      // 剛建立的鄰居先記著「還沒有進過 address-family」：第一個進的是 l2vpn evpn 的話，這個鄰居就只交換 EVPN 的路由
+      ['remote-as <asn>', ([asn]) => { const had = (dev().bgp.neighbors || []).some((x) => x.ip === S.cur); const r = viaBgp(['neighbor', S.cur, 'remote-as', asn]); const n = (dev().bgp.neighbors || []).find((x) => x.ip === S.cur); if (!had && n) n.afNone = true; return r; }],
       ...['remote-as <asn>', 'description <...>', 'update-source <...>', 'ebgp-multihop <n>', 'shutdown', 'allowas-in [...]', 'next-hop-self', 'route-reflector-client', 'send-community [...]', 'default-originate', 'route-map <name> <dir>', 'prefix-list <name> <dir>', 'weight <n>']
         .map((pat) => [pat, (args) => viaBgp(['neighbor', S.cur, ...pat.split(' ').filter((w) => !/^[<[]/.test(w)), ...args.filter((x) => x != null && x !== '').flatMap((x) => String(x).split(/\s+/))])]),
       ['bfd', () => viaBgp(['neighbor', S.cur, 'fall-over', 'bfd'])],
@@ -3877,6 +3888,7 @@ export function iosSession(getDev, getState, who = null) {
       ['bestpath as-path multipath-relax', () => { dev().bgp.relax = true; }],
       ['no bestpath as-path multipath-relax', () => { delete dev().bgp.relax; }],
       ...GIR.bgp,
+      ...NXEV.bgp,
       ['neighbor <ip>', ([ip]) => { if (parseIp(ip) == null) return err('用法：neighbor <IP 位址>'); if (!isNexus(dev())) return err(`% Incomplete command.（IOS 的寫法是 neighbor ${ip} remote-as <AS>）`); enter('nxbgpnbr', ip); return undefined; }],
       ['bgp router-id <ip>', ([ip]) => (parseIp(ip) == null ? err('用法：bgp router-id <A.B.C.D>') : void (dev().bgp.rid = ip))],
       ['no bgp router-id [...]', () => { delete dev().bgp.rid; }],
@@ -4011,11 +4023,12 @@ export function iosSession(getDev, getState, who = null) {
       ['set metric-type <t>', ([t]) => { const v = /^(type-?1|internal)$/i.test(t) ? 1 : /^(type-?2|external)$/i.test(t) ? 2 : null; return v ? rm((e) => { e.set.metricType = v; }) : err('用法：set metric-type type-1 | type-2'); }],
       ['set tag <n>', ([n]) => (/^\d+$/.test(n) ? rm((e) => { e.set.tag = +n; }) : err('用法：set tag <數字>'))],
       ['set ip default next-hop <...>', ([list]) => { const v = list.split(/\s+/); return v.every((x) => parseIp(x) != null) ? rm((e) => { e.set.defNh = v; }) : err('用法：set ip default next-hop <IP> [<IP> …]'); }],
+      ['set ip next-hop unchanged', () => rm((e) => { e.set.nhUnch = true; delete e.set.nh; })],
       ['set ip next-hop <...>', ([list]) => {
         const v = list.split(/\s+/).filter((x) => !/^(verify-availability|recursive)$/i.test(x));
         return v.length && v.every((x) => parseIp(x) != null) ? rm((e) => { e.set.nh = v; }) : err('用法：set ip next-hop <IP> [<IP> …]（下一站要是直連網段上的位址）');
       }],
-      ['no set ip next-hop [...]', () => rm((e) => { delete e.set.nh; })],
+      ['no set ip next-hop [...]', () => rm((e) => { delete e.set.nh; delete e.set.nhUnch; })],
       ['no set ip default next-hop [...]', () => rm((e) => { delete e.set.defNh; })],
       ['no set [...]', () => rm((e) => { e.set = {}; })],
       ['description [...]', () => undefined],
@@ -4534,6 +4547,7 @@ export function iosSession(getDev, getState, who = null) {
     if (match(tok, 'exit') && (S.mode === 'nxbgpnbr' || S.mode === 'nxbgpaf')) { S.mode = 'bgp'; S.cur = null; return done(false); }
     if (match(tok, 'exit') && NXQ_UP[S.mode]) { const [pm, pc] = NXQ_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && NXV_UP[S.mode]) { const [pm, pc] = NXV_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
+    if (match(tok, 'exit') && NXEV_EXIT[S.mode]) { const [pm, pc] = NXEV_EXIT[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && S.mode === 'pmapc') { S.mode = 'pmap'; S.cur = { pm: S.cur.pm }; return done(false); }
     if (match(tok, 'exit') && S.mode === 'ipmapc') { S.mode = 'ipmap'; S.cur = { pm: S.cur.pm }; return done(false); }
     if (match(tok, 'exit') && S.mode === 'kckey') { S.mode = 'keychain'; S.cur = S.cur.chain; return done(false); }
@@ -4565,7 +4579,7 @@ export function iosSession(getDev, getState, who = null) {
     let res = trySub ? run(SUB[S.mode], tok, out) : { hit: false };
     let viaSub = res.hit;
     // 巢狀的子模式不認得的指令，先往上一層找（例如貼上設定時 log config 底下接著 archive 的 path）
-    const UP = { ...NXQ_UP, ...NXV_UP, nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
+    const UP = { ...NXQ_UP, ...NXV_UP, ...NXEV_UP, nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
     if (!res.hit && trySub && UP[S.mode]) {
       const [pm, pc] = UP[S.mode], prev = S.mode, prevCur = S.cur;
       S.mode = pm; S.cur = pc(prevCur);
@@ -5055,6 +5069,7 @@ function nxBgpLines(dev) {
   for (const r of b.redist || []) o.push('   ' + redistLine(r, 'bgp'));
   if (b.maxPaths) o.push(`    maximum-paths ${b.maxPaths}`);
   if (b.maxPathsIbgp) o.push(`    maximum-paths ibgp ${b.maxPathsIbgp}`);
+  o.push(...bgpEvpnLines(b));
   for (const n of b.neighbors) {
     const us = n.updSrc && dev.ifaces.find((x) => x.id === n.updSrc);
     o.push(`  neighbor ${n.ip}`, `    remote-as ${n.remoteAs}`);
@@ -5063,6 +5078,8 @@ function nxBgpLines(dev) {
     if (n.multihop) o.push(`    ebgp-multihop ${n.multihop}`);
     if (n.bfd) o.push('    bfd');
     if (n.shut) o.push('    shutdown');
+    o.push(...nbrEvpnLines(n));
+    if (n.v4 === false) continue; // 只有 l2vpn evpn 的鄰居（overlay 專用）
     o.push('    address-family ipv4 unicast');
     if (n.allowAs) o.push(`      allowas-in ${n.allowAs}`);
     if (n.nhSelf) o.push('      next-hop-self');
@@ -5099,7 +5116,10 @@ export function runningConfig(state, dev) {
   if (isStack(dev)) o.push(...dev.stack.members.map((m) => `switch ${m.num} provision c9300-24t`), '!'); // 堆疊：每台成員的型號
   // NX-OS：feature 與 vPC domain
   const feats = Object.keys(dev.features || {}).filter((k) => dev.features[k]).sort();
+  if (dev.nvEvpn) o.push('nv overlay evpn');
   if (feats.length) o.push(...feats.map((f) => `feature ${f}`), '!');
+  else if (dev.nvEvpn) o.push('!');
+  if (dev.anycastMac) o.push(`fabric forwarding anycast-gateway-mac ${dotMac(dev.anycastMac)}`, '!');
   if (dev.vpc && dev.vpc.domain != null) {
     const v = dev.vpc, ka = v.keepalive || {};
     o.push(`vpc domain ${v.domain}`, ...(+v.prio ? [` role priority ${+v.prio}`] : []),
@@ -5354,6 +5374,7 @@ export function runningConfig(state, dev) {
     else if (i.bind.t === 'dialer') l.push(...(i.dialer.negotiated ? [' ip address negotiated'] : [' no ip address']));
     else if (i.ip && parseMask(i.mask) != null) l.push(vst === 'ctx' || isNexus(dev) ? ` ip address ${i.ip}/${parseMask(i.mask)}` : ` ip address ${i.ip} ${fmtMask(parseMask(i.mask))}`);
     else l.push(' no ip address');
+    if (i.anycast) l.push(' fabric forwarding mode anycast-gateway');
     if (i.mpls) l.push(' mpls ip');
     if (i.nvi) l.push(' ip nat enable');
     else if (anyNat) l.push(natOut(i) ? ' ip nat outside' : i.ip || i.mode !== 'static' ? ' ip nat inside' : null);
@@ -5616,7 +5637,7 @@ export function runningConfig(state, dev) {
     if (r.auto === false) o.push(' no auto-summary');
     o.push('!');
   }
-  if (isNexus(dev)) o.push(...nveLines(dev)); // VXLAN 的通道端點
+  if (isNexus(dev)) o.push(...nveLines(dev), ...evpnLines(dev)); // VXLAN 的通道端點、EVPN 的實例
   if (dev.bgp && dev.bgp.asn) {
     const b = dev.bgp;
     if (isNexus(dev)) o.push(...nxBgpLines(dev), '!');
@@ -5762,6 +5783,7 @@ export function runningConfig(state, dev) {
       if (e.set.tag != null) o.push(` set tag ${e.set.tag}`);
       if (e.set.comm) o.push(` set community ${e.set.comm.length ? e.set.comm.join(' ') : 'none'}${e.set.commAdd ? ' additive' : ''}`);
       if ((e.set.nh || []).length) o.push(` set ip next-hop ${e.set.nh.join(' ')}`);
+      if (e.set.nhUnch) o.push(' set ip next-hop unchanged');
       if ((e.set.defNh || []).length) o.push(` set ip default next-hop ${e.set.defNh.join(' ')}`);
     }
   }

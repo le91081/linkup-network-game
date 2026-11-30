@@ -80,6 +80,8 @@ export const ephPort = (dev, n) => 32768 + ((n * 7919) % 28232);
 
 export function ifaceMac(dev, i) {
   const b = i.bind;
+  // anycast gateway：每台 Leaf 的這個 VLAN 介面用同一個虛擬 MAC（主機搬到哪一台底下，閘道的 MAC 都不變）
+  if (b.t === 'svi' && i.anycast && dev.anycastMac) return dev.anycastMac;
   if (b.t === 'port' || b.t === 'sub') return macOf(dev.id, b.port, dev.model, Math.max(0, dev.ports.findIndex((p) => p.id === b.port)));
   if (b.t === 'wlan') return macOf(dev.id, 'wlan', dev.model, dev.ports.length);
   return macOf(dev.id, 'br', dev.model);

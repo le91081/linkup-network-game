@@ -7702,9 +7702,9 @@ console.log('\n大型資料中心：VXLAN（VTEP、VNI、ingress replication、u
       && cli('l2', ['no shutdown', 'source-interface loopback0']) === '' && s.devices.l2.nve.lo === 0,
       'interface nve1：預設是 shutdown；source-interface 只收 Loopback');
     cli('l2', ['member vni 10050']);
-    ok(prompt('l2') === 'Leaf-2(config-if-nve-vni)#' && /要搭配 BGP EVPN/.test(cli('l2', ['ingress-replication protocol bgp'])) && /要搭配 BGP EVPN/.test(cli('l2', ['suppress-arp'])) && /還沒有 BGP EVPN/.test(cli('l2', ['host-reachability protocol bgp']))
-      && /還沒有 L3VNI/.test(cli('l2', ['member vni 50001 associate-vrf'])),
-      'EVPN 才有的指令（ingress-replication protocol bgp、suppress-arp、host-reachability、associate-vrf）會說明還沒有');
+    ok(prompt('l2') === 'Leaf-2(config-if-nve-vni)#' && /要搭配 BGP EVPN/.test(cli('l2', ['ingress-replication protocol bgp'])) && /要搭配 BGP EVPN/.test(cli('l2', ['suppress-arp'])) && /先在全域設定 nv overlay evpn/.test(cli('l2', ['host-reachability protocol bgp']))
+      && /還沒有 L3VNI/.test(cli('l2', ['member vni 50001 associate-vrf'])) && !s.devices.l2.nve.hostBgp && s.devices.l2.nve.members[0].ir == null,
+      'EVPN 的指令（ingress-replication protocol bgp、suppress-arp、host-reachability）要先有 nv overlay evpn 與 host-reachability；associate-vrf 會說明還沒有');
     cli('l2', ['member vni 10050', 'ingress-replication protocol static']);
     ok(prompt('l2') === 'Leaf-2(config-if-nve-vni-ingr-rep)#' && /用法：peer-ip/.test(cli('l2', ['peer-ip abc'])) && cli('l2', ['peer-ip 10.255.1.1', 'peer-ip 10.255.1.1', 'peer-ip 10.255.1.9', 'no peer-ip 10.255.1.9']) === '' && s.devices.l2.nve.members[0].peers.join() === '10.255.1.1',
       'ingress-replication protocol static 底下用 peer-ip 列對端（重複的不會多一筆，no peer-ip 拿掉）');
@@ -7804,6 +7804,246 @@ console.log('\n大型資料中心：VXLAN（VTEP、VNI、ingress replication、u
     ok(T.ping('h1', '10.50.0.2').ok && T.ping('h2', '10.50.0.3').ok && T.ping('h3', '10.50.0.1').ok && !dom.storm && dom.filter((e) => e.dev === 'h2' || e.dev === 'h3').length === 2
       && /^nve1 +10\.255\.1\.2 +Up/m.test(T.cli('v1', ['show nve peers'])) && /^nve1 +10\.255\.1\.3 +Up/m.test(T.cli('v1', ['show nve peers'])),
       '三台 VTEP 互相列對端：每台主機都互通，廣播到每一台各一份，不會被當成迴圈（從 NVE 收到的不再送回 NVE）');
+  }
+}
+
+console.log('\n大型資料中心：BGP EVPN（Type-2 / Type-3、route-target、overlay 的鄰居、anycast gateway、ARP suppression）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { evpnMissing, evpnMacs } = await import('../src/engine/evpn.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const tools = (s) => {
+    const sessions = new Map();
+    const sess = (dv) => { if (!sessions.has(dv)) { sessions.set(dv, iosSession(() => s.devices[dv], () => s)); sessions.get(dv).exec('enable'); } return sessions.get(dv); };
+    const cli = (dv, lines) => lines.flatMap((l) => { const out = []; const r = iosRun({ state: s }, dv, sess(dv), l, (x) => out.push(x)); if (r && r.changed) settle(s); return out; }).join('\n');
+    const rc = (dv) => [].concat(runningConfig(s, s.devices[dv])).join('\n');
+    const ping = (from, ip, size) => transact(s, from, { proto: 'icmp', dst: parseIp(ip), ...(size ? { size, df: true } : {}) });
+    const via = (r) => [...new Set(r.hops.filter((h) => !h.reply && h.proto === 'icmp').map((h) => h.from))].join('>');
+    const peers = (dv, vni) => ((s.devices[dv].rt.nve || { vnis: [] }).vnis.find((x) => x.vni === vni) || { peers: [] }).peers;
+    const ups = (dv, vni) => peers(dv, vni).filter((p) => p.up).map((p) => fmtIp(p.ip)).sort().join(' ');
+    const miss = (dv, vni) => evpnMissing(s, s.devices[dv], vni).map((m) => m.dev + ':' + m.why).join(' | ');
+    return { cli, rc, ping, via, peers, ups, miss, prompt: (dv) => sess(dv).prompt() };
+  };
+  const FIX = ['configure terminal', 'evpn', 'vni 10010 l2', 'route-target both 65000:10010', 'vni 10020 l2', 'route-target both 65000:10020', 'end'];
+  const GW = ['configure terminal', 'fabric forwarding anycast-gateway-mac 0000.2222.3333', 'interface vlan 10', 'no shutdown', 'ip address 10.10.0.1/24', 'fabric forwarding mode anycast-gateway',
+    'interface vlan 20', 'no shutdown', 'ip address 10.20.0.1/24', 'fabric forwarding mode anycast-gateway', 'end'];
+  const fresh = () => { const lv = LEVELS.find((x) => x.id === 'l203'), s = lv.setup(); const ev = () => sim.evaluate(s, lv.objectives); return { lv, s, ...tools(s), passes: () => ev().map((r) => (r.pass ? 1 : 0)).join(''), why: (n) => ev()[n].reason || '' }; };
+  const fixed = () => { const x = fresh(); x.cli('l3', FIX); return x; };
+  const solved = () => { const x = fresh(); x.lv.solve(x.s); return x; };
+  const wave = (r) => JSON.stringify(r.hops.filter((h) => h.wave && h.proto === 'arp'));
+  {
+    // 指令與模式
+    const lv2 = LEVELS.find((x) => x.id === 'l202'), s0 = lv2.setup(), t0 = tools(s0);
+    ok(/先在全域設定 nv overlay evpn/.test(t0.cli('l1', ['configure terminal', 'evpn'])) && /先在全域設定 nv overlay evpn/.test(t0.cli('l1', ['router bgp 65101', 'address-family l2vpn evpn']))
+      && /先在全域設定 nv overlay evpn/.test(t0.cli('l1', ['neighbor 10.0.1.0', 'address-family l2vpn evpn'])) && /先在全域設定 nv overlay evpn/.test(t0.cli('l1', ['interface nve1', 'host-reachability protocol bgp'])) && /還沒有 nv overlay evpn/.test(t0.cli('l1', ['end', 'show bgp l2vpn evpn summary'])),
+      '沒有 nv overlay evpn 之前：evpn、address-family l2vpn evpn、host-reachability protocol bgp、show bgp l2vpn evpn 都不認得');
+    const { s, cli, rc, prompt } = fresh();
+    cli('l2', ['configure terminal', 'router bgp 65102', 'address-family l2vpn evpn']);
+    const p1 = prompt('l2');
+    cli('l2', ['neighbor 10.255.0.1', 'address-family l2vpn evpn']);
+    const p2 = prompt('l2');
+    cli('l2', ['exit']);
+    const p3 = prompt('l2');
+    cli('l2', ['exit', 'exit', 'evpn']);
+    const p4 = prompt('l2');
+    cli('l2', ['vni 10010 l2']);
+    const p5 = prompt('l2');
+    cli('l2', ['exit']);
+    ok(p1 === 'Leaf-2(config-router-af)#' && p2 === 'Leaf-2(config-router-neighbor-af)#' && p3 === 'Leaf-2(config-router-neighbor)#' && p4 === 'Leaf-2(config-evpn)#' && p5 === 'Leaf-2(config-evpn-evi)#' && prompt('l2') === 'Leaf-2(config-evpn)#',
+      '提示字元：config-router-af、config-router-neighbor-af（exit 回到 neighbor）、config-evpn、config-evpn-evi');
+    const vn = () => s.devices.l2.evpn.vnis.find((x) => x.vni === 10010);
+    cli('l2', ['vni 10010 l2', 'no route-target import 65000:10010', 'no route-target export 65000:10010']);
+    const auto = vn().imp.join() + '/' + vn().exp.join();
+    cli('l2', ['route-target both 65000:10010']);
+    const manual = vn().imp.join() + '/' + vn().exp.join();
+    cli('l2', ['route-target import auto']);
+    ok(auto === 'auto/auto' && manual === '65000:10010/65000:10010' && vn().imp.join() === '65000:10010,auto' && /用法：route-target/.test(cli('l2', ['route-target both abc'])) && /用法：rd auto/.test(cli('l2', ['rd 5']))
+      && cli('l2', ['no route-target import auto', 'rd 10.255.1.2:777']) === '' && /^ {2}vni 10010 l2\n {4}rd 10\.255\.1\.2:777\n {4}route-target import 65000:10010\n {4}route-target export 65000:10010$/m.test(rc('l2')),
+      'route-target：全部拿掉就回到 auto；手動指定一個會把 auto 換掉；both 是 import 加 export；rd 可以手動指定');
+    cli('l2', ['rd auto', 'end', 'configure terminal', 'router bgp 65102', 'neighbor 10.255.0.1', 'address-family l2vpn evpn', 'send-community']);
+    const both = /^ {4}address-family l2vpn evpn\n {6}send-community\n {6}send-community extended$/m.test(rc('l2'));
+    cli('l2', ['no send-community extended']);
+    const std = s.devices.l2.bgp.neighbors.find((n) => n.ip === '10.255.0.1').evpn.sendComm;
+    ok(both && std === 'standard' && /EVPN 要 send-community extended/.test(cli('l2', ['send-community'])) && cli('l2', ['send-community extended', 'no send-community']) === '' && s.devices.l2.bgp.neighbors.find((n) => n.ip === '10.255.0.1').evpn.sendComm === 'extended',
+      'send-community 與 send-community extended 是兩行，可以同時存在；只有一般的那一行會提醒');
+    ok(/沒有 rewrite-evpn-rt-asn/.test(cli('l2', ['rewrite-evpn-rt-asn'])) && /不要 next-hop-self/.test(cli('l2', ['next-hop-self'])) && /只能設在 iBGP/.test(cli('l2', ['route-reflector-client'])) && /還不存在/.test(cli('l2', ['route-map NOPE out']))
+      && cli('l2', ['no route-map NOPE out', 'allowas-in', 'disable-peer-as-check']) === '' && /^ {6}allowas-in 3\n {6}disable-peer-as-check\n {6}send-community extended$/m.test(rc('l2')) && cli('l2', ['no allowas-in', 'no disable-peer-as-check', 'end']) === '',
+      'neighbor 底下的 l2vpn evpn：allowas-in、disable-peer-as-check、route-map；rewrite-evpn-rt-asn 與 next-hop-self 會說明');
+    // 新的鄰居：第一個 address-family 是 l2vpn evpn → 只交換 EVPN 的路由
+    cli('l2', ['configure terminal', 'router bgp 65102', 'neighbor 10.255.0.9', 'remote-as 65000', 'address-family l2vpn evpn', 'send-community extended', 'end']);
+    const n9 = () => s.devices.l2.bgp.neighbors.find((n) => n.ip === '10.255.0.9');
+    const only = n9().v4 === false && /^ {2}neighbor 10\.255\.0\.9\n {4}remote-as 65000\n {4}address-family l2vpn evpn\n {6}send-community extended\n(?! {4}address-family ipv4)/m.test(rc('l2'));
+    cli('l2', ['configure terminal', 'router bgp 65102', 'neighbor 10.255.0.9', 'address-family ipv4 unicast', 'end']);
+    const v4 = n9().v4 === undefined && /^ {2}neighbor 10\.255\.0\.9\n {4}remote-as 65000\n {4}address-family l2vpn evpn\n {6}send-community extended\n {4}address-family ipv4 unicast$/m.test(rc('l2'));
+    cli('l2', ['configure terminal', 'router bgp 65102', 'neighbor 10.255.0.8', 'remote-as 65000', 'end']);
+    ok(only && v4 && s.devices.l2.bgp.neighbors.find((n) => n.ip === '10.255.0.8').v4 === undefined && /^ {2}neighbor 10\.255\.0\.8\n {4}remote-as 65000\n {4}address-family ipv4 unicast$/m.test(rc('l2')),
+      '剛建立的鄰居第一個進的是 address-family l2vpn evpn：這個鄰居只交換 EVPN 的路由；再進 ipv4 unicast 才兩種都有；沒有進過任何一個的照舊');
+    ok(/先在全域設定 anycast gateway 的 MAC/.test(cli('l2', ['configure terminal', 'interface vlan 10', 'fabric forwarding mode anycast-gateway'])) && /用法：fabric forwarding anycast-gateway-mac/.test(cli('l2', ['fabric forwarding anycast-gateway-mac 12345']))
+      && /不能用群播/.test(cli('l2', ['fabric forwarding anycast-gateway-mac 0100.5e00.0001'])) && cli('l2', ['fabric forwarding anycast-gateway-mac 0000.2222.3333']) === '' && /不是 VLAN 介面/.test(cli('l2', ['interface ethernet 1/1', 'fabric forwarding mode anycast-gateway']))
+      && cli('l2', ['interface vlan 10', 'ip address 10.10.0.1/24', 'fabric forwarding mode anycast-gateway', 'end']) === '' && /^fabric forwarding anycast-gateway-mac 0000\.2222\.3333$/m.test(rc('l2')) && /^interface Vlan10\n ip address 10\.10\.0\.1\/24\n fabric forwarding mode anycast-gateway$/m.test(rc('l2')),
+      'anycast gateway：先有全域的虛擬 MAC 才能設模式；只能設在 VLAN 介面；running-config 兩行都在');
+    cli('l2', ['configure terminal']);
+    ok(cli('l2', ['feature fabric forwarding', 'route-map T permit 10', 'set ip next-hop unchanged', 'end']) === '' && /^route-map T permit 10\n set ip next-hop unchanged$/m.test(rc('l2')) && s.devices.l2.routeMaps.T[0].set.nhUnch === true,
+      'route-map 的 set ip next-hop unchanged；feature fabric forwarding 可以打（Nexus 9000 不需要）');
+    const r1 = rc('l1');
+    ok(/^nv overlay evpn\nfeature bgp\n/m.test(r1) && /^interface nve1\n no shutdown\n host-reachability protocol bgp\n source-interface loopback0\n member vni 10010\n {2}ingress-replication protocol bgp\n member vni 10020\n {2}ingress-replication protocol bgp\n!\nevpn\n {2}vni 10010 l2\n {4}rd auto\n {4}route-target import 65000:10010\n {4}route-target export 65000:10010\n/m.test(r1)
+      && /^ {2}neighbor 10\.255\.0\.1\n {4}remote-as 65000\n {4}update-source Loopback0\n {4}ebgp-multihop 3\n {4}address-family l2vpn evpn\n {6}send-community extended\n {2}neighbor 10\.255\.0\.2$/m.test(r1)
+      && /^ {2}address-family l2vpn evpn\n {4}retain route-target all\n/m.test(rc('s1')) && /^ {6}send-community extended\n {6}route-map NH-UNCHANGED out$/m.test(rc('s1')),
+      'running-config：nv overlay evpn 在最前面，interface nve1、evpn、overlay 的鄰居（只有 l2vpn evpn）、Spine 的 retain route-target all 與 route-map');
+    const sec = cli('l1', ['show running-config | section l2vpn']);
+    ok(/^router bgp 65101\n {4}address-family l2vpn evpn\n {6}send-community extended\n {4}address-family l2vpn evpn\n {6}send-community extended$/.test(sec) && /^Internet +10\.255\.1\.1 /m.test(cli('l1', ['show ip arp'])),
+      '| section：符合的那一行底下縮排更深的也列出來；show ip arp（NX-OS 的寫法）');
+    cli('l3', ['configure terminal', 'no nv overlay evpn', 'end']);
+    ok(!s.devices.l3.nvEvpn && !s.devices.l3.evpn && !s.devices.l3.nve.hostBgp && s.devices.l3.nve.members.every((m) => m.ir == null) && s.devices.l3.bgp.neighbors.every((n) => !n.evpn) && !/l2vpn|host-reachability|^evpn/m.test(rc('l3')),
+      'no nv overlay evpn：靠它的設定（evpn、l2vpn evpn、host-reachability、ingress-replication protocol bgp）跟著拿掉');
+  }
+  {
+    // 開場：overlay 的鄰居、Type-2 / Type-3、route-target 對不上
+    const { s, cli, ping, via, ups, miss, passes, why } = fresh();
+    const pe = (dv) => s.devices[dv].rt.bgp.peers;
+    ok(passes() === '00000000' && /route-target 對不上：Leaf-3 匯出的是 65103:10010，Leaf-1 的 VNI 10010 匯入的是 65000:10010/.test(why(1)) && /Leaf-1 還沒有設定 anycast gateway/.test(why(3)) && /還是繞出去了（經過 Spine-[12]、Leaf-1、Spine-[12]）/.test(why(4)),
+      '開場：八個目標都還沒過；原因分別是 route-target 對不上、還沒有 anycast gateway、封包繞到 Leaf-1');
+    ok(['l1', 'l2', 'l3'].every((d) => pe(d).length === 4 && pe(d).every((p) => p.state === 'Established')) && ['s1', 's2'].every((d) => pe(d).length === 6 && pe(d).every((p) => p.state === 'Established'))
+      && pe('l1').filter((p) => p.v4 === false && p.evpn && p.pfx === 0).map((p) => p.ip).join() === '10.255.0.1,10.255.0.2' && !s.rt.pending.some((p) => p.kind === 'bgp'),
+      'overlay 的鄰居建在 loopback 之間（eBGP multihop）：往對方 loopback 的路是 underlay 的 BGP 學到的，也建得起來；它們不交換 IPv4 的路由');
+    const up0 = pe('l2').find((p) => p.ip === '10.255.0.1').up;
+    s.clock += 400; sim.recompute(s); sim.recompute(s);
+    const up1 = pe('l2').find((p) => p.ip === '10.255.0.1').up;
+    s.clock += 400; sim.recompute(s);
+    ok(up1 === up0 + 400 && pe('l2').find((p) => p.ip === '10.255.0.1').up === up0 + 800 && pe('l2').every((p) => p.state === 'Established') && !s.rt.pending.some((p) => p.kind === 'bgp') && ups('l2', 10010) === '10.255.1.1',
+      '過了十幾分鐘再算：overlay 的鄰居沒有斷過（Up 的時間一直累加）');
+    const sum2 = cli('l2', ['show ip bgp summary']);
+    ok(/^10\.0\.1\.2 +4 +65000 .* 3$/m.test(sum2) && !/^10\.255\.0\.1 /m.test(sum2) && /10\.255\.0\.1、10\.255\.0\.2 底下只有 address-family l2vpn evpn/.test(sum2),
+      'show ip bgp summary 只列有 IPv4 的鄰居，另外提醒 overlay 的那兩個看 show bgp l2vpn evpn summary');
+    const sum3 = cli('l3', ['show bgp l2vpn evpn summary']);
+    ok(/^BGP summary information for VRF default, address family L2VPN EVPN$/m.test(sum3) && /^Neighbor +V +AS MsgRcvd MsgSent +TblVer +InQ OutQ Up\/Down +State\/PfxRcd$/m.test(sum3) && /^10\.255\.0\.1 +4 65000 +\d+ +\d+ +\d+ +0 +0 \d\d:\d\d:\d\d 0$/m.test(sum3)
+      && /鄰居關係是 Established，但沒有留下任何路由/.test(sum3) && /config peers 2, capable peers 2/.test(sum3),
+      'Leaf-3 的 show bgp l2vpn evpn summary：兩個鄰居都是 Established，收到的卻是 0');
+    const np3 = cli('l3', ['show nve peers']);
+    ok(ups('l3', 10010) === '' && ups('l1', 10010) === '10.255.1.2' && ups('l2', 10020) === '10.255.1.1' && /VNI 10010：沒有 Leaf-1 的路由 —— route-target 對不上：Leaf-1 匯出的是 65000:10010，Leaf-3 的 VNI 10010 匯入的是 65103:10010/.test(np3)
+      && /l3:route-target 對不上：Leaf-3 匯出的是 65103:10020/.test(miss('l2', 10020)),
+      'Leaf-3 的 route-target 是 auto（65103:<VNI>）：它看不到別人、別人也看不到它，show nve peers 說明兩邊各是什麼');
+    const r = ping('web', '10.20.0.11');
+    ok(r.ok && /^web>l2>s[12]>l1>s[12]$/.test(via(r)) && /^db1>l2>s[12]>l1>s[12]$/.test([...new Set(r.hops.filter((h) => h.reply && h.proto === 'icmp').map((h) => h.from))].join('>')),
+      '閘道只在 Leaf-1：Web-VM 到同一台 Leaf 底下的 DB-1，去程與回程都繞到 Leaf-1');
+    const t1 = cli('l1', ['show bgp l2vpn evpn']), web = s.devices.web.ifaces[0].rt.mac.replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.'), webRx = web.replace(/\./g, '\\.');
+    ok(/^Route Distinguisher: 10\.255\.1\.1:32777 {4}\(L2VNI 10010\)$/m.test(t1) && /^Route Distinguisher: 10\.255\.1\.2:32777$/m.test(t1) && new RegExp(`^\\*>e\\[2\\]:\\[0\\]:\\[0\\]:\\[48\\]:\\[${webRx}\\]:\\[0\\]:\\[0\\.0\\.0\\.0\\]/216\\n {22}10\\.255\\.1\\.2 +0 65000 65102 i$`, 'm').test(t1)
+      && /^\*>e\[3\]:\[0\]:\[32\]:\[10\.255\.1\.2\]\/88\n {22}10\.255\.1\.2 +0 65000 65102 i\n\* e {19}10\.255\.1\.2 +0 65000 65102 i$/m.test(t1) && /^\*>l\[3\]:\[0\]:\[32\]:\[10\.255\.1\.1\]\/88\n {22}10\.255\.1\.1 +100 +32768 i$/m.test(t1) && !/10\.255\.1\.3/.test(t1),
+      'show bgp l2vpn evpn：自己的 RD 底下有 L2VNI、Type-3 是每台 VTEP、Type-2 是主機的 MAC；下一站是原本那台 Leaf（不是 Spine），兩台 Spine 各送來一份');
+    const l2r = cli('l1', ['show l2route evpn mac all']), mt = cli('l1', ['show mac address-table']);
+    ok(new RegExp(`^10 +${webRx} BGP +10\\.255\\.1\\.2$`, 'm').test(l2r) && /^20 +[0-9a-f.]+ BGP +10\.255\.1\.2$/m.test(l2r) && new RegExp(`^ +10 +${webRx} +DYNAMIC +nve1\\(10\\.255\\.1\\.2\\)$`, 'm').test(mt)
+      && !Object.values(s.dyn.mac.l1 || {}).some((e) => String(e.port).startsWith('nve1(')) && evpnMacs(s, s.devices.l1).length === 2,
+      '遠端的 MAC 是 BGP 告知的（show l2route evpn mac all 的 Prod 是 BGP），MAC 位址表學在 nve1(那台 VTEP)；不是從封包學的');
+    const s1t = cli('s1', ['show bgp l2vpn evpn']);
+    ok(/^Route Distinguisher: 10\.255\.1\.3:32787$/m.test(s1t) && /^\*>e\[3\]:\[0\]:\[32\]:\[10\.255\.1\.3\]\/88\n {22}10\.255\.1\.3 +0 65103 i$/m.test(s1t) && !/L2VNI/.test(s1t) && /^10\.255\.1\.3 +4 65103 .* 2$/m.test(cli('s1', ['show bgp l2vpn evpn summary'])),
+      'Spine 不是 VTEP（沒有自己的 L2VNI），但 retain route-target all 讓它留著每一台 Leaf 的路由');
+    ok(/^nve1 +10010 +UnicastBGP +Up +CP +L2 \[10\]$/m.test(cli('l2', ['show nve vni'])) && /^nve1 +10\.255\.1\.1 +Up +CP +\d\d:\d\d:\d\d [0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}$/m.test(cli('l2', ['show nve peers']))
+      && /^Interface VNI +Replication List +Source +Up Time$/m.test(cli('l2', ['show nve vni ingress-replication'])) && /^nve1 +10020 +10\.255\.1\.1 +BGP-IMET \d\d:\d\d:\d\d$/m.test(cli('l2', ['show nve vni ingress-replication']))
+      && /^ Host Learning Mode: Control-Plane$/m.test(cli('l2', ['show nve interface'])) && /^ Local Router MAC: [0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}$/m.test(cli('l2', ['show nve interface'])),
+      'show nve vni 是 UnicastBGP / CP、show nve peers 的 LearnType 是 CP、ingress-replication 的來源是 BGP-IMET、學習模式是 Control-Plane');
+    // 最後一段就是拆封裝的那台 VTEP（目的地是它的 VLAN 介面）：實體埠看封裝之後的大小
+    const big0 = ping('web', '10.20.0.11', 1472);
+    cli('l1', ['configure terminal', 'interface ethernet 1/49-50', 'mtu 1500', 'end']);
+    const big1 = ping('web', '10.20.0.11', 1472);
+    ok(big0.ok && !big1.ok && /VXLAN 封裝之後多了 50/.test(big1.reason) && /Leaf-1/.test(big1.reason) && ping('web', '10.20.0.11', 1422).ok,
+      '裝滿的封包送到遠端 VTEP 上的閘道：underlay 是 9216 會過；那台的上行改回 1500 就被丟，訊息說明是封裝多出來的');
+  }
+  {
+    // 修好 route-target，再試各種設錯的情況
+    const a = fixed();
+    ok(a.passes() === '01100100' && ['l1', 'l2', 'l3'].every((d) => a.ups(d, 10010).split(' ').length === 2 && a.ups(d, 10020).split(' ').length === 2) && a.ping('web', '10.20.0.12').ok && /^web>l2>s[12]>l1>s[12]>l3$/.test(a.via(a.ping('web', '10.20.0.12'))),
+      'Leaf-3 的 route-target 改成 65000:<VNI>：三台互相看得到，Web-VM 連得到 DB-2（還是先繞到 Leaf-1）');
+    const b = fixed();
+    b.cli('l3', ['configure terminal', 'router bgp 65103', 'neighbor 10.255.0.1', 'address-family l2vpn evpn', 'no send-community extended', 'exit', 'exit', 'neighbor 10.255.0.2', 'address-family l2vpn evpn', 'no send-community extended', 'end']);
+    ok(b.ups('l3', 10020) === '10.255.1.1 10.255.1.2' && b.ups('l2', 10020) === '10.255.1.1' && /Leaf-3 送給 Spine-1 的時候沒有帶 route-target（它是 extended community）：Leaf-3 的 neighbor 10\.255\.0\.1 → address-family l2vpn evpn 底下要 send-community extended/.test(b.cli('l2', ['show nve peers']))
+      && !b.ping('web', '10.20.0.12').ok,
+      'Leaf-3 少了 send-community extended：它收得到別人的路由，別人卻不知道它的要匯入哪裡（單向），所以還是不通');
+    const c = fixed();
+    for (const k of ['s1', 's2']) c.cli(k, ['configure terminal', 'router bgp 65000', 'address-family l2vpn evpn', 'no retain route-target all', 'end']);
+    const none = c.ups('l2', 10010) === '' && /路由送到 Spine-1 就被丟了：Spine-1 自己沒有任何 VNI 匯入這個 route-target/.test(c.cli('l2', ['show nve peers'])) && /0 network entries and 0 paths/.test(c.cli('s1', ['show bgp l2vpn evpn summary']));
+    c.cli('s2', ['configure terminal', 'router bgp 65000', 'address-family l2vpn evpn', 'retain route-target all', 'end']);
+    ok(none && c.ups('l2', 10010) === '10.255.1.1 10.255.1.3' && c.ping('web', '10.10.0.11').ok,
+      'Spine 沒有 retain route-target all：自己沒有 VNI，收到的路由全丟，沒有人收得到；只要一台 Spine 有就通');
+    const d = fixed();
+    for (const k of ['s1', 's2']) d.cli(k, ['configure terminal', 'router bgp 65000', ...[1, 2, 3].flatMap((n) => [`neighbor 10.255.1.${n}`, 'address-family l2vpn evpn', 'no route-map NH-UNCHANGED out', 'exit', 'exit']), 'end']);
+    const nh = d.cli('l2', ['show bgp l2vpn evpn vni-id 10010']), np = d.cli('l2', ['show nve peers']);
+    ok(d.ups('l2', 10010) === '' && /^\*>e\[3\]:\[0\]:\[32\]:\[10\.255\.1\.1\]\/88\n {22}10\.255\.0\.1 +0 65000 65101 i$/m.test(nh) && !/L2VNI 10020/.test(nh) && /BGP 說 Leaf-[13] 的下一站是 10\.255\.0\.1，但那是 Spine-1/.test(np) && /set ip next-hop unchanged/.test(np) && !d.ping('web', '10.10.0.11').ok,
+      'Spine 沒有 set ip next-hop unchanged：下一站變成 Spine，VXLAN 的封包會送到不是 VTEP 的設備；show nve peers 說明');
+    d.cli('s1', ['configure terminal', 'route-map EMPTY permit 10', 'router bgp 65000', 'neighbor 10.255.1.2', 'address-family l2vpn evpn', 'route-map NOPE out', 'end']);
+    ok(/Spine-[12] 往 Leaf-2 的 route-map NOPE 沒有放行/.test(d.miss('l2', 10010)) || d.ups('l2', 10010) === '', '參照了不存在的 route-map：那個方向什麼都不放行');
+    const e = fixed();
+    e.s.down = { s1: true }; settle(e.s);
+    const one = e.ups('l2', 10010) === '10.255.1.1 10.255.1.3' && e.ping('web', '10.20.0.12').ok && /^10\.255\.0\.1 +4 65000 +0 +0 +0 +0 +0 never +(Active|Idle)$/m.test(e.cli('l2', ['show bgp l2vpn evpn summary']));
+    e.s.down = { s1: true, s2: true }; settle(e.s);
+    ok(one && e.ups('l2', 10010) === '' && /l2vpn evpn 鄰居都還沒有建立/.test(e.miss('l2', 10010)), '一台 Spine 停掉：路由從另一台來，照樣通；兩台都停：鄰居全斷，對端清單是空的');
+    const f = fixed();
+    f.cli('l3', ['configure terminal', 'interface nve1', 'member vni 10020', 'no ingress-replication protocol bgp', 'end']);
+    const noIr = f.ups('l2', 10020) === '10.255.1.1' && /Leaf-3 的 member vni 10020 底下沒有 ingress-replication protocol bgp/.test(f.cli('l2', ['show nve peers']));
+    f.cli('l3', ['configure terminal', 'interface nve1', 'member vni 10020', 'ingress-replication protocol bgp', 'exit', 'no host-reachability protocol bgp', 'end']);
+    ok(noIr && /Leaf-3 的 nve1 沒有 host-reachability protocol bgp/.test(f.miss('l2', 10020)) && f.s.devices.l3.nve.members.every((m) => m.ir == null),
+      'member vni 少了 ingress-replication protocol bgp：別台不會把廣播送給它；拿掉 host-reachability protocol bgp：它不再發布任何 EVPN 路由');
+    // 每台 Leaf 用同一個 AS（Cisco 文件的 eBGP 範例）：Spine 要 disable-peer-as-check、Leaf 要 allowas-in
+    const g = fixed();
+    g.s.devices.l3.bgp.asn = 65102;
+    for (const k of ['s1', 's2']) for (const n of g.s.devices[k].bgp.neighbors) if (+n.remoteAs === 65103) n.remoteAs = 65102;
+    for (const k of ['l2', 'l3']) for (const n of g.s.devices[k].bgp.neighbors) if (n.v4 !== false) n.allowAs = 1;
+    settle(g.s);
+    const w1 = g.miss('l2', 10020);
+    for (const k of ['s1', 's2']) g.cli(k, ['configure terminal', 'router bgp 65000', ...[2, 3].flatMap((n) => [`neighbor 10.255.1.${n}`, 'address-family l2vpn evpn', 'disable-peer-as-check', 'exit', 'exit']), 'end']);
+    const w2 = g.miss('l2', 10020);
+    for (const k of ['l2', 'l3']) g.cli(k, ['configure terminal', 'router bgp 65102', ...[1, 2].flatMap((n) => [`neighbor 10.255.0.${n}`, 'address-family l2vpn evpn', 'allowas-in', 'exit', 'exit']), 'end']);
+    ok(/l3:Spine-[12] 沒有把它送給 Leaf-2：AS path 的第一個 AS 和 Leaf-2 的 AS 一樣/.test(w1) && /disable-peer-as-check/.test(w1) && /l3:Leaf-2 收到之後當成迴圈丟掉了/.test(w2) && /allowas-in/.test(w2)
+      && g.ups('l2', 10020) === '10.255.1.1 10.255.1.3' && g.ping('web', '10.20.0.12').ok,
+      '兩台 Leaf 用同一個 AS：Spine 不會把路由送給同一個 AS 的鄰居（disable-peer-as-check），Leaf 收到也會當成迴圈（allowas-in）；兩個都設了才通');
+  }
+  {
+    // anycast gateway
+    const { s, cli, ping, via, passes, why } = fixed();
+    for (const d of ['l2', 'l3']) cli(d, GW);
+    const r0 = ping('web', '10.20.0.11');
+    ok(r0.ok && r0.log.some((l) => /有 2 台設備都聲稱自己是 10\.10\.0\.1/.test(l.text)) && /Leaf-1 還沒有設定 anycast gateway/.test(why(3)),
+      'Leaf-2、Leaf-3 設成 anycast gateway，Leaf-1 還是一般的介面：它會回答別的機櫃的 ARP，同一個 IP 有兩台在搶');
+    cli('l1', ['configure terminal', 'fabric forwarding anycast-gateway-mac 0000.2222.4444', 'interface vlan 10', 'fabric forwarding mode anycast-gateway', 'end']);
+    const w20 = why(3);
+    cli('l1', ['configure terminal', 'interface vlan 20', 'fabric forwarding mode anycast-gateway', 'end']);
+    const wmac = why(3);
+    cli('l1', ['configure terminal', 'fabric forwarding anycast-gateway-mac 0000.2222.3333', 'end']);
+    const r1 = ping('web', '10.20.0.11'), r2 = ping('web', '10.20.0.12');
+    ok(/Leaf-1 的 Vlan20 還是一般的介面/.test(w20) && /Leaf-1 的 anycast gateway MAC 不是 0000\.2222\.3333/.test(wmac) && passes() === '01111110' && via(r1) === 'web>l2' && !r1.log.some((l) => /聲稱自己是/.test(l.text)) && /^web>l2>s[12]>l3$/.test(via(r2))
+      && s.dyn.arp.web[parseIp('10.10.0.1')].mac === '00:00:22:22:33:33' && s.dyn.arp.db2[parseIp('10.20.0.1')].mac === '00:00:22:22:33:33' && s.devices.l1.ifaces.find((i) => i.id === 'vlan10').rt.mac === '00:00:22:22:33:33',
+      '三台都是 anycast gateway：Web-VM 到 DB-1 在 Leaf-2 就轉好了，到 DB-2 直接送去 Leaf-3（不經過 Leaf-1）；每台主機看到的閘道 MAC 都是那個虛擬 MAC');
+    ok(ping('web', '10.10.0.1').ok && via(ping('db2', '10.10.0.11')).startsWith('db2>l3>s') && !Object.values(s.devices).some((d) => d.ifaces.some((i) => i.rt && i.rt.conflict)) && ping('app1', '10.20.0.12').ok,
+      '每台主機 ping 得到閘道（回答的是它接著的那台 Leaf）；三台同一個 IP 不會被當成位址衝突');
+    const mi2 = cli('l2', ['show l2route evpn mac-ip all']), mi3 = cli('l3', ['show l2route evpn mac-ip all']);
+    ok(/^10 +[0-9a-f.]+ HMM +10\.10\.0\.12 +N\/A$/m.test(mi2) && /^10 +[0-9a-f.]+ BGP +10\.10\.0\.12 +10\.255\.1\.2$/m.test(mi3) && /\[2\]:\[0\]:\[0\]:\[48\]:\[[0-9a-f.]+\]:\[32\]:\[10\.10\.0\.12\]\/272/.test(cli('l3', ['show bgp l2vpn evpn'])),
+      '閘道在每台 Leaf 上之後，Leaf 知道底下主機的 IP：Type-2 路由多一筆帶 IP 的（MAC-IP），別台從 BGP 學到');
+    s.down = { l1: true }; settle(s);
+    ok(ping('web', '10.20.0.12').ok && ping('web', '10.20.0.11').ok && ping('db2', '10.10.0.12').ok && !ping('web', '10.10.0.11').ok, 'Leaf-1 整台停掉：其他機櫃的閘道還在，照樣通（只有 Leaf-1 底下的 App-1 連不到）');
+    s.down = {}; settle(s);
+    // 只有一台是 anycast gateway、別台沒有閘道：別的機櫃問不到（anycast 的介面不回答從 VXLAN 進來的 ARP）
+    const x = fixed();
+    x.cli('l1', ['configure terminal', 'fabric forwarding anycast-gateway-mac 0000.2222.3333', 'interface vlan 10', 'fabric forwarding mode anycast-gateway', 'interface vlan 20', 'fabric forwarding mode anycast-gateway', 'end']);
+    const far = x.ping('web', '10.20.0.11');
+    ok(!far.ok && /ARP 沒有回應/.test(far.reason) && x.ping('app1', '10.10.0.1').ok && !x.ping('web', '10.10.0.1').ok, 'anycast gateway 的介面不回答從 VXLAN 進來的 ARP：只有 Leaf-1 有閘道時，別的機櫃的主機問不到它（Leaf-1 底下的照常）');
+  }
+  {
+    // ARP suppression
+    const { s, cli, ping } = solved();
+    ping('web', '10.20.0.12'); ping('app1', '10.20.0.12');
+    delete s.dyn.arp.app1[parseIp('10.10.0.12')];
+    const r0 = ping('app1', '10.10.0.12');
+    for (const d of ['l1', 'l2', 'l3']) cli(d, ['configure terminal', 'interface nve1', 'member vni 10010', 'suppress-arp', 'member vni 10020', 'suppress-arp', 'end']);
+    delete s.dyn.arp.app1[parseIp('10.10.0.12')];
+    const r1 = ping('app1', '10.10.0.12'), sc = cli('l1', ['show ip arp suppression-cache detail']);
+    ok(r0.ok && /"s[12]"/.test(wave(r0)) && !r0.log.some((l) => /ARP suppression/.test(l.text)) && r1.ok && !/"s[12]"/.test(wave(r1)) && r1.log.some((l) => /ARP suppression：Leaf-1 已經從 BGP EVPN 知道 10\.10\.0\.12 的 MAC（在 VTEP 10\.255\.1\.2 後面）/.test(l.text))
+      && /^app1>l1>s[12]>l2$/.test([...new Set(r1.hops.filter((h) => !h.reply && h.proto === 'icmp').map((h) => h.from))].join('>')),
+      'suppress-arp：App-1 問另一個機櫃的 Web-VM，Leaf-1 已經從 BGP 知道答案，直接代答，ARP 不再送過 Spine；封包照常送到');
+    ok(/^10\.10\.0\.12 +\d\d:\d\d:\d\d [0-9a-f.]+ +10 \(null\) +R +10\.255\.1\.2$/m.test(sc) && /^10\.10\.0\.11 +\d\d:\d\d:\d\d [0-9a-f.]+ +10 Ethernet1\/1 +L$/m.test(sc) && /^nve1 +10010 +UnicastBGP +Up +CP +L2 \[10\] +SA$/m.test(cli('l1', ['show nve vni']))
+      && /^ member vni 10010\n {2}suppress-arp\n {2}ingress-replication protocol bgp$/m.test([].concat(runningConfig(s, s.devices.l1)).join('\n')) && cli('l1', ['configure terminal', 'interface nve1', 'member vni 10010', 'no suppress-arp', 'end']).split('\n').length === 1 && !/^10\.10\./m.test(cli('l1', ['show ip arp suppression-cache detail'])),
+      'show ip arp suppression-cache detail：自己底下的是 L、BGP 告知的是 R（附那台 VTEP 的位址）；show nve vni 的旗標是 SA');
   }
 }
 

@@ -14,6 +14,7 @@ import { aclRules } from '../policy.js';
 import { TR_OFF } from './core.js';
 import { PBR_HITS, PROTO_NUM, QUIET, cidrList, denyLog, fmtDur, hash, hit, ipLen, selMatch, sess, sessId, vrfOf, isVlanSw, isTrunk } from './core.js';
 import { answerMac, arpTtl, floodPorts, l2Explore, learnPath, learns, macAgeOf, macKnown, reversed } from './l2.js';
+import { arpSuppressed } from '../evpn.js';
 import { daiBlock } from './auth.js';
 import { findTunnel } from './tunnels.js';
 import { ldpId, mplsOn } from '../mplsvpn.js';
@@ -799,12 +800,22 @@ export function forward(state, ctx, startId, pkt) {
     if (gl) tgt = gl.tgt;
     // 快取裡有、還沒過期、而且那個 MAC 現在仍然是這個 IP 的主人，才不用重新詢問
     const needArp = !(known && state.clock - known.t < arpTtl(dev) && (gl ? known.mac === gl.mac : cands.some((e) => answerMac(e, nh) === known.mac)));
+    // ARP suppression（VXLAN EVPN）：要問的主機在別台 VTEP 後面，而進來的這台 VTEP 已經從 BGP 的 Type-2 路由知道它的 MAC 與 IP
+    // → 這台直接代答，ARP 不必複製給每一台 VTEP。sup = { vtep, cut（路徑上進 VXLAN 之前有幾段）, via }
+    let sup = null;
+    if (needArp && tgt && !gl && !dai) {
+      const k = tgt.path.findIndex((h) => h.vx), h = k >= 0 ? tgt.path[k] : null, vtep = h ? state.devices[h.vx.a.dev] : null;
+      const hit = vtep ? arpSuppressed(state, vtep, h.vx.a.key, nh) : null;
+      if (hit) sup = { vtep, cut: k, via: hit.nh };
+    }
+    const near = sup ? eps.filter((e) => !e.path.some((h) => h.vx)) : eps; // 代答的時候，ARP 只在這台 VTEP 自己的 VLAN 裡
     if (needArp) {
       log.push({ dev: dev.id, kind: 'arp', text: `ARP 廣播：誰是 ${fmtIp(nh)}？同一個廣播網域的每台設備都會收到` });
-      const wave = buildWave(eps);
+      if (sup) log.push({ dev: sup.vtep.id, kind: 'arp', text: `ARP suppression：${sup.vtep.name} 已經從 BGP EVPN 知道 ${fmtIp(nh)} 的 MAC（在 VTEP ${fmtIp(sup.via)} 後面），直接替它回答。這個 ARP 不必複製給每一台 VTEP` });
+      const wave = buildWave(near);
       if (wave.length) hops.push({ wave, proto: 'arp' });
       const done = new Set();
-      for (const e of eps) learnPath(state, e.path, outIf.rt.mac, done); // 廣播經過的每一台交換器都學到發問者的 MAC
+      for (const e of near) learnPath(state, e.path, outIf.rt.mac, done); // 廣播經過的每一台交換器都學到發問者的 MAC
       if (!QUIET) {
         const req = { proto: 'arp', smac: outIf.rt.mac, dmac: BCAST, arp: { op: 1, sip: outIf.rt.ip, tip: nh, sha: outIf.rt.mac } };
         for (const lvl of wave) for (const x of lvl) onHop(state, x, req, null);
@@ -820,13 +831,14 @@ export function forward(state, ctx, startId, pkt) {
     if (!needArp) known.t = state.clock; // 有流量在走，項目就會一直被確認、不會過期
     if (needArp) {
       cache[nh] = { mac: tmac, t: state.clock, i: outIf.id };
-      if (outIf.rt.ip != null) (state.dyn.arp[tgt.dev] ||= {})[outIf.rt.ip] = { mac: outIf.rt.mac, t: state.clock, i: tgt.iface.id }; // 被問的那一方也順便記下發問者
+      if (outIf.rt.ip != null && !sup) (state.dyn.arp[tgt.dev] ||= {})[outIf.rt.ip] = { mac: outIf.rt.mac, t: state.clock, i: tgt.iface.id }; // 被問的那一方也順便記下發問者
       log.push({ dev: tgt.dev, kind: 'arp', text: `ARP 回覆：${fmtIp(nh)} 的 MAC 位址是 ${tmac}${gl ? `（GLBP 的 AVG 指派 ${state.devices[tgt.dev].name} 的虛擬 MAC：第 ${gl.n} 號 AVF）` : /^00:00:5e:00:01:/.test(tmac) ? '（VRRP 的虛擬 MAC）' : /^00:00:0c:07:ac:/.test(tmac) ? '（HSRP 的虛擬 MAC）' : ''}（${dev.name} 記入 ARP 快取）` });
-      for (const h of [...tgt.path].reverse()) hops.push({ cable: h.cable, wifi: h.wifi, from: h.to, to: h.from, tag: h.tag, reply: true, proto: 'arp' });
-      learnPath(state, reversed(tgt.path), tmac); // ARP 回覆是單點傳送：沿路的交換器學到回覆者的 MAC
+      const back = sup ? tgt.path.slice(0, sup.cut) : tgt.path; // 代答：回覆是從那台 VTEP 送回來的
+      for (const h of [...back].reverse()) hops.push({ cable: h.cable, wifi: h.wifi, from: h.to, to: h.from, tag: h.tag, reply: true, proto: 'arp' });
+      if (!sup) learnPath(state, reversed(tgt.path), tmac); // ARP 回覆是單點傳送：沿路的交換器學到回覆者的 MAC
       if (!QUIET) {
         const rep = { proto: 'arp', smac: tmac, dmac: outIf.rt.mac, arp: { op: 2, sip: nh, tip: outIf.rt.ip, sha: tmac } };
-        for (const x of reversed(tgt.path)) onHop(state, x, rep, null);
+        for (const x of reversed(back)) onHop(state, x, rep, null);
       }
     }
     if (cands.length > 1 && !dai && !gl) {
@@ -846,6 +858,10 @@ export function forward(state, ctx, startId, pkt) {
             const nx = tgt.path[k + 1], o = l2Mtu(state, to, nx.fromPort), next = len + (nx.over || 0);
             if (next > o) { out = nx.fromPort; lim = o; size = next; }
           }
+        } else if (h.over) {
+          // 最後一段是 VXLAN 的 underlay（目的地就是拆封裝那台 VTEP 的 VLAN 介面）：實體埠要收得下封裝之後的大小，拆開之後才交給 VLAN 介面
+          lim = Math.min(lim, l2Mtu(state, to, h.toPort));
+          if (size <= lim) { size = len; lim = rxMtu(state, to, tgt.iface); }
         } else lim = Math.min(lim, rxMtu(state, to, tgt.iface));
         if (size > lim) { giant = { k, lim, to, size, port: out || h.toPort, ...(out ? { egress: true } : {}), ...(size > len ? { vx: true } : {}) }; break; }
       }

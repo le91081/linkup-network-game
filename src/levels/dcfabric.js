@@ -1,6 +1,6 @@
 // 第二十一章：大型資料中心；第二十二章：AI 資料中心（GPU 叢集）。設計見 PLAN.md 第 20 節。
 // 交換器是 Nexus（NX-OS 的語法），設定全部用 CLI 打進去，和玩家在 CLI 分頁看到的 running-config 一致。
-import { CATALOG, linkInfo, makeDevice as D, makeState, peerOf, portSpeed } from '../engine/model.js';
+import { CATALOG, cloneState, linkInfo, makeDevice as D, makeState, peerOf, portSpeed } from '../engine/model.js';
 import { fecAdmin, fecOper } from '../engine/fec.js';
 import { aloneProjection, resetBreaker } from '../engine/power.js';
 import { mount } from '../engine/rack.js';
@@ -8,7 +8,8 @@ import { fmtIp, parseIp } from '../engine/ip.js';
 import { iosDirty, iosSession } from '../engine/ios.js';
 import { runPlaybook } from '../engine/automation.js';
 import { fmtSecs, mountOf, parseNfsSrc } from '../engine/ckpt.js';
-import { linkUtil, recompute, settle } from '../engine/sim.js';
+import { linkUtil, recompute, settle, transact } from '../engine/sim.js';
+import { evpnMissing } from '../engine/evpn.js';
 import { hostRoce, jobQps, nxNoDrop } from '../engine/roce.js';
 import { LSH_TEXT, dlbCfg, dlbPending, dlbRunning, lshOf } from '../engine/ecmp.js';
 import { dev, ifc, link, WEB } from './util.js';
@@ -25,6 +26,8 @@ const l3 = (port, ip) => [`interface ${port}`, 'no switchport', `ip address ${ip
 /** NX-OS 的 BGP 鄰居（巢狀的寫法） */
 const nbr = (ip, as) => [`neighbor ${ip}`, `remote-as ${as}`, 'address-family ipv4 unicast', 'exit', 'exit'];
 /** 這台設備往某個 /24 的 BGP 路由（放進路由表的那幾筆） */
+/** 21-5 的 EVPN fabric：VLAN、VNI、名稱 */
+const EV_VN = [[10, 10010, 'WEB'], [20, 10020, 'DB']];
 /** Leaf 往 Spine 的四條上行 */
 const UP4 = ['Eth1/49', 'Eth1/50', 'Eth1/51', 'Eth1/52'];
 const bgpTo = (s, id, net) => ((dev(s, id).rt || {}).routes || []).filter((r) => !r.bad && r.type === 'B' && r.net === parseIp(net) && r.bits === 24);
@@ -506,6 +509,161 @@ export const LEVELS98 = [
       s.answers = { outer: 'vtep', mtu: '1550' };
     },
     recap: ['VXLAN 把第二層的訊框包進 UDP 送過第三層的 fabric：兩個機櫃可以在同一個網段，中間的設備只看得到 VTEP 之間的封包。', 'VTEP 的 loopback 要發布進 underlay；fabric 每一條線的 MTU 要比主機大 50 以上（直接開 9216）。'],
+  },
+  {
+    id: 'l203', chapter: 21, title: '閘道跟著虛擬機走', subtitle: 'BGP EVPN：VTEP 之間用 BGP 交換「誰有哪個 VNI、哪個 MAC 在誰後面」；route-target 決定誰匯入誰；每台 Leaf 都是閘道（anycast gateway）',
+    tags: ['EVPN', 'VXLAN', 'BGP', 'anycast gateway', 'route-target', 'overlay', 'Nexus', 'Spine-Leaf'],
+    brief: '上週把 Web-VM 從一號機櫃搬到二號機櫃：同一個 VLAN、IP 不必改，這是 VXLAN EVPN 的好處。但搬完之後，Web-VM 到 DB-1 的延遲變高了，Spine 上的流量也多了一截 —— 兩台明明接在同一台 Leaf-2 底下。另外，新上線的三號機櫃（Leaf-3）底下的 DB-2 誰都連不到。請找出流量繞路的原因，讓每台 Leaf 都能就地當閘道，並且把 Leaf-3 接進 fabric。',
+    given: [
+      ['主機', 'App-1（Leaf-1）10.10.0.11 · Web-VM（Leaf-2，剛搬過來）10.10.0.12 · DB-1（Leaf-2）10.20.0.11 · DB-2（Leaf-3）10.20.0.12'],
+      ['網段', 'VLAN 10（WEB）10.10.0.0/24 ↔ VNI 10010，閘道 10.10.0.1 · VLAN 20（DB）10.20.0.0/24 ↔ VNI 10020，閘道 10.20.0.1'],
+      ['underlay', 'eBGP：Spine 是 AS 65000，Leaf-1 / 2 / 3 是 65101 / 65102 / 65103 · loopback0：Spine 10.255.0.1、10.255.0.2，Leaf 10.255.1.1 – 10.255.1.3 · fabric 的線都已經是 mtu 9216'],
+      ['overlay（EVPN）', 'Leaf 與 Spine 的 loopback0 之間另外建一組 eBGP（ebgp-multihop），只跑 address-family l2vpn evpn · Spine 不是 VTEP，只負責把路由轉給其他 Leaf'],
+      ['route-target 的規範', '每台 Leaf 的 AS 不一樣，auto（自己的 AS:VNI）對不上：一律手動指定 65000:<VNI>，也就是 65000:10010 與 65000:10020'],
+      ['閘道的規範', '每台 Leaf 都要有 Vlan10（10.10.0.1/24）與 Vlan20（10.20.0.1/24），模式是 anycast gateway，虛擬 MAC 全部用 0000.2222.3333'],
+    ],
+    learn: [
+      { t: '對端不必再一台一台列', d: '上一關每個 VNI 都要手動列出對端的 VTEP。BGP EVPN 讓 VTEP 自己用 BGP 說：Type-3 路由是「我有這個 VNI，廣播也送我一份」，對端的清單因此自動產生（ingress-replication protocol bgp）；Type-2 路由是「這個 MAC（與 IP）在我後面」，別台不必等封包來才學得到（host-reachability protocol bgp）。' },
+      { t: 'overlay 的 BGP 怎麼建', d: 'underlay 的 eBGP 建在每一條線上，只負責讓 loopback 互相到得了。EVPN 的路由另外用 loopback 之間的 eBGP 交換（update-source loopback0、ebgp-multihop），neighbor 底下只有 address-family l2vpn evpn。Spine 不是 VTEP，但路由要經過它：它要 retain route-target all（自己沒有這個 VNI 也把路由留著），送給 Leaf 的時候下一站不能改成自己（route-map 設 set ip next-hop unchanged）。' },
+      { t: 'route-target：誰匯入誰', d: '每條 EVPN 路由帶著 route-target（一種 extended community，所以 neighbor 要 send-community extended）。VTEP 只匯入「自己那個 VNI 設定要匯入的 route-target」的路由。auto 的意思是「自己的 AS:VNI」：整個 fabric 同一個 AS（iBGP）時每台都一樣；每台 Leaf 一個 AS 時就各說各話，鄰居關係是 Established，路由卻一筆都進不來。這時要手動指定同一個值。' },
+      { t: '閘道只有一台的時候', d: '同一個網段可以跨機櫃了，但閘道（Vlan 介面）如果只放在其中一台 Leaf 上，別的機櫃的主機要換網段，都得先經過 VXLAN 送到那一台，轉完再經過 VXLAN 送回來 —— 即使目的地就在隔壁的埠。流量白白繞一圈（像長號的滑管，所以叫 traffic trombone），而且那一台壞了，全部的機櫃都沒有閘道。' },
+      { t: 'anycast gateway', d: '每台 Leaf 都設一樣的閘道：同一個 IP、同一個虛擬 MAC（fabric forwarding anycast-gateway-mac），Vlan 介面底下 fabric forwarding mode anycast-gateway。主機的 ARP 永遠由它接著的那台 Leaf 回答，換網段的封包在第一台 Leaf 就轉好了。主機搬到別的機櫃，ARP 表裡閘道的 MAC 還是同一個，不必重新學。' },
+      { t: '為什麼不算位址衝突', d: '三台設備用同一個 IP，本來是衝突。anycast gateway 的介面不回答從 VXLAN 進來的 ARP：別的機櫃的主機問「誰是 10.10.0.1」，只有它自己那台 Leaf 回答。忘了下 fabric forwarding mode anycast-gateway 的那一台就是一般的介面，它會搶著回答 —— 那才是真的衝突。' },
+      { t: '代價與下一步', d: '這種做法（進來的那台 Leaf 直接轉到目的地的網段，再用那個網段的 VNI 送出去）要求每台 Leaf 都有每一個 VLAN、VNI 與閘道，即使底下沒有那個網段的主機。網段一多就撐不住；大的 fabric 會替每個租戶另外開一個只用來路由的 VNI（L3VNI），第 22 章的多租戶會用到。' },
+    ],
+    setup() {
+      const PG = [{ proto: 'tcp', port: 5432, name: 'postgresql' }];
+      const srv = (id, name, ip, pos, services) => D('rack1u', id, { name, host: id, pos, ip, gw: ip.replace(/\d+$/, '1'), ...(services ? { services } : {}) });
+      const s = makeState([
+        D('n9332', 's1', { name: 'Spine-1', pos: [-5, -9] }), D('n9332', 's2', { name: 'Spine-2', pos: [5, -9] }),
+        D('n93180', 'l1', { name: 'Leaf-1', pos: [-11, -2] }), D('n93180', 'l2', { name: 'Leaf-2', pos: [0, -2] }), D('n93180', 'l3', { name: 'Leaf-3', pos: [11, -2] }),
+        srv('app1', 'App-1', '10.10.0.11', [-11, 5], WEB), srv('web', 'Web-VM', '10.10.0.12', [-2.5, 5], WEB), srv('db1', 'DB-1', '10.20.0.11', [2.5, 5], PG), srv('db2', 'DB-2', '10.20.0.12', [11, 5], PG),
+      ], [
+        ...[1, 2, 3].flatMap((n) => [[`s1:Eth1/${n}`, `l${n}:Eth1/49`], [`s2:Eth1/${n}`, `l${n}:Eth1/50`]]),
+        ['l1:Eth1/1', 'app1:eth0'], ['l2:Eth1/1', 'web:eth0'], ['l2:Eth1/2', 'db1:eth0'], ['l3:Eth1/1', 'db2:eth0'],
+      ]);
+      recompute(s);
+      const up = (port, ip) => [`interface ${port}`, 'no switchport', 'mtu 9216', `ip address ${ip}`, 'no shutdown', 'exit'];
+      // overlay 的鄰居：loopback 之間的 eBGP，只有 l2vpn evpn。Spine 往 Leaf 多一個不改下一站的 route-map
+      const ov = (ip, as, spine) => [`neighbor ${ip}`, `remote-as ${as}`, 'update-source loopback0', 'ebgp-multihop 3', 'address-family l2vpn evpn', 'send-community extended', ...(spine ? ['route-map NH-UNCHANGED out'] : []), 'exit', 'exit'];
+      const access = { 1: [['1/1', 10]], 2: [['1/1', 10], ['1/2', 20]], 3: [['1/1', 20]] };
+      for (const n of [1, 2, 3]) {
+        cfg(s, 'l' + n, ['nv overlay evpn', 'feature bgp', 'feature interface-vlan', 'feature vn-segment-vlan-based', 'feature nv overlay',
+          ...EV_VN.flatMap(([vl, vni, name]) => [`vlan ${vl}`, `name ${name}`, `vn-segment ${vni}`, 'exit']),
+          ...access[n].flatMap(([p, vl]) => [`interface ethernet ${p}`, `switchport access vlan ${vl}`, 'spanning-tree port type edge', 'exit']),
+          'interface loopback0', `ip address 10.255.1.${n}/32`, 'exit',
+          ...up('Ethernet1/49', `10.0.1.${n * 2 - 1}/31`), ...up('Ethernet1/50', `10.0.2.${n * 2 - 1}/31`),
+          `router bgp ${65100 + n}`, `router-id 10.255.1.${n}`, 'address-family ipv4 unicast', `network 10.255.1.${n}/32`, 'maximum-paths 4', 'exit',
+          ...nbr(`10.0.1.${n * 2 - 2}`, 65000), ...nbr(`10.0.2.${n * 2 - 2}`, 65000), ...ov('10.255.0.1', 65000), ...ov('10.255.0.2', 65000), 'exit',
+          'interface nve1', 'no shutdown', 'host-reachability protocol bgp', 'source-interface loopback0', ...EV_VN.flatMap(([, vni]) => [`member vni ${vni}`, 'ingress-replication protocol bgp', 'exit']), 'exit',
+          // Leaf-3 是照舊的範本做的：route-target 還是 auto（65103:<VNI>），和另外兩台的 65000:<VNI> 對不上
+          'evpn', ...EV_VN.flatMap(([, vni]) => [`vni ${vni} l2`, 'rd auto', ...(n === 3 ? [] : [`route-target import 65000:${vni}`, `route-target export 65000:${vni}`]), 'exit']), 'exit']);
+      }
+      for (const k of [1, 2]) {
+        cfg(s, 's' + k, ['nv overlay evpn', 'feature bgp', ...[1, 2, 3].flatMap((n) => up(`Ethernet1/${n}`, `10.0.${k}.${n * 2 - 2}/31`)),
+          'interface loopback0', `ip address 10.255.0.${k}/32`, 'exit',
+          'route-map NH-UNCHANGED permit 10', 'set ip next-hop unchanged', 'exit',
+          'router bgp 65000', `router-id 10.255.0.${k}`, 'address-family ipv4 unicast', `network 10.255.0.${k}/32`, 'exit', 'address-family l2vpn evpn', 'retain route-target all', 'exit',
+          ...[1, 2, 3].flatMap((n) => [...nbr(`10.0.${k}.${n * 2 - 1}`, 65100 + n), ...ov(`10.255.1.${n}`, 65100 + n, true)])]);
+      }
+      // 閘道只在 Leaf-1：Web-VM 還在一號機櫃的時候就是這樣
+      cfg(s, 'l1', EV_VN.flatMap(([vl]) => [`interface vlan ${vl}`, 'no shutdown', `ip address 10.${vl}.0.1/24`, 'exit']));
+      settle(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'tromb', label: '還沒動手之前：Web-VM 和 DB-1 都接在 Leaf-2。Web-VM 送給 DB-1（10.20.0.11）的封包走哪一條路？',
+        tip: 'Web-VM 的終端機 ping 10.20.0.11，看封包追蹤的路徑；再看哪一台 Leaf 有 10.10.0.1 這個位址（show ip interface brief）。',
+        options: [
+          { v: 'local', t: 'Web-VM → Leaf-2 → DB-1：同一台交換器，直接轉過去', why: '兩台在不同的網段，要經過閘道。Leaf-2 上面沒有 Vlan10 / Vlan20 的位址，它轉不了。' },
+          { v: 'l1', t: 'Web-VM → Leaf-2 → Spine → Leaf-1 → Spine → Leaf-2 → DB-1：先送到 Leaf-1 換網段，再送回來' },
+          { v: 'spine', t: 'Web-VM → Leaf-2 → Spine → Leaf-2 → DB-1：由 Spine 換網段', why: 'Spine 只看得到 VXLAN 外層的封包，路由表裡沒有 10.10.0.0/24 與 10.20.0.0/24：它不是任何人的閘道。' },
+          { v: 'no', t: '到不了：不同網段的主機不能接在同一台 Leaf', why: '到得了，只是繞路。一台 Leaf 底下接好幾個網段是常態。' },
+        ],
+        answer: 'l1',
+        explain: '閘道 10.10.0.1 與 10.20.0.1 只在 Leaf-1 上。Web-VM 搬走之後，它的每一個要換網段的封包都得包成 VXLAN 送到 Leaf-1，轉完再包成 VXLAN 送回 Leaf-2：多走四段線，而且 Leaf-1 一停，所有機櫃都沒有閘道。',
+      },
+      {
+        type: 'check', label: 'Leaf-3 接進 EVPN 了：三台 Leaf 的兩個 VNI 都互相看得到（show nve peers 各有兩台對端）',
+        test(s) {
+          for (const id of ['l1', 'l2', 'l3']) {
+            const d = dev(s, id), n = d.rt.nve;
+            if (!n || !n.up) return `${d.name} 的 nve1 沒有起來：${n ? n.why : '沒有 interface nve1'}`;
+            for (const [, vni] of EV_VN) {
+              const e = n.vnis.find((x) => x.vni === vni);
+              if (!e) return `${d.name} 的 nve1 底下沒有 member vni ${vni}`;
+              if (!e.up) return `${d.name} 的 VNI ${vni} 沒有起來：${e.why}`;
+              if (e.mode !== 'bgp') return `${d.name} 的 VNI ${vni} 沒有用 BGP 找對端：member vni ${vni} 底下 ingress-replication protocol bgp`;
+              const ok = e.peers.filter((p) => p.up).length;
+              if (ok < 2) {
+                const miss = evpnMissing(s, d, vni)[0], bad = e.peers.find((p) => !p.up);
+                return `${d.name} 的 VNI ${vni} 只看得到 ${ok} 台對端（要 2 台）：${miss ? miss.why : bad ? bad.why : '對面的路由沒有進來'}（${d.name}：show nve peers、show bgp l2vpn evpn summary）`;
+              }
+            }
+          }
+          return true;
+        },
+      },
+      { type: 'ping', from: 'web', ip: '10.20.0.12', label: 'Web-VM 連得到三號機櫃的 DB-2（10.20.0.12）' },
+      {
+        type: 'check', label: '三台 Leaf 都是閘道：Vlan10（10.10.0.1/24）與 Vlan20（10.20.0.1/24）都是 anycast gateway，虛擬 MAC 都是 0000.2222.3333',
+        test(s) {
+          for (const id of ['l1', 'l2', 'l3']) {
+            const d = dev(s, id);
+            for (const [vl] of EV_VN) {
+              const want = `10.${vl}.0.1`, i = d.ifaces.find((x) => x.bind.t === 'svi' && x.bind.vlan === vl);
+              if (!i || !i.rt || i.rt.ip == null) return `${d.name} 還沒有 Vlan${vl} 的位址：interface vlan ${vl} → no shutdown → ip address ${want}/24 → fabric forwarding mode anycast-gateway`;
+              if (fmtIp(i.rt.ip) !== want || i.rt.bits !== 24) return `${d.name} 的 Vlan${vl} 是 ${fmtIp(i.rt.ip)}/${i.rt.bits}：每台 Leaf 的閘道都要是同一個位址（${want}/24），主機的預設閘道才不必跟著機櫃改`;
+              if (!d.anycastMac) return `${d.name} 還沒有設定 anycast gateway 的虛擬 MAC：全域模式 fabric forwarding anycast-gateway-mac 0000.2222.3333`;
+              if (!i.anycast) return `${d.name} 的 Vlan${vl} 還是一般的介面：interface vlan ${vl} → fabric forwarding mode anycast-gateway。少了這一行，它會搶著回答別的機櫃的 ARP —— 三台同一個 IP 就是位址衝突`;
+            }
+            if (d.anycastMac !== '00:00:22:22:33:33') return `${d.name} 的 anycast gateway MAC 不是 0000.2222.3333：整個 fabric 要用同一個，不然主機搬到另一台 Leaf 底下，ARP 表裡的閘道 MAC 就不對了`;
+          }
+          return true;
+        },
+      },
+      {
+        type: 'check', label: 'Web-VM 到 DB-1 不再繞路：封包在 Leaf-2 就轉好了，不經過 Spine',
+        test(s) {
+          const c = cloneState(s); recompute(c);
+          const r = transact(c, 'web', { proto: 'icmp', dst: parseIp('10.20.0.11') });
+          if (!r.ok) return `Web-VM 連不到 DB-1：${r.reason}`;
+          const via = [...new Set(r.hops.filter((h) => !h.wave && h.proto !== 'arp').flatMap((h) => [h.from, h.to]))].filter((id) => !['web', 'db1', 'l2'].includes(id)).map((id) => dev(c, id).name);
+          return via.length ? `Web-VM 到 DB-1 的封包還是繞出去了（經過 ${via.join('、')}）：兩台都在 Leaf-2 底下，Leaf-2 自己要有這兩個網段的閘道（Vlan10 與 Vlan20，anycast gateway）才能就地轉送` : true;
+        },
+      },
+      { type: 'tcp', from: 'app1', to: 'db2', port: 5432, label: '一號機櫃的 App-1 連得上三號機櫃 DB-2 的資料庫（TCP 5432）' },
+      { type: 'failover', down: ['l1'], label: 'Leaf-1 整台停掉時，Web-VM 仍然連得到 DB-2：閘道不再只靠一台', test: { type: 'ping', from: 'web', ip: '10.20.0.12' } },
+      {
+        type: 'ask', id: 'gwmac', label: '三台 Leaf 的 Vlan10 都是 10.10.0.1。設好之後，Web-VM 的 ARP 表裡（ip neigh）閘道 10.10.0.1 的 MAC 是哪一個？',
+        tip: 'Web-VM 的終端機：先 ping 一下別的網段，再 ip neigh。',
+        options: [
+          { v: 'l1', t: 'Leaf-1 的 MAC：它是最早的閘道', why: '從 VXLAN 進來的 ARP，anycast gateway 的介面不會回答：Leaf-1 根本不會回 Web-VM 的 ARP。' },
+          { v: 'l2', t: 'Leaf-2 自己的硬體 MAC：Web-VM 接在它底下', why: '回答的確實是 Leaf-2，但它用的是設定的虛擬 MAC，不是自己的硬體 MAC —— 不然主機搬到別台 Leaf 底下，ARP 表就錯了。' },
+          { v: 'any', t: '0000.2222.3333：三台共用的虛擬 MAC' },
+          { v: 'rr', t: '每次問到的都不一樣：三台輪流回答', why: '只有主機接著的那台 Leaf 會回答，而且三台回的是同一個 MAC。' },
+        ],
+        answer: 'any',
+        explain: '每台 Leaf 都用同一個 IP 與同一個虛擬 MAC 回答自己底下的主機。主機的 ARP 表不管在哪個機櫃都一樣，虛擬機搬家之後第一個封包就送得出去，不必等 ARP 過期重學 —— 這就是「閘道跟著虛擬機走」。',
+      },
+    ],
+    hints: [
+      'Web-VM 的終端機 ping 10.20.0.11，看封包追蹤：路徑是 Leaf-2 → Spine → Leaf-1 → Spine → Leaf-2。Leaf-1 的 show ip interface brief 有 Vlan10（10.10.0.1）與 Vlan20（10.20.0.1），Leaf-2 與 Leaf-3 沒有：閘道只在 Leaf-1。',
+      'Leaf-3：show bgp l2vpn evpn summary 兩個鄰居都是 Established，收到的卻是 0；show nve peers 是空的，下面會說 route-target 對不上。對照 Leaf-1 的 show running-config | section evpn：Leaf-3 的 route-target 還是 auto（65103:<VNI>）。Leaf-3：configure terminal → evpn → vni 10010 l2 → route-target both 65000:10010 → vni 10020 l2 → route-target both 65000:10020。十秒左右三台的 show nve peers 都有兩台對端。',
+      '三台 Leaf 都設成 anycast gateway。全域：fabric forwarding anycast-gateway-mac 0000.2222.3333。然後 interface vlan 10 → no shutdown → ip address 10.10.0.1/24 → fabric forwarding mode anycast-gateway；interface vlan 20 → no shutdown → ip address 10.20.0.1/24 → fabric forwarding mode anycast-gateway。Leaf-1 的兩個 Vlan 介面已經有位址，補上虛擬 MAC 與 fabric forwarding mode anycast-gateway 就好。',
+      '驗證：Web-VM ping 10.20.0.11，路徑只剩 Web-VM → Leaf-2 → DB-1；ip neigh 裡 10.10.0.1 的 MAC 是 00:00:22:22:33:33。Leaf 上 show bgp l2vpn evpn 看得到每台 VTEP 的 Type-3（[3]:…）與主機的 Type-2（[2]:…），show l2route evpn mac all 看哪個 MAC 是 BGP 告知的。',
+    ],
+    solve(s) {
+      typeIn(s, 'l3', ['enable', 'configure terminal', 'evpn', 'vni 10010 l2', 'route-target both 65000:10010', 'exit', 'vni 10020 l2', 'route-target both 65000:10020', 'end']);
+      for (const id of ['l1', 'l2', 'l3']) {
+        typeIn(s, id, ['enable', 'configure terminal', 'fabric forwarding anycast-gateway-mac 0000.2222.3333',
+          ...EV_VN.flatMap(([vl]) => [`interface vlan ${vl}`, 'no shutdown', `ip address 10.${vl}.0.1/24`, 'fabric forwarding mode anycast-gateway', 'exit']), 'end', 'copy running-config startup-config']);
+      }
+      settle(s);
+      s.answers = { tromb: 'l1', gwmac: 'any' };
+    },
+    recap: ['BGP EVPN 是 VXLAN 的控制層：VTEP 用 BGP 告訴彼此有哪些 VNI（Type-3）、哪些 MAC 在自己後面（Type-2）；route-target 對得上才會匯入，每台 Leaf 一個 AS 的時候要手動指定。', '閘道只放一台，別的機櫃換網段都要繞過去。anycast gateway 讓每台 Leaf 用同一個 IP、同一個虛擬 MAC 就地當閘道：流量不繞路、任何一台壞了不影響別的機櫃、虛擬機搬家不必重新學閘道。'],
   },
   {
     id: 'l201', chapter: 21, title: '一次上線八台 Leaf', subtitle: '設定從資料與範本產生：先 --check、先套一台再全部、上線前自動驗證、再跑一次應該什麼都不改',

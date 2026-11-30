@@ -101,7 +101,17 @@ export const DATACENTER = [
       '每個網段對應一個 VNI（第二層的 L2VNI）。跨網段的路由則是每個租戶（VRF）另外一個 L3VNI：封包在進來的 Leaf 就查好路由，用 L3VNI 送到對面的 Leaf，再送進目的的網段。',
     ],
     fig: { type: 'table', head: ['路由類型', '內容', '用途'], rows: [['Type 2', 'MAC（可以帶 IP）', '主機在哪一台 VTEP 後面；ARP suppression 靠它'], ['Type 3', '這台 VTEP 參加了哪個 VNI', '廣播、不明單點、多播 (BUM) 要送給哪些 VTEP'], ['Type 5', 'IP 前綴', '外部的路由、彙總、沒有主機路由的網段'], ['Type 1 / 4', '乙太網段 (ESI) 的資訊', '一台伺服器接兩台 Leaf 的多重歸屬']] },
-    pit: ['MTU：VXLAN 多了 50 bytes 的外層標頭，underlay 的 MTU 至少要 1550（通常直接開 9216）。少了它，大封包會靜靜地被丟掉。', 'L2VNI 通了、跨網段不通：L3VNI、VRF 的 route-target 或 anycast gateway 的 MAC 沒有每一台都一樣。', '兩台 Leaf 的 VLAN 對到不同的 VNI：各自看起來都正常，就是不通。', '只在一台 Leaf 上設閘道：其他機櫃的流量都要繞到那一台（這正是 anycast gateway 要解決的）。'],
+    pit: ['MTU：VXLAN 多了 50 bytes 的外層標頭，underlay 的 MTU 至少要 1550（通常直接開 9216）。少了它，大封包會靜靜地被丟掉。', 'L2VNI 通了、跨網段不通：L3VNI、VRF 的 route-target 或 anycast gateway 的 MAC 沒有每一台都一樣。', '兩台 Leaf 的 VLAN 對到不同的 VNI：各自看起來都正常，就是不通。', '只在一台 Leaf 上設閘道：其他機櫃的流量都要繞到那一台（這正是 anycast gateway 要解決的）。',
+      'BGP 的鄰居是 Established、收到的路由卻是 0：route-target 對不上。auto 是「自己的 AS:VNI」，每台 Leaf 一個 AS 時各說各話，要手動指定同一個值。',
+      '鄰居底下少了 send-community extended：route-target 是 extended community，沒送出去，收到的人不知道要匯入哪裡。',
+      'Spine 轉送 EVPN 的路由時把下一站改成自己（eBGP 的預設）：VXLAN 的封包被送到不是 VTEP 的 Spine。要用 route-map 設 set ip next-hop unchanged；Spine 自己沒有 VNI，還要 retain route-target all 才會把路由留著。',
+      '有一台 Leaf 忘了 fabric forwarding mode anycast-gateway：它是一般的介面，會搶著回答別的機櫃的 ARP，變成真的位址衝突。'],
+    cmd: [
+      { v: 'Cisco NX-OS（Leaf）', c: ['nv overlay evpn', 'interface nve1', ' host-reachability protocol bgp', ' member vni 10010', '  ingress-replication protocol bgp', 'router bgp 65101', ' neighbor 10.255.0.1', '  remote-as 65000', '  update-source loopback0', '  ebgp-multihop 3', '  address-family l2vpn evpn', '   send-community extended', 'evpn', ' vni 10010 l2', '  rd auto', '  route-target both 65000:10010'] },
+      { v: 'Cisco NX-OS（Spine）', c: ['nv overlay evpn', 'route-map NH-UNCHANGED permit 10', ' set ip next-hop unchanged', 'router bgp 65000', ' address-family l2vpn evpn', '  retain route-target all', ' neighbor 10.255.1.1', '  remote-as 65101', '  update-source loopback0', '  ebgp-multihop 3', '  address-family l2vpn evpn', '   send-community extended', '   route-map NH-UNCHANGED out'] },
+      { v: 'Cisco NX-OS（anycast gateway，每台 Leaf 都一樣）', c: ['fabric forwarding anycast-gateway-mac 0000.2222.3333', 'interface Vlan10', ' no shutdown', ' ip address 10.10.0.1/24', ' fabric forwarding mode anycast-gateway'] },
+      { v: 'Cisco NX-OS（查看）', c: ['show bgp l2vpn evpn summary', 'show bgp l2vpn evpn', 'show nve peers', 'show nve vni', 'show l2route evpn mac all', 'show l2route evpn mac-ip all', 'show ip arp suppression-cache detail'] },
+    ],
     see: ['vxlan', 'dc-bgp', 'vpc', 'vrf', 'mtu'],
     deep: [
       {
