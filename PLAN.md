@@ -48,7 +48,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 16. 工程品質 | 8 | 1 | 0 | 0 |
 | **合計** | **212** | **1** | **0** | **5** |
 
-另外：關卡 203 關（第 17 節）、證照條目涵蓋情形（第 18 節）、建議的實作順序（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
+另外：關卡 204 關（第 17 節）、證照條目涵蓋情形（第 18 節）、建議的實作順序（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；第 15 節的手機與平板、多語系、無障礙、主題從規劃中移除，不做。
 
@@ -297,7 +297,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 | 功能 | 狀態 | 說明 |
 | --- | --- | --- |
-| 關卡 | ✅ | 22 章 203 關（清單見第 17 節） |
+| 關卡 | ✅ | 22 章 204 關（清單見第 17 節） |
 | 任務目標 | ✅ | ping、TCP、UDP、DHCP、設定檢查、故障演練、IPv6 ping、傳輸速率、遠端登入（SSH / Telnet 帳號密碼）、IP 電話註冊、通話品質 (MOS)、HTTPS（連得上之後還要通過憑證驗證）、路徑（一定要經過 / 不能經過某台設備）；TCP 的目標交握完還會送一個裝滿的資料區段（設了 DF），MTU 的問題才看得出來 |
 | 觀察題 | ✅ | 任務目標的一種（`type: 'ask'`，engine/ask.js）：玩家觀察之後作答，不是把網路弄通。單選、複選、填空（MAC、IP、埠名、數字，比對前先正規化）；正確答案由關卡給的函式從目前的網路算出來（換了接線、VLAN，答案跟著變）；每個錯的選項有自己的說明，填空題可以針對常見的錯誤答案給回饋；答案存在 `state.answers`（存檔、復原、參考解法都看得到）。作答馬上判定，不影響其他目標的結果 → 第 18 章 |
 | 提示與星等 | ✅ | 每關 3 個提示，看一個少一顆星 |
@@ -360,7 +360,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 ## 17. 關卡規劃
 
-### 現有的 203 關
+### 現有的 204 關
 
 | 章 | 關卡 |
 | --- | --- |
@@ -385,7 +385,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 19 進階實作 | 多一台路由器，要多打五條 neighbor（iBGP route reflector）、備援線路比主線還忙（BGP 的 local-preference / MED / community）、一台更新伺服器，兩家客戶都要用（L3VPN extranet）、兩台核心各做各的（STP / HSRP / EtherChannel 對齊）、兩條專線，只有慢的那條在跑（EIGRP 彙總、variance、種子 metric）、兩個路由協定、兩個交界（雙向重分配的迴圈、管理距離、路由標籤）、鏡像埠上，要看的封包一個都沒有（SPAN / RSPAN）、核心一被掃，SSH 就進不去（CoPP）、4G 備援照流量計費，平常要關著（EEM） |
 | 20 專家情境 | 接手的第一天：六張工單（企業骨幹：OSPF 多區域、預設路由主備、NAT、DMVPN + IPsec、ACL）、業者的夜班：骨幹上的四張工單（LDP、VPNv4 route reflector、PE-CE 靜態路由、route-target） |
 | 21 大型資料中心 | 只用到一台 Spine（eBGP underlay、maximum-paths、Leaf 的 AS 重複）、機櫃塞滿之後（超額訂閱比、加上行、兩台之間好幾個 BGP 鄰居關係、速率不同的等價路徑）、維護一台 Spine，一條連線都不能斷（NX-OS 的維護模式與 BGP isolate、先引流再重開機、有沒有存檔決定開機回來的模式、快照對照）、一次上線八台 Leaf（資料與 Jinja2 範本產生設定、nxos_config、先 --check、先套一台再全部、validate.yml 自動驗證、冪等）、兩個機櫃要同一個網段（VXLAN：VTEP、VNI、ingress replication、loopback 要發布、underlay 的 MTU 多 50）、閘道跟著虛擬機走（BGP EVPN：Type-2 / Type-3、route-target、overlay 的鄰居、anycast gateway） |
-| 22 AI 資料中心 | Rail 接錯了（GPU 叢集的後端網路、LLDP 對線、Jumbo Frame）、一台 GPU 伺服器，四張網路（前端 / 後端 / 儲存 / BMC、只有前端設閘道）、訓練一跑就掉速（無損乙太網路：分類、no-drop、PFC、ECN、PFC watchdog）、八條大象流，擠在兩條線上（ECMP 照流分不照量分、雜湊要算進埠、每條連線多開幾個 QP、DLB）、一櫃四十千瓦（每櫃用多少電、A / B 兩路各自要撐得住全部、斷路器的 80%、分櫃、為什麼要水冷）、400G 的線，三公尺就到頂（DAC / AEC / AOC / 光模組的距離、MPO 極性、FEC 兩端要一致、400G 拆 4 × 100G）、檢查點一寫，訓練就停住（掛載的位址決定走哪一張網路、寫入的頻寬怎麼估、用戶端分散到每個資料埠、儲存網路整條路的 MTU） |
+| 22 AI 資料中心 | Rail 接錯了（GPU 叢集的後端網路、LLDP 對線、Jumbo Frame）、一台 GPU 伺服器，四張網路（前端 / 後端 / 儲存 / BMC、只有前端設閘道）、訓練一跑就掉速（無損乙太網路：分類、no-drop、PFC、ECN、PFC watchdog）、八條大象流，擠在兩條線上（ECMP 照流分不照量分、雜湊要算進埠、每條連線多開幾個 QP、DLB）、一櫃四十千瓦（每櫃用多少電、A / B 兩路各自要撐得住全部、斷路器的 80%、分櫃、為什麼要水冷）、400G 的線，三公尺就到頂（DAC / AEC / AOC / 光模組的距離、MPO 極性、FEC 兩端要一致、400G 拆 4 × 100G）、檢查點一寫，訓練就停住（掛載的位址決定走哪一張網路、寫入的頻寬怎麼估、用戶端分散到每個資料埠、儲存網路整條路的 MTU）、兩個團隊共用一個叢集（多租戶：VRF、L3VNI、Type-5、route-target 決定誰看得到誰、共用服務的 VRF、downstream VNI） |
 
 ### 規劃中的關卡
 
@@ -464,8 +464,9 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | 34（已完成） | 第 21 章補上 21-6 一次上線八台 Leaf。引擎：Jinja2 範本與階層式設定的比對（engine/jinja.js）、cisco.nxos 的 nxos_config / nxos_command / nxos_facts、變數檔、until / retries / delay、--diff、控制主機上多個檔案與第二個 playbook、執行紀錄。順手修的：Nexus 的 running-config 用 `ip address <位址>/<長度>`（原本印成遮罩）；`save_when: modified` 在設定沒變但還沒存檔時也會存；Ansible 一邊下指令一邊產生新介面（interface Vlan10）時不再當掉 | 補齊大型資料中心的「怎麼管幾百台」 |
 | 35（已完成） | 第 21 章補上 21-4 兩個機櫃要同一個網段。引擎：VXLAN 的 VTEP、VNI、靜態的 ingress replication（engine/vxlan.js），第二層的泛洪跨過 NVE，MTU 檢查加上外層的 50 位元組；NX-OS 的 nve 指令與 show nve；封包追蹤與封包檢視標出外層 | overlay 的第一步：之後的 EVPN 與多租戶都建在它上面 |
 | 36（已完成） | 第 21 章補上 21-5 閘道跟著虛擬機走。引擎：BGP EVPN 的第二層部分（engine/evpn.js：Type-2 / Type-3 沿著 l2vpn evpn 的鄰居傳、route-target 匯入、對端自動產生、沒進來的原因）、BGP 的鄰居可以建在 BGP 學到的路上（loopback 之間的 eBGP multihop）、只有 l2vpn evpn 的鄰居不交換 IPv4、anycast gateway、ARP suppression；NX-OS 的 EVPN 指令與 show bgp l2vpn evpn / show l2route | VXLAN 的控制層：之後的多租戶（L3VNI、symmetric IRB）建在它上面 |
+| 37（已完成） | 第 22 章補上 22-8 兩個團隊共用一個叢集。引擎：租戶的 VRF 與 L3VNI（Type-5、route-target 匯入、symmetric IRB 的封裝轉送、downstream VNI）、VRF 裡沒有路的原因；NX-OS 的 vrf context / nve / router bgp vrf 指令與 show nve vrf；封包檢視的外層 | 第 20 節規劃的關卡全部做完 |
 | 暫停 | 遊戲系統（第 14 節）：成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
-| 剩下 | 多租戶的 22-8（VRF、L3VNI、symmetric IRB）、流量型的 DoS 與 SYN cookie、Wi-Fi 的空中時間與最低資料速率（同頻干擾與頻道寬度已經在 5-4）；CCNA v2.0（預計 2027 年 2 月）上路後重新檢查第 18 節的對照表 | 需要引擎先有對應的功能，或等外部的改版 |
+| 剩下 | 流量型的 DoS 與 SYN cookie、Wi-Fi 的空中時間與最低資料速率（同頻干擾與頻道寬度已經在 5-4）；CCNA v2.0（預計 2027 年 2 月）上路後重新檢查第 18 節的對照表 | 需要引擎先有對應的功能，或等外部的改版 |
 
 ## 20. 大型資料中心與 AI 資料中心（設計）
 
@@ -501,7 +502,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | 22-5 400G 的線，三公尺就到頂 | 兩台 Leaf、三台 Spine 都是 Nexus 9332D-GX2B，節點用 400G 拆成四條的分歧線接上。機櫃 A 的三條上行：往隔壁機櫃的被動銅纜 3.5 公尺（燈亮、一直 CRC）、往網路那一排的被動銅纜 15 公尺（沒有燈）、單模光纖加 DR4 但 MPO 跳線是 Type-A（沒有燈）；GPU-2 的網路卡把 FEC 關掉了 | 速率越高銅纜越短；超過一點比完全不通更難查；AEC 與 AOC；光模組的種類與耗電；MPO 的極性；FEC 兩端要一致（把交換器那一端也關掉是錯的修法）；400G 拆成 4 × 100G。兩題觀察題（哪些線拉得到 15 公尺、32 顆光模組多少瓦） | QSFP-DD 的埠與 9332D-GX2B、線材的距離上限、400G 的光模組與 MPO 極性、FEC（engine/fec.js）、CRC 的線路拖慢 RDMA | ✅ |
 | 22-6 一櫃四十千瓦 | 六台 GPU 節點裝在一個機櫃，A、B 兩路 PDU 各是三相 415 V / 32 A（23 kW）。每台四條電源線有三條插在 A 路：訓練一啟動 A 路 23.6 kW，斷路器跳脫，剩下的一個電源供應器撐不起整台，全部黑掉。平均分之後平常各 15.8 kW，但一路斷電時另一路要扛 31.5 kW、跟著跳 | 一櫃的耗電用滿載算（不是額定、不是閒置）、A / B 各自要撐得住全部、電源線平均分、斷路器的 80%、跳脫要先排除原因再復歸、分櫃（3 + 3）、為什麼到這個密度要水冷。兩題觀察題 | 機櫃的 PDU 與斷路器、GPU 伺服器的四個電源供應器與閒置 / 滿載的耗電、斷電之後重新開機（engine/power.js） | ✅ |
 | 22-7 檢查點一寫，訓練就停住 | 四台節點每小時同時寫 400 GB 的 checkpoint，那十分鐘 GPU 的使用率是零，登入節點也變卡。/ckpt 掛的是儲存節點在前端網路的位址（25G）；儲存節點的第二個資料埠在 ST-Leaf 上漏了 mtu 9216 | 掛載的位址決定流量走哪一張網路（df、mount 的 clientaddr）；寫入的頻寬 = 大小 ÷ 時間 × 節點數（四台、120 秒要 107 Gbps）；全部掛同一個資料埠不夠，要分散到兩個；路上有一個埠是 1500：掛得上、寫大檔卡住。兩題觀察題（流量從哪張網路卡出去、要多少頻寬） | 儲存節點的型號、NFS 掛載與 checkpoint 的寫入流量（engine/ckpt.js）、主機的 mount / df / showmount / dd、「儲存」分頁；Nexus 出去的埠 MTU 太小時訊息指到那個埠 | ✅ |
-| 22-8 兩個團隊共用一個叢集 | A 團隊的訓練工作不能看到 B 團隊的資料，但兩邊都要連得到共用的儲存 | 多租戶的隔離做在哪一層（VRF、VXLAN / EVPN、DPU）、共用服務怎麼接 | VRF-Lite（已有）；完整版要 EVPN | ⬜ |
+| 22-8 兩個團隊共用一個叢集 | A、B 兩個團隊各一個 VRF（TENANT-A / TENANT-B，L3VNI 50001 / 50002），共用儲存在第三台 Leaf 的 VRF SHARED（50999）。Leaf-2 上 B-GPU-2 的閘道 Vlan22 被放進 TENANT-A（它連得到 A 的節點、連不到 B-GPU-1），TENANT-B 的 L3VNI 沒有掛到 nve1；SHARED 沒有匯入任何租戶的 route-target（封包到得了、回不來） | 隔離做在哪一層（VLAN 與 ACL、VRF、主機上的 DPU）；VRF 在 fabric 上靠 L3VNI，兩邊各查一次路由（symmetric IRB），網段用 Type-5 發布；主機在哪個租戶看閘道介面的 vrf member（改它會清掉 IP）；route-target 的匯入決定誰看得到誰；共用服務放另一個 VRF、兩個方向都要匯入，匯入的路由不會再轉送所以不是後門；去程與回程的 VNI 不一樣（downstream VNI）。三題觀察題 | 租戶的路由（engine/evpn.js 的 L3 來源與 Type-5、nxl3vni.js）、VRF 的路由用 L3VNI 封裝轉送（sim/forward.js）、VRF 裡沒有路的原因、show nve vrf、封包檢視的外層 | ✅ |
 
 ### 知識庫：新的分類「資料中心與 AI 網路」
 
@@ -539,6 +540,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | Ansible 的範本與 NX-OS 模組 | Jinja2 範本（`{{ }}`、for、if、註解，運算式有加減乘與 `~`）；`nxos_config` 的 `src:` 先把範本算成設定，再和 running-config 逐行連同上層比對（`--diff` 照階層列出來）；`nxos_command`、`nxos_facts`、`ansible_network_os=cisco.nxos.nxos`；`group_vars/`、`host_vars/`、`vars_files`；task 的 `until` / `retries` / `delay`（模擬的時間真的往前走）；控制主機上可以有變數檔、範本與第二個 playbook（分頁與終端機都看得到）；`state.dyn.ansible` 記下跑過 --check 沒有、第一次真的套用時是幾台。沒有 macro / include、資源模組、vault、roles；ZTP 只在說明裡 | ✅ |
 | VXLAN（flood-and-learn） | VLAN ↔ VNI（`vn-segment`）、`interface nve1`（source-interface、member vni、靜態的 ingress replication）；路由算好之後替每個對端探一次 underlay（`d.rt.nve`），第二層的泛洪到了對應 VNI 的 VLAN 就接上 underlay 的那幾段、從對端的 VLAN 繼續；MAC 學在 `nve1(對端)`；MTU 檢查在 underlay 的每一段加 50；`show nve peers / vni / interface`、`show vxlan`；封包追蹤與封包檢視標出外層。沒有多點傳送的 underlay、EVPN、L3VNI、anycast VTEP | ✅ |
 | BGP EVPN 與 anycast gateway | `nv overlay evpn`、`address-family l2vpn evpn`（全域與 neighbor 底下）、`evpn` → `vni <N> l2` → rd / route-target、`host-reachability protocol bgp`、`ingress-replication protocol bgp`、`suppress-arp`、`fabric forwarding anycast-gateway-mac` 與 `fabric forwarding mode anycast-gateway`。BGP 的鄰居關係算好之後（`state.rt.bgpSess`），每台 VTEP 的每個 L2VNI 當成一個來源沿著 l2vpn evpn 的鄰居傳一次（AS path、peer-AS check、下一站、extended community、retain、route-target），記下每台收到的路徑與有沒有匯入（`d.rt.evpn`）；匯入的 Type-3 的下一站就是 VNI 的對端，Type-2 的內容用到時再從來源那台的 MAC 位址表與 ARP 表讀。BGP 本身多了兩件事：neighbor 底下只有 l2vpn evpn 就不交換 IPv4；往鄰居的路是 BGP 自己學到的（loopback 之間的 eBGP multihop）時，先交換一輪再重試。anycast gateway 的介面用共用的虛擬 MAC、不收從 NVE 進來的訊框。沒有 L3VNI、Type-5、ESI、rewrite-evpn-rt-asn | ✅ |
+| 租戶的路由（VRF 與 L3VNI） | `vrf context` 的 `vni` / `rd` / `route-target … evpn`、L3VNI 的 VLAN 介面（`ip forward`）、`member vni … associate-vrf`、`router bgp` → `vrf` → `redistribute direct route-map`。每個有 L3VNI 的 VRF 也是 EVPN 的一個來源（帶 VRF 的 route-target、內容是 Type-5），和 L2VNI 走同一套傳遞；匯入它的 VRF 在路由都算好之後把網段放進自己的路由表（`route.vx3`：下一站的 VTEP、封裝用的 VNI、對面的 VRF）。轉送時像 MPLS VPN 那樣包一層外層封包（UDP 4789）走全域的路由表到那台 VTEP，再用對面的 VRF 繼續查。VNI 用發布者的，所以不同 VNI 的 VRF 之間（共用服務）也能匯入。沒有主機路由、同一台上的 VRF 互相匯入、import / export map | ✅ |
 | ECMP 的雜湊與 DLB | Nexus 照 `ip load-sharing address …` 指定的欄位與每台自己的 universal-id 算雜湊（預設連第四層的埠一起算；IOS 維持只看位址）；`show ip load-sharing`、`show routing hash`。RoCE 的每個 QP 有自己的 UDP 來源埠（照兩端的 QP 編號算，和 Linux 核心同一個算法），各自被雜湊；主機上 `NCCL_IB_QPS_PER_CONNECTION` 決定一條連線開幾個、`rdma res show qp` 看得到。`hardware profile dlb`（Nexus 9364C-GX，要重新開機）：flowlet 把流放到最不忙的出口，per-packet 平均分散但 RDMA 會亂序。訓練流量算進流量熱圖與介面的計數器。沒有模擬真正的雜湊演算法、flowlet 的時間、static-pinning（engine/ecmp.js、engine/nxecmp.js、engine/roce.js） | ✅ |
 | 每一路電的容量 | 機櫃自己的 A、B 兩路 PDU（三相 415 V，16 / 32 / 63 A）：負載超過額定斷路器就跳脫並記住，要人去復歸；跳了之後負載壓到另一路，可能連鎖。GPU 伺服器四個電源供應器（有電的要夠供應整台）、閒置 1.6 kW / 訓練中 5.2 kW；斷電過的設備電回來要重新開機，開機時只用閒置的電。機櫃立面圖顯示每一路的負載、跳脫與復歸，檢查「一路斷電時另一路要扛多少」；`ipmitool`。斷路器是超過就立刻跳，沒有模擬啟動突波與三相不平衡（engine/power.js、engine/rack.js） | ✅ |
 | VXLAN / EVPN | VTEP、VNI、第二層的虛擬鏈路、BGP 的 l2vpn evpn address-family | ✅（21-4、21-5） |
@@ -556,4 +558,4 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 9. 範本與 NX-OS 的自動化 → 21-6（已完成）。Ansible 的輸出照實際的格式（PLAY / TASK 的標題、`FAILED - RETRYING: [主機]: 名稱 (n retries left).`、`fatal: … UNREACHABLE!`、PLAY RECAP 的欄位），Jinja 的錯誤訊息（`Unexpected end of template. Jinja was looking for the following tags: 'endfor'.`、`Encountered unknown tag`、`'x' is undefined`、`can only concatenate str (not "int") to str`）是照記憶寫的，沒有另外找文件逐字核對；until 一直不成立時的訊息（Retries exhausted…）與「network os … is not supported by <模組>」是這個模擬自己的寫法。
 10. VXLAN → 21-4（已完成）。查證過的語法與輸出：NX-OS 的 VXLAN Configuration Guide（10.5 與 7.x 的 Configuring VXLAN）—— `feature nv overlay`、`feature vn-segment-vlan-based`、`vlan` 底下的 `vn-segment`、`interface nve1` 的 `source-interface loopback`、`member vni`、`ingress-replication protocol static`、`peer-ip`，提示字元 `config-if-nve` / `config-if-nve-vni`；`show nve peers` 的欄位（Interface / Peer-IP / State / LearnType / Uptime / Router-Mac）、`show nve vni` 的 Codes 與欄位、`show nve vni ingress-replication`、`show nve interface nve1 detail` 的第一行、MAC 位址表的 `nve1(位址)`、UDP 4789、外層 50 位元組。`config-if-nve-vni-ingr-rep` 這個提示字元、`show vxlan` 的兩欄與 `show interface nve1` 是照記憶寫的；flood-and-learn 時 `show nve peers` 是不是設定完就列出對端（這裡是 underlay 到得了就列）沒有查到明確的說法。
 11. EVPN → 21-5（已完成）。查證過的語法與輸出：NX-OS 的 VXLAN Configuration Guide 10.5(x) 的 Configuring VXLAN BGP EVPN —— `nv overlay evpn`、`host-reachability protocol bgp`、`ingress-replication protocol bgp`、`suppress-arp`（CloudScale 的機種不必另外切 TCAM）、`evpn` / `vni <N> l2` / `rd auto` / `route-target both {auto | rt}`（rd auto 與 route-target auto 沒有另外指定時自動帶上；auto 只適用 iBGP，eBGP 要手動指定）、RD 的 auto 是 Router ID:(VLAN + 32767)、RT 的 auto 是 AS:VNI、`fabric forwarding anycast-gateway-mac` 與 `fabric forwarding mode anycast-gateway`（每台 VTEP 要用同一個虛擬 MAC）、eBGP 的範例（Spine 的 `retain route-target all`、`set ip next-hop unchanged` 的 route-map、`send-community extended`、`disable-peer-as-check`、`allowas-in`、loopback 之間的 `ebgp-multihop 3`）、`show bgp l2vpn evpn summary` 的第一行、`show l2route evpn mac all` 與 `mac-ip all` 的欄位、`show nve peers` 的 CP、`show nve vni` 的 CP 與 SA、`show ip arp suppression-cache detail` 的欄位。照記憶寫的：路由鍵值的寫法（`[2]:[0]:[0]:[48]:[MAC]:[0]:[0.0.0.0]/216`、`[3]:[0]:[32]:[VTEP]/88`，文件的範例是舊的格式）、`show bgp l2vpn evpn` 的表頭與 `(L2VNI n)`、`show nve vni ingress-replication` 的 Source 欄（BGP-IMET）、提示字元 `config-evpn` / `config-evpn-evi`。`rewrite-evpn-rt-asn` 在 10.5 的那一頁只有連結、沒有說明，所以沒有做（打了會說明改用手動的 route-target）；`feature fabric forwarding` 文件沒有列，這裡可以打但不要求；一般的（非 anycast）VLAN 介面的 MAC 會不會當成 Type-2 發布沒有查到明確的說法，這裡會發布（不然往閘道的訊框在別台是不認識的目的地）。
-12. 多租戶（VRF、L3VNI、symmetric IRB、Type-5）→ 22-8（接著做）。
+12. 多租戶（VRF、L3VNI、symmetric IRB、Type-5）→ 22-8（已完成）。查證過的語法與輸出：同一份 10.5(x) 的 Configure VXLAN BGP EVPN —— `vrf context` 底下的 `vni <n>`、`rd auto`、`address-family ipv4 unicast`、`route-target both {auto | rt}` 與 `route-target both {auto | rt} evpn`（auto 只適用 iBGP；eBGP 與 VNI 不一樣的 VRF 之間要手動指定）、L3VNI 用的 VLAN（`vn-segment`）與 VLAN 介面（`vrf member`、`ip forward`、`no ip redirects`）、`member vni <n> associate-vrf`、新的寫法 `vni <n> l3`（10.2(3)F 之後，不需要 VLAN 與 VLAN 介面）、leaf 範例的 `router bgp` → `vrf` → `address-family ipv4 unicast` → `redistribute direct route-map HOST-SVI`、`advertise l2vpn evpn`；`show nve vni` 的 `L3 [vrf]` 那一列、`show ip route` 的 `segid: … tunnelid: … encap: VXLAN` 與 `(Asymmetric)`；downstream VNI（9.3(5) 之後，9300-FX 支援；靠手動的 route-target 匯入，只有 auto 不會產生）與共用服務 VRF 的例子（`route-target both 99:99 evpn`）。照記憶寫的：`route-target import <rt> evpn` 這種單方向的寫法（文件的範例都是 both）、Type-5 的鍵值 `[5]:[0]:[0]:[24]:[網段]/224` 與 `(L3VNI n)`（文件沒有 Type-5 的輸出範例）、`show nve vrf` 的欄位、提示字元 `config-vrf-af-ipv4` / `config-router-vrf` / `config-router-vrf-af`、IP-VRF 的 RD auto 是 Router ID:VRF 編號。Cisco 的範例用 `match tag` 的 route-map 挑要發布的直連網段，這裡的 route-map 沒有 tag：不帶 match（或用 prefix-list）的 route-map 才會放行。

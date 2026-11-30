@@ -63,7 +63,7 @@ export function showEvpnTable(st, d, onlyVni) {
     'Origin codes: i - IGP, e - EGP, ? - incomplete, | - multipath, & - backup, 2 - best2', '', '   Network            Next Hop            Metric     LocPrf     Weight Path'];
   const tail = (p) => ' '.repeat(22) + pad(fmtIp(p.nh), 26) + String(p.local || p.ibgp ? 100 : '').padStart(11) + String(p.local ? 32768 : 0).padStart(11) + ' ' + [...p.aspath, 'i'].join(' ');
   for (const x of tbl) {
-    o.push(`Route Distinguisher: ${x.rd}${x.vni != null ? `    (L2VNI ${x.vni})` : ''}`);
+    o.push(`Route Distinguisher: ${x.rd}${x.vni != null ? `    (${x.l3 ? 'L3VNI' : 'L2VNI'} ${x.vni})` : ''}`);
     for (const r of x.routes) {
       r.paths.forEach((p, k) => {
         const code = (k === 0 ? '*>' : '* ') + (p.local ? 'l' : p.ibgp ? 'i' : 'e');
@@ -73,7 +73,7 @@ export function showEvpnTable(st, d, onlyVni) {
     o.push('');
   }
   const notes = [];
-  if (!tbl.length) notes.push(onlyVni != null ? `（沒有 VNI ${onlyVni} 的路由）` : '（表是空的：這台沒有自己的 VNI，也沒有從鄰居收到任何 EVPN 的路由。Type-3 是「這台 VTEP 有這個 VNI」，Type-2 是「這個 MAC 在這台 VTEP 後面」，主機送過封包才會有 Type-2）');
+  if (!tbl.length) notes.push(onlyVni != null ? `（沒有 VNI ${onlyVni} 的路由）` : '（表是空的：這台沒有自己的 VNI，也沒有從鄰居收到任何 EVPN 的路由。Type-3 是「這台 VTEP 有這個 VNI」，Type-2 是「這個 MAC 在這台 VTEP 後面」（主機送過封包才會有），Type-5 是某個 VRF 發布的網段）');
   notes.push(...missingNotes(st, d));
   return notes.length ? [...o, ...notes] : o.slice(0, -1);
 }

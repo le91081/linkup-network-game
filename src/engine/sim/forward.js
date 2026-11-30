@@ -14,7 +14,7 @@ import { aclRules } from '../policy.js';
 import { TR_OFF } from './core.js';
 import { PBR_HITS, PROTO_NUM, QUIET, cidrList, denyLog, fmtDur, hash, hit, ipLen, selMatch, sess, sessId, vrfOf, isVlanSw, isTrunk } from './core.js';
 import { answerMac, arpTtl, floodPorts, l2Explore, learnPath, learns, macAgeOf, macKnown, reversed } from './l2.js';
-import { arpSuppressed } from '../evpn.js';
+import { arpSuppressed, evpnVrfWhy } from '../evpn.js';
 import { daiBlock } from './auth.js';
 import { findTunnel } from './tunnels.js';
 import { ldpId, mplsOn } from '../mplsvpn.js';
@@ -636,7 +636,8 @@ export function forward(state, ctx, startId, pkt) {
     }
     if (!route) {
       D('packet', `IP: s=${fmtIp(pkt.src)} (${inIf ? longIf(inIf.label) : 'local'}), d=${fmtIp(pkt.dst)}, len ${ipLen(pkt)}, unroutable`);
-      return drop(noRouteReason(state, dev, pkt.dst));
+      // VXLAN EVPN 的租戶 VRF：說得出是哪一台的哪個 VRF 有這個網段、為什麼沒有匯入
+      return drop((vrfNow && evpnVrfWhy(state, dev, vrfNow, pkt.dst)) || noRouteReason(state, dev, pkt.dst));
     }
     if (route.null0) {
       D('packet', `IP: s=${fmtIp(pkt.src)} (${inIf ? longIf(inIf.label) : 'local'}), d=${fmtIp(pkt.dst)} (Null0), len ${ipLen(pkt)}, discard`);
@@ -652,6 +653,21 @@ export function forward(state, ctx, startId, pkt) {
       dev = pe;
       inIf = { id: 'mpls:' + L.vrf, label: `MPLS（VPN 標籤 ${L.label}）`, vrf: L.vrf, bind: { t: 'mpls' }, rt: { ip: L.nh, vips: [], link: true } };
       log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 收到：外層標籤在上一站已經拿掉（PHP），看 VPN 標籤 ${L.label} 知道是 VRF ${L.vrf}，用 ${L.vrf} 的路由表繼續轉送` });
+      continue;
+    }
+    if (route.vx3 && !pkt.vx3) {
+      const L = route.vx3, pe = state.devices[L.dev], me = dev.rt.nve;
+      if (!pe || !me || !me.up) return drop(`${dev.name}：往 ${fmtIp(pkt.dst)} 的路要用 VXLAN 送給 ${fmtIp(L.nh)}，但這台的 nve1 沒有起來`);
+      log.push({ dev: dev.id, kind: 'vpn', text: `VXLAN 路由：VRF ${vrfNow} 往 ${fmtIp(pkt.dst)} 的路是 ${pe.name}（VTEP ${fmtIp(L.nh)}）用 BGP EVPN 發布的。封包包進 VXLAN，VNI 寫 ${L.vni}（${pe.name} 的 VRF ${L.vrf} 的 L3VNI${L.asym ? '：和自己這個 VRF 的不一樣，誰發布路由就用誰的 VNI' : ''}），外層 ${fmtIp(me.ip)} → ${fmtIp(L.nh)}` });
+      const r = forward(state, ctx, dev.id, { proto: 'udp', src: me.ip, dst: L.nh, sport: 49152 + ((pkt.src ^ pkt.dst) & 0x3fff), dport: 4789, ttl: 255, reply: pkt.reply, outer: true, len: ipLen(pkt) + 50,
+        vx3: { vni: L.vni, vrf: L.vrf, inner: { proto: pkt.proto, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply } } });
+      if (!r.ok) return r;
+      if (r.dev !== pe.id) return drop(`VNI ${L.vni} 的 VXLAN 封包到了 ${state.devices[r.dev].name}，不是發布這條路由的 ${pe.name}`);
+      const rv = pe.rt.evpn && pe.rt.evpn.vrfs.find((x) => x.vni === L.vni && x.up);
+      if (!rv) return drop(`${pe.name} 收到 VNI ${L.vni} 的 VXLAN 封包，但它的這個 L3VNI 沒有起來（或已經不屬於任何 VRF）：丟掉`);
+      dev = pe;
+      inIf = { id: 'l3vni:' + rv.name, label: `nve1（L3VNI ${L.vni}）`, vrf: rv.name, bind: { t: 'nve' }, rt: { ip: L.nh, vips: [], link: true } };
+      log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 拆開 VXLAN：VNI ${L.vni} 是 VRF ${rv.name} 的 L3VNI，用 ${rv.name} 的路由表繼續轉送` });
       continue;
     }
     const outIf = route.iface;
@@ -875,7 +891,7 @@ export function forward(state, ctx, startId, pkt) {
         + (path.some((h) => h.vx) ? `　[VXLAN VNI ${[...new Set(path.filter((h) => h.vx).map((h) => h.vx.vni))].join(',')}：${[...new Set(path.filter((h) => h.vx).map((h) => `${fmtIp(h.vx.a.ip)} → ${fmtIp(h.vx.b.ip)}`))].join('、')}]` : '')
         + (tgt.path.some((h) => h.wifi) ? '　[Wi-Fi]' : ''),
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
-      frame: { smac: outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}) },
+      frame: { smac: outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
     });
     // 沿路的交換器從進來的埠學到來源 MAC。目的 MAC 不在表裡（太久沒看到而過期）的話，只能往整個 VLAN 泛洪
     const keys = learnPath(state, path, outIf.rt.mac);

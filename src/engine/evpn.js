@@ -15,9 +15,16 @@
 //   - route-target 是 extended community：沒有 send-community extended 就不會帶出去，收到的人不知道要匯入哪裡
 //   - 自己沒有任何 VNI 匯入這個 route-target 的路由，收到就丟（Spine 就是這樣）；retain route-target all 才留著轉給別人
 //   - iBGP 學到的不再送給其他 iBGP 鄰居，除非是 route reflector（route-reflector-client）
-// 沒有做的：Type-5 與 L3VNI、MAC mobility 的序號、ESI 多重歸屬、route-map 的 match（EVPN 的路由只看有沒有 match：有 match 的那一條當作不符合）。
-import { fmtIp } from './ip.js';
+// 租戶的路由（L3VNI，設定見 nxl3vni.js）：每台 VTEP 的每個「有 L3VNI 的 VRF」也是一個來源，帶著 VRF 的 route-target 沿著同一組鄰居傳；
+//   它的內容是 Type-5（VRF 裡要發布的網段：redistribute direct / static、network）。
+//   別台的 VRF 只要匯入了這個 route-target 就收進自己的路由表（vxlan.js 的最後一步），下一站是發布的那台 VTEP，
+//   封裝用的 VNI 是發布那個 VRF 的 L3VNI —— 兩邊的 VNI 不一樣也可以（downstream VNI，共用服務的 VRF 就是這樣接的）。
+//   d.rt.evpn.vrfs = [{ name, vni, rd, imp, exp, up, why }]；L3 的來源多了 l3: true 與 vrf，recv[來源].into 是匯入它的 VRF。
+// 沒有做的：MAC mobility 的序號、ESI 多重歸屬、route-map 的 match（EVPN 的鄰居上的 route-map 只看有沒有 match：有 match 的那一條當作不符合）、
+//          同一台設備上兩個 VRF 之間的匯入、主機路由（Type-2 帶 L3VNI）、Type-5 的 gateway IP、router MAC 的檢查。
+import { fmtIp, netOf, parseIp } from './ip.js';
 import { isNexus } from './mtu.js';
+import { rmRoute } from './policy.js';
 
 const AUTO = { rd: 'auto', imp: ['auto'], exp: ['auto'] };
 const alive = (state, d) => !(state.down || {})[d.id] && !state.rt.off[d.id];
@@ -56,8 +63,9 @@ function spread(ev, src, sess, byId) {
     if (!ib && aspath.filter((a) => +a === +cB.asn).length > (+eB.allowAs || 0)) { note(B.id, A.id, 'loop'); return null; }
     if (eB.rmIn && !rmEvpn(B, eB.rmIn)) { note(B.id, A.id, 'rmin', { rm: eB.rmIn }); return null; }
     const R = B.rt.evpn;
-    if (!R.vnis.some((x) => x.imp.some((t) => rts.includes(t))) && !R.retain) {
-      note(B.id, A.id, !rts.length ? 'nort' : R.vnis.some((x) => x.vni === src.vni) ? 'rt' : 'noretain', stripped ? { stripped } : {});
+    const wanted = src.l3 ? R.vrfs.some((x) => x.up && x.imp.some((t) => rts.includes(t))) : R.vnis.some((x) => x.imp.some((t) => rts.includes(t)));
+    if (!wanted && !R.retain) {
+      note(B.id, A.id, !rts.length ? 'nort' : (src.l3 ? R.vrfs.length : R.vnis.some((x) => x.vni === src.vni)) ? 'rt' : 'noretain', stripped ? { stripped } : {});
       return null;
     }
     // 下一站：自己發出的是自己的 VTEP 位址；iBGP 不變；eBGP 轉送時改成自己，除非 route-map 設了 set ip next-hop unchanged
@@ -80,8 +88,8 @@ function spread(ev, src, sess, byId) {
   for (const [id, slot] of Object.entries(rib)) {
     const paths = Object.values(slot).sort(better);
     if (!paths.length) continue;
-    const R = byId[id].rt.evpn, hit = R.vnis.find((x) => x.vni === src.vni && x.imp.some((t) => paths[0].rts.includes(t)));
-    R.recv[src.id] = { paths, imported: hit ? hit.vni : null };
+    const R = byId[id].rt.evpn, hit = src.l3 ? null : R.vnis.find((x) => x.vni === src.vni && x.imp.some((t) => paths[0].rts.includes(t)));
+    R.recv[src.id] = { paths, imported: hit ? hit.vni : null, into: src.l3 ? R.vrfs.filter((x) => x.up && x.imp.some((t) => paths[0].rts.includes(t))).map((x) => x.name) : [] };
   }
 }
 
@@ -101,7 +109,16 @@ export function prepEvpn(state) {
       const st = nve && nve.vnis.find((x) => x.vni === +m.vni);
       vnis.push({ vni: +m.vni, vlan: v.id, rd: !c.rd || c.rd === 'auto' ? `${fmtIp(rid)}:${32767 + v.id}` : c.rd, imp: rts(c.imp), exp: rts(c.exp), autoRt: (c.imp || ['auto']).includes('auto') || (c.exp || ['auto']).includes('auto'), up: !!(nve && nve.up && st && st.up), t3: m.ir === 'bgp', arpSup: !!m.arpSup });
     }
-    d.rt.evpn = { asn, rid, vnis, recv: {}, retain: !!(d.bgp.evpn || {}).retain || d.bgp.neighbors.some((n) => n.evpn && n.evpn.rrClient) };
+    // 有 L3VNI 的 VRF（租戶）：RD 的 auto 是 Router ID:VRF 的編號，route-target 的 auto 是 AS:L3VNI
+    const vrfs = [];
+    Object.entries(d.vrfs || {}).forEach(([name, cfg], k) => {
+      if (cfg.style !== 'ctx' || !cfg.vni) return;
+      const st = nve && nve.vnis.find((x) => x.l3 && x.vni === +cfg.vni);
+      const e = cfg.evpn || { imp: [], exp: [] }, rts = (list) => [...new Set((list.length ? list : ['auto']).map((x) => (x === 'auto' ? `${asn}:${cfg.vni}` : x)))];
+      vrfs.push({ name, vni: +cfg.vni, rd: !cfg.rd || cfg.rd === 'auto' ? `${fmtIp(rid)}:${k + 3}` : cfg.rd, imp: rts(e.imp), exp: rts(e.exp), up: !!(nve && nve.up && st && st.up),
+        why: !d.nve ? '這台沒有 interface nve1' : !nve || !nve.up ? `nve1 沒有起來：${(nve || {}).why || ''}` : !st ? `interface nve1 底下沒有 member vni ${cfg.vni} associate-vrf：這台不會用這個 VNI 收送 VRF ${name} 的封包` : st.up ? '' : st.why });
+    });
+    d.rt.evpn = { asn, rid, vnis, vrfs, recv: {}, retain: !!(d.bgp.evpn || {}).retain || d.bgp.neighbors.some((n) => n.evpn && n.evpn.rrClient) };
   }
   const sess = [];
   for (const s of state.rt.bgpSess || []) {
@@ -112,6 +129,7 @@ export function prepEvpn(state) {
     ev.sess.push({ a: A.id, b: B.id, na: nA.ip, nb: nB.ip });
   }
   for (const d of devs) for (const x of d.rt.evpn.vnis) if (x.up) ev.srcs.push({ id: d.id + '|' + x.vni, dev: d.id, vni: x.vni, vlan: x.vlan, rd: x.rd, exp: x.exp, ip: d.rt.nve.ip, t3: x.t3 });
+  for (const d of devs) for (const x of d.rt.evpn.vrfs) if (x.up) ev.srcs.push({ id: d.id + '|vrf:' + x.name, dev: d.id, l3: true, vrf: x.name, vni: x.vni, rd: x.rd, exp: x.exp, ip: d.rt.nve.ip });
   for (const src of ev.srcs) spread(ev, src, sess, byId);
 }
 
@@ -122,7 +140,7 @@ const recvOf = (d, src) => (d.rt && d.rt.evpn && d.rt.evpn.recv[src.id]) || null
 export function evpnPeers(state, d, vni) {
   const out = [];
   for (const src of srcsOf(state)) {
-    if (src.dev === d.id || src.vni !== +vni || !src.t3) continue;
+    if (src.l3 || src.dev === d.id || src.vni !== +vni || !src.t3) continue;
     const r = recvOf(d, src);
     if (r && r.imported === src.vni && !out.some((x) => x.ip === r.paths[0].nh)) out.push({ ip: r.paths[0].nh, src: src.dev, vtep: src.ip, nhBy: r.paths[0].nhBy || null });
   }
@@ -151,7 +169,7 @@ export function evpnMacs(state, d) {
   const out = [];
   if (!d.rt || !d.rt.evpn || !d.rt.evpn.vnis.length) return out;
   for (const src of srcsOf(state)) {
-    if (src.dev === d.id) continue;
+    if (src.l3 || src.dev === d.id) continue;
     const r = recvOf(d, src), mine = r && r.imported != null ? d.rt.evpn.vnis.find((x) => x.vni === r.imported) : null;
     if (!mine) continue;
     for (const m of evpnLocalMacs(state, state.devices[src.dev], src.vlan)) {
@@ -191,8 +209,8 @@ export function evpnMissing(state, d, vni) {
   if (!ev || !mine) return out;
   const down = (x) => !alive(state, x);
   for (const o of Object.values(state.devices)) {
-    if (o.id === d.id || down(o) || !o.nve || !(o.nve.members || []).some((m) => +m.vni === +vni)) continue;
-    const src = ev.srcs.find((x) => x.dev === o.id && x.vni === +vni);
+    if (o.id === d.id || down(o) || !o.nve || !(o.nve.members || []).some((m) => +m.vni === +vni && !m.l3)) continue;
+    const src = ev.srcs.find((x) => !x.l3 && x.dev === o.id && x.vni === +vni);
     if (!src) {
       const st = o.rt.nve && o.rt.nve.vnis.find((x) => x.vni === +vni);
       const why = !evpnOn(o) ? `${o.name} 沒有 nv overlay evpn` : !o.nve.hostBgp ? `${o.name} 的 nve1 沒有 host-reachability protocol bgp：它不會用 BGP 告訴別人自己有哪些 VNI` : !(o.bgp && o.bgp.asn) ? `${o.name} 沒有 router bgp`
@@ -235,9 +253,10 @@ export function evpnTable(state, d) {
   const R = d.rt && d.rt.evpn, ev = state.rt && state.rt.evpn;
   if (!R || !ev) return [];
   const blocks = new Map();
-  const blk = (rd, vni) => { const k = rd; if (!blocks.has(k)) blocks.set(k, { rd, vni: vni ?? null, routes: [] }); const b = blocks.get(k); if (vni != null) b.vni = vni; return b; };
+  const blk = (rd, vni, l3) => { const k = rd; if (!blocks.has(k)) blocks.set(k, { rd, vni: vni ?? null, routes: [] }); const b = blocks.get(k); if (vni != null) { b.vni = vni; if (l3) b.l3 = true; } return b; };
   const routesOf = (src) => {
     const o = state.devices[src.dev], list = [];
+    if (src.l3) return evpnPrefixes(state, o, src.vrf).map((p) => ({ type: 5, net: p.net, bits: p.bits, key: `[5]:[0]:[0]:[${p.bits}]:[${fmtIp(p.net)}]/224` }));
     for (const m of evpnLocalMacs(state, o, src.vlan)) {
       list.push({ type: 2, mac: m.mac, ip: null, key: `[2]:[0]:[0]:[48]:[${dotMac(m.mac)}]:[0]:[0.0.0.0]/216` });
       for (const ip of m.ips) list.push({ type: 2, mac: m.mac, ip, key: `[2]:[0]:[0]:[48]:[${dotMac(m.mac)}]:[32]:[${fmtIp(ip)}]/272` });
@@ -246,15 +265,17 @@ export function evpnTable(state, d) {
     return list;
   };
   for (const x of R.vnis) blk(x.rd, x.vni);
+  for (const x of R.vrfs) blk(x.rd, x.vni, true);
   for (const src of ev.srcs) {
     const list = routesOf(src);
-    if (src.dev === d.id) { for (const r of list) blk(src.rd, src.vni).routes.push({ ...r, paths: [{ nh: src.ip, aspath: [], best: true, local: true }] }); continue; }
+    if (src.dev === d.id) { for (const r of list) blk(src.rd, src.vni, src.l3).routes.push({ ...r, paths: [{ nh: src.ip, aspath: [], best: true, local: true }] }); continue; }
     const r = recvOf(d, src);
     if (!r) continue;
     const paths = r.paths.map((p, k) => ({ nh: p.nh, aspath: p.aspath, best: k === 0, ibgp: !!p.ibgp, from: p.from }));
     for (const x of list) blk(src.rd).routes.push({ ...x, paths });
     // 匯入之後，在自己那個 VNI 的 RD 底下還會再出現一份
     if (r.imported != null) { const mine = R.vnis.find((y) => y.vni === r.imported); for (const x of list) blk(mine.rd, mine.vni).routes.push({ ...x, paths: [paths[0]], imported: src.rd }); }
+    for (const name of r.into || []) { const mine = R.vrfs.find((y) => y.name === name); for (const x of list) blk(mine.rd, mine.vni, true).routes.push({ ...x, paths: [paths[0]], imported: src.rd }); }
   }
   const ord = (r) => r.type * 10 + (r.ip != null ? 1 : 0);
   for (const b of blocks.values()) b.routes.sort((a, c) => ord(a) - ord(c) || a.key.localeCompare(c.key));
@@ -274,10 +295,70 @@ export function evpnNeighbors(state, d) {
       for (const src of ev.srcs) {
         const r = R.recv[src.id];
         if (!r || !r.paths.some((x) => x.from === o)) continue;
-        pfx += (src.t3 ? 1 : 0) + evpnLocalMacs(state, state.devices[src.dev], src.vlan).reduce((a, m) => a + 1 + m.ips.length, 0);
+        pfx += src.l3 ? evpnPrefixes(state, state.devices[src.dev], src.vrf).length : (src.t3 ? 1 : 0) + evpnLocalMacs(state, state.devices[src.dev], src.vlan).reduce((a, m) => a + 1 + m.ips.length, 0);
       }
     } else if (p.state === 'Established') why = '鄰居關係建立了，但對面的 neighbor 底下沒有 address-family l2vpn evpn：這個位址家族沒有協商起來，不會交換 EVPN 的路由';
     out.push({ ip: n.ip, remoteAs: n.remoteAs, state: p.state, why: why || p.why || '', up: p.up || 0, pfx, on: !!s });
   }
   return out;
+}
+
+/**
+ * 某台 VTEP 的某個 VRF 用 EVPN 發布出去的網段（Type-5）：[{ net, bits, how: 'direct' | 'static' | 'network' }]
+ * 照 router bgp → vrf <名稱> → address-family ipv4 unicast 底下的設定：redistribute direct / static（要有 route-map 放行）、network（路由表裡要有一模一樣的）。
+ * 主機路由（Type-2 的 MAC-IP 帶著 VRF 的 route-target）沒有做：VRF 裡跨機櫃的網段靠 L2VNI 橋接
+ */
+export function evpnPrefixes(state, d, vrf) {
+  const a = ((d.bgp || {}).vrfAf || {})[vrf], out = [];
+  const add = (net, bits, how) => { if (!out.some((x) => x.net === net && x.bits === bits)) out.push({ net, bits, how }); };
+  const mine = (d.rt.routes || []).filter((r) => !r.bad && (r.vrf || '') === vrf && !r.vx3);
+  if (a) {
+    for (const r of mine) {
+      if (r.type === 'C' && a.conn && rmRoute(d, a.connRm, r)) add(r.net, r.bits, 'direct');
+      else if (r.type === 'S' && a.static && rmRoute(d, a.staticRm, r)) add(r.net, r.bits, 'static');
+    }
+    for (const c of a.nets || []) { const [ip, b] = c.split('/'), net = parseIp(ip), bits = +b; if (mine.some((r) => r.net === net && r.bits === bits)) add(net, bits, 'network'); }
+  }
+  return out.sort((p, q) => (p.net >>> 0) - (q.net >>> 0) || p.bits - q.bits);
+}
+
+/** 這台 VTEP 要放進各個 VRF 的 EVPN 路由（還沒確認 underlay 到不到得了下一站）：[{ vrf, net, bits, how, nh, nhBy, ibgp, aspath, src }] */
+export function evpnVrfRoutes(state, d) {
+  const out = [], R = d.rt && d.rt.evpn, ev = state.rt && state.rt.evpn;
+  if (!R || !ev || !R.vrfs.length) return out;
+  for (const src of ev.srcs) {
+    if (!src.l3 || src.dev === d.id) continue;
+    const r = R.recv[src.id];
+    if (!r || !r.into.length) continue;
+    const p = r.paths[0];
+    for (const pf of evpnPrefixes(state, state.devices[src.dev], src.vrf)) for (const v of r.into) out.push({ vrf: v, net: pf.net, bits: pf.bits, how: pf.how, nh: p.nh, nhBy: p.nhBy || null, ibgp: !!p.ibgp, aspath: p.aspath, src });
+  }
+  return out;
+}
+
+/** 某個 VRF 裡沒有往 ip 的路由：是哪一台的哪個 VRF 有這個網段、為什麼沒有進來（給轉送失敗的訊息用）。找不到原因回傳 null */
+export function evpnVrfWhy(state, d, vrf, ip) {
+  const R = d.rt && d.rt.evpn, ev = state.rt && state.rt.evpn, V = R && R.vrfs.find((x) => x.name === vrf);
+  if (!ev || !V) return null;
+  // 同一台上的另一個 VRF：分開的路由表，就算在同一台交換器上也不互通
+  const here = (d.rt.routes || []).find((r) => !r.bad && !r.vx3 && r.vrf && r.vrf !== vrf && r.type === 'C' && netOf(ip, r.bits) === r.net);
+  if (here) return `${d.name} 的 VRF ${vrf} 裡沒有往 ${fmtIp(ip)} 的路由：${fmtIp(here.net)}/${here.bits} 在同一台的 VRF ${here.vrf} 裡。每個 VRF 是各自獨立的路由表，在同一台交換器上也互相看不到`;
+  for (const o of Object.values(state.devices)) {
+    if (o.id === d.id || !alive(state, o) || !o.rt || !o.rt.evpn) continue;
+    for (const ov of o.rt.evpn.vrfs) {
+      const has = (o.rt.routes || []).find((r) => !r.bad && !r.vx3 && (r.vrf || '') === ov.name && (r.type === 'C' || r.type === 'S') && r.bits > 0 && netOf(ip, r.bits) === r.net);
+      if (!has) continue;
+      const where = `${fmtIp(has.net)}/${has.bits} 在 ${o.name} 的 VRF ${ov.name} 裡`;
+      if (!V.up) return `${d.name} 的 VRF ${vrf} 裡沒有往 ${fmtIp(ip)} 的路由（${where}）：${d.name} 這個 VRF 的 L3VNI ${V.vni} 沒有起來 —— ${V.why}`;
+      if (!ov.up) return `${d.name} 的 VRF ${vrf} 裡沒有往 ${fmtIp(ip)} 的路由（${where}）：${o.name} 那個 VRF 的 L3VNI ${ov.vni} 沒有起來 —— ${ov.why}`;
+      const pf = evpnPrefixes(state, o, ov.name).find((p) => netOf(ip, p.bits) === p.net);
+      if (!pf) return `${d.name} 的 VRF ${vrf} 裡沒有往 ${fmtIp(ip)} 的路由（${where}）：${o.name} 沒有把它發布出去（router bgp → vrf ${ov.name} → address-family ipv4 unicast → redistribute direct route-map <名稱>，route-map 要存在而且放行）`;
+      const src = ev.srcs.find((x) => x.l3 && x.dev === o.id && x.vrf === ov.name), r = src && recvOf(d, src);
+      if (r && r.into.includes(vrf)) continue;
+      if (r && !r.paths[0].rts.length) return `${d.name} 的 VRF ${vrf} 裡沒有往 ${fmtIp(ip)} 的路由（${where}）：路由送到的時候沒有帶 route-target（鄰居底下要 send-community extended）`;
+      if (r || (ev.drops[src.id] || []).some((x) => x.at === d.id && x.code === 'rt')) return `${d.name} 的 VRF ${vrf} 裡沒有往 ${fmtIp(ip)} 的路由：${where}，它帶的 route-target 是 ${src.exp.join('、')}，而 ${vrf} 匯入的只有 ${V.imp.join('、')}。沒有匯入，就等於看不到那個 VRF 的網段`;
+      return `${d.name} 的 VRF ${vrf} 裡沒有往 ${fmtIp(ip)} 的路由（${where}）：${o.name} 的 EVPN 路由沒有送到這台（show bgp l2vpn evpn summary）`;
+    }
+  }
+  return null;
 }

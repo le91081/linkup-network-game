@@ -18,7 +18,8 @@
 //     member vni 10010
 //       suppress-arp
 //       ingress-replication protocol bgp
-// 沒有做的：member vni … mcast-group（記得住，但 underlay 沒有 PIM，VNI 起不來）、associate-vrf（L3VNI）、global 開頭的設定。
+//     member vni 50001 associate-vrf       （L3VNI：見 nxl3vni.js）
+// 沒有做的：member vni … mcast-group（記得住，但 underlay 沒有 PIM，VNI 起不來）、global 開頭的設定。
 import { isNexus } from './mtu.js';
 import { parseIp } from './ip.js';
 
@@ -56,13 +57,25 @@ export function nxvCommands({ dev, err, S, enter }) {
     if (!/^\d+$/.test(vni) || +vni < 1 || +vni > VNI_MAX) return err(`% Invalid VNI：member vni <1-${VNI_MAX}>`);
     const n = nve();
     let m = n.members.find((x) => +x.vni === +vni);
+    const fresh = !m;
     if (!m) { m = { vni: +vni, ir: null, peers: [], mcast: null }; n.members.push(m); n.members.sort((a, b) => a.vni - b.vni); }
+    // 指令有錯的時候，剛剛才建立的那一筆不要留著
+    const bad = (text) => { if (fresh) n.members = n.members.filter((x) => x !== m); return err(text); };
     const t = String(rest || '').trim().split(/\s+/).filter(Boolean);
     if (t.length) {
-      if (t[0] === 'associate-vrf') return err('% 這個模擬還沒有 L3VNI（member vni … associate-vrf 是 VXLAN 路由用的）');
-      if (!'mcast-group'.startsWith(t[0]) || parseIp(t[1] || '') == null) return err('用法：member vni <VNI> [mcast-group <群組位址>]');
+      if (t[0] === 'associate-vrf') {
+        // L3VNI：這個 VNI 不是某個網段，而是某個 VRF 用來在 VTEP 之間送路由過的封包
+        if (!n.hostBgp) return bad('% member vni … associate-vrf 要搭配 BGP EVPN：先在 interface nve1 底下設定 host-reachability protocol bgp');
+        if (!fresh && !m.l3 && (m.ir || m.mcast)) return err(`% VNI ${vni} 已經是第二層的 VNI（底下有 ingress-replication 或 mcast-group）：先 no member vni ${vni}`);
+        Object.assign(m, { l3: true, ir: null, peers: [], mcast: null }); delete m.arpSup;
+        enter('nve', null);
+        return Object.values(dev().vrfs || {}).some((v) => +v.vni === +vni) ? undefined : `（還沒有任何 VRF 用 VNI ${vni}：vrf context <名稱> 底下 vni ${vni}）`;
+      }
+      if (m.l3) return err(`% VNI ${vni} 是 L3VNI（associate-vrf）：先 no member vni ${vni} 才能改成第二層的 VNI`);
+      if (!'mcast-group'.startsWith(t[0]) || parseIp(t[1] || '') == null) return bad('用法：member vni <VNI> [mcast-group <群組位址> | associate-vrf]');
       m.mcast = t[1]; m.ir = null;
     }
+    if (m.l3) return err(`% VNI ${vni} 是某個 VRF 的 L3VNI（member vni ${vni} associate-vrf）：底下沒有可以設定的東西`);
     enter('nvevni', m);
     return m.mcast ? '（mcast-group：廣播用多點傳送送給同一個群組的 VTEP，underlay 要跑 PIM。這個網路沒有 PIM，VNI 不會起來；改用 ingress-replication protocol static）' : undefined;
   };
@@ -149,6 +162,7 @@ export function nveLines(d) {
   if (n.hostBgp) o.push(' host-reachability protocol bgp');
   if (n.lo != null) o.push(` source-interface loopback${n.lo}`);
   for (const m of n.members || []) {
+    if (m.l3) { o.push(` member vni ${m.vni} associate-vrf`); continue; }
     o.push(m.mcast ? ` member vni ${m.vni} mcast-group ${m.mcast}` : ` member vni ${m.vni}`);
     if (m.arpSup) o.push('  suppress-arp');
     if (m.ir === 'bgp') o.push('  ingress-replication protocol bgp');

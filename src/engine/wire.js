@@ -70,6 +70,11 @@ export function infoOf(f) {
   if (f.proto === 'icmp') return `Echo (ping) ${f.reply ? 'reply  ' : 'request'}  id=0x${(f.reply ? f.dport : f.sport).toString(16).padStart(4, '0')}, seq=1/256, ttl=${f.ttl}`;
   if (f.proto === 'esp') return f.ssl ? 'Application Data（SSL-VPN 的加密內容）' : `ESP (SPI=0x${(f.spi || 0).toString(16).padStart(8, '0')})`;
   if (f.natt) return `UDP 4500 → 4500  ESP (SPI=0x${(f.spi || 0).toString(16).padStart(8, '0')})（NAT-T：ESP 包在 UDP 裡）`;
+  if (f.vx3) {
+    const q = f.vx3.inner || {};
+    const what = q.proto === 'icmp' ? `ICMP Echo (ping) ${q.reply ? 'reply' : 'request'}` : q.proto ? `${q.proto.toUpperCase()} ${q.sport} → ${q.dport}` : 'IP';
+    return `VXLAN (VNI ${f.vx3.vni})  裡面：${q.src != null ? fmtIp(q.src) : '?'} → ${q.dst != null ? fmtIp(q.dst) : '?'}  ${what}`;
+  }
   if (f.proto === 'gre') {
     const q = (f.gre && f.gre.inner) || {};
     const what = q.proto === 'icmp' ? `ICMP Echo (ping) ${q.reply ? 'reply' : 'request'}` : q.proto ? `${q.proto.toUpperCase()} ${q.sport} → ${q.dport}` : 'IP';

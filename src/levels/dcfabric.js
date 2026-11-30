@@ -1599,4 +1599,147 @@ export const LEVELS98 = [
     },
     recap: ['流量走哪一張網路，看的是目的位址：儲存要掛它在儲存網路上的位址，checkpoint 才不會擠到前端。', '寫入的頻寬 = 大小 ÷ 可以接受的時間 × 同時寫的節點數；用戶端要分散到每個資料埠，整條路的 MTU 要一致。'],
   },
+  {
+    id: 'l204', chapter: 22, title: '兩個團隊共用一個叢集', subtitle: '多租戶：每個團隊一個 VRF、每個 VRF 一個 L3VNI；route-target 決定誰看得到誰；共用的儲存怎麼接，才不會變成兩邊互通的後門',
+    tags: ['VRF', 'EVPN', 'VXLAN', '多租戶', 'route-target', 'L3VNI', 'Nexus', 'GPU'],
+    brief: '同一個 GPU 叢集分給 A、B 兩個團隊用。規定很簡單：A 的訓練工作不能碰到 B 的節點與資料，反過來也一樣；但兩邊都要掛得到同一套共用儲存。同事昨天把 B 團隊的第二台節點與共用儲存接上線，結果稽核的掃描發現 B-GPU-2 竟然 ping 得到 A 團隊的節點，B 團隊自己的兩台反而不通，共用儲存也沒有人掛得上。請把租戶隔開、把該通的接通。',
+    given: [
+      ['節點', 'A-GPU-1（Leaf-1）10.1.1.10 · B-GPU-1（Leaf-1）10.2.1.10 · A-GPU-2（Leaf-2）10.1.2.10 · B-GPU-2（Leaf-2）10.2.2.10 · 共用儲存（Leaf-3，NFS）10.9.0.10'],
+      ['租戶 A', 'VRF TENANT-A · L3VNI 50001 · route-target 65000:50001 · 網段 10.1.1.0/24（Leaf-1 的 Vlan11）、10.1.2.0/24（Leaf-2 的 Vlan12）'],
+      ['租戶 B', 'VRF TENANT-B · L3VNI 50002 · route-target 65000:50002 · 網段 10.2.1.0/24（Leaf-1 的 Vlan21）、10.2.2.0/24（Leaf-2 的 Vlan22）'],
+      ['共用儲存', 'VRF SHARED · L3VNI 50999 · route-target 65000:50999 · 網段 10.9.0.0/24（Leaf-3 的 Vlan90）'],
+      ['每個網段', '只在一台 Leaf 上，閘道是那台 Leaf 的 Vlan 介面（.1）。跨機櫃的流量在進來的 Leaf 查路由，用 L3VNI 包成 VXLAN 送到對面的 Leaf'],
+      ['規範', '兩個團隊之間不互通；兩邊都連得到共用儲存。不可以為了「先通再說」把 A、B 的 route-target 互相匯入'],
+      ['可以對照', 'Leaf-1 的兩個租戶是設好的（show running-config、show nve vni、show vrf）'],
+    ],
+    learn: [
+      { t: '隔離做在哪一層', d: '只靠 VLAN 與 ACL 分租戶，網段一多就一定有漏網的規則。比較可靠的做法是讓每個租戶有自己的路由表（VRF）：別人的網段根本不在表裡，想繞也繞不過去。再往主機那一邊推，是把隔離做在伺服器的 DPU / SmartNIC 上（租戶拿到整台實體機時，交換器看不到裡面）。這一關做的是交換器上的 VRF。' },
+      { t: 'VRF 在 fabric 上：L3VNI', d: '一台 Leaf 上的 VRF 很單純，問題是跨機櫃：Spine 只看 underlay，不認得租戶。VXLAN EVPN 的做法是每個 VRF 配一個 VNI（L3VNI）：進來的 Leaf 在租戶的 VRF 裡查路由，把封包包成 VXLAN、VNI 寫那個 VRF 的編號；對面的 Leaf 拆開，看 VNI 就知道要用哪個 VRF 的路由表。設定有四塊：vrf context（vni、route-target）、L3VNI 用的 VLAN 與 Vlan 介面（ip forward）、interface nve1 的 member vni … associate-vrf、router bgp 底下的 vrf。' },
+      { t: '兩邊各查一次路由', d: '進來的 Leaf 查一次（決定送給哪台 VTEP），對面的 Leaf 再查一次（送進目的網段），中間走的是 L3VNI，這叫 symmetric IRB。和上一章「每台 Leaf 都要有每個網段」的做法比，Leaf 只需要有自己底下的網段：別台的網段是 BGP 用 Type-5 路由（一個 VRF 發布的 IP 網段）告訴它的。' },
+      { t: '介面放進哪個 VRF，主機就在哪個租戶', d: '主機自己沒有「租戶」的概念，它只知道閘道。閘道的 Vlan 介面屬於哪個 VRF（vrf member），那個網段的主機就在哪個租戶裡。放錯一個介面，整個網段就進了別人的路由表 —— 這是多租戶最常見的事故。注意 NX-OS 改 vrf member 會把介面上的 IP 位址清掉，要重新設定。' },
+      { t: 'route-target 決定誰看得到誰', d: '每個 VRF 發布路由時帶著自己的 route-target，別的 VRF 匯入了才收得進來。租戶只匯入自己的，所以互相看不到。共用的服務（儲存、DNS、授權伺服器）放在另一個 VRF：租戶匯入它的 route-target，它匯入每個租戶的 —— 兩個方向都要有，不然封包送得到、回不來。' },
+      { t: '為什麼共用的 VRF 不會變成後門', d: 'A 匯入了 SHARED 的路由，SHARED 也匯入了 A 與 B 的，但 A 的路由表裡還是沒有 B：匯入的路由只是放進自己的表裡用，不會再帶著自己的 route-target 轉送出去。A 的封包要到 B，第一步在自己的 Leaf 上就沒有路。真的需要讓流量經過某台設備再互通（例如防火牆），是另外一種設計。' },
+      { t: 'VXLAN 標頭裡的 VNI 是誰的', d: 'A 的節點送往共用儲存的封包，VNI 寫的是 SHARED 的 50999，不是 A 自己的 50001：路由是誰發布的，就用誰的 VNI，這樣對面拆開就落在正確的 VRF。回程則是 50001。兩邊用的 VNI 不一樣的這種情況叫 downstream VNI（NX-OS 9.3(5) 之後支援），route-target 一定要手動指定。' },
+    ],
+    setup() {
+      const node = (id, name, ip, pos) => D('gpusrv', id, { name, host: id, pos, ip, gw: ip.split('.').slice(0, 3).join('.') + '.1' });
+      const s = makeState([
+        D('n9332', 's1', { name: 'Spine-1', pos: [-5, -9] }), D('n9332', 's2', { name: 'Spine-2', pos: [5, -9] }),
+        D('n93180', 'l1', { name: 'Leaf-1', pos: [-10, -2] }), D('n93180', 'l2', { name: 'Leaf-2', pos: [1, -2] }), D('n93180', 'l3', { name: 'Leaf-3', pos: [11, -2] }),
+        node('a1', 'A-GPU-1', '10.1.1.10', [-12.5, 5]), node('b1', 'B-GPU-1', '10.2.1.10', [-7.5, 5]), node('a2', 'A-GPU-2', '10.1.2.10', [-1.5, 5]), node('b2', 'B-GPU-2', '10.2.2.10', [3.5, 5]),
+        D('stornode', 'nas', { name: '共用儲存', host: 'nas', pos: [11, 5], ip: '10.9.0.10', gw: '10.9.0.1' }),
+      ], [
+        ...[1, 2, 3].flatMap((n) => [[`s1:Eth1/${n}`, `l${n}:Eth1/49`], [`s2:Eth1/${n}`, `l${n}:Eth1/50`]]),
+        ['l1:Eth1/1', 'a1:eth0'], ['l1:Eth1/2', 'b1:eth0'], ['l2:Eth1/1', 'a2:eth0'], ['l2:Eth1/2', 'b2:eth0'], ['l3:Eth1/51', 'nas:data1'],
+      ]);
+      recompute(s);
+      const up = (port, ip) => [`interface ${port}`, 'no switchport', 'mtu 9216', `ip address ${ip}`, 'no shutdown', 'exit'];
+      const ov = (ip, as, spine) => [`neighbor ${ip}`, `remote-as ${as}`, 'update-source loopback0', 'ebgp-multihop 3', 'address-family l2vpn evpn', 'send-community extended', ...(spine ? ['route-map NH-UNCHANGED out'] : []), 'exit', 'exit'];
+      // 一個 VRF 在一台 Leaf 上要的東西。parts：vrf（vrf context 與 BGP）、svi（L3VNI 的 VLAN 與 Vlan 介面）、nve（member vni … associate-vrf）
+      const tenant = (as, [name, vni, vlan], imports, parts = ['vrf', 'svi', 'nve']) => [
+        ...(parts.includes('vrf') ? [`vrf context ${name}`, `vni ${vni}`, 'rd auto', 'address-family ipv4 unicast', `route-target both 65000:${vni} evpn`, ...imports.map((r) => `route-target import ${r} evpn`), 'exit', 'exit',
+          `router bgp ${as}`, `vrf ${name}`, 'address-family ipv4 unicast', 'redistribute direct route-map ALL-DIRECT', 'exit', 'exit', 'exit'] : []),
+        ...(parts.includes('svi') ? [`vlan ${vlan}`, `name L3VNI-${name}`, `vn-segment ${vni}`, 'exit', `interface vlan ${vlan}`, 'no shutdown', `vrf member ${name}`, 'ip forward', 'exit'] : []),
+        ...(parts.includes('nve') ? ['interface nve1', `member vni ${vni} associate-vrf`, 'exit'] : [])];
+      const gw = (vlan, vname, vrf, ip, port) => [`vlan ${vlan}`, `name ${vname}`, 'exit', `interface ethernet ${port}`, `switchport access vlan ${vlan}`, 'spanning-tree port type edge', 'exit', `interface vlan ${vlan}`, 'no shutdown', `vrf member ${vrf}`, `ip address ${ip}/24`, 'exit'];
+      for (const n of [1, 2, 3]) {
+        cfg(s, 'l' + n, ['nv overlay evpn', 'feature bgp', 'feature interface-vlan', 'feature vn-segment-vlan-based', 'feature nv overlay',
+          'interface loopback0', `ip address 10.255.1.${n}/32`, 'exit',
+          ...up('Ethernet1/49', `10.0.1.${n * 2 - 1}/31`), ...up('Ethernet1/50', `10.0.2.${n * 2 - 1}/31`),
+          'route-map ALL-DIRECT permit 10', 'exit',
+          `router bgp ${65100 + n}`, `router-id 10.255.1.${n}`, 'address-family ipv4 unicast', `network 10.255.1.${n}/32`, 'maximum-paths 4', 'exit',
+          ...nbr(`10.0.1.${n * 2 - 2}`, 65000), ...nbr(`10.0.2.${n * 2 - 2}`, 65000), ...ov('10.255.0.1', 65000), ...ov('10.255.0.2', 65000), 'exit',
+          'interface nve1', 'no shutdown', 'host-reachability protocol bgp', 'source-interface loopback0', 'exit']);
+      }
+      for (const k of [1, 2]) {
+        cfg(s, 's' + k, ['nv overlay evpn', 'feature bgp', ...[1, 2, 3].flatMap((n) => up(`Ethernet1/${n}`, `10.0.${k}.${n * 2 - 2}/31`)),
+          'interface loopback0', `ip address 10.255.0.${k}/32`, 'exit',
+          'route-map NH-UNCHANGED permit 10', 'set ip next-hop unchanged', 'exit',
+          'router bgp 65000', `router-id 10.255.0.${k}`, 'address-family ipv4 unicast', `network 10.255.0.${k}/32`, 'exit', 'address-family l2vpn evpn', 'retain route-target all', 'exit',
+          ...[1, 2, 3].flatMap((n) => [...nbr(`10.0.${k}.${n * 2 - 1}`, 65100 + n), ...ov(`10.255.1.${n}`, 65100 + n, true)])]);
+      }
+      const A = ['TENANT-A', 50001, 2501], B = ['TENANT-B', 50002, 2502], SH = ['SHARED', 50999, 2599];
+      // Leaf-1：兩個租戶都設好了
+      cfg(s, 'l1', [...tenant(65101, A, ['65000:50999']), ...tenant(65101, B, ['65000:50999']), ...gw(11, 'A-RACK1', 'TENANT-A', '10.1.1.1', '1/1'), ...gw(21, 'B-RACK1', 'TENANT-B', '10.2.1.1', '1/2')]);
+      // Leaf-2：B 的 L3VNI 沒有掛到 nve1；B-GPU-2 的閘道（Vlan22）被放進了 TENANT-A
+      cfg(s, 'l2', [...tenant(65102, A, ['65000:50999']), ...tenant(65102, B, ['65000:50999'], ['vrf', 'svi']), ...gw(12, 'A-RACK2', 'TENANT-A', '10.1.2.1', '1/1'), ...gw(22, 'B-RACK2', 'TENANT-A', '10.2.2.1', '1/2')]);
+      // Leaf-3：共用儲存的 VRF 還沒有匯入任何租戶的 route-target
+      cfg(s, 'l3', [...tenant(65103, SH, []), 'vlan 90', 'name STORAGE', 'exit', 'interface ethernet 1/51', 'switchport', 'switchport access vlan 90', 'mtu 9216', 'spanning-tree port type edge', 'exit', 'interface vlan 90', 'no shutdown', 'vrf member SHARED', 'ip address 10.9.0.1/24', 'exit']);
+      settle(s);
+      return s;
+    },
+    objectives: [
+      {
+        type: 'ask', id: 'why', label: '還沒動手之前：B-GPU-2 為什麼 ping 得到 A 團隊的節點（例如 10.1.1.10）？',
+        tip: 'B-GPU-2 的閘道是 Leaf-2 的 Vlan22。Leaf-2 的 show vrf 會列出每個 VRF 底下有哪些介面；也可以看 show running-config。',
+        options: [
+          { v: 'rt', t: 'TENANT-B 匯入了 TENANT-A 的 route-target', why: 'Leaf-2 的 vrf context TENANT-B 只匯入 65000:50002 與 65000:50999，沒有 A 的。' },
+          { v: 'svi', t: 'B-GPU-2 的閘道 Vlan22 被放進了 VRF TENANT-A' },
+          { v: 'spine', t: 'Spine 把兩個租戶的路由混在一起了', why: 'Spine 只是把 EVPN 路由原封不動地轉給別台 Leaf（retain route-target all），它自己沒有任何 VRF。' },
+          { v: 'same', t: '接在同一台 Leaf 上的節點本來就互通', why: '不同 VRF 是各自獨立的路由表，在同一台交換器上也互相看不到：A-GPU-1 與 B-GPU-1 就接在同一台 Leaf-1 上，卻不通。' },
+        ],
+        answer: 'svi',
+        explain: '主機屬於哪個租戶，看的是它的閘道介面在哪個 VRF。Vlan22 是 vrf member TENANT-A，所以 10.2.2.0/24 被當成 A 的網段發布出去：B-GPU-2 進了 A 的路由表，B 自己的路由表裡反而沒有它。',
+      },
+      { type: 'ping', from: 'b2', ip: '10.1.1.10', expect: false, label: 'B-GPU-2 連不到 A 團隊的節點（10.1.1.10）：隔離恢復了' },
+      { type: 'ping', from: 'b1', ip: '10.2.2.10', label: 'B 團隊的兩台節點互相連得到：B-GPU-1 → B-GPU-2（10.2.2.10），跨機櫃走 TENANT-B 的 L3VNI' },
+      { type: 'tcp', from: 'a1', to: 'nas', port: 2049, label: 'A 團隊掛得到共用儲存：A-GPU-1 → 10.9.0.10 的 NFS（TCP 2049）' },
+      { type: 'tcp', from: 'b2', to: 'nas', port: 2049, label: 'B 團隊也掛得到共用儲存：B-GPU-2 → 10.9.0.10 的 NFS（TCP 2049）' },
+      {
+        type: 'check', label: '兩個團隊完全隔開：A 的每一台都連不到 B 的每一台，反過來也一樣（共用儲存不能變成後門）；A 團隊自己照常互通',
+        test(s) {
+          const c = cloneState(s); recompute(c);
+          const ip = { a1: '10.1.1.10', a2: '10.1.2.10', b1: '10.2.1.10', b2: '10.2.2.10' };
+          const ok = (from, to) => transact(c, from, { proto: 'icmp', dst: parseIp(ip[to]) }).ok;
+          for (const [x, y] of [['a1', 'b1'], ['a1', 'b2'], ['a2', 'b1'], ['a2', 'b2']]) {
+            for (const [from, to] of [[x, y], [y, x]]) {
+              if (!ok(from, to)) continue;
+              const D2 = dev(c, from.endsWith('1') ? 'l1' : 'l2'), vrf = from[0] === 'a' ? 'TENANT-A' : 'TENANT-B', other = from[0] === 'a' ? '65000:50002' : '65000:50001';
+              const leak = ['l1', 'l2'].map((id) => dev(c, id)).find((d) => ((((d.vrfs || {})[vrf] || {}).evpn || {}).imp || []).includes(other));
+              return `${dev(c, from).name} 連得到 ${dev(c, to).name}（${ip[to]}）：兩個團隊沒有隔開。${leak ? `${leak.name} 的 VRF ${vrf} 匯入了另一個團隊的 route-target ${other}：拿掉它（vrf context ${vrf} → address-family ipv4 unicast → no route-target import ${other} evpn）` : `看 ${D2.name} 的 show ip route vrf ${vrf}：對方的網段是從哪裡來的；再看每個 Vlan 介面是不是在對的 VRF（show vrf）`}`;
+            }
+          }
+          if (!ok('a1', 'a2') || !ok('a2', 'a1')) return 'A 團隊自己的兩台節點不通了（A-GPU-1 ↔ A-GPU-2）：TENANT-A 原本是好的，檢查是不是動到了它的設定';
+          return true;
+        },
+      },
+      {
+        type: 'ask', id: 'vni', label: '都設好之後：A-GPU-1 送往共用儲存（10.9.0.10）的封包，在 fabric 上的 VXLAN 標頭裡，VNI 是多少？',
+        tip: 'A-GPU-1 的終端機 ping 10.9.0.10，看封包追蹤；或是 Leaf-1 的 show ip route vrf TENANT-A，10.9.0.0/24 那一行的 segid。',
+        options: [
+          { v: '50001', t: '50001：TENANT-A 自己的 L3VNI', why: '那是回程（共用儲存回給 A）用的。去程要讓 Leaf-3 拆開之後落在 SHARED 的路由表裡。' },
+          { v: '50999', t: '50999：SHARED 的 L3VNI' },
+          { v: '90', t: '90：共用儲存所在的 VLAN', why: 'VLAN 90 只在 Leaf-3 上有意義，不會出現在 fabric 上的封包裡。' },
+          { v: 'none', t: '沒有 VNI：跨 VRF 的流量不走 VXLAN', why: '一樣是 VTEP 之間的 VXLAN，Spine 完全分不出它和租戶自己的流量有什麼不同。' },
+        ],
+        answer: '50999',
+        explain: '路由是誰發布的，就用誰的 VNI：10.9.0.0/24 是 Leaf-3 的 SHARED 發布的，帶著 L3VNI 50999，Leaf-3 收到 VNI 50999 就在 SHARED 的表裡查。回程的 10.1.1.0/24 是 TENANT-A 發布的，所以是 50001。去回的 VNI 不一樣（downstream VNI）。',
+      },
+      {
+        type: 'ask', id: 'leak', label: 'A 與 B 都匯入了 SHARED 的路由，SHARED 也匯入了 A 與 B 的。為什麼 A 還是到不了 B？',
+        tip: 'Leaf-1 的 show ip route vrf TENANT-A：裡面有哪些網段？',
+        options: [
+          { v: 'acl', t: 'Leaf-3 上有 ACL 擋掉 A 往 B 的封包', why: '這個網路裡沒有任何 ACL。封包根本到不了 Leaf-3。' },
+          { v: 'table', t: 'A 的路由表裡只有 A 自己與 SHARED 的網段：匯入的路由不會再轉送給別的 VRF' },
+          { v: 'vni', t: '兩個租戶的 VNI 不一樣，VXLAN 封包會被丟掉', why: 'A 往共用儲存用的也是不一樣的 VNI，照樣會通。VNI 不同不是原因。' },
+          { v: 'spine', t: 'Spine 只轉送同一個 route-target 的路由', why: 'Spine 什麼都轉（retain route-target all），要不要收是每台 Leaf 的每個 VRF 自己決定的。' },
+        ],
+        answer: 'table',
+        explain: 'SHARED 把 A、B 的路由匯入自己的表裡，但它發布出去的只有自己的網段（10.9.0.0/24），不會把 B 的路由再帶著 65000:50999 轉給 A。A 的封包要去 B，在第一台 Leaf 的 TENANT-A 裡就查不到路。',
+      },
+    ],
+    hints: [
+      'Leaf-2：show vrf。Vlan22 列在 TENANT-A 底下 —— B-GPU-2 的閘道放錯 VRF 了。Leaf-2：configure terminal → interface vlan 22 → vrf member TENANT-B（會警告介面上的第三層設定被清掉）→ ip address 10.2.2.1/24。',
+      '改完之後 B-GPU-1 還是 ping 不到 B-GPU-2，封包追蹤會說 Leaf-2 的 TENANT-B 的 L3VNI 50002 沒有起來。對照 Leaf-1 與 Leaf-2 的 show nve vni：Leaf-2 少了 50002 那一列（show nve vrf 也會提醒）。Leaf-2：interface nve1 → member vni 50002 associate-vrf。十秒左右兩邊的 show ip route vrf TENANT-B 就有對方的網段。',
+      '共用儲存：A-GPU-1 ping 10.9.0.10，去程到得了、回程失敗 —— Leaf-3 的 show ip route vrf SHARED 裡沒有任何租戶的網段，因為 SHARED 沒有匯入它們的 route-target。Leaf-3：vrf context SHARED → address-family ipv4 unicast → route-target import 65000:50001 evpn → route-target import 65000:50002 evpn。',
+      '驗證：Leaf-1 的 show ip route vrf TENANT-A 有 10.1.2.0/24（segid 50001）與 10.9.0.0/24（segid 50999，Asymmetric），沒有任何 10.2.x.x；show bgp l2vpn evpn 看得到每個 VRF 發布的 Type-5（[5]:…）。A-GPU-1 ping B 的節點，在 Leaf-1 就沒有路。',
+    ],
+    solve(s) {
+      typeIn(s, 'l2', ['enable', 'configure terminal', 'interface vlan 22', 'vrf member TENANT-B', 'ip address 10.2.2.1/24', 'exit', 'interface nve1', 'member vni 50002 associate-vrf', 'end', 'copy running-config startup-config']);
+      typeIn(s, 'l3', ['enable', 'configure terminal', 'vrf context SHARED', 'address-family ipv4 unicast', 'route-target import 65000:50001 evpn', 'route-target import 65000:50002 evpn', 'end', 'copy running-config startup-config']);
+      settle(s);
+      s.answers = { why: 'svi', vni: '50999', leak: 'table' };
+    },
+    recap: ['多租戶靠 VRF 隔開：別人的網段不在自己的路由表裡。fabric 上每個 VRF 配一個 L3VNI，跨機櫃的路由由 BGP EVPN 的 Type-5 帶，進來的 Leaf 與對面的 Leaf 各查一次路由。', '主機在哪個租戶，看它的閘道介面在哪個 VRF；誰看得到誰，看 route-target 的匯入。共用的服務放在另一個 VRF，兩個方向都匯入；匯入的路由不會再轉送出去，所以不會變成租戶之間的後門。'],
+  },
 ];

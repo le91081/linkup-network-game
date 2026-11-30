@@ -122,8 +122,9 @@ export const ROUTING = [
       '多租戶（不同客戶、不同部門）、管理網路與一般流量分開（Mgmt-vrf）都會用到。查路由、ping、traceroute 都要指定 VRF（ping vrf X、show ip route vrf X）。',
       '介面放進 VRF 時，原本的 IP 會被清掉，要重新設。VRF 之間要互通需要「路由洩漏」（例如靜態路由指到另一個 VRF 的介面，或 MPLS VPN 的 route-target）。',
     ],
-    cmd: [{ v: 'Cisco IOS', c: ['vrf definition CUST-A', ' rd 64500:1', ' address-family ipv4', 'interface Gi0/0/1', ' vrf forwarding CUST-A', ' ip address 172.16.1.1 255.255.255.252', 'show ip route vrf CUST-A', 'ping vrf CUST-A 172.16.1.2'] }],
-    see: ['mpls', 'oob'],
+    cmd: [{ v: 'Cisco IOS', c: ['vrf definition CUST-A', ' rd 64500:1', ' address-family ipv4', 'interface Gi0/0/1', ' vrf forwarding CUST-A', ' ip address 172.16.1.1 255.255.255.252', 'show ip route vrf CUST-A', 'ping vrf CUST-A 172.16.1.2'] },
+      { v: 'Cisco NX-OS', c: ['vrf context TENANT-A', 'interface Vlan11', ' vrf member TENANT-A', ' ip address 10.1.1.1/24', 'show vrf', 'show ip route vrf TENANT-A'] }],
+    see: ['mpls', 'oob', 'evpn'],
   },
   {
     id: 'ecmp', t: 'ECMP', en: 'Equal-cost multipath', cat: 'routing', keys: ['ECMP', '等價多路徑', 'maximum-paths'], tags: ['ECMP', '負載分擔'],

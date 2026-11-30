@@ -330,6 +330,8 @@ function openFrame(l, state, x, y) {
       ? layer(4, 'TCP + TLS（SSL-VPN）', '加密的內容', '原本的封包包在用戶端與 VPN 伺服器之間的 TLS 連線裡。對中途的設備來說，這只是一條普通的 TCP 連線，所以可以穿過 NAT')
       : f.proto === 'esp' || f.natt
       ? layer(3, f.natt ? 'UDP 4500 + ESP（NAT-T）' : 'ESP（IPsec）', '加密的內容', f.natt ? '中間有 NAT：ESP 再包進 UDP 4500，PAT 才有埠號可以轉換。裡面的內容一樣是加密的' : '原本的 IP 標頭、埠號與資料都包在裡面，中途的設備只看得到兩端 VPN 閘道的位址')
+      : f.vx3
+      ? layer(4, 'UDP 4789 + VXLAN', `VNI ${f.vx3.vni} · 裡面：${fmtIp(f.vx3.inner.src)}  →  ${fmtIp(f.vx3.inner.dst)}`, `進來的 Leaf 查完路由，把整個封包包進 VXLAN：VNI ${f.vx3.vni} 是 VRF ${f.vx3.vrf} 的 L3VNI，對面的 Leaf 靠它知道要用哪個 VRF 的路由表。中間的 Spine 只看得到外層的兩個 VTEP 位址`)
       : f.proto === 'gre'
       ? layer(3, 'GRE', `裡面：${fmtIp((f.gre && f.gre.inner && f.gre.inner.src) || 0)}  →  ${fmtIp((f.gre && f.gre.inner && f.gre.inner.dst) || 0)}`, '原本的封包外面再包一層 IP + GRE 標頭（多 24 位元組），沒有加密：中途的設備看得到裡面的位址與內容')
       : layer(4, f.proto.toUpperCase(), `埠 ${port(f.sport)}  →  埠 ${port(f.dport)}`,

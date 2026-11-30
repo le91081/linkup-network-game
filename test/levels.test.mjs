@@ -7703,8 +7703,8 @@ console.log('\n大型資料中心：VXLAN（VTEP、VNI、ingress replication、u
       'interface nve1：預設是 shutdown；source-interface 只收 Loopback');
     cli('l2', ['member vni 10050']);
     ok(prompt('l2') === 'Leaf-2(config-if-nve-vni)#' && /要搭配 BGP EVPN/.test(cli('l2', ['ingress-replication protocol bgp'])) && /要搭配 BGP EVPN/.test(cli('l2', ['suppress-arp'])) && /先在全域設定 nv overlay evpn/.test(cli('l2', ['host-reachability protocol bgp']))
-      && /還沒有 L3VNI/.test(cli('l2', ['member vni 50001 associate-vrf'])) && !s.devices.l2.nve.hostBgp && s.devices.l2.nve.members[0].ir == null,
-      'EVPN 的指令（ingress-replication protocol bgp、suppress-arp、host-reachability）要先有 nv overlay evpn 與 host-reachability；associate-vrf 會說明還沒有');
+      && /associate-vrf 要搭配 BGP EVPN/.test(cli('l2', ['member vni 50001 associate-vrf'])) && !s.devices.l2.nve.hostBgp && s.devices.l2.nve.members.length === 1 && s.devices.l2.nve.members[0].ir == null,
+      'EVPN 的指令（ingress-replication protocol bgp、suppress-arp、host-reachability、associate-vrf）要先有 nv overlay evpn 與 host-reachability；打錯的不會留下一筆 member');
     cli('l2', ['member vni 10050', 'ingress-replication protocol static']);
     ok(prompt('l2') === 'Leaf-2(config-if-nve-vni-ingr-rep)#' && /用法：peer-ip/.test(cli('l2', ['peer-ip abc'])) && cli('l2', ['peer-ip 10.255.1.1', 'peer-ip 10.255.1.1', 'peer-ip 10.255.1.9', 'no peer-ip 10.255.1.9']) === '' && s.devices.l2.nve.members[0].peers.join() === '10.255.1.1',
       'ingress-replication protocol static 底下用 peer-ip 列對端（重複的不會多一筆，no peer-ip 拿掉）');
@@ -8044,6 +8044,161 @@ console.log('\n大型資料中心：BGP EVPN（Type-2 / Type-3、route-target、
     ok(/^10\.10\.0\.12 +\d\d:\d\d:\d\d [0-9a-f.]+ +10 \(null\) +R +10\.255\.1\.2$/m.test(sc) && /^10\.10\.0\.11 +\d\d:\d\d:\d\d [0-9a-f.]+ +10 Ethernet1\/1 +L$/m.test(sc) && /^nve1 +10010 +UnicastBGP +Up +CP +L2 \[10\] +SA$/m.test(cli('l1', ['show nve vni']))
       && /^ member vni 10010\n {2}suppress-arp\n {2}ingress-replication protocol bgp$/m.test([].concat(runningConfig(s, s.devices.l1)).join('\n')) && cli('l1', ['configure terminal', 'interface nve1', 'member vni 10010', 'no suppress-arp', 'end']).split('\n').length === 1 && !/^10\.10\./m.test(cli('l1', ['show ip arp suppression-cache detail'])),
       'show ip arp suppression-cache detail：自己底下的是 L、BGP 告知的是 R（附那台 VTEP 的位址）；show nve vni 的旗標是 SA');
+  }
+}
+
+console.log('\nAI 資料中心：多租戶（VRF、L3VNI、Type-5、共用服務的 route-target、downstream VNI）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { evpnPrefixes } = await import('../src/engine/evpn.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const tools = (s) => {
+    const sessions = new Map();
+    const sess = (dv) => { if (!sessions.has(dv)) { sessions.set(dv, iosSession(() => s.devices[dv], () => s)); sessions.get(dv).exec('enable'); } return sessions.get(dv); };
+    const cli = (dv, lines) => lines.flatMap((l) => { const out = []; const r = iosRun({ state: s }, dv, sess(dv), l, (x) => out.push(x)); if (r && r.changed) settle(s); return out; }).join('\n');
+    const rc = (dv) => [].concat(runningConfig(s, s.devices[dv])).join('\n');
+    const ping = (from, ip, size) => transact(s, from, { proto: 'icmp', dst: parseIp(ip), ...(size ? { size, df: true } : {}) });
+    const via = (r) => [...new Set(r.hops.filter((h) => !h.reply && h.from && h.proto !== 'arp').map((h) => h.from))].join('>');
+    const routes = (dv, vrf) => s.devices[dv].rt.routes.filter((r) => !r.bad && r.vrf === vrf && r.type === 'B').map((r) => `${fmtIp(r.net)}/${r.bits}>${fmtIp(r.via)}@${r.vx3.vni}${r.vx3.asym ? '*' : ''}`).sort().join(' ');
+    const l3 = (dv, vni) => ((s.devices[dv].rt.nve || { vnis: [] }).vnis.find((x) => x.l3 && x.vni === vni) || { up: false, why: '(none)' });
+    return { cli, rc, ping, via, routes, l3, prompt: (dv) => sess(dv).prompt() };
+  };
+  const F2 = ['configure terminal', 'interface nve1', 'member vni 50002 associate-vrf', 'end'];
+  const F3 = (list) => ['configure terminal', 'vrf context SHARED', 'address-family ipv4 unicast', ...list.map((r) => `route-target import ${r} evpn`), 'end'];
+  const fresh = () => { const lv = LEVELS.find((x) => x.id === 'l204'), s = lv.setup(); const ev = () => sim.evaluate(s, lv.objectives); return { lv, s, ...tools(s), passes: () => ev().map((r) => (r.pass ? 1 : 0)).join(''), why: (n) => ev()[n].reason || '' }; };
+  const solved = () => { const x = fresh(); x.lv.solve(x.s); return x; };
+  {
+    // 指令與模式
+    const { s, cli, rc, prompt } = fresh();
+    ok(/先啟用 feature nv overlay/.test(cli('s1', ['configure terminal', 'vrf context T1', 'vni 50005'])) && !s.devices.s1.vrfs.T1.vni && /用法：vni/.test(cli('l1', ['configure terminal', 'vrf context T1', 'vni 0'])) && /用法：vni/.test(cli('l1', ['vni 50005 l2']))
+      && /VNI 50001 已經是 VRF TENANT-A 的 L3VNI/.test(cli('l1', ['vni 50001'])) && cli('l1', ['vni 50005']) === '' && prompt('l1') === 'Leaf-1(config-vrf)#',
+      'vrf context 底下的 vni：要先有 feature nv overlay；一個 VNI 只能給一個 VRF');
+    cli('l1', ['address-family ipv4 unicast']);
+    const p1 = prompt('l1');
+    const imp0 = /^vrf context T1\n vni 50005\n rd auto\n address-family ipv4 unicast\n {2}route-target both auto evpn$/m.test(rc('l1'));
+    ok(p1 === 'Leaf-1(config-vrf-af-ipv4)#' && imp0 && /用法：route-target/.test(cli('l1', ['route-target both 65000:5 vpn'])) && /用法：route-target/.test(cli('l1', ['route-target both abc evpn'])) && /VXLAN EVPN 的路由看的是帶 evpn 的那一組/.test(cli('l1', ['route-target import 1:1']))
+      && cli('l1', ['route-target both 65000:50005 evpn', 'route-target import 65000:50999 evpn', 'route-target both auto evpn', 'route-target export 9:9 evpn', 'no route-target export 9:9 evpn']) === ''
+      && /^vrf context T1\n vni 50005\n rd auto\n address-family ipv4 unicast\n {2}route-target import 1:1\n {2}route-target both 65000:50005 evpn\n {2}route-target both auto evpn\n {2}route-target import 65000:50999 evpn$/m.test(rc('l1'))
+      && s.devices.l1.vrfs.T1.evpn.imp.join() === '65000:50005,65000:50999,auto' && s.devices.l1.vrfs.T1.evpn.exp.join() === '65000:50005,auto',
+      'vrf context → address-family ipv4 unicast：route-target … evpn（沒有另外指定就是 both auto；auto 與手動的可以並存）；不帶 evpn 的會提醒');
+    cli('l1', ['exit']);
+    const p2 = prompt('l1');
+    cli('l1', ['vni 50005 l3', 'exit']);
+    ok(p2 === 'Leaf-1(config-vrf)#' && s.devices.l1.vrfs.T1.vniL3 === true && /^vrf context T1\n vni 50005 l3$/m.test(rc('l1')) && prompt('l1') === 'Leaf-1(config)#', 'vni <n> l3（不需要 VLAN 與 Vlan 介面的新寫法）記得住，running-config 也印得出來');
+    ok(/沒有任何 VRF 用 VNI 50077/.test(cli('l1', ['interface nve1', 'member vni 50077 associate-vrf'])) && /L3VNI（member vni 50077 associate-vrf）：底下沒有可以設定的東西/.test(cli('l1', ['member vni 50077'])) && /用法：member vni/.test(cli('l1', ['member vni 50078 bogus']))
+      && !s.devices.l1.nve.members.some((m) => m.vni === 50078) && cli('l1', ['no member vni 50077', 'member vni 50005 associate-vrf', 'exit']) === '' && /^ member vni 50005 associate-vrf$/m.test(rc('l1')),
+      'member vni … associate-vrf：沒有子模式；還沒有 VRF 用那個 VNI 會提醒；打錯的不會留下一筆');
+    ok(/不是 VLAN 介面/.test(cli('l1', ['interface ethernet 1/5', 'ip forward'])) && cli('l1', ['interface vlan 2501', 'no ip forward']) === '' && !s.devices.l1.ifaces.find((i) => i.id === 'vlan2501').ipFwd
+      && cli('l1', ['ip forward', 'exit']) === '' && s.devices.l1.ifaces.find((i) => i.id === 'vlan2501').ipFwd === true, 'ip forward 只能設在 VLAN 介面上');
+    ok(/VRF NOPE 還不存在/.test(cli('l1', ['router bgp 65101', 'vrf NOPE'])) && cli('l1', ['vrf T1']) === '' && prompt('l1') === 'Leaf-1(config-router-vrf)#' && cli('l1', ['address-family ipv4 unicast']) === '' && prompt('l1') === 'Leaf-1(config-router-vrf-af)#'
+      && /一定要指定 route-map/.test(cli('l1', ['redistribute direct'])) && /route-map NOPE 還不存在/.test(cli('l1', ['redistribute direct route-map NOPE'])) && /用法：network/.test(cli('l1', ['network 10.1.1.0'])) && cli('l1', ['network 10.77.0.9/24', 'advertise l2vpn evpn', 'exit']) === ''
+      && prompt('l1') === 'Leaf-1(config-router-vrf)#' && /^ {2}vrf T1\n {4}address-family ipv4 unicast\n {6}advertise l2vpn evpn\n {6}network 10\.77\.0\.0\/24\n {6}redistribute direct route-map NOPE$/m.test(rc('l1')) && cli('l1', ['end']).split('\n').length === 1,
+      'router bgp → vrf → address-family ipv4 unicast：redistribute direct 一定要 route-map；network；提示字元是 config-router-vrf 與 config-router-vrf-af');
+    const r1 = rc('l1');
+    ok(/^vrf context TENANT-A\n vni 50001\n rd auto\n address-family ipv4 unicast\n {2}route-target both 65000:50001 evpn\n {2}route-target import 65000:50999 evpn$/m.test(r1) && /^interface Vlan2501\n vrf member TENANT-A\n no ip address\n ip forward\n no shutdown$/m.test(r1)
+      && /^interface Vlan11\n vrf member TENANT-A\n ip address 10\.1\.1\.1\/24\n no shutdown$/m.test(r1) && /^ source-interface loopback0\n member vni 50001 associate-vrf\n member vni 50002 associate-vrf$/m.test(r1)
+      && /^ {2}vrf TENANT-A\n {4}address-family ipv4 unicast\n {6}redistribute direct route-map ALL-DIRECT\n {2}vrf TENANT-B$/m.test(r1),
+      'running-config：vrf context（vni、rd、route-target）、L3VNI 的 Vlan 介面（ip forward）、nve1 的 member … associate-vrf、router bgp 底下的 vrf');
+    // vrf member：介面上第三層的設定全部清掉
+    const { s: s2, cli: c2 } = fresh();
+    const w = c2('l2', ['configure terminal', 'interface vlan 22', 'vrf member TENANT-B']);
+    const i22 = s2.devices.l2.ifaces.find((i) => i.id === 'vlan22');
+    ok(/Warning: Deleted all L3 config on interface Vlan22/.test(w) && i22.vrf === 'TENANT-B' && !i22.ip && c2('l2', ['vrf member TENANT-B', 'end']).split('\n').length === 1, '改 vrf member：警告介面上的第三層設定被清掉，IP 位址要重新設定；設成原本的 VRF 不會');
+  }
+  {
+    // 開場
+    const { s, cli, ping, via, routes, l3, passes, why } = fresh();
+    ok(passes() === '00000000' && /ping 成功了/.test(why(1)) && /10\.2\.2\.0\/24 在 Leaf-2 的 VRF TENANT-A 裡/.test(why(2)) && /回程失敗：Leaf-3 的 VRF SHARED 裡沒有往 10\.1\.1\.10 的路由/.test(why(3)) && /SHARED 匯入的只有 65000:50999/.test(why(3))
+      && /A-GPU-1 連得到 B-GPU-2/.test(why(5)),
+      '開場：八個目標都還沒過；B-GPU-2 連得到 A 的節點、B 自己不通、共用儲存回不來（SHARED 沒有匯入租戶的 route-target）');
+    const v1 = cli('l1', ['show nve vni']), v2 = cli('l2', ['show nve vni']);
+    ok(/^nve1 +50001 +n\/a +Up +CP +L3 \[TENANT-A\]$/m.test(v1) && /^nve1 +50002 +n\/a +Up +CP +L3 \[TENANT-B\]$/m.test(v1) && /L3 \[TENANT-A\]/.test(v2) && !/50002/.test(v2) && l3('l1', 50002).up && !l3('l2', 50002).up
+      && /VRF TENANT-B 的 VNI 50002 還沒有掛到 nve1/.test(cli('l2', ['show nve vrf'])) && /^TENANT-A +50001 +nve1 +[0-9a-f.]+$/m.test(cli('l2', ['show nve vrf'])),
+      'show nve vni：L3VNI 的 Type 是 L3 [VRF]；Leaf-2 少了 TENANT-B 的那一列，show nve vrf 會提醒');
+    const vr = cli('l2', ['show vrf']);
+    ok(/TENANT-A +auto +ipv4 +Vlan2501\n +Vlan12\n +Vlan22/.test(vr) && /TENANT-B +auto +ipv4 +Vlan2502$/.test(vr), 'Leaf-2 的 show vrf：Vlan22 列在 TENANT-A 底下');
+    const r = ping('a1', '10.1.2.10');
+    ok(r.ok && /^a1>l1>s[12]>l2$/.test(via(r)) && r.log.some((l) => /VXLAN 路由：VRF TENANT-A 往 10\.1\.2\.10 的路是 Leaf-2（VTEP 10\.255\.1\.2）用 BGP EVPN 發布的。封包包進 VXLAN，VNI 寫 50001（Leaf-2 的 VRF TENANT-A 的 L3VNI），外層 10\.255\.1\.1 → 10\.255\.1\.2/.test(l.text))
+      && r.log.some((l) => /Leaf-2 拆開 VXLAN：VNI 50001 是 VRF TENANT-A 的 L3VNI/.test(l.text)) && /^l1>s[12],s[12]>l2$/.test(r.hops.filter((h) => h.proto === 'udp' && !h.reply).map((h) => h.from + '>' + h.to).join()),
+      'A 團隊跨機櫃：Leaf-1 在 TENANT-A 查路由，包成 VXLAN（VNI 50001）送給 Leaf-2，Leaf-2 拆開再查一次（symmetric IRB）；Spine 上的封包是 UDP 4789');
+    ok(routes('l1', 'TENANT-A') === '10.1.2.0/24>10.255.1.2@50001 10.2.2.0/24>10.255.1.2@50001 10.9.0.0/24>10.255.1.3@50999*' && routes('l1', 'TENANT-B') === '10.9.0.0/24>10.255.1.3@50999*' && routes('l3', 'SHARED') === '',
+      'Leaf-1 的 TENANT-A 裡有 B-GPU-2 的網段（它的閘道在 A 的 VRF 裡）；SHARED 的網段兩個租戶都匯入了（VNI 不一樣，標成 Asymmetric）；Leaf-3 的 SHARED 是空的');
+    const rt = cli('l1', ['show ip route vrf TENANT-A']);
+    ok(/^B +10\.1\.2\.0\/24 \[20\/0\] via 10\.255\.1\.2, \d\d:\d\d:\d\d, segid: 50001 tunnelid: 0xaff0102 encap: VXLAN$/m.test(rt) && /^B +10\.9\.0\.0\/24 \[20\/0\] via 10\.255\.1\.3, \d\d:\d\d:\d\d, segid: 50999 \(Asymmetric\) tunnelid: 0xaff0103 encap: VXLAN$/m.test(rt) && /segid 是寫在 VXLAN 標頭裡的 VNI/.test(rt),
+      'show ip route vrf：EVPN 送來的路後面有 segid（封裝用的 VNI）、tunnelid、encap: VXLAN');
+    const bt = cli('l1', ['show bgp l2vpn evpn']);
+    ok(/^Route Distinguisher: 10\.255\.1\.1:\d+ {4}\(L3VNI 50001\)$/m.test(bt) && /^\*>l\[5\]:\[0\]:\[0\]:\[24\]:\[10\.1\.1\.0\]\/224\n {22}10\.255\.1\.1 +100 +32768 i$/m.test(bt) && /^\*>e\[5\]:\[0\]:\[0\]:\[24\]:\[10\.1\.2\.0\]\/224\n {22}10\.255\.1\.2 +0 65000 65102 i$/m.test(bt)
+      && /^\*>e\[5\]:\[0\]:\[0\]:\[24\]:\[10\.9\.0\.0\]\/224\n {22}10\.255\.1\.3 +0 65000 65103 i$/m.test(bt) && /^10\.255\.0\.1 +4 65000 .* 3$/m.test(cli('l1', ['show bgp l2vpn evpn summary'])),
+      'show bgp l2vpn evpn：每個 VRF 的 RD 底下是 (L3VNI n)，網段是 Type-5（[5]:…/224）；匯入的也列在自己的 VRF 底下');
+    ok(evpnPrefixes(s, s.devices.l1, 'TENANT-A').map((p) => fmtIp(p.net) + '/' + p.bits + ':' + p.how).join() === '10.1.1.0/24:direct' && /^nve1 +10\.255\.1\.2 +Up +CP /m.test(cli('l1', ['show nve peers'])) && /^nve1 +10\.255\.1\.3 +Up +CP /m.test(cli('l1', ['show nve peers'])),
+      '只發布自己 VRF 的直連網段（L3VNI 的 Vlan 介面沒有位址，不算）；show nve peers 列出送路由來的 VTEP');
+    const big = ping('a1', '10.1.2.10', 1472);
+    cli('l2', ['configure terminal', 'interface ethernet 1/49-50', 'mtu 1500', 'end']);
+    ok(big.ok && !ping('a1', '10.1.2.10', 1472).ok && ping('a1', '10.1.2.10', 1422).ok, '封裝多 50 位元組：underlay 是 9216 時裝滿的封包會過；對面的上行改回 1500 就被丟，1450 以內的照樣通');
+  }
+  {
+    // 一步一步修
+    const { s, cli, ping, via, routes, l3, passes, why } = fresh();
+    cli('l2', ['configure terminal', 'interface vlan 22', 'vrf member TENANT-B', 'end']);
+    const noGw = ping('b2', '10.2.1.10');
+    cli('l2', ['configure terminal', 'interface vlan 22', 'ip address 10.2.2.1/24', 'end']);
+    const iso = ping('b2', '10.1.1.10'), bb = ping('b1', '10.2.2.10');
+    ok(!noGw.ok && /ARP 沒有回應|閘道/.test(noGw.reason) && !iso.ok && passes()[1] === '1' && !bb.ok && /Leaf-2 那個 VRF 的 L3VNI 50002 沒有起來 —— interface nve1 底下沒有 member vni 50002 associate-vrf/.test(bb.reason) && routes('l1', 'TENANT-A') === '10.1.2.0/24>10.255.1.2@50001 10.9.0.0/24>10.255.1.3@50999*',
+      'Vlan22 搬回 TENANT-B（位址要重設）：B-GPU-2 連不到 A 了；B 自己還是不通，訊息說 Leaf-2 的 L3VNI 50002 沒有掛到 nve1');
+    cli('l2', F2);
+    const bb2 = ping('b1', '10.2.2.10');
+    ok(l3('l2', 50002).up && bb2.ok && /^b1>l1>s[12]>l2$/.test(via(bb2)) && bb2.log.some((l) => /VNI 寫 50002/.test(l.text)) && passes() === '01100100' && routes('l2', 'TENANT-B') === '10.2.1.0/24>10.255.1.1@50002 10.9.0.0/24>10.255.1.3@50999*',
+      '補上 member vni 50002 associate-vrf：B 團隊跨機櫃通了（VNI 50002）');
+    const st0 = ping('a1', '10.9.0.10');
+    cli('l3', F3(['65000:50001']));
+    const stA = ping('a1', '10.9.0.10'), stB = ping('b2', '10.9.0.10');
+    ok(!st0.ok && /回程失敗/.test(st0.reason) && stA.ok && /^a1>l1>s[12]>l3$/.test(via(stA)) && !stB.ok && /SHARED 匯入的只有 65000:50999、65000:50001/.test(stB.reason) && routes('l3', 'SHARED') === '10.1.1.0/24>10.255.1.1@50001* 10.1.2.0/24>10.255.1.2@50001*',
+      'SHARED 只匯入 A 的 route-target：A 掛得到儲存，B 的封包到得了、回不來');
+    cli('l3', F3(['65000:50002']));
+    s.answers = { why: 'svi', vni: '50999', leak: 'table' };
+    const g = ping('a1', '10.9.0.10');
+    ok(passes() === '11111111' && g.log.some((l) => /VNI 寫 50999（Leaf-3 的 VRF SHARED 的 L3VNI：和自己這個 VRF 的不一樣，誰發布路由就用誰的 VNI）/.test(l.text)) && g.log.some((l) => /VNI 寫 50001（Leaf-1 的 VRF TENANT-A 的 L3VNI：和自己這個 VRF 的不一樣/.test(l.text))
+      && /^B +10\.2\.2\.0\/24 \[20\/0\] via 10\.255\.1\.2, \d\d:\d\d:\d\d, segid: 50002 \(Asymmetric\)/m.test(cli('l3', ['show ip route vrf SHARED'])),
+      '兩個都匯入：八個目標通過。去程用 SHARED 的 VNI 50999、回程用 TENANT-A 的 50001（downstream VNI）');
+    const ab = ping('a1', '10.2.1.10'), ab2 = ping('a1', '10.2.2.10'), viaNas = ping('b1', '10.1.2.10');
+    ok(!ab.ok && /10\.2\.1\.0\/24 在同一台的 VRF TENANT-B 裡。每個 VRF 是各自獨立的路由表/.test(ab.reason) && !ab2.ok && /TENANT-A 匯入的只有 65000:50001、65000:50999/.test(ab2.reason) && !viaNas.ok && !/10\.2\./.test(routes('l1', 'TENANT-A')) && !/10\.1\./.test(routes('l2', 'TENANT-B')),
+      '共用的 VRF 不是後門：A 的路由表裡還是沒有 B 的網段（同一台 Leaf 上的也一樣），訊息說得出對方在哪個 VRF');
+    // 錯的修法：把兩個團隊的 route-target 互相匯入
+    cli('l1', ['configure terminal', 'vrf context TENANT-A', 'address-family ipv4 unicast', 'route-target import 65000:50002 evpn', 'end']);
+    const oneWay = ping('a1', '10.2.2.10');
+    cli('l2', ['configure terminal', 'vrf context TENANT-B', 'address-family ipv4 unicast', 'route-target import 65000:50001 evpn', 'end']);
+    ok(!oneWay.ok && /回程失敗/.test(oneWay.reason) && ping('a1', '10.2.2.10').ok && passes()[5] === '0' && /Leaf-1 的 VRF TENANT-A 匯入了另一個團隊的 route-target 65000:50002/.test(why(5)),
+      '把 A、B 的 route-target 互相匯入：單邊匯入只是去得了回不來，兩邊都匯入就互通了 —— 隔離的目標會指出是哪一台的哪個 VRF');
+  }
+  {
+    // 發布與 L3VNI 的各種狀況
+    const a = solved();
+    a.cli('l3', ['configure terminal', 'router bgp 65103', 'vrf SHARED', 'address-family ipv4 unicast', 'no redistribute direct', 'end']);
+    const r0 = a.ping('a1', '10.9.0.10');
+    a.cli('l3', ['configure terminal', 'router bgp 65103', 'vrf SHARED', 'address-family ipv4 unicast', 'redistribute direct route-map NOPE', 'end']);
+    const r1 = a.ping('a1', '10.9.0.10');
+    a.cli('l3', ['configure terminal', 'router bgp 65103', 'vrf SHARED', 'address-family ipv4 unicast', 'no redistribute direct', 'network 10.9.0.0/24', 'network 10.99.0.0/24', 'end']);
+    ok(!r0.ok && /Leaf-3 沒有把它發布出去（router bgp → vrf SHARED → address-family ipv4 unicast → redistribute direct route-map/.test(r0.reason) && !r1.ok && a.ping('a1', '10.9.0.10').ok && a.routes('l1', 'TENANT-A') === '10.1.2.0/24>10.255.1.2@50001 10.9.0.0/24>10.255.1.3@50999*',
+      'VRF 的網段要有人發布：拿掉 redistribute direct（或 route-map 不存在）別台就沒有路；network 要路由表裡有一模一樣的網段才算');
+    const b = solved();
+    b.cli('l2', ['configure terminal', 'interface vlan 2501', 'no ip forward', 'end']);
+    const noFwd = b.l3('l2', 50001).why;
+    b.cli('l2', ['configure terminal', 'interface vlan 2501', 'ip forward', 'exit', 'vlan 2501', 'no vn-segment', 'end']);
+    const noVlan = b.l3('l2', 50001).why, cut = b.ping('a1', '10.1.2.10');
+    b.cli('l2', ['configure terminal', 'vrf context TENANT-A', 'vni 50001 l3', 'end']);
+    ok(/Vlan2501 少了 ip forward/.test(noFwd) && /沒有 VLAN 對應到 VNI 50001/.test(noVlan) && !cut.ok && b.l3('l2', 50001).up && b.ping('a1', '10.1.2.10').ok && /^nve1 +50001 +n\/a +Up +CP +L3 \[TENANT-A\]$/m.test(b.cli('l2', ['show nve vni'])),
+      'L3VNI 的載體：Vlan 介面少了 ip forward、VLAN 沒有對應到 VNI 都會讓它 Down；改成 vni <n> l3 就不需要那個 VLAN');
+    const c = solved();
+    c.s.down = { s1: true }; settle(c.s);
+    const one = c.ping('b2', '10.9.0.10').ok && c.ping('a1', '10.1.2.10').ok;
+    c.s.down = { s1: true, s2: true }; settle(c.s);
+    ok(one && !c.ping('a1', '10.1.2.10').ok && c.routes('l1', 'TENANT-A') === '', '一台 Spine 停掉照樣通；兩台都停：EVPN 的路由全部收回，VRF 裡只剩自己的網段');
+    const d = solved();
+    for (const k of ['s1', 's2']) d.cli(k, ['configure terminal', 'router bgp 65000', ...[1, 2, 3].flatMap((n) => [`neighbor 10.255.1.${n}`, 'address-family l2vpn evpn', 'no route-map NH-UNCHANGED out', 'exit', 'exit']), 'end']);
+    ok(d.routes('l1', 'TENANT-A') === '' && /set ip next-hop unchanged/.test((d.l3('l1', 50001).peers.find((p) => !p.up) || { why: '' }).why) && !d.ping('a1', '10.1.2.10').ok, 'Spine 把下一站改成自己：路由不會放進 VRF（下一站不是 VTEP），L3VNI 的對端會說原因');
   }
 }
 

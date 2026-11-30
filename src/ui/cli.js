@@ -45,7 +45,7 @@ import { showVpc, showVpcKeepalive, showVpcConsistency } from './cli-vpc.js';
 import { showPfc, showQueuing, showPfcQueue, showNxPolicy, showPolicySystem, showNxClassMap } from './cli-roce.js';
 import { showLoadSharing, showRoutingHash, showDlb, showReloadPending } from './cli-ecmp.js';
 import { showFec } from './cli-fec.js';
-import { showNvePeers, showNveVni, showNveIr, showNveInterface, showVxlan, showIntNve } from './cli-vxlan.js';
+import { showNvePeers, showNveVni, showNveIr, showNveInterface, showVxlan, showIntNve, showNveVrf } from './cli-vxlan.js';
 import { showEvpnSummary, showEvpnTable, showL2routeMac, showL2routeMacIp, showArpSuppression } from './cli-evpn.js';
 import { registerShow } from '../engine/automation.js';
 import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
@@ -968,6 +968,7 @@ const SHOW = {
   'show nve interface nve1': (st, d) => showNveInterface(st, d, false),
   'show nve interface nve1 detail': (st, d) => showNveInterface(st, d, true),
   'show vxlan': (st, d) => showVxlan(st, d),
+  'show nve vrf': (st, d) => showNveVrf(st, d),
   'show bgp l2vpn evpn': (st, d) => showEvpnTable(st, d, null),
   'show bgp l2vpn evpn summary': (st, d) => showEvpnSummary(st, d),
   'show l2route evpn mac all': (st, d) => showL2routeMac(st, d),
@@ -1393,7 +1394,7 @@ const routeTail = (st, r) => {
   if (r.type === 'E') return `[${r.ad}/${r.real ?? r.metric}] via ${fmtIp(r.via)}, ${rtAge(st, r)}, ${longIf(r.iface.label)}`; // variance 的路：路由表照最佳的分流，顯示自己的 metric
   // 同一台 PE 上從另一個 VRF 匯入的直連網段（route-target 對得上）：和 IOS 一樣寫成 directly connected，後面是來源的介面
   if (r.type === 'B' && r.leakVrf && r.via == null) return `is directly connected, ${rtAge(st, r)}, ${longIf(r.iface.label)}`;
-  if (r.type === 'B') return `[${r.ad}/${r.metric}] via ${fmtIp(r.bnh ?? r.via)}${r.leakVrf ? ` (${r.leakVrf})` : ''}, ${rtAge(st, r)}`; // BGP 的下一站要再查一次路由表（遞迴），所以不寫介面
+  if (r.type === 'B') return `[${r.ad}/${r.metric}] via ${fmtIp(r.bnh ?? r.via)}${r.leakVrf ? ` (${r.leakVrf})` : ''}, ${rtAge(st, r)}${r.vx3 ? `, segid: ${r.vx3.vni}${r.vx3.asym ? ' (Asymmetric)' : ''} tunnelid: 0x${(r.vx3.nh >>> 0).toString(16)} encap: VXLAN` : ''}`; // BGP 的下一站要再查一次路由表（遞迴），所以不寫介面
   if (r.type === 'H') return `${m}, ${rtAge(st, r)}, ${longIf(r.iface.label)}`;
   if (r.type === 'R') return `${m}, ${hms(r.ripAge || 0)}, ${longIf(r.iface.label)}`; // RIP：距離上一次收到更新的時間（每 30 秒歸零）
   if (r.via == null && r.iface) return `is directly connected, ${longIf(r.iface.label)}`; // ip route … Tunnel0：只寫出口介面
@@ -1434,6 +1435,7 @@ function routeLines(st, d, keep, vrf = '') {
       prev = r;
     }
   }
+  if (rib.some((r) => r.vx3 && keep(r))) o.push('', '（encap: VXLAN 的路是別台 VTEP 用 BGP EVPN 發布的：封包包進 VXLAN 送給 via 的那台 VTEP，segid 是寫在 VXLAN 標頭裡的 VNI —— 發布這條路的那個 VRF 的 L3VNI。Asymmetric：和自己這個 VRF 的 L3VNI 不一樣，那是匯入別的 VRF 的路由）');
   const hidden = out.filter(keep);
   if (hidden.length) {
     o.push('');

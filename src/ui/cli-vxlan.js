@@ -48,6 +48,8 @@ export function showNveVni(st, d) {
   const o = [...CODES, 'Interface VNI      Multicast-group   State Mode Type [BD/VRF]      Flags', '--------- -------- ----------------- ----- ---- ------------------ -----'];
   const notes = [];
   for (const e of rt(d).vnis) {
+    // L3VNI：屬於某個 VRF（Type 欄是 L3 [VRF 的名稱]）
+    if (e.l3) { o.push(pad('nve1', 10) + pad(e.vni, 9) + pad('n/a', 18) + pad(e.up ? 'Up' : 'Down', 6) + pad('CP', 5) + `L3 [${e.vrf || '-'}]`); if (!e.up) notes.push(`（VNI ${e.vni} 是 Down：${e.why}）`); continue; }
     o.push((pad('nve1', 10) + pad(e.vni, 9) + pad(e.mode === 'mcast' ? e.mcast : e.mode === 'static' ? 'UnicastStatic' : e.mode === 'bgp' ? 'UnicastBGP' : 'n/a', 18) + pad(e.up ? 'Up' : 'Down', 6) + pad(e.cp ? 'CP' : 'DP', 5) + pad(`L2 [${e.vlan ?? '-'}]`, 19) + (e.arpSup ? 'SA' : '')).trimEnd());
     if (!e.up) notes.push(`（VNI ${e.vni} 是 Down：${e.why}）`);
     else if (e.mode === 'none') notes.push(`（VNI ${e.vni}：沒有設定廣播怎麼送（ingress-replication protocol ${e.cp ? 'bgp' : 'static'}），ARP 這種廣播送不到別台 VTEP）`);
@@ -64,6 +66,7 @@ export function showNveIr(st, d) {
   const o = cp ? ['Interface VNI      Replication List  Source  Up Time', '--------- -------- ----------------- ------- -------', ''] : ['Interface VNI      Replication List  Up Time', '--------- -------- ----------------- -------', ''];
   const up = Math.min(uptimeOf(st, d), st.clock || 0), notes = [];
   for (const e of rt(d).vnis) {
+    if (e.l3) continue; // L3VNI 不送廣播
     for (const p of e.peers) {
       if (p.up) o.push(pad('nve1', 10) + pad(e.vni, 9) + pad(fmtIp(p.ip), 18) + (cp ? pad(p.cp ? 'BGP-IMET' : 'CLI', 9) : '') + hms(up));
       else notes.push(`（VNI ${e.vni} 的對端 ${fmtIp(p.ip)} 沒有列出來：${p.why}）`);
@@ -100,4 +103,19 @@ export function showIntNve(st, d) {
   const r = rt(d);
   return [`nve1 is ${r.up ? 'up' : 'down'}`, `admin state is ${d.nve.shut === false ? 'up' : 'down'},  Hardware: NVE`, '  MTU 9216 bytes', '  Encapsulation VXLAN', '  Auto-mdix is turned off', '  RX', '    ucast: 0 pkts, 0 bytes - mcast: 0 pkts, 0 bytes', '  TX', '    ucast: 0 pkts, 0 bytes - mcast: 0 pkts, 0 bytes',
     ...(r.up ? [] : ['', `（nve1 是 down：${r.why}）`])];
+}
+
+/** show nve vrf：每個 VRF 的 L3VNI */
+export function showNveVrf(st, d) {
+  if (!isNexus(d)) return NOT;
+  if (off(d)) return off(d);
+  const o = ['VRF-Name     VNI        Interface Gateway-MAC', '------------ ---------- --------- -----------------'];
+  const mac = dot((d.ifaces.find((i) => i.rt && i.rt.mac && i.bind.t !== 'svi') || { rt: { mac: '00:00:00:00:00:00' } }).rt.mac);
+  const vs = Object.entries(d.vrfs || {}).filter(([, v]) => v.vni);
+  for (const [n, v] of vs) o.push(pad(n, 13) + pad(v.vni, 11) + pad('nve1', 10) + mac);
+  const down = rt(d).vnis.filter((e) => e.l3 && !e.up);
+  if (!vs.length) o.push('', '（沒有任何 VRF 有 L3VNI：vrf context <名稱> 底下 vni <VNI>，再到 interface nve1 底下 member vni <VNI> associate-vrf）');
+  for (const [n, v] of vs) if (!rt(d).vnis.some((e) => e.l3 && e.vni === +v.vni)) o.push('', `（VRF ${n} 的 VNI ${v.vni} 還沒有掛到 nve1：interface nve1 → member vni ${v.vni} associate-vrf）`);
+  if (down.length) o.push('', ...down.map((e) => `（VNI ${e.vni} 是 Down：${e.why}）`));
+  return o;
 }
