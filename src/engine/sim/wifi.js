@@ -11,6 +11,38 @@ export const WIFI_SEC = { open: '開放（無加密）', wep: 'WEP', wpa2: 'WPA2
 const SEC_MODES = { open: ['open'], wep: ['wep'], wpa2: ['wpa2'], wpa2wpa3: ['wpa3', 'wpa2'], wpa3: ['wpa3'], wpa2ent: ['wpa2'] };
 export const apRange = (d) => ({ low: 6, mid: 9, high: 12 })[(d.wifi && d.wifi.power) || 'mid'];
 
+// ── 最低資料速率與空中時間 ──
+// 無線是大家輪流用同一個頻道：誰在送，別人就得等。同樣的資料量，用越低的速率送，佔掉的時間越長。
+// d.wifi.minRate（最低資料速率，也是最低的基本速率；沒設定是 1 Mbps：相容最舊的 802.11b 設備）決定兩件事：
+//   - 信標 (beacon) 與廣播要用最低的基本速率送：每個 SSID 每秒十次，1 Mbps 時一個 SSID 就佔掉 2.6% 的時間；聽得到的同頻道基地台的也算
+//   - 連線速率撐不到這個數字的用戶端，基地台不讓它連（涵蓋範圍等於變小了）
+// 一般的用戶端在涵蓋範圍內速率都在 58 Mbps 以上，不受影響；舊型的 2.4 GHz 設備（CATALOG 的 wifiOld）訊號弱時會退到 2 Mbps。
+export const MIN_RATES = [1, 6, 12, 24];
+/** 這台基地台在某個頻段最低的基本速率（Mbps）：5 / 6 GHz 沒有 802.11b，最低是 6 */
+export const lowRate = (ap, band) => Math.max(band === '2.4GHz' ? 1 : 6, +((ap.wifi || {}).minRate) || 1);
+/** 一個 SSID 的信標佔掉多少空中時間：每秒 10 個、每個大約 300 位元組，加上前導碼 */
+export const beaconAir = (rate) => 10 * (0.0002 + 2400 / (rate * 1e6));
+/** 舊型 2.4 GHz 設備的連線速率：訊號越弱退得越低 */
+const oldRate = (rssi) => (rssi > -55 ? 54 : rssi > -65 ? 11 : rssi > -72 ? 5.5 : 2);
+/**
+ * 某台基地台某個頻段的空中時間：{ beacon（信標佔的比例）, ssids（聽得到幾個 SSID 的信標）, low（自己的最低速率）,
+ *   users: [{ dev, mbps, rate, air, label }]（固定速率的流量各佔多少，見 sim/bandwidth.js 的 flowsTick）, used（合計，最多 0.98）}
+ * skip：不算這台用戶端自己佔的（量它自己還跑得到多快的時候）
+ */
+export function airOf(state, ap, band, skip) {
+  const mine = ssidsOf(state, ap).filter((x) => !x.off).length, low = lowRate(ap, band);
+  let beacon = mine * beaconAir(low), ssids = mine;
+  for (const x of (ap.rt && ap.rt.interf) || []) {
+    const o = x.band === band ? state.devices[x.dev] : null;
+    if (!o) continue;
+    const n = ssidsOf(state, o).filter((y) => !y.off).length;
+    beacon += n * beaconAir(lowRate(o, band)); ssids += n;
+  }
+  const users = (((state.rt.airUse || {})[ap.id + '|' + band]) || []).filter((u) => u.dev !== skip);
+  const used = Math.min(0.98, beacon + users.reduce((a, u) => a + u.air, 0));
+  return { beacon: Math.min(0.98, beacon), ssids, low, users, used };
+}
+
 /**
  * 漫遊要中斷多久（毫秒）：找新的基地台（掃描）＋ 重新關聯 ＋ 金鑰交換。
  * 802.11k 的鄰近基地台清單讓用戶端只掃清單上的頻道；802.11r (Fast Transition) 讓金鑰在重新關聯時一起帶過去，
@@ -220,9 +252,13 @@ export function prepWifi(state) {
         const rf = rfAt(state, ap, d.pos), dist = rf.dist;
         // 剛偵測到雷達、正在換頻道：5 GHz 暫時沒有訊號，訊號夠的用戶端退回 2.4 GHz
         if (rf.band === '5GHz' && ap.rt.dfs && ap.rt.dfs.hold) { rf.band = rf.rssi24 >= -78 ? '2.4GHz' : null; rf.rssi = rf.rssi24; }
+        // 舊型的設備只有 2.4 GHz
+        if ((CATALOG[d.model] || {}).wifiOld) { rf.band = rf.rssi24 >= -78 ? '2.4GHz' : null; rf.rssi = rf.rssi24; }
         if (!rf.band) continue;
         ssidsOf(state, ap).forEach((s, idx) => {
           if (s.off || s.name !== w.ssid) return;
+          // 最低資料速率：這個位置的連線速率撐不到，基地台不讓它連
+          if ((CATALOG[d.model] || {}).wifiOld && oldRate(rf.rssi) < lowRate(ap, '2.4GHz')) { why = `${ap.name} 的最低資料速率是 ${lowRate(ap, '2.4GHz')} Mbps，${d.name} 在這個位置（${rf.rssi} dBm）只撐得起 ${oldRate(rf.rssi)} Mbps：基地台不讓這麼慢的設備連上來。把它移近一點、改接網路線，或換一台新的`; return; }
           if (!SEC_MODES[s.sec || 'open'].some((m) => caps.includes(m))) { why = `${d.name} 不支援 ${WIFI_SEC[s.sec]}，連不上「${s.name}」`; return; }
           { const mf = macFilterWhy(s, i.rt.mac, d.name); if (mf) { why = mf; return; } }
           if (s.sec === 'wpa2ent') {
@@ -262,6 +298,7 @@ export function prepWifi(state) {
       const R5 = RATE5[apd.rt.width5 || 80] || RATE5[80];
       const tier = (R) => (best.rssi > -52 ? R[0] : best.rssi > -62 ? R[1] : R[2]);
       best.rate = Math.round((best.band === '6GHz' ? tier(RATE6) : best.band === '5GHz' ? tier(R5) : best.rssi > -72 ? 144 : 72) * (noisy ? 0.5 : 1));
+      if ((CATALOG[d.model] || {}).wifiOld) { best.rate = oldRate(best.rssi); best.old = true; }
       best.noisy = noisy;
       best.ch = chOf(apd, best.band);
       if (best.band === '5GHz') best.width = apd.rt.width5 || 80;

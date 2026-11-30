@@ -44,7 +44,7 @@ export { clearSessionLog, ephPort, fmtDur, hitsOf, ifaceMac, initTtl, isTrunk, l
 export { macVendor } from './oui.js';
 export { MAC_AGE, VRRP_MAC, arpRows, clearArp, clearMac, ifaceActive, isBridgePort, l2Explore, macAgeOf, macRows, macsBehind, vlanAllowed } from './sim/l2.js';
 export { ERR_CAUSES, ERR_RECOVERY_DEFAULT, bouncePort, dtpSpeaker, errRecoverSecs, errdisRows, poeTable, portfastOn } from './sim/phys.js';
-export { CAPWAP_JOIN, WALL_MATS, WIFI_SEC, apRange, rfAt, ssidsOf, visibleSsids, wallsBetween, wlansOf, CH5, DFS, blockOf, apChannel, CH6, on6, has6 } from './sim/wifi.js';
+export { CAPWAP_JOIN, WALL_MATS, WIFI_SEC, apRange, rfAt, ssidsOf, visibleSsids, wallsBetween, wlansOf, CH5, DFS, blockOf, apChannel, CH6, on6, has6, airOf, lowRate, MIN_RATES } from './sim/wifi.js';
 export { DEFAULT_LEASE, dhcpRelease, dhcpRenew, dhcpTrace, lookupRoute, ospfOn, routeRows, routesTo, setOspf } from './sim/l3.js';
 export { IKE_TIME, P1, P2, ikeVer, pskOf, saInfo } from './sim/tunnels.js';
 export { GRE_OVERHEAD, MODE_TEXT, NHRP_HOLD, isTun, nhrpCache, tunMode, tunOverhead } from './sim/gre.js';

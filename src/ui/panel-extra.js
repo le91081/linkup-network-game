@@ -13,7 +13,7 @@ import { newGuestCode } from '../engine/portal.js';
 import { loopGuardOn } from '../engine/stpcfg.js';
 import { meshRole, meshHopMbps, MESH_MIN } from '../engine/mesh.js';
 import { peerOf, portOf, newSsid, cableAt, linkInfo } from '../engine/model.js';
-import { visibleSsids, WIFI_SEC, isBridgePort, hitsOf, P1, accessOf, portfastOn, macRows, clearMac, macAgeOf, saInfo, fmtDur, isTrunk, dtpSpeaker, WALL_MATS, errdisRows, bouncePort, ERR_CAUSES, ERR_RECOVERY_DEFAULT, CH5, DFS, blockOf, CH6, on6, has6, portalPending, portalAccept, transact } from '../engine/sim.js';
+import { airOf, visibleSsids, WIFI_SEC, isBridgePort, hitsOf, P1, accessOf, portfastOn, macRows, clearMac, macAgeOf, saInfo, fmtDur, isTrunk, dtpSpeaker, WALL_MATS, errdisRows, bouncePort, ERR_CAUSES, ERR_RECOVERY_DEFAULT, CH5, DFS, blockOf, CH6, on6, has6, portalPending, portalAccept, transact } from '../engine/sim.js';
 import { cdpCfg, lldpCfg, portNd, setPortNd, neighbors, speaksCdp, speaksLldp } from '../engine/disc.js';
 import { ntpInfo, deviceTime, plainStamp, logRows, clearLog, syslogStats, NTP_POLL } from '../engine/ops.js';
 import * as M from './panel-more.js';
@@ -213,7 +213,8 @@ export function radioCard(ctx) {
       field('5GHz 頻道', sel(ctx, ...bind(w, 'ch5', Number), CH5.map((c) => [c, `頻道 ${c}${DFS.has(c) ? '（DFS）' : ''}`]))),
       field('5GHz 頻道寬度', sel(ctx, () => (w.width5 ? String(w.width5) : ''), (v) => { if (v) w.width5 = +v; else delete w.width5; }, [['', '自動（附近有人就縮窄）'], ['20', '20 MHz'], ['40', '40 MHz'], ['80', '80 MHz'], ['160', '160 MHz']])),
       has6(ctx.dev) && field('6GHz 頻道（160 MHz）', sel(ctx, ...bind(w, 'ch6', Number), CH6.map((c) => [c, `頻道 ${c}`]))),
-      field('發射功率', sel(ctx, ...bind(w, 'power'), [['low', '低（涵蓋範圍小）'], ['mid', '中'], ['high', '高（涵蓋範圍大）']]))),
+      field('發射功率', sel(ctx, ...bind(w, 'power'), [['low', '低（涵蓋範圍小）'], ['mid', '中'], ['high', '高（涵蓋範圍大）']])),
+      field('最低資料速率', sel(ctx, () => String(+w.minRate || 1), (v) => { if (+v > 1) w.minRate = +v; else delete w.minRate; }, [['1', '1 Mbps（相容最舊的 802.11b 設備）'], ['6', '6 Mbps'], ['12', '12 Mbps（建議）'], ['24', '24 Mbps（高密度）']]))),
     has6(ctx.dev) && note('muted', '6 GHz（Wi-Fi 6E）規定要用 WPA3：加密方式是 WPA3 或 WPA2 / WPA3 混合的 SSID 才會在 6 GHz 廣播（混合模式在 6 GHz 那一邊只用 WPA3），只支援 6E 的用戶端才看得到。'),
     ctx.live(() => {
       const rt = ctx.dev.rt || {}, ch = (rt.dfs && rt.dfs.to) || +w.ch5 || 36, wd = rt.width5;
@@ -223,6 +224,14 @@ export function radioCard(ctx) {
       else if (DFS.has(+w.ch5)) out.push(note('muted', `頻道 ${w.ch5} 是 DFS 頻道：和氣象雷達共用，偵測到雷達就要立刻換頻道（用戶端會斷一下）`));
       return out;
     }),
+    // 空中時間：信標與固定速率的流量各佔掉多少
+    ctx.live(() => ['2.4GHz', '5GHz'].map((band) => {
+      const A = airOf(ctx.state, ctx.dev, band);
+      if (!A.ssids && !A.users.length) return null;
+      const who = A.users.slice().sort((x, y) => y.air - x.air).map((u) => `${nameOf(ctx, u.dev)} 佔 ${Math.round(Math.min(0.98, u.air) * 100)}%（連線速率 ${u.rate} Mbps，在送 ${u.mbps} Mbps）`);
+      const text = `${band === '2.4GHz' ? '2.4 GHz' : '5 GHz'} 的空中時間：信標 ${(A.beacon * 100).toFixed(1)}%（${A.ssids} 個 SSID，用 ${A.low} Mbps 送）${who.length ? '、' + who.join('、') : ''}${A.used > 0.3 ? `。合計 ${Math.round(A.used * 100)}%：其他用戶端只拿得到剩下的` : ''}`;
+      return A.used > 0.1 || band === '2.4GHz' ? note(A.used > 0.3 ? 'warn' : 'muted', text) : null;
+    })),
     ctx.live(() => {
       const list = ctx.dev.rt.interf;
       if (!list.length) return note('ok', '沒有偵測到與其他基地台的頻道干擾');

@@ -15,6 +15,7 @@
 // 結果記在 state.rt.mcast（每一段線路、每個方向被多點傳送佔掉的 Mbps，也算進 rt.bcast 讓 TCP 拿不到）、
 // rt.mstreams（每一道串流送到了哪些主機、沒收到的原因）、rt.mgroups（交換器的 snooping 表）、rt.mroutes（路由器的 mroute 表）、rt.mair（基地台的空中時間）
 import { l2Explore } from './l2.js';
+import { lowRate } from './wifi.js';
 import { lookupRoute } from './l3.js';
 import { findOwner } from './forward.js';
 import { fmtIp } from '../ip.js';
@@ -119,7 +120,7 @@ export function prepMcast(state) {
         const cl = (rt.clients[ap.id] || []).map((c) => c.iface.rt.assoc).filter(Boolean);
         const air = ap.wifi.m2u
           ? (rt.clients[ap.id] || []).filter((c) => members.has(c.dev)).reduce((a, c) => a + mbps / Math.max(6, ((c.iface.rt.assoc || {}).rate || 54) * 0.5), 0)
-          : cl.length ? mbps / (cl.some((a) => a.band === '2.4GHz') ? 1 : 6) : 0;
+          : cl.length ? mbps / lowRate(ap, cl.some((a) => a.band === '2.4GHz') ? '2.4GHz' : '5GHz') : 0;
         rt.mair[ap.id] = (rt.mair[ap.id] || 0) + air;
       }
     }

@@ -11,6 +11,7 @@ import { parseIp } from '../ip.js';
 import { transact } from './transact.js';
 import { hash } from './core.js';
 import { ckptFlows, ckptResult } from '../ckpt.js';
+import { airOf } from './wifi.js';
 
 /** 一條背景流量的來源埠：整條連線從頭到尾是同一個（不然照埠雜湊的 ECMP 每次重算都會換一條路） */
 export const flowSport = (f) => +f.sport || 49152 + (hash('flow/' + f.id) % 16384);
@@ -141,7 +142,20 @@ export function flowsTick(state) {
       const co = eg && eg.policy && classify(eg.dev, eg.policy, p0);
       if (co && co.police) cons.push({ key: `pout|${eg.dev.id}|${eg.iface.id}|${co.cls}`, mbps: co.police.bps / 1e6, where: `${eg.dev.name} 的 ${eg.iface.label} 出去時被管制（class ${co.cls} police ${co.police.bps} bps）` });
     }
-    items.push({ f, hops: hops.filter((h, n) => caps[n]), caps: caps.filter(Boolean), cons, want: Math.max(0, +f.mbps || 0), rate: 0, ip, res, src: res.srcIp, sport: res.sport ?? 0, dport: +f.port || 5201 });
+    // 經過無線的那一段：送的這一端是用戶端的話，它的連線速率決定同樣的資料要佔掉多少空中時間
+    let air = null;
+    const wh = +f.mbps > 0 ? res.hops.find((h) => h.wifi && !h.reply && !h.wave && !h.mesh) : null;
+    if (wh) {
+      const cd = [state.devices[wh.from], state.devices[wh.to]].find((d) => d && d.ifaces.some((i) => i.rt && i.rt.assoc && (i.rt.assoc.ap === wh.from || i.rt.assoc.ap === wh.to)));
+      const a = cd && cd.ifaces.map((i) => i.rt && i.rt.assoc).find((x) => x && (x.ap === wh.from || x.ap === wh.to));
+      const apd = a && state.devices[a.ap];
+      if (apd) {
+        const capMbps = Math.max(0.05, a.rate * 0.5 * (1 - airOf(state, apd, a.band, cd.id).beacon));
+        air = { ap: apd.id, band: a.band, dev: cd.id, rate: a.rate };
+        cons.push({ key: `air|${apd.id}|${a.band}|${cd.id}`, mbps: capMbps, where: `${cd.name} 的 Wi-Fi（連線速率只有 ${a.rate} Mbps，實際大約送得出一半；${apd.name} 的空中時間已經被它佔滿）` });
+      }
+    }
+    items.push({ f, hops: hops.filter((h, n) => caps[n]), caps: caps.filter(Boolean), cons, want: Math.max(0, +f.mbps || 0), rate: 0, ip, res, src: res.srcIp, sport: res.sport ?? 0, dport: +f.port || 5201, air });
   }
   // 2. max-min 公平分配（近似 TCP）：所有流量一起慢慢加速，某一段線路滿了，經過它的流量就停在那裡；
   //    想要的量比較少的，拿到想要的就停。剩下的頻寬繼續分給其他還能加速的流量
@@ -151,7 +165,7 @@ export function flowsTick(state) {
     for (const c of x.cons) cap[c.key] = c.mbps;
     x.keys = [...x.hops.map(dirKey), ...x.cons.map((c) => c.key)];
   }
-  let active = items.filter((x) => x.want > 0 && x.hops.length);
+  let active = items.filter((x) => x.want > 0 && (x.hops.length || x.air));
   for (let round = 0; active.length && round < 64; round++) {
     const cnt = {};
     for (const x of active) for (const k of x.keys) cnt[k] = (cnt[k] || 0) + 1;
@@ -161,6 +175,12 @@ export function flowsTick(state) {
     inc = Math.max(0, inc);
     for (const x of active) { x.rate += inc; for (const k of x.keys) used[k] = (used[k] || 0) + inc; }
     active = active.filter((x) => x.rate < x.want - 1e-6 && x.keys.every((k) => cap[k] - used[k] > 1e-6));
+  }
+  // 固定速率的流量在每台基地台佔掉多少空中時間（別的用戶端只拿得到剩下的）
+  state.rt.airUse = {};
+  for (const x of items) {
+    if (!x.air || !(x.rate > 0)) continue;
+    (state.rt.airUse[x.air.ap + '|' + x.air.band] ||= []).push({ dev: x.air.dev, mbps: Math.round(x.rate * 10) / 10, rate: x.air.rate, air: x.rate / (x.air.rate * 0.5), label: x.f.label || '' });
   }
   // 3. 記下每一段的負載、每個出口佇列看到的量（給 QoS 與通話品質用）
   for (const x of items) {
@@ -282,6 +302,16 @@ export function throughput(state, hops, mss = 1460, down = false) {
       // 基地台在用最低速率送多點傳送：剩下的空中時間才輪得到一般的資料
       const air = a ? ((state.rt.mair || {})[a.ap] || 0) : 0;
       if (air > 0.02) { mbps = Math.max(0.1, mbps * Math.max(0.01, 1 - air)); note += `，但基地台${air >= 1 ? '全部的' : '有 ' + Math.round(air * 100) + '% 的'}空中時間都在用最低速率送多點傳送的串流`; }
+      // 空中時間：信標（每個 SSID 用最低的基本速率送）與別的用戶端佔掉的，剩下的才輪得到這一台
+      const apd = a && state.devices[a.ap];
+      if (apd && apd.wifi) {
+        const me = state.devices[h.from] === apd ? h.to : h.from, A = airOf(state, apd, a.band, me);
+        if (A.used > 0.1) {
+          mbps = Math.max(0.1, mbps * Math.max(0.02, 1 - A.used));
+          const hog = A.users.slice().sort((x, y) => y.air - x.air)[0];
+          note += `，但 ${apd.name} 有 ${Math.round(A.used * 100)}% 的空中時間被佔掉了：${hog ? `${state.devices[hog.dev].name} 用 ${hog.rate} Mbps 的連線速率在送 ${hog.mbps} Mbps 的資料（佔 ${Math.round(Math.min(0.98, hog.air) * 100)}%）` : ''}${hog && A.beacon > 0.03 ? '、' : ''}${A.beacon > 0.03 ? `${A.ssids} 個 SSID 的信標用 ${A.low} Mbps 送（佔 ${Math.round(A.beacon * 100)}%）` : ''}`;
+        }
+      }
     } else {
       if (!h.cable || seen.has(h.cable)) continue;
       seen.add(h.cable);

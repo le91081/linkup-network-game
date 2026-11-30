@@ -107,6 +107,12 @@ export const CATALOG = {
     tagline: '4MP 槍型網路攝影機 · 紅外線夜視 · PoE Class 3 (802.3af)', ports: [rj('eth0', 'LAN / PoE')], needsPoe: true, poe: { cls: 3, watts: 6.5 }, cam: true,
     services: [{ proto: 'tcp', port: 554, name: 'RTSP 影像串流' }, { proto: 'tcp', port: 443, name: '網頁管理 (HTTPS)' }],
   },
+  // 舊型的無線攝影機：Wi-Fi 只有 2.4 GHz，訊號弱的時候退到很低的速率（802.11b 的 1 / 2 / 5.5 / 11 Mbps）。用變壓器供電，也有網路孔
+  wificam: {
+    kind: 'host', shape: 'camera', vendor: 'Hikvision', title: 'Hikvision DS-2CD2412F-IW',
+    tagline: '舊型的無線攝影機 · Wi-Fi 只有 2.4 GHz（802.11b/g/n）· 也有網路孔', ports: [rj('eth0', 'LAN')], wlan: true, wifiOld: true, cam: true, wifiCaps: ['open', 'wep', 'wpa2'],
+    services: [{ proto: 'tcp', port: 554, name: 'RTSP 影像串流' }, { proto: 'tcp', port: 443, name: '網頁管理 (HTTPS)' }],
+  },
   nvr: {
     kind: 'host', shape: 'nas', vendor: 'Hikvision', title: 'Hikvision DS-7608NXI-K2',
     tagline: '8 路網路錄影機 (NVR) · 2 顆硬碟 · 1×1GbE', ports: [rj('eth0', 'LAN')], nvr: true,
