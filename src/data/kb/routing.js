@@ -31,7 +31,7 @@ export const ROUTING = [
     see: ['routing-table', 'ad', 'ip-sla'],
   },
   {
-    id: 'ospf', t: 'OSPF', en: 'Open Shortest Path First', cat: 'routing', keys: ['OSPF', 'router ospf', 'LSA', 'SPF', 'Dijkstra', 'passive-interface', 'OSPF cost', 'reference-bandwidth', 'Router ID', 'router-id'], tags: ['OSPF', 'passive-interface', 'Router ID', 'Cost', 'OSPF cost', 'reference-bandwidth', 'Hello', 'Dead timer', '鄰居'],
+    id: 'ospf', t: 'OSPF', en: 'Open Shortest Path First', cat: 'routing', keys: ['OSPF', 'router ospf', 'LSA', 'SPF', 'Dijkstra', 'passive-interface', 'OSPF cost', 'reference-bandwidth', 'Router ID', 'router-id'], tags: ['OSPF', 'passive-interface', 'Router ID', 'Cost', 'OSPF cost', 'reference-bandwidth', 'Hello', 'Dead timer', '鄰居', '路徑選擇'],
     sum: '連結狀態路由協定：每台路由器把自己的介面與鄰居（LSA）傳給同一區的每一台，大家有一樣的地圖，各自用 Dijkstra 算出到每個網段的最短路。',
     body: [
       '成為鄰居的條件：同一個網段、同一個 area、Hello / Dead 時間一樣、驗證一樣、MTU 一樣（不然卡在 EXSTART）、Router ID 不能重複。',
@@ -102,14 +102,14 @@ export const ROUTING = [
     see: ['bgp'],
   },
   {
-    id: 'redistribution', t: '路由重分配', en: 'Route redistribution', cat: 'routing', keys: ['重分配', 'redistribute', 'route-map', 'prefix-list', '路由重分配'], tags: ['路由重分配', 'route-map', 'prefix-list', 'ASBR'],
+    id: 'redistribution', t: '路由重分配', en: 'Route redistribution', cat: 'routing', keys: ['重分配', 'redistribute', 'route-map', 'prefix-list', '路由重分配'], tags: ['路由重分配', 'route-map', 'ASBR'],
     sum: '把一個來源的路（靜態、直連、另一個路由協定）放進另一個協定裡宣告出去：例如把 BGP 學到的路重分配進 OSPF。',
     body: ['每個協定的 metric 不同，重分配時要給種子 metric（EIGRP 一定要給）。兩個協定在多個點互相重分配，路可能繞回去形成迴圈：用 route-map 加 tag、過濾掉自己送出去又回來的路。'],
     cmd: [{ v: 'Cisco IOS', c: ['router ospf 1', ' redistribute static subnets', ' redistribute bgp 65010 subnets route-map BGP-TO-OSPF'] }],
     see: ['ospf-area', 'bgp', 'pbr'],
   },
   {
-    id: 'pbr', t: '政策路由', en: 'Policy-based routing', cat: 'routing', keys: ['政策路由', 'PBR', 'set ip next-hop', 'ip policy route-map'], tags: ['PBR', 'set ip next-hop'],
+    id: 'pbr', t: '政策路由', en: 'Policy-based routing', cat: 'routing', keys: ['政策路由', 'PBR', 'set ip next-hop', 'ip policy route-map'], tags: ['PBR', 'set ip next-hop', 'route-map'],
     sum: '不照路由表，而是依來源、協定等條件決定下一站：例如訪客網段的流量一律走便宜的那條線。',
     body: ['套在封包進來的介面上（ip policy route-map），符合 route-map 的封包照 set 走，不符合的照一般的路由表。路由器自己送出的封包要用 ip local policy。'],
     cmd: [{ v: 'Cisco IOS', c: ['access-list 110 permit ip 192.168.50.0 0.0.0.255 any', 'route-map GUEST permit 10', ' match ip address 110', ' set ip next-hop 198.51.100.1', 'interface Gi0/0/1.50', ' ip policy route-map GUEST'] }],
@@ -151,7 +151,7 @@ export const ROUTING = [
     see: ['ospf', 'bgp', 'fhrp'],
   },
   {
-    id: 'ip-sla', t: 'IP SLA 與物件追蹤', en: 'IP SLA / object tracking', cat: 'routing', keys: ['IP SLA', 'ip sla', '物件追蹤', 'Object Tracking'], tags: ['IP SLA', 'Object Tracking', 'SLA'],
+    id: 'ip-sla', t: 'IP SLA 與物件追蹤', en: 'IP SLA / object tracking', cat: 'routing', keys: ['IP SLA', 'ip sla', '物件追蹤', 'Object Tracking'], tags: ['IP SLA', 'Object Tracking', 'SLA', 'track'],
     sum: '路由器定期 ping 遠方的位址（IP SLA），結果交給 track 物件；靜態路由或 HSRP 跟著 track 的狀態上下線，偵測得到「線路燈號正常但 ISP 壞了」。',
     body: ['只看介面狀態的備援抓不到業者內部的故障。IP SLA 探測的目標要選「只能經由主線路到達」的位址，並用 source-interface 指定從主線路送出。'],
     cmd: [{ v: 'Cisco IOS', c: ['ip sla 1', ' icmp-echo 8.8.8.8 source-interface Gi0/0/0', ' frequency 5', 'ip sla schedule 1 life forever start-time now', 'track 1 ip sla 1 reachability', 'ip route 0.0.0.0 0.0.0.0 203.0.113.1 track 1', 'ip route 0.0.0.0 0.0.0.0 198.51.100.1 10'] }],

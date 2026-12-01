@@ -119,7 +119,7 @@ function publicDone(v) {
 export const LEVELS12 = [
   // ════════════════════════ 16-1 ════════════════════════
   {
-    id: 'l60', chapter: 16, title: '把網站搬上雲端', subtitle: 'VPC、網際網路閘道、彈性 IP、安全群組', tags: ['雲端', 'VPC', 'IGW', 'Elastic IP', '安全群組'],
+    id: 'l60', kbAdd: ['cloud-models'], chapter: 16, title: '把網站搬上雲端', subtitle: 'VPC、網際網路閘道、彈性 IP、安全群組', tags: ['雲端', 'VPC', 'IGW', 'Elastic IP', '安全群組'],
     brief: '公司把官網搬到 AWS 東京區域：VPC 和子網路都建好了，web-1 這台 EC2 也已經裝好網站，但外面完全連不到。請讓網路上的人可以用 https://54.199.20.10 開網站，web-1 自己也要能連外下載更新；SSH 只開放給公司（從公司的網路連進來），HTTP 不對外。',
     given: [
       ['VPC', '10.50.0.0/16 · public-a 10.50.1.0/24'], ['web-1', '私有 IP 10.50.1.10 · 網站 HTTPS 443、管理 SSH 22'],

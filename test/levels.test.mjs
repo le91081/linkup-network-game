@@ -6190,6 +6190,54 @@ console.log('\n知識庫：資料與名詞連結');
     const weak = LEVELS.filter((lv) => { const all = M.levelConceptScores(KB_INDEX, CONCEPTS, lv), shown = M.levelConcepts(KB_INDEX, CONCEPTS, lv, 10); return shown.some((c) => all.find((x) => x.c === c).s < 2) && shown.length > 3; });
     ok(!weak.length && LEVELS.every((lv) => M.levelConcepts(KB_INDEX, CONCEPTS, lv, 10).length >= 1), '觀念清單只列 2 分以上的（標籤、學習卡標題、或內文好幾段都提到）；不到三個才用只提到一次的補');
     ok(chips('l86').includes('private-vlan') && !chips('l86').includes('bgp-community') && !chips('l181').includes('private-vlan'), '同一個標籤 community：飯店那一關是 Private VLAN，BGP 那一關是 BGP community');
+    // ── 逐關看過之後的修正：標籤要對得到文章、撞名的標籤不能連錯、關卡自己指定的 kbAdd / kbDrop ──
+    const meta = new Set(['綜合', '資料中心', '分公司', '流量熱圖']); // 不是技術名詞的標籤
+    const norm = (s) => String(s).toLowerCase().replace(/\s+/g, ' ').trim();
+    const lost = [];
+    for (const lv of LEVELS) for (const t of lv.tags || []) if (!meta.has(t) && !(KB_INDEX.owners.get(norm(t)) || []).length) lost.push(`${lv.id} 的「${t}」`);
+    ok(!lost.length, `關卡的每一個標籤都對得到知識庫的文章（不是技術名詞的 ${meta.size} 個除外）${lost.length ? '。對不到的：' + lost.slice(0, 6).join('、') : ''}`);
+    const fixed = [['l138', 'vtp'], ['l203', 'mpls'], ['l204', 'mpls'], ['l205', 'summarization'], ['l78', 'redistribution'], ['l83', 'span'], ['l143', 'vlan'], ['l206', 'vlan']];
+    const added = [['l138', 'mst'], ['l203', 'evpn'], ['l204', 'evpn'], ['l205', 'dos'], ['l78', 'pbr'], ['l78', 'route-filter'], ['l186', 'route-filter'], ['l83', 'l2-attacks'],
+      ['l206', 'troubleshooting'], ['l85', 'troubleshooting'], ['l38', 'troubleshooting'], ['l184', 'lab-strategy'], ['l187', 'lab-strategy'],
+      ['l52', 'ospfv3'], ['l94', 'ospfv3'], ['l66', 'routing-auth'], ['l129', 'routing-auth'], ['l36', 'ip-conflict'], ['l156', 'home-router'], ['l177', 'home-router'],
+      ['l161', 'multi-vendor'], ['l170', 'multi-vendor'], ['l169', 'multi-vendor'], ['l191', 'nx-os'], ['l204', 'nx-os'], ['l146', 'ldap'], ['l137', 'ip-camera'], ['l39', 'perf-test'],
+      ['l103', 'net-docs'], ['l12', 'redundancy'], ['l96', 'redundancy'], ['l62', 'ai-netops'], ['l44', 'voip'], ['l140', 'voip'], ['l102', 'ntp'], ['l133', 'threats'], ['l105', 'wifi-standards'], ['l199', 'change-mgmt']];
+    const off2 = [...fixed.filter(([lv, c]) => chips(lv).includes(c)).map(([lv, c]) => `${lv} 不該有 ${c}`), ...added.filter(([lv, c]) => !chips(lv).includes(c)).map(([lv, c]) => `${lv} 少了 ${c}`)];
+    ok(!off2.length, `逐關修正過的連結：MST 的 revision 不連到 VTP、EVPN 的 route-target 不連到 MPLS、RTBH 的 Null0 不連到路由彙總、政策路由的 route-map 不連到重分配；「故障排除」的標籤連到排查的方法${off2.length ? '。' + off2.join('；') : ''}`);
+    const kbBad = [];
+    for (const lv of LEVELS) for (const id of [...(lv.kbAdd || []), ...(lv.kbDrop || [])]) if (!CONCEPT[id]) kbBad.push(`${lv.id}：${id}`);
+    const l143 = LEVELS.find((x) => x.id === 'l143'), l78 = LEVELS.find((x) => x.id === 'l78');
+    ok(!kbBad.length && l143.kbDrop.includes('vlan') && M.levelConceptScores(KB_INDEX, CONCEPTS, l143).every((x) => x.c.id !== 'vlan') && !M.conceptLevels(KB_INDEX, CONCEPT.vlan, LEVELS).includes(l143)
+      && l78.kbAdd.includes('route-filter') && M.conceptLevels(KB_INDEX, CONCEPT['route-filter'], LEVELS).includes(l78) && M.levelConceptScores(KB_INDEX, CONCEPTS, l78).find((x) => x.c.id === 'route-filter').s === 4,
+      `關卡的 kbAdd / kbDrop：指到的文章都存在；kbDrop 的不列（文章那一邊也不列這一關），kbAdd 的一定列${kbBad.length ? '。' + kbBad.join('、') : ''}`);
+    const more = [
+      ['在「虛擬 IP」分頁加一條：外部 TCP 443 → 172.16.1.10', '虛擬 IP', 'port-forward'],
+      ['兩台路由器共用一個虛擬 IP，電腦的閘道填它', '虛擬 IP', 'fhrp'],
+      ['可以對照維護前後有沒有少東西；熱圖上兩台 Spine 都有流量才算', '熱圖', null],
+      ['規劃時用現場量測或熱圖找出訊號的死角', '熱圖', 'rssi'],
+      ['已經下發的、本地交換、預先共用金鑰 (PSK) 的 WLAN 照樣服務', '預先共用金鑰', 'wifi-security'],
+      ['已經下發的、本地交換、預先共用金鑰 (PSK) 的 WLAN 照樣服務', 'PSK', 'wifi-security'],
+      ['兩端的預先共用金鑰不一致，IKE 驗證失敗', '預先共用金鑰', 'ipsec'],
+      ['把那個位址的 /32 指到 Null0（ip route … Null0 tag 666）', 'Null0', 'dos', 'DDoS | RTBH | 線路被灌滿了'],
+      ['請業者丟掉被打的位址：靜態路由指到 Null0，帶著黑洞的 community 發布', 'Null0', 'dos'],
+      ['彙總的路由器要有一筆指到 Null0 的丟棄路由', 'Null0', 'summarization'],
+      ['點那條線，MPO 跳線的極性是 Type-A（直通）', '跳線', 'dc-optics'],
+      ['先換一條確定是好的跳線（patch cord）', '跳線', 'patch-panel'],
+      ['路由器 →「狀態」分頁的「連線表（NAT 轉換）」，每條連線一筆', '連線表', 'nat'],
+      ['知道要向哪一台 CUCM 註冊。TFTP 伺服器的位址就是 DHCP 的 option 150', 'TFTP', null],
+      ['上個月光纖被挖斷，公司整整斷網半天', '光纖', null],
+      ['在介面上啟用 OSPFv3，鄰居用 link-local 位址', 'OSPFv3', 'ospfv3'],
+    ];
+    const wrong2 = more.filter(([text, k, want, hint]) => {
+      const segs = M.splitTerms(KB_INDEX, text, null, hint || '').filter((x) => x.id), hit = segs.find((x) => x.text === k);
+      return hit ? hit.id !== want : want != null && !segs.some((x) => x.id === want);
+    });
+    ok(!wrong2.length, `名詞連結（補上的規則，${more.length} 個例子）：FortiGate 的「虛擬 IP」分頁是連接埠轉發、流量的熱圖不是 Wi-Fi 的、Wi-Fi 的 PSK、RTBH 的 Null0、MPO 的跳線、NAT 的連線表${wrong2.length ? '。連錯的：' + wrong2.map((w) => `「${w[0].slice(0, 16)}」的 ${w[1]}`).join('；') : ''}`);
+    const { ENRICH } = await import('../src/data/kb/index.js');
+    const size = (c) => [c.sum, ...(c.body || []), ...((c.steps && c.steps.items) || []), ...(c.pit || [])].join('').length;
+    const thin = CONCEPTS.filter((c) => !c.deep && (size(c) < 300 || !(c.pit || []).length || !(c.see || []).length));
+    ok(Object.keys(ENRICH).every((id) => CONCEPT[id]) && !thin.length && CONCEPTS.length >= 190,
+      `每一篇沒有「深入了解」的文章都有常見的錯誤與相關觀念，內容不少於三百字（補充的內容在 enrich.js / enrich2.js，${Object.keys(ENRICH).length} 篇）${thin.length ? '。太短的：' + thin.map((c) => c.id).join('、') : ''}`);
   }
 }
 console.log('\nNetFlow 與 QoS 的 police');

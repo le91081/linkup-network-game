@@ -13,7 +13,7 @@ const typeAs = (s, who, lines) => { const S = iosSession(() => s.devices.rt, () 
 
 export const LEVELS14 = [
   {
-    id: 'l65', chapter: 11, title: '是誰動了設定？', subtitle: '設定封存、變更紀錄與精準還原', tags: ['archive', 'archive log config', 'Syslog', 'configure replace'], noDrill: true,
+    id: 'l65', kbAdd: ['change-mgmt'], chapter: 11, title: '是誰動了設定？', subtitle: '設定封存、變更紀錄與精準還原', tags: ['archive', 'archive log config', 'Syslog', 'configure replace'], noDrill: true,
     brief: '今天一早，業務部全部連不上 ERP。昨天有三位同事（alice、bob、carol）用自己的帳號登入過 R1 做維護，可是沒有人承認改過什麼。R1 早就開了設定封存與變更紀錄：請查出是誰、改了哪一行，只把那一個變更拿掉，其他人做的正常維護要保留；照公司規定停用那個人在 R1 上的帳號，最後存檔。',
     given: [
       ['R1 的帳號', 'netadmin（你）、alice、bob、carol'], ['ERP', `${ERP} · HTTPS`], ['Syslog 伺服器', `${SYSLOG}（R1 的變更紀錄也會送到這裡）`],

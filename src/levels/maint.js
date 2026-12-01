@@ -34,7 +34,7 @@ const SNMP_USER = { user: 'nms', auth: 'Mon!tor-Auth26', priv: 'Mon!tor-Priv26' 
 export const LEVELS5 = [
   // ─────────────────────────────────────────────── 11-1
   {
-    id: 'l40', chapter: 11, title: '還好有備份', subtitle: '用 TFTP 備份與還原設定', tags: ['TFTP', '設定備份', 'copy', 'write memory'],
+    id: 'l40', kbAdd: ['ftp-tftp'], chapter: 11, title: '還好有備份', subtitle: '用 TFTP 備份與還原設定', tags: ['TFTP', '設定備份', 'copy', 'write memory'],
     brief: '上週五有人改了核心交換器 SW-Core，還順手 write memory 存了檔：業務部的 VLAN 20 不見了、業務部的印表機那個埠也被關掉。幸好備份伺服器上有上週的備份。請把交換器救回來，並照公司規定把路由器 R1 目前的設定也備份上去。',
     given: [
       ['備份伺服器', '10.0.99.30（TFTP，UDP 69）'], ['交換器的備份', 'sw-core-confg（上週的版本）'], ['路由器備份的檔名', 'r1-confg'],

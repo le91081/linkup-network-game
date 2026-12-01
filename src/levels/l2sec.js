@@ -291,7 +291,7 @@ export const LEVELS21 = [
 
   // ─────────────────────────────────────────────── RA Guard
   {
-    id: 'l87', chapter: 9, title: 'IPv6 的預設閘道被搶走了', subtitle: '冒牌的 Router Advertisement 與 RA Guard', tags: ['IPv6', 'Router Advertisement', 'RA Guard', 'SLAAC'],
+    id: 'l87', kbAdd: ['ipv6-fhs'], chapter: 9, title: 'IPv6 的預設閘道被搶走了', subtitle: '冒牌的 Router Advertisement 與 RA Guard', tags: ['IPv6', 'Router Advertisement', 'RA Guard', 'SLAAC'],
     brief: '研發部的 IPv6 突然全斷了，IPv4 卻完全正常。同事的電腦多了一個 2001:db8:bad:: 開頭的位址，預設閘道也變成一個奇怪的 fe80:: 位址。原來有人把一台裝了 radvd 的測試筆電接到辦公室的網路孔，忘了關掉。請讓同事的電腦只聽 R1 的 RA，以後不管誰接上會送 RA 的設備都不會影響大家。',
     given: [
       ['R1', 'Gi0/0/0 2001:db8:10::1/64（送 RA）· Gi0/0/1 2001:db8:99::1/64 伺服器網段'], ['伺服器', '2001:db8:99::10（HTTPS）'],

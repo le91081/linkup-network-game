@@ -62,7 +62,7 @@ export const DATACENTER = [
   },
   {
     id: 'ecmp-hash', t: 'ECMP 與雜湊', en: 'ECMP Hashing', cat: 'dc',
-    keys: ['雜湊極化', 'polarization', '大象流', 'elephant flow', 'flowlet', '封包層級的分散'], tags: ['ECMP', '雜湊', '大象流', 'flowlet', '負載平衡'],
+    keys: ['雜湊極化', 'polarization', '大象流', 'elephant flow', 'flowlet', '封包層級的分散'], tags: ['ECMP', '雜湊', '大象流', 'flowlet', '負載平衡', 'DLB'],
     sum: 'ECMP 不是把「流量」平均分，而是把「連線」平均分：同一條連線的封包算出同一個雜湊值、永遠走同一條路。連線很多、每條都不大時很均勻；只有幾條很大的連線時，撞在一起就塞車。',
     body: [
       '交換器拿封包的五個欄位（來源與目的位址、協定、來源與目的埠）算雜湊，除以路徑的數量取餘數，決定走哪一條。這樣同一條連線的封包不會亂序，TCP 才不會誤以為掉了封包。',
@@ -94,7 +94,7 @@ export const DATACENTER = [
   },
   {
     id: 'evpn', t: 'EVPN 控制層', en: 'Ethernet VPN control plane', cat: 'dc',
-    keys: ['BGP EVPN', 'anycast gateway', 'ARP suppression', 'symmetric IRB', 'L3VNI', 'ESI'], tags: ['EVPN', 'VXLAN', 'anycast gateway', 'VNI', 'VTEP'],
+    keys: ['BGP EVPN', 'anycast gateway', 'ARP suppression', 'symmetric IRB', 'L3VNI', 'ESI'], tags: ['EVPN', 'VXLAN', 'anycast gateway', 'VNI', 'VTEP', 'route-target'],
     sum: 'VXLAN 負責把第二層的訊框包起來送過第三層的網路；EVPN 是它的控制層，用 BGP 告訴每一台 VTEP「哪個 MAC、哪個 IP 在誰後面」。不必再靠泛洪學習，閘道也可以每一台 Leaf 都有。',
     body: [
       '只有 VXLAN、沒有控制層時，VTEP 只能把不認識的目的地送給所有的對端（flood and learn），和一台很大的交換器一樣會有廣播的問題。EVPN 讓 Leaf 一學到主機的 MAC 與 IP 就用 BGP 通告出去，其他的 Leaf 直接知道要封裝給誰。',
@@ -310,7 +310,7 @@ export const DATACENTER = [
   },
   {
     id: 'dc-optics', t: '400G / 800G 的線材與光模組', en: '400G / 800G Cabling & Optics', cat: 'dc',
-    keys: ['400G', '800G', 'QSFP-DD', 'OSFP', 'AEC', 'DR4', 'FR4', 'LPO', 'CPO', 'PAM4'], tags: ['400G', '800G', 'QSFP-DD', 'OSFP', 'DAC', 'AOC', 'FEC'],
+    keys: ['400G', '800G', 'QSFP-DD', 'OSFP', 'AEC', 'DR4', 'FR4', 'LPO', 'CPO', 'PAM4'], tags: ['400G', '800G', 'QSFP-DD', 'OSFP', 'DAC', 'AOC', 'FEC', 'MPO'],
     sum: '速率到了 400G 以上，「用哪一種線」變成設計的一部分：被動銅纜只剩兩三公尺，再遠就要主動式的銅纜或光纖；一個 400G 的埠可以拆成四個 100G；兩端的 FEC 一定要一樣。',
     body: [
       '400G 是八條各 50G、或四條各 100G 的通道合起來的，每一條用 PAM4 編碼（一個符號帶兩個 bit）。PAM4 對雜訊很敏感，所以一定要開 FEC，銅纜能拉的距離也比 25G 的時代短很多。',
@@ -342,7 +342,7 @@ export const DATACENTER = [
   },
   {
     id: 'dc-power-cooling', t: 'AI 機櫃的電力與散熱', en: 'Power & Cooling for AI Racks', cat: 'dc',
-    keys: ['每櫃千瓦', '水冷', 'liquid cooling', 'CDU', 'PUE', '冷板', '斷路器'], tags: ['電力', '散熱', '水冷', 'PDU', 'PUE', 'GPU'],
+    keys: ['每櫃千瓦', '水冷', 'liquid cooling', 'CDU', 'PUE', '冷板', '斷路器'], tags: ['電力', '散熱', '水冷', 'PDU', 'PUE', 'GPU', 'A / B 饋線'],
     sum: '一般的伺服器機櫃是五到十千瓦，GPU 機櫃是三四十千瓦，最新的整櫃式系統超過一百千瓦。電要怎麼送進來、熱要怎麼帶走，常常比網路更早成為瓶頸。',
     body: [
       '一台八張 GPU 的伺服器滿載大約十千瓦，一櫃放四台就是四十千瓦。A、B 兩路電各自都要撐得住全部的負載（一路斷了另一路要能接手），而且斷路器在持續負載下只能用到額定的八成。',
@@ -423,7 +423,7 @@ export const DATACENTER = [
   },
   {
     id: 'storage-fabric', t: 'AI 的儲存網路', en: 'Storage Networking for AI', cat: 'dc',
-    keys: ['NVMe-oF', 'checkpoint', '平行檔案系統', '儲存網路', 'NVMe over Fabrics'], tags: ['儲存', 'NVMe-oF', 'checkpoint', '平行檔案系統', 'MTU'],
+    keys: ['NVMe-oF', 'checkpoint', '平行檔案系統', '儲存網路', 'NVMe over Fabrics'], tags: ['儲存', 'NVMe-oF', 'checkpoint', '平行檔案系統', 'MTU', 'NFS', '容量規劃'],
     sum: '訓練時 GPU 不斷從儲存讀資料集，並定期把模型的狀態寫出去 (checkpoint)。讀得不夠快，昂貴的 GPU 就在空等；所以儲存要有自己的頻寬規劃，常常是一張獨立的網路。',
     body: [
       '兩種主要的流量：讀資料集是大量、隨機、持續的讀取；寫 checkpoint 是每隔一段時間一次很大的循序寫入，而且所有節點同時寫。後者是典型的「平常沒事、一寫就塞」。',
@@ -454,7 +454,7 @@ export const DATACENTER = [
   },
   {
     id: 'ops-scale', t: '大規模的維運', en: 'Operating Networks at Scale', cat: 'dc',
-    keys: ['ZTP', '單一事實來源', 'source of truth', 'drain', 'graceful shutdown', 'blast radius', '故障範圍', 'GIR', 'system mode maintenance', '引流'], tags: ['ZTP', '自動化', '維護', 'drain', '範本', 'GIR'],
+    keys: ['ZTP', '單一事實來源', 'source of truth', 'drain', 'graceful shutdown', 'blast radius', '故障範圍', 'GIR', 'system mode maintenance', '引流'], tags: ['ZTP', '自動化', '維護', 'drain', '範本', 'GIR', 'isolate', 'reload'],
     sum: '設備到了幾百台，「登入每一台打指令」不再可行，也不安全。設定從一份資料產生、設備上架自己取得設定、變更分批套用、維護之前先把流量引走 —— 這些流程比任何單一的技術都重要。',
     body: [
       '單一事實來源 (source of truth)：機櫃、設備、埠、位址、AS 編號都記在一個資料庫裡，設定檔由範本加上這些資料產生。要改網路就改資料，不是改設備；設備上的設定和產生出來的不一樣，就是有人手動動過。',

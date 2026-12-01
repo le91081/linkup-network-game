@@ -110,6 +110,15 @@ function score(index, c, lv) {
   if (tags.some((t) => index.owners.get(t).length === 1) || (tags.length && (inTitle || inBody))) s += 3;
   return s;
 }
+/**
+ * 關卡可以自己修正算出來的結果（人看過之後確定的）：
+ *   kbAdd：這一關確實在用、但標籤和文字都對不上的觀念（政策路由那一關的 route-map）；
+ *   kbDrop：文字裡提到好幾次、但只是劇情的一部分，不是這一關在教的（升級韌體那一關的「昨天新增的 VLAN 30」）
+ */
+function levelScore(index, c, lv) {
+  if ((lv.kbDrop || []).includes(c.id)) return 0;
+  return Math.max(score(index, c, lv), (lv.kbAdd || []).includes(c.id) ? 4 : 0);
+}
 /** 這個觀念在這一關的文字裡最早出現在第幾段（排序用：照關卡講的順序） */
 function firstAt(index, c, lv) {
   const m = mentions(index, lv);
@@ -119,7 +128,7 @@ function firstAt(index, c, lv) {
 
 /** 這一關每個觀念的分數（大於 0 的；分數高的在前面，一樣高的照關卡裡出現的順序） */
 export function levelConceptScores(index, concepts, lv) {
-  return concepts.map((c) => ({ c, s: score(index, c, lv), at: firstAt(index, c, lv) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s || a.at - b.at);
+  return concepts.map((c) => ({ c, s: levelScore(index, c, lv), at: firstAt(index, c, lv) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s || a.at - b.at);
 }
 
 /**
@@ -134,7 +143,7 @@ export function levelConcepts(index, concepts, lv, max = 12) {
 
 /** 這個觀念在哪些關卡出現（標籤或學習卡標題對得上的才算，免得太多） */
 export function conceptLevels(index, c, levels) {
-  return levels.filter((lv) => !lv.sandbox && !lv.drill && score(index, c, lv) >= 2);
+  return levels.filter((lv) => !lv.sandbox && !lv.drill && levelScore(index, c, lv) >= 2);
 }
 
 /** 搜尋：標題、英文名稱、關鍵字、摘要、內文；標題命中的排前面 */

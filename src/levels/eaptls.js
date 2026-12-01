@@ -11,7 +11,7 @@ const domainPc = (d, cn) => { d.trust = [CORP_CA]; d.dot1x = { method: 'tls', ce
 
 export const LEVELS30 = [
   {
-    id: 'l102', chapter: 6, title: '星期一早上，有線網路全部登不進去', subtitle: '802.1X 的 EAP-TLS：伺服器憑證、用戶端憑證與時鐘', tags: ['802.1X', 'EAP-TLS', 'RADIUS', '憑證', 'PKI'],
+    id: 'l102', kbAdd: ['ntp'], chapter: 6, title: '星期一早上，有線網路全部登不進去', subtitle: '802.1X 的 EAP-TLS：伺服器憑證、用戶端憑證與時鐘', tags: ['802.1X', 'EAP-TLS', 'RADIUS', '憑證', 'PKI'],
     brief: '二樓的有線網路用 802.1X，加入網域的電腦用電腦憑證自動登入（EAP-TLS），NPS 是 RADIUS 伺服器。上週五下班前一切正常，星期一早上全部的電腦都拿不到 IP；交換器和 NPS 的設定週末都沒有人動過。請讓員工的電腦恢復上網，而且仍然用 EAP-TLS；今天來維修的廠商筆電沒有公司的憑證，不能讓它連上。',
     given: [
       ['SW-2F', 'Gi0/1 – Gi0/3 開了 802.1X · RADIUS 伺服器 192.168.10.5'], ['NPS', '192.168.10.5 · EAP-TLS · 伺服器憑證 nps.corp.local（Corp Root CA 簽發）'],

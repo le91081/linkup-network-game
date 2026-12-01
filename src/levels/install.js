@@ -11,7 +11,7 @@ const SRV = '10.10.99.30', FTP = 'netadmin:Fw#Upgrade2026';
 
 export const LEVELS63 = [
   {
-    id: 'l143', chapter: 11, title: '核心交換器要升級，flash 卻滿了', subtitle: 'IOS XE 的 install 模式', tags: ['IOS XE', 'install 模式', 'packages.conf', '韌體升級', 'write memory'],
+    id: 'l143', kbDrop: ['vlan'], chapter: 11, title: '核心交換器要升級，flash 卻滿了', subtitle: 'IOS XE 的 install 模式', tags: ['IOS XE', 'install 模式', 'packages.conf', '韌體升級', 'write memory'],
     brief: `資安公告要求核心交換器 Core-SW（Catalyst 9300）從 17.9.5 升到 17.12.4。新版的映像檔 ${NEW} 放在檔案伺服器 ${SRV}（FTP 帳號 netadmin / Fw#Upgrade2026）。昨天同事替會議室新增了 VLAN 30，還沒存檔。請用 install 模式完成升級並確認 (commit)，升級後會議室照樣能用，flash 裡舊版本沒在用的檔案也清乾淨。`,
     given: [
       ['Core-SW', 'Catalyst 9300 · 17.9.5（INSTALL 模式，從 bootflash:packages.conf 開機）'],

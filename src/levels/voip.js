@@ -25,7 +25,7 @@ const inNet = (ip, cidr) => { const [n, b] = cidr.split('/'); return ip != null 
 export const LEVELS6 = [
   // ─────────────────────────────────────────────── 12-1
   {
-    id: 'l44', chapter: 12, title: '電話接上了，然後呢？', subtitle: 'PoE、語音 VLAN、CDP / LLDP-MED、option 150', tags: ['IP 電話', 'Voice VLAN', 'PoE', 'LLDP-MED', 'DHCP option 150'],
+    id: 'l44', kbAdd: ['voip'], chapter: 12, title: '電話接上了，然後呢？', subtitle: 'PoE、語音 VLAN、CDP / LLDP-MED、option 150', tags: ['IP 電話', 'Voice VLAN', 'PoE', 'LLDP-MED', 'DHCP option 150'],
     brief: '二樓換了新的 IP 電話：業務那支是 Cisco 8841，會議室那支是 Yealink T54W。裝好之後一支完全沒反應，另一支停在「正在下載設定」。電話要在語音 VLAN 110，接在電話後面的電腦要留在資料 VLAN 10。請讓兩支電話都註冊上 CUCM，而且互相打得通。',
     given: [
       ['資料 VLAN', '10 · 10.10.10.0/24'], ['語音 VLAN', '110 · 10.10.110.0/24'], ['伺服器 VLAN', '100 · CUCM 10.10.100.10'],
@@ -100,7 +100,7 @@ export const LEVELS6 = [
 
   // ─────────────────────────────────────────────── 12-2
   {
-    id: 'l45', chapter: 12, title: '語音斷斷續續', subtitle: '信任邊界、LLQ 與配合合約頻寬的整形', tags: ['QoS', 'LLQ', 'Shaping', 'DSCP', 'mls qos'],
+    id: 'l45', kbAdd: ['voip'], chapter: 12, title: '語音斷斷續續', subtitle: '信任邊界、LLQ 與配合合約頻寬的整形', tags: ['QoS', 'LLQ', 'Shaping', 'DSCP', 'mls qos'],
     brief: '每天下午分公司開始備份，跟總公司講電話就斷斷續續。分公司和總公司之間是電信業者的 Metro Ethernet：實體是 1 Gbps，合約只有 20 Mbps。請在不停掉備份的前提下，讓電話恢復清楚。',
     given: [
       ['WAN', 'BR-RT Gi0/0/0 ↔ HQ-RT Gi0/0/0 · Metro Ethernet 合約 20 Mbps'], ['分公司', '資料 10.20.10.0/24 · 語音 10.20.110.0/24'],

@@ -267,7 +267,7 @@ export const LEVELS98 = [
     recap: ['超額訂閱比 = 下行總頻寬 ÷ 上行總頻寬。平常靠「不會同時用」撐著；備份、複寫、訓練這種同時全速的流量會把它打回原形。', '加上行時，同一組等價路徑要用同樣速率的線（ECMP 不看頻寬）；容量要連一條上行故障的情況一起算。'],
   },
   {
-    id: 'l199', chapter: 21, title: '維護一台 Spine，一條連線都不能斷', subtitle: '先把流量引走再動手：NX-OS 的維護模式（BGP isolate）、確認沒有流量才重開機、回來檢查過再放流量',
+    id: 'l199', kbAdd: ['change-mgmt'], chapter: 21, title: '維護一台 Spine，一條連線都不能斷', subtitle: '先把流量引走再動手：NX-OS 的維護模式（BGP isolate）、確認沒有流量才重開機、回來檢查過再放流量',
     tags: ['維護', 'GIR', 'BGP', 'isolate', 'Spine-Leaf', 'ECMP', 'Nexus', 'reload'],
     brief: 'Spine-2 今晚要重新開機一次（韌體升級的最後一步）。兩台 Spine 平常各扛一半的流量：四條交易系統的連線從 Web 伺服器連到資料庫，其中兩條（Web-1 → DB-2、Web-2 → DB-1）正走 Spine-2。直接重開機，那兩條連線上正在送的封包就丟了，交易系統會報錯。請讓 Spine-2 重新開機，過程中沒有任何一條連線被切斷；維護完成之後，兩台 Spine 要回到一起分擔流量的狀態。',
     given: [

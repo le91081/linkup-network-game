@@ -7,7 +7,7 @@ const APS = ['apa', 'apb'];
 
 export const LEVELS60 = [
   {
-    id: 'l140', chapter: 14, title: '一走進會議室，Teams 就斷一下', subtitle: '漫遊時間、802.1X、802.11k/v 與 802.11r', tags: ['漫遊', '802.11r', '802.11k/v', 'WPA2-Enterprise', '語音'],
+    id: 'l140', kbAdd: ['voip'], chapter: 14, title: '一走進會議室，Teams 就斷一下', subtitle: '漫遊時間、802.1X、802.11k/v 與 802.11r', tags: ['漫遊', '802.11r', '802.11k/v', 'WPA2-Enterprise', '語音'],
     brief: '公司的 Wi-Fi「Corp」用 WPA2-Enterprise（每個人用自己的帳號，RADIUS 驗證），兩台基地台都設好了、也在同一個網段。可是大家邊講 Teams 邊從座位走進會議室，聲音都會斷一下、甚至整通掉線。有人建議改回共用密碼「比較快」— 請不要這樣做，讓漫遊快到通話不會斷，帳號驗證也要保留。',
     given: [
       ['RADIUS 伺服器', `192.168.10.5 · 共用密鑰 ${KEY}`], ['Corp', 'WPA2-Enterprise · AP-A（座位區）與 AP-B（會議室）'],

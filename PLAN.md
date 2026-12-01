@@ -1,9 +1,11 @@
 # LinkUp 功能規劃
 
-最後更新：2026-11-29
+最後更新：2026-12-01
 
 README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應該做到什麼、目前做到哪裡、還差多少」。
 每完成或新增一項功能，請同時更新這裡的狀態。
+
+**目前的狀態**：第 19 節的 40 個階段全部做完，沒有排定中的工作。22 章 206 關、知識庫 193 則、題庫 293 題；引擎測試、ESLint 與 687 個瀏覽器端測試全部通過。還可以做、但沒有排進時程的項目集中在「還可以做的」那一節；遊戲系統沒做完的部分維持暫停（⏸）。
 
 ## 目標與原則
 
@@ -36,7 +38,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 4. IP 服務 | 15 | 0 | 0 | 0 |
 | 5. 網路安全 | 18 | 0 | 0 | 0 |
 | 6. VPN 與廣域網路 | 13 | 0 | 0 | 0 |
-| 7. 無線網路 | 10 | 0 | 0 | 0 |
+| 7. 無線網路 | 11 | 0 | 0 | 0 |
 | 8. IPv6 | 8 | 0 | 0 | 0 |
 | 9. 高可用 | 11 | 0 | 0 | 0 |
 | 10. 時間、效能與流量 | 12 | 0 | 0 | 0 |
@@ -46,11 +48,30 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 8 | 1 | 0 | 0 |
-| **合計** | **212** | **1** | **0** | **5** |
+| **合計** | **213** | **1** | **0** | **5** |
 
-另外：關卡 206 關（第 17 節）、證照條目涵蓋情形（第 18 節）、建議的實作順序（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
+另外：關卡 206 關（第 17 節）、證照條目涵蓋情形（第 18 節）、實作紀錄（第 19 節）、大型資料中心與 AI 資料中心的設計（第 20 節）。
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；第 15 節的手機與平板、多語系、無障礙、主題從規劃中移除，不做。
+
+## 還可以做的
+
+排好的階段都做完了。下面是各節說明欄裡「還沒有」的項目，集中列在這裡；都沒有排進時程，要做的時候再挑。
+
+| 領域 | 還可以做的 | 備註 |
+| --- | --- | --- |
+| 第二層：交換 | VTP 版本 3、VTP pruning | 版本 1 / 2 已經有（10-10） |
+| 第三層：路由 | EIGRP 的 named mode、stub、EIGRP for IPv6；RIPng；EIGRP 的 Query / Reply 計時；OSPF 的 point-to-multipoint | |
+| IP 服務 | DNS 的區域轉送、DNSSEC | |
+| 網路安全 | NGFW 的 DoH 偵測、沙箱、郵件過濾；DoS：連線表滿了之後對其他流量的影響、清洗服務、Flowspec；MACsec 與 TrustSec | MACsec 對應 ENCOR 5.4.d，要先有加密鏈路的模型 |
+| VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
+| 無線網路 | Wi-Fi 7 的 320 MHz 與 MLO；airtime fairness、band steering、OFDMA | 空中時間與最低資料速率已經有（10-16） |
+| 高可用 | FortiGate HA 的 Active-Active、heartbeat 經過交換器、ha-mgmt-interface；GLBP 的 weighted 依權重分配；逐個插座的電流 | |
+| 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界）；Python 腳本的關卡 | 對應 ENCOR 1.3、6.1 與 CCIE 2.1；知識庫已經有文章 |
+| 資料中心 | EVPN 的 multihoming (ESI)、multi-site、帶 L3VNI 的主機路由；八張 GPU 的機型 | VXLAN、EVPN、L3VNI 已經有（21-4、21-5、22-8） |
+| 證照 | CCNP Data Center 的對照表 | 第 21、22 章目前對應到 CCNP / CCIE Enterprise 的條目 |
+| 工程品質 | 依章節延遲載入；GitHub Pages 的部署 | workflow 已經寫好，推上 GitHub 之後才會跑 |
+| 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
 ---
 
@@ -113,7 +134,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | iBGP 與 BGP 進階 | ✅ | iBGP（AD 200、可以隔多台路由器、Loopback 與 `update-source`，一個方向對得上就能建立）、下一站不變與 `next-hop-self`、inaccessible 的路不能當最佳路徑、遞迴查下一站、iBGP split horizon 與 BGP 黑洞、route reflector（Originator、Cluster list）、最佳路徑補上 eBGP 優先與 IGP metric、MED 只比同一個鄰居 AS、`network` 的 MED 是 IGP metric、RIB-failure、`ebgp-multihop`（真的看 TTL）與 `disable-connected-check`、community（`set community … additive`、`ip community-list standard`、`match community`、`send-community`、no-export / no-advertise、`ip bgp-community new-format`）、`redistribute bgp` 不含 iBGP 的路（`bgp redistribute-internal`）、`show ip bgp <網段>`；BGP 還不分 VRF；`allowas-in`（AS_PATH 裡可以有自己的 AS）、`as-override`（PE 把客戶的 AS 換掉）→ 7-14 |
 | EIGRP、RIP | ✅ | EIGRP（傳統模式 `router eigrp <AS>`）：`network` 與萬用遮罩、passive-interface、鄰居條件（AS、K 值、同一個子網路、MD5 驗證與 key chain；Hello / Hold 不用一致）、介面斷線立刻拆鄰居、隔著交換器要等 Hold time；metric（最小頻寬 + 延遲總和，`bandwidth` / `delay`）、DUAL 的 successor 與 feasible successor、`variance` 不等價分擔、`maximum-paths`、split horizon、`ip summary-address eigrp`、`redistribute static \| connected \| ospf`（D EX、種子 metric 與 `default-metric`）；`show ip eigrp neighbors \| topology [all-links] \| interfaces`、`show ip protocols`、DUAL-5-NBRCHANGE 紀錄；路由分頁的 EIGRP 卡片 → 13-11。RIP：v1 / v2（沒有設 version 送 v1、收兩種；介面的 send / receive version）、有類別的 `network`、auto-summary 與不連續的網段、RIPv1 不帶遮罩、跳數上限 15、split horizon、invalid / holddown / flush 計時（隔著交換器失聯要 240 秒才改走別條路）、text / MD5 驗證、`default-information originate`、重分配（進 RIP 用跳數，`redistribute rip` 進 OSPF）、`show ip rip database`、`debug ip rip`、RIP 卡片 → 13-12。還沒有 EIGRP named mode、stub、EIGRP for IPv6 / RIPng，Query / Reply 沒有時間 |
 | VRF（VRF-Lite） | ✅ | `vrf definition`（`rd`、`address-family ipv4`）與舊式的 `ip vrf`；介面的 `vrf forwarding` 會清掉原本的 IP；同一個路由表裡網段重疊會被拒絕（`% … overlaps with …`），不同 VRF 可以重疊；`ip route vrf`、`show vrf`、`show ip route vrf`、`ping vrf`；圖形介面的 VRF 卡片與介面的 VRF 選單；每個 VRF 自己的 OSPF 程序（`router ospf <pid> vrf <名稱>`，每個（路由器, VRF）是各自的節點，和 CE 的全域程序成為鄰居）；用靜態路由洩漏（`ip route vrf X … global`、出口介面在另一個 VRF）。BGP 還不分 VRF，沒有 MP-BGP 的 route-target 匯入匯出 |
-| 路由重分配、PBR | ✅ | `redistribute static \| connected \| bgp <AS>` 進 OSPF（ASBR、Type-5 LSA、O E2 固定 metric 與 O E1 加上內部 cost、種子 metric 20 / 1、預設路由不會跟著出去、IOS XE 自動補 subnets、`metric` / `metric-type` / `tag` / `route-map`）；`redistribute static \| connected \| ospf` 進 BGP（origin ?、MED 是原本的 cost、跑 OSPF 的直連網段也算）；route-map 的 `match ip address prefix-list \| <ACL>`、`match tag`、`set metric \| metric-type \| tag`；政策路由 `ip policy route-map`、`ip local policy route-map`、`set ip next-hop`（不通就照路由表）、`set ip default next-hop`；`show route-map`（Policy routing matches）、`show ip policy`、`show ip ospf database` 的 Type-5；路由分頁的重分配卡片與政策路由卡片。OSPF ↔ EIGRP 的雙向重分配（`redistribute eigrp <AS>` 連同跑 EIGRP 的直連網段、`redistribute ospf <程序> metric …`，重分配卡片也可以設定）；RIP 重分配進 OSPF（`redistribute rip`），靜態、直連、OSPF、EIGRP 重分配進 RIP（`metric <跳數>`，OSPF / EIGRP 沒有給就是 16）；還沒有模擬兩個地方雙向重分配造成的迴圈 |
+| 路由重分配、PBR | ✅ | `redistribute static \| connected \| bgp <AS>` 進 OSPF（ASBR、Type-5 LSA、O E2 固定 metric 與 O E1 加上內部 cost、種子 metric 20 / 1、預設路由不會跟著出去、IOS XE 自動補 subnets、`metric` / `metric-type` / `tag` / `route-map`）；`redistribute static \| connected \| ospf` 進 BGP（origin ?、MED 是原本的 cost、跑 OSPF 的直連網段也算）；route-map 的 `match ip address prefix-list \| <ACL>`、`match tag`、`set metric \| metric-type \| tag`；政策路由 `ip policy route-map`、`ip local policy route-map`、`set ip next-hop`（不通就照路由表）、`set ip default next-hop`；`show route-map`（Policy routing matches）、`show ip policy`、`show ip ospf database` 的 Type-5；路由分頁的重分配卡片與政策路由卡片。OSPF ↔ EIGRP 的雙向重分配（`redistribute eigrp <AS>` 連同跑 EIGRP 的直連網段、`redistribute ospf <程序> metric …`，重分配卡片也可以設定）；RIP 重分配進 OSPF（`redistribute rip`），靜態、直連、OSPF、EIGRP 重分配進 RIP（`metric <跳數>`，OSPF / EIGRP 沒有給就是 16）；兩個交界雙向重分配時管理距離造成的迴圈，用路由標籤與 distance 擋下 → 19-6 |
 | IP SLA 與物件追蹤 | ✅ | 見第 9 節 |
 | 多播 | ✅ | 第二層的多點傳送：來源送固定速率的串流（不會讓路的 UDP），電腦用 IGMP 加入群組（主機的「多點傳送」分頁、`ip maddr`）；交換器沒有 snooping 就像廣播一樣泛洪，有 IGMP snooping 而且 VLAN 裡有 querier（`ip igmp snooping querier`）才只送往有人加入的埠；`show ip igmp snooping [groups | querier]`、流量熱圖看得到被串流佔掉的線路 → 10-12；送到基地台的串流在無線上用最低的基本速率送（5 GHz 6 Mbps、2.4 GHz 1 Mbps），空中時間被佔掉，同一台基地台的用戶端都變慢；基地台可以開「多點傳送轉單點傳送」。跨網段：`ip multicast-routing`、介面的 `ip pim sparse-mode | dense-mode | sparse-dense-mode`（開了 PIM 的介面也是那個網段的 IGMP querier）、`ip pim rp-address`；接收端的閘道照往來源的單點傳送路由一站一站加入（RPF：那個介面要有 PIM、要是 PIM 鄰居、sparse-mode 的 RP 要一致），串流沿著這條路送下來、只送一份；`show ip mroute`、`show ip pim neighbor | interface | rp mapping`、`show ip igmp groups` → 13-13。dense-mode 沒有模擬「先泛洪再修剪」的過程 |
 
@@ -126,7 +147,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | DHCP 租約 | ✅ | 租約長度、過半續約、`sudo dhclient -r` / `sudo dhclient -v`、到期、伺服器失聯時沿用舊租約 |
 | 衝突偵測 | ✅ | 伺服器發放前先 ping；IP 位址衝突會標示出來 |
 | APIPA | ✅ | 拿不到租約時退回 169.254.x.x |
-| DNS 查詢 | ✅ | 自己架的 DNS 伺服器（A / CNAME / MX / PTR、每筆的 TTL）、用戶端依 TTL 快取（`resolvectl show-cache` / `flush-caches`）、`nslookup` 直接問伺服器不看快取、`-type=mx` 與反查、家用路由器的 DNS 代理；還沒有 AAAA、轉送器與遞迴伺服器的快取、區域轉送 |
+| DNS 查詢 | ✅ | 自己架的 DNS 伺服器（A / CNAME / MX / PTR、每筆的 TTL）、用戶端依 TTL 快取（`resolvectl show-cache` / `flush-caches`）、`nslookup` 直接問伺服器不看快取、`-type=mx` 與反查、家用路由器的 DNS 代理；AAAA（→ 9-7）與轉送器、遞迴查詢（→ 3-7）後來補上了。還沒有區域轉送、DNSSEC |
 | NAT | ✅ | PAT、一對一靜態 NAT、連接埠轉發、用 ACL 指定範圍、NAT 例外；可以查看轉換表 |
 | NAT 進階 | ✅ | 轉換表的閒置逾時已完成（依協定不同，可以用 `ip nat translation` 調整）；位址池已完成（`ip nat pool`、`ip nat inside source list … pool … [overload]`、一對一的動態 NAT 借光了就丟封包、閒置到 `ip nat translation timeout` 才釋放、`show ip nat statistics` 的 allocated / misses、規則還有轉換在用時不能改 → 3-4）；NAT hairpin：傳統的 inside / outside NAT 只轉換從 outside 進來的封包，內部連公用位址會失敗（用 split DNS 解決 → 3-5），沒有 outside 介面時靜態 NAT 不生效；NVI：介面上 `ip nat enable`、`ip nat source static`、`ip nat source list … interface … overload`，不分 inside / outside，進出 NVI 介面的都轉換，所以 hairpin 也通（伺服器看到的來源是路由器的公用位址）、`show ip nat nvi translations`；FortiGate 的 VIP：`set extintf`（只轉換從那個介面進來的，any 才處理內部連公用位址的 hairpin），伺服器和用戶端在同一個介面時 internal → internal 的政策要開 NAT（來源換成防火牆的位址）；用戶端收到「不是剛才連的那個位址」的回應會丟掉（只轉了一個方向的 hairpin 因此失敗） |
 | PPPoE | ✅ | 帳號密碼驗證與撥接（家用路由器、圖形介面）；IOS 的 Dialer 介面：實體介面的 `pppoe enable group global`、`pppoe-client dial-pool-number`，Dialer 的 `ip address negotiated`、`encapsulation ppp`、`dialer pool`、`ppp chap hostname / password`（或 `ppp pap sent-username`）、`mtu 1492`、`ip nat outside`、`ip tcp adjust-mss`，`ip nat inside source list … interface Dialer1 overload`、`ip route 0.0.0.0 0.0.0.0 Dialer1`，`show ip interface brief` 的位址在 Dialer（IPCP）→ 2-5 |
@@ -152,7 +173,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | err-disabled | ✅ | BPDU Guard 與 Port Security 關掉的埠會一直維持，原因排除也不會自己恢復：`shutdown` → `no shutdown`、重新開機，或 `errdisable recovery cause` / `interval`（原因還在就馬上再被關）；`show interfaces status err-disabled`、`show errdisable recovery` |
 | 802.1X / RADIUS | ✅ | 有線埠與 WPA2-Enterprise 的帳號密碼驗證 (PEAP)；EAP-TLS：用戶端檢查 RADIUS 伺服器的憑證、伺服器檢查電腦憑證（信任的 CA、用各自的時鐘看有效期間），NPS 的伺服器憑證可以重新申請（→ 6-13） |
 | Wi-Fi 加密 | ✅ | 開放、WEP、WPA2、WPA2 / WPA3 混合、WPA3 |
-| 攻擊情境 | ✅ | 冒牌 DHCP、ARP 欺騙、搶根橋、未授權設備、密碼暴力嘗試（`login block-for`）、側錄 Telnet 明文密碼、DTP 偽裝成交換器的 VLAN hopping；MAC flooding（macof 把每一台走得到的交換器的表塞滿，unknown unicast 泛洪給攻擊者，擋住之後要等老化或 clear）；雙重標籤（Access 埠收自己 VLAN 的標籤、Native VLAN 的 Trunk 不加標籤，封包單向跳進別的 VLAN、繞過 ACL；`vlan dot1q tag native` 或改 Native VLAN）；冒牌的 IPv6 RA；狂送廣播的設備。還沒有 SYN flood |
+| 攻擊情境 | ✅ | 冒牌 DHCP、ARP 欺騙、搶根橋、未授權設備、密碼暴力嘗試（`login block-for`）、側錄 Telnet 明文密碼、DTP 偽裝成交換器的 VLAN hopping；MAC flooding（macof 把每一台走得到的交換器的表塞滿，unknown unicast 泛洪給攻擊者，擋住之後要等老化或 clear）；雙重標籤（Access 埠收自己 VLAN 的標籤、Native VLAN 的 Trunk 不加標籤，封包單向跳進別的 VLAN、繞過 ACL；`vlan dot1q tag native` 或改 Native VLAN）；冒牌的 IPv6 RA；狂送廣播的設備；SYN flood（→ 6-21）與灌滿線路的洪水（→ 6-22） |
 | TACACS+ 與 AAA | ✅ | `aaa new-model`、`tacacs server`（address、key）、`ip tacacs source-interface`；`aaa authentication login` 方法清單（伺服器連不到或沒回應才換下一個，FAIL 直接拒絕）、`login authentication`；`aaa authorization exec`（權限由伺服器或本機帳號決定，沒設定一律 1 級）、`aaa authorization commands 15`（Command authorization failed.）、`aaa accounting commands 15`；TACACS+ 伺服器（ISE）的分頁：共用密鑰、登記的網路設備、帳號的權限與指令範圍、指令記錄 → 11-10 |
 | IOS 進階過濾 | ✅ | Zone-Based Firewall 已完成：zone security、zone-member security、class-map type inspect（match protocol、match access-group）、policy-map type inspect（inspect 有狀態、pass 單向、drop、class-default）、zone-pair 與 self zone、有 zone 和沒 zone 的介面不通；`show zone security`、`show zone-pair security`、`show policy-map type inspect zone-pair sessions`；ACL 分頁的簡化編輯器 → 6-14。時間型 ACL（`time-range` 的 periodic、規則後面的 `time-range`、`show time-range`、(active) / (inactive)，照設備的時鐘與時區）→ 6-18；`established`（只比對有 ACK / RST 的 TCP）與 Reflexive ACL（具名 ACL 的 `permit … reflect <名稱> [timeout <秒>]` 記下反過來的暫時規則、`evaluate <名稱>` 比對，TCP / UDP / ICMP 都適用，閒置 300 秒消失、`ip reflexive-list timeout`，`show access-lists` 列出暫時規則與剩下的秒數）→ 6-19 |
 | NGFW / UTM | ✅ | 網頁過濾已完成：FortiGuard 類別（設定檔、`config webfilter profile` 的 ftgd-wf filters）、政策的 utm-status / webfilter-profile / ssl-ssh-profile、SSL 檢查（no-inspection 看不到 HTTPS、certificate-inspection 看 SNI、deep-inspection 用 Fortinet_CA_SSL 重新簽憑證，電腦要信任）、HTTP 的封鎖頁面、「安全設定檔」分頁 → 6-15；應用程式控管（`config application list`，依類別封鎖 P2P / Proxy…）、IPS 感測器（`config ips sensor`，依嚴重程度封鎖 Log4Shell 這類攻擊）、政策的 application-list / ips-sensor → 6-16。DNS 過濾（`config dnsfilter profile` 的 ftgd-dns filters、政策的 dnsfilter-profile，擋下的名稱回 208.91.112.55，不用解密）、防毒（`config antivirus profile` 的 http / ftp av-scan、政策的 av-profile，EICAR 測試檔，HTTPS 要 deep-inspection 才掃得到）、「安全設定檔」分頁的兩種設定檔 → 6-17。還沒有 DoH 的偵測、沙箱 (FortiSandbox) 與郵件過濾 |
@@ -221,7 +242,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 堆疊、MLAG / vPC | ✅ | Catalyst 9300 的堆疊（StackWise-480）已完成：兩台成員是一台交換器（埠名稱 Gi2/0/1、一份設定、一個 STP bridge），Active / Standby / Removed 的角色、優先權（`switch N priority`，特權模式、不在 running-config）、選 Active（優先權 → MAC，不搶回，整個堆疊重新開機才重選）、成員故障時它的埠全部斷線、Standby 接手 (SSO)、堆疊線（Full / Half ring）、跨成員的 EtherChannel；`show switch [detail | stack-ports]`、`show redundancy`、`show inventory`、running-config 的 `switch N provision`；「堆疊」分頁、故障演練的 `member` → 8-13。Nexus 的 vPC：`feature vpc`、`vpc domain`（`peer-keepalive destination … source … vrf …`、`role priority`、`peer-gateway`、`auto-recovery`）、`interface port-channel N` → `vpc N` / `vpc peer-link`；兩台報出同一個 LACP 身分，下面的 Port-channel 跨兩台；vPC 編號與成員埠設定的一致性檢查（secondary 暫停）；peer-link 斷線時 keepalive 通 → secondary 暫停 vPC、不通 → dual-active；從 peer-link 收到的不送往兩邊都在用的 vPC；`show vpc [brief | peer-keepalive]`、`show port-channel summary`、running-config → 4-10 |
 | 防火牆 HA | ✅ | FortiGate 的 FGCP Active-Passive：heartbeat 介面直接對接、群組名稱 / ID / 密碼與型號、版本要一致；選主要機依監控的介面 → HA uptime → priority → 序號（override enable 時 priority 在 uptime 前面）；主要機同步設定（priority、override、名稱除外）、主要機的介面用虛擬 MAC、次要機的資料介面不運作；session-pickup 同步連線表；heartbeat 斷了兩台都當主要機 (split brain)；`config system ha`、`get system ha status`、圖形介面的 HA 分頁 → 8-10。還沒有 Active-Active、heartbeat 經過交換器、管理介面 (ha-mgmt-interface) |
 | GLBP | ✅ | AVG 選舉（同 HSRP，preempt 預設關）、最多四台 AVF 各一個虛擬 MAC（0007.b400.XXYY）、round-robin / host-dependent、AVF 失聯 10 秒後由其他 AVF 接手（→ 8-9）；`show glbp brief`。weighted 還沒有依權重分配 |
-| 電力備援 | ✅ | 兩個電源槽的設備（FG-100F、Catalyst 9300、Nexus、9800、機架伺服器）：每個 PSU 裝了沒、接 A 路或 B 路；全部沒電的設備關機、斷線的原因寫出是哪一路斷電；故障演練可以讓某一路斷電；`show environment power`（Catalyst 與 Nexus 的格式）、「電源」分頁 → 4-6。還沒有 PDU 的插座與電流、UPS 的電池時間 |
+| 電力備援 | ✅ | 兩個電源槽的設備（FG-100F、Catalyst 9300、Nexus、9800、機架伺服器）：每個 PSU 裝了沒、接 A 路或 B 路；全部沒電的設備關機、斷線的原因寫出是哪一路斷電；故障演練可以讓某一路斷電；`show environment power`（Catalyst 與 Nexus 的格式）、「電源」分頁 → 4-6；UPS 的負載、過載與電池時間 → 4-10；機櫃每一路 PDU 的容量與斷路器 → 22-6。還沒有逐個插座的電流 |
 
 ## 10. 時間、效能與流量
 
@@ -305,7 +326,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 學習卡 | ✅ | 每關 2 到 4 張觀念說明 |
 | 題庫 | ✅ | 293 題觀念題（含 CCNA 5.2 安全計畫的要素、封裝、TCP 的可靠傳輸、DNS 轉送器、DoS、零信任、VXLAN、RPO / RTO）、隨機產生的子網路計算題、過關後的小考 |
 | 證照地圖 | ✅ | 六種考試的條目與關卡對照、完成進度：CCNA、Network+、Security+，加上 CCNP ENCOR（350-401 v1.2）、CCNP ENARSI（300-410 v1.1）、CCIE Enterprise Infrastructure（v1.1 實作，整理到第二層） |
-| 學習路線 | ✅ | 九條依目的排好順序的路線（src/data/paths.js）：新手入門、CCNA 重點、故障排除實戰、網路安全、廣域網路與 VPN、資料中心與雲端、無線網路、維運與自動化、CCNP / CCIE 進階；每條分階段、有進度與「接著做」，共用到 143 關 |
+| 學習路線 | ✅ | 九條依目的排好順序的路線（src/data/paths.js）：新手入門、CCNA 重點、故障排除實戰、網路安全、廣域網路與 VPN、資料中心與雲端、無線網路、維運與自動化、CCNP / CCIE 進階；每條分階段、有進度與「接著做」，共用到 184 關 |
 | 故障排除章 | ✅ | 網路已經設定好但被改壞，要自己找出原因 |
 | 自由模式 | ✅ | 自己擺設備、接線、設定；可以存目標、匯出與匯入 |
 | 復原與重做 | ✅ | |
@@ -319,7 +340,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | 模擬考模式 | ✅ | CCNA / Network+，限時、依領域比重抽題、交卷後依領域計分與逐題解說；實作題用限時的故障演練練習 |
 | 題庫進階 | ✅ | 錯題本：測驗、小考、模擬考答錯的題目照間隔重複排程（1 → 3 → 7 → 14 → 30 天，答錯回到第一盒），頂端列顯示到期題數 |
 | 預算與採購 | ⏸ | 依需求挑設備，有成本限制 |
-| 名詞表 | ✅ | 知識庫（左側面板的第二個分頁、K 鍵）：170 則觀念 / 技術 / 演算法，12 類（其中 82 則有「深入了解」：原理細節、設定範例、驗證指令、常見考點，閱讀視窗有每一篇的小節目錄），每則有摘要、說明、流程或演算法步驟、圖（欄位、訊息往來、表格、子網路位元）、常見錯誤、指令、相關觀念與練習的關卡；搜尋；這一關會用到的觀念；關卡說明、學習筆記與提示裡的名詞連結（滑鼠移上去看摘要、點一下開文章）。名詞連結看上下文（`src/data/kb/context.js`：同一個詞不同意思時不連或改連，連字號接起來的名稱裡的縮寫不連），「這一關用到的觀念」要標籤、學習卡標題或多段內文對得上才列，有歧義的標籤要內文佐證；測試裡有 38 個連錯過的例子與 25 個關卡的對照 |
+| 名詞表 | ✅ | 知識庫（左側面板的第二個分頁、K 鍵）：193 則觀念 / 技術 / 演算法，12 類（其中 82 則有「深入了解」：原理細節、設定範例、驗證指令、常見考點，閱讀視窗有每一篇的小節目錄），每則有摘要、說明、流程或演算法步驟、圖（欄位、訊息往來、表格、子網路位元）、常見錯誤、指令、相關觀念與練習的關卡；搜尋；這一關會用到的觀念；關卡說明、學習筆記與提示裡的名詞連結（滑鼠移上去看摘要、點一下開文章）。名詞連結看上下文（`src/data/kb/context.js`：同一個詞不同意思時不連或改連，連字號接起來的名稱裡的縮寫不連），「這一關用到的觀念」要標籤、學習卡標題或多段內文對得上才列，有歧義的標籤要內文佐證；測試裡有 38 個連錯過的例子與 25 個關卡的對照 |
 | 帳號與雲端存檔 | ⏸ | |
 | 多人 | ⏸ | 協作，或紅隊藍隊對抗 |
 
@@ -349,7 +370,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | --- | --- | --- |
 | 引擎測試 | ✅ | 關卡重播、負面案例、故障情境、CLI 來回驗證、時鐘、頻寬、資料檢查 |
 | 建置 | ✅ | `vite build` |
-| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 611 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 |
+| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 687 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 |
 | 靜態檢查 | ✅ | ESLint 9（`npm run lint`）：`eslint.config.js` 用 recommended 的規則，瀏覽器、Node、Service Worker 各自的全域變數；沒用到的參數不算（面板函式的介面一致），中文的全形空白與比對命令列輸出的多個空白是故意的。第一次跑抓到的真正問題：Linux 終端機的 `sudo ip link set … mtu` 與 `sudo ip route flush cache` 用到另一個函式裡的 `sudo`（一執行就 ReferenceError）、`show cdp neighbors` 定義了兩次（前面那個舊的從來沒有用到）、return 之後到不了的程式、六十幾個沒用到的 import 與變數，都已經修好 |
 | 模組拆分 | ✅ | `sim.js` 原本 3200 行，依層級拆成 `engine/sim/` 底下 12 個模組（core、phys、l2、wifi、l3、tunnels、auth、forward、transact、resolve、objectives、bandwidth），各 60 – 660 行；`sim.js` 只留重新計算與模擬時鐘（約 270 行），並匯出和拆開之前一模一樣的 71 個公開名稱，其他程式不用改 |
 | 打包體積 | ✅ | 分成 three.js、引擎、關卡與題庫、介面四個檔案（各 220 – 520 KB），改關卡時不用重新下載 three.js 與引擎；還沒有依章節延遲載入 |
@@ -359,7 +380,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 ---
 
-## 17. 關卡規劃
+## 17. 關卡
 
 ### 現有的 206 關
 
@@ -390,17 +411,9 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 
 ### 規劃中的關卡
 
-每一章都要先有對應的引擎功能（括號內是第幾節）。
+目前沒有。原本規劃補進各章的關卡都已經做完：第 6 章（ZBF、網頁過濾、應用程式控管與 IPS、防毒、SYN flood、流量型的 DoS，6-14 到 6-17、6-21、6-22）、第 7 章（GRE over IPsec、VTI、DMVPN、NAT-T、憑證驗證，7-7 到 7-12）、第 9 章（Prefix Delegation、FortiGate 的 IPv6 政策、NAT64 / DNS64，9-9 到 9-11）、第 10 章（Wi-Fi 很慢，10-16）、第 15 章（NETCONF、Catalyst Center 的範本、用 Git 管理設定，15-4 到 15-6）、第 16 章（負載平衡器、peering 與 Transit Gateway、Terraform，16-3 到 16-5）；原本想補進第 4 章的 VXLAN / EVPN 做在第 21 章（21-4、21-5）。隨機故障由故障演練提供。
 
-| 章 | 規劃的關卡 | 需要的功能 |
-| --- | --- | --- |
-| 補進第 15 章 | （NETCONF、Catalyst Center 的範本、用 Git 管理設定已補上 15-4 到 15-6） | 第 12 節 |
-| 補進第 16 章 | （負載平衡器、peering 與 Transit Gateway、Terraform 已補上 16-3 到 16-5） | 第 12 節 |
-| 補進第 6 章 | （SYN flood 與 DoS 政策已補上 6-21；流量型的 DoS、RTBH 與 SYN cookie 6-22；防毒 6-17；ZBF、網頁過濾、應用程式控管與 IPS 6-14 到 6-16） | 第 5 節 |
-| 補進第 7 章 | （GRE over IPsec、VTI、DMVPN、NAT-T、憑證驗證已補上 7-7 到 7-12） | 第 6 節 |
-| 補進第 9 章 | （Prefix Delegation、FortiGate 的 IPv6 政策、NAT64 / DNS64 已補上 9-9 到 9-11） | 第 8 節 |
-| 補進第 10 章 | （Wi-Fi 很慢已補上 10-16；隨機故障已經由故障演練提供） | 第 7、14 節 |
-| 補進第 4 章 | VXLAN / EVPN：兩個機櫃的主機要在同一個網段 | VTEP 的封裝、VNI 與 VLAN 的對應（已經做在第 21 章：21-4 的 VXLAN、21-5 的 EVPN） |
+要加新關卡時，引擎得先有對應的功能，候選的方向見前面「還可以做的」。補進既有章節的關卡要排在那一章的最後（`src/levels/index.js` 最後才放進清單），前面的編號才不會變。
 
 ## 18. 證照涵蓋
 
@@ -409,7 +422,7 @@ README 說明「現在有什麼、怎麼玩」，這份文件說明「整體應�
 | Cisco CCNA 200-301 v1.1 | 53 條中的 52 條 | 見下表 |
 | CompTIA Network+ N10-009 | 25 條全部有對應 | — |
 | CompTIA Security+ SY0-701 | 網路相關的 12 條（加上 1.4 密碼學與 PKI），全部有對應 | — |
-| Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 38 條 | 1.3 SD-Access、2.3 LISP / VXLAN、5.4.d TrustSec / MACsec、6.1 Python |
+| Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 39 條 | 1.3 SD-Access、5.4.d TrustSec / MACsec、6.1 Python |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部有對應 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條中的 21 條 | 2.1 SD-Access、2.2 SD-WAN |
 
@@ -419,13 +432,11 @@ CCNA 還沒有關卡的 1 條，以及補上的方式：
 | --- | --- | --- |
 | 5.2 | 安全計畫的要素 | 觀念題：題庫已有三題（使用者意識、教育訓練、實體存取控制），知識庫有「安全計畫的要素」 |
 
-CCNA v2.0 預計在 2027 年 2 月取代 v1.1，改版後整張對照表要重新檢查。
+CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP、MACsec、EEM、Python、資料格式…）；要做成關卡，引擎得先有對應的功能：SD-Access 與 SD-WAN 的控制器、MACsec。SPAN / RSPAN、CoPP、EEM 已經補上（19-7 到 19-9），VXLAN 與 EVPN 在第 21、22 章（ENCOR 2.3）。資料中心的關卡目前對應到 CCNP / CCIE Enterprise 的條目；之後可以加上 CCNP Data Center 的對照表。
 
-CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP、MACsec、EEM、Python、資料格式…）；要做成關卡，引擎得先有對應的功能：SD-Access 與 SD-WAN 的控制器、VXLAN 的 VTEP、MACsec。SPAN / RSPAN、CoPP、EEM 已經補上（19-7 到 19-9）。資料中心的關卡目前對應到 CCNP / CCIE Enterprise 的條目；之後可以加上 CCNP Data Center 的對照表。
+## 19. 實作紀錄
 
-## 19. 建議的實作順序
-
-依「對真實度的幫助」與「相依關係」排列，前面的做完後面才做得起來。
+40 個階段全部完成。當初依「對真實度的幫助」與「相依關係」排列，前面的做完後面才做得起來；留在這裡，是每一項功能什麼時候、為了什麼做的紀錄。
 
 | 階段 | 內容 | 理由 |
 | --- | --- | --- |
@@ -468,12 +479,14 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章（SD-Access、CoPP�
 | 37（已完成） | 第 22 章補上 22-8 兩個團隊共用一個叢集。引擎：租戶的 VRF 與 L3VNI（Type-5、route-target 匯入、symmetric IRB 的封裝轉送、downstream VNI）、VRF 裡沒有路的原因；NX-OS 的 vrf context / nve / router bgp vrf 指令與 show nve vrf；封包檢視的外層 | 第 20 節規劃的關卡全部做完 |
 | 38（已完成） | 第 6 章補上 6-22 線路被灌滿了。引擎：灌滿線路的洪水（每一段線路被佔掉多少、TCP 只拿得到剩下的、ACK 的方向被灌滿也會拖慢）、業者的黑洞（BGP community 65535:666）、靜態路由的 tag 與重分配的 set community、主機的 SYN cookie；主機的 sysctl / dmesg / nstat / ss、iperf3 -R | 「防火牆擋不住流量型攻擊」從一句話變成可以動手的關卡 |
 | 39（已完成） | 第 10 章補上 10-16 Wi-Fi 很慢。引擎：空中時間（信標依 SSID 的數量與最低資料速率、固定速率的流量依連線速率）、基地台的最低資料速率（撐不到的用戶端被拒絕）、舊型的無線攝影機（2.4 GHz 的 802.11b/g/n、有線優先）；基地台「無線電」分頁的空中時間說明、`iperf3` 的說明寫出誰佔了多少 | 「訊號滿格卻很慢」從一篇文章變成可以量、可以修的關卡 |
+| 40（已完成） | 知識庫與觀念連結的整理。逐關檢查每一關算出來的觀念清單與內文的名詞連結，修正連錯的：MST 的 revision 連到 VTP、EVPN 的 route-target 連到 MPLS、RTBH 的 Null0 連到路由彙總、政策路由的 route-map 連到重分配、FortiGate 的「虛擬 IP」分頁連到 FHRP、流量的熱圖連到 Wi-Fi、Wi-Fi 的 PSK 連到 IPsec；「故障排除」的標籤改連到排查的方法。關卡可以用 kbAdd / kbDrop 自己修正算出來的結果；每一個標籤都要對得到文章（測試會檢查，不是技術名詞的 4 個除外）。知識庫 170 → 193 則：補上關卡用得到、原本沒有文章的 23 篇（NX-OS、不同廠牌的命令列、OSPFv3、路由協定的驗證、route-map 與路由過濾、動態路由協定怎麼選、備援與單點故障、頻寬與吞吐量、IP 位址衝突、家用路由器、WAN 線路的種類、VoIP、網路攝影機、TFTP / FTP / SCP、DNSSEC、LDAP、威脅與弱點、多因素驗證、Wi-Fi 的世代、網路文件、變更管理、雲端的模型、AI 與維運）；原本只有一兩段的 72 篇補上說明、常見的錯誤、指令與對照表 | 關卡都做完之後，回頭確認「這一關會用到的觀念」每一則都是對的、每一篇都夠用 |
 | 暫停 | 遊戲系統（第 14 節）：成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
-| 剩下 | CCNA v2.0（預計 2027 年 2 月）上路後重新檢查第 18 節的對照表 | 等外部的改版 |
 
-## 20. 大型資料中心與 AI 資料中心（設計）
+## 20. 大型資料中心與 AI 資料中心（設計，已全部實作）
 
 第 4 章的資料中心停在「一對 Spine、幾台 Leaf、OSPF」。這一節把它往兩個方向延伸：**規模**（幾百台交換器的 Clos 架構怎麼設計、怎麼自動化、怎麼維護）與 **AI / GPU 叢集**（為了 RDMA 而生的無損乙太網路、rail 的接法、400G 的線、一櫃幾十 kW 的電）。這兩塊是現在資料中心網路變化最快、也最缺人的地方。
+
+兩章共 14 關、知識庫的十六篇文章與下面列的引擎功能都已經完成（第 27 到 37 階段）。這一節留作設計的依據，以及查證過的語法與輸出格式的紀錄。
 
 ### 設計原則
 

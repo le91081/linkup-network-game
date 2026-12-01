@@ -21,13 +21,18 @@ export const KB_CONTEXT = {
   dBm: [{ when: /光功率|收發器|光纖|Rx|Tx|靈敏度/, to: 'transceiver' }], // 光功率的單位，不是 Wi-Fi 的訊號強度
   // ── 剛好是另一個詞的一部分
   重分配: [{ not: /權重分配/ }], // GLBP 的 weighted：依權重分配
-  熱圖: [{ not: /流量熱圖/ }], // 2D 拓撲圖的流量熱圖，不是 Wi-Fi 的訊號熱圖
+  熱圖: [{ not: /流量熱圖/ }, { need: /訊號|Wi-Fi|基地台|AP|牆|涵蓋|dBm|勘測/ }], // 2D 拓撲圖的流量熱圖（「熱圖上兩台 Spine 都有流量」），不是 Wi-Fi 的訊號熱圖
+  跳線: [{ when: /MPO|極性|Type-A|Type-B|纖芯/, to: 'dc-optics' }], // 光纖的 MPO 跳線，不是配線架上的銅纜跳線
   容器: [{ not: /<容器>|容器>|YANG|清單>/ }], // YANG 的 container，不是 Docker
-  光纖: [{ not: /光纖數據機|業者的光纖|光世代|光纖到府|光纖網路|光纖業者|光纖主線|光纖專線|光纖轉成/ }], // 電信業者拉到家裡的光纖（ONT），不是機房裡多模 / 單模的選擇
+  光纖: [{ not: /光纖數據機|業者的光纖|光世代|光纖到府|光纖網路|光纖業者|光纖主線|光纖專線|光纖轉成|光纖被挖斷/ }], // 電信業者拉到家裡的光纖（ONT），不是機房裡多模 / 單模的選擇
   // ── 同一個詞，不同的技術
   位址池: [{ when: /DHCPv6|ipv6 dhcp/, to: 'dhcpv6' }, { when: /DHCP|dhcp|租約|固定 IP|發放|保留位址/, to: 'dhcp' }, { when: /VPN/, to: 'ssl-vpn' }, { when: /NAT|公用位址|公用 IP|轉換/, to: 'nat' }, { tag: /NAT pool|NAT 位址池|動態 NAT/, to: 'nat' }], // NAT 的位址池，不是 DHCP 的
   泛洪: [{ when: /多點傳送|串流|dense|修剪|IGMP|PIM|頻道/, to: 'igmp-snooping' }], // 多點傳送的泛洪，不是交換器查不到 MAC
-  '虛擬 IP': [{ when: /VPN|遠端|坐在辦公室/, to: 'ssl-vpn' }, { when: /負載平衡|virtual server/, to: 'lb' }], // SSL-VPN 發給用戶端的位址、負載平衡器的 VIP；其他才是 FHRP 的
+  '虛擬 IP': [{ when: /VPN|遠端|坐在辦公室/, to: 'ssl-vpn' }, { when: /負載平衡|virtual server/, to: 'lb' }, { when: /「虛擬 IP」|虛擬 IP：|外部 TCP|對外/, to: 'port-forward' }], // SSL-VPN 發給用戶端的位址、負載平衡器的 VIP、FortiGate 的「虛擬 IP」分頁（連接埠轉發）；其他才是 FHRP 的
+  預先共用金鑰: [{ when: /WLAN|Wi-Fi|SSID|WPA|無線|基地台/, to: 'wifi-security' }], // Wi-Fi 的 PSK，不是 IPsec 的
+  PSK: [{ when: /WLAN|Wi-Fi|SSID|WPA|無線|基地台/, to: 'wifi-security' }],
+  連線表: [{ when: /NAT 轉換|轉換表/, to: 'nat' }], // 家用路由器「狀態」分頁的「連線表（NAT 轉換）」
+  Null0: [{ when: /RTBH|黑洞|community|tag 666|業者/, to: 'dos' }, { tag: /RTBH|DDoS/, to: 'dos' }], // 請業者丟掉被打的位址（RTBH），不是彙總的丟棄路由
   負載平衡: [{ when: /ESXi|IP hash|虛擬埠|網卡|teaming|vSwitch|上行/, to: 'nic-teaming' }, { when: /不等成本|variance/, to: 'eigrp' }, { when: /ECMP|等價|雜湊|maximum-paths|動態負載平衡|flowlet|Spine/, to: 'ecmp' }],
   健康檢查: [{ not: /電腦通過|802\.1X|合規|posture/ }], // 802.1X 的電腦健康狀態，不是負載平衡器探測伺服器
   維護模式: [{ when: /NX-OS|GIR|isolate|system mode|Spine|BGP|引流|maint-mode|Maintenance|快照|snapshots/, to: 'ops-scale' }, { tag: /GIR|isolate/, to: 'ops-scale' }, { need: /ESXi|虛擬機|主機進入|vMotion|遷移/ }], // 網路設備的維護模式（NX-OS 的 GIR）不是 ESXi 的
@@ -46,7 +51,7 @@ export const KB_CONTEXT = {
   第二階段: [{ need: /IKE|isakmp|ipsec|IPsec|crypto|提案|通道|VPN|金鑰|保護的範圍/ }],
   // ── 太常被順口提到：前後在講這件事才連
   SSH: [{ not: /控制主機|控制器|南向|agentless|NETCONF|unreachable/ }, { need: /管理|登入|Telnet|vty|金鑰|加固|帳號|第 2 版|鎖在/ }], // 「網頁、檔案、SSH、資料庫」這種列舉不連到設備加固
-  TFTP: [{ not: /電話|option 150/ }, { need: /備份|還原|設定|映像|韌體|copy|running|TFTP 伺服器|512|很慢|特性|UDP 69/ }],
+  TFTP: [{ not: /電話|option 150|CUCM|註冊/ }, { need: /備份|還原|設定|映像|韌體|copy|running|TFTP 伺服器|512|很慢|特性|UDP 69/ }],
   HTTPS: [{ not: /RESTCONF|API/ }, { need: /憑證|TLS|SSL|加密|解密|信任|私人連線/ }],
   遙測: [{ need: /串流|streaming|gNMI|資料中心|計數器|microburst/ }],
 };

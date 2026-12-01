@@ -151,7 +151,7 @@ export const LEVELS4 = [
     recap: ['排查時一次只改一個地方，改完就重新測試，才知道是哪個修正生效。', '同一條 Trunk 兩端的模式、Native VLAN 與允許清單都要對得起來。'],
   },
   {
-    id: 'l38', chapter: 10, title: '分公司的求救電話', subtitle: '閘道、路由、NAT、ACL 與 DNS', tags: ['traceroute', '回程路由', 'NAT', 'ACL', 'DNS'],
+    id: 'l38', kbAdd: ['troubleshooting'], chapter: 10, title: '分公司的求救電話', subtitle: '閘道、路由、NAT、ACL 與 DNS', tags: ['traceroute', '回程路由', 'NAT', 'ACL', 'DNS'],
     brief: '分公司打電話來：ERP 打不開、網站也上不去。總公司這邊也有人說上不了網。上週有外包廠商調整過兩地的設備，留下了好幾個錯誤，分散在電腦和路由器上。從用戶端開始，一站一站往外查。',
     given: [
       ['專線', '172.16.0.0/30（總公司 .1、分公司 .2）'], ['總公司 LAN', '10.1.0.0/24，閘道 10.1.0.1'], ['分公司 LAN', '10.2.0.0/24，閘道 10.2.0.1'],

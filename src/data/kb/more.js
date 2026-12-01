@@ -55,7 +55,7 @@ export const MORE = [
     see: ['lb', 'nat', 'ngfw', 'pki'],
   },
   {
-    id: 'dos', t: 'DoS 與 DDoS', en: 'Denial of Service', cat: 'security', keys: ['DoS', 'DDoS', 'SYN flood', 'SYN cookie', '放大攻擊', '阻斷服務', 'DoS 政策'], tags: ['DoS', 'SYN flood', 'DoS 政策'],
+    id: 'dos', t: 'DoS 與 DDoS', en: 'Denial of Service', cat: 'security', keys: ['DoS', 'DDoS', 'SYN flood', 'SYN cookie', '放大攻擊', '阻斷服務', 'DoS 政策', 'RTBH'], tags: ['DoS', 'SYN flood', 'DoS 政策', 'RTBH', 'Null0'],
     sum: '不是偷資料，而是讓服務不能用：用大量流量塞滿線路，或用半開的連線耗盡伺服器與防火牆的資源。來源分散在很多台被控制的電腦就是 DDoS。',
     body: [
       '流量型：直接把線路灌滿。常見的是放大攻擊：偽造受害者的位址向開放的 DNS、NTP 伺服器發問，很小的問題換來很大的回應，全部打在受害者身上。自己的線路頻寬擋不住，要靠電信業者或清洗服務在上游濾掉。',
@@ -124,7 +124,7 @@ export const MORE = [
     see: ['encapsulation', 'vlan', 'mtu', 'bgp', 'vswitch', 'net-design'],
   },
   {
-    id: 'net-design', t: '網路架構：兩層、三層與 Spine-Leaf', en: 'Two-tier / three-tier / spine-leaf', cat: 'switching', keys: ['三層式架構', '核心層', '匯聚層', '存取層', 'collapsed core', '兩層式架構'],
+    id: 'net-design', t: '網路架構：兩層、三層與 Spine-Leaf', en: 'Two-tier / three-tier / spine-leaf', cat: 'switching', keys: ['三層式架構', '核心層', '匯聚層', '存取層', 'collapsed core', '兩層式架構'], tags: ['ToR'],
     sum: '園區網路把設備分成存取、匯聚、核心三層（小一點的把後兩層合併）；資料中心改用 Spine-Leaf，任兩台伺服器之間的距離都一樣。',
     body: [
       '三層式：存取層接使用者與 AP（VLAN、PoE、Port Security、802.1X）；匯聚層把一棟樓或一區的存取交換器收起來，是 VLAN 的閘道、做 ACL 與路由彙總；核心層只負責在各區之間高速轉送，設定越簡單越好。每一層通常都成對，上行線路也是兩條。',

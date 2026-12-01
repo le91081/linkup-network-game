@@ -37,7 +37,7 @@ export const SERVICES = [
     see: ['tcp-udp', 'nat', 'dual-stack'],
   },
   {
-    id: 'nat', t: 'NAT', en: 'Network Address Translation', cat: 'services', keys: ['NAT', 'PAT', 'overload', 'ip nat inside', 'ip nat outside', 'NAT 位址池', 'masquerade', 'SNAT'], tags: ['NAT', 'PAT', 'NAT pool', 'overload', 'masquerade', 'SNAT', 'Double NAT'],
+    id: 'nat', t: 'NAT', en: 'Network Address Translation', cat: 'services', keys: ['NAT', 'PAT', 'overload', 'ip nat inside', 'ip nat outside', 'NAT 位址池', 'masquerade', 'SNAT'], tags: ['NAT', 'PAT', 'NAT pool', 'overload', 'masquerade', 'SNAT', 'Double NAT', 'Static NAT', '轉換表'],
     sum: '出口路由器把內部的私有來源位址換成公用位址，並記在轉換表裡，回應回來時再換回去。PAT 讓很多台共用一個公用位址（靠來源埠區分）。',
     body: [
       '一對一的靜態 NAT 讓外面連得進來（伺服器）；位址池（pool）不加 overload 是「先到先用」，公用位址借光了後來的人就上不了網；加了 overload（PAT）同一個位址可以給幾萬條連線共用。',
@@ -82,7 +82,7 @@ export const SERVICES = [
     see: ['syslog', 'pki'],
   },
   {
-    id: 'syslog', t: 'Syslog', en: 'Syslog', cat: 'services', keys: ['Syslog', 'logging host', 'show logging', '記錄等級'], tags: ['Syslog', 'show logging', 'Syslog / NTP'],
+    id: 'syslog', t: 'Syslog', en: 'Syslog', cat: 'services', keys: ['Syslog', 'logging host', 'show logging', '記錄等級'], tags: ['Syslog', 'show logging', 'Syslog / NTP', 'service timestamps'],
     sum: '設備把事件（介面上下線、設定變更、登入失敗）送到集中的記錄伺服器（UDP 514），依嚴重程度 0–7 分級。',
     body: ['logging trap 決定送出哪個等級以上的訊息：設成 warnings（4）就收不到 notifications（5）的介面上下線。記錄要有正確的時間（NTP）才有用。'],
     fig: { type: 'table', head: ['等級', '名稱', '例子'], rows: [['0', 'emergencies', '系統無法使用'], ['1', 'alerts', ''], ['2', 'critical', ''], ['3', 'errors', '%LINK-3-UPDOWN'], ['4', 'warnings', ''], ['5', 'notifications', '%LINEPROTO-5-UPDOWN、%SYS-5-CONFIG_I'], ['6', 'informational', ''], ['7', 'debugging', 'debug 的輸出']] },
@@ -90,7 +90,7 @@ export const SERVICES = [
     see: ['ntp', 'snmp'],
   },
   {
-    id: 'snmp', t: 'SNMP', en: 'Simple Network Management Protocol', cat: 'services', keys: ['SNMP', 'SNMPv3', 'SNMP Trap'], tags: ['SNMP', 'SNMPv3', '網管 (NMS)', '監控'],
+    id: 'snmp', t: 'SNMP', en: 'Simple Network Management Protocol', cat: 'services', keys: ['SNMP', 'SNMPv3', 'SNMP Trap'], tags: ['SNMP', 'SNMPv3', '網管 (NMS)', '監控', '使用率'],
     sum: '網管伺服器定期向設備讀取數值（UDP 161：介面流量、CPU），設備出事時主動送 Trap（UDP 162）。',
     body: ['v2c 用明文的 community 字串當密碼；v3 有帳號、驗證（SHA）與加密（AES），正式環境應該用 v3，並用 ACL 限制只有網管伺服器能讀。'],
     pit: ['community 用預設的 public 又沒有 ACL：任何人都讀得到整台的設定資訊。'],

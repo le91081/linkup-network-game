@@ -34,7 +34,7 @@ const statics = (s, id) => (dev(s, id).routes || []).length;
 
 export const LEVELS97 = [
   {
-    id: 'l184', chapter: 20, title: '接手的第一天：六張工單', subtitle: '企業骨幹總驗收：OSPF 多區域、預設路由的主備、NAT、DMVPN + IPsec、ACL', tags: ['OSPF', 'stub', 'DMVPN', 'IPsec', 'NAT', 'ACL', '預設路由', '故障排除'],
+    id: 'l184', chapter: 20, title: '接手的第一天：六張工單', subtitle: '企業骨幹總驗收：OSPF 多區域、預設路由的主備、NAT、DMVPN + IPsec、ACL', tags: ['OSPF', 'stub', 'DMVPN', 'IPsec', 'NAT', 'ACL', '預設路由', '故障排除', '工單'],
     noDrill: true,
     brief: '你接手一家物流公司的網路。總公司有兩條網際網路（Edge-1 主線、Edge-2 備援）、核心交換器與機房；兩家分公司用 DMVPN 連回 Edge-1。前任留下六張沒結案的工單：機房連不到、上網走的是備援線、備援線從來沒通過、高雄分公司的通道起不來、台中分公司連不到 ERP、資安要求分公司只能用 HTTPS 連 ERP。請全部處理完，而且不能用靜態路由繞過問題。',
     given: [
@@ -169,7 +169,7 @@ export const LEVELS97 = [
   },
   {
     id: 'l187', chapter: 20, noDrill: true, title: '業者的夜班：骨幹上的四張工單', subtitle: '服務供應商骨幹總驗收：OSPF、LDP、VPNv4 與 route reflector、route-target、PE-CE 的靜態路由',
-    tags: ['MPLS', 'L3VPN', 'LDP', 'VPNv4', 'route reflector', 'route-target', 'VRF', '故障排除'],
+    tags: ['MPLS', 'L3VPN', 'LDP', 'VPNv4', 'route reflector', 'route-target', 'VRF', '故障排除', '工單'],
     brief: '你在電信業者的維運中心值夜班。骨幹是三台 PE 接一台核心 P1，P1 同時是 VPNv4 的 route reflector；上面有兩家客戶（A 公司三個據點、B 公司兩個據點，兩家的台北辦公室剛好用了同一個網段）。白天的同事做了一輪「整理設定」，交班單上留了四張工單。骨幹的設計有幾條規定不能違反：PE 之間不直接建 BGP 鄰居（一律經過 route reflector）、核心 P1 不放任何客戶的 VRF、兩家客戶互相看不到。',
     given: [
       ['骨幹 (AS 64500)', 'P1 Lo0 10.255.0.100 · PE1 Lo0 10.255.0.1 · PE2 Lo0 10.255.0.2 · PE3 Lo0 10.255.0.3 · OSPF area 0 + LDP + VPNv4'],

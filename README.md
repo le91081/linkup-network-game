@@ -189,7 +189,7 @@ npm run build    # 輸出到 dist/
 
 ## 學習輔助
 
-- **知識庫**：按 K（或任務面板上的「知識庫」）打開寬的閱讀視窗：左邊是這一關會用到的觀念與 11 個分類的文章清單，右邊是內文，旁邊列出相關的觀念與「在這幾關會用到」，有搜尋、上一則與同分類的上下篇。想邊看邊做可以按「釘在左側」變回側邊欄（「放大閱讀」再回到視窗），釘不釘會記住。170 則觀念、技術與演算法的說明，分成 12 類（網路基礎、IP 服務、交換與 VLAN、路由、網路安全、VPN 與廣域網路、無線、IPv6、實體層與機房、高可用與維運、自動化雲端與虛擬化、資料中心與 AI 網路）。每一則有一句話的摘要、說明、運作流程或演算法的步驟（STP 選根橋、OSPF 的 SPF、EIGRP 的 DUAL、BGP 挑路、traceroute、最長前綴比對…）、圖（封包欄位、訊息往來、對照表、子網路的 32 個位元）、常見的錯誤、各家設備的指令、相關的觀念與「在這些關卡練習」。最上面是這一關會用到的觀念，也可以搜尋（中文、英文縮寫、關鍵字都可以）。其中 82 則另外有「深入了解」：原理的細節、設計上的取捨、設定範例、驗證用的 show 指令與常見的考點（標題旁有「深入」的標記），閱讀視窗左邊列出這一篇的小節目錄，點一下跳過去；CCNP / CCIE 的主題（BGP community、彙總、CEF、CoPP、uRPF、IPv6 First Hop Security、MACsec、SD-Access、EEM、資料格式、Python、實作考試的策略）各有一篇；「資料中心與 AI 網路」這一類有十六篇：Clos 架構與超額訂閱、資料中心裡的 BGP、ECMP 與雜湊、EVPN、AI 叢集的四張網路、RDMA 與 RoCEv2、PFC、ECN 與 DCQCN、rail 的設計、InfiniBand 與乙太網路、400G / 800G 的線材與光模組、AI 機櫃的電力與散熱、DPU、遙測、儲存網路、大規模的維運。 名詞連結會看上下文：同一個詞在別的意思下出現時不連、或連到對的那一則（「VLAN 20 RD」的 RD 是部門名稱不是 MPLS 的 route distinguisher、NAT 那一關的「位址池」是 NAT 的不是 DHCP 的、光功率的 dBm 連到收發器、用連字號接起來的設備名稱與政策名稱裡的縮寫不算名詞），規則在 `src/data/kb/context.js`。「這一關用到的觀念」只列真的相關的：關卡的標籤對得上、學習卡的標題提到、或內文好幾段都提到；一個標籤對到好幾則觀念時（AI、TTL、community、MTU）要內文也提到才算。
+- **知識庫**：按 K（或任務面板上的「知識庫」）打開寬的閱讀視窗：左邊是這一關會用到的觀念與 12 個分類的文章清單，右邊是內文，旁邊列出相關的觀念與「在這幾關會用到」，有搜尋、上一則與同分類的上下篇。想邊看邊做可以按「釘在左側」變回側邊欄（「放大閱讀」再回到視窗），釘不釘會記住。193 則觀念、技術與演算法的說明，分成 12 類（網路基礎、IP 服務、交換與 VLAN、路由、網路安全、VPN 與廣域網路、無線、IPv6、實體層與機房、高可用與維運、自動化雲端與虛擬化、資料中心與 AI 網路）。每一則有一句話的摘要、說明、運作流程或演算法的步驟（STP 選根橋、OSPF 的 SPF、EIGRP 的 DUAL、BGP 挑路、traceroute、最長前綴比對…）、圖（封包欄位、訊息往來、對照表、子網路的 32 個位元）、常見的錯誤、各家設備的指令、相關的觀念與「在這些關卡練習」。最上面是這一關會用到的觀念，也可以搜尋（中文、英文縮寫、關鍵字都可以）。其中 82 則另外有「深入了解」：原理的細節、設計上的取捨、設定範例、驗證用的 show 指令與常見的考點（標題旁有「深入」的標記），閱讀視窗左邊列出這一篇的小節目錄，點一下跳過去；CCNP / CCIE 的主題（BGP community、彙總、CEF、CoPP、uRPF、IPv6 First Hop Security、MACsec、SD-Access、EEM、資料格式、Python、實作考試的策略）各有一篇；「資料中心與 AI 網路」這一類有十六篇：Clos 架構與超額訂閱、資料中心裡的 BGP、ECMP 與雜湊、EVPN、AI 叢集的四張網路、RDMA 與 RoCEv2、PFC、ECN 與 DCQCN、rail 的設計、InfiniBand 與乙太網路、400G / 800G 的線材與光模組、AI 機櫃的電力與散熱、DPU、遙測、儲存網路、大規模的維運。 名詞連結會看上下文：同一個詞在別的意思下出現時不連、或連到對的那一則（「VLAN 20 RD」的 RD 是部門名稱不是 MPLS 的 route distinguisher、NAT 那一關的「位址池」是 NAT 的不是 DHCP 的、光功率的 dBm 連到收發器、用連字號接起來的設備名稱與政策名稱裡的縮寫不算名詞），規則在 `src/data/kb/context.js`。「這一關用到的觀念」只列真的相關的：關卡的標籤對得上、學習卡的標題提到、或內文好幾段都提到；一個標籤對到好幾則觀念時（AI、TTL、community、MTU、revision、route-target）要內文也提到才算。每一關的清單都逐一看過：算出來的結果不對時，關卡可以自己修正 —— `kbAdd`（這一關確實在用、但標籤和文字都對不上的觀念）與 `kbDrop`（文字裡提到好幾次、但只是劇情的一部分）；關卡的每一個標籤都要對得到文章，測試會檢查。關卡用得到、原本沒有文章的主題另外補了 23 篇（NX-OS 和 IOS 哪裡不一樣、不同廠牌的命令列、OSPFv3、路由協定的驗證、route-map 與路由過濾、動態路由協定怎麼選、備援與單點故障、頻寬延遲與吞吐量、IP 位址衝突、家用路由器與雙重 NAT、WAN 線路的種類、VoIP、網路攝影機與 NVR、TFTP / FTP / SCP、DNSSEC / DoH / DoT、LDAP 與 Active Directory、威脅與弱點、密碼政策與多因素驗證、Wi-Fi 的世代、網路文件、變更管理、雲端的服務與部署模型、AI 與機器學習在網路維運）；早期只有一兩段的 72 篇補上了說明、常見的錯誤、指令與對照表，現在每一篇都有「常見的錯誤」與相關的觀念。
 - **名詞連結**：關卡說明、學習筆記與提示裡提到的觀念有點狀底線，滑鼠移上去看一句話的摘要，點一下在知識庫打開完整的說明（提示視窗會自動關掉）。右側的學習筆記下面另外列出這一關用到的觀念。
 - **新手導覽**：第一次進第 1-1 關會一步一步帶著做（接線 → 點設備 → 設定 IP → 執行測試），每一步看遊戲真正的狀態自動前進；「說明」裡可以重看。
 - **關卡選單**：左邊是 22 章的導覽與每一章的進度（點一下跳到那一章，捲動時標出目前的位置），上面可以搜尋（關卡名稱、主題、標籤，符合的標籤排到卡片最前面）、只看未完成或已完成；左上角的「接著做」直接進下一個還沒完成的關卡。每張卡片標出依目標數估計的時間。
@@ -212,12 +212,12 @@ npm run build    # 輸出到 dist/
 | Cisco CCNA 200-301 v1.1 | 53 條中的 52 條 | 5.2（安全計畫的要素：題庫與知識庫有，沒有關卡） |
 | CompTIA Network+ N10-009 | 25 條全部有對應 | — |
 | CompTIA Security+ SY0-701 | 只列出與網路相關的 12 條，全部有對應 | — |
-| Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 38 條 | 1.3 SD-Access、2.3 LISP 與 VXLAN、5.4.d TrustSec 與 MACsec、6.1 Python（知識庫有文章，沒有關卡） |
+| Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 39 條 | 1.3 SD-Access、5.4.d TrustSec 與 MACsec、6.1 Python（知識庫有文章，沒有關卡） |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部有對應 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 整理到第二層的 23 條中的 21 條 | 2.1 SD-Access、2.2 SD-WAN |
 
 沒有關卡的條目（安全計畫）是觀念題，題庫裡有對應的題目。
-條目編號依公開的考試大綱，標題是中文摘要。CCNA v2.0 預計在 2027 年 2 月取代 v1.1，改版後需要重新對照。
+條目編號依公開的考試大綱，標題是中文摘要。
 CCNP 的兩張依 Cisco 公布的考試大綱（ENCOR v1.2、ENARSI v1.1）；CCIE 是八小時的實作考試，條目只整理到第二層，各單元的比重與細項以 Cisco 公布的文件為準。第 19 到 22 章的關卡主要對應到這三張。關卡練得到觀念與設定，實作考試的規模、時間壓力與設計題要另外準備。
 題庫（293 題觀念題加上隨機產生的子網路計算題）是自行編寫的練習題，不是實際試題。
 
@@ -671,7 +671,7 @@ src/engine/   模擬引擎（不依賴瀏覽器，可直接用 Node 測試）
   dns.js          DNS 伺服器的記錄、TTL 與用戶端快取
   sim6.js         IPv6：SLAAC 與 DHCPv6（RA 的 M / O / A 旗標、relay、binding）、鄰居探索、靜態路由與 OSPFv3、IPv6 ACL、ICMPv6 / TCP / UDP
 src/levels/   關卡定義：設備、初始設定、任務目標、提示、參考解法（trouble.js 是故障排除章，maint.js 是維運章，voip.js 是語音與 QoS 章，routing.js 是進階路由章，ipv6.js 是 IPv6 章的補充，vpn2.js 是多站台 VPN，wireless.js 是無線控制器章，auto.js 是自動化章，cloud.js 是雲端章，virtual.js 是虛擬化章（vSwitch、VRF、容器），team.js 是 ESXi 的 NIC teaming，lb.js 是負載平衡器，stack.js 是交換器堆疊，mesh.js 是 Wi-Fi mesh，vpc.js 是 Nexus 的 vPC，tls.js 是 HTTPS 憑證，mtu.js 是 Jumbo Frame 與 PMTUD，redist.js 是路由重分配與政策路由，routing2.js 是 OSPF 的 stub / NSSA、iBGP、VRF 裡的 OSPF 與路由洩漏，tunnels.js 是 GRE、GRE over IPsec、VTI、DMVPN 與 NAT-T，ipv6b.js 是 AAAA 與雙協定、IPv6 經過 VPN，ha.js 是 BFD 與 GLBP，ops2.js 是 NetFlow 與 police，l2sec.js 是第二層的攻擊與防護（MAC flooding、雙重標籤、Storm Control、Private VLAN、RA Guard），resil.js / audit.js / trouble2.js 是各章的補充關卡，labs.js 是第 18 章封包實驗室（觀察題），dnsfwd.js 是 DNS 轉送器，expert.js 是第 19 章進階實作，expert2.js 是第 20 章的多工單情境，dcfabric.js 是第 21 與 22 章的資料中心與 GPU 叢集）
-src/data/     題庫、證照對照表、學習路線 (paths.js) 與知識庫（data/kb：每一類一個檔案，more.js 是跨分類的補充，match.js 是名詞連結與搜尋）
+src/data/     題庫、證照對照表、學習路線 (paths.js) 與知識庫（data/kb：每一類一個檔案，more.js、extra.js 是跨分類的補充，enrich.js / enrich2.js 是替早期的文章補上的內容，deep-*.js 是「深入了解」，context.js 是名詞連結的上下文規則，match.js 是名詞連結、觀念清單與搜尋）
 src/scene/    three.js 場景、設備模型、網路線、無線涵蓋範圍與封包動畫
 src/ui/       設定面板、終端機、CLI、任務面板、測驗、模擬考、故障演練、評分、自由模式與關卡編輯器、對話框；levels-menu.js 是關卡選單（章節導覽、搜尋、學習路線），devicons.js 是 2D 拓撲圖與 3D 標籤共用的設備圖示，topo2d.js 是 2D 拓撲圖
 test/         對每個關卡套用參考解法，並用負面案例確認引擎真的會擋

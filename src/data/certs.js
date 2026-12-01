@@ -5,7 +5,7 @@
 export const CERTS = [
   {
     id: 'ccna', short: 'CCNA', name: 'Cisco CCNA', code: '200-301 v1.1',
-    note: '共 53 個條目。CCNA v2.0 預計在 2027 年 2 月取代 v1.1，報考前請確認當時適用的版本。',
+    note: '共 53 個條目。報考前請確認當時適用的版本。',
     domains: [
       {
         name: '1.0 網路基礎 · 20%', items: [

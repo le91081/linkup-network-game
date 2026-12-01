@@ -714,7 +714,7 @@ export const LEVELS11 = [
   },
   // ════════════════════════ 15-6 ════════════════════════
   {
-    id: 'l114', chapter: 15, title: '昨晚有人改了 Core，今天倉儲全斷了', subtitle: '用 Git 管理設定：提交紀錄、差異與修正', tags: ['Git', '組態管理', '版本控制', 'diff', 'trunk'],
+    id: 'l114', kbAdd: ['change-mgmt'], chapter: 15, title: '昨晚有人改了 Core，今天倉儲全斷了', subtitle: '用 Git 管理設定：提交紀錄、差異與修正', tags: ['Git', '組態管理', '版本控制', 'diff', 'trunk'],
     brief: '備份伺服器每天晚上用 SSH 把每台交換器的設定抓回來，存進 Git。昨天晚上 Bob 替倉儲新增了 VLAN 40（新的標籤印表機），今天早上倉儲的電腦全部拿不到 IP，SW-2 的備份從昨晚開始也一直失敗。請用 Git 的紀錄找出昨晚改了什麼、把問題修好（印表機的 VLAN 40 要保留），再把修好之後的設定備份、提交回 Git。',
     given: [
       ['備份伺服器', '10.1.98.30 · Linux ·「終端機」：git、./backup.sh（設定檔在 ~/network-configs）'],

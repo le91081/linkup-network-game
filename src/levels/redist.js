@@ -84,7 +84,7 @@ export const LEVELS19 = [
 
   // ─────────────────────────────────────────────── 政策路由
   {
-    id: 'l78', chapter: 13, title: '備份走另一條線', subtitle: '政策路由 (PBR)', tags: ['PBR', 'route-map', 'set ip next-hop', 'ACL'],
+    id: 'l78', kbAdd: ['route-filter'], chapter: 13, title: '備份走另一條線', subtitle: '政策路由 (PBR)', tags: ['PBR', 'route-map', 'set ip next-hop', 'ACL'],
     brief: '分公司和總公司之間有兩條線：20 Mbps 的 MPLS 專線（延遲低，給 ERP 和語音用）、500 Mbps 的寬頻（便宜但延遲高）。OSPF 讓所有流量都走專線，結果每天晚上 NAS 備份到總公司時把專線塞爆，ERP 慢到不能用。請讓 NAS 的備份改走寬頻，其他流量照樣走專線。',
     given: [
       ['專線 (MPLS)', 'Branch-RT Gi0/0/0 10.255.1.2 ↔ HQ-RT 10.255.1.1 · 20 Mbps · OSPF cost 10'],

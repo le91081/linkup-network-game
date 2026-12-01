@@ -191,7 +191,7 @@ export const LEVELS8 = [
 
   // ════════════════════════ 9-5 IPv6 ACL ════════════════════════
   {
-    id: 'l53', chapter: 9, title: '封了 IPv4，忘了 IPv6', subtitle: 'IPv6 ACL、隱含的 ND 允許規則', tags: ['IPv6 ACL', 'traffic-filter', 'Dual Stack'],
+    id: 'l53', kbAdd: ['ndp'], chapter: 9, title: '封了 IPv4，忘了 IPv6', subtitle: 'IPv6 ACL、隱含的 ND 允許規則', tags: ['IPv6 ACL', 'traffic-filter', 'Dual Stack'],
     brief: '訪客網路不應該能管理伺服器，也不應該碰到員工的電腦，只能開伺服器上的網站。IPv4 的 ACL 早就設好了，但這裡是雙協定網路：訪客的筆電改用 IPv6，一樣 SSH 得進伺服器。同事寫好了一份 IPv6 ACL「GUEST6」，還沒有套用到介面上。',
     given: [
       ['訪客（Gi0/0/0）', '10.50.0.0/24 · 2001:db8:50::/64'],

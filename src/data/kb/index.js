@@ -16,6 +16,8 @@
 //   see     相關的觀念（id）
 //   deep    「深入了解」：[{ h: 小標題, p?, list?, table?: { head, rows }, code?: { v, c }, note? }]。
 //           內容比較長，另外放在 deep-*.js（依文章的 id），在這裡併進來
+// 早期的文章只有一兩段，後來補的內容放在 enrich.js / enrich2.js（也是依文章的 id）：body、pit、cmd、see 接在原本的後面，
+// steps、fig 是原本沒有才補上。新的文章請直接寫完整，不要再拆成兩個地方
 import { BASICS } from './basics.js';
 import { SERVICES } from './services.js';
 import { SWITCHING } from './switching.js';
@@ -30,6 +32,9 @@ import { CLOUD } from './cloud.js';
 import { MORE } from './more.js';
 import { ADVANCED } from './advanced.js';
 import { DATACENTER } from './datacenter.js';
+import { EXTRA } from './extra.js';
+import { ENRICH_A } from './enrich.js';
+import { ENRICH_B } from './enrich2.js';
 import { buildIndex } from './match.js';
 import { KB_CONTEXT } from './context.js';
 import { DEEP_ROUTING } from './deep-routing.js';
@@ -53,9 +58,19 @@ export const CATS = [
   { id: 'dc', name: '資料中心與 AI 網路', desc: 'Clos、EVPN、RoCE、PFC / ECN、GPU 叢集、400G、電力與散熱' },
 ];
 
-export const CONCEPTS = [...BASICS, ...SERVICES, ...SWITCHING, ...ROUTING, ...SECURITY, ...WAN, ...WIRELESS, ...IPV6, ...PHYSICAL, ...OPS, ...CLOUD, ...MORE, ...ADVANCED, ...DATACENTER];
+export const CONCEPTS = [...BASICS, ...SERVICES, ...SWITCHING, ...ROUTING, ...SECURITY, ...WAN, ...WIRELESS, ...IPV6, ...PHYSICAL, ...OPS, ...CLOUD, ...MORE, ...ADVANCED, ...DATACENTER, ...EXTRA];
 /** 「深入了解」的內容（文章 id → 段落） */
 export const DEEP = { ...DEEP_ROUTING, ...DEEP_SWITCHING, ...DEEP_WAN, ...DEEP_SECURITY, ...DEEP_SERVICES };
 for (const c of CONCEPTS) if (DEEP[c.id]) c.deep = DEEP[c.id];
+/** 補充的內容（文章 id → { body, pit, cmd, see, steps, fig }） */
+export const ENRICH = { ...ENRICH_A, ...ENRICH_B };
+for (const c of CONCEPTS) {
+  const e = ENRICH[c.id];
+  if (!e) continue;
+  for (const k of ['body', 'pit', 'cmd']) if (e[k]) c[k] = [...(c[k] || []), ...e[k]];
+  if (e.see) c.see = [...new Set([...(c.see || []), ...e.see])];
+  if (e.steps && !c.steps) c.steps = e.steps;
+  if (e.fig && !c.fig) c.fig = e.fig;
+}
 export const CONCEPT = Object.fromEntries(CONCEPTS.map((c) => [c.id, c]));
 export const KB_INDEX = buildIndex(CONCEPTS, KB_CONTEXT);

@@ -11,7 +11,7 @@ const cfg = (s) => runningConfig(s, dev(s, 'rt')).join('\n');
 
 export const LEVELS69 = [
   {
-    id: 'l149', chapter: 6, title: '稽核報告：設定檔裡的密碼看得一清二楚', subtitle: 'enable secret、username secret 與 service password-encryption', tags: ['設備加固', '密碼', 'enable secret', 'type 7', 'service password-encryption'],
+    id: 'l149', kbAdd: ['mfa'], chapter: 6, title: '稽核報告：設定檔裡的密碼看得一清二楚', subtitle: 'enable secret、username secret 與 service password-encryption', tags: ['設備加固', '密碼', 'enable secret', 'type 7', 'service password-encryption'],
     brief: '外部稽核拿到分公司路由器 R1 的設定檔備份，裡面的 enable 密碼、管理帳號和 vty 密碼全部是明文，稽核要求改善：enable 改用 secret、本機帳號用不可逆的雜湊、設定檔裡不能再出現任何明文密碼，密碼至少 10 個字元。管理員的帳號密碼不要改（netadmin / NetAdmin#2026），改完之後還要能 SSH 登入。',
     given: [
       ['R1', `${RT} · SSH 已經可以用`], ['目前的設定', 'enable password cisco123、username netadmin password 0 NetAdmin#2026、line vty 的 password Vty#2026'],

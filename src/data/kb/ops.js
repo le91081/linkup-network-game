@@ -1,7 +1,7 @@
 // 知識庫：高可用與維運
 export const OPS = [
   {
-    id: 'troubleshooting', t: '故障排除的方法', en: 'Troubleshooting methodology', cat: 'ops', keys: ['故障排除', '封包追蹤'], tags: ['封包擷取', '故障排除', '除錯', 'show 指令'],
+    id: 'troubleshooting', t: '故障排除的方法', en: 'Troubleshooting methodology', cat: 'ops', keys: ['故障排除', '封包追蹤'], tags: ['封包擷取', '故障排除', '除錯', 'show 指令', 'shutdown'],
     sum: '先確定症狀與範圍，再一層一層縮小：從實體層往上、或從中間（ping 閘道）切一半，每次只改一個地方並重新測試。',
     body: [
       '問對問題：誰不通（一台、一個網段、全部）？到哪裡不通（同網段、閘道、外面）？什麼時候開始的、最近改了什麼？',
@@ -11,7 +11,7 @@ export const OPS = [
     see: ['osi', 'icmp', 'crc'],
   },
   {
-    id: 'oob', t: '帶外管理與 Console', en: 'Out-of-band management / console', cat: 'ops', keys: ['帶外管理', 'Console', 'Console 線', 'mgmt0', 'Mgmt-vrf', 'source-interface'], tags: ['帶外管理', 'Console', 'mgmt0', 'Mgmt-vrf', 'source-interface'],
+    id: 'oob', t: '帶外管理與 Console', en: 'Out-of-band management / console', cat: 'ops', keys: ['帶外管理', 'Console', 'Console 線', 'mgmt0', 'Mgmt-vrf', 'source-interface'], tags: ['帶外管理', 'Console', 'mgmt0', 'Mgmt-vrf', 'source-interface', 'BMC'],
     sum: '用一條和正式流量分開的路管理設備：專用的管理埠（放在獨立的 VRF）或 Console 線。正式網路壞了、設定改錯了，還是登得進去。',
     body: [
       'Console 是序列埠（預設 9600 8N1），速率設錯就是亂碼。管理埠通常在獨立的 VRF（Catalyst 的 Mgmt-vrf、Nexus 的 vrf management），所以設備自己送 Syslog、NTP、TFTP 時要指定從管理 VRF（或 source-interface）送，不然照全域的路由表走。',
@@ -31,7 +31,7 @@ export const OPS = [
     see: ['firmware', 'oob'],
   },
   {
-    id: 'firmware', t: '韌體升級與 ROMMON', en: 'Firmware upgrade / ROMMON', cat: 'ops', keys: ['韌體升級', 'ROMMON', 'boot system', 'install 模式', 'packages.conf'], tags: ['韌體升級', 'boot system', 'install 模式', 'packages.conf'],
+    id: 'firmware', t: '韌體升級與 ROMMON', en: 'Firmware upgrade / ROMMON', cat: 'ops', keys: ['韌體升級', 'ROMMON', 'boot system', 'install 模式', 'packages.conf'], tags: ['韌體升級', 'boot system', 'install 模式', 'packages.conf', 'IOS XE', 'MD5'],
     sum: '升級前先確認新的映像檔放進 flash、空間夠、MD5 對；boot system 指到新的檔案（或 install 模式的 packages.conf），存檔後再重開機。',
     body: ['開機找不到可以開的映像檔，就會停在 ROMMON（rommon 1 >）：要用 Console 手動指定檔案開機，或用 TFTP 傳一個進來。升級要排在維護時段，先備份設定。'],
     cmd: [{ v: 'Cisco IOS', c: ['copy tftp://10.0.99.5/new.bin flash:', 'verify /md5 flash:new.bin', 'boot system flash:new.bin', 'write memory', 'reload'] }],

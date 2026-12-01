@@ -34,7 +34,7 @@ const hopOut = (s, from, port) => { const l = s.rt.links[`${from}:${port}`]; ret
 
 export const LEVELS28 = [
   {
-    id: 'l100', chapter: 12, title: '專線一斷，電話就聽不清楚', subtitle: '雙 WAN 的 QoS：每一條線路要有自己的整形', tags: ['QoS', 'LLQ', 'Shaping', '雙 WAN', 'Floating Static', '備援'],
+    id: 'l100', kbAdd: ['voip'], chapter: 12, title: '專線一斷，電話就聽不清楚', subtitle: '雙 WAN 的 QoS：每一條線路要有自己的整形', tags: ['QoS', 'LLQ', 'Shaping', '雙 WAN', 'Floating Static', '備援'],
     brief: '分公司到總公司有兩條線：主線是 50 Mbps 的 Metro Ethernet，備援是 10 Mbps 的線路，主線斷掉時路由器會自動切過去。上週道路施工挖斷了主線，網路沒有斷，可是那一整天跟總公司講電話都斷斷續續；主線修好之後電話又正常了。下次再切到備援線路時，電話要一樣清楚，備份也不能停掉；平常走主線的 QoS 不能變差。',
     given: [
       ['主線', 'BR-RT Gi0/0/0 ↔ HQ-RT Gi0/0/0 · 10.255.0.0/30 · Metro Ethernet 合約 50 Mbps'], ['備援線路', 'BR-RT Gi0/0/2 ↔ HQ-RT Gi0/0/2 · 10.255.1.0/30 · 合約 10 Mbps（浮動靜態路由，管理距離 10）'],

@@ -38,7 +38,7 @@ export const PHYSICAL = [
     see: ['cabling', 'rack'],
   },
   {
-    id: 'rack', t: '機櫃與電力', en: 'Rack / PDU', cat: 'physical', keys: ['42U', 'PDU', '1U', '2U', '機櫃的用電', '機櫃立面圖'], tags: ['PDU', 'PSU'],
+    id: 'rack', t: '機櫃與電力', en: 'Rack / PDU', cat: 'physical', keys: ['42U', 'PDU', '1U', '2U', '機櫃的用電', '機櫃立面圖'], tags: ['PDU', 'PSU', '機櫃', '機房'],
     sum: '設備裝在 19 吋機櫃裡，高度以 U 計（1U = 4.45 公分，常見 42U）。重的（UPS）放下面、配線架放在交換器旁邊，每個機櫃的用電不要超過 PDU 的 80%。',
     body: ['雙電源的設備兩顆電源要接到不同的 PDU（A 路、B 路），任何一路斷電都不會停機。機櫃前進冷風、後排熱風，設備的方向要一致。'],
     see: ['ups', 'patch-panel'],

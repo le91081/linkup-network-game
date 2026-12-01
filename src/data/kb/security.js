@@ -1,7 +1,7 @@
 // 知識庫：網路安全
 export const SECURITY = [
   {
-    id: 'acl', t: 'ACL', en: 'Access control list', cat: 'security', keys: ['ACL', '存取控制清單', 'access-list', 'ip access-group', '隱含拒絕', '萬用遮罩', 'wildcard'], tags: ['ACL', 'established', 'Reflexive ACL', 'time-range', '無狀態過濾'],
+    id: 'acl', t: 'ACL', en: 'Access control list', cat: 'security', keys: ['ACL', '存取控制清單', 'access-list', 'ip access-group', '隱含拒絕', '萬用遮罩', 'wildcard'], tags: ['ACL', 'established', 'Reflexive ACL', 'time-range', '無狀態過濾', 'IPv6 ACL', 'traffic-filter', 'reflect / evaluate'],
     sum: '路由器上由上往下比對的規則清單：第一條符合的就決定放行或丟掉，後面不再看；最後有一條看不見的「全部拒絕」。',
     body: [
       '標準 ACL（1–99）只看來源位址，要放在靠近目的地的地方；延伸 ACL（100–199 或命名）看來源、目的、協定與連接埠，放在靠近來源的地方，早點擋掉。',
@@ -71,14 +71,14 @@ export const SECURITY = [
     see: ['aaa', 'wifi-security', 'pki'],
   },
   {
-    id: 'aaa', t: 'AAA 與 TACACS+', en: 'Authentication, Authorization, Accounting', cat: 'security', keys: ['AAA', 'TACACS+', '權限等級', 'privilege', '方法清單'], tags: ['AAA', 'TACACS+', '權限等級', '方法清單', 'LDAP', 'Active Directory'],
+    id: 'aaa', t: 'AAA 與 TACACS+', en: 'Authentication, Authorization, Accounting', cat: 'security', keys: ['AAA', 'TACACS+', '權限等級', 'privilege', '方法清單'], tags: ['AAA', 'TACACS+', '權限等級', '方法清單'],
     sum: '驗證（你是誰）、授權（你能做什麼）、記帳（你做了什麼）：網管登入設備時向 TACACS+ 或 RADIUS 驗證，依身分給權限等級，每個指令都記下來。',
     body: ['方法清單決定順序：group tacacs+ local 表示先問 TACACS+，伺服器連不到才用本機帳號（伺服器回答「密碼錯」不會改用本機）。權限等級 15 是全部權限、1 只能看。'],
     cmd: [{ v: 'Cisco IOS', c: ['aaa new-model', 'tacacs server ISE', ' address ipv4 10.0.99.20', ' key ****', 'aaa authentication login default group tacacs+ local', 'aaa authorization exec default group tacacs+ local', 'aaa accounting commands 15 default start-stop group tacacs+'] }],
     see: ['dot1x', 'hardening'],
   },
   {
-    id: 'hardening', t: '設備加固', en: 'Device hardening', cat: 'security', keys: ['設備加固', 'enable secret', 'service password-encryption', 'type 7', 'login local', 'access-class', 'SSH', 'transport input ssh'], tags: ['設備加固', '加固', 'SSH', 'enable secret', 'type 7', 'service password-encryption', 'login local', 'access-class', 'RSA 金鑰', '密碼', '最小權限'],
+    id: 'hardening', t: '設備加固', en: 'Device hardening', cat: 'security', keys: ['設備加固', 'enable secret', 'service password-encryption', 'type 7', 'login local', 'access-class', 'SSH', 'transport input ssh'], tags: ['設備加固', '加固', 'SSH', 'enable secret', 'type 7', 'service password-encryption', 'login local', 'access-class', 'RSA 金鑰', '密碼', '最小權限', '管理 VLAN', '稽核'],
     sum: '把網路設備本身保護好：只用 SSH（不用 Telnet）、用 enable secret、限制只有管理網段能登入、關掉不用的服務、記錄登入。',
     body: [
       'SSH 的前置條件：hostname、ip domain-name、產生 RSA 金鑰、本機帳號（或 AAA），vty 設 transport input ssh 與 login local。',
@@ -88,7 +88,7 @@ export const SECURITY = [
     see: ['aaa', 'oob'],
   },
   {
-    id: 'ngfw', t: 'NGFW', en: 'Next-generation firewall', cat: 'security', keys: ['NGFW', '網頁過濾', 'SSL 檢查', 'IPS', '應用程式控管', 'DNS 過濾', '防毒', 'UTM'], tags: ['FortiGate', 'NGFW', '網頁過濾', 'SSL 檢查', 'IPS', '應用程式控管', 'DNS 過濾', '防毒', 'FortiGuard'],
+    id: 'ngfw', t: 'NGFW', en: 'Next-generation firewall', cat: 'security', keys: ['NGFW', '網頁過濾', 'SSL 檢查', 'IPS', '應用程式控管', 'DNS 過濾', '防毒', 'UTM'], tags: ['FortiGate', 'NGFW', '網頁過濾', 'SSL 檢查', 'IPS', '應用程式控管', 'DNS 過濾', '防毒', 'FortiGuard', 'Log4j'],
     sum: '除了位址與連接埠，還看得懂內容：依網址分類過濾、辨識應用程式、比對攻擊特徵（IPS）、掃毒；HTTPS 的內容要先做 SSL 檢查才看得到。',
     body: [
       'SSL 檢查分兩種：certificate inspection 只看憑證與 SNI（知道是哪個網站，看不到內容）；deep inspection 在中間解密再加密，要讓用戶端信任防火牆的 CA，不然瀏覽器會警告。',
@@ -97,7 +97,7 @@ export const SECURITY = [
     see: ['stateful-fw', 'pki'],
   },
   {
-    id: 'pki', t: '憑證與 PKI', en: 'Certificates / PKI / TLS', cat: 'security', keys: ['憑證', 'PKI', 'TLS', 'HTTPS', 'CA', '中繼 CA', '中繼憑證', 'SAN', 'Let’s Encrypt', "Let's Encrypt", 'ACME', 'certbot'], tags: ['憑證', 'PKI', 'TLS', 'HTTPS', '中繼 CA', 'SAN', 'fullchain', 'ACME', 'certbot'],
+    id: 'pki', t: '憑證與 PKI', en: 'Certificates / PKI / TLS', cat: 'security', keys: ['憑證', 'PKI', 'TLS', 'HTTPS', 'CA', '中繼 CA', '中繼憑證', 'SAN', 'Let’s Encrypt', "Let's Encrypt", 'ACME', 'certbot'], tags: ['憑證', 'PKI', 'TLS', 'HTTPS', '中繼 CA', 'SAN', 'fullchain', 'ACME', 'certbot', 'curl'],
     sum: 'HTTPS 的伺服器出示憑證證明自己是誰：瀏覽器檢查它是不是由信任的 CA（經過中繼 CA）簽發、名稱（SAN）對不對、是不是在有效期間內、有沒有被撤銷。',
     body: [
       '伺服器要送出完整的鏈（自己的憑證 + 中繼憑證，fullchain）；只送自己的那一張，有些用戶端會補抓中繼憑證、有些（API、Java）直接失敗。',
@@ -110,7 +110,7 @@ export const SECURITY = [
     see: ['ntp', 'ngfw', 'dot1x'],
   },
   {
-    id: 'l2-attacks', t: '第二層攻擊', en: 'VLAN hopping, MAC flooding', cat: 'security', keys: ['VLAN hopping', 'MAC flooding', '雙重標籤', 'macof'], tags: ['VLAN hopping', 'MAC flooding', '雙重標籤', 'L2 安全'],
+    id: 'l2-attacks', t: '第二層攻擊', en: 'VLAN hopping, MAC flooding', cat: 'security', keys: ['VLAN hopping', 'MAC flooding', '雙重標籤', 'macof'], tags: ['VLAN hopping', 'MAC flooding', '雙重標籤', 'L2 安全', '側錄'],
     sum: 'MAC flooding 用大量假的 MAC 塞滿交換器的表，讓流量全部泛洪、可以被側錄；VLAN hopping 假冒交換器談出 Trunk，或用雙重標籤跳進別的 VLAN。',
     body: ['防禦：存取埠明確設成 access 並關掉 DTP、Native VLAN 用一個沒人用的 VLAN（或加標籤）、沒用的埠 shutdown 並放進沒用的 VLAN、Port Security 限制 MAC 數量。'],
     see: ['mac-table', 'port-security', 'dtp', 'native-vlan'],

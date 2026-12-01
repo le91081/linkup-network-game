@@ -54,7 +54,7 @@ export const WAN = [
     see: ['ip-sla', 'pbr', 'qos'],
   },
   {
-    id: 'mpls', t: 'MPLS L3VPN', en: 'MPLS Layer 3 VPN', cat: 'wan', keys: ['MPLS', 'L3VPN', 'MPLS VPN', 'LDP', 'mpls ip', 'route-target', 'VPNv4', 'RD', 'PE', 'CE', 'P 路由器'], tags: ['MPLS', 'L3VPN', 'route-target', 'VPNv4', 'LDP', 'allowas-in', 'as-override'],
+    id: 'mpls', t: 'MPLS L3VPN', en: 'MPLS Layer 3 VPN', cat: 'wan', keys: ['MPLS', 'L3VPN', 'MPLS VPN', 'LDP', 'mpls ip', 'route-target', 'VPNv4', 'RD', 'PE', 'CE', 'P 路由器'], tags: ['MPLS', 'L3VPN', 'route-target', 'VPNv4', 'LDP', 'allowas-in', 'as-override', 'extranet'],
     sum: '電信業者的骨幹替每個客戶開一個 VRF：客戶的路在 PE 之間用 MP-BGP（VPNv4）交換，封包貼著標籤穿過骨幹，不同客戶的位址可以重疊。',
     body: [
       'CE 是客戶的路由器、PE 是業者接客戶的路由器、P 是骨幹中間的路由器。RD 讓重疊的位址在 BGP 裡分得開；route-target 決定路要匯入哪個 VRF（import 打錯就會收到別家客戶的路）。',

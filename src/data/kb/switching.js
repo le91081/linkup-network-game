@@ -75,7 +75,7 @@ export const SWITCHING = [
     see: ['portfast', 'stp-guards', 'mst', 'etherchannel'],
   },
   {
-    id: 'mst', t: 'MST', en: 'Multiple Spanning Tree (802.1s)', cat: 'switching', keys: ['MST', 'MSTP', 'spanning-tree mst'], tags: ['MST', 'instance', '負載分擔'],
+    id: 'mst', t: 'MST', en: 'Multiple Spanning Tree (802.1s)', cat: 'switching', keys: ['MST', 'MSTP', 'spanning-tree mst'], tags: ['MST', 'instance', '負載分擔', 'revision'],
     sum: '把很多 VLAN 對應到少數幾個 instance，每個 instance 一棵樹：不用像 PVST+ 每個 VLAN 一棵，也能讓不同 VLAN 走不同的線（負載分擔）。',
     body: ['同一個 MST region 的交換器，region 名稱、revision 與 VLAN 對應表都要一模一樣，不然會被當成不同的 region，彼此之間只用一棵樹（CST）溝通。'],
     cmd: [{ v: 'Cisco IOS', c: ['spanning-tree mode mst', 'spanning-tree mst configuration', ' name CORP', ' revision 1', ' instance 1 vlan 10,20', ' instance 2 vlan 30,40', 'spanning-tree mst 1 priority 4096'] }],
@@ -165,7 +165,7 @@ export const SWITCHING = [
     see: ['qos', 'cdp-lldp', 'poe'],
   },
   {
-    id: 'span', t: 'SPAN（連接埠鏡像）', en: 'Switched Port Analyzer', cat: 'switching', keys: ['SPAN', 'monitor session', '連接埠鏡像', '封包擷取'], tags: ['封包擷取', '側錄'],
+    id: 'span', t: 'SPAN（連接埠鏡像）', en: 'Switched Port Analyzer', cat: 'switching', keys: ['SPAN', 'monitor session', '連接埠鏡像', '封包擷取', 'RSPAN', 'ERSPAN'], tags: ['封包擷取', 'SPAN', 'RSPAN', 'remote-span', 'NDR'],
     sum: '把某些埠或 VLAN 的流量複製一份送到另一個埠，接上 Wireshark 就能看到別人之間的封包。',
     body: ['目的埠只送出鏡像的副本，不再轉送一般流量（接在上面的電腦會斷線）。複製的流量太多時，目的埠會掉封包，看到的不一定是全部。'],
     cmd: [{ v: 'Cisco IOS', c: ['monitor session 1 source interface Gi0/1 both', 'monitor session 1 destination interface Gi0/24'] }],

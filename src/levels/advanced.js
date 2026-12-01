@@ -484,7 +484,7 @@ export const LEVELS2 = [
     recap: ['VPN 讓私有 IP 的封包穿過網際網路，而且全程加密。', '通道建不起來時，先對 PSK、加密提案與兩端的網段。'],
   },
   {
-    id: 'l21', chapter: 7, title: '在家上班', subtitle: '遠端存取 VPN 與最小權限', tags: ['Remote Access VPN', '最小權限', 'NAT 穿透'],
+    id: 'l21', kbAdd: ['zero-trust'], chapter: 7, title: '在家上班', subtitle: '遠端存取 VPN 與最小權限', tags: ['Remote Access VPN', '最小權限', 'NAT 穿透'],
     brief: '颱風天全公司居家辦公，會計 Amy 需要從家裡連回公司的 ERP。ERP 不能直接開放到網際網路，請在總公司防火牆上開啟遠端存取 VPN，並且只讓 VPN 用戶連得到 ERP，其他內部設備一概不行。',
     given: [
       ['VPN 伺服器', '203.0.113.18（HQ-FW 的 WAN1）'], ['VPN 帳號 / 密碼', 'amy / Vpn#Amy2026'], ['VPN 位址池', '10.99.0.10 – 10.99.0.50'],
@@ -536,7 +536,7 @@ export const LEVELS2 = [
     recap: ['遠端存取 VPN 讓內部服務不必暴露在網際網路上。', '給 VPN 用戶的權限越小，帳號被盜時的損害就越小。'],
   },
   {
-    id: 'l22', chapter: 7, title: '雙線路備援', subtitle: '浮動靜態路由', tags: ['雙 WAN', 'Floating Static', '管理距離'],
+    id: 'l22', kbAdd: ['redundancy'], chapter: 7, title: '雙線路備援', subtitle: '浮動靜態路由', tags: ['雙 WAN', 'Floating Static', '管理距離'],
     brief: '上個月光纖被挖斷，公司整整斷網半天。老闆多申請了一條不同業者的線路當備援。請讓路由器平常走 ISP-A，ISP-A 的線路斷掉時自動改走 ISP-B。',
     given: [
       ['ISP-A（主要）', '203.0.113.2/30 · 閘道 203.0.113.1（已完成）'], ['ISP-B（備援）', '198.51.100.2/30 · 閘道 198.51.100.1'],
@@ -696,7 +696,7 @@ export const LEVELS2 = [
     recap: ['EtherChannel 同時解決頻寬與備援，而且不會被 STP 封鎖。', '建不起來時先看兩端的模式：至少一邊要 active。'],
   },
   {
-    id: 'l25', chapter: 8, title: '閘道備援', subtitle: 'VRRP / HSRP 虛擬閘道', tags: ['VRRP', 'HSRP', 'FHRP'],
+    id: 'l25', kbAdd: ['redundancy'], chapter: 8, title: '閘道備援', subtitle: 'VRRP / HSRP 虛擬閘道', tags: ['VRRP', 'HSRP', 'FHRP'],
     brief: '公司有兩台閘道路由器，但所有電腦的預設閘道都寫死指向 GW-A。上週 GW-A 韌體更新重開機，全公司就斷網了。請讓兩台路由器共用一個虛擬閘道 IP，其中一台掛掉時另一台自動接手。',
     given: [
       ['辦公網段', '10.0.10.0/24'], ['GW-A / GW-B 的實體 IP', '10.0.10.2 / 10.0.10.3'], ['虛擬閘道 IP', '10.0.10.1'],
@@ -801,7 +801,7 @@ export const LEVELS2 = [
     recap: ['廣播出不了 VLAN，所以需要 Relay 把它「翻譯」成單點傳送。', '集中管理 DHCP 之後，新增網段只要多一個 Scope 和一行 helper-address。'],
   },
   {
-    id: 'l27', chapter: 8, title: 'OSPF 路徑選擇', subtitle: '動態路由與 Cost', tags: ['OSPF', 'Cost', '路徑選擇'],
+    id: 'l27', kbAdd: ['dynamic-routing'], chapter: 8, title: 'OSPF 路徑選擇', subtitle: '動態路由與 Cost', tags: ['OSPF', 'Cost', '路徑選擇'],
     brief: '台北、台中、高雄三個據點用光纖串成一線，台北與高雄之間另外還有一條速度很慢的備援微波。請用 OSPF 取代手寫的靜態路由，並調整 Cost，讓台北 ↔ 高雄的流量平常走台中的光纖，光纖斷了才走微波。',
     given: [
       ['台北 ↔ 台中', '10.0.12.0/30 · 光纖 1G'], ['台中 ↔ 高雄', '10.0.23.0/30 · 光纖 1G'], ['台北 ↔ 高雄', '10.0.13.0/30 · 微波 10M（Gi0/0/1）'],
