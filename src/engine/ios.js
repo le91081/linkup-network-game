@@ -897,9 +897,8 @@ export function iosSession(getDev, getState, who = null) {
     ['ip ospf dead-interval <n>', ([n]) => (+n >= 1 && +n <= 65535 ? onL3((i) => { i.ospfDead = +n; }) : err('dead-interval 的範圍是 1 – 65535 秒'))],
     ['no ip ospf dead-interval [...]', () => onL3((i) => { delete i.ospfDead; delete i.ospfFast; })],
     ['ip ospf network <t>', ([t]) => {
-      if ('point-to-multipoint'.startsWith(t.toLowerCase()) && t.length > 8) return err('% 這個模擬還不支援 point-to-multipoint（DMVPN 請用 broadcast，spoke 設 ip ospf priority 0）');
-      const v = ['point-to-point', 'broadcast'].find((x) => x.startsWith(t.toLowerCase()));
-      return v ? onL3((i) => { if (v === 'broadcast') { if (isTun(i)) i.ospfNet = 'broadcast'; else delete i.ospfNet; } else i.ospfNet = 'p2p'; }) : err('用法：ip ospf network point-to-point | broadcast');
+      const m = ['point-to-point', 'point-to-multipoint', 'broadcast'].filter((x) => x.startsWith(t.toLowerCase())), v = m.length === 1 ? m[0] : null;
+      return v ? onL3((i) => { if (v === 'broadcast') { if (isTun(i)) i.ospfNet = 'broadcast'; else delete i.ospfNet; } else i.ospfNet = v === 'point-to-multipoint' ? 'p2mp' : 'p2p'; }) : err('用法：ip ospf network point-to-point | point-to-multipoint | broadcast');
     }],
     ['no ip ospf network [...]', () => onL3((i) => { delete i.ospfNet; })],
     ['ip ospf authentication message-digest', () => onL3((i) => { i.ospfAuth = 'md5'; })],
@@ -1195,8 +1194,8 @@ export function iosSession(getDev, getState, who = null) {
     ['ipv6 ospf dead-interval <n>', ([n]) => (+n >= 1 && +n <= 65535 ? onL3((i) => { i.ospf6Dead = +n; }) : err('dead-interval 的範圍是 1 – 65535 秒'))],
     ['no ipv6 ospf dead-interval [...]', () => onL3((i) => { delete i.ospf6Dead; })],
     ['ipv6 ospf network <t>', ([t]) => {
-      const v = ['point-to-point', 'broadcast'].find((x) => x.startsWith(t.toLowerCase()));
-      return v ? onL3((i) => { if (v === 'broadcast') delete i.ospf6Net; else i.ospf6Net = 'p2p'; }) : err('用法：ipv6 ospf network point-to-point | broadcast');
+      const m = ['point-to-point', 'point-to-multipoint', 'broadcast'].filter((x) => x.startsWith(t.toLowerCase())), v = m.length === 1 ? m[0] : null;
+      return v ? onL3((i) => { if (v === 'broadcast') delete i.ospf6Net; else i.ospf6Net = v === 'point-to-multipoint' ? 'p2mp' : 'p2p'; }) : err('用法：ipv6 ospf network point-to-point | point-to-multipoint | broadcast');
     }],
     ['no ipv6 ospf network [...]', () => onL3((i) => { delete i.ospf6Net; })],
     ['ipv6 traffic-filter <name> <dir>', ([name, dir]) => (['in', 'out'].includes(dir.toLowerCase()) ? onL3((i) => { i[dir.toLowerCase() === 'in' ? 'acl6In' : 'acl6Out'] = name; }) : err('方向必須是 in 或 out'))],
@@ -5806,6 +5805,7 @@ export function runningConfig(state, dev) {
     if (i.ospfKey && i.ospfKey.id !== '' && i.ospfKey.id != null) l.push(` ip ospf message-digest-key ${i.ospfKey.id} md5 7 ${hex(i.ospfKey.key || '')}`);
     else if (i.ospfKey) l.push(` ip ospf authentication-key 7 ${hex(i.ospfKey.key || '')}`);
     if (i.ospfNet === 'p2p') l.push(' ip ospf network point-to-point');
+    if (i.ospfNet === 'p2mp') l.push(' ip ospf network point-to-multipoint');
     if (i.ospfNet === 'broadcast') l.push(' ip ospf network broadcast');
     if (i.ospfPrio != null && i.ospfPrio !== '') l.push(` ip ospf priority ${i.ospfPrio}`);
     if (i.ospfFast) l.push(` ip ospf dead-interval minimal hello-multiplier ${i.ospfFast}`);
@@ -5848,6 +5848,7 @@ export function runningConfig(state, dev) {
     if (i.relay6) l.push(` ipv6 dhcp relay destination ${i.relay6.toUpperCase()}`);
     if (i.ospf6Cost) l.push(` ipv6 ospf cost ${i.ospf6Cost}`);
     if (i.ospf6Net === 'p2p') l.push(' ipv6 ospf network point-to-point');
+    if (i.ospf6Net === 'p2mp') l.push(' ipv6 ospf network point-to-multipoint');
     if (i.ospf6Prio != null && i.ospf6Prio !== '') l.push(` ipv6 ospf priority ${i.ospf6Prio}`);
     if (i.ospf6Hello) l.push(` ipv6 ospf hello-interval ${i.ospf6Hello}`);
     if (i.ospf6Dead) l.push(` ipv6 ospf dead-interval ${i.ospf6Dead}`);

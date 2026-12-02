@@ -75,7 +75,6 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | 第二層：交換 | VTP 版本 3、VTP pruning | 版本 1 / 2 已經有（10-10） |
-| 第三層：路由 | OSPF 的 point-to-multipoint | — |
 | IP 服務 | DNS 的區域轉送、DNSSEC | — |
 | 網路安全 | NGFW 的 DoH 偵測、沙箱、郵件過濾；DoS：連線表滿了之後對其他流量的影響、清洗服務、Flowspec；MACsec 與 TrustSec | MACsec 對應 ENCOR 5.4.d，要先有加密鏈路的模型 |
 | VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
@@ -139,7 +138,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 跨 VLAN 路由 | ✅ | 子介面 (router-on-a-stick)、SVI、routed port (`no switchport`) | 2-4、4-1 |
 | OSPF 單一區域 | ✅ | `network` 敘述或介面上的 `ip ospf … area`、cost、`default-information originate`；鄰居建立（乙太網路要等 40 秒的 Wait timer、點對點約 4 秒）、Dead timer 40 秒 | 4-2、8-5 |
 | TTL 與路徑追蹤 | ✅ | TTL 逐站遞減，起始值依作業系統（Linux 64、Cisco / FortiGate 255），ping 顯示回應真正剩下的值；主機有 `traceroute`，網際網路上的目的地在業者的閘道之後還有幾站 | 10-3、18-1 |
-| OSPF 進階 | ✅ | DR / BDR 選舉（priority、Router ID、不搶位、BDR 升上來、`clear ip ospf process`）、Router ID 在程序啟動時決定（Loopback）、Router ID 重複、`passive-interface [default]`、Hello / Dead 可調、network type、明文與 MD5 驗證、MTU 不一致卡在 EXSTART、參考頻寬、多區域與 ABR、`area range` 彙總、O IA 與 O*E2；stub / totally stubby / NSSA / totally NSSA（Hello 的選項位元要一致、ABR 送預設的 Summary LSA、`default-cost`、Type-7 的 O N1 / N2、Router ID 最大的 NSSA ABR 轉成 Type-5 並帶 forwarding address、`default-information-originate`、`no-redistribution`）；`show ip ospf` / `neighbor` / `interface` / `database` | 13-1 – 13-3、13-7、13-8 |
+| OSPF 進階 | ✅ | DR / BDR 選舉（priority、Router ID、不搶位、BDR 升上來、`clear ip ospf process`）、Router ID 在程序啟動時決定（Loopback）、Router ID 重複、`passive-interface [default]`、Hello / Dead 可調、network type（broadcast、point-to-point、point-to-multipoint：不選 DR、每個鄰居一條點對點、只通告自己的 /32、Hello / Dead 30 / 120；部分互通的網段（E-Tree、Private VLAN）上 broadcast 的 DR 選到聽不到的那一台、下一站是到不了的鄰居）、明文與 MD5 驗證、MTU 不一致卡在 EXSTART、參考頻寬、多區域與 ABR、`area range` 彙總、O IA 與 O*E2；stub / totally stubby / NSSA / totally NSSA（Hello 的選項位元要一致、ABR 送預設的 Summary LSA、`default-cost`、Type-7 的 O N1 / N2、Router ID 最大的 NSSA ABR 轉成 Type-5 並帶 forwarding address、`default-information-originate`、`no-redistribution`）；`show ip ospf` / `neighbor` / `interface` / `database` | 13-1 – 13-3、13-7、13-8、13-15 |
 | ECMP（等價多路徑） | ✅ | cost 一樣的路最多 `maximum-paths` 條（預設 4）一起放進路由表；依來源與目的位址雜湊（CEF 的 per-destination），同一對位址永遠走同一條 | 13-2、21-1、22-4 |
 | ICMP 細節 | ✅ | 分段與 DF、ICMP「需要分段」與 PMTUD（被 ACL 擋掉就是黑洞）、IPsec 的額外負擔（通道裡 1427）、PPPoE 1492、TCP 的 MSS 與 `ip tcp adjust-mss`、家用路由器自動調整 MSS、ACL 的 ICMP 類型（`packet-too-big`、`unreachable`、`echo`…）、`ping … size … df-bit source …`、`ping -M do -s`；Destination Unreachable 的類型：路由器的 ACL 擋掉回 administratively prohibited、沒有路由回 network unreachable、找不到主機回 host unreachable（IOS ping 的 U.U.U、traceroute 的 !A / !N / !H、Linux 的 `From <路由器> … Destination Net Unreachable`），交換器默默丟掉、FortiGate 擋掉、回程斷掉只會逾時；ICMP Redirect：路由器從同一個介面進出、下一站和來源在同一個網段時照樣轉送，同時告訴主機直接送給下一站（主機的目的地快取記 10 分鐘，`ip route get` 標 `<redirected>`），`no ip redirects` 就不送，`debug ip icmp` 印出 redirect sent | 7-6、18-4 |
 | IOS 的 `traceroute` | ✅ | 逐站顯示，每一站三個探測封包；ECMP 時跟著雜湊走 | 10-3 |
@@ -397,7 +396,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 208 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 209 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -413,7 +412,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 10 故障排除 | 16 | 10-1 誰搶了我的 IP、10-2 樓層之間又斷了、10-3 分公司的求救電話、10-4 明明連得上，為什麼這麼慢、10-5 分公司的 OSPF 鄰居起不來、10-6 流量為什麼繞去實驗室、10-7 VPN 通了，資料卻過不去、10-8 DNS 改了，為什麼還連到舊的、10-9 整層樓都慢了、10-10 新交換器一插上去，整棟樓的 VLAN 都不見了、10-11 會議室的電腦每隔一分鐘就斷一次、10-12 大廳的電視一開，倉庫就傳不動檔案、10-13 換成 Juniper 之後，什麼都不通、10-14 3F-12 的網路孔沒有網路、10-15 新的交換器是 Aruba、10-16 Wi-Fi 很慢 |
 | 11 維運與管理 | 17 | 11-1 還好有備份、11-2 韌體升級、11-3 讓 SSH 能用、11-4 網路怎麼變慢了、11-5 是誰動了設定？、11-6 你的連線不是私人連線、11-7 專線被塞滿了，是誰？、11-8 事件的先後兜不起來、11-9 機櫃裡的線全部沒有標籤、11-10 外包工程師要能看設定，但不能改、11-11 SSH 被自己鎖在門外、11-12 核心交換器一出事，網管就連不進去、11-13 核心交換器要升級，flash 卻滿了、11-14 瀏覽器打得開，程式卻說憑證有問題、11-15 Leaf 的管理介面，只有隔壁連得到、11-16 伺服器的 IP 每天都不一樣、11-17 網站的憑證過期了，自動續約明明有開 |
 | 12 語音與 QoS | 5 | 12-1 電話接上了，然後呢？、12-2 語音斷斷續續、12-3 新的 AP 怎麼插都不亮、12-4 專線一斷，電話就聽不清楚、12-5 監視器的錄影一卡一卡 |
-| 13 進階路由 | 14 | 13-1 誰當 DR？、13-2 10G 和 1G 一樣快？、13-3 分公司自成一區、13-4 兩家 ISP 都要用、13-5 併購的工廠只會靜態路由、13-6 備份走另一條線、13-7 分公司的路由表太大了、13-8 工廠接了一條供應商專線、13-9 兩個出口，同一個 AS、13-10 共用服務放在全域的路由表、13-11 分公司的 EIGRP 鄰居起不來，訊務都擠在 4G、13-12 舊工廠的 RIP：一半的機台連不到、13-13 總部的 IPTV，分公司看不到、13-14 分公司停電之後，總部到機房斷了三分鐘 |
+| 13 進階路由 | 15 | 13-1 誰當 DR？、13-2 10G 和 1G 一樣快？、13-3 分公司自成一區、13-4 兩家 ISP 都要用、13-5 併購的工廠只會靜態路由、13-6 備份走另一條線、13-7 分公司的路由表太大了、13-8 工廠接了一條供應商專線、13-9 兩個出口，同一個 AS、13-10 共用服務放在全域的路由表、13-11 分公司的 EIGRP 鄰居起不來，訊務都擠在 4G、13-12 舊工廠的 RIP：一半的機台連不到、13-13 總部的 IPTV，分公司看不到、13-14 分公司停電之後，總部到機房斷了三分鐘、13-15 換成 E-Tree 之後，分公司之間就不通了 |
 | 14 無線控制器與無線環境 | 6 | 14-1 AP 找不到控制器、14-2 牆後面收不到、14-3 走到另一頭就斷線、14-4 控制器重開機，整棟的 Wi-Fi 斷了六分鐘、14-5 分公司的專線一斷，Wi-Fi 也跟著斷、14-6 一走進會議室，Teams 就斷一下 |
 | 15 網路自動化 | 6 | 15-1 用 API 管理路由器、15-2 一次設定四台交換器、15-3 控制器說哪裡有問題、15-4 資安說 HTTPS 管理要關掉，自動化要改用 NETCONF、15-5 三台新交換器，用控制器的範本一次設好、15-6 昨晚有人改了 Core，今天倉儲全斷了 |
 | 16 雲端網路 | 5 | 16-1 把網站搬上雲端、16-2 私有子網路與混合雲、16-3 加了負載平衡器，網站反而打不開、16-4 兩條 peering 接好了，開發環境還是連不到正式環境、16-5 昨晚有人在主控台改了安全群組 |
@@ -489,6 +488,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 39 | 第 10 章補上 10-16 Wi-Fi 很慢。引擎：空中時間（信標依 SSID 的數量與最低資料速率、固定速率的流量依連線速率）、基地台的最低資料速率（撐不到的用戶端被拒絕）、舊型的無線攝影機（2.4 GHz 的 802.11b/g/n、有線優先）；基地台「無線電」分頁的空中時間說明、`iperf3` 的說明寫出誰佔了多少 | 10-16 | 「訊號滿格卻很慢」從一篇文章變成可以量、可以修的關卡 |
 | 40 | 知識庫與觀念連結的整理。逐關檢查每一關算出來的觀念清單與內文的名詞連結，修正連錯的：MST 的 revision 連到 VTP、EVPN 的 route-target 連到 MPLS、RTBH 的 Null0 連到路由彙總、政策路由的 route-map 連到重分配、FortiGate 的「虛擬 IP」分頁連到 FHRP、流量的熱圖連到 Wi-Fi、Wi-Fi 的 PSK 連到 IPsec；「故障排除」的標籤改連到排查的方法。關卡可以用 kbAdd / kbDrop 自己修正算出來的結果；每一個標籤都要對得到文章（測試會檢查，不是技術名詞的 4 個除外）。知識庫 170 → 193 則：補上關卡用得到、原本沒有文章的 23 篇（NX-OS、不同廠牌的命令列、OSPFv3、路由協定的驗證、route-map 與路由過濾、動態路由協定怎麼選、備援與單點故障、頻寬與吞吐量、IP 位址衝突、家用路由器、WAN 線路的種類、VoIP、網路攝影機、TFTP / FTP / SCP、DNSSEC、LDAP、威脅與弱點、多因素驗證、Wi-Fi 的世代、網路文件、變更管理、雲端的模型、AI 與維運）；原本只有一兩段的 72 篇補上說明、常見的錯誤、指令與對照表 | — | 關卡都做完之後，回頭確認「這一關會用到的觀念」每一則都是對的、每一篇都夠用 |
 | 41 | EIGRP 的 stub、named mode 與 wide metric、Active 與 stuck in active；EIGRP for IPv6、RIPng；CCNP Data Center (DCCOR 350-601 v1.2) 的對照表；GitHub Pages 的部署確認 | 13-14、9-12 | 「還可以做的」第三層的 EIGRP / RIPng 項目；DCCOR 的對照表讓第 21、22 章的資料中心關卡也對得到證照 |
+| 42 | OSPF 的 point-to-multipoint（IPv4 與 IPv6）；部分互通的 broadcast 網段（E-Tree、Private VLAN）上的 DR 與轉送網路的下一站 | 13-15 | 「還可以做的」第三層的最後一項；E-Tree 讓「同一個網段但不是每台都互相聽得到」能動手觀察 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 

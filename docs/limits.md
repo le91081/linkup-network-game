@@ -14,7 +14,7 @@
 - 只有 SSH / Telnet 是長時間保持的連線；ping、curl、iperf3 建立之後就結束了。
 - 封包擷取記錄的是模擬裡真的跑過的訊框（測試、終端機指令、檔案傳輸、SNMP、背景的 BPDU、CDP、LLDP 與 DTP）；持續傳輸的背景流量、OSPF Hello、VRRP 通告只算進計數器，不會出現在擷取畫面上。檔案傳輸只記下開頭幾個封包，不會把 70 萬個 TFTP 區塊一個一個列出來。
 - FortiGate 的 sniffer 與 debug flow 是在背景執行，輸入任何指令就會停止（相當於 Ctrl-C）。IOS 的 `debug` 做了 `ip packet`、`ip icmp`、`ip ospf adj / hello`、`ip dhcp server packet / events`、`crypto isakmp / ikev2 / ipsec`；OSPF 與 crypto 的 debug 只印「卡住的原因」與協商的關鍵步驟，不會把正常運作時的每一個 Hello、每一個 IKE 封包都列出來。
-- 全域的 OSPF 程序固定是 `ospf 1`，每個 VRF 再各有一個程序；沒有虛擬連結 (virtual link)、Type-4 ASBR summary 的顯示與 NSSA 的 P-bit 選項；OSPFv3 沒有 stub / NSSA；`show ip ospf database` 是依計算結果整理的摘要，不是逐筆 LSA 的洪泛。
+- 全域的 OSPF 程序固定是 `ospf 1`，每個 VRF 再各有一個程序；網路類型有 broadcast、point-to-point、point-to-multipoint，沒有 non-broadcast（NBMA 與 `neighbor` 指令）與 `point-to-multipoint non-broadcast`；部分互通的 broadcast 網段（E-Tree、Private VLAN、DMVPN）的 DR 選舉是整個網段一起算，不是每台照自己聽到的 Hello 各選各的；沒有虛擬連結 (virtual link)、Type-4 ASBR summary 的顯示與 NSSA 的 P-bit 選項；OSPFv3 沒有 stub / NSSA；`show ip ospf database` 是依計算結果整理的摘要，不是逐筆 LSA 的洪泛。
 - BGP 只跑在全域的路由表（沒有 `address-family ipv4 vrf`、MP-BGP 與 route-target），community 只有 standard（沒有 expanded 與 extended），沒有 confederation、cluster-id、peer-group、BGP 的 `network` 對 IGP 路由沿用原本的下一站；網際網路的核心簡化成一個 AS 64999，ISP 對客戶路由的偏好簡化成 local-preference 200。
 - 維護模式只做了預設的 isolate：沒有自訂的 maintenance profile、`shutdown` 模式、timeout、on-reload reset-reason 與 snapshot-delay，OSPF 與 PIM 的 isolate 也沒有。快照只記介面與路由的數量，`show snapshots compare` 不加 summary 時印的是同一張表。「連線被切斷」只看背景的 TCP 流量（RDMA 的訓練流量只在 reload 時提醒）；BGP 鄰居關係被手動關掉造成的短暫掉包不算。
 - NFS 與 checkpoint：只有「掛得上、寫多快」。沒有 NFS 的版本與選項（nconnect、rsize / wsize）、pNFS 與平行檔案系統把一個檔案分散到好幾台、儲存節點本身磁碟的寫入上限、匯出目錄的用戶端限制、讀資料集的流量；用 mount 掛上去的來源同時寫進 /etc/fstab（真的系統要自己改）；checkpoint 一直在寫（把時間停在寫入的那幾分鐘），不會每小時來一次。

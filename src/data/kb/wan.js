@@ -65,12 +65,13 @@ export const WAN = [
     see: ['vrf', 'bgp', 'metro-e'],
   },
   {
-    id: 'metro-e', t: 'Metro Ethernet', en: 'Carrier Ethernet (E-Line / E-LAN)', cat: 'wan', keys: ['Metro Ethernet', 'E-Line', 'E-LAN', 'EPL', 'EVPL', 'EVC', 'L2PT', 'CE-VLAN'], tags: ['Metro Ethernet', 'E-Line', 'EVPL', 'E-LAN', 'L2PT'],
+    id: 'metro-e', t: 'Metro Ethernet', en: 'Carrier Ethernet (E-Line / E-LAN)', cat: 'wan', keys: ['Metro Ethernet', 'E-Line', 'E-LAN', 'E-Tree', 'EPL', 'EVPL', 'EVC', 'L2PT', 'CE-VLAN'], tags: ['Metro Ethernet', 'E-Line', 'EVPL', 'E-LAN', 'E-Tree', 'L2PT'],
     sum: '業者提供第二層的專線：E-Line 是點對點、E-LAN 是多點（像一台很大的交換器）。EPL 整個埠透通；EVPL 依 VLAN 標籤（CE-VLAN）區分服務。',
     body: [
       'EVPL 只收指定 CE-VLAN 的訊框：路由器要用 dot1Q 子介面送出帶標籤的訊框，不帶標籤的會被業者丟掉。業者的 MTU 通常有 1522（多了標籤的空間）。',
+      'E-Tree 是有方向的多點服務：root 的埠和每個 leaf 都通，leaf 和 leaf 之間不通（像 Private VLAN 的 promiscuous 與 isolated）。比 E-LAN 便宜，分公司之間要通就得經過總部；路由協定要能處理「同一個網段但不是每台都互相聽得到」（OSPF 用 point-to-multipoint）。',
       '業者預設不轉送客戶的 BPDU、CDP、LLDP：客戶自己另外有一條備援線時，STP 看不到專線那一邊，形成看不見的迴圈。申請 L2PT（第二層協定透通），或改用路由器在第三層接專線。',
     ],
-    see: ['mpls', 'subif', 'stp'],
+    see: ['mpls', 'subif', 'stp', 'ospf-nettype'],
   },
 ];

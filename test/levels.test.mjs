@@ -8480,6 +8480,33 @@ console.log('\nEIGRP：stub、named mode 與 wide metric、Active / stuck in act
   }
 }
 
+console.log('\nOSPF 的 point-to-multipoint：E-Tree 上的 DR 與下一站');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l209'), s = lv.setup();
+  settle(s);
+  const cfg = (id, ...lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of ['configure terminal', ...lines, 'end']) S.exec(l); settle(s); };
+  const ev = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const why = (n) => sim.evaluate(s, lv.objectives)[n].reason || '';
+  const br1 = () => s.devices.br1;
+  ok(ev() === '00101' && /聽不到 DR（BR-3）/.test(br1().rt.ospf.ifs[br1().ifaces[0].id].why.join('')), '開場：DR 選到 BR-3（RID 最大），BR-1、BR-2 收不到它的 Hello，沒有鄰居');
+  for (const n of [1, 2, 3]) cfg('br' + n, 'interface Gi0/0/0', 'ip ospf priority 0', 'exit');
+  for (const n of [1, 2, 3]) { const S = iosSession(() => s.devices['br' + n], () => s); S.exec('clear ip ospf process'); S.exec('yes'); }
+  settle(s);
+  const r12 = br1().rt.routes.find((r) => r.type === 'O' && r.bits === 24 && (r.net >>> 0) === (((10 << 24) | (12 << 16)) >>> 0));
+  ok(ev() === '11101' && r12 && (r12.via >>> 0) === (((10 << 24) | (50 << 8) | 12) >>> 0) && /ARP 沒有回應/.test(why(3)),
+    'HQ-RT 當 DR（分公司 priority 0）：都連得到總部，但往 BR-2 的下一站是 10.0.50.12 本身，E-Tree 上 ARP 問不到');
+  cfg('hq', 'interface Gi0/0/0', 'ip ospf network point-to-multipoint');
+  ok(/Hello \/ Dead 計時器不一致（這一端 30 \/ 120 秒/.test(JSON.stringify(s.devices.hq.rt.ospf.ifs)), '只改 HQ-RT：Hello / Dead 變成 30 / 120，和分公司對不上');
+  for (const n of [1, 2, 3]) cfg('br' + n, 'interface Gi0/0/0', 'ip ospf network point-to-multipoint');
+  const r12b = br1().rt.routes.find((r) => r.type === 'O' && r.bits === 24 && (r.net >>> 0) === (((10 << 24) | (12 << 16)) >>> 0));
+  const host = br1().rt.routes.filter((r) => r.type === 'O' && r.bits === 32).length;
+  ok(ev() === '11111' && (r12b.via >>> 0) === (((10 << 24) | (50 << 8) | 1) >>> 0) && host === 3 && br1().rt.nbrs.every((x) => x.role === 'P2MP'),
+    '四台都改成 point-to-multipoint：往 BR-2 的下一站是 HQ-RT，多了三筆 /32 主機路由，沒有 DR，五個目標通過');
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

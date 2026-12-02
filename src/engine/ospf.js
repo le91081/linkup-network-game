@@ -99,8 +99,9 @@ export const ospfPassive = (d, i) => {
   return (c.ospfPassiveDefault ? !(c.ospfNoPassive || []).includes(i.id) : (c.ospfPassive || []).includes(i.id)) || isLoopback(i);
 };
 /** Tunnel 介面（GRE、mGRE、VTI）預設是 point-to-point；DMVPN 的 hub 和 spoke 常改成 broadcast */
-export const ospfNetType = (i) => (isLoopback(i) ? 'loopback' : i.ospfNet === 'p2p' ? 'point-to-point' : i.ospfNet === 'broadcast' ? 'broadcast' : i.bind && i.bind.t === 'gre' ? 'point-to-point' : 'broadcast');
-export const ospfHello = (i) => (i.ospfFast ? 1 / i.ospfFast : +i.ospfHello || 10);
+// point-to-multipoint（ip ospf network point-to-multipoint）：不選 DR，每個鄰居各是一條點對點的連線，自己的位址以 /32 通告；Hello 30 秒、Dead 120 秒
+export const ospfNetType = (i) => (isLoopback(i) ? 'loopback' : i.ospfNet === 'p2p' ? 'point-to-point' : i.ospfNet === 'p2mp' ? 'point-to-multipoint' : i.ospfNet === 'broadcast' ? 'broadcast' : i.bind && i.bind.t === 'gre' ? 'point-to-point' : 'broadcast');
+export const ospfHello = (i) => (i.ospfFast ? 1 / i.ospfFast : +i.ospfHello || (i.ospfNet === 'p2mp' ? 30 : 10));
 export const ospfDead = (i) => (i.ospfFast ? 1 : +i.ospfDead || 4 * ospfHello(i)); // fast hello：Dead timer 1 秒
 export const ospfPrio = (i) => (i.ospfPrio == null || i.ospfPrio === '' ? 1 : +i.ospfPrio);
 /** 介面頻寬 (Mbps)：bandwidth 指令優先，不然看實際連線的速率 */
@@ -178,8 +179,8 @@ export const ospf6Passive = (d, i) => {
   const c = d.ospf6 || {};
   return (c.passiveDefault ? !(c.noPassive || []).includes(i.id) : (c.passive || []).includes(i.id)) || isLoopback(i);
 };
-export const ospf6NetType = (i) => (isLoopback(i) ? 'loopback' : i.ospf6Net === 'p2p' ? 'point-to-point' : i.ospf6Net === 'broadcast' ? 'broadcast' : i.bind && i.bind.t === 'gre' ? 'point-to-point' : 'broadcast');
-export const ospf6Hello = (i) => +i.ospf6Hello || 10;
+export const ospf6NetType = (i) => (isLoopback(i) ? 'loopback' : i.ospf6Net === 'p2p' ? 'point-to-point' : i.ospf6Net === 'p2mp' ? 'point-to-multipoint' : i.ospf6Net === 'broadcast' ? 'broadcast' : i.bind && i.bind.t === 'gre' ? 'point-to-point' : 'broadcast');
+export const ospf6Hello = (i) => +i.ospf6Hello || (i.ospf6Net === 'p2mp' ? 30 : 10);
 export const ospf6Dead = (i) => +i.ospf6Dead || 4 * ospf6Hello(i);
 export const ospf6Prio = (i) => (i.ospf6Prio == null || i.ospf6Prio === '' ? 1 : +i.ospf6Prio);
 export function ospf6Cost(state, d, i) {
@@ -226,7 +227,8 @@ const V4 = (ospfOn) => ({
   peer: (i, j) => sameNet(j.rt.ip, i.rt.ip, Math.min(i.rt.bits, j.rt.bits)),
   addr: (i) => i.rt.ip,
   // Loopback 一律以 /32 主機路由通告（除非改成 point-to-point）
-  stubs: (d, i, cost, area) => [isLoopback(i) ? { net: i.rt.ip, bits: 32, cost: 1, area } : { net: netOf(i.rt.ip, i.rt.bits), bits: i.rt.bits, cost, area }],
+  // point-to-multipoint：網段本身不通告，只通告自己介面的 /32（cost 0），往別台的路經過它們的 /32
+  stubs: (d, i, cost, area) => [isLoopback(i) ? { net: i.rt.ip, bits: 32, cost: 1, area } : ospfNetType(i) === 'point-to-multipoint' ? { net: i.rt.ip, bits: 32, cost: 0, area } : { net: netOf(i.rt.ip, i.rt.bits), bits: i.rt.bits, cost, area }],
   // 網段的代號：區域與子網路。成員裡有 VRF 的程序時再加上它的節點 id：不同客戶的網段可以一模一樣（例如兩個 VRF 都用 10.0.0.0/30）
   segKey: (list, area) => {
     const vr = list.filter((s) => s.d.vrf).map((s) => s.d.id).sort()[0];
@@ -264,7 +266,7 @@ const V6 = {
   // 用 link-local 認識彼此：同一條鏈路就行，不看全域前綴
   peer: () => true,
   addr: (i) => i.rt.v6.ll,
-  stubs: (d, i, cost, area) => globals6(i).map((a) => (isLoopback(i) ? { net: a.ip, bits: 128, cost: 0, area } : { net: net6(a.ip, a.bits), bits: a.bits, cost, area })),
+  stubs: (d, i, cost, area) => globals6(i).map((a) => (isLoopback(i) || ospf6NetType(i) === 'point-to-multipoint' ? { net: a.ip, bits: 128, cost: 0, area } : { net: net6(a.ip, a.bits), bits: a.bits, cost, area })),
   // 網段的代號：成員上最小的全域前綴；整條鏈路只有 link-local 時用成員裡最小的介面
   segKey: (list, area) => {
     const pfx = list.flatMap((s) => globals6(s.i).map((a) => `${fmtIp6(net6(a.ip, a.bits))}/${a.bits}`)).sort();
@@ -395,6 +397,8 @@ function computeOspfAf(state, af) {
     const list = [...members.values()];
     const p2p = list.every((s) => af.netType(s.i) === 'point-to-point');
     if (p2p) { for (const s of list) role[key(s.d, s.i)] = 'P2P'; continue; }
+    // point-to-multipoint：不選 DR / BDR，聽得到的每一對各自成為 FULL 的鄰居
+    if (list.every((s) => af.netType(s.i) === 'point-to-multipoint')) { for (const s of list) role[key(s.d, s.i)] = 'P2MP'; continue; }
     const s0 = list[0];
     const sk = af.segKey(list, af.area(s0.d.dev, s0.i));
     seenSeg.add(sk);
@@ -425,21 +429,24 @@ function computeOspfAf(state, af) {
   for (const k of Object.keys(segT)) if (!seenSeg.has(k)) delete segT[k];
   // DMVPN（mGRE 上的 broadcast 網段）：spoke 之間互相聽不到 Hello。DR 選到某個 spoke，其他 spoke 就聽不到 DR
   const pk = (x, y) => [x, y].sort().join('~');
-  const okPair = new Set(pairs.filter((p) => !p.why).map((p) => p.k));
+  const okPair = new Set(pairs.filter((p) => !p.why).map((p) => p.k)), heardPair = new Set(pairs.map((p) => p.k));
   const nbmaSegs = [];
   for (const members of Object.values(groups)) {
     const list = [...members.values()];
-    if (!list.some((x) => x.i.bind && x.i.bind.t === 'gre')) continue;
+    const gre = list.some((x) => x.i.bind && x.i.bind.t === 'gre');
     const dr = (segOf[key(list[0].d, list[0].i)] || {}).dr;
     if (!dr) continue;
     const drS = list.find((x) => key(x.d, x.i) === dr);
+    if (!drS) continue;
     nbmaSegs.push({ list, dr });
-    const deaf = new Set(list.map((x) => key(x.d, x.i)).filter((k) => k !== dr && !okPair.has(pk(k, dr))));
+    // 聽不到 DR：mGRE 上是「和 DR 沒有成功的鄰居關係」；一般的網段只算「根本收不到 DR 的 Hello」（參數不一致的另外有原因）
+    const deaf = new Set(list.map((x) => key(x.d, x.i)).filter((k) => k !== dr && !(gre ? okPair : heardPair).has(pk(k, dr))));
     if (!deaf.size) continue;
     for (const p of pairs) {
       if (p.why || !(deaf.has(key(p.a.d, p.a.i)) || deaf.has(key(p.b.d, p.b.i)))) continue;
       const x = deaf.has(key(p.a.d, p.a.i)) ? p.a : p.b;
-      p.why = `${x.d.name} 聽不到 DR（${drS.d.name}）：DMVPN 的 spoke 之間沒有直接的 Hello，DR 選到 spoke 的話其他 spoke 跟它建不起鄰居、算不出路。在每個 spoke 的 Tunnel 上設 ip ospf priority 0，讓 hub 當 DR`;
+      p.why = gre ? `${x.d.name} 聽不到 DR（${drS.d.name}）：DMVPN 的 spoke 之間沒有直接的 Hello，DR 選到 spoke 的話其他 spoke 跟它建不起鄰居、算不出路。在每個 spoke 的 Tunnel 上設 ip ospf priority 0，讓 hub 當 DR`
+        : `${x.d.name} 聽不到 DR（${drS.d.name}）：這個網段不是每一台都互相聽得到（例如業者的 E-Tree、Private VLAN），DR 選到聽不到的那一台就建不起鄰居。讓大家都聽得到的那一台當 DR（其他台 priority 0），或改用 ip ospf network point-to-multipoint`;
     }
   }
 
@@ -471,7 +478,7 @@ function computeOspfAf(state, af) {
     rec[key(b.d, b.i)] = { ip: af.enc(af.addr(b.i)), cost: af.cost(state, b.d.dev, b.i) };
     seen.add(p.k);
     const ra = role[key(a.d, a.i)], rb = role[key(b.d, b.i)];
-    const p2p = ra === 'P2P';
+    const p2p = ra === 'P2P' || ra === 'P2MP';
     const seg = segOf[key(a.d, a.i)];
     const up = rec.since + (p2p ? P2P_UP : seg && seg.since + OSPF_WAIT <= rec.since ? JOIN_UP : 0) - now;
     const waitSeg = seg && seg.since + OSPF_WAIT > now;
@@ -512,7 +519,7 @@ function computeOspfAf(state, af) {
   }
   for (const d of nodes) for (const [id, inf] of Object.entries(O(d).ifs)) {
     if (inf.state === 'PASSIVE' || inf.state === 'LOOP') continue;
-    inf.state = role[key(d, { id })] || (inf.nbrs ? 'DOWN' : inf.type === 'point-to-point' ? 'P2P' : 'DR');
+    inf.state = role[key(d, { id })] || (inf.nbrs ? 'DOWN' : inf.type === 'point-to-point' ? 'P2P' : inf.type === 'point-to-multipoint' ? 'P2MP' : 'DR');
     inf.dr = segOf[key(d, { id })] ? segOf[key(d, { id })].dr : null;
     inf.bdr = segOf[key(d, { id })] ? segOf[key(d, { id })].bdr : null;
   }

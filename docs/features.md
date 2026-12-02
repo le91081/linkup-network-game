@@ -125,7 +125,7 @@
 | --- | --- | --- |
 | STP 邊緣埠 | 30 秒 | 連線後先 listening 15 秒、learning 15 秒才轉送；開了 PortFast 的埠立刻轉送。等待中的網路線會閃橘色 |
 | 交換器之間的連線 | 2 秒 | 兩端都跑 Rapid STP，用提議 / 同意快速收斂 |
-| OSPF 鄰居建立 | 點對點約 4 秒；乙太網路 40 秒 | 乙太網路上第一次要等 DR 選舉 (Wait timer) 才會交換路由；網段上已經有 DR 時，新加入的路由器約 6 秒就 FULL。MTU 不一致會卡在 EXSTART |
+| OSPF 鄰居建立 | 點對點約 4 秒；乙太網路 40 秒 | 乙太網路上第一次要等 DR 選舉 (Wait timer) 才會交換路由；網段上已經有 DR 時，新加入的路由器約 6 秒就 FULL。MTU 不一致會卡在 EXSTART。point-to-multipoint 不選 DR，和點對點一樣幾秒就 FULL（Hello / Dead 是 30 / 120） |
 | OSPF 鄰居失聯 | 40 秒 | 隔著交換器、自己的介面沒有斷的時候，要等 Dead timer 才發現；這段時間封包照舊送往已經不在的鄰居 |
 | EIGRP 鄰居建立 | 立刻 | 收到對方的 Hello 就建立，馬上交換路由 |
 | EIGRP 鄰居失聯 | Hold time 15 秒 | 介面斷線立刻知道；隔著交換器時要等 Hold time（Hello 5 秒的 3 倍）到期才拆掉，這段時間封包照舊送往已經不在的鄰居 |

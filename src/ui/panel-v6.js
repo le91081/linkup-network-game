@@ -68,7 +68,7 @@ export function routerV6(ctx, i) {
       field('OSPFv3 區域', inp(ctx, () => (i.ospf6Area ?? '') + '', (v) => { if (v === '') delete i.ospf6Area; else if (/^\d+$/.test(v)) { i.ospf6Area = +v; d.ospf6 ||= {}; } }, { ph: '留空＝不跑 OSPFv3', check: isNum(0, 4294967295), rerender: true })),
       i.ospf6Area != null && field('OSPFv3 cost', inp(ctx, () => (i.ospf6Cost ? String(i.ospf6Cost) : ''), (v) => { if (+v > 0) i.ospf6Cost = +v; else delete i.ospf6Cost; }, { ph: '自動（參考頻寬 ÷ 介面頻寬）', check: isNum(1, 65535) })),
       i.ospf6Area != null && field('OSPFv3 priority', inp(ctx, () => (i.ospf6Prio != null ? String(i.ospf6Prio) : ''), (v) => { if (v === '' || +v === 1) delete i.ospf6Prio; else if (/^\d+$/.test(v)) i.ospf6Prio = +v; }, { ph: '預設 1；0 表示不當 DR / BDR', check: isNum(0, 255) })),
-      i.ospf6Area != null && field('OSPFv3 網路類型', sel(ctx, () => i.ospf6Net || '', (v) => { if (v) i.ospf6Net = v; else delete i.ospf6Net; }, [['', 'broadcast（選 DR / BDR）'], ['p2p', 'point-to-point']]))),
+      i.ospf6Area != null && field('OSPFv3 網路類型', sel(ctx, () => i.ospf6Net || '', (v) => { if (v) i.ospf6Net = v; else delete i.ospf6Net; }, [['', 'broadcast（選 DR / BDR）'], ['p2p', 'point-to-point'], ['p2mp', 'point-to-multipoint']]))),
     acls.length > 0 && grid2(
       field('IPv6 ACL：進入 (in)', sel(ctx, () => i.acl6In || '', (v) => { if (v) i.acl6In = v; else delete i.acl6In; }, [['', '不套用'], ...acls.map((a) => [a, a])])),
       field('IPv6 ACL：離開 (out)', sel(ctx, () => i.acl6Out || '', (v) => { if (v) i.acl6Out = v; else delete i.acl6Out; }, [['', '不套用'], ...acls.map((a) => [a, a])]))),

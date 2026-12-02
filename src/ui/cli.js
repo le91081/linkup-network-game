@@ -68,6 +68,8 @@ const RX_EVPN_VNI = /^sh(?:o(?:w)?)?\s+bgp\s+l2vpn\s+evpn\s+vni-id\s+(\d+)$/i;
 const RX_INT_NVE = /^sh(?:o(?:w)?)?\s+int(?:e(?:r(?:f(?:a(?:c(?:e)?)?)?)?)?)?\s+nve\s*1$/i;
 const RX_SNAP_COMPARE =/^sh(?:o(?:w)?)?\s+snap(?:s(?:h(?:o(?:t(?:s)?)?)?)?)?\s+comp(?:a(?:r(?:e)?)?)?\s+(\S+)\s+(\S+)(?:\s+(sum\w*))?$/i;
 const hms = (s) => { s = Math.max(0, Math.floor(s)); return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':'); };
+/** OSPF 鄰居表的 Dead Time：00:00:38、00:01:54（120 秒的 point-to-multipoint） */
+const deadT = (v) => hms(Math.max(0, Math.ceil(v)));
 const upText = (s) => {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return [d && `${d} day${d > 1 ? 's' : ''}`, (d || h) && `${h} hour${h === 1 ? '' : 's'}`, `${m} minute${m === 1 ? '' : 's'}`].filter(Boolean).join(', ');
@@ -286,20 +288,19 @@ const SHOW = {
     if (!d.ospf6 || !o) return ['% 這台設備沒有在跑 OSPFv3'];
     if (o.norid) return ['%OSPFv3-4-NORTRID: Process 1 could not pick a router-id, please configure manually'];
     const n = d.rt.nbrs6 || [];
-    const two = (v) => String(Math.max(0, Math.ceil(v))).padStart(2, '0');
     const ST = { full: 'FULL', '2way': '2WAY', exstart: 'EXSTART', forming: 'INIT', dying: 'FULL' };
-    const role = (x) => (x.role === 'P2P' ? ' -' : x.role === 'WAITING' ? 'DROTHER' : x.role || 'DROTHER');
+    const role = (x) => (x.role === 'P2P' || x.role === 'P2MP' ? ' -' : x.role === 'WAITING' ? 'DROTHER' : x.role || 'DROTHER');
     const ifId = (x) => { const od = st.devices[x.dev]; const j = od && od.ifaces.findIndex((y) => y.rt && y.rt.v6 && y.rt.v6.ll === x.ip); return j >= 0 ? j + 1 : 0; };
     const notes = n.filter((x) => x.note).map((x) => `（${(st.devices[x.dev] || {}).name}：${x.note}）`);
     return [`            OSPFv3 Router with ID (${fmtIp(o.rid)}) (Process ID 1)`, '',
       pad('Neighbor ID', 16) + pad('Pri', 6) + pad('State', 16) + pad('Dead Time', 12) + pad('Interface ID', 16) + 'Interface',
-      ...n.map((x) => pad(fmtIp(x.rid), 16) + pad(x.prio ?? 1, 6) + pad(`${ST[x.state] || 'INIT'}/${role(x)}`, 16) + pad('00:00:' + two(x.state === 'dying' ? x.left : x.dead), 12) + pad(ifId(x), 16) + longIf((d.ifaces.find((i) => i.id === x.iface) || {}).label || '')),
+      ...n.map((x) => pad(fmtIp(x.rid), 16) + pad(x.prio ?? 1, 6) + pad(`${ST[x.state] || 'INIT'}/${role(x)}`, 16) + pad(deadT(x.state === 'dying' ? x.left : x.dead), 12) + pad(ifId(x), 16) + longIf((d.ifaces.find((i) => i.id === x.iface) || {}).label || '')),
       ...(n.length ? [] : ['（沒有鄰居。OSPFv3 用 link-local 位址互相認識：兩端的全域前綴不一樣也能成為鄰居，但區域與 Hello / Dead 要一致）']), ...notes];
   },
   'show ipv6 ospf interface brief': (st, d) => {
     const o = d.rt.ospf6;
     if (!o || !Object.keys(o.ifs).length) return ['（沒有任何介面啟用 OSPFv3）'];
-    const SHORT = { DROTHER: 'DROTH', WAITING: 'WAIT', P2P: 'P2P', LOOP: 'LOOP', PASSIVE: 'DR' };
+    const SHORT = { DROTHER: 'DROTH', WAITING: 'WAIT', P2P: 'P2P', P2MP: 'P2MP', LOOP: 'LOOP', PASSIVE: 'DR' };
     return [pad('Interface', 12) + pad('PID', 6) + pad('Area', 16) + pad('Intf ID', 11) + pad('Cost', 6) + pad('State', 6) + 'Nbrs F/C',
       ...d.ifaces.filter((i) => o.ifs[i.id]).map((i) => {
         const f = o.ifs[i.id], nb = (d.rt.nbrs6 || []).filter((x) => x.iface === i.id);
@@ -661,12 +662,11 @@ const SHOW = {
   'show ip ospf neighbor': (st, d) => {
     const n = ospfViews(st, d).flatMap((v) => v.nbrs);
     if (!n.length) return ['沒有 OSPF 鄰居'];
-    const two = (v) => String(Math.max(0, Math.ceil(v))).padStart(2, '0');
     const rid = (x) => fmtIp(x.rid ?? routerId(st.devices[x.dev]) ?? x.ip);
     const ST = { full: 'FULL', '2way': '2WAY', exstart: 'EXSTART', forming: 'INIT', dying: 'FULL' };
-    const role = (x) => (x.role === 'P2P' ? ' -' : x.role === 'WAITING' ? 'DROTHER' : x.role || 'DROTHER');
+    const role = (x) => (x.role === 'P2P' || x.role === 'P2MP' ? ' -' : x.role === 'WAITING' ? 'DROTHER' : x.role || 'DROTHER');
     const lines = n.map((x) => pad(rid(x), 17) + pad(x.prio ?? 1, 5) + pad(`${ST[x.state] || 'INIT'}/${role(x)}`, 16)
-      + pad('00:00:' + two(x.state === 'dying' ? x.left : x.dead), 11) + pad(fmtIp(x.ip), 17) + (d.ifaces.find((i) => i.id === x.iface) || {}).label);
+      + pad(deadT(x.state === 'dying' ? x.left : x.dead), 11) + pad(fmtIp(x.ip), 17) + (d.ifaces.find((i) => i.id === x.iface) || {}).label);
     const notes = n.filter((x) => x.note).map((x) => `（${(st.devices[x.dev] || {}).name}：${x.note}）`);
     return [pad('Neighbor ID', 17) + pad('Pri', 5) + pad('State', 16) + pad('Dead Time', 11) + pad('Address', 17) + 'Interface', ...lines, ...notes];
   },
@@ -811,7 +811,7 @@ const SHOW = {
   },
   'show ip ospf interface brief': (st, d) => {
     const rows = [];
-    const SHORT = { DROTHER: 'DROTH', WAITING: 'WAIT', P2P: 'P2P', LOOP: 'LOOP', PASSIVE: 'DR' };
+    const SHORT = { DROTHER: 'DROTH', WAITING: 'WAIT', P2P: 'P2P', P2MP: 'P2MP', LOOP: 'LOOP', PASSIVE: 'DR' };
     for (const v of ospfViews(st, d)) {
       const ifs = (v.o2 && v.o2.ifs) || {};
       for (const i of d.ifaces.filter((x) => ifs[x.id])) {
@@ -1692,9 +1692,9 @@ function ospfIfLines(st, d, only) {
       const f = ifs[i.id], nb = v.nbrs.filter((n) => n.iface === i.id), full = nb.filter((n) => n.state === 'full');
       const dr = who(f.dr), bdr = who(f.bdr);
       o.push(`${longIf(i.label)} is up, line protocol is up`, `  Internet Address ${fmtIp(i.rt.ip)}/${i.rt.bits}, Area ${f.area}, Attached via Network Statement`,
-        `  Process ID ${v.pid}, Router ID ${rid != null ? fmtIp(rid) : '0.0.0.0'}, Network Type ${f.type === 'point-to-point' ? 'POINT_TO_POINT' : f.type === 'loopback' ? 'LOOPBACK' : 'BROADCAST'}, Cost: ${f.cost}`);
+        `  Process ID ${v.pid}, Router ID ${rid != null ? fmtIp(rid) : '0.0.0.0'}, Network Type ${f.type === 'point-to-point' ? 'POINT_TO_POINT' : f.type === 'point-to-multipoint' ? 'POINT_TO_MULTIPOINT' : f.type === 'loopback' ? 'LOOPBACK' : 'BROADCAST'}, Cost: ${f.cost}`);
       if (f.type === 'loopback') { o.push('  Loopback interface is treated as a stub Host', ''); continue; }
-      o.push(`  Transmit Delay is 1 sec, State ${f.state === 'P2P' ? 'POINT_TO_POINT' : f.state === 'PASSIVE' ? 'DR' : f.state}${f.type === 'broadcast' ? `, Priority ${f.prio}` : ''}`);
+      o.push(`  Transmit Delay is 1 sec, State ${f.state === 'P2P' ? 'POINT_TO_POINT' : f.state === 'P2MP' ? 'POINT_TO_MULTIPOINT' : f.state === 'PASSIVE' ? 'DR' : f.state}${f.type === 'broadcast' ? `, Priority ${f.prio}` : ''}`);
       if (f.type === 'broadcast' && dr) o.push(`  Designated Router (ID) ${fmtIp(dr.rid)}, Interface address ${fmtIp(dr.ip)}`);
       if (f.type === 'broadcast' && bdr) o.push(`  Backup Designated router (ID) ${fmtIp(bdr.rid)}, Interface address ${fmtIp(bdr.ip)}`);
       o.push(`  Timer intervals configured, Hello ${f.hello}, Dead ${f.dead}, Wait ${f.dead}, Retransmit 5`);

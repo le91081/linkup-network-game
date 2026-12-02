@@ -47,7 +47,19 @@ export const ROUTING = [
     id: 'ospf-dr', t: 'DR / BDR', en: 'Designated Router', cat: 'routing', keys: ['DR / BDR', 'BDR', 'DROTHER', 'ip ospf priority'], tags: ['DR / BDR', 'DR'],
     sum: '同一個乙太網路網段上有很多台 OSPF 路由器時，選一台 DR（與備用的 BDR）負責交換 LSA，其他台只和 DR / BDR 成為 Full。',
     body: ['選舉看介面的 OSPF priority（預設 1，0 = 不參選），平手比 Router ID。DR 不搶位：已經選出來之後，後來加入的路由器就算 priority 比較高也不會取代它，要 clear ip ospf process 才重選。兩台直連的路由器可以設成 point-to-point，不用選 DR。'],
-    see: ['ospf'],
+    see: ['ospf', 'ospf-nettype'],
+  },
+  {
+    id: 'ospf-nettype', t: 'OSPF 的網路類型', en: 'OSPF network types', cat: 'routing', keys: ['point-to-multipoint', 'ip ospf network', 'POINT_TO_MULTIPOINT', 'network type', 'NBMA'], tags: ['point-to-multipoint', '網路類型'],
+    sum: '介面上的 ip ospf network 決定 OSPF 怎麼看待這段線路：要不要選 DR、Hello 多久送一次、網段怎麼寫進 LSA。同一段線路上每一台要設成一樣。',
+    body: [
+      'broadcast（乙太網路的預設）：選 DR / BDR，整個網段是一個轉送網路 (Type-2 LSA)，網段上任兩台之間直接轉送。point-to-point：只能有一個鄰居、不選 DR，兩台直連的乙太網路和 GRE 用它。point-to-multipoint：不選 DR，每個聽得到的鄰居各是一條點對點的連線，網段本身不通告、每台只通告自己的 /32。',
+      'broadcast 假設網段上每一台都聽得到彼此。部分互通的網段（業者的 E-Tree、Private VLAN、hub-and-spoke 的 NBMA、DMVPN phase 1）上，DR 可能選到有人聽不到的那一台；就算讓中心當 DR，往另一個分支的下一站也是那個分支本身，路由表有路、ARP 卻問不到。point-to-multipoint 讓那條路經過中心。',
+      '計時器跟著類型：broadcast 與 point-to-point 是 Hello 10 / Dead 40，point-to-multipoint 與 non-broadcast 是 30 / 120。只改一邊的類型，計時器就對不上，鄰居起不來；手動把計時器調成一樣、類型卻不同，鄰居 Full 但算不出路。',
+    ],
+    pit: ['E-Tree / Private VLAN 上跑 broadcast：DR 選到 leaf，其他 leaf 沒有鄰居。', '讓中心當 DR 之後分支之間還是不通：下一站是另一個分支，第二層到不了。', '只改了中心那一台的網路類型：Hello 30 對 10，鄰居起不來。'],
+    cmd: [{ v: 'Cisco IOS', c: ['interface GigabitEthernet0/0/0', ' ip ospf network point-to-multipoint', 'show ip ospf interface GigabitEthernet0/0/0', 'show ip ospf neighbor', 'show ip route ospf'] }],
+    see: ['ospf', 'ospf-dr', 'metro-e', 'private-vlan'],
   },
   {
     id: 'ospf-area', t: 'OSPF 區域', en: 'OSPF areas, ABR, ASBR, stub, NSSA', cat: 'routing', keys: ['ABR', 'ASBR', 'area range', 'stub', 'totally stubby', 'NSSA', 'OSPF 多區域', 'area 0'], tags: ['ABR', 'ASBR', 'OSPF 多區域', 'area range', 'stub', 'totally stubby', 'NSSA', 'Type-7', 'O E2'],
