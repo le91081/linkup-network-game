@@ -26,6 +26,7 @@ import { computeDos, dosLog } from './dos.js';
 import { fsbTick } from './utm.js';
 import { prepMacsec } from './cts.js';
 import { computeFc } from './fc.js';
+import { ucsApply, ucsBoot } from './ucs.js';
 import { computeCopp } from './copp.js';
 import { eemDrain } from './eem.js';
 import { ifaceActive, isBridgePort, l2Explore, macAgeOf, prepL2Attacks } from './sim/l2.js';
@@ -182,6 +183,7 @@ export function recompute(state) {
 function computePass(state, auth) {
   const devs = Object.values(state.devices);
   const down = state.down || {};
+  ucsApply(state); // UCS：服務設定檔決定 FI 的埠、刀鋒的 MAC 與 vHBA
   state.rt = { links: {}, off: {}, clients: {}, cable: {}, why: {}, auth, wait: {}, pending: [] };
   for (const d of devs) {
     d.rt = { routes: [], nbrs: [], tunnels: [], lag: {}, err: {}, stp: null, interf: [], vpn: null, unauth: null, wait: {}, dtp: null, voice: null };
@@ -200,6 +202,7 @@ function computePass(state, auth) {
   prepPhysical(state);
   prepMacsec(state); // MACsec：每條線兩端的 MKA，沒有 Secured 的埠（must-secure）不轉送資料
   computeFc(state); // Fibre Channel：登入、fabric、zoning、主機看到的路徑（不是乙太網路，獨立算）
+  ucsBoot(state); // UCS 刀鋒：從 SAN 開機成功的才有作業系統（位址）
   prepDtp(state);
   prepVtp(state); // VTP：Trunk 協商好之後，同一個網域的交換器同步 VLAN 資料庫
   prepVoice(state);

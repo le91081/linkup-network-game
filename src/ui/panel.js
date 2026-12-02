@@ -62,6 +62,8 @@ import { buildFortiCli } from './forticli.js';
 import { ddosTab } from './panel-ddos.js';
 import { buildMdsCli, fcSwTab, hbaCard, arrayTab } from './panel-fc.js';
 import { ndTab } from './panel-nd.js';
+import { ucsmTab, bladeCard } from './panel-ucs.js';
+import { isBlade } from '../engine/ucs.js';
 import { isNd } from '../engine/nd.js';
 import { hasFc, isArray } from '../engine/fc.js';
 import { isIos, iosDirty, saveStartup } from '../engine/ios.js';
@@ -213,6 +215,7 @@ function hostNet(ctx, body) {
   if (OPS.isServer(dev)) body.append(OPS.serverRolesCard(ctx));
   // 這一關有內部的 HTTPS 網站：電腦要信任公司的 CA、時鐘要準
   if (!dev.web && (dev.trust || dev.clock || Object.values(ctx.state.devices).some((x) => x.web))) body.append(clientTlsCard(ctx));
+  if (isBlade(dev)) body.append(bladeCard(ctx));
   if (hasFc(dev) && !isArray(dev)) body.append(hbaCard(ctx));
   // 瀏覽器自己的 DNS over HTTPS（使用者自己的筆電：這裡只能看，管不到）
   if (dev.doh) body.append(h('div', { class: 'card doh-card' }, cardHead('瀏覽器的 DNS', badge(dev.doh.on !== false ? 'warn' : 'off', dev.doh.on !== false ? 'DNS over HTTPS' : '系統的 DNS')),
@@ -729,6 +732,7 @@ function tabsFor(dev, state) {
   // 在機房裡、只能遠端管理的設備：沒有設定分頁（用 SSH 或 Console 線）
   if (dev.remoteOnly) return [['info', '設備資訊', remoteOnlyInfo]];
   if (dev.junos) return [['jcli', 'CLI (Junos)', buildJunosCli], T.status]; // Juniper：設定都用 Junos 的 CLI
+  if (CATALOG[dev.model].ucsfi) return [['ucsm', 'UCS Manager', ucsmTab], T.status]; // UCS 的 Fabric Interconnect：設定都在 UCS Manager
   if (dev.evc) return [['evc', '專線資訊', evcInfo]]; // 電信業者的 Metro Ethernet：只能看，不能改
   if (dev.ros) return [['ros', 'Terminal (RouterOS)', buildRosCli], T.status]; // MikroTik：設定都用 RouterOS 的指令
   if (CATALOG[dev.model].aoscx) return [['cx', 'CLI (AOS-CX)', buildCxCli], T.swports, T.status]; // Aruba：AOS-CX 的 CLI

@@ -15,13 +15,15 @@
 import { hash } from './sim/core.js';
 
 export const FC_MODES = ['auto', 'F', 'E', 'NP'];
-export const isFcSw = (d) => !!d && d.kind === 'fcswitch';
+export const isFcSw = (d) => !!d && (d.kind === 'fcswitch' || !!(d.fc && d.fc.fi)); // UCS 的 FI 也是（NPV 的 FC 交換器）
 export const fcPorts = (d) => (d.ports || []).filter((p) => p.fc);
-export const hasFc = (d) => !!d && d.kind !== 'fcswitch' && fcPorts(d).length > 0;
+export const hasFc = (d) => !!d && !isFcSw(d) && (fcPorts(d).length > 0 || !!(d.vhba && d.vhba.length)); // UCS 刀鋒的 vHBA（engine/ucs.js）
 export const isArray = (d) => !!d && Array.isArray(d.luns);
 const hex2 = (n) => (n & 255).toString(16).padStart(2, '0');
 /** pWWN：HBA 用 Emulex 的 OUI（00:10:9b），陣列用 NetApp（00:a0:98），交換器的埠用 Cisco（00:3a:9c） */
 export function pwwnOf(d, pid) {
+  const v = d.vhba && d.vhba.find((x) => x.name === pid); // UCS 刀鋒：WWPN 是服務設定檔從集區分到的
+  if (v) return v.wwpn;
   const h = hash('wwn/' + d.id + '/' + pid);
   const oui = isFcSw(d) ? '00:3a:9c' : isArray(d) ? '00:a0:98' : '00:10:9b';
   return `${isArray(d) ? '20' : isFcSw(d) ? '20' : '10'}:00:${oui}:${hex2(h >>> 16)}:${hex2(h >>> 8)}:${hex2(h)}`;
@@ -73,6 +75,13 @@ export function computeFc(state) {
       }
       st.up = true;
       ends.push({ s, pid: p.id, vsan: +c.vsan, peer, peerPort: l.port, role: st.role });
+    }
+    // UCS 的 FI：刀鋒的 vHBA 是它底下的虛擬 F 埠（engine/ucs.js 的 ucsVfc）
+    for (const v of s.ucsVfc || []) {
+      const B = state.devices[v.blade], st = (out.ports[s.id][v.pid] = { up: false, role: '', why: '', vsan: v.vsan });
+      if (!B || (state.down || {})[B.id]) { st.why = '刀鋒沒有電'; continue; }
+      Object.assign(st, { up: true, role: 'F' });
+      ends.push({ s, pid: v.pid, vsan: v.vsan, peer: B, peerPort: v.vhba, role: 'F' });
     }
   }
   // 2. FLOGI：一般交換器的 F 埠收下 N_Port 的登入；NPV 交換器的 F 埠把登入轉給 NP 上行（FDISC）

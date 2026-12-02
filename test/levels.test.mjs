@@ -254,7 +254,7 @@ console.log('\nCLI 設定指令');
   const { CATALOG, makeDevice } = await import('../src/engine/model.js');
   const { link, setIp } = await import('../src/levels/util.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
-  const hasCli = (d) => !d.locked && CATALOG[d.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(d.kind);
+  const hasCli = (d) => !d.locked && CATALOG[d.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(d.kind) && !CATALOG[d.model].ucsfi;
   /** 在某台設備上依序輸入指令，回傳所有 % 開頭的錯誤訊息 */
   const type = (s, id, lines) => {
     const sess = iosSession(() => s.devices[id], () => s);
@@ -9221,6 +9221,56 @@ console.log('\nVXLAN EVPN multi-site：Border Gateway、VIP、tracking、multisi
     const e2 = cli('la', ['member vni 10010', 'multisite ingress-replication', 'end']);
     const e3 = cli('lb', ['show nve multisite dci-links']);
     ok(/先在全域設定 evpn multisite border-gateway/.test(e1) && /只在 Border Gateway 上/.test(e2) && /這台不是 Border Gateway/.test(e3), '不是 Border Gateway 的 Leaf：multisite 的指令會提醒要先 evpn multisite border-gateway');
+  }
+}
+
+console.log('\nCisco UCS：Fabric Interconnect、服務設定檔、集區、vNIC 範本、SAN 開機（4-12）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { associate, assignIds, bladesOf } = await import('../src/engine/ucs.js');
+  const { mdsShow } = await import('../src/engine/fc.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l226');
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const why = (s, k) => sim.evaluate(s, lv.objectives)[k].reason || '';
+  const re = (s) => { sim.recompute(s); settle(s); };
+  const ping = (s, from, ip) => transact(s, from, { proto: 'icmp', dst: parseIp(ip) });
+  {
+    const s = lv.setup(); settle(s);
+    const dom = s.devices.fia, u = dom.ucsm;
+    ok(LEVELS.filter((l) => l.chapter === 4).indexOf(lv) === 11 && ev(s) === '000100' && /還關聯在壞掉的 Blade 1\/3/.test(why(s, 1)) && /沒有關聯服務設定檔/.test(why(s, 2))
+      && bladesOf(s, dom).map((b) => `${b.id}:${b.ports.A}/${b.ports.B}`).join() === 'b3:Eth1/3/Eth1/3,b4:Eth1/4/Eth1/4' && s.devices.fia.sw.ports['Eth1/4'].shut === true && s.devices.fia.sw.ports['Eth1/49'].protected === true && s.devices.fia.sw.stp.on === false,
+    '4-12 開場：DB-01 還在沒電的 Blade 1/3；Blade 1/4 沒有設定檔（FI 的伺服器埠關著）；上行是 protected（end-host mode）、FI 不跑 STP');
+    const e1 = associate(s, dom, 'DB-01', 'b4');
+    re(s);
+    const b4 = s.devices.b4, flogi = mdsShow(s, s.devices.ma, 'flogi database').join('\n');
+    ok(e1 === null && b4.ucsBoot.ok && b4.ucsBoot.paths === 2 && b4.ifaces[0].rt.mac === '00:25:b5:0a:00:00' && b4.ifaces[0].rt.ip != null && /20:00:00:25:b5:0a:00:00/.test(flogi) && /（NPIV）/.test(flogi)
+      && JSON.stringify(s.devices.fia.sw.ports['Eth1/4']) === JSON.stringify({ mode: 'trunk', vlan: 1, native: 10, allowed: '10', shut: false }) && ping(s, 'app', '10.10.0.31').ok && ev(s) === '011110',
+    '關聯到 Blade 1/4：MAC、WWPN 跟著設定檔走（MDS-A 看到同一個 WWPN 經過 FI 的 NPV 登入），從 SAN 開機兩條路徑，作業系統的位址回來，App 連得到');
+    u.vlans.push({ id: 20, name: 'REPL' });
+    Object.assign(u.vnicTpl[1], { vlans: [20], native: null });
+    re(s);
+    const tagged = ping(s, 'rep', '10.20.0.31').ok;
+    u.vnicTpl[1].native = 20;
+    re(s);
+    s.answers = { zone: 'no' };
+    ok(!tagged && ping(s, 'rep', '10.20.0.31').ok && ev(s) === '111111', '複寫網路：VLAN 20 加進 LAN cloud 與 vNIC 範本還不夠，沒有設 native（作業系統不加標籤）就不通；設成 native 之後通了，六個目標通過');
+    const e2 = associate(s, dom, 'DB-01', 'b3');
+    re(s);
+    ok(e2 === null && !s.devices.b3.ucsBoot.ok && /沒有電/.test(s.devices.b3.ucsBoot.why) && !ping(s, 'app', '10.10.0.31').ok, '設定檔移回沒電的 Blade 1/3：開不了機，DB-01 又不見了');
+  }
+  {
+    const s = lv.setup(); settle(s);
+    const dom = s.devices.fia, u = dom.ucsm;
+    u.sps.push({ name: 'DB-02', tpl: 'SPT-DB', vnics: [{ name: 'eth0', tpl: 'vNIC-APP-A' }], vhbas: [{ name: 'fc0', tpl: 'vHBA-A' }], boot: [], os: {}, blade: null });
+    const e = assignIds(dom, u.sps[1]);
+    associate(s, dom, 'DB-01', 'b4');
+    const busy = associate(s, dom, 'DB-02', 'b4');
+    u.pools.mac.size = 2;
+    u.sps.push({ name: 'DB-03', vnics: [{ name: 'eth0', tpl: 'vNIC-APP-A' }], vhbas: [], blade: null });
+    const full = assignIds(dom, u.sps[2]);
+    ok(e === null && u.sps[1].ids.mac.eth0 === '00:25:b5:0a:00:02' && u.sps[1].ids.wwpn.fc0 === '20:00:00:25:b5:0a:00:02' && /已經關聯了 DB-01/.test(busy) && /MAC 集區（2 個）用完了/.test(full),
+      '集區：新的設定檔拿下一個沒用過的 MAC / WWPN；一片刀鋒只能有一個設定檔；集區用完會說');
   }
 }
 

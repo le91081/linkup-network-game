@@ -331,6 +331,18 @@ export const CATALOG = {
     kind: 'fcswitch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco MDS 9132T',
     tagline: '32G Fibre Channel 交換器 · 32 埠 · 常用在機櫃頂端當 NPV 邊緣交換器', ports: [...seq(32, (i) => fcp('fc1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
   },
+  // Cisco UCS：Fabric Interconnect（一對，FI-A 與 FI-B）。刀鋒接伺服器埠，往上接交換器（上行）與 MDS（FC 上行，NPV）。設定都在 UCS Manager（engine/ucs.js）
+  ucs6454: {
+    kind: 'mswitch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco UCS 6454 Fabric Interconnect', ucsfi: true,
+    tagline: 'UCS 的 Fabric Interconnect · 伺服器埠 Eth1/1-8 · 上行 Eth1/49-50 · FC 上行 fc1/1-2（32G）· 設定用 UCS Manager',
+    ports: [...seq(8, (i) => sfp('Eth1/' + i)), qsfp('Eth1/49'), qsfp('Eth1/50'), fcp('fc1/1'), fcp('fc1/2')],
+  },
+  // 刀鋒伺服器：VIC 介面卡的兩個埠分別到 Fabric A、B（實際上經過機箱的 IOM，這裡直接接 FI）。MAC、WWPN、開機都由服務設定檔決定
+  ucsb200: {
+    kind: 'host', shape: 'rack1u', vendor: 'Cisco', title: 'Cisco UCS B200 M6 刀鋒伺服器',
+    tagline: '刀鋒伺服器 · VIC 1440：埠 1 → Fabric A、埠 2 → Fabric B · 身分（MAC、WWPN、開機）由服務設定檔決定',
+    ports: [sfp('eth0', 'VIC 埠 1（Fabric A）'), sfp('eth1', 'VIC 埠 2（Fabric B）')],
+  },
   fcsrv: {
     kind: 'host', shape: 'rack1u', vendor: 'Dell', title: 'Dell PowerEdge R760（兩張 32G FC HBA）',
     tagline: '資料庫伺服器 · 2×25GbE + 兩張 Emulex LPe35002 FC HBA（Fabric A、B 各一）', ports: [sfp('eth0', '前端 eth0'), fcp('hba0', 'HBA 0（Fabric A）'), fcp('hba1', 'HBA 1（Fabric B）')],
@@ -468,6 +480,8 @@ export function makeDevice(model, id, o = {}) {
       else d.ifaces = [iface('mgmt', '管理介面', { t: 'svi', vlan: 1 })];
       // Juniper EX：設定用 Junos 的 set / commit（engine/junos.js），出廠所有的埠在 default VLAN、開著 RSTP
       if (m.junos) d.junos = { active: [...JUNOS_DEFAULT], candidate: null, commits: [] };
+      // UCS 的 Fabric Interconnect：end-host mode 不跑 STP；FC 埠是 NPV 的上行（不是乙太網路的埠）
+      if (m.ucsfi) { d.sw.stp.on = false; d.fc = { ...newFcSw(d.ports), npv: true, fi: true }; for (const p of d.ports.filter((x) => x.fc)) delete d.sw.ports[p.id]; d.ucsFabric = 'A'; }
       // 帶外管理埠：Routed、在管理用的 VRF 裡（Catalyst 9300 的 Gi0/0 在 Mgmt-vrf；Nexus 的 mgmt0 在 vrf context management）
       for (const p of d.ports.filter((x) => x.mgmt)) {
         const nx = /^n9/.test(model), vn = nx ? 'management' : 'Mgmt-vrf';

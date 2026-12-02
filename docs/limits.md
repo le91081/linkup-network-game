@@ -52,6 +52,7 @@
 - Docker 只有預設的 bridge 網路與 `-p` 發佈：沒有自訂網路與容器之間用名稱互連、host / macvlan 網路、Compose、volume；映像檔只有幾個常見的（nginx、httpd、grafana、mysql、postgres、redis、portainer），`docker run` 的 `-e`、`-v`、`--restart` 會接受但沒有作用。
 - IPv6 有 SLAAC、DHCPv6（stateless / stateful、relay、Prefix Delegation 的用戶端）、靜態路由、OSPFv3（沒有 IPsec 驗證與 area range）、IOS 的 IPv6 ACL、FortiGate 的 IPv6 政策與前綴委派（介面只有 static、dhcp、delegated 三種模式；沒有 IPv6 的位址物件，政策直接寫 all 或網段；IPv6 不做 NAT）、IOS XE 的 stateful NAT64 與 DNS64。主機的 SLAAC 位址用 EUI-64（現在的 Linux 與 Windows 預設其實是穩定的隨機介面識別碼，再加上暫時位址）。
 - 兩種 CLI 都只涵蓋這個遊戲有模擬的功能。
+- UCS 沒有機箱與 IOM（刀鋒直接接 FI 的伺服器埠）、fabric failover、上行的 pinning 與 port-channel、server pool、韌體套件、本機開機、UCS Manager 的 CLI 與 Intersight（X 系列）；服務設定檔與範本在關卡裡建好，畫面上只能關聯、改 VLAN 與 vNIC 範本。
 - EVPN multi-site 一個站點只有一台 Border Gateway（沒有同一個站點 BGW 之間的 DF 選舉與 anycast）；沒有 route server、`rewrite-evpn-rt-asn`（route-target 要手動設成一樣）、Type-5 與 L3VNI 跨站點的測試、BGW 上的本地主機與 PIP / VIP 分開廣播；delay-restore 只是設定，不會真的延遲。
 - Nexus Dashboard 只有 Insights 的異常（介面、MTU、BGP、NVE），沒有 Fabric Controller（NDFC）的部署、Orchestrator（NDO）、flow telemetry、合規檢查與升級前的檢查；異常沒有基準線與時間軸。NX-OS 的 telemetry 只有 dial-out，沒有 dial-in（gNMI）、`source-interface`、TLS 憑證，sensor path 不檢查是不是真的存在。
 - Nexus 也用 IOS 風格的 CLI 操作。FortiOS 的升級路徑簡化成「同一個主版本、次版本一次最多跳兩版」。

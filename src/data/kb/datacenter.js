@@ -430,6 +430,20 @@ export const DATACENTER = [
     ],
   },
   {
+    id: 'ucs', t: 'Cisco UCS 與服務設定檔', en: 'Cisco UCS / Service Profiles', cat: 'dc',
+    keys: ['UCS', 'Fabric Interconnect', 'UCS Manager', 'service profile', '服務設定檔', 'SAN 開機', 'stateless computing', 'Intersight'], tags: ['UCS', '服務設定檔', 'SAN 開機', '刀鋒伺服器'],
+    sum: 'Cisco 的伺服器平台：一對 Fabric Interconnect 管理底下的刀鋒與機架式伺服器。伺服器的身分（MAC、WWPN、VLAN、VSAN、開機順序）寫在服務設定檔裡，不在硬體上，換一片刀鋒把設定檔移過去就好。',
+    body: [
+      '一個 UCS 網域是一對 Fabric Interconnect（FI-A、FI-B）：機箱裡的刀鋒經過 IOM 接到兩台 FI，機架式伺服器（C 系列）也可以接上來；FI 再往上接資料中心的交換器與 SAN。UCS Manager 跑在 FI 上，伺服器、網路、儲存的設定都在這裡。新一代的 X 系列多半用雲端的 Intersight 管理（Intersight Managed Mode），觀念一樣。',
+      '服務設定檔 (service profile) 是一台伺服器的完整身分：vNIC（MAC、fabric、VLAN）、vHBA（WWPN、VSAN）、開機政策（本機、SAN、PXE）、BIOS 與韌體政策。設定檔從範本產生，範本引用 vNIC / vHBA 範本與位址集區。關聯 (associate) 到哪一片刀鋒，那一片就變成那台伺服器 —— 這叫 stateless computing。',
+    ],
+    fig: { type: 'table', head: ['', '一般的伺服器', 'UCS 的刀鋒'], rows: [['MAC、WWPN', '燒在網卡與 HBA 上', '服務設定檔從集區分配'], ['換一台硬體', '交換器、zoning、igroup 都要改', '把設定檔移過去，什麼都不用改'], ['VLAN', '交換器的埠設定', 'vNIC 範本 + LAN cloud 的 VLAN'], ['開機', '本機的磁碟', '常用 SAN 開機：作業系統在 LUN 上，跟著設定檔走']] },
+    steps: { t: 'FI 的 end-host mode', items: ['伺服器的流量釘在某一條上行，上行之間不互相轉送，不跑 STP。', '上行與伺服器埠只帶 LAN cloud 裡有定義的 VLAN：VLAN 先在 UCS Manager 建立，vNIC 範本才選得到。', '實體機的作業系統送出去的封包不加標籤：要用的那個 VLAN 在 vNIC 上設成 native。', 'FC 那一邊 FI 是 NPV：vHBA 經過 FI 的 FC 上行用 FDISC 登入上游的 MDS（要 feature npiv），zoning 與 igroup 寫的是設定檔的 WWPN。'] },
+    pit: ['刀鋒壞了之後重新做一個服務設定檔：新的 WWPN 要重做 zoning 與 igroup，作業系統也找不到原本的開機 LUN。應該把原本的設定檔移過去。', 'VLAN 只加在上游交換器的 trunk 上，忘了 UCS Manager 的 LAN cloud 與 vNIC 範本。', 'vNIC 上沒有 native VLAN：實體機的作業系統不加標籤，封包進了 FI 沒有 VLAN 可以放。', '韌體升級的影響：FI 與 IOM 一台一台升級（另一台照常轉送），刀鋒的韌體套件改了要重新開機，排在維護時段。'],
+    cmd: [{ v: 'UCS Manager CLI', c: ['scope org /', 'scope service-profile DB-01', 'associate server 1/4', 'commit-buffer', 'show service-profile status', 'connect nxos a', 'show npv flogi-table'] }],
+    see: ['fc-san', 'vlan', 'nexus-dashboard'],
+  },
+  {
     id: 'nexus-dashboard', t: 'Nexus Dashboard', en: 'Cisco Nexus Dashboard', cat: 'dc',
     keys: ['Nexus Dashboard', 'Nexus Dashboard Insights', 'NDFC', 'NDO'], tags: ['Nexus Dashboard', '異常', '維運平台'],
     sum: 'Cisco 資料中心的維運平台：一個叢集上跑好幾個服務 —— Insights 分析交換器推過來的遙測資料、找出異常；Fabric Controller 設定與部署 fabric；Orchestrator 管理好幾個站點。',
