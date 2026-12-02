@@ -94,11 +94,12 @@ export const DATACENTER = [
   },
   {
     id: 'evpn', t: 'EVPN 控制層', en: 'Ethernet VPN control plane', cat: 'dc',
-    keys: ['BGP EVPN', 'anycast gateway', 'ARP suppression', 'symmetric IRB', 'L3VNI', 'ESI'], tags: ['EVPN', 'VXLAN', 'anycast gateway', 'VNI', 'VTEP', 'route-target'],
+    keys: ['BGP EVPN', 'anycast gateway', 'ARP suppression', 'symmetric IRB', 'L3VNI', 'ESI', 'ethernet-segment', 'DF'], tags: ['EVPN', 'VXLAN', 'anycast gateway', 'VNI', 'VTEP', 'route-target', 'ESI'],
     sum: 'VXLAN 負責把第二層的訊框包起來送過第三層的網路；EVPN 是它的控制層，用 BGP 告訴每一台 VTEP「哪個 MAC、哪個 IP 在誰後面」。不必再靠泛洪學習，閘道也可以每一台 Leaf 都有。',
     body: [
       '只有 VXLAN、沒有控制層時，VTEP 只能把不認識的目的地送給所有的對端（flood and learn），和一台很大的交換器一樣會有廣播的問題。EVPN 讓 Leaf 一學到主機的 MAC 與 IP 就用 BGP 通告出去，其他的 Leaf 直接知道要封裝給誰。',
       '每個網段對應一個 VNI（第二層的 L2VNI）。跨網段的路由則是每個租戶（VRF）另外一個 L3VNI：封包在進來的 Leaf 就查好路由，用 L3VNI 送到對面的 Leaf，再送進目的的網段。',
+      '雙歸的另一種做法是 ESI 多重歸屬：兩台（最多四台）Leaf 的同一個 Port-channel 設一樣的 ethernet-segment 與 system-mac，下面的設備把它們當成同一個 LACP 對端。它們不需要 peer-link，用 Type-4 互相知道在同一個 ES 上、選出 DF 負責送廣播進 ES，用 Type-1 讓遠端知道這個 ES 從每一台都到得了（aliasing），一台壞了就整批撤回（mass withdrawal）。',
     ],
     fig: { type: 'table', head: ['路由類型', '內容', '用途'], rows: [['Type 2', 'MAC（可以帶 IP）', '主機在哪一台 VTEP 後面；ARP suppression 靠它'], ['Type 3', '這台 VTEP 參加了哪個 VNI', '廣播、不明單點、多播 (BUM) 要送給哪些 VTEP'], ['Type 5', 'IP 前綴', '外部的路由、彙總、沒有主機路由的網段'], ['Type 1 / 4', '乙太網段 (ESI) 的資訊', '一台伺服器接兩台 Leaf 的多重歸屬']] },
     pit: ['MTU：VXLAN 多了 50 bytes 的外層標頭，underlay 的 MTU 至少要 1550（通常直接開 9216）。少了它，大封包會靜靜地被丟掉。', 'L2VNI 通了、跨網段不通：L3VNI、VRF 的 route-target 或 anycast gateway 的 MAC 沒有每一台都一樣。', '閘道的 Vlan 介面放錯 VRF（vrf member）：整個網段進了別的租戶的路由表。', '共用服務的 VRF 只匯入了一個方向：封包到得了、回不來。', '兩台 Leaf 的 VLAN 對到不同的 VNI：各自看起來都正常，就是不通。', '只在一台 Leaf 上設閘道：其他機櫃的流量都要繞到那一台（這正是 anycast gateway 要解決的）。',

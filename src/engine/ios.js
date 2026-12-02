@@ -1457,6 +1457,17 @@ export function iosSession(getDev, getState, who = null) {
     ['vpc peer-link', () => vpcIf((pc) => { pc.peerLink = true; delete pc.vpc; })],
     ['vpc <n>', ([n]) => (+n >= 1 && +n <= 4096 ? vpcIf((pc) => { pc.vpc = +n; delete pc.peerLink; }) : err('用法：vpc <1-4096> 或 vpc peer-link'))],
     ['no vpc [...]', () => vpcIf((pc) => { delete pc.vpc; delete pc.peerLink; })],
+    // EVPN 的 ESI 多重歸屬：interface port-channel N → ethernet-segment <編號> → system-mac <MAC>
+    ['ethernet-segment <id>', ([id]) => {
+      if (!isNexus(dev())) return err('% Invalid command：ethernet-segment 是 NX-OS 的指令');
+      if (S.cur.some((t) => !t.po)) return err('% ethernet-segment 要在 interface port-channel <N> 底下設定');
+      if (!/^\d+$/.test(id) || +id < 1) return err('用法：ethernet-segment <ES 的編號>');
+      const r = onL2((pc) => { pc.es = { ...(pc.es || {}), id: +id }; });
+      if (r) return r;
+      enter('nxes', { ifs: S.cur });
+      return undefined;
+    }],
+    ['no ethernet-segment [...]', () => onL2((pc) => { delete pc.es; })],
     ['authentication port-control <x>', ([x]) => onL2((pc) => { pc.dot1x = 'auto'.startsWith(x.toLowerCase()); })],
     ['no authentication port-control [...]', () => onL2((pc) => { pc.dot1x = false; })],
     ['dot1x port-control <x>', ([x]) => onL2((pc) => { pc.dot1x = 'auto'.startsWith(x.toLowerCase()); })],
@@ -3336,6 +3347,16 @@ export function iosSession(getDev, getState, who = null) {
   };
   const viaBgp = (tok) => { const x = run(SUB.bgp, tok, []); return x.hit ? x.r : err(`% Invalid command（${tok.filter((w) => w !== 'neighbor').slice(-3).join(' ')}）`); };
   const SUB = {
+    // ESI：ethernet-segment 底下的 system-mac（兩台要一樣）
+    nxes: [
+      ['system-mac <mac>', ([m]) => {
+        const hex = String(m).toLowerCase().replace(/[^0-9a-f]/g, '');
+        if (hex.length !== 12) return err('用法：system-mac <MAC>，例如 system-mac 0000.0000.2011（同一個 ES 的兩台要一樣）');
+        for (const t of S.cur.ifs) if (t.pc && t.pc.es) t.pc.es.mac = hex.replace(/(.{4})(?=.)/g, '$1.');
+        return undefined;
+      }],
+      ['no system-mac [...]', () => { for (const t of S.cur.ifs) if (t.pc && t.pc.es) delete t.pc.es.mac; return undefined; }],
+    ],
     ...NXQ.sub,
     ...CTS.sub,
     ...NXE.sub,
@@ -5592,6 +5613,7 @@ export function runningConfig(state, dev) {
   // NX-OS：feature 與 vPC domain
   const feats = Object.keys(dev.features || {}).filter((k) => dev.features[k]).sort();
   if (dev.nvEvpn) o.push('nv overlay evpn');
+  if (dev.esiMh) o.push('evpn esi multihoming');
   if (feats.length) o.push(...feats.map((f) => `feature ${f}`), '!');
   else if (dev.nvEvpn) o.push('!');
   if (dev.anycastMac) o.push(`fabric forwarding anycast-gateway-mac ${dotMac(dev.anycastMac)}`, '!');
@@ -6057,8 +6079,8 @@ export function runningConfig(state, dev) {
   // Port-channel 介面：NX-OS 的 vpc N / vpc peer-link（設定在成員埠上，這裡集中寫在 interface port-channel 底下）
   if (dev.sw) {
     const pos = new Map();
-    for (const pc of Object.values(dev.sw.ports)) if (+pc.lag > 0 && (pc.vpc || pc.peerLink)) pos.set(+pc.lag, pc);
-    for (const [n, pc] of [...pos.entries()].sort((a, b) => a[0] - b[0])) o.push(`interface port-channel${n}`, pc.peerLink ? ' vpc peer-link' : ` vpc ${+pc.vpc}`, '!');
+    for (const pc of Object.values(dev.sw.ports)) if (+pc.lag > 0 && (pc.vpc || pc.peerLink || pc.es)) pos.set(+pc.lag, pc);
+    for (const [n, pc] of [...pos.entries()].sort((a, b) => a[0] - b[0])) o.push(`interface port-channel${n}`, ...(pc.peerLink ? [' vpc peer-link'] : pc.vpc ? [` vpc ${+pc.vpc}`] : []), ...(pc.es ? [` ethernet-segment ${pc.es.id}`, ...(pc.es.mac ? [`  system-mac ${pc.es.mac}`] : [])] : []), '!');
   }
   for (const i of dev.ifaces.filter((x) => x.bind.t === 'svi')) {
     if (!i.ip && dev.kind === 'mswitch') continue;

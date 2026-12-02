@@ -40,11 +40,11 @@
 //          ND suppression、advertise-pip；feature fabric forwarding 可以打（照文件 Nexus 9000 不需要）。
 import { isNexus } from './mtu.js';
 
-export const NXEV_PROMPT = { evpn: '(config-evpn)#', evpnvni: '(config-evpn-evi)#', nxbgpevpn: '(config-router-af)#', nxbgpnbrevpn: '(config-router-neighbor-af)#' };
+export const NXEV_PROMPT = { nxes: '(config-if-es)#', evpn: '(config-evpn)#', evpnvni: '(config-evpn-evi)#', nxbgpevpn: '(config-router-af)#', nxbgpnbrevpn: '(config-router-neighbor-af)#' };
 /** exit 回到哪一層 */
 export const NXEV_EXIT = { evpnvni: ['evpn', () => null], nxbgpevpn: ['bgp', () => null], nxbgpnbrevpn: ['nxbgpnbr', (c) => c] };
 /** 這一層不認得的指令往哪一層找（貼設定的時候，neighbor 的 address-family 後面接著的是下一個 neighbor） */
-export const NXEV_UP = { evpnvni: ['evpn', () => null], nxbgpevpn: ['bgp', () => null], nxbgpnbrevpn: ['bgp', () => null] };
+export const NXEV_UP = { nxes: ['if', (c) => c.ifs], evpnvni: ['evpn', () => null], nxbgpevpn: ['bgp', () => null], nxbgpnbrevpn: ['bgp', () => null] };
 export const NXEV_HELP = {
   evpn: ['vni <VNI> l2（這個 VNI 的 EVPN 實例：底下設定 rd 與 route-target）', 'no vni <VNI> l2'],
   evpnvni: ['rd auto | rd <Router ID:編號>', 'route-target import | export | both auto（AS:VNI，每台的 AS 都一樣才對得上）', 'route-target import | export | both <AS:編號>（每台 Leaf 的 AS 不一樣時，手動指定同一個值）'],
@@ -126,6 +126,9 @@ export function nxevCommands({ dev, err, S, enter, colonMac }) {
     config: [
       ['nv overlay evpn', () => { if (!isNexus(dev())) return err(NOT_NX); dev().nvEvpn = true; return undefined; }],
       ['no nv overlay evpn', () => { nxevOff(dev()); }],
+      // ESI 多重歸屬（vpc.js 的 esOf / esBlocks）
+      ['evpn esi multihoming', () => { if (!isNexus(dev())) return err(NOT_NX); dev().esiMh = true; return undefined; }],
+      ['no evpn esi multihoming', () => { delete dev().esiMh; return undefined; }],
       ['fabric forwarding anycast-gateway-mac <mac>', ([mac]) => {
         if (!isNexus(dev())) return err(NOT_NX);
         const m = colonMac(mac);

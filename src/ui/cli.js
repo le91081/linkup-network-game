@@ -1,4 +1,5 @@
 // IOS 風格的 CLI：用 show 指令查看狀態；configure terminal 之後可以直接用指令修改設定
+import { esOf, esMembers } from '../engine/vpc.js';
 import { macsecSummaryLines, mkaSessionLines, sgtMapLines, permLines, counterLines } from '../engine/cts.js';
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, parseMask, netOf } from '../engine/ip.js';
@@ -1004,6 +1005,23 @@ const SHOW = {
   'show system mode': (st, d) => showSystemMode(st, d),
   'show nve peers': (st, d) => showNvePeers(st, d),
   'show nve vni': (st, d) => showNveVni(st, d),
+  // ESI 多重歸屬：每個 ES 的成員、誰是 DF
+  'show nve ethernet-segment': (st, d) => {
+    if (!d.esiMh) return ['（沒有 evpn esi multihoming）'];
+    const seen = new Set(), o = [];
+    for (const [pid, pc] of Object.entries((d.sw && d.sw.ports) || {})) {
+      const es = esOf(d, pid);
+      if (!es || seen.has(pc.lag)) continue;
+      seen.add(pc.lag);
+      const m = esMembers(st, es), me = m.find((x) => x.dev === d.id), lag = (d.rt.lag || {})[pid];
+      o.push(`ESI: 03${es.mac.split('.').join('')}${(+es.id).toString(16).padStart(6, '0')}（type 3：system-mac + ES 編號）`,
+        `   Parent interface: port-channel${pc.lag}`, `  ES State: ${me ? 'Up' : 'Down'}`, `  Port-channel state: ${lag && lag.state === 'bundled' ? 'Up' : 'Down'}`,
+        `  NVE Interface: nve1`, `   NVE State: ${d.rt.nve && d.rt.nve.up ? 'Up' : 'Down'}`, '   Host Learning Mode: control-plane',
+        `  DF: ${m.length ? (m[0].dev === d.id ? 'this VTEP' : st.devices[m[0].dev].name) : '-'}`,
+        `  Active VTEPs: ${m.map((x) => `${fmtIp(x.ip)}${x.dev === d.id ? '*' : ''}`).join(', ') || '-'}`, '');
+    }
+    return o.length ? o : ['（沒有任何 Port-channel 設了 ethernet-segment 與 system-mac）'];
+  },
   'show nve vni ingress-replication': (st, d) => showNveIr(st, d),
   'show nve interface': (st, d) => showNveInterface(st, d, false),
   'show nve interface nve1': (st, d) => showNveInterface(st, d, false),

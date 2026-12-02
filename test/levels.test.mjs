@@ -8945,6 +8945,38 @@ console.log('\n八卡 GPU 節點（XE9680）與三相 PDU 的每一相電流');
   }
 }
 
+console.log('\nEVPN 的 ESI 多重歸屬：ethernet-segment、system-mac、DF 與 split horizon');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { esMembers } = await import('../src/engine/vpc.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l221');
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const conf = (s, id, ...ls) => { const S = iosSession(() => s.devices[id], () => s); const out = ['enable', 'configure terminal', ...ls, 'end'].map((l) => S.exec(l).out.join('\n')).join('\n'); settle(s); return out; };
+  const show = (s, id, cmd) => { const out = []; const S = iosSession(() => s.devices[id], () => s); S.exec('enable'); iosRun({ state: s }, id, S, cmd, (l) => out.push(l)); return out.join('\n'); };
+  {
+    const s = lv.setup(); settle(s);
+    ok(ev(s) === '00110' && /不同的對端/.test(s.devices.acc.rt.lag['Gi0/11'].why), '開場：兩台 Leaf 各報自己的 LACP 身分，ACC 的 Port-channel 起不來，Client 連不到伺服器');
+    conf(s, 'l1', 'evpn esi multihoming', 'interface port-channel 10', 'ethernet-segment 2011', 'system-mac 0000.0000.2011');
+    ok(ev(s) === '00110', '只設 Leaf-1：兩邊的身分還是不一樣');
+    conf(s, 'l2', 'evpn esi multihoming', 'interface port-channel 10', 'ethernet-segment 2011', 'system-mac 0000.0000.2012');
+    ok(ev(s) === '00110', 'Leaf-2 的 system-mac 打錯（…2012）：還是兩個不同的對端');
+    conf(s, 'l2', 'interface port-channel 10', 'ethernet-segment 2011', 'system-mac 0000.0000.2011');
+    const m = esMembers(s, { id: 2011, mac: '0000.0000.2011' }), g = show(s, 'l2', 'show nve ethernet-segment');
+    ok(ev(s) === '11111' && m.length === 2 && m[0].dev === 'l1' && /DF: Leaf-1/.test(g) && /Active VTEPs: 10\.255\.1\.1, 10\.255\.1\.2\*/.test(g), '兩台一樣：ACC 兩條都綁起來、五個目標通過；Leaf-1（VTEP 位址小）是 DF');
+    const r = sim.runObjective(s, lv.objectives[0]);
+    ok(r.pass && !r.log.some((l) => /迴圈|storm/.test(l.text)), 'Client 的廣播（ARP）經過 VXLAN 送到兩台 Leaf，只有 DF 送進 ES：ACC 不會收到兩份，沒有迴圈');
+    ok(/interface port-channel10\n ethernet-segment 2011\n  system-mac 0000\.0000\.2011/.test(runningConfig(s, s.devices.l1).join('\n')) && /^evpn esi multihoming$/m.test(runningConfig(s, s.devices.l1).join('\n')), 'running-config：evpn esi multihoming 與 port-channel 底下的 ethernet-segment / system-mac');
+    ok(/ethernet-segment 要在 interface port-channel/.test(conf(s, 'l1', 'interface ethernet 1/2', 'ethernet-segment 5')), 'ethernet-segment 只能設在 Port-channel 底下');
+  }
+  {
+    const s = lv.setup(); lv.solve(s); settle(s);
+    ok(ev(s) === '11111', '解法：兩台都 evpn esi multihoming、ethernet-segment 2011、system-mac 0000.0000.2011');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

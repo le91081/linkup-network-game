@@ -97,8 +97,34 @@ export function vpcDown(state, d, n) {
  * Port-channel 協商用的「這一端是誰」：vPC 的成員埠，兩台 Nexus 報出同一個身分（vPC 的系統 MAC），下面那台就把兩條綁在一起
  * 不是 vPC（或 vPC 不能用）就用設備自己
  */
+// ── EVPN 的 ESI 多重歸屬（不用 peer-link 的另一種做法）──
+// 設定：evpn esi multihoming（全域）；interface port-channel N → ethernet-segment <ES 編號> → system-mac <MAC>（成員埠的 pc.es = { id, mac }）
+// 兩台 Leaf 的同一個 Port-channel 設一樣的 ES 編號與 system-mac：對下面那台來說是同一個 LACP 的對端，兩條線都在用。
+// 兩台之間不靠 peer-link，靠 EVPN：同一個 ES 的成員裡選一台 DF（這裡用 VTEP 位址最小的那台）負責把從 VXLAN 收到的廣播送進 ES；
+// 從同一個 ES 的另一台 VTEP 收到的廣播不再送進 ES（split horizon），不然下面的交換器會收到兩份
+export const esOf = (d, pid) => { const pc = d.sw && d.sw.ports[pid]; return pc && pc.es && pc.es.mac && d.esiMh && +pc.lag > 0 ? pc.es : null; };
+/** 同一個 ES 的成員（nve 起來的 VTEP）：[{ dev, ip, pid }]，依 VTEP 位址排序（第一個是 DF） */
+export function esMembers(state, es) {
+  const out = [];
+  for (const x of Object.values(state.devices)) {
+    if (!x.sw || !x.esiMh || (state.down || {})[x.id] || !(x.rt && x.rt.nve && x.rt.nve.up)) continue;
+    const pid = Object.keys(x.sw.ports).find((p) => { const e = esOf(x, p); return e && e.id === es.id && e.mac === es.mac && state.rt.links[x.id + ':' + p]; });
+    if (pid) out.push({ dev: x.id, ip: x.rt.nve.ip, pid });
+  }
+  return out.sort((a, b) => (a.ip >>> 0) - (b.ip >>> 0));
+}
+/** 從 VXLAN 收進來的廣播要不要送進這個 ES 埠：不是 DF 不送；來源是同一個 ES 的另一台也不送（split horizon） */
+export function esBlocks(state, d, pid, srcVtep) {
+  const es = esOf(d, pid);
+  if (!es) return false;
+  const m = esMembers(state, es);
+  if (m.some((x) => x.dev === srcVtep)) return true;
+  return !!m.length && m[0].dev !== d.id;
+}
 export function lagIdentity(state, d, pid) {
   const pc = d.sw.ports[pid], n = +pc.vpc;
+  const es = esOf(d, pid);
+  if (es) return `es:${es.id}:${es.mac}`; // ESI：同一個 ES 的成員報出同一個身分（system-mac）
   if (!(n > 0) || !vpcOn(d) || !d.rt.vpc || !d.rt.vpc.peer || d.rt.vpc.bad[n]) return `${d.id}#${pc.lag}`;
   if (!d.rt.vpc.peerLink) return `${d.id}#${pc.lag}`; // peer-link 斷了：各自是各自（另一台的 vPC 若被暫停就只剩這邊）
   const pair = [d.id, d.rt.vpc.peer].sort().join('+');

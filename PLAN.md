@@ -56,7 +56,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 6. VPN 與廣域網路 | 13 | 0 | 0 | 0 |
 | 7. 無線網路 | 12 | 0 | 0 | 0 |
 | 8. IPv6 | 10 | 0 | 0 | 0 |
-| 9. 高可用 | 14 | 0 | 0 | 0 |
+| 9. 高可用 | 15 | 0 | 0 | 0 |
 | 10. 時間、效能與流量 | 12 | 0 | 0 | 0 |
 | 11. 設備管理與維運 | 18 | 0 | 0 | 0 |
 | 12. 自動化、雲端與虛擬化 | 6 | 0 | 0 | 0 |
@@ -64,7 +64,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **225** | **0** | **0** | **5** |
+| **合計** | **226** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -76,7 +76,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- |
 | VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
 | 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界）；Python 腳本的關卡 | 對應 ENCOR 1.3、6.1 與 CCIE 2.1；知識庫已經有文章 |
-| 資料中心 | EVPN 的 multihoming (ESI)、multi-site、帶 L3VNI 的主機路由；UCS 與 Intersight、Fibre Channel（VSAN、zoning、NPV）、ACI、Nexus Dashboard | VXLAN、EVPN、L3VNI 已經有（21-4、21-5、22-8）；後四項是 DCCOR 的運算、儲存網路與 ACI 條目 |
+| 資料中心 | EVPN 的 multi-site、帶 L3VNI 的主機路由；UCS 與 Intersight、Fibre Channel（VSAN、zoning、NPV）、ACI、Nexus Dashboard | VXLAN、EVPN、L3VNI 已經有（21-4、21-5、22-8）；後四項是 DCCOR 的運算、儲存網路與 ACI 條目 |
 | 工程品質 | 依章節延遲載入 | — |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
@@ -255,6 +255,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 物件追蹤與 IP SLA | ✅ | `track` 物件（介面的線路協定、IP SLA 的可達性）；`standby` / `vrrp … track … decrement`；靜態路由的 `track`；IP SLA icmp-echo（source-interface、frequency，依探測的節拍才發現變化，沒有 `start-time now` 會停在 pending）；`show track`、`show ip sla statistics`；網際網路設備可以模擬「業者骨幹故障」 | 7-5、8-7 |
 | BFD | ✅ | `bfd interval … min_rx … multiplier …`、OSPF 的 `bfd all-interfaces` / `ip ospf bfd`、BGP 的 `fall-over bfd`；兩端都要設；中間隔著交換器時一秒內發現鄰居失聯；`show bfd neighbors`。另有 OSPF fast hello（`dead-interval minimal hello-multiplier`） | 8-8 |
 | 堆疊、MLAG / vPC | ✅ | Catalyst 9300 的堆疊（StackWise-480）：兩台成員是一台交換器（埠名稱 Gi2/0/1、一份設定、一個 STP bridge），Active / Standby / Removed 的角色、優先權（`switch N priority`，特權模式、不在 running-config）、選 Active（優先權 → MAC，不搶回，整個堆疊重新開機才重選）、成員故障時它的埠全部斷線、Standby 接手 (SSO)、堆疊線（Full / Half ring）、跨成員的 EtherChannel；`show switch [detail \| stack-ports]`、`show redundancy`、`show inventory`、running-config 的 `switch N provision`；「堆疊」分頁、故障演練的 `member`。Nexus 的 vPC：`feature vpc`、`vpc domain`（`peer-keepalive destination … source … vrf …`、`role priority`、`peer-gateway`、`auto-recovery`）、`interface port-channel N` → `vpc N` / `vpc peer-link`；兩台報出同一個 LACP 身分，下面的 Port-channel 跨兩台；vPC 編號與成員埠設定的一致性檢查（secondary 暫停）；peer-link 斷線時 keepalive 通 → secondary 暫停 vPC、不通 → dual-active；從 peer-link 收到的不送往兩邊都在用的 vPC；`show vpc [brief \| peer-keepalive]`、`show port-channel summary`、running-config | 4-9、8-13 |
+| EVPN 的 ESI 多重歸屬 | ✅ | `evpn esi multihoming`、`interface port-channel N` → `ethernet-segment <編號>` → `system-mac <MAC>`：同一個 ES 的 Leaf 報出同一個 LACP 身分，下面的交換器兩條都綁起來，不需要 peer-link；DF（VTEP 位址最小的成員）才把 VXLAN 收到的廣播送進 ES，從同一個 ES 的另一台收到的不再送回去（split horizon）；`show nve ethernet-segment`（ESI、DF、Active VTEPs） | 21-7 |
 | 防火牆 HA | ✅ | FortiGate 的 FGCP Active-Passive：heartbeat 介面直接對接、群組名稱 / ID / 密碼與型號、版本要一致；選主要機依監控的介面 → HA uptime → priority → 序號（override enable 時 priority 在 uptime 前面）；主要機同步設定（priority、override、名稱除外）、主要機的介面用虛擬 MAC、次要機的資料介面不運作；session-pickup 同步連線表；heartbeat 斷了兩台都當主要機 (split brain)；`config system ha`、`get system ha status`、圖形介面的 HA 分頁 | 8-10 |
 | GLBP | ✅ | AVG 選舉（同 HSRP，preempt 預設關）、最多四台 AVF 各一個虛擬 MAC（0007.b400.XXYY）、round-robin / host-dependent、AVF 失聯 10 秒後由其他 AVF 接手；`show glbp brief` | 8-9 |
 | GLBP 的權重 | ✅ | `glbp <群組> load-balancing weighted`（AVG 依權重比例發虛擬 MAC）、`glbp <群組> weighting <最大值> [lower <n>] [upper <n>]`、`glbp <群組> weighting track <物件> [decrement <n>]`：權重掉到 lower 以下就不再轉送自己的虛擬 MAC、立刻交給別的 AVF，回到 upper 以上才拿回來（lower 預設 1）；`show glbp`（Weighting、thresholds、每個 Forwarder 由誰轉送）；介面卡片的權重、門檻與權重的追蹤 | 8-16 |
@@ -400,7 +401,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 220 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 221 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -424,7 +425,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 18 封包實驗室 | 5 | 18-1 信封換了幾次？、18-2 交換器怎麼知道往哪送？、18-3 廣播會傳到哪裡？、18-4 敲門的三個步驟、18-5 外面看到的你是誰？ |
 | 19 進階實作 | 9 | 19-1 多一台路由器，要多打五條 neighbor、19-2 備援線路比主線還忙、19-3 一台更新伺服器，兩家客戶都要用、19-4 兩台核心各做各的、19-5 兩條專線，只有慢的那條在跑、19-6 兩個路由協定、兩個交界、19-7 鏡像埠上，要看的封包一個都沒有、19-8 核心一被掃，SSH 就進不去、19-9 4G 備援照流量計費，平常要關著 |
 | 20 專家情境 | 2 | 20-1 接手的第一天：六張工單、20-2 業者的夜班：骨幹上的四張工單 |
-| 21 大型資料中心 | 6 | 21-1 只用到一台 Spine、21-2 機櫃塞滿之後、21-3 維護一台 Spine，一條連線都不能斷、21-4 兩個機櫃要同一個網段、21-5 閘道跟著虛擬機走、21-6 一次上線八台 Leaf |
+| 21 大型資料中心 | 7 | 21-1 只用到一台 Spine、21-2 機櫃塞滿之後、21-3 維護一台 Spine，一條連線都不能斷、21-4 兩個機櫃要同一個網段、21-5 閘道跟著虛擬機走、21-6 一次上線八台 Leaf、21-7 拿掉 peer-link 之後，伺服器只剩一條線 |
 | 22 AI 資料中心 | 9 | 22-1 Rail 接錯了、22-2 一台 GPU 伺服器，四張網路、22-3 訓練一跑就掉速、22-4 八條大象流，擠在兩條線上、22-5 400G 的線，三公尺就到頂、22-6 一櫃四十千瓦、22-7 檢查點一寫，訓練就停住、22-8 兩個團隊共用一個叢集、22-9 八卡機上線，PDU 才用三成就跳了 |
 
 目前沒有規劃中的關卡。要加新關卡時，引擎得先有對應的功能（方向見「還可以做的」）；補進既有章節的關卡要排在那一章的最後（`src/levels/index.js` 最後才放進清單），前面的編號才不會變。
@@ -501,12 +502,13 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 48 | MACsec（MKA 的預先共用金鑰、must-secure）與 TrustSec（SGT 分類、inline tagging、SGACL） | 6-27 | 「還可以做的」網路安全的最後一項；補上 ENCOR 5.4.d 與 DCCOR 5.1.e |
 | 49 | GLBP 的權重（weighted、weighting track、lower / upper 門檻）；FortiGate 叢集：heartbeat 經過交換器、保留的管理介面、Active-Active 與 Threat Protection 的上限 | 8-16、8-17 | 「還可以做的」高可用的前兩項；兩關都是「備援設好了，壞的時候卻沒照預期」 |
 | 50 | 三相 PDU 的每一相電流與插座、八卡 GPU 節點（Dell XE9680，八條 rail、六個電源供應器） | 22-9 | 「還可以做的」高可用的最後一項（逐個插座的電流）與資料中心的八卡機型 |
+| 51 | EVPN 的 ESI 多重歸屬（ethernet-segment、system-mac、DF、split horizon、`show nve ethernet-segment`） | 21-7 | 「還可以做的」資料中心的第一項；vPC 之外的另一種雙歸，DCCOR 與實務上的新設計都用得到 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 
 第 4 章的資料中心停在「一對 Spine、幾台 Leaf、OSPF」。這一節把它往兩個方向延伸：**規模**（幾百台交換器的 Clos 架構怎麼設計、怎麼自動化、怎麼維護）與 **AI / GPU 叢集**（為了 RDMA 而生的無損乙太網路、rail 的接法、400G 的線、一櫃幾十 kW 的電）。這兩塊是現在資料中心網路變化最快、也最缺人的地方。
 
-兩章共 15 關、知識庫的十六篇文章與下面列的引擎功能都已經完成（第 27 到 37 階段）。這一節留作設計的依據，以及查證過的語法與輸出格式的紀錄。
+兩章共 16 關、知識庫的十六篇文章與下面列的引擎功能都已經完成（第 27 到 37 階段）。這一節留作設計的依據，以及查證過的語法與輸出格式的紀錄。
 
 ### 設計原則
 
@@ -526,6 +528,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 21-4 兩個機櫃要同一個網段 | 資料庫叢集的 DB-1、DB-2 要在同一個網段，但在不同的 Leaf 底下。Leaf-1 的 VXLAN 已經設好；Leaf-2 什麼都還沒有，而且它的 loopback0 沒有發布進 BGP；fabric 的線都是 MTU 1500 | 照 Leaf-1 把 Leaf-2 設起來（feature、vn-segment、interface nve1、member vni、peer-ip）；show nve peers 說出對端為什麼沒起來；Leaf 的 loopback 要發布進 underlay；封裝多 50 位元組，fabric 四台都要開 mtu 9216（小封包會通、大封包被丟）。兩題觀察題（Spine 看到的目的位址、underlay 的 MTU 至少多少） | VXLAN 的 VTEP 與對端（engine/vxlan.js）、第二層的泛洪跨過 NVE、MTU 檢查加上外層的 50、NX-OS 的 nve 指令與 show nve、封包檢視的外層 |
 | 21-5 閘道跟著虛擬機走 | fabric 已經跑 BGP EVPN。Web-VM 上週從一號機櫃搬到二號機櫃，閘道（Vlan10、Vlan20）還只在 Leaf-1 上：它到同一台 Leaf 底下的 DB-1 要繞到 Leaf-1 再回來。新上線的 Leaf-3 的 route-target 還是 auto（65103:<VNI>），鄰居是 Established、路由是 0 | EVPN 的控制層（Type-3 是「我有這個 VNI」、Type-2 是「這個 MAC 在我後面」）、overlay 的 BGP 建在 loopback 之間、Spine 要 retain route-target all 與 next-hop unchanged、route-target 決定誰匯入誰（每台 Leaf 一個 AS 時 auto 對不上）；閘道只有一台時流量繞路、anycast gateway 讓每台 Leaf 用同一個 IP 與虛擬 MAC 就地當閘道；Leaf-1 停掉時別的機櫃照樣通。兩題觀察題（開場封包怎麼走、主機看到的閘道 MAC 是哪一個）。symmetric IRB 與 Type-5 留給 22-8 | BGP EVPN（engine/evpn.js、nxevpn.js）、BGP 的鄰居可以建在 BGP 學到的路上、anycast gateway、ARP suppression、show bgp l2vpn evpn 與 show l2route |
 | 21-6 一次上線八台 Leaf | 新的一排機櫃到貨：八台 Leaf 只有 ZTP 給的管理位址。控制主機上有同事寫好、但沒跑過的 Ansible：inventory 裡 leaf7 的位址打錯、範本少了 maximum-paths（在遊戲裡排在 21-6） | 設定由資料與範本產生（能算出來的值不要手打第二次）；--check / --diff 先看會改什麼；第一次只套一台（金絲雀），validate.yml 用 show 的輸出自動驗證；範本的錯會出現在每一台；再跑一次應該 changed=0。兩題觀察題（--check 之後設備改了嗎、範本的錯和手動的錯差在哪） | Jinja2 範本（engine/jinja.js）、階層式設定的比對、cisco.nxos 的 nxos_config / nxos_command / nxos_facts、變數檔、until / retries、控制主機上多個檔案、執行紀錄（有沒有先 --check、第一次套用幾台） |
+| 21-7 拿掉 peer-link 之後，伺服器只剩一條線 | 新的規範不用 vPC：機櫃交換器雙歸到兩台 Leaf，Port-channel 起不來（兩台各報自己的 LACP 身分） | ESI 多重歸屬：同一個 ethernet-segment 與 system-mac；DF 與 split horizon；和 vPC 的比較 | ESI 的 LACP 身分、DF 與 split horizon、`show nve ethernet-segment` |
 
 ### 第 22 章：AI 資料中心（GPU 叢集）
 

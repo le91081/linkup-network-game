@@ -49,7 +49,7 @@ npm run build    # 輸出到 dist/
 | 18 封包實驗室 | 5 | 觀察題：封裝、MAC 學習、廣播網域、TCP 交握、NAT |
 | 19 進階實作 | 9 | CCNP 等級：route reflector、BGP 流量工程、MPLS extranet、EIGRP、雙向重分配、RSPAN、CoPP、EEM |
 | 20 專家情境 | 2 | 多張工單的總驗收：企業骨幹、服務供應商骨幹 |
-| 21 大型資料中心 | 6 | eBGP underlay、超額訂閱、不中斷的維護、VXLAN、BGP EVPN、Ansible 範本 |
+| 21 大型資料中心 | 7 | eBGP underlay、超額訂閱、不中斷的維護、VXLAN、BGP EVPN、Ansible 範本、ESI 多重歸屬 |
 | 22 AI 資料中心 | 9 | rail 的接法、四張網路、無損乙太網路、ECMP 雜湊、400G 的線、電力、儲存網路、多租戶、三相 PDU |
 
 ## 學習工具

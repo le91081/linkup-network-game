@@ -82,7 +82,7 @@ export const PATHS = [
     steps: [
       { t: '機房的實體', d: '光纖、收發器、breakout、雙電源、UPS', ids: ['l11', 'l30', 'l115', 'l128', 'l125', 'l157'] },
       { t: '架構與備援', d: 'Spine-Leaf、vPC、堆疊、Jumbo Frame、負載平衡', ids: ['l12', 'l155', 'l153', 'l75', 'l152'] },
-      { t: '大型機房與 GPU 叢集', d: '用 eBGP 當 underlay 的 Clos 架構、每一條上行都要用到、超額訂閱與加上行、維護一台 Spine 之前先把流量引走、用 VXLAN 讓兩個機櫃在同一個網段、BGP EVPN 與每台 Leaf 都是閘道；GPU 叢集的四張網路、rail 的接法、RDMA 需要的無損乙太網路（PFC 與 ECN）、大象流遇上 ECMP 的雜湊，寫 checkpoint 的儲存網路，以及兩個團隊共用一個叢集時怎麼用 VRF 隔開', ids: ['l191', 'l196', 'l199', 'l202', 'l203', 'l201', 'l192', 'l193', 'l194', 'l195', 'l198', 'l197', 'l220', 'l200', 'l204'] },
+      { t: '大型機房與 GPU 叢集', d: '用 eBGP 當 underlay 的 Clos 架構、每一條上行都要用到、超額訂閱與加上行、維護一台 Spine 之前先把流量引走、用 VXLAN 讓兩個機櫃在同一個網段、BGP EVPN 與每台 Leaf 都是閘道；GPU 叢集的四張網路、rail 的接法、RDMA 需要的無損乙太網路（PFC 與 ECN）、大象流遇上 ECMP 的雜湊，寫 checkpoint 的儲存網路，以及兩個團隊共用一個叢集時怎麼用 VRF 隔開', ids: ['l191', 'l196', 'l199', 'l202', 'l203', 'l221', 'l201', 'l192', 'l193', 'l194', 'l195', 'l198', 'l197', 'l220', 'l200', 'l204'] },
       { t: '虛擬化', d: 'vSwitch、NIC teaming、vMotion、VRF、容器', ids: ['l70', 'l151', 'l160', 'l158', 'l72', 'l73'] },
       { t: '公有雲', d: 'VPC、子網路、安全群組、負載平衡、Transit Gateway、Terraform', ids: ['l60', 'l61', 'l109', 'l110', 'l112'] },
     ],
