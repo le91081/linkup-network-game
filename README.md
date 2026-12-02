@@ -25,17 +25,17 @@ npm run build    # 輸出到 dist/
 
 ## 內容
 
-22 章 206 關，從家裡的第一條網路線到 GPU 叢集。每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 227 關，從家裡的第一條網路線到 GPU 叢集。每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 主題 |
 | --- | --- | --- |
 | 1 家用網路 | 5 | 接線與 IP、交換器、DHCP、PPPoE / NAT / DNS、連接埠轉發與兩層 NAT |
 | 2 小型辦公室 | 6 | 固定 IP、VLAN、Trunk、跨 VLAN 路由、IOS 與 RouterOS 的撥接與 NAT |
 | 3 企業網路 | 7 | 防火牆政策與 DMZ、靜態路由、靜態 NAT 與位址池、hairpin、郵件、DNS 轉送器 |
-| 4 資料中心 | 11 | ToR 與 SVI、Spine-Leaf、光纖與收發器、Jumbo Frame、電力與 UPS、breakout、負載平衡器、vPC、Fibre Channel |
+| 4 資料中心 | 12 | ToR 與 SVI、Spine-Leaf、光纖與收發器、Jumbo Frame、電力與 UPS、breakout、負載平衡器、vPC、Fibre Channel、UCS |
 | 5 無線網路 | 7 | SSID 與加密、PoE 與頻道、訪客網路、頻道寬度與 DFS、6 GHz、入口網頁、mesh |
 | 6 網路安全 | 27 | DHCP Snooping、Port Security、ACL、DAI、802.1X、VLAN hopping、Private VLAN、ZBF、NGFW、DoS、DNSSEC、DoH 與沙箱、郵件過濾、Flowspec、MACsec 與 TrustSec |
-| 7 VPN 與廣域備援 | 19 | IPsec、SSL-VPN、雙線路備援、GRE / VTI / DMVPN、NAT-T、SD-WAN、MPLS L3VPN、Metro Ethernet |
+| 7 VPN 與廣域備援 | 20 | IPsec、SSL-VPN、雙線路備援、GRE / VTI / DMVPN、NAT-T、SD-WAN、MPLS L3VPN、Metro Ethernet、Cisco SD-WAN |
 | 8 高可用與進階路由 | 17 | STP、EtherChannel、HSRP / VRRP / GLBP、DHCP Relay、OSPF、VLSM、BFD、防火牆 HA、MST、堆疊、UDLD、GLBP 的權重、FortiGate Active-Active |
 | 9 IPv6 | 12 | 位址與 SLAAC、雙協定、DHCPv6、OSPFv3、EIGRP for IPv6、RIPng、IPv6 ACL、RA Guard、Prefix Delegation、NAT64 |
 | 10 故障排除 | 17 | 網路已經設定好但被改壞了：IP 衝突、Trunk、路由與 NAT、雙工、OSPF 鄰居、STP、VPN、DNS、廣播風暴、VTP（版本 3、pruning）、Junos、AOS-CX、Wi-Fi |
@@ -43,18 +43,18 @@ npm run build    # 輸出到 dist/
 | 12 語音與 QoS | 5 | IP 電話、語音 VLAN、LLQ 與整形、PoE 預算、網路攝影機 |
 | 13 進階路由 | 15 | OSPF 多區域與 stub / NSSA、網路類型（point-to-multipoint）、eBGP 與 iBGP、重分配、政策路由、VRF、EIGRP（stub、named mode、stuck in active）、RIP、PIM |
 | 14 無線控制器與無線環境 | 7 | CAPWAP、牆面衰減、漫遊、控制器備援、FlexConnect、Wi-Fi 7 |
-| 15 網路自動化 | 6 | RESTCONF、Ansible、Catalyst Center、NETCONF、範本、用 Git 管理設定 |
+| 15 網路自動化 | 7 | RESTCONF、Ansible、Catalyst Center、NETCONF、範本、用 Git 管理設定、Python |
 | 16 雲端網路 | 5 | VPC、安全群組與網路 ACL、負載平衡器、peering 與 Transit Gateway、Terraform |
 | 17 虛擬化 | 6 | vSwitch、VRF、Docker、NIC teaming、vMotion |
 | 18 封包實驗室 | 5 | 觀察題：封裝、MAC 學習、廣播網域、TCP 交握、NAT |
 | 19 進階實作 | 9 | CCNP 等級：route reflector、BGP 流量工程、MPLS extranet、EIGRP、雙向重分配、RSPAN、CoPP、EEM |
 | 20 專家情境 | 2 | 多張工單的總驗收：企業骨幹、服務供應商骨幹 |
-| 21 大型資料中心 | 7 | eBGP underlay、超額訂閱、不中斷的維護、VXLAN、BGP EVPN、Ansible 範本、ESI 多重歸屬 |
+| 21 大型資料中心 | 9 | eBGP underlay、超額訂閱、不中斷的維護、VXLAN、BGP EVPN、Ansible 範本、ESI 多重歸屬、Nexus Dashboard、multi-site |
 | 22 AI 資料中心 | 9 | rail 的接法、四張網路、無損乙太網路、ECMP 雜湊、400G 的線、電力、儲存網路、多租戶、三相 PDU |
 
 ## 學習工具
 
-- **知識庫**（K 鍵）：193 則觀念與技術的說明，分 12 類；關卡文字裡的名詞可以直接點開，每一關列出會用到的觀念。
+- **知識庫**（K 鍵）：203 則觀念與技術的說明，分 12 類；關卡文字裡的名詞可以直接點開，每一關列出會用到的觀念。
 - **題庫**：293 題觀念題加上隨機的子網路計算題；答錯的進錯題本，照間隔重複排程。
 - **證照地圖**：CCNA、Network+、Security+、CCNP ENCOR / ENARSI、CCIE Enterprise Infrastructure、CCNP Data Center (DCCOR) 的條目對應到關卡，看得到進度與缺口。
 - **學習路線**：九條依目的排好順序的路線（新手入門、CCNA 重點、故障排除實戰、資料中心與雲端…）。
