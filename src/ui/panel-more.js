@@ -311,7 +311,12 @@ export function mailServerTab(ctx, body) {
   const m = dev.mail;
   body.append(h('p', { class: 'tip', text: `網域 ${m.domain}。員工的電腦用 TCP 587 把信交給這台；寄到別的網域時，這台查收件人網域的 MX，再用 TCP 25 交給對方。外面寄進來的信，要能從網際網路連到這台的 TCP 25（MX 指向的公用位址）。` }));
   const card = h('div', { class: 'card' }, cardHead('信箱'));
-  for (const u of m.users || []) card.append(h('div', { class: 'line' }, h('b', { text: `${u}@${m.domain}` }), h('span', { class: 'muted', text: `${((m.boxes || {})[u] || []).length} 封` })));
+  for (const u of m.users || []) {
+    const box = (m.boxes || {})[u] || [];
+    card.append(h('div', { class: 'line' }, h('b', { text: `${u}@${m.domain}` }), h('span', { class: 'muted', text: `${box.length} 封` })));
+    // 最近收到的幾封：寄件者、主旨（FortiGate 的郵件過濾標記過的會看得出來）
+    for (const x of box.slice(-4).reverse()) card.append(...[h('div', { class: 'line mail-item' + (x.tag ? ' tagged' : '') }, h('span', { class: 'mono', text: x.from || '' }), h('span', { text: x.subj || '（沒有主旨）' })), x.tag && note('warn', `被標記的原因：${x.tag}`)].filter(Boolean));
+  }
   body.append(card);
   const q = h('div', { class: 'card' }, cardHead(`佇列（寄不出去的信：${(m.queue || []).length}）`));
   if (!(m.queue || []).length) q.append(note('muted', '佇列是空的：送得出去的信都已經交給對方了。'));

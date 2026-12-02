@@ -147,6 +147,12 @@ export const CATALOG = {
     kind: 'host', shape: 'rack1u', vendor: 'Dell', title: 'Dell PowerEdge R650',
     tagline: '1U 機架伺服器 · 2×25GbE SFP28', ports: [sfp('eth0', 'NIC 1'), sfp('eth1', 'NIC 2')],
   },
+  // 沙箱：FortiGate 把病毒碼裡沒有的檔案送過來（OFTP，TCP 514），在虛擬機器裡執行、看它做了什麼
+  fsa1000f: {
+    kind: 'host', shape: 'rack1u', vendor: 'Fortinet', title: 'Fortinet FortiSandbox 1000F',
+    tagline: '沙箱分析設備 · 在虛擬機器裡執行可疑的檔案 · 接收 FortiGate 送來的檔案 (OFTP)', ports: [rj('port1', 'port1（管理）'), rj('port2', 'port2')], fsb: true,
+    services: [{ proto: 'tcp', port: 514, name: 'OFTP（FortiGate 送檔案來分析）' }, { proto: 'tcp', port: 443, name: '網頁管理 (HTTPS)' }],
+  },
   // AI 訓練節點：每張 GPU 配一張後端的網路卡（這裡是四張 GPU 的機型），另外有前端的埠、儲存的埠與 BMC。伺服器上跑 lldpd，交換器看得到它
   gpusrv: {
     kind: 'host', shape: 'rack1u', vendor: 'Dell', title: 'Dell PowerEdge XE8640', lldp: true,

@@ -208,6 +208,9 @@ function hostNet(ctx, body) {
   if (OPS.isServer(dev)) body.append(OPS.serverRolesCard(ctx));
   // 這一關有內部的 HTTPS 網站：電腦要信任公司的 CA、時鐘要準
   if (!dev.web && (dev.trust || dev.clock || Object.values(ctx.state.devices).some((x) => x.web))) body.append(clientTlsCard(ctx));
+  // 瀏覽器自己的 DNS over HTTPS（使用者自己的筆電：這裡只能看，管不到）
+  if (dev.doh) body.append(h('div', { class: 'card doh-card' }, cardHead('瀏覽器的 DNS', badge(dev.doh.on !== false ? 'warn' : 'off', dev.doh.on !== false ? 'DNS over HTTPS' : '系統的 DNS')),
+    note('muted', `${dev.doh.app || '瀏覽器'} 開了 DNS over HTTPS：網頁的名稱用 HTTPS 問 ${dev.doh.host}（${dev.doh.ip}），不用上面設定的 DNS 伺服器；${dev.doh.strict ? '設成只用 DoH，連不上就查不到名稱' : '連不上 DoH 伺服器時退回系統的 DNS'}。終端機的 dig、nslookup、ping 還是用系統的 DNS。這是使用者自己的瀏覽器設定，公司管不到。`)));
   body.append(OPS.flowsCard(ctx));
 }
 

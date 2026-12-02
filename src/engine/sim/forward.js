@@ -22,7 +22,7 @@ import { lookupRoute, lookupRouteOn } from './l3.js';
 import { GRE_OVERHEAD, greRx, greTarget, isTun, nhrpRedirect, tunMode } from './gre.js';
 import { haLostNote } from '../ha.js';
 import { zbfActive, zbfCheck, zbfNeeds } from '../zbf.js';
-import { utmCheck, appIpsCheck, avCheck } from '../utm.js';
+import { utmCheck, appIpsCheck, avCheck, emailCheck } from '../utm.js';
 import { redirectFor, learnRedirect, redirectRoute } from '../redirect.js';
 import { reflexAdd, reflexHit } from '../reflex.js';
 import { ltmPick, pickText, noVsReason } from '../ltm.js';
@@ -707,6 +707,10 @@ export function forward(state, ctx, startId, pkt) {
         const avr = avCheck(state, dev, dev.policies[v.rule - 1], v.rule, pkt);
         if (avr.note) log.push({ dev: dev.id, kind: 'info', text: avr.note });
         if (avr.drop) { T('fw_forward_handler', `antivirus block, policy-${v.rule}`); return drop(avr.drop); }
+        const efr = emailCheck(state, dev, dev.policies[v.rule - 1], v.rule, pkt);
+        if (efr.note) log.push({ dev: dev.id, kind: efr.tag ? 'warn' : 'info', text: efr.note });
+        if (efr.drop) { T('fw_forward_handler', `emailfilter block, policy-${v.rule}`); return drop(efr.drop); }
+        if (efr.tag) ctx.mailTag = { ...efr.tag, dev: dev.id };
         const pol = dev.policies[v.rule - 1];
         if (pol && pol.utm && pol.dnsf && pkt.proto === 'udp' && pkt.dport === 53 && !pkt.reply) ctx.dnsf = { dev: dev.id, rule: v.rule };
       }

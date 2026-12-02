@@ -115,4 +115,25 @@ export const SECURITY = [
     body: ['防禦：存取埠明確設成 access 並關掉 DTP、Native VLAN 用一個沒人用的 VLAN（或加標籤）、沒用的埠 shutdown 並放進沒用的 VLAN、Port Security 限制 MAC 數量。'],
     see: ['mac-table', 'port-security', 'dtp', 'native-vlan'],
   },
+  {
+    id: 'sandbox', t: '沙箱 (FortiSandbox)', en: 'Sandboxing / zero-day file analysis', cat: 'security', keys: ['FortiSandbox', '沙箱', 'sandbox', 'inline 掃描', 'OFTP'], tags: ['FortiSandbox', '沙箱'],
+    sum: '病毒碼只認得已知的惡意程式。沙箱把可疑的檔案放進隔離的虛擬機器裡真的執行一次，看它做了什麼（改登錄檔、連到 C&C、大量加密檔案），用行為判斷是不是惡意的，抓得到還沒有特徵的零時差檔案。',
+    body: [
+      '防火牆（FortiGate 的防毒設定檔）把病毒碼比對不到的檔案送到沙箱：FortiGate 走 OFTP（TCP 514）送到 FortiSandbox。分析要時間（幾十秒到幾分鐘），所以有兩種做法：inline 讓檔案先留在防火牆，結果出來才放行或擋下，使用者要等；事後分析（analytics）讓檔案照樣先給使用者，同時送去分析，結果出來以後把它加進惡意檔案的資料庫，擋得住之後的下載，可是第一個下載的人已經中毒了。',
+      '沙箱看不到的東西：加密的檔案（HTTPS 沒有 deep-inspection、有密碼的壓縮檔）、偵測到自己在虛擬機器裡就不動作的惡意程式、要等很久才發作的。所以它是一層，不是全部：端點的防護 (EDR)、郵件過濾、修補漏洞一樣要做。',
+    ],
+    pit: ['只開了事後分析，以為第一個下載的人也被保護到了。', '防毒設定檔選了 inline，卻沒有在 system fortisandbox 打開 inline-scan。', 'HTTPS 的下載沒有 deep-inspection：檔案根本送不到沙箱。', 'FortiGate 到 FortiSandbox 的 TCP 514 被擋，檔案送不過去也沒人發現。'],
+    see: ['ngfw', 'threats', 'dns-security'],
+  },
+  {
+    id: 'mail-security', t: '郵件過濾與寄件者驗證', en: 'Email filtering / DNSBL / SPF / DKIM / DMARC', cat: 'security', keys: ['郵件過濾', 'DNSBL', 'SPF 記錄', 'DKIM', 'DMARC', '垃圾信', 'antispam'], tags: ['郵件過濾', 'DNSBL', '垃圾信'],
+    sum: '郵件閘道（或防火牆的郵件過濾）在 SMTP 進來時判斷是不是垃圾信或釣魚信：寄件主機的 IP 信譽、DNSBL 黑名單、信裡的連結、自己的允許 / 封鎖清單；判定之後可以丟掉、拒收或在主旨加上標記。SPF、DKIM、DMARC 則讓收件端驗證寄件者是不是假冒的。',
+    body: [
+      '只看寄件 IP 不夠：釣魚信常常從被盜用的正常帳號、正常的郵件服務寄出，IP 一點問題都沒有，要看信裡的連結（已知的釣魚、惡意網址）與附件（防毒、沙箱）。反過來，DNSBL 列的是 IP，和別人共用寄件主機的正常公司會被誤判：把確定的寄件者加進允許清單，不要整個關掉 DNSBL。',
+      '動作的選擇：discard 讓信憑空消失（寄件人以為送到了，收件人永遠不知道），誤判的代價很高；reject 在 SMTP 階段就回 550，寄件人會收到退信；tag 照樣送達、主旨加上標記，由收件人或郵件伺服器的規則把它移到垃圾郵件匣。',
+      'SPF（DNS 的 TXT 記錄列出哪些主機可以替這個網域寄信）、DKIM（寄件伺服器對信的內容簽章，公鑰放在 DNS）、DMARC（網域擁有者宣告驗證失敗時要怎麼處理：none、quarantine、reject，並收報告）。允許清單比對的寄件者位址誰都可以寫，最好搭配這三個驗證。',
+    ],
+    pit: ['郵件過濾一開始就用 discard：誤判的請款單、訂單憑空消失，好幾天後才發現。', '為了一個被誤判的寄件者把整個 DNSBL 關掉。', '允許清單寫 *@*.com 這種範圍：等於替所有人開了後門。', '只靠 IP 信譽：從被盜用帳號寄來的釣魚信一封都擋不到。', '自己的網域沒有 SPF / DMARC：別人可以輕易假冒公司寄信給客戶。'],
+    see: ['smtp', 'ngfw', 'threats', 'dns-security'],
+  },
 ];

@@ -129,7 +129,12 @@ export const APPS = [
   { name: 'Facebook', cat: 23, host: /(^|\.)facebook\./ },
   { name: 'YouTube', cat: 5, host: /(^|\.)youtube\./ },
   { name: 'Steam', cat: 8, port: [27015, 27015] },
+  // DNS over HTTPS：看起來就是一條連到 443 的 HTTPS。認得出大家都知道的 DoH 伺服器（SNI）；自己架的 DoH 伺服器要 deep-inspection。
+  // 不能用類別擋（它屬於網路服務，整個類別擋掉連一般上網都壞了）：在清單裡指定這個應用程式（set application 47816）
+  { name: 'DNS.Over.HTTPS', id: 47816, host: /(^|\.)(cloudflare-dns\.com|dns\.google|dns\.quad9\.net|doh\.opendns\.com)$/ },
 ];
+/** 用應用程式編號指定的（不是整個類別）：FortiGuard 的應用程式 ID */
+export const APP_IDS = { 47816: 'DNS.Over.HTTPS' };
 /** 這個連線是哪個應用程式（認不出來就是 null） */
 export function appOf(pkt) {
   return APPS.find((a) => (a.port && (pkt.proto === 'tcp' || pkt.proto === 'udp') && pkt.dport >= a.port[0] && pkt.dport <= a.port[1]) || (a.host && pkt.host && a.host.test(pkt.host))) || null;
@@ -154,9 +159,10 @@ export function appIpsCheck(dev, p, n, pkt) {
   }
   if (p.app) {
     const app = appOf(pkt), l = (dev.appList || {})[p.app];
-    if (app && l && (l.block || []).map(Number).includes(app.cat)) {
+    const byId = app && app.id && l && (l.apps || []).map(Number).includes(app.id);
+    if (app && l && (byId || (l.block || []).map(Number).includes(app.cat))) {
       if (app.host && pkt.dport === 443 && (p.ssl || 'no-inspection') === 'no-inspection') return { note: `應用程式控管：${app.name} 走 HTTPS，SSL 檢查是 no-inspection，辨識不出來` };
-      return { drop: `應用程式控管：辨識出 ${app.name}（${APP_CATS[app.cat]}，${APP_CAT_ZH[app.cat]}），被政策 #${n} 的「${p.app}」封鎖`, app };
+      return { drop: `應用程式控管：辨識出 ${app.name}（${byId ? `應用程式 ${app.id}` : `${APP_CATS[app.cat]}，${APP_CAT_ZH[app.cat]}`}），被政策 #${n} 的「${p.app}」封鎖`, app };
     }
   }
   return {};
@@ -170,7 +176,9 @@ export function appIpsConfigLines(d) {
     o.push('config application list');
     for (const [n, l] of apps) {
       o.push(`    edit "${n}"`, '        config entries');
-      if ((l.block || []).length) o.push('            edit 1', `                set category ${l.block.join(' ')}`, '                set action block', '            next');
+      let k = 0;
+      if ((l.block || []).length) o.push(`            edit ${++k}`, `                set category ${l.block.join(' ')}`, '                set action block', '            next');
+      if ((l.apps || []).length) o.push(`            edit ${++k}`, `                set application ${l.apps.join(' ')}`, '                set action block', '            next');
       o.push('        end', '    next');
     }
     o.push('end');
@@ -197,6 +205,8 @@ export function applyAppIpsCli(d, kind, lines) {
     if (!ent || !cur) return;
     if (ent.vals && ent.act === 'block') cur[field] = [...new Set([...(cur[field] || []), ...ent.vals])];
     if (ent.vals && ent.act !== 'block') cur[field] = (cur[field] || []).filter((x) => !ent.vals.includes(x));
+    if (ent.ids && ent.act === 'block') cur.apps = [...new Set([...(cur.apps || []), ...ent.ids])];
+    if (ent.ids && ent.act !== 'block') { cur.apps = (cur.apps || []).filter((x) => !ent.ids.includes(x)); if (!cur.apps.length) delete cur.apps; }
     ent = null;
   };
   for (const l of lines) {
@@ -213,6 +223,11 @@ export function applyAppIpsCli(d, kind, lines) {
         const bad = t.slice(2).find((x) => !(x in APP_CATS));
         if (bad) return `value parse error before '${bad}'（這個模擬認得的應用程式類別：${Object.entries(APP_CATS).map(([k, v]) => `${k} ${v}`).join('、')}）`;
         ent.vals = t.slice(2).map(Number); continue;
+      }
+      if (w === 'set' && kind === 'app' && t[1] === 'application') {
+        const bad = t.slice(2).find((x) => !(x in APP_IDS));
+        if (bad) return `value parse error before '${bad}'（這個模擬認得的應用程式 ID：${Object.entries(APP_IDS).map(([k, v]) => `${k} ${v}`).join('、')}）`;
+        ent.ids = t.slice(2).map(Number); continue;
       }
       if (w === 'set' && kind === 'ips' && t[1] === 'severity') {
         const bad = t.slice(2).find((x) => !IPS_SEV.includes(x));
@@ -251,14 +266,62 @@ export function virusOf(state, host, ip) {
   }
   return null;
 }
+// ── FortiSandbox：病毒碼裡還沒有的檔案（零時差），送到沙箱裡執行，看它做了什麼 ──
+// 網際網路上的主機用 inet.hosts[].zeroday = { file, name } 標示放了什麼檔案
+// FortiGate：d.fsb = { on, server, inline }（config system fortisandbox：status、server、inline-scan）；FortiGate 用 OFTP（TCP 514）把檔案送過去
+// 防毒設定檔：prof.sandbox = 'inline' | 'analytics-suspicious' | 'analytics-everything'（set fortisandbox-mode）
+//   inline：檔案先留在 FortiGate，等沙箱判定完才放行或擋下（使用者等幾十秒）
+//   analytics：檔案照樣先給使用者，同時送去分析；結果出來以後（FSB_TIME 秒），FortiGate 的惡意檔案資料庫才擋得住下一次
+export const FSB_TIME = 300;
+export const FSB_MODES = ['inline', 'analytics-suspicious', 'analytics-everything'];
+export function zeroDayOf(state, host, ip) {
+  for (const d of Object.values(state.devices)) {
+    if (d.kind !== 'internet') continue;
+    const h = d.inet.hosts.find((x) => (host && (x.name === host || x.fqdn === host)) || (ip != null && ipOf(x.ip) === ip));
+    if (h && h.zeroday) return h.zeroday;
+  }
+  return null;
+}
+/** 每次重算時看一次：每台開了 FortiSandbox 的 FortiGate 連不連得到它（TCP 514）。probe 是不留紀錄的 transact */
+export function fsbTick(state, probe) {
+  const out = {};
+  for (const d of Object.values(state.devices)) {
+    if (d.kind !== 'firewall' || !d.fsb || !d.fsb.on) continue;
+    const ip = ipOf(d.fsb.server || '');
+    if (ip == null) { out[d.id] = { ok: false, why: 'server 的位址不對' }; continue; }
+    const r = probe(d.id, { proto: 'tcp', dst: ip, dport: 514, quiet: true });
+    const sd = r.ok && state.devices[r.responder];
+    out[d.id] = sd && /^fsa/.test(sd.model) ? { ok: true, dev: sd.id } : { ok: false, why: r.ok ? `${d.fsb.server} 不是 FortiSandbox` : r.reason };
+  }
+  state.rt.fsb = out;
+}
+function sandboxCheck(state, dev, p, n, prof, z) {
+  const mode = prof.sandbox, fsb = dev.fsb, reach = ((state.rt && state.rt.fsb) || {})[dev.id];
+  const pass = `病毒碼裡沒有這個檔案（${z.file}：零時差的惡意程式，特徵還沒有收進病毒碼），放行`;
+  if (!mode) return { note: `FortiGate 防毒：${pass}；設定檔「${p.av}」沒有開 FortiSandbox（set fortisandbox-mode）` };
+  if (!fsb || !fsb.on) return { note: `FortiGate 防毒：${pass}；FortiSandbox 沒有啟用（config system fortisandbox → set status enable）` };
+  if (!reach || !reach.ok) return { note: `FortiGate 防毒：${pass}；連不上 FortiSandbox ${fsb.server}（TCP 514）：${(reach && reach.why) || '還沒檢查'}` };
+  if (mode === 'inline') {
+    if (!fsb.inline) return { note: `FortiGate 防毒：${pass}；設定檔是 inline 模式，但 config system fortisandbox 沒有 set inline-scan enable，沒辦法先把檔案留住` };
+    return { drop: `FortiSandbox inline 掃描：檔案先留在 FortiGate，FortiSandbox 在虛擬機器裡執行 ${z.file}，看到它改登錄檔、連到外面的 C&C，判定為惡意（${z.name}，High Risk）——被政策 #${n} 的設定檔「${p.av}」擋下` };
+  }
+  // analytics：先放行，送去分析；結果出來之後才擋得住之後的下載
+  const seen = ((state.dyn ||= {}).fsbSeen ||= {});
+  const at = seen[z.file];
+  if (at != null && (state.clock || 0) >= at + FSB_TIME) return { drop: `FortiGate 防毒：${z.file} 先前送去 FortiSandbox 分析過，結果是惡意（${z.name}），已經在 FortiGate 的惡意檔案資料庫裡——被政策 #${n} 的設定檔「${p.av}」擋下` };
+  if (at == null) seen[z.file] = state.clock || 0;
+  return { note: `FortiGate 防毒：${pass}；FortiSandbox 是 ${mode}（事後分析）：檔案已經給了使用者，同時送去分析，結果大約 ${FSB_TIME / 60} 分鐘後才出來，只擋得住之後的下載` };
+}
 export function avCheck(state, dev, p, n, pkt) {
   if (!p || !p.utm || !p.av || pkt.reply || pkt.proto !== 'tcp' || pkt.ack) return {};
   const prof = (dev.av || {})[p.av];
   if (!prof || (pkt.dport !== 80 && pkt.dport !== 443)) return {};
-  const v = virusOf(state, pkt.host || nameOf(state, pkt.dst), pkt.dst);
-  if (!v) return {};
+  const host = pkt.host || nameOf(state, pkt.dst);
+  const v = virusOf(state, host, pkt.dst), z = v ? null : zeroDayOf(state, host, pkt.dst);
+  if (!v && !z) return {};
   if (pkt.dport === 443 && (p.ssl || 'no-inspection') !== 'deep-inspection') return { note: `FortiGate 防毒：HTTPS 下載是加密的，政策 #${n} 的 SSL 檢查是 ${p.ssl || 'no-inspection'}，防毒設定檔「${p.av}」看不到檔案內容（要 deep-inspection 才掃得到）` };
   if (!(prof.scan || []).includes('http')) return { note: `FortiGate 防毒：設定檔「${p.av}」沒有掃描 HTTP（config http → set av-scan block）` };
+  if (z) return sandboxCheck(state, dev, p, n, prof, z);
   return { drop: `FortiGate 防毒：下載的檔案裡有病毒「${v}」，被政策 #${n} 的設定檔「${p.av}」擋下（使用者看到一頁「High Security Alert」的替換訊息）` };
 }
 
@@ -279,6 +342,7 @@ export function dnsfAvConfigLines(d) {
     o.push('config antivirus profile');
     for (const [n, p] of av) {
       o.push(`    edit "${n}"`);
+      if (p.sandbox) o.push(`        set fortisandbox-mode ${p.sandbox}`);
       if ((p.scan || []).includes('http')) o.push('        config http', '            set av-scan block', '        end');
       if ((p.scan || []).includes('ftp')) o.push('        config ftp', '            set av-scan block', '        end');
       o.push('    next');
@@ -300,6 +364,10 @@ export function applyDnsfAvCli(d, kind, lines) {
     if (!depth && w === 'delete') { delete all[t[1]]; continue; }
     if (!depth && w === 'next') { cur = null; continue; }
     if (!cur) return `command parse error before '${t[0]}'`;
+    if (kind === 'av' && !depth && t[1] === 'fortisandbox-mode') {
+      if (w === 'unset') { delete cur.sandbox; continue; }
+      if (w === 'set') { if (!FSB_MODES.includes(t[2])) return `value parse error before '${t[2] || ''}'（fortisandbox-mode：${FSB_MODES.join('、')}）`; cur.sandbox = t[2]; continue; }
+    }
     if (w === 'config') { depth++; sub = (t[1] || '').toLowerCase(); continue; }
     if (w === 'end') { if (filt) commit(); depth = Math.max(0, depth - 1); sub = depth ? sub : null; continue; }
     if (kind === 'dnsf' && sub === 'filters') {
@@ -312,6 +380,118 @@ export function applyDnsfAvCli(d, kind, lines) {
     if (kind === 'av' && (sub === 'http' || sub === 'ftp') && w === 'set' && t[1] === 'av-scan') {
       if (!['block', 'monitor', 'disable'].includes(t[2])) return `value parse error before '${t[2]}'`;
       cur.scan = (cur.scan || []).filter((x) => x !== sub); if (t[2] !== 'disable') cur.scan.push(sub);
+      continue;
+    }
+  }
+  if (Object.keys(all).length) d[key] = all; else delete d[key];
+  return null;
+}
+
+// ── 郵件過濾（config emailfilter profile）：從網際網路進來的 SMTP（TCP 25），依 FortiGuard 與黑名單判斷是不是垃圾信 ──
+// d.ef = { 名稱: { on（spam-filtering）, opts: ['spamfsip', 'spamfsurl', 'spamfsphish', 'spamrbl', 'spambal'], action: 'tag' | 'discard' | 'pass', tagMsg, bal: 清單編號 } }
+// d.efBal = { 編號: { name, entries: [{ pattern: '*@example.com', action: 'clear' | 'spam' | 'reject' }] } }（config emailfilter block-allow-list）
+// 政策：p.ef（emailfilter-profile）。信的內容：網際網路上寄件的郵件主機 inet.hosts[].mail.spam = { fsip, url, urlKind: 'spam' | 'phish', rbl }
+export const EF_OPTS = {
+  spamfsip: 'FortiGuard 的寄件 IP 信譽',
+  spamfsurl: 'FortiGuard 的垃圾信網址（信裡的連結）',
+  spamfsphish: 'FortiGuard 的釣魚網址（信裡的連結）',
+  spamrbl: 'DNSBL 黑名單（RBL）',
+  spambal: '自己的允許 / 封鎖清單 (block-allow-list)',
+};
+export const EF_ACTIONS = ['tag', 'discard', 'pass'];
+const globMatch = (pat, s) => new RegExp('^' + String(pat).toLowerCase().split('*').map((x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$').test(String(s).toLowerCase());
+function verdict(prof, n, p, why) {
+  const act = prof.action || 'discard';
+  if (act === 'discard') return { drop: `郵件過濾：${why}——政策 #${n} 的「${p.ef}」把信丟掉（discard：收件人什麼都不會看到）` };
+  if (act === 'tag') return { tag: { msg: prof.tagMsg || 'Spam', why }, note: `郵件過濾：${why}——主旨加上「${prof.tagMsg || 'Spam'}」後照樣送達（tag）` };
+  return { note: `郵件過濾：${why}——動作是 pass，只記錄` };
+}
+/** 這封信的判定：{ drop } 丟掉、{ tag: { msg, why } } 標記、{ note } 只記錄 */
+export function emailCheck(state, dev, p, n, pkt) {
+  if (!p || !p.utm || !p.ef || pkt.reply || pkt.proto !== 'tcp' || pkt.dport !== 25 || !pkt.mail) return {};
+  const prof = (dev.ef || {})[p.ef], m = pkt.mail, sp = m.spam || {};
+  if (!prof) return {};
+  if (!prof.on) return { note: `郵件過濾「${p.ef}」沒有打開 spam-filtering：信直接放行` };
+  const opts = prof.opts || [];
+  if (opts.includes('spambal') && prof.bal != null) {
+    const t = (dev.efBal || {})[prof.bal], e = t && (t.entries || []).find((x) => globMatch(x.pattern, m.from));
+    if (e && e.action === 'clear') return { note: `郵件過濾：寄件者 ${m.from} 符合允許清單「${t.name || prof.bal}」的 ${e.pattern}（clear）：不再做其他檢查，放行` };
+    if (e && e.action === 'reject') return { drop: `郵件過濾：寄件者 ${m.from} 符合封鎖清單「${t.name || prof.bal}」的 ${e.pattern}：拒收 (550)` };
+    if (e && e.action === 'spam') return verdict(prof, n, p, `寄件者 ${m.from} 符合封鎖清單「${t.name || prof.bal}」的 ${e.pattern}`);
+  }
+  const hit = [];
+  if (opts.includes('spamfsip') && sp.fsip) hit.push(`FortiGuard 的 IP 信譽把寄件的郵件主機 ${m.ip} 列為垃圾信來源`);
+  if (opts.includes('spamrbl') && sp.rbl) hit.push(`寄件的郵件主機 ${m.ip} 列在 DNSBL 黑名單上`);
+  if (opts.includes('spamfsphish') && sp.urlKind === 'phish') hit.push(`信裡的連結 ${sp.url} 是 FortiGuard 列的釣魚網址`);
+  if (opts.includes('spamfsurl') && sp.urlKind === 'spam') hit.push(`信裡的連結 ${sp.url} 是 FortiGuard 列的垃圾信網址`);
+  if (!hit.length) {
+    const miss = sp.urlKind === 'phish' && !opts.includes('spamfsphish') ? `（信裡有 ${sp.url}，可是沒有勾 spamfsphish 檢查釣魚網址）` : sp.urlKind === 'spam' && !opts.includes('spamfsurl') ? `（信裡有 ${sp.url}，可是沒有勾 spamfsurl）` : '';
+    return { note: `郵件過濾「${p.ef}」：${m.from} 的信沒有命中任何檢查，放行${miss}` };
+  }
+  return verdict(prof, n, p, hit.join('；'));
+}
+export function efConfigLines(d) {
+  const o = [], bal = Object.entries(d.efBal || {}), ef = Object.entries(d.ef || {});
+  if (bal.length) {
+    o.push('config emailfilter block-allow-list');
+    for (const [id, t] of bal) {
+      o.push(`    edit ${id}`, `        set name "${t.name || 'list' + id}"`, '        config entries');
+      (t.entries || []).forEach((e, k) => o.push(`            edit ${k + 1}`, '                set type email', `                set email-pattern "${e.pattern}"`, `                set action ${e.action}`, '            next'));
+      o.push('        end', '    next');
+    }
+    o.push('end');
+  }
+  if (ef.length) {
+    o.push('config emailfilter profile');
+    for (const [n, p] of ef) {
+      o.push(`    edit "${n}"`, `        set spam-filtering ${p.on ? 'enable' : 'disable'}`);
+      if ((p.opts || []).length) o.push(`        set options ${p.opts.join(' ')}`);
+      if (p.bal != null) o.push(`        set spam-bwl-table ${p.bal}`);
+      o.push('        config smtp', `            set action ${p.action || 'discard'}`);
+      if ((p.action || 'discard') === 'tag') o.push('            set tag-type subject', `            set tag-msg "${p.tagMsg || 'Spam'}"`);
+      o.push('        end', '    next');
+    }
+    o.push('end');
+  }
+  return o;
+}
+/** 套用 config emailfilter profile（kind 'ef'）或 config emailfilter block-allow-list（kind 'efbal'）。回傳錯誤訊息或 null */
+export function applyEfCli(d, kind, lines) {
+  const key = kind === 'ef' ? 'ef' : 'efBal';
+  const all = JSON.parse(JSON.stringify(d[key] || {}));
+  let cur = null, ent = null, sub = null, depth = 0;
+  const tok = (l) => (l.match(/"[^"]*"|\S+/g) || []).map((x) => x.replace(/^"|"$/g, ''));
+  const commit = () => { if (ent && cur && ent.pattern) { cur.entries = (cur.entries || []).filter((x) => x.pattern !== ent.pattern); cur.entries.push({ pattern: ent.pattern, action: ent.action || 'spam' }); } ent = null; };
+  for (const l of lines) {
+    const t = tok(l), w = (t[0] || '').toLowerCase();
+    if (!depth && w === 'edit') {
+      if (kind === 'efbal' && !/^\d+$/.test(t[1] || '')) return 'entry not found in datasource（清單的編號要是數字）';
+      cur = (all[t[1]] ||= kind === 'ef' ? { on: false, opts: [], action: 'discard' } : { name: '', entries: [] }); continue;
+    }
+    if (!depth && w === 'delete') { delete all[t[1]]; continue; }
+    if (!depth && w === 'next') { cur = null; continue; }
+    if (!cur) return `command parse error before '${t[0]}'`;
+    if (w === 'config') { depth++; sub = (t[1] || '').toLowerCase(); continue; }
+    if (w === 'end') { if (ent) commit(); depth = Math.max(0, depth - 1); if (!depth) sub = null; continue; }
+    if (kind === 'ef') {
+      if (!depth && w === 'set' && t[1] === 'spam-filtering') { cur.on = t[2] === 'enable'; continue; }
+      if (!depth && w === 'set' && t[1] === 'options') {
+        const bad = t.slice(2).find((x) => !(x in EF_OPTS));
+        if (bad) return `value parse error before '${bad}'（這個模擬認得的 options：${Object.keys(EF_OPTS).join(' ')}）`;
+        cur.opts = t.slice(2); continue;
+      }
+      if (!depth && w === 'set' && t[1] === 'spam-bwl-table') { if (!/^\d+$/.test(t[2] || '')) return `value parse error before '${t[2] || ''}'`; cur.bal = +t[2]; continue; }
+      if (!depth && w === 'unset' && t[1] === 'spam-bwl-table') { delete cur.bal; continue; }
+      if (sub === 'smtp' && w === 'set' && t[1] === 'action') { if (!EF_ACTIONS.includes(t[2])) return `value parse error before '${t[2] || ''}'（action：${EF_ACTIONS.join('、')}）`; cur.action = t[2]; continue; }
+      if (sub === 'smtp' && w === 'set' && t[1] === 'tag-msg') { cur.tagMsg = t[2] || 'Spam'; continue; }
+      continue;
+    }
+    if (!depth && w === 'set' && t[1] === 'name') { cur.name = t[2] || ''; continue; }
+    if (sub === 'entries') {
+      if (w === 'edit') { if (ent) commit(); ent = { pattern: '', action: 'spam' }; continue; }
+      if (w === 'next') { commit(); continue; }
+      if (w === 'set' && t[1] === 'email-pattern') { ent.pattern = (t[2] || '').toLowerCase(); continue; }
+      if (w === 'set' && t[1] === 'action') { if (!['clear', 'spam', 'reject'].includes(t[2])) return `value parse error before '${t[2] || ''}'（action：clear、spam、reject）`; ent.action = t[2]; continue; }
       continue;
     }
   }

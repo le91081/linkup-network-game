@@ -52,7 +52,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 2. 第二層：交換 | 17 | 0 | 0 | 0 |
 | 3. 第三層：路由 | 17 | 0 | 0 | 0 |
 | 4. IP 服務 | 16 | 0 | 0 | 0 |
-| 5. 網路安全 | 18 | 0 | 0 | 0 |
+| 5. 網路安全 | 20 | 0 | 0 | 0 |
 | 6. VPN 與廣域網路 | 13 | 0 | 0 | 0 |
 | 7. 無線網路 | 12 | 0 | 0 | 0 |
 | 8. IPv6 | 10 | 0 | 0 | 0 |
@@ -64,7 +64,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **218** | **0** | **0** | **5** |
+| **合計** | **220** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -74,7 +74,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
-| 網路安全 | NGFW 的 DoH 偵測、沙箱、郵件過濾；DoS：連線表滿了之後對其他流量的影響、清洗服務、Flowspec；MACsec 與 TrustSec | MACsec 對應 ENCOR 5.4.d，要先有加密鏈路的模型 |
+| 網路安全 | DoS：連線表滿了之後對其他流量的影響、清洗服務、Flowspec；MACsec 與 TrustSec | MACsec 對應 ENCOR 5.4.d，要先有加密鏈路的模型 |
 | VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
 | 高可用 | FortiGate HA 的 Active-Active、heartbeat 經過交換器、ha-mgmt-interface；GLBP 的 weighted 依權重分配；逐個插座的電流 | — |
 | 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界）；Python 腳本的關卡 | 對應 ENCOR 1.3、6.1 與 CCIE 2.1；知識庫已經有文章 |
@@ -187,6 +187,8 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | TACACS+ 與 AAA | ✅ | `aaa new-model`、`tacacs server`（address、key）、`ip tacacs source-interface`；`aaa authentication login` 方法清單（伺服器連不到或沒回應才換下一個，FAIL 直接拒絕）、`login authentication`；`aaa authorization exec`（權限由伺服器或本機帳號決定，沒設定一律 1 級）、`aaa authorization commands 15`（Command authorization failed.）、`aaa accounting commands 15`；TACACS+ 伺服器（ISE）的分頁：共用密鑰、登記的網路設備、帳號的權限與指令範圍、指令記錄 | 11-10 |
 | IOS 進階過濾 | ✅ | Zone-Based Firewall：zone security、zone-member security、class-map type inspect（match protocol、match access-group）、policy-map type inspect（inspect 有狀態、pass 單向、drop、class-default）、zone-pair 與 self zone、有 zone 和沒 zone 的介面不通；`show zone security`、`show zone-pair security`、`show policy-map type inspect zone-pair sessions`；ACL 分頁的簡化編輯器。時間型 ACL（`time-range` 的 periodic、規則後面的 `time-range`、`show time-range`、(active) / (inactive)，照設備的時鐘與時區）；`established`（只比對有 ACK / RST 的 TCP）與 Reflexive ACL（具名 ACL 的 `permit … reflect <名稱> [timeout <秒>]` 記下反過來的暫時規則、`evaluate <名稱>` 比對，TCP / UDP / ICMP 都適用，閒置 300 秒消失、`ip reflexive-list timeout`，`show access-lists` 列出暫時規則與剩下的秒數） | 6-14、6-18、6-19 |
 | NGFW / UTM | ✅ | 網頁過濾：FortiGuard 類別（設定檔、`config webfilter profile` 的 ftgd-wf filters）、政策的 utm-status / webfilter-profile / ssl-ssh-profile、SSL 檢查（no-inspection 看不到 HTTPS、certificate-inspection 看 SNI、deep-inspection 用 Fortinet_CA_SSL 重新簽憑證，電腦要信任）、HTTP 的封鎖頁面、「安全設定檔」分頁；應用程式控管（`config application list`，依類別封鎖 P2P / Proxy…）、IPS 感測器（`config ips sensor`，依嚴重程度封鎖 Log4Shell 這類攻擊）、政策的 application-list / ips-sensor。DNS 過濾（`config dnsfilter profile` 的 ftgd-dns filters、政策的 dnsfilter-profile，擋下的名稱回 208.91.112.55，不用解密）、防毒（`config antivirus profile` 的 http / ftp av-scan、政策的 av-profile，EICAR 測試檔，HTTPS 要 deep-inspection 才掃得到）、「安全設定檔」分頁的兩種設定檔 | 6-15、6-16、6-17 |
+| DoH 與沙箱 | ✅ | 瀏覽器的 DNS over HTTPS（主機的 `doh`：Firefox 用 HTTPS 問 DoH 伺服器，DNS 過濾看不到；連不上就退回系統的 DNS，strict 的除外；dig、nslookup 用系統的 DNS）；應用程式控管指定單一應用程式（`set application 47816` DNS.Over.HTTPS，certificate-inspection 看 SNI）；deep-inspection 的政策上 DNS 過濾解得開 DoH；FortiSandbox 1000F（OFTP、TCP 514）：`config system fortisandbox`（status、server、inline-scan）、防毒設定檔的 `fortisandbox-mode`（inline 等結果出來才放行；analytics 先放行、五分鐘後結果進資料庫才擋得住之後的下載）；「安全設定檔」分頁的應用程式 ID、FortiSandbox 卡片、主機的「瀏覽器的 DNS」卡片 | 6-24 |
+| 郵件過濾 | ✅ | `config emailfilter profile`：spam-filtering、options（spamfsip 寄件 IP 信譽、spamfsurl / spamfsphish 信裡的連結、spamrbl DNSBL、spambal 自己的清單）、SMTP 的 action（tag 在主旨加上標記照樣送達、discard 讓信消失而寄件人以為送到了、pass）；`config emailfilter block-allow-list`（寄件者樣式，clear / spam / reject）；政策的 emailfilter-profile；郵件伺服器的信箱列出最近的信、被標記的主旨與原因 | 6-25 |
 | DoS 防護 | ✅ | SYN flood：關卡放進來的攻擊流量（`state.attacks`），每次重算時照轉送規則看它打不打得到、路上的 FortiGate 有沒有擋；沒擋下來，目的主機那個埠的新連線全部排不進去。FortiGate 的 DoS 政策（`config firewall DoS-policy`、圖形介面）：看進來的介面、每一種異常的開關 / pass 或 block / 門檻，`diagnose ips anomaly list`、異常紀錄、連線表被佔了幾筆；場景上攻擊走過的線閃紅色。灌滿線路的洪水（攻擊的 `mbps`）：沿路每一段線路被佔掉多少，走到被丟掉的那一台為止，算進線路的負載與傳輸速率；業者照 BGP 的 community 65535:666 在上游丟掉（RTBH）；主機的 SYN cookie（`sysctl`、`dmesg`、`nstat`）。FortiGate 的 udp_flood / icmp_flood 門檻對洪水有效（丟在防火牆，前面的線還是滿的）；沒有清洗服務與 Flowspec | 6-21、6-22、19-8 |
 | IPv6 安全 | ✅ | IPv6 ACL（見第 8 節）；冒牌的 Router Advertisement（主機用每一個 RA 的前綴各產生一個位址、預設閘道選 Router Preference 最高的）與 RA Guard（`ipv6 nd raguard policy` / `device-role host \| router` / `attach-policy`、`show ipv6 nd raguard policy`） | 9-5、9-6 |
 | 憑證與 PKI | ✅ | 公開 CA 與公司內部的 CA（公開 CA 不簽 .local、效期上限）、用戶端的信任清單（加入網域的電腦自動有公司的根憑證，`update-ca-certificates` 匯入）、有效期間用用戶端自己的時鐘判斷（`timedatectl`、自動設定時間）、SAN 與萬用字元；中繼 CA（公司的 Corp Issuing CA、公開 CA 的中繼）：網站要送出完整的憑證鏈，瀏覽器會照 AIA 自己補、OpenSSL（curl、程式）不會；憑證撤銷（瀏覽器查 CRL / OCSP 會擋下，Linux 的 curl 預設不查）、ACME（Let's Encrypt R11 → ISRG Root X1，`sudo certbot certificates`、`sudo certbot renew [--dry-run]`：HTTP-01 驗證真的從網際網路連 TCP 80，失敗時是 certbot 的錯誤訊息，成功換成 90 天的新憑證），用在 802.1X 的 EAP-TLS與 IOS 的 IKEv2 rsa-sig（trustpoint、SCEP、revocation-check） | 6-13、7-12、11-6、11-14、11-17 |
@@ -319,7 +321,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 路由器 | ✅ | Ubiquiti EdgeRouter X、Cisco ISR 4321 / 4331 | 2-5、2-6 |
 | 網管交換器 | ✅ | Cisco Catalyst 2960-CX-8TC-L、2960-CX-8PC-L (PoE)、TP-Link TL-SG3210XHP-M2（2.5GbE PoE+） | 2-2、10-15 |
 | 第三層交換器 | ✅ | Cisco Catalyst 9300-24T、Nexus 93180YC-FX、Nexus 9332C | 4-1 |
-| 防火牆 | ✅ | Fortinet FortiGate 60F、100F | 3-1 |
+| 防火牆 | ✅ | Fortinet FortiGate 60F、100F；FortiSandbox 1000F（沙箱） | 3-1、6-24 |
 | 網際網路 | ✅ | ISP、公用 DNS、外部網站與外部使用者 | 1-4 |
 | 語音與監控 | ✅ | Cisco IP Phone 8841、Yealink SIP-T54W（只有 LLDP-MED）；PoE 網路攝影機（Hikvision DS-2CD2043G2-I，Class 3）與 NVR（DS-7608NXI-K2，8 路）：攝影機送固定位元率的影像（H.264 / H.265、1080p 到 4K），NVR 的錄影分頁看每一路順不順 | 12-1、12-5 |
 | 無線控制器 | ✅ | Cisco Catalyst 9800-L（WLC）、Catalyst 9120AXI（輕量型 AP，802.3at PoE） | 14-1 |
@@ -395,7 +397,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 213 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 215 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -404,7 +406,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 3 企業網路 | 7 | 3-1 守門員、3-2 總公司與分公司、3-3 對外伺服器群、3-4 十點以後進公司的人都上不了網、3-5 在公司裡打不開自己的網站，用手機 4G 卻可以、3-6 公司自己架了郵件伺服器，信卻寄不出也收不到、3-7 內部網站打得開，外面的全部打不開 |
 | 4 資料中心 | 10 | 4-1 機櫃上線、4-2 Spine-Leaf、4-3 跨棟連線、4-4 一開 Jumbo Frame，備份就卡住、4-5 光纖接好了，燈還是不亮、4-6 A 路的電一跳，機房就全黑了、4-7 新的 GPU 伺服器接不上、4-8 三台伺服器，有時候會壞掉、4-9 兩台 Nexus，一條線在睡覺、4-10 停電了，UPS 撐不到發電機 |
 | 5 無線網路 | 7 | 5-1 家裡的 Wi-Fi、5-2 辦公室基地台、5-3 訪客 Wi-Fi、5-4 下午的視訊會議一直斷、5-5 新筆電明明支援 Wi-Fi 6E、5-6 訪客連上 Wi-Fi，卻沒有跳出登入頁面、5-7 倉庫拉不到線 |
-| 6 網路安全 | 23 | 6-1 誰在發 IP？、6-2 不速之客、6-3 存取控制清單、6-4 管理介面加固、6-5 冒牌閘道、6-6 搶走根橋、6-7 你是誰？、6-8 偽裝成交換器、6-9 只開了 TCP、6-10 交換器變成了 Hub、6-11 跳進伺服器 VLAN 的封包、6-12 飯店的房間網路、6-13 星期一早上，有線網路全部登不進去、6-14 分公司只有一台路由器，也要當防火牆、6-15 上班時間有人在玩線上博弈、6-16 防火牆擋得住位址，擋不住應用程式、6-17 同事點了釣魚信的連結，還下載了「發票」、6-18 午休才開放的影音網站，晚上八點才打得開、6-19 網頁打得開，名稱卻查不到、6-20 稽核報告：設定檔裡的密碼看得一清二楚、6-21 網站沒有壞，卻沒有人連得上、6-22 線路被灌滿了、6-23 用 Google DNS 的客人打不開官網 |
+| 6 網路安全 | 25 | 6-1 誰在發 IP？、6-2 不速之客、6-3 存取控制清單、6-4 管理介面加固、6-5 冒牌閘道、6-6 搶走根橋、6-7 你是誰？、6-8 偽裝成交換器、6-9 只開了 TCP、6-10 交換器變成了 Hub、6-11 跳進伺服器 VLAN 的封包、6-12 飯店的房間網路、6-13 星期一早上，有線網路全部登不進去、6-14 分公司只有一台路由器，也要當防火牆、6-15 上班時間有人在玩線上博弈、6-16 防火牆擋得住位址，擋不住應用程式、6-17 同事點了釣魚信的連結，還下載了「發票」、6-18 午休才開放的影音網站，晚上八點才打得開、6-19 網頁打得開，名稱卻查不到、6-20 稽核報告：設定檔裡的密碼看得一清二楚、6-21 網站沒有壞，卻沒有人連得上、6-22 線路被灌滿了、6-23 用 Google DNS 的客人打不開官網、6-24 DNS 過濾與防毒都開了，還是有漏網之魚、6-25 垃圾信過濾開了，釣魚信照樣進來、廠商的請款單卻不見了 |
 | 7 VPN 與廣域備援 | 19 | 7-1 站對站 VPN、7-2 在家上班、7-3 雙線路備援、7-4 三個據點，一個中心、7-5 線路燈還亮著、7-6 小檔案可以，大檔案卡住、7-7 兩個分公司的連線一下通一下斷、7-8 稽核報告：ERP 的內容在網路上看得到、7-9 每加一個網段就要改兩邊的 ACL、7-10 門市之間的監視器畫面、7-11 新分公司在共享辦公室裡、7-12 換了主機板電池，VPN 就起不來了、7-13 下午一塞車，電話就斷斷續續、7-14 換成 MPLS 專線之後，分公司和總公司互相看不到、7-15 離職的同事還連得上 VPN、7-16 專線拉好了，兩邊卻不通、7-17 多拉一條備援，兩邊一起停擺、7-18 兩家客戶，同一組位址、7-19 連上 VPN 就不能上網 |
 | 8 高可用與進階路由 | 15 | 8-1 迴圈與生成樹、8-2 EtherChannel、8-3 閘道備援、8-4 集中式 DHCP、8-5 OSPF 路徑選擇、8-6 切蛋糕、8-7 閘道還活著，但出不去、8-8 主線斷了，電話斷了四十秒、8-9 兩台閘道，只有一台在做事、8-10 防火牆一壞，全公司就斷網、8-11 兩台核心說好分擔，結果全擠在 Core-1、8-12 備援線一接上，整棟樓斷網、8-13 兩台疊成一台，壞一台全公司斷線、8-14 燈都亮著，網路卻一直風暴、8-15 會議室的小交換器 |
 | 9 IPv6 | 12 | 9-1 IPv6 初體驗、9-2 雙協定、9-3 位址從哪裡來？、9-4 IPv6 也要動態路由、9-5 封了 IPv4，忘了 IPv6、9-6 IPv6 的預設閘道被搶走了、9-7 內部網站加了 IPv6 之後、9-8 IPv6 過不了 VPN、9-9 換了 ISP，IPv6 就上不了網、9-10 防火牆開了 IPv6，網站卻都打不開、9-11 新大樓只有 IPv6，網站卻大多只有 IPv4、9-12 新大樓只有 IPv6，舊工廠還在跑 RIPng |
@@ -491,6 +493,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 43 | VTP 版本 3（primary server、takeover、primary server conflict、擴充範圍的 VLAN）與 VTP pruning | 10-17 | 「還可以做的」第二層的項目；10-10 說「升級到版本 3 就不會被蓋掉」，現在可以真的升級、真的試 |
 | 44 | DNS 的次要伺服器與區域轉送（SOA serial、TCP 53、allow-transfer、NOTIFY、expire）；DNSSEC（簽章過期、會驗證與不驗證的 resolver、自動重新簽章、EDE）；`dig @` 與 `delv`、BIND 的 `rndc` | 11-18、6-23 | 「還可以做的」IP 服務的兩項；「一半的人看到舊的」與「只有某些客人打不開」是實務上最常見、也最難一眼看出來的 DNS 問題 |
 | 45 | Wi-Fi 7：6 GHz 320 MHz、MLO（純 WPA3 的 SSID）、2.5GbE 上行；band steering、airtime fairness、一大群用戶端與 OFDMA；`iw dev wlan0 link` | 14-7 | 「還可以做的」無線網路的一項；把「換了新設備卻沒變快」拆成上行、頻寬、MLO 的條件與頻道上的其他人，每一個都要量得到、修得到 |
+| 46 | NGFW：瀏覽器的 DoH 繞過 DNS 過濾、應用程式控管的應用程式 ID、FortiSandbox（inline 與事後分析）；郵件過濾（IP 信譽、釣魚網址、DNSBL、允許清單、tag 與 discard） | 6-24、6-25 | 「還可以做的」網路安全的 NGFW 項目；兩個都是「功能開了卻還是出事」：差在設定的細節（指定應用程式而不是類別、inline、tag） |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 

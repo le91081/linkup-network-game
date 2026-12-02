@@ -44,6 +44,29 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
     return { ok: false, reason, failDev, log, hops };
   };
   if (depth > 3) return fail('DNS 查詢迴圈');
+  // 瀏覽器自己的 DNS over HTTPS（Firefox 的 DoH）：名稱改用 HTTPS 送到 DoH 伺服器，不看系統的快取。路上的防火牆只看到一條 TCP 443：
+  // DNS 過濾看不到裡面的查詢（FortiOS 7.0 起，政策開了 deep-inspection 才解得開）。連不上 DoH 伺服器就退回系統的 DNS（strict 的除外）
+  // dev.doh = { app, host, ip, strict }；只有瀏覽器（opts.browser）會用，dig / nslookup / ping 照樣用系統的 DNS
+  const doh = opts.browser && opts.server == null && !six && dev.doh && dev.doh.on !== false ? dev.doh : null;
+  if (doh) {
+    const dip = parseIp(doh.ip || ''), app = doh.app || '瀏覽器';
+    log.push({ dev: devId, kind: 'dns', text: `${app} 開了 DNS over HTTPS：用 HTTPS 向 ${doh.host}（${doh.ip}）查詢 ${name}` });
+    const t = dip == null ? null : transact(state, devId, { proto: 'tcp', dst: dip, dport: 443, host: doh.host });
+    if (t) { log.push(...t.log); hops.push(...t.hops); }
+    const sd = t && t.ok ? state.devices[t.responder] : null;
+    if (sd && sd.kind === 'internet') {
+      let ip = parseIp(sd.inet.dns[name] || '');
+      if (ip == null) return fail(`DoH 伺服器回覆：找不到 ${name} (NXDOMAIN)`, sd.id);
+      const fg = t.deep && state.devices[t.deep.dev], pol = fg && fg.policies[t.deep.rule - 1];
+      const v = pol && pol.dnsf ? dnsfVerdict(state, fg, pol, t.deep.rule, name) : null;
+      if (v) { log.push({ dev: fg.id, kind: v.block ? 'drop' : 'dns', text: `deep-inspection 解開了 DoH 的 HTTPS，${v.note}` }); if (v.block) ip = parseIp(DNS_BLOCK_IP); }
+      else log.push({ dev: devId, kind: 'dns', text: `${name} = ${fmtIp(ip)}（經由 DoH 查到：路上的 DNS 過濾看不到這個查詢）` });
+      return { ok: true, ip, ttl: 60, doh: true, log, hops };
+    }
+    const why = t ? t.reason : `DoH 伺服器的位址「${doh.ip}」不對`;
+    if (doh.strict) return fail(`${app} 只用 DoH（不退回系統的 DNS），可是連不上 ${doh.host}：${why}`, t ? t.failDev : devId);
+    log.push({ dev: devId, kind: 'dns', text: `連不上 DoH 伺服器（${why}）：${app} 退回系統的 DNS` });
+  }
   // 快取：TTL 還沒到就直接用，不會再問伺服器（伺服器上的記錄改了也看不到）
   // nslookup 不看快取，直接問伺服器（所以 nslookup 看到新的位址，瀏覽器卻還連到舊的）
   const hit = !opts.nocache && cacheGet(state, dev, name, six ? 'AAAA' : 'A');

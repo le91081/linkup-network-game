@@ -71,14 +71,20 @@ export function sendMail(state, fromId, to, opts = {}) {
     const mx = (src.inet.mx || {})[rcpt.domain], ip = mx && parseIp(src.inet.dns[mx] || '');
     if (!mx || ip == null) return fail(`網際網路上查不到 ${rcpt.domain} 的 MX（或 MX 主機沒有 A 記錄）：外面的人寄不進來`);
     log.push({ dev: src.id, kind: 'info', text: `${ext.name}：${rcpt.domain} 的 MX 是 ${mx}（${fmtIp(ip)}），用 TCP 25 送過去` });
-    const r = transact(state, src.id, { proto: 'tcp', dst: ip, dport: 25, srcIp: parseIp(ext.ip) });
+    const msg = { from: opts.from || `${(ext.mail.users || [])[0] || 'someone'}@${ext.mail.domain}`, subj: opts.subj || ext.mail.subj || '', ip: ext.ip, spam: ext.mail.spam || null };
+    const r = transact(state, src.id, { proto: 'tcp', dst: ip, dport: 25, srcIp: parseIp(ext.ip), mail: msg });
     log.push(...r.log); hops.push(...r.hops);
+    // 郵件過濾 discard：SMTP 照樣回 250 OK，寄件人以為送到了，信卻在 FortiGate 上消失（不會有退信）
+    if (!r.ok && /^郵件過濾/.test(r.reason || '') && !/拒收/.test(r.reason)) return fail(`${ext.name} 以為信已經送到了（SMTP 回 250 OK，不會有退信），可是${r.reason}`);
     if (!r.ok) return fail(`${ext.name} 連不到 ${mx} 的 TCP 25：${r.reason}`);
     const a = accept(state, r.responder, ip, rcpt);
     if (!a.ok) return fail(a.why);
-    ((a.box.mail.boxes ||= {})[rcpt.user] ||= []).push({ from: `someone@${ext.mail.domain}`, to, t: state.clock });
-    log.push({ dev: r.responder, kind: 'ok', text: `${a.where} 收下了，放進 ${rcpt.user} 的信箱` });
-    return { ok: true, why: '', log, hops };
+    const subj = r.mailTag ? `${r.mailTag.msg} ${msg.subj}`.trim() : msg.subj;
+    const box = ((a.box.mail.boxes ||= {})[rcpt.user] ||= []);
+    box.push({ from: msg.from, to, t: state.clock, ...(subj ? { subj } : {}), ...(r.mailTag ? { tag: r.mailTag.why } : {}) });
+    if (box.length > 30) box.shift();
+    log.push({ dev: r.responder, kind: r.mailTag ? 'warn' : 'ok', text: `${a.where} 收下了，放進 ${rcpt.user} 的信箱${r.mailTag ? `（主旨被 FortiGate 加上「${r.mailTag.msg}」）` : ''}` });
+    return { ok: true, why: '', log, hops, ...(r.mailTag ? { tagged: r.mailTag } : {}) };
   }
   // 1. 員工的電腦把信交給公司的郵件伺服器（submission，TCP 587）
   const c = src && src.mailClient;

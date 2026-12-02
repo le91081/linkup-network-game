@@ -8645,6 +8645,98 @@ console.log('\nWi-Fi 7：320 MHz、MLO、上行的速度、band steering、airti
   }
 }
 
+console.log('\nNGFW：DoH 繞過 DNS 過濾、應用程式 ID、FortiSandbox 的 inline 與事後分析');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { fortiSession, fortiConfig } = await import('../src/engine/fortios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l214');
+  const mk = () => { const s = lv.setup(); settle(s); return s; };
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const fg = (s, ...ls) => { const F = fortiSession(() => s.devices.fg, () => s); const out = ls.map((l) => F.exec(l).out.join('\n')).join('\n'); settle(s); return out; };
+  const casino = (s, id) => sim.runObjective(s, { type: 'https', from: id, name: 'lucky-spin.example' });
+  const dl = (s) => sim.runObjective(s, { type: 'tcp', from: 'pc1', name: 'dl.partner-supply.example', port: 80 });
+  {
+    const s = mk();
+    const r = casino(s, 'pc2'), log = r.log.map((l) => l.text).join('\n');
+    ok(ev(s) === '010111' && r.ok && /經由 DoH 查到：路上的 DNS 過濾看不到/.test(log) && !casino(s, 'pc1').ok, '開場：會計 PC 被 DNS 過濾擋下；BYOD 的 Firefox 用 DoH 查名稱，賭博網站打得開');
+    const d = sim.resolveName(s, 'pc2', 'lucky-spin.example', 0, { nocache: true });
+    ok(d.ok && sim.resolveName(s, 'pc2', 'lucky-spin.example', 0, { nocache: true }).ip === (208 << 24 | 91 << 16 | 112 << 8 | 55) >>> 0, 'dig / ping 用系統的 DNS：同一台筆電在終端機查到的是封鎖頁面的位址');
+    const r1 = dl(s);
+    ok(r1.ok && /analytics-suspicious（事後分析）/.test(r1.log.map((l) => l.text).join('\n')) && s.dyn.fsbSeen['Shipping_Notice_1128.zip'] === s.clock, '事後分析：第一次下載放行、檔案送去 FortiSandbox');
+    sim.advance(s, 310);
+    const r2 = dl(s);
+    ok(!r2.ok && /先前送去 FortiSandbox 分析過/.test(r2.reason) && /事後分析的結果/.test(lv.objectives[2].test(s)), '五分鐘後結果出來：之後的下載被擋，可是目標要的是第一次就擋（不是靠事後分析）');
+  }
+  {
+    const s = mk();
+    fg(s, 'config application list', 'edit "doh-cat"', 'config entries', 'edit 1', 'set category 6', 'set action block', 'next', 'end', 'next', 'end', 'config firewall policy', 'edit 1', 'set application-list "doh-cat"', 'set ssl-ssh-profile "certificate-inspection"', 'next', 'end');
+    ok(casino(s, 'pc2').ok, '只擋「代理」類別：DoH 不在裡面，照樣繞過');
+    fg(s, 'config application list', 'edit "doh-cat"', 'config entries', 'edit 2', 'set application 47816', 'set action block', 'next', 'end', 'next', 'end');
+    const r = casino(s, 'pc2'), log = r.log.map((l) => l.text).join('\n');
+    ok(!r.ok && /辨識出 DNS.Over.HTTPS（應用程式 47816）/.test(log) && /Firefox 退回系統的 DNS/.test(log) && /set application 47816/.test(fortiConfig(s, s.devices.fg).join('\n')), 'set application 47816：DoH 被擋，Firefox 退回系統的 DNS，賭博網站被 DNS 過濾擋下；設定印得出來');
+    fg(s, 'config firewall policy', 'edit 1', 'set ssl-ssh-profile "no-inspection"', 'next', 'end');
+    ok(casino(s, 'pc2').ok, 'SSL 檢查改回 no-inspection：HTTPS 的 SNI 看不到，DoH 認不出來');
+    ok(/value parse error before '12345'/.test(fg(s, 'config application list', 'edit "x"', 'config entries', 'edit 1', 'set application 12345', 'end', 'end')), '不認得的應用程式 ID 被拒絕');
+  }
+  {
+    const s = mk();
+    fg(s, 'config firewall policy', 'edit 1', 'set ssl-ssh-profile "deep-inspection"', 'next', 'end');
+    const r = casino(s, 'pc2');
+    ok(!r.ok && /deep-inspection 解開了 DoH 的 HTTPS/.test(r.log.map((l) => l.text).join('\n')) && lv.objectives[5].test(s) !== true, 'deep-inspection：DNS 過濾看得到 DoH 裡的查詢（FortiOS 7.0 起），可是違反了不解密的規定');
+  }
+  {
+    const s = mk();
+    fg(s, 'config antivirus profile', 'edit "corp-av"', 'set fortisandbox-mode inline', 'next', 'end');
+    ok(/沒有 set inline-scan enable/.test(dl(s).log.map((l) => l.text).join('\n')) && dl(s).ok, '防毒設定檔改 inline，system fortisandbox 沒開 inline-scan：檔案留不住，放行');
+    fg(s, 'config system fortisandbox', 'set inline-scan enable', 'end');
+    ok(!dl(s).ok && /FortiSandbox inline 掃描/.test(dl(s).reason) && /set inline-scan enable/.test(fortiConfig(s, s.devices.fg).join('\n')) && /set fortisandbox-mode inline/.test(fortiConfig(s, s.devices.fg).join('\n')), '兩邊都打開：第一次下載就被擋下');
+    s.down = { fsa: true }; sim.recompute(s);
+    ok(dl(s).ok && /連不上 FortiSandbox 192\.168\.1\.50/.test(dl(s).log.map((l) => l.text).join('\n')) && !s.rt.fsb.fg.ok, 'FortiSandbox 關機：連不上（TCP 514），檔案沒有送去分析');
+  }
+  {
+    const s = mk(); lv.solve(s); settle(s);
+    ok(ev(s) === '111111', '解法：應用程式控管擋 DoH（certificate-inspection）、FortiSandbox inline，六個目標通過');
+  }
+}
+
+console.log('\nFortiGate 的郵件過濾：IP 信譽、釣魚網址、DNSBL、允許清單、tag 與 discard');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { fortiSession, fortiConfig } = await import('../src/engine/fortios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l215');
+  const mk = () => { const s = lv.setup(); settle(s); return s; };
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const fg = (s, ...ls) => { const F = fortiSession(() => s.devices.fw, () => s); const out = ls.map((l) => F.exec(l).out.join('\n')).join('\n'); settle(s); return out; };
+  const send = (s, dom) => sim.runObjective(s, { type: 'mail', from: 'inet', to: 'amy@corp.com.tw', via: dom });
+  {
+    const s = mk();
+    const sup = send(s, 'supplier.example'), sch = send(s, 'school.example');
+    ok(ev(s) === '011010' && !sup.ok && /以為信已經送到了（SMTP 回 250 OK，不會有退信）/.test(sup.reason) && /DNSBL/.test(sup.reason), '開場：請款單被 DNSBL 判定、discard —— 寄件人以為送到了');
+    ok(sch.ok && !sch.tagged && /沒有勾 spamfsphish/.test(sch.log.map((l) => l.text).join('\n')), '釣魚信的 IP 乾淨：沒有勾 spamfsphish 就原封不動地進了信箱');
+  }
+  {
+    const s = mk();
+    fg(s, 'config emailfilter profile', 'edit "corp-mail"', 'set options spamfsip', 'next', 'end');
+    ok(send(s, 'supplier.example').ok && send(s, 'open-relay.example').ok, '把 DNSBL 整個拿掉：請款單收到了，可是只列在 DNSBL 的詐騙信也進來了');
+  }
+  {
+    const s = mk();
+    fg(s, 'config emailfilter profile', 'edit "corp-mail"', 'set options spamfsip spamfsphish spamrbl', 'config smtp', 'set action tag', 'set tag-msg "[SPAM]"', 'end', 'next', 'end');
+    const r = send(s, 'school.example'), box = s.devices.mx.mail.boxes.amy;
+    ok(r.ok && r.tagged && /釣魚網址/.test(r.tagged.why) && box[box.length - 1].subj === '[SPAM] 【重要】您的信箱即將停用，請立即驗證', 'spamfsphish + tag：釣魚信照樣送達，主旨加上 [SPAM]');
+    ok(send(s, 'supplier.example').tagged, '請款單也被標記（DNSBL 的誤判）');
+    ok(/value parse error before 'spamxyz'/.test(fg(s, 'config emailfilter profile', 'edit "corp-mail"', 'set options spamxyz', 'next', 'end')), '不認得的 options 被拒絕');
+  }
+  {
+    const s = mk(); lv.solve(s); settle(s);
+    const cfg = fortiConfig(s, s.devices.fw).join('\n');
+    ok(ev(s) === '111111' && /set email-pattern "\*@supplier\.example"\n {16}set action clear/.test(cfg) && /set spam-bwl-table 1/.test(cfg) && /set emailfilter-profile "corp-mail"/.test(cfg), '解法：允許清單（clear）、spamfsphish、tag；六個目標通過，設定印得出來');
+    ok(/符合允許清單「partners」/.test(send(s, 'supplier.example').log.map((l) => l.text).join('\n')), '請款單符合允許清單，不再做其他檢查');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

@@ -17,6 +17,7 @@ export const KB_CONTEXT = {
   CE: [{ when: /CE-VLAN/, to: 'metro-e' }, { when: /擁塞|ECN|標成|Kmax|CNP/, to: 'ecn-dcqcn' }], // Metro Ethernet 的 CE-VLAN ID；ECN 的 Congestion Experienced
   RP: [{ not: /反應點|Reaction|送端的網路卡/ }], // DCQCN 的 reaction point，不是 PIM 的 rendezvous point
   CA: [{ not: /CSMA/ }], // CSMA/CA 是避免碰撞，不是憑證的簽發者
+  SPF: [{ when: /DKIM|DMARC|郵件|寄件|TXT/, to: 'mail-security' }], // 郵件的 Sender Policy Framework，不是 OSPF 的最短路徑演算法
   VIP: [{ when: /負載平衡|virtual server|BIG-IP|pool|健康檢查/, to: 'lb' }], // 負載平衡器的虛擬位址，不是 FortiGate 的 VIP（連接埠轉發）
   dBm: [{ when: /光功率|收發器|光纖|Rx|Tx|靈敏度/, to: 'transceiver' }], // 光功率的單位，不是 Wi-Fi 的訊號強度
   // ── 剛好是另一個詞的一部分

@@ -11,7 +11,7 @@ import { ZONE, sdwanOn, diagHealth, diagService, sdwanConfigLines, applySdwanCli
 import { recompute } from './sim.js';
 import { transfer, configFile, IMAGES, PLATFORM, PLATFORM_NAME, ensureFlash } from './files.js';
 import { newHa, haOn, haStatusLines } from './ha.js';
-import { SSL_PROFILES, wfConfigLines, applyWfCli, appIpsConfigLines, applyAppIpsCli, dnsfAvConfigLines, applyDnsfAvCli } from './utm.js';
+import { SSL_PROFILES, wfConfigLines, applyWfCli, appIpsConfigLines, applyAppIpsCli, dnsfAvConfigLines, applyDnsfAvCli, efConfigLines, applyEfCli } from './utm.js';
 import { dosConfigLines, applyDosCli, diagAnomaly } from './dos.js';
 
 // HA 的密碼在設定裡顯示成 ENC <十六進位>（貼回來也認得），也可以直接打明文
@@ -295,6 +295,17 @@ const SEC = {
       const on = (f.status || [])[0] === 'enable';
       if (on && parseIp((f.server || [''])[0]) == null) return ERR('啟用 syslog 之前要先 set server <Syslog 伺服器 IP>');
       d.mgmt.syslog = on ? f.server[0] : '';
+      return undefined;
+    },
+  },
+  // FortiSandbox：防毒設定檔開了 fortisandbox-mode 的話，病毒碼裡沒有的檔案送到這台分析（OFTP，TCP 514）；inline-scan 讓檔案先留著等結果
+  'system fortisandbox': {
+    single: true, only: (d) => d.kind === 'firewall', fields: { status: 'b', server: 'q', 'inline-scan': 'b' },
+    read: (d) => [{ key: '', f: d.fsb ? { status: [d.fsb.on ? 'enable' : 'disable'], ...(d.fsb.server ? { server: [d.fsb.server] } : {}), ...(d.fsb.inline ? { 'inline-scan': ['enable'] } : {}) } : {} }],
+    write(d, key, f) {
+      const on = (f.status || [])[0] === 'enable', srv = (f.server || [''])[0] || '', inline = (f['inline-scan'] || [])[0] === 'enable';
+      if (on && parseIp(srv) == null) return ERR('啟用 FortiSandbox 之前要先 set server <FortiSandbox 的 IP>');
+      if (!on && !srv && !inline) delete d.fsb; else d.fsb = { on, server: srv, ...(inline ? { inline: true } : {}) };
       return undefined;
     },
   },
@@ -738,7 +749,7 @@ const SEC = {
     remove(d) { d.vpnServer.subnets = ''; },
   },
   'firewall policy': {
-    numeric: true, fields: { name: 'q', srcintf: 'q', dstintf: 'q', srcaddr: 'q', dstaddr: 'q', srcaddr6: 'q', dstaddr6: 'q', action: 'b', schedule: 'q', service: 'q', 'utm-status': 'b', 'ssl-ssh-profile': 'q', 'webfilter-profile': 'q', 'application-list': 'q', 'ips-sensor': 'q', 'dnsfilter-profile': 'q', 'av-profile': 'q', nat: 'b', status: 'b', logtraffic: 'b', comments: 'q', groups: 'q' },
+    numeric: true, fields: { name: 'q', srcintf: 'q', dstintf: 'q', srcaddr: 'q', dstaddr: 'q', srcaddr6: 'q', dstaddr6: 'q', action: 'b', schedule: 'q', service: 'q', 'utm-status': 'b', 'ssl-ssh-profile': 'q', 'webfilter-profile': 'q', 'application-list': 'q', 'ips-sensor': 'q', 'dnsfilter-profile': 'q', 'av-profile': 'q', 'emailfilter-profile': 'q', nat: 'b', status: 'b', logtraffic: 'b', comments: 'q', groups: 'q' },
     read(d) {
       ensureIds(d);
       return d.policies.map((p) => ({
@@ -749,7 +760,7 @@ const SEC = {
           ...(String(p.src || '').trim() ? { srcaddr: specNames(d, p.src, false), dstaddr: specNames(d, p.dst, true) } : {}),
           ...(p.src6 ? { srcaddr6: list(p.src6), dstaddr6: list(p.dst6 || 'all') } : {}),
           action: [p.action === 'accept' ? 'accept' : 'deny'], schedule: ['always'], service: list(p.service || 'ALL'),
-          ...(p.utm ? { 'utm-status': ['enable'], 'ssl-ssh-profile': [p.ssl || 'no-inspection'], ...(p.wf ? { 'webfilter-profile': [p.wf] } : {}), ...(p.app ? { 'application-list': [p.app] } : {}), ...(p.ips ? { 'ips-sensor': [p.ips] } : {}), ...(p.dnsf ? { 'dnsfilter-profile': [p.dnsf] } : {}), ...(p.av ? { 'av-profile': [p.av] } : {}) } : {}),
+          ...(p.utm ? { 'utm-status': ['enable'], 'ssl-ssh-profile': [p.ssl || 'no-inspection'], ...(p.wf ? { 'webfilter-profile': [p.wf] } : {}), ...(p.app ? { 'application-list': [p.app] } : {}), ...(p.ips ? { 'ips-sensor': [p.ips] } : {}), ...(p.dnsf ? { 'dnsfilter-profile': [p.dnsf] } : {}), ...(p.av ? { 'av-profile': [p.av] } : {}), ...(p.ef ? { 'emailfilter-profile': [p.ef] } : {}) } : {}),
           ...(p.action === 'accept' && p.nat ? { nat: ['enable'] } : {}), ...(p.off ? { status: ['disable'] } : {}),
         },
       }));
@@ -774,7 +785,7 @@ const SEC = {
       const utm = (f['utm-status'] || [])[0] === 'enable';
       // 原本就開著、這次 unset / disable：設定檔跟著拿掉；原本沒開卻直接指定設定檔：和 FortiOS 一樣不接受
       const was = d.policies.find((p) => String(p.id) === key);
-      if (!utm && ['webfilter-profile', 'ssl-ssh-profile', 'application-list', 'ips-sensor', 'dnsfilter-profile', 'av-profile'].some(has) && !(was && was.utm)) return ERR('要先 set utm-status enable，才能設定安全設定檔（ssl-ssh-profile、webfilter-profile、application-list、ips-sensor、dnsfilter-profile、av-profile）');
+      if (!utm && ['webfilter-profile', 'ssl-ssh-profile', 'application-list', 'ips-sensor', 'dnsfilter-profile', 'av-profile', 'emailfilter-profile'].some(has) && !(was && was.utm)) return ERR('要先 set utm-status enable，才能設定安全設定檔（ssl-ssh-profile、webfilter-profile、application-list、ips-sensor、dnsfilter-profile、av-profile）');
       const ssl = (f['ssl-ssh-profile'] || ['no-inspection'])[0], wfp = (f['webfilter-profile'] || [])[0];
       if (utm && !SSL_PROFILES.includes(ssl)) return notFound(`沒有 SSL 檢查設定檔「${ssl}」；內建的有：${SSL_PROFILES.join('、')}`);
       if (utm && wfp && !(d.wf || {})[wfp]) return notFound(`沒有網頁過濾設定檔「${wfp}」：先用 config webfilter profile 建立`);
@@ -784,8 +795,10 @@ const SEC = {
       const dnsfp = (f['dnsfilter-profile'] || [])[0], avp = (f['av-profile'] || [])[0];
       if (utm && dnsfp && !(d.dnsf || {})[dnsfp]) return notFound(`沒有 DNS 過濾設定檔「${dnsfp}」：先用 config dnsfilter profile 建立`);
       if (utm && avp && !(d.av || {})[avp]) return notFound(`沒有防毒設定檔「${avp}」：先用 config antivirus profile 建立`);
+      const efp = (f['emailfilter-profile'] || [])[0];
+      if (utm && efp && !(d.ef || {})[efp]) return notFound(`沒有郵件過濾設定檔「${efp}」：先用 config emailfilter profile 建立`);
       const val = { name: (f.name || [''])[0], srcIf, dstIf, src, dst, src6: has('srcaddr6') ? f.srcaddr6.join(' ') : '', dst6: has('dstaddr6') ? f.dstaddr6.join(' ') : '', service: svc.includes('ALL') ? 'ALL' : svc.join(', '), action, nat: action === 'accept' && (f.nat || [])[0] === 'enable', off: (f.status || [])[0] === 'disable' };
-      Object.assign(val, utm ? { utm: true, ssl, wf: wfp || '', app: apl || '', ips: ipsn || '', dnsf: dnsfp || '', av: avp || '' } : { utm: false, ssl: '', wf: '', app: '', ips: '', dnsf: '', av: '' });
+      Object.assign(val, utm ? { utm: true, ssl, wf: wfp || '', app: apl || '', ips: ipsn || '', dnsf: dnsfp || '', av: avp || '', ef: efp || '' } : { utm: false, ssl: '', wf: '', app: '', ips: '', dnsf: '', av: '', ef: '' });
       const cur = d.policies.find((p) => String(p.id) === key);
       const tidy = (p) => { for (const k of ['utm', 'ssl', 'wf', 'app', 'ips', 'dnsf', 'av']) if (!p[k]) delete p[k]; return p; };
       if (cur) tidy(Object.assign(cur, val)); else d.policies.push(tidy({ id: +key, ...val }));
@@ -880,7 +893,7 @@ export function fortiConfig(state, dev) {
     if (sec.only && !sec.only(dev)) continue;
     const entries = sec.read(dev, state);
     // 和 FortiOS 一樣，SD-WAN 印在防火牆政策前面（政策會用到 virtual-wan-link）
-    if (name === 'firewall policy') o.push(...wfConfigLines(dev), ...appIpsConfigLines(dev), ...dnsfAvConfigLines(dev), ...sdwanConfigLines(dev));
+    if (name === 'firewall policy') o.push(...wfConfigLines(dev), ...appIpsConfigLines(dev), ...dnsfAvConfigLines(dev), ...efConfigLines(dev), ...sdwanConfigLines(dev));
     if (hasContent(entries)) o.push(...block(name, sec, entries));
     if (name === 'firewall policy') o.push(...dosConfigLines(dev)); // DoS 政策印在一般政策後面
   }
@@ -1066,7 +1079,7 @@ export function fortiSession(getDev, getState) {
       if (w === 'config') rawT.depth++;
       if (w === 'end' && --rawT.depth === 0) {
         stack.pop();
-        const e = rawT.label === 'webfilter' ? applyWfCli(dev(), rawT.lines) : rawT.label === 'app' || rawT.label === 'ips' ? applyAppIpsCli(dev(), rawT.label, rawT.lines) : rawT.label === 'dnsf' || rawT.label === 'av' ? applyDnsfAvCli(dev(), rawT.label, rawT.lines) : rawT.label === 'dos' ? applyDosCli(dev(), rawT.lines) : applySdwanCli(dev(), rawT.lines);
+        const e = rawT.label === 'webfilter' ? applyWfCli(dev(), rawT.lines) : rawT.label === 'app' || rawT.label === 'ips' ? applyAppIpsCli(dev(), rawT.label, rawT.lines) : rawT.label === 'dnsf' || rawT.label === 'av' ? applyDnsfAvCli(dev(), rawT.label, rawT.lines) : rawT.label === 'ef' || rawT.label === 'efbal' ? applyEfCli(dev(), rawT.label, rawT.lines) : rawT.label === 'dos' ? applyDosCli(dev(), rawT.lines) : applySdwanCli(dev(), rawT.lines);
         if (e) { out.push(e, 'Command fail. Return code -651'); return res(); }
         changed = true;
         return res();
@@ -1091,6 +1104,8 @@ export function fortiSession(getDev, getState) {
         if (name === 'ips sensor') { stack.push({ t: 'raw', label: 'ips', depth: 1, lines: [] }); return res(); }
         if (name === 'dnsfilter profile') { stack.push({ t: 'raw', label: 'dnsf', depth: 1, lines: [] }); return res(); }
         if (name === 'antivirus profile') { stack.push({ t: 'raw', label: 'av', depth: 1, lines: [] }); return res(); }
+        if (name === 'emailfilter profile') { stack.push({ t: 'raw', label: 'ef', depth: 1, lines: [] }); return res(); }
+        if (name === 'emailfilter block-allow-list') { stack.push({ t: 'raw', label: 'efbal', depth: 1, lines: [] }); return res(); }
         if (name === 'firewall dos-policy') { stack.push({ t: 'raw', label: 'dos', depth: 1, lines: [] }); return res(); }
         const sec = SEC[name];
         if (!sec || (sec.only && !sec.only(d))) return fail([...parseErr(tok[1] || ''), '（輸入 ? 可以看到有哪些設定區段）']);

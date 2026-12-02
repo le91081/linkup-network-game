@@ -122,7 +122,7 @@ export function runObjective(state, o) {
     // 寄一封信：員工的電腦 → 公司的郵件伺服器 → 對方的 MX；或外面的人從網際網路寄進來
     const r = sendMail(state, o.from, o.to, { via: o.via });
     const expect = o.expect ?? true, pass = r.ok === expect;
-    return { pass, ok: r.ok, reason: pass ? '' : expect ? r.why : `${o.to} 收到了，但這封信應該要被擋下`, failDev: o.from, log: r.log, hops: r.hops };
+    return { pass, ok: r.ok, reason: pass ? '' : expect ? r.why : `${o.to} 收到了，但這封信應該要被擋下`, failDev: o.from, log: r.log, hops: r.hops, ...(r.tagged ? { tagged: r.tagged } : {}) };
   }
   if (o.type === 'roam') {
     // 漫遊：拿著筆電走到另一個位置（在複本上），看它有沒有換到該換的基地台、IP 有沒有變、連線還在不在
@@ -233,7 +233,7 @@ export function runObjective(state, o) {
   const finish = (ok, reason, failDev) => ({ pass: ok === expect, ok, reason: ok && !expect ? `${what}成功了，但這應該要被擋下` : reason, failDev, log, hops });
   let dst;
   if (o.name) {
-    const r = resolveName(state, o.from, o.name);
+    const r = resolveName(state, o.from, o.name, 0, o.type === 'https' || o.type === 'http' ? { browser: true } : {});
     log.push(...r.log); hops.push(...r.hops);
     if (!r.ok) return finish(false, r.reason, r.failDev);
     dst = r.ip;

@@ -23,6 +23,7 @@ import { dnsList, hash, ifaceMac, isVlanSw, vrfOf } from './sim/core.js';
 import { flowsTick } from './sim/bandwidth.js';
 import { roceTick } from './roce.js';
 import { computeDos, dosLog } from './dos.js';
+import { fsbTick } from './utm.js';
 import { computeCopp } from './copp.js';
 import { eemDrain } from './eem.js';
 import { ifaceActive, isBridgePort, l2Explore, macAgeOf, prepL2Attacks } from './sim/l2.js';
@@ -133,6 +134,7 @@ export function recompute(state) {
     for (let k = 0; k < 3 && slaTick(state, (d, op) => slaProbe(state, d, op)); k++) passes();
     trackTick(state, logEvent);
     dnsXferTick(state); // DNS 的次要伺服器：照 refresh / NOTIFY 向主要伺服器拿區域
+    fsbTick(state, (from, spec) => transact(state, from, spec)); // FortiGate 連不連得到 FortiSandbox
     if (state.v6) recompute6(state, logEvent, computeEigrp6, computeRipng);
     state.rt.booting = booting;
     for (const id of ids) if (isFinite(booting[id])) state.rt.pending.push({ at: state.clock + booting[id], dev: id, kind: 'boot', text: `${state.devices[id].name}：開機中` });

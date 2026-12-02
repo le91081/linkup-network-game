@@ -34,7 +34,7 @@ npm run build    # 輸出到 dist/
 | 3 企業網路 | 7 | 防火牆政策與 DMZ、靜態路由、靜態 NAT 與位址池、hairpin、郵件、DNS 轉送器 |
 | 4 資料中心 | 10 | ToR 與 SVI、Spine-Leaf、光纖與收發器、Jumbo Frame、電力與 UPS、breakout、負載平衡器、vPC |
 | 5 無線網路 | 7 | SSID 與加密、PoE 與頻道、訪客網路、頻道寬度與 DFS、6 GHz、入口網頁、mesh |
-| 6 網路安全 | 23 | DHCP Snooping、Port Security、ACL、DAI、802.1X、VLAN hopping、Private VLAN、ZBF、NGFW、DoS、DNSSEC |
+| 6 網路安全 | 25 | DHCP Snooping、Port Security、ACL、DAI、802.1X、VLAN hopping、Private VLAN、ZBF、NGFW、DoS、DNSSEC、DoH 與沙箱、郵件過濾 |
 | 7 VPN 與廣域備援 | 19 | IPsec、SSL-VPN、雙線路備援、GRE / VTI / DMVPN、NAT-T、SD-WAN、MPLS L3VPN、Metro Ethernet |
 | 8 高可用與進階路由 | 15 | STP、EtherChannel、HSRP / VRRP / GLBP、DHCP Relay、OSPF、VLSM、BFD、防火牆 HA、MST、堆疊、UDLD |
 | 9 IPv6 | 12 | 位址與 SLAAC、雙協定、DHCPv6、OSPFv3、EIGRP for IPv6、RIPng、IPv6 ACL、RA Guard、Prefix Delegation、NAT64 |
