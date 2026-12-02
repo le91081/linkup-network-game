@@ -17,7 +17,7 @@ import { counters, onBulk } from '../engine/wire.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
-import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd } from './term-auto.js';
+import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
 import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
 import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
@@ -275,6 +275,7 @@ export function buildTerminal(ctx, body) {
       if (dev.git) { print('  ./backup.sh             用 SSH 把每台設備的 running-config 抓回工作目錄', 'dim'); print('  git status | diff | add | commit -m "說明" | log [--oneline] [-p] | show <版本> | blame <檔名> | restore <檔名>', 'dim'); print('  ls / cat / head / tail <檔名>   工作目錄裡的設定檔', 'dim'); }
       if (dev.tf) { print('  terraform init | validate | plan | apply [-auto-approve]   Terraform（main.tf 也可以在 Terraform 分頁編輯）', 'dim'); print('  terraform import <位址> <ID> · terraform state list · ls / cat main.tf', 'dim'); }
       if (dev.ansible) { print('  ansible-playbook -i inventory.ini <playbook> [--check] [-v] [--limit 主機]   執行 playbook', 'dim'); print('  ls / cat <檔名>          列出 / 顯示控制主機上的檔案', 'dim'); }
+      if (dev.py) { print('  python3 <檔名>          執行 Python 腳本（腳本可以在 Python 分頁編輯）', 'dim'); print('  python3 --version · pip list · ls / cat <檔名>', 'dim'); }
       if (dev.docker) {
         print('  docker ps [-a]          列出容器；PORTS 欄是發佈的連接埠（主機:埠->容器埠）', 'dim');
         print('  docker run -d --name <名稱> -p [位址:]主機埠:容器埠 <映像檔>   建立並啟動容器', 'dim');
@@ -411,6 +412,8 @@ export function buildTerminal(ctx, body) {
       ctx.commit(false);
     } else if (dev.tf && ['ls', 'cat', 'less', 'more'].includes(c) && tfFileCmd(dev, c, args, print)) {
       // Terraform 控制主機上的檔案
+    } else if (dev.py && ['python3', 'python', 'pip', 'pip3', 'ls', 'cat', 'less', 'more', 'head'].includes(c) && pyCmd(app, dev, c, args, print)) {
+      ctx.commit(false); // python3 執行的腳本可能改了設備的設定
     } else if (c === 'ansible-playbook' && dev.ansible) {
       ansibleCmd(app, dev, line.trim(), print);
       ctx.commit(false);
@@ -1315,6 +1318,7 @@ export function buildTerminal(ctx, body) {
     if ((r.kind !== 'ios' || r.monitor) && consoleFollow(app, r.conn.to, 'vty:' + r.conn.cid, print)) draw();
   });
   const chips = dev.docker ? ['docker ps -a', 'docker port web', 'curl http://localhost:8080', 'ip addr', 'help'] : dev.tf ? ['ls', 'cat main.tf', 'terraform init', 'terraform plan', 'terraform apply', 'help'] : dev.git ? ['git log --oneline', 'git show HEAD', './backup.sh', 'git status', 'git diff', 'help']
+    : dev.py ? ['ls', `cat ${dev.py.main}`, `python3 ${dev.py.main}`, 'pip list', 'help']
     : dev.ansible ? ['ls', 'cat inventory.ini', `ansible-playbook -i inventory.ini ${dev.ansible.file}`, `ansible-playbook -i inventory.ini ${dev.ansible.file} --check -v`, 'help']
       : ['ip addr', 'ip route', 'ping 8.8.8.8', 'traceroute 8.8.8.8', 'nslookup www.example.com', 'ip neigh', 'help'];
   body.append(term, h('div', { class: 'chips' }, chips.map((x) =>

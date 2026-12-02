@@ -750,7 +750,7 @@ function baseTabs(dev) {
       dev.web && ['web', '網站', webTab], dev.docker && ['docker', 'Docker', dockerTab], hasNfsTab(dev) && ['nfs', '儲存', nfsTab],
       (dev.services || []).some((s) => s.proto === 'udp' && s.port === 514) && ['syslog', 'Syslog', M.syslogTab],
       (isTftp(dev) || isFtp(dev) || isScp(dev)) && ['files', '檔案', OPS.filesTab], dev.nms && ['nms', '網管', OPS.nmsTab], dev.cucm && ['cucm', 'CUCM', V.cucmTab],
-      (dev.apps || []).includes('api') && ['api', 'API', AUTO.apiTab], dev.dnac && ['dnac', 'Catalyst Center', AUTO.dnacTab], ((dev.apps || []).includes('ansible') || dev.ansible) && ['ansible', 'Ansible', AUTO.ansibleTab], dev.tf && ['tf', 'Terraform', AUTO.terraformTab],
+      (dev.apps || []).includes('api') && ['api', 'API', AUTO.apiTab], dev.dnac && ['dnac', 'Catalyst Center', AUTO.dnacTab], ((dev.apps || []).includes('ansible') || dev.ansible) && ['ansible', 'Ansible', AUTO.ansibleTab], dev.tf && ['tf', 'Terraform', AUTO.terraformTab], dev.py && ['py', 'Python', AUTO.pythonTab],
       dev.cam && ['cam', '攝影機', CAM.camTab], CATALOG[dev.model].nvr && ['nvr', '錄影', CAM.nvrTab],
       ((dev.mcastSrc || []).length || (dev.igmp || []).length) && ['mcast', '多點傳送', CAM.mcastTab],
       ['cap', '封包擷取', DG.captureTab], T.term].filter(Boolean);

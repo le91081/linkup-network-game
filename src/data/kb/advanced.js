@@ -259,7 +259,7 @@ export const ADVANCED = [
   },
   {
     id: 'python-net', t: 'Python 與網路自動化', en: 'Python for Network Automation', cat: 'cloud',
-    keys: ['Python', 'Netmiko', 'NAPALM', 'requests'], tags: ['Python', '自動化'],
+    keys: ['Python', 'Netmiko', 'NAPALM', 'requests', 'Traceback'], tags: ['Python', '自動化', 'Traceback'],
     sum: '網路自動化最常用的語言。會讀懂一段腳本在做什麼（迴圈、字典、呼叫 API、處理回應），就能應付考試，也能開始把重複的工作交給程式。',
     body: [
       '不需要成為軟體工程師。網路工程師用到的 Python 很集中：資料結構（清單、字典）、迴圈與條件、讀寫檔案、呼叫函式庫。真正做事的是函式庫：Netmiko（用 SSH 對設備下指令）、NAPALM（跨廠牌的統一介面）、requests（呼叫 REST API）、ncclient（NETCONF）、Jinja2（用範本產生設定）。',
@@ -272,6 +272,11 @@ export const ADVANCED = [
       {
         h: '三種連到設備的方式',
         table: { head: ['方式', '函式庫', '拿到的是', '適合'], rows: [['SSH ＋ CLI', 'Netmiko、Paramiko', '文字（要自己解析，或用 TextFSM / Genie）', '什麼設備都能用；舊設備'], ['NETCONF', 'ncclient', 'XML，照 YANG 模型', '有交易、可以先驗證再提交'], ['RESTCONF / REST', 'requests', 'JSON', '簡單、好除錯；控制器的 API']] },
+      },
+      {
+        h: '讀懂 Traceback',
+        p: ['腳本出錯時，Python 印出 Traceback。從最後一行讀起：那是例外的種類與訊息。往上每兩行是一層呼叫（File "…", line N, in 函式名稱，下面是那一行的程式碼），最下面那一層就是真正出錯的地方，上面是一路呼叫進來的位置。', 'requests 不會因為設備回了 4xx 就停下來：要呼叫 r.raise_for_status() 才會丟出 HTTPError。沒有呼叫的請求，要自己看 r.status_code，不然錯誤會被默默吞掉。'],
+        table: { head: ['例外', '意思', '常見的原因'], rows: [['SyntaxError、IndentationError', '語法錯了，一行都還沒執行', '少了冒號或括號、縮排不一致'], ['NameError', '名稱不存在', '變數打錯字、還沒定義就使用、true 要寫成 True'], ['KeyError', 'dict 裡沒有這個鍵', '鍵打錯、資料其實在另一層、JSON 的鍵帶著模組名稱'], ['IndexError', 'list 的索引超出範圍', '結果是空的 list'], ['TypeError', '型態不對', '字串加數字、對 None 取值、參數個數不對'], ['AttributeError', '物件沒有這個屬性或方法', '把 Response 當成 dict、函式回傳了 None'], ['requests.exceptions.HTTPError', 'raise_for_status() 發現 4xx / 5xx', '網址（404）、帳號密碼（401）、Content-Type（415）'], ['requests.exceptions.ConnectionError', '根本沒有連上', '位址錯、路由、防火牆、服務沒開']] },
       },
       {
         h: '工具怎麼選',

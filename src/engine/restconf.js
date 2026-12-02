@@ -181,6 +181,9 @@ function route(state, d, method, rest, body, user) {
     }
     return not();
   }
+  // 介面名稱裡的 / 沒有編碼：設備以為是更深一層的路徑
+  const raw = rest.match(/^ietf-interfaces:interfaces\/interface=([^/]+\/.+)$/);
+  if (raw) return reply(404, errBody('invalid-value', 'uri keypath not found'), `沒有這個路徑：介面名稱「${raw[1]}」裡的「/」在網址裡要寫成 %2F，例如 interface=${raw[1].replace(/\//g, '%2F')}`);
   if (rest === 'ietf-interfaces:interfaces-state') {
     if (method !== 'GET') return not();
     return reply(200, { 'ietf-interfaces:interfaces-state': { interface: ifaceList(d).map((x) => {

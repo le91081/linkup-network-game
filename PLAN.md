@@ -59,12 +59,12 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 9. 高可用 | 15 | 0 | 0 | 0 |
 | 10. 時間、效能與流量 | 12 | 0 | 0 | 0 |
 | 11. 設備管理與維運 | 18 | 0 | 0 | 0 |
-| 12. 自動化、雲端與虛擬化 | 6 | 0 | 0 | 0 |
+| 12. 自動化、雲端與虛擬化 | 7 | 0 | 0 | 0 |
 | 13. 設備型錄 | 13 | 0 | 0 | 0 |
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **227** | **0** | **0** | **5** |
+| **合計** | **228** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -75,7 +75,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
-| 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界）；Python 腳本的關卡 | 對應 ENCOR 1.3、6.1 與 CCIE 2.1；知識庫已經有文章 |
+| 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界） | 對應 ENCOR 1.3 與 CCIE 2.1；知識庫已經有文章 |
 | 資料中心 | EVPN 的 multi-site；UCS 與 Intersight、ACI、Nexus Dashboard | VXLAN、EVPN、L3VNI、主機路由、ESI 已經有（21-4、21-5、21-7、22-8）；後三項是 DCCOR 的運算與 ACI 條目 |
 | 工程品質 | 依章節延遲載入 | — |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
@@ -310,6 +310,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- | --- |
 | REST API / RESTCONF / NETCONF | ✅ | IOS XE 的 RESTCONF（介面、主機名稱、VLAN、靜態路由）、Basic 驗證、JSON / XML、狀態碼、自簽憑證；NETCONF（`netconf-yang`、SSH 的 830 埠要有 RSA 金鑰、<hello> 的 capabilities、running 的 <get-config> / <edit-config>、<rpc-error>）；主機的 API 分頁、curl 與 netconf-console2 | 15-1、15-4 |
 | 設定檔與批次部署 | ✅ | Ansible：inventory、YAML、network_cli、cisco.ios 資源模組、ios_config / ios_command、--check、冪等；沒有 roles、Vault。Terraform：main.tf（HCL，aws_security_group 的 inline 規則）、init / validate / plan / apply（要回答 yes）、組態漂移 (drift)、import、apply -refresh-only、terraform.tfstate | 15-2、15-6、16-5、21-6 |
+| Python 腳本 | ✅ | 自動化工作站的「Python」分頁與 `python3`：Python 3 的子集（資料型態、流程、函式、例外、f-string、推導式），Traceback 照 Python 的格式；`requests` 真的走網路到 RESTCONF（SSLError、InsecureRequestWarning、XML 與 `.json()`、`raise_for_status()`、ConnectionError），`netmiko` 用 SSH 登入 IOS 下指令；`json`、`urllib.parse`、`re`。沒有 class、lambda、檔案 | 15-7 |
 | 控制器式網路 | ✅ | Catalyst Center：Token 驗證的北向 API、SNMP / SSH 輪詢的設備清單、AI 驅動的問題清單；範本（Velocity 變數、草稿與提交的版本、用 SSH 部署到選取的設備、每台的 SUCCESS / FAILURE 與失敗的那一行）；API 只能讀取，範本只能在圖形介面部署 | 15-3、15-5 |
 | 雲端 | ✅ | AWS 的 VPC：子網路與路由表、IGW 與彈性 IP、NAT 閘道、安全群組、網路 ACL、VGW 與站對站 VPN（路由傳播、下載設定檔）、應用程式負載平衡器（接聽器、目標群組、健康檢查要過目標的安全群組與網路 ACL、沒有健康的目標回 503）、多個 VPC：VPC peering（要對方接受、網段不能重疊、不能轉送）與 Transit Gateway（attachment、路由傳播、靜態路由） | 16-1 – 16-4 |
 | 虛擬化 | ✅ | VMware ESXi 主機：虛擬交換器、連接埠群組與 VLAN 標籤 (VST)、vmk0 管理介面、虛擬機器（虛擬網卡只能接主機的虛擬埠）、不送 DTP / BPDU；NIC teaming：vmnic0、vmnic1 兩張上行（依虛擬埠輪流分配、斷線自動改走另一張、Active / Standby、上行之間不轉送、從上行收到的廣播只交給固定走那張的 VM）；路由器的 VRF 見第 3 節；vMotion：其他的 VMkernel 介面卡（vmk1…：連接埠群組、IP、啟用 vMotion）、相容性檢查（兩台主機的 vMotion 介面卡用 TCP 8000 真的連一次、目的主機要有同名的連接埠群組與空的虛擬埠；只比對名稱、不比對 VLAN）、遷移時虛擬網卡接到目的主機同名的群組 →「虛擬機器」分頁；IP hash 的 teaming：vSwitch 的上行綁成一條靜態的 EtherChannel（標準 vSwitch 不會 LACP，交換器要 mode on），「上行」卡片選負載平衡；Distributed Switch 的 LACP LAG 沒有另外做 | 17-1、17-4、17-5、17-6 |
@@ -402,7 +403,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 222 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 223 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -420,7 +421,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 12 語音與 QoS | 5 | 12-1 電話接上了，然後呢？、12-2 語音斷斷續續、12-3 新的 AP 怎麼插都不亮、12-4 專線一斷，電話就聽不清楚、12-5 監視器的錄影一卡一卡 |
 | 13 進階路由 | 15 | 13-1 誰當 DR？、13-2 10G 和 1G 一樣快？、13-3 分公司自成一區、13-4 兩家 ISP 都要用、13-5 併購的工廠只會靜態路由、13-6 備份走另一條線、13-7 分公司的路由表太大了、13-8 工廠接了一條供應商專線、13-9 兩個出口，同一個 AS、13-10 共用服務放在全域的路由表、13-11 分公司的 EIGRP 鄰居起不來，訊務都擠在 4G、13-12 舊工廠的 RIP：一半的機台連不到、13-13 總部的 IPTV，分公司看不到、13-14 分公司停電之後，總部到機房斷了三分鐘、13-15 換成 E-Tree 之後，分公司之間就不通了 |
 | 14 無線控制器與無線環境 | 7 | 14-1 AP 找不到控制器、14-2 牆後面收不到、14-3 走到另一頭就斷線、14-4 控制器重開機，整棟的 Wi-Fi 斷了六分鐘、14-5 分公司的專線一斷，Wi-Fi 也跟著斷、14-6 一走進會議室，Teams 就斷一下、14-7 換了 Wi-Fi 7 的基地台，速度跟以前一樣 |
-| 15 網路自動化 | 6 | 15-1 用 API 管理路由器、15-2 一次設定四台交換器、15-3 控制器說哪裡有問題、15-4 資安說 HTTPS 管理要關掉，自動化要改用 NETCONF、15-5 三台新交換器，用控制器的範本一次設好、15-6 昨晚有人改了 Core，今天倉儲全斷了 |
+| 15 網路自動化 | 7 | 15-1 用 API 管理路由器、15-2 一次設定四台交換器、15-3 控制器說哪裡有問題、15-4 資安說 HTTPS 管理要關掉，自動化要改用 NETCONF、15-5 三台新交換器，用控制器的範本一次設好、15-6 昨晚有人改了 Core，今天倉儲全斷了、15-7 交接下來的 Python 腳本 |
 | 16 雲端網路 | 5 | 16-1 把網站搬上雲端、16-2 私有子網路與混合雲、16-3 加了負載平衡器，網站反而打不開、16-4 兩條 peering 接好了，開發環境還是連不到正式環境、16-5 昨晚有人在主控台改了安全群組 |
 | 17 虛擬化 | 6 | 17-1 一台主機，三個網段、17-2 兩家公司，同一個網段、17-3 容器跑起來了，網頁卻打不開、17-4 同一個 VLAN，一台通一台不通、17-5 主機要維護，虛擬機器搬家、17-6 想要兩倍頻寬，結果整台斷線 |
 | 18 封包實驗室 | 5 | 18-1 信封換了幾次？、18-2 交換器怎麼知道往哪送？、18-3 廣播會傳到哪裡？、18-4 敲門的三個步驟、18-5 外面看到的你是誰？ |
@@ -440,12 +441,12 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | Cisco CCNA 200-301 v1.1 | 53 條中的 52 條 | 5.2 安全計畫的要素（題庫有三題、知識庫有文章） |
 | CompTIA Network+ N10-009 | 25 條全部 | — |
 | CompTIA Security+ SY0-701 | 網路相關的 12 條全部（加上 1.4 密碼學與 PKI） | — |
-| Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 39 條 | 1.3 SD-Access；5.4.d TrustSec 與 MACsec；6.1 Python |
+| Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 41 條 | 1.3 SD-Access |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條中的 21 條 | 2.1 SD-Access；2.2 SD-WAN |
-| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 21 條 | 1.4 ACI；1.10 streaming telemetry；1.11 Nexus Dashboard；2.1 – 2.5 UCS 與 Intersight；3.1 Fibre Channel；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.1.e MACsec；5.2、5.3 運算與儲存的安全 |
+| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 23 條 | 1.4 ACI；1.10 streaming telemetry；1.11 Nexus Dashboard；2.1 – 2.5 UCS 與 Intersight；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.2、5.3 運算與儲存的安全 |
 
-CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 與 SD-WAN 的控制器、MACsec 的模型。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的運算 (UCS)、Fibre Channel、ACI 與 Nexus Dashboard 遊戲裡還沒有設備模型。
+CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 與 SD-WAN 的控制器。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的運算 (UCS)、ACI 與 Nexus Dashboard 遊戲裡還沒有設備模型。
 
 ## 19. 實作紀錄
 
@@ -505,6 +506,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 50 | 三相 PDU 的每一相電流與插座、八卡 GPU 節點（Dell XE9680，八條 rail、六個電源供應器） | 22-9 | 「還可以做的」高可用的最後一項（逐個插座的電流）與資料中心的八卡機型 |
 | 51 | EVPN 的 ESI 多重歸屬（ethernet-segment、system-mac、DF、split horizon、`show nve ethernet-segment`） | 21-7 | 「還可以做的」資料中心的第一項；vPC 之外的另一種雙歸，DCCOR 與實務上的新設計都用得到 |
 | 52 | Fibre Channel：VSAN、FLOGI / FCNS、zoning（zoneset activate）、NPV 與 NPIV、LUN masking；MDS 9148T / 9132T、FC HBA 的伺服器、NetApp AFF A400 | 4-11 | 「還可以做的」資料中心的 Fibre Channel；DCCOR 3.1 |
+| 53 | EVPN 帶 L3VNI 的主機路由（Type-2 的 MAC-IP 進 VRF 成為 /32，主機換機櫃跟著換）；Python 腳本：直譯器、`requests` 對 RESTCONF、`netmiko`、Traceback | 15-7 | 「還可以做的」資料中心的主機路由與自動化的 Python 關卡；ENCOR 6.1 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 

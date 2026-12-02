@@ -1,4 +1,4 @@
-// 自動化主機上的工具：API 用戶端（像 Postman）與 Ansible（ansible-playbook）
+// 自動化主機上的工具：API 用戶端（像 Postman）、Ansible（ansible-playbook）、Terraform、Python 腳本
 import { h, button, ownKeys } from './dom.js';
 import { note, cardHead, badge, toggle, inp, field } from './form.js';
 import { fmtIp } from '../engine/ip.js';
@@ -10,6 +10,7 @@ import { IOS_XE, iosSession, hostName } from '../engine/ios.js';
 import { inventory, tplVars, tplLatest, tplCommit, tplDeploy } from '../engine/dnac.js';
 import { iosRun } from './cli.js';
 import { parseHcl, terraform, tfApplyConfirmed, tfStateJson } from '../engine/terraform.js';
+import { runPyFile, pyCheck } from '../engine/python.js';
 
 const YANG = 'application/yang-data+json';
 const CTYPES = [[YANG, YANG], ['application/yang-data+xml', 'application/yang-data+xml'], ['application/json', 'application/json'], ['', '（不指定）']];
@@ -224,19 +225,20 @@ function insertAt(el, s) {
  * Tab 插入兩個空白，選了好幾行就整段往右縮；Shift + Tab 往左縮；Enter 新的一行沿用目前的縮排（行尾是「:」、「{」、「[」再多縮一層）。
  * 回傳 true 表示內容有變
  */
-export function codeKey(el, e) {
+export function codeKey(el, e, unit = '  ') {
+  const U = unit.length; // 一層縮排：YAML 兩格、Python 四格
   const v = el.value, a = el.selectionStart, b = el.selectionEnd;
   const lineStart = (i) => v.lastIndexOf('\n', i - 1) + 1;
   if (e.key === 'Tab') {
     e.preventDefault();
     const s0 = lineStart(a), multi = v.slice(a, b).includes('\n');
-    if (!e.shiftKey && !multi) { insertAt(el, '  '); return true; }
+    if (!e.shiftKey && !multi) { insertAt(el, unit); return true; }
     const end = b > a && v[b - 1] === '\n' ? b - 1 : b;
     const lines = v.slice(s0, end).split('\n');
     let first = 0, total = 0;
     const out = lines.map((l, i) => {
-      if (!e.shiftKey) { if (i === 0) first = 2; total += 2; return '  ' + l; }
-      const n = Math.min(2, l.match(/^ */)[0].length);
+      if (!e.shiftKey) { if (i === 0) first = U; total += U; return unit + l; }
+      const n = Math.min(U, l.match(/^ */)[0].length);
       if (i === 0) first = -n;
       total -= n;
       return l.slice(n);
@@ -248,7 +250,7 @@ export function codeKey(el, e) {
   }
   if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
     const s0 = lineStart(a), cur = v.slice(s0, a);
-    const ind = cur.match(/^ */)[0] + (/[:{[]\s*$/.test(cur) ? '  ' : '') + (/^\s*- /.test(cur) && /:\s*$/.test(cur) ? '  ' : '');
+    const ind = cur.match(/^ */)[0] + ((U === 2 ? /[:{[]\s*$/ : /[:{[(]\s*$/).test(cur) ? unit : '') + (U === 2 && /^\s*- /.test(cur) && /:\s*$/.test(cur) ? unit : '');
     e.preventDefault();
     insertAt(el, '\n' + ind);
     return true;
@@ -436,6 +438,75 @@ export function terraformTab(ctx, body) {
       '}',
       'protocol：tcp、udp、icmp、"-1"（全部）· 來源也可以寫 security_groups = ["sg-…"]',
       '指令：init、validate、plan、apply（-auto-approve、-refresh-only）、import <位址> <ID>、state list',
+    ].join('\n') })));
+}
+
+// ───────────────────────── Python ─────────────────────────
+
+/**
+ * 跑一個 Python 腳本（Python 分頁的按鈕與終端機的 python3 共用）。
+ * 結果記在 d.py.last = { file, rc, at, out: [每一行], calls: [{ method, url, status, dev }], exc }，關卡用它檢查
+ */
+export function pythonRun(app, devId, file) {
+  const st = app.state, d = st.devices[devId];
+  const r = runPyFile(st, devId, file);
+  const to = [...r.calls].reverse().find((c) => c.dev);
+  if (r.res) app.showTrace(`${d.name} → ${to ? st.devices[to.dev].name : '?'}（python3 ${file}）`, r.res.log, r.res.hops, r.res);
+  if (r.secs) app.tick(Math.ceil(r.secs));
+  return r;
+}
+
+const PY_CLS = { '': '', bad: 'bad', warn: 'warn', hint: 'hint' };
+
+export function pythonTab(ctx, body) {
+  const { app, dev } = ctx;
+  const p = dev.py, files = Object.keys(p.files);
+  const ui = ((app.pyUi ||= {})[dev.id] ||= { file: p.main || files[0], out: null });
+  if (!files.includes(ui.file)) ui.file = p.main || files[0];
+  body.append(h('p', { class: 'tip', text: '工作站上的 Python 3：「執行」等於在終端機輸入 python3 <檔名>。requests 的請求、netmiko 的 SSH 都真的走網路到設備；出錯時照 Python 的格式印出 Traceback，最後一行是例外的種類與訊息。' }));
+  const area = h('textarea', { class: 'code ans-edit py-edit', rows: 18, spellcheck: 'false', wrap: 'off', value: p.files[ui.file] });
+  // 行號：Traceback 說的是第幾行
+  const gutter = h('pre', { class: 'py-gutter', 'aria-hidden': 'true' });
+  const nums = () => { gutter.textContent = Array.from({ length: area.value.split('\n').length }, (_, k) => k + 1).join('\n'); gutter.scrollTop = area.scrollTop; };
+  area.addEventListener('scroll', () => { gutter.scrollTop = area.scrollTop; });
+  const lint = h('div', { class: 'api-lint' });
+  const doLint = () => { const e = pyCheck(area.value); lint.replaceChildren(e ? note('warn', `第 ${e.line} 行 ${e.kind}: ${e.msg}`) : note('ok', '語法正確（執行了才知道會不會出錯）')); nums(); };
+  area.addEventListener('keydown', (e) => { if (codeKey(area, e, '    ')) doLint(); ownKeys(e); });
+  area.addEventListener('input', doLint);
+  area.addEventListener('change', () => { p.files[ui.file] = area.value; ctx.commit(false); });
+  const save = () => { p.files[ui.file] = area.value; };
+  const fileBtn = (n) => h('button', { type: 'button', class: ui.file === n ? 'on' : '', onclick: () => { save(); ui.file = n; ctx.commit(false); app.renderPanel(); } }, n);
+  const run = () => {
+    save();
+    const r = pythonRun(app, dev.id, ui.file);
+    ui.out = { cmd: `python3 ${ui.file}`, lines: r.lines, rc: r.rc };
+    ui.scrollToOut = true;
+    ctx.commit(false);
+    app.renderPanel();
+  };
+  const orig = (p.orig || {})[ui.file];
+  const restore = orig != null && orig !== p.files[ui.file] ? button('還原成原本的內容', { small: true, onclick: () => { p.files[ui.file] = orig; ctx.commit(false); app.renderPanel(); } }) : null;
+  const bar = h('div', { class: 'ans-bar' }, h('div', { class: 'api-curl mono', text: `$ python3 ${ui.file}` }), restore, button('執行', { ic: 'play', kind: 'primary', small: true, onclick: run }));
+  body.append(h('div', { class: 'card' }, files.length > 1 ? h('div', { class: 'seg' }, ...files.map(fileBtn)) : cardHead(ui.file), bar, h('div', { class: 'py-wrap' }, gutter, area), lint));
+  doLint();
+  if (ui.out) {
+    const outCard = h('div', { class: 'card' }, cardHead('輸出', badge(ui.out.rc === 0 ? 'on' : 'off', `結束代碼 ${ui.out.rc}`)),
+      h('div', { class: 'term ans-out py-out' }, h('div', { class: 'term-out' }, h('div', { class: 'tl cmd', text: '$ ' + ui.out.cmd }), ...ui.out.lines.map((l) => h('div', { class: `tl ${PY_CLS[l.c] ?? ''}`, text: l.t || ' ' })))));
+    body.append(outCard);
+    if (ui.scrollToOut) { ui.scrollToOut = false; requestAnimationFrame(() => { body.scrollTop += outCard.getBoundingClientRect().top - body.getBoundingClientRect().top - 12; }); }
+  }
+  body.append(h('details', { class: 'card api-tpl' }, h('summary', { text: '可以用的語法與模組' }),
+    h('div', { class: 'mono muted ans-mods', text: [
+      '型態：int float str bool None list tuple dict（沒有 set、class、lambda）',
+      '流程：if / elif / else、for、while、break、continue、def、return、try / except / finally、with',
+      '字串：f"{x}"、"{}".format(x)、"%s" % x、split() strip() replace() join() startswith() …',
+      'json          dumps(obj, indent=2)、loads(text)',
+      'requests      get / post / put / patch / delete(url, auth=(帳號, 密碼), headers={…}, json=…, verify=False)',
+      '              回應：.status_code .ok .text .json() .raise_for_status()',
+      'urllib3       disable_warnings()        urllib.parse  quote(text, safe="")',
+      'netmiko       ConnectHandler(device_type="cisco_ios", host=…, username=…, password=…)',
+      '              .send_command("show …")  .send_config_set([...])  .save_config()  .disconnect()',
+      're            search / match / findall / sub        sys.exit()   time.sleep()',
     ].join('\n') })));
 }
 

@@ -20,6 +20,8 @@ import { isNexus } from './mtu.js';
  */
 let showRunner = null;
 export function registerShow(fn) { showRunner = fn; }
+/** show 指令的完整輸出（UI 登記了才有；沒有回傳 null） */
+export const showLines = (state, id, sess, line) => (showRunner ? showRunner(state, id, sess, line) : null);
 
 /** inventory 的 ansible_network_os 是哪一種：'ios'、'nxos'，不認得回傳 null */
 export const netOs = (v) => { const s = String(v ?? '').trim(); return s === 'ios' || s === 'cisco.ios.ios' ? 'ios' : s === 'nxos' || s === 'cisco.nxos.nxos' ? 'nxos' : null; };
@@ -266,8 +268,8 @@ function ifLine(d, name) {
   return `interface ${longIf(p ? p.label : kind + num)}${sub ? '.' + sub : ''}`;
 }
 
-/** 一條受管設備的連線（network_cli） */
-class Conn {
+/** 一條受管設備的連線（network_cli）；Python 的 netmiko 也用它 */
+export class Conn {
   constructor(state, from, host, vars) { Object.assign(this, { state, from, host, vars, conn: null, sess: null, dev: null }); }
   /** 開 SSH 並登入。失敗回傳 { unreachable: msg, hint } */
   open() {

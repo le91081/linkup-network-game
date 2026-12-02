@@ -1,6 +1,7 @@
-// 終端機裡的自動化指令：curl（呼叫 REST API）與 ansible-playbook
+// 終端機裡的自動化指令：curl（呼叫 REST API）、ansible-playbook、terraform、git、python3
 import { sendApi, sendNetconf } from './panel-auto.js';
-import { ansibleRun } from './panel-auto.js';
+import { ansibleRun, pythonRun } from './panel-auto.js';
+import { PIP } from '../engine/python.js';
 import { parseYaml, yamlErrorText } from '../engine/yaml.js';
 import { terraform, tfApplyConfirmed, tfStateJson } from '../engine/terraform.js';
 import { git, runBackup } from '../engine/git.js';
@@ -188,6 +189,45 @@ export function fileCmd(dev, c, args, print) {
   }
   if (c === 'ansible' && args[0] === '--version') { ['ansible [core 2.16.3]', '  config file = /home/netops/ansible.cfg', '  python version = 3.11.6', '  jinja version = 3.1.3', '  libyaml = True'].forEach((l) => print(l, 'pre')); return true; }
   if (c === 'ansible-galaxy' && args[0] === 'collection' && args[1] === 'list') { ['# /home/netops/.ansible/collections/ansible_collections', 'Collection        Version', '----------------- -------', 'ansible.netcommon 6.1.1', 'ansible.utils     3.1.0', 'cisco.ios         8.0.0', 'cisco.nxos        8.1.0'].forEach((l) => print(l, 'pre')); return true; }
+  return false;
+}
+
+// ───────────────────────── Python ─────────────────────────
+
+/** Python 工作站：python3 <檔名>、python3 --version、pip list、ls、cat。認得的指令回傳 true */
+export function pyCmd(app, dev, c, args, print) {
+  const p = dev.py;
+  if (c === 'python3' || c === 'python') {
+    if (args[0] === '-m' && args[1] === 'pip') return pyCmd(app, dev, 'pip', args.slice(2), print);
+    if (!args.length) { print('Python 3.12.3 (main, Nov  6 2024, 18:32:19) [GCC 13.2.0] on linux', 'pre'); print('這裡不提供互動式的 Python：程式寫在檔案裡（Python 分頁可以編輯），再用 python3 <檔名> 執行', 'hint'); return true; }
+    if (args[0] === '--version' || args[0] === '-V') { print('Python 3.12.3', 'pre'); return true; }
+    if (args[0].startsWith('-')) { print(`unknown option ${args[0]}`, 'bad'); return true; }
+    const file = args[0].replace(/^\.\//, '');
+    if (!(file in p.files)) { print(`python3: can't open file '/home/netops/${file}': [Errno 2] No such file or directory`, 'bad'); return true; }
+    const r = pythonRun(app, dev.id, file);
+    for (const l of r.lines) print(l.t, l.c === 'bad' ? 'bad' : l.c === 'warn' ? 'warn' : l.c === 'hint' ? 'hint' : 'pre');
+    return true;
+  }
+  if (c === 'pip' || c === 'pip3') {
+    if (args[0] === 'list' || args[0] === 'freeze') {
+      if (args[0] === 'freeze') { for (const [n, v] of PIP) print(`${n}==${v}`, 'pre'); return true; }
+      print('Package            Version', 'pre'); print('------------------ ---------', 'pre');
+      for (const [n, v] of PIP) print(n.padEnd(19) + v, 'pre');
+      return true;
+    }
+    if (args[0] === 'install') { print('error: externally-managed-environment', 'bad'); print('這台工作站是隔離的實驗環境，連不到 PyPI：requests、netmiko 已經裝好了（pip list）', 'hint'); return true; }
+    print(`ERROR: unknown command "${args[0] || ''}"`, 'bad');
+    return true;
+  }
+  if (c === 'ls') { print(Object.keys(p.files).sort().join('  '), 'pre'); return true; }
+  if (['cat', 'less', 'more', 'head'].includes(c)) {
+    const f = args.find((x) => !x.startsWith('-'));
+    if (!f) { print(`${c}: missing operand`, 'bad'); return true; }
+    if (!(f in p.files)) { print(`${c}: ${f}: No such file or directory`, 'bad'); return true; }
+    const ls = p.files[f].replace(/\n$/, '').split('\n');
+    (c === 'head' ? ls.slice(0, 10) : ls).forEach((l) => print(l, 'pre'));
+    return true;
+  }
   return false;
 }
 

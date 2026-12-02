@@ -9032,6 +9032,87 @@ console.log('\nFibre Channel：VSAN、FLOGI / FCNS、zoning、NPV 與 NPIV、LUN
   }
 }
 
+console.log('\nPython 腳本：直譯器、requests 對 RESTCONF、netmiko 的 SSH、15-7 的關卡');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { runPython, runPyFile, pyCheck } = await import('../src/engine/python.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const bare = { devices: {}, clock: 0, dyn: {} };
+  const py = (src) => { const r = runPython(bare, 'x', 't.py', src); return { out: r.lines.filter((l) => !l.c).map((l) => l.t).join('\n'), err: r.lines.filter((l) => l.c === 'bad').map((l) => l.t), rc: r.rc, hint: r.lines.filter((l) => l.c === 'hint').map((l) => l.t).join(' ') }; };
+  {
+    const a = py('x = 7 / 2\nprint(x, 4 / 2, 7 // 2, 2 ** 10, -7 % 3, 1 + 2.5)\nprint("a" + "b", "ab" * 3, [1, 2] + [3], len("中文"))');
+    const b = py('d = {"name": "Gi0/0/1", "enabled": True}\nprint(d, d["name"], d.get("x"), d.get("x", 0), "name" in d)\nfor k, v in d.items():\n    print(f"{k:>8} = {v!r}")');
+    const c = py('def area(w, h=2):\n    return w * h\nprint(area(3), area(3, h=4), area(w=5))\nprint([n * n for n in range(6) if n % 2 == 0], {k: len(k) for k in ["ab", "cde"]})\nprint("{} has {:,} bytes ({:.1%})".format("eth0", 1234567, 0.256), "%s: %d %%" % ("x", 42))');
+    ok(a.out === '3.5 2.0 3 1024 2 3.5\nab ababab [1, 2, 3] 2' && b.out === "{'name': 'Gi0/0/1', 'enabled': True} Gi0/0/1 None 0 True\n    name = 'Gi0/0/1'\n enabled = True"
+      && c.out === "6 12 10\n[0, 4, 16] {'ab': 2, 'cde': 3}\neth0 has 1,234,567 bytes (25.6%) x: 42 %",
+    '數字（int 與 float 分開：4 / 2 是 2.0）、字串、list、dict、f-string 的格式、def 的預設值與關鍵字參數、推導式、format 與 %');
+    const t = py('try:\n    int("abc")\nexcept ValueError as e:\n    print("bad:", e)\ntry:\n    {}["k"]\nexcept KeyError as e:\n    print("missing", e)\nfinally:\n    print("done")\nimport json\nprint(json.dumps({"a": [1, None, True]}))\nprint(json.loads(\'{"x": [1, 2]}\')["x"][1])');
+    ok(t.out === "bad: invalid literal for int() with base 10: 'abc'\nmissing 'k'\ndone\n{\"a\": [1, null, true]}\n2", 'try / except / finally、json.dumps 與 loads');
+    const k = py('routers = [{"name": "R1", "ip": "10.0.0.1"}, {"name": "R3", "host": "10.0.0.3"}]\ndef show(r):\n    return r["ip"]\nfor r in routers:\n    show(r)');
+    ok(k.rc === 1 && k.err.join('\n') === 'Traceback (most recent call last):\n  File "t.py", line 5, in <module>\n    show(r)\n  File "t.py", line 3, in show\n    return r["ip"]\nKeyError: \'ip\'', 'Traceback：每一層呼叫的檔名、行號、函式與那一行，最後是 KeyError: \'ip\'');
+    const s1 = py('if True:\n  print("ok")\n   print("bad")'), s2 = py('x = 5\nif x = 5:\n    print(x)'), s3 = py('for i in range(3):\nprint(i)');
+    ok(s1.rc === 1 && s1.out === '' && /^IndentationError: unexpected indent$/m.test(s1.err.join('\n')) && /SyntaxError: invalid syntax\. Maybe you meant '==' or ':=' instead of '='\?/.test(s2.err.join('\n'))
+      && /IndentationError: expected an indented block after 'for' statement on line 1/.test(s3.err.join('\n')) && /一行都還沒有執行/.test(s2.hint) && pyCheck('print("hi"').msg === "'(' was never closed" && pyCheck('x = 1\n') === null,
+    '語法錯誤在執行之前就發現（一行都不會印）：縮排、if 裡的 =、缺少的區塊；編輯器用 pyCheck 先檢查');
+    const n = py('print(undefined_var)'), ty = py('x = "count: " + 5'), lp = py('while True:\n    pass'), mod = py('import paramiko'), f = py('import urllib.parse\nprint(urllib.parse.quote("GigabitEthernet0/0/1", safe=""), f"{"a" + "b"}")');
+    ok(/NameError: name 'undefined_var' is not defined/.test(n.err.join()) && /TypeError: can only concatenate str \(not "int"\) to str/.test(ty.err.join()) && lp.rc === 130 && /無窮迴圈/.test(lp.hint)
+      && /ModuleNotFoundError: No module named 'paramiko'/.test(mod.err.join()) && /pip list/.test(mod.hint) && f.out === 'GigabitEthernet0%2F0%2F1 ab',
+    'NameError、TypeError、無窮迴圈會被停下來、沒有裝的模組；quote 把 / 編碼成 %2F；f-string 裡可以再用同一種引號（3.12）');
+  }
+  const lv = LEVELS.find((x) => x.id === 'l223'), F = 'check_links.py';
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const why = (s, k) => sim.evaluate(s, lv.objectives)[k].reason || '';
+  const run = (s) => { const r = runPyFile(s, 'auto', F); settle(s); return { out: r.lines.map((l) => l.t).join('\n'), rc: r.rc, calls: r.calls }; };
+  {
+    const s = lv.setup(); settle(s);
+    const p = s.devices.auto.py;
+    const r1 = run(s);
+    ok(LEVELS.filter((l) => l.chapter === 15).indexOf(lv) === 6 && r1.rc === 1 && /== BR-1 ==\n {2}GigabitEthernet0\/0\/2: PATCH 415\n== BR-2 ==\nTraceback/.test(r1.out) && /requests\.exceptions\.HTTPError: 404 Client Error: Not Found for url: https:\/\/10\.20\.0\.2\/restconf\/data\/ietf-interfaces:interfaces-state\nBR-2 沒有啟用 RESTCONF/.test(r1.out)
+      && ev(s) === '000001' && /最後一次執行停在 requests\.exceptions\.HTTPError/.test(why(s, 3)),
+    '15-7 第一次執行：BR-1 的 PATCH 回 415（腳本沒有呼叫 raise_for_status，只印狀態碼），BR-2 的 GET 回 404，raise_for_status 丟出 HTTPError 停下來');
+    const S = iosSession(() => s.devices.br2, () => s); for (const l of ['enable', 'configure terminal', 'restconf', 'end']) S.exec(l); settle(s);
+    const r2 = run(s);
+    ok(/== BR-2 ==\n== BR-3 ==\nTraceback[\s\S]*line 45, in <module>\n {4}for intf in get_interfaces\(router\["ip"\]\):\nKeyError: 'ip'/.test(r2.out) && ev(s) === '001001', 'BR-2 開了 RESTCONF：BR-2 沒有問題的介面（Gi0/0/2 是關掉的）；BR-3 的 dict 沒有 "ip" 這個鍵 → KeyError');
+    p.files[F] = p.files[F].replace('"host": "10.20.0.3"', '"ip": "10.20.0.3"');
+    const r3 = run(s);
+    ok(r3.rc === 0 && /共 2 個介面有開卻沒有通$/.test(r3.out) && ev(s) === '001101' && /PATCH 回了 415 Unsupported Media Type/.test(why(s, 4)), '跑完了，但 PATCH 都是 415：目標會說 Content-Type 要是 application/yang-data+json');
+    p.files[F] = p.files[F].replace('"Content-Type": "application/json"', '"Content-Type": "application/yang-data+json"');
+    run(s);
+    ok(ev(s) === '001101' && /PATCH 回了 404 Not Found：網址是 \/restconf\/data\/ietf-interfaces:interfaces\/interface=GigabitEthernet0\/0\/2，介面名稱裡的「\/」/.test(why(s, 4)), 'Content-Type 對了變成 404：介面名稱的 / 要寫成 %2F');
+    p.files[F] = p.files[F].replace('interface={name}"', 'interface={name.replace("/", "%2F")}"');
+    const r5 = run(s);
+    s.answers = { http404: 'path', types: 'list' };
+    ok(/GigabitEthernet0\/0\/2: PATCH 204[\s\S]*GigabitEthernet0\/0\/1: PATCH 204/.test(r5.out) && s.devices.br1.ifaces[2].desc === 'CHECK-LINK-DOWN' && s.devices.br3.ifaces[1].desc === 'CHECK-LINK-DOWN' && s.devices.br2.ifaces[2].desc === 'SPARE' && ev(s) === '111111',
+      'PATCH 204：BR-1 的 Gi0/0/2、BR-3 的 Gi0/0/1 標上 CHECK-LINK-DOWN；BR-2 關掉的 Gi0/0/2 沒有動');
+    p.files[F] = p.files[F].replace('if intf["admin-status"] == "up" and intf["oper-status"] == "down":', 'if intf["oper-status"] == "down":');
+    run(s);
+    ok(ev(s) === '111110' && /BR-2 的 GigabitEthernet0\/0\/2 是關掉的/.test(why(s, 5)), '條件只看 oper-status：關掉的介面也被標上 → 「沒有標錯」不通過');
+  }
+  {
+    const s = lv.setup(); settle(s);
+    s.devices.auto.py.files[F] = 'import requests\nr = requests.get("https://10.20.0.1/restconf/data/ietf-interfaces:interfaces", auth=("netauto", "Aut0mate!26"))\nprint(r.status_code)';
+    const v = run(s);
+    s.devices.auto.py.files[F] = 'import requests\nr = requests.get("https://10.20.0.1/restconf/data/ietf-interfaces:interfaces", auth=("netauto", "Aut0mate!26"), verify=False)\nprint(r.status_code, r.headers["Content-Type"])\nr.json()';
+    const x = run(s);
+    s.devices.auto.py.files[F] = 'import requests\ntry:\n    requests.get("https://10.20.0.99/restconf/data", verify=False)\nexcept requests.exceptions.ConnectionError as e:\n    print("連不上：", type(e).__name__)\nr = requests.get("https://10.20.0.1/restconf/data/ietf-interfaces:interfaces", auth=("netauto", "wrong"), verify=False)\nprint(r.status_code, r.ok)';
+    const c = run(s);
+    ok(/requests\.exceptions\.SSLError: .*CERTIFICATE_VERIFY_FAILED/.test(v.out) && /verify=False/.test(v.out)
+      && /InsecureRequestWarning: Unverified HTTPS request is being made to host '10\.20\.0\.1'/.test(x.out) && /^200 application\/yang-data\+xml$/m.test(x.out) && /requests\.exceptions\.JSONDecodeError: Expecting value: line 1 column 1 \(char 0\)\n回應是 XML 不是 JSON/.test(x.out)
+      && /^連不上： ConnectionError$/m.test(c.out) && /^401 False$/m.test(c.out),
+    'requests：自己簽的憑證（SSLError，verify=False 有警告）、沒有 Accept 標頭回 XML（.json() 失敗）、連不上是 ConnectionError、帳密錯是 401');
+    const br1 = s.devices.br1;
+    for (const l of ['enable', 'configure terminal', 'ip domain name corp.local', 'crypto key generate rsa modulus 2048', 'line vty 0 4', 'login local', 'transport input ssh', 'end']) iosSession(() => br1, () => s).exec(l);
+    settle(s);
+    s.devices.auto.py.files[F] = 'from netmiko import ConnectHandler\ndev = {"device_type": "cisco_ios", "host": "10.20.0.1", "username": "netauto", "password": "Aut0mate!26"}\nwith ConnectHandler(**dev) as conn:\n    print(conn.find_prompt())\n    out = conn.send_config_set(["interface GigabitEthernet0/0/2", "description FROM-NETMIKO"])\n    print(conn.send_command("show running-config interface GigabitEthernet0/0/2"))';
+    const nm = run(s);
+    s.devices.auto.py.files[F] = 'from netmiko import ConnectHandler, NetmikoAuthenticationException\ntry:\n    ConnectHandler(device_type="cisco_ios", host="10.20.0.1", username="netauto", password="nope")\nexcept NetmikoAuthenticationException:\n    print("auth failed")';
+    const na = run(s);
+    ok(nm.rc === 0 && /^BR-1#$/m.test(nm.out) && /description FROM-NETMIKO/.test(nm.out) && br1.ifaces[2].desc === 'FROM-NETMIKO' && na.out.trim() === 'auth failed',
+      'netmiko：ConnectHandler(**dict) 用 SSH 登入、send_config_set 改設定、send_command 拿到 show 的輸出；密碼錯是 NetmikoAuthenticationException');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

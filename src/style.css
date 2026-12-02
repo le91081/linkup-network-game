@@ -843,6 +843,11 @@ textarea.code.api-hdr { min-height: 52px; height: 52px; }
 .dn-dep { font-size: 11.5px; margin-bottom: 4px; }
 .tf-ask > span { flex: 1; min-width: 12em; color: var(--muted); font-size: 12.5px; }
 textarea.code.ans-edit { height: min(46vh, 330px); }
+/* Python 編輯框：左邊是行號（Traceback 說的是第幾行） */
+.py-wrap { display: flex; align-items: stretch; border: 1px solid var(--line-2); border-radius: 10px; background: #05080f; overflow: hidden; }
+.py-wrap textarea.code.py-edit { border: 0; border-radius: 0; flex: 1; min-width: 0; tab-size: 4; padding-left: 8px; height: min(52vh, 380px); }
+.py-wrap:focus-within { border-color: var(--accent); }
+.py-gutter { margin: 0; padding: 9px 6px 9px 8px; min-width: 2.6em; text-align: right; color: #56607a; font: 12px/1.55 var(--mono); overflow: hidden; user-select: none; border-right: 1px solid #1a2236; white-space: pre; }
 .ans-out .tl { white-space: pre-wrap; word-break: break-word; }
 .ans-out .tl.recap { white-space: pre; overflow-x: auto; }
 .ans-out .tl.ans-head { display: flex; gap: 6px; white-space: nowrap; overflow: hidden; margin-top: 4px; }

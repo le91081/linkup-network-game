@@ -54,7 +54,7 @@
 - 兩種 CLI 都只涵蓋這個遊戲有模擬的功能。
 - Nexus 也用 IOS 風格的 CLI 操作。FortiOS 的升級路徑簡化成「同一個主版本、次版本一次最多跳兩版」。
 - 檔案傳輸有 TFTP、FTP 與 SCP，沒有 SFTP。
-- RESTCONF 只有介面、主機名稱、VLAN 與靜態路由幾個 YANG 路徑，內容只接受 JSON；NETCONF 只有 running 資料庫，沒有 gNMI；Catalyst Center 的 API 只能讀取（設備清單、問題清單），範本只能在圖形介面部署（Velocity 只有變數，沒有 #if / #foreach），沒有 SD-Access。Ansible 沒有 roles、handlers、host_vars 檔案與 Vault，Jinja 只有變數與幾個常用的 filter。雲端沒有 Direct Connect，VPN 只有一條通道（AWS 實際上給兩條），EC2 由關卡建立；Terraform 只支援 aws_security_group（inline 規則），沒有變數、模組、遠端 backend 與 state lock。
+- RESTCONF 只有介面、主機名稱、VLAN 與靜態路由幾個 YANG 路徑，內容只接受 JSON；NETCONF 只有 running 資料庫，沒有 gNMI；Catalyst Center 的 API 只能讀取（設備清單、問題清單），範本只能在圖形介面部署（Velocity 只有變數，沒有 #if / #foreach），沒有 SD-Access。Ansible 沒有 roles、handlers、host_vars 檔案與 Vault，Jinja 只有變數與幾個常用的 filter。雲端沒有 Direct Connect，VPN 只有一條通道（AWS 實際上給兩條），EC2 由關卡建立；Terraform 只支援 aws_security_group（inline 規則），沒有變數、模組、遠端 backend 與 state lock。Python 是子集：沒有 class、lambda、generator、set、global / nonlocal、`*args` / `**kwargs` 的參數定義、讀寫檔案與互動式的直譯器；函式看不到外層函式的區域變數（只看得到全域）；`requests` 只能對 IOS XE 的 RESTCONF（位址要寫 IP），`netmiko` 只接 Cisco IOS / IOS XE。
 - 故障演練的故障只從固定的種類裡挑（沒有 IPv6、無線控制器與 BGP 的故障），只有 IPv6 的關卡挑不到故障。模擬考的題目來自題庫，題型只有單選；Network+ 的領域是依 CCNA 條目對照的近似。評分的標準時間是依目標數估計的，不是每一關各自訂的。
 - SNMP 只回答系統資訊與介面表（名稱、速率、狀態、位元組與錯誤計數器），沒有 MIB 瀏覽器、`snmpwalk` 與 SET；Trap 只有 linkUp、linkDown、coldStart、authenticationFailure。
 
