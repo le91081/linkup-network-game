@@ -22,6 +22,8 @@ import { dockerCmd } from './term-docker.js';
 import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
 import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
 import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
+import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js';
+import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
 import { dockerDeliver } from '../engine/docker.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
@@ -261,6 +263,8 @@ export function buildTerminal(ctx, body) {
       if (rdmaNics(dev).length) RDMA_HELP.forEach((x) => print(x, 'dim'));
       if ((dev.mounts || []).length) NFS_HELP.forEach((x) => print(x, 'dim'));
       if ((dev.services || []).some((x) => x.proto === 'tcp')) KERN_HELP.forEach((x) => print(x, 'dim'));
+      DNSX_HELP.forEach((x) => print(x, 'dim'));
+      if (isDnsServer(dev)) DNSX_SERVER_HELP.forEach((x) => print(x, 'dim'));
       if (dev.web && dev.web.acme) print('  sudo certbot certificates / sudo certbot renew [--dry-run]   Let\'s Encrypt 的憑證與續約（HTTP-01 要從網際網路連得到 TCP 80）', 'dim');
       if ((dev.apps || []).includes('api')) print('  curl -k -u 帳號:密碼 -H "Accept: application/yang-data+json" https://<IP>/restconf/data/…   呼叫 REST API（-X 方法、-d 內容、-i 顯示標頭）', 'dim');
       if ((dev.apps || []).includes('api')) print('  netconf-console2 --host=<IP> --port=830 -u 帳號 -p 密碼 --hello | --get-config   NETCONF（SSH 的 830 埠；edit-config 用 API 分頁）', 'dim');
@@ -317,6 +321,7 @@ export function buildTerminal(ctx, body) {
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat、ss -ltn
     else if (isKernLine(c, args)) kernCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
+    else if (isDnsxLine(c, args)) dnsxCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (c === 'ethtool') ethtool(args, sudo);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
     else if (c === 'dhclient') dhclient(args, sudo, line);

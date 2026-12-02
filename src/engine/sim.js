@@ -50,7 +50,8 @@ export { IKE_TIME, P1, P2, ikeVer, pskOf, saInfo } from './sim/tunnels.js';
 export { GRE_OVERHEAD, MODE_TEXT, NHRP_HOLD, isTun, nhrpCache, tunMode, tunOverhead } from './sim/gre.js';
 export { SERVICE_NAMES, accessOf, clearSessions, forward, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
 export { closeFlow, flowSend, transact } from './sim/transact.js';
-export { dnsQuery, dualStack, resolveName } from './sim/resolve.js';
+export { dnsQuery, dualStack, resolveName, dnsXferTick, dnsSoa, dnsAxfr } from './sim/resolve.js';
+import { dnsXferTick } from './sim/resolve.js';
 export { evaluate, runObjective } from './sim/objectives.js';
 export { dirKeyOf, linkCap, linkUtil, throughput } from './sim/bandwidth.js';
 
@@ -131,6 +132,7 @@ export function recompute(state) {
     // IP SLA：用剛算好的路由真的探測一次。結果改變了（追蹤它的靜態路由、HSRP 優先權跟著變），再算一輪
     for (let k = 0; k < 3 && slaTick(state, (d, op) => slaProbe(state, d, op)); k++) passes();
     trackTick(state, logEvent);
+    dnsXferTick(state); // DNS 的次要伺服器：照 refresh / NOTIFY 向主要伺服器拿區域
     if (state.v6) recompute6(state, logEvent, computeEigrp6, computeRipng);
     state.rt.booting = booting;
     for (const id of ids) if (isFinite(booting[id])) state.rt.pending.push({ at: state.clock + booting[id], dev: id, kind: 'boot', text: `${state.devices[id].name}：開機中` });

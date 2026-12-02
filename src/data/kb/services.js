@@ -34,7 +34,7 @@ export const SERVICES = [
     steps: { t: '查一個名稱的過程', items: ['先看自己的快取（還沒過期就直接用）。', '問設定的 DNS 伺服器（UDP 53）。', '伺服器有快取就回答；沒有的話，從根伺服器 → .com → example.com 的權威伺服器一層一層問下去（遞迴查詢）。', '拿到答案，連同 TTL 一起回給用戶端，雙方都快取起來。'] },
     pit: ['DNS 指向一台沒有提供 DNS 服務的設備（例如沒開 DNS proxy 的路由器）：網址打不開，ping IP 卻通。', 'nslookup 不看本機快取，瀏覽器會：nslookup 已經是新的、瀏覽器還連到舊的，是快取還沒過期。', 'ACL 只放行 UDP 53：大的回應改走 TCP 53 就失敗。'],
     cmd: [{ v: 'Linux', c: ['nslookup www.example.com', 'dig www.example.com', 'resolvectl show-cache', 'resolvectl flush-caches'] }],
-    see: ['tcp-udp', 'nat', 'dual-stack'],
+    see: ['tcp-udp', 'nat', 'dual-stack', 'dns-xfer', 'dns-security'],
   },
   {
     id: 'nat', t: 'NAT', en: 'Network Address Translation', cat: 'services', keys: ['NAT', 'PAT', 'overload', 'ip nat inside', 'ip nat outside', 'NAT 位址池', 'masquerade', 'SNAT'], tags: ['NAT', 'PAT', 'NAT pool', 'overload', 'masquerade', 'SNAT', 'Double NAT', 'Static NAT', '轉換表'],

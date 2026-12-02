@@ -1,6 +1,6 @@
 // 名稱解析：DNS 查詢、用戶端快取、CNAME
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
-import { INET_TTL, cacheGet, cachePut, isDnsServer, serverAnswer } from '../dns.js';
+import { INET_TTL, cacheGet, cachePut, isDnsServer, serverAnswer, isSecondary, secExpired, sigOf, dnssecCheck, zoneOrigin, zoneSerial, soaOf, dnsNorm, SIG_LIFE } from '../dns.js';
 import { fmtIp, parseIp } from '../ip.js';
 import { fmtIp6, parseIp6, parseCidr6, net6 } from '../ip6.js';
 import { transact6 } from '../sim6.js';
@@ -18,7 +18,17 @@ function devDns6(dev) {
   return [];
 }
 
-/** 名稱解析：回傳 { ok, ip, reason, failDev, log, hops } */
+const fnv = (s) => { let h = 0x811c9dc5; for (let n = 0; n < s.length; n++) { h ^= s.charCodeAt(n); h = Math.imul(h, 0x01000193) >>> 0; } return h >>> 0; };
+/** 網際網路上委派出去的區域（公司自己架權威伺服器的網域）：inet.zones = { 區域: { ns: [IP…], ds: { tag } | null } } */
+function delegationOf(inet, name) {
+  const q = dnsNorm(name);
+  const hit = Object.keys((inet.inet && inet.inet.zones) || {}).filter((z) => q === dnsNorm(z) || q.endsWith('.' + dnsNorm(z))).sort((a, b) => b.length - a.length)[0];
+  return hit ? { origin: dnsNorm(hit), ...inet.inet.zones[hit] } : null;
+}
+/** 會做 DNSSEC 驗證的公共 resolver（Google Public DNS、Cloudflare）；關卡可以用 inet.validate 改 */
+const validators = (inet) => (inet.inet.validate || ['8.8.8.8', '1.1.1.1']).map(parseIp);
+
+/** 名稱解析：回傳 { ok, ip, reason, failDev, log, hops }。opts.server：直接問這台（dig @伺服器）；opts.cd：不做 DNSSEC 驗證（dig +cd） */
 export function resolveName(state, devId, name, depth = 0, opts = {}) {
   const dev = state.devices[devId];
   const log = [], hops = [];
@@ -41,7 +51,7 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
     log.push({ dev: devId, kind: 'dns', text: `${name} 的 ${six ? 'AAAA' : 'A'} 在 DNS 快取裡：${show(hit)}（還有 ${Math.ceil(hit.exp - state.clock)} 秒才到期，不會向伺服器查詢）` });
     return { ok: true, ip: hit.ip, ...(six ? { ip6: hit.ip6 } : {}), cached: true, alias: hit.alias, log, hops };
   }
-  const servers = devDns(dev), servers6 = servers.length ? [] : devDns6(dev);
+  const servers = opts.server != null ? [opts.server] : devDns(dev), servers6 = servers.length ? [] : devDns6(dev);
   if (!servers.length && !servers6.length) {
     const up = dev.ifaces.some((i) => i.rt.ip != null && i.rt.link && i.rt.src !== 'apipa');
     return fail(up ? `${dev.name} 沒有設定 DNS 伺服器，無法把 ${name} 轉成 IP 位址` : noRouteReason(state, dev, 0));
@@ -52,8 +62,38 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
   log.push(...r.log); hops.push(...r.hops);
   if (!r.ok) return { ok: false, reason: `DNS 查詢失敗：${r.reason}`, failDev: r.failDev, log, hops };
   const sd = state.devices[r.responder];
-  let ip = null, ip6 = null, ttl = INET_TTL, alias = null, auth = false, canonical = name, nodata = false, fwdNodata = false;
-  if (sd.kind === 'internet') { if (six) ip6 = parseIp6((sd.inet.dns6 || {})[name] || ''); else ip = parseIp(sd.inet.dns[name] || ''); nodata = six && !!sd.inet.dns[name]; }
+  let ip = null, ip6 = null, ttl = INET_TTL, alias = null, auth = false, canonical = name, nodata = false, fwdNodata = false, sec = null;
+  const servfail = (reason, extra = {}) => { log.push({ dev: sd.id, kind: 'drop', text: reason }); return { ok: false, servfail: true, reason, failDev: sd.id, log, hops, serverIp: server, ...extra }; };
+  const del = sd.kind === 'internet' ? delegationOf(sd, name) : null;
+  if (del) {
+    // 公共 resolver 遞迴查詢：去問這個區域的權威伺服器（每台用戶端照雜湊固定先問其中一台，問不到或驗證失敗再換下一台）
+    const validating = !opts.cd && validators(sd).includes(server);
+    const host = (sd.inet.hosts || []).find((h) => parseIp(h.ip) === server);
+    const start = fnv(devId + '|' + name) % del.ns.length, order = [...del.ns.slice(start), ...del.ns.slice(0, start)];
+    const tried = [];
+    let got = null, bogus = null;
+    for (const nsTxt of order) {
+      const t = transact(state, sd.id, { proto: 'udp', dst: parseIp(nsTxt), dport: 53, srcIp: server, quiet: true });
+      if (!t.ok) { tried.push(`${nsTxt} 問不到（${t.reason}）`); continue; }
+      const ad = state.devices[t.responder];
+      if (!isDnsServer(ad) || zoneOrigin(ad) !== del.origin) { tried.push(`${nsTxt}（${ad.name}）不是 ${del.origin} 的權威伺服器 (REFUSED)`); continue; }
+      if (secExpired(state, ad)) { tried.push(`${nsTxt}（${ad.name}）回 SERVFAIL：次要伺服器超過 expire 都沒有轉送成功，資料不再有效`); continue; }
+      const sig = sigOf(state, ad), v = validating ? dnssecCheck(state, del.ds, sig) : { status: 'unchecked' };
+      if (v.status === 'bogus') { bogus ||= v; tried.push(`${nsTxt}（${ad.name}）的回答 DNSSEC 驗證失敗：${v.why}`); continue; }
+      got = { ad, nsTxt, sig, v };
+      break;
+    }
+    log.push({ dev: sd.id, kind: 'dns', text: `${host ? host.name : fmtIp(server)} 遞迴查詢：${del.origin} 委派給 ${del.ns.join('、')}${validating ? '（這個 resolver 會做 DNSSEC 驗證）' : ''}` });
+    for (const x of tried) log.push({ dev: sd.id, kind: 'dns', text: x });
+    if (!got) return servfail(`${host ? host.name : fmtIp(server)} 回 SERVFAIL：${tried.join('；')}`, bogus ? { ede: bogus.ede, edeText: bogus.edeText, dnssecWhy: bogus.why } : {});
+    const a = serverAnswer(got.ad, name, six ? 'AAAA' : 'A');
+    log.push({ dev: got.ad.id, kind: 'dns', text: `權威伺服器 ${got.ad.name}（${got.nsTxt}，serial ${zoneSerial(got.ad)}）回答${got.v.status === 'secure' ? '，簽章驗證通過 (AD)' : ''}` });
+    sec = { status: got.v.status, sig: got.sig, ds: del.ds || null, ns: got.nsTxt, nsDev: got.ad.id };
+    if (a.nx) return fail(`DNS 伺服器回覆：找不到 ${name} (NXDOMAIN)`, got.ad.id);
+    ip = a.ip ?? null; ip6 = a.ip6 ?? null; ttl = a.ttl; canonical = a.final; if (a.chain.length) alias = a.chain[0];
+  } else if (isSecondary(sd) && secExpired(state, sd)) {
+    return servfail(`${sd.name} 回 SERVFAIL：它是 ${zoneOrigin(sd)} 的次要伺服器，超過 expire（${Math.round((sd.dnsSecondary.zone ? +sd.dnsSecondary.zone.expire || 604800 : 604800) / 86400)} 天）都沒有從主要伺服器轉送成功，資料不再有效`);
+  } else if (sd.kind === 'internet') { if (six) ip6 = parseIp6((sd.inet.dns6 || {})[name] || ''); else ip = parseIp(sd.inet.dns[name] || ''); nodata = six && !!sd.inet.dns[name]; }
   else if (sd.dnsProxy) {
     log.push({ dev: sd.id, kind: 'dns', text: `${sd.name} 代為向上游 DNS 查詢` });
     const up = resolveName(state, sd.id, name, depth + 1, six ? { type: 'AAAA' } : {});
@@ -109,8 +149,100 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
   }
   log.push({ dev: devId, kind: 'dns', text: `${name} ${six ? 'AAAA ' : ''}= ${six ? fmtIp6(ip6) : fmtIp(ip)}（TTL ${ttl} 秒${opts.nocache ? '' : '，記進快取'}）` });
   if (!opts.nocache) cachePut(state, dev, name, six ? { ip6, ttl, alias, srv: sd.id } : { ip, ttl, alias, srv: sd.id });
-  return { ok: true, ip, ...(six ? { ip6 } : {}), ttl, alias, canonical, auth, server: sd.id, serverIp: server, log, hops };
+  // 直接問權威伺服器：帶著它自己的簽章（dig +dnssec 印得出 RRSIG）
+  if (!sec && isDnsServer(sd)) { const sig = sigOf(state, sd); if (sig) sec = { status: 'auth', sig, ns: fmtIp(server), nsDev: sd.id }; }
+  return { ok: true, ip, ...(six ? { ip6 } : {}), ttl, alias, canonical, auth, server: sd.id, serverIp: server, log, hops, ...(sec ? { dnssec: sec } : {}) };
 }
+
+/**
+ * 次要伺服器的區域轉送（每次重算時看一次）：照 refresh / retry 的間隔用 UDP 53 問主要伺服器的 SOA，
+ * serial 比自己的大才用 TCP 53 做 AXFR；主要伺服器開了 notify，serial 一變就送 NOTIFY 叫次要伺服器馬上來拿。
+ * 結果寫回次要伺服器的 d.dnsSecondary.zone（等於它存在硬碟上的區域檔），過程記在 state.dyn.dnsX[設備]
+ */
+export function dnsXferTick(state, { force = null, axfr = false } = {}) {
+  const now = state.clock || 0, X = (state.dyn.dnsX ||= {}), down = state.down || {};
+  for (const S of Object.values(state.devices)) {
+    if (!isSecondary(S)) { delete X[S.id]; continue; }
+    if (down[S.id]) continue;
+    const c = S.dnsSecondary, x = (X[S.id] ||= { check: -1e9, err: '', log: [] });
+    const mIp = parseIp(c.master || '');
+    const note = (t) => { x.log = [...(x.log || []).slice(-7), { t: now, text: t }]; };
+    if (mIp == null) { x.err = `master 的位址「${c.master}」格式不對`; continue; }
+    const soa = c.zone ? { ...soaOf({}), ...Object.fromEntries(['refresh', 'retry', 'expire'].filter((k) => +c.zone[k] > 0).map((k) => [k, +c.zone[k]])) } : soaOf({});
+    // NOTIFY：主要伺服器上的 serial 變了，而且它開了 notify，就送一個 NOTIFY 給次要伺服器（UDP 53）
+    let due = force === S.id || now >= x.check + (x.err ? soa.retry : soa.refresh);
+    // 主要伺服器是誰、它看到的次要伺服器位址（中間有 VIP / NAT）：上一次 SOA 查詢記下來的
+    const M0 = x.mdev && state.devices[x.mdev];
+    if (!due && M0 && M0.dnsZone && M0.dnsZone.notify && zoneSerial(M0) > zoneSerial(S) && x.notified !== zoneSerial(M0) && !down[M0.id]) {
+      const sIp = x.seen != null ? x.seen : S.ifaces.map((i) => i.rt && i.rt.ip).find((v) => v != null);
+      const n = sIp != null && transact(state, M0.id, { proto: 'udp', dst: sIp, dport: 53, quiet: true });
+      x.notified = zoneSerial(M0);
+      if (n && n.ok) { due = true; note(`收到 ${M0.name} 的 NOTIFY（serial ${zoneSerial(M0)}）`); } else note(`${M0.name} 送出的 NOTIFY 沒有送到（${n ? n.reason : '這台沒有 IP'}）`);
+    }
+    if (!due) { state.rt.pending.push({ at: x.check + (x.err ? soa.retry : soa.refresh), dev: S.id, kind: 'dns', text: `${S.name}：下一次問主要伺服器的 SOA` }); continue; }
+    x.check = now;
+    // 1. SOA 查詢（UDP 53）
+    const q = transact(state, S.id, { proto: 'udp', dst: mIp, dport: 53, quiet: true });
+    if (!q.ok) { x.err = `SOA 查詢失敗：${q.reason}`; note(x.err); continue; }
+    const M = state.devices[q.responder];
+    if (!isDnsServer(M) || zoneOrigin(M) !== dnsNorm(c.origin)) { x.err = `${M.name} 不是 ${c.origin} 的主要伺服器（REFUSED）`; note(x.err); continue; }
+    x.mdev = M.id; x.seen = q.seenSrc ?? q.srcIp ?? null;
+    const ms = zoneSerial(M), mine = zoneSerial(S);
+    // 主要伺服器自動重新簽章過（BIND 重簽時 serial 會加一）：次要伺服器手上的簽章已經舊了，也要重新拿
+    const msig = sigOf(state, M), resigned = !!(c.zone && msig && msig.auto && (!c.zone.dnssec || +c.zone.dnssec.until < msig.until - SIG_LIFE / 2));
+    if (c.zone && ms <= mine && !resigned && !(axfr && force === S.id)) {
+      // serial 沒變：不用轉送，但主要伺服器還在，expire 的計時重新開始
+      c.zone.at = now; x.err = '';
+      note(`SOA serial ${ms}，和自己的一樣${ms < mine ? '（主要伺服器的 serial 比較小！次要伺服器不會倒回去）' : ''}：不轉送`);
+      continue;
+    }
+    // 2. AXFR（TCP 53）：主要伺服器的 allow-transfer 要有這台的位址
+    const t = transact(state, S.id, { proto: 'tcp', dst: mIp, dport: 53, quiet: true });
+    if (!t.ok) { x.err = `AXFR 失敗（TCP 53）：${t.reason}`; note(x.err); continue; }
+    const src = t.seenSrc ?? t.srcIp ?? S.ifaces.map((i) => i.rt && i.rt.ip).find((v) => v != null); // 主要伺服器看到的來源（中間有 NAT 的話是轉換後的）
+    const allow = M.dnsZone ? (M.dnsZone.xfer || []) : [];
+    if (!allow.some((a) => a === 'any' || parseIp(a) === src)) { x.err = `AXFR 被拒絕：${M.name} 的 allow-transfer 沒有 ${fmtIp(src)}（Transfer refused / REFUSED）`; note(x.err); continue; }
+    const sig = sigOf(state, M), msoa = soaOf(M);
+    c.zone = { serial: ms, records: JSON.parse(JSON.stringify(serverRecords(M))), at: now, refresh: msoa.refresh, retry: msoa.retry, expire: msoa.expire, ...(sig ? { dnssec: { on: true, ksk: sig.ksk, zsk: sig.zsk, alg: sig.alg, until: sig.until } } : {}) };
+    x.err = ''; x.last = now;
+    note(`從 ${M.name} 做 AXFR：serial ${mine} → ${ms}，${c.zone.records.length} 筆記錄（Transfer status: success）`);
+  }
+}
+/** 在這台的終端機問某台伺服器某個區域的 SOA（dig soa）；問的是公共 resolver 的話，它替你問權威伺服器 */
+export function dnsSoa(state, devId, zone, opts = {}) {
+  const dev = state.devices[devId];
+  const server = opts.server ?? devDns(dev)[0];
+  if (server == null) return { ok: false, reason: `${dev.name} 沒有設定 DNS 伺服器`, log: [], hops: [] };
+  const r = transact(state, devId, { proto: 'udp', dst: server, dport: 53, quiet: true });
+  if (!r.ok) return { ok: false, dead: true, reason: `DNS 查詢失敗：${r.reason}`, log: r.log, hops: r.hops, serverIp: server };
+  let sd = state.devices[r.responder], auth = true;
+  if (sd.kind === 'internet') {
+    const del = delegationOf(sd, zone);
+    if (!del) return { ok: false, nx: true, reason: `找不到 ${zone} 的 SOA`, log: r.log, hops: r.hops, serverIp: server };
+    auth = false;
+    let hit = null;
+    for (const ns of del.ns) { const t = transact(state, sd.id, { proto: 'udp', dst: parseIp(ns), dport: 53, srcIp: server, quiet: true }); if (t.ok && isDnsServer(state.devices[t.responder]) && !secExpired(state, state.devices[t.responder])) { hit = state.devices[t.responder]; break; } }
+    if (!hit) return { ok: false, servfail: true, reason: `${del.origin} 的權威伺服器都問不到`, log: r.log, hops: r.hops, serverIp: server };
+    sd = hit;
+  }
+  if (!isDnsServer(sd) || zoneOrigin(sd) !== dnsNorm(zone)) return { ok: false, refused: true, reason: `${sd.name} 不是 ${zone} 的權威伺服器`, log: r.log, hops: r.hops, serverIp: server };
+  if (secExpired(state, sd)) return { ok: false, servfail: true, reason: `${sd.name} 是次要伺服器，資料已經過了 expire`, log: r.log, hops: r.hops, serverIp: server };
+  const z = isSecondary(sd) ? sd.dnsSecondary.zone : null, soa = z ? { refresh: +z.refresh || 3600, retry: +z.retry || 600, expire: +z.expire || 604800, minimum: 300 } : soaOf(sd);
+  return { ok: true, auth, serial: zoneSerial(sd), soa, origin: zoneOrigin(sd), server: sd.id, serverIp: server, log: r.log, hops: r.hops, sig: sigOf(state, sd) };
+}
+/** dig axfr：從這台用 TCP 53 向伺服器要整個區域（伺服器的 allow-transfer 要有這台的位址） */
+export function dnsAxfr(state, devId, zone, server) {
+  const dev = state.devices[devId];
+  const r = transact(state, devId, { proto: 'tcp', dst: server, dport: 53, quiet: true });
+  if (!r.ok) return { ok: false, conn: true, reason: `TCP 53 連不上：${r.reason}`, log: r.log, hops: r.hops };
+  const sd = state.devices[r.responder];
+  if (!isDnsServer(sd) || zoneOrigin(sd) !== dnsNorm(zone)) return { ok: false, refused: true, reason: `${sd.name} 不是 ${zone} 的權威伺服器`, log: r.log, hops: r.hops };
+  const src = r.seenSrc ?? r.srcIp ?? dev.ifaces.map((i) => i.rt && i.rt.ip).find((v) => v != null);
+  const allow = isSecondary(sd) ? sd.dnsSecondary.xfer || [] : (sd.dnsZone && sd.dnsZone.xfer) || [];
+  if (!allow.some((a) => a === 'any' || parseIp(a) === src)) return { ok: false, refused: true, reason: `${sd.name} 的 allow-transfer 沒有 ${src != null ? fmtIp(src) : '這台'}：拒絕區域轉送 (REFUSED)`, log: r.log, hops: r.hops };
+  return { ok: true, records: serverRecords(sd), serial: zoneSerial(sd), soa: soaOf(sd), origin: zoneOrigin(sd), sig: sigOf(state, sd), server: sd.id, log: r.log, hops: r.hops };
+}
+const serverRecords = (d) => (d.dnsZone && d.dnsZone.records) || (isSecondary(d) ? (d.dnsSecondary.zone || {}).records || [] : []);
 
 /** nslookup -type=mx / 反查 (PTR)：直接問設定的第一台 DNS 伺服器。回傳 { ok, records, server, serverIp, reason, log, hops } */
 export function dnsQuery(state, devId, name, type) {

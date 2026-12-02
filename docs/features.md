@@ -88,6 +88,7 @@
 - 網站伺服器有「網站」分頁：目前的憑證（CN、SAN、簽發者、有效期間、還有幾天到期），以及產生 CSR 交給 CA 簽發；有內部網站的關卡，電腦的「網路設定」分頁多一張「憑證與時間」（信任的根憑證、自動設定時間）。Docker 主機有「Docker」分頁：容器清單、啟動 / 停止 / 刪除、建立新的容器（映像檔、綁定位址、發佈的連接埠）。路由器的「路由」分頁有 VRF 卡片，介面上可以選 VRF。
 - 「路由」分頁的 OSPF 卡片可以切換程序（全域的 `router ospf 1` 與每個 VRF 的程序）、在 VRF 裡建立 OSPF 程序、設定每個區域的種類（一般、stub、totally stubby、NSSA、totally NSSA，以及 default-cost、NSSA 的預設路由與 no-redistribution）；VRF 的介面勾選 OSPF 時，沒有程序會自動建立一個。有 VRF 的路由器，每條靜態路由上面多一列：放進哪個路由表、從哪裡出去（自動、下一站在全域的路由表、或另一個 VRF 的介面：路由洩漏）。BGP 卡片可以加 iBGP 鄰居（同一個 AS），每個鄰居有來源介面 (update-source)、eBGP 的 ebgp-multihop、iBGP 的 next-hop-self 與 route-reflector-client、send-community；下一站查不到的路會列出來提醒。
 - 「路由」分頁的 EIGRP 卡片：輸入 AS 啟用、每個介面一個「跑 EIGRP」開關（加一條只涵蓋它的 `network … 0.0.0.0`）與 passive、variance、Router ID，列出鄰居（失聯、還在 Hold time 裡的會標出來，stub 的鄰居標出「不會問它」）與每個介面建不起鄰居的原因（AS、K 值、子網路、驗證）；stub 的下拉選單（connected summary、connected static、receive-only…），named mode 的路由器標出名稱與 wide metric；有路在 Active 時列出它在等哪幾台回覆。「路由」分頁的 IPv6 底下另有 EIGRP for IPv6 的卡片：啟用（AS）、Router ID、程序 shutdown、每個 IPv6 介面一個「跑 EIGRP」開關（named mode 只顯示狀態），列出 link-local 的鄰居與選不出 Router ID 的原因。重分配卡片多了「重分配進 EIGRP」（static / OSPF 自動帶上種子 metric）與 OSPF 收進 EIGRP 的路。
+- DNS 伺服器的「DNS」分頁：角色（主要 / 次要）；主要伺服器的 SOA 與區域轉送（區域、serial 與 +1 按鈕、refresh、expire、allow-transfer、notify，列出每台次要伺服器的 serial 跟不跟得上）與 DNSSEC 簽章（KSK / ZSK 的 key tag、簽章還有幾天、自動重新簽章、現在重新簽章）；次要伺服器的區域、主要伺服器的位址、目前的 serial、上一次轉送、立刻重新轉送的按鈕、最近的轉送紀錄與轉送來的記錄（唯讀）。
 - 「VLAN」分頁的 VTP 卡片：版本 1 / 2 / 3（沒有網域名稱不能選 3）、版本 3 的 primary server 是誰、「讓這台當 primary server」按鈕（等於 `vtp primary vlan`）、server 上的 VTP pruning 開關、每條 Trunk 被 prune 掉哪些 VLAN；版本 3 的 secondary server 和 client 一樣，VLAN 資料庫只能看、不能新增。
 - 「路由」分頁的 RIP 卡片：一鍵啟用 RIPv2、版本（沒有設定 / 1 / 2）、auto-summary、每個主網段一個「跑 RIP」開關（RIP 的 network 只能寫主網段）、passive、送出預設路由，列出學到的路（幾跳、經過誰、還在等 invalid 的）、possibly down 的網段，以及收不到更新的原因（版本、驗證、子網路）。
 - IP 電話有「電話」分頁：螢幕上看得到它卡在哪一步（沒電、開機、拿位址、下載設定、註冊），可以撥分機試打、或保持通話，看到 MOS、延遲、抖動、遺失，以及語音沿路經過的每一個佇列。伺服器開啟 CUCM 角色之後多一個「CUCM」分頁（自動註冊、分機）。
@@ -131,6 +132,8 @@
 | EIGRP 鄰居建立 | 立刻 | 收到對方的 Hello 就建立，馬上交換路由 |
 | EIGRP 鄰居失聯 | Hold time 15 秒 | 介面斷線立刻知道；隔著交換器時要等 Hold time（Hello 5 秒的 3 倍）到期才拆掉，這段時間封包照舊送往已經不在的鄰居 |
 | EIGRP 的 Active | 收齊所有鄰居的回覆為止 | successor 斷了又沒有 feasible successor：路拿出路由表，問所有不是 stub 的鄰居；已經停電、Hold time 還沒到的鄰居不會回，要等它的 Hold time 到期，或 3 分鐘後 stuck in active 把它重設（90 秒時先送 SIA-Query） |
+| DNS 的次要伺服器 | refresh 1 小時、retry 10 分鐘、expire 一週（照主要伺服器的 SOA） | serial 比自己的大才轉送；主要伺服器開了 notify 的話幾秒內就來拿；一直拿不到超過 expire 就回 SERVFAIL |
+| DNSSEC 的簽章 | 30 天 | 沒有自動重新簽章的話，30 天後會驗證的 resolver 一律 SERVFAIL |
 | RIPng 鄰居失聯 | expire 180 秒 | 介面斷線立刻知道；隔著交換器、或對方不再送更新時，180 秒後才放棄它報的路（holddown 是 0，馬上接受別條路） |
 | RIP 學到新的路 | 立刻 | 設定改了就送 triggered update（真的設備上，沒有變化時每 30 秒才送一次） |
 | RIP 鄰居失聯 | invalid 180 秒、flush 240 秒 | 介面斷線立刻知道；隔著交換器時路還指向對方，180 秒後標成 possibly down（holddown，不接受同樣或更差的路），240 秒才清掉、改走別條路 |

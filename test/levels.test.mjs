@@ -8551,6 +8551,56 @@ console.log('\nVTP 版本 3 與 pruning');
   ok(!s.devices.core.rt.vtp.pruned.has('Gi1/0/3|10') && /switchport trunk pruning vlan none/.test(say('core', 'show running-config')), 'switchport trunk pruning vlan none：這條 Trunk 上什麼都不 prune（VLAN 10 也照送）');
 }
 
+console.log('\nDNS：次要伺服器的區域轉送（serial、TCP 53、allow-transfer、NOTIFY、expire）與 DNSSEC');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { dnsxCmd } = await import('../src/ui/term-dns.js');
+  const { zoneSerial, sigOf, secExpired } = await import('../src/engine/dns.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mk = (id) => { const lv = LEVELS.find((x) => x.id === id), s = lv.setup(); settle(s); return { lv, s, ev: () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('') }; };
+  const sh = (s, dev, line, sudo = false) => { const out = []; const [c, ...args] = line.split(/\s+/); dnsxCmd({ state: s, showTrace() {} }, s.devices[dev], c, args, sudo, line, (l) => out.push(l), () => settle(s)); return out.join('\n'); };
+  {
+    const { s, ev } = mk('l211');
+    const X = () => s.dyn.dnsX.ns2;
+    ok(ev() === '1001' && zoneSerial(s.devices.ns2) === zoneSerial(s.devices.ns1) && /203\.0\.113\.51/.test(sh(s, 'adm', 'dig @198.51.100.53 www.corp.example')), '開場：serial 一樣（NS1 改了記錄沒有加 serial），NS2 還在回舊的位址');
+    ok(/AXFR 失敗（TCP 53）/.test(sh(s, 'ns2', 'rndc retransfer corp.example', true)) && /permission denied/.test(sh(s, 'ns2', 'rndc zonestatus corp.example')), '強制轉送：FortiGate 的 VIP 只轉了 UDP 53，AXFR 連不上；rndc 沒有 sudo 讀不到金鑰');
+    s.devices.fg.portForwards.push({ name: 'NS1-AXFR', proto: 'tcp', port: 53, toIp: '192.168.20.53', toPort: 53, extIp: '203.0.113.53' });
+    settle(s);
+    ok(/allow-transfer 沒有 198\.51\.100\.53/.test(sh(s, 'ns2', 'rndc retransfer corp.example', true)), '開了 TCP 53：NS1 看到的來源是分公司靜態 NAT 的 198.51.100.53，allow-transfer 還是舊的位址，被拒絕');
+    s.devices.ns1.dnsZone.xfer = ['198.51.100.53'];
+    const t2 = cloneState(s);
+    settle(t2);
+    sim.advance(t2, 3700);
+    ok(/203\.0\.113\.51/.test(sh(t2, 'adm', 'dig @198.51.100.53 www.corp.example')) && /和自己的一樣：不轉送/.test(JSON.stringify(t2.dyn.dnsX.ns2.log)), '轉送的路都通了、等過一次 refresh：serial 一樣，NS2 照樣不轉送，還是舊的');
+    sh(s, 'ns2', 'rndc retransfer corp.example', true);
+    ok(/203\.0\.113\.52/.test(sh(s, 'adm', 'dig @198.51.100.53 www.corp.example')), 'rndc retransfer 不看 serial、整份重拿：NS2 有新的了（但平常的 refresh 只看 serial）');
+    s.devices.ns1.dnsZone.serial = 2026120201;
+    s.devices.ns1.dnsZone.notify = true;
+    settle(s);
+    ok(zoneSerial(s.devices.ns2) === 2026120201 && /203\.0\.113\.52/.test(sh(s, 'adm', 'dig @198.51.100.53 www.corp.example')) && (X().log || []).some((l) => /NOTIFY/.test(l.text)), 'serial 加一、開 notify：NS2 收到 NOTIFY 馬上轉送，回答新的位址');
+    ok(ev() === '1111' && /Transfer|XFR size/.test(sh(s, 'ns2', 'dig axfr corp.example @203.0.113.53')), '四個目標通過；NS2 上 dig axfr 拿得到整個區域');
+    // expire：主要伺服器一直問不到，過了 expire 次要伺服器不再回答
+    s.down = { ns1: true }; sim.recompute(s); sim.advance(s, 15 * 86400);
+    ok(secExpired(s, s.devices.ns2) && /SERVFAIL/.test(sh(s, 'adm', 'dig @198.51.100.53 www.corp.example')), 'NS1 停機超過 expire（14 天）：NS2 回 SERVFAIL');
+  }
+  {
+    const { s, ev } = mk('l212');
+    const g = sh(s, 'cg', 'dig www.corp.example');
+    ok(ev() === '10001' && /status: SERVFAIL/.test(g) && /EDE: 7 \(Signature Expired\)/.test(g) && /status: NOERROR/.test(sh(s, 'cg', 'dig www.corp.example +cd')) && /NOERROR/.test(sh(s, 'ch', 'dig @168.95.1.1 www.corp.example +dnssec')),
+      '開場：簽章昨天過期；Google DNS（驗證）回 SERVFAIL + EDE 7，加 +cd 拿得到；HiNet（不驗證）照常回答');
+    ok(/RRSIG has expired/.test(sh(s, 'cg', 'delv @8.8.8.8 www.corp.example')) && /no dnssec-policy/.test(sh(s, 'ns1', 'rndc zonestatus corp.example', true)), 'delv：RRSIG has expired；NS1 的 zonestatus：沒有自動重簽');
+    sh(s, 'ns1', 'rndc sign corp.example', true);
+    settle(s);
+    ok(sim.runObjective(s, LEVELS.find((x) => x.id === 'l212').objectives[1]).pass && s.clock < sigOf(s, s.devices.ns2).until && ev() === '11101', 'rndc sign：重簽一次（serial 加一，NS2 收到 NOTIFY 跟著拿），客人 A 恢復 —— 但 31 天後又會過期');
+    s.devices.ns1.dnsZone.dnssec.auto = true;
+    settle(s);
+    ok(ev() === '11111' && /fully validated/.test(sh(s, 'cg', 'delv @8.8.8.8 www.corp.example')) && /flags: qr rd ra ad/.test(sh(s, 'cg', 'dig www.corp.example +dnssec')), '開了自動重新簽章：五個目標通過，delv 是 fully validated、dig 有 ad');
+    s.devices.inet.inet.zones['corp.example'].ds.tag = 12345;
+    sim.recompute(s);
+    ok(/EDE: 9 \(DNSKEY Missing\)/.test(sh(s, 'cg', 'dig www.corp.example')), '註冊商的 DS 指向別的 key tag（換了 KSK 沒更新 DS）：EDE 9 DNSKEY Missing');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

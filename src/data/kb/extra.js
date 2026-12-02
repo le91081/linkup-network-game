@@ -67,17 +67,31 @@ export const EXTRA = [
     see: ['poe', 'perf-test', 'duplex', 'vlan', 'igmp-snooping', 'wifi-slow', 'qos', 'hardening'],
   },
   {
-    id: 'dns-security', t: 'DNSSEC、DoH 與 DoT', en: 'DNS security: DNSSEC / DoT / DoH', cat: 'services', keys: ['DNSSEC', 'DoH', 'DoT', 'DNS over HTTPS', 'DNS over TLS', '快取污染'], tags: [],
+    id: 'dns-security', t: 'DNSSEC、DoH 與 DoT', en: 'DNS security: DNSSEC / DoT / DoH', cat: 'services', keys: ['DNSSEC', 'DoH', 'DoT', 'DNS over HTTPS', 'DNS over TLS', '快取污染', 'RRSIG', 'DNSKEY', 'DS 記錄', 'delv'], tags: ['DNSSEC', 'RRSIG', 'SERVFAIL'],
     sum: '傳統的 DNS 是明文、沒有簽章的：路上的人看得到你查了什麼，也可以回你一個假的答案。DNSSEC 讓答案帶簽章（防竄改），DoT / DoH 把查詢加密（防偷看）。兩件事互相不能取代。',
     body: [
       'DNS 用 UDP 53，回應裡沒有任何東西能證明它真的來自權威伺服器。攻擊者只要搶在正牌的回應之前送一個假的，遞迴伺服器就會把假答案存進快取、發給所有來問的人（快取污染）。使用者輸入的網址是對的，卻被帶到假的網站。',
       'DNSSEC：區域的擁有者用私鑰替每一組記錄簽章（RRSIG），公鑰放在 DNSKEY；上一層用 DS 記錄替下一層的公鑰背書，一路串到根。會驗證的遞迴伺服器照這條信任鏈檢查，簽章不對就回 SERVFAIL，不把答案交給用戶端。它保證「答案沒被改過」，但內容還是明文，誰都看得到。',
+      '簽章有到期日：每個 RRSIG 都帶著生效與到期的時間（dig +dnssec 看得到）。BIND 要有 dnssec-policy 才會在快到期前自己重簽（serial 跟著加一、次要伺服器跟著轉送）；搬機器、換軟體時漏了這個設定，三十天後整個網域對會驗證的 resolver 來說就是 bogus。會驗證的（Google、Cloudflare）回 SERVFAIL（dig 看得到 EDE 7 Signature Expired、9 DNSKEY Missing），不驗證的照常回答 —— 所以常常只有「一部分人」打不開。dig +cd 叫 resolver 不要驗證：+cd 拿得到答案、平常卻是 SERVFAIL，就是 DNSSEC 的問題。',
       'DoT（DNS over TLS，TCP 853）與 DoH（DNS over HTTPS，TCP 443）：把用戶端到遞迴伺服器這一段加密。DoT 用獨立的埠，網管看得出這是 DNS、可以放行或擋掉；DoH 混在一般的網頁流量裡，從外面分不出來。',
       '對企業來說 DoH 是兩面刃：瀏覽器自己用 DoH 問外面的伺服器，就繞過了公司的 DNS —— 內部的名稱解不到，DNS 過濾也失效。常見的做法是用群組原則關掉瀏覽器內建的 DoH、在防火牆擋已知的 DoH 伺服器，並讓公司自己的 DNS 伺服器對上游用加密的查詢。',
     ],
     pit: ['以為網站有加密就不怕 DNS 被改：憑證會擋下假網站，但使用者常常直接按「繼續前往」。', '把 DNSSEC 當成加密：它只有簽章。', 'DNSSEC 換金鑰時沒更新上層的 DS：整個網域對有驗證的人來說直接消失。', '防火牆只擋往外的 UDP 53：DoH 走 443，照樣出得去。'],
-    cmd: [{ v: 'Linux', c: ['dig +dnssec example.com', 'dig +trace example.com', 'dig @1.1.1.1 example.com +tls', 'resolvectl status'] }],
-    see: ['dns', 'dns-forwarder', 'pki', 'ngfw', 'proxy', 'threats'],
+    cmd: [{ v: 'Linux', c: ['dig +dnssec example.com', 'dig example.com +cd', 'delv @8.8.8.8 example.com', 'dig +trace example.com', 'dig @1.1.1.1 example.com +tls', 'resolvectl status'] }, { v: 'BIND', c: ['sudo rndc signing -list example.com', 'sudo rndc sign example.com', 'sudo rndc zonestatus example.com'] }],
+    see: ['dns', 'dns-xfer', 'dns-forwarder', 'pki', 'ngfw', 'proxy', 'threats'],
+  },
+  {
+    id: 'dns-xfer', t: '主要與次要 DNS 伺服器', en: 'Primary / secondary DNS, zone transfer', cat: 'services', keys: ['區域轉送', 'zone transfer', 'AXFR', 'SOA', 'allow-transfer', '次要伺服器', '主要伺服器', 'NOTIFY'], tags: ['區域轉送', 'SOA', 'serial', 'AXFR'],
+    sum: '一個網域至少要有兩台權威伺服器。記錄只在主要伺服器上改，次要伺服器照 SOA 的 serial 判斷要不要用區域轉送 (AXFR) 整份拿過來；resolver 隨便挑一台問，所以兩台一定要一樣。',
+    body: [
+      'SOA 記錄是區域的「表頭」：serial（版本號，常寫成日期加序號 2026120201）、refresh（次要伺服器多久來問一次）、retry（問不到多久再試）、expire（一直問不到多久之後乾脆不回答）、minimum（查不到的答案可以快取多久）。',
+      '次要伺服器每過 refresh 秒用 UDP 53 問一次 SOA：serial 比自己的大才轉送，一樣就不動。改了記錄卻忘記把 serial 加一，次要伺服器永遠留著舊的 —— 一半的人看到新的、一半看到舊的。',
+      '區域轉送走 TCP 53：防火牆或 VIP 只開 UDP 53 的話，查詢會通、轉送不會通。主要伺服器的 allow-transfer 要列出次要伺服器的位址（中間有 NAT 的話，是主要伺服器看到的那個），不要寫 any：誰都能把整個區域的名稱拿走。',
+      'NOTIFY：主要伺服器的 serial 一變就通知次要伺服器（UDP 53），對方馬上來問 SOA、做轉送，不用等 refresh。',
+    ],
+    pit: ['改了記錄沒有把 serial 加一。', 'VIP / 防火牆只開了 UDP 53：AXFR 一直失敗，次要伺服器的資料越來越舊，過了 expire 乾脆不回答。', '分公司換了 ISP，allow-transfer 還是舊的位址。', 'allow-transfer any：任何人 dig axfr 就拿走整個區域。'],
+    cmd: [{ v: 'Linux', c: ['dig @ns1.example.com example.com soa', 'dig @ns2.example.com example.com soa', 'dig axfr example.com @ns1.example.com'] }, { v: 'BIND', c: ['sudo rndc zonestatus example.com', 'sudo rndc retransfer example.com', 'sudo rndc notify example.com'] }],
+    see: ['dns', 'dns-security', 'tcp-udp', 'nat'],
   },
   // ── 路由 ──
   {

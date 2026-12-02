@@ -34,12 +34,12 @@ npm run build    # 輸出到 dist/
 | 3 企業網路 | 7 | 防火牆政策與 DMZ、靜態路由、靜態 NAT 與位址池、hairpin、郵件、DNS 轉送器 |
 | 4 資料中心 | 10 | ToR 與 SVI、Spine-Leaf、光纖與收發器、Jumbo Frame、電力與 UPS、breakout、負載平衡器、vPC |
 | 5 無線網路 | 7 | SSID 與加密、PoE 與頻道、訪客網路、頻道寬度與 DFS、6 GHz、入口網頁、mesh |
-| 6 網路安全 | 22 | DHCP Snooping、Port Security、ACL、DAI、802.1X、VLAN hopping、Private VLAN、ZBF、NGFW、DoS |
+| 6 網路安全 | 23 | DHCP Snooping、Port Security、ACL、DAI、802.1X、VLAN hopping、Private VLAN、ZBF、NGFW、DoS、DNSSEC |
 | 7 VPN 與廣域備援 | 19 | IPsec、SSL-VPN、雙線路備援、GRE / VTI / DMVPN、NAT-T、SD-WAN、MPLS L3VPN、Metro Ethernet |
 | 8 高可用與進階路由 | 15 | STP、EtherChannel、HSRP / VRRP / GLBP、DHCP Relay、OSPF、VLSM、BFD、防火牆 HA、MST、堆疊、UDLD |
 | 9 IPv6 | 12 | 位址與 SLAAC、雙協定、DHCPv6、OSPFv3、EIGRP for IPv6、RIPng、IPv6 ACL、RA Guard、Prefix Delegation、NAT64 |
 | 10 故障排除 | 17 | 網路已經設定好但被改壞了：IP 衝突、Trunk、路由與 NAT、雙工、OSPF 鄰居、STP、VPN、DNS、廣播風暴、VTP（版本 3、pruning）、Junos、AOS-CX、Wi-Fi |
-| 11 維運與管理 | 17 | 備份與韌體、SSH、SNMP、設定封存、憑證、NetFlow、NTP 與 Syslog、AAA、帶外管理、Linux |
+| 11 維運與管理 | 18 | 備份與韌體、SSH、SNMP、設定封存、憑證、NetFlow、NTP 與 Syslog、AAA、帶外管理、Linux、DNS 的區域轉送 |
 | 12 語音與 QoS | 5 | IP 電話、語音 VLAN、LLQ 與整形、PoE 預算、網路攝影機 |
 | 13 進階路由 | 15 | OSPF 多區域與 stub / NSSA、網路類型（point-to-multipoint）、eBGP 與 iBGP、重分配、政策路由、VRF、EIGRP（stub、named mode、stuck in active）、RIP、PIM |
 | 14 無線控制器與無線環境 | 6 | CAPWAP、牆面衰減、漫遊、控制器備援、FlexConnect |

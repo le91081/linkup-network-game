@@ -13,13 +13,49 @@ export const INET_TTL = 300;
 export const DNS_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'PTR'];
 const norm = (s) => String(s || '').trim().toLowerCase().replace(/\.$/, '');
 
+// ── 區域轉送與 DNSSEC ──
+// 主要伺服器 (primary)：d.dnsZone 另外有 origin（區域，例如 corp.example）、serial、refresh / retry / expire、notify（改了就通知次要伺服器）、
+//   xfer（允許區域轉送的位址清單，空的 = 拒絕），dnssec = { on, ksk, zsk, alg, until（簽章到期的模擬時間）, auto（自動重新簽章）}
+// 次要伺服器 (secondary)：d.dnsSecondary = { origin, master: '主要伺服器的 IP', zone: { serial, records, dnssec, at（上次轉送成功的時間） } }
+//   照 refresh 的間隔問主要伺服器的 SOA；serial 比較大才用 TCP 53 做 AXFR 整份拿過來（serial 沒變就不會拿 — 改了記錄忘記加 serial，次要伺服器永遠是舊的）。
+//   失敗就照 retry 再試；超過 expire 都沒有成功，次要伺服器不再回答 (SERVFAIL)。主要伺服器開了 notify，改了之後次要伺服器馬上來拿
+// 簽章：開了 auto 的話一直有效（每次快到期就自動重簽、serial 加一）；沒有的話過了 until 就失效。次要伺服器拿到的是轉送那一刻的簽章
+export const SOA_DEF = { refresh: 3600, retry: 600, expire: 604800, minimum: 300 };
+export const SIG_LIFE = 30 * 86400;
+export const isSecondary = (d) => !!(d && d.dnsSecondary && d.dnsSecondary.master);
+export const soaOf = (d) => ({ ...SOA_DEF, ...Object.fromEntries(['refresh', 'retry', 'expire', 'minimum'].filter((k) => +((d.dnsZone || {})[k]) > 0).map((k) => [k, +d.dnsZone[k]])) });
+/** 區域的 serial：主要伺服器是設定的值（沒寫就是 1），次要伺服器是最後一次轉送拿到的（還沒拿過是 0） */
+export const zoneSerial = (d) => (isSecondary(d) ? +((d.dnsSecondary.zone || {}).serial || 0) : +((d.dnsZone || {}).serial || 1));
+export const zoneOrigin = (d) => norm((isSecondary(d) ? d.dnsSecondary.origin : (d.dnsZone || {}).origin) || '');
+/** 這台伺服器回答時帶的簽章（主要伺服器：自動重簽就一直有效；次要伺服器：轉送那一刻拿到的） */
+export function sigOf(state, d) {
+  const z = isSecondary(d) ? (d.dnsSecondary.zone || {}).dnssec : (d.dnsZone || {}).dnssec;
+  if (!z || !z.on) return null;
+  return { ksk: +z.ksk, zsk: +z.zsk, alg: +z.alg || 13, until: z.auto && !isSecondary(d) ? Math.max(+z.until || 0, (state.clock || 0) + SIG_LIFE) : +z.until, auto: !!z.auto };
+}
+/** 次要伺服器的資料過期了（超過 expire 都沒有轉送成功）：不再回答 */
+export function secExpired(state, d) {
+  if (!isSecondary(d)) return false;
+  const z = d.dnsSecondary.zone;
+  return !z || (state.clock || 0) > (+z.at || 0) + +(z.expire || SOA_DEF.expire);
+}
+/** DNSSEC 驗證：父網域的 DS 對上區域的 KSK、簽章還沒過期才是 secure；DS 存在卻不成立就是 bogus（驗證的 resolver 回 SERVFAIL） */
+export function dnssecCheck(state, ds, sig) {
+  if (!ds) return { status: 'insecure' };
+  if (!sig) return { status: 'bogus', ede: 10, edeText: 'RRSIGs Missing', why: '父網域有 DS 記錄，這個區域的回答卻沒有簽章 (RRSIG)：驗證的 resolver 把它當成被竄改' };
+  if (+ds.tag !== sig.ksk) return { status: 'bogus', ede: 9, edeText: 'DNSKEY Missing', why: `父網域的 DS 指向 key tag ${ds.tag}，區域的 DNSKEY 裡卻只有 ${sig.ksk}（換了 KSK 卻沒有更新註冊商的 DS）` };
+  if ((state.clock || 0) > sig.until) return { status: 'bogus', ede: 7, edeText: 'Signature Expired', why: `簽章 (RRSIG) 已經過期了（${Math.floor(((state.clock || 0) - sig.until) / 86400)} 天前）：沒有人重新簽章` };
+  return { status: 'secure' };
+}
+
 /** 伺服器上的所有記錄 */
 export function zoneRecords(d) {
+  if (isSecondary(d)) return ((d.dnsSecondary.zone || {}).records) || [];
   const out = (d.dnsZone && d.dnsZone.records) || [];
   const legacy = Object.entries(d.dnsRecords || {}).map(([name, value]) => ({ name, type: 'A', value, ttl: DNS_TTL }));
   return [...out, ...legacy.filter((x) => !out.some((r) => norm(r.name) === norm(x.name)))];
 }
-export const isDnsServer = (d) => !!(d.dnsZone || d.dnsRecords);
+export const isDnsServer = (d) => !!(d.dnsZone || d.dnsRecords || isSecondary(d));
 export const ptrName = (ip) => fmtIp(ip).split('.').reverse().join('.') + '.in-addr.arpa';
 
 /**
