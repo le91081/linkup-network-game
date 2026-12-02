@@ -8786,6 +8786,54 @@ console.log('\nDDoS：業者的 Flowspec 與清洗中心、FortiGate 的連線�
   }
 }
 
+console.log('\nMACsec（MKA 的預先共用金鑰、must-secure）與 TrustSec（SGT、inline tagging、SGACL）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l217');
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const conf = (s, id, ...ls) => { const S = iosSession(() => s.devices[id], () => s); const out = ['enable', 'configure terminal', ...ls, 'end'].map((l) => S.exec(l).out.join('\n')).join('\n'); settle(s); return out; };
+  const show = (s, id, cmd) => { const out = []; const S = iosSession(() => s.devices[id], () => s); S.exec('enable'); iosRun({ state: s }, id, S, cmd, (l) => out.push(l)); return out.join('\n'); };
+  const CAK = '9f3c1a7e5b2d4c6f8a0e1b3d5f7a9c2e';
+  const bMacsec = (cak = CAK, cipher = 'gcm-aes-128') => ['key chain BLDG-KC macsec', 'key 01', 'cryptographic-algorithm aes-128-cmac', `key-string ${cak}`, 'exit', 'exit', 'mka policy BLDG-MKA', `macsec-cipher-suite ${cipher}`, 'exit', 'interface Te1/1/1', 'macsec network-link', 'mka policy BLDG-MKA', 'mka pre-shared-key key-chain BLDG-KC', 'exit'];
+  {
+    const s = lv.setup(); settle(s);
+    ok(ev(s) === '000110' && /Pending/.test(show(s, 'a', 'show mka sessions')) && /對面（B 棟 的 Te1\/1\/1）沒有開 MACsec/.test(show(s, 'a', 'show mka sessions')), '開場：只有 A 棟開了 MACsec，must-secure：B 棟整個斷線（「擋下」的兩項只是因為什麼都不通）');
+  }
+  {
+    const s = lv.setup(); settle(s);
+    conf(s, 'b', ...bMacsec('00112233445566778899aabbccddeeff'));
+    ok(/CAK.*不一樣/.test(s.rt.macsec['a:Te1/1/1'].why) && !s.rt.macsec['b:Te1/1/1'].secured, 'B 棟的 CAK 打錯：MKA 驗證不過，還是不通');
+    conf(s, 'b', 'key chain BLDG-KC macsec', 'key 01', `key-string ${CAK}`, 'exit', 'exit', 'mka policy BLDG-MKA', 'macsec-cipher-suite gcm-aes-256', 'exit');
+    ok(/加密套件不同/.test(s.rt.macsec['a:Te1/1/1'].why), '金鑰對了、加密套件不同（gcm-aes-128 對 gcm-aes-256）：也不通');
+    conf(s, 'b', 'mka policy BLDG-MKA', 'macsec-cipher-suite gcm-aes-128', 'exit');
+    ok(s.rt.macsec['a:Te1/1/1'].secured && s.rt.macsec['b:Te1/1/1'].secured && /Secured/.test(show(s, 'b', 'show mka sessions')) && /Te1\/1\/1\s+1\s+1/.test(show(s, 'b', 'show macsec summary')), '兩端一樣：MKA Secured，show macsec summary 有一個 Transmit / Receive SC');
+    ok(ev(s) === '111000' && /SGT 0 \(Unknown\)|SGT 0/.test(sim.runObjective(s, lv.objectives[3]).log.map((l) => l.text).join('\n')), '線通了：攝影機照樣連得到人資伺服器、員工也連得到 SSH —— A 棟看到的來源 SGT 是 0（Unknown）');
+    ok(/% key-string|CAK 要剛好 32 個/.test(conf(s, 'b', 'key chain BLDG-KC macsec', 'key 01', 'key-string 1234', 'exit', 'exit')), 'CAK 的長度不對會被拒絕');
+    conf(s, 'b', 'interface Te1/1/1', 'cts manual', 'policy static sgt 2 trusted', 'exit');
+    ok(ev(s) === '111000', '只有 B 棟 cts manual：A 棟的埠沒有 cts manual，收到的 SGT 不會用');
+    conf(s, 'a', 'interface Te1/1/1', 'cts manual', 'policy static sgt 2', 'exit');
+    ok(/SGT 2/.test(sim.runObjective(s, lv.objectives[3]).log.map((l) => l.text).join('\n')), 'A 棟 cts manual 但沒有 trusted：一律當成 SGT 2，規則還是比對不到');
+    conf(s, 'a', 'interface Te1/1/1', 'cts manual', 'policy static sgt 2 trusted', 'exit');
+    const cnt = show(s, 'a', 'show cts role-based counters');
+    ok(ev(s) === '111111' && /30\s+10\s+0\s+[1-9]/.test(show(s, 'a', 'show cts role-based counters')) && /from group 30 to group 10:\n\s+DENY-ALL/.test(show(s, 'a', 'show cts role-based permissions')) && /VLAN 30\s+30\s+VLAN/.test(show(s, 'b', 'show cts role-based sgt-map all')), '兩端 trusted：B 棟分類的 SGT 帶到 A 棟，30 → 10 被 DENY-ALL 擋下（counters 看得到）、40 → 10 只放 443') || console.log(cnt);
+    const rc = runningConfig(s, s.devices.a).join('\n');
+    ok(/key chain BLDG-KC macsec\n key 01\n  cryptographic-algorithm aes-128-cmac\n  key-string 9f3c/.test(rc) && /interface TenGigabitEthernet1\/1\/1[\s\S]*? cts manual\n  policy static sgt 2 trusted\n macsec network-link\n mka policy BLDG-MKA\n mka pre-shared-key key-chain BLDG-KC/.test(rc) && /ip access-list role-based HR-WEB\n permit tcp dst eq 443\n deny ip/.test(rc), 'running-config：key chain macsec、cts manual、MACsec 與 role-based ACL');
+  }
+  {
+    const s = lv.setup(); settle(s);
+    conf(s, 'b', ...bMacsec());
+    conf(s, 'a', 'cts role-based sgt-map 10.10.30.0/24 sgt 30');
+    ok(sim.runObjective(s, lv.objectives[3]).pass && lv.objectives[5].test(s) !== true, 'A 棟自己寫死 IP-SGT 對應：擋得住，但目標要求分類留在 B 棟');
+  }
+  {
+    const s = lv.setup(); lv.solve(s); settle(s);
+    ok(ev(s) === '111111', '解法：B 棟補上 MACsec、兩端 cts manual trusted，六個目標通過');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

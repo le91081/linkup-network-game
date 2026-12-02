@@ -28,6 +28,7 @@ import { reflexAdd, reflexHit } from '../reflex.js';
 import { ltmPick, pickText, noVsReason } from '../ltm.js';
 import { floodedWhy, sessFull, floodSessions, SESSION_MAX, fmtCount } from '../dos.js';
 import { ddosDrop } from '../ddos.js';
+import { sgaclCheck } from '../cts.js';
 import { cpWhy } from '../copp.js';
 
 // ───────────────────────────── 封包轉送 ─────────────────────────────
@@ -154,6 +155,7 @@ function arpFail(state, dev, outIf, nh, viaGw, eps) {
   const owner = findOwner(state, nh);
   const who = viaGw ? `下一站（閘道）${fmtIp(nh)}` : fmtIp(nh);
   if (eps.dot1x) return `ARP 沒有回應：連接埠還沒有通過 802.1X 驗證（${eps.dot1x}）`;
+  if (eps.macsec) return `ARP 沒有回應：${eps.macsec}（燈號是亮的，可是資料過不去）`;
   if (eps.ps) return `ARP 沒有回應：${dev.name} 的訊框被 ${eps.ps} 的 Port Security 擋下（不是允許的 MAC 位址）`;
   if (!owner) {
     // 雲端業者配置給你的彈性 IP：還沒有關聯到執行個體，或 VPC 沒有連接網際網路閘道，業者就不會替它回應
@@ -723,6 +725,12 @@ export function forward(state, ctx, startId, pkt) {
         if (efr.tag) ctx.mailTag = { ...efr.tag, dev: dev.id };
         const pol = dev.policies[v.rule - 1];
         if (pol && pol.utm && pol.dnsf && pkt.proto === 'udp' && pkt.dport === 53 && !pkt.reply) ctx.dnsf = { dev: dev.id, rule: v.rule };
+      }
+      // TrustSec：目的地接在這台的 VLAN 上（出去的這一台）時，比對「來源 SGT → 目的 SGT」的 SGACL
+      if (dev.cts && dev.cts.enforce && outIf && outIf.bind.t === 'svi' && !pkt.reply) {
+        const sg = sgaclCheck(state, dev, ctx.hops, pkt, outIf.bind.vlan);
+        if (sg.note) log.push({ dev: dev.id, kind: 'info', text: sg.note });
+        if (sg.drop) return drop(sg.drop);
       }
       if (v.zbf) log.push({ dev: dev.id, kind: 'fwd', text: `ZBF：zone-pair ${v.zbf.pair} 的 class ${v.zbf.cls} → ${v.zbf.act}${pkt.reply ? '' : v.zbf.act === 'inspect' ? '（記下連線，回程自動放行）' : '（無狀態：回程要另外放行）'}` });
       if (!pkt.reply) {

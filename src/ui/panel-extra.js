@@ -14,6 +14,7 @@ import { loopGuardOn } from '../engine/stpcfg.js';
 import { meshRole, meshHopMbps, MESH_MIN } from '../engine/mesh.js';
 import { peerOf, portOf, newSsid, cableAt, linkInfo, CATALOG } from '../engine/model.js';
 import { wifiEff } from '../engine/sim.js';
+import { ctsUsed } from '../engine/cts.js';
 import { airOf, visibleSsids, WIFI_SEC, isBridgePort, hitsOf, P1, accessOf, portfastOn, macRows, clearMac, macAgeOf, saInfo, fmtDur, isTrunk, dtpSpeaker, WALL_MATS, errdisRows, bouncePort, ERR_CAUSES, ERR_RECOVERY_DEFAULT, CH5, DFS, blockOf, CH6, on6, has6, portalPending, portalAccept, transact } from '../engine/sim.js';
 import { cdpCfg, lldpCfg, portNd, setPortNd, neighbors, speaksCdp, speaksLldp } from '../engine/disc.js';
 import { ntpInfo, deviceTime, plainStamp, logRows, clearLog, syslogStats, NTP_POLL } from '../engine/ops.js';
@@ -398,9 +399,22 @@ export function portAdvanced(ctx, p, pc) {
 
 // ───────────────────────── 交換器：安全 / STP ─────────────────────────
 
+/** MACsec 與 TrustSec 的狀態（只能看：設定用 CLI） */
+function ctsCard(ctx) {
+  const { dev, state } = ctx, c = dev.cts;
+  const ms = Object.entries((state.rt && state.rt.macsec) || {}).filter(([k]) => k.startsWith(dev.id + ':'));
+  const nSec = ms.filter(([, m]) => m.secured).length;
+  return h('div', { class: 'card cts-card' }, cardHead('MACsec 與 TrustSec', badge(ms.length && nSec === ms.length ? 'on' : ms.length ? 'warn' : 'off', ms.length ? `MACsec ${nSec}/${ms.length} Secured` : '沒有 MACsec')),
+    ...ms.map(([k, m]) => note(m.secured ? 'ok' : 'warn', `${k.split(':')[1]}：${m.secured ? `MKA Secured（CKN ${m.ckn}、${m.cipher}${m.ks ? '，這一端是 key server' : ''}）` : `MKA 沒有建立，資料一律丟掉 —— ${m.why}`}`)),
+    ...(c ? [note('muted', `TrustSec：${c.enforce ? '執行中 (cts role-based enforcement)' : '沒有執行'}；分類 ${[...Object.entries(c.vlanMap).map(([v, s]) => `VLAN ${v} → SGT ${s}`), ...c.ipMap.map((m) => `${fmtIp(m.net)}/${m.bits} → SGT ${m.sgt}`)].join('、') || '（沒有）'}；政策 ${c.perms.map((p) => `${p.from} → ${p.to}：${p.acls.join(' ')}`).join('、') || '（沒有）'}`)] : []),
+    ...Object.entries(dev.sw.ports).filter(([, pc]) => pc.cts).map(([pid, pc]) => note('muted', `${pid}：cts manual${pc.cts.sgt ? `、policy static sgt ${pc.cts.sgt}${pc.cts.trusted ? ' trusted' : ''}` : ''}${pc.cts.propagate === false ? '、no propagate sgt' : ''}`)),
+    note('muted', '設定用 CLI：key chain … macsec、mka policy、介面的 macsec network-link 與 mka pre-shared-key、cts manual、cts role-based …；查看用 show mka sessions、show macsec summary、show cts role-based permissions / counters。'));
+}
+
 export function secTab(ctx, body) {
   const { dev, state } = ctx;
   const sw = dev.sw;
+  if (ctsUsed(dev)) body.append(ctsCard(ctx));
   const stp = (sw.stp ||= { on: true, prio: 32768 });
   const snoop = (sw.snoop ||= { on: false });
   body.append(h('div', { class: 'card' }, cardHead('生成樹協定 (STP)'),

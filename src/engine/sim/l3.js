@@ -192,6 +192,7 @@ export function acquire(state, old, d, i) {
   if (!i.rt.note) {
     i.rt.note = !i.rt.link ? (i.bind.t === 'wlan' ? i.rt.note || 'Wi-Fi 尚未連線' : '網路線沒有接上，或對端連接埠沒有啟用')
       : eps.dot1x ? `連接埠還沒有通過 802.1X 驗證（${eps.dot1x}）`
+      : eps.macsec ? `DHCP 沒有回應：${eps.macsec}`
       : snooped ? `${snooped.server.name} 的 DHCP 回應被 ${snooped.by.name} 的 DHCP Snooping 擋下（進來的埠不是信任埠）`
         : eps.some((x) => x.iface.line && x.iface.line.type === 'pppoe') ? 'DHCP 沒有回應：這條 ISP 線路要用 PPPoE 撥接'
           : eps.some((x) => x.iface.line && x.iface.line.type === 'static') ? 'DHCP 沒有回應：這條 ISP 線路是固定 IP，需要手動設定'

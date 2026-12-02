@@ -166,7 +166,7 @@ export const ADVANCED = [
   },
   {
     id: 'macsec', t: 'MACsec 與 TrustSec', en: 'IEEE 802.1AE / Cisco TrustSec', cat: 'security',
-    keys: ['MACsec', '802.1AE', 'TrustSec', 'SGT'], tags: ['MACsec', 'TrustSec', 'SGT'],
+    keys: ['MACsec', '802.1AE', 'TrustSec', 'SGT', 'SGACL', 'MKA', 'inline tagging', 'SXP', 'must-secure'], tags: ['MACsec', 'TrustSec', 'SGT', 'SGACL', 'MKA'],
     sum: 'MACsec 在第二層逐段加密乙太網路訊框；TrustSec 用安全群組標籤 (SGT) 代表「這是誰的流量」，政策只寫群組對群組，不再寫 IP 位址。',
     body: [
       'MACsec（802.1AE）在兩個直接相連的設備之間加密並驗證每一個訊框：主機到交換器、交換器到交換器。它是逐段的：每一台交換器收到之後解密、處理、再加密送往下一段。金鑰由 MKA 協定協商，通常接在 802.1X 驗證之後。它保護的是「線路被搭線監聽」，和 IPsec 的端到端加密互補。',

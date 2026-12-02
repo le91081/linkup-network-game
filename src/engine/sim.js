@@ -24,6 +24,7 @@ import { flowsTick } from './sim/bandwidth.js';
 import { roceTick } from './roce.js';
 import { computeDos, dosLog } from './dos.js';
 import { fsbTick } from './utm.js';
+import { prepMacsec } from './cts.js';
 import { computeCopp } from './copp.js';
 import { eemDrain } from './eem.js';
 import { ifaceActive, isBridgePort, l2Explore, macAgeOf, prepL2Attacks } from './sim/l2.js';
@@ -196,6 +197,7 @@ function computePass(state, auth) {
   prepTimeRanges(state); // time-range：哪些 ACL 規則現在不在時間內
   prepPower(state, CATALOG); // 電源供應器全部沒電的設備：當作關機（UPS 的電池、市電中斷）
   prepPhysical(state);
+  prepMacsec(state); // MACsec：每條線兩端的 MKA，沒有 Secured 的埠（must-secure）不轉送資料
   prepDtp(state);
   prepVtp(state); // VTP：Trunk 協商好之後，同一個網域的交換器同步 VLAN 資料庫
   prepVoice(state);

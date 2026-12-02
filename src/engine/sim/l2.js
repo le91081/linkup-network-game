@@ -40,6 +40,7 @@ function portUsable(d, pid) {
   if (d.sw.span && spanDest(d, pid)) return false; // SPAN 的目的埠只送出鏡像的訊框，不轉送一般流量
   if (d.rt.wait && d.rt.wait[pid] > 0) return false; // 還在 STP 的 listening / learning，不轉送資料
   if (d.rt.unauth && d.rt.unauth[pid]) return false; // 802.1X 尚未通過驗證
+  if (d.rt.macsecDrop && d.rt.macsecDrop[pid]) return false; // MACsec 的 MKA 沒有建立：must-secure，資料一律丟掉
   const l = d.rt.lag && d.rt.lag[pid];
   return !l || (l.state === 'bundled' && l.carrier);
 }
@@ -49,6 +50,7 @@ const stpBlocked = (d, pid, v) => !!(d.rt.stp && d.rt.stp.blocked.has(pid + '|' 
 function ingressKey(dev, pid, tag, mac, notes) {
   const sw = dev.sw, pc = sw.ports[pid];
   if (dev.rt.unauth && dev.rt.unauth[pid]) { notes.dot1x = `${dev.name} 的 ${pid}：${dev.rt.unauth[pid]}`; return DROP; }
+  if (dev.rt.macsecDrop && dev.rt.macsecDrop[pid]) { notes.macsec = dev.rt.macsecDrop[pid]; return DROP; }
   if (dev.rt.wait && dev.rt.wait[pid] > 0) { notes.stp ||= { dev: dev.id, pid, left: dev.rt.wait[pid] }; return DROP; }
   if (sw.span && spanDest(dev, pid)) { notes.span ||= { dev: dev.id, pid }; return DROP; }
   if (!portUsable(dev, pid)) return DROP;

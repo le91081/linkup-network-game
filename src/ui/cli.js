@@ -1,4 +1,5 @@
 // IOS 風格的 CLI：用 show 指令查看狀態；configure terminal 之後可以直接用指令修改設定
+import { macsecSummaryLines, mkaSessionLines, sgtMapLines, permLines, counterLines } from '../engine/cts.js';
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, parseMask, netOf } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, net6 } from '../engine/ip6.js';
@@ -386,6 +387,12 @@ const SHOW = {
   },
   'show policy-map type inspect zone-pair sessions': (st, d) => zbfSessions(st, d),
   'show policy-map type inspect zone-pair': (st, d) => zbfSessions(st, d, true),
+  // MACsec 與 TrustSec
+  'show macsec summary': (st, d) => (isSw(d) ? macsecSummaryLines(st, d) : ['% 這個指令只適用於交換器']),
+  'show mka sessions': (st, d) => (isSw(d) ? mkaSessionLines(st, d) : ['% 這個指令只適用於交換器']),
+  'show cts role-based sgt-map all': (st, d) => sgtMapLines(d),
+  'show cts role-based permissions': (st, d) => permLines(d),
+  'show cts role-based counters': (st, d) => counterLines(st, d),
   'show vtp status': (st, d) => {
     if (!isSw(d)) return ['% 這個指令只適用於交換器'];
     if (!vtpCapable(d)) return ['% 這台交換器沒有 VTP'];
