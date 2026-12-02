@@ -132,7 +132,7 @@ export const DATACENTER = [
       },
       {
         h: '驗證的順序',
-        list: ['underlay：每一台 VTEP 的 Loopback 互相 ping 得到，MTU 夠大。', 'BGP 的 l2vpn evpn 鄰居是 Established，收得到 Type 2 與 Type 3。', 'show nve peers / show nve vni：對端與 VNI 都是 Up。', '主機的 MAC 出現在遠端 Leaf 的 MAC 表裡，下一站是對方的 VTEP。', '跨網段：VRF 的路由表裡有對方的主機路由或前綴，下一站一樣是 VTEP。'],
+        list: ['underlay：每一台 VTEP 的 Loopback 互相 ping 得到，MTU 夠大。', 'BGP 的 l2vpn evpn 鄰居是 Established，收得到 Type 2 與 Type 3。', 'show nve peers / show nve vni：對端與 VNI 都是 Up。', '主機的 MAC 出現在遠端 Leaf 的 MAC 表裡，下一站是對方的 VTEP。', '跨網段：VRF 的路由表裡有對方的主機路由或前綴，下一站一樣是 VTEP。同一個網段拉到好幾台 Leaf 時，主機所在的那台會另外發布 /32（Type-2 的 MAC-IP 帶著 L3VNI），別台直接送到它，不必先到另一台再橋接。'],
         note: '由下往上查：underlay 的可達性與 MTU → BGP EVPN 的鄰居與路由 → VNI 與 VLAN 的對應 → 主機。大部分的問題在前兩步就找得到。',
       },
     ],

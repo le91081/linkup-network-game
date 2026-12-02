@@ -8250,6 +8250,28 @@ console.log('\nAI 資料中心：多租戶（VRF、L3VNI、Type-5、共用服務
     for (const k of ['s1', 's2']) d.cli(k, ['configure terminal', 'router bgp 65000', ...[1, 2, 3].flatMap((n) => [`neighbor 10.255.1.${n}`, 'address-family l2vpn evpn', 'no route-map NH-UNCHANGED out', 'exit', 'exit']), 'end']);
     ok(d.routes('l1', 'TENANT-A') === '' && /set ip next-hop unchanged/.test((d.l3('l1', 50001).peers.find((p) => !p.up) || { why: '' }).why) && !d.ping('a1', '10.1.2.10').ok, 'Spine 把下一站改成自己：路由不會放進 VRF（下一站不是 VTEP），L3VNI 的對端會說原因');
   }
+  {
+    // 主機路由：VLAN 12 拉到 Leaf-1（L2VNI 10012、anycast gateway），A-GPU-2 的 /32 跟著主機走
+    const h = solved(), { s, cli, ping, via, routes } = h;
+    const stretch = (dv, addr) => cli(dv, ['configure terminal', 'fabric forwarding anycast-gateway-mac 0000.2222.3333', 'vlan 12', 'name A-RACK2', 'vn-segment 10012', 'exit',
+      'interface vlan 12', 'no shutdown', ...(addr ? ['vrf member TENANT-A', 'ip address 10.1.2.1/24'] : []), 'fabric forwarding mode anycast-gateway', 'exit',
+      'interface nve1', 'member vni 10012', 'ingress-replication protocol bgp', 'exit', 'exit', 'evpn', 'vni 10012 l2', 'rd auto', 'route-target both 65000:10012', 'end']);
+    const before = routes('l3', 'SHARED');
+    stretch('l1', true); stretch('l2', false);
+    const sh = routes('l3', 'SHARED'), a = routes('l1', 'TENANT-A'), p = ping('nas', '10.1.2.10'), q = ping('a1', '10.1.2.10');
+    const bt = cli('l3', ['show bgp l2vpn evpn']);
+    ok(!/\/32/.test(before) && sh === '10.1.1.0/24>10.255.1.1@50001* 10.1.2.0/24>10.255.1.1@50001* 10.1.2.0/24>10.255.1.2@50001* 10.1.2.10/32>10.255.1.2@50001* 10.2.1.0/24>10.255.1.1@50002* 10.2.2.0/24>10.255.1.2@50002*' && /10\.1\.2\.10\/32>10\.255\.1\.2@50001/.test(a)
+      && p.ok && /^nas>l3>s[12]>l2/.test(via(p)) && q.ok && /^a1>l1>s[12]>l2/.test(via(q)) && q.log.some((l) => /VXLAN 路由：VRF TENANT-A 往 10\.1\.2\.10 的路是 Leaf-2/.test(l.text))
+      && /\[2\]:\[0\]:\[0\]:\[48\]:\[[0-9a-f.]{14}\]:\[32\]:\[10\.1\.2\.10\]\/272/.test(bt),
+      '主機路由：網段拉到兩台 Leaf 之後，主機所在的那台另外發布 /32（Type-2 的 MAC-IP 帶 L3VNI）；別台直接送到主機那台，不經過另一台再橋接；show bgp l2vpn evpn 的 L3VNI 底下有 [2]…/272');
+    cli('l1', ['configure terminal', 'interface ethernet 1/3', 'switchport access vlan 12', 'spanning-tree port type edge', 'end']);
+    const c = s.cables.find((x) => [x.a, x.b].some((e) => e.dev === 'a2')), end = c.a.dev === 'a2' ? 'b' : 'a';
+    c[end] = { dev: 'l1', port: 'Eth1/3' };
+    sim.recompute(s); settle(s);
+    const moved = routes('l3', 'SHARED'), p2 = ping('nas', '10.1.2.10');
+    ok(/10\.1\.2\.10\/32>10\.255\.1\.1@50001/.test(moved) && !/10\.1\.2\.10\/32>10\.255\.1\.2/.test(moved) && p2.ok && /^nas>l3>s[12]>l1/.test(via(p2)),
+      '主機搬到 Leaf-1 的機櫃：/32 改由 Leaf-1 發布，共用儲存的回程直接送到 Leaf-1');
+  }
 }
 
 console.log('\n流量型的 DoS：線路被灌滿、業者的黑洞（RTBH）、主機的 SYN cookie');

@@ -20,9 +20,10 @@
 //   別台的 VRF 只要匯入了這個 route-target 就收進自己的路由表（vxlan.js 的最後一步），下一站是發布的那台 VTEP，
 //   封裝用的 VNI 是發布那個 VRF 的 L3VNI —— 兩邊的 VNI 不一樣也可以（downstream VNI，共用服務的 VRF 就是這樣接的）。
 //   d.rt.evpn.vrfs = [{ name, vni, rd, imp, exp, up, why }]；L3 的來源多了 l3: true 與 vrf，recv[來源].into 是匯入它的 VRF。
-// 沒有做的：MAC mobility 的序號、ESI 多重歸屬、route-map 的 match（EVPN 的鄰居上的 route-map 只看有沒有 match：有 match 的那一條當作不符合）、
-//          同一台設備上兩個 VRF 之間的匯入、主機路由（Type-2 帶 L3VNI）、Type-5 的 gateway IP、router MAC 的檢查。
+// 沒有做的：MAC mobility 的序號、route-map 的 match（EVPN 的鄰居上的 route-map 只看有沒有 match：有 match 的那一條當作不符合）、
+//          同一台設備上兩個 VRF 之間的匯入、Type-5 的 gateway IP、router MAC 的檢查。主機路由（Type-2 帶 L3VNI）見 evpnHosts；ESI 見 vpc.js。
 import { fmtIp, netOf, parseIp } from './ip.js';
+import { l2Explore } from './sim/l2.js';
 import { isNexus } from './mtu.js';
 import { rmRoute } from './policy.js';
 
@@ -275,7 +276,9 @@ export function evpnTable(state, d) {
     for (const x of list) blk(src.rd).routes.push({ ...x, paths });
     // 匯入之後，在自己那個 VNI 的 RD 底下還會再出現一份
     if (r.imported != null) { const mine = R.vnis.find((y) => y.vni === r.imported); for (const x of list) blk(mine.rd, mine.vni).routes.push({ ...x, paths: [paths[0]], imported: src.rd }); }
-    for (const name of r.into || []) { const mine = R.vrfs.find((y) => y.name === name); for (const x of list) blk(mine.rd, mine.vni, true).routes.push({ ...x, paths: [paths[0]], imported: src.rd }); }
+    // 匯入 VRF 的除了 Type-5，還有主機的 MAC-IP（Type-2，帶著 L3VNI 與 VRF 的 route-target）
+    const hosts = src.l3 && r.into && r.into.length ? evpnHosts(state, state.devices[src.dev], src.vrf).map((x) => ({ type: 2, mac: x.mac, ip: x.net, key: `[2]:[0]:[0]:[48]:[${dotMac(x.mac || '')}]:[32]:[${fmtIp(x.net)}]/272` })) : [];
+    for (const name of r.into || []) { const mine = R.vrfs.find((y) => y.name === name); for (const x of [...hosts, ...list]) blk(mine.rd, mine.vni, true).routes.push({ ...x, paths: [paths[0]], imported: src.rd }); }
   }
   const ord = (r) => r.type * 10 + (r.ip != null ? 1 : 0);
   for (const b of blocks.values()) b.routes.sort((a, c) => ord(a) - ord(c) || a.key.localeCompare(c.key));
@@ -306,7 +309,7 @@ export function evpnNeighbors(state, d) {
 /**
  * 某台 VTEP 的某個 VRF 用 EVPN 發布出去的網段（Type-5）：[{ net, bits, how: 'direct' | 'static' | 'network' }]
  * 照 router bgp → vrf <名稱> → address-family ipv4 unicast 底下的設定：redistribute direct / static（要有 route-map 放行）、network（路由表裡要有一模一樣的）。
- * 主機路由（Type-2 的 MAC-IP 帶著 VRF 的 route-target）沒有做：VRF 裡跨機櫃的網段靠 L2VNI 橋接
+ * 主機路由（Type-2 的 MAC-IP 帶著 VRF 的 route-target）另外由 evpnHosts 算
  */
 export function evpnPrefixes(state, d, vrf) {
   const a = ((d.bgp || {}).vrfAf || {})[vrf], out = [];
@@ -322,6 +325,29 @@ export function evpnPrefixes(state, d, vrf) {
   return out.sort((p, q) => (p.net >>> 0) - (q.net >>> 0) || p.bits - q.bits);
 }
 
+/**
+ * 主機路由：VRF 裡、有 L2VNI 的 VLAN 介面底下「接在這台本地的埠上」的主機（不是經過 VXLAN 學到的）。
+ * Type-2 的 MAC-IP 路由同時帶著 L2VNI 與 VRF 的 L3VNI 與 route-target（symmetric IRB），別台的 VRF 收到就放一筆 /32，
+ * 直接送到主機所在的那台 VTEP，不必先送到發布整個網段 (Type-5) 的任何一台再橋接過去。回傳 [{ net, bits: 32, how: 'host', mac }]
+ * 同一次計算裡記在 d.rt.evpn.hosts，每台 VTEP 收到時不必再走一次第二層
+ */
+export function evpnHosts(state, d, vrf) {
+  const R = d.rt && d.rt.evpn, memo = R && (R.hosts || (R.hosts = {}));
+  if (memo && memo[vrf]) return memo[vrf];
+  const out = [], vnis = new Set(((d.rt && d.rt.nve && d.rt.nve.vnis) || []).filter((x) => x.up && !x.l3).map((x) => x.vlan));
+  for (const i of d.ifaces) {
+    if (i.bind.t !== 'svi' || (i.vrf || '') !== vrf || !vnis.has(i.bind.vlan) || !i.rt || i.rt.ip == null || !i.rt.bits) continue;
+    for (const e of l2Explore(state, d.id, i)) {
+      if (e.dev === d.id || (e.path || []).some((h) => h.vx)) continue; // 經過 VXLAN 的是別台的本地主機
+      const ip = e.iface && e.iface.rt && e.iface.rt.ip;
+      if (ip == null || netOf(ip, i.rt.bits) !== netOf(i.rt.ip, i.rt.bits) || out.some((x) => x.net === ip)) continue;
+      out.push({ net: ip, bits: 32, how: 'host', mac: e.iface.rt.mac || null });
+    }
+  }
+  if (memo) memo[vrf] = out;
+  return out;
+}
+
 /** 這台 VTEP 要放進各個 VRF 的 EVPN 路由（還沒確認 underlay 到不到得了下一站）：[{ vrf, net, bits, how, nh, nhBy, ibgp, aspath, src }] */
 export function evpnVrfRoutes(state, d) {
   const out = [], R = d.rt && d.rt.evpn, ev = state.rt && state.rt.evpn;
@@ -330,8 +356,8 @@ export function evpnVrfRoutes(state, d) {
     if (!src.l3 || src.dev === d.id) continue;
     const r = R.recv[src.id];
     if (!r || !r.into.length) continue;
-    const p = r.paths[0];
-    for (const pf of evpnPrefixes(state, state.devices[src.dev], src.vrf)) for (const v of r.into) out.push({ vrf: v, net: pf.net, bits: pf.bits, how: pf.how, nh: p.nh, nhBy: p.nhBy || null, ibgp: !!p.ibgp, aspath: p.aspath, src });
+    const p = r.paths[0], o = state.devices[src.dev];
+    for (const pf of [...evpnPrefixes(state, o, src.vrf), ...evpnHosts(state, o, src.vrf)]) for (const v of r.into) out.push({ vrf: v, net: pf.net, bits: pf.bits, how: pf.how, nh: p.nh, nhBy: p.nhBy || null, ibgp: !!p.ibgp, aspath: p.aspath, src });
   }
   return out;
 }
