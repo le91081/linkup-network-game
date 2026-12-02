@@ -251,6 +251,28 @@ export const DEEP_ROUTING = {
       ],
       code: { v: 'Cisco IOS：具名模式', c: ['router eigrp CORP', ' address-family ipv4 unicast autonomous-system 100', '  network 10.0.0.0', '  af-interface GigabitEthernet0/0/1', '   summary-address 10.1.0.0 255.255.0.0', '  exit-af-interface', '  topology base', '   variance 2', '  exit-af-topology', '  eigrp stub connected summary'] },
     },
+    {
+      h: 'Active、Query 與 stub 的細節',
+      p: [
+        '進入 Active 的條件：successor 不見了（鄰居斷了、或它報的距離變大），而且剩下的鄰居裡沒有任何一個的 RD 小於「原本的 FD」。這時路由器把路拿出路由表，向每一個不是 stub 的鄰居送 Query，收齊 Reply 才裝新的路；這段時間往那裡的封包都被丟掉。',
+        '鄰居要等多久才算不在，是由「對方」在 Hello 裡宣告的 Hold time 決定的（show ip eigrp neighbors 的 Hold 是在倒數對方的設定）。中間隔著交換器或業者的設備時，對方停電這一端的介面照樣亮著：Hold time 設得很長的鄰居，停電之後就是一個永遠不會回 Query 的鄰居。',
+        'Active timer 預設 3 分鐘：一半（90 秒）時先送 SIA-Query 問「你還在算嗎」，3 分鐘到了還沒回，就記一筆 %DUAL-3-SIA、把那個鄰居重設，這條路才回到 Passive。',
+      ],
+      table: {
+        head: ['eigrp stub 的選項', '宣告什麼'],
+        rows: [['（不寫）', '等於 connected summary'], ['connected', '自己的直連網段（network 涵蓋的、redistribute connected 的）'], ['static', '重分配進來的靜態路由'], ['summary', '自己做的彙總'], ['redistributed', '所有重分配進來的路'], ['receive-only', '什麼都不宣告，只收'], ['leak-map', '例外放行某些學來的路（這個遊戲沒有做）']],
+      },
+      list: ['設了 stub 的路由器不轉告從別的鄰居學來的路：不會變成兩個 hub 之間的過路站。', '鄰居在 show ip eigrp neighbors detail 會看到 Stub Peer Advertising (…) Routes 與 Suppressing queries。', 'stub 要設在末端（spoke）上，設在 hub 上會讓別人學不到經過它的路。'],
+    },
+    {
+      h: 'named mode、wide metric 與 IPv6',
+      p: [
+        'router eigrp <名稱> 底下每個 address-family 各有一個 AS：network、eigrp router-id、eigrp stub 寫在 address-family；介面相關的（passive-interface、hello-interval、hold-time、authentication、summary-address、split-horizon）寫在 af-interface <介面> 或 af-interface default；variance、maximum-paths、redistribute、distance 寫在 topology base。named mode 還多了 HMAC-SHA-256 驗證（authentication mode hmac-sha-256 <密碼>）。',
+        'wide metric：throughput = 65536 × 10⁷ ÷ 最小頻寬 (kbps)，latency = 延遲總和 (ps) × 65536 ÷ 10⁶，兩個相加（K1 = K3 = 1）。超過 1 Gbps、沒有手動設 bandwidth 與 delay 的介面，延遲是 10¹³ ÷ 頻寬（10G 是 1 µs、Loopback 是 1.25 µs），10G 和 100G 終於分得出快慢。64 位元的值放進路由表前除以 rib-scale（預設 128）：一條 1G 的直連網段，拓撲表是 1310720、路由表是 10240。',
+        'EIGRP for IPv6：DUAL 與 metric 完全一樣，但沒有 network 敘述（傳統模式在介面上 ipv6 eigrp <AS>，named mode 的 address-family ipv6 自動涵蓋所有 IPv6 介面），鄰居與下一站是 link-local。Router ID 仍然是 32 位元，純 IPv6 的路由器一定要手動設。',
+      ],
+      code: { v: 'Cisco IOS：EIGRP for IPv6（傳統模式）', c: ['ipv6 unicast-routing', 'ipv6 router eigrp 10', ' eigrp router-id 10.0.2.2', ' redistribute rip FACTORY metric 100000 100 255 1 1500', 'interface GigabitEthernet0/0/0', ' ipv6 eigrp 10', 'show ipv6 eigrp neighbors', 'show ipv6 eigrp topology'] },
+    },
   ],
 
   bgp: [

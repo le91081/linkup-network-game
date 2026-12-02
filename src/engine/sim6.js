@@ -13,6 +13,7 @@
 import { parseIp6, fmtIp6, parseCidr6, net6, linkLocal, eui64, isLinkLocal } from './ip6.js';
 import { l2Explore } from './sim.js';
 import { computeOspf6 } from './ospf.js';
+
 import { raBlocked } from './l2sec.js';
 import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact } from './sim.js';
 import { fmtIp } from './ip.js';
@@ -126,7 +127,7 @@ function raOf(state, d, i) {
   return { ...best, all: ok, blocked: cands.filter((c) => c.guard) };
 }
 
-export function recompute6(state) {
+export function recompute6(state, logEvent = () => {}, computeEigrp6 = () => {}, computeRipng = () => {}) {
   const devs = Object.values(state.devices);
   // 1. 介面：link-local、手動位址
   for (const d of devs) {
@@ -222,8 +223,15 @@ export function recompute6(state) {
   };
   build();
   for (const x of pdRoutes) x.inet.rt.routes6.push({ net: x.net, bits: x.bits, via: x.via, iface: x.iface, type: 'S', ad: 1, metric: 0, pd: true });
-  // 4. OSPFv3
+  // 4. OSPFv3，接著 EIGRP for IPv6
   computeOspf6(state);
+  computeRipng(state);
+  computeEigrp6(state, { log: (d, msg) => logEvent(state, d, 5, 'DUAL-5-NBRCHANGE', msg), logx: (d, sev, tag, msg) => logEvent(state, d, sev, tag, msg) });
+  // RIPng 重分配 EIGRP 的路：EIGRP 算好之後，拿掉 RIPng 的路再算一次
+  if (devs.some((d) => d.ripng && (d.ripng.redist || []).some((r) => r.src === 'eigrp'))) {
+    for (const d of devs) if (d.rt.routes6) d.rt.routes6 = d.rt.routes6.filter((r) => r.type !== 'R');
+    computeRipng(state);
+  }
   // 5. DHCPv6：M 旗標 → 向 DHCPv6 要位址 (stateful)；只有 O 旗標 → 只要 DNS 這些「其他設定」(stateless)
   const leases = (state.dyn.lease6 ||= {});
   for (const d of devs) {
@@ -264,7 +272,7 @@ export function recompute6(state) {
   for (const d of devs) {
     const old = since[d.id] || {}, now = {};
     for (const r of d.rt.routes6) {
-      if (r.type !== 'O') continue;
+      if (r.type !== 'O' && r.type !== 'E' && r.type !== 'R') continue;
       const k = r.net + '/' + r.bits + '|' + r.via;
       r.since = now[k] = old[k] ?? state.clock;
     }
@@ -410,6 +418,7 @@ function forward6(state, ctx, startId, pkt) {
       if (!pkt.reply) ctx.l3.push({ dev: dev.id, ip6: inIf.rt.v6.addrs[0] ? inIf.rt.v6.addrs[0].ip : inIf.rt.v6.ll });
     }
     const r = lookup6(dev, pkt.dst, pkt.src);
+    if (r && r.null0) return drop(`${dev.name} 往 ${fmtIp6(pkt.dst)} 的路是 EIGRP 彙總產生的 Null0（範圍裡沒有更明確的路）：封包被丟掉`);
     if (!r) {
       const any = dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.length);
       const note = dev.ifaces.map((i) => i.rt.v6 && i.rt.v6.note).find(Boolean);
@@ -454,7 +463,7 @@ function forward6(state, ctx, startId, pkt) {
     if (!tgt) return drop(`鄰居探索 (NDP) 沒有回應：這個網段上找不到 ${fmtIp6(nh)}`);
     const nd = ndBlocked(state, dev, r.iface, tgt);
     if (nd) return drop(nd);
-    ctx.log.push({ dev: dev.id, kind: 'l2', text: (r.via != null ? `查路由 → 下一站 ${fmtIp6(nh)}${r.type === 'O' ? '（OSPFv3）' : ''}：` : '') + [dev.name, ...tgt.path.map((h) => state.devices[h.to].name)].join(' → ') });
+    ctx.log.push({ dev: dev.id, kind: 'l2', text: (r.via != null ? `查路由 → 下一站 ${fmtIp6(nh)}${r.type === 'O' ? '（OSPFv3）' : r.type === 'E' ? '（EIGRP）' : r.type === 'R' ? '（RIPng）' : ''}：` : '') + [dev.name, ...tgt.path.map((h) => state.devices[h.to].name)].join(' → ') });
     for (const h of tgt.path) ctx.hops.push({ ...h, reply: pkt.reply, proto: 'icmp6' });
     dev = state.devices[tgt.dev];
     inIf = tgt.iface;
@@ -589,7 +598,7 @@ export function globalIp6(dev) {
 }
 
 export function route6Rows(dev) {
-  const name = { C: '直連', S: '靜態', O: 'OSPFv3' };
+  const name = { C: '直連', S: '靜態', O: 'OSPFv3', E: 'EIGRP', R: 'RIPng' };
   return (dev.rt.routes6 || []).map((r) => ({
     type: r.type, typeName: name[r.type] || r.type, sub: r.sub || '',
     dst: r.bits === 0 ? '::/0（預設）' : `${fmtIp6(r.net)}/${r.bits}`,

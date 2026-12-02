@@ -5,7 +5,9 @@ import { HSRP_HOLD, fhrpDecrement, fhrpGroup, fhrpPreempt, fhrpProto, trackUp } 
 import { computeBgp } from '../bgp.js';
 import { computeVpn } from '../mplsvpn.js';
 import { computeOspf, ospfArea } from '../ospf.js';
-import { computeEigrp } from '../eigrp.js';
+import { computeEigrp, computeEigrp6 } from '../eigrp.js';
+export { computeEigrp6 };
+export { computeRipng } from '../ripng.js';
 import { computeRip } from '../rip.js';
 import { fmtIp, netOf, parseIp, parseMask, sameNet } from '../ip.js';
 import { logEvent } from '../ops.js';
@@ -477,7 +479,7 @@ function routesOnce(state, quiet) {
     buildRoutes(state, d);
   }
   computeOspf(state, ospfOn);
-  computeEigrp(state, { ospfOn, log: quiet ? () => {} : (d, msg) => logEvent(state, d, 5, 'DUAL-5-NBRCHANGE', msg) });
+  computeEigrp(state, { ospfOn, log: quiet ? () => {} : (d, msg) => logEvent(state, d, 5, 'DUAL-5-NBRCHANGE', msg), logx: quiet ? () => {} : (d, sev, tag, msg) => logEvent(state, d, sev, tag, msg) });
   computeRip(state, { ospfOn });
   computeBgp(state, { transact, logEvent: quiet ? () => {} : logEvent, ospfOn, lookupRoute });
   // OSPF 先算的時候還沒有 BGP / EIGRP 的路：有設備把它們重分配進 OSPF，就留著那些路、把 OSPF 的路拿掉再算一次

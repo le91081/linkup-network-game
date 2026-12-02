@@ -203,6 +203,19 @@ export const EXTRA = [
     cmd: [{ v: 'Cisco IOS', c: ['ipv6 unicast-routing', 'ipv6 router ospf 1', ' router-id 1.1.1.1', ' passive-interface GigabitEthernet0/0/1', 'interface GigabitEthernet0/0/0', ' ipv6 ospf 1 area 0', 'show ipv6 ospf neighbor', 'show ipv6 ospf interface brief', 'show ipv6 route ospf'] }],
     see: ['ospf', 'ipv6-addr', 'ospf-area', 'dual-stack', 'gre', 'routing-auth'],
   },
+  {
+    id: 'ripng', t: 'RIPng', en: 'RIP next generation (RIP for IPv6)', cat: 'ipv6', keys: ['RIPng', 'ipv6 rip', 'ipv6 router rip', 'FF02::9'], tags: ['RIPng'],
+    sum: 'IPv6 版的 RIP：一樣是每 30 秒把路由表告訴鄰居、metric 是跳數（16 是到不了），但在介面上啟用、鄰居用 link-local 位址講話，也沒有 RIPv1 / v2 的版本與有類別的彙總。',
+    body: [
+      '啟用：ipv6 router rip <名稱> 開一個程序，介面上 ipv6 rip <名稱> enable；名稱只在這台有意義，兩台不必一樣。沒有 network 敘述。更新用 UDP 521 送到 FF02::9（所有 RIP 路由器），路由的下一站是對方的 fe80:: 加上出口介面。',
+      'metric：IOS 送出自己直連的網段時是 1，收到的一方再加上介面的 metric-offset（預設 1）再放進路由表，所以隔一台的網段是 [120/2]。和 RIPv2 一樣最多 15 跳。',
+      '計時：每 30 秒送一次；180 秒沒聽到一個鄰居就放棄它報的路（expire），holddown 是 0（馬上接受別條路），之後還有 120 秒的 garbage collect。split horizon 預設開，poison reverse 預設關。',
+      '預設路由：ipv6 rip <名稱> default-information originate 從這個介面多送一筆 ::/0；only 只送 ::/0，其他的都不送 — 末端的舊設備只需要一條路出去。要讓別的協定知道 RIPng 的網段，在那個協定底下 redistribute rip <名稱>（EIGRP 要給種子 metric）。',
+    ],
+    pit: ['兩台的程序名稱不一樣，以為是設錯了：名稱只在本機有意義，照樣互通。', '以為 [120/2] 是繞了兩台：IOS 的 RIPng 收到時就加 1，隔一台就是 2。', 'EIGRP redistribute rip 沒給 metric：外部路由沒有種子 metric，送不出去。', '把整個公司的路由表重分配進 RIPng，末端的舊路由器記憶體不夠：給它一筆 default-information 就好。'],
+    cmd: [{ v: 'Cisco IOS', c: ['ipv6 unicast-routing', 'ipv6 router rip FACTORY', 'interface GigabitEthernet0/0/1', ' ipv6 rip FACTORY enable', ' ipv6 rip FACTORY default-information originate', 'show ipv6 rip', 'show ipv6 rip database', 'show ipv6 route rip'] }],
+    see: ['rip', 'ospfv3', 'eigrp', 'redistribution', 'ipv6-addr'],
+  },
   // ── 高可用與維運 ──
   {
     id: 'redundancy', t: '備援與單點故障', en: 'Redundancy / single point of failure', cat: 'ops', keys: ['單點故障', 'SPOF', 'Active-Active', 'Active-Standby', '故障切換', 'failover'], tags: ['備援'],

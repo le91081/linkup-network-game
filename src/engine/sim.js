@@ -16,7 +16,7 @@ import { recompute6 } from './sim6.js';
 import { setCdpCheck } from './qos.js';
 import { slaTick, trackTick } from './track.js';
 import { syncVsw } from './virt.js';
-import { acquire, leaseLen, ospfOn, prepVrrp, putLease, relayPass, routesAll } from './sim/l3.js';
+import { acquire, computeEigrp6, computeRipng, leaseLen, ospfOn, prepVrrp, putLease, relayPass, routesAll } from './sim/l3.js';
 import { capwapTick, prepWifi, wlcVlans } from './sim/wifi.js';
 import { computeAuth } from './sim/auth.js';
 import { dnsList, hash, ifaceMac, isVlanSw, vrfOf } from './sim/core.js';
@@ -131,7 +131,7 @@ export function recompute(state) {
     // IP SLA：用剛算好的路由真的探測一次。結果改變了（追蹤它的靜態路由、HSRP 優先權跟著變），再算一輪
     for (let k = 0; k < 3 && slaTick(state, (d, op) => slaProbe(state, d, op)); k++) passes();
     trackTick(state, logEvent);
-    if (state.v6) recompute6(state);
+    if (state.v6) recompute6(state, logEvent, computeEigrp6, computeRipng);
     state.rt.booting = booting;
     for (const id of ids) if (isFinite(booting[id])) state.rt.pending.push({ at: state.clock + booting[id], dev: id, kind: 'boot', text: `${state.devices[id].name}：開機中` });
     state.rt.rommon = Object.fromEntries(ids.filter((id) => !isFinite(booting[id])).map((id) => [id, state.dyn.clk[id].rommon.why]));

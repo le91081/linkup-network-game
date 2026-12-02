@@ -5,6 +5,7 @@ import { inp, sel, toggle, seg, field, note, kv, del, cardHead, grid2, bind, isI
 import { fmtIp } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, isLinkLocal } from '../engine/ip6.js';
 import { route6Rows, mode6, hits6Of, ACL6_IMPLICIT, acl6Line, ICMP6_TYPES, duidOf } from '../engine/sim6.js';
+import { stubText } from '../engine/eigrp.js';
 
 const isLl = (v) => isIp6(v) && isLinkLocal(parseIp6(v));
 /** ACL 的位址：any、host <位址>、<前綴>/<長度> */
@@ -106,7 +107,40 @@ export function v6Routes(ctx, body) {
         h('span', { class: 'mono muted', text: r.iface }), r.bad && h('em', { text: '無效：' + r.bad }))));
     }));
   body.append(card);
-  if (dev.v6routing) body.append(ospf6Card(ctx));
+  if (dev.v6routing) body.append(ospf6Card(ctx), eigrp6Card(ctx));
+}
+
+/** EIGRP for IPv6：傳統模式（ipv6 router eigrp <AS> + 介面上 ipv6 eigrp <AS>）；named mode 的只顯示狀態 */
+function eigrp6Card(ctx) {
+  const { dev, state } = ctx;
+  if (dev.kind !== 'router') return null;
+  if (!dev.eigrp6) {
+    const draft = { as: '100' };
+    return h('div', { class: 'card' }, cardHead('EIGRP for IPv6'),
+      note('muted', 'IPv6 的 EIGRP：metric、DUAL、stub 都和 IPv4 一樣，但鄰居用 link-local 位址互相認識（路由的下一站是對方的 fe80::），也沒有 network 敘述：傳統模式在介面上 ipv6 eigrp <AS>，named mode 的 address-family ipv6 一開所有 IPv6 介面都加入。Router ID 還是 IPv4 的格式。'),
+      h('div', { class: 'addrow' }, inp({ commit() {} }, () => draft.as, (v) => { draft.as = v; }, { ph: 'AS 號碼', w: '8em', check: isNum(1, 65535) }),
+        button('啟用（ipv6 router eigrp <AS>）', { small: true, onclick: () => { if (+draft.as >= 1 && +draft.as <= 65535) { dev.eigrp6 = { as: +draft.as }; ctx.commit(true); } } })));
+  }
+  const c = dev.eigrp6, ifs = dev.ifaces.filter((i) => i.rt && i.rt.v6 && (i.ip6 || i.gp6 || i.rt.v6.ll != null) && i.bind.t !== 'wlan');
+  const card = h('div', { class: 'card' }, cardHead(`EIGRP for IPv6 · ${c.name ? c.name + ' · ' : ''}AS ${c.as}`, !c.name && button('停用', { small: true, onclick: () => { delete dev.eigrp6; for (const i of dev.ifaces) delete i.eigrp6; ctx.commit(true); } })),
+    grid2(field('Router ID', inp(ctx, () => c.rid || '', (v) => { if (v) c.rid = v; else delete c.rid; }, { ph: '留空＝最大的 IPv4 Loopback / 介面位址', check: (v) => /^\d+\.\d+\.\d+\.\d+$/.test(v) }))));
+  if (!c.name) {
+    card.append(h('div', { class: 'toggles' }, toggle(ctx, () => !!c.shut, (v) => { if (v) c.shut = true; else delete c.shut; }, '程序 shutdown（停用但保留設定）'),
+      ...ifs.map((i) => toggle(ctx, () => i.eigrp6 != null && +i.eigrp6 === +c.as, (v) => { if (v) i.eigrp6 = +c.as; else delete i.eigrp6; }, `${i.label} 跑 EIGRP（ipv6 eigrp ${c.as}）`))));
+  } else card.append(note('muted', `named mode（router eigrp ${c.name} → address-family ipv6 unicast autonomous-system ${c.as}）：所有啟用 IPv6 的介面都自動加入，要排除的在 af-interface 底下 shutdown（CLI）。`));
+  card.append(ctx.live(() => {
+    const e = dev.rt.eigrp6;
+    if (!e) return note('muted', '還沒有介面跑 EIGRP for IPv6。');
+    if (e.norid) return note('warn', 'EIGRP for IPv6 起不來：選不出 Router ID（32 位元的 IPv4 格式）。這台路由器沒有任何 IPv4 位址，請在上方手動設定（例如 1.1.1.1）。');
+    if (e.shut) return note('warn', '程序是 shutdown。');
+    return [h('div', { class: 'kv ok' }, kv('目前的 Router ID', fmtIp(e.rid)), c.stub && kv('stub', stubText(c.stub))),
+      e.nbrs.length ? h('div', { class: 'rtable' }, e.nbrs.map((n) => h('div', { class: 'rrow t-E' },
+        h('span', { class: 'tag', text: n.stale ? '等 Hold time' : '鄰居' }), h('b', { class: 'mono', text: fmtIp6(n.ip) }),
+        h('span', { class: 'mono', text: `${(state.devices[n.dev] || {}).name || n.dev}${n.stub ? ' · stub' : ''}` }),
+        h('span', { class: 'mono muted', text: (dev.ifaces.find((i) => i.id === n.iface) || {}).label || n.iface }))))
+        : note('muted', '還沒有鄰居：對面也要跑同一個 AS 的 EIGRP for IPv6、在同一條鏈路上。')];
+  }));
+  return card;
 }
 
 function ospf6Card(ctx) {

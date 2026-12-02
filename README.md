@@ -37,11 +37,11 @@ npm run build    # 輸出到 dist/
 | 6 網路安全 | 22 | DHCP Snooping、Port Security、ACL、DAI、802.1X、VLAN hopping、Private VLAN、ZBF、NGFW、DoS |
 | 7 VPN 與廣域備援 | 19 | IPsec、SSL-VPN、雙線路備援、GRE / VTI / DMVPN、NAT-T、SD-WAN、MPLS L3VPN、Metro Ethernet |
 | 8 高可用與進階路由 | 15 | STP、EtherChannel、HSRP / VRRP / GLBP、DHCP Relay、OSPF、VLSM、BFD、防火牆 HA、MST、堆疊、UDLD |
-| 9 IPv6 | 11 | 位址與 SLAAC、雙協定、DHCPv6、OSPFv3、IPv6 ACL、RA Guard、Prefix Delegation、NAT64 |
+| 9 IPv6 | 12 | 位址與 SLAAC、雙協定、DHCPv6、OSPFv3、EIGRP for IPv6、RIPng、IPv6 ACL、RA Guard、Prefix Delegation、NAT64 |
 | 10 故障排除 | 16 | 網路已經設定好但被改壞了：IP 衝突、Trunk、路由與 NAT、雙工、OSPF 鄰居、STP、VPN、DNS、廣播風暴、VTP、Junos、AOS-CX、Wi-Fi |
 | 11 維運與管理 | 17 | 備份與韌體、SSH、SNMP、設定封存、憑證、NetFlow、NTP 與 Syslog、AAA、帶外管理、Linux |
 | 12 語音與 QoS | 5 | IP 電話、語音 VLAN、LLQ 與整形、PoE 預算、網路攝影機 |
-| 13 進階路由 | 13 | OSPF 多區域與 stub / NSSA、eBGP 與 iBGP、重分配、政策路由、VRF、EIGRP、RIP、PIM |
+| 13 進階路由 | 14 | OSPF 多區域與 stub / NSSA、eBGP 與 iBGP、重分配、政策路由、VRF、EIGRP（stub、named mode、stuck in active）、RIP、PIM |
 | 14 無線控制器與無線環境 | 6 | CAPWAP、牆面衰減、漫遊、控制器備援、FlexConnect |
 | 15 網路自動化 | 6 | RESTCONF、Ansible、Catalyst Center、NETCONF、範本、用 Git 管理設定 |
 | 16 雲端網路 | 5 | VPC、安全群組與網路 ACL、負載平衡器、peering 與 Transit Gateway、Terraform |

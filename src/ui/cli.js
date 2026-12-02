@@ -31,6 +31,7 @@ import { zbfActive } from '../engine/zbf.js';
 import { envPowerLines } from '../engine/power.js';
 import { coppLines, cpuLines } from '../engine/copp.js';
 import { eemPolicyLines, eemHistoryLines } from '../engine/eem.js';
+import { ripngLines, ripngDbLines, ripngHopLines } from '../engine/ripng.js';
 import { eigrpNeighborLines, eigrpTopoLines, eigrpTopoEntryLines, eigrpIfLines, eigrpProtoLines, eigrpBw, eigrpDly } from '../engine/eigrp.js';
 import { ripDbLines, ripProtoLines } from '../engine/rip.js';
 import { epcCmd, epcDelete, epcShow } from '../engine/epc.js';
@@ -219,9 +220,41 @@ const SHOW = {
   'show ip route rip': (st, d) => routeLines(st, d, (r) => r.type === 'R'),
   'show ip rip database': (st, d) => ripDbLines(st, d, longIf, hms),
   'show ip eigrp neighbors': (st, d) => eigrpNeighborLines(st, d, longIf, hms),
-  'show ip eigrp topology': (st, d) => eigrpTopoLines(st, d, longIf),
+  'show ip eigrp topology': (st, d) => eigrpTopoLines(st, d, longIf, false, { hms }),
   'show ip eigrp topology all-links': (st, d) => eigrpTopoLines(st, d, longIf, true),
   'show ip eigrp interfaces': (st, d) => eigrpIfLines(st, d, longIf),
+  'show ip eigrp neighbors detail': (st, d) => eigrpNeighborLines(st, d, longIf, hms, { detail: true }),
+  'show ip eigrp topology active': (st, d) => eigrpTopoLines(st, d, longIf, false, { active: true, hms }),
+  'show ipv6 eigrp neighbors': (st, d) => eigrpNeighborLines(st, d, longIf, hms, { af: 6 }),
+  'show ipv6 eigrp neighbors detail': (st, d) => eigrpNeighborLines(st, d, longIf, hms, { af: 6, detail: true }),
+  'show ipv6 eigrp topology': (st, d) => eigrpTopoLines(st, d, longIf, false, { af: 6, hms }),
+  'show ipv6 eigrp topology all-links': (st, d) => eigrpTopoLines(st, d, longIf, true, { af: 6, hms }),
+  'show ipv6 eigrp topology active': (st, d) => eigrpTopoLines(st, d, longIf, false, { af: 6, active: true, hms }),
+  'show ipv6 eigrp interfaces': (st, d) => eigrpIfLines(st, d, longIf, { af: 6 }),
+  'show ipv6 route eigrp': (st, d) => route6Lines(st, d, (r) => r.type === 'E'),
+  'show ipv6 route rip': (st, d) => route6Lines(st, d, (r) => r.type === 'R'),
+  'show ipv6 rip': (st, d) => ripngLines(st, d, longIf),
+  'show ipv6 rip database': (st, d) => ripngDbLines(st, d, longIf),
+  'show ipv6 rip next-hops': (st, d) => ripngHopLines(st, d, longIf),
+  'show ipv6 protocols': (st, d) => {
+    const e = eigrpProtoLines(st, d, longIf, hms, { af: 6 });
+    const o = ['IPv6 Routing Protocol is "connected"', 'IPv6 Routing Protocol is "application"', 'IPv6 Routing Protocol is "ND"'];
+    if (d.ospf6) o.push('IPv6 Routing Protocol is "ospf 1"', '  Router ID ' + ((d.rt.ospf6 && d.rt.ospf6.rid != null) ? fmtIp(d.rt.ospf6.rid) : '0.0.0.0'));
+    if (d.ripng) o.push(`IPv6 Routing Protocol is "rip ${d.ripng.name}"`, '  Interfaces:', ...Object.keys((d.rt.ripng || {}).ifs || {}).map((id) => `    ${longIf((d.ifaces.find((i) => i.id === id) || { label: id }).label)}`), '  Redistribution:', ...((d.ripng.redist || []).length ? d.ripng.redist.map((r) => `    Redistributing protocol ${r.src}${r.as ? ' ' + r.as : ''}`) : ['    None']));
+    return [...o, ...e];
+  },
+  // named mode 的寫法：show eigrp address-family ipv4 | ipv6 …
+  'show eigrp address-family ipv4 neighbors': (st, d) => eigrpNeighborLines(st, d, longIf, hms),
+  'show eigrp address-family ipv4 neighbors detail': (st, d) => eigrpNeighborLines(st, d, longIf, hms, { detail: true }),
+  'show eigrp address-family ipv4 topology': (st, d) => eigrpTopoLines(st, d, longIf, false, { hms }),
+  'show eigrp address-family ipv4 topology all-links': (st, d) => eigrpTopoLines(st, d, longIf, true, { hms }),
+  'show eigrp address-family ipv4 topology active': (st, d) => eigrpTopoLines(st, d, longIf, false, { active: true, hms }),
+  'show eigrp address-family ipv4 interfaces': (st, d) => eigrpIfLines(st, d, longIf),
+  'show eigrp address-family ipv6 neighbors': (st, d) => eigrpNeighborLines(st, d, longIf, hms, { af: 6 }),
+  'show eigrp address-family ipv6 neighbors detail': (st, d) => eigrpNeighborLines(st, d, longIf, hms, { af: 6, detail: true }),
+  'show eigrp address-family ipv6 topology': (st, d) => eigrpTopoLines(st, d, longIf, false, { af: 6, hms }),
+  'show eigrp address-family ipv6 topology active': (st, d) => eigrpTopoLines(st, d, longIf, false, { af: 6, active: true, hms }),
+  'show eigrp address-family ipv6 interfaces': (st, d) => eigrpIfLines(st, d, longIf, { af: 6 }),
   'show ipv6 route': (st, d) => route6Lines(st, d, () => true),
   'show ipv6 route connected': (st, d) => route6Lines(st, d, (r) => r.type === 'C'),
   'show ipv6 route local': (st, d) => route6Lines(st, d, (r) => r.type === 'L'),
@@ -1496,7 +1529,7 @@ const ROUTE6_CODES = ['Codes: C - Connected, L - Local, S - Static, U - Per-user
   '       OE1 - OSPF ext 1, OE2 - OSPF ext 2, ON1 - OSPF NSSA ext 1',
   '       ON2 - OSPF NSSA ext 2, a - Application'];
 const v6up = (n) => fmtIp6(n).toUpperCase();
-const code6 = (r) => (r.type === 'O' ? (r.sub === 'IA' ? 'OI' : r.sub === 'E2' ? 'OE2' : 'O') : r.type);
+const code6 = (r) => (r.type === 'O' ? (r.sub === 'IA' ? 'OI' : r.sub === 'E2' ? 'OE2' : 'O') : r.type === 'E' ? (r.sub === 'EX' ? 'EX' : 'D') : r.type);
 /** 放進 IPv6 路由表的路：每個前綴只留管理距離最好的那種（等價的全部留），加上 L 與 FF00::/8 */
 function rib6Of(d) {
   const all = d.rt.routes6 || [], key = (r) => r.net + '/' + r.bits, best = {};
@@ -1520,7 +1553,7 @@ function route6Lines(st, d, keep) {
   for (const r of rows) {
     const same = prev && prev.net === r.net && prev.bits === r.bits && prev.type === r.type;
     if (!same) o.push(`${pad(code6(r), 4)}${v6up(r.net)}/${r.bits} [${r.ad}/${r.metric}]${r.sub === 'E2' ? ', tag 1' : ''}`);
-    if (r.null0) o.push('     via Null0, receive');
+    if (r.null0) o.push(r.type === 'E' ? '     via Null0, directly connected' : '     via Null0, receive');
     else if (r.type === 'C') o.push(`     via ${longIf(r.iface.label)}, directly connected`);
     else if (r.type === 'L') o.push(`     via ${longIf(r.iface.label)}, receive`);
     else if (r.type === 'O') o.push(`     via ${v6up(r.via)}, ${longIf(r.iface.label)}`);
@@ -1541,11 +1574,11 @@ function route6Entry(st, d, rs) {
       r.null0 ? '    receive' : `    directly connected via ${longIf(r.iface.label)}`, '      Last updated 00:00:00 ago');
     return o;
   }
-  const how = r.type === 'O' ? `"ospf 1", distance 110, metric ${r.metric}, type ${r.sub === 'IA' ? 'inter area' : r.sub === 'E2' ? 'extern 2' : 'intra area'}` : `"static", distance ${r.ad}, metric 0`;
+  const how = r.type === 'O' ? `"ospf 1", distance 110, metric ${r.metric}, type ${r.sub === 'IA' ? 'inter area' : r.sub === 'E2' ? 'extern 2' : 'intra area'}` : r.type === 'E' ? `"eigrp ${(d.eigrp6 || {}).as || ''}", distance ${r.ad}, metric ${r.metric}, type ${r.sub === 'EX' ? 'external' : 'internal'}` : `"static", distance ${r.ad}, metric 0`;
   o.push(`  Known via ${how}`, `  Route count is ${rs.length}/${rs.length}, share count 0`, '  Routing paths:');
   for (const x of rs) {
     o.push(`    ${v6up(x.via)}${x.iface ? ', ' + longIf(x.iface.label) : ''}`, `      Route metric is ${x.metric}, traffic share count is 1`);
-    if (x.type === 'O') o.push(`      From ${v6up(x.via)}`, `      Last updated ${hms(st.clock - (x.since ?? st.clock))} ago`);
+    if (x.type === 'O' || x.type === 'E') o.push(`      From ${v6up(x.via)}`, `      Last updated ${hms(st.clock - (x.since ?? st.clock))} ago`);
   }
   return o;
 }
@@ -2392,6 +2425,23 @@ function showOrPing(app, devId, line, print) {
       const bits = m[2] != null ? +m[2] : m[3] != null ? parseMask(m[3]) : null;
       eigrpTopoEntryLines(st, d, longIf, parseIp(m[1]), bits).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
       return true;
+    }
+    // show eigrp address-family ipv4 | ipv6 topology <網段>、show ipv6 eigrp topology <前綴>
+    const m2 = line.trim().match(/^sh(?:o(?:w)?)?\s+(?:ipv6\s+eigrp|eigrp\s+address-family\s+(ipv4|ipv6))\s+(?:\d+\s+)?to(?:p(?:o(?:l(?:o(?:g(?:y)?)?)?)?)?)?\s+(\S+?)(?:\s+(\d+\.\d+\.\d+\.\d+))?$/i);
+    if (m2 && !/^(all-links|active)$/i.test(m2[2])) {
+      const v6 = !m2[1] || m2[1].toLowerCase() === 'ipv6';
+      if (v6) {
+        const c = parseCidr6(m2[2].includes('/') ? m2[2] : m2[2] + '/128');
+        if (!c) { print('用法：show ipv6 eigrp topology <前綴/長度>', 'warn'); return true; }
+        eigrpTopoEntryLines(st, d, longIf, c.ip, m2[2].includes('/') ? c.bits : null, { af: 6 }).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
+        return true;
+      }
+      const mm = m2[2].match(/^(\d+\.\d+\.\d+\.\d+)(?:\/(\d+))?$/);
+      if (mm) {
+        const bits = mm[2] != null ? +mm[2] : m2[3] ? parseMask(m2[3]) : null;
+        eigrpTopoEntryLines(st, d, longIf, parseIp(mm[1]), bits).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
+        return true;
+      }
     }
   }
   // show ip protocols vrf <名稱>

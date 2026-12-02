@@ -8401,6 +8401,85 @@ console.log('\nWi-Fi 的空中時間：最低資料速率、信標、低速的�
   }
 }
 
+console.log('\nEIGRP：stub、named mode 與 wide metric、Active / stuck in active、EIGRP for IPv6；RIPng');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { fmtIp6 } = await import('../src/engine/ip6.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mk = (id) => {
+    const lv = LEVELS.find((x) => x.id === id), s = lv.setup();
+    settle(s);
+    const sess = {};
+    const run = (dev, ...lines) => { const out = []; for (const line of lines) { const S = (sess[dev] ||= iosSession(() => s.devices[dev], () => s)); const r = iosRun({ state: s }, dev, S, line, (l) => out.push(l)); if (r.changed) settle(s); } return out; };
+    return { lv, s, run, ev: () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('') };
+  };
+  const cutDcHub1 = (s) => { const c = s.cables.find((x) => [x.a.dev, x.b.dev].sort().join() === 'dc,hub1'); s.cut = { ...(s.cut || {}), [c.id]: true }; sim.recompute(s); };
+  const dcKey = (s) => Object.values(s.devices.hub1.rt.eigrp.topo).find((t) => t.bits === 24 && (t.net >>> 0) === ((10 << 24) | (9 << 16)) >>> 0);
+  const reach = (s) => sim.transact(s, 'hqpc', { proto: 'tcp', dst: s.devices.srv.ifaces[0].rt.ip, dport: 443, quiet: true }).ok;
+  {
+    const { s, run, ev } = mk('l207');
+    const e = s.devices.hub1.rt.eigrp, t = dcKey(s);
+    ok(ev() === '11100' && e.wide && e.named === 'WAN' && t.fd === 1966080 && s.devices.hub1.rt.routes.find((r) => r.type === 'E' && r.bits === 24 && r.net === t.net).metric === 15360,
+      '開場：named mode 的 Hub 用 wide metric（隔一台的 1G 網段 FD 1966080、路由表裡除以 128 是 15360）；兩個故障演練還沒過');
+    ok(t.all.length === 2 && t.fs.length === 0 && run('hub1', 'show ip eigrp topology 10.9.0.0/24').some((l) => /不符合可行條件/.test(l)), 'Hub-2 報的距離和 Hub-1 自己的 FD 一樣：不是 feasible successor');
+    // BR-3 停電、十秒後線斷：Active，在等 BR-3
+    s.down = { br3: true }; sim.recompute(s); sim.advance(s, 10); cutDcHub1(s); sim.advance(s, 3);
+    const a = dcKey(s);
+    ok(a.active && a.active.wait.length === 1 && a.active.wait[0].startsWith('br3/') && !reach(s) && run('hub1', 'show ip eigrp topology active').some((l) => /Remaining replies/.test(l)), '線斷了三秒：10.9.0.0/24 是 Active，在等已經停電的 BR-3 回 Query，總部連不到機房');
+    sim.advance(s, 90);
+    ok(dcKey(s).active && dcKey(s).active.sia && run('hub1', 'show ip eigrp topology active').some((l) => /r, s,/.test(l)), '過了 90 秒：送了 SIA-Query（s 旗標），還在等');
+    sim.advance(s, 90);
+    const log = run('hub1', 'show logging');
+    ok(!dcKey(s).active && reach(s) && log.some((l) => /%DUAL-3-SIA: Route 10\.9\.0\.0\/24 stuck-in-active/.test(l)) && log.some((l) => /10\.0\.100\.13 .* is down: stuck in active/.test(l)), '3 分鐘到了：stuck in active，BR-3 被重設，改走 Hub-2，總部又連得到機房');
+  }
+  {
+    const { s, run, ev } = mk('l207');
+    run('br1', 'configure terminal', 'router eigrp 100', 'eigrp stub', 'end');
+    ok(ev()[1] === '0' && !s.devices.hub1.rt.routes.some((r) => r.type === 'E' && (r.net >>> 0) === ((10 << 24) | (11 << 16) | (50 << 8)) >>> 0), '只寫 eigrp stub（connected summary）：BR-1 靠 redistribute static 宣告的 POS 網段不見了');
+    run('br1', 'configure terminal', 'router eigrp 100', 'eigrp stub connected static', 'end');
+    run('br2', 'configure terminal', 'router eigrp BRANCH', 'address-family ipv4 unicast autonomous-system 100', 'eigrp stub', 'exit-address-family', 'end');
+    run('br3', 'configure terminal', 'router eigrp 100', 'eigrp stub', 'end');
+    const det = run('hub1', 'show ip eigrp neighbors detail');
+    ok(ev() === '11111' && det.filter((l) => /Suppressing queries/.test(l)).length === 3 && det.some((l) => /Stub Peer Advertising \(CONNECTED STATIC \) Routes/.test(l)), '三台分公司都是 stub（BR-1 加 static）：五個目標通過，Hub-1 看到三個 Suppressing queries');
+    ok(run('br2', 'show running-config').join('\n').includes(' address-family ipv4 unicast autonomous-system 100\n  !\n  af-interface GigabitEthernet0/0/1\n   passive-interface\n  exit-af-interface\n  !\n  topology base\n  exit-af-topology\n  network 10.0.0.0 0.255.255.255\n  eigrp router-id 12.12.12.12\n  eigrp stub connected summary\n exit-address-family'),
+      'named mode 的 running-config：af-interface、topology base、network、router-id、stub 的順序和 IOS 一樣');
+    s.down = { br3: true }; sim.recompute(s); sim.advance(s, 10); cutDcHub1(s); sim.advance(s, 1);
+    ok(reach(s) && !Object.values(s.devices.hub1.rt.eigrp.topo).some((t) => t.active), '分公司都是 stub：同樣的故障，Hub-1 只問 Hub-2，一秒內就改走 Hub-2');
+    // stub 的分公司不當過路站：BR-2 收得到 Hub 的路，卻不會把它們轉告給別人
+    run('br2', 'configure terminal', 'router eigrp BRANCH', 'address-family ipv4 unicast autonomous-system 100', 'eigrp stub receive-only', 'end');
+    ok(!s.devices.hub1.rt.routes.some((r) => r.type === 'E' && (r.net >>> 0) === ((10 << 24) | (12 << 16)) >>> 0) && s.devices.br2.rt.routes.some((r) => r.type === 'E'), 'receive-only：BR-2 照樣收路，但自己的網段也不宣告了');
+    ok(/receive-only 不能和其他選項一起用/.test(run('br1', 'configure terminal', 'router eigrp 100', 'eigrp stub receive-only connected', 'end').join('\n')), 'eigrp stub receive-only 不能和其他選項一起寫');
+    ok(/topology base/.test(run('hub1', 'configure terminal', 'router eigrp WAN', 'address-family ipv4 unicast autonomous-system 100', 'variance 2', 'end').join('\n')), 'named mode 在 address-family 底下打 variance：提示要寫在 topology base');
+  }
+  {
+    const { s, run, ev } = mk('l208');
+    ok(ev() === '000' && s.devices.bld.rt.eigrp6.norid && run('bld', 'show ipv6 eigrp neighbors').some((l) => /選不出 Router ID/.test(l)), '開場：純 IPv6 的 BLD-RT 選不出 Router ID，EIGRP for IPv6 沒有啟動');
+    const rip = s.devices.facgw.rt.routes6.find((r) => r.type === 'R');
+    ok(rip && rip.metric === 2 && rip.bits === 64 && fmtIp6(rip.via).startsWith('fe80::') && s.devices.facgw.ripng.name === 'FACTORY' && s.devices.facrt.ripng.name === 'PLANT', 'RIPng：程序名稱兩邊不一樣照樣互通；隔一台的網段是 [120/2]，下一站是 link-local');
+    run('bld', 'configure terminal', 'router eigrp CAMPUS', 'address-family ipv6 unicast autonomous-system 10', 'eigrp router-id 10.255.0.20', 'end');
+    const n = s.devices.core.rt.eigrp6.nbrs;
+    ok(ev()[0] === '1' && n.length === 2 && n.every((x) => fmtIp6(x.ip).startsWith('fe80::')) && s.devices.bld.rt.routes6.some((r) => r.type === 'E' && fmtIp6(r.via).startsWith('fe80::')), '手動設 eigrp router-id：鄰居起來（位址是 link-local），新大樓連得到總部');
+    run('facgw', 'configure terminal', 'ipv6 router eigrp 10', 'redistribute rip FACTORY metric 100000 100 255 1 1500', 'end');
+    ok(s.devices.core.rt.routes6.some((r) => r.type === 'E' && r.sub === 'EX' && r.bits === 64) && ev() === '100', 'redistribute rip：CORE 學到工廠的網段（EX），但工廠還回不來');
+    run('facgw', 'configure terminal', 'ipv6 router rip FACTORY', 'redistribute eigrp 10 metric 3', 'end');
+    ok(ev() === '110' && /收到 3 筆公司的路/.test(sim.evaluate(s, LEVELS.find((x) => x.id === 'l208').objectives)[2].reason || '') && s.devices.facrt.rt.routes6.filter((r) => r.type === 'R').every((r) => r.metric === 4), '把 EIGRP 重分配進 RIPng（metric 3）：工廠通了，但 FAC-RT 收到整張路由表（[120/4]），第三個目標不過');
+    run('facgw', 'configure terminal', 'ipv6 router rip FACTORY', 'no redistribute eigrp', 'exit', 'interface Gi0/0/1', 'ipv6 rip FACTORY default-information only', 'end');
+    ok(ev() === '111' && s.devices.facrt.rt.routes6.filter((r) => r.type === 'R').every((r) => r.bits === 0), 'default-information only：FAC-RT 只有一筆 ::/0，三個目標通過');
+    // RIPng 的計時：FAC-RT 不再從 Gi0/0/0 送更新（線還亮著），FAC-GW 要等 180 秒才放棄工廠的網段；線直接斷掉則是馬上
+    delete s.devices.facrt.ifaces[0].ripng; sim.recompute(s); // 不經過 run()：run 會 settle，時間一下就跳過 180 秒
+    sim.advance(s, 170);
+    const still = s.devices.facgw.rt.routes6.some((r) => r.type === 'R' && r.bits === 64 && r.staleNbr);
+    sim.advance(s, 15);
+    ok(still && !s.devices.facgw.rt.routes6.some((r) => r.type === 'R' && r.bits === 64), 'FAC-RT 不再送 RIPng（線還亮著）：FAC-GW 要等 180 秒 (expire) 才把工廠的網段拿掉');
+    run('facrt', 'configure terminal', 'interface Gi0/0/0', 'ipv6 rip PLANT enable', 'end');
+    const back = s.devices.facgw.rt.routes6.some((r) => r.type === 'R' && r.bits === 64);
+    s.down = { facrt: true }; sim.recompute(s);
+    ok(back && !s.devices.facgw.rt.routes6.some((r) => r.type === 'R'), '重新啟用就學回來；FAC-RT 停電（直連的線沒有燈）：馬上拿掉');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

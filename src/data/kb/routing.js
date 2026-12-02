@@ -60,15 +60,18 @@ export const ROUTING = [
     see: ['ospf', 'redistribution'],
   },
   {
-    id: 'eigrp', t: 'EIGRP', en: 'Enhanced Interior Gateway Routing Protocol', cat: 'routing', keys: ['EIGRP', 'DUAL', 'feasible successor', 'successor', 'variance'], tags: ['EIGRP', 'DUAL', 'feasible successor'],
+    id: 'eigrp', t: 'EIGRP', en: 'Enhanced Interior Gateway Routing Protocol', cat: 'routing', keys: ['EIGRP', 'DUAL', 'feasible successor', 'successor', 'variance', 'eigrp stub', 'stuck in active', 'named mode', 'wide metric', 'EIGRP for IPv6'], tags: ['EIGRP', 'DUAL', 'feasible successor', 'stub', 'SIA', 'named mode'],
     sum: 'Cisco 的進階距離向量協定：metric 主要看路徑上最小的頻寬與延遲總和，DUAL 事先準備好不會造成迴圈的備援路徑，主要的斷了立刻切換。',
     body: [
       '成為鄰居：同一個 AS、K 值一樣、同一個子網路、驗證一致。FD 是自己到目的地的總距離；RD 是鄰居報給你的距離。',
       'feasible successor 的條件：它的 RD 小於目前最佳路徑的 FD（保證不會繞回自己）。有 FS 時主要路徑斷了不用重新查詢；variance 讓 FS 一起分擔流量（不等成本負載平衡）。',
+      '沒有 FS 的路要進入 Active，向每個鄰居送 Query、收齊 Reply 才能換路；有一個鄰居不回（已經停電、Hold time 還沒到），整條路就卡住，3 分鐘後 stuck in active (SIA) 把它重設。末端的路由器設成 eigrp stub：只宣告自己的路、不當過路站，鄰居也不會問它。',
+      'named mode（router eigrp <名稱> → address-family）把設定集中在一個地方，metric 是 64 位元的 wide metric；IPv6 用同一套 DUAL，鄰居與下一站是 link-local，Router ID 還是 32 位元。',
     ],
+    pit: ['successor 斷了卻等了好幾分鐘才換路：沒有 feasible successor，又有鄰居不回 Query（show ip eigrp topology active 看 Remaining replies）。', '分公司設了 eigrp stub，靠 redistribute static 宣告的網段卻不見了：只寫 eigrp stub 是 connected summary，要加 static 或 redistributed。', '純 IPv6 的路由器 EIGRP 起不來：選不出 32 位元的 Router ID，要手動 eigrp router-id。', 'named mode 的 variance、redistribute 要寫在 topology base，passive、Hello、驗證要寫在 af-interface。'],
     steps: { t: 'DUAL 怎麼挑路', items: ['每個鄰居報出它到目的地的距離（RD）。', '自己的距離 FD = 到那個鄰居的成本 + 它的 RD；FD 最小的鄰居是 successor。', '其他鄰居裡，RD < 目前 FD 的是 feasible successor（備援，保證沒有迴圈）。', 'successor 失效：有 FS 就立刻換上；沒有就向鄰居查詢（Active），等回覆再重算。'] },
-    cmd: [{ v: 'Cisco IOS', c: ['router eigrp 100', ' network 10.0.0.0 0.0.255.255', 'show ip eigrp neighbors', 'show ip eigrp topology'] }],
-    see: ['ad', 'rip', 'ospf'],
+    cmd: [{ v: 'Cisco IOS', c: ['router eigrp 100', ' network 10.0.0.0 0.0.255.255', ' eigrp stub connected summary', 'show ip eigrp neighbors detail', 'show ip eigrp topology', 'show ip eigrp topology active'] }, { v: 'Cisco IOS：named mode 與 IPv6', c: ['router eigrp CAMPUS', ' address-family ipv6 unicast autonomous-system 10', '  eigrp router-id 10.255.0.20', '  af-interface GigabitEthernet0/0/1', '   passive-interface', '  exit-af-interface', 'show ipv6 eigrp neighbors', 'show ipv6 route eigrp'] }],
+    see: ['ad', 'rip', 'ospf', 'ripng'],
   },
   {
     id: 'rip', t: 'RIP', en: 'Routing Information Protocol', cat: 'routing', keys: ['RIP', 'RIPv2', 'auto-summary', 'split horizon', '距離向量'], tags: ['RIP', 'RIPv2', 'auto-summary', 'discontiguous', '有類別'],
@@ -78,7 +81,7 @@ export const ROUTING = [
       'RIPv1 與 auto-summary 會把子網路彙總成有類別的大網段（10.0.0.0/8）：同一個大網段被別的網段隔開（discontiguous）時，兩邊都宣稱自己有整個 10.0.0.0/8，路由就亂了。要 no auto-summary。',
     ],
     cmd: [{ v: 'Cisco IOS', c: ['router rip', ' version 2', ' no auto-summary', ' network 10.0.0.0'] }],
-    see: ['eigrp', 'ospf'],
+    see: ['eigrp', 'ospf', 'ripng'],
   },
   {
     id: 'bgp', t: 'BGP', en: 'Border Gateway Protocol', cat: 'routing', keys: ['BGP', 'eBGP', 'AS_PATH', 'AS path', 'local-preference', 'router bgp', 'allowas-in', 'as-override'], tags: ['BGP', 'eBGP', 'AS path', 'local-preference', 'allowas-in', 'as-override'],

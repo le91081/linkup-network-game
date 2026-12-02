@@ -35,6 +35,24 @@ import { ZBF_PROTO, newZbf, zbfConfigLines } from './zbf.js';
 import { breakoutPort, unbreakoutPort, breakoutLines, BREAKOUT_MAPS } from './breakout.js';
 // EIGRP 的設定小工具（不從 eigrp.js 匯入：那邊會拉進整個模擬引擎，造成循環匯入）
 const eigrpOn = (d) => !!(d && d.eigrp && +d.eigrp.as > 0);
+const eigrp6On = (d) => !!(d && d.eigrp6 && +d.eigrp6.as > 0);
+/** named mode 的名稱（任一個 address-family 有就算） */
+const eigrpNameOf = (d) => (d && ((d.eigrp && d.eigrp.name) || (d.eigrp6 && d.eigrp6.name))) || null;
+const STUB_OPTS = { 'receive-only': 'recv', connected: 'conn', static: 'static', summary: 'sum', redistributed: 'redist' };
+/** eigrp stub [receive-only | connected static summary redistributed]：沒有選項是 connected summary；回傳 null 代表寫錯 */
+function parseStub(rest) {
+  const t = String(rest || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!t.length) return { conn: true, sum: true };
+  const st = {};
+  for (const w of t) {
+    const k = Object.keys(STUB_OPTS).filter((x) => x.startsWith(w));
+    if (k.length !== 1) return null;
+    st[STUB_OPTS[k[0]]] = true;
+  }
+  return st.recv && Object.keys(st).length > 1 ? null : st;
+}
+/** running-config 裡的 eigrp stub 那一行（IOS 連預設的選項也印出來） */
+const stubLine = (st) => `eigrp stub${st.recv ? ' receive-only' : ['conn', 'static', 'sum', 'redist'].filter((k) => st[k]).map((k) => ' ' + { conn: 'connected', static: 'static', sum: 'summary', redist: 'redistributed' }[k]).join('')}`;
 import { parsePeriodic } from './timespec.js';
 import { vlanNums, vlanText } from './stpcfg.js';
 const classBitsOf = (ip) => (ip == null ? null : (ip >>> 24) < 128 ? 8 : (ip >>> 24) < 192 ? 16 : 24);
@@ -126,7 +144,7 @@ const PROMPT = {
   ...NXV_PROMPT,
   ...NXEV_PROMPT,
   ...NXL3_PROMPT,
-  eigrp: '(config-router)#', rip: '(config-router)#', trange: '(config-time-range)#', mstcfg: '(config-mst)#', keychain: '(config-keychain)#', kckey: '(config-keychain-key)#',
+  eigrp: '(config-router)#', eigrpn: '(config-router)#', eigrpaf: '(config-router-af)#', eigrpafif: '(config-router-af-interface)#', eigrptopo: '(config-router-af-topology)#', eigrp6: '(config-rtr)#', ripng: '(config-rtr)#', rip: '(config-router)#', trange: '(config-time-range)#', mstcfg: '(config-mst)#', keychain: '(config-keychain)#', kckey: '(config-keychain-key)#',
   zone: '(config-sec-zone)#', zpair: '(config-sec-zone-pair)#', icmap: '(config-cmap)#', ipmap: '(config-pmap)#', ipmapc: '(config-pmap-c)#',
   exec: '#', config: '(config)#', if: '(config-if)#', vlan: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
   nxbgpaf: '(config-router-af)#', nxbgpnbr: '(config-router-neighbor)#', nxbgpnbraf: '(config-router-neighbor-af)#', cplane: '(config-cp)#', eem: '(config-applet)#', line: '(config-line)#', tacacs: '(config-server-tacacs)#', acl: '(config-ext-nacl)#', stdacl: '(config-std-nacl)#', radius: '(config-radius-server)#',
@@ -284,6 +302,48 @@ const NAT_TIMER = {
   timeout: ['tcp', 'udp', 'icmp'], 'tcp-timeout': ['tcp'], 'udp-timeout': ['udp'], 'icmp-timeout': ['icmp'],
   'dns-timeout': ['dns'], 'syn-timeout': ['syn'], 'finrst-timeout': ['fin'],
 };
+
+/** named mode 的 running-config：router eigrp <名稱> → address-family → af-interface / topology base */
+function namedEigrpLines(dev) {
+  const name = eigrpNameOf(dev), o = [`router eigrp ${name}`];
+  const ifl = (id) => longIf((dev.ifaces.find((x) => x.id === id) || { label: id }).label);
+  const wild = (bits) => fmtIp(~(bits ? 0xffffffff << (32 - bits) : 0) >>> 0);
+  for (const [c, v6] of [[dev.eigrp, false], [dev.eigrp6, true]]) {
+    if (!c || c.name !== name) continue;
+    o.push(' !', ` address-family ${v6 ? 'ipv6' : 'ipv4'} unicast autonomous-system ${c.as}`);
+    if (c.shut) o.push('  shutdown');
+    // af-interface：default 先，再依介面的順序；passive 的清單也印在這裡
+    const keys = ['default', ...dev.ifaces.map((i) => i.id)];
+    for (const k of keys) {
+      const a = (c.afIf || {})[k] || {}, lines = [];
+      if (k === 'default' ? c.passiveDefault : c.passiveDefault ? (c.noPassive || []).includes(k) : (c.passive || []).includes(k)) lines.push(k !== 'default' && c.passiveDefault ? '   no passive-interface' : '   passive-interface');
+      if (a.auth && a.auth.sha) lines.push(`   authentication mode hmac-sha-256 ${a.auth.sha}`);
+      if (a.auth && a.auth.md5) lines.push('   authentication mode md5');
+      if (a.auth && a.auth.chain) lines.push(`   authentication key-chain ${a.auth.chain}`);
+      if (a.hello) lines.push(`   hello-interval ${a.hello}`);
+      if (a.hold) lines.push(`   hold-time ${a.hold}`);
+      if (a.noSplit) lines.push('   no split-horizon');
+      for (const x of a.sum || []) lines.push(v6 ? `   summary-address ${String(x).toUpperCase()}` : `   summary-address ${fmtIp(x.net)} ${fmtMask(x.bits)}`);
+      if (a.shut) lines.push('   shutdown');
+      if (!lines.length) continue;
+      o.push('  !', `  af-interface ${k === 'default' ? 'default' : ifl(k)}`, ...lines, '  exit-af-interface');
+    }
+    o.push('  !', '  topology base');
+    if (c.defMetric) o.push(`   default-metric ${c.defMetric.join(' ')}`);
+    if (c.dist) o.push(`   distance eigrp ${c.dist[0]} ${c.dist[1]}`);
+    for (const r of c.redist || []) o.push(`   redistribute ${r.src}${r.src === 'ospf' ? ' ' + (r.pid || 1) : r.name ? ' ' + r.name : ''}${r.metric ? ' metric ' + r.metric.join(' ') : ''}${r.rm ? ' route-map ' + r.rm : ''}`);
+    if (c.variance) o.push(`   variance ${c.variance}`);
+    if (c.maxPaths) o.push(`   maximum-paths ${c.maxPaths}`);
+    o.push('  exit-af-topology');
+    for (const n of (c.nets || []).slice().sort((a, b) => (a.net >>> 0) - (b.net >>> 0) || a.bits - b.bits)) o.push(`  network ${fmtIp(n.net)} ${wild(n.bits)}`);
+    if (c.k) o.push(`  metric weights 0 ${c.k.join(' ')}`);
+    if (c.rid) o.push(`  eigrp router-id ${c.rid}`);
+    if (c.stub) o.push('  ' + stubLine(c.stub));
+    o.push(' exit-address-family');
+  }
+  o.push('!');
+  return o;
+}
 
 function match(tok, pattern) {
   const pt = pattern.split(' ');
@@ -1017,6 +1077,55 @@ export function iosSession(getDev, getState, who = null) {
       return onL3((i) => { i.eigrpSum = (i.eigrpSum || []).filter((x) => !(x.net === netOf(net, bits) && x.bits === bits)); if (!i.eigrpSum.length) delete i.eigrpSum; });
     }],
     ['no ip split-horizon eigrp <as>', () => onL3((i) => { i.eigrpNoSplit = true; })],
+    // RIPng：介面上 ipv6 rip <名稱> enable（名稱要和 ipv6 router rip 的一樣，沒有的話 IOS 會自動建立）
+    ['ipv6 rip <name> enable', ([n]) => {
+      const d = dev();
+      if (!d.v6routing) return err('% IPv6 routing not enabled（先下 ipv6 unicast-routing）');
+      if (d.ripng && d.ripng.name !== n) return err(`% 這台的 RIPng 程序是 ${d.ripng.name}`);
+      d.ripng ||= { name: n };
+      return onL3((i) => { i.ripng = n; });
+    }],
+    ['no ipv6 rip <name> enable', () => onL3((i) => { delete i.ripng; })],
+    ['ipv6 rip <name> default-information <how>', ([, how]) => {
+      const v = 'originate'.startsWith(how.toLowerCase()) ? 'originate' : 'only'.startsWith(how.toLowerCase()) ? 'only' : null;
+      return v ? onL3((i) => { i.ripngDef = v; }) : err('用法：ipv6 rip <名稱> default-information originate | only');
+    }],
+    ['no ipv6 rip <name> default-information [...]', () => onL3((i) => { delete i.ripngDef; })],
+    ['ipv6 rip <name> metric-offset <n>', ([, n]) => (/^\d+$/.test(n) && +n >= 1 && +n <= 16 ? onL3((i) => { if (+n === 1) delete i.ripngOffset; else i.ripngOffset = +n; }) : err('metric-offset 是 1 – 16'))],
+    ['no ipv6 rip <name> metric-offset [...]', () => onL3((i) => { delete i.ripngOffset; })],
+    // EIGRP for IPv6（傳統模式）：介面上指定 AS
+    ['ipv6 eigrp <as>', ([as]) => {
+      const d = dev();
+      if (!/^\d+$/.test(as) || +as < 1 || +as > 65535) return err('AS 號碼是 1 – 65535');
+      if (eigrpNameOf(d)) return err('% 這台的 EIGRP 是 named mode：address-family ipv6 一開，所有啟用 IPv6 的介面都自動加入（不要的在 af-interface 底下 shutdown）');
+      if (!d.v6routing) return err('% IPv6 routing not enabled（先下 ipv6 unicast-routing）');
+      if (eigrp6On(d) && +d.eigrp6.as !== +as) return err(`% 這台的 ipv6 router eigrp 是 AS ${d.eigrp6.as}`);
+      d.eigrp6 ||= { as: +as }; // IOS 會自動建立 ipv6 router eigrp <AS>
+      return onL3((i) => { i.eigrp6 = +as; });
+    }],
+    ['no ipv6 eigrp [...]', () => onL3((i) => { delete i.eigrp6; })],
+    ['ipv6 hello-interval eigrp <as> <sec>', ([, x]) => (+x >= 1 && +x <= 65535 ? onL3((i) => { i.eigrp6Hello = +x; }) : err('Hello 間隔是 1 – 65535 秒'))],
+    ['no ipv6 hello-interval eigrp [...]', () => onL3((i) => { delete i.eigrp6Hello; })],
+    ['ipv6 hold-time eigrp <as> <sec>', ([, x]) => (+x >= 1 && +x <= 65535 ? onL3((i) => { i.eigrp6Hold = +x; }) : err('Hold time 是 1 – 65535 秒'))],
+    ['no ipv6 hold-time eigrp [...]', () => onL3((i) => { delete i.eigrp6Hold; })],
+    ['ipv6 summary-address eigrp <as> <pfx> [...]', ([, p]) => {
+      const c = parseCidr6(p || '');
+      if (!c) return err('用法：ipv6 summary-address eigrp <AS> <前綴/長度>，例如 2001:db8:10::/48');
+      const t = `${fmtIp6(net6(c.ip, c.bits))}/${c.bits}`;
+      return onL3((i) => { i.eigrp6Sum = [...(i.eigrp6Sum || []).filter((x) => x !== t), t]; });
+    }],
+    ['no ipv6 summary-address eigrp <as> <pfx> [...]', ([, p]) => {
+      const c = parseCidr6(p || '');
+      if (!c) return err('用法：no ipv6 summary-address eigrp <AS> <前綴/長度>');
+      const t = `${fmtIp6(net6(c.ip, c.bits))}/${c.bits}`;
+      return onL3((i) => { i.eigrp6Sum = (i.eigrp6Sum || []).filter((x) => x !== t); if (!i.eigrp6Sum.length) delete i.eigrp6Sum; });
+    }],
+    ['no ipv6 split-horizon eigrp <as>', () => onL3((i) => { i.eigrp6NoSplit = true; })],
+    ['ipv6 split-horizon eigrp <as>', () => onL3((i) => { delete i.eigrp6NoSplit; })],
+    ['ipv6 authentication mode eigrp <as> md5', ([as]) => onL3((i) => { i.eigrp6Auth = { ...(i.eigrp6Auth || {}), as: +as, md5: true }; })],
+    ['no ipv6 authentication mode eigrp [...]', () => onL3((i) => { if (i.eigrp6Auth) { delete i.eigrp6Auth.md5; if (!i.eigrp6Auth.chain) delete i.eigrp6Auth; } })],
+    ['ipv6 authentication key-chain eigrp <as> <chain>', ([as, c]) => onL3((i) => { i.eigrp6Auth = { ...(i.eigrp6Auth || {}), as: +as, chain: c }; })],
+    ['no ipv6 authentication key-chain eigrp [...]', () => onL3((i) => { if (i.eigrp6Auth) { delete i.eigrp6Auth.chain; if (!i.eigrp6Auth.md5) delete i.eigrp6Auth; } })],
     ['ip split-horizon eigrp <as>', () => onL3((i) => { delete i.eigrpNoSplit; })],
     ['ip rip send version <...>', ([v]) => { const l = ripVers(v); return l ? onL3((i) => { i.ripSend = l; }) : err('用法：ip rip send version 1 | 2 | 1 2'); }],
     ['no ip rip send version [...]', () => onL3((i) => { delete i.ripSend; })],
@@ -1993,13 +2102,69 @@ export function iosSession(getDev, getState, who = null) {
     ['router eigrp <as>', ([as]) => {
       const d = dev();
       if (!('ospfDefault' in d)) return err('這台設備不支援 EIGRP');
-      if (!/^\d+$/.test(as) || +as < 1 || +as > 65535) return err('AS 號碼是 1 – 65535');
+      // 不是數字：named mode（router eigrp <名稱> → address-family … autonomous-system <AS>）
+      if (!/^\d+$/.test(as)) {
+        const nm = eigrpNameOf(d);
+        if (nm && nm !== as) return err(`% 這台已經有 router eigrp ${nm}（這個模擬一台只跑一個 EIGRP 程序）`);
+        if ((eigrpOn(d) && !d.eigrp.name) || (eigrp6On(d) && !d.eigrp6.name)) return err(`% 這台在跑傳統模式的 EIGRP（${eigrpOn(d) && !d.eigrp.name ? 'router eigrp ' + d.eigrp.as : 'ipv6 router eigrp ' + d.eigrp6.as}）：要改成 named mode 先把它拿掉`);
+        enter('eigrpn', as);
+        return undefined;
+      }
+      if (+as < 1 || +as > 65535) return err('AS 號碼是 1 – 65535');
+      if (eigrpNameOf(d)) return err(`% 這台的 EIGRP 是 named mode（router eigrp ${eigrpNameOf(d)}）：設定在 address-family 底下`);
       if (eigrpOn(d) && +d.eigrp.as !== +as) return err(`% 這台已經在跑 EIGRP AS ${d.eigrp.as}（這個模擬一台只跑一個 EIGRP 程序；要換先 no router eigrp ${d.eigrp.as}）`);
       d.eigrp ||= { as: +as, nets: [] };
       enter('eigrp', null);
       return undefined;
     }],
-    ['no router eigrp <as>', ([as]) => { const d = dev(); if (!eigrpOn(d) || +d.eigrp.as !== +as) return err(`% EIGRP AS ${as} 沒有在執行`); delete d.eigrp; return undefined; }],
+    ['no router eigrp <as>', ([as]) => {
+      const d = dev();
+      if (!/^\d+$/.test(as)) {
+        if (eigrpNameOf(d) !== as) return err(`% router eigrp ${as} 不存在`);
+        if (d.eigrp && d.eigrp.name) delete d.eigrp;
+        if (d.eigrp6 && d.eigrp6.name) delete d.eigrp6;
+        return undefined;
+      }
+      if (!eigrpOn(d) || +d.eigrp.as !== +as || d.eigrp.name) return err(`% EIGRP AS ${as} 沒有在執行`);
+      delete d.eigrp;
+      return undefined;
+    }],
+    // ── RIPng ──
+    ['ipv6 router rip <name>', ([n]) => {
+      const d = dev();
+      if (d.kind !== 'router') return err('這個模擬只有路由器支援 RIPng');
+      if (!d.v6routing) return err('% IPv6 routing not enabled（先下 ipv6 unicast-routing）');
+      if (d.ripng && d.ripng.name !== n) return err(`% 這台已經有 ipv6 router rip ${d.ripng.name}（這個模擬一台只跑一個 RIPng 程序）`);
+      d.ripng ||= { name: n };
+      enter('ripng', null);
+      return undefined;
+    }],
+    ['no ipv6 router rip <name>', ([n]) => {
+      const d = dev();
+      if (!d.ripng || d.ripng.name !== n) return err(`% RIPng 程序 ${n} 不存在`);
+      delete d.ripng;
+      for (const i of d.ifaces) { delete i.ripng; delete i.ripngDef; delete i.ripngOffset; }
+      return undefined;
+    }],
+    // ── EIGRP for IPv6（傳統模式） ──
+    ['ipv6 router eigrp <as>', ([as]) => {
+      const d = dev();
+      if (d.kind !== 'router') return err('這個模擬只有路由器支援 EIGRP for IPv6');
+      if (!/^\d+$/.test(as) || +as < 1 || +as > 65535) return err('AS 號碼是 1 – 65535');
+      if (!d.v6routing) return err('% IPv6 routing not enabled（先下 ipv6 unicast-routing）');
+      if (eigrpNameOf(d)) return err(`% 這台的 EIGRP 是 named mode（router eigrp ${eigrpNameOf(d)} → address-family ipv6 unicast autonomous-system ${as}）`);
+      if (eigrp6On(d) && +d.eigrp6.as !== +as) return err(`% 這台已經在跑 ipv6 router eigrp ${d.eigrp6.as}（這個模擬一台只跑一個）`);
+      d.eigrp6 ||= { as: +as };
+      enter('eigrp6', null);
+      return undefined;
+    }],
+    ['no ipv6 router eigrp <as>', ([as]) => {
+      const d = dev();
+      if (!eigrp6On(d) || d.eigrp6.name || +d.eigrp6.as !== +as) return err(`% EIGRP for IPv6 AS ${as} 沒有在執行`);
+      delete d.eigrp6;
+      for (const i of d.ifaces) delete i.eigrp6;
+      return undefined;
+    }],
     // ── 時間型 ACL ──
     ['time-range <name>', ([n]) => { const d = dev(); ((d.timeRanges ||= {})[n] ||= []); enter('trange', n); return undefined; }],
     ['no time-range <name>', ([n]) => { const d = dev(); if (!(d.timeRanges || {})[n]) return err(`% time-range ${n} 不存在`); delete d.timeRanges[n]; if (!Object.keys(d.timeRanges).length) delete d.timeRanges; return undefined; }],
@@ -3038,6 +3203,101 @@ export function iosSession(getDev, getState, who = null) {
   }
 
   /** NX-OS 的子模式把一行轉成 IOS 的寫法，交給 router bgp 的那一組指令處理 */
+  // ── EIGRP 的共用指令：傳統的 ipv6 router eigrp、named mode 的 address-family 與 topology base 都用同一組 ──
+  const eigrpRid = (get) => [
+    ['eigrp router-id <ip>', ([ip]) => (parseIp(ip) == null ? err('Router ID 要寫成 IP 位址的格式（IPv6 的 EIGRP 也是）') : void (get().rid = ip))],
+    ['no eigrp router-id [...]', () => { delete get().rid; }],
+    ['eigrp log-neighbor-changes', () => undefined],
+    ['no eigrp log-neighbor-changes', () => undefined],
+  ];
+  const eigrpStub = (get) => [
+    ['eigrp stub [...]', ([rest]) => {
+      const st = parseStub(rest);
+      if (!st) return err('用法：eigrp stub [receive-only | connected static summary redistributed]（receive-only 不能和其他選項一起用）');
+      get().stub = st;
+      return undefined;
+    }],
+    ['no eigrp stub [...]', () => { delete get().stub; }],
+  ];
+  const eigrpPassive = (get) => [
+    ['passive-interface default', () => { const e = get(); e.passiveDefault = true; delete e.passive; return undefined; }],
+    ['no passive-interface default', () => { const e = get(); delete e.passiveDefault; delete e.noPassive; return undefined; }],
+    ['passive-interface <if>', ([t]) => {
+      const r = resolveIf(dev(), t); if (isErr(r)) return r;
+      const e = get(), id = (r.iface || {}).id;
+      if (!id) return err('這不是 L3 介面');
+      if (e.passiveDefault) e.noPassive = (e.noPassive || []).filter((x) => x !== id); else e.passive = [...new Set([...(e.passive || []), id])];
+      return undefined;
+    }],
+    ['no passive-interface <if>', ([t]) => {
+      const r = resolveIf(dev(), t); if (isErr(r)) return r;
+      const e = get(), id = (r.iface || {}).id;
+      if (!id) return err('這不是 L3 介面');
+      if (e.passiveDefault) e.noPassive = [...new Set([...(e.noPassive || []), id])]; else e.passive = (e.passive || []).filter((x) => x !== id);
+      return undefined;
+    }],
+  ];
+  const eigrpTune = (get) => [
+    ['variance <n>', ([n]) => (/^\d+$/.test(n) && +n >= 1 && +n <= 128 ? void (+n === 1 ? delete get().variance : (get().variance = +n)) : err('variance 是 1 – 128'))],
+    ['no variance [...]', () => { delete get().variance; }],
+    ['maximum-paths <n>', ([n]) => (/^\d+$/.test(n) && +n >= 1 && +n <= 32 ? void (+n === 4 ? delete get().maxPaths : (get().maxPaths = +n)) : err('maximum-paths 是 1 – 32'))],
+    ['no maximum-paths [...]', () => { delete get().maxPaths; }],
+    ['distance eigrp <int> <ext>', ([a, b]) => {
+      if (![a, b].every((x) => /^\d+$/.test(x) && +x >= 1 && +x <= 255)) return err('用法：distance eigrp <內部 1-255> <外部 1-255>（預設 90 與 170）');
+      if (+a === 90 && +b === 170) delete get().dist; else get().dist = [+a, +b];
+      return undefined;
+    }],
+    ['no distance [...]', () => { delete get().dist; }],
+  ];
+  const eigrpK = (get, wide) => [
+    ['metric weights <tos> <k1> <k2> <k3> <k4> <k5> [...]', ([, ...k]) => {
+      const v = k.slice(0, 5).map(Number), k6 = String(k[5] || '').trim();
+      if (v.some((x, n) => !/^\d+$/.test(k[n]) || x > 255) || (k6 && (!wide || !/^\d+$/.test(k6) || +k6 > 255))) return err(`用法：metric weights 0 <K1> <K2> <K3> <K4> <K5>${wide ? ' [K6]' : ''}（0 – 255）`);
+      if (v.join() === '1,0,1,0,0') delete get().k; else get().k = v;
+      return undefined;
+    }],
+    ['no metric weights [...]', () => { delete get().k; }],
+  ];
+  /** EIGRP for IPv6 的重分配：connected、static、rip <名稱>（RIPng）；static 與 rip 要給 metric（或 default-metric） */
+  const eigrpRedist6 = (get) => [
+    ['redistribute <src> [...]', ([src, rest]) => {
+      const sx = String(src).toLowerCase(), t = String(rest || '').split(/\s+/).filter(Boolean);
+      const kind = ['static', 'connected', 'rip'].find((k) => k.startsWith(sx) && sx.length >= 2);
+      if (!kind) return err('這個模擬的 EIGRP for IPv6 可以重分配 static、connected、rip <名稱>（RIPng）');
+      if (kind === 'rip' && !t[0]) return err('用法：redistribute rip <RIPng 的程序名稱> metric <頻寬> <延遲> <可靠度> <負載> <MTU>');
+      const mi = t.findIndex((x) => x.toLowerCase() === 'metric');
+      let metric = null;
+      if (mi >= 0) {
+        metric = t.slice(mi + 1, mi + 6).map(Number);
+        if (metric.length !== 5 || metric.some((x) => !Number.isFinite(x) || x < 0) || metric[0] < 1) return err('metric 要寫五個值：頻寬 (kbps) 延遲 (十微秒) 可靠度 負載 MTU，例如 metric 100000 100 255 1 1500');
+      }
+      const c = get();
+      c.redist = [...(c.redist || []).filter((r) => r.src !== kind), { src: kind, ...(kind === 'rip' ? { name: t[0] } : {}), ...(metric ? { metric } : {}) }];
+      return kind !== 'connected' && !metric && !c.defMetric ? '（還沒有種子 metric：static / rip 的路要有 metric 或 default-metric 才會宣告出去）' : undefined;
+    }],
+    ['no redistribute <src> [...]', ([src]) => { const c = get(), sx = String(src).toLowerCase(); c.redist = (c.redist || []).filter((r) => !r.src.startsWith(sx)); if (!c.redist.length) delete c.redist; return undefined; }],
+    ['default-metric <bw> <dly> <rel> <load> <mtu>', (a) => {
+      const v = a.map(Number);
+      if (v.some((x) => !Number.isFinite(x) || x < 0) || v[0] < 1) return err('用法：default-metric <頻寬 kbps> <延遲 十微秒> <可靠度> <負載> <MTU>');
+      get().defMetric = v;
+      return undefined;
+    }],
+    ['no default-metric [...]', () => { delete get().defMetric; }],
+  ];
+  /** named mode 目前所在的 address-family 的設定 */
+  const eafCfg = () => (S.cur && S.cur.af === 6 ? dev().eigrp6 : dev().eigrp);
+  /** 交給傳統模式 router eigrp 的同一條指令處理（named mode 的 IPv4 設定和傳統模式存在同一個地方） */
+  const viaEigrp = (pat) => (args) => SUB.eigrp.find((r) => r[0] === pat)[1](args);
+  /** af-interface 目前所在的介面（'default' 或介面 id）的設定 */
+  const afiCfg = () => { const c = eafCfg(); c.afIf ||= {}; return (c.afIf[S.cur.if] ||= {}); };
+  const afiTidy = () => { const c = eafCfg(); if (c && c.afIf) { for (const [k, v] of Object.entries(c.afIf)) if (!Object.keys(v).length) delete c.afIf[k]; if (!Object.keys(c.afIf).length) delete c.afIf; } };
+  const sumOf = (txt, af) => {
+    const t = String(txt || '').trim().split(/\s+/);
+    if (af === 6) { const c = parseCidr6(t[0] || ''); return c ? `${fmtIp6(net6(c.ip, c.bits))}/${c.bits}` : null; }
+    const m = (t[0] || '').match(/^(\d+\.\d+\.\d+\.\d+)\/(\d+)$/);
+    const net = parseIp(m ? m[1] : t[0] || ''), bits = m ? +m[1 + 1] : parseMask(t[1] || '');
+    return net == null || bits == null || bits > 32 ? null : { net: netOf(net, bits), bits };
+  };
   const viaBgp = (tok) => { const x = run(SUB.bgp, tok, []); return x.hit ? x.r : err(`% Invalid command（${tok.filter((w) => w !== 'neighbor').slice(-3).join(' ')}）`); };
   const SUB = {
     ...NXQ.sub,
@@ -4124,6 +4384,147 @@ export function iosSession(getDev, getState, who = null) {
         return kind !== 'connected' && !metric && !e.defMetric ? '（還沒有種子 metric：static / OSPF 的路要有 metric 或 default-metric 才會宣告出去）' : undefined;
       }],
       ['no redistribute <src> [...]', ([src]) => { const e = dev().eigrp, s = String(src).toLowerCase(); e.redist = (e.redist || []).filter((r) => !r.src.startsWith(s)); if (!e.redist.length) delete e.redist; return undefined; }],
+      ...eigrpStub(() => dev().eigrp),
+    ],
+    // 傳統模式的 EIGRP for IPv6：ipv6 router eigrp <AS>
+    eigrp6: [
+      ...eigrpRid(() => dev().eigrp6), ...eigrpStub(() => dev().eigrp6), ...eigrpPassive(() => dev().eigrp6), ...eigrpTune(() => dev().eigrp6), ...eigrpK(() => dev().eigrp6, false),
+      ['shutdown', () => { dev().eigrp6.shut = true; }],
+      ['no shutdown', () => { delete dev().eigrp6.shut; }],
+      ...eigrpRedist6(() => dev().eigrp6),
+    ],
+    ripng: [
+      ['maximum-paths <n>', ([n]) => (/^\d+$/.test(n) && +n >= 1 && +n <= 64 ? void (+n === 16 ? delete dev().ripng.maxPaths : (dev().ripng.maxPaths = +n)) : err('maximum-paths 是 1 – 64（預設 16）'))],
+      ['no maximum-paths [...]', () => { delete dev().ripng.maxPaths; }],
+      ['poison-reverse', () => { dev().ripng.poison = true; }],
+      ['no poison-reverse', () => { delete dev().ripng.poison; }],
+      ['split-horizon', () => { delete dev().ripng.noSplit; }],
+      ['no split-horizon', () => { dev().ripng.noSplit = true; }],
+      ['redistribute <src> [...]', ([src, rest]) => {
+        const sx = String(src).toLowerCase(), t = String(rest || '').split(/\s+/).filter(Boolean);
+        const kind = ['static', 'connected', 'eigrp', 'ospf'].find((k) => k.startsWith(sx) && sx.length >= 2);
+        if (!kind) return err('用法：redistribute static | connected | eigrp <AS> | ospf <程序> [metric <1-16>]');
+        const mi = t.findIndex((x) => x.toLowerCase() === 'metric'), metric = mi >= 0 ? +t[mi + 1] : null;
+        if (mi >= 0 && !(metric >= 1 && metric <= 16)) return err('metric 是 1 – 16');
+        const as = kind === 'eigrp' || kind === 'ospf' ? +t[0] : null;
+        if ((kind === 'eigrp' || kind === 'ospf') && !(as > 0)) return err(`用法：redistribute ${kind} <${kind === 'eigrp' ? 'AS' : '程序'}> [metric <n>]`);
+        const c = dev().ripng;
+        c.redist = [...(c.redist || []).filter((r) => r.src !== kind), { src: kind, ...(as ? { as } : {}), ...(metric != null ? { metric } : {}) }];
+        return (kind === 'eigrp' || kind === 'ospf') && metric == null ? '（沒有給 metric：從 EIGRP / OSPF 重分配進 RIPng 的路是 16，送不出去，要加 metric <跳數>）' : undefined;
+      }],
+      ['no redistribute <src> [...]', ([src]) => { const c = dev().ripng, sx = String(src).toLowerCase(); c.redist = (c.redist || []).filter((r) => !r.src.startsWith(sx)); if (!c.redist.length) delete c.redist; return undefined; }],
+    ],
+    // named mode：router eigrp <名稱>
+    eigrpn: [
+      ['address-family <af> [...]', ([af, rest]) => {
+        const d = dev(), t = String(rest || '').toLowerCase().split(/\s+/).filter(Boolean);
+        const v = 'ipv4'.startsWith(af.toLowerCase()) && af.length >= 3 && af.toLowerCase() !== 'ipv6' ? 4 : af.toLowerCase() === 'ipv6' ? 6 : 0;
+        if (!v) return err('用法：address-family ipv4 | ipv6 [unicast] autonomous-system <AS>');
+        if (t[0] && 'unicast'.startsWith(t[0])) t.shift();
+        if (t[0] && 'vrf'.startsWith(t[0])) return err('這個模擬的 EIGRP 只在全域的路由表（沒有 address-family … vrf）');
+        const as = t[0] && 'autonomous-system'.startsWith(t[0]) ? t[1] : null;
+        if (!as || !/^\d+$/.test(as) || +as < 1 || +as > 65535) return err(`用法：address-family ${v === 6 ? 'ipv6' : 'ipv4'} unicast autonomous-system <AS 1-65535>`);
+        if (v === 6 && !d.v6routing) return err('% IPv6 routing not enabled（先下 ipv6 unicast-routing）');
+        const key = v === 6 ? 'eigrp6' : 'eigrp';
+        if (d[key] && +d[key].as !== +as) return err(`% 這個 router eigrp ${S.cur} 已經有 address-family ${v === 6 ? 'ipv6' : 'ipv4'} autonomous-system ${d[key].as}`);
+        d[key] ||= v === 6 ? { as: +as, name: S.cur } : { as: +as, name: S.cur, nets: [] };
+        enter('eigrpaf', { name: S.cur, af: v });
+        return undefined;
+      }],
+      ['no address-family <af> [...]', ([af]) => {
+        const d = dev(), key = af.toLowerCase() === 'ipv6' ? 'eigrp6' : 'eigrp';
+        if (!d[key] || d[key].name !== S.cur) return err('% 這個 address-family 沒有設定');
+        delete d[key];
+        return undefined;
+      }],
+    ],
+    eigrpaf: [
+      ['network <ip> [...]', (a) => (S.cur.af === 6 ? err('% IPv6 的 address-family 沒有 network 敘述：所有啟用 IPv6 的介面都自動加入（不要的在 af-interface 底下 shutdown）') : viaEigrp('network <ip> [...]')(a))],
+      ['no network <ip> [...]', (a) => (S.cur.af === 6 ? err('% IPv6 的 address-family 沒有 network 敘述') : viaEigrp('no network <ip> [...]')(a))],
+      ...eigrpRid(eafCfg), ...eigrpStub(eafCfg), ...eigrpK(eafCfg, true),
+      ['shutdown', () => { eafCfg().shut = true; }],
+      ['no shutdown', () => { delete eafCfg().shut; }],
+      ['af-interface <if>', ([t]) => {
+        if ('default'.startsWith(t.toLowerCase()) && t.length >= 3) { enter('eigrpafif', { ...S.cur, if: 'default', label: 'default' }); return undefined; }
+        const r = resolveIf(dev(), t); if (isErr(r)) return r;
+        if (!r.iface) return err('這不是 L3 介面');
+        enter('eigrpafif', { ...S.cur, if: r.iface.id, label: r.iface.label });
+        return undefined;
+      }],
+      ['no af-interface <if>', ([t]) => {
+        const c = eafCfg(), r = 'default'.startsWith(t.toLowerCase()) && t.length >= 3 ? { iface: { id: 'default' } } : resolveIf(dev(), t);
+        if (isErr(r)) return r;
+        if (c.afIf) delete c.afIf[r.iface.id];
+        if (r.iface.id === 'default') { delete c.passiveDefault; delete c.noPassive; } else c.passive = (c.passive || []).filter((x) => x !== r.iface.id);
+        afiTidy();
+        return undefined;
+      }],
+      ['topology base', () => { enter('eigrptopo', { ...S.cur }); return undefined; }],
+      ['exit-address-family', () => { enter('eigrpn', S.cur.name); return undefined; }],
+      ...['variance <n>', 'maximum-paths <n>', 'redistribute <src> [...]', 'distance eigrp <int> <ext>', 'default-metric <bw> <dly> <rel> <load> <mtu>'].map((p) => [p, () => err(`% named mode 的 ${p.split(' ')[0]} 寫在 topology base 底下（address-family → topology base）`)]),
+      ...['passive-interface [...]', 'hello-interval [...]', 'hold-time [...]', 'summary-address [...]', 'authentication [...]'].map((p) => [p, () => err(`% named mode 的 ${p.split(' ')[0]} 寫在 af-interface 底下（af-interface default 或 af-interface <介面>）`)]),
+    ],
+    eigrpafif: [
+      ['passive-interface', () => {
+        const c = eafCfg();
+        if (S.cur.if === 'default') { c.passiveDefault = true; delete c.passive; return undefined; }
+        if (c.passiveDefault) c.noPassive = (c.noPassive || []).filter((x) => x !== S.cur.if); else c.passive = [...new Set([...(c.passive || []), S.cur.if])];
+        return undefined;
+      }],
+      ['no passive-interface', () => {
+        const c = eafCfg();
+        if (S.cur.if === 'default') { delete c.passiveDefault; delete c.noPassive; return undefined; }
+        if (c.passiveDefault) c.noPassive = [...new Set([...(c.noPassive || []), S.cur.if])]; else c.passive = (c.passive || []).filter((x) => x !== S.cur.if);
+        return undefined;
+      }],
+      ['hello-interval <sec>', ([x]) => (+x >= 1 && +x <= 65535 ? void (afiCfg().hello = +x) : err('Hello 間隔是 1 – 65535 秒'))],
+      ['no hello-interval [...]', () => { delete afiCfg().hello; afiTidy(); }],
+      ['hold-time <sec>', ([x]) => (+x >= 1 && +x <= 65535 ? void (afiCfg().hold = +x) : err('Hold time 是 1 – 65535 秒'))],
+      ['no hold-time [...]', () => { delete afiCfg().hold; afiTidy(); }],
+      ['authentication mode <m> [...]', ([m, pw]) => {
+        const a = afiCfg();
+        if ('md5'.startsWith(m.toLowerCase())) { a.auth = { ...(a.auth || {}), md5: true }; delete a.auth.sha; return undefined; }
+        if ('hmac-sha-256'.startsWith(m.toLowerCase()) && m.length >= 2) {
+          const p = String(pw || '').trim().split(/\s+/).filter(Boolean);
+          const word = p.length > 1 && /^[07]$/.test(p[0]) ? p.slice(1).join(' ') : p.join(' ');
+          if (!word) return err('用法：authentication mode hmac-sha-256 <密碼>');
+          a.auth = { sha: word };
+          return undefined;
+        }
+        return err('用法：authentication mode md5 | hmac-sha-256 <密碼>');
+      }],
+      ['no authentication mode [...]', () => { const a = afiCfg(); if (a.auth) { delete a.auth.md5; delete a.auth.sha; if (!a.auth.chain) delete a.auth; } afiTidy(); }],
+      ['authentication key-chain <chain>', ([c]) => { const a = afiCfg(); a.auth = { ...(a.auth || {}), chain: c }; delete a.auth.sha; return undefined; }],
+      ['no authentication key-chain [...]', () => { const a = afiCfg(); if (a.auth) { delete a.auth.chain; if (!a.auth.md5) delete a.auth; } afiTidy(); }],
+      ['summary-address <net> [...]', ([n, m]) => {
+        const v = sumOf(n + ' ' + (m || ''), S.cur.af);
+        if (!v) return err(S.cur.af === 6 ? '用法：summary-address <前綴/長度>，例如 2001:db8:10::/48' : '用法：summary-address <網段> <遮罩>（或 <網段>/<長度>）');
+        const a = afiCfg(), same = (x) => (S.cur.af === 6 ? x === v : x.net === v.net && x.bits === v.bits);
+        a.sum = [...(a.sum || []).filter((x) => !same(x)), v];
+        return undefined;
+      }],
+      ['no summary-address <net> [...]', ([n, m]) => {
+        const v = sumOf(n + ' ' + (m || ''), S.cur.af);
+        if (!v) return err('用法：no summary-address <網段> <遮罩>');
+        const a = afiCfg(), same = (x) => (S.cur.af === 6 ? x === v : x.net === v.net && x.bits === v.bits);
+        a.sum = (a.sum || []).filter((x) => !same(x));
+        if (!a.sum.length) delete a.sum;
+        afiTidy();
+        return undefined;
+      }],
+      ['no split-horizon', () => { afiCfg().noSplit = true; }],
+      ['split-horizon', () => { delete afiCfg().noSplit; afiTidy(); }],
+      ['shutdown', () => { afiCfg().shut = true; }],
+      ['no shutdown', () => { delete afiCfg().shut; afiTidy(); }],
+      ['exit-af-interface', () => { afiTidy(); enter('eigrpaf', { name: S.cur.name, af: S.cur.af }); return undefined; }],
+    ],
+    eigrptopo: [
+      ...eigrpTune(eafCfg),
+      ['default-metric <bw> <dly> <rel> <load> <mtu>', (a) => (S.cur.af === 6 ? eigrpRedist6(eafCfg)[2][1](a) : viaEigrp('default-metric <bw> <dly> <rel> <load> <mtu>')(a))],
+      ['no default-metric [...]', () => { delete eafCfg().defMetric; }],
+      ['redistribute <src> [...]', (a) => (S.cur.af === 6 ? eigrpRedist6(eafCfg)[0][1](a) : viaEigrp('redistribute <src> [...]')(a))],
+      ['no redistribute <src> [...]', (a) => (S.cur.af === 6 ? eigrpRedist6(eafCfg)[1][1](a) : viaEigrp('no redistribute <src> [...]')(a))],
+      ['exit-af-topology', () => { enter('eigrpaf', { name: S.cur.name, af: S.cur.af }); return undefined; }],
     ],
     mstcfg: [
       ['name <n>', ([n]) => { dev().sw.stp.mst.name = n; }],
@@ -4567,6 +4968,8 @@ export function iosSession(getDev, getState, who = null) {
     // 巢狀的子模式：exit 只回到上一層（和真的 IOS 一樣）
     if (match(tok, 'exit') && S.mode === 'archlog') { S.mode = 'archive'; S.cur = null; return done(false); }
     if (match(tok, 'exit') && S.mode === 'vrfaf') { S.mode = 'vrfdef'; return done(false); }
+    if (match(tok, 'exit') && (S.mode === 'eigrpafif' || S.mode === 'eigrptopo')) { if (S.mode === 'eigrpafif') afiTidy(); S.mode = 'eigrpaf'; S.cur = { name: S.cur.name, af: S.cur.af }; return done(false); }
+    if (match(tok, 'exit') && S.mode === 'eigrpaf') { S.mode = 'eigrpn'; S.cur = S.cur.name; return done(false); }
     if (match(tok, 'exit') && S.mode === 'slaecho') { S.mode = 'ipsla'; return done(false); }
     if (match(tok, 'exit') && S.mode === 'ikev2peer') { S.mode = 'ikev2kr'; S.cur = S.cur.kr; return done(false); }
     if (match(tok, 'exit')) {
@@ -4591,7 +4994,7 @@ export function iosSession(getDev, getState, who = null) {
     let res = trySub ? run(SUB[S.mode], tok, out) : { hit: false };
     let viaSub = res.hit;
     // 巢狀的子模式不認得的指令，先往上一層找（例如貼上設定時 log config 底下接著 archive 的 path）
-    const UP = { ...NXQ_UP, ...NXV_UP, ...NXEV_UP, ...NXL3_UP, nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
+    const UP = { ...NXQ_UP, ...NXV_UP, ...NXEV_UP, ...NXL3_UP, nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], eigrpafif: ['eigrpaf', (c) => ({ name: c.name, af: c.af })], eigrptopo: ['eigrpaf', (c) => ({ name: c.name, af: c.af })], eigrpaf: ['eigrpn', (c) => c.name], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
     if (!res.hit && trySub && UP[S.mode]) {
       const [pm, pc] = UP[S.mode], prev = S.mode, prevCur = S.cur;
       S.mode = pm; S.cur = pc(prevCur);
@@ -5449,6 +5852,19 @@ export function runningConfig(state, dev) {
     if (i.ospf6Hello) l.push(` ipv6 ospf hello-interval ${i.ospf6Hello}`);
     if (i.ospf6Dead) l.push(` ipv6 ospf dead-interval ${i.ospf6Dead}`);
     if (i.ospf6Area != null && i.ospf6Area !== '' && dev.ospf6) l.push(` ipv6 ospf 1 area ${i.ospf6Area}`);
+    if (i.ripng) l.push(` ipv6 rip ${i.ripng} enable`);
+    if (i.ripng && i.ripngDef) l.push(` ipv6 rip ${i.ripng} default-information ${i.ripngDef}`);
+    if (i.ripng && i.ripngOffset) l.push(` ipv6 rip ${i.ripng} metric-offset ${i.ripngOffset}`);
+    if (eigrp6On(dev) && !dev.eigrp6.name) {
+      const as = dev.eigrp6.as;
+      if (i.eigrp6Auth && i.eigrp6Auth.md5) l.push(` ipv6 authentication mode eigrp ${as} md5`);
+      if (i.eigrp6Auth && i.eigrp6Auth.chain) l.push(` ipv6 authentication key-chain eigrp ${as} ${i.eigrp6Auth.chain}`);
+      if (i.eigrp6 != null) l.push(` ipv6 eigrp ${i.eigrp6}`);
+      if (i.eigrp6Hello) l.push(` ipv6 hello-interval eigrp ${as} ${i.eigrp6Hello}`);
+      if (i.eigrp6Hold) l.push(` ipv6 hold-time eigrp ${as} ${i.eigrp6Hold}`);
+      if (i.eigrp6NoSplit) l.push(` no ipv6 split-horizon eigrp ${as}`);
+      for (const x of i.eigrp6Sum || []) l.push(` ipv6 summary-address eigrp ${as} ${x.toUpperCase()}`);
+    }
     if (i.acl6In) l.push(` ipv6 traffic-filter ${i.acl6In} in`);
     if (i.acl6Out) l.push(` ipv6 traffic-filter ${i.acl6Out} out`);
     if (i.cmap || cmIf.has(i)) l.push(` crypto map ${i.cmap || cmIf.get(i)}`);
@@ -5588,7 +6004,7 @@ export function runningConfig(state, dev) {
     const mg = dev.ifaces.find((x) => x.id === 'mgmt');
     if (mg && mg.gateway) o.push(`ip default-gateway ${mg.gateway}`, '!');
   }
-  if (eigrpOn(dev)) {
+  if (eigrpOn(dev) && !dev.eigrp.name) {
     const e = dev.eigrp, wild = (bits) => fmtIp(~(bits ? 0xffffffff << (32 - bits) : 0) >>> 0);
     o.push(`router eigrp ${e.as}`);
     for (const n of (e.nets || []).slice().sort((a, b) => (a.net >>> 0) - (b.net >>> 0) || a.bits - b.bits)) o.push(` network ${fmtIp(n.net)} ${wild(n.bits)}`); // IOS 照網段排序
@@ -5601,8 +6017,10 @@ export function runningConfig(state, dev) {
     if (e.passiveDefault) { o.push(' passive-interface default'); for (const id of e.noPassive || []) { const i = dev.ifaces.find((x) => x.id === id); if (i) o.push(` no passive-interface ${longIf(i.label)}`); } }
     else for (const id of e.passive || []) { const i = dev.ifaces.find((x) => x.id === id); if (i) o.push(` passive-interface ${longIf(i.label)}`); }
     if (e.rid) o.push(` eigrp router-id ${e.rid}`);
+    if (e.stub) o.push(' ' + stubLine(e.stub));
     o.push('!');
   }
+  if (eigrpNameOf(dev)) o.push(...namedEigrpLines(dev));
   // network 敘述照原樣列出；在圖形介面上個別啟用、而且沒有被任何敘述涵蓋的介面，各自列一條。VRF 的程序寫成 router ospf <pid> vrf <名稱>
   for (const { vrf, pid, c } of ospfProcs(dev)) {
     const stmts = c.ospfNets || [];
@@ -5711,6 +6129,27 @@ export function runningConfig(state, dev) {
     const si = op.src && dev.ifaces.find((x) => x.id === op.src);
     o.push(`ip sla ${n}`, ...(op.dst ? [` icmp-echo ${op.dst}${si ? ' source-interface ' + longIf(si.label) : ''}`] : []), ...(op.dst && +op.freq !== 60 ? [` frequency ${+op.freq || 60}`] : []));
     if (op.sched) o.push(`ip sla schedule ${n} life forever start-time now`);
+  }
+  if (eigrp6On(dev) && !dev.eigrp6.name) {
+    const c = dev.eigrp6, ifl = (id) => longIf((dev.ifaces.find((x) => x.id === id) || { label: id }).label);
+    o.push(`ipv6 router eigrp ${c.as}`);
+    if (c.shut) o.push(' shutdown');
+    if (c.dist) o.push(` distance eigrp ${c.dist[0]} ${c.dist[1]}`);
+    if (c.k) o.push(` metric weights 0 ${c.k.join(' ')}`);
+    if (c.variance) o.push(` variance ${c.variance}`);
+    if (c.maxPaths) o.push(` maximum-paths ${c.maxPaths}`);
+    if (c.passiveDefault) { o.push(' passive-interface default'); for (const id of c.noPassive || []) o.push(` no passive-interface ${ifl(id)}`); }
+    else for (const id of c.passive || []) o.push(` passive-interface ${ifl(id)}`);
+    if (c.defMetric) o.push(` default-metric ${c.defMetric.join(' ')}`);
+    for (const r of c.redist || []) o.push(` redistribute ${r.src}${r.name ? ' ' + r.name : ''}${r.metric ? ' metric ' + r.metric.join(' ') : ''}`);
+    if (c.rid) o.push(` eigrp router-id ${c.rid}`);
+    if (c.stub) o.push(' ' + stubLine(c.stub));
+    o.push('!');
+  }
+  if (dev.ripng) {
+    const c = dev.ripng;
+    o.push(`ipv6 router rip ${c.name}`, ...(c.maxPaths ? [` maximum-paths ${c.maxPaths}`] : []), ...(c.poison ? [' poison-reverse'] : []), ...(c.noSplit ? [' no split-horizon'] : []),
+      ...(c.redist || []).map((r) => ` redistribute ${r.src}${r.as ? ' ' + r.as : ''}${r.metric != null ? ' metric ' + r.metric : ''}`), '!');
   }
   for (const r of dev.routes6 || []) if (r.dst && r.via) o.push(`ipv6 route ${r.dst.toUpperCase()} ${r.dev ? r.dev + ' ' : ''}${r.via.toUpperCase()}${+r.ad > 1 ? ' ' + r.ad : ''}`);
   if (dev.ospf6) {
