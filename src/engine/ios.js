@@ -21,6 +21,7 @@ import { girCommands, inMaint } from './nxgir.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
 import { CTS_PROMPT, CTS_HELP, CTS_UP, ctsCommands, ctsLines, ctsPortLines } from './cts.js';
+import { TEL_PROMPT, TEL_HELP, TEL_UP, telCommands, telLines } from './nxtel.js';
 import { NXE_PROMPT, NXE_HELP, nxeCommands, nxeLines } from './nxecmp.js';
 import { NXV_PROMPT, NXV_HELP, NXV_UP, nxvCommands, nxvFeatureOff, nveLines } from './nxvxlan.js';
 import { NXEV_PROMPT, NXEV_HELP, NXEV_UP, NXEV_EXIT, nxevCommands, evpnLines, bgpEvpnLines, nbrEvpnLines } from './nxevpn.js';
@@ -142,6 +143,7 @@ const TYPES = { gi: 'gigabitethernet', te: 'tengigabitethernet', fa: 'fastethern
 const PROMPT = {
   ...NXQ_PROMPT,
   ...CTS_PROMPT,
+  ...TEL_PROMPT,
   ...NXE_PROMPT,
   ...NXV_PROMPT,
   ...NXEV_PROMPT,
@@ -592,6 +594,7 @@ function parseAclRule0(tok) {
 const HELP = {
   ...NXQ_HELP,
   ...CTS_HELP,
+  ...TEL_HELP,
   ...NXE_HELP,
   ...NXV_HELP,
   ...NXEV_HELP,
@@ -787,6 +790,8 @@ export function iosSession(getDev, getState, who = null) {
   const NXQ = nxqCommands({ dev, err, S, each, enter: (m, c) => enter(m, c) });
   // MACsec 與 TrustSec（指令表在 cts.js）
   const CTS = ctsCommands({ dev, err, S, each, enter: (m, c) => enter(m, c) });
+  // NX-OS 的 model-driven telemetry（指令表在 nxtel.js）
+  const TEL = telCommands({ dev, err, S, enter: (m, c) => enter(m, c) });
   // NX-OS 的 ECMP：ip load-sharing 與 hardware profile dlb（指令表在 nxecmp.js）
   const NXE = nxeCommands({ dev, err, enter: (m, c) => enter(m, c) });
   // NX-OS 的維護模式（GIR）：system mode maintenance 與 BGP 的 isolate（指令表在 nxgir.js）
@@ -1664,6 +1669,7 @@ export function iosSession(getDev, getState, who = null) {
   const CONFIG = [
     ...NXQ.config,
     ...CTS.config,
+    ...TEL.config,
     ...NXE.config,
     ...GIR.config,
     ...NXV.config,
@@ -3359,6 +3365,7 @@ export function iosSession(getDev, getState, who = null) {
     ],
     ...NXQ.sub,
     ...CTS.sub,
+    ...TEL.sub,
     ...NXE.sub,
     ...NXV.sub,
     ...NXEV.sub,
@@ -5038,6 +5045,7 @@ export function iosSession(getDev, getState, who = null) {
     if (match(tok, 'exit') && (S.mode === 'nxbgpnbr' || S.mode === 'nxbgpaf')) { S.mode = 'bgp'; S.cur = null; return done(false); }
     if (match(tok, 'exit') && NXQ_UP[S.mode]) { const [pm, pc] = NXQ_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && CTS_UP[S.mode]) { const [pm, pc] = CTS_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
+    if (match(tok, 'exit') && TEL_UP[S.mode]) { const [pm, pc] = TEL_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && NXV_UP[S.mode]) { const [pm, pc] = NXV_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && NXEV_EXIT[S.mode]) { const [pm, pc] = NXEV_EXIT[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && NXL3_EXIT[S.mode]) { const [pm, pc] = NXL3_EXIT[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
@@ -5074,7 +5082,7 @@ export function iosSession(getDev, getState, who = null) {
     let res = trySub ? run(SUB[S.mode], tok, out) : { hit: false };
     let viaSub = res.hit;
     // 巢狀的子模式不認得的指令，先往上一層找（例如貼上設定時 log config 底下接著 archive 的 path）
-    const UP = { ...NXQ_UP, ...CTS_UP, ...NXV_UP, ...NXEV_UP, ...NXL3_UP, nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], eigrpafif: ['eigrpaf', (c) => ({ name: c.name, af: c.af })], eigrptopo: ['eigrpaf', (c) => ({ name: c.name, af: c.af })], eigrpaf: ['eigrpn', (c) => c.name], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
+    const UP = { ...NXQ_UP, ...CTS_UP, ...TEL_UP, ...NXV_UP, ...NXEV_UP, ...NXL3_UP, nxbgpaf: ['bgp', () => null], nxbgpnbr: ['bgp', () => null], nxbgpnbraf: ['bgp', () => null], vrfaf: ['vrfdef', (c) => c], eigrpafif: ['eigrpaf', (c) => ({ name: c.name, af: c.af })], eigrptopo: ['eigrpaf', (c) => ({ name: c.name, af: c.af })], eigrpaf: ['eigrpn', (c) => c.name], archlog: ['archive', () => null], slaecho: ['ipsla', (c) => c], ikev2peer: ['ikev2kr', (c) => c.kr], pmapc: ['pmap', (c) => ({ pm: c.pm })], ipmapc: ['ipmap', (c) => ({ pm: c.pm })], kckey: ['keychain', (c) => c.chain] };
     if (!res.hit && trySub && UP[S.mode]) {
       const [pm, pc] = UP[S.mode], prev = S.mode, prevCur = S.cur;
       S.mode = pm; S.cur = pc(prevCur);
@@ -5734,7 +5742,7 @@ export function runningConfig(state, dev) {
     o.push('!');
   }
   o.push(...ctsLines(dev)); // MACsec 的 key chain、mka policy、TrustSec
-  if (isNexus(dev)) o.push(...nxeLines(dev), ...nxqLines(dev)); // NX-OS：ECMP 的雜湊與 DLB、三種 QoS 政策與 system qos
+  if (isNexus(dev)) o.push(...nxeLines(dev), ...nxqLines(dev), ...telLines(dev)); // NX-OS：ECMP 的雜湊與 DLB、三種 QoS 政策與 system qos、telemetry
   // QoS：class-map 與 policy-map
   for (const [name, m] of Object.entries(dev.classMaps || {})) {
     o.push(`class-map match-${m.any ? 'any' : 'all'} ${name}`);

@@ -843,6 +843,20 @@ textarea.code.api-hdr { min-height: 52px; height: 52px; }
 .dn-dep { font-size: 11.5px; margin-bottom: 4px; }
 .tf-ask > span { flex: 1; min-width: 12em; color: var(--muted); font-size: 12.5px; }
 textarea.code.ans-edit { height: min(46vh, 330px); }
+/* Nexus Dashboard：異常的嚴重程度、交換器清單 */
+.nd-sev { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 6px 0 8px; }
+.nd-sevbox { display: flex; flex-direction: column; align-items: center; padding: 6px 4px; border-radius: 8px; border: 1px solid var(--line-2); color: var(--muted); }
+.nd-sevbox b { font-size: 18px; color: var(--text); }
+.nd-sevbox.has.critical, .nd-sevbox.has.major { border-color: #c0485a; background: rgba(192, 72, 90, 0.12); }
+.nd-sevbox.has.minor, .nd-sevbox.has.warning { border-color: #c9962e; background: rgba(201, 150, 46, 0.12); }
+.nd-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 0; border-top: 1px solid var(--line); }
+.nd-row:first-of-type { border-top: 0; }
+.nd-name { display: flex; flex-direction: column; flex: 1; min-width: 140px; }
+.nd-row .note { flex-basis: 100%; }
+.nd-item { padding: 8px 0; border-top: 1px solid var(--line); }
+.nd-ihead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.nd-detail { margin-top: 4px; }
+.nd-fix { margin-top: 2px; font-size: 12px; }
 /* Python 編輯框：左邊是行號（Traceback 說的是第幾行） */
 .py-wrap { display: flex; align-items: stretch; border: 1px solid var(--line-2); border-radius: 10px; background: #05080f; overflow: hidden; }
 .py-wrap textarea.code.py-edit { border: 0; border-radius: 0; flex: 1; min-width: 0; tab-size: 4; padding-left: 8px; height: min(52vh, 380px); }

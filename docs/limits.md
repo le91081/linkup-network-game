@@ -52,6 +52,7 @@
 - Docker 只有預設的 bridge 網路與 `-p` 發佈：沒有自訂網路與容器之間用名稱互連、host / macvlan 網路、Compose、volume；映像檔只有幾個常見的（nginx、httpd、grafana、mysql、postgres、redis、portainer），`docker run` 的 `-e`、`-v`、`--restart` 會接受但沒有作用。
 - IPv6 有 SLAAC、DHCPv6（stateless / stateful、relay、Prefix Delegation 的用戶端）、靜態路由、OSPFv3（沒有 IPsec 驗證與 area range）、IOS 的 IPv6 ACL、FortiGate 的 IPv6 政策與前綴委派（介面只有 static、dhcp、delegated 三種模式；沒有 IPv6 的位址物件，政策直接寫 all 或網段；IPv6 不做 NAT）、IOS XE 的 stateful NAT64 與 DNS64。主機的 SLAAC 位址用 EUI-64（現在的 Linux 與 Windows 預設其實是穩定的隨機介面識別碼，再加上暫時位址）。
 - 兩種 CLI 都只涵蓋這個遊戲有模擬的功能。
+- Nexus Dashboard 只有 Insights 的異常（介面、MTU、BGP、NVE），沒有 Fabric Controller（NDFC）的部署、Orchestrator（NDO）、flow telemetry、合規檢查與升級前的檢查；異常沒有基準線與時間軸。NX-OS 的 telemetry 只有 dial-out，沒有 dial-in（gNMI）、`source-interface`、TLS 憑證，sensor path 不檢查是不是真的存在。
 - Nexus 也用 IOS 風格的 CLI 操作。FortiOS 的升級路徑簡化成「同一個主版本、次版本一次最多跳兩版」。
 - 檔案傳輸有 TFTP、FTP 與 SCP，沒有 SFTP。
 - RESTCONF 只有介面、主機名稱、VLAN 與靜態路由幾個 YANG 路徑，內容只接受 JSON；NETCONF 只有 running 資料庫，沒有 gNMI；Catalyst Center 的 API 只能讀取（設備清單、問題清單），範本只能在圖形介面部署（Velocity 只有變數，沒有 #if / #foreach），沒有 SD-Access。Ansible 沒有 roles、handlers、host_vars 檔案與 Vault，Jinja 只有變數與幾個常用的 filter。雲端沒有 Direct Connect，VPN 只有一條通道（AWS 實際上給兩條），EC2 由關卡建立；Terraform 只支援 aws_security_group（inline 規則），沒有變數、模組、遠端 backend 與 state lock。Python 是子集：沒有 class、lambda、generator、set、global / nonlocal、`*args` / `**kwargs` 的參數定義、讀寫檔案與互動式的直譯器；函式看不到外層函式的區域變數（只看得到全域）；`requests` 只能對 IOS XE 的 RESTCONF（位址要寫 IP），`netmiko` 只接 Cisco IOS / IOS XE。

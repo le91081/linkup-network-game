@@ -9113,6 +9113,64 @@ console.log('\nPython 腳本：直譯器、requests 對 RESTCONF、netmiko 的 S
   }
 }
 
+console.log('\nNexus Dashboard：NX-OS 的 streaming telemetry、Insights 的異常（21-8）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { ndSwitches, ndAnomalies } = await import('../src/engine/nd.js');
+  const { telSessions } = await import('../src/engine/nxtel.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l224');
+  const fresh = () => {
+    const s = lv.setup(); settle(s);
+    const sessions = new Map();
+    const sess = (dv) => { if (!sessions.has(dv)) { sessions.set(dv, iosSession(() => s.devices[dv], () => s)); sessions.get(dv).exec('enable'); } return sessions.get(dv); };
+    const cli = (dv, lines) => lines.flatMap((l) => { const out = []; const r = iosRun({ state: s }, dv, sess(dv), l, (x) => out.push(x)); if (r && r.changed) settle(s); return out; }).join('\n');
+    const ev = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+    return { s, cli, ev, prompt: (dv) => sess(dv).prompt(), why: (k) => sim.evaluate(s, lv.objectives)[k].reason || '', nd: () => s.devices.nd };
+  };
+  {
+    const { s, cli, ev, prompt, why, nd } = fresh();
+    const sw = ndSwitches(s, nd());
+    ok(LEVELS.filter((l) => l.chapter === 21).indexOf(lv) === 7 && sw.map((x) => `${x.name}:${x.tel ? 1 : 0}`).join() === 'Spine-1:1,Spine-2:1,Leaf-1:1,Leaf-2:0' && ndAnomalies(s, nd()).length === 0
+      && /從 VRF default 連不到 10\.99\.0\.50:57500/.test(sw[3].telWhy) && ev() === '00000' && /Leaf-2 沒有送遙測資料/.test(why(1)) && /清單乾淨不代表沒事/.test(why(2)) && /收到 1536 位元組的訊框，超過它能收的 MTU 1500/.test(why(3)),
+    '21-8 開場：三台在送、Leaf-2 沒有（從 default 連不到 ND）；異常清單是空的 —— 因為看不到 Leaf-2；大封包在 Leaf-2 的上行被丟掉');
+    const t1 = cli('l1', ['show telemetry transport']), t2 = cli('l2', ['show telemetry transport', 'show telemetry transport 0 detail']), rc = cli('l1', ['show running-config telemetry']);
+    ok(/^0 {15}10\.99\.0\.50 {6}57500 {6}GPB {8}gRPC {7}Connected$/m.test(t1) && /Transient Failure/.test(t2) && /Use-vrf: +default/.test(t2) && /Leaf-2 的路由表裡沒有通往 10\.99\.0\.50 的路由/.test(t2)
+      && /^telemetry\n {2}destination-profile\n {4}use-vrf management\n {2}destination-group 1\n {4}ip address 10\.99\.0\.50 port 57500 protocol gRPC encoding GPB\n {2}sensor-group 1\n {4}data-source DME\n {4}path sys\/intf depth unbounded/m.test(rc) && /^ {2}subscription 1\n {4}dst-grp 1\n {4}snsr-grp 1 sample-interval 30000$/m.test(rc),
+    'show telemetry transport（Connected / Transient Failure 與原因）、detail 的 Use-vrf、show running-config telemetry');
+    cli('l2', ['configure terminal', 'telemetry']);
+    const p1 = prompt('l2');
+    cli('l2', ['destination-profile']);
+    const p2 = prompt('l2');
+    cli('l2', ['use-vrf management', 'exit']);
+    const p3 = prompt('l2');
+    const bad = cli('l2', ['destination-group 1', 'ip address 10.99.0.50 port 57500 protocol gRPC encoding JSON', 'ip address 10.99.0.50 port 57500']);
+    cli('l2', ['end']);
+    const an = ndAnomalies(s, nd()).map((a) => `${a.sev}:${a.title}:${a.devs.join('+')}`);
+    ok(p1 === 'Leaf-2(config-telemetry)#' && p2 === 'Leaf-2(conf-tm-dest-profile)#' && p3 === 'Leaf-2(config-telemetry)#' && /gRPC 的 encoding 要用 GPB/.test(bad) && /用法：ip address <IP> port/.test(bad)
+      && ndSwitches(s, nd()).every((x) => x.tel) && an.join() === 'major:Interface MTU mismatch:s1+l2,major:Interface MTU mismatch:s2+l2' && ev() === '01000',
+    'telemetry 的模式與提示字元；use-vrf management 之後 Leaf-2 也送了：Insights 馬上多出兩筆 Interface MTU mismatch（兩端都有資料才比得出來）');
+    cli('l2', ['configure terminal', 'interface ethernet 1/49-50', 'mtu 9216', 'end']);
+    s.answers = { vrf: 'vrf' };
+    ok(ndAnomalies(s, nd()).length === 0 && ev() === '11111', 'Leaf-2 的上行改成 9216：沒有異常、大封包過得去，五個目標通過');
+    s.devices.l1.sw.ports['Eth1/49'].shut = true; sim.recompute(s); settle(s);
+    const a2 = ndAnomalies(s, nd()).map((a) => `${a.sev}:${a.title}`);
+    ok(a2.includes('major:Interface down') && a2.includes('critical:BGP peer not established'), 'Leaf-1 關掉一個上行：Spine-1 回報 Interface down，兩邊回報 BGP 的鄰居沒有建立');
+  }
+  {
+    const { s, cli, nd } = fresh();
+    cli('l1', ['configure terminal', 'no feature telemetry', 'end']);
+    const w = ndSwitches(s, nd()).find((x) => x.dev === 'l1');
+    cli('l1', ['configure terminal', 'feature telemetry', 'telemetry', 'destination-group 9', 'ip address 10.99.0.99 port 57500 protocol gRPC encoding GPB', 'exit', 'sensor-group 1', 'path sys/intf', 'exit', 'subscription 1', 'dst-grp 9', 'snsr-grp 1 sample-interval 30000', 'end']);
+    const w2 = ndSwitches(s, nd()).find((x) => x.dev === 'l1');
+    const rc = [].concat(runningConfig(s, s.devices.l1)).join('\n');
+    ok(/feature telemetry 沒有開/.test(w.telWhy) && /遙測資料送到別的地方（10\.99\.0\.99）/.test(w2.telWhy) && /^feature telemetry$/m.test(rc) && telSessions(s, s.devices.l1).length === 1,
+      'no feature telemetry 會把設定清掉；送到別的位址：ND 說資料送到別的地方');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

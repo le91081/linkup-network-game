@@ -405,8 +405,9 @@ export const DATACENTER = [
       '對 AI 的後端網路，要看的不是「介面的使用率」而是每個佇列的狀態：有沒有 ECN 標記、PFC 的 pause 送了多少、緩衝區用到多高、有沒有丟棄。',
     ],
     fig: { type: 'table', head: ['', 'SNMP 輪詢', 'streaming telemetry'], rows: [['方向', '網管問、設備答 (pull)', '設備主動送 (push)'], ['間隔', '通常 1 – 5 分鐘', '次秒到數秒，或數值一變就送'], ['資料格式', 'MIB / OID', 'YANG 模型（OpenConfig、原廠）'], ['傳輸', 'UDP 161', 'gRPC（gNMI）'], ['看得到 microburst', '看不到', '配合緩衝區的最高水位可以']] },
-    pit: ['只監控介面的進出流量：無損網路的問題出在佇列，介面的使用率正常不代表沒事。', '什麼都訂閱、間隔都設最短：收集端先被資料淹沒。先決定要回答什麼問題，再選要收的資料。', '只看交換器不看主機：RDMA 的重傳、CNP 的計數在網路卡上，兩邊要對在同一條時間軸上看。'],
-    see: ['snmp', 'netflow', 'ecn-dcqcn', 'pfc', 'restconf', 'ops-scale'],
+    pit: ['只監控介面的進出流量：無損網路的問題出在佇列，介面的使用率正常不代表沒事。', '什麼都訂閱、間隔都設最短：收集端先被資料淹沒。先決定要回答什麼問題，再選要收的資料。', '只看交換器不看主機：RDMA 的重傳、CNP 的計數在網路卡上，兩邊要對在同一條時間軸上看。', '收集器在帶外管理網路，交換器卻照 default 的路由表送：NX-OS 要 use-vrf management，不然連線一直是 Transient Failure。'],
+    cmd: [{ v: 'NX-OS（dial-out，gRPC）', c: ['feature telemetry', 'telemetry', '  destination-profile', '    use-vrf management', '  destination-group 1', '    ip address 10.99.0.50 port 57500 protocol gRPC encoding GPB', '  sensor-group 1', '    data-source DME', '    path sys/intf depth unbounded', '  subscription 1', '    dst-grp 1', '    snsr-grp 1 sample-interval 30000', '', 'show telemetry transport', 'show telemetry transport 0 detail', 'show running-config telemetry'] }],
+    see: ['snmp', 'netflow', 'ecn-dcqcn', 'pfc', 'restconf', 'ops-scale', 'nexus-dashboard'],
     deep: [
       {
         h: 'AI 後端網路要盯的計數器',
@@ -422,6 +423,19 @@ export const DATACENTER = [
         note: '平均值會騙人。機房的問題要看最大值、尾端的分布與「有沒有發生過」，這正是輪詢做不到、遙測做得到的地方。',
       },
     ],
+  },
+  {
+    id: 'nexus-dashboard', t: 'Nexus Dashboard', en: 'Cisco Nexus Dashboard', cat: 'dc',
+    keys: ['Nexus Dashboard', 'Nexus Dashboard Insights', 'NDFC', 'NDO'], tags: ['Nexus Dashboard', '異常', '維運平台'],
+    sum: 'Cisco 資料中心的維運平台：一個叢集上跑好幾個服務 —— Insights 分析交換器推過來的遙測資料、找出異常；Fabric Controller 設定與部署 fabric；Orchestrator 管理好幾個站點。',
+    body: [
+      'Insights 不是定期去問交換器，而是收交換器主動推過來的資料（streaming telemetry：軟體的計數器、介面、BGP、端點；還有 flow telemetry），和基準比較，找出異常 (anomaly)，每一筆標上嚴重程度（Critical、Major、Minor、Warning）、影響範圍與建議的處理。也會比對設定與政策（compliance），以及升級前的檢查。',
+      '關鍵在「它只看得到收到的資料」：哪一台交換器沒有送，它的問題就不會出現。新上架的交換器、改過管理網路的交換器，第一件事是確認遙測連線是 Connected。',
+    ],
+    fig: { type: 'table', head: ['服務', '做什麼', '對應的舊產品'], rows: [['Insights (NDI)', '遙測資料的分析、異常、合規、升級前檢查', 'Network Insights、NAE'], ['Fabric Controller (NDFC)', '設定、部署與管理 NX-OS 的 fabric（VXLAN EVPN、傳統的三層）、SAN', 'DCNM'], ['Orchestrator (NDO)', '多個站點（ACI、NDFC 的 fabric）之間的政策與 EVPN multi-site', 'MSO']] },
+    pit: ['以為儀表板一片綠色就是沒事：先看每一台是不是都在送資料。', '收集器在帶外管理網路，交換器的遙測卻照 default 的路由表送：use-vrf management。', '一條線兩端比較的異常（MTU、速率）只有兩端都在送的時候才看得到。'],
+    cmd: [{ v: 'NX-OS', c: ['show telemetry transport', 'show telemetry transport 0 detail', 'show running-config telemetry'] }],
+    see: ['dc-telemetry', 'evpn', 'vxlan', 'mtu'],
   },
   {
     id: 'storage-fabric', t: 'AI 的儲存網路', en: 'Storage Networking for AI', cat: 'dc',

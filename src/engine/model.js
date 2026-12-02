@@ -169,6 +169,13 @@ export const CATALOG = {
     tagline: 'GPU 伺服器（8×GPU，6U）· 後端 8×400G（每張 GPU 一個埠）· 儲存 2×100G · 前端 2×25G · BMC · 六個 2800 W 電源供應器',
     ports: [sfp('eth0', '前端 eth0'), sfp('eth1', '前端 eth1'), ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => qsfp('rdma' + n, `後端 rdma${n}（GPU ${n}）`)), qsfp('stor1', '儲存 stor1'), qsfp('stor2', '儲存 stor2'), rj('bmc', 'BMC')],
   },
+  // Nexus Dashboard：資料中心的維運平台。這裡做的是 Insights：收交換器推過來的遙測資料（gRPC，TCP 57500），找出異常
+  ndnode: {
+    kind: 'host', shape: 'rack1u', vendor: 'Cisco', title: 'Cisco Nexus Dashboard (ND-NODE-L4)', nd: true,
+    tagline: '資料中心的維運平台 · Insights：收交換器的遙測資料、找出異常 · 管理埠 mgmt0、資料埠 data0',
+    ports: [rj('mgmt0', 'mgmt0（管理）'), sfp('data0', 'data0（資料）')],
+    services: [{ proto: 'tcp', port: 443, name: 'Nexus Dashboard (HTTPS)' }, { proto: 'tcp', port: 57500, name: '遙測資料 (gRPC)' }],
+  },
   stornode: {
     kind: 'host', shape: 'rack1u', vendor: 'Dell', title: 'Dell PowerScale F710', lldp: true,
     tagline: '全快閃的儲存節點（NFS）· 資料 2×100G · 前端 2×25G',

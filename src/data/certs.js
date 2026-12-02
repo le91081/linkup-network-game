@@ -353,8 +353,8 @@ export const CERTS = [
           ['1.7', '軟體更新與影響（會不會中斷服務、EPLD、patch）', ['l41', 'l143', 'l199']],
           ['1.8', '網路的設定管理', ['l40', 'l65', 'l114', 'l201']],
           ['1.9', '基礎架構的監控（NetFlow、SPAN、Nexus Dashboard 等傳統與 AI 工具）', ['l97', 'l188', 'l196']],
-          ['1.10', '網路保證的概念（streaming telemetry）', []],
-          ['1.11', 'Nexus Dashboard 的功能', []],
+          ['1.10', '網路保證的概念（streaming telemetry）', ['l224']],
+          ['1.11', 'Nexus Dashboard 的功能', ['l224']],
         ],
       },
       {

@@ -1,6 +1,7 @@
 // IOS 風格的 CLI：用 show 指令查看狀態；configure terminal 之後可以直接用指令修改設定
 import { esOf, esMembers } from '../engine/vpc.js';
 import { macsecSummaryLines, mkaSessionLines, sgtMapLines, permLines, counterLines } from '../engine/cts.js';
+import { showTelTransport, showTelCollector, telLines } from '../engine/nxtel.js';
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, parseMask, netOf } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, net6 } from '../engine/ip6.js';
@@ -1004,6 +1005,11 @@ const SHOW = {
   'show system config reload-pending': (st, d) => showReloadPending(st, d),
   'show system mode': (st, d) => showSystemMode(st, d),
   'show nve peers': (st, d) => showNvePeers(st, d),
+  // model-driven telemetry：送給收集器（Nexus Dashboard）的每一條連線
+  'show telemetry transport': (st, d) => showTelTransport(st, d, false),
+  'show telemetry transport detail': (st, d) => showTelTransport(st, d, true),
+  'show telemetry data collector brief': (st, d) => showTelCollector(st, d),
+  'show running-config telemetry': (st, d) => (telLines(d).length ? ['!Command: show running-config telemetry', '', 'feature telemetry', '', ...telLines(d)] : ['（沒有 telemetry 的設定）']),
   'show nve vni': (st, d) => showNveVni(st, d),
   // ESI 多重歸屬：每個 ES 的成員、誰是 DF
   'show nve ethernet-segment': (st, d) => {
@@ -2390,6 +2396,11 @@ function showOrPing(app, devId, line, print) {
   // show flow monitor <名稱> cache：Flexible NetFlow 的快取
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] === 'flow' && (tok[2] || '').length >= 3 && 'monitor'.startsWith(tok[2]) && tok[3] && (!tok[4] || 'cache'.startsWith(tok[4]))) {
     flowMonitorLines(st, d, line.trim().split(/\s+/)[3]).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre')); // 名稱分大小寫
+    return true;
+  }
+  // show telemetry transport <n> [detail]
+  if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] === 'telemetry' && tok[2] === 'transport' && /^\d+$/.test(tok[3] || '')) {
+    showTelTransport(st, d, (tok[4] || '') === 'detail' || !tok[4], tok[3]).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     return true;
   }
   // show running-config interface <名稱>：只印那一個介面的設定（名稱可以縮寫：tu0、gi0/0/1、lo0）

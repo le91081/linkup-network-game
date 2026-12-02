@@ -58,13 +58,13 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 8. IPv6 | 10 | 0 | 0 | 0 |
 | 9. 高可用 | 15 | 0 | 0 | 0 |
 | 10. 時間、效能與流量 | 12 | 0 | 0 | 0 |
-| 11. 設備管理與維運 | 18 | 0 | 0 | 0 |
+| 11. 設備管理與維運 | 19 | 0 | 0 | 0 |
 | 12. 自動化、雲端與虛擬化 | 7 | 0 | 0 | 0 |
 | 13. 設備型錄 | 13 | 0 | 0 | 0 |
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **228** | **0** | **0** | **5** |
+| **合計** | **229** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -76,7 +76,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- |
 | VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
 | 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界） | 對應 ENCOR 1.3 與 CCIE 2.1；知識庫已經有文章 |
-| 資料中心 | EVPN 的 multi-site；UCS 與 Intersight、ACI、Nexus Dashboard | VXLAN、EVPN、L3VNI、主機路由、ESI 已經有（21-4、21-5、21-7、22-8）；後三項是 DCCOR 的運算與 ACI 條目 |
+| 資料中心 | EVPN 的 multi-site；UCS 與 Intersight、ACI | VXLAN、EVPN、L3VNI、主機路由、ESI、Nexus Dashboard 已經有（21-4、21-5、21-7、21-8、22-8）；後兩項是 DCCOR 的運算與 ACI 條目 |
 | 工程品質 | 依章節延遲載入 | — |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
@@ -301,6 +301,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 韌體與開機 | ✅ | flash / bootflash 的檔案與空間、`verify /md5`、`boot system`、開機時跳過不存在 / 損毀 / 平台不符的映像檔、ROMMON；FortiGate 的 `execute restore image` 與升級路徑 | 11-2、11-13 |
 | 設定管理進階 | ✅ | `archive`（path、maximum、write-memory 自動封存）、`show archive`、`show archive config differences`（Contextual Config Diffs）、`configure replace`（list、force）、`archive log config`（誰、從哪條線、打了什麼；notify syslog、hidekeys）；`time-period` 定時封存；IOS XE 的 install 模式（Catalyst 9300 出廠就是 INSTALL：從 packages.conf 開機）：`install add file … [activate commit]`、`install activate` / `commit`、`install remove inactive`（連還沒 add 的 .bin 也會刪）、`show install summary` 的 I / U / C、`show version` 的 INSTALL / BUNDLE；解開的套件要有空間，activate 會重新開機（沒存檔的設定會不見） | 11-5、11-13 |
 | 監控 | ✅ | Syslog 伺服器、SNMP 網管（輪詢、使用率、Trap）；NetFlow（傳統與 Flexible NetFlow、快取、匯出到收集器、Top Talkers） | 11-4、11-7 |
+| Streaming telemetry 與 Nexus Dashboard | ✅ | NX-OS 的 model-driven telemetry（dial-out：destination-group、sensor-group、subscription、`use-vrf`），每一條連線真的用 TCP 從指定的 VRF 連到收集器；`show telemetry transport [detail]`。Nexus Dashboard Insights：站點的交換器與遙測狀態、異常清單（Interface down、MTU mismatch、BGP、NVE），只看得到有送資料的交換器 | 21-8 |
 | 其他廠牌的 CLI | ✅ | Juniper EX2300 的 Junos：operational / 設定模式、set / delete 改候選設定、`commit`（`commit check` 的錯誤：未定義的 VLAN、access 模式多個 VLAN、native-vlan-id 沒放進 members）、`show \| compare`、`rollback`、離開時提醒沒 commit 的設定；`show vlans`、`show interfaces terse`、`show ethernet-switching table`、`show configuration`、`show system commit`；不送 DTP、trunk 預設沒有 native VLAN。Linux 的 `nmcli`：`device status`、`connection show [名稱]`、`connection modify`（ipv4.method / addresses / gateway / dns；沒寫 /長度是 /32；要 sudo）只改設定檔、`connection up` 才套用。MikroTik hEX 的 RouterOS：選單路徑（/ip address、/ip dhcp-client、/ip route、/ip firewall nat、/ip dns、/interface、/system identity，可以先切換選單再下指令）、print / add / remove / set、名稱=值的參數、改了立刻生效、/export、/ping。Aruba CX 6100 的 AOS-CX：`vlan access`、`vlan trunk native` / `allowed`（VLAN 要先建）、介面範圍 1/1/1-1/1/4、`show vlan`、`show interface brief`、`show running-config`、`show lldp neighbor-info`；只講 LLDP，Catalyst 要 `lldp run` | 2-6、10-13、10-15、11-16 |
 | 文件產出 | ✅ | 2D 拓撲圖匯出成 SVG（樣式寫進檔案、裁到內容範圍、加上關卡名稱）與 PNG；IP 位址規劃表（設備、介面、位址、網段、來源、閘道、VLAN、VRF、說明，網段摘要），複製到試算表或下載 CSV；Artifact 版改成顯示內容讓人複製 | 11-9 |
 
@@ -403,7 +404,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 223 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 224 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -427,7 +428,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 18 封包實驗室 | 5 | 18-1 信封換了幾次？、18-2 交換器怎麼知道往哪送？、18-3 廣播會傳到哪裡？、18-4 敲門的三個步驟、18-5 外面看到的你是誰？ |
 | 19 進階實作 | 9 | 19-1 多一台路由器，要多打五條 neighbor、19-2 備援線路比主線還忙、19-3 一台更新伺服器，兩家客戶都要用、19-4 兩台核心各做各的、19-5 兩條專線，只有慢的那條在跑、19-6 兩個路由協定、兩個交界、19-7 鏡像埠上，要看的封包一個都沒有、19-8 核心一被掃，SSH 就進不去、19-9 4G 備援照流量計費，平常要關著 |
 | 20 專家情境 | 2 | 20-1 接手的第一天：六張工單、20-2 業者的夜班：骨幹上的四張工單 |
-| 21 大型資料中心 | 7 | 21-1 只用到一台 Spine、21-2 機櫃塞滿之後、21-3 維護一台 Spine，一條連線都不能斷、21-4 兩個機櫃要同一個網段、21-5 閘道跟著虛擬機走、21-6 一次上線八台 Leaf、21-7 拿掉 peer-link 之後，伺服器只剩一條線 |
+| 21 大型資料中心 | 8 | 21-1 只用到一台 Spine、21-2 機櫃塞滿之後、21-3 維護一台 Spine，一條連線都不能斷、21-4 兩個機櫃要同一個網段、21-5 閘道跟著虛擬機走、21-6 一次上線八台 Leaf、21-7 拿掉 peer-link 之後，伺服器只剩一條線、21-8 Nexus Dashboard 說一切正常 |
 | 22 AI 資料中心 | 9 | 22-1 Rail 接錯了、22-2 一台 GPU 伺服器，四張網路、22-3 訓練一跑就掉速、22-4 八條大象流，擠在兩條線上、22-5 400G 的線，三公尺就到頂、22-6 一櫃四十千瓦、22-7 檢查點一寫，訓練就停住、22-8 兩個團隊共用一個叢集、22-9 八卡機上線，PDU 才用三成就跳了 |
 
 目前沒有規劃中的關卡。要加新關卡時，引擎得先有對應的功能（方向見「還可以做的」）；補進既有章節的關卡要排在那一章的最後（`src/levels/index.js` 最後才放進清單），前面的編號才不會變。
@@ -444,9 +445,9 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 41 條 | 1.3 SD-Access |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條中的 21 條 | 2.1 SD-Access；2.2 SD-WAN |
-| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 23 條 | 1.4 ACI；1.10 streaming telemetry；1.11 Nexus Dashboard；2.1 – 2.5 UCS 與 Intersight；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.2、5.3 運算與儲存的安全 |
+| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 25 條 | 1.4 ACI；2.1 – 2.5 UCS 與 Intersight；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.2、5.3 運算與儲存的安全 |
 
-CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 與 SD-WAN 的控制器。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的運算 (UCS)、ACI 與 Nexus Dashboard 遊戲裡還沒有設備模型。
+CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 與 SD-WAN 的控制器。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的運算 (UCS) 與 ACI 遊戲裡還沒有設備模型。
 
 ## 19. 實作紀錄
 
@@ -507,6 +508,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 51 | EVPN 的 ESI 多重歸屬（ethernet-segment、system-mac、DF、split horizon、`show nve ethernet-segment`） | 21-7 | 「還可以做的」資料中心的第一項；vPC 之外的另一種雙歸，DCCOR 與實務上的新設計都用得到 |
 | 52 | Fibre Channel：VSAN、FLOGI / FCNS、zoning（zoneset activate）、NPV 與 NPIV、LUN masking；MDS 9148T / 9132T、FC HBA 的伺服器、NetApp AFF A400 | 4-11 | 「還可以做的」資料中心的 Fibre Channel；DCCOR 3.1 |
 | 53 | EVPN 帶 L3VNI 的主機路由（Type-2 的 MAC-IP 進 VRF 成為 /32，主機換機櫃跟著換）；Python 腳本：直譯器、`requests` 對 RESTCONF、`netmiko`、Traceback | 15-7 | 「還可以做的」資料中心的主機路由與自動化的 Python 關卡；ENCOR 6.1 |
+| 54 | Nexus Dashboard Insights 與 NX-OS 的 streaming telemetry（dial-out、`use-vrf management`、異常清單） | 21-8 | 「還可以做的」資料中心的 Nexus Dashboard；DCCOR 1.10、1.11 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 
