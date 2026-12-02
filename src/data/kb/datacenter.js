@@ -482,4 +482,19 @@ export const DATACENTER = [
       },
     ],
   },
+  {
+    id: 'fc-san', t: 'Fibre Channel 的儲存網路', en: 'Fibre Channel SAN: VSAN / zoning / NPV', cat: 'dc',
+    keys: ['Fibre Channel', 'VSAN', 'zoning', 'zoneset', 'FLOGI', 'FDISC', 'FCNS', 'NPV', 'NPIV', 'pWWN', 'WWPN', 'LUN masking', 'MDS', 'FCID'],
+    tags: ['Fibre Channel', 'zoning', 'VSAN', 'NPV', 'MDS', 'SAN'],
+    sum: 'Fibre Channel 是專給儲存用的網路：主機的 HBA 與儲存陣列的目標埠登入 FC 交換器，zoning 決定誰看得到誰，陣列的 LUN masking 決定誰能用哪個 LUN。為了可靠，一定是兩個完全分開的 fabric（A、B）。',
+    body: [
+      '每個 FC 埠有一個全球唯一的 pWWN（像乙太網路的 MAC）。N_Port（HBA、目標埠）插上交換器的 F_Port 就登入（FLOGI），拿到 24 位元的 FCID（domain.area.port）。交換器之間用 E_Port（ISL）連成一個 fabric，共用一份名單（FCNS）。VSAN 把一台實體交換器切成好幾個互不相通的 fabric（像 VLAN）。',
+      'zoning：zone 是一組可以互相看到的 pWWN（通常一台主機的一張 HBA 加上它要用的目標埠，single-initiator zoning），zone 放進 zoneset，每個 VSAN 一個生效中的 zoneset，改了要 zoneset activate 才生效。default-zone permit 等於不分區。device-alias 讓 zone 裡寫名字而不是一長串 pWWN。',
+      'NPV：機櫃頂端的小交換器不參與 fabric（不用 domain ID、不跑 zoning），只把下面主機的登入用 FDISC 轉給核心交換器；核心那個 F 埠上會有好幾筆登入，所以核心要啟用 NPIV。這樣大型 fabric 的 domain 數量不會爆炸，邊緣交換器也比較好管。',
+      'FC 不丟封包：靠的是 buffer-to-buffer credit，送的一方要有 credit 才能送。所以一台很慢的主機（slow drain）會讓 credit 用光，整條 ISL 上別人的流量也卡住 —— 和 RoCE 的 PFC 是同一類的問題。',
+    ],
+    fig: { type: 'table', head: ['步驟', '看哪裡', '常見的問題'], rows: [['登入 (FLOGI / FDISC)', 'show flogi database、show npv status', '埠沒開、VSAN 不對、NPV 的核心沒有 NPIV'], ['同一個 fabric (FCNS)', 'show fcns database', 'ISL 兩端的 VSAN 不同（isolated）'], ['zoning', 'show zoneset active', 'zone 建了沒有 activate、pWWN 打錯'], ['LUN masking', '陣列的 igroup', 'igroup 沒有這台主機的 pWWN'], ['主機', 'multipath -ll', '只有一個 fabric 有路徑']] },
+    pit: ['zone 建好、加進 zoneset，卻沒有 zoneset activate。', '兩個 fabric 接在一起（或主機兩張 HBA 都接同一個 fabric）：一個 fabric 出事兩條路都斷。', '為了省事開 default-zone permit：任何一台主機都看得到所有的 LUN，誤格式化就是一瞬間。', 'NPV 的邊緣交換器接上去了，核心卻沒有 feature npiv。', '只顧 zoning，忘了陣列的 igroup。'],
+    see: ['storage-fabric', 'pfc'],
+  },
 ];

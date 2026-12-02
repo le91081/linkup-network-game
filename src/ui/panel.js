@@ -60,6 +60,8 @@ import { isTftp, isFtp, isScp } from '../engine/files.js';
 import { buildCli } from './cli.js';
 import { buildFortiCli } from './forticli.js';
 import { ddosTab } from './panel-ddos.js';
+import { buildMdsCli, fcSwTab, hbaCard, arrayTab } from './panel-fc.js';
+import { hasFc, isArray } from '../engine/fc.js';
 import { isIos, iosDirty, saveStartup } from '../engine/ios.js';
 
 /** 介面上的 OSPF 參數：區域、cost、priority、網路類型、被動介面、計時器、驗證 */
@@ -209,6 +211,7 @@ function hostNet(ctx, body) {
   if (OPS.isServer(dev)) body.append(OPS.serverRolesCard(ctx));
   // 這一關有內部的 HTTPS 網站：電腦要信任公司的 CA、時鐘要準
   if (!dev.web && (dev.trust || dev.clock || Object.values(ctx.state.devices).some((x) => x.web))) body.append(clientTlsCard(ctx));
+  if (hasFc(dev) && !isArray(dev)) body.append(hbaCard(ctx));
   // 瀏覽器自己的 DNS over HTTPS（使用者自己的筆電：這裡只能看，管不到）
   if (dev.doh) body.append(h('div', { class: 'card doh-card' }, cardHead('瀏覽器的 DNS', badge(dev.doh.on !== false ? 'warn' : 'off', dev.doh.on !== false ? 'DNS over HTTPS' : '系統的 DNS')),
     note('muted', `${dev.doh.app || '瀏覽器'} 開了 DNS over HTTPS：網頁的名稱用 HTTPS 問 ${dev.doh.host}（${dev.doh.ip}），不用上面設定的 DNS 伺服器；${dev.doh.strict ? '設成只用 DoH，連不上就查不到名稱' : '連不上 DoH 伺服器時退回系統的 DNS'}。終端機的 dig、nslookup、ping 還是用系統的 DNS。這是使用者自己的瀏覽器設定，公司管不到。`)));
@@ -741,7 +744,7 @@ function baseTabs(dev) {
   if (dev.locked && dev.kind !== 'internet') return [['info', '設備資訊', X.lockedInfo]];
   switch (dev.kind) {
     case 'host': if (CATALOG[dev.model].phone) return [['phone', '電話', V.phoneTab], ['pnet', '網路設定', V.phoneNetTab]];
-      return [T.net, dev.vpnClient && ['vpn', 'VPN', X.vpnClientTab], dev.dhcpScopes && ['dhcp', 'DHCP 服務', X.dhcpScopesTab],
+      return [T.net, isArray(dev) && ['lun', 'LUN', arrayTab], dev.vpnClient && ['vpn', 'VPN', X.vpnClientTab], dev.dhcpScopes && ['dhcp', 'DHCP 服務', X.dhcpScopesTab],
       dev.radiusServer && ['radius', 'RADIUS', M.radiusServerTab], dev.ad && ['ad', 'Active Directory', M.adTab], dev.mail && ['mail', '郵件伺服器', M.mailServerTab], dev.mailClient && ['mailc', '郵件', M.mailClientTab], dev.tacacsServer && ['tacacs', 'TACACS+', M.tacacsServerTab], isDnsServer(dev) && ['dns', 'DNS', dnsTab],
       dev.ups && ['ups', 'UPS', upsTab],
       dev.web && ['web', '網站', webTab], dev.docker && ['docker', 'Docker', dockerTab], hasNfsTab(dev) && ['nfs', '儲存', nfsTab],
@@ -755,6 +758,7 @@ function baseTabs(dev) {
     case 'ap': return dev.lwap ? [['lwap', 'AP', W.lwapTab]] : [['ssid', '無線網路', X.ssidTab], ['radio', '無線電', X.radioTab], T.ports];
     case 'hypervisor': return [['vsw', '虛擬交換器', VZ.vswTab], ['vms', '虛擬機器', VZ.vmsTab], T.status];
     case 'patch': return [['patch', '配線', patchTab]];
+    case 'fcswitch': return [['fc', 'Fibre Channel', fcSwTab], ['fcli', 'CLI', buildMdsCli], T.status].filter(Boolean);
     case 'lb': return [['if', 'Self IP', lbIfaces], T.route, ['vs', 'Virtual Servers', LTM.vsTab], ['pool', 'Pools', LTM.poolTab], ['mon', 'Monitors', LTM.monTab], ['tmsh', 'tmsh', buildTmsh], T.status];
     case 'cloud': return dev.tgw ? [['tgw', 'Transit Gateway', CL.tgwTab]] : [['vpc', 'VPC', CL.vpcTab], ['sub', '子網路', CL.subnetTab], ['rtb', '路由表', CL.rtTab], ['ec2', 'EC2', CL.ec2Tab], ['sg', '安全群組', CL.sgTab], ['nacl', '網路 ACL', CL.naclTab], ['nat', 'NAT 閘道', CL.natTab], ['alb', '負載平衡器', CL.lbTab], ['pcx', 'Peering', CL.peeringTab], ['cvpn', 'VPN', CL.cloudVpnTab]];
     case 'wlc': return [['wlan', 'WLAN', W.wlanTab], ['aps', 'AP', W.apsTab], ['wcl', '用戶端', W.wlcClientsTab], ['wmi', '管理介面', W.wmiTab], T.swports];
@@ -769,7 +773,7 @@ function baseTabs(dev) {
 
 const KIND_NAME = {
   host: '終端設備', hub: '集線器', switch: '交換器', mswitch: '網管型交換器', l3switch: 'L3 交換器',
-  router: '路由器', homerouter: '家用路由器', firewall: '防火牆', ap: '無線基地台', wlc: '無線控制器', internet: 'ISP', cloud: '公有雲', hypervisor: '虛擬化主機', lb: '負載平衡器', patch: '配線架',
+  router: '路由器', homerouter: '家用路由器', firewall: '防火牆', ap: '無線基地台', wlc: '無線控制器', internet: 'ISP', cloud: '公有雲', hypervisor: '虛擬化主機', lb: '負載平衡器', patch: '配線架', fcswitch: 'FC 交換器',
 };
 
 /** 把選取的設備畫到面板上；回傳 false 表示沒有選取設備 */

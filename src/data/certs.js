@@ -369,7 +369,7 @@ export const CERTS = [
       },
       {
         name: '3.0 儲存網路 · 20%', items: [
-          ['3.1', 'Fibre Channel（fabric 初始化、port channel、FCID、CFS、zoning、FCNS、device alias、NPV 與 NPIV、VSAN）', []],
+          ['3.1', 'Fibre Channel（fabric 初始化、port channel、FCID、CFS、zoning、FCNS、device alias、NPV 與 NPIV、VSAN）', ['l222']],
           ['3.2', '網路儲存系統與 NFS、iSCSI 的概念', ['l200']],
           ['3.3', '儲存交換器的軟體更新與影響（會不會中斷服務、EPLD）', []],
           ['3.4', '儲存網路的監控（SPAN、Nexus Dashboard）', ['l200']],

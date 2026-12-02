@@ -32,7 +32,7 @@ npm run build    # 輸出到 dist/
 | 1 家用網路 | 5 | 接線與 IP、交換器、DHCP、PPPoE / NAT / DNS、連接埠轉發與兩層 NAT |
 | 2 小型辦公室 | 6 | 固定 IP、VLAN、Trunk、跨 VLAN 路由、IOS 與 RouterOS 的撥接與 NAT |
 | 3 企業網路 | 7 | 防火牆政策與 DMZ、靜態路由、靜態 NAT 與位址池、hairpin、郵件、DNS 轉送器 |
-| 4 資料中心 | 10 | ToR 與 SVI、Spine-Leaf、光纖與收發器、Jumbo Frame、電力與 UPS、breakout、負載平衡器、vPC |
+| 4 資料中心 | 11 | ToR 與 SVI、Spine-Leaf、光纖與收發器、Jumbo Frame、電力與 UPS、breakout、負載平衡器、vPC、Fibre Channel |
 | 5 無線網路 | 7 | SSID 與加密、PoE 與頻道、訪客網路、頻道寬度與 DFS、6 GHz、入口網頁、mesh |
 | 6 網路安全 | 27 | DHCP Snooping、Port Security、ACL、DAI、802.1X、VLAN hopping、Private VLAN、ZBF、NGFW、DoS、DNSSEC、DoH 與沙箱、郵件過濾、Flowspec、MACsec 與 TrustSec |
 | 7 VPN 與廣域備援 | 19 | IPsec、SSL-VPN、雙線路備援、GRE / VTI / DMVPN、NAT-T、SD-WAN、MPLS L3VPN、Metro Ethernet |

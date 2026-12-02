@@ -48,7 +48,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 領域 | ✅ | 🟡 | ⬜ | ⏸ |
 | --- | --- | --- | --- | --- |
-| 1. 實體層與接線 | 14 | 0 | 0 | 0 |
+| 1. 實體層與接線 | 15 | 0 | 0 | 0 |
 | 2. 第二層：交換 | 17 | 0 | 0 | 0 |
 | 3. 第三層：路由 | 17 | 0 | 0 | 0 |
 | 4. IP 服務 | 16 | 0 | 0 | 0 |
@@ -64,7 +64,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **226** | **0** | **0** | **5** |
+| **合計** | **227** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -76,7 +76,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- |
 | VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
 | 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界）；Python 腳本的關卡 | 對應 ENCOR 1.3、6.1 與 CCIE 2.1；知識庫已經有文章 |
-| 資料中心 | EVPN 的 multi-site、帶 L3VNI 的主機路由；UCS 與 Intersight、Fibre Channel（VSAN、zoning、NPV）、ACI、Nexus Dashboard | VXLAN、EVPN、L3VNI 已經有（21-4、21-5、22-8）；後四項是 DCCOR 的運算、儲存網路與 ACI 條目 |
+| 資料中心 | EVPN 的 multi-site、帶 L3VNI 的主機路由；UCS 與 Intersight、ACI、Nexus Dashboard | VXLAN、EVPN、L3VNI、ESI 已經有（21-4、21-5、21-7、22-8）；後三項是 DCCOR 的運算與 ACI 條目 |
 | 工程品質 | 依章節延遲載入 | — |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
@@ -100,6 +100,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | MTU 與 Jumbo Frame | ✅ | 主機網卡的 MTU（`sudo ip link set eth0 mtu 9000`、網路設定分頁）、路由器的 `mtu` / `ip mtu`、Catalyst 2960 的 `system mtu jumbo`（存檔、重新開機才生效）、Catalyst 9300 的 `system mtu`、Nexus 每個埠的 `mtu`、ESXi 的 vSwitch 與 vmk MTU；交換器收到太大的訊框當成 giant 丟掉（計數器、不回 ICMP）；`show system mtu`、`show interfaces` 的 MTU 與 giants；Jumbo Frame 讓傳輸速率從 94% 提高到 98% | 4-4、7-6、22-1 |
 | err-disabled 自動復原 | ✅ | `errdisable recovery cause` / `interval`，見第 5 節 | 6-2、6-6 |
 | 機櫃與配線架視圖 | ✅ | 配線架（24 埠 Cat6）：被動元件，前後同一孔直接相通、對網路是透明的（交換器直接連到另一面的設備）、只接一面沒有燈號、整條通道（跳線 + 水平佈線）超過 100 公尺不通；「配線」分頁貼標籤、看前後各接到哪裡。機櫃立面圖（頂端列的「實體配置」）：42U、U1 在最下面，點設備再點空格裝上去、搬動、下架，自動上架（配線架與交換器在上、UPS 在最下面），桌上型設備放層板；檢查 UPS 的位置（太重要放下面）、每個機櫃佔 16 A PDU 的幾 %、跨機櫃的線。樓層平面圖：牆依材質上色、設備、線路依線材上色、機櫃的位置、5 GHz / 2.4 GHz 的訊號熱圖（含穿牆衰減），滑鼠移上去量那一點的訊號 | 10-14、22-6 |
+| Fibre Channel（儲存網路） | ✅ | 獨立於乙太網路的模型（engine/fc.js）：FC 的埠（32G、光纖）、MDS 交換器（VSAN、F / E / NP 埠、shutdown 預設）、主機的 HBA 與陣列的目標埠登入 (FLOGI)、FCID、同一個 VSAN 的 fabric 與 FCNS、ISL 兩端 VSAN 不同就 isolated；NPV（邊緣交換器把登入用 FDISC 轉給核心，核心要 feature npiv）；zoning（zone、zoneset、zoneset activate、default-zone permit、device-alias）；陣列的 LUN masking（igroup）；主機的 `multipath -ll`、`lsblk`、`/sys/class/fc_host`；MDS 的 CLI（`show flogi database`、`show fcns database`、`show zoneset active`、`show npv status` 等）、「Fibre Channel」分頁、主機的 HBA 卡片、陣列的 LUN 分頁 | 4-11 |
 
 ## 2. 第二層：交換
 
@@ -319,7 +320,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 功能 | 狀態 | 說明 | 關卡 |
 | --- | --- | --- | --- |
 | 用戶端 | ✅ | Dell OptiPlex 7010、Lenovo ThinkPad T14、ThinkPad X1 Carbon Gen 13（Wi-Fi 7）、Acer Aspire 5（舊的 Wi-Fi 5 筆電）、Apple iPhone 15、Zebra MC3200（舊型手持掃描器）、Advantech WISE-4250（2.4 GHz 的 IoT 閘道）、HP LaserJet Pro M404dn / M404dw | — |
-| 伺服器與儲存 | ✅ | Dell PowerEdge T150、PowerEdge R650、Synology DS224+ | 22-7 |
+| 伺服器與儲存 | ✅ | Dell PowerEdge T150、PowerEdge R650、R760（兩張 FC HBA）、Synology DS224+、NetApp AFF A400（FC 陣列）；FC 交換器 Cisco MDS 9148T、9132T | 22-7 |
 | Hub 與非網管交換器 | ✅ | NETGEAR EN104TP、TP-Link TL-SG105 / TL-SG108 | 1-1、8-15 |
 | 家用路由器與 AP | ✅ | ASUS RT-AX58U、Ubiquiti UniFi U6 Lite、U6 Enterprise（Wi-Fi 6E）、U7 Pro（Wi-Fi 7，2.5GbE） | 1-3、5-1 |
 | 路由器 | ✅ | Ubiquiti EdgeRouter X、Cisco ISR 4321 / 4331 | 2-5、2-6 |
@@ -401,14 +402,14 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 221 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 222 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
 | 1 家用網路 | 5 | 1-1 第一條網路線、1-2 換上交換器、1-3 自動發 IP、1-4 連上網際網路、1-5 連接埠轉發設好了，外面還是連不進來 |
 | 2 小型辦公室 | 6 | 2-1 辦公室開張、2-2 部門隔離、2-3 跨樓層、2-4 跨 VLAN 路由、2-5 換成光世代，路由器要自己撥接、2-6 路由器上得了網，電腦卻不行 |
 | 3 企業網路 | 7 | 3-1 守門員、3-2 總公司與分公司、3-3 對外伺服器群、3-4 十點以後進公司的人都上不了網、3-5 在公司裡打不開自己的網站，用手機 4G 卻可以、3-6 公司自己架了郵件伺服器，信卻寄不出也收不到、3-7 內部網站打得開，外面的全部打不開 |
-| 4 資料中心 | 10 | 4-1 機櫃上線、4-2 Spine-Leaf、4-3 跨棟連線、4-4 一開 Jumbo Frame，備份就卡住、4-5 光纖接好了，燈還是不亮、4-6 A 路的電一跳，機房就全黑了、4-7 新的 GPU 伺服器接不上、4-8 三台伺服器，有時候會壞掉、4-9 兩台 Nexus，一條線在睡覺、4-10 停電了，UPS 撐不到發電機 |
+| 4 資料中心 | 11 | 4-1 機櫃上線、4-2 Spine-Leaf、4-3 跨棟連線、4-4 一開 Jumbo Frame，備份就卡住、4-5 光纖接好了，燈還是不亮、4-6 A 路的電一跳，機房就全黑了、4-7 新的 GPU 伺服器接不上、4-8 三台伺服器，有時候會壞掉、4-9 兩台 Nexus，一條線在睡覺、4-10 停電了，UPS 撐不到發電機、4-11 新的資料庫伺服器看不到儲存 |
 | 5 無線網路 | 7 | 5-1 家裡的 Wi-Fi、5-2 辦公室基地台、5-3 訪客 Wi-Fi、5-4 下午的視訊會議一直斷、5-5 新筆電明明支援 Wi-Fi 6E、5-6 訪客連上 Wi-Fi，卻沒有跳出登入頁面、5-7 倉庫拉不到線 |
 | 6 網路安全 | 27 | 6-1 誰在發 IP？、6-2 不速之客、6-3 存取控制清單、6-4 管理介面加固、6-5 冒牌閘道、6-6 搶走根橋、6-7 你是誰？、6-8 偽裝成交換器、6-9 只開了 TCP、6-10 交換器變成了 Hub、6-11 跳進伺服器 VLAN 的封包、6-12 飯店的房間網路、6-13 星期一早上，有線網路全部登不進去、6-14 分公司只有一台路由器，也要當防火牆、6-15 上班時間有人在玩線上博弈、6-16 防火牆擋得住位址，擋不住應用程式、6-17 同事點了釣魚信的連結，還下載了「發票」、6-18 午休才開放的影音網站，晚上八點才打得開、6-19 網頁打得開，名稱卻查不到、6-20 稽核報告：設定檔裡的密碼看得一清二楚、6-21 網站沒有壞，卻沒有人連得上、6-22 線路被灌滿了、6-23 用 Google DNS 的客人打不開官網、6-24 DNS 過濾與防毒都開了，還是有漏網之魚、6-25 垃圾信過濾開了，釣魚信照樣進來、廠商的請款單卻不見了、6-26 這次被打的是不能停的 API、6-27 兩棟樓之間的光纖，經過別人的機房 |
 | 7 VPN 與廣域備援 | 19 | 7-1 站對站 VPN、7-2 在家上班、7-3 雙線路備援、7-4 三個據點，一個中心、7-5 線路燈還亮著、7-6 小檔案可以，大檔案卡住、7-7 兩個分公司的連線一下通一下斷、7-8 稽核報告：ERP 的內容在網路上看得到、7-9 每加一個網段就要改兩邊的 ACL、7-10 門市之間的監視器畫面、7-11 新分公司在共享辦公室裡、7-12 換了主機板電池，VPN 就起不來了、7-13 下午一塞車，電話就斷斷續續、7-14 換成 MPLS 專線之後，分公司和總公司互相看不到、7-15 離職的同事還連得上 VPN、7-16 專線拉好了，兩邊卻不通、7-17 多拉一條備援，兩邊一起停擺、7-18 兩家客戶，同一組位址、7-19 連上 VPN 就不能上網 |
@@ -503,6 +504,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 49 | GLBP 的權重（weighted、weighting track、lower / upper 門檻）；FortiGate 叢集：heartbeat 經過交換器、保留的管理介面、Active-Active 與 Threat Protection 的上限 | 8-16、8-17 | 「還可以做的」高可用的前兩項；兩關都是「備援設好了，壞的時候卻沒照預期」 |
 | 50 | 三相 PDU 的每一相電流與插座、八卡 GPU 節點（Dell XE9680，八條 rail、六個電源供應器） | 22-9 | 「還可以做的」高可用的最後一項（逐個插座的電流）與資料中心的八卡機型 |
 | 51 | EVPN 的 ESI 多重歸屬（ethernet-segment、system-mac、DF、split horizon、`show nve ethernet-segment`） | 21-7 | 「還可以做的」資料中心的第一項；vPC 之外的另一種雙歸，DCCOR 與實務上的新設計都用得到 |
+| 52 | Fibre Channel：VSAN、FLOGI / FCNS、zoning（zoneset activate）、NPV 與 NPIV、LUN masking；MDS 9148T / 9132T、FC HBA 的伺服器、NetApp AFF A400 | 4-11 | 「還可以做的」資料中心的 Fibre Channel；DCCOR 3.1 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 

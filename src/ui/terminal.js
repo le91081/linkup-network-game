@@ -24,6 +24,7 @@ import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
 import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
 import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js';
 import { IW_HELP, iwCmd } from './term-iw.js';
+import { fcHostCmd, FC_HOST_HELP, hasFc } from '../engine/fc.js';
 import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
 import { dockerDeliver } from '../engine/docker.js';
@@ -266,6 +267,7 @@ export function buildTerminal(ctx, body) {
       if ((dev.services || []).some((x) => x.proto === 'tcp')) KERN_HELP.forEach((x) => print(x, 'dim'));
       DNSX_HELP.forEach((x) => print(x, 'dim'));
       if (dev.ifaces.some((x) => x.bind.t === 'wlan')) print(IW_HELP, 'dim');
+      if (hasFc(dev)) print(FC_HOST_HELP, 'dim');
       if (isDnsServer(dev)) DNSX_SERVER_HELP.forEach((x) => print(x, 'dim'));
       if (dev.web && dev.web.acme) print('  sudo certbot certificates / sudo certbot renew [--dry-run]   Let\'s Encrypt 的憑證與續約（HTTP-01 要從網際網路連得到 TCP 80）', 'dim');
       if ((dev.apps || []).includes('api')) print('  curl -k -u 帳號:密碼 -H "Accept: application/yang-data+json" https://<IP>/restconf/data/…   呼叫 REST API（-X 方法、-d 內容、-i 顯示標頭）', 'dim');
@@ -366,6 +368,8 @@ export function buildTerminal(ctx, body) {
       nmcli(args, sudo);
     } else if (c === 'iw') {
       iwCmd(app.state, dev, args, print);
+    } else if (hasFc(dev) && fcHostCmd(app.state, dev, c, args, print)) {
+      // FC：multipath -ll、lsblk、/sys/class/fc_host
     } else if (c === 'timedatectl') {
       const off = !!(dev.clock && dev.clock.sync === false);
       if (args[0] === 'set-ntp') {

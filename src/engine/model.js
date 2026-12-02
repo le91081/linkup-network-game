@@ -4,11 +4,14 @@ import { parseIp } from './ip.js';
 import { newVpc } from './cloud.js';
 import { opticsOf, opticLink, rejectsOptic } from './optics.js';
 import { fecMismatch } from './fec.js';
+import { newFcSw } from './fc.js';
 
 const rj = (id, label = id, extra) => ({ id, label, media: 'rj45', ...extra });
 const sfp = (id, label = id) => ({ id, label, media: 'sfp' });
 const qsfp = (id, label = id) => ({ id, label, media: 'qsfp' });
 const qsfpdd = (id, label = id) => ({ id, label, media: 'qsfpdd' });
+/** Fibre Channel 的埠（32G，LC 光纖）：不是乙太網路，沒有 IP（engine/fc.js） */
+const fcp = (id, label = id) => ({ id, label, media: 'fc', speed: 32000, fc: true });
 /** 虛擬網卡：只能接在虛擬化主機的虛擬埠上 */
 const virt = (id, label = id) => ({ id, label, media: 'virt' });
 const seq = (n, f, from = 1) => Array.from({ length: n }, (_, i) => f(i + from));
@@ -19,6 +22,7 @@ export const MEDIA = {
   qsfp: { name: 'QSFP28', cable: '100G 光纖', color: 0x35d6c1 },
   qsfpdd: { name: 'QSFP-DD', cable: '400G 線材', color: 0x7ee0ff },
   virt: { name: '虛擬網卡', cable: '虛擬連線', color: 0xb48cff },
+  fc: { name: 'FC（32G SFP）', cable: '多模光纖', color: 0xff7eb6 },
 };
 
 /** 線材種類：最大傳輸距離（公尺）與適用的接頭 */
@@ -30,8 +34,8 @@ export const CABLES = {
   aec: { name: 'AEC 主動式銅纜', max: 7, media: ['qsfp', 'qsfpdd'], color: 0xff9f6b, watts: 5 },
   // 主動式光纜：兩端的光模組和光纖做死在一起，不用管接頭的清潔與極性
   aoc: { name: 'AOC 主動式光纜', max: 30, media: ['sfp', 'qsfp', 'qsfpdd'], color: 0x8fe3a2, watts: 7 },
-  mmf: { name: '多模光纖 (OM4) + SR 收發器', max: 300, media: ['sfp', 'qsfp', 'qsfpdd'], color: 0x35d6c1 },
-  smf: { name: '單模光纖 (OS2) + LR 收發器', max: 10000, media: ['sfp', 'qsfp', 'qsfpdd'], color: 0xf7e04a },
+  mmf: { name: '多模光纖 (OM4) + SR 收發器', max: 300, media: ['sfp', 'qsfp', 'qsfpdd', 'fc'], color: 0x35d6c1 },
+  smf: { name: '單模光纖 (OS2) + LR 收發器', max: 10000, media: ['sfp', 'qsfp', 'qsfpdd', 'fc'], color: 0xf7e04a },
   virtual: { name: '虛擬連線（主機內部）', max: Infinity, media: ['virt'], color: 0xb48cff },
 };
 export const cableKinds = (media) => Object.keys(CABLES).filter((k) => CABLES[k].media.includes(media));
@@ -311,6 +315,23 @@ export const CATALOG = {
     kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 9364C-GX',
     tagline: 'AI 後端的 Leaf / Spine · 64×100G QSFP28 · 支援動態負載平衡 (DLB)', ports: [...seq(64, (i) => qsfp('Eth1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
   },
+  // Fibre Channel：儲存網路的交換器（MDS）、有 FC HBA 的伺服器、FC 的儲存陣列
+  mds9148t: {
+    kind: 'fcswitch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco MDS 9148T',
+    tagline: '32G Fibre Channel 交換器（儲存網路）· 48 埠', ports: [...seq(48, (i) => fcp('fc1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
+  },
+  mds9132t: {
+    kind: 'fcswitch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco MDS 9132T',
+    tagline: '32G Fibre Channel 交換器 · 32 埠 · 常用在機櫃頂端當 NPV 邊緣交換器', ports: [...seq(32, (i) => fcp('fc1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
+  },
+  fcsrv: {
+    kind: 'host', shape: 'rack1u', vendor: 'Dell', title: 'Dell PowerEdge R760（兩張 32G FC HBA）',
+    tagline: '資料庫伺服器 · 2×25GbE + 兩張 Emulex LPe35002 FC HBA（Fabric A、B 各一）', ports: [sfp('eth0', '前端 eth0'), fcp('hba0', 'HBA 0（Fabric A）'), fcp('hba1', 'HBA 1（Fabric B）')],
+  },
+  fcarray: {
+    kind: 'host', shape: 'nas', vendor: 'NetApp', title: 'NetApp AFF A400',
+    tagline: '全快閃儲存陣列 · 兩個控制器，每個控制器一個 32G FC 目標埠接 Fabric A、一個接 Fabric B', ports: [rj('e0M', '管理 e0M'), fcp('0g', '控制器 A 0g'), fcp('0h', '控制器 A 0h'), fcp('1g', '控制器 B 0g'), fcp('1h', '控制器 B 0h')],
+  },
   n9332d: {
     kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 9332D-GX2B',
     tagline: '400G 的 Leaf / Spine · 32×400G QSFP-DD（可以拆成 4×100G）· 支援動態負載平衡 (DLB)', ports: [...seq(32, (i) => qsfpdd('Eth1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
@@ -382,13 +403,16 @@ export function makeDevice(model, id, o = {}) {
         d.phone = { vlan: '', tftp: '', pcPort: true };
         break;
       }
-      d.ifaces = d.ports.map((p) => iface(p.id, p.label, { t: 'port', port: p.id }));
+      d.ifaces = d.ports.filter((p) => !p.fc).map((p) => iface(p.id, p.label, { t: 'port', port: p.id })); // FC 的埠沒有 IP
       if (m.cam) d.cam = { nvr: '', mbps: 4 }; // 網路攝影機：影像送到哪一台 NVR、位元率
       if (m.ups) d.ups = { feed: '', ext: 0 }; // UPS：供應哪一路電（engine/power.js）、外接電池組
       if (m.wlan) d.ifaces.push(iface('wlan0', 'Wi-Fi', { t: 'wlan' }, { mode: 'dhcp', wifi: { ssid: '', pass: '' } }));
       break;
     case 'patch':
       d.patch = { labels: {} };
+      break;
+    case 'fcswitch':
+      d.fc = newFcSw(d.ports);
       break;
     case 'hub':
     case 'switch':

@@ -65,3 +65,4 @@
 - FortiGate 的安全檢查只有一個上限（Threat Protection），不分 IPS、防毒、SSL 解密各自的規格，也不看封包大小；Active-Active 依連線雜湊固定分一半給次要機，沒有權重設定（`weight`）與 CPU 使用率；heartbeat 只有一條（沒有多條 hbdev 的優先順序與 heartbeat 介面的 VLAN 標籤）。GLBP 的權重沒有 redirect / timeout 計時器，被接手的虛擬 MAC 不會因為逾時而被收回。
 - 三相 PDU 只有一個三相的輸入斷路器（沒有每一組插座各自的分路斷路器），插座固定 24 個、三相各 8 個；沒有指定插座的電源供應器當成平均分在三相上（舊的關卡照舊）。插座的電流用 230 V 算，不考慮功率因數。XE9680 滿載固定 8.2 kW（三個電源供應器就夠），沒有 GPU 的功率限制 (power capping)。
 - ESI 多重歸屬只做 LACP 身分、DF（VTEP 位址最小的成員，不分 VLAN）與 split horizon；沒有真的 Type-1 / Type-4 路由、aliasing 的負載分擔、core isolation（上行斷了把 ES 的埠關掉）與 ES 的一致性檢查。
+- Fibre Channel 只做登入、VSAN、fabric、zoning 與 LUN masking：沒有 FSPF 的路由、port channel 與 trunking（ISL 只能帶一個 VSAN）、buffer credit 與 slow drain、IVR、FCoE、port security 與 fabric binding、zone 的 enhanced mode 與 CFS 的鎖定；同一個 fabric 裡用的是第一台有生效中 zoneset 的交換器（實際上 activate 會發給整個 fabric）。主機看到的 LUN 只有一個多路徑裝置（mpatha），沒有 ALUA 的優先順序。

@@ -8977,6 +8977,39 @@ console.log('\nEVPN 的 ESI 多重歸屬：ethernet-segment、system-mac、DF �
   }
 }
 
+console.log('\nFibre Channel：VSAN、FLOGI / FCNS、zoning、NPV 與 NPIV、LUN masking');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { mdsSession, mdsShow, mdsConfig, pwwnOf, fcHostCmd } = await import('../src/engine/fc.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l222');
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const mds = (s, id, ...ls) => { const M = mdsSession(() => s.devices[id], () => s); const out = ['configure terminal', ...ls, 'end'].map((l) => M.exec(l).out.join('\n')).join('\n'); sim.recompute(s); settle(s); return out; };
+  const mp = (s) => { const out = []; fcHostCmd(s, s.devices.db, 'multipath', ['-ll'], (t) => out.push(t)); return out.join('\n'); };
+  {
+    const s = lv.setup(); settle(s);
+    ok(ev(s) === '000100' && /zoning 沒有讓它和陣列的目標埠在同一個生效中的 zone/.test(mp(s)) && /沒有 feature npiv/.test(mp(s)), '開場：Fabric A 的 zone 沒有生效、Fabric B 的核心沒有 NPIV，multipath -ll 是空的，原因寫在下面');
+    ok(/DB01_A/.test(mdsShow(s, s.devices.ma, 'zone vsan 10').join('\n')) && !/DB01_A/.test(mdsShow(s, s.devices.ma, 'zoneset active vsan 10').join('\n')), 'show zone 看得到 DB01_A，show zoneset active 裡沒有：zoneset 改了沒有重新 activate');
+    ok(/Waiting for FDISC response/.test(mdsShow(s, s.devices.mbe, 'npv status').join('\n')) && /Total number of flogi = 3\./.test(mdsShow(s, s.devices.mb, 'flogi database').join('\n')), 'NPV 的 ToR：主機的埠在等 FDISC；核心的 flogi 只有 NP 埠與陣列的兩個埠');
+    mds(s, 'ma', 'zoneset activate name ZS_FABRIC_A vsan 10');
+    ok(ev(s) === '100101' && (mp(s).match(/hba0 → /g) || []).length === 2, 'activate 之後 Fabric A 有兩條路徑（兩個控制器）；Fabric B 還是沒有（MDS-A 一停就全斷）');
+    mds(s, 'mb', 'feature npiv');
+    ok(ev(s) === '111111' && (mp(s).match(/ active ready running/g) || []).length === 4 && /（NPIV）/.test(mdsShow(s, s.devices.mb, 'flogi database').join('\n')), 'feature npiv：主機的 FDISC 被接受（核心的 flogi 多了一筆 NPIV），四條路徑、六個目標通過');
+    s.devices.st.luns[0].igroup = [pwwnOf(s.devices.db, 'hba1')]; settle(s);
+    ok(!/hba0 → /.test(mp(s)) && /hba1 → /.test(mp(s)), '陣列的 igroup 拿掉 HBA 0：zoning 對了，Fabric A 一樣看不到 LUN（LUN masking）');
+    ok(/% VSAN 99 不存在/.test(mds(s, 'ma', 'zone name X vsan 99')) && /pWWN 的格式/.test(mds(s, 'ma', 'zone name X vsan 10', 'member pwwn 12:34')), 'VSAN 不存在、pWWN 格式錯誤都會被拒絕');
+    mds(s, 'ma', 'vsan database', 'vsan 10 interface fc1/2', 'exit', 'zone default-zone permit vsan 10');
+    ok(lv.objectives[3].test(s) !== true && /zone default-zone permit vsan 10/.test(mdsConfig(s.devices.ma).join('\n')), 'default-zone permit：違反規範，running-config 也印得出來');
+  }
+  {
+    const s = lv.setup(); settle(s);
+    mds(s, 'mb', 'vsan database', 'vsan 30', 'vsan 30 interface fc1/31');
+    ok(/NP 上行在核心是 VSAN 30/.test(mp(s)), 'NP 上行在核心換到別的 VSAN：主機的登入轉不過去');
+    const s2 = lv.setup(); lv.solve(s2); settle(s2);
+    ok(ev(s2) === '111111', '解法：MDS-A 的 zoneset activate、MDS-B 的 feature npiv');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');
