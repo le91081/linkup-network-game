@@ -9274,6 +9274,62 @@ console.log('\nCisco UCS：Fabric Interconnect、服務設定檔、集區、vNIC
   }
 }
 
+console.log('\nCisco SD-WAN：控制連線、錯誤碼、BFD、OMP、服務 VPN 的 overlay（7-20）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { serialOf } = await import('../src/engine/csdwan.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l227');
+  const fresh = () => {
+    const s = lv.setup(); settle(s);
+    const sessions = new Map();
+    const sess = (dv) => { if (!sessions.has(dv)) { sessions.set(dv, iosSession(() => s.devices[dv], () => s)); sessions.get(dv).exec('enable'); } return sessions.get(dv); };
+    const cli = (dv, lines) => lines.flatMap((l) => { const out = []; const r = iosRun({ state: s }, dv, sess(dv), l, (x) => out.push(x)); if (r && r.changed) settle(s); return out; }).join('\n');
+    const ev = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+    const ping = (from, ip) => transact(s, from, { proto: 'icmp', dst: parseIp(ip) });
+    const valid = () => { s.devices.mgr.sdwc.edges.find((x) => x.serial === serialOf(s.devices.b3)).state = 'valid'; sim.recompute(s); settle(s); };
+    return { s, cli, ev, ping, valid, prompt: (dv) => sess(dv).prompt() };
+  };
+  {
+    const { s, cli, ev, ping, valid, prompt } = fresh();
+    const hist = cli('b3', ['show sdwan control connection-history']), rt = cli('hq', ['show ip route vrf 10']);
+    ok(LEVELS.filter((l) => l.chapter === 7).indexOf(lv) === LEVELS.filter((l) => l.chapter === 7).length - 1 && ev() === '00000' && /^vbond +dtls +0\.0\.0\.0 +100\.64\.10\.10 .* tear_down +NOERR +CTORGNMMIS$/m.test(hist)
+      && /^m +10\.11\.0\.0\/24 \[251\/0\] via 10\.255\.255\.11, \d\d:\d\d:\d\d, Sdwan-system-intf$/m.test(rt) && /m - OMP/.test(rt) && ping('pc1', '10.1.0.10').ok,
+    '7-20 開場：Branch-3 的 organization-name 大小寫不對（CTORGNMMIS）；HQ 與 Branch-1 已經上線，總部的 VPN 10 有 code m 的 OMP 路由，Branch-1 連得到總部');
+    cli('b3', ['configure terminal', 'system']);
+    const p1 = prompt('b3');
+    cli('b3', ['organization-name LinkUp-Lab', 'exit', 'sdwan', 'interface GigabitEthernet0/0/0']);
+    const p2 = prompt('b3');
+    cli('b3', ['end']);
+    const c2 = cli('b3', ['show sdwan control connections']);
+    valid();
+    const c3 = cli('b3', ['show sdwan control connections']), b3 = cli('b3', ['show sdwan bfd sessions']), r3 = ping('pc3', '10.1.0.10');
+    ok(p1 === 'Branch-3(config-system)#' && p2 === 'Branch-3(config-interface-GigabitEthernet0/0/0)#' && /CRTREJSER —— 序號 \S+ 在 SD-WAN Manager 的清單裡是 staging/.test(c2)
+      && /^vsmart +dtls +10\.255\.255\.102/m.test(c3) && /^vmanage +dtls/m.test(c3) && /^10\.255\.255\.1 +1 +up +biz-internet/m.test(b3) && /^10\.255\.255\.11 +11 +up/m.test(b3) && !r3.ok && ev() === '01100',
+    'organization-name 改對 → CRTREJSER（Manager 的清單裡還是 staging）→ 改成 valid：三種控制連線、兩條 BFD 都起來；可是 LAN 在 VPN 0，還是不通');
+    cli('b3', ['configure terminal', 'interface GigabitEthernet0/0/1', 'vrf forwarding 10', 'ip address 10.13.0.1 255.255.255.0', 'end']);
+    const r4 = ping('pc3', '10.1.0.10'), omp = cli('hq', ['show sdwan omp routes']);
+    s.answers = { first: 'val' };
+    ok(r4.ok && r4.log.some((l) => /外層 192\.0\.2\.2 → 203\.0\.113\.2（對面的 TLOC，color biz-internet）/.test(l.text)) && r4.log.some((l) => /HQ-Edge 拆開 IPsec：VPN 10/.test(l.text))
+      && /^10 +10\.13\.0\.0\/24 +10\.255\.255\.13 +C,I,R/m.test(omp) && ev() === '11111',
+    'LAN 放進 VPN 10：OMP 發布 10.13.0.0/24，封包包進 IPsec 從 Branch-3 的 TLOC 送到 HQ 的 TLOC，五個目標通過');
+    cli('b3', ['configure terminal', 'sdwan', 'interface GigabitEthernet0/0/0', 'tunnel-interface', 'color mpls restrict', 'end']);
+    const b5 = cli('b3', ['show sdwan bfd sessions']);
+    ok(!ping('pc3', '10.1.0.10').ok && /color restrict 對不上/.test(b5), 'Branch-3 改成 color mpls restrict：和 biz-internet 的 TLOC 不建通道，又不通了');
+  }
+  {
+    const { cli } = fresh();
+    cli('b3', ['configure terminal', 'system', 'organization-name LinkUp-Lab', 'vbond 100.64.10.99', 'end']);
+    const a = cli('b3', ['show sdwan control connection-history']);
+    cli('b3', ['configure terminal', 'system', 'vbond 100.64.10.10', 'system-ip 10.255.255.11', 'end']);
+    const b = cli('b3', ['show sdwan control connections']);
+    const e = cli('pc1', ['show sdwan control connections']);
+    ok(/DCONFAIL/.test(a) && /DTLS 連不到 100\.64\.10\.99/.test(a) && /(CRTREJSER|SYSIPCHNG)/.test(b) && /Invalid input/.test(e), '錯誤碼：vbond 寫錯是 DCONFAIL；不是 Edge 的設備沒有 show sdwan');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

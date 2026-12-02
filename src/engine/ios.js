@@ -23,6 +23,7 @@ import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqP
 import { CTS_PROMPT, CTS_HELP, CTS_UP, ctsCommands, ctsLines, ctsPortLines } from './cts.js';
 import { TEL_PROMPT, TEL_HELP, TEL_UP, telCommands, telLines } from './nxtel.js';
 import { MS_PROMPT, MS_HELP, msCommands, msGlobalLines, msPortLines } from './nxmsite.js';
+import { SDW_PROMPT, SDW_HELP, SDW_UP, sdwCommands, sdwSystemLines, sdwLines } from './csdwan.js';
 import { NXE_PROMPT, NXE_HELP, nxeCommands, nxeLines } from './nxecmp.js';
 import { NXV_PROMPT, NXV_HELP, NXV_UP, nxvCommands, nxvFeatureOff, nveLines } from './nxvxlan.js';
 import { NXEV_PROMPT, NXEV_HELP, NXEV_UP, NXEV_EXIT, nxevCommands, evpnLines, bgpEvpnLines, nbrEvpnLines } from './nxevpn.js';
@@ -146,6 +147,7 @@ const PROMPT = {
   ...CTS_PROMPT,
   ...TEL_PROMPT,
   ...MS_PROMPT,
+  ...SDW_PROMPT,
   ...NXE_PROMPT,
   ...NXV_PROMPT,
   ...NXEV_PROMPT,
@@ -598,6 +600,7 @@ const HELP = {
   ...CTS_HELP,
   ...TEL_HELP,
   ...MS_HELP,
+  ...SDW_HELP,
   ...NXE_HELP,
   ...NXV_HELP,
   ...NXEV_HELP,
@@ -797,6 +800,8 @@ export function iosSession(getDev, getState, who = null) {
   const TEL = telCommands({ dev, err, S, enter: (m, c) => enter(m, c) });
   // VXLAN EVPN multi-site 的 Border Gateway（指令表在 nxmsite.js）
   const MS = msCommands({ dev, err, enter: (m, c) => enter(m, c), each: (fn) => each(fn) });
+  // Cisco SD-WAN 的 WAN Edge：system、sdwan（指令表在 csdwan.js）
+  const SDW = sdwCommands({ dev, err, S, enter: (m, c) => enter(m, c) });
   // NX-OS 的 ECMP：ip load-sharing 與 hardware profile dlb（指令表在 nxecmp.js）
   const NXE = nxeCommands({ dev, err, enter: (m, c) => enter(m, c) });
   // NX-OS 的維護模式（GIR）：system mode maintenance 與 BGP 的 isolate（指令表在 nxgir.js）
@@ -1677,6 +1682,7 @@ export function iosSession(getDev, getState, who = null) {
     ...CTS.config,
     ...TEL.config,
     ...MS.config,
+    ...SDW.config,
     ...NXE.config,
     ...GIR.config,
     ...NXV.config,
@@ -3374,6 +3380,7 @@ export function iosSession(getDev, getState, who = null) {
     ...CTS.sub,
     ...TEL.sub,
     ...MS.sub,
+    ...SDW.sub,
     ...NXE.sub,
     ...NXV.sub,
     ...NXEV.sub,
@@ -5053,6 +5060,7 @@ export function iosSession(getDev, getState, who = null) {
     if (match(tok, 'exit') && (S.mode === 'nxbgpnbr' || S.mode === 'nxbgpaf')) { S.mode = 'bgp'; S.cur = null; return done(false); }
     if (match(tok, 'exit') && NXQ_UP[S.mode]) { const [pm, pc] = NXQ_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && CTS_UP[S.mode]) { const [pm, pc] = CTS_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
+    if (match(tok, 'exit') && SDW_UP[S.mode]) { const [pm, pc] = SDW_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && TEL_UP[S.mode]) { const [pm, pc] = TEL_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && NXV_UP[S.mode]) { const [pm, pc] = NXV_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && NXEV_EXIT[S.mode]) { const [pm, pc] = NXEV_EXIT[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
@@ -5547,7 +5555,7 @@ export function iosSession(getDev, getState, who = null) {
   return {
     exec,
     complete,
-    prompt: () => ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? 'rommon 1 >' : S.pending ? '' : hostName(dev()) + (inMaint(dev()) ? '(maint-mode)' : '') + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : PROMPT[S.mode])),
+    prompt: () => ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? 'rommon 1 >' : S.pending ? '' : hostName(dev()) + (inMaint(dev()) ? '(maint-mode)' : '') + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : typeof PROMPT[S.mode] === 'function' ? PROMPT[S.mode](S.cur, dev()) : PROMPT[S.mode])),
     get pending() { return S.pending; },
     help: () => HELP[S.mode] || [],
     get mode() { return S.mode; },
@@ -5627,6 +5635,7 @@ function aaaTop(dev) {
 export function runningConfig(state, dev) {
   const o = ['Building configuration...', '', '!', `hostname ${hostName(dev)}`, '!'];
   if (isStack(dev)) o.push(...dev.stack.members.map((m) => `switch ${m.num} provision c9300-24t`), '!'); // 堆疊：每台成員的型號
+  o.push(...sdwSystemLines(dev)); // SD-WAN 的 WAN Edge：system 區塊
   // NX-OS：feature 與 vPC domain
   const feats = Object.keys(dev.features || {}).filter((k) => dev.features[k]).sort();
   if (dev.nvEvpn) o.push('nv overlay evpn');
@@ -6394,6 +6403,7 @@ export function runningConfig(state, dev) {
       ...(et != null && et !== 600 ? [` exec-timeout ${Math.floor(et / 60)} ${et % 60}`] : []), ...(m.vtyPriv != null ? [` privilege level ${m.vtyPriv}`] : []), ...(m.vtyPass ? [` password ${pw(m.vtyPass, m.vtyPassEnc ?? true)}`] : []),
       ...(dev.aaa && dev.aaa.on && (m.vtyAuthList || Object.keys(dev.aaa.authn || {}).length) ? (m.vtyAuthList ? [` login authentication ${m.vtyAuthList}`] : []) : [m.vtyLogin === 'local' ? ' login local' : m.vtyLogin === 'none' ? ' no login' : ' login']));
   }
+  o.push(...sdwLines(dev)); // SD-WAN 的 WAN Edge：sdwan 區塊（tunnel-interface、omp）
   o.push('!', 'end');
   return o;
 }

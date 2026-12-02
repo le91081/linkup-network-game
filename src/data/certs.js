@@ -305,7 +305,7 @@ export const CERTS = [
       {
         name: '2.0 軟體定義的基礎架構 · 25%', items: [
           ['2.1', 'Cisco SD-Access：underlay 與 overlay、Fabric 的角色、分段、與傳統網路的交界', []],
-          ['2.2', 'Cisco SD-WAN：控制器、WAN Edge 的部署、設定範本、本地與集中式政策', []],
+          ['2.2', 'Cisco SD-WAN：控制器、WAN Edge 的部署、設定範本、本地與集中式政策', ['l227']],
         ],
       },
       {

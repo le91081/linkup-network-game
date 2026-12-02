@@ -54,6 +54,18 @@ export const WAN = [
     see: ['ip-sla', 'pbr', 'qos'],
   },
   {
+    id: 'cisco-sdwan', t: 'Cisco Catalyst SD-WAN', en: 'Cisco Catalyst SD-WAN (Viptela)', cat: 'wan', keys: ['Cisco SD-WAN', 'Catalyst SD-WAN', 'vBond', 'vSmart', 'vManage', 'OMP', 'TLOC', 'system-ip', 'WAN Edge'], tags: ['Cisco SD-WAN', 'OMP', 'TLOC', 'WAN Edge'],
+    sum: 'Cisco 的 SD-WAN：控制器（Validator、Controller、Manager）集中管理每個據點的 WAN Edge。Edge 之間在任何線路上建 IPsec 通道，路由用 OMP 交換，政策從控制器統一下發。',
+    body: [
+      '三種控制器：Validator（vBond）是門口的守衛，WAN Edge 上線時第一個連它，驗證憑證的 organization-name 與序號（要在 Manager 的清單裡、而且是 valid），再告訴 Edge 其他控制器在哪裡，也協助 NAT 穿越。Controller（vSmart）是 OMP 的中心，收每台 Edge 的路由與 TLOC，再依政策發給其他 Edge。Manager（vManage）是圖形介面、範本與監控。控制連線都是 DTLS（UDP 12346）。',
+      'TLOC（transport locator）= system-ip + color + encapsulation，是一台 Edge 在一種線路上的端點。Edge 之間每一對 TLOC 用 BFD 檢查、建 IPsec 通道；color 加上 restrict 就只和同色的 TLOC 建通道（例如 MPLS 只和 MPLS）。OMP 把服務 VPN 的網段送到 Controller，再發給其他 Edge：路由表裡是 code m，下一站是對面的 system-ip。',
+    ],
+    fig: { type: 'table', head: ['VPN', '用途', 'IOS XE 的寫法'], rows: [['VPN 0', '傳輸：網際網路、MPLS 的 WAN 介面（TLOC 在這裡）', '全域的路由表'], ['VPN 512', '帶外管理', 'vrf Mgmt-intf'], ['VPN 1 – 511…', '服務：分公司的 LAN、伺服器', 'vrf definition 10 + vrf forwarding 10']] },
+    pit: ['organization-name 大小寫不同：Validator 拒絕（CTORGNMMIS）。', '序號沒有上傳到 Manager，或還是 staging：Validator 拒絕（CRTREJSER）。', 'LAN 介面留在 VPN 0：OMP 不會發布，別的據點學不到。', 'color restrict 的兩端顏色不同：那一對 TLOC 不會建通道。', 'system-ip 重複：控制連線一直斷。'],
+    cmd: [{ v: 'IOS XE（controller mode）', c: ['system', ' system-ip 10.255.255.13', ' site-id 13', ' organization-name LinkUp-Lab', ' vbond 100.64.10.10', 'sdwan', ' interface GigabitEthernet0/0/0', '  tunnel-interface', '   encapsulation ipsec', '   color biz-internet', '', 'show sdwan control connections', 'show sdwan control connection-history', 'show sdwan control local-properties', 'show sdwan bfd sessions', 'show sdwan omp routes', 'show ip route vrf 10'] }],
+    see: ['sdwan', 'ipsec', 'vrf', 'mpls'],
+  },
+  {
     id: 'mpls', t: 'MPLS L3VPN', en: 'MPLS Layer 3 VPN', cat: 'wan', keys: ['MPLS', 'L3VPN', 'MPLS VPN', 'LDP', 'mpls ip', 'route-target', 'VPNv4', 'RD', 'PE', 'CE', 'P 路由器'], tags: ['MPLS', 'L3VPN', 'route-target', 'VPNv4', 'LDP', 'allowas-in', 'as-override', 'extranet'],
     sum: '電信業者的骨幹替每個客戶開一個 VRF：客戶的路在 PE 之間用 MP-BGP（VPNv4）交換，封包貼著標籤穿過骨幹，不同客戶的位址可以重疊。',
     body: [

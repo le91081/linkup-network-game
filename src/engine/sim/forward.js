@@ -1,5 +1,6 @@
 // 封包轉送：服務、ACL、NAT、防火牆政策、交給本機的服務、逐站轉送、連線表、廣播的波形
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
+import { isEdge, tlocsOf } from '../csdwan.js';
 import { BCAST, countGiant, debugOf, flowTraceStart, onHop } from '../wire.js';
 import { sdwanPick, zoneHas, isMember, ZONE } from '../sdwan.js';
 import { CATALOG } from '../model.js';
@@ -369,6 +370,8 @@ function deliver(dev, inIf, pkt) {
   if (pkt.reply || pkt.icmpErr) return ok;
   const PROTO = pkt.proto.toUpperCase();
   // BGP：只接受設定成鄰居的那個位址連進來的 TCP 179
+  // Cisco SD-WAN：TLOC（sdwan 底下設了 tunnel-interface 的 WAN 介面）收 DTLS / BFD / IPsec（UDP 12346）
+  if (pkt.proto === 'udp' && pkt.dport === 12346 && isEdge(dev)) return tlocsOf(dev).some((x) => x.up && x.ip === pkt.dst) ? ok : no(`${dev.name} 的 ${fmtIp(pkt.dst)} 不是 TLOC：WAN 介面要在 sdwan 底下設 tunnel-interface（encapsulation ipsec）`);
   if (pkt.proto === 'tcp' && pkt.dport === 179) return bgpAccepts(dev, pkt.src) ? ok : no(`${dev.name} 沒有把 ${fmtIp(pkt.src)} 設成 BGP 鄰居，拒絕了 TCP 179 的連線`);
   if (dev.kind === 'internet') {
     const h = dev.inet.hosts.find((x) => parseIp(x.ip) === pkt.dst);
@@ -686,6 +689,21 @@ export function forward(state, ctx, startId, pkt) {
       dev = pe;
       inIf = { id: 'l3vni:' + rv.name, label: `nve1（L3VNI ${L.vni}）`, vrf: rv.name, bind: { t: 'nve' }, rt: { ip: L.nh, vips: [], link: true } };
       log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 拆開 VXLAN：VNI ${L.vni} 是 VRF ${rv.name} 的 L3VNI，用 ${rv.name} 的路由表繼續轉送` });
+      continue;
+    }
+    // Cisco SD-WAN：OMP 學到的路（code m），封包包進 IPsec（UDP 12346）走 VPN 0 的 underlay 到對面 Edge 的 TLOC，在那裡拆開、用同一個 VPN 繼續查
+    if (route.sdw && !pkt.sdw) {
+      const L = route.sdw, pe = state.devices[L.dev];
+      if (!pe) return drop(`${dev.name}：OMP 路由的 Edge 不存在`);
+      log.push({ dev: dev.id, kind: 'vpn', text: `SD-WAN：VPN ${vrfNow} 往 ${fmtIp(pkt.dst)} 的路是 ${pe.name}（system-ip ${L.sysIp}）用 OMP 發布的。封包包進 IPsec（UDP 12346），外層 ${fmtIp(L.src)} → ${fmtIp(L.tloc)}（對面的 TLOC，color ${L.color}），走 VPN 0 的 underlay` });
+      const r = forward(state, ctx, dev.id, { proto: 'udp', src: L.src, dst: L.tloc, sport: 12346, dport: 12346, ttl: 255, reply: pkt.reply, outer: true, len: ipLen(pkt) + IPSEC_OVERHEAD,
+        sdw: { vrf: vrfNow, inner: { proto: pkt.proto, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply } } });
+      if (!r.ok) return r;
+      if (r.dev !== pe.id) return drop(`SD-WAN 的 IPsec 封包到了 ${state.devices[r.dev].name}，不是 ${pe.name}`);
+      if (!(pe.vrfs || {})[vrfNow]) return drop(`${pe.name} 收到 VPN ${vrfNow} 的封包，但它沒有這個 VPN：丟掉`);
+      dev = pe;
+      inIf = { id: 'sdw:' + vrfNow, label: `SD-WAN 通道（VPN ${vrfNow}）`, vrf: vrfNow, bind: { t: 'sdw' }, rt: { ip: L.tloc, vips: [], link: true } };
+      log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 拆開 IPsec：VPN ${vrfNow}，用它的路由表繼續轉送` });
       continue;
     }
     const outIf = route.iface;

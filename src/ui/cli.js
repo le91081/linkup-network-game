@@ -2,6 +2,7 @@
 import { esOf, esMembers } from '../engine/vpc.js';
 import { macsecSummaryLines, mkaSessionLines, sgtMapLines, permLines, counterLines } from '../engine/cts.js';
 import { showTelTransport, showTelCollector, telLines } from '../engine/nxtel.js';
+import { sdwShow } from '../engine/csdwan.js';
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, parseMask, netOf } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, net6 } from '../engine/ip6.js';
@@ -1005,6 +1006,12 @@ const SHOW = {
   'show system config reload-pending': (st, d) => showReloadPending(st, d),
   'show system mode': (st, d) => showSystemMode(st, d),
   'show nve peers': (st, d) => showNvePeers(st, d),
+  // Cisco SD-WAN 的 WAN Edge
+  'show sdwan control connections': (st, d) => sdwShow(st, d, 'control connections'),
+  'show sdwan control connection-history': (st, d) => sdwShow(st, d, 'control connection-history'),
+  'show sdwan control local-properties': (st, d) => sdwShow(st, d, 'control local-properties'),
+  'show sdwan bfd sessions': (st, d) => sdwShow(st, d, 'bfd sessions'),
+  'show sdwan omp routes': (st, d) => sdwShow(st, d, 'omp routes'),
   // model-driven telemetry：送給收集器（Nexus Dashboard）的每一條連線
   'show telemetry transport': (st, d) => showTelTransport(st, d, false),
   'show telemetry transport detail': (st, d) => showTelTransport(st, d, true),
@@ -1448,7 +1455,7 @@ const ROUTE_CODES = ['Codes: L - local, C - connected, S - static, R - RIP, M - 
   '       i - IS-IS, su - IS-IS summary, L1 - IS-IS level-1, L2 - IS-IS level-2',
   '       ia - IS-IS inter area, * - candidate default, U - per-user static route',
   '       o - ODR, P - periodic downloaded static route, H - NHRP, l - LISP',
-  '       + - replicated route, % - next hop override', ''];
+  '       + - replicated route, % - next hop override, m - OMP', ''];
 /** A / B / C 類的主網段長度 */
 const classBits = (net) => { const a = net >>> 24; return a < 128 ? 8 : a < 192 ? 16 : 24; };
 /** 路由存在多久：一天以內 hh:mm:ss，再久就是 1d02h */
@@ -1485,6 +1492,7 @@ const routeTail = (st, r) => {
   if (r.type === 'B' && r.leakVrf && r.via == null) return `is directly connected, ${rtAge(st, r)}, ${longIf(r.iface.label)}`;
   if (r.type === 'B') return `[${r.ad}/${r.metric}] via ${fmtIp(r.bnh ?? r.via)}${r.leakVrf ? ` (${r.leakVrf})` : ''}, ${rtAge(st, r)}${r.vx3 ? `, segid: ${r.vx3.vni}${r.vx3.asym ? ' (Asymmetric)' : ''} tunnelid: 0x${(r.vx3.nh >>> 0).toString(16)} encap: VXLAN` : ''}`; // BGP 的下一站要再查一次路由表（遞迴），所以不寫介面
   if (r.type === 'H') return `${m}, ${rtAge(st, r)}, ${longIf(r.iface.label)}`;
+  if (r.type === 'm') return `[${r.ad}/${r.metric}] via ${r.sdw.sysIp}, ${rtAge(st, r)}, Sdwan-system-intf`; // SD-WAN 的 OMP：下一站是對面 Edge 的 system-ip
   if (r.type === 'R') return `${m}, ${hms(r.ripAge || 0)}, ${longIf(r.iface.label)}`; // RIP：距離上一次收到更新的時間（每 30 秒歸零）
   if (r.via == null && r.iface) return `is directly connected, ${longIf(r.iface.label)}`; // ip route … Tunnel0：只寫出口介面
   return r.exitIf && r.iface ? `${m}, ${longIf(r.iface.label)}` : m; // 靜態路由只寫下一站；有寫出口介面的才印介面

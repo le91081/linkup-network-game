@@ -21,6 +21,7 @@ export const KB_CONTEXT = {
   DF: [{ need: /ESI|ethernet-segment|designated|多重歸屬|ES 的|同一個 ES/ }], // EVPN 的 designated forwarder，不是 IP 的 Don't Fragment // 郵件的 Sender Policy Framework，不是 OSPF 的最短路徑演算法
   VIP: [{ when: /BGW|Border Gateway|multisite|multi-site|站點|loopback100/, to: 'evpn' }, { when: /負載平衡|virtual server|BIG-IP|pool|健康檢查/, to: 'lb' }], // multi-site 的 BGW 共用的位址；負載平衡器的虛擬位址；都不是 FortiGate 的 VIP（連接埠轉發）
   'Border Gateway': [{ not: /Protocol/ }], // multi-site 的 Border Gateway，不是 BGP 的全名
+  'SD-WAN': [{ when: /Cisco|Catalyst|vBond|vSmart|vManage|Validator|OMP|TLOC|WAN Edge|system-ip/, to: 'cisco-sdwan' }, { tag: /Cisco SD-WAN/, to: 'cisco-sdwan' }], // Cisco 的 SD-WAN（控制器、OMP），不是 FortiGate 的 SD-WAN 成員與 SLA
   dBm: [{ when: /光功率|收發器|光纖|Rx|Tx|靈敏度/, to: 'transceiver' }], // 光功率的單位，不是 Wi-Fi 的訊號強度
   // ── 剛好是另一個詞的一部分
   重分配: [{ not: /權重分配/ }], // GLBP 的 weighted：依權重分配

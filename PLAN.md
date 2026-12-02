@@ -53,7 +53,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 3. 第三層：路由 | 17 | 0 | 0 | 0 |
 | 4. IP 服務 | 16 | 0 | 0 | 0 |
 | 5. 網路安全 | 22 | 0 | 0 | 0 |
-| 6. VPN 與廣域網路 | 13 | 0 | 0 | 0 |
+| 6. VPN 與廣域網路 | 14 | 0 | 0 | 0 |
 | 7. 無線網路 | 12 | 0 | 0 | 0 |
 | 8. IPv6 | 10 | 0 | 0 | 0 |
 | 9. 高可用 | 16 | 0 | 0 | 0 |
@@ -64,7 +64,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **231** | **0** | **0** | **5** |
+| **合計** | **232** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -74,7 +74,6 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
-| VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
 | 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界） | 對應 ENCOR 1.3 與 CCIE 2.1；知識庫已經有文章 |
 | 資料中心 | Intersight 與 UCS X 系列、ACI | UCS Manager 的刀鋒與服務設定檔（4-12）、VXLAN、EVPN（主機路由、ESI、multi-site）、L3VNI、Nexus Dashboard 已經有；這兩項是 DCCOR 2.3 與 ACI 的條目 |
 | 工程品質 | 依章節延遲載入 | — |
@@ -209,6 +208,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | NAT-T | ✅ | NAT-D 從 IKE 的來源位址偵測 NAT，兩端都開著時 IKE 與 ESP 改走 UDP 4500（NAT 設備保留轉換，總公司主動連過去也通）；關掉 NAT-T 時 ESP 被 PAT 丟掉；對端要指向 NAT 之後的位址；ACL 要放 UDP 4500。NAT keepalive 與轉換逾時沒有模擬 | 7-11 |
 | GRE、IOS VTI、DMVPN | ✅ | Tunnel 介面（`tunnel source / destination / mode / key`、keepalive）、line protocol 看外層的路由、recursive routing 的暫停與 flapping、OSPF 的 cost 1000 與 point-to-point；`tunnel protection ipsec profile`（GRE over IPsec、VTI 的 line protocol 跟著 SA）；DMVPN 的 NHRP 註冊、multicast 複製、phase 2 的解析與 spoke 之間的動態 IPsec、phase 3 的 redirect / shortcut（H 路由）。沒有 OSPF point-to-multipoint、FortiGate 的 IPsec 介面模式、DMVPN 在 NAT 後面 | 7-7 – 7-10、9-8 |
 | 多站台 | ✅ | Hub-and-Spoke（7-4：分公司之間在總公司解密再加密、VPN → VPN 政策、加密範圍與 NAT 例外）；DMVPN 的 spoke 之間動態建立通道（7-10） | 7-4 |
+| Cisco SD-WAN | ✅ | 控制器（Validator、Controller、Manager）與 controller mode 的 Catalyst 8300：`system`（system-ip、site-id、organization-name、vbond）、`sdwan` → WAN 介面的 `tunnel-interface`（encapsulation ipsec、color [restrict]、allow-service）、`omp`；控制連線真的用 DTLS（UDP 12346）連 Validator，驗證 organization-name 與 Manager 清單裡的序號（valid / staging / invalid），失敗用真的錯誤碼（DCONFAIL、CTORGNMMIS、CRTREJSER、SYSIPCHNG）；TLOC 之間的 BFD；OMP 只發布服務 VPN（VRF）的網段，路由表是 code m、AD 251，封包包進 IPsec 走 VPN 0 到對面的 TLOC；`show sdwan control connections / connection-history / local-properties`、`show sdwan bfd sessions`、`show sdwan omp routes`；Manager 的 WAN Edge 清單與控制連線的狀態。沒有政策、範本推送、NAT 穿越 | 7-20 |
 | SD-WAN | ✅ | FortiGate：成員與 virtual-wan-link 區域（被政策使用中的介面不能加入、政策的目的介面要寫 virtual-wan-link）、效能 SLA（從 ISP 線路的延遲、抖動、遺失量測，線路斷了判定 dead）、SD-WAN 規則（手動、SLA、最佳品質；沒有符合的依來源分散）；圖形介面的「SD-WAN」分頁、`config system sdwan`（含巢狀的 sla）、`diagnose sys sdwan health-check / service`；ISP 線路的品質也算進語音的 MOS | 7-13 |
 | 專線、MPLS、Metro Ethernet | ✅ | MPLS L3VPN 的觀念關卡：業者的 PE 與客戶的 CE 跑 eBGP，每個據點同一個 AS 被當成 AS_PATH 迴圈，`allowas-in` / `as-override`；Metro Ethernet 的 E-Line（業者的設備，「專線資訊」：EPL 整個埠透通 / EVPL 依 CE-VLAN 對應 EVC、MTU 1522；EVPL 不帶標籤的訊框丟掉，路由器用 dot1Q 子介面）；E-LAN（EP-LAN，多點；業者預設丟掉客戶的 BPDU，客戶自己的備援線變成 STP 看不見的迴圈；「專線資訊」向業者申請 L2PT 之後 BPDU 透通，STP 擋下一條）；業者的骨幹：PE 的 VRF 與 RD、`route-target import / export / both`、骨幹的 `mpls ip`（LDP 鄰居要兩端都開）、PE 之間的 MP-BGP（`address-family vpnv4`、`activate` 自動帶 extended community，拿掉的話 RT 不見、收到也不匯入）、`address-family ipv4 vrf` 的 `redistribute connected / static`；VPN 封包貼兩層標籤走骨幹，少一段 LDP 就在那一站被丟掉（控制平面全都正常）；RT 匯入錯了，兩家用同一組位址的客戶就混在一起；`show mpls ldp neighbor`、`show mpls interfaces`、`show mpls forwarding-table`、`show bgp vpnv4 unicast all [summary]`、`show vrf detail`。PE 與 CE 之間只做靜態路由（沒有 VRF 裡的 eBGP） | 7-14、7-16、7-17、7-18 |
 
@@ -406,7 +406,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 226 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 227 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -416,7 +416,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 4 資料中心 | 12 | 4-1 機櫃上線、4-2 Spine-Leaf、4-3 跨棟連線、4-4 一開 Jumbo Frame，備份就卡住、4-5 光纖接好了，燈還是不亮、4-6 A 路的電一跳，機房就全黑了、4-7 新的 GPU 伺服器接不上、4-8 三台伺服器，有時候會壞掉、4-9 兩台 Nexus，一條線在睡覺、4-10 停電了，UPS 撐不到發電機、4-11 新的資料庫伺服器看不到儲存、4-12 刀鋒壞了一片，資料庫要回來 |
 | 5 無線網路 | 7 | 5-1 家裡的 Wi-Fi、5-2 辦公室基地台、5-3 訪客 Wi-Fi、5-4 下午的視訊會議一直斷、5-5 新筆電明明支援 Wi-Fi 6E、5-6 訪客連上 Wi-Fi，卻沒有跳出登入頁面、5-7 倉庫拉不到線 |
 | 6 網路安全 | 27 | 6-1 誰在發 IP？、6-2 不速之客、6-3 存取控制清單、6-4 管理介面加固、6-5 冒牌閘道、6-6 搶走根橋、6-7 你是誰？、6-8 偽裝成交換器、6-9 只開了 TCP、6-10 交換器變成了 Hub、6-11 跳進伺服器 VLAN 的封包、6-12 飯店的房間網路、6-13 星期一早上，有線網路全部登不進去、6-14 分公司只有一台路由器，也要當防火牆、6-15 上班時間有人在玩線上博弈、6-16 防火牆擋得住位址，擋不住應用程式、6-17 同事點了釣魚信的連結，還下載了「發票」、6-18 午休才開放的影音網站，晚上八點才打得開、6-19 網頁打得開，名稱卻查不到、6-20 稽核報告：設定檔裡的密碼看得一清二楚、6-21 網站沒有壞，卻沒有人連得上、6-22 線路被灌滿了、6-23 用 Google DNS 的客人打不開官網、6-24 DNS 過濾與防毒都開了，還是有漏網之魚、6-25 垃圾信過濾開了，釣魚信照樣進來、廠商的請款單卻不見了、6-26 這次被打的是不能停的 API、6-27 兩棟樓之間的光纖，經過別人的機房 |
-| 7 VPN 與廣域備援 | 19 | 7-1 站對站 VPN、7-2 在家上班、7-3 雙線路備援、7-4 三個據點，一個中心、7-5 線路燈還亮著、7-6 小檔案可以，大檔案卡住、7-7 兩個分公司的連線一下通一下斷、7-8 稽核報告：ERP 的內容在網路上看得到、7-9 每加一個網段就要改兩邊的 ACL、7-10 門市之間的監視器畫面、7-11 新分公司在共享辦公室裡、7-12 換了主機板電池，VPN 就起不來了、7-13 下午一塞車，電話就斷斷續續、7-14 換成 MPLS 專線之後，分公司和總公司互相看不到、7-15 離職的同事還連得上 VPN、7-16 專線拉好了，兩邊卻不通、7-17 多拉一條備援，兩邊一起停擺、7-18 兩家客戶，同一組位址、7-19 連上 VPN 就不能上網 |
+| 7 VPN 與廣域備援 | 20 | 7-1 站對站 VPN、7-2 在家上班、7-3 雙線路備援、7-4 三個據點，一個中心、7-5 線路燈還亮著、7-6 小檔案可以，大檔案卡住、7-7 兩個分公司的連線一下通一下斷、7-8 稽核報告：ERP 的內容在網路上看得到、7-9 每加一個網段就要改兩邊的 ACL、7-10 門市之間的監視器畫面、7-11 新分公司在共享辦公室裡、7-12 換了主機板電池，VPN 就起不來了、7-13 下午一塞車，電話就斷斷續續、7-14 換成 MPLS 專線之後，分公司和總公司互相看不到、7-15 離職的同事還連得上 VPN、7-16 專線拉好了，兩邊卻不通、7-17 多拉一條備援，兩邊一起停擺、7-18 兩家客戶，同一組位址、7-19 連上 VPN 就不能上網、7-20 新分公司的 SD-WAN Edge 上不了線 |
 | 8 高可用與進階路由 | 17 | 8-1 迴圈與生成樹、8-2 EtherChannel、8-3 閘道備援、8-4 集中式 DHCP、8-5 OSPF 路徑選擇、8-6 切蛋糕、8-7 閘道還活著，但出不去、8-8 主線斷了，電話斷了四十秒、8-9 兩台閘道，只有一台在做事、8-10 防火牆一壞，全公司就斷網、8-11 兩台核心說好分擔，結果全擠在 Core-1、8-12 備援線一接上，整棟樓斷網、8-13 兩台疊成一台，壞一台全公司斷線、8-14 燈都亮著，網路卻一直風暴、8-15 會議室的小交換器、8-16 一條快、一條慢，GLBP 卻平均分、8-17 防火牆叢集搬進新機房之後 |
 | 9 IPv6 | 12 | 9-1 IPv6 初體驗、9-2 雙協定、9-3 位址從哪裡來？、9-4 IPv6 也要動態路由、9-5 封了 IPv4，忘了 IPv6、9-6 IPv6 的預設閘道被搶走了、9-7 內部網站加了 IPv6 之後、9-8 IPv6 過不了 VPN、9-9 換了 ISP，IPv6 就上不了網、9-10 防火牆開了 IPv6，網站卻都打不開、9-11 新大樓只有 IPv6，網站卻大多只有 IPv4、9-12 新大樓只有 IPv6，舊工廠還在跑 RIPng |
 | 10 故障排除 | 17 | 10-1 誰搶了我的 IP、10-2 樓層之間又斷了、10-3 分公司的求救電話、10-4 明明連得上，為什麼這麼慢、10-5 分公司的 OSPF 鄰居起不來、10-6 流量為什麼繞去實驗室、10-7 VPN 通了，資料卻過不去、10-8 DNS 改了，為什麼還連到舊的、10-9 整層樓都慢了、10-10 新交換器一插上去，整棟樓的 VLAN 都不見了、10-11 會議室的電腦每隔一分鐘就斷一次、10-12 大廳的電視一開，倉庫就傳不動檔案、10-13 換成 Juniper 之後，什麼都不通、10-14 3F-12 的網路孔沒有網路、10-15 新的交換器是 Aruba、10-16 Wi-Fi 很慢、10-17 升級到 VTP 版本 3，順便把倉庫的上行救回來 |
@@ -446,10 +446,10 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | CompTIA Security+ SY0-701 | 網路相關的 12 條全部（加上 1.4 密碼學與 PKI） | — |
 | Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 41 條 | 1.3 SD-Access |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部 | — |
-| Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條中的 21 條 | 2.1 SD-Access；2.2 SD-WAN |
+| Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條中的 22 條 | 2.1 SD-Access |
 | Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 26 條 | 1.4 ACI；2.1、2.3 – 2.5 UCS 的機架式伺服器、Intersight 與 X 系列、韌體、備份；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.2、5.3 運算與儲存的安全 |
 
-CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 與 SD-WAN 的控制器。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的 ACI、Intersight 與 UCS X 系列遊戲裡還沒有設備模型（UCS Manager 的刀鋒在 4-12）。
+CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 的控制層（LISP）與 fabric。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的 ACI、Intersight 與 UCS X 系列遊戲裡還沒有設備模型（UCS Manager 的刀鋒在 4-12）。
 
 ## 19. 實作紀錄
 
@@ -513,6 +513,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 54 | Nexus Dashboard Insights 與 NX-OS 的 streaming telemetry（dial-out、`use-vrf management`、異常清單） | 21-8 | 「還可以做的」資料中心的 Nexus Dashboard；DCCOR 1.10、1.11 |
 | 55 | VXLAN EVPN multi-site：Border Gateway、VIP、跨站點的下一站、BUM 的轉送、tracking 與隔離 | 21-9 | 「還可以做的」資料中心的 EVPN multi-site |
 | 56 | Cisco UCS：Fabric Interconnect、UCS Manager、服務設定檔、集區、vNIC 範本與 native VLAN、vHBA 經過 FI 的 NPV、SAN 開機 | 4-12 | 「還可以做的」資料中心的 UCS；DCCOR 2.2 |
+| 57 | Cisco SD-WAN：Validator、Controller、Manager，WAN Edge 的控制連線與錯誤碼、TLOC 與 BFD、OMP、服務 VPN 的 IPsec overlay | 7-20 | 「還可以做的」VPN 與廣域網路的 Cisco SD-WAN；CCIE 2.2 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 

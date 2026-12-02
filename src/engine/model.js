@@ -331,6 +331,15 @@ export const CATALOG = {
     kind: 'fcswitch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco MDS 9132T',
     tagline: '32G Fibre Channel 交換器 · 32 埠 · 常用在機櫃頂端當 NPV 邊緣交換器', ports: [...seq(32, (i) => fcp('fc1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
   },
+  // Cisco SD-WAN：controller mode 的 Catalyst 8300（WAN Edge）。設定是 IOS XE 的 system 與 sdwan 區塊（engine/csdwan.js）
+  c8300: {
+    kind: 'router', shape: 'router-r', vendor: 'Cisco', title: 'Cisco Catalyst 8300-1N1S（SD-WAN Edge）', sdwan: true,
+    tagline: 'SD-WAN 的 WAN Edge（controller mode）· 4×GE · VPN 0 接網際網路，服務 VPN 接分公司的 LAN', ports: [rj('Gi0/0/0'), rj('Gi0/0/1'), rj('Gi0/0/2'), rj('Gi0/0/3')],
+  },
+  // SD-WAN 的控制器（通常是雲端上的虛擬機器）：Validator（vBond）、Controller（vSmart）、Manager（vManage）。DTLS 用 UDP 12346
+  sdwval: { kind: 'host', shape: 'rack1u', vendor: 'Cisco', title: 'Cisco SD-WAN Validator（vBond）', tagline: 'WAN Edge 上線時第一個連的：驗證身分，告訴它其他控制器在哪', ports: [rj('eth0')], services: [{ proto: 'udp', port: 12346, name: 'DTLS（控制連線）' }] },
+  sdwctl: { kind: 'host', shape: 'rack1u', vendor: 'Cisco', title: 'Cisco SD-WAN Controller（vSmart）', tagline: 'OMP 的中心：收每台 Edge 的路由與 TLOC，再發給其他 Edge', ports: [rj('eth0')], services: [{ proto: 'udp', port: 12346, name: 'DTLS（控制連線、OMP）' }] },
+  sdwmgr: { kind: 'host', shape: 'rack1u', vendor: 'Cisco', title: 'Cisco SD-WAN Manager（vManage）', tagline: '圖形介面：WAN Edge 的清單、範本、監控', ports: [rj('eth0')], services: [{ proto: 'udp', port: 12346, name: 'DTLS（控制連線）' }, { proto: 'tcp', port: 443, name: 'SD-WAN Manager (HTTPS)' }] },
   // Cisco UCS：Fabric Interconnect（一對，FI-A 與 FI-B）。刀鋒接伺服器埠，往上接交換器（上行）與 MDS（FC 上行，NPV）。設定都在 UCS Manager（engine/ucs.js）
   ucs6454: {
     kind: 'mswitch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco UCS 6454 Fabric Interconnect', ucsfi: true,
