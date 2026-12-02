@@ -89,6 +89,15 @@ export function nxvCommands({ dev, err, S, enter }) {
       return dev().ifaces.some((i) => i.bind.t === 'loop' && i.bind.n === +m[1]) ? undefined : `（loopback${m[1]} 還不存在：先 interface loopback${m[1]} 給它一個 /32 的位址，並且讓 underlay 的路由協定把它發布出去）`;
     }],
     ['no source-interface [...]', () => { nve().lo = null; }],
+    // multi-site 的 Border Gateway：對其他站點用的共同位址 (VIP)，見 nxmsite.js
+    ['multisite border-gateway interface <...>', ([text]) => {
+      if (!dev().msBgw) return err("% Invalid command at '^' marker.（先在全域設定 evpn multisite border-gateway <站點編號>）");
+      const m = text.toLowerCase().replace(/\s+/g, '').match(/^lo(?:opback)?(\d+)$/);
+      if (!m) return err('% Invalid interface：multisite border-gateway interface 要是 Loopback（例如 loopback100）');
+      nve().msLo = +m[1];
+      return dev().ifaces.some((i) => i.bind.t === 'loop' && i.bind.n === +m[1]) ? undefined : `（loopback${m[1]} 還不存在：給它一個 /32 的位址，同一個站點的 BGW 用同一個，並且發布到 underlay）`;
+    }],
+    ['no multisite border-gateway interface [...]', () => { delete nve().msLo; }],
     ['member vni <vni> [...]', member],
     ['no member vni <vni> [...]', ([vni]) => { const n = nve(); n.members = n.members.filter((x) => +x.vni !== +vni); enter('nve', null); }],
     ['host-reachability protocol bgp', () => {
@@ -119,6 +128,8 @@ export function nxvCommands({ dev, err, S, enter }) {
     ['no mcast-group [...]', () => { S.cur.mcast = null; }],
     ['suppress-arp', () => { if (!nve().hostBgp) return err('% suppress-arp 要搭配 BGP EVPN（VTEP 靠 BGP 告知的 MAC 與 IP 替遠端的主機回 ARP）：先在 interface nve1 底下設定 host-reachability protocol bgp'); S.cur.arpSup = true; return undefined; }],
     ['suppress-arp disable', () => { delete S.cur.arpSup; }],
+    ['multisite ingress-replication', () => { if (!dev().msBgw) return err("% Invalid command at '^' marker.（multisite ingress-replication 只在 Border Gateway 上：先 evpn multisite border-gateway <站點編號>）"); S.cur.msIr = true; return undefined; }],
+    ['no multisite ingress-replication [...]', () => { delete S.cur.msIr; }],
     ['no suppress-arp [...]', () => { delete S.cur.arpSup; }],
   ];
   const irCmds = [
@@ -161,10 +172,12 @@ export function nveLines(d) {
   const o = ['interface nve1', n.shut === false ? ' no shutdown' : ' shutdown'];
   if (n.hostBgp) o.push(' host-reachability protocol bgp');
   if (n.lo != null) o.push(` source-interface loopback${n.lo}`);
+  if (n.msLo != null) o.push(` multisite border-gateway interface loopback${n.msLo}`);
   for (const m of n.members || []) {
     if (m.l3) { o.push(` member vni ${m.vni} associate-vrf`); continue; }
     o.push(m.mcast ? ` member vni ${m.vni} mcast-group ${m.mcast}` : ` member vni ${m.vni}`);
     if (m.arpSup) o.push('  suppress-arp');
+    if (m.msIr) o.push('  multisite ingress-replication');
     if (m.ir === 'bgp') o.push('  ingress-replication protocol bgp');
     if (m.ir === 'static') { o.push('  ingress-replication protocol static'); for (const p of m.peers || []) o.push(`   peer-ip ${p}`); }
   }

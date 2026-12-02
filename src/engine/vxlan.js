@@ -21,6 +21,7 @@ import { setQuiet } from './sim/core.js';
 import { findOwner, forward } from './sim/forward.js';
 import { evpnOn, evpnPeers, evpnVrfRoutes, prepEvpn } from './evpn.js';
 import { lookupRoute } from './sim/l3.js';
+import { msState } from './nxmsite.js';
 
 export const VXLAN_PORT = 4789;
 /** 外層多出來的標頭：乙太網路 14 + IP 20 + UDP 8 + VXLAN 8 */
@@ -87,6 +88,7 @@ export function prepNve(state) {
       rt.vnis.push(e);
     }
   }
+  for (const d of vteps) d.rt.nve.ms = msState(state, d); // multi-site 的 Border Gateway：VIP 與 tracking 的介面
   prepEvpn(state); // BGP EVPN：每台收到哪些 VTEP 的路由
   for (const d of vteps) {
     for (const e of d.rt.nve.vnis) {
@@ -109,7 +111,7 @@ export function prepNve(state) {
         p.dev = u.dev; p.hops = u.hops;
         if (!rn) p.why = `${R ? R.name : fmtIp(ip)} 不是 VTEP（上面沒有 interface nve1）`;
         else if (!rn.up) p.why = `${R.name} 的 nve1 沒有起來：${rn.why}`;
-        else if (rn.ip !== ip) p.why = `${R.name} 的 VTEP 位址是 ${fmtIp(rn.ip)}，不是 ${fmtIp(ip)}：peer-ip 要寫它 nve1 的 source-interface 的位址`;
+        else if (rn.ip !== ip && !(rn.ms && rn.ms.up && rn.ms.vip === ip)) p.why = `${R.name} 的 VTEP 位址是 ${fmtIp(rn.ip)}，不是 ${fmtIp(ip)}：peer-ip 要寫它 nve1 的 source-interface 的位址`;
         else {
           const re = rn.vnis.find((x) => x.vni === e.vni);
           if (!re) p.why = `${R.name} 的 nve1 沒有 member vni ${e.vni}：兩台的 VNI 要一樣，封包送過去會被丟掉`;
@@ -128,7 +130,9 @@ export function prepNve(state) {
       let u = probed.get(r.nh);
       if (!u) {
         u = r.nhBy ? { ok: false, why: `BGP 說下一站是 ${fmtIp(r.nh)}，但那是 ${state.devices[r.nhBy].name}（它轉送的時候把下一站改成自己了）：它往 Leaf 的 neighbor → address-family l2vpn evpn 底下要套 set ip next-hop unchanged 的 route-map` } : underlay(state, d, d.rt.nve.ip, r.nh);
-        if (u.ok && u.dev !== o.id) u = { ok: false, why: `${fmtIp(r.nh)} 不是 ${o.name}` };
+        // multi-site：其他站點的路由，下一站是自己站點的 BGW（它的 VIP）
+        const via = r.ms ? state.devices[r.ms] : o;
+        if (u.ok && u.dev !== via.id) u = { ok: false, why: `${fmtIp(r.nh)} 不是 ${via.name}` };
         else if (!u.ok && !r.nhBy) u = { ok: false, why: `underlay 到不了 ${fmtIp(r.nh)}：${u.why}` };
         probed.set(r.nh, u);
       }

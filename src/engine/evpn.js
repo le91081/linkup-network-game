@@ -26,6 +26,7 @@ import { fmtIp, netOf, parseIp } from './ip.js';
 import { l2Explore } from './sim/l2.js';
 import { isNexus } from './mtu.js';
 import { rmRoute } from './policy.js';
+import { msUp } from './nxmsite.js';
 
 const AUTO = { rd: 'auto', imp: ['auto'], exp: ['auto'] };
 const alive = (state, d) => !(state.down || {})[d.id] && !state.rt.off[d.id];
@@ -53,6 +54,15 @@ function spread(ev, src, sess, byId) {
     const r = best[A.id];
     if (!r || r.from === B.id || B.id === src.dev) return null;
     const cA = A.bgp, cB = B.bgp, ib = s.ibgp, eA = nA.evpn, eB = nB.evpn;
+    // multi-site：BGW 在自己的 fabric 與其他站點之間轉送時，下一站改成自己的 VIP；其他站點學到的不再送往其他站點
+    const toExt = nA.peerType === 'fabric-external';
+    let msRw = null;
+    if (A.msBgw && (toExt || r.ext)) {
+      if (toExt && r.ext) return null;
+      const ms = msUp(A);
+      if (!ms) { note(B.id, A.id, 'msdown', { why: ((A.rt.nve || {}).ms || {}).why || '' }); return null; }
+      msRw = ms;
+    }
     if (ib && r.ibgp && !(r.fromClient || eA.rrClient)) return null;
     if (!ib && r.aspath.length && +r.aspath[0] === +cB.asn && !eA.noPeerAsCheck) { note(B.id, A.id, 'peeras'); return null; }
     let nhUnch = false;
@@ -69,9 +79,15 @@ function spread(ev, src, sess, byId) {
       note(B.id, A.id, !rts.length ? 'nort' : (src.l3 ? R.vrfs.length : R.vnis.some((x) => x.vni === src.vni)) ? 'rt' : 'noretain', stripped ? { stripped } : {});
       return null;
     }
-    // 下一站：自己發出的是自己的 VTEP 位址；iBGP 不變；eBGP 轉送時改成自己，除非 route-map 設了 set ip next-hop unchanged
-    const nh = r.local ? src.ip : ib || nhUnch ? r.nh : aIp;
-    return { from: A.id, fromIp: aIp, nh, aspath, rts, rid: A.rt.evpn.rid, ...(ib ? { ibgp: true, fromClient: !!eB.rrClient } : {}), ...(nh !== src.ip ? { nhBy: r.nhBy || A.id } : {}), ...(stripped ? { stripped } : {}) };
+    // 下一站：自己發出的是自己的 VTEP 位址；iBGP 不變；eBGP 轉送時改成自己，除非 route-map 設了 set ip next-hop unchanged；
+    // multi-site 的 BGW 改成自己的 VIP（ms 記下是哪一台 BGW，不算「被改錯」）
+    let nh, nhBy = r.nhBy || null, msBy = r.ms || null;
+    if (msRw) { nh = msRw.vip; msBy = A.id; nhBy = null; }
+    else if (r.local) nh = src.ip;
+    else if (ib || nhUnch) nh = r.nh;
+    else { nh = aIp; nhBy = r.nhBy || A.id; }
+    const xsite = nB.peerType === 'fabric-external';
+    return { from: A.id, fromIp: aIp, nh, aspath, rts, rid: A.rt.evpn.rid, ...(ib ? { ibgp: true, fromClient: !!eB.rrClient } : {}), ...(nhBy ? { nhBy } : {}), ...(msBy ? { ms: msBy } : {}), ...(xsite ? { ext: true } : {}), ...(stripped ? { stripped } : {}) };
   };
   for (let round = 0; round < 12; round++) {
     let changed = false;
@@ -143,7 +159,7 @@ export function evpnPeers(state, d, vni) {
   for (const src of srcsOf(state)) {
     if (src.l3 || src.dev === d.id || src.vni !== +vni || !src.t3) continue;
     const r = recvOf(d, src);
-    if (r && r.imported === src.vni && !out.some((x) => x.ip === r.paths[0].nh)) out.push({ ip: r.paths[0].nh, src: src.dev, vtep: src.ip, nhBy: r.paths[0].nhBy || null });
+    if (r && r.imported === src.vni && !out.some((x) => x.ip === r.paths[0].nh)) out.push({ ip: r.paths[0].nh, src: src.dev, vtep: src.ip, nhBy: r.paths[0].nhBy || null, ms: r.paths[0].ms || null });
   }
   return out;
 }
@@ -199,6 +215,7 @@ const WHY = {
   loop: (s, x) => `${name(s, x.at)} 收到之後當成迴圈丟掉了：AS path 裡已經有自己的 AS（每台 Leaf 用同一個 AS 的時候，Leaf 的 neighbor → address-family l2vpn evpn 底下要 allowas-in）`,
   rmout: (s, x) => `${name(s, x.from)} 往 ${name(s, x.at)} 的 route-map ${x.rm} 沒有放行（不存在，或沒有一條不帶 match 的 permit）`,
   rmin: (s, x) => `${name(s, x.at)} 的 route-map ${x.rm} in 沒有放行（不存在，或沒有一條不帶 match 的 permit）`,
+  msdown: (s, x) => `${name(s, x.from)} 是 Border Gateway，但 multi-site 沒有起來，不在站點之間轉送路由：${x.why}`,
   noretain: (s, x) => `路由送到 ${name(s, x.at)} 就被丟了：${name(s, x.at)} 自己沒有任何 VNI 匯入這個 route-target，預設不會留著。它的 router bgp → address-family l2vpn evpn 底下要 retain route-target all`,
 };
 const noRt = (s, st) => `${name(s, st.by)} 送給 ${name(s, st.to)} 的時候沒有帶 route-target（它是 extended community）：${name(s, st.by)} 的 neighbor ${st.nbr} → address-family l2vpn evpn 底下要 send-community extended`;
@@ -229,7 +246,7 @@ export function evpnMissing(state, d, vni) {
     } else {
       const ds = ev.drops[src.id] || [], here = ds.filter((x) => x.at === d.id);
       const pick = (list, codes) => { for (const c of codes) { const x = list.find((y) => y.code === c); if (x) return x; } return null; };
-      const x = pick(here, ['rt', 'nort', 'loop', 'peeras', 'rmin', 'rmout']) || pick(ds, ['noretain', 'nort', 'peeras', 'rmout', 'rmin', 'rt', 'loop']);
+      const x = pick(here, ['rt', 'nort', 'loop', 'peeras', 'rmin', 'rmout', 'msdown']) || pick(ds, ['msdown', 'noretain', 'nort', 'peeras', 'rmout', 'rmin', 'rt', 'loop']);
       if (x && x.code === 'rt') why = `route-target 對不上：${o.name} 匯出的是 ${src.exp.join('、')}，${d.name} 的 VNI ${vni} 匯入的是 ${mine.imp.join('、')}。auto 是「自己的 AS:VNI」，每台 Leaf 的 AS 不一樣時要手動指定同一個值（evpn → vni ${vni} l2 → route-target both <AS:編號>）`;
       else if (x && x.code === 'nort') why = x.stripped ? noRt(state, x.stripped) : `路由送到 ${name(state, x.at)} 的時候沒有帶 route-target`;
       else if (x) why = WHY[x.code](state, x);
@@ -357,7 +374,7 @@ export function evpnVrfRoutes(state, d) {
     const r = R.recv[src.id];
     if (!r || !r.into.length) continue;
     const p = r.paths[0], o = state.devices[src.dev];
-    for (const pf of [...evpnPrefixes(state, o, src.vrf), ...evpnHosts(state, o, src.vrf)]) for (const v of r.into) out.push({ vrf: v, net: pf.net, bits: pf.bits, how: pf.how, nh: p.nh, nhBy: p.nhBy || null, ibgp: !!p.ibgp, aspath: p.aspath, src });
+    for (const pf of [...evpnPrefixes(state, o, src.vrf), ...evpnHosts(state, o, src.vrf)]) for (const v of r.into) out.push({ vrf: v, net: pf.net, bits: pf.bits, how: pf.how, nh: p.nh, nhBy: p.nhBy || null, ms: p.ms || null, ibgp: !!p.ibgp, aspath: p.aspath, src });
   }
   return out;
 }

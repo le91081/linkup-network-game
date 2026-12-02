@@ -94,7 +94,7 @@ export const DATACENTER = [
   },
   {
     id: 'evpn', t: 'EVPN 控制層', en: 'Ethernet VPN control plane', cat: 'dc',
-    keys: ['BGP EVPN', 'anycast gateway', 'ARP suppression', 'symmetric IRB', 'L3VNI', 'ESI', 'ethernet-segment', 'DF'], tags: ['EVPN', 'VXLAN', 'anycast gateway', 'VNI', 'VTEP', 'route-target', 'ESI'],
+    keys: ['BGP EVPN', 'anycast gateway', 'ARP suppression', 'symmetric IRB', 'L3VNI', 'ESI', 'ethernet-segment', 'DF', 'multi-site', 'Border Gateway'], tags: ['EVPN', 'VXLAN', 'anycast gateway', 'VNI', 'VTEP', 'route-target', 'ESI', 'multi-site', 'Border Gateway'],
     sum: 'VXLAN 負責把第二層的訊框包起來送過第三層的網路；EVPN 是它的控制層，用 BGP 告訴每一台 VTEP「哪個 MAC、哪個 IP 在誰後面」。不必再靠泛洪學習，閘道也可以每一台 Leaf 都有。',
     body: [
       '只有 VXLAN、沒有控制層時，VTEP 只能把不認識的目的地送給所有的對端（flood and learn），和一台很大的交換器一樣會有廣播的問題。EVPN 讓 Leaf 一學到主機的 MAC 與 IP 就用 BGP 通告出去，其他的 Leaf 直接知道要封裝給誰。',
@@ -129,6 +129,11 @@ export const DATACENTER = [
       {
         h: '一台伺服器接兩台 Leaf',
         table: { head: ['', 'MLAG / vPC', 'EVPN 多重歸屬 (ESI)'], rows: [['兩台 Leaf 之間', '要 peer-link 與狀態同步', '不用專線，靠 BGP 的 Type 1 / Type 4'], ['廠牌', '兩台要同一家、同一系列', '標準，可以不同廠牌'], ['超過兩台', '不行', '可以'], ['成熟度', '很成熟，除錯工具多', '各家支援的程度不一樣']] },
+      },
+      {
+        h: '好幾個機房：multi-site',
+        p: ['把每個機房的 Leaf 都接成一個大 fabric，任何一個廣播、任何一次路由震盪都會傳遍每一個機房。multi-site 讓每個站點各自是一個 fabric，站點之間只由 Border Gateway (BGW) 相連：BGW 把 EVPN 路由轉給其他站點、或從其他站點轉進來的時候，下一站一律換成自己的 VIP，所以 Leaf 只要到得了自己的 BGW；廣播跨站點時也只複製一份給對面的 BGW。'],
+        list: ['evpn multisite border-gateway <站點編號>；interface nve1 → multisite border-gateway interface loopback100（VIP，同一個站點的 BGW 共用）。', '往自己 fabric 的介面 evpn multisite fabric-tracking、往 DCI 的 evpn multisite dci-tracking：BGW 靠它們判斷自己有沒有被隔離。', '往其他站點 BGW 的鄰居 peer-type fabric-external；要延伸的 VNI 在 member vni 底下 multisite ingress-replication。', 'show nve interface nve1 detail（Multisite bgw-if 的狀態與原因）、show nve multisite dci-links / fabric-links、show nve vni 的 MS-IR。'],
       },
       {
         h: '驗證的順序',

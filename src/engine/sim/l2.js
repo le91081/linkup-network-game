@@ -9,6 +9,7 @@ import { staticMac, camFull, camSize, bogusMacs, stormLimit } from '../l2sec.js'
 import { linkInfo } from '../model.js';
 import { greExplore } from './gre.js';
 import { evpnMacPort, evpnMacs } from '../evpn.js';
+import { msUp, msSide } from '../nxmsite.js';
 
 // ───────────────────────────── L2 ─────────────────────────────
 
@@ -183,12 +184,29 @@ export function l2Explore(state, devId, iface, opts = {}) {
     }
     // VXLAN：這個 VLAN 對應到一個 VNI → 訊框包進 UDP，經過 underlay 送給每一台對端的 VTEP，從那邊對應的 VLAN 繼續泛洪。
     // 從 NVE 收進來的不再送回 NVE（split horizon）；underlay 的每一段帶著 vx 與 over（外層多出來的 50 位元組）
-    const vn = inner == null && exceptPort !== 'nve' && d.rt.nve && d.rt.nve.up ? d.rt.nve.vnis.find((x) => x.up && x.vlan === key) : null;
+    // multi-site 的 Border Gateway：從 NVE 收進來的要轉往「另一邊」（fabric ↔ 其他站點），同一邊不送回去；
+    // 跨站點的那一邊只送 multisite ingress-replication 的 VNI。同一台 VTEP 有兩個位址（PIP、VIP）的話只送一份
+    const ms = msUp(d), fromNve = exceptPort === 'nve';
+    const vn = inner == null && (!fromNve || ms) && d.rt.nve && d.rt.nve.up ? d.rt.nve.vnis.find((x) => x.up && x.vlan === key) : null;
     if (vn) {
-      for (const p of vn.peers) {
+      const mem = ms ? (d.nve.members || []).find((m) => +m.vni === vn.vni) : null;
+      const inSide = fromNve ? msSide(state, d, ((path[path.length - 1] || {}).vx || { a: {} }).a.dev) : null;
+      const sent = new Set();
+      // 同一台 BGW 的 PIP 與 VIP 都是對端時，用 VIP（其他站點的流量都是往 VIP 送）
+      const isVip = (p) => { const o = p.dev && msUp(state.devices[p.dev]); return o && o.vip === p.ip ? 1 : 0; };
+      const peers = vn.peers.some(isVip) ? [...vn.peers].sort((p, q) => isVip(q) - isVip(p)) : vn.peers;
+      for (const p of peers) {
         const R = p.up ? state.devices[p.dev] : null;
-        if (!R || !p.hops.length) continue;
-        const vx = { vni: vn.vni, a: { dev: d.id, ip: d.rt.nve.ip, key }, b: { dev: R.id, ip: p.ip, key: p.rvlan } };
+        if (!R || !p.hops.length || sent.has(R.id)) continue;
+        let srcIp = d.rt.nve.ip;
+        if (ms) {
+          const side = msSide(state, d, R.id);
+          if (fromNve && side === inSide) continue;
+          if ((side === 'dci' || inSide === 'dci') && !(mem && mem.msIr)) continue;
+          if (side === 'dci' || inSide === 'dci') srcIp = ms.vip; // 跨站點的封包，外層的來源是 BGW 的 VIP
+        }
+        sent.add(R.id);
+        const vx = { vni: vn.vni, a: { dev: d.id, ip: srcIp, key }, b: { dev: R.id, ip: p.ip, key: p.rvlan } };
         flood(R, p.rvlan, 'nve', [...path, ...p.hops.map((h) => ({ cable: h.cable, from: h.from, fromPort: h.fromPort, to: h.to, toPort: h.toPort, tag: null, vx, over: 50 }))], null, null);
       }
     }

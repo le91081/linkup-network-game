@@ -9171,6 +9171,59 @@ console.log('\nNexus Dashboard：NX-OS 的 streaming telemetry、Insights 的異
   }
 }
 
+console.log('\nVXLAN EVPN multi-site：Border Gateway、VIP、tracking、multisite ingress-replication（21-9）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l225');
+  const fresh = () => {
+    const s = lv.setup(); settle(s);
+    const sessions = new Map();
+    const sess = (dv) => { if (!sessions.has(dv)) { sessions.set(dv, iosSession(() => s.devices[dv], () => s)); sessions.get(dv).exec('enable'); } return sessions.get(dv); };
+    const cli = (dv, lines) => lines.flatMap((l) => { const out = []; const r = iosRun({ state: s }, dv, sess(dv), l, (x) => out.push(x)); if (r && r.changed) settle(s); return out; }).join('\n');
+    const ev = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+    const ping = (from, ip) => transact(s, from, { proto: 'icmp', dst: parseIp(ip) });
+    const outer = (r) => [...new Set(r.hops.filter((h) => h.vx && !h.reply).map((h) => `${fmtIp(h.vx.a.ip)}>${fmtIp(h.vx.b.ip)}`))].join(' ');
+    return { s, cli, ev, ping, outer, prompt: (dv) => sess(dv).prompt(), why: (k) => sim.evaluate(s, lv.objectives)[k].reason || '' };
+  };
+  {
+    const { s, cli, ev, ping, outer, prompt, why } = fresh();
+    const d1 = cli('ba', ['show nve interface nve1 detail', 'show nve multisite dci-links']), p1 = cli('la', ['show nve peers']);
+    ok(LEVELS.filter((l) => l.chapter === 21).indexOf(lv) === 8 && ev() === '00000' && /Multisite bgw-if: loopback100 \(ip: 10\.255\.100\.1, admin: Up, oper: Down\)/.test(d1) && /oper down reason: 沒有任何介面設了 evpn multisite dci-tracking/.test(d1)
+      && /沒有 Leaf-B 的路由 —— BGW-A 是 Border Gateway，但 multi-site 沒有起來/.test(p1) && /BGW-A 的 multi-site 沒有起來/.test(why(2)),
+    '21-9 開場：BGW-A 沒有 dci-tracking → multi-site 沒有起來，DC-B 的路由送不進 DC-A；show nve peers 說是卡在 BGW-A');
+    cli('ba', ['configure terminal', 'interface ethernet 1/53', 'evpn multisite dci-tracking', 'end']);
+    const p2 = cli('la', ['show nve peers']), v2 = cli('bb', ['show nve vni']), v1 = cli('ba', ['show nve vni']), r2 = ping('ha', '10.10.0.12');
+    ok(/^nve1 +10\.255\.100\.1 +Up +CP/m.test(p2) && !/10\.255\.2\./.test(p2) && /^nve1 +10010 +UnicastBGP +Up +CP +L2 \[10\] +MS-IR$/m.test(v1) && /^nve1 +10010 +UnicastBGP +Up +CP +L2 \[10\]$/m.test(v2) && /VNI 10010 沒有 MS-IR/.test(v2)
+      && !r2.ok && ev() === '00100',
+    'dci-tracking 之後：Leaf-A 的對端是 BGW-A 的 VIP，看不到 DC-B 的 VTEP；BGW-B 的 VNI 沒有 MS-IR，ARP 進不了 DC-B');
+    cli('bb', ['configure terminal', 'interface nve1', 'member vni 10010']);
+    const pr = prompt('bb');
+    cli('bb', ['multisite ingress-replication', 'end']);
+    const r3 = ping('ha', '10.10.0.12'), r4 = ping('hb', '10.10.0.11');
+    s.answers = { outer: 'vip' };
+    const mac = cli('la', ['show l2route evpn mac all']);
+    ok(pr === 'BGW-B(config-if-nve-vni)#' && r3.ok && r4.ok && outer(r3) === '10.255.1.1>10.255.100.1 10.255.100.1>10.255.200.1 10.255.200.1>10.255.2.1' && /BGP +10\.255\.100\.1$/m.test(mac) && ev() === '11111',
+      'BGW-B 加上 multisite ingress-replication：通了；外層一段一段是 Leaf-A → BGW-A 的 VIP → BGW-B 的 VIP → Leaf-B，Leaf-A 的 MAC 表下一站是自己的 BGW');
+    const rc = [].concat(runningConfig(s, s.devices.ba)).join('\n');
+    ok(/^evpn multisite border-gateway 100$/m.test(rc) && /^interface nve1\n(.*\n)* multisite border-gateway interface loopback100$/m.test(rc) && /^ {2}multisite ingress-replication$/m.test(rc) && /^interface Ethernet1\/53\n(.*\n)*? {2}evpn multisite dci-tracking$/m.test(rc) && /^ {4}peer-type fabric-external$/m.test(rc),
+      'running-config：evpn multisite border-gateway、nve1 的 multisite border-gateway interface、member 的 multisite ingress-replication、介面的 tracking、鄰居的 peer-type');
+    s.cut = { [s.cables.find((c) => c.a.dev === 'ba' && c.a.port === 'Eth1/53').id]: true }; sim.recompute(s); settle(s);
+    const d5 = cli('ba', ['show nve interface nve1 detail']);
+    ok(!ping('ha', '10.10.0.12').ok && /oper: Down/.test(d5) && /dci-tracking 的介面（Eth1\/53）都沒有通：和其他站點隔離了/.test(d5), 'DCI 的線斷了：BGW-A 判定和其他站點隔離（bgw-if oper Down），跨站點不通');
+  }
+  {
+    const { cli } = fresh();
+    const e1 = cli('la', ['configure terminal', 'interface nve1', 'multisite border-gateway interface loopback100']);
+    const e2 = cli('la', ['member vni 10010', 'multisite ingress-replication', 'end']);
+    const e3 = cli('lb', ['show nve multisite dci-links']);
+    ok(/先在全域設定 evpn multisite border-gateway/.test(e1) && /只在 Border Gateway 上/.test(e2) && /這台不是 Border Gateway/.test(e3), '不是 Border Gateway 的 Leaf：multisite 的指令會提醒要先 evpn multisite border-gateway');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

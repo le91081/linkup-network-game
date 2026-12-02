@@ -49,7 +49,7 @@ import { showVpc, showVpcKeepalive, showVpcConsistency } from './cli-vpc.js';
 import { showPfc, showQueuing, showPfcQueue, showNxPolicy, showPolicySystem, showNxClassMap } from './cli-roce.js';
 import { showLoadSharing, showRoutingHash, showDlb, showReloadPending } from './cli-ecmp.js';
 import { showFec } from './cli-fec.js';
-import { showNvePeers, showNveVni, showNveIr, showNveInterface, showVxlan, showIntNve, showNveVrf } from './cli-vxlan.js';
+import { showNvePeers, showNveVni, showNveIr, showNveInterface, showVxlan, showIntNve, showNveVrf, showNveMsLinks } from './cli-vxlan.js';
 import { showEvpnSummary, showEvpnTable, showL2routeMac, showL2routeMacIp, showArpSuppression } from './cli-evpn.js';
 import { registerShow } from '../engine/automation.js';
 import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
@@ -1011,6 +1011,8 @@ const SHOW = {
   'show telemetry data collector brief': (st, d) => showTelCollector(st, d),
   'show running-config telemetry': (st, d) => (telLines(d).length ? ['!Command: show running-config telemetry', '', 'feature telemetry', '', ...telLines(d)] : ['（沒有 telemetry 的設定）']),
   'show nve vni': (st, d) => showNveVni(st, d),
+  'show nve multisite dci-links': (st, d) => showNveMsLinks(st, d, 'dci'),
+  'show nve multisite fabric-links': (st, d) => showNveMsLinks(st, d, 'fabric'),
   // ESI 多重歸屬：每個 ES 的成員、誰是 DF
   'show nve ethernet-segment': (st, d) => {
     if (!d.esiMh) return ['（沒有 evpn esi multihoming）'];

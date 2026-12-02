@@ -50,7 +50,9 @@ export function showNveVni(st, d) {
   for (const e of rt(d).vnis) {
     // L3VNI：屬於某個 VRF（Type 欄是 L3 [VRF 的名稱]）
     if (e.l3) { o.push(pad('nve1', 10) + pad(e.vni, 9) + pad('n/a', 18) + pad(e.up ? 'Up' : 'Down', 6) + pad('CP', 5) + `L3 [${e.vrf || '-'}]`); if (!e.up) notes.push(`（VNI ${e.vni} 是 Down：${e.why}）`); continue; }
-    o.push((pad('nve1', 10) + pad(e.vni, 9) + pad(e.mode === 'mcast' ? e.mcast : e.mode === 'static' ? 'UnicastStatic' : e.mode === 'bgp' ? 'UnicastBGP' : 'n/a', 18) + pad(e.up ? 'Up' : 'Down', 6) + pad(e.cp ? 'CP' : 'DP', 5) + pad(`L2 [${e.vlan ?? '-'}]`, 19) + (e.arpSup ? 'SA' : '')).trimEnd());
+    const msIr = !!(d.msBgw && ((d.nve || {}).members || []).some((m) => +m.vni === e.vni && m.msIr));
+    o.push((pad('nve1', 10) + pad(e.vni, 9) + pad(e.mode === 'mcast' ? e.mcast : e.mode === 'static' ? 'UnicastStatic' : e.mode === 'bgp' ? 'UnicastBGP' : 'n/a', 18) + pad(e.up ? 'Up' : 'Down', 6) + pad(e.cp ? 'CP' : 'DP', 5) + pad(`L2 [${e.vlan ?? '-'}]`, 19) + [e.arpSup ? 'SA' : '', msIr ? 'MS-IR' : ''].filter(Boolean).join(' ')).trimEnd());
+    if (d.msBgw && e.up && !msIr) notes.push(`（VNI ${e.vni} 沒有 MS-IR：這台 Border Gateway 不會把它的廣播送往其他站點，也不會把其他站點送來的廣播送進自己的 fabric（member vni ${e.vni} 底下 multisite ingress-replication））`);
     if (!e.up) notes.push(`（VNI ${e.vni} 是 Down：${e.why}）`);
     else if (e.mode === 'none') notes.push(`（VNI ${e.vni}：沒有設定廣播怎麼送（ingress-replication protocol ${e.cp ? 'bgp' : 'static'}），ARP 這種廣播送不到別台 VTEP）`);
   }
@@ -83,6 +85,13 @@ export function showNveInterface(st, d, detail) {
   const o = [`Interface: nve1, State: ${r.up ? 'Up' : 'Down'}, encapsulation: VXLAN`, ' VPC Capability: VPC-VIP-Only [not-notified]', ` Local Router MAC: ${dot((d.ifaces.find((i) => i.rt && i.rt.mac && i.bind.t !== 'svi') || { rt: { mac: '00:00:00:00:00:00' } }).rt.mac)}`, ` Host Learning Mode: ${d.nve.hostBgp ? 'Control-Plane' : 'Data-Plane'}`,
     ` Source-Interface: ${lo != null ? `loopback${lo}` : 'none'} (primary: ${r.ip != null ? fmtIp(r.ip) : '0.0.0.0'}, secondary: 0.0.0.0)`];
   if (detail) o.push(' Source Interface State: ' + (r.up ? 'Up' : 'Down'), ' Virtual RMAC Advertisement: No', ' NVE Flags: ', ' Interface Handle: 0x49000001', ' Source Interface hold-down-time: 180', ' Source Interface hold-up-time: 30', ' Remaining hold-down time: 0 seconds');
+  // multi-site 的 Border Gateway
+  if (detail && d.msBgw) {
+    const ms = r.ms || { why: 'nve1 沒有起來' }, lo2 = d.nve.msLo;
+    o.push(` Multisite delay-restore time: ${d.msBgw.delay || 300} seconds`, ' Multisite delay-restore time left: 0 seconds',
+      ` Multisite bgw-if: ${lo2 != null ? `loopback${lo2} (ip: ${ms.vip != null ? fmtIp(ms.vip) : '0.0.0.0'}, admin: Up, oper: ${ms.up ? 'Up' : 'Down'})` : 'none'}`,
+      ` Multisite bgw-if oper down reason: ${ms.up ? 'None.' : ms.why}`);
+  }
   if (!r.up) o.push('', `（nve1 是 Down：${r.why}）`);
   else if (r.note) o.push('', `（${r.note}）`);
   return o;
@@ -117,5 +126,18 @@ export function showNveVrf(st, d) {
   if (!vs.length) o.push('', '（沒有任何 VRF 有 L3VNI：vrf context <名稱> 底下 vni <VNI>，再到 interface nve1 底下 member vni <VNI> associate-vrf）');
   for (const [n, v] of vs) if (!rt(d).vnis.some((e) => e.l3 && e.vni === +v.vni)) o.push('', `（VRF ${n} 的 VNI ${v.vni} 還沒有掛到 nve1：interface nve1 → member vni ${v.vni} associate-vrf）`);
   if (down.length) o.push('', ...down.map((e) => `（VNI ${e.vni} 是 Down：${e.why}）`));
+  return o;
+}
+
+/** show nve multisite dci-links | fabric-links：Border Gateway 的 tracking 介面 */
+export function showNveMsLinks(st, d, kind) {
+  if (!isNexus(d)) return NOT;
+  if (!d.msBgw) return ['% Invalid command at \'^\' marker.（這台不是 Border Gateway：evpn multisite border-gateway <站點編號>）'];
+  const list = Object.entries((d.sw && d.sw.ports) || {}).filter(([, pc]) => pc.msTrack === kind);
+  const port = (pid) => (d.ports.find((p) => p.id === pid) || { label: pid }).label.replace(/^Eth/, 'Ethernet');
+  const o = ['Interface      State', '---------      -----', ...list.map(([pid, pc]) => pad(port(pid), 15) + (st.rt.links[d.id + ':' + pid] && !pc.shut ? 'Up' : 'Down'))];
+  if (!list.length) o.push('', `（沒有任何介面設了 evpn multisite ${kind}-tracking：${kind === 'dci' ? '往其他站點的線' : '往自己 fabric 的線'}要在介面底下標出來，BGW 才知道自己有沒有被隔離）`);
+  const ms = rt(d).ms;
+  if (ms && !ms.up) o.push('', `（multi-site 沒有起來：${ms.why}）`);
   return o;
 }

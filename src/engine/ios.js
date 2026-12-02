@@ -22,6 +22,7 @@ import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
 import { CTS_PROMPT, CTS_HELP, CTS_UP, ctsCommands, ctsLines, ctsPortLines } from './cts.js';
 import { TEL_PROMPT, TEL_HELP, TEL_UP, telCommands, telLines } from './nxtel.js';
+import { MS_PROMPT, MS_HELP, msCommands, msGlobalLines, msPortLines } from './nxmsite.js';
 import { NXE_PROMPT, NXE_HELP, nxeCommands, nxeLines } from './nxecmp.js';
 import { NXV_PROMPT, NXV_HELP, NXV_UP, nxvCommands, nxvFeatureOff, nveLines } from './nxvxlan.js';
 import { NXEV_PROMPT, NXEV_HELP, NXEV_UP, NXEV_EXIT, nxevCommands, evpnLines, bgpEvpnLines, nbrEvpnLines } from './nxevpn.js';
@@ -144,6 +145,7 @@ const PROMPT = {
   ...NXQ_PROMPT,
   ...CTS_PROMPT,
   ...TEL_PROMPT,
+  ...MS_PROMPT,
   ...NXE_PROMPT,
   ...NXV_PROMPT,
   ...NXEV_PROMPT,
@@ -595,6 +597,7 @@ const HELP = {
   ...NXQ_HELP,
   ...CTS_HELP,
   ...TEL_HELP,
+  ...MS_HELP,
   ...NXE_HELP,
   ...NXV_HELP,
   ...NXEV_HELP,
@@ -792,6 +795,8 @@ export function iosSession(getDev, getState, who = null) {
   const CTS = ctsCommands({ dev, err, S, each, enter: (m, c) => enter(m, c) });
   // NX-OS 的 model-driven telemetry（指令表在 nxtel.js）
   const TEL = telCommands({ dev, err, S, enter: (m, c) => enter(m, c) });
+  // VXLAN EVPN multi-site 的 Border Gateway（指令表在 nxmsite.js）
+  const MS = msCommands({ dev, err, enter: (m, c) => enter(m, c), each: (fn) => each(fn) });
   // NX-OS 的 ECMP：ip load-sharing 與 hardware profile dlb（指令表在 nxecmp.js）
   const NXE = nxeCommands({ dev, err, enter: (m, c) => enter(m, c) });
   // NX-OS 的維護模式（GIR）：system mode maintenance 與 BGP 的 isolate（指令表在 nxgir.js）
@@ -805,6 +810,7 @@ export function iosSession(getDev, getState, who = null) {
   const IF = [
     ...NXQ.ifc,
     ...CTS.ifc,
+    ...MS.ifc,
     ...NXL3.svi.map(([pat, fn]) => [pat, () => each((t) => (t.iface && t.iface.bind.t === 'svi' ? fn(t.iface) : err(`${t.name} 不是 VLAN 介面：ip forward 用在 L3VNI 的那個 VLAN 介面上（interface vlan <編號>）`)))]),
     ...NXEV.svi.map(([pat, fn]) => [pat, () => each((t) => (t.iface && t.iface.bind.t === 'svi' ? fn(t.iface) : err(`${t.name} 不是 VLAN 介面：fabric forwarding mode anycast-gateway 要設在 interface vlan <編號> 底下`)))]),
     ['description <...>', ([t]) => each((x) => { if (x.pc) x.pc.desc = t; else if (x.iface) x.iface.desc = t; })],
@@ -1670,6 +1676,7 @@ export function iosSession(getDev, getState, who = null) {
     ...NXQ.config,
     ...CTS.config,
     ...TEL.config,
+    ...MS.config,
     ...NXE.config,
     ...GIR.config,
     ...NXV.config,
@@ -3366,6 +3373,7 @@ export function iosSession(getDev, getState, who = null) {
     ...NXQ.sub,
     ...CTS.sub,
     ...TEL.sub,
+    ...MS.sub,
     ...NXE.sub,
     ...NXV.sub,
     ...NXEV.sub,
@@ -5579,6 +5587,7 @@ function nxBgpLines(dev) {
     if (n.desc) o.push(`    description ${n.desc}`);
     if (us) o.push(`    update-source ${longIf(us.label)}`);
     if (n.multihop) o.push(`    ebgp-multihop ${n.multihop}`);
+    if (n.peerType) o.push(`    peer-type ${n.peerType}`);
     if (n.bfd) o.push('    bfd');
     if (n.shut) o.push('    shutdown');
     o.push(...nbrEvpnLines(n));
@@ -5622,6 +5631,7 @@ export function runningConfig(state, dev) {
   const feats = Object.keys(dev.features || {}).filter((k) => dev.features[k]).sort();
   if (dev.nvEvpn) o.push('nv overlay evpn');
   if (dev.esiMh) o.push('evpn esi multihoming');
+  o.push(...msGlobalLines(dev));
   if (feats.length) o.push(...feats.map((f) => `feature ${f}`), '!');
   else if (dev.nvEvpn) o.push('!');
   if (dev.anycastMac) o.push(`fabric forwarding anycast-gateway-mac ${dotMac(dev.anycastMac)}`, '!');
@@ -6020,10 +6030,10 @@ export function runningConfig(state, dev) {
     if (pc && isSw(dev)) {
       const phy = [pc.speed && pc.speed !== 'auto' ? ` speed ${pc.speed}` : null, pc.duplex && pc.duplex !== 'auto' ? ` duplex ${pc.duplex}` : null].filter(Boolean);
       const nd = portNd(dev, p.id), ndl = [nd.cdp === false ? ' no cdp enable' : null, nd.tx === false ? ' no lldp transmit' : null, nd.rx === false ? ' no lldp receive' : null].filter(Boolean);
-      const def = pc.mode === defaultPortMode(dev.model) && pc.vlan === 1 && pc.native === 1 && (!pc.allowed || pc.allowed === 'all') && !pc.voice && !pc.noneg && !pc.qosTrust && !pc.trustDevice && !pc.poe && !ndl.length && !pc.shut && !peer && !pc.trust && !(+pc.lag > 0) && !(pc.ps && pc.ps.on) && !pc.storm && !pc.protected && !pc.raGuard && !pc.pvHost && !pc.pvMap && !/^pvlan/.test(pc.mode) && !pc.bpduguard && !pc.rootguard && pc.bpdufilter == null && pc.loopguard == null && !pc.dot1x && !phy.length && pc.portfast == null && !pc.desc && !pc.mtu && !pc.fec && !nxqPortSet(pc) && !pc.macsec && !pc.cts;
+      const def = pc.mode === defaultPortMode(dev.model) && pc.vlan === 1 && pc.native === 1 && (!pc.allowed || pc.allowed === 'all') && !pc.voice && !pc.noneg && !pc.qosTrust && !pc.trustDevice && !pc.poe && !ndl.length && !pc.shut && !peer && !pc.trust && !(+pc.lag > 0) && !(pc.ps && pc.ps.on) && !pc.storm && !pc.protected && !pc.raGuard && !pc.pvHost && !pc.pvMap && !/^pvlan/.test(pc.mode) && !pc.bpduguard && !pc.rootguard && pc.bpdufilter == null && pc.loopguard == null && !pc.dot1x && !phy.length && pc.portfast == null && !pc.desc && !pc.mtu && !pc.fec && !nxqPortSet(pc) && !pc.macsec && !pc.cts && !pc.msTrack;
       if (def) continue;
       o.push(`interface ${longIf(p.label)}`, ...desc, ...phy, ...(+pc.mtu ? [` mtu ${+pc.mtu}`] : []), ...(pc.fec ? [` fec ${pc.fec}`] : []));
-      o.push(...nxqPortLines(pc), ...ctsPortLines(pc));
+      o.push(...nxqPortLines(pc), ...ctsPortLines(pc), ...msPortLines(pc));
       if (pc.mode === 'routed') {
         const i = dev.ifaces.find((x) => x.bind.t === 'port' && x.bind.port === p.id);
         o.push(...(p.mgmt ? [] : [' no switchport']), ...(i ? l3lines(i) : []), ...(p.mgmt && !isNexus(dev) ? [' negotiation auto'] : []), ...ndl); // 帶外管理埠本來就不是交換埠（Nexus 的 mgmt0 沒有 negotiation auto）
