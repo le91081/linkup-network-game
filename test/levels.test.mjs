@@ -8601,6 +8601,50 @@ console.log('\nDNS：次要伺服器的區域轉送（serial、TCP 53、allow-tr
   }
 }
 
+console.log('\nWi-Fi 7：320 MHz、MLO、上行的速度、band steering、airtime fairness、OFDMA');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iwCmd } = await import('../src/ui/term-iw.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l213');
+  const mk = (f) => { const s = lv.setup(); if (f) f(s); settle(s); return s; };
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const iw = (s, id) => { const out = []; iwCmd(s, s.devices[id], ['dev', 'wlan0', 'link'], (t) => out.push(t)); return out.join('\n'); };
+  const as = (s, id) => s.devices[id].ifaces.find((x) => x.bind.t === 'wlan').rt.assoc;
+  const recable = (s) => { s.cables = s.cables.filter((c) => !(c.a.dev === 'ap' || c.b.dev === 'ap')); s.cables.push({ id: 'x', a: { dev: 'mg', port: '1' }, b: { dev: 'ap', port: 'eth0' } }); };
+  {
+    const s = mk();
+    const r = sim.runObjective(s, lv.objectives[0]);
+    ok(ev(s) === '000010' && /2\.5G PoE 交換器 ↔ 舊的 PoE 交換器/.test(r.reason) && as(s, 'nb7').width === 160 && /160MHz HE-MCS 11/.test(iw(s, 'nb7')) && /沒有打開 MLO/.test(iw(s, 'nb7')),
+      '開場：只有掃描器那一項通過；Wi-Fi 7 筆電在 6 GHz 160 MHz（2402 Mbps），但卡在舊交換器的 1 Gbps');
+    ok(as(s, 'nbold').band === '2.4GHz' && as(s, 'nbold').prefer24 && /band steering/.test(iw(s, 'nbold')), '舊筆電只看訊號挑頻段：坐在旁邊也連 2.4 GHz');
+    const A = sim.airOf(s, s.devices.ap, '2.4GHz');
+    ok(A.used > 0.9 && A.users.some((u) => u.dev === 'scan' && u.air > 0.9) && A.fair == null, '2.4 GHz：2 Mbps 的掃描器佔掉九成以上的空中時間（沒有 airtime fairness）');
+    ok(sim.wifiEff(s, s.devices.ap, '5GHz').eff < 0.35, '會議室 40 支手機各自搶：5 GHz 只剩三成的時間在傳資料');
+  }
+  {
+    const s = mk((x) => { recable(x); Object.assign(x.devices.ap.wifi, { width6: 320, mlo: true }); });
+    ok(as(s, 'nb7').width === 320 && !as(s, 'nb7').mlo && /不是純 WPA3/.test(as(s, 'nb7').noMlo) && sim.runObjective(s, lv.objectives[0]).pass, '接到 2.5G、開 320 MHz 與 MLO：速度到了，但 SSID 是 WPA2 / WPA3 混合，不做 MLO');
+  }
+  {
+    const s = mk((x) => { recable(x); x.devices.ap.wifi.mlo = true; x.devices.ap.wifi.ssids[0].sec = 'wpa3'; });
+    ok(as(s, 'nb7').mlo && !sim.runObjective(s, lv.objectives[0]).pass && !as(s, 'nbold') && !as(s, 'scan'), '只有 MLO（160 + 80 MHz）不到 2 Gbps；把唯一的 SSID 改成純 WPA3，只會 WPA2 的舊設備全部連不上');
+  }
+  {
+    const s = mk((x) => { lv.solve(x); x.devices.ap.wifi.minRate = 12; });
+    ok(!as(s, 'scan') && ev(s) === '111101', '調高最低資料速率：溫濕度閘道恢復了，但掃描器連不上');
+  }
+  {
+    const s = mk((x) => lv.solve(x));
+    const A = sim.airOf(s, s.devices.ap, '2.4GHz');
+    ok(ev(s) === '111111' && as(s, 'nb7').mlo && as(s, 'nb7').rate === 6631 && /Link 1 BSSID/.test(iw(s, 'nb7')) && /320MHz EHT-MCS 13/.test(iw(s, 'nb7')), '解法：六個目標通過；iw 列出 MLO 的兩條（6 GHz 320 MHz 5765 ＋ 5 GHz 866）');
+    ok(A.fair > 0.4 && A.used < 0.6 && s.flows[0].rt.mbps > 0 && s.flows[0].rt.mbps < 0.6 && /airtime fairness，它只能用 47%/.test(s.flows[0].rt.where), 'airtime fairness：掃描器被限制在它那一份空中時間（2.4 GHz 的一半），但還在上傳');
+    ok(as(s, 'nbold').band === '5GHz' && sim.wifiEff(s, s.devices.ap, '5GHz').eff > 0.8, 'band steering 把舊筆電推到 5 GHz；OFDMA 讓手機一起傳');
+    const s2 = cloneState(s); delete s2.devices.ap.wifi.ofdma; settle(s2);
+    ok(ev(s2) === '110110', '關掉 OFDMA：會議室的手機與 5 GHz 的舊筆電一起變慢');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

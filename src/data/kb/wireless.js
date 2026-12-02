@@ -63,4 +63,20 @@ export const WIRELESS = [
     body: ['回程也佔用空中時間：每多一跳速度大約減半。回程最好用 5 GHz 的乾淨頻道、兩台之間訊號要夠強；兩台 AP 的 mesh 金鑰（bridge group）要一樣才會連上。'],
     see: ['rssi', 'channel-width'],
   },
+  {
+    id: 'wifi-tuning', t: '基地台的效率設定：MLO、OFDMA、band steering、airtime fairness', en: 'Wi-Fi tuning: MLO / OFDMA / band steering / airtime fairness', cat: 'wireless',
+    keys: ['airtime fairness', 'ATF', 'band steering', 'performance anomaly', 'Multi-Link Operation', '320 MHz', '資源單位', '多鏈路'],
+    tags: ['Wi-Fi 7', 'MLO', 'OFDMA', 'airtime fairness', 'band steering'],
+    sum: '新世代的基地台很多功能要自己打開、而且有條件：320 MHz 與 MLO 要純 WPA3 的 SSID 與跟得上的上行；OFDMA 讓人多的時候還有效率；band steering 把雙頻的設備推到 5 GHz；airtime fairness 讓慢的設備不能拖累大家。',
+    body: [
+      '上行：Wi-Fi 7 的基地台多半是 2.5GbE、5GbE 或 10GbE 的埠，接在 1GbE 的交換器埠上，無線再快也只剩 1 Gbps；從基地台到伺服器的路上任何一段是 1 Gbps 也一樣。換基地台時一起檢查交換器的埠速與 PoE 預算（802.3at / bt）。',
+      '320 MHz 與 MLO：只有 6 GHz 放得下 320 MHz 的頻道，很多基地台預設還是 160 MHz。MLO（Multi-Link Operation）讓 Wi-Fi 7 的用戶端同時連 6 GHz 與 5 GHz，兩條一起傳、速度相加，其中一條被干擾時改走另一條。條件是基地台打開 MLO、用戶端支援，而且 SSID 要是純 WPA3（WPA2 / WPA3 的混合模式不做 MLO）：只會 WPA2 的舊設備另外留一個 SSID。',
+      'OFDMA：以前每台用戶端各自搶頻道（CSMA/CA），人一多，退避、碰撞與每個訊框的前導碼吃掉大部分的時間。OFDMA 把一次傳輸切成很多個資源單位 (RU)，同時給好幾台用戶端，小封包的手機、IoT 不必各自搶。基地台與用戶端都要是 Wi-Fi 6 以上，基地台還要打開。',
+      'Band steering：很多雙頻的舊設備只看訊號強度挑頻段，2.4 GHz 傳得遠、訊號通常比較強，所以坐在基地台旁邊也連 2.4 GHz。基地台打開 band steering，先不回應 2.4 GHz 的 probe，5 GHz 夠好的用戶端就被推到 5 GHz。',
+      'Airtime fairness：同一個頻道輪流用，預設是每台輪到的「機會」一樣，連線速率很低的設備送同樣的資料要花幾十倍的時間，把整個頻道拖住（performance anomaly）。打開 airtime fairness，每台分到的是一樣的「時間」，慢的設備只能用它那一份，其他人用不完的時間才給它。',
+    ],
+    fig: { type: 'table', head: ['設定', '解決什麼', '條件或代價'], rows: [['320 MHz', '6 GHz 的速度加倍', '基地台與用戶端都是 Wi-Fi 7；只有訊號很好的近距離跑得到最高速'], ['MLO', '兩個頻段一起傳，延遲穩定', '純 WPA3 的 SSID；舊設備另開 WPA2 的 SSID'], ['OFDMA', '人多時的效率', '用戶端要 Wi-Fi 6 以上，舊設備沒有好處'], ['Band steering', '雙頻設備黏在 2.4 GHz', '5 GHz 的訊號要夠；少數舊設備會連不上一陣子'], ['Airtime fairness', '慢的設備拖累整個頻道', '慢的設備自己更慢（但還連得上）'], ['調高最低資料速率', '信標太長、慢的設備', '太慢、太遠的設備直接連不上']] },
+    pit: ['換了 Wi-Fi 7 的基地台卻還接在 1GbE 的交換器上：無線再快也只有 1 Gbps。', '開了 MLO 但 SSID 是 WPA2 / WPA3 混合：用戶端只連一條。', '為了 MLO 把唯一的 SSID 改成純 WPA3：只會 WPA2 的掃描器、IoT 全部斷線。', '想趕走一台慢的設備就調高最低資料速率：它還要用的話，改開 airtime fairness。', 'OFDMA 預設沒開，以為 Wi-Fi 6 的基地台自己會用。'],
+    see: ['wifi-standards', 'wifi-slow', 'channel-width', 'wifi-security', 'poe'],
+  },
 ];

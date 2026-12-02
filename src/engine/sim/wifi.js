@@ -38,9 +38,35 @@ export function airOf(state, ap, band, skip) {
     const n = ssidsOf(state, o).filter((y) => !y.off).length;
     beacon += n * beaconAir(lowRate(o, band)); ssids += n;
   }
-  const users = (((state.rt.airUse || {})[ap.id + '|' + band]) || []).filter((u) => u.dev !== skip);
+  let users = (((state.rt.airUse || {})[ap.id + '|' + band]) || []).filter((u) => u.dev !== skip);
+  // airtime fairness：每台用戶端最多只能用平均分配的那一份空中時間（慢的設備不能再拖累大家）
+  const fair = ap.wifi && ap.wifi.atf ? fairShare(state, ap, band, Math.min(0.98, beacon)) : null;
+  if (fair != null) users = users.map((u) => (u.air > fair ? { ...u, air: fair, capped: true } : u));
   const used = Math.min(0.98, beacon + users.reduce((a, u) => a + u.air, 0));
-  return { beacon: Math.min(0.98, beacon), ssids, low, users, used };
+  return { beacon: Math.min(0.98, beacon), ssids, low, users, used, fair };
+}
+
+/**
+ * airtime fairness 的一份：扣掉信標之後，照這個頻段上連著的用戶端平均分。
+ * 只限制「一直在送」的設備（背景流量）：其他人用不完的時間還是給它；一大群手機的影響另外用 wifiEff 算
+ */
+export function fairShare(state, ap, band, beacon = 0) {
+  const n = ((state.rt.clients || {})[ap.id] || []).filter((c) => c.iface.rt.assoc && c.iface.rt.assoc.band === band).length;
+  return Math.max(0.01, (1 - beacon) / Math.max(1, n));
+}
+/** 一大群用戶端（會議室裡的幾十支手機）：state.wifiCrowd = [{ id, ap, band, n, ax（支援 Wi-Fi 6 的 OFDMA） }] */
+export const crowdOf = (state, ap, band) => (state.wifiCrowd || []).filter((c) => c.ap === ap.id && c.band === band && c.on !== false);
+/**
+ * 用戶端一多，大家搶著送（退避、碰撞、每個封包的前導碼）：真正拿來傳資料的時間變少。
+ * OFDMA（Wi-Fi 6 的基地台與用戶端都支援、基地台打開）：一次傳輸切成好幾個 RU 同時給好幾台，小封包的用戶端不必各自搶
+ * 回傳 { eff（0–1 的效率）, n, ax }
+ */
+export function wifiEff(state, ap, band) {
+  const cr = crowdOf(state, ap, band), n = cr.reduce((a, c) => a + (+c.n || 0), 0), ax = cr.filter((c) => c.ax).reduce((a, c) => a + (+c.n || 0), 0);
+  if (!n) return { eff: 1, n: 0, ax: 0, ofdma: false };
+  const ofdma = !!(ap.wifi && ap.wifi.ofdma) && band !== '2.4GHz-legacy';
+  const over = ofdma ? 0.06 * (n - ax) + 0.004 * ax : 0.06 * n;
+  return { eff: 1 / (1 + over), n, ax, ofdma };
 }
 
 /**
@@ -254,8 +280,10 @@ export function prepWifi(state) {
         const rf = rfAt(state, ap, d.pos), dist = rf.dist;
         // 剛偵測到雷達、正在換頻道：5 GHz 暫時沒有訊號，訊號夠的用戶端退回 2.4 GHz
         if (rf.band === '5GHz' && ap.rt.dfs && ap.rt.dfs.hold) { rf.band = rf.rssi24 >= -78 ? '2.4GHz' : null; rf.rssi = rf.rssi24; }
-        // 舊型的設備只有 2.4 GHz
-        if ((CATALOG[d.model] || {}).wifiOld) { rf.band = rf.rssi24 >= -78 ? '2.4GHz' : null; rf.rssi = rf.rssi24; }
+        // 舊型的設備、只有 2.4 GHz 的 IoT
+        if ((CATALOG[d.model] || {}).wifiOld || (CATALOG[d.model] || {}).only24) { rf.band = rf.rssi24 >= -78 ? '2.4GHz' : null; rf.rssi = rf.rssi24; }
+        // 偏好 2.4 GHz 的雙頻用戶端：2.4 GHz 的訊號不比 5 GHz 差（實際上幾乎總是比較強）就連 2.4 GHz。band steering：基地台先不回 2.4 GHz 的 probe，5 GHz 夠好就把它推到 5 GHz
+        if ((CATALOG[d.model] || {}).prefer24 && rf.band === '5GHz' && rf.rssi24 >= rf.rssi5 && !(ap.wifi && ap.wifi.bandSteer)) { rf.band = '2.4GHz'; rf.rssi = rf.rssi24; rf.steerable = true; }
         if (!rf.band) continue;
         ssidsOf(state, ap).forEach((s, idx) => {
           if (s.off || s.name !== w.ssid) return;
@@ -274,7 +302,7 @@ export function prepWifi(state) {
           const six = has6(ap) && (CATALOG[d.model] || {}).band6 && on6(s) && caps.includes('wpa3') && rf.rssi6 >= -65;
           const band = six ? '6GHz' : rf.band, rssi = six ? rf.rssi6 : rf.rssi;
           const cw = ap.rt.capwap, central = !!(cw && cw.joined && cw.mode === 'local');
-          const c = { ap: ap.id, idx, dist, key: +s.vlan > 0 ? +s.vlan : central ? 1 : 'u', isolate: !!s.isolate, sec: s.sec || 'open', rssi, band, walls: rf.walls.map((x) => x.mat), wallDb: rf.db, kv: !!s.kv, ft: !!s.ft, ssid: s.name, portal: s.portal && s.portal.on ? { ...s.portal } : null };
+          const c = { ap: ap.id, idx, dist, key: +s.vlan > 0 ? +s.vlan : central ? 1 : 'u', isolate: !!s.isolate, sec: s.sec || 'open', rssi, band, walls: rf.walls.map((x) => x.mat), wallDb: rf.db, kv: !!s.kv, ft: !!s.ft, ssid: s.name, portal: s.portal && s.portal.on ? { ...s.portal } : null, rssi5: rf.rssi5, ...(rf.steerable ? { prefer24: true } : {}) };
           if (central) Object.assign(c, { via: cw.wlc, capwap: cw.path });
           cands.push(c);
           if (!best || rssi > best.rssi) best = c;
@@ -304,7 +332,24 @@ export function prepWifi(state) {
       best.noisy = noisy;
       best.ch = chOf(apd, best.band);
       if (best.band === '5GHz') best.width = apd.rt.width5 || 80;
-      if (best.band === '6GHz') { best.width = 160; best.ch = +apd.wifi.ch6 || 37; }
+      if (best.band === '6GHz') {
+        best.ch = +apd.wifi.ch6 || 37;
+        // Wi-Fi 7：基地台與用戶端都支援、基地台設成 320 MHz 才用得到 320 MHz（速度是 160 MHz 的兩倍多：4096-QAM）
+        const w7 = !!((CATALOG[apd.model] || {}).wifi7 && (CATALOG[d.model] || {}).wifi7);
+        best.width = w7 && +apd.wifi.width6 === 320 ? 320 : 160;
+        if (best.width === 320) best.rate = Math.round(tier([5765, 2882, 1441]) * (noisy ? 0.5 : 1));
+        // MLO（多鏈路）：同時連 6 GHz 與 5 GHz，兩條一起傳。基地台要打開 MLO，SSID 要是純 WPA3（混合模式不做 MLO）
+        if (w7) {
+          if (!apd.wifi.mlo) best.noMlo = '基地台沒有打開 MLO';
+          else if (best.sec !== 'wpa3') best.noMlo = `SSID「${best.ssid}」不是純 WPA3（${WIFI_SEC[best.sec]}）：MLO 只在 WPA3 的 SSID 上`;
+          else if (!(best.rssi5 >= -68)) best.noMlo = '這個位置的 5 GHz 訊號不夠，只有 6 GHz 一條';
+          else {
+            const r5 = Math.round((best.rssi5 > -52 ? R5[0] : best.rssi5 > -62 ? R5[1] : R5[2]) * (noisy ? 0.5 : 1));
+            best.mlo = { links: [{ band: '6GHz', rate: best.rate, width: best.width }, { band: '5GHz', rate: r5, width: apd.rt.width5 || 80 }] };
+            best.rate += r5;
+          }
+        }
+      }
       i.rt.assoc = best;
       if (best.via) {
         // Local 模式：用戶端掛在 WLC 上（流量經 CAPWAP 回到 WLC 才放進 VLAN）。動畫照實際的隧道路徑走

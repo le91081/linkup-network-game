@@ -23,6 +23,7 @@ import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, rdmaCmd, 
 import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
 import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
 import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js';
+import { IW_HELP, iwCmd } from './term-iw.js';
 import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
 import { dockerDeliver } from '../engine/docker.js';
@@ -46,7 +47,7 @@ const WIN_CMD = {
   dir: 'ls',
 };
 // net-tools（ifconfig、arp、netstat、route）新的發行版預設沒有裝，已經由 iproute2 的 ip 指令取代
-const NET_TOOLS = { ifconfig: 'ip addr', arp: 'ip neigh（清掉：sudo ip neigh flush all）', netstat: 'ip -s link（網卡的計數器）', route: 'ip route' };
+const NET_TOOLS = { ifconfig: 'ip addr', arp: 'ip neigh（清掉：sudo ip neigh flush all）', netstat: 'ip -s link（網卡的計數器）', route: 'ip route', iwconfig: 'iw dev wlan0 link' };
 /** date 的格式：Mon Jan  5 09:00:12 CST 2026 */
 const linuxDate = (t) => `${t.day} ${t.mon} ${String(t.dd).padStart(2)} ${t.time} CST ${t.yyyy}`;
 
@@ -264,6 +265,7 @@ export function buildTerminal(ctx, body) {
       if ((dev.mounts || []).length) NFS_HELP.forEach((x) => print(x, 'dim'));
       if ((dev.services || []).some((x) => x.proto === 'tcp')) KERN_HELP.forEach((x) => print(x, 'dim'));
       DNSX_HELP.forEach((x) => print(x, 'dim'));
+      if (dev.ifaces.some((x) => x.bind.t === 'wlan')) print(IW_HELP, 'dim');
       if (isDnsServer(dev)) DNSX_SERVER_HELP.forEach((x) => print(x, 'dim'));
       if (dev.web && dev.web.acme) print('  sudo certbot certificates / sudo certbot renew [--dry-run]   Let\'s Encrypt 的憑證與續約（HTTP-01 要從網際網路連得到 TCP 80）', 'dim');
       if ((dev.apps || []).includes('api')) print('  curl -k -u 帳號:密碼 -H "Accept: application/yang-data+json" https://<IP>/restconf/data/…   呼叫 REST API（-X 方法、-d 內容、-i 顯示標頭）', 'dim');
@@ -300,8 +302,9 @@ export function buildTerminal(ctx, body) {
     } else if (NET_TOOLS[c]) {
       // Ubuntu 的原話
       print(`Command '${cmd}' not found, but can be installed with:`, 'warn');
-      print('sudo apt install net-tools', 'warn');
-      print(`  ↳ ${cmd} 屬於舊的 net-tools，新的 Linux 預設沒有裝：改用 ${NET_TOOLS[c]}`, 'hint');
+      const pkg = c === 'iwconfig' ? 'wireless-tools' : 'net-tools';
+      print(`sudo apt install ${pkg}`, 'warn');
+      print(`  ↳ ${cmd} 屬於舊的 ${pkg}，新的 Linux 預設沒有裝：改用 ${NET_TOOLS[c]}`, 'hint');
     }
     else if (c === 'date') {
       const t = plainStamp(st(), dev), off = dev.clock && !dev.clock.sync;
@@ -361,6 +364,8 @@ export function buildTerminal(ctx, body) {
       } else print('用法：sudo certbot certificates | sudo certbot renew [--dry-run]', 'warn');
     } else if (c === 'nmcli') {
       nmcli(args, sudo);
+    } else if (c === 'iw') {
+      iwCmd(app.state, dev, args, print);
     } else if (c === 'timedatectl') {
       const off = !!(dev.clock && dev.clock.sync === false);
       if (args[0] === 'set-ntp') {

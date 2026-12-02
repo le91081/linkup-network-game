@@ -12,7 +12,8 @@ import { fmtIp } from '../engine/ip.js';
 import { newGuestCode } from '../engine/portal.js';
 import { loopGuardOn } from '../engine/stpcfg.js';
 import { meshRole, meshHopMbps, MESH_MIN } from '../engine/mesh.js';
-import { peerOf, portOf, newSsid, cableAt, linkInfo } from '../engine/model.js';
+import { peerOf, portOf, newSsid, cableAt, linkInfo, CATALOG } from '../engine/model.js';
+import { wifiEff } from '../engine/sim.js';
 import { airOf, visibleSsids, WIFI_SEC, isBridgePort, hitsOf, P1, accessOf, portfastOn, macRows, clearMac, macAgeOf, saInfo, fmtDur, isTrunk, dtpSpeaker, WALL_MATS, errdisRows, bouncePort, ERR_CAUSES, ERR_RECOVERY_DEFAULT, CH5, DFS, blockOf, CH6, on6, has6, portalPending, portalAccept, transact } from '../engine/sim.js';
 import { cdpCfg, lldpCfg, portNd, setPortNd, neighbors, speaksCdp, speaksLldp } from '../engine/disc.js';
 import { ntpInfo, deviceTime, plainStamp, logRows, clearLog, syslogStats, NTP_POLL } from '../engine/ops.js';
@@ -212,9 +213,16 @@ export function radioCard(ctx) {
       field('2.4GHz 頻道', sel(ctx, ...bind(w, 'ch24', Number), Array.from({ length: 11 }, (_, n) => [n + 1, `頻道 ${n + 1}${[1, 6, 11].includes(n + 1) ? '（不重疊）' : ''}`]))),
       field('5GHz 頻道', sel(ctx, ...bind(w, 'ch5', Number), CH5.map((c) => [c, `頻道 ${c}${DFS.has(c) ? '（DFS）' : ''}`]))),
       field('5GHz 頻道寬度', sel(ctx, () => (w.width5 ? String(w.width5) : ''), (v) => { if (v) w.width5 = +v; else delete w.width5; }, [['', '自動（附近有人就縮窄）'], ['20', '20 MHz'], ['40', '40 MHz'], ['80', '80 MHz'], ['160', '160 MHz']])),
-      has6(ctx.dev) && field('6GHz 頻道（160 MHz）', sel(ctx, ...bind(w, 'ch6', Number), CH6.map((c) => [c, `頻道 ${c}`]))),
+      has6(ctx.dev) && field((CATALOG[ctx.dev.model] || {}).wifi7 ? '6GHz 頻道' : '6GHz 頻道（160 MHz）', sel(ctx, ...bind(w, 'ch6', Number), CH6.map((c) => [c, `頻道 ${c}`]))),
       field('發射功率', sel(ctx, ...bind(w, 'power'), [['low', '低（涵蓋範圍小）'], ['mid', '中'], ['high', '高（涵蓋範圍大）']])),
-      field('最低資料速率', sel(ctx, () => String(+w.minRate || 1), (v) => { if (+v > 1) w.minRate = +v; else delete w.minRate; }, [['1', '1 Mbps（相容最舊的 802.11b 設備）'], ['6', '6 Mbps'], ['12', '12 Mbps（建議）'], ['24', '24 Mbps（高密度）']]))),
+      field('最低資料速率', sel(ctx, () => String(+w.minRate || 1), (v) => { if (+v > 1) w.minRate = +v; else delete w.minRate; }, [['1', '1 Mbps（相容最舊的 802.11b 設備）'], ['6', '6 Mbps'], ['12', '12 Mbps（建議）'], ['24', '24 Mbps（高密度）']])),
+      (CATALOG[ctx.dev.model] || {}).wifi7 && field('6GHz 頻道寬度', sel(ctx, () => String(+w.width6 === 320 ? 320 : 160), (v) => { if (+v === 320) w.width6 = 320; else delete w.width6; }, [['160', '160 MHz'], ['320', '320 MHz（Wi-Fi 7）']]))),
+    h('div', { class: 'toggles' },
+      toggle(ctx, () => !!w.bandSteer, (v) => { if (v) w.bandSteer = true; else delete w.bandSteer; }, 'Band steering：雙頻的用戶端在 5 GHz 夠好的地方，推它連 5 GHz（不回 2.4 GHz 的 probe）', { rerender: true }),
+      toggle(ctx, () => !!w.atf, (v) => { if (v) w.atf = true; else delete w.atf; }, 'Airtime fairness：每台用戶端平分空中時間，慢的設備不能拖累大家', { rerender: true }),
+      toggle(ctx, () => !!w.ofdma, (v) => { if (v) w.ofdma = true; else delete w.ofdma; }, 'OFDMA（Wi-Fi 6）：一次傳輸同時給好幾台，人多的時候效率高很多', { rerender: true }),
+      (CATALOG[ctx.dev.model] || {}).wifi7 && toggle(ctx, () => !!w.mlo, (v) => { if (v) w.mlo = true; else delete w.mlo; }, 'MLO（Wi-Fi 7 多鏈路）：用戶端同時用 6 GHz 與 5 GHz；SSID 要是純 WPA3', { rerender: true })),
+    ctx.live(() => ['2.4GHz', '5GHz', '6GHz'].map((band) => { const E = wifiEff(ctx.state, ctx.dev, band); return E.n ? note(E.eff < 0.6 ? 'warn' : 'muted', `${band}：${E.n} 台用戶端搶同一個頻道，只剩 ${Math.round(E.eff * 100)}% 的時間在傳資料${E.ofdma ? '（OFDMA 打開了：Wi-Fi 6 的用戶端一起傳）' : '（沒有開 OFDMA：每台各自搶，退避與碰撞吃掉大部分的時間）'}`) : null; })),
     has6(ctx.dev) && note('muted', '6 GHz（Wi-Fi 6E）規定要用 WPA3：加密方式是 WPA3 或 WPA2 / WPA3 混合的 SSID 才會在 6 GHz 廣播（混合模式在 6 GHz 那一邊只用 WPA3），只支援 6E 的用戶端才看得到。'),
     ctx.live(() => {
       const rt = ctx.dev.rt || {}, ch = (rt.dfs && rt.dfs.to) || +w.ch5 || 36, wd = rt.width5;
@@ -229,7 +237,7 @@ export function radioCard(ctx) {
       const A = airOf(ctx.state, ctx.dev, band);
       if (!A.ssids && !A.users.length) return null;
       const who = A.users.slice().sort((x, y) => y.air - x.air).map((u) => `${nameOf(ctx, u.dev)} 佔 ${Math.round(Math.min(0.98, u.air) * 100)}%（連線速率 ${u.rate} Mbps，在送 ${u.mbps} Mbps）`);
-      const text = `${band === '2.4GHz' ? '2.4 GHz' : '5 GHz'} 的空中時間：信標 ${(A.beacon * 100).toFixed(1)}%（${A.ssids} 個 SSID，用 ${A.low} Mbps 送）${who.length ? '、' + who.join('、') : ''}${A.used > 0.3 ? `。合計 ${Math.round(A.used * 100)}%：其他用戶端只拿得到剩下的` : ''}`;
+      const text = `${band === '2.4GHz' ? '2.4 GHz' : '5 GHz'} 的空中時間：信標 ${(A.beacon * 100).toFixed(1)}%（${A.ssids} 個 SSID，用 ${A.low} Mbps 送）${who.length ? '、' + who.join('、') : ''}${A.used > 0.3 ? `。合計 ${Math.round(A.used * 100)}%：其他用戶端只拿得到剩下的` : ''}${A.fair != null ? `（airtime fairness：每台最多 ${Math.round(A.fair * 100)}%${A.users.some((u) => u.capped) ? '，有設備被限制了' : ''}）` : ''}`;
       return A.used > 0.1 || band === '2.4GHz' ? note(A.used > 0.3 ? 'warn' : 'muted', text) : null;
     })),
     ctx.live(() => {

@@ -11,7 +11,7 @@ import { parseIp } from '../ip.js';
 import { transact } from './transact.js';
 import { hash } from './core.js';
 import { ckptFlows, ckptResult } from '../ckpt.js';
-import { airOf } from './wifi.js';
+import { airOf, wifiEff, fairShare } from './wifi.js';
 
 /** 一條背景流量的來源埠：整條連線從頭到尾是同一個（不然照埠雜湊的 ECMP 每次重算都會換一條路） */
 export const flowSport = (f) => +f.sport || 49152 + (hash('flow/' + f.id) % 16384);
@@ -150,9 +150,14 @@ export function flowsTick(state) {
       const a = cd && cd.ifaces.map((i) => i.rt && i.rt.assoc).find((x) => x && (x.ap === wh.from || x.ap === wh.to));
       const apd = a && state.devices[a.ap];
       if (apd) {
-        const capMbps = Math.max(0.05, a.rate * 0.5 * (1 - airOf(state, apd, a.band, cd.id).beacon));
+        const A0 = airOf(state, apd, a.band, cd.id), E0 = wifiEff(state, apd, a.band);
+        let capMbps = Math.max(0.05, a.rate * 0.5 * (1 - A0.beacon) * E0.eff);
+        // airtime fairness：這一台最多只能用平均的那一份空中時間
+        const fs0 = apd.wifi && apd.wifi.atf ? fairShare(state, apd, a.band, A0.beacon) : null;
+        const fair = fs0 != null && a.rate * 0.5 * fs0 < capMbps;
+        if (fair) capMbps = Math.max(0.05, a.rate * 0.5 * fs0);
         air = { ap: apd.id, band: a.band, dev: cd.id, rate: a.rate };
-        cons.push({ key: `air|${apd.id}|${a.band}|${cd.id}`, mbps: capMbps, where: `${cd.name} 的 Wi-Fi（連線速率只有 ${a.rate} Mbps，實際大約送得出一半；${apd.name} 的空中時間已經被它佔滿）` });
+        cons.push({ key: `air|${apd.id}|${a.band}|${cd.id}`, mbps: capMbps, where: fair ? `${cd.name} 的 Wi-Fi（連線速率只有 ${a.rate} Mbps；${apd.name} 開了 airtime fairness，它只能用 ${Math.round(fs0 * 100)}% 的空中時間）` : `${cd.name} 的 Wi-Fi（連線速率只有 ${a.rate} Mbps，實際大約送得出一半；${apd.name} 的空中時間已經被它佔滿）` });
       }
     }
     items.push({ f, hops: hops.filter((h, n) => caps[n]), caps: caps.filter(Boolean), cons, want: Math.max(0, +f.mbps || 0), rate: 0, ip, res, src: res.srcIp, sport: res.sport ?? 0, dport: +f.port || 5201, air });
@@ -298,7 +303,10 @@ export function throughput(state, hops, mss = 1460, down = false) {
       const a = [state.devices[h.from], state.devices[h.to]].flatMap((d) => d.ifaces).map((i) => i.rt.assoc).find((x) => x && (x.ap === h.from || x.ap === h.to));
       const rate = a ? a.rate : 54;
       mbps = rate * 0.5;
-      note = `Wi-Fi 連線速率 ${rate} Mbps${a && a.noisy ? '（頻道互相干擾）' : ''}`;
+      note = `Wi-Fi 連線速率 ${rate} Mbps${a && a.mlo ? `（MLO：${a.mlo.links.map((l) => `${l.band === '6GHz' ? '6' : '5'} GHz ${l.rate}`).join(' ＋ ')}）` : a && a.width === 320 ? '（6 GHz 320 MHz）' : ''}${a && a.noisy ? '（頻道互相干擾）' : ''}`;
+      // 一大群用戶端搶著送：效率打折（OFDMA 讓 Wi-Fi 6 的用戶端不必各自搶）
+      const apE = a && state.devices[a.ap], E = apE && apE.wifi ? wifiEff(state, apE, a.band) : { eff: 1, n: 0 };
+      if (E.eff < 0.97) { mbps *= E.eff; note += `，${E.n} 台用戶端搶同一個頻道，只剩 ${Math.round(E.eff * 100)}% 的時間在傳資料${E.ofdma ? '（OFDMA 已經打開）' : '（沒有開 OFDMA）'}`; }
       // 基地台在用最低速率送多點傳送：剩下的空中時間才輪得到一般的資料
       const air = a ? ((state.rt.mair || {})[a.ap] || 0) : 0;
       if (air > 0.02) { mbps = Math.max(0.1, mbps * Math.max(0.01, 1 - air)); note += `，但基地台${air >= 1 ? '全部的' : '有 ' + Math.round(air * 100) + '% 的'}空中時間都在用最低速率送多點傳送的串流`; }

@@ -42,7 +42,7 @@ npm run build    # 輸出到 dist/
 | 11 維運與管理 | 18 | 備份與韌體、SSH、SNMP、設定封存、憑證、NetFlow、NTP 與 Syslog、AAA、帶外管理、Linux、DNS 的區域轉送 |
 | 12 語音與 QoS | 5 | IP 電話、語音 VLAN、LLQ 與整形、PoE 預算、網路攝影機 |
 | 13 進階路由 | 15 | OSPF 多區域與 stub / NSSA、網路類型（point-to-multipoint）、eBGP 與 iBGP、重分配、政策路由、VRF、EIGRP（stub、named mode、stuck in active）、RIP、PIM |
-| 14 無線控制器與無線環境 | 6 | CAPWAP、牆面衰減、漫遊、控制器備援、FlexConnect |
+| 14 無線控制器與無線環境 | 7 | CAPWAP、牆面衰減、漫遊、控制器備援、FlexConnect、Wi-Fi 7 |
 | 15 網路自動化 | 6 | RESTCONF、Ansible、Catalyst Center、NETCONF、範本、用 Git 管理設定 |
 | 16 雲端網路 | 5 | VPC、安全群組與網路 ACL、負載平衡器、peering 與 Transit Gateway、Terraform |
 | 17 虛擬化 | 6 | vSwitch、VRF、Docker、NIC teaming、vMotion |

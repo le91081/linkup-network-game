@@ -72,6 +72,22 @@ export const CATALOG = {
     kind: 'host', shape: 'laptop', vendor: 'Lenovo', title: 'Lenovo ThinkPad T14',
     tagline: '筆記型電腦 · 1GbE + Wi-Fi 6', ports: [rj('eth0', '乙太網路')], wlan: true,
   },
+  laptop7: {
+    kind: 'host', shape: 'laptop', vendor: 'Lenovo', title: 'Lenovo ThinkPad X1 Carbon Gen 13',
+    tagline: '筆記型電腦 · Wi-Fi 7（6 GHz 320 MHz、MLO）', ports: [rj('eth0', '乙太網路')], wlan: true, band6: true, wifi7: true,
+  },
+  laptopold: {
+    kind: 'host', shape: 'laptop', vendor: 'Acer', title: 'Acer Aspire 5（2019 年）',
+    tagline: '筆記型電腦 · Wi-Fi 5 雙頻（2.4 GHz 的訊號不比 5 GHz 差就連 2.4 GHz）· 不支援 WPA3', ports: [rj('eth0', '乙太網路')], wlan: true, prefer24: true, wifiCaps: ['open', 'wep', 'wpa2'],
+  },
+  scanner24: {
+    kind: 'host', shape: 'phone', vendor: 'Zebra', title: 'Zebra MC3200（舊型手持掃描器）',
+    tagline: '手持條碼掃描器 · 只有 2.4 GHz 802.11b/g/n · 不支援 WPA3', ports: [], wlan: true, wifiOld: true, wifiCaps: ['open', 'wep', 'wpa2'],
+  },
+  iot24: {
+    kind: 'host', shape: 'phone', vendor: 'Advantech', title: 'Advantech WISE-4250（溫濕度閘道）',
+    tagline: 'IoT 閘道 · 只有 2.4 GHz（802.11n）· 不支援 WPA3', ports: [], wlan: true, only24: true, wifiCaps: ['open', 'wep', 'wpa2'],
+  },
   laptop6e: {
     kind: 'host', shape: 'laptop', vendor: 'Lenovo', title: 'Lenovo ThinkPad T14 Gen 5',
     tagline: '筆記型電腦 · 1GbE + Wi-Fi 6E（支援 6 GHz）', ports: [rj('eth0', '乙太網路')], wlan: true, band6: true,
@@ -181,6 +197,14 @@ export const CATALOG = {
   ap: {
     kind: 'ap', shape: 'ap', vendor: 'Ubiquiti', title: 'Ubiquiti UniFi U6 Lite',
     tagline: 'Wi-Fi 6 無線基地台 · 需要 PoE 供電 (802.3af)', ports: [rj('eth0', 'LAN / PoE')], needsPoe: true, poe: { cls: 0, watts: 12 },
+  },
+  ap7: {
+    kind: 'ap', shape: 'ap', vendor: 'Ubiquiti', title: 'Ubiquiti UniFi U7 Pro',
+    tagline: 'Wi-Fi 7 三頻基地台（2.4 / 5 / 6 GHz，6 GHz 最寬 320 MHz、MLO）· 2.5GbE 上行 · 需要 PoE+ 供電 (802.3at)', ports: [rj('eth0', 'LAN / PoE', { speed: 2500 })], needsPoe: true, poe: { cls: 4, watts: 21 }, band6: true, wifi7: true,
+  },
+  sw8mg: {
+    kind: 'switch', shape: 'switch-s', vendor: 'TP-Link', title: 'TP-Link TL-SG3210XHP-M2',
+    tagline: '8 埠 2.5GbE PoE+ 交換器 + 2×10G SFP+', ports: [...seq(8, (i) => rj(String(i), String(i), { poe: true, speed: 2500 })), sfp('9'), sfp('10')], poeBudget: 240,
   },
   ap6e: {
     kind: 'ap', shape: 'ap', vendor: 'Ubiquiti', title: 'Ubiquiti UniFi U6 Enterprise',
