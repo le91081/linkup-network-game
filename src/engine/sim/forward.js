@@ -26,7 +26,8 @@ import { utmCheck, appIpsCheck, avCheck, emailCheck } from '../utm.js';
 import { redirectFor, learnRedirect, redirectRoute } from '../redirect.js';
 import { reflexAdd, reflexHit } from '../reflex.js';
 import { ltmPick, pickText, noVsReason } from '../ltm.js';
-import { floodedWhy } from '../dos.js';
+import { floodedWhy, sessFull, floodSessions, SESSION_MAX, fmtCount } from '../dos.js';
+import { ddosDrop } from '../ddos.js';
 import { cpWhy } from '../copp.js';
 
 // ───────────────────────────── 封包轉送 ─────────────────────────────
@@ -525,6 +526,8 @@ export function forward(state, ctx, startId, pkt) {
       if (dev.kind === 'internet' && dev.inet.fault && !dev.ifaces.some((i) => i.rt.ip === pkt.dst)) {
         return drop(`${dev.name} 的骨幹故障：封包到了業者那一端就出不去（線路燈號正常，介面沒有 down）`);
       }
+      // 業者的 DDoS 防護：客戶送來的 Flowspec 規則、清洗中心
+      if (dev.kind === 'internet' && dev.inet.ddos) { const why = ddosDrop(state, dev, pkt); if (why) return drop(why); }
       if (isLocal(dev, pkt.dst, vrfOf(inIf))) {
         if (dev.kind === 'router' && !pkt.reply && zbfActive(dev)) {
           const z = zbfCheck(dev, inIf, null, pkt, zbfAcl(dev));
@@ -547,6 +550,8 @@ export function forward(state, ctx, startId, pkt) {
     } else if (!cloud && isLocal(dev, pkt.dst, dev.id === ctx.vrfDev ? ctx.vrf : '')) {
       return { ok: true, dev: dev.id };
     }
+    // 從網際網路（業者那一邊）出發的封包：一出發就經過業者的邊界，Flowspec 與清洗中心在這裡處理
+    if (!inIf && dev.kind === 'internet' && dev.inet.ddos) { const why = ddosDrop(state, dev, pkt); if (why) return drop(why); }
 
     // VPN：符合通道的本地 / 遠端網段就加密後送給對端
     let tun = cloud ? cloud.tunnel || null : pkt.proto !== 'esp' && !pkt.natt && findTunnel(dev, pkt);
@@ -690,6 +695,11 @@ export function forward(state, ctx, startId, pkt) {
     if (inIf && !established && ctx.mid && (dev.kind === 'firewall' || (dev.kind === 'router' && zbfNeeds(dev, inIf, outIf)))) return lostSession();
     T('vf_ip_route_input_common', `find a route: flag=04000000 gw-${fmtIp(nh)} via ${outIf.id}`);
     if (inIf && !established) {
+      // 連線表滿了（SYN flood 的半開連線把它塞滿）：經過這台的所有新連線都建立不起來，不只是被打的那台
+      if (dev.kind === 'firewall' && !pkt.flood && !pkt.reply && sessFull(state, dev)) {
+        T('fw_forward_handler', 'session table full, drop');
+        return drop(`${dev.name} 的連線表滿了（${fmtCount(floodSessions(state, dev))} / ${fmtCount(SESSION_MAX[dev.model] || 700000)} 筆，幾乎都是 SYN flood 留下的半開連線）：新的連線一律建立不起來，經過這台的每一個人都受影響`);
+      }
       const v = filter(dev, inIf, outIf, pkt, dnat);
       T('fw_forward_handler', v.ok ? `Allowed by Policy-${v.rule || 0}:${v.nat ? ' SNAT' : ''}` : `Denied by forward policy check (policy ${v.rule || 0})`);
       if (stateful && !ctx.mid) sess(dev, { act: v.ok ? 'allow' : 'deny', proto: pkt.proto, ...o, rule: v.rule || 0, inIf: inIf.label, outIf: outIf.label });

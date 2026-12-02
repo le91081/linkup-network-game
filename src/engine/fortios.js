@@ -12,7 +12,7 @@ import { recompute } from './sim.js';
 import { transfer, configFile, IMAGES, PLATFORM, PLATFORM_NAME, ensureFlash } from './files.js';
 import { newHa, haOn, haStatusLines } from './ha.js';
 import { SSL_PROFILES, wfConfigLines, applyWfCli, appIpsConfigLines, applyAppIpsCli, dnsfAvConfigLines, applyDnsfAvCli, efConfigLines, applyEfCli } from './utm.js';
-import { dosConfigLines, applyDosCli, diagAnomaly } from './dos.js';
+import { dosConfigLines, applyDosCli, diagAnomaly, floodSessions, SESSION_MAX, sessFull } from './dos.js';
 
 // HA 的密碼在設定裡顯示成 ENC <十六進位>（貼回來也認得），也可以直接打明文
 const encPass = (p) => Array.from(new TextEncoder().encode(p)).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -985,6 +985,16 @@ function diagnose(state, d, what, raw = what) {
     return o;
   }
   if (what === 'sys session clear') { clearSessions(state, d); return ['（連線表已清空）']; }
+  // 連線表的統計：正常的連線 + SYN flood 留下的半開連線（SYN_SENT）
+  if (what === 'sys session stat') {
+    const rows = sessionRows(state, d), half = floodSessions(state, d), max = SESSION_MAX[d.model] || 700000;
+    const est = rows.filter((e) => e.proto === 'tcp' && e.st === 'est').length, syn = rows.filter((e) => e.proto === 'tcp' && e.st !== 'est' && e.st !== 'fin').length + half;
+    const full = sessFull(state, d);
+    return [`misc info:       session_count=${rows.length + half} setup_rate=${full ? 0 : Math.round(half / 10)} exp_count=0 clash=0`,
+      `        memory_tension_drop=0 ephemeral=0/${max} removeable=0`,
+      'TCP sessions:', `         ${est} in ESTABLISHED state`, `         ${syn} in SYN_SENT state`,
+      ...(full ? [`（連線表的上限是 ${max} 筆，已經滿了：新的連線一律建立不起來。半開連線每筆保留 10 秒，要在 SYN 進來的介面就丟掉，才不會佔住連線表）`] : [])];
+  }
   // diagnose sniffer packet <介面> '<篩選條件>' [詳細程度] [數量]
   const sn = raw.match(/^sniffer\s+packet\s+(\S+)(?:\s+(?:'([^']*)'|"([^"]*)"|(none)))?(?:\s+(\d))?(?:\s+(\d+))?(?:\s+\S+)?\s*$/i);
   if (/^sniffer/.test(what)) {
@@ -1215,7 +1225,7 @@ export function fortiSession(getDev, getState) {
     }
     if (cmd === 'diagnose' || cmd === 'diag') {
       const r = diagnose(st(), d, tok.slice(1).join(' ').toLowerCase(), line.trim().replace(/^diag(nose)?\s+/i, ''));
-      if (!r) return fail([...parseErr(tok[1] || ''), '（可用：diagnose vpn tunnel list、diagnose vpn ike gateway list、diagnose sys session list、diagnose sys session clear、diagnose sys ntp status、diagnose ips anomaly list）']);
+      if (!r) return fail([...parseErr(tok[1] || ''), '（可用：diagnose vpn tunnel list、diagnose vpn ike gateway list、diagnose sys session list、diagnose sys session stat、diagnose sys session clear、diagnose sys ntp status、diagnose ips anomaly list）']);
       out.push(...r);
       return res();
     }

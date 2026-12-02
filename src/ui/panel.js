@@ -59,6 +59,7 @@ import { isDnsServer } from '../engine/dns.js';
 import { isTftp, isFtp, isScp } from '../engine/files.js';
 import { buildCli } from './cli.js';
 import { buildFortiCli } from './forticli.js';
+import { ddosTab } from './panel-ddos.js';
 import { isIos, iosDirty, saveStartup } from '../engine/ios.js';
 
 /** 介面上的 OSPF 參數：區域、cost、priority、網路類型、被動介面、計時器、驗證 */
@@ -762,7 +763,7 @@ function baseTabs(dev) {
     case 'router': return [T.ifs, T.route, T.nat, T.acl, T.vpn, ['qos', 'QoS', V.qosTab], T.mgmt, T.status];
     case 'homerouter': return [['wan', '網際網路 (WAN)', hrWan], ['lan', '區域網路 (LAN)', hrLan], ['wifi', '無線網路', X.ssidTab], ['nat', '連接埠轉發', forwardsTab], T.status];
     case 'firewall': return [['if', '介面', fwIfaces], ['sdwan', 'SD-WAN', sdwanTab], ['pol', '政策', fwPolicies], ['utm', '安全設定檔', utmTab], ['nat', '虛擬 IP', forwardsTab], T.vpn, T.route, ['ha', 'HA', haTab], T.mgmt, ['log', '紀錄', M.logTab], T.status, ['fcli', 'CLI', buildFortiCli]];
-    default: return [['info', '線路資訊', inetInfo]];
+    default: return [['info', '線路資訊', inetInfo], dev.inet && dev.inet.ddos && ['ddos', 'DDoS 防護', ddosTab]].filter(Boolean);
   }
 }
 

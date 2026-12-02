@@ -14,6 +14,7 @@
 // 主機的 SYN cookie：d.sysctl['net.ipv4.tcp_syncookies']（Linux 預設 1）。開著的主機被 SYN flood 打，佇列滿了改用 cookie 回應，新的連線照樣進得來。
 import { parseIp } from './ip.js';
 import { linkInfo } from './model.js';
+import { ddosRate } from './ddos.js';
 
 /** 這個模擬認得的異常種類：[FortiOS 的名稱, 中文, 預設門檻（每秒封包數）] */
 export const ANOMALIES = [
@@ -58,7 +59,7 @@ export function computeDos(state, probe) {
     const dst = parseIp(a.ip || ''), anomaly = KIND[a.kind || 'syn'] || 'tcp_syn_flood';
     if (dst == null) continue;
     const kind = a.kind || 'syn';
-    const r = probe(a.from, { proto: kind === 'udp' ? 'udp' : kind === 'icmp' ? 'icmp' : 'tcp', dst, dport: a.port, quiet: true, flood: true });
+    const r = probe(a.from, { proto: kind === 'udp' ? 'udp' : kind === 'icmp' ? 'icmp' : 'tcp', dst, dport: a.port, ...(a.sport ? { sport: +a.sport } : {}), quiet: true, flood: true });
     const e = { id: a.id, label: a.label || '', kind, anomaly, ip: a.ip, port: a.port, pps: +a.pps || 0, mbps: +a.mbps || 0, reach: !!r.ok, why: r.ok ? '' : r.reason || '', victim: null, cables: [], seen: [], stop: null };
     // 路上的每一台 FortiGate：進來的那個介面有沒有 DoS 政策
     const reqHops = (r.hops || []).filter((h) => h.cable && !h.reply && !h.wave);
@@ -86,6 +87,9 @@ export function computeDos(state, probe) {
     // 灌滿線路：沿路每一段被佔掉多少（走到被丟掉的那一台為止；每一段最多只送得出那條線的速率）
     if (e.mbps > 0) {
       let rate = e.mbps;
+      // 業者的 Flowspec 限速（traffic-rate > 0）：在業者的邊界就只放這麼多進客戶的線路
+      const lim = ddosRate(state.devices[a.from], a);
+      if (lim != null) { rate = Math.min(rate, lim); e.limited = lim; }
       const endAt = e.stop ? e.stop.dev : !r.ok ? r.failDev : null;
       e.loads = [];
       for (const h of reqHops) {
@@ -124,6 +128,9 @@ export function floodSessions(state, d) {
   }
   return Math.min(n, SESSION_MAX[d.model] || 700000);
 }
+
+/** 連線表滿了：這台 FortiGate 不能再建立新的連線（經過它的所有新連線都被丟掉，不只是被打的那台） */
+export const sessFull = (state, d) => d.kind === 'firewall' && floodSessions(state, d) >= (SESSION_MAX[d.model] || 700000);
 
 /** 異常紀錄：狀況改變的時候各記一筆（log(dev, 嚴重程度, FortiGate 格式的內容)） */
 export function dosLog(state, log) {

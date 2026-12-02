@@ -8737,6 +8737,55 @@ console.log('\nFortiGate 的郵件過濾：IP 信譽、釣魚網址、DNSBL、�
   }
 }
 
+console.log('\nDDoS：業者的 Flowspec 與清洗中心、FortiGate 的連線表滿了');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { fortiSession } = await import('../src/engine/fortios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l216');
+  const mk = (f) => { const s = lv.setup(); if (f) f(s); settle(s); return s; };
+  const ev = (s) => sim.evaluate(s, lv.objectives.filter((o) => o.type !== 'ask')).map((r) => (r.pass ? 1 : 0)).join('');
+  const fgx = (s, l) => fortiSession(() => s.devices.fw, () => s).exec(l).out.join('\n');
+  const fs1 = (dst, o = {}) => (s) => s.devices.inet.inet.ddos.flowspec.push({ id: 1, dst, proto: 'udp', sport: 53, rate: 0, ...o });
+  const dosOn = (s) => { const F = fortiSession(() => s.devices.fw, () => s); for (const l of ['config firewall DoS-policy', 'edit 1', 'set interface "wan1"', 'config anomaly', 'edit "tcp_syn_flood"', 'set status enable', 'set action block', 'set threshold 2000', 'next', 'end', 'next', 'end']) F.exec(l); };
+  {
+    const s = mk();
+    const st = fgx(s, 'diagnose sys session stat');
+    ok(ev(s) === '0001' && /session_count=700000/.test(st) && /已經滿了/.test(st), '開場：每秒 8 萬個 SYN × 10 秒 = 80 萬筆，連線表的 70 萬筆滿了：外面連不到 API、辦公室開不了新網頁');
+    const r = sim.runObjective(s, lv.objectives[2]);
+    ok(/連線表滿了/.test(r.reason), '辦公室的新連線被丟的原因是連線表滿了（不是被打的那台）');
+  }
+  {
+    const s = mk(fs1('192.0.2.20/32'));
+    const amp = s.rt.dos.list.find((e) => e.id === 'amp');
+    ok(!amp.reach && amp.dropAt === 'inet' && /Flowspec 規則「192\.0\.2\.20\/32 UDP 來源埠 53 → 丟棄」/.test(amp.why) && ev(s) === '0001', 'Flowspec 丟掉反射放大：專線空了，可是連線表還是滿的');
+    dosOn(s); settle(s);
+    ok(ev(s) === '1111' && !/已經滿了/.test(fgx(s, 'diagnose sys session stat')), '再加上 wan1 的 DoS 政策（block）：SYN 在進來的介面就被丟掉，四個目標通過');
+  }
+  {
+    const s = mk((x) => { fs1('192.0.2.0/24')(x); dosOn(x); });
+    const r = sim.runObjective(s, lv.objectives[2]);
+    ok(!r.pass && /回程失敗：.*Flowspec 規則「192\.0\.2\.0\/24/.test(r.reason), 'Flowspec 寫成整個 /24：員工查 DNS 的回應（來源埠 53）也被業者丟掉');
+  }
+  {
+    const s = mk(fs1('198.51.100.0/24'));
+    ok(s.rt.dos.list.find((e) => e.id === 'amp').dropAt !== 'inet', '目的位址不是自己發布的網段：業者不接受這條規則');
+  }
+  {
+    const s = mk(fs1('192.0.2.20/32', { rate: 200 }));
+    const amp = s.rt.dos.list.find((e) => e.id === 'amp');
+    ok(amp.limited === 200 && amp.loads[0].mbps === 200, 'traffic-rate 200：反射放大在業者那邊被限速到 200 Mbps 才送進專線');
+  }
+  {
+    const s = mk((x) => { x.devices.inet.inet.ddos.scrub.on = true; });
+    ok(ev(s) === '1111' && s.rt.dos.list.every((e) => !e.reach && /清洗中心/.test(e.why)), '清洗中心：兩種攻擊都在業者那邊濾掉，四個目標通過（另一條要付費的路）');
+  }
+  {
+    const s = mk((x) => lv.solve(x));
+    ok(ev(s) === '1111' && sim.evaluate(s, lv.objectives).every((r) => r.pass), '解法：Flowspec + DoS 政策，所有目標通過');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');
