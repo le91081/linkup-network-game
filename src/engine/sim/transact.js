@@ -112,7 +112,7 @@ import { portalGate } from '../portal.js';
 function transactInner(state, fromId, spec) {
   const ctx = { ct: {}, log: [], hops: [], l3: [], cid: spec.keep || null, vrf: spec.vrf || '', vrfDev: fromId };
   const src = state.devices[fromId];
-  const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.deep ? { deep: ctx.deep } : {}), ...(ctx.wfBlock ? { wfBlock: ctx.wfBlock } : {}), ...(ctx.dnsf ? { dnsf: ctx.dnsf } : {}), ...(ctx.mailTag ? { mailTag: ctx.mailTag } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}), ...(ctx.rttl != null ? { rttl: ctx.rttl } : {}) });
+  const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.deep ? { deep: ctx.deep } : {}), ...(ctx.wfBlock ? { wfBlock: ctx.wfBlock } : {}), ...(ctx.dnsf ? { dnsf: ctx.dnsf } : {}), ...(ctx.mailTag ? { mailTag: ctx.mailTag } : {}), ...(ctx.utm ? { utm: ctx.utm } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}), ...(ctx.rttl != null ? { rttl: ctx.rttl } : {}) });
   let srcIp = spec.srcIp;
   if (srcIp == null) {
     if (isLocal(src, spec.dst, spec.vrf || '')) {

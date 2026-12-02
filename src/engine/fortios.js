@@ -313,7 +313,8 @@ const SEC = {
   // HA（FGCP）：兩台用 heartbeat 介面對接，群組名稱 / ID / 密碼一樣就組成叢集（engine/ha.js）
   'system ha': {
     single: true, only: (d) => d.kind === 'firewall',
-    fields: { 'group-id': 'b', 'group-name': 'q', mode: 'b', password: 'b', hbdev: 'hb', 'session-pickup': 'b', override: 'b', priority: 'b', monitor: 'q' },
+    fields: { 'group-id': 'b', 'group-name': 'q', mode: 'b', password: 'b', hbdev: 'hb', 'session-pickup': 'b', override: 'b', priority: 'b', monitor: 'q', 'load-balance-all': 'b', 'ha-mgmt-status': 'b' },
+    subs: { 'ha-mgmt-interfaces': { numeric: true, fields: { interface: 'q', gateway: 'b' } } },
     read(d) {
       const h = d.ha, f = {};
       if (!h) return [{ key: '', f }];
@@ -326,13 +327,14 @@ const SEC = {
       if (h.override) f.override = ['enable'];
       if ((h.prio ?? 128) !== 128) f.priority = [String(h.prio)];
       if ((h.monitor || []).length) f.monitor = [...h.monitor];
-      return [{ key: '', f }];
+      if (h.mode === 'a-a' && h.lbAll) f['load-balance-all'] = ['enable'];
+      if (h.mgmt) f['ha-mgmt-status'] = ['enable'];
+      return [{ key: '', f, ...(h.mgmt ? { sub: { 'ha-mgmt-interfaces': [{ key: '1', f: { interface: [h.mgmt.iface], ...(h.mgmt.gw ? { gateway: [h.mgmt.gw] } : {}) } }] } } : {}) }];
     },
-    write(d, key, f) {
+    write(d, key, f, sub = {}) {
       const one = (k) => (f[k] || [])[0];
       const mode = one('mode') || 'standalone';
-      if (mode === 'a-a') return ERR('Active-Active 這個模擬還沒有：請用 a-p (Active-Passive)');
-      if (!['standalone', 'a-p'].includes(mode)) return ERR('mode 必須是 standalone、a-p 或 a-a');
+      if (!['standalone', 'a-p', 'a-a'].includes(mode)) return ERR('mode 必須是 standalone、a-p 或 a-a');
       const gid = one('group-id') ?? '0', prio = one('priority') ?? '128';
       if (!/^\d+$/.test(gid) || +gid > 1023) return ERR('group-id 必須是 0 – 1023');
       if (!/^\d+$/.test(prio) || +prio > 255) return ERR('priority 必須是 0 – 255（預設 128）');
@@ -358,7 +360,19 @@ const SEC = {
       const pickup = onOff('session-pickup'), override = onOff('override');
       if (pickup == null) return ERR('session-pickup 必須是 enable 或 disable');
       if (override == null) return ERR('override 必須是 enable 或 disable');
-      const h = { ...newHa(), mode, group, gid: +gid, pass: f.password ? decPass(f.password) : '', hbdev: hb, monitor: mon, prio: +prio, override, pickup };
+      // 保留的管理介面：ha-mgmt-status enable + config ha-mgmt-interfaces → edit 1 → set interface / gateway
+      let mgmt = null;
+      if (one('ha-mgmt-status') === 'enable') {
+        const e = (((sub['ha-mgmt-interfaces'] || [])[0] || {}).f) || {}, mi = (e.interface || [])[0], gw = (e.gateway || [])[0];
+        if (!mi) return ERR('ha-mgmt-status enable 之後要在 config ha-mgmt-interfaces 裡 set interface <保留的管理介面>');
+        if (!d.ifaces.some((x) => x.id === mi)) return notFound(`ha-mgmt-interfaces 的 ${mi} 不是這台的介面`);
+        if (hb.includes(mi) || mon.includes(mi)) return ERR(`${mi} 已經是 heartbeat 或監控的介面，不能當保留的管理介面`);
+        if (gw && parseIp(gw) == null) return ERR('gateway 請填 IP 位址');
+        mgmt = { iface: mi, ...(gw ? { gw } : {}) };
+      }
+      const lbAll = onOff('load-balance-all');
+      if (lbAll == null) return ERR('load-balance-all 必須是 enable 或 disable');
+      const h = { ...newHa(), mode, group, gid: +gid, pass: f.password ? decPass(f.password) : '', hbdev: hb, monitor: mon, prio: +prio, override, pickup, ...(mode === 'a-a' && lbAll ? { lbAll: true } : {}), ...(mgmt ? { mgmt } : {}) };
       if (JSON.stringify(h) === JSON.stringify(newHa())) delete d.ha; else d.ha = h;
       return undefined;
     },

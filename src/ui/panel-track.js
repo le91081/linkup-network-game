@@ -23,6 +23,20 @@ export function fhrpBlock(ctx, i) {
     v.on && h('div', { class: 'toggles' },
       toggle(ctx, () => fhrpPreempt(v), (on) => { if (proto === 'vrrp') { if (on) delete v.preempt; else v.preempt = false; } else if (on) v.preempt = true; else delete v.preempt; },
         `優先權比較高時搶回${proto === 'glbp' ? ' AVG' : '轉送權'} (preempt)${proto === 'vrrp' ? '：VRRP 預設會搶' : `：${proto.toUpperCase()} 預設不搶`}`)),
+    // GLBP 的權重：weighted 依比例分配；weighting track 扣權重，掉到 lower 以下就不再轉送
+    v.on && proto === 'glbp' && grid2(
+      field('權重 (weighting)', inp(ctx, () => String((v.weight || {}).max || 100), (x) => { const n = +x; if (!(n >= 1 && n <= 254)) return; v.weight = { ...(v.weight || {}), max: n }; if (n === 100 && v.weight.lower == null && v.weight.upper == null) delete v.weight; }, { ph: '100', check: isNum(1, 254) })),
+      field('門檻 lower / upper', inp(ctx, () => (v.weight && (v.weight.lower != null || v.weight.upper != null) ? `${v.weight.lower ?? 1} / ${v.weight.upper ?? v.weight.max}` : ''), (x) => {
+        const m = String(x).match(/^\s*(\d+)\s*\/\s*(\d+)\s*$/);
+        const w = { max: (v.weight || {}).max || 100 };
+        if (m && +m[1] <= +m[2] && +m[2] <= w.max) v.weight = { ...w, lower: +m[1], upper: +m[2] }; else if (!String(x).trim()) { if (w.max === 100) delete v.weight; else v.weight = w; }
+      }, { ph: '例如 100 / 140（預設 1 / 最大值）', rerender: true }))),
+    v.on && proto === 'glbp' && h('div', { class: 'acl-h' }, h('span', { text: '權重的追蹤 (weighting track)' }), h('em', { text: '物件 Down 時扣權重；掉到 lower 以下這台就不再轉送，交給別台' })),
+    v.on && proto === 'glbp' && (v.wtrack || []).map((t, n) => h('div', { class: 'trow c-wtrk' },
+      sel(ctx, () => String(t.obj), (x) => { t.obj = +x; }, objs.map((o) => [o, `track ${o}：${trackText(dev, dev.track[o])}`]).concat(objs.includes(String(t.obj)) ? [] : [[String(t.obj), `track ${t.obj}（不存在）`]])),
+      inp(ctx, () => (t.dec != null ? String(t.dec) : ''), (x) => { if (x === '' || +x === 10) delete t.dec; else t.dec = +x; }, { ph: '扣 10', check: isNum(1, 254) }),
+      del(() => { v.wtrack.splice(n, 1); if (!v.wtrack.length) delete v.wtrack; ctx.commit(true); }))),
+    v.on && proto === 'glbp' && objs.length > 0 && h('div', { class: 'addrow' }, button('加入權重的追蹤', { ic: 'plus', small: true, onclick: () => { (v.wtrack ||= []).push({ obj: +objs[0] }); ctx.commit(true); } })),
     v.on && h('div', { class: 'acl-h' }, h('span', { text: '追蹤 (track)' }), h('em', { text: '追蹤的物件 Down 時扣掉優先權，讓別台接手' })),
     v.on && (v.track || []).map((t, n) => h('div', { class: 'trow c-trk' },
       sel(ctx, () => String(t.obj), (x) => { t.obj = +x; }, objs.map((o) => [o, `track ${o}：${trackText(dev, dev.track[o])}`]).concat(objs.includes(String(t.obj)) ? [] : [[String(t.obj), `track ${t.obj}（不存在）`]])),
@@ -46,6 +60,8 @@ export function fhrpBlock(ctx, i) {
         const mine = G.fwds.filter((f) => f.owner === me);
         out.push(note(mine.length ? 'ok' : 'muted', mine.length ? `AVF：負責轉送 ${mine.map((f) => `${f.mac}（第 ${f.n} 號）`).join('、')}；AVG 會把這些虛擬 MAC 輪流交給來問 ARP 的主機` : '這台現在沒有負責任何虛擬 MAC'));
         for (const f of G.fwds.filter((x) => !x.owner)) out.push(note('warn', `${f.mac} 的 AVF 失聯，${Math.ceil(f.wait)} 秒後由其他 AVF 接手`));
+        const w = s.weight;
+        if (w) out.push(note(w.low ? 'warn' : 'muted', `權重 ${w.w}（最大 ${w.max}${w.down.length ? `，追蹤的物件 Down 扣了 ${w.down.reduce((a, x) => a + x.dec, 0)}` : ''}）；門檻 lower ${w.lower}、upper ${w.upper}${w.low ? '：低於 lower，這台的虛擬 MAC 交給別的 AVF 轉送' : ''}`));
       }
       if (s.state === 'master' && s.dec && s.dec.total && s.peers) {
         const peers = (s.members || []).map(([d, id]) => { const x = state.devices[d], j = x && x.ifaces.find((y) => y.id === id); return j && j.rt && j.rt.vrrp ? { x, r: j.rt.vrrp } : null; }).filter(Boolean);

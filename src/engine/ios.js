@@ -1027,7 +1027,23 @@ export function iosSession(getDev, getState, who = null) {
         ...(proto === 'glbp' ? [[`glbp <g> load-balancing <lb>`, ([g, lb]) => {
           const x = ['round-robin', 'host-dependent', 'weighted'].find((y) => y.startsWith(lb.toLowerCase()));
           return x ? G(g, (v) => { if (x === 'round-robin') delete v.lb; else v.lb = x; }) : err('用法：glbp <群組> load-balancing round-robin | host-dependent | weighted');
-        }]] : []),
+        }],
+        // 權重：AVF 的權重（weighted 依比例分配主機）；權重掉到 lower 以下就不再轉送，回到 upper 以上才恢復
+        [`glbp <g> weighting track <obj> [...]`, ([g, obj, rest]) => {
+          const m = String(rest || '').trim().match(/^decrement\s+(\d+)$/i);
+          if (rest && String(rest).trim() && !m) return err('用法：glbp <群組> weighting track <物件> [decrement <1-254>]');
+          if (!/^\d+$/.test(obj)) return err('track 物件的編號是 1 – 1000');
+          return G(g, (v) => { const l = (v.wtrack ||= []).filter((t) => +t.obj !== +obj); l.push(m ? { obj: +obj, dec: +m[1] } : { obj: +obj }); v.wtrack = l; });
+        }],
+        [`no glbp <g> weighting track <obj> [...]`, ([g, obj]) => G(g, (v) => { v.wtrack = (v.wtrack || []).filter((t) => +t.obj !== +obj); if (!v.wtrack.length) delete v.wtrack; })],
+        [`glbp <g> weighting <max> [...]`, ([g, max, rest]) => {
+          const t = String(rest || '').trim(), lo = t.match(/lower\s+(\d+)/i), up = t.match(/upper\s+(\d+)/i);
+          if (!/^\d+$/.test(max) || +max < 1 || +max > 254) return err('glbp 的 weighting 是 1 – 254');
+          const L = lo ? +lo[1] : 1, U = up ? +up[1] : +max;
+          if (L > U || U > +max) return err('% lower 要小於等於 upper，upper 不能超過 weighting 的最大值');
+          return G(g, (v) => { v.weight = { max: +max, ...(lo ? { lower: L } : {}), ...(up ? { upper: U } : {}) }; });
+        }],
+        [`no glbp <g> weighting [...]`, ([g]) => G(g, (v) => { delete v.weight; })]] : []),
         [`no ${kw} <g> ip [...]`, ([g]) => G(g, (v) => { v.on = false; })],
         [`no ${kw} <g>`, ([g]) => G(g, (v) => { v.on = false; })],
         [`${kw} <g> <...>`, () => err(`這個模擬支援的 ${kw} 指令：ip、priority、preempt、track（timers、authentication 沒有模擬）`)],
@@ -6349,6 +6365,8 @@ function fhrpLines(v) {
   if (v.on && v.vip) l.push(` ${kw} ${g} ip ${v.vip}`);
   if (+v.prio && +v.prio !== 100) l.push(` ${kw} ${g} priority ${+v.prio}`);
   if (kw !== 'vrrp' && fhrpPreempt(v)) l.push(` ${kw} ${g} preempt`);
+  if (kw === 'glbp' && v.weight) l.push(` glbp ${g} weighting ${v.weight.max}${v.weight.lower != null ? ' lower ' + v.weight.lower : ''}${v.weight.upper != null ? ' upper ' + v.weight.upper : ''}`);
+  if (kw === 'glbp') for (const t of v.wtrack || []) l.push(` glbp ${g} weighting track ${t.obj}${t.dec != null ? ' decrement ' + t.dec : ''}`);
   if (kw === 'glbp' && v.lb) l.push(` glbp ${g} load-balancing ${v.lb}`);
   if (kw === 'vrrp' && !fhrpPreempt(v)) l.push(` no vrrp ${g} preempt`);
   for (const t of v.track || []) l.push(` ${kw} ${g} track ${t.obj}${t.dec != null ? ' decrement ' + t.dec : ''}`);

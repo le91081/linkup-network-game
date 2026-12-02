@@ -8834,6 +8834,81 @@ console.log('\nMACsec（MKA 的預先共用金鑰、must-secure）與 TrustSec�
   }
 }
 
+console.log('\nGLBP 的權重：weighted、weighting track、lower / upper 門檻');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l218');
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const conf = (s, id, ...ls) => { const S = iosSession(() => s.devices[id], () => s); const out = ['enable', 'configure terminal', ...ls, 'end'].map((l) => S.exec(l).out.join('\n')).join('\n'); settle(s); return out; };
+  const show = (s, id, cmd) => { const out = []; const S = iosSession(() => s.devices[id], () => s); S.exec('enable'); iosRun({ state: s }, id, S, cmd, (l) => out.push(l)); return out.join('\n'); };
+  const flush = (s) => { for (const n of [1, 2, 3, 4, 5, 6]) if (s.dyn.arp) delete s.dyn.arp['pc' + n]; for (const g of Object.values(s.dyn.glbp || {})) delete g.assign; settle(s); };
+  const mk = () => { const s = lv.setup(); settle(s); return s; };
+  {
+    const s = mk();
+    ok(ev(s) === '000' && /Load balancing: round-robin/.test(show(s, 'r1', 'show glbp')) && /Weighting 100 \(default 100\), thresholds: lower 1, upper 100/.test(show(s, 'r1', 'show glbp')), '開場：round-robin 平均分；上行斷了，分到那台的電腦整個不通');
+  }
+  {
+    const s = mk();
+    for (const [id, w] of [['r1', 150], ['r2', 50]]) conf(s, id, 'interface Gi0/0/1', 'glbp 1 load-balancing weighted', `glbp 1 weighting ${w}`);
+    flush(s);
+    ok(ev(s) === '100', 'weighted + 權重 150 / 50：R1 帶大部分的電腦，可是上行斷了還是會黑洞');
+    for (const id of ['r1', 'r2']) conf(s, id, 'track 1 interface GigabitEthernet0/0/0 line-protocol', 'exit', 'interface Gi0/0/1', 'glbp 1 weighting track 1 decrement 60');
+    ok(ev(s) === '101', '只加 weighting track、沒有門檻（lower 預設 1）：R1 的 150 − 60 = 90 還是高於 1，照樣轉送（R2 的 50 − 60 掉到 0 倒是會讓出）');
+    conf(s, 'r1', 'interface Gi0/0/1', 'glbp 1 weighting 150 lower 100 upper 140');
+    conf(s, 'r2', 'interface Gi0/0/1', 'glbp 1 weighting 50 lower 20 upper 45');
+    ok(ev(s) === '111' && /glbp 1 weighting 150 lower 100 upper 140\n glbp 1 weighting track 1 decrement 60\n glbp 1 load-balancing weighted/.test(runningConfig(s, s.devices.r1).join('\n')), '加上門檻：任何一台的上行斷了都不再轉送，三個目標通過；running-config 印得出來');
+    // 實際斷線：R1 的 Forwarder 交給 R2；回來之後要回到 upper 以上才拿回來
+    const c = s.cables.find((x) => (x.a.dev === 'r1' && x.a.port === 'Gi0/0/0') || (x.b.dev === 'r1' && x.b.port === 'Gi0/0/0'));
+    s.cut = { [c.id]: true }; settle(s);
+    const g = show(s, 'r2', 'show glbp');
+    ok(/Owner ID is 10\.20\.0\.2（權重 90 低於 lower 100/.test(g) && /Forwarder 1\n {4}State is Active/.test(g), 'R1 的專線斷了：R2 的 show glbp 看到 Forwarder 1 由自己接手（R1 權重 90 低於 lower 100）');
+    s.cut = {}; settle(s);
+    ok(!/低於 lower/.test(show(s, 'r2', 'show glbp')), '專線恢復：權重回到 150（≥ upper 140），R1 拿回自己的 Forwarder');
+    ok(/lower 要小於等於 upper/.test(conf(s, 'r1', 'interface Gi0/0/1', 'glbp 1 weighting 100 lower 90 upper 80')), 'lower 大於 upper 被拒絕');
+  }
+  {
+    const s = mk(); settle(s); lv.solve(s); settle(s);
+    ok(ev(s) === '111', '解法：兩台 weighted、權重與門檻、weighting track，三個目標通過');
+  }
+}
+
+console.log('\nFortiGate HA：heartbeat 經過交換器、保留的管理介面、Active-Active 與 Threat Protection 的上限');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { fortiSession, fortiConfig } = await import('../src/engine/fortios.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l219');
+  const ev = (s) => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const fg = (s, id, ...ls) => { const F = fortiSession(() => s.devices[id], () => s); const out = ls.map((l) => F.exec(l).out.join('\n')).join('\n'); settle(s); return out; };
+  const ios = (s, id, ...ls) => { const S = iosSession(() => s.devices[id], () => s); for (const l of ['enable', 'configure terminal', ...ls, 'end']) S.exec(l); settle(s); };
+  const total = (s) => Math.round(s.flows.reduce((a, f) => a + (f.rt.mbps || 0), 0));
+  const wan2 = (s, id) => s.devices[id].ifaces.find((i) => i.id === 'wan2').ip;
+  {
+    const s = lv.setup(); settle(s);
+    ok(ev(s) === '01100' && /同一個廣播網域裡找不到另一台 FortiGate/.test(s.devices.fga.rt.ha.why) && total(s) <= 705, '開場：heartbeat 的兩個埠不在同一個 VLAN，叢集組不起來；IPS + 防毒讓下載加起來卡在 700 Mbps');
+    ios(s, 'core', 'interface Gi1/0/4', 'switchport access vlan 99');
+    ok(s.devices.fga.rt.ha.role === 'primary' && s.devices.fgb.rt.ha.role === 'secondary' && wan2(s, 'fgb') === '10.99.0.11' && ev(s) === '11001', 'heartbeat 改到 VLAN 99：叢集組成；FG-B 的 wan2 被同步成 10.99.0.11、資料介面不處理流量，網管連不到 10.99.0.12');
+    fg(s, 'fga', 'config system ha', 'set ha-mgmt-status enable', 'config ha-mgmt-interfaces', 'edit 1', 'set interface "wan2"', 'next', 'end', 'end');
+    ok(s.devices.fgb.ha.mgmt && s.devices.fgb.ha.mgmt.iface === 'wan2' && wan2(s, 'fgb') === '10.99.0.11', 'ha-mgmt-interfaces 由主要機同步給 FG-B；可是 FG-B 的 wan2 早就被同步成主要機的位址了');
+    fg(s, 'fgb', 'config system interface', 'edit "wan2"', 'set ip 10.99.0.12 255.255.255.0', 'next', 'end');
+    ok(wan2(s, 'fgb') === '10.99.0.12' && wan2(s, 'fga') === '10.99.0.11' && sim.runObjective(s, lv.objectives[2]).pass, '在 FG-B 把 wan2 改回 10.99.0.12：保留的管理介面不同步，次要機也 SSH 得到');
+    ok(total(s) <= 705 && /Threat Protection/.test(s.flows.find((f) => f.rt.where).rt.where), 'Active-Passive：安全檢查只在主要機，加起來還是 700 Mbps');
+    const one = sim.runObjective(s, { type: 'speed', from: 'eng1', ip: '93.184.216.50', port: 443, bulk: 'down' });
+    fg(s, 'fga', 'config system ha', 'set mode a-a', 'end');
+    ok(s.devices.fgb.ha.mode === 'a-a' && total(s) >= 900 && ev(s) === '11111' && /set mode a-a/.test(fortiConfig(s, s.devices.fga).join('\n')) && /set ha-mgmt-status enable\n {4}config ha-mgmt-interfaces\n {8}edit 1\n {12}set interface "wan2"/.test(fortiConfig(s, s.devices.fga).join('\n')), 'set mode a-a：連線分給兩台的檢查引擎，加起來 900 Mbps 以上，五個目標通過；設定印得出來');
+    ok(/Threat Protection/.test(one.reason || one.log.map((l) => l.text).join('\n')), '單一條連線的 iperf3 被安全檢查引擎限制（說明寫出 Threat Protection）');
+    ok(/ha-mgmt-interfaces 的 nope 不是這台的介面/.test(fg(s, 'fga', 'config system ha', 'set ha-mgmt-status enable', 'config ha-mgmt-interfaces', 'edit 1', 'set interface "nope"', 'next', 'end', 'end')), '保留的管理介面要是存在的介面');
+  }
+  {
+    const s = lv.setup(); settle(s); lv.solve(s); settle(s);
+    ok(ev(s) === '11111', '解法：heartbeat 的 VLAN、ha-mgmt-interfaces、FG-B 的 wan2、Active-Active，五個目標通過');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

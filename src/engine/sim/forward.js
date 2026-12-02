@@ -22,7 +22,7 @@ import { lookupRoute, lookupRouteOn } from './l3.js';
 import { GRE_OVERHEAD, greRx, greTarget, isTun, nhrpRedirect, tunMode } from './gre.js';
 import { haLostNote } from '../ha.js';
 import { zbfActive, zbfCheck, zbfNeeds } from '../zbf.js';
-import { utmCheck, appIpsCheck, avCheck, emailCheck } from '../utm.js';
+import { utmCheck, appIpsCheck, avCheck, emailCheck, utmHeavy } from '../utm.js';
 import { redirectFor, learnRedirect, redirectRoute } from '../redirect.js';
 import { reflexAdd, reflexHit } from '../reflex.js';
 import { ltmPick, pickText, noVsReason } from '../ltm.js';
@@ -331,6 +331,13 @@ function glbpPick(state, dev, outIf, nh, cands, known, eps) {
     if (!live.length) return { drop: `GLBP 群組 ${k.split('|')[1]} 沒有任何 AVF 在轉送` };
     const as = (tbl.assign ||= {});
     if (lb === 'host-dependent') f = live[hash(H + '|' + k) % live.length];
+    else if (lb === 'weighted') {
+      // 依 AVF 的權重比例分配：只分給還在轉送自己虛擬 MAC 的 AVF（權重太低、被別人接手的不再分給新的主機）
+      const prim = live.filter((x) => !x.low && x.prim === x.owner).map((x) => ({ x, w: ((G.w || {})[x.owner] || { w: 100 }).w })).filter((y) => y.w > 0);
+      const tot = prim.reduce((a, y) => a + y.w, 0);
+      if (!tot) f = live[hash(H + '|' + k) % live.length];
+      else { let r = hash(H + '|' + k) % tot; f = prim.find((y) => (r -= y.w) < 0).x; }
+    }
     else if (as[H] != null) f = live[as[H] % live.length];
     else {
       // round-robin：依主機第一次來問 ARP 的順序輪流分配；引擎內部的試算不改紀錄，用這個網段上主機的固定順序
@@ -725,6 +732,8 @@ export function forward(state, ctx, startId, pkt) {
         if (efr.tag) ctx.mailTag = { ...efr.tag, dev: dev.id };
         const pol = dev.policies[v.rule - 1];
         if (pol && pol.utm && pol.dnsf && pkt.proto === 'udp' && pkt.dport === 53 && !pkt.reply) ctx.dnsf = { dev: dev.id, rule: v.rule };
+        // 要過安全檢查引擎的連線：傳輸速率受這台 FortiGate 的 Threat Protection 規格限制（Active-Active 分給兩台）
+        if (utmHeavy(pol) && !pkt.reply && !(ctx.utm || []).some((u) => u.dev === dev.id)) (ctx.utm ||= []).push({ dev: dev.id, rule: v.rule });
       }
       // TrustSec：目的地接在這台的 VLAN 上（出去的這一台）時，比對「來源 SGT → 目的 SGT」的 SGACL
       if (dev.cts && dev.cts.enforce && outIf && outIf.bind.t === 'svi' && !pkt.reply) {

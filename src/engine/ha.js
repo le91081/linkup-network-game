@@ -14,14 +14,20 @@
 //   - session-pickup enable：連線表同步給次要機，切換之後進行中的連線不會斷
 //   - heartbeat 線斷了：兩台都以為對方掛了，都當主要機（split brain），同一個 IP 出現在兩台上
 //
-// d.ha = { mode: 'standalone' | 'a-p', group, gid, pass, hbdev: [介面], monitor: [介面], prio, override, pickup }
+// d.ha = { mode: 'standalone' | 'a-p' | 'a-a', group, gid, pass, hbdev: [介面], monitor: [介面], prio, override, pickup, lbAll, mgmt: { iface, gw } }
+//   a-a（Active-Active）：流量一樣只進主要機，主要機把要做安全檢查的連線分給次要機處理（兩台的檢查引擎一起用）
+//   heartbeat 可以直接對接，也可以經過交換器：兩台的 heartbeat 埠要在同一個廣播網域（同一個 VLAN）
+//   mgmt（ha-mgmt-interfaces）：保留一個管理介面，每台用自己的位址（不同步），次要機也能直接管理
 // d.rt.ha = { role: 'primary' | 'secondary' | 'standalone', peer, alone, why, by }
 // state.dyn.ha[設備] = { role, peer, since, took, from }：記住上一次的角色（uptime 與接手的時間）
 import { hash } from './sim/core.js';
 import { logEvent } from './ops.js';
+import { l2Explore } from './sim/l2.js';
 
 export const newHa = () => ({ mode: 'standalone', group: '', gid: 0, pass: '', hbdev: [], monitor: [], prio: 128, override: false, pickup: false });
-export const haOn = (d) => !!(d && d.ha && d.ha.mode === 'a-p');
+export const haOn = (d) => !!(d && d.ha && (d.ha.mode === 'a-p' || d.ha.mode === 'a-a'));
+/** 保留的管理介面（ha-mgmt-interfaces）：每台自己的位址，次要機也在運作 */
+export const isHaMgmt = (d, i) => haOn(d) && !!(d.ha.mgmt && d.ha.mgmt.iface === i.id);
 /** 這台的序號（依設備 id 固定產生） */
 export const serialOf = (d) => (d.model === 'fg100f' ? 'FG100FTK' : 'FGT60FTK') + String(hash('sn:' + d.id) % 100000000).padStart(8, '0');
 const modelName = (d) => (d.model === 'fg100f' ? '100F' : '60F');
@@ -47,11 +53,16 @@ function hbPeer(state, d, name) {
   if (!l) return null;
   const p = state.devices[l.dev];
   const pi = p && p.ifaces.find((x) => x.bind.t === 'port' && x.bind.port === l.port);
+  // 經過交換器：同一個廣播網域裡找另一台 FortiGate 的介面
+  if (p && p.kind !== 'firewall' && p.sw) {
+    const fg = l2Explore(state, d.id, i).find((e) => e.dev !== d.id && state.devices[e.dev] && state.devices[e.dev].kind === 'firewall');
+    return fg ? { dev: state.devices[fg.dev], iface: fg.iface, via: p } : { dev: p, iface: pi, via: p, none: true };
+  }
   return p ? { dev: p, iface: pi } : null;
 }
 export const isHb = (d, i) => haOn(d) && (d.ha.hbdev || []).includes(i.id);
 /** 次要機的資料介面：不運作 */
-export const haIdle = (d, i) => !!(d.rt && d.rt.ha && d.rt.ha.role === 'secondary' && !isHb(d, i));
+export const haIdle = (d, i) => !!(d.rt && d.rt.ha && d.rt.ha.role === 'secondary' && !isHb(d, i) && !isHaMgmt(d, i));
 
 /** 依序比較，回傳 [贏的那台, 原因] */
 function elect(state, a, b) {
@@ -72,8 +83,9 @@ function syncConfig(pri, sec, fresh) {
   for (const [k, v] of Object.entries(pri)) {
     if (LOCAL.has(k)) continue;
     if (k === 'ifaces') {
-      const old = Object.fromEntries(sec.ifaces.map((i) => [i.id, i.rt]));
-      sec.ifaces = v.map((i) => { const { rt, ...cfg } = i; const c = JSON.parse(JSON.stringify(cfg)); c.rt = old[i.id] || fresh(sec, c); return c; });
+      const old = Object.fromEntries(sec.ifaces.map((i) => [i.id, i.rt])), own = Object.fromEntries(sec.ifaces.map((i) => [i.id, i]));
+      const keep = pri.ha && pri.ha.mgmt && pri.ha.mgmt.iface; // 保留的管理介面：次要機用自己的設定
+      sec.ifaces = v.map((i) => { if (i.id === keep && own[i.id]) return own[i.id]; const { rt, ...cfg } = i; const c = JSON.parse(JSON.stringify(cfg)); c.rt = old[i.id] || fresh(sec, c); return c; });
     } else if (k === 'mgmt') {
       sec.mgmt = { ...JSON.parse(JSON.stringify(v)) };
     } else sec[k] = JSON.parse(JSON.stringify(v));
@@ -116,7 +128,8 @@ export function prepHa(state, fresh) {
     else {
       const h = hbs.find((x) => x.dev.kind === 'firewall') || hbs[0];
       const p = h.dev;
-      if (p.kind !== 'firewall') why = `heartbeat 介面接到的是 ${p.name}，不是另一台 FortiGate（這個模擬的 heartbeat 要兩台直接對接）`;
+      if (h.none) why = `heartbeat 介面接到交換器 ${p.name}，可是同一個廣播網域裡找不到另一台 FortiGate（兩台的 heartbeat 埠要在同一個 VLAN）`;
+      else if (p.kind !== 'firewall') why = `heartbeat 介面接到的是 ${p.name}，不是另一台 FortiGate`;
       else if (!haOn(p)) why = `heartbeat 線另一端的 ${p.name} 沒有啟用 HA（mode 還是 standalone）`;
       else if (!fgs.includes(p)) why = `${p.name} 沒有開機`;
       else if (!h.iface || !(p.ha.hbdev || []).includes(h.iface.id)) why = `heartbeat 線接到 ${p.name} 的 ${h.iface ? h.iface.label : '?'}，但那不是它的 heartbeat 介面`;
@@ -160,7 +173,7 @@ export function prepHa(state, fresh) {
 export function haMacs(state) {
   for (const d of Object.values(state.devices)) {
     if (!d.rt || !d.rt.ha || d.rt.ha.role !== 'primary' || d.rt.ha.lost) continue;
-    d.ifaces.forEach((i, n) => { if (!isHb(d, i) && i.rt) i.rt.mac = haVmac(+d.ha.gid || 0, n); });
+    d.ifaces.forEach((i, n) => { if (!isHb(d, i) && !isHaMgmt(d, i) && i.rt) i.rt.mac = haVmac(+d.ha.gid || 0, n); });
   }
 }
 

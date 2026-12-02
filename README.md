@@ -36,7 +36,7 @@ npm run build    # 輸出到 dist/
 | 5 無線網路 | 7 | SSID 與加密、PoE 與頻道、訪客網路、頻道寬度與 DFS、6 GHz、入口網頁、mesh |
 | 6 網路安全 | 27 | DHCP Snooping、Port Security、ACL、DAI、802.1X、VLAN hopping、Private VLAN、ZBF、NGFW、DoS、DNSSEC、DoH 與沙箱、郵件過濾、Flowspec、MACsec 與 TrustSec |
 | 7 VPN 與廣域備援 | 19 | IPsec、SSL-VPN、雙線路備援、GRE / VTI / DMVPN、NAT-T、SD-WAN、MPLS L3VPN、Metro Ethernet |
-| 8 高可用與進階路由 | 15 | STP、EtherChannel、HSRP / VRRP / GLBP、DHCP Relay、OSPF、VLSM、BFD、防火牆 HA、MST、堆疊、UDLD |
+| 8 高可用與進階路由 | 17 | STP、EtherChannel、HSRP / VRRP / GLBP、DHCP Relay、OSPF、VLSM、BFD、防火牆 HA、MST、堆疊、UDLD、GLBP 的權重、FortiGate Active-Active |
 | 9 IPv6 | 12 | 位址與 SLAAC、雙協定、DHCPv6、OSPFv3、EIGRP for IPv6、RIPng、IPv6 ACL、RA Guard、Prefix Delegation、NAT64 |
 | 10 故障排除 | 17 | 網路已經設定好但被改壞了：IP 衝突、Trunk、路由與 NAT、雙工、OSPF 鄰居、STP、VPN、DNS、廣播風暴、VTP（版本 3、pruning）、Junos、AOS-CX、Wi-Fi |
 | 11 維運與管理 | 18 | 備份與韌體、SSH、SNMP、設定封存、憑證、NetFlow、NTP 與 Syslog、AAA、帶外管理、Linux、DNS 的區域轉送 |

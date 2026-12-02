@@ -321,15 +321,30 @@ function prepGlbp(state, c) {
       delete rec.fw[mk];
     }
     const avg = members.find((x) => state.dyn.vrrp[x.key] && state.dyn.vrrp[x.key].state === 'master');
-    const own = Object.entries(rec.fw).map(([mk, n]) => ({ n, mac: glbpMac(members[0].grp, n), owner: mk }));
-    const backup = own.slice().sort((a, b) => a.n - b.n)[0];
+    // 權重（glbp weighting）：最大值扣掉 Down 的 weighting track；掉到 lower 以下就不再轉送自己的虛擬 MAC，回到 upper 以上才恢復
+    const low = (rec.low ||= {}), W = {};
+    for (const x of members) {
+      const cfg = x.i.vrrp.weight || {}, max = +cfg.max || 100, down = [];
+      let dec = 0;
+      for (const t of x.i.vrrp.wtrack || []) { if (trackUp(state, x.d, t.obj).up) continue; const n = t.dec != null && t.dec !== '' ? +t.dec : 10; dec += n; down.push({ obj: t.obj, dec: n }); }
+      const w = { w: Math.max(0, max - dec), max, lower: cfg.lower != null ? +cfg.lower : 1, upper: cfg.upper != null ? +cfg.upper : max, down };
+      if (w.w < w.lower) low[x.key] = true; else if (w.w >= w.upper) delete low[x.key];
+      w.low = !!low[x.key];
+      W[x.key] = w;
+      x.i.rt.vrrp.weight = w;
+    }
+    for (const mk of Object.keys(low)) if (!alive.has(mk)) delete low[mk];
+    const own = Object.entries(rec.fw).map(([mk, n]) => ({ n, mac: glbpMac(members[0].grp, n), owner: mk, prim: mk }));
+    const backup = own.filter((f) => !low[f.owner]).sort((a, b) => a.n - b.n)[0];
+    // 權重太低的 AVF：它的虛擬 MAC 立刻交給另一台還在轉送的 AVF（secondary forwarder）
+    for (const f of own) if (low[f.owner]) { f.low = true; f.owner = backup ? backup.owner : null; }
     for (const [n, L] of Object.entries(rec.lost)) {
       const wait = L.at + GLBP_HOLD - now;
       if (wait > 0) state.rt.pending.push({ at: L.at + GLBP_HOLD, dev: members[0].d.id, kind: 'vrrp', text: `GLBP：其他 AVF 接手 ${glbpMac(members[0].grp, +n)}` });
       own.push({ n: +n, mac: glbpMac(members[0].grp, +n), owner: wait > 0 ? null : backup ? backup.owner : null, wait: wait > 0 ? wait : 0, prev: L.prev });
     }
     own.sort((a, b) => a.n - b.n);
-    out[k] = { avg: avg ? avg.key : null, fwds: own };
+    out[k] = { avg: avg ? avg.key : null, fwds: own, w: W };
     for (const x of members) {
       x.i.rt.vrrp.fwd = rec.fw[x.key] ?? null;
       x.i.rt.vrrp.glbp = k;

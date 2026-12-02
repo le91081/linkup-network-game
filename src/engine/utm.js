@@ -247,6 +247,10 @@ export function applyAppIpsCli(d, kind, lines) {
 // d.dnsf = { 名稱: { block: [類別編號] } }；政策 p.dnsf（dnsfilter-profile）
 // 不用解密：HTTPS 的網站也擋得住（查不到真正的位址）；可是電腦改用 DoH（DNS over HTTPS）或直接打 IP 就繞過了
 export const DNS_BLOCK_IP = '208.91.112.55'; // FortiGuard 的封鎖頁面
+/** 開了 IPS、防毒或應用程式控管的政策，一台最多處理多少（原廠規格的 Threat Protection Throughput，Mbps） */
+export const TP_MBPS = { fg60f: 700, fg100f: 1000 };
+/** 這條政策是不是要過安全檢查引擎（IPS、防毒、應用程式控管） */
+export const utmHeavy = (p) => !!(p && p.utm && (p.ips || p.av || p.app));
 export function dnsfVerdict(state, dev, p, n, name) {
   if (!p || !p.utm || !p.dnsf) return null;
   const prof = (dev.dnsf || {})[p.dnsf];

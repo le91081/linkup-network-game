@@ -1201,7 +1201,29 @@ const SHOW = {
     }
     return o;
   },
-  'show glbp': (st, d) => SHOW['_glbp'](st, d),
+  // 詳細：權重、門檻、weighting track，每一個 forwarder 由誰轉送
+  'show glbp': (st, d) => {
+    const v = fhrpIfs(d, 'glbp');
+    if (!v.length) return ['（這台沒有設定 GLBP）'];
+    return v.flatMap((i) => {
+      const r = i.rt.vrrp || { state: 'init' }, m = fhrpView(st, d, i), g = fhrpGroup(i.vrrp), G = ((st.rt.glbp || {})[r.glbp]) || { fwds: [], w: {} };
+      const w = r.weight || { w: 100, max: 100, lower: 1, upper: 100, down: [] };
+      const who = (key) => { if (!key) return 'unknown'; if (key.startsWith(d.id + '/')) return 'local'; const od = st.devices[key.split('/')[0]], oi = od && od.ifaces.find((y) => od.id + '/' + y.id === key); return oi && oi.rt.ip != null ? fmtIp(oi.rt.ip) : od ? od.name : key; };
+      return [`${longIf(i.label)} - Group ${g}`, `  State is ${m.hsrpState}`, `  Virtual IP address is ${i.vrrp.vip || 'unknown'}`, '  Hello time 3 sec, hold time 10 sec',
+        `  Preemption ${r.pre ? 'enabled' : 'disabled'}`, `  Active is ${m.active || 'unknown'}`, `  Standby is ${m.standby || 'unknown'}`,
+        `  Priority ${r.prio != null ? r.prio : +i.vrrp.prio || 100} (${+i.vrrp.prio && +i.vrrp.prio !== 100 ? 'configured' : 'default'})`,
+        `  Weighting ${w.w} (${i.vrrp.weight ? 'configured' : 'default'} ${w.max}), thresholds: lower ${w.lower}, upper ${w.upper}`,
+        ...(i.vrrp.wtrack || []).map((t) => { const u = trackUp(st, d, t.obj); return `    Track object ${t.obj} state ${u.up ? 'Up' : 'Down'} decrement ${t.dec != null ? t.dec : 10}`; }),
+        `  Load balancing: ${i.vrrp.lb || 'round-robin'}`,
+        `  There are ${G.fwds.length} forwarders (${G.fwds.filter((f) => f.owner === d.id + '/' + i.id).length} active)`,
+        ...G.fwds.flatMap((f) => {
+          const pw = (G.w || {})[f.prim] || {};
+          return [`  Forwarder ${f.n}`, `    State is ${f.owner === d.id + '/' + i.id ? 'Active' : f.owner ? 'Listen' : 'Init'}`, `    MAC address is ${dotMac(f.mac)} (${f.prim && f.prim.startsWith(d.id + '/') ? 'default' : 'learnt'})`,
+            `    Owner ID is ${who(f.prim)}${f.low ? `（權重 ${pw.w} 低於 lower ${pw.lower}：不再轉送，交給別的 AVF）` : ''}`, `    Active is ${who(f.owner)}${f.owner && f.owner !== f.prim ? ' (secondary)' : ' (primary)'}, weighting ${((G.w || {})[f.owner] || {}).w ?? '-'}`];
+        }),
+        ...(r.why ? [`（${r.why}）`] : []), ''];
+    });
+  },
   'show standby brief': (st, d) => {
     const v = fhrpIfs(d, 'hsrp');
     if (!v.length) return ['（這台沒有設定 HSRP）'];

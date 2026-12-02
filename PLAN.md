@@ -56,7 +56,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 6. VPN 與廣域網路 | 13 | 0 | 0 | 0 |
 | 7. 無線網路 | 12 | 0 | 0 | 0 |
 | 8. IPv6 | 10 | 0 | 0 | 0 |
-| 9. 高可用 | 11 | 0 | 0 | 0 |
+| 9. 高可用 | 13 | 0 | 0 | 0 |
 | 10. 時間、效能與流量 | 12 | 0 | 0 | 0 |
 | 11. 設備管理與維運 | 18 | 0 | 0 | 0 |
 | 12. 自動化、雲端與虛擬化 | 6 | 0 | 0 | 0 |
@@ -64,7 +64,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **222** | **0** | **0** | **5** |
+| **合計** | **224** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -75,7 +75,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
-| 高可用 | FortiGate HA 的 Active-Active、heartbeat 經過交換器、ha-mgmt-interface；GLBP 的 weighted 依權重分配；逐個插座的電流 | — |
+| 高可用 | 逐個插座的電流 | — |
 | 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界）；Python 腳本的關卡 | 對應 ENCOR 1.3、6.1 與 CCIE 2.1；知識庫已經有文章 |
 | 資料中心 | EVPN 的 multihoming (ESI)、multi-site、帶 L3VNI 的主機路由；八張 GPU 的機型；UCS 與 Intersight、Fibre Channel（VSAN、zoning、NPV）、ACI、Nexus Dashboard | VXLAN、EVPN、L3VNI 已經有（21-4、21-5、22-8）；後四項是 DCCOR 的運算、儲存網路與 ACI 條目 |
 | 工程品質 | 依章節延遲載入 | — |
@@ -258,6 +258,8 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 堆疊、MLAG / vPC | ✅ | Catalyst 9300 的堆疊（StackWise-480）：兩台成員是一台交換器（埠名稱 Gi2/0/1、一份設定、一個 STP bridge），Active / Standby / Removed 的角色、優先權（`switch N priority`，特權模式、不在 running-config）、選 Active（優先權 → MAC，不搶回，整個堆疊重新開機才重選）、成員故障時它的埠全部斷線、Standby 接手 (SSO)、堆疊線（Full / Half ring）、跨成員的 EtherChannel；`show switch [detail \| stack-ports]`、`show redundancy`、`show inventory`、running-config 的 `switch N provision`；「堆疊」分頁、故障演練的 `member`。Nexus 的 vPC：`feature vpc`、`vpc domain`（`peer-keepalive destination … source … vrf …`、`role priority`、`peer-gateway`、`auto-recovery`）、`interface port-channel N` → `vpc N` / `vpc peer-link`；兩台報出同一個 LACP 身分，下面的 Port-channel 跨兩台；vPC 編號與成員埠設定的一致性檢查（secondary 暫停）；peer-link 斷線時 keepalive 通 → secondary 暫停 vPC、不通 → dual-active；從 peer-link 收到的不送往兩邊都在用的 vPC；`show vpc [brief \| peer-keepalive]`、`show port-channel summary`、running-config | 4-9、8-13 |
 | 防火牆 HA | ✅ | FortiGate 的 FGCP Active-Passive：heartbeat 介面直接對接、群組名稱 / ID / 密碼與型號、版本要一致；選主要機依監控的介面 → HA uptime → priority → 序號（override enable 時 priority 在 uptime 前面）；主要機同步設定（priority、override、名稱除外）、主要機的介面用虛擬 MAC、次要機的資料介面不運作；session-pickup 同步連線表；heartbeat 斷了兩台都當主要機 (split brain)；`config system ha`、`get system ha status`、圖形介面的 HA 分頁 | 8-10 |
 | GLBP | ✅ | AVG 選舉（同 HSRP，preempt 預設關）、最多四台 AVF 各一個虛擬 MAC（0007.b400.XXYY）、round-robin / host-dependent、AVF 失聯 10 秒後由其他 AVF 接手；`show glbp brief` | 8-9 |
+| GLBP 的權重 | ✅ | `glbp <群組> load-balancing weighted`（AVG 依權重比例發虛擬 MAC）、`glbp <群組> weighting <最大值> [lower <n>] [upper <n>]`、`glbp <群組> weighting track <物件> [decrement <n>]`：權重掉到 lower 以下就不再轉送自己的虛擬 MAC、立刻交給別的 AVF，回到 upper 以上才拿回來（lower 預設 1）；`show glbp`（Weighting、thresholds、每個 Forwarder 由誰轉送）；介面卡片的權重、門檻與權重的追蹤 | 8-16 |
+| 防火牆 HA 進階 | ✅ | heartbeat 經過交換器（兩台的埠要在同一個廣播網域）；保留的管理介面（`ha-mgmt-status`、`config ha-mgmt-interfaces`：不同步、每台自己的位址，次要機也能直接管理）；Active-Active（`set mode a-a`、`load-balance-all`）：主要機把要做安全檢查的連線依雜湊分給兩台，開了 IPS / 防毒 / 應用程式控管的流量受每台的 Threat Protection 規格限制（60F 700 Mbps、100F 1 Gbps；背景流量與 iperf3 都算），單一連線不會變快；HA 分頁的模式、load-balance-all 與管理介面 | 8-17 |
 | 電力備援 | ✅ | 兩個電源槽的設備（FG-100F、Catalyst 9300、Nexus、9800、機架伺服器）：每個 PSU 裝了沒、接 A 路或 B 路；全部沒電的設備關機、斷線的原因寫出是哪一路斷電；故障演練可以讓某一路斷電；`show environment power`（Catalyst 與 Nexus 的格式）、「電源」分頁；UPS 的負載、過載與電池時間；機櫃每一路 PDU 的容量與斷路器 | 4-6、4-10、22-6 |
 
 ## 10. 時間、效能與流量
@@ -398,7 +400,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 217 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 219 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -409,7 +411,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 5 無線網路 | 7 | 5-1 家裡的 Wi-Fi、5-2 辦公室基地台、5-3 訪客 Wi-Fi、5-4 下午的視訊會議一直斷、5-5 新筆電明明支援 Wi-Fi 6E、5-6 訪客連上 Wi-Fi，卻沒有跳出登入頁面、5-7 倉庫拉不到線 |
 | 6 網路安全 | 27 | 6-1 誰在發 IP？、6-2 不速之客、6-3 存取控制清單、6-4 管理介面加固、6-5 冒牌閘道、6-6 搶走根橋、6-7 你是誰？、6-8 偽裝成交換器、6-9 只開了 TCP、6-10 交換器變成了 Hub、6-11 跳進伺服器 VLAN 的封包、6-12 飯店的房間網路、6-13 星期一早上，有線網路全部登不進去、6-14 分公司只有一台路由器，也要當防火牆、6-15 上班時間有人在玩線上博弈、6-16 防火牆擋得住位址，擋不住應用程式、6-17 同事點了釣魚信的連結，還下載了「發票」、6-18 午休才開放的影音網站，晚上八點才打得開、6-19 網頁打得開，名稱卻查不到、6-20 稽核報告：設定檔裡的密碼看得一清二楚、6-21 網站沒有壞，卻沒有人連得上、6-22 線路被灌滿了、6-23 用 Google DNS 的客人打不開官網、6-24 DNS 過濾與防毒都開了，還是有漏網之魚、6-25 垃圾信過濾開了，釣魚信照樣進來、廠商的請款單卻不見了、6-26 這次被打的是不能停的 API、6-27 兩棟樓之間的光纖，經過別人的機房 |
 | 7 VPN 與廣域備援 | 19 | 7-1 站對站 VPN、7-2 在家上班、7-3 雙線路備援、7-4 三個據點，一個中心、7-5 線路燈還亮著、7-6 小檔案可以，大檔案卡住、7-7 兩個分公司的連線一下通一下斷、7-8 稽核報告：ERP 的內容在網路上看得到、7-9 每加一個網段就要改兩邊的 ACL、7-10 門市之間的監視器畫面、7-11 新分公司在共享辦公室裡、7-12 換了主機板電池，VPN 就起不來了、7-13 下午一塞車，電話就斷斷續續、7-14 換成 MPLS 專線之後，分公司和總公司互相看不到、7-15 離職的同事還連得上 VPN、7-16 專線拉好了，兩邊卻不通、7-17 多拉一條備援，兩邊一起停擺、7-18 兩家客戶，同一組位址、7-19 連上 VPN 就不能上網 |
-| 8 高可用與進階路由 | 15 | 8-1 迴圈與生成樹、8-2 EtherChannel、8-3 閘道備援、8-4 集中式 DHCP、8-5 OSPF 路徑選擇、8-6 切蛋糕、8-7 閘道還活著，但出不去、8-8 主線斷了，電話斷了四十秒、8-9 兩台閘道，只有一台在做事、8-10 防火牆一壞，全公司就斷網、8-11 兩台核心說好分擔，結果全擠在 Core-1、8-12 備援線一接上，整棟樓斷網、8-13 兩台疊成一台，壞一台全公司斷線、8-14 燈都亮著，網路卻一直風暴、8-15 會議室的小交換器 |
+| 8 高可用與進階路由 | 17 | 8-1 迴圈與生成樹、8-2 EtherChannel、8-3 閘道備援、8-4 集中式 DHCP、8-5 OSPF 路徑選擇、8-6 切蛋糕、8-7 閘道還活著，但出不去、8-8 主線斷了，電話斷了四十秒、8-9 兩台閘道，只有一台在做事、8-10 防火牆一壞，全公司就斷網、8-11 兩台核心說好分擔，結果全擠在 Core-1、8-12 備援線一接上，整棟樓斷網、8-13 兩台疊成一台，壞一台全公司斷線、8-14 燈都亮著，網路卻一直風暴、8-15 會議室的小交換器、8-16 一條快、一條慢，GLBP 卻平均分、8-17 防火牆叢集搬進新機房之後 |
 | 9 IPv6 | 12 | 9-1 IPv6 初體驗、9-2 雙協定、9-3 位址從哪裡來？、9-4 IPv6 也要動態路由、9-5 封了 IPv4，忘了 IPv6、9-6 IPv6 的預設閘道被搶走了、9-7 內部網站加了 IPv6 之後、9-8 IPv6 過不了 VPN、9-9 換了 ISP，IPv6 就上不了網、9-10 防火牆開了 IPv6，網站卻都打不開、9-11 新大樓只有 IPv6，網站卻大多只有 IPv4、9-12 新大樓只有 IPv6，舊工廠還在跑 RIPng |
 | 10 故障排除 | 17 | 10-1 誰搶了我的 IP、10-2 樓層之間又斷了、10-3 分公司的求救電話、10-4 明明連得上，為什麼這麼慢、10-5 分公司的 OSPF 鄰居起不來、10-6 流量為什麼繞去實驗室、10-7 VPN 通了，資料卻過不去、10-8 DNS 改了，為什麼還連到舊的、10-9 整層樓都慢了、10-10 新交換器一插上去，整棟樓的 VLAN 都不見了、10-11 會議室的電腦每隔一分鐘就斷一次、10-12 大廳的電視一開，倉庫就傳不動檔案、10-13 換成 Juniper 之後，什麼都不通、10-14 3F-12 的網路孔沒有網路、10-15 新的交換器是 Aruba、10-16 Wi-Fi 很慢、10-17 升級到 VTP 版本 3，順便把倉庫的上行救回來 |
 | 11 維運與管理 | 18 | 11-1 還好有備份、11-2 韌體升級、11-3 讓 SSH 能用、11-4 網路怎麼變慢了、11-5 是誰動了設定？、11-6 你的連線不是私人連線、11-7 專線被塞滿了，是誰？、11-8 事件的先後兜不起來、11-9 機櫃裡的線全部沒有標籤、11-10 外包工程師要能看設定，但不能改、11-11 SSH 被自己鎖在門外、11-12 核心交換器一出事，網管就連不進去、11-13 核心交換器要升級，flash 卻滿了、11-14 瀏覽器打得開，程式卻說憑證有問題、11-15 Leaf 的管理介面，只有隔壁連得到、11-16 伺服器的 IP 每天都不一樣、11-17 網站的憑證過期了，自動續約明明有開、11-18 網站搬家三天了，還有客人連到舊的那一台 |
@@ -497,6 +499,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 46 | NGFW：瀏覽器的 DoH 繞過 DNS 過濾、應用程式控管的應用程式 ID、FortiSandbox（inline 與事後分析）；郵件過濾（IP 信譽、釣魚網址、DNSBL、允許清單、tag 與 discard） | 6-24、6-25 | 「還可以做的」網路安全的 NGFW 項目；兩個都是「功能開了卻還是出事」：差在設定的細節（指定應用程式而不是類別、inline、tag） |
 | 47 | DDoS：業者的 Flowspec 與清洗中心（RTBH 之外的兩條路）、FortiGate 的連線表被 SYN flood 塞滿（新的連線全部失敗、舊的照常）、`diagnose sys session stat` | 6-26 | 「還可以做的」網路安全的 DoS 項目；接在 6-22 的黑洞之後：被打的服務不能犧牲時怎麼辦 |
 | 48 | MACsec（MKA 的預先共用金鑰、must-secure）與 TrustSec（SGT 分類、inline tagging、SGACL） | 6-27 | 「還可以做的」網路安全的最後一項；補上 ENCOR 5.4.d 與 DCCOR 5.1.e |
+| 49 | GLBP 的權重（weighted、weighting track、lower / upper 門檻）；FortiGate 叢集：heartbeat 經過交換器、保留的管理介面、Active-Active 與 Threat Protection 的上限 | 8-16、8-17 | 「還可以做的」高可用的前兩項；兩關都是「備援設好了，壞的時候卻沒照預期」 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 

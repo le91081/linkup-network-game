@@ -10,6 +10,7 @@ import { linkInfo } from '../model.js';
 import { parseIp } from '../ip.js';
 import { transact } from './transact.js';
 import { hash } from './core.js';
+import { TP_MBPS } from '../utm.js';
 import { ckptFlows, ckptResult } from '../ckpt.js';
 import { airOf, wifiEff, fairShare } from './wifi.js';
 
@@ -160,6 +161,7 @@ export function flowsTick(state) {
         cons.push({ key: `air|${apd.id}|${a.band}|${cd.id}`, mbps: capMbps, where: fair ? `${cd.name} 的 Wi-Fi（連線速率只有 ${a.rate} Mbps；${apd.name} 開了 airtime fairness，它只能用 ${Math.round(fs0 * 100)}% 的空中時間）` : `${cd.name} 的 Wi-Fi（連線速率只有 ${a.rate} Mbps，實際大約送得出一半；${apd.name} 的空中時間已經被它佔滿）` });
       }
     }
+    for (const u of utmCaps(state, res.utm, f.id + '|' + (res.sport ?? 0))) cons.push(u);
     items.push({ f, hops: hops.filter((h, n) => caps[n]), caps: caps.filter(Boolean), cons, want: Math.max(0, +f.mbps || 0), rate: 0, ip, res, src: res.srcIp, sport: res.sport ?? 0, dport: +f.port || 5201, air });
   }
   // 2. max-min 公平分配（近似 TCP）：所有流量一起慢慢加速，某一段線路滿了，經過它的流量就停在那裡；
@@ -187,6 +189,9 @@ export function flowsTick(state) {
     if (!x.air || !(x.rate > 0)) continue;
     (state.rt.airUse[x.air.ap + '|' + x.air.band] ||= []).push({ dev: x.air.dev, mbps: Math.round(x.rate * 10) / 10, rate: x.air.rate, air: x.rate / (x.air.rate * 0.5), label: x.f.label || '' });
   }
+  // 安全檢查引擎被背景流量用掉多少（每一台）
+  state.rt.utmLoad = {};
+  for (const x of items) for (const c of x.cons) if (c.key.startsWith('utm|')) state.rt.utmLoad[c.key.slice(4)] = (state.rt.utmLoad[c.key.slice(4)] || 0) + x.rate;
   // 3. 記下每一段的負載、每個出口佇列看到的量（給 QoS 與通話品質用）
   for (const x of items) {
     const { f, hops, res, ip } = x;
@@ -280,7 +285,22 @@ export function linkUtil(state, devId, pid) {
 
 /** TCP 的有效載荷佔線路上位元的比例：每個區段還有 40 位元組的 IP + TCP 標頭、38 位元組的乙太網路標頭、前導碼與訊框間隔 */
 const payloadRatio = (mss) => mss / (mss + 40 + 38);
-export function throughput(state, hops, mss = 1460, down = false) {
+/**
+ * 經過的 FortiGate 的安全檢查引擎：每一台最多處理 TP_MBPS。HA 的 Active-Active：主要機把連線分給兩台（依連線雜湊），
+ * 兩台各自有一份上限；Active-Passive 只有主要機在做。key 是「哪一台在做」
+ */
+export function utmCaps(state, utm, seed) {
+  const out = [];
+  for (const u of utm || []) {
+    const fg = state.devices[u.dev], tp = fg && TP_MBPS[fg.model];
+    if (!tp) continue;
+    const r = fg.rt && fg.rt.ha, aa = fg.ha && fg.ha.mode === 'a-a' && r && r.role === 'primary' && r.peer && !r.alone && !r.lost;
+    const unit = aa && hash('aa/' + seed) % 2 ? state.devices[r.peer] : fg;
+    out.push({ key: 'utm|' + unit.id, mbps: tp, unit: unit.id, where: `${unit.name} 的安全檢查引擎（IPS、防毒、應用程式控管）：一台最多大約 ${tp} Mbps（Threat Protection）${aa ? '；Active-Active，連線分給兩台處理' : ''}` });
+  }
+  return out;
+}
+export function throughput(state, hops, mss = 1460, down = false, utm = null) {
   let best = Infinity, where = '', dev = null, loss = 0, retr = 0;
   const eff = 0.94 * (payloadRatio(mss) / payloadRatio(1460)); // MSS 1460（MTU 1500）跑得到 94%，Jumbo Frame 大約 98%
   const seen = new Set();
@@ -339,6 +359,11 @@ export function throughput(state, hops, mss = 1460, down = false) {
   if (best === Infinity) return { mbps: 0, where: '', dev: null, loss: 0, retr: 0 };
   // 資料走的方向是空的，但 ACK 回來的那條線被灌滿：ACK 掉了大半，送的那一端一直等、一直重送，只跑得到三成左右
   if (ack && best > 5) { best *= 0.3; dev = ack.from; loss = Math.max(loss, 20); retr = Math.max(retr, 900); where = `${state.devices[ack.from].name} ↔ ${state.devices[ack.to].name}（資料走的方向沒有塞，但 ACK 回來的那個方向被洪水流量灌滿了：ACK 掉了大半，傳送端一直在等、一直重送）`; }
+  // 安全檢查引擎的上限（一條連線只會在一台上處理：Active-Active 也一樣）；背景流量已經用掉的要扣掉
+  for (const u of utmCaps(state, utm, 'probe')) {
+    const used = ((state.rt && state.rt.utmLoad) || {})[u.unit] || 0, room = Math.max(u.mbps / 10, u.mbps - used);
+    if (room < best) { best = room; dev = u.unit; where = u.where + (used > 1 ? `，背景流量已經用掉 ${Math.round(used)} Mbps` : ''); }
+  }
   if (hops.some((h) => h.proto === 'esp' || h.natt)) best *= 0.9; // 加密與多一層標頭的負擔
   else if (hops.some((h) => h.proto === 'gre')) best *= 0.98; // GRE 多 24 位元組的標頭
   return { mbps: best >= 10 ? Math.round(best) : Math.round(best * 10) / 10, where, dev, loss, retr };
