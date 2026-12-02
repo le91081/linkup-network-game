@@ -1,6 +1,6 @@
 # LinkUp 功能規劃
 
-最後更新：2026-12-01
+最後更新：2026-12-02
 
 README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、做到哪裡、還差什麼。每一項功能的行為細節、指令與簡化的地方在 [docs/](docs/)。
 每完成或新增一項功能，請同時更新這裡。
@@ -10,7 +10,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 項目 | 現況 |
 | --- | --- |
 | 階段 | 第 19 節的 40 個階段全部完成，沒有排定中的工作 |
-| 內容 | 22 章 206 關、知識庫 193 則（12 類）、題庫 293 題、證照對照表 6 種 |
+| 內容 | 22 章 206 關、知識庫 193 則（12 類）、題庫 293 題、證照對照表 7 種 |
 | 測試 | 引擎測試、ESLint、687 個瀏覽器端測試全部通過 |
 | 還沒做的 | 集中在「還可以做的」；遊戲系統沒做完的部分暫停（⏸） |
 
@@ -63,8 +63,8 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 13. 設備型錄 | 13 | 0 | 0 | 0 |
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
-| 16. 工程品質 | 8 | 1 | 0 | 0 |
-| **合計** | **213** | **1** | **0** | **5** |
+| 16. 工程品質 | 9 | 0 | 0 | 0 |
+| **合計** | **214** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -82,9 +82,8 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 無線網路 | Wi-Fi 7 的 320 MHz 與 MLO；airtime fairness、band steering、OFDMA | 空中時間與最低資料速率已經有（10-16） |
 | 高可用 | FortiGate HA 的 Active-Active、heartbeat 經過交換器、ha-mgmt-interface；GLBP 的 weighted 依權重分配；逐個插座的電流 | — |
 | 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界）；Python 腳本的關卡 | 對應 ENCOR 1.3、6.1 與 CCIE 2.1；知識庫已經有文章 |
-| 資料中心 | EVPN 的 multihoming (ESI)、multi-site、帶 L3VNI 的主機路由；八張 GPU 的機型 | VXLAN、EVPN、L3VNI 已經有（21-4、21-5、22-8） |
-| 證照 | CCNP Data Center 的對照表 | 第 21、22 章目前對應到 CCNP / CCIE Enterprise 的條目 |
-| 工程品質 | 依章節延遲載入；GitHub Pages 的部署 | workflow 已經寫好，推上 GitHub 之後才會跑 |
+| 資料中心 | EVPN 的 multihoming (ESI)、multi-site、帶 L3VNI 的主機路由；八張 GPU 的機型；UCS 與 Intersight、Fibre Channel（VSAN、zoning、NPV）、ACI、Nexus Dashboard | VXLAN、EVPN、L3VNI 已經有（21-4、21-5、22-8）；後四項是 DCCOR 的運算、儲存網路與 ACI 條目 |
+| 工程品質 | 依章節延遲載入 | — |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
 ---
@@ -390,7 +389,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 打包體積 | ✅ | 分成 three.js、引擎、關卡與題庫、介面四個檔案（各 220 – 520 KB），改關卡時不用重新下載 three.js 與引擎 | — |
 | 大型拓撲效能 | ✅ | 量過：核心 + 47 台存取交換器 + 329 台 PC（377 台、固定 IP）每次重算約 40 ms（原本 340 ms：IP 衝突檢查只對重複的 IP 走第二層，不再每個介面都走一遍；npm run bench 可以重量）。DHCP 的 PC（npm run bench -- dhcp）：每次重算約 85 ms（原本 526 ms）：接在 Access 埠的主機，同一台交換器、同一個 VLAN 共用一次泛洪的結果（Port Security、靜態丟棄的 MAC、protected / PVLAN、vPC、迴圈這些依來源而不同的情況照舊每台自己走）、租約表的使用計數不再每台掃一遍、廣播的 MAC 學習同一段只學一次、廣播網域的佇列不用 shift；所有 PC 同時要位址（DORA）的那一次約 290 ms。繪製（同一個 377 台的拓撲，瀏覽器裡量）：3D 場景每一幀 173 ms → 24 ms（繪製次數 2825 → 1575）：設備裡不會變的零件依粗糙度與金屬感合成一個用頂點顏色的 mesh（燈號、螢幕、面板貼圖、會轉的地球保持獨立）、發光材質依顏色共用、所有插頭依種類合成一個 mesh、埠的小燈號不投影；2D 拓撲圖的精簡版面 287 ms → 80 ms（超過 60 台時用格子找重疊的方塊，不再每輪比 n² 對；60 台以下照舊）。點選設備、更新面板約 5–60 ms。載入 377 台的場景約 1.7 秒（只在切換關卡時） | — |
 | 存檔格式遷移 | ✅ | `src/engine/migrate.js`：存檔、匯出的拓撲檔與關卡檔都記著版本 (`ver`)，載入時一步一步升級（第一步：DNS 舊的 dnsRecords 改成 dnsZone）；比較新的版本存的不動它（那一關當作沒有存檔、匯入時提示更新） | — |
-| 部署 | 🟡 | `npm run build:artifact` 產生可以發佈成 Claude Artifact 的頁面（three.js 從 jsDelivr 載入、匯出改成複製、窄螢幕提示）；`.github/workflows/pages.yml` 用相對路徑建置並發佈到 GitHub Pages（推上 GitHub 之後才會跑） | — |
+| 部署 | ✅ | `npm run build:artifact` 產生可以發佈成 Claude Artifact 的頁面（three.js 從 jsDelivr 載入、匯出改成複製、窄螢幕提示）；`.github/workflows/pages.yml` 用相對路徑建置，main 分支推上 GitHub 就發佈到 GitHub Pages | — |
 
 ---
 
@@ -437,8 +436,9 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 39 條 | 1.3 SD-Access；5.4.d TrustSec 與 MACsec；6.1 Python |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條中的 21 條 | 2.1 SD-Access；2.2 SD-WAN |
+| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 21 條 | 1.4 ACI；1.10 streaming telemetry；1.11 Nexus Dashboard；2.1 – 2.5 UCS 與 Intersight；3.1 Fibre Channel；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.1.e MACsec；5.2、5.3 運算與儲存的安全 |
 
-CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 與 SD-WAN 的控制器、MACsec 的模型。第 21、22 章目前對應到 CCNP / CCIE Enterprise 的條目，還沒有 CCNP Data Center 的對照表。
+CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 與 SD-WAN 的控制器、MACsec 的模型。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的運算 (UCS)、Fibre Channel、ACI 與 Nexus Dashboard 遊戲裡還沒有設備模型。
 
 ## 19. 實作紀錄
 

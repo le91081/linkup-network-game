@@ -56,7 +56,7 @@ npm run build    # 輸出到 dist/
 
 - **知識庫**（K 鍵）：193 則觀念與技術的說明，分 12 類；關卡文字裡的名詞可以直接點開，每一關列出會用到的觀念。
 - **題庫**：293 題觀念題加上隨機的子網路計算題；答錯的進錯題本，照間隔重複排程。
-- **證照地圖**：CCNA、Network+、Security+、CCNP ENCOR / ENARSI、CCIE Enterprise Infrastructure 的條目對應到關卡，看得到進度與缺口。
+- **證照地圖**：CCNA、Network+、Security+、CCNP ENCOR / ENARSI、CCIE Enterprise Infrastructure、CCNP Data Center (DCCOR) 的條目對應到關卡，看得到進度與缺口。
 - **學習路線**：九條依目的排好順序的路線（新手入門、CCNA 重點、故障排除實戰、資料中心與雲端…）。
 - **模擬考與故障演練**：限時的 CCNA / Network+ 模擬考；故障演練把做好的網路隨機改壞，讓你找出原因。
 - **自由模式**：自己擺設備、接線、設定，可以存成自訂關卡、匯出與匯入。

@@ -42,7 +42,7 @@ test('知識庫的深入內容：小節、目錄、跳到小節、搜尋找得�
   expect(over).toBe(0);
 });
 
-test('證照地圖：六張證照排成兩列，CCNP / CCIE 的條目對應到進階關卡', async ({ page }) => {
+test('證照地圖：七張證照排成兩列，CCNP / CCIE 的條目對應到進階關卡', async ({ page }) => {
   await boot(page);
   await open(page, 'l187');
   // 進階關卡的標籤是 CCNP / CCIE 的條目，不是 CCNA
@@ -52,7 +52,7 @@ test('證照地圖：六張證照排成兩列，CCNP / CCIE 的條目對應到�
   await chips.first().click();
   const dlg = page.locator('#modal-root .dialog');
   const tabs = dlg.locator('.seg.certs button');
-  await expect(tabs).toHaveCount(6);
+  await expect(tabs).toHaveCount(7);
   expect(await tabs.evaluateAll((bs) => new Set(bs.map((b) => Math.round(b.getBoundingClientRect().top))).size)).toBe(2);
   expect(await tabs.evaluateAll((bs) => bs.filter((b) => b.scrollWidth > b.clientWidth + 1).length)).toBe(0);
   await tabs.filter({ hasText: 'ENARSI' }).click();
@@ -61,6 +61,10 @@ test('證照地圖：六張證照排成兩列，CCNP / CCIE 的條目對應到�
   await expect(dlg.locator('.crow', { hasText: 'MPLS L3VPN' }).locator('.lvchip', { hasText: '20-2' })).toHaveCount(1);
   await tabs.filter({ hasText: 'ENCOR' }).click();
   await expect(dlg.locator('.crow')).toHaveCount(42);
+  await tabs.filter({ hasText: 'Data Center' }).click();
+  await expect(dlg.locator('.chapter')).toHaveCount(5);
+  await expect(dlg.locator('.crow', { hasText: 'VXLAN EVPN' }).locator('.lvchip', { hasText: '21-4' })).toHaveCount(1);
+  await expect(dlg.locator('.crow', { hasText: 'Fibre Channel' })).toHaveClass(/none/);
   await tabs.filter({ hasText: 'CCIE' }).click();
   await expect(dlg.locator('.chapter')).toHaveCount(5);
   expect(await scan(page, '#modal-root', '證照地圖')).toEqual([]);

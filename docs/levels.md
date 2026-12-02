@@ -43,8 +43,9 @@
 | Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 39 條 | 1.3 SD-Access、5.4.d TrustSec 與 MACsec、6.1 Python（知識庫有文章，沒有關卡） |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部有對應 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 整理到第二層的 23 條中的 21 條 | 2.1 SD-Access、2.2 SD-WAN |
+| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 21 條 | ACI、Nexus Dashboard、streaming telemetry、UCS 與 Intersight、Fibre Channel、NX-OS 的 scheduler / Bash / guest shell / 設備上的 Python、MACsec、運算與儲存的安全 |
 
 沒有關卡的條目（安全計畫）是觀念題，題庫裡有對應的題目。
 條目編號依公開的考試大綱，標題是中文摘要。
-CCNP 的兩張依 Cisco 公布的考試大綱（ENCOR v1.2、ENARSI v1.1）；CCIE 是八小時的實作考試，條目只整理到第二層，各單元的比重與細項以 Cisco 公布的文件為準。第 19 到 22 章的關卡主要對應到這三張。關卡練得到觀念與設定，實作考試的規模、時間壓力與設計題要另外準備。
+CCNP 的兩張依 Cisco 公布的考試大綱（ENCOR v1.2、ENARSI v1.1）；CCIE 是八小時的實作考試，條目只整理到第二層，各單元的比重與細項以 Cisco 公布的文件為準。第 19 到 22 章的關卡主要對應到這三張。DCCOR 依 Cisco 公布的 v1.2 大綱，網路、自動化與 AI 網路的條目由第 4、21、22 章與其他章節的關卡涵蓋；運算 (UCS)、Fibre Channel、ACI 與 Nexus Dashboard 遊戲裡還沒有設備模型。關卡練得到觀念與設定，實作考試的規模、時間壓力與設計題要另外準備。
 題庫（293 題觀念題加上隨機產生的子網路計算題）是自行編寫的練習題，不是實際試題。

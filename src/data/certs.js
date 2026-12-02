@@ -335,6 +335,70 @@ export const CERTS = [
       },
     ],
   },
+  {
+    id: 'dccor', short: 'DCCOR', name: 'Cisco CCNP Data Center Core', code: '350-601 v1.2',
+    note: 'CCNP Data Center 的核心考試，通過後也取得 CCIE Data Center 實作考試的資格。條目依 Cisco 公布的 v1.2 大綱。運算（UCS、Intersight）、Fibre Channel、ACI 與 Nexus Dashboard 這些遊戲裡還沒有設備模型，對應的條目是空的；網路、自動化與 AI 網路的部分由第 4、21、22 章與其他章節的關卡涵蓋。',
+    domains: [
+      {
+        name: '1.0 網路 · 25%', items: [
+          ['1.1.a', '路由協定：OSPFv2、OSPFv3', ['l12', 'l47', 'l52']],
+          ['1.1.b', '路由協定：MP-BGP', ['l171', 'l191', 'l203', 'l204']],
+          ['1.1.c', '路由協定：PIM', ['l145']],
+          ['1.1.d', '路由協定：FHRP', ['l25', 'l96', 'l203']],
+          ['1.2', '交換協定（RSTP+、LACP、vPC）', ['l23', 'l24', 'l138', 'l155']],
+          ['1.3', 'overlay 協定（VXLAN EVPN）', ['l202', 'l203', 'l204']],
+          ['1.4', 'ACI 的概念（fabric 的建置、access policy、VMM）', []],
+          ['1.5', '分析封包的流向（單點、多點、廣播）', ['l144', 'l173', 'l174', 'l175', 'l202']],
+          ['1.6', '雲端的服務與部署模型（NIST 800-145）', ['l60', 'l61', 'l110']],
+          ['1.7', '軟體更新與影響（會不會中斷服務、EPLD、patch）', ['l41', 'l143', 'l199']],
+          ['1.8', '網路的設定管理', ['l40', 'l65', 'l114', 'l201']],
+          ['1.9', '基礎架構的監控（NetFlow、SPAN、Nexus Dashboard 等傳統與 AI 工具）', ['l97', 'l188', 'l196']],
+          ['1.10', '網路保證的概念（streaming telemetry）', []],
+          ['1.11', 'Nexus Dashboard 的功能', []],
+        ],
+      },
+      {
+        name: '2.0 運算 · 25%', items: [
+          ['2.1', 'UCS 機架式伺服器', []],
+          ['2.2', 'UCS 刀鋒機箱（初始設定、基礎架構、網路與儲存的 pool / policy / 範本、伺服器的 pool 與開機政策）', []],
+          ['2.3', 'Intersight Managed Mode 的 UCS X 系列', []],
+          ['2.4', '韌體與軟體更新對刀鋒與機架式伺服器的影響', []],
+          ['2.5', '運算的設定管理（備份與還原）', []],
+          ['2.6', '基礎架構的監控（SPAN、Intersight）', ['l188']],
+        ],
+      },
+      {
+        name: '3.0 儲存網路 · 20%', items: [
+          ['3.1', 'Fibre Channel（fabric 初始化、port channel、FCID、CFS、zoning、FCNS、device alias、NPV 與 NPIV、VSAN）', []],
+          ['3.2', '網路儲存系統與 NFS、iSCSI 的概念', ['l200']],
+          ['3.3', '儲存交換器的軟體更新與影響（會不會中斷服務、EPLD）', []],
+          ['3.4', '儲存網路的監控（SPAN、Nexus Dashboard）', ['l200']],
+        ],
+      },
+      {
+        name: '4.0 自動化與人工智慧 · 15%', items: [
+          ['4.1.a', '自動化工具：EEM', ['l190']],
+          ['4.1.b', '自動化工具：scheduler', []],
+          ['4.1.c', '自動化工具：NX-OS 的 Bash shell 與 guest shell', []],
+          ['4.1.d', '自動化工具：REST API（NX-API、JSON 與 XML 編碼）', ['l58', 'l111']],
+          ['4.1.e', '自動化工具：設備上的 Python', []],
+          ['4.2', '評估自動化與編排的技術（Ansible、Python、POAP、Nexus Dashboard、PowerShell、Terraform、Intersight）', ['l59', 'l112', 'l201']],
+          ['4.3', '資料中心裡支撐 AI 的高效能網路技術', ['l192', 'l193', 'l194', 'l195', 'l197', 'l198', 'l200']],
+        ],
+      },
+      {
+        name: '5.0 安全 · 15%', items: [
+          ['5.1.a', '網路安全：AAA 與 RBAC', ['l33', 'l116']],
+          ['5.1.b', '網路安全：ACI 的 contract 與微分段', []],
+          ['5.1.c', '網路安全：第一跳的安全功能', ['l16', 'l31', 'l87']],
+          ['5.1.d', '網路安全：key chain 驗證', ['l66', 'l129']],
+          ['5.1.e', '網路安全：MACsec', []],
+          ['5.2', '運算的安全：AAA 與 RBAC', []],
+          ['5.3', '儲存的安全：AAA 與 RBAC、port security、fabric binding', []],
+        ],
+      },
+    ],
+  },
 ];
 
 /** 關卡 id → ['CCNA 2.1', 'Network+ 2.2', …] */
