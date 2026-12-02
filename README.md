@@ -38,7 +38,7 @@ npm run build    # 輸出到 dist/
 | 7 VPN 與廣域備援 | 19 | IPsec、SSL-VPN、雙線路備援、GRE / VTI / DMVPN、NAT-T、SD-WAN、MPLS L3VPN、Metro Ethernet |
 | 8 高可用與進階路由 | 15 | STP、EtherChannel、HSRP / VRRP / GLBP、DHCP Relay、OSPF、VLSM、BFD、防火牆 HA、MST、堆疊、UDLD |
 | 9 IPv6 | 12 | 位址與 SLAAC、雙協定、DHCPv6、OSPFv3、EIGRP for IPv6、RIPng、IPv6 ACL、RA Guard、Prefix Delegation、NAT64 |
-| 10 故障排除 | 16 | 網路已經設定好但被改壞了：IP 衝突、Trunk、路由與 NAT、雙工、OSPF 鄰居、STP、VPN、DNS、廣播風暴、VTP、Junos、AOS-CX、Wi-Fi |
+| 10 故障排除 | 17 | 網路已經設定好但被改壞了：IP 衝突、Trunk、路由與 NAT、雙工、OSPF 鄰居、STP、VPN、DNS、廣播風暴、VTP（版本 3、pruning）、Junos、AOS-CX、Wi-Fi |
 | 11 維運與管理 | 17 | 備份與韌體、SSH、SNMP、設定封存、憑證、NetFlow、NTP 與 Syslog、AAA、帶外管理、Linux |
 | 12 語音與 QoS | 5 | IP 電話、語音 VLAN、LLQ 與整形、PoE 預算、網路攝影機 |
 | 13 進階路由 | 15 | OSPF 多區域與 stub / NSSA、網路類型（point-to-multipoint）、eBGP 與 iBGP、重分配、政策路由、VRF、EIGRP（stub、named mode、stuck in active）、RIP、PIM |

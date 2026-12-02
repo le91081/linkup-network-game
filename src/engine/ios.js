@@ -30,7 +30,7 @@ import { genKey } from './remote.js';
 import { fhrpProto, fhrpGroup, fhrpPreempt } from './track.js';
 import { setEemRunner, eemActions } from './eem.js';
 import { archiveNow, archiveLines, cfgLog, cfgDiff, ARCH_MAX_DEFAULT } from './archive.js';
-import { vtpCapable, vtpOf, vtpSet } from './vtp.js';
+import { vtpCapable, vtpOf, vtpSet, vtpPrimary } from './vtp.js';
 import { ZBF_PROTO, newZbf, zbfConfigLines } from './zbf.js';
 import { breakoutPort, unbreakoutPort, breakoutLines, BREAKOUT_MAPS } from './breakout.js';
 // EIGRP 的設定小工具（不從 eigrp.js 匯入：那邊會拉進整個模擬引擎，造成循環匯入）
@@ -279,6 +279,9 @@ function syncVpnAcl(d, name) {
 // 訊息本身已經是 IOS 的「% …」格式時不再多加一個 %
 const err = (s) => (String(s).startsWith('%') ? String(s) : '% ' + s);
 const VTP_CLIENT = '% VTP VLAN configuration not allowed when device is in CLIENT mode.';
+const VTP_NOT_PRIMARY = '% VTP VLAN configuration not allowed when device is not the primary server for vlan database.';
+/** VTP 擋不擋得住在這台改 VLAN：client 不行；版本 3 只有 primary server 可以 */
+const vtpVlanBlock = (d) => (!vtpCapable(d) ? null : vtpOf(d).mode === 'client' ? VTP_CLIENT : +vtpOf(d).ver === 3 && vtpOf(d).mode === 'server' && !vtpPrimary(d) ? VTP_NOT_PRIMARY : null);
 const DTP_OK = (d) => defaultPortMode(d.model) !== 'access';
 function tidy(d, k) {
   const o = d[k];
@@ -655,7 +658,7 @@ export function iosSession(getDev, getState, who = null) {
   const ensureVlan = (id, out) => {
     const sw = dev().sw;
     if (sw.vlans.some((v) => v.id === id)) return;
-    if (vtpOf(dev()).mode === 'client') return; // VTP client 不能自己建 VLAN：埠會停在不存在的 VLAN 裡 (inactive)
+    if (vtpVlanBlock(dev())) return; // VTP client（與版本 3 的 secondary server）不能自己建 VLAN：埠會停在不存在的 VLAN 裡 (inactive)
     sw.vlans.push({ id, name: 'VLAN' + String(id).padStart(4, '0') });
     out.push(`% Access VLAN does not exist. Creating vlan ${id}`);
   };
@@ -1256,6 +1259,8 @@ export function iosSession(getDev, getState, who = null) {
     ['no switchport access vlan', () => onL2((pc) => { pc.vlan = 1; })],
     ['switchport trunk native vlan <id>', ([id]) => (+id >= 1 && +id <= 4094 ? onL2((pc) => { pc.native = +id; }) : err('VLAN ID 必須是 1 – 4094'))],
     ['no switchport trunk native vlan', () => onL2((pc) => { pc.native = 1; })],
+    ['switchport trunk pruning vlan <list>', ([list]) => (/^(none|\d+(-\d+)?(,\d+(-\d+)?)*)$/i.test(list) ? onL2((pc) => { if (list.toLowerCase() === 'none') pc.pruneVlans = 'none'; else pc.pruneVlans = list; }) : err('用法：switchport trunk pruning vlan <清單> | none（預設 2-1001 都可以被 prune）'))],
+    ['no switchport trunk pruning vlan [...]', () => onL2((pc) => { delete pc.pruneVlans; })],
     ['switchport trunk allowed vlan add <list>', ([list]) => onL2((pc) => { pc.allowed = pc.allowed === 'all' || !pc.allowed ? 'all' : [...new Set([...pc.allowed.split(','), ...list.split(',')])].join(','); })],
     ['switchport trunk allowed vlan <list>', ([list]) => (/^(all|\d+(-\d+)?(,\d+(-\d+)?)*)$/i.test(list) ? onL2((pc) => { pc.allowed = list.toLowerCase(); }) : err('VLAN 清單的格式：10,20 或 10-20 或 all'))],
     ['no switchport trunk allowed vlan', () => onL2((pc) => { pc.allowed = 'all'; })],
@@ -1781,7 +1786,7 @@ export function iosSession(getDev, getState, who = null) {
     ['vlan <id>', ([id]) => {
       const e = needSw(); if (e) return e;
       if (!(+id >= 1 && +id <= 4094) || !/^\d+$/.test(id)) return err('VLAN ID 必須是 1 – 4094');
-      if (vtpCapable(dev()) && vtpOf(dev()).mode === 'client' && +id !== 1) return VTP_CLIENT;
+      if (+id !== 1 && vtpVlanBlock(dev())) return vtpVlanBlock(dev());
       const sw = dev().sw;
       let v = sw.vlans.find((x) => x.id === +id);
       if (!v) { v = { id: +id, name: 'VLAN' + String(+id).padStart(4, '0') }; sw.vlans.push(v); }
@@ -1791,7 +1796,7 @@ export function iosSession(getDev, getState, who = null) {
     ['no vlan <id>', ([id]) => {
       const e = needSw(); if (e) return e;
       if (+id === 1) return err('預設的 VLAN 1 不能刪除');
-      if (vtpCapable(dev()) && vtpOf(dev()).mode === 'client') return VTP_CLIENT;
+      if (vtpVlanBlock(dev())) return vtpVlanBlock(dev());
       const sw = dev().sw;
       sw.vlans = sw.vlans.filter((x) => x.id !== +id);
       for (const p of Object.values(sw.ports)) { if (p.vlan === +id) p.vlan = 1; if (p.native === +id) p.native = 1; }
@@ -1857,11 +1862,20 @@ export function iosSession(getDev, getState, who = null) {
     ['vtp version <n>', ([n]) => {
       const e0 = needSw(); if (e0) return e0;
       if (!vtpCapable(dev())) return err('這台交換器沒有 VTP');
-      if (n === '3') return err('VTP 版本 3 這個模擬還沒有（只有 1 和 2）');
-      if (n !== '1' && n !== '2') return err('用法：vtp version 1 | 2');
+      if (n !== '1' && n !== '2' && n !== '3') return err('用法：vtp version 1 | 2 | 3');
+      if (n === '3' && !vtpOf(dev()).domain) return err('Cannot set the version to 3 because domain name is not configured');
       vtpSet(dev(), { ver: +n });
       return undefined;
     }],
+    ['vtp pruning', (_a, out) => {
+      const e0 = needSw(); if (e0) return e0;
+      if (!vtpCapable(dev())) return err('這台交換器沒有 VTP');
+      if (vtpOf(dev()).mode !== 'server') return err('% VTP pruning 要在 server 上開：整個網域的交換器從 server 的通告得知（這台是 ' + vtpOf(dev()).mode + '）');
+      vtpSet(dev(), { pruning: true });
+      out.push('Pruning switched on');
+      return undefined;
+    }],
+    ['no vtp pruning', (_a, out) => { if (!vtpCapable(dev())) return err('這台交換器沒有 VTP'); vtpSet(dev(), { pruning: false }); out.push('Pruning switched off'); return undefined; }],
     ['vlan dot1q tag native', () => { const e0 = needSw(); if (e0) return e0; dev().sw.tagNative = true; return undefined; }],
     ['no vlan dot1q tag native', () => { if (dev().sw) delete dev().sw.tagNative; }],
     ['ipv6 nd raguard policy <name>', ([n]) => { const e0 = needSw(); if (e0) return e0; ((dev().sw.raPolicies ||= {})[n] ||= { role: 'host' }); enter('raguard', n); return undefined; }],
@@ -4887,6 +4901,27 @@ export function iosSession(getDev, getState, who = null) {
         } };
         return done(false);
       }
+      if (match(tok, 'vtp primary [...]')) {
+        const d = dev(), rest = String(tok.slice(2).join(' ')).toLowerCase();
+        if (!vtpCapable(d)) { out.push('% 這台交換器沒有 VTP'); return done(false); }
+        if (rest && !/^(vlan)?\s*(force)?$/.test(rest)) { out.push('% 這個模擬的 vtp primary 只有 vlan 這個功能（vtp primary [vlan] [force]）'); return done(false); }
+        const v = vtpOf(d);
+        if (+v.ver !== 3) { out.push('% VTP primary server 只有版本 3 才有（vtp version 3）'); return done(false); }
+        if (v.mode !== 'server') { out.push(`% Device is not in server mode for feature vlan（現在是 ${v.mode}，要先 vtp mode server）`); return done(false); }
+        const st = getState(), others = Object.values(st.devices).filter((x) => x !== d && vtpCapable(x) && vtpPrimary(x) && vtpOf(x).domain === v.domain);
+        out.push('This system is becoming primary server for feature vlan ', others.length ? `Conflicting VTP3 devices: ${others.map((x) => x.host || x.name).join(', ')}` : 'No conflicting VTP3 devices found.', 'Do you want to continue? [confirm]');
+        S.pending = { fn: (ans, o2) => {
+          S.pending = null;
+          if (ans.trim() && !/^y/i.test(ans.trim())) return { out: o2, changed: false };
+          d.sw.vtp = { ...vtpOf(d), prim: true, pid: d.id, tk: st.clock };
+          for (const x of others) if (x.sw.vtp) delete x.sw.vtp.prim;
+          const mac = ((d.ifaces[0] && d.ifaces[0].rt && d.ifaces[0].rt.mac) || '00:00:00:00:00:00').replace(/:/g, '').replace(/(.{4})(?!$)/g, '$1.');
+          logEvent(st, d, 4, 'SW_VLAN-4-VTP_PRIMARY_SERVER_CHG', `${mac} has become the primary server for the VLAN VTP feature`);
+          recompute(st);
+          return { out: o2, changed: true };
+        } };
+        return done(false);
+      }
       if (match(tok, 'clear ip ospf process') || match(tok, 'clear ip ospf <n> process')) {
         out.push('Reset ALL OSPF processes? [no]: ');
         S.pending = { fn: (ans, o2) => { S.pending = null; if (!/^y/i.test(ans.trim())) return { out: o2, changed: false }; clearOspfAll(getState(), dev()); recompute(getState()); o2.push('（OSPF 程序重新啟動：重新選 Router ID，所有鄰居關係從頭建立）'); return { out: o2, changed: true }; } };
@@ -5590,8 +5625,9 @@ export function runningConfig(state, dev) {
     if (isNexus(dev) && dev.breakout) o.push(...breakoutLines(dev), '!');
     // VTP：真的 IOS 把這些存在 vlan.dat，這裡為了貼回設定方便印在 running-config；client 的 VLAN 由 server 同步，不印
     const vt = vtpCapable(dev) ? vtpOf(dev) : null;
-    if (vt && (vt.domain || vt.mode !== 'server' || vt.pass || vt.ver !== 1)) o.push(...(vt.domain ? [`vtp domain ${vt.domain}`] : []), ...(vt.mode !== 'server' ? [`vtp mode ${vt.mode}`] : []), ...(vt.ver !== 1 ? [`vtp version ${vt.ver}`] : []), ...(vt.pass ? [`vtp password ${vt.pass}`] : []), '!');
-    if (!(vt && vt.mode === 'client')) for (const v of sw.vlans.slice().sort((a, b) => a.id - b.id)) if (v.id !== 1) o.push(`vlan ${v.id}`, ...(v.pvlan ? [` private-vlan ${v.pvlan}`] : []), ...(v.pvlan === 'primary' && (v.assoc || []).length ? [` private-vlan association ${v.assoc.join(',')}`] : []), ` name ${v.name.replace(/\s+/g, '_')}`, ...(v.rspan ? [' remote-span'] : []), ...(v.vni ? [` vn-segment ${v.vni}`] : []));
+    if (vt && (vt.domain || vt.mode !== 'server' || vt.pass || vt.ver !== 1 || vt.pruning)) o.push(...(vt.domain ? [`vtp domain ${vt.domain}`] : []), ...(vt.ver !== 1 ? [`vtp version ${vt.ver}`] : []), ...(vt.mode !== 'server' ? [`vtp mode ${vt.mode}`] : []), ...(vt.pass ? [`vtp password ${vt.pass}`] : []), ...(vt.pruning ? ['vtp pruning'] : []), '!');
+    // 版本 3 的 VLAN 資料庫（與 primary server）只在 vlan.dat 裡，由 primary 同步給大家，不印
+    if (!(vt && (vt.mode === 'client' || (+vt.ver === 3 && ['server', 'client'].includes(vt.mode))))) for (const v of sw.vlans.slice().sort((a, b) => a.id - b.id)) if (v.id !== 1) o.push(`vlan ${v.id}`, ...(v.pvlan ? [` private-vlan ${v.pvlan}`] : []), ...(v.pvlan === 'primary' && (v.assoc || []).length ? [` private-vlan association ${v.assoc.join(',')}`] : []), ` name ${v.name.replace(/\s+/g, '_')}`, ...(v.rspan ? [' remote-span'] : []), ...(v.vni ? [` vn-segment ${v.vni}`] : []));
     if (sw.tagNative) o.push('!', 'vlan dot1q tag native');
     for (const [n, p] of Object.entries(sw.raPolicies || {})) o.push('!', `ipv6 nd raguard policy ${n}`, ` device-role ${p.role || 'host'}`);
     // 和真的 Catalyst 一樣，errdisable recovery 印在 spanning-tree 前面
@@ -5940,6 +5976,7 @@ export function runningConfig(state, dev) {
         if (pc.vlan !== 1) o.push(` switchport access vlan ${pc.vlan}`);
         if (pc.native !== 1) o.push(` switchport trunk native vlan ${pc.native}`);
         if (pc.allowed && pc.allowed !== 'all') o.push(` switchport trunk allowed vlan ${pc.allowed}`);
+        if (pc.pruneVlans) o.push(` switchport trunk pruning vlan ${pc.pruneVlans}`);
         if (pc.mode === 'pvlan-host') o.push(...(pc.pvHost ? [` switchport private-vlan host-association ${pc.pvHost.primary} ${pc.pvHost.secondary}`] : []), ' switchport mode private-vlan host');
         else if (pc.mode === 'pvlan-promisc') o.push(...(pc.pvMap ? [` switchport private-vlan mapping ${pc.pvMap.primary} ${(pc.pvMap.secondaries || []).join(',')}`] : []), ' switchport mode private-vlan promiscuous');
         else if (pc.mode !== defaultPortMode(dev.model) || (pc.mode === 'access' && !DTP_OK(dev))) o.push(` switchport mode ${pc.mode.replace('-', ' ')}`);

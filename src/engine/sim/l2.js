@@ -102,6 +102,7 @@ function egressTag(dev, pid, key) {
   }
   if (isTrunk(dev, pid)) {
     if (!vlanAllowed(pc, key)) return DROP;
+    if (dev.rt.vtp && dev.rt.vtp.pruned && dev.rt.vtp.pruned.has(pid + '|' + key)) return DROP; // VTP pruning：對面沒有人用這個 VLAN
     // vlan dot1q tag native：連 Native VLAN 的訊框也加上標籤送出去
     return key === pc.native && !dev.sw.tagNative ? null : key;
   }

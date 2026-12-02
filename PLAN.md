@@ -74,7 +74,6 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
-| 第二層：交換 | VTP 版本 3、VTP pruning | 版本 1 / 2 已經有（10-10） |
 | IP 服務 | DNS 的區域轉送、DNSSEC | — |
 | 網路安全 | NGFW 的 DoH 偵測、沙箱、郵件過濾；DoS：連線表滿了之後對其他流量的影響、清洗服務、Flowspec；MACsec 與 TrustSec | MACsec 對應 ENCOR 5.4.d，要先有加密鏈路的模型 |
 | VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
@@ -122,7 +121,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 靜態 MAC 項目 | ✅ | `mac address-table static <MAC> vlan <V> interface <埠> \| drop`：不會老化、不會被動態學習蓋掉（MAC 偽造搬不走它），drop 丟掉那個 MAC 的訊框；MAC 位址表有容量（2960 8,192 筆、9300 32K、Nexus 92K），`show mac address-table count \| static \| interface` | 6-10 |
 | CDP 與 LLDP | ✅ | 依計時器通告、鄰居表與 holdtime、LLDP 的 shutdown 通告、經過 Hub / 非網管交換器的行為、全域與每個埠的開關、`show cdp / lldp neighbors [detail]`、traffic、`clear`；Native VLAN 與雙工不一致的訊息靠 CDP；LLDP-MED 給電話語音 VLAN | 10-15、11-9、12-3 |
 | DTP | ✅ | Catalyst 出廠 `dynamic auto`、`dynamic desirable`、`nonegotiate`、運作中的模式與原因、`show interfaces switchport`、`show dtp`；攻擊工具偽裝成交換器 (VLAN hopping)；Nexus 沒有 DTP | 6-8、10-13 |
-| VTP | ✅ | 版本 1 / 2：server / client / transparent / off、網域名稱（NULL 的交換器加入收到的第一個網域）、密碼（不同就不同步）、configuration revision（server 每改一次加一，revision 比較大的通告整份取代 VLAN 資料庫、client 的通告也算；改網域名稱或切 transparent 歸零）；只同步 2 – 1001，通告經由 Trunk（transparent 轉送、off 不轉送）；client 不能建 VLAN；`show vtp status`、`show vtp password`；VLAN 分頁的 VTP 卡片 | 10-10 |
+| VTP | ✅ | 版本 1 / 2：server / client / transparent / off、網域名稱（NULL 的交換器加入收到的第一個網域）、密碼（不同就不同步）、configuration revision（server 每改一次加一，revision 比較大的通告整份取代 VLAN 資料庫、client 的通告也算；改網域名稱或切 transparent 歸零）；只同步 2 – 1001，通告經由 Trunk（transparent 轉送、off 不轉送）；client 不能建 VLAN；版本 3：要先有網域名稱、特權模式的 `vtp primary vlan` 做 takeover（只有 primary 能改 VLAN，secondary server 會被拒絕）、只接受同一個 Primary ID 的更新（revision 再大的陌生 primary 蓋不過來，primary server conflict）、擴充範圍的 VLAN 也同步；pruning：server 的 `vtp pruning` 整個網域一起開，Trunk 不送對面（與後面）沒有人用的 VLAN（廣播、未知單播、多點傳送都不過去、流量熱圖看得到），VLAN 1 不 prune，`switchport trunk pruning vlan`；`show vtp status`（版本 3 的 Primary ID / Description）、`show vtp password`、`show interfaces trunk` 的 not pruned；VLAN 分頁的 VTP 卡片（版本 3、primary 按鈕、pruning 開關） | 10-10、10-17 |
 | Voice VLAN | ✅ | `switchport voice vlan`：資料不帶標籤、語音帶標籤；電話從 CDP 或 LLDP-MED 學到，也可以手動設定 | 12-1 |
 | Private VLAN、Storm Control | ✅ | Private VLAN（Catalyst 9300、Nexus）：primary / isolated / community、host 與 promiscuous 埠、SVI 的 `private-vlan mapping`、DHCP 照樣通、`show vlan private-vlan`；2960 只有 `switchport protected`。Storm Control：`storm-control broadcast level`（頻寬的百分比）與 `action shutdown \| trap`，狂送的廣播佔掉整個 VLAN 每一段線路的頻寬並算進 broadcasts 計數器，`show storm-control`、`%STORM_CONTROL-3-FILTERED / SHUTDOWN`、err-disabled 原因 storm-control | 6-12、10-9 |
 | STP 進階 | ✅ | 每個 VLAN 各自的優先權（PVST+ 的負載分擔、root primary 巨集）、MST（mode mst、區域的 name / revision / instance 對應、instance 的優先權、區域不一致時退回 CIST）、show spanning-tree mst [configuration]；BPDU Filter（介面上的 `bpdufilter enable` 等於那個埠沒有 STP，接到交換器就形成迴圈；`portfast bpdufilter default` 只套在 PortFast 的埠）、Loop Guard（`guard loop` 與 `loopguard default`：原本是 Root / Alternate 的埠收不到 BPDU 就進入 loop-inconsistent，BPDU 回來自動解除）、`portfast bpduguard default`、`show spanning-tree inconsistentports` / `summary`、`%SPANTREE-2-LOOPGUARD_BLOCK`；拓撲變更 (TC)：非 Edge 的埠開始轉送、或埠的生成樹狀態改變時，TC 傳遍那個 VLAN，每台交換器把那個 VLAN 的 MAC 清掉重學（PortFast 的埠不發 TC），`show spanning-tree [vlan <n>] detail` 有次數、多久以前、從哪個埠，以及每個埠的 BPDU 收送；UDLD：單向的光纖（一芯斷了，兩端燈號都亮）讓收不到 BPDU 的一端打開轉送造成迴圈；`udld enable`（光纖埠）/ `udld aggressive` / `udld port [aggressive \| disable]`，兩端都開才偵測得到，偵測到兩端 err-disable（原因 udld）、`udld reset`、`show udld [neighbors]`；Loop Guard 在收不到的那一端也擋得住。交換器不是直接相連：不跑 STP 的交換器 / Hub 照樣轉送 BPDU，接在同一團上的 STP 埠彼此是鄰居（另一台交換器：照常選 Designated / Alternate；同一台的兩個埠：收到自己的 BPDU，編號大的當 Backup 擋下來）、BPDU Guard 經過小交換器也會觸發、介面的 BPDU Filter 讓這種迴圈變成廣播風暴 | 8-11、8-12、8-14、8-15 |
@@ -396,7 +395,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 209 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 210 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -409,7 +408,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 7 VPN 與廣域備援 | 19 | 7-1 站對站 VPN、7-2 在家上班、7-3 雙線路備援、7-4 三個據點，一個中心、7-5 線路燈還亮著、7-6 小檔案可以，大檔案卡住、7-7 兩個分公司的連線一下通一下斷、7-8 稽核報告：ERP 的內容在網路上看得到、7-9 每加一個網段就要改兩邊的 ACL、7-10 門市之間的監視器畫面、7-11 新分公司在共享辦公室裡、7-12 換了主機板電池，VPN 就起不來了、7-13 下午一塞車，電話就斷斷續續、7-14 換成 MPLS 專線之後，分公司和總公司互相看不到、7-15 離職的同事還連得上 VPN、7-16 專線拉好了，兩邊卻不通、7-17 多拉一條備援，兩邊一起停擺、7-18 兩家客戶，同一組位址、7-19 連上 VPN 就不能上網 |
 | 8 高可用與進階路由 | 15 | 8-1 迴圈與生成樹、8-2 EtherChannel、8-3 閘道備援、8-4 集中式 DHCP、8-5 OSPF 路徑選擇、8-6 切蛋糕、8-7 閘道還活著，但出不去、8-8 主線斷了，電話斷了四十秒、8-9 兩台閘道，只有一台在做事、8-10 防火牆一壞，全公司就斷網、8-11 兩台核心說好分擔，結果全擠在 Core-1、8-12 備援線一接上，整棟樓斷網、8-13 兩台疊成一台，壞一台全公司斷線、8-14 燈都亮著，網路卻一直風暴、8-15 會議室的小交換器 |
 | 9 IPv6 | 12 | 9-1 IPv6 初體驗、9-2 雙協定、9-3 位址從哪裡來？、9-4 IPv6 也要動態路由、9-5 封了 IPv4，忘了 IPv6、9-6 IPv6 的預設閘道被搶走了、9-7 內部網站加了 IPv6 之後、9-8 IPv6 過不了 VPN、9-9 換了 ISP，IPv6 就上不了網、9-10 防火牆開了 IPv6，網站卻都打不開、9-11 新大樓只有 IPv6，網站卻大多只有 IPv4、9-12 新大樓只有 IPv6，舊工廠還在跑 RIPng |
-| 10 故障排除 | 16 | 10-1 誰搶了我的 IP、10-2 樓層之間又斷了、10-3 分公司的求救電話、10-4 明明連得上，為什麼這麼慢、10-5 分公司的 OSPF 鄰居起不來、10-6 流量為什麼繞去實驗室、10-7 VPN 通了，資料卻過不去、10-8 DNS 改了，為什麼還連到舊的、10-9 整層樓都慢了、10-10 新交換器一插上去，整棟樓的 VLAN 都不見了、10-11 會議室的電腦每隔一分鐘就斷一次、10-12 大廳的電視一開，倉庫就傳不動檔案、10-13 換成 Juniper 之後，什麼都不通、10-14 3F-12 的網路孔沒有網路、10-15 新的交換器是 Aruba、10-16 Wi-Fi 很慢 |
+| 10 故障排除 | 17 | 10-1 誰搶了我的 IP、10-2 樓層之間又斷了、10-3 分公司的求救電話、10-4 明明連得上，為什麼這麼慢、10-5 分公司的 OSPF 鄰居起不來、10-6 流量為什麼繞去實驗室、10-7 VPN 通了，資料卻過不去、10-8 DNS 改了，為什麼還連到舊的、10-9 整層樓都慢了、10-10 新交換器一插上去，整棟樓的 VLAN 都不見了、10-11 會議室的電腦每隔一分鐘就斷一次、10-12 大廳的電視一開，倉庫就傳不動檔案、10-13 換成 Juniper 之後，什麼都不通、10-14 3F-12 的網路孔沒有網路、10-15 新的交換器是 Aruba、10-16 Wi-Fi 很慢、10-17 升級到 VTP 版本 3，順便把倉庫的上行救回來 |
 | 11 維運與管理 | 17 | 11-1 還好有備份、11-2 韌體升級、11-3 讓 SSH 能用、11-4 網路怎麼變慢了、11-5 是誰動了設定？、11-6 你的連線不是私人連線、11-7 專線被塞滿了，是誰？、11-8 事件的先後兜不起來、11-9 機櫃裡的線全部沒有標籤、11-10 外包工程師要能看設定，但不能改、11-11 SSH 被自己鎖在門外、11-12 核心交換器一出事，網管就連不進去、11-13 核心交換器要升級，flash 卻滿了、11-14 瀏覽器打得開，程式卻說憑證有問題、11-15 Leaf 的管理介面，只有隔壁連得到、11-16 伺服器的 IP 每天都不一樣、11-17 網站的憑證過期了，自動續約明明有開 |
 | 12 語音與 QoS | 5 | 12-1 電話接上了，然後呢？、12-2 語音斷斷續續、12-3 新的 AP 怎麼插都不亮、12-4 專線一斷，電話就聽不清楚、12-5 監視器的錄影一卡一卡 |
 | 13 進階路由 | 15 | 13-1 誰當 DR？、13-2 10G 和 1G 一樣快？、13-3 分公司自成一區、13-4 兩家 ISP 都要用、13-5 併購的工廠只會靜態路由、13-6 備份走另一條線、13-7 分公司的路由表太大了、13-8 工廠接了一條供應商專線、13-9 兩個出口，同一個 AS、13-10 共用服務放在全域的路由表、13-11 分公司的 EIGRP 鄰居起不來，訊務都擠在 4G、13-12 舊工廠的 RIP：一半的機台連不到、13-13 總部的 IPTV，分公司看不到、13-14 分公司停電之後，總部到機房斷了三分鐘、13-15 換成 E-Tree 之後，分公司之間就不通了 |
@@ -489,6 +488,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 40 | 知識庫與觀念連結的整理。逐關檢查每一關算出來的觀念清單與內文的名詞連結，修正連錯的：MST 的 revision 連到 VTP、EVPN 的 route-target 連到 MPLS、RTBH 的 Null0 連到路由彙總、政策路由的 route-map 連到重分配、FortiGate 的「虛擬 IP」分頁連到 FHRP、流量的熱圖連到 Wi-Fi、Wi-Fi 的 PSK 連到 IPsec；「故障排除」的標籤改連到排查的方法。關卡可以用 kbAdd / kbDrop 自己修正算出來的結果；每一個標籤都要對得到文章（測試會檢查，不是技術名詞的 4 個除外）。知識庫 170 → 193 則：補上關卡用得到、原本沒有文章的 23 篇（NX-OS、不同廠牌的命令列、OSPFv3、路由協定的驗證、route-map 與路由過濾、動態路由協定怎麼選、備援與單點故障、頻寬與吞吐量、IP 位址衝突、家用路由器、WAN 線路的種類、VoIP、網路攝影機、TFTP / FTP / SCP、DNSSEC、LDAP、威脅與弱點、多因素驗證、Wi-Fi 的世代、網路文件、變更管理、雲端的模型、AI 與維運）；原本只有一兩段的 72 篇補上說明、常見的錯誤、指令與對照表 | — | 關卡都做完之後，回頭確認「這一關會用到的觀念」每一則都是對的、每一篇都夠用 |
 | 41 | EIGRP 的 stub、named mode 與 wide metric、Active 與 stuck in active；EIGRP for IPv6、RIPng；CCNP Data Center (DCCOR 350-601 v1.2) 的對照表；GitHub Pages 的部署確認 | 13-14、9-12 | 「還可以做的」第三層的 EIGRP / RIPng 項目；DCCOR 的對照表讓第 21、22 章的資料中心關卡也對得到證照 |
 | 42 | OSPF 的 point-to-multipoint（IPv4 與 IPv6）；部分互通的 broadcast 網段（E-Tree、Private VLAN）上的 DR 與轉送網路的下一站 | 13-15 | 「還可以做的」第三層的最後一項；E-Tree 讓「同一個網段但不是每台都互相聽得到」能動手觀察 |
+| 43 | VTP 版本 3（primary server、takeover、primary server conflict、擴充範圍的 VLAN）與 VTP pruning | 10-17 | 「還可以做的」第二層的項目；10-10 說「升級到版本 3 就不會被蓋掉」，現在可以真的升級、真的試 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 

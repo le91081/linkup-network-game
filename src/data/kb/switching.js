@@ -53,12 +53,16 @@ export const SWITCHING = [
     see: ['trunk', 'l2-attacks'],
   },
   {
-    id: 'vtp', t: 'VTP', en: 'VLAN Trunking Protocol', cat: 'switching', keys: ['VTP', 'vtp mode', 'revision'], tags: ['VTP', 'revision'],
-    sum: 'Cisco 交換器之間同步 VLAN 清單：server 改了，同一個網域的 client 跟著改；revision 比較大的會整份蓋掉別人的。',
-    body: ['從實驗室拿回來的交換器 revision 比較大、網域名稱又一樣：一接上去就把整個網域的 VLAN 清單換成它的，各樓層的埠變成 inactive。新的交換器先設成 transparent（或改網域、清掉 revision）再接上，整個網域設 vtp password。'],
-    pit: ['transparent 模式不參與同步，但會把 VTP 訊息轉送給別人。'],
-    cmd: [{ v: 'Cisco IOS', c: ['vtp mode transparent', 'vtp domain CORP', 'vtp password ****', 'show vtp status'] }],
-    see: ['vlan', 'trunk'],
+    id: 'vtp', t: 'VTP', en: 'VLAN Trunking Protocol', cat: 'switching', keys: ['VTP', 'vtp mode', 'revision', 'VTP pruning', 'vtp primary', 'primary server'], tags: ['VTP', 'revision', 'pruning'],
+    sum: 'Cisco 交換器之間同步 VLAN 清單：server 改了，同一個網域的 client 跟著改；revision 比較大的會整份蓋掉別人的。版本 3 多了 primary server，pruning 讓不需要的 VLAN 不送過 Trunk。',
+    body: [
+      '從實驗室拿回來的交換器 revision 比較大、網域名稱又一樣：一接上去就把整個網域的 VLAN 清單換成它的，各樓層的埠變成 inactive。新的交換器先設成 transparent（或改網域、清掉 revision）再接上，整個網域設 vtp password。',
+      '版本 3：server 預設是 secondary，只有 primary server 能改 VLAN。在特權模式下 vtp primary vlan 做一次 takeover，整個網域記住 Primary ID，只接受同一個 primary 的更新：陌生的交換器 revision 再大也蓋不過來（primary server conflict）。擴充範圍的 VLAN 也一起同步；要先有網域名稱才能切到版本 3。',
+      'pruning：在 server 上 vtp pruning，整個網域一起開。每台告訴鄰居自己（與後面）用到哪些 VLAN，Trunk 就不再送沒有人用的 VLAN 的廣播、未知單播與多點傳送 — 慢的上行不會被不相干的 VLAN 佔掉。VLAN 1 不能 prune，switchport trunk pruning vlan 改哪些可以被 prune。',
+    ],
+    pit: ['transparent 模式不參與同步，但會把 VTP 訊息轉送給別人。', '版本 3 的 secondary server 打 vlan 10 會被拒絕：要到 primary 上改，或先 vtp primary vlan（特權模式，不是設定模式）。', '用手動改 allowed 清單代替 pruning：以後新增 VLAN 時很容易忘記把它加回 Trunk。'],
+    cmd: [{ v: 'Cisco IOS', c: ['vtp mode transparent', 'vtp domain CORP', 'vtp password ****', 'vtp version 3', 'vtp pruning', 'show vtp status'] }, { v: 'Cisco IOS：特權模式', c: ['vtp primary vlan', 'show interfaces trunk'] }],
+    see: ['vlan', 'trunk', 'broadcast-domain'],
   },
   {
     id: 'stp', t: 'STP', en: 'Spanning Tree Protocol', cat: 'switching', keys: ['STP', 'Spanning Tree', 'spanning-tree', '生成樹', '根橋', 'Root Bridge', 'Rapid PVST+', 'RSTP', 'BPDU', 'blocking'], tags: ['STP', 'Root Bridge', '根橋', '橋接器優先權', '迴圈'],

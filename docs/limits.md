@@ -31,7 +31,7 @@
 - breakout 只有 Nexus 的 QSFP 埠（25g-4x、10g-4x）與 QSFP-DD 埠（100g-4x）：分歧線在場景裡畫成四條獨立的線；沒有 40G 的 QSFP+、8 × 50G 與 Catalyst 的 breakout。
 - 線材與 FEC：FEC 只分成 RS、FC、關閉三個家族比對（RS-FEC 的幾種變體當成相容），沒有修正前的錯誤率與 FEC 的計數器；被動銅纜「超過一點點」固定是兩成以內、只有 400G 才有這個灰色地帶；AEC、AOC 的耗電只有數字，沒有算進設備的用電；沒有 OSFP 與 800G。
 - 電源：每個 PSU 接哪一路、機櫃的 PDU 與斷路器（只有三相 415 V 的三種規格）。沒有 PDU 的插座數、三相之間平不平衡、啟動的突波，斷路器是「超過額定就立刻跳」（真的斷路器看超過多少、持續多久）；耗電只有 GPU 伺服器分閒置與滿載，其他設備是固定的數字。只有防火牆 FG-100F、Catalyst 9300、Nexus、9800、機架伺服器有兩個電源槽，GPU 伺服器有四個。散熱（氣冷、水冷）只在知識庫與觀察題裡。
-- VTP 只有版本 1 / 2（沒有版本 3 的 primary server、沒有 VTP pruning）；同步是立即的；VTP 的設定和 server 的 VLAN 為了方便貼回而印在 running-config（真的 IOS 存在 vlan.dat，server / client 模式的 VLAN 不會出現在 running-config）。
+- VTP：同步是立即的；版本 1 / 2 的設定和 server 的 VLAN 為了方便貼回而印在 running-config（真的 IOS 存在 vlan.dat，server / client 模式的 VLAN 不會出現在 running-config），版本 3 的 VLAN 照 IOS 不印。版本 3 只有 VLAN 這個功能（沒有 MST 與 UNKNOWN 的同步、沒有 `vtp primary mst`）；primary server 的身分存在設備上（重新開機還在），`vtp password … hidden | secret` 沒有做；版本 3 與 1 / 2 的交換器不互相同步（真的設備在版本 2 的鄰居前面會退回版本 2 的通告）。pruning 不分版本都由 server 開、整個網域跟著開；Trunk 對面是 transparent、off 或不跑 VTP 的設備時不做 pruning（全部照送）；判斷「誰需要這個 VLAN」看的是有連線的 access 埠、語音 VLAN、Private VLAN、VLAN 介面與接到其他設備的 Trunk，不看 STP 的拓撲。
 - FortiGate 的 HA 只有兩台一組的 Active-Passive：heartbeat 要兩台直接對接（不能經過交換器）、換手是立即的（沒有 hello 計時與 GARP 的時間差）、沒有 Active-Active、虛擬叢集、管理介面 (ha-mgmt-interface) 與 `execute ha manage`；HA uptime 簡化成「本來就是主要機的那台」。
 - SD-WAN 只有 FortiGate、一組效能 SLA（用 ping 量測）：線路品質是 ISP 線路的固定設定（不會隨時段變化），只影響效能 SLA 與語音的 MOS，不影響傳輸速率；規則只比對目的位址、協定與埠（沒有應用程式辨識與 Internet Service Database），也沒有依頻寬比例分配與 ADVPN。
 - IP 電話只有 G.711；CUCM 只做註冊與分機（沒有撥號規則、語音信箱、會議）。通話的訊令（SIP）只用來判斷註冊，媒體 (RTP) 才走實際的路徑算品質。

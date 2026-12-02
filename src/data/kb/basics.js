@@ -92,7 +92,7 @@ export const BASICS = [
     see: ['mac', 'gateway', 'dai'],
   },
   {
-    id: 'broadcast-domain', t: '廣播網域與碰撞網域', en: 'Broadcast domain', cat: 'basics', keys: ['廣播網域', '碰撞網域'],
+    id: 'broadcast-domain', t: '廣播網域與碰撞網域', en: 'Broadcast domain', cat: 'basics', keys: ['廣播網域', '碰撞網域'], tags: ['廣播網域', '廣播'],
     sum: '一個廣播封包（ARP、DHCP）會送到的範圍：同一個 VLAN 就是同一個廣播網域，路由器會把廣播擋下來。',
     body: [
       '交換器的每個埠是一個獨立的碰撞網域（全雙工就沒有碰撞），但同一個 VLAN 的所有埠是同一個廣播網域。Hub 則是整台一個碰撞網域。',

@@ -3,7 +3,7 @@ import * as AUTO from './panel-auto.js';
 import { sdwanTab } from './panel-sdwan.js';
 import { haTab } from './panel-ha.js';
 import { vtpCard } from './panel-vtp.js';
-import { vtpOf } from '../engine/vtp.js';
+import { vtpOf, vtpPrimary } from '../engine/vtp.js';
 import { utmTab, policyUtmFields } from './panel-utm.js';
 import { powerTab, upsTab } from './panel-power.js';
 import { consoleTab, remoteOnlyInfo, needsConsole } from './panel-console.js';
@@ -287,7 +287,8 @@ function swVlans(ctx, body) {
   const sw = dev.sw;
   const vc = vtpCard(ctx);
   if (vc) body.append(vc);
-  const client = vtpOf(dev).mode === 'client' && !!vc;
+  // 不能改 VLAN 的：VTP client，以及版本 3 不是 primary 的 server
+  const client = !!vc && (vtpOf(dev).mode === 'client' || (+vtpOf(dev).ver === 3 && vtpOf(dev).mode === 'server' && !vtpPrimary(dev)));
   const list = h('div', { class: 'card' }, cardHead('VLAN 資料庫'));
   for (const v of sw.vlans.slice().sort((a, b) => a.id - b.id)) {
     const n = Object.values(sw.ports).filter((p) => p.mode !== 'trunk' && p.mode !== 'routed' && p.vlan === v.id).length;

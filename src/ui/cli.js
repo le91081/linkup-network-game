@@ -411,7 +411,8 @@ const SHOW = {
     o.push('', pad('Port', 14) + 'Vlans allowed and active in management domain');
     for (const p of tr) o.push(pad(p.label, 14) + (active(d.sw.ports[p.id]).join(',') || 'none'));
     o.push('', pad('Port', 14) + 'Vlans in spanning tree forwarding state and not pruned');
-    for (const p of tr) o.push(pad(p.label, 14) + (active(d.sw.ports[p.id]).filter((v) => !(d.rt.stp && d.rt.stp.blocked.has(p.id + '|' + v))).join(',') || 'none'));
+    const pruned = (pid, v) => !!(d.rt.vtp && d.rt.vtp.pruned && d.rt.vtp.pruned.has(pid + '|' + v));
+    for (const p of tr) o.push(pad(p.label, 14) + (active(d.sw.ports[p.id]).filter((v) => !(d.rt.stp && d.rt.stp.blocked.has(p.id + '|' + v)) && !pruned(p.id, v)).join(',') || 'none'));
     return o;
   },
   'show mac address-table': (st, d) => {

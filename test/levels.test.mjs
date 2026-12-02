@@ -282,6 +282,8 @@ console.log('\nCLI 設定指令');
       for (const k of ['fw', 'flash', 'psu', 'stack', 'uid']) if (d[k]) s2.devices[d.id][k] = JSON.parse(JSON.stringify(d[k]));
       recompute(s2);
       const errs = type(s2, d.id, ['configure terminal', ...want, 'end']);
+      // VTP 版本 3 的 primary server 與 VLAN 資料庫存在 vlan.dat，不在設定檔裡：當作同一台換回原本的 vlan.dat
+      if (d.sw && d.sw.vtp && +d.sw.vtp.ver === 3) { const x = s2.devices[d.id]; x.sw.vtp = { ...(x.sw.vtp || {}), pid: d.sw.vtp.pid, rev: d.sw.vtp.rev, ...(d.sw.vtp.prim ? { prim: true } : {}) }; x.sw.vlans = JSON.parse(JSON.stringify(d.sw.vlans)); }
       recompute(s2);
       // DR 是有狀態的：設備重灌之後不會自己搶回 DR，要像工程師那樣讓大家重新選
       if (lv.reelect) { for (const x of Object.values(s2.devices).filter((y) => y.rt && y.rt.ospf)) type(s2, x.id, ['clear ip ospf process', 'yes']); recompute(s2); }
@@ -8505,6 +8507,48 @@ console.log('\nOSPF 的 point-to-multipoint：E-Tree 上的 DR 與下一站');
   const host = br1().rt.routes.filter((r) => r.type === 'O' && r.bits === 32).length;
   ok(ev() === '11111' && (r12b.via >>> 0) === (((10 << 24) | (50 << 8) | 1) >>> 0) && host === 3 && br1().rt.nbrs.every((x) => x.role === 'P2MP'),
     '四台都改成 point-to-multipoint：往 BR-2 的下一站是 HQ-RT，多了三筆 /32 主機路由，沒有 DR，五個目標通過');
+}
+
+console.log('\nVTP 版本 3 與 pruning');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { vtpOf, vtpPrimary } = await import('../src/engine/vtp.js');
+  const { makeDevice, addCable } = await import('../src/engine/model.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l210'), s = lv.setup();
+  settle(s);
+  const sess = {};
+  const { iosRun } = await import('../src/ui/cli.js');
+  const say = (id, ...lines) => { const S = (sess[id] ||= iosSession(() => s.devices[id], () => s)); const out = []; for (const l of lines) iosRun({ state: s }, id, S, l, (x) => out.push(x)); settle(s); return out.join('\n'); };
+  const ev = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  ok(ev() === '1100001' && s.devices.core.rt.vtp.pruned.size === 0, '開場：版本 2、沒有 pruning：掃描器的下載被 40 Mbps 的廣播拖到 54 Mbps，陌生的交換器會蓋掉大樓的 VLAN');
+  {
+    const d = s.devices.acc2, keep = d.sw.vtp.domain;
+    d.sw.vtp.domain = '';
+    const r = say('acc2', 'configure terminal', 'vtp version 3', 'end');
+    d.sw.vtp.domain = keep;
+    ok(/Cannot set the version to 3 because domain name is not configured/.test(r) && +vtpOf(d).ver === 2, '沒有網域名稱不能切到版本 3');
+  }
+  for (const id of ['core', 'acc1', 'acc2', 'wh']) say(id, 'configure terminal', 'vtp version 3', 'end');
+  ok(/not the primary server for vlan database/.test(say('core', 'configure terminal', 'vlan 70', 'end')) && /CLIENT mode/.test(say('acc1', 'configure terminal', 'vlan 70', 'end')), '版本 3：還沒有 primary 時 Core（secondary server）也不能改 VLAN；client 本來就不行');
+  const pr = say('core', 'vtp primary vlan', '');
+  ok(/No conflicting VTP3 devices found/.test(pr) && vtpPrimary(s.devices.core) && ['acc1', 'acc2', 'wh'].every((id) => vtpOf(s.devices[id]).pid === 'core') && /%SW_VLAN-4-VTP_PRIMARY_SERVER_CHG/.test(say('core', 'show logging')), 'vtp primary vlan：Core 變成 primary，其他三台的 Primary ID 都是 Core');
+  say('core', 'configure terminal', 'vlan 70', 'name CAMERA', 'exit', 'vlan 2000', 'name EXT', 'end');
+  ok(['acc1', 'acc2', 'wh'].every((id) => s.devices[id].sw.vlans.some((v) => v.id === 70 && v.name === 'CAMERA') && s.devices[id].sw.vlans.some((v) => v.id === 2000)), 'primary 新增的 VLAN 70 與擴充範圍的 VLAN 2000 都同步到每一台（版本 3 才有擴充範圍）');
+  ok(ev().slice(3, 6) === '111', '版本 3 + primary：陌生的 primary（revision 999）蓋不過來');
+  say('core', 'configure terminal', 'vtp pruning', 'end');
+  const tr = say('core', 'show interfaces trunk');
+  ok(ev() === '1111111' && s.devices.core.rt.vtp.pruned.has('Gi1/0/3|60') && !s.devices.core.rt.vtp.pruned.has('Gi1/0/1|60') && /Gi1\/0\/3\s+1,40\n/.test(tr + '\n') && s.devices.wh.rt.vtp.pruning,
+    'vtp pruning：倉庫與 ACC2 沒有 VLAN 60 的埠，Core 不再把它送過去（show interfaces trunk 只剩 1,40），掃描器回到 80 Mbps 以上');
+  // 倉庫接上一台 VLAN 60 的設備：WH-SW 開始需要 VLAN 60，Core 不再 prune 它
+  s.devices.wh.sw.ports['Gi0/2'] = { ...s.devices.wh.sw.ports['Gi0/2'], mode: 'access', vlan: 60 };
+  s.devices.hvac2 = makeDevice('tower', 'hvac2', { name: '倉庫的空調', pos: [12, 6], ip: '10.10.60.30', gw: '10.10.60.1' });
+  addCable(s, 'hvac2', 'eth0', 'wh', 'Gi0/2');
+  settle(s);
+  ok(!s.devices.core.rt.vtp.pruned.has('Gi1/0/3|60'), '倉庫接上一台 VLAN 60 的空調：WH-SW 需要 VLAN 60 了，Core 不再 prune 它');
+  say('core', 'configure terminal', 'interface Gi1/0/3', 'switchport trunk pruning vlan none', 'end');
+  ok(!s.devices.core.rt.vtp.pruned.has('Gi1/0/3|10') && /switchport trunk pruning vlan none/.test(say('core', 'show running-config')), 'switchport trunk pruning vlan none：這條 Trunk 上什麼都不 prune（VLAN 10 也照送）');
 }
 
 // ── 題庫與證照對照表的資料檢查 ──
