@@ -60,11 +60,11 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 10. 時間、效能與流量 | 12 | 0 | 0 | 0 |
 | 11. 設備管理與維運 | 19 | 0 | 0 | 0 |
 | 12. 自動化、雲端與虛擬化 | 7 | 0 | 0 | 0 |
-| 13. 設備型錄 | 13 | 0 | 0 | 0 |
+| 13. 設備型錄 | 14 | 0 | 0 | 0 |
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **230** | **0** | **0** | **5** |
+| **合計** | **231** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -76,7 +76,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- |
 | VPN 與廣域網路 | Cisco SD-WAN（控制器、WAN Edge、範本與政策） | 對應 CCIE 2.2；FortiGate 的 SD-WAN 已經有（7-13） |
 | 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界） | 對應 ENCOR 1.3 與 CCIE 2.1；知識庫已經有文章 |
-| 資料中心 | UCS 與 Intersight、ACI | VXLAN、EVPN（主機路由、ESI、multi-site）、L3VNI、Nexus Dashboard 已經有（21-4、21-5、21-7、21-8、21-9、22-8）；這兩項是 DCCOR 的運算與 ACI 條目 |
+| 資料中心 | Intersight 與 UCS X 系列、ACI | UCS Manager 的刀鋒與服務設定檔（4-12）、VXLAN、EVPN（主機路由、ESI、multi-site）、L3VNI、Nexus Dashboard 已經有；這兩項是 DCCOR 2.3 與 ACI 的條目 |
 | 工程品質 | 依章節延遲載入 | — |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
@@ -324,6 +324,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- | --- |
 | 用戶端 | ✅ | Dell OptiPlex 7010、Lenovo ThinkPad T14、ThinkPad X1 Carbon Gen 13（Wi-Fi 7）、Acer Aspire 5（舊的 Wi-Fi 5 筆電）、Apple iPhone 15、Zebra MC3200（舊型手持掃描器）、Advantech WISE-4250（2.4 GHz 的 IoT 閘道）、HP LaserJet Pro M404dn / M404dw | — |
 | 伺服器與儲存 | ✅ | Dell PowerEdge T150、PowerEdge R650、R760（兩張 FC HBA）、Synology DS224+、NetApp AFF A400（FC 陣列）；FC 交換器 Cisco MDS 9148T、9132T | 22-7 |
+| Cisco UCS | ✅ | UCS 6454 Fabric Interconnect（一對，end-host mode、FC 上行是 NPV）、B200 M6 刀鋒；UCS Manager：服務設定檔（關聯、vNIC / vHBA、SAN 開機）、LAN cloud 的 VLAN、vNIC 範本與 native VLAN、VSAN、MAC / WWPN 集區 | 4-12 |
 | Hub 與非網管交換器 | ✅ | NETGEAR EN104TP、TP-Link TL-SG105 / TL-SG108 | 1-1、8-15 |
 | 家用路由器與 AP | ✅ | ASUS RT-AX58U、Ubiquiti UniFi U6 Lite、U6 Enterprise（Wi-Fi 6E）、U7 Pro（Wi-Fi 7，2.5GbE） | 1-3、5-1 |
 | 路由器 | ✅ | Ubiquiti EdgeRouter X、Cisco ISR 4321 / 4331 | 2-5、2-6 |
@@ -405,14 +406,14 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 225 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 226 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
 | 1 家用網路 | 5 | 1-1 第一條網路線、1-2 換上交換器、1-3 自動發 IP、1-4 連上網際網路、1-5 連接埠轉發設好了，外面還是連不進來 |
 | 2 小型辦公室 | 6 | 2-1 辦公室開張、2-2 部門隔離、2-3 跨樓層、2-4 跨 VLAN 路由、2-5 換成光世代，路由器要自己撥接、2-6 路由器上得了網，電腦卻不行 |
 | 3 企業網路 | 7 | 3-1 守門員、3-2 總公司與分公司、3-3 對外伺服器群、3-4 十點以後進公司的人都上不了網、3-5 在公司裡打不開自己的網站，用手機 4G 卻可以、3-6 公司自己架了郵件伺服器，信卻寄不出也收不到、3-7 內部網站打得開，外面的全部打不開 |
-| 4 資料中心 | 11 | 4-1 機櫃上線、4-2 Spine-Leaf、4-3 跨棟連線、4-4 一開 Jumbo Frame，備份就卡住、4-5 光纖接好了，燈還是不亮、4-6 A 路的電一跳，機房就全黑了、4-7 新的 GPU 伺服器接不上、4-8 三台伺服器，有時候會壞掉、4-9 兩台 Nexus，一條線在睡覺、4-10 停電了，UPS 撐不到發電機、4-11 新的資料庫伺服器看不到儲存 |
+| 4 資料中心 | 12 | 4-1 機櫃上線、4-2 Spine-Leaf、4-3 跨棟連線、4-4 一開 Jumbo Frame，備份就卡住、4-5 光纖接好了，燈還是不亮、4-6 A 路的電一跳，機房就全黑了、4-7 新的 GPU 伺服器接不上、4-8 三台伺服器，有時候會壞掉、4-9 兩台 Nexus，一條線在睡覺、4-10 停電了，UPS 撐不到發電機、4-11 新的資料庫伺服器看不到儲存、4-12 刀鋒壞了一片，資料庫要回來 |
 | 5 無線網路 | 7 | 5-1 家裡的 Wi-Fi、5-2 辦公室基地台、5-3 訪客 Wi-Fi、5-4 下午的視訊會議一直斷、5-5 新筆電明明支援 Wi-Fi 6E、5-6 訪客連上 Wi-Fi，卻沒有跳出登入頁面、5-7 倉庫拉不到線 |
 | 6 網路安全 | 27 | 6-1 誰在發 IP？、6-2 不速之客、6-3 存取控制清單、6-4 管理介面加固、6-5 冒牌閘道、6-6 搶走根橋、6-7 你是誰？、6-8 偽裝成交換器、6-9 只開了 TCP、6-10 交換器變成了 Hub、6-11 跳進伺服器 VLAN 的封包、6-12 飯店的房間網路、6-13 星期一早上，有線網路全部登不進去、6-14 分公司只有一台路由器，也要當防火牆、6-15 上班時間有人在玩線上博弈、6-16 防火牆擋得住位址，擋不住應用程式、6-17 同事點了釣魚信的連結，還下載了「發票」、6-18 午休才開放的影音網站，晚上八點才打得開、6-19 網頁打得開，名稱卻查不到、6-20 稽核報告：設定檔裡的密碼看得一清二楚、6-21 網站沒有壞，卻沒有人連得上、6-22 線路被灌滿了、6-23 用 Google DNS 的客人打不開官網、6-24 DNS 過濾與防毒都開了，還是有漏網之魚、6-25 垃圾信過濾開了，釣魚信照樣進來、廠商的請款單卻不見了、6-26 這次被打的是不能停的 API、6-27 兩棟樓之間的光纖，經過別人的機房 |
 | 7 VPN 與廣域備援 | 19 | 7-1 站對站 VPN、7-2 在家上班、7-3 雙線路備援、7-4 三個據點，一個中心、7-5 線路燈還亮著、7-6 小檔案可以，大檔案卡住、7-7 兩個分公司的連線一下通一下斷、7-8 稽核報告：ERP 的內容在網路上看得到、7-9 每加一個網段就要改兩邊的 ACL、7-10 門市之間的監視器畫面、7-11 新分公司在共享辦公室裡、7-12 換了主機板電池，VPN 就起不來了、7-13 下午一塞車，電話就斷斷續續、7-14 換成 MPLS 專線之後，分公司和總公司互相看不到、7-15 離職的同事還連得上 VPN、7-16 專線拉好了，兩邊卻不通、7-17 多拉一條備援，兩邊一起停擺、7-18 兩家客戶，同一組位址、7-19 連上 VPN 就不能上網 |
@@ -446,9 +447,9 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 41 條 | 1.3 SD-Access |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條中的 21 條 | 2.1 SD-Access；2.2 SD-WAN |
-| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 25 條 | 1.4 ACI；2.1 – 2.5 UCS 與 Intersight；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.2、5.3 運算與儲存的安全 |
+| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 26 條 | 1.4 ACI；2.1、2.3 – 2.5 UCS 的機架式伺服器、Intersight 與 X 系列、韌體、備份；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.2、5.3 運算與儲存的安全 |
 
-CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 與 SD-WAN 的控制器。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的運算 (UCS) 與 ACI 遊戲裡還沒有設備模型。
+CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 與 SD-WAN 的控制器。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的 ACI、Intersight 與 UCS X 系列遊戲裡還沒有設備模型（UCS Manager 的刀鋒在 4-12）。
 
 ## 19. 實作紀錄
 
@@ -511,6 +512,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 53 | EVPN 帶 L3VNI 的主機路由（Type-2 的 MAC-IP 進 VRF 成為 /32，主機換機櫃跟著換）；Python 腳本：直譯器、`requests` 對 RESTCONF、`netmiko`、Traceback | 15-7 | 「還可以做的」資料中心的主機路由與自動化的 Python 關卡；ENCOR 6.1 |
 | 54 | Nexus Dashboard Insights 與 NX-OS 的 streaming telemetry（dial-out、`use-vrf management`、異常清單） | 21-8 | 「還可以做的」資料中心的 Nexus Dashboard；DCCOR 1.10、1.11 |
 | 55 | VXLAN EVPN multi-site：Border Gateway、VIP、跨站點的下一站、BUM 的轉送、tracking 與隔離 | 21-9 | 「還可以做的」資料中心的 EVPN multi-site |
+| 56 | Cisco UCS：Fabric Interconnect、UCS Manager、服務設定檔、集區、vNIC 範本與 native VLAN、vHBA 經過 FI 的 NPV、SAN 開機 | 4-12 | 「還可以做的」資料中心的 UCS；DCCOR 2.2 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 
