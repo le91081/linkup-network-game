@@ -63,3 +63,4 @@
 - 業者的 DDoS 防護是客戶入口的簡化版：Flowspec 只比對目的位址、協定與埠（沒有 TCP 旗標、封包長度、DSCP 與 redirect 的動作），規則直接生效（沒有 BGP Flowspec 的協商與驗證過程）；清洗中心只要打開就濾掉關卡放進來的攻擊，沒有 GRE 回送、延遲與計費的模擬。連線表滿了只看 SYN flood 的半開連線，正常的連線不佔名額。
 - MACsec 只做交換器之間的 MKA 預先共用金鑰（沒有主機到交換器的 802.1X + MACsec、沒有金鑰的輪替與 lifetime、`macsec access-control should-secure`），32 位元組的額外負擔不影響 MTU；TrustSec 的 SGT 只有靜態的 VLAN / IP 對應（沒有 ISE 動態指派與 SXP），只在路由出去的 VLAN 介面上執行 SGACL（同一個 VLAN 裡交換的流量不檢查），比對不到 SGACL 時照預設放行。
 - FortiGate 的安全檢查只有一個上限（Threat Protection），不分 IPS、防毒、SSL 解密各自的規格，也不看封包大小；Active-Active 依連線雜湊固定分一半給次要機，沒有權重設定（`weight`）與 CPU 使用率；heartbeat 只有一條（沒有多條 hbdev 的優先順序與 heartbeat 介面的 VLAN 標籤）。GLBP 的權重沒有 redirect / timeout 計時器，被接手的虛擬 MAC 不會因為逾時而被收回。
+- 三相 PDU 只有一個三相的輸入斷路器（沒有每一組插座各自的分路斷路器），插座固定 24 個、三相各 8 個；沒有指定插座的電源供應器當成平均分在三相上（舊的關卡照舊）。插座的電流用 230 V 算，不考慮功率因數。XE9680 滿載固定 8.2 kW（三個電源供應器就夠），沒有 GPU 的功率限制 (power capping)。

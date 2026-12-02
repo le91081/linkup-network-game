@@ -6,7 +6,7 @@ import { floorPlan } from './floorplan.js';
 import {
   rackList, rackSlots, unracked, mountOf, mount, unmount, canMount, addRack, removeRack, autoRack, rackPower, rackIssues, crossRackCables, wattsOf, PDU_W,
 } from '../engine/rack.js';
-import { FEEDS, PDU_AMPS, pduKey, resetBreaker } from '../engine/power.js';
+import { FEEDS, PDU_AMPS, PHASES, pduKey, resetBreaker } from '../engine/power.js';
 
 const UH = 15; // 每 U 的高度（px）
 const VENDOR = { Cisco: 'v-cisco', Juniper: 'v-juniper', Aruba: 'v-aruba', Fortinet: 'v-forti', Dell: 'v-dell', VMware: 'v-dell', F5: 'v-f5', APC: 'v-apc', 配線架: 'v-patch', MikroTik: 'v-mt', Ubiquiti: 'v-mt', ZTE: 'v-mt', 'TP-Link': 'v-mt', ASUS: 'v-mt', Synology: 'v-dell', Hikvision: 'v-dell', 電信業者: 'v-carrier' };
@@ -45,6 +45,8 @@ export function openRacks(app, tab = 'rack') {
     return h('div', { class: 'r-pdu' + (x.tripped ? ' trip' : x.pct >= 80 ? ' hot' : ''), 'data-pdu': pduKey(r.id, f), title: x.tripped ? x.why : `${f} 路 PDU：三相 415 V / ${x.amps} A，額定 ${kw(x.cap)} kW（持續負載不要超過 80%）` },
       h('b', { text: `${f} 路` }),
       h('span', { class: 'mono', text: x.tripped ? '斷路器跳脫' : `${kw(x.load)} / ${kw(x.cap)} kW · ${x.pct}%` }),
+      // 每一相的電流（有指定插座的 PDU）：三相要平均，任何一相超過每相的額定一樣會跳
+      x.explicit && x.phA ? h('span', { class: 'mono r-ph', title: `每一相 ${x.amps} A（230 V）；插座 1–8 是 L1、9–16 是 L2、17–24 是 L3`, text: PHASES.map((L) => `${L} ${x.phA[L]}A`).join(' · ') }) : null,
       x.tripped ? h('button', { type: 'button', class: 'btn sm', onclick: () => {
         resetBreaker(st(), r.id, f);
         app.changed();

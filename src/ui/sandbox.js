@@ -11,7 +11,7 @@ import { SAVE_VER, migrateState } from '../engine/migrate.js';
 const VENDOR = /^(Cisco|TP-Link|Ubiquiti|Fortinet|NETGEAR|ASUS|Dell|Lenovo|Apple|HP|Synology|VMware|Hikvision|F5|ZTE|APC|Juniper|MikroTik|Aruba) /;
 const HOST_NAME = { ups: 'UPS', pc: 'PC', laptop: '筆電', phone: '手機', printer: '印表機', wprinter: '無線印表機', wificam: '無線攝影機', nas: 'NAS', tower: '伺服器', rack1u: '機架伺服器', gpusrv: 'GPU 伺服器', stornode: '儲存節點', vm: 'VM', ipcam: '攝影機', nvr: 'NVR' };
 const GROUPS = [
-  ['終端設備', ['pc', 'laptop', 'phone', 'printer', 'nas', 'tower', 'rack1u', 'gpusrv', 'stornode']],
+  ['終端設備', ['pc', 'laptop', 'phone', 'printer', 'nas', 'tower', 'rack1u', 'gpusrv', 'gpusrv8', 'stornode']],
   ['監控', ['ipcam', 'wificam', 'nvr']],
   ['交換器', ['hub4', 'sw5', 'sw8', 'c2960', 'c2960p', 'c9300', 'ex2300', 'cx6100', 'n93180', 'n9332', 'n9364', 'n9332d']],
   ['路由器與防火牆', ['ont', 'homerouter', 'hex', 'erx', 'isr4321', 'isr4331', 'fg60f', 'fg100f']],
@@ -19,7 +19,7 @@ const GROUPS = [
   ['虛擬化與負載平衡', ['esxi', 'vm', 'bigip']],
   ['機房', ['ups']],
 ];
-const SERVER_MODELS = ['tower', 'rack1u', 'gpusrv'];
+const SERVER_MODELS = ['tower', 'rack1u', 'gpusrv', 'gpusrv8'];
 const shortName = (model) => (CATALOG[model].kind === 'internet' ? '網際網路 (ISP)' : CATALOG[model].title.replace(VENDOR, ''));
 
 export const SANDBOX = {

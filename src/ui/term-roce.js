@@ -3,7 +3,7 @@
 // 設定存在每一張網路卡的 iface.roce（格式見 engine/roce.js）
 import { parseIp, fmtIp } from '../engine/ip.js';
 import { transact } from '../engine/sim.js';
-import { PSU_WATTS, drawOf, psuState, psuNeed, newPsu, GPU_IDLE_W } from '../engine/power.js';
+import { PSU_WATTS, drawOf, psuState, psuNeed, newPsu, isGpuSrv, IDLE_W, DRAW } from '../engine/power.js';
 import { NCCL_QPS_MAX, ROCE_DEFAULT, hostRoce, hostPrio, ncclQps, rdmaNics, mlxName, nicCounters, roceRun, roceCounters } from '../engine/roce.js';
 
 export const RDMA_CMDS = new Set(['ibdev2netdev', 'rdma', 'mlnx_qos', 'cma_roce_tos', 'ib_write_bw', 'ib_send_bw', 'ibv_devinfo', 'show_gids']);
@@ -24,7 +24,7 @@ export const RDMA_HELP = [
  */
 export function ipmiCmd(app, dev, args, sudo, print, dateStr) {
   const st = app.state;
-  if (dev.model !== 'gpusrv') { print('ipmitool: command not found', 'warn'); print('  ↳ 這台電腦沒有 BMC（伺服器主機板上獨立的管理晶片）', 'hint'); return true; }
+  if (!isGpuSrv(dev)) { print('ipmitool: command not found', 'warn'); print('  ↳ 這台電腦沒有 BMC（伺服器主機板上獨立的管理晶片）', 'hint'); return true; }
   if (!sudo) { print('Could not open device at /dev/ipmi0 or /dev/ipmi/0 or /dev/ipmidev/0: Permission denied', 'bad'); print('  ↳ 讀 BMC 要 root：前面加 sudo', 'hint'); return true; }
   const a = args.join(' ').toLowerCase().replace(/["']/g, '');
   const psu = dev.psu || newPsu(dev), ps = psuState(st, { ...dev, psu }), w = drawOf(st, dev), need = psuNeed(st, dev);
@@ -32,14 +32,14 @@ export function ipmiCmd(app, dev, args, sudo, print, dateStr) {
     const pad = (k, v) => `    ${(k + ':').padEnd(46)}${v}`;
     print('', 'pre');
     print(pad('Instantaneous power reading', `${String(w).padStart(8)} Watts`), 'pre');
-    print(pad('Minimum during sampling period', `${String(Math.round(Math.min(w, GPU_IDLE_W) * 0.98)).padStart(8)} Watts`), 'pre');
+    print(pad('Minimum during sampling period', `${String(Math.round(Math.min(w, IDLE_W[dev.model]) * 0.98)).padStart(8)} Watts`), 'pre');
     print(pad('Maximum during sampling period', `${String(Math.round(w * 1.01)).padStart(8)} Watts`), 'pre');
     print(pad('Average power reading over sample period', `${String(Math.round(w * 0.99)).padStart(8)} Watts`), 'pre');
     print(`    IPMI timestamp:                           ${dateStr}`, 'pre');
     print('    Sampling period:                          00000005 Seconds.', 'pre');
     print('    Power reading state is:                   activated', 'pre');
     print('', 'pre');
-    print(`  ↳ ${w > GPU_IDLE_W ? '訓練工作在跑：GPU 滿載' : '現在是閒置的：訓練工作一啟動會到 5200 W 左右'}。算機櫃的電要用滿載的數字，不是電源供應器的額定（${psu.length} × ${PSU_WATTS[dev.model]} W）`, 'hint');
+    print(`  ↳ ${w > IDLE_W[dev.model] ? '訓練工作在跑：GPU 滿載' : `現在是閒置的：訓練工作一啟動會到 ${DRAW[dev.model]} W 左右`}。算機櫃的電要用滿載的數字，不是電源供應器的額定（${psu.length} × ${PSU_WATTS[dev.model]} W）`, 'hint');
     return true;
   }
   if (/^sdr (type|elist|list)/.test(a) || /^sdr$/.test(a)) {

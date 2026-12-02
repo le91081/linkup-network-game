@@ -1,7 +1,7 @@
 // 「電源」分頁：兩個電源供應器 (PSU) 裝了沒、各接哪一路電
 import { h } from './dom.js';
-import { toggle, field, note, cardHead, badge, seg } from './form.js';
-import { PSU_MODEL, PSU_WATTS, newPsu, psuState, psuNeed, drawOf, dualFed, FEEDS, upsWh, outageProjection, pduKey } from '../engine/power.js';
+import { toggle, field, note, cardHead, badge, seg, sel } from './form.js';
+import { PSU_MODEL, PSU_WATTS, newPsu, psuState, psuNeed, drawOf, dualFed, FEEDS, upsWh, outageProjection, pduKey, OUTLETS, phaseOf, PHASE_V } from '../engine/power.js';
 import { CATALOG } from '../engine/model.js';
 import { inp, isNum, kv } from './form.js';
 
@@ -22,6 +22,9 @@ export function powerTab(ctx, body) {
       h('b', { class: 'mono', text: `PSU ${n + 1}` }),
       toggle(ctx, () => p.on, (v) => { const x = edit()[n]; x.on = v; if (!v) x.feed = ''; }, '已安裝', { rerender: true }),
       p.on && field('電源線接到', seg(ctx, () => p.feed || '', (v) => { edit()[n].feed = v; }, [['A', 'A 路'], ['B', 'B 路'], ['', '沒接']])),
+      // 機櫃的三相 PDU：插在第幾個插座（決定是哪一相）
+      p.on && p.feed && rack && rack.pdu[p.feed] && field('插座', sel(ctx, () => String(+p.outlet || ''), (v) => { if (+v) edit()[n].outlet = +v; else delete edit()[n].outlet; }, [['', '（沒有指定：當成平均分在三相）'], ...Array.from({ length: OUTLETS }, (_, k) => [String(k + 1), `${k + 1} 號（${phaseOf(k + 1)}）`])], { rerender: true })),
+      p.on && +p.outlet > 0 && st[n].ok ? h('span', { class: 'muted mono', text: `約 ${Math.round((drawOf(state, dev) / Math.max(1, st.filter((x) => x.ok).length)) / PHASE_V * 10) / 10} A` }) : null,
       h('span', { class: 'psu-st ' + (st[n].ok ? 'ok' : 'bad'), text: st[n].ok ? `● ${st[n].why}` : `○ ${st[n].why}` }))),
     need === 1 && okN >= 2 && !dualFed({ psu }) ? note('warn', '兩個電源供應器都接在同一路：那一路斷電，整台還是會關機。') : null,
     need === 1 && okN === 1 ? note('warn', '只有一個電源供應器在供電：這一路斷電（或這個 PSU 壞掉），整台就會關機。') : null,

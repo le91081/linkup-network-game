@@ -159,6 +159,12 @@ export const CATALOG = {
     tagline: 'GPU 伺服器（4×GPU）· 後端 4×100G（每張 GPU 一個埠）· 儲存 2×100G · 前端 2×25G · BMC',
     ports: [sfp('eth0', '前端 eth0'), sfp('eth1', '前端 eth1'), qsfp('rdma1', '後端 rdma1（GPU 1）'), qsfp('rdma2', '後端 rdma2（GPU 2）'), qsfp('rdma3', '後端 rdma3（GPU 3）'), qsfp('rdma4', '後端 rdma4（GPU 4）'), qsfp('stor1', '儲存 stor1'), qsfp('stor2', '儲存 stor2'), rj('bmc', 'BMC')],
   },
+  // 八張 GPU 的訓練節點：每張 GPU 一張 400G 的後端網路卡（八條 rail）；六個 2800 W 的電源供應器，三個接 A 路、三個接 B 路（3 + 3）
+  gpusrv8: {
+    kind: 'host', shape: 'rack1u', vendor: 'Dell', title: 'Dell PowerEdge XE9680', lldp: true,
+    tagline: 'GPU 伺服器（8×GPU，6U）· 後端 8×400G（每張 GPU 一個埠）· 儲存 2×100G · 前端 2×25G · BMC · 六個 2800 W 電源供應器',
+    ports: [sfp('eth0', '前端 eth0'), sfp('eth1', '前端 eth1'), ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => qsfp('rdma' + n, `後端 rdma${n}（GPU ${n}）`)), qsfp('stor1', '儲存 stor1'), qsfp('stor2', '儲存 stor2'), rj('bmc', 'BMC')],
+  },
   stornode: {
     kind: 'host', shape: 'rack1u', vendor: 'Dell', title: 'Dell PowerScale F710', lldp: true,
     tagline: '全快閃的儲存節點（NFS）· 資料 2×100G · 前端 2×25G',
@@ -584,7 +590,7 @@ export const isIp = (s) => parseIp(s) != null;
 
 // ── 連接埠速率 ──
 const MEDIA_SPEED = { rj45: 1000, sfp: 10000, qsfp: 100000, qsfpdd: 400000, virt: 10000 };
-const SFP_SPEED = { rack1u: 25000, esxi: 25000, gpusrv: 25000, stornode: 25000, n93180: 25000, c2960: 1000, c2960p: 1000 };
+const SFP_SPEED = { rack1u: 25000, esxi: 25000, gpusrv: 25000, gpusrv8: 25000, stornode: 25000, n93180: 25000, c2960: 1000, c2960p: 1000 };
 export const portSpeed = (dev, p) => (p.speed ? p.speed : dev.kind === 'hub' ? 10 : p.media === 'sfp' ? SFP_SPEED[dev.model] || 10000 : MEDIA_SPEED[p.media]); // breakout 拆出來的子埠有自己的速率
 export const fmtSpeed = (m) => (m >= 1000 ? m / 1000 + ' Gbps' : m + ' Mbps');
 /** 連接埠手動設定的速率與雙工（沒設定就是 null，代表自動協商）。交換器的設定在埠上，路由器在介面上 */

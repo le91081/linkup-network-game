@@ -383,7 +383,7 @@ export const CERTS = [
           ['4.1.d', '自動化工具：REST API（NX-API、JSON 與 XML 編碼）', ['l58', 'l111']],
           ['4.1.e', '自動化工具：設備上的 Python', []],
           ['4.2', '評估自動化與編排的技術（Ansible、Python、POAP、Nexus Dashboard、PowerShell、Terraform、Intersight）', ['l59', 'l112', 'l201']],
-          ['4.3', '資料中心裡支撐 AI 的高效能網路技術', ['l192', 'l193', 'l194', 'l195', 'l197', 'l198', 'l200']],
+          ['4.3', '資料中心裡支撐 AI 的高效能網路技術', ['l192', 'l193', 'l194', 'l195', 'l197', 'l198', 'l200', 'l220']],
         ],
       },
       {

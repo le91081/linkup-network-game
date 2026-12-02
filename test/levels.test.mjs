@@ -8909,6 +8909,42 @@ console.log('\nFortiGate HA：heartbeat 經過交換器、保留的管理介面�
   }
 }
 
+console.log('\n八卡 GPU 節點（XE9680）與三相 PDU 的每一相電流');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { resetBreaker, psuNeed, aloneProjection } = await import('../src/engine/power.js');
+  const { CATALOG } = await import('../src/engine/model.js');
+  const { rackPower } = await import('../src/engine/rack.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l220');
+  const ev = (s) => sim.evaluate(s, lv.objectives.filter((o) => o.type !== 'ask')).map((r) => (r.pass ? 1 : 0)).join('');
+  const plug = (s, side, fn) => ['ga', 'gb'].forEach((id, k) => s.devices[id].psu.forEach((p, n) => { if (p.feed === side) p.outlet = fn(k, n % 3); }));
+  const reset = (s) => { resetBreaker(s, 'A', 'A'); resetBreaker(s, 'A', 'B'); sim.advance(s, 600); settle(s); };
+  {
+    const s = lv.setup();
+    const g = s.devices.ga;
+    ok(CATALOG.gpusrv8.ports.filter((p) => /^rdma/.test(p.id)).length === 8 && g.psu.length === 6 && psuNeed(s, g) === 3, 'XE9680：八張後端網路卡、六個 2800 W 電源供應器，訓練中 8.2 kW 要三個');
+    const pa = s.rt.pdus['A:A'], pb = s.rt.pdus['A:B'];
+    ok(ev(s) === '00000' && pa.tripped && /L1 相 36\.2 A，超過每相的 32 A/.test(pa.why) && /總負載 8\.6 kW，只有額定的 37%/.test(pa.why) && pb.tripped && /L1 相 72\.5 A/.test(pb.why), '開場：A 路的 L1 相 36 A 先跳（總負載才 37%），B 路接著扛全部、L1 72 A 也跳');
+  }
+  {
+    const s = lv.setup();
+    plug(s, 'A', (k, n) => 1 + k + n * 8); reset(s);
+    ok(ev(s) === '01010', '只把 A 路分到三相：B 路平常就在 L1 跳脫，A 路單獨扛還撐得住（74%），可是 A 路一斷就全黑');
+    plug(s, 'B', (k, n) => 1 + k + n * 8); reset(s);
+    const pw = rackPower(s, 'A');
+    ok(ev(s) === '11111' && pw.pdu.A.explicit && pw.pdu.A.phA.L1 === 12.5 && pw.pdu.A.outlets.length === 6 && Object.values(aloneProjection(s, CATALOG)).every((a) => a.pct <= 80), '兩路都分到 L1 / L2 / L3：每相 12.5 A，一路單獨扛每相約 25 A（78%），五個目標通過；機櫃看得到每一相與每個插座');
+    s.devices.ga.psu.forEach((p) => { if (p.feed === 'A') p.outlet = 9; });
+    s.devices.gb.psu.forEach((p) => { if (p.feed === 'A') p.outlet = 10; });
+    settle(s);
+    ok(s.rt.pdus['A:A'].tripped && /L2 相/.test(s.rt.pdus['A:A'].why), '全部改插到 L2 的插座：換成 L2 超過');
+  }
+  {
+    const s = lv.setup(); lv.solve(s); sim.advance(s, 600); settle(s);
+    ok(ev(s) === '11111', '解法：每台三個 A 路、三個 B 路的電源線各插一個 L1 / L2 / L3，斷路器復歸');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

@@ -19,20 +19,24 @@
 /** 有兩個電源槽的型號與 PSU 的料號 */
 export const PSU_MODEL = {
   c9300: 'PWR-C1-715WAC', n93180: 'NXA-PAC-650W-PE', n9332: 'NXA-PAC-1100W-PE', n9364: 'NXA-PAC-2KW-PE', n9332d: 'NXA-PAC-1500W-PE', c9800: 'C9800-AC-750W',
-  fg100f: 'SP-FG100F-PS', rack1u: 'PSU 800W', esxi: 'PSU 800W', gpusrv: 'PSU 2800W Titanium', stornode: 'PSU 1100W',
+  fg100f: 'SP-FG100F-PS', rack1u: 'PSU 800W', esxi: 'PSU 800W', gpusrv: 'PSU 2800W Titanium', gpusrv8: 'PSU 2800W Titanium', stornode: 'PSU 1100W',
 };
-export const PSU_WATTS = { c9300: 715, n93180: 650, n9332: 1100, n9364: 2000, n9332d: 1500, c9800: 750, fg100f: 150, rack1u: 800, esxi: 800, gpusrv: 2800, stornode: 1100 };
+export const PSU_WATTS = { c9300: 715, n93180: 650, n9332: 1100, n9364: 2000, n9332d: 1500, c9800: 750, fg100f: 150, rack1u: 800, esxi: 800, gpusrv: 2800, gpusrv8: 2800, stornode: 1100 };
 export const hasPsuSlots = (d) => !!PSU_MODEL[d.model];
 /** 幾個電源槽：GPU 伺服器四個（2 + 2），其他兩個 */
-export const psuSlots = (d) => (d && d.model === 'gpusrv' ? 4 : 2);
-export const newPsu = (d) => (psuSlots(d) === 4
-  ? [{ on: true, feed: 'A' }, { on: true, feed: 'A' }, { on: true, feed: 'B' }, { on: true, feed: 'B' }]
+export const psuSlots = (d) => (d && d.model === 'gpusrv8' ? 6 : d && d.model === 'gpusrv' ? 4 : 2);
+/** GPU 伺服器：耗電看有沒有在跑訓練 */
+export const isGpuSrv = (d) => !!d && (d.model === 'gpusrv' || d.model === 'gpusrv8');
+export const newPsu = (d) => (psuSlots(d) >= 4
+  ? Array.from({ length: psuSlots(d) }, (_, k) => ({ on: true, feed: k < psuSlots(d) / 2 ? 'A' : 'B' }))
   : [{ on: true, feed: 'A' }, { on: false, feed: '' }]);
 export const FEEDS = ['A', 'B'];
 /** 每台設備的耗電（W）。有兩個電源供應器時各分一半；只剩一個就全部壓在那一個上。GPU 伺服器是訓練中（滿載）的數字 */
-export const DRAW = { c9300: 150, n93180: 220, n9332: 320, n9364: 810, n9332d: 640, c9800: 120, fg100f: 60, rack1u: 300, esxi: 380, gpusrv: 5200, stornode: 520 };
+export const DRAW = { c9300: 150, n93180: 220, n9332: 320, n9364: 810, n9332d: 640, c9800: 120, fg100f: 60, rack1u: 300, esxi: 380, gpusrv: 5200, gpusrv8: 8200, stornode: 520 };
 /** GPU 伺服器沒有在跑訓練的時候 */
 export const GPU_IDLE_W = 1600;
+/** 每種 GPU 伺服器閒置時的耗電 */
+export const IDLE_W = { gpusrv: GPU_IDLE_W, gpusrv8: 2400 };
 const clkOf = (state, d) => (state && state.dyn && state.dyn.clk && state.dyn.clk[d.id]) || null;
 /** 這台設備是不是還在開機（電剛回來、或剛按下電源） */
 const bootingNow = (state, d) => { const c = clkOf(state, d); return !!(c && c.up != null); };
@@ -40,11 +44,11 @@ const bootingNow = (state, d) => { const c = clkOf(state, d); return !!(c && c.u
 const coldNow = (state, d) => { const c = clkOf(state, d); return !!(c && (c.up != null || c.off)); };
 /** 這台設備運作起來之後的耗電：GPU 伺服器有訓練工作要跑（state.rdma 裡有它）就是滿載 */
 export function fullDraw(state, d) {
-  if (d.model === 'gpusrv') return ((state && state.rdma) || []).some((f) => f && f.on !== false && (f.from === d.id || f.to === d.id)) ? DRAW.gpusrv : GPU_IDLE_W;
+  if (isGpuSrv(d)) return ((state && state.rdma) || []).some((f) => f && f.on !== false && (f.from === d.id || f.to === d.id)) ? DRAW[d.model] : IDLE_W[d.model];
   return DRAW[d.model] || 100;
 }
 /** 這台設備現在的耗電：GPU 伺服器剛通電、還在開機的時候工作還沒起來，是閒置的耗電 */
-export const drawOf = (state, d) => (d.model === 'gpusrv' && coldNow(state, d) ? GPU_IDLE_W : fullDraw(state, d));
+export const drawOf = (state, d) => (isGpuSrv(d) && coldNow(state, d) ? IDLE_W[d.model] : fullDraw(state, d));
 /** 要幾個有電的電源供應器才供得起整台（照運作起來之後的耗電算：不夠的話不開機，免得一跑起來就斷電） */
 export const psuNeed = (state, d) => Math.max(1, Math.ceil(fullDraw(state, d) / (PSU_WATTS[d.model] || Infinity)));
 
@@ -54,6 +58,13 @@ export const PDU_AMPS = [16, 32, 63];
 /** 三相 PDU 的額定功率（W）：√3 × 線電壓 × 電流 */
 export const pduWatts = (amps) => Math.round(1.732 * PDU_VOLTS * (+amps || 0));
 export const pduKey = (rackId, f) => rackId + ':' + f;
+// 三相 PDU 的插座：1 – 8 接 L1、9 – 16 接 L2、17 – 24 接 L3（每一相對中性線 230 V）。電源供應器指定插在第幾個插座（psu.outlet）時，
+// 每一相各自算電流：任何一相超過每相的額定，斷路器一樣跳（總負載可能還不到一半）。沒有指定插座的，當成平均分在三相上
+export const OUTLETS = 24;
+export const PHASES = ['L1', 'L2', 'L3'];
+export const PHASE_V = 230;
+export const phaseOf = (n) => PHASES[Math.min(2, Math.floor((Math.max(1, +n) - 1) / (OUTLETS / 3)))];
+const amp = (w) => Math.round((w / PHASE_V) * 10) / 10;
 const kw = (w) => (Math.round(w / 100) / 10).toFixed(1);
 /** 把跳脫的斷路器推回去（負載還是太大的話，下一次計算會再跳） */
 export function resetBreaker(state, rackId, f) {
@@ -84,7 +95,7 @@ export function powerStatus(state, CATALOG, opt = {}) {
     for (const f of FEEDS) {
       if (!r.pdu || !r.pdu[f]) continue;
       const amps = +r.pdu[f].amps || 32;
-      pdus[pduKey(r.id, f)] = { rack: r.id, feed: f, amps, cap: pduWatts(amps), load: 0, tripped: false, why: '', name: `${r.name} 的 ${f} 路 PDU` };
+      pdus[pduKey(r.id, f)] = { rack: r.id, feed: f, amps, cap: pduWatts(amps), load: 0, ph: { L1: 0, L2: 0, L3: 0 }, outlets: [], explicit: false, tripped: false, why: '', name: `${r.name} 的 ${f} 路 PDU` };
     }
   }
   const latch = (opt.ignoreTrips ? null : state.dyn && state.dyn.pduTrip) || {};
@@ -94,21 +105,35 @@ export function powerStatus(state, CATALOG, opt = {}) {
   for (let k = 0; k < 16; k++) {
     // 每一路的負載：每台設備的耗電平均分給它「還有電的那幾個電源供應器」；電源供應器不夠的設備整台關機，不耗電
     const load = Object.fromEntries(FEEDS.map((f) => [f, 0]));
-    for (const p of Object.values(pdus)) p.load = 0;
+    for (const p of Object.values(pdus)) { p.load = 0; p.ph = { L1: 0, L2: 0, L3: 0 }; p.outlets = []; }
     for (const d of Object.values(state.devices)) {
       // 關機的設備不耗電；還在開機的照樣在用電（計算時它被當成關機，但電源是開著的）
       if (!d.psu || ((state.down || {})[d.id] && !bootingNow(state, d))) continue;
       const live = livePsus(d), w = opt.full ? fullDraw(state, d) : drawOf(state, d);
       if (live.length < psuNeed(state, d)) continue;
-      for (const p of live) { load[p.feed] += w / live.length; const x = pduOf(d, p); if (x) x.load += w / live.length; }
+      for (const p of live) {
+        const share = w / live.length, x = pduOf(d, p);
+        load[p.feed] += share;
+        if (!x) continue;
+        x.load += share;
+        if (+p.outlet > 0) { x.explicit = true; x.ph[phaseOf(p.outlet)] += share; x.outlets.push({ dev: d.id, psu: d.psu.indexOf(p), outlet: +p.outlet, w: share }); } else for (const L of PHASES) x.ph[L] += share / 3;
+      }
     }
     let changed = false;
     // PDU 的斷路器：負載超過額定就跳。一次跳最嚴重的那一個，再重算（負載會壓到另一路）
-    const over = Object.entries(pdus).filter(([, p]) => !p.tripped && p.load > p.cap).sort((a, b) => b[1].load / b[1].cap - a[1].load / a[1].cap)[0];
+    // 每一相：有指定插座的 PDU 才逐相檢查（任何一相超過每相的額定電流就跳）
+    const worstPh = (p) => (p.explicit ? PHASES.reduce((m, L) => (p.ph[L] > p.ph[m] ? L : m), 'L1') : null);
+    const ratio = (p) => Math.max(p.load / p.cap, p.explicit ? p.ph[worstPh(p)] / PHASE_V / p.amps : 0);
+    const over = Object.entries(pdus).filter(([, p]) => !p.tripped && ratio(p) > 1).sort((a, b) => ratio(b[1]) - ratio(a[1]))[0];
     if (over) {
       const [key, p] = over;
       p.tripped = true; p.peak = Math.round(p.load);
-      p.why = `${p.name} 的斷路器跳脫：負載 ${kw(p.load)} kW，超過額定的 ${kw(p.cap)} kW（${p.amps} A）`;
+      const L = worstPh(p);
+      p.why = p.load > p.cap ? `${p.name} 的斷路器跳脫：負載 ${kw(p.load)} kW，超過額定的 ${kw(p.cap)} kW（${p.amps} A）`
+        : `${p.name} 的斷路器跳脫：${L} 相 ${amp(p.ph[L])} A，超過每相的 ${p.amps} A（${PHASES.filter((x) => x !== L).map((x) => `${x} ${amp(p.ph[x])} A`).join('、')}；總負載 ${kw(p.load)} kW，只有額定的 ${Math.round((p.load / p.cap) * 100)}%）—— 電源線都插在同一相的插座上`;
+      p.phTrip = p.load > p.cap ? null : L;
+      p.phPeak = p.explicit ? amp(p.ph[L]) : 0; // 跳脫那一刻最重的那一相（之後負載掉光，phA 會變成 0）
+      p.phSnap = Object.fromEntries(PHASES.map((x) => [x, amp(p.ph[x])]));
       if (opt.latch && state.dyn) {
         (state.dyn.pduTrip ||= {})[key] = { at: state.clock || 0, why: p.why, load: p.peak };
         // 畫面上跳一則通知（一開場就跳著的不用）
@@ -131,7 +156,11 @@ export function powerStatus(state, CATALOG, opt = {}) {
     if (!changed) break;
   }
   for (const f of FEEDS) if (dead[f]) out[f] = dead[f];
-  for (const p of Object.values(pdus)) { p.load = Math.round(p.load); p.pct = p.cap ? Math.round((p.load / p.cap) * 100) : 0; }
+  for (const p of Object.values(pdus)) {
+    p.load = Math.round(p.load); p.pct = p.cap ? Math.round((p.load / p.cap) * 100) : 0;
+    p.phA = Object.fromEntries(PHASES.map((L) => [L, amp(p.ph[L])]));
+    for (const o of p.outlets) o.a = amp(o.w);
+  }
   return { feeds: out, pdus };
 }
 /**
@@ -163,7 +192,11 @@ export function aloneProjection(state, CATALOG) {
   for (const f of FEEDS) {
     const other = FEEDS.find((x) => x !== f);
     const r = powerStatus({ ...state, feeds: { ...(state.feeds || {}), [other]: false } }, CATALOG, { ignoreTrips: true, full: true });
-    for (const [k, p] of Object.entries(r.pdus)) if (p.feed === f) out[k] = { rack: p.rack, feed: f, cap: p.cap, load: p.tripped ? p.peak : p.load, pct: Math.round(((p.tripped ? p.peak : p.load) / p.cap) * 100), trips: p.tripped };
+    for (const [k, p] of Object.entries(r.pdus)) {
+      if (p.feed !== f) continue;
+      const load = p.tripped ? p.peak : p.load, phMax = p.explicit ? (p.tripped ? p.phPeak || 0 : Math.max(...Object.values(p.phA))) : 0;
+      out[k] = { rack: p.rack, feed: f, cap: p.cap, load, pct: Math.max(Math.round((load / p.cap) * 100), p.explicit ? Math.round((phMax / p.amps) * 100) : 0), trips: p.tripped, phA: p.tripped && p.phSnap ? p.phSnap : p.phA, explicit: p.explicit, phTrip: p.phTrip || null };
+    }
   }
   return out;
 }
