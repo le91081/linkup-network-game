@@ -70,13 +70,13 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 還可以做的
 
-各節的表格只寫做了什麼；還沒做的集中在這裡。都沒有排進時程，要做的時候再挑。
+各節的表格只寫做了什麼；還沒做的集中在這裡。SD-Access、ACI、Intersight 與延遲載入的設計見第 21 節，正在依序實作。
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界） | 對應 ENCOR 1.3 與 CCIE 2.1；知識庫已經有文章 |
 | 資料中心 | Intersight 與 UCS X 系列、ACI | UCS Manager 的刀鋒與服務設定檔（4-12）、VXLAN、EVPN（主機路由、ESI、multi-site）、L3VNI、Nexus Dashboard 已經有；這兩項是 DCCOR 2.3 與 ACI 的條目 |
-| 工程品質 | 依章節延遲載入 | — |
+| 工程品質 | 依章節延遲載入 | 設計見第 21 節 |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
 ---
@@ -609,3 +609,50 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 - **VXLAN**（21-4）：NX-OS 的 VXLAN Configuration Guide（10.5 與 7.x 的 Configuring VXLAN）—— `feature nv overlay`、`feature vn-segment-vlan-based`、`vlan` 底下的 `vn-segment`、`interface nve1` 的 `source-interface loopback`、`member vni`、`ingress-replication protocol static`、`peer-ip`，提示字元 `config-if-nve` / `config-if-nve-vni`；`show nve peers` 的欄位（Interface / Peer-IP / State / LearnType / Uptime / Router-Mac）、`show nve vni` 的 Codes 與欄位、`show nve vni ingress-replication`、`show nve interface nve1 detail` 的第一行、MAC 位址表的 `nve1(位址)`、UDP 4789、外層 50 位元組。`config-if-nve-vni-ingr-rep` 這個提示字元、`show vxlan` 的兩欄與 `show interface nve1` 是照記憶寫的；flood-and-learn 時 `show nve peers` 是不是設定完就列出對端（這裡是 underlay 到得了就列）沒有查到明確的說法
 - **EVPN**（21-5）：NX-OS 的 VXLAN Configuration Guide 10.5(x) 的 Configuring VXLAN BGP EVPN —— `nv overlay evpn`、`host-reachability protocol bgp`、`ingress-replication protocol bgp`、`suppress-arp`（CloudScale 的機種不必另外切 TCAM）、`evpn` / `vni <N> l2` / `rd auto` / `route-target both {auto | rt}`（rd auto 與 route-target auto 沒有另外指定時自動帶上；auto 只適用 iBGP，eBGP 要手動指定）、RD 的 auto 是 Router ID:(VLAN + 32767)、RT 的 auto 是 AS:VNI、`fabric forwarding anycast-gateway-mac` 與 `fabric forwarding mode anycast-gateway`（每台 VTEP 要用同一個虛擬 MAC）、eBGP 的範例（Spine 的 `retain route-target all`、`set ip next-hop unchanged` 的 route-map、`send-community extended`、`disable-peer-as-check`、`allowas-in`、loopback 之間的 `ebgp-multihop 3`）、`show bgp l2vpn evpn summary` 的第一行、`show l2route evpn mac all` 與 `mac-ip all` 的欄位、`show nve peers` 的 CP、`show nve vni` 的 CP 與 SA、`show ip arp suppression-cache detail` 的欄位。照記憶寫的：路由鍵值的寫法（`[2]:[0]:[0]:[48]:[MAC]:[0]:[0.0.0.0]/216`、`[3]:[0]:[32]:[VTEP]/88`，文件的範例是舊的格式）、`show bgp l2vpn evpn` 的表頭與 `(L2VNI n)`、`show nve vni ingress-replication` 的 Source 欄（BGP-IMET）、提示字元 `config-evpn` / `config-evpn-evi`。`rewrite-evpn-rt-asn` 在 10.5 的那一頁只有連結、沒有說明，所以沒有做（打了會說明改用手動的 route-target）；`feature fabric forwarding` 文件沒有列，這裡可以打但不要求；一般的（非 anycast）VLAN 介面的 MAC 會不會當成 Type-2 發布沒有查到明確的說法，這裡會發布（不然往閘道的訊框在別台是不認識的目的地）
 - **多租戶（VRF、L3VNI、symmetric IRB、Type-5）**（22-8）：同一份 10.5(x) 的 Configure VXLAN BGP EVPN —— `vrf context` 底下的 `vni <n>`、`rd auto`、`address-family ipv4 unicast`、`route-target both {auto | rt}` 與 `route-target both {auto | rt} evpn`（auto 只適用 iBGP；eBGP 與 VNI 不一樣的 VRF 之間要手動指定）、L3VNI 用的 VLAN（`vn-segment`）與 VLAN 介面（`vrf member`、`ip forward`、`no ip redirects`）、`member vni <n> associate-vrf`、新的寫法 `vni <n> l3`（10.2(3)F 之後，不需要 VLAN 與 VLAN 介面）、leaf 範例的 `router bgp` → `vrf` → `address-family ipv4 unicast` → `redistribute direct route-map HOST-SVI`、`advertise l2vpn evpn`；`show nve vni` 的 `L3 [vrf]` 那一列、`show ip route` 的 `segid: … tunnelid: … encap: VXLAN` 與 `(Asymmetric)`；downstream VNI（9.3(5) 之後，9300-FX 支援；靠手動的 route-target 匯入，只有 auto 不會產生）與共用服務 VRF 的例子（`route-target both 99:99 evpn`）。照記憶寫的：`route-target import <rt> evpn` 這種單方向的寫法（文件的範例都是 both）、Type-5 的鍵值 `[5]:[0]:[0]:[24]:[網段]/224` 與 `(L3VNI n)`（文件沒有 Type-5 的輸出範例）、`show nve vrf` 的欄位、提示字元 `config-vrf-af-ipv4` / `config-router-vrf` / `config-router-vrf-af`、IP-VRF 的 RD auto 是 Router ID:VRF 編號。Cisco 的範例用 `match tag` 的 route-map 挑要發布的直連網段，這裡的 route-map 沒有 tag：不帶 match（或用 prefix-list）的 route-map 才會放行
+
+## 21. SD-Access、ACI、Intersight 與延遲載入的設計
+
+「還可以做的」剩下的四項：園區的 SD-Access、資料中心的 ACI、UCS 的 Intersight 與 X 系列（加上機架式伺服器、韌體、備份），以及依章節延遲載入。前三項各自是一套控制層：設定不是一台一台下 CLI，而是在控制器上描述「要什麼」，由控制器推到設備上。這一節是動手之前的設計與查證過的資料，做完一項就在第 19 節加一列，「還可以做的」拿掉那一項。
+
+### 設計原則
+
+1. **控制器與設備兩邊都要看得到**：真的工作是在控制器（Catalyst Center、APIC、Intersight）上設定，出了問題卻要到設備上看（`show lisp site`、`show zoning-rule`、`connect nxos`）。關卡兩邊都要能操作，設定是同一份。
+2. **錯誤訊息照原廠**：APIC 的 F0467（`invalid-vlan`、`invalid-path`、`encap-already-in-use`）、LISP 的 `never no --` 與 Negative Map-Reply、Intersight 的 `ENM Source Pin Fail`、UCSM 的 F0466 都照真的字串；查不到原文的地方寫進 docs/limits.md。
+3. **沿用現有的引擎**：資料層的 VXLAN（UDP 4789）、SGT 與 SGACL（cts.js）、VRF 與 BGP、UCS 的 FI 與服務設定檔（ucs.js）、Catalyst Center 的面板（dnac.js）都已經有，新的部分只做控制層與它們之間的對應。
+4. **不做只有文字的關卡**：每一關都要有實際會壞、會修好的網路；觀念題只用來確認玩家知道為什麼。
+
+### SD-Access（第 15 章）
+
+| 關卡 | 情境 | 學到什麼 | 引擎功能 |
+| --- | --- | --- | --- |
+| 15-8 新大樓上了 SD-Access | 新大樓用 Catalyst Center 建了 fabric（一台 control plane + border、兩台 edge）。Edge-2 底下的電腦誰都連不到，Edge-1 的人連得到；資安也要求訪客連不到員工的電腦 | control plane（LISP MS/MR）與 edge（ITR/ETR、anycast gateway）的分工；註冊（map-register 的金鑰要和 site 的 authentication-key 一樣）；map-cache 查不到時先送 border（PETR）同時問 MR，查到是 complete、查無是 Negative Map-Reply；VN 是 VRF、instance-id 是 VNI；SGT 在 ingress 分類、放在 VXLAN-GPO 裡帶著走、在 egress 的 edge 照 SGACL 執行；border 用 VRF-lite 與 BGP 接到 fusion router（共用服務） | `router lisp` 的子集（locator-set、service ipv4 / ethernet、`etr map-server … key`、`itr map-resolver`、`use-petr`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）；LISP 的 TCP 4342 session 與註冊、map-cache；VXLAN 的資料層（edge 之間、edge 到 border）；edge 替遠端的 EID 回 ARP；Catalyst Center 的 Fabric（站點、角色、VN、IP pool、Host Onboarding、Group-Based Access Control 的矩陣）；`show lisp session`、`show lisp site`、`show lisp instance-id <iid> ipv4 map-cache` / `database`、`show device-tracking database`、`show cts role-based permissions` / `counters` |
+
+### ACI（第 21 章）
+
+| 關卡 | 情境 | 學到什麼 | 引擎功能 |
+| --- | --- | --- | --- |
+| 21-10 新的應用上了 ACI | 資料中心的新 pod 是 ACI：APIC 三台、Spine 兩台、Leaf 兩台。Web 與 App 兩組伺服器上線，Web 連不到 App；APIC 的 Faults 一直有紅字 | 物件模型（Tenant → VRF → BD → AP → EPG）、BD 的 subnet 是每台 Leaf 都有的 pervasive gateway；Leaf 要先在 Fabric Membership 註冊（Node ID、名稱）才會上線；EPG 的 static path 要整條 access policy 都對（VLAN pool → physical domain → AAEP → interface policy group → interface profile → switch profile），哪一段斷了 F0467 說得出來；VRF 預設 enforced，EPG 之間沒有 contract 就是 implicit deny | APIC（Fabric Membership、Tenants、Access Policies、Faults 的畫面）；ACI 模式的 Leaf 與 Spine（不能設定，只有查看的指令）；fabric 的探索（LLDP、infra VLAN、TEP）與註冊；static path 的解析與 F0467 的三種原因；端點學習（Leaf 的埠 + encap → EPG）；跨 Leaf 的轉送（iVXLAN 經過 Spine）；zoning rule（pcTag、contract 的 filter、implicit deny 的 `any_any_any(21)`）；`acidiag fnvread`、`show vlan extended`、`show endpoint`、`show zoning-rule`、`show isis dteps`、`moquery -c fvCEp` |
+
+### Intersight 與 UCS 的其他條目（第 4 章）
+
+| 關卡 | 情境 | 學到什麼 | 引擎功能 |
+| --- | --- | --- | --- |
+| 4-13 新的 X 系列機箱交給 Intersight 管 | 新到的 X9508 機箱（兩片 X210c）與一台 C220 機架式伺服器，接到一對 Intersight Managed Mode 的 FI。FI 還沒有 claim、domain profile 部署了卻有一台沒有被發現、伺服器的 vNIC 一直是 down | 雲端管理：FI 的 Device Connector 提供 Device ID 與 Claim Code，在 Intersight claim；Domain Profile（VLAN、VSAN、Port Policy：埠的角色要是 Server）；Server Profile（LAN Connectivity 的 vNIC 與 Ethernet Network Group、SAN Connectivity、Boot Order）；VLAN 沒有在 VLAN policy 裡 → vNIC 的 Veth 是 `ENM Source Pin Fail`，改 VLAN policy 之後 domain profile 與 server profile 都要重新 deploy；VIC 1457 要接埠 1 與 3 | Intersight（雲端服務，FI 用 HTTPS 連得到才能 claim）；domain profile 與 server profile 的部署狀態（Not Deployed、OK、Failed、Inconsistent）；X9508 與 X210c、C220 M7；FI 的埠角色（Unconfigured、Server、Ethernet Uplink、FC Uplink）與伺服器的發現；沿用 ucs.js 的 FI 行為；`connect nxos` 的 `show interface brief`、`show pinning border-interfaces` |
+| 4-14 維護時段：先備份，再升級 UCS | 要把 UCS 網域升級到新的韌體。上次升級時資料庫斷了十分鐘，這次要求不中斷，而且升級前要有備份 | 備份的種類（Full state 是災難復原用、All configuration 可以匯入，加上 Password Encryption Key）；Auto Install 的順序：subordinate FI 自己重開，primary 等使用者在 Pending Activities 確認；確認之前先看另一邊的路徑（vNIC 的 fabric failover、兩個 fabric 都有 vNIC）；主機韌體套件與維護政策（Immediate、User Ack、Timer Automatic、On Next Boot），伺服器的韌體一定要重開機才生效 | UCSM 的備份（匯出到 SCP / TFTP 伺服器，真的走網路）；Auto Install（FI 重開機期間那一個 fabric 不通、計時）；vNIC 的 fabric failover；維護政策與 Pending Activities；伺服器重開機期間沒有網路；UCSM 的故障碼（F0466 MAC pool is empty 等） |
+
+### 依章節延遲載入
+
+| 項目 | 做法 |
+| --- | --- |
+| 關卡清單 | 建置前產生 `src/levels/manifest.json`：每一關的編號、章節、標題、副標題、標籤、在哪一個檔案的哪一個匯出、可不可以拿來演練、知識庫的哪些觀念用到它。選單、搜尋、證照地圖、知識庫的「在這幾關會用到」都只看清單 |
+| 載入 | 打開一關時才載入它所在的檔案（Vite 的動態 import，一章一個分塊）；畫面閒下來之後在背景把其他章節也載入 |
+| 相容 | 引擎測試照樣用 `src/levels/index.js` 拿到全部的關卡；清單和關卡的資料對不上時，引擎測試會失敗並說要重新產生 |
+| 瀏覽器端測試 | 開始之前等背景載入完成（`app.ready`），所以既有的測試照樣可以直接打開任何一關 |
+
+### 查證過的語法與輸出
+
+實作時對照的原廠文件、Cisco Live 的投影片與實際輸出的紀錄（2026-12 查證）。
+
+- **SD-Access**：instance-id 4097 是 INFRA_VN，使用者的 VN 從 4099 開始；VN 的名稱就是 VRF 的名稱；IP pool 各一個 L2 instance-id（從 8188 開始），VLAN 從 1021 開始；VXLAN 的 VNI 就是 instance-id，SGT 放在 VXLAN-GPO。Catalyst Center 推到 edge 的設定：`interface Vlan1026` 有 `mac-address 0000.0c9f.f341`、`vrf forwarding`、`lisp mobility <名稱>`；`router lisp` 底下 `locator-set`（`IPv4-interface Loopback0 priority 10 weight 10`）、`service ipv4` 的 `encapsulation vxlan`、`itr map-resolver`、`etr map-server <CP> key 7 …`、`use-petr <border>`、`instance-id 4099` → `dynamic-eid` → `database-mapping`、`service ipv4` → `eid-table vrf <VN>`、`map-cache 0.0.0.0/0 map-request`。CP 的 `site` 底下 `authentication-key` 與 `eid-record instance-id 4099 <網段> accept-more-specifics`。`show lisp site` 的表頭（Site Name / Last Register / Up / Who Last Registered / Inst ID / EID Prefix，沒註冊的是 `never no --`）、`show lisp instance-id 4099 ipv4 map-cache` 的 `send-map-request + Encapsulating to proxy ETR`、`complete`、Negative cache entry、`show lisp session` 的 `Sessions for VRF default, total: 2, established: 2`、`show device-tracking database` 的欄位、`show cts role-based counters` 的表頭都照實際的輸出
+- **ACI**：F0467（`fltFvNwIssuesConfig-failed`，minor）的三種訊息原文：`Invalid VLAN Configuration, debug message: invalid-vlan: vlan-421 :Either the EpG is not associated with a domain or the domain does not have this vlan assigned to it;`、`Invalid Path Configuration, debug message: invalid-path:Either the EpG/L3Out is not associated with a domain or the domain does not have this interface assigned to it;`、`Encap Already Used in Another EPG, debug message: encap-already-in-use: Encap (vlan-420) is already in use by …`，在 EPG 底下顯示成 `Fault delegate: …`；VRF 預設 enforced；pcTag 16385 – 65535 是 VRF 內的；zoning rule 的優先權 `fully_qual(7)`、`any_any_filter(17)`（implarp）、`any_any_any(21)`（implicit deny,log）；fabric 的探索（LLDP → infra VLAN 3967 → DHCP 拿 TEP → 下載設定）、Fabric Membership 的狀態（Undiscovered、Discovering、Active…）；`acidiag fnvread`、`show vlan encap-id … extended`、`show endpoint` 的圖例與欄位、`show zoning-rule` 的欄位、`show isis dteps`、`moquery -c fvCEp`
+- **Intersight 與 UCS**：FI 初始設定的提示（`Enter the management mode [ucsm/intersight]?`）、claim 用 Device ID 與 Claim Code、Domain Profile 的步驟（VLAN & VSAN Configuration → Ports Configuration → UCS Domain Configuration → Deploy）、Port Policy 的埠角色（Unconfigured、Server、Ethernet Uplink、FC Uplink）、VLAN 2 – 4093（3915 – 4042 等保留）、Server Profile 的 LAN Connectivity（vNIC 的 Switch ID、Ethernet Network Group 的 VLAN 與 Native VLAN、Failover）、Boot Order 的 SAN 開機（Interface Name 是 vHBA、Target WWPN、LUN）、部署狀態（Not Assigned、OK、In Progress、Failed、Inconsistent）；VLAN 不在上行時 Veth 是 `ENM Source Pin Fail`；C220 的 VIC 1457 要接埠 1 與 3；Auto Install 的順序（subordinate FI 先自動重開，primary 等 Pending Activities 的確認）、維護政策（Immediate、User Ack、Timer Automatic、On Next Boot）；備份的四種（Full state、All configuration、System configuration、Logical configuration）、匯入的 Merge / Replace 與 Preserve Identities、4.2(3d) 之後要 Password Encryption Key；UCSM 的故障碼 F0327、F0466
