@@ -31,6 +31,7 @@ test('故障演練：選網路、限時、計時器在跑，重新整理後接�
   const faultsBefore = await page.evaluate(() => window.linkup.level.faults.map((f) => f.text).join('|'));
   await page.reload();
   await page.waitForFunction(() => window.linkup && window.linkup.state);
+  await page.evaluate(() => window.linkup.ready); // 背景載入其他章節的關卡（延遲載入）
   await closeDialog(page);
   await expect(page.locator('#topbar .crumb')).toContainText('故障演練');
   expect(await page.evaluate(() => window.linkup.level.faults.map((f) => f.text).join('|'))).toBe(faultsBefore);

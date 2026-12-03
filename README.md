@@ -89,4 +89,4 @@ test/         引擎測試：每一關套用參考解法，加上負面案例
 e2e/          Playwright 瀏覽器端測試
 ```
 
-新增關卡：在 `src/levels/` 加一筆（`setup()`、`objectives`、`hints`、`solve()`），在 `src/data/certs.js` 補上對應的考試條目，跑 `npm test`。補進既有章節的關卡要排在那一章的最後，前面的編號才不會變。
+新增關卡：在 `src/levels/` 加一筆（`setup()`、`objectives`、`hints`、`solve()`），在 `src/data/certs.js` 補上對應的考試條目，執行 `npm run levels:manifest`（瀏覽器依章節延遲載入用的關卡清單），跑 `npm test`。補進既有章節的關卡要排在那一章的最後，前面的編號才不會變。

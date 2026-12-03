@@ -29,6 +29,7 @@
 - `e2e/ui-mtu.spec.mjs`：`ping -M do -s` 找出 MTU、交換器的 giants 與 2960 的 Jumbo MTU（存檔、重新開機）、PMTUD 黑洞與 TCP MSS 調整。
 - `e2e/ui-stage11.spec.mjs`：VRF 的 CLI 與路由分頁、Docker 主機的終端機與分頁、HTTPS 憑證錯誤的排除（curl、換憑證、匯入根憑證、打開自動校時）。
 - `e2e/ui-boot.spec.mjs`：載入畫面（程式載入之前不會露出「視窗太窄」的提示、載入失敗的說明）與視窗太窄的提示卡（寬度跟著視窗變、900 像素的門檻、依裝置的建議）。
+- `e2e/ui-stage62.spec.mjs`：依章節延遲載入（一開始只抓第一章的分塊、選單列得出還沒載入的關卡、打開時先載入、一章的分塊載入失敗時的說明）。其他測試的 `boot()` 會等背景載入完成（`app.ready`），所以可以直接打開任何一關。
 - `e2e/ui-expert.spec.mjs`：進階內容。知識庫的「深入了解」（小節、旁邊的目錄、點目錄跳到小節、表格與指令不超出閱讀區）、證照地圖的七張證照（排成兩列、CCNP / CCIE 的條目數、進階關卡的標籤、點條目上的關卡直接進去）、第 19 章的 CLI（管理距離造成的迴圈、`distance ospf external`、`show ip eigrp topology <網段>`、`show ip ospf database external`）。
 
 失敗時的截圖與操作紀錄在 `e2e/.results/`，可以用 `npx playwright show-trace <trace.zip>` 一步一步回放。
@@ -47,7 +48,11 @@
 
 ## 離線使用
 
-正式建置（`npm run build`、GitHub Pages）會註冊 service worker（`public/sw.js`）與 manifest：開過一次之後，沒有網路也能玩，也可以用瀏覽器的「安裝」放到桌面。頁面本身先問網路、連不上才用快取，所以有新版本時重新整理就會拿到；打包的 JS / CSS 檔名帶著雜湊值，快取裡有就直接用。開發伺服器與 Claude Artifact 不會註冊。
+正式建置（`npm run build`、GitHub Pages）會註冊 service worker（`public/sw.js`）與 manifest：開過一次之後，沒有網路也能玩，也可以用瀏覽器的「安裝」放到桌面。頁面本身先問網路、連不上才用快取，所以有新版本時重新整理就會拿到；打包的 JS / CSS 檔名帶著雜湊值，快取裡有就直接用。關卡一章一個分塊，第一次打開之後會在背景把每一章都載入，所以快取裡有全部的關卡。開發伺服器與 Claude Artifact 不會註冊。
+
+## 關卡清單與延遲載入
+
+瀏覽器一開始只載入關卡清單 `src/levels/manifest.js` 與要打開的那一關所在的章節；其他章節一章一個分塊，打開時才載入，畫面閒下來之後也會在背景依序載入（`src/levels/catalog.js`）。清單由 `npm run levels:manifest`（`scripts/levels-manifest.mjs`）從 `src/levels/index.js` 產生，`npm run build` 之前會自動執行；加了關卡、改了標題、標籤、目標或學習卡之後要重新產生，忘了的話 `npm test` 會失敗並提醒。
 
 ## 效能
 
@@ -130,13 +135,14 @@ src/engine/   模擬引擎（不依賴瀏覽器，可直接用 Node 測試）
   web.js          網站與 HTTPS 憑證：信任的 CA、有效期間（用戶端的時鐘）、SAN 與萬用字元
   dns.js          DNS 伺服器的記錄、TTL 與用戶端快取
   sim6.js         IPv6：SLAAC 與 DHCPv6（RA 的 M / O / A 旗標、relay、binding）、鄰居探索、靜態路由與 OSPFv3、IPv6 ACL、ICMPv6 / TCP / UDP
-src/levels/   關卡定義：設備、初始設定、任務目標、提示、參考解法（trouble.js 是故障排除章，maint.js 是維運章，voip.js 是語音與 QoS 章，routing.js 是進階路由章，ipv6.js 是 IPv6 章的補充，vpn2.js 是多站台 VPN，wireless.js 是無線控制器章，auto.js 是自動化章，cloud.js 是雲端章，virtual.js 是虛擬化章（vSwitch、VRF、容器），team.js 是 ESXi 的 NIC teaming，lb.js 是負載平衡器，stack.js 是交換器堆疊，mesh.js 是 Wi-Fi mesh，vpc.js 是 Nexus 的 vPC，tls.js 是 HTTPS 憑證，mtu.js 是 Jumbo Frame 與 PMTUD，redist.js 是路由重分配與政策路由，routing2.js 是 OSPF 的 stub / NSSA、iBGP、VRF 裡的 OSPF 與路由洩漏，tunnels.js 是 GRE、GRE over IPsec、VTI、DMVPN 與 NAT-T，ipv6b.js 是 AAAA 與雙協定、IPv6 經過 VPN，ha.js 是 BFD 與 GLBP，ops2.js 是 NetFlow 與 police，l2sec.js 是第二層的攻擊與防護（MAC flooding、雙重標籤、Storm Control、Private VLAN、RA Guard），resil.js / audit.js / trouble2.js 是各章的補充關卡，labs.js 是第 18 章封包實驗室（觀察題），dnsfwd.js 是 DNS 轉送器，expert.js 是第 19 章進階實作，expert2.js 是第 20 章的多工單情境，dcfabric.js 是第 21 與 22 章的資料中心與 GPU 叢集）
+src/levels/   關卡定義：設備、初始設定、任務目標、提示、參考解法（index.js 把全部的關卡接起來，引擎測試用它；瀏覽器用 catalog.js 與產生出來的 manifest.js，打開一關才載入它所在的檔案；basics.js 是第 1 – 4 章最早的十二關，trouble.js 是故障排除章，maint.js 是維運章，voip.js 是語音與 QoS 章，routing.js 是進階路由章，ipv6.js 是 IPv6 章的補充，vpn2.js 是多站台 VPN，wireless.js 是無線控制器章，auto.js 是自動化章，cloud.js 是雲端章，virtual.js 是虛擬化章（vSwitch、VRF、容器），team.js 是 ESXi 的 NIC teaming，lb.js 是負載平衡器，stack.js 是交換器堆疊，mesh.js 是 Wi-Fi mesh，vpc.js 是 Nexus 的 vPC，tls.js 是 HTTPS 憑證，mtu.js 是 Jumbo Frame 與 PMTUD，redist.js 是路由重分配與政策路由，routing2.js 是 OSPF 的 stub / NSSA、iBGP、VRF 裡的 OSPF 與路由洩漏，tunnels.js 是 GRE、GRE over IPsec、VTI、DMVPN 與 NAT-T，ipv6b.js 是 AAAA 與雙協定、IPv6 經過 VPN，ha.js 是 BFD 與 GLBP，ops2.js 是 NetFlow 與 police，l2sec.js 是第二層的攻擊與防護（MAC flooding、雙重標籤、Storm Control、Private VLAN、RA Guard），resil.js / audit.js / trouble2.js 是各章的補充關卡，labs.js 是第 18 章封包實驗室（觀察題），dnsfwd.js 是 DNS 轉送器，expert.js 是第 19 章進階實作，expert2.js 是第 20 章的多工單情境，dcfabric.js 是第 21 與 22 章的資料中心與 GPU 叢集）
 src/data/     題庫、證照對照表、學習路線 (paths.js) 與知識庫（data/kb：每一類一個檔案，more.js、extra.js 是跨分類的補充，enrich.js / enrich2.js 是替早期的文章補上的內容，deep-*.js 是「深入了解」，context.js 是名詞連結的上下文規則，match.js 是名詞連結、觀念清單與搜尋）
 src/scene/    three.js 場景、設備模型、網路線、無線涵蓋範圍與封包動畫
 src/ui/       設定面板、終端機、CLI、任務面板、測驗、模擬考、故障演練、評分、自由模式與關卡編輯器、對話框；levels-menu.js 是關卡選單（章節導覽、搜尋、學習路線），devicons.js 是 2D 拓撲圖與 3D 標籤共用的設備圖示，topo2d.js 是 2D 拓撲圖
 test/         對每個關卡套用參考解法，並用負面案例確認引擎真的會擋
+scripts/      levels-manifest.mjs：產生關卡清單（延遲載入用）
 e2e/          Playwright 瀏覽器端測試（用已安裝的 Chrome）
 ```
 
 新增關卡：在 `src/levels/` 的 `LEVELS` 加一筆，寫好 `setup()`、`objectives` 與 `solve()`（觀察題的 `solve()` 要把答案填進 `s.answers`），
-在 `src/data/certs.js` 補上對應的考試條目，再跑 `npm test`。
+在 `src/data/certs.js` 補上對應的考試條目，執行 `npm run levels:manifest` 重新產生關卡清單，再跑 `npm test`。

@@ -325,6 +325,7 @@ test('2D 邏輯拓撲圖：切換、點設備開設定、測試路徑亮起來�
   // 記得上次的選擇
   await page.reload();
   await page.waitForFunction(() => window.linkup && window.linkup.state);
+  await page.evaluate(() => window.linkup.ready); // 背景載入其他章節的關卡（延遲載入）
   await closeDialog(page);
   await expect(page.locator('#topo2d')).toBeVisible();
   await page.locator('#btn-view').click();

@@ -9640,6 +9640,50 @@ console.log('\nUCS 的維運：備份與 Password Encryption Key、Auto Install 
   }
 }
 
+// ── 關卡清單與延遲載入（src/levels/manifest.js、catalog.js）──
+{
+  const fs = await import('node:fs');
+  const { buildManifest, formatManifest, MANIFEST_FILE } = await import('../scripts/levels-manifest.mjs');
+  const want = await buildManifest();
+  const text = fs.existsSync(MANIFEST_FILE) ? fs.readFileSync(MANIFEST_FILE, 'utf8').replace(/\r\n/g, '\n') : '';
+  if (text !== formatManifest(want)) {
+    const have = text ? (await import('../src/levels/manifest.js')).MANIFEST : null;
+    const diff = have ? want.levels.filter((l, i) => JSON.stringify(l) !== JSON.stringify(have.levels[i])).map((l) => l.id) : ['還沒有清單'];
+    fail(`關卡清單 src/levels/manifest.js 過期了（${diff.slice(0, 5).join('、') || '章節或分塊'}）：執行 npm run levels:manifest 重新產生`);
+  }
+  if (want.levels.map((l) => l.id).join() !== LEVELS.map((l) => l.id).join()) fail('關卡清單的順序和 LEVELS 不一樣');
+  for (const ch of want.chapters) if (!want.levels.some((l) => l.chapter === ch.id)) fail(`第 ${ch.id} 章在清單裡沒有關卡`);
+  for (const [mod, ch] of Object.entries(want.files)) if (!want.levels.some((l) => l.mod === mod && l.chapter === ch)) fail(`${mod}.js 的分塊（第 ${ch} 章）裡沒有它的關卡`);
+  if (want.levels.some((l) => typeof l.canDrill !== 'boolean' || !Array.isArray(l.kbIds) || !l.title || !l.mod || !(l.goals > 0))) fail('關卡清單有欄位不完整的關卡');
+  const { parOf } = await import('../src/ui/score.js');
+  if (want.levels.some((l) => parOf(l) !== parOf(LEVELS.find((x) => x.id === l.id)))) fail('選單用清單估計的時間和載入之後的不一樣');
+
+  // catalog.js：照瀏覽器的做法（main.js 用 import.meta.glob 把檔案交給它）載入，補進來的內容要和 index.js 的是同一份
+  const C = await import('../src/levels/catalog.js');
+  C.setLevelFiles(Object.fromEntries(Object.keys(want.files).map((m) => [`./levels/${m}.js`, () => import(`../src/levels/${m}.js`)])));
+  if (C.LEVELS.map((l) => l.id).join() !== LEVELS.map((l) => l.id).join() || C.CHAPTERS.length !== want.chapters.length) fail('catalog.js 的關卡或章節和清單不一樣');
+  if (C.allLoaded() || C.LEVELS.some(C.isLoaded)) fail('catalog.js：還沒載入就有關卡的內容');
+  const pick = C.LEVELS.find((l) => l.id === 'l231'), ref = pick;
+  const [a, b] = await Promise.all([C.ensureLevel(pick), C.ensureLevel(pick)]);
+  if (a !== ref || b !== ref || !C.isLoaded(pick)) fail('catalog.js：ensureLevel 要回傳清單裡的同一個物件並補上內容');
+  const sameFile = C.LEVELS.filter((l) => l.mod === pick.mod), other = C.LEVELS.find((l) => l.mod !== pick.mod);
+  if (!sameFile.every(C.isLoaded) || C.isLoaded(other)) fail('catalog.js：只載入那一關所在的檔案');
+  let failedLoad = false;
+  await C.ensureLevel({ ...other, mod: 'no-such-file' }).catch(() => { failedLoad = true; });
+  if (!failedLoad) fail('catalog.js：找不到檔案的時候要失敗（讓畫面說明原因）');
+  let pauses = 0;
+  await C.loadAll(() => { pauses++; return Promise.resolve(); });
+  if (!C.allLoaded()) fail('catalog.js：loadAll 之後應該全部載入');
+  if (pauses > want.chapters.length) fail(`catalog.js：loadAll 應該一個分塊停一次（停了 ${pauses} 次）`);
+  for (const lv of C.LEVELS) {
+    const full = LEVELS.find((x) => x.id === lv.id);
+    if (lv.objectives !== full.objectives || lv.solve !== full.solve || lv.brief !== full.brief) { fail(`catalog.js 補進來的 ${lv.id} 和 index.js 的不是同一份`); break; }
+  }
+  const s1 = C.LEVELS[0].setup(), s2 = LEVELS[0].setup();
+  if (JSON.stringify(s1.devices) !== JSON.stringify(s2.devices)) fail('catalog.js 的 setup 要套上前任管理員的設定（levelDefaults）');
+  console.log(`關卡清單：${want.chapters.length} 章、${want.levels.length} 關、${Object.keys(want.files).length} 個檔案、${want.levels.filter((l) => l.canDrill).length} 關可以演練；catalog.js 延遲載入 ✔`);
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

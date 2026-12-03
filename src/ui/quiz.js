@@ -3,7 +3,7 @@ import { h, icon, button } from './dom.js';
 import { modal, closeModal, levelNo } from './hud.js';
 import { TOPICS, QUESTIONS, LEVEL_TOPIC } from '../data/quiz.js';
 import { CERTS } from '../data/certs.js';
-import { LEVELS } from '../levels/index.js';
+import { LEVELS } from '../levels/catalog.js';
 import { fmtIp, fmtMask, netOf, bcastOf } from '../engine/ip.js';
 import { noteAnswer, dueItems, reviewStats, fmtWait, INTERVAL_DAYS } from './review.js';
 

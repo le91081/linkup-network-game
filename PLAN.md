@@ -9,7 +9,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 項目 | 現況 |
 | --- | --- |
-| 階段 | 第 19 節的 61 個階段全部完成；第 21 節的設計正在依序實作 |
+| 階段 | 第 19 節的 62 個階段全部完成；第 21 節的設計全部做完 |
 | 內容 | 22 章 231 關、知識庫 206 則（12 類）、題庫 297 題、證照對照表 7 種 |
 | 測試 | 引擎測試、ESLint、775 個瀏覽器端測試全部通過 |
 | 還沒做的 | 集中在「還可以做的」；遊戲系統沒做完的部分暫停（⏸） |
@@ -70,11 +70,10 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 還可以做的
 
-各節的表格只寫做了什麼；還沒做的集中在這裡。延遲載入的設計見第 21 節，正在實作。
+各節的表格只寫做了什麼；還沒做的集中在這裡。
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
-| 工程品質 | 依章節延遲載入 | 設計見第 21 節 |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
 ---
@@ -387,6 +386,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 標註 | ✅ | 設備面板的鉛筆：註解（設備右上方的便利貼）與群組框（同一群組的設備用虛線框起來，左上角寫名稱、自動配色），3D 場景與 2D 拓撲圖都畫；存在狀態裡，可以復原、跟著存檔與匯出 | — |
 | 音效 | ✅ | Web Audio 即時合成的短音（不需要音檔）：目標通過、沒過、接上網路線、過關；音量很小，M 鍵開關（記在進度裡）；使用者操作過頁面之後才會發聲 | — |
 | 離線使用 | ✅ | PWA：manifest 與 service worker（`public/sw.js`），正式建置才註冊；頁面先問網路、打包的檔案快取優先，開過一次之後離線也能玩 | — |
+| 延遲載入 | ✅ | 一開始只載入關卡清單（`src/levels/manifest.js`）與要打開的那一章；關卡一章一個分塊，打開時才載入，畫面閒下來之後在背景載入其他章節（第一次打開少下載大約 1 MB，壓縮後大約 0.5 MB）。清單由 `scripts/levels-manifest.mjs` 產生，過期時引擎測試會失敗 | — |
 
 ## 16. 工程品質
 
@@ -433,7 +433,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 21 大型資料中心 | 10 | 21-1 只用到一台 Spine、21-2 機櫃塞滿之後、21-3 維護一台 Spine，一條連線都不能斷、21-4 兩個機櫃要同一個網段、21-5 閘道跟著虛擬機走、21-6 一次上線八台 Leaf、21-7 拿掉 peer-link 之後，伺服器只剩一條線、21-8 Nexus Dashboard 說一切正常、21-9 兩個機房，同一個網段、21-10 新的應用上了 ACI |
 | 22 AI 資料中心 | 9 | 22-1 Rail 接錯了、22-2 一台 GPU 伺服器，四張網路、22-3 訓練一跑就掉速、22-4 八條大象流，擠在兩條線上、22-5 400G 的線，三公尺就到頂、22-6 一櫃四十千瓦、22-7 檢查點一寫，訓練就停住、22-8 兩個團隊共用一個叢集、22-9 八卡機上線，PDU 才用三成就跳了 |
 
-目前沒有規劃中的關卡。要加新關卡時，引擎得先有對應的功能（方向見「還可以做的」）；補進既有章節的關卡要排在那一章的最後（`src/levels/index.js` 最後才放進清單），前面的編號才不會變。
+目前沒有規劃中的關卡。要加新關卡時，引擎得先有對應的功能（方向見「還可以做的」）；補進既有章節的關卡要排在那一章的最後（`src/levels/index.js` 最後才放進清單），前面的編號才不會變；加好之後執行 `npm run levels:manifest` 重新產生關卡清單。
 
 ## 18. 證照涵蓋
 
@@ -518,6 +518,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 59 | Cisco ACI：APIC 的 Fabric Membership（探索與註冊）、Access Policies 與 F0467、Tenant / VRF / BD / EPG、contract 與 zoning rule、iVXLAN（同一個 BD 橋接、不同的 BD 路由）；ACI 模式的 Leaf / Spine 與 APIC 的 CLI | 21-10 | 「還可以做的」資料中心的 ACI；DCCOR 1.4、5.1.b |
 | 60 | Cisco Intersight Managed Mode：FI 的 Device Connector（Device ID、Claim Code、連不到 Intersight 的原因）與 claim、domain profile（VLAN policy、port policy 的埠角色、保留的 VLAN、Inconsistent 要重新 Deploy）、X210c 與 C220 的發現（VIC 1457 要接埠 1 與 3）、server profile（LAN connectivity、Ethernet Network Group、MAC pool）、Veth 的 ENM Source Pin Fail 與 fabric failover；FI 的唯讀 CLI（`connect nxos`、`connect local-mgmt`） | 4-13 | 「還可以做的」資料中心的 Intersight 與 UCS X 系列、機架式伺服器；DCCOR 2.1、2.3 |
 | 61 | UCS 的維運：Full state 與 All configuration 備份（Password Encryption Key、SCP、失敗的 End Point Timed Out）、Auto Install（subordinate 自己重開、primary 在 Pending Activities 確認、primary 換手）、vNIC 的 fabric failover（另一台 FI 的上行要帶得到同樣的 VLAN）、主機韌體套件與維護政策、升級期間監看服務設定檔的位址；FI 的 mgmt0、本機開機 | 4-14 | 「還可以做的」資料中心的 UCS 韌體與備份；DCCOR 2.4、2.5 |
+| 62 | 依章節延遲載入：關卡清單（`npm run levels:manifest` 產生，選單、搜尋、學習路線、證照地圖、知識庫、故障演練都只看它）、一章一個分塊、打開時才載入（載入中、失敗時說明要重新整理）、背景一次一章載入其他章節；第 1 – 4 章最早的十二關搬到 basics.js | — | 「還可以做的」工程品質的依章節延遲載入 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 
@@ -644,13 +645,13 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 4-13 新的 X 系列機箱交給 Intersight 管（✅ 第 60 階段） | 新到的 X9508 機箱（兩片 X210c）與一台 C220 機架式伺服器，接到一對 Intersight Managed Mode 的 FI。FI 還沒有 claim、domain profile 部署了卻有一台沒有被發現、伺服器的 vNIC 一直是 down | 雲端管理：FI 的 Device Connector 提供 Device ID 與 Claim Code，在 Intersight claim；Domain Profile（VLAN、VSAN、Port Policy：埠的角色要是 Server）；Server Profile（LAN Connectivity 的 vNIC 與 Ethernet Network Group、SAN Connectivity、Boot Order）；VLAN 沒有在 VLAN policy 裡 → vNIC 的 Veth 是 `ENM Source Pin Fail`，改 VLAN policy 之後 domain profile 與 server profile 都要重新 deploy；VIC 1457 要接埠 1 與 3 | Intersight（雲端服務，FI 用 HTTPS 連得到才能 claim）；domain profile 與 server profile 的部署狀態（Not Deployed、OK、Failed、Inconsistent）；X9508 與 X210c、C220 M7；FI 的埠角色（Unconfigured、Server、Ethernet Uplink、FC Uplink）與伺服器的發現；沿用 ucs.js 的 FI 行為；`connect nxos` 的 `show interface brief`、`show pinning border-interfaces` |
 | 4-14 維護時段：先備份，再升級 UCS（✅ 第 61 階段） | 要把 UCS 網域升級到新的韌體。上次升級時資料庫斷了十分鐘，這次要求不中斷，而且升級前要有備份 | 備份的種類（Full state 是災難復原用、All configuration 可以匯入，加上 Password Encryption Key）；Auto Install 的順序：subordinate FI 自己重開，primary 等使用者在 Pending Activities 確認；確認之前先看另一邊的路徑（vNIC 的 fabric failover、兩個 fabric 都有 vNIC）；主機韌體套件與維護政策（Immediate、User Ack、Timer Automatic、On Next Boot），伺服器的韌體一定要重開機才生效 | UCSM 的備份（匯出到 SCP / TFTP 伺服器，真的走網路）；Auto Install（FI 重開機期間那一個 fabric 不通、計時）；vNIC 的 fabric failover；維護政策與 Pending Activities；伺服器重開機期間沒有網路；UCSM 的故障碼（F0466 MAC pool is empty 等） |
 
-### 依章節延遲載入
+### 依章節延遲載入（✅ 第 62 階段）
 
 | 項目 | 做法 |
 | --- | --- |
-| 關卡清單 | 建置前產生 `src/levels/manifest.json`：每一關的編號、章節、標題、副標題、標籤、在哪一個檔案的哪一個匯出、可不可以拿來演練、知識庫的哪些觀念用到它。選單、搜尋、證照地圖、知識庫的「在這幾關會用到」都只看清單 |
-| 載入 | 打開一關時才載入它所在的檔案（Vite 的動態 import，一章一個分塊）；畫面閒下來之後在背景把其他章節也載入 |
-| 相容 | 引擎測試照樣用 `src/levels/index.js` 拿到全部的關卡；清單和關卡的資料對不上時，引擎測試會失敗並說要重新產生 |
+| 關卡清單 | 建置前產生 `src/levels/manifest.js`（`npm run levels:manifest`，`npm run build` 之前自動執行）：每一關的編號、章節、標題、副標題、標籤、目標數（選單估計的時間）、在哪一個檔案、可不可以拿來演練、知識庫的哪些觀念用到它，以及每個檔案屬於哪一章的分塊。選單、搜尋、學習路線、證照地圖、知識庫的「在這些關卡練習」、故障演練的清單都只看清單。寫成 JS 模組而不是 JSON：引擎測試在 Node 裡也會載入題庫與演練的模組，Node 載入 JSON 要另外加 import attributes |
+| 載入 | 打開一關時才載入它所在的檔案（Vite 的動態 import，一章一個分塊；一個檔案有好幾章的關卡時，跟著關卡最多的那一章）；載入之後內容補進清單裡的同一個物件，選單按鈕與 `app.level` 拿著的參照照樣有效。超過 0.3 秒顯示「載入中」，失敗時（離線而且快取裡沒有）說明要重新整理（瀏覽器會記住載入失敗的模組）。畫面閒下來之後在背景一次一章把其他章節也載入，有一章失敗其他照樣載入 |
+| 相容 | 引擎測試照樣用 `src/levels/index.js` 拿到全部的關卡（第 1 – 4 章最早的十二關搬到 `basics.js`，index.js 只負責接起來）；清單和關卡的資料對不上時，引擎測試會失敗並說要重新產生；瀏覽器用的 `catalog.js` 在 Node 裡照它的做法載入一次，補進來的內容要和 index.js 的是同一份 |
 | 瀏覽器端測試 | 開始之前等背景載入完成（`app.ready`），所以既有的測試照樣可以直接打開任何一關 |
 
 ### 查證過的語法與輸出

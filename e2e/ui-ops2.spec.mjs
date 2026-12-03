@@ -632,6 +632,7 @@ test('存檔格式遷移：舊版本的存檔（DNS 用 dnsRecords、沒有版�
   });
   await page.reload();
   await page.waitForFunction(() => window.linkup && window.linkup.state);
+  await page.evaluate(() => window.linkup.ready); // 背景載入其他章節的關卡（延遲載入）
   const r = await page.evaluate((lid) => {
     const app = window.linkup;
     app.openLevel(app.levels.find((l) => l.id === lid));

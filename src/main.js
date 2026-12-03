@@ -3,7 +3,7 @@ import { apsOf, rfAt } from './engine/sim/wifi.js';
 import { meshServes } from './engine/mesh.js';
 import './style.css';
 import { Scene3D } from './scene/scene.js';
-import { LEVELS } from './levels/index.js';
+import { LEVELS, ensureLevel, isLoaded, loadAll, allLoaded, setLevelFiles } from './levels/catalog.js';
 import { recompute, runObjective, advance, settle, pendingOf, fmtDur } from './engine/sim.js';
 import { takeScriptNews } from './engine/script.js';
 import { cloneState, addCable, cableAt, mediaFits, portOf } from './engine/model.js';
@@ -56,11 +56,24 @@ const app = {
     try { localStorage.setItem(STORE_KEY, JSON.stringify(app.store)); } catch { /* ignore */ }
   },
 
-  loadLevel(idx, opts) { app.openLevel(LEVELS[idx], opts); },
+  loadLevel(idx, opts) { return app.openLevel(LEVELS[idx], opts); },
+  /**
+   * 關卡的內容還沒載入（延遲載入，見 levels/catalog.js）：先載入它所在的分塊，再做 fn。
+   * 很快就好的話什麼都不顯示；超過 0.3 秒顯示「載入中」。載入失敗（例如離線而且快取裡沒有）說明原因：
+   * 瀏覽器會記住載入失敗的模組，同一個頁面再試也一樣，要重新整理
+   */
+  loadThen(lv, fn) {
+    const slow = setTimeout(() => toast(`載入「${lv.title}」…`, 'info', 2000), 300);
+    return ensureLevel(lv).then(() => { clearTimeout(slow); return fn(); }, () => {
+      clearTimeout(slow);
+      toast(`「${lv.title}」沒有載入成功：檢查網路連線之後重新整理頁面`, 'bad', 6000);
+    });
+  },
   /** 故障演練：meta = { base, count, seed, timed }。resume 是重新整理頁面後接著做 */
   openDrill(meta, { resume = false } = {}) {
     const base = LEVELS.find((l) => l.id === meta.base);
     if (!base) return;
+    if (!isLoaded(base)) return app.loadThen(base, () => app.openDrill(meta, { resume }));
     let m = { ...meta }, lv = makeDrill(base, m);
     // 有的網路找不到適合的故障（例如只有 IPv6 的關卡）：換一個種子再試，還是不行就換關卡
     if (!resume) {
@@ -81,6 +94,7 @@ const app = {
   renderMissionNow() { hud.renderMission(app); },
 
   openLevel(lv, { fresh = false } = {}) {
+    if (!isLoaded(lv)) return app.loadThen(lv, () => app.openLevel(lv, { fresh }));
     const idx = LEVELS.indexOf(lv);
     let st = null;
     let saved = !fresh && app.store.saves[lv.id];
@@ -629,6 +643,13 @@ if (import.meta.env.PROD && import.meta.env.MODE !== 'artifact' && import.meta.e
   navigator.serviceWorker.register('./sw.js').catch(() => { /* 不能註冊（例如無痕模式）：照常線上使用 */ });
 }
 
+// 延遲載入：關卡的檔案各自是動態 import（同一章打包成一個分塊，見 vite.config.js）。
+// 先載入要打開的那一關所在的分塊，其他章節等畫面閒下來再在背景載入
+setLevelFiles(import.meta.glob(['./levels/*.js', '!./levels/index.js', '!./levels/catalog.js', '!./levels/manifest.js', '!./levels/util.js']));
+{
+  const want = app.store.last === 'drill' && app.store.drill ? app.store.drill.base : app.store.last;
+  await ensureLevel(LEVELS.find((l) => l.id === want) || LEVELS[0]).catch(() => { /* 打開時會再試一次並說明 */ });
+}
 if (app.store.last === 'sandbox') app.openSandbox();
 else if (app.store.last === 'drill' && app.store.drill) app.openDrill(app.store.drill, { resume: true });
 else if (/^custom-/.test(app.store.last || '')) {
@@ -640,6 +661,10 @@ hud.openLevels(app);
 app.levelNo = hud.levelNo;
 if (app.store.view2d) app.toggle2d(true);
 app.levels = LEVELS;
+// 其他章節的關卡：畫面閒下來之後在背景載入，一次一個檔案。app.ready 在全部載入之後完成（瀏覽器端測試等它，才可以直接打開任何一關）
+const idle = () => new Promise((ok) => (window.requestIdleCallback ? requestIdleCallback(() => ok(), { timeout: 1000 }) : setTimeout(ok, 50)));
+app.ready = idle().then(() => loadAll(idle)).then(() => true, () => false);
+app.allLoaded = allLoaded;
 // 方便在主控台除錯，瀏覽器端測試（e2e/）也從這裡切換關卡。
 // 測試要用的引擎函式與介面函式掛在這裡：測試不能在頁面裡 import('/src/…')，打包之後沒有那些路徑（而且會載入第二份模組）
 app.engine = { recompute, runObjective, settle, rackSlots };

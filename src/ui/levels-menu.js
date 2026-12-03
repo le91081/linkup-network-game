@@ -1,6 +1,6 @@
 // 關卡選單：左邊是章節（或學習路線）的導覽與進度，右邊是關卡卡片；上方可以搜尋、只看還沒完成的
 import { h, icon, button, fill } from './dom.js';
-import { LEVELS, CHAPTERS } from '../levels/index.js';
+import { LEVELS, CHAPTERS } from '../levels/catalog.js';
 import { PATHS, pathIds } from '../data/paths.js';
 import { parOf } from './score.js';
 import { openDrillPicker } from './drill.js';

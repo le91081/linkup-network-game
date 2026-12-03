@@ -15,10 +15,12 @@ export const test = base.extend({
 });
 export { expect };
 
-/** 打開遊戲（獨立的 e2e 存檔），等到第一關載入 */
+/** 打開遊戲（獨立的 e2e 存檔），等到第一關載入、其他關卡也在背景載入完成 */
 export async function boot(page, { keepDialog = false } = {}) {
   await page.goto('/?profile=e2e');
   await page.waitForFunction(() => window.linkup && window.linkup.state && document.querySelector('#topbar .crumb'));
+  // 其他章節的關卡在背景載入（延遲載入，見 src/levels/catalog.js）：全部載入之後，測試才可以直接打開任何一關
+  expect(await page.evaluate(() => window.linkup.ready)).toBe(true);
   if (!keepDialog) await closeDialog(page);
 }
 

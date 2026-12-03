@@ -148,6 +148,7 @@ test('知識庫釘在左側：邊看邊做，名詞連結也開在左側；可�
   // 重新整理之後還是釘著的
   await page.reload();
   await page.waitForFunction(() => window.linkup && window.linkup.state);
+  await page.evaluate(() => window.linkup.ready); // 背景載入其他章節的關卡（延遲載入）
   if (await page.locator('#modal-root .backdrop').count()) await page.keyboard.press('Escape');
   await kbTab(page).click();
   await expect(page.locator('#mission .kb-dock')).toBeVisible();

@@ -12,7 +12,7 @@ export default [
   { files: ['public/sw.js'], languageOptions: { sourceType: 'script', globals: { ...globals.serviceworker } } },
   {
     // 引擎在 Node 裡也會跑（單元測試）：只能用兩邊都有的東西，但這裡不另外限制
-    files: ['test/**/*.mjs', 'e2e/**/*.mjs', '*.config.js', '*.config.mjs'],
+    files: ['test/**/*.mjs', 'e2e/**/*.mjs', 'scripts/**/*.mjs', '*.config.js', '*.config.mjs'],
     languageOptions: { ecmaVersion: 2024, sourceType: 'module', globals: { ...globals.node, ...globals.browser } },
   },
   {

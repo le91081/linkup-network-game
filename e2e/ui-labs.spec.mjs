@@ -254,6 +254,7 @@ test('學習筆記可以收起來：場景變寬、點設備照樣出現設定�
   // 重新整理：還是收著的；再展開
   await page.reload();
   await page.waitForFunction(() => window.linkup && window.linkup.state);
+  await page.evaluate(() => window.linkup.ready); // 背景載入其他章節的關卡（延遲載入）
   await closeDialog(page);
   await expect(page.locator('body')).toHaveClass(/guide-fold/);
   await page.locator('#panel .p-unfold').click();

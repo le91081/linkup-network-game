@@ -1,13 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig } from 'vite';
+import { MANIFEST } from './src/levels/manifest.js';
 
-// 分塊：three.js、模擬引擎、關卡與題庫、介面各自一個檔案。
-// 改了關卡或介面時，瀏覽器快取裡的 three.js 與引擎不用重新下載；四個檔案也可以平行載入。
+// 分塊：three.js、模擬引擎、題庫與知識庫（加上關卡清單）、介面各自一個檔案，關卡一章一個分塊。
+// 改了關卡或介面時，瀏覽器快取裡的 three.js 與引擎不用重新下載；一開始只載入要打開的那一章，其他章節在背景載入。
+// 關卡檔案屬於哪一章的分塊記在關卡清單裡（scripts/levels-manifest.mjs 產生）
+const LEVEL_FILES = MANIFEST.files;
 const chunkOf = (id) => {
   const p = id.replace(/\\/g, '/');
   if (p.includes('/node_modules/three/')) return 'three';
   if (p.includes('/src/engine/')) return 'engine';
+  const lv = p.match(/\/src\/levels\/(\w+)\.js$/);
+  if (lv && LEVEL_FILES[lv[1]]) return 'levels-' + String(LEVEL_FILES[lv[1]]).padStart(2, '0');
   if (p.includes('/src/levels/') || p.includes('/src/data/')) return 'content';
   return undefined;
 };

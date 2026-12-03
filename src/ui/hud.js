@@ -1,6 +1,6 @@
 // HUD：頂端列、任務面板、封包追蹤主控台、各種對話框
 import { h, icon, button, toast, faceplate } from './dom.js';
-import { LEVELS, CHAPTERS } from '../levels/index.js';
+import { LEVELS, CHAPTERS } from '../levels/catalog.js';
 import { CATALOG, CABLES, cableKinds, cableKind, cableMax, mediaFits, pairDist, cableAt, portOf, portSpeed, removeCable, linkInfo, fiberLink } from '../engine/model.js';
 import { OPTICS, FIBER, formFits } from '../engine/optics.js';
 import { fmtIp } from '../engine/ip.js';

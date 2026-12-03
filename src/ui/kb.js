@@ -4,9 +4,9 @@
 // - 文字裡的名詞連結：滑鼠移上去看摘要、點一下開文章
 import { h, icon, button } from './dom.js';
 import { CATS, CONCEPTS, CONCEPT, KB_INDEX } from '../data/kb/index.js';
-import { splitTerms, levelConcepts, conceptLevels, searchConcepts, levelHint } from '../data/kb/match.js';
+import { splitTerms, levelConcepts, searchConcepts, levelHint } from '../data/kb/match.js';
 export { levelHint };
-import { LEVELS } from '../levels/index.js';
+import { LEVELS } from '../levels/catalog.js';
 import { parseIp, fmtIp } from '../engine/ip.js';
 
 let hooks = { renderMission: () => {}, levelNo: (lv) => lv.id, closeModal: () => {}, modal: null };
@@ -174,7 +174,8 @@ function deepBlocks(c) {
 }
 /** 「在這些關卡練習」的關卡按鈕 */
 function levelChips(app, c, max) {
-  const lvls = conceptLevels(KB_INDEX, c, LEVELS);
+  // 關卡清單裡先算好了（match.js 的 conceptLevels）：還沒載入的關卡也列得出來
+  const lvls = LEVELS.filter((lv) => lv.kbIds.includes(c.id));
   if (!lvls.length) return null;
   return h('div', { class: 'chips' }, lvls.slice(0, max).map((lv) => h('button', {
     type: 'button', class: 'chip lvchip' + (lv === app.level ? ' done' : ''), title: lv === app.level ? `${lv.title}（就是這一關）` : `${lv.title}（點一下前往）`,

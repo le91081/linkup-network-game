@@ -2,7 +2,7 @@
 export const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
 /** 標準時間：基本 3 分鐘，每個目標再加 1.5 分鐘 */
-export const parOf = (lv) => 180 + 90 * lv.objectives.length;
+export const parOf = (lv) => 180 + 90 * (lv.objectives ? lv.objectives.length : lv.goals); // 還沒載入的關卡：清單裡的目標數
 
 export function scoreOf(lv, att, hints) {
   const secs = Math.round((att && att.ms) / 1000) || 0;

@@ -6,6 +6,8 @@
   "description": "LinkUp — 從一條網路線到資料中心的網路工程解謎遊戲",
   "scripts": {
     "dev": "vite",
+    "levels:manifest": "node scripts/levels-manifest.mjs",
+    "prebuild": "node scripts/levels-manifest.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "test": "node test/levels.test.mjs",
@@ -13,7 +15,7 @@
     "test:e2e": "playwright test",
     "test:all": "eslint . && node test/levels.test.mjs && playwright test",
     "bench": "node test/bench.mjs",
-    "build:artifact": "vite build --mode artifact",
+    "build:artifact": "node scripts/levels-manifest.mjs && vite build --mode artifact",
     "preview:artifact": "vite preview --mode artifact --port 4520 --strictPort"
   },
   "dependencies": {
