@@ -460,6 +460,19 @@ test('面板拖到很窄：選單的字差一點放不下就縮小一級；卡�
   expect(under.below, '選單下面多了一行').toBeGreaterThan(12);
   await setW(page, 'r', 760);
   await expect(page.locator('#panel .field[data-full]')).toHaveCount(0);
+  // 表格列裡的選單（FHRP 追蹤的物件）一樣：完整的文字寫在那一列的下面，佔一整行
+  await pick(page, '8-7', 'GW-A', '介面', true);
+  await setW(page, 'r', 330);
+  const trk = page.locator('#panel .trow.c-trk[data-full]').first();
+  await expect(trk).toHaveAttribute('data-full', 'track 1：Interface GigabitEthernet0/0/0 line-protocol');
+  const row = await trk.evaluate((r) => ({ text: getComputedStyle(r, '::after').content, below: r.getBoundingClientRect().bottom - Math.max(...[...r.children].map((c) => c.getBoundingClientRect().bottom)) }));
+  expect(row.text).toContain('line-protocol');
+  expect(row.below, '那一列下面多了一行').toBeGreaterThan(12);
+  // OSPF 區域的種類：最窄的面板也看得到整個選項（詳細的說明在下面的註解）
+  await pick(page, '13-7', 'Dist-RT（ABR）', '路由', true);
+  await setW(page, 'r', 330);
+  await expect(page.locator('#panel .sub > .line > select.inp option:checked').first()).toHaveText('totally stubby（只剩預設路由）');
+  expect(await cutControls(page), 'OSPF 區域的種類').toEqual([]);
   // 卡片的標題放不下就換行（不用省略號切掉）
   await pick(page, '2-1', 'Router', 'VPN');
   await setW(page, 'r', 330);
@@ -494,7 +507,7 @@ test('面板拖到很窄：選單的字差一點放不下就縮小一級；卡�
   expect(await cutControls(page), 'Monitors').toEqual([]);
   // IPv6 的 ACL：動作與協定（ipv6（全部））都看得到
   await pick(page, '9-5', 'R1', 'ACL');
-  await setW(page, 'r', 350);
+  await setW(page, 'r', 330);
   expect(await cutControls(page), 'IPv6 ACL').toEqual([]);
   // 終端機的快速指令：很長的指令換行，一個參數一個參數換；都在面板裡
   await pick(page, '15-2', 'Ansible 控制主機', '終端機');
