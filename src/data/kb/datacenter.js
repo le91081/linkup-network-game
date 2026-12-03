@@ -444,6 +444,32 @@ export const DATACENTER = [
     see: ['fc-san', 'vlan', 'nexus-dashboard'],
   },
   {
+    id: 'aci', t: 'Cisco ACI 與 APIC', en: 'Application Centric Infrastructure', cat: 'dc',
+    keys: ['ACI', 'APIC', 'EPG', 'contract', 'zoning rule', 'Bridge Domain', 'pcTag', 'F0467', 'access policy', 'Fabric Membership'], tags: ['ACI', 'APIC', 'EPG', 'contract', '資料中心', 'VXLAN'],
+    sum: 'Cisco 的資料中心 fabric：Leaf 與 Spine 由 APIC 控制器集中設定。網路用物件描述（Tenant、VRF、Bridge Domain、EPG），EPG 之間預設不通，要用 contract 開放需要的埠（白名單）。',
+    body: [
+      'ACI 的交換器跑的是 ACI 模式的軟體（不是 NX-OS 模式），不能自己 configure terminal：所有的設定都是 APIC 上的物件，APIC 把它們「算繪」成每台交換器實際的設定再推下去。Spine 與 Leaf 之間是 IS-IS 的 underlay，Leaf 之間的流量包成 iVXLAN 經過 Spine；Leaf 用 COOP 把學到的端點回報給 Spine，查不到的送 Spine proxy。',
+      '新的交換器接上 fabric 之後，APIC 透過 LLDP（infra VLAN 3967）發現它，但它只會停在 Nodes Pending Registration，直到在 Fabric Membership 填上 Node ID 與名稱。註冊之後 APIC 用 DHCP 從 TEP pool 發給它一個 TEP 位址，它才開始轉送，並且繼續往下發現接在它後面的交換器。',
+    ],
+    fig: { type: 'table', head: ['物件', '是什麼', '對應到傳統的網路'], rows: [['Tenant', '管理的範圍（客戶、部門、環境）', '—'], ['VRF（Context）', '一張路由表；Policy Control Enforcement 決定 EPG 之間要不要 contract', 'VRF'], ['Bridge Domain', '第二層的範圍；subnet 是 pervasive gateway（每台 Leaf 都有同一個閘道 IP 與 MAC）', 'VLAN + SVI'], ['Application Profile', '一個應用的 EPG 的集合', '—'], ['EPG', '政策相同的一組端點；靠埠 + encap（static port）或 VMM 分組', '一個 VLAN 裡的一群主機'], ['Contract', 'EPG 之間允許什麼（subject → filter）；有 provider 與 consumer', 'ACL']] },
+    steps: { t: '一個 EPG 的 static port 要通過的 access policy', items: ['VLAN pool：這個 encap 在範圍裡（static 的 pool）。', 'Physical domain：引用這個 VLAN pool；EPG 也要關聯這個 domain。', 'AAEP：把 domain 掛到介面上。', 'Interface policy group：埠的設定（速率、LLDP、CDP、LACP），引用 AAEP。', 'Interface profile：port selector 選到這個埠（eth1/10），指到 policy group。', 'Switch profile：選到這台 Leaf（node 101），引用 interface profile。', '少了哪一段，EPG 底下就出現 F0467：invalid-vlan、invalid-path 或 encap-already-in-use，這個埠不會部署。'] },
+    pit: ['VRF 是 enforced（預設）：同一個 EPG 裡互通，不同的 EPG 之間沒有 contract 就是 implicit deny，連 ping 都不通。', 'contract 要兩邊都掛：一邊 provide、一邊 consume。只有一邊掛等於沒有。', 'filter 只放 TCP 8080，就只有 8080 會通；預設 Apply Both Directions 與 Reverse Filter Ports，回程自動放行，但 provider 主動連 consumer 是另一個方向，不會通。', 'VLAN pool 的範圍沒包含 EPG 的 encap：F0467 invalid-vlan。改 pool 或換 encap。', '在交換器上找不到設定是正常的：ACI 模式的交換器只能 show，要改去 APIC。', '新的交換器上架之後沒有註冊：它在 Nodes Pending Registration，接在它下面的主機全部不通。'],
+    cmd: [{ v: 'APIC（bash）', c: ['acidiag fnvread', 'moquery -c fvCEp', 'moquery -c faultInst'] }, { v: 'Leaf', c: ['show lldp neighbors', 'show discoveryissues', 'show isis dteps vrf overlay-1', 'show vlan extended', 'show endpoint ip 10.10.20.11', 'show zoning-rule scope 2654209', 'show logging ip access-list internal packet-log deny'] }],
+    see: ['vxlan', 'clos-fabric', 'nexus-dashboard', 'sdn', 'acl'],
+    deep: [
+      {
+        h: 'contract 變成 zoning rule',
+        p: ['每個 EPG 有一個 pcTag（class ID，一般從 32770 起，16 位元），每個 VRF 有一個 VNID（scope）。APIC 把 contract 編成每台 Leaf 的 zoning rule：來源 pcTag → 目的 pcTag、filter、動作。封包進 Leaf 時查來源的 EPG（sclass），目的端點已知時就在入口的 Leaf 檢查；iVXLAN 的標頭帶著 sclass，出口的 Leaf 也知道它從哪個 EPG 來。'],
+        table: { head: ['Priority', '是什麼'], rows: [['fully_qual(7)', 'contract：特定的來源與目的 EPG、特定的 filter'], ['any_any_filter(17)', '預設的 implarp：ARP 放行'], ['any_any_any(21)', 'implicit deny：前面都沒有符合就 deny,log'], ['any_vrf_any_deny(22)', '往 pcTag 15（L3Out 的 0.0.0.0/0）的 implicit deny']] },
+        note: '被 implicit deny 擋下的封包記在 show logging ip access-list internal packet-log deny：看得到來源、目的、埠與 VRF，是查「為什麼不通」最快的地方。',
+      },
+      {
+        h: '同一個 BD 與不同的 BD',
+        p: ['同一個 BD（同一個網段）的端點在不同的 Leaf 上時，流量是橋接：ARP 不在 BD 裡泛洪（ARP flooding 預設關閉，hardware proxy），Leaf 查 COOP 之後把 ARP 以 unicast 送到對方的 Leaf，iVXLAN 用 BD 的 VNID，TTL 不變。不同的 BD 是路由：主機送給 pervasive gateway，入口的 Leaf 路由，iVXLAN 用 VRF 的 VNID。兩種情況下，EPG 不同就一樣要 contract。'],
+      },
+    ],
+  },
+  {
     id: 'nexus-dashboard', t: 'Nexus Dashboard', en: 'Cisco Nexus Dashboard', cat: 'dc',
     keys: ['Nexus Dashboard', 'Nexus Dashboard Insights', 'NDFC', 'NDO'], tags: ['Nexus Dashboard', '異常', '維運平台'],
     sum: 'Cisco 資料中心的維運平台：一個叢集上跑好幾個服務 —— Insights 分析交換器推過來的遙測資料、找出異常；Fabric Controller 設定與部署 fabric；Orchestrator 管理好幾個站點。',

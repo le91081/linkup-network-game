@@ -65,6 +65,7 @@ import { ndTab } from './panel-nd.js';
 import { ucsmTab, bladeCard } from './panel-ucs.js';
 import { sdwCtlTab } from './panel-sdw.js';
 import { sdaTab } from './panel-sda.js';
+import { apicTab, buildApicCli, buildAciCli } from './panel-aci.js';
 import { isBlade } from '../engine/ucs.js';
 import { isNd } from '../engine/nd.js';
 import { hasFc, isArray } from '../engine/fc.js';
@@ -734,7 +735,9 @@ function tabsFor(dev, state) {
   // 在機房裡、只能遠端管理的設備：沒有設定分頁（用 SSH 或 Console 線）
   if (dev.remoteOnly) return [['info', '設備資訊', remoteOnlyInfo]];
   if (dev.junos) return [['jcli', 'CLI (Junos)', buildJunosCli], T.status]; // Juniper：設定都用 Junos 的 CLI
-  if (CATALOG[dev.model].ucsfi) return [['ucsm', 'UCS Manager', ucsmTab], T.status]; // UCS 的 Fabric Interconnect：設定都在 UCS Manager
+  if (CATALOG[dev.model].ucsfi) return [['ucsm', 'UCS Manager', ucsmTab], T.status];
+  if (CATALOG[dev.model].aci) return [['acli', 'CLI (ACI)', buildAciCli], T.status]; // ACI 模式的 Leaf / Spine：設定都在 APIC，CLI 只能 show
+  if (dev.apic) return [['apic', 'APIC', apicTab], ['apcli', 'CLI', buildApicCli], ['cap', '封包擷取', DG.captureTab]]; // APIC 控制器 // UCS 的 Fabric Interconnect：設定都在 UCS Manager
   if (dev.evc) return [['evc', '專線資訊', evcInfo]]; // 電信業者的 Metro Ethernet：只能看，不能改
   if (dev.ros) return [['ros', 'Terminal (RouterOS)', buildRosCli], T.status]; // MikroTik：設定都用 RouterOS 的指令
   if (CATALOG[dev.model].aoscx) return [['cx', 'CLI (AOS-CX)', buildCxCli], T.swports, T.status]; // Aruba：AOS-CX 的 CLI

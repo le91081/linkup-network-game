@@ -2,6 +2,7 @@
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { isEdge, tlocsOf } from '../csdwan.js';
 import { rlocOf, sdaArpProxy, sdaArpWhy, sdaSgt, nmrPrefix } from '../sda.js';
+import { aciArpProxy, aciArpWhy, aciZoning, aciDenyLog, fabricPath, epgOfIf } from '../aci.js';
 import { BCAST, countGiant, debugOf, flowTraceStart, onHop } from '../wire.js';
 import { sdwanPick, zoneHas, isMember, ZONE } from '../sdwan.js';
 import { CATALOG } from '../model.js';
@@ -561,7 +562,8 @@ export function forward(state, ctx, startId, pkt) {
         return r;
       }
       if (!dev.routing) return drop(`${dev.name} 收到不是給自己的封包（目的 ${fmtIp(pkt.dst)}），它不是路由器所以直接丟棄`);
-      if (--pkt.ttl <= 0) return drop('TTL 歸零，封包被丟棄（可能有路由迴圈）');
+      // ACI：從 iVXLAN 拆出來的封包，TTL 在進入 fabric 的那台 Leaf 已經處理過了
+      if (!(inIf.bind && inIf.bind.t === 'aci') && --pkt.ttl <= 0) return drop('TTL 歸零，封包被丟棄（可能有路由迴圈）');
       if (!pkt.reply && !pkt.ack && pkt.proto !== 'esp' && !pkt.natt && !pkt.outer) ctx.l3.push({ dev: dev.id, ip: inIf.rt.ip });
     } else if (!cloud && isLocal(dev, pkt.dst, dev.id === ctx.vrfDev ? ctx.vrf : '')) {
       return { ok: true, dev: dev.id };
@@ -718,6 +720,31 @@ export function forward(state, ctx, startId, pkt) {
       log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 拆開 VXLAN：VNI ${L.iid} 是 VN ${vrfNow}，用它的路由表繼續轉送` });
       continue;
     }
+    // ACI：別台 Leaf 的端點（Spine 的 COOP 查得到）。ingress 的 Leaf 先查 zoning rule（來源 EPG → 目的 EPG），再包進 iVXLAN 經過 Spine 送過去
+    if (route.aci && !pkt.aci) {
+      const L = route.aci, pe = state.devices[L.dev], src = epgOfIf(inIf);
+      if (src && !pkt.reply) {
+        const z = aciZoning(state, dev, src, L.ep, pkt);
+        if (z.drop) { aciDenyLog(state, dev, inIf, pkt, { ...src, vrfKey: vrfNow }); return drop(z.drop); }
+        if (z.note) log.push({ dev: dev.id, kind: 'info', text: z.note });
+      }
+      const fp = fabricPath(state, dev.id, pe.id);
+      if (!fp.ok) return drop(`ACI：${fp.why}`);
+      // 同一個 BD：橋接（iVXLAN 用 BD 的 VNID、TTL 不變、來源 MAC 是主機自己的）；不同的 BD：在這台 Leaf 路由（VRF 的 VNID）
+      const br = !!(src && src.tenant === L.ep.tenant && src.bd === L.ep.bd);
+      const vnid = (state.rt.aci.vnid || {})[br ? `bd:${src.tenant}:${src.bd}` : vrfNow];
+      if (br) {
+        pkt.ttl++;
+        const se = (state.rt.aci.eps || []).find((x) => x.ip === pkt.src && x.vrfKey === vrfNow);
+        if (se) pkt.aciBr = se.mac;
+      }
+      log.push({ dev: dev.id, kind: 'vpn', text: `ACI：${dev.name} 的端點表裡 ${fmtIp(pkt.dst)} 在 ${pe.name}（TEP ${L.tep}）後面。${br ? `同一個 BD（${src.bd}）：橋接，封包包進 iVXLAN（BD 的 VNID ${vnid}` : `不同的 BD：在 ${dev.name} 路由，封包包進 iVXLAN（VRF 的 VNID ${vnid}`}${src ? `，sclass ${src.pctag}` : ''}），經過 ${state.devices[fp.spine].name} 送過去` });
+      for (const h of fp.hops) hops.push({ ...h, tag: null, reply: !!pkt.reply, proto: 'udp', port: 48879 });
+      dev = pe;
+      inIf = { id: 'aci:' + vrfNow, label: 'tunnel（iVXLAN）', vrf: vrfNow, bind: { t: 'aci' }, rt: { ip: parseIp(L.tep), vips: [], link: true } };
+      log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 拆開 iVXLAN：${br ? `BD ${src.bd}` : `VRF ${vrfNow}`}，交給 EPG ${L.ep.tenant}:${L.ep.ap}:${L.ep.epg}` });
+      continue;
+    }
     // Cisco SD-WAN：OMP 學到的路（code m），封包包進 IPsec（UDP 12346）走 VPN 0 的 underlay 到對面 Edge 的 TLOC，在那裡拆開、用同一個 VPN 繼續查
     if (route.sdw && !pkt.sdw) {
       const L = route.sdw, pe = state.devices[L.dev];
@@ -779,6 +806,12 @@ export function forward(state, ctx, startId, pkt) {
         if (pol && pol.utm && pol.dnsf && pkt.proto === 'udp' && pkt.dport === 53 && !pkt.reply) ctx.dnsf = { dev: dev.id, rule: v.rule };
         // 要過安全檢查引擎的連線：傳輸速率受這台 FortiGate 的 Threat Protection 規格限制（Active-Active 分給兩台）
         if (utmHeavy(pol) && !pkt.reply && !(ctx.utm || []).some((u) => u.dev === dev.id)) (ctx.utm ||= []).push({ dev: dev.id, rule: v.rule });
+      }
+      // ACI：同一台 Leaf 上、不同 EPG 之間（從一個 VLAN 介面進來、另一個出去）照 zoning rule
+      if (outIf && outIf.aci && inIf && inIf.aci && outIf !== inIf && !pkt.reply) {
+        const z = aciZoning(state, dev, inIf.aci, outIf.aci, pkt);
+        if (z.drop) { aciDenyLog(state, dev, inIf, pkt, { ...inIf.aci, vrfKey: vrfNow }); return drop(z.drop); }
+        if (z.note) log.push({ dev: dev.id, kind: 'info', text: z.note });
       }
       // TrustSec：目的地接在這台的 VLAN 上（出去的這一台）時，比對「來源 SGT → 目的 SGT」的 SGACL
       if (dev.cts && dev.cts.enforce && outIf && outIf.bind.t === 'svi' && !pkt.reply) {
@@ -882,7 +915,8 @@ export function forward(state, ctx, startId, pkt) {
     if (eps.storm) return drop(`廣播風暴！${state.devices[eps.storm].name} 所在的網段形成了迴圈，訊框不斷繞圈把網路塞爆`);
     const cands = eps.filter((e) => e.iface.rt.ip === nh || e.iface.rt.vips.includes(nh));
     // SD-Access：同網段的主機在別台 edge 底下 → 這台 edge 用 anycast gateway 的 MAC 代答
-    const lispPx = !cands.length ? sdaArpProxy(state, eps, nh) : null;
+    // ACI：同一個 BD 的端點在別台 Leaf → 這台 Leaf 的 pervasive gateway 代答
+    const lispPx = !cands.length ? sdaArpProxy(state, eps, nh) || aciArpProxy(state, eps, nh) : null;
     if (lispPx) cands.push(lispPx);
     let tgt = null, dai = null;
     for (const e of cands) {
@@ -920,8 +954,9 @@ export function forward(state, ctx, startId, pkt) {
         for (const lvl of wave) for (const x of lvl) onHop(state, x, req, null);
       }
     }
-    if (!tgt) return drop(dai || sdaArpWhy(state, eps, nh) || arpFail(state, dev, outIf, nh, route.via != null, eps));
-    if (lispPx && tgt === lispPx && needArp) log.push({ dev: lispPx.dev, kind: 'arp', text: `SD-Access：${state.devices[lispPx.dev].name} 的 map-cache 知道 ${fmtIp(nh)} 在別台 edge 底下，用 anycast gateway 的 MAC 代答（封包先交給這台 edge，再包進 VXLAN 送過去）` });
+    if (!tgt) return drop(dai || sdaArpWhy(state, eps, nh) || aciArpWhy(state, eps, nh, dev, outIf) || arpFail(state, dev, outIf, nh, route.via != null, eps));
+    if (lispPx && tgt === lispPx && needArp && state.devices[lispPx.dev].aciNode) log.push({ dev: lispPx.dev, kind: 'arp', text: `ACI：BD ${lispPx.iface.aci.bd} 沒有開 ARP flooding（hardware proxy），ARP 不在 BD 裡泛洪。${state.devices[lispPx.dev].name} 的端點表（Spine 的 COOP）知道 ${fmtIp(nh)} 在 ${state.devices[lispPx.aciEp.leaf].name}，把 ARP 請求以 unicast 包進 iVXLAN 送過去，由 ${state.devices[lispPx.aciEp.host].name} 自己回覆` });
+    else if (lispPx && tgt === lispPx && needArp) log.push({ dev: lispPx.dev, kind: 'arp', text: `SD-Access：${state.devices[lispPx.dev].name} 的 map-cache 知道 ${fmtIp(nh)} 在別台 edge 底下，用 anycast gateway 的 MAC 代答（封包先交給這台 edge，再包進 VXLAN 送過去）` });
     if (pkt.mpls && !(mplsOn(outIf) && mplsOn(tgt.iface))) {
       const nx = state.devices[tgt.dev];
       const where = !mplsOn(outIf) ? `${dev.name} 的 ${outIf.label}` : `${nx.name} 的 ${tgt.iface.label}`;
@@ -975,7 +1010,7 @@ export function forward(state, ctx, startId, pkt) {
         + (path.some((h) => h.vx) ? `　[VXLAN VNI ${[...new Set(path.filter((h) => h.vx).map((h) => h.vx.vni))].join(',')}：${[...new Set(path.filter((h) => h.vx).map((h) => `${fmtIp(h.vx.a.ip)} → ${fmtIp(h.vx.b.ip)}`))].join('、')}]` : '')
         + (tgt.path.some((h) => h.wifi) ? '　[Wi-Fi]' : ''),
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
-      frame: { smac: outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
+      frame: { smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
     });
     // 沿路的交換器從進來的埠學到來源 MAC。目的 MAC 不在表裡（太久沒看到而過期）的話，只能往整個 VLAN 泛洪
     const keys = learnPath(state, path, outIf.rt.mac);
@@ -999,7 +1034,7 @@ export function forward(state, ctx, startId, pkt) {
       hops.push({ ...h, reply: pkt.reply, proto: pkt.proto, ssl: !!pkt.ssl, leak, ...(pkt.natt ? { natt: true } : {}), ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.ack ? { ack: true } : {}) });
       if (!QUIET) {
         onHop(state, h, {
-          proto: pkt.proto, smac: outIf.rt.mac, dmac: tmac, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, ttl: pkt.ttl,
+          proto: pkt.proto, smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, ttl: pkt.ttl,
           reply: !!pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
           ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu } : {}),
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}),

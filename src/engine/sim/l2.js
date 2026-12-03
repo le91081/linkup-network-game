@@ -439,7 +439,7 @@ export const fhrpMac = (v) => {
   const g = (+v.group >= 0 && v.group !== '' && v.group != null ? +v.group : 1) & 255, hx = g.toString(16).padStart(2, '0');
   return v.proto === 'hsrp' ? `00:00:0c:07:ac:${hx}` : `00:00:5e:00:01:${hx}`;
 };
-export const answerMac = (e, ip) => (e.iface.rt.ip !== ip && e.iface.vrrp && e.iface.vrrp.on && parseIp(e.iface.vrrp.vip || '') === ip ? fhrpMac(e.iface.vrrp) : e.iface.rt.mac);
+export const answerMac = (e, ip) => e.aciMac || (e.iface.rt.ip !== ip && e.iface.vrrp && e.iface.vrrp.on && parseIp(e.iface.vrrp.vip || '') === ip ? fhrpMac(e.iface.vrrp) : e.iface.rt.mac);
 export const arpRows = (state, dev) => Object.entries((state.dyn && state.dyn.arp[dev.id]) || {})
   .filter(([, e]) => state.clock - e.t < arpTtl(dev))
   .map(([ip, e]) => ({ ip: +ip, mac: e.mac, age: Math.floor(state.clock - e.t), left: Math.ceil(arpTtl(dev) - (state.clock - e.t)) }));

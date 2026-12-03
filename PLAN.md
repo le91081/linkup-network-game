@@ -9,8 +9,8 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 項目 | 現況 |
 | --- | --- |
-| 階段 | 第 19 節的 58 個階段全部完成；第 21 節的設計正在依序實作 |
-| 內容 | 22 章 228 關、知識庫 203 則（12 類）、題庫 297 題、證照對照表 7 種 |
+| 階段 | 第 19 節的 59 個階段全部完成；第 21 節的設計正在依序實作 |
+| 內容 | 22 章 229 關、知識庫 204 則（12 類）、題庫 297 題、證照對照表 7 種 |
 | 測試 | 引擎測試、ESLint、775 個瀏覽器端測試全部通過 |
 | 還沒做的 | 集中在「還可以做的」；遊戲系統沒做完的部分暫停（⏸） |
 
@@ -59,22 +59,22 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 9. 高可用 | 16 | 0 | 0 | 0 |
 | 10. 時間、效能與流量 | 12 | 0 | 0 | 0 |
 | 11. 設備管理與維運 | 19 | 0 | 0 | 0 |
-| 12. 自動化、雲端與虛擬化 | 8 | 0 | 0 | 0 |
+| 12. 自動化、雲端與虛擬化 | 9 | 0 | 0 | 0 |
 | 13. 設備型錄 | 14 | 0 | 0 | 0 |
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **233** | **0** | **0** | **5** |
+| **合計** | **234** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
 ## 還可以做的
 
-各節的表格只寫做了什麼；還沒做的集中在這裡。ACI、Intersight 與延遲載入的設計見第 21 節，正在依序實作。
+各節的表格只寫做了什麼；還沒做的集中在這裡。Intersight 與延遲載入的設計見第 21 節，正在依序實作。
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
-| 資料中心 | Intersight 與 UCS X 系列、ACI | UCS Manager 的刀鋒與服務設定檔（4-12）、VXLAN、EVPN（主機路由、ESI、multi-site）、L3VNI、Nexus Dashboard 已經有；這兩項是 DCCOR 2.3 與 ACI 的條目 |
+| 資料中心 | Intersight 與 UCS X 系列、機架式伺服器、韌體與備份 | UCS Manager 的刀鋒與服務設定檔（4-12）、ACI（21-10）已經有；這幾項是 DCCOR 2.1、2.3 – 2.5 的條目 |
 | 工程品質 | 依章節延遲載入 | 設計見第 21 節 |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
@@ -314,6 +314,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | Python 腳本 | ✅ | 自動化工作站的「Python」分頁與 `python3`：Python 3 的子集（資料型態、流程、函式、例外、f-string、推導式），Traceback 照 Python 的格式；`requests` 真的走網路到 RESTCONF（SSLError、InsecureRequestWarning、XML 與 `.json()`、`raise_for_status()`、ConnectionError），`netmiko` 用 SSH 登入 IOS 下指令；`json`、`urllib.parse`、`re`。沒有 class、lambda、檔案 | 15-7 |
 | 控制器式網路 | ✅ | Catalyst Center：Token 驗證的北向 API、SNMP / SSH 輪詢的設備清單、AI 驅動的問題清單；範本（Velocity 變數、草稿與提交的版本、用 SSH 部署到選取的設備、每台的 SUCCESS / FAILURE 與失敗的那一行）；API 只能讀取，範本只能在圖形介面部署 | 15-3、15-5 |
 | SD-Access | ✅ | Catalyst 9300 的 `router lisp`（locator-set、`service ipv4`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）、anycast gateway（VLAN 介面的 `mac-address 0000.0c9f.f341` 與 `lisp mobility`）；edge 用 device-tracking 學到端點，經過 TCP 4342 的 session 向 control plane 註冊（金鑰不對是 Authentication failure、範圍外是 Not valid site eid prefix）；map-cache：查到是 complete、查不到先送 border（PETR）、Negative Map-Reply 是不重疊的最大區塊；VXLAN（UDP 4789，VNI 是 instance-id）帶著 SGT，在出口的 edge 照 `cts role-based permissions` 執行；border 的 IP pool 是 LISP 的 Null0 路由，交接 VLAN 接 fusion router；Catalyst Center 的「SD-Access」分頁：Fabric 的角色與狀態、重新佈建（SSH 推整份設定）、Host Onboarding、Group-Based Access Control 的矩陣。沒有 L2 的 instance-id、無線 fabric、ISE、per-VRF 的 eBGP 交接 | 15-8 |
+| Cisco ACI | ✅ | APIC 的物件模型：Fabric Membership（LLDP 探索、Nodes Pending Registration、Node ID 與名稱、TEP）、Access Policies（VLAN pool → physical domain → AAEP → interface policy group → interface profile → switch profile）、Tenant（VRF 的 enforced / unenforced、BD 與 pervasive gateway、Application Profile、EPG 的 domain 與 static port、contract 的 subject 與 filter）；static port 整條解析，F0467 的 invalid-vlan、invalid-path、encap-already-in-use 照原文；Leaf 學端點（埠 + encap → EPG、只學 BD subnet 裡的位址）、跨 Leaf 經過 Spine 的 iVXLAN（同一個 BD 橋接：ARP 不泛洪、BD 的 VNID、TTL 不變；不同的 BD 在入口的 Leaf 路由、VRF 的 VNID）、一台 Spine 斷線改走另一台；zoning rule（pcTag、fully_qual(7)、implicit deny 的 any_any_any(21)、packet-log deny）。ACI 模式的 Leaf / Spine 只能 show（`show lldp neighbors`、`show discoveryissues`、`show isis dteps vrf overlay-1`、`show vlan extended`、`show endpoint`、`show zoning-rule`、`show ip route vrf`、`show logging ip access-list internal packet-log deny`），APIC 的 CLI 有 `acidiag fnvread`、`moquery -c fvCEp`、`moquery -c faultInst` | 21-10 |
 | 雲端 | ✅ | AWS 的 VPC：子網路與路由表、IGW 與彈性 IP、NAT 閘道、安全群組、網路 ACL、VGW 與站對站 VPN（路由傳播、下載設定檔）、應用程式負載平衡器（接聽器、目標群組、健康檢查要過目標的安全群組與網路 ACL、沒有健康的目標回 503）、多個 VPC：VPC peering（要對方接受、網段不能重疊、不能轉送）與 Transit Gateway（attachment、路由傳播、靜態路由） | 16-1 – 16-4 |
 | 虛擬化 | ✅ | VMware ESXi 主機：虛擬交換器、連接埠群組與 VLAN 標籤 (VST)、vmk0 管理介面、虛擬機器（虛擬網卡只能接主機的虛擬埠）、不送 DTP / BPDU；NIC teaming：vmnic0、vmnic1 兩張上行（依虛擬埠輪流分配、斷線自動改走另一張、Active / Standby、上行之間不轉送、從上行收到的廣播只交給固定走那張的 VM）；路由器的 VRF 見第 3 節；vMotion：其他的 VMkernel 介面卡（vmk1…：連接埠群組、IP、啟用 vMotion）、相容性檢查（兩台主機的 vMotion 介面卡用 TCP 8000 真的連一次、目的主機要有同名的連接埠群組與空的虛擬埠；只比對名稱、不比對 VLAN）、遷移時虛擬網卡接到目的主機同名的群組 →「虛擬機器」分頁；IP hash 的 teaming：vSwitch 的上行綁成一條靜態的 EtherChannel（標準 vSwitch 不會 LACP，交換器要 mode on），「上行」卡片選負載平衡；Distributed Switch 的 LACP LAG 沒有另外做 | 17-1、17-4、17-5、17-6 |
 | 容器 (Docker) | ✅ | Linux 主機上的 Docker：預設的 bridge 網路（docker0、veth、172.17.0.0/16）、`-p [位址:]主機埠:容器埠` 發佈（埠對錯會被重設、只綁 127.0.0.1 別台連不到、同一個埠不能發佈兩次）、改連接埠要重建容器；`docker ps / run / stop / start / rm / port / logs / inspect / images / network ls`、`ip addr` 看得到 docker0 與 veth；主機的「Docker」分頁。沒有自訂網路、Compose、volume | 17-3 |
@@ -329,7 +330,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 家用路由器與 AP | ✅ | ASUS RT-AX58U、Ubiquiti UniFi U6 Lite、U6 Enterprise（Wi-Fi 6E）、U7 Pro（Wi-Fi 7，2.5GbE） | 1-3、5-1 |
 | 路由器 | ✅ | Ubiquiti EdgeRouter X、Cisco ISR 4321 / 4331 | 2-5、2-6 |
 | 網管交換器 | ✅ | Cisco Catalyst 2960-CX-8TC-L、2960-CX-8PC-L (PoE)、TP-Link TL-SG3210XHP-M2（2.5GbE PoE+） | 2-2、10-15 |
-| 第三層交換器 | ✅ | Cisco Catalyst 9300-24T、Nexus 93180YC-FX、Nexus 9332C | 4-1 |
+| 第三層交換器 | ✅ | Cisco Catalyst 9300-24T、Nexus 93180YC-FX、Nexus 9332C；ACI 模式的 Nexus 93180YC-FX（Leaf）、9332C（Spine）與 APIC（APIC-SERVER-M3） | 4-1 |
 | 防火牆 | ✅ | Fortinet FortiGate 60F、100F；FortiSandbox 1000F（沙箱） | 3-1、6-24 |
 | 網際網路 | ✅ | ISP、公用 DNS、外部網站與外部使用者 | 1-4 |
 | 語音與監控 | ✅ | Cisco IP Phone 8841、Yealink SIP-T54W（只有 LLDP-MED）；PoE 網路攝影機（Hikvision DS-2CD2043G2-I，Class 3）與 NVR（DS-7608NXI-K2，8 路）：攝影機送固定位元率的影像（H.264 / H.265、1080p 到 4K），NVR 的錄影分頁看每一路順不順 | 12-1、12-5 |
@@ -406,7 +407,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 228 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 229 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -430,7 +431,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 18 封包實驗室 | 5 | 18-1 信封換了幾次？、18-2 交換器怎麼知道往哪送？、18-3 廣播會傳到哪裡？、18-4 敲門的三個步驟、18-5 外面看到的你是誰？ |
 | 19 進階實作 | 9 | 19-1 多一台路由器，要多打五條 neighbor、19-2 備援線路比主線還忙、19-3 一台更新伺服器，兩家客戶都要用、19-4 兩台核心各做各的、19-5 兩條專線，只有慢的那條在跑、19-6 兩個路由協定、兩個交界、19-7 鏡像埠上，要看的封包一個都沒有、19-8 核心一被掃，SSH 就進不去、19-9 4G 備援照流量計費，平常要關著 |
 | 20 專家情境 | 2 | 20-1 接手的第一天：六張工單、20-2 業者的夜班：骨幹上的四張工單 |
-| 21 大型資料中心 | 9 | 21-1 只用到一台 Spine、21-2 機櫃塞滿之後、21-3 維護一台 Spine，一條連線都不能斷、21-4 兩個機櫃要同一個網段、21-5 閘道跟著虛擬機走、21-6 一次上線八台 Leaf、21-7 拿掉 peer-link 之後，伺服器只剩一條線、21-8 Nexus Dashboard 說一切正常、21-9 兩個機房，同一個網段 |
+| 21 大型資料中心 | 10 | 21-1 只用到一台 Spine、21-2 機櫃塞滿之後、21-3 維護一台 Spine，一條連線都不能斷、21-4 兩個機櫃要同一個網段、21-5 閘道跟著虛擬機走、21-6 一次上線八台 Leaf、21-7 拿掉 peer-link 之後，伺服器只剩一條線、21-8 Nexus Dashboard 說一切正常、21-9 兩個機房，同一個網段、21-10 新的應用上了 ACI |
 | 22 AI 資料中心 | 9 | 22-1 Rail 接錯了、22-2 一台 GPU 伺服器，四張網路、22-3 訓練一跑就掉速、22-4 八條大象流，擠在兩條線上、22-5 400G 的線，三公尺就到頂、22-6 一櫃四十千瓦、22-7 檢查點一寫，訓練就停住、22-8 兩個團隊共用一個叢集、22-9 八卡機上線，PDU 才用三成就跳了 |
 
 目前沒有規劃中的關卡。要加新關卡時，引擎得先有對應的功能（方向見「還可以做的」）；補進既有章節的關卡要排在那一章的最後（`src/levels/index.js` 最後才放進清單），前面的編號才不會變。
@@ -447,9 +448,9 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | Cisco CCNP ENCOR 350-401 v1.2 | 42 條全部 | — |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條全部 | — |
-| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 26 條 | 1.4 ACI；2.1、2.3 – 2.5 UCS 的機架式伺服器、Intersight 與 X 系列、韌體、備份；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.2、5.3 運算與儲存的安全 |
+| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 28 條 | 2.1、2.3 – 2.5 UCS 的機架式伺服器、Intersight 與 X 系列、韌體、備份；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.2、5.3 運算與儲存的安全 |
 
-還沒有關卡的條目，知識庫都有文章。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的 ACI、Intersight 與 UCS X 系列遊戲裡還沒有設備模型（UCS Manager 的刀鋒在 4-12）。
+還沒有關卡的條目，知識庫都有文章。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的 Intersight 與 UCS X 系列遊戲裡還沒有設備模型（UCS Manager 的刀鋒在 4-12、ACI 在 21-10）。
 
 ## 19. 實作紀錄
 
@@ -515,6 +516,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 56 | Cisco UCS：Fabric Interconnect、UCS Manager、服務設定檔、集區、vNIC 範本與 native VLAN、vHBA 經過 FI 的 NPV、SAN 開機 | 4-12 | 「還可以做的」資料中心的 UCS；DCCOR 2.2 |
 | 57 | Cisco SD-WAN：Validator、Controller、Manager，WAN Edge 的控制連線與錯誤碼、TLOC 與 BFD、OMP、服務 VPN 的 IPsec overlay | 7-20 | 「還可以做的」VPN 與廣域網路的 Cisco SD-WAN；CCIE 2.2 |
 | 58 | Cisco SD-Access：LISP 的 control plane 與註冊、map-cache 與 PETR、VXLAN 帶 SGT、anycast gateway、border 的 Null0 與交接；Catalyst Center 的 Fabric、重新佈建、Host Onboarding、Group-Based Access Control | 15-8 | 「還可以做的」自動化的 SD-Access；ENCOR 1.3、CCIE 2.1 |
+| 59 | Cisco ACI：APIC 的 Fabric Membership（探索與註冊）、Access Policies 與 F0467、Tenant / VRF / BD / EPG、contract 與 zoning rule、iVXLAN（同一個 BD 橋接、不同的 BD 路由）；ACI 模式的 Leaf / Spine 與 APIC 的 CLI | 21-10 | 「還可以做的」資料中心的 ACI；DCCOR 1.4、5.1.b |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 
@@ -632,7 +634,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 關卡 | 情境 | 學到什麼 | 引擎功能 |
 | --- | --- | --- | --- |
-| 21-10 新的應用上了 ACI | 資料中心的新 pod 是 ACI：APIC 三台、Spine 兩台、Leaf 兩台。Web 與 App 兩組伺服器上線，Web 連不到 App；APIC 的 Faults 一直有紅字 | 物件模型（Tenant → VRF → BD → AP → EPG）、BD 的 subnet 是每台 Leaf 都有的 pervasive gateway；Leaf 要先在 Fabric Membership 註冊（Node ID、名稱）才會上線；EPG 的 static path 要整條 access policy 都對（VLAN pool → physical domain → AAEP → interface policy group → interface profile → switch profile），哪一段斷了 F0467 說得出來；VRF 預設 enforced，EPG 之間沒有 contract 就是 implicit deny | APIC（Fabric Membership、Tenants、Access Policies、Faults 的畫面）；ACI 模式的 Leaf 與 Spine（不能設定，只有查看的指令）；fabric 的探索（LLDP、infra VLAN、TEP）與註冊；static path 的解析與 F0467 的三種原因；端點學習（Leaf 的埠 + encap → EPG）；跨 Leaf 的轉送（iVXLAN 經過 Spine）；zoning rule（pcTag、contract 的 filter、implicit deny 的 `any_any_any(21)`）；`acidiag fnvread`、`show vlan extended`、`show endpoint`、`show zoning-rule`、`show isis dteps`、`moquery -c fvCEp` |
+| 21-10 新的應用上了 ACI（✅ 第 59 階段） | 資料中心的新 pod 是 ACI：APIC、Spine 兩台、Leaf 兩台。網購的 Web 與 App 上線：新上架的 Leaf-102 還沒有註冊（它下面的伺服器全部不通），EPG App 的 encap 不在 VLAN pool 裡（F0467），App 沒有 provide contract（Web 呼叫不到 API） | 物件模型（Tenant → VRF → BD → AP → EPG）、BD 的 subnet 是每台 Leaf 都有的 pervasive gateway；Leaf 要先在 Fabric Membership 註冊（Node ID、名稱）才會上線；EPG 的 static path 要整條 access policy 都對（VLAN pool → physical domain → AAEP → interface policy group → interface profile → switch profile），哪一段斷了 F0467 說得出來；VRF 預設 enforced，EPG 之間沒有 contract 就是 implicit deny | APIC（Fabric Membership、Tenants、Access Policies、Faults 的畫面）；ACI 模式的 Leaf 與 Spine（不能設定，只有查看的指令）；fabric 的探索（LLDP、infra VLAN、TEP）與註冊；static path 的解析與 F0467 的三種原因；端點學習（Leaf 的埠 + encap → EPG）；跨 Leaf 的轉送（iVXLAN 經過 Spine）；zoning rule（pcTag、contract 的 filter、implicit deny 的 `any_any_any(21)`）；`acidiag fnvread`、`show vlan extended`、`show endpoint`、`show zoning-rule`、`show isis dteps`、`moquery -c fvCEp` |
 
 ### Intersight 與 UCS 的其他條目（第 4 章）
 

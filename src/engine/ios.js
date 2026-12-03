@@ -69,7 +69,7 @@ const ripVers = (v) => { const l = [...new Set(String(v || '').split(/\s+/).filt
 // 沒有存檔就重新開機（reload 或斷電），設定會回到上一次存檔的樣子。
 
 /** 這台設備是不是跑 IOS（有 running / startup 兩份設定） */
-export const isIos = (dev) => !dev.locked && CATALOG[dev.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind) && !CATALOG[dev.model].ucsfi; // UCS 的 FI 用 UCS Manager，不是 IOS
+export const isIos = (dev) => !dev.locked && CATALOG[dev.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind) && !CATALOG[dev.model].ucsfi && !CATALOG[dev.model].aci; // UCS 的 FI 用 UCS Manager，不是 IOS
 // fw（正在跑的韌體）與 flash 裡的檔案不是設定：重新開機、還原設定都不會動到它們
 const KEEP = new Set(['id', 'model', 'kind', 'pos', 'ports', 'rt', 'startup', 'locked', 'note', 'fw', 'flash', 'fwNext', 'install', 'snapshots', 'snapDue']);
 const snapshot = (dev) => JSON.stringify(Object.fromEntries(Object.entries(dev).filter(([k]) => !KEEP.has(k))), (k, v) => (k === 'rt' ? undefined : v));

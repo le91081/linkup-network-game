@@ -254,7 +254,7 @@ console.log('\nCLI 設定指令');
   const { CATALOG, makeDevice } = await import('../src/engine/model.js');
   const { link, setIp } = await import('../src/levels/util.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
-  const hasCli = (d) => !d.locked && CATALOG[d.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(d.kind) && !CATALOG[d.model].ucsfi;
+  const hasCli = (d) => !d.locked && CATALOG[d.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(d.kind) && !CATALOG[d.model].ucsfi && !CATALOG[d.model].aci; // ACI 模式的 Leaf / Spine 沒有 IOS 的 running-config（設定在 APIC）
   /** 在某台設備上依序輸入指令，回傳所有 % 開頭的錯誤訊息 */
   const type = (s, id, lines) => {
     const sess = iosSession(() => s.devices[id], () => s);
@@ -9394,6 +9394,78 @@ console.log('\nCisco SD-Access：LISP 註冊、map-cache 與 PETR、VXLAN 帶 SG
     const f = provision(s, ctl, 'e1');
     ok(lines.includes(' lisp mobility CORP_USERS-IPV4') && lines.includes('  use-petr 10.255.1.1') && f.status === 'FAILURE' && /SSH 連不到 10\.255\.1\.11/.test(f.detail),
       '佈建真的走網路：fusion 不再宣告共用服務的網段，Catalyst Center 用 SSH 連不到 edge，佈建失敗');
+  }
+}
+
+console.log('\nCisco ACI：Fabric Membership、access policy 與 F0467、EPG 與 contract、zoning rule、iVXLAN（21-10）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { aciShow, apicShow, aciSerial } = await import('../src/engine/aci.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l229');
+  const fresh = () => {
+    const s = lv.setup(); settle(s);
+    const C = s.devices.apic.apic, T = C.tenants[0], epg = (n) => T.aps[0].epgs.find((e) => e.name === n);
+    const sh = (dv, line) => (s.devices[dv].apic ? apicShow(s, s.devices[dv], line) : aciShow(s, s.devices[dv], line)).join('\n');
+    const ev = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+    const tx = (from, ip, proto = 'icmp', dport) => transact(s, from, { proto, dst: parseIp(ip), ...(dport ? { dport } : {}) });
+    const reg = (id = 102, name = 'leaf102') => { C.nodes.push({ serial: aciSerial(s.devices.lf2), id, name, role: 'leaf' }); settle(s); };
+    const re = () => settle(s);
+    return { s, C, T, epg, sh, ev, tx, reg, re, A: () => s.rt.aci };
+  };
+  {
+    const { s, sh, ev, tx, reg, re, A, C, epg } = fresh();
+    const ch21 = LEVELS.filter((l) => l.chapter === 21);
+    const fnv = sh('apic', 'acidiag fnvread'), dis = sh('lf2', 'show discoveryissues'), cfg = sh('lf1', 'configure terminal'), p0 = tx('web2', '10.10.10.11');
+    ok(ch21.indexOf(lv) === ch21.length - 1 && ev() === '000000' && A().pending.length === 1 && A().pending[0].serial === aciSerial(s.devices.lf2)
+      && /^ +101 +1 +leaf101 +FDO\w+ +10\.0\.\d+\.\d+\/32 +leaf +active/m.test(fnv) && /Total 3 nodes/.test(fnv) && /registered\.+FAILED/.test(dis)
+      && /Invalid command/.test(cfg) && !p0.ok && /Leaf-102 還沒有加入 ACI fabric/.test(p0.reason),
+    '21-10 開場：Leaf-102 在 Nodes Pending Registration（fnvread 只有 3 台、show discoveryissues 是 FAILED），Web-2 不通；ACI 模式的 Leaf 不能 configure terminal');
+    reg();
+    const f = A().faults, fq = sh('apic', 'moquery -c faultInst'), w = tx('web2', '10.10.10.11');
+    ok(A().nodes.lf2 && A().nodes.lf2.st === 'active' && f.length === 1 && f[0].code === 'F0467' && /node 102 eth1\/10 due to Invalid VLAN Configuration, debug message: invalid-vlan: vlan-120 :Either the EpG is not associated with a domain or the domain does not have this vlan assigned to it;/.test(f[0].descr)
+      && /dn +: uni\/tn-Prod\/ap-Shop\/epg-App\/nwissues\/fault-F0467/.test(fq)
+      && w.ok && w.log.some((l) => /BD Web_BD 沒有開 ARP flooding/.test(l.text)) && w.log.some((l) => /同一個 BD（Web_BD）：橋接，封包包進 iVXLAN（BD 的 VNID \d+/.test(l.text))
+      && w.log.some((l) => l.frame && l.dev === 'lf1' && l.frame.ttl === 64 && l.frame.smac === s.devices.web2.ifaces[0].rt.mac) && ev() === '010000',
+    '註冊成 node 102：EPG App 的 vlan-120 不在 VLAN pool 裡（F0467 invalid-vlan，原文）；同一個 BD 的 Web-2 → Web-1 跨 Leaf 橋接（ARP 不泛洪、TTL 不變、來源 MAC 不變）');
+    C.vlanPools[0].blocks[0].to = 199; re();
+    const d1 = tx('web1', '10.10.20.11', 'tcp', 8080), lg = sh('lf1', 'show logging ip access-list internal packet-log deny'), zr = sh('lf2', 'show zoning-rule');
+    ok(!A().faults.length && A().paths.every((p) => p.ok) && !d1.ok && /sclass 32770（Prod:Shop:Web） → dclass 32771（Prod:Shop:App） 沒有 contract 允許（TCP 8080），符合 implicit deny（any_any_any\(21\)/.test(d1.reason)
+      && /CName: Prod:Prod_VRF\(VXLAN: 2654209\).*SIP: 10\.10\.10\.11, DIP: 10\.10\.20\.11, SPort: \d+, DPort: 8080, Src Intf: Ethernet1\/10, Proto: 6/.test(lg)
+      && /any_any_any\(21\)/.test(zr) && !/32770 \| +32771/.test(zr) && ev() === '011000',
+    'VLAN pool 改成 100–199：F0467 消失、App 部署了；Web → App 沒有 contract：implicit deny，packet-log deny 看得到；zoning rule 只有預設的');
+    epg('App').prov.push('web-to-app'); re();
+    const t1 = tx('web1', '10.10.20.11', 'tcp', 8080), i1 = tx('web1', '10.10.20.11'), rt = sh('lf1', 'show ip route vrf Prod:Prod_VRF'), zr2 = sh('lf1', 'show zoning-rule scope 2654209'), ep = sh('lf2', 'show endpoint ip 10.10.10.11');
+    s.answers = { deny: 'deny' };
+    ok(t1.ok && t1.log.some((l) => /符合 contract web-to-app 的 subject app-api、filter tcp-8080（TCP 8080），permit（fully_qual\(7\)）/.test(l.text)) && t1.log.some((l) => /不同的 BD：在 Leaf-101 路由，封包包進 iVXLAN（VRF 的 VNID 2654209，sclass 32770），經過 Spine-20[12]/.test(l.text))
+      && !i1.ok && /（ICMP）/.test(i1.reason) && /^10\.10\.20\.0\/24, ubest\/mbest: 1\/0, attached, direct, pervasive$/m.test(rt) && /\| +32770 \| +32771 \| 5 +\| bi-dir +\| enabled \| 2654209 \| web-to-app/.test(zr2)
+      && /\| +32771 \| +32770 \| 6 +\| uni-dir-ignore/.test(zr2) && /^Prod:Prod_VRF +vxlan-2654209 +10\.10\.10\.11 +tunnel\d$/m.test(ep) && ev() === '111111',
+    'App provide web-to-app：TCP 8080 通（fully_qual(7)、跨 BD 用 VRF 的 VNID），ICMP 不通；Leaf-101 有 App_BD 的 pervasive 路由；zoning rule 兩個方向；六個目標通過');
+  }
+  {
+    const { s, ev, tx, reg, re, A, C, T, epg, sh } = fresh();
+    reg(103, 'leaf103');
+    const o = sim.evaluate(s, lv.objectives)[1];
+    ok(!o.pass && /node 103「leaf103」，要 node 102/.test(o.reason) && A().paths.filter((p) => p.node === 102).every((p) => !p.ok), '註冊成 node 103：目標說要 102，static path 的 node 102 都沒有部署');
+    C.nodes = C.nodes.filter((n) => n.id !== 103); reg();
+    C.vlanPools[0].blocks.push({ from: 120, to: 129 });
+    epg('App').paths.push({ node: 102, port: 'eth1/12', encap: 110, mode: 'untagged' }); re();
+    const enc = A().faults.find((f) => /encap-already-in-use/.test(f.descr));
+    ok(enc && /Encap \(vlan-110\) is already in use by Prod:Shop:Web;/.test(enc.descr), '同一台 Leaf 上 vlan-110 已經給 EPG Web：App 的 static port 是 F0467 encap-already-in-use');
+    epg('App').paths.pop();
+    C.swProfiles.find((x) => x.name === 'LEAF102_SWP').ifps = []; re();
+    ok(A().faults.length === 2 && A().faults.every((f) => /invalid-path/.test(f.descr)), 'switch profile 拿掉 interface profile：Leaf-102 上兩個 EPG 的 static port 都是 F0467 invalid-path');
+    C.swProfiles.find((x) => x.name === 'LEAF102_SWP').ifps = ['LEAF102_IFP'];
+    T.vrfs[0].enforce = false; re();
+    const u = tx('web1', '10.10.20.11');
+    ok(u.ok && u.log.some((l) => /VRF Prod:Prod_VRF 是 unenforced，不檢查 contract/.test(l.text)), 'VRF 改成 unenforced：沒有 contract 也通（ping）');
+    T.vrfs[0].enforce = true; epg('App').prov.push('web-to-app');
+    s.cables = s.cables.filter((c) => !((c.a.dev === 'lf1' && c.a.port === 'Eth1/49') || (c.b.dev === 'lf1' && c.b.port === 'Eth1/49'))); re();
+    const v = tx('web1', '10.10.20.11', 'tcp', 8080), dt = sh('lf1', 'show isis dteps vrf overlay-1');
+    ok(v.ok && v.log.some((l) => /經過 Spine-202 送過去/.test(l.text)) && ev().endsWith('1111'), 'Leaf-101 到 Spine-201 的線拔掉：改走 Spine-202，照樣通');
+    s.cables = s.cables.filter((c) => !((c.a.dev === 'lf1' && c.a.port === 'Eth1/50') || (c.b.dev === 'lf1' && c.b.port === 'Eth1/50'))); re();
+    const x = tx('web1', '10.10.20.11', 'tcp', 8080);
+    ok(/10\.0\.\d+\.\d+ +SPINE/.test(dt) && !x.ok, 'Leaf-101 兩條往 Spine 的線都拔掉：到 Leaf-102 的端點不通');
   }
 }
 

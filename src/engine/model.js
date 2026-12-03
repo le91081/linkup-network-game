@@ -318,6 +318,20 @@ export const CATALOG = {
     kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 9332C',
     tagline: 'Spine / 核心交換器 · 32×100G QSFP28', ports: [...seq(32, (i) => qsfp('Eth1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
   },
+  // Cisco ACI：同樣的 Nexus 跑 ACI 的軟體（不是 NX-OS）。Tenant、EPG、access policy 都在 APIC 上設定，交換器上只能查看（engine/aci.js）
+  n93180aci: {
+    kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 93180YC-FX（ACI Leaf）', aci: 'leaf',
+    tagline: 'ACI 的 Leaf · 48×25G SFP28 + 6×100G QSFP28 · 設定都在 APIC',
+    ports: [...seq(48, (i) => sfp('Eth1/' + i)), ...seq(6, (i) => qsfp('Eth1/' + i), 49), rj('mgmt0', 'mgmt0', { mgmt: true })],
+  },
+  n9332aci: {
+    kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 9332C（ACI Spine）', aci: 'spine',
+    tagline: 'ACI 的 Spine · 32×100G QSFP28 · COOP 的端點資料庫與 proxy', ports: [...seq(32, (i) => qsfp('Eth1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
+  },
+  apic: {
+    kind: 'host', shape: 'rack1u', vendor: 'Cisco', title: 'Cisco APIC（APIC-SERVER-M3）',
+    tagline: 'ACI 的控制器 · UCS C220 M5 · VIC 1455 接到 Leaf', ports: [sfp('eth2-1', 'VIC 1'), sfp('eth2-2', 'VIC 2')],
+  },
   n9364: {
     kind: 'l3switch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco Nexus 9364C-GX',
     tagline: 'AI 後端的 Leaf / Spine · 64×100G QSFP28 · 支援動態負載平衡 (DLB)', ports: [...seq(64, (i) => qsfp('Eth1/' + i)), rj('mgmt0', 'mgmt0', { mgmt: true })],
@@ -490,6 +504,8 @@ export function makeDevice(model, id, o = {}) {
       // Juniper EX：設定用 Junos 的 set / commit（engine/junos.js），出廠所有的埠在 default VLAN、開著 RSTP
       if (m.junos) d.junos = { active: [...JUNOS_DEFAULT], candidate: null, commits: [] };
       // UCS 的 Fabric Interconnect：end-host mode 不跑 STP；FC 埠是 NPV 的上行（不是乙太網路的埠）
+      // ACI 的 Leaf 與 Spine：不跑 STP；VLAN、埠、閘道都由 APIC 算繪（engine/aci.js 的 aciApply）
+      if (m.aci) { d.sw.stp.on = false; d.aciNode = m.aci; }
       if (m.ucsfi) { d.sw.stp.on = false; d.fc = { ...newFcSw(d.ports), npv: true, fi: true }; for (const p of d.ports.filter((x) => x.fc)) delete d.sw.ports[p.id]; d.ucsFabric = 'A'; }
       // 帶外管理埠：Routed、在管理用的 VRF 裡（Catalyst 9300 的 Gi0/0 在 Mgmt-vrf；Nexus 的 mgmt0 在 vrf context management）
       for (const p of d.ports.filter((x) => x.mgmt)) {
