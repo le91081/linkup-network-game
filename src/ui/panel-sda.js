@@ -4,13 +4,11 @@ import { h, button } from './dom.js';
 import { note, cardHead, badge, sel } from './form.js';
 import { fmtIp } from '../engine/ip.js';
 import { hostName } from '../engine/ios.js';
-import { rolesOf, roleText, provision, deployPolicy, onboardPort } from '../engine/sdafab.js';
-
-const polKey = (P) => JSON.stringify(P.map((x) => [x.from, x.to, x.act]).sort());
+import { rolesOf, roleText, provision, deployPolicy, onboardPort, policyDirty } from '../engine/sdafab.js';
 
 export function sdaTab(ctx, body) {
   const { app, state, dev } = ctx, C = dev.dnac, F = C.fabric;
-  const ui = ((app.sdaUi ||= {})[dev.id] ||= { out: null, pol: null, port: { dev: F.edges[0], port: '', pool: F.pools[0] ? F.pools[0].name : '' } });
+  const ui = ((app.sdaUi ||= {})[dev.id] ||= { out: null, port: { dev: F.edges[0], port: '', pool: F.pools[0] ? F.pools[0].name : '' } });
   const S = state.rt.sda || { nodes: {}, regs: {} };
   const done = () => { ctx.commit(true); };
   body.append(h('p', { class: 'tip', text: 'SD-Access 的 fabric 由 Catalyst Center 佈建：每台節點的 LISP、VXLAN、anycast gateway、群組政策都是控制器組出來、用 SSH 推下去的。改設定請在這裡改、再佈建；直接用 CLI 改的（out-of-band）控制器不知道，下次佈建也會被蓋掉。' }));
@@ -60,10 +58,9 @@ export function sdaTab(ctx, body) {
   body.append(ho);
 
   // ── Group-Based Access Control：來源 → 目的 的矩陣 ──
-  ui.pol ||= polKey(F.policy);
-  const dirty = polKey(F.policy) !== ui.pol;
+  const dirty = policyDirty(F);
   const cell = (from, to) => F.policy.find((x) => x.from === from.name && x.to === to.name);
-  const gbac = h('div', { class: 'card sda-gbac' }, cardHead('Group-Based Access Control', dirty ? badge('off', '有還沒部署的變更') : badge('on', '已部署')));
+  const gbac = h('div', { class: 'card sda-gbac' }, cardHead('Group-Based Access Control', !dirty ? badge('on', '已部署') : badge('off', F.polDep === null ? '上次部署沒有每台都成功' : '有還沒部署的變更')));
   const grid = h('div', { class: 'sda-matrix', style: { gridTemplateColumns: `auto repeat(${F.groups.length}, minmax(90px, 1fr))` } },
     h('span', { class: 'muted sda-corner', text: '來源 ↓ / 目的 →' }), F.groups.map((g) => h('b', { class: 'mono', text: `${g.name} (${g.sgt})` })));
   for (const from of F.groups) {
@@ -77,7 +74,7 @@ export function sdaTab(ctx, body) {
     }
   }
   gbac.append(grid, note('muted', '政策有方向：來源群組的端點送給目的群組的端點時，在出口的 edge 檢查。沒有寫的格子照預設（Permit IP）。'),
-    h('div', { class: 'ans-bar' }, button('部署政策', { ic: 'play', kind: 'primary', small: true, onclick: () => { ui.out = { title: '部署群組政策', rows: deployPolicy(state, dev) }; ui.pol = polKey(F.policy); done(); } })));
+    h('div', { class: 'ans-bar' }, button('部署政策', { ic: 'play', kind: 'primary', small: true, onclick: () => { ui.out = { title: '部署群組政策', rows: deployPolicy(state, dev) }; done(); } })));
   body.append(gbac);
 
   // ── Virtual Network 與 IP pool ──

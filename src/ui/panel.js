@@ -68,6 +68,7 @@ import { sdaTab } from './panel-sda.js';
 import { apicTab, buildApicCli, buildAciCli } from './panel-aci.js';
 import { fiConsoleTab, buildImmCli, isightTab, immServerCard } from './panel-imm.js';
 import { isBlade } from '../engine/ucs.js';
+import { isImmServer } from '../engine/imm.js';
 import { isNd } from '../engine/nd.js';
 import { hasFc, isArray } from '../engine/fc.js';
 import { isIos, iosDirty, saveStartup } from '../engine/ios.js';
@@ -204,8 +205,13 @@ function hostNet(ctx, body) {
     field('預設閘道', inp(ctx, ...bind(i, 'gateway'), { ph: '選填', check: isIp })),
     field('DNS 伺服器', inp(ctx, ...bind(i, 'dns'), { ph: '選填', check: isIpList })));
   const modeSeg = (i) => seg(ctx, ...bind(i, 'mode'), [['dhcp', '自動取得 (DHCP)'], ['static', '手動設定']]);
+  // UCS 的刀鋒與 Intersight 管的伺服器：作業系統的位址跟著服務設定檔的 vNIC 走（每次計算都重新放到 vNIC 現在用的那一條線上），這裡只能看
+  const osOnly = isBlade(dev) || isImmServer(dev);
+  if (osOnly) body.append(note('muted', '這台伺服器的位址設定在它自己的作業系統裡；走哪一條線由服務設定檔（Intersight 是 server profile）的 vNIC 決定（fabric、failover），vNIC 沒有路就沒有位址。'));
   for (const i of dev.ifaces) {
-    if (i.bind.t === 'wlan') {
+    if (osOnly) {
+      body.append(h('div', { class: 'card' }, cardHead(i.label, linkBadge(ctx, i.bind.port)), kv('作業系統的位址', i.ip ? `${i.ip} / ${i.mask}${i.gateway ? `，閘道 ${i.gateway}` : ''}` : '（沒有：這條線上沒有可以用的 vNIC）'), macLine(ctx, i)));
+    } else if (i.bind.t === 'wlan') {
       body.append(h('div', { class: 'card' }, cardHead('Wi-Fi', X.assocBadge(ctx, i)), X.wifiPicker(ctx, i), X.wifiSignal(ctx, i), modeSeg(i), ipFields(i), ifaceNote(ctx, i), M.hostV6(ctx, i), macLine(ctx, i)));
     } else {
       body.append(h('div', { class: 'card' }, cardHead(i.label, linkBadge(ctx, i.bind.port)), modeSeg(i), ipFields(i), ifaceNote(ctx, i),

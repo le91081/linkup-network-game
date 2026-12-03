@@ -305,6 +305,20 @@ export function aciZoning(state, leaf, src, dst, pkt) {
       }
     }
   }
+  // 反方向（provider → consumer）：subject 預設 Apply Both Directions + Reverse Filter Ports，另外裝一條 uni-dir-ignore 的規則，filter 的來源埠與目的埠對調。
+  // 回應的封包不用查（pkt.reply）；provider 自己發起的新連線，只有 filter 沒有指定埠（IP 全部、ICMP、不限埠的 TCP / UDP）時才符合
+  for (const cn of (se && se.prov) || []) {
+    if (!((de && de.cons) || []).includes(cn)) continue;
+    const ct = T.contracts.find((x) => x.name === cn);
+    if (!ct) continue;
+    for (const sj of ct.subjects) {
+      for (const fn of sj.filters) {
+        const F = fn === 'default' ? { name: 'default', entries: [{ name: 'default', proto: 'unspecified' }] } : T.filters.find((x) => x.name === fn);
+        const en = F && F.entries.find((x) => (x.dport == null || x.dport === '') && entryMatch(x, pkt));
+        if (en) return { note: `ACI：${leaf.name} 的 zoning rule：sclass ${tag(src)} → dclass ${tag(dst)} 符合 contract ${cn} 反方向的規則（uni-dir-ignore：filter ${F.name} 的埠對調，${entryText(en)} 沒有指定埠，provider 發起的也符合），permit` };
+      }
+    }
+  }
   const why = `${leaf.name} 的 zoning rule：sclass ${tag(src)} → dclass ${tag(dst)} 沒有 contract 允許${pkt.proto === 'tcp' || pkt.proto === 'udp' ? `（${pkt.proto.toUpperCase()} ${pkt.dport}）` : pkt.proto === 'icmp' ? '（ICMP）' : ''}，符合 implicit deny（any_any_any(21)，deny,log）`;
   return { drop: `ACI：${why}`, deny: true };
 }

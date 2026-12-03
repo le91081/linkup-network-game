@@ -15,7 +15,8 @@ const ucsm = (s) => dev(s, 'fia').ucsm;
 function backupOk(s, type, label) {
   const u = ucsm(s), list = backupsOn(dev(s, 'bk'), 'UCS-TPE', type), ai = u.fw.ai;
   if (!list.length) return `備份伺服器上沒有 UCS-TPE 的 ${label} 備份`;
-  if (ai && !list.some(([, f]) => f.t < ai.at)) return `${label} 備份是升級開始之後才做的：要在 Auto Install 之前`;
+  // 先後用流水號比（暫停時間的時候，備份和 Install 可能在同一秒）
+  if (ai && !list.some(([, f]) => (f.ucs.seq != null && ai.seq != null ? f.ucs.seq < ai.seq : f.t < ai.at))) return `${label} 備份是升級開始之後才做的：要在 Auto Install 之前`;
   return true;
 }
 

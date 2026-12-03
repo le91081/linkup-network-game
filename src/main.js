@@ -45,7 +45,7 @@ function loadStore() {
 const app = {
   el: { stage: $('stage'), topbar: $('topbar'), mission: $('mission'), panel: $('panel'), console: $('console') },
   store: loadStore(),
-  level: null, levelIdx: 0, state: null,
+  level: null, levelIdx: 0, state: null, openSeq: 0,
   results: [], running: false, hintsShown: 0,
   selected: null, panelTab: {}, pinned: {}, adv: new Set(), termLog: {}, termHist: {}, refreshers: [],
 
@@ -60,13 +60,15 @@ const app = {
   /**
    * 關卡的內容還沒載入（延遲載入，見 levels/catalog.js）：先載入它所在的分塊，再做 fn。
    * 很快就好的話什麼都不顯示；超過 0.3 秒顯示「載入中」。載入失敗（例如離線而且快取裡沒有）說明原因：
-   * 瀏覽器會記住載入失敗的模組，同一個頁面再試也一樣，要重新整理
+   * 瀏覽器會記住載入失敗的模組，同一個頁面再試也一樣，要重新整理。
+   * 等待的時候又打開了別的關卡（openSeq 變了）：以最後一次為準，這一次就不打開
    */
   loadThen(lv, fn) {
+    const seq = ++app.openSeq;
     const slow = setTimeout(() => toast(`載入「${lv.title}」…`, 'info', 2000), 300);
-    return ensureLevel(lv).then(() => { clearTimeout(slow); return fn(); }, () => {
+    return ensureLevel(lv).then(() => { clearTimeout(slow); return seq === app.openSeq ? fn() : undefined; }, () => {
       clearTimeout(slow);
-      toast(`「${lv.title}」沒有載入成功：檢查網路連線之後重新整理頁面`, 'bad', 6000);
+      if (seq === app.openSeq) toast(`「${lv.title}」沒有載入成功：檢查網路連線之後重新整理頁面`, 'bad', 6000);
     });
   },
   /** 故障演練：meta = { base, count, seed, timed }。resume 是重新整理頁面後接著做 */
@@ -95,6 +97,7 @@ const app = {
 
   openLevel(lv, { fresh = false } = {}) {
     if (!isLoaded(lv)) return app.loadThen(lv, () => app.openLevel(lv, { fresh }));
+    app.openSeq++; // 還在等載入的關卡不再打開
     const idx = LEVELS.indexOf(lv);
     let st = null;
     let saved = !fresh && app.store.saves[lv.id];
@@ -114,6 +117,10 @@ const app = {
       level: lv, levelIdx: idx, state: st, results: [], running: false, selected: null,
       hintsShown: app.store.hints[lv.id] || 0, panelTab: {}, pinned: {}, adv: new Set(), termLog: {}, termHist: {}, refreshers: [],
       undoStack: [], redoStack: [], snap: snapOf(st), cliSess: {}, remote: {}, knownHosts: {}, conSeen: {}, capUi: {}, lastHops: [], t2: { z: 1, px: 0, py: 0 },
+      // 各個畫面的暫存（填到一半的表單、上次佈建或執行的結果、CLI 所在的模式）是這一次作答的，以設備 id 為鍵：
+      // 別關也有同名的設備，所以換關卡、重置都清掉
+      aciUi: {}, ucsUi: {}, sdaUi: {}, isightUi: {}, immMode: {}, dnacUi: {}, apiUi: {}, ansUi: {}, tfUi: {}, tfAsk: {}, pyUi: {},
+      cloudUi: {}, sdwUi: {}, pbrDraft: {}, certDraft: {}, dial: {}, caDrop: {},
     });
     app.store.last = lv.id;
     // 這一關的作答紀錄：實際花的時間、完整測試的次數、設定變更的次數（重置就重新開始）
@@ -553,6 +560,14 @@ function updateInsets() {
 }
 
 // ───────────── 啟動 ─────────────
+// 延遲載入：關卡的檔案各自是動態 import（同一章打包成一個分塊，見 vite.config.js）。
+// 先載入要打開的那一關所在的分塊，其他章節等畫面閒下來再在背景載入。
+// 要在場景與鍵盤、滑鼠的處理裝上去之前等：等待的時候還沒有關卡（app.state 是 null），不能有事件進來
+setLevelFiles(import.meta.glob(['./levels/*.js', '!./levels/index.js', '!./levels/catalog.js', '!./levels/manifest.js', '!./levels/util.js']));
+{
+  const want = app.store.last === 'drill' && app.store.drill ? app.store.drill.base : app.store.last;
+  await ensureLevel(LEVELS.find((l) => l.id === want) || LEVELS[0]).catch(() => { /* 打開時會再試一次並說明 */ });
+}
 for (const k of ['topbar', 'mission', 'panel', 'console']) app.el[k].classList.add('glass');
 app.con = hud.initConsole(app);
 app.scene = new Scene3D(app.el.stage, {
@@ -643,13 +658,6 @@ if (import.meta.env.PROD && import.meta.env.MODE !== 'artifact' && import.meta.e
   navigator.serviceWorker.register('./sw.js').catch(() => { /* 不能註冊（例如無痕模式）：照常線上使用 */ });
 }
 
-// 延遲載入：關卡的檔案各自是動態 import（同一章打包成一個分塊，見 vite.config.js）。
-// 先載入要打開的那一關所在的分塊，其他章節等畫面閒下來再在背景載入
-setLevelFiles(import.meta.glob(['./levels/*.js', '!./levels/index.js', '!./levels/catalog.js', '!./levels/manifest.js', '!./levels/util.js']));
-{
-  const want = app.store.last === 'drill' && app.store.drill ? app.store.drill.base : app.store.last;
-  await ensureLevel(LEVELS.find((l) => l.id === want) || LEVELS[0]).catch(() => { /* 打開時會再試一次並說明 */ });
-}
 if (app.store.last === 'sandbox') app.openSandbox();
 else if (app.store.last === 'drill' && app.store.drill) app.openDrill(app.store.drill, { resume: true });
 else if (/^custom-/.test(app.store.last || '')) {

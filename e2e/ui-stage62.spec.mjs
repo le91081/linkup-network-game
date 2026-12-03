@@ -77,3 +77,18 @@ test('有一章的分塊載入失敗（離線而且快取裡沒有）：說明�
   expect(page.errors.filter((e) => !/Failed to load resource|ERR_FAILED/.test(e))).toEqual([]);
   page.errors.length = 0;
 });
+
+test('等待載入的時候又打開了別的關卡：以最後一次為準，晚到的分塊不會把畫面換掉', async ({ page }) => {
+  const g = await gate(page, { hold: (ch) => ch === 22 });
+  await page.goto('/?profile=e2e');
+  await started(page);
+  await closeDialog(page);
+  await page.evaluate(() => { const app = window.linkup; app.openLevel(app.levels.find((l) => l.chapter === 22)); });
+  await expect.poll(() => g.seen.includes(22)).toBe(true);
+  await page.evaluate(() => { const app = window.linkup; app.openLevel(app.levels.find((l) => l.id === 'l02')); });
+  await expect(page.locator('#topbar')).toContainText('1-2');
+  g.release();
+  expect(await page.evaluate(() => window.linkup.ready)).toBe(true);
+  expect(await page.evaluate(() => window.linkup.level.id)).toBe('l02');
+  await expect(page.locator('#topbar')).toContainText('1-2');
+});

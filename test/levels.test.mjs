@@ -9335,7 +9335,7 @@ console.log('\nCisco SD-Access：LISP 註冊、map-cache 與 PETR、VXLAN 帶 SG
   const sim = await import('../src/engine/sim.js');
   const { iosSession, runningConfig } = await import('../src/engine/ios.js');
   const { iosRun } = await import('../src/ui/cli.js');
-  const { provision, deployPolicy, onboardPort, fabricConfig } = await import('../src/engine/sdafab.js');
+  const { provision, deployPolicy, onboardPort, fabricConfig, policyDirty } = await import('../src/engine/sdafab.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
   const lv = LEVELS.find((x) => x.id === 'l228');
   const fresh = () => {
@@ -9394,6 +9394,23 @@ console.log('\nCisco SD-Access：LISP 註冊、map-cache 與 PETR、VXLAN 帶 SG
     const f = provision(s, ctl, 'e1');
     ok(lines.includes(' lisp mobility CORP_USERS-IPV4') && lines.includes('  use-petr 10.255.1.1') && f.status === 'FAILURE' && /SSH 連不到 10\.255\.1\.11/.test(f.detail),
       '佈建真的走網路：fusion 不再宣告共用服務的網段，Catalyst Center 用 SSH 連不到 edge，佈建失敗');
+  }
+  {
+    const { s, cli, ctl } = fresh();
+    provision(s, ctl, 'e2'); settle(s);
+    const d = transact(s, 'emp2', { proto: 'udp', dst: parseIp('10.90.0.10'), dport: 53 });
+    const mc = cli('e2', ['show lisp instance-id 4099 ipv4 map-cache']), bmc = cli('bdr', ['show lisp instance-id 4099 ipv4 map-cache']);
+    ok(d.ok && /^10\.64\.0\.0\/10, .*via map-reply, forward-native\n {2}Encapsulating to proxy ETR$/m.test(mc) && !/action: forward-native/.test(mc)
+      && /^10\.50\.0\.0\/24, .*via static-send-map-request\n {2}Negative cache entry, action: send-map-request$/m.test(bmc),
+    '15-8 map-cache：edge 的 Negative Map-Reply（10.64.0.0/10）照樣包給 proxy ETR（不是自己直接送）；border 上的 IP pool 是 static-send-map-request');
+    const F = ctl.dnac.fabric, d0 = policyDirty(F);
+    F.policy.push({ from: 'Contractors', to: 'Employees', act: 'deny' });
+    const d1 = policyDirty(F), r1 = deployPolicy(s, ctl), d2 = policyDirty(F);
+    F.policy.push({ from: 'Employees', to: 'Contractors', act: 'deny' });
+    cli('e2', ['configure terminal', 'interface Loopback0', 'shutdown', 'end']);
+    const r2 = deployPolicy(s, ctl), d3 = policyDirty(F);
+    ok(!d0 && d1 && r1.every((x) => x.status === 'SUCCESS') && !d2 && r2.some((x) => x.status === 'FAILURE') && d3 && F.polDep === null,
+      '群組政策的「已部署」記在 fabric 裡（跟著復原與存檔）：改了矩陣是還沒部署；有一台 edge 部署失敗也不算部署完成');
   }
 }
 
@@ -9466,6 +9483,16 @@ console.log('\nCisco ACI：Fabric Membership、access policy 與 F0467、EPG 與
     s.cables = s.cables.filter((c) => !((c.a.dev === 'lf1' && c.a.port === 'Eth1/50') || (c.b.dev === 'lf1' && c.b.port === 'Eth1/50'))); re();
     const x = tx('web1', '10.10.20.11', 'tcp', 8080);
     ok(/10\.0\.\d+\.\d+ +SPINE/.test(dt) && !x.ok, 'Leaf-101 兩條往 Spine 的線都拔掉：到 Leaf-102 的端點不通');
+  }
+  {
+    // subject 預設兩個方向（Apply Both Directions + Reverse Filter Ports）：filter 沒有指定埠時，provider 發起的也符合反方向的規則
+    const { tx, reg, re, C, T, epg } = fresh();
+    reg(); C.vlanPools[0].blocks[0].to = 199; epg('App').prov.push('web-to-app'); re();
+    const back = tx('app1', '10.10.10.11'), backTcp = tx('app1', '10.10.10.11', 'tcp', 8080);
+    T.contracts[0].subjects[0].filters = ['default']; re();
+    const back2 = tx('app1', '10.10.10.11'), fwd = tx('web1', '10.10.20.11');
+    ok(!back.ok && /implicit deny/.test(back.reason) && !backTcp.ok && back2.ok && back2.log.some((l) => /反方向的規則（uni-dir-ignore/.test(l.text)) && fwd.ok,
+      'filter 有指定埠（tcp-8080）：App 主動連 Web 被擋（ping、TCP 8080 都是）；filter 換成 default：反方向的規則也放行 provider 發起的 ping');
   }
 }
 
@@ -9572,6 +9599,21 @@ console.log('\nUCS 的維運：備份與 Password Encryption Key、Auto Install 
     const go = (n) => advance(s, n);
     return { s, dom, u, ev, ping, bk, fix, go };
   };
+  {
+    // 暫停時間的時候：備份和 Install 可能在同一秒，要照做的先後判斷
+    const a = fresh();
+    a.u.backup.pek = true;
+    a.bk('full-state'); a.bk('config-all');
+    const st = F.startInfra(a.s, a.dom, '4.3(4c)');
+    const first = evaluate(a.s, lv.objectives);
+    const b = fresh();
+    b.u.backup.pek = true;
+    F.startInfra(b.s, b.dom, '4.3(4c)');
+    b.bk('full-state');
+    const late = evaluate(b.s, lv.objectives);
+    ok(st.ok && first[1].pass && first[2].pass && !late[1].pass,
+      '4-14：同一秒先備份再 Install 算是升級前的備份；先 Install 再備份不算（用流水號比先後，不看時間）');
+  }
   {
     const { s, dom, u, ev, bk } = fresh();
     const ch4 = LEVELS.filter((l) => l.chapter === 4), ev0 = ev();

@@ -437,8 +437,10 @@ export function lispShow(state, d, what, arg) {
     const o = [`LISP IPv4 Mapping Cache for LISP 0 EID-table ${vrfLbl} (IID ${arg}), ${rs.length + nmr.length} entries`, ''];
     const def = rs.find((r) => r.sda.petr);
     if (def) o.push(`0.0.0.0/0, uptime: 4d03h, expires: 00:11:31, via map-reply, unknown-eid-forward`, '  action: send-map-request + Encapsulating to proxy ETR', '  PETR         Uptime  State  Pri/Wgt  Encap-IID  Metric', `  ${pad(fmtIp(def.sda.rloc), 13)}4d03h   up     10/10    -          0`);
-    for (const x of nmr) o.push(`${fmtIp(x.net)}/${x.bits}, uptime: 00:00:03, expires: 00:14:56, via map-reply, forward-native`, '  Negative cache entry, action: forward-native');
-    for (const r of rs.filter((x) => x.sda.pool)) o.push(`${fmtIp(r.net)}/${r.bits}, uptime: 4d03h, expires: never, via dynamic-EID, send-map-request`, '  Negative cache entry, action: send-map-request');
+    // Negative Map-Reply：fabric 裡沒有這段位址。有 use-petr 的 edge 照樣包 VXLAN 送給 border（不是自己用 underlay 直接送）
+    for (const x of nmr) o.push(`${fmtIp(x.net)}/${x.bits}, uptime: 00:00:03, expires: 00:14:56, via map-reply, forward-native`, def ? '  Encapsulating to proxy ETR' : '  Negative cache entry, action: forward-native');
+    // border 上 fabric 的 IP pool（control plane 的 eid-record）：要查了才知道在哪一台 edge 後面
+    for (const r of rs.filter((x) => x.sda.pool)) o.push(`${fmtIp(r.net)}/${r.bits}, uptime: 4d03h, expires: never, via static-send-map-request`, '  Negative cache entry, action: send-map-request');
     for (const r of rs.filter((x) => !x.sda.petr && !x.sda.pool)) o.push(`${fmtIp(r.net)}/32, uptime: 06:11:42, expires: 17:48:17, via map-reply, complete`, '  Locator        Uptime    State  Pri/Wgt  Encap-IID', `  ${pad(fmtIp(r.sda.rloc), 15)}06:11:42  up     10/10    -`);
     if (!rs.length) o.push(R.sessions.some((s) => s.up) ? '（還沒有任何項目）' : '（和 map-resolver 沒有 LISP session：show lisp session）');
     return o;

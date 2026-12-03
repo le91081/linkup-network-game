@@ -6,6 +6,7 @@
 //   vns: [{ name, iid }],
 //   pools: [{ name, vn, net（10.50.0.0/24）, gw, vlan, l2, group }],           每個 pool 在每台 edge 上都是一個 VLAN 介面（anycast gateway）
 //   groups: [{ name, sgt }], policy: [{ from, to, act: 'deny' | 'permit' }],   群組之間的政策（沒寫的照預設放行）
+//   polDep: 上次每台 edge 都部署成功的矩陣（polKey；null 是上次有失敗的）
 //   ports: [{ dev, port, pool }],                                                Host Onboarding：每個埠接哪一個 pool
 //   handoff: { dev, port, vn, vlan, ip, mask, peer },                            border 往 fusion router 的交接（IP transit：每個 VN 一個 VLAN 介面，走 trunk）
 //   deployed: { 設備: { t, status, detail } }
@@ -100,14 +101,21 @@ export function provision(state, ctl, id, lines) {
   return res;
 }
 
-/** 群組政策部署到每一台 edge（先清掉舊的 permissions，再推新的） */
+/** 政策矩陣的內容（比對「現在的矩陣」和「上次部署成功的」用） */
+export const polKey = (P) => JSON.stringify(P.map((x) => [x.from, x.to, x.act]).sort());
+/** 矩陣有沒有還沒部署（或上次沒有每台都部署成功）的變更。F.polDep 記在 fabric 裡：跟著復原、存檔走 */
+export const policyDirty = (F) => polKey(F.policy) !== (F.polDep ?? polKey([]));
+
+/** 群組政策部署到每一台 edge（先清掉舊的 permissions，再推新的）。每台都成功才算部署完成 */
 export function deployPolicy(state, ctl) {
   const F = ctl.dnac.fabric;
-  return F.edges.map((id) => {
+  const rows = F.edges.map((id) => {
     const d = state.devices[id], old = (d && d.cts && d.cts.perms) || [];
     const clear = old.map((p) => `no cts role-based permissions from ${p.from} to ${p.to}`);
     return { dev: id, ...provision(state, ctl, id, [...clear, ...policyLines(F)]) };
   });
+  F.polDep = rows.every((x) => x.status === 'SUCCESS') ? polKey(F.policy) : null;
+  return rows;
 }
 
 /** Host Onboarding：某個埠改接另一個 pool（Catalyst Center 存檔時就推下去） */

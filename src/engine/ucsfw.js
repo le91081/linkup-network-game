@@ -9,6 +9,7 @@
 //   backup: { pek（Password Encryption Key 有沒有設定）, jobs: [{ type, host, file, user, status, msg, at }] }
 //   watch: { from }（監看用的主機：升級或伺服器重新開機的期間，從這裡 ping 每個服務設定檔的位址；不通就記進 outages）
 //   outages: [{ sp, ip, at, during, why }]
+//   opSeq：備份與 Auto Install 共用的流水號（同一秒做的也分得出先後，例如暫停時間的時候）
 // FI 自己：d.ucsFw 是正在跑的版本。
 //
 // Auto Install 的順序（Install Infrastructure Firmware）：UCS Manager 先升級 → subordinate FI 啟用新版、自己重新開機 →
@@ -25,6 +26,7 @@ const domsOf = (state) => Object.values(state.devices).filter((d) => isFi(d) && 
 const other = (f) => (f === 'A' ? 'B' : 'A');
 export const leadOf = (dom) => dom.ucsm.lead || 'A';
 const say = (u, state, text) => { (u.fw.log ||= []).push({ at: state.clock || 0, text }); };
+const nextSeq = (u) => (u.opSeq = (u.opSeq || 0) + 1);
 
 /** 開始 Auto Install（Install Infrastructure Firmware）：subordinate 先啟用新版、自己重新開機 */
 export function startInfra(state, dom, ver) {
@@ -37,7 +39,7 @@ export function startInfra(state, dom, ver) {
   const down = state.down || {};
   if (Object.values(fis).some((x) => down[x.id] || ((state.rt || {}).booting || {})[x.id])) return { ok: false, why: '有一台 FI 沒有在運作：兩台都正常才能開始' };
   const sub = fis[other(leadOf(dom))];
-  fw.ai = { to: ver, step: 'sub', seen: false, at: state.clock || 0, from: sub.ucsFw };
+  fw.ai = { to: ver, step: 'sub', seen: false, at: state.clock || 0, seq: nextSeq(u), from: sub.ucsFw };
   say(u, state, `Auto Install：UCS Manager 已經升級到 ${ver}；subordinate ${sub.name} 啟用 ${ver}，自動重新開機`);
   markReboot(state, sub.id);
   return { ok: true, why: `開始升級：${sub.name}（subordinate）先重新開機，大約十分鐘；回來之後到 Pending Activities 確認 primary 的重新開機` };
@@ -155,7 +157,7 @@ export function runBackup(state, dom, o, transfer) {
   if (!fi || (state.down || {})[fi.id]) return fail('primary FI 沒有在運作');
   fi.srcIf = { ...(fi.srcIf || {}), scp: 'mgmt0' }; // FI 的檔案傳輸都從 mgmt0 出去
   const r = transfer(state, fi.id, { proto: 'scp', server: ip, file: job.file, dir: 'put', bytes: SIZE[o.type], user: o.user, pass: o.pass,
-    put: { size: SIZE[o.type], md5: '', kind: 'backup', ucs: { type: o.type, domain: u.domain, ver: fi.ucsFw || '', preserve: !!o.preserve } } });
+    put: { size: SIZE[o.type], md5: '', kind: 'backup', ucs: { type: o.type, domain: u.domain, ver: fi.ucsFw || '', preserve: !!o.preserve, seq: nextSeq(u) } } });
   if (!r.ok) return fail(`End Point Timed Out: Check for IP, Password, Space or Access Related Issues —— ${r.reason}`);
   job.status = 'Success'; job.msg = `${BACKUP_TYPES.find((t) => t[0] === o.type)[1]} 備份傳到 ${r.srv.name}:${job.file}（${Math.round(SIZE[o.type] / 1024)} KB）`;
   return { ok: true, why: job.msg };
