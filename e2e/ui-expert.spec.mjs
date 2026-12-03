@@ -66,7 +66,9 @@ test('證照地圖：七張證照排成兩列，CCNP / CCIE 的條目對應到�
   await expect(dlg.locator('.crow', { hasText: 'VXLAN EVPN' }).locator('.lvchip', { hasText: '21-4' })).toHaveCount(1);
   await expect(dlg.locator('.crow', { hasText: 'Fibre Channel' }).locator('.lvchip', { hasText: '4-11' })).toHaveCount(1);
   await expect(dlg.locator('.crow', { hasText: 'UCS 刀鋒機箱' }).locator('.lvchip', { hasText: '4-12' })).toHaveCount(1);
-  await expect(dlg.locator('.crow', { hasText: 'ACI 的概念' })).toHaveClass(/none/); // ACI 還沒有關卡
+  await expect(dlg.locator('.crow', { hasText: 'ACI 的概念' }).locator('.lvchip', { hasText: '21-10' })).toHaveCount(1);
+  await expect(dlg.locator('.crow', { hasText: '韌體與軟體更新' }).locator('.lvchip', { hasText: '4-14' })).toHaveCount(1);
+  await expect(dlg.locator('.crow', { hasText: '運算的設定管理' }).locator('.lvchip', { hasText: '4-14' })).toHaveCount(1);
   await tabs.filter({ hasText: 'CCIE' }).click();
   await expect(dlg.locator('.chapter')).toHaveCount(5);
   expect(await scan(page, '#modal-root', '證照地圖')).toEqual([]);

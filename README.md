@@ -10,7 +10,7 @@ npm install
 npm run dev      # http://localhost:5173
 npm test         # 引擎測試：每一關的參考解法、負面案例、題庫與知識庫的資料
 npm run lint     # ESLint
-npm run test:e2e # Playwright：在真的瀏覽器裡操作一輪（約 9 分鐘，用電腦上已安裝的 Chrome）
+npm run test:e2e # Playwright：在真的瀏覽器裡操作一輪（約 11 分鐘，用電腦上已安裝的 Chrome）
 npm run build    # 輸出到 dist/
 ```
 
