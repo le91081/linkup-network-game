@@ -36,6 +36,7 @@ import { prepDtp, prepLag, prepPhysical, prepStp, prepStpTimers, prepVoice, stpT
 import { prepTunnels } from './sim/tunnels.js';
 import { prepNve, isNvePort, nvePortUp } from './vxlan.js';
 import { computeSdwan } from './csdwan.js';
+import { computeSda } from './sda.js';
 import { sessionTtl } from './sim/forward.js';
 import { scriptTick } from './script.js';
 import { prepHa, haIdle, haMacs } from './ha.js';
@@ -327,6 +328,7 @@ function computePass(state, auth) {
   prepTunnels(state);
   prepNve(state); // VXLAN：路由算好了才知道每台 VTEP 到不到得了對端
   computeSdwan(state); // Cisco SD-WAN：控制連線、BFD、OMP 的路由（underlay 的路由算好之後）
+  computeSda(state); // SD-Access：LISP 的 session、註冊、map-cache（underlay 的路由算好之後）
   // 介面斷線時，從那個介面學到的 ARP 項目會被清掉
   for (const d of devs) {
     const cache = state.dyn.arp[d.id];

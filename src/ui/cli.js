@@ -3,6 +3,7 @@ import { esOf, esMembers } from '../engine/vpc.js';
 import { macsecSummaryLines, mkaSessionLines, sgtMapLines, permLines, counterLines } from '../engine/cts.js';
 import { showTelTransport, showTelCollector, telLines } from '../engine/nxtel.js';
 import { sdwShow } from '../engine/csdwan.js';
+import { lispShow, deviceTracking } from '../engine/sda.js';
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, parseMask, netOf } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, net6 } from '../engine/ip6.js';
@@ -1006,6 +1007,11 @@ const SHOW = {
   'show system config reload-pending': (st, d) => showReloadPending(st, d),
   'show system mode': (st, d) => showSystemMode(st, d),
   'show nve peers': (st, d) => showNvePeers(st, d),
+  // SD-Access 的 LISP
+  'show lisp session': (st, d) => lispShow(st, d, 'session'),
+  'show lisp site': (st, d) => lispShow(st, d, 'site'),
+  'show lisp service ipv4 statistics': (st, d) => lispShow(st, d, 'statistics'),
+  'show device-tracking database': (st, d) => deviceTracking(st, d),
   // Cisco SD-WAN 的 WAN Edge
   'show sdwan control connections': (st, d) => sdwShow(st, d, 'control connections'),
   'show sdwan control connection-history': (st, d) => sdwShow(st, d, 'control connection-history'),
@@ -1484,7 +1490,7 @@ function ribOf(d, vrf = '') {
 }
 const routeTail = (st, r) => {
   if (r.type === 'C' || r.type === 'L') return `is directly connected, ${longIf(r.iface.label)}`;
-  if (r.null0) return r.type === 'S' ? 'is directly connected, Null0' : `is a summary, ${rtAge(st, r)}, Null0`; // 丟棄路由
+  if (r.null0 && r.type !== 'l') return r.type === 'S' ? 'is directly connected, Null0' : `is a summary, ${rtAge(st, r)}, Null0`; // 丟棄路由
   const m = `[${r.ad}/${r.metric}] via ${fmtIp(r.via)}`;
   if (r.type === 'O') return `${m}, ${rtAge(st, r)}, ${longIf(r.iface.label)}`;
   if (r.type === 'E') return `[${r.ad}/${r.real ?? r.metric}] via ${fmtIp(r.via)}, ${rtAge(st, r)}, ${longIf(r.iface.label)}`; // variance 的路：路由表照最佳的分流，顯示自己的 metric
@@ -1492,6 +1498,8 @@ const routeTail = (st, r) => {
   if (r.type === 'B' && r.leakVrf && r.via == null) return `is directly connected, ${rtAge(st, r)}, ${longIf(r.iface.label)}`;
   if (r.type === 'B') return `[${r.ad}/${r.metric}] via ${fmtIp(r.bnh ?? r.via)}${r.leakVrf ? ` (${r.leakVrf})` : ''}, ${rtAge(st, r)}${r.vx3 ? `, segid: ${r.vx3.vni}${r.vx3.asym ? ' (Asymmetric)' : ''} tunnelid: 0x${(r.vx3.nh >>> 0).toString(16)} encap: VXLAN` : ''}`; // BGP 的下一站要再查一次路由表（遞迴），所以不寫介面
   if (r.type === 'H') return `${m}, ${rtAge(st, r)}, ${longIf(r.iface.label)}`;
+  if (r.type === 'l' && r.null0) return `[${r.ad}/${r.metric}], ${rtAge(st, r)}, Null0`; // border：fabric 的 IP pool
+  if (r.type === 'l') return `[${r.ad}/${r.metric}] via ${fmtIp(r.sda.rloc)}, ${rtAge(st, r)}, LISP0.${r.sda.iid}`; // SD-Access：LISP 的 map-cache
   if (r.type === 'm') return `[${r.ad}/${r.metric}] via ${r.sdw.sysIp}, ${rtAge(st, r)}, Sdwan-system-intf`; // SD-WAN 的 OMP：下一站是對面 Edge 的 system-ip
   if (r.type === 'R') return `${m}, ${hms(r.ripAge || 0)}, ${longIf(r.iface.label)}`; // RIP：距離上一次收到更新的時間（每 30 秒歸零）
   if (r.via == null && r.iface) return `is directly connected, ${longIf(r.iface.label)}`; // ip route … Tunnel0：只寫出口介面
@@ -2406,6 +2414,11 @@ function showOrPing(app, devId, line, print) {
   // show flow monitor <名稱> cache：Flexible NetFlow 的快取
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] === 'flow' && (tok[2] || '').length >= 3 && 'monitor'.startsWith(tok[2]) && tok[3] && (!tok[4] || 'cache'.startsWith(tok[4]))) {
     flowMonitorLines(st, d, line.trim().split(/\s+/)[3]).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre')); // 名稱分大小寫
+    return true;
+  }
+  // show lisp instance-id <IID> ipv4 map-cache | database
+  if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] === 'lisp' && /^instance-id$/i.test(tok[2] || '') && /^[0-9]+$/.test(tok[3] || '') && tok[4] === 'ipv4' && ['map-cache', 'database'].includes(tok[5])) {
+    lispShow(st, d, tok[5], tok[3]).forEach((l) => print(l, l.startsWith('（') || l.startsWith('  （') ? 'hint' : 'pre'));
     return true;
   }
   // show telemetry transport <n> [detail]

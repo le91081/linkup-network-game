@@ -24,6 +24,7 @@ import { CTS_PROMPT, CTS_HELP, CTS_UP, ctsCommands, ctsLines, ctsPortLines } fro
 import { TEL_PROMPT, TEL_HELP, TEL_UP, telCommands, telLines } from './nxtel.js';
 import { MS_PROMPT, MS_HELP, msCommands, msGlobalLines, msPortLines } from './nxmsite.js';
 import { SDW_PROMPT, SDW_HELP, SDW_UP, sdwCommands, sdwSystemLines, sdwLines } from './csdwan.js';
+import { LISP_PROMPT, LISP_HELP, LISP_UP, lispCommands, lispLines, lispIfLines, macOvLine } from './sda.js';
 import { NXE_PROMPT, NXE_HELP, nxeCommands, nxeLines } from './nxecmp.js';
 import { NXV_PROMPT, NXV_HELP, NXV_UP, nxvCommands, nxvFeatureOff, nveLines } from './nxvxlan.js';
 import { NXEV_PROMPT, NXEV_HELP, NXEV_UP, NXEV_EXIT, nxevCommands, evpnLines, bgpEvpnLines, nbrEvpnLines } from './nxevpn.js';
@@ -148,6 +149,7 @@ const PROMPT = {
   ...TEL_PROMPT,
   ...MS_PROMPT,
   ...SDW_PROMPT,
+  ...LISP_PROMPT,
   ...NXE_PROMPT,
   ...NXV_PROMPT,
   ...NXEV_PROMPT,
@@ -601,6 +603,7 @@ const HELP = {
   ...TEL_HELP,
   ...MS_HELP,
   ...SDW_HELP,
+  ...LISP_HELP,
   ...NXE_HELP,
   ...NXV_HELP,
   ...NXEV_HELP,
@@ -802,6 +805,8 @@ export function iosSession(getDev, getState, who = null) {
   const MS = msCommands({ dev, err, enter: (m, c) => enter(m, c), each: (fn) => each(fn) });
   // Cisco SD-WAN 的 WAN Edge：system、sdwan（指令表在 csdwan.js）
   const SDW = sdwCommands({ dev, err, S, enter: (m, c) => enter(m, c) });
+  // SD-Access 的 LISP（router lisp，Catalyst Center 推下來的那一份；指令表在 sda.js）
+  const LISP = lispCommands({ dev, err, S, enter: (m, c) => enter(m, c), each: (fn) => each(fn), colonMac });
   // NX-OS 的 ECMP：ip load-sharing 與 hardware profile dlb（指令表在 nxecmp.js）
   const NXE = nxeCommands({ dev, err, enter: (m, c) => enter(m, c) });
   // NX-OS 的維護模式（GIR）：system mode maintenance 與 BGP 的 isolate（指令表在 nxgir.js）
@@ -816,6 +821,7 @@ export function iosSession(getDev, getState, who = null) {
     ...NXQ.ifc,
     ...CTS.ifc,
     ...MS.ifc,
+    ...LISP.ifc,
     ...NXL3.svi.map(([pat, fn]) => [pat, () => each((t) => (t.iface && t.iface.bind.t === 'svi' ? fn(t.iface) : err(`${t.name} 不是 VLAN 介面：ip forward 用在 L3VNI 的那個 VLAN 介面上（interface vlan <編號>）`)))]),
     ...NXEV.svi.map(([pat, fn]) => [pat, () => each((t) => (t.iface && t.iface.bind.t === 'svi' ? fn(t.iface) : err(`${t.name} 不是 VLAN 介面：fabric forwarding mode anycast-gateway 要設在 interface vlan <編號> 底下`)))]),
     ['description <...>', ([t]) => each((x) => { if (x.pc) x.pc.desc = t; else if (x.iface) x.iface.desc = t; })],
@@ -1683,6 +1689,7 @@ export function iosSession(getDev, getState, who = null) {
     ...TEL.config,
     ...MS.config,
     ...SDW.config,
+    ...LISP.config,
     ...NXE.config,
     ...GIR.config,
     ...NXV.config,
@@ -3381,6 +3388,7 @@ export function iosSession(getDev, getState, who = null) {
     ...TEL.sub,
     ...MS.sub,
     ...SDW.sub,
+    ...LISP.sub,
     ...NXE.sub,
     ...NXV.sub,
     ...NXEV.sub,
@@ -5060,6 +5068,7 @@ export function iosSession(getDev, getState, who = null) {
     if (match(tok, 'exit') && (S.mode === 'nxbgpnbr' || S.mode === 'nxbgpaf')) { S.mode = 'bgp'; S.cur = null; return done(false); }
     if (match(tok, 'exit') && NXQ_UP[S.mode]) { const [pm, pc] = NXQ_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && CTS_UP[S.mode]) { const [pm, pc] = CTS_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
+    if (match(tok, 'exit') && LISP_UP[S.mode]) { const [pm, pc] = LISP_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && SDW_UP[S.mode]) { const [pm, pc] = SDW_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && TEL_UP[S.mode]) { const [pm, pc] = TEL_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
     if (match(tok, 'exit') && NXV_UP[S.mode]) { const [pm, pc] = NXV_UP[S.mode]; S.cur = pc(S.cur); S.mode = pm; return done(false); }
@@ -6111,7 +6120,7 @@ export function runningConfig(state, dev) {
   }
   for (const i of dev.ifaces.filter((x) => x.bind.t === 'svi')) {
     if (!i.ip && dev.kind === 'mswitch') continue;
-    o.push(`interface Vlan${i.bind.vlan}`, ...(i.desc ? [` description ${i.desc}`] : []), ...l3lines(i), ...((i.pvMap || []).length ? [` private-vlan mapping ${i.pvMap.join(',')}`] : []), ' no shutdown', '!');
+    o.push(`interface Vlan${i.bind.vlan}`, ...(i.desc ? [` description ${i.desc}`] : []), ...macOvLine(i), ...l3lines(i), ...lispIfLines(i), ...((i.pvMap || []).length ? [` private-vlan mapping ${i.pvMap.join(',')}`] : []), ' no shutdown', '!');
   }
   if (dev.kind === 'mswitch') {
     const mg = dev.ifaces.find((x) => x.id === 'mgmt');
@@ -6403,6 +6412,7 @@ export function runningConfig(state, dev) {
       ...(et != null && et !== 600 ? [` exec-timeout ${Math.floor(et / 60)} ${et % 60}`] : []), ...(m.vtyPriv != null ? [` privilege level ${m.vtyPriv}`] : []), ...(m.vtyPass ? [` password ${pw(m.vtyPass, m.vtyPassEnc ?? true)}`] : []),
       ...(dev.aaa && dev.aaa.on && (m.vtyAuthList || Object.keys(dev.aaa.authn || {}).length) ? (m.vtyAuthList ? [` login authentication ${m.vtyAuthList}`] : []) : [m.vtyLogin === 'local' ? ' login local' : m.vtyLogin === 'none' ? ' no login' : ' login']));
   }
+  o.push(...lispLines(dev)); // SD-Access：router lisp
   o.push(...sdwLines(dev)); // SD-WAN 的 WAN Edge：sdwan 區塊（tunnel-interface、omp）
   o.push('!', 'end');
   return o;

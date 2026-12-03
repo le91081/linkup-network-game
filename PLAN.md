@@ -9,8 +9,8 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 項目 | 現況 |
 | --- | --- |
-| 階段 | 第 19 節的 57 個階段全部完成，沒有排定中的工作 |
-| 內容 | 22 章 227 關、知識庫 203 則（12 類）、題庫 297 題、證照對照表 7 種 |
+| 階段 | 第 19 節的 58 個階段全部完成；第 21 節的設計正在依序實作 |
+| 內容 | 22 章 228 關、知識庫 203 則（12 類）、題庫 297 題、證照對照表 7 種 |
 | 測試 | 引擎測試、ESLint、775 個瀏覽器端測試全部通過 |
 | 還沒做的 | 集中在「還可以做的」；遊戲系統沒做完的部分暫停（⏸） |
 
@@ -59,22 +59,21 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 9. 高可用 | 16 | 0 | 0 | 0 |
 | 10. 時間、效能與流量 | 12 | 0 | 0 | 0 |
 | 11. 設備管理與維運 | 19 | 0 | 0 | 0 |
-| 12. 自動化、雲端與虛擬化 | 7 | 0 | 0 | 0 |
+| 12. 自動化、雲端與虛擬化 | 8 | 0 | 0 | 0 |
 | 13. 設備型錄 | 14 | 0 | 0 | 0 |
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
 | 15. 介面與體驗 | 13 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **232** | **0** | **0** | **5** |
+| **合計** | **233** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
 ## 還可以做的
 
-各節的表格只寫做了什麼；還沒做的集中在這裡。SD-Access、ACI、Intersight 與延遲載入的設計見第 21 節，正在依序實作。
+各節的表格只寫做了什麼；還沒做的集中在這裡。ACI、Intersight 與延遲載入的設計見第 21 節，正在依序實作。
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
-| 自動化、雲端與虛擬化 | SD-Access（控制層與資料層、與傳統園區的交界） | 對應 ENCOR 1.3 與 CCIE 2.1；知識庫已經有文章 |
 | 資料中心 | Intersight 與 UCS X 系列、ACI | UCS Manager 的刀鋒與服務設定檔（4-12）、VXLAN、EVPN（主機路由、ESI、multi-site）、L3VNI、Nexus Dashboard 已經有；這兩項是 DCCOR 2.3 與 ACI 的條目 |
 | 工程品質 | 依章節延遲載入 | 設計見第 21 節 |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
@@ -314,6 +313,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 設定檔與批次部署 | ✅ | Ansible：inventory、YAML、network_cli、cisco.ios 資源模組、ios_config / ios_command、--check、冪等；沒有 roles、Vault。Terraform：main.tf（HCL，aws_security_group 的 inline 規則）、init / validate / plan / apply（要回答 yes）、組態漂移 (drift)、import、apply -refresh-only、terraform.tfstate | 15-2、15-6、16-5、21-6 |
 | Python 腳本 | ✅ | 自動化工作站的「Python」分頁與 `python3`：Python 3 的子集（資料型態、流程、函式、例外、f-string、推導式），Traceback 照 Python 的格式；`requests` 真的走網路到 RESTCONF（SSLError、InsecureRequestWarning、XML 與 `.json()`、`raise_for_status()`、ConnectionError），`netmiko` 用 SSH 登入 IOS 下指令；`json`、`urllib.parse`、`re`。沒有 class、lambda、檔案 | 15-7 |
 | 控制器式網路 | ✅ | Catalyst Center：Token 驗證的北向 API、SNMP / SSH 輪詢的設備清單、AI 驅動的問題清單；範本（Velocity 變數、草稿與提交的版本、用 SSH 部署到選取的設備、每台的 SUCCESS / FAILURE 與失敗的那一行）；API 只能讀取，範本只能在圖形介面部署 | 15-3、15-5 |
+| SD-Access | ✅ | Catalyst 9300 的 `router lisp`（locator-set、`service ipv4`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）、anycast gateway（VLAN 介面的 `mac-address 0000.0c9f.f341` 與 `lisp mobility`）；edge 用 device-tracking 學到端點，經過 TCP 4342 的 session 向 control plane 註冊（金鑰不對是 Authentication failure、範圍外是 Not valid site eid prefix）；map-cache：查到是 complete、查不到先送 border（PETR）、Negative Map-Reply 是不重疊的最大區塊；VXLAN（UDP 4789，VNI 是 instance-id）帶著 SGT，在出口的 edge 照 `cts role-based permissions` 執行；border 的 IP pool 是 LISP 的 Null0 路由，交接 VLAN 接 fusion router；Catalyst Center 的「SD-Access」分頁：Fabric 的角色與狀態、重新佈建（SSH 推整份設定）、Host Onboarding、Group-Based Access Control 的矩陣。沒有 L2 的 instance-id、無線 fabric、ISE、per-VRF 的 eBGP 交接 | 15-8 |
 | 雲端 | ✅ | AWS 的 VPC：子網路與路由表、IGW 與彈性 IP、NAT 閘道、安全群組、網路 ACL、VGW 與站對站 VPN（路由傳播、下載設定檔）、應用程式負載平衡器（接聽器、目標群組、健康檢查要過目標的安全群組與網路 ACL、沒有健康的目標回 503）、多個 VPC：VPC peering（要對方接受、網段不能重疊、不能轉送）與 Transit Gateway（attachment、路由傳播、靜態路由） | 16-1 – 16-4 |
 | 虛擬化 | ✅ | VMware ESXi 主機：虛擬交換器、連接埠群組與 VLAN 標籤 (VST)、vmk0 管理介面、虛擬機器（虛擬網卡只能接主機的虛擬埠）、不送 DTP / BPDU；NIC teaming：vmnic0、vmnic1 兩張上行（依虛擬埠輪流分配、斷線自動改走另一張、Active / Standby、上行之間不轉送、從上行收到的廣播只交給固定走那張的 VM）；路由器的 VRF 見第 3 節；vMotion：其他的 VMkernel 介面卡（vmk1…：連接埠群組、IP、啟用 vMotion）、相容性檢查（兩台主機的 vMotion 介面卡用 TCP 8000 真的連一次、目的主機要有同名的連接埠群組與空的虛擬埠；只比對名稱、不比對 VLAN）、遷移時虛擬網卡接到目的主機同名的群組 →「虛擬機器」分頁；IP hash 的 teaming：vSwitch 的上行綁成一條靜態的 EtherChannel（標準 vSwitch 不會 LACP，交換器要 mode on），「上行」卡片選負載平衡；Distributed Switch 的 LACP LAG 沒有另外做 | 17-1、17-4、17-5、17-6 |
 | 容器 (Docker) | ✅ | Linux 主機上的 Docker：預設的 bridge 網路（docker0、veth、172.17.0.0/16）、`-p [位址:]主機埠:容器埠` 發佈（埠對錯會被重設、只綁 127.0.0.1 別台連不到、同一個埠不能發佈兩次）、改連接埠要重建容器；`docker ps / run / stop / start / rm / port / logs / inspect / images / network ls`、`ip addr` 看得到 docker0 與 veth；主機的「Docker」分頁。沒有自訂網路、Compose、volume | 17-3 |
@@ -406,7 +406,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 227 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 228 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
@@ -424,7 +424,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 12 語音與 QoS | 5 | 12-1 電話接上了，然後呢？、12-2 語音斷斷續續、12-3 新的 AP 怎麼插都不亮、12-4 專線一斷，電話就聽不清楚、12-5 監視器的錄影一卡一卡 |
 | 13 進階路由 | 15 | 13-1 誰當 DR？、13-2 10G 和 1G 一樣快？、13-3 分公司自成一區、13-4 兩家 ISP 都要用、13-5 併購的工廠只會靜態路由、13-6 備份走另一條線、13-7 分公司的路由表太大了、13-8 工廠接了一條供應商專線、13-9 兩個出口，同一個 AS、13-10 共用服務放在全域的路由表、13-11 分公司的 EIGRP 鄰居起不來，訊務都擠在 4G、13-12 舊工廠的 RIP：一半的機台連不到、13-13 總部的 IPTV，分公司看不到、13-14 分公司停電之後，總部到機房斷了三分鐘、13-15 換成 E-Tree 之後，分公司之間就不通了 |
 | 14 無線控制器與無線環境 | 7 | 14-1 AP 找不到控制器、14-2 牆後面收不到、14-3 走到另一頭就斷線、14-4 控制器重開機，整棟的 Wi-Fi 斷了六分鐘、14-5 分公司的專線一斷，Wi-Fi 也跟著斷、14-6 一走進會議室，Teams 就斷一下、14-7 換了 Wi-Fi 7 的基地台，速度跟以前一樣 |
-| 15 網路自動化 | 7 | 15-1 用 API 管理路由器、15-2 一次設定四台交換器、15-3 控制器說哪裡有問題、15-4 資安說 HTTPS 管理要關掉，自動化要改用 NETCONF、15-5 三台新交換器，用控制器的範本一次設好、15-6 昨晚有人改了 Core，今天倉儲全斷了、15-7 交接下來的 Python 腳本 |
+| 15 網路自動化 | 8 | 15-1 用 API 管理路由器、15-2 一次設定四台交換器、15-3 控制器說哪裡有問題、15-4 資安說 HTTPS 管理要關掉，自動化要改用 NETCONF、15-5 三台新交換器，用控制器的範本一次設好、15-6 昨晚有人改了 Core，今天倉儲全斷了、15-7 交接下來的 Python 腳本、15-8 新大樓上了 SD-Access |
 | 16 雲端網路 | 5 | 16-1 把網站搬上雲端、16-2 私有子網路與混合雲、16-3 加了負載平衡器，網站反而打不開、16-4 兩條 peering 接好了，開發環境還是連不到正式環境、16-5 昨晚有人在主控台改了安全群組 |
 | 17 虛擬化 | 6 | 17-1 一台主機，三個網段、17-2 兩家公司，同一個網段、17-3 容器跑起來了，網頁卻打不開、17-4 同一個 VLAN，一台通一台不通、17-5 主機要維護，虛擬機器搬家、17-6 想要兩倍頻寬，結果整台斷線 |
 | 18 封包實驗室 | 5 | 18-1 信封換了幾次？、18-2 交換器怎麼知道往哪送？、18-3 廣播會傳到哪裡？、18-4 敲門的三個步驟、18-5 外面看到的你是誰？ |
@@ -444,12 +444,12 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | Cisco CCNA 200-301 v1.1 | 53 條中的 52 條 | 5.2 安全計畫的要素（題庫有三題、知識庫有文章） |
 | CompTIA Network+ N10-009 | 25 條全部 | — |
 | CompTIA Security+ SY0-701 | 網路相關的 12 條全部（加上 1.4 密碼學與 PKI） | — |
-| Cisco CCNP ENCOR 350-401 v1.2 | 42 條中的 41 條 | 1.3 SD-Access |
+| Cisco CCNP ENCOR 350-401 v1.2 | 42 條全部 | — |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部 | — |
-| Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條中的 22 條 | 2.1 SD-Access |
+| Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條全部 | — |
 | Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 26 條 | 1.4 ACI；2.1、2.3 – 2.5 UCS 的機架式伺服器、Intersight 與 X 系列、韌體、備份；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.1.b ACI 的 contract；5.2、5.3 運算與儲存的安全 |
 
-CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡，引擎得先有 SD-Access 的控制層（LISP）與 fabric。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的 ACI、Intersight 與 UCS X 系列遊戲裡還沒有設備模型（UCS Manager 的刀鋒在 4-12）。
+還沒有關卡的條目，知識庫都有文章。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的 ACI、Intersight 與 UCS X 系列遊戲裡還沒有設備模型（UCS Manager 的刀鋒在 4-12）。
 
 ## 19. 實作紀錄
 
@@ -514,6 +514,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 | 55 | VXLAN EVPN multi-site：Border Gateway、VIP、跨站點的下一站、BUM 的轉送、tracking 與隔離 | 21-9 | 「還可以做的」資料中心的 EVPN multi-site |
 | 56 | Cisco UCS：Fabric Interconnect、UCS Manager、服務設定檔、集區、vNIC 範本與 native VLAN、vHBA 經過 FI 的 NPV、SAN 開機 | 4-12 | 「還可以做的」資料中心的 UCS；DCCOR 2.2 |
 | 57 | Cisco SD-WAN：Validator、Controller、Manager，WAN Edge 的控制連線與錯誤碼、TLOC 與 BFD、OMP、服務 VPN 的 IPsec overlay | 7-20 | 「還可以做的」VPN 與廣域網路的 Cisco SD-WAN；CCIE 2.2 |
+| 58 | Cisco SD-Access：LISP 的 control plane 與註冊、map-cache 與 PETR、VXLAN 帶 SGT、anycast gateway、border 的 Null0 與交接；Catalyst Center 的 Fabric、重新佈建、Host Onboarding、Group-Based Access Control | 15-8 | 「還可以做的」自動化的 SD-Access；ENCOR 1.3、CCIE 2.1 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 
@@ -625,7 +626,7 @@ CCNP / CCIE 還沒有關卡的條目，知識庫都有文章；要做成關卡�
 
 | 關卡 | 情境 | 學到什麼 | 引擎功能 |
 | --- | --- | --- | --- |
-| 15-8 新大樓上了 SD-Access | 新大樓用 Catalyst Center 建了 fabric（一台 control plane + border、兩台 edge）。Edge-2 底下的電腦誰都連不到，Edge-1 的人連得到；資安也要求訪客連不到員工的電腦 | control plane（LISP MS/MR）與 edge（ITR/ETR、anycast gateway）的分工；註冊（map-register 的金鑰要和 site 的 authentication-key 一樣）；map-cache 查不到時先送 border（PETR）同時問 MR，查到是 complete、查無是 Negative Map-Reply；VN 是 VRF、instance-id 是 VNI；SGT 在 ingress 分類、放在 VXLAN-GPO 裡帶著走、在 egress 的 edge 照 SGACL 執行；border 用 VRF-lite 與 BGP 接到 fusion router（共用服務） | `router lisp` 的子集（locator-set、service ipv4 / ethernet、`etr map-server … key`、`itr map-resolver`、`use-petr`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）；LISP 的 TCP 4342 session 與註冊、map-cache；VXLAN 的資料層（edge 之間、edge 到 border）；edge 替遠端的 EID 回 ARP；Catalyst Center 的 Fabric（站點、角色、VN、IP pool、Host Onboarding、Group-Based Access Control 的矩陣）；`show lisp session`、`show lisp site`、`show lisp instance-id <iid> ipv4 map-cache` / `database`、`show device-tracking database`、`show cts role-based permissions` / `counters` |
+| 15-8 新大樓上了 SD-Access（✅ 第 58 階段） | 新大樓用 Catalyst Center 建了 fabric（一台 control plane + border、兩台 edge）。Edge-2 換機之後貼上舊的備份，底下的電腦連不到別台 edge 的人、也查不到 DNS；新來的外包座位沒有指定 pool；資安要求外包連不到員工的電腦 | control plane（LISP MS/MR）與 edge（ITR/ETR、anycast gateway）的分工；註冊（map-register 的金鑰要和 site 的 authentication-key 一樣）；map-cache 查不到時先送 border（PETR）同時問 MR，查到是 complete、查無是 Negative Map-Reply；VN 是 VRF、instance-id 是 VNI；SGT 在 ingress 分類、放在 VXLAN-GPO 裡帶著走、在 egress 的 edge 照 SGACL 執行；border 每個 VN 一個交接 VLAN 接到 fusion router（共用服務；實作用靜態路由，見 docs/limits.md） | `router lisp` 的子集（locator-set、service ipv4 / ethernet、`etr map-server … key`、`itr map-resolver`、`use-petr`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）；LISP 的 TCP 4342 session 與註冊、map-cache；VXLAN 的資料層（edge 之間、edge 到 border）；edge 替遠端的 EID 回 ARP；Catalyst Center 的 Fabric（站點、角色、VN、IP pool、Host Onboarding、Group-Based Access Control 的矩陣）；`show lisp session`、`show lisp site`、`show lisp instance-id <iid> ipv4 map-cache` / `database`、`show device-tracking database`、`show cts role-based permissions` / `counters` |
 
 ### ACI（第 21 章）
 

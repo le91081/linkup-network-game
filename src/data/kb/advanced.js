@@ -185,13 +185,13 @@ export const ADVANCED = [
   },
   {
     id: 'sd-access', t: 'SD-Access 與 LISP', en: 'Software-Defined Access', cat: 'cloud',
-    keys: ['SD-Access', 'LISP', 'fabric'], tags: ['SD-Access', 'LISP', 'VXLAN', 'Catalyst Center'],
+    keys: ['SD-Access', 'LISP', 'fabric'], tags: ['SD-Access', 'LISP', 'VXLAN', 'Catalyst Center', 'SGT'],
     sum: '把園區網路做成一張 fabric：底層只負責 IP 可達，上層用 LISP 找「主機在哪台交換器」、用 VXLAN 載流量、用 SGT 做分段，全部由控制器 (Catalyst Center) 自動設定。',
     body: [
       '傳統的園區靠 VLAN 與生成樹延伸第二層，使用者移動、分段、跨樓層都很麻煩。SD-Access 把它拆成兩層：underlay 是單純的路由網路（每條線都是第三層，不需要生成樹）；overlay 才是使用者看到的網路，用通道疊在上面。主機接在哪裡、屬於哪個虛擬網路，都由控制平面記錄與查詢。',
     ],
     fig: { type: 'table', head: ['平面', '用什麼', '做什麼'], rows: [['控制平面', 'LISP', '記錄每個端點（EID）目前在哪台邊緣交換器（RLOC）後面'], ['資料平面', 'VXLAN', '把原本的訊框包起來，標頭帶著虛擬網路 (VNI) 與群組 (SGT)'], ['政策平面', 'TrustSec (SGT)', '群組對群組的存取矩陣'], ['管理平面', 'Catalyst Center', '設計、佈建、政策、Assurance']] },
-    pit: ['underlay 的 MTU 要調大（VXLAN 多 50 個位元組），而且每一段都要一致。', 'fabric 之外的網路要經過 border node 才進得來；border 與外面交換路由通常用 BGP。', 'SD-Access 不是把設備買來就會動：位址規劃、身分來源（ISE）、底層的路由設計都要先做好。'],
+    pit: ['underlay 的 MTU 要調大（VXLAN 多 50 個位元組），而且每一段都要一致。', 'edge 註冊端點用的 key（etr map-server … key）要和 control plane 的 site 的 authentication-key 一樣，不然註冊被拒絕，別台 edge 查到的是 Negative Map-Reply。', 'fabric 之外的網路要經過 border node 才進得來；border 與外面交換路由通常用 BGP。', 'SD-Access 不是把設備買來就會動：位址規劃、身分來源（ISE）、底層的路由設計都要先做好。'],
     see: ['vxlan', 'macsec', 'dot1x', 'sdn', 'sdwan'],
     deep: [
       {
@@ -203,6 +203,16 @@ export const ADVANCED = [
         p: ['傳統的 IP 位址同時代表身分與位置，主機一移動位址就要換。LISP 把它們拆開：EID 是端點的位址（不變），RLOC 是它目前所在的那台設備的位址。封包要送給某個 EID 時，入口的設備向 Map Resolver 查詢對應的 RLOC，再把封包封裝之後送過去，查到的結果會快取起來。主機移動時，新的邊緣交換器向 Map Server 重新註冊，其他人的快取隨之更新。'],
         list: ['好處：每台交換器不需要知道所有主機的路由，只在有流量時查詢，表可以很小。', '虛擬網路 (VN) 對應到 VRF：不同 VN 之間預設不通，要經過 border 或防火牆。', '同一個 VN 裡的微分段靠 SGT，不需要再切更多的 VLAN 與子網路。'],
         note: 'ENCOR 對 SD-Access 與 SD-WAN 的要求是「說明運作原理」：分得清楚四個平面各用什麼協定、每個角色做什麼、underlay 與 overlay 的差別，就掌握了八成。',
+      },
+      {
+        h: '一個封包怎麼走：查不到的先送 border',
+        p: ['Edge 的每個 VN 都有一行 map-cache 0.0.0.0/0 map-request，加上 service ipv4 底下的 use-petr。目的地不在 map-cache 裡時，edge 一邊向 map-resolver 送 Map-Request，一邊把這個封包用 VXLAN 送給 border（proxy ETR），所以第一個封包不會掉。查到的話（complete）之後直接送到對方 edge 的 RLOC；fabric 裡沒有這個位址的話，map-resolver 回 Negative Map-Reply（和任何 EID 都不重疊的最大區塊），之後一直送 border。'],
+        list: ['Border 的 VN 路由表裡，每個 IP pool 是一條 LISP 的 Null0 路由（l 10.50.0.0/24 [250/1], Null0）：外面回來的封包先被吸進 border，有註冊的端點走 /32 的 map-cache，沒有的就丟掉。', 'Border 往 fusion router 的交接是每個 VN 一個 VLAN 介面（Vlan3001…），fusion 再把共用服務（DNS、DHCP、Catalyst Center）漏給各個 VN。', 'SGT 寫在 VXLAN 標頭（Group Policy Option）裡，到出口的 edge 才查政策：同一台 edge 底下的兩台電腦也擋得住。'],
+      },
+      {
+        h: '排錯：從註冊一路看到政策',
+        table: { head: ['看哪裡', '找什麼'], rows: [['show lisp session', '每台 fabric 節點和 control plane 的 TCP 4342 session 都要 Up（RLOC 的 /32 要在 underlay 的路由表裡）'], ['show device-tracking database', 'edge 有沒有學到端點：位址要在 dynamic-eid 的範圍裡、埠要在正確的 VLAN'], ['show lisp instance-id <IID> ipv4 database', '本地端點的註冊：Map-server 的 ACK 要是 Yes'], ['CP：show lisp site', '端點的 /32 有沒有註冊上來、是哪一台 edge 註冊的'], ['CP：show lisp service ipv4 statistics', 'Authentication failures 在增加：某台 edge 的 etr map-server key 和 site 的 authentication-key 不一樣'], ['show lisp instance-id <IID> ipv4 map-cache', '要送的目的地是 complete、Negative，還是只有預設的 PETR'], ['show cts role-based permissions / counters', '群組政策有沒有部署到 edge、擋了多少']] },
+        note: 'Catalyst Center 管的 fabric 不要用 CLI 改：控制器不知道 out-of-band 的修改，換機或改錯了就「重新佈建」，讓控制器把整份設定（包括金鑰）再推一次。',
       },
     ],
   },

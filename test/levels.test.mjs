@@ -9330,6 +9330,73 @@ console.log('\nCisco SD-WAN：控制連線、錯誤碼、BFD、OMP、服務 VPN 
   }
 }
 
+console.log('\nCisco SD-Access：LISP 註冊、map-cache 與 PETR、VXLAN 帶 SGT、Catalyst Center 的佈建與群組政策（15-8）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { provision, deployPolicy, onboardPort, fabricConfig } = await import('../src/engine/sdafab.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l228');
+  const fresh = () => {
+    const s = lv.setup(); settle(s);
+    const sessions = new Map();
+    const sess = (dv) => { if (!sessions.has(dv)) { sessions.set(dv, iosSession(() => s.devices[dv], () => s)); sessions.get(dv).exec('enable'); } return sessions.get(dv); };
+    const cli = (dv, lines) => lines.flatMap((l) => { const out = []; const r = iosRun({ state: s }, dv, sess(dv), l, (x) => out.push(x)); if (r && r.changed) settle(s); return out; }).join('\n');
+    const ev = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+    const ping = (from, ip) => transact(s, from, { proto: 'icmp', dst: parseIp(ip) });
+    return { s, cli, ev, ping, ctl: s.devices.dnac };
+  };
+  {
+    const { s, cli, ev, ping, ctl } = fresh();
+    const site = cli('bdr', ['show lisp site']), st = cli('bdr', ['show lisp service ipv4 statistics']), db = cli('e2', ['show lisp instance-id 4099 ipv4 database']);
+    const mc = cli('e1', ['show lisp instance-id 4099 ipv4 map-cache']), brt = cli('bdr', ['show ip route vrf CORP_VN']), dt = cli('e2', ['show device-tracking database']);
+    const p1 = ping('emp1', '10.50.0.22'), p2 = transact(s, 'emp2', { proto: 'udp', dst: parseIp('10.90.0.10'), dport: 53 });
+    const ch15 = LEVELS.filter((l) => l.chapter === 15);
+    ok(ch15.indexOf(lv) === ch15.length - 1 && ev() === '000000' && Object.values(ctl.dnac.fabric.deployed).every((x) => x.status === 'SUCCESS')
+      && /10\.50\.0\.21\/32/.test(site) && !/10\.50\.0\.22\/32/.test(site) && /Authentication failures: +[1-9]/.test(st)
+      && /^ {2}10\.255\.1\.1 +never +No/m.test(db) && /Authentication failure/.test(db) && /^ARP 10\.50\.0\.22 +\S+ +Gi1\/0\/10 +1021/m.test(dt)
+      && /send-map-request \+ Encapsulating to proxy ETR/.test(mc) && /^l +10\.50\.0\.0\/24 \[250\/1\], [\d:]+, Null0$/m.test(brt)
+      && !p1.ok && /Negative Map-Reply/.test(p1.reason) && !p2.ok && /CP-Border：10\.50\.0\.22 在 fabric 的 IP pool 10\.50\.0\.0\/24 裡/.test(p2.reason),
+    '15-8 開場：Catalyst Center 佈建成功，但 Edge-2 的金鑰是舊的：CP 上看不到 10.50.0.22、Authentication failures；Emp-1 查到 Negative Map-Reply；回程在 border 的 Null0 被丟掉');
+    cli('e2', ['configure terminal', 'router lisp', 'service ipv4', 'etr map-server 10.255.1.1 key f4br1c-7Kq9', 'end']);
+    const r1 = ping('emp1', '10.50.0.22'), site2 = cli('bdr', ['show lisp site']), mc2 = cli('e1', ['show lisp instance-id 4099 ipv4 map-cache']);
+    const d1 = transact(s, 'emp2', { proto: 'udp', dst: parseIp('10.90.0.10'), dport: 53 }), sess = cli('bdr', ['show lisp session']);
+    ok(r1.ok && r1.log.some((l) => /封包包進 VXLAN（VNI 4099），VXLAN-GPO 帶著 SGT 4/.test(l.text)) && /10\.255\.1\.12:\d+ +4099 +10\.50\.0\.22\/32/.test(site2)
+      && /^10\.50\.0\.22\/32, .*complete$/m.test(mc2) && d1.ok && d1.log.some((l) => /送給 PETR（border CP-Border/.test(l.text))
+      && /total: 2, established: 2/.test(sess) && ev() === '011100',
+    'Edge-2 的 key 改對：註冊被接受，Emp-1 → Emp-2 走 VXLAN（SGT 4），Emp-2 查 DNS 經過 PETR；CP 的 show lisp session 是兩台 edge');
+    const rc = runningConfig(s, s.devices.e2).join('\n');
+    ok(/^router lisp$/m.test(rc) && /^ {2}etr map-server 10\.255\.1\.1 key 7 [0-9a-f]+$/m.test(rc) && !/f4br1c-7Kq9/.test(rc) && /^ mac-address 0000\.0c9f\.f341$/m.test(rc) && /^ lisp mobility CORP_USERS-IPV4$/m.test(rc),
+      'running-config：router lisp 的金鑰存成 key 7（看不到明碼），VLAN 介面有 anycast 的 MAC 與 lisp mobility');
+    const o1 = onboardPort(s, ctl, 'e1', 'Gi1/0/11', 'CONTRACTORS'); settle(s);
+    const c1 = ping('ctr', '10.50.0.22');
+    ctl.dnac.fabric.policy.push({ from: 'Contractors', to: 'Employees', act: 'deny' });
+    const dp = deployPolicy(s, ctl); settle(s);
+    const c2 = ping('ctr', '10.50.0.22'), c3 = ping('ctr', '10.50.0.21'), c4 = transact(s, 'ctr', { proto: 'udp', dst: parseIp('10.90.0.10'), dport: 53 }), cnt = cli('e2', ['show cts role-based counters']);
+    s.answers = { first: 'petr' };
+    ok(o1.status === 'SUCCESS' && c1.ok && dp.every((x) => x.status === 'SUCCESS') && !c2.ok && !c3.ok && /SGACL|role-based/.test(c2.reason) && /SGACL|role-based/.test(c3.reason) && c4.ok
+      && /^5 +4 +0 +[1-9]/m.test(cnt) && ev() === '111111',
+    'Host Onboarding 之後外包連得到員工（預設 Permit）；部署 Contractors → Employees 的 Deny：遠端在 Edge-2 擋、同一台 Edge-1 也擋，DNS 照樣通，六個目標通過');
+  }
+  {
+    const { s, cli, ping, ctl } = fresh();
+    provision(s, ctl, 'e2'); settle(s);
+    cli('e2', ['configure terminal', 'interface Loopback0', 'shutdown', 'end']);
+    const a = cli('e2', ['show lisp session']), pa = ping('emp1', '10.50.0.22');
+    cli('e2', ['configure terminal', 'interface Loopback0', 'no shutdown', 'end']);
+    cli('bdr', ['configure terminal', 'router lisp', 'site site_uci', 'no eid-record instance-id 4099 10.50.0.0/24', 'end']);
+    const st = cli('bdr', ['show lisp service ipv4 statistics']), db = cli('e1', ['show lisp instance-id 4099 ipv4 database']);
+    ok(/established: 0/.test(a) && /Down/.test(a) && !pa.ok && /Not valid site eid prefix: +[1-9]/.test(st) && /Not valid site eid prefix/.test(db),
+      'Edge-2 的 Loopback0 關掉：RLOC 沒有了，LISP session 斷、別人連不到它；CP 拿掉 eid-record：註冊是 Not valid site eid prefix');
+    const lines = fabricConfig(s, ctl, 'e1');
+    cli('fus', ['configure terminal', 'router ospf 1', 'no network 10.90.0.0 0.0.0.255 area 0', 'end']);
+    const f = provision(s, ctl, 'e1');
+    ok(lines.includes(' lisp mobility CORP_USERS-IPV4') && lines.includes('  use-petr 10.255.1.1') && f.status === 'FAILURE' && /SSH 連不到 10\.255\.1\.11/.test(f.detail),
+      '佈建真的走網路：fusion 不再宣告共用服務的網段，Catalyst Center 用 SSH 連不到 edge，佈建失敗');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

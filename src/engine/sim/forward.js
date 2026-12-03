@@ -1,6 +1,7 @@
 // 封包轉送：服務、ACL、NAT、防火牆政策、交給本機的服務、逐站轉送、連線表、廣播的波形
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { isEdge, tlocsOf } from '../csdwan.js';
+import { rlocOf, sdaArpProxy, sdaArpWhy, sdaSgt, nmrPrefix } from '../sda.js';
 import { BCAST, countGiant, debugOf, flowTraceStart, onHop } from '../wire.js';
 import { sdwanPick, zoneHas, isMember, ZONE } from '../sdwan.js';
 import { CATALOG } from '../model.js';
@@ -371,6 +372,9 @@ function deliver(dev, inIf, pkt) {
   const PROTO = pkt.proto.toUpperCase();
   // BGP：只接受設定成鄰居的那個位址連進來的 TCP 179
   // Cisco SD-WAN：TLOC（sdwan 底下設了 tunnel-interface 的 WAN 介面）收 DTLS / BFD / IPsec（UDP 12346）
+  // SD-Access：LISP 的控制連線（TCP 4342，map-server / map-resolver）與 VXLAN（UDP 4789，fabric 節點的 RLOC）
+  if (pkt.proto === 'tcp' && pkt.dport === 4342 && dev.lisp) return dev.lisp.v4.ms || dev.lisp.v4.mr ? ok : no(`${dev.name} 不是 map-server / map-resolver：TCP 4342 沒有在聽（連線被拒絕）`);
+  if (pkt.proto === 'udp' && pkt.dport === 4789 && dev.lisp && rlocOf(dev) === pkt.dst) return ok;
   if (pkt.proto === 'udp' && pkt.dport === 12346 && isEdge(dev)) return tlocsOf(dev).some((x) => x.up && x.ip === pkt.dst) ? ok : no(`${dev.name} 的 ${fmtIp(pkt.dst)} 不是 TLOC：WAN 介面要在 sdwan 底下設 tunnel-interface（encapsulation ipsec）`);
   if (pkt.proto === 'tcp' && pkt.dport === 179) return bgpAccepts(dev, pkt.src) ? ok : no(`${dev.name} 沒有把 ${fmtIp(pkt.src)} 設成 BGP 鄰居，拒絕了 TCP 179 的連線`);
   if (dev.kind === 'internet') {
@@ -662,6 +666,8 @@ export function forward(state, ctx, startId, pkt) {
     }
     if (route.null0) {
       D('packet', `IP: s=${fmtIp(pkt.src)} (${inIf ? longIf(inIf.label) : 'local'}), d=${fmtIp(pkt.dst)} (Null0), len ${ipLen(pkt)}, discard`);
+      // SD-Access 的 border：fabric 的 IP pool 是 LISP 裝的 Null0 路由，註冊過的端點才有 /32 的 map-cache
+      if (route.sda) return drop(`${dev.name}：${fmtIp(pkt.dst)} 在 fabric 的 IP pool ${fmtIp(route.net)}/${route.bits} 裡，但 map-resolver 回的是 Negative Map-Reply —— 沒有任何 edge 註冊這個端點（control plane 上 show lisp site 看不到它），封包丟掉`);
       return drop(`${dev.name}：往 ${fmtIp(pkt.dst)} 最符合的路由是 ${fmtIp(route.net)}/${route.bits} → Null0（${route.type === 'S' ? '靜態的丟棄路由' : '彙總自動產生的丟棄路由：彙總的範圍裡沒有這個位址更明確的路'}），封包在這裡丟掉`);
     }
     if (route.mpls && !pkt.mpls) {
@@ -689,6 +695,27 @@ export function forward(state, ctx, startId, pkt) {
       dev = pe;
       inIf = { id: 'l3vni:' + rv.name, label: `nve1（L3VNI ${L.vni}）`, vrf: rv.name, bind: { t: 'nve' }, rt: { ip: L.nh, vips: [], link: true } };
       log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 拆開 VXLAN：VNI ${L.vni} 是 VRF ${rv.name} 的 L3VNI，用 ${rv.name} 的路由表繼續轉送` });
+      continue;
+    }
+    // SD-Access：LISP 的 map-cache 查到的 EID（或查不到，送給 border 的 PETR）。包進 VXLAN（UDP 4789，VNI = instance-id），來源的 SGT 放在 VXLAN-GPO
+    if (route.sda && !pkt.sda) {
+      const L = route.sda, pe = state.devices[L.dev], my = rlocOf(dev);
+      if (!pe || my == null) return drop(`${dev.name}：LISP 的路由沒有可用的 RLOC`);
+      const sgt = L.petr && !inIf ? 0 : sdaSgt(dev, pkt.src, inIf && inIf.bind && inIf.bind.t === 'svi' ? inIf.bind.vlan : null);
+      if (L.petr && !pkt.reply) {
+        // 查不到：先送 PETR，同時 map-request 得到 Negative Map-Reply（記在 map-cache）
+        const nm = nmrPrefix(state, L.iid, pkt.dst), tbl = (((state.dyn.lispNmr ||= {})[dev.id] ||= {})[L.iid] ||= []);
+        if (!tbl.some((x) => x.net === nm.net && x.bits === nm.bits)) tbl.push(nm);
+        log.push({ dev: dev.id, kind: 'vpn', text: `SD-Access：${dev.name} 的 map-cache 沒有 ${fmtIp(pkt.dst)}，送給 PETR（border ${pe.name}，${fmtIp(L.rloc)}），同時 map-request 得到 Negative Map-Reply（${fmtIp(nm.net)}/${nm.bits}）` });
+      } else log.push({ dev: dev.id, kind: 'vpn', text: `SD-Access：VN ${vrfNow} 往 ${fmtIp(pkt.dst)} 的 map-cache 是 ${pe.name}（RLOC ${fmtIp(L.rloc)}）。封包包進 VXLAN（VNI ${L.iid}），VXLAN-GPO 帶著 SGT ${sgt}，外層 ${fmtIp(my)} → ${fmtIp(L.rloc)}` });
+      const r = forward(state, ctx, dev.id, { proto: 'udp', src: my, dst: L.rloc, sport: 49152 + ((pkt.src ^ pkt.dst) & 0x3fff), dport: 4789, ttl: 255, reply: pkt.reply, outer: true, len: ipLen(pkt) + 50,
+        sda: { iid: L.iid, sgt, inner: { proto: pkt.proto, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply } } });
+      if (!r.ok) return r;
+      if (r.dev !== pe.id) return drop(`VXLAN 的封包到了 ${state.devices[r.dev].name}，不是 ${pe.name}`);
+      ctx.sgtIn = { dev: pe.id, sgt, how: `${dev.name} 分類，放在 VXLAN-GPO 裡帶過來` };
+      dev = pe;
+      inIf = { id: 'lisp:' + L.iid, label: `LISP0.${L.iid}`, vrf: vrfNow, bind: { t: 'lisp' }, rt: { ip: L.rloc, vips: [], link: true } };
+      log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 拆開 VXLAN：VNI ${L.iid} 是 VN ${vrfNow}，用它的路由表繼續轉送` });
       continue;
     }
     // Cisco SD-WAN：OMP 學到的路（code m），封包包進 IPsec（UDP 12346）走 VPN 0 的 underlay 到對面 Edge 的 TLOC，在那裡拆開、用同一個 VPN 繼續查
@@ -755,7 +782,7 @@ export function forward(state, ctx, startId, pkt) {
       }
       // TrustSec：目的地接在這台的 VLAN 上（出去的這一台）時，比對「來源 SGT → 目的 SGT」的 SGACL
       if (dev.cts && dev.cts.enforce && outIf && outIf.bind.t === 'svi' && !pkt.reply) {
-        const sg = sgaclCheck(state, dev, ctx.hops, pkt, outIf.bind.vlan);
+        const sg = sgaclCheck(state, dev, ctx.hops, pkt, outIf.bind.vlan, ctx.sgtIn && ctx.sgtIn.dev === dev.id ? ctx.sgtIn : null);
         if (sg.note) log.push({ dev: dev.id, kind: 'info', text: sg.note });
         if (sg.drop) return drop(sg.drop);
       }
@@ -854,6 +881,9 @@ export function forward(state, ctx, startId, pkt) {
     const eps = l2Explore(state, dev.id, outIf);
     if (eps.storm) return drop(`廣播風暴！${state.devices[eps.storm].name} 所在的網段形成了迴圈，訊框不斷繞圈把網路塞爆`);
     const cands = eps.filter((e) => e.iface.rt.ip === nh || e.iface.rt.vips.includes(nh));
+    // SD-Access：同網段的主機在別台 edge 底下 → 這台 edge 用 anycast gateway 的 MAC 代答
+    const lispPx = !cands.length ? sdaArpProxy(state, eps, nh) : null;
+    if (lispPx) cands.push(lispPx);
     let tgt = null, dai = null;
     for (const e of cands) {
       const blk = daiBlock(state, e.path, outIf, e.iface);
@@ -890,7 +920,8 @@ export function forward(state, ctx, startId, pkt) {
         for (const lvl of wave) for (const x of lvl) onHop(state, x, req, null);
       }
     }
-    if (!tgt) return drop(dai || arpFail(state, dev, outIf, nh, route.via != null, eps));
+    if (!tgt) return drop(dai || sdaArpWhy(state, eps, nh) || arpFail(state, dev, outIf, nh, route.via != null, eps));
+    if (lispPx && tgt === lispPx && needArp) log.push({ dev: lispPx.dev, kind: 'arp', text: `SD-Access：${state.devices[lispPx.dev].name} 的 map-cache 知道 ${fmtIp(nh)} 在別台 edge 底下，用 anycast gateway 的 MAC 代答（封包先交給這台 edge，再包進 VXLAN 送過去）` });
     if (pkt.mpls && !(mplsOn(outIf) && mplsOn(tgt.iface))) {
       const nx = state.devices[tgt.dev];
       const where = !mplsOn(outIf) ? `${dev.name} 的 ${outIf.label}` : `${nx.name} 的 ${tgt.iface.label}`;

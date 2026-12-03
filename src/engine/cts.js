@@ -235,6 +235,9 @@ export function srcSgt(state, E, hops, src) {
   if (own != null) return { sgt: own, how: `${E.name} 自己的 IP 對應` };
   const last = [...hops].reverse().find((h) => h.to === E.id && h.cable && !h.reply);
   if (!last) return { sgt: 0, how: '' };
+  // 主機直接接在 E 的 access 埠上：照那個埠的 VLAN 分類（cts role-based sgt-map vlan-list）
+  const host = state.devices[last.from], av = host && host.kind === 'host' ? accessVlan(E, last.toPort) : null;
+  if (av != null && vlanSgt(E, av) != null) return { sgt: vlanSgt(E, av), how: `${E.name} 依 VLAN ${av} 分類` };
   const P = state.devices[last.from], mine = E.sw && E.sw.ports[last.toPort], theirs = P && P.sw && P.sw.ports[last.fromPort];
   if (!(mine && mine.cts)) return { sgt: 0, how: `${E.name} 的 ${last.toPort} 沒有 cts manual：訊框裡就算有 SGT 也不收` };
   if (!mine.cts.trusted && mine.cts.sgt) return { sgt: mine.cts.sgt, how: `${E.name} 的 ${last.toPort} 不信任對面，一律當成 SGT ${mine.cts.sgt}` };
@@ -246,10 +249,10 @@ export function srcSgt(state, E, hops, src) {
 }
 const accessVlan = (d, pid) => { const pc = d.sw && d.sw.ports[pid]; return pc && pc.mode !== 'trunk' ? +pc.vlan || 1 : null; };
 /** SGACL：在 E 上，從 src 送往 dst（dst 在 E 的 VLAN outVlan 上）。回傳 { drop, note } */
-export function sgaclCheck(state, E, hops, pkt, outVlan) {
+export function sgaclCheck(state, E, hops, pkt, outVlan, given) {
   const c = E.cts;
   if (!c || !c.enforce) return {};
-  const s = srcSgt(state, E, hops, pkt.src), dSgt = classify(E, pkt.dst, outVlan) ?? 0;
+  const s = given || srcSgt(state, E, hops, pkt.src), dSgt = classify(E, pkt.dst, outVlan) ?? 0;
   const perm = c.perms.find((p) => p.from === s.sgt && p.to === dSgt);
   const cnt = ((state.dyn ||= {}).ctsCnt ||= {}), key = `${E.id}|${s.sgt}|${dSgt}`;
   if (!perm) return { note: `TrustSec：來源 SGT ${s.sgt || '0 (Unknown)'}${s.how ? `（${s.how}）` : ''} → 目的 SGT ${dSgt || '0 (Unknown)'}：沒有對應的 SGACL，照預設放行` };

@@ -848,6 +848,17 @@ textarea.code.ans-edit { height: min(46vh, 330px); }
 .sdw-row:first-of-type { border-top: 0; }
 .sdw-row .note { flex-basis: 100%; }
 .sdw-name { display: flex; flex-direction: column; flex: 1; min-width: 150px; }
+/* Catalyst Center：SD-Access */
+.sda-node { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 12.5px; }
+.sda-node:first-of-type { border-top: 0; }
+.sda-node .note, .sda-node .sda-last { flex-basis: 100%; }
+.sda-name { display: flex; flex-direction: column; flex: 1; min-width: 160px; }
+.sda-last { font-size: 11.5px; }
+.sda-add { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
+.sda-add .sel { flex: 1; min-width: 110px; }
+.sda-matrix { display: grid; gap: 6px 8px; align-items: center; margin: 6px 0; font-size: 12px; overflow-x: auto; }
+.sda-matrix .sel { min-width: 0; }
+.sda-corner { font-size: 11px; }
 /* UCS Manager */
 .ucs-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 0; border-top: 1px solid var(--line); }
 .ucs-row:first-of-type { border-top: 0; }

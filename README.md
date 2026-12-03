@@ -25,7 +25,7 @@ npm run build    # 輸出到 dist/
 
 ## 內容
 
-22 章 227 關，從家裡的第一條網路線到 GPU 叢集。每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 228 關，從家裡的第一條網路線到 GPU 叢集。每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 主題 |
 | --- | --- | --- |
