@@ -9,17 +9,19 @@
 //   vlans: [{ id, name }]                    LAN cloud 的 VLAN：FI 的上行與伺服器埠只帶這裡有的
 //   vsans: { A: { id, name }, B: { id, name } }   SAN cloud：每個 fabric 一個 VSAN
 //   pools: { mac: { prefix, size }, wwpn: { prefix, size } }   位址集區（prefix 是前面五個位元組）
-//   vnicTpl: [{ name, fabric: 'A' | 'B', vlans: [id], native }]       vNIC 範本：native 的 VLAN 送出去不加標籤（作業系統直接用）
+//   vnicTpl: [{ name, fabric: 'A' | 'B', vlans: [id], native, failover }]   vNIC 範本：native 的 VLAN 送出去不加標籤（作業系統直接用）；
+//      failover：這個 fabric 的 FI 不通（重新開機、沒有起來的上行）時，vNIC 改走另一台 FI（fabric failover，同一個 MAC）
 //   vhbaTpl: [{ name, fabric }]                                        vHBA 範本：VSAN 用那個 fabric 的
-//   sps: [{ name, tpl, vnics: [{ name, tpl }], vhbas: [{ name, tpl }], boot: [{ vhba, target, lun }], os: { 網卡: { ip, mask } }, blade, ids: { mac: {}, wwpn: {} } }]
-//      boot 是 SAN 開機的目標（陣列目標埠的 WWPN 與 LUN）；os 是開機 LUN 上那個作業系統的位址設定
+//   sps: [{ name, tpl, vnics: [{ name, tpl }], vhbas: [{ name, tpl }], boot: [{ vhba, target, lun }], localBoot, os: { vNIC: { ip, mask, gw } }, blade, ids: { mac: {}, wwpn: {} } }]
+//      boot 是 SAN 開機的目標（陣列目標埠的 WWPN 與 LUN），localBoot 是從刀鋒本機的磁碟開機；os 是作業系統裡每張網卡（就是 vNIC）的位址
 //
 // 執行期：
 //   ucsApply（每次計算一開始）：FI 的 VLAN 資料庫、伺服器埠（依那片刀鋒的 vNIC：trunk、允許的 VLAN、native；沒有 vNIC 就關掉）、
 //     上行埠（全部的 VLAN、protected：上行之間不轉送，就是 end-host mode）；FI 的 FC 埠是 NPV 的 NP 上行，刀鋒的 vHBA 是它底下的虛擬登入（fc.js）；
 //     刀鋒的網卡 MAC、vHBA 的 WWPN 用集區分到的位址
 //   ucsBoot（FC 算好之後）：SAN 開機的路徑在不在：在的話作業系統起來（網卡套上 os 的位址），不在就停在「找不到開機裝置」
-// 沒有做的：IOM 與機箱（刀鋒直接接 FI 的伺服器埠）、fabric failover、上行的 pinning 與 port-channel、server pool、韌體套件、UCSM 的 CLI、Intersight。
+// 韌體升級（Auto Install）、備份、維護政策在 engine/ucsfw.js。
+// 沒有做的：IOM 與機箱（刀鋒直接接 FI 的伺服器埠）、上行的 port-channel、server pool、UCSM 的 CLI；Intersight 在 engine/imm.js。
 import { parseIp } from './ip.js';
 
 export const isFi = (d) => !!(d && d.sw && d.ucsFabric);
@@ -59,10 +61,10 @@ export function bladesOf(state, dom) {
 
 const vlanIds = (dom) => (dom.ucsm.vlans || []).map((v) => +v.id);
 const tplOf = (dom, kind, name) => ((kind === 'vnic' ? dom.ucsm.vnicTpl : dom.ucsm.vhbaTpl) || []).find((t) => t.name === name) || null;
-/** 一個服務設定檔的 vNIC 與 vHBA（套上範本之後）：vnics: [{ name, fabric, vlans, native }]、vhbas: [{ name, fabric, vsan }] */
+/** 一個服務設定檔的 vNIC 與 vHBA（套上範本之後）：vnics: [{ name, fabric, vlans, native, failover }]、vhbas: [{ name, fabric, vsan }] */
 export function spIfaces(dom, sp) {
   const ok = new Set(vlanIds(dom));
-  const vnics = (sp.vnics || []).map((v) => { const t = tplOf(dom, 'vnic', v.tpl); return t ? { name: v.name, tpl: t.name, fabric: t.fabric, vlans: (t.vlans || []).map(Number).filter((x) => ok.has(x)), native: ok.has(+t.native) ? +t.native : null } : { name: v.name, tpl: v.tpl, missing: true }; });
+  const vnics = (sp.vnics || []).map((v) => { const t = tplOf(dom, 'vnic', v.tpl); return t ? { name: v.name, tpl: t.name, fabric: t.fabric, failover: !!t.failover, vlans: (t.vlans || []).map(Number).filter((x) => ok.has(x)), native: ok.has(+t.native) ? +t.native : null } : { name: v.name, tpl: v.tpl, missing: true }; });
   const vhbas = (sp.vhbas || []).map((v) => { const t = tplOf(dom, 'vhba', v.tpl); const vs = t && dom.ucsm.vsans && dom.ucsm.vsans[t.fabric]; return t ? { name: v.name, tpl: t.name, fabric: t.fabric, vsan: vs ? +vs.id : null } : { name: v.name, tpl: v.tpl, missing: true }; });
   return { vnics, vhbas };
 }
@@ -103,12 +105,33 @@ export function associate(state, dom, spName, bladeId) {
 }
 
 /** 每次計算一開始：依 UCS Manager 的設定，設好 FI 的埠與 VLAN、刀鋒的位址 */
+/**
+ * 每個 vNIC 現在走哪一個 fabric：那台 FI 有電、有起來的上行（UCS 預設 uplink 全斷時 vNIC 跟著 link down）就走自己的 fabric；
+ * 不通而且開了 fabric failover，另一台 FI 通就改走它。回傳 { 刀鋒 id: { vNIC: { fabric, port（刀鋒的埠）, failover: 是不是正在 failover } | null } }
+ */
+export function vnicPaths(state, dom) {
+  const fis = fisOf(state, dom), down = state.down || {}, out = {};
+  const upl = (f) => { const fi = fis[f]; return !!fi && !down[fi.id] && fi.ports.some((p) => { if (p.mgmt || p.fc) return false; const r = fiPortRole(state, fi, p.id); return r.role === 'uplink' && r.peer && !down[r.peer]; }); };
+  const ok = { A: upl('A'), B: upl('B') };
+  for (const b of bladesOf(state, dom)) {
+    const sp = dom.ucsm.sps.find((x) => x.blade === b.id), m = (out[b.id] = {});
+    if (!sp) continue;
+    for (const v of spIfaces(dom, sp).vnics.filter((x) => !x.missing)) {
+      const alt = v.fabric === 'A' ? 'B' : 'A';
+      m[v.name] = b.ports[v.fabric] && ok[v.fabric] ? { fabric: v.fabric, port: b.bports[v.fabric], failover: false }
+        : v.failover && b.ports[alt] && ok[alt] ? { fabric: alt, port: b.bports[alt], failover: true } : null;
+    }
+  }
+  return out;
+}
+
 export function ucsApply(state) {
   const doms = Object.values(state.devices).filter((d) => isFi(d) && d.ucsm);
-  for (const d of Object.values(state.devices)) if (isBlade(d)) { d.ucsMac = {}; d.vhba = []; }
+  for (const d of Object.values(state.devices)) if (isBlade(d)) { d.ucsMac = {}; d.vhba = []; d.ucsAct = {}; }
   for (const dom of doms) {
     const u = dom.ucsm, fis = fisOf(state, dom), ids = vlanIds(dom);
-    const blades = bladesOf(state, dom);
+    const blades = bladesOf(state, dom), act = vnicPaths(state, dom);
+    for (const [id, m] of Object.entries(act)) if (state.devices[id]) state.devices[id].ucsAct = m;
     for (const [f, fi] of Object.entries(fis)) {
       fi.sw.vlans = [{ id: 1, name: 'default' }, ...u.vlans.map((v) => ({ id: +v.id, name: v.name }))];
       fi.ucsVfc = [];
@@ -120,9 +143,9 @@ export function ucsApply(state) {
         const r = fiPortRole(state, fi, p.id), pc = fi.sw.ports[p.id];
         if (r.role === 'uplink') { Object.assign(pc, { mode: 'trunk', allowed: ids.length ? ids.join(',') : '1', native: 1, shut: false, protected: true }); continue; }
         if (r.role !== 'server') { Object.assign(pc, { mode: 'trunk', allowed: 'all', native: 1, shut: false }); delete pc.protected; continue; }
-        // 伺服器埠：這片刀鋒的服務設定檔在這個 fabric 的 vNIC
-        const sp = u.sps.find((x) => x.blade === r.blade);
-        const vn = sp ? spIfaces(dom, sp).vnics.filter((v) => !v.missing && v.fabric === f) : [];
+        // 伺服器埠：這片刀鋒的服務設定檔現在走這個 fabric 的 vNIC（自己的，或 failover 過來的）
+        const sp = u.sps.find((x) => x.blade === r.blade), m = act[r.blade] || {};
+        const vn = sp ? spIfaces(dom, sp).vnics.filter((v) => !v.missing && m[v.name] && m[v.name].fabric === f) : [];
         delete pc.protected;
         if (!vn.length) { Object.assign(pc, { mode: 'trunk', allowed: '1', native: 1, shut: true }); continue; }
         const vl = [...new Set(vn.flatMap((v) => v.vlans))].sort((a, b) => a - b);
@@ -153,6 +176,7 @@ export function bootOf(state, dom, sp) {
   if (!sp.blade) return { ok: false, why: '沒有關聯到任何刀鋒' };
   const B = state.devices[sp.blade];
   if (!B || (state.down || {})[B.id]) return { ok: false, why: `${B ? B.name : sp.blade} 沒有電（故障或關機）` };
+  if (sp.localBoot) return { ok: true, paths: 0, local: true }; // 本機的磁碟（boot policy：Local Disk）
   if (!(sp.boot || []).length) return { ok: false, why: '開機政策沒有 SAN 的開機目標' };
   const paths = ((state.rt.fc || {}).paths || {})[B.id] || [];
   const hit = (sp.boot || []).filter((t) => paths.some((p) => p.hba === t.vhba && p.target === t.target && +p.lun === +t.lun));
@@ -169,10 +193,11 @@ export function ucsBoot(state) {
       const B = state.devices[b.id], sp = dom.ucsm.sps.find((x) => x.blade === b.id);
       const boot = sp ? bootOf(state, dom, sp) : { ok: false };
       B.ucsBoot = sp ? boot : { ok: false, why: '沒有關聯服務設定檔：這片刀鋒沒有身分（沒有 vNIC、vHBA）' };
-      for (const i of B.ifaces) {
-        const cfg = boot.ok && sp.os && sp.os[i.id];
-        if (cfg && parseIp(cfg.ip || '') != null) Object.assign(i, { mode: 'static', ip: cfg.ip, mask: cfg.mask || '255.255.255.0', gateway: cfg.gw || '' });
-        else Object.assign(i, { mode: 'static', ip: '', mask: '', gateway: '' });
+      // 作業系統的網卡就是 vNIC：位址放在這個 vNIC 現在走的那個埠上（failover 到另一個 fabric，位址也跟著過去）
+      for (const i of B.ifaces) Object.assign(i, { mode: 'static', ip: '', mask: '', gateway: '' });
+      for (const [vn, cfg] of Object.entries((boot.ok && sp.os) || {})) {
+        const a = (B.ucsAct || {})[vn], i = a && B.ifaces.find((x) => x.bind.port === a.port);
+        if (i && !i.ip && parseIp(cfg.ip || '') != null) Object.assign(i, { ip: cfg.ip, mask: cfg.mask || '255.255.255.0', gateway: cfg.gw || '' });
       }
     }
   }

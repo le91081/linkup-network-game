@@ -28,6 +28,7 @@ import { prepMacsec } from './cts.js';
 import { computeFc } from './fc.js';
 import { ucsApply, ucsBoot } from './ucs.js';
 import { immApply } from './imm.js';
+import { ucsFwTick, ucsWatch } from './ucsfw.js';
 import { computeCopp } from './copp.js';
 import { eemDrain } from './eem.js';
 import { ifaceActive, isBridgePort, l2Explore, macAgeOf, prepL2Attacks } from './sim/l2.js';
@@ -144,6 +145,7 @@ export function recompute(state) {
     fsbTick(state, (from, spec) => transact(state, from, spec)); // FortiGate 連不連得到 FortiSandbox
     if (state.v6) recompute6(state, logEvent, computeEigrp6, computeRipng);
     state.rt.booting = booting;
+    ucsWatch(state, transact); // UCS 的 FI 或刀鋒正在重新開機：監看服務設定檔的位址通不通
     for (const id of ids) if (isFinite(booting[id])) state.rt.pending.push({ at: state.clock + booting[id], dev: id, kind: 'boot', text: `${state.devices[id].name}：開機中` });
     state.rt.rommon = Object.fromEntries(ids.filter((id) => !isFinite(booting[id])).map((id) => [id, state.dyn.clk[id].rommon.why]));
     Object.assign(state.dyn, side);
@@ -187,6 +189,7 @@ export function recompute(state) {
 function computePass(state, auth) {
   const devs = Object.values(state.devices);
   const down = state.down || {};
+  ucsFwTick(state); // UCS 的 Auto Install：FI 重新開機完成就往下一步
   ucsApply(state); // UCS：服務設定檔決定 FI 的埠、刀鋒的 MAC 與 vHBA
   const imm = immApply(state); // Intersight Managed Mode：部署了的 domain/server profile 決定 FI 的 VLAN、埠與伺服器的 vNIC
   const aci = aciApply(state); // ACI：APIC 的設定算繪成每台 Leaf 的 VLAN、埠與 pervasive gateway

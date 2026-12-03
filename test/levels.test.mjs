@@ -9554,6 +9554,92 @@ console.log('\nCisco Intersight Managed Mode：Device Connector 與 claim、doma
   }
 }
 
+console.log('\nUCS 的維運：備份與 Password Encryption Key、Auto Install 與 Pending Activities、fabric failover、維護政策（4-14）');
+{
+  const F = await import('../src/engine/ucsfw.js');
+  const { transfer } = await import('../src/engine/files.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l231');
+  const BK = { host: '10.0.0.50', user: 'ucsbackup', pass: 'Bkup#2026' };
+  const fresh = () => {
+    const s = lv.setup(); settle(s);
+    const dom = s.devices.fia, u = dom.ucsm;
+    const ev = () => evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+    const ping = (ip) => transact(s, 'cl', { proto: 'icmp', dst: parseIp(ip) }).ok;
+    const bk = (type, o = {}) => F.runBackup(s, dom, { type, ...BK, ...o }, transfer);
+    const fix = () => { const S = iosSession(() => s.devices.nx, () => s); for (const l of ['enable', 'configure terminal', 'interface ethernet 1/50', 'switchport trunk allowed vlan add 10', 'end']) S.exec(l); settle(s); };
+    const go = (n) => advance(s, n);
+    return { s, dom, u, ev, ping, bk, fix, go };
+  };
+  {
+    const { s, dom, u, ev, bk } = fresh();
+    const ch4 = LEVELS.filter((l) => l.chapter === 4), ev0 = ev();
+    const b0 = bk('full-state');
+    u.backup.pek = true;
+    const b1 = bk('full-state', { pass: 'x' }), b2 = bk('full-state'), b3 = bk('config-all'), files = s.devices.bk.files;
+    ok(ch4.indexOf(lv) === 13 && ev0 === '00000011' && !b0.ok && /Password Encryption Key/.test(b0.why) && !b1.ok && /^End Point Timed Out: Check for IP, Password, Space or Access Related Issues/.test(b1.why)
+      && b2.ok && b3.ok && files['/backups/ucs-tpe-full-state.tar.gz'].ucs.type === 'full-state' && files['/backups/ucs-tpe-config-all.xml'].ucs.type === 'config-all'
+      && u.backup.jobs[0].status === 'Success' && u.backup.jobs[3].status === 'Failed' && ev() === '01100011',
+    '4-14 開場：沒有 Password Encryption Key 不能備份；帳號密碼錯是 End Point Timed Out；設好 key 之後 Full state 與 All configuration 都從 FI 的 mgmt0 用 SCP 傳到備份伺服器');
+    const bad = F.startInfra(s, dom, '9.9(9z)');
+    u.maint = 'user-ack';
+    s.clock += 1;
+    const st = F.startInfra(s, dom, '4.3(4c)'), again = F.startInfra(s, dom, '4.3(4c)');
+    advance(s, 1);
+    const sub = s.rt.booting.fib, appB = s.devices.b2.ucsAct.eth0;
+    ok(!bad.ok && /沒有 9.9\(9z\) 的 infra bundle/.test(bad.why) && st.ok && !again.ok && /已經有一個 Auto Install/.test(again.why) && sub > 590 && !s.rt.booting.fia
+      && appB.fabric === 'A' && appB.failover && transact(s, 'cl', { proto: 'icmp', dst: parseIp('10.20.0.21') }).ok && transact(s, 'cl', { proto: 'icmp', dst: parseIp('10.10.0.31') }).ok && !u.outages.length,
+    'Install Infrastructure Firmware：版本不在 FI 上不能開始；subordinate 的 FI-B 自己重新開機（十分鐘），APP-01 的 eth0 failover 到 FI-A，兩台都照樣通');
+    advance(s, 620);
+    const step = u.fw.ai.step, vb = s.devices.fib.ucsFw;
+    F.ackPrimary(s, dom); advance(s, 1);
+    const dbAct = s.devices.b1.ucsAct.eth0, out = u.outages.slice(), p = transact(s, 'cl', { proto: 'icmp', dst: parseIp('10.10.0.31') });
+    ok(step === 'ack' && vb === '4.3(4c)' && u.lead === 'B' && s.rt.booting.fia > 590 && dbAct.fabric === 'B' && dbAct.failover && !p.ok && out.length === 1 && out[0].sp === 'DB-01' && out[0].during === 'FI-A',
+      'FI-B 回來之後等 Pending Activities 確認；按 Reboot Now：FI-A 重開、FI-B 成為 primary；DB-01 failover 到 FI-B，但 Nexus 往 FI-B 的 Eth1/50 沒有 VLAN 10：斷線被記下來');
+    advance(s, 620); settle(s);
+    const r = evaluate(s, lv.objectives);
+    ok(u.fw.ai.step === 'done' && s.devices.fia.ucsFw === '4.3(4c)' && u.fw.infra === '4.3(4c)' && s.devices.b1.ucsAct.eth0.fabric === 'A' && transact(s, 'cl', { proto: 'icmp', dst: parseIp('10.10.0.31') }).ok
+      && r[4].pass && !r[5].pass && /DB-01（10\.10\.0\.31）在 FI-A 重新開機的期間斷線/.test(r[5].reason),
+    'FI-A 回來：兩台都是 4.3(4c)，DB-01 回到 Fabric A；升級完成，但「沒有斷過」的目標失敗（說得出是哪一台、哪一段時間）');
+  }
+  {
+    const { s, dom, u, ev, bk, fix } = fresh();
+    s.answers = { restore: 'full' };
+    fix(); u.backup.pek = true; bk('full-state');
+    u.maint = 'user-ack';
+    s.clock += 1;
+    F.startInfra(s, dom, '4.3(4c)');
+    bk('config-all');
+    advance(s, 1); advance(s, 620); F.ackPrimary(s, dom); advance(s, 1);
+    const mid = transact(s, 'cl', { proto: 'icmp', dst: parseIp('10.10.0.31') }).ok;
+    advance(s, 620); settle(s);
+    const r = evaluate(s, lv.objectives);
+    ok(mid && !u.outages.length && ev() === '11011111' && /All configuration 備份是升級開始之後才做的/.test(r[2].reason),
+      'Nexus 的 Eth1/50 加上 VLAN 10：FI-A 重開的期間 DB-01 走 FI-B 照樣通，沒有斷線；All configuration 在升級開始之後才做，不算');
+  }
+  {
+    const { s, dom, u } = fresh();
+    s.clock += 1;
+    const r = F.setHostFw(s, dom, '4.3(4c)'); advance(s, 1);
+    const rb = s.rt.booting.b1 > 290 && s.rt.booting.b2 > 290, out = u.outages.map((o) => o.sp).sort().join();
+    advance(s, 320); settle(s);
+    ok(r.ok && /Immediate/.test(r.why) && rb && out === 'APP-01,DB-01' && s.devices.b1.ucsHostFw === '4.3(4c)' && transact(s, 'cl', { proto: 'icmp', dst: parseIp('10.10.0.31') }).ok,
+      '維護政策是 Immediate：主機韌體套件一換版本，兩台刀鋒同時重新開機（五分鐘），監看記下兩台都斷線；開機之後回來');
+  }
+  {
+    const { s, dom, u } = fresh();
+    u.maint = 'user-ack'; s.clock += 1;
+    const r = F.setHostFw(s, dom, '4.3(4c)'); advance(s, 1);
+    const none = !s.rt.booting.b1 && !s.rt.booting.b2 && u.pending.length === 2;
+    const a = F.ackServer(s, dom, 'APP-01'); advance(s, 1);
+    const f = F.setFailover(s, dom, 'vNIC-DB-A', false);
+    ok(r.ok && /Pending Activities/.test(r.why) && none && a.ok && s.rt.booting.b2 > 290 && !s.rt.booting.b1 && u.pending.length === 1 && u.pending[0].sp === 'DB-01'
+      && f.ok && /fabric failover 關閉/.test(f.why) && u.pending.length === 1 && /fabric failover/.test(u.pending[0].why),
+    '維護政策 User Ack：換主機韌體套件只放進 Pending Activities，確認 APP-01 才重開那一台；關掉 vNIC 範本的 failover 也一樣要等確認（要重新開機）');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

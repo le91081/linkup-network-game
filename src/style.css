@@ -869,6 +869,8 @@ textarea.code.ans-edit { height: min(46vh, 330px); }
 .ucs-line > span:nth-child(2) { flex: 1; min-width: 160px; }
 .ucs-vl { display: flex; flex-wrap: wrap; gap: 6px 14px; }
 .ucs-vl .chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.ucs-nav .seg { display: flex; flex-wrap: wrap; }
+.ucs-nav .seg button { flex: 1 1 auto; padding: 0 10px; white-space: nowrap; }
 /* Nexus Dashboard：異常的嚴重程度、交換器清單 */
 .nd-sev { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 6px 0 8px; }
 .nd-sevbox { display: flex; flex-direction: column; align-items: center; padding: 6px 4px; border-radius: 8px; border: 1px solid var(--line-2); color: var(--muted); }

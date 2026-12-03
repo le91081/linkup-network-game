@@ -441,7 +441,7 @@ export const DATACENTER = [
     steps: { t: 'FI 的 end-host mode', items: ['伺服器的流量釘在某一條上行，上行之間不互相轉送，不跑 STP。', '上行與伺服器埠只帶 LAN cloud 裡有定義的 VLAN：VLAN 先在 UCS Manager 建立，vNIC 範本才選得到。', '實體機的作業系統送出去的封包不加標籤：要用的那個 VLAN 在 vNIC 上設成 native。', 'FC 那一邊 FI 是 NPV：vHBA 經過 FI 的 FC 上行用 FDISC 登入上游的 MDS（要 feature npiv），zoning 與 igroup 寫的是設定檔的 WWPN。'] },
     pit: ['刀鋒壞了之後重新做一個服務設定檔：新的 WWPN 要重做 zoning 與 igroup，作業系統也找不到原本的開機 LUN。應該把原本的設定檔移過去。', 'VLAN 只加在上游交換器的 trunk 上，忘了 UCS Manager 的 LAN cloud 與 vNIC 範本。', 'vNIC 上沒有 native VLAN：實體機的作業系統不加標籤，封包進了 FI 沒有 VLAN 可以放。', '韌體升級的影響：FI 與 IOM 一台一台升級（另一台照常轉送），刀鋒的韌體套件改了要重新開機，排在維護時段。'],
     cmd: [{ v: 'UCS Manager CLI', c: ['scope org /', 'scope service-profile DB-01', 'associate server 1/4', 'commit-buffer', 'show service-profile status', 'connect nxos a', 'show npv flogi-table'] }],
-    see: ['intersight', 'fc-san', 'vlan', 'nexus-dashboard'],
+    see: ['intersight', 'ucs-ops', 'fc-san', 'vlan', 'nexus-dashboard'],
   },
   {
     id: 'intersight', t: 'Cisco Intersight 與 Intersight Managed Mode', en: 'Cisco Intersight / IMM', cat: 'dc',
@@ -456,6 +456,20 @@ export const DATACENTER = [
     pit: ['防火牆只開了管理員的電腦上網：FI 的 Device Connector 連不出去，Claim Code 根本不會出現。', 'port policy 漏了某個埠：沒有 Server 角色的埠不會發現伺服器，只有一邊的 fabric 有，伺服器也只剩一條路。', 'C 系列直接接 FI：VIC 1457 的埠 1、2 是同一組、埠 3、4 是另一組，兩台 FI 要接埠 1 與埠 3；接成埠 1、埠 2 會 Discovery failed。', 'vNIC 的 VLAN 不在 domain profile 的 VLAN policy 裡：上行沒有這個 VLAN，Veth 停在 ENM Source Pin Fail。改了 VLAN policy 之後忘了重新 Deploy domain profile。'],
     cmd: [{ v: 'FI 的 CLI（IMM，唯讀）', c: ['connect nxos', 'show interface brief', 'show pinning server-interfaces', 'show pinning border-interfaces', 'exit', 'connect local-mgmt', 'show cluster state'] }],
     see: ['ucs', 'vlan', 'stateful-fw'],
+  },
+  {
+    id: 'ucs-ops', t: 'UCS 的韌體升級、備份與維護政策', en: 'UCS Firmware, Backup and Maintenance Policies', cat: 'dc',
+    keys: ['Auto Install', 'Install Infrastructure Firmware', 'Pending Activities', 'Full state', 'All configuration', 'Password Encryption Key', '維護政策', 'maintenance policy', 'fabric failover', '主機韌體套件', 'host firmware package'], tags: ['備份', 'fabric failover', '維護政策'],
+    sum: 'UCS 的日常維運：升級前先做 Full state 與 All configuration 兩種備份；基礎架構韌體用 Auto Install 讓兩台 FI 輪流重開；伺服器的韌體一定要重新開機，什麼時候重開由維護政策決定。',
+    body: [
+      'UCS Manager 有四種備份：Full state（整個系統的加密快照，災難復原用：新的 FI 在初始設定選 restore）、All configuration（XML，系統加上邏輯的設定，不含本機帳號的密碼，用 Import 匯入到在運作的網域，可以選 Merge 或 Replace）、System configuration（帳號、角色、locale）、Logical configuration（服務設定檔、VLAN、VSAN、集區、政策）。備份用 FTP、TFTP、SCP 或 SFTP 送到外面的伺服器；4.2(3d) 以後要先設定 Password Encryption Key，還原時要輸入同一把。',
+      '基礎架構韌體（UCS Manager、IOM、FI）用 Auto Install 的 Install Infrastructure Firmware：UCS Manager 先升級，subordinate FI 自己重新開機，回來之後 primary FI 的重新開機變成 Pending Activities，要有人確認（Reboot Now）。FI 重新開機的期間，那一個 fabric 的 vNIC 沒有路：開了 fabric failover 的 vNIC 改走另一台 FI，作業系統也可以用兩個 fabric 的網卡做 teaming。伺服器的韌體（主機韌體套件）啟用一定要重新開機。',
+    ],
+    fig: { type: 'table', head: ['維護政策', '需要重新開機的變更', '用在'], rows: [['Immediate（default 的預設值）', '立刻重新開機', '還沒上線的伺服器'], ['User Ack', '放進 Pending Activities，等使用者按 Reboot Now', '要自己挑時間的正式環境'], ['Timer Automatic', '等排程的維護時段', '固定的維護時段'], ['On Next Boot（User Ack 的選項）', '伺服器下一次因為別的原因重開時一起套用', '不急的變更']] },
+    steps: { t: '升級的維護時段', items: ['設定 Password Encryption Key，做 Full state 與 All configuration 備份，確認檔案在備份伺服器上。', '確認每個 vNIC 都有另一條路（fabric failover 或作業系統的 teaming），而且上游往兩台 FI 的 trunk 帶一樣的 VLAN。', 'Install Infrastructure Firmware：subordinate FI 自己重開，等它完全回來（show cluster state 是 HA READY）。', '確認 failover 過去的流量在另一台 FI 也通，再到 Pending Activities 按 Reboot Now 重開 primary。', '伺服器的韌體另外排：維護政策 User Ack，一台一台確認重新開機。'] },
+    pit: ['只做 All configuration：兩台 FI 都換新的時候，Import 要先有一個在運作的網域；災難復原要 Full state。', '沒有保存 Password Encryption Key：備份還原不了。', 'vNIC 只走一個 fabric、沒有 failover，作業系統也沒有 teaming：那台 FI 重開的十分鐘就斷線。', '上游往 FI-B 的 trunk 少了某個 VLAN：平常流量都走 FI-A 看不出來，FI-A 一重開，failover 過去的 vNIC 就不通。', 'default 維護政策是 Immediate：有人改了主機韌體套件，所有用它的伺服器同時重新開機。'],
+    cmd: [{ v: 'UCS Manager CLI', c: ['scope firmware', 'scope auto-install', 'install infra infra-vers 4.3(4c)A', 'show fsm status', 'scope fabric-interconnect a', 'show version', 'connect local-mgmt', 'show cluster state'] }, { v: '上游的 Nexus', c: ['show interface trunk', 'interface ethernet 1/50', 'switchport trunk allowed vlan add 10'] }],
+    see: ['ucs', 'intersight', 'vlan'],
   },
   {
     id: 'aci', t: 'Cisco ACI 與 APIC', en: 'Application Centric Infrastructure', cat: 'dc',

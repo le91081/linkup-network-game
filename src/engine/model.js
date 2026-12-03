@@ -357,8 +357,8 @@ export const CATALOG = {
   // Cisco UCS：Fabric Interconnect（一對，FI-A 與 FI-B）。刀鋒接伺服器埠，往上接交換器（上行）與 MDS（FC 上行，NPV）。設定都在 UCS Manager（engine/ucs.js）
   ucs6454: {
     kind: 'mswitch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco UCS 6454 Fabric Interconnect', ucsfi: true,
-    tagline: 'UCS 的 Fabric Interconnect · 伺服器埠 Eth1/1-8 · 上行 Eth1/49-50 · FC 上行 fc1/1-2（32G）· 設定用 UCS Manager',
-    ports: [...seq(8, (i) => sfp('Eth1/' + i)), qsfp('Eth1/49'), qsfp('Eth1/50'), fcp('fc1/1'), fcp('fc1/2')],
+    tagline: 'UCS 的 Fabric Interconnect · 伺服器埠 Eth1/1-8 · 上行 Eth1/49-50 · FC 上行 fc1/1-2（32G）· mgmt0 · 設定用 UCS Manager',
+    ports: [...seq(8, (i) => sfp('Eth1/' + i)), qsfp('Eth1/49'), qsfp('Eth1/50'), fcp('fc1/1'), fcp('fc1/2'), rj('mgmt0', 'mgmt0', { mgmt: true })],
   },
   // 刀鋒伺服器：VIC 介面卡的兩個埠分別到 Fabric A、B（實際上經過機箱的 IOM，這裡直接接 FI）。MAC、WWPN、開機都由服務設定檔決定
   ucsb200: {
