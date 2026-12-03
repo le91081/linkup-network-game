@@ -12,7 +12,7 @@
 //
 // 對端怎麼知道有兩種：靜態的 ingress replication（每個 VNI 自己列出對端的 VTEP，flood-and-learn），
 // 或 BGP EVPN（ingress-replication protocol bgp：對端是匯入的 Type-3 路由的下一站，見 evpn.js）。BUM 流量都是一台一台複製過去。
-// 沒有做的：多點傳送的 underlay（mcast-group 需要 PIM）、vPC 的 anycast VTEP、VXLAN 的路由（L3VNI）、
+// 沒有做的：多點傳送的 underlay（mcast-group 需要 PIM）、vPC 的 anycast VTEP（VXLAN 的路由 L3VNI 在 nxl3vni.js）、
 //          外層 UDP 來源埠的熵（每個對端只算一條 underlay 的路，同一對 VTEP 之間的流量都畫在同一條上行）、
 //          在路由算好之前就需要第二層的東西（DHCP、OSPF 的鄰居）不會跨過 VXLAN。
 import { fmtIp, parseIp } from './ip.js';

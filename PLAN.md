@@ -1,6 +1,6 @@
 # LinkUp 功能規劃
 
-最後更新：2026-12-02
+最後更新：2026-12-03
 
 README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、做到哪裡、還差什麼。每一項功能的行為細節、指令與簡化的地方在 [docs/](docs/)。
 每完成或新增一項功能，請同時更新這裡。
@@ -9,10 +9,10 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 項目 | 現況 |
 | --- | --- |
-| 階段 | 第 19 節的 62 個階段全部完成；第 21 節的設計全部做完 |
+| 階段 | 第 19 節的 62 個階段全部完成；第 20、21 節的設計全部做完 |
 | 內容 | 22 章 231 關、知識庫 206 則（12 類）、題庫 297 題、證照對照表 7 種 |
 | 測試 | 引擎測試、ESLint、797 個瀏覽器端測試全部通過 |
-| 還沒做的 | 集中在「還可以做的」；遊戲系統沒做完的部分暫停（⏸） |
+| 還沒做的 | 集中在「還可以做的」：遊戲系統沒做完的部分暫停（⏸），另有 SD-Access 的兩個小細節；不得不簡化的地方在 [docs/limits.md](docs/limits.md) |
 
 ## 目標與原則
 
@@ -62,9 +62,9 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 12. 自動化、雲端與虛擬化 | 9 | 0 | 0 | 0 |
 | 13. 設備型錄 | 14 | 0 | 0 | 0 |
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
-| 15. 介面與體驗 | 13 | 0 | 0 | 0 |
+| 15. 介面與體驗 | 14 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **234** | **0** | **0** | **5** |
+| **合計** | **235** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -75,6 +75,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
+| SD-Access 的細節 | edge 的 `show lisp instance-id … map-cache` 列出自己的 dynamic-EID 網段（`via dynamic-EID, send-map-request`）；查證 Catalyst Center 佈建之後會不會 `write memory`（現在和範本部署一樣，推完不存檔） | 2026-12-03 檢查時發現；不影響轉送與關卡 |
 
 ---
 
@@ -85,7 +86,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 線材種類與距離上限 | ✅ | Cat6 銅纜、DAC、多模光纖 (OM4 + SR)、單模光纖 (OS2 + LR)；超過距離就沒有燈號 | 4-3 |
 | 連接埠型式 | ✅ | RJ45、SFP+ / SFP28、QSFP28，線材要和連接埠相符 | 4-1、4-3 |
 | 速率與雙工協商 | ✅ | 自動協商、寫死 `speed` / `duplex`、duplex mismatch、兩端速率寫死成不同值時連線建立不起來 | 10-4 |
-| PoE 供電 | ✅ | 只有 PoE 埠能供電；依等級保留瓦數、Cisco 的電話與 AP 用 CDP（AP 也可以用 LLDP）協商實際用量、`%ILPOWER` 的供電與拒絕紀錄、交換器的總預算、`power inline never`、`show power inline`；受電設備插電後才開機，交換器重開它們也跟著重開。沒有 802.3bt / UPOE | 5-2、12-1、12-3 |
+| PoE 供電 | ✅ | 只有 PoE 埠能供電；依等級保留瓦數、Cisco 的電話與 AP 用 CDP（AP 也可以用 LLDP）協商實際用量、`%ILPOWER` 的供電與拒絕紀錄、交換器的總預算、`power inline never`、`show power inline`；受電設備插電後才開機，交換器重開它們也跟著重開 | 5-2、12-1、12-3 |
 | 設備電源、介面 shutdown | ✅ | 任何設備可以關機，介面可以停用，錯誤訊息會指出是哪一台 | 10-2 |
 | 連線狀態與原因 | ✅ | 點網路線可以看線材、距離、協商結果與斷線原因 | 1-1、10-2 |
 | 線路故障 | ✅ | 故障演練會切斷指定的線路；線對斷掉的網路線會自動降到 100 Mbps（寫死 1000 時連不起來）；光纖的接頭髒了會讓收到的光太弱：燈還亮著，但有 CRC 錯誤、會掉封包；網路線接觸不良：每分鐘斷幾秒（%LINK-3-UPDOWN 的 flapping）、連著的時候有 CRC 錯誤，背景流量也會讓 CRC 一直增加 | 4-5、10-11 |
@@ -135,12 +136,12 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | ICMP 細節 | ✅ | 分段與 DF、ICMP「需要分段」與 PMTUD（被 ACL 擋掉就是黑洞）、IPsec 的額外負擔（通道裡 1427）、PPPoE 1492、TCP 的 MSS 與 `ip tcp adjust-mss`、家用路由器自動調整 MSS、ACL 的 ICMP 類型（`packet-too-big`、`unreachable`、`echo`…）、`ping … size … df-bit source …`、`ping -M do -s`；Destination Unreachable 的類型：路由器的 ACL 擋掉回 administratively prohibited、沒有路由回 network unreachable、找不到主機回 host unreachable（IOS ping 的 U.U.U、traceroute 的 !A / !N / !H、Linux 的 `From <路由器> … Destination Net Unreachable`），交換器默默丟掉、FortiGate 擋掉、回程斷掉只會逾時；ICMP Redirect：路由器從同一個介面進出、下一站和來源在同一個網段時照樣轉送，同時告訴主機直接送給下一站（主機的目的地快取記 10 分鐘，`ip route get` 標 `<redirected>`），`no ip redirects` 就不送，`debug ip icmp` 印出 redirect sent | 7-6、18-4 |
 | IOS 的 `traceroute` | ✅ | 逐站顯示，每一站三個探測封包；ECMP 時跟著雜湊走 | 10-3 |
 | BGP（eBGP） | ✅ | TCP 179 的鄰居狀態（Idle / Active / OpenSent / Established）、remote-as 寫錯 (Bad Peer AS)、hold time 180 秒、路徑向量與迴圈偵測、最佳路徑（weight、local-preference、AS path、origin、MED）、route-map / prefix-list / as-path ACL、`default-originate`；雙 ISP 的轉運站問題 | 13-4、19-2、21-1 |
-| iBGP 與 BGP 進階 | ✅ | iBGP（AD 200、可以隔多台路由器、Loopback 與 `update-source`，一個方向對得上就能建立）、下一站不變與 `next-hop-self`、inaccessible 的路不能當最佳路徑、遞迴查下一站、iBGP split horizon 與 BGP 黑洞、route reflector（Originator、Cluster list）、最佳路徑補上 eBGP 優先與 IGP metric、MED 只比同一個鄰居 AS、`network` 的 MED 是 IGP metric、RIB-failure、`ebgp-multihop`（真的看 TTL）與 `disable-connected-check`、community（`set community … additive`、`ip community-list standard`、`match community`、`send-community`、no-export / no-advertise、`ip bgp-community new-format`）、`redistribute bgp` 不含 iBGP 的路（`bgp redistribute-internal`）、`show ip bgp <網段>`；BGP 還不分 VRF；`allowas-in`（AS_PATH 裡可以有自己的 AS）、`as-override`（PE 把客戶的 AS 換掉） | 7-14、13-9、19-1 |
-| EIGRP、RIP | ✅ | EIGRP（傳統模式 `router eigrp <AS>` 與 named mode `router eigrp <名稱>`）：`network` 與萬用遮罩、passive-interface、鄰居條件（AS、K 值、同一個子網路、MD5 驗證與 key chain；Hello / Hold 不用一致）、介面斷線立刻拆鄰居、隔著交換器要等 Hold time；metric（最小頻寬 + 延遲總和，`bandwidth` / `delay`）、DUAL 的 successor 與 feasible successor、`variance` 不等價分擔、`maximum-paths`、split horizon、`ip summary-address eigrp`、`redistribute static \| connected \| ospf`（D EX、種子 metric 與 `default-metric`）；`show ip eigrp neighbors \| topology [all-links] \| interfaces`、`show ip protocols`、DUAL-5-NBRCHANGE 紀錄；stub（`eigrp stub` 的 connected / static / summary / redistributed / receive-only：只宣告自己的路、不轉告學來的路，鄰居不送 Query，`show ip eigrp neighbors detail` 的 Suppressing queries）；Active 與 Query：successor 斷了又沒有 feasible successor 就把路拿出路由表、問所有不是 stub 的鄰居，已經不在、Hold time 還沒到的鄰居不會回（Hold time 由對方的設定決定），90 秒送 SIA-Query、3 分鐘 stuck in active 重設那個鄰居（`%DUAL-3-SIA`、`show ip eigrp topology active` 的 Remaining replies）；named mode：`address-family ipv4 | ipv6 unicast autonomous-system`、`af-interface`（passive、Hello、Hold、MD5 與 HMAC-SHA-256 驗證、彙總、split-horizon、shutdown）、`topology base`（variance、maximum-paths、distance、redistribute）、64 位元的 wide metric（超過 1G 的介面延遲是 10¹³ ÷ 頻寬、路由表除以 rib-scale 128）、`show eigrp address-family …`；路由分頁的 EIGRP 卡片（stub、Active 的路）。RIP：v1 / v2（沒有設 version 送 v1、收兩種；介面的 send / receive version）、有類別的 `network`、auto-summary 與不連續的網段、RIPv1 不帶遮罩、跳數上限 15、split horizon、invalid / holddown / flush 計時（隔著交換器失聯要 240 秒才改走別條路）、text / MD5 驗證、`default-information originate`、重分配（進 RIP 用跳數，`redistribute rip` 進 OSPF）、`show ip rip database`、`debug ip rip`、RIP 卡片 | 13-11、13-12、13-14、19-5 |
-| VRF（VRF-Lite） | ✅ | `vrf definition`（`rd`、`address-family ipv4`）與舊式的 `ip vrf`；介面的 `vrf forwarding` 會清掉原本的 IP；同一個路由表裡網段重疊會被拒絕（`% … overlaps with …`），不同 VRF 可以重疊；`ip route vrf`、`show vrf`、`show ip route vrf`、`ping vrf`；圖形介面的 VRF 卡片與介面的 VRF 選單；每個 VRF 自己的 OSPF 程序（`router ospf <pid> vrf <名稱>`，每個（路由器, VRF）是各自的節點，和 CE 的全域程序成為鄰居）；用靜態路由洩漏（`ip route vrf X … global`、出口介面在另一個 VRF）。BGP 還不分 VRF，沒有 MP-BGP 的 route-target 匯入匯出 | 13-10、17-2 |
+| iBGP 與 BGP 進階 | ✅ | iBGP（AD 200、可以隔多台路由器、Loopback 與 `update-source`，一個方向對得上就能建立）、下一站不變與 `next-hop-self`、inaccessible 的路不能當最佳路徑、遞迴查下一站、iBGP split horizon 與 BGP 黑洞、route reflector（Originator、Cluster list）、最佳路徑補上 eBGP 優先與 IGP metric、MED 只比同一個鄰居 AS、`network` 的 MED 是 IGP metric、RIB-failure、`ebgp-multihop`（真的看 TTL）與 `disable-connected-check`、community（`set community … additive`、`ip community-list standard`、`match community`、`send-community`、no-export / no-advertise、`ip bgp-community new-format`）、`redistribute bgp` 不含 iBGP 的路（`bgp redistribute-internal`）、`show ip bgp <網段>`；`allowas-in`（AS_PATH 裡可以有自己的 AS）、`as-override`（PE 把客戶的 AS 換掉） | 7-14、13-9、19-1 |
+| EIGRP、RIP | ✅ | EIGRP（傳統模式 `router eigrp <AS>` 與 named mode `router eigrp <名稱>`）：`network` 與萬用遮罩、passive-interface、鄰居條件（AS、K 值、同一個子網路、MD5 驗證與 key chain；Hello / Hold 不用一致）、介面斷線立刻拆鄰居、隔著交換器要等 Hold time；metric（最小頻寬 + 延遲總和，`bandwidth` / `delay`）、DUAL 的 successor 與 feasible successor、`variance` 不等價分擔、`maximum-paths`、split horizon、`ip summary-address eigrp`、`redistribute static \| connected \| ospf`（D EX、種子 metric 與 `default-metric`）；`show ip eigrp neighbors \| topology [all-links] \| interfaces`、`show ip protocols`、DUAL-5-NBRCHANGE 紀錄；stub（`eigrp stub` 的 connected / static / summary / redistributed / receive-only：只宣告自己的路、不轉告學來的路，鄰居不送 Query，`show ip eigrp neighbors detail` 的 Suppressing queries）；Active 與 Query：successor 斷了又沒有 feasible successor 就把路拿出路由表、問所有不是 stub 的鄰居，已經不在、Hold time 還沒到的鄰居不會回（Hold time 由對方的設定決定），90 秒送 SIA-Query、3 分鐘 stuck in active 重設那個鄰居（`%DUAL-3-SIA`、`show ip eigrp topology active` 的 Remaining replies）；named mode：`address-family ipv4 \| ipv6 unicast autonomous-system`、`af-interface`（passive、Hello、Hold、MD5 與 HMAC-SHA-256 驗證、彙總、split-horizon、shutdown）、`topology base`（variance、maximum-paths、distance、redistribute）、64 位元的 wide metric（超過 1G 的介面延遲是 10¹³ ÷ 頻寬、路由表除以 rib-scale 128）、`show eigrp address-family …`；路由分頁的 EIGRP 卡片（stub、Active 的路）。RIP：v1 / v2（沒有設 version 送 v1、收兩種；介面的 send / receive version）、有類別的 `network`、auto-summary 與不連續的網段、RIPv1 不帶遮罩、跳數上限 15、split horizon、invalid / holddown / flush 計時（隔著交換器失聯要 240 秒才改走別條路）、text / MD5 驗證、`default-information originate`、重分配（進 RIP 用跳數，`redistribute rip` 進 OSPF）、`show ip rip database`、`debug ip rip`、RIP 卡片 | 13-11、13-12、13-14、19-5 |
+| VRF（VRF-Lite） | ✅ | `vrf definition`（`rd`、`address-family ipv4`）與舊式的 `ip vrf`；介面的 `vrf forwarding` 會清掉原本的 IP；同一個路由表裡網段重疊會被拒絕（`% … overlaps with …`），不同 VRF 可以重疊；`ip route vrf`、`show vrf`、`show ip route vrf`、`ping vrf`；圖形介面的 VRF 卡片與介面的 VRF 選單；每個 VRF 自己的 OSPF 程序（`router ospf <pid> vrf <名稱>`，每個（路由器, VRF）是各自的節點，和 CE 的全域程序成為鄰居）；用靜態路由洩漏（`ip route vrf X … global`、出口介面在另一個 VRF）；業者骨幹的 MPLS L3VPN（RD、route-target、MP-BGP 的 VPNv4）見第 6 節 | 13-10、17-2 |
 | 路由重分配、PBR | ✅ | `redistribute static \| connected \| bgp <AS>` 進 OSPF（ASBR、Type-5 LSA、O E2 固定 metric 與 O E1 加上內部 cost、種子 metric 20 / 1、預設路由不會跟著出去、IOS XE 自動補 subnets、`metric` / `metric-type` / `tag` / `route-map`）；`redistribute static \| connected \| ospf` 進 BGP（origin ?、MED 是原本的 cost、跑 OSPF 的直連網段也算）；route-map 的 `match ip address prefix-list \| <ACL>`、`match tag`、`set metric \| metric-type \| tag`；政策路由 `ip policy route-map`、`ip local policy route-map`、`set ip next-hop`（不通就照路由表）、`set ip default next-hop`；`show route-map`（Policy routing matches）、`show ip policy`、`show ip ospf database` 的 Type-5；路由分頁的重分配卡片與政策路由卡片。OSPF ↔ EIGRP 的雙向重分配（`redistribute eigrp <AS>` 連同跑 EIGRP 的直連網段、`redistribute ospf <程序> metric …`，重分配卡片也可以設定）；RIP 重分配進 OSPF（`redistribute rip`），靜態、直連、OSPF、EIGRP 重分配進 RIP（`metric <跳數>`，OSPF / EIGRP 沒有給就是 16）；兩個交界雙向重分配時管理距離造成的迴圈，用路由標籤與 distance 擋下 | 13-5、13-6、19-6 |
 | IP SLA 與物件追蹤 | ✅ | 見第 9 節 | 7-5、8-7、19-9 |
-| 多播 | ✅ | 第二層的多點傳送：來源送固定速率的串流（不會讓路的 UDP），電腦用 IGMP 加入群組（主機的「多點傳送」分頁、`ip maddr`）；交換器沒有 snooping 就像廣播一樣泛洪，有 IGMP snooping 而且 VLAN 裡有 querier（`ip igmp snooping querier`）才只送往有人加入的埠；`show ip igmp snooping [groups \| querier]`、流量熱圖看得到被串流佔掉的線路；送到基地台的串流在無線上用最低的基本速率送（5 GHz 6 Mbps、2.4 GHz 1 Mbps），空中時間被佔掉，同一台基地台的用戶端都變慢；基地台可以開「多點傳送轉單點傳送」。跨網段：`ip multicast-routing`、介面的 `ip pim sparse-mode \| dense-mode \| sparse-dense-mode`（開了 PIM 的介面也是那個網段的 IGMP querier）、`ip pim rp-address`；接收端的閘道照往來源的單點傳送路由一站一站加入（RPF：那個介面要有 PIM、要是 PIM 鄰居、sparse-mode 的 RP 要一致），串流沿著這條路送下來、只送一份；`show ip mroute`、`show ip pim neighbor \| interface \| rp mapping`、`show ip igmp groups`。dense-mode 沒有模擬「先泛洪再修剪」的過程 | 10-12、13-13 |
+| 多播 | ✅ | 第二層的多點傳送：來源送固定速率的串流（不會讓路的 UDP），電腦用 IGMP 加入群組（主機的「多點傳送」分頁、`ip maddr`）；交換器沒有 snooping 就像廣播一樣泛洪，有 IGMP snooping 而且 VLAN 裡有 querier（`ip igmp snooping querier`）才只送往有人加入的埠；`show ip igmp snooping [groups \| querier]`、流量熱圖看得到被串流佔掉的線路；送到基地台的串流在無線上用最低的基本速率送（5 GHz 6 Mbps、2.4 GHz 1 Mbps），空中時間被佔掉，同一台基地台的用戶端都變慢；基地台可以開「多點傳送轉單點傳送」。跨網段：`ip multicast-routing`、介面的 `ip pim sparse-mode \| dense-mode \| sparse-dense-mode`（開了 PIM 的介面也是那個網段的 IGMP querier）、`ip pim rp-address`；接收端的閘道照往來源的單點傳送路由一站一站加入（RPF：那個介面要有 PIM、要是 PIM 鄰居、sparse-mode 的 RP 要一致），串流沿著這條路送下來、只送一份；`show ip mroute`、`show ip pim neighbor \| interface \| rp mapping`、`show ip igmp groups` | 10-12、13-13 |
 
 ## 4. IP 服務
 
@@ -151,14 +152,14 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | DHCP 租約 | ✅ | 租約長度、過半續約、`sudo dhclient -r` / `sudo dhclient -v`、到期、伺服器失聯時沿用舊租約 | 1-3、10-1 |
 | 衝突偵測 | ✅ | 伺服器發放前先 ping；IP 位址衝突會標示出來 | 10-1 |
 | APIPA | ✅ | 拿不到租約時退回 169.254.x.x | 1-3 |
-| DNS 查詢 | ✅ | 自己架的 DNS 伺服器（A / CNAME / MX / PTR、每筆的 TTL）、用戶端依 TTL 快取（`resolvectl show-cache` / `flush-caches`）、`nslookup` 直接問伺服器不看快取、`-type=mx` 與反查、家用路由器的 DNS 代理；AAAA與轉送器、遞迴查詢後來補上了 | 3-7、9-7、10-8 |
-| DNS 的次要伺服器與 DNSSEC | ✅ | 主要 / 次要伺服器：SOA（serial、refresh、retry、expire）、次要伺服器照 refresh 用 UDP 53 問 serial、比較大才用 TCP 53 做 AXFR（改了記錄沒加 serial 就永遠是舊的），allow-transfer 比對主要伺服器看到的來源（NAT 之後），NOTIFY，retry，超過 expire 回 SERVFAIL；公共 resolver 遞迴查詢委派出去的區域（問不到或驗證失敗換下一台權威伺服器）；DNSSEC：簽章的有效期間、自動重新簽章、KSK 與父網域 DS 的對應，會驗證的 resolver（Google、Cloudflare）bogus 就回 SERVFAIL 加 EDE，不驗證的照常回答；`dig @伺服器`、`soa`、`axfr`、`dnskey`、`+dnssec`（RRSIG、ad）、`+cd`、`delv`；BIND 的 `rndc zonestatus | refresh | retransfer | notify | sign | signing -list`；DNS 分頁的 SOA、區域轉送、DNSSEC 與次要伺服器的卡片 | 11-18、6-23 |
+| DNS 查詢 | ✅ | 自己架的 DNS 伺服器（A / CNAME / MX / PTR、每筆的 TTL）、用戶端依 TTL 快取（`resolvectl show-cache` / `flush-caches`）、`nslookup` 直接問伺服器不看快取、`-type=mx` 與反查、家用路由器的 DNS 代理；AAAA、轉送器、遞迴查詢 | 3-7、9-7、10-8 |
+| DNS 的次要伺服器與 DNSSEC | ✅ | 主要 / 次要伺服器：SOA（serial、refresh、retry、expire）、次要伺服器照 refresh 用 UDP 53 問 serial、比較大才用 TCP 53 做 AXFR（改了記錄沒加 serial 就永遠是舊的），allow-transfer 比對主要伺服器看到的來源（NAT 之後），NOTIFY，retry，超過 expire 回 SERVFAIL；公共 resolver 遞迴查詢委派出去的區域（問不到或驗證失敗換下一台權威伺服器）；DNSSEC：簽章的有效期間、自動重新簽章、KSK 與父網域 DS 的對應，會驗證的 resolver（Google、Cloudflare）bogus 就回 SERVFAIL 加 EDE，不驗證的照常回答；`dig @伺服器`、`soa`、`axfr`、`dnskey`、`+dnssec`（RRSIG、ad）、`+cd`、`delv`；BIND 的 `rndc zonestatus \| refresh \| retransfer \| notify \| sign \| signing -list`；DNS 分頁的 SOA、區域轉送、DNSSEC 與次要伺服器的卡片 | 11-18、6-23 |
 | NAT | ✅ | PAT、一對一靜態 NAT、連接埠轉發、用 ACL 指定範圍、NAT 例外；可以查看轉換表 | 1-4、2-1、18-5 |
 | NAT 進階 | ✅ | 轉換表的閒置逾時（依協定不同，可以用 `ip nat translation` 調整）；位址池（`ip nat pool`、`ip nat inside source list … pool … [overload]`、一對一的動態 NAT 借光了就丟封包、閒置到 `ip nat translation timeout` 才釋放、`show ip nat statistics` 的 allocated / misses、規則還有轉換在用時不能改）；NAT hairpin：傳統的 inside / outside NAT 只轉換從 outside 進來的封包，內部連公用位址會失敗（用 split DNS 解決），沒有 outside 介面時靜態 NAT 不生效；NVI：介面上 `ip nat enable`、`ip nat source static`、`ip nat source list … interface … overload`，不分 inside / outside，進出 NVI 介面的都轉換，所以 hairpin 也通（伺服器看到的來源是路由器的公用位址）、`show ip nat nvi translations`；FortiGate 的 VIP：`set extintf`（只轉換從那個介面進來的，any 才處理內部連公用位址的 hairpin），伺服器和用戶端在同一個介面時 internal → internal 的政策要開 NAT（來源換成防火牆的位址）；用戶端收到「不是剛才連的那個位址」的回應會丟掉（只轉了一個方向的 hairpin 因此失敗） | 3-3、3-4、3-5 |
 | PPPoE | ✅ | 帳號密碼驗證與撥接（家用路由器、圖形介面）；IOS 的 Dialer 介面：實體介面的 `pppoe enable group global`、`pppoe-client dial-pool-number`，Dialer 的 `ip address negotiated`、`encapsulation ppp`、`dialer pool`、`ppp chap hostname / password`（或 `ppp pap sent-username`）、`mtu 1492`、`ip nat outside`、`ip tcp adjust-mss`，`ip nat inside source list … interface Dialer1 overload`、`ip route 0.0.0.0 0.0.0.0 Dialer1`，`show ip interface brief` 的位址在 Dialer（IPCP） | 1-4、1-5、2-5 |
 | NTP | ✅ | 每台設備有自己的時鐘；每 64 秒輪詢，IOS 約四分鐘後才採信；`ntp master`、`clock set`、`clock timezone`；伺服器失聯八次輪詢後失去同步；`service timestamps log \| debug`（datetime / msec / localtime / show-timezone / year、uptime，預設和 IOS 15 一樣用 UTC） | 6-18、11-8 |
 | Syslog | ✅ | 設備記下介面、OSPF、VRRP、VPN、err-disabled 等事件，用 UDP 514 送到伺服器；`logging trap` 設定門檻；伺服器有收件畫面 | 6-4、11-5、11-8 |
-| SNMP | ✅ | v2c community（RO / RW、綁標準 ACL）、v3 的 group / user（SHA + AES）、Trap（linkUp / linkDown / coldStart / authenticationFailure）；網管伺服器每 60 秒輪詢、依計數器差值算使用率；FortiGate 的 sysinfo / community / hosts / user 與 allowaccess snmp；沒有 MIB 瀏覽器與 SET | 11-4、11-7 |
+| SNMP | ✅ | v2c community（RO / RW、綁標準 ACL）、v3 的 group / user（SHA + AES）、Trap（linkUp / linkDown / coldStart / authenticationFailure）；網管伺服器每 60 秒輪詢、依計數器差值算使用率；FortiGate 的 sysinfo / community / hosts / user 與 allowaccess snmp | 11-4、11-7 |
 | TFTP / FTP / SCP | ✅ | TFTP（UDP 69，512 位元組區塊，速度看來回時間）與 FTP（帳號密碼、明文）：設定備份與還原、映像檔下載、伺服器的檔案分頁；SCP（`copy … scp://帳號@伺服器/檔名`，走 SSH TCP 22，密碼另外問、內容加密，伺服器的「SCP / SFTP 伺服器」角色，帳號和 FTP 共用） | 11-1、11-2 |
 | HTTP(S) 服務內容與憑證 | ✅ | 網站伺服器的「網站」分頁（標題、HTTP 301 轉到 HTTPS、目前的憑證、產生 CSR 交給 CA 簽發）；`curl` 會驗證憑證並給出和真的 curl 一樣的錯誤（`(60)` 過期 / 尚未生效 / 名稱不符 / 自簽 / 不信任的簽發者、`(35)` 沒有憑證），`-k`、`-v`、`-I`、`-L`；任務目標 `https`。網路設備的管理網頁出廠是自簽憑證 | 11-6、11-14、11-17 |
 | 負載平衡（地端） | ✅ | F5 BIG-IP i2800：self IP 與預設閘道；virtual server（VIP:埠、pool、SNAT None / Auto Map、source_addr persistence、Enabled / Disabled）；pool（Round Robin、Least Connections，成員 Enabled / Disabled / Forced Offline）；健康檢查（內建 tcp、http、https、gateway_icmp，自訂 http monitor 的 Send / Receive String：Receive String 空的時候 500 也算活著）；BIG-IP 替 VIP 回應 ARP、不屬於 virtual server 的流量預設拒絕、self IP 的 Port Lockdown；沒有 SNAT 時伺服器直接回給用戶端（非對稱路由）；網站伺服器的 HTTP 狀態碼（curl、`http` 任務目標的 `tries`） | 4-8 |
@@ -184,9 +185,9 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | NGFW / UTM | ✅ | 網頁過濾：FortiGuard 類別（設定檔、`config webfilter profile` 的 ftgd-wf filters）、政策的 utm-status / webfilter-profile / ssl-ssh-profile、SSL 檢查（no-inspection 看不到 HTTPS、certificate-inspection 看 SNI、deep-inspection 用 Fortinet_CA_SSL 重新簽憑證，電腦要信任）、HTTP 的封鎖頁面、「安全設定檔」分頁；應用程式控管（`config application list`，依類別封鎖 P2P / Proxy…）、IPS 感測器（`config ips sensor`，依嚴重程度封鎖 Log4Shell 這類攻擊）、政策的 application-list / ips-sensor。DNS 過濾（`config dnsfilter profile` 的 ftgd-dns filters、政策的 dnsfilter-profile，擋下的名稱回 208.91.112.55，不用解密）、防毒（`config antivirus profile` 的 http / ftp av-scan、政策的 av-profile，EICAR 測試檔，HTTPS 要 deep-inspection 才掃得到）、「安全設定檔」分頁的兩種設定檔 | 6-15、6-16、6-17 |
 | DoH 與沙箱 | ✅ | 瀏覽器的 DNS over HTTPS（主機的 `doh`：Firefox 用 HTTPS 問 DoH 伺服器，DNS 過濾看不到；連不上就退回系統的 DNS，strict 的除外；dig、nslookup 用系統的 DNS）；應用程式控管指定單一應用程式（`set application 47816` DNS.Over.HTTPS，certificate-inspection 看 SNI）；deep-inspection 的政策上 DNS 過濾解得開 DoH；FortiSandbox 1000F（OFTP、TCP 514）：`config system fortisandbox`（status、server、inline-scan）、防毒設定檔的 `fortisandbox-mode`（inline 等結果出來才放行；analytics 先放行、五分鐘後結果進資料庫才擋得住之後的下載）；「安全設定檔」分頁的應用程式 ID、FortiSandbox 卡片、主機的「瀏覽器的 DNS」卡片 | 6-24 |
 | 郵件過濾 | ✅ | `config emailfilter profile`：spam-filtering、options（spamfsip 寄件 IP 信譽、spamfsurl / spamfsphish 信裡的連結、spamrbl DNSBL、spambal 自己的清單）、SMTP 的 action（tag 在主旨加上標記照樣送達、discard 讓信消失而寄件人以為送到了、pass）；`config emailfilter block-allow-list`（寄件者樣式，clear / spam / reject）；政策的 emailfilter-profile；郵件伺服器的信箱列出最近的信、被標記的主旨與原因 | 6-25 |
-| DoS 防護 | ✅ | SYN flood：關卡放進來的攻擊流量（`state.attacks`），每次重算時照轉送規則看它打不打得到、路上的 FortiGate 有沒有擋；沒擋下來，目的主機那個埠的新連線全部排不進去。FortiGate 的 DoS 政策（`config firewall DoS-policy`、圖形介面）：看進來的介面、每一種異常的開關 / pass 或 block / 門檻，`diagnose ips anomaly list`、異常紀錄、連線表被佔了幾筆；場景上攻擊走過的線閃紅色。灌滿線路的洪水（攻擊的 `mbps`）：沿路每一段線路被佔掉多少，走到被丟掉的那一台為止，算進線路的負載與傳輸速率；業者照 BGP 的 community 65535:666 在上游丟掉（RTBH）；主機的 SYN cookie（`sysctl`、`dmesg`、`nstat`）。FortiGate 的 udp_flood / icmp_flood 門檻對洪水有效（丟在防火牆，前面的線還是滿的）；沒有清洗服務與 Flowspec | 6-21、6-22、19-8 |
+| DoS 防護 | ✅ | SYN flood：關卡放進來的攻擊流量（`state.attacks`），每次重算時照轉送規則看它打不打得到、路上的 FortiGate 有沒有擋；沒擋下來，目的主機那個埠的新連線全部排不進去。FortiGate 的 DoS 政策（`config firewall DoS-policy`、圖形介面）：看進來的介面、每一種異常的開關 / pass 或 block / 門檻，`diagnose ips anomaly list`、異常紀錄、連線表被佔了幾筆；場景上攻擊走過的線閃紅色。灌滿線路的洪水（攻擊的 `mbps`）：沿路每一段線路被佔掉多少，走到被丟掉的那一台為止，算進線路的負載與傳輸速率；業者照 BGP 的 community 65535:666 在上游丟掉（RTBH）；主機的 SYN cookie（`sysctl`、`dmesg`、`nstat`）。FortiGate 的 udp_flood / icmp_flood 門檻對洪水有效（丟在防火牆，前面的線還是滿的） | 6-21、6-22、19-8 |
 | DDoS 的上游處理與連線表 | ✅ | 業者的 DDoS 防護入口（「業者與網際網路」的分頁）：Flowspec 規則（目的位址、協定、來源 / 目的埠，traffic-rate 0 丟棄、大於 0 限速；業者只接受目的位址在客戶 BGP 網段裡的規則；比對得到的不分好壞，連回應也一樣）、清洗中心（整個網段的攻擊流量在業者那邊濾掉）、業者看到的攻擊清單；FortiGate 的連線表上限（60F 70 萬、100F 150 萬）：SYN flood 的半開連線塞滿之後，經過它的新連線一律建立不起來，已經建立的照常；`diagnose sys session stat` | 6-26 |
-| MACsec 與 TrustSec | ✅ | Catalyst 9300：`key chain … macsec`（CKN、cryptographic-algorithm、CAK）、`mka policy`（加密套件、key server 優先權）、交換埠的 `macsec network-link` / `mka policy` / `mka pre-shared-key`；兩端一致 MKA 才 Secured，must-secure 的那一端沒建立就丟掉所有資料（ARP、DHCP 的說明寫出原因）；TrustSec 的 SGT 分類（VLAN / IP 的靜態對應）、Trunk 的 inline tagging（`cts manual`、`policy static sgt … trusted`、`propagate sgt`）、role-based ACL、`cts role-based permissions` 與 `enforcement`（在路由出去的 VLAN 介面比對來源 SGT → 目的 SGT）；`show mka sessions`、`show macsec summary`、`show cts role-based sgt-map all | permissions | counters`；「安全」分頁的狀態卡片 | 6-27 |
+| MACsec 與 TrustSec | ✅ | Catalyst 9300：`key chain … macsec`（CKN、cryptographic-algorithm、CAK）、`mka policy`（加密套件、key server 優先權）、交換埠的 `macsec network-link` / `mka policy` / `mka pre-shared-key`；兩端一致 MKA 才 Secured，must-secure 的那一端沒建立就丟掉所有資料（ARP、DHCP 的說明寫出原因）；TrustSec 的 SGT 分類（VLAN / IP 的靜態對應）、Trunk 的 inline tagging（`cts manual`、`policy static sgt … trusted`、`propagate sgt`）、role-based ACL、`cts role-based permissions` 與 `enforcement`（在路由出去的 VLAN 介面比對來源 SGT → 目的 SGT）；`show mka sessions`、`show macsec summary`、`show cts role-based sgt-map all \| permissions \| counters`；「安全」分頁的狀態卡片 | 6-27 |
 | IPv6 安全 | ✅ | IPv6 ACL（見第 8 節）；冒牌的 Router Advertisement（主機用每一個 RA 的前綴各產生一個位址、預設閘道選 Router Preference 最高的）與 RA Guard（`ipv6 nd raguard policy` / `device-role host \| router` / `attach-policy`、`show ipv6 nd raguard policy`） | 9-5、9-6 |
 | 憑證與 PKI | ✅ | 公開 CA 與公司內部的 CA（公開 CA 不簽 .local、效期上限）、用戶端的信任清單（加入網域的電腦自動有公司的根憑證，`update-ca-certificates` 匯入）、有效期間用用戶端自己的時鐘判斷（`timedatectl`、自動設定時間）、SAN 與萬用字元；中繼 CA（公司的 Corp Issuing CA、公開 CA 的中繼）：網站要送出完整的憑證鏈，瀏覽器會照 AIA 自己補、OpenSSL（curl、程式）不會；憑證撤銷（瀏覽器查 CRL / OCSP 會擋下，Linux 的 curl 預設不查）、ACME（Let's Encrypt R11 → ISRG Root X1，`sudo certbot certificates`、`sudo certbot renew [--dry-run]`：HTTP-01 驗證真的從網際網路連 TCP 80，失敗時是 certbot 的錯誤訊息，成功換成 90 天的新憑證），用在 802.1X 的 EAP-TLS與 IOS 的 IKEv2 rsa-sig（trustpoint、SCEP、revocation-check） | 6-13、7-12、11-6、11-14、11-17 |
 
@@ -200,14 +201,14 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 遠端存取 SSL-VPN | ✅ | 使用者、群組、入口、連接埠；分割通道與全通道（`set split-tunneling disable`、面板的「分割通道」開關）：全通道時用戶端的流量全部進 VPN（自己的區域網路除外，問家用路由器的 DNS 照樣直接走），上網要有「遠端使用者 VPN → wan1」的政策並開 NAT。引擎裡加密的流量還是當成一層封裝處理（外層看得到位址與連接埠，看不到內容） | 7-2、7-15、7-19 |
 | ISP 線路型態 | ✅ | DHCP、固定 IP、PPPoE | 1-4、2-1 |
 | 雙線路備援 | ✅ | 浮動靜態路由 | 7-3、7-5 |
-| IKEv2 與憑證驗證 | ✅ | IKEv2：版本不一致、非對稱的預先共用金鑰、PFS 不一致要到第一次重新協商才失敗、IOS 的 proposal / policy / keyring / profile、FortiOS 的 `ike-version` 與 `psksecret-remote`、`show crypto ikev2 sa`。PKI：trustpoint、SCEP 的 `crypto pki authenticate` / `enroll`、`rsa-sig`、用自己的時鐘判斷有效期間、`revocation-check crl` 要拿得到 CRL、`identity local fqdn` 與 `match identity remote fqdn domain`、`%PKI-3-…` 紀錄、running-config 的 certificate chain。沒有 EAP 與 FortiGate 的憑證 | 7-4、7-12 |
+| IKEv2 與憑證驗證 | ✅ | IKEv2：版本不一致、非對稱的預先共用金鑰、PFS 不一致要到第一次重新協商才失敗、IOS 的 proposal / policy / keyring / profile、FortiOS 的 `ike-version` 與 `psksecret-remote`、`show crypto ikev2 sa`。PKI：trustpoint、SCEP 的 `crypto pki authenticate` / `enroll`、`rsa-sig`、用自己的時鐘判斷有效期間、`revocation-check crl` 要拿得到 CRL、`identity local fqdn` 與 `match identity remote fqdn domain`、`%PKI-3-…` 紀錄、running-config 的 certificate chain | 7-4、7-12 |
 | SA 的時間面 | ✅ | 協商 2 秒、兩個階段的金鑰壽命（兩端取較短的）與自動重新協商、DPD；IOS 沒設 keepalive 時要等金鑰到期才發現對端失聯 | — |
-| NAT-T | ✅ | NAT-D 從 IKE 的來源位址偵測 NAT，兩端都開著時 IKE 與 ESP 改走 UDP 4500（NAT 設備保留轉換，總公司主動連過去也通）；關掉 NAT-T 時 ESP 被 PAT 丟掉；對端要指向 NAT 之後的位址；ACL 要放 UDP 4500。NAT keepalive 與轉換逾時沒有模擬 | 7-11 |
-| GRE、IOS VTI、DMVPN | ✅ | Tunnel 介面（`tunnel source / destination / mode / key`、keepalive）、line protocol 看外層的路由、recursive routing 的暫停與 flapping、OSPF 的 cost 1000 與 point-to-point；`tunnel protection ipsec profile`（GRE over IPsec、VTI 的 line protocol 跟著 SA）；DMVPN 的 NHRP 註冊、multicast 複製、phase 2 的解析與 spoke 之間的動態 IPsec、phase 3 的 redirect / shortcut（H 路由）。沒有 OSPF point-to-multipoint、FortiGate 的 IPsec 介面模式、DMVPN 在 NAT 後面 | 7-7 – 7-10、9-8 |
-| 多站台 | ✅ | Hub-and-Spoke（7-4：分公司之間在總公司解密再加密、VPN → VPN 政策、加密範圍與 NAT 例外）；DMVPN 的 spoke 之間動態建立通道（7-10） | 7-4 |
-| Cisco SD-WAN | ✅ | 控制器（Validator、Controller、Manager）與 controller mode 的 Catalyst 8300：`system`（system-ip、site-id、organization-name、vbond）、`sdwan` → WAN 介面的 `tunnel-interface`（encapsulation ipsec、color [restrict]、allow-service）、`omp`；控制連線真的用 DTLS（UDP 12346）連 Validator，驗證 organization-name 與 Manager 清單裡的序號（valid / staging / invalid），失敗用真的錯誤碼（DCONFAIL、CTORGNMMIS、CRTREJSER、SYSIPCHNG）；TLOC 之間的 BFD；OMP 只發布服務 VPN（VRF）的網段，路由表是 code m、AD 251，封包包進 IPsec 走 VPN 0 到對面的 TLOC；`show sdwan control connections / connection-history / local-properties`、`show sdwan bfd sessions`、`show sdwan omp routes`；Manager 的 WAN Edge 清單與控制連線的狀態。沒有政策、範本推送、NAT 穿越 | 7-20 |
+| NAT-T | ✅ | NAT-D 從 IKE 的來源位址偵測 NAT，兩端都開著時 IKE 與 ESP 改走 UDP 4500（NAT 設備保留轉換，總公司主動連過去也通）；關掉 NAT-T 時 ESP 被 PAT 丟掉；對端要指向 NAT 之後的位址；ACL 要放 UDP 4500 | 7-11 |
+| GRE、IOS VTI、DMVPN | ✅ | Tunnel 介面（`tunnel source / destination / mode / key`、keepalive）、line protocol 看外層的路由、recursive routing 的暫停與 flapping、OSPF 的 cost 1000 與 point-to-point；`tunnel protection ipsec profile`（GRE over IPsec、VTI 的 line protocol 跟著 SA）；DMVPN 的 NHRP 註冊、multicast 複製、phase 2 的解析與 spoke 之間的動態 IPsec、phase 3 的 redirect / shortcut（H 路由） | 7-7 – 7-10、9-8 |
+| 多站台 | ✅ | Hub-and-Spoke：分公司之間在總公司解密再加密、VPN → VPN 政策、加密範圍與 NAT 例外；DMVPN 的 spoke 之間動態建立通道 | 7-4、7-10 |
+| Cisco SD-WAN | ✅ | 控制器（Validator、Controller、Manager）與 controller mode 的 Catalyst 8300：`system`（system-ip、site-id、organization-name、vbond）、`sdwan` → WAN 介面的 `tunnel-interface`（encapsulation ipsec、color [restrict]、allow-service）、`omp`；控制連線真的用 DTLS（UDP 12346）連 Validator，驗證 organization-name 與 Manager 清單裡的序號（valid / staging / invalid），失敗用真的錯誤碼（DCONFAIL、CTORGNMMIS、CRTREJSER、SYSIPCHNG）；TLOC 之間的 BFD；OMP 只發布服務 VPN（VRF）的網段，路由表是 code m、AD 251，封包包進 IPsec 走 VPN 0 到對面的 TLOC；`show sdwan control connections / connection-history / local-properties`、`show sdwan bfd sessions`、`show sdwan omp routes`；Manager 的 WAN Edge 清單與控制連線的狀態 | 7-20 |
 | SD-WAN | ✅ | FortiGate：成員與 virtual-wan-link 區域（被政策使用中的介面不能加入、政策的目的介面要寫 virtual-wan-link）、效能 SLA（從 ISP 線路的延遲、抖動、遺失量測，線路斷了判定 dead）、SD-WAN 規則（手動、SLA、最佳品質；沒有符合的依來源分散）；圖形介面的「SD-WAN」分頁、`config system sdwan`（含巢狀的 sla）、`diagnose sys sdwan health-check / service`；ISP 線路的品質也算進語音的 MOS | 7-13 |
-| 專線、MPLS、Metro Ethernet | ✅ | MPLS L3VPN 的觀念關卡：業者的 PE 與客戶的 CE 跑 eBGP，每個據點同一個 AS 被當成 AS_PATH 迴圈，`allowas-in` / `as-override`；Metro Ethernet 的 E-Line（業者的設備，「專線資訊」：EPL 整個埠透通 / EVPL 依 CE-VLAN 對應 EVC、MTU 1522；EVPL 不帶標籤的訊框丟掉，路由器用 dot1Q 子介面）；E-LAN（EP-LAN，多點；業者預設丟掉客戶的 BPDU，客戶自己的備援線變成 STP 看不見的迴圈；「專線資訊」向業者申請 L2PT 之後 BPDU 透通，STP 擋下一條）；業者的骨幹：PE 的 VRF 與 RD、`route-target import / export / both`、骨幹的 `mpls ip`（LDP 鄰居要兩端都開）、PE 之間的 MP-BGP（`address-family vpnv4`、`activate` 自動帶 extended community，拿掉的話 RT 不見、收到也不匯入）、`address-family ipv4 vrf` 的 `redistribute connected / static`；VPN 封包貼兩層標籤走骨幹，少一段 LDP 就在那一站被丟掉（控制平面全都正常）；RT 匯入錯了，兩家用同一組位址的客戶就混在一起；`show mpls ldp neighbor`、`show mpls interfaces`、`show mpls forwarding-table`、`show bgp vpnv4 unicast all [summary]`、`show vrf detail`。PE 與 CE 之間只做靜態路由（沒有 VRF 裡的 eBGP） | 7-14、7-16、7-17、7-18 |
+| 專線、MPLS、Metro Ethernet | ✅ | MPLS L3VPN 的觀念關卡：業者的 PE 與客戶的 CE 跑 eBGP，每個據點同一個 AS 被當成 AS_PATH 迴圈，`allowas-in` / `as-override`；Metro Ethernet 的 E-Line（業者的設備，「專線資訊」：EPL 整個埠透通 / EVPL 依 CE-VLAN 對應 EVC、MTU 1522；EVPL 不帶標籤的訊框丟掉，路由器用 dot1Q 子介面）；E-LAN（EP-LAN，多點；業者預設丟掉客戶的 BPDU，客戶自己的備援線變成 STP 看不見的迴圈；「專線資訊」向業者申請 L2PT 之後 BPDU 透通，STP 擋下一條）；業者的骨幹：PE 的 VRF 與 RD、`route-target import / export / both`、骨幹的 `mpls ip`（LDP 鄰居要兩端都開）、PE 之間的 MP-BGP（`address-family vpnv4`、`activate` 自動帶 extended community，拿掉的話 RT 不見、收到也不匯入）、`address-family ipv4 vrf` 的 `redistribute connected / static`；VPN 封包貼兩層標籤走骨幹，少一段 LDP 就在那一站被丟掉（控制平面全都正常）；RT 匯入錯了，兩家用同一組位址的客戶就混在一起；`show mpls ldp neighbor`、`show mpls interfaces`、`show mpls forwarding-table`、`show bgp vpnv4 unicast all [summary]`、`show vrf detail` | 7-14、7-16、7-17、7-18 |
 
 ## 7. 無線網路
 
@@ -233,12 +234,12 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 位址與鄰居探索 | ✅ | Link-local、SLAAC、NDP | 9-1 |
 | 靜態路由與雙協定 | ✅ | `ping` 支援 IPv6；`show ipv6 route`、`show ipv6 interface brief` | 9-2 |
 | DHCPv6 | ✅ | RA 的 M / O / A 旗標、Stateless 與 Stateful、Relay、binding、DUID / IAID；收不到 RA 時自己試 DHCPv6（Windows 的行為）；Prefix Delegation：ISP 的線路委派 /56，IOS 的 `ipv6 dhcp client pd`、一般前綴 `ipv6 address <名稱> ::1:0:0:0:1/64`、`ipv6 address autoconfig [default]`、`show ipv6 general-prefix`、`show ipv6 dhcp interface`；網際網路有 IPv6 的主機與 AAAA、委派出去的前綴路由指回客戶，別的前綴沒有回程 | 9-3、9-9 |
-| OSPFv3 | ✅ | 和 OSPFv2 共用同一套計算（DR / BDR、計時、多區域、ECMP、E2 預設路由）；link-local 鄰居與下一站、Router ID 仍是 32 位元（NORTRID）、被動介面、`show ipv6 ospf …`。沒有 IPsec 驗證與 area range | 9-4、9-8 |
+| OSPFv3 | ✅ | 和 OSPFv2 共用同一套計算（DR / BDR、計時、多區域、ECMP、E2 預設路由）；link-local 鄰居與下一站、Router ID 仍是 32 位元（NORTRID）、被動介面、`show ipv6 ospf …` | 9-4、9-8 |
 | IPv6 的 ACL 與防火牆政策 | ✅ | IOS 的 IPv6 ACL（`ipv6 traffic-filter`、序號、隱含的 ND 允許規則、命中次數）；FortiGate 的 IPv6：介面的 `config ipv6`（static、dhcp 與前綴委派、delegated 子網路、送 RA）、政策的 srcaddr6 / dstaddr6（只寫 IPv4 位址的政策不放行 IPv6，隱含拒絕會指出是哪一條）、圖形介面的 IPv6 欄位 | 9-5、9-10 |
 | DNS 的 AAAA 記錄 | ✅ | AAAA（CNAME 一樣追下去）、快取、`nslookup -type=aaaa`；有全域 IPv6 的電腦優先用 AAAA（RFC 6724），`ping -4 / -6`，瀏覽器與 curl 的 Happy Eyeballs。DNS 查詢走 IPv4 | 9-7 |
 | 過渡機制 | ✅ | IPv6 經過 IPv4 的 Tunnel（GRE、`tunnel mode ipv6ip`，OSPFv3 在 Tunnel 上）；IOS XE 的 stateful NAT64（`nat64 prefix stateful`、`nat64 v6v4 list … overload`、介面的 `nat64 enable`、`show nat64 translations / statistics`）與 DNS 伺服器的 DNS64（只有 A 記錄時用前綴合成 AAAA）、DNS 伺服器的轉送 (forwarder)、IPv6-only 的主機用 IPv6 查 DNS | 9-11 |
-| EIGRP for IPv6 | ✅ | 傳統模式（`ipv6 router eigrp <AS>`、介面上 `ipv6 eigrp <AS>`、Hello / Hold / 彙總 / 驗證 / split-horizon、`shutdown`）與 named mode（`address-family ipv6`，所有 IPv6 介面自動加入、`af-interface` 底下 `shutdown` 排除）；和 IPv4 同一套 DUAL、stub、Active 與 SIA；鄰居與下一站是 link-local；Router ID 仍是 32 位元，純 IPv6 的路由器選不出來就不啟動；`redistribute connected | static | rip <名稱>`；`show ipv6 eigrp neighbors | topology | interfaces`、`show ipv6 route eigrp`、`show ipv6 protocols`；路由分頁的 EIGRP for IPv6 卡片 | 9-12 |
-| RIPng | ✅ | `ipv6 router rip <名稱>`、介面上 `ipv6 rip <名稱> enable`（名稱只在本機有意義）、UDP 521 / FF02::9、link-local 的下一站；IOS 的 metric（送出 1、收到再加 metric-offset，隔一台是 [120/2]）、16 到不了；30 秒更新、180 秒 expire、holddown 0；split horizon、poison reverse；`default-information originate | only`；`redistribute connected | static | eigrp | ospf [metric]`，EIGRP 也能重分配 RIPng；`show ipv6 rip [database | next-hops]`、`show ipv6 route rip` | 9-12 |
+| EIGRP for IPv6 | ✅ | 傳統模式（`ipv6 router eigrp <AS>`、介面上 `ipv6 eigrp <AS>`、Hello / Hold / 彙總 / 驗證 / split-horizon、`shutdown`）與 named mode（`address-family ipv6`，所有 IPv6 介面自動加入、`af-interface` 底下 `shutdown` 排除）；和 IPv4 同一套 DUAL、stub、Active 與 SIA；鄰居與下一站是 link-local；Router ID 仍是 32 位元，純 IPv6 的路由器選不出來就不啟動；`redistribute connected \| static \| rip <名稱>`；`show ipv6 eigrp neighbors \| topology \| interfaces`、`show ipv6 route eigrp`、`show ipv6 protocols`；路由分頁的 EIGRP for IPv6 卡片 | 9-12 |
+| RIPng | ✅ | `ipv6 router rip <名稱>`、介面上 `ipv6 rip <名稱> enable`（名稱只在本機有意義）、UDP 521 / FF02::9、link-local 的下一站；IOS 的 metric（送出 1、收到再加 metric-offset，隔一台是 [120/2]）、16 到不了；30 秒更新、180 秒 expire、holddown 0；split horizon、poison reverse；`default-information originate \| only`；`redistribute connected \| static \| eigrp \| ospf [metric]`，EIGRP 也能重分配 RIPng；`show ipv6 rip [database \| next-hops]`、`show ipv6 route rip` | 9-12 |
 | IPv6 over VPN | ✅ | GRE over IPsec 載 IPv6；`tunnel mode ipsec ipv4` 的 VTI 只載 IPv4，OSPFv3 的 Hello 過不去 | 9-8 |
 
 ## 9. 高可用
@@ -274,8 +275,8 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 其他逾時 | ✅ | MAC 位址表、NAT 轉換表、防火牆連線、IPsec SA 都會過期；SSH / Telnet 是長時間保持的連線，閒置太久會被設備登出、或被路上的防火牆忘掉 | — |
 | 開機時間 | ✅ | 依機型 2 秒到 4 分鐘；按下電源或 `reload` / `execute reboot` 之後，這段時間和關機一樣 | — |
 | 流量互相擠壓 | ✅ | 背景流量依路徑上剩下的頻寬分配（小的先滿足、其餘平分，近似 TCP 公平分享）；`iperf3` 與檔案傳輸會和它們搶頻寬 | 11-7、21-2 |
-| QoS | ✅ | MQC：class-map、policy-map（priority / LLQ、bandwidth、fair-queue、queue-limit、set dscp、police、shape 加子政策）、service-policy；Catalyst 2960 的 `mls qos`、trust 與 CoS→DSCP 對照表、AutoQoS；營運商的 CIR 管制；`show policy-map interface`。沒有 WRED、交換器的出口佇列、FortiGate 的流量整形 | 12-2、12-4 |
-| 無損乙太網路（RoCEv2） | ✅ | 訓練工作的 RDMA 流量（`state.rdma`）照 max-min 分配；塞住的出口往回逐跳檢查分類（NX-OS 的 type qos）、no-drop（network-qos 的 `pause pfc-cos`）、PFC（交換器的埠與伺服器的網路卡，auto 靠 DCBX）、ECN（queuing 的 `random-detect … ecn` 與兩端的 DCQCN）：掉封包只剩四分之一、只靠 PFC 會連帶暫停同一個優先權的其他流 (head-of-line blocking)、ECN 加 PFC 才是無損又不互相拖累；PFC storm 一路回堵，PFC watchdog 關掉卡住的佇列；`show interface priority-flow-control`、`show queuing interface`、`show queuing pfc-queue`、`show policy-map system`；伺服器的 `mlnx_qos`、`cma_roce_tos`、`rdma statistic`、`ib_write_bw`；`rdma` 任務目標與 storm 的故障演練。沒有緩衝區大小、PFC 死結、DCQCN 的參數 | 22-3 |
+| QoS | ✅ | MQC：class-map、policy-map（priority / LLQ、bandwidth、fair-queue、queue-limit、set dscp、police、shape 加子政策）、service-policy；Catalyst 2960 的 `mls qos`、trust 與 CoS→DSCP 對照表、AutoQoS；營運商的 CIR 管制；`show policy-map interface` | 12-2、12-4 |
+| 無損乙太網路（RoCEv2） | ✅ | 訓練工作的 RDMA 流量（`state.rdma`）照 max-min 分配；塞住的出口往回逐跳檢查分類（NX-OS 的 type qos）、no-drop（network-qos 的 `pause pfc-cos`）、PFC（交換器的埠與伺服器的網路卡，auto 靠 DCBX）、ECN（queuing 的 `random-detect … ecn` 與兩端的 DCQCN）：掉封包只剩四分之一、只靠 PFC 會連帶暫停同一個優先權的其他流 (head-of-line blocking)、ECN 加 PFC 才是無損又不互相拖累；PFC storm 一路回堵，PFC watchdog 關掉卡住的佇列；`show interface priority-flow-control`、`show queuing interface`、`show queuing pfc-queue`、`show policy-map system`；伺服器的 `mlnx_qos`、`cma_roce_tos`、`rdma statistic`、`ib_write_bw`；`rdma` 任務目標與 storm 的故障演練 | 22-3 |
 | 排程事件 | ✅ | 關卡劇本 `s.script`：時間到了切斷 / 修好線路、開關背景流量，跳出通知，線路的說明寫出原因；快轉到收斂不會特地跳過去 | 12-4 |
 | 流量產生器與流量圖 | ✅ | 主機可以新增持續傳輸；網管畫面有每條線路的使用率與趨勢；2D 拓撲圖的「流量熱圖」：每條線依比較忙的方向著色（綠、黃、橘、紅）、越忙越粗，中間標出 Mbps 與使用率 | 11-4、21-2 |
 
@@ -308,14 +309,14 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 功能 | 狀態 | 說明 | 關卡 |
 | --- | --- | --- | --- |
 | REST API / RESTCONF / NETCONF | ✅ | IOS XE 的 RESTCONF（介面、主機名稱、VLAN、靜態路由）、Basic 驗證、JSON / XML、狀態碼、自簽憑證；NETCONF（`netconf-yang`、SSH 的 830 埠要有 RSA 金鑰、<hello> 的 capabilities、running 的 <get-config> / <edit-config>、<rpc-error>）；主機的 API 分頁、curl 與 netconf-console2 | 15-1、15-4 |
-| 設定檔與批次部署 | ✅ | Ansible：inventory、YAML、network_cli、cisco.ios 資源模組、ios_config / ios_command、--check、冪等；沒有 roles、Vault。Terraform：main.tf（HCL，aws_security_group 的 inline 規則）、init / validate / plan / apply（要回答 yes）、組態漂移 (drift)、import、apply -refresh-only、terraform.tfstate | 15-2、15-6、16-5、21-6 |
-| Python 腳本 | ✅ | 自動化工作站的「Python」分頁與 `python3`：Python 3 的子集（資料型態、流程、函式、例外、f-string、推導式），Traceback 照 Python 的格式；`requests` 真的走網路到 RESTCONF（SSLError、InsecureRequestWarning、XML 與 `.json()`、`raise_for_status()`、ConnectionError），`netmiko` 用 SSH 登入 IOS 下指令；`json`、`urllib.parse`、`re`。沒有 class、lambda、檔案 | 15-7 |
+| 設定檔與批次部署 | ✅ | Ansible：inventory、YAML、network_cli、cisco.ios 資源模組、ios_config / ios_command、--check、冪等。Terraform：main.tf（HCL，aws_security_group 的 inline 規則）、init / validate / plan / apply（要回答 yes）、組態漂移 (drift)、import、apply -refresh-only、terraform.tfstate | 15-2、15-6、16-5、21-6 |
+| Python 腳本 | ✅ | 自動化工作站的「Python」分頁與 `python3`：Python 3 的子集（資料型態、流程、函式、例外、f-string、推導式），Traceback 照 Python 的格式；`requests` 真的走網路到 RESTCONF（SSLError、InsecureRequestWarning、XML 與 `.json()`、`raise_for_status()`、ConnectionError），`netmiko` 用 SSH 登入 IOS 下指令；`json`、`urllib.parse`、`re` | 15-7 |
 | 控制器式網路 | ✅ | Catalyst Center：Token 驗證的北向 API、SNMP / SSH 輪詢的設備清單、AI 驅動的問題清單；範本（Velocity 變數、草稿與提交的版本、用 SSH 部署到選取的設備、每台的 SUCCESS / FAILURE 與失敗的那一行）；API 只能讀取，範本只能在圖形介面部署 | 15-3、15-5 |
-| SD-Access | ✅ | Catalyst 9300 的 `router lisp`（locator-set、`service ipv4`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）、anycast gateway（VLAN 介面的 `mac-address 0000.0c9f.f341` 與 `lisp mobility`）；edge 用 device-tracking 學到端點，經過 TCP 4342 的 session 向 control plane 註冊（金鑰不對是 Authentication failure、範圍外是 Not valid site eid prefix）；map-cache：查到是 complete、查不到先送 border（PETR）、Negative Map-Reply 是不重疊的最大區塊；VXLAN（UDP 4789，VNI 是 instance-id）帶著 SGT，在出口的 edge 照 `cts role-based permissions` 執行；border 的 IP pool 是 LISP 的 Null0 路由，交接 VLAN 接 fusion router；Catalyst Center 的「SD-Access」分頁：Fabric 的角色與狀態、重新佈建（SSH 推整份設定）、Host Onboarding、Group-Based Access Control 的矩陣。沒有 L2 的 instance-id、無線 fabric、ISE、per-VRF 的 eBGP 交接 | 15-8 |
+| SD-Access | ✅ | Catalyst 9300 的 `router lisp`（locator-set、`service ipv4`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）、anycast gateway（VLAN 介面的 `mac-address 0000.0c9f.f341` 與 `lisp mobility`）；edge 用 device-tracking 學到端點，經過 TCP 4342 的 session 向 control plane 註冊（金鑰不對是 Authentication failure、範圍外是 Not valid site eid prefix）；map-cache：查到是 complete、查不到先送 border（PETR）、Negative Map-Reply 是不重疊的最大區塊；VXLAN（UDP 4789，VNI 是 instance-id）帶著 SGT，在出口的 edge 照 `cts role-based permissions` 執行；border 的 IP pool 是 LISP 的 Null0 路由，交接 VLAN 接 fusion router；Catalyst Center 的「SD-Access」分頁：Fabric 的角色與狀態、重新佈建（SSH 推整份設定）、Host Onboarding、Group-Based Access Control 的矩陣 | 15-8 |
 | Cisco ACI | ✅ | APIC 的物件模型：Fabric Membership（LLDP 探索、Nodes Pending Registration、Node ID 與名稱、TEP）、Access Policies（VLAN pool → physical domain → AAEP → interface policy group → interface profile → switch profile）、Tenant（VRF 的 enforced / unenforced、BD 與 pervasive gateway、Application Profile、EPG 的 domain 與 static port、contract 的 subject 與 filter）；static port 整條解析，F0467 的 invalid-vlan、invalid-path、encap-already-in-use 照原文；Leaf 學端點（埠 + encap → EPG、只學 BD subnet 裡的位址）、跨 Leaf 經過 Spine 的 iVXLAN（同一個 BD 橋接：ARP 不泛洪、BD 的 VNID、TTL 不變；不同的 BD 在入口的 Leaf 路由、VRF 的 VNID）、一台 Spine 斷線改走另一台；zoning rule（pcTag、fully_qual(7)、implicit deny 的 any_any_any(21)、packet-log deny）。ACI 模式的 Leaf / Spine 只能 show（`show lldp neighbors`、`show discoveryissues`、`show isis dteps vrf overlay-1`、`show vlan extended`、`show endpoint`、`show zoning-rule`、`show ip route vrf`、`show logging ip access-list internal packet-log deny`），APIC 的 CLI 有 `acidiag fnvread`、`moquery -c fvCEp`、`moquery -c faultInst` | 21-10 |
 | 雲端 | ✅ | AWS 的 VPC：子網路與路由表、IGW 與彈性 IP、NAT 閘道、安全群組、網路 ACL、VGW 與站對站 VPN（路由傳播、下載設定檔）、應用程式負載平衡器（接聽器、目標群組、健康檢查要過目標的安全群組與網路 ACL、沒有健康的目標回 503）、多個 VPC：VPC peering（要對方接受、網段不能重疊、不能轉送）與 Transit Gateway（attachment、路由傳播、靜態路由） | 16-1 – 16-4 |
 | 虛擬化 | ✅ | VMware ESXi 主機：虛擬交換器、連接埠群組與 VLAN 標籤 (VST)、vmk0 管理介面、虛擬機器（虛擬網卡只能接主機的虛擬埠）、不送 DTP / BPDU；NIC teaming：vmnic0、vmnic1 兩張上行（依虛擬埠輪流分配、斷線自動改走另一張、Active / Standby、上行之間不轉送、從上行收到的廣播只交給固定走那張的 VM）；路由器的 VRF 見第 3 節；vMotion：其他的 VMkernel 介面卡（vmk1…：連接埠群組、IP、啟用 vMotion）、相容性檢查（兩台主機的 vMotion 介面卡用 TCP 8000 真的連一次、目的主機要有同名的連接埠群組與空的虛擬埠；只比對名稱、不比對 VLAN）、遷移時虛擬網卡接到目的主機同名的群組 →「虛擬機器」分頁；IP hash 的 teaming：vSwitch 的上行綁成一條靜態的 EtherChannel（標準 vSwitch 不會 LACP，交換器要 mode on），「上行」卡片選負載平衡；Distributed Switch 的 LACP LAG 沒有另外做 | 17-1、17-4、17-5、17-6 |
-| 容器 (Docker) | ✅ | Linux 主機上的 Docker：預設的 bridge 網路（docker0、veth、172.17.0.0/16）、`-p [位址:]主機埠:容器埠` 發佈（埠對錯會被重設、只綁 127.0.0.1 別台連不到、同一個埠不能發佈兩次）、改連接埠要重建容器；`docker ps / run / stop / start / rm / port / logs / inspect / images / network ls`、`ip addr` 看得到 docker0 與 veth；主機的「Docker」分頁。沒有自訂網路、Compose、volume | 17-3 |
+| 容器 (Docker) | ✅ | Linux 主機上的 Docker：預設的 bridge 網路（docker0、veth、172.17.0.0/16）、`-p [位址:]主機埠:容器埠` 發佈（埠對錯會被重設、只綁 127.0.0.1 別台連不到、同一個埠不能發佈兩次）、改連接埠要重建容器；`docker ps / run / stop / start / rm / port / logs / inspect / images / network ls`、`ip addr` 看得到 docker0 與 veth；主機的「Docker」分頁 | 17-3 |
 
 ## 13. 設備型錄
 
@@ -344,17 +345,17 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- | --- |
 | 關卡 | ✅ | 22 章 206 關（清單見第 17 節） | — |
 | 任務目標 | ✅ | ping、TCP、UDP、DHCP、設定檢查、故障演練、IPv6 ping、傳輸速率、遠端登入（SSH / Telnet 帳號密碼）、IP 電話註冊、通話品質 (MOS)、HTTPS（連得上之後還要通過憑證驗證）、路徑（一定要經過 / 不能經過某台設備）；TCP 的目標交握完還會送一個裝滿的資料區段（設了 DF），MTU 的問題才看得出來 | — |
-| 觀察題 | ✅ | 任務目標的一種（`type: 'ask'`，engine/ask.js）：玩家觀察之後作答，不是把網路弄通。單選、複選、填空（MAC、IP、埠名、數字，比對前先正規化）；正確答案由關卡給的函式從目前的網路算出來（換了接線、VLAN，答案跟著變）；每個錯的選項有自己的說明，填空題可以針對常見的錯誤答案給回饋；答案存在 `state.answers`（存檔、復原、參考解法都看得到）。作答馬上判定，不影響其他目標的結果 | 第 18 章 |
+| 觀察題 | ✅ | 任務目標的一種（`type: 'ask'`，engine/ask.js）：玩家觀察之後作答，不是把網路弄通。單選、複選、填空（MAC、IP、埠名、數字，比對前先正規化）；正確答案由關卡給的函式從目前的網路算出來（換了接線、VLAN，答案跟著變）；每個錯的選項有自己的說明，填空題可以針對常見的錯誤答案給回饋；答案存在 `state.answers`（存檔、復原、參考解法都看得到）。作答馬上判定，不影響其他目標的結果 | 18-1 – 18-5 |
 | 提示與星等 | ✅ | 每關 3 個提示，看一個少一顆星 | — |
 | 學習卡 | ✅ | 每關 2 到 4 張觀念說明 | — |
 | 題庫 | ✅ | 293 題觀念題（含 CCNA 5.2 安全計畫的要素、封裝、TCP 的可靠傳輸、DNS 轉送器、DoS、零信任、VXLAN、RPO / RTO）、隨機產生的子網路計算題、過關後的小考 | — |
 | 證照地圖 | ✅ | 六種考試的條目與關卡對照、完成進度：CCNA、Network+、Security+，加上 CCNP ENCOR（350-401 v1.2）、CCNP ENARSI（300-410 v1.1）、CCIE Enterprise Infrastructure（v1.1 實作，整理到第二層） | — |
 | 學習路線 | ✅ | 九條依目的排好順序的路線（src/data/paths.js）：新手入門、CCNA 重點、故障排除實戰、網路安全、廣域網路與 VPN、資料中心與雲端、無線網路、維運與自動化、CCNP / CCIE 進階；每條分階段、有進度與「接著做」，共用到 184 關 | — |
-| 故障排除章 | ✅ | 網路已經設定好但被改壞，要自己找出原因 | 第 10 章 |
+| 故障排除章 | ✅ | 網路已經設定好但被改壞，要自己找出原因 | 10-1 – 10-17 |
 | 自由模式 | ✅ | 自己擺設備、接線、設定；可以存目標、匯出與匯入 | — |
 | 復原與重做 | ✅ | 設定與接線的每一步都可以復原、重做（Ctrl + Z / Ctrl + Y） | — |
 | 進度保存 | ✅ | 自動存檔、`?profile=` 多份進度 | — |
-| 操作說明 | ✅ | 說明與圖例；第一次進第 1-1 關有互動導覽（六個步驟，依遊戲真正的狀態自動前進，可以跳過，說明裡可以重看） | — |
+| 操作說明 | ✅ | 說明與圖例；第一次進第一關有互動導覽（六個步驟，依遊戲真正的狀態自動前進，可以跳過，說明裡可以重看） | 1-1 |
 | 參考解法 | ✅ | 提示看完之後可以看參考解法改了哪些地方（Cisco 設備是 running-config 的差異，其他設備列出改了哪些欄位、接了哪些線），也可以讓它示範一次（重置、套用、自動跑測試，不計星） | — |
 | 關卡編輯 | ⏸ | 自由模式的「關卡設計」：名稱、任務說明、提示、鎖定設備，試玩、存成自訂關卡、匯出與匯入關卡檔 | — |
 | 評分 | ✅ | 實際作答時間（對照依目標數估計的標準時間）、提示、完整測試次數 → S / A / B / C；設定變更次數只供參考 | — |
@@ -394,7 +395,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- | --- |
 | 引擎測試 | ✅ | 關卡重播、負面案例、故障情境、CLI 來回驗證、時鐘、頻寬、資料檢查 | — |
 | 建置 | ✅ | `vite build` | — |
-| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 687 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
+| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 797 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 797 個約 12 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
 | 靜態檢查 | ✅ | ESLint 9（`npm run lint`）：`eslint.config.js` 用 recommended 的規則，瀏覽器、Node、Service Worker 各自的全域變數；沒用到的參數不算（面板函式的介面一致），中文的全形空白與比對命令列輸出的多個空白是故意的。第一次跑抓到的真正問題：Linux 終端機的 `sudo ip link set … mtu` 與 `sudo ip route flush cache` 用到另一個函式裡的 `sudo`（一執行就 ReferenceError）、`show cdp neighbors` 定義了兩次（前面那個舊的從來沒有用到）、return 之後到不了的程式、六十幾個沒用到的 import 與變數，都已經修好 | — |
 | 模組拆分 | ✅ | `sim.js` 原本 3200 行，依層級拆成 `engine/sim/` 底下 12 個模組（core、phys、l2、wifi、l3、tunnels、auth、forward、transact、resolve、objectives、bandwidth），各 60 – 660 行；`sim.js` 只留重新計算與模擬時鐘（約 270 行），並匯出和拆開之前一模一樣的 71 個公開名稱，其他程式不用改 | — |
 | 打包體積 | ✅ | 分成 three.js、引擎、關卡與題庫、介面四個檔案（各 220 – 520 KB），改關卡時不用重新下載 three.js 與引擎 | — |
@@ -453,7 +454,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 19. 實作紀錄
 
-57 個階段全部完成。當初依「對真實度的幫助」與「相依關係」排列，前面的做完後面才做得起來；留在這裡，是每一項功能什麼時候、為了什麼做的紀錄。「關卡」欄是那個階段新增的關卡。
+62 個階段全部完成。當初依「對真實度的幫助」與「相依關係」排列，前面的做完後面才做得起來；留在這裡，是每一項功能什麼時候、為了什麼做的紀錄。「關卡」欄是那個階段新增的關卡。
 
 | 階段 | 內容 | 關卡 | 理由 |
 | --- | --- | --- | --- |
@@ -524,7 +525,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 第 4 章的資料中心停在「一對 Spine、幾台 Leaf、OSPF」。這一節把它往兩個方向延伸：**規模**（幾百台交換器的 Clos 架構怎麼設計、怎麼自動化、怎麼維護）與 **AI / GPU 叢集**（為了 RDMA 而生的無損乙太網路、rail 的接法、400G 的線、一櫃幾十 kW 的電）。這兩塊是現在資料中心網路變化最快、也最缺人的地方。
 
-兩章共 18 關、知識庫的十六篇文章與下面列的引擎功能都已經完成（第 27 到 37 階段）。這一節留作設計的依據，以及查證過的語法與輸出格式的紀錄。
+這裡設計的 18 關（21-1 – 21-9、22-1 – 22-9）、知識庫的十六篇文章與下面列的引擎功能都已經完成（第 27 到 37 階段）；21-10 的 ACI 是後來加的，設計見第 21 節。這一節留作設計的依據，以及查證過的語法與輸出格式的紀錄。
 
 ### 設計原則
 
@@ -617,7 +618,9 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 21. SD-Access、ACI、Intersight 與延遲載入的設計
 
-「還可以做的」剩下的四項：園區的 SD-Access、資料中心的 ACI、UCS 的 Intersight 與 X 系列（加上機架式伺服器、韌體、備份），以及依章節延遲載入。前三項各自是一套控制層：設定不是一台一台下 CLI，而是在控制器上描述「要什麼」，由控制器推到設備上。這一節是動手之前的設計與查證過的資料，做完一項就在第 19 節加一列，「還可以做的」拿掉那一項。
+原本「還可以做的」剩下的四項：園區的 SD-Access、資料中心的 ACI、UCS 的 Intersight 與 X 系列（加上機架式伺服器、韌體、備份），以及依章節延遲載入。前三項各自是一套控制層：設定不是一台一台下 CLI，而是在控制器上描述「要什麼」，由控制器推到設備上。
+
+四項都已經完成（第 58 – 62 階段，2026-12-03 又逐項檢查修正過一次）。這一節留作設計的依據，以及查證過的語法與輸出格式的紀錄。
 
 ### 設計原則
 
