@@ -97,7 +97,10 @@ export function provision(state, ctl, id, lines) {
     if (e) { S.exec('end'); res.detail = `第 ${n + 1} 行「${l.trim()}」：${e}`; return res; }
   }
   S.exec('end');
-  Object.assign(res, { status: 'SUCCESS', detail: `${body.length} 行設定已套用` });
+  // 每一行都接受了：控制器接著把設定存進 startup-config（真的 Catalyst Center 推完會存檔，重新開機不會掉）。
+  // 中途失敗的那一台不存：running-config 裡留著送到一半的設定，等修好再佈建一次
+  S.exec('write memory');
+  Object.assign(res, { status: 'SUCCESS', detail: `${body.length} 行設定已套用，並存進 startup-config` });
   return res;
 }
 

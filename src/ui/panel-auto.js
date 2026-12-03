@@ -133,7 +133,8 @@ export function apiTab(ctx, body) {
   body.append(h('p', { class: 'tip', text: '用 HTTPS 呼叫設備的 REST API（RESTCONF）。方法 + 網址決定要對哪一份資料做什麼，帳號密碼用 HTTP Basic 驗證；寫入的內容是 JSON。按「送出」會看到封包真的從這台電腦出發。' }));
 
   // ── 請求 ──
-  const url = h('input', { class: 'inp mono', value: ui.url, spellcheck: 'false', autocomplete: 'off', oninput: set('url'), style: { flex: '1' } });
+  // 網址常常比面板寬：用會換行、跟著內容長高的輸入框（fit.js 的 autogrow），整串都看得到；裡面不能有換行
+  const url = h('textarea', { class: 'inp mono api-url autogrow', rows: 1, value: ui.url, spellcheck: 'false', autocomplete: 'off', 'aria-label': '網址', oninput: (e) => { const v = e.target.value.replace(/[\r\n]+/g, ''); if (v !== e.target.value) e.target.value = v; ui.url = v; } });
   const method = h('select', { class: 'inp sel api-method', onchange: (e) => { ui.method = e.target.value; rerender(); } }, METHODS.map((m) => h('option', { value: m, selected: m === ui.method, text: m })));
   const fld = (label, el) => h('label', { class: 'field' }, h('span', { class: 'f-label', text: label }), el);
   const txt = (k, ph, type = 'text') => h('input', { class: 'inp mono', type, value: ui[k], placeholder: ph, spellcheck: 'false', autocomplete: 'off', oninput: set(k) });
@@ -176,7 +177,7 @@ export function apiTab(ctx, body) {
     h('div', { class: 'f-label', text: '等效的 curl 指令（也可以在終端機直接輸入）' }), curl));
   url.addEventListener('input', () => { curl.textContent = curlOf(ui); });
   for (const el of body.querySelectorAll('.api-req input, .api-req select')) el.addEventListener('input', () => { curl.textContent = curlOf(ui); });
-  url.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); ownKeys(e); });
+  url.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); send(); } ownKeys(e); });
   doLint();
 
   // ── 回應 ──
@@ -535,7 +536,7 @@ export function dnacTab(ctx, body) {
   area.addEventListener('keydown', (e) => { if (codeKey(area, e)) showVars(); ownKeys(e); });
   area.addEventListener('input', showVars);
   area.addEventListener('change', () => { t.draft = area.value; ctx.commit(false); rerender(); });
-  const msgIn = h('input', { class: 'inp', placeholder: '提交說明（例如：加上 logging host）', value: ui.msg, spellcheck: 'false', oninput: (e) => { ui.msg = e.target.value; }, onkeydown: ownKeys });
+  const msgIn = h('input', { class: 'inp', placeholder: '提交說明：加上 logging host', value: ui.msg, spellcheck: 'false', oninput: (e) => { ui.msg = e.target.value; }, onkeydown: ownKeys });
   const doCommit = () => {
     t.draft = area.value;
     const r = tplCommit(state, dev, t.id, ui.msg);

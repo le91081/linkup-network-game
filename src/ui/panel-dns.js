@@ -20,7 +20,7 @@ function soaCard(ctx, body, z) {
     grid2(
       field('refresh（秒）', inp(ctx, () => String(soa.refresh), (v) => { z.refresh = +v || undefined; }, { check: isNum(60, 2147483647) }), '次要伺服器多久來問一次 serial'),
       field('expire（秒）', inp(ctx, () => String(soa.expire), (v) => { z.expire = +v || undefined; }, { check: isNum(600, 2147483647) }), '次要伺服器一直問不到，多久之後不再回答')),
-    field('允許區域轉送的位址 (allow-transfer)', inp(ctx, () => (z.xfer || []).join(', '), (v) => { const l = v.split(/[,\s]+/).filter(Boolean); if (l.length) z.xfer = l; else delete z.xfer; }, { ph: '次要伺服器的 IP（空白＝全部拒絕，any＝全部允許）', rerender: true })),
+    field('允許區域轉送的位址 (allow-transfer)', inp(ctx, () => (z.xfer || []).join(', '), (v) => { const l = v.split(/[,\s]+/).filter(Boolean); if (l.length) z.xfer = l; else delete z.xfer; }, { ph: '次要伺服器的 IP，或 any', rerender: true }), '空白：全部拒絕；any：誰來要都給'),
     toggle(ctx, () => !!z.notify, (v) => { if (v) z.notify = true; else delete z.notify; }, '改了 serial 就送 NOTIFY 給次要伺服器（不用等 refresh）'));
   for (const S of sec) {
     const x = ((state.dyn && state.dyn.dnsX) || {})[S.id] || {};
@@ -73,8 +73,8 @@ export function dnsTab(ctx, body) {
     seg(ctx, () => (isSecondary(dev) ? 'sec' : 'pri'), (v) => {
       if (v === 'sec') dev.dnsSecondary = { origin: (dev.dnsZone || {}).origin || '', master: '' };
       else delete dev.dnsSecondary;
-    }, [['pri', '主要伺服器 (primary)：自己管記錄'], ['sec', '次要伺服器 (secondary)：從主要伺服器轉送']]),
-    note('muted', '同一個網域通常有兩台以上的權威伺服器：記錄只在主要伺服器上改，次要伺服器照 SOA 的 refresh 時間（或收到 NOTIFY）去問 serial，比較大就用 TCP 53 做區域轉送 (AXFR) 整份拿過來。')));
+    }, [['pri', '主要伺服器 (primary)'], ['sec', '次要伺服器 (secondary)']]),
+    note('muted', '主要伺服器自己管記錄，次要伺服器從主要伺服器轉送。同一個網域通常有兩台以上的權威伺服器：記錄只在主要伺服器上改，次要伺服器照 SOA 的 refresh 時間（或收到 NOTIFY）去問 serial，比較大就用 TCP 53 做區域轉送 (AXFR) 整份拿過來。')));
   if (isSecondary(dev)) { secondaryCard(ctx, body); return; }
   const z = (dev.dnsZone ||= { records: [] });
   soaCard(ctx, body, z);

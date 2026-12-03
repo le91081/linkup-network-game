@@ -24,6 +24,7 @@ import { renderTopo, bindTopoView, topoPacket, topoPulse } from './ui/topo2d.js'
 import { exportTopoDialog, ipPlanDialog } from './ui/docexport.js';
 import { tutorialTick } from './ui/tutorial.js';
 import { rackSlots } from './engine/rack.js';
+import { installLayout, applyLayout } from './ui/layout.js';
 
 // 網址加上 ?profile=名稱 就會用另一份獨立的進度（多人共用一台電腦，或測試時不想動到自己的存檔）
 const PROFILE = (new URLSearchParams(location.search).get('profile') || '').replace(/[^\w-]/g, '').slice(0, 24);
@@ -119,7 +120,7 @@ const app = {
       undoStack: [], redoStack: [], snap: snapOf(st), cliSess: {}, remote: {}, knownHosts: {}, conSeen: {}, capUi: {}, lastHops: [], t2: { z: 1, px: 0, py: 0 },
       // 各個畫面的暫存（填到一半的表單、上次佈建或執行的結果、CLI 所在的模式）是這一次作答的，以設備 id 為鍵：
       // 別關也有同名的設備，所以換關卡、重置都清掉
-      aciUi: {}, ucsUi: {}, sdaUi: {}, isightUi: {}, immMode: {}, dnacUi: {}, apiUi: {}, ansUi: {}, tfUi: {}, tfAsk: {}, pyUi: {},
+      secFold: {}, aciUi: {}, ucsUi: {}, sdaUi: {}, isightUi: {}, immMode: {}, dnacUi: {}, apiUi: {}, ansUi: {}, tfUi: {}, tfAsk: {}, pyUi: {},
       cloudUi: {}, sdwUi: {}, pbrDraft: {}, certDraft: {}, dial: {}, caDrop: {},
     });
     app.store.last = lv.id;
@@ -285,12 +286,8 @@ const app = {
     const dev = renderDevicePanel(app, app.el.panel);
     if (!dev) hud.renderGuide(app, app.el.panel);
     // 學習筆記收起來的時候右邊只留一條窄邊：場景變寬，鏡頭跟著重新對焦
-    const fold = !dev && !!app.store.guideFold;
-    if (document.body.classList.contains('guide-fold') !== fold) {
-      document.body.classList.toggle('guide-fold', fold);
-      updateInsets();
-      if (app.state) { app.scene.fit(true); app.render2d(); }
-    }
+    document.body.classList.toggle('guide-fold', !dev && !!app.store.guideFold);
+    if (applyLayout(app) && app.state) app.scene.fit(true);
   },
 
   select(id) {
@@ -556,7 +553,10 @@ function updateInsets() {
     app.clockUi.avail = Math.max(120, Math.floor(p.left - m.right - 16));
     hud.fitClock(app);
   }
-  document.getElementById('toasts').style.left = (m.right + p.left) / 2 + 'px';
+  // 通知放在場景的正上方；場景很窄的時候（面板加寬）文字換行，不要蓋到兩側的面板
+  const ts = document.getElementById('toasts');
+  ts.style.left = (m.right + p.left) / 2 + 'px';
+  ts.style.maxWidth = Math.max(240, Math.floor(p.left - m.right - 20)) + 'px';
 }
 
 // ───────────── 啟動 ─────────────
@@ -597,6 +597,11 @@ installSandbox(app, { renderMission: () => hud.renderMission(app) });
 installTables(document.getElementById('panel'));
 installKb(app, { renderMission: () => hud.renderMission(app), levelNo: hud.levelNo, closeModal: hud.closeModal, modal: hud.modal });
 hud.initClock(app);
+// 兩側面板的寬度（跟著視窗、可以拖曳、記在進度裡）。寬度變了：場景的邊界、時鐘、2D 圖跟著重排；調整完：鏡頭重新對焦
+installLayout(app, {
+  changed: () => { updateInsets(); if (app.state) app.render2d(); },
+  settled: () => { if (app.state) app.scene.fit(true); },
+});
 
 // 模擬時間跟著真實時間走（可以暫停或加速）。對話框開著、或分頁在背景時暫停
 let lastTick = performance.now(), carry = 0;

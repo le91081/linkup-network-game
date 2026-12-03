@@ -6,7 +6,7 @@ import { FG_CATS, CAT_ZH, SSL_PROFILES, APP_CATS, APP_CAT_ZH, IPS_SEV, APP_IDS, 
 
 const SSL_TEXT = {
   'no-inspection': 'no-inspection（不檢查：HTTPS 看不到網址）',
-  'certificate-inspection': 'certificate-inspection（看 SNI / 憑證：可以依類別封鎖 HTTPS）',
+  'certificate-inspection': 'certificate-inspection（看 SNI，依類別封鎖）',
   'deep-inspection': 'deep-inspection（解密：電腦要信任 Fortinet_CA_SSL）',
 };
 const SEV_ZH = { info: '資訊', low: '低', medium: '中', high: '高', critical: '嚴重' };

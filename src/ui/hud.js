@@ -1,5 +1,7 @@
 // HUD：頂端列、任務面板、封包追蹤主控台、各種對話框
-import { h, icon, button, toast, faceplate } from './dom.js';
+import { h, fill, icon, button, toast, faceplate } from './dom.js';
+import { applyLayout, foldMission, missionFolded, wideButton, setWide } from './layout.js';
+export { foldMission, setWide };
 import { LEVELS, CHAPTERS } from '../levels/catalog.js';
 import { CATALOG, CABLES, cableKinds, cableKind, cableMax, mediaFits, pairDist, cableAt, portOf, portSpeed, removeCable, linkInfo, fiberLink } from '../engine/model.js';
 import { OPTICS, FIBER, formFits } from '../engine/optics.js';
@@ -29,7 +31,7 @@ export function renderTopbar(app) {
   const ch = CHAPTERS.find((c) => c.id === lv.chapter);
   app.el.topbar.replaceChildren(
     h('div', { class: 'brand', html: LOGO + '<span>Link<em>Up</em></span>' }),
-    h('div', { class: 'crumb' }, h('span', { text: ch ? `第 ${ch.id} 章 · ${ch.title}${lv.drill ? ' · 故障演練' : ''}` : lv.custom ? '自訂關卡' : '自由模式' }), h('b', { text: ch || lv.custom ? `${levelNo(lv)}　${lv.title}` : lv.subtitle })),
+    h('div', { class: 'crumb' }, h('span', { text: ch ? `第 ${ch.id} 章 · ${ch.title}${lv.drill ? ' · 故障演練' : ''}` : lv.custom ? '自訂關卡' : '自由模式' }), h('b', { text: ch || lv.custom ? `${levelNo(lv)}　${lv.title}` : lv.subtitle, title: ch || lv.custom ? `${levelNo(lv)}　${lv.title}` : lv.subtitle })),
     h('div', { class: 'spacer' }),
     h('div', { class: 'histbtns' },
       h('button', { class: 'btn ghost icon', id: 'btn-undo', type: 'button', title: '復原上一個變更（Ctrl + Z）', disabled: !app.undoStack.length, onclick: () => app.undo() }, icon('undo', 16)),
@@ -40,8 +42,8 @@ export function renderTopbar(app) {
     button('測驗', { ic: 'book', kind: 'ghost quiz-btn', onclick: () => openQuiz(app) }),
     button('證照', { ic: 'award', kind: 'ghost', onclick: () => openCerts(app) }),
     button('提示', { ic: 'bulb', kind: 'ghost', onclick: () => openHints(app) }),
-    button('重置', { ic: 'reset', kind: 'ghost', onclick: () => confirmReset(app) }),
-    button('說明', { ic: 'help', kind: 'ghost', onclick: () => openHelp(app) }),
+    button('重置', { ic: 'reset', kind: 'ghost tb-min', title: '重置這一關', onclick: () => confirmReset(app) }),
+    button('說明', { ic: 'help', kind: 'ghost tb-min', title: '說明與操作方式', onclick: () => openHelp(app) }),
     button('關卡', { ic: 'grid', onclick: () => openLevels(app) }),
   );
   updateReviewBadge(app);
@@ -56,16 +58,93 @@ export function updateHistory(app) {
 }
 
 // ───────────── 任務面板 ─────────────
+/** 目標現在的狀態：'pass'、'fail'、'running'、'old'（設定改過，結果過期）或 ''（還沒測） */
+const objState = (app, i) => {
+  const r = app.results[i];
+  return r === 'running' ? 'running' : !r ? '' : r.stale ? 'old' : r.pass ? 'pass' : 'fail';
+};
+const passCount = (app, objs) => objs.filter((_, i) => objState(app, i) === 'pass').length;
+
+/**
+ * 任務說明拆成「情境」與「要做的事」：從第一個以「請」開頭的句子切開（後面的規定、限制跟著要做的事）。
+ * 沒有這種句子，或一開頭就是，整段照原樣顯示
+ */
+export function briefParts(text) {
+  const t = String(text ?? '');
+  const s = t.match(/[^。！？]+[。！？]+[」』）)]*|[^。！？]+$/g) || [t];
+  if (s.join('').length !== t.length) return [t, ''];
+  const i = s.findIndex((x) => /^\s*請/.test(x));
+  return i > 0 ? [s.slice(0, i).join('').trim(), s.slice(i).join('').trim()] : [t, ''];
+}
+
+/** 分頁列（任務 / 知識庫）最右邊多一顆「收起來」 */
+function missionBar(app) {
+  const bar = missionTabs(app);
+  bar.append(h('button', { type: 'button', class: 'mini m-fold', title: '收起任務面板，讓場景寬一點（收起來之後還是可以執行測試）', 'aria-label': '收起任務面板', onclick: () => foldMission(app, true) }, icon('chevron', 15)));
+  return bar;
+}
+
+/** 目標的小圓點：一眼看出幾項過了；點一下跳到那一項 */
+function objDots(app, objs, vertical) {
+  return h('div', { class: 'm-dots' + (vertical ? ' v' : '') }, objs.map((o, i) => h('button', {
+    type: 'button', class: 'm-dot ' + objState(app, i), title: `目標 ${i + 1}：${o.label}`, 'aria-label': `目標 ${i + 1}`, onclick: () => showObjective(app, i),
+  })));
+}
+
+/** 把某一項目標捲到看得到的地方（面板收著、或正在看知識庫時先切回任務） */
+export function showObjective(app, i) {
+  const k = kbState(app);
+  if (missionFolded(app)) foldMission(app, false);
+  if (k.tab !== 'mission') { k.tab = 'mission'; renderMission(app); }
+  const el = app.el.mission.querySelectorAll('.objs .obj')[i];
+  if (!el) return;
+  // 兩欄的時候目標那一欄自己捲；一欄的時候捲的是整個面板
+  const side = el.closest('.m-side');
+  const box = side && getComputedStyle(side).overflowY !== 'visible' ? side : el.closest('.m-scroll');
+  // 不用 scrollIntoView：它會連固定版面的頁面本身一起捲
+  const top = el.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+  box.scrollTop = Math.max(0, top - 14);
+  el.classList.remove('flash');
+  void el.offsetWidth;
+  el.classList.add('flash');
+}
+
+/** 收起來的任務面板：一條窄邊，留著進度與「執行測試」 */
+function missionRail(app) {
+  const lv = app.level, objs = lv.sandbox ? [] : app.objectives(), pass = passCount(app, objs);
+  return [
+    h('button', { type: 'button', class: 'm-unfold', title: '展開任務面板', onclick: () => foldMission(app, false) },
+      icon('chevron', 14), h('span', { text: lv.sandbox ? '自由模式' : '任務' }),
+      objs.length > 0 && h('em', { class: 'm-rail-n' + (pass === objs.length ? ' all' : ''), text: `${pass}/${objs.length}` })),
+    objs.length > 0 && objDots(app, objs, true),
+    !lv.sandbox && h('button', {
+      type: 'button', class: 'm-rail-run' + (app.running ? ' on' : ''), title: app.running ? '測試中… 按一下快轉' : '執行測試（Ctrl + Enter）', 'aria-label': '執行測試',
+      onclick: () => (app.running ? app.fastForward() : app.run()),
+    }, icon(app.running ? 'fast' : 'play', 16)),
+  ];
+}
+
 export function renderMission(app) {
   const lv = app.level;
   const root = app.el.mission, k = kbState(app);
+  if (missionFolded(app)) { fill(root, missionRail(app)); applyLayout(app); return; }
   // 知識庫釘在左側的時候才顯示在這個面板裡（預設是開閱讀視窗）
   if (k.tab === 'kb' && kbDocked(app)) {
-    root.replaceChildren(missionTabs(app), kbView(app), !lv.sandbox && missionFoot(app));
+    fill(root, missionBar(app), kbView(app), !lv.sandbox && missionFoot(app));
+    applyLayout(app);
     return;
   }
-  if (lv.sandbox) { renderSandbox(app); root.prepend(missionTabs(app)); return; }
-  const keep = root.querySelector('.m-scroll:not(.kb-scroll)')?.scrollTop || 0;
+  if (lv.sandbox) { renderSandbox(app); root.prepend(missionBar(app)); applyLayout(app); return; }
+  const keep = ['.m-scroll:not(.kb-scroll)', '.m-main', '.m-side'].map((s) => root.querySelector(s)?.scrollTop || 0);
+  const folds = (app.secFold ||= {});
+  /** 可以收合的小節（這一關看過的說明可以先收起來，目標就不用一直往下捲） */
+  const sec = (id, title, count, content) => {
+    const shut = !!folds[id];
+    return h('section', { class: 'm-sec' + (shut ? ' shut' : ''), 'data-sec': id },
+      h('h3', { class: 'sec' }, h('button', { type: 'button', class: 'sec-h', 'aria-expanded': String(!shut), title: shut ? '展開' : '收起來', onclick: () => { folds[id] = !shut; renderMission(app); } },
+        icon('chevron', 12), h('span', { text: title }), count != null && h('em', { text: count }))),
+      !shut && content);
+  };
   let anyStale = false;
   const objs = lv.objectives.map((o, i) => {
     const r = app.results[i];
@@ -88,29 +167,44 @@ export function renderMission(app) {
       why && h('span', { class: 'why', text: why }));
   });
   const copy = (v) => () => navigator.clipboard?.writeText(v).then(() => toast('已複製：' + v), () => {});
-  const scroll = h('div', { class: 'm-scroll' },
+  // 已知資訊的值常常是「A · B · C」好幾段：每一段自己成一塊，換行的時候從段與段之間斷，不會把位址切成兩半
+  const givenValue = (v) => {
+    const segs = String(v).split(/\s*·\s*/);
+    return h('b', { class: 'mono gv', title: '點一下複製', onclick: copy(v) },
+      segs.length > 1 ? segs.map((s, n) => [n > 0 && ' ', h('span', { class: 'gseg' }, s, n < segs.length - 1 && h('i', { class: 'gsep', text: ' ·' }))]) : String(v));
+  };
+  const hint = levelHint(lv), [story, ask] = briefParts(lv.brief);
+  const main = h('div', { class: 'm-main' },
     h('div', { class: 'm-head' }, h('span', { class: 'm-no', text: levelNo(lv) }), h('div', null, h('h1', { text: lv.title }), h('p', { text: lv.subtitle }))),
     lv.drill && h('div', { class: 'drill-bar' }, icon('clock', 14), h('span', { id: 'drill-timer', text: '' }), h('button', { class: 'mini', type: 'button', title: '放棄這次演練，看答案', onclick: () => giveUp(app) }, '看答案')),
-    h('div', { class: 'chips' }, lv.tags.map((t) => h('span', { class: 'chip', text: t }))),
-    LEVEL_CERTS[lv.id] && h('div', { class: 'chips', title: '這一關對應的證照考試條目（點一下開啟證照地圖）', onclick: () => openCerts(app) },
-      LEVEL_CERTS[lv.id].slice(0, 4).map((t) => h('span', { class: 'chip cert', text: t })),
-      LEVEL_CERTS[lv.id].length > 4 && h('span', { class: 'chip cert', text: `+${LEVEL_CERTS[lv.id].length - 4}` })),
-    h('p', { class: 'brief' }, linkText(lv.brief, null, levelHint(lv))),
-    lv.given && h('h3', { class: 'sec', text: '已知資訊' }),
-    lv.given && h('div', { class: 'given' }, lv.given.map(([k, v]) => h('div', { class: 'g-row' }, h('span', { text: k }), h('b', { class: 'mono', text: v, title: '點一下複製', onclick: copy(v) })))),
-    h('h3', { class: 'sec', text: '任務目標' }),
-    h('div', { class: 'objs' }, objs),
-    anyStale && h('div', { class: 'stale-note', text: '設定已經變更，變淡的結果需要重新測試。' }),
+    h('div', { class: 'm-chips' },
+      h('div', { class: 'chips' }, lv.tags.map((t) => h('span', { class: 'chip', text: t }))),
+      LEVEL_CERTS[lv.id] && h('div', { class: 'chips', title: '這一關對應的證照考試條目（點一下開啟證照地圖）', onclick: () => openCerts(app) },
+        LEVEL_CERTS[lv.id].slice(0, 4).map((t) => h('span', { class: 'chip cert', text: t })),
+        LEVEL_CERTS[lv.id].length > 4 && h('span', { class: 'chip cert', text: `+${LEVEL_CERTS[lv.id].length - 4}` }))),
+    sec('brief', '任務說明', null, h('div', { class: 'brief' },
+      h('p', { class: 'b-story' }, linkText(story, null, hint)),
+      ask && h('p', { class: 'b-ask' }, linkText(ask, null, hint)))),
+    lv.given && sec('given', '已知資訊', lv.given.length, h('div', { class: 'given' }, lv.given.map(([k, v]) => h('div', { class: 'g-row' }, h('span', { text: k }), givenValue(v))))),
   );
-  root.replaceChildren(missionTabs(app), scroll, missionFoot(app));
-  scroll.scrollTop = keep;
+  const side = h('div', { class: 'm-side' },
+    h('section', { class: 'm-sec', 'data-sec': 'objs' },
+      h('h3', { class: 'sec' }, h('span', { class: 'sec-h still' }, h('span', { text: '任務目標' }), h('em', { text: `${passCount(app, lv.objectives)} / ${lv.objectives.length}` }))),
+      h('div', { class: 'objs' }, objs),
+      anyStale && h('div', { class: 'stale-note', text: '設定已經變更，變淡的結果需要重新測試。' })));
+  const scroll = h('div', { class: 'm-scroll cols' }, main, side);
+  fill(root, missionBar(app), scroll, missionFoot(app));
+  applyLayout(app);
+  [scroll, main, side].forEach((el, n) => { el.scrollTop = keep[n]; });
 }
 
-/** 任務面板最下面：執行測試（知識庫分頁也看得到） */
+/** 任務面板最下面：目標的進度與執行測試（知識庫分頁也看得到） */
 function missionFoot(app) {
+  const lv = app.level, objs = lv && !lv.sandbox ? lv.objectives : [], pass = passCount(app, objs);
   return h('div', { class: 'm-foot' },
+    objs.length > 0 && h('div', { class: 'm-prog' + (pass === objs.length ? ' all' : '') }, objDots(app, objs), h('span', { text: `${pass} / ${objs.length} 通過` })),
     button(app.running ? '測試中… 按空白鍵快轉' : '執行測試', { ic: app.running ? 'fast' : 'play', kind: 'primary big', onclick: () => (app.running ? app.fastForward() : app.run()) }),
-    h('small', { text: app.level && !app.level.sandbox && app.level.objectives.some((o) => o.type === 'ask') ? '點目標可以只測試那一項；觀察題點一下作答' : '點單一目標可以只測試那一項' }));
+    h('small', { text: objs.some((o) => o.type === 'ask') ? '點目標可以只測試那一項；觀察題點一下作答' : '點單一目標可以只測試那一項' }));
 }
 
 /** 觀察題的作答視窗：選擇題（單選 / 複選）或填空 */
@@ -169,9 +263,10 @@ export function renderGuide(app, root) {
   }
   root.replaceChildren(
     h('div', { class: 'p-head' }, h('div', { class: 'p-badge', text: '學習筆記' }),
+      wideButton(app),
       h('button', { type: 'button', class: 'mini p-fold', title: '收起學習筆記，讓場景寬一點（點設備時，設定頁面照樣會出現）', onclick: () => fold(true) }, icon('chevron', 15)),
       h('div', { class: 'p-title' }, h('h2', { text: '這一關的新觀念' }), h('p', { class: 'muted', text: '點場景中的設備，這裡會變成它的設定頁面' }))),
-    h('div', { class: 'p-body' },
+    h('div', { class: 'p-body guide' }, h('div', { class: 'g-cols' },
       lv.learn.map((c) => h('div', { class: 'card learn' }, h('b', { text: c.t }), h('p', null, linkText(c.d, null, levelHint(lv))))),
       levelKb(lv).length > 0 && h('div', { class: 'card kb-more' }, h('div', { class: 'card-h' }, icon('book', 15), h('b', { text: '想知道更多？' })),
         h('p', { class: 'muted', text: '底線的名詞滑鼠移上去看摘要、點一下開完整的說明。這一關用到的觀念：' }),
@@ -201,7 +296,7 @@ export function renderGuide(app, root) {
           h('span', null, h('i', { style: { background: '#9a7a2e' } }), '被 STP 封鎖'),
           h('span', null, h('i', { class: 'dotp', style: { background: '#ff9f5a' } }), 'ARP（詢問 MAC）'),
           h('span', null, h('i', { class: 'dotp', style: { background: '#ff8fd0' } }), 'DHCP 交握'),
-          h('span', null, h('i', { style: { background: '#f5a623' } }), 'STP 還在等待（閃爍）')))),
+          h('span', null, h('i', { style: { background: '#f5a623' } }), 'STP 還在等待（閃爍）'))))),
   );
 }
 
@@ -424,6 +519,7 @@ export function openPortPick(app, aId, bId) {
     if (pb) { pick.a = pa.id; pick.b = pb.id; break; }
   }
   const dlg = modal([]);
+  dlg.classList.add('pp'); // 比一般的視窗寬一點：24 埠 + 上行埠 + 管理埠的面板圖放得下一排
   const draw = () => {
     const side = (d, key, od, okey) => h('div', { class: 'pp-dev' },
       h('div', { class: 'ttl' }, h('b', { text: d.name }), h('span', { text: CATALOG[d.model].title }), h('em', { text: pick[key] ? portOf(d, pick[key]).label : '請選擇連接埠' })),
@@ -490,7 +586,8 @@ export function openHelp(app) {
       step('play', '3. 測試', '按「執行測試」，看封包沿著網路線一站一站前進。卡住的地方會直接告訴你原因。'),
       step('terminal', '4. 除錯', '打開電腦的「終端機」分頁，用 ping、traceroute、ip addr、nslookup 自己找問題。')),
     h('p', { class: 'muted', text: '不知道先玩哪一關？關卡選單左邊的「學習路線」有排好順序的路（新手入門、CCNA 重點、故障排除…）。場景太擠的話，學習筆記右上角的箭頭可以把它收起來。' }),
-    h('p', { class: 'muted', text: '鍵盤：按 ? 看所有快捷鍵（Ctrl + Enter 執行測試、[ ] 切換設備、T 切換 2D 拓撲圖、M 開關音效）。' }),
+    h('p', { class: 'muted', text: '面板太擠？兩側面板和場景之間的把手可以拖曳調整寬度（點兩下回到預設）；設定面板右上角的「加寬」（W）會把分頁變成左邊的選單、表格不再擠；任務面板可以收成一條窄邊（B），拉寬之後說明與目標分成兩欄。' }),
+    h('p', { class: 'muted', text: '鍵盤：按 ? 看所有快捷鍵（Ctrl + Enter 執行測試、[ ] 切換設備、T 切換 2D 拓撲圖、W 加寬設定面板、B 收起任務面板、M 開關音效）。' }),
     h('div', { class: 'd-actions' }, button('從第 1-1 關跟著做一次（互動導覽）', { ic: 'mouse', kind: 'ghost', onclick: () => { closeModal(); startTutorial(app); } }), button('開始', { kind: 'primary', onclick: closeModal })),
   ]);
 }

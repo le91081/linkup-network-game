@@ -207,8 +207,11 @@ export function tplDeploy(state, ctl, tplId, targets) {
     res.host = hostName(d); // 範本可能改了主機名稱
     // 設備回的錯誤訊息（模擬的 CLI 會附上「輸入 ? 查看…」的提示，控制器的結果裡不需要）
     if (bad) { res.detail = `第 ${bad.n} 行「${bad.cmd}」：${bad.e.replace(/[，,]\s*輸入 \?.*$/, '')}（前面 ${bad.n - 1} 行已經套用）`; continue; }
+    // 整份都套用了：控制器把 running-config 存進 startup-config（部署時的 Copy running config to startup config，預設是開的）。
+    // 失敗的那一台不存檔，所以送到一半的設定只在 running-config 裡
+    S.exec('write memory');
     res.status = 'SUCCESS';
-    res.detail = `${res.sent} 行設定已套用`;
+    res.detail = `${res.sent} 行設定已套用，並存進 startup-config`;
   }
   const dep = { id: uuid(`deploy/${state.clock}/${(C.deployments || []).length}`), tpl: t.id, name: t.name, ver: ver.v, t: state.clock, results };
   (C.deployments ||= []).push(dep);

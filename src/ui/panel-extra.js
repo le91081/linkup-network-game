@@ -612,12 +612,12 @@ export function aclTab(ctx, body) {
         // Reflexive ACL 的 evaluate：只能從 CLI 設定，這裡只列出來
         if (r.evaluate) {
           card.append(h('div', { class: 'acl-row permit' },
-            h('div', { class: 'acl-l1' }, h('span', { class: 'pno', text: n + 1 }), h('span', { class: 'mono', text: `evaluate ${r.evaluate}` }), up, del(() => { list.splice(n, 1); ctx.commit(true); })),
-            h('div', { class: 'acl-l2' }, h('span', { class: 'muted', text: `Reflexive ACL：比對 reflect ${r.evaluate} 記下的暫時規則（自己這邊先送出去的連線的回應）` }), hitBadge(ctx, r))));
+            h('div', { class: 'acl-l1 ev' }, h('span', { class: 'pno', text: n + 1 }), h('span', { class: 'mono', text: `evaluate ${r.evaluate}` }), up, del(() => { list.splice(n, 1); ctx.commit(true); })),
+            h('div', { class: 'acl-l2 note' }, h('span', { class: 'muted', text: `Reflexive ACL：比對 reflect ${r.evaluate} 記下的暫時規則（自己這邊先送出去的連線的回應）` }), hitBadge(ctx, r))));
           return;
         }
         card.append(h('div', { class: 'acl-row ' + r.action },
-          h('div', { class: 'acl-l1' }, h('span', { class: 'pno', text: n + 1 }),
+          h('div', { class: 'acl-l1' + (r.proto === 'icmp' ? ' icmp' : '') }, h('span', { class: 'pno', text: n + 1 }),
             sel(ctx, ...bind(r, 'action'), [['permit', '允許 permit'], ['deny', '拒絕 deny']], { rerender: true }),
             sel(ctx, () => r.proto, (v) => { r.proto = v; if (v !== 'icmp') delete r.icmp; if (v !== 'tcp' && v !== 'udp') r.port = ''; }, [['ip', 'ip（全部）'], ['tcp', 'tcp'], ['udp', 'udp'], ['icmp', 'icmp']], { rerender: true }),
             r.proto === 'icmp' ? sel(ctx, () => r.icmp || '', (v) => { if (v) r.icmp = v; else delete r.icmp; }, [['', '全部類型'], ...ICMP_TYPES.map((t) => [t, t])])
@@ -627,7 +627,7 @@ export function aclTab(ctx, body) {
           h('div', { class: 'acl-l2' },
             inp(ctx, ...bind(r, 'src'), { ph: '來源：any 或 10.0.20.0/24', check: isAddr }), h('span', { text: '→' }),
             inp(ctx, ...bind(r, 'dst'), { ph: '目的：any 或 10.0.30.10', check: isAddr }), hitBadge(ctx, r)),
-          (r.reflect || r.established) && h('div', { class: 'acl-l2' }, h('span', { class: 'muted mono', text: [r.established ? 'established（只比對有 ACK 的 TCP）' : '', r.reflect ? `reflect ${r.reflect}${r.rtimeout ? ' timeout ' + r.rtimeout : ''}（離開時記下反過來的暫時規則）` : ''].filter(Boolean).join('　') }))));
+          (r.reflect || r.established) && h('div', { class: 'acl-l2 note' }, h('span', { class: 'muted mono', text: [r.established ? 'established（只比對有 ACK 的 TCP）' : '', r.reflect ? `reflect ${r.reflect}${r.rtimeout ? ' timeout ' + r.rtimeout : ''}（離開時記下反過來的暫時規則）` : ''].filter(Boolean).join('　') }))));
       });
       if (list.length) card.append(h('div', { class: 'acl-deny', text: '（隱含）拒絕 ip any → any' }));
     }

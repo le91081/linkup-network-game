@@ -3719,6 +3719,11 @@ console.log('\nCatalyst Center 的範本');
   const rcA = runningConfig(s, s.devices.swa).join('\n');
   ok(d1.ver === 1 && d1.results[0].status === 'SUCCESS' && hostName(s.devices.swa) === 'TPE-AS01' && /snmp-server location TPE-3F-A/.test(rcA) && /ntp server 10\.1\.98\.10/.test(rcA) && !/logging host/.test(rcA), '部署用的是已提交的 v1（草稿的 logging host 沒有送出）');
   ok(d1.results[2].status === 'FAILURE' && /允許管理的位址範圍/.test(d1.results[2].detail), `SW-C：控制器用 SSH 連不到（${d1.results[2].detail.slice(0, 40)}…）`);
+  {
+    const { iosDirty, startupConfig } = await import('../src/engine/ios.js');
+    ok(/存進 startup-config/.test(d1.results[0].detail) && !iosDirty(s, s.devices.swa) && /^hostname TPE-AS01$/m.test(startupConfig(s, s.devices.swa).join('\n')) && !/TPE-AS03/.test((startupConfig(s, s.devices.swc) || []).join('\n')),
+      '部署成功的設備：控制器把設定存進 startup-config（Copy running config to startup config）；連不到的 SW-C 沒有變');
+  }
   ok(((s.dyn.log || {}).swa || []).some((x) => /%SYS-5-CONFIG_I: Configured from console by netops on vty0 \(10\.1\.98\.20\)/.test(x.line)), '設備的紀錄：%SYS-5-CONFIG_I Configured from console by netops on vty0 (10.1.98.20)');
   // 提交草稿 (v2)：錯字 ntp sever
   const cm = tplCommit(s, c, t.id, 'Add logging host');
@@ -9403,6 +9408,24 @@ console.log('\nCisco SD-Access：LISP 註冊、map-cache 與 PETR、VXLAN 帶 SG
     ok(d.ok && /^10\.64\.0\.0\/10, .*via map-reply, forward-native\n {2}Encapsulating to proxy ETR$/m.test(mc) && !/action: forward-native/.test(mc)
       && /^10\.50\.0\.0\/24, .*via static-send-map-request\n {2}Negative cache entry, action: send-map-request$/m.test(bmc),
     '15-8 map-cache：edge 的 Negative Map-Reply（10.64.0.0/10）照樣包給 proxy ETR（不是自己直接送）；border 上的 IP pool 是 static-send-map-request');
+    // edge 自己的 dynamic-EID 網段也在 map-cache 裡（同網段的主機可能在別台 edge 底下：先問 map-resolver）；border 沒有 dynamic-eid
+    const heads = mc.split('\n').filter((l) => /^\d+\.\d+\.\d+\.\d+\/\d+, /.test(l)).map((l) => l.split(',')[0]);
+    const ipNum = (p) => parseIp(p.split('/')[0]) >>> 0;
+    ok(/^10\.50\.0\.0\/24, uptime: 4d03h, expires: never, via dynamic-EID, send-map-request\n {2}Negative cache entry, action: send-map-request$/m.test(mc)
+      && !/dynamic-EID/.test(bmc) && new RegExp(`\\(IID 4099\\), ${heads.length} entries`).test(mc) && heads[0] === '0.0.0.0/0'
+      && heads.every((p, i) => !i || ipNum(heads[i - 1]) <= ipNum(p)),
+    '15-8 map-cache：edge 列出自己的 dynamic-EID 網段（via dynamic-EID, send-map-request），border 沒有；項目照 EID 排、筆數對得上');
+    // Catalyst Center 佈建成功會存檔；中途失敗（或連不到）的那一台不存
+    {
+      const { iosDirty, startupConfig } = await import('../src/engine/ios.js');
+      const saved = !iosDirty(s, s.devices.e2) && /^router lisp$/m.test(startupConfig(s, s.devices.e2).join('\n'));
+      cli('e1', ['configure terminal', 'interface Loopback0', 'description not-saved-yet', 'end']);
+      const dirty0 = iosDirty(s, s.devices.e1);
+      const good = provision(s, ctl, 'e1'), dirty1 = iosDirty(s, s.devices.e1);
+      const bad = provision(s, ctl, 'e1', ['interface Loopback0', ' description half-way', ' exit', 'no such command']), dirty2 = iosDirty(s, s.devices.e1);
+      ok(saved && dirty0 && good.status === 'SUCCESS' && /存進 startup-config/.test(good.detail) && !dirty1 && bad.status === 'FAILURE' && /第 4 行/.test(bad.detail) && dirty2,
+        '佈建成功：控制器順手 write memory（startup-config 裡有 router lisp）；送到一半失敗的不存檔，running-config 還是沒存的');
+    }
     const F = ctl.dnac.fabric, d0 = policyDirty(F);
     F.policy.push({ from: 'Contractors', to: 'Employees', act: 'deny' });
     const d1 = policyDirty(F), r1 = deployPolicy(s, ctl), d2 = policyDirty(F);

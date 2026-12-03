@@ -289,7 +289,7 @@ function policyMapsCard(ctx) {
         }, [['', '不排隊（FIFO）'], ['pri', 'priority（LLQ，語音用）'], ['bw', 'bandwidth（保證頻寬）'], ['fq', 'fair-queue（公平佇列）']], { rerender: true }),
         (c.priority || c.bandwidth) && inp(ctx, () => String((c.priority || c.bandwidth).pct || ''), (v) => { (c.priority || c.bandwidth).pct = +v || 0; }, { ph: '%', w: '4.5em', check: isNum(1, 100) }),
         sel(ctx, () => (c.set ? String(c.set.dscp) : ''), (v) => { if (v === '') delete c.set; else c.set = { dscp: +v }; }, DSCP_OPTS.map(([v, t]) => [v, v === '' ? '標記不變' : '標成 ' + t])),
-        inp(ctx, () => (c.shape ? String(c.shape.bps / 1e6) : ''), (v) => { if (+v > 0) c.shape = { bps: +v * 1e6 }; else delete c.shape; }, { ph: 'shape Mbps', w: '6em', check: isNum(1, 100000) }),
+        inp(ctx, () => (c.shape ? String(c.shape.bps / 1e6) : ''), (v) => { if (+v > 0) c.shape = { bps: +v * 1e6 }; else delete c.shape; }, { ph: 'shape Mbps', w: '7.5em', check: isNum(1, 100000) }),
         c.shape && sel(ctx, () => c.child || '', (v) => { if (v) c.child = v; else delete c.child; }, [['', '（沒有子政策）'], ...pms.filter((x) => x !== name).map((x) => [x, '子政策 ' + x])]),
         del(() => { pm.splice(n, 1); ctx.commit(true); }))))),
     h('div', { class: 'addrow' }, inp({ commit() {} }, ...bind(draft, 'name'), { ph: '新的 policy-map 名稱' }),

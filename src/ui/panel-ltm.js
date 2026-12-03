@@ -84,7 +84,7 @@ export function monTab(ctx, body) {
       field('名稱', inp(ctx, () => m.name, (x) => { const old = m.name; m.name = x.trim(); for (const p of L.pools) if (p.monitor === old) p.monitor = m.name; }, { ph: 'http_200' })),
       field('類型 (Type)', sel(ctx, () => m.type, (x) => { m.type = x; }, MON_TYPES.map((t) => [t, t.toUpperCase()]), { rerender: true })),
       ...(m.type === 'http' || m.type === 'https' ? [
-        field('Send String', inp(ctx, ...bind(m, 'send'), { ph: 'GET /health HTTP/1.1\\r\\nHost: www\\r\\n\\r\\n' })),
+        field('Send String', inp(ctx, ...bind(m, 'send'), { ph: 'GET /health HTTP/1.1\\r\\nHost: www\\r\\n\\r\\n', wrap: true })),
         field('Receive String', inp(ctx, ...bind(m, 'recv'), { mono: true, ph: '200 OK' })),
       ] : [])),
     m.type === 'http' || m.type === 'https' ? note('muted', 'Receive String 留空：有回應就算活著。填 200 OK：只有應用程式真的正常 (HTTP 200) 才算活著。') : null));

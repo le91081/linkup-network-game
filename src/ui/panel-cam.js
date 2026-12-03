@@ -1,5 +1,5 @@
 // 網路攝影機與 NVR 的分頁：攝影機送到哪一台 NVR、畫質（位元率）；NVR 看得到每一台攝影機錄得順不順
-import { h } from './dom.js';
+import { h, button } from './dom.js';
 import { sel, field, note, cardHead, badge, inp, isIp } from './form.js';
 import { fmtIp, parseIp } from '../engine/ip.js';
 
@@ -66,11 +66,11 @@ export function mcastTab(ctx, body) {
     const s = streams.find((x) => x.group === g && x.members.includes(dev.id)), miss = streams.find((x) => x.group === g && x.missed.includes(dev.id));
     card.append(h('div', { class: 'line' }, h('b', { class: 'mono', text: g }),
       s ? badge('on', `收看中 · ${s.name} ${s.mbps} Mbps`) : badge('off', miss ? '收不到' : '沒有這個群組的串流'),
-      h('button', { class: 'mini', type: 'button', title: '離開這個群組', onclick: () => { list.splice(k, 1); ctx.commit(true); } }, '離開')));
+      button('離開', { small: true, title: '離開這個群組', onclick: () => { list.splice(k, 1); ctx.commit(true); } })));
     if (miss && miss.why && miss.why[dev.id]) card.append(note('warn', miss.why[dev.id]));
   });
   let draft = '';
   card.append(h('div', { class: 'addrow' }, inp(ctx, () => draft, (v) => { draft = v; }, { ph: '例如 239.1.1.1' }),
-    h('button', { class: 'mini', type: 'button', onclick: () => { const g = String(draft).trim(); const ip = parseIp(g); if (ip != null && (ip >>> 28) === 14 && !list.includes(g)) { list.push(g); ctx.commit(true); } } }, '加入')));
+    button('加入', { ic: 'plus', small: true, onclick: () => { const g = String(draft).trim(); const ip = parseIp(g); if (ip != null && (ip >>> 28) === 14 && !list.includes(g)) { list.push(g); ctx.commit(true); } } })));
   body.append(card);
 }

@@ -61,7 +61,7 @@ export function sdaTab(ctx, body) {
   const dirty = policyDirty(F);
   const cell = (from, to) => F.policy.find((x) => x.from === from.name && x.to === to.name);
   const gbac = h('div', { class: 'card sda-gbac' }, cardHead('Group-Based Access Control', !dirty ? badge('on', '已部署') : badge('off', F.polDep === null ? '上次部署沒有每台都成功' : '有還沒部署的變更')));
-  const grid = h('div', { class: 'sda-matrix', style: { gridTemplateColumns: `auto repeat(${F.groups.length}, minmax(90px, 1fr))` } },
+  const grid = h('div', { class: 'sda-matrix', style: { gridTemplateColumns: `auto repeat(${F.groups.length}, minmax(84px, 1fr))` } },
     h('span', { class: 'muted sda-corner', text: '來源 ↓ / 目的 →' }), F.groups.map((g) => h('b', { class: 'mono', text: `${g.name} (${g.sgt})` })));
   for (const from of F.groups) {
     grid.append(h('b', { class: 'mono', text: `${from.name} (${from.sgt})` }));

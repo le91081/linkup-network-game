@@ -20,6 +20,9 @@ const LANE = 0.13; // 同一側有好幾條線要繞時，一條比一條靠外
 /** 線從孔出來之後，離機身多遠才落到桌面：孔越高落得越遠，上下兩排的線才不會疊在一起 */
 const leadOut = (y) => 0.4 + Math.max(0, y - FLOOR);
 const LABEL_GAP = 6; // 名稱標籤和它的定位點之間空幾個像素
+const LABEL_COMPACT = 22; // 場景裡的一個單位在畫面上小於這麼多像素：整層標籤縮小成只留名稱
+const SPAN_FIT = 86; // 自動對焦最遠拉到這裡（面板之間很窄、拓撲又大的時候；再遠設備就小到點不到了）
+const SPAN_MAX = 96; // 滾輪最遠可以拉到這裡
 
 /** 線段 a→b（只看水平面）有沒有穿過往外放大 m 之後的矩形 */
 function crossesRect(a, b, r, m) {
@@ -291,42 +294,69 @@ export class Scene3D {
     const ins = this.insets;
     // 面板之間的範圍（像素）。設備的外框只用其中一部分，四周留一些空間；名稱標籤可以用到幾乎貼著面板
     const fullW = Math.max(220, this.W - ins.left - ins.right), fullH = Math.max(200, this.H - ins.top - ins.bottom);
-    const availW = Math.max(220, fullW - 90), availH = Math.max(200, fullH - 40);
+    // 面板之間很窄的時候（小螢幕、面板拉寬）四周少留一點：空間先給設備，不然只能把鏡頭拉得更遠、標籤擠成一團
+    const availW = Math.max(220, fullW - Math.min(90, fullW * 0.14)), availH = Math.max(200, fullH - 40);
     const padX = Math.max(0, (fullW - availW / 1.06) / 2), padY = Math.max(0, (fullH - availH / 1.06) / 2);
     // 名稱標籤的大小是固定的像素，鏡頭拉得越遠，它在場景裡佔的範圍越大，很長的名稱會超出設備四周留的空間。
     // 標籤是固定跟著設備走的（不會自己避開面板），所以對焦時要把每一個標籤的外框也放進面板之間
-    const labs = this.labelBoxes().map((l) => {
+    // 鏡頭拉遠到某個程度，整層標籤會縮小成只留名稱（frame() 的 compact）：那時候要用縮小之後的大小來算，
+    // 不然會為了實際上不存在的大標籤多留空間，真正的標籤反而被擠到面板底下
+    const labsOf = (small) => this.labelBoxes().map((l) => {
       const g = this.devices.get(l.id);
       p.set(g.position.x, 0, g.position.z + g.userData.labelZ);
-      return { a: p.dot(right), b: p.dot(up), hw: l.w / 2 + 8, h: l.h + LABEL_GAP + 8 };
+      return { id: l.id, a: p.dot(right), b: p.dot(up), hw: (small ? l.sw : l.w) / 2 + 8, h: (small ? l.sh + LABEL_GAP / 2 : l.h + LABEL_GAP) + 8 };
     });
-    const need = (sp, withLabels = true) => {
+    const labsFull = labsOf(false), labsSmall = labsOf(true);
+    const SMALL_AT = this.H / LABEL_COMPACT; // 鏡頭的範圍超過這個數字，標籤就是縮小的
+    const need = (sp, labs = sp > SMALL_AT ? labsSmall : labsFull) => {
       const k = sp / this.H; // 一個像素是場景裡的多少
       let l = x0 - padX * k, r = x1 + padX * k, bot = y0 - padY * k;
       const top = y1 + padY * k;
-      if (withLabels) for (const q of labs) { l = Math.min(l, q.a - q.hw * k); r = Math.max(r, q.a + q.hw * k); bot = Math.min(bot, q.b - q.h * k); }
-      return { l, r, bot, top, span: clamp(Math.max(((r - l) * this.H) / fullW, ((top - bot) * this.H) / fullH), 14, 70) };
+      if (labs) for (const q of labs) { l = Math.min(l, q.a - q.hw * k); r = Math.max(r, q.a + q.hw * k); bot = Math.min(bot, q.b - q.h * k); }
+      return { l, r, bot, top, span: clamp(Math.max(((r - l) * this.H) / fullW, ((top - bot) * this.H) / fullH), 14, SPAN_FIT) };
     };
     // 需要的範圍和鏡頭的遠近互相影響（越遠，像素換算成場景裡的距離越大）：反覆算到不再變
-    const solve = (withLabels) => {
-      let cur = need(14, withLabels);
+    const solve = (labs) => {
+      let cur = need(14, labs);
       for (let i = 0; i < 40; i++) {
-        const next = need(cur.span, withLabels);
+        const next = need(cur.span, labs);
         const done = Math.abs(next.span - cur.span) < cur.span * 0.0005;
         cur = next;
         if (done) break;
       }
       return cur.span;
     };
+    // 完整的標籤放得下、而且那個距離標籤還沒縮小：就用它。不然用縮小的標籤來算；
+    // 兩邊都不成立（完整的放不下、縮小的又不用拉那麼遠）就停在剛好縮小的距離
+    let withLabels = solve(labsFull);
+    if (withLabels > SMALL_AT) withLabels = Math.max(solve(labsSmall), Math.min(SPAN_FIT, SMALL_AT * 1.001));
     // 為了標籤最多只多拉遠一成多：面板之間很窄的時候（小螢幕又開著設定頁面）再怎麼拉遠標籤也放不下，
     // 只會讓設備變得更小、標籤疊得更嚴重
-    const span = Math.min(solve(true), solve(false) * 1.12);
+    const span = Math.min(withLabels, solve(null) * 1.12);
     let fitted = need(span);
     x0 = fitted.l; x1 = fitted.r; y0 = fitted.bot; y1 = fitted.top;
     const upp = span / this.H;
+    let cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    // 放不下的時候（面板拉得很寬、鏡頭已經拉到最遠）：整張圖置中會讓正在設定的那台設備跑到面板底下，
+    // 所以改成只移動到它（連同名稱）看得到為止；放得下的時候不會動
+    const sel = this.selected && this.devices.get(this.selected);
+    if (sel) {
+      const u = sel.userData, q = labsFull.find((l) => l.id === this.selected);
+      let sx0 = Infinity, sx1 = -Infinity, sy0 = Infinity, sy1 = -Infinity;
+      for (const sx of [-1, 1]) for (const sz of [-1, 1]) for (const y of [0, u.h]) {
+        p.set(sel.position.x + sx * (u.w / 2 + 0.6), y, sel.position.z + sz * (u.d / 2 + 0.6));
+        const a = p.dot(right), b = p.dot(up);
+        sx0 = Math.min(sx0, a); sx1 = Math.max(sx1, a); sy0 = Math.min(sy0, b); sy1 = Math.max(sy1, b);
+      }
+      if (q) { sx0 = Math.min(sx0, q.a - q.hw * upp); sx1 = Math.max(sx1, q.a + q.hw * upp); sy0 = Math.min(sy0, q.b - q.h * upp); }
+      const keep = (c, lo, hi, half) => (hi - lo >= half * 2 ? (lo + hi) / 2 : clamp(c, hi - half, lo + half));
+      const hw = (fullW * upp) / 2, hh = (fullH * upp) / 2;
+      if (x1 - x0 > hw * 2.02) cx = keep(cx, sx0, sx1, hw);
+      if (y1 - y0 > hh * 2.02) cy = keep(cy, sy0, sy1, hh);
+    }
     const t = new THREE.Vector3()
-      .addScaledVector(right, (x0 + x1) / 2 - ((ins.left - ins.right) / 2) * upp)
-      .addScaledVector(up, (y0 + y1) / 2 + ((ins.top - ins.bottom) / 2) * upp);
+      .addScaledVector(right, cx - ((ins.left - ins.right) / 2) * upp)
+      .addScaledVector(up, cy + ((ins.top - ins.bottom) / 2) * upp);
     t.addScaledVector(dir, -t.y / dir.y);
     if (!animate) {
       v.span = span; v.target.copy(t);
@@ -344,11 +374,55 @@ export class Scene3D {
 
   /** 每個名稱標籤的大小（像素）。用沒有縮小的樣子來量：鏡頭拉遠之後標籤只會更小 */
   labelBoxes() {
+    this.measureLabels();
+    return [...this.labels].map(([id, l]) => ({ id, w: l.box.w, h: l.box.h, sw: l.sbox.w, sh: l.sbox.h }));
+  }
+
+  /**
+   * 量每個名稱標籤的大小，結果記在標籤上：l.box 是完整的樣子（兩行、沒有縮小），l.sbox 是只留名稱的樣子，
+   * l.mbox 是連圖示也收起來的樣子。文字變了（或整層縮小 / 還原）才重新量；量的時候先拿掉選取與滑鼠指到的樣子
+   */
+  measureLabels() {
+    const todo = [...this.labels.values()].filter((l) => !l.box || !l.sbox);
+    if (!todo.length) return;
     const layer = this.labelLayer, compact = layer.classList.contains('compact');
-    if (compact) layer.classList.remove('compact');
-    const out = [...this.labels].map(([id, l]) => ({ id, w: l.el.offsetWidth, h: l.el.offsetHeight }));
-    if (compact) layer.classList.add('compact');
-    return out;
+    const keep = todo.map((l) => ['tight', 'noicon', 'sel', 'hov'].filter((c) => l.el.classList.contains(c)));
+    for (const l of todo) l.el.classList.remove('tight', 'noicon', 'sel', 'hov');
+    const full = todo.filter((l) => !l.box);
+    if (full.length) {
+      if (compact) layer.classList.remove('compact');
+      for (const l of full) l.box = { w: l.el.offsetWidth, h: l.el.offsetHeight };
+      if (compact) layer.classList.add('compact');
+    }
+    if (!compact) for (const l of todo) l.el.classList.add('tight');
+    for (const l of todo) l.sbox = { w: l.el.offsetWidth, h: l.el.offsetHeight };
+    for (const l of todo) l.el.classList.add('noicon');
+    for (const l of todo) l.mbox = { w: l.el.offsetWidth, h: l.el.offsetHeight };
+    todo.forEach((l, i) => { l.el.classList.remove('tight', 'noicon'); if (keep[i].length) l.el.classList.add(...keep[i]); });
+  }
+
+  /**
+   * 擠在一起的標籤分兩級縮小，每一台叫什麼都看得到，也不會蓋住旁邊的設備：
+   * 1. 完整的樣子會互相蓋住 → 只留名稱（.tight；整層已經縮小時大家本來就是這個樣子），位址在選取或滑鼠指到時才顯示
+   * 2. 只留名稱還是互相蓋住 → 圖示也收起來、字再小一點（.noicon）
+   * 判斷用的是事先量好的大小（不是現在的樣子），所以縮小之後不會又彈回去
+   */
+  declutterLabels(compact = false) {
+    const ls = [...this.labels.values()];
+    if (ls.length > 160) return;
+    this.measureLabels();
+    const hit = (A, B, k) => Math.abs(A.sx - B.sx) < (A[k].w + B[k].w) / 2 - 3 && A.sy < B.sy + B[k].h - 3 && B.sy < A.sy + A[k].h - 3;
+    for (const l of ls) { l.c1 = compact; l.c2 = false; }
+    if (!compact) for (let a = 0; a < ls.length; a++) for (let b = a + 1; b < ls.length; b++) if (hit(ls[a], ls[b], 'box')) ls[a].c1 = ls[b].c1 = true;
+    for (let a = 0; a < ls.length; a++) {
+      if (!ls[a].c1) continue;
+      for (let b = a + 1; b < ls.length; b++) if (ls[b].c1 && hit(ls[a], ls[b], 'sbox')) ls[a].c2 = ls[b].c2 = true;
+    }
+    for (const l of ls) {
+      const tight = !compact && l.c1;
+      if (tight !== !!l.tight) { l.tight = tight; l.el.classList.toggle('tight', tight); }
+      if (l.c2 !== !!l.noicon) { l.noicon = l.c2; l.el.classList.toggle('noicon', l.c2); }
+    }
   }
 
   ndc(e) {
@@ -513,7 +587,7 @@ export class Scene3D {
     this.fitToken = (this.fitToken || 0) + 1; // 使用者自己操作視角時，停止自動對焦
     const v = this.view;
     const before = this.groundAt(e);
-    v.span = clamp(v.span * Math.exp(e.deltaY * 0.0012), 7, 80);
+    v.span = clamp(v.span * Math.exp(e.deltaY * 0.0012), 7, SPAN_MAX);
     this.updateCamera();
     const after = this.groundAt(e);
     if (before && after) { v.target.add(before.sub(after)); this.updateCamera(); }
@@ -590,7 +664,8 @@ export class Scene3D {
         el.append(t);
       });
       this.labelLayer.append(el);
-      this.portTags.push({ el, pos: rec.curve.getPointAt(0.5) });
+      // 先放在線的正中間；中間剛好壓到設備的名稱時沿著線往兩邊挪（tick() 每一格挑第一個沒有壓到東西的位置）
+      this.portTags.push({ el, cand: [0.5, 0.4, 0.6, 0.31, 0.69, 0.23, 0.77, 0.16, 0.84].map((k) => rec.curve.getPointAt(k)) });
     }
   }
 
@@ -1006,6 +1081,8 @@ export class Scene3D {
       }
       l.sub.textContent = sub;
       l.el.dataset.s = cls;
+      const sig = d.name + '\n' + sub;
+      if (l.sig !== sig + cls) { l.sig = sig + cls; l.box = l.sbox = l.mbox = null; } // 文字或狀態變了：標籤的大小要重新量
     }
   }
 
@@ -1200,8 +1277,12 @@ export class Scene3D {
 
     // HTML 標籤跟著設備走。離鏡頭近的（畫面上比較下面的）疊在上面；畫面縮得很小時只留名稱，避免互相蓋住
     const v = new THREE.Vector3();
-    const compact = this.H / this.view.span < 22;
-    if (compact !== this.compactLabels) { this.compactLabels = compact; this.labelLayer.classList.toggle('compact', compact); }
+    const compact = this.H / this.view.span < LABEL_COMPACT;
+    if (compact !== this.compactLabels) {
+      this.compactLabels = compact;
+      this.labelLayer.classList.toggle('compact', compact);
+      for (const l of this.labels.values()) l.sbox = l.mbox = null; // 縮小的樣子換了：重新量
+    }
     // 標籤永遠固定在自己那台設備的正前方，跟著鏡頭一起移動：不會在畫面邊緣被推開、停住，再跳回去。
     // 剛載入時標籤會不會被兩側的面板蓋住，由 fit() 對焦時負責（把標籤的大小也算進去）
     const ins = this.insets, xl = ins.left + 6, xr = this.W - ins.right - 6;
@@ -1212,7 +1293,9 @@ export class Scene3D {
       l.el.style.transform = `translate(-50%, 0) translate(${s.x.toFixed(1)}px, ${(s.y + (compact ? LABEL_GAP / 2 : LABEL_GAP)).toFixed(1)}px)`;
       const z = String(Math.round(s.y));
       if (l.el.style.zIndex !== z) l.el.style.zIndex = z;
+      l.sx = s.x; l.sy = s.y + LABEL_GAP;
     }
+    this.declutterLabels(compact);
     // 標註跟著設備走：註解貼在設備的右上方，群組名稱在框的左上角
     for (const n of this.notes || []) {
       const g = this.devices.get(n.at);
@@ -1222,9 +1305,34 @@ export class Scene3D {
       const s = this.toScreen(v);
       n.el.style.transform = `translate(-12%, -100%) translate(${s.x.toFixed(1)}px, ${s.y.toFixed(1)}px)`;
     }
-    for (const t of this.portTags || []) {
-      const s = this.toScreen(t.pos);
-      t.el.style.transform = `translate(-50%, -50%) translate(${s.x.toFixed(1)}px, ${(s.y - 11).toFixed(1)}px)`;
+    // 連接埠的小標籤：線很短的時候，正中間常常就是對面那台設備的名稱。
+    // 先沿著線找（線的上面），再試線的左右兩邊與下面，挑第一個沒有壓到名稱或別的小標籤的位置
+    if (this.portTags && this.portTags.length) {
+      const taken = [];
+      for (const [id, l] of this.labels) {
+        const b = id === this.selected || id === this.hovered ? l.box : l.noicon ? l.mbox : l.tight || compact ? l.sbox : l.box;
+        // 選取或滑鼠指著的名稱疊在小標籤上面：壓到它，小標籤自己就看不到了，所以算比較重
+        if (b) taken.push({ x0: l.sx - b.w / 2, x1: l.sx + b.w / 2, y0: l.sy - LABEL_GAP, y1: l.sy + b.h, a: b.w * (b.h + LABEL_GAP), k: id === this.selected || id === this.hovered ? 1.5 : 1 });
+      }
+      for (const t of this.portTags) {
+        if (!t.w) { t.w = t.el.offsetWidth || 64; t.h = t.el.offsetHeight || 16; }
+        const pts = t.cand.map((c) => this.toScreen(c)), side = t.w / 2 + 9;
+        let at = null, least = Infinity;
+        const tryAt = (x, y) => {
+          const r = { x, y, x0: x - t.w / 2 - 2, x1: x + t.w / 2 + 2, y0: y - t.h / 2 - 1, y1: y + t.h / 2 + 1, a: (t.w + 4) * (t.h + 2), k: 1.5 }; // k：兩個小標籤疊在一起，兩個都看不清楚
+          // 壓到多少：算的是「比較小的那一個被蓋掉幾成」（蓋住短短的名稱比蓋到大標籤的一個角嚴重）。
+          // 線太短、每個位置都會壓到的時候，挑壓到最少的那一個
+          let over = ((Math.max(0, xl - r.x0) + Math.max(0, r.x1 - xr)) * (t.h + 2) * 4) / r.a; // 跑到兩側面板底下的部分算得更重：那一段完全看不到
+          for (const o of taken) over += (o.k * Math.max(0, Math.min(r.x1, o.x1) - Math.max(r.x0, o.x0)) * Math.max(0, Math.min(r.y1, o.y1) - Math.max(r.y0, o.y0))) / Math.min(o.a, r.a);
+          if (over < least) { least = over; at = r; }
+          return !over;
+        };
+        pts.some((s) => tryAt(s.x, s.y - 11))
+          || pts.slice(0, 5).some((s) => tryAt(s.x + side, s.y) || tryAt(s.x - side, s.y))
+          || pts.slice(0, 5).some((s) => tryAt(s.x, s.y + 13));
+        taken.push(at);
+        t.el.style.transform = `translate(-50%, -50%) translate(${at.x.toFixed(1)}px, ${at.y.toFixed(1)}px)`;
+      }
     }
     for (const f of this.frames || []) {
       const s = this.toScreen(f.corner);

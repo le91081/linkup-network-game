@@ -12,6 +12,7 @@ import { breakoutCard } from './panel-breakout.js';
 import { nxQosTab, hostRoceField } from './panel-roce.js';
 import { nfsTab, hasNfsTab } from './panel-nfs.js';
 import { openAnnot } from './annot.js';
+import { wideButton } from './layout.js';
 import { eigrpCard } from './panel-eigrp.js';
 import * as CAM from './panel-cam.js';
 import { ripCard } from './panel-rip.js';
@@ -89,7 +90,7 @@ function ospfIfBlock(ctx, i) {
       field('OSPF 區域', fromStmt ? h('span', { class: 'mono', text: `area ${area}（由 network 敘述決定）` }) : inp(ctx, () => String(i.ospfArea || 0), (v) => { i.ospfArea = +v || 0; }, { check: isNum(0, 4294967295) })),
       field('Cost', inp(ctx, ...bind(i, 'ospfCost'), { ph: `自動：${ospfCost(ctx.state, d, i)}（參考頻寬 ${+c.ospfRefBw || 100} Mbps ÷ 介面頻寬）`, check: isNum(1, 65535) })),
       !isLoopback(i) && field('Priority（DR 選舉）', inp(ctx, () => (i.ospfPrio == null ? '' : String(i.ospfPrio)), (v) => { if (v === '') delete i.ospfPrio; else i.ospfPrio = +v; }, { ph: '預設 1；0 表示不當 DR / BDR', check: isNum(0, 255) })),
-      !isLoopback(i) && field('網路類型', sel(ctx, () => i.ospfNet || '', (v) => { if (v) i.ospfNet = v; else delete i.ospfNet; }, i.bind.t === 'gre' ? [['', 'point-to-point（Tunnel 的預設）'], ['broadcast', 'broadcast（DMVPN：hub 當 DR，spoke 設 priority 0）']] : [['', 'broadcast（要選 DR / BDR）'], ['p2p', 'point-to-point（兩台直連，不選 DR）'], ['p2mp', 'point-to-multipoint（部分互通的網段：不選 DR，經過中心轉送）']])),
+      !isLoopback(i) && field('網路類型', sel(ctx, () => i.ospfNet || '', (v) => { if (v) i.ospfNet = v; else delete i.ospfNet; }, i.bind.t === 'gre' ? [['', 'point-to-point（Tunnel 的預設）'], ['broadcast', 'broadcast（DMVPN：hub 當 DR，spoke 優先權 0）']] : [['', 'broadcast（要選 DR / BDR）'], ['p2p', 'point-to-point（兩台直連，不選 DR）'], ['p2mp', 'point-to-multipoint（部分互通，不選 DR）']])),
       !isLoopback(i) && field('Hello / Dead（秒）', inp(ctx, () => (i.ospfHello || i.ospfDead ? `${i.ospfHello || 10}/${i.ospfDead || 4 * (i.ospfHello || 10)}` : ''), (v) => {
         const m = String(v).match(/^(\d+)\s*\/\s*(\d+)$/);
         if (!m) { delete i.ospfHello; delete i.ospfDead; return; }
@@ -860,6 +861,7 @@ export function renderDevicePanel(app, root) {
         onclick: () => app.togglePower(dev.id),
       }, icon('power', 15)),
       app.level.sandbox && h('button', { class: 'mini danger', type: 'button', title: '刪除這台設備', onclick: () => app.sandboxRemove(dev.id) }, icon('trash', 15)),
+      wideButton(app),
       h('button', { class: 'mini close', type: 'button', title: '關閉 (Esc)', onclick: () => app.select(null) }, icon('x', 16))),
     tabBar, body].filter(Boolean)); // replaceChildren 會把 false 變成文字，所以要先濾掉
   tabs.find((t) => t[0] === cur)[2](ctx, body);

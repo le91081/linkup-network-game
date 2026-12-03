@@ -88,7 +88,8 @@ export function rtTab(ctx, body) {
   body.append(tip('子網路送出的封包，依照它那張路由表的「最長相符」決定往哪裡送。每張路由表都有一條不能刪的 local 路由（VPC 內部互通）；沒有明確指定路由表的子網路用主路由表。'));
   const tgws = Object.values(ctx.state.devices).filter((x) => x.tgw && (x.tgw.attach || []).includes(dev.id));
   const targets = [['igw', '網際網路閘道 (igw)'], ...v.natgws.map((n) => [n.id, `NAT 閘道 ${n.id}`]), ['vgw', '虛擬私有閘道 (vgw)'],
-    ...(v.peers || []).map((p) => [p.id, `peering ${p.id}（${(ctx.state.devices[p.peer] || {}).name || p.peer}）`]), ...tgws.map((x) => [x.tgw.id, `Transit Gateway ${x.tgw.id}`])];
+    // 對方的名稱只留括號前面那一段（「AWS · shared（共用服務）」→「AWS · shared」）：pcx 的編號很長，整串放不進選單
+    ...(v.peers || []).map((p) => [p.id, `${p.id}（${String((ctx.state.devices[p.peer] || {}).name || p.peer).split('（')[0].trim()}）`]), ...tgws.map((x) => [x.tgw.id, `Transit Gateway ${x.tgw.id}`])];
   v.rts.forEach((r, n) => {
     const subs = v.subnets.filter((s) => rtOf(v, s) === r).map((s) => s.name);
     const card = h('div', { class: 'card' }, cardHead(r.name, r.main ? badge('on', '主路由表') : null, !r.main && del(() => { v.rts.splice(n, 1); for (const s of v.subnets) if (s.rtb === r.id) delete s.rtb; ctx.commit(true); })),

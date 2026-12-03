@@ -1322,7 +1322,8 @@ export function buildTerminal(ctx, body) {
     : dev.ansible ? ['ls', 'cat inventory.ini', `ansible-playbook -i inventory.ini ${dev.ansible.file}`, `ansible-playbook -i inventory.ini ${dev.ansible.file} --check -v`, 'help']
       : ['ip addr', 'ip route', 'ping 8.8.8.8', 'traceroute 8.8.8.8', 'nslookup www.example.com', 'ip neigh', 'help'];
   body.append(term, h('div', { class: 'chips' }, chips.map((x) =>
-    h('button', { class: 'chip btnchip', type: 'button', title: x, onclick: () => { hist.push(x); hi = hist.length; run(x); } }, h('span', { class: 'ell', text: x })))));
+    h('button', { class: 'chip btnchip', type: 'button', title: x, onclick: () => { hist.push(x); hi = hist.length; run(x); } }, // 很長的指令會換行：一個參數一個參數換（--check 不會從中間斷開）
+      h('span', { class: 'ell' }, x.split(' ').flatMap((w, i) => [i ? ' ' : null, h('span', { class: 'tok', text: w })]))))));
   draw();
   setTimeout(() => input.focus(), 30);
 }

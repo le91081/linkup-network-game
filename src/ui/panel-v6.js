@@ -164,7 +164,7 @@ function ospf6Card(ctx) {
       const ST = { full: 'FULL', '2way': '2WAY', exstart: 'EXSTART', forming: '建立中', dying: 'FULL（等 Dead timer）' };
       return [h('div', { class: 'kv ok' }, kv('目前的 Router ID', fmtIp(o.rid)), o.abr && kv('角色', 'ABR（區域邊界路由器）')),
         o.pending && note('warn', '設定了新的 Router ID，要 clear ipv6 ospf process（或重新開機）才會換。'),
-        nb.length ? h('div', { class: 'rtable' }, nb.map((x) => h('div', { class: 'rrow t-O' },
+        nb.length ? h('div', { class: 'rtable' }, nb.map((x) => h('div', { class: 'rrow t-O long4' },
           h('span', { class: 'tag', text: ST[x.state] || x.state }), h('b', { class: 'mono', text: fmtIp(x.rid) }),
           h('span', { class: 'mono', text: `${state.devices[x.dev].name} · ${x.role === 'P2P' ? 'P2P' : x.role || ''}` }),
           h('span', { class: 'mono muted', text: `${fmtIp6(x.ip)} · ${(dev.ifaces.find((i) => i.id === x.iface) || {}).label}` }), x.note && h('em', { text: x.note }))))
@@ -218,14 +218,14 @@ export function acl6Cards(ctx, body) {
     const sorted = list.slice().sort((a, b) => a.seq - b.seq);
     sorted.forEach((r, n) => {
       card.append(h('div', { class: 'acl-row ' + r.action },
-        h('div', { class: 'acl-l1' }, h('span', { class: 'pno', text: r.seq }),
+        h('div', { class: 'acl-l1' + (r.proto === 'icmp' ? ' icmp' : r.proto === 'tcp' || r.proto === 'udp' ? '' : ' noport') }, h('span', { class: 'pno', text: r.seq }),
           sel(ctx, ...bind(r, 'action'), [['permit', '允許 permit'], ['deny', '拒絕 deny']], { rerender: true }),
           sel(ctx, () => r.proto || 'ipv6', (v) => { r.proto = v; if (v !== 'icmp') delete r.icmp; if (v !== 'tcp' && v !== 'udp') delete r.port; }, [['ipv6', 'ipv6（全部）'], ['tcp', 'tcp'], ['udp', 'udp'], ['icmp', 'icmp']], { rerender: true }),
           r.proto === 'icmp' ? sel(ctx, () => r.icmp || '', (v) => { if (v) r.icmp = v; else delete r.icmp; }, [['', '全部類型'], ...ICMP6_TYPES.map((t) => [t, t])])
             : (r.proto === 'tcp' || r.proto === 'udp') ? inp(ctx, () => r.port || '', (v) => { if (v) r.port = v; else delete r.port; }, { ph: '目的埠', check: (v) => /^\d+$/.test(v) && +v <= 65535, w: '72px' }) : null,
           h('button', { class: 'mini', type: 'button', title: '上移', disabled: n === 0, onclick: () => { const a = sorted[n - 1]; [a.seq, r.seq] = [r.seq, a.seq]; ctx.commit(true); } }, '↑'),
           del(() => { list.splice(list.indexOf(r), 1); ctx.commit(true); })),
-        h('div', { class: 'acl-l2' },
+        h('div', { class: 'acl-l2 v6' },
           inp(ctx, ...bind(r, 'src'), { ph: '來源：any、host 2001:db8::5、2001:db8:a::/64', check: isAddr6 }), h('span', { text: '→' }),
           inp(ctx, ...bind(r, 'dst'), { ph: '目的', check: isAddr6 }),
           ctx.live(() => h('span', { class: 'hits' + (hits6Of(r) ? ' hot' : ''), title: '這條規則被比對命中的次數（執行測試或 ping 之後會增加）', text: `命中 ${hits6Of(r)}` })))));

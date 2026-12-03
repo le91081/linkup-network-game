@@ -1,6 +1,6 @@
 # LinkUp 功能規劃
 
-最後更新：2026-12-03
+最後更新：2026-12-04
 
 README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、做到哪裡、還差什麼。每一項功能的行為細節、指令與簡化的地方在 [docs/](docs/)。
 每完成或新增一項功能，請同時更新這裡。
@@ -9,10 +9,10 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 項目 | 現況 |
 | --- | --- |
-| 階段 | 第 19 節的 62 個階段全部完成；第 20、21 節的設計全部做完 |
+| 階段 | 第 19 節的 63 個階段全部完成；第 20、21 節的設計全部做完 |
 | 內容 | 22 章 231 關、知識庫 206 則（12 類）、題庫 297 題、證照對照表 7 種 |
-| 測試 | 引擎測試、ESLint、797 個瀏覽器端測試全部通過 |
-| 還沒做的 | 集中在「還可以做的」：遊戲系統沒做完的部分暫停（⏸），另有 SD-Access 的兩個小細節；不得不簡化的地方在 [docs/limits.md](docs/limits.md) |
+| 測試 | 引擎測試、ESLint、825 個瀏覽器端測試全部通過 |
+| 還沒做的 | 集中在「還可以做的」：只剩遊戲系統暫停的部分（⏸）；不得不簡化的地方在 [docs/limits.md](docs/limits.md) |
 
 ## 目標與原則
 
@@ -62,9 +62,9 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 12. 自動化、雲端與虛擬化 | 9 | 0 | 0 | 0 |
 | 13. 設備型錄 | 14 | 0 | 0 | 0 |
 | 14. 遊戲系統 | 19 | 0 | 0 | 5 |
-| 15. 介面與體驗 | 14 | 0 | 0 | 0 |
+| 15. 介面與體驗 | 18 | 0 | 0 | 0 |
 | 16. 工程品質 | 9 | 0 | 0 | 0 |
-| **合計** | **235** | **0** | **0** | **5** |
+| **合計** | **239** | **0** | **0** | **5** |
 
 範圍的調整（2026-11-22）：第 14 節遊戲系統還沒做完的項目暫時不做（⏸）；手機與平板、多語系、無障礙、淺色主題不在規劃內。
 
@@ -75,7 +75,6 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
-| SD-Access 的細節 | edge 的 `show lisp instance-id … map-cache` 列出自己的 dynamic-EID 網段（`via dynamic-EID, send-map-request`）；查證 Catalyst Center 佈建之後會不會 `write memory`（現在和範本部署一樣，推完不存檔） | 2026-12-03 檢查時發現；不影響轉送與關卡 |
 
 ---
 
@@ -311,8 +310,8 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | REST API / RESTCONF / NETCONF | ✅ | IOS XE 的 RESTCONF（介面、主機名稱、VLAN、靜態路由）、Basic 驗證、JSON / XML、狀態碼、自簽憑證；NETCONF（`netconf-yang`、SSH 的 830 埠要有 RSA 金鑰、<hello> 的 capabilities、running 的 <get-config> / <edit-config>、<rpc-error>）；主機的 API 分頁、curl 與 netconf-console2 | 15-1、15-4 |
 | 設定檔與批次部署 | ✅ | Ansible：inventory、YAML、network_cli、cisco.ios 資源模組、ios_config / ios_command、--check、冪等。Terraform：main.tf（HCL，aws_security_group 的 inline 規則）、init / validate / plan / apply（要回答 yes）、組態漂移 (drift)、import、apply -refresh-only、terraform.tfstate | 15-2、15-6、16-5、21-6 |
 | Python 腳本 | ✅ | 自動化工作站的「Python」分頁與 `python3`：Python 3 的子集（資料型態、流程、函式、例外、f-string、推導式），Traceback 照 Python 的格式；`requests` 真的走網路到 RESTCONF（SSLError、InsecureRequestWarning、XML 與 `.json()`、`raise_for_status()`、ConnectionError），`netmiko` 用 SSH 登入 IOS 下指令；`json`、`urllib.parse`、`re` | 15-7 |
-| 控制器式網路 | ✅ | Catalyst Center：Token 驗證的北向 API、SNMP / SSH 輪詢的設備清單、AI 驅動的問題清單；範本（Velocity 變數、草稿與提交的版本、用 SSH 部署到選取的設備、每台的 SUCCESS / FAILURE 與失敗的那一行）；API 只能讀取，範本只能在圖形介面部署 | 15-3、15-5 |
-| SD-Access | ✅ | Catalyst 9300 的 `router lisp`（locator-set、`service ipv4`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）、anycast gateway（VLAN 介面的 `mac-address 0000.0c9f.f341` 與 `lisp mobility`）；edge 用 device-tracking 學到端點，經過 TCP 4342 的 session 向 control plane 註冊（金鑰不對是 Authentication failure、範圍外是 Not valid site eid prefix）；map-cache：查到是 complete、查不到先送 border（PETR）、Negative Map-Reply 是不重疊的最大區塊；VXLAN（UDP 4789，VNI 是 instance-id）帶著 SGT，在出口的 edge 照 `cts role-based permissions` 執行；border 的 IP pool 是 LISP 的 Null0 路由，交接 VLAN 接 fusion router；Catalyst Center 的「SD-Access」分頁：Fabric 的角色與狀態、重新佈建（SSH 推整份設定）、Host Onboarding、Group-Based Access Control 的矩陣 | 15-8 |
+| 控制器式網路 | ✅ | Catalyst Center：Token 驗證的北向 API、SNMP / SSH 輪詢的設備清單、AI 驅動的問題清單；範本（Velocity 變數、草稿與提交的版本、用 SSH 部署到選取的設備、每台的 SUCCESS / FAILURE 與失敗的那一行；部署成功的設備存進 startup-config，失敗的不存）；API 只能讀取，範本只能在圖形介面部署 | 15-3、15-5 |
+| SD-Access | ✅ | Catalyst 9300 的 `router lisp`（locator-set、`service ipv4`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）、anycast gateway（VLAN 介面的 `mac-address 0000.0c9f.f341` 與 `lisp mobility`）；edge 用 device-tracking 學到端點，經過 TCP 4342 的 session 向 control plane 註冊（金鑰不對是 Authentication failure、範圍外是 Not valid site eid prefix）；map-cache：查到是 complete、查不到先送 border（PETR）、Negative Map-Reply 是不重疊的最大區塊；VXLAN（UDP 4789，VNI 是 instance-id）帶著 SGT，在出口的 edge 照 `cts role-based permissions` 執行；border 的 IP pool 是 LISP 的 Null0 路由，交接 VLAN 接 fusion router；edge 的 `show lisp instance-id … map-cache` 列出自己的 dynamic-EID 網段（`via dynamic-EID, send-map-request`），項目照 EID 排；Catalyst Center 的「SD-Access」分頁：Fabric 的角色與狀態、重新佈建（SSH 推整份設定，成功就 `write memory`；送到一半失敗的不存檔）、Host Onboarding、Group-Based Access Control 的矩陣 | 15-8 |
 | Cisco ACI | ✅ | APIC 的物件模型：Fabric Membership（LLDP 探索、Nodes Pending Registration、Node ID 與名稱、TEP）、Access Policies（VLAN pool → physical domain → AAEP → interface policy group → interface profile → switch profile）、Tenant（VRF 的 enforced / unenforced、BD 與 pervasive gateway、Application Profile、EPG 的 domain 與 static port、contract 的 subject 與 filter）；static port 整條解析，F0467 的 invalid-vlan、invalid-path、encap-already-in-use 照原文；Leaf 學端點（埠 + encap → EPG、只學 BD subnet 裡的位址）、跨 Leaf 經過 Spine 的 iVXLAN（同一個 BD 橋接：ARP 不泛洪、BD 的 VNID、TTL 不變；不同的 BD 在入口的 Leaf 路由、VRF 的 VNID）、一台 Spine 斷線改走另一台；zoning rule（pcTag、fully_qual(7)、implicit deny 的 any_any_any(21)、packet-log deny）。ACI 模式的 Leaf / Spine 只能 show（`show lldp neighbors`、`show discoveryissues`、`show isis dteps vrf overlay-1`、`show vlan extended`、`show endpoint`、`show zoning-rule`、`show ip route vrf`、`show logging ip access-list internal packet-log deny`），APIC 的 CLI 有 `acidiag fnvread`、`moquery -c fvCEp`、`moquery -c faultInst` | 21-10 |
 | 雲端 | ✅ | AWS 的 VPC：子網路與路由表、IGW 與彈性 IP、NAT 閘道、安全群組、網路 ACL、VGW 與站對站 VPN（路由傳播、下載設定檔）、應用程式負載平衡器（接聽器、目標群組、健康檢查要過目標的安全群組與網路 ACL、沒有健康的目標回 503）、多個 VPC：VPC peering（要對方接受、網段不能重疊、不能轉送）與 Transit Gateway（attachment、路由傳播、靜態路由） | 16-1 – 16-4 |
 | 虛擬化 | ✅ | VMware ESXi 主機：虛擬交換器、連接埠群組與 VLAN 標籤 (VST)、vmk0 管理介面、虛擬機器（虛擬網卡只能接主機的虛擬埠）、不送 DTP / BPDU；NIC teaming：vmnic0、vmnic1 兩張上行（依虛擬埠輪流分配、斷線自動改走另一張、Active / Standby、上行之間不轉送、從上行收到的廣播只交給固定走那張的 VM）；路由器的 VRF 見第 3 節；vMotion：其他的 VMkernel 介面卡（vmk1…：連接埠群組、IP、啟用 vMotion）、相容性檢查（兩台主機的 vMotion 介面卡用 TCP 8000 真的連一次、目的主機要有同名的連接埠群組與空的虛擬埠；只比對名稱、不比對 VLAN）、遷移時虛擬網卡接到目的主機同名的群組 →「虛擬機器」分頁；IP hash 的 teaming：vSwitch 的上行綁成一條靜態的 EtherChannel（標準 vSwitch 不會 LACP，交換器要 mode on），「上行」卡片選負載平衡；Distributed Switch 的 LACP LAG 沒有另外做 | 17-1、17-4、17-5、17-6 |
@@ -343,14 +342,14 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 功能 | 狀態 | 說明 | 關卡 |
 | --- | --- | --- | --- |
-| 關卡 | ✅ | 22 章 206 關（清單見第 17 節） | — |
+| 關卡 | ✅ | 22 章 231 關（清單見第 17 節） | — |
 | 任務目標 | ✅ | ping、TCP、UDP、DHCP、設定檢查、故障演練、IPv6 ping、傳輸速率、遠端登入（SSH / Telnet 帳號密碼）、IP 電話註冊、通話品質 (MOS)、HTTPS（連得上之後還要通過憑證驗證）、路徑（一定要經過 / 不能經過某台設備）；TCP 的目標交握完還會送一個裝滿的資料區段（設了 DF），MTU 的問題才看得出來 | — |
 | 觀察題 | ✅ | 任務目標的一種（`type: 'ask'`，engine/ask.js）：玩家觀察之後作答，不是把網路弄通。單選、複選、填空（MAC、IP、埠名、數字，比對前先正規化）；正確答案由關卡給的函式從目前的網路算出來（換了接線、VLAN，答案跟著變）；每個錯的選項有自己的說明，填空題可以針對常見的錯誤答案給回饋；答案存在 `state.answers`（存檔、復原、參考解法都看得到）。作答馬上判定，不影響其他目標的結果 | 18-1 – 18-5 |
 | 提示與星等 | ✅ | 每關 3 個提示，看一個少一顆星 | — |
 | 學習卡 | ✅ | 每關 2 到 4 張觀念說明 | — |
-| 題庫 | ✅ | 293 題觀念題（含 CCNA 5.2 安全計畫的要素、封裝、TCP 的可靠傳輸、DNS 轉送器、DoS、零信任、VXLAN、RPO / RTO）、隨機產生的子網路計算題、過關後的小考 | — |
-| 證照地圖 | ✅ | 六種考試的條目與關卡對照、完成進度：CCNA、Network+、Security+，加上 CCNP ENCOR（350-401 v1.2）、CCNP ENARSI（300-410 v1.1）、CCIE Enterprise Infrastructure（v1.1 實作，整理到第二層） | — |
-| 學習路線 | ✅ | 九條依目的排好順序的路線（src/data/paths.js）：新手入門、CCNA 重點、故障排除實戰、網路安全、廣域網路與 VPN、資料中心與雲端、無線網路、維運與自動化、CCNP / CCIE 進階；每條分階段、有進度與「接著做」，共用到 184 關 | — |
+| 題庫 | ✅ | 297 題觀念題（含 CCNA 5.2 安全計畫的要素、封裝、TCP 的可靠傳輸、DNS 轉送器、DoS、零信任、VXLAN、RPO / RTO）、隨機產生的子網路計算題、過關後的小考 | — |
+| 證照地圖 | ✅ | 七種考試的條目與關卡對照、完成進度：CCNA、Network+、Security+，加上 CCNP ENCOR（350-401 v1.2）、CCNP ENARSI（300-410 v1.1）、CCIE Enterprise Infrastructure（v1.1 實作，整理到第二層）、CCNP Data Center DCCOR（350-601） | — |
+| 學習路線 | ✅ | 九條依目的排好順序的路線（src/data/paths.js）：新手入門、CCNA 重點、故障排除實戰、網路安全、廣域網路與 VPN、資料中心與雲端、無線網路、維運與自動化、CCNP / CCIE 進階；每條分階段、有進度與「接著做」，共用到 194 關 | — |
 | 故障排除章 | ✅ | 網路已經設定好但被改壞，要自己找出原因 | 10-1 – 10-17 |
 | 自由模式 | ✅ | 自己擺設備、接線、設定；可以存目標、匯出與匯入 | — |
 | 復原與重做 | ✅ | 設定與接線的每一步都可以復原、重做（Ctrl + Z / Ctrl + Y） | — |
@@ -364,7 +363,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 模擬考模式 | ✅ | CCNA / Network+，限時、依領域比重抽題、交卷後依領域計分與逐題解說；實作題用限時的故障演練練習 | — |
 | 題庫進階 | ✅ | 錯題本：測驗、小考、模擬考答錯的題目照間隔重複排程（1 → 3 → 7 → 14 → 30 天，答錯回到第一盒），頂端列顯示到期題數 | — |
 | 預算與採購 | ⏸ | 依需求挑設備，有成本限制 | — |
-| 名詞表 | ✅ | 知識庫（左側面板的第二個分頁、K 鍵）：203 則觀念 / 技術 / 演算法，12 類（其中 82 則有「深入了解」：原理細節、設定範例、驗證指令、常見考點，閱讀視窗有每一篇的小節目錄），每則有摘要、說明、流程或演算法步驟、圖（欄位、訊息往來、表格、子網路位元）、常見錯誤、指令、相關觀念與練習的關卡；搜尋；這一關會用到的觀念；關卡說明、學習筆記與提示裡的名詞連結（滑鼠移上去看摘要、點一下開文章）。名詞連結看上下文（`src/data/kb/context.js`：同一個詞不同意思時不連或改連，連字號接起來的名稱裡的縮寫不連），「這一關用到的觀念」要標籤、學習卡標題或多段內文對得上才列，有歧義的標籤要內文佐證；測試裡有 38 個連錯過的例子與 25 個關卡的對照 | — |
+| 名詞表 | ✅ | 知識庫（左側面板的第二個分頁、K 鍵）：206 則觀念 / 技術 / 演算法，12 類（其中 83 則有「深入了解」：原理細節、設定範例、驗證指令、常見考點，閱讀視窗有每一篇的小節目錄），每則有摘要、說明、流程或演算法步驟、圖（欄位、訊息往來、表格、子網路位元）、常見錯誤、指令、相關觀念與練習的關卡；搜尋；這一關會用到的觀念；關卡說明、學習筆記與提示裡的名詞連結（滑鼠移上去看摘要、點一下開文章）。名詞連結看上下文（`src/data/kb/context.js`：同一個詞不同意思時不連或改連，連字號接起來的名稱裡的縮寫不連），「這一關用到的觀念」要標籤、學習卡標題或多段內文對得上才列，有歧義的標籤要內文佐證；測試裡有 38 個連錯過的例子與 25 個關卡的對照 | — |
 | 帳號與雲端存檔 | ⏸ | — | — |
 | 多人 | ⏸ | 協作，或紅隊藍隊對抗 | — |
 
@@ -374,13 +373,17 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 功能 | 狀態 | 說明 | 關卡 |
 | --- | --- | --- | --- |
-| 3D 場景 | ✅ | 設備模型、網路線、封包動畫、ARP 與 DHCP 的廣播擴散、無線涵蓋範圍；環境光（金屬機殼有反射）；封包的每一段標出協定、埠號與三向交握的步驟；選取或指到設備時，線的中間標出兩端的埠名；名稱標籤前面是設備種類的圖示；失敗原因的泡泡留在可視範圍裡 | — |
+| 3D 場景 | ✅ | 設備模型、網路線、封包動畫、ARP 與 DHCP 的廣播擴散、無線涵蓋範圍；環境光（金屬機殼有反射）；封包的每一段標出協定、埠號與三向交握的步驟；選取或指到設備時，線上標出兩端的埠名（先放在線的中間；中間會蓋住設備的名稱、被選取的名稱蓋住、和別的埠名疊在一起或跑到面板底下，就沿著線、線的兩側與下面找沒有壓到東西的位置，都壓到就挑壓得最少的）；名稱標籤前面是設備種類的圖示；擠在一起的名稱標籤分兩級縮小（完整的樣子會互相蓋住就只留名稱，還是蓋住就連圖示也收起來），位址在選取或滑鼠指到時才顯示；鏡頭對焦把標籤算進去，面板之間很窄（小螢幕、面板拉寬）時四周少留空間、鏡頭可以拉得更遠，設備與標籤盡量留在面板之間；整張圖還是放不下（設定面板加寬到場景只剩一條窄邊）時，鏡頭只移到正在設定的那台設備與它的名稱看得到為止；失敗原因的泡泡留在可視範圍裡 | — |
 | 視角操作 | ✅ | 平移、縮放、旋轉 | — |
 | 狀態顯示 | ✅ | 每個連接埠的燈號跟著實際的連線狀態（綠色、琥珀色、不亮）；被 STP 封鎖的線、還在等待的線（閃橘色） | — |
 | 網路線接在連接埠上 | ✅ | 每條線從它接的那個孔出發，插頭大小跟著孔走，對方在機身後面時會從側邊繞過去；主機上有看得見的網路孔 | — |
-| 桌面版面 | ✅ | 視窗寬度 1024 以上 | — |
-| 面板排版 | ✅ | 逐關、逐台設備、逐個分頁量過（1024 × 768）再整理：設備標頭改成兩列（種類與按鈕在上、名稱與型號佔滿整列）；卡片標題放不下時按鈕換到下一行（不再截成「封…」）；名稱與值放不下時值整個換到下一行，不從中間斷開；路由表的位址不斷開、窄的時候下一站換到第二行；DNS 記錄、靜態路由、負載平衡的成員、AD 帳號、配線架這些欄位多的表格，面板窄的時候每一格自己帶標籤、兩格一行（ui/tables.js 從表頭複製標籤，CSS container query 決定排法）；已知資訊改成名稱在上、值在下；太長的設備說明改短 | — |
-| 鍵盤操作 | ✅ | Esc、空白鍵、Ctrl + Z / Y；? 顯示快捷鍵清單、Ctrl + Enter 執行測試、[ ] 選上一台 / 下一台設備、1 – 9 切換分頁、/ 跳到終端機或 CLI、T 切換 2D 拓撲圖、H 提示、L 關卡清單、M 音效。接線還是要用滑鼠 | — |
+| 桌面版面 | ✅ | 視窗寬度 1024 以上；兩側面板的寬度跟著視窗（1024 → 280 / 350，1440 → 338 / 425，1920 以上 → 400 / 500），場景至少留 300px；小螢幕上方列的按鈕靠緊、重置與說明只留圖示，關卡名稱不會被擠掉 | — |
+| 面板寬度可以調整 | ✅ | 面板與場景之間的把手可以拖曳（鍵盤 ← →，Shift 加大步距），點兩下回到預設；寬度記在進度裡；調整完鏡頭重新對焦，時鐘、封包追蹤與 2D 圖跟著排 | — |
+| 任務面板 | ✅ | 說明與已知資訊是可以收合的小節；最下面固定著每一項目標的圓點（顏色是通過與否，點一下跳到那一項）與執行測試；拉到 600px 以上，說明與目標分成左右兩欄、各自捲動；可以收成一條窄邊（B），留著進度、圓點與執行測試，記在進度裡 | — |
+| 設定面板加寬 | ✅ | 標頭的按鈕或 W：加到視窗的 56%（640 – 920px），700px 以上分頁改成左邊的直排選單、學習筆記排成兩欄；放不下時先把任務面板收起來，還原時一起展開；記在進度裡 | — |
+| 欄位寬度跟著內容 | ✅ | `ui/fit.js` 用 canvas 量字：兩欄的表單裡，提示文字、目前的值或最長的選項在半欄放不下的欄位佔滿整列；一列好幾個輸入框的各自以內容為基本寬度，放不下就換行；表格（DNS 記錄、靜態路由、負載平衡的成員、AD 帳號、配線架、連接埠群組、IPv6 路由）有任何一格在自己那一欄放不下，整張表改成一格一格帶標籤，連半列也放不下的那一格佔滿整列；整列也放不下的：目前的值只差一點點就把字縮小一級，差很多的（很長的選項說明）滑鼠移上去看得到完整內容；API 用戶端的網址是會換行、跟著內容長高的輸入框 | — |
+| 面板排版 | ✅ | 逐關、逐台設備、逐個分頁量過（1024 × 768）再整理：設備標頭改成兩列（種類與按鈕在上、名稱與型號佔滿整列）；卡片標題放不下時按鈕換到下一行（不再截成「封…」）；名稱與值放不下時值整個換到下一行，不從中間斷開；路由表的位址不斷開、窄的時候下一站換到第二行；DNS 記錄、靜態路由、負載平衡的成員、AD 帳號、配線架這些欄位多的表格，欄位放不下的時候每一格自己帶標籤、兩格一行（ui/tables.js 從表頭複製標籤，ui/fit.js 量過內容決定排法）；已知資訊改成名稱在上、值在下；太長的設備說明改短；第 63 階段再逐關量過三種寬度（1440 預設、1024、加寬），窄的面板 ACL 的埠號與位址各自換行、路由表的下一站與出口在第二行、QoS 套用介面與追蹤物件分兩行、終端機的提示字元太長時輸入框換到下一行、選項按鈕的字在按鈕裡換行、已知資訊的長網址可以斷開；修完再量一輪，補上卡片標題與終端機的快速指令放不下就換行（指令一個參數一個參數換）、OSPFv3 鄰居的 link-local 位址自己一行、VRF 靜態路由的路由表與出口各佔一行、任務目標裡的長網址可以斷開、封包擷取的篩選提示改短；設備的面板圖（連接埠）跟著面板的寬度縮小、一排放不下的群組換到下一排（以前要往右捲才看得到上行埠與管理埠，卻看不出來可以捲），「選擇連接埠」的視窗加寬到放得下 24 埠 + 上行埠 + 管理埠；負載平衡器的 Send String 與 API 的網址一樣會換行；快捷鍵清單的說明對齊 | — |
+| 鍵盤操作 | ✅ | Esc、空白鍵、Ctrl + Z / Y；? 顯示快捷鍵清單、Ctrl + Enter 執行測試、[ ] 選上一台 / 下一台設備、1 – 9 切換分頁、/ 跳到終端機或 CLI、T 切換 2D 拓撲圖、W 加寬設定面板、B 收起任務面板、H 提示、L 關卡清單、M 音效。接線還是要用滑鼠 | — |
 | 邏輯拓撲圖 | ✅ | 2D 檢視：每台設備用網路圖的符號加上位址、線上兩端的埠與 VLAN（Access / Trunk）、Access 埠的線照 VLAN 上色與圖例（可以關掉）、Trunk 畫粗、平行的線錯開、線路狀態（通、斷、STP 封鎖）、無線與虛擬連線、建立好的 VPN 通道、最近一次測試走過的路徑；執行測試時封包動畫與到站的閃光也畫在 2D 圖上；滾輪縮放、拖曳平移，空間小的時候自動改成精簡的方塊；工具列放不下會換行 | — |
 | 關卡選單 | ✅ | 左邊是章節（或學習路線）的導覽與進度，右邊是卡片；搜尋、只看未完成 /、「接著做」的捷徑、每關估計的時間；打開時捲到目前這一章 | — |
 | 收合學習筆記 | ✅ | 右邊的學習筆記可以收成一條窄邊（記在進度裡），場景與封包追蹤變寬、鏡頭重新對焦；點設備時設定頁面照樣展開 | — |
@@ -395,7 +398,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- | --- |
 | 引擎測試 | ✅ | 關卡重播、負面案例、故障情境、CLI 來回驗證、時鐘、頻寬、資料檢查 | — |
 | 建置 | ✅ | `vite build` | — |
-| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 797 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 797 個約 12 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
+| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 825 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 825 個約 11 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
 | 靜態檢查 | ✅ | ESLint 9（`npm run lint`）：`eslint.config.js` 用 recommended 的規則，瀏覽器、Node、Service Worker 各自的全域變數；沒用到的參數不算（面板函式的介面一致），中文的全形空白與比對命令列輸出的多個空白是故意的。第一次跑抓到的真正問題：Linux 終端機的 `sudo ip link set … mtu` 與 `sudo ip route flush cache` 用到另一個函式裡的 `sudo`（一執行就 ReferenceError）、`show cdp neighbors` 定義了兩次（前面那個舊的從來沒有用到）、return 之後到不了的程式、六十幾個沒用到的 import 與變數，都已經修好 | — |
 | 模組拆分 | ✅ | `sim.js` 原本 3200 行，依層級拆成 `engine/sim/` 底下 12 個模組（core、phys、l2、wifi、l3、tunnels、auth、forward、transact、resolve、objectives、bandwidth），各 60 – 660 行；`sim.js` 只留重新計算與模擬時鐘（約 270 行），並匯出和拆開之前一模一樣的 71 個公開名稱，其他程式不用改 | — |
 | 打包體積 | ✅ | 分成 three.js、引擎、關卡與題庫、介面四個檔案（各 220 – 520 KB），改關卡時不用重新下載 three.js 與引擎 | — |
@@ -454,7 +457,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 19. 實作紀錄
 
-62 個階段全部完成。當初依「對真實度的幫助」與「相依關係」排列，前面的做完後面才做得起來；留在這裡，是每一項功能什麼時候、為了什麼做的紀錄。「關卡」欄是那個階段新增的關卡。
+63 個階段全部完成。當初依「對真實度的幫助」與「相依關係」排列，前面的做完後面才做得起來；留在這裡，是每一項功能什麼時候、為了什麼做的紀錄。「關卡」欄是那個階段新增的關卡。
 
 | 階段 | 內容 | 關卡 | 理由 |
 | --- | --- | --- | --- |
@@ -520,6 +523,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 60 | Cisco Intersight Managed Mode：FI 的 Device Connector（Device ID、Claim Code、連不到 Intersight 的原因）與 claim、domain profile（VLAN policy、port policy 的埠角色、保留的 VLAN、Inconsistent 要重新 Deploy）、X210c 與 C220 的發現（VIC 1457 要接埠 1 與 3）、server profile（LAN connectivity、Ethernet Network Group、MAC pool）、Veth 的 ENM Source Pin Fail 與 fabric failover；FI 的唯讀 CLI（`connect nxos`、`connect local-mgmt`） | 4-13 | 「還可以做的」資料中心的 Intersight 與 UCS X 系列、機架式伺服器；DCCOR 2.1、2.3 |
 | 61 | UCS 的維運：Full state 與 All configuration 備份（Password Encryption Key、SCP、失敗的 End Point Timed Out）、Auto Install（subordinate 自己重開、primary 在 Pending Activities 確認、primary 換手）、vNIC 的 fabric failover（另一台 FI 的上行要帶得到同樣的 VLAN）、主機韌體套件與維護政策、升級期間監看服務設定檔的位址；FI 的 mgmt0、本機開機 | 4-14 | 「還可以做的」資料中心的 UCS 韌體與備份；DCCOR 2.4、2.5 |
 | 62 | 依章節延遲載入：關卡清單（`npm run levels:manifest` 產生，選單、搜尋、學習路線、證照地圖、知識庫、故障演練都只看它）、一章一個分塊、打開時才載入（載入中、失敗時說明要重新整理）、背景一次一章載入其他章節；第 1 – 4 章最早的十二關搬到 basics.js | — | 「還可以做的」工程品質的依章節延遲載入 |
+| 63 | 版面 2.0 與逐關巡檢：兩側面板的寬度跟著視窗、可以拖曳；任務面板的小節收合、目標圓點、兩欄、收成窄邊；設定面板加寬（直排選單）；欄位寬度跟著內容（`ui/fit.js`）、表格放不下才改成帶標籤的格子；擠在一起的設備標籤分兩級縮小、小螢幕的鏡頭對焦；每一關每台設備每個分頁在 1440、1024、1920、加寬、最窄、任務面板兩欄六種情況量過，修掉截斷、重疊與超出面板的地方，修完再量一輪（1440 預設寬度 0 項；1024 與最窄只剩很長的選項說明，滑鼠移上去看得到全文）；面板圖不用往右捲；選取設備時線上的埠名不再蓋住設備名稱（1440：2900 個埠名裡有遮擋的從 1751 個降到 29 個；1024：2508 → 375 個）；加寬時正在設定的設備留在畫面裡；SD-Access 的 map-cache 列出 dynamic-EID、Catalyst Center 佈建與範本部署之後存進 startup-config | — | 設定與任務說明擠在窄面板裡，困難的關卡讀起來吃力；「還可以做的」SD-Access 的細節 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 

@@ -23,17 +23,19 @@ export const isNum = (lo, hi) => (v) => /^\d+$/.test(v) && +v >= lo && +v <= hi;
 export const bind = (obj, key, parse) => [() => obj[key], (v) => { obj[key] = parse ? parse(v) : v; }];
 
 export function inp(ctx, get, set, o = {}) {
-  const el = h('input', {
-    class: 'inp' + (o.mono === false ? '' : ' mono'), value: get() ?? '', placeholder: o.ph || '',
-    spellcheck: 'false', autocomplete: 'off', type: 'text', style: o.w ? { width: o.w } : null,
+  // o.wrap：內容常常比欄位寬的（一整行 HTTP 請求、網址）用會換行、跟著內容長高的輸入框（ui/fit.js 的 autogrow）；還是只有一行字，不能有換行
+  const el = h(o.wrap ? 'textarea' : 'input', {
+    class: 'inp' + (o.mono === false ? '' : ' mono') + (o.wrap ? ' autogrow' : ''), value: get() ?? '', placeholder: o.ph || '',
+    spellcheck: 'false', autocomplete: 'off', type: o.wrap ? null : 'text', rows: o.wrap ? 1 : null, style: o.w ? { width: o.w } : null,
   });
+  if (o.wrap) el.addEventListener('input', () => { const v = el.value.replace(/[\r\n]+/g, ''); if (v !== el.value) el.value = v; });
   const check = () => {
     const v = el.value.trim();
     el.classList.toggle('bad', v !== '' && !!o.check && !o.check(v));
   };
   el.addEventListener('input', check);
   el.addEventListener('change', () => { set(el.value.trim()); check(); ctx.commit(o.rerender); });
-  el.addEventListener('keydown', (e) => { if (e.key === 'Enter') el.blur(); });
+  el.addEventListener('keydown', (e) => { if (e.key === 'Enter') { if (o.wrap) e.preventDefault(); el.blur(); } });
   check();
   return el;
 }

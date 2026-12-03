@@ -123,7 +123,7 @@ export function captureTab(ctx, body) {
   const ui = ((app.capUi ||= {})[dev.id] ||= { text: '', sel: null });
   const on = !!(captureOf(state, dev.id) || {}).on;
   body.append(h('p', { class: 'tip', text: '像 Wireshark 一樣把這台電腦網路卡收到與送出的訊框記下來。接在交換器上只看得到「給自己的」和「廣播」；接在 Hub 上，或交換器把別的埠鏡像 (SPAN) 過來，才看得到別人的流量。' }));
-  const filter = h('input', { class: 'inp mono', value: ui.text, placeholder: '顯示篩選，例如 ip.addr == 192.168.1.10 && icmp', spellcheck: 'false', autocomplete: 'off' });
+  const filter = h('input', { class: 'inp mono', value: ui.text, placeholder: '篩選，例：ip.addr == 192.168.1.10 && icmp', title: '顯示篩選（display filter）：只看符合條件的封包', spellcheck: 'false', autocomplete: 'off' });
   filter.addEventListener('input', () => { ui.text = filter.value; app.refreshLive(); });
   filter.addEventListener('keydown', ownKeys);
   body.append(h('div', { class: 'card' },

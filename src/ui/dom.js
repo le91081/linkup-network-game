@@ -90,6 +90,8 @@ const ICONS = {
   clock: '<circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/>',
   edit: '<path d="M4.5 19.5l1-4.5L15.8 4.7a1.8 1.8 0 0 1 2.5 0l1 1a1.8 1.8 0 0 1 0 2.5L9 18.5z"/><path d="M13.5 7l3.5 3.5"/>',
   flag: '<path d="M5.5 21V4"/><path d="M5.5 4.5h11l-2 4 2 4h-11"/>',
+  widen: '<path d="M20 5v14"/><path d="M16 12H4M8 8l-4 4 4 4"/>',
+  narrow: '<path d="M4 5v14"/><path d="M8 12h12M16 8l4 4-4 4"/>',
 };
 
 export function icon(name, size = 16) {
@@ -110,6 +112,8 @@ export function button(label, opts = {}) {
 let toastRoot = null;
 export function toast(text, kind = 'info', ms = 3200) {
   toastRoot ||= document.getElementById('toasts');
+  // 一模一樣的通知還在畫面上：換成新的（重新計時），不要疊兩則一樣的
+  for (const old of [...toastRoot.children]) if (old.textContent === text && !old.classList.contains('out')) old.remove();
   const el = h('div', { class: 'toast ' + kind, text });
   toastRoot.append(el);
   while (toastRoot.children.length > 3) toastRoot.firstChild.remove(); // 最多同時顯示三則
@@ -137,6 +141,7 @@ export function faceplate(state, dev, opts = {}) {
   for (const g of groups) {
     const cols = Math.ceil(g.ports.length / rows);
     const grid = h('div', { class: 'fp-group m-' + g.media, style: { gridTemplateRows: `repeat(${rows}, auto)`, gridTemplateColumns: `repeat(${cols}, auto)` } });
+    grid.style.setProperty('--c', cols); // 這一組有幾欄：style.css 用它算每個埠最寬可以多寬
     for (const p of g.ports) {
       const peer = state.hideCables ? null : peerOf(state, dev.id, p.id);
       const used = !!cableAt(state, dev.id, p.id);

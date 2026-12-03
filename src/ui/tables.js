@@ -1,7 +1,9 @@
-// 設定面板裡的「表格列」（.thead + .trow，一列好幾個輸入框）：面板窄的時候改成一格一格、上面帶標籤的排法。
-// 標籤直接從表頭複製到每一格（包一層 .tcell[data-l]），寬的時候 .tcell 是 display: contents，排版和原本一模一樣；
-// 窄的時候（CSS 的 container query）表頭藏起來，每一格自己顯示標籤。只處理欄位多、窄的時候會被截斷的那幾種表格。
-const TABLES = ['c-dns', 'c-route', 'c-lbm', 'c-ad', 'c-patch'];
+// 設定面板裡的「表格列」（.thead + .trow，一列好幾個輸入框）：有任何一格在自己那一欄放不下，整張表改成一格一格、上面帶標籤的排法。
+// 標籤直接從表頭複製到每一格（包一層 .tcell[data-l]），排成表格的時候 .tcell 是 display: contents，排版和原本一模一樣；
+// 放不下的時候（ui/fit.js 量過之後加上 .stack）表頭藏起來，每一格自己顯示標籤。只處理欄位多、會被截斷的那幾種表格。
+import { fit, installFit } from './fit.js';
+
+const TABLES = ['c-dns', 'c-route', 'c-lbm', 'c-ad', 'c-patch', 'c-pg', 'c-r6'];
 const cls = (el) => TABLES.find((c) => el.classList.contains(c));
 
 function headOf(row, c) {
@@ -20,6 +22,7 @@ function label(root) {
     if (!head) continue;
     head.classList.add('lab');
     row.classList.add('lab');
+    row.tableHead = head; // fit.js 用：同一張表的列一起決定排法
     const names = [...head.children].map((x) => x.textContent.trim());
     [...row.children].forEach((cell, i) => {
       const l = names[i];
@@ -40,7 +43,9 @@ export function installTables(root) {
   new MutationObserver(() => {
     if (queued) return;
     queued = true;
-    queueMicrotask(() => { queued = false; label(root); });
+    queueMicrotask(() => { queued = false; label(root); fit(root); });
   }).observe(root, { childList: true, subtree: true });
   label(root);
+  fit(root);
+  installFit(root);
 }

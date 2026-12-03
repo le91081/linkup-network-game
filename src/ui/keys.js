@@ -10,6 +10,8 @@ export const SHORTCUTS = [
   ['1 – 9', '切換設定面板的第 N 個分頁'],
   ['/', '游標移到終端機或 CLI 的輸入列'],
   ['T', '切換 3D 場景與 2D 邏輯拓撲圖'],
+  ['W', '設定面板加寬 / 還原（面板的邊緣也可以拖曳調整寬度）'],
+  ['B', '任務面板收起來 / 展開'],
   ['H', '提示'],
   ['K', '打開 / 關閉知識庫（釘在左側時是切換「任務」與「知識庫」）'],
   ['L', '關卡清單'],
@@ -60,6 +62,8 @@ export function installShortcuts(app, hud) {
     }
     const low = k.toLowerCase();
     if (low === 't') { app.toggle2d(); e.preventDefault(); }
+    else if (low === 'w') { hud.setWide(app); e.preventDefault(); }
+    else if (low === 'b') { hud.foldMission(app); e.preventDefault(); }
     else if (low === 'h' && app.level && (app.level.hints || []).length) { hud.openHints(app); e.preventDefault(); }
     else if (low === 'l') { hud.openLevels(app); e.preventDefault(); }
     else if (low === 'k') { hud.toggleKb(app); e.preventDefault(); }
