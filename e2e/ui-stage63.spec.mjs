@@ -450,6 +450,16 @@ test('面板拖到很窄：選單的字差一點放不下就縮小一級；卡�
   expect(await cutControls(page), '連接埠').toEqual([]);
   await setW(page, 'r', 520);
   await expect(sel).not.toHaveClass(/\bsq\b/);
+  // 選項的說明很長、整列都放不下：完整的文字寫在選單下面（不用靠滑鼠移上去）；面板拉寬、放得下就收掉
+  await pick(page, '7-8', 'HQ-RT', 'VPN', true);
+  await setW(page, 'r', 350);
+  const long = page.locator('#panel .field[data-full]', { has: page.locator('option:checked', { hasText: 'transport' }) });
+  await expect(long).toHaveAttribute('data-full', 'transport（GRE over IPsec 常用，少 20 位元組）');
+  const under = await long.evaluate((f) => ({ text: getComputedStyle(f, '::after').content, below: f.getBoundingClientRect().bottom - f.querySelector('select').getBoundingClientRect().bottom }));
+  expect(under.text).toContain('少 20 位元組');
+  expect(under.below, '選單下面多了一行').toBeGreaterThan(12);
+  await setW(page, 'r', 760);
+  await expect(page.locator('#panel .field[data-full]')).toHaveCount(0);
   // 卡片的標題放不下就換行（不用省略號切掉）
   await pick(page, '2-1', 'Router', 'VPN');
   await setW(page, 'r', 330);
@@ -590,4 +600,76 @@ test('面板加寬到場景只剩一條窄邊、整張圖放不下的時候，�
     expect((await labelsInside(page)).length, '有別的設備在面板底下').toBeGreaterThan(0);
     await page.keyboard.press('w');
   }
+});
+
+test('視窗：測驗的主題清單不用捲；平面圖放在正中間、整張看得到；有視窗開著時通知移到最上面；上方列的徽章不蓋住字、很長的關卡名稱排成兩行、故障演練的名稱不重複', async ({ page }) => {
+  await boot(page);
+  // 上方列：全遊戲最長的關卡名稱整串看得到（一行放不下就排成兩行），而且還在上方列裡面
+  await open(page, '6-25');
+  const crumb = await page.evaluate(() => {
+    const b = document.querySelector('#topbar .crumb b'), q = b.getBoundingClientRect(), t = document.getElementById('topbar').getBoundingClientRect();
+    return { cut: Math.max(b.scrollHeight - b.clientHeight, b.scrollWidth - b.clientWidth), inside: q.top >= t.top && q.bottom <= t.bottom, text: b.textContent };
+  });
+  expect(crumb.text).toContain('垃圾信過濾開了');
+  expect({ cut: crumb.cut, inside: crumb.inside }).toEqual({ cut: 0, inside: true });
+  await open(page, '5-4');
+  const scrolls = () => page.locator('#modal-root .dialog').evaluate((d) => d.scrollHeight - d.clientHeight);
+  // 測驗：錯題本 + 14 張主題卡片一頁放得下
+  await page.locator('#topbar .quiz-btn').click();
+  await expect(page.locator('#modal-root .qz-grid .lv').first()).toBeVisible();
+  expect(await page.locator('#modal-root .qz-grid .lv').count()).toBeGreaterThan(10);
+  expect(await scrolls(), '測驗清單不用捲').toBeLessThanOrEqual(1);
+  await closeDialog(page);
+  // 機櫃立面圖按「自動上架」會跳通知：視窗開著時通知在視窗標題的上面，不蓋住標題說明與分頁
+  await page.locator('#btn-rack').click();
+  await page.locator('#modal-root button', { hasText: '自動上架' }).click();
+  await expect(page.locator('#toasts .toast').last()).toContainText('裝好了');
+  const t = await page.evaluate(() => {
+    const r = [...document.querySelectorAll('#toasts .toast')].at(-1).getBoundingClientRect(), h1 = document.querySelector('#modal-root .dialog h1').getBoundingClientRect();
+    return { bottom: Math.round(r.bottom), title: Math.round(h1.top) };
+  });
+  expect(t.bottom, '通知在標題上面').toBeLessThanOrEqual(t.title + 2);
+  // 樓層平面圖：圖在框的正中間，視窗不用捲，框裡也不用捲
+  await page.locator('#modal-root .seg button', { hasText: '樓層平面圖' }).click();
+  const fp = await page.evaluate(() => {
+    const w = document.querySelector('#modal-root .fp-wrap'), s = w.querySelector('svg'), a = w.getBoundingClientRect(), b = s.getBoundingClientRect();
+    return { off: Math.round(Math.abs((b.left - a.left) - (a.right - b.right))), inner: Math.max(w.scrollWidth - w.clientWidth, w.scrollHeight - w.clientHeight) };
+  });
+  expect(fp.off, '左右留的空間一樣').toBeLessThanOrEqual(3);
+  expect(fp.inner, '平面圖的框不用捲').toBeLessThanOrEqual(1);
+  expect(await scrolls(), '平面圖的視窗不用捲').toBeLessThanOrEqual(1);
+  await closeDialog(page);
+  // 沒有視窗時通知在時鐘列下面（原本的位置）
+  await page.keyboard.press('m');
+  await expect(page.locator('#toasts .toast').last()).toContainText('音效');
+  expect(await page.evaluate(() => Math.round(document.querySelector('#toasts').getBoundingClientRect().top))).toBeGreaterThan(100);
+  await page.keyboard.press('m');
+  // 錯題本有兩位數的題目到期：徽章掛在「測驗」按鈕的角上，不蓋住字
+  await page.evaluate(() => {
+    const a = window.linkup, R = (a.store.review = {});
+    for (let i = 0; i < 12; i++) R['t' + i] = { box: 1, due: 0, wrong: 1, topic: 'ip', item: { q: '題目 ' + i, options: ['a', 'b'], answer: 0, why: '' } };
+    a.hud.renderTopbar(a);
+  });
+  const badge = page.locator('#topbar .quiz-btn .rv-dot');
+  await expect(badge).toHaveText('12');
+  const hit = await page.evaluate(() => {
+    const b = document.querySelector('#topbar .quiz-btn'), d = b.querySelector('.rv-dot').getBoundingClientRect();
+    const tw = document.createTreeWalker(b, NodeFilter.SHOW_TEXT);
+    for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+      if (n.parentElement.classList.contains('rv-dot') || !n.nodeValue.trim()) continue;
+      const g = document.createRange(); g.selectNodeContents(n);
+      const r = g.getBoundingClientRect();
+      // 文字的外框是整行的高度（比字高）：上下各扣 3px 才是字本身
+      if (r.width && r.left < d.right && d.left < r.right && r.top + 3 < d.bottom && d.top < r.bottom - 3) return true;
+    }
+    return false;
+  });
+  expect(hit, '徽章沒有蓋住按鈕的字').toBe(false);
+  await page.evaluate(() => { const a = window.linkup; a.store.review = {}; a.hud.renderTopbar(a); });
+  // 故障演練：上方列只寫一次「故障演練」
+  await page.keyboard.press('l');
+  await page.locator('#modal-root .mode-cards .lv', { hasText: '故障演練' }).click();
+  await page.locator('#modal-root .chip, #modal-root button').filter({ hasText: '2-4 跨 VLAN 路由' }).first().click();
+  await expect(page.locator('#topbar .crumb b')).toHaveText('故障演練：跨 VLAN 路由');
+  expect((await page.locator('#topbar .crumb').textContent()).split('演練').length - 1).toBe(1);
 });

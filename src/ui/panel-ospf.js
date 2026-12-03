@@ -5,7 +5,7 @@ import { inp, sel, field, note, del, cardHead, grid2, bind, toggle, isIp, isNum 
 import { fmtIp, parseIp } from '../engine/ip.js';
 import { ospfProc, ospfKeys, ospfArea, ospfAreaType } from '../engine/ospf.js';
 
-const KINDS = [['normal', '一般區域'], ['stub', 'stub（不收外部路由）'], ['tstub', 'totally stubby（連區域間的路也不收，只有預設路由）'], ['nssa', 'NSSA（不收外部路由，但區域裡可以重分配）'], ['tnssa', 'totally NSSA']];
+const KINDS = [['normal', '一般區域'], ['stub', 'stub（不收外部路由）'], ['tstub', 'totally stubby（只剩預設路由）'], ['nssa', 'NSSA（區域裡可以重分配）'], ['tnssa', 'totally NSSA']];
 const kindOf = (a) => (a.nssa ? (a.noSum ? 'tnssa' : 'nssa') : a.stub ? (a.noSum ? 'tstub' : 'stub') : 'normal');
 
 /** 這個程序目前要顯示的區域：用到的（介面上的）加上設定過的，骨幹除外 */

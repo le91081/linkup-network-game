@@ -26,12 +26,15 @@ const LOGO =
 export const levelNo = (lv) => (lv.drill ? '演練' : lv.custom ? '自訂' : lv.sandbox ? '∞' : `${lv.chapter}-${LEVELS.filter((l) => l.chapter === lv.chapter).indexOf(lv) + 1}`);
 
 // ───────────── 頂端列 ─────────────
+/** 上方列的關卡名稱。故障演練的名稱本身就是「故障演練：…」，前面不再重複「故障演練」「演練」 */
+const crumbTitle = (lv, ch) => (lv.drill ? lv.title : ch || lv.custom ? `${levelNo(lv)}　${lv.title}` : lv.subtitle);
+
 export function renderTopbar(app) {
   const lv = app.level;
   const ch = CHAPTERS.find((c) => c.id === lv.chapter);
   app.el.topbar.replaceChildren(
     h('div', { class: 'brand', html: LOGO + '<span>Link<em>Up</em></span>' }),
-    h('div', { class: 'crumb' }, h('span', { text: ch ? `第 ${ch.id} 章 · ${ch.title}${lv.drill ? ' · 故障演練' : ''}` : lv.custom ? '自訂關卡' : '自由模式' }), h('b', { text: ch || lv.custom ? `${levelNo(lv)}　${lv.title}` : lv.subtitle, title: ch || lv.custom ? `${levelNo(lv)}　${lv.title}` : lv.subtitle })),
+    h('div', { class: 'crumb' }, h('span', { text: ch ? `第 ${ch.id} 章 · ${ch.title}` : lv.custom ? '自訂關卡' : '自由模式' }), h('b', { text: crumbTitle(lv, ch), title: crumbTitle(lv, ch) })),
     h('div', { class: 'spacer' }),
     h('div', { class: 'histbtns' },
       h('button', { class: 'btn ghost icon', id: 'btn-undo', type: 'button', title: '復原上一個變更（Ctrl + Z）', disabled: !app.undoStack.length, onclick: () => app.undo() }, icon('undo', 16)),

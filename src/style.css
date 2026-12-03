@@ -95,7 +95,8 @@ h1, h2, h3, p { margin: 0; }
 .brand em { font-style: normal; color: var(--accent); }
 .crumb { display: flex; align-items: baseline; gap: 10px; padding-left: 14px; border-left: 1px solid var(--line); min-width: 0; }
 .crumb span { color: var(--muted); font-size: 12px; white-space: nowrap; }
-.crumb b { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* 關卡名稱一行放不下（小螢幕、名稱很長）就排成兩行，兩行還放不下才用省略號 */
+.crumb b { font-size: 14px; line-height: 1.25; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
 .spacer { flex: 1; }
 /* overflow 用 clip 而不是 hidden：hidden 的容器仍然可以被瀏覽器捲動（例如把取得焦點的元素捲進畫面），整個面板的內容會被推到看不見的地方 */
 #mission { position: fixed; left: var(--gap); top: var(--top); bottom: var(--gap); width: var(--side-l); z-index: 4; display: flex; flex-direction: column; overflow: hidden; overflow: clip; }
@@ -129,6 +130,10 @@ h1, h2, h3, p { margin: 0; }
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .f-label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
 .f-hint { font-size: 11px; color: var(--faint); }
+/* 下拉選單目前的選項連整列都放不下（窄的面板、很長的說明）：完整的文字寫在下面（ui/fit.js 設的 data-full）。
+   欄位裡的寫在欄位下面；表格裡的寫在那一格（一格一格的排法）或那一列的下面 */
+.field[data-full]::after, .trow.stack > .tcell[data-full]::after, .trow[data-full]::after { content: attr(data-full); font-size: 11.5px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+.trow[data-full]::after { grid-column: 1 / -1; flex: 0 0 100%; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 /* 內容在半欄放不下的欄位佔滿整列（ui/fit.js 量過之後加上） */
 .grid2 > .span2 { grid-column: 1 / -1; }
@@ -622,6 +627,9 @@ h3.sec { font-size: 11.5px; letter-spacing: 0.08em; color: var(--faint); text-tr
 .ck-pend { border-color: rgba(245, 166, 35, 0.5) !important; background: rgba(245, 166, 35, 0.14) !important; color: #ffd995 !important; animation: ckpulse 1.6s ease-in-out infinite; }
 @keyframes ckpulse { 50% { background: rgba(245, 166, 35, 0.26); } }
 #toasts { top: 116px; }
+/* 有視窗開著的時候通知移到最上面：原本的位置剛好蓋住視窗的標題說明與分頁。
+   這時候不用再擠在兩側面板之間（寬度的上限是 main.js 設的行內樣式），一行放得下就不換行 */
+#toasts:has(+ #modal-root:not(:empty)) { top: 8px; max-width: min(760px, calc(100vw - 32px)) !important; }
 @media (max-width: 1180px) { #clock .ck-time { min-width: 84px; } #clock { gap: 5px; } }
 /* 空間不夠時逐級收起：c1 縮短文字、c2 收斂中不顯示 +30 秒、c3 一律不顯示 +30 秒 */
 #clock.c1 { gap: 4px; padding: 0 6px 0 4px; }
@@ -970,9 +978,13 @@ body.view2d #stage .scene-labels, body.view2d #stage canvas { visibility: hidden
 /* ───────── 錯題本 ───────── */
 .review-card { width: 100%; margin: 0 0 12px; border-color: rgba(245, 181, 71, 0.35) !important; background: rgba(245, 181, 71, 0.06) !important; }
 .review-card.quiet { border-color: var(--line) !important; background: transparent !important; cursor: default; }
+/* 測驗的主題卡片只有三行字（關卡的卡片下面還有標籤，所以比較高）：不留一大塊空白，一排多放幾張，整份清單不用捲 */
+.lv.review-card, .qz-grid .lv { min-height: 0; }
+.lv-grid.qz-grid { grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); margin-top: 0; }
 .qsched { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
 .quiz-btn { position: relative; }
-.rv-dot { position: absolute; top: 2px; right: 2px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: #f5b547; color: #1a1305; font-size: 10.5px; font-weight: 800; line-height: 16px; text-align: center; }
+/* 到期題數掛在按鈕的右上角外面：放在按鈕裡面的話，兩位數會蓋住「測驗」的「驗」 */
+.rv-dot { position: absolute; top: -7px; right: -9px; box-shadow: 0 0 0 2px #0e1428; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: #f5b547; color: #1a1305; font-size: 10.5px; font-weight: 800; line-height: 16px; text-align: center; }
 
 /* ───────── 新手導覽 ───────── */
 #coach { position: fixed; top: 118px; left: 50%; translate: -50% 0; z-index: 8; width: min(420px, calc(100vw - 32px)); padding: 12px 14px 12px; border-radius: 14px; border: 1px solid rgba(79, 216, 196, 0.45); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35); }
@@ -1086,8 +1098,8 @@ table.ipplan td { padding: 5px 8px; border-top: 1px solid var(--line); white-spa
 /* 樓層平面圖 */
 .r-seg { margin-top: 16px; max-width: 320px; }
 .seg.prog { margin-left: auto; min-width: 260px; }
-.fp-wrap { margin-top: 10px; max-height: 64vh; overflow: auto; border-radius: 10px; background: #0b0f19; border: 1px solid var(--line); }
-.fp-svg { display: block; }
+.fp-wrap { margin-top: 10px; max-height: min(64vh, calc(100vh - 350px)); overflow: auto; border-radius: 10px; background: #0b0f19; border: 1px solid var(--line); }
+.fp-svg { display: block; margin: 0 auto; } /* 平面圖比框窄的時候放在正中間，不要貼著左邊留一大塊空白 */
 .fp-grid line { stroke: rgba(150, 170, 225, 0.07); stroke-width: 1; }
 .fp-heat { opacity: 0.45; image-rendering: auto; }
 .fp-wall { stroke-linecap: round; }
@@ -1735,8 +1747,12 @@ div.brief { display: flex; flex-direction: column; gap: 10px; }
 }
 /* ACL 的列在很窄的面板：選單的內距收一點、字小半級，「允許 permit」「ipv6（全部）」才看得到全部 */
 @container pbody (max-width: 334px) {
+  .acl-row { padding: 7px 5px; }
   .acl-row .inp { padding: 0 5px; font-size: 11.5px; }
   .acl-row .inp.sel { padding-right: 18px; background-position: right 4px center; }
+  /* 只有動作與協定兩個選單的那一列：按鈕收小一點，協定那一格寬一點 */
+  .acl-l1.noport { grid-template-columns: 16px minmax(0, 0.92fr) minmax(0, 1fr) 24px 24px; gap: 4px; }
+  .acl-l1.noport > .mini { width: 24px; }
 }
 /* 目前的值只差一點點就放得下：字小一級、內距收一點（fit.js 的 tip） */
 .inp.sq { font-size: var(--sq-fs, 12px); padding-left: var(--sq-pl, 8px); padding-right: var(--sq-pr, 8px); }

@@ -3,7 +3,8 @@
 // - 一列好幾個輸入框（.addrow）：每個輸入框的基本寬度是它的內容（--need），一列放不下就換行，不再把字切掉
 // - 表格（.thead + .trow，ui/tables.js 加過標籤的）：有任何一格在自己那一欄放不下，整張表改成一格一格帶標籤的排法（.stack），
 //   每格半列寬；連半列也放不下的那一格佔滿整列（.full）
-// - 整列也放不下的：只差一點點就把字縮小一級（.sq）；差很多的（很長的說明）滑鼠移上去看得到完整的內容（title）
+// - 整列也放不下的：只差一點點就把字縮小一級（.sq）；差很多的（很長的說明）滑鼠移上去看得到完整的內容（title），
+//   下拉選單再把目前選項的完整文字寫在欄位（或表格的那一列）下面（data-full，用 CSS 的 ::after 顯示）：觸控螢幕沒有滑鼠可以移上去
 // - 會換行的單行輸入框（.autogrow，例如 API 的網址）：高度跟著內容
 // 寬度用 canvas 量字，不改 DOM 的結構；結果只跟內容與面板的寬度有關，打字的時候版面不會跳。
 
@@ -112,7 +113,7 @@ function fitRow(row, memo) {
 /**
  * 目前的值在整列也放不下的：
  * - 只差一點點（字小一級、內距收一點就放得下）→ 縮小（.sq），整串看得到
- * - 還是放不下 → 把完整的內容放在 title（原本就有 title 的不動它）
+ * - 還是放不下 → 把完整的內容放在 title（原本就有 title 的不動它）；下拉選單另外把完整的文字寫在下面（傳回那段文字，fit 來寫）
  */
 function tip(el, memo) {
   if (el.type === 'password' || NO_TEXT.has(el.type)) return;
@@ -137,10 +138,19 @@ function tip(el, memo) {
     } else for (const k of ['--sq-fs', '--sq-pl', '--sq-pr']) el.style.removeProperty(k);
     el.classList.toggle('sq', sq);
   }
-  if (el.title && !el.dataset.fitTip) return;
-  if (cut) { if (el.title !== text) el.title = text; el.dataset.fitTip = '1'; }
-  else if (el.dataset.fitTip) { el.removeAttribute('title'); delete el.dataset.fitTip; }
+  if (!el.title || el.dataset.fitTip) {
+    if (cut) { if (el.title !== text) el.title = text; el.dataset.fitTip = '1'; }
+    else if (el.dataset.fitTip) { el.removeAttribute('title'); delete el.dataset.fitTip; }
+  }
+  return cut && isSel ? text : '';
 }
+
+/** 下拉選單被切掉的時候，完整的文字寫在哪個元素下面：欄位、表格的一格（一格一格的排法），或一整列 */
+const FULL_AT = ['field', 'tcell', 'trow'];
+const fullHost = (el) => {
+  const p = el.parentElement;
+  return p && FULL_AT.some((c) => p.classList.contains(c)) ? p : null;
+};
 
 /** 表格的每一列：這一格的控制項（包在 .tcell 裡，或直接就是） */
 const cellCtl = (cell) => {
@@ -207,7 +217,18 @@ export function fit(root) {
   for (const r of root.querySelectorAll(ROWS)) fitRow(r, memo);
   for (const g of root.querySelectorAll(GRIDS)) fitGrid(g, memo);
   fitTables(root, memo);
-  for (const el of root.querySelectorAll('select.inp, input.inp')) tip(el, memo);
+  const full = new Map(); // 元素 → 它裡面被切掉的下拉選單的完整文字（一列可能不只一個）
+  for (const el of root.querySelectorAll('select.inp, input.inp')) {
+    const text = tip(el, memo);
+    const host = el.tagName === 'SELECT' ? fullHost(el) : null;
+    if (!host) continue;
+    if (!full.has(host)) full.set(host, []);
+    if (text) full.get(host).push(text);
+  }
+  for (const [host, texts] of full) {
+    const text = texts.join(' ／ ');
+    if (!text) { if (host.dataset.full != null) delete host.dataset.full; } else if (host.dataset.full !== text) host.dataset.full = text;
+  }
   for (const t of root.querySelectorAll('textarea.autogrow')) grow(t);
 }
 

@@ -125,7 +125,7 @@ export function openQuiz(app) {
     h('div', { class: 'hero' }, h('div', { class: 'hero-ic' }, icon('book', 30)),
       h('div', null, h('h1', { text: '觀念測驗' }), h('p', { text: '依照 CCNA、Network+、Security+ 的考試範圍編寫的練習題，每一題都有解說與對應的考試條目。' }))),
     reviewCard,
-    h('div', { class: 'lv-grid' },
+    h('div', { class: 'lv-grid qz-grid' },
       card('子網路速算', '隨機出題、無限練習：網路位址、廣播位址、主機數、遮罩。', '無限題', () => runQuiz(app, { title: '子網路速算', key: 'subnet', total: 0, next: () => subnetQuestion() })),
       card('綜合測驗', '從所有主題隨機抽 10 題。', '10 題', () => runQuiz(app, { title: '綜合測驗', key: 'mixed', total: 10, next: fromPool(all, 10) }), app.store.quiz.mixed),
       TOPICS.map((t) => card(t.name, t.desc, `${QUESTIONS[t.id].length} 題`,

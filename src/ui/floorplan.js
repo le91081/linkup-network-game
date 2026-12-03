@@ -38,7 +38,8 @@ export function floorPlan(app, opts = {}) {
   const pad = 2.5;
   const x0 = Math.floor(Math.min(...xs, 0) - pad), x1 = Math.ceil(Math.max(...xs, 0) + pad);
   const z0 = Math.floor(Math.min(...zs, 0) - pad), z1 = Math.ceil(Math.max(...zs, 0) + pad);
-  const K = Math.max(14, Math.min(40, 820 / (x1 - x0), 560 / (z1 - z0))); // 每單位幾 px
+  // 每單位幾 px：整張圖放進視窗裡看得到的範圍（小螢幕的視窗比較矮），不用在視窗裡再捲一次；很大的平面圖最小縮到 14，再大才捲
+  const K = Math.max(14, Math.min(40, Math.min(820, window.innerWidth - 130) / (x1 - x0), Math.min(560, window.innerHeight - (window.innerWidth < 1200 ? 398 : 372)) / (z1 - z0))); // 窄的視窗標題說明會換行，上面多佔一行
   const W = (x1 - x0) * K, H = (z1 - z0) * K;
   const X = (x) => (x - x0) * K, Y = (z) => (z - z0) * K;
   const svg = S('svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: 'fp-svg' });
