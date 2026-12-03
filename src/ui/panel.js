@@ -66,6 +66,7 @@ import { ucsmTab, bladeCard } from './panel-ucs.js';
 import { sdwCtlTab } from './panel-sdw.js';
 import { sdaTab } from './panel-sda.js';
 import { apicTab, buildApicCli, buildAciCli } from './panel-aci.js';
+import { fiConsoleTab, buildImmCli, isightTab, immServerCard } from './panel-imm.js';
 import { isBlade } from '../engine/ucs.js';
 import { isNd } from '../engine/nd.js';
 import { hasFc, isArray } from '../engine/fc.js';
@@ -219,6 +220,8 @@ function hostNet(ctx, body) {
   // 這一關有內部的 HTTPS 網站：電腦要信任公司的 CA、時鐘要準
   if (!dev.web && (dev.trust || dev.clock || Object.values(ctx.state.devices).some((x) => x.web))) body.append(clientTlsCard(ctx));
   if (isBlade(dev)) body.append(bladeCard(ctx));
+  const imc = immServerCard(ctx);
+  if (imc) body.append(imc);
   if (hasFc(dev) && !isArray(dev)) body.append(hbaCard(ctx));
   // 瀏覽器自己的 DNS over HTTPS（使用者自己的筆電：這裡只能看，管不到）
   if (dev.doh) body.append(h('div', { class: 'card doh-card' }, cardHead('瀏覽器的 DNS', badge(dev.doh.on !== false ? 'warn' : 'off', dev.doh.on !== false ? 'DNS over HTTPS' : '系統的 DNS')),
@@ -735,9 +738,10 @@ function tabsFor(dev, state) {
   // 在機房裡、只能遠端管理的設備：沒有設定分頁（用 SSH 或 Console 線）
   if (dev.remoteOnly) return [['info', '設備資訊', remoteOnlyInfo]];
   if (dev.junos) return [['jcli', 'CLI (Junos)', buildJunosCli], T.status]; // Juniper：設定都用 Junos 的 CLI
-  if (CATALOG[dev.model].ucsfi) return [['ucsm', 'UCS Manager', ucsmTab], T.status];
+  if (CATALOG[dev.model].imm) return [['dcon', 'Device Console', fiConsoleTab], ['icli', 'CLI', buildImmCli], T.status]; // Intersight Managed Mode 的 FI：設定在 Intersight，本機只能看
+  if (CATALOG[dev.model].ucsfi) return [['ucsm', 'UCS Manager', ucsmTab], T.status]; // UCS 的 Fabric Interconnect：設定都在 UCS Manager
   if (CATALOG[dev.model].aci) return [['acli', 'CLI (ACI)', buildAciCli], T.status]; // ACI 模式的 Leaf / Spine：設定都在 APIC，CLI 只能 show
-  if (dev.apic) return [['apic', 'APIC', apicTab], ['apcli', 'CLI', buildApicCli], ['cap', '封包擷取', DG.captureTab]]; // APIC 控制器 // UCS 的 Fabric Interconnect：設定都在 UCS Manager
+  if (dev.apic) return [['apic', 'APIC', apicTab], ['apcli', 'CLI', buildApicCli], ['cap', '封包擷取', DG.captureTab]]; // APIC 控制器
   if (dev.evc) return [['evc', '專線資訊', evcInfo]]; // 電信業者的 Metro Ethernet：只能看，不能改
   if (dev.ros) return [['ros', 'Terminal (RouterOS)', buildRosCli], T.status]; // MikroTik：設定都用 RouterOS 的指令
   if (CATALOG[dev.model].aoscx) return [['cx', 'CLI (AOS-CX)', buildCxCli], T.swports, T.status]; // Aruba：AOS-CX 的 CLI
@@ -761,7 +765,7 @@ function baseTabs(dev) {
       dev.web && ['web', '網站', webTab], dev.docker && ['docker', 'Docker', dockerTab], hasNfsTab(dev) && ['nfs', '儲存', nfsTab],
       (dev.services || []).some((s) => s.proto === 'udp' && s.port === 514) && ['syslog', 'Syslog', M.syslogTab],
       (isTftp(dev) || isFtp(dev) || isScp(dev)) && ['files', '檔案', OPS.filesTab], dev.nms && ['nms', '網管', OPS.nmsTab], dev.cucm && ['cucm', 'CUCM', V.cucmTab],
-      (dev.apps || []).includes('api') && ['api', 'API', AUTO.apiTab], dev.dnac && ['dnac', 'Catalyst Center', AUTO.dnacTab], dev.dnac && dev.dnac.fabric && ['sda', 'SD-Access', sdaTab], ((dev.apps || []).includes('ansible') || dev.ansible) && ['ansible', 'Ansible', AUTO.ansibleTab], dev.tf && ['tf', 'Terraform', AUTO.terraformTab], dev.py && ['py', 'Python', AUTO.pythonTab], isNd(dev) && ['nd', 'Nexus Dashboard', ndTab], dev.sdwc && ['sdw', 'SD-WAN', sdwCtlTab],
+      (dev.apps || []).includes('api') && ['api', 'API', AUTO.apiTab], dev.dnac && ['dnac', 'Catalyst Center', AUTO.dnacTab], dev.isightUi && ['isight', 'Intersight', isightTab], dev.dnac && dev.dnac.fabric && ['sda', 'SD-Access', sdaTab], ((dev.apps || []).includes('ansible') || dev.ansible) && ['ansible', 'Ansible', AUTO.ansibleTab], dev.tf && ['tf', 'Terraform', AUTO.terraformTab], dev.py && ['py', 'Python', AUTO.pythonTab], isNd(dev) && ['nd', 'Nexus Dashboard', ndTab], dev.sdwc && ['sdw', 'SD-WAN', sdwCtlTab],
       dev.cam && ['cam', '攝影機', CAM.camTab], CATALOG[dev.model].nvr && ['nvr', '錄影', CAM.nvrTab],
       ((dev.mcastSrc || []).length || (dev.igmp || []).length) && ['mcast', '多點傳送', CAM.mcastTab],
       ['cap', '封包擷取', DG.captureTab], T.term].filter(Boolean);

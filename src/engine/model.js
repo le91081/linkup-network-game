@@ -366,6 +366,24 @@ export const CATALOG = {
     tagline: '刀鋒伺服器 · VIC 1440：埠 1 → Fabric A、埠 2 → Fabric B · 身分（MAC、WWPN、開機）由服務設定檔決定',
     ports: [sfp('eth0', 'VIC 埠 1（Fabric A）'), sfp('eth1', 'VIC 埠 2（Fabric B）')],
   },
+  // Intersight Managed Mode（IMM）的 FI：同一款硬體，初始設定時選 intersight。設定都在雲端的 Intersight（domain profile），FI 本機只有 Device Console 與唯讀的 CLI（engine/imm.js）
+  ucs6454i: {
+    kind: 'mswitch', shape: 'switch-dc', vendor: 'Cisco', title: 'Cisco UCS 6454 Fabric Interconnect（Intersight Managed Mode）', ucsfi: true, imm: true,
+    tagline: 'IMM 的 FI · 伺服器埠 Eth1/1-8 · 上行 Eth1/49-50 · mgmt0 要連得到 Intersight（HTTPS）· 設定用 Intersight 的 domain profile',
+    ports: [...seq(8, (i) => sfp('Eth1/' + i)), qsfp('Eth1/49'), qsfp('Eth1/50'), fcp('fc1/1'), fcp('fc1/2'), rj('mgmt0', 'mgmt0', { mgmt: true })],
+  },
+  // UCS X 系列的 compute node：插在 X9508 機箱裡，mLOM 的 VIC 經過機箱的 IFM（Fabric A、B 各一片）接到 FI（這裡直接接 FI 的 Server 埠）
+  ucsx210c: {
+    kind: 'host', shape: 'rack1u', vendor: 'Cisco', title: 'Cisco UCS X210c M7 compute node（X9508 機箱）',
+    tagline: 'X 系列的 compute node · VIC 15231 mLOM：經過 IFM-A → Fabric A、IFM-B → Fabric B · 身分由 Intersight 的 server profile 決定',
+    ports: [sfp('mlom-a', 'mLOM → IFM-A（Fabric A）'), sfp('mlom-b', 'mLOM → IFM-B（Fabric B）')],
+  },
+  // C 系列的機架式伺服器：VIC 1457 有四個 25G 埠，埠 1、2 是一組（往同一個 fabric）、埠 3、4 是另一組
+  ucsc220: {
+    kind: 'host', shape: 'rack1u', vendor: 'Cisco', title: 'Cisco UCS C220 M7 機架式伺服器（VIC 1457）',
+    tagline: 'C 系列 · VIC 1457：埠 1、2 → 同一個 fabric、埠 3、4 → 另一個（直連 FI 時接埠 1 與 3）· 身分由 server profile 決定',
+    ports: [sfp('vic-1', 'VIC 1457 埠 1'), sfp('vic-2', 'VIC 1457 埠 2'), sfp('vic-3', 'VIC 1457 埠 3'), sfp('vic-4', 'VIC 1457 埠 4')],
+  },
   fcsrv: {
     kind: 'host', shape: 'rack1u', vendor: 'Dell', title: 'Dell PowerEdge R760（兩張 32G FC HBA）',
     tagline: '資料庫伺服器 · 2×25GbE + 兩張 Emulex LPe35002 FC HBA（Fabric A、B 各一）', ports: [sfp('eth0', '前端 eth0'), fcp('hba0', 'HBA 0（Fabric A）'), fcp('hba1', 'HBA 1（Fabric B）')],

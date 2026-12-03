@@ -9,8 +9,8 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 項目 | 現況 |
 | --- | --- |
-| 階段 | 第 19 節的 59 個階段全部完成；第 21 節的設計正在依序實作 |
-| 內容 | 22 章 229 關、知識庫 204 則（12 類）、題庫 297 題、證照對照表 7 種 |
+| 階段 | 第 19 節的 60 個階段全部完成；第 21 節的設計正在依序實作 |
+| 內容 | 22 章 230 關、知識庫 205 則（12 類）、題庫 297 題、證照對照表 7 種 |
 | 測試 | 引擎測試、ESLint、775 個瀏覽器端測試全部通過 |
 | 還沒做的 | 集中在「還可以做的」；遊戲系統沒做完的部分暫停（⏸） |
 
@@ -70,11 +70,11 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 還可以做的
 
-各節的表格只寫做了什麼；還沒做的集中在這裡。Intersight 與延遲載入的設計見第 21 節，正在依序實作。
+各節的表格只寫做了什麼；還沒做的集中在這裡。UCS 的韌體與備份、延遲載入的設計見第 21 節，正在依序實作。
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
-| 資料中心 | Intersight 與 UCS X 系列、機架式伺服器、韌體與備份 | UCS Manager 的刀鋒與服務設定檔（4-12）、ACI（21-10）已經有；這幾項是 DCCOR 2.1、2.3 – 2.5 的條目 |
+| 資料中心 | UCS 的韌體升級與備份 | UCS Manager 的刀鋒（4-12）、Intersight 與 X / C 系列（4-13）、ACI（21-10）已經有；這兩項是 DCCOR 2.4、2.5 的條目 |
 | 工程品質 | 依章節延遲載入 | 設計見第 21 節 |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
@@ -325,7 +325,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- | --- |
 | 用戶端 | ✅ | Dell OptiPlex 7010、Lenovo ThinkPad T14、ThinkPad X1 Carbon Gen 13（Wi-Fi 7）、Acer Aspire 5（舊的 Wi-Fi 5 筆電）、Apple iPhone 15、Zebra MC3200（舊型手持掃描器）、Advantech WISE-4250（2.4 GHz 的 IoT 閘道）、HP LaserJet Pro M404dn / M404dw | — |
 | 伺服器與儲存 | ✅ | Dell PowerEdge T150、PowerEdge R650、R760（兩張 FC HBA）、Synology DS224+、NetApp AFF A400（FC 陣列）；FC 交換器 Cisco MDS 9148T、9132T | 22-7 |
-| Cisco UCS | ✅ | UCS 6454 Fabric Interconnect（一對，end-host mode、FC 上行是 NPV）、B200 M6 刀鋒；UCS Manager：服務設定檔（關聯、vNIC / vHBA、SAN 開機）、LAN cloud 的 VLAN、vNIC 範本與 native VLAN、VSAN、MAC / WWPN 集區 | 4-12 |
+| Cisco UCS | ✅ | UCS 6454 Fabric Interconnect（一對，end-host mode、FC 上行是 NPV）、B200 M6 刀鋒；UCS Manager：服務設定檔（關聯、vNIC / vHBA、SAN 開機）、LAN cloud 的 VLAN、vNIC 範本與 native VLAN、VSAN、MAC / WWPN 集區；Intersight Managed Mode 的 FI、X210c M7 compute node、C220 M7（VIC 1457）：Device Connector 與 claim、domain profile（VLAN policy、port policy 的埠角色）、伺服器的發現、server profile（LAN connectivity、Ethernet Network Group、MAC pool）、Veth 與 ENM pinning、vNIC 的 fabric failover | 4-12、4-13 |
 | Hub 與非網管交換器 | ✅ | NETGEAR EN104TP、TP-Link TL-SG105 / TL-SG108 | 1-1、8-15 |
 | 家用路由器與 AP | ✅ | ASUS RT-AX58U、Ubiquiti UniFi U6 Lite、U6 Enterprise（Wi-Fi 6E）、U7 Pro（Wi-Fi 7，2.5GbE） | 1-3、5-1 |
 | 路由器 | ✅ | Ubiquiti EdgeRouter X、Cisco ISR 4321 / 4331 | 2-5、2-6 |
@@ -407,14 +407,14 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 ## 17. 關卡
 
-22 章 229 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
+22 章 230 關。這張表由 `src/levels/` 的資料產生；每一章在教什麼見 [docs/levels.md](docs/levels.md)。
 
 | 章 | 關數 | 關卡 |
 | --- | --- | --- |
 | 1 家用網路 | 5 | 1-1 第一條網路線、1-2 換上交換器、1-3 自動發 IP、1-4 連上網際網路、1-5 連接埠轉發設好了，外面還是連不進來 |
 | 2 小型辦公室 | 6 | 2-1 辦公室開張、2-2 部門隔離、2-3 跨樓層、2-4 跨 VLAN 路由、2-5 換成光世代，路由器要自己撥接、2-6 路由器上得了網，電腦卻不行 |
 | 3 企業網路 | 7 | 3-1 守門員、3-2 總公司與分公司、3-3 對外伺服器群、3-4 十點以後進公司的人都上不了網、3-5 在公司裡打不開自己的網站，用手機 4G 卻可以、3-6 公司自己架了郵件伺服器，信卻寄不出也收不到、3-7 內部網站打得開，外面的全部打不開 |
-| 4 資料中心 | 12 | 4-1 機櫃上線、4-2 Spine-Leaf、4-3 跨棟連線、4-4 一開 Jumbo Frame，備份就卡住、4-5 光纖接好了，燈還是不亮、4-6 A 路的電一跳，機房就全黑了、4-7 新的 GPU 伺服器接不上、4-8 三台伺服器，有時候會壞掉、4-9 兩台 Nexus，一條線在睡覺、4-10 停電了，UPS 撐不到發電機、4-11 新的資料庫伺服器看不到儲存、4-12 刀鋒壞了一片，資料庫要回來 |
+| 4 資料中心 | 13 | 4-1 機櫃上線、4-2 Spine-Leaf、4-3 跨棟連線、4-4 一開 Jumbo Frame，備份就卡住、4-5 光纖接好了，燈還是不亮、4-6 A 路的電一跳，機房就全黑了、4-7 新的 GPU 伺服器接不上、4-8 三台伺服器，有時候會壞掉、4-9 兩台 Nexus，一條線在睡覺、4-10 停電了，UPS 撐不到發電機、4-11 新的資料庫伺服器看不到儲存、4-12 刀鋒壞了一片，資料庫要回來、4-13 新的 X 系列機箱交給 Intersight 管 |
 | 5 無線網路 | 7 | 5-1 家裡的 Wi-Fi、5-2 辦公室基地台、5-3 訪客 Wi-Fi、5-4 下午的視訊會議一直斷、5-5 新筆電明明支援 Wi-Fi 6E、5-6 訪客連上 Wi-Fi，卻沒有跳出登入頁面、5-7 倉庫拉不到線 |
 | 6 網路安全 | 27 | 6-1 誰在發 IP？、6-2 不速之客、6-3 存取控制清單、6-4 管理介面加固、6-5 冒牌閘道、6-6 搶走根橋、6-7 你是誰？、6-8 偽裝成交換器、6-9 只開了 TCP、6-10 交換器變成了 Hub、6-11 跳進伺服器 VLAN 的封包、6-12 飯店的房間網路、6-13 星期一早上，有線網路全部登不進去、6-14 分公司只有一台路由器，也要當防火牆、6-15 上班時間有人在玩線上博弈、6-16 防火牆擋得住位址，擋不住應用程式、6-17 同事點了釣魚信的連結，還下載了「發票」、6-18 午休才開放的影音網站，晚上八點才打得開、6-19 網頁打得開，名稱卻查不到、6-20 稽核報告：設定檔裡的密碼看得一清二楚、6-21 網站沒有壞，卻沒有人連得上、6-22 線路被灌滿了、6-23 用 Google DNS 的客人打不開官網、6-24 DNS 過濾與防毒都開了，還是有漏網之魚、6-25 垃圾信過濾開了，釣魚信照樣進來、廠商的請款單卻不見了、6-26 這次被打的是不能停的 API、6-27 兩棟樓之間的光纖，經過別人的機房 |
 | 7 VPN 與廣域備援 | 20 | 7-1 站對站 VPN、7-2 在家上班、7-3 雙線路備援、7-4 三個據點，一個中心、7-5 線路燈還亮著、7-6 小檔案可以，大檔案卡住、7-7 兩個分公司的連線一下通一下斷、7-8 稽核報告：ERP 的內容在網路上看得到、7-9 每加一個網段就要改兩邊的 ACL、7-10 門市之間的監視器畫面、7-11 新分公司在共享辦公室裡、7-12 換了主機板電池，VPN 就起不來了、7-13 下午一塞車，電話就斷斷續續、7-14 換成 MPLS 專線之後，分公司和總公司互相看不到、7-15 離職的同事還連得上 VPN、7-16 專線拉好了，兩邊卻不通、7-17 多拉一條備援，兩邊一起停擺、7-18 兩家客戶，同一組位址、7-19 連上 VPN 就不能上網、7-20 新分公司的 SD-WAN Edge 上不了線 |
@@ -448,9 +448,9 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | Cisco CCNP ENCOR 350-401 v1.2 | 42 條全部 | — |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 第二層的 23 條全部 | — |
-| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 28 條 | 2.1、2.3 – 2.5 UCS 的機架式伺服器、Intersight 與 X 系列、韌體、備份；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.2、5.3 運算與儲存的安全 |
+| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 30 條 | 2.4、2.5 UCS 的韌體與備份；3.3 儲存交換器的軟體更新；4.1.b scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.2、5.3 運算與儲存的安全 |
 
-還沒有關卡的條目，知識庫都有文章。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；DCCOR 的 Intersight 與 UCS X 系列遊戲裡還沒有設備模型（UCS Manager 的刀鋒在 4-12、ACI 在 21-10）。
+還沒有關卡的條目，知識庫都有文章。第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 CCNP Data Center (DCCOR) 的條目；UCS Manager 的刀鋒在 4-12、Intersight 與 X / C 系列在 4-13、ACI 在 21-10。
 
 ## 19. 實作紀錄
 
@@ -517,6 +517,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 57 | Cisco SD-WAN：Validator、Controller、Manager，WAN Edge 的控制連線與錯誤碼、TLOC 與 BFD、OMP、服務 VPN 的 IPsec overlay | 7-20 | 「還可以做的」VPN 與廣域網路的 Cisco SD-WAN；CCIE 2.2 |
 | 58 | Cisco SD-Access：LISP 的 control plane 與註冊、map-cache 與 PETR、VXLAN 帶 SGT、anycast gateway、border 的 Null0 與交接；Catalyst Center 的 Fabric、重新佈建、Host Onboarding、Group-Based Access Control | 15-8 | 「還可以做的」自動化的 SD-Access；ENCOR 1.3、CCIE 2.1 |
 | 59 | Cisco ACI：APIC 的 Fabric Membership（探索與註冊）、Access Policies 與 F0467、Tenant / VRF / BD / EPG、contract 與 zoning rule、iVXLAN（同一個 BD 橋接、不同的 BD 路由）；ACI 模式的 Leaf / Spine 與 APIC 的 CLI | 21-10 | 「還可以做的」資料中心的 ACI；DCCOR 1.4、5.1.b |
+| 60 | Cisco Intersight Managed Mode：FI 的 Device Connector（Device ID、Claim Code、連不到 Intersight 的原因）與 claim、domain profile（VLAN policy、port policy 的埠角色、保留的 VLAN、Inconsistent 要重新 Deploy）、X210c 與 C220 的發現（VIC 1457 要接埠 1 與 3）、server profile（LAN connectivity、Ethernet Network Group、MAC pool）、Veth 的 ENM Source Pin Fail 與 fabric failover；FI 的唯讀 CLI（`connect nxos`、`connect local-mgmt`） | 4-13 | 「還可以做的」資料中心的 Intersight 與 UCS X 系列、機架式伺服器；DCCOR 2.1、2.3 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 
@@ -640,7 +641,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 關卡 | 情境 | 學到什麼 | 引擎功能 |
 | --- | --- | --- | --- |
-| 4-13 新的 X 系列機箱交給 Intersight 管 | 新到的 X9508 機箱（兩片 X210c）與一台 C220 機架式伺服器，接到一對 Intersight Managed Mode 的 FI。FI 還沒有 claim、domain profile 部署了卻有一台沒有被發現、伺服器的 vNIC 一直是 down | 雲端管理：FI 的 Device Connector 提供 Device ID 與 Claim Code，在 Intersight claim；Domain Profile（VLAN、VSAN、Port Policy：埠的角色要是 Server）；Server Profile（LAN Connectivity 的 vNIC 與 Ethernet Network Group、SAN Connectivity、Boot Order）；VLAN 沒有在 VLAN policy 裡 → vNIC 的 Veth 是 `ENM Source Pin Fail`，改 VLAN policy 之後 domain profile 與 server profile 都要重新 deploy；VIC 1457 要接埠 1 與 3 | Intersight（雲端服務，FI 用 HTTPS 連得到才能 claim）；domain profile 與 server profile 的部署狀態（Not Deployed、OK、Failed、Inconsistent）；X9508 與 X210c、C220 M7；FI 的埠角色（Unconfigured、Server、Ethernet Uplink、FC Uplink）與伺服器的發現；沿用 ucs.js 的 FI 行為；`connect nxos` 的 `show interface brief`、`show pinning border-interfaces` |
+| 4-13 新的 X 系列機箱交給 Intersight 管（✅ 第 60 階段） | 新到的 X9508 機箱（兩片 X210c）與一台 C220 機架式伺服器，接到一對 Intersight Managed Mode 的 FI。FI 還沒有 claim、domain profile 部署了卻有一台沒有被發現、伺服器的 vNIC 一直是 down | 雲端管理：FI 的 Device Connector 提供 Device ID 與 Claim Code，在 Intersight claim；Domain Profile（VLAN、VSAN、Port Policy：埠的角色要是 Server）；Server Profile（LAN Connectivity 的 vNIC 與 Ethernet Network Group、SAN Connectivity、Boot Order）；VLAN 沒有在 VLAN policy 裡 → vNIC 的 Veth 是 `ENM Source Pin Fail`，改 VLAN policy 之後 domain profile 與 server profile 都要重新 deploy；VIC 1457 要接埠 1 與 3 | Intersight（雲端服務，FI 用 HTTPS 連得到才能 claim）；domain profile 與 server profile 的部署狀態（Not Deployed、OK、Failed、Inconsistent）；X9508 與 X210c、C220 M7；FI 的埠角色（Unconfigured、Server、Ethernet Uplink、FC Uplink）與伺服器的發現；沿用 ucs.js 的 FI 行為；`connect nxos` 的 `show interface brief`、`show pinning border-interfaces` |
 | 4-14 維護時段：先備份，再升級 UCS | 要把 UCS 網域升級到新的韌體。上次升級時資料庫斷了十分鐘，這次要求不中斷，而且升級前要有備份 | 備份的種類（Full state 是災難復原用、All configuration 可以匯入，加上 Password Encryption Key）；Auto Install 的順序：subordinate FI 自己重開，primary 等使用者在 Pending Activities 確認；確認之前先看另一邊的路徑（vNIC 的 fabric failover、兩個 fabric 都有 vNIC）；主機韌體套件與維護政策（Immediate、User Ack、Timer Automatic、On Next Boot），伺服器的韌體一定要重開機才生效 | UCSM 的備份（匯出到 SCP / TFTP 伺服器，真的走網路）；Auto Install（FI 重開機期間那一個 fabric 不通、計時）；vNIC 的 fabric failover；維護政策與 Pending Activities；伺服器重開機期間沒有網路；UCSM 的故障碼（F0466 MAC pool is empty 等） |
 
 ### 依章節延遲載入

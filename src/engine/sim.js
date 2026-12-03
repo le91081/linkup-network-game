@@ -27,6 +27,7 @@ import { fsbTick } from './utm.js';
 import { prepMacsec } from './cts.js';
 import { computeFc } from './fc.js';
 import { ucsApply, ucsBoot } from './ucs.js';
+import { immApply } from './imm.js';
 import { computeCopp } from './copp.js';
 import { eemDrain } from './eem.js';
 import { ifaceActive, isBridgePort, l2Explore, macAgeOf, prepL2Attacks } from './sim/l2.js';
@@ -187,8 +188,9 @@ function computePass(state, auth) {
   const devs = Object.values(state.devices);
   const down = state.down || {};
   ucsApply(state); // UCS：服務設定檔決定 FI 的埠、刀鋒的 MAC 與 vHBA
+  const imm = immApply(state); // Intersight Managed Mode：部署了的 domain/server profile 決定 FI 的 VLAN、埠與伺服器的 vNIC
   const aci = aciApply(state); // ACI：APIC 的設定算繪成每台 Leaf 的 VLAN、埠與 pervasive gateway
-  state.rt = { links: {}, off: {}, clients: {}, cable: {}, why: {}, auth, wait: {}, pending: [], ...(aci ? { aci } : {}) };
+  state.rt = { links: {}, off: {}, clients: {}, cable: {}, why: {}, auth, wait: {}, pending: [], ...(aci ? { aci } : {}), ...(imm ? { imm } : {}) };
   for (const d of devs) {
     d.rt = { routes: [], nbrs: [], tunnels: [], lag: {}, err: {}, stp: null, interf: [], vpn: null, unauth: null, wait: {}, dtp: null, voice: null };
     if (isVlanSw(d)) {

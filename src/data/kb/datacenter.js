@@ -431,7 +431,7 @@ export const DATACENTER = [
   },
   {
     id: 'ucs', t: 'Cisco UCS 與服務設定檔', en: 'Cisco UCS / Service Profiles', cat: 'dc',
-    keys: ['UCS', 'Fabric Interconnect', 'UCS Manager', 'service profile', '服務設定檔', 'SAN 開機', 'stateless computing', 'Intersight'], tags: ['UCS', '服務設定檔', 'SAN 開機', '刀鋒伺服器'],
+    keys: ['UCS', 'Fabric Interconnect', 'UCS Manager', 'service profile', '服務設定檔', 'SAN 開機', 'stateless computing'], tags: ['UCS', '服務設定檔', 'SAN 開機', '刀鋒伺服器'],
     sum: 'Cisco 的伺服器平台：一對 Fabric Interconnect 管理底下的刀鋒與機架式伺服器。伺服器的身分（MAC、WWPN、VLAN、VSAN、開機順序）寫在服務設定檔裡，不在硬體上，換一片刀鋒把設定檔移過去就好。',
     body: [
       '一個 UCS 網域是一對 Fabric Interconnect（FI-A、FI-B）：機箱裡的刀鋒經過 IOM 接到兩台 FI，機架式伺服器（C 系列）也可以接上來；FI 再往上接資料中心的交換器與 SAN。UCS Manager 跑在 FI 上，伺服器、網路、儲存的設定都在這裡。新一代的 X 系列多半用雲端的 Intersight 管理（Intersight Managed Mode），觀念一樣。',
@@ -441,7 +441,21 @@ export const DATACENTER = [
     steps: { t: 'FI 的 end-host mode', items: ['伺服器的流量釘在某一條上行，上行之間不互相轉送，不跑 STP。', '上行與伺服器埠只帶 LAN cloud 裡有定義的 VLAN：VLAN 先在 UCS Manager 建立，vNIC 範本才選得到。', '實體機的作業系統送出去的封包不加標籤：要用的那個 VLAN 在 vNIC 上設成 native。', 'FC 那一邊 FI 是 NPV：vHBA 經過 FI 的 FC 上行用 FDISC 登入上游的 MDS（要 feature npiv），zoning 與 igroup 寫的是設定檔的 WWPN。'] },
     pit: ['刀鋒壞了之後重新做一個服務設定檔：新的 WWPN 要重做 zoning 與 igroup，作業系統也找不到原本的開機 LUN。應該把原本的設定檔移過去。', 'VLAN 只加在上游交換器的 trunk 上，忘了 UCS Manager 的 LAN cloud 與 vNIC 範本。', 'vNIC 上沒有 native VLAN：實體機的作業系統不加標籤，封包進了 FI 沒有 VLAN 可以放。', '韌體升級的影響：FI 與 IOM 一台一台升級（另一台照常轉送），刀鋒的韌體套件改了要重新開機，排在維護時段。'],
     cmd: [{ v: 'UCS Manager CLI', c: ['scope org /', 'scope service-profile DB-01', 'associate server 1/4', 'commit-buffer', 'show service-profile status', 'connect nxos a', 'show npv flogi-table'] }],
-    see: ['fc-san', 'vlan', 'nexus-dashboard'],
+    see: ['intersight', 'fc-san', 'vlan', 'nexus-dashboard'],
+  },
+  {
+    id: 'intersight', t: 'Cisco Intersight 與 Intersight Managed Mode', en: 'Cisco Intersight / IMM', cat: 'dc',
+    keys: ['Intersight', 'Intersight Managed Mode', 'IMM', 'Device Connector', 'claim', 'domain profile', 'server profile', 'port policy', 'ENM Source Pin Fail', 'UCS X 系列'], tags: ['Intersight', 'IMM', 'server profile', 'domain profile'],
+    sum: 'Cisco 的雲端（SaaS）伺服器管理平台。Fabric Interconnect 初始化成 Intersight Managed Mode 之後，設定不在 FI 上，而是 Intersight 的 policy 組成 profile 再部署；X 系列只能這樣管。',
+    body: [
+      'FI 的 Device Connector 從 mgmt0 主動用 HTTPS（TCP 443）連到 svc.intersight.com，不需要開任何從外面進來的埠；防火牆要讓 FI 的管理網段出去，DNS 也要解得到。連上之後，在 Intersight 的 Targets 用 Device ID（兩台 FI 的序號用 & 連起來）與 Claim Code（每隔一段時間換一組）把這一對 FI claim 進帳號。',
+      '設定都是可以重複使用的 policy：domain profile 由 VLAN policy、兩台 FI 各一個 port policy（每個埠的角色：Server、Ethernet Uplink、FC Uplink，沒設定的是 Unconfigured）等組成；server profile 由 LAN connectivity policy（vNIC：Switch ID、failover、Ethernet Network Group 的 VLAN 與 native）、BIOS、boot order 等 policy 與 MAC pool 組成。profile 部署 (Deploy) 之後才會推到 FI 與伺服器；policy 改了，profile 變成 Inconsistent，要重新 Deploy。',
+    ],
+    fig: { type: 'table', head: ['', 'UCS Manager（UCSM）', 'Intersight Managed Mode（IMM）'], rows: [['設定在哪裡', 'FI 上的 UCS Manager', '雲端的 Intersight（或 Intersight 的 on-prem 版本）'], ['伺服器的身分', 'service profile（從範本產生）', 'server profile（由 policy 組成）'], ['網路', 'LAN cloud 的 VLAN、vNIC 範本', 'domain profile 的 VLAN policy、LAN connectivity 與 Ethernet Network Group'], ['支援的伺服器', 'B 系列、C 系列', 'X 系列、B 系列（M5 以後）、C 系列'], ['FI 本機的 CLI', '可以設定（scope、commit-buffer）', '只能看（connect nxos、connect local-mgmt）']] },
+    steps: { t: '把一套新的 UCS 上線', items: ['FI 初始化時選 Intersight 模式，設好 mgmt0 的位址、閘道與 DNS。', 'Device Console 確認 Device Connector 是 Connected，複製 Device ID 與 Claim Code，到 Intersight 的 Targets claim。', 'domain profile：VLAN policy 放進伺服器要用的 VLAN，port policy 把接伺服器的埠設成 Server、往上游的設成 Ethernet Uplink，指定給這個 UCS domain 再 Deploy。', '伺服器被發現之後，把 server profile Assign 給它、Deploy；看每個 vNIC（FI 上的 Veth）是不是 up。'] },
+    pit: ['防火牆只開了管理員的電腦上網：FI 的 Device Connector 連不出去，Claim Code 根本不會出現。', 'port policy 漏了某個埠：沒有 Server 角色的埠不會發現伺服器，只有一邊的 fabric 有，伺服器也只剩一條路。', 'C 系列直接接 FI：VIC 1457 的埠 1、2 是同一組、埠 3、4 是另一組，兩台 FI 要接埠 1 與埠 3；接成埠 1、埠 2 會 Discovery failed。', 'vNIC 的 VLAN 不在 domain profile 的 VLAN policy 裡：上行沒有這個 VLAN，Veth 停在 ENM Source Pin Fail。改了 VLAN policy 之後忘了重新 Deploy domain profile。'],
+    cmd: [{ v: 'FI 的 CLI（IMM，唯讀）', c: ['connect nxos', 'show interface brief', 'show pinning server-interfaces', 'show pinning border-interfaces', 'exit', 'connect local-mgmt', 'show cluster state'] }],
+    see: ['ucs', 'vlan', 'stateful-fw'],
   },
   {
     id: 'aci', t: 'Cisco ACI 與 APIC', en: 'Application Centric Infrastructure', cat: 'dc',

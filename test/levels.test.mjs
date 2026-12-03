@@ -9469,6 +9469,91 @@ console.log('\nCisco ACI：Fabric Membership、access policy 與 F0467、EPG 與
   }
 }
 
+console.log('\nCisco Intersight Managed Mode：Device Connector 與 claim、domain profile、伺服器的發現、server profile、ENM pinning、failover（4-13）');
+{
+  const IMM = await import('../src/engine/imm.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((x) => x.id === 'l230');
+  const fresh = () => {
+    const s = lv.setup(); settle(s);
+    const I = IMM.intersightOf(s), dom = IMM.immDomains(s)[0];
+    const ev = () => evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+    const tx = (from, ip, proto = 'icmp', dport) => transact(s, from, { proto, dst: parseIp(ip), ...(dport ? { dport } : {}) });
+    const cli = (id, ...lines) => { let mode = ''; const out = []; for (const l of lines) { const r = IMM.immShow(s, s.devices[id], l, mode); mode = r.mode; out.push(...r.out); } return out.join('\n'); };
+    const fw = () => { s.devices.fw.policies.push({ name: 'FI 連 Intersight', srcIf: 'internal', dstIf: 'wan1', src: '10.99.0.11, 10.99.0.12', dst: 'any', service: 'HTTPS', action: 'accept', nat: true }); settle(s); };
+    const claim = () => IMM.claimTarget(s, dom.deviceId, dom.claimCode, transact);
+    const srv = (id) => s.rt.imm.servers[id];
+    const veth = (sp) => s.rt.imm.veth['UCS-DC1'].find((v) => v.sp === sp);
+    const assign = (name, id) => { I.serverProfiles.find((x) => x.name === name).server = id; return IMM.deployServer(s, name); };
+    const recable = () => { const c = s.cables.find((x) => (x.a.dev === 'c1' && x.a.port === 'vic-2') || (x.b.dev === 'c1' && x.b.port === 'vic-2')); if (c.a.dev === 'c1') c.a.port = 'vic-3'; else c.b.port = 'vic-3'; settle(s); };
+    return { s, I, dom, ev, tx, cli, fw, claim, srv, veth, assign, recable, re: () => settle(s) };
+  };
+  {
+    const { s, I, dom, ev, tx, cli, fw, claim } = fresh();
+    const ch4 = LEVELS.filter((l) => l.chapter === 4);
+    const c0 = IMM.connectorStatus(s, dom, transact), cl0 = claim(), ib = cli('fia', 'connect nxos', 'show interface brief'), cf = cli('fia', 'configure terminal');
+    ok(ch4.indexOf(lv) === 12 && ev() === '00000000' && /^FDO\d{4}[0-9A-Z]{4}&FDO\d{4}[0-9A-Z]{4}$/.test(dom.deviceId) && /^[0-9A-Z]{8}$/.test(dom.claimCode)
+      && !c0.ok && c0.st === 'Intersight Network Error' && /implicit deny/.test(c0.why) && !cl0.ok && /Device Connector 沒有連上 Intersight/.test(cl0.why)
+      && tx('adm', IMM.INTERSIGHT_IP, 'tcp', 443).ok && /^Eth1\/1 +1 +eth +trunk +down +Administratively down/m.test(ib) && !/^Vethd/m.test(ib) && /Invalid command/.test(cf) && I.targets.length === 0,
+    '4-13 開場：防火牆只讓維運筆電出去，Device Connector 是 Intersight Network Error、不能 claim；FI 的埠都是 Unconfigured（Administratively down）；本機不能 configure terminal');
+    fw();
+    const c1 = IMM.connectorStatus(s, dom, transact), bad = IMM.claimTarget(s, dom.deviceId, 'AAAA1111', transact), wrong = IMM.claimTarget(s, 'FDO12345678', dom.claimCode, transact), cl = claim(), again = claim();
+    ok(c1.ok && c1.st === 'Connected' && !bad.ok && /Claim Code 不對/.test(bad.why) && !wrong.ok && /Device ID 不對/.test(wrong.why) && cl.ok && !again.ok && /已經 claim 過了/.test(again.why)
+      && I.targets.length === 1 && I.targets[0].name === 'UCS-DC1' && ev() === '01000000',
+    '防火牆讓 FI 的 mgmt0 用 HTTPS 出去：Device Connector Connected；Claim Code 或 Device ID 不對都不能 claim；claim 之後 Targets 有 UCS-DC1');
+  }
+  {
+    const { s, I, ev, tx, cli, fw, claim, srv, veth, assign } = fresh();
+    fw(); claim();
+    const nd = IMM.deployDomain(s, 'DC1-DOMAIN');
+    I.domainProfiles[0].target = 'UCS-DC1';
+    const d1 = IMM.deployDomain(s, 'DC1-DOMAIN'); settle(s);
+    const vl = cli('fia', 'connect nxos', 'show vlan brief');
+    ok(!nd.ok && /還沒有指定 UCS domain/.test(nd.why) && d1.ok && IMM.dpStatus(I, I.domainProfiles[0]) === 'OK'
+      && srv('x1').ok && srv('x1').name === 'UCS-DC1-1-1' && srv('x1').fabrics.join() === 'A,B' && srv('x2').name === 'UCS-DC1-1-2' && srv('x2').fabrics.join() === 'A,B'
+      && !srv('c1').ok && /Discovery failed：VIC 1457 的埠 1、2 是同一組/.test(srv('c1').why) && /^10 +WEB +active +Eth1\/49/m.test(vl) && !/^30 /m.test(vl) && ev() === '01100000',
+    'domain profile 指定給 UCS-DC1 並 Deploy：X210c 兩片都被發現（UCS-DC1-1-1、-1-2，兩個 fabric），C220 的 VIC 接成埠 1、埠 2 是 Discovery failed；FI 只有 VLAN 1、10');
+    const w1 = assign('WEB-01', 'x1'), w2 = assign('WEB-02', 'x2'), db = assign('DB-01', 'c1'); settle(s);
+    const p = tx('cl', '10.10.0.11'), pin = cli('fia', 'connect nxos', 'show pinning server-interfaces'), bi = cli('fia', 'connect nxos', 'show pinning border-interfaces');
+    const mac = s.devices.x1.ifaces.find((i) => i.bind.port === 'mlom-a').rt.mac;
+    ok(w1.ok && w2.ok && !db.ok && /伺服器沒有被發現：Discovery failed/.test(db.why) && IMM.spStatus(I, I.serverProfiles[2]) === 'Failed'
+      && p.ok && veth('WEB-01').veth === 800 && veth('WEB-01').fiPort === 'Eth1/1' && mac === '00:25:b5:dc:00:00' && veth('WEB-02').mac === '00:25:b5:dc:00:01'
+      && /^Veth800 +No +Eth1\/49/m.test(pin) && /^Eth1\/49 +Active +Veth800 Veth801/m.test(bi) && tx('cl', '10.10.0.12').ok,
+    'WEB-01、WEB-02 部署成功：MAC 從 DC1-MAC 分配（00:25:b5:dc:00:00 起）、Veth800 釘在 Eth1/49，Client 連得到；DB-01 的伺服器沒有被發現，部署 Failed');
+  }
+  {
+    const { s, I, ev, tx, cli, fw, claim, srv, veth, assign, recable, re } = fresh();
+    fw(); claim(); I.domainProfiles[0].target = 'UCS-DC1'; IMM.deployDomain(s, 'DC1-DOMAIN'); re();
+    assign('WEB-01', 'x1'); assign('WEB-02', 'x2'); recable();
+    const c1 = srv('c1'), db = assign('DB-01', 'c1'); re();
+    const ib = cli('fia', 'connect nxos', 'show interface brief'), p = tx('cl', '10.30.0.21');
+    ok(c1.ok && c1.name === 'UCS-DC1-1' && c1.fabrics.join() === 'A' && /只有 Fabric A：FI-B Eth1\/5 在 port policy 裡是 Unconfigured/.test(c1.why) && db.ok
+      && !veth('DB-01').up && veth('DB-01').why === 'ENM Source Pin Fail' && /VLAN 30 不在 domain profile 的 VLAN policy 裡/.test(veth('DB-01').detail)
+      && /^Veth802 +30 +virt +trunk +down +ENM Source Pin Fail/m.test(ib) && !p.ok,
+    'C220 改接 VIC 的埠 3：被發現（UCS-DC1-1），但 FI-B 的 Eth1/5 在 port policy 裡是 Unconfigured，只有 Fabric A；DB-01 的 vNIC 是 ENM Source Pin Fail（VLAN 30 不在 VLAN policy）');
+    I.vlanPols[0].vlans.push({ id: 30, name: 'DB' });
+    I.portPols[1].roles['Eth1/5'] = 'server';
+    re();
+    const inc = IMM.dpStatus(I, I.domainProfiles[0]), still = !veth('DB-01').up;
+    IMM.deployDomain(s, 'DC1-DOMAIN'); re();
+    s.answers = { claim: 'dc' };
+    ok(inc === 'Inconsistent' && still && IMM.dpStatus(I, I.domainProfiles[0]) === 'OK' && srv('c1').fabrics.join() === 'A,B' && veth('DB-01').up && tx('cl', '10.30.0.21').ok && ev() === '11111111',
+      'VLAN policy 加 VLAN 30、DC1-PORT-B 的 Eth1/5 設成 Server：domain profile 變成 Inconsistent，沒有重新 Deploy 不會生效；Deploy 之後八個目標全部通過');
+    s.down = { fia: true }; re();
+    const cs = cli('fib', 'connect local-mgmt', 'show cluster state');
+    ok(veth('WEB-01').up && veth('WEB-01').fabric === 'B' && /failover 到 Fabric B/.test(veth('WEB-01').detail) && tx('cl', '10.10.0.11').ok && tx('cl', '10.30.0.21').ok
+      && /^A: DOWN/m.test(cs) && /^B: UP, PRIMARY/m.test(cs) && /HA NOT READY/.test(cs),
+    'FI-A 沒有電：開了 failover 的 vNIC 改走 Fabric B（同一個 MAC），三台照樣通；show cluster state 是 HA NOT READY');
+    I.lanPols[0].vnics[0].failover = false; IMM.deployServer(s, 'WEB-01'); re();
+    ok(!veth('WEB-01').up && veth('WEB-01').why === 'Link not connected' && !tx('cl', '10.10.0.11').ok && tx('cl', '10.10.0.12').ok && IMM.spStatus(I, I.serverProfiles[1]) === 'Inconsistent',
+      'LAN-WEB 的 eth0 關掉 failover、重新部署 WEB-01：FI-A 沒電時 WEB-01 不通；WEB-02 還沒重新部署（Inconsistent），還是舊的設定，照樣 failover');
+    s.down = {}; I.vlanPols[0].vlans.push({ id: 4000, name: 'BAD' });
+    const f = IMM.deployDomain(s, 'DC1-DOMAIN'); re();
+    ok(!f.ok && /VLAN 4000 不能用/.test(f.why) && IMM.dpStatus(I, I.domainProfiles[0]) === 'Failed' && tx('cl', '10.30.0.21').ok,
+      'VLAN policy 放了保留的 VLAN 4000：Deploy Failed，FI 照舊用上一次部署成功的設定（DB-01 照樣通）');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

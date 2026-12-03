@@ -339,7 +339,7 @@ function faultSec(ctx, body, C, A) {
 }
 
 // ───────────────────────── CLI ─────────────────────────
-function term(ctx, body, key, hint, ph, prompt, run) {
+export function term(ctx, body, key, hint, ph, prompt, run) {
   const { app } = ctx;
   const logs = (app.termLog[key] ||= [{ t: hint, c: 'hint' }]);
   const hist = (app.termHist[key] ||= []);
