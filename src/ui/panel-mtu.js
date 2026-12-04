@@ -42,6 +42,25 @@ export function routerMtuBlock(ctx, i) {
     note('muted', `站對站 IPsec 加密之後多 ${IPSEC_OVERHEAD} 位元組（通道裡最多 ${1500 - IPSEC_OVERHEAD}），PPPoE 多 8 位元組（1492）。大封包過不去、ICMP「需要分段」又被擋掉時，把經過這個介面的 TCP SYN 的 MSS 改小（IPsec 常用 1360、PPPoE 用 1452）。`));
 }
 
+/** FortiGate 的介面：mtu-override 之後的 mtu、tcp-mss（收合起來，設定過才展開）。和 CLI 的 config system interface 是同一份 */
+export function fgMtuBlock(ctx, i) {
+  const { dev, app } = ctx;
+  const key = `${dev.id}:${i.id}:mtu`, set = +i.mtu || +i.adjMss;
+  const open = app.adv.has(key) || !!set;
+  const def = i.mode === 'pppoe' ? 1492 : 1500;
+  const sum = set ? `（${[+i.mtu ? `MTU ${i.mtu}` : '', +i.adjMss ? `MSS ${i.adjMss}` : ''].filter(Boolean).join('、')}）` : '';
+  const btn = h('button', {
+    type: 'button', class: 'advbtn' + (open ? ' on' : ''),
+    onclick: () => { if (app.adv.has(key)) app.adv.delete(key); else app.adv.add(key); app.renderPanel(); },
+  }, icon(open ? 'down' : 'chevron', 13), `MTU 與 TCP MSS${sum}`);
+  if (!open) return btn;
+  return h('div', { class: 'mtu-blk' }, btn,
+    grid2(
+      field('MTU (mtu-override、mtu)', inp(ctx, () => (i.mtu ? String(i.mtu) : ''), numSet(i, 'mtu', 68, i.mode === 'pppoe' ? 1492 : 9216, 0, 'MTU '), { ph: `${def}（預設）`, w: '9em', rerender: true })),
+      field('TCP MSS (tcp-mss)', inp(ctx, () => (i.adjMss ? String(i.adjMss) : ''), numSet(i, 'adjMss', 48, 65535, 0, 'MSS '), { ph: '不改', w: '7em', rerender: true }))),
+    note('muted', `MTU 要先開 mtu-override 才能改（這裡填了就等於開了）。tcp-mss 把經過這個介面的 TCP SYN / SYN-ACK 裡的 MSS 改小：對面的線路比較小（PPPoE 1492、IPsec 最多 ${1500 - IPSEC_OVERHEAD}）、ICMP「需要分段」又回不來的時候用。只想改某一條政策的流量，在政策上設 tcp-mss-sender / tcp-mss-receiver。`));
+}
+
 /** 交換器整台的 MTU：2960 的 system mtu jumbo（重新開機才生效）、9300 的 system mtu */
 export function switchMtuCard(ctx) {
   const { dev, state } = ctx;

@@ -52,8 +52,8 @@ import { isStack } from '../engine/stack.js';
 import { dnsTab } from './panel-dns.js';
 import { vrfField, vrfCard } from './panel-vrf.js';
 import { webTab, clientTlsCard } from './panel-web.js';
-import { hostMtuField, routerMtuBlock, switchMtuCard, nexusPortMtu } from './panel-mtu.js';
-import { redistCard, pbrCard } from './panel-policy.js';
+import { hostMtuField, routerMtuBlock, fgMtuBlock, switchMtuCard, nexusPortMtu } from './panel-mtu.js';
+import { redistCard, pbrCard, prouteCard } from './panel-policy.js';
 import { tunnelCards } from './panel-tun.js';
 import { dockerTab } from './term-docker.js';
 import { isDnsServer } from '../engine/dns.js';
@@ -181,6 +181,7 @@ function ifaceCard(ctx, i, o = {}) {
   if (o.helper) parts.push(grid2(field('DHCP Relay', inp(ctx, ...bind(i, 'helper'), { ph: '遠端 DHCP 伺服器 IP（選填）', check: isIp }))));
   if (o.phy) parts.push(X.phyFields(ctx, i), X.phyNote(ctx, o.port));
   if (o.mtu) parts.push(routerMtuBlock(ctx, i));
+  if (o.fgMtu) parts.push(fgMtuBlock(ctx, i));
   if (o.access) parts.push(X.accessRow(ctx, i));
   if (o.extra) parts.push(...[].concat(o.extra()).filter(Boolean));
   parts.push(ifaceNote(ctx, i));
@@ -473,7 +474,7 @@ function routesTab(ctx, body) {
       inp(ctx, ...bind(r, 'dst'), { ph: '10.2.0.0', check: isIp }),
       inp(ctx, ...bind(r, 'mask'), { ph: '255.255.255.0', check: isMask }),
       inp(ctx, ...bind(r, 'via'), { ph: '172.16.0.2', check: isIp }),
-      inp(ctx, ...bind(r, 'ad'), { ph: '1', check: isNum(1, 255) }),
+      inp(ctx, ...bind(r, 'ad'), { ph: dev.kind === 'firewall' ? '10' : '1', check: isNum(1, 255) }),
       trk && TR.routeTrackInput(ctx, r),
       del(() => { dev.routes.splice(n, 1); ctx.commit(true); })));
   });
@@ -493,7 +494,7 @@ function routesTab(ctx, body) {
   if (bc) body.append(bc);
   const gc = girCard(ctx);
   if (gc) body.append(gc);
-  for (const c of [redistCard(ctx), pbrCard(ctx)]) if (c) body.append(c);
+  for (const c of [redistCard(ctx), pbrCard(ctx), prouteCard(ctx)]) if (c) body.append(c);
   body.append(routeTable(ctx));
   if (ctx.state.v6 && dev.kind === 'router') M.v6Routes(ctx, body);
 }
@@ -637,7 +638,7 @@ function fwIfaces(ctx, body) {
     const isBr = i.bind.t === 'bridge';
     const wan = /^wan/.test(i.id);
     body.append(ifaceCard(ctx, i, {
-      title: isBr ? 'internal（埠 1 – 5）' : i.label, port: isBr ? null : i.bind.port, gateway: wan, access: true, dhcp: !wan,
+      title: isBr ? 'internal（埠 1 – 5）' : i.label, port: isBr ? null : i.bind.port, gateway: wan, access: true, dhcp: !wan, fgMtu: true,
     }));
     if (state.v6) body.append(h('div', { class: 'card' }, cardHead(`${isBr ? 'internal' : i.label} · IPv6`), fgV6(ctx, i)));
   }
@@ -670,6 +671,22 @@ function fgV6(ctx, i) {
     }));
 }
 
+/** 政策的 tcp-mss-sender / tcp-mss-receiver（收合起來，設定過才展開） */
+function policyMssFields(ctx, p) {
+  const { dev, app } = ctx;
+  const key = `${dev.id}:pol${dev.policies.indexOf(p)}:mss`, set = +p.mssS || +p.mssR;
+  const open = app.adv.has(key) || !!set;
+  const btn = h('button', {
+    type: 'button', class: 'advbtn' + (open ? ' on' : ''),
+    onclick: () => { if (app.adv.has(key)) app.adv.delete(key); else app.adv.add(key); app.renderPanel(); },
+  }, icon(open ? 'down' : 'chevron', 13), `TCP MSS${set ? `（${[+p.mssS ? `sender ${p.mssS}` : '', +p.mssR ? `receiver ${p.mssR}` : ''].filter(Boolean).join('、')}）` : ''}`);
+  if (!open) return btn;
+  const num = (k) => inp(ctx, () => (p[k] ? String(p[k]) : ''), (v) => { if (/^\d+$/.test(v) && +v >= 48 && +v <= 65535) p[k] = +v; else { delete p[k]; if (v !== '' && v !== '0') toast('MSS 的範圍是 48 – 65535（留空＝不改）', 'bad'); } }, { ph: '不改', w: '7em', rerender: true });
+  return h('div', { class: 'mtu-blk' }, btn,
+    grid2(field('tcp-mss-sender', num('mssS')), field('tcp-mss-receiver', num('mssR'))),
+    note('muted', 'sender 改的是發起連線那一方送的 SYN 裡的 MSS：之後對方送回來的資料，一段最多這麼大。receiver 改的是 SYN-ACK 裡的：發起的那一方送過去的資料。走 IPsec 的政策常常兩個都設 1350 左右。'));
+}
+
 function fwPolicies(ctx, body) {
   const { dev } = ctx;
   const ifOpts = [['any', 'any（任何介面）'], ...dev.ifaces.map((i) => [i.id, i.label]),
@@ -697,6 +714,7 @@ function fwPolicies(ctx, body) {
         field('IPv6 來源位址 (srcaddr6)', inp(ctx, () => p.src6 || '', (v) => { p.src6 = v; }, { ph: '留空＝不比對 IPv6；all 或 2001:db8::/32' })),
         field('IPv6 目的位址 (dstaddr6)', inp(ctx, () => p.dst6 || '', (v) => { p.dst6 = v; }, { ph: '留空＝不比對 IPv6；all 或 2001:db8::/32' }))),
       p.action === 'accept' && policyUtmFields(ctx, p),
+      p.action === 'accept' && policyMssFields(ctx, p),
       h('div', { class: 'toggles' },
         p.action === 'accept' && toggle(ctx, ...bind(p, 'nat'), 'NAT（來源位址換成出口介面的 IP）'),
         p.off && toggle(ctx, () => !p.off, (v) => { p.off = !v; }, '啟用這條政策（目前是停用狀態）', { rerender: true }))));

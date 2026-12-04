@@ -149,7 +149,7 @@ export const BASICS = [
       'Jumbo Frame（9000）讓儲存、備份這類大流量更有效率，但整條路上每一台都要開，不然大的訊框會被當成 giant 丟掉（第二層不會回報 ICMP）。',
     ],
     pit: ['只開一端的 Jumbo Frame：小封包都正常，大的傳檔、vMotion 失敗。', '擋掉所有 ICMP：PMTUD 失效。'],
-    cmd: [{ v: 'Cisco IOS', c: ['interface Dialer1', ' mtu 1492', ' ip tcp adjust-mss 1452'] }, { v: 'Linux', c: ['ping -M do -s 1472 10.1.0.10'] }],
+    cmd: [{ v: 'Cisco IOS', c: ['interface Dialer1', ' mtu 1492', ' ip tcp adjust-mss 1452'] }, { v: 'FortiOS', c: ['config system interface', ' edit "wan1"', '  set mtu-override enable', '  set mtu 1492', '  set tcp-mss 1452', ' next', 'end', 'config firewall policy', ' edit 1', '  set tcp-mss-sender 1350', '  set tcp-mss-receiver 1350', ' next', 'end'] }, { v: 'Linux', c: ['ping -M do -s 1472 10.1.0.10'] }],
     see: ['icmp', 'pppoe', 'ipsec'],
   },
 ];

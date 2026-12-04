@@ -28,6 +28,7 @@ import { zbfActive, zbfCheck, zbfNeeds } from '../zbf.js';
 import { utmCheck, appIpsCheck, avCheck, emailCheck, utmHeavy } from '../utm.js';
 import { redirectFor, learnRedirect, redirectRoute } from '../redirect.js';
 import { reflexAdd, reflexHit } from '../reflex.js';
+import { prouteLookup } from '../proute.js';
 import { ltmPick, pickText, noVsReason } from '../ltm.js';
 import { floodedWhy, sessFull, floodSessions, SESSION_MAX, fmtCount } from '../dos.js';
 import { ddosDrop } from '../ddos.js';
@@ -191,6 +192,17 @@ function arpFail(state, dev, outIf, nh, viaGw, eps) {
  * 從 outIf 出去時要不要做 NAT。路由器可以用 ACL 指定哪些流量才轉換（ip nat inside source list），
  * 或在圖形介面填「NAT 例外」的目的網段；兩者都沒有就是全部轉換。
  */
+/**
+ * FortiGate 政策上的 tcp-mss-sender / tcp-mss-receiver：SYN 經過時記下來。
+ * sender 改的是 SYN 裡的 MSS（伺服器之後送回來的資料一段最多這麼大），receiver 改的是 SYN-ACK 裡的（用戶端送過去的）
+ */
+function policyMss(ctx, dev, rule, pkt, log) {
+  const p = dev.kind === 'firewall' && rule ? dev.policies[rule - 1] : null;
+  if (!p || pkt.proto !== 'tcp' || pkt.ack || pkt.bulk || pkt.reply || !(+p.mssS > 0 || +p.mssR > 0)) return;
+  if (+p.mssS > 0) ctx.mssDown = Math.min(ctx.mssDown ?? Infinity, +p.mssS);
+  if (+p.mssR > 0) ctx.mssUp = Math.min(ctx.mssUp ?? Infinity, +p.mssR);
+  log.push({ dev: dev.id, kind: 'info', text: `政策 #${rule} 的 tcp-mss：${[+p.mssS > 0 ? `SYN 裡的 MSS 最多 ${+p.mssS}（tcp-mss-sender：回來的資料一段最多這麼大）` : '', +p.mssR > 0 ? `SYN-ACK 裡的 MSS 最多 ${+p.mssR}（tcp-mss-receiver：送過去的資料）` : ''].filter(Boolean).join('；')}` });
+}
 /**
  * 政策路由 (PBR)：依 route-map 的順序比對 match ip address <ACL>。
  * 符合 permit 的那一條：set ip next-hop 是直連而且介面亮著就直接交給它（不查路由表）；
@@ -594,6 +606,7 @@ export function forward(state, ctx, startId, pkt) {
         if (stateful) sess(dev, { act: v.ok ? 'allow' : 'deny', proto: pkt.proto, ...o, rule: v.rule || 0, inIf: inIf.label, outIf: tun.iface.label });
         if (!v.ok) { denyLog(state, dev, pkt, o, inIf, tun.iface, v.rule); return drop(v.reason); }
         if (v.rule) log.push({ dev: dev.id, kind: 'fwd', text: `符合政策 #${v.rule}，放行（${inIf.label} → ${tun.iface.label}）` });
+        policyMss(ctx, dev, v.rule, pkt, log);
         if (!pkt.reply && stateful) track(state, ctx, dev, { proto: pkt.proto, ...o, nSrc: pkt.src, nSport: pkt.sport, nDst: pkt.dst, nDport: pkt.dport, inIf: inIf.label, outIf: tun.iface.label, rule: v.rule || 0 });
       }
       const ssl = !tun.cfg; // 遠端存取是 SSL-VPN（包在 TLS 裡），站對站是 IPsec（包在 ESP 裡）
@@ -650,7 +663,10 @@ export function forward(state, ctx, startId, pkt) {
     // 主機的目的地快取：之前收到 ICMP Redirect 的目的地，直接送給 Redirect 指定的下一站
     const rdRoute = !inIf && !cloud && dev.kind === 'host' && !vrfNow ? redirectRoute(state, dev, pkt.dst) : null;
     if (rdRoute) log.push({ dev: dev.id, kind: 'info', text: `${dev.name} 的目的地快取：之前收到 ${state.devices[rdRoute.redirect.by] ? state.devices[rdRoute.redirect.by].name : '路由器'} 的 ICMP Redirect，往 ${fmtIp(pkt.dst)} 直接送給 ${fmtIp(rdRoute.via)}（不經過預設閘道）` });
-    let route = (pbrName && pbrRoute(dev, pbrName, pkt, vrfNow, log)) || (cloud ? cloud.out : rdRoute || (!inIf && pkt.oif && lookupRouteOn(dev, pkt.dst, pkt.oif, vrfNow)) || lookupRoute(dev, pkt.dst, pkt.src, vrfNow, true, pkt));
+    // FortiGate 的政策路由（config router policy）：比路由表、SD-WAN 規則都先看
+    const fgPr = !cloud && dev.kind === 'firewall' && (dev.proutes || []).length && !vrfNow ? prouteLookup(dev, inIf, pkt, (text) => log.push({ dev: dev.id, kind: 'info', text })) : null;
+    if (fgPr) hit(fgPr.e);
+    let route = (fgPr && fgPr.route) || (pbrName && pbrRoute(dev, pbrName, pkt, vrfNow, log)) || (cloud ? cloud.out : rdRoute || (!inIf && pkt.oif && lookupRouteOn(dev, pkt.dst, pkt.oif, vrfNow)) || lookupRoute(dev, pkt.dst, pkt.src, vrfNow, true, pkt));
     // SD-WAN：查到的是 SD-WAN 的預設路由，就由 SD-WAN 規則挑成員（沒有符合的規則：照來源位址分散）
     if (route && route.sdwan != null) {
       const pk = sdwanPick(state, dev, pkt);
@@ -786,6 +802,7 @@ export function forward(state, ctx, startId, pkt) {
       if (stateful && !ctx.mid) sess(dev, { act: v.ok ? 'allow' : 'deny', proto: pkt.proto, ...o, rule: v.rule || 0, inIf: inIf.label, outIf: outIf.label });
       if (!v.ok) { denyLog(state, dev, pkt, o, inIf, outIf, v.rule); return drop(v.reason); }
       if (v.rule) log.push({ dev: dev.id, kind: 'fwd', text: `符合政策 #${v.rule}，放行（${inIf.label} → ${outIf.label}）` });
+      policyMss(ctx, dev, v.rule, pkt, log);
       // 安全設定檔（網頁過濾、SSL 檢查）
       if (v.rule && dev.kind === 'firewall') {
         const u = utmCheck(state, dev, dev.policies[v.rule - 1], v.rule, pkt);
@@ -868,7 +885,8 @@ export function forward(state, ctx, startId, pkt) {
             : `${dev.name} 要從 ${outIf.label}（MTU ${m}）送出 ${len} 位元組的封包，但封包設了 DF（不可分段）：丟掉，並回報 ICMP「需要分段」`;
           log.push({ dev: dev.id, kind: 'drop', text: reason });
           if (!inIf) return { ok: false, dev: dev.id, local: true, mtu: m, reason };
-          return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: m, vrf: vrfOf(inIf), pkt: { ...pkt } } };
+          // ICMP 回給「封包進來時」的來源：這一台自己剛做過 NAT 的話，要用轉換之前的位址（不然會回給自己的對外位址，送的人永遠收不到）
+          return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: m, vrf: vrfOf(inIf), pkt: { ...pkt, ...o } } };
         } else {
           const n = Math.ceil((len - 20) / (m - 20));
           log.push({ dev: dev.id, kind: 'info', text: `分段：${len} 位元組的封包超過 ${outIf.label} 的 MTU ${m}，切成 ${n} 片送出（到了目的地再組回來）` });

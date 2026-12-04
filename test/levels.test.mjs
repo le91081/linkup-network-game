@@ -10279,6 +10279,98 @@ console.log('\nConsole：登入、逾時與密碼復原');
   }
 }
 
+console.log('\nFortiGate：介面 MTU、tcp-mss 與政策路由');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { fortiSession, fortiConfig } = await import('../src/engine/fortios.js');
+  const { prouteRows } = await import('../src/engine/proute.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const s = LEVELS.find((l) => l.id === 'l117').setup();
+  recomputeNow(s);
+  const fg = s.devices.fg;
+  const F = (...lines) => { const sess = fortiSession(() => s.devices.fg, () => s); const out = []; for (const l of lines) out.push(...sess.exec(l).out); recomputeNow(s); return out.join('\n'); };
+  const cfg = () => fortiConfig(s, fg).join('\n');
+  const WEB = parseIp('93.184.216.34');
+  const tcp = (bulk, from = 'pc-w') => sim.transact(s, from, { proto: 'tcp', dst: WEB, dport: 443, ...(bulk ? { bulk } : {}) });
+  const egress = (r) => { const h = r.hops.find((x) => x.from === 'fg' && !x.reply && /^wan/.test(x.fromPort || '')); return h ? h.fromPort : null; };
+
+  // ── 介面的 MTU ──
+  ok(tcp('up').mss === 1460 && /Mtu: +1500/.test(F('diagnose hardware deviceinfo nic wan1')), '預設：wan1 的 MTU 1500，上傳的 MSS 1460');
+  ok(/要先 set mtu-override enable/.test(F('config system interface', 'edit wan1', 'set mtu 1400', 'next', 'end')) && !fg.ifaces.find((i) => i.id === 'wan1').mtu, '沒有 mtu-override enable 就 set mtu：不接受');
+  ok(/mtu 必須是 68/.test(F('config system interface', 'edit wan1', 'set mtu-override enable', 'set mtu 20000', 'next', 'end')), 'mtu 超出範圍：不接受');
+  F('config system interface', 'edit wan1', 'set mtu-override enable', 'set mtu 1400', 'next', 'end');
+  const up1 = tcp('up');
+  ok(/set mtu-override enable\n +set mtu 1400/.test(cfg()) && /Mtu: +1400/.test(F('diagnose hardware deviceinfo nic wan1')) && up1.ok && up1.mss === 1360 && up1.log.some((l) => /需要分段/.test(l.text)),
+    'mtu-override enable、mtu 1400：設定與 diagnose 都看得到；上傳的大封包在 wan1 被回報「需要分段」，PMTUD 之後 MSS 1360');
+  // ── 介面的 tcp-mss：SYN / SYN-ACK 裡的 MSS 直接改小，不用靠 ICMP ──
+  ok(/tcp-mss 必須是 48/.test(F('config system interface', 'edit wan1', 'set tcp-mss 20', 'next', 'end')), '介面的 tcp-mss 太小：不接受');
+  F('config system interface', 'edit wan1', 'set tcp-mss 1300', 'next', 'end');
+  const up2 = tcp('up'), dn2 = tcp();
+  ok(/set tcp-mss 1300/.test(cfg()) && up2.mss === 1300 && dn2.mss === 1300 && !up2.log.some((l) => /需要分段/.test(l.text)), '介面 set tcp-mss 1300：兩個方向的 MSS 都是 1300，不再需要 PMTUD');
+  F('config system interface', 'edit wan1', 'unset tcp-mss', 'set mtu-override disable', 'next', 'end');
+  ok(!/mtu-override|tcp-mss/.test(cfg()) && tcp('up').mss === 1460, 'unset tcp-mss、mtu-override disable：回到 1500 / 1460');
+
+  // ── 政策的 tcp-mss-sender / tcp-mss-receiver：各管一個方向 ──
+  ok(/必須是 0 – 65535/.test(F('config firewall policy', 'edit 1', 'set tcp-mss-sender 70000', 'next', 'end')), '政策的 tcp-mss-sender 超出範圍：不接受');
+  F('config firewall policy', 'edit 1', 'set tcp-mss-sender 1200', 'set tcp-mss-receiver 1100', 'next', 'end');
+  const dn3 = tcp(), up3 = tcp('up');
+  ok(/set tcp-mss-sender 1200\n +set tcp-mss-receiver 1100/.test(cfg()) && dn3.mss === 1200 && up3.mss === 1100 && dn3.log.some((l) => /政策 #1 的 tcp-mss/.test(l.text)),
+    '政策 set tcp-mss-sender 1200、tcp-mss-receiver 1100：下載（伺服器送回來）的 MSS 1200，上傳的 1100');
+  F('config firewall policy', 'edit 1', 'unset tcp-mss-sender', 'unset tcp-mss-receiver', 'next', 'end');
+  ok(!/tcp-mss/.test(cfg()) && tcp().mss === 1460 && !fg.policies[0].mssS, 'unset 之後回到 1460');
+
+  // ── 政策路由 ──
+  // 管理距離：靜態的預設閘道是 10
+  ok(/S\* +0\.0\.0\.0\/0 \[10\/0\] via 203\.0\.113\.33, wan1/.test(F('get router info routing-table all')), 'FortiGate 靜態預設路由的管理距離是 10');
+  F('config firewall policy', 'edit 0', 'set name "上網-專線"', 'set srcintf internal', 'set dstintf wan2', 'set srcaddr all', 'set dstaddr all', 'set service ALL', 'set action accept', 'set nat enable', 'next', 'end');
+  ok(/要有 output-device 或 gateway/.test(F('config router policy', 'edit 1', 'set input-device internal', 'next', 'end')) && /要先 set protocol 6/.test(F('config router policy', 'edit 1', 'set output-device wan2', 'set start-port 443', 'next', 'end'))
+    && /entry not found/.test(F('config router policy', 'edit 1', 'set output-device wan9', 'next', 'end')) && !fg.proutes, '政策路由的錯誤：沒有出口、沒有協定就寫埠、不存在的介面');
+  F('config router policy', 'edit 1', 'set input-device internal', 'set src 192.168.10.22/255.255.255.255', 'set protocol 6', 'set start-port 443', 'set end-port 443', 'set gateway 192.0.2.1', 'set output-device wan2', 'next', 'end');
+  const c1 = cfg();
+  ok(/config router policy\n +edit 1\n +set input-device "internal"\n +set src "192\.168\.10\.22\/255\.255\.255\.255"\n +set protocol 6\n +set start-port 443\n +set end-port 443\n +set gateway 192\.0\.2\.1\n +set output-device "wan2"\n +next\nend/.test(c1), 'show：config router policy 的內容和打進去的一樣');
+  // wan2 沒有任何路由：政策路由不算數
+  const r1 = tcp();
+  ok(r1.ok && egress(r1) === 'wan1' && r1.log.some((l) => /政策路由 1：符合，但是路由表裡沒有經過 wan2/.test(l.text)) && prouteRows(fg)[0].state === 'skip' && /現在不算數：路由表裡沒有經過 wan2/.test(F('diagnose firewall proute list')),
+    'wan2 沒有預設路由：政策路由符合但不算數，照路由表走 wan1（diagnose firewall proute list 說明原因）');
+  // 備援的預設路由 distance 比較大：不在路由表裡，還是不算數
+  F('config router static', 'edit 0', 'set gateway 192.0.2.1', 'set device wan2', 'set distance 20', 'next', 'end');
+  const r2 = tcp();
+  ok(egress(r2) === 'wan1' && r2.log.some((l) => /distance 20）輸給 distance 比較小的路，不在路由表裡/.test(l.text)), 'wan2 的預設路由 distance 20（備援）：不在路由表裡，政策路由一樣不算數');
+  // distance 一樣：兩條都在路由表裡，政策路由生效
+  const n = fg.routes.length;
+  F('config router static', `edit ${1 + n}`, 'unset distance', 'next', 'end');
+  const r3 = tcp(), r3v = tcp(null, 'pc-v'), r3d = sim.transact(s, 'pc-w', { proto: 'udp', dst: parseIp('8.8.8.8'), dport: 53 });
+  ok(r3.ok && egress(r3) === 'wan2' && r3.log.some((l) => /政策路由 1：符合（從 internal 進來）.*從 wan2 出去、交給 192\.0\.2\.1/.test(l.text)) && r3.log.some((l) => /NAT：來源位址 192\.168\.10\.22 換成 192\.0\.2\.2/.test(l.text)),
+    'wan2 的預設路由 distance 和 wan1 一樣：一般 PC 的 HTTPS 照政策路由走 wan2，用 wan2 的位址做 NAT');
+  ok(prouteRows(fg)[0].state === 'on' && /id=1 .*protocol=6 sport=0-65535 iif=\d+\(internal\) dport=443-443 path\(1\) oif=\d+\(wan2\) gwy=192\.0\.2\.1\nsource wildcard\(1\): 192\.168\.10\.22\/255\.255\.255\.255\ndestination wildcard\(1\): 0\.0\.0\.0\/0\.0\.0\.0\nhit_count=[1-9]/.test(F('diagnose firewall proute list')),
+    'diagnose firewall proute list：條件、出口與命中次數');
+  ok(r3d.ok && r3d.hops.every((h) => !(h.from === 'fg' && h.fromPort === 'wan2' && !h.reply)) === (egress(r3d) !== 'wan2') && !r3d.log.some((l) => /政策路由 1：符合/.test(l.text)) && r3v.ok && !r3v.log.some((l) => /政策路由 1：符合/.test(l.text)),
+    '不符合的流量（同一台的 DNS、另一台 PC 的 HTTPS）不受政策路由影響');
+  // deny（Stop Policy Routing）排在前面：符合的照路由表
+  F('config router policy', 'edit 2', 'set input-device internal', 'set dst 93.184.216.34/255.255.255.255', 'set action deny', 'next', 'move 2 before 1', 'end');
+  const r4 = tcp();
+  ok(fg.proutes.map((e) => e.id).join() === '2,1' && r4.log.some((l) => /政策路由 2：符合，動作是 deny（Stop Policy Routing）/.test(l.text)) && !r4.log.some((l) => /政策路由 1：符合/.test(l.text)) && /id=2 .*flags=0x4 deny/.test(F('diagnose firewall proute list')),
+    'move 2 before 1、action deny：符合的封包不再比對後面的政策路由，照路由表轉送');
+  F('config router policy', 'delete 2', 'end');
+  // wan2 斷線：政策路由不算數，改走 wan1
+  const allCables = s.cables;
+  s.cables = allCables.filter((c) => !((c.a.dev === 'fg' && c.a.port === 'wan2') || (c.b.dev === 'fg' && c.b.port === 'wan2'))); recomputeNow(s);
+  const r5 = tcp();
+  ok(r5.ok && egress(r5) === 'wan1' && r5.log.some((l) => /政策路由 1：符合，但是wan2 沒有連線或沒有 IP/.test(l.text)), 'wan2 斷線：政策路由不算數，自動改照路由表走 wan1');
+  s.cables = allCables; recomputeNow(s);
+  // 沒有寫 input-device：FortiGate 自己送出去的封包也會比對
+  F('config router policy', 'edit 3', 'set dst 8.8.8.8/255.255.255.255', 'set gateway 192.0.2.1', 'set output-device wan2', 'next', 'end');
+  const self = sim.transact(s, 'fg', { proto: 'icmp', dst: parseIp('8.8.8.8') });
+  ok(self.log.some((l) => /政策路由 3：符合（FortiGate 自己送出）/.test(l.text)) && self.hops.some((h) => h.from === 'fg' && h.fromPort === 'wan2'), '沒有 input-device 的政策路由：FortiGate 自己送出去的 ping 也照它走');
+  ok(/status disable/.test((F('config router policy', 'edit 3', 'set status disable', 'next', 'end'), cfg())) && prouteRows(fg).find((x) => x.e.id === 3).state === 'off' && !sim.transact(s, 'fg', { proto: 'icmp', dst: parseIp('8.8.8.8') }).log.some((l) => /政策路由 3/.test(l.text)), 'set status disable：這一條不比對');
+  // 設定貼到另一台（從頭套用一次）得到一樣的政策路由
+  const { fortiFromText } = await import('../src/engine/fortios.js');
+  const before = JSON.stringify(fg.proutes), text = fortiConfig(s, fg);
+  const bad = fortiFromText(s, fg, text);
+  recomputeNow(s);
+  ok(bad === 0 && JSON.stringify(s.devices.fg.proutes) === before, 'show 的整份設定貼回去（execute restore config）：政策路由一模一樣');
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

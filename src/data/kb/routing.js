@@ -126,8 +126,11 @@ export const ROUTING = [
   {
     id: 'pbr', t: '政策路由', en: 'Policy-based routing', cat: 'routing', keys: ['政策路由', 'PBR', 'set ip next-hop', 'ip policy route-map'], tags: ['PBR', 'set ip next-hop', 'route-map'],
     sum: '不照路由表，而是依來源、協定等條件決定下一站：例如訪客網段的流量一律走便宜的那條線。',
-    body: ['套在封包進來的介面上（ip policy route-map），符合 route-map 的封包照 set 走，不符合的照一般的路由表。路由器自己送出的封包要用 ip local policy。'],
-    cmd: [{ v: 'Cisco IOS', c: ['access-list 110 permit ip 192.168.50.0 0.0.0.255 any', 'route-map GUEST permit 10', ' match ip address 110', ' set ip next-hop 198.51.100.1', 'interface Gi0/0/1.50', ' ip policy route-map GUEST'] }],
+    body: ['套在封包進來的介面上（ip policy route-map），符合 route-map 的封包照 set 走，不符合的照一般的路由表。路由器自己送出的封包要用 ip local policy。',
+      'FortiGate 的政策路由（config router policy）比路由表和 SD-WAN 規則都先看，由上往下比對進來的介面、來源 / 目的位址、協定與埠。但它不是無條件的：路由表裡要有一條經過那個出口介面、到得了目的地的路才算數（不必是最好的）。所以兩條 WAN 的預設路由 distance 要一樣（都在路由表裡），往備援線路的政策路由才會生效。action deny 是「Stop Policy Routing」：符合的流量不再比對後面的，照路由表走（常用來把內部網段之間的流量排除在外）。'],
+    pit: ['FortiGate：備援線路的預設路由 distance 比較大、不在路由表裡，政策路由靜靜地不生效。', '條件寫得太寬（沒有 input-device、沒有目的位址）：內部網段之間的流量、甚至設備自己的管理流量都被帶到 WAN。', '政策路由只決定出口：防火牆政策（來源介面 → 那個出口）和 NAT 還是要有。'],
+    cmd: [{ v: 'Cisco IOS', c: ['access-list 110 permit ip 192.168.50.0 0.0.0.255 any', 'route-map GUEST permit 10', ' match ip address 110', ' set ip next-hop 198.51.100.1', 'interface Gi0/0/1.50', ' ip policy route-map GUEST'] },
+      { v: 'FortiOS', c: ['config router policy', ' edit 1', '  set input-device "internal"', '  set src "192.168.50.0/255.255.255.0"', '  set gateway 198.51.100.1', '  set output-device "wan2"', ' next', 'end', 'diagnose firewall proute list'] }],
     see: ['routing-table', 'sdwan'],
   },
   {

@@ -196,7 +196,8 @@ function transactInner(state, fromId, spec) {
     if (spec.bulk !== false && !spec.keep) {
       const resp = state.devices[a.dev];
       const myIf = src.ifaces.find((i) => i.rt && i.rt.ip === srcIp), peerIf = resp.ifaces.find((i) => i.rt && i.rt.ip === rv.src);
-      mss = Math.min(ipMtu(state, src, myIf) - 40, ipMtu(state, resp, peerIf) - 40, ctx.mssClamp ?? Infinity);
+      // 經過的設備改過 SYN / SYN-ACK 裡的 MSS：ip tcp adjust-mss、介面的 tcp-mss 兩個方向都改；FortiGate 政策的 tcp-mss-sender / receiver 各管一個方向
+      mss = Math.min(ipMtu(state, src, myIf) - 40, ipMtu(state, resp, peerIf) - 40, ctx.mssClamp ?? Infinity, (spec.bulk === 'up' ? ctx.mssUp : ctx.mssDown) ?? Infinity);
       const d = bulkSend(state, ctx, spec.bulk === 'up' ? { from: fromId, seg: { src: srcIp, dst: spec.dst, sport: sp, dport: spec.dport, reply: false } } : { from: a.dev, seg: { ...rv, reply: true } }, mss);
       if (!d.ok) return done({ ok: false, reason: d.reason, failDev: d.dev, phase: 'data', responder: a.dev, mss });
       mss = d.mss;

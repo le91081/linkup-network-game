@@ -369,7 +369,8 @@ function buildRoutes(state, d) {
     if (!up(i) || i.rt.gw == null || (sdw && sdw.has(i.id))) continue;
     const ok = sameNet(i.rt.gw, i.rt.ip, i.rt.bits) && i.rt.gw !== i.rt.ip;
     r.push({
-      net: 0, bits: 0, via: i.rt.gw, iface: i, type: i.rt.src === 'static' ? 'S' : 'D', ad: 1, metric: 0, vrf: vrfOf(i),
+      // FortiGate 的管理距離：靜態路由預設 10，DHCP / PPPoE 學到的預設閘道是 5（SD-WAN 區域的預設路由是 1）
+      net: 0, bits: 0, via: i.rt.gw, iface: i, type: i.rt.src === 'static' ? 'S' : 'D', ad: d.kind === 'firewall' ? (i.rt.src === 'static' ? 10 : 5) : 1, metric: 0, vrf: vrfOf(i),
       bad: ok ? null : `預設閘道 ${fmtIp(i.rt.gw)} 和 ${fmtIp(i.rt.ip)}/${i.rt.bits} 不在同一個子網路`,
     });
   }
@@ -401,7 +402,7 @@ function buildRoutes(state, d) {
     const out = s.outIf ? d.ifaces.find((x) => x.id === s.outIf) : null;
     const i = s.outIf ? (out && on(out) ? out : null) : d.ifaces.find((x) => on(x) && vrfOf(x) === (s.global ? '' : v));
     r.push({
-      net: netOf(dst, bits), bits, via, iface: i || null, type: 'S', ad: Math.max(1, +s.ad || 1), metric: 0, vrf: v, ...(s.tag != null ? { tag: +s.tag } : {}),
+      net: netOf(dst, bits), bits, via, iface: i || null, type: 'S', ad: Math.max(1, +s.ad || (d.kind === 'firewall' ? 10 : 1)), metric: 0, vrf: v, ...(s.tag != null ? { tag: +s.tag } : {}),
       ...(i && vrfOf(i) !== v ? { leak: vrfOf(i) || 'global' } : {}), ...(s.outIf ? { exitIf: true } : {}),
       bad: i ? null : s.outIf ? (!out ? `出口介面 ${s.outIf} 不存在` : !up(out) ? `出口介面 ${out.label} 沒有 IP 或沒有連線` : `下一站 ${fmtIp(via)} 不在 ${out.label} 的網段上`)
         : `下一站 ${fmtIp(via)} 不在${s.global ? '全域路由表的' : v ? ` VRF ${v} 的` : '任何已連線的'}直連網段上`,

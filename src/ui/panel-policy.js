@@ -1,8 +1,9 @@
 // 路由重分配與政策路由 (PBR) 的設定畫面（和 CLI 改的是同一份設定：ospfRedist、bgp.redist、routeMaps、aclDefs、介面的 policyRm）
-import { h, button, toast } from './dom.js';
+import { h, icon, button, toast } from './dom.js';
 import { inp, sel, field, note, cardHead, toggle, del, grid2, isAddr, isPortNo } from './form.js';
-import { parseIp, sameNet } from '../engine/ip.js';
-import { pbrHits } from '../engine/sim.js';
+import { parseIp, sameNet, parseCidr, fmtIp } from '../engine/ip.js';
+import { prouteRows, PROTO_NAME } from '../engine/proute.js';
+import { pbrHits, hitsOf } from '../engine/sim.js';
 import { aclRules } from '../engine/policy.js';
 import { eigrpOn } from '../engine/eigrp.js';
 import { ripOn } from '../engine/rip.js';
@@ -105,4 +106,53 @@ export function pbrCard(ctx) {
       field('目的埠（TCP / UDP）', inp(q, () => draft.port, (v) => { draft.port = v.trim(); }, { ph: '全部', check: isPortNo })),
       field('交給下一站 (set ip next-hop)', inp(q, () => draft.nh, (v) => { draft.nh = v.trim(); }, { ph: '直連網段上的路由器', check: (v) => parseIp(v) != null }))),
     h('div', { class: 'addrow' }, button('新增政策', { ic: 'plus', small: true, onclick: add })));
+}
+
+// ───────────────────────── FortiGate 的政策路由（config router policy）─────────────────────────
+
+const nets = (v) => String(v || '').split(',').join(' ').split(' ').filter(Boolean);
+const isNetList = (v) => nets(v).every((x) => parseCidr(x.includes('/') ? x : x + '/32') != null);
+const normNets = (v) => nets(v).map((x) => { const c = parseCidr(x.includes('/') ? x : x + '/32'); return c.bits === 32 ? fmtIp(c.net) : `${fmtIp(c.net)}/${c.bits}`; }).filter((x) => x !== '0.0.0.0/0');
+const portText = (r) => (!r ? '' : r[0] === r[1] ? String(r[0]) : `${r[0]}-${r[1]}`);
+const isPortRange = (v) => { const [a, b] = v.split('-'); return isPortNo(a) && (b == null || (isPortNo(b) && +b >= +a)) && v.split('-').length <= 2; };
+
+/** FortiGate：比路由表先看的政策路由。和 CLI 的 config router policy 是同一份（d.proutes） */
+export function prouteCard(ctx) {
+  const { dev } = ctx;
+  if (dev.kind !== 'firewall') return null;
+  const list = dev.proutes || [];
+  const inOpts = [['', '任何介面（FortiGate 自己送的也算）'], ...dev.ifaces.map((i) => [i.id, i.label]), ...(dev.vpns || []).map((t) => ['vpn:' + (t.name || 'VPN'), 'VPN ' + (t.name || 'VPN')])];
+  const outOpts = [['', '（照 gateway 所在的網段）'], ...dev.ifaces.map((i) => [i.id, i.label])];
+  const add = () => {
+    const wan = dev.ifaces.filter((i) => i.id.startsWith('wan')), lan = dev.ifaces.find((i) => !i.id.startsWith('wan') && i.ip);
+    (dev.proutes ||= []).push({ id: list.reduce((m, e) => Math.max(m, +e.id), 0) + 1, inIf: lan ? [lan.id] : [], src: [], dst: [], proto: 0, sport: null, dport: null, gw: '', outIf: (wan[wan.length - 1] || dev.ifaces[0]).id, action: 'permit' });
+    ctx.commit(true);
+  };
+  return h('div', { class: 'card' }, cardHead(`政策路由${list.length ? `（${list.length} 條）` : ''}`),
+    note('muted', '查路由表之前先由上往下比對：第一條符合而且「算數」的決定封包從哪個介面出去、交給哪個閘道。算數的條件是路由表裡要有一條經過那個介面、到得了目的地的路（不必是最好的）：備援線路的預設路由 distance 比較大、沒有進路由表的時候，往它的政策路由不會生效。'),
+    ctx.live(() => { const rows = prouteRows(dev); return rows.some((r) => r.state === 'skip') ? note('warn', rows.filter((r) => r.state === 'skip').map((r) => `#${r.e.id} 現在不算數：${r.text}`).join('；')) : null; }),
+    list.map((e, n) => {
+      const move = (d) => { const [x] = list.splice(n, 1); list.splice(n + d, 0, x); ctx.commit(true); };
+      const ported = +e.proto === 6 || +e.proto === 17;
+      return h('div', { class: 'sub pbr' },
+        h('div', { class: 'card-h' }, h('span', { class: 'pno', text: '#' + e.id }),
+          ctx.live(() => { const r = prouteRows(dev).find((x) => x.e === e); return h('span', { class: 'link ' + (r.state === 'on' ? 'on' : r.state === 'skip' ? 'warn' : 'off'), title: r.text }, h('i'), r.state === 'on' ? '生效中' : r.state === 'skip' ? '不算數' : r.state === 'stop' ? '照路由表' : '已停用'); }),
+          ctx.live(() => h('span', { class: 'hits' + (hitsOf(e) ? ' hot' : ''), text: `命中 ${hitsOf(e)}` })),
+          h('button', { class: 'mini', type: 'button', title: '上移', disabled: n === 0, onclick: () => move(-1) }, icon('up', 14)),
+          h('button', { class: 'mini', type: 'button', title: '下移', disabled: n === list.length - 1, onclick: () => move(1) }, icon('down', 14)),
+          del(() => { dev.proutes = list.filter((x) => x !== e); if (!dev.proutes.length) delete dev.proutes; ctx.commit(true); })),
+        grid2(
+          field('進來的介面 (input-device)', (e.inIf || []).length > 1 ? h('span', { class: 'mono muted', text: e.inIf.join('、') + '（好幾個：用 CLI 改）' })
+            : sel(ctx, () => (e.inIf || [])[0] || '', (v) => { e.inIf = v ? [v] : []; }, inOpts)),
+          field('動作', sel(ctx, () => e.action, (v) => { e.action = v; if (v === 'deny') { e.gw = ''; e.outIf = ''; } else if (!e.outIf && !e.gw) e.outIf = (dev.ifaces.find((i) => i.id.startsWith('wan')) || dev.ifaces[0]).id; }, [['permit', '轉送 (Forward Traffic)'], ['deny', '停止政策路由 (Stop Policy Routing)']], { rerender: true })),
+          field('來源位址 (src)', inp(ctx, () => (e.src || []).join(', '), (v) => { if (isNetList(v)) e.src = normNets(v); }, { ph: '全部；或 192.168.10.0/24', check: isNetList })),
+          field('目的位址 (dst)', inp(ctx, () => (e.dst || []).join(', '), (v) => { if (isNetList(v)) e.dst = normNets(v); }, { ph: '全部；或 8.8.8.8', check: isNetList })),
+          field('協定 (protocol)', sel(ctx, () => String(+e.proto || 0), (v) => { e.proto = +v; if (+v !== 6 && +v !== 17) { e.dport = null; e.sport = null; } }, [['0', '全部'], ['6', 'TCP (6)'], ['17', 'UDP (17)'], ['1', 'ICMP (1)'], ...(PROTO_NAME[+e.proto] || !+e.proto ? [] : [[String(e.proto), `協定 ${e.proto}`]])], { rerender: true })),
+          ported ? field('目的埠 (start-port – end-port)', inp(ctx, () => portText(e.dport), (v) => { if (!v) e.dport = null; else if (isPortRange(v)) { const [a, b] = v.split('-'); e.dport = [+a, +(b == null ? a : b)]; } }, { ph: '全部；或 443、8000-8080', check: isPortRange })) : null,
+          e.action === 'permit' ? field('出口介面 (output-device)', sel(ctx, () => e.outIf || '', (v) => { e.outIf = v; }, outOpts)) : null,
+          e.action === 'permit' ? field('閘道 (gateway)', inp(ctx, () => e.gw || '', (v) => { if (!v || parseIp(v) != null) e.gw = v; }, { ph: '那條線路的下一站', check: (v) => parseIp(v) != null })) : null),
+        e.off ? h('div', { class: 'toggles' }, toggle(ctx, () => !e.off, (v) => { if (v) delete e.off; else e.off = true; }, '啟用這一條（目前是 status disable）', { rerender: true })) : null);
+    }),
+    h('div', { class: 'addrow' }, button('新增政策路由', { ic: 'plus', small: true, onclick: add }),
+      h('span', { class: 'muted', text: '政策路由不會出現在路由表裡：CLI 用 diagnose firewall proute list 看。' })));
 }

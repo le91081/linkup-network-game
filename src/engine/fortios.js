@@ -3,7 +3,7 @@
 // 所以 show 印出來的內容可以整份貼到另一台 FortiGate 上，得到相同的設定。不依賴瀏覽器，可用 Node 測試。
 import { parseIp, fmtIp, parseMask, fmtMask, netOf } from './ip.js';
 import { parseCidr6 } from './ip6.js';
-import { SERVICE_NAMES, accessOf, sessionLog, routeRows, sessionRows, clearSessions, saInfo } from './sim.js';
+import { SERVICE_NAMES, accessOf, sessionLog, routeRows, sessionRows, clearSessions, saInfo, hitsOf } from './sim.js';
 import { ntpInfo, ntpServers, plainStamp, logRows, clearLog, syslogStats, vtyRows, markReboot, bootTime } from './ops.js';
 import { counters, startSniff, bpf, dflowOf, fgIfName } from './wire.js';
 import { linkInfo, cloneState, makeDevice } from './model.js';
@@ -13,6 +13,8 @@ import { transfer, configFile, IMAGES, PLATFORM, PLATFORM_NAME, ensureFlash } fr
 import { newHa, haOn, haStatusLines } from './ha.js';
 import { SSL_PROFILES, wfConfigLines, applyWfCli, appIpsConfigLines, applyAppIpsCli, dnsfAvConfigLines, applyDnsfAvCli, efConfigLines, applyEfCli } from './utm.js';
 import { dosConfigLines, applyDosCli, diagAnomaly, floodSessions, SESSION_MAX, sessFull } from './dos.js';
+import { ipMtu } from './mtu.js';
+import { prouteRows } from './proute.js';
 
 // HA 的密碼在設定裡顯示成 ENC <十六進位>（貼回來也認得），也可以直接打明文
 const encPass = (p) => Array.from(new TextEncoder().encode(p)).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -44,7 +46,7 @@ const verOf = (v) => String(v || '0').split('.').map((x) => parseInt(x, 10) || 0
 
 const ACCESS = ['ping', 'https', 'ssh', 'snmp', 'http', 'telnet', 'fgfm', 'radius-acct', 'fabric'];
 /** 可以放好幾個值、能用 append / unselect 的欄位 */
-const MULTI = new Set(['allowaccess', 'member', 'srcintf', 'dstintf', 'srcaddr', 'dstaddr', 'srcaddr6', 'dstaddr6', 'service', 'proposal', 'dhgrp', 'dns-server', 'interface']);
+const MULTI = new Set(['allowaccess', 'member', 'srcintf', 'dstintf', 'srcaddr', 'dstaddr', 'srcaddr6', 'dstaddr6', 'service', 'proposal', 'dhgrp', 'dns-server', 'interface', 'input-device', 'src']);
 const PROPOSALS = ['aes128-sha1', 'aes128-sha256', 'aes256-sha1', 'aes256-sha256'];
 const DH = ['2', '5', '14', '19'];
 const P1_DEFAULT = ['aes128-sha256', 'aes256-sha256', 'aes128-sha1', 'aes256-sha1']; // FortiOS 新建通道時的預設提案
@@ -55,6 +57,7 @@ const list = (s) => String(s || '').split(/[,\s]+/).filter(Boolean);
 const uniq = (a) => [...new Set(a)];
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+const isInt = (s) => String(s).length > 0 && [...String(s)].every((c) => c >= '0' && c <= '9');
 /** "10.1.0.5/24" → "10.1.0.0/24"；單一位址不帶長度 */
 function normCidr(s) {
   const m = String(s).trim().match(/^([\d.]+)(?:\/(\d+))?$/);
@@ -221,7 +224,7 @@ const SEC = {
     },
   },
   'system interface': {
-    noCreate: true, fields: { type: 'b', mode: 'b', ip: 'b', allowaccess: 'b', username: 'q', password: 'b' },
+    noCreate: true, fields: { type: 'b', mode: 'b', ip: 'b', allowaccess: 'b', username: 'q', password: 'b', 'mtu-override': 'b', mtu: 'b', 'tcp-mss': 'b' },
     // config ipv6：static（固定位址）、dhcp（WAN：SLAAC 與 DHCPv6 前綴委派）、delegated（從上游介面委派的前綴切一段）
     subs: { ipv6: { single: true, fields: { 'ip6-mode': 'b', 'ip6-address': 'b', 'ip6-send-adv': 'b', 'dhcp6-prefix-delegation': 'b', 'ip6-upstream-interface': 'q', 'ip6-subnet': 'b' } } },
     read: (d) => d.ifaces.map((i) => ({
@@ -233,6 +236,9 @@ const SEC = {
         ...(i.mode === 'static' && i.ip && parseMask(i.mask || '') != null ? { ip: [i.ip, fmtMask(parseMask(i.mask))] } : {}),
         ...(accessOf(d, i).length ? { allowaccess: accessOf(d, i) } : {}),
         ...(i.mode === 'pppoe' ? { username: [i.user || ''], password: [i.pass || ''] } : {}),
+        // 介面的 MTU 要先 mtu-override enable 才能改；tcp-mss：經過這個介面的 SYN / SYN-ACK 裡的 MSS 改小
+        ...(+i.mtu > 0 ? { 'mtu-override': ['enable'], mtu: [String(+i.mtu)] } : {}),
+        ...(+i.adjMss > 0 ? { 'tcp-mss': [String(+i.adjMss)] } : {}),
       },
     })),
     write(d, key, f, sub) {
@@ -246,6 +252,16 @@ const SEC = {
       const acc = (f.allowaccess || []).map((x) => x.toLowerCase());
       const bad = acc.find((x) => !ACCESS.includes(x));
       if (bad) return ERR(`allowaccess 不認識「${bad}」；可用的值：${ACCESS.join(' ')}`);
+      // mtu-override enable 之後才有 mtu 這個欄位（和 FortiOS 一樣）；原本開著、這次 unset / disable：回到預設的 1500（PPPoE 是 1492）
+      const ovr = (f['mtu-override'] || [])[0], mtu = ovr === 'disable' || (ovr == null && +i.mtu > 0) ? null : (f.mtu || [])[0];
+      if (ovr != null && !['enable', 'disable'].includes(ovr)) return ERR('mtu-override 必須是 enable 或 disable');
+      if (mtu != null && ovr !== 'enable') return ERR('要先 set mtu-override enable，才能 set mtu（預設是 1500，PPPoE 是 1492）');
+      if (mtu != null && !(isInt(mtu) && +mtu >= 68 && +mtu <= 9216)) return ERR('mtu 必須是 68 – 9216');
+      if (mtu != null && mode === 'pppoe' && +mtu > 1492) return ERR('PPPoE 的標頭佔掉 8 位元組：這個介面的 mtu 最大是 1492');
+      const mss = (f['tcp-mss'] || [])[0];
+      if (mss != null && !(isInt(mss) && (+mss === 0 || (+mss >= 48 && +mss <= 65535)))) return ERR('tcp-mss 必須是 48 – 65535（0 = 不改）');
+      if (ovr === 'enable') i.mtu = mtu != null ? +mtu : (mode === 'pppoe' ? 1492 : 1500); else delete i.mtu;
+      if (+mss > 0) i.adjMss = +mss; else delete i.adjMss;
       i.mode = mode;
       if (mode === 'static') { i.ip = f.ip ? f.ip[0] : ''; i.mask = f.ip ? f.ip[1] : ''; }
       if (mode === 'pppoe') { i.user = (f.username || [''])[0]; i.pass = (f.password || [''])[0]; }
@@ -784,7 +800,7 @@ const SEC = {
     remove(d) { d.vpnServer.subnets = ''; },
   },
   'firewall policy': {
-    numeric: true, fields: { name: 'q', srcintf: 'q', dstintf: 'q', srcaddr: 'q', dstaddr: 'q', srcaddr6: 'q', dstaddr6: 'q', action: 'b', schedule: 'q', service: 'q', 'utm-status': 'b', 'ssl-ssh-profile': 'q', 'webfilter-profile': 'q', 'application-list': 'q', 'ips-sensor': 'q', 'dnsfilter-profile': 'q', 'av-profile': 'q', 'emailfilter-profile': 'q', nat: 'b', status: 'b', logtraffic: 'b', comments: 'q', groups: 'q' },
+    numeric: true, fields: { name: 'q', srcintf: 'q', dstintf: 'q', srcaddr: 'q', dstaddr: 'q', srcaddr6: 'q', dstaddr6: 'q', action: 'b', schedule: 'q', service: 'q', 'utm-status': 'b', 'ssl-ssh-profile': 'q', 'webfilter-profile': 'q', 'application-list': 'q', 'ips-sensor': 'q', 'dnsfilter-profile': 'q', 'av-profile': 'q', 'emailfilter-profile': 'q', nat: 'b', 'tcp-mss-sender': 'b', 'tcp-mss-receiver': 'b', status: 'b', logtraffic: 'b', comments: 'q', groups: 'q' },
     read(d) {
       ensureIds(d);
       return d.policies.map((p) => ({
@@ -796,7 +812,9 @@ const SEC = {
           ...(p.src6 ? { srcaddr6: list(p.src6), dstaddr6: list(p.dst6 || 'all') } : {}),
           action: [p.action === 'accept' ? 'accept' : 'deny'], schedule: ['always'], service: list(p.service || 'ALL'),
           ...(p.utm ? { 'utm-status': ['enable'], 'ssl-ssh-profile': [p.ssl || 'no-inspection'], ...(p.wf ? { 'webfilter-profile': [p.wf] } : {}), ...(p.app ? { 'application-list': [p.app] } : {}), ...(p.ips ? { 'ips-sensor': [p.ips] } : {}), ...(p.dnsf ? { 'dnsfilter-profile': [p.dnsf] } : {}), ...(p.av ? { 'av-profile': [p.av] } : {}), ...(p.ef ? { 'emailfilter-profile': [p.ef] } : {}) } : {}),
-          ...(p.action === 'accept' && p.nat ? { nat: ['enable'] } : {}), ...(p.off ? { status: ['disable'] } : {}),
+          ...(p.action === 'accept' && p.nat ? { nat: ['enable'] } : {}),
+          ...(+p.mssS > 0 ? { 'tcp-mss-sender': [String(+p.mssS)] } : {}), ...(+p.mssR > 0 ? { 'tcp-mss-receiver': [String(+p.mssR)] } : {}),
+          ...(p.off ? { status: ['disable'] } : {}),
         },
       }));
     },
@@ -832,10 +850,14 @@ const SEC = {
       if (utm && avp && !(d.av || {})[avp]) return notFound(`沒有防毒設定檔「${avp}」：先用 config antivirus profile 建立`);
       const efp = (f['emailfilter-profile'] || [])[0];
       if (utm && efp && !(d.ef || {})[efp]) return notFound(`沒有郵件過濾設定檔「${efp}」：先用 config emailfilter profile 建立`);
-      const val = { name: (f.name || [''])[0], srcIf, dstIf, src, dst, src6: has('srcaddr6') ? f.srcaddr6.join(' ') : '', dst6: has('dstaddr6') ? f.dstaddr6.join(' ') : '', service: svc.includes('ALL') ? 'ALL' : svc.join(', '), action, nat: action === 'accept' && (f.nat || [])[0] === 'enable', off: (f.status || [])[0] === 'disable' };
+      // tcp-mss-sender：改 SYN 裡的 MSS（之後伺服器回來的資料一段最多這麼大）；tcp-mss-receiver：改 SYN-ACK 裡的（用戶端送過去的）
+      const mssS = (f['tcp-mss-sender'] || ['0'])[0], mssR = (f['tcp-mss-receiver'] || ['0'])[0];
+      if (![mssS, mssR].every((x) => isInt(x) && +x <= 65535)) return ERR('tcp-mss-sender / tcp-mss-receiver 必須是 0 – 65535（0 = 不改）');
+      if ((+mssS > 0 || +mssR > 0) && action !== 'accept') return ERR('tcp-mss-sender / tcp-mss-receiver 只能用在 action accept 的政策');
+      const val = { mssS: +mssS, mssR: +mssR, name: (f.name || [''])[0], srcIf, dstIf, src, dst, src6: has('srcaddr6') ? f.srcaddr6.join(' ') : '', dst6: has('dstaddr6') ? f.dstaddr6.join(' ') : '', service: svc.includes('ALL') ? 'ALL' : svc.join(', '), action, nat: action === 'accept' && (f.nat || [])[0] === 'enable', off: (f.status || [])[0] === 'disable' };
       Object.assign(val, utm ? { utm: true, ssl, wf: wfp || '', app: apl || '', ips: ipsn || '', dnsf: dnsfp || '', av: avp || '', ef: efp || '' } : { utm: false, ssl: '', wf: '', app: '', ips: '', dnsf: '', av: '', ef: '' });
       const cur = d.policies.find((p) => String(p.id) === key);
-      const tidy = (p) => { for (const k of ['utm', 'ssl', 'wf', 'app', 'ips', 'dnsf', 'av']) if (!p[k]) delete p[k]; return p; };
+      const tidy = (p) => { for (const k of ['utm', 'ssl', 'wf', 'app', 'ips', 'dnsf', 'av', 'mssS', 'mssR']) if (!p[k]) delete p[k]; return p; };
       if (cur) tidy(Object.assign(cur, val)); else d.policies.push(tidy({ id: +key, ...val }));
       return undefined;
     },
@@ -897,6 +919,82 @@ const SEC = {
       else if (ref.t === 'route') d.routes = d.routes.filter((r) => r !== ref.r);
       else if (ref.tun.manualRoute) ref.tun.routes = (ref.tun.routes || []).filter((x) => normCidr(x) !== ref.net);
       else return ERR('這筆路由是跟著圖形介面的 VPN 通道自動建立的，要移除請改通道的遠端網段');
+      return undefined;
+    },
+  },
+  // 政策路由：查路由表之前先比對（engine/proute.js）。由上往下，第一條符合而且算數的決定出口
+  'router policy': {
+    numeric: true, fields: { 'input-device': 'q', src: 'q', dst: 'q', action: 'b', protocol: 'b', 'start-source-port': 'b', 'end-source-port': 'b', 'start-port': 'b', 'end-port': 'b', gateway: 'b', 'output-device': 'q', status: 'b', comments: 'q' },
+    read: (d) => (d.proutes || []).map((e) => ({
+      key: String(e.id),
+      f: {
+        ...((e.inIf || []).length ? { 'input-device': e.inIf.map((x) => intfName(d, x)) } : {}),
+        ...((e.src || []).length ? { src: e.src.map((c) => cidrTok(c).join('/')) } : {}),
+        ...((e.dst || []).length ? { dst: e.dst.map((c) => cidrTok(c).join('/')) } : {}),
+        ...(e.action === 'deny' ? { action: ['deny'] } : {}),
+        ...(+e.proto > 0 ? { protocol: [String(+e.proto)] } : {}),
+        ...(e.sport ? { 'start-source-port': [String(e.sport[0])], 'end-source-port': [String(e.sport[1])] } : {}),
+        ...(e.dport ? { 'start-port': [String(e.dport[0])], 'end-port': [String(e.dport[1])] } : {}),
+        ...(e.gw ? { gateway: [e.gw] } : {}),
+        ...(e.outIf ? { 'output-device': [e.outIf] } : {}),
+        ...(e.off ? { status: ['disable'] } : {}),
+        ...(e.comments ? { comments: [e.comments] } : {}),
+      },
+    })),
+    write(d, key, f) {
+      const one = (k) => (f[k] || [])[0];
+      const inIf = [];
+      for (const n of f['input-device'] || []) {
+        const id = intfId(d, n);
+        if (!id || id === 'any' || id === ZONE) return notFound(`沒有 ${n} 這個介面；可用的介面：${d.ifaces.map((i) => i.id).join('、')}${tunnels(d).length ? '、' + tunnels(d).map((t) => t.name).join('、') : ''}`);
+        inIf.push(id);
+      }
+      // 位址寫成 "10.0.10.0/255.255.255.0" 或 10.0.10.0/24，可以放好幾個；打成「位址 遮罩」兩個字也認得
+      const nets = (k) => {
+        const t = f[k] || [];
+        if (t.length === 2 && !t[0].includes('/') && dottedBits(t[1]) != null && parseIp(t[0]) != null) return [tokCidr(t)];
+        const out = t.map((x) => { const [a, m] = String(x).split('/'); return m != null && dottedBits(m) != null ? tokCidr([a, m]) : normCidr(x); });
+        return out.every(Boolean) ? out : null;
+      };
+      const src = nets('src'), dst = nets('dst');
+      if (!src || !dst) return ERR('用法：set src "10.0.10.0/255.255.255.0"（或 10.0.10.0/24），可以寫好幾個；dst 也一樣');
+      const action = (one('action') || 'permit').toLowerCase();
+      if (!['permit', 'deny'].includes(action)) return ERR('action 必須是 permit 或 deny（deny 是 Stop Policy Routing：符合的封包不再比對後面的政策路由，照路由表轉送）');
+      const proto = one('protocol') || '0';
+      if (!isInt(proto) || +proto > 255) return ERR('protocol 是 IP 的協定號碼 0 – 255（0 = 全部，1 = ICMP，6 = TCP，17 = UDP）');
+      const range = (a, b) => {
+        const lo = one(a), hi = one(b);
+        if (lo == null && hi == null) return null;
+        const x = lo == null ? 0 : lo, y = hi == null ? 65535 : hi;
+        return isInt(x) && isInt(y) && +x <= +y && +y <= 65535 ? [+x, +y] : false;
+      };
+      const sport = range('start-source-port', 'end-source-port'), dport = range('start-port', 'end-port');
+      if (sport === false || dport === false) return ERR('埠的範圍：start-port 不能比 end-port 大，都要在 0 – 65535');
+      if ((sport || dport) && +proto !== 6 && +proto !== 17) return ERR('要先 set protocol 6（TCP）或 17（UDP），才能指定埠的範圍');
+      const gw = one('gateway') && one('gateway') !== '0.0.0.0' ? one('gateway') : '';
+      if (gw && parseIp(gw) == null) return ERR('用法：set gateway <下一站的 IP>');
+      const outIf = one('output-device') || '';
+      if (outIf && !d.ifaces.some((i) => i.id === outIf)) return notFound(`沒有 ${outIf} 這個介面（這個模擬的 output-device 只能是實體介面：${d.ifaces.map((i) => i.id).join('、')}）`);
+      if (action === 'permit' && !gw && !outIf) return ERR('permit 的政策路由要有 output-device 或 gateway，不然不知道要從哪裡出去');
+      const st = (one('status') || 'enable').toLowerCase();
+      if (!['enable', 'disable'].includes(st)) return ERR('status 必須是 enable 或 disable');
+      const full = (r) => r && r[0] === 0 && r[1] === 65535;
+      const val = { inIf, src: src.filter((c) => c !== '0.0.0.0/0'), dst: dst.filter((c) => c !== '0.0.0.0/0'), proto: +proto, sport: full(sport) ? null : sport, dport: full(dport) ? null : dport, gw: action === 'deny' ? '' : gw, outIf: action === 'deny' ? '' : outIf, action, off: st === 'disable', comments: (f.comments || []).join(' ') };
+      const cur = (d.proutes || []).find((e) => String(e.id) === key);
+      if (cur) Object.assign(cur, val); else (d.proutes ||= []).push({ id: +key, ...val });
+      return undefined;
+    },
+    remove(d, key) {
+      const n = (d.proutes || []).length;
+      d.proutes = (d.proutes || []).filter((e) => String(e.id) !== key);
+      if (!d.proutes.length) delete d.proutes;
+      return (d.proutes || []).length < n ? undefined : notFound(`沒有編號 ${key} 的政策路由`);
+    },
+    move(d, a, where, b) {
+      const l = d.proutes || [], x = l.find((e) => String(e.id) === a);
+      if (!x || !l.some((e) => String(e.id) === b) || a === b) return notFound('move <政策路由編號> before|after <政策路由編號>');
+      d.proutes = l.filter((e) => e !== x);
+      d.proutes.splice(d.proutes.findIndex((e) => String(e.id) === b) + (where === 'after' ? 1 : 0), 0, x);
       return undefined;
     },
   },
@@ -1071,9 +1169,22 @@ function diagnose(state, d, what, raw = what) {
     const p = k >= 0 ? d.ports[k] : d.ports.find((x) => x.id === nic[1]);
     if (!p) return [`Network interface ${nic[1]} is not found`, '可以看的埠：' + names.join(' ')];
     const c = counters(state, d.id, p.id), up = !!state.rt.links[d.id + ':' + p.id], li = up && linkInfo(state, d.id, p.id);
-    return [`Name:            ${names[d.ports.indexOf(p)]}`, `Link:            ${up ? 'up' : 'down'}`, `Speed:           ${li ? li.speed + 'Mbps' : '0'}`, `Duplex:          ${li ? (li.duplex === 'half' ? 'Half' : 'Full') : 'Half'}`,
+    const nif = d.ifaces.find((i) => i.bind.t === 'port' && i.bind.port === p.id);
+    return [`Name:            ${names[d.ports.indexOf(p)]}`, `Link:            ${up ? 'up' : 'down'}`, `Mtu:             ${nif ? ipMtu(state, d, nif) : 1500}`, `Speed:           ${li ? li.speed + 'Mbps' : '0'}`, `Duplex:          ${li ? (li.duplex === 'half' ? 'Half' : 'Full') : 'Half'}`,
       `Rx_Packets:      ${c.ip}`, `Tx_Packets:      ${c.op}`, `Rx_Bytes:        ${c.ib}`, `Tx_Bytes:        ${c.ob}`,
       `Rx_CRC_Errors:   ${c.crc}`, `Rx_Errors:       ${c.crc + c.runts}`, `Tx_Errors:       ${c.late}`, `Collisions:      ${c.coll}`, `Rx_Multicast:    ${c.imc}`];
+  }
+  // diagnose firewall proute list：政策路由與命中次數（路由表 get router info routing-table all 裡看不到它們）
+  if (what === 'firewall proute list') {
+    const rows = prouteRows(d);
+    if (!rows.length) return ['list route policy info(vf=root):', '', '（沒有任何政策路由：config router policy）'];
+    const ifNo = (id) => { const k = d.ifaces.findIndex((i) => i.id === id); return k >= 0 ? `${k + 3}(${id})` : `0(${String(id).startsWith('vpn:') ? String(id).slice(4) : id})`; };
+    const wild = (l) => (l && l.length ? l : ['0.0.0.0/0']).map((c) => cidrTok(c).join('/')).join(' ');
+    const rng = (r) => (r ? `${r[0]}-${r[1]}` : '0-65535');
+    return ['list route policy info(vf=root):', '', ...rows.flatMap(({ e, state: s, text, out }) => [
+      `id=${e.id} dscp_tag=0xff 0xff flags=${e.action === 'deny' ? '0x4 deny' : '0x0'} tos=0x00 tos_mask=0x00 protocol=${+e.proto || 0} sport=${rng(e.sport)} iif=${(e.inIf || []).length ? e.inIf.map(ifNo).join(',') : '0'} dport=${rng(e.dport)}${e.action === 'deny' ? '' : ` path(1) oif=${out ? ifNo(out.id) : e.outIf ? ifNo(e.outIf) : '0'} gwy=${e.gw || '0.0.0.0'}`}`,
+      `source wildcard(${(e.src || []).length || 1}): ${wild(e.src)}`, `destination wildcard(${(e.dst || []).length || 1}): ${wild(e.dst)}`, `hit_count=${hitsOf(e)}`,
+      ...(s === 'skip' ? [`（現在不算數：${text}）`] : s === 'off' ? ['（status disable）'] : []), ''])];
   }
   if (what === 'sys ntp status') {
     const n = ntpInfo(state, d);
@@ -1261,7 +1372,7 @@ export function fortiSession(getDev, getState) {
     }
     if (cmd === 'diagnose' || cmd === 'diag') {
       const r = diagnose(st(), d, tok.slice(1).join(' ').toLowerCase(), line.trim().replace(/^diag(nose)?\s+/i, ''));
-      if (!r) return fail([...parseErr(tok[1] || ''), '（可用：diagnose vpn tunnel list、diagnose vpn ike gateway list、diagnose sys session list、diagnose sys session stat、diagnose sys session clear、diagnose sys ntp status、diagnose ips anomaly list）']);
+      if (!r) return fail([...parseErr(tok[1] || ''), '（可用：diagnose vpn tunnel list、diagnose vpn ike gateway list、diagnose sys session list、diagnose sys session stat、diagnose sys session clear、diagnose sys ntp status、diagnose ips anomaly list、diagnose firewall proute list）']);
       out.push(...r);
       return res();
     }
