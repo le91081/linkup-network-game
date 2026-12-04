@@ -31,6 +31,7 @@ import { NXEV_PROMPT, NXEV_HELP, NXEV_UP, NXEV_EXIT, nxevCommands, evpnLines, bg
 import { NXL3_PROMPT, NXL3_HELP, NXL3_UP, NXL3_EXIT, nxl3Commands, vrfCtxLines, bgpVrfLines } from './nxl3vni.js';
 import { FEC_NX } from './fec.js';
 import { peerOf, portSpeed } from './model.js';
+import { isUpoe } from './poe.js';
 import { genKey } from './remote.js';
 import { fhrpProto, fhrpGroup, fhrpPreempt } from './track.js';
 import { setEemRunner, eemActions } from './eem.js';
@@ -71,7 +72,8 @@ const ripVers = (v) => { const l = [...new Set(String(v || '').split(/\s+/).filt
 /** 這台設備是不是跑 IOS（有 running / startup 兩份設定） */
 export const isIos = (dev) => !dev.locked && CATALOG[dev.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind) && !CATALOG[dev.model].ucsfi && !CATALOG[dev.model].aci; // UCS 的 FI 用 UCS Manager，不是 IOS
 // fw（正在跑的韌體）與 flash 裡的檔案不是設定：重新開機、還原設定都不會動到它們
-const KEEP = new Set(['id', 'model', 'kind', 'pos', 'ports', 'rt', 'startup', 'locked', 'note', 'fw', 'flash', 'fwNext', 'install', 'snapshots', 'snapDue']);
+// upoeBt（UPOE 交換器的 802.3bt 模式）存在硬體裡，也不跟著 startup-config 走
+const KEEP = new Set(['id', 'model', 'kind', 'pos', 'ports', 'rt', 'startup', 'locked', 'note', 'fw', 'flash', 'fwNext', 'install', 'snapshots', 'snapDue', 'upoeBt']);
 const snapshot = (dev) => JSON.stringify(Object.fromEntries(Object.entries(dev).filter(([k]) => !KEEP.has(k))), (k, v) => (k === 'rt' ? undefined : v));
 /** write memory：把目前的設定存成 startup-config */
 export function saveStartup(dev) { dev.startup = snapshot(dev); }
@@ -133,7 +135,7 @@ export function iosDirty(state, dev) {
 }
 
 /** 跑 IOS XE 的型號（有 RESTCONF / NETCONF） */
-export const IOS_XE = new Set(['isr4321', 'isr4331', 'c9300', 'c9800']);
+export const IOS_XE = new Set(['isr4321', 'isr4331', 'c9300', 'c9300u', 'c9800']);
 /** 命令列上的主機名稱：有另外指定 (dev.host) 就用它，否則把畫面上的名稱整理成英數與連字號 */
 export const hostName = (dev) => dev.host || dev.name.replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '') || 'Device';
 export const aclName = (i, dir) => (i.aclNames && i.aclNames[dir]) || `${i.label.replace(/[^\w.]+/g, '_')}_${dir}`.toUpperCase();
@@ -647,7 +649,7 @@ const HELP = {
   ...NXL3_HELP,
   exec: ['configure terminal    進入設定模式', 'show ...              查看狀態（輸入 show ? 列出全部）', 'ping <IP>             測試連線',
     'write memory          把 running-config 存成 startup-config（沒存檔的設定重新開機後會消失）', 'reload                重新開機，回到 startup-config'],
-  config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
+  config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'hw-module switch 1 upoe-plus（9300 的 UPOE 機種切到 802.3bt 模式，交換器會斷電重開）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
     'router ospf 1', 'router bgp <AS>', 'system mode maintenance / no system mode maintenance（Nexus：維護之前先把流量引走；router bgp 底下也可以單獨下 isolate）', 'route-map / ip prefix-list / ip as-path access-list', 'ip dhcp pool <名稱> / ip dhcp excluded-address <起> <迄>', 'ip nat inside source list 1 interface <介面> overload',
     'ip nat inside source static <內部 IP> <公用 IP>', 'ip access-list extended <名稱>', 'spanning-tree vlan <清單> priority <值>',
     'ip dhcp snooping / ip arp inspection vlan <清單>', 'line vty 0 4', 'ntp server <IP> [key <n>] [prefer] / ntp authenticate / ntp authentication-key <n> md5 <密碼> / ntp trusted-key <n>', 'logging host / snmp-server community', 'archive → path flash:<名稱> / maximum <n> / write-memory / log config → logging enable / notify syslog / hidekeys', 'cdp run / no cdp run / lldp run / cdp timer / lldp timer', 'class-map / policy-map（QoS）', 'mls qos（Catalyst 2960）', 'do <show 指令>、end、exit'],
@@ -1720,6 +1722,32 @@ export function iosSession(getDev, getState, who = null) {
     const via = w[0] && parseIp(w[0]) != null ? w[0] : null;
     return (x) => (x.vrf || '') === v && x.dst === net && parseMask(x.mask || '') === maskBits(mask) && (!via || x.via === via) && (!outIf || x.outIf === outIf);
   };
+  /**
+   * hw-module switch 1 upoe-plus：UPOE 的交換器（Catalyst 9300-24U）從 802.3at 模式切到 802.3bt 模式，no 是切回去。
+   * 這個設定存在硬體裡（不在 startup-config），而且交換器會整台斷電重開：沒有 write memory 的設定就不見了，接在上面的 PoE 設備也跟著斷電。
+   */
+  const upoeMode = (n, on) => {
+    const d = dev();
+    if (!isUpoe(d)) return err(d.ports.some((p) => p.poe) ? '% 這台交換器的 PoE 埠沒有 802.3at / 802.3bt 兩種模式可以切換（只有 Catalyst 9300 的 UPOE 機種才要切）' : '% 這台設備沒有 PoE');
+    if (n !== '1') return err('% 這台交換器沒有堆疊，只有 switch 1');
+    if (!!d.upoeBt === on) return undefined; // 已經是那個模式
+    return { delegate: (out) => {
+      out.push('!!!WARNING!!!This configuration will power cycle the switch to make it effective. Would you like to continue y/n?');
+      S.pending = { fn: (ans, o2) => {
+        S.pending = null;
+        const a = ans.trim();
+        // 不是 y / n 的回答（例如從設定檔一行一行套用進來的下一行）：當成沒有同意，那一行照常執行
+        if (a && !/^(y|yes|n|no)$/i.test(a)) return exec(ans);
+        if (!/^y/i.test(a)) return { out: o2, changed: false };
+        const x = dev(), dirty = x.startup != null && snapshot(x) !== x.startup;
+        if (on) x.upoeBt = true; else delete x.upoeBt;
+        o2.push(`（交換器斷電重開，換成 ${on ? '802.3bt' : '802.3at'} 模式。接在上面的 PoE 設備也跟著斷電${dirty ? '；剛才沒有 write memory 的設定不會留下來' : ''}）`);
+        return doReload(o2);
+      } };
+      return { out, changed: false };
+    } };
+  };
+
   const CONFIG = [
     ...NXQ.config,
     ...CTS.config,
@@ -2363,6 +2391,8 @@ export function iosSession(getDev, getState, who = null) {
       for (const i of d.ifaces) if (+i.mtu > (+d.sw.sysMtu || 1500)) delete i.mtu;
       return `Global Ethernet MTU is set to ${+n} bytes.`;
     }],
+    ['hw-module switch <n> upoe-plus', ([n]) => upoeMode(n, true)],
+    ['no hw-module switch <n> upoe-plus', ([n]) => upoeMode(n, false)],
     ['no system mtu', () => { const d = dev(); if (!isCat9300(d)) return err('% 這台設備沒有 system mtu'); delete d.sw.sysMtu; for (const i of d.ifaces) if (+i.mtu > 1500) delete i.mtu; return 'Global Ethernet MTU is set to 1500 bytes.'; }],
     ['spanning-tree mode <m>', ([m]) => {
       const e = needSw(); if (e) return e;
@@ -5791,6 +5821,7 @@ export function runningConfig(state, dev) {
     }
     if (isCat2960(dev) && +sw.jumbo) o.push('!', `system mtu jumbo ${+sw.jumbo}`);
     if (isCat9300(dev) && +sw.sysMtu) o.push('!', `system mtu ${+sw.sysMtu}`);
+    if (isUpoe(dev) && dev.upoeBt) o.push('!', 'hw-module switch 1 upoe-plus');
     if ((sw.staticMacs || []).length) o.push('!', ...sw.staticMacs.map((e) => `mac address-table static ${dotMac(e.mac)} vlan ${e.vlan} ${e.drop ? 'drop' : 'interface ' + longIf((dev.ports.find((p) => p.id === e.port) || { label: e.port }).label)}`));
     const stp = sw.stp || {};
     o.push('!', `spanning-tree mode ${stp.mode === 'mst' ? 'mst' : 'rapid-pvst'}`);

@@ -4,8 +4,9 @@ import { patchThrough } from '../patch.js';
 import { prepVpc, lagIdentity } from '../vpc.js';
 import { stackPortDown } from '../stack.js';
 import { stpPrio, isMst, mstKey, bpduFilterIf, bpduGuardOn, loopGuardOn , udldOn } from '../stpcfg.js';
-import { CABLES, CATALOG, DAC_MARGIN, DTP_MODELS, POE_CLASS_W, cableDist, cableKind, cableMax, linkInfo, fiberLink, looseNext, portOf, portSpeed } from '../model.js';
+import { CABLES, CATALOG, DAC_MARGIN, DTP_MODELS, POE_CLASS_W, poeMax, cableDist, cableKind, cableMax, linkInfo, fiberLink, looseNext, portOf, portSpeed } from '../model.js';
 import { rejectsOptic } from '../optics.js';
+import { pseBt } from '../poe.js';
 import { cdpOn, lldpRxOn, lldpTxOn, speaksCdp } from '../disc.js';
 import { spanDest } from '../wire.js';
 import { cmp, isTrunk, isVlanSw, macOf } from './core.js';
@@ -18,7 +19,12 @@ import { psecEval, psecForget, stormLimit } from '../l2sec.js';
  * PoE：受電設備 (PD) 從交換器 (PSE) 的 PoE 埠拿電。交換器有總預算，依埠的順序分配，不夠的埠會被拒絕供電。
  * 每個 PD 依等級保留上限（Class 2 是 7 W、Class 0 / 3 是 15.4 W）；Cisco 電話和 Cisco 交換器之間開著 CDP 時，
  * 會用 CDP 協商出實際需要的瓦數，保留得比較少。power inline never 的埠不供電。
- * 回傳 { '交換器:埠': { pd, state: 'on' | 'denied' | 'never' | 'off', watts, alloc, cls, cdp } }
+ *
+ * 802.3bt（Class 5 – 8，45 / 60 / 75 / 90 W）：硬體分級要 PSE 也在 802.3bt 模式才認得。PoE+ 的埠、或還在 802.3at 模式的 UPOE 交換器
+ * （Catalyst 9300 的 UPOE 機種出廠就是這樣，要 hw-module switch 1 upoe-plus）只認得到 Class 4：照 30 W 供電（降級，demotion）。
+ * 受電設備有低功率模式（CATALOG 的 poe.low）就用那個模式開機，沒有就開不了機。埠本身的上限（30 / 60 / 90 W）也會把等級往下壓。
+ * 回傳 { '交換器:埠': { pd, state: 'on' | 'denied' | 'never' | 'off' | 'under', watts, alloc, cls, need, low, max, cdp, lldp } }
+ *   cls 是交換器認定的等級、need 是受電設備要的等級；low：降級之後用低功率模式運作；under：降級之後的電不夠它開機
  */
 export function poeTable(state, isDead) {
   const out = {}, cut = state.cut || {};
@@ -33,17 +39,29 @@ export function poeTable(state, isDead) {
       if (!c || cut[c.id]) continue;
       const o = c.a.dev === d.id && c.a.port === p.id ? c.b : c.a, x = state.devices[o.dev], xm = CATALOG[x.model];
       if (!xm.needsPoe || (xm.poeIn && xm.poeIn !== o.port)) continue;
-      const key = d.id + ':' + p.id, cls = xm.poe ? xm.poe.cls : 0, watts = xm.poe ? xm.poe.watts : 12;
+      const key = d.id + ':' + p.id, need = xm.poe ? xm.poe.cls : 0, max = poeMax(p);
+      // 交換器認定的等級：802.3at 模式最多認到 Class 4；埠的上限不夠的也往下降
+      let cls = need;
+      while (cls > 4 && (!pseBt(d) || POE_CLASS_W[cls] > max + 1e-9)) cls--;
+      const demoted = cls < need, low = demoted && xm.poe && xm.poe.low ? xm.poe.low : 0;
+      const watts = !xm.poe ? 12 : demoted ? low : xm.poe.watts;
       const pc = d.sw && d.sw.ports[p.id];
-      if (pc && pc.poe === 'never') { out[key] = { pd: x.id, state: 'never', watts: 0, alloc: 0, cls }; continue; }
-      if (isDead(d.id) || shutPort(d, p.id)) { out[key] = { pd: x.id, state: 'off', watts: 0, alloc: 0, cls }; continue; }
+      if (pc && pc.poe === 'never') { out[key] = { pd: x.id, state: 'never', watts: 0, alloc: 0, cls, need, max }; continue; }
+      if (isDead(d.id) || shutPort(d, p.id)) { out[key] = { pd: x.id, state: 'off', watts: 0, alloc: 0, cls, need, max }; continue; }
+      // 降級之後的電不夠它開機（沒有低功率模式）：交換器照樣保留了那個等級的電，設備卻起不來
+      if (demoted && !low) {
+        const a = POE_CLASS_W[cls], fits = sum + a <= budget + 1e-9;
+        if (fits) sum += a;
+        out[key] = { pd: x.id, state: fits ? 'under' : 'denied', watts: 0, alloc: a, cls, need, max };
+        continue;
+      }
       const cdp = speaksCdp(x) && !isDead(x.id) && cdpOn(d, p.id) && cdpOn(x, o.port); // 還在開機的電話還沒送 CDP，先依等級保留
       // Cisco 的 AP 也會用 LLDP 的 Power via MDI 協商（802.3at 的 DLL 分級）：兩邊的 LLDP 都要能送能收
       const lldp = !cdp && xm.lwap && xm.vendor === 'Cisco' && !isDead(x.id) && lldpTxOn(d, p.id) && lldpRxOn(d, p.id) && lldpTxOn(x, o.port) && lldpRxOn(x, o.port);
       const alloc = cdp || lldp ? watts : POE_CLASS_W[cls];
-      if (sum + alloc > budget + 1e-9) { out[key] = { pd: x.id, state: 'denied', watts: 0, alloc, cls, cdp, lldp }; continue; }
+      if (sum + alloc > budget + 1e-9) { out[key] = { pd: x.id, state: 'denied', watts: 0, alloc, cls, need, max, cdp, lldp }; continue; }
       sum += alloc;
-      out[key] = { pd: x.id, state: 'on', watts, alloc, cls, cdp, lldp };
+      out[key] = { pd: x.id, state: 'on', watts, alloc, cls, need, max, cdp, lldp, ...(demoted ? { low: true } : {}) };
     }
   }
   return out;
@@ -55,6 +73,8 @@ export function prepPhysical(state) {
   const shut = (D, pid) => !!(D.sw && D.sw.ports[pid] && D.sw.ports[pid].shut) || D.ifaces.some((i) => i.shut && i.bind.t === 'port' && i.bind.port === pid);
   rt.poe = poeTable(state, (id) => !!down[id]);
   const powered = new Set(Object.values(rt.poe).filter((e) => e.state === 'on').map((e) => e.pd));
+  // 只拿到降級的電、用低功率模式運作的設備（基地台會關掉 6 GHz 的無線電）
+  rt.lowPower = Object.fromEntries(Object.values(rt.poe).filter((e) => e.state === 'on' && e.low && !state.devices[e.pd].injector).map((e) => [e.pd, true]));
   for (const d of Object.values(state.devices)) if (CATALOG[d.model] && CATALOG[d.model].needsPoe && !powered.has(d.id) && !d.injector) rt.off[d.id] = true; // d.injector：用 PoE 電源供應器供電
   // 接觸不良的網路線：下一次斷線或恢復的時間點要重算一次
   for (const c of state.cables) if (c.loose && state.devices[c.a.dev] && state.devices[c.b.dev]) rt.pending.push({ at: looseNext(state, c), dev: c[c.loose === 'a' ? 'a' : 'b'].dev, kind: 'link', text: `${state.devices[c.a.dev].name} ↔ ${state.devices[c.b.dev].name}：網路線接觸不良，連線一下斷一下` });

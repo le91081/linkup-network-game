@@ -11,6 +11,7 @@ import {
 import { fmtIp } from '../engine/ip.js';
 import { newGuestCode } from '../engine/portal.js';
 import { loopGuardOn } from '../engine/stpcfg.js';
+import { pdPower, poeStd } from '../engine/poe.js';
 import { meshRole, meshHopMbps, MESH_MIN } from '../engine/mesh.js';
 import { peerOf, portOf, newSsid, cableAt, linkInfo, CATALOG } from '../engine/model.js';
 import { wifiEff } from '../engine/sim.js';
@@ -320,10 +321,13 @@ function meshCard(ctx) {
 }
 export function radioTab(ctx, body) {
   const { dev, state } = ctx;
-  body.append(h('div', { class: 'card' }, cardHead('供電與上行', linkBadge(ctx, dev.ports[0].id)), ctx.live(() =>
-    state.rt.off[dev.id]
-      ? note('warn', cableAt(state, dev.id, dev.ports[0].id) ? '沒有電：對面的連接埠不提供 PoE，或已被停用。' : '沒有電：還沒有接上網路線。')
-      : note('ok', dev.injector ? '用 PoE 電源供應器 (injector) 供電' : 'PoE 供電正常 (802.3af)')),
+  body.append(h('div', { class: 'card' }, cardHead('供電與上行', linkBadge(ctx, dev.ports[0].id)), ctx.live(() => {
+    const pw = pdPower(state, dev.id);
+    if (state.rt.off[dev.id]) return note('warn', !cableAt(state, dev.id, dev.ports[0].id) ? '沒有電：還沒有接上網路線。' : pw && pw.why ? '沒有電：' + pw.why + '。' : '沒有電：對面的連接埠不提供 PoE，或已被停用。');
+    if (dev.injector) return note('ok', '用 PoE 電源供應器 (injector) 供電');
+    if (pw && pw.low) return note('warn', `低功率模式：只拿到 ${pw.e.watts} W，6 GHz 的無線電關掉了，只剩 2.4 / 5 GHz。${pw.why}。`);
+    return note('ok', pw ? `PoE 供電正常（${poeStd(pw.e.cls)}，Class ${pw.e.cls}，${pw.e.watts} W）` : 'PoE 供電正常');
+  }),
     dev.lwap ? null : toggle(ctx, () => !!dev.injector, (v) => { dev.injector = v; }, '用 PoE 電源供應器 (injector) 供電（不用接 PoE 交換器）', { rerender: true })),
   radioCard(ctx), dev.lwap ? null : meshCard(ctx), clientsCard(ctx),
   h('div', { class: 'card' }, cardHead('多點傳送'), h('div', { class: 'toggles' }, toggle(ctx, () => !!dev.wifi.m2u, (v) => { dev.wifi.m2u = v; }, '多點傳送轉單點傳送（Multicast-to-Unicast）：只送給有加入的用戶端，用它們各自的速率')),

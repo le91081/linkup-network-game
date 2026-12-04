@@ -233,6 +233,11 @@ export const CATALOG = {
     kind: 'ap', shape: 'ap', vendor: 'Ubiquiti', title: 'Ubiquiti UniFi U6 Enterprise',
     tagline: 'Wi-Fi 6E 三頻基地台（2.4 / 5 / 6 GHz）· 需要 PoE+ 供電 (802.3at)', ports: [rj('eth0', 'LAN / PoE')], needsPoe: true, poe: { cls: 4, watts: 22 }, band6: true,
   },
+  ape7: {
+    kind: 'ap', shape: 'ap', vendor: 'Ubiquiti', title: 'Ubiquiti UniFi E7',
+    // poe.low：只拿到 PoE+（30 W）時還能開機，但進入低功率模式（6 GHz 的無線電關掉）
+    tagline: 'Wi-Fi 7 三頻基地台（2.4 / 5 / 6 GHz）· 需要 PoE++ 供電（802.3bt Class 6，最多 43 W）', ports: [rj('eth0', 'LAN / PoE', { speed: 2500 })], needsPoe: true, poe: { cls: 6, watts: 43, low: 25.5 }, band6: true, wifi7: true,
+  },
   ont: {
     kind: 'homerouter', shape: 'router-s', vendor: 'ZTE', title: 'ZTE F670L 光纖數據機 (GPON ONT)', ont: true,
     tagline: '電信業者的光纖數據機 · PON + 4 LAN · 路由 / 橋接模式',
@@ -294,6 +299,13 @@ export const CATALOG = {
     // Gi0/0 是帶外管理埠：不是交換埠，出廠就在 Mgmt-vrf 裡（自己的路由表）
     ports: [...seq(24, (i) => rj('Gi1/0/' + i)), ...seq(4, (i) => sfp('Te1/1/' + i)), rj('Gi0/0', 'Gi0/0', { mgmt: true })],
     stackable: true, // StackWise-480：最多 8 台堆疊成一台（engine/stack.js）
+  },
+  c9300u: {
+    kind: 'l3switch', shape: 'switch-r', vendor: 'Cisco', title: 'Cisco Catalyst 9300-24U',
+    tagline: '園區 L3 交換器 · 24×GE UPOE（每埠最多 60 W）+ 4×10G SFP+ · 管理埠 Gi0/0',
+    // UPOE 的機種硬體上支援 802.3bt Type 3（Class 5 / 6），但出廠是 802.3at 模式：要下 hw-module switch 1 upoe-plus 再重新開機
+    ports: [...seq(24, (i) => rj('Gi1/0/' + i, 'Gi1/0/' + i, { poe: 60 })), ...seq(4, (i) => sfp('Te1/1/' + i)), rj('Gi0/0', 'Gi0/0', { mgmt: true })],
+    poeBudget: 830, upoe: true, // 1100 W 的電源供應器：扣掉交換器自己用的，可以給 PoE 的是 830 W
   },
   fg60f: {
     kind: 'firewall', shape: 'firewall', vendor: 'Fortinet', title: 'Fortinet FortiGate 60F',
@@ -434,7 +446,7 @@ export const newIface = iface;
 export const stackPorts = (n) => [...seq(n, (k) => [...seq(24, (i) => rj(`Gi${k}/0/${i}`)), ...seq(4, (i) => sfp(`Te${k}/1/${i}`))]).flat(), rj('Gi0/0', 'Gi0/0', { mgmt: true })];
 
 // Catalyst 的連接埠出廠是 dynamic auto（會用 DTP 和對面協商要不要變成 Trunk）；Nexus 沒有 DTP，出廠是 access
-export const DTP_MODELS = new Set(['c2960', 'c2960p', 'c9300']);
+export const DTP_MODELS = new Set(['c2960', 'c2960p', 'c9300', 'c9300u']);
 export const defaultPortMode = (model) => (DTP_MODELS.has(model) ? 'dynamic-auto' : 'access');
 const swPort = (model) => ({ mode: defaultPortMode(model), vlan: 1, native: 1, allowed: 'all', shut: false });
 // 原廠預設：SNMP 沒有開（snmp 不寫就是關閉）。關卡裡的設備由 levels/index.js 補上前任管理員留下的設定
@@ -601,7 +613,9 @@ export function makeDevice(model, id, o = {}) {
   return d;
 }
 /** PoE 的等級 → 交換器要先保留多少瓦（Cisco 的作法：CDP 協商出實際用量之前，依等級的上限保留） */
-export const POE_CLASS_W = { 0: 15.4, 1: 4.0, 2: 7.0, 3: 15.4, 4: 30.0 };
+export const POE_CLASS_W = { 0: 15.4, 1: 4.0, 2: 7.0, 3: 15.4, 4: 30.0, 5: 45.0, 6: 60.0, 7: 75.0, 8: 90.0 };
+/** 這個埠最多能供多少瓦：poe: true 是 PoE+（802.3at，30 W）；UPOE / 802.3bt Type 3 是 60、UPOE+ / Type 4 是 90 */
+export const poeMax = (p) => (p && p.poe ? (p.poe === true ? 30 : +p.poe) : 0);
 
 /** ISP 線路設定：line = { type:'dhcp'|'static'|'pppoe', gw, mask, assign, user, pass, dns } */
 export function setLine(inet, portId, line) {

@@ -50,7 +50,7 @@ export const lldpRxOn = (d, pid) => lldpCfg(d).run && portNd(d, pid).rx !== fals
 // ───────────────────────── 通告的內容 ─────────────────────────
 
 const PLATFORM_ID = {
-  isr4321: 'ISR4321/K9', isr4331: 'ISR4331/K9', c2960: 'WS-C2960CX-8TC-L', c2960p: 'WS-C2960CX-8PC-L', c9300: 'C9300-24T',
+  isr4321: 'ISR4321/K9', isr4331: 'ISR4331/K9', c2960: 'WS-C2960CX-8TC-L', c2960p: 'WS-C2960CX-8PC-L', c9300: 'C9300-24T', c9300u: 'C9300-24U',
   n93180: 'N9K-C93180YC-FX', n9332: 'N9K-C9332C', n9364: 'N9K-C9364C-GX', n9332d: 'N9K-C9332D-GX2B', ipphone: 'Cisco IP Phone 8841', t54w: 'Yealink SIP-T54W', c9120: 'C9120AXI-B',
 };
 /** CDP 的能力代碼：R 路由器、S 交換器、I IGMP、H 主機、P 電話、M 兩埠 MAC Relay（電話的電腦埠） */

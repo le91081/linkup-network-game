@@ -470,7 +470,7 @@ export function markReboot(state, devId) {
 
 /** 從按下電源（或 reload）到可以開始工作要多久（秒） */
 const BOOT_TIME = {
-  hub4: 2, sw5: 5, sw8: 5, homerouter: 60, ap: 60, erx: 60, c2960: 120, c2960p: 120, isr4321: 180, isr4331: 180, c9300: 240, n93180: 240, n9332: 240, n9364: 240, n9332d: 240,
+  hub4: 2, sw5: 5, sw8: 5, homerouter: 60, ap: 60, erx: 60, c2960: 120, c2960p: 120, isr4321: 180, isr4331: 180, c9300: 240, c9300u: 240, n93180: 240, n9332: 240, n9364: 240, n9332d: 240,
   fg60f: 70, fg100f: 90, pc: 30, laptop: 20, phone: 20, printer: 30, wprinter: 30, nas: 90, tower: 90, rack1u: 150, gpusrv: 240, gpusrv8: 300, stornode: 180, ipphone: 90,
   c9800: 360, c9120: 150, // 9800-L 開機大約六分鐘；AP 開機之後還要再花半分鐘找 WLC、加入
   ucs6454: 600, ucs6454i: 600, ucsb200: 300, ucsx210c: 300, ucsc220: 300, // FI 升級時重新開機大約十分鐘；刀鋒與機架式伺服器開機要先跑 BIOS 與 VIC 的初始化
@@ -593,7 +593,7 @@ function snapshot(state, d) {
     const a = pc && pc.dot1x && state.rt.auth && state.rt.auth.dot1x[d.id + ':' + p.id];
     if (a && state.rt.links[d.id + ':' + p.id]) s.auth[p.id] = a.ok ? 'ok' : 'fail';
     const pe = p.poe && state.rt.poe && state.rt.poe[d.id + ':' + p.id];
-    if (pe) s.poe[p.id] = pe.state;
+    if (pe) s.poe[p.id] = pe.state === 'under' ? 'on' : pe.state; // under：交換器這一邊照樣是供電中
   }
   for (const n of d.rt.nbrs || []) if (n.state === 'full' || n.state === 'dying') s.nbr[n.dev + '|' + n.iface] = { st: n.state, rid: routerId(state.devices[n.dev]) ?? n.ip };
   // VRF 裡的 OSPF 程序（介面各自不同，鍵不會和全域的撞在一起）

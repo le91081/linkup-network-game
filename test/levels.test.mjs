@@ -9998,6 +9998,97 @@ console.log('\nNTP：多台伺服器、驗證與時鐘漂移');
   }
 }
 
+// ── PoE：802.3bt 的等級（Class 5 – 8）、UPOE 交換器的 802.3at / 802.3bt 模式、降級供電 ──
+console.log('\nPoE：802.3bt、UPOE 與降級供電');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { makeState, makeDevice, addCable, newSsid, CATALOG } = await import('../src/engine/model.js');
+  const { iosSession, runningConfig, saveStartup } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const poe = await import('../src/engine/poe.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const build = () => {
+    const ap = makeDevice('ape7', 'ap', { name: 'AP-E7', pos: [0, 1] });
+    ap.wifi.ssids = [newSsid({ name: 'Lab', sec: 'wpa3', pass: 'Lab#2026pass' })];
+    const nb = makeDevice('laptop6e', 'nb', { name: 'NB', pos: [1, 2] });
+    nb.ifaces.find((i) => i.wifi).wifi = { ssid: 'Lab', pass: 'Lab#2026pass' };
+    const s = makeState([makeDevice('c9300u', 'sw', { name: 'SW-U' }), ap, nb, makeDevice('c2960p', 'sw2', { name: 'SW-P', pos: [8, 0] }), makeDevice('ape7', 'ap2', { name: 'AP-2', pos: [40, 1] })]);
+    for (const [a, b] of [['sw:Gi1/0/1', 'ap:eth0'], ['sw2:Gi0/1', 'ap2:eth0']]) { const [ad, ap_] = a.split(':'), [bd, bp] = b.split(':'); const e = addCable(s, ad, ap_, bd, bp); if (e) throw new Error(e); }
+    sim.settle(s); sim.advance(s, 400); sim.settle(s);
+    return s;
+  };
+  const s = build();
+  const sess = {};
+  const ios = (id, lines) => { const S = (sess[id] ||= iosSession(() => s.devices[id], () => s)); const out = []; for (const l of lines) out.push(...S.exec(l).out); sim.recompute(s); return out; };
+  const show = (id, line) => { const out = []; iosRun({ state: s, showTrace() {} }, id, iosSession(() => s.devices[id], () => s), line, (x) => out.push(x)); return out; };
+  const band = () => { const a = s.devices.nb.ifaces.map((i) => i.rt.assoc).find(Boolean); return a ? a.band : 'none'; };
+  const P = (k) => s.rt.poe[k];
+
+  // 出廠：UPOE 的交換器在 802.3at 模式，Class 6 的基地台被當成 Class 4
+  const e0 = P('sw:Gi1/0/1'), t0 = show('sw', 'show power inline');
+  ok(e0.state === 'on' && e0.cls === 4 && e0.need === 6 && e0.alloc === 30 && e0.watts === 25.5 && e0.low && e0.max === 60 && s.rt.lowPower.ap && !s.rt.off.ap,
+    'UPOE 交換器出廠是 802.3at 模式：Class 6 的基地台只被認成 Class 4，保留 30 W，基地台用低功率模式（25.5 W）開機');
+  ok(band() === '5GHz', '低功率模式的基地台把 6 GHz 的無線電關掉：支援 6E 的筆電只連得到 5 GHz');
+  ok(/^1 +830\.0 +30\.0 +800\.0$/.test(t0[3]) && t0.some((l) => /^Gi1\/0\/1 +auto +on +30\.0 +Ieee PD +4 +60\.0$/.test(l)) && t0.some((l) => /還在 802\.3at 模式.*hw-module switch 1 upoe-plus/.test(l)),
+    'show power inline：Class 4、30.0 W，Max 是 60.0（埠本身給得到 60 W）；非 Cisco 的設備只顯示 Ieee PD');
+  const d0 = show('sw', 'show power inline gi1/0/1 detail').join('\n'), u0 = show('sw', 'show power inline upoe-plus').join('\n');
+  ok(/ IEEE Class: 4\n/.test(d0) && / Measured at the port: 25\.5\n/.test(d0) && / Spare Pair Power Enabled: No/.test(d0) && /Gi1\/0\/1 +auto +SP +on,off +30\.0 +25\.5 +4 +Ieee PD/.test(u0),
+    'show power inline <埠> detail、show power inline upoe-plus：只用一組線對供電（SP、on,off），實際用了 25.5 W');
+  const pw = poe.pdPower(s, 'ap');
+  ok(pw.low && /還在 802\.3at 模式，只認得到 Class 4（30\.0 W）；這台設備要 Class 6（802\.3bt Type 3）/.test(pw.why), '基地台這一邊看得到原因：' + pw.why.slice(0, 40) + '…');
+  // 一般的 PoE+ 交換器：埠的上限就是 30 W
+  const e2 = P('sw2:Gi0/1');
+  ok(e2.cls === 4 && e2.low && e2.max === 30 && /最多只給得到 Class 4（802\.3at，30\.0 W）.*要換到 PoE\+\+ 的埠/.test(poe.pdPower(s, 'ap2').why) && /% 這台交換器的 PoE 埠沒有 802\.3at \/ 802\.3bt 兩種模式可以切換/.test(ios('sw2', ['conf t', 'hw-module switch 1 upoe-plus', 'end']).join('\n')),
+    'PoE+ 的交換器（2960-CX）：同一台基地台也是降級供電，而且沒有 802.3bt 模式可以切');
+
+  // hw-module switch 1 upoe-plus：要確認、交換器斷電重開、沒有存檔的設定不見
+  ios('sw', ['conf t', 'hostname CORE', 'end']);
+  saveStartup(s.devices.sw);
+  const q = ios('sw', ['conf t', 'hostname TEMP', 'hw-module switch 1 upoe-plus']);
+  ok(/!!!WARNING!!!This configuration will power cycle the switch/.test(q.join('\n')) && !s.devices.sw.upoeBt, 'hw-module switch 1 upoe-plus：先警告交換器會斷電重開，等回答');
+  ios('sw', ['n']);
+  ok(!s.devices.sw.upoeBt && !s.rt.booting.sw && s.devices.sw.name === 'TEMP', '回答 n：什麼都沒有變');
+  ios('sw', ['hw-module switch 1 upoe-plus']);
+  const paste = ios('sw', ['hostname PASTED']);
+  ok(!s.devices.sw.upoeBt && s.devices.sw.name === 'PASTED' && !paste.some((l) => l.startsWith('%')), '問句後面來的不是 y / n（從設定檔貼進來的下一行）：當成沒有同意，那一行照常執行');
+  const y = ios('sw', ['hw-module switch 1 upoe-plus', 'y']);
+  ok(s.devices.sw.upoeBt === true && s.rt.booting.sw > 0 && s.rt.off.ap && s.devices.sw.name === 'CORE' && /沒有 write memory 的設定不會留下來/.test(y.join('\n')) && band() === 'none',
+    '回答 y：交換器斷電重開（開機中）、基地台跟著斷電；沒有存檔的 hostname 回到 startup-config 的值');
+  sim.advance(s, 250); sim.settle(s); sim.advance(s, 200); sim.settle(s);
+  const e1 = P('sw:Gi1/0/1'), t1 = show('sw', 'show power inline'), d1 = show('sw', 'show power inline gi1/0/1 detail').join('\n'), u1 = show('sw', 'show power inline upoe-plus').join('\n');
+  ok(e1.state === 'on' && e1.cls === 6 && e1.alloc === 60 && e1.watts === 43 && !e1.low && !s.rt.lowPower.ap && band() === '6GHz', '802.3bt 模式：認得 Class 6，保留 60 W、基地台用到 43 W，6 GHz 回來了');
+  ok(/^1 +830\.0 +60\.0 +770\.0$/.test(t1[3]) && t1.some((l) => /^Gi1\/0\/1 +auto +on +60\.0 +Ieee PD +6 +60\.0$/.test(l)) && !t1.some((l) => l.startsWith('（'))
+    && / IEEE Class \(Alt-A,B\): 6\n Physical Assigned Class \(Alt-A,B\): 6/.test(d1) && / Connection Check: SS/.test(d1) && / Spare Pair Power Enabled: Yes/.test(d1) && /Gi1\/0\/1 +auto +SS +on,on +60\.0 +43\.0 +6 +Ieee PD/.test(u1),
+    'show power inline：Class 6、60.0 W；detail 與 upoe-plus 看得到四對線一起供電（SS、on,on）');
+  ok(runningConfig(s, s.devices.sw).includes('hw-module switch 1 upoe-plus') && ios('sw', ['conf t', 'hw-module switch 1 upoe-plus', 'end']).every((l) => !/WARNING/.test(l)), 'running-config 有 hw-module switch 1 upoe-plus；已經是那個模式，再下一次不會再問');
+  // 重新開機之後還在（存在硬體裡，不靠 startup-config）
+  ios('sw', ['reload', '']);
+  sim.advance(s, 250); sim.settle(s); sim.advance(s, 200); sim.settle(s);
+  ok(s.devices.sw.upoeBt === true && P('sw:Gi1/0/1').cls === 6, 'reload 之後還是 802.3bt 模式（這個設定不在 startup-config 裡）');
+  ios('sw', ['conf t', 'no hw-module switch 1 upoe-plus', 'y']);
+  sim.advance(s, 250); sim.settle(s); sim.advance(s, 200); sim.settle(s);
+  ok(!s.devices.sw.upoeBt && P('sw:Gi1/0/1').cls === 4 && s.rt.lowPower.ap && !runningConfig(s, s.devices.sw).includes('hw-module switch 1 upoe-plus'), 'no hw-module switch 1 upoe-plus：再斷電重開一次，回到 802.3at 模式');
+
+  // 預算：802.3bt 模式下每台 Class 6 保留 60 W，830 W 只夠 13 台
+  {
+    const many = makeState([Object.assign(makeDevice('c9300u', 'sw', { name: 'SW-U' }), { upoeBt: true }), ...Array.from({ length: 14 }, (_, k) => makeDevice('ape7', 'ap' + (k + 1), { name: 'AP-' + (k + 1), pos: [k * 30, 5] }))]);
+    for (let k = 1; k <= 14; k++) addCable(many, 'sw', 'Gi1/0/' + k, 'ap' + k, 'eth0');
+    sim.settle(many);
+    ok(many.rt.poe['sw:Gi1/0/13'].state === 'on' && many.rt.poe['sw:Gi1/0/14'].state === 'denied' && many.rt.off.ap14 && !many.rt.off.ap13, '802.3bt 模式的預算：每台 Class 6 保留 60 W，830 W 供得起 13 台，第 14 台被拒絕');
+  }
+  // 沒有低功率模式的受電設備：降級之後開不了機，但交換器這一邊照樣是供電中
+  {
+    const keep = CATALOG.ape7.poe;
+    CATALOG.ape7.poe = { cls: 6, watts: 43 };
+    try {
+      const u = build();
+      const e = u.rt.poe['sw:Gi1/0/1'], out = []; iosRun({ state: u, showTrace() {} }, 'sw', iosSession(() => u.devices.sw, () => u), 'show power inline', (x) => out.push(x));
+      ok(e.state === 'under' && e.alloc === 30 && e.watts === 0 && u.rt.off.ap && /電不夠，開不了機/.test(poe.pdPower(u, 'ap').why) && out.some((l) => /^Gi1\/0\/1 +auto +on +30\.0 +Ieee PD +4 +60\.0$/.test(l)) && /電不夠，開不了機/.test(poe.poePortText(e)),
+        '沒有低功率模式的 802.3bt 設備接在 802.3at 模式的埠：交換器顯示 on、保留 30 W，設備卻開不了機');
+    } finally { CATALOG.ape7.poe = keep; }
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

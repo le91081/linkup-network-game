@@ -34,6 +34,7 @@ import { nat64Rows, nat64Stats, clearNat64 } from '../engine/sim6.js';
 import { vtpCapable, vtpOf, vtpStatusLines } from '../engine/vtp.js';
 import { zbfActive } from '../engine/zbf.js';
 import { envPowerLines } from '../engine/power.js';
+import { powerInlineLines, powerInlineBtLines, powerInlineDetail } from '../engine/poe.js';
 import { coppLines, cpuLines } from '../engine/copp.js';
 import { eemPolicyLines, eemHistoryLines } from '../engine/eem.js';
 import { ripngLines, ripngDbLines, ripngHopLines } from '../engine/ripng.js';
@@ -1172,23 +1173,8 @@ const SHOW = {
     return ['Global DTP information', '\tSending DTP Hello packets every 30 seconds', '\tDynamic Trunk timeout is 300 seconds', `\t${n} interfaces using DTP`];
   },
   'show interfaces switchport': (st, d) => (isSw(d) ? d.ports.filter((p) => d.sw.ports[p.id].mode !== 'routed').flatMap((p) => [...switchportLines(st, d, p), '']) : ['% 這個指令只適用於交換器']),
-  'show power inline': (st, d) => {
-    if (!d.ports.some((p) => p.poe)) return ['% 這台交換器沒有 PoE 埠'];
-    const budget = CATALOG[d.model].poeBudget || 0;
-    const rows = d.ports.filter((p) => p.poe).map((p) => ({ p, e: (st.rt.poe || {})[d.id + ':' + p.id] }));
-    const used = rows.reduce((a, r) => a + (r.e && r.e.state === 'on' ? r.e.alloc : 0), 0);
-    const o = [`Available:${budget.toFixed(1)}(w)  Used:${used.toFixed(1)}(w)  Remaining:${(budget - used).toFixed(1)}(w)`, '',
-      'Interface Admin  Oper       Power   Device              Class Max', '                           (Watts)                            ', '--------- ------ ---------- ------- ------------------- ----- ----'];
-    for (const { p, e } of rows) {
-      const pc = d.sw.ports[p.id], x = e && st.devices[e.pd];
-      const oper = !e ? 'off' : e.state === 'on' ? 'on' : e.state === 'denied' ? 'faulty' : 'off';
-      o.push(pad(p.label, 10) + pad(pc.poe === 'never' ? 'off' : 'auto', 7) + pad(oper, 11) + pad(e && e.state === 'on' ? e.alloc.toFixed(1) : '0.0', 8)
-        + pad(x ? CATALOG[x.model].title.replace(/^(Cisco|Ubiquiti) /, '').slice(0, 19) : 'n/a', 20) + pad(e ? String(e.cls) : 'n/a', 6) + '30.0');
-    }
-    const denied = rows.filter((r) => r.e && r.e.state === 'denied');
-    if (denied.length) o.push('', `（${denied.map((r) => r.p.label).join('、')} 被拒絕供電：PoE 預算 ${budget} W 已經用完）`);
-    return o;
-  },
+  'show power inline': (st, d) => powerInlineLines(st, d),
+  'show power inline upoe-plus': (st, d) => powerInlineBtLines(st, d),
   'show class-map': (st, d) => {
     if (isNexus(d)) return showNxClassMap(st, d);
     const all = Object.entries(d.classMaps || {});
@@ -2404,6 +2390,15 @@ function showOrPing(app, devId, line, print) {
     if (k < 0) { print(`Spanning tree instance(s) for vlan ${v} does not exist.`, 'warn'); return true; }
     let e = k + 1; while (e < all.length && !/^VLAN\d{4}$/.test(all[e])) e++;
     all.slice(k, e).forEach((l) => print(l, 'pre'));
+    return true;
+  }
+  // show power inline <埠> [detail]
+  if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] && tok[1].length >= 3 && 'power'.startsWith(tok[1]) && tok[2] && 'inline'.startsWith(tok[2]) && tok[3] && !'upoe-plus'.startsWith(tok[3])) {
+    const det = tok.length > 4 && 'detail'.startsWith(tok[tok.length - 1]);
+    const name = tok.slice(3, det ? -1 : undefined);
+    const p = portByName(d, name.join(''));
+    if (!p) { print(`% 找不到介面「${name.join(' ')}」`, 'warn'); return true; }
+    (det ? powerInlineDetail(st, d, p) : powerInlineLines(st, d, p)).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     return true;
   }
   // show storm-control <埠>

@@ -30,7 +30,7 @@ export const WIFI_MTU = 2304;
 const NEXUS = new Set(['n93180', 'n9332', 'n9364', 'n9332d']);
 export const isNexus = (d) => NEXUS.has(d.model);
 export const isCat2960 = (d) => d.kind === 'mswitch' && /^c2960/.test(d.model);
-export const isCat9300 = (d) => d.model === 'c9300';
+export const isCat9300 = (d) => d.model === 'c9300' || d.model === 'c9300u';
 
 /** Catalyst 2960 目前生效的 Jumbo MTU（system mtu jumbo 要重新開機才換） */
 export function jumboNow(state, d) {

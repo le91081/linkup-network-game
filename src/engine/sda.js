@@ -29,7 +29,7 @@ import { lookupRoute } from './sim/l3.js';
 import { classify } from './cts.js';
 import { CATALOG } from './model.js';
 
-const XE = new Set(['isr4321', 'isr4331', 'c9300']);
+const XE = new Set(['isr4321', 'isr4331', 'c9300', 'c9300u']);
 export const lispCapable = (d) => !!(d && XE.has(d.model) && CATALOG[d.model]);
 const hex = (s) => [...String(s)].map((c) => c.charCodeAt(0).toString(16).padStart(4, '0')).join('');
 const unhex = (h) => (h.match(/.{4}/g) || []).map((x) => String.fromCharCode(parseInt(x, 16))).join('');

@@ -8,6 +8,7 @@ import { phoneState, PHONE_TEXT, callQuality, mosText, phoneName, isPhone } from
 import { portNd, setPortNd, neighbors } from '../engine/disc.js';
 import { DSCP, dscpName, parseDscp, COS_DSCP_DEFAULT, egressOf } from '../engine/qos.js';
 import { deviceTime } from '../engine/ops.js';
+import { poeRows, poeUsed, poePortText, pseBt, isUpoe } from '../engine/poe.js';
 
 const two = (n) => String(n).padStart(2, '0');
 const VIA = { cdp: 'CDP', lldp: 'LLDP-MED', manual: '手動設定' };
@@ -168,13 +169,14 @@ export function poeCard(ctx) {
   if (!dev.ports.some((p) => p.poe)) return null;
   const budget = CATALOG[dev.model].poeBudget || 0;
   return h('div', { class: 'card' }, cardHead('PoE 供電'), ctx.live(() => {
-    const rows = dev.ports.filter((p) => p.poe).map((p) => ({ p, e: (state.rt.poe || {})[dev.id + ':' + p.id] })).filter((r) => r.e);
-    const used = rows.reduce((a, r) => a + (r.e.state === 'on' ? r.e.alloc : 0), 0);
+    const rows = poeRows(state, dev).filter((r) => r.e);
+    const used = poeUsed(rows);
     return [
       h('div', { class: 'ubar' + (used / budget > 0.9 ? ' hot' : '') }, h('i', { style: { width: Math.min(100, (used / budget) * 100) + '%' } })),
       h('p', { class: 'tip', text: `預算 ${budget} W，已保留 ${used.toFixed(1)} W，剩 ${(budget - used).toFixed(1)} W。交換器依 PoE 等級先保留上限；Cisco 設備開著 CDP 時會協商出實際用量，保留得比較少。` }),
+      isUpoe(dev) ? note(pseBt(dev) ? 'muted' : 'warn', pseBt(dev) ? '802.3bt 模式：每個埠最多 60 W，認得 Class 5、6 的受電設備。' : '還在 802.3at 模式（出廠的預設）：分級只認得到 Class 4，802.3bt 的設備只拿得到 30 W。CLI 的設定模式下 hw-module switch 1 upoe-plus 才會換成 802.3bt 模式（交換器會斷電重開）。') : null,
       ...rows.map(({ p, e }) => h('div', { class: 'line' }, h('b', { class: 'mono', text: p.label }), h('span', { text: state.devices[e.pd].name }),
-        h('span', { class: 'mono muted', style: { marginLeft: 'auto' }, text: e.state === 'on' ? `Class ${e.cls} · 保留 ${e.alloc.toFixed(1)} W` : e.state === 'denied' ? '預算不夠，拒絕供電' : e.state === 'never' ? 'power inline never' : '沒有供電' }))),
+        h('span', { class: 'mono muted', style: { marginLeft: 'auto' }, text: poePortText(e) }))),
     ];
   }));
 }

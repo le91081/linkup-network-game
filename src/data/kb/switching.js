@@ -155,10 +155,12 @@ export const SWITCHING = [
     see: ['voice-vlan', 'poe'],
   },
   {
-    id: 'poe', t: 'PoE', en: 'Power over Ethernet', cat: 'switching', keys: ['PoE', 'power inline', 'PoE 預算', 'PoE injector'], tags: ['PoE', 'PoE 預算', 'PoE injector'],
+    id: 'poe', t: 'PoE', en: 'Power over Ethernet', cat: 'switching', keys: ['PoE', 'power inline', 'PoE 預算', 'PoE injector', 'PoE++', '802.3bt', 'UPOE', 'upoe-plus'], tags: ['PoE', 'PoE 預算', 'PoE injector', 'UPOE'],
     sum: '交換器透過網路線供電給 AP、IP 電話、攝影機：每個埠依設備的等級保留瓦數，整台交換器有總預算，用完了新接的設備就不供電。',
-    body: ['802.3af 每埠最多 15.4 W，802.3at（PoE+）30 W，802.3bt 更高。Cisco 設備可以用 CDP / LLDP 協商實際需要的瓦數，比依等級保留省。交換器沒有 PoE 的話，用 PoE injector 在中間供電。'],
-    cmd: [{ v: 'Cisco IOS', c: ['show power inline', 'interface Gi0/3', ' power inline never'] }],
+    body: ['802.3af 每埠最多 15.4 W，802.3at（PoE+）30 W，802.3bt 更高。Cisco 設備可以用 CDP / LLDP 協商實際需要的瓦數，比依等級保留省。交換器沒有 PoE 的話，用 PoE injector 在中間供電。',
+      '802.3bt（PoE++）用四對線一起供電：Type 3 每埠 60 W（Class 5、6），Type 4 每埠 90 W（Class 7、8）；Cisco 自己的叫 UPOE（60 W）與 UPOE+（90 W）。等級是受電設備和交換器在通電之前用硬體分級談出來的：交換器只認得到 Class 4 的話（PoE+ 的埠，或還在 802.3at 模式的 UPOE 交換器），802.3bt 的設備就只拿得到 30 W，叫做降級供電 (demotion)。設備有低功率模式的照樣開機，但功能會少（例如基地台關掉 6 GHz 的無線電）；沒有的就開不了機，而交換器那一邊看起來是正常供電。',
+      'Catalyst 9300 的 UPOE 機種出廠是 802.3at 模式，要在設定模式下 hw-module switch 1 upoe-plus 才會換成 802.3bt 模式。這個指令會讓交換器整台斷電重開：接在上面的設備全部斷電，沒有 write memory 的設定也不見了，所以要排在維護時間做。show power inline 的 Class 與 Max 兩欄、show power inline <埠> detail 的 IEEE Class 與 Spare Pair Power 看得出現在是哪一種。'],
+    cmd: [{ v: 'Cisco IOS', c: ['show power inline', 'show power inline Gi1/0/1 detail', 'show power inline upoe-plus', 'interface Gi0/3', ' power inline never', 'hw-module switch 1 upoe-plus'] }],
     see: ['cdp-lldp', 'voice-vlan'],
   },
   {

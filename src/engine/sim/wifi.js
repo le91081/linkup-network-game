@@ -118,7 +118,8 @@ const RATE6 = [2402, 1441, 720];
 const block6 = (ch) => Math.floor((ch - 1) / 32);
 /** 這個 SSID 會不會在 6 GHz 廣播：WPA3 或混合模式（6 GHz 那一邊只用 WPA3） */
 export const on6 = (s) => s.sec === 'wpa3' || s.sec === 'wpa2wpa3';
-export const has6 = (ap) => !!(CATALOG[ap.model] || {}).band6;
+/** 基地台有沒有 6 GHz 的無線電。帶 state 進來問的是「現在有沒有在用」：PoE 只拿到降級的電、跑在低功率模式的基地台會把 6 GHz 關掉 */
+export const has6 = (ap, state) => !!(CATALOG[ap.model] || {}).band6 && !(state && state.rt && state.rt.lowPower && state.rt.lowPower[ap.id]);
 
 // ── 牆面衰減 ──
 // state.walls = [{ id, a: [x, y], b: [x, y], mat }]。每穿過一道牆就少掉一些訊號，5 GHz 穿牆比 2.4 GHz 差
@@ -256,7 +257,7 @@ export function prepWifi(state) {
       if (Math.abs(chOf(a, '2.4GHz') - chOf(b, '2.4GHz')) < 5) bands.push('2.4GHz');
       const A5 = blockOf(chOf(a, '5GHz'), a.rt.width5), B5 = blockOf(chOf(b, '5GHz'), b.rt.width5);
       if (A5.some((c) => B5.includes(c))) bands.push('5GHz');
-      if (has6(a) && has6(b) && block6(+a.wifi.ch6 || 37) === block6(+b.wifi.ch6 || 37)) bands.push('6GHz');
+      if (has6(a, state) && has6(b, state) && block6(+a.wifi.ch6 || 37) === block6(+b.wifi.ch6 || 37)) bands.push('6GHz');
       for (const band of bands) { a.rt.interf.push({ dev: b.id, band }); b.rt.interf.push({ dev: a.id, band }); }
     }
   }
@@ -299,7 +300,7 @@ export function prepWifi(state) {
             if ((w.pass || '') !== s.pass) { why = `無線網路「${s.name}」的密碼錯誤`; return; }
           }
           // 6 GHz：基地台與用戶端都支援、SSID 用 WPA3（用戶端也要會 WPA3）、訊號 -65 dBm 以上就優先用
-          const six = has6(ap) && (CATALOG[d.model] || {}).band6 && on6(s) && caps.includes('wpa3') && rf.rssi6 >= -65;
+          const six = has6(ap, state) && (CATALOG[d.model] || {}).band6 && on6(s) && caps.includes('wpa3') && rf.rssi6 >= -65;
           const band = six ? '6GHz' : rf.band, rssi = six ? rf.rssi6 : rf.rssi;
           const cw = ap.rt.capwap, central = !!(cw && cw.joined && cw.mode === 'local');
           const c = { ap: ap.id, idx, dist, key: +s.vlan > 0 ? +s.vlan : central ? 1 : 'u', isolate: !!s.isolate, sec: s.sec || 'open', rssi, band, walls: rf.walls.map((x) => x.mat), wallDb: rf.db, kv: !!s.kv, ft: !!s.ft, ssid: s.name, portal: s.portal && s.portal.on ? { ...s.portal } : null, rssi5: rf.rssi5, ...(rf.steerable ? { prefer24: true } : {}) };
