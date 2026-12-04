@@ -2,7 +2,10 @@
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
 import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, unreachOf } from '../engine/sim.js';
-import { rttSamples, pingStats, linuxMs, ispRows } from '../engine/latency.js';
+import { rttSamples, ispRows } from '../engine/latency.js';
+import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
+import { snmpAsk, oidOf } from '../engine/snmp.js';
+import { jobOf, jobStop } from './jobs.js';
 import { linkInfo, portSpeed } from '../engine/model.js';
 import { FEC_HOST, fecApplies, fecOper } from '../engine/fec.js';
 import { lookupRoute } from '../engine/sim.js';
@@ -62,7 +65,7 @@ const HELP = [
   '  nmcli device show       每張網卡的位址、閘道、DNS、DHCP 伺服器與租約一次看完',
   '  nmcli connection show [eth0]   連線設定；sudo nmcli connection modify eth0 ipv4.method manual ipv4.addresses <IP/長度> ipv4.gateway <閘道> → sudo nmcli connection up eth0',
   '  sudo dhclient -v eth0   重新向 DHCP 伺服器要一次 IP（看得到 DORA 四個步驟）；sudo dhclient -r eth0 歸還；加 -6 是 DHCPv6',
-  '  ping <IP 或網域>        測試連線（會在場景中播放封包動畫）。-c 次數、-4 / -6 指定 IPv4 或 IPv6',
+  '  ping <IP 或網域>        測試連線（會在場景中播放封包動畫）。一秒送一個，一直送到按 Ctrl+C；-c 次數、-i 間隔、-w 幾秒後結束、-4 / -6',
   '  ping -M do -s 1472 <IP> 送 1472 位元組的資料、設 DF 不可分段：找出路徑上的 MTU（1472 + 28 = 1500；Jumbo Frame 是 8972）',
   '  traceroute <IP 或網域>  顯示封包經過的每一台路由器',
   '  nslookup <網域>         直接向 DNS 伺服器查詢，不經過本機的快取（-type=mx 查郵件伺服器、-type=aaaa 查 IPv6 位址、nslookup <IP> 反查）',
@@ -71,6 +74,7 @@ const HELP = [
   '  curl http(s)://<主機>[:埠]   開網頁：HTTPS 會驗證憑證（-k 略過、-v 看憑證、-I 只看標頭、-L 跟著轉址）',
   '  nc -zv <IP> <埠>        測試某個 TCP 連接埠通不通（telnet <IP> <埠> 也可以）',
   '  ssh <帳號>@<IP>         登入網路設備的命令列（加密）。輸入 exit 登出；telnet <IP> 是明文的，帳號密碼在線路上看得到',
+  '  snmpwalk -v2c -c <community> <IP> [OID]   用 SNMP 問設備（snmpget 問幾個物件、snmpset 改值；OID 例如 system、ifDescr、sysName.0）',
   '  iperf3 -c <IP> [-R]     量測到另一台主機的實際傳輸速率（跑 10 秒；-R 反過來：對方送、這台收，也就是下載的方向）',
   '  date / timedatectl      這台電腦的時間、NTP 同步的狀態（sudo timedatectl set-ntp true 打開自動校時）',
   '  sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   安裝公司的根憑證（ls /etc/ssl/certs 看信任哪些）',
@@ -88,10 +92,11 @@ export function buildTerminal(ctx, body) {
   let hi = hist.length;
   const out = h('div', { class: 'term-out' });
   const input = h('input', { class: 'term-input', spellcheck: 'false', autocomplete: 'off', placeholder: 'ping 192.168.1.1' });
-  let drawPrompt = () => {};
+  let drawPrompt = () => {}, shown = -1;
   const draw = () => {
     out.replaceChildren(...logs.map((l) => h('div', { class: 'tl ' + (l.c || ''), text: l.t || '\u00a0' })));
     out.scrollTop = out.scrollHeight;
+    shown = logs.length;
     drawPrompt();
   };
   const print = (t, c) => logs.push({ t, c });
@@ -249,6 +254,8 @@ export function buildTerminal(ctx, body) {
   };
 
   const run = async (line, chained) => {
+    // 前一個指令（ping）還在跑：真的終端機要先按 Ctrl+C。這裡直接幫忙停掉，再執行新的指令
+    if (!chained) jobStop(app, dev.id);
     if (remote()) { remoteInput(line); draw(); return; }
     // terraform apply 在等 yes / no
     if (dev.tf && (app.tfAsk || {})[dev.id]) { tfAnswer(app, dev, line, print); ctx.commit(false); draw(); return; }
@@ -384,6 +391,8 @@ export function buildTerminal(ctx, body) {
         [`               Local time: ${t.day} ${t.date} ${t.time} CST`, '                Time zone: Asia/Taipei (CST, +0800)', `System clock synchronized: ${off ? 'no' : 'yes'}`, `              NTP service: ${off ? 'inactive' : 'active'}`, '          RTC in local TZ: no'].forEach((x) => print(x, x.includes(': no') && off ? 'warn' : 'pre'));
         if (off) print('  ↳ NTP 沒有開，時間不會自動校正：sudo timedatectl set-ntp true', 'hint');
       }
+    } else if (c === 'snmpget' || c === 'snmpwalk' || c === 'snmpset') {
+      snmpCmd(c, args, line);
     } else if (c === 'ping' || c === 'ping6' || c === 'traceroute' || c === 'traceroute6') {
       pingCmd(c, args, line);
     } else if (c === 'nslookup' || c === 'dig' || c === 'host') {
@@ -1071,23 +1080,75 @@ export function buildTerminal(ctx, body) {
     else print(`  ↳ 第二欄是 TTL（秒）：用戶端會把答案記在快取裡這麼久。${r.auth ? 'flags 裡的 aa 代表這台伺服器就是這個網域的權威伺服器' : '沒有 aa：這台伺服器是幫你去問別人再轉述的（遞迴查詢）'}`, 'hint');
   }
 
+  /**
+   * net-snmp 的 snmpget / snmpwalk / snmpset：
+   *   snmpwalk -v2c -c <community> <IP> [OID]            整個子樹（沒給 OID 就是 mib-2）
+   *   snmpget  -v2c -c <community> <IP> <OID>...          幾個物件
+   *   snmpset  -v2c -c <community> <IP> <OID> <型別> <值>  型別：s 字串、i 整數
+   *   SNMPv3：-v3 -l authPriv -u <使用者> -a SHA -A <認證密碼> -x AES -X <加密密碼>
+   */
+  function snmpCmd(c, args, line) {
+    const op = c.slice(4), o = {}, pos = [];
+    for (let k = 0; k < args.length; k++) {
+      const m = args[k].match(/^-([vculaAxX])(.*)$/);
+      if (m) { o[m[1]] = m[2] !== '' ? m[2] : args[++k]; continue; }
+      if (/^-(O\w*|m|M|r|t)$/.test(args[k])) { if (!args[k].startsWith('-O')) k++; continue; } // 輸出格式、重試次數這些選項：收下來，不影響結果
+      pos.push(args[k]);
+    }
+    const use = op === 'walk' ? 'snmpwalk -v2c -c <community> <IP> [OID]' : op === 'get' ? 'snmpget -v2c -c <community> <IP> <OID>...' : 'snmpset -v2c -c <community> <IP> <OID> <型別 s|i> <值>';
+    const usage = (msg) => { if (msg) print(msg, 'bad'); print(`用法：${use}　（SNMPv3：-v3 -l authPriv -u <使用者> -a SHA -A <認證密碼> -x AES -X <加密密碼>）`, 'warn'); };
+    const ver = String(o.v || '').toLowerCase();
+    if (!ver) return usage('No log handling enabled - using stderr logging');
+    if (!['1', '2c', '3'].includes(ver)) return usage(`Invalid version specified after -v flag: ${o.v}`);
+    const host = pos.shift();
+    if (!host) return usage('No hostname specified.');
+    if (ver !== '3' && o.c == null) return usage('No community name specified.');
+    if (ver === '3' && !o.u) return usage('No securityName specified');
+    const r = resolve(host);
+    if (!r.ok) { print(`snmp${op}: Unknown host (${host})`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+    const req = { op, ip: r.ip, ver: ver === '3' ? 'v3' : 'v2c', community: o.c, user: o.u, auth: o.A || '', priv: o.X || '', oids: [], sets: [] };
+    const bad = (t) => { print(`${t}: Unknown Object Identifier (Sub-id not found: (top) -> ${String(t).replace(/^[\w-]+::/, '').split('.')[0]})`, 'bad'); print('  ↳ 這裡認得 system 與 interfaces 兩組：sysName.0、sysUpTime.0、ifDescr、ifOperStatus、ifAdminStatus.<編號>、ifHCInOctets…，或直接打數字的 OID', 'hint'); };
+    if (op === 'set') {
+      if (!pos.length || pos.length % 3) return usage();
+      for (let k = 0; k < pos.length; k += 3) {
+        const oid = oidOf(pos[k]);
+        if (!oid) return bad(pos[k]);
+        if (!/^[isux]$/.test(pos[k + 1])) { print(`${pos[k]}: Bad variable type (Type of attribute is ${pos[k + 1]}, s 是字串、i 是整數)`, 'bad'); return; }
+        req.sets.push([oid, pos[k + 1], pos[k + 2]]);
+      }
+    } else {
+      if (op === 'get' && !pos.length) return usage('Missing object name');
+      for (const t of pos) { const oid = oidOf(t); if (!oid) return bad(t); req.oids.push(oid); }
+    }
+    const a = snmpAsk(st(), dev.id, req);
+    app.showTrace(`${dev.name}> ${line}`, [...r.log, ...a.res.log], [...r.hops, ...a.res.hops], a.res);
+    for (const l of a.lines) print(l, a.ok ? 'pre' : 'bad');
+    if (a.why) print('  ↳ ' + a.why, 'hint');
+    if (!a.ok && /^Timeout/.test(a.lines[0]) && ver !== '3') print('  ↳ SNMP v1 / v2c 的 community 不對、來源不在允許的清單裡，設備都是直接丟掉、什麼都不回：從這一端看起來和「不通」一模一樣', 'hint');
+    if (a.changed) { print(`  ↳ ${st().devices[a.dev].name} 的設定被改掉了：SNMP 的 SET 不用登入，知道 RW 的 community 就能改`, 'hint'); ctx.commit(false); }
+  }
+
   /** ping（iputils）與 traceroute。ping -M do -s 1472 <IP>：-s 是資料的大小（IP 封包再多 28 位元組），-M do 設 DF 不可分段 */
   function pingCmd(c, args, line) {
     const trace = c.startsWith('trace');
-    const takes = ['-s', '-c', '-M', '-W', '-i', '-t', '-I', '-w', '-m', '-q', '-f'];
-    let target = '', data = null, df = false, badSize = null, count = 4;
+    const takes = ['-s', '-c', '-M', '-W', '-i', '-t', '-I', '-w', '-m'];
+    let target = '', data = null, df = false, badSize = null, count = null, every = 1, limit = null, bad = null;
     for (let k = 0; k < args.length; k++) {
       const x = args[k];
       if (takes.includes(x)) {
         const v = args[++k];
         if (x === '-s') { data = +v; if (!(Number.isInteger(data) && data >= 0 && data <= 65507)) badSize = v; }
         if (x === '-M') df = v === 'do';
-        if (x === '-c' && +v >= 1) count = Math.min(10, Math.floor(+v));
+        if (x === '-c') { if (Number.isInteger(+v) && +v >= 1) count = +v; else bad = `ping: invalid argument: '${v ?? ''}': out of range: 1 <= value <= 9223372036854775807`; }
+        if (x === '-i') { if (+v >= 0.2) every = +v; else bad = +v >= 0 ? 'ping: cannot flood; minimal interval allowed for user is 200ms' : `ping: invalid argument: '${v ?? ''}'`; }
+        if (x === '-w') { if (+v >= 1) limit = +v; else bad = `ping: invalid argument: '${v ?? ''}': out of range: 0 <= value <= 2147483`; }
         continue;
       }
       if (!x.startsWith('-') && !target) target = x;
     }
+    const quiet = args.includes('-q');
     if (badSize != null) { print(`ping: invalid argument: '${badSize}': out of range: 0 <= value <= 65507`, 'bad'); return; }
+    if (bad && !trace) { print(bad, 'bad'); return; }
     const dataLen = data ?? 56, numeric = args.includes('-n');
     // 用名稱連線：電腦有全域的 IPv6 位址、名稱又有 AAAA 時優先用 IPv6（-4 / -6 可以指定）
     const fam = args.includes('-4') ? 4 : args.includes('-6') || c.endsWith('6') ? 6 : 0;
@@ -1095,23 +1156,32 @@ export function buildTerminal(ctx, body) {
     const r6 = named && fam !== 4 && st().v6 && (fam === 6 || dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.length)) ? resolveName(st(), dev.id, target, 0, { type: 'AAAA' }) : null;
     const ms3 = (list) => list.map((v) => `${v.toFixed(3)} ms`).join('  ');
     const row = (n, text, cls) => print(`${String(n).padStart(2)}  ${text}`, cls);
-    const stat = (name, got, res, t, errs) => {
-      print('');
-      print(`--- ${name} ping statistics ---`);
-      print(`${count} packets transmitted, ${got} received, ${errs ? `+${count} errors, ` : ''}${Math.round((1 - got / count) * 100)}% packet loss, time ${(count - 1) * 1001 + 2}ms`, got === count ? '' : 'bad');
-      if (res.ok) print(`rtt min/avg/max/mdev = ${[t.min, t.avg, t.max, t.mdev].map((v) => v.toFixed(3)).join('/')} ms`);
-      if (!res.ok) print('  ↳ ' + res.reason, 'hint');
+    // ping：送第一個封包（場景裡播這一個的動畫），之後照模擬時鐘一秒一個（ui/jobs.js），到 Ctrl+C、送滿 -c 或 -w 的期限為止
+    const start = (spec, head, pre, note) => {
+      const job = pingStart(st(), dev.id, { ...spec, size: dataLen, df, count, every, limit, quiet });
+      const first = pingStep(st(), job);
+      app.showTrace(`${dev.name}> ${line}`, [...pre.log, ...first.res.log], [...pre.hops, ...first.res.hops], first.res);
+      if (note) print(note, 'hint');
+      if (first.fatal) { for (const l of first.lines) print(l.t, l.c); print('  ↳ ' + first.res.reason, 'hint'); return; }
+      print(head);
+      for (const l of first.lines) print(l.t, l.c);
+      if (pingOver(st(), job)) { for (const l of pingEnd(job)) print(l.t, l.c); return; }
+      (app.jobs ||= {})[dev.id] = job;
+      if (!count && !limit && !app.pingTold) { app.pingTold = true; print('  ↳ ping 會一直送到按 Ctrl+C 為止（真的終端機也是）；只要送幾個就加 -c，例如 ping -c 4 8.8.8.8。它在跑的時候可以去改別台設備，回來看哪幾個封包掉了', 'hint'); }
+      if (app.paused) print('  ↳ 模擬時間暫停中：按上方的繼續，下一個封包才會送出去', 'hint');
     };
-    if (!target) { print(trace ? '用法：traceroute <IP 或網域>' : '用法：ping [-c 次數] [-4 | -6] <IP 或網域>', 'warn'); return; }
+    if (!target) { print(trace ? '用法：traceroute <IP 或網域>' : '用法：ping [-c 次數] [-i 間隔] [-w 期限] [-4 | -6] <IP 或網域>', 'warn'); return; }
     if (named && fam === 6 && !(r6 && r6.ok)) { print(`${trace ? target : 'ping'}: ${trace ? 'Name or service not known' : `${target}: Name or service not known`}`, 'bad'); print('  ↳ ' + (r6 ? r6.reason : '這台電腦沒有 IPv6'), 'hint'); return; }
     if (target.includes(':') || (r6 && r6.ok)) {
       // ── IPv6 ──
       const d6 = r6 && r6.ok ? r6.ip6 : parseIp6(target);
       if (d6 == null) { print(`${trace ? 'traceroute' : 'ping'}: ${target}: Name or service not known`, 'bad'); print('  ↳ IPv6 位址的格式不正確', 'hint'); return; }
-      const res = transact6(st(), dev.id, d6), a6 = fmtIp6(d6);
+      const a6 = fmtIp6(d6), why6 = r6 && r6.ok && fam !== 6 ? `  ↳ ${target} 有 AAAA 記錄，這台電腦也有 IPv6 位址，所以用 IPv6；要用 IPv4 請加 -4` : '';
+      if (!trace) { start({ fam: 6, dst: d6, name: named ? target : a6 }, `PING ${named ? target : a6}(${a6}) ${dataLen} data bytes`, r6 || { log: [], hops: [] }, why6); return; }
+      const res = transact6(st(), dev.id, d6);
       app.showTrace(`${dev.name}> ${line}`, [...(r6 ? r6.log : []), ...res.log], [...(r6 ? r6.hops : []), ...res.hops], res);
-      if (r6 && r6.ok && fam !== 6) print(`  ↳ ${target} 有 AAAA 記錄，這台電腦也有 IPv6 位址，所以用 IPv6；要用 IPv4 請加 -4`, 'hint');
-      if (trace) {
+      if (why6) print(why6, 'hint');
+      {
         print(`traceroute to ${named ? target : a6} (${a6}), 30 hops max, 80 byte packets`);
         const cols = (dv) => ms3(rttSamples(st(), res, 3, 74, dv));
         res.l3.forEach((x, n) => row(n + 1, `${numeric ? fmtIp6(x.ip6) : `${fmtIp6(x.ip6)} (${fmtIp6(x.ip6)})`}  ${cols(x.dev)}  （${st().devices[x.dev].name}）`));
@@ -1119,24 +1189,17 @@ export function buildTerminal(ctx, body) {
         else { row(res.l3.length + 1, '* * *', 'bad'); print('  ↳ ' + res.reason, 'hint'); }
         return;
       }
-      print(`PING ${named ? target : a6}(${a6}) ${dataLen} data bytes`);
-      const t = pingStats(st(), res, count, dataLen + 62);
-      for (let n = 1; n <= count; n++) {
-        if (res.ok) print(`${dataLen + 8} bytes from ${a6}: icmp_seq=${n} ttl=${64 - res.l3.length} time=${linuxMs(t.list[n - 1])} ms`, 'ok');
-        else if (res.phase !== 'reply' && !res.silent && res.failDev === dev.id) print(`From ${a6} icmp_seq=${n} Destination unreachable: Address unreachable`, 'bad');
-      }
-      stat(named ? target : a6, res.ok ? count : 0, res, t, false);
-      return;
     }
     // ── IPv4 ──
     const r = resolve(target);
     if (!r.ok) { print(`${trace ? target : 'ping: ' + target}: ${/逾時|沒有回應|連不到|失敗/.test(r.reason || '') ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
-    const res = transact(st(), dev.id, { proto: 'icmp', dst: r.ip, ...(trace ? {} : { size: dataLen + 28, ...(df ? { df: true } : {}) }) });
     const ip = fmtIp(r.ip), isName = target !== ip;
+    if (!trace) { start({ fam: 4, dst: r.ip, name: target }, `PING ${target} (${ip}) ${dataLen}(${dataLen + 28}) bytes of data.`, r); return; }
+    const res = transact(st(), dev.id, { proto: 'icmp', dst: r.ip });
     app.showTrace(`${dev.name}> ${line}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
     const unr = unreachOf(st(), dev.id, res);
-    const out = lookupRoute(dev, r.ip), mine = out && out.iface && out.iface.rt ? out.iface.rt.ip : null;
-    if (trace) {
+    const out = lookupRoute(dev, r.ip);
+    {
       print(`traceroute to ${target} (${ip}), 30 hops max, 60 byte packets`);
       const gw = out && out.iface && out.iface.rt ? out.iface.rt.gw : null;
       // Ubuntu 會把預設閘道顯示成 _gateway；其他的站沒有反解，名稱就是位址
@@ -1156,21 +1219,7 @@ export function buildTerminal(ctx, body) {
         print('  ↳ ' + res.reason, 'hint');
       }
       if (far.length > 1) print(`  ↳ 第 ${first}–${first + far.length - 1} 站在網際網路上：業者與上游骨幹的路由器。100.64.x.x 是電信業者內部共用的位址（RFC 6598），「* * *」是那一站不回應 traceroute — 都很常見，不代表不通`, 'hint');
-      return;
     }
-    if (mine == null && !res.ok && res.failDev === dev.id) { print('ping: connect: Network is unreachable', 'bad'); print('  ↳ ' + res.reason, 'hint'); return; }
-    print(`PING ${target} (${ip}) ${dataLen}(${dataLen + 28}) bytes of data.`);
-    const t = pingStats(st(), res, count, dataLen + 42);
-    t.list[0] += res.hops.filter((x) => x.wave).length * 0.5; // 第一個封包要先等 ARP 的回答，所以比較慢
-    let errs = false;
-    for (let n = 1; n <= count; n++) {
-      if (res.ok) print(`${dataLen + 8} bytes from ${isName ? `${target} (${ip})` : ip}: icmp_seq=${n} ttl=${res.rttl ?? 64 - res.l3.length} time=${linuxMs(t.list[n - 1])} ms`, 'ok');
-      else if (res.dfLocal) { errs = true; print(`ping: local error: message too long, mtu=${res.dfLocal}`, 'bad'); }
-      else if (res.ptb) { errs = true; print(`From ${fmtIp(res.ptb.from)} icmp_seq=${n} Frag needed and DF set (mtu = ${res.ptb.mtu})`, 'bad'); }
-      else if (unr) { errs = true; print(`From ${fmtIp(unr.from)} icmp_seq=${n} ${unr.code === 'A' ? 'Packet filtered' : unr.code === 'N' ? 'Destination Net Unreachable' : 'Destination Host Unreachable'}`, 'bad'); }
-      else if (res.phase !== 'reply' && !res.silent && res.failDev === dev.id && mine != null) { errs = true; print(`From ${fmtIp(mine)} icmp_seq=${n} Destination Host Unreachable`, 'bad'); }
-    }
-    stat(target, res.ok ? count : 0, res, t, errs);
   }
 
   /** curl：HTTP 會跟著 301 轉到 HTTPS（加 -L）、HTTPS 會驗證憑證（-k 略過）、-I 只看標頭、-v 看 TLS 的細節 */
@@ -1261,6 +1310,12 @@ export function buildTerminal(ctx, body) {
   }
 
   input.addEventListener('keydown', (e) => {
+    // Ctrl+C：停掉正在跑的指令（ping），印出統計；沒有東西在跑就和 bash 一樣丟掉這一行。選了一段字的時候留給瀏覽器複製
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && !remote()) {
+      const picked = String(window.getSelection ? window.getSelection() : '') || input.selectionStart !== input.selectionEnd;
+      if (jobOf(app, dev.id)) { e.preventDefault(); jobStop(app, dev.id); draw(); return; }
+      if (!picked) { e.preventDefault(); print(`${PS} ${input.value}^C`, 'cmd'); input.value = ''; draw(); return; }
+    }
     if (escLine(e, input)) return;
     const r = remote();
     if (e.key === 'Enter') {
@@ -1305,12 +1360,14 @@ export function buildTerminal(ctx, body) {
   drawPrompt = () => {
     const r = remote();
     const sec = !!(r && r.sess && r.sess.pending && r.sess.pending.secret);
-    promptEl.textContent = !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS) : r.stage === 'key' ? '(yes/no)?' : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess.prompt();
+    const busy = !r && !!jobOf(app, dev.id); // 指令還在跑：沒有提示字元
+    promptEl.textContent = busy ? '' : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS) : r.stage === 'key' ? '(yes/no)?' : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess.prompt();
     input.type = r && (r.stage === 'pass' || sec) ? 'password' : 'text';
-    input.placeholder = r ? '' : 'ping 192.168.1.1';
+    input.placeholder = busy ? 'Ctrl+C 停止' : r ? '' : 'ping 192.168.1.1';
   };
   // 沒有在打字的時候，設備那一端也可能因為閒置太久而把連線切掉
   app.refreshers.push(() => {
+    if (logs.length !== shown) draw(); // 還在跑的 ping 又印了幾行（ui/jobs.js）
     const r = remote();
     if (!r || r.stage !== 'shell') return;
     const a = remoteAlive(st(), r.conn);

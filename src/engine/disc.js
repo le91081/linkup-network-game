@@ -74,7 +74,8 @@ function lldpCaps(d) {
 }
 const longName = (s) => String(s).replace(/^Gi(?=\d)/, 'GigabitEthernet').replace(/^Te(?=\d)/, 'TenGigabitEthernet').replace(/^Eth(?=\d)/, 'Ethernet');
 
-function versionOf(d) {
+/** CDP 通告裡的版本字串；SNMP 的 sysDescr 也是這一串 */
+export function versionOf(d) {
   const v = (d.fw && d.fw.ver) || '';
   if (isPhone(d)) return CATALOG[d.model].vendor === 'Cisco' ? 'sip88xx.14-2-1-0101-27' : 'Yealink SIP-T54W 96.86.0.70';
   if (PLATFORM[d.model] === 'n9k') return `Cisco Nexus Operating System (NX-OS) Software, Version ${v || '10.3(4a)'}`;

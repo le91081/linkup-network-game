@@ -4904,6 +4904,14 @@ console.log('\nSCP：copy running-config scp://帳號@伺服器/檔名');
   ok(/Password:/.test(out) && /bytes copied in/.test(out) && srv.files['hq.cfg'] && srv.files['hq.cfg'].kind === 'config', '密碼另外問；設定檔傳到伺服器（kind config）');
   ok(/Permission denied/.test(H('copy running-config scp://backup@10.1.0.10/x.cfg', '', 'wrong')), '密碼錯：Permission denied');
   ok(/Destination username/.test(H('copy running-config scp://10.1.0.10/y.cfg', '')), '網址裡沒有帳號：問完檔名再問 Destination username');
+  // SFTP 和 SCP 一樣走 SSH（TCP 22）、用同一組帳號
+  const H2 = cli(s, 'hq');
+  H2('enable');
+  const sf = H2('copy running-config sftp://backup@10.1.0.10/hq-sftp.cfg', '', 'Backup#2026');
+  ok(/Password:/.test(sf) && /bytes copied in/.test(sf) && srv.files['hq-sftp.cfg'] && srv.files['hq-sftp.cfg'].kind === 'config', 'SFTP：copy running-config sftp://帳號@伺服器/檔名');
+  ok(/Permission denied/.test(H2('copy running-config sftp://backup@10.1.0.10/z.cfg', '', 'wrong')) && !srv.files['z.cfg'], 'SFTP 密碼錯：Permission denied');
+  const back = H2('copy sftp://backup@10.1.0.10/hq-sftp.cfg flash:', '', 'Backup#2026');
+  ok(/bytes copied in/.test(back), 'SFTP 抓回 flash：' + back.split('\n').pop());
 }
 
 console.log('\n隱藏 SSID 與 MAC 過濾');
@@ -9747,6 +9755,89 @@ console.log('\nUCS 的維運：備份與 Password Encryption Key、Auto Install 
   const s1 = C.LEVELS[0].setup(), s2 = LEVELS[0].setup();
   if (JSON.stringify(s1.devices) !== JSON.stringify(s2.devices)) fail('catalog.js 的 setup 要套上前任管理員的設定（levelDefaults）');
   console.log(`關卡清單：${want.chapters.length} 章、${want.levels.length} 關、${Object.keys(want.files).length} 個檔案、${want.levels.filter((l) => l.canDrill).length} 關可以演練；catalog.js 延遲載入 ✔`);
+}
+
+// ── snmpget / snmpwalk / snmpset：system 與介面的物件；RO 的 community 不能寫，RW 的可以把介面關掉 ──
+console.log('\nSNMP 的 MIB 查詢');
+{
+  const { snmpAsk, oidOf, timeticks } = await import('../src/engine/snmp.js');
+  const lv = LEVELS.find((l) => l.id === 'l43');
+  const s = lv.setup(); recompute(s);
+  const sw = s.devices.core, ip = sw.ifaces.find((i) => i.rt.ip != null).rt.ip;
+  Object.assign(sw.mgmt, { snmp: 'v2c', community: 'public' });
+  recompute(s);
+  const ask = (op, community, oids, sets = []) => snmpAsk(s, 'nms', { op, ip, ver: 'v2c', community, oids: oids.map(oidOf), sets: sets.map(([o, t, v]) => [oidOf(o), t, v]) });
+  const sys = ask('walk', 'public', ['system']).lines;
+  if (sys.length !== 7 || sys[4] !== 'SNMPv2-MIB::sysName.0 = STRING: SW-Core' || !/^DISMAN-EVENT-MIB::sysUpTimeInstance = Timeticks: \(\d+\) /.test(sys[2])) fail('snmpwalk system：' + sys.join(' | '));
+  else console.log('  ✔ snmpwalk system → ' + sys[4]);
+  if (timeticks(273600) !== '(27360000) 3 days, 4:00:00.00' || timeticks(83.45) !== '(8345) 0:01:23.45') fail('Timeticks 的寫法：' + timeticks(273600) + ' / ' + timeticks(83.45));
+  if (oidOf('IF-MIB::ifDescr.2') !== '1.3.6.1.2.1.2.2.1.2.2' || oidOf('.1.3.6.1.2.1.1.5.0') !== oidOf('sysName.0') || oidOf('noSuchThing.0') !== null) fail('OID 的名稱對照');
+  const got = ask('get', 'public', ['ifDescr.1', 'ifDescr.99', '.1.3.6.1.4.1.9.2.1.58.0']).lines;
+  if (got[0] !== 'IF-MIB::ifDescr.1 = STRING: GigabitEthernet0/1' || got[1] !== 'IF-MIB::ifDescr.99 = No Such Instance currently exists at this OID' || got[2] !== 'SNMPv2-SMI::enterprises.9.2.1.58.0 = No Such Object available on this agent at this OID') fail('snmpget：' + got.join(' | '));
+  else console.log('  ✔ snmpget：沒有的實例 / 沒有的物件各有各的說法');
+  const wrong = ask('walk', 'guess', ['system']);
+  if (wrong.ok || wrong.lines[0] !== 'Timeout: No Response from 10.0.50.2') fail('community 不對應該只是逾時：' + wrong.lines.join(' | '));
+  else console.log('  ✔ community 不對 → ' + wrong.lines[0]);
+  const ro = ask('set', 'public', [], [['sysLocation.0', 's', 'Rack 12']]);
+  if (ro.ok || ro.lines[1] !== 'Reason: noAccess' || sw.mgmt.location) fail('RO 的 community 不該寫得進去：' + ro.lines.join(' | '));
+  else console.log('  ✔ RO 的 community 做 SET → ' + ro.lines[1]);
+  sw.mgmt.snmpRw = true;
+  if (ask('set', 'public', [], [['sysUpTime.0', 'i', '5']]).lines[1] !== 'Reason: notWritable (That object does not support modification)') fail('唯讀的物件應該是 notWritable');
+  // 一次寫兩個，其中一個的值不合法：兩個都不生效
+  const half = ask('set', 'public', [], [['ifAlias.2', 's', 'uplink'], ['ifAdminStatus.2', 'i', '7']]);
+  if (half.ok || !/^Reason: wrongValue/.test(half.lines[1]) || sw.sw.ports['Gi0/2'].desc) fail('SET 有一個不合法時整個請求都不該生效：' + half.lines.join(' | '));
+  const done = ask('set', 'public', [], [['ifAlias.2', 's', 'uplink'], ['ifAdminStatus.2', 'i', '2']]);
+  if (!done.ok || !done.changed || done.lines[1] !== 'IF-MIB::ifAdminStatus.2 = INTEGER: down(2)' || !sw.sw.ports['Gi0/2'].shut || sw.sw.ports['Gi0/2'].desc !== 'uplink') fail('RW 的 community 應該能把介面關掉：' + done.lines.join(' | '));
+  else console.log('  ✔ RW 的 community：' + done.lines[1]);
+  recompute(s);
+  if (s.rt.links['core:Gi0/2']) fail('ifAdminStatus 設成 down 之後那個埠應該沒有燈號');
+}
+
+// ── 持續的 ping：每一個封包用當下的狀態走一次；統計照實際送出與收到的個數 ──
+console.log('\n持續的 ping');
+{
+  const { pingStart, pingStep, pingDue, pingOver, pingEnd } = await import('../src/engine/pingjob.js');
+  const lv = LEVELS.find((l) => l.id === 'l05');
+  const s = lv.setup(); lv.solve(s); recompute(s);
+  const dst = parseIp('8.8.8.8'), text = (x) => x.lines.map((l) => l.t).join('\n');
+  const job = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8' });
+  const p1 = pingStep(s, job);
+  if (!/^64 bytes from 8\.8\.8\.8: icmp_seq=1 ttl=\d+ time=[\d.]+ ms$/.test(text(p1))) fail('ping 的第一個封包：' + text(p1));
+  if (pingDue(s, job) !== 0) fail('同一秒不該再送第二個封包');
+  advance(s, 1);
+  if (pingDue(s, job) !== 1) fail('過了一秒應該再送一個');
+  if (!/icmp_seq=2 /.test(text(pingStep(s, job)))) fail('第二個封包的序號');
+  // 跑到一半把 NAT 關掉兩秒：那兩個封包沒有回來，原因只說一次
+  s.devices.rt.ifaces[0].nat = false; advance(s, 2);
+  const lost = [pingStep(s, job), pingStep(s, job)];
+  if (pingDue(s, job) !== 0 || lost.some((x) => x.res.ok)) fail('NAT 關掉之後 ping 還通');
+  if (!/↳/.test(text(lost[0])) || text(lost[1]) !== '') fail('不通的原因應該只說一次：' + JSON.stringify(lost.map(text)));
+  s.devices.rt.ifaces[0].nat = true; advance(s, 1);
+  if (!/icmp_seq=5 /.test(text(pingStep(s, job)))) fail('修好之後第五個封包應該回來');
+  const end = pingEnd(job).map((l) => l.t);
+  if (end[2] !== '5 packets transmitted, 3 received, 40% packet loss, time 4006ms' || !/^rtt min\/avg\/max\/mdev = /.test(end[3])) fail('ping 的統計：' + end.join(' | '));
+  else console.log('  ✔ 跑到一半斷兩秒 → ' + end[2]);
+  // -c 2：送滿就結束，時間過再久也不會多送
+  const c2 = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', count: 2 });
+  pingStep(s, c2);
+  if (pingOver(s, c2)) fail('-c 2 送一個就結束了');
+  advance(s, 5);
+  if (pingDue(s, c2) !== 1) fail('-c 2 過了五秒應該只欠一個');
+  pingStep(s, c2);
+  if (!pingOver(s, c2) || pingEnd(c2)[2].t !== '2 packets transmitted, 2 received, 0% packet loss, time 1003ms') fail('-c 2 的統計');
+  else console.log('  ✔ -c 2 送滿就結束');
+  // -w 3：期限到了就結束；-i 0.5：一秒兩個
+  const w3 = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', limit: 3, every: 0.5 });
+  pingStep(s, w3); advance(s, 3);
+  if (pingDue(s, w3) !== 6) fail('-i 0.5 過了三秒應該欠 6 個，實際 ' + pingDue(s, w3));
+  for (let k = pingDue(s, w3); k > 0; k--) pingStep(s, w3);
+  if (!pingOver(s, w3)) fail('-w 3 的期限到了卻沒有結束'); else console.log('  ✔ -w 的期限、-i 的間隔');
+  // 沒有預設閘道：第一個封包就送不出去，ping 直接結束
+  for (const i of s.devices['pc-1'].ifaces) Object.assign(i, { mode: 'static', ip: '192.168.10.50', mask: '255.255.255.0', gateway: '' });
+  recompute(s);
+  const no = pingStep(s, pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8' }));
+  if (!no.fatal || text(no) !== 'ping: connect: Network is unreachable') fail('沒有路由時應該是 Network is unreachable：' + text(no));
+  else console.log('  ✔ 沒有預設閘道 → ' + text(no));
 }
 
 // ── 題庫與證照對照表的資料檢查 ──

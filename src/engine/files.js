@@ -155,13 +155,13 @@ const WRITE = { c2960cx: 2_200_000, isr4300: 28_000_000, cat9k: 45_000_000, n9k:
 
 /**
  * 和 TFTP / FTP 伺服器之間傳一個檔案。
- * o: { proto: 'tftp' | 'ftp', server（IP 數值）, file, dir: 'get' | 'put', bytes（put 的大小）, user, pass, blksize, put（要寫入的檔案物件） }
+ * o: { proto: 'tftp' | 'ftp' | 'scp' | 'sftp', server（IP 數值）, file, dir: 'get' | 'put', bytes（put 的大小）, user, pass, blksize, put（要寫入的檔案物件） }
  * 回傳 { ok, err（IOS 風格的錯誤原因）, reason（說明）, res（給動畫用）, secs, bytes, file（get 到的檔案）, srv（伺服器設備） }
  */
 export function transfer(state, devId, o) {
   const d = state.devices[devId];
-  const tftp = o.proto === 'tftp', scp = o.proto === 'scp';
-  // SCP 走 SSH（TCP 22）：帳號、密碼與檔案內容都加密了，擷取只看得到 Encrypted packet
+  const tftp = o.proto === 'tftp', scp = o.proto === 'scp' || o.proto === 'sftp';
+  // SCP 與 SFTP 都走 SSH（TCP 22）：帳號、密碼與檔案內容都加密了，擷取只看得到 Encrypted packet
   const data = tftp ? { kind: 'tftp', op: o.dir === 'get' ? 'RRQ' : 'WRQ', file: o.file } : scp ? { kind: 'out' } : { kind: 'ftp', user: o.user || 'anonymous', pass: o.pass || '', cmd: `${o.dir === 'get' ? 'RETR' : 'STOR'} ${o.file}` };
   // ip tftp | ftp source-interface：從那個介面（和它的 VRF，例如帶外管理埠的 Mgmt-vrf）送出去
   const res = transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : scp ? 22 : 21, data, ...mgmtSpec(d, tftp ? 'tftp' : scp ? 'scp' : 'ftp') });
@@ -169,7 +169,7 @@ export function transfer(state, devId, o) {
   if (!res.ok) return fail(tftp ? 'Timed out' : /拒絕/.test(res.reason) ? 'Connection refused' : 'Timed out', res.reason);
   const srv = state.devices[res.responder];
   if (scp && !srv.files) return fail('Connection refused', `${srv.name} 有 SSH，但不是放檔案的伺服器（沒有開 SCP / SFTP 伺服器的角色）`);
-  if (scp && !(srv.ftpUsers || []).some((u) => u.user === o.user && u.pass === o.pass)) return fail('Permission denied', `${srv.name} 的 SSH 帳號或密碼錯誤（scp://帳號@伺服器/檔名；密碼會另外問）`);
+  if (scp && !(srv.ftpUsers || []).some((u) => u.user === o.user && u.pass === o.pass)) return fail('Permission denied', `${srv.name} 的 SSH 帳號或密碼錯誤（${o.proto}://帳號@伺服器/檔名；密碼會另外問）`);
   if (!tftp && !scp) {
     const users = srv.ftpUsers || [];
     if (!users.some((u) => u.user === o.user && u.pass === o.pass)) return fail('Not logged in', `${srv.name} 的 FTP 帳號或密碼錯誤${o.user ? '' : '（還沒有設定 FTP 帳號：ip ftp username / ip ftp password，或寫在網址裡 ftp://帳號:密碼@伺服器/檔名）'}`);

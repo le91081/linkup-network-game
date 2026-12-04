@@ -41,8 +41,8 @@ test('Jumbo Frame：ping -M do -s 找出 MTU、giants、2960 要存檔重新開�
   await tab(page, '終端機');
   let o = await outOf(page, 'ping -M do -s 1472 10.0.50.20');
   expect(o).toContain('1480 bytes from 10.0.50.20: icmp_seq=1 ttl=64');
-  o = await outOf(page, 'ping -M do -s 8972 10.0.50.20');
-  expect(o).toContain('4 packets transmitted, 0 received, 100% packet loss');
+  o = await outOf(page, 'ping -c 1 -M do -s 8972 10.0.50.20');
+  expect(o).toContain('1 packets transmitted, 0 received, 100% packet loss');
   expect(o).toContain('giant');
   o = await outOf(page, 'ping -M do -s 9000 10.0.50.20');
   expect(o).toContain('ping: local error: message too long, mtu=9000');
@@ -80,9 +80,9 @@ test('PMTUD 黑洞：ping 回「需要分段」、ACL 擋掉 ICMP、在介面上
   await open(page, 'l76');
   await clickDevice(page, 'pc');
   await tab(page, '終端機');
-  let o = await outOf(page, 'ping -M do -s 1472 10.1.20.10');
+  let o = await outOf(page, 'ping -c 1 -M do -s 1472 10.1.20.10');
   expect(o).toMatch(/From 10\.2\.0\.1 icmp_seq=1 Frag needed and DF set \(mtu = \d+\)/);
-  expect(o).toContain('4 packets transmitted, 0 received, +4 errors, 100% packet loss');
+  expect(o).toContain('1 packets transmitted, 0 received, +1 errors, 100% packet loss');
   o = await outOf(page, 'curl -k https://10.1.20.10');
   expect(o).toContain('PMTUD 黑洞');
   // 總公司的核心：伺服器網段的 ACL 擋掉了所有 ICMP

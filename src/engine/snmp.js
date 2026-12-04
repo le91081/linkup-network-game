@@ -5,12 +5,13 @@
 //               location、contact；FortiGate 另外要 snmpAgent（config system snmp sysinfo 的 status enable）
 // 網管伺服器：  d.nms = { targets: [{ ip, ver, community, user, auth, priv }] }，services 裡有 UDP 162（接收 Trap）
 // 結果：        state.dyn.nms[伺服器][目標 IP] = { ok, why, t, sys, ifs, hist }，以及 state.dyn.nms[伺服器].traps
-import { transact } from './sim.js';
+import { transact, ifaceMac, macOf } from './sim.js';
 import { counters } from './wire.js';
-import { linkInfo } from './model.js';
+import { linkInfo, portSpeed } from './model.js';
 import { parseIp, parseCidr, netOf, fmtIp } from './ip.js';
-import { uptimeOf } from './ops.js';
+import { uptimeOf, longIf } from './ops.js';
 import { isIos } from './ios.js';
+import { versionOf } from './disc.js';
 
 export const POLL = 60; // 網管伺服器每 60 秒輪詢一次
 const HIST = 30;
@@ -142,7 +143,156 @@ export function flushTraps(state) {
   }
 }
 
+// ───────────────────────── MIB：snmpget / snmpwalk / snmpset（主機上的 net-snmp） ─────────────────────────
+// 代理回答 system 群組、ifTable 與 ifXTable。可以寫的只有 sysContact、sysName、sysLocation、ifAlias（介面的 description）
+// 與 ifAdminStatus（把介面關掉 / 打開）：RW 的 community 被猜到，對方不用登入就能把你的介面關掉。
+
+const SYS = '1.3.6.1.2.1.1', IFN = '1.3.6.1.2.1.2.1', IFT = '1.3.6.1.2.1.2.2.1', IFX = '1.3.6.1.2.1.31.1.1.1';
+/** net-snmp 印 Timeticks 的寫法：(百分之一秒) 幾天, 時:分:秒.xx */
+export function timeticks(secs) {
+  const t = Math.round(secs * 100), d = Math.floor(t / 8640000), r = t % 8640000;
+  const p2 = (n) => String(n).padStart(2, '0');
+  const hms = `${Math.floor(r / 360000)}:${p2(Math.floor((r % 360000) / 6000))}:${p2(Math.floor((r % 6000) / 100))}.${p2(r % 100)}`;
+  return `(${t}) ${d ? `${d} day${d > 1 ? 's' : ''}, ` : ''}${hms}`;
+}
+const cmpOid = (a, b) => {
+  const x = a.split('.'), y = b.split('.');
+  for (let k = 0; k < Math.max(x.length, y.length); k++) { const d = (+x[k] || 0) - (+y[k] || 0) || (x[k] == null ? -1 : y[k] == null ? 1 : 0); if (d) return d; }
+  return 0;
+};
+const portShut = (d, pid) => !!(d.sw && d.sw.ports[pid] && d.sw.ports[pid].shut) || d.ifaces.some((i) => i.shut && i.bind.t === 'port' && i.bind.port === pid);
+/** 介面的 description 存在哪裡：交換埠的設定，或綁在這個埠上的第三層介面 */
+const descHost = (d, pid) => (d.sw && d.sw.ports[pid]) || d.ifaces.find((i) => i.bind.t === 'port' && i.bind.port === pid) || null;
+
+/** 這台設備的代理看得到的每一個物件，照 OID 排好：[{ oid, name, type, val, set }]（set：可以寫的物件，傳回錯誤訊息或 null） */
+export function mibRows(state, d) {
+  const w = walk(state, d), m = d.mgmt, rows = [];
+  const add = (oid, name, type, val, set) => rows.push({ oid, name, type, val, ...(set ? { set } : {}) });
+  const str = (obj, key) => (t, v) => { if (t !== 's') return 'wrongType'; if (v) obj[key] = v; else delete obj[key]; return null; };
+  const ent = isIos(d) ? '9.1' : d.kind === 'firewall' ? '12356.101.1' : '8072.3.2.10';
+  add(SYS + '.1.0', 'SNMPv2-MIB::sysDescr.0', 'STRING', isIos(d) ? versionOf(d) : w.sys.descr);
+  add(SYS + '.2.0', 'SNMPv2-MIB::sysObjectID.0', 'OID', 'SNMPv2-SMI::enterprises.' + ent);
+  add(SYS + '.3.0', 'DISMAN-EVENT-MIB::sysUpTimeInstance', 'Timeticks', timeticks(w.sys.uptime));
+  add(SYS + '.4.0', 'SNMPv2-MIB::sysContact.0', 'STRING', w.sys.contact, str(m, 'contact'));
+  add(SYS + '.5.0', 'SNMPv2-MIB::sysName.0', 'STRING', w.sys.name, (t, v) => { if (t !== 's') return 'wrongType'; if (!v) return 'wrongValue'; d.name = v; return null; });
+  add(SYS + '.6.0', 'SNMPv2-MIB::sysLocation.0', 'STRING', w.sys.location, str(m, 'location'));
+  add(SYS + '.7.0', 'SNMPv2-MIB::sysServices.0', 'INTEGER', d.kind === 'switch' || d.kind === 'mswitch' ? '6' : '78');
+  add(IFN + '.0', 'IF-MIB::ifNumber.0', 'INTEGER', String(d.ports.length));
+  const col = (base, mib, n, name, type, of, setter) => d.ports.forEach((p, k) => add(`${base}.${n}.${k + 1}`, `${mib}::${name}.${k + 1}`, type, String(of(p, w.ifs[p.id], k + 1)), setter && ((t, v) => setter(p, t, v))));
+  const shut = (p) => portShut(d, p.id), l3 = (p) => d.ifaces.find((i) => i.bind.t === 'port' && i.bind.port === p.id);
+  const mac = (p) => { const i = l3(p), a = i ? ifaceMac(d, i) : macOf(d.id, p.id, d.model); return String(a || '').split(':').map((h) => h.replace(/^0/, '')).join(':'); };
+  col(IFT, 'IF-MIB', 1, 'ifIndex', 'INTEGER', (p, x, k) => k);
+  col(IFT, 'IF-MIB', 2, 'ifDescr', 'STRING', (p) => longIf(p.label));
+  col(IFT, 'IF-MIB', 3, 'ifType', 'INTEGER', () => 'ethernetCsmacd(6)');
+  col(IFT, 'IF-MIB', 4, 'ifMtu', 'INTEGER', (p) => { const i = l3(p); return (i && +i.mtu) || 1500; });
+  col(IFT, 'IF-MIB', 5, 'ifSpeed', 'Gauge32', (p, x) => Math.min(4294967295, (x.speed || portSpeed(d, p)) * 1e6));
+  col(IFT, 'IF-MIB', 6, 'ifPhysAddress', 'STRING', mac);
+  col(IFT, 'IF-MIB', 7, 'ifAdminStatus', 'INTEGER', (p) => (shut(p) ? 'down(2)' : 'up(1)'), (p, t, v) => {
+    if (t !== 'i') return 'wrongType';
+    if (v !== '1' && v !== '2') return 'wrongValue';
+    const pc = d.sw && d.sw.ports[p.id], i = l3(p);
+    if (!pc && !i) return 'inconsistentValue';
+    for (const o of [pc, i]) if (o) { if (v === '2') o.shut = true; else delete o.shut; }
+    return null;
+  });
+  col(IFT, 'IF-MIB', 8, 'ifOperStatus', 'INTEGER', (p, x) => (x.up ? 'up(1)' : 'down(2)'));
+  col(IFT, 'IF-MIB', 10, 'ifInOctets', 'Counter32', (p, x) => x.in % 4294967296);
+  col(IFT, 'IF-MIB', 14, 'ifInErrors', 'Counter32', (p, x) => x.inErr);
+  col(IFT, 'IF-MIB', 16, 'ifOutOctets', 'Counter32', (p, x) => x.out % 4294967296);
+  col(IFT, 'IF-MIB', 20, 'ifOutErrors', 'Counter32', (p, x) => x.outErr);
+  col(IFX, 'IF-MIB', 1, 'ifName', 'STRING', (p) => p.label);
+  col(IFX, 'IF-MIB', 6, 'ifHCInOctets', 'Counter64', (p, x) => x.in);
+  col(IFX, 'IF-MIB', 10, 'ifHCOutOctets', 'Counter64', (p, x) => x.out);
+  col(IFX, 'IF-MIB', 15, 'ifHighSpeed', 'Gauge32', (p, x) => x.speed || portSpeed(d, p));
+  col(IFX, 'IF-MIB', 18, 'ifAlias', 'STRING', (p) => (descHost(d, p.id) || {}).desc || '', (p, t, v) => { const o = descHost(d, p.id); if (t !== 's') return 'wrongType'; if (!o) return 'inconsistentValue'; if (v) o.desc = v; else delete o.desc; return null; });
+  return rows.sort((a, b) => cmpOid(a.oid, b.oid));
+}
+
+// 名稱 → OID。net-snmp 認得不帶 MIB 名稱的物件（sysName.0、ifDescr）、帶 MIB 名稱的（IF-MIB::ifDescr.2）與數字（.1.3.6.1.2.1.1.5.0）
+const NAMES = {
+  system: SYS, sysDescr: SYS + '.1', sysObjectID: SYS + '.2', sysUpTime: SYS + '.3', sysUpTimeInstance: SYS + '.3.0', sysContact: SYS + '.4', sysName: SYS + '.5', sysLocation: SYS + '.6', sysServices: SYS + '.7',
+  interfaces: '1.3.6.1.2.1.2', ifNumber: IFN, ifTable: '1.3.6.1.2.1.2.2', ifEntry: IFT, ifXTable: '1.3.6.1.2.1.31.1.1', ifXEntry: IFX, 'mib-2': '1.3.6.1.2.1',
+  ifIndex: IFT + '.1', ifDescr: IFT + '.2', ifType: IFT + '.3', ifMtu: IFT + '.4', ifSpeed: IFT + '.5', ifPhysAddress: IFT + '.6', ifAdminStatus: IFT + '.7', ifOperStatus: IFT + '.8',
+  ifInOctets: IFT + '.10', ifInErrors: IFT + '.14', ifOutOctets: IFT + '.16', ifOutErrors: IFT + '.20',
+  ifName: IFX + '.1', ifHCInOctets: IFX + '.6', ifHCOutOctets: IFX + '.10', ifHighSpeed: IFX + '.15', ifAlias: IFX + '.18',
+};
+/** 使用者打的 OID（名稱或數字）→ 數字的 OID；認不得回傳 null */
+export function oidOf(text) {
+  const t = String(text || '').replace(/^[\w-]+::/, '');
+  if (/^\.?\d+(\.\d+)*$/.test(t)) return t.replace(/^\./, '');
+  const m = t.match(/^([A-Za-z][\w-]*)((?:\.\d+)*)$/);
+  return m && NAMES[m[1]] ? NAMES[m[1]] + m[2] : null;
+}
+/** 樹上有、但這個代理沒有實例的 OID：印成名稱（查得到的部分）加上剩下的數字 */
+const nameOf = (oid) => {
+  let best = null;
+  for (const [n, o] of Object.entries(NAMES)) if ((oid === o || oid.startsWith(o + '.')) && (!best || o.length > best[1].length)) best = [n, o];
+  if (!best || ['system', 'interfaces', 'ifTable', 'ifEntry', 'ifXTable', 'ifXEntry', 'mib-2'].includes(best[0])) {
+    for (const [root, name] of [['1.3.6.1.2.1', 'SNMPv2-SMI::mib-2'], ['1.3.6.1.4.1', 'SNMPv2-SMI::enterprises'], ['1', 'iso']]) if (oid === root || oid.startsWith(root + '.')) return name + oid.slice(root.length);
+    return '.' + oid;
+  }
+  return `${best[0].startsWith('sys') ? 'SNMPv2-MIB' : 'IF-MIB'}::${best[0]}${oid.slice(best[1].length)}`;
+};
+
+/**
+ * 主機上的 snmpget / snmpwalk / snmpset。req：{ op: 'get' | 'walk' | 'set', ip, ver, community | user / auth / priv, oids: [數字的 OID], sets: [[oid, 型別, 值]] }
+ * 回傳 { ok, lines: 照 net-snmp 的樣子印的每一行, why: 遊戲加的說明, res: 封包走過的路, changed: 設定被改了 }
+ */
+export function snmpAsk(state, fromId, req) {
+  const cred = req.ver === 'v3' ? { ver: 'v3', user: req.user || '', auth: req.auth || '', priv: req.priv || '' } : { ver: 'v2c', community: req.community || '' };
+  const res = transact(state, fromId, { proto: 'udp', dst: req.ip, dport: 161, data: { snmp: cred } });
+  const host = fmtIp(req.ip), cmd = 'snmp' + req.op;
+  // 封包到不了、代理沒開、community 不對：對方什麼都不回，net-snmp 重試之後只說逾時
+  const timeout = (why) => ({ ok: false, lines: [`Timeout: No Response from ${host}${req.op === 'walk' ? '' : '.'}`], why, res });
+  if (!res.ok) return timeout(res.reason);
+  const d = state.devices[res.responder];
+  if (!d || !d.mgmt || !agentOn(d)) return timeout(`${d ? d.name : host} 沒有開 SNMP（UDP 161 沒有程式在聽）`);
+  const no = authorize(state, d, cred, res.seenSrc ?? res.srcIp);
+  if (no) {
+    // SNMPv3 的錯誤對方會回報（Report PDU），所以不是逾時
+    if (cred.ver === 'v3' && /unknown user|UnknownUserNames/.test(no)) return { ok: false, lines: [`${cmd}: Unknown user name`], why: no, res };
+    if (cred.ver === 'v3' && /WrongDigests/.test(no)) return { ok: false, lines: [`${cmd}: Authentication failure (incorrect password, community or key)`], why: no, res };
+    if (cred.ver === 'v3' && /decryption/.test(no)) return { ok: false, lines: [`${cmd}: Decryption error`], why: no, res };
+    return timeout(no);
+  }
+  const rows = mibRows(state, d), fmt = (r) => `${r.name} = ${r.type}: ${r.val}`;
+  if (req.op === 'walk') {
+    const base = req.oids[0] || '1.3.6.1.2.1', hit = rows.filter((r) => r.oid === base || r.oid.startsWith(base + '.'));
+    return { ok: true, lines: hit.length ? hit.map(fmt) : [`${nameOf(base)} = No Such Object available on this agent at this OID`], res, dev: d.id };
+  }
+  if (req.op === 'get') {
+    return { ok: true, res, dev: d.id, lines: req.oids.map((oid) => {
+      const r = rows.find((x) => x.oid === oid);
+      if (r) return fmt(r);
+      return `${nameOf(oid)} = ${rows.some((x) => x.oid.startsWith(oid.replace(/\.\d+$/, '') + '.')) ? 'No Such Instance currently exists at this OID' : 'No Such Object available on this agent at this OID'}`;
+    }) };
+  }
+  // set：要 RW 的 community（SNMPv3 的使用者在這裡只有讀的權限）；任何一個物件不能寫，整個請求都不生效
+  const fail = (reason, oid) => ({ ok: false, res, dev: d.id, lines: ['Error in packet.', `Reason: ${reason}`, `Failed object: ${nameOf(oid)}`] });
+  const rw = cred.ver === 'v2c' && !!d.mgmt.snmpRw;
+  const todo = [];
+  for (const [oid, type, value] of req.sets) {
+    const r = rows.find((x) => x.oid === oid);
+    if (!rw) return { ...fail('noAccess', oid), why: cred.ver === 'v3' ? `SNMPv3 的使用者 ${cred.user} 只有讀取的權限` : `community「${cred.community}」在 ${d.name} 上是唯讀 (RO) 的：要 RW 的 community 才能改設定` };
+    if (!r) return { ...fail('noCreation (That table does not support row creation or that object can not ever be created)', oid), why: `${d.name} 沒有這個物件` };
+    if (!r.set) return { ...fail('notWritable (That object does not support modification)', oid), why: '這個物件只能讀，不能寫' };
+    todo.push([r, type, String(value)]);
+  }
+  // 先全部檢查過（值的型別與範圍），都沒問題才一起寫
+  const snap = JSON.stringify([d.mgmt, d.name, d.sw && d.sw.ports, d.ifaces.map((i) => [i.shut, i.desc])]);
+  for (const [r, type, value] of todo) {
+    const bad = r.set(type, value);
+    if (bad) {
+      const [m, n, ports, ifs] = JSON.parse(snap);
+      d.mgmt = m; d.name = n; if (d.sw) d.sw.ports = ports;
+      d.ifaces.forEach((i, k) => { for (const [key, v] of [['shut', ifs[k][0]], ['desc', ifs[k][1]]]) if (v == null) delete i[key]; else i[key] = v; });
+      return { ...fail(bad === 'wrongType' ? 'wrongType (The set datatype does not match the data type the agent expects)' : bad === 'wrongValue' ? 'wrongValue (The set value is illegal or unsupported in some way)' : 'inconsistentValue (The set value is illegal or unsupported in some way)', r.oid), why: bad === 'wrongType' ? '型別不對：字串用 s、整數用 i' : '這個值不合法（ifAdminStatus 只能是 1 = up、2 = down）' };
+    }
+  }
+  const after = mibRows(state, d);
+  return { ok: true, res, dev: d.id, changed: true, lines: todo.map(([r]) => fmt(after.find((x) => x.oid === r.oid) || r)) };
+}
+
 /** show snmp 的統計 */
 export const snmpStats = (state, d) => ({ bad: ((state.dyn && state.dyn.snmpBad) || {})[d.id] || 0 });
 export const nmsOf = (state, id) => ((state.dyn && state.dyn.nms) || {})[id] || { targets: {}, traps: [] };
-void isIos;

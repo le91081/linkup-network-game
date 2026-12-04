@@ -25,6 +25,7 @@ import { exportTopoDialog, ipPlanDialog } from './ui/docexport.js';
 import { tutorialTick } from './ui/tutorial.js';
 import { rackSlots } from './engine/rack.js';
 import { installLayout, applyLayout } from './ui/layout.js';
+import { jobsTick } from './ui/jobs.js';
 
 // 網址加上 ?profile=名稱 就會用另一份獨立的進度（多人共用一台電腦，或測試時不想動到自己的存檔）
 const PROFILE = (new URLSearchParams(location.search).get('profile') || '').replace(/[^\w-]/g, '').slice(0, 24);
@@ -48,7 +49,7 @@ const app = {
   store: loadStore(),
   level: null, levelIdx: 0, state: null, openSeq: 0,
   results: [], running: false, hintsShown: 0,
-  selected: null, panelTab: {}, pinned: {}, adv: new Set(), termLog: {}, termHist: {}, refreshers: [],
+  selected: null, panelTab: {}, pinned: {}, adv: new Set(), termLog: {}, termHist: {}, jobs: {}, pingTold: false, refreshers: [],
 
   undoStack: [], redoStack: [], snap: '',
   speed: 1, paused: false,
@@ -116,7 +117,7 @@ const app = {
     if (fresh) { delete app.store.saves[lv.id]; delete app.store.hints[lv.id]; }
     Object.assign(app, {
       level: lv, levelIdx: idx, state: st, results: [], running: false, selected: null,
-      hintsShown: app.store.hints[lv.id] || 0, panelTab: {}, pinned: {}, adv: new Set(), termLog: {}, termHist: {}, refreshers: [],
+      hintsShown: app.store.hints[lv.id] || 0, panelTab: {}, pinned: {}, adv: new Set(), termLog: {}, termHist: {}, jobs: {}, pingTold: false, refreshers: [],
       undoStack: [], redoStack: [], snap: snapOf(st), cliSess: {}, remote: {}, knownHosts: {}, conSeen: {}, capUi: {}, lastHops: [], t2: { z: 1, px: 0, py: 0 },
       // 各個畫面的暫存（填到一半的表單、上次佈建或執行的結果、CLI 所在的模式）是這一次作答的，以設備 id 為鍵：
       // 別關也有同名的設備，所以換關卡、重置都清掉
@@ -152,6 +153,7 @@ const app = {
     advance(app.state, n);
     // 關卡劇本的事件（線路被挖斷、修好）：跳出通知
     for (const t of takeScriptNews(app.state)) toast(t.text, t.tone, 6000);
+    jobsTick(app); // 終端機裡還在跑的 ping：補送這段時間該送的封包
     app.scene.sync(app.state);
     app.refreshLive();
     hud.updateClock(app);
