@@ -2,6 +2,9 @@
 import { h, ownKeys, escLine } from './dom.js';
 import { parseIp, fmtIp } from '../engine/ip.js';
 import { transact } from '../engine/sim.js';
+import { transact6 } from '../engine/sim6.js';
+import { parseIp6, fmtIp6 } from '../engine/ip6.js';
+import { PING6_ERR } from '../engine/pingjob.js';
 import { rttSamples, pingStats, ispRows } from '../engine/latency.js';
 import { fortiSession } from '../engine/fortios.js';
 import { sniffing, stopSniff } from '../engine/wire.js';
@@ -12,7 +15,7 @@ const HELP = {
   show: '顯示設定；在最外層可以接區段名稱，例如 show firewall policy',
   get: 'get system status / get system interface / get system ha status / get router info routing-table all / get vpn ipsec tunnel summary / get system info admin status',
   diagnose: "diagnose sniffer packet any 'host <IP>' 4 / diagnose debug flow … / diagnose sys session list | stat / diagnose vpn tunnel list / diagnose hardware deviceinfo nic <埠> / diagnose sys ntp status",
-  execute: 'execute ping / traceroute <IP> / backup config tftp <檔名> <IP> / restore config tftp <檔名> <IP> / restore image tftp <檔名> <IP> / log display / date / reboot',
+  execute: 'execute ping / traceroute <IP> / ping6 / tracert6 <IPv6 位址> / backup config tftp <檔名> <IP> / restore config tftp <檔名> <IP> / restore image tftp <檔名> <IP> / log display / date / reboot',
   edit: '編輯或新增一筆，例如 edit 1、edit "HQ"；edit 0 會自動用下一個編號',
   delete: '刪除一筆',
   move: 'move <政策編號> before|after <政策編號>（政策由上往下比對）',
@@ -72,6 +75,35 @@ export function fortiRun(app, devId, sess, line, print) {
     far.forEach((x, k) => print(` ${res.l3.length + k + 1}  ${x.ip == null ? '* * *' : `${fmtIp(x.ip)}  ${x.ms.map((v) => `${v.toFixed(3)} ms`).join('  ')}`}`, 'pre'));
     if (res.ok) print(` ${res.l3.length + far.length + 1}  ${fmtIp(ip)}  ${t(null)}`, 'ok');
     else { for (let k = 1; k <= 3; k++) print(` ${res.l3.length + k}  * * *`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+  }
+  // IPv6：FortiOS 的 ping6 / tracert6 是 Linux 那一套的輸出
+  if (r.ping6 || r.trace6) {
+    const st = app.state, d = st.devices[devId], ip = parseIp6(r.ping6 || r.trace6), a = fmtIp6(ip);
+    const res = st.v6 ? transact6(st, d.id, ip) : { ok: false, failDev: d.id, failCode: 'N', reason: `${d.name} 沒有任何介面設定 IPv6 位址`, log: [], hops: [], l3: [] };
+    app.showTrace(`${d.name} # ${text}`, res.log, res.hops, res);
+    const u = res.unr;
+    if (!res.ok && res.failDev === d.id && res.failCode === 'N') { print('connect: Network is unreachable', 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+    else if (r.ping6) {
+      print(`PING ${a}(${a}) 56 data bytes`);
+      const t = pingStats(st, res, 5, 118);
+      for (let n = 1; n <= 5; n++) {
+        if (res.ok) print(`64 bytes from ${a}: icmp_seq=${n} ttl=${64 - res.l3.length} time=${t.list[n - 1].toFixed(2)} ms`, 'ok');
+        else if (u) print(`From ${fmtIp6(u.from)} icmp_seq=${n} ${PING6_ERR[u.code]}`, 'bad');
+      }
+      print('');
+      print(`--- ${a} ping statistics ---`);
+      print(`5 packets transmitted, ${res.ok ? 5 : 0} packets received, ${u ? '+5 errors, ' : ''}${res.ok ? 0 : 100}% packet loss, time 4005ms`, res.ok ? 'ok' : 'bad');
+      if (res.ok) { const dev = Math.sqrt(t.list.reduce((x, v) => x + (v - t.avg) ** 2, 0) / t.list.length); print(`rtt min/avg/max/mdev = ${[t.min, t.avg, t.max, dev].map((v) => v.toFixed(3)).join('/')} ms`); }
+      if (!res.ok) print('  ↳ ' + res.reason, 'hint');
+    } else {
+      print(`traceroute to ${a} (${a}) from ${fmtIp6(res.srcIp)}, 30 hops max, 16 byte packets`);
+      const t = (dv) => rttSamples(st, res, 3, 78, dv).map((v) => `${v.toFixed(3)} ms`).join('  ');
+      const mark = u ? { N: '!N', A: '!X', H: '!H' }[u.code] : null, list = mark && u.same ? res.l3.slice(0, -1) : res.l3;
+      list.forEach((x, n) => print(` ${n + 1}  ${fmtIp6(x.ip6)}  ${t(x.dev)}`, 'pre'));
+      if (res.ok) print(` ${list.length + 1}  ${a}  ${t(null)}`, 'ok');
+      else if (mark) { print(` ${list.length + 1}  ${fmtIp6(u.from)}  ${rttSamples(st, res, 3, 78, u.dev).map((v) => `${v.toFixed(3)} ms ${mark}`).join('  ')}`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+      else { for (let k = 1; k <= 3; k++) print(` ${list.length + k}  * * *`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+    }
   }
   const d = app.state.devices[devId];
   return { changed: !!r.changed, reloaded: !!r.reloaded, renamed: !!r.changed && (!!r.reloaded || !d || d.name !== before), wait: r.wait || 0, xfer: r.xfer || null };

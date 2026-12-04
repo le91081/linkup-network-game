@@ -7,7 +7,7 @@ import { lispShow, deviceTracking } from '../engine/sda.js';
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, parseMask, netOf } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, net6 } from '../engine/ip6.js';
-import { dhcp6Bindings, hits6Of, DHCP6_PREF, DHCP6_VALID } from '../engine/sim6.js';
+import { dhcp6Bindings, hits6Of, DHCP6_PREF, DHCP6_VALID, transact6 } from '../engine/sim6.js';
 import { acl6Text } from '../engine/ios.js';
 import { vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsOf, fmtDur, portfastOn, macRows, clearMac, macAgeOf, sessionRows, clearSessions, saInfo, isTrunk, dtpSpeaker, unreachOf } from '../engine/sim.js';
 import { rttSamples, pingStats, iosMs, ispRows } from '../engine/latency.js';
@@ -2140,6 +2140,77 @@ function ifaceDetail(st, d, p) {
     ...(c.crc || c.late ? ['', `（${c.crc ? 'CRC 錯誤與 runts 代表收到的訊框是壞的' : ''}${c.crc && c.late ? '；' : ''}${c.late ? 'late collision 代表這一端是半雙工，卻在訊框送到一半之後才撞到' : ''} — 典型的 duplex mismatch 或線路品質問題）`] : [])];
 }
 
+/** 這台設備能不能送 IPv6：有介面啟用了 IPv6 才行。不行的話印出 IOS 的錯誤訊息 */
+function v6Ready(st, d, print) {
+  if (st.v6 && d.ifaces.some((i) => i.rt && i.rt.v6 && i.rt.v6.ll != null)) return true;
+  print('% Unrecognized host or address, or protocol not running.', 'bad');
+  print('  ↳ 這台設備沒有任何介面啟用 IPv6（介面上要有 ipv6 address … 或 ipv6 enable）', 'hint');
+  return false;
+}
+/** IOS 的 IPv6 ping：ping <IPv6 位址>、ping ipv6 <位址> [source <介面 | 位址>] */
+function ping6Lines(app, d, target, print, line) {
+  const st = app.state, ip = parseIp6(target || '');
+  if (ip == null) { print('% 用法：ping ipv6 <IPv6 位址> [source <介面 | IPv6 位址>]', 'warn'); return; }
+  if (!v6Ready(st, d, print)) return;
+  // source <介面 | 位址>：用哪個位址當來源
+  const words = line.trim().split(/\s+/), so = words.findIndex((w, k) => k > 1 && 'source'.startsWith(w.toLowerCase()) && w.length >= 2);
+  let src;
+  if (so > 0) {
+    const nm = words[so + 1] || '', a = parseIp6(nm), sub = nm.match(/\.(\d+)$/);
+    const p = a == null && portByName(d, nm.replace(/\.\d+$/, ''));
+    const si = a != null ? d.ifaces.find((x) => x.rt && x.rt.v6 && (x.rt.v6.ll === a || x.rt.v6.addrs.some((y) => y.ip === a)))
+      : /^lo/i.test(nm) ? d.ifaces.find((x) => isLoopback(x) && x.bind.n === +(nm.match(/(\d+)$/) || [])[1])
+        : p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port'));
+    const v = si && si.rt && si.rt.v6;
+    if (!v || v.ll == null) { print('% Invalid source. Must use IPv6 address or full interface name without spaces (e.g. Serial0/1)', 'warn'); return; }
+    src = a != null ? a : v.addrs[0] ? v.addrs[0].ip : v.ll;
+  }
+  const r = transact6(st, d.id, ip, src != null ? { src } : {});
+  app.showTrace(`${d.name}# ${line}`, r.log, r.hops, r);
+  print('Type escape sequence to abort.', 'dim');
+  print(`Sending 5, 100-byte ICMP Echos to ${fmtIp6(ip).toUpperCase()}, timeout is 2 seconds:`);
+  if (src != null) print(`Packet sent with a source address of ${fmtIp6(src).toUpperCase()}`);
+  // 自己的路由表裡就沒有往那裡的路：一個都送不出去
+  if (!r.ok && r.failDev === d.id && r.failCode === 'N') {
+    print('');
+    print('% No valid route for destination', 'bad');
+    print('Success rate is 0 percent (0/1)');
+    print('  ↳ ' + r.reason, 'hint');
+    return;
+  }
+  // 路上的路由器回了 ICMPv6 錯誤：U 沒有路由、A 被 ACL 擋掉、H 問不到那個位址、T Hop Limit 用完
+  const u = r.unr, ch = u ? { N: 'U', A: 'A', H: 'H', T: 'T' }[u.code] : '.';
+  print(r.ok ? '!!!!!' : u && u.code === 'H' ? '.H.H.' : ch.repeat(5), r.ok ? 'ok' : 'bad');
+  const t = r.ok ? pingStats(st, r, 5, 118) : null;
+  print(`Success rate is ${r.ok ? 100 : 0} percent (${r.ok ? 5 : 0}/5)${r.ok ? `, round-trip min/avg/max = ${iosMs(t.min)}/${iosMs(t.avg)}/${iosMs(t.max)} ms` : ''}`);
+  if (u) print(`（${ch} 代表 ${fmtIp6(u.from).toUpperCase()} 回了 ICMPv6 ${{ N: 'Destination Unreachable（no route to destination：它沒有往這裡的路由）', A: 'Destination Unreachable（administratively prohibited：被 ACL 擋掉）', H: 'Destination Unreachable（address unreachable：它在自己的網段上問不到這個位址）。中間的 . 是它要先用 Neighbor Solicitation 問三次（3 秒）才放棄，比 ping 等的 2 秒還久', T: 'Time Exceeded（Hop Limit 用完了，路上有迴圈）' }[u.code]}）`, 'hint');
+  if (!r.ok) print('  ↳ ' + r.reason, 'hint');
+}
+/** IOS 的 IPv6 traceroute */
+function trace6Lines(app, d, target, print, line) {
+  const st = app.state, ip = parseIp6(target || '');
+  if (ip == null) { print('% 用法：traceroute ipv6 <IPv6 位址>', 'warn'); return; }
+  if (!v6Ready(st, d, print)) return;
+  const r = transact6(st, d.id, ip);
+  app.showTrace(`${d.name}# ${line}`, r.log, r.hops, r);
+  print('Type escape sequence to abort.');
+  print(`Tracing the route to ${fmtIp6(ip).toUpperCase()}`);
+  print('');
+  if (!r.ok && r.failDev === d.id && r.failCode === 'N') { print('% No valid route for destination', 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+  const ms = (dv) => rttSamples(st, r, 3, 60, dv).map((v) => `${Math.round(v)} msec`).join(' ');
+  // 回了 ICMPv6 Destination Unreachable 的那一站：沒有路由的只出現一次；問不到位址、出方向 ACL 的同一台會出現兩次（前一列是它回的 Time Exceeded）
+  const u = r.unr, mark = u ? { N: '!N', A: '!A', H: '!H' }[u.code] : null;
+  const list = mark && u.same ? r.l3.slice(0, -1) : r.l3;
+  list.forEach((x, n) => print(`  ${n + 1} ${fmtIp6(x.ip6).toUpperCase()} ${ms(x.dev)}`, 'pre'));
+  if (r.ok) print(`  ${list.length + 1} ${fmtIp6(ip).toUpperCase()} ${ms(null)}`, 'ok');
+  else {
+    if (mark) print(`  ${list.length + 1} ${fmtIp6(u.from).toUpperCase()} ${mark}  ${mark}  ${mark} `, 'bad');
+    else for (let k = 1; k <= 3; k++) print(`  ${list.length + k}  *  *  * `, 'bad');
+    if (mark) print(`  ↳ ${mark}：${u.code === 'A' ? '被那一站的 ACL 擋掉（administratively prohibited）' : u.code === 'N' ? '那一站沒有通往目的地的路由（no route to destination）' : '那一站在自己的網段上問不到這個位址（address unreachable）'}`, 'hint');
+    print('  ↳ ' + r.reason, 'hint');
+  }
+}
+
 /** IOS 的 traceroute：每一站的路由器回應一次 */
 function traceLines(app, d, ip, print, line) {
   const st = app.state, r = transact(st, d.id, { proto: 'icmp', dst: ip });
@@ -2331,6 +2402,16 @@ function showOrPing(app, devId, line, print) {
   const tok = line.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const st = app.state, d = st.devices[devId];
   if (!tok.length || !d) return true;
+  // IPv6：ping <IPv6 位址>、ping ipv6 <位址>（NX-OS 是 ping6）；traceroute 也一樣
+  const w1 = line.trim().split(/\s+/);
+  if (tok[0] === 'ping6' || ('ping'.startsWith(tok[0]) && tok[0].length >= 2 && (tok[1] === 'ipv6' || (tok[1] || '').includes(':')))) {
+    ping6Lines(app, d, tok[1] === 'ipv6' ? w1[2] : w1[1], print, line);
+    return true;
+  }
+  if (tok[0] === 'traceroute6' || (tok[0].length >= 4 && 'traceroute'.startsWith(tok[0]) && (tok[1] === 'ipv6' || (tok[1] || '').includes(':')))) {
+    trace6Lines(app, d, tok[1] === 'ipv6' ? w1[2] : w1[1], print, line);
+    return true;
+  }
   if ('ping'.startsWith(tok[0]) && tok[0].length >= 2) {
     // ping vrf <名稱> <IP>：從那個 VRF 的路由表送出去
     let vrf = '';

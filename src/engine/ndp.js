@@ -48,6 +48,8 @@ const naFrame = (smac, target, dmac, dst, router) => v6f('icmp6', smac, dmac, ta
 /** 一般的 IPv6 封包走過一段第二層的路：擷取畫面上的訊框。len 是 IPv6 封包的長度（標頭 40 個位元組） */
 export function dataFrame6(pkt, smac, dmac) {
   const base = { v6: true, smac, dmac, src6: fmtIp6(pkt.src), dst6: fmtIp6(pkt.dst), hl: pkt.hl, reply: !!pkt.reply };
+  // ICMPv6 的錯誤訊息：8 個位元組的標頭後面接著原本的封包（放得下多少就放多少，不超過 1280 個位元組）
+  if (pkt.err) { const o = pkt.err.orig, ol = o.proto === 'icmp6' ? 104 : o.proto === 'tcp' ? 72 : 96; return { ...base, proto: 'icmp6', len: 48 + ol, icmp6: { type: pkt.err.type, code: pkt.err.code, orig: { ...o, len: ol } } }; }
   if (pkt.proto === 'icmp') return { ...base, proto: 'icmp6', len: 104, icmp6: { type: pkt.reply ? 'reply' : 'echo', id: pkt.id || 1, seq: pkt.seq || 1 } };
   if (pkt.proto === 'tcp') return { ...base, proto: 'tcp', sport: pkt.sport, dport: pkt.dport, len: 72 };
   const dns = pkt.sport === 53 || pkt.dport === 53;

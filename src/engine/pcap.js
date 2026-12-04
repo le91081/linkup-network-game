@@ -144,6 +144,12 @@ function frameBytes6(f, eth, tag) {
       l4 = [134, 0, 0, 0, 64, (m.m ? 0x80 : 0) | (m.o ? 0x40 : 0) | (m.pref === 'high' ? 0x08 : m.pref === 'low' ? 0x18 : 0), ...u16(m.life ?? 1800), ...u32(0), ...u32(0),
         1, 1, ...macBytes(m.lla), 5, 1, 0, 0, ...u32(m.mtu || 1500), 3, 4, +bits || 64, 0x80 | (m.a ? 0x40 : 0), ...u32(2592000), ...u32(604800), 0, 0, 0, 0, ...ip6Bytes(p)];
     } else if (m.type === 'na') l4 = [136, 0, 0, 0, (m.r ? 0x80 : 0) | (m.s ? 0x40 : 0) | (m.o ? 0x20 : 0), 0, 0, 0, ...ip6Bytes(m.target), 2, 1, ...macBytes(m.lla)];
+    else if (m.type === 'unreach' || m.type === 'timex') {
+      // 錯誤訊息：type、code、檢查碼、4 個沒用到的位元組，後面接著原本的封包（從 IPv6 標頭開始）
+      const o = m.orig || {};
+      const inner = frameBytes6({ v6: true, proto: o.proto || 'icmp6', src6: o.src6, dst6: o.dst6, hl: o.hl, len: (o.len || 104) + 14, icmp6: { type: 'echo', id: o.id, seq: o.seq }, sport: o.sport, dport: o.dport }, [], []).slice(2);
+      l4 = [m.type === 'timex' ? 3 : 1, m.code || 0, 0, 0, 0, 0, 0, 0, ...inner];
+    }
     // Linux 的 ping：前 16 個位元組是送出的時間，後面是 0x10、0x11、0x12…
     else l4 = [m.type === 'reply' ? 129 : 128, 0, 0, 0, ...u16(m.id || 1), ...u16(m.seq || 1), ...Array.from({ length: Math.max(0, want - 8) }, (_, k) => (k < 16 ? (k === 0 ? 0x5e : 0) : k & 255))];
   } else if (f.proto === 'tcp') {

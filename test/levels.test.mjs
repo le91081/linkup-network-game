@@ -11181,6 +11181,129 @@ console.log('\nIPv6 的鄰居快取（NDP）與 IPv6 封包擷取');
   }
 }
 
+console.log('\nICMPv6 的錯誤訊息（Destination Unreachable）與 IOS 的 IPv6 ping / traceroute');
+{
+  const { transact6, globalIp6 } = await import('../src/engine/sim6.js');
+  const { parseIp6, fmtIp6 } = await import('../src/engine/ip6.js');
+  const { setCapture, captureOf, infoOf, startSniff, consoleRows } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { pingStart, pingStep } = await import('../src/engine/pingjob.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mk = (s) => (id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const text = (r) => r.log.map((l) => l.text).join('\n');
+  const step = (s, id, dst) => { const a = pingStep(s, pingStart(s, id, { fam: 6, dst: parseIp6(dst), name: dst })); return { ...a, text: a.lines.map((l) => l.t).join('\n') }; };
+
+  // 一台路由器：PC-A → Router → 另一個網段
+  const lv = LEVELS.find((l) => l.id === 'l34');
+  const s = lv.setup(); lv.solve(s); settle(s);
+  const cli = mk(s), pcA = fmtIp6(globalIp6(s.devices['pc-a'])), pcB = fmtIp6(globalIp6(s.devices['pc-b']));
+  setCapture(s, 'pc-a', true);
+  const h = transact6(s, 'pc-a', parseIp6('2001:db8:b::99'));
+  ok(!h.ok && h.failDev === 'rt' && h.failCode === 'H' && h.unr && h.unr.code === 'H' && fmtIp6(h.unr.from) === '2001:db8:a::1' && h.unr.dev === 'rt' && !h.unr.same
+    && /回給來源 ICMPv6 Destination Unreachable（code 3，address unreachable/.test(text(h)) && /收到 2001:db8:a::1（Router）的 ICMPv6 錯誤訊息/.test(text(h)),
+  '目的地的網段上沒有這個位址：路由器問不到鄰居，回 Destination Unreachable（code 3，address unreachable），來源是封包進來的那個介面');
+  ok(h.hops.filter((x) => x.err === 'unreach' && x.reply && x.proto === 'icmp6').length === 2 && h.hops.findIndex((x) => x.err) > h.hops.findIndex((x) => x.wave), '動畫：錯誤訊息沿著原路送回來源（在路由器問完鄰居之後）');
+  const un = captureOf(s, 'pc-a').frames.find((f) => f.icmp6 && f.icmp6.type === 'unreach');
+  ok(un && un.icmp6.code === 3 && un.len === 166 && un.src6 === '2001:db8:a::1' && un.dst6 === fmtIp6(h.srcIp) && un.dst6 !== pcA && un.icmp6.orig.dst6 === '2001:db8:b::99' && un.icmp6.orig.hl === 63 && infoOf(un) === 'Destination Unreachable (Address unreachable)',
+    '擷取：來源收到的錯誤訊息（166 個位元組），送到來源用的那個位址（暫時位址），裡面帶著原本那個封包（Hop Limit 已經少 1）');
+  const sum = (b) => { let x = 0; for (let k = 0; k < b.length; k += 2) x += (b[k] << 8) + (b[k + 1] || 0); while (x >>> 16) x = (x & 0xffff) + (x >>> 16); return x; };
+  const ub = frameBytes(un), ulen = (ub[18] << 8) + ub[19];
+  ok(ub.length === un.len && ub[20] === 58 && ub[54] === 1 && ub[55] === 3 && (ub[62] >> 4) === 6 && ub[68] === 58 && ub[69] === 63 && ub[102] === 128 && ulen === 112
+    && sum([...ub.slice(22, 54), 0, 0, ulen >> 8, ulen & 255, 0, 0, 0, 58, ...ub.slice(54)]) === 0xffff,
+  '匯出 pcap：type 1 code 3，後面是原本的 IPv6 封包（標頭加 Echo request），檢查碼正確');
+  const n = transact6(s, 'pc-a', parseIp6('2001:db8:ffff::1'));
+  ok(!n.ok && n.failCode === 'N' && n.unr && n.unr.code === 'N' && n.unr.same && infoOf(captureOf(s, 'pc-a').frames.filter((f) => f.icmp6 && f.icmp6.type === 'unreach').pop()) === 'Destination Unreachable (no route to destination)',
+    '路由器沒有往那裡的路由：Destination Unreachable（code 0，no route to destination）');
+  const before = captureOf(s, 'pc-a').frames.length;
+  const q = transact6(s, 'pc-a', parseIp6('2001:db8:ffff::1'), { quiet: true });
+  ok(q.unr && q.unr.code === 'N' && captureOf(s, 'pc-a').frames.length === before, '引擎內部的檢查 (quiet) 也算得出會不會收到錯誤，但線路上沒有封包');
+  ok(/^From 2001:db8:a::1 icmp_seq=1 Destination unreachable: Address unreachable$/m.test(step(s, 'pc-a', '2001:db8:b::99').text)
+    && /^From 2001:db8:a::1 icmp_seq=1 Destination unreachable: No route$/m.test(step(s, 'pc-a', '2001:db8:ffff::1').text),
+  '主機的 ping：From 路由器的位址 … Destination unreachable: Address unreachable / No route');
+  const loc = step(s, 'pc-a', '2001:db8:a::99');
+  ok(!loc.res.unr && loc.res.failCode === 'H' && new RegExp('^From ' + fmtIp6(loc.res.srcIp) + ' icmp_seq=1 Destination unreachable: Address unreachable$', 'm').test(loc.text),
+    '同一個網段上問不到：是自己的核心回報的，From 後面是自己的位址（線路上沒有錯誤訊息）');
+
+  // ACL 擋掉：administratively prohibited
+  cli('rt')('enable', 'configure terminal', 'ipv6 access-list BLOCK', 'deny ipv6 any 2001:db8:b::/64', 'permit ipv6 any any', 'exit', 'interface GigabitEthernet0/0/0', 'ipv6 traffic-filter BLOCK in', 'end');
+  settle(s);
+  const a = step(s, 'pc-a', pcB);
+  ok(!a.res.ok && a.res.failCode === 'A' && a.res.unr && a.res.unr.code === 'A' && !a.res.unr.same && !a.res.l3.length && /^From 2001:db8:a::1 icmp_seq=1 Destination unreachable: Administratively prohibited$/m.test(a.text),
+    '進方向的 IPv6 ACL 拒絕：Destination Unreachable（code 1，administratively prohibited）');
+  cli('rt')('enable', 'configure terminal', 'interface GigabitEthernet0/0/0', 'no ipv6 traffic-filter BLOCK in', 'end');
+  settle(s);
+  ok(transact6(s, 'pc-a', parseIp6(pcB)).ok, '拿掉 ACL 就通了');
+
+  // 來源自己沒有路由：封包根本沒送出去
+  s.devices.srv.ifaces[0].gw6 = ''; recomputeNow(s);
+  const nr = step(s, 'srv', pcB);
+  ok(nr.fatal && nr.text === 'ping: connect: Network is unreachable' && nr.res.failCode === 'N' && !nr.res.unr, '主機沒有 IPv6 的預設閘道：ping: connect: Network is unreachable');
+  s.devices.srv.ifaces[0].gw6 = '2001:db8:a::1'; recomputeNow(s);
+
+  // IOS 的 ping / traceroute
+  let out = cli('rt')('enable', `ping ${pcB}`);
+  ok(new RegExp('^Sending 5, 100-byte ICMP Echos to ' + pcB.toUpperCase() + ', timeout is 2 seconds:$', 'm').test(out) && /^!!!!!$/m.test(out) && /^Success rate is 100 percent \(5\/5\), round-trip min\/avg\/max = \d+\/\d+\/\d+ ms$/m.test(out),
+    'IOS：ping <IPv6 位址>（位址印成大寫）');
+  out = cli('rt')('enable', `ping ipv6 ${pcB} source GigabitEthernet0/0/0`);
+  ok(/^Packet sent with a source address of 2001:DB8:A::1$/m.test(out) && /^!!!!!$/m.test(out) && /^% Invalid source\./m.test(cli('rt')('enable', `ping ipv6 ${pcB} source Gi9/9`)), 'ping ipv6 … source <介面>：指定來源位址');
+  out = cli('rt')('enable', 'ping 2001:db8:ffff::1');
+  ok(/^% No valid route for destination$/m.test(out) && /^Success rate is 0 percent \(0\/1\)$/m.test(out), '自己沒有路由：% No valid route for destination，一個都沒送');
+  ok(/^\.\.\.\.\.$/m.test(cli('rt')('enable', 'ping 2001:db8:b::99')), '直接連接的網段上問不到：五個都逾時');
+  out = cli('rt')('enable', `traceroute ${pcB}`);
+  ok(new RegExp('^Tracing the route to ' + pcB.toUpperCase() + '$', 'm').test(out) && new RegExp('^ {2}1 ' + pcB.toUpperCase() + ' \\d+ msec \\d+ msec \\d+ msec$', 'm').test(out), 'traceroute <IPv6 位址>');
+  const l23 = LEVELS.find((l) => l.id === 'l23'), s23 = l23.setup(); settle(s23);
+  ok(/^% Unrecognized host or address, or protocol not running\.$/m.test(mk(s23)('sw-a')('enable', 'ping 2001:db8::1')), '沒有啟用 IPv6 的設備：% Unrecognized host or address, or protocol not running.');
+
+  // 三台路由器：錯誤訊息從遠端的路由器回來
+  {
+    const lv2 = LEVELS.find((l) => l.id === 'l52');
+    const s2 = lv2.setup(); lv2.solve(s2); settle(s2);
+    const c2 = mk(s2), p3 = fmtIp6(globalIp6(s2.devices.pc3)), bad = p3.replace(/:[0-9a-f]+$/, ':dead');
+    const o1 = c2('r1')('enable', `ping ${bad}`), o2 = c2('r1')('enable', `traceroute ${bad}`);
+    ok(/^\.H\.H\.$/m.test(o1) && /H 代表 2001:DB8:13::3 回了 ICMPv6 Destination Unreachable（address unreachable/.test(o1), 'IOS 的 ping：遠端的路由器回 address unreachable → H（它要先問三次鄰居，所以夾著逾時）');
+    ok(/^ {2}1 2001:DB8:13::3 \d+ msec \d+ msec \d+ msec$/m.test(o2) && /^ {2}2 2001:DB8:13::3 !H {2}!H {2}!H $/m.test(o2), 'traceroute：同一台路由器出現兩次，第二列是 !H');
+    const r = transact6(s2, 'pc1', parseIp6(bad));
+    ok(r.unr && r.unr.dev === 'r3' && r.unr.code === 'H' && !r.unr.same && r.l3.map((x) => x.dev).join() === 'r1,r3', '主機那邊：錯誤訊息經過 R1 送回 PC');
+  }
+  // 預設路由指向 ISP：ISP 沒有那個前綴
+  {
+    const lv3 = LEVELS.find((l) => l.id === 'l118');
+    const s3 = lv3.setup(); lv3.solve(s3); settle(s3);
+    const c3 = mk(s3), o1 = c3('r1')('enable', 'ping 2001:db8:dead::1'), o2 = c3('r1')('enable', 'traceroute ipv6 2001:db8:dead::1');
+    ok(/^UUUUU$/m.test(o1) && /U 代表 2001:DB8:FF00:12::1 回了 ICMPv6 Destination Unreachable（no route to destination/.test(o1), 'IOS 的 ping：下一站沒有路由 → U');
+    ok(/^ {2}1 2001:DB8:FF00:12::1 !N {2}!N {2}!N $/m.test(o2) && !/msec/.test(o2), 'traceroute：沒有路由的那一站只出現一次（!N）');
+    const r = transact6(s3, 'pc1', parseIp6('2001:db8:dead::1'));
+    ok(r.unr && r.unr.dev === 'inet' && r.unr.same && r.l3.map((x) => x.dev).join() === 'r1,inet', '主機那邊：ISP 回的 no route 經過 R1 送回來');
+  }
+  // FortiGate：被政策拒絕的封包默默丟掉，不回錯誤訊息；sniffer 看得到別人回的
+  {
+    const lv4 = LEVELS.find((l) => l.id === 'l119');
+    const s4 = lv4.setup(); settle(s4);
+    const d = step(s4, 'pc1', '2606:2800:220:1:248:1893:25c8:1946');
+    ok(!d.res.ok && d.res.failDev === 'fg' && !d.res.unr && !/^From /m.test(d.text), 'FortiGate 的政策拒絕：直接丟掉，來源只看到逾時');
+    lv4.solve(s4); settle(s4);
+    startSniff(s4, 'fg', 'any', 'icmp6', 4, 0);
+    const r = transact6(s4, 'pc1', parseIp6('2001:db8:dead::1'));
+    const con = consoleRows(s4, 'fg').map((x) => x.line).join('\n');
+    ok(r.unr && r.unr.dev === 'inet' && /wan1 in \S+ -> \S+: icmp6: 2001:db8:dead::1 unreachable route/.test(con) && /internal out \S+ -> \S+: icmp6: 2001:db8:dead::1 unreachable route/.test(con),
+      'ISP 回的錯誤訊息穿過 FortiGate 回到來源（連線紀錄放行）；sniffer 印 icmp6: … unreachable route');
+    // FortiGate 自己的 execute ping6 / tracert6
+    const { fortiSession } = await import('../src/engine/fortios.js');
+    const { fortiRun } = await import('../src/ui/forticli.js');
+    const F = fortiSession(() => s4.devices.fg, () => s4);
+    const fg = (...lines) => { const o = []; for (const l of lines) fortiRun({ state: s4, showTrace() {}, refreshLive() {} }, 'fg', F, l, (x) => o.push(x)); return o.join('\n'); };
+    const p6 = fg('execute ping6 2001:4860:4860::8888'), u6 = fg('execute ping6 2001:db8:dead::1'), t6 = fg('execute tracert6 2001:4860:4860::8888'), tu = fg('execute tracert6 2001:db8:dead::1');
+    ok(/^PING 2001:4860:4860::8888\(2001:4860:4860::8888\) 56 data bytes$/m.test(p6) && /^64 bytes from 2001:4860:4860::8888: icmp_seq=5 ttl=\d+ time=[\d.]+ ms$/m.test(p6) && /^5 packets transmitted, 5 packets received, 0% packet loss/m.test(p6) && /^rtt min\/avg\/max\/mdev = /m.test(p6),
+      'FortiGate：execute ping6');
+    ok(/^From \S+ icmp_seq=1 Destination unreachable: No route$/m.test(u6) && /^5 packets transmitted, 0 packets received, \+5 errors, 100% packet loss/m.test(u6), 'execute ping6：ISP 回 no route');
+    ok(/^traceroute to 2001:4860:4860::8888 \(2001:4860:4860::8888\) from \S+, 30 hops max, 16 byte packets$/m.test(t6) && /^ 1 {2}\S+ {2}[\d.]+ ms {2}[\d.]+ ms {2}[\d.]+ ms$/m.test(t6) && /^ \d {2}2001:4860:4860::8888 {2}/m.test(t6)
+      && /^ 1 {2}\S+ {2}[\d.]+ ms !N {2}[\d.]+ ms !N {2}[\d.]+ ms !N$/m.test(tu), 'execute tracert6：一站一站列出來，沒有路由的那一站標 !N');
+    ok(/execute ping6 <IPv6 位址>/.test(fg('execute ping6 abc')), '位址打錯：印出用法');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

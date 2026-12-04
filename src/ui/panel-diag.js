@@ -3,7 +3,7 @@ import { h, button, icon, ownKeys } from './dom.js';
 import { note, cardHead, field, sel } from './form.js';
 import { fmtIp } from '../engine/ip.js';
 import { isBridgePort } from '../engine/sim.js';
-import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, BCAST } from '../engine/wire.js';
+import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, ICMP6_UNREACH, BCAST } from '../engine/wire.js';
 import { pcapBytes } from '../engine/pcap.js';
 import { SIM_EPOCH } from '../engine/ops.js';
 import { saveBinary } from './save.js';
@@ -202,6 +202,16 @@ function v6Layers(f, L) {
       ['說明', m.pref === 'high'
         ? '優先權是 High：同一個網段有好幾台在送 RA 的話，主機會優先把這一台當成預設閘道。正常的路由器很少改這個值 —— 先看來源的 MAC 是不是自己的路由器。RA 沒有任何驗證，誰都可以送：接使用者的埠要開 RA Guard'
         : `路由器每 200 秒向 ff02::1（所有節點）送一次。主機靠它知道三件事：預設閘道是誰（就是這個封包的來源，路由器的 link-local）、這個網段的前綴${m.a ? '（Autonomous = 1：自己用前綴組出位址，SLAAC）' : '（Autonomous = 0：不要自己組位址）'}、${m.m ? '位址要向 DHCPv6 要（Managed = 1）' : m.o ? '位址以外的設定（DNS）向 DHCPv6 要（Other = 1）' : '不需要 DHCPv6（M、O 都是 0）'}`]], m.pref === 'high' ? 'warn' : ''));
+  } else if (m && (m.type === 'unreach' || m.type === 'timex')) {
+    const o = m.orig || {}, tx = m.type === 'timex';
+    const why = tx ? 'Hop Limit 減到 0，封包被這台路由器丟掉。traceroute 就是靠它：故意送 Hop Limit 是 1、2、3… 的封包，看是誰回這個訊息。平常的流量收到它，代表路上有路由迴圈'
+      : m.code === 0 ? '送這個訊息的路由器沒有往目的地的路由，所以把封包丟掉，並且告訴來源。來源位址就是那一台路由器：去看它的 show ipv6 route 少了什麼'
+        : m.code === 1 ? '封包被這台路由器的 ACL 拒絕了。IOS 預設會回這個訊息（介面上設 no ipv6 unreachables 就不回，來源只會看到逾時）；防火牆通常直接丟掉、什麼都不回'
+          : '路由器有往那個網段的路由（通常就是它直接連接的網段），但是用 Neighbor Solicitation 問了三次都沒有人回答：那個位址上沒有設備，或是它關機了';
+    out.push(L('Internet Control Message Protocol v6', [['Type', tx ? `Time Exceeded (${ICMP6_TYPE.timex})` : `Destination Unreachable (${ICMP6_TYPE.unreach})`],
+      ['Code', tx ? '0 (hop limit exceeded in transit)' : `${m.code} (${ICMP6_UNREACH[m.code] || '?'})`],
+      ['原本的封包', `${o.src6} → ${o.dst6}，${o.proto === 'icmp6' ? `ICMPv6 Echo request（seq=${o.seq || 1}）` : `${String(o.proto || '').toUpperCase()} ${o.sport} → ${o.dport}`}，Hop Limit ${o.hl}`],
+      ['說明', why + '。錯誤訊息後面帶著原本那個封包（放得下多少就放多少），來源靠它知道是哪一個連線出了問題']], 'warn'));
   } else if (m) {
     out.push(L('Internet Control Message Protocol v6', [['Type', m.type === 'reply' ? `Echo (ping) reply (${ICMP6_TYPE.reply})` : `Echo (ping) request (${ICMP6_TYPE.echo})`], ['Identifier', '0x' + (m.id || 0).toString(16).padStart(4, '0')], ['Sequence', String(m.seq || 1)]]));
   }

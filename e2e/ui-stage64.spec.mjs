@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMPv6 的錯誤訊息與 IOS / FortiGate 的 IPv6 ping。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -281,4 +281,83 @@ test('路由器的 IPv6 鄰居快取：替別人轉送之後兩邊的主機都�
   await typeCmd(page, 'clear ipv6 neighbors', 'show ipv6 neighbors');
   await expect(out(page)).toContainText('鄰居快取是空的');
   expect(await scan(page, '#panel', 'Router・CLI')).toEqual([]);
+});
+
+test('ICMPv6 的錯誤訊息：主機的 ping / traceroute / curl 看得到路由器回的 Destination Unreachable，封包擷取裡有這個封包', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l34');
+  await pick(page, 'pc-a', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc-a', '終端機');
+  // 另一個網段上沒有這個位址：路由器問不到鄰居，回 address unreachable
+  await typeCmd(page, 'ping -c 1 2001:db8:b::99');
+  await expect(out(page)).toContainText('From 2001:db8:a::1 icmp_seq=1 Destination unreachable: Address unreachable');
+  await expect(out(page)).toContainText('1 packets transmitted, 0 received, +1 errors, 100% packet loss');
+  // 同一台路由器出現兩次：第一列是它回的 Time Exceeded，第二列才是錯誤
+  await typeCmd(page, 'traceroute 2001:db8:b::99');
+  await expect(out(page)).toContainText(/1\s+2001:db8:a::1 \(2001:db8:a::1\)\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s+（Router）/);
+  await expect(out(page)).toContainText(/2\s+2001:db8:a::1 \(2001:db8:a::1\)\s+[\d.]+ ms !H\s+[\d.]+ ms !H\s+[\d.]+ ms !H/);
+  // 路由器沒有往那裡的路由：no route，那一站只出現一次
+  await typeCmd(page, 'ping -c 1 2001:db8:ffff::1');
+  await expect(out(page)).toContainText('From 2001:db8:a::1 icmp_seq=1 Destination unreachable: No route');
+  await typeCmd(page, 'traceroute 2001:db8:ffff::1');
+  await expect(out(page)).toContainText(/1\s+2001:db8:a::1 \(2001:db8:a::1\)\s+[\d.]+ ms !N\s+[\d.]+ ms !N\s+[\d.]+ ms !N/);
+  // TCP 連線馬上就知道連不上，不用等逾時
+  await typeCmd(page, 'curl http://[2001:db8:b::99]/');
+  await expect(out(page)).toContainText('curl: (7) Failed to connect to 2001:db8:b::99 port 80: No route to host');
+  await typeCmd(page, 'curl http://[2001:db8:ffff::1]/');
+  await expect(out(page)).toContainText('curl: (7) Failed to connect to 2001:db8:ffff::1 port 80: Network is unreachable');
+  await typeCmd(page, 'curl http://[2001:db8:a::10]:8081/');
+  await expect(out(page)).toContainText('curl: (7) Failed to connect to 2001:db8:a::10 port 8081: Connection refused');
+  expect(await scan(page, '#panel', 'PC-A・終端機')).toEqual([]);
+  // 擷取：錯誤訊息裡帶著原本那個封包
+  await pick(page, 'pc-a', '封包擷取');
+  const list = page.locator('#panel .cap-list'), det = page.locator('#panel .cap-detail');
+  await expect(list.locator('.cap-row', { hasText: 'Destination Unreachable (no route to destination)' }).first()).toBeVisible();
+  const row = list.locator('.cap-row', { hasText: 'Destination Unreachable (Address unreachable)' }).first();
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect(det).toContainText('Destination Unreachable (1)');
+  await expect(det).toContainText('3 (Address unreachable)');
+  await expect(det).toContainText(/原本的封包\s*2001:db8:a:[0-9a-f:]+ → 2001:db8:b::99/);
+  await expect(det).toContainText('用 Neighbor Solicitation 問了三次都沒有人回答');
+  const filter = page.locator('#panel input[placeholder^="篩選"]');
+  await filter.fill('icmpv6.type == 1');
+  // 兩次 ping、兩次 traceroute、兩次 curl 各收到一個（Connection refused 是對方的 TCP RST，不是 ICMPv6）
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 6 個');
+  expect(await scan(page, '#panel', 'PC-A・封包擷取')).toEqual([]);
+});
+
+test('IOS 的 ping / traceroute 可以用 IPv6 位址：U 沒有路由、H 問不到位址；FortiGate 的 execute ping6 / tracert6', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l52');
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'ping 2001:db8:3::1');
+  await expect(out(page)).toContainText('Sending 5, 100-byte ICMP Echos to 2001:DB8:3::1, timeout is 2 seconds:');
+  await expect(out(page)).toContainText(/!!!!!\s*Success rate is 100 percent \(5\/5\), round-trip min\/avg\/max = \d+\/\d+\/\d+ ms/);
+  await typeCmd(page, 'ping ipv6 2001:db8:3::1 source GigabitEthernet0/0/0');
+  await expect(out(page)).toContainText('Packet sent with a source address of 2001:DB8:1::1');
+  // R3 的區域網路上沒有這個位址：R3 回 address unreachable
+  await typeCmd(page, 'ping 2001:db8:3::dead');
+  await expect(out(page)).toContainText(/\.H\.H\.\s*Success rate is 0 percent \(0\/5\)/);
+  await expect(out(page)).toContainText('H 代表 2001:DB8:13::3 回了 ICMPv6 Destination Unreachable');
+  await typeCmd(page, 'traceroute 2001:db8:3::dead');
+  await expect(out(page)).toContainText('Tracing the route to 2001:DB8:3::DEAD');
+  await expect(out(page)).toContainText(/1 2001:DB8:13::3 \d+ msec \d+ msec \d+ msec\s*2 2001:DB8:13::3 !H\s+!H\s+!H/);
+  // 自己的路由表裡就沒有：一個都沒送出去
+  await typeCmd(page, 'ping 2001:db8:ffff::1');
+  await expect(out(page)).toContainText('% No valid route for destination');
+  await expect(out(page)).toContainText('Success rate is 0 percent (0/1)');
+  expect(await scan(page, '#panel', 'R1・CLI')).toEqual([]);
+  // FortiGate
+  await open(page, 'l119');
+  await pick(page, 'fg', 'CLI');
+  await typeCmd(page, 'execute ping6 2001:4860:4860::8888');
+  await expect(out(page)).toContainText('PING 2001:4860:4860::8888(2001:4860:4860::8888) 56 data bytes');
+  await expect(out(page)).toContainText('5 packets transmitted, 5 packets received, 0% packet loss');
+  await typeCmd(page, 'execute ping6 2001:db8:dead::1');
+  await expect(out(page)).toContainText(/From [0-9a-f:]+ icmp_seq=5 Destination unreachable: No route/);
+  await typeCmd(page, 'execute tracert6 2001:db8:dead::1');
+  await expect(out(page)).toContainText(/1\s+[0-9a-f:]+\s+[\d.]+ ms !N\s+[\d.]+ ms !N\s+[\d.]+ ms !N/);
+  expect(await scan(page, '#panel', 'FortiGate・CLI')).toEqual([]);
 });

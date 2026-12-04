@@ -460,21 +460,22 @@ function deliver6(dev, pkt) {
   return `${dev.name} 沒有在 ${pkt.proto.toUpperCase()}/${pkt.dport} 提供服務（連線被拒絕）`;
 }
 
-const desc6 = (p) => (p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
+const desc6 = (p) => (p.err ? `ICMPv6 ${ERR6[p.err.k].name}` : p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
   + `　${fmtIp6(p.src)} → ${fmtIp6(p.dst)}`;
 
 function forward6(state, ctx, startId, pkt) {
   let dev = state.devices[startId], inIf = null;
-  const drop = (reason) => {
+  // code：這次丟棄，路由器會回哪一種 ICMPv6 錯誤給來源（N 沒有路由、A 被 ACL 擋掉、H 問不到下一站的 MAC、T Hop Limit 用完）；沒有給就是默默丟掉
+  const drop = (reason, code) => {
     ctx.log.push({ dev: dev.id, kind: 'drop', text: reason });
-    return { ok: false, dev: dev.id, reason };
+    return { ok: false, dev: dev.id, reason, code, inIf };
   };
   if ((state.down || {})[dev.id]) return drop(`${dev.name} 已經關機`);
   for (let n = 0; n < 32; n++) {
     // 進方向的 ACL：給路由器自己的封包也會被檢查
     if (inIf && inIf.acl6In && dev.routing) {
       const x = acl6Check(dev, inIf.acl6In, pkt, ctx.quiet);
-      if (x) return drop(`${dev.name} 的 ${inIf.label} 進方向的 IPv6 ACL「${inIf.acl6In}」拒絕了這個封包：${x.text}`);
+      if (x) return drop(`${dev.name} 的 ${inIf.label} 進方向的 IPv6 ACL「${inIf.acl6In}」拒絕了這個封包：${x.text}`, 'A');
     }
     if (isLocal6(dev, pkt.dst)) return { ok: true, dev: dev.id, rxIf: inIf };
     // NAT64：目的地在 NAT64 的前綴裡（例如 64:ff9b::/96），從啟用 nat64 的介面進來 → 交給 transact6 換成 IPv4
@@ -488,7 +489,7 @@ function forward6(state, ctx, startId, pkt) {
     if (inIf) {
       if (!dev.routing) return drop(`${dev.name} 收到不是給自己的 IPv6 封包，它不是路由器所以直接丟棄`);
       if (!dev.v6routing && dev.kind !== 'internet' && dev.kind !== 'firewall') return drop(`${dev.name} 沒有啟用 IPv6 路由 (ipv6 unicast-routing)，不會轉送 IPv6 封包`);
-      if (--pkt.hl <= 0) return drop('Hop Limit 歸零，封包被丟棄（可能有路由迴圈）');
+      if (--pkt.hl <= 0) return drop('Hop Limit 歸零，封包被丟棄（可能有路由迴圈）', 'T');
       if (!pkt.reply) ctx.l3.push({ dev: dev.id, ip6: inIf.rt.v6.addrs[0] ? inIf.rt.v6.addrs[0].ip : inIf.rt.v6.ll });
     }
     const r = lookup6(dev, pkt.dst, pkt.src);
@@ -496,10 +497,10 @@ function forward6(state, ctx, startId, pkt) {
     if (!r) {
       const any = dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.length);
       const note = dev.ifaces.map((i) => i.rt.v6 && i.rt.v6.note).find(Boolean);
-      if (dev.kind === 'host') return drop(any ? `${fmtIp6(pkt.dst)} 不在 ${dev.name} 的網段內，而且沒有 IPv6 預設閘道${note ? '（' + note + '）' : ''}` : `${dev.name} 沒有可用的 IPv6 位址${note ? '（' + note + '）' : ''}`);
-      if (dev.kind === 'internet') return drop(`${fmtIp6(pkt.dst)} 不是 ISP 配給任何客戶的前綴：網際網路上沒有往它的路由（是不是用了以前的 ISP 或自己編的前綴？）`);
+      if (dev.kind === 'host') return drop(any ? `${fmtIp6(pkt.dst)} 不在 ${dev.name} 的網段內，而且沒有 IPv6 預設閘道${note ? '（' + note + '）' : ''}` : `${dev.name} 沒有可用的 IPv6 位址${note ? '（' + note + '）' : ''}`, 'N');
+      if (dev.kind === 'internet') return drop(`${fmtIp6(pkt.dst)} 不是 ISP 配給任何客戶的前綴：網際網路上沒有往它的路由（是不是用了以前的 ISP 或自己編的前綴？）`, 'N');
       const bad = (dev.rt.routes6 || []).find((x) => x.bad);
-      return drop(`${dev.name} 的 IPv6 路由表裡沒有通往 ${fmtIp6(pkt.dst)} 的路由${bad ? '（' + bad.bad + '）' : ''}`);
+      return drop(`${dev.name} 的 IPv6 路由表裡沒有通往 ${fmtIp6(pkt.dst)} 的路由${bad ? '（' + bad.bad + '）' : ''}`, 'N');
     }
     // 防火牆的政策：IPv6 要比對政策的 srcaddr6 / dstaddr6（回程封包由連線紀錄放行）
     if (inIf && dev.kind === 'firewall' && !pkt.reply) {
@@ -510,7 +511,7 @@ function forward6(state, ctx, startId, pkt) {
     // 出方向的 ACL 只檢查轉送的封包（路由器自己送出的不檢查，和 IOS 一樣）
     if (inIf && r.iface.acl6Out && dev.routing) {
       const x = acl6Check(dev, r.iface.acl6Out, pkt, ctx.quiet);
-      if (x) return drop(`${dev.name} 的 ${r.iface.label} 出方向的 IPv6 ACL「${r.iface.acl6Out}」拒絕了這個封包：${x.text}`);
+      if (x) return drop(`${dev.name} 的 ${r.iface.label} 出方向的 IPv6 ACL「${r.iface.acl6Out}」拒絕了這個封包：${x.text}`, 'A');
     }
     const nh = r.via ?? pkt.dst;
     // IPv6 從 Tunnel 出去：外面包一層 IPv4（GRE 是協定 47、6in4 是協定 41），經過只有 IPv4 的網路送到對面
@@ -534,16 +535,16 @@ function forward6(state, ctx, startId, pkt) {
     const eps = l2Explore(state, dev.id, r.iface);
     if (eps.storm) return drop(`廣播風暴！${state.devices[eps.storm].name} 所在的網段形成了迴圈`);
     const tgt = eps.find((e) => owns6(e.iface, nh));
-    if (!tgt) { ndFail(state, ctx, dev, r.iface, nh, eps, pkt); return drop(`鄰居探索 (NDP) 沒有回應：這個網段上找不到 ${fmtIp6(nh)}`); }
+    if (!tgt) { ndFail(state, ctx, dev, r.iface, nh, eps, pkt); return drop(`鄰居探索 (NDP) 沒有回應：這個網段上找不到 ${fmtIp6(nh)}`, 'H'); }
     const nd = ndBlocked(state, dev, r.iface, tgt);
-    if (nd) { ndFail(state, ctx, dev, r.iface, nh, eps, pkt); return drop(nd); }
+    if (nd) { ndFail(state, ctx, dev, r.iface, nh, eps, pkt); return drop(nd, 'H'); }
     // 鄰居快取裡沒有下一站的 MAC 就先問（NS / NA）；有的話直接用
     const tmac = ndResolve(state, ctx, dev, r.iface, nh, tgt, eps, pkt, !inIf);
     ctx.log.push({ dev: dev.id, kind: 'l2', text: (r.via != null ? `查路由 → 下一站 ${fmtIp6(nh)}${r.type === 'O' ? '（OSPFv3）' : r.type === 'E' ? '（EIGRP）' : r.type === 'R' ? '（RIPng）' : ''}：` : '') + [dev.name, ...tgt.path.map((h) => state.devices[h.to].name)].join(' → '),
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
       frame: { v6: true, smac: r.iface.rt.mac, dmac: tmac, tags: [...new Set(tgt.path.map((h) => h.tag).filter((t) => t != null))], src6: fmtIp6(pkt.src), dst6: fmtIp6(pkt.dst), hl: pkt.hl,
-        proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply, id: pkt.id, wifi: tgt.path.some((h) => h.wifi) } });
-    for (const h of tgt.path) ctx.hops.push({ ...h, reply: pkt.reply, proto: pkt.proto === 'icmp' ? 'icmp6' : pkt.proto, ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}) });
+        proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply, id: pkt.id, wifi: tgt.path.some((h) => h.wifi), ...(pkt.err ? { err: pkt.err } : {}) } });
+    for (const h of tgt.path) ctx.hops.push({ ...h, reply: pkt.reply, proto: pkt.proto === 'icmp' ? 'icmp6' : pkt.proto, ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.err ? { err: pkt.err.type } : {}) });
     if (!ctx.quiet) {
       // 線路上真的有訊框：沿路的交換器學到來源 MAC，介面的計數器、封包擷取、SPAN 都看得到
       learnPath(state, tgt.path, r.iface.rt.mac);
@@ -590,9 +591,41 @@ function srcFor(dev, dst) {
   return any ? preferTemp(any.rt.v6, any.rt.v6.addrs[0]).ip : 0n;
 }
 
+/** 路由器丟掉轉送中的封包時回的 ICMPv6 錯誤（RFC 4443）。k 是 forward6 給的代碼 */
+export const ERR6 = {
+  N: { type: 'unreach', code: 0, name: 'Destination Unreachable（code 0，no route to destination：我沒有往那裡的路由）' },
+  A: { type: 'unreach', code: 1, name: 'Destination Unreachable（code 1，administratively prohibited：被 ACL 擋掉）' },
+  H: { type: 'unreach', code: 3, name: 'Destination Unreachable（code 3，address unreachable：問不到這個位址的 MAC）' },
+  T: { type: 'timex', code: 0, name: 'Time Exceeded（code 0，hop limit exceeded in transit）' },
+};
+
 /**
- * IPv6 的一次往返：dst 是 BigInt。spec.proto 預設 ICMPv6 Echo；'tcp' / 'udp' 要給 dport。
- * 回傳 { ok, reason, failDev, log, hops, l3, responder, rxIf, phase, srcIp（這台選的來源位址） }
+ * 轉送中的封包被路由器丟掉：回一個 ICMPv6 錯誤給來源。這個錯誤訊息是真的封包 —— 照那台路由器自己的路由表送回去，
+ * 路上的 ACL、鄰居探索照樣算，擷取得到；送不回去的話，來源就只看到逾時。
+ * FortiGate 預設默默丟掉不回；來源自己送不出去的（沒有路由、問不到鄰居）是本機的錯誤，線路上沒有封包。
+ * 回傳 { code: 'N' | 'A' | 'H' | 'T', from: 錯誤訊息的來源位址, dev, same: traceroute 的這一站就是它自己那一列 } 或 null
+ */
+function icmpError6(state, ctx, fromId, req, a) {
+  const fd = state.devices[a.dev], e = ERR6[a.code], inIf = a.inIf;
+  if (!e || !fd || a.dev === fromId || !inIf || !inIf.rt || !inIf.rt.v6) return null;
+  if (!(fd.kind === 'router' || fd.kind === 'l3switch' || fd.kind === 'internet')) return null;
+  // 來源位址：封包進來的那個介面的全域位址（往來源的方向）；那個介面只有 link-local 的話，用這台設備別的全域位址
+  const v = inIf.rt.v6, other = fd.ifaces.find((i) => i.rt && i.rt.v6 && i.rt.v6.addrs.length);
+  const ip = v.addrs[0] ? v.addrs[0].ip : other ? other.rt.v6.addrs[0].ip : v.ll;
+  // 錯誤訊息裡帶著原本那個封包（到這一站時的樣子），來源靠它知道是哪一個連線出了問題
+  const orig = { src6: fmtIp6(req.src), dst6: fmtIp6(req.dst), proto: req.proto === 'icmp' ? 'icmp6' : req.proto, hl: Math.max(0, req.hl), id: req.id, seq: req.seq, sport: req.sport, dport: req.dport };
+  const pkt = { src: ip, dst: req.src, hl: 64, reply: true, proto: 'icmp', icmp: e.type === 'unreach' ? 'unreachable' : 'time-exceeded', err: { k: a.code, type: e.type, code: e.code, orig } };
+  const same = a.code === 'N' && ctx.l3.length > 0 && ctx.l3[ctx.l3.length - 1].dev === fd.id;
+  ctx.log.push({ dev: fd.id, kind: 'tx', text: '回給來源 ' + desc6(pkt) });
+  const b = forward6(state, ctx, fd.id, pkt);
+  if (!b.ok || b.dev !== fromId) return null;
+  ctx.log.push({ dev: fromId, kind: 'rx', text: `收到 ${fmtIp6(ip)}（${fd.name}）的 ICMPv6 錯誤訊息：${e.name}` });
+  return { code: a.code, from: ip, dev: fd.id, same };
+}
+
+/**
+ * IPv6 的一次往返：dst 是 BigInt。spec.proto 預設 ICMPv6 Echo；'tcp' / 'udp' 要給 dport；spec.src 指定來源位址（IOS 的 ping … source）。
+ * 回傳 { ok, reason, failDev, failCode, unr（收到的 ICMPv6 錯誤）, log, hops, l3, responder, rxIf, phase, srcIp（這台選的來源位址） }
  */
 export function transact6(state, fromId, dst, spec = {}) {
   const ctx = { log: [], hops: [], l3: [], quiet: !!spec.quiet };
@@ -604,14 +637,17 @@ export function transact6(state, fromId, dst, spec = {}) {
     ctx.log.push({ dev: fromId, kind: 'ok', text: `${fmtIp6(dst)} 就是自己，本機迴路成功` });
     return done({ ok: true, responder: fromId });
   }
-  from = srcFor(src, dst);
+  from = spec.src ?? srcFor(src, dst);
   const sport = spec.sport || (proto === 'icmp' ? 0 : 49152 + (fnv(String(fromId) + dst.toString(16)) % 16000));
   // ICMPv6 Echo 的識別碼（同一個 ping 的每個封包都一樣）與序號
   const echo = proto === 'icmp' ? { id: 1 + (fnv('echo|' + fromId) % 65000), seq: spec.seq || 1 } : {};
   const req = { src: from, dst, hl: 64, reply: false, proto, sport, dport: spec.dport || 0, icmp: proto === 'icmp' ? 'echo-request' : undefined, ...echo };
   ctx.log.push({ dev: fromId, kind: 'tx', text: '送出 ' + desc6(req) });
   const a = forward6(state, ctx, fromId, req);
-  if (!a.ok) return done({ ok: false, reason: a.reason, failDev: a.dev, phase: 'request' });
+  if (!a.ok) {
+    const unr = icmpError6(state, ctx, fromId, req, a);
+    return done({ ok: false, reason: a.reason, failDev: a.dev, failCode: a.code, phase: 'request', ...(unr ? { unr } : {}) });
+  }
   if (a.nat64) return done(nat64Trip(state, ctx, state.devices[a.dev], req, sport, from, fromId));
   const target = state.devices[a.dev];
   const refuse = deliver6(target, req);

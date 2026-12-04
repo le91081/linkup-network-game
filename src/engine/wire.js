@@ -81,7 +81,9 @@ export function addrPair(f) {
   return [fmtIp(f.src), f.dst === 0xffffffff ? '255.255.255.255' : fmtIp(f.dst)];
 }
 /** ICMPv6 的類型號碼 */
-export const ICMP6_TYPE = { echo: 128, reply: 129, rs: 133, ra: 134, ns: 135, na: 136 };
+export const ICMP6_TYPE = { unreach: 1, timex: 3, echo: 128, reply: 129, rs: 133, ra: 134, ns: 135, na: 136 };
+/** ICMPv6 Destination Unreachable 的 code（Wireshark 的寫法） */
+export const ICMP6_UNREACH = { 0: 'no route to destination', 1: 'Administratively prohibited', 3: 'Address unreachable' };
 const flags = (f) => (f.proto !== 'tcp' ? '' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
 const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK' };
 
@@ -112,6 +114,8 @@ export function infoOf(f) {
     if (m.type === 'na') return `Neighbor Advertisement ${m.target} (${[m.r && 'rtr', m.s && 'sol', m.o && 'ovr'].filter(Boolean).join(', ')}) is at ${m.lla}`;
     if (m.type === 'ra') return `Router Advertisement from ${m.lla}`;
     if (m.type === 'rs') return `Router Solicitation from ${m.lla}`;
+    if (m.type === 'unreach') return `Destination Unreachable (${ICMP6_UNREACH[m.code] || 'code ' + m.code})`;
+    if (m.type === 'timex') return 'Time Exceeded (hop limit exceeded in transit)';
     return `Echo (ping) ${m.type === 'reply' ? 'reply  ' : 'request'}  id=0x${(m.id || 0).toString(16).padStart(4, '0')}, seq=${m.seq || 1}, hop limit=${f.hl}`;
   }
   if (f.proto === 'icmp' && f.icmpErr) return `Destination unreachable (Fragmentation needed)  next-hop MTU=${f.mtu}`;
@@ -694,6 +698,8 @@ export function displayFilter(text) {
       if (k === 'ipv6.addr' && ip6) return wrap((f) => !!f.v6 && (f.src6 === ip6 || f.dst6 === ip6));
       if (k === 'ipv6.src' && ip6) return wrap((f) => !!f.v6 && f.src6 === ip6);
       if (k === 'ipv6.dst' && ip6) return wrap((f) => !!f.v6 && f.dst6 === ip6);
+      // icmpv6.type == 1（Destination Unreachable）、135（Neighbor Solicitation）…
+      if (k === 'icmpv6.type' && /^\d+$/.test(v)) return wrap((f) => f.proto === 'icmp6' && !!f.icmp6 && ICMP6_TYPE[f.icmp6.type] === +v);
       if (k === 'eth.addr') return wrap((f) => f.smac === v || f.dmac === v);
       if (k === 'vlan.id' && /^\d+$/.test(v)) return wrap((f) => f.tag === +v);
       return null;
@@ -755,7 +761,7 @@ function sniff(state, devId, pid, dir, f) {
   if (f.proto === 'arp') body = f.arp.op === 1 ? `arp who-has ${fmtIp(f.arp.tip)} tell ${fmtIp(f.arp.sip)}` : `arp reply ${fmtIp(f.arp.sip)} is-at ${f.arp.sha}`;
   else if (f.v6) {
     const m = f.icmp6, e6 = (ip, port) => (f.proto === 'tcp' || f.proto === 'udp' ? `${ip}.${port}` : ip);
-    const what = m ? (m.type === 'ns' ? `icmp6: neighbor sol: who has ${m.target}` : m.type === 'na' ? `icmp6: neighbor adv: tgt is ${m.target}` : m.type === 'ra' ? 'icmp6: router advertisement' : `icmp6: echo ${m.type === 'reply' ? 'reply' : 'request'} seq ${m.seq || 1}`)
+    const what = m ? (m.type === 'ns' ? `icmp6: neighbor sol: who has ${m.target}` : m.type === 'na' ? `icmp6: neighbor adv: tgt is ${m.target}` : m.type === 'ra' ? 'icmp6: router advertisement' : m.type === 'unreach' ? `icmp6: ${(m.orig || {}).dst6} unreachable ${{ 0: 'route', 1: 'prohibited', 3: 'address' }[m.code] || 'code ' + m.code}` : m.type === 'timex' ? `icmp6: time exceed in-transit for ${(m.orig || {}).dst6}` : `icmp6: echo ${m.type === 'reply' ? 'reply' : 'request'} seq ${m.seq || 1}`)
       : f.proto === 'tcp' ? (f.reply ? 'syn 1 ack 1' : 'syn 1') : `${f.proto} ${Math.max(0, (f.len || 48) - 48)}`;
     body = `${e6(f.src6, f.sport)} -> ${e6(f.dst6, f.dport)}: ${what}`;
   } else {

@@ -444,7 +444,18 @@ export function buildTerminal(ctx, body) {
         app.showTrace(`${dev.name}> ${line}`, res.log, res.hops, res);
         if (res.ok && c === 'telnet') { print(`Trying ${fmtIp6(d6)}...`); print(`Connected to ${fmtIp6(d6)}.`, 'ok'); print("Escape character is '^]'.", 'dim'); }
         else if (res.ok) print('HTTP/1.1 200 OK', 'ok');
-        else { print(c === 'telnet' ? 'telnet: Unable to connect to remote host: Connection timed out' : `curl: (28) Failed to connect to ${fmtIp6(d6)} port ${port}: Timed out`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+        else {
+          // 連不上的原因照 Linux 的 errno：對方回 RST 是 Connection refused；路上的路由器回了 ICMPv6 錯誤的話，
+          // no route → Network is unreachable、address unreachable → No route to host、administratively prohibited → Permission denied；什麼都沒收到才是逾時
+          const u = res.unr, mine = res.failDev === dev.id && res.phase === 'request';
+          const why = res.responder && res.phase === 'request' ? 'Connection refused'
+            : (u && u.code === 'N') || (mine && res.failCode === 'N') ? 'Network is unreachable'
+              : (u && u.code === 'H') || (mine && res.failCode === 'H') ? 'No route to host'
+                : u && u.code === 'A' ? 'Permission denied' : null;
+          print(c === 'telnet' ? `telnet: Unable to connect to remote host: ${why || 'Connection timed out'}` : why ? `curl: (7) Failed to connect to ${fmtIp6(d6)} port ${port}: ${why}` : `curl: (28) Failed to connect to ${fmtIp6(d6)} port ${port}: Timed out`, 'bad');
+          if (u) print(`  ↳ ${fmtIp6(u.from)}（${st().devices[u.dev].name}）回了 ICMPv6 Destination Unreachable，所以馬上就知道連不上，不用等到逾時`, 'hint');
+          print('  ↳ ' + res.reason, 'hint');
+        }
       }
     } else if (c === 'curl') {
       webCurl(args);
@@ -1218,9 +1229,20 @@ export function buildTerminal(ctx, body) {
       {
         print(`traceroute to ${named ? target : a6} (${a6}), 30 hops max, 80 byte packets`);
         const cols = (dv) => ms3(rttSamples(st(), res, 3, 74, dv));
-        res.l3.forEach((x, n) => row(n + 1, `${numeric ? fmtIp6(x.ip6) : `${fmtIp6(x.ip6)} (${fmtIp6(x.ip6)})`}  ${cols(x.dev)}  （${st().devices[x.dev].name}）`));
-        if (res.ok) row(res.l3.length + 1, `${numeric ? a6 : `${named ? target : a6} (${a6})`}  ${cols(null)}`, 'ok');
-        else { row(res.l3.length + 1, '* * *', 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+        // 這台電腦自己就沒有往那裡的路由：探測封包根本送不出去
+        if (!res.ok && res.failDev === dev.id && res.failCode === 'N') { print('connect: Network is unreachable', 'bad'); print('  ↳ ' + res.reason, 'hint'); return; }
+        const nm6 = (a) => (numeric ? fmtIp6(a) : `${fmtIp6(a)} (${fmtIp6(a)})`);
+        // 路由器回了 ICMPv6 Destination Unreachable：那一站的時間後面有記號。沒有路由的那一台只出現一次（它連 Hop Limit 都還沒檢查就丟了）；
+        // 問不到位址、出方向的 ACL 則是同一台出現兩次 —— 前一列是它回的 Time Exceeded，後一列才是錯誤
+        const u = res.unr, mark = u ? { N: '!N', A: '!X', H: '!H' }[u.code] : null;
+        const list = mark && u.same ? res.l3.slice(0, -1) : res.l3;
+        list.forEach((x, n) => row(n + 1, `${nm6(x.ip6)}  ${cols(x.dev)}  （${st().devices[x.dev].name}）`));
+        if (res.ok) row(list.length + 1, `${numeric ? a6 : `${named ? target : a6} (${a6})`}  ${cols(null)}`, 'ok');
+        else if (mark) {
+          row(list.length + 1, `${nm6(u.from)}  ${rttSamples(st(), res, 3, 74, u.dev).map((v) => `${v.toFixed(3)} ms ${mark}`).join('  ')}  （${st().devices[u.dev].name}）`, 'bad');
+          print(`  ↳ ${mark}：${u.code === 'A' ? '被那一站的 ACL 擋掉（ICMPv6 administratively prohibited）' : u.code === 'N' ? '那一站沒有通往目的地的路由（ICMPv6 no route to destination）' : '那一站在自己的網段上問不到這個位址（ICMPv6 address unreachable）'}`, 'hint');
+          print('  ↳ ' + res.reason, 'hint');
+        } else { row(list.length + 1, '* * *', 'bad'); print('  ↳ ' + res.reason, 'hint'); }
         return;
       }
     }

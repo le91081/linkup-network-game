@@ -7,6 +7,14 @@ import { fmtIp } from './ip.js';
 import { fmtIp6 } from './ip6.js';
 import { linuxMs, rttSamples } from './latency.js';
 
+/** iputils 的 ping 收到 ICMPv6 錯誤時印的字（N 沒有路由、A 被擋掉、H 問不到位址、T Hop Limit 用完） */
+export const PING6_ERR = {
+  N: 'Destination unreachable: No route',
+  A: 'Destination unreachable: Administratively prohibited',
+  H: 'Destination unreachable: Address unreachable',
+  T: 'Time exceeded: Hop limit',
+};
+
 /**
  * 開始一個 ping。spec：
  *   fam    4 或 6
@@ -53,6 +61,13 @@ export function pingStep(state, job) {
     put('ping: sendmsg: Network is unreachable', 'bad');
     return { res, lines };
   }
+  // IPv6 也一樣：這台電腦自己就沒有往那裡的路由（沒有預設閘道、沒有位址），封包根本沒送出去
+  if (v6 && !res.ok && res.failDev === job.dev && res.failCode === 'N') {
+    if (!job.sent) return { res, lines: [{ t: 'ping: connect: Network is unreachable', c: 'bad' }], fatal: true };
+    job.sent = n; job.errs++;
+    put('ping: sendmsg: Network is unreachable', 'bad');
+    return { res, lines };
+  }
   job.sent = n;
   if (res.ok) {
     const bytes = job.size + (v6 ? 62 : 42);
@@ -62,7 +77,10 @@ export function pingStep(state, job) {
     const from = v6 ? addr : job.name !== addr ? `${job.name} (${addr})` : addr;
     put(`${job.size + 8} bytes from ${from}: icmp_seq=${n} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length} time=${linuxMs(ms)} ms`, 'ok');
   } else if (v6) {
-    if (res.phase !== 'reply' && !res.silent && res.failDev === job.dev) { job.errs++; put(`From ${addr} icmp_seq=${n} Destination unreachable: Address unreachable`, 'bad'); }
+    // 路上的路由器回了 ICMPv6 錯誤（來源是那台路由器）；同一個網段上問不到鄰居的話是自己的核心回報的（來源是自己的位址）
+    const u = res.unr;
+    if (u) { job.errs++; put(`From ${fmtIp6(u.from)} icmp_seq=${n} ${PING6_ERR[u.code]}`, 'bad'); }
+    else if (res.phase !== 'reply' && !res.silent && res.failDev === job.dev && res.failCode === 'H') { job.errs++; put(`From ${res.srcIp != null ? fmtIp6(res.srcIp) : addr} icmp_seq=${n} ${PING6_ERR.H}`, 'bad'); }
   } else {
     const unr = unreachOf(state, job.dev, res);
     if (res.dfLocal) { job.errs++; put(`ping: local error: message too long, mtu=${res.dfLocal}`, 'bad'); }

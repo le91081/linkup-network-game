@@ -423,7 +423,9 @@ function openFrame(l, state, x, y) {
     h('span', { class: 'fr-no', text: 'L' + no }),
     h('div', null, h('b', { text: name }), h('span', { class: 'mono', text }), extra && h('em', { text: extra })));
   const upper = f.v6
-    ? (f.proto === 'icmp'
+    ? (f.err
+      ? layer(3, 'ICMPv6', f.err.type === 'timex' ? 'Time Exceeded（type 3）' : `Destination Unreachable（type 1，code ${f.err.code}）`, `路由器丟掉封包之後回給來源的錯誤訊息，裡面帶著原本那個封包（${f.err.orig.src6} → ${f.err.orig.dst6}）的開頭`)
+      : f.proto === 'icmp'
       ? layer(3, 'ICMPv6', f.reply ? 'Echo Reply（type 129）' : 'Echo Request（type 128）', `識別碼 ${f.id || 1} · IPv6 的 ping。鄰居探索（NS / NA）與 RA 也都是 ICMPv6：IPv6 沒有 ARP`)
       : layer(4, f.proto.toUpperCase(), `埠 ${port(f.sport)}  →  埠 ${port(f.dport)}`, f.proto === 'tcp' ? (f.reply ? '旗標 SYN + ACK：三向交握的第二步' : '旗標 SYN：三向交握的第一步，請求建立連線') : 'UDP 不建立連線，直接送出'))
     : f.proto === 'icmp'

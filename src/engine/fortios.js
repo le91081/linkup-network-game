@@ -2,7 +2,7 @@
 // 每個設定區段都定義「怎麼從設備的設定讀出 FortiOS 的欄位」和「怎麼把欄位寫回去」，
 // 所以 show 印出來的內容可以整份貼到另一台 FortiGate 上，得到相同的設定。不依賴瀏覽器，可用 Node 測試。
 import { parseIp, fmtIp, parseMask, fmtMask, netOf } from './ip.js';
-import { parseCidr6 } from './ip6.js';
+import { parseCidr6, parseIp6 } from './ip6.js';
 import { SERVICE_NAMES, accessOf, sessionLog, routeRows, sessionRows, clearSessions, saInfo, hitsOf } from './sim.js';
 import { ntpInfo, ntpServers, plainStamp, logRows, clearLog, syslogStats, vtyRows, markReboot, bootTime } from './ops.js';
 import { counters, startSniff, bpf, dflowOf, fgIfName } from './wire.js';
@@ -1379,6 +1379,9 @@ export function fortiSession(getDev, getState) {
     if (cmd === 'execute' || cmd === 'exec') {
       if ((tok[1] || '').toLowerCase() === 'ping' && parseIp(tok[2] || '') != null) return res({ ping: tok[2] });
       if ((tok[1] || '').toLowerCase() === 'traceroute' && parseIp(tok[2] || '') != null) return res({ trace: tok[2] });
+      // IPv6：execute ping6 <位址>、execute tracert6 <位址>
+      if ((tok[1] || '').toLowerCase() === 'ping6' && parseIp6(tok[2] || '') != null) return res({ ping6: tok[2] });
+      if ((tok[1] || '').toLowerCase() === 'tracert6' && parseIp6(tok[2] || '') != null) return res({ trace6: tok[2] });
       const sub = tok.slice(1).join(' ').toLowerCase();
       // ── 備份與還原：execute backup config tftp <檔名> <伺服器>、execute restore config / image tftp <檔名> <伺服器> ──
       const bk = tok.slice(1).map((x) => x.toLowerCase());
@@ -1444,7 +1447,7 @@ export function fortiSession(getDev, getState) {
           ...(sub === 'time' ? [n.synced ? `last ntp sync: 已和 ${fmtIp(n.server)} 同步` : 'last ntp sync: 尚未同步（時間來自設備自己的硬體時鐘，可能有偏差）'] : []));
         return res();
       }
-      return fail('用法：execute ping <IP>、execute traceroute <IP>、execute log display、execute date、execute time、execute reboot');
+      return fail('用法：execute ping <IP>、execute traceroute <IP>、execute ping6 <IPv6 位址>、execute tracert6 <IPv6 位址>、execute log display、execute date、execute time、execute reboot');
     }
     if (cmd === 'exit' || cmd === 'quit') return res();
     return fail([`Unknown action 0`, ...parseErr(tok[0])]);
