@@ -3,7 +3,7 @@ import { h, button, icon, ownKeys } from './dom.js';
 import { note, cardHead, field, sel } from './form.js';
 import { fmtIp } from '../engine/ip.js';
 import { isBridgePort } from '../engine/sim.js';
-import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, BCAST } from '../engine/wire.js';
+import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, isL2Frame, IP_PROTO, BCAST } from '../engine/wire.js';
 import { pcapBytes } from '../engine/pcap.js';
 import { SIM_EPOCH } from '../engine/ops.js';
 import { saveBinary } from './save.js';
@@ -73,34 +73,124 @@ export function spanCard(ctx) {
 
 // ───────────────────────── 封包擷取 (Wireshark) ─────────────────────────
 
-const PROTO_CLASS = { ARP: 'arp', ICMP: 'icmp', DHCP: 'dhcp', STP: 'stp', CDP: 'stp', TELNET: 'bad', SSHv2: 'tcp', TCP: 'tcp', DNS: 'udp', UDP: 'udp', ESP: 'esp', 'TLSv1.3': 'esp' };
+const PROTO_CLASS = { ARP: 'arp', ICMP: 'icmp', DHCP: 'dhcp', STP: 'stp', CDP: 'stp', LLDP: 'stp', DTP: 'stp', LACP: 'stp', UDLD: 'stp', VTP: 'stp', TELNET: 'bad', SSHv2: 'tcp', TCP: 'tcp', DNS: 'udp', UDP: 'udp', ESP: 'esp', 'TLSv1.3': 'esp',
+  OSPF: 'rtp', EIGRP: 'rtp', RIPv1: 'rtp', RIPv2: 'rtp', HSRP: 'rtp', VRRP: 'rtp', GLBP: 'rtp', PIMv2: 'rtp', IGMPv2: 'rtp' };
+
+const ETH_TYPE = { arp: '0x0806 (ARP)', stp: '802.3 LLC（沒有 EtherType，後面接 STP）', lldp: '0x88cc (LLDP)', lacp: '0x8809 (Slow Protocols)', cdp: '802.3 LLC / SNAP（Cisco，PID 0x2000）', dtp: '802.3 LLC / SNAP（Cisco，PID 0x2004）', udld: '802.3 LLC / SNAP（Cisco，PID 0x0111）', vtp: '802.3 LLC / SNAP（Cisco，PID 0x2003）' };
+const IP_PROTO_NAME = { 1: 'ICMP', 2: 'IGMP', 6: 'TCP', 17: 'UDP', 47: 'GRE', 50: 'ESP', 88: 'EIGRP', 89: 'OSPF IGP', 103: 'PIM', 112: 'VRRP' };
+const secs = (n) => (n < 1 ? `${Math.round(n * 1000)} 毫秒` : `${n} 秒`);
+
+/** 只在一段線路上有意義的 L2 控制訊框（沒有 IP 標頭） */
+function l2Layers(f, L) {
+  if (f.proto === 'stp') {
+    return [L('Spanning Tree Protocol', [['BPDU', 'Configuration (Rapid PVST+)'], ['Root Bridge', `${f.stp.prio} / ${f.stp.root}`], ['Root Path Cost', String(f.stp.cost)], ['VLAN', String(f.stp.vlan)],
+      ['說明', '交換器每 2 秒從指定埠送出一次。接電腦的埠如果開了 BPDU Guard，收到這種訊框就會被關掉']])];
+  }
+  if (f.proto === 'cdp') {
+    return [L('Cisco Discovery Protocol', [['Device ID', f.cdp.id], ['Port ID', f.cdp.port], ['說明', '每 60 秒一次，裡面有設備名稱、型號、介面與 IP。攻擊者也看得到，所以接使用者的埠常會關掉 CDP']], 'warn')];
+  }
+  if (f.proto === 'lldp') {
+    return [L('Link Layer Discovery Protocol', [['Chassis ID', f.smac], ['Port ID', f.lldp.port], ['Time To Live', `${f.lldp.ttl} 秒`], ['System Name', f.lldp.id],
+      ['說明', '和 CDP 做一樣的事，但是公開的標準（802.1AB），不同廠牌之間也認得。一樣會把設備名稱與介面告訴接在這個埠的任何人']], 'warn')];
+  }
+  if (f.proto === 'dtp') {
+    return [L('Dynamic Trunking Protocol', [['模式', f.dtp.mode], f.dtp.status && ['目前', f.dtp.status],
+      ['說明', '這個埠願意協商 Trunk。接在這裡的人只要假裝成交換器回一個 DTP，就能把這個埠變成 Trunk、碰到所有的 VLAN（VLAN hopping）。接使用者的埠要 switchport mode access 加上 switchport nonegotiate']], 'bad')];
+  }
+  if (f.proto === 'lacp') {
+    const st = (a, s) => `${a ? 'Active' : 'Passive'}、${s ? '已經同步，在收送資料 (Collecting / Distributing)' : '還沒同步'}`;
+    return [L('Link Aggregation Control Protocol', [['Actor System', `32768 / ${f.lacp.sys}`], ['Actor Key', String(f.lacp.key)], ['Actor Port', String(f.lacp.port)], ['Actor State', st(f.lacp.active, f.lacp.sync)],
+      ['Partner System', f.lacp.psys], ['Partner Key', String(f.lacp.pkey)], ['Partner Port', String(f.lacp.pport)],
+      ['說明', '兩端用 System ID 與 Key 確認「這幾條線接的是同一台、同一組」，才會綁成一條 Port-channel。Partner 全是 0 表示還沒聽到對方的 LACPDU']])];
+  }
+  if (f.proto === 'udld') {
+    return [L('Unidirectional Link Detection', [['Opcode', 'Probe (1)'], ['Device ID', f.udld.id], ['Port ID', f.udld.port], ['Echo', f.udld.echo || '（空的：還沒聽到對方）'], ['Message Interval', '15 秒'], ['模式', f.udld.mode],
+      ['說明', 'Echo 裡寫著「我聽到了誰」。對方的 Echo 裡沒有自己，就表示這條光纖只有一個方向是通的']])];
+  }
+  if (f.proto === 'vtp') {
+    return [L('VLAN Trunking Protocol', [['Version', String(f.vtp.ver)], ['Code', 'Summary Advertisement (1)'], ['Management Domain', f.vtp.domain], ['Config Revision', String(f.vtp.rev)],
+      ['說明', '同一個網域裡 revision 比較大的會蓋掉其他交換器的 VLAN 資料庫：接一台 revision 很大的舊交換器上來，整個網域的 VLAN 可能一次全部消失']], 'warn')];
+  }
+  return null;
+}
+
+/** 路由協定與 FHRP 的 Hello：送到多點傳送位址，同一個 VLAN 的每一台電腦都收得到 */
+function helloLayers(f, L) {
+  if (f.proto === 'ospf') {
+    const o = f.ospf;
+    const auth = o.auth === 'plain' ? ['Auth Type', 'Simple password (1)'] : o.auth === 'md5' ? ['Auth Type', `Cryptographic (2)，Key ID ${o.keyId}`] : ['Auth Type', 'Null (0)'];
+    return [L('Open Shortest Path First', [['Message Type', 'Hello Packet (1)'], ['Router ID', fmtIp(o.rid)], ['Area ID', fmtIp(o.area)], auth, o.auth === 'plain' && ['Auth Data', `${o.key}（明文的密碼）`],
+      ['Network Mask', `/${o.bits}`], ['Hello Interval', secs(o.hello)], ['Dead Interval', secs(o.dead)], ['Router Priority', String(o.prio)],
+      ['Designated', o.dr ? fmtIp(o.dr) : '0.0.0.0'], ['Backup DR', o.bdr ? fmtIp(o.bdr) : '0.0.0.0'], ['Neighbors', o.nbrs.length ? o.nbrs.map(fmtIp).join('、') : '（還沒有聽到任何鄰居）'],
+      ['說明', o.auth === 'plain' ? '明文驗證：密碼就寫在每一個 Hello 裡，同一個網段的人都看得到。要用 message-digest（MD5）或 HMAC-SHA'
+        : o.auth === 'none' ? '沒有驗證：接在這個網段的人照這些參數（區域、Hello / Dead、遮罩）回一個 Hello 就能變成鄰居、灌假的路由進來。接使用者的介面要設 passive-interface，路由器之間要開驗證'
+          : '有開驗證：只看得到 Key ID，沒有金鑰的人當不了鄰居。接使用者的介面還是應該設 passive-interface，連 Hello 都不要送']], o.auth === 'md5' ? '' : o.auth === 'plain' ? 'bad' : 'warn')];
+  }
+  if (f.proto === 'eigrp') {
+    const e = f.eigrp;
+    return [L('Cisco EIGRP', [['Opcode', 'Hello (5)'], ['Autonomous System', String(e.as)], ['K 值', e.k.map((v, k) => `K${k + 1}=${v}`).join(' ')], ['Hold Time', `${e.hold} 秒`],
+      ['說明', 'AS 號碼與 K 值都一樣才會變成鄰居。接使用者的介面要設 passive-interface：不然接在這裡的人回一個 Hello 就能變成鄰居']], 'warn')];
+  }
+  if (f.rip) {
+    const r = f.rip;
+    return [L('Routing Information Protocol', [['Command', 'Response (2)'], ['Version', `RIPv${r.ver}`],
+      ...r.routes.map((x) => [x.bits === 0 ? '預設路由' : 'IP Address', r.ver === 1 ? `${fmtIp(x.net)}（v1 不帶遮罩）  Metric ${x.metric}` : `${fmtIp(x.net)}/${x.bits}  Metric ${x.metric}`]),
+      ['說明', `每 30 秒把整張表送一次${r.ver === 1 ? '，用廣播送：同一個網段的每一台設備都要收下來看' : '（224.0.0.9）'}。整個網路有哪些網段、各離幾站，接在這個網段的人都看得到`]], 'warn')];
+  }
+  if (f.hsrp) {
+    const x = f.hsrp;
+    return [L('Cisco Hot Standby Router Protocol', [['Version', '0（HSRPv1）'], ['Op Code', 'Hello (0)'], ['State', `${x.state} (${x.state === 'Active' ? 16 : 8})`], ['Hellotime', `${x.hello} 秒`], ['Holdtime', `${x.hold} 秒`],
+      ['Priority', String(x.prio)], ['Group', String(x.grp)], ['Authentication', `${x.auth}（明文，預設值）`], ['Virtual IP', fmtIp(x.vip)],
+      ['說明', '群組、優先權與驗證字串都是明文。接在這個 VLAN 的人送一個優先權 255 的 Hello 就能搶走 Active，變成大家的閘道（中間人）。要用 standby authentication md5']], 'bad')];
+  }
+  if (f.proto === 'vrrp') {
+    const x = f.vrrp;
+    return [L('Virtual Router Redundancy Protocol', [['Version / Type', '2 / Advertisement (1)'], ['Virtual Rtr ID', String(x.vrid)], ['Priority', String(x.prio)], ['Adver Int', `${x.adv} 秒`], ['IP Address', fmtIp(x.vip)],
+      ['說明', '只有 Master 在送，來源 MAC 就是虛擬 MAC（00:00:5e:00:01:群組）。Backup 連續三個通告沒聽到才接手']])];
+  }
+  if (f.glbp) {
+    const x = f.glbp;
+    return [L('Gateway Load Balancing Protocol', [['Group', String(x.grp)], ['TLV', 'Hello'], ['VG state', x.state], ['Priority', String(x.prio)], ['Helloint / Holdint', '3 秒 / 10 秒'], ['Virtual IPv4', fmtIp(x.vip)],
+      x.fwd > 0 && ['Forwarder', `${x.fwd}（虛擬 MAC ${x.vmac}，權重 ${x.weight}）`],
+      ['說明', '每一台都送：AVG（Active）負責回答虛擬 IP 的 ARP，輪流給不同的虛擬 MAC，每一台 AVF 各負責轉送一個']])];
+  }
+  if (f.proto === 'pim') {
+    return [L('Protocol Independent Multicast', [['Type', 'Hello (0)'], ['Holdtime', `${f.pim.hold} 秒`], ['DR Priority', String(f.pim.drPrio)], ['說明', `這個介面開了 PIM（${f.pim.mode}-mode），每 30 秒向 224.0.0.13 送一次，同一個網段的 PIM 路由器靠它互相認識、選出 DR`]])];
+  }
+  if (f.proto === 'igmp' && f.igmp.type === 'report') {
+    return [L('Internet Group Management Protocol', [['Type', 'Membership Report (0x16)'], ['Multicast Address', fmtIp(f.igmp.group)],
+      ['說明', '回答 querier 的查詢：「我還要收這個群組」。交換器的 IGMP snooping 看到它，才知道這個群組的串流要送到這個埠；太久沒有人回，路由器就不再把串流送進這個網段']])];
+  }
+  if (f.proto === 'igmp') {
+    return [L('Internet Group Management Protocol', [['Type', 'Membership Query (0x11)'], ['Max Resp Time', `${f.igmp.max} 秒`], ['Multicast Address', '0.0.0.0（一般查詢：問所有的群組）'],
+      ['說明', 'Querier 每 60 秒問一次「這個網段還有誰要收哪些群組？」，交換器的 IGMP snooping 靠主機回的 Report 知道要送到哪幾個埠']])];
+  }
+  return null;
+}
 
 function layers(f) {
   const L = (title, rows, cls) => h('div', { class: 'cap-layer' + (cls ? ' ' + cls : '') }, h('b', { text: title }), rows.filter(Boolean).map(([k, v]) => h('div', { class: 'cap-kv' }, h('span', { text: k }), h('code', { text: v }))));
   const out = [];
   const how = f.how === 'span' ? '（交換器鏡像過來的複本）' : f.how === 'promisc' ? '（不是給這台電腦的：Hub 或交換器泛洪送過來的）' : '';
   out.push(L(`Frame ${f.no}：${f.len} 位元組${how}`, [['時間', `${f.t.toFixed(6)} 秒`]]));
-  out.push(L('Ethernet II', [['來源 MAC', f.smac || '-'], ['目的 MAC', f.dmac === BCAST ? `${f.dmac}（廣播）` : f.dmac || '-'], f.tag != null && ['802.1Q', `VLAN ${f.tag}（這一段是 Trunk，訊框帶著標籤）`],
-    ['Type', f.proto === 'arp' ? '0x0806 (ARP)' : ['stp', 'cdp'].includes(f.proto) ? '802.3 LLC' : '0x0800 (IPv4)']]));
+  const group = f.dmac !== BCAST && parseInt(String(f.dmac || '00').slice(0, 2), 16) & 1;
+  out.push(L('Ethernet II', [['來源 MAC', f.smac || '-'], ['目的 MAC', f.dmac === BCAST ? `${f.dmac}（廣播）` : group ? `${f.dmac}（多點傳送）` : f.dmac || '-'], f.tag != null && ['802.1Q', `VLAN ${f.tag}（這一段是 Trunk，訊框帶著標籤）`],
+    ['Type', ETH_TYPE[f.proto] || '0x0800 (IPv4)']]));
   if (f.proto === 'arp') {
     out.push(L('Address Resolution Protocol', [['Opcode', f.arp.op === 1 ? 'request (1)' : 'reply (2)'], ['Sender MAC', f.arp.sha], ['Sender IP', fmtIp(f.arp.sip)],
       ['Target MAC', f.arp.op === 1 ? '00:00:00:00:00:00（還不知道，所以才要問）' : f.dmac], ['Target IP', fmtIp(f.arp.tip)]]));
     return out;
   }
-  if (f.proto === 'stp') {
-    out.push(L('Spanning Tree Protocol', [['BPDU', 'Configuration (Rapid PVST+)'], ['Root Bridge', `${f.stp.prio} / ${f.stp.root}`], ['Root Path Cost', String(f.stp.cost)], ['VLAN', String(f.stp.vlan)],
-      ['說明', '交換器每 2 秒從指定埠送出一次。接電腦的埠如果開了 BPDU Guard，收到這種訊框就會被關掉']]));
-    return out;
-  }
-  if (f.proto === 'cdp') {
-    out.push(L('Cisco Discovery Protocol', [['Device ID', f.cdp.id], ['Port ID', f.cdp.port], ['說明', '每 60 秒一次，裡面有設備名稱、型號、介面與 IP。攻擊者也看得到，所以接使用者的埠常會關掉 CDP']], 'warn'));
-    return out;
-  }
-  const PN = { icmp: 1, tcp: 6, udp: 17, esp: 50, dhcp: 17, gre: 47 };
-  out.push(L('Internet Protocol Version 4', [['來源', fmtIp(f.src)], ['目的', f.dst === 0xffffffff ? '255.255.255.255（廣播）' : fmtIp(f.dst)], f.ttl != null && ['TTL', String(f.ttl)], ['Protocol', `${PN[f.proto]} (${f.proto === 'dhcp' ? 'UDP' : f.proto.toUpperCase()})`]]));
+  const l2 = l2Layers(f, L);
+  if (l2) return [...out, ...l2];
+  const pn = IP_PROTO[f.proto], mc = f.dst != null && f.dst !== 0xffffffff && (f.dst >>> 28) === 14;
+  out.push(L('Internet Protocol Version 4', [['來源', fmtIp(f.src)], ['目的', f.dst === 0xffffffff ? '255.255.255.255（廣播）' : mc ? `${fmtIp(f.dst)}（多點傳送）` : fmtIp(f.dst)],
+    f.ttl != null && ['TTL', mc && f.ttl <= 2 ? `${f.ttl}（不會被路由器轉送出這個網段）` : String(f.ttl)], ['Protocol', `${pn} (${IP_PROTO_NAME[pn] || f.proto.toUpperCase()})`]]));
   if (f.proto === 'icmp') out.push(L('ICMP', [['Type', f.reply ? '0 (Echo reply)' : '8 (Echo request)'], ['Identifier', '0x' + (f.reply ? f.dport : f.sport).toString(16)]]));
   if (f.proto === 'tcp') out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', f.data ? 'PSH, ACK' : f.ack ? 'ACK' : f.reply ? 'SYN, ACK' : 'SYN']]));
   if (f.proto === 'udp' || f.proto === 'dhcp') out.push(L('User Datagram Protocol', [['埠', `${f.sport} → ${f.dport}`]]));
+  const hello = helloLayers(f, L);
+  if (hello) return [...out, ...hello];
   if (f.proto === 'dhcp') out.push(L('Dynamic Host Configuration Protocol', [['Message type', { discover: 'Discover (1)', offer: 'Offer (2)', request: 'Request (3)', ack: 'ACK (5)' }[f.dhcp.type]], ['Transaction ID', '0x' + f.dhcp.xid], f.dhcp.ip != null && ['Your IP', fmtIp(f.dhcp.ip)]]));
   if (f.proto === 'esp' || f.natt) out.push(L(f.ssl ? 'TLS（SSL-VPN）' : 'Encapsulating Security Payload', [f.natt && ['NAT-T', 'ESP 包在 UDP 4500 裡（中間有 NAT，PAT 要靠 UDP 的埠號才能轉換）'], ['內容', '加密過的資料：看不到裡面原本的 IP、埠號與內容'], !f.ssl && ['SPI', '0x' + (f.spi || 0).toString(16)]]));
   if (f.proto === 'gre') {
@@ -153,7 +243,7 @@ export function captureTab(ctx, body) {
         },
         h('span', { class: 'cap-top' }, h('i', { class: 'mono', text: String(f.no) }), h('i', { class: 'mono', text: f.t.toFixed(4) }),
           h('em', { class: 'ptag p-' + (PROTO_CLASS[name] || 'udp'), text: name }), h('i', { class: 'mono', text: String(f.len) })),
-        h('span', { class: 'mono cap-addr', text: f.proto === 'arp' || f.proto === 'stp' || f.proto === 'cdp' ? `${f.smac} → ${f.dmac === BCAST ? 'Broadcast' : f.dmac}` : `${fmtIp(f.src)} → ${f.dst === 0xffffffff ? '255.255.255.255' : fmtIp(f.dst)}` }),
+        h('span', { class: 'mono cap-addr', text: isL2Frame(f) ? `${f.smac} → ${f.dmac === BCAST ? 'Broadcast' : f.dmac}` : `${fmtIp(f.src)} → ${f.dst === 0xffffffff ? '255.255.255.255' : fmtIp(f.dst)}` }),
         h('span', { class: 'cap-info', text: infoOf(f) }));
       }))];
     }),

@@ -671,6 +671,7 @@ h3.sec { font-size: 11.5px; letter-spacing: 0.08em; color: var(--faint); text-tr
 .ptag.p-icmp { background: rgba(125, 243, 255, 0.16); color: #a8f3ff; }
 .ptag.p-dhcp { background: rgba(255, 143, 208, 0.18); color: #ffc0e4; }
 .ptag.p-stp { background: rgba(245, 181, 71, 0.18); color: #ffd995; }
+.ptag.p-rtp { background: rgba(110, 220, 150, 0.18); color: #b6f0c8; }
 .ptag.p-tcp { background: rgba(91, 157, 255, 0.2); color: #b6d2ff; }
 .ptag.p-esp { background: rgba(255, 200, 87, 0.18); color: #ffe2a6; }
 .ptag.p-bad { background: rgba(255, 93, 108, 0.22); color: #ffb0b8; }

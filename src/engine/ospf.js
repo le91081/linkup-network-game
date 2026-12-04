@@ -357,7 +357,7 @@ function computeOspfAf(state, af) {
     for (const i of d.ifaces) {
       if (!running(d, i)) continue;
       const area = af.area(d.dev, i), cost = af.cost(state, d.dev, i);
-      O(d).ifs[i.id] = { area, cost, type: af.netType(i), passive: af.passive(d.dev, i), prio: af.prio(i), hello: af.hello(i), dead: af.dead(i), state: 'DOWN', nbrs: 0, full: 0, why: [], bad: [] };
+      O(d).ifs[i.id] = { area, cost, type: af.netType(i), passive: af.passive(d.dev, i), prio: af.prio(i), hello: af.hello(i), dead: af.dead(i), state: 'DOWN', nbrs: 0, full: 0, why: [], bad: [], ...(af.ns ? {} : { auth: authOf(d.dev, i, area).t }) };
       stubs[d.id].push(...af.stubs(d.dev, i, cost, area));
       if (af.passive(d.dev, i)) { O(d).ifs[i.id].state = isLoopback(i) ? 'LOOP' : 'PASSIVE'; continue; }
       for (const e of l2Explore(state, d.dev.id, i, { family: af.ns === '6' ? 6 : 4 })) {

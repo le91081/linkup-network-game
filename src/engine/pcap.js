@@ -1,5 +1,6 @@
 // 把擷取到的訊框匯出成 .pcap（libpcap 格式，Ethernet），可以直接用真的 Wireshark 打開。
-// 每個訊框依照它的欄位組出真正的位元組：Ethernet（含 802.1Q）、ARP、IPv4、ICMP、TCP、UDP、DNS、DHCP、STP、CDP、LLDP；
+// 每個訊框依照它的欄位組出真正的位元組：Ethernet（含 802.1Q）、ARP、IPv4、ICMP、TCP、UDP、DNS、DHCP、STP、CDP、LLDP、DTP、LACP、UDLD、VTP，
+// 還有路由協定與 FHRP 的 Hello（OSPF、EIGRP、RIP、HSRP、VRRP、GLBP、PIM、IGMP）；
 // IP、ICMP、TCP、UDP 的檢查碼都算好。內容是模擬出來的：Telnet / FTP / HTTP 放明文，SSH、TLS、ESP 放亂數（本來就看不懂）。
 
 const macBytes = (m) => String(m || '00:00:00:00:00:00').split(/[:.-]/).join('').padEnd(12, '0').match(/../g).map((x) => parseInt(x, 16) || 0);
@@ -19,9 +20,48 @@ const pad = (arr, n) => (arr.length >= n ? arr : [...arr, ...new Array(n - arr.l
 
 function dnsName(name) { const o = []; for (const l of String(name || '').split('.').filter(Boolean)) { const b = ascii(l).slice(0, 63); o.push(b.length, ...b); } o.push(0); return o; }
 
+// ── 路由協定與 FHRP 的 Hello（wire.js 的背景流量、hello.js 的欄位）──
+
+const maskOf = (bits) => (bits <= 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0);
+const withCsum = (b, at) => { const c = csum(b); b[at] = c >>> 8; b[at + 1] = c & 255; return b; };
+
+/** OSPFv2 Hello：24 個位元組的標頭加上 Hello 的內容；檢查碼不含驗證欄位（MD5 的時候是 0，摘要接在封包後面） */
+function ospfBytes(f) {
+  const o = f.ospf, au = o.auth === 'plain' ? 1 : o.auth === 'md5' ? 2 : 0;
+  const hello = [...ip4(maskOf(o.bits)), ...u16(o.hello < 1 ? 0 : o.hello), 0x02, o.prio & 255, ...u32(o.dead), ...ip4(o.dr), ...ip4(o.bdr), ...o.nbrs.flatMap((n) => ip4(n))];
+  const head = [2, 1, ...u16(24 + hello.length), ...ip4(o.rid), ...ip4(o.area), 0, 0, ...u16(au)];
+  if (au !== 2) { const c = csum([...head, ...hello]); head[12] = c >>> 8; head[13] = c & 255; }
+  const auth = au === 1 ? pad(ascii(o.key || '').slice(0, 8), 8) : au === 2 ? [0, 0, (o.keyId || 1) & 255, 16, ...u32(0x3c7ec4a8)] : new Array(8).fill(0);
+  return [...head, ...auth, ...hello, ...(au === 2 ? noise(o.rid || 5, 16) : [])];
+}
+/** EIGRP Hello：標頭 20 個位元組、參數 TLV（K 值與 hold time）、軟體版本 TLV */
+const eigrpBytes = (f) => withCsum([2, 5, 0, 0, ...u32(0), ...u32(0), ...u32(0), ...u16(0), ...u16(f.eigrp.as), ...u16(1), ...u16(12), ...pad(f.eigrp.k.slice(0, 5), 5), 0, ...u16(f.eigrp.hold), ...u16(4), ...u16(8), 15, 2, 2, 0], 2);
+/** VRRPv2 的通告 */
+const vrrpBytes = (f) => withCsum([0x21, f.vrrp.vrid & 255, f.vrrp.prio & 255, 1, 0, f.vrrp.adv & 255, 0, 0, ...ip4(f.vrrp.vip), ...new Array(8).fill(0)], 6);
+/** PIMv2 Hello：holdtime、generation ID、DR priority、state refresh */
+const pimBytes = (f) => withCsum([0x20, 0, 0, 0, ...u16(1), ...u16(2), ...u16(f.pim.hold), ...u16(20), ...u16(4), ...u32((f.src * 2654435761) >>> 0), ...u16(19), ...u16(4), ...u32(f.pim.drPrio), ...u16(21), ...u16(4), 1, 0, 0, 0], 2);
+/** IGMPv2：一般查詢 (0x11)，或主機回的 Membership Report (0x16) */
+const igmpBytes = (f) => withCsum(f.igmp.type === 'report' ? [0x16, 0, 0, 0, ...ip4(f.igmp.group)] : [0x11, (f.igmp.max * 10) & 255, 0, 0, 0, 0, 0, 0], 2);
+const HELLO_L4 = { ospf: ospfBytes, eigrp: eigrpBytes, vrrp: vrrpBytes, pim: pimBytes, igmp: igmpBytes };
+
+/** HSRPv1 Hello（UDP 1985）：驗證字串是明文的 8 個位元組 */
+const hsrpBytes = (x) => [0, 0, x.state === 'Active' ? 16 : 8, x.hello & 255, x.hold & 255, x.prio & 255, x.grp & 255, 0, ...pad(ascii(x.auth || 'cisco').slice(0, 8), 8), ...ip4(x.vip)];
+/** GLBP Hello（UDP 3222）：Hello TLV，有負責的虛擬 MAC 再加一個 Request/Response TLV */
+function glbpBytes(x, smac) {
+  const vg = x.state === 'Active' ? 32 : x.state === 'Standby' ? 16 : 4;
+  const b = [1, 0, ...u16(x.grp), 0, 0, ...macBytes(smac), 1, 28, 0, vg, 0, x.prio & 255, 0, 0, ...u32(3000), ...u32(10000), ...u16(600), ...u16(14400), 0, 0, 1, 4, ...ip4(x.vip)];
+  if (x.fwd) b.push(2, 20, x.fwd & 255, 32, 0, 167, x.weight & 255, 0, 0, 0, 0, 0, 0, 0, ...macBytes(x.vmac));
+  return b;
+}
+/** RIP Response：每一筆路由 20 個位元組（v1 不帶遮罩） */
+const ripBytes = (x) => [2, x.ver, 0, 0, ...x.routes.flatMap((r) => [...u16(2), ...u16(0), ...ip4(r.net), ...(x.ver === 2 ? ip4(maskOf(r.bits)) : [0, 0, 0, 0]), 0, 0, 0, 0, ...u32(r.metric)])];
+
 /** UDP 的內容（依埠號） */
 function udpPayload(f, want) {
   const p = (n) => f.sport === n || f.dport === n;
+  if (f.hsrp) return hsrpBytes(f.hsrp);
+  if (f.glbp) return glbpBytes(f.glbp, f.smac);
+  if (f.rip) return ripBytes(f.rip);
   if (p(53) && !f.natt) {
     const q = dnsName(f.qname || 'unknown.example');
     const id = ((f.sport ^ f.dport) * 97) & 0xffff;
@@ -72,9 +112,9 @@ export function frameBytes(f) {
     const a = f.arp;
     return pad([...eth, ...tag, 0x08, 0x06, 0, 1, 0x08, 0x00, 6, 4, ...u16(a.op), ...macBytes(a.sha), ...ip4(a.sip), ...macBytes(a.op === 1 ? '00:00:00:00:00:00' : a.tha || f.dmac), ...ip4(a.tip)], 60);
   }
-  if (f.proto === 'stp' || f.proto === 'cdp' || f.proto === 'lldp' || f.proto === 'dtp') return l2Control(f, eth, tag);
+  if (['stp', 'cdp', 'lldp', 'dtp', 'lacp', 'udld', 'vtp'].includes(f.proto)) return l2Control(f, eth, tag);
   // IPv4
-  const proto = { icmp: 1, tcp: 6, udp: 17, dhcp: 17, esp: 50, gre: 47 }[f.proto] ?? 17;
+  const proto = { icmp: 1, igmp: 2, tcp: 6, udp: 17, dhcp: 17, esp: 50, gre: 47, eigrp: 88, ospf: 89, pim: 103, vrrp: 112 }[f.proto] ?? 17;
   const ipLen = Math.max(28, (f.len || 74) - 14 - tag.length); // 擷取到的訊框：len 是整個 Ethernet 訊框的長度
   let l4;
   if (f.proto === 'icmp') {
@@ -93,6 +133,8 @@ export function frameBytes(f) {
     l4 = [...u32(f.spi || 0x1001), ...u32(1), ...noise(f.spi || 3, Math.max(8, ipLen - 28))];
   } else if (f.proto === 'gre') {
     l4 = [0, 0, 0x08, 0x00, ...noise(11, Math.max(20, ipLen - 24))];
+  } else if (HELLO_L4[f.proto]) {
+    l4 = HELLO_L4[f.proto](f);
   } else {
     const isDhcp = f.proto === 'dhcp';
     const sport = isDhcp ? f.sport || 68 : f.natt ? 4500 : f.sport || 0, dport = isDhcp ? f.dport || 67 : f.natt ? 4500 : f.dport || 0;
@@ -102,14 +144,35 @@ export function frameBytes(f) {
     let c = csum([...ph, ...l4]); if (c === 0) c = 0xffff;
     l4[6] = c >>> 8; l4[7] = c & 255;
   }
-  const total = 20 + l4.length;
-  const ip = [0x45, ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(((f.sport || 0) * 131 + (f.dport || 0)) & 0xffff), f.df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst)];
+  const opts = f.proto === 'igmp' ? [0x94, 0x04, 0, 0] : []; // IGMP 帶 Router Alert 選項：路上的路由器都要看一眼
+  const total = 20 + opts.length + l4.length;
+  const ip = [0x45 + opts.length / 4, ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(((f.sport || 0) * 131 + (f.dport || 0)) & 0xffff), f.df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   return pad([...eth, ...tag, 0x08, 0x00, ...ip, ...l4], 60);
 }
 
-/** STP（802.1D 設定 BPDU）、CDP、LLDP、DTP */
+/** STP（802.1D 設定 BPDU）、CDP、LLDP、DTP、LACP、UDLD、VTP */
 function l2Control(f, eth, tag) {
+  if (f.proto === 'lacp') {
+    // LACPDU：Actor、Partner、Collector 三段資訊，後面補 50 個位元組的 0，一共 110 個位元組
+    const x = f.lacp, st = (a, s) => (a ? 0x01 : 0) | 0x04 | (s ? 0x38 : 0);
+    const info = (type, sys, key, port, state) => [type, 20, ...u16(32768), ...macBytes(sys), ...u16(key), ...u16(32768), ...u16(port), state, 0, 0, 0];
+    return [...eth, 0x88, 0x09, 1, 1, ...info(1, x.sys, x.key, x.port, st(x.active, x.sync) | (x.pkey ? 0 : 0x40)), ...info(2, x.psys, x.pkey, x.pport, st(x.pactive, x.sync)), 3, 16, ...u16(0), ...new Array(12).fill(0), 0, 0, ...new Array(50).fill(0)];
+  }
+  if (f.proto === 'udld' || f.proto === 'vtp') {
+    const tlv = (t, v) => [...u16(t), ...u16(v.length + 4), ...v];
+    let body;
+    if (f.proto === 'udld') {
+      const u = f.udld;
+      body = [0x21, 0, 0, 0, ...tlv(1, ascii(u.id)), ...tlv(2, ascii(u.port)), ...tlv(3, [...u32(u.echo ? 1 : 0), ...ascii(u.echo || '')]), ...tlv(4, [15]), ...tlv(5, [5]), ...tlv(6, ascii(u.id)), ...tlv(7, u32(1))];
+      const c = csum(body); body[2] = c >>> 8; body[3] = c & 255;
+    } else {
+      const v = f.vtp, dom = ascii(v.domain).slice(0, 32);
+      body = [v.ver & 255, 1, 0, dom.length, ...pad(dom, 32), ...u32(v.rev), ...u32(0), ...ascii('930301000000'), ...noise(v.rev + dom.length + 3, 16)];
+    }
+    const llc = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x0c, ...(f.proto === 'udld' ? [0x01, 0x11] : [0x20, 0x03]), ...body];
+    return pad([...eth, ...tag, ...u16(llc.length), ...llc], 60);
+  }
   if (f.proto === 'lldp') {
     const tlv = (t, v) => [((t << 1) | (v.length >>> 8)) & 255, v.length & 255, ...v];
     const body = [...tlv(1, [4, ...macBytes(f.smac)]), ...tlv(2, [5, ...ascii(f.lldp.port)]), ...tlv(3, u16(f.lldp.ttl || 120)), ...tlv(5, ascii(f.lldp.id)), 0, 0];

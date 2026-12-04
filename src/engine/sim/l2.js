@@ -234,7 +234,7 @@ export function l2Explore(state, devId, iface, opts = {}) {
     const q = queue[qi];
     const d = state.devices[q.to];
     const path = [...q.path, { cable: q.cable, from: q.from, fromPort: q.fromPort, to: q.to, toPort: q.toPort, tag: q.tag, ...(q.inner != null ? { inner: q.inner } : {}) }];
-    if (out.links) out.links.push({ cable: q.cable, from: q.from, fromPort: q.fromPort, to: q.to, toPort: q.toPort });
+    if (out.links) out.links.push({ cable: q.cable, from: q.from, fromPort: q.fromPort, to: q.to, toPort: q.toPort, tag: q.tag });
     if (isBridgePort(d, q.toPort)) {
       const key = ingressKey(d, q.toPort, q.tag, mac, out);
       if (key !== DROP) flood(d, key, q.toPort, path, null, q.inner);

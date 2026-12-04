@@ -16,7 +16,7 @@ import { recompute6 } from './sim6.js';
 import { setCdpCheck } from './qos.js';
 import { slaTick, trackTick } from './track.js';
 import { syncVsw } from './virt.js';
-import { acquire, computeEigrp6, computeRipng, leaseLen, ospfOn, prepVrrp, putLease, relayPass, routesAll } from './sim/l3.js';
+import { acquire, computeEigrp6, computeRipng, leaseLen, prepVrrp, putLease, relayPass, routesAll } from './sim/l3.js';
 import { capwapTick, prepWifi, wlcVlans } from './sim/wifi.js';
 import { computeAuth } from './sim/auth.js';
 import { dnsList, hash, ifaceMac, isVlanSw, vrfOf } from './sim/core.js';
@@ -154,7 +154,7 @@ export function recompute(state) {
     // 多點傳送：要等路由算好（PIM 的 RPF 檢查看單點傳送的路由表）
     prepMcast(state);
     state.rt.ltmOk = true; // 路由算好了：負載平衡器的健康檢查從這裡開始算一次就留著用
-    background(state, { isBridge: isBridgePort, ospfOn, uptime0: UPTIME0 });
+    background(state, { isBridge: isBridgePort, uptime0: UPTIME0, explore: l2Explore });
     // DoS：攻擊流量打不打得到、有沒有被 DoS 政策丟掉（要等路由與政策都算好）
     if ((state.attacks || []).length) {
       state.rt.dos = computeDos(state, (from, spec) => transact(state, from, spec));

@@ -10371,6 +10371,168 @@ console.log('\nFortiGate：介面 MTU、tcp-mss 與政策路由');
   ok(bad === 0 && JSON.stringify(s.devices.fg.proutes) === before, 'show 的整份設定貼回去（execute restore config）：政策路由一模一樣');
 }
 
+console.log('\n封包擷取：背景的控制封包（路由協定與 FHRP 的 Hello、L2 的控制訊框）');
+{
+  const wire = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { l3Hellos } = await import('../src/engine/hello.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const cli = (s, id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) { const r = iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); if (r.changed) settle(s); } return out.join('\n'); }; };
+  const start = (id) => { const lv = LEVELS.find((x) => x.id === id), s = lv.setup(); lv.solve(s); settle(s); return s; };
+  const sum = (b) => { let x = 0; for (let k = 0; k < b.length; k += 2) x += (b[k] << 8) + (b[k + 1] || 0); while (x >>> 16) x = (x & 0xffff) + (x >>> 16); return x; };
+  const frames = (s, id) => wire.captureOf(s, id).frames;
+  const named = (s, id, n) => frames(s, id).filter((f) => wire.protoName(f) === n);
+  const again = (s, id) => { wire.setCapture(s, id, true); };
+  const text = (b) => new TextDecoder('latin1').decode(new Uint8Array(b));
+  const ipHdrOk = (f) => { const b = frameBytes(f), o = f.tag != null ? 18 : 14; return b.length === f.len && sum(b.slice(o, o + (b[o] & 15) * 4)) === 0xffff; };
+
+  // ── 園區：兩台核心的 Vlan10 都跑 HSRP 與 OSPF，PC-10 接在 Access 交換器的 VLAN 10 ──
+  {
+    const s = start('l183');
+    again(s, 'pc10');
+    const in0 = wire.counters(s, 'pc10', 'eth0').ip;
+    advance(s, 30);
+    const all = frames(s, 'pc10'), hs = named(s, 'pc10', 'HSRP'), os = named(s, 'pc10', 'OSPF'), stp = named(s, 'pc10', 'STP');
+    const act = hs.filter((f) => f.hsrp.state === 'Active'), sby = hs.filter((f) => f.hsrp.state === 'Standby');
+    ok(act.length === 10 && sby.length === 10 && act.every((f) => f.smac === '00:00:0c:07:ac:0a' && f.dst === parseIp('224.0.0.2') && f.dport === 1985 && f.ttl === 1)
+      && sby.every((f) => f.smac !== '00:00:0c:07:ac:0a') && new Set(sby.map((f) => f.src)).size === 1 && hs.every((f) => f.hsrp.grp === 10 && f.hsrp.vip === parseIp('10.10.10.1') && f.hsrp.auth === 'cisco'),
+    `同一個 VLAN 的電腦收得到 HSRP Hello：Active（來源是虛擬 MAC 0000.0c07.ac0a）與 Standby 每 3 秒各一個，群組、虛擬 IP、驗證字串 cisco 都是明文（${act.length} + ${sby.length}）`);
+    ok(os.length === 0, '這一關使用者的 VLAN 已經設了 passive-interface：電腦收不到 OSPF Hello');
+    ok(all.every((f) => wire.isL2Frame(f) || (f.src >>> 8) === (parseIp('10.10.10.0') >>> 8)) && !all.some((f) => f.tag != null), '只收得到自己這個 VLAN 的：VLAN 20 的 Hello 不會送到 VLAN 10 的埠，Access 埠送出來的也沒有標籤');
+    ok(stp.length === 15 && stp.every((f, k) => k === 0 || Math.abs(f.t - stp[k - 1].t - 2) < 1e-6) && act.every((f, k) => k === 0 || Math.abs(f.t - act[k - 1].t - 3) < 1e-6),
+      '同一台送的訊框間隔固定（BPDU 2 秒、HSRP 3 秒），不同設備之間各自錯開');
+    ok(all.every((f, k) => k === 0 || (all[k - 1].t <= f.t && f.no === all[k - 1].no + 1)) && all[0].no === 1, '擷取畫面照時間排序，編號連續');
+    ok(wire.counters(s, 'pc10', 'eth0').ip - in0 === all.length, `計數器和擷取到的一致：這 30 秒網路卡收進來 ${all.length} 個訊框，一個不多一個不少`);
+    ok(hs.every(ipHdrOk) && text(frameBytes(act[0])).includes('cisco'), '匯出的位元組：長度和畫面上一樣、IP 檢查碼正確；HSRP 的驗證字串 cisco 就在封包裡');
+
+    // 拿掉 passive-interface：使用者的 VLAN 上就有 OSPF Hello 了
+    for (const id of ['dsw1', 'dsw2']) cli(s, id)('enable', 'configure terminal', 'router ospf 1', 'no passive-interface Vlan10', 'end');
+    again(s, 'pc10');
+    advance(s, 30);
+    const all2 = frames(s, 'pc10'), os2 = named(s, 'pc10', 'OSPF');
+    const rids = [...new Set(os2.map((f) => f.ospf.rid))], srcs = [...new Set(os2.map((f) => f.src))];
+    ok(os2.length === 6 && rids.length === 2 && os2.every((f) => f.dst === parseIp('224.0.0.5') && f.ospf.area === 0 && f.ospf.hello === 10 && f.ospf.dead === 40 && f.ospf.auth === 'none'
+      && srcs.includes(f.ospf.dr) && srcs.includes(f.ospf.bdr) && f.ospf.dr !== f.ospf.bdr && f.ospf.nbrs.length === 1 && rids.includes(f.ospf.nbrs[0]) && f.ospf.nbrs[0] !== f.ospf.rid && ipHdrOk(f)),
+    '沒有 passive-interface：OSPF Hello（224.0.0.5，每 10 秒）送到使用者的 VLAN，兩台核心的 Router ID、區域、Hello / Dead、DR 與 BDR、聽到的鄰居全部看得到');
+    const ob = frameBytes(os2[0]), o = 14 + 20, olen = (ob[o + 2] << 8) | ob[o + 3];
+    ok(ob[14 + 9] === 89 && ob[14 + 8] === 1 && ob[o] === 2 && ob[o + 1] === 1 && olen === 48 && sum([...ob.slice(o, o + 16), ...ob.slice(o + 24, o + olen)]) === 0xffff,
+      'OSPF Hello 的位元組：IP 協定 89、TTL 1、版本 2 / 類型 1，檢查碼（不含驗證欄位）正確');
+    const m = (x) => wire.displayFilter(x).fn, b = (x) => wire.bpf(x).fn;
+    ok(all2.filter(m('ospf')).length === 6 && all2.filter(m('hsrp')).length === 20 && all2.filter(m('ip.addr == 224.0.0.2')).length === 20 && all2.filter(m('!stp && !cdp && !hsrp && !ospf && !dtp')).length === 0
+      && all2.filter(b('proto 89')).length === 6 && all2.filter(b('ip proto ospf')).length === 6 && all2.filter(b('udp and port 1985')).length === 20,
+    '篩選：Wireshark 的 ospf、hsrp、ip.addr == 224.0.0.2；tcpdump 的 proto 89、ip proto ospf、udp and port 1985');
+
+    // 再設回 passive-interface：使用者那一側不再送 Hello
+    for (const id of ['dsw1', 'dsw2']) cli(s, id)('enable', 'configure terminal', 'router ospf 1', 'passive-interface Vlan10', 'end');
+    again(s, 'pc10');
+    advance(s, 30);
+    ok(named(s, 'pc10', 'OSPF').length === 0 && named(s, 'pc10', 'HSRP').length === 20, 'passive-interface Vlan10：電腦再也收不到 OSPF Hello（HSRP 的還在）');
+
+    // SPAN：鏡像上行的 Trunk，目的埠的電腦看得到兩個 VLAN 的 Hello（帶著標籤）；BPDU、CDP 這些 L2 的控制訊框不會複製過去
+    cli(s, 'asw2')('enable', 'configure terminal', 'monitor session 1 source interface Gi0/9', 'monitor session 1 destination interface Gi0/1', 'end');
+    again(s, 'pc20');
+    advance(s, 30);
+    const sp = frames(s, 'pc20');
+    ok(sp.length > 0 && sp.every((f) => f.how === 'span' && !wire.isL2Frame(f)) && [10, 20].every((v) => sp.some((f) => f.tag === v && f.hsrp)) && !sp.some((f) => f.proto === 'stp' || f.proto === 'cdp'),
+      `SPAN 的目的埠：收到上行 Trunk 上兩個 VLAN 的 HSRP / OSPF（帶 802.1Q 標籤的複本，${sp.length} 個），沒有 BPDU 與 CDP`);
+  }
+
+  // ── VRRP：只有 Master 在送，來源是虛擬 MAC；明文的 OSPF 驗證密碼看得到，MD5 的看不到 ──
+  {
+    const s = start('l25');
+    again(s, 'pc-1');
+    advance(s, 20);
+    const vr = named(s, 'pc-1', 'VRRP');
+    ok(vr.length === 20 && vr.every((f) => f.smac === '00:00:5e:00:01:01' && f.dst === parseIp('224.0.0.18') && f.ttl === 255 && f.vrrp.vrid === 1 && f.vrrp.prio === 110 && f.vrrp.vip === parseIp('10.0.10.1')) && new Set(vr.map((f) => f.src)).size === 1,
+      'VRRP：只有 Master 每秒通告一次（224.0.0.18、TTL 255），來源 MAC 是虛擬 MAC 0000.5e00.0101');
+    const vb = frameBytes(vr[0]);
+    ok(vb.length === 60 && vb[23] === 112 && vb[34] === 0x21 && vb[35] === 1 && vb[36] === 110 && sum(vb.slice(34, 54)) === 0xffff, 'VRRP 的位元組：IP 協定 112、版本 2 的 Advertisement、檢查碼正確，補到 60 個位元組');
+    const gw = Object.values(s.devices).filter((d) => d.ifaces.some((i) => i.vrrp && i.vrrp.on));
+    const lan = (d) => d.ifaces.find((i) => i.vrrp && i.vrrp.on);
+    for (const d of gw) Object.assign(lan(d), { ospfAuth: 'plain', ospfKey: { key: 'S3cret' } });
+    settle(s); again(s, 'pc-1'); advance(s, 20);
+    const plain = named(s, 'pc-1', 'OSPF');
+    ok(plain.length >= 2 && plain.every((f) => f.ospf.auth === 'plain' && f.ospf.key === 'S3cret' && text(frameBytes(f)).includes('S3cret') && ipHdrOk(f)), 'OSPF 明文驗證：密碼 S3cret 就寫在每一個 Hello 裡，同一個網段的電腦擷取得到');
+    for (const d of gw) Object.assign(lan(d), { ospfAuth: 'md5', ospfKey: { id: 1, key: 'S3cret' } });
+    settle(s); again(s, 'pc-1'); advance(s, 20);
+    const md5 = named(s, 'pc-1', 'OSPF');
+    ok(md5.length >= 2 && md5.every((f) => f.ospf.auth === 'md5' && f.ospf.keyId === 1 && f.ospf.key == null && !text(frameBytes(f)).includes('S3cret') && frameBytes(f).length === f.len && f.len === 14 + 20 + 24 + 20 + 4 * f.ospf.nbrs.length + 16), 'OSPF MD5 驗證：只看得到 Key ID，金鑰不在封包裡（封包後面多 16 個位元組的摘要）');
+
+    // RIP：整張表每 30 秒送一次；passive-interface 就不送
+    const A = cli(s, gw[0].id);
+    A('enable', 'configure terminal', 'router rip', 'version 2', 'no auto-summary', 'network 10.0.0.0', 'end');
+    again(s, 'pc-1'); advance(s, 60);
+    const rip = named(s, 'pc-1', 'RIPv2');
+    ok(rip.length === 2 && rip.every((f) => f.dst === parseIp('224.0.0.9') && f.sport === 520 && f.rip.routes.length > 0 && !f.rip.routes.some((r) => r.net === parseIp('10.0.10.0')) && ipHdrOk(f)) && wire.infoOf(rip[0]) === 'Response'
+      && frames(s, 'pc-1').filter(wire.displayFilter('rip').fn).length === 2,
+    `RIPv2：每 30 秒把路由表送到 224.0.0.9（${rip[0] ? rip[0].rip.routes.length : 0} 筆；這個網段自己不送回來，split horizon），網路上有哪些網段使用者都看得到`);
+    A('configure terminal', 'router rip', `passive-interface ${lan(gw[0]).id}`, 'end');
+    again(s, 'pc-1'); advance(s, 60);
+    ok(named(s, 'pc-1', 'RIPv2').length === 0, 'RIP 的 passive-interface：不再往使用者的網段送更新');
+  }
+
+  // ── GLBP：每一台都送；中間是非網管型交換器，CDP 也會被它原封不動送過來 ──
+  {
+    const s = start('l96');
+    again(s, 'pc1');
+    advance(s, 60);
+    const gl = named(s, 'pc1', 'GLBP'), cdp = named(s, 'pc1', 'CDP');
+    ok(gl.length === 40 && new Set(gl.map((f) => f.src)).size === 2 && new Set(gl.map((f) => f.glbp.fwd)).size === 2 && gl.every((f) => f.dst === parseIp('224.0.0.102') && f.dport === 3222 && ipHdrOk(f))
+      && gl.some((f) => f.glbp.state === 'Active') && gl.some((f) => f.glbp.state === 'Standby'),
+    'GLBP：兩台閘道每 3 秒各送一個 Hello（224.0.0.102、UDP 3222），各自負責一個虛擬 MAC，一台是 AVG (Active)、一台 Standby');
+    ok(new Set(cdp.map((f) => f.cdp.id)).size === 2, '非網管型交換器不懂 CDP：兩台路由器的 CDP 都被它當成一般的多點傳送送到電腦這裡');
+  }
+
+  // ── PIM 與 IGMP：querier 每 60 秒問一次，有加入群組的主機回 Report ──
+  {
+    const s = start('l145');
+    again(s, 'tvhq'); again(s, 'iptv');
+    advance(s, 120);
+    const ig = named(s, 'tvhq', 'IGMPv2'), q = ig.find((f) => f.igmp.type !== 'report'), r = ig.find((f) => f.igmp.type === 'report' && q && f.t > q.t);
+    ok(named(s, 'tvhq', 'PIMv2').length === 4 && ig.length === 4 && q && r && q.dst === parseIp('224.0.0.1') && r.dst === parseIp('239.1.1.1') && r.dmac === '01:00:5e:01:01:01' && r.how === 'out' && r.t - q.t <= 10
+      && wire.infoOf(r) === 'Membership Report group 239.1.1.1' && !named(s, 'iptv', 'IGMPv2').some((f) => f.igmp.type === 'report'),
+    'PIM Hello 每 30 秒；IGMP querier 每 60 秒問一次，加入群組的電視在 10 秒內回 Membership Report（沒有加入的伺服器不回）');
+    const qb = frameBytes(q), rb = frameBytes(r);
+    ok(qb[14] === 0x46 && qb[23] === 2 && qb[34] === 0x94 && qb[38] === 0x11 && sum(qb.slice(14, 38)) === 0xffff && sum(qb.slice(38, 46)) === 0xffff && rb[38] === 0x16 && qb.length === 60,
+      'IGMP 的位元組：IP 標頭帶 Router Alert 選項（長度 24）、協定 2，查詢是 0x11、Report 是 0x16，檢查碼正確');
+    const pb = frameBytes(named(s, 'tvhq', 'PIMv2')[0]);
+    ok(pb[23] === 103 && pb[34] === 0x20 && sum(pb.slice(34, 68)) === 0xffff && pb.length === 68, 'PIM Hello 的位元組：IP 協定 103、類型 0，檢查碼正確');
+  }
+
+  // ── EIGRP：Hello 裡有 AS 號碼與 K 值 ──
+  {
+    const s = start('l129');
+    const hello = Object.values(s.devices).flatMap((d) => d.ifaces.filter((i) => i.rt && i.rt.ip != null && i.rt.link && i.rt.mac).flatMap((i) => l3Hellos(s, d, i))).filter((h) => h.f.proto === 'eigrp');
+    const eb = hello.length ? frameBytes({ ...hello[0].f, len: wire.frameLen(hello[0].f) }) : [];
+    ok(hello.length >= 2 && hello.every((h) => h.every === 5 && h.f.dst === parseIp('224.0.0.10') && h.f.eigrp.as === 100 && h.f.eigrp.k.join() === '1,0,1,0,0' && h.f.eigrp.hold === 15)
+      && eb.length === 74 && eb[23] === 88 && eb[34] === 2 && eb[35] === 5 && ((eb[52] << 8) | eb[53]) === 100 && sum(eb.slice(34, 74)) === 0xffff && wire.protoName(hello[0].f) === 'EIGRP',
+    `EIGRP Hello：每 5 秒送到 224.0.0.10（IP 協定 88），裡面有 AS 100、K 值與 hold time 15 秒（${hello.length} 個介面在送）`);
+  }
+
+  // ── LACP：active 的成員埠每 30 秒送一個 LACPDU；改成 on（靜態）就不送了 ──
+  {
+    const s = start('l24');
+    const out = () => wire.counters(s, 'sw-a', 'Gi0/9').op;
+    const a0 = out(); advance(s, 300); const withLacp = out() - a0;
+    for (const id of ['sw-a', 'sw-c']) for (const p of ['Gi0/9', 'Gi0/10']) s.devices[id].sw.ports[p].lagMode = 'on';
+    settle(s);
+    const up = s.devices['sw-a'].rt.lag['Gi0/9'].state === 'bundled';
+    const b0 = out(); advance(s, 300); const withoutLacp = out() - b0;
+    ok(up && withLacp - withoutLacp === 10, `LACP：五分鐘裡 active 的成員埠多送 10 個 LACPDU（每 30 秒一個）；靜態的 on 不送（${withLacp} → ${withoutLacp}）`);
+    const lb = frameBytes({ proto: 'lacp', smac: '00:1b:54:00:00:01', dmac: '01:80:c2:00:00:02', lacp: { sys: '00:1b:54:00:00:01', key: 1, port: 9, active: true, sync: true, psys: '00:1b:54:00:00:02', pkey: 1, pport: 9, pactive: false } });
+    ok(lb.length === 124 && lb[12] === 0x88 && lb[13] === 0x09 && lb[14] === 1 && lb[16] === 1 && lb[17] === 20 && lb[32] === 0x3d && lb[36] === 2 && lb[52] === 0x3c
+      && wire.infoOf({ proto: 'lacp', lacp: { sys: 'a', key: 1, port: 9, active: true, sync: true, psys: 'b', pkey: 1, pport: 9, pactive: false } }) === 'v1 ACTOR a P: 9 K: 1 A*GSCD PARTNER b P: 9 K: 1 **GSCD',
+    'LACPDU 的位元組：Slow Protocols (0x8809)、Actor / Partner 各 20 個位元組、狀態旗標（Active、Aggregation、Sync、Collecting、Distributing），一共 124 個位元組');
+    const ub = frameBytes({ proto: 'udld', smac: '00:1b:54:00:00:01', dmac: '01:00:0c:cc:cc:cc', udld: { id: 'SW-A', port: 'Gi0/9', mode: 'normal', echo: 'SW-B Gi0/9' } });
+    const vb = frameBytes({ proto: 'vtp', smac: '00:1b:54:00:00:01', dmac: '01:00:0c:cc:cc:cc', vtp: { ver: 2, domain: 'CORP', rev: 7 } });
+    ok(ub[20] === 0x01 && ub[21] === 0x11 && ub[22] === 0x21 && text(ub).includes('SW-B Gi0/9') && sum(ub.slice(22, 14 + ((ub[12] << 8) | ub[13]))) === 0xffff
+      && vb.length === 94 && vb[20] === 0x20 && vb[21] === 0x03 && vb[23] === 1 && vb[25] === 4 && text(vb).includes('CORP') && vb[61] === 7,
+    'UDLD（Probe，Echo 裡是對面的設備與埠）與 VTP（Summary：網域 CORP、revision 7）的位元組');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

@@ -10,7 +10,8 @@ import { linkInfo, DTP_MODELS } from './model.js';
 import { cdpOn, lldpTxOn, cdpCfg, lldpCfg, deviceIdOf } from './disc.js';
 import { fmtIp, parseIp, parseCidr, netOf, parseVlanList } from './ip.js';
 import { epcRecord } from './epc.js';
-import { bpduSilent } from './stpcfg.js';
+import { bpduSilent, udldOn, udldMode } from './stpcfg.js';
+import { l3Hellos, igmpCand, mcastMac, HELLO_KEEP } from './hello.js';
 /** 接終端設備的 PortFast 埠（不是交換器之間跑 STP 的線） */
 const edgePort = (d, pc, pid) => !(d.rt.stp && d.rt.stp.roles[pid]) && (pc.portfast != null ? !!pc.portfast : !!(d.sw.stp && d.sw.stp.portfastDefault) && pc.mode !== 'trunk');
 
@@ -29,6 +30,9 @@ export function frameLen(f) {
   if (f.proto === 'cdp') return 371;
   if (f.proto === 'lldp') return 286;
   if (f.proto === 'dtp') return 60;
+  if (f.proto === 'lacp') return 124;
+  if (f.proto === 'udld') return 118;
+  if (f.proto === 'vtp') return 94 + tag;
   if (f.proto === 'dhcp') return 342 + tag;
   if (f.proto === 'icmp') return (f.big ? 114 : 74) + tag;
   if (f.proto === 'udp') return (f.dport === 53 || f.sport === 53 ? 82 : f.dport === 514 ? 150 : 90) + tag;
@@ -46,6 +50,11 @@ export function protoName(f) {
   if (f.proto === 'cdp') return 'CDP';
   if (f.proto === 'lldp') return 'LLDP';
   if (f.proto === 'dtp') return 'DTP';
+  if (L2_NAME[f.proto]) return L2_NAME[f.proto];
+  if (L3_NAME[f.proto]) return L3_NAME[f.proto];
+  if (f.hsrp) return 'HSRP';
+  if (f.glbp) return 'GLBP';
+  if (f.rip) return 'RIPv' + f.rip.ver;
   if (f.proto === 'dhcp') return 'DHCP';
   if (f.proto === 'icmp') return 'ICMP';
   if (f.proto === 'esp') return f.ssl ? 'TLSv1.3' : 'ESP';
@@ -55,9 +64,17 @@ export function protoName(f) {
   if (f.proto === 'tcp' && f.data) return p(23) ? 'TELNET' : p(22) ? 'SSHv2' : p(21) ? 'FTP' : p(443) || p(10443) ? 'TLSv1.3' : p(80) ? 'HTTP' : 'TCP';
   return f.proto.toUpperCase();
 }
+const L2_NAME = { lacp: 'LACP', udld: 'UDLD', vtp: 'VTP' };
+const L3_NAME = { ospf: 'OSPF', eigrp: 'EIGRP', vrrp: 'VRRP', pim: 'PIMv2', igmp: 'IGMPv2' };
+/** 沒有 IP 標頭的訊框（位址欄位顯示 MAC） */
+export const isL2Frame = (f) => f.proto === 'arp' || f.src == null;
+/** IP 標頭裡的協定號碼 */
+export const IP_PROTO = { icmp: 1, igmp: 2, tcp: 6, udp: 17, dhcp: 17, gre: 47, esp: 50, eigrp: 88, ospf: 89, pim: 103, vrrp: 112 };
 const flags = (f) => (f.proto !== 'tcp' ? '' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
 const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK' };
 
+/** LACP 的狀態旗標，照 Wireshark 的寫法：Activity、Timeout（F = 每秒送）、Aggregation、Synchronization、Collecting、Distributing */
+const lacpFlags = (active, sync) => `${active ? 'A' : '*'}*G${sync ? 'SCD' : '***'}`;
 /** Wireshark 的 Info 欄位 */
 export function infoOf(f) {
   if (f.proto === 'arp') return f.arp.op === 1 ? `Who has ${fmtIp(f.arp.tip)}? Tell ${fmtIp(f.arp.sip)}` : `${fmtIp(f.arp.sip)} is at ${f.arp.sha}`;
@@ -65,6 +82,17 @@ export function infoOf(f) {
   if (f.proto === 'cdp') return `Device ID: ${f.cdp.id}  Port ID: ${f.cdp.port}`;
   if (f.proto === 'lldp') return `MA/${f.smac} LA/${f.lldp.port} ${f.lldp.ttl} SysN=${f.lldp.id}`;
   if (f.proto === 'dtp') return `Dynamic Trunk Protocol（${f.dtp.mode}）`;
+  if (f.proto === 'lacp') return `v1 ACTOR ${f.lacp.sys} P: ${f.lacp.port} K: ${f.lacp.key} ${lacpFlags(f.lacp.active, f.lacp.sync)} PARTNER ${f.lacp.psys} P: ${f.lacp.pport} K: ${f.lacp.pkey} ${lacpFlags(f.lacp.pactive, f.lacp.sync)}`;
+  if (f.proto === 'udld') return `Probe message  Device ID: ${f.udld.id}  Port ID: ${f.udld.port}`;
+  if (f.proto === 'vtp') return `Summary Advertisement, Revision: ${f.vtp.rev}, Followers: 0`;
+  if (f.proto === 'ospf') return 'Hello Packet';
+  if (f.proto === 'eigrp') return 'Hello';
+  if (f.proto === 'vrrp') return 'Announcement (v2)';
+  if (f.proto === 'pim') return 'Hello';
+  if (f.proto === 'igmp') return f.igmp.type === 'report' ? `Membership Report group ${fmtIp(f.igmp.group)}` : 'Membership Query, general';
+  if (f.hsrp) return `Hello (state ${f.hsrp.state})`;
+  if (f.glbp) return `G: ${f.glbp.grp}, Hello, IPv4${f.glbp.fwd ? ', Request/Response?' : ''}`;
+  if (f.rip) return 'Response';
   if (f.proto === 'dhcp') return `DHCP ${DHCP_TYPE[f.dhcp.type]}  - Transaction ID 0x${f.dhcp.xid}`;
   if (f.proto === 'icmp' && f.icmpErr) return `Destination unreachable (Fragmentation needed)  next-hop MTU=${f.mtu}`;
   if (f.proto === 'icmp') return `Echo (ping) ${f.reply ? 'reply  ' : 'request'}  id=0x${(f.reply ? f.dport : f.sport).toString(16).padStart(4, '0')}, seq=1/256, ttl=${f.ttl}`;
@@ -199,13 +227,14 @@ export function setCapture(state, devId, on) {
 export const captureOf = (state, devId) => ((state.dyn.cap || {})[devId]) || null;
 const MAX_FRAMES = 500;
 
-function record(state, devId, f, how) {
+/** at：這個訊框真正的時間（背景的控制訊框是事後補上去的）；沒有給就是現在 */
+function record(state, devId, f, how, at) {
   const c = (state.dyn.cap || {})[devId];
   if (!c || !c.on) return;
   const d = state.devices[devId], own = d && d.ifaces.some((i) => i.rt && i.rt.mac === f.dmac || i.rt && i.rt.mac === f.smac);
   c.seq++;
   // 同一秒之內的訊框，時間往後錯開一點點，才排得出先後
-  const t = state.clock - c.t0 + ((c.seq % 5000) * 0.000213) % 0.95;
+  const t = at != null ? Math.max(0, at - c.t0) : state.clock - c.t0 + ((c.seq % 5000) * 0.000213) % 0.95;
   c.frames.push({ ...f, no: c.seq, t, how: how || (own || isMulti(f.dmac) ? '' : 'promisc'), len: frameLen(f) });
   if (c.frames.length > MAX_FRAMES) c.frames.shift();
 }
@@ -227,6 +256,15 @@ function spanCopies(d, pid, dir) {
     if (x.dst && x.dst !== pid) out.ports.push(x.dst);
     if (x.dstVlan != null) out.vlans.push(x.dstVlan);
   }
+  return out;
+}
+/** 訊框從 sw 的 pid 進來 (rx) 或送出 (tx)：要複製到哪些目的埠（本機的，加上 RSPAN 另一頭的） */
+function spanTargets(state, sw, pid, dir) {
+  const d = state.devices[sw];
+  if (!d || !d.sw || !d.sw.span || pid == null) return [];
+  const c = spanCopies(d, pid, dir);
+  const out = c.ports.map((p) => ({ dev: sw, port: p }));
+  for (const v of c.vlans) out.push(...rspanReach(state, sw, v).targets);
   return out;
 }
 const isRspan = (d, v) => !!(d && d.sw && d.sw.mode === 'vlan' && (d.sw.vlans || []).some((x) => x.id === v && x.rspan));
@@ -286,12 +324,7 @@ export function onHop(state, h, frame, leak) {
   // 連接埠鏡像：同一個訊框在同一個目的埠只複製一次
   const done = new Set();
   const mirror = (sw, pid, dir) => {
-    const d = state.devices[sw];
-    if (!d || !d.sw || pid == null) return;
-    const c = spanCopies(d, pid, dir);
-    const out = c.ports.map((p) => ({ dev: sw, port: p }));
-    for (const v of c.vlans) out.push(...rspanReach(state, sw, v).targets);
-    for (const t of out) {
+    for (const t of spanTargets(state, sw, pid, dir)) {
       if (done.has(t.dev + ':' + t.port)) continue;
       done.add(t.dev + ':' + t.port);
       const l = state.rt.links[t.dev + ':' + t.port];
@@ -346,86 +379,202 @@ export function onBulk(state, hops, mbps, secs, retr) {
 
 // ───────────────────────── 背景流量 ─────────────────────────
 
+/** 字串 → 0 到 1 之間固定的數字：每一台設備的計時器各自從開機那一刻算起，同一種訊框不會大家剛好同時送 */
+const frac = (s) => { let x = 2166136261; for (let k = 0; k < s.length; k++) { x ^= s.charCodeAt(k); x = Math.imul(x, 16777619); } return ((x >>> 0) % 997) / 997; };
+const L3_BIND = new Set(['port', 'sub', 'svi', 'bridge']);
+const LACP_MAC = '01:80:c2:00:00:02';
+
 /**
- * 時間前進時，網路上本來就有的控制訊框：STP 的 BPDU（每 2 秒）、CDP（每 60 秒）、
- * OSPF Hello（每 10 秒）、VRRP 通告（每秒）。計數器會一直往上跳，接著交換器的電腦用 Wireshark 也看得到 BPDU。
+ * 時間前進時，網路上本來就有的控制訊框。計數器會一直往上跳，接在那個網段的電腦開 Wireshark 也看得到：
+ * - 只在一段線路上有意義的（L2）：STP 的 BPDU（每 2 秒）、CDP（60 秒）、LLDP（30 秒）、DTP（30 秒）、LACP（30 秒）、UDLD（15 秒）、VTP（300 秒）。
+ *   對面是 Hub 或非網管型交換器的話，它不懂這些協定，會原封不動送到其他每一個埠
+ * - 送到多點傳送位址的 IP 封包（hello.js）：OSPF / EIGRP 的 Hello、RIP 的更新、VRRP / HSRP / GLBP 的通告、PIM Hello、IGMP 查詢。
+ *   交換器把它們泛洪到同一個 VLAN 的每一個埠，所以同一個 VLAN 的電腦都收得到，SPAN 也會複製一份
  */
-export function background(state, { isBridge, ospfOn, uptime0 }) {
+export function background(state, { isBridge, uptime0, explore }) {
   const dyn = state.dyn, now = state.clock, first = dyn.ifcT == null;
   const t0 = first ? now - uptime0 : dyn.ifcT;
   dyn.ifcT = now;
   if (now <= t0) return;
-  const ticks = (every) => Math.floor(now / every) - Math.floor(t0 / every);
-  const down = state.down || {}, booting = state.rt.booting || {};
+  // 這段時間裡送了幾個（n）、最後一個是什麼時候送的（last）
+  // shift：比同一個 key 的訊框晚幾秒（回應別人的訊框用）
+  const tick = (every, key, shift = 0) => { const p = (frac(key) * every + shift) % every, a = Math.floor((now - p) / every); return { n: a - Math.floor((t0 - p) / every), last: a * every + p, every }; };
+  const down = state.down || {}, booting = state.rt.booting || {}, links = state.rt.links;
   const alive = (d) => !down[d.id] && !state.rt.off[d.id] && !(booting[d.id] > 0);
-  const send = (d, pid, f, n) => {
-    const l = state.rt.links[d.id + ':' + pid];
-    if (!l || n <= 0) return;
-    countFrame(state, d.id, pid, l.dev, l.port, f, n, null, true);
+  // 有在擷取的主機：這段時間收到的控制訊框先收集起來，最後照時間排好再放進去（一次跳很久的話只補最近的）
+  const caps = first ? {} : Object.fromEntries(Object.entries(dyn.cap || {}).filter(([, c]) => c && c.on));
+  const queue = [];
+  const capture = (to, f, tk, how) => {
+    const c = caps[to];
+    if (!c) return;
+    for (let k = Math.min(tk.n, Math.max(1, Math.ceil(HELLO_KEEP / tk.every)), 150) - 1; k >= 0; k--) {
+      const at = tk.last - k * tk.every;
+      if (at >= c.t0) queue.push({ to, f, at, how });
+    }
+  };
+  /** n 個訊框走過一段線路：兩端的計數器，還有線路本身的毛病造成的錯誤 */
+  const wireOut = (from, pid, to, toPort, f, n) => {
+    countFrame(state, from, pid, to, toPort, f, n, null, true);
     // 控制訊框只有一個方向在送，很少剛好和對方撞在一起；雙工不一致的線還是會零星出錯
-    const li = linkInfo(state, d.id, pid);
+    const li = linkInfo(state, from, pid);
     if (li && li.mismatch) {
-      const acc = (dyn.bgAcc ||= {}), k = d.id + ':' + pid, before = acc[k] || 0;
+      const acc = (dyn.bgAcc ||= {}), k = from + ':' + pid, before = acc[k] || 0;
       acc[k] = before + n;
       const e = Math.floor(acc[k] / 40) - Math.floor(before / 40);
       if (e > 0) {
-        const [half, full] = li.duplex === 'half' ? [[d.id, pid], [l.dev, l.port]] : [[l.dev, l.port], [d.id, pid]];
+        const [half, full] = li.duplex === 'half' ? [[from, pid], [to, toPort]] : [[to, toPort], [from, pid]];
         const a = ctr(state, half[0], half[1]), b = ctr(state, full[0], full[1]);
         a.late += e; a.coll += e; b.crc += e; b.runts += Math.ceil(e * 0.6);
       }
     }
     // 光纖收到的光太弱：那一端收到的控制訊框也有一部分是 CRC 錯誤（閒置的時候 CRC 也會慢慢增加）
-    if (li && li.crcAt && li.crcAt.dev === l.dev && li.crcAt.port === l.port) {
-      const acc = (dyn.bgAcc ||= {}), k = 'crc>' + l.dev + ':' + l.port, before = acc[k] || 0;
+    if (li && li.crcAt && li.crcAt.dev === to && li.crcAt.port === toPort) {
+      const acc = (dyn.bgAcc ||= {}), k = 'crc>' + to + ':' + toPort, before = acc[k] || 0;
       acc[k] = before + n;
       const e = Math.floor(acc[k] / 15) - Math.floor(before / 15);
-      if (e > 0) ctr(state, l.dev, l.port).crc += e;
+      if (e > 0) ctr(state, to, toPort).crc += e;
     }
-    // 剛好在擷取的主機：最近的幾個控制訊框也會出現在畫面上
-    const cap = (dyn.cap || {})[l.dev];
-    if (!first && cap && cap.on) {
-      const every = f.proto === 'stp' ? 2 : f.proto === 'lldp' || f.proto === 'dtp' ? 30 : 60;
-      for (let k = Math.min(n, 12) - 1; k >= 0; k--) {
-        const saved = state.clock;
-        state.clock = Math.max(cap.t0, now - k * every);
-        record(state, l.dev, f);
-        state.clock = saved;
+  };
+  /** Hub 與非網管型交換器：不懂這些協定，照樣送到其他每一個埠（LLDP、LACP 用的是交換器不該轉送的位址，只有 Hub 照送） */
+  const relay = (id, inPort, f, tk, n, seen) => {
+    const x = state.devices[id];
+    if (!x || !(x.kind === 'hub' || x.kind === 'switch') || !alive(x) || seen.has(id)) return;
+    if (x.kind !== 'hub' && (f.proto === 'lldp' || f.proto === 'lacp')) return;
+    seen.add(id);
+    for (const p of x.ports) {
+      const l = p.id !== inPort && links[id + ':' + p.id];
+      if (!l) continue;
+      wireOut(id, p.id, l.dev, l.port, f, n);
+      capture(l.dev, f, tk);
+      relay(l.dev, l.port, f, tk, n, seen);
+    }
+  };
+  /** 只在這一段線路上有意義的 L2 控制訊框。mult：Trunk 上每個 VLAN 各送一個的 BPDU */
+  const send = (d, pid, f, every, key, mult = 1) => {
+    const l = links[d.id + ':' + pid], tk = tick(every, d.id + '|' + key);
+    if (!l || tk.n <= 0) return;
+    wireOut(d.id, pid, l.dev, l.port, f, tk.n * mult);
+    capture(l.dev, f, tk);
+    relay(l.dev, l.port, f, tk, tk.n * mult, new Set([d.id]));
+  };
+  /** 送到多點傳送位址的 IP 控制封包：泛洪到整個廣播網域 */
+  const anySpan = Object.values(state.devices).some((d) => d.sw && d.sw.span && Object.keys(d.sw.span).length > 0);
+  const l3 = (d, i) => {
+    const list = l3Hellos(state, d, i).map((h) => { const key = `${d.id}|${i.id}|${h.f.proto}${h.f.dport || ''}`; return { ...h, key, tk: tick(h.every, key) }; }).filter((h) => h.tk.n > 0 || h.elect);
+    if (!list.length) return;
+    const dom = explore(state, d.id, i, { trace: true });
+    for (const h of list) {
+      // IGMP querier：同一個網段裡 IP 最小的那一台才送查詢
+      if (h.elect === 'igmp' && dom.some((e) => igmpCand(state.devices[e.dev], e.iface) && e.iface.rt.ip < i.rt.ip)) continue;
+      // 有加入群組的主機：收到一般查詢之後隔幾秒（每一台不一樣，最多 10 秒）各回一個 Membership Report，一路送回 querier
+      if (h.elect === 'igmp') {
+        for (const e of dom) {
+          const x = state.devices[e.dev];
+          if (!x || !(x.igmp || []).length || !alive(x) || !e.iface.rt || e.iface.rt.ip == null) continue;
+          const tk = tick(h.every, h.key, 0.5 + frac(e.dev) * 9);
+          if (tk.n <= 0) continue;
+          for (const g of x.igmp) {
+            const gip = parseIp(g);
+            if (gip == null) continue;
+            const f = { proto: 'igmp', smac: e.iface.rt.mac, dmac: mcastMac(gip), src: e.iface.rt.ip, dst: gip, ttl: 1, dscp: 48, len: 46, igmp: { type: 'report', ver: 2, group: gip } };
+            for (const hop of e.path) if (!hop.wifi && hop.cable) wireOut(hop.to, hop.toPort, hop.from, hop.fromPort, hop.tag != null ? { ...f, tag: hop.tag } : f, tk.n);
+            capture(e.dev, f, tk, 'out');
+          }
+        }
+      }
+      if (h.tk.n <= 0) continue;
+      const done = new Set();
+      for (const l of dom.links || []) {
+        const f = l.tag != null ? { ...h.f, tag: l.tag } : h.f;
+        wireOut(l.from, l.fromPort, l.to, l.toPort, f, h.tk.n);
+        if (!anySpan) continue;
+        // 連接埠鏡像：一般的 IP 封包，SPAN 照樣複製（BPDU、CDP 這些 L2 的控制訊框預設不會送到目的埠）
+        for (const t of [...spanTargets(state, l.to, l.toPort, 'rx'), ...spanTargets(state, l.from, l.fromPort, 'tx')]) {
+          const k = t.dev + ':' + t.port, m = links[k];
+          if (done.has(k) || !m) continue;
+          done.add(k);
+          countFrame(state, t.dev, t.port, m.dev, m.port, f, h.tk.n, null, true);
+          capture(m.dev, f, h.tk, 'span');
+        }
+      }
+      for (const e of dom) {
+        if (!caps[e.dev]) continue;
+        const tag = (e.path[e.path.length - 1] || {}).tag;
+        capture(e.dev, tag != null ? { ...h.f, tag } : h.f, h.tk);
       }
     }
   };
+
   for (const d of Object.values(state.devices)) {
     if (!alive(d)) continue;
+    const vsw = d.sw && d.sw.mode === 'vlan';
+    const trunkAt = (pid) => (d.rt.dtp && d.rt.dtp[pid] ? d.rt.dtp[pid].oper === 'trunk' : d.sw.ports[pid].mode === 'trunk');
     // STP：指定埠 (designated) 每 2 秒送出一個 BPDU；根埠與替代埠只收不送
-    if (d.sw && d.sw.mode === 'vlan' && !(d.sw.stp && d.sw.stp.on === false) && d.rt.stp) {
-      const s = d.rt.stp, n = ticks(2);
+    if (vsw && !(d.sw.stp && d.sw.stp.on === false) && d.rt.stp) {
+      const s = d.rt.stp;
       for (const [pid, pc] of Object.entries(d.sw.ports)) {
         if (!isBridge(d, pid) || spanDest(d, pid) || bpduSilent(d, pid, edgePort(d, pc, pid))) continue;
         const roles = Object.values(s.roles[pid] || {});
         if (roles.length && roles.every((r) => r === 'root' || r === 'altn')) continue;
-        const trunk = d.rt.dtp && d.rt.dtp[pid] ? d.rt.dtp[pid].oper === 'trunk' : pc.mode === 'trunk';
+        const trunk = trunkAt(pid);
         const vl = trunk ? d.sw.vlans.length : 1;
         const v = trunk ? pc.native : pc.vlan, root = state.devices[s.root[v] || s.root[Object.keys(s.root)[0]] || d.id];
         const rmac = (root && root.rt.stp && root.rt.stp.mac) || s.mac;
         const port = Math.max(1, d.ports.findIndex((p) => p.id === pid) + 1);
-        send(d, pid, { proto: 'stp', smac: s.mac, dmac: STP_MAC, stp: { prio: (root && root.rt.stp && root.rt.stp.prio) || s.prio, vlan: v, root: rmac, cost: root === d ? 0 : 4, port } }, n * vl);
+        send(d, pid, { proto: 'stp', smac: s.mac, dmac: STP_MAC, stp: { prio: (root && root.rt.stp && root.rt.stp.prio) || s.prio, vlan: v, root: rmac, cost: root === d ? 0 : 4, port } }, 2, 'stp', vl);
       }
     }
     // CDP（預設每 60 秒）、LLDP（預設每 30 秒）：有開的埠才送；DTP 每 30 秒，只有在協商的埠（dynamic、沒有 nonegotiate 的 trunk）
     const smac = (d.ifaces.find((i) => i.rt && i.rt.mac) || { rt: {} }).rt.mac || '00:00:0c:00:00:00';
+    const sysMac = (d.rt.stp && d.rt.stp.mac) || smac;
     const cdpT = cdpCfg(d).timer, lldpT = lldpCfg(d).timer;
+    // VTP：server 與 client 每 300 秒從 Trunk 送一次摘要（網域名稱與 revision）；transparent 與 off 自己不送
+    const vtp = vsw && (d.kind === 'mswitch' || d.kind === 'l3switch') && /^c/.test(d.model || '') ? { mode: 'server', domain: '', ver: 1, rev: 0, ...(d.sw.vtp || {}) } : null;
     for (const p of d.ports) {
-      if (!state.rt.links[d.id + ':' + p.id] || (d.sw && spanDest(d, p.id))) continue;
-      if (cdpOn(d, p.id)) send(d, p.id, { proto: 'cdp', smac, dmac: CDP_MAC, cdp: { id: deviceIdOf(d), port: p.label } }, ticks(cdpT));
-      if (lldpTxOn(d, p.id)) send(d, p.id, { proto: 'lldp', smac, dmac: LLDP_MAC, lldp: { id: deviceIdOf(d).split('.')[0], port: p.label, ttl: lldpCfg(d).hold } }, ticks(lldpT));
-      const pc = d.sw && d.sw.mode === 'vlan' && d.sw.ports[p.id];
-      if (pc && DTP_MODELS.has(d.model) && !pc.noneg && pc.mode !== 'routed' && pc.mode !== 'access') {
-        send(d, p.id, { proto: 'dtp', smac, dmac: CDP_MAC, dtp: { mode: pc.mode === 'trunk' ? 'trunk' : pc.mode.replace('dynamic-', ''), status: d.rt.dtp && d.rt.dtp[p.id] ? d.rt.dtp[p.id].oper : '' } }, ticks(30));
+      const l = links[d.id + ':' + p.id];
+      if (!l || (d.sw && spanDest(d, p.id))) continue;
+      if (cdpOn(d, p.id)) send(d, p.id, { proto: 'cdp', smac, dmac: CDP_MAC, cdp: { id: deviceIdOf(d), port: p.label } }, cdpT, 'cdp');
+      if (lldpTxOn(d, p.id)) send(d, p.id, { proto: 'lldp', smac, dmac: LLDP_MAC, lldp: { id: deviceIdOf(d).split('.')[0], port: p.label, ttl: lldpCfg(d).hold } }, lldpT, 'lldp');
+      const pc = vsw && d.sw.ports[p.id];
+      if (!pc) continue;
+      if (DTP_MODELS.has(d.model) && !pc.noneg && pc.mode !== 'routed' && pc.mode !== 'access') {
+        send(d, p.id, { proto: 'dtp', smac, dmac: CDP_MAC, dtp: { mode: pc.mode === 'trunk' ? 'trunk' : pc.mode.replace('dynamic-', ''), status: d.rt.dtp && d.rt.dtp[p.id] ? d.rt.dtp[p.id].oper : '' } }, 30, 'dtp');
+      }
+      // LACP：active 的成員埠每 30 秒送一個 LACPDU（slow）；passive 要先聽到對方的才會回
+      if (+pc.lag > 0 && (pc.lagMode || 'active') !== 'on') {
+        const o = state.devices[l.dev], opc = o && o.sw && o.sw.ports && o.sw.ports[l.port], peer = opc && +opc.lag > 0 && (opc.lagMode || 'active') !== 'on' ? opc : null;
+        const mode = pc.lagMode || 'active';
+        if (mode === 'active' || (peer && (peer.lagMode || 'active') === 'active')) {
+          const idx = (x, pid) => Math.max(1, x.ports.findIndex((q) => q.id === pid) + 1);
+          const omac = peer ? (o.rt.stp && o.rt.stp.mac) || (o.ifaces.find((i) => i.rt && i.rt.mac) || { rt: {} }).rt.mac || '00:00:00:00:00:00' : '00:00:00:00:00:00';
+          send(d, p.id, { proto: 'lacp', smac, dmac: LACP_MAC, lacp: { sys: sysMac, key: +pc.lag, port: idx(d, p.id), active: mode === 'active', sync: ((d.rt.lag || {})[p.id] || {}).state === 'bundled',
+            psys: omac, pkey: peer ? +peer.lag : 0, pport: peer ? idx(o, l.port) : 0, pactive: !!peer && (peer.lagMode || 'active') === 'active' } }, 30, 'lacp');
+        }
+      }
+      // UDLD：開了的埠每 15 秒送一個 Probe，裡面寫著「我聽到了誰」(Echo)
+      if (udldOn(d, p.id)) {
+        const o = state.devices[l.dev], op = o && o.ports.find((q) => q.id === l.port);
+        const echo = o && o.sw && o.sw.mode === 'vlan' && udldOn(o, l.port) && !(state.rt.deaf && state.rt.deaf.has(d.id + ':' + p.id)) ? `${deviceIdOf(o).split('.')[0]} ${op ? op.label : l.port}` : '';
+        send(d, p.id, { proto: 'udld', smac, dmac: CDP_MAC, udld: { id: deviceIdOf(d).split('.')[0], port: p.label, mode: udldMode(d, p.id), echo } }, 15, 'udld');
+      }
+      if (vtp && vtp.domain && (vtp.mode === 'server' || vtp.mode === 'client') && trunkAt(p.id)) {
+        send(d, p.id, { proto: 'vtp', smac, dmac: CDP_MAC, vtp: { ver: +vtp.ver || 1, domain: String(vtp.domain), rev: +vtp.rev || 0 } }, 300, 'vtp');
       }
     }
     for (const i of d.ifaces) {
-      if (!i.rt || i.rt.ip == null || !i.rt.link || (i.bind.t !== 'port' && i.bind.t !== 'sub')) continue;
-      if (i.rt.vrrp && i.rt.vrrp.state === 'master') send(d, i.bind.port, { proto: 'vrrp', dmac: '01:00:5e:00:00:12' }, ticks(1));
-      if (ospfOn(d, i)) send(d, i.bind.port, { proto: 'ospf', dmac: '01:00:5e:00:00:05' }, ticks(10));
+      if (!i.rt || i.rt.ip == null || !i.rt.link || !i.rt.mac || !L3_BIND.has(i.bind.t)) continue;
+      l3(d, i);
+    }
+  }
+  // 擷取：照時間排好放進去；這一輪稍早記下來的（ping 之類）也跟著一起排，編號照時間重排
+  if (queue.length) {
+    queue.sort((a, b) => a.at - b.at);
+    for (const q of queue) record(state, q.to, q.f, q.how, q.at);
+    for (const id of new Set(queue.map((q) => q.to))) {
+      const c = caps[id];
+      c.frames.sort((a, b) => a.t - b.t);
+      const base = c.seq - c.frames.length;
+      c.frames.forEach((f, k) => { f.no = base + k + 1; });
     }
   }
   // 剛才一次補上的是開機以來三天的量：五分鐘平均速率從現在開始算
@@ -459,7 +608,10 @@ export function bpf(text) {
     const [a, b, c] = t;
     const ipOk = (x) => parseIp(x) != null;
     const ips = (f) => (f.proto === 'arp' ? [f.arp.sip, f.arp.tip] : [f.src, f.dst]);
-    if (t.length === 1 && ['icmp', 'tcp', 'udp', 'arp', 'esp', 'stp', 'gre'].includes(a)) return wrap((f) => f.proto === a || (a === 'esp' && !!f.natt));
+    if (t.length === 1 && ['icmp', 'tcp', 'udp', 'arp', 'esp', 'stp', 'gre', 'igmp', 'pim', 'vrrp'].includes(a)) return wrap((f) => f.proto === a || (a === 'esp' && !!f.natt));
+    // ip proto 89、proto ospf：照 IP 標頭裡的協定號碼
+    const pn = (a === 'ip' && b === 'proto' && t.length === 3 ? c : a === 'proto' && t.length === 2 ? b : null);
+    if (pn != null) { const num = isFinite(+pn) ? +pn : IP_PROTO[pn]; if (num != null) return wrap((f) => f.src != null && IP_PROTO[f.proto] === num); }
     if (a === 'host' && ipOk(b) && t.length === 2) return wrap((f) => ips(f).includes(parseIp(b)));
     if ((a === 'src' || a === 'dst') && b === 'host' && ipOk(c)) return wrap((f) => (a === 'src' ? ips(f)[0] : ips(f)[1]) === parseIp(c));
     if ((a === 'src' || a === 'dst') && ipOk(b) && t.length === 2) return wrap((f) => (a === 'src' ? ips(f)[0] : ips(f)[1]) === parseIp(b));
@@ -500,14 +652,18 @@ export function displayFilter(text) {
       if (k === 'vlan.id' && /^\d+$/.test(v)) return wrap((f) => f.tag === +v);
       return null;
     }
-    const names = { arp: 'ARP', icmp: 'ICMP', tcp: null, udp: null, telnet: 'TELNET', ssh: 'SSHv2', dns: 'DNS', dhcp: 'DHCP', stp: 'STP', cdp: 'CDP', esp: 'ESP', tls: 'TLSv1.3', http: 'HTTP' };
-    if (t in names) return wrap((f) => (names[t] ? protoName(f) === names[t] : f.proto === t));
+    const names = { arp: 'ARP', icmp: 'ICMP', tcp: null, udp: null, telnet: 'TELNET', ssh: 'SSHv2', dns: 'DNS', dhcp: 'DHCP', stp: 'STP', cdp: 'CDP', esp: 'ESP', tls: 'TLSv1.3', http: 'HTTP',
+      lldp: 'LLDP', dtp: 'DTP', lacp: 'LACP', udld: 'UDLD', vtp: 'VTP', ospf: 'OSPF', eigrp: 'EIGRP', vrrp: 'VRRP', hsrp: 'HSRP', glbp: 'GLBP', pim: 'PIMv2', igmp: 'IGMPv2',
+      ntp: 'NTP', snmp: 'SNMP', syslog: 'Syslog', gre: 'GRE', ftp: 'FTP', tftp: 'TFTP', radius: 'RADIUS', isakmp: 'ISAKMP' };
+    if (t === 'rip') return wrap((f) => !!f.rip);
+    if (t === 'ip') return wrap((f) => !isL2Frame(f));
+    if (Object.hasOwn(names, t)) return wrap((f) => (names[t] ? protoName(f) === names[t] : f.proto === t));
     return null;
   };
   const groups = [];
   for (const o of s.split(/\s*\|\|\s*|\s+or\s+/)) {
     const ands = o.split(/\s*&&\s*|\s+and\s+/).map(prim);
-    if (ands.some((x) => !x)) return { error: '篩選條件的寫法：ip.addr == 10.0.0.1、tcp.port == 22、arp、icmp、telnet、ssh、dhcp、stp，用 && 或 || 組合，前面加 ! 是排除' };
+    if (ands.some((x) => !x)) return { error: '篩選條件的寫法：ip.addr == 10.0.0.1、tcp.port == 22、arp、icmp、telnet、ssh、dhcp、stp、cdp、ospf、eigrp、rip、hsrp、vrrp，用 && 或 || 組合，前面加 ! 是排除' };
     groups.push(ands);
   }
   return { fn: (f) => groups.some((g) => g.every((fn) => fn(f))) };
