@@ -16,7 +16,7 @@ import { transfer, configFile, ensureFlash, flashFree, flashPath, fsName, IMAGES
 import { recompute, ospfOn, ikeVer, isTun, tunMode, transact } from './sim.js';
 import { parseMethods, METHOD_TEXT, aaaAuthorize, aaaAccount } from './aaa.js';
 import { tpOf, urlTarget, caCert, validityError, issue, certHex, hexCert } from './pki.js';
-import { logEvent, markReboot, transitFlows, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock } from './ops.js';
+import { logEvent, markReboot, transitFlows, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock, ntpServers } from './ops.js';
 import { girCommands, inMaint } from './nxgir.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
@@ -222,6 +222,43 @@ function readSecret(tok) {
   if (tok[0] === '9' && /^\$9\$([0-9a-f]{4})*$/i.test(v)) return unhex(v.slice(3));
   if (tok[0] === '7' && /^([0-9a-f]{4})+$/i.test(v)) return unhex(v);
   return v;
+}
+
+/**
+ * ntp server <IP> [key <編號>] [prefer]：可以寫好幾台。第一台放在 mgmt.ntp（加上 ntpKey、ntpPrefer），其他的放在 mgmt.ntpMore。
+ * 同一個位址再寫一次是改它的選項。回傳錯誤訊息（沒問題是空字串）
+ */
+function ntpServerSet(d, ip, rest, vrf) {
+  const m = d.mgmt, addr = parseIp(ip);
+  if (addr == null) return 'IP 位址的格式不正確';
+  if (!m) return '';
+  const k = /(?:^|\s)key\s+(\S+)/i.exec(rest || ''), key = k ? +k[1] : 0, prefer = /(?:^|\s)prefer(?:\s|$)/i.test(rest || '');
+  if (k && !(Number.isInteger(key) && key >= 1 && key <= 4294967295)) return 'key 後面是金鑰的編號（1 – 4294967295），金鑰本身用 ntp authentication-key 定義';
+  if (parseIp(m.ntp || '') == null || parseIp(m.ntp) === addr) {
+    Object.assign(m, { ntp: ip, ntpVrf: vrf });
+    if (key) m.ntpKey = key; else delete m.ntpKey;
+    if (prefer) m.ntpPrefer = true; else delete m.ntpPrefer;
+    return '';
+  }
+  const more = (m.ntpMore ||= []), at = more.findIndex((x) => parseIp(x.ip || '') === addr);
+  const e = { ip, ...(key ? { key } : {}), ...(prefer ? { prefer: true } : {}) };
+  if (at >= 0) more[at] = e; else more.push(e);
+  return '';
+}
+/** no ntp server <IP>：拿掉那一台（第一台被拿掉，下一台遞補）；沒有寫位址就全部拿掉 */
+function ntpServerDel(d, rest) {
+  const m = d.mgmt;
+  if (!m) return;
+  const t = String(rest || '').trim().split(/\s+/).filter(Boolean), addr = parseIp((t[0] === 'vrf' ? t[2] : t[0]) || '');
+  if (addr == null) { Object.assign(m, { ntp: '', ntpVrf: '' }); delete m.ntpKey; delete m.ntpPrefer; delete m.ntpMore; return; }
+  if (parseIp(m.ntp || '') === addr) {
+    const next = (m.ntpMore || []).shift();
+    m.ntp = next ? next.ip : '';
+    if (!next) m.ntpVrf = '';
+    if (next && next.key) m.ntpKey = next.key; else delete m.ntpKey;
+    if (next && next.prefer) m.ntpPrefer = true; else delete m.ntpPrefer;
+  } else if (m.ntpMore) m.ntpMore = m.ntpMore.filter((x) => parseIp(x.ip || '') !== addr);
+  if (m.ntpMore && !m.ntpMore.length) delete m.ntpMore;
 }
 
 // ── IPsec VPN（crypto map）和設定物件之間的對應 ──
@@ -613,7 +650,7 @@ const HELP = {
   config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
     'router ospf 1', 'router bgp <AS>', 'system mode maintenance / no system mode maintenance（Nexus：維護之前先把流量引走；router bgp 底下也可以單獨下 isolate）', 'route-map / ip prefix-list / ip as-path access-list', 'ip dhcp pool <名稱> / ip dhcp excluded-address <起> <迄>', 'ip nat inside source list 1 interface <介面> overload',
     'ip nat inside source static <內部 IP> <公用 IP>', 'ip access-list extended <名稱>', 'spanning-tree vlan <清單> priority <值>',
-    'ip dhcp snooping / ip arp inspection vlan <清單>', 'line vty 0 4', 'ntp server / logging host / snmp-server community', 'archive → path flash:<名稱> / maximum <n> / write-memory / log config → logging enable / notify syslog / hidekeys', 'cdp run / no cdp run / lldp run / cdp timer / lldp timer', 'class-map / policy-map（QoS）', 'mls qos（Catalyst 2960）', 'do <show 指令>、end、exit'],
+    'ip dhcp snooping / ip arp inspection vlan <清單>', 'line vty 0 4', 'ntp server <IP> [key <n>] [prefer] / ntp authenticate / ntp authentication-key <n> md5 <密碼> / ntp trusted-key <n>', 'logging host / snmp-server community', 'archive → path flash:<名稱> / maximum <n> / write-memory / log config → logging enable / notify syslog / hidekeys', 'cdp run / no cdp run / lldp run / cdp timer / lldp timer', 'class-map / policy-map（QoS）', 'mls qos（Catalyst 2960）', 'do <show 指令>、end、exit'],
   if: ['ip address <IP> <遮罩> | ip address dhcp', 'shutdown / no shutdown', 'switchport mode access|trunk|dynamic auto|dynamic desirable', 'switchport nonegotiate', 'switchport voice vlan <ID>', 'no cdp enable / no lldp transmit / no lldp receive', 'service-policy input | output <政策>', 'mls qos trust dscp | cos | device cisco-phone', 'auto qos voip cisco-phone', 'power inline auto | never', 'switchport access vlan <ID>',
     'switchport trunk native vlan <ID> / allowed vlan <清單>', 'no switchport（L3 交換器改成 Routed 埠）', 'ip nat inside|outside', 'ip helper-address <IP>',
     'ip ospf cost <值>', 'ip access-group <名稱> in|out', 'encapsulation dot1q <VLAN>（子介面）', 'vrrp 1 ip <虛擬 IP> / vrrp 1 priority <值> / vrrp 1 track <物件> decrement <值>', 'standby 1 ip <虛擬 IP> / standby 1 priority <值> / standby 1 preempt / standby 1 track <物件> decrement <值>',
@@ -2724,21 +2761,53 @@ export function iosSession(getDev, getState, who = null) {
     ['no ip http server', () => void (dev().mgmt && (dev().mgmt.http = false))],
     ['ip http secure-server', () => void (dev().mgmt && (dev().mgmt.https = true))],
     ['no ip http secure-server', () => void (dev().mgmt && (dev().mgmt.https = false))],
-    ['ntp server vrf <v> <ip> [...]', ([v, ip]) => {
+    ['ntp server vrf <v> <ip> [...]', ([v, ip, rest]) => {
       if (!(dev().vrfs || {})[v]) return err(`% VRF ${v} does not exist`);
-      if (parseIp(ip) == null) return err('IP 位址的格式不正確');
-      if (dev().mgmt) Object.assign(dev().mgmt, { ntp: ip, ntpVrf: v });
-      return undefined;
+      const bad = ntpServerSet(dev(), ip, rest, v);
+      return bad ? err(bad) : undefined;
     }],
     ['ntp server <ip> [...]', ([ip, rest]) => {
-      if (parseIp(ip) == null) return err('IP 位址的格式不正確');
       // NX-OS：ntp server <IP> use-vrf management
       const uv = /use-vrf\s+(\S+)/i.exec(rest || '');
       if (uv && !(dev().vrfs || {})[uv[1]]) return err(`% VRF ${uv[1]} does not exist`);
-      if (dev().mgmt) Object.assign(dev().mgmt, { ntp: ip, ntpVrf: uv ? uv[1] : '' });
+      const bad = ntpServerSet(dev(), ip, rest, uv ? uv[1] : '');
+      return bad ? err(bad) : undefined;
+    }],
+    ['no ntp server [...]', ([rest]) => ntpServerDel(dev(), rest)],
+    // NTP 驗證：金鑰、信任哪幾把、要不要驗證。伺服器那一邊只要有同一把金鑰就夠了
+    ['ntp authenticate', () => void (dev().mgmt && (dev().mgmt.ntpAuth = true))],
+    ['no ntp authenticate', () => { if (dev().mgmt) delete dev().mgmt.ntpAuth; }],
+    ['ntp authentication-key <n> md5 <key> [...]', ([n, key, rest]) => {
+      const m = dev().mgmt, id = +n;
+      if (!m) return err('這台設備不支援');
+      if (!Number.isInteger(id) || id < 1 || id > 4294967295) return err('金鑰的編號是 1 – 4294967295');
+      // running-config 印出來的是「編碼過的字串 7」，可以原樣貼回來
+      const t = String(rest || '').trim();
+      (m.ntpKeys ||= {})[id] = t === '7' && /^([0-9a-f]{4})+$/i.test(key) ? unhex(key) : key;
       return undefined;
     }],
-    ['no ntp server [...]', () => void (dev().mgmt && Object.assign(dev().mgmt, { ntp: '', ntpVrf: '' }))],
+    ['ntp authentication-key [...]', () => err('用法：ntp authentication-key <編號> md5 <密碼>（NTP 的對稱金鑰只有 MD5 這一種寫法）')],
+    ['no ntp authentication-key <n> [...]', ([n]) => {
+      const m = dev().mgmt;
+      if (!m || !m.ntpKeys) return;
+      delete m.ntpKeys[+n];
+      if (!Object.keys(m.ntpKeys).length) delete m.ntpKeys;
+    }],
+    ['ntp trusted-key <n> [...]', ([n, rest]) => {
+      const m = dev().mgmt, a = +n, r = /^-\s*(\d+)$/.exec(String(rest || '').trim()), b = r ? +r[1] : a;
+      if (!m) return err('這台設備不支援');
+      if (!Number.isInteger(a) || a < 1 || b < a || b - a > 64) return err('用法：ntp trusted-key <編號>，或一段範圍 ntp trusted-key 1 - 3');
+      const set = new Set((m.ntpTrusted || []).map(Number));
+      for (let k = a; k <= b; k++) set.add(k);
+      m.ntpTrusted = [...set].sort((x, y) => x - y);
+      return undefined;
+    }],
+    ['no ntp trusted-key <n> [...]', ([n]) => {
+      const m = dev().mgmt;
+      if (!m || !m.ntpTrusted) return;
+      m.ntpTrusted = m.ntpTrusted.map(Number).filter((k) => k !== +n);
+      if (!m.ntpTrusted.length) delete m.ntpTrusted;
+    }],
     // 把自己的時鐘當成時間來源，替其他設備報時（沒有上游可以對時的時候用）
     ['ntp master [...]', ([n]) => {
       const m = dev().mgmt, s = n ? +n : 8;
@@ -6377,7 +6446,13 @@ export function runningConfig(state, dev) {
     if (dev.unsupportedXcvr) o.push('service unsupported-transceiver');
     if (m.tz && m.tz.name) o.push(`clock timezone ${m.tz.name} ${m.tz.off}`);
     if (+m.ntpMaster > 0) o.push(`ntp master ${+m.ntpMaster}`);
-    if (m.ntp) o.push(isNexus(dev) ? `ntp server ${m.ntp}${m.ntpVrf ? ` use-vrf ${m.ntpVrf}` : ''}` : `ntp server ${m.ntpVrf ? `vrf ${m.ntpVrf} ` : ''}${m.ntp}`);
+    for (const [id, key] of Object.entries(m.ntpKeys || {})) o.push(`ntp authentication-key ${id} md5 ${hex(key)} 7`);
+    if (m.ntpAuth) o.push('ntp authenticate');
+    for (const id of m.ntpTrusted || []) o.push(`ntp trusted-key ${id}`);
+    for (const s of ntpServers(dev)) {
+      const tail = `${s.key ? ` key ${s.key}` : ''}${s.prefer ? ' prefer' : ''}`;
+      o.push(isNexus(dev) ? `ntp server ${s.text}${m.ntpVrf ? ` use-vrf ${m.ntpVrf}` : ''}${tail}` : `ntp server ${m.ntpVrf ? `vrf ${m.ntpVrf} ` : ''}${s.text}${tail}`);
+    }
     if (m.logTrap != null && m.logTrap !== '' && +m.logTrap !== 6) o.push(`logging trap ${SEVERITY[+m.logTrap]}`);
     if (m.syslog) o.push(isNexus(dev) ? `logging server ${m.syslog} 6${m.syslogVrf ? ` use-vrf ${m.syslogVrf}` : ''}` : `logging host ${m.syslog}${m.syslogVrf ? ` vrf ${m.syslogVrf}` : ''}`);
     if (m.block && +m.block.sec > 0) o.push(`login block-for ${m.block.sec} attempts ${m.block.tries} within ${m.block.within}`);

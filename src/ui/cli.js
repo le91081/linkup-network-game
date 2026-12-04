@@ -20,7 +20,7 @@ import { ERR_RECOVERY_CAUSES } from '../engine/ios.js';
 import { fhrpProto, fhrpGroup, trackUp, trackText, trackUsers, slaKey, SLA_FREQ } from '../engine/track.js';
 import { archiveFiles, nextArchiveName, cfgDiff, ARCH_MAX_DEFAULT } from '../engine/archive.js';
 import { psMax, psMode, psConfigured, camSize, stormLimit } from '../engine/l2sec.js';
-import { iosClock, deviceTime, ntpInfo, logRows, clearLog, syslogStats, uptimeOf, routerId, longIf, SEVERITY, NTP_POLL, vtyRows, idleLimit } from '../engine/ops.js';
+import { iosClock, deviceTime, ntpInfo, ntpNums, logRows, clearLog, syslogStats, uptimeOf, routerId, longIf, SEVERITY, NTP_POLL, vtyRows, idleLimit } from '../engine/ops.js';
 import { quietLeft } from '../engine/remote.js';
 import { counters, clearCounters, clearedAt, spanDest, rspanReach, debugOf, setDebug, consoleRows } from '../engine/wire.js';
 import { DEBUG_KINDS } from '../engine/debug.js';
@@ -712,19 +712,43 @@ const SHOW = {
     }
     if (n.master) return [`Clock is synchronized, stratum ${n.master}, reference is 127.127.1.1`, '（ntp master：這台設備把自己的時鐘當成時間來源，替別人報時。它自己的時間如果是錯的，下游全部跟著錯）'];
     const why = n.server == null ? '沒有設定 NTP 伺服器（ntp server <IP>）'
-      : n.wait > 0 ? `已經收到 ${fmtIp(n.server)} 的回應，還要連續幾次輪詢才會採信，大約再 ${fmtDur(n.wait)}`
+      : n.clash ? n.clash
+        : n.wait > 0 ? `已經收到 ${fmtIp(n.server)} 的回應，還要連續幾次輪詢才會採信，大約再 ${fmtDur(n.wait)}`
           : !n.reachable ? `連不到 ${fmtIp(n.server)}：${n.why || '還沒有收到回應'}（每 ${NTP_POLL} 秒重試一次，下一次在 ${n.next} 秒後）` : '';
     return ['Clock is unsynchronized, stratum 16, no reference clock', why && `（${why}）`].filter(Boolean);
   },
   'show ntp associations': (st, d) => {
     const n = ntpInfo(st, d);
     const o = ['  address         ref clock       st   when   poll reach  delay  offset   disp'];
-    const row = (flag, addr, ref, stv, reach) => `${flag}${pad(addr, 16)}${pad(ref, 16)}${String(stv).padStart(2)} ${String(n.when).padStart(6)} ${String(NTP_POLL).padStart(6)} ${reach.toString(8).padStart(5)}  1.000   0.500  0.100`;
-    if (n.master) o.push(row('*~', '127.127.1.1', '.LOCL.', n.master - 1, 255));
-    if (n.server != null) o.push(row(n.synced ? '*~' : ' ~', fmtIp(n.server), n.reachable ? (n.serverStratum <= 1 ? '.GPS.' : 'time.google.com') : '.INIT.', n.reachable ? n.serverStratum : 16, n.reach));
+    const row = (flag, addr, ref, stv, when, reach, x) => `${flag}${pad(addr, 16)}${pad(ref, 16)}${String(stv).padStart(2)} ${String(when).padStart(6)} ${String(NTP_POLL).padStart(6)} ${reach.toString(8).padStart(5)} ${x.delay.padStart(6)} ${x.offset.padStart(7)} ${x.disp.padStart(6)}`;
+    // 已經有上游可以對時，本機時鐘 (127.127.1.1) 就只是備援，不會是 sys.peer
+    if (n.master) o.push(row(n.synced ? ' ~' : '*~', '127.127.1.1', '.LOCL.', n.master - 1, st.clock % 16 | 0, 255, { delay: '0.000', offset: '0.000', disp: '0.232' }));
+    for (const p of n.peers) o.push(row((p.sel || ' ') + '~', p.text, p.refid, p.stratum, p.when, p.reach, ntpNums(st, d, p)));
     if (o.length === 1) return ['（沒有設定任何 NTP 伺服器）'];
     o.push(' * sys.peer, # selected, + candidate, - outlyer, x falseticker, ~ configured');
+    if (n.clash) o.push(`（${n.clash}）`);
+    const bad = n.peers.find((p) => !p.reachable && p.why);
+    if (bad) o.push(`（${bad.text}：${bad.why}）`);
     return o;
+  },
+  'show ntp associations detail': (st, d) => {
+    const n = ntpInfo(st, d);
+    if (!n.peers.length && !n.master) return ['（沒有設定任何 NTP 伺服器）'];
+    const o = [];
+    if (n.master) o.push(`127.127.1.1 configured, ${n.synced ? '' : 'our_master, '}sane, valid, stratum ${n.master - 1}`, 'ref ID .LOCL., our mode active, peer mode passive, our poll intvl 16, peer poll intvl 16', '');
+    for (const p of n.peers) {
+      const x = ntpNums(st, d, p);
+      const role = p.sel === '*' ? 'our_master' : p.sel === '+' ? 'candidate' : p.sel === 'x' ? 'falseticker' : '';
+      // 有寫 key 而且簽章驗過的才會出現 authenticated；沒有回應的是 insane, invalid, unsynced
+      const words = ['configured', p.authed && 'authenticated', role, p.reachable ? 'sane' : 'insane', p.reachable ? 'valid' : 'invalid', p.reachable ? `stratum ${p.stratum}` : 'unsynced, stratum 16'].filter(Boolean);
+      o.push(`${p.text} ${words.join(', ')}`,
+        `ref ID ${p.refid}, our mode client, peer mode ${p.reachable ? 'server' : 'unspec'}, our poll intvl ${NTP_POLL}, peer poll intvl ${p.reachable ? NTP_POLL : 1024}`,
+        `root delay 0.00 msec, root disp ${p.reachable ? x.disp : '0.00'}, reach ${p.reach.toString(8)}, sync dist ${p.reachable ? (+x.delay / 2 + +x.disp).toFixed(2) : '16000.00'}`,
+        `delay ${x.delay} msec, offset ${x.offset} msec, dispersion ${x.disp}`,
+        ...(p.key && !p.authed ? [`（這一台指定了 key ${p.key}：${p.why || '還沒有收到驗證過的回應'}）`] : []),
+        ...(!p.key && n.auth ? ['（開了 ntp authenticate，但這一行 ntp server 沒有寫 key：這一台不會被驗證，照樣採信）'] : []), '');
+    }
+    return o.slice(0, -1);
   },
   'show logging': (st, d) => {
     const rows = logRows(st, d), s = syslogStats(st, d), m = d.mgmt || {};

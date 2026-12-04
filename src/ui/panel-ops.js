@@ -231,6 +231,47 @@ export function sshCard(ctx) {
 
 // ───────────────────────── SNMP（設備端）─────────────────────────
 
+/**
+ * NTP 的進階設定：其他的伺服器、對稱金鑰驗證。和 CLI 改的是同一份設定（mgmt.ntpMore、ntpKeys、ntpTrusted、ntpAuth）；
+ * 這裡只管一把金鑰，要好幾把（每台伺服器不同把）請用 CLI
+ */
+export function ntpExtra(ctx) {
+  const d = ctx.dev, m = d.mgmt;
+  if (!m || d.kind === 'firewall') return null;
+  const ids = Object.keys(m.ntpKeys || {}), id = ids[0] || '';
+  const all = () => [m.ntp ? { get: () => m.ntpKey, set: (k) => { if (k) m.ntpKey = k; else delete m.ntpKey; } } : null,
+    ...(m.ntpMore || []).map((x) => ({ get: () => x.key, set: (k) => { if (k) x.key = k; else delete x.key; } }))].filter(Boolean);
+  const setKey = (nid, secret) => {
+    const n = +nid;
+    if (!secret || !(n >= 1)) { // 編號或密碼清空：這把金鑰拿掉，用到它的地方一起拿掉
+      if (id) { delete m.ntpKeys[id]; for (const s of all()) if (+s.get() === +id) s.set(0); m.ntpTrusted = (m.ntpTrusted || []).filter((k) => +k !== +id); }
+    } else {
+      const keys = (m.ntpKeys ||= {});
+      if (id && +id !== n) { delete keys[id]; for (const s of all()) if (+s.get() === +id) s.set(n); m.ntpTrusted = (m.ntpTrusted || []).map((k) => (+k === +id ? n : +k)); }
+      keys[n] = secret;
+    }
+    if (m.ntpKeys && !Object.keys(m.ntpKeys).length) delete m.ntpKeys;
+    if (m.ntpTrusted && !m.ntpTrusted.length) delete m.ntpTrusted;
+  };
+  const required = () => !!id && !!m.ntpAuth && all().length > 0 && all().every((s) => +s.get() === +id);
+  const open = !!((m.ntpMore || []).length || ids.length || m.ntpAuth);
+  return h('details', { class: 'api-tpl ntp-more', open }, h('summary', { text: 'NTP：多台伺服器、金鑰驗證' }),
+    field('其他的 NTP 伺服器', inp(ctx, () => (m.ntpMore || []).map((x) => x.ip).join(', '), (v) => {
+      const old = m.ntpMore || [];
+      const list = v.split(/[,\s]+/).filter((x) => parseIp(x) != null && parseIp(x) !== parseIp(m.ntp || '')).map((ip) => old.find((x) => x.ip === ip) || { ip, ...(required() ? { key: +id } : {}) });
+      if (list.length) m.ntpMore = list; else delete m.ntpMore;
+    }, { ph: '例如 10.0.99.21, 10.0.99.22', check: (v) => v.split(/[,\s]+/).filter(Boolean).every((x) => parseIp(x) != null), rerender: true }),
+    '用逗號分開。兩台報的時間不一樣時分不出誰對，兩台都不採信：要嘛一台，要嘛三台以上'),
+    grid2(
+      field('金鑰編號', inp(ctx, () => id, (v) => setKey(v, id ? m.ntpKeys[id] : ''), { ph: '例如 1', check: isNum(1, 65535), rerender: true })),
+      field('金鑰密碼 (MD5)', inp(ctx, () => (id ? m.ntpKeys[id] : ''), (v) => setKey(id || '1', v), { ph: '伺服器要有同一把', rerender: true }))),
+    h('div', { class: 'toggles' }, toggle(ctx, required, (v) => {
+      for (const s of all()) s.set(v ? +id : 0);
+      if (v) { m.ntpAuth = true; m.ntpTrusted = [...new Set([...(m.ntpTrusted || []).map(Number), +id])]; } else delete m.ntpAuth;
+    }, '只採信用這把金鑰簽過的回應（ntp authenticate、ntp trusted-key、ntp server … key）', { rerender: true })),
+    !id && note('muted', '替別人報時的那一台（ntp master）只要有同一個編號、同一個密碼的金鑰就夠了，不用開驗證。'));
+}
+
 export function snmpExtra(ctx) {
   const m = ctx.dev.mgmt, fw = ctx.dev.kind === 'firewall';
   const ver = m.snmp || 'off';

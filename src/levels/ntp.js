@@ -2,7 +2,7 @@
 import { makeDevice as D, makeState, cloneState } from '../engine/model.js';
 import { iosSession } from '../engine/ios.js';
 import { advance, recompute, settle } from '../engine/sim.js';
-import { ntpInfo, stampCfg, logEvent, syslogRows, SIM_EPOCH } from '../engine/ops.js';
+import { ntpInfo, ntpServers, stampCfg, logEvent, syslogRows, SIM_EPOCH } from '../engine/ops.js';
 import { dev } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
@@ -60,9 +60,9 @@ export const LEVELS27 = [
       {
         type: 'check', label: '三台設備都向 10.10.0.5 對時（NTP 同步之後）',
         test(s) {
-          for (const id of NET) { const m = dev(s, id).mgmt || {}; if ((m.ntp || '').trim() !== '10.10.0.5') return `${dev(s, id).name} 還沒有設定 NTP 伺服器 10.10.0.5（ntp server 10.10.0.5）`; }
+          for (const id of NET) { if (!ntpServers(dev(s, id)).some((x) => x.text === '10.10.0.5')) return `${dev(s, id).name} 還沒有設定 NTP 伺服器 10.10.0.5（ntp server 10.10.0.5）`; }
           const s2 = later(s);
-          for (const id of NET) { const n = ntpInfo(s2, dev(s2, id)); if (!n.synced) return `${dev(s, id).name} 和 NTP 伺服器對不上時：${n.why || '收不到 NTP 的回應'}`; }
+          for (const id of NET) { const n = ntpInfo(s2, dev(s2, id)); if (!n.synced) return `${dev(s, id).name} 和 NTP 伺服器對不上時：${n.clash || n.why || '收不到 NTP 的回應'}`; }
           return true;
         },
       },

@@ -77,8 +77,10 @@ export const SERVICES = [
     body: [
       '設備開機時時鐘可能是 1993 年：憑證會被當成「還沒生效」、記錄的時間對不起來。stratum 是離原子鐘的距離，數字越小越準；同步需要幾次交換，不會立刻完成。',
       '記錄（Syslog）要用 service timestamps log datetime localtime 才會帶日期與時區。',
+      '伺服器寫幾台：一台就信那一台；兩台報的時間不一樣時分不出誰對（一個人戴兩支錶），兩台都不採信；三台以上才抓得出報錯的那一台（show ntp associations 前面的 x，falseticker）。所以要嘛一台，要嘛三台以上。前面的 * 是目前採信的那一台、+ 是備用的。',
+      '驗證：ntp authentication-key 定義金鑰、ntp trusted-key 信任它、ntp authenticate 開啟，最後在 ntp server 那一行寫 key <編號> — 少了這個 key，那一台就不會被驗證，照樣採信。伺服器那一邊只要有同一把金鑰。沒對時的時鐘每天會漂幾秒，放久了差好幾分鐘。',
     ],
-    cmd: [{ v: 'Cisco IOS', c: ['ntp server 10.0.99.5', 'clock timezone TPE 8', 'service timestamps log datetime msec localtime show-timezone', 'show ntp status'] }],
+    cmd: [{ v: 'Cisco IOS', c: ['ntp server 10.0.99.5', 'ntp server 10.0.99.6 prefer', 'ntp authentication-key 1 md5 <密碼>', 'ntp trusted-key 1', 'ntp authenticate', 'ntp server 10.0.99.5 key 1', 'clock timezone TPE 8', 'service timestamps log datetime msec localtime show-timezone', 'show ntp status', 'show ntp associations detail'] }],
     see: ['syslog', 'pki'],
   },
   {

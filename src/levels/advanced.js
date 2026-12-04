@@ -2,6 +2,7 @@
 import { makeDevice as D, makeState, setLine, newIface, newSsid } from '../engine/model.js';
 import { parseIp, fmtIp, parseCidr, netOf } from '../engine/ip.js';
 import { macOf } from '../engine/sim.js';
+import { ntpServers } from '../engine/ops.js';
 import { dev, ifc, link, setIp, swp, addVlan, joinWifi, WEB, SSH } from './util.js';
 
 const STRONG = ['wpa2', 'wpa2wpa3', 'wpa3'];
@@ -395,7 +396,7 @@ export const LEVELS2 = [
             if (m.http) return `${d.name} 的 HTTP 管理頁面還開著（請只留 HTTPS / SSH）`;
             if (!m.ssh) return `${d.name} 的 SSH 被關掉了，這樣就沒辦法遠端管理`;
             if ((m.syslog || '').trim() !== '10.0.99.20') return `${d.name} 的 Syslog 伺服器還沒指向 10.0.99.20`;
-            if ((m.ntp || '').trim() !== '10.0.99.20') return `${d.name} 的 NTP 伺服器還沒指向 10.0.99.20`;
+            if (!ntpServers(d).some((x) => x.text === '10.0.99.20')) return `${d.name} 的 NTP 伺服器還沒指向 10.0.99.20`;
             const p = m.pass || 'admin';
             if (p === 'admin' || p.length < 12 || !/[a-z]/.test(p) || !/[A-Z]/.test(p) || !/\d/.test(p)) return `${d.name} 的管理密碼太弱：不能用預設值，至少 12 個字元，並包含大小寫字母與數字`;
             if ((m.snmp || 'v2c') === 'v2c') return `${d.name} 的 SNMP 還在用 v2c（Community 是明文），請改用 v3 或關閉`;

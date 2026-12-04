@@ -925,10 +925,17 @@ console.log('\n需要時間的狀態：MAC 位址表、連線表、IPsec、NTP�
     // ntp master：上游自己的時間是錯的，下游就跟著錯
     const { s } = solved('l19');
     ios(s, 'rt', ['conf t', 'clock timezone TST 8', 'ntp master 5', 'no ntp server', 'end', 'clock set 08:00:00 1 January 2030']);
+    // 再寫一行 ntp server 是「多一台」，不是換掉原本那一台：原本的 10.0.99.20 說 2026 年、路由器說 2030 年，兩台互相矛盾 → 兩台都不採信
     ios(s, 'sw', ['conf t', 'ntp server 10.0.99.1', 'end']);
     advance(s, 64 * 5);
+    const two = ops.ntpInfo(s, s.devices.sw);
+    ok(!two.synced && two.peers.length === 2 && two.peers.every((p) => p.sel === 'x') && /2 台伺服器報的時間對不起來/.test(two.clash)
+      && runningConfig(s, s.devices.sw).filter((l) => /^ntp server /.test(l)).join('|') === 'ntp server 10.0.99.20|ntp server 10.0.99.1',
+    '第二行 ntp server 是多一台：兩台報的時間差了四年，沒有過半數一致，兩台都是 falseticker、失去同步');
+    ios(s, 'sw', ['conf t', 'no ntp server 10.0.99.20', 'end']);
+    advance(s, 64 * 5);
     const n = ops.ntpInfo(s, s.devices.sw);
-    ok(n.synced && n.stratum === 6 && /^08:0\d:\d\d\.\d{3} TST \w{3} Jan 1 2030$/.test(ops.iosClock(s, s.devices.rt)) && /^00:0\d:\d\d\.\d{3} UTC \w{3} Jan 1 2030$/.test(ops.iosClock(s, s.devices.sw))
+    ok(n.synced && n.stratum === 6 && /^08:1\d:\d\d\.\d{3} TST \w{3} Jan 1 2030$/.test(ops.iosClock(s, s.devices.rt)) && /^00:1\d:\d\d\.\d{3} UTC \w{3} Jan 1 2030$/.test(ops.iosClock(s, s.devices.sw))
       && ['clock timezone TST 8', 'ntp master 5'].every((l) => runningConfig(s, s.devices.rt).includes(l)),
     'ntp master + clock set：交換器向路由器對時（stratum 6），連路由器設錯的年份也一起學過去；clock timezone 只影響顯示');
   }
@@ -5276,7 +5283,7 @@ console.log('\n帶外管理：Catalyst 9300 的 Gi0/0 與 Mgmt-vrf');
   const rc = runningConfig(s, s.devices.core).join('\n');
   ok(/^ip tftp source-interface GigabitEthernet0\/0$/m.test(rc) && /^logging host 192\.168\.200\.20 vrf Mgmt-vrf$/m.test(rc) && /^ntp server vrf Mgmt-vrf 192\.168\.200\.20$/m.test(rc) && /^ip route vrf Mgmt-vrf 0\.0\.0\.0 0\.0\.0\.0 192\.168\.100\.1$/m.test(rc), 'running-config：ip tftp source-interface、logging host … vrf、ntp server vrf、ip route vrf');
   const ntp = s.dyn.clk.core && s.dyn.clk.core.ntp;
-  ok(!ntp || ntp.srv === parseIp('192.168.200.20'), 'NTP 經由 Mgmt-vrf 送出');
+  ok(!ntp || !!ntp.as['192.168.200.20'], 'NTP 經由 Mgmt-vrf 送出');
 }
 console.log('\nIOS XE 的 install 模式（Catalyst 9300）');
 {
@@ -9898,6 +9905,97 @@ console.log('\nSLAAC：穩定隱私識別碼與暫時位址');
   const moved = v().addrs.find((a) => a.src === 'slaac');
   if (!moved || iid(moved.ip) === iid(stable.ip) || net6(moved.ip, 64) !== parseIp6('2001:db8:c::')) fail('換了前綴，介面識別碼應該跟著變');
   else console.log('  ✔ 換了前綴：介面識別碼也不一樣（' + fmtIp6(moved.ip) + '）');
+}
+
+// ── NTP：好幾台伺服器（過半數一致才採信）、prefer、對稱金鑰驗證、時鐘的漂移 ──
+console.log('\nNTP：多台伺服器、驗證與時鐘漂移');
+{
+  const ops = await import('../src/engine/ops.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { fortiSession, fortiConfig } = await import('../src/engine/fortios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const ios = (s, id, lines) => { const sess = iosSession(() => s.devices[id], () => s); const out = []; for (const l of lines) out.push(...sess.exec(l).out); recomputeNow(s); return out; };
+  const show = (s, id, line) => { const out = []; iosRun({ state: s, showTrace() {} }, id, iosSession(() => s.devices[id], () => s), line, (x) => out.push(x)); return out; };
+  const sel = (s, id) => ops.ntpInfo(s, s.devices[id]).peers.map((p) => (p.sel || '-') + p.text).join(' ');
+  const { s } = solved('l99');
+  advance(s, 64 * 5);
+  ok(['hq', 'br', 'sw'].every((id) => ops.ntpInfo(s, s.devices[id]).synced), '開場：三台都和 10.10.0.5 同步');
+
+  // 交換器改成自己報時，而且時間是錯的（2030 年）
+  ios(s, 'sw', ['conf t', 'no ntp server', 'ntp master 3', 'end', 'clock set 08:00:00 1 January 2030']);
+  ios(s, 'br', ['conf t', 'ntp server 10.0.0.1', 'ntp server 10.10.0.2', 'end']);
+  advance(s, 64 * 5);
+  const three = ops.ntpInfo(s, s.devices.br), assoc = show(s, 'br', 'show ntp associations');
+  ok(three.synced && three.stratum === 3 && sel(s, 'br') === '*10.10.0.5 +10.0.0.1 x10.10.0.2', '三台裡有一台報 2030 年：另外兩台一致，報錯的那一台是 falseticker，照樣同步（' + sel(s, 'br') + '）');
+  ok(/^\*~10\.10\.0\.5 +216\.239\.35\.0 +2 /.test(assoc[1]) && /^\+~10\.0\.0\.1 +10\.10\.0\.5 +3 /.test(assoc[2]) && /^x~10\.10\.0\.2 +127\.127\.1\.1 +3 /.test(assoc[3]) && / 377 /.test(assoc[1]) && /\d{6,}\.\d{3} +\d+\.\d{3}$/.test(assoc[3]),
+    'show ntp associations：* sys.peer、+ candidate、x falseticker；ref clock 是那一台自己的時間來源；falseticker 的 offset 是好幾年');
+  ios(s, 'br', ['conf t', 'ntp server 10.0.0.1 prefer', 'end']);
+  advance(s, 64);
+  ok(sel(s, 'br') === '+10.10.0.5 *10.0.0.1 x10.10.0.2' && ops.ntpInfo(s, s.devices.br).stratum === 4 && runningConfig(s, s.devices.br).includes('ntp server 10.0.0.1 prefer'), 'prefer：stratum 比較大的那一台變成 sys.peer（BR 變成 stratum 4）');
+
+  // 只剩兩台、而且互相矛盾
+  ios(s, 'br', ['conf t', 'no ntp server 10.0.0.1', 'end']);
+  advance(s, 64);
+  const two = ops.ntpInfo(s, s.devices.br), st = show(s, 'br', 'show ntp status'), clk = ops.iosClock(s, s.devices.br);
+  ok(!two.synced && sel(s, 'br') === 'x10.10.0.5 x10.10.0.2' && /unsynchronized/.test(st[0]) && /2 台伺服器報的時間對不起來（10\.10\.0\.5 和 10\.10\.0\.2 差了 4 年左右）/.test(st[1]) && clk.startsWith('.') && / 2026$/.test(clk)
+    && ops.logRows(s, s.devices.br).some((r) => /%NTP-4-UNSYNC/.test(r.line)), '兩台互相矛盾：沒有過半數一致，兩台都是 falseticker、失去同步；時鐘照原本的時間自己走（前面多一個點）');
+  ios(s, 'br', ['conf t', 'no ntp server 10.10.0.2', 'end']);
+  advance(s, 64);
+  ok(ops.ntpInfo(s, s.devices.br).synced && runningConfig(s, s.devices.br).filter((l) => /^ntp server/.test(l)).join() === 'ntp server 10.10.0.5', '拿掉報錯的那一台：只剩一台，馬上又同步');
+
+  // 金鑰驗證：BR 只向 HQ 對時，而且要驗證
+  ios(s, 'br', ['conf t', 'no ntp server', 'ntp authentication-key 7 md5 S3cret-Time', 'ntp trusted-key 7', 'ntp authenticate', 'ntp server 10.0.0.1 key 7', 'end']);
+  advance(s, 64 * 9);
+  const a1 = ops.ntpInfo(s, s.devices.br);
+  ok(!a1.synced && /HQ-RT 沒有 7 號金鑰/.test(a1.why) && a1.reach === 0 && /^10\.0\.0\.1 configured, insane, invalid, unsynced, stratum 16$/.test(show(s, 'br', 'show ntp associations detail')[0]), '伺服器沒有那把金鑰：回的是 crypto-NAK，reach 一直是 0，失去同步');
+  ios(s, 'hq', ['conf t', 'ntp authentication-key 7 md5 WrongOne', 'end']);
+  advance(s, 64);
+  ok(/7 號金鑰和這台的密碼不一樣/.test(ops.ntpInfo(s, s.devices.br).why), '兩邊的密碼不一樣：簽章驗不過');
+  ios(s, 'hq', ['conf t', 'ntp authentication-key 7 md5 S3cret-Time', 'end']);
+  advance(s, 64); advance(s, 64 * 4);
+  const a2 = ops.ntpInfo(s, s.devices.br), det = show(s, 'br', 'show ntp associations detail'), rc = runningConfig(s, s.devices.br);
+  ok(a2.synced && a2.peers[0].authed && det[0] === '10.0.0.1 configured, authenticated, our_master, sane, valid, stratum 3', '伺服器只要有同一把金鑰（不用開 ntp authenticate）：' + det[0]);
+  const keyLine = rc.find((l) => /^ntp authentication-key 7 md5 [0-9a-f]+ 7$/.test(l));
+  ok(!!keyLine && !rc.join('\n').includes('S3cret-Time') && rc.includes('ntp authenticate') && rc.includes('ntp trusted-key 7') && rc.includes('ntp server 10.0.0.1 key 7'), 'running-config：金鑰是編碼過的（後面有 7），沒有明文');
+  ios(s, 'sw', ['conf t', keyLine, 'end']);
+  ok(s.devices.sw.mgmt.ntpKeys[7] === 'S3cret-Time', 'running-config 的那一行可以原樣貼到另一台設備');
+  ios(s, 'br', ['conf t', 'no ntp trusted-key 7', 'end']);
+  advance(s, 64);
+  ok(/7 號金鑰不在信任清單裡/.test(ops.ntpInfo(s, s.devices.br).peers[0].why), '金鑰不在 ntp trusted-key 裡：不採信');
+  // 沒有寫 key 的那一行，開了 ntp authenticate 也照樣採信
+  ios(s, 'br', ['conf t', 'ntp server 10.10.0.5', 'end']);
+  advance(s, 64 * 9);
+  const a3 = ops.ntpInfo(s, s.devices.br), det3 = show(s, 'br', 'show ntp associations detail').join('\n');
+  ok(a3.synced && a3.auth && a3.peers.find((p) => p.text === '10.10.0.5').sel === '*' && !a3.peers.find((p) => p.text === '10.10.0.5').authed && /沒有寫 key：這一台不會被驗證，照樣採信/.test(det3),
+    '開了 ntp authenticate，但 ntp server 那一行沒有寫 key：照樣同步（沒有驗證）');
+
+  // 時鐘的漂移：沒有對時的設備一天差 0.4 – 4 秒；對過時再失去同步的只剩十分之一
+  {
+    const f = LEVELS.find((l) => l.id === 'l99').setup(); recomputeNow(f);
+    const hq = f.devices.hq, off = () => ops.deviceTime(f, hq).ms - (ops.SIM_EPOCH + f.clock * 1000);
+    const o1 = off(); advance(f, 86400); const day = off() - o1, ppm = ops.ppmOf(hq);
+    ok(ops.deviceTime(f, hq).src === 'rtc' && Math.abs(day) >= 432 && Math.abs(day) <= 4320 && Math.abs(day - ppm * 86.4) < 1 && Math.sign(day) === Math.sign(o1 || 1), `沒有對時：一天漂了 ${(day / 1000).toFixed(2)} 秒（${ppm} ppm）`);
+    const g = solved('l99').s; advance(g, 64 * 5);
+    const br = g.devices.br;
+    g.devices.ntp.services = []; advance(g, 64 * 9);
+    const t = ops.deviceTime(g, br), lost = t.ms - (ops.SIM_EPOCH + g.clock * 1000);
+    advance(g, 86400);
+    const d2 = ops.deviceTime(g, br).ms - (ops.SIM_EPOCH + g.clock * 1000) - lost;
+    ok(t.src === 'ntp' && !t.sync && Math.abs(d2 - ops.ppmOf(br) * 8.64) < 1 && Math.abs(d2) < 440, `對過時再失去同步：一天只漂 ${(d2 / 1000).toFixed(3)} 秒（NTP 已經把振盪器的誤差修正掉大半）`);
+  }
+
+  // FortiGate：好幾台伺服器、每一台各自的金鑰
+  {
+    const forti = (x, id, lines) => { const sess = fortiSession(() => x.devices[id], () => x); const out = []; for (const l of lines) out.push(...sess.exec(l).out); recomputeNow(x); return out; };
+    const { s: f } = solved('l09');
+    forti(f, 'fw', ['config system ntp', 'set ntpsync enable', 'set type custom', 'config ntpserver', 'edit 1', `set server "${ops.INET_NTP}"`, 'next',
+      'edit 2', 'set server "198.51.100.77"', 'set authentication enable', 'set key-type MD5', 'set key Time-Key-9', 'set key-id 9', 'next', 'end', 'end']);
+    advance(f, 64);
+    const n = ops.ntpInfo(f, f.devices.fw), cfg = fortiConfig(f, f.devices.fw).join('\n'), diag = forti(f, 'fw', ['diagnose sys ntp status']).join('\n');
+    ok(n.synced && n.peers.length === 2 && n.peers[1].key === 9 && f.devices.fw.mgmt.ntpKeys[9] === 'Time-Key-9' && /edit 2\s+set server "198\.51\.100\.77"\s+set authentication enable\s+set key-type MD5\s+set key ENC [0-9a-f]+\s+set key-id 9/.test(cfg)
+      && /ipv4 server\(216\.239\.35\.0\).* selected/.test(diag) && /ipv4 server\(198\.51\.100\.77\).*unreachable/.test(diag), 'FortiGate：ntpserver 可以寫好幾台，其中一台用金鑰驗證（設定裡的 key 是 ENC）；diagnose sys ntp status 每一台各一行');
+  }
 }
 
 // ── 題庫與證照對照表的資料檢查 ──

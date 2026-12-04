@@ -570,13 +570,15 @@ export function mgmtTab(ctx, body) {
     grid2(
       field('NTP 伺服器', inp(ctx, ...bind(m, 'ntp'), { ph: '例如 10.0.99.20', check: isIp })),
       field('Syslog 伺服器', inp(ctx, ...bind(m, 'syslog'), { ph: '例如 10.0.99.20', check: isIp }))),
+    OPS.ntpExtra(ctx),
     h('p', { class: 'tip', text: '設備用 NTP 對時、把事件紀錄送到 Syslog 伺服器集中保存。時間一致，事後才能把各設備的紀錄串起來追查。' }),
     ctx.live(() => {
       const st = ctx.state, n = ntpInfo(st, dev), t = deviceTime(st, dev), s = plainStamp(st, dev), ip = n.server != null ? fmtIp(n.server) : '';
       const ntp = n.server == null
         ? note('muted', t.src === 'boot' ? '沒有設定 NTP。這台設備沒有硬體時鐘，時間是從開機時的出廠預設值（1993 年）算起的，紀錄上的時間會和其他設備對不起來。'
           : t.src === 'manual' ? '沒有設定 NTP，時間是手動設定的。' : '沒有設定 NTP。時間來自設備自己的硬體時鐘，會有幾分鐘的誤差。')
-        : n.synced && !n.lost ? note('ok', `已經和 ${ip} 對時（stratum ${n.stratum}）。`)
+        : n.clash ? note('warn', n.clash + '。')
+          : n.synced && !n.lost ? note('ok', `已經和 ${ip} 對時（stratum ${n.stratum}）${n.peers.length > 1 ? '；' + n.peers.filter((p) => fmtIp(p.ip) !== ip).map((p) => `${p.text} ${p.sel === '+' ? '是備用的' : p.sel === 'x' ? '報的時間和多數不一樣（falseticker）' : p.reachable ? '還在觀察' : '沒有回應' + (p.why ? '：' + p.why : '')}`).join('、') : ''}。`)
           : n.lost ? note('warn', `已經 ${fmtDur(n.when)}沒有收到 ${ip} 的回應：${n.why}`)
             : n.wait > 0 ? note('warn', `已經收到 ${ip} 的回應，但要連續好幾次輪詢都正常才會採信，大約再 ${fmtDur(n.wait)}。`)
               : note('warn', `連不到 NTP 伺服器 ${ip}：${n.why || '還沒有收到回應'}（每 ${NTP_POLL} 秒重試一次）`);

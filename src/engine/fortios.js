@@ -4,7 +4,7 @@
 import { parseIp, fmtIp, parseMask, fmtMask, netOf } from './ip.js';
 import { parseCidr6 } from './ip6.js';
 import { SERVICE_NAMES, accessOf, sessionLog, routeRows, sessionRows, clearSessions, saInfo } from './sim.js';
-import { ntpInfo, plainStamp, logRows, clearLog, syslogStats, vtyRows, markReboot, bootTime } from './ops.js';
+import { ntpInfo, ntpServers, plainStamp, logRows, clearLog, syslogStats, vtyRows, markReboot, bootTime } from './ops.js';
 import { counters, startSniff, bpf, dflowOf, fgIfName } from './wire.js';
 import { linkInfo, cloneState, makeDevice } from './model.js';
 import { ZONE, sdwanOn, diagHealth, diagService, sdwanConfigLines, applySdwanCli } from './sdwan.js';
@@ -279,12 +279,33 @@ const SEC = {
   },
   'system ntp': {
     single: true, only: (d) => !!d.mgmt, fields: { ntpsync: 'b', type: 'b', syncinterval: 'b' },
-    subs: { ntpserver: { numeric: true, fields: { server: 'q' } } },
-    read: (d) => [d.mgmt.ntp ? { key: '', f: { ntpsync: ['enable'], type: ['custom'] }, sub: { ntpserver: [{ key: '1', f: { server: [d.mgmt.ntp] } }] } } : { key: '', f: {} }],
+    // 可以寫好幾台（edit 1、edit 2…）；每一台可以各自開驗證：set authentication enable、set key-type MD5、set key <密碼>、set key-id <編號>
+    subs: { ntpserver: { numeric: true, fields: { server: 'q', authentication: 'b', 'key-type': 'b', key: 'b', 'key-id': 'b' } } },
+    read: (d) => {
+      const list = ntpServers(d), keys = d.mgmt.ntpKeys || {};
+      if (!list.length) return [{ key: '', f: {} }];
+      return [{ key: '', f: { ntpsync: ['enable'], type: ['custom'] }, sub: { ntpserver: list.map((s, k) => ({ key: String(k + 1),
+        f: { server: [s.text], ...(s.key ? { authentication: ['enable'], 'key-type': ['MD5'], key: ['ENC', encPw(keys[s.key] ?? '')], 'key-id': [String(s.key)] } : {}) } })) } }];
+    },
     write(d, key, f, sub) {
-      const srv = (((sub.ntpserver || [])[0] || {}).f || {}).server;
-      if (srv && parseIp(srv[0] || '') == null) return ERR('ntpserver 的 server 請填 IP 位址');
-      d.mgmt.ntp = srv && (f.ntpsync || ['enable'])[0] !== 'disable' ? srv[0] : '';
+      const m = d.mgmt, rows = (sub.ntpserver || []).map((r) => r.f || {}).filter((r) => r.server), list = [], keys = {};
+      for (const r of rows) {
+        if (parseIp(r.server[0] || '') == null) return ERR('ntpserver 的 server 請填 IP 位址');
+        const e = { ip: r.server[0] };
+        if ((r.authentication || [])[0] === 'enable') {
+          const id = +((r['key-id'] || [])[0]), pw = r.key ? (r.key[0] === 'ENC' ? decPw(r.key[1] || '') : r.key.join(' ')) : '';
+          if (!(Number.isInteger(id) && id >= 1) || !pw) return ERR('authentication enable 的那一台要有 key 與 key-id（伺服器那一邊要有同一個編號、同一個密碼的金鑰）');
+          if ((r['key-type'] || ['MD5'])[0].toUpperCase() !== 'MD5') return ERR('這個模擬的 NTP 金鑰只有 MD5（IOS 那一邊也只支援 MD5）');
+          if (keys[id] != null && keys[id] !== pw) return ERR(`key-id ${id} 在兩台伺服器上寫了不一樣的 key`);
+          keys[id] = pw; e.key = id;
+        }
+        if (!list.some((x) => parseIp(x.ip) === parseIp(e.ip))) list.push(e);
+      }
+      if ((f.ntpsync || ['enable'])[0] === 'disable') list.length = 0;
+      m.ntp = list.length ? list[0].ip : '';
+      if (list.length && list[0].key) m.ntpKey = list[0].key; else delete m.ntpKey;
+      if (list.length > 1) m.ntpMore = list.slice(1); else delete m.ntpMore;
+      if (Object.keys(keys).length) m.ntpKeys = keys; else delete m.ntpKeys;
       return undefined;
     },
   },
@@ -1058,8 +1079,9 @@ function diagnose(state, d, what, raw = what) {
     const n = ntpInfo(state, d);
     if (n.server == null) return ['synchronized: no, ntpsync: disabled, server-mode: disabled', '（還沒有設定 NTP 伺服器：config system ntp）'];
     return [`synchronized: ${n.synced ? 'yes' : 'no'}, ntpsync: enabled, server-mode: disabled`, '',
-      `ipv4 server(${fmtIp(n.server)}) ${fmtIp(n.server)} -- ${n.reachable ? 'reachable' : 'unreachable'}(0x${n.reach.toString(16)}) S:${n.reachable ? n.serverStratum : 16} T:${n.when}${n.synced ? ' selected' : ''}`,
-      ...(n.reachable ? [`\tserver-version=4, stratum=${n.serverStratum}`] : [`\t（${n.why || '還沒有收到回應'}）`])];
+      ...n.peers.flatMap((p) => [`ipv4 server(${p.text}) ${p.text} -- ${p.reachable ? 'reachable' : 'unreachable'}(0x${p.reach.toString(16)}) S:${p.reachable ? p.stratum : 16} T:${p.when}${p.sel === '*' ? ' selected' : ''}`,
+        p.reachable ? `\tserver-version=4, stratum=${p.stratum}${p.key ? `, authenticated (key-id ${p.key})` : ''}` : `\t（${p.why || '還沒有收到回應'}）`]),
+      ...(n.clash ? [`（${n.clash}）`] : [])];
   }
   if (what === 'log history' || what === 'log display') {
     const rows = logRows(state, d), st = syslogStats(state, d);

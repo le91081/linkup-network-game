@@ -1,6 +1,7 @@
 // 設備的維運面：每台設備自己的時鐘、NTP 對時、事件紀錄 (logging) 與 Syslog
 //
 // state.dyn.clk[設備]   = { boot, set?, ntp? }        開機時間、手動設定的時間、NTP 的狀態
+//   ntp = { synced, peer, ref, stratum, clash, as: { 伺服器位址: { key, poll, okSince, reach, ok, sel, ref, stratum, why, lostAt, lastOk } } }
 // state.dyn.log[設備]   = [{ n, t, sev, line }]       設備自己的紀錄緩衝區（RAM，重開機就沒了）
 // state.dyn.syslog[伺服器] = [{ n, t, ip, dev, sev, line }]   Syslog 伺服器收到的訊息
 // state.dyn.ev[設備]    = 上一次看到的狀態，用來比對出「發生了什麼事」
@@ -38,8 +39,14 @@ function hashStr(s) {
   for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
   return h >>> 0;
 }
-/** 硬體時鐘也不準：每台設備固定快或慢三分鐘以內 */
+/** 硬體時鐘也不準：關卡開始時，每台設備已經快或慢了三分鐘以內 */
 const drift = (d) => ((hashStr(d.id + '/rtc') % 361) - 180) * 1000;
+/**
+ * 石英振盪器的誤差：每台設備固定快或慢 5 – 50 ppm（一天差 0.4 – 4 秒），方向和硬體時鐘原本的誤差一樣。
+ * 沒有對時的時鐘會照這個速度越差越多；對過時再失去同步的，NTP 已經把振盪器的誤差修正掉大半，只剩十分之一
+ */
+export const ppmOf = (d) => (drift(d) < 0 ? -1 : 1) * (5 + (hashStr(d.id + '/ppm') % 46));
+const skew = (d, secs, k = 1) => secs * ppmOf(d) * 1e-3 * k; // 秒 × ppm × 10⁻⁶ × 1000 毫秒
 
 /** 網際網路上要有一台公用的 NTP 伺服器（舊存檔裡沒有，這裡補上） */
 export function ensureInetNtp(d) {
@@ -70,9 +77,9 @@ export function deviceTime(state, d, depth = 0) {
     return out(ref && ref.mgmt ? deviceTime(state, ref, depth + 1).ms : wall, 'ntp', true, true);
   }
   // c.set.rtc：硬體時鐘被重設過（換了主機板電池）的時間，和手動設定一樣會走，但不可信（前面有 *）
-  if (c.set) return out(c.set.wall + (now - c.set.at) * 1000, c.set.free ? 'ntp' : c.set.rtc ? 'rtc' : 'manual', !c.set.rtc, false);
-  if (NO_RTC.has(d.model)) return out(FACTORY + (now - (c.boot ?? now - UPTIME0)) * 1000, 'boot', false, false);
-  return out(wall + drift(d), 'rtc', false, false);
+  if (c.set) return out(c.set.wall + (now - c.set.at) * 1000 + skew(d, now - c.set.at, c.set.free ? 0.1 : 1), c.set.free ? 'ntp' : c.set.rtc ? 'rtc' : 'manual', !c.set.rtc, false);
+  if (NO_RTC.has(d.model)) { const up = now - (c.boot ?? now - UPTIME0); return out(FACTORY + up * 1000 + skew(d, up), 'boot', false, false); }
+  return out(wall + drift(d) + skew(d, now), 'rtc', false, false);
 }
 
 const parts = (t) => {
@@ -129,6 +136,24 @@ export function setClock(state, d, wallMs) {
 
 /** IOS 要連續幾次輪詢都收到回應才採信（大約四到五分鐘）；FortiGate 第一次收到就校時 */
 export const ntpNeed = (d) => (d.kind === 'firewall' ? 0 : 4 * NTP_POLL);
+/** 兩台伺服器報的時間差在這個範圍以內，才算「說的是同一個時間」（毫秒）。實機比的是每一台的誤差範圍 (root distance)，通常是幾十毫秒 */
+export const NTP_AGREE = 500;
+
+/**
+ * 這台設備設定的 NTP 伺服器，照設定的順序。第一台在 mgmt.ntp（加上 mgmt.ntpKey、mgmt.ntpPrefer），其他的在 mgmt.ntpMore = [{ ip, key, prefer }]。
+ * 回傳 [{ ip, text, key, prefer }]；key 是 0 代表這一台不驗證
+ */
+export function ntpServers(d) {
+  const m = d.mgmt, out = [];
+  if (!m) return out;
+  const add = (text, key, prefer) => {
+    const ip = parseIp(String(text || '').trim());
+    if (ip != null && !out.some((x) => x.ip === ip)) out.push({ ip, text: fmtIp(ip), key: +key > 0 ? +key : 0, prefer: !!prefer });
+  };
+  add(m.ntp, m.ntpKey, m.ntpPrefer);
+  for (const x of m.ntpMore || []) add(x.ip, x.key, x.prefer);
+  return out;
+}
 
 function stratumOf(state, ref) {
   if (!ref || ref.kind === 'internet') return 1;
@@ -136,22 +161,90 @@ function stratumOf(state, ref) {
   const n = ((state.dyn.clk[ref.id] || {}).ntp) || {};
   return n.synced ? n.stratum : +ref.mgmt.ntpMaster || 8;
 }
+/** 伺服器自己的時間是向誰對的（show ntp associations 的 ref clock 那一欄） */
+function refidOf(state, ref) {
+  if (!ref) return '.INIT.';
+  if (ref.kind === 'internet') return '.GOOG.';
+  if (!ref.mgmt) return INET_NTP;
+  const n = (state.dyn.clk[ref.id] || {}).ntp;
+  if (n && n.synced && n.peer) return n.peer;
+  return +ref.mgmt.ntpMaster > 0 ? '127.127.1.1' : '.INIT.';
+}
 
-/** NTP 目前的狀態，給 show ntp status 與設定頁面用 */
+/**
+ * 驗證（對稱金鑰）：mgmt.ntpKeys = { 編號: 密碼 }、mgmt.ntpTrusted = [編號]、mgmt.ntpAuth（ntp authenticate）。
+ * 只有在 ntp server 那一行寫了 key 的才會驗證 — 沒寫 key 的那一台，就算開了 ntp authenticate 也照樣採信（實機就是這樣，常被忽略）。
+ * 回傳空字串代表這一邊沒問題
+ */
+function ntpKeyWhy(d, s) {
+  if (!s.key) return '';
+  const m = d.mgmt, ios = isIos(d);
+  if ((m.ntpKeys || {})[s.key] == null) return ios ? `ntp server ${s.text} key ${s.key}：這台沒有定義 ${s.key} 號金鑰（ntp authentication-key ${s.key} md5 <密碼>）` : `這台沒有設定 ${s.key} 號金鑰的內容`;
+  if (m.ntpAuth && !(m.ntpTrusted || []).map(Number).includes(s.key)) return `${s.key} 號金鑰不在信任清單裡（ntp trusted-key ${s.key}）：開了 ntp authenticate，只採信用信任的金鑰簽過的回應`;
+  return '';
+}
+/** 伺服器那一邊：要有同一個編號、同一個密碼的金鑰，回應才簽得出對的簽章 */
+function ntpSignWhy(d, s, ref) {
+  const who = !ref ? s.text : ref.kind === 'internet' ? '公用的 NTP 伺服器' : ref.name;
+  const have = ref && ref.mgmt ? (ref.mgmt.ntpKeys || {})[s.key] : null;
+  if (have == null) return `${who} 沒有 ${s.key} 號金鑰：它回的是沒有簽章的 crypto-NAK，這台不採信`;
+  if (String(have) !== String(d.mgmt.ntpKeys[s.key])) return `${who} 的 ${s.key} 號金鑰和這台的密碼不一樣：回應的簽章驗不過，被丟掉了`;
+  return '';
+}
+
+const fmtGap = (ms) => {
+  const s = Math.abs(ms) / 1000, day = 86400;
+  return s >= 730 * day ? `${Math.round(s / (365.25 * day))} 年左右` : s >= 2 * day ? `${Math.round(s / day)} 天` : s >= 7200 ? `${Math.round(s / 3600)} 小時` : s >= 120 ? `${Math.round(s / 60)} 分鐘` : s >= 10 ? `${Math.round(s)} 秒` : `${s.toFixed(1)} 秒`;
+};
+
+/**
+ * NTP 目前的狀態，給 show ntp status / associations 與設定頁面用。
+ * server、reach、why… 這幾個是「主要的那一台」：已經同步就是 sys.peer，還沒同步就是第一台；peers 是每一台各自的狀態
+ */
 export function ntpInfo(state, d) {
   const c = (state.dyn && state.dyn.clk && state.dyn.clk[d.id]) || {};
-  const srv = d.mgmt ? parseIp(d.mgmt.ntp || '') : null;
-  const n = c.ntp && c.ntp.srv === srv ? c.ntp : null;
+  const n = c.ntp && c.ntp.as ? c.ntp : null;
   const master = d.mgmt && +d.mgmt.ntpMaster > 0 ? +d.mgmt.ntpMaster : 0;
-  const now = state.clock || 0;
+  const now = state.clock || 0, wall = SIM_EPOCH + now * 1000, mine = d.mgmt ? deviceTime(state, d).ms : wall;
+  const peers = ntpServers(d).map((s) => {
+    const a = (n && n.as[s.text]) || null, reachable = !!(a && a.okSince != null), ref = reachable ? state.devices[a.ref] : null;
+    return {
+      ip: s.ip, text: s.text, key: s.key, prefer: s.prefer, sel: a ? a.sel || '' : '', reach: a ? a.reach || 0 : 0, why: a ? a.why || '' : '', reachable,
+      stratum: reachable && a.stratum ? a.stratum - 1 : 16, ref: ref ? ref.id : null, refid: refidOf(state, ref), authed: reachable && !!s.key,
+      wait: a && !a.ok && a.okSince != null ? Math.max(0, a.okSince + ntpNeed(d) - now) : 0,
+      when: a ? Math.floor(now - a.poll) : 0, next: a ? Math.max(0, Math.ceil(a.poll + NTP_POLL - now)) : 0,
+      lost: !!(a && a.ok && a.lostAt != null), hops: a ? a.hops || 0 : 0,
+      // 這台伺服器的時間和自己的時間差多少（毫秒）
+      offset: ref ? (ref.mgmt ? deviceTime(state, ref).ms : wall) - mine : 0,
+    };
+  });
+  const main = (n && n.synced && peers.find((p) => p.text === n.peer)) || peers[0] || null;
   return {
-    server: srv, master, synced: !!(n && n.synced), lost: !!(n && n.synced && n.lostAt != null),
-    stratum: n && n.synced ? n.stratum : master || 16, serverStratum: n && n.stratum ? n.stratum - 1 : 16,
-    reach: n ? n.reach || 0 : 0, why: n ? n.why || '' : '',
+    server: main ? main.ip : null, master, synced: !!(n && n.synced), lost: !!(n && n.synced && main && main.lost),
+    stratum: n && n.synced ? n.stratum : master || 16, serverStratum: main ? main.stratum : 16,
+    reach: main ? main.reach : 0, why: main ? main.why : '',
     // 還在累積輪詢次數：再多久會採信
-    wait: n && !n.synced && n.okSince != null ? Math.max(0, n.okSince + ntpNeed(d) - now) : 0,
-    reachable: !!(n && n.okSince != null), when: n ? Math.floor(now - n.poll) : 0, next: n ? Math.max(0, Math.ceil(n.poll + NTP_POLL - now)) : 0,
+    wait: main && !(n && n.synced) ? main.wait : 0,
+    reachable: !!(main && main.reachable), when: main ? main.when : 0, next: main ? main.next : 0,
+    peers, clash: n && !n.synced ? n.clash || '' : '', auth: !!(d.mgmt && d.mgmt.ntpAuth),
   };
+}
+
+/**
+ * show ntp associations 的 delay / offset / disp（毫秒，都是字串）。
+ * delay 照來回經過幾段線估；offset 是伺服器的時間減掉自己的時間 — sys.peer 已經校到一樣了，只剩不到一毫秒的抖動；
+ * disp 剛開始很大，連續收到八次回應才降到一毫秒上下
+ */
+export function ntpNums(state, d, p) {
+  if (!p.reachable) return { delay: '0.000', offset: '0.000', disp: '15937.500' };
+  const j = hashStr(`${d.id}|${p.text}|${Math.floor((state.clock || 0) / NTP_POLL)}`);
+  const far = p.ref && state.devices[p.ref] && state.devices[p.ref].kind === 'internet' ? 9 : 0;
+  const delay = 0.4 + far + (p.hops || 1) * 0.45 + (j % 300) / 1000;
+  const offset = (p.sel === '*' ? 0 : p.offset) + (((j >>> 9) % 1800) - 900) / 1000;
+  let got = 0;
+  for (let b = 0; b < 8; b++) if (p.reach & (1 << b)) got++;
+  const disp = got >= 8 ? 0.06 + ((j >>> 20) % 1900) / 1000 : [15937.5, 7937.5, 3937.5, 1937.5, 937.5, 437.5, 187.5, 62.5][got] + ((j >>> 20) % 400) / 1000;
+  return { delay: delay.toFixed(3), offset: offset.toFixed(3), disp: disp.toFixed(3) };
 }
 
 function ntpTick(state, boot) {
@@ -160,7 +253,7 @@ function ntpTick(state, boot) {
 }
 
 function ntpRound(state, boot, round) {
-  const now = state.clock, down = state.down || {}, devs = Object.values(state.devices);
+  const now = state.clock, down = state.down || {}, devs = Object.values(state.devices), wall = SIM_EPOCH + now * 1000;
   const dead = (d) => !!down[d.id] || !!state.rt.off[d.id];
   // 哪些設備可以回答 NTP：設成 ntp master，或自己已經向上游對好時的 IOS 設備
   for (const d of devs) {
@@ -171,38 +264,78 @@ function ntpRound(state, boot, round) {
   for (const d of devs) {
     if (!d.mgmt) continue;
     const c = (state.dyn.clk[d.id] ||= {});
-    const srv = parseIp(d.mgmt.ntp || '');
-    if (srv == null || dead(d)) { delete c.ntp; continue; }
+    const servers = ntpServers(d);
+    if (!servers.length || dead(d)) { delete c.ntp; continue; }
     let n = c.ntp;
-    if (!n || n.srv !== srv) n = c.ntp = { srv, poll: -1e9, okSince: null, synced: false, reach: 0 };
-    if (now - n.poll >= NTP_POLL || (boot && (round === 0 || n.okSince == null))) {
-      n.poll = now;
-      const r = transact(state, d.id, { proto: 'udp', dst: srv, dport: 123, quiet: true, ...mgmtSpec(d, 'ntp') });
-      if (r.ok) {
-        n.ref = r.responder; n.why = '';
-        n.stratum = stratumOf(state, state.devices[r.responder]) + 1;
-        if (n.okSince == null) n.okSince = boot ? -1e9 : now;
-        n.reach = ((n.reach << 1) | 1) & 255;
-        n.lostAt = null;
-        n.lastOk = now;
-      } else {
-        n.why = r.reason; n.okSince = null;
-        n.reach = (n.reach << 1) & 255;
-        // 第一次沒收到回應的那一次輪詢，是上一次成功之後的下一輪（時間一次跳很多的時候也要算對）
-        if (n.synced && n.lostAt == null) n.lostAt = Math.min(now, (n.lastOk ?? now) + NTP_POLL);
+    if (n && !n.as) {
+      // 舊存檔只記一台伺服器：搬成「每台伺服器各一份」的格式
+      const old = n, k = old.srv != null ? fmtIp(old.srv) : '';
+      n = c.ntp = { synced: !!old.synced && k === servers[0].text, as: {} };
+      if (k === servers[0].text) {
+        n.as[k] = { key: servers[0].key, poll: old.poll, okSince: old.okSince, reach: old.reach || 0, ok: !!old.synced, ref: old.ref, stratum: old.stratum, why: old.why || '', lostAt: old.lostAt ?? null, lastOk: old.lastOk };
+        if (n.synced) Object.assign(n, { peer: k, ref: old.ref, stratum: old.stratum });
       }
-      if (boot && r.ok) n.reach = 255;
     }
-    if (!n.synced && n.okSince != null && now - n.okSince >= ntpNeed(d)) {
-      n.synced = true;
-      delete c.set;
-      if (!boot) logEvent(state, d, 5, 'NTP-5-PEERSYNC', `NTP synced to peer ${fmtIp(srv)}`, `logid="0100020027" type="event" subtype="system" level="notice" vd="root" logdesc="NTP server status" msg="The system time has been synchronized with NTP server ${fmtIp(srv)}"`);
+    if (!n) n = c.ntp = { synced: false, as: {} };
+    for (const k of Object.keys(n.as)) if (!servers.some((s) => s.text === k)) delete n.as[k];
+    const need = ntpNeed(d);
+    for (const s of servers) {
+      let a = n.as[s.text];
+      if (!a || (a.key || 0) !== s.key) a = n.as[s.text] = { key: s.key, poll: -1e9, okSince: null, reach: 0, ok: false };
+      if (now - a.poll >= NTP_POLL || (boot && (round === 0 || a.okSince == null))) {
+        a.poll = now;
+        let why = ntpKeyWhy(d, s), ref = null, hops = 0;
+        if (!why) {
+          const r = transact(state, d.id, { proto: 'udp', dst: s.ip, dport: 123, quiet: true, ...mgmtSpec(d, 'ntp') });
+          if (!r.ok) why = r.reason || '沒有回應';
+          else { ref = state.devices[r.responder]; hops = (r.hops || []).length; if (s.key) why = ntpSignWhy(d, s, ref); }
+        }
+        if (!why) {
+          a.ref = ref ? ref.id : null; a.why = ''; a.hops = hops;
+          a.stratum = stratumOf(state, ref) + 1;
+          if (a.okSince == null) a.okSince = boot ? -1e9 : now;
+          a.reach = boot ? 255 : ((a.reach << 1) | 1) & 255;
+          a.lostAt = null;
+          a.lastOk = now;
+        } else {
+          a.why = why; a.okSince = null;
+          a.reach = (a.reach << 1) & 255;
+          // 第一次沒收到回應的那一次輪詢，是上一次成功之後的下一輪（時間一次跳很多的時候也要算對）
+          if (a.ok && a.lostAt == null) a.lostAt = Math.min(now, (a.lastOk ?? now) + NTP_POLL);
+        }
+      }
+      if (!a.ok && a.okSince != null && now - a.okSince >= need) a.ok = true;
+      // 連續八次輪詢都沒有回應：這一台不再列入考慮
+      if (a.ok && a.lostAt != null && now - a.lostAt >= 8 * NTP_POLL) a.ok = false;
+      a.sel = '';
     }
-    // 連續八次輪詢都沒有回應：不再算是同步。時鐘不會跳回去，而是照原本的速度自己走下去
-    if (n.synced && n.lostAt != null && now - n.lostAt >= 8 * NTP_POLL) {
-      c.set = { at: now, wall: deviceTime(state, d).ms, free: true };
-      n.synced = false;
-      logEvent(state, d, 4, 'NTP-4-UNSYNC', 'NTP sync is lost', `logid="0100020027" type="event" subtype="system" level="warning" vd="root" logdesc="NTP server status" msg="NTP server ${fmtIp(srv)} is unreachable"`);
+    // 選時間來源：找出「報的時間互相對得上」的最大一群，而且要超過一半 — 對不上的是 falseticker。
+    // 兩台互相矛盾時沒有過半數，分不出誰對，兩台都不採信（所以伺服器要嘛一台，要嘛三台以上）
+    const timeOf = (a) => { const r = state.devices[a.ref]; return r && r.mgmt ? deviceTime(state, r).ms : wall; };
+    const cands = servers.filter((s) => n.as[s.text].ok).map((s) => ({ s, a: n.as[s.text], t: timeOf(n.as[s.text]) }));
+    let best = [];
+    for (const x of cands) { const g = cands.filter((y) => Math.abs(y.t - x.t) <= NTP_AGREE); if (g.length > best.length) best = g; }
+    const good = best.length * 2 > cands.length ? best : [];
+    for (const x of cands) x.a.sel = good.includes(x) ? '+' : 'x';
+    // sys.peer：有 prefer 的優先，其次 stratum 小的，再其次照設定的順序
+    const pick = good.slice().sort((x, y) => (+y.s.prefer - +x.s.prefer) || (x.a.stratum - y.a.stratum))[0];
+    const was = n.synced, prev = n.peer, first = servers[0].text;
+    if (pick) {
+      pick.a.sel = '*';
+      Object.assign(n, { synced: true, peer: pick.s.text, ref: pick.a.ref, stratum: pick.a.stratum, clash: '' });
+      if (!was) delete c.set;
+      if (!boot && (!was || prev !== n.peer)) logEvent(state, d, 5, 'NTP-5-PEERSYNC', `NTP synced to peer ${n.peer}`, `logid="0100020027" type="event" subtype="system" level="notice" vd="root" logdesc="NTP server status" msg="The system time has been synchronized with NTP server ${n.peer}"`);
+    } else {
+      if (cands.length >= 2) {
+        const far = cands.slice(1).reduce((m, x) => (Math.abs(x.t - cands[0].t) > Math.abs(m.t - cands[0].t) ? x : m), cands[1]);
+        n.clash = `${cands.length} 台伺服器報的時間對不起來（${cands[0].s.text} 和 ${far.s.text} 差了 ${fmtGap(far.t - cands[0].t)}），沒有過半數一致，分不出誰是對的：全部當成 falseticker，一台都不採信`;
+      } else n.clash = '';
+      if (was) {
+        // 時鐘不會跳回去，而是照原本的速度自己走下去
+        c.set = { at: now, wall: deviceTime(state, d).ms, free: true };
+        n.synced = false;
+        logEvent(state, d, 4, 'NTP-4-UNSYNC', 'NTP sync is lost', `logid="0100020027" type="event" subtype="system" level="warning" vd="root" logdesc="NTP server status" msg="NTP server ${prev || first} is unreachable"`);
+      }
     }
   }
 }
