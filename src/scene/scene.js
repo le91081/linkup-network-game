@@ -106,7 +106,7 @@ function pktText(h, esp) {
   if (esp) t = h.ssl ? 'TLS 加密' : h.natt ? 'ESP 加密 (UDP 4500)' : 'ESP 加密';
   else if (h.proto === 'nd') t = h.reply ? 'NA 回覆' : 'NS';
   else if (PKT_TAG[h.proto]) t = PKT_TAG[h.proto] + (h.proto === 'arp' ? ' 回覆' : '');
-  else if (h.proto === 'icmp') t = h.reply ? 'ICMP 回應' : 'ICMP 請求';
+  else if (h.proto === 'icmp') t = h.err ? (h.err === 'frag' ? 'ICMP 需要分段' : 'ICMP 無法到達') : h.reply ? 'ICMP 回應' : 'ICMP 請求';
   else if (h.proto === 'icmp6') t = h.err ? (h.err === 'timex' ? 'ICMPv6 Time Exceeded' : 'ICMPv6 無法到達') : h.reply ? 'ICMPv6 回應' : 'ICMPv6 請求';
   else if (h.proto === 'udp') t = h.port === 53 ? (h.reply ? 'DNS 回應' : 'DNS 查詢') : 'UDP' + (h.port ? ' ' + h.port : '');
   else if (h.proto === 'tcp') t = 'TCP' + (h.port ? ' ' + h.port : '') + ' · ' + (h.ack ? 'ACK' : h.reply ? 'SYN-ACK' : 'SYN');

@@ -3,7 +3,7 @@ import { h, button, icon, ownKeys } from './dom.js';
 import { note, cardHead, field, sel } from './form.js';
 import { fmtIp } from '../engine/ip.js';
 import { isBridgePort } from '../engine/sim.js';
-import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, ICMP6_UNREACH, BCAST } from '../engine/wire.js';
+import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, ICMP6_UNREACH, ICMP_UNREACH, BCAST } from '../engine/wire.js';
 import { pcapBytes } from '../engine/pcap.js';
 import { SIM_EPOCH } from '../engine/ops.js';
 import { saveBinary } from './save.js';
@@ -239,7 +239,17 @@ function layers(f) {
   const pn = IP_PROTO[f.proto], mc = f.dst != null && f.dst !== 0xffffffff && (f.dst >>> 28) === 14;
   out.push(L('Internet Protocol Version 4', [['來源', fmtIp(f.src)], ['目的', f.dst === 0xffffffff ? '255.255.255.255（廣播）' : mc ? `${fmtIp(f.dst)}（多點傳送）` : fmtIp(f.dst)],
     f.ttl != null && ['TTL', mc && f.ttl <= 2 ? `${f.ttl}（不會被路由器轉送出這個網段）` : String(f.ttl)], ['Protocol', `${pn} (${IP_PROTO_NAME[pn] || f.proto.toUpperCase()})`]]));
-  if (f.proto === 'icmp') out.push(L('ICMP', [['Type', f.reply ? '0 (Echo reply)' : '8 (Echo request)'], ['Identifier', '0x' + (f.reply ? f.dport : f.sport).toString(16)]]));
+  if (f.proto === 'icmp' && f.icmpErr) {
+    // 路由器回給來源的錯誤訊息
+    const q = f.inner || {}, un = f.icmpErr === 'unreach';
+    const why = !un ? '封包比下一段的 MTU 大，又設了 DF 不能分段。來源收到之後改送小一點的封包（Path MTU Discovery）；這個訊息被 ACL 擋掉的話，大的封包永遠過不去（PMTUD 黑洞）'
+      : f.code === 0 ? '送這個訊息的路由器沒有往目的地的路由，所以把封包丟掉，並且告訴來源。來源位址就是那一台路由器：去看它的 show ip route 少了什麼'
+        : f.code === 13 ? '封包被這台路由器的 ACL 拒絕了。IOS 預設會回這個訊息（介面上設 no ip unreachables 就不回，來源只會看到逾時）；防火牆通常直接丟掉、什麼都不回'
+          : '路由器有往那個網段的路由（通常就是它直接連接的網段），但是 ARP 問不到這台主機：那個位址上沒有設備，或是它關機了';
+    out.push(L('ICMP', [['Type', '3 (Destination unreachable)'], ['Code', `${un ? f.code : 4} (${ICMP_UNREACH[un ? f.code : 4] || '?'})`], !un && ['MTU of next hop', String(f.mtu)],
+      q.src != null && ['原本的封包', `${fmtIp(q.src)} → ${fmtIp(q.dst)}，${q.proto === 'icmp' ? 'ICMP Echo request' : `${String(q.proto || '').toUpperCase()} ${q.sport} → ${q.dport}`}`],
+      ['說明', why + '。錯誤訊息裡帶著原本那個封包的 IP 標頭和後面 8 個位元組，來源靠它知道是哪一個連線出了問題']], 'warn'));
+  } else if (f.proto === 'icmp') out.push(L('ICMP', [['Type', f.reply ? '0 (Echo reply)' : '8 (Echo request)'], ['Identifier', '0x' + (f.reply ? f.dport : f.sport).toString(16)]]));
   if (f.proto === 'tcp') out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', f.data ? 'PSH, ACK' : f.ack ? 'ACK' : f.reply ? 'SYN, ACK' : 'SYN']]));
   if (f.proto === 'udp' || f.proto === 'dhcp') out.push(L('User Datagram Protocol', [['埠', `${f.sport} → ${f.dport}`]]));
   const hello = helloLayers(f, L);

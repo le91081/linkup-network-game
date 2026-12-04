@@ -11304,6 +11304,72 @@ console.log('\nICMPv6 的錯誤訊息（Destination Unreachable）與 IOS 的 IP
   }
 }
 
+console.log('\nIPv4 的 ICMP Destination Unreachable 是真的封包');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const { setCapture, captureOf, infoOf, displayFilter } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { pingStart, pingStep } = await import('../src/engine/pingjob.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l35');
+  const s = lv.setup(); lv.solve(s); settle(s);
+  const cli = (id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const text = (r) => r.log.map((l) => l.text).join('\n');
+  const ping = (dst, more) => sim.transact(s, 'pc1', { proto: 'icmp', dst: parseIp(dst), ...more });
+  const sum = (b) => { let x = 0; for (let k = 0; k < b.length; k += 2) x += (b[k] << 8) + (b[k + 1] || 0); while (x >>> 16) x = (x & 0xffff) + (x >>> 16); return x; };
+  const errs = () => captureOf(s, 'pc1').frames.filter((f) => f.icmpErr);
+
+  setCapture(s, 'pc1', true);
+  cli('r2')('enable', 'debug ip icmp');
+  // 對面的網段上沒有這台主機：R2 的 ARP 問不到，回 host unreachable；錯誤訊息經過 R1 送回來
+  const h = ping('10.2.0.99');
+  ok(!h.ok && h.failDev === 'r2' && h.unr && h.unr.code === 'H' && fmtIp(h.unr.from) === '10.0.12.2' && h.unr.dev === 'r2' && sim.unreachOf(s, 'pc1', h) === h.unr
+    && /回報 ICMP Destination Unreachable（type 3 code 1，host unreachable）給 10\.1\.0\.50/.test(text(h)) && /收到 10\.0\.12\.2（R2）的 ICMP Destination Unreachable（host unreachable）/.test(text(h)),
+  '目的地的網段上沒有這台主機：路由器的 ARP 問不到，回 Destination Unreachable（code 1，host unreachable）');
+  ok(h.hops.filter((x) => x.err === 'unreach' && x.proto === 'icmp').length === 2 && h.l3.map((x) => x.dev).join() === 'r1,r2', '動畫：錯誤訊息一站一站送回來源；traceroute 用的路徑不會多出回程的那幾站');
+  const e1 = errs()[0], b1 = frameBytes(e1);
+  ok(errs().length === 1 && e1.icmpErr === 'unreach' && e1.code === 1 && fmtIp(e1.src) === '10.0.12.2' && fmtIp(e1.dst) === '10.1.0.50' && fmtIp(e1.inner.dst) === '10.2.0.99' && e1.len === 70 && infoOf(e1) === 'Destination unreachable (Host unreachable)',
+    '擷取：來源收到的錯誤訊息（70 個位元組），裡面記著原本要去哪裡');
+  ok(b1.length === 70 && b1[23] === 1 && b1[34] === 3 && b1[35] === 1 && sum(b1.slice(34)) === 0xffff && b1[42] === 0x45 && b1[51] === 1 && sum(b1.slice(42, 62)) === 0xffff
+    && b1.slice(54, 58).join('.') === '10.1.0.50' && b1.slice(58, 62).join('.') === '10.2.0.99' && b1[62] === 8,
+  '匯出 pcap：type 3 code 1，後面是原本那個封包的 IP 標頭與前 8 個位元組（Echo request），檢查碼正確');
+  ok(/ICMP: dst \(10\.2\.0\.99\) host unreachable sent to 10\.1\.0\.50/.test(cli('r2')('enable', 'show logging')), 'debug ip icmp：ICMP: dst (…) host unreachable sent to …');
+  // 沒有路由
+  const n = ping('203.0.113.9');
+  ok(!n.ok && n.failDev === 'r1' && n.unr && n.unr.code === 'N' && fmtIp(n.unr.from) === '10.1.0.1' && infoOf(errs()[1]) === 'Destination unreachable (Network unreachable)' && frameBytes(errs()[1])[35] === 0,
+    '路由器沒有往那裡的路由：code 0，network unreachable');
+  ok(captureOf(s, 'pc1').frames.filter(displayFilter('icmp.type == 3').fn).length === 2 && captureOf(s, 'pc1').frames.filter(displayFilter('icmp.type == 8').fn).length === 2, '顯示篩選：icmp.type == 3');
+  const q = ping('203.0.113.9', { quiet: true });
+  ok(q.unr && q.unr.code === 'N' && errs().length === 2, '引擎內部的檢查 (quiet)：算得出會不會收到錯誤，線路上沒有封包');
+  const step = (dst) => pingStep(s, pingStart(s, 'pc1', { fam: 4, dst: parseIp(dst), name: dst })).lines.map((l) => l.t).join('\n');
+  ok(/^From 10\.0\.12\.2 icmp_seq=1 Destination Host Unreachable$/m.test(step('10.2.0.99')) && /^From 10\.1\.0\.1 icmp_seq=1 Destination Net Unreachable$/m.test(step('203.0.113.9')), '主機的 ping：From <路由器> … Destination Host / Net Unreachable');
+  const io = cli('r1')('enable', 'ping 10.2.0.99');
+  ok(/^U\.U\.U$/m.test(io) && /U 代表 10\.0\.12\.2 回了 ICMP Destination Unreachable/.test(io), 'IOS 的 ping：U.U.U');
+
+  // 回程被 ACL 擋掉：錯誤訊息送不回來，來源只看到逾時
+  cli('r1')('enable', 'configure terminal', 'access-list 102 deny icmp host 10.0.12.2 any', 'access-list 102 permit ip any any', 'interface GigabitEthernet0/0/1', 'ip access-group 102 in', 'end');
+  settle(s);
+  const before = errs().length;
+  const lost = ping('10.2.0.99');
+  ok(!lost.ok && lost.failDev === 'r2' && !lost.unr && sim.unreachOf(s, 'pc1', lost) === null && errs().length === before && /回報 ICMP Destination Unreachable/.test(text(lost)) && !/^From /m.test(step('10.2.0.99'))
+    && /^\.\.\.\.\.$/m.test(cli('r1')('enable', 'ping 10.2.0.99 source GigabitEthernet0/0/0')),
+  '回程的 ACL 把 ICMP 擋掉：錯誤訊息送不回來，ping 只看到逾時（不是 U）');
+  ok(ping('10.2.0.50').ok, '一般的流量不受影響');
+  cli('r1')('enable', 'configure terminal', 'interface GigabitEthernet0/0/1', 'no ip access-group 102 in', 'end');
+  settle(s);
+
+  // 進方向的 ACL 拒絕：administratively prohibited（code 13）
+  cli('r1')('enable', 'configure terminal', 'access-list 101 deny icmp any host 10.2.0.50', 'access-list 101 permit ip any any', 'interface GigabitEthernet0/0/0', 'ip access-group 101 in', 'end');
+  settle(s);
+  const a = ping('10.2.0.50'), ea = errs().pop();
+  ok(!a.ok && a.failDev === 'r1' && a.unr && a.unr.code === 'A' && fmtIp(a.unr.from) === '10.1.0.1' && ea.code === 13 && infoOf(ea) === 'Destination unreachable (Communication administratively filtered)' && frameBytes(ea)[35] === 13
+    && /^From 10\.1\.0\.1 icmp_seq=1 Packet filtered$/m.test(step('10.2.0.50')),
+  'ACL 拒絕：code 13（administratively prohibited），ping 印 Packet filtered');
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

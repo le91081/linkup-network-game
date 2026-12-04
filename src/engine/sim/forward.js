@@ -100,9 +100,14 @@ function aclCheck(list, pkt, rx) {
   return 'ACL 沒有任何規則符合，隱含拒絕 (implicit deny any)';
 }
 
+/** ICMP Destination Unreachable 的 code：0 路由器沒有往那個網段的路由、1 問不到那台主機（ARP 沒有回應）、13 被 ACL 擋掉 */
+export const UNREACH_CODE = { N: 0, H: 1, A: 13 };
+export const UNREACH_NAME = { 0: 'network unreachable', 1: 'host unreachable', 13: 'administratively prohibited' };
+
 export function pktDesc(p) {
   const what =
-    p.icmpErr ? `ICMP 需要分段 (type 3 code 4，MTU ${p.mtu})`
+    p.icmpErr === 'unreach' ? `ICMP Destination Unreachable (type 3 code ${p.code}，${UNREACH_NAME[p.code] || ''})`
+    : p.icmpErr ? `ICMP 需要分段 (type 3 code 4，MTU ${p.mtu})`
     : p.proto === 'icmp' ? (p.reply ? 'ICMP Echo Reply' : 'ICMP Echo Request')
       : p.proto === 'tcp' ? (p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`)
         : p.proto === 'esp' ? 'ESP 加密封包' : p.proto === 'gre' ? 'GRE 封包' : p.natt ? 'NAT-T（UDP 4500 裡的 ESP）'
@@ -468,7 +473,7 @@ export function forward(state, ctx, startId, pkt) {
   let inIf = null;
   const drop = (reason) => {
     log.push({ dev: dev.id, kind: 'drop', text: reason });
-    return { ok: false, dev: dev.id, reason };
+    return { ok: false, dev: dev.id, reason, vrf: vrfOf(inIf) }; // vrf：封包進來的那個介面屬於哪個 VRF（回 ICMP 錯誤訊息時要查那張路由表）
   };
   let twinWhy = ''; // 訊框被送到另一張用同一個 MAC 的網卡那裡（見 macTwin）
   if ((state.down || {})[dev.id]) return drop(`${dev.name} 已經關機`);
@@ -584,7 +589,7 @@ export function forward(state, ctx, startId, pkt) {
       if (!dev.routing) return drop(`${dev.name} 收到不是給自己的封包（目的 ${fmtIp(pkt.dst)}），它不是路由器所以直接丟棄${twinWhy ? '。' + twinWhy : ''}`);
       // ACI：從 iVXLAN 拆出來的封包，TTL 在進入 fabric 的那台 Leaf 已經處理過了
       if (!(inIf.bind && inIf.bind.t === 'aci') && --pkt.ttl <= 0) return drop('TTL 歸零，封包被丟棄（可能有路由迴圈）');
-      if (!pkt.reply && !pkt.ack && pkt.proto !== 'esp' && !pkt.natt && !pkt.outer) ctx.l3.push({ dev: dev.id, ip: inIf.rt.ip });
+      if (!pkt.reply && !pkt.ack && !pkt.icmpErr && pkt.proto !== 'esp' && !pkt.natt && !pkt.outer) ctx.l3.push({ dev: dev.id, ip: inIf.rt.ip });
     } else if (!cloud && isLocal(dev, pkt.dst, dev.id === ctx.vrfDev ? ctx.vrf : '')) {
       return { ok: true, dev: dev.id };
     }
@@ -1059,7 +1064,7 @@ export function forward(state, ctx, startId, pkt) {
         + (path.some((h) => h.vx) ? `　[VXLAN VNI ${[...new Set(path.filter((h) => h.vx).map((h) => h.vx.vni))].join(',')}：${[...new Set(path.filter((h) => h.vx).map((h) => `${fmtIp(h.vx.a.ip)} → ${fmtIp(h.vx.b.ip)}`))].join('、')}]` : '')
         + (tgt.path.some((h) => h.wifi) ? '　[Wi-Fi]' : ''),
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
-      frame: { smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
+      frame: { smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, code: pkt.code, mtu: pkt.mtu } : {}), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
     });
     // 沿路的交換器從進來的埠學到來源 MAC。目的 MAC 不在表裡（太久沒看到而過期）的話，只能往整個 VLAN 泛洪
     const keys = learnPath(state, path, outIf.rt.mac);
@@ -1080,12 +1085,12 @@ export function forward(state, ctx, startId, pkt) {
         leaked = true;
         log.push({ dev: h.from, kind: 'info', text: `${state.devices[h.from].name} 是 Hub：訊框被複製到其他所有連接埠，${leak.map((x) => state.devices[x.to].name).join('、')} 也收到了，發現不是給自己的就丟棄` });
       }
-      hops.push({ ...h, reply: pkt.reply, proto: pkt.proto, ssl: !!pkt.ssl, leak, ...(pkt.natt ? { natt: true } : {}), ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.ack ? { ack: true } : {}) });
+      hops.push({ ...h, reply: pkt.reply, proto: pkt.proto, ssl: !!pkt.ssl, leak, ...(pkt.natt ? { natt: true } : {}), ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.icmpErr ? { err: pkt.icmpErr } : {}) });
       if (!QUIET) {
         onHop(state, h, {
           proto: pkt.proto, smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, ttl: pkt.ttl,
           reply: !!pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
-          ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu } : {}),
+          ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu, code: pkt.code, inner: pkt.inner } : {}),
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}),
         }, leak);
       }
@@ -1187,8 +1192,11 @@ function hubLeak(state, path, n) {
   return out.length ? out : undefined;
 }
 
-/** 這一次失敗會不會收到 ICMP Destination Unreachable：回傳 { code: 'A' | 'N' | 'H', from: 送出它的路由器位址, dev } 或 null */
-export function unreachOf(state, srcId, r) {
+/** 這一次失敗有沒有收到 ICMP Destination Unreachable（路由器回的錯誤訊息真的送回來了才算）：回傳 { code: 'A' | 'N' | 'H', from: 送出它的路由器位址, dev } 或 null */
+export const unreachOf = (state, srcId, r) => (r && r.unr) || null;
+
+/** 這一次失敗，丟掉封包的那台設備會不會回 ICMP Destination Unreachable：回傳 { code: 'A' | 'N' | 'H', from, dev } 或 null */
+export function unreachWould(state, srcId, r) {
   if (!r || r.ok || r.phase === 'reply' || r.silent || !r.failDev || r.failDev === srcId) return null;
   const fd = state.devices[r.failDev];
   if (!fd || !(fd.kind === 'router' || fd.kind === 'l3switch')) return null; // FortiGate 預設不回 ICMP，直接丟掉

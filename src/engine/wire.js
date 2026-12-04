@@ -82,6 +82,8 @@ export function addrPair(f) {
 }
 /** ICMPv6 的類型號碼 */
 export const ICMP6_TYPE = { unreach: 1, timex: 3, echo: 128, reply: 129, rs: 133, ra: 134, ns: 135, na: 136 };
+/** ICMP（IPv4）Destination Unreachable 的 code（Wireshark 的寫法） */
+export const ICMP_UNREACH = { 0: 'Network unreachable', 1: 'Host unreachable', 4: 'Fragmentation needed', 13: 'Communication administratively filtered' };
 /** ICMPv6 Destination Unreachable 的 code（Wireshark 的寫法） */
 export const ICMP6_UNREACH = { 0: 'no route to destination', 1: 'Administratively prohibited', 3: 'Address unreachable' };
 const flags = (f) => (f.proto !== 'tcp' ? '' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
@@ -118,6 +120,7 @@ export function infoOf(f) {
     if (m.type === 'timex') return 'Time Exceeded (hop limit exceeded in transit)';
     return `Echo (ping) ${m.type === 'reply' ? 'reply  ' : 'request'}  id=0x${(m.id || 0).toString(16).padStart(4, '0')}, seq=${m.seq || 1}, hop limit=${f.hl}`;
   }
+  if (f.proto === 'icmp' && f.icmpErr === 'unreach') return `Destination unreachable (${ICMP_UNREACH[f.code] || 'code ' + f.code})`;
   if (f.proto === 'icmp' && f.icmpErr) return `Destination unreachable (Fragmentation needed)  next-hop MTU=${f.mtu}`;
   if (f.proto === 'icmp') return `Echo (ping) ${f.reply ? 'reply  ' : 'request'}  id=0x${(f.reply ? f.dport : f.sport).toString(16).padStart(4, '0')}, seq=1/256, ttl=${f.ttl}`;
   if (f.proto === 'esp') return f.ssl ? 'Application Data（SSL-VPN 的加密內容）' : `ESP (SPI=0x${(f.spi || 0).toString(16).padStart(8, '0')})`;
@@ -698,6 +701,8 @@ export function displayFilter(text) {
       if (k === 'ipv6.addr' && ip6) return wrap((f) => !!f.v6 && (f.src6 === ip6 || f.dst6 === ip6));
       if (k === 'ipv6.src' && ip6) return wrap((f) => !!f.v6 && f.src6 === ip6);
       if (k === 'ipv6.dst' && ip6) return wrap((f) => !!f.v6 && f.dst6 === ip6);
+      // icmp.type == 3（Destination unreachable）、8（Echo request）、0（Echo reply）
+      if (k === 'icmp.type' && /^\d+$/.test(v)) return wrap((f) => f.proto === 'icmp' && !f.v6 && (f.icmpErr ? 3 : f.reply ? 0 : 8) === +v);
       // icmpv6.type == 1（Destination Unreachable）、135（Neighbor Solicitation）…
       if (k === 'icmpv6.type' && /^\d+$/.test(v)) return wrap((f) => f.proto === 'icmp6' && !!f.icmp6 && ICMP6_TYPE[f.icmp6.type] === +v);
       if (k === 'eth.addr') return wrap((f) => f.smac === v || f.dmac === v);
@@ -765,7 +770,10 @@ function sniff(state, devId, pid, dir, f) {
       : f.proto === 'tcp' ? (f.reply ? 'syn 1 ack 1' : 'syn 1') : `${f.proto} ${Math.max(0, (f.len || 48) - 48)}`;
     body = `${e6(f.src6, f.sport)} -> ${e6(f.dst6, f.dport)}: ${what}`;
   } else {
-    const what = f.proto === 'icmp' ? `icmp: echo ${f.reply ? 'reply' : 'request'}` : f.proto === 'tcp' ? (f.data ? 'psh 1 ack 1' : f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : f.proto === 'udp' ? `udp ${frameLen(f) - 42}` : f.proto;
+    const q = f.inner || {};
+    const what = f.proto === 'icmp' && f.icmpErr === 'unreach' ? `icmp: ${f.code === 0 ? 'net' : 'host'} ${q.dst != null ? fmtIp(q.dst) : ''} unreachable${f.code === 13 ? ' - admin prohibited filter' : ''}`
+      : f.proto === 'icmp' && f.icmpErr ? `icmp: ${q.dst != null ? fmtIp(q.dst) : ''} unreachable - need to frag (mtu ${f.mtu})`
+      : f.proto === 'icmp' ? `icmp: echo ${f.reply ? 'reply' : 'request'}` : f.proto === 'tcp' ? (f.data ? 'psh 1 ack 1' : f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : f.proto === 'udp' ? `udp ${frameLen(f) - 42}` : f.proto;
     body = `${ep(f.src, f.sport)} -> ${ep(f.dst, f.dport)}: ${what}`;
   }
   consoleLine(state, devId, s.level >= 4 ? `${t} ${name} ${dir} ${body}` : `${t} ${body}`);

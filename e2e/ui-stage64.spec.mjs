@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMPv6 的錯誤訊息與 IOS / FortiGate 的 IPv6 ping。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -360,4 +360,41 @@ test('IOS 的 ping / traceroute 可以用 IPv6 位址：U 沒有路由、H 問�
   await typeCmd(page, 'execute tracert6 2001:db8:dead::1');
   await expect(out(page)).toContainText(/1\s+[0-9a-f:]+\s+[\d.]+ ms !N\s+[\d.]+ ms !N\s+[\d.]+ ms !N/);
   expect(await scan(page, '#panel', 'FortiGate・CLI')).toEqual([]);
+});
+
+test('IPv4 的 Destination Unreachable 是真的封包：路由器回的錯誤訊息擷取得到，追蹤紀錄看得到它送回來', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l35');
+  await pick(page, 'pc1', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc1', '終端機');
+  // 對面的網段上沒有這台主機：R2 的 ARP 問不到，回 host unreachable
+  await typeCmd(page, 'ping -c 1 10.2.0.99');
+  await expect(out(page)).toContainText('From 10.0.12.2 icmp_seq=1 Destination Host Unreachable');
+  // 追蹤紀錄：錯誤訊息經過 R1 送回來，「封包檢視」是 ICMP type 3
+  await expect(page.locator('.cl', { hasText: '回報 ICMP Destination Unreachable（type 3 code 1，host unreachable）給 10.1.0.50' })).toBeVisible();
+  await expect(page.locator('.cl', { hasText: '收到 10.0.12.2（R2）的 ICMP Destination Unreachable（host unreachable）' })).toBeVisible();
+  await page.locator('.cl.has-frame').last().click();
+  await expect(page.locator('.popover.frame')).toContainText('Destination Unreachable（type 3，code 1）');
+  await page.keyboard.press('Escape');
+  // 沒有路由：network unreachable
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'ping -c 1 203.0.113.9');
+  await expect(out(page)).toContainText('From 10.1.0.1 icmp_seq=1 Destination Net Unreachable');
+  expect(await scan(page, '#panel', 'PC-1・終端機')).toEqual([]);
+  // 擷取
+  await pick(page, 'pc1', '封包擷取');
+  const list = page.locator('#panel .cap-list'), det = page.locator('#panel .cap-detail');
+  await expect(list.locator('.cap-row', { hasText: 'Destination unreachable (Network unreachable)' })).toHaveCount(1);
+  const row = list.locator('.cap-row', { hasText: 'Destination unreachable (Host unreachable)' });
+  await expect(row).toHaveCount(1);
+  await row.click();
+  await expect(det).toContainText('3 (Destination unreachable)');
+  await expect(det).toContainText('1 (Host unreachable)');
+  await expect(det).toContainText(/原本的封包\s*10\.1\.0\.50 → 10\.2\.0\.99，ICMP Echo request/);
+  await expect(det).toContainText('ARP 問不到這台主機');
+  const filter = page.locator('#panel input[placeholder^="篩選"]');
+  await filter.fill('icmp.type == 3');
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 2 個');
+  expect(await scan(page, '#panel', 'PC-1・封包擷取')).toEqual([]);
 });

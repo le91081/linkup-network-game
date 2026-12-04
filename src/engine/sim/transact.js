@@ -3,7 +3,9 @@
 import { fmtIp, isPrivate, parseIp } from '../ip.js';
 import { ipMtu } from '../mtu.js';
 import { QUIET, ephPort, hash, initTtl, selMatch, setQuiet } from './core.js';
-import { forward, isLocal, noRouteReason, pktDesc, sessionTtl } from './forward.js';
+import { forward, isLocal, noRouteReason, pktDesc, sessionTtl, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
+import { debugOf } from '../wire.js';
+import { debugLog } from '../ops.js';
 import { lookupRoute } from './l3.js';
 
 let pktSeq = 0;
@@ -66,19 +68,30 @@ export function closeFlow(state, cid) {
 }
 
 /**
- * 路由器回報 ICMP「需要分段」給原本送封包的那一台：回傳 { ok, srcIp } 或 { ok:false, reason, failDev }
- * 中途的 ACL 擋掉 ICMP 就會送不到（PMTUD 黑洞）
+ * 路由器把 ICMP 錯誤訊息送回給原本送封包的那一台：回傳 { ok, srcIp } 或 { ok:false, reason, failDev }。
+ * ptb.mtu：「需要分段」(type 3 code 4)，中途的 ACL 擋掉 ICMP 就會送不到（PMTUD 黑洞）；
+ * ptb.unreach（'N' | 'H' | 'A'）：Destination Unreachable —— 沒有路由、ARP 問不到、被 ACL 擋掉。
+ * 錯誤訊息是真的封包：照那台路由器的路由表走回去，路上的 ACL、NAT（還原成內部的位址）、防火牆都照樣算
  */
 function icmpBack(state, ctx, ptb, senderId) {
-  const r = state.devices[ptb.at], p = ptb.pkt;
+  const r = state.devices[ptb.at], p = ptb.pkt, un = ptb.unreach, code = un ? UNREACH_CODE[un] : 4;
   const route = lookupRoute(r, p.src, undefined, ptb.vrf || '');
-  if (!route || route.iface.rt.ip == null) return { ok: false, reason: `${r.name} 沒有回到 ${fmtIp(p.src)} 的路由`, failDev: r.id };
+  if (!route || route.null0 || !route.iface || !route.iface.rt || route.iface.rt.ip == null) return { ok: false, reason: `${r.name} 沒有回到 ${fmtIp(p.src)} 的路由`, failDev: r.id };
   const srcIp = route.iface.rt.ip;
-  ctx.log.push({ dev: r.id, kind: 'tx', text: `回報 ICMP「需要分段」(type 3 code 4，下一段的 MTU 是 ${ptb.mtu}) 給 ${fmtIp(p.src)}` });
-  const ic = { proto: 'icmp', icmpErr: 'frag', mtu: ptb.mtu, src: srcIp, dst: p.src, sport: 0, dport: 0, ttl: initTtl(r), reply: false, len: 56, inner: { proto: p.proto, src: p.src, sport: p.sport, dst: p.dst, dport: p.dport } };
+  ctx.log.push({ dev: r.id, kind: 'tx', text: un
+    ? `回報 ICMP Destination Unreachable（type 3 code ${code}，${UNREACH_NAME[code]}）給 ${fmtIp(p.src)}`
+    : `回報 ICMP「需要分段」(type 3 code 4，下一段的 MTU 是 ${ptb.mtu}) 給 ${fmtIp(p.src)}` });
+  if (un && !QUIET) {
+    // debug ip icmp
+    const dbg = debugOf(state, r.id);
+    if (dbg && dbg.icmp) debugLog(state, r, `ICMP: dst (${fmtIp(p.dst)}) ${un === 'A' ? 'administratively prohibited unreachable' : un === 'H' ? 'host unreachable' : 'net unreachable'} sent to ${fmtIp(p.src)}`);
+  }
+  const ic = { proto: 'icmp', icmpErr: un ? 'unreach' : 'frag', ...(un ? { code } : { mtu: ptb.mtu }), src: srcIp, dst: p.src, sport: 0, dport: 0, ttl: initTtl(r), reply: false, len: 56, inner: { proto: p.proto, src: p.src, sport: p.sport, dst: p.dst, dport: p.dport, ttl: p.ttl } };
   const f = forward(state, ctx, r.id, ic);
   if (f.ok && f.dev === senderId) {
-    ctx.log.push({ dev: senderId, kind: 'rx', text: `收到 ${r.name} 的 ICMP「需要分段」：通往 ${fmtIp(p.dst)} 的路徑 MTU 是 ${ptb.mtu}` });
+    ctx.log.push({ dev: senderId, kind: 'rx', text: un
+      ? `收到 ${fmtIp(srcIp)}（${r.name}）的 ICMP Destination Unreachable（${UNREACH_NAME[code]}）`
+      : `收到 ${r.name} 的 ICMP「需要分段」：通往 ${fmtIp(p.dst)} 的路徑 MTU 是 ${ptb.mtu}` });
     return { ok: true, srcIp };
   }
   return { ok: false, reason: f.ok ? `送到了 ${state.devices[f.dev].name}，不是原本送封包的那一台` : f.reason, failDev: f.dev };
@@ -158,7 +171,14 @@ function transactInner(state, fromId, spec) {
       reason = `${src.name} 的 VPN 沒有連上（${v.why}），所以封包沒有走加密通道`;
       ctx.log.push({ dev: fromId, kind: 'drop', text: reason });
     }
-    return done({ ok: false, reason, failDev: a.dev, phase: 'request', ...(a.l2 ? { silent: true } : {}) }); // silent：被第二層的設備默默丟掉，沒有任何回應
+    const res = { ok: false, reason, failDev: a.dev, phase: 'request', ...(a.l2 ? { silent: true } : {}) }; // silent：被第二層的設備默默丟掉，沒有任何回應
+    // 路由器丟掉轉送中的封包時回的 ICMP Destination Unreachable：真的送回來了，來源才會知道（ping 的 U、Destination Host Unreachable）
+    const un = unreachWould(state, fromId, { ...res, l3: ctx.l3 });
+    if (un) {
+      const back = icmpBack(state, ctx, { at: un.dev, unreach: un.code, vrf: a.vrf, pkt: { ...pkt } }, fromId);
+      if (back.ok) res.unr = { code: un.code, from: back.srcIp, dev: un.dev };
+    }
+    return done(res);
   }
 
   const rv = { src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport }; // 回應方看到的這條連線（rp 送出去之後會被 NAT 改掉）

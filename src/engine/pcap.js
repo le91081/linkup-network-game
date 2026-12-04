@@ -167,6 +167,22 @@ function frameBytes6(f, eth, tag) {
   return [...eth, ...tag, 0x86, 0xdd, 0x60, 0, 0, 0, ...u16(l4.length), nh, f.hl ?? 64, ...src, ...dst, ...l4];
 }
 
+/** ICMP 錯誤訊息裡夾帶的原始封包：IP 標頭（20 個位元組）加上第四層的前 8 個位元組 */
+function quotedPacket(q) {
+  const proto = { icmp: 1, tcp: 6, udp: 17 }[q.proto] ?? 17, total = q.proto === 'icmp' ? 60 : q.proto === 'tcp' ? 60 : 56;
+  const ip = [0x45, 0, ...u16(total), 0, 0, 0x40, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
+  const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
+  let l4;
+  if (q.proto === 'icmp') {
+    // 原本的 Echo request：檢查碼要照它整個內容算（和上面產生 Echo 的方式一樣：32 個位元組的 abcdefg…）
+    const echo = [8, 0, 0, 0, ...u16(q.sport || 0), 0, 1, ...Array.from({ length: 32 }, (_, k) => 0x61 + (k % 23))];
+    const e = csum(echo);
+    l4 = [8, 0, e >>> 8, e & 255, ...u16(q.sport || 0), 0, 1];
+  } else if (q.proto === 'tcp') l4 = [...u16(q.sport || 0), ...u16(q.dport || 0), ...u32(1000)];
+  else l4 = [...u16(q.sport || 0), ...u16(q.dport || 0), ...u16(total - 20), 0, 0];
+  return [...ip, ...l4];
+}
+
 /** 一個訊框 → Ethernet 的位元組 */
 export function frameBytes(f) {
   const eth = [...macBytes(f.dmac), ...macBytes(f.smac)];
@@ -182,9 +198,12 @@ export function frameBytes(f) {
   const ipLen = Math.max(28, (f.len || 74) - 14 - tag.length); // 擷取到的訊框：len 是整個 Ethernet 訊框的長度
   let l4;
   if (f.proto === 'icmp') {
-    const type = f.icmpErr ? 3 : f.ttlExceeded ? 11 : f.reply ? 0 : 8, code = f.icmpErr ? 4 : 0;
-    const rest = f.icmpErr ? [0, 0, ...u16(f.mtu || 1400)] : [...u16(f.reply ? f.dport : f.sport), 0, 1];
-    const body = [type, code, 0, 0, ...rest, ...Array.from({ length: Math.max(0, ipLen - 28) }, (_, k) => 0x61 + (k % 23))]; // Windows 的 ping：abcdefghijklmnopqrstuvw…
+    const un = f.icmpErr === 'unreach';
+    const type = f.icmpErr ? 3 : f.ttlExceeded ? 11 : f.reply ? 0 : 8, code = un ? f.code || 0 : f.icmpErr ? 4 : 0;
+    const rest = un ? [0, 0, 0, 0] : f.icmpErr ? [0, 0, ...u16(f.mtu || 1400)] : [...u16(f.reply ? f.dport : f.sport), 0, 1];
+    // 錯誤訊息的內容：原本那個封包的 IP 標頭，加上它後面的 8 個位元組（來源靠這些知道是哪一個連線）
+    const quoted = f.icmpErr && f.inner && f.inner.src != null ? quotedPacket(f.inner) : null;
+    const body = [type, code, 0, 0, ...rest, ...(quoted || Array.from({ length: Math.max(0, ipLen - 28) }, (_, k) => 0x61 + (k % 23)))]; // Windows 的 ping：abcdefghijklmnopqrstuvw…
     const c = csum(body); body[2] = c >>> 8; body[3] = c & 255;
     l4 = body;
   } else if (f.proto === 'tcp') {
