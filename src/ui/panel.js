@@ -829,6 +829,7 @@ export function renderDevicePanel(app, root) {
   else {
     body.append(ctx.live(() => {
       const left = (app.state.rt.booting || {})[dev.id], rom = (app.state.rt.rommon || {})[dev.id];
+      if (rom && rom.startsWith('開機的時候按')) return note('warn', `${rom}。到 CLI 分頁照密碼復原的步驟做（輸入不認得的指令會列出這裡能用的指令），做完用 boot 或 reset 開機。`);
       if (rom) return note('warn', `這台設備沒有開機成功，停在 ROMMON（開機程式）：${rom}。到 CLI 分頁用 dir flash: 看看有哪些檔案，再用 boot flash:<檔名> 手動開機。`);
       return left > 0 ? note('warn', `這台設備正在開機，還要 ${Math.ceil(left)} 秒才會開始工作。在那之前所有連接埠都沒有燈號，也不會回應任何封包。`) : null;
     }));

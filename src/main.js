@@ -16,7 +16,7 @@ import { toast, sleep, h, button } from './ui/dom.js';
 import { SANDBOX, installSandbox, sandboxObjectives } from './ui/sandbox.js';
 import { installKb } from './ui/kb.js';
 import { installTables } from './ui/tables.js';
-import { isIos, iosDirty, saveStartup, restoreStartup } from './engine/ios.js';
+import { isIos, iosDirty, saveStartup, bootConfig } from './engine/ios.js';
 import { makeDrill, openDrillComplete, fmtSecs } from './ui/drill.js';
 import { scoreOf } from './ui/score.js';
 import { customLevel } from './ui/editor.js';
@@ -251,7 +251,7 @@ const app = {
     if (off) down[id] = true; else delete down[id];
     st.down = down;
     let lost = false;
-    if (off && isIos(d)) { lost = iosDirty(st, d); restoreStartup(d); app.cliSess = {}; }
+    if (off && isIos(d)) { lost = iosDirty(st, d); bootConfig(d, st); app.cliSess = {}; }
     app.changed();
     app.renderPanel();
     const wait = !off && (st.rt.booting || {})[id];

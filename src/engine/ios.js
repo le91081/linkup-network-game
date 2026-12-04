@@ -73,15 +73,50 @@ const ripVers = (v) => { const l = [...new Set(String(v || '').split(/\s+/).filt
 export const isIos = (dev) => !dev.locked && CATALOG[dev.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind) && !CATALOG[dev.model].ucsfi && !CATALOG[dev.model].aci; // UCS 的 FI 用 UCS Manager，不是 IOS
 // fw（正在跑的韌體）與 flash 裡的檔案不是設定：重新開機、還原設定都不會動到它們
 // upoeBt（UPOE 交換器的 802.3bt 模式）存在硬體裡，也不跟著 startup-config 走
-const KEEP = new Set(['id', 'model', 'kind', 'pos', 'ports', 'rt', 'startup', 'locked', 'note', 'fw', 'flash', 'fwNext', 'install', 'snapshots', 'snapDue', 'upoeBt']);
+// confreg（config-register）、ignoreStartup（9300 的 SWITCH_IGNORE_STARTUP_CFG）、cfgFile / cfgOld（2960 的 config.text 被改名）也都不在設定檔裡
+const KEEP = new Set(['id', 'model', 'kind', 'pos', 'ports', 'rt', 'startup', 'locked', 'note', 'fw', 'flash', 'fwNext', 'install', 'snapshots', 'snapDue', 'upoeBt', 'confreg', 'ignoreStartup', 'cfgFile', 'cfgOld']);
 const snapshot = (dev) => JSON.stringify(Object.fromEntries(Object.entries(dev).filter(([k]) => !KEEP.has(k))), (k, v) => (k === 'rt' ? undefined : v));
 /** write memory：把目前的設定存成 startup-config */
-export function saveStartup(dev) { dev.startup = snapshot(dev); }
+export function saveStartup(dev) {
+  // Catalyst 2960：config.text 被改名成 config.old 的時候存檔，寫出來的是一份新的 config.text，舊的那一份還在
+  if (dev.cfgFile === 'config.old') { dev.cfgOld = dev.startup; delete dev.cfgFile; }
+  dev.startup = snapshot(dev);
+}
 /** 重新開機：running-config 回到 startup-config */
 export function restoreStartup(dev) {
   if (dev.startup == null) return;
   for (const k of Object.keys(dev)) if (!KEEP.has(k)) delete dev[k];
   Object.assign(dev, JSON.parse(dev.startup));
+}
+// ── 開機時要不要讀 startup-config（密碼復原用的那幾個開關） ──
+// 路由器：config-register 的 bit 6（0x2142）開著就不讀。在 ROMMON 用 confreg 改、開機之後用 config-register 改回 0x2102。
+// Catalyst 9300：開機程式（switch:）的環境變數 SWITCH_IGNORE_STARTUP_CFG=1；開機之後用 no system ignore startupconfig switch all 關掉。
+// Catalyst 2960：設定存在 flash:config.text，在開機程式把它改名成 config.old，開機時找不到就是空白的設定。
+/** 目前設定的 config-register（下次開機用的值）。出廠是 0x2102 */
+export const confregOf = (dev) => (dev.confreg == null ? 0x2102 : +dev.confreg);
+export const hex4 = (n) => '0x' + (+n).toString(16).toUpperCase().padStart(4, '0');
+/** 這一次開機會不會跳過 startup-config */
+export const ignoresStartup = (dev) => (dev.kind === 'router' ? (confregOf(dev) & 0x40) !== 0 : !!dev.ignoreStartup || dev.cfgFile === 'config.old');
+/** 開機的前幾秒按 BREAK 才進得了開機程式（真的設備是通電之後 60 秒內） */
+export const BREAK_WINDOW = 60;
+/** flash:config.old 的內容（Catalyst 2960 密碼復原時改名的那一份） */
+export const oldCfg = (dev) => (dev.cfgFile === 'config.old' ? dev.startup : dev.cfgOld) || null;
+/**
+ * 開機時載入設定：平常是 startup-config；被設定成跳過時，從出廠的空白設定開始（startup-config 原封不動留在 NVRAM 裡）。
+ * 空白的設定：主機名稱回到 Router / Switch、沒有任何密碼；路由器的介面全部是 shutdown。回傳是不是空白開機
+ */
+export function bootConfig(dev, state) {
+  const c = state && state.dyn ? ((state.dyn.clk ||= {})[dev.id] ||= {}) : null;
+  if (c) { c.confreg = confregOf(dev); delete c.blank; }
+  if (!ignoresStartup(dev)) { restoreStartup(dev); return false; }
+  if (dev.startup == null) dev.startup = snapshot(dev); // 從來沒有存過檔的設備：目前的設定就當作它的 startup-config
+  const fresh = makeDevice(dev.model, dev.id, { name: dev.name, pos: dev.pos, ...(dev.stack ? { stack: dev.stack.members.length } : {}) });
+  for (const k of Object.keys(dev)) if (!KEEP.has(k)) delete dev[k];
+  for (const [k, v] of Object.entries(fresh)) if (!KEEP.has(k)) dev[k] = v;
+  dev.host = dev.kind === 'router' ? 'Router' : 'Switch';
+  if (dev.kind === 'router') for (const i of dev.ifaces) if (i.bind && i.bind.t === 'port') i.shut = true;
+  if (c) c.blank = true;
+  return true;
 }
 /**
  * 用一份設定檔（running-config 的格式）建立 startup-config：從出廠狀態開始，把每一行套上去。
@@ -122,7 +157,7 @@ export function archiveRunning(state, dev) { return archiveNow(state, dev, runni
 
 /** startup-config 的內容（和 show running-config 同樣的格式） */
 export function startupConfig(state, dev) {
-  if (dev.startup == null) return null;
+  if (dev.startup == null || dev.cfgFile === 'config.old') return null;
   const s2 = cloneState(state);
   restoreStartup(s2.devices[dev.id]);
   recompute(s2);
@@ -684,7 +719,7 @@ const HELP = {
  * exec(line) 回傳 { out: [文字…], changed: 是否改了設定, pass: 這一行不是設定指令（交給 show / ping 處理） }
  */
 /** who：從遠端登入時是誰、從哪裡（{ user, line, ip }），用在紀錄裡 */
-export function iosSession(getDev, getState, who = null) {
+export function iosSession(getDev, getState, who = null, opts = {}) {
   const S = { mode: 'exec', cur: null, priv: who && who.priv != null ? +who.priv : 15, tries: 0 };
   const dev = () => getDev();
 
@@ -2391,6 +2426,19 @@ export function iosSession(getDev, getState, who = null) {
       for (const i of d.ifaces) if (+i.mtu > (+d.sw.sysMtu || 1500)) delete i.mtu;
       return `Global Ethernet MTU is set to ${+n} bytes.`;
     }],
+    // config-register：路由器下次開機要不要讀 startup-config（0x2142 不讀、0x2102 正常）。密碼復原的最後要記得改回 0x2102
+    ['config-register <v>', ([v]) => {
+      const d = dev();
+      if (d.kind !== 'router') return err(isCat9300(d) ? '% 交換器沒有 config-register：Catalyst 9300 用 no system ignore startupconfig switch all' : '% 交換器沒有 config-register（Catalyst 2960 的設定存在 flash:config.text）');
+      if (!/^0x[0-9a-f]{1,4}$/i.test(v)) return err('% 用法：config-register 0x2102（十六進位，0x0 – 0xFFFF）');
+      const st = getState(), c = st.dyn && st.dyn.clk && st.dyn.clk[d.id];
+      if (c && c.confreg == null) c.confreg = confregOf(d); // 這一次開機用的值：show version 要分得出「現在」和「下次」
+      const n = parseInt(v, 16);
+      if (n === 0x2102) delete d.confreg; else d.confreg = n;
+      return undefined;
+    }],
+    ['system ignore startupconfig switch all', () => { const d = dev(); if (!isCat9300(d)) return err('% 這台設備沒有這個指令'); d.ignoreStartup = true; return undefined; }],
+    ['no system ignore startupconfig switch all', () => { const d = dev(); if (!isCat9300(d)) return err('% 這台設備沒有這個指令'); delete d.ignoreStartup; return undefined; }],
     ['hw-module switch <n> upoe-plus', ([n]) => upoeMode(n, true)],
     ['no hw-module switch <n> upoe-plus', ([n]) => upoeMode(n, false)],
     ['no system mtu', () => { const d = dev(); if (!isCat9300(d)) return err('% 這台設備沒有 system mtu'); delete d.sw.sysMtu; for (const i of d.ifaces) if (+i.mtu > 1500) delete i.mtu; return 'Global Ethernet MTU is set to 1500 bytes.'; }],
@@ -3853,28 +3901,37 @@ export function iosSession(getDev, getState, who = null) {
       ['no login authentication [...]', () => { const m = dev().mgmt; if (m) delete m.vtyAuthList; }],
       ['login [...]', ([rest]) => {
         const m = dev().mgmt;
-        if (!m || S.cur === 'console') return undefined;
+        if (!m) return undefined;
         const r = (rest || '').trim().toLowerCase();
+        if (S.cur === 'console') {
+          // Console：預設不用驗證。login 是問線路密碼（還沒設 password 就不會生效）、login local 是用本機帳號
+          if (!r) { m.conLogin = 'line'; return m.conPass ? undefined : "% Login disabled on line 0, until 'password' is set"; }
+          if ('local'.startsWith(r)) m.conLogin = 'local';
+          return undefined;
+        }
         if (!r) m.vtyLogin = 'line';
         else if ('local'.startsWith(r)) m.vtyLogin = 'local';
         return undefined;
       }],
       // privilege level：用線路密碼（login）或不驗證（no login）登入的人，一進來是第幾級
-      ['privilege level <n>', ([n]) => { const m = dev().mgmt; if (!m || S.cur === 'console') return undefined; if (!/^\d+$/.test(n) || +n > 15) return err('用法：privilege level <0-15>'); if (+n === 1) delete m.vtyPriv; else m.vtyPriv = +n; return undefined; }],
-      ['no privilege level [...]', () => { const m = dev().mgmt; if (m) delete m.vtyPriv; }],
-      ['no login', () => { const m = dev().mgmt; if (m && S.cur !== 'console') m.vtyLogin = 'none'; return S.cur === 'console' ? undefined : '（no login：任何人連進來都不用驗證就能下指令，非常危險）'; }],
+      ['privilege level <n>', ([n]) => { const m = dev().mgmt; if (!m) return undefined; if (!/^\d+$/.test(n) || +n > 15) return err('用法：privilege level <0-15>'); const k = S.cur === 'console' ? 'conPriv' : 'vtyPriv'; if (+n === 1) delete m[k]; else m[k] = +n; return undefined; }],
+      ['no privilege level [...]', () => { const m = dev().mgmt; if (m) delete m[S.cur === 'console' ? 'conPriv' : 'vtyPriv']; }],
+      ['no login', () => { const m = dev().mgmt; if (m && S.cur !== 'console') m.vtyLogin = 'none'; if (m && S.cur === 'console') delete m.conLogin; return S.cur === 'console' ? undefined : '（no login：任何人連進來都不用驗證就能下指令，非常危險）'; }],
       ['password <...>', ([p]) => { const m = dev().mgmt; if (!m) return undefined; const t = p.split(/\s+/), v = readSecret(t); const short = minLenErr(v, t); if (short) return short; if (S.cur === 'console') { m.conPass = v; m.conPassEnc = t[0] === '7' || !!m.pwEnc; } else { m.vtyPass = v; m.vtyPassEnc = t[0] === '7' || !!m.pwEnc; } return undefined; }],
       ['no password [...]', () => { const m = dev().mgmt; if (!m) return; if (S.cur === 'console') { delete m.conPass; delete m.conPassEnc; } else { delete m.vtyPass; delete m.vtyPassEnc; } }],
       // 登入之後閒置多久自動登出。預設 10 分鐘；0 0 代表永遠不會
       ['exec-timeout <...>', ([rest]) => {
         const m = dev().mgmt, t = rest.split(/\s+/);
-        if (!m || S.cur === 'console') return undefined;
+        if (!m) return undefined;
         if (t.length > 2 || !t.every((x) => /^\d+$/.test(x)) || +t[0] > 35791 || +(t[1] || 0) > 2147483) return err('用法：exec-timeout <分鐘> [秒]（0 0 代表永遠不會自動登出）');
-        const s = +t[0] * 60 + +(t[1] || 0);
-        if (s === 600) delete m.execTimeout; else m.execTimeout = s;
+        const s = +t[0] * 60 + +(t[1] || 0), k = S.cur === 'console' ? 'conTimeout' : 'execTimeout';
+        if (s === 600) delete m[k]; else m[k] = s;
         return undefined;
       }],
-      ['no exec-timeout [...]', () => { const m = dev().mgmt; if (m && S.cur !== 'console') m.execTimeout = 0; }],
+      ['no exec-timeout [...]', () => { const m = dev().mgmt; if (m) m[S.cur === 'console' ? 'conTimeout' : 'execTimeout'] = 0; }],
+      // logging synchronous：系統訊息不會插在正在打的指令中間（只記下來，顯示在 running-config）
+      ['logging synchronous [...]', () => { const m = dev().mgmt; if (m && S.cur === 'console') m.conSync = true; }],
+      ['no logging synchronous [...]', () => { const m = dev().mgmt; if (m) delete m.conSync; }],
     ],
     acl: [
       ['no <seq>', ([seq]) => {
@@ -4976,16 +5033,143 @@ export function iosSession(getDev, getState, who = null) {
 
   const doReload = (out) => {
     // 重開機的那一刻還有流量從這台經過：正在路上的封包會被丟掉，那些連線就斷了（維護之前要先把流量引走）
-    const cut = transitFlows(getState(), dev().id);
-    restoreStartup(dev());
+    const cut = transitFlows(getState(), dev().id), was = hostName(dev());
+    const blank = bootConfig(dev(), getState()); // 平常是回到 startup-config；config-register 是 0x2142 之類的時候用空白的設定開機
     markReboot(getState(), dev().id); // 記憶體裡的表（ARP、MAC、紀錄…）全部消失，時鐘也重新開始
-    S.mode = 'exec'; S.cur = null; S.pending = null;
-    out.push('', '*** 設備重新開機中 ***', '', `${hostName(dev())} 大約 ${bootTime(dev())} 秒後開機完成，設定會從 startup-config 載入。這段時間它和關機沒有兩樣。`);
+    S.mode = 'exec'; S.cur = null; S.pending = null; S.reboot = true;
+    out.push('', '*** 設備重新開機中 ***', '', `${was} 大約 ${bootTime(dev())} 秒後開機完成，${blank ? '這一次開機不會讀 startup-config（用出廠的空白設定開機）' : '設定會從 startup-config 載入'}。這段時間它和關機沒有兩樣。`);
     if (cut.length) out.push(`（重開機的那一刻還有 ${cut.length} 條流量正從這台經過，被切斷了：${cut.slice(0, 4).join('、')}${cut.length > 4 ? '…' : ''}。維護之前要先把流量引走，確認沒有流量再動手）`);
     return { out, changed: true, reloaded: true };
   };
 
+  // ───────────────────────── Console 線路：登入、逾時、登出 ─────────────────────────
+  // 只有「人坐在 Console 前面」的工作階段（opts.console）才有這些：登出之後要按 Enter 叫醒、line con 0 設了 login 就要驗證、
+  // 閒置超過 exec-timeout 自動登出、重新開機之後回到使用者模式。程式自己開的工作階段（測試、範本、EEM）不受影響。
+  const conOn = () => !!opts.console && !who && !isNexus(dev());
+  const clkOf = () => { const st = getState(); return (st.dyn && st.dyn.clk && st.dyn.clk[dev().id]) || {}; };
+  /** line con 0 要怎麼驗證：'line'（只問線路密碼）、'local'（本機帳號）、null（不用驗證） */
+  const conLoginKind = () => { const m = dev().mgmt || {}; return m.conLogin === 'local' ? 'local' : m.conLogin === 'line' && m.conPass ? 'line' : null; };
+  /** Console 閒置多久自動登出（秒）；0 是永遠不會。預設 10 分鐘 */
+  const conTimeout = () => { const m = dev().mgmt || {}; return m.conTimeout == null ? 600 : +m.conTimeout; };
+  const fmtTimeout = (s) => `exec-timeout ${Math.floor(s / 60)} ${s % 60}`;
+  /** 登出：畫面停在 Press RETURN to get started，下一次按 Enter 才開始登入 */
+  const conIdle = (out, note) => {
+    S.mode = 'exec'; S.cur = null; S.touched = false; S.priv = 1; S.tries = 0;
+    if (note) out.push(note);
+    out.push('', `${hostName(dev())} con0 is now available`, '', '', 'Press RETURN to get started.', '');
+    S.pending = { gate: true, prompt: '', fn: (ans, o) => conWake(o) };
+  };
+  /** 按了 Enter：空白開機的先問要不要跑 setup，要驗證的先驗證，否則直接進使用者模式 */
+  const conWake = (o) => {
+    S.pending = null;
+    const c = clkOf();
+    if (c.blank) {
+      o.push('', '         --- System Configuration Dialog ---', '', 'Would you like to enter the initial configuration dialog? [yes/no]: ');
+      S.pending = { gate: true, prompt: '[yes/no]:', fn: (ans, o2) => {
+        const a = ans.trim();
+        if (/^n/i.test(a)) { S.pending = null; delete c.blank; o2.push('', '', 'Press RETURN to get started!', ''); S.pending = { gate: true, prompt: '', fn: (x, o3) => { S.pending = null; S.priv = 1; return { out: o3, changed: false }; } }; return { out: o2, changed: false }; }
+        o2.push(/^y/i.test(a) ? '（這個模擬沒有 setup 的問答：回答 no，直接用命令列設定）' : "% Please answer 'yes' or 'no'.", 'Would you like to enter the initial configuration dialog? [yes/no]: ');
+        return { out: o2, changed: false };
+      } };
+      return { out: o, changed: false };
+    }
+    const kind = conLoginKind();
+    if (!kind) { S.priv = 1; return { out: o, changed: false }; }
+    o.push('', 'User Access Verification', '');
+    S.tries = 0;
+    const bad = (o2, msg) => {
+      S.tries++;
+      if (S.tries >= 3) { o2.push(kind === 'local' ? '% Login invalid' : '% Bad passwords'); conIdle(o2); return { out: o2, changed: false }; }
+      if (msg) o2.push(msg, '');
+      return kind === 'local' ? askUser(o2) : askPass(o2, null);
+    };
+    const askPass = (o2, user) => {
+      S.pending = { gate: true, secret: true, fn: (ans, o3) => {
+        const m = dev().mgmt || {};
+        if (kind === 'line') {
+          if (ans !== m.conPass) return bad(o3, '');
+          S.pending = null; S.priv = m.conPriv != null ? +m.conPriv : 1;
+          return { out: o3, changed: false };
+        }
+        const u = localUsers(m).find((x) => x.user === user);
+        if (!u || u.pass !== ans) return bad(o3, '% Login invalid');
+        S.pending = null; S.priv = u.priv ?? 1;
+        return { out: o3, changed: false };
+      } };
+      return { out: o2, changed: false };
+    };
+    const askUser = (o2) => {
+      S.pending = { gate: true, prompt: 'Username:', fn: (ans, o3) => askPass(o3, ans.trim()) };
+      return { out: o2, changed: false };
+    };
+    return kind === 'local' ? askUser(o) : askPass(o, null);
+  };
+  /**
+   * Console 這一邊有沒有發生什麼事（第一次打開、設備重新開機過、閒置太久）：有的話把狀態改好，回傳要顯示在畫面上的那幾行。
+   * 畫面每次更新都可以呼叫；exec 也會先呼叫一次
+   */
+  const poll = () => {
+    const o = [];
+    if (!conOn()) return o;
+    const st = getState(), id = dev().id, c = clkOf(), now = st.clock;
+    if (c.rommon) { S.reboot = true; return o; }
+    if ((st.down || {})[id] || (st.rt && st.rt.off && st.rt.off[id]) || ((st.rt && st.rt.booting) || {})[id] > 0) { S.reboot = true; return o; }
+    if (S.bootAt === undefined) {
+      // 第一次打開：設了登入驗證（或是空白開機）才要從 Press RETURN 開始，否則直接在特權模式
+      S.bootAt = c.boot; S.last = now; S.reboot = false;
+      if (conLoginKind() || c.blank) conIdle(o);
+      return o;
+    }
+    if (S.reboot || S.bootAt !== c.boot) { S.bootAt = c.boot; S.reboot = false; S.last = now; conIdle(o); return o; }
+    const lim = conTimeout();
+    if (!(S.pending && S.pending.gate && !S.pending.secret && S.pending.prompt === '') && lim > 0 && now - S.last >= lim) {
+      S.last = now;
+      conIdle(o, `（Console 閒置超過 ${lim >= 60 ? Math.floor(lim / 60) + ' 分鐘' : lim + ' 秒'}，自動登出了：line con 0 的 ${fmtTimeout(lim)}。實驗室裡常用 exec-timeout 0 0 關掉）`);
+    }
+    return o;
+  };
+  /** 開機的時候按 BREAK（交換器是按住面板上的 Mode 按鈕）：停在開機程式，密碼復原從這裡開始 */
+  function sendBreak() {
+    const out = [], st = getState(), d = dev(), c = clkOf(), left = ((st.rt && st.rt.booting) || {})[d.id];
+    const res = (changed) => ({ out, changed: !!changed });
+    if (!conOn()) { out.push('（這台設備的密碼復原不是這樣做的）'); return res(false); }
+    if (c.rommon) return res(false);
+    const how = d.kind === 'router' ? '按 BREAK' : '按住面板上的 Mode 按鈕';
+    if (!(left > 0) || !isFinite(left)) { out.push(`（${how}只有在開機的前 ${BREAK_WINDOW} 秒有用：先 reload，或把電源關掉再打開，一開機就按）`); return res(false); }
+    const elapsed = bootTime(d) - left;
+    if (elapsed > BREAK_WINDOW) { out.push(`（已經開機 ${Math.round(elapsed)} 秒，作業系統開始載入了，現在${how}沒有作用。要在開機的前 ${BREAK_WINDOW} 秒內按）`); return res(false); }
+    c.rommon = { why: d.kind === 'router' ? '開機的時候按了 BREAK，停在 ROMMON' : '開機的時候按住了 Mode 按鈕，停在開機程式（switch:）', brk: true };
+    c.up = Infinity;
+    S.mode = 'exec'; S.cur = null; S.pending = null; S.reboot = true;
+    if (d.kind === 'router') out.push('', 'monitor: command "boot" aborted due to user interrupt');
+    else out.push('', 'The system has been interrupted prior to initializing the', 'flash filesystem.  The following commands will initialize', 'the flash filesystem, and finish loading the operating', 'system software:', '', '    flash_init', '    boot', '');
+    recompute(st);
+    return res(true);
+  }
+  /** 對外的 exec：先看 Console 有沒有被登出，再執行 */
   function exec(line) {
+    if (!conOn()) return execInner(line);
+    const pre = poll();
+    const gated = S.pending && S.pending.gate;
+    if (pre.length) {
+      // 剛剛才發現已經登出：這一行就是叫醒 Console 的那一下 Enter，打的字不算
+      const r = S.pending.fn(line, []);
+      S.last = getState().clock;
+      return { ...r, out: [...pre, ...r.out] };
+    }
+    const text = line.trim();
+    if (!gated && !S.pending && S.mode === 'exec' && !clkOf().rommon && /^(exit|ex|logout|logo|logou|lo|quit)$/i.test(text)) {
+      const out = [];
+      conIdle(out);
+      S.last = getState().clock;
+      return { out, changed: false };
+    }
+    const r = execInner(line);
+    S.last = getState().clock + (r && r.wait > 0 ? r.wait : 0);
+    return r;
+  }
+
+  function execInner(line) {
     const text = line.trim();
     const tok = text.split(/\s+/).filter(Boolean);
     const out = [];
@@ -5471,7 +5655,7 @@ export function iosSession(getDev, getState, who = null) {
       return { out, changed: false };
     }
     if (c0.length >= 2 && 'show'.startsWith(c0) && /^boot(var)?$/i.test(tok[1] || '')) {
-      out.push(`BOOT variable = ${(d.bootSys || []).map((b) => b + ',1').join(';')}${(d.bootSys || []).length ? ';' : ''}`, 'CONFIG_FILE variable = ', 'Config register is 0x2102',
+      out.push(`BOOT variable = ${(d.bootSys || []).map((b) => b + ',1').join(';')}${(d.bootSys || []).length ? ';' : ''}`, 'CONFIG_FILE variable = ', `Config register is ${hex4(confregOf(d)).replace('0X', '0x')}`,
         ...(!(d.bootSys || []).length ? ['（沒有設定 boot system：開機時會用 flash 裡第一個能開機的映像檔）'] : []));
       return { out, changed: false };
     }
@@ -5502,6 +5686,13 @@ export function iosSession(getDev, getState, who = null) {
       else out.push(`%Error verifying ${fsName(d)}:${name}`, `Computed signature  = ${f.md5}`, `Submitted signature = ${want.toLowerCase()}`, '（MD5 不一樣：檔案傳輸不完整或被竄改，不要拿它開機）');
       return { out, changed: false, wait: Math.round(f.size / 40000000) };
     }
+    // rename flash:config.old flash:config.text（Catalyst 2960 的密碼復原）
+    if (c0.length >= 3 && 'rename'.startsWith(c0) && tok.length >= 3) return renameCfg(tok, out);
+    // 本機的設定檔 → running-config：合併
+    if (c0.length >= 3 && 'copy'.startsWith(c0) && tok.length >= 3) {
+      const src = loc(tok[1]), dst = loc(tok[2]);
+      if (src && dst && dst.kind === 'run' && (src.kind === 'start' || (src.kind === 'flash' && /^config\.(text|old)$/i.test(src.file || '')))) return localMerge(src, out);
+    }
     if (c0.length >= 3 && 'copy'.startsWith(c0) && tok.length >= 3) {
       const src = loc(tok[1]), dst = loc(tok[2]);
       if (!src || !dst) return null;
@@ -5514,6 +5705,66 @@ export function iosSession(getDev, getState, who = null) {
       return copyStep(job, out);
     }
     return null;
+  }
+
+  /** 一份設定快照的文字（和 show running-config 同樣的格式） */
+  const snapLines = (snapStr) => {
+    const s2 = cloneState(getState());
+    applySnap(s2.devices[dev().id], snapStr);
+    recompute(s2);
+    return runningConfig(s2, s2.devices[dev().id]);
+  };
+  /**
+   * copy startup-config running-config（Catalyst 2960 也可以寫 copy flash:config.text system:running-config）：
+   * 把存起來的設定「合併」到目前的設定上。密碼復原時用空白設定開機之後，就是靠這一步把原本的設定拿回來
+   */
+  function localMerge(src, out) {
+    const d = dev(), st = getState();
+    const want = src.kind === 'flash' ? src.file.toLowerCase() : 'config.text';
+    if (src.kind === 'flash' && !isCat2960(d)) {
+      out.push(`%Error opening ${fsName(d)}:/${src.file} (No such file or directory)`, '（只有 Catalyst 2960 把 startup-config 存成 flash:config.text；其他機種用 copy startup-config running-config）');
+      return { out, changed: false };
+    }
+    const snapStr = want === 'config.old' ? oldCfg(d) : d.cfgFile === 'config.old' ? null : d.startup;
+    if (!snapStr) { out.push(src.kind === 'start' ? '%Error opening nvram:/startup-config (No such file or directory)' : `%Error opening flash:/${src.file} (No such file or directory)`); return { out, changed: false }; }
+    return ask(out, 'Destination filename', 'running-config', (v, o) => {
+      const lines = snapLines(snapStr);
+      const sub = iosSession(getDev, getState, who);
+      sub.exec('configure terminal');
+      let n = 0;
+      for (const l of lines) {
+        const t = l.trim();
+        if (!t || t === '!' || t === 'end' || t.startsWith('Building configuration') || t.toLowerCase().startsWith('current configuration')) continue;
+        if (t === 'no shutdown') continue; // 真的設定檔裡沒有 no shutdown 這一行：原本是 shutdown 的介面，合併之後還是 shutdown
+        const x = sub.exec(l);
+        if (x.out.some((e) => e.startsWith('%'))) n++;
+      }
+      // 主機名稱跟著設定回來；畫面上的名稱照原本的
+      const snap = JSON.parse(snapStr);
+      d.name = snap.name;
+      if (snap.host) d.host = snap.host; else delete d.host;
+      const bytes = lines.join('\n').length;
+      o.push(`${bytes} bytes copied in 0.416 secs (${Math.round(bytes / 0.416)} bytes/sec)`);
+      logEvent(st, d, 5, 'SYS-5-CONFIG_I', 'Configured from memory by console');
+      if (n) o.push(`（有 ${n} 行套用失敗）`);
+      if (d.kind === 'router' && d.ifaces.some((i) => i.bind && i.bind.t === 'port' && i.shut)) o.push('（這是合併，不是取代：空白開機的路由器介面原本都是 shutdown，設定檔裡又沒有 no shutdown 這一行，所以介面還是關著的，要自己進去 no shutdown）');
+      return { out: o, changed: true };
+    });
+  }
+  /** rename flash:config.old flash:config.text：Catalyst 2960 密碼復原時，把改過名字的設定檔改回來 */
+  function renameCfg(tok, out) {
+    const d = dev(), a = flashPath(tok[1]).toLowerCase(), b = flashPath(tok[2]).toLowerCase();
+    if (!isCat2960(d) || !((a === 'config.old' && b === 'config.text') || (a === 'config.text' && b === 'config.old'))) {
+      out.push('% 這個模擬的 rename 只用在 Catalyst 2960 的密碼復原：rename flash:config.old flash:config.text');
+      return { out, changed: false };
+    }
+    const has = a === 'config.old' ? !!oldCfg(d) : d.cfgFile !== 'config.old' && d.startup != null;
+    if (!has) { out.push(`%Error renaming flash:${a} (No such file or directory)`); return { out, changed: false }; }
+    return ask(out, 'Destination filename', b, (v, o) => {
+      if (a === 'config.old') { if (d.cfgFile === 'config.old') delete d.cfgFile; else { d.startup = d.cfgOld; delete d.cfgOld; } }
+      else { d.cfgFile = 'config.old'; delete d.cfgOld; }
+      return { out: o, changed: true };
+    });
   }
 
   function dirLines(d) {
@@ -5632,39 +5883,107 @@ export function iosSession(getDev, getState, who = null) {
     return i ? (i.bind.t === 'svi' ? 'Vlan' + i.bind.vlan : i.label) : 'unknown';
   };
 
-  // ───────────────────────── ROMMON ─────────────────────────
+  // ───────────────────────── ROMMON / 交換器的開機程式 ─────────────────────────
+  // 兩種情況會停在這裡：找不到可以開機的映像檔，或是開機的時候按了 BREAK（交換器是按住 Mode 按鈕）——密碼復原就是從後面這一種開始。
+  // 路由器是 rommon 1 >（confreg 改 config-register）；Catalyst 交換器是 switch:（2960 把 config.text 改名，9300 設 SWITCH_IGNORE_STARTUP_CFG）
   function rommon(text, tok, out) {
     const st = getState(), d = dev(), c = st.dyn.clk[d.id], c0 = (tok[0] || '').toLowerCase();
     const res = (changed, extra) => ({ out, changed: !!changed, ...extra });
+    const router = d.kind === 'router', sw2960 = isCat2960(d), xeSw = !router && !sw2960;
     if (!c0) return res(false);
+    // 重新開機：照開關決定讀不讀 startup-config，再照 boot system 的順序找映像檔
+    const reboot = (note) => {
+      const blank = bootConfig(d, st);
+      markReboot(st, d.id);
+      S.mode = 'exec'; S.cur = null; S.pending = null; S.reboot = true;
+      out.push(note, ...(blank ? ['（這一次開機不會讀 startup-config：設備會用出廠的空白設定開機，原本的設定還留在 NVRAM 裡）'] : []));
+      return res(true, { reloaded: true });
+    };
+    if (c0 === 'flash_init' && !router) { c.rommon.fs = true; out.push('Initializing Flash...', `mifs[2]: ${Object.keys((d.flash || {}).files || {}).length} files, 1 directories`, '...done Initializing Flash.'); return res(false); }
     if (c0 === 'dir') {
       ensureFlash(d);
-      out.push(`File size           Checksum   File name`, ...Object.entries(d.flash.files).filter(([, f]) => f.kind !== 'dir').map(([n, f]) => `${String(f.size).padStart(10)} bytes (0x${f.size.toString(16)})  0x${f.md5.slice(0, 8)}    ${n}`));
+      if (sw2960 && c.rommon.brk && !c.rommon.fs) { out.push('unable to stat flash:/: permission denied', '（還沒有初始化 flash 檔案系統：先下 flash_init）'); return res(false); }
+      const rows = Object.entries(d.flash.files).filter(([, f]) => f.kind !== 'dir').map(([n, f]) => [n, f.size, f.md5]);
+      // Catalyst 2960 的 startup-config 就是 flash 裡的 config.text
+      if (sw2960 && (d.startup != null || d.cfgFile)) rows.push([d.cfgFile || 'config.text', (d.startup || '').length, '00000000']);
+      if (sw2960 && d.cfgOld) rows.push(['config.old', d.cfgOld.length, '00000000']);
+      out.push('File size           Checksum   File name', ...rows.map(([n, size, md5]) => `${String(size).padStart(10)} bytes (0x${size.toString(16)})  0x${md5.slice(0, 8)}    ${n}`));
       return res(false);
     }
-    if (c0 === 'boot') {
+    // 路由器：confreg 看 / 改 config-register。bit 6（0x0040）開著就是開機時不讀 startup-config
+    if (c0 === 'confreg' && router) {
+      const v = tok[1];
+      if (!v) {
+        const cur = confregOf(d);
+        out.push('', `    Configuration Summary`, `   (Virtual Configuration Register: ${hex4(cur).toLowerCase()})`, 'enabled are:', ...((cur & 0x40) ? ['ignore system config info'] : []), 'load rom after netboot fails', 'console baud: 9600',
+          'boot: image specified by the boot system commands', '      or default to: cisco2-ISR', '', '（要改就直接帶數值：confreg 0x2142 是開機時不讀 startup-config，confreg 0x2102 是正常開機）');
+        return res(false);
+      }
+      if (!/^0x[0-9a-f]{1,4}$/i.test(v)) { out.push('usage: confreg [hexnum]   例如 confreg 0x2142'); return res(false); }
+      d.confreg = parseInt(v, 16);
+      out.push('', 'You must reset or power cycle for new config to take effect');
+      return res(true);
+    }
+    // Catalyst 9300（IOS XE）：開機程式的環境變數
+    const env = text.match(/^(?:set\s+)?SWITCH_IGNORE_STARTUP_CFG\s*=\s*(\S+)$/i);
+    if (env && xeSw) {
+      if (!/^[01]$/.test(env[1])) { out.push('SWITCH_IGNORE_STARTUP_CFG 只能是 0 或 1'); return res(false); }
+      if (env[1] === '1') d.ignoreStartup = true; else delete d.ignoreStartup;
+      return res(true);
+    }
+    if (c0 === 'set' && tok.length === 1 && !router) {
+      out.push(`BOOT=${fsName(d)}:${(d.fw || {}).image || ''}`, 'MANUAL_BOOT=no', ...(xeSw ? [`SWITCH_IGNORE_STARTUP_CFG=${d.ignoreStartup ? 1 : 0}`, 'SWITCH_NUMBER=1', 'SWITCH_PRIORITY=1'] : []));
+      return res(false);
+    }
+    // Catalyst 2960：設定檔是 flash:config.text，改個名字開機時就找不到它
+    if (c0 === 'rename' && sw2960) {
+      const a = flashPath(tok[1]), b = flashPath(tok[2]);
+      if (c.rommon.brk && !c.rommon.fs) { out.push('（還沒有初始化 flash 檔案系統：先下 flash_init）'); return res(false); }
+      if (!a || !b) { out.push('usage: rename <舊檔名> <新檔名>   例如 rename flash:config.text flash:config.old'); return res(false); }
+      if (a === 'config.text' && b === 'config.old' && d.cfgFile !== 'config.old') {
+        if (d.startup == null) saveStartup(d); // 從來沒有存過檔的設備：目前的設定就是它的 config.text
+        d.cfgFile = 'config.old'; delete d.cfgOld;
+        return res(true);
+      }
+      if (a === 'config.old' && b === 'config.text' && d.cfgFile === 'config.old') { delete d.cfgFile; return res(true); }
+      out.push(`rename: 找不到 flash:${a}，或這個模擬不支援把它改成 flash:${b}（密碼復原用的是 rename flash:config.text flash:config.old）`);
+      return res(false);
+    }
+    if (c0 === 'boot' || c0 === 'b') {
       const name = flashPath(tok[1]);
-      if (!name) { out.push('usage: boot <file>   例如 boot flash:' + (Object.keys(d.flash.files)[0] || 'image.bin')); return res(false); }
+      if (!name) {
+        if (c.rommon.brk) return reboot(router ? '' : 'Loading "' + fsName(d) + ':' + ((d.fw || {}).image || '') + '"...');
+        out.push('usage: boot <file>   例如 boot flash:' + (Object.keys(d.flash.files)[0] || 'image.bin'));
+        return res(false);
+      }
       const f = d.flash.files[name];
       const img = f && f.img && IMAGES[f.img];
       if (!f) { out.push(`boot: cannot open "${fsName(d)}:${name}"`, 'boot: cannot determine first file name on device "flash:"'); return res(false); }
       if (!img || img.platform !== PLATFORM[d.model]) { out.push(`boot: ${name} 不是這台設備（${PLATFORM_NAME[PLATFORM[d.model]]}）可以用的映像檔`); return res(false); }
       if (f.md5 !== img.md5 || f.size !== img.size) { out.push(`Image validation failed: ${name} 的檔案已經損毀`); return res(false); }
+      const blank = bootConfig(d, st);
       d.fw = { image: name, ver: img.ver };
       delete c.rommon;
       c.up = st.clock + bootTime(d);
-      out.push(`Loading ${fsName(d)}:${name}...`, '', `${hostName(d)} 開機中，大約 ${bootTime(d)} 秒後完成。（boot system 沒有改：下次 reload 還是會照原本的順序找映像檔）`);
+      S.mode = 'exec'; S.cur = null; S.pending = null; S.reboot = true;
+      out.push(`Loading ${fsName(d)}:${name}...`, '', `${hostName(d)} 開機中，大約 ${bootTime(d)} 秒後完成。（boot system 沒有改：下次 reload 還是會照原本的順序找映像檔）`,
+        ...(blank ? ['（這一次開機不會讀 startup-config：設備會用出廠的空白設定開機，原本的設定還留在 NVRAM 裡）'] : []));
       return res(true, { reloaded: true });
     }
-    if (c0 === 'reset') { markReboot(st, d.id); out.push('（重新開機，照 boot system 的順序再找一次映像檔）'); return res(true, { reloaded: true }); }
-    out.push(`monitor: command "${tok[0]}" not found`, '可用的指令：dir flash:（列出檔案）、boot flash:<檔名>（用指定的映像檔開機）、reset（重新開機）', `（為什麼在這裡：${c.rommon.why}）`);
+    if (c0 === 'reset' || (c0 === 'i' && router)) return reboot('（重新開機，照 boot system 的順序再找一次映像檔）');
+    const cmds = router ? 'confreg [0x2142 | 0x2102]（看 / 改 config-register）、dir flash:（列出檔案）、boot [flash:<檔名>]（開機）、reset（重新開機）'
+      : sw2960 ? 'flash_init（初始化 flash）、dir flash:（列出檔案）、rename flash:config.text flash:config.old（讓開機時找不到設定檔）、boot [flash:<檔名>]（開機）'
+        : 'flash_init、dir flash:、SWITCH_IGNORE_STARTUP_CFG=1（開機時不讀 startup-config）、set（列出變數）、boot [flash:<檔名>]（開機）';
+    out.push(router ? `monitor: command "${tok[0]}" not found` : `Unknown cmd: ${tok[0]}`, `可用的指令：${cmds}`, `（為什麼在這裡：${c.rommon.why}）`);
     return res(false);
   }
 
   return {
     exec,
     complete,
-    prompt: () => ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? 'rommon 1 >' : S.pending ? '' : hostName(dev()) + (inMaint(dev()) ? '(maint-mode)' : '') + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : typeof PROMPT[S.mode] === 'function' ? PROMPT[S.mode](S.cur, dev()) : PROMPT[S.mode])),
+    poll,
+    sendBreak,
+    prompt: () => ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? (dev().kind === 'router' ? 'rommon 1 >' : 'switch:') : conOn() && ((getState().rt && getState().rt.booting) || {})[dev().id] > 0 ? '' : S.pending ? (S.pending.prompt || '') : hostName(dev()) + (inMaint(dev()) ? '(maint-mode)' : '') + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : typeof PROMPT[S.mode] === 'function' ? PROMPT[S.mode](S.cur, dev()) : PROMPT[S.mode])),
     get pending() { return S.pending; },
     help: () => HELP[S.mode] || [],
     get mode() { return S.mode; },
@@ -6514,13 +6833,24 @@ export function runningConfig(state, dev) {
       o.push('!');
     }
     if (dev.copp) o.push('control-plane', ` service-policy input ${dev.copp}`, '!');
-    if (m.conPass) o.push('line con 0', ` password ${pw(m.conPass, m.conPassEnc)}`, ' login', '!');
+    {
+      // Console：預設不用驗證、閒置 10 分鐘自動登出
+      const con = [];
+      if (m.conTimeout != null && +m.conTimeout !== 600) con.push(` exec-timeout ${Math.floor(m.conTimeout / 60)} ${m.conTimeout % 60}`);
+      if (m.conPriv != null) con.push(` privilege level ${m.conPriv}`);
+      if (m.conPass) con.push(` password ${pw(m.conPass, m.conPassEnc)}`);
+      if (m.conSync) con.push(' logging synchronous');
+      if (m.conLogin === 'line') con.push(' login'); else if (m.conLogin === 'local') con.push(' login local');
+      if (con.length) o.push('line con 0', ...con, '!');
+    }
     o.push('line vty 0 4', ` transport input ${tr}`, ...(allow.length ? [` access-class ${an} in`] : []),
       ...(et != null && et !== 600 ? [` exec-timeout ${Math.floor(et / 60)} ${et % 60}`] : []), ...(m.vtyPriv != null ? [` privilege level ${m.vtyPriv}`] : []), ...(m.vtyPass ? [` password ${pw(m.vtyPass, m.vtyPassEnc ?? true)}`] : []),
       ...(dev.aaa && dev.aaa.on && (m.vtyAuthList || Object.keys(dev.aaa.authn || {}).length) ? (m.vtyAuthList ? [` login authentication ${m.vtyAuthList}`] : []) : [m.vtyLogin === 'local' ? ' login local' : m.vtyLogin === 'none' ? ' no login' : ' login']));
   }
   o.push(...lispLines(dev)); // SD-Access：router lisp
   o.push(...sdwLines(dev)); // SD-WAN 的 WAN Edge：sdwan 區塊（tunnel-interface、omp）
+  if (dev.kind === 'router' && confregOf(dev) !== 0x2102) o.push('!', `config-register ${hex4(confregOf(dev)).replace('0X', '0x')}`);
+  if (dev.ignoreStartup) o.push('!', 'system ignore startupconfig switch all');
   o.push('!', 'end');
   return o;
 }

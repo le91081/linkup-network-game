@@ -20,6 +20,21 @@ export const OPS = [
     see: ['vrf', 'hardening'],
   },
   {
+    id: 'password-recovery', t: 'Console 的登入與密碼復原', en: 'Console line / password recovery', cat: 'ops', keys: ['密碼復原', 'password recovery', 'confreg', 'config-register', '0x2142', 'line con 0', 'exec-timeout', 'BREAK', 'flash_init', 'SWITCH_IGNORE_STARTUP_CFG'], tags: ['密碼復原', 'config-register', 'line con 0', 'exec-timeout'],
+    sum: 'Console 預設不用密碼、閒置 10 分鐘自動登出；line con 0 底下設 password + login（或 login local）才會問。忘記密碼時，能碰到設備的人可以在開機時中斷開機程式，讓它這一次不讀 startup-config，進去把密碼改掉。',
+    body: [
+      'line con 0 的三個設定：password 加 login 是只問一組線路密碼；login local 改用 username 建的帳號（查得出是誰）；exec-timeout <分鐘> <秒> 是閒置多久自動登出，0 0 是永遠不登出（實驗室方便，正式環境不要）。登出之後畫面停在 Press RETURN to get started，按 Enter 才開始登入，進去是使用者模式 (>)，要 enable 才是特權模式。',
+      '路由器的密碼復原：重新開機，在通電後 60 秒內從 Console 送出 BREAK，停在 rommon 1 >。confreg 0x2142 把 config-register 的 bit 6 打開（開機時不讀 startup-config），reset 重新開機。這一次開機是出廠的空白設定：不用密碼就能 enable。接著 copy startup-config running-config 把原本的設定合併進來（人已經在特權模式裡了），改掉 enable secret 與線路密碼，config-register 0x2102 改回正常，write memory。',
+      '兩個常踩的地方：合併進來之後介面都還是 shutdown（空白設定的路由器介面預設是關的，設定檔裡不會有 no shutdown 這一行），要一個一個打開；忘了把 config-register 改回 0x2102，下次重開機又是空白的設定。show version 的最後一行看得到現在的值與下次開機的值。',
+      'Catalyst 交換器是開機時按住面板上的 Mode 按鈕，停在 switch:。2960：flash_init，把設定檔改名 rename flash:config.text flash:config.old，boot；進去之後再改回來，copy flash:config.text system:running-config。9300（IOS XE）：SWITCH_IGNORE_STARTUP_CFG=1 再 boot；改完密碼之後要 no system ignore startupconfig switch all。',
+    ],
+    pit: ['空白開機之後先 write memory：原本的 startup-config 就被空白的設定蓋掉了。一定要先 copy startup-config running-config。', '密碼復原不需要任何密碼，只需要碰得到設備：機房與配線間的門鎖也是資安的一部分。'],
+    cmd: [{ v: 'Cisco IOS（路由器）', c: ['rommon 1 > confreg 0x2142', 'rommon 2 > reset', 'Router> enable', 'Router# copy startup-config running-config', 'R1(config)# enable secret <新密碼>', 'R1(config)# config-register 0x2102', 'R1# write memory'] },
+      { v: 'Catalyst 2960', c: ['switch: flash_init', 'switch: rename flash:config.text flash:config.old', 'switch: boot', 'Switch# rename flash:config.old flash:config.text', 'Switch# copy flash:config.text system:running-config'] },
+      { v: 'line con 0', c: ['line con 0', ' password <密碼>', ' login', ' exec-timeout 5 0', ' logging synchronous'] }],
+    see: ['oob', 'hardening', 'config-mgmt'],
+  },
+  {
     id: 'config-mgmt', t: '設定的存檔與備份', en: 'running-config / startup-config / backup', cat: 'ops', keys: ['running-config', 'startup-config', 'write memory', 'copy running-config', '設定備份', 'archive', 'configure replace', 'TFTP', 'commit'], tags: ['write memory', '設定備份', 'copy', 'TFTP', 'FTP', 'archive', 'archive log config', 'configure replace', '組態管理', 'Git', '版本控制', 'diff', 'commit'],
     sum: 'IOS 改的設定先在 running-config（記憶體），重開機就消失；write memory 才存進 startup-config。定期把設定備份到伺服器，改壞了可以比對、回復。',
     body: [

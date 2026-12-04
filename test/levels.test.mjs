@@ -10089,6 +10089,164 @@ console.log('\nPoE：802.3bt、UPOE 與降級供電');
   }
 }
 
+// ── Console：line con 0 的登入與 exec-timeout、BREAK 進開機程式、密碼復原 ──
+console.log('\nConsole：登入、逾時與密碼復原');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { makeState, makeDevice } = await import('../src/engine/model.js');
+  const { iosSession, runningConfig, startupConfig, saveStartup, confregOf, ignoresStartup } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mk = (s) => {
+    const con = {};
+    const C = (id) => (con[id] ||= iosSession(() => s.devices[id], () => s, null, { console: true }));
+    // 每一行的輸出接起來；跑完重新計算
+    const x = (id, ...lines) => { const out = []; for (const l of lines) { out.push(...C(id).exec(l).out); sim.recompute(s); } return out.join('\n'); };
+    const show = (id, line) => { const out = []; iosRun({ state: s, showTrace() {} }, id, C(id), line, (t) => out.push(t)); return out.join('\n'); };
+    const boot = (secs = 400) => { sim.advance(s, secs); sim.settle(s); };
+    return { C, x, show, boot, P: (id) => C(id).prompt() };
+  };
+  const { s } = solved('l99');
+  sim.advance(s, 30);
+  const { C, x, show, boot, P } = mk(s);
+
+  // 預設：Console 不用驗證，打開就在特權模式；exit 之後回到使用者模式
+  ok(P('hq') === 'HQ-RT#' && C('hq').poll().length === 0, 'Console 沒有設 login：打開就是特權模式');
+  const bye = x('hq', 'exit');
+  ok(/HQ-RT con0 is now available/.test(bye) && /Press RETURN to get started\./.test(bye) && C('hq').pending.gate && P('hq') === '', 'exit：登出，畫面停在 Press RETURN to get started.');
+  x('hq', 'show clock');
+  ok(P('hq') === 'HQ-RT>' && /使用者模式/.test(x('hq', 'configure terminal')), '登出之後打的那一行只是叫醒 Console（不會執行）；沒有設驗證就直接進使用者模式 (>)');
+  x('hq', 'enable');
+  ok(P('hq') === 'HQ-RT#', 'Console 上沒有 enable secret：enable 不問密碼');
+
+  // line con 0：password + login
+  const nopw = x('hq', 'conf t', 'line con 0', 'login');
+  ok(/% Login disabled on line 0, until 'password' is set/.test(nopw), 'login 但還沒設 password：% Login disabled on line 0');
+  x('hq', 'password Con-Pass1', 'exec-timeout 5 0', 'logging synchronous', 'exit', 'enable secret Old-Secret1', 'end');
+  const rc = runningConfig(s, s.devices.hq), at = rc.indexOf('line con 0');
+  ok(at > 0 && rc.slice(at, at + 5).join('|') === 'line con 0| exec-timeout 5 0| password Con-Pass1| logging synchronous| login', 'running-config：line con 0 底下有 exec-timeout、password、logging synchronous、login');
+  x('hq', 'write memory', 'exit');
+  const ask = x('hq', '');
+  ok(/User Access Verification/.test(ask) && C('hq').pending.secret, '設了 login：按 Enter 之後是 User Access Verification，問線路密碼');
+  x('hq', 'nope', 'nope');
+  const third = x('hq', 'nope');
+  ok(/% Bad passwords/.test(third) && /Press RETURN to get started\./.test(third) && !C('hq').pending.secret, '密碼錯三次：% Bad passwords，回到 Press RETURN');
+  x('hq', '', 'Con-Pass1');
+  ok(P('hq') === 'HQ-RT>', '線路密碼對了：進使用者模式');
+  const en = x('hq', 'enable', 'wrong');
+  ok(/Password: /.test(en) && /% Access denied/.test(en) && (x('hq', 'Old-Secret1'), P('hq') === 'HQ-RT#'), 'enable：Console 上也要 enable secret');
+
+  // exec-timeout
+  x('hq', 'conf t', 'interface gi0/0/2');
+  sim.advance(s, 299);
+  ok(C('hq').poll().length === 0 && P('hq') === 'HQ-RT(config-if)#', '閒置 299 秒（exec-timeout 5 0）：還在');
+  sim.advance(s, 2);
+  const to = C('hq').poll().join('\n');
+  ok(/閒置超過 5 分鐘，自動登出/.test(to) && /con0 is now available/.test(to) && C('hq').pending.gate, '閒置滿 5 分鐘：自動登出，設定模式也跟著離開');
+  x('hq', 'description lost', 'Con-Pass1');
+  ok(P('hq') === 'HQ-RT>' && !runningConfig(s, s.devices.hq).some((l) => /description lost/.test(l)), '登出之後打的指令沒有被執行；重新登入之後是使用者模式');
+  x('hq', 'enable', 'Old-Secret1', 'conf t', 'line con 0', 'exec-timeout 0 0', 'end');
+  sim.advance(s, 86400);
+  ok(C('hq').poll().length === 0 && P('hq') === 'HQ-RT#' && runningConfig(s, s.devices.hq).includes(' exec-timeout 0 0'), 'exec-timeout 0 0：放一整天也不會登出');
+  // login local
+  x('hq', 'conf t', 'username ops privilege 15 secret Ops-Pass9', 'username view secret View-Pass9', 'username view privilege 1', 'line con 0', 'login local', 'end', 'exit', '');
+  ok(P('hq') === 'Username:' && (x('hq', 'ops', 'bad'), /^$|Username:/.test(P('hq'))), 'login local：先問 Username 再問 Password');
+  x('hq', 'ops', 'Ops-Pass9');
+  ok(P('hq') === 'HQ-RT#', 'login local：privilege 15 的帳號一進來就是特權模式');
+  x('hq', 'conf t', 'line con 0', 'login', 'exec-timeout 5 0', 'end', 'write memory');
+
+  // ── 路由器的密碼復原：reload → BREAK → confreg 0x2142 → reset → copy start run → 改密碼 → config-register 0x2102 ──
+  ok(/只有在開機的前 60 秒有用/.test(C('hq').sendBreak().out.join('\n')), '設備正常運作時按 BREAK：沒有作用');
+  x('hq', 'reload', '');
+  sim.advance(s, 20);
+  const brk = C('hq').sendBreak();
+  ok(brk.changed && /aborted due to user interrupt/.test(brk.out.join('\n')) && P('hq') === 'rommon 1 >' && /按了 BREAK/.test(s.rt.rommon.hq), '開機 20 秒時按 BREAK：停在 rommon 1 >');
+  const sum = x('hq', 'confreg');
+  ok(/Virtual Configuration Register: 0x2102/.test(sum) && !/ignore system config info/.test(sum), 'confreg：目前是 0x2102');
+  ok(/You must reset or power cycle/.test(x('hq', 'confreg 0x2142')) && confregOf(s.devices.hq) === 0x2142 && /ignore system config info/.test(x('hq', 'confreg')), 'confreg 0x2142：bit 6 打開，開機時不讀 startup-config');
+  x('hq', 'reset');
+  boot();
+  ok(/con0 is now available/.test(C('hq').poll().join('\n')) && s.devices.hq.host === 'Router' && s.devices.hq.name === 'HQ-RT' && s.devices.hq.ifaces.filter((i) => i.bind.t === 'port').every((i) => i.shut && !i.ip)
+    && !s.devices.hq.mgmt.enableSecret && startupConfig(s, s.devices.hq).includes('hostname HQ-RT'), '用空白的設定開機：主機名稱是 Router、沒有密碼、介面全部 shutdown；startup-config 原封不動');
+  const dlg = x('hq', '');
+  ok(/System Configuration Dialog/.test(dlg) && /initial configuration dialog\? \[yes\/no\]/.test(dlg) && /Press RETURN to get started!/.test(x('hq', 'no')), '空白開機：先問要不要進 setup，回答 no');
+  x('hq', '', 'enable');
+  ok(P('hq') === 'Router#' && /Configuration register is 0x2142$/m.test(show('hq', 'show version')), '不用任何密碼就進得了特權模式；show version：Configuration register is 0x2142');
+  const merged = x('hq', 'copy startup-config running-config', '');
+  ok(/bytes copied/.test(merged) && /介面還是關著的/.test(merged) && P('hq') === 'HQ-RT#' && s.devices.hq.mgmt.enableSecret === 'Old-Secret1' && s.devices.hq.ifaces.find((i) => i.label === 'Gi0/0/0').ip === '10.0.0.1' && s.devices.hq.ifaces.find((i) => i.label === 'Gi0/0/0').shut,
+    'copy startup-config running-config：設定（含舊密碼）合併回來，人還在特權模式；但介面還是 shutdown');
+  x('hq', 'conf t', 'enable secret New-Secret2', 'line con 0', 'password New-Con2', 'interface gi0/0/0', 'no shutdown', 'interface gi0/0/1', 'no shutdown', 'config-register 0x2102', 'end', 'write memory');
+  ok(/Configuration register is 0x2142 \(will be 0x2102 at next reload\)/.test(show('hq', 'show version')) && !runningConfig(s, s.devices.hq).some((l) => /^config-register/.test(l)), 'config-register 0x2102：show version 寫著 will be 0x2102 at next reload');
+  x('hq', 'reload', '');
+  boot();
+  C('hq').poll();
+  x('hq', '', 'New-Con2', 'enable', 'New-Secret2');
+  ok(P('hq') === 'HQ-RT#' && /Configuration register is 0x2102$/m.test(show('hq', 'show version')) && !s.devices.hq.ifaces.find((i) => i.label === 'Gi0/0/0').shut, '再重新開機：正常讀 startup-config，用新的密碼登入');
+  // 忘了改回 0x2102
+  x('hq', 'conf t', 'config-register 0x2142', 'end', 'write memory');
+  ok(runningConfig(s, s.devices.hq).includes('config-register 0x2142') && /這一次開機不會讀 startup-config/.test(x('hq', 'reload', '')), 'config-register 留在 0x2142：下一次 reload 又是空白的設定');
+  boot();
+  C('hq').poll();
+  x('hq', '', 'no', '', 'enable');
+  ok(P('hq') === 'Router#' && startupConfig(s, s.devices.hq).includes('hostname HQ-RT'), '（設定沒有不見，只是沒有載入）');
+  x('hq', 'write memory');
+  ok(!startupConfig(s, s.devices.hq).includes('hostname HQ-RT'), '在空白的設定下 write memory：原本的 startup-config 就被蓋掉了');
+
+  // 過了 60 秒才按 BREAK
+  x('br', 'reload', '');
+  sim.advance(s, 90);
+  const late = C('br').sendBreak();
+  ok(!late.changed && /已經開機 90 秒/.test(late.out.join('\n')) && !s.rt.rommon.br, '開機 90 秒才按 BREAK：來不及了');
+
+  // ── Catalyst 2960：按住 Mode 按鈕 → switch: → flash_init → rename config.text → boot ──
+  x('sw', 'conf t', 'enable secret Sw-Old1', 'end', 'write memory', 'reload', '');
+  sim.advance(s, 10);
+  const sb = C('sw').sendBreak();
+  ok(sb.changed && /flash_init/.test(sb.out.join('\n')) && P('sw') === 'switch:', '2960 開機時按住 Mode 按鈕：停在 switch:');
+  ok(/permission denied/.test(x('sw', 'dir flash:')) && /done Initializing Flash/.test(x('sw', 'flash_init')) && /config\.text/.test(x('sw', 'dir flash:')), '要先 flash_init，dir flash: 才看得到 config.text');
+  ok(/Unknown cmd: confreg/.test(x('sw', 'confreg 0x2142')), '交換器的開機程式沒有 confreg');
+  x('sw', 'rename flash:config.text flash:config.old');
+  ok(ignoresStartup(s.devices.sw) && /config\.old/.test(x('sw', 'dir flash:')) && !/config\.text/.test(x('sw', 'dir flash:')), 'rename flash:config.text flash:config.old');
+  x('sw', 'boot');
+  boot();
+  C('sw').poll();
+  x('sw', '', 'no', '', 'enable');
+  ok(P('sw') === 'Switch#' && startupConfig(s, s.devices.sw) == null && /No such file/.test(x('sw', 'copy startup-config running-config')), '開機找不到 config.text：空白的設定，startup-config is not present');
+  x('sw', 'rename flash:config.old flash:config.text', '');
+  const m2 = x('sw', 'copy flash:config.text system:running-config', '');
+  ok(/bytes copied/.test(m2) && s.devices.sw.mgmt.enableSecret === 'Sw-Old1' && !ignoresStartup(s.devices.sw) && P('sw') !== 'Switch#', 'rename 改回來，再 copy flash:config.text system:running-config：設定回來了');
+  x('sw', 'conf t', 'enable secret Sw-New2', 'end', 'write memory', 'reload', '');
+  boot();
+  C('sw').poll();
+  x('sw', '', 'enable');
+  ok(C('sw').pending && C('sw').pending.secret && (x('sw', 'Sw-New2'), /#$/.test(P('sw'))), '2960 重新開機：用新的 enable secret');
+
+  // ── Catalyst 9300：SWITCH_IGNORE_STARTUP_CFG=1 ──
+  {
+    const u = makeState([makeDevice('c9300', 'c9', { name: 'CORE9' })]);
+    sim.settle(u); sim.advance(u, 30);
+    const k = mk(u);
+    k.x('c9', 'conf t', 'enable secret Nine-Old1', 'end', 'write memory', 'reload', '');
+    sim.advance(u, 30);
+    ok(k.C('c9').sendBreak().changed && k.P('c9') === 'switch:' && /rename/.test(k.x('c9', 'rename flash:config.text flash:config.old')) && !ignoresStartup(u.devices.c9), '9300 的開機程式：沒有 config.text 可以改名');
+    k.x('c9', 'SWITCH_IGNORE_STARTUP_CFG=1');
+    ok(ignoresStartup(u.devices.c9) && /SWITCH_IGNORE_STARTUP_CFG=1/.test(k.x('c9', 'set')), 'SWITCH_IGNORE_STARTUP_CFG=1');
+    k.x('c9', 'boot');
+    k.boot(600);
+    k.C('c9').poll();
+    k.x('c9', '', 'no', '', 'enable', 'copy startup-config running-config', '');
+    ok(u.devices.c9.mgmt.enableSecret === 'Nine-Old1' && runningConfig(u, u.devices.c9).includes('system ignore startupconfig switch all'), '空白開機之後 copy startup-config running-config；running-config 裡有 system ignore startupconfig switch all');
+    k.x('c9', 'conf t', 'enable secret Nine-New2', 'no system ignore startupconfig switch all', 'end', 'write memory');
+    ok(!ignoresStartup(u.devices.c9) && /% 交換器沒有 config-register/.test(k.x('c9', 'conf t', 'config-register 0x2102', 'end')), 'no system ignore startupconfig switch all：下次開機正常讀設定；交換器沒有 config-register');
+  }
+  // 程式自己開的工作階段（測試、範本、EEM）不受 Console 的登入影響
+  {
+    const plain = iosSession(() => s.devices.hq, () => s);
+    saveStartup(s.devices.hq);
+    ok(plain.prompt().endsWith('#') && plain.exec('show clock').pass === true, '沒有指定 console 的工作階段：不用登入、不會逾時');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

@@ -28,7 +28,7 @@ import { ensureFlash, IMAGES, PLATFORM, fsName, flashUsed, buildOf, installedImg
 import { hostKey, vtyMode } from '../engine/remote.js';
 import { snmpStats } from '../engine/snmp.js';
 import { portByName } from '../engine/ios.js';
-import { isIos } from '../engine/ios.js';
+import { isIos, confregOf, hex4 } from '../engine/ios.js';
 import { fmtMask } from '../engine/ip.js';
 import { nat64Rows, nat64Stats, clearNat64 } from '../engine/sim6.js';
 import { vtpCapable, vtpOf, vtpStatusLines } from '../engine/vtp.js';
@@ -1964,6 +1964,12 @@ function mlsQosLines(st, d, p) {
 }
 
 /** show version：跑的是哪一個版本、從哪一個映像檔開機 */
+/** show version 的最後一行：這一次開機用的 config-register，和下次開機要用的不一樣時括號裡寫出來 */
+function confregLine(st, d) {
+  const x = (n) => hex4(n).replace('0X', '0x');
+  const c = (st.dyn && st.dyn.clk && st.dyn.clk[d.id]) || {}, next = confregOf(d), cur = d.kind === 'router' && c.confreg != null ? c.confreg : next;
+  return `Configuration register is ${x(d.kind === 'router' ? cur : 0x102)}${d.kind === 'router' && cur !== next ? ` (will be ${x(next)} at next reload)` : ''}`;
+}
 function versionLines(st, d) {
   ensureFlash(d);
   const p = PLATFORM[d.model], fw = d.fw || {}, fs = fsName(d);
@@ -1977,7 +1983,7 @@ function versionLines(st, d) {
   return [...head, 'Technical Support: http://www.cisco.com/techsupport', '', `${host(d)} uptime is ${upText(uptimeOf(st, d))}`, 'System returned to ROM by reload',
     `System image file is "${fs}:${fw.image}"`, '', `cisco ${CATALOG[d.model].title.replace(/^Cisco /, '')} processor with 4194304K bytes of memory.`,
     `${d.ports.length} Gigabit Ethernet interfaces`, ...(d.flash ? [`${Math.round(d.flash.size / 1024)}K bytes of ${fs === 'flash' ? 'flash-simulated non-volatile configuration memory' : 'flash memory at bootflash:'}.`] : []), '',
-    'Configuration register is 0x2102', ...(p === 'cat9k' ? ['', 'Switch Ports Model              SW Version        SW Image              Mode', '------ ----- -----              ----------        ----------            ----',
+    confregLine(st, d), ...(p === 'cat9k' ? ['', 'Switch Ports Model              SW Version        SW Image              Mode', '------ ----- -----              ----------        ----------            ----',
       `*    1 ${String(d.ports.length).padEnd(5)} ${'C9300-24T'.padEnd(18)} ${(xeVer ? xeVer[1] : fw.ver).padEnd(17)} ${'CAT9K_IOSXE'.padEnd(21)} ${fw.mode === 'install' ? 'INSTALL' : 'BUNDLE'}`] : []),
     ...(d.flash ? [`（${fs} 已經用了 ${Math.round(flashUsed(d) / 1048576)} MB / ${Math.round(d.flash.size / 1048576)} MB）`] : [])];
 }
@@ -2753,7 +2759,7 @@ export const IOS_CMDS = CMDS;
 
 export function buildCli(ctx, body) {
   const { app, dev } = ctx;
-  const sess = ((app.cliSess ||= {})[dev.id] ||= iosSession(() => app.state.devices[dev.id] || dev, () => app.state));
+  const sess = ((app.cliSess ||= {})[dev.id] ||= iosSession(() => app.state.devices[dev.id] || dev, () => app.state, null, { console: true }));
   const logs = (app.termLog['cli:' + dev.id] ||= [{
     t: 'IOS 風格的 CLI。用 show 指令查看狀態；輸入 configure terminal 進入設定模式後可以直接下指令修改設定（和其他分頁改的是同一份設定）。輸入 ? 查看目前可用的指令，按 Tab 可以補齊。', c: 'dim',
   }]);
@@ -2765,13 +2771,16 @@ export function buildCli(ctx, body) {
   const draw = () => {
     out.replaceChildren(...logs.map((l) => h('div', { class: 'tl ' + (l.c || ''), text: l.t || ' ' })));
     out.scrollTop = out.scrollHeight;
-    const sec = !!(sess.pending && sess.pending.secret);
+    const sec = !!(sess.pending && sess.pending.secret), gate = !!(sess.pending && sess.pending.gate);
     promptEl.textContent = sec ? 'Password:' : sess.prompt();
     input.type = sec ? 'password' : 'text';
+    input.placeholder = gate ? (sec || sess.prompt() ? '' : '按 Enter 開始') : 'configure terminal';
   };
   const print = (t, c) => logs.push({ t, c });
 
-  const follow = () => consoleFollow(app, dev.id, 'cli:' + dev.id, print);
+  // Console 這一邊發生的事：閒置太久被登出、設備重新開機過
+  const wake = () => { const o = sess.poll(); o.forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'dim')); return o.length > 0; };
+  const follow = () => { const a = consoleFollow(app, dev.id, 'cli:' + dev.id, print), b = wake(); return a || b; };
   follow(); // 上次離開這個分頁之後，console 上出現過的訊息
   const run = (line) => {
     if (!(sess.pending && sess.pending.secret)) print(sess.prompt() + ' ' + line, 'cmd');
@@ -2784,6 +2793,12 @@ export function buildCli(ctx, body) {
     if (r.renamed) app.renderPanel(); // 設備改名或重新開機了：整個面板要跟著更新
     else draw();
   };
+  // BREAK：開機的前 60 秒按下去，會停在 ROMMON（交換器是按住 Mode 按鈕，停在 switch:）。密碼復原從這裡開始
+  const sendBreak = () => {
+    const r = sess.sendBreak();
+    r.out.forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'dim'));
+    if (r.changed) { ctx.commit(false); app.renderPanel(); } else draw();
+  };
   // 在別的地方發生的事（介面斷線、debug 的輸出）也會出現在 console 上
   app.refreshers.push(() => { if (follow()) draw(); });
   input.addEventListener('keydown', (e) => {
@@ -2794,6 +2809,8 @@ export function buildCli(ctx, body) {
       if (!line && !sess.pending) return; // reload 的 [confirm] 可以直接按 Enter
       if (!(sess.pending && sess.pending.secret)) { hist.push(line); hi = hist.length; } // 密碼不留在歷史紀錄裡
       run(line);
+    } else if ((e.key === 'Pause' || e.key === 'Cancel' || e.key === 'Break') && e.ctrlKey) {
+      e.preventDefault(); sendBreak(); // Ctrl+Break：終端機程式送出 BREAK 訊號
     } else if (e.key === 'Tab') {
       // Tab 補齊：只有一個候選就補完，有好幾個就列出來
       e.preventDefault();
@@ -2820,7 +2837,9 @@ export function buildCli(ctx, body) {
   });
   const quick = ['show running-config', 'show ip interface brief', dev.routing ? 'show ip route' : 'show vlan brief', 'configure terminal', 'end'];
   body.append(h('div', { class: 'term', onclick: () => input.focus() }, out, h('div', { class: 'term-line' }, promptEl, input)),
-    h('div', { class: 'chips' }, quick.map((x) => h('button', { class: 'chip btnchip', type: 'button', text: x, onclick: () => { hist.push(x); hi = hist.length; run(x); input.focus(); } }))));
+    h('div', { class: 'chips' }, quick.map((x) => h('button', { class: 'chip btnchip', type: 'button', text: x, onclick: () => { hist.push(x); hi = hist.length; run(x); input.focus(); } })),
+      ctx.live(() => ((app.state.rt.booting || {})[dev.id] > 0 && !(app.state.rt.rommon || {})[dev.id]
+        ? h('button', { class: 'chip btnchip brk', type: 'button', title: '開機的前 60 秒內送出 BREAK（Ctrl+Break），設備會停在開機程式：忘記密碼時從這裡開始復原', text: dev.kind === 'router' ? '送出 BREAK' : '按住 Mode 按鈕', onclick: () => { sendBreak(); input.focus(); } }) : null))));
   draw();
   setTimeout(() => input.focus(), 30);
 }
