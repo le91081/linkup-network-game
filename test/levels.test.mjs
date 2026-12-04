@@ -4853,7 +4853,7 @@ console.log('\n時間型 ACL（time-range）與 archive 的 time-period');
   ok(/time-range entry: LUNCH \(inactive\)\n   periodic weekdays 12:00 to 13:00\n   used in: IP ACL entry/.test(R('show time-range')), 'show time-range：LUNCH、periodic、用在 ACL');
   ok(/10 permit tcp any host 198\.51\.100\.50 eq 443 time-range LUNCH \(inactive\)/.test(R('show access-lists')), 'show access-lists：時段外標 (inactive)');
   ok(/^time-range LUNCH\n periodic weekdays 12:00 to 13:00$/m.test(runningConfig(s, s.devices.rt).join('\n')) && / permit tcp any host 198\.51\.100\.50 eq 443 time-range LUNCH/.test(runningConfig(s, s.devices.rt).join('\n')), 'running-config：time-range 區塊與規則後面的 time-range');
-  ok(/結束時間要比開始時間晚/.test(R('configure terminal', 'time-range X', 'periodic daily 13:00 to 12:00', 'end')) && /看不懂「someday」/.test(R('configure terminal', 'time-range X', 'periodic someday 1:00 to 2:00', 'end')) && /只支援 periodic/.test(R('configure terminal', 'time-range X', 'absolute start 08:00 1 Jan 2026', 'end')), 'periodic 的錯誤：時間顛倒、看不懂的星期、absolute');
+  ok(/結束時間要比開始時間晚/.test(R('configure terminal', 'time-range X', 'periodic daily 13:00 to 12:00', 'end')) && /看不懂「someday」/.test(R('configure terminal', 'time-range X', 'periodic someday 1:00 to 2:00', 'end')), 'periodic 的錯誤：時間顛倒、看不懂的星期');
   // 台北 12:30（UTC 04:30）：還沒設時區，規則不生效；設了時區之後生效
   advance(s, 3.5 * 3600); recomputeNow(s);
   ok(/UTC/.test(R('show clock')) && /LUNCH \(inactive\)/.test(R('show time-range')), '台北 12:30：路由器是 UTC 04:30，LUNCH 還是 inactive');
@@ -4862,6 +4862,38 @@ console.log('\n時間型 ACL（time-range）與 archive 的 time-period');
   ok(transact(s, 'pc', { proto: 'tcp', dst: parseIp('198.51.100.50'), dport: 443, quiet: true }).ok, '午休時段：影音網站打得開');
   advance(s, 3600); recomputeNow(s);
   ok(/LUNCH \(inactive\)/.test(R('show time-range')) && !transact(s, 'pc', { proto: 'tcp', dst: parseIp('198.51.100.50'), dport: 443, quiet: true }).ok, '13:30：時段一過自動失效（排了一次重算）');
+  // absolute：一段固定的日期時間（設備自己的時區）。這時候設備上是 2026-01-05 13:28
+  ok(/用法：absolute/.test(R('configure terminal', 'time-range PROMO', 'absolute', 'end')) && /April 沒有 31 日/.test(R('configure terminal', 'time-range PROMO', 'absolute start 8:00 31 April 2026', 'end'))
+    && /結束時間要比開始時間晚/.test(R('configure terminal', 'time-range PROMO', 'absolute start 8:00 2 Jan 2026 end 8:00 1 Jan 2026', 'end')), 'absolute 的錯誤：沒有參數、不存在的日期、結束比開始早');
+  R('configure terminal', 'time-range PROMO', 'absolute start 14:00 5 Jan 2026 end 15:00 5 Jan 2026', 'exit', 'ip access-list extended LAN-IN', '5 permit tcp any host 198.51.100.50 eq 443 time-range PROMO', 'end');
+  const web = () => transact(s, 'pc', { proto: 'tcp', dst: parseIp('198.51.100.50'), dport: 443, quiet: true }).ok;
+  ok(/time-range entry: PROMO \(inactive\)\n   absolute start 14:00 05 January 2026 end 15:00 05 January 2026\n   used in: IP ACL entry/.test(R('show time-range')) && !web()
+    && /^time-range PROMO\n absolute start 14:00 05 January 2026 end 15:00 05 January 2026$/m.test(runningConfig(s, s.devices.rt).join('\n')), 'absolute start … end …：還沒到開始的時間，inactive；show time-range 與 running-config 都看得到');
+  advance(s, 35 * 60); recomputeNow(s);
+  ok(/PROMO \(active\)/.test(R('show time-range')) && web(), '14:03：到了開始的時間，自動生效（排了一次重算）');
+  advance(s, 3600); recomputeNow(s);
+  ok(/PROMO \(inactive\)/.test(R('show time-range')) && !web(), '15:03：過了結束的時間，自動失效');
+  // 只寫 end、再加上 periodic：periodic 只在 absolute 的期間裡才算
+  R('configure terminal', 'time-range PROMO', 'absolute end 18:00 5 Jan 2026', 'periodic daily 16:00 to 17:00', 'end');
+  const rcp = runningConfig(s, s.devices.rt).join('\n');
+  ok(/^time-range PROMO\n absolute end 18:00 05 January 2026\n periodic daily 16:00 to 17:00$/m.test(rcp) && !/absolute start/.test(rcp) && /PROMO \(inactive\)/.test(R('show time-range')), '再下一次 absolute 是換掉原本那一條；absolute 加 periodic：15:03 不在 periodic 的時段裡');
+  advance(s, 3600); recomputeNow(s);
+  ok(/PROMO \(active\)/.test(R('show time-range')) && web(), '16:03：在 absolute 的期間裡、也在 periodic 的時段裡');
+  advance(s, 86400); recomputeNow(s);
+  ok(/PROMO \(inactive\)/.test(R('show time-range')) && !web(), '隔天 16:03：periodic 的時段到了，但已經過了 absolute 的 end，不生效');
+  ok(/這個 time-range 沒有 absolute/.test(R('configure terminal', 'time-range LUNCH', 'no absolute', 'end')) && (R('configure terminal', 'time-range PROMO', 'no absolute', 'end'), /PROMO \(active\)/.test(R('show time-range'))), 'no absolute：只剩 periodic，隔天同一個時段又生效');
+  R('configure terminal', 'no time-range PROMO', 'ip access-list extended LAN-IN', 'no 5', 'end');
+  // 設定面板用的 addRangeLine：和 CLI 寫的是同一份
+  {
+    const { addRangeLine, rangeActive } = await import('../src/engine/timerange.js');
+    const d = s.devices.rt;
+    ok(/開頭要寫 absolute 或 periodic/.test(addRangeLine(d, 'GUI', 'weekdays 9:00 to 18:00')) && /時間要寫成 hh:mm/.test(addRangeLine(d, 'GUI', 'periodic daily 9 to 18')) && /結束時間要比開始時間晚/.test(addRangeLine(d, 'GUI', 'absolute start 8:00 2 Jan 2026 end 8:00 1 Jan 2026')),
+      'addRangeLine：開頭不是 absolute / periodic、時間格式不對、結束比開始早都回錯誤訊息');
+    ok(addRangeLine(d, 'GUI', 'periodic daily 0:00 to 23:59') === null && addRangeLine(d, 'GUI', 'periodic  daily 0:00 to 23:59') === null && addRangeLine(d, 'GUI', 'absolute end 8:00 1 Jan 2027') === null && addRangeLine(d, 'GUI', 'absolute start 8:00 1 Jan 2030') === null
+      && d.timeRanges.GUI.length === 2 && d.timeRanges.GUI[0].abs && /^time-range GUI\n absolute start 08:00 01 January 2030\n periodic daily 0:00 to 23:59$/m.test(runningConfig(s, d).join('\n')) && !rangeActive(s, d, 'GUI'),
+    'addRangeLine：一樣的 periodic 不重複加，absolute 換掉原本那一條；running-config 與 CLI 下的一樣');
+    delete d.timeRanges.GUI;
+  }
   // archive time-period：每 10 分鐘自動封存一份
   R('configure terminal', 'archive', 'path flash:arch', 'time-period 10', 'end');
   advance(s, 25 * 60); recomputeNow(s);

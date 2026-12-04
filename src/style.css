@@ -1232,6 +1232,29 @@ table.ipplan td { padding: 5px 8px; border-top: 1px solid var(--line); white-spa
 .acl-h { flex-wrap: wrap; row-gap: 2px; }
 .acl-h em { order: 3; flex-basis: 100%; margin-right: 0; }
 .acl-h .btn { margin-left: auto; }
+.acl-h .acl-btns { display: flex; gap: 6px; margin-left: auto; }
+.acl-h .acl-btns .btn { margin-left: 0; }
+/* ACL 規則的進階（established、reflect、time-range）：收起來的時候標題列寫出目前的設定 */
+.acl-adv { padding-left: 21px; }
+.acl-adv > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin: 0; font-size: 11.5px; }
+.acl-adv > summary::before { content: '▸'; color: var(--faint); }
+.acl-adv[open] > summary::before { content: '▾'; }
+.acl-adv > summary .mono { color: var(--text); font-size: 11.5px; overflow-wrap: anywhere; }
+.acl-adv > summary .live { flex-direction: row; margin-left: auto; }
+.acl-adv[open] { display: flex; flex-direction: column; gap: 7px; }
+.acl-adv .switch { font-size: 12px; }
+.acl-l2.note > .live { gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+/* 時段 (time-range) */
+.tr-box { display: flex; flex-direction: column; gap: 5px; padding: 7px; border-radius: 10px; background: rgba(6, 10, 22, 0.4); }
+.tr-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 12px; }
+.tr-h > .live { flex-direction: row; }
+.tr-h > .mini { margin-left: auto; }
+.tr-line { display: flex; align-items: center; gap: 6px; padding-left: 8px; font-size: 12px; }
+.tr-line > .mono { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.tr-add { display: flex; flex-wrap: wrap; gap: 5px; }
+.tr-add > .inp { flex: 1 1 150px; min-width: 0; height: 30px; font-size: 12px; }
+.tr-add > .inp.sel { flex: 0 1 auto; }
+.tr-add.new { margin-top: 2px; }
 /* 路由表：位址不斷開；面板窄的時候「下一站」換到第二行 */
 .rrow > b.mono, .rrow > span.mono { white-space: nowrap; overflow-wrap: normal; }
 @container pbody (max-width: 519px) {

@@ -19,6 +19,8 @@ import { ctsUsed } from '../engine/cts.js';
 import { airOf, visibleSsids, WIFI_SEC, isBridgePort, hitsOf, P1, accessOf, portfastOn, macRows, clearMac, macAgeOf, saInfo, fmtDur, isTrunk, dtpSpeaker, WALL_MATS, errdisRows, bouncePort, ERR_CAUSES, ERR_RECOVERY_DEFAULT, CH5, DFS, blockOf, CH6, on6, has6, portalPending, portalAccept, transact } from '../engine/sim.js';
 import { cdpCfg, lldpCfg, portNd, setPortNd, neighbors, speaksCdp, speaksLldp } from '../engine/disc.js';
 import { ntpInfo, deviceTime, plainStamp, logRows, clearLog, syslogStats, NTP_POLL } from '../engine/ops.js';
+import { rangeActive, rangeLine, addRangeLine } from '../engine/timerange.js';
+import { reflexLists, REFLEX_TIMEOUT } from '../engine/reflex.js';
 import * as M from './panel-more.js';
 import * as L2 from './panel-l2sec.js';
 import * as OPS from './panel-ops.js';
@@ -602,43 +604,131 @@ export function mgmtTab(ctx, body) {
 
 // ───────────────────────── 路由器：ACL ─────────────────────────
 
+const isAclName = (v) => /^[A-Za-z][\w-]*$/.test(v);
+// 使用者自己展開過的「進階」（重畫之後還是開著）、每個時段正在加哪一種（periodic / absolute）
+const advOpen = new WeakSet(), trKind = new Map();
+const aclRules = (dev) => dev.ifaces.flatMap((i) => [...(i.aclIn || []), ...(i.aclOut || [])]);
+
+/**
+ * 一條規則的進階設定：established、reflect（Reflexive ACL）、time-range。和 CLI 寫的是同一份（r.established、r.reflect、r.rtimeout、r.tr）；
+ * 收起來的時候標題列直接寫出目前的設定
+ */
+function aclAdv(ctx, r) {
+  const { dev } = ctx;
+  const ranges = Object.keys(dev.timeRanges || {});
+  const set = [r.established ? 'established' : '', r.reflect ? `reflect ${r.reflect}${r.rtimeout ? ' timeout ' + r.rtimeout : ''}` : '', r.tr ? `time-range ${r.tr}` : ''].filter(Boolean);
+  const off = () => r.tr && !rangeActive(ctx.state, dev, r.tr);
+  return h('details', { class: 'api-tpl acl-adv', open: advOpen.has(r), ontoggle: (e) => { if (e.target.open) advOpen.add(r); else advOpen.delete(r); } },
+    h('summary', {}, h('span', { text: '進階' }), set.length ? h('span', { class: 'mono', text: set.join(' ') }) : h('span', { class: 'muted', text: 'established、reflect、time-range' }),
+      r.tr ? ctx.live(() => h('span', { class: 'hits' + (off() ? '' : ' hot'), text: off() ? '現在不生效' : '生效中' })) : null),
+    r.proto === 'tcp' && h('div', { class: 'toggles' }, toggle(ctx, () => r.established, (v) => { if (v) r.established = true; else delete r.established; },
+      'established：只比對連線的回應（有 ACK 或 RST 的 TCP），主動連進來的 SYN 不算', { rerender: true })),
+    r.action === 'permit' && grid2(
+      field('reflect（名稱）', inp(ctx, () => r.reflect || '', (v) => { if (isAclName(v)) r.reflect = v; else { delete r.reflect; delete r.rtimeout; } }, { ph: '例如 MIRROR', check: isAclName, rerender: true })),
+      r.reflect ? field('timeout（秒）', inp(ctx, () => r.rtimeout || '', (v) => { if (/^\d+$/.test(v) && +v >= 1) r.rtimeout = +v; else delete r.rtimeout; }, { ph: `預設 ${+dev.reflexTimeout || REFLEX_TIMEOUT}`, check: isNum(1, 2147483), rerender: true })) : null),
+    r.action === 'permit' && h('span', { class: 'f-hint', text: r.reflect
+      ? `Reflexive ACL：符合這一條的封包離開時，記下一筆位址與埠反過來的暫時規則；另一個方向的 ACL 要有 evaluate ${r.reflect} 才會比對它。暫時規則沒有再用到，過了 timeout 就消失。`
+      : 'reflect：填了名稱，符合這一條的封包離開時會記下一筆反過來的暫時規則（Reflexive ACL），TCP、UDP、ICMP 都可以。' }),
+    field('time-range（時段）', sel(ctx, () => r.tr || '', (v) => { if (v) r.tr = v; else delete r.tr; },
+      [['', '隨時都生效'], ...ranges.map((n) => [n, n]), ...(r.tr && !ranges.includes(r.tr) ? [[r.tr, `${r.tr}（沒有這個時段：這一條不會生效）`]] : [])], { rerender: true }),
+    ranges.length ? null : '還沒有任何時段：先在這一頁最下面的「時段 (time-range)」新增一個'));
+}
+
+/** ACL 用的時段 (time-range)：規則的 time-range <名稱> 指的是這裡的時段；看的是這台設備自己的時鐘與時區 */
+function timeRangeCard(ctx) {
+  const { dev } = ctx;
+  const tr = dev.timeRanges || {}, names = Object.keys(tr);
+  const used = new Set(aclRules(dev).map((r) => r.tr).filter(Boolean));
+  const name = h('input', { class: 'inp mono', placeholder: '新時段的名稱，例如 WORK', spellcheck: 'false', autocomplete: 'off' });
+  const add = () => {
+    const n = name.value.trim();
+    if (!isAclName(n)) return toast('時段的名稱用英文字母開頭，只能有英文、數字、- 和 _', 'warn');
+    if (tr[n]) return toast(`已經有 ${n} 這個時段`, 'warn');
+    (dev.timeRanges ||= {})[n] = [];
+    ctx.commit(true);
+  };
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
+  const lineAdd = (n) => {
+    const kind = trKind.get(dev.id + '/' + n) || 'periodic';
+    const el = h('input', { class: 'inp mono', placeholder: kind === 'periodic' ? 'weekdays 9:00 to 18:00' : 'start 8:00 1 January 2026 end 18:00 31 March 2026', spellcheck: 'false', autocomplete: 'off' });
+    const go = () => {
+      const v = el.value.trim();
+      if (!v) return;
+      const e = addRangeLine(dev, n, kind + ' ' + v);
+      if (e) { el.classList.add('bad'); toast(e, 'warn', 6000); } else ctx.commit(true);
+    };
+    el.addEventListener('input', () => el.classList.remove('bad'));
+    el.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    return h('div', { class: 'tr-add' },
+      sel(ctx, () => kind, (v) => { trKind.set(dev.id + '/' + n, v); }, [['periodic', 'periodic（每週固定的時間）'], ['absolute', 'absolute（一段固定的日期）']], { rerender: true }),
+      el, button('加入', { small: true, onclick: go }));
+  };
+  return h('div', { class: 'card' },
+    cardHead('時段 (time-range)', ctx.live(() => { const s = plainStamp(ctx.state, dev); return h('span', { class: 'mono muted', title: '這台設備自己的時間：time-range 看的是它，不是你手錶上的時間', text: `${s.day} ${s.date} ${s.time.slice(0, 5)}` }); })),
+    h('p', { class: 'tip', text: '規則掛上時段之後，只有在時段裡才會比對。時間看的是設備自己的時鐘與時區：沒有對時、沒有設 clock timezone 的設備，時段會在錯的時間生效。absolute 是一段固定的日期時間（一個時段最多一條），periodic 是每週固定的時間；兩種都有的時候，periodic 只在 absolute 的期間裡才算。' }),
+    names.map((n) => {
+      const l = tr[n], rows = [...l.filter((p) => p.abs), ...l.filter((p) => !p.abs)];
+      return h('div', { class: 'tr-box' },
+        h('div', { class: 'tr-h' }, h('b', { class: 'mono', text: n }),
+          ctx.live(() => (rangeActive(ctx.state, dev, n) ? badge('on', '生效中') : badge('off', l.length ? '現在不在時段裡' : '還沒有任何時間'))),
+          h('span', { class: 'muted', text: used.has(n) ? '有規則在用' : '沒有規則在用' }),
+          del(() => { delete tr[n]; if (!Object.keys(tr).length) delete dev.timeRanges; ctx.commit(true); }, '刪除這個時段')),
+        rows.map((p) => h('div', { class: 'tr-line' }, h('span', { class: 'mono', text: rangeLine(p) }), del(() => { tr[n] = tr[n].filter((x) => x !== p); ctx.commit(true); }, '拿掉這一行'))),
+        lineAdd(n));
+    }),
+    h('div', { class: 'tr-add new' }, name, button('新增時段', { ic: 'plus', small: true, onclick: add })));
+}
+
 export function aclTab(ctx, body) {
   const { dev } = ctx;
-  body.append(h('p', { class: 'tip', text: 'ACL 由上往下比對，第一條符合的規則決定放行或拒絕。只要清單裡有規則，最後就隱含一條「全部拒絕」。ACL 不記錄連線狀態，回程封包也會被檢查。' }));
+  body.append(h('p', { class: 'tip', text: 'ACL 由上往下比對，第一條符合的規則決定放行或拒絕。只要清單裡有規則，最後就隱含一條「全部拒絕」。ACL 不記錄連線狀態，回程封包也會被檢查：要讓「自己這邊先連出去的回應」進得來，用進階裡的 established（只有 TCP）或 reflect 加 evaluate（Reflexive ACL）。' }));
   const zc = zbfCard(ctx);
   if (zc) body.append(zc);
+  // 這台設備上所有 reflect 的名稱：evaluate 只能挑這些
+  const reflects = [...new Set(aclRules(dev).map((r) => r.reflect).filter(Boolean))];
   for (const i of dev.ifaces) {
     const card = h('div', { class: 'card' }, cardHead(i.label, ctx.live(() => h('span', { class: 'mono muted', text: i.rt.ip != null ? `${fmtIp(i.rt.ip)}/${i.rt.bits}` : '未設定 IP' }))));
     for (const [key, title] of [['aclIn', '進入方向 (in)'], ['aclOut', '離開方向 (out)']]) {
       const list = (i[key] ||= []);
       card.append(h('div', { class: 'acl-h' }, h('span', { text: title }), h('em', { text: key === 'aclIn' ? '從這個介面進來的封包' : '準備從這個介面出去的封包' }),
-        button('新增', { ic: 'plus', small: true, onclick: () => { list.push({ action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' }); ctx.commit(true); } })));
+        h('span', { class: 'acl-btns' },
+          reflects.length ? button('evaluate', { ic: 'plus', small: true, title: 'Reflexive ACL：加一條 evaluate，比對 reflect 記下的暫時規則', onclick: () => { list.push({ action: 'evaluate', proto: 'ip', src: 'any', dst: 'any', port: '', evaluate: reflects[0] }); ctx.commit(true); } }) : null,
+          button('新增', { ic: 'plus', small: true, onclick: () => { list.push({ action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' }); ctx.commit(true); } }))));
       list.forEach((r, n) => {
         const up = h('button', { class: 'mini', type: 'button', title: '上移', disabled: n === 0, onclick: () => { list.splice(n - 1, 0, list.splice(n, 1)[0]); ctx.commit(true); } }, icon('up', 14));
-        // Reflexive ACL 的 evaluate：只能從 CLI 設定，這裡只列出來
+        // Reflexive ACL 的 evaluate：比對某一個 reflect 記下的暫時規則
         if (r.evaluate) {
+          const names = [...new Set([...reflects, r.evaluate])];
           card.append(h('div', { class: 'acl-row permit' },
-            h('div', { class: 'acl-l1 ev' }, h('span', { class: 'pno', text: n + 1 }), h('span', { class: 'mono', text: `evaluate ${r.evaluate}` }), up, del(() => { list.splice(n, 1); ctx.commit(true); })),
-            h('div', { class: 'acl-l2 note' }, h('span', { class: 'muted', text: `Reflexive ACL：比對 reflect ${r.evaluate} 記下的暫時規則（自己這邊先送出去的連線的回應）` }), hitBadge(ctx, r))));
+            h('div', { class: 'acl-l1 ev' }, h('span', { class: 'pno', text: n + 1 }),
+              sel(ctx, () => r.evaluate, (v) => { r.evaluate = v; }, names.map((x) => [x, `evaluate ${x}${reflects.includes(x) ? '' : '（沒有對應的 reflect）'}`]), { rerender: true }),
+              up, del(() => { list.splice(n, 1); ctx.commit(true); })),
+            h('div', { class: 'acl-l2 note' }, ctx.live(() => {
+              const rows = (reflexLists(ctx.state, dev).find((x) => x.name === r.evaluate) || { rows: [] }).rows;
+              const ph = (ip, p) => fmtIp(ip) + (p != null ? ':' + p : '');
+              return [h('span', { class: 'muted', text: rows.length ? `暫時規則 ${rows.length} 筆（自己這邊先送出去的連線的回應）：` : `Reflexive ACL：比對 reflect ${r.evaluate} 記下的暫時規則。現在一筆都沒有，要有封包符合 reflect 的那一條離開才會出現。` }),
+                ...rows.slice(0, 4).map((e) => h('span', { class: 'mono muted', text: `permit ${e.proto} ${ph(e.src, e.sport)} → ${ph(e.dst, e.dport)}（剩 ${e.left} 秒）` })),
+                rows.length > 4 ? h('span', { class: 'muted', text: `…還有 ${rows.length - 4} 筆（show access-lists 看得到全部）` }) : null];
+            }), hitBadge(ctx, r))));
           return;
         }
         card.append(h('div', { class: 'acl-row ' + r.action },
           h('div', { class: 'acl-l1' + (r.proto === 'icmp' ? ' icmp' : '') }, h('span', { class: 'pno', text: n + 1 }),
-            sel(ctx, ...bind(r, 'action'), [['permit', '允許 permit'], ['deny', '拒絕 deny']], { rerender: true }),
-            sel(ctx, () => r.proto, (v) => { r.proto = v; if (v !== 'icmp') delete r.icmp; if (v !== 'tcp' && v !== 'udp') r.port = ''; }, [['ip', 'ip（全部）'], ['tcp', 'tcp'], ['udp', 'udp'], ['icmp', 'icmp']], { rerender: true }),
+            sel(ctx, () => r.action, (v) => { r.action = v; if (v !== 'permit') { delete r.reflect; delete r.rtimeout; } }, [['permit', '允許 permit'], ['deny', '拒絕 deny']], { rerender: true }),
+            sel(ctx, () => r.proto, (v) => { r.proto = v; if (v !== 'icmp') delete r.icmp; if (v !== 'tcp' && v !== 'udp') r.port = ''; if (v !== 'tcp') delete r.established; }, [['ip', 'ip（全部）'], ['tcp', 'tcp'], ['udp', 'udp'], ['icmp', 'icmp']], { rerender: true }),
             r.proto === 'icmp' ? sel(ctx, () => r.icmp || '', (v) => { if (v) r.icmp = v; else delete r.icmp; }, [['', '全部類型'], ...ICMP_TYPES.map((t) => [t, t])])
               : inp(ctx, ...bind(r, 'port'), { ph: '埠', check: isPortNo, w: '58px' }),
-            h('button', { class: 'mini', type: 'button', title: '上移', disabled: n === 0, onclick: () => { list.splice(n - 1, 0, list.splice(n, 1)[0]); ctx.commit(true); } }, icon('up', 14)),
-            del(() => { list.splice(n, 1); ctx.commit(true); })),
+            up, del(() => { list.splice(n, 1); ctx.commit(true); })),
           h('div', { class: 'acl-l2' },
             inp(ctx, ...bind(r, 'src'), { ph: '來源：any 或 10.0.20.0/24', check: isAddr }), h('span', { text: '→' }),
             inp(ctx, ...bind(r, 'dst'), { ph: '目的：any 或 10.0.30.10', check: isAddr }), hitBadge(ctx, r)),
-          (r.reflect || r.established) && h('div', { class: 'acl-l2 note' }, h('span', { class: 'muted mono', text: [r.established ? 'established（只比對有 ACK 的 TCP）' : '', r.reflect ? `reflect ${r.reflect}${r.rtimeout ? ' timeout ' + r.rtimeout : ''}（離開時記下反過來的暫時規則）` : ''].filter(Boolean).join('　') }))));
+          aclAdv(ctx, r)));
       });
       if (list.length) card.append(h('div', { class: 'acl-deny', text: '（隱含）拒絕 ip any → any' }));
     }
     body.append(card);
   }
+  body.append(timeRangeCard(ctx));
   acl6Cards(ctx, body);
 }
 

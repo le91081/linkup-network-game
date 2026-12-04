@@ -59,7 +59,7 @@ function parseStub(rest) {
 }
 /** running-config 裡的 eigrp stub 那一行（IOS 連預設的選項也印出來） */
 const stubLine = (st) => `eigrp stub${st.recv ? ' receive-only' : ['conn', 'static', 'sum', 'redist'].filter((k) => st[k]).map((k) => ' ' + { conn: 'connected', static: 'static', sum: 'summary', redist: 'redistributed' }[k]).join('')}`;
-import { parsePeriodic } from './timespec.js';
+import { parsePeriodic, addRangeLine, rangeLine } from './timespec.js';
 import { vlanNums, vlanText } from './stpcfg.js';
 const classBitsOf = (ip) => (ip == null ? null : (ip >>> 24) < 128 ? 8 : (ip >>> 24) < 192 ? 16 : 24);
 /** ip rip send / receive version 後面的「1」「2」「1 2」 */
@@ -4790,13 +4790,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       ['show pending', () => undefined],
     ],
     trange: [
-      ['periodic <...>', ([rest]) => {
-        const p = parsePeriodic(String(rest).split(/\s+/));
-        if (typeof p === 'string') return err(p);
-        const l = dev().timeRanges[S.cur];
-        if (!l.some((x) => x.text === p.text)) l.push(p);
-        return undefined;
-      }],
+      ['periodic <...>', ([rest]) => { const e = addRangeLine(dev(), S.cur, 'periodic ' + rest); return e ? err(e) : undefined; }],
       ['no periodic <...>', ([rest]) => {
         const p = parsePeriodic(String(rest).split(/\s+/));
         if (typeof p === 'string') return err(p);
@@ -4804,7 +4798,10 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
         tr[S.cur] = tr[S.cur].filter((x) => x.text !== p.text);
         return tr[S.cur].length < n ? undefined : err('沒有這一條 periodic');
       }],
-      ['absolute [...]', () => err('這個模擬的 time-range 只支援 periodic（每週固定的時段）')],
+      // absolute：一段固定的日期時間，一個 time-range 最多一條（再下一次是換掉）
+      ['absolute <...>', ([rest]) => { const e = addRangeLine(dev(), S.cur, 'absolute ' + rest); return e ? err(e) : undefined; }],
+      ['absolute', () => err('用法：absolute [start <hh:mm> <日> <月份> <年>] [end <hh:mm> <日> <月份> <年>]')],
+      ['no absolute [...]', () => { const tr = dev().timeRanges, n = tr[S.cur].length; tr[S.cur] = tr[S.cur].filter((x) => !x.abs); return tr[S.cur].length < n ? undefined : err('這個 time-range 沒有 absolute'); }],
     ],
     rip: [
       ['version <v>', ([v]) => (v === '1' || v === '2' ? void (dev().rip.ver = +v) : err('version 1 或 version 2'))],
@@ -6721,7 +6718,7 @@ export function runningConfig(state, dev) {
     if (+nt[keys[0]] > 0) o.push(`ip nat translation ${name} ${+nt[keys[0]]}`);
   }
   if (out.some((i) => natList(i) === '1') && !(dev.aclDefs || {})['1']) o.push('access-list 1 permit any');
-  for (const [n, l] of Object.entries(dev.timeRanges || {})) o.push('!', `time-range ${n}`, ...l.map((p) => ` periodic ${p.text}`));
+  for (const [n, l] of Object.entries(dev.timeRanges || {})) o.push('!', `time-range ${n}`, ...[...l.filter((p) => p.abs), ...l.filter((p) => !p.abs)].map((p) => ' ' + rangeLine(p)));
   if (+dev.reflexTimeout) o.push(`ip reflexive-list timeout ${+dev.reflexTimeout}`);
   if (dev.mcastRouting) o.push(PLATFORM[dev.model] === 'isr4300' || PLATFORM[dev.model] === 'cat9k' ? 'ip multicast-routing distributed' : 'ip multicast-routing');
   if (dev.pimRp) o.push(`ip pim rp-address ${dev.pimRp}`);
