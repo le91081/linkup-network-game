@@ -10819,6 +10819,190 @@ console.log('\nMAC 位址表決定訊框送到哪裡（靜態項目指錯埠、�
   }
 }
 
+console.log('\nSTP 照 BPDU 跑：傳統的 PVST+（listening / learning、max age）、根橋的計時器、UplinkFast / BackboneFast');
+{
+  const wire = await import('../src/engine/wire.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  // 這裡的指令打完只重算、不讓時間往前走（settle 會把計時器一路跑完）
+  const cli = (s, id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) { const r = iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); if (r.changed) recomputeNow(s); } return out.join('\n'); }; };
+  const SW = ['sw-c', 'sw-a', 'sw-b'], SRV = '192.168.1.10';
+  const rc = (s, id) => [].concat(runningConfig(s, s.devices[id])).join('\n') + '\n';
+  // 三角形：SW-C（根橋）Gi0/9 — SW-A Gi0/9、SW-C Gi0/10 — SW-B Gi0/9、SW-A Gi0/10 — SW-B Gi0/10（SW-B 的 Gi0/10 是備援）；伺服器在 SW-C、PC-A 在 SW-A、PC-B 在 SW-B
+  const start = (mode, extra) => {
+    const lv = LEVELS.find((x) => x.id === 'l23'), s = lv.setup(); lv.solve(s); settle(s);
+    for (const id of SW) cli(s, id)('enable', 'configure terminal', ...(mode ? ['spanning-tree mode ' + mode] : []), ...((extra && (extra[id] || extra.all)) || []), 'end');
+    settle(s);
+    return s;
+  };
+  const cut = (s, a, b) => { s.cables = s.cables.filter((c) => !((c.a.dev === a && c.b.dev === b) || (c.a.dev === b && c.b.dev === a))); recomputeNow(s); };
+  const ping = (s, a) => transact(s, a, { proto: 'icmp', dst: parseIp(SRV) });
+  const row = (s, id, pid) => (cli(s, id)('enable', 'show spanning-tree').split('\n').find((l) => l.startsWith(pid + ' ')) || '').replace(/ +/g, ' ').trim();
+  const tr = (s, id, pid) => s.devices[id].rt.stp.trans[pid + '|1'];
+
+  // ── Rapid PVST+（預設）：備援的埠馬上接手 ──
+  {
+    const s = start();
+    ok(/^spanning-tree mode rapid-pvst$/m.test(rc(s, 'sw-b')) && row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Altn BLK P2p' && /protocol rstp/.test(cli(s, 'sw-b')('show spanning-tree')), '預設是 Rapid PVST+：SW-B 的 Gi0/10 是 Altn BLK');
+    cut(s, 'sw-c', 'sw-b');
+    ok(ping(s, 'pc-b').ok && row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Root FWD P2p' && !s.rt.pending.some((p) => p.kind === 'stp'), 'Rapid PVST+：Root Port 那條線斷了，備援的埠馬上變成 Root FWD，PC-B 不用等');
+  }
+
+  // ── spanning-tree mode pvst：換模式會讓每個埠重新走一次 STP ──
+  {
+    const s = start();
+    const out = cli(s, 'sw-b')('enable', 'configure terminal', 'spanning-tree mode pvst', 'end');
+    const w = s.devices['sw-b'].rt.wait, r0 = ping(s, 'pc-b');
+    ok(!/%/.test(out) && /^spanning-tree mode pvst$/m.test(rc(s, 'sw-b')) && w['Gi0/9'] === 30 && w['Gi0/10'] === 30 && !r0.ok && /listening/.test(r0.reason),
+      'spanning-tree mode pvst：running-config 印 pvst；STP 用新的模式重新開始，交換器之間的埠要走 listening、learning 共 30 秒');
+    ok(row(s, 'sw-b', 'Gi0/9') === 'Gi0/9 Root LSN P2p' && /protocol ieee/.test(cli(s, 'sw-b')('show spanning-tree')) && /Switch is in pvst mode/.test(cli(s, 'sw-b')('show spanning-tree summary')) && /executing the ieee compatible/.test(cli(s, 'sw-b')('show spanning-tree detail')),
+      'show spanning-tree：protocol ieee、Root 埠是 LSN；summary 是 pvst mode；detail 是 ieee compatible');
+    advance(s, 16);
+    ok(row(s, 'sw-b', 'Gi0/9') === 'Gi0/9 Root LRN P2p' && !ping(s, 'pc-b').ok, '16 秒後：learning（還不轉送）');
+    advance(s, 14);
+    ok(row(s, 'sw-b', 'Gi0/9') === 'Gi0/9 Root FWD P2p' && ping(s, 'pc-b').ok, '30 秒後：forwarding，PC-B 通了');
+    // 對面（還是 Rapid PVST+ 的 SW-C、SW-A）看到的是傳統 STP 的鄰居
+    ok(row(s, 'sw-c', 'Gi0/10') === 'Gi0/10 Desg FWD P2p Peer(STP)' && row(s, 'sw-c', 'Gi0/9') === 'Gi0/9 Desg FWD P2p', 'Rapid PVST+ 的交換器：對面是傳統 STP 的埠顯示 P2p Peer(STP)');
+    { const nl = LEVELS.find((x) => x.id === 'l155'), n = nl.setup(); settle(n); const nx = Object.values(n.devices).find((d) => d.sw && ['n93180', 'n9332', 'n9364', 'n9332d'].includes(d.model));
+      ok(!!nx && /Invalid command/.test(cli(n, nx.id)('configure terminal', 'spanning-tree mode pvst')) && !nx.sw.stp.mode, 'NX-OS 沒有 pvst 模式'); }
+  }
+
+  // ── 傳統的 PVST+：直接的故障 30 秒 ──
+  {
+    const s = start('pvst');
+    ok(ping(s, 'pc-b').ok && row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Altn BLK P2p', '三台都改成 pvst、等它收斂：和原本一樣，SW-B 的 Gi0/10 是備援');
+    const tc0 = (((s.dyn.tc || {})['sw-b'] || {})[1] || { n: 0 }).n;
+    cut(s, 'sw-c', 'sw-b');
+    const r1 = ping(s, 'pc-b');
+    ok(!r1.ok && /SW-B 的 Gi0\/10（VLAN 1）原本被 STP 擋下當備援，正在改成轉送/.test(r1.reason) && /要經過 listening、learning，再 30 秒/.test(r1.reason) && !/max age/.test(r1.reason),
+      '直接的故障（SW-B 自己的 Root Port 斷線）：備援的 Gi0/10 改當 Root Port，但要先 listening、learning，PC-B 這 30 秒不通（說明寫出原因）');
+    ok(row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Root LSN P2p' && tr(s, 'sw-b', 'Gi0/10').why === 'direct' && s.devices['sw-b'].rt.stp.blocked.has('Gi0/10|1') && s.rt.pending.some((p) => p.kind === 'stp' && p.at === s.clock + 30),
+      'show spanning-tree：Gi0/10 是 Root LSN；這段時間它還不轉送資料');
+    ok(/Port 10 \(GigabitEthernet0\/10\) of VLAN0001 is root listening/.test(cli(s, 'sw-b')('show spanning-tree detail')) && / 0 +1 +0 +1 +2$/m.test(cli(s, 'sw-b')('show spanning-tree summary')),
+      'show spanning-tree detail 是 root listening；summary 的 Listening 欄有 1 個埠');
+    advance(s, 15);
+    ok(row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Root LRN P2p' && !ping(s, 'pc-b').ok, '15 秒後：learning');
+    advance(s, 14);
+    ok(!ping(s, 'pc-b').ok, '29 秒：還沒好');
+    advance(s, 1);
+    const tc1 = (((s.dyn.tc || {})['sw-b'] || {})[1] || { n: 0 }).n;
+    ok(ping(s, 'pc-b').ok && row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Root FWD P2p' && tc1 > tc0, '30 秒：開始轉送，PC-B 通了；同時發出拓撲變更 (TC)');
+  }
+
+  // ── 傳統的 PVST+：間接的故障 50 秒（max age 20 + listening 15 + learning 15）──
+  {
+    const s = start('pvst');
+    cut(s, 'sw-c', 'sw-a');
+    const r1 = ping(s, 'pc-a');
+    ok(!r1.ok && /要先等原本記著的 BPDU 過期 \(max age\)/.test(r1.reason) && /再 50 秒/.test(r1.reason) && tr(s, 'sw-b', 'Gi0/10').why === 'indirect',
+      '間接的故障（SW-A 的上行線斷了，SW-B 那邊什麼都沒斷）：SW-B 的 Gi0/10 要先等原本記著的 BPDU 過期，PC-A 這 50 秒不通');
+    ok(row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Altn BLK P2p' && ping(s, 'pc-b').ok, '等 max age 的時候 SW-B 的 Gi0/10 還是 Altn BLK；PC-B 自己不受影響');
+    advance(s, 20);
+    ok(row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Desg LSN P2p' && !ping(s, 'pc-a').ok, '20 秒後：改成 Designated，開始 listening');
+    advance(s, 15);
+    ok(row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Desg LRN P2p', '35 秒：learning');
+    advance(s, 14);
+    ok(!ping(s, 'pc-a').ok, '49 秒：還沒好');
+    advance(s, 1);
+    ok(ping(s, 'pc-a').ok && row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Desg FWD P2p', '50 秒：通了');
+    // settle 會把計時器跑完
+    const t = start('pvst'), c0 = t.clock;
+    cut(t, 'sw-c', 'sw-a'); settle(t);
+    ok(t.clock - c0 === 50 && ping(t, 'pc-a').ok, '等到穩定 (settle)：剛好過了 50 秒');
+  }
+
+  // ── BackboneFast：每一台都開，間接的故障不用等 max age ──
+  {
+    const one = start('pvst', { 'sw-b': ['spanning-tree backbonefast'] });
+    cut(one, 'sw-c', 'sw-a');
+    ok(tr(one, 'sw-b', 'Gi0/10').left === 50 && /BackboneFast +is enabled$/m.test(cli(one, 'sw-b')('enable', 'show spanning-tree summary')), '只有 SW-B 開 BackboneFast：別台不認得 RLQ，還是 50 秒');
+    const s = start('pvst', { all: ['spanning-tree backbonefast'] });
+    cut(s, 'sw-c', 'sw-a');
+    ok(tr(s, 'sw-b', 'Gi0/10').left === 30 && row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Desg LSN P2p' && /^spanning-tree backbonefast$/m.test(rc(s, 'sw-b')), '三台都開：直接開始 listening，30 秒');
+    ok(/BackboneFast is enabled/.test(cli(s, 'sw-b')('show spanning-tree backbonefast')) && /Number of transition via backboneFast \(all VLANs\) +: 1/.test(cli(s, 'sw-b')('show spanning-tree backbonefast')), 'show spanning-tree backbonefast：用了 1 次');
+    const r = start(null, { all: ['spanning-tree backbonefast', 'spanning-tree uplinkfast'] });
+    ok(/BackboneFast +is enabled but inactive in rapid-pvst mode/.test(cli(r, 'sw-b')('enable', 'show spanning-tree summary')) && /UplinkFast is enabled but inactive in rapid-pvst mode/.test(cli(r, 'sw-b')('show spanning-tree uplinkfast')) && /Priority    32769/.test(cli(r, 'sw-b')('show spanning-tree')),
+      'Rapid PVST+ 設了 UplinkFast / BackboneFast：enabled but inactive（本來就內建），優先權也不會變');
+  }
+
+  // ── UplinkFast：Root Port 斷了，備援的上行埠直接轉送 ──
+  {
+    const s = start('pvst', { 'sw-b': ['spanning-tree uplinkfast'] });
+    const sh = cli(s, 'sw-b')('enable', 'show spanning-tree');
+    ok(/Bridge ID  Priority    49153  \(priority 49152 sys-id-ext 1\)/.test(sh) && /^ {2}Uplinkfast enabled$/m.test(sh) && /^spanning-tree uplinkfast$/m.test(rc(s, 'sw-b')), 'UplinkFast：優先權變成 49152（不該當根橋），show spanning-tree 印 Uplinkfast enabled');
+    ok(/VLAN0001 +Gi0\/9\(fwd\), Gi0\/10/.test(cli(s, 'sw-b')('show spanning-tree uplinkfast')), 'show spanning-tree uplinkfast：上行埠 Gi0/9(fwd)、備援 Gi0/10');
+    cut(s, 'sw-c', 'sw-b');
+    ok(ping(s, 'pc-b').ok && row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Root FWD P2p' && /Number of transitions via uplinkFast \(all VLANs\) +: 1/.test(cli(s, 'sw-b')('show spanning-tree uplinkfast')), 'Root Port 那條線斷了：Gi0/10 直接 Root FWD，PC-B 不用等（transitions 1）');
+    const t = start('pvst', { 'sw-b': ['spanning-tree uplinkfast'] });
+    cut(t, 'sw-c', 'sw-a');
+    ok(tr(t, 'sw-b', 'Gi0/10').left === 50, 'UplinkFast 幫不了間接的故障：還是 50 秒');
+  }
+
+  // ── 計時器：根橋設定的值，整棵樹都照它的 ──
+  {
+    const s = start('pvst', { 'sw-c': ['spanning-tree vlan 1 forward-time 4', 'spanning-tree vlan 1 max-age 6', 'spanning-tree vlan 1 hello-time 1'], 'sw-a': ['spanning-tree vlan 1 forward-time 30'] });
+    const C = cli(s, 'sw-c'), shb = cli(s, 'sw-b')('enable', 'show spanning-tree').split('\n');
+    const hl = shb.filter((l) => /Hello Time/.test(l));
+    ok(/Hello Time +1 sec +Max Age +6 sec +Forward Delay +4 sec/.test(hl[0]) && /Hello Time +2 sec +Max Age 20 sec +Forward Delay 15 sec/.test(hl[1]), 'SW-B 的 show spanning-tree：Root ID 那一段是根橋的 1 / 6 / 4，Bridge ID 那一段是自己的預設值');
+    ok(/^spanning-tree vlan 1 hello-time 1\nspanning-tree vlan 1 forward-time 4\nspanning-tree vlan 1 max-age 6$/m.test(rc(s, 'sw-c')) && /Times:  hold 1, topology change 10, notification 2\n +hello 1, max age 6, forward delay 4/.test(cli(s, 'sw-b')('show spanning-tree detail'))
+      && /Configured hello time 2, max age 20, forward delay 30/.test(cli(s, 'sw-a')('enable', 'show spanning-tree detail')), 'running-config 與 show spanning-tree detail：實際在用的是根橋的值，SW-A 自己設的 30 秒沒有用');
+    ok(/^VLAN0001 +4097 [0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4} +4 +1 +6 +4 +Gi0\/9$/m.test(cli(s, 'sw-b')('show spanning-tree root')) && /^VLAN0001 +32769 \(32768, +1\) [0-9a-f.]{14} +2 +20 +15 +ieee$/m.test(cli(s, 'sw-b')('show spanning-tree bridge'))
+      && /Address     [0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}$/m.test(shb.join('\n')), 'show spanning-tree root（根橋的 1 / 6 / 4）與 show spanning-tree bridge（自己的 2 / 20 / 15、ieee）；位址是 IOS 的 xxxx.xxxx.xxxx');
+    cut(s, 'sw-c', 'sw-b');
+    ok(tr(s, 'sw-b', 'Gi0/10').left === 8, '直接的故障：2 × forward delay = 8 秒');
+    advance(s, 8);
+    ok(ping(s, 'pc-b').ok, '8 秒後通了');
+    const t = start('pvst', { 'sw-c': ['spanning-tree vlan 1 forward-time 4', 'spanning-tree vlan 1 max-age 6'] });
+    cut(t, 'sw-c', 'sw-a');
+    ok(tr(t, 'sw-b', 'Gi0/10').left === 14, '間接的故障：max age 6 + 2 × 4 = 14 秒');
+    // 沒有 PortFast 的埠：listening、learning 也照根橋的 forward delay
+    const u = start(null, { 'sw-c': ['spanning-tree vlan 1 forward-time 4'], 'sw-a': ['interface Gi0/1', 'spanning-tree portfast disable', 'shutdown', 'exit'] });
+    cli(u, 'sw-a')('enable', 'configure terminal', 'interface Gi0/1', 'no shutdown', 'end');
+    ok(u.devices['sw-a'].rt.wait['Gi0/1'] === 8, '沒有 PortFast 的埠剛連上：等 2 × 4 = 8 秒（不是固定的 30 秒）');
+    // 範圍與清除
+    ok(/範圍是 4 – 30/.test(C('enable', 'configure terminal', 'spanning-tree vlan 1 forward-time 3')) && /範圍是 1 – 10/.test(C('spanning-tree vlan 1 hello-time 11')) && /範圍是 6 – 40/.test(C('spanning-tree vlan 1 max-age 41')), '範圍：hello-time 1 – 10、forward-time 4 – 30、max-age 6 – 40');
+    C('no spanning-tree vlan 1 forward-time', 'no spanning-tree vlan 1 max-age', 'no spanning-tree vlan 1 hello-time', 'spanning-tree vlan 1-4094 hello-time 3', 'spanning-tree vlan 1 hello-time 2', 'end');
+    ok(/^spanning-tree vlan 1-4094 hello-time 3\nspanning-tree vlan 1 hello-time 2$/m.test(rc(s, 'sw-c')) && !/forward-time|max-age/.test(rc(s, 'sw-c')) && !s.devices['sw-c'].sw.stp.vtm[1].fwd,
+      'no … 清掉；清單寫 1-4094 是全部的 VLAN，個別的 VLAN 可以再蓋過去');
+  }
+
+  // ── 混用：Rapid PVST+ 的交換器對面是傳統 STP ──
+  {
+    const s = start(null, { 'sw-c': ['spanning-tree mode pvst'], 'sw-a': ['spanning-tree mode pvst'] });
+    ok(row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Altn BLK P2p Peer(STP)' && s.devices['sw-b'].rt.stp.mode === 'rapid-pvst', 'SW-C、SW-A 是 pvst，SW-B 還是 Rapid PVST+');
+    cut(s, 'sw-c', 'sw-b');
+    ok(ping(s, 'pc-b').ok && row(s, 'sw-b', 'Gi0/10') === 'Gi0/10 Root FWD P2p Peer(STP)', 'RSTP 的新 Root Port 不用對面同意：馬上轉送');
+    const t = start(null, { 'sw-c': ['spanning-tree mode pvst'], 'sw-a': ['spanning-tree mode pvst'] });
+    cut(t, 'sw-c', 'sw-a');
+    ok(tr(t, 'sw-b', 'Gi0/10').left === 30 && tr(t, 'sw-b', 'Gi0/10').phase === 'lsn', 'RSTP 的 Designated 埠要對面回 agreement：傳統 STP 不會回，退回用計時器（30 秒；RSTP 不用等 max age）');
+  }
+
+  // ── BPDU：版本、每個 VLAN 的優先權、根橋的計時器 ──
+  {
+    const s = start('pvst', { 'sw-c': ['spanning-tree vlan 1 hello-time 1', 'spanning-tree vlan 1 max-age 10'] });
+    wire.setCapture(s, 'pc-b', true);
+    advance(s, 10);
+    const fr = wire.captureOf(s, 'pc-b').frames.filter((f) => f.proto === 'stp'), f0 = fr[0];
+    const rootPrio = (s.devices['sw-c'].rt.stp.vp || {})[1];
+    ok(fr.length >= 9 && fr.length <= 11 && f0.stp.ver === 0 && f0.stp.prio === rootPrio && f0.stp.bprio === 32768 && f0.stp.hello === 1 && f0.stp.age === 10 && f0.stp.fwd === 15,
+      '傳統的 STP：每 1 秒（根橋的 hello time）一個設定 BPDU；Root 的優先權是根橋的、Bridge 的優先權是自己的');
+    // 剛換過模式（拓撲變更）：max age + forward delay（10 + 15 秒）之內的 BPDU 帶著 TC 旗標
+    advance(s, 30);
+    const all = wire.captureOf(s, 'pc-b').frames.filter((x) => x.proto === 'stp'), f = all[all.length - 1], b = frameBytes(f);
+    ok(f0.stp.tc && /^Conf\. TC \+ Root = /.test(wire.infoOf(f0)) && (frameBytes(f0)[21] & 1) === 1 && !f.stp.tc && /^Conf\. Root = /.test(wire.infoOf(f)), '拓撲變更之後 25 秒內的 BPDU 帶著 TC 旗標，之後就沒有了');
+    // 802.3 + LLC（3）：版本在第 20 個位元組、型別 21、Root ID 23 起、Bridge ID 35 起、Message Age 45、Max Age 47、Hello 49、Forward Delay 51
+    ok(b.length === 60 && b[19] === 0 && b[20] === 0 && b[21] === 0 && ((b[22] << 8) | b[23]) === rootPrio + 1 && ((b[34] << 8) | b[35]) === 32769 && b[44] === 1 && b[46] === 10 && b[48] === 1 && b[50] === 15,
+      '匯出的位元組：版本 0、Root / Bridge ID 帶著各自的優先權 + VLAN、Message Age 1（離根橋一站）、Max Age 10、Hello 1、Forward Delay 15');
+    const r = start();
+    wire.setCapture(r, 'pc-b', true);
+    advance(r, 10);
+    const rf = wire.captureOf(r, 'pc-b').frames.filter((x) => x.proto === 'stp'), rb = frameBytes(rf[0]);
+    ok(rf.length >= 4 && rf.length <= 6 && rf[0].stp.ver === 2 && rb[19] === 2 && rb[20] === 2 && rb[21] === 0x3c && /^RST\. Root = /.test(wire.infoOf(rf[0])), 'Rapid PVST+：每 2 秒一個 RST BPDU（版本 2、旗標是 Designated + Learning + Forwarding）');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

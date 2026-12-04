@@ -75,12 +75,16 @@ export const SWITCHING = [
     body: [
       '沒有 STP 的迴圈會讓廣播無止境地繞（廣播風暴），幾秒內把整個網路塞爆，MAC 位址表也會一直跳。',
       'Rapid PVST+ 每個 VLAN 一棵樹，收斂只要一兩秒；傳統 STP 從 listening、learning 到 forwarding 要 30 秒（所以接電腦的埠要開 PortFast）。',
+      '傳統的 PVST+（spanning-tree mode pvst）靠計時器收斂：自己的 Root Port 斷線（直接的故障）30 秒；別的地方斷線（間接的故障）會收到比較差的 BPDU，要等原本記著的那一份過期（max age 20 秒）才理它，一共 50 秒。UplinkFast 讓接在最外圍的交換器直接換上行埠，BackboneFast 省掉等 max age；Rapid PVST+ 把這兩個機制都內建了。',
+      'hello time（2 秒）、forward delay（15 秒）、max age（20 秒）只有根橋的設定有用：BPDU 帶著這三個值，整棵樹都照根橋的。',
       '根橋應該是核心交換器：手動把它的優先權調小（spanning-tree vlan 1-4094 priority 4096），不然會由 MAC 最小的那台（常常是最舊的）當根橋，流量繞遠路。',
     ],
     steps: { t: '演算法：選根橋、算路、擋埠', items: ['選根橋：比較 Bridge ID（優先權 + MAC），最小的當根橋。', '每台非根交換器選一個根埠：到根橋的路徑成本（cost）總和最小的埠；平手比對方的 Bridge ID、再比埠號。', '每一段線選一個指定埠（designated port）：離根橋比較近的那一端。', '既不是根埠也不是指定埠的埠 → 擋下來（alternate / blocking），只收 BPDU、不轉送資料。', '之後每 2 秒互送 BPDU；收不到了（線斷了）就重新計算，打開備援的埠。'] },
     fig: { type: 'table', head: ['速率', '路徑成本（短）'], rows: [['10 Mbps', '100'], ['100 Mbps', '19'], ['1 Gbps', '4'], ['10 Gbps', '2']] },
-    pit: ['根橋在邊緣的舊交換器上：流量全繞過去，核心反而被擋住。', '非網管交換器、Hub、業者的線路不轉送 BPDU：STP 看不到那條路，迴圈照樣形成。'],
-    cmd: [{ v: 'Cisco IOS', c: ['spanning-tree mode rapid-pvst', 'spanning-tree vlan 1-4094 priority 4096', 'show spanning-tree', 'show spanning-tree root'] }],
+    pit: ['根橋在邊緣的舊交換器上：流量全繞過去，核心反而被擋住。', '非網管交換器、Hub、業者的線路不轉送 BPDU：STP 看不到那條路，迴圈照樣形成。',
+      '混用：Rapid PVST+ 的交換器接到還在跑傳統 PVST+ 的鄰居（show spanning-tree 顯示 P2p Peer(STP)），那條線退回用計時器，備援要等 30 秒以上。整個網路要一起換成 rapid-pvst。',
+      '在不是根橋的交換器上調計時器沒有用；把 forward delay 調太小，BPDU 還沒傳遍就開始轉送，會造成短暫的迴圈。'],
+    cmd: [{ v: 'Cisco IOS', c: ['spanning-tree mode rapid-pvst', 'spanning-tree vlan 1-4094 priority 4096', 'spanning-tree vlan 10 forward-time 10', 'spanning-tree uplinkfast', 'spanning-tree backbonefast', 'show spanning-tree', 'show spanning-tree summary', 'show spanning-tree detail'] }],
     see: ['portfast', 'stp-guards', 'mst', 'etherchannel'],
   },
   {

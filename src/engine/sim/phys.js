@@ -3,7 +3,7 @@
 import { patchThrough } from '../patch.js';
 import { prepVpc, lagIdentity } from '../vpc.js';
 import { stackPortDown } from '../stack.js';
-import { stpPrio, isMst, mstKey, bpduFilterIf, bpduGuardOn, loopGuardOn , udldOn } from '../stpcfg.js';
+import { stpPrio, stpMode, stpTimersCfg, uplinkFast, backboneFast, isMst, mstKey, bpduFilterIf, bpduGuardOn, loopGuardOn , udldOn } from '../stpcfg.js';
 import { CABLES, CATALOG, DAC_MARGIN, DTP_MODELS, POE_CLASS_W, poeMax, cableDist, cableKind, cableMax, linkInfo, fiberLink, looseNext, portOf, portSpeed } from '../model.js';
 import { rejectsOptic } from '../optics.js';
 import { pseBt } from '../poe.js';
@@ -499,7 +499,7 @@ export function prepStp(state) {
   const sws = Object.values(state.devices).filter((d) => isVlanSw(d) && !down[d.id]);
   for (const d of sws) {
     const s = d.sw.stp || {};
-    d.rt.stp = { on: s.on !== false, prio: s.prio == null || s.prio === '' ? 32768 : +s.prio, mac: macOf(d.id, 'br', d.model), blocked: new Set(), roles: {}, root: {} };
+    d.rt.stp = { on: s.on !== false, prio: s.prio == null || s.prio === '' ? 32768 : +s.prio, mac: macOf(d.id, 'br', d.model), blocked: new Set(), roles: {}, root: {}, mode: stpMode(d), dist: {}, nb: {}, trans: {}, phase: {} };
   }
   // 優先權依 VLAN（PVST+）或 MST 的 instance；MST 要所有交換器都是同一個區域才照 instance 算
   const stpSws = sws.filter((d) => d.rt.stp.on), region = stpSws.length > 0 && stpSws.every((d) => isMst(d) && mstKey(d) === mstKey(stpSws[0]));
@@ -515,12 +515,15 @@ export function prepStp(state) {
     edges.push({ c, A, B, pa: c.a.port, pb: c.b.port, filt: bpduFilterIf(A, c.a.port) || bpduFilterIf(B, c.b.port) || !!c.uni, deaf: c.uni ? (c.uni === 'a' ? A : B) : null });
   }
   const selfLoops = [];
+  const nbOf = (e) => { (e.A.rt.stp.nb[e.pa] ||= []).push(e.B.id); (e.B.rt.stp.nb[e.pb] ||= []).push(e.A.id); };
+  edges.forEach(nbOf);
   for (const att of stpSegments(state)) {
     for (let i = 0; i < att.length; i++) for (let j = i + 1; j < att.length; j++) {
       const a = att[i], b = att[j];
       if (!a.S.rt.stp || !b.S.rt.stp) continue;
       if (a.S === b.S) { selfLoops.push({ S: a.S, p1: a.port, p2: b.port, c1: a.c, c2: b.c }); continue; }
       edges.push({ c: a.c, cA: a.c, cB: b.c, A: a.S, B: b.S, pa: a.port, pb: b.port, filt: bpduFilterIf(a.S, a.port) || bpduFilterIf(b.S, b.port), via: true });
+      nbOf(edges[edges.length - 1]);
     }
   }
   if (!edges.length && !selfLoops.length) return;
@@ -604,7 +607,7 @@ export function prepStp(state) {
       }
       const rootEdge = new Map();
       for (const x of comp) {
-        if (apply) x.rt.stp.root[v] = root.id;
+        if (apply) { x.rt.stp.root[v] = root.id; x.rt.stp.dist[v] = dist.get(x); }
         if (x === root) continue;
         let best = null;
         for (const a of adj.get(x)) {
@@ -630,8 +633,80 @@ export function prepStp(state) {
   }
 }
 
+/** 這個 VLAN 現在用的計時器：根橋設定的值（BPDU 帶著，整棵樹都照它的） */
+export function stpTimers(state, d, v) {
+  const r = d.rt && d.rt.stp && state.devices[d.rt.stp.root[v]];
+  return stpTimersCfg(r && r.sw ? r : d, +v);
+}
+
+/**
+ * 傳統的 802.1D（spanning-tree mode pvst）：原本被擋下的埠要改成轉送，得先經過 listening、learning（各一個 forward delay，預設 15 秒）。
+ *   · 直接的故障（自己的 Root Port 那條線斷了）：馬上改用備援的埠，2 × forward delay（30 秒）；開了 UplinkFast 就直接轉送
+ *   · 間接的故障（別的地方斷了：鄰居送來比較差的 BPDU，要等原本記著的那一份過期）：先等 max age（20 秒）再走 30 秒，一共 50 秒；
+ *     每一台都開了 BackboneFast 就不用等 max age
+ *   · 更好的 BPDU（有人調了優先權、接了新的線）：馬上採用，30 秒
+ * Rapid PVST+ / MST 用 proposal / agreement，馬上轉送；只有對面是傳統 STP 的 Designated 埠會退回用計時器。
+ * 上一輪的樹記在 dyn.stpv[交換器][VLAN] = { rb（根橋的 Bridge ID）, dist, rp, blk: [被擋的埠], tr: { 埠: { at, age, fwd } } }
+ * 轉換中的埠繼續留在 rt.stp.blocked（不轉送資料），rt.stp.trans['埠|VLAN'] = { left, phase: 'age' | 'lsn' | 'lrn' }
+ */
+export function prepStpSlow(state) {
+  const rt = state.rt, dyn = state.dyn, now = state.clock, down = state.down || {};
+  const old = dyn.stpv || {}, cur = {};
+  const sws = Object.values(state.devices).filter((d) => isVlanSw(d) && !down[d.id] && d.rt.stp && d.rt.stp.on);
+  const rlq = sws.every((d) => d.rt.stp.mode !== 'pvst' || backboneFast(d)); // RLQ 要整條路上的交換器都認得
+  for (const d of sws) {
+    const s = d.rt.stp, mine = (cur[d.id] = {});
+    for (const [pid, roles] of Object.entries(s.roles)) {
+      for (const [v, r] of Object.entries(roles)) {
+        const root = state.devices[s.root[v]] || d;
+        const c = (mine[v] ||= { rb: [(root.rt.stp.vp || {})[v] ?? root.rt.stp.prio, root.rt.stp.mac], dist: s.dist[v] || 0, rp: null, blk: [], tr: {} });
+        if (r === 'root') c.rp = pid;
+        else if (r !== 'desg') c.blk.push(pid);
+      }
+    }
+  }
+  const key = (c) => [...c.rb, c.dist];
+  const better = (id, v) => { const a = (cur[id] || {})[v], b = (old[id] || {})[v]; return !!a && !!b && cmp(key(a), key(b)) < 0; };
+  for (const d of sws) {
+    const s = d.rt.stp;
+    for (const [v, c] of Object.entries(cur[d.id])) {
+      const prev = (old[d.id] || {})[v];
+      if (!prev) continue;
+      for (const [pid, roles] of Object.entries(s.roles)) {
+        const r = roles[v];
+        if (r !== 'root' && r !== 'desg') continue;
+        let t = prev.tr[pid];
+        if (!t && prev.blk.includes(pid)) {
+          const nbs = s.nb[pid] || [];
+          const legacy = nbs.some((id) => state.devices[id].rt.stp && state.devices[id].rt.stp.mode === 'pvst');
+          if (s.mode !== 'pvst' && !(r === 'desg' && legacy)) continue; // RSTP：馬上轉送
+          const tm = stpTimers(state, d, v);
+          const direct = !!prev.rp && !rt.links[d.id + ':' + prev.rp];
+          const good = r === 'root' ? nbs.some((id) => better(id, v)) : better(d.id, v);
+          const fast = (dyn.stpFast ||= {});
+          if (r === 'root' && !good && direct && uplinkFast(d)) { (fast[d.id] ||= {}).ulf = ((fast[d.id] || {}).ulf || 0) + 1; continue; } // UplinkFast：備援的上行埠直接轉送
+          // 鄰居的資訊變差了：傳統的 STP 不理比較差的 BPDU，要等原本記著的那一份過期；RSTP 馬上採用（只是傳統的鄰居不會回 agreement，還是得走計時器）
+          const lost = !good && !(r === 'root' && direct), aged = lost && s.mode === 'pvst' && !rlq;
+          if (lost && s.mode === 'pvst' && rlq) (fast[d.id] ||= {}).bbf = ((fast[d.id] || {}).bbf || 0) + 1; // BackboneFast：用 RLQ 問根橋還在不在，不用等 max age
+          t = { at: now, age: aged ? tm.age : 0, fwd: tm.fwd, why: good ? 'better' : r === 'root' && direct ? 'direct' : 'indirect' };
+        }
+        if (!t) continue;
+        const until = t.at + t.age + 2 * t.fwd;
+        if (now >= until) continue; // 走完了：開始轉送（擋下的清單變了，stpTopologyChange 會發出 TC）
+        c.tr[pid] = t;
+        s.blocked.add(pid + '|' + v);
+        const left = until - now, phase = now < t.at + t.age ? 'age' : left > t.fwd ? 'lsn' : 'lrn';
+        s.trans[pid + '|' + v] = { left, phase, why: t.why };
+        const l = rt.links[d.id + ':' + pid];
+        if (l) rt.wait[l.cable] = Math.max(rt.wait[l.cable] || 0, left);
+        rt.pending.push({ at: until, dev: d.id, kind: 'stp', text: `${d.name} 的 ${pid}（VLAN ${v}）：STP ${phase === 'age' ? '等舊的 BPDU 過期 (max age)' : phase === 'lsn' ? 'listening' : 'learning'}` });
+      }
+    }
+  }
+  dyn.stpv = cur;
+}
+
 // ── STP 的連接埠狀態 ──
-const STP_EDGE_DELAY = 30; // 沒有 PortFast 的埠：listening 15 秒 + learning 15 秒
 const STP_P2P_DELAY = 2; // 交換器之間用 RSTP 的 proposal / agreement 快速協商
 /** PortFast：這個埠接的是終端設備，連線後直接開始轉送 */
 export const portfastOn = (d, pc, pid) => (pc.portfast != null ? !!pc.portfast : !!(d.sw.stp && d.sw.stp.portfastDefault) && !(pid ? isTrunk(d, pid) : pc.mode === 'trunk'));
@@ -647,16 +722,22 @@ export function prepStpTimers(state) {
       const key = d.id + ':' + pid;
       live.add(key);
       // 連線剛建立，或這個埠換了 VLAN / 模式：STP 要重新走一次
-      const sig = isTrunk(d, pid) ? `t|${pc.native}|${pc.allowed}` : `a|${pc.vlan}|${pc.voice || ''}`;
+      // 換了模式（pvst ↔ rapid-pvst）：原本的 STP 整個停掉、用新的模式重新開始，每個埠都要重新走一次
+      const classic = d.rt.stp.mode === 'pvst';
+      const sig = (isTrunk(d, pid) ? `t|${pc.native}|${pc.allowed}` : `a|${pc.vlan}|${pc.voice || ''}`) + (classic ? '|pvst' : '');
       let rec = dyn.port[key];
       if (!rec || rec.sig !== sig) {
         // Trunk 只是增減允許的 VLAN：每個 VLAN 各跑一個 STP (PVST+)，原本就在轉送的 VLAN 不受影響
-        const keep = rec && rec.sig.startsWith('t|') && sig.startsWith('t|') && rec.sig.split('|')[1] === sig.split('|')[1];
+        const keep = rec && rec.sig.startsWith('t|') && sig.startsWith('t|') && rec.sig.split('|')[1] === sig.split('|')[1] && rec.sig.endsWith('|pvst') === classic;
         rec = dyn.port[key] = { since: keep ? rec.since : dyn.boot ? -1e9 : now, sig };
       }
       const x = state.devices[l.dev];
       const toSwitch = isVlanSw(x) && !(x.sw.stp && x.sw.stp.on === false) && isBridgePort(x, l.port);
-      const delay = toSwitch ? STP_P2P_DELAY : portfastOn(d, pc, pid) ? 0 : STP_EDGE_DELAY;
+      // listening + learning 各一個 forward delay（根橋設定的，預設 15 秒）。交換器之間的線：兩端都是 RSTP 才能快速協商，
+      // 有一端是傳統的 STP 就退回用計時器
+      const fwd = Math.max(...portVlans(d, pid).map((v) => stpTimers(state, d, v).fwd), 0) || 15;
+      const slow = toSwitch && (classic || stpMode(x) === 'pvst');
+      const delay = toSwitch && !slow ? STP_P2P_DELAY : !toSwitch && portfastOn(d, pc, pid) ? 0 : 2 * fwd;
       const left = rec.since + delay - now;
       if (left <= 0) {
         // 非 Edge 的埠（交換器之間的線、沒有 PortFast 的埠）開始轉送：發出拓撲變更 (TC)
@@ -667,8 +748,9 @@ export function prepStpTimers(state) {
         continue;
       }
       d.rt.wait[pid] = left;
+      d.rt.stp.phase[pid] = toSwitch && !slow ? 'neg' : left > fwd ? 'lsn' : 'lrn';
       rt.wait[l.cable] = Math.max(rt.wait[l.cable] || 0, left);
-      rt.pending.push({ at: rec.since + delay, dev: d.id, kind: 'stp', text: `${d.name} 的 ${pid}：STP ${toSwitch ? '協商中' : left > 15 ? 'listening' : 'learning'}` });
+      rt.pending.push({ at: rec.since + delay, dev: d.id, kind: 'stp', text: `${d.name} 的 ${pid}：STP ${toSwitch && !slow ? '協商中' : left > fwd ? 'listening' : 'learning'}` });
     }
   }
   for (const k of Object.keys(dyn.port)) if (!live.has(k)) delete dyn.port[k];

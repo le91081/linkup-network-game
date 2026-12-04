@@ -60,6 +60,22 @@ export const bpduGuardOn = (d, pid, edge) => { const pc = (d.sw && d.sw.ports[pi
 /** Loop Guard：介面上的 spanning-tree guard loop，或全域的 loopguard default（交換器之間的點對點線） */
 export const loopGuardOn = (d, pid) => { const pc = (d.sw && d.sw.ports[pid]) || {}; return pc.loopguard === true || (pc.loopguard == null && !pc.rootguard && !!stpOf(d).loopguardDefault); };
 
+// ── 模式與計時器 ──
+// d.sw.stp.mode：'mst' | 'pvst'（傳統的 802.1D，每個 VLAN 一棵樹）| 沒設定（rapid-pvst）
+// d.sw.stp.vtm = { VLAN: { hello, fwd, age } }（spanning-tree vlan <清單> hello-time | forward-time | max-age）：當上根橋，整個 VLAN 才會用它的值；
+// d.sw.stp.tm = { hello, fwd, age }：清單寫 1-4094 的時候記在這裡（沒有個別設定的 VLAN 用它）
+// d.sw.stp.uplinkfast / backbonefast：只有 pvst 模式有作用（RSTP 本來就內建同樣的機制）
+export const STP_TIMERS = { hello: [2, 1, 10], fwd: [15, 4, 30], age: [20, 6, 40] }; // [預設, 最小, 最大]
+export const stpMode = (d) => { const m = stpOf(d).mode; return m === 'mst' ? 'mst' : m === 'pvst' ? 'pvst' : 'rapid-pvst'; };
+/** 這台自己設定的計時器（MST 的計時器是整個區域一組，這裡只用預設值） */
+export function stpTimersCfg(d, v) {
+  const s = stpOf(d), mst = s.mode === 'mst', g = (!mst && s.tm) || {}, t = (!mst && (s.vtm || {})[v]) || {};
+  return { hello: +(t.hello ?? g.hello) || 2, fwd: +(t.fwd ?? g.fwd) || 15, age: +(t.age ?? g.age) || 20 };
+}
+/** UplinkFast 在傳統模式才有作用 */
+export const uplinkFast = (d) => stpMode(d) === 'pvst' && !!stpOf(d).uplinkfast;
+export const backboneFast = (d) => stpMode(d) === 'pvst' && !!stpOf(d).backbonefast;
+
 /** 這台在這個 VLAN 的優先權；sameRegion：所有跑 STP 的交換器都是同一個 MST 區域 */
 export function stpPrio(d, v, sameRegion) {
   const s = (d.sw && d.sw.stp) || {}, base = s.prio == null || s.prio === '' ? 32768 : +s.prio;
@@ -68,6 +84,7 @@ export function stpPrio(d, v, sameRegion) {
     const inst = sameRegion ? mstInst(d, v) : 0;
     return p[inst] != null ? +p[inst] : p[0] != null ? +p[0] : base;
   }
-  const vp = (s.vprio || {})[v];
-  return vp != null ? +vp : base;
+  const vp = (s.vprio || {})[v], p = vp != null ? +vp : base;
+  // UplinkFast：優先權還是預設值的 VLAN 改成 49152，讓這台不會被選成根橋（它是接在最外圍的交換器）
+  return uplinkFast(d) && p === 32768 ? 49152 : p;
 }

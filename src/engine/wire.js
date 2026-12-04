@@ -10,7 +10,7 @@ import { linkInfo, DTP_MODELS } from './model.js';
 import { cdpOn, lldpTxOn, cdpCfg, lldpCfg, deviceIdOf } from './disc.js';
 import { fmtIp, parseIp, parseCidr, netOf, parseVlanList } from './ip.js';
 import { epcRecord } from './epc.js';
-import { bpduSilent, udldOn, udldMode } from './stpcfg.js';
+import { bpduSilent, udldOn, udldMode, stpTimersCfg, mstOf } from './stpcfg.js';
 import { l3Hellos, igmpCand, mcastMac, HELLO_KEEP } from './hello.js';
 /** 接終端設備的 PortFast 埠（不是交換器之間跑 STP 的線） */
 const edgePort = (d, pc, pid) => !(d.rt.stp && d.rt.stp.roles[pid]) && (pc.portfast != null ? !!pc.portfast : !!(d.sw.stp && d.sw.stp.portfastDefault) && pc.mode !== 'trunk');
@@ -26,7 +26,7 @@ export function frameLen(f) {
   const tag = f.tag != null ? 4 : 0;
   if (f.len) return f.len + 14 + tag; // 知道 IP 封包有多大（大的 ping、TCP 的資料區段、ICMP 需要分段）
   if (f.proto === 'arp') return 42 + tag;
-  if (f.proto === 'stp') return 60 + tag;
+  if (f.proto === 'stp') return (f.stp.ver === 3 ? 119 : 60) + tag; // 設定 BPDU 35、RST BPDU 36 個位元組（補到 60）；MST BPDU 另外帶區域的設定
   if (f.proto === 'cdp') return 371;
   if (f.proto === 'lldp') return 286;
   if (f.proto === 'dtp') return 60;
@@ -78,7 +78,7 @@ const lacpFlags = (active, sync) => `${active ? 'A' : '*'}*G${sync ? 'SCD' : '**
 /** Wireshark 的 Info 欄位 */
 export function infoOf(f) {
   if (f.proto === 'arp') return f.arp.op === 1 ? `Who has ${fmtIp(f.arp.tip)}? Tell ${fmtIp(f.arp.sip)}` : `${fmtIp(f.arp.sip)} is at ${f.arp.sha}`;
-  if (f.proto === 'stp') return `Conf. Root = ${f.stp.prio}/${f.stp.vlan}/${f.stp.root}  Cost = ${f.stp.cost}  Port = 0x80${String(f.stp.port).padStart(2, '0')}`;
+  if (f.proto === 'stp') return `${f.stp.ver === 3 ? 'MST' : f.stp.ver === 0 ? 'Conf' : 'RST'}. ${f.stp.tc ? 'TC + ' : ''}Root = ${f.stp.prio}/${f.stp.ver === 3 ? 0 : f.stp.vlan}/${f.stp.root}  Cost = ${f.stp.cost}  Port = 0x80${String(f.stp.port).padStart(2, '0')}`;
   if (f.proto === 'cdp') return `Device ID: ${f.cdp.id}  Port ID: ${f.cdp.port}`;
   if (f.proto === 'lldp') return `MA/${f.smac} LA/${f.lldp.port} ${f.lldp.ttl} SysN=${f.lldp.id}`;
   if (f.proto === 'dtp') return `Dynamic Trunk Protocol（${f.dtp.mode}）`;
@@ -509,7 +509,8 @@ export function background(state, { isBridge, uptime0, explore }) {
     if (!alive(d)) continue;
     const vsw = d.sw && d.sw.mode === 'vlan';
     const trunkAt = (pid) => (d.rt.dtp && d.rt.dtp[pid] ? d.rt.dtp[pid].oper === 'trunk' : d.sw.ports[pid].mode === 'trunk');
-    // STP：指定埠 (designated) 每 2 秒送出一個 BPDU；根埠與替代埠只收不送
+    // STP：指定埠 (designated) 每個 hello time（根橋設定的，預設 2 秒）送出一個 BPDU；根埠與替代埠只收不送。
+    // 傳統的 STP 送設定 BPDU（版本 0）、Rapid PVST+ 送 RST BPDU（版本 2；對面是傳統 STP 就改送版本 0）、MST 送版本 3
     if (vsw && !(d.sw.stp && d.sw.stp.on === false) && d.rt.stp) {
       const s = d.rt.stp;
       for (const [pid, pc] of Object.entries(d.sw.ports)) {
@@ -519,9 +520,16 @@ export function background(state, { isBridge, uptime0, explore }) {
         const trunk = trunkAt(pid);
         const vl = trunk ? d.sw.vlans.length : 1;
         const v = trunk ? pc.native : pc.vlan, root = state.devices[s.root[v] || s.root[Object.keys(s.root)[0]] || d.id];
-        const rmac = (root && root.rt.stp && root.rt.stp.mac) || s.mac;
+        const rs = (root && root.rt.stp) || s, rmac = rs.mac || s.mac;
         const port = Math.max(1, d.ports.findIndex((p) => p.id === pid) + 1);
-        send(d, pid, { proto: 'stp', smac: s.mac, dmac: STP_MAC, stp: { prio: (root && root.rt.stp && root.rt.stp.prio) || s.prio, vlan: v, root: rmac, cost: root === d ? 0 : 4, port } }, 2, 'stp', vl);
+        const tm = stpTimersCfg(root && root.sw ? root : d, v), hops = root === d ? 0 : (s.dist && s.dist[v]) || 1;
+        const legacy = ((s.nb || {})[pid] || []).some((id) => state.devices[id] && state.devices[id].rt.stp && state.devices[id].rt.stp.mode === 'pvst');
+        const ver = s.mode === 'mst' ? 3 : s.mode === 'pvst' || legacy ? 0 : 2;
+        const tr = (s.trans || {})[pid + '|' + v], fwding = !tr && !(d.rt.wait && d.rt.wait[pid] > 0);
+        const tcRec = ((state.dyn.tc || {})[d.id] || {})[v], tc = !!tcRec && state.clock - tcRec.at < tm.age + tm.fwd;
+        const m = mstOf(d);
+        send(d, pid, { proto: 'stp', smac: s.mac, dmac: STP_MAC, stp: { prio: (rs.vp || {})[v] ?? rs.prio, bprio: (s.vp || {})[v] ?? s.prio, vlan: v, root: rmac, cost: hops * 4, port, ver, hops,
+          hello: tm.hello, age: tm.age, fwd: tm.fwd, fwding, tc, ...(ver === 3 ? { mst: { name: m.name || '', rev: +m.rev || 0 } } : {}) } }, tm.hello, 'stp', vl);
       }
     }
     // CDP（預設每 60 秒）、LLDP（預設每 30 秒）：有開的埠才送；DTP 每 30 秒，只有在協商的埠（dynamic、沒有 nonegotiate 的 trunk）

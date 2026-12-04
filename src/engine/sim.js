@@ -34,7 +34,7 @@ import { eemDrain } from './eem.js';
 import { ifaceActive, isBridgePort, l2Explore, macAgeOf, prepL2Attacks } from './sim/l2.js';
 import { prepMcast } from './sim/mcast.js';
 export { isMcast, snoopOn, querierOf } from './sim/mcast.js';
-import { prepDtp, prepLag, prepPhysical, prepStp, prepStpTimers, prepVoice, stpTopologyChange } from './sim/phys.js';
+import { prepDtp, prepLag, prepPhysical, prepStp, prepStpSlow, prepStpTimers, prepVoice, stpTopologyChange } from './sim/phys.js';
 import { prepTunnels } from './sim/tunnels.js';
 import { prepNve, isNvePort, nvePortUp } from './vxlan.js';
 import { computeSdwan } from './csdwan.js';
@@ -217,6 +217,7 @@ function computePass(state, auth) {
   prepVoice(state);
   prepLag(state);
   prepStp(state);
+  prepStpSlow(state);
   prepStpTimers(state);
   prepWifi(state);
   // FortiGate 的 HA：選出主要機、把設定同步給次要機（要先知道每個埠的燈號）

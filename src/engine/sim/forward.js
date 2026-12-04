@@ -172,6 +172,10 @@ function arpFail(state, dev, outIf, nh, viaGw, eps) {
     const s = eps.stp;
     return `${state.devices[s.dev].name} 的 ${s.pid} 剛連上，還在 STP 的${s.left > 15 ? ' listening ' : s.left > 2 ? ' learning ' : '協商'}狀態，再 ${Math.ceil(s.left)} 秒才會開始轉送資料${s.left > 2 ? '（接電腦或伺服器的埠可以啟用 PortFast，跳過這段等待）' : ''}`;
   }
+  if (eps.stpv) {
+    const s = eps.stpv;
+    return `ARP 沒有回應：${state.devices[s.dev].name} 的 ${s.pid}（VLAN ${s.v}）原本被 STP 擋下當備援，正在改成轉送：傳統的 STP（spanning-tree mode pvst）${s.phase === 'age' ? '要先等原本記著的 BPDU 過期 (max age)，再經過' : '要經過'} listening、learning，再 ${Math.ceil(s.left)} 秒才會開始轉送資料（Rapid PVST+ 不用等）`;
+  }
   // 埠或 SVI 所在的 VLAN 不存在：埠是 inactive（VLAN 被刪掉了、或被 VTP 的通告整份取代）
   const noVlan = (sw, vid) => isVlanSw(sw) && !sw.sw.vlans.some((v) => v.id === vid);
   const first = (b.t === 'port' || b.t === 'sub') && state.rt.links[dev.id + ':' + b.port];

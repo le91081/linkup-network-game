@@ -193,8 +193,18 @@ function l2Control(f, eth, tag) {
   }
   let llc;
   if (f.proto === 'stp') {
-    const s = f.stp, bid = (prio, mac) => [...u16(((prio || 32768) & 0xf000) | ((s.vlan || 1) & 0xfff)), ...macBytes(mac)];
-    llc = [0x42, 0x42, 0x03, 0, 0, 0, 0, 0, ...bid(s.prio, s.root), ...u32(s.cost || 0), ...bid(s.prio, f.smac), 0x80, (s.port || 1) & 255, 0, 0, 0x14, 0, 0x02, 0, 0x0f, 0];
+    // 設定 BPDU（版本 0，35 個位元組）；RST BPDU（版本 2）後面多一個 Version 1 Length；MST BPDU（版本 3）再接區域的名稱、revision、摘要與 CIST 的資訊。
+    // 計時器的單位是 1/256 秒；旗標：TC 0x01、Proposal 0x02、角色 0x0c（Designated）、Learning 0x10、Forwarding 0x20
+    const s = f.stp, ver = s.ver ?? 0, ext = ver === 3 ? 0 : s.vlan || 1;
+    const bid = (prio, mac) => [...u16(((prio ?? 32768) & 0xf000) | (ext & 0xfff)), ...macBytes(mac)];
+    const t = (n) => [(n ?? 0) & 255, 0];
+    const flags = (s.tc ? 0x01 : 0) | (ver ? (s.fwding === false ? 0x0e : 0x3c) : 0);
+    llc = [0x42, 0x42, 0x03, 0, 0, ver, ver ? 0x02 : 0x00, flags, ...bid(s.prio, s.root), ...u32(s.cost || 0), ...bid(s.bprio ?? s.prio, f.smac), 0x80, (s.port || 1) & 255,
+      ...t(s.hops), ...t(s.age ?? 20), ...t(s.hello ?? 2), ...t(s.fwd ?? 15), ...(ver ? [0] : [])];
+    if (ver === 3) {
+      const name = ascii((s.mst || {}).name || '').slice(0, 32), rev = (s.mst || {}).rev || 0;
+      llc.push(...u16(64), 0, ...pad(name, 32), ...u16(rev), ...noise(name.length * 977 + rev + 11, 16), ...u32(0), ...bid(s.bprio ?? s.prio, f.smac), 20);
+    }
   } else if (f.proto === 'cdp') {
     const tlv = (t, v) => [...u16(t), ...u16(v.length + 4), ...v];
     const body = [2, 180, 0, 0, ...tlv(1, ascii(f.cdp.id)), ...tlv(3, ascii(f.cdp.port))];

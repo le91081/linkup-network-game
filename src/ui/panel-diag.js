@@ -83,8 +83,14 @@ const secs = (n) => (n < 1 ? `${Math.round(n * 1000)} 毫秒` : `${n} 秒`);
 /** 只在一段線路上有意義的 L2 控制訊框（沒有 IP 標頭） */
 function l2Layers(f, L) {
   if (f.proto === 'stp') {
-    return [L('Spanning Tree Protocol', [['BPDU', 'Configuration (Rapid PVST+)'], ['Root Bridge', `${f.stp.prio} / ${f.stp.root}`], ['Root Path Cost', String(f.stp.cost)], ['VLAN', String(f.stp.vlan)],
-      ['說明', '交換器每 2 秒從指定埠送出一次。接電腦的埠如果開了 BPDU Guard，收到這種訊框就會被關掉']])];
+    const s = f.stp, ver = s.ver ?? 2;
+    return [L('Spanning Tree Protocol', [['Protocol Version', ver === 3 ? '3 (Multiple Spanning Tree)' : ver === 2 ? '2 (Rapid Spanning Tree)' : '0 (Spanning Tree)'],
+      ['BPDU Type', ver ? 'Rapid / Multiple Spanning Tree (0x02)' : 'Configuration (0x00)'],
+      ['Flags', ver ? `${s.tc ? 'Topology Change、' : ''}Port Role: Designated${s.fwding === false ? '、Proposal（還沒開始轉送）' : '、Learning、Forwarding'}` : s.tc ? 'Topology Change' : '0x00'],
+      ['Root Bridge', `${s.prio} / ${ver === 3 ? 0 : s.vlan} / ${s.root}`], ['Root Path Cost', String(s.cost)], ['Bridge', `${s.bprio ?? s.prio} / ${ver === 3 ? 0 : s.vlan} / ${f.smac}`],
+      ['Message Age', String(s.hops ?? 0)], ['Max Age', String(s.age ?? 20)], ['Hello Time', String(s.hello ?? 2)], ['Forward Delay', String(s.fwd ?? 15)],
+      ...(ver === 3 ? [['MST Config', `${(s.mst || {}).name || '（沒有名稱）'}，revision ${(s.mst || {}).rev || 0}`]] : [['VLAN', String(s.vlan)]]),
+      ['說明', `指定埠每 ${s.hello ?? 2} 秒（根橋設定的 hello time）送出一次，後面三個計時器也是根橋的值，整棵樹都照它的。${ver === 0 ? '這是傳統 802.1D 的設定 BPDU：收斂要靠計時器（listening、learning 各一個 forward delay）。' : ''}接電腦的埠如果開了 BPDU Guard，收到這種訊框就會被關掉`]])];
   }
   if (f.proto === 'cdp') {
     return [L('Cisco Discovery Protocol', [['Device ID', f.cdp.id], ['Port ID', f.cdp.port], ['說明', '每 60 秒一次，裡面有設備名稱、型號、介面與 IP。攻擊者也看得到，所以接使用者的埠常會關掉 CDP']], 'warn')];

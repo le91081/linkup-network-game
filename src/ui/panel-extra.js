@@ -2,7 +2,7 @@
 import { ipsecCards } from './panel-tun.js';
 import { acl6Cards } from './panel-v6.js';
 import { zbfCard } from './panel-zbf.js';
-import { ICMP_TYPES } from '../engine/mtu.js';
+import { ICMP_TYPES, isNexus } from '../engine/mtu.js';
 import { h, icon, button, toast } from './dom.js';
 import {
   inp, sel, toggle, field, note, kv, del, cardHead, badge, grid2, bind, linkBadge, ifaceNote,
@@ -10,7 +10,7 @@ import {
 } from './form.js';
 import { fmtIp } from '../engine/ip.js';
 import { newGuestCode } from '../engine/portal.js';
-import { loopGuardOn } from '../engine/stpcfg.js';
+import { loopGuardOn, stpMode, stpTimersCfg, STP_TIMERS } from '../engine/stpcfg.js';
 import { pdPower, poeStd } from '../engine/poe.js';
 import { meshRole, meshHopMbps, MESH_MIN } from '../engine/mesh.js';
 import { peerOf, portOf, newSsid, cableAt, linkInfo, CATALOG } from '../engine/model.js';
@@ -417,6 +417,46 @@ function ctsCard(ctx) {
     note('muted', '設定用 CLI：key chain … macsec、mka policy、介面的 macsec network-link 與 mka pre-shared-key、cts manual、cts role-based …；查看用 show mka sessions、show macsec summary、show cts role-based permissions / counters。'));
 }
 
+/** STP 的計時器與 UplinkFast / BackboneFast（收合起來，設定過才展開）。和 CLI 的 spanning-tree vlan 1-4094 hello-time … 是同一份 */
+function stpAdv(ctx, stp) {
+  const { dev, app, state } = ctx;
+  const key = `${dev.id}:stpadv`, tm = stp.tm || {}, mode = stpMode(dev), perVlan = Object.keys(stp.vtm || {}).length > 0;
+  const set = !!(tm.hello || tm.fwd || tm.age || perVlan || stp.uplinkfast || stp.backbonefast), open = app.adv.has(key) || set;
+  const sum = set ? `（${[tm.hello && `Hello ${tm.hello} 秒`, tm.fwd && `Forward delay ${tm.fwd} 秒`, tm.age && `Max age ${tm.age} 秒`, perVlan && '個別 VLAN 另有設定', stp.uplinkfast && 'UplinkFast', stp.backbonefast && 'BackboneFast'].filter(Boolean).join('、')}）` : '';
+  const btn = h('button', {
+    type: 'button', class: 'advbtn' + (open ? ' on' : ''),
+    onclick: () => { if (app.adv.has(key)) app.adv.delete(key); else app.adv.add(key); app.renderPanel(); },
+  }, icon(open ? 'down' : 'chevron', 13), `計時器與快速收斂${sum}`);
+  if (!open) return btn;
+  const num = (k, kw) => {
+    const [def, lo, hi] = STP_TIMERS[k];
+    return inp(ctx, () => (tm[k] ? String(tm[k]) : ''), (x) => {
+      const t = (stp.tm ||= {});
+      if (x === '' || +x === def) delete t[k];
+      else if (isNum(lo, hi)(x)) t[k] = +x;
+      else toast(`${kw} 的範圍是 ${lo} – ${hi} 秒`, 'bad');
+      if (!Object.keys(t).length) delete stp.tm;
+    }, { ph: `${def}（預設）`, w: '8em', rerender: true });
+  };
+  return h('div', { class: 'mtu-blk' }, btn,
+    mode === 'mst' ? note('muted', 'MST 的計時器是整個區域一組，這個模擬用預設值（Hello 2、Forward delay 15、Max age 20 秒）。')
+      : [grid2(field('Hello time（秒）', num('hello', 'hello-time'), '多久送一次 BPDU'), field('Forward delay（秒）', num('fwd', 'forward-time'), 'listening、learning 各等這麼久')),
+        grid2(field('Max age（秒）', num('age', 'max-age'), '記著的 BPDU 多久沒更新就過期')),
+        note('muted', `只有根橋的設定有用：BPDU 帶著這三個值，整棵樹都照根橋的。${perVlan ? '這台另外有個別 VLAN 的設定（spanning-tree vlan <清單> hello-time …），' : ''}個別 VLAN 要不同的值用 CLI：spanning-tree vlan 10 forward-time 10。`)],
+    h('div', { class: 'toggles' },
+      toggle(ctx, () => !!stp.uplinkfast, (on) => { if (on) stp.uplinkfast = true; else delete stp.uplinkfast; }, 'UplinkFast（Root Port 那條線斷了，備援的上行埠直接轉送，不用等 30 秒）', { rerender: true }),
+      toggle(ctx, () => !!stp.backbonefast, (on) => { if (on) stp.backbonefast = true; else delete stp.backbonefast; }, 'BackboneFast（別的地方斷線時不用等 max age；每一台交換器都要開）', { rerender: true })),
+    (stp.uplinkfast || stp.backbonefast) && mode !== 'pvst' && note('muted', `這台的模式是 ${mode === 'mst' ? 'MST' : 'Rapid PVST+'}：本來就內建同樣的機制，UplinkFast 與 BackboneFast 設了也不會啟用（只有傳統的 PVST+ 用得到）。`),
+    stp.uplinkfast && mode === 'pvst' && note('muted', '開了 UplinkFast，優先權還是預設值的 VLAN 會變成 49152：這台是接在最外圍的交換器，不該被選成根橋。'),
+    ctx.live(() => {
+      const s = dev.rt.stp;
+      if (!s || !s.on || mode === 'mst') return null;
+      const rows = Object.keys(s.root).map((v) => ({ v, root: state.devices[s.root[v]] })).filter((x) => x.root && x.root !== dev).map((x) => ({ ...x, t: stpTimersCfg(x.root, +x.v), own: stpTimersCfg(dev, +x.v) }))
+        .filter((x) => x.t.hello !== x.own.hello || x.t.fwd !== x.own.fwd || x.t.age !== x.own.age);
+      return rows.length ? note('warn', `實際在用的是根橋的值：${rows.slice(0, 3).map((x) => `VLAN ${x.v}（根橋 ${x.root.name}）Hello ${x.t.hello} / Forward delay ${x.t.fwd} / Max age ${x.t.age} 秒`).join('；')}${rows.length > 3 ? ' …' : ''}。這台設定的值要它當上根橋才會生效。`) : null;
+    }));
+}
+
 export function secTab(ctx, body) {
   const { dev, state } = ctx;
   const sw = dev.sw;
@@ -430,15 +470,24 @@ export function secTab(ctx, body) {
       toggle(ctx, () => !!stp.bpduguardDefault, (v) => { stp.bpduguardDefault = v; }, 'PortFast 的埠預設開 BPDU Guard（portfast bpduguard default）'),
       toggle(ctx, () => !!stp.bpdufilterDefault, (v) => { stp.bpdufilterDefault = v; }, 'PortFast 的埠不送 BPDU（portfast bpdufilter default：收到 BPDU 就恢復正常）'),
       toggle(ctx, () => !!stp.loopguardDefault, (v) => { stp.loopguardDefault = v; }, 'Loop Guard 預設啟用（交換器之間的線：收不到 BPDU 就擋下，不會形成迴圈）')),
-    note('muted', '沒有 PortFast 的埠，連線後要先經過 listening 與 learning 各 15 秒才會轉送資料。交換器之間的連線用 RSTP 協商，大約 2 秒。'),
+    field('模式 (spanning-tree mode)', sel(ctx, () => stpMode(dev), (x) => { if (x === 'rapid-pvst') delete stp.mode; else stp.mode = x; },
+      [['rapid-pvst', 'Rapid PVST+（預設）'], ...(isNexus(dev) && stpMode(dev) !== 'pvst' ? [] : [['pvst', 'PVST+（傳統的 802.1D）']]), ['mst', 'MST']], { rerender: true }),
+    stpMode(dev) === 'mst' ? '區域（名稱、revision、VLAN 對應）用 CLI 設定：spanning-tree mst configuration' : '換模式會讓這台的每個埠重新走一次 STP'),
+    stpMode(dev) === 'pvst'
+      ? note('muted', '傳統的 STP 靠計時器收斂：交換器之間的線、原本擋下來當備援的埠，都要經過 listening 與 learning（各一個 forward delay，預設 15 秒）才會轉送；別的地方斷線，還要先等原本記著的 BPDU 過期（max age，預設 20 秒），一共 50 秒。')
+      : note('muted', '沒有 PortFast 的埠，連線後要先經過 listening 與 learning 各 15 秒才會轉送資料。交換器之間的連線用 RSTP 協商，大約 2 秒；備援的埠馬上接手（對面是傳統 PVST+ 的話，會退回用計時器）。'),
     field('橋接器優先權', sel(ctx, ...bind(stp, 'prio', Number), Array.from({ length: 16 }, (_, n) => [n * 4096, `${n * 4096}${n === 8 ? '（預設）' : ''}`])), '數字越小越優先，最小的那一台會成為根橋 (Root Bridge)'),
+    stpAdv(ctx, stp),
     ctx.live(() => {
       const s = dev.rt.stp;
       if (!s.on) return note('warn', 'STP 已關閉。只要交換器之間有多餘的連線，就會立刻發生廣播風暴。');
       const roots = [...new Set(Object.values(s.root))];
       if (!roots.length) return note('muted', '目前沒有連到其他啟用 STP 的交換器。');
-      const blk = [...new Set([...s.blocked].map((x) => x.split('|')[0]))];
+      const blk = [...new Set([...s.blocked].filter((x) => !s.trans[x]).map((x) => x.split('|')[0]))];
+      // 傳統的 STP：原本擋下的埠正在改成轉送
+      const tr = Object.entries(s.trans).map(([k, t]) => { const cut = k.lastIndexOf('|'); return `${k.slice(0, cut)}（VLAN ${k.slice(cut + 1)}）${t.phase === 'age' ? '在等原本記著的 BPDU 過期 (max age)' : t.phase === 'lsn' ? 'listening' : 'learning'}，再 ${Math.ceil(t.left)} 秒開始轉送`; });
       return [
+        ...(tr.length ? [note('warn', `正在從備援改成轉送：${tr.slice(0, 4).join('；')}${tr.length > 4 ? ' …' : ''}。這段時間資料過不去（Rapid PVST+ 不用等）。`)] : []),
         note(roots[0] === dev.id ? 'ok' : 'muted', `根橋：${roots.map((r) => nameOf(ctx, r)).join('、')}${roots[0] === dev.id ? '（就是這一台）' : ''}`),
         note('muted', blk.length ? `被封鎖的連接埠：${blk.join('、')}（備援用，其他線路斷掉時會自動開啟）` : '這台沒有被封鎖的連接埠。'),
       ];

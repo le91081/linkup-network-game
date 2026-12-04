@@ -42,7 +42,7 @@ import { eigrpNeighborLines, eigrpTopoLines, eigrpTopoEntryLines, eigrpIfLines, 
 import { ripDbLines, ripProtoLines } from '../engine/rip.js';
 import { epcCmd, epcDelete, epcShow } from '../engine/epc.js';
 import { timeRangeLines } from '../engine/timerange.js';
-import { mstOf, isMst, stpPrio, vlanText, loopGuardOn, udldOn, udldMode } from '../engine/stpcfg.js';
+import { mstOf, isMst, stpPrio, vlanText, loopGuardOn, udldOn, udldMode, stpTimersCfg, uplinkFast, backboneFast } from '../engine/stpcfg.js';
 import { TR_OFF } from '../engine/sim/core.js';
 import { CATALOG, MEDIA, linkInfo, phyConfig, fiberLink } from '../engine/model.js';
 import { xcvrAt, xcvrSerial, MEDIA_TYPE } from '../engine/optics.js';
@@ -61,7 +61,7 @@ import { iosSession, runningConfig, startupConfig, hostName as host, aclName, ac
 import { ipMtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
 import { tunByName, tunnelDetail, dmvpnLines, nhrpLines, nhsLines, ipsecProfileLines, cryptoSessionLines, transformSetLines, bfdLines, pkiCertLines, pkiTrustpointLines } from './cli-tun.js';
 import { cacheFlowLines, flowMonitorLines, flowExporterLines } from './cli-flow.js';
-import { stpDetailLines } from './cli-stp.js';
+import { stpDetailLines, stpRootCost } from './cli-stp.js';
 import { reflexLists } from '../engine/reflex.js';
 import { snoopOn, querierOf } from '../engine/sim.js';
 
@@ -515,13 +515,23 @@ const SHOW = {
     const vl = Object.keys(s.root).length ? Object.keys(s.root) : ['1'];
     for (const v of vl) {
       const root = st.devices[s.root[v] || d.id];
-      o.push(`VLAN${String(v).padStart(4, '0')}`, `  Spanning tree enabled protocol ${s.region ? 'mstp' : 'rstp'}`,
-        `  Root ID    Priority    ${((root.rt.stp.vp || {})[v] ?? root.rt.stp.prio) + (s.region ? 0 : +v)}`, `             Address     ${root.rt.stp.mac}`, ...(root === d ? ['             This bridge is the root'] : []),
-        `  Bridge ID  Priority    ${((s.vp || {})[v] ?? s.prio) + (s.region ? 0 : +v)}  (priority ${(s.vp || {})[v] ?? s.prio} sys-id-ext ${s.region ? 0 : v})`, `             Address     ${s.mac}`, '', pad('Interface', 16) + pad('Role', 6) + pad('Sts', 5) + 'Type');
+      // 計時器：Root ID 那一段是根橋的值（整棵樹實際在用的），Bridge ID 那一段是這台自己設定的（當上根橋才有用）
+      const rp = Object.keys(s.roles).find((p) => s.roles[p][v] === 'root'), rpn = rp ? d.ports.findIndex((p) => p.id === rp) + 1 : 0;
+      o.push(`VLAN${String(v).padStart(4, '0')}`, `  Spanning tree enabled protocol ${s.region ? 'mstp' : s.mode === 'pvst' ? 'ieee' : 'rstp'}`,
+        `  Root ID    Priority    ${((root.rt.stp.vp || {})[v] ?? root.rt.stp.prio) + (s.region ? 0 : +v)}`, `             Address     ${dotMac(root.rt.stp.mac)}`,
+        ...(root === d ? ['             This bridge is the root'] : rp ? [`             Cost        ${stpRootCost(st, d, v)}`, `             Port        ${rpn} (${longIf((d.ports[rpn - 1] || {}).label || rp)})`] : []),
+        stpTimeLine(stpTimersCfg(root, +v)), '',
+        `  Bridge ID  Priority    ${((s.vp || {})[v] ?? s.prio) + (s.region ? 0 : +v)}  (priority ${(s.vp || {})[v] ?? s.prio} sys-id-ext ${s.region ? 0 : v})`, `             Address     ${dotMac(s.mac)}`,
+        stpTimeLine(stpTimersCfg(d, +v)), `             Aging Time  ${macAgeOf(d)} sec`, ...(uplinkFast(d) ? ['  Uplinkfast enabled'] : []), '', pad('Interface', 16) + pad('Role', 6) + pad('Sts', 5) + 'Type');
       for (const [pid, roles] of Object.entries(s.roles)) {
         const r = roles[v];
+        if (!r) continue;
         // loop-inconsistent：收不到 BPDU、本來要變成 Designated，被 Loop Guard 擋下
-        if (r) o.push(pad(pid, 16) + pad({ root: 'Root', desg: 'Desg', altn: 'Altn', loopinc: 'Desg' }[r], 6) + pad(r === 'altn' ? 'BLK' : r === 'loopinc' ? 'BKN*' : stpState(d, pid), 5) + (r === 'loopinc' ? 'P2p *LOOP_Inc' : 'P2p'));
+        // 傳統的 STP 還在等原本記著的 BPDU 過期 (max age)：這個埠還以為自己是備援
+        const tr = s.trans[pid + '|' + v], waiting = tr && tr.phase === 'age';
+        const legacy = s.mode !== 'pvst' && (s.nb[pid] || []).some((id) => st.devices[id] && st.devices[id].rt.stp && st.devices[id].rt.stp.mode === 'pvst');
+        o.push(pad(pid, 16) + pad(waiting ? 'Altn' : { root: 'Root', desg: 'Desg', altn: 'Altn', back: 'Back', loopinc: 'Desg' }[r], 6) + pad(r === 'altn' || r === 'back' ? 'BLK' : r === 'loopinc' ? 'BKN*' : stpState(d, pid, v), 5)
+          + (r === 'loopinc' ? 'P2p *LOOP_Inc' : legacy ? 'P2p Peer(STP)' : 'P2p'));
       }
       // 接終端設備的埠：一律是 Designated；還沒走完 listening / learning 的會顯示 LSN / LRN
       for (const p of d.ports) {
@@ -535,6 +545,55 @@ const SHOW = {
       o.push('');
     }
     return o;
+  },
+  // 每個 VLAN 的根橋：Bridge ID、到根橋的成本、根橋的計時器（整棵樹實際在用的）、這台的 Root Port
+  'show spanning-tree root': (st, d) => {
+    const s = d.rt.stp;
+    if (!isSw(d) || !s) return ['% 這個指令只適用於交換器'];
+    if (!s.on) return ['No spanning tree instance exists.（STP 已關閉）'];
+    const o = ['', '                                        Root    Hello Max Fwd', 'Vlan                   Root ID          Cost    Time  Age Dly  Root Port', '---------------- -------------------- --------- ----- --- ---  ------------'];
+    for (const v of Object.keys(s.root).length ? Object.keys(s.root) : ['1']) {
+      const root = st.devices[s.root[v] || d.id], t = stpTimersCfg(root, +v), rp = Object.keys(s.roles).find((p) => s.roles[p][v] === 'root');
+      o.push(pad('VLAN' + String(v).padStart(4, '0'), 17) + String(((root.rt.stp.vp || {})[v] ?? root.rt.stp.prio) + (s.region ? 0 : +v)).padStart(5) + ' ' + dotMac(root.rt.stp.mac)
+        + String(root === d ? 0 : stpRootCost(st, d, v)).padStart(10) + String(t.hello).padStart(5) + String(t.age).padStart(5) + String(t.fwd).padStart(4) + '  ' + (rp || ''));
+    }
+    return o;
+  },
+  // 每個 VLAN 這台自己的 Bridge ID 與設定的計時器（當上根橋才有用）
+  'show spanning-tree bridge': (st, d) => {
+    const s = d.rt.stp;
+    if (!isSw(d) || !s) return ['% 這個指令只適用於交換器'];
+    if (!s.on) return ['No spanning tree instance exists.（STP 已關閉）'];
+    const o = ['', '                                                   Hello  Max  Fwd', 'Vlan                         Bridge ID              Time  Age  Dly  Protocol', '---------------- --------------------------------- -----  ---  ---  --------'];
+    for (const v of Object.keys(s.root).length ? Object.keys(s.root) : ['1']) {
+      const p = (s.vp || {})[v] ?? s.prio, ext = s.region ? 0 : +v, t = stpTimersCfg(d, +v);
+      o.push(pad('VLAN' + String(v).padStart(4, '0'), 17) + pad(`${String(p + ext).padStart(5)} (${String(p).padStart(5)},${String(ext).padStart(4)}) ${dotMac(s.mac)}`, 34) + String(t.hello).padStart(5) + String(t.age).padStart(6) + String(t.fwd).padStart(5) + '  ' + (s.region ? 'mstp' : s.mode === 'pvst' ? 'ieee' : 'rstp'));
+    }
+    return o;
+  },
+  // UplinkFast：Root Port 那條線斷掉時，備援的上行埠不用等 listening / learning。只有傳統的 PVST+ 用得到
+  'show spanning-tree uplinkfast': (st, d) => {
+    const s = d.rt.stp;
+    if (!isSw(d) || !s) return ['% 這個指令只適用於交換器'];
+    if (!(d.sw.stp || {}).uplinkfast) return ['UplinkFast is disabled'];
+    const o = [uplinkFast(d) ? 'UplinkFast is enabled' : `UplinkFast is enabled but inactive in ${s.mode} mode`, '', 'Station update rate set to 150 packets/sec.', '', 'UplinkFast statistics', '-----------------------',
+      `Number of transitions via uplinkFast (all VLANs)            : ${((st.dyn.stpFast || {})[d.id] || {}).ulf || 0}`, 'Number of proxy multicast addresses transmitted (all VLANs) : 0', '',
+      pad('Name', 21) + 'Interface List', '-------------------- ------------------------------------'];
+    for (const v of Object.keys(s.root)) {
+      const up = Object.keys(s.roles).filter((p) => ['root', 'altn'].includes(s.roles[p][v])).sort((a, b) => (s.roles[a][v] === 'root' ? -1 : 0) - (s.roles[b][v] === 'root' ? -1 : 0));
+      o.push(pad('VLAN' + String(v).padStart(4, '0'), 21) + up.map((p) => p + (s.roles[p][v] === 'root' && stpState(d, p, v) === 'FWD' ? '(fwd)' : '')).join(', '));
+    }
+    return o;
+  },
+  // BackboneFast：別的地方斷線（收到比較差的 BPDU）時，用 RLQ 問根橋還在不在，不用等 max age。每一台都要開
+  'show spanning-tree backbonefast': (st, d) => {
+    const s = d.rt.stp;
+    if (!isSw(d) || !s) return ['% 這個指令只適用於交換器'];
+    if (!(d.sw.stp || {}).backbonefast) return ['BackboneFast is disabled'];
+    const n = ((st.dyn.stpFast || {})[d.id] || {}).bbf || 0;
+    return [backboneFast(d) ? 'BackboneFast is enabled' : `BackboneFast is enabled but inactive in ${s.mode} mode`, '', 'BackboneFast statistics', '-----------------------',
+      `Number of transition via backboneFast (all VLANs)           : ${n}`, `Number of inferior BPDUs received (all VLANs)               : ${n}`, 'Number of RLQ request PDUs received (all VLANs)             : 0',
+      `Number of RLQ response PDUs received (all VLANs)            : ${n}`, `Number of RLQ request PDUs sent (all VLANs)                 : ${n}`, 'Number of RLQ response PDUs sent (all VLANs)                : 0'];
   },
   'show spanning-tree detail': (st, d) => (!isSw(d) || !d.rt.stp ? ['% 這個指令只適用於交換器'] : !d.rt.stp.on ? ['No spanning tree instance exists.（STP 已關閉）'] : stpDetailLines(st, d)),
   'show udld': (st, d) => udldLines(st, d, false),
@@ -555,10 +614,11 @@ const SHOW = {
     const c = d.sw.stp || {}, en = (x) => (x ? 'enabled' : 'disabled');
     const vl = Object.keys(s.root).length ? Object.keys(s.root).map(Number) : [1];
     const mine = vl.filter((v) => s.root[v] === d.id);
-    const o = [`Switch is in ${isMst(d) ? 'mst' : 'rapid-pvst'} mode`, `Root bridge for: ${mine.length ? mine.map((v) => 'VLAN' + String(v).padStart(4, '0')).join(', ') : 'none'}`,
+    const o = [`Switch is in ${s.mode} mode`, `Root bridge for: ${mine.length ? mine.map((v) => 'VLAN' + String(v).padStart(4, '0')).join(', ') : 'none'}`,
       'Extended system ID                      is enabled', `Portfast Default                        is ${en(c.portfastDefault)}`, `Portfast Edge BPDU Guard Default        is ${en(c.bpduguardDefault)}`,
       `Portfast Edge BPDU Filter Default       is ${en(c.bpdufilterDefault)}`, `Loopguard Default                       is ${en(c.loopguardDefault)}`, 'EtherChannel misconfig guard            is enabled',
-      'Configured Pathcost method used is short', 'UplinkFast                              is disabled', 'BackboneFast                            is disabled', '',
+      'Configured Pathcost method used is short', `UplinkFast                              is ${c.uplinkfast ? (s.mode === 'pvst' ? 'enabled' : `enabled but inactive in ${s.mode} mode`) : 'disabled'}`,
+      `BackboneFast                            is ${c.backbonefast ? (s.mode === 'pvst' ? 'enabled' : `enabled but inactive in ${s.mode} mode`) : 'disabled'}`, '',
       pad('Name', 23) + 'Blocking Listening Learning Forwarding STP Active', '---------------------- -------- --------- -------- ---------- ----------'];
     const tot = [0, 0, 0, 0];
     for (const v of vl) {
@@ -566,8 +626,8 @@ const SHOW = {
       for (const p of d.ports) {
         if (!st.rt.links[d.id + ':' + p.id] && d.rt.err[p.id] !== 'root') continue;
         if (d.sw.ports[p.id].mode === 'routed' || !stpVlans(d, p.id).includes(v)) continue;
-        const blk = d.rt.err[p.id] === 'root' || s.blocked.has(p.id + '|' + v), w = stpState(d, p.id);
-        n[blk ? 0 : w === 'LSN' ? 1 : w === 'LRN' ? 2 : 3]++;
+        const tr = s.trans[p.id + '|' + v], blk = d.rt.err[p.id] === 'root' || (s.blocked.has(p.id + '|' + v) && !tr), w = stpState(d, p.id, v);
+        n[blk || w === 'BLK' ? 0 : w === 'LSN' ? 1 : w === 'LRN' ? 2 : 3]++;
       }
       n.forEach((x, k) => { tot[k] += x; });
       o.push(pad('VLAN' + String(v).padStart(4, '0'), 22) + n.map((x, k) => String(x).padStart([9, 10, 9, 11][k])).join('') + String(n.reduce((a, b) => a + b, 0)).padStart(11));
@@ -2214,7 +2274,14 @@ function fhrpView(st, d, i) {
 }
 /** 這個介面上的 PIM 鄰居：同一個網段、也開了 PIM 的其他路由器 */
 const pimNbrs = (st, d, i) => Object.values(st.devices).filter((x) => x !== d && x.routing && x.mcastRouting && !(st.down || {})[x.id]).flatMap((x) => x.ifaces.filter((y) => y.pim && y.rt && y.rt.ip != null && netOf(y.rt.ip, i.rt.bits) === netOf(i.rt.ip, i.rt.bits)).map((y) => ({ dev: x.id, ip: y.rt.ip })));
-const stpState = (d, pid) => (d.rt.wait && d.rt.wait[pid] > 15 ? 'LSN' : d.rt.wait && d.rt.wait[pid] > 0 ? 'LRN' : 'FWD');
+/** 埠的 STP 狀態。v：傳統 STP 把這個 VLAN 原本擋下的埠改成轉送的過程（等 max age 的時候還是 BLK） */
+const stpState = (d, pid, v) => {
+  const t = v != null && d.rt.stp && d.rt.stp.trans && d.rt.stp.trans[pid + '|' + v];
+  if (t) return t.phase === 'age' ? 'BLK' : t.phase === 'lsn' ? 'LSN' : 'LRN';
+  if (!(d.rt.wait && d.rt.wait[pid] > 0)) return 'FWD';
+  return ((d.rt.stp && d.rt.stp.phase) || {})[pid] === 'lsn' ? 'LSN' : 'LRN';
+};
+const stpTimeLine = (t) => `             Hello Time  ${String(t.hello).padStart(2)} sec  Max Age ${String(t.age).padStart(2)} sec  Forward Delay ${String(t.fwd).padStart(2)} sec`;
 /** 這個埠帶著哪些 VLAN（Trunk 是允許的、這台也有的 VLAN） */
 const stpVlans = (d, pid) => { const pc = d.sw.ports[pid]; return isTrunk(d, pid) ? d.sw.vlans.map((v) => v.id).filter((v) => vlanOk(pc, v)) : [pc.vlan, ...(pc.voice ? [pc.voice] : [])]; };
 

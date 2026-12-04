@@ -60,7 +60,7 @@ function parseStub(rest) {
 /** running-config 裡的 eigrp stub 那一行（IOS 連預設的選項也印出來） */
 const stubLine = (st) => `eigrp stub${st.recv ? ' receive-only' : ['conn', 'static', 'sum', 'redist'].filter((k) => st[k]).map((k) => ' ' + { conn: 'connected', static: 'static', sum: 'summary', redist: 'redistributed' }[k]).join('')}`;
 import { parsePeriodic, addRangeLine, rangeLine } from './timespec.js';
-import { vlanNums, vlanText } from './stpcfg.js';
+import { vlanNums, vlanText, STP_TIMERS } from './stpcfg.js';
 const classBitsOf = (ip) => (ip == null ? null : (ip >>> 24) < 128 ? 8 : (ip >>> 24) < 192 ? 16 : 24);
 /** ip rip send / receive version 後面的「1」「2」「1 2」 */
 const ripVers = (v) => { const l = [...new Set(String(v || '').split(/\s+/).filter(Boolean))]; return l.length && l.every((x) => x === '1' || x === '2') ? l.map(Number).sort() : null; };
@@ -686,7 +686,7 @@ const HELP = {
     'write memory          把 running-config 存成 startup-config（沒存檔的設定重新開機後會消失）', 'reload                重新開機，回到 startup-config'],
   config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'hw-module switch 1 upoe-plus（9300 的 UPOE 機種切到 802.3bt 模式，交換器會斷電重開）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
     'router ospf 1', 'router bgp <AS>', 'system mode maintenance / no system mode maintenance（Nexus：維護之前先把流量引走；router bgp 底下也可以單獨下 isolate）', 'route-map / ip prefix-list / ip as-path access-list', 'ip dhcp pool <名稱> / ip dhcp excluded-address <起> <迄>', 'ip nat inside source list 1 interface <介面> overload',
-    'ip nat inside source static <內部 IP> <公用 IP>', 'ip access-list extended <名稱>', 'spanning-tree vlan <清單> priority <值>',
+    'ip nat inside source static <內部 IP> <公用 IP>', 'ip access-list extended <名稱>', 'spanning-tree vlan <清單> priority <值>', 'spanning-tree mode pvst | rapid-pvst | mst', 'spanning-tree vlan <清單> hello-time | forward-time | max-age <秒>',
     'ip dhcp snooping / ip arp inspection vlan <清單>', 'line vty 0 4', 'ntp server <IP> [key <n>] [prefer] / ntp authenticate / ntp authentication-key <n> md5 <密碼> / ntp trusted-key <n>', 'logging host / snmp-server community', 'archive → path flash:<名稱> / maximum <n> / write-memory / log config → logging enable / notify syslog / hidekeys', 'cdp run / no cdp run / lldp run / cdp timer / lldp timer', 'class-map / policy-map（QoS）', 'mls qos（Catalyst 2960）', 'do <show 指令>、end、exit'],
   if: ['ip address <IP> <遮罩> | ip address dhcp', 'shutdown / no shutdown', 'switchport mode access|trunk|dynamic auto|dynamic desirable', 'switchport nonegotiate', 'switchport voice vlan <ID>', 'no cdp enable / no lldp transmit / no lldp receive', 'service-policy input | output <政策>', 'mls qos trust dscp | cos | device cisco-phone', 'auto qos voip cisco-phone', 'power inline auto | never', 'switchport access vlan <ID>',
     'switchport trunk native vlan <ID> / allowed vlan <清單>', 'no switchport（L3 交換器改成 Routed 埠）', 'ip nat inside|outside', 'ip helper-address <IP>',
@@ -752,6 +752,25 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     out.push(`% Access VLAN does not exist. Creating vlan ${id}`);
   };
   /** spanning-tree vlan <清單> priority：清單涵蓋全部 VLAN 時改預設值，否則只改那幾個 VLAN（n 是 null 就是取消） */
+  const setVlanTimer = (list, k, n) => {
+    const nums = vlanNums(list);
+    if (!nums) return err('VLAN 清單的格式：10,20 或 10-20 或 1-4094');
+    const [, lo, hi] = STP_TIMERS[k], kw = { hello: 'hello-time', fwd: 'forward-time', age: 'max-age' }[k];
+    if (n != null && (!Number.isInteger(+n) || String(n).trim() === '' || +n < lo || +n > hi)) return err(`% Invalid input detected：${kw} 的範圍是 ${lo} – ${hi} 秒`);
+    const s = (dev().sw.stp ||= {});
+    const put = (o) => { if (n == null || +n === STP_TIMERS[k][0]) delete o[k]; else o[k] = +n; };
+    if (nums === 'all') {
+      put((s.tm ||= {}));
+      for (const o of Object.values(s.vtm || {})) delete o[k];
+    } else {
+      s.vtm ||= {};
+      for (const v of nums) { const o = (s.vtm[v] ||= {}); if (n == null || (+n === STP_TIMERS[k][0] && !(s.tm || {})[k])) delete o[k]; else o[k] = +n; }
+    }
+    for (const [v, o] of Object.entries(s.vtm || {})) if (!Object.keys(o).length) delete s.vtm[v];
+    if (s.vtm && !Object.keys(s.vtm).length) delete s.vtm;
+    if (s.tm && !Object.keys(s.tm).length) delete s.tm;
+    return undefined;
+  };
   const setVlanPrio = (list, n) => {
     const nums = vlanNums(list);
     if (!nums) return err('VLAN 清單的格式：10,20 或 10-20 或 1-4094');
@@ -2495,9 +2514,17 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       const v = String(m).toLowerCase();
       if (!['pvst', 'rapid-pvst', 'mst'].some((x) => x.startsWith(v))) return err('spanning-tree mode pvst | rapid-pvst | mst');
       const s = (dev().sw.stp ||= {});
-      if ('mst'.startsWith(v)) s.mode = 'mst'; else delete s.mode;
+      // pvst：傳統的 802.1D，每個 VLAN 一棵樹（收斂靠計時器）。NX-OS 沒有這個模式
+      if ('mst'.startsWith(v)) s.mode = 'mst';
+      else if ('pvst'.startsWith(v)) { if (isNexus(dev())) return err('% Invalid command：NX-OS 只有 rapid-pvst 與 mst'); s.mode = 'pvst'; }
+      else delete s.mode;
       return undefined;
     }],
+    // UplinkFast / BackboneFast：傳統的 PVST+ 才有作用（Rapid PVST+ 與 MST 本來就內建同樣的機制，設了也不會啟用）
+    ['spanning-tree uplinkfast [...]', () => needSw() || void ((dev().sw.stp ||= {}).uplinkfast = true)],
+    ['no spanning-tree uplinkfast [...]', () => needSw() || void (delete (dev().sw.stp ||= {}).uplinkfast)],
+    ['spanning-tree backbonefast', () => needSw() || void ((dev().sw.stp ||= {}).backbonefast = true)],
+    ['no spanning-tree backbonefast', () => needSw() || void (delete (dev().sw.stp ||= {}).backbonefast)],
     ['spanning-tree mst configuration', () => { const e = needSw(); if (e) return e; const s = (dev().sw.stp ||= {}); s.mst ||= {}; enter('mstcfg', null); return undefined; }],
     ['spanning-tree mst <id> priority <n>', ([id, n]) => {
       const e = needSw(); if (e) return e;
@@ -2558,6 +2585,11 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       return undefined;
     }],
     ['no spanning-tree vlan <list> priority', ([list]) => needSw() || setVlanPrio(list, null)],
+    // 計時器：只有根橋的值有用（BPDU 帶著，整棵樹都照它的）
+    ...[['hello-time', 'hello'], ['forward-time', 'fwd'], ['max-age', 'age']].flatMap(([kw, k]) => [
+      [`spanning-tree vlan <list> ${kw} <n>`, ([list, n]) => needSw() || setVlanTimer(list, k, n)],
+      [`no spanning-tree vlan <list> ${kw} [...]`, ([list]) => needSw() || setVlanTimer(list, k, null)],
+    ]),
     ['spanning-tree vlan <list>', () => needSw() || void ((dev().sw.stp ||= {}).on = true)],
     ['no spanning-tree vlan <list>', () => needSw() || void ((dev().sw.stp ||= {}).on = false)],
     ['ip nat inside source list <acl> interface <if> [...]', ([acl, name]) => {
@@ -6188,13 +6220,22 @@ export function runningConfig(state, dev) {
     if (isUpoe(dev) && dev.upoeBt) o.push('!', 'hw-module switch 1 upoe-plus');
     if ((sw.staticMacs || []).length) o.push('!', ...sw.staticMacs.map((e) => `mac address-table static ${dotMac(e.mac)} vlan ${e.vlan} ${e.drop ? 'drop' : 'interface ' + longIf((dev.ports.find((p) => p.id === e.port) || { label: e.port }).label)}`));
     const stp = sw.stp || {};
-    o.push('!', `spanning-tree mode ${stp.mode === 'mst' ? 'mst' : 'rapid-pvst'}`);
+    o.push('!', `spanning-tree mode ${stp.mode === 'mst' ? 'mst' : stp.mode === 'pvst' ? 'pvst' : 'rapid-pvst'}`);
+    if (stp.uplinkfast) o.push('spanning-tree uplinkfast');
+    if (stp.backbonefast) o.push('spanning-tree backbonefast');
     if (stp.on === false) o.push('no spanning-tree vlan 1-4094');
     else if (stp.prio != null && stp.prio !== '' && +stp.prio !== 32768) o.push(`spanning-tree vlan 1-4094 priority ${+stp.prio}`);
     // 個別 VLAN 的優先權：一樣的值寫成一行
     const byP = {};
     for (const [v, p] of Object.entries(stp.vprio || {})) (byP[p] ||= []).push(+v);
     for (const [p, l] of Object.entries(byP)) o.push(`spanning-tree vlan ${vlanText(l)} priority ${p}`);
+    // 計時器：一樣的值寫成一行
+    for (const [k, kw] of [['hello', 'hello-time'], ['fwd', 'forward-time'], ['age', 'max-age']]) {
+      if ((stp.tm || {})[k]) o.push(`spanning-tree vlan 1-4094 ${kw} ${stp.tm[k]}`);
+      const byT = {};
+      for (const [v, t] of Object.entries(stp.vtm || {})) if (t[k]) (byT[t[k]] ||= []).push(+v);
+      for (const [n, l] of Object.entries(byT)) o.push(`spanning-tree vlan ${vlanText(l)} ${kw} ${n}`);
+    }
     if (stp.mst && (stp.mst.name || stp.mst.rev || Object.keys(stp.mst.map || {}).length)) {
       o.push('!', 'spanning-tree mst configuration');
       if (stp.mst.name) o.push(` name ${stp.mst.name}`);

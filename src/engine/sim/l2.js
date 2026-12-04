@@ -46,6 +46,8 @@ function portUsable(d, pid) {
   return !l || (l.state === 'bundled' && l.carrier);
 }
 const stpBlocked = (d, pid, v) => !!(d.rt.stp && d.rt.stp.blocked.has(pid + '|' + v));
+/** 傳統 STP 正在把這個埠從備援改成轉送（等 max age、listening、learning）：記下來，連不上的時候說得出原因 */
+const stpvNote = (d, pid, v, notes) => { const t = d.rt.stp && d.rt.stp.trans && d.rt.stp.trans[pid + '|' + v]; if (t) notes.stpv ||= { dev: d.id, pid, v, left: t.left, phase: t.phase }; };
 
 /** 訊框從某埠進入交換器 → 回傳內部 VLAN 鍵值，或 DROP */
 function ingressKey(dev, pid, tag, mac, notes) {
@@ -79,7 +81,8 @@ function ingressKey(dev, pid, tag, mac, notes) {
   } else {
     v = pc.vlan; // 不帶標籤，或只帶優先權的 802.1p 標籤 (VLAN 0)
   }
-  if (!vlanExists(dev, v) || stpBlocked(dev, pid, v)) return DROP;
+  if (!vlanExists(dev, v)) return DROP;
+  if (stpBlocked(dev, pid, v)) { stpvNote(dev, pid, v, notes); return DROP; }
   // mac address-table static … drop：這個 MAC 送來的訊框直接丟掉
   if (mac) { const st = staticMac(dev, v, mac); if (st && st.drop) { notes.drop ||= `${dev.name}（mac address-table static ${mac} vlan ${v} drop）`; return DROP; } }
   return v;
@@ -176,6 +179,7 @@ export function l2Explore(state, devId, iface, opts = {}) {
       if (exceptPort === 'nve' && d.esiMh && esBlocks(state, d, pid, ((path[path.length - 1] || {}).vx || { a: {} }).a.dev)) continue; // ESI：只有 DF 把 VXLAN 收到的廣播送進 ES
       if (hv && (d.ports.some((p) => p.id === pid && p.media !== 'virt') ? upIn || (!ih && pid !== pin) : !mine(pid))) continue;
       if (d.rt.wait && d.rt.wait[pid] > 0 && links[d.id + ':' + pid]) { out.stp ||= { dev: d.id, pid, left: d.rt.wait[pid] }; continue; }
+      stpvNote(d, pid, key, out);
       const t = egressTag(d, pid, key);
       if (t === DROP) continue;
       // 雙重標籤：交換器送出去時只處理外層（Native VLAN 不加標籤），裡面那層原封不動，對面看到的就是裡面那層
