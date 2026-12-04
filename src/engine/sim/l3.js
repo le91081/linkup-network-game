@@ -1,7 +1,7 @@
 // 位址取得與路由表：DHCP 租約與 Relay、VRRP / HSRP、路由表與最長相符、DHCP 的 DORA 動畫
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { BCAST, onHop } from '../wire.js';
-import { HSRP_HOLD, fhrpDecrement, fhrpGroup, fhrpPreempt, fhrpProto, trackUp } from '../track.js';
+import { fhrpAuth, fhrpAuthSig, fhrpDecrement, fhrpGroup, fhrpPreempt, fhrpProto, fhrpTimers, trackUp } from '../track.js';
 import { computeBgp } from '../bgp.js';
 import { computeVpn } from '../mplsvpn.js';
 import { computeOspf, ospfArea } from '../ospf.js';
@@ -235,7 +235,6 @@ export function relayPass(state, old) {
   return changed;
 }
 
-const VRRP_DOWN = 3; // Master_Down_Interval：大約三個通告間隔沒聽到 Master，Backup 才會接手
 
 export function prepVrrp(state) {
   const dyn = state.dyn, now = state.clock;
@@ -245,7 +244,9 @@ export function prepVrrp(state) {
       const v = i.vrrp;
       if (!v || !v.on) continue;
       const vip = parseIp(v.vip || ''), proto = fhrpProto(v), grp = fhrpGroup(v);
-      const base = { proto, grp, cfgPrio: +v.prio || 100, pre: fhrpPreempt(v) };
+      // tm：計時器。VRRP 大約三個通告間隔沒聽到 Master（Master_Down_Interval），HSRP 是 holdtime 沒聽到 Active，才會接手
+      const base = { proto, grp, cfgPrio: +v.prio || 100, pre: fhrpPreempt(v), tm: fhrpTimers(v), sig: fhrpAuthSig(d, v), learn: proto === 'vrrp' && !!v.learn,
+        own: proto === 'vrrp' ? !v.learn : +v.hello > 0 };
       if (i.rt.ip == null || !i.rt.link) { i.rt.vrrp = { ...base, state: 'init', why: '介面沒有 IP 或沒有連線' }; continue; }
       if (vip == null || !sameNet(vip, i.rt.ip, i.rt.bits)) { i.rt.vrrp = { ...base, state: 'init', why: '虛擬 IP 必須和介面位於同一個子網路' }; continue; }
       // track 的物件 Down：優先權扣掉 decrement（最低到 1）
@@ -260,14 +261,21 @@ export function prepVrrp(state) {
   for (const x of c) {
     // 同一個廣播網域裡、同一個協定與群組號碼的才是同一組（VRRP 和 HSRP 彼此聽不懂，群組號碼不同也各做各的）
     const seen = l2Explore(state, x.d.id, x.i).map((e) => c.find((y) => y.i === e.iface)).filter(Boolean);
-    const peers = seen.filter((y) => y.proto === x.proto && y.grp === x.grp && y.vip === x.vip);
+    // 同一組、但是驗證對不上的：對方的 Hello 一律丟掉，等於聽不到（兩台都當 Active）。VRRP 的通告間隔不一樣也是丟掉，除非有一邊設了 timers learn
+    const same = seen.filter((y) => y.proto === x.proto && y.grp === x.grp && y.vip === x.vip);
+    const tmOk = (y) => x.proto !== 'vrrp' || y.tm.hello === x.tm.hello || x.learn || y.learn;
+    const peers = same.filter((y) => y.sig === x.sig && tmOk(y));
+    const badAuth = same.filter((y) => y.sig !== x.sig), badTimer = same.filter((y) => y.sig === x.sig && !tmOk(y));
     const odd = seen.find((y) => y.vip === x.vip && (y.proto !== x.proto || y.grp !== x.grp));
     const members = [x, ...peers];
     const best = members.reduce((p, q) => (better(q, p) ? q : p));
     let rec = dyn.vrrp[x.key];
     if (!rec) rec = dyn.vrrp[x.key] = dyn.boot ? { state: best === x ? 'master' : 'backup', lost: null } : { state: 'backup', lost: null };
     const master = peers.find((p) => prev[p.key] === 'master'); // 上一刻還在轉送的那一台
-    const downIv = x.proto === 'vrrp' ? VRRP_DOWN : HSRP_HOLD;
+    // 計時器不是自己設定的（HSRP / GLBP 沒有下 timers；VRRP 設了 timers learn）：照 Active 的 Hello 裡寫的用，Active 不見了也還是用學到的那一組
+    const tmOf = (p) => (p.own ? p.tm : (dyn.vrrp[p.key] && dyn.vrrp[p.key].tm) || p.tm);
+    if (!x.own && master) rec.tm = tmOf(master);
+    const tm = tmOf(x), downIv = tm.hold;
     let st, wait = 0;
     if (rec.state === 'master') {
       // 我是 Master / Active：比我優先、而且會搶（或本來也是 Master，例如斷掉的線接回來）的那一台出現了才讓出去
@@ -286,9 +294,13 @@ export function prepVrrp(state) {
     }
     if (st === 'master' || master) rec.lost = null;
     rec.state = st;
+    if (st === 'master') delete rec.tm; // 自己當上 Active：用自己的計時器
     x.peers = peers;
+    x.hold = st === 'master' ? x.tm.hold : tm.hold;
     x.i.rt.vrrp = { state: st, peers: peers.length, wait: wait > 0 ? wait : 0, proto: x.proto, grp: x.grp, prio: x.prio, cfgPrio: x.cfgPrio, pre: x.pre, dec: x.dec,
-      members: peers.map((p) => [p.d.id, p.i.id]), odd: odd ? { dev: odd.d.id, proto: odd.proto, grp: odd.grp } : null };
+      members: peers.map((p) => [p.d.id, p.i.id]), odd: odd ? { dev: odd.d.id, proto: odd.proto, grp: odd.grp } : null,
+      hello: st === 'master' ? x.tm.hello : tm.hello, hold: x.hold, ...(st !== 'master' && !x.own && rec.tm && (tm.hello !== x.tm.hello || tm.hold !== x.tm.hold) ? { learned: true } : {}), auth: fhrpAuth(x.d, x.i.vrrp),
+      ...(badAuth.length ? { badAuth: badAuth.map((p) => ({ dev: p.d.id, ip: p.i.rt.ip })) } : {}), ...(badTimer.length ? { badTimer: badTimer.map((p) => ({ dev: p.d.id, ip: p.i.rt.ip, adv: p.tm.hello })) } : {}) };
     if (st === 'master' && x.proto !== 'glbp') x.i.rt.vips.push(x.vip);
   }
   // 這一輪有人接手了：整組的「聽不到 Master」計時歸零（下次 Master 消失才從頭計時）
@@ -297,12 +309,11 @@ export function prepVrrp(state) {
 }
 
 // ── GLBP：AVG（Active）回答虛擬 IP 的 ARP，最多四台 AVF 各負責一個虛擬 MAC 一起轉送 ──
-export const GLBP_HOLD = 10;
 const glbpMac = (grp, n) => `00:07:b4:00:${(grp & 255).toString(16).padStart(2, '0')}:${n.toString(16).padStart(2, '0')}`;
 function prepGlbp(state, c) {
   const now = state.clock, tbl = (state.dyn.glbp ||= {}), out = (state.rt.glbp = {});
   const groups = {};
-  for (const x of c) if (x.proto === 'glbp') (groups[fmtIp(x.vip) + '|' + x.grp] ||= []).push(x);
+  for (const x of c) if (x.proto === 'glbp') (groups[fmtIp(x.vip) + '|' + x.grp + (x.sig ? '|' + x.sig : '')] ||= []).push(x);
   for (const [k, members] of Object.entries(groups)) {
     const rec = (tbl[k] ||= { fw: {}, lost: {} });
     const alive = new Set(members.map((x) => x.key));
@@ -338,9 +349,10 @@ function prepGlbp(state, c) {
     const backup = own.filter((f) => !low[f.owner]).sort((a, b) => a.n - b.n)[0];
     // 權重太低的 AVF：它的虛擬 MAC 立刻交給另一台還在轉送的 AVF（secondary forwarder）
     for (const f of own) if (low[f.owner]) { f.low = true; f.owner = backup ? backup.owner : null; }
+    const hold = (avg || members[0]).tm.hold;
     for (const [n, L] of Object.entries(rec.lost)) {
-      const wait = L.at + GLBP_HOLD - now;
-      if (wait > 0) state.rt.pending.push({ at: L.at + GLBP_HOLD, dev: members[0].d.id, kind: 'vrrp', text: `GLBP：其他 AVF 接手 ${glbpMac(members[0].grp, +n)}` });
+      const wait = L.at + hold - now;
+      if (wait > 0) state.rt.pending.push({ at: L.at + hold, dev: members[0].d.id, kind: 'vrrp', text: `GLBP：其他 AVF 接手 ${glbpMac(members[0].grp, +n)}` });
       own.push({ n: +n, mac: glbpMac(members[0].grp, +n), owner: wait > 0 ? null : backup ? backup.owner : null, wait: wait > 0 ? wait : 0, prev: L.prev });
     }
     own.sort((a, b) => a.n - b.n);

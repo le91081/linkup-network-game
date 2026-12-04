@@ -9,7 +9,6 @@
 import { parseIp } from './ip.js';
 
 const BCAST = 'ff:ff:ff:ff:ff:ff';
-const HSRP_HELLO = 3, HSRP_HOLD = 10; // 和 track.js 的 HSRP_HOLD 一樣：10 秒沒聽到 Active，Standby 才接手
 const K_DEFAULT = [1, 0, 1, 0, 0];
 const hx = (n) => (n & 255).toString(16).padStart(2, '0');
 /** 224.0.0.n */
@@ -64,21 +63,25 @@ export function l3Hellos(state, d, i) {
   const fv = rt.vrrp, cfg = i.vrrp;
   if (fv && cfg && cfg.on && fv.state && fv.state !== 'init') {
     const vip = parseIp(cfg.vip || '') || 0, grp = +fv.grp || 0;
+    // 驗證：明文的字串就在封包裡；MD5 只有摘要
+    const a = fv.auth, au = !a ? { auth: 'none' } : a.mode === 'md5' ? { auth: 'md5' } : { auth: 'text', key: a.key, ...(a.def ? { def: true } : {}) };
+    const hello = fv.hello || 3, hold = fv.hold || 10;
     if (fv.proto === 'vrrp') {
       // 通告的來源 MAC 是虛擬 MAC：交換器靠它知道虛擬 MAC 現在在哪一個埠
-      if (fv.state === 'master') out.push({ every: 1, f: ipf('vrrp', G(18), 40, { ttl: 255, smac: `00:00:5e:00:01:${hx(grp)}`, vrrp: { vrid: grp, prio: fv.prio, vip, adv: 1 } }) });
+      if (fv.state === 'master') out.push({ every: fv.hello || 1, f: ipf('vrrp', G(18), 40 + (au.auth === 'md5' ? 16 : 0), { ttl: 255, smac: `00:00:5e:00:01:${hx(grp)}`, vrrp: { vrid: grp, prio: fv.prio, vip, adv: fv.hello || 1, ...au } }) });
     } else {
       // Standby：還沒當上 Active 的那幾台裡優先權最高的；其他的是 Listen（HSRP 的 Listen 不送 Hello）
       const others = (fv.members || []).map(([dv, id]) => { const x = state.devices[dv], j = x && x.ifaces.find((y) => y.id === id); return j && j.rt && j.rt.vrrp && j.rt.vrrp.state === 'backup' ? j : null; }).filter(Boolean);
       const standby = fv.state === 'backup' && !others.some((j) => j.rt.vrrp.prio > fv.prio || (j.rt.vrrp.prio === fv.prio && j.rt.ip > ip));
       const role = fv.state === 'master' ? 'Active' : standby ? 'Standby' : 'Listen';
       if (fv.proto === 'hsrp' && role !== 'Listen') {
-        out.push({ every: HSRP_HELLO, f: ipf('udp', G(2), 48, { sport: 1985, dport: 1985, smac: role === 'Active' ? `00:00:0c:07:ac:${hx(grp)}` : mac, hsrp: { state: role, grp, prio: fv.prio, vip, hello: HSRP_HELLO, hold: HSRP_HOLD, auth: 'cisco' } }) });
+        out.push({ every: hello, f: ipf('udp', G(2), 48 + (au.auth === 'md5' ? 30 : 0), { sport: 1985, dport: 1985, smac: role === 'Active' ? `00:00:0c:07:ac:${hx(grp)}` : mac, hsrp: { state: role, grp, prio: fv.prio, vip, hello, hold, ...au } }) });
       }
       if (fv.proto === 'glbp') {
         const fwd = +fv.fwd || 0;
-        out.push({ every: 3, f: ipf('udp', G(102), 68 + (fwd ? 20 : 0), { sport: 3222, dport: 3222, ttl: 255,
-          glbp: { state: role, grp, prio: fv.prio, vip, fwd, vmac: fwd ? `00:07:b4:00:${hx(grp)}:${hx(fwd)}` : null, weight: (fv.weight || {}).w ?? 100 } }) });
+        const alen = au.auth === 'md5' ? 24 : au.auth === 'text' ? 4 + au.key.length : 0;
+        out.push({ every: hello, f: ipf('udp', G(102), 68 + (fwd ? 20 : 0) + alen, { sport: 3222, dport: 3222, ttl: 255,
+          glbp: { state: role, grp, prio: fv.prio, vip, fwd, vmac: fwd ? `00:07:b4:00:${hx(grp)}:${hx(fwd)}` : null, weight: (fv.weight || {}).w ?? 100, hello, hold, ...au } }) });
       }
     }
   }

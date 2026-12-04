@@ -1,11 +1,59 @@
 // 閘道備援 (VRRP / HSRP)、物件追蹤 (track) 與 IP SLA 的設定頁面
-import { h, button } from './dom.js';
+import { h, button, icon, toast } from './dom.js';
 import { inp, sel, toggle, field, note, cardHead, badge, grid2, bind, del, isIp, isNum } from './form.js';
 import { fmtIp } from '../engine/ip.js';
-import { trackUp, trackText, trackUsers, slaKey, SLA_FREQ, fhrpProto, fhrpGroup, fhrpPreempt, FHRP_DEC, HSRP_HOLD } from '../engine/track.js';
+import { trackUp, trackText, trackUsers, slaKey, SLA_FREQ, fhrpProto, fhrpGroup, fhrpPreempt, fhrpTimers, FHRP_DEC } from '../engine/track.js';
 
 const l3Ifs = (dev) => dev.ifaces.filter((i) => i.bind.t !== 'wlan');
 const nextNo = (obj) => Math.max(0, ...Object.keys(obj || {}).map(Number)) + 1;
+
+/** FHRP 的驗證與計時器（收合起來，設定過才展開）。和 CLI 的 standby <g> authentication / timers 是同一份 */
+function fhrpAdv(ctx, i, v, proto) {
+  const { dev, app } = ctx;
+  const key = `${dev.id}:${i.id}:fhrp`, kw = proto === 'hsrp' ? 'standby' : proto;
+  const a = v.auth || {}, mode = !v.auth ? 'none' : a.chain != null ? 'chain' : a.mode === 'md5' ? 'md5' : 'text';
+  const tm = fhrpTimers(v), setTm = proto === 'vrrp' ? +v.adv > 0 || !!v.learn : +v.hello > 0;
+  const set = mode !== 'none' || setTm, open = app.adv.has(key) || set;
+  const sum = set ? `（${[mode === 'none' ? '' : mode === 'text' ? '明文驗證' : 'MD5 驗證', !setTm ? '' : proto !== 'vrrp' ? `Hello ${tm.hello} 秒 / Hold ${tm.hold} 秒` : v.learn ? 'timers learn' : `每 ${tm.hello} 秒通告`].filter(Boolean).join('、')}）` : '';
+  const btn = h('button', {
+    type: 'button', class: 'advbtn' + (open ? ' on' : ''),
+    onclick: () => { if (app.adv.has(key)) app.adv.delete(key); else app.adv.add(key); app.renderPanel(); },
+  }, icon(open ? 'down' : 'chevron', 13), `驗證與計時器${sum}`);
+  if (!open) return btn;
+  const chains = Object.keys(dev.keyChains || {});
+  const secs = (x) => { const n = +x; return /^\d+(\.\d+)?$/.test(x) && n > 0 ? n : null; };
+  return h('div', { class: 'mtu-blk' }, btn,
+    grid2(
+      field('驗證 (authentication)', sel(ctx, () => mode, (x) => {
+        if (x === 'none') delete v.auth;
+        else if (x === 'chain') v.auth = { mode: 'md5', chain: a.chain || chains[0] || '' };
+        else v.auth = { mode: x, key: a.key || '' };
+      }, [['none', proto === 'hsrp' ? '預設（明文的 cisco）' : '沒有'], ['text', '明文 (text)'], ['md5', 'MD5 (key-string)'], ...(chains.length || mode === 'chain' ? [['chain', 'MD5 (key-chain)']] : [])], { rerender: true })),
+      mode === 'chain' && field('Key chain', sel(ctx, () => a.chain || '', (x) => { v.auth = { mode: 'md5', chain: x }; },
+        chains.map((c) => [c, c]).concat(chains.includes(a.chain) ? [] : [[a.chain || '', `${a.chain || '（沒有）'}（不存在）`]]), { rerender: true })),
+      (mode === 'text' || mode === 'md5') && field(mode === 'md5' ? '金鑰 (key-string)' : '字串', inp(ctx, () => a.key || '', (x) => {
+        const s = String(x).trim();
+        if (mode === 'text' && (/\s/.test(s) || (proto !== 'glbp' && s.length > 8))) { toast('明文的驗證字串最多 8 個字元，不能有空白', 'bad'); return; }
+        v.auth = { mode, key: s };
+      }, { ph: '兩台要一樣', check: (x) => mode !== 'text' || (!/\s/.test(x) && (proto === 'glbp' || x.length <= 8)), rerender: true }), mode === 'text' ? '每一個 Hello 都帶著，擷取封包就看得到' : '只送摘要，封包裡沒有金鑰'),
+      proto === 'vrrp'
+        ? field('通告間隔（秒）', inp(ctx, () => (+v.adv > 0 ? String(v.adv) : ''), (x) => {
+          if (x === '' || +x === 1) { delete v.adv; return; }
+          const n = secs(x);
+          if (n == null || n > 255 || n < 0.05) { toast('通告間隔是 1 – 255 秒（毫秒寫成小數，最小 0.05）', 'bad'); return; }
+          v.adv = n;
+        }, { ph: '1（預設）', w: '7em', rerender: true }), '三個間隔沒聽到 Master 就接手')
+        : field('Hello / Hold（秒）', inp(ctx, () => (+v.hello > 0 ? `${v.hello} / ${tm.hold}` : ''), (x) => {
+          if (!String(x).trim()) { delete v.hello; delete v.hold; return; }
+          const m = String(x).trim().split(/[\s/,]+/), hello = secs(m[0] || ''), hold = secs(m[1] || '');
+          if (m.length !== 2 || hello == null || hold == null || hold <= hello) { toast('寫成「hello / holdtime」，例如 1 / 3；holdtime 要比 hello 大', 'bad'); return; }
+          v.hello = hello; v.hold = hold;
+        }, { ph: '3 / 10（預設）', w: '9em', rerender: true }), `${kw} ${fhrpGroup(v)} timers`)),
+    proto === 'vrrp' && h('div', { class: 'toggles' }, toggle(ctx, () => !!v.learn, (on) => { if (on) v.learn = true; else delete v.learn; }, '通告間隔照 Master 的用 (timers learn)', { rerender: true })),
+    note('muted', proto === 'vrrp'
+      ? '同一組的驗證和通告間隔都要一樣：不一樣的通告會被丟掉，兩台各自都當 Master。Backup 設了 timers learn 就照 Master 通告裡寫的間隔。'
+      : `同一組的驗證要一樣：不一樣的 Hello 會被丟掉，兩台各自都當 Active。計時器只要設在 Active 那一台：其他台沒有自己設定的話，照 Active 的 Hello 裡寫的用。${proto === 'hsrp' ? 'HSRP 沒有設定驗證時，用的是明文的 cisco。' : ''}`));
+}
 
 /** 介面上的 VRRP / HSRP */
 export function fhrpBlock(ctx, i) {
@@ -23,6 +71,7 @@ export function fhrpBlock(ctx, i) {
     v.on && h('div', { class: 'toggles' },
       toggle(ctx, () => fhrpPreempt(v), (on) => { if (proto === 'vrrp') { if (on) delete v.preempt; else v.preempt = false; } else if (on) v.preempt = true; else delete v.preempt; },
         `優先權比較高時搶回${proto === 'glbp' ? ' AVG' : '轉送權'} (preempt)${proto === 'vrrp' ? '：VRRP 預設會搶' : `：${proto.toUpperCase()} 預設不搶`}`)),
+    v.on && fhrpAdv(ctx, i, v, proto),
     // GLBP 的權重：weighted 依比例分配；weighting track 扣權重，掉到 lower 以下就不再轉送
     v.on && proto === 'glbp' && grid2(
       field('權重 (weighting)', inp(ctx, () => String((v.weight || {}).max || 100), (x) => { const n = +x; if (!(n >= 1 && n <= 254)) return; v.weight = { ...(v.weight || {}), max: n }; if (n === 100 && v.weight.lower == null && v.weight.upper == null) delete v.weight; }, { ph: '100', check: isNum(1, 254) })),
@@ -53,7 +102,7 @@ export function fhrpBlock(ctx, i) {
       const out = [];
       if (s.state === 'master') out.push(note('ok', `${who[0]}：目前由這台回應虛擬 IP${s.peers ? '' : '（沒有看到同一組的其他成員）'}${pri ? '。' + pri : ''}`));
       else if (s.state === 'backup' && s.wait > 0) out.push(note('warn', `${who[1]}：聽不到 ${who[0]}，再 ${Math.ceil(s.wait)} 秒接手。這段時間沒有人回應虛擬 IP。`));
-      else if (s.state === 'backup') out.push(note('muted', `${who[1]}：待命中，${who[0]} 故障約 ${proto === 'vrrp' ? 3 : HSRP_HOLD} 秒後接手${pri ? '。' + pri : ''}`));
+      else if (s.state === 'backup') out.push(note('muted', `${who[1]}：待命中，${who[0]} 故障約 ${Math.round((s.hold || fhrpTimers(v).hold) * 10) / 10} 秒後接手${s.learned ? '（計時器是從對方的 Hello 學來的）' : ''}${pri ? '。' + pri : ''}`));
       else out.push(note('warn', s.why));
       if (proto === 'glbp' && s.glbp) {
         const G = (state.rt.glbp || {})[s.glbp] || { fwds: [] }, me = dev.id + '/' + i.id;
@@ -68,6 +117,10 @@ export function fhrpBlock(ctx, i) {
         const higher = peers.filter((p) => p.r.prio > s.prio);
         if (higher.length && higher.every((p) => !p.r.pre)) out.push(note('warn', `優先權已經降到 ${s.prio}，比 ${higher.map((p) => p.x.name).join('、')} 低，但對方沒有設定 preempt，不會把轉送權搶過去。`));
       }
+      const nm = (p) => `${state.devices[p.dev] ? state.devices[p.dev].name : p.dev}（${fmtIp(p.ip)}）`;
+      for (const p of s.badAuth || []) out.push(note('warn', `${nm(p)} 的驗證和這台不一樣：它的 Hello 被丟掉，等於聽不到對方，兩台都在回應虛擬 IP。兩台的驗證方式和字串要完全一樣（大小寫也算）。`));
+      for (const p of s.badTimer || []) out.push(note('warn', `${nm(p)} 的通告間隔是 ${p.adv} 秒，和這台不一樣：它的通告被丟掉，兩台都當 Master。把間隔設成一樣，或開 timers learn。`));
+      if (s.auth && s.auth.bad) out.push(note('warn', `key chain ${s.auth.chain} 不存在，或裡面沒有 key-string：對方的 Hello 全部驗證失敗。`));
       if (s.odd) out.push(note('warn', `同一個網段上的 ${state.devices[s.odd.dev] ? state.devices[s.odd.dev].name : s.odd.dev} 用的是 ${s.odd.proto.toUpperCase()} 群組 ${s.odd.grp}：協定或群組號碼不同，兩台不會協調，會同時回應虛擬 IP。`));
       return out;
     }));

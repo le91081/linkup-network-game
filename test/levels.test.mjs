@@ -10397,7 +10397,7 @@ console.log('\n封包擷取：背景的控制封包（路由協定與 FHRP 的 H
     const all = frames(s, 'pc10'), hs = named(s, 'pc10', 'HSRP'), os = named(s, 'pc10', 'OSPF'), stp = named(s, 'pc10', 'STP');
     const act = hs.filter((f) => f.hsrp.state === 'Active'), sby = hs.filter((f) => f.hsrp.state === 'Standby');
     ok(act.length === 10 && sby.length === 10 && act.every((f) => f.smac === '00:00:0c:07:ac:0a' && f.dst === parseIp('224.0.0.2') && f.dport === 1985 && f.ttl === 1)
-      && sby.every((f) => f.smac !== '00:00:0c:07:ac:0a') && new Set(sby.map((f) => f.src)).size === 1 && hs.every((f) => f.hsrp.grp === 10 && f.hsrp.vip === parseIp('10.10.10.1') && f.hsrp.auth === 'cisco'),
+      && sby.every((f) => f.smac !== '00:00:0c:07:ac:0a') && new Set(sby.map((f) => f.src)).size === 1 && hs.every((f) => f.hsrp.grp === 10 && f.hsrp.vip === parseIp('10.10.10.1') && f.hsrp.auth === 'text' && f.hsrp.key === 'cisco' && f.hsrp.def),
     `同一個 VLAN 的電腦收得到 HSRP Hello：Active（來源是虛擬 MAC 0000.0c07.ac0a）與 Standby 每 3 秒各一個，群組、虛擬 IP、驗證字串 cisco 都是明文（${act.length} + ${sby.length}）`);
     ok(os.length === 0, '這一關使用者的 VLAN 已經設了 passive-interface：電腦收不到 OSPF Hello');
     ok(all.every((f) => wire.isL2Frame(f) || (f.src >>> 8) === (parseIp('10.10.10.0') >>> 8)) && !all.some((f) => f.tag != null), '只收得到自己這個 VLAN 的：VLAN 20 的 Hello 不會送到 VLAN 10 的埠，Access 埠送出來的也沒有標籤');
@@ -10530,6 +10530,188 @@ console.log('\n封包擷取：背景的控制封包（路由協定與 FHRP 的 H
     ok(ub[20] === 0x01 && ub[21] === 0x11 && ub[22] === 0x21 && text(ub).includes('SW-B Gi0/9') && sum(ub.slice(22, 14 + ((ub[12] << 8) | ub[13]))) === 0xffff
       && vb.length === 94 && vb[20] === 0x20 && vb[21] === 0x03 && vb[23] === 1 && vb[25] === 4 && text(vb).includes('CORP') && vb[61] === 7,
     'UDLD（Probe，Echo 裡是對面的設備與埠）與 VTP（Summary：網域 CORP、revision 7）的位元組');
+  }
+}
+
+console.log('\nFHRP 的驗證與計時器（standby / vrrp / glbp 的 authentication 與 timers）');
+{
+  const wire = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const cli = (s, id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) { const r = iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); if (r.changed) settle(s); } return out.join('\n'); }; };
+  const start = (id) => { const lv = LEVELS.find((x) => x.id === id), s = lv.setup(); lv.solve(s); settle(s); return s; };
+  const sum = (b) => { let x = 0; for (let k = 0; k < b.length; k += 2) x += (b[k] << 8) + (b[k + 1] || 0); while (x >>> 16) x = (x & 0xffff) + (x >>> 16); return x; };
+  const named = (s, id, n) => wire.captureOf(s, id).frames.filter((f) => wire.protoName(f) === n);
+  const again = (s, id) => { wire.setCapture(s, id, true); };
+  const text = (b) => new TextDecoder('latin1').decode(new Uint8Array(b));
+  const ipHdrOk = (f) => { const b = frameBytes(f), o = f.tag != null ? 18 : 14; return b.length === f.len && sum(b.slice(o, o + (b[o] & 15) * 4)) === 0xffff; };
+  const fh = (s, dev, ifId) => s.devices[dev].ifaces.find((i) => i.id === ifId).rt.vrrp;
+  const logs = (s, id) => ((s.dyn.log || {})[id] || []).map((e) => e.line).join('\n');
+  const rc = (s, id) => [].concat(runningConfig(s, s.devices[id])).join('\n') + '\n';
+  const conf = (s, id, ifName, ...lines) => cli(s, id)('enable', 'configure terminal', `interface ${ifName}`, ...lines, 'end');
+
+  // ── HSRP（園區：DSW-1 是 VLAN 10 群組 10 的 Active，DSW-2 是 Standby）──
+  {
+    const s = start('l183');
+    const a = () => fh(s, 'dsw1', 'vlan10'), b = () => fh(s, 'dsw2', 'vlan10');
+    const show = (id) => cli(s, id)('enable', 'show standby');
+    ok(a().state === 'master' && b().state === 'backup' && a().auth.def && a().auth.key === 'cisco' && a().hello === 3 && a().hold === 10 && !b().learned
+      && /Hello time 3 sec, hold time 10 sec\n/.test(show('dsw1')) && !/Authentication/.test(show('dsw1')),
+    'HSRP 的預設：明文的 cisco（show standby 不印 Authentication）、Hello 3 秒、Hold 10 秒');
+
+    // 只有一台設了 MD5：互相丟掉對方的 Hello
+    conf(s, 'dsw1', 'Vlan10', 'standby 10 authentication md5 key-string S3cret');
+    ok(a().state === 'master' && b().state === 'master' && a().peers === 0 && b().peers === 0 && a().badAuth[0].dev === 'dsw2' && b().badAuth[0].dev === 'dsw1',
+      '只有 DSW-1 設了 MD5：兩台互相丟掉對方的 Hello，DSW-2 的 holdtime 到了也變成 Active（兩台都在回應虛擬 IP）');
+    ok(/%HSRP-4-BADAUTH: Bad authentication from 10\.10\.10\.3, group 10, remote state Standby/.test(logs(s, 'dsw1'))
+      && /%HSRP-4-BADAUTH: Bad authentication from 10\.10\.10\.2, group 10, remote state Active/.test(logs(s, 'dsw2')) && /Vlan10 Grp 10 state Standby -> Active/.test(logs(s, 'dsw2')),
+    '記錄檔：兩台都印 %HSRP-4-BADAUTH（對方的 IP、群組、對方的狀態），DSW-2 接著 Standby -> Active');
+    ok(/Authentication MD5, key-string/.test(show('dsw1')) && /DSW-1（10\.10\.10\.2） 的驗證和這台不一樣/.test(show('dsw2')) && /Standby router is unknown/.test(show('dsw2')),
+      'show standby：DSW-1 印 Authentication MD5, key-string；DSW-2 看不到 Standby，並說明是驗證對不上');
+    ok(fh(s, 'dsw1', 'vlan20').state === 'backup' && fh(s, 'dsw2', 'vlan20').state === 'master' && !fh(s, 'dsw1', 'vlan20').badAuth, '驗證是每一個群組各自的：VLAN 20 的群組 20 不受影響');
+    conf(s, 'dsw2', 'Vlan10', 'standby 10 authentication md5 key-string s3cret');
+    ok(b().state === 'master' && b().badAuth && a().badAuth, '金鑰的大小寫不一樣，也是驗證失敗');
+    conf(s, 'dsw2', 'Vlan10', 'standby 10 authentication md5 key-string 0 S3cret');
+    ok(a().state === 'master' && b().state === 'backup' && a().peers === 1 && !a().badAuth && !b().badAuth, '兩台的金鑰一樣了：DSW-2 聽到優先權比較高的 Active，退回 Standby');
+
+    // 擷取：MD5 的 Hello 裡沒有金鑰
+    again(s, 'pc10');
+    advance(s, 9);
+    const hs = named(s, 'pc10', 'HSRP'), hb = frameBytes(hs.find((f) => f.hsrp.state === 'Active'));
+    ok(hs.length === 6 && hs.every((f) => f.hsrp.auth === 'md5' && f.hsrp.key == null && f.len === 92 && ipHdrOk(f)) && !text(hb).includes('S3cret') && !text(hb).includes('cisco')
+      && hb.slice(50, 58).every((x) => x === 0) && hb[62] === 4 && hb[63] === 28 && hb[64] === 1,
+    '擷取到的 HSRP Hello：驗證欄位的 8 個位元組是 0，後面多一個 30 個位元組的 MD5 TLV；封包裡找不到金鑰');
+    ok(rc(s, 'dsw1').includes(' standby 10 authentication md5 key-string S3cret'), 'running-config：standby 10 authentication md5 key-string S3cret');
+
+    // 明文：字串就在封包裡
+    for (const id of ['dsw1', 'dsw2']) conf(s, id, 'Vlan10', 'standby 10 authentication text Campus1');
+    again(s, 'pc10');
+    advance(s, 6);
+    const ht = named(s, 'pc10', 'HSRP');
+    ok(a().state === 'master' && b().state === 'backup' && ht.length === 4 && ht.every((f) => f.hsrp.auth === 'text' && f.hsrp.key === 'Campus1' && !f.hsrp.def && f.len === 62 && ipHdrOk(f)) && text(frameBytes(ht[0])).includes('Campus1')
+      && /Authentication text "Campus1"/.test(show('dsw1')) && rc(s, 'dsw1').includes(' standby 10 authentication Campus1\n'),
+    '明文的驗證（standby 10 authentication text Campus1）：兩台一樣就正常，但是字串原封不動在每一個 Hello 裡');
+    const bad = cli(s, 'dsw1')('configure terminal', 'interface Vlan10', 'standby 10 authentication text waytoolongkey', 'standby 10 authentication md5', 'standby 10 authentication md5 key-string', 'end');
+    ok(/最多 8 個字元/.test(bad) && (bad.match(/用法：standby <群組> authentication/g) || []).length === 2 && a().auth.key === 'Campus1', '明文超過 8 個字元、md5 沒有給金鑰：拒絕，設定不變');
+
+    // key chain：用裡面第一把金鑰；key chain 不存在就誰都對不上
+    cli(s, 'dsw1')('configure terminal', 'key chain HSRP-KEYS', 'key 1', 'key-string Ch41n', 'end');
+    conf(s, 'dsw1', 'Vlan10', 'standby 10 authentication md5 key-chain HSRP-KEYS');
+    conf(s, 'dsw2', 'Vlan10', 'standby 10 authentication md5 key-string Ch41n');
+    ok(a().state === 'master' && b().state === 'backup' && a().auth.chain === 'HSRP-KEYS' && !a().auth.bad && /Authentication MD5, key-chain "HSRP-KEYS"/.test(show('dsw1'))
+      && rc(s, 'dsw1').includes(' standby 10 authentication md5 key-chain HSRP-KEYS'), 'md5 key-chain：用 key chain 裡的金鑰，和對方直接寫的 key-string 一樣就對得上');
+    conf(s, 'dsw2', 'Vlan10', 'standby 10 authentication md5 key-chain NOPE');
+    ok(b().state === 'master' && b().auth.bad && b().badAuth && /key chain NOPE 不存在/.test(show('dsw2')), '指到不存在的 key chain：對方的 Hello 全部驗證失敗，show standby 會說');
+    for (const id of ['dsw1', 'dsw2']) conf(s, id, 'Vlan10', 'no standby 10 authentication');
+    ok(a().state === 'master' && b().state === 'backup' && a().auth.def && !a().badAuth && !/authentication/.test(rc(s, 'dsw1')), 'no standby 10 authentication：回到預設的 cisco');
+
+    // 計時器：只設在 Active，Standby 照 Hello 裡寫的用
+    conf(s, 'dsw1', 'Vlan10', 'standby 10 timers 1 3');
+    ok(a().hello === 1 && a().hold === 3 && b().hello === 1 && b().hold === 3 && b().learned && /Hello time 1 sec, hold time 3 sec\n/.test(show('dsw1')) && /Hello time 1 sec, hold time 3 sec（從 Active 的 Hello 學來的）/.test(show('dsw2'))
+      && rc(s, 'dsw1').includes(' standby 10 timers 1 3\n') && !/timers/.test(rc(s, 'dsw2')),
+    'standby 10 timers 1 3 只設在 Active：Standby 沒有自己設定，照 Active 的 Hello 裡寫的用（show standby 看得到）');
+    again(s, 'pc10');
+    advance(s, 10);
+    const h1 = named(s, 'pc10', 'HSRP'), b1 = frameBytes(h1[0]);
+    ok(h1.length === 20 && h1.every((f) => f.hsrp.hello === 1 && f.hsrp.hold === 3) && b1[45] === 1 && b1[46] === 3 && h1.filter((f) => f.hsrp.state === 'Active').every((f, k, l) => k === 0 || Math.abs(f.t - l[k - 1].t - 1) < 1e-6),
+      '擷取：現在每 1 秒一個 Hello（10 秒 20 個），封包裡的 Hellotime 1、Holdtime 3');
+    s.down = { dsw1: true };
+    recomputeNow(s);
+    ok(b().state === 'backup' && b().wait === 3 && b().hold === 3, 'Active 斷電：Standby 用學到的 holdtime，3 秒後接手（預設要 10 秒）');
+    advance(s, 3);
+    ok(b().state === 'master' && fh(s, 'dsw2', 'vlan10').hold === 10, '3 秒後 DSW-2 變成 Active；它自己沒有設定 timers，當上 Active 之後用的是預設的 3 / 10');
+    s.down = {};
+    settle(s);
+    ok(a().state === 'master' && b().state === 'backup' && b().hold === 3, 'DSW-1 回來（有 preempt）搶回 Active，DSW-2 又照它的計時器');
+
+    // 毫秒、範圍、no
+    const e = cli(s, 'dsw1')('configure terminal', 'interface Vlan10', 'standby 10 timers 3 3', 'standby 10 timers 300 900', 'standby 10 timers 5', 'end');
+    ok(/holdtime 必須大於 hello time/.test(e) && /hello time 是 1 – 254 秒/.test(e) && /用法：standby <群組> timers/.test(e) && a().hold === 3, 'holdtime 沒有比 hello 大、超出範圍、少一個數字：拒絕');
+    conf(s, 'dsw1', 'Vlan10', 'standby 10 timers msec 200 msec 700');
+    again(s, 'pc10');
+    advance(s, 2);
+    const hm = named(s, 'pc10', 'HSRP').filter((f) => f.hsrp.state === 'Active');
+    ok(a().hello === 0.2 && a().hold === 0.7 && b().hold === 0.7 && hm.length === 10 && frameBytes(hm[0])[45] === 1 && /Hello time 200 msec, hold time 700 msec/.test(show('dsw1'))
+      && rc(s, 'dsw1').includes(' standby 10 timers msec 200 msec 700\n'), 'standby 10 timers msec 200 msec 700：每 0.2 秒一個 Hello，0.7 秒就接手（HSRPv1 的封包寫不出毫秒，欄位是 1）');
+    conf(s, 'dsw1', 'Vlan10', 'no standby 10 timers');
+    ok(a().hello === 3 && a().hold === 10 && b().hold === 10 && !b().learned && !/timers/.test(rc(s, 'dsw1')), 'no standby 10 timers：回到 3 / 10');
+  }
+
+  // ── VRRP：通告間隔兩台要一樣，或開 timers learn ──
+  {
+    const s = start('l25');
+    const a = () => fh(s, 'gw-a', 'Gi0/0/1'), b = () => fh(s, 'gw-b', 'Gi0/0/1');
+    const show = (id) => cli(s, id)('enable', 'show vrrp');
+    ok(a().state === 'master' && b().state === 'backup' && a().auth == null && a().hello === 1 && a().hold === 3
+      && /Advertisement interval is 1\.000 sec/.test(show('gw-b')) && /Master Router is 10\.0\.10\.2, priority is 110/.test(show('gw-b')) && /Master Down interval is 3\.609 sec/.test(show('gw-b'))
+      && /Master Router is 10\.0\.10\.2 \(local\), priority is 110/.test(show('gw-a')) && !/Authentication/.test(show('gw-a')),
+    'show vrrp（詳細）：通告間隔 1 秒、Master 是誰與它的優先權、Master Down interval（3 個間隔 + skew）；預設沒有驗證');
+    conf(s, 'gw-a', 'Gi0/0/1', 'vrrp 1 timers advertise 5');
+    ok(a().state === 'master' && b().state === 'master' && b().badTimer[0].adv === 5 && a().badTimer[0].adv === 1 && /通告間隔是 5 秒，和這台不一樣/.test(show('gw-b')),
+      'vrrp 1 timers advertise 5 只設在一台：間隔不一樣的通告被丟掉，兩台都當 Master');
+    conf(s, 'gw-b', 'Gi0/0/1', 'vrrp 1 timers learn');
+    ok(a().state === 'master' && b().state === 'backup' && !b().badTimer && b().hello === 5 && b().hold === 15 && b().learned && /Master Advertisement interval is 5\.000 sec \(learned\)/.test(show('gw-b'))
+      && /Master Down interval is 15\.609 sec/.test(show('gw-b')) && rc(s, 'gw-b').includes(' vrrp 1 timers learn\n') && rc(s, 'gw-a').includes(' vrrp 1 timers advertise 5\n'),
+    'Backup 設 vrrp 1 timers learn：照 Master 通告裡的間隔，退回 Backup，Master Down interval 變成 15 秒多');
+    again(s, 'pc-1');
+    advance(s, 20);
+    const vr = named(s, 'pc-1', 'VRRP');
+    ok(vr.length === 4 && vr.every((f) => f.vrrp.adv === 5 && f.vrrp.auth === 'none') && frameBytes(vr[0])[39] === 5 && frameBytes(vr[0])[38] === 0 && /\s15609\s/.test(cli(s, 'gw-b')('enable', 'show vrrp brief')),
+      '擷取：Master 每 5 秒通告一次，Adver Int 欄位是 5；show vrrp brief 的 Time 是 15609');
+    s.down = { 'gw-a': true };
+    recomputeNow(s);
+    ok(b().state === 'backup' && b().wait === 15, 'Master 斷電：Backup 要等 15 秒（三個通告間隔）才接手');
+    advance(s, 15);
+    ok(b().state === 'master', '15 秒後 GW-B 接手');
+    s.down = {};
+    settle(s);
+    conf(s, 'gw-a', 'Gi0/0/1', 'no vrrp 1 timers advertise');
+    conf(s, 'gw-b', 'Gi0/0/1', 'no vrrp 1 timers learn');
+    ok(a().state === 'master' && b().state === 'backup' && a().hello === 1 && b().hold === 3 && !/timers/.test(rc(s, 'gw-b')), 'no vrrp 1 timers …：回到每秒通告');
+
+    // 驗證：明文看得到、MD5 看不到；只設一台就各做各的
+    conf(s, 'gw-a', 'Gi0/0/1', 'vrrp 1 authentication text vrrpkey');
+    ok(b().state === 'master' && /%VRRP-4-BADAUTH: Bad authentication from group 1, type 1/.test(logs(s, 'gw-b')) && /%VRRP-4-BADAUTH: Bad authentication from group 1, type 0/.test(logs(s, 'gw-a')),
+      'vrrp 1 authentication text 只設一台：兩台都當 Master，記錄檔印 %VRRP-4-BADAUTH（type 是對方用的驗證種類）');
+    conf(s, 'gw-b', 'Gi0/0/1', 'vrrp 1 authentication text vrrpkey');
+    again(s, 'pc-1');
+    advance(s, 3);
+    const vt = named(s, 'pc-1', 'VRRP'), tb = frameBytes(vt[0]);
+    ok(b().state === 'backup' && vt.length === 3 && tb[38] === 1 && text(tb.slice(46, 54)).startsWith('vrrpkey') && sum(tb.slice(34, 54)) === 0xffff && /Authentication text "vrrpkey"/.test(show('gw-a'))
+      && rc(s, 'gw-a').includes(' vrrp 1 authentication text vrrpkey\n'), '兩台一樣的明文：Auth Type 1，字串在通告的最後 8 個位元組');
+    for (const id of ['gw-a', 'gw-b']) conf(s, id, 'Gi0/0/1', 'vrrp 1 authentication md5 key-string Vrrp-Md5-Key');
+    again(s, 'pc-1');
+    advance(s, 3);
+    const vm = named(s, 'pc-1', 'VRRP'), mb = frameBytes(vm[0]);
+    ok(b().state === 'backup' && vm.length === 3 && vm.every((f) => f.len === 70 && ipHdrOk(f)) && mb[38] === 254 && !text(mb).includes('Vrrp-Md5-Key') && /Authentication MD5, key-string/.test(show('gw-b')),
+      'MD5：Auth Type 254，後面多 16 個位元組的摘要，封包裡沒有金鑰');
+  }
+
+  // ── GLBP：驗證不一樣就各自當 AVG；計時器照 AVG 的 ──
+  {
+    const s = start('l96');
+    const a = () => fh(s, 'r1', 'Gi0/0/1'), b = () => fh(s, 'r2', 'Gi0/0/1');
+    const show = (id) => cli(s, id)('enable', 'show glbp');
+    ok(a().state === 'master' && b().state === 'backup' && /Hello time 3 sec, hold time 10 sec\n/.test(show('r1')) && !/Authentication/.test(show('r1')), 'GLBP 的預設：Hello 3 秒、Hold 10 秒、沒有驗證');
+    conf(s, 'r1', 'Gi0/0/1', 'glbp 1 timers 1 4', 'glbp 1 authentication md5 key-string Glbp-Key');
+    ok(a().state === 'master' && b().state === 'master' && /%GLBP-4-BADAUTH: Bad authentication received from 10\.10\.0\.2, group 1/.test(logs(s, 'r2')) && Object.keys(s.rt.glbp).length === 2,
+      '只有 R1 設了驗證：R2 聽不懂 R1 的 Hello，兩台各自當 AVG（記錄檔 %GLBP-4-BADAUTH）');
+    conf(s, 'r2', 'Gi0/0/1', 'glbp 1 authentication md5 key-string Glbp-Key');
+    ok(a().state === 'master' && b().state === 'backup' && Object.keys(s.rt.glbp).length === 1 && b().hello === 1 && b().hold === 4 && /Hello time 1 sec, hold time 4 sec（從 Active/.test(show('r2')) && /Authentication MD5, key-string/.test(show('r2'))
+      && rc(s, 'r1').includes(' glbp 1 timers 1 4\n') && rc(s, 'r1').includes(' glbp 1 authentication md5 key-string Glbp-Key\n'),
+    '兩台金鑰一樣：回到一台 AVG；R2 沒有自己設定 timers，照 AVG 的 1 / 4 秒');
+    again(s, 'pc1');
+    advance(s, 6);
+    const gl = named(s, 'pc1', 'GLBP'), gb = frameBytes(gl[0]);
+    ok(gl.length === 12 && gl.every((f) => f.glbp.hello === 1 && f.glbp.hold === 4 && f.glbp.auth === 'md5' && ipHdrOk(f)) && !text(gb).includes('Glbp-Key'), '擷取：兩台每 1 秒各送一個 Hello，裡面是 MD5 的摘要，沒有金鑰');
+    conf(s, 'r1', 'Gi0/0/1', 'glbp 1 authentication text GlbpText');
+    conf(s, 'r2', 'Gi0/0/1', 'glbp 1 authentication text GlbpText');
+    again(s, 'pc1');
+    advance(s, 2);
+    const gt = named(s, 'pc1', 'GLBP');
+    ok(b().state === 'backup' && gt.length === 4 && gt.every(ipHdrOk) && text(frameBytes(gt[0])).includes('GlbpText') && /Authentication text "GlbpText"/.test(show('r1')), '明文：字串就在 Hello 的驗證 TLV 裡');
   }
 }
 

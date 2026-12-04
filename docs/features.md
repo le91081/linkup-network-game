@@ -161,7 +161,8 @@
 | RIP 鄰居失聯 | invalid 180 秒、flush 240 秒 | 介面斷線立刻知道；隔著交換器時路還指向對方，180 秒後標成 possibly down（holddown，不接受同樣或更差的路），240 秒才清掉、改走別條路 |
 | BGP 鄰居建立 | 約 10 秒 | TCP 179 連上之後交換 OPEN 與 KEEPALIVE（Active → OpenSent → Established）；remote-as 寫錯停在 Idle |
 | BGP 鄰居失聯 | hold time 180 秒 | 介面斷線立刻知道；線路沒斷、只是 TCP 179 被 ACL 擋住時，要等 hold time 過了才斷，這段時間還顯示 Established |
-| VRRP 接手 | 3 秒 | Backup 連續沒聽到通告才成為 Master；原本的 Master 回來時立刻搶回 |
+| VRRP 接手 | 3 秒（三個通告間隔） | Backup 連續沒聽到通告才成為 Master；原本的 Master 回來時立刻搶回。`vrrp <g> timers advertise <秒>` 改間隔，兩台要一樣（或 Backup 設 `timers learn`） |
+| HSRP / GLBP 接手 | holdtime 10 秒 | Hello 3 秒、Hold 10 秒；`standby <g> timers 1 3`（或 `msec 200 msec 700`）只要設在 Active，其他台照它的 Hello 用 |
 | DHCP 租約 | 預設 1 天 | 過一半時間自動續約；伺服器連不到時，到期前繼續使用，到期後退回 169.254.x.x |
 | ARP 快取 | 主機 2 分鐘、防火牆與家用路由器 5 分鐘、Cisco 4 小時 | 逐筆計時，用到就更新；介面斷線時清掉 |
 | MAC 位址表 | 300 秒 | 交換器收到訊框才學到來源 MAC，太久沒看到就忘記；斷線或生成樹拓撲改變時清掉。不認得目的 MAC 時會把訊框送往整個 VLAN |
@@ -320,6 +321,7 @@
 - **OSPFv3**：直接在介面上啟用；鄰居用 link-local 位址認識彼此（兩端的全域前綴不一樣也能 FULL），路由的下一站也是 FE80:: 位址。Router ID 仍然是 32 位元：路由器上沒有任何 IPv4 位址時程序起不來（`%OSPFv3-4-NORTRID`），要手動設定。
 - **NetFlow 與 police**：有開 NetFlow 的路由器把經過的背景流量（來源、目的、埠、進出介面、位元組）記進快取，15 秒沒有新封包就拿掉；匯出要真的送得到收集器的 UDP 埠。policy-map 的 `police cir <bps>` 會真的限制那一類流量（進來的 `service-policy input` 或出去的 `output`）：超過的丟掉，TCP 自己慢下來，背景流量的速率與瓶頸說明都看得到。
 - **BFD 與 fast hello**：兩台路由器中間隔著交換器時，對面斷掉這一端的介面還是 up，OSPF 要等 Dead timer（40 秒）、BGP 要等 hold time（180 秒）。兩端都開 BFD、路由協定也指定用它，一秒內就把鄰居拿掉（偵測時間 = interval × multiplier，引擎的時鐘以秒為單位，最快算 1 秒）；只有一端開 BFD 時 session 起不來。`ip ospf dead-interval minimal hello-multiplier <n>` 讓 Dead timer 變成 1 秒。
+- **FHRP 的驗證與計時器**：`standby / vrrp / glbp <g> authentication [text] <字串>`、`… authentication md5 key-string <金鑰>`、`… md5 key-chain <名稱>`，以及 `timers`。同一組的驗證不一樣，彼此的 Hello 就被丟掉：兩台各自都當 Active、都回應虛擬 IP，記錄檔印 `%HSRP-4-BADAUTH`（VRRP、GLBP 也有），`show standby` / `show vrrp` / `show glbp` 與介面卡片會直接說是誰的驗證對不上。HSRP 沒有設定時用的是明文的 `cisco`；明文的字串在擷取到的 Hello 裡看得到，MD5 只有摘要。計時器照設定送 Hello、照 holdtime 接手（`standby 10 timers 1 3` → 3 秒接手），Standby 沒有自己設定就照 Active 的；VRRP 兩台的通告間隔不一樣也會各自當 Master。介面卡片的「驗證與計時器」可以用點的設定。
 - **GLBP**：AVG（優先權最高、和 HSRP 一樣選）回答虛擬 IP 的 ARP，依 round-robin 把不同 AVF 的虛擬 MAC 交給來問的主機（host-dependent 固定同一個）；每台 AVF 轉送送到自己虛擬 MAC 的封包。AVF 失聯時，它的虛擬 MAC 在 holdtime（10 秒）內沒有人轉送，之後由其他 AVF 接手，主機的 ARP 快取不用改。
 - **AAAA 與雙協定**：有全域 IPv6 位址的電腦依 RFC 6724 優先用 AAAA；`ping` 不會改用 IPv4（AAAA 寫錯或 IPv6 不通就逾時），瀏覽器與 `curl` 用 Happy Eyeballs，IPv6 沒有回應就改用 IPv4（會通，但慢一點）。只有 IPv4 的電腦根本不問 AAAA。AAAA 也會進 DNS 快取（`resolvectl show-cache` 的 `IN AAAA`）。
 - **IPv6 經過只有 IPv4 的網路**：GRE（協定 47）可以同時載 IPv4 與 IPv6；`tunnel mode ipv6ip`（6in4，協定 41，MTU 1480）只載 IPv6；`tunnel mode ipsec ipv4` 的 VTI 只載 IPv4（OSPFv3 的 Hello 也過不去）。OSPFv3 在 Tunnel 上用 link-local 建鄰居，預設 point-to-point、cost 1000。

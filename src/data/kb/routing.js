@@ -156,9 +156,13 @@ export const ROUTING = [
     body: [
       'HSRP 是 Cisco 的（Active / Standby）、VRRP 是標準（Master / Backup，虛擬 IP 可以就是 Master 的實體位址）、GLBP 讓好幾台同時轉送（AVG 分派不同的虛擬 MAC 給不同電腦）。',
       'priority 大的當 Active；preempt 讓比較好的那台恢復後搶回來（HSRP 預設不搶、VRRP 預設會搶）。搭配 track：上游的線斷了就降低 priority，讓另一台接手。',
+      '計時器決定多快接手：HSRP 是 Hello 3 秒、Hold 10 秒（standby 10 timers 1 3 縮到 3 秒，只要設在 Active，Standby 照它的 Hello 用）；VRRP 每秒通告一次，三個間隔沒聽到就接手，兩台的間隔要一樣。',
+      '驗證：HSRP 預設是明文的 cisco，Hello 送到整個 VLAN，接在同一個 VLAN 的人看得到群組與字串，送一個優先權 255 的 Hello 就能搶走 Active。用 standby 10 authentication md5 key-string <金鑰>：封包裡只有摘要。',
     ],
-    pit: ['電腦的閘道設成實體位址而不是虛擬 IP：那台一掛就斷線。', '兩台的 group 編號或虛擬 IP 不一樣：變成兩組，各自都是 Active。'],
-    cmd: [{ v: 'Cisco IOS', c: ['interface Gi0/0/1', ' standby 10 ip 10.0.10.1', ' standby 10 priority 110', ' standby 10 preempt', ' standby 10 track 1 decrement 20', 'show standby brief'] }],
+    pit: ['電腦的閘道設成實體位址而不是虛擬 IP：那台一掛就斷線。', '兩台的 group 編號或虛擬 IP 不一樣：變成兩組，各自都是 Active。',
+      '兩台的驗證不一樣（一台 MD5 一台沒有、金鑰大小寫不同）：互相丟掉對方的 Hello，兩台都是 Active，記錄檔一直印 %HSRP-4-BADAUTH。',
+      'holdtime 設得太接近 hello（例如 1 / 2）：掉一個 Hello 就切換，閘道來回換手。通常抓三倍以上。'],
+    cmd: [{ v: 'Cisco IOS', c: ['interface Gi0/0/1', ' standby 10 ip 10.0.10.1', ' standby 10 priority 110', ' standby 10 preempt', ' standby 10 track 1 decrement 20', ' standby 10 timers 1 3', ' standby 10 authentication md5 key-string S3cret', 'show standby', 'show standby brief'] }],
     see: ['gateway', 'ip-sla', 'bfd'],
   },
   {

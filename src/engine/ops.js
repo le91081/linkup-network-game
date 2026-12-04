@@ -576,7 +576,7 @@ export function routerId(d) {
 }
 
 function snapshot(state, d) {
-  const s = { port: {}, errN: {}, nbr: {}, nbr6: {}, norid6: false, vrrp: {}, tun: {}, gre: {}, dup: {}, dupIp: {}, pool: [], auth: {}, psv: {}, stormF: {}, poe: {}, loopinc: {} };
+  const s = { port: {}, errN: {}, nbr: {}, nbr6: {}, norid6: false, vrrp: {}, vbad: {}, tun: {}, gre: {}, dup: {}, dupIp: {}, pool: [], auth: {}, psv: {}, stormF: {}, poe: {}, loopinc: {} };
   // Loop Guard 擋下的埠（每個 VLAN 各記一筆）
   for (const [pid, vl] of Object.entries((d.rt.stp && d.rt.stp.loopinc) || {})) for (const v of vl) s.loopinc[pid + '|' + v] = true;
   const shutIf = (pid) => d.ifaces.some((i) => i.shut && i.bind.t === 'port' && i.bind.port === pid);
@@ -606,6 +606,7 @@ function snapshot(state, d) {
     // Tunnel 介面的 line protocol（recursive routing 的暫停次數也記下來，才看得出又被關了一次）
     if (i.bind.t === 'gre' && i.rt && i.rt.tun) s.gre[i.id] = { up: !!i.rt.link, admin: !!i.rt.tun.admin, recur: i.rt.tun.recur ? ((state.dyn.greRecur || {})[d.id + '/' + i.id] || {}).n || 1 : 0 };
     if (i.vrrp && i.vrrp.on && i.rt.vrrp) s.vrrp[i.id] = i.rt.vrrp.state;
+    if (i.vrrp && i.vrrp.on && i.rt.vrrp && i.rt.vrrp.badAuth) s.vbad[i.id] = i.rt.vrrp.badAuth.map((p) => p.dev + '/' + p.ip);
     if (i.rt.conflict) s.dupIp[i.id] = i.rt.ip;
   }
   for (const t of d.rt.tunnels || []) if (t.cfg) s.tun[t.name] = { up: !!t.up && !t.stale, peer: t.peerIp };
@@ -737,6 +738,20 @@ function diffDevice(state, d, a, b) {
     const g = v.group != null && v.group !== '' ? +v.group : 1;
     if (v.proto === 'hsrp') ev(5, 'HSRP-5-STATECHANGE', `${longIf(ifLabel(id))} Grp ${g} state ${HSRP_CAP[was]} -> ${HSRP_CAP[st]}`);
     else ev(6, 'VRRP-6-STATECHANGE', `${ifLabel(id)} Grp ${g} state ${CAP[was]} -> ${CAP[st]}`);
+  }
+  // FHRP 的驗證對不上：對方的 Hello 被丟掉（每一個對方第一次出現時記一筆；真的設備會一直重複印）
+  for (const [id, list] of Object.entries(b.vbad || {})) {
+    const was = (a.vbad || {})[id] || [];
+    const fi = d.ifaces.find((x) => x.id === id), v = (fi && fi.vrrp) || {};
+    const g = v.group != null && v.group !== '' ? +v.group : 1;
+    for (const k of list) {
+      if (was.includes(k)) continue;
+      const cut = k.lastIndexOf('/'), od = state.devices[k.slice(0, cut)], ip = fmtIp(+k.slice(cut + 1));
+      const oi = od && od.ifaces.find((x) => x.rt && x.rt.ip === +k.slice(cut + 1) && x.rt.vrrp);
+      if (v.proto === 'hsrp') ev(4, 'HSRP-4-BADAUTH', `Bad authentication from ${ip}, group ${g}, remote state ${HSRP_CAP[(oi && oi.rt.vrrp.state) || 'master']}`);
+      else if (v.proto === 'glbp') ev(4, 'GLBP-4-BADAUTH', `Bad authentication received from ${ip}, group ${g}`);
+      else ev(4, 'VRRP-4-BADAUTH', `Bad authentication from group ${g}, type ${oi && oi.rt.vrrp.auth ? (oi.rt.vrrp.auth.mode === 'md5' ? 254 : 1) : 0}`);
+    }
   }
   // VPN 通道
   for (const [name, t] of Object.entries(b.tun)) {

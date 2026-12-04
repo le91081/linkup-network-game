@@ -36,21 +36,34 @@ function ospfBytes(f) {
 }
 /** EIGRP Hello：標頭 20 個位元組、參數 TLV（K 值與 hold time）、軟體版本 TLV */
 const eigrpBytes = (f) => withCsum([2, 5, 0, 0, ...u32(0), ...u32(0), ...u32(0), ...u16(0), ...u16(f.eigrp.as), ...u16(1), ...u16(12), ...pad(f.eigrp.k.slice(0, 5), 5), 0, ...u16(f.eigrp.hold), ...u16(4), ...u16(8), 15, 2, 2, 0], 2);
-/** VRRPv2 的通告 */
-const vrrpBytes = (f) => withCsum([0x21, f.vrrp.vrid & 255, f.vrrp.prio & 255, 1, 0, f.vrrp.adv & 255, 0, 0, ...ip4(f.vrrp.vip), ...new Array(8).fill(0)], 6);
+/** 整數秒的欄位：設成毫秒的計時器在 HSRPv1 / VRRPv2 的封包裡寫不出來，進位成 1 秒 */
+const wholeSecs = (s) => Math.max(1, Math.ceil(+s || 1)) & 255;
+/** VRRPv2 的通告：驗證種類 0（沒有）、1（明文，最後 8 個位元組就是字串）、254（Cisco 的 MD5：後面再接 16 個位元組的摘要） */
+function vrrpBytes(f) {
+  const x = f.vrrp, type = x.auth === 'text' ? 1 : x.auth === 'md5' ? 254 : 0;
+  const b = withCsum([0x21, x.vrid & 255, x.prio & 255, 1, type, wholeSecs(x.adv), 0, 0, ...ip4(x.vip), ...(type === 1 ? pad(ascii(x.key || '').slice(0, 8), 8) : new Array(8).fill(0))], 6);
+  return type === 254 ? [...b, ...noise(x.vrid * 131 + x.prio, 16)] : b;
+}
 /** PIMv2 Hello：holdtime、generation ID、DR priority、state refresh */
 const pimBytes = (f) => withCsum([0x20, 0, 0, 0, ...u16(1), ...u16(2), ...u16(f.pim.hold), ...u16(20), ...u16(4), ...u32((f.src * 2654435761) >>> 0), ...u16(19), ...u16(4), ...u32(f.pim.drPrio), ...u16(21), ...u16(4), 1, 0, 0, 0], 2);
 /** IGMPv2：一般查詢 (0x11)，或主機回的 Membership Report (0x16) */
 const igmpBytes = (f) => withCsum(f.igmp.type === 'report' ? [0x16, 0, 0, 0, ...ip4(f.igmp.group)] : [0x11, (f.igmp.max * 10) & 255, 0, 0, 0, 0, 0, 0], 2);
 const HELLO_L4 = { ospf: ospfBytes, eigrp: eigrpBytes, vrrp: vrrpBytes, pim: pimBytes, igmp: igmpBytes };
 
-/** HSRPv1 Hello（UDP 1985）：驗證字串是明文的 8 個位元組 */
-const hsrpBytes = (x) => [0, 0, x.state === 'Active' ? 16 : 8, x.hello & 255, x.hold & 255, x.prio & 255, x.grp & 255, 0, ...pad(ascii(x.auth || 'cisco').slice(0, 8), 8), ...ip4(x.vip)];
+/** HSRPv1 Hello（UDP 1985）：驗證字串是明文的 8 個位元組；MD5 的時候那 8 個位元組是 0，後面多一個 30 個位元組的 MD5 驗證 TLV（只有摘要） */
+function hsrpBytes(x, src) {
+  const md5 = x.auth === 'md5';
+  const b = [0, 0, x.state === 'Active' ? 16 : 8, wholeSecs(x.hello), wholeSecs(x.hold), x.prio & 255, x.grp & 255, 0, ...(md5 ? new Array(8).fill(0) : pad(ascii(x.key || 'cisco').slice(0, 8), 8)), ...ip4(x.vip)];
+  return md5 ? [...b, 4, 28, 1, 0, 0, 0, ...ip4(src), ...u32(0), ...noise(x.grp * 131 + x.prio, 16)] : b;
+}
 /** GLBP Hello（UDP 3222）：Hello TLV，有負責的虛擬 MAC 再加一個 Request/Response TLV */
 function glbpBytes(x, smac) {
   const vg = x.state === 'Active' ? 32 : x.state === 'Standby' ? 16 : 4;
-  const b = [1, 0, ...u16(x.grp), 0, 0, ...macBytes(smac), 1, 28, 0, vg, 0, x.prio & 255, 0, 0, ...u32(3000), ...u32(10000), ...u16(600), ...u16(14400), 0, 0, 1, 4, ...ip4(x.vip)];
+  const b = [1, 0, ...u16(x.grp), 0, 0, ...macBytes(smac), 1, 28, 0, vg, 0, x.prio & 255, 0, 0, ...u32(Math.round((x.hello || 3) * 1000)), ...u32(Math.round((x.hold || 10) * 1000)), ...u16(600), ...u16(14400), 0, 0, 1, 4, ...ip4(x.vip)];
   if (x.fwd) b.push(2, 20, x.fwd & 255, 32, 0, 167, x.weight & 255, 0, 0, 0, 0, 0, 0, 0, ...macBytes(x.vmac));
+  // 驗證 TLV（type 3）：明文就是字串本身，MD5 是 key ID 加 16 個位元組的摘要
+  if (x.auth === 'text') { const k = ascii(x.key || ''); b.push(3, 4 + k.length, 1, k.length, ...k); }
+  if (x.auth === 'md5') b.push(3, 24, 2, 20, ...u32(0), ...noise(x.grp * 131 + x.prio, 16));
   return b;
 }
 /** RIP Response：每一筆路由 20 個位元組（v1 不帶遮罩） */
@@ -59,7 +72,7 @@ const ripBytes = (x) => [2, x.ver, 0, 0, ...x.routes.flatMap((r) => [...u16(2), 
 /** UDP 的內容（依埠號） */
 function udpPayload(f, want) {
   const p = (n) => f.sport === n || f.dport === n;
-  if (f.hsrp) return hsrpBytes(f.hsrp);
+  if (f.hsrp) return hsrpBytes(f.hsrp, f.src);
   if (f.glbp) return glbpBytes(f.glbp, f.smac);
   if (f.rip) return ripBytes(f.rip);
   if (p(53) && !f.natt) {

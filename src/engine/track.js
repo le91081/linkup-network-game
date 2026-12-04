@@ -21,6 +21,30 @@ export const slaKey = (d, n) => d.id + '/' + n;
 export const fhrpProto = (v) => (v && v.proto === 'hsrp' ? 'hsrp' : v && v.proto === 'glbp' ? 'glbp' : 'vrrp');
 export const fhrpGroup = (v) => (v && +v.group >= 0 && v.group !== '' && v.group != null ? +v.group : 1);
 export const fhrpPreempt = (v) => (v && v.preempt != null ? !!v.preempt : fhrpProto(v) === 'vrrp');
+/**
+ * FHRP 的驗證：v.auth = { mode: 'text' | 'md5', key }，或 { mode: 'md5', chain: 'key chain 的名稱' }（用裡面第一把有 key-string 的）。
+ * HSRP 沒有設定的時候是明文的 cisco（每一個 Hello 都帶著）；VRRP 與 GLBP 沒有設定就是沒有驗證。
+ * 回傳 { mode, key, def（是預設值）, chain, bad（key chain 不存在或是空的）}，或 null
+ */
+export function fhrpAuth(d, v) {
+  const a = v && v.auth;
+  if (a && a.chain) { const k = (((d && d.keyChains) || {})[a.chain] || []).find((x) => x.str); return { mode: 'md5', chain: a.chain, key: k ? k.str : '', bad: !k }; }
+  if (a && a.key) return { mode: a.mode === 'md5' ? 'md5' : 'text', key: String(a.key) };
+  return fhrpProto(v) === 'hsrp' ? { mode: 'text', key: 'cisco', def: true } : null;
+}
+/** 兩台的驗證一不一樣：比這個字串（key chain 是空的那一台和誰都對不上） */
+export const fhrpAuthSig = (d, v) => { const a = fhrpAuth(d, v); return !a ? '' : a.bad ? 'bad:' + d.id : a.mode + ':' + a.key; };
+/**
+ * FHRP 的計時器（秒，可以是小數）：HSRP / GLBP 的 hello 3、hold 10（standby <g> timers <hello> <hold>）；
+ * VRRP 的通告間隔 1 秒（vrrp <g> timers advertise <秒>），三個間隔沒聽到 Master 就接手
+ */
+export function fhrpTimers(v) {
+  if (fhrpProto(v) === 'vrrp') { const adv = v && +v.adv > 0 ? +v.adv : 1; return { hello: adv, hold: 3 * adv }; }
+  const hello = v && +v.hello > 0 ? +v.hello : 3;
+  return { hello, hold: v && +v.hold > 0 ? +v.hold : Math.max(HSRP_HOLD, 3 * hello) };
+}
+/** 計時器的寫法：整數秒，或 msec <毫秒> */
+export const fhrpTimeText = (s) => (Number.isInteger(+s) ? String(+s) : `msec ${Math.round(+s * 1000)}`);
 
 const ifLabelOf = (d, id) => { const i = d.ifaces.find((x) => x.id === id); return i ? longIf(i.label) : id; };
 

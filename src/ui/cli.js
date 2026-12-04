@@ -17,7 +17,7 @@ import { ospfArea, ospfPassive, isLoopback, ospfProcs, ospfKeys, ospfAreaCfg, os
 import { bgpCfg, fmtComm, BEST_REASON } from '../engine/bgp.js';
 import { ikeVer, errdisRows, ERR_CAUSES, vrfOf, pbrHits } from '../engine/sim.js';
 import { ERR_RECOVERY_CAUSES } from '../engine/ios.js';
-import { fhrpProto, fhrpGroup, trackUp, trackText, trackUsers, slaKey, SLA_FREQ } from '../engine/track.js';
+import { fhrpProto, fhrpGroup, fhrpAuth, fhrpTimers, trackUp, trackText, trackUsers, slaKey, SLA_FREQ } from '../engine/track.js';
 import { archiveFiles, nextArchiveName, cfgDiff, ARCH_MAX_DEFAULT } from '../engine/archive.js';
 import { psMax, psMode, psConfigured, camSize, stormLimit } from '../engine/l2sec.js';
 import { iosClock, deviceTime, ntpInfo, ntpNums, logRows, clearLog, syslogStats, uptimeOf, routerId, longIf, SEVERITY, NTP_POLL, vtyRows, idleLimit } from '../engine/ops.js';
@@ -1226,11 +1226,30 @@ const SHOW = {
     for (const i of v) {
       const r = i.rt.vrrp || { state: 'init' }, m = fhrpView(st, d, i);
       const pri = r.prio != null ? r.prio : +i.vrrp.prio || 100;
-      o.push(pad(i.label, 19) + pad(fhrpGroup(i.vrrp), 4) + pad(pri, 4) + pad(3000 + Math.round(((256 - pri) * 1000) / 256), 6) + pad(i.vrrp.vip && i.rt.ip != null && i.vrrp.vip === fmtIp(i.rt.ip) ? 'Y' : '', 4) + pad(r.pre ? 'Y' : '', 4)
+      o.push(pad(i.label, 19) + pad(fhrpGroup(i.vrrp), 4) + pad(pri, 4) + pad(Math.round(fhrpNow(i).hold * 1000 + ((256 - pri) * 1000) / 256), 6) + pad(i.vrrp.vip && i.rt.ip != null && i.vrrp.vip === fmtIp(i.rt.ip) ? 'Y' : '', 4) + pad(r.pre ? 'Y' : '', 4)
         + pad({ master: 'Master', backup: 'Backup', init: 'Init' }[r.state], 8) + pad(m.active || 'unknown', 16) + (i.vrrp.vip || ''));
       if (r.wait > 0) o.push(`（聽不到 Master，${Math.ceil(r.wait)} 秒後接手）`);
     }
     return o;
+  },
+  // 詳細：通告間隔、驗證、Master 是誰、多久沒聽到就接手
+  'show vrrp': (st, d) => {
+    const v = fhrpIfs(d, 'vrrp');
+    if (!v.length) return ['（這台沒有設定 VRRP）'];
+    return v.flatMap((i) => {
+      const r = i.rt.vrrp || { state: 'init' }, m = fhrpView(st, d, i), g = fhrpGroup(i.vrrp), tm = fhrpNow(i), own = fhrpTimers(i.vrrp);
+      const pri = r.prio != null ? r.prio : +i.vrrp.prio || 100;
+      const mst = (r.members || []).map(([dv, id]) => { const x = st.devices[dv], j = x && x.ifaces.find((y) => y.id === id); return j && j.rt && j.rt.vrrp && j.rt.vrrp.state === 'master' ? j.rt.vrrp : null; }).find(Boolean);
+      return [`${longIf(i.label)} - Group ${g}`, `  State is ${{ master: 'Master', backup: 'Backup', init: 'Init' }[r.state]}`, `  Virtual IP address is ${i.vrrp.vip || 'unknown'}`,
+        `  Virtual MAC address is 0000.5e00.01${g.toString(16).padStart(2, '0')}`, `  Advertisement interval is ${own.hello.toFixed(3)} sec`,
+        `  Preemption ${r.pre ? 'enabled' : 'disabled'}`, `  Priority is ${pri}`,
+        ...(i.vrrp.track || []).map((t) => { const u = trackUp(st, d, t.obj); return `    Track object ${t.obj} state ${u.up ? 'Up' : 'Down'} decrement ${t.dec != null ? t.dec : 10}`; }),
+        ...fhrpAuthLines(d, i),
+        `  Master Router is ${m.active ? (m.active === 'local' ? fmtIp(i.rt.ip) + ' (local)' : m.active) : 'unknown'}, priority is ${r.state === 'master' ? pri : mst ? mst.prio : 'unknown'}`,
+        `  Master Advertisement interval is ${tm.hello.toFixed(3)} sec${r.learned ? ' (learned)' : ''}`,
+        `  Master Down interval is ${(tm.hold + (256 - pri) / 256).toFixed(3)} sec`,
+        ...(r.wait > 0 ? [`（聽不到 Master，${Math.ceil(r.wait)} 秒後接手）`] : []), ...(r.why ? [`（${r.why}）`] : []), ...fhrpBadLines(st, i), ...(m.odd ? [m.odd] : []), ''];
+    });
   },
   'show glbp brief': (st, d) => SHOW['_glbp'](st, d),
   'show glbp detail': (st, d) => SHOW['_glbp'](st, d),
@@ -1258,7 +1277,7 @@ const SHOW = {
       const r = i.rt.vrrp || { state: 'init' }, m = fhrpView(st, d, i), g = fhrpGroup(i.vrrp), G = ((st.rt.glbp || {})[r.glbp]) || { fwds: [], w: {} };
       const w = r.weight || { w: 100, max: 100, lower: 1, upper: 100, down: [] };
       const who = (key) => { if (!key) return 'unknown'; if (key.startsWith(d.id + '/')) return 'local'; const od = st.devices[key.split('/')[0]], oi = od && od.ifaces.find((y) => od.id + '/' + y.id === key); return oi && oi.rt.ip != null ? fmtIp(oi.rt.ip) : od ? od.name : key; };
-      return [`${longIf(i.label)} - Group ${g}`, `  State is ${m.hsrpState}`, `  Virtual IP address is ${i.vrrp.vip || 'unknown'}`, '  Hello time 3 sec, hold time 10 sec',
+      return [`${longIf(i.label)} - Group ${g}`, `  State is ${m.hsrpState}`, `  Virtual IP address is ${i.vrrp.vip || 'unknown'}`, fhrpTimeLine(i), ...fhrpAuthLines(d, i),
         `  Preemption ${r.pre ? 'enabled' : 'disabled'}`, `  Active is ${m.active || 'unknown'}`, `  Standby is ${m.standby || 'unknown'}`,
         `  Priority ${r.prio != null ? r.prio : +i.vrrp.prio || 100} (${+i.vrrp.prio && +i.vrrp.prio !== 100 ? 'configured' : 'default'})`,
         `  Weighting ${w.w} (${i.vrrp.weight ? 'configured' : 'default'} ${w.max}), thresholds: lower ${w.lower}, upper ${w.upper}`,
@@ -1270,7 +1289,7 @@ const SHOW = {
           return [`  Forwarder ${f.n}`, `    State is ${f.owner === d.id + '/' + i.id ? 'Active' : f.owner ? 'Listen' : 'Init'}`, `    MAC address is ${dotMac(f.mac)} (${f.prim && f.prim.startsWith(d.id + '/') ? 'default' : 'learnt'})`,
             `    Owner ID is ${who(f.prim)}${f.low ? `（權重 ${pw.w} 低於 lower ${pw.lower}：不再轉送，交給別的 AVF）` : ''}`, `    Active is ${who(f.owner)}${f.owner && f.owner !== f.prim ? ' (secondary)' : ' (primary)'}, weighting ${((G.w || {})[f.owner] || {}).w ?? '-'}`];
         }),
-        ...(r.why ? [`（${r.why}）`] : []), ''];
+        ...(r.why ? [`（${r.why}）`] : []), ...fhrpBadLines(st, i), ''];
     });
   },
   'show standby brief': (st, d) => {
@@ -1292,11 +1311,11 @@ const SHOW = {
       const r = i.rt.vrrp || { state: 'init' }, m = fhrpView(st, d, i), g = fhrpGroup(i.vrrp);
       const pri = r.prio != null ? r.prio : +i.vrrp.prio || 100;
       return [`${longIf(i.label)} - Group ${g}`, `  State is ${m.hsrpState}`, `  Virtual IP address is ${i.vrrp.vip || 'unknown'}`,
-        `  Active virtual MAC address is 0000.0c07.ac${g.toString(16).padStart(2, '0')}`, '  Hello time 3 sec, hold time 10 sec',
+        `  Active virtual MAC address is 0000.0c07.ac${g.toString(16).padStart(2, '0')}`, fhrpTimeLine(i), ...fhrpAuthLines(d, i),
         `  Preemption ${r.pre ? 'enabled' : 'disabled'}`, `  Active router is ${m.active || 'unknown'}`, `  Standby router is ${m.standby || 'unknown'}`,
         `  Priority ${pri} (configured ${+i.vrrp.prio || 100})`,
         ...(i.vrrp.track || []).map((t) => { const u = trackUp(st, d, t.obj); return `    Track object ${t.obj} state ${u.up ? 'Up' : 'Down'} decrement ${t.dec != null ? t.dec : 10}`; }),
-        ...(r.why ? [`（${r.why}）`] : []), ...(m.odd ? [m.odd] : []), ''];
+        ...(r.why ? [`（${r.why}）`] : []), ...fhrpBadLines(st, i), ...(m.odd ? [m.odd] : []), ''];
     });
   },
   'show track': (st, d) => {
@@ -2162,6 +2181,24 @@ function vrfTable(d, xe) {
 }
 /** 這台設備上某個協定的 FHRP 介面 */
 const fhrpIfs = (d, proto) => d.ifaces.filter((i) => i.vrrp && (i.vrrp.on || i.vrrp.vip) && fhrpProto(i.vrrp) === proto);
+/** 這個介面現在用的計時器：自己設定的，或從 Active 的 Hello 學來的 */
+const fhrpNow = (i) => { const r = i.rt.vrrp || {}, own = fhrpTimers(i.vrrp); return { hello: r.hello || own.hello, hold: r.hold || own.hold, learned: !!r.learned }; };
+const fhrpSecs = (s) => (Number.isInteger(s) ? `${s} sec` : `${Math.round(s * 1000)} msec`);
+/** show standby / show glbp 的 Hello time 那一行 */
+const fhrpTimeLine = (i) => { const t = fhrpNow(i); return `  Hello time ${fhrpSecs(t.hello)}, hold time ${fhrpSecs(t.hold)}${t.learned ? '（從 Active 的 Hello 學來的）' : ''}`; };
+/** Authentication 那一行：沒有設定的時候不印（HSRP 的預設是明文的 cisco） */
+function fhrpAuthLines(d, i) {
+  const a = fhrpAuth(d, i.vrrp);
+  if (!a || a.def) return [];
+  if (a.mode === 'text') return [`  Authentication text "${a.key}"`];
+  return [`  Authentication MD5, ${a.chain ? `key-chain "${a.chain}"` : 'key-string'}`, ...(a.bad ? [`（key chain ${a.chain} 不存在，或裡面沒有 key-string：對方的 Hello 全部驗證失敗）`] : [])];
+}
+/** 同一個網段上、同一組，但是驗證或通告間隔對不上的對方 */
+function fhrpBadLines(st, i) {
+  const r = i.rt.vrrp || {}, name = (p) => `${st.devices[p.dev] ? st.devices[p.dev].name : p.dev}（${fmtIp(p.ip)}）`;
+  return [...(r.badAuth || []).map((p) => `（${name(p)} 的驗證和這台不一樣：它的 Hello 被丟掉，兩台各自都當 ${r.proto === 'vrrp' ? 'Master' : 'Active'}）`),
+    ...(r.badTimer || []).map((p) => `（${name(p)} 的通告間隔是 ${p.adv} 秒，和這台不一樣：它的通告被丟掉。兩台設成一樣，或在 Backup 上設 vrrp <群組> timers learn）`)];
+}
 /** 同一組的成員：誰是 Active / Master、誰是 Standby；HSRP 第三台以後是 Listen */
 function fhrpView(st, d, i) {
   const r = i.rt.vrrp || { state: 'init', members: [] };

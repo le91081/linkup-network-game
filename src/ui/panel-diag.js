@@ -139,18 +139,23 @@ function helloLayers(f, L) {
   }
   if (f.hsrp) {
     const x = f.hsrp;
-    return [L('Cisco Hot Standby Router Protocol', [['Version', '0（HSRPv1）'], ['Op Code', 'Hello (0)'], ['State', `${x.state} (${x.state === 'Active' ? 16 : 8})`], ['Hellotime', `${x.hello} 秒`], ['Holdtime', `${x.hold} 秒`],
-      ['Priority', String(x.prio)], ['Group', String(x.grp)], ['Authentication', `${x.auth}（明文，預設值）`], ['Virtual IP', fmtIp(x.vip)],
-      ['說明', '群組、優先權與驗證字串都是明文。接在這個 VLAN 的人送一個優先權 255 的 Hello 就能搶走 Active，變成大家的閘道（中間人）。要用 standby authentication md5']], 'bad')];
+    return [L('Cisco Hot Standby Router Protocol', [['Version', '0（HSRPv1）'], ['Op Code', 'Hello (0)'], ['State', `${x.state} (${x.state === 'Active' ? 16 : 8})`], ['Hellotime', secs(x.hello)], ['Holdtime', secs(x.hold)],
+      ['Priority', String(x.prio)], ['Group', String(x.grp)],
+      x.auth === 'md5' ? ['Authentication', 'MD5（多一個 30 個位元組的 TLV，裡面只有摘要，沒有金鑰）'] : ['Authentication', `${x.key}（明文${x.def ? '，預設值' : ''}）`], ['Virtual IP', fmtIp(x.vip)],
+      x.auth === 'md5'
+        ? ['說明', '有 MD5 驗證：不知道金鑰的人送的 Hello 會被丟掉，搶不走 Active。群組、優先權與虛擬 IP 還是看得到。Standby 沒有自己設定 timers 的話，會照這個 Hello 裡的 Hellotime / Holdtime']
+        : ['說明', '群組、優先權與驗證字串都是明文。接在這個 VLAN 的人送一個優先權 255 的 Hello 就能搶走 Active，變成大家的閘道（中間人）。要用 standby authentication md5']], x.auth === 'md5' ? '' : 'bad')];
   }
   if (f.proto === 'vrrp') {
     const x = f.vrrp;
-    return [L('Virtual Router Redundancy Protocol', [['Version / Type', '2 / Advertisement (1)'], ['Virtual Rtr ID', String(x.vrid)], ['Priority', String(x.prio)], ['Adver Int', `${x.adv} 秒`], ['IP Address', fmtIp(x.vip)],
-      ['說明', '只有 Master 在送，來源 MAC 就是虛擬 MAC（00:00:5e:00:01:群組）。Backup 連續三個通告沒聽到才接手']])];
+    return [L('Virtual Router Redundancy Protocol', [['Version / Type', '2 / Advertisement (1)'], ['Virtual Rtr ID', String(x.vrid)], ['Priority', String(x.prio)], ['Adver Int', secs(x.adv)], ['IP Address', fmtIp(x.vip)],
+      ['Auth Type', x.auth === 'md5' ? 'MD5 (254)：後面接 16 個位元組的摘要' : x.auth === 'text' ? 'Simple Text Authentication (1)' : 'No Authentication (0)'], x.auth === 'text' && ['Authentication String', `${x.key}（明文）`],
+      ['說明', `只有 Master 在送，來源 MAC 就是虛擬 MAC（00:00:5e:00:01:群組）。Backup 連續三個通告沒聽到才接手；通告間隔兩台要一樣，不一樣的通告會被丟掉${x.auth === 'none' ? '。沒有驗證：接在這個 VLAN 的人送一個優先權 255 的通告就能搶走 Master' : x.auth === 'text' ? '。明文的驗證字串擷取封包就看得到，擋不住有心的人' : ''}`]], x.auth === 'md5' ? '' : 'warn')];
   }
   if (f.glbp) {
     const x = f.glbp;
-    return [L('Gateway Load Balancing Protocol', [['Group', String(x.grp)], ['TLV', 'Hello'], ['VG state', x.state], ['Priority', String(x.prio)], ['Helloint / Holdint', '3 秒 / 10 秒'], ['Virtual IPv4', fmtIp(x.vip)],
+    return [L('Gateway Load Balancing Protocol', [['Group', String(x.grp)], ['TLV', 'Hello'], ['VG state', x.state], ['Priority', String(x.prio)], ['Helloint / Holdint', `${secs(x.hello || 3)} / ${secs(x.hold || 10)}`], ['Virtual IPv4', fmtIp(x.vip)],
+      ['Authentication', x.auth === 'md5' ? 'MD5（只有摘要）' : x.auth === 'text' ? `${x.key}（明文）` : '沒有'],
       x.fwd > 0 && ['Forwarder', `${x.fwd}（虛擬 MAC ${x.vmac}，權重 ${x.weight}）`],
       ['說明', '每一台都送：AVG（Active）負責回答虛擬 IP 的 ARP，輪流給不同的虛擬 MAC，每一台 AVF 各負責轉送一個']])];
   }

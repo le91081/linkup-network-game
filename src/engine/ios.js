@@ -33,7 +33,7 @@ import { FEC_NX } from './fec.js';
 import { peerOf, portSpeed } from './model.js';
 import { isUpoe } from './poe.js';
 import { genKey } from './remote.js';
-import { fhrpProto, fhrpGroup, fhrpPreempt } from './track.js';
+import { fhrpProto, fhrpGroup, fhrpPreempt, fhrpTimers, fhrpTimeText } from './track.js';
 import { setEemRunner, eemActions } from './eem.js';
 import { archiveNow, archiveLines, cfgLog, cfgDiff, ARCH_MAX_DEFAULT } from './archive.js';
 import { vtpCapable, vtpOf, vtpSet, vtpPrimary } from './vtp.js';
@@ -1140,9 +1140,57 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
           return G(g, (v) => { v.weight = { max: +max, ...(lo ? { lower: L } : {}), ...(up ? { upper: U } : {}) }; });
         }],
         [`no glbp <g> weighting [...]`, ([g]) => G(g, (v) => { delete v.weight; })]] : []),
+        // 驗證：HSRP 沒有設定時是明文的 cisco。明文最多 8 個字，每一個 Hello 都帶著；md5 只送摘要，金鑰可以直接寫或指到 key chain
+        [`${kw} <g> authentication <...>`, ([g, rest]) => {
+          const t = String(rest).trim().split(/\s+/), k0 = t[0].toLowerCase();
+          const usage = `用法：${kw} <群組> authentication [text] <字串>，或 ${kw} <群組> authentication md5 key-string <金鑰> | key-chain <名稱>`;
+          if (k0 === 'md5') {
+            const k1 = (t[1] || '').toLowerCase();
+            if (k1 && 'key-chain'.startsWith(k1) && k1.length > 4 && t.length === 3) return G(g, (v) => { v.auth = { mode: 'md5', chain: t[2] }; });
+            if (k1 && 'key-string'.startsWith(k1) && k1.length > 4) {
+              const k = t.slice(2);
+              if (/^[07]$/.test(k[0]) && k.length > 1) k.shift(); // 0 / 7：後面是明文還是加密過的（這裡都當明文）
+              if (k.length >= 3 && k[k.length - 2].toLowerCase() === 'timeout') k.splice(-2); // 換金鑰時舊金鑰還收多久：沒有模擬
+              return k.length ? G(g, (v) => { v.auth = { mode: 'md5', key: k.join(' ') }; }) : err(usage);
+            }
+            return err(usage);
+          }
+          const key = k0 === 'text' ? t.slice(1) : t;
+          if (key.length !== 1) return err(usage);
+          if (proto !== 'glbp' && key[0].length > 8) return err('% 明文的驗證字串最多 8 個字元');
+          return G(g, (v) => { v.auth = { mode: 'text', key: key[0] }; });
+        }],
+        [`no ${kw} <g> authentication [...]`, ([g]) => G(g, (v) => { delete v.auth; })],
+        // 計時器：HSRP / GLBP 是 hello 與 holdtime（預設 3 / 10 秒）；VRRP 是通告間隔（預設 1 秒，三個間隔沒聽到就接手）
+        [`${kw} <g> timers <...>`, ([g, rest]) => {
+          const t = String(rest).trim().toLowerCase().split(/\s+/);
+          const take = () => { const ms = t[0] === 'msec'; if (ms) t.shift(); const n = t.shift(); return /^\d+$/.test(n || '') ? { ms, n: +n, s: ms ? +n / 1000 : +n } : null; };
+          if (proto === 'vrrp') {
+            if (t.length === 1 && 'learn'.startsWith(t[0])) return G(g, (v) => { v.learn = true; });
+            if (!'advertise'.startsWith(t[0]) || t[0].length < 3) return err('用法：vrrp <群組> timers advertise [msec] <間隔>，或 vrrp <群組> timers learn');
+            t.shift();
+            const a = take();
+            if (!a || t.length || (a.ms ? a.n < 50 || a.n > 999 : a.n < 1 || a.n > 255)) return err('% 通告間隔是 1 – 255 秒，或 msec 50 – 999');
+            return G(g, (v) => { if (a.s === 1) delete v.adv; else v.adv = a.s; });
+          }
+          const hello = take(), hold = take();
+          if (!hello || !hold || t.length) return err(`用法：${kw} <群組> timers [msec] <hello> [msec] <holdtime>，例如 ${kw} ${g} timers 1 3`);
+          const R = proto === 'hsrp' ? { h: [1, 254], hm: [15, 999], d: [1, 255], dm: [50, 3000] } : { h: [1, 60], hm: [50, 60000], d: [1, 180], dm: [70, 180000] };
+          const out = (x, sec, ms) => (x.ms ? x.n < ms[0] || x.n > ms[1] : x.n < sec[0] || x.n > sec[1]);
+          if (out(hello, R.h, R.hm)) return err(`% hello time 是 ${R.h[0]} – ${R.h[1]} 秒，或 msec ${R.hm[0]} – ${R.hm[1]}`);
+          if (out(hold, R.d, R.dm)) return err(`% holdtime 是 ${R.d[0]} – ${R.d[1]} 秒，或 msec ${R.dm[0]} – ${R.dm[1]}`);
+          if (hold.s <= hello.s) return err('% holdtime 必須大於 hello time（通常是三倍以上，才不會掉一個 Hello 就切換）');
+          return G(g, (v) => { v.hello = hello.s; v.hold = hold.s; });
+        }],
+        [`no ${kw} <g> timers [...]`, ([g, rest]) => G(g, (v) => {
+          const t = String(rest || '').trim().toLowerCase();
+          if (proto !== 'vrrp') { delete v.hello; delete v.hold; return; }
+          if (!t || t.startsWith('adv')) delete v.adv;
+          if (!t || t.startsWith('learn')) delete v.learn;
+        })],
         [`no ${kw} <g> ip [...]`, ([g]) => G(g, (v) => { v.on = false; })],
         [`no ${kw} <g>`, ([g]) => G(g, (v) => { v.on = false; })],
-        [`${kw} <g> <...>`, () => err(`這個模擬支援的 ${kw} 指令：ip、priority、preempt、track（timers、authentication 沒有模擬）`)],
+        [`${kw} <g> <...>`, () => err(`這個模擬支援的 ${kw} 指令：ip、priority、preempt、track、timers、authentication`)],
       ];
     }),
 
@@ -6858,7 +6906,13 @@ function fhrpLines(v) {
   const l = [];
   if (v.on && v.vip) l.push(` ${kw} ${g} ip ${v.vip}`);
   if (+v.prio && +v.prio !== 100) l.push(` ${kw} ${g} priority ${+v.prio}`);
+  if (kw === 'vrrp' && v.learn) l.push(` vrrp ${g} timers learn`);
+  if (kw === 'vrrp' && +v.adv > 0 && +v.adv !== 1) l.push(` vrrp ${g} timers advertise ${fhrpTimeText(v.adv)}`);
+  if (kw !== 'vrrp' && +v.hello > 0) l.push(` ${kw} ${g} timers ${fhrpTimeText(v.hello)} ${fhrpTimeText(fhrpTimers(v).hold)}`);
   if (kw !== 'vrrp' && fhrpPreempt(v)) l.push(` ${kw} ${g} preempt`);
+  const a = v.auth;
+  if (a && a.chain) l.push(` ${kw} ${g} authentication md5 key-chain ${a.chain}`);
+  else if (a && a.key) l.push(a.mode === 'md5' ? ` ${kw} ${g} authentication md5 key-string ${a.key}` : ` ${kw} ${g} authentication ${kw === 'standby' ? '' : 'text '}${a.key}`);
   if (kw === 'glbp' && v.weight) l.push(` glbp ${g} weighting ${v.weight.max}${v.weight.lower != null ? ' lower ' + v.weight.lower : ''}${v.weight.upper != null ? ' upper ' + v.weight.upper : ''}`);
   if (kw === 'glbp') for (const t of v.wtrack || []) l.push(` glbp ${g} weighting track ${t.obj}${t.dec != null ? ' decrement ' + t.dec : ''}`);
   if (kw === 'glbp' && v.lb) l.push(` glbp ${g} load-balancing ${v.lb}`);
