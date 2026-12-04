@@ -22,6 +22,7 @@ async function typeCmd(page, ...cmds) {
 }
 const tick = (page, n) => page.evaluate((n) => window.linkup.tick(n), n);
 const out = (page) => page.locator('#panel .term-out');
+const RST = new RegExp('RST[.] (TC [+] )?Root = 4096/1/'); // 剛解完這一關（STP 重新啟用）：前 35 秒的 BPDU 帶著 TC 旗標
 const cut = (page, a, b) => page.evaluate(([a, b]) => {
   const app = window.linkup, s = app.state;
   s.cables = s.cables.filter((c) => !((c.a.dev === a && c.b.dev === b) || (c.a.dev === b && c.b.dev === a)));
@@ -164,8 +165,8 @@ test('擷取到的 BPDU 跟著模式變：Rapid PVST+ 是 RST BPDU，傳統的 P
   await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
   await tick(page, 6);
   const list = page.locator('#panel .cap-list');
-  await expect(list.locator('.cap-row', { hasText: 'RST. Root = 4096/1/' }).first()).toBeVisible();
-  await list.locator('.cap-row', { hasText: 'RST. Root = 4096/1/' }).first().click();
+  await expect(list.locator('.cap-row', { hasText: RST }).first()).toBeVisible();
+  await list.locator('.cap-row', { hasText: RST }).first().click();
   await expect(page.locator('#panel .cap-detail')).toContainText('2 (Rapid Spanning Tree)');
   // 根橋的 hello time 改成 1 秒、三台改成 pvst
   await page.evaluate(() => {

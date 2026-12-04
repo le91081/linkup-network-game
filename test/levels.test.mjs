@@ -4082,6 +4082,14 @@ console.log('\nNAT64 與 DNS64（IPv6-only 的網段）');
   const rows = nat64Rows(s, s.devices.r1);
   const tcp = rows.filter((e) => e.proto === 'tcp');
   ok(tcp.length === 1 && tcp[0].nport === 1024 && fmtIp(tcp[0].v4dst) === '93.184.216.34' && rows.some((e) => e.proto === 'icmp' && e.nport !== 1024), 'NAT64 的轉換表記下這條連線（overload 換埠號）');
+  {
+    // 同一個 ping 的每一個封包都用同一筆轉換（ICMP 的識別碼一樣），不是一個封包多一筆
+    transact6(s, 'pc1', SYN);
+    const n0 = nat64Rows(s, s.devices.r1).length;
+    for (let k = 0; k < 4; k++) { advance(s, 1); transact6(s, 'pc1', SYN); }
+    const after = nat64Rows(s, s.devices.r1), icmp = after.filter((e) => e.proto === 'icmp');
+    ok(after.length === n0 && icmp.length >= 1 && icmp[0].left > 55, '連續 ping：每個封包都用同一筆轉換，閒置時間跟著重新計算');
+  }
   const rc = [].concat(runningConfig(s, s.devices.r1)).join('\n');
   ok(/^nat64 prefix stateful 64:FF9B::\/96$/m.test(rc) && /^nat64 v6v4 list NAT64-SRC interface GigabitEthernet0\/0\/0 overload$/m.test(rc) && (rc.match(/^ nat64 enable$/gm) || []).length === 2, 'running-config：nat64 prefix、v6v4 list 與兩個介面的 nat64 enable');
 }

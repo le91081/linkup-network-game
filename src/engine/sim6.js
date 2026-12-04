@@ -642,7 +642,9 @@ function nat64Trip(state, ctx, r, req, sport, from, fromId) {
 const N64_TTL = { tcp: 86400, udp: 300, icmp: 60 };
 function nat64Track(state, r, e) {
   const tbl = ((state.dyn.nat64 ||= {})[r.id] ||= []);
-  const same = tbl.find((x) => x.proto === e.proto && x.v6src === e.v6src && x.sport === e.sport && x.v6dst === e.v6dst && x.dport === e.dport);
+  // 表裡的位址存成字串（state.dyn 要能存檔），比對時也要轉成字串
+  const s6 = e.v6src.toString(), d6 = e.v6dst.toString();
+  const same = tbl.find((x) => x.proto === e.proto && x.v6src === s6 && x.sport === e.sport && x.v6dst === d6 && x.dport === e.dport);
   const st = ((state.dyn.nat64st ||= {})[r.id] ||= { created: 0, found: 0, v6v4: 0, v4v6: 0 });
   const pkts = e.proto === 'tcp' ? 3 : 1;
   st.v6v4 += pkts; st.v4v6 += pkts;
