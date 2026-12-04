@@ -9840,6 +9840,66 @@ console.log('\n持續的 ping');
   else console.log('  ✔ 沒有預設閘道 → ' + text(no));
 }
 
+// ── SLAAC 的介面識別碼：桌機用穩定隱私識別碼加暫時位址，伺服器照舊 EUI-64；往外連線用暫時位址，每天換一個 ──
+console.log('\nSLAAC：穩定隱私識別碼與暫時位址');
+{
+  const { transact6, globalIp6, lft6, addrs6, TEMP_VALID, RA_VALID } = await import('../src/engine/sim6.js');
+  const { parseIp6, fmtIp6, net6 } = await import('../src/engine/ip6.js');
+  const lv = LEVELS.find((l) => l.id === 'l34');
+  const s = lv.setup(); lv.solve(s); recompute(s);
+  const pc = s.devices['pc-a'], srv = s.devices.srv, i = pc.ifaces[0], v = () => i.rt.v6;
+  const A = parseIp6('2001:db8:a::'), SRV = parseIp6('2001:db8:a::10');
+  const fffe = (ip) => ((ip >> 24n) & 0xffffn) === 0xfffen; // EUI-64 的中間一定是 ff:fe
+  const iid = (ip) => ip & ((1n << 64n) - 1n);
+  const stable = v().addrs.find((a) => a.src === 'slaac');
+  if (!stable || net6(stable.ip, 64) !== A || fffe(stable.ip) || fffe(v().ll) || iid(stable.ip) === iid(v().ll)) fail('桌機的 SLAAC 位址與 link-local 不該是 EUI-64，兩個的介面識別碼也不該一樣：' + fmtIp6(v().ll) + ' / ' + (stable && fmtIp6(stable.ip)));
+  else console.log('  ✔ 桌機：' + fmtIp6(stable.ip) + '（穩定隱私識別碼，link-local ' + fmtIp6(v().ll) + '）');
+  recompute(s);
+  if (v().addrs.find((a) => a.src === 'slaac').ip !== stable.ip || globalIp6(pc) !== stable.ip) fail('穩定位址每次重算都要一樣，別人連進來也是用它');
+  const t0 = v().temps;
+  if (!t0 || t0.length !== 1 || !t0[0].tmp || t0[0].dep || net6(t0[0].ip, 64) !== A || t0[0].ip === stable.ip) fail('應該另外有一個暫時位址');
+  const out = transact6(s, 'pc-a', SRV, { quiet: true });
+  if (!out.ok || out.srcIp !== t0[0].ip) fail('往外連線的來源位址應該是暫時位址：' + fmtIp6(out.srcIp) + '（' + out.reason + '）');
+  else console.log('  ✔ 往外連線的來源是暫時位址 ' + fmtIp6(out.srcIp));
+  if (!transact6(s, 'srv', t0[0].ip, { quiet: true }).ok || !transact6(s, 'srv', stable.ip, { quiet: true }).ok) fail('兩個位址都要 ping 得到');
+  const l0 = lft6(s, i, t0[0]), ls = lft6(s, i, stable);
+  if (!(l0.pref > 85000 && l0.pref <= 86400 && l0.valid > 604000 && ls.valid > RA_VALID - 200 && ls.valid <= RA_VALID)) fail('壽命：暫時位址 preferred 約 1 天、valid 7 天，SLAAC 的 valid 約 30 天：' + JSON.stringify([l0, ls]));
+  if (lft6(s, srv.ifaces[0], srv.ifaces[0].rt.v6.addrs[0]) !== null) fail('手動設定的位址沒有壽命（forever）');
+  // 伺服器改成自動取得：EUI-64，沒有暫時位址
+  srv.ifaces[0].mode6 = 'auto'; recompute(s);
+  const sa = srv.ifaces[0].rt.v6.addrs.find((a) => a.src === 'slaac');
+  if (!sa || !fffe(sa.ip) || !fffe(srv.ifaces[0].rt.v6.ll) || (srv.ifaces[0].rt.v6.temps || []).length) fail('伺服器的 SLAAC 位址應該是 EUI-64，而且沒有暫時位址');
+  else console.log('  ✔ 伺服器：' + fmtIp6(sa.ip) + '（EUI-64，沒有暫時位址）');
+  srv.ifaces[0].mode6 = 'static'; recompute(s);
+  // 過了一天：新的暫時位址，舊的 deprecated 但還收得到
+  advance(s, 86400);
+  const t1 = v().temps;
+  if (t1.length !== 2 || t1[0].dep || !t1[1].dep || t1[1].ip !== t0[0].ip || t1[0].ip === t0[0].ip) fail('一天之後應該換一個新的暫時位址，舊的變成 deprecated：' + t1.map((a) => fmtIp6(a.ip) + (a.dep ? ' dep' : '')).join('、'));
+  else console.log('  ✔ 一天之後：新的 ' + fmtIp6(t1[0].ip) + '，舊的變成 deprecated');
+  if (transact6(s, 'pc-a', SRV, { quiet: true }).srcIp !== t1[0].ip) fail('deprecated 的位址不該再拿來發起連線');
+  if (!transact6(s, 'srv', t1[1].ip, { quiet: true }).ok || lft6(s, i, t1[1]).pref !== 0) fail('deprecated 的位址還在：收得到封包，preferred_lft 是 0');
+  if (addrs6(v())[0] !== t1[0] || addrs6(v())[2].ip !== stable.ip) fail('ip addr 的順序：暫時位址（新的在前），然後才是 mngtmpaddr');
+  // 一次跳過 3 天：中間每一天的都補上；滿 7 天的消失
+  advance(s, 3 * 86400);
+  if (v().temps.length !== 5) fail('跳過 3 天應該有 5 個暫時位址（1 個在用、4 個 deprecated）：' + v().temps.length);
+  advance(s, 10 * 86400);
+  if (v().temps.some((a) => s.clock - a.since >= TEMP_VALID) || v().temps.length < 7 || v().temps.length > 8) fail('超過 7 天的暫時位址要消失：' + v().temps.length);
+  else console.log('  ✔ 滿 7 天的暫時位址消失，隨時留著 ' + v().temps.length + ' 個');
+  if (v().addrs.find((a) => a.src === 'slaac').ip !== stable.ip) fail('過了再久，穩定位址都不變');
+  // RA 沒了：位址整組消失；回來之後是全新的暫時位址，穩定位址還是同一個
+  const seen = new Set(v().temps.map((a) => a.ip));
+  s.devices.rt.ifaces[0].ra = false; recompute(s);
+  if (v().addrs.length || v().temps.length || Object.keys(s.dyn.tmp6).some((k) => k.startsWith('pc-a|'))) fail('收不到 RA 之後 SLAAC 與暫時位址都要消失');
+  s.devices.rt.ifaces[0].ra = true; recompute(s);
+  if (v().temps.length !== 1 || seen.has(v().temps[0].ip) || v().addrs[0].ip !== stable.ip) fail('RA 回來之後：穩定位址不變、暫時位址是新的');
+  else console.log('  ✔ RA 斷了再回來：穩定位址不變、暫時位址換新的');
+  // 換一個前綴：穩定位址的後 64 位元也跟著變（沒辦法跨網路追蹤同一台電腦）
+  s.devices.rt.ifaces[0].ip6 = '2001:db8:c::1/64'; recompute(s);
+  const moved = v().addrs.find((a) => a.src === 'slaac');
+  if (!moved || iid(moved.ip) === iid(stable.ip) || net6(moved.ip, 64) !== parseIp6('2001:db8:c::')) fail('換了前綴，介面識別碼應該跟著變');
+  else console.log('  ✔ 換了前綴：介面識別碼也不一樣（' + fmtIp6(moved.ip) + '）');
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

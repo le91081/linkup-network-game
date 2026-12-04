@@ -22,6 +22,8 @@ function v6Status(ctx, i) {
     const dh = v.dhcp;
     return [h('div', { class: 'kv ' + (v.addrs.length ? 'ok' : '') },
       v.addrs.map((a) => kv(SRC_NAME[a.src] || '全域位址', `${fmtIp6(a.ip)}/${a.bits}`)),
+      // 暫時位址：往外連線時的來源位址，大約一天換一個（已經 deprecated 的只在 ip -6 addr 看得到）
+      (v.temps || []).filter((a) => !a.dep).map((a) => kv('暫時位址（往外連線用）', `${fmtIp6(a.ip)}/${a.bits}`)),
       kv('Link-local', fmtIp6(v.ll)),
       v.gw != null && kv('預設閘道', fmtIp6(v.gw) + (r ? '（來自 RA）' : '')),
       v.dns.length > 0 && kv('IPv6 DNS', v.dns.map(fmtIp6).join('、')),

@@ -9,8 +9,10 @@
 //   設備：d.routes6 = [{ dst, via, ad }]、d.dhcp6Pools = { 名稱: { prefix, dns: [位址], domain } }、
 //     d.acl6 = { 名稱: [{ seq, action, proto, src, dst, sport, port, icmp }] }（src / dst：'any'、'host <位址>'、'<前綴>/<長度>'）
 // 執行期：i.rt.v6 = { ll, addrs: [{ ip, bits, src: 'static' | 'slaac' | 'dhcp6' }], gw, note, router, dns, domain, ra, dhcp }
-//   d.rt.routes6、state.dyn.lease6（DHCPv6 的 binding）、state.dyn.rtSince6（OSPFv3 路由的存在時間）
-import { parseIp6, fmtIp6, parseCidr6, net6, linkLocal, eui64, isLinkLocal } from './ip6.js';
+//   i.rt.v6.temps = [{ ip, bits: 64, src: 'slaac', tmp: true, since, dep }]：桌機的暫時位址（新的排前面），不算在 addrs 裡
+//   d.rt.routes6、state.dyn.lease6（DHCPv6 的 binding）、state.dyn.rtSince6（OSPFv3 路由的存在時間）、
+//   state.dyn.tmp6（暫時位址是什麼時候產生的）
+import { parseIp6, fmtIp6, parseCidr6, net6, linkLocal, eui64, isLinkLocal, hashIid, LL_PREFIX } from './ip6.js';
 import { l2Explore } from './sim.js';
 import { computeOspf6 } from './ospf.js';
 
@@ -20,7 +22,7 @@ import { fmtIp } from './ip.js';
 import { zoneHas } from './sdwan.js';
 
 export const mode6 = (dev, i) => i.mode6 || (dev.kind === 'host' ? 'auto' : 'static');
-const owns6 = (i, ip) => !!i.rt.v6 && (i.rt.v6.ll === ip || i.rt.v6.addrs.some((a) => a.ip === ip));
+const owns6 = (i, ip) => !!i.rt.v6 && (i.rt.v6.ll === ip || i.rt.v6.addrs.some((a) => a.ip === ip) || (i.rt.v6.temps || []).some((a) => a.ip === ip));
 /** 網際網路上的主機（inet.hosts 的 ip6） */
 const inetHost6 = (dev, ip) => (dev.kind === 'internet' ? (dev.inet.hosts || []).find((h) => h.ip6 && parseIp6(h.ip6) === ip) : null);
 const isLocal6 = (dev, ip) => dev.ifaces.some((i) => owns6(i, ip)) || !!inetHost6(dev, ip);
@@ -48,6 +50,77 @@ export function duidOf(i) {
 export const iaidOf = (i) => 100000000 + (fnv('iaid:' + ((i.rt && i.rt.mac) || '')) % 900000000);
 /** 被請求節點的多點傳送位址 ff02::1:ffXX:XXXX（Neighbor Solicitation 的目的位址） */
 const solicited = (ip) => parseIp6('ff02::1:ff00:0') | (ip & 0xffffffn);
+
+// ───────────────────────── 主機的介面識別碼 ─────────────────────────
+
+/**
+ * 桌機、筆電與手機（NetworkManager 的 addr-gen-mode=stable-privacy、iOS）：介面識別碼不從 MAC 推導，
+ * 用 RFC 7217 的穩定隱私識別碼 — 同一台設備在同一個前綴永遠一樣，換了前綴就完全不同，別人沒辦法靠後 64 位元跨網路追蹤這台設備。
+ * 伺服器（netplan / systemd-networkd）與印表機、攝影機、IP 電話這些嵌入式設備照舊用 EUI-64
+ */
+const PRIVACY6 = new Set(['pc', 'laptop', 'laptop7', 'laptopold', 'laptop6e', 'phone']);
+export const privacy6 = (d) => d.kind === 'host' && PRIVACY6.has(d.model);
+const stableIid = (d, i, prefix) => hashIid(`${d.id}|${i.id}|${prefix.toString(16)}`);
+
+/** RA 的前綴壽命（IOS 的預設：valid 30 天、preferred 7 天），每 200 秒一次的 RA 會把它重新填滿 */
+export const RA_VALID = 2592000, RA_PREF = 604800, RA_INTERVAL = 200;
+/** 暫時位址的壽命（Linux 的 temp_valid_lft / temp_prefered_lft）：7 天、1 天；到期前 5 秒先產生下一個 (regen_advance) */
+export const TEMP_VALID = 604800, TEMP_PREF = 86400, TEMP_REGEN = 5;
+/** 每個暫時位址的 preferred 壽命再扣掉一段隨機的時間（最多 10 分鐘，max_desync_factor），免得整個網段同時換位址 */
+const tempPref = (key, n) => TEMP_PREF - Number(hashIid(`desync|${key}|${n}`) % 600n);
+
+/**
+ * 暫時位址 (RFC 8981，Linux 的 use_tempaddr=2)：每個 SLAAC 的前綴另外配一個隨機的位址，往外連線時優先用它。
+ * preferred 大約 1 天：快到期時先產生下一個，舊的變成 deprecated（不再用來發起新的連線，已經連上的還能用），滿 7 天才消失。
+ * 前綴不見了（網路線拔掉、RA 沒了）就整組清掉，回來之後是全新的位址
+ */
+function tempAddrs(state, devs) {
+  const dyn = (state.dyn.tmp6 ||= {}), now = state.clock || 0, live = new Set();
+  const make = (t) => ({ t, n: (state.dyn.tmp6n = (state.dyn.tmp6n || 0) + 1) });
+  for (const d of devs) {
+    if (!privacy6(d)) continue;
+    for (const i of d.ifaces) {
+      const v = i.rt.v6;
+      if (!v) continue;
+      v.temps = [];
+      for (const a of v.addrs) {
+        if (a.src !== 'slaac') continue;
+        const pfx = net6(a.ip, 64), key = `${d.id}|${i.id}|${pfx.toString(16)}`;
+        live.add(key);
+        const list = dyn[key] || [];
+        let last = list[list.length - 1];
+        if (!last) list.push(last = make(now));
+        // 時間一次跳過好幾天：中間每一天該產生的都補上
+        while (now - last.t >= tempPref(key, last.n) - TEMP_REGEN) list.push(last = make(last.t + tempPref(key, last.n) - TEMP_REGEN));
+        dyn[key] = list.filter((e) => now - e.t < TEMP_VALID);
+        for (const e of dyn[key].slice().reverse()) {
+          const pref = tempPref(key, e.n);
+          v.temps.push({ ip: pfx | hashIid(`tmp|${key}|${e.n}`), bits: 64, src: 'slaac', tmp: true, since: e.t, pref, dep: now - e.t >= pref, ...(a.rogue ? { rogue: true } : {}) });
+        }
+      }
+    }
+  }
+  for (const k of Object.keys(dyn)) if (!live.has(k)) delete dyn[k];
+}
+/** 來源位址選到 SLAAC 的那一個、同一個前綴又有還沒 deprecated 的暫時位址：改用暫時位址（RFC 6724 的規則 7） */
+const preferTemp = (v, a) => (a.src === 'slaac' && (v.temps || []).find((t) => !t.dep && net6(t.ip, 64) === net6(a.ip, 64))) || a;
+/** 這個介面全部的全域位址，照 ip addr 列出來的順序：暫時位址（新的在前）、SLAAC、其他 */
+export const addrs6 = (v) => [...(v.temps || []), ...v.addrs];
+/**
+ * 位址還剩多少壽命（秒）：{ valid, pref }，手動設定的回傳 null（forever）。
+ * SLAAC 的每收到一次 RA 就重新填滿；DHCPv6 的過了 T1（preferred 的一半）會續約；暫時位址不會延長，只會一路倒數到換下一個
+ */
+export function lft6(state, i, a) {
+  const now = state.clock || 0, ra = now % RA_INTERVAL;
+  if (a.tmp) { const age = now - a.since; return { valid: Math.min(TEMP_VALID - age, RA_VALID - ra), pref: Math.max(0, Math.min(a.pref - age, RA_PREF - ra)) }; }
+  if (a.src === 'slaac') return { valid: RA_VALID - ra, pref: RA_PREF - ra };
+  if (a.src === 'dhcp6') {
+    const v = i.rt.v6, b = v && v.dhcp && v.dhcp.server ? ((state.dyn.lease6 || {})[v.dhcp.server] || {})[duidOf(i)] : null;
+    const age = b ? (now - b.since) % (DHCP6_PREF / 2) : 0;
+    return { valid: DHCP6_VALID - age, pref: DHCP6_PREF - age };
+  }
+  return null;
+}
 
 // ───────────────────────── IPv6 ACL ─────────────────────────
 
@@ -143,7 +216,7 @@ export function recompute6(state, logEvent = () => {}, computeEigrp6 = () => {},
       const m = mode6(d, i);
       if (!i.rt.active || !i.rt.link || m === 'off') continue;
       const ll = parseIp6(i.ll6 || '');
-      v.ll = ll != null && isLinkLocal(ll) ? ll : linkLocal(i.rt.mac);
+      v.ll = ll != null && isLinkLocal(ll) ? ll : privacy6(d) ? LL_PREFIX | stableIid(d, i, LL_PREFIX) : linkLocal(i.rt.mac);
       if (m !== 'static') continue;
       const c = parseCidr6(i.ip6 || '');
       if (c && isLinkLocal(c.ip)) v.note = 'fe80:: 開頭的是 link-local 位址，不能當成全域位址；要手動指定 link-local 請用 ipv6 address fe80::1 link-local';
@@ -165,7 +238,7 @@ export function recompute6(state, logEvent = () => {}, computeEigrp6 = () => {},
       if (!ra) { v.note = '沒有收到 Router Advertisement — 路由器要啟用 IPv6 路由，並在這個網段的介面上開啟 RA'; continue; }
       v.ra = { dev: ra.dev, M: ra.M, O: ra.O, A: ra.A, prefix: ra.prefix, bits: ra.bits, rogue: !!ra.rogue, prio: ra.prio };
       // 每一個收到的 RA 都產生一個 SLAAC 位址（同一張網卡同時有合法與冒牌的前綴）
-      for (const x of ra.all) if (x.A && x.bits === 64 && !v.addrs.some((a) => net6(a.ip, 64) === x.prefix)) v.addrs.push({ ip: eui64(x.prefix, i.rt.mac), bits: 64, src: 'slaac', ...(x.rogue ? { rogue: true } : {}) });
+      for (const x of ra.all) if (x.A && x.bits === 64 && !v.addrs.some((a) => net6(a.ip, 64) === x.prefix)) v.addrs.push({ ip: privacy6(d) ? x.prefix | stableIid(d, i, x.prefix) : eui64(x.prefix, i.rt.mac), bits: 64, src: 'slaac', ...(x.rogue ? { rogue: true } : {}) });
       // 路由器要寫 ipv6 address autoconfig default 才會把 RA 的路由器當成預設路由
       v.gw = hosts || i.v6default ? ra.ll : null;
       v.router = ra.dev;
@@ -200,6 +273,7 @@ export function recompute6(state, logEvent = () => {}, computeEigrp6 = () => {},
     }
   }
   autoconf(true);
+  tempAddrs(state, devs);
   // 3. 直連與靜態路由（DHCPv6 的轉送要用到路由表，所以先算）
   const build = () => {
     for (const d of devs) {
@@ -499,26 +573,27 @@ function srcFor(dev, dst) {
   if (r && r.iface) {
     const v = r.iface.rt.v6;
     const same = v.addrs.find((a) => net6(dst, a.bits) === net6(a.ip, a.bits));
-    return (same || v.addrs[0] || { ip: v.ll }).ip;
+    return preferTemp(v, same || v.addrs[0] || { ip: v.ll }).ip;
   }
   const any = dev.ifaces.find((i) => i.rt.v6 && i.rt.v6.addrs.length);
-  return any ? any.rt.v6.addrs[0].ip : 0n;
+  return any ? preferTemp(any.rt.v6, any.rt.v6.addrs[0]).ip : 0n;
 }
 
 /**
  * IPv6 的一次往返：dst 是 BigInt。spec.proto 預設 ICMPv6 Echo；'tcp' / 'udp' 要給 dport。
- * 回傳 { ok, reason, failDev, log, hops, l3, responder, rxIf, phase }
+ * 回傳 { ok, reason, failDev, log, hops, l3, responder, rxIf, phase, srcIp（這台選的來源位址） }
  */
 export function transact6(state, fromId, dst, spec = {}) {
   const ctx = { log: [], hops: [], l3: [], quiet: !!spec.quiet };
   const src = state.devices[fromId];
   const proto = spec.proto || 'icmp';
-  const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
+  let from = null;
+  const done = (r) => ({ ...r, srcIp: from, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
   if (isLocal6(src, dst)) {
     ctx.log.push({ dev: fromId, kind: 'ok', text: `${fmtIp6(dst)} 就是自己，本機迴路成功` });
     return done({ ok: true, responder: fromId });
   }
-  const from = srcFor(src, dst);
+  from = srcFor(src, dst);
   const sport = spec.sport || (proto === 'icmp' ? 0 : 49152 + (fnv(String(fromId) + dst.toString(16)) % 16000));
   const req = { src: from, dst, hl: 64, reply: false, proto, sport, dport: spec.dport || 0, icmp: proto === 'icmp' ? 'echo-request' : undefined };
   ctx.log.push({ dev: fromId, kind: 'tx', text: '送出 ' + desc6(req) });

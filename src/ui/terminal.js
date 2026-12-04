@@ -18,7 +18,7 @@ import { fortiSession } from '../engine/fortios.js';
 import { iosRun, IOS_CMDS, consoleFollow } from './cli.js';
 import { counters, onBulk } from '../engine/wire.js';
 import { fortiRun } from './forticli.js';
-import { transact6, dhcp6Trace, duidOf, iaidOf } from '../engine/sim6.js';
+import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6 } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -543,7 +543,7 @@ export function buildTerminal(ctx, body) {
           kv('DHCP4.OPTION[3]', `ip_address = ${fmtIp(rt.ip)}`);
         }
         if (v6) {
-          [...v6.addrs.map((a) => `${fmtIp6(a.ip)}/${a.bits}`), `${fmtIp6(v6.ll)}/64`].forEach((x, k) => kv(`IP6.ADDRESS[${k + 1}]`, x));
+          [...addrs6(v6).map((a) => `${fmtIp6(a.ip)}/${a.bits}`), `${fmtIp6(v6.ll)}/64`].forEach((x, k) => kv(`IP6.ADDRESS[${k + 1}]`, x));
           kv('IP6.GATEWAY', v6.gw != null ? fmtIp6(v6.gw) : '--');
           (v6.dns || []).forEach((x, k) => kv(`IP6.DNS[${k + 1}]`, fmtIp6(x)));
           if (v6.dhcp && v6.dhcp.ok) { kv('DHCP6.OPTION[1]', `dhcp6_client_id = ${duidOf(i)}`); kv('DHCP6.OPTION[2]', `iaid = ${iaidOf(i)}`); }
@@ -742,13 +742,13 @@ export function buildTerminal(ctx, body) {
       if (!want || want === 'lo') print(`${'lo'.padEnd(17)}${'UNKNOWN'.padEnd(15)}${linkOnly ? '00:00:00:00:00:00 <LOOPBACK,UP,LOWER_UP>' : [only6 ? '' : '127.0.0.1/8', only4 ? '' : '::1/128'].filter(Boolean).join(' ')}`, 'pre');
       for (const i of shown) {
         const rt = i.rt || {}, v6 = v6Of(i);
-        const addrs = [rt.ip != null && !only6 ? `${fmtIp(rt.ip)}/${rt.bits}` : '', ...(v6 && !only4 ? [...v6.addrs.map((a) => `${fmtIp6(a.ip)}/${a.bits}`), `${fmtIp6(v6.ll)}/64`] : [])].filter(Boolean).join(' ');
+        const addrs = [rt.ip != null && !only6 ? `${fmtIp(rt.ip)}/${rt.bits}` : '', ...(v6 && !only4 ? [...addrs6(v6).map((a) => `${fmtIp6(a.ip)}/${a.bits}`), `${fmtIp6(v6.ll)}/64`] : [])].filter(Boolean).join(' ');
         print(`${i.id.padEnd(17)}${(rt.link ? 'UP' : 'DOWN').padEnd(15)}${linkOnly ? `${String(rt.mac || '').toLowerCase()} <${flagsOf(!!rt.link)}>` : addrs}`, rt.link ? 'pre' : 'warn');
       }
       return;
     }
     const notes = [];
-    let n = 1, dyn6 = false;
+    let n = 1, dyn6 = false, tmp6 = false;
     if (!want || want === 'lo') {
       print('1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000', 'pre');
       print('    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00', 'pre');
@@ -778,13 +778,15 @@ export function buildTerminal(ctx, body) {
           print(lft(rt.exp != null && !ll ? rt.exp - st().clock : null), 'pre');
         }
         if (v6 && !only4) {
-          for (const a of v6.addrs) {
-            const dynamic = a.src === 'slaac' || a.src === 'dhcp6';
-            if (dynamic) dyn6 = true;
-            print(`    inet6 ${fmtIp6(a.ip)}/${a.bits} scope global${a.src === 'slaac' ? ' dynamic mngtmpaddr' : a.src === 'dhcp6' ? ' dynamic' : ''}`, 'pre');
-            print(dynamic ? '       valid_lft 2591998sec preferred_lft 604798sec' : lft(null), 'pre');
+          for (const a of addrs6(v6)) {
+            if (a.src === 'slaac' || a.src === 'dhcp6') dyn6 = true;
+            if (a.tmp) tmp6 = true;
+            const flags = a.tmp ? ` temporary${a.dep ? ' deprecated' : ''} dynamic` : a.src === 'slaac' ? ' dynamic mngtmpaddr noprefixroute' : a.src === 'dhcp6' ? ' dynamic noprefixroute' : '';
+            print(`    inet6 ${fmtIp6(a.ip)}/${a.bits} scope global${flags}`, 'pre');
+            const l = lft6(st(), i, a);
+            print(l ? `       valid_lft ${Math.ceil(l.valid)}sec preferred_lft ${Math.ceil(l.pref)}sec` : lft(null), 'pre');
           }
-          print(`    inet6 ${fmtIp6(v6.ll)}/64 scope link`, 'pre');
+          print(`    inet6 ${fmtIp6(v6.ll)}/64 scope link${privacy6(dev) ? ' noprefixroute' : ''}`, 'pre');
           print(lft(null), 'pre');
         }
         if (rt.src === 'apipa') notes.push(`${i.id} 的 169.254.x.x 是 IPv4 link-local 位址（Windows 叫 APIPA）：向 DHCP 要不到位址，自己編了一個。沒有閘道，只能和同網段裡同樣情況的主機互通${rt.note ? '（' + rt.note + '）' : ''}`);
@@ -805,6 +807,7 @@ export function buildTerminal(ctx, body) {
       print('（容器的 172.17.0.x 只存在主機裡的 docker0 橋接網路：每個容器用一條 veth 接上去。外面要連，靠的是發佈的連接埠，docker ps 的 PORTS 欄）', 'hint');
     }
     if (dyn6) notes.push('inet6 那幾行：dynamic mngtmpaddr 是照路由器通告 (RA) 的前綴自己組出來的（SLAAC）；/128 的 dynamic 是 DHCPv6 給的；scope link 的 fe80:: 是每張網卡都有的連結本機位址');
+    if (tmp6) notes.push('temporary 是暫時位址（隱私延伸）：這台往外連線時用它當來源，大約一天換一個，舊的變成 deprecated、七天後消失。別人要連進來請用 mngtmpaddr 那一個，它不會變；兩個的後 64 位元都不是從 MAC 算出來的');
     for (const x of notes) print('  ↳ ' + x, 'hint');
   }
 

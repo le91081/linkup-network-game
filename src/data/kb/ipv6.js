@@ -14,7 +14,8 @@ export const IPV6 = [
   {
     id: 'slaac', t: 'SLAAC 與 RA', en: 'SLAAC / Router Advertisement', cat: 'ipv6', keys: ['SLAAC', 'RA', 'Router Advertisement', 'M 旗標', 'O 旗標'], tags: ['SLAAC', 'Router Advertisement'],
     sum: '路由器定期送 RA 宣告網段（/64）與自己是閘道；電腦用這個網段加上自己產生的介面 ID 組出位址，不需要 DHCP 伺服器。',
-    body: ['RA 的旗標告訴用戶端怎麼拿位址：A = 自己用 SLAAC 組；M = 位址找 DHCPv6（有狀態）；O = 位址自己組，但 DNS 這些其他設定找 DHCPv6（無狀態）。路由器沒開 ipv6 unicast-routing 就不會送 RA，電腦只有 link-local。'],
+    body: ['RA 的旗標告訴用戶端怎麼拿位址：A = 自己用 SLAAC 組；M = 位址找 DHCPv6（有狀態）；O = 位址自己組，但 DNS 這些其他設定找 DHCPv6（無狀態）。路由器沒開 ipv6 unicast-routing 就不會送 RA，電腦只有 link-local。',
+      '後 64 位元（介面 ID）怎麼來：路由器、伺服器、印表機這類設備多半用 EUI-64（MAC 中間插入 ff:fe、第七個位元反相），看位址就知道是哪一張網卡。現在的桌機、筆電與手機改用穩定隱私識別碼（RFC 7217：在同一個網路永遠一樣，換了網路就完全不同），另外再配一個大約每天更換的暫時位址（ip -6 addr 裡的 temporary）當往外連線的來源。所以 ACL 與防火牆政策要寫整個 /64，或是改用 DHCPv6 發位址，不要寫電腦某一天用的位址。'],
     see: ['ipv6-addr', 'dhcpv6', 'ra-guard'],
   },
   {

@@ -327,7 +327,7 @@ const SHOW = {
     const b = dhcp6Bindings(st, d.id);
     if (!b.length) return ['（沒有任何 binding。stateful DHCPv6 才會有：RA 要設 M 旗標 (ipv6 nd managed-config-flag)，位址池要有 address prefix）'];
     return b.flatMap((x) => {
-      const left = Math.max(0, Math.round(DHCP6_VALID - (st.clock - x.since)));
+      const left = Math.max(0, Math.round(DHCP6_VALID - ((st.clock - x.since) % (DHCP6_PREF / 2)))); // 過了 T1 用戶端會續約
       return [`Client: ${x.client.toUpperCase()}`, `  DUID: ${x.duid.replace(/-/g, '')}`, '  Username : unassigned', '  VRF : default',
         `  IA NA: IA ID 0x${(x.iaid >>> 0).toString(16).toUpperCase().padStart(8, '0')}, T1 ${DHCP6_PREF / 2}, T2 ${DHCP6_PREF * 0.8}`,
         `    Address: ${x.addr.toUpperCase()}`, `            preferred lifetime ${DHCP6_PREF}, valid lifetime ${DHCP6_VALID}`, `            expires in ${left} seconds`];

@@ -58,3 +58,17 @@ function eui(mac) {
 export const linkLocal = (mac) => (0xfe80n << 112n) | eui(mac);
 export const eui64 = (prefix, mac) => prefix | eui(mac);
 export const isLinkLocal = (ip) => (ip >> 118n) === 0x3fan; // fe80::/10
+export const LL_PREFIX = 0xfe80n << 112n;
+
+/** 字串雜湊成 32 位元（FNV-1a，最後再攪一次讓每個位元都散開） */
+function hash32(s) {
+  let h = 0x811c9dc5;
+  for (let n = 0; n < s.length; n++) { h ^= s.charCodeAt(n); h = Math.imul(h, 0x01000193); }
+  h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h ^= h >>> 16;
+  return h >>> 0;
+}
+/**
+ * 不從 MAC 推導的 64 位元介面識別碼：把種子雜湊出來，同一個種子永遠是同一個結果。
+ * RFC 7217 的穩定隱私識別碼（種子是設備、介面與前綴）和 RFC 8981 的暫時位址（種子另外加上第幾次產生）都用它
+ */
+export const hashIid = (seed) => ((BigInt(hash32('a|' + seed)) << 32n) | BigInt(hash32(seed + '|b'))) || 1n;
