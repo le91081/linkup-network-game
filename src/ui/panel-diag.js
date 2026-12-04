@@ -3,7 +3,7 @@ import { h, button, icon, ownKeys } from './dom.js';
 import { note, cardHead, field, sel } from './form.js';
 import { fmtIp } from '../engine/ip.js';
 import { isBridgePort } from '../engine/sim.js';
-import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, isL2Frame, IP_PROTO, BCAST } from '../engine/wire.js';
+import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, BCAST } from '../engine/wire.js';
 import { pcapBytes } from '../engine/pcap.js';
 import { SIM_EPOCH } from '../engine/ops.js';
 import { saveBinary } from './save.js';
@@ -73,7 +73,7 @@ export function spanCard(ctx) {
 
 // ───────────────────────── 封包擷取 (Wireshark) ─────────────────────────
 
-const PROTO_CLASS = { ARP: 'arp', ICMP: 'icmp', DHCP: 'dhcp', STP: 'stp', CDP: 'stp', LLDP: 'stp', DTP: 'stp', LACP: 'stp', UDLD: 'stp', VTP: 'stp', TELNET: 'bad', SSHv2: 'tcp', TCP: 'tcp', DNS: 'udp', UDP: 'udp', ESP: 'esp', 'TLSv1.3': 'esp',
+const PROTO_CLASS = { ARP: 'arp', ICMP: 'icmp', ICMPv6: 'icmp', DHCP: 'dhcp', STP: 'stp', CDP: 'stp', LLDP: 'stp', DTP: 'stp', LACP: 'stp', UDLD: 'stp', VTP: 'stp', TELNET: 'bad', SSHv2: 'tcp', TCP: 'tcp', DNS: 'udp', UDP: 'udp', ESP: 'esp', 'TLSv1.3': 'esp',
   OSPF: 'rtp', EIGRP: 'rtp', RIPv1: 'rtp', RIPv2: 'rtp', HSRP: 'rtp', VRRP: 'rtp', GLBP: 'rtp', PIMv2: 'rtp', IGMPv2: 'rtp' };
 
 const ETH_TYPE = { arp: '0x0806 (ARP)', stp: '802.3 LLC（沒有 EtherType，後面接 STP）', lldp: '0x88cc (LLDP)', lacp: '0x8809 (Slow Protocols)', cdp: '802.3 LLC / SNAP（Cisco，PID 0x2000）', dtp: '802.3 LLC / SNAP（Cisco，PID 0x2004）', udld: '802.3 LLC / SNAP（Cisco，PID 0x0111）', vtp: '802.3 LLC / SNAP（Cisco，PID 0x2003）' };
@@ -179,6 +179,37 @@ function helloLayers(f, L) {
   return null;
 }
 
+/** IPv6 的封包：IPv6 標頭，加上 ICMPv6（鄰居探索、Echo）或 TCP / UDP */
+function v6Layers(f, L) {
+  const out = [], m = f.icmp6, nd = m && (m.type === 'ns' || m.type === 'na' || m.type === 'ra');
+  const mc = /^ff/i.test(f.dst6);
+  out.push(L('Internet Protocol Version 6', [['來源', f.src6], ['目的', mc ? `${f.dst6}（多點傳送）` : f.dst6], ['Payload Length', String(Math.max(0, f.len - 54 - (f.tag != null ? 4 : 0)))],
+    ['Next Header', f.proto === 'icmp6' ? '58 (ICMPv6)' : f.proto === 'tcp' ? '6 (TCP)' : '17 (UDP)'],
+    ['Hop Limit', nd ? `${f.hl}（鄰居探索的封包一定是 255：經過路由器就會少 1，收到不是 255 的直接丟掉，所以別的網段的人假造不了）` : String(f.hl)]]));
+  if (m && m.type === 'ns') {
+    out.push(L('Internet Control Message Protocol v6', [['Type', `Neighbor Solicitation (${ICMP6_TYPE.ns})`], ['Target Address', m.target], ['ICMPv6 Option', `Source link-layer address：${m.lla}`],
+      ['說明', m.probe
+        ? '單點傳送的 NS（Neighbor Unreachability Detection）：鄰居快取裡的項目超過 30 秒沒有確認 (STALE)，用到之後再過 5 秒，直接問對方「你還在嗎」。對方回了 NA 就回到 REACHABLE，一秒一次、三次都沒回就把項目刪掉'
+        : 'IPv6 沒有 ARP，也沒有廣播。要問某個位址的 MAC，就把 NS 送到「被請求節點的多點傳送位址」：ff02::1:ff 加上目標位址的最後 24 個位元（MAC 是 33:33:ff 加上那 24 個位元）。只有位址尾巴一樣的設備才需要收下來處理，不像 ARP 每一台都被打擾。收到的人順便從 Source link-layer address 記下發問者的 MAC']]));
+  } else if (m && m.type === 'na') {
+    out.push(L('Internet Control Message Protocol v6', [['Type', `Neighbor Advertisement (${ICMP6_TYPE.na})`], ['Flags', `Router ${m.r ? 1 : 0}、Solicited ${m.s ? 1 : 0}、Override ${m.o ? 1 : 0}`], ['Target Address', m.target], ['ICMPv6 Option', `Target link-layer address：${m.lla}`],
+      ['說明', `NS 的回答，單點傳送回給發問的人${m.r ? '。Router 旗標是 1：回答的是路由器' : ''}。和 ARP 一樣沒有任何驗證：同一個網段的人可以搶先回一個假的，把流量騙到自己這裡`]], 'warn'));
+  } else if (m && m.type === 'ra') {
+    out.push(L('Internet Control Message Protocol v6', [['Type', `Router Advertisement (${ICMP6_TYPE.ra})`], ['Cur Hop Limit', '64'],
+      ['Flags', `Managed ${m.m ? 1 : 0}、Other ${m.o ? 1 : 0}、Prf (預設路由器的優先權)：${m.pref === 'high' ? 'High' : m.pref === 'low' ? 'Low' : 'Medium'}`], ['Router Lifetime', `${m.life} 秒（這段時間內可以把我當成預設閘道）`],
+      ['ICMPv6 Option', `Source link-layer address：${m.lla}`], ['ICMPv6 Option', `MTU：${m.mtu}`],
+      ['ICMPv6 Option', `Prefix information：${m.prefix}，On-link 1、Autonomous ${m.a ? 1 : 0}，Valid 2592000 秒、Preferred 604800 秒`],
+      ['說明', m.pref === 'high'
+        ? '優先權是 High：同一個網段有好幾台在送 RA 的話，主機會優先把這一台當成預設閘道。正常的路由器很少改這個值 —— 先看來源的 MAC 是不是自己的路由器。RA 沒有任何驗證，誰都可以送：接使用者的埠要開 RA Guard'
+        : `路由器每 200 秒向 ff02::1（所有節點）送一次。主機靠它知道三件事：預設閘道是誰（就是這個封包的來源，路由器的 link-local）、這個網段的前綴${m.a ? '（Autonomous = 1：自己用前綴組出位址，SLAAC）' : '（Autonomous = 0：不要自己組位址）'}、${m.m ? '位址要向 DHCPv6 要（Managed = 1）' : m.o ? '位址以外的設定（DNS）向 DHCPv6 要（Other = 1）' : '不需要 DHCPv6（M、O 都是 0）'}`]], m.pref === 'high' ? 'warn' : ''));
+  } else if (m) {
+    out.push(L('Internet Control Message Protocol v6', [['Type', m.type === 'reply' ? `Echo (ping) reply (${ICMP6_TYPE.reply})` : `Echo (ping) request (${ICMP6_TYPE.echo})`], ['Identifier', '0x' + (m.id || 0).toString(16).padStart(4, '0')], ['Sequence', String(m.seq || 1)]]));
+  }
+  if (f.proto === 'tcp') out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', f.reply ? 'SYN, ACK' : 'SYN']]));
+  if (f.proto === 'udp') out.push(L('User Datagram Protocol', [['埠', `${f.sport} → ${f.dport}`]]));
+  return out;
+}
+
 function layers(f) {
   const L = (title, rows, cls) => h('div', { class: 'cap-layer' + (cls ? ' ' + cls : '') }, h('b', { text: title }), rows.filter(Boolean).map(([k, v]) => h('div', { class: 'cap-kv' }, h('span', { text: k }), h('code', { text: v }))));
   const out = [];
@@ -186,7 +217,8 @@ function layers(f) {
   out.push(L(`Frame ${f.no}：${f.len} 位元組${how}`, [['時間', `${f.t.toFixed(6)} 秒`]]));
   const group = f.dmac !== BCAST && parseInt(String(f.dmac || '00').slice(0, 2), 16) & 1;
   out.push(L('Ethernet II', [['來源 MAC', f.smac || '-'], ['目的 MAC', f.dmac === BCAST ? `${f.dmac}（廣播）` : group ? `${f.dmac}（多點傳送）` : f.dmac || '-'], f.tag != null && ['802.1Q', `VLAN ${f.tag}（這一段是 Trunk，訊框帶著標籤）`],
-    ['Type', ETH_TYPE[f.proto] || '0x0800 (IPv4)']]));
+    ['Type', f.v6 ? '0x86dd (IPv6)' : ETH_TYPE[f.proto] || '0x0800 (IPv4)']]));
+  if (f.v6) return [...out, ...v6Layers(f, L)];
   if (f.proto === 'arp') {
     out.push(L('Address Resolution Protocol', [['Opcode', f.arp.op === 1 ? 'request (1)' : 'reply (2)'], ['Sender MAC', f.arp.sha], ['Sender IP', fmtIp(f.arp.sip)],
       ['Target MAC', f.arp.op === 1 ? '00:00:00:00:00:00（還不知道，所以才要問）' : f.dmac], ['Target IP', fmtIp(f.arp.tip)]]));
@@ -254,7 +286,7 @@ export function captureTab(ctx, body) {
         },
         h('span', { class: 'cap-top' }, h('i', { class: 'mono', text: String(f.no) }), h('i', { class: 'mono', text: f.t.toFixed(4) }),
           h('em', { class: 'ptag p-' + (PROTO_CLASS[name] || 'udp'), text: name }), h('i', { class: 'mono', text: String(f.len) })),
-        h('span', { class: 'mono cap-addr', text: isL2Frame(f) ? `${f.smac} → ${f.dmac === BCAST ? 'Broadcast' : f.dmac}` : `${fmtIp(f.src)} → ${f.dst === 0xffffffff ? '255.255.255.255' : fmtIp(f.dst)}` }),
+        h('span', { class: 'mono cap-addr', text: addrPair(f).join(' → ') }),
         h('span', { class: 'cap-info', text: infoOf(f) }));
       }))];
     }),

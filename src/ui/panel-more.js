@@ -1,6 +1,7 @@
 // 設定頁面（續）：RADIUS / 802.1X、靜態 NAT、IPv6、本機帳號與 SNMP
 import { h, button } from './dom.js';
 import { sessionLog, clearSessionLog, arpRows, sessionRows, clearSessions, fmtDur } from '../engine/sim.js';
+import { ndRows } from '../engine/ndp.js';
 import { syslogRows, clearSyslog, SIM_EPOCH, logRows } from '../engine/ops.js';
 import { inp, sel, toggle, field, note, kv, del, cardHead, grid2, bind, isIp } from './form.js';
 import { fmtIp, parseIp } from '../engine/ip.js';
@@ -251,6 +252,19 @@ export function arpCard(ctx) {
     const rows = arpRows(ctx.state, ctx.dev);
     if (!rows.length) return note('muted', 'ARP 快取是空的 — 要送出封包時才會廣播詢問下一站的 MAC 位址。');
     return rows.map((r) => h('div', { class: 'line' }, h('b', { class: 'mono', text: fmtIp(r.ip) }), h('span', { class: 'mono muted', text: `${r.mac} · ${r.age} 秒前` })));
+  }));
+}
+
+/** IPv6 的鄰居快取（NDP）：相當於 IPv4 的 ARP 快取，但每一筆有狀態 */
+const ND_TEXT = { REACH: 'REACHABLE', STALE: 'STALE', DELAY: 'DELAY', PROBE: 'PROBE', INCMP: '沒有回應' };
+export function ndCard(ctx) {
+  if (!ctx.state.v6 || !ctx.dev.ifaces.some((i) => i.rt && i.rt.v6 && i.rt.v6.ll != null)) return null;
+  return h('div', { class: 'card' }, cardHead('IPv6 鄰居快取 (NDP)'), ctx.live(() => {
+    const rows = ndRows(ctx.state, ctx.dev);
+    if (!rows.length) return note('muted', 'IPv6 沒有 ARP：要送封包給同一個網段的位址時，用 Neighbor Solicitation 問它的 MAC，問到的記在這裡。');
+    return [...rows.map((r) => h('div', { class: 'line nd-line' }, h('b', { class: 'mono', text: r.key }),
+      h('span', { class: 'mono muted', text: `${r.mac || '—'}${r.router ? ' · 路由器' : ''} · ${ND_TEXT[r.state]}` }))),
+    note('muted', 'REACHABLE：30 秒內確認過對方還在。STALE：沒再確認，項目還在、照樣能用；一用到就變 DELAY，5 秒後用單點傳送的 NS 再問一次。')];
   }));
 }
 

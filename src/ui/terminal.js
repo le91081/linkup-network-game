@@ -20,6 +20,7 @@ import { counters, onBulk } from '../engine/wire.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6 } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
+import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
 import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
@@ -59,7 +60,7 @@ const HELP = [
   '可用指令（這台是 Linux）：',
   '  ip addr                 網路介面的位址與 MAC（ip -br addr 是簡短版、ip -6 addr 只看 IPv6）',
   '  ip route                路由表與預設閘道（ip route get <位址> 看實際走哪一條；收到 ICMP Redirect 的標 <redirected>）',
-  '  ip neigh                鄰居表，也就是 ARP 快取：IP 對應到哪個 MAC（sudo ip neigh flush all 清掉）',
+  '  ip neigh                鄰居表，也就是 ARP 快取：IP 對應到哪個 MAC（sudo ip neigh flush all 清掉）；ip -6 neigh 只看 IPv6 的鄰居（NDP）',
   '  ip -s link              網卡收送了多少封包、有沒有錯誤（sudo ip link set eth0 mtu 9000 改 MTU；ip maddr 看加入的群播群組）',
   '  sudo ip link set dev eth0 address <MAC>   改網卡用的 MAC 位址（ethtool -P eth0 看燒在網卡上的那一個）',
   '  ethtool eth0            速率、雙工、有沒有連線（ethtool -S eth0 看錯誤的計數器）',
@@ -707,28 +708,36 @@ export function buildTerminal(ctx, body) {
       return;
     }
     if (is('neighbour') || is('neighbor')) {
-      // 鄰居表：IPv4 的部分就是 ARP 快取
+      // 鄰居表：IPv4 的部分就是 ARP 快取，IPv6 的部分是用 Neighbor Solicitation 問來的（-4 / -6 只看一種）
       const act = argv[1] || 'show';
       if (act === 'flush') {
         if (!argv[2]) { print('Flush requires arguments.', 'bad'); print('  ↳ sudo ip neigh flush all（或 flush dev eth0）', 'hint'); return; }
         if (!sudo) { needRoot('清掉鄰居表'); return; }
-        clearArp(st(), dev);
+        if (!only6) clearArp(st(), dev);
+        if (!only4) clearNd(st(), dev);
         app.refreshLive();
         return;
       }
       if (/^del/.test(act)) {
         const ip = parseIp(argv[2] || ''), tbl = ((st().dyn || {}).arp || {})[dev.id];
-        if (ip == null) { print('用法：sudo ip neigh del <IP> dev eth0', 'warn'); return; }
+        const ip6 = ip == null ? parseIp6(argv[2] || '') : null, tbl6 = ((st().dyn || {}).nd6 || {})[dev.id];
+        if (ip == null && ip6 == null) { print('用法：sudo ip neigh del <IP> dev eth0', 'warn'); return; }
         if (!sudo) { needRoot('改鄰居表'); return; }
-        if (tbl && tbl[ip] != null) { delete tbl[ip]; app.refreshLive(); } else print('RTNETLINK answers: No such file or directory', 'bad');
+        if (ip != null && tbl && tbl[ip] != null) { delete tbl[ip]; app.refreshLive(); }
+        else if (ip6 != null && tbl6 && tbl6[fmtIp6(ip6)]) { delete tbl6[fmtIp6(ip6)]; app.refreshLive(); }
+        else print('RTNETLINK answers: No such file or directory', 'bad');
         return;
       }
-      const rows = arpRows(st(), dev).sort((a, b) => a.ip - b.ip), up = dev.ifaces.filter((x) => x.rt && x.rt.ip != null);
+      const rows = only6 ? [] : arpRows(st(), dev).sort((a, b) => a.ip - b.ip), up = dev.ifaces.filter((x) => x.rt && x.rt.ip != null);
       for (const r of rows) {
         const i = up.find((x) => sameNet(r.ip, x.rt.ip, x.rt.bits)) || up[0];
         print(`${fmtIp(r.ip)} dev ${i ? i.id : 'eth0'} lladdr ${r.mac} ${r.age < 30 ? 'REACHABLE' : 'STALE'}`, 'pre');
       }
-      if (!rows.length) print('  ↳ 鄰居表（ARP 快取）是空的：先 ping 一個位址，電腦才會去問它的 MAC。項目一陣子沒用到就會過期', 'hint');
+      // IPv6：REACHABLE 30 秒沒再確認就變 STALE（項目還在、照樣能用）；用到 STALE 的項目是 DELAY，5 秒後用單點傳送的 NS 確認 (PROBE)
+      const ND = { REACH: 'REACHABLE', STALE: 'STALE', DELAY: 'DELAY', PROBE: 'PROBE', INCMP: 'FAILED' };
+      const rows6 = only4 ? [] : ndRows(st(), dev);
+      for (const r of rows6) print(`${r.key} dev ${r.iface}${r.mac ? ' lladdr ' + r.mac : ''}${r.router ? ' router' : ''} ${ND[r.state]}`, 'pre');
+      if (!rows.length && !rows6.length) print(only6 ? '  ↳ IPv6 的鄰居表是空的：先 ping 一個 IPv6 位址，電腦才會用 Neighbor Solicitation 去問它的 MAC' : '  ↳ 鄰居表（ARP 快取）是空的：先 ping 一個位址，電腦才會去問它的 MAC。項目一陣子沒用到就會過期', 'hint');
       return;
     }
     if (is('maddress')) {

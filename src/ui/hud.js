@@ -422,7 +422,11 @@ function openFrame(l, state, x, y) {
   const layer = (no, name, text, extra) => h('div', { class: 'fr-layer l' + no },
     h('span', { class: 'fr-no', text: 'L' + no }),
     h('div', null, h('b', { text: name }), h('span', { class: 'mono', text }), extra && h('em', { text: extra })));
-  const upper = f.proto === 'icmp'
+  const upper = f.v6
+    ? (f.proto === 'icmp'
+      ? layer(3, 'ICMPv6', f.reply ? 'Echo Reply（type 129）' : 'Echo Request（type 128）', `識別碼 ${f.id || 1} · IPv6 的 ping。鄰居探索（NS / NA）與 RA 也都是 ICMPv6：IPv6 沒有 ARP`)
+      : layer(4, f.proto.toUpperCase(), `埠 ${port(f.sport)}  →  埠 ${port(f.dport)}`, f.proto === 'tcp' ? (f.reply ? '旗標 SYN + ACK：三向交握的第二步' : '旗標 SYN：三向交握的第一步，請求建立連線') : 'UDP 不建立連線，直接送出'))
+    : f.proto === 'icmp'
     ? layer(3, 'ICMP', f.reply ? 'Echo Reply（type 0）' : 'Echo Request（type 8）', `識別碼 ${f.reply ? f.dport : f.sport} · ICMP 沒有埠號，靠識別碼配對請求與回應`)
     : f.proto === 'esp' && f.ssl
       ? layer(4, 'TCP + TLS（SSL-VPN）', '加密的內容', '原本的封包包在用戶端與 VPN 伺服器之間的 TLS 連線裡。對中途的設備來說，這只是一條普通的 TCP 連線，所以可以穿過 NAT')
@@ -440,9 +444,12 @@ function openFrame(l, state, x, y) {
     f.vx && layer(3, 'VXLAN 的外層（兩台 VTEP 之間才有）', `${fmtIp(f.vx.src)}  →  ${fmtIp(f.vx.dst)} · UDP 4789 · VNI ${f.vx.vni}`, '進來的 Leaf 把下面這整個訊框包進 UDP，中間的 Spine 只看得到這一層，照一般的路由轉送；對面的 Leaf 拆開之後才是原本的訊框。外層一共多 50 位元組'),
     layer(2, f.wifi ? '乙太網路 / 802.11 無線' : '乙太網路', `${f.smac}  →  ${f.dmac}`,
       f.tags.length ? `經過 Trunk 時帶著 802.1Q 標籤：VLAN ${f.tags.join('、')}` : '來源 MAC → 目的 MAC，只在這一段線路上有效'),
-    layer(3, 'IPv4', `${fmtIp(f.src)}  →  ${fmtIp(f.dst)}`, `TTL ${f.ttl} · 協定號 ${f.ssl ? '6（TCP）' : `${PROTO_NO[f.proto]}（${f.proto.toUpperCase()}）`}`),
+    f.v6
+      ? layer(3, 'IPv6', `${f.src6}  →  ${f.dst6}`, `Hop Limit ${f.hl} · Next Header ${f.proto === 'icmp' ? '58（ICMPv6）' : f.proto === 'tcp' ? '6（TCP）' : '17（UDP）'} · EtherType 0x86dd`)
+      : layer(3, 'IPv4', `${fmtIp(f.src)}  →  ${fmtIp(f.dst)}`, `TTL ${f.ttl} · 協定號 ${f.ssl ? '6（TCP）' : `${PROTO_NO[f.proto]}（${f.proto.toUpperCase()}）`}`),
     upper,
-    h('p', { class: 'fr-note', text: '每經過一台路由器，MAC 位址就換成下一段的；IP 位址從頭到尾不變（經過 NAT 除外），TTL 每一站減 1。' }));
+    h('p', { class: 'fr-note', text: f.v6 ? '每經過一台路由器，MAC 位址就換成下一段的；IPv6 位址從頭到尾不變，Hop Limit 每一站減 1。IPv6 的標頭固定 40 個位元組，沒有檢查碼，路由器也不替封包分段。'
+      : '每經過一台路由器，MAC 位址就換成下一段的；IP 位址從頭到尾不變（經過 NAT 除外），TTL 每一站減 1。' }));
   document.body.append(popover);
   // 盡量放在點擊位置的上方，但不能超出視窗
   const ph = popover.offsetHeight;

@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -184,4 +184,101 @@ test('擷取到的 BPDU 跟著模式變：Rapid PVST+ 是 RST BPDU，傳統的 P
   await expect(det).toContainText('Configuration (0x00)');
   await expect(det).toContainText('每 1 秒（根橋設定的 hello time）');
   expect(await scan(page, '#panel', 'PC-B・封包擷取')).toEqual([]);
+});
+
+test('IPv6 的封包擷取：第一次 ping 先用 Neighbor Solicitation 問、Neighbor Advertisement 回，才送 Echo；定期的 Router Advertisement；主機的 ip -6 neigh', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l34');
+  await pick(page, 'pc-a', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc-a', '終端機');
+  // 還沒送過任何 IPv6 封包：快取裡只有 RA 帶來的路由器
+  await typeCmd(page, 'ip -6 neigh');
+  await expect(out(page)).toContainText(/fe80::[0-9a-f:]+ dev eth0 lladdr [0-9a-f:]{17} router STALE/);
+  await expect(out(page)).not.toContainText('2001:db8:a::10 dev eth0');
+  await typeCmd(page, 'ping -c 2 2001:db8:a::10');
+  await expect(out(page)).toContainText('64 bytes from 2001:db8:a::10: icmp_seq=1');
+  await tick(page, 2);
+  await expect(out(page)).toContainText('2 packets transmitted, 2 received');
+  await typeCmd(page, 'ip -6 neigh');
+  await expect(out(page)).toContainText(/2001:db8:a::10 dev eth0 lladdr [0-9a-f:]{17} REACHABLE/);
+  expect(await scan(page, '#panel', 'PC-A・終端機')).toEqual([]);
+  // 擷取：NS（多點傳送）→ NA（單點傳送）→ Echo
+  await pick(page, 'pc-a', '封包擷取');
+  const list = page.locator('#panel .cap-list'), det = page.locator('#panel .cap-detail');
+  const ns = list.locator('.cap-row', { hasText: 'Neighbor Solicitation for 2001:db8:a::10 from' });
+  await expect(ns).toHaveCount(1); // 第二個 ping 不用再問
+  await expect(list.locator('.cap-row', { hasText: 'Neighbor Advertisement 2001:db8:a::10 (sol, ovr) is at' })).toHaveCount(1);
+  await expect(list.locator('.cap-row', { hasText: /Echo \(ping\) request\s+id=0x[0-9a-f]{4}, seq=2, hop limit=64/ })).toBeVisible();
+  await expect(list.locator('.cap-row', { hasText: /Echo \(ping\) reply\s+id=0x[0-9a-f]{4}, seq=1/ })).toBeVisible();
+  await ns.click();
+  await expect(det).toContainText('0x86dd (IPv6)');
+  await expect(det).toContainText('33:33:ff:00:00:10（多點傳送）');
+  await expect(det).toContainText('ff02::1:ff00:10（多點傳送）');
+  await expect(det).toContainText('Neighbor Solicitation (135)');
+  await expect(det).toContainText('Source link-layer address');
+  await expect(det).toContainText('IPv6 沒有 ARP，也沒有廣播');
+  await list.locator('.cap-row', { hasText: 'Neighbor Advertisement 2001:db8:a::10' }).click();
+  await expect(det).toContainText('Neighbor Advertisement (136)');
+  await expect(det).toContainText('Router 0、Solicited 1、Override 1');
+  // 顯示篩選認得 IPv6
+  const filter = page.locator('#panel input[placeholder^="篩選"]');
+  await filter.fill('ipv6.dst == ff02::1:ff00:10');
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 1 個');
+  await filter.fill('icmpv6 && ipv6.addr == 2001:db8:a::10');
+  await expect(list.locator('.cap-row', { hasText: 'Echo (ping) request' }).first()).toBeVisible();
+  await filter.fill('');
+  // 路由器每 200 秒送一次 RA
+  await tick(page, 205);
+  const ra = list.locator('.cap-row', { hasText: 'Router Advertisement from' }).first();
+  await expect(ra).toBeVisible();
+  await ra.click();
+  await expect(det).toContainText('Router Advertisement (134)');
+  await expect(det).toContainText('33:33:00:00:00:01（多點傳送）');
+  await expect(det).toContainText('Prefix information：2001:db8:a::/64');
+  await expect(det).toContainText('Prf (預設路由器的優先權)：Medium');
+  expect(await scan(page, '#panel', 'PC-A・封包擷取')).toEqual([]);
+  // 追蹤紀錄的「封包檢視」也有 IPv6 的標頭
+  await pick(page, 'pc-a', '終端機');
+  await typeCmd(page, 'ping -c 1 2001:db8:a::10');
+  await expect(out(page)).toContainText('1 packets transmitted, 1 received');
+  await page.locator('.cl.has-frame').first().click();
+  const pop = page.locator('.popover.frame');
+  await expect(pop).toContainText('Hop Limit 64 · Next Header 58（ICMPv6） · EtherType 0x86dd');
+  await expect(pop).toContainText('Echo Request（type 128）');
+  await page.keyboard.press('Escape');
+});
+
+test('路由器的 IPv6 鄰居快取：替別人轉送之後兩邊的主機都在裡面；show ipv6 neighbors、clear ipv6 neighbors', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l34');
+  // PC-B 的位址是 SLAAC 組出來的：從它的終端機讀出來
+  await pick(page, 'pc-b', '終端機');
+  await typeCmd(page, 'ip -6 addr');
+  await expect(out(page)).toContainText('scope global');
+  const addr = ((await out(page).innerText()).match(/inet6 (2001:db8:b:[0-9a-f:]+)\/64 scope global/) || [])[1];
+  expect(addr).toBeTruthy();
+  await pick(page, 'rt', '狀態');
+  const card = page.locator('#panel .card', { hasText: 'IPv6 鄰居快取 (NDP)' });
+  await expect(card).toContainText('IPv6 沒有 ARP');
+  await pick(page, 'pc-a', '終端機');
+  await typeCmd(page, `ping -c 1 ${addr}`);
+  await expect(out(page)).toContainText('1 packets transmitted, 1 received');
+  // 不同網段：主機問的是預設閘道（link-local），不是目的地
+  await typeCmd(page, 'ip -6 neigh');
+  await expect(out(page)).toContainText(/fe80::[0-9a-f:]+ dev eth0 lladdr [0-9a-f:]{17} router (REACHABLE|DELAY)/);
+  await expect(out(page)).not.toContainText(`${addr} dev eth0`);
+  await pick(page, 'rt', '狀態');
+  await expect(card.locator('.nd-line')).toHaveCount(2);
+  await expect(card.locator('.nd-line', { hasText: addr })).toContainText('REACHABLE');
+  await expect(card.locator('.nd-line', { hasText: '2001:db8:a:' })).toContainText('REACHABLE');
+  await card.scrollIntoViewIfNeeded();
+  expect(await scan(page, '#panel', 'Router・狀態')).toEqual([]);
+  await pick(page, 'rt', 'CLI');
+  await typeCmd(page, 'enable', 'show ipv6 neighbors');
+  await expect(out(page)).toContainText(/IPv6 Address\s+Age Link-layer Addr State Interface/);
+  await expect(out(page)).toContainText(new RegExp(addr.toUpperCase() + '\\s+0 [0-9a-f]{4}[.][0-9a-f]{4}[.][0-9a-f]{4}\\s+REACH Gi0/0/1'));
+  await typeCmd(page, 'clear ipv6 neighbors', 'show ipv6 neighbors');
+  await expect(out(page)).toContainText('鄰居快取是空的');
+  expect(await scan(page, '#panel', 'Router・CLI')).toEqual([]);
 });

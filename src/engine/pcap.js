@@ -3,6 +3,8 @@
 // 還有路由協定與 FHRP 的 Hello（OSPF、EIGRP、RIP、HSRP、VRRP、GLBP、PIM、IGMP）；
 // IP、ICMP、TCP、UDP 的檢查碼都算好。內容是模擬出來的：Telnet / FTP / HTTP 放明文，SSH、TLS、ESP 放亂數（本來就看不懂）。
 
+import { parseIp6 } from './ip6.js';
+
 const macBytes = (m) => String(m || '00:00:00:00:00:00').split(/[:.-]/).join('').padEnd(12, '0').match(/../g).map((x) => parseInt(x, 16) || 0);
 const u16 = (n) => [(n >>> 8) & 255, n & 255];
 const u32 = (n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
@@ -117,10 +119,53 @@ function tcpPayload(f, want) {
   return noise(f.sport * 31 + f.dport, n); // SSH 等加密的內容
 }
 
+/** IPv6 位址（字串）→ 16 個位元組 */
+function ip6Bytes(s) {
+  const n = parseIp6(String(s || '')) ?? 0n, o = [];
+  for (let k = 15; k >= 0; k--) o.push(Number((n >> BigInt(k * 8)) & 0xffn));
+  return o;
+}
+
+/**
+ * IPv6 的訊框：IPv6 標頭（40 個位元組）加上 ICMPv6（鄰居探索、Echo）、TCP 或 UDP。
+ * 這三種的檢查碼都要把假標頭（來源、目的、長度、Next Header）一起算進去；IPv6 的 UDP 檢查碼不能省略
+ */
+function frameBytes6(f, eth, tag) {
+  const src = ip6Bytes(f.src6), dst = ip6Bytes(f.dst6);
+  const want = Math.max(8, (f.len || 62) - 14 - tag.length - 40); // IPv6 標頭後面有幾個位元組
+  let nh, l4, at;
+  if (f.proto === 'icmp6') {
+    const m = f.icmp6 || {};
+    nh = 58; at = 2;
+    if (m.type === 'ns') l4 = [135, 0, 0, 0, 0, 0, 0, 0, ...ip6Bytes(m.target), 1, 1, ...macBytes(m.lla)];
+    else if (m.type === 'ra') {
+      // RA：16 個位元組的標頭，加上三個選項（來源的 MAC、MTU、前綴）
+      const [p, bits] = String(m.prefix || '::/64').split('/');
+      l4 = [134, 0, 0, 0, 64, (m.m ? 0x80 : 0) | (m.o ? 0x40 : 0) | (m.pref === 'high' ? 0x08 : m.pref === 'low' ? 0x18 : 0), ...u16(m.life ?? 1800), ...u32(0), ...u32(0),
+        1, 1, ...macBytes(m.lla), 5, 1, 0, 0, ...u32(m.mtu || 1500), 3, 4, +bits || 64, 0x80 | (m.a ? 0x40 : 0), ...u32(2592000), ...u32(604800), 0, 0, 0, 0, ...ip6Bytes(p)];
+    } else if (m.type === 'na') l4 = [136, 0, 0, 0, (m.r ? 0x80 : 0) | (m.s ? 0x40 : 0) | (m.o ? 0x20 : 0), 0, 0, 0, ...ip6Bytes(m.target), 2, 1, ...macBytes(m.lla)];
+    // Linux 的 ping：前 16 個位元組是送出的時間，後面是 0x10、0x11、0x12…
+    else l4 = [m.type === 'reply' ? 129 : 128, 0, 0, 0, ...u16(m.id || 1), ...u16(m.seq || 1), ...Array.from({ length: Math.max(0, want - 8) }, (_, k) => (k < 16 ? (k === 0 ? 0x5e : 0) : k & 255))];
+  } else if (f.proto === 'tcp') {
+    nh = 6; at = 16;
+    // SYN / SYN-ACK 帶選項：MSS 1440（IPv6 的標頭比 IPv4 多 20）、SACK permitted、Window scale
+    l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(1000), ...u32(f.reply ? 2001 : 0), 0x80, f.reply ? 0x12 : 0x02, ...u16(64800), 0, 0, 0, 0, 2, 4, 0x05, 0xa0, 4, 2, 1, 3, 3, 7, 1, 1];
+  } else {
+    nh = 17; at = 6;
+    const pay = udpPayload(f, Math.max(0, want - 8));
+    l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u16(8 + pay.length), 0, 0, ...pay];
+  }
+  let c = csum([...src, ...dst, ...u32(l4.length), 0, 0, 0, nh, ...l4]);
+  if (nh === 17 && c === 0) c = 0xffff;
+  l4[at] = c >>> 8; l4[at + 1] = c & 255;
+  return [...eth, ...tag, 0x86, 0xdd, 0x60, 0, 0, 0, ...u16(l4.length), nh, f.hl ?? 64, ...src, ...dst, ...l4];
+}
+
 /** 一個訊框 → Ethernet 的位元組 */
 export function frameBytes(f) {
   const eth = [...macBytes(f.dmac), ...macBytes(f.smac)];
   const tag = f.tag != null ? [0x81, 0x00, ...u16((f.tag & 0xfff) | ((f.cos || 0) << 13))] : [];
+  if (f.v6) return frameBytes6(f, eth, tag);
   if (f.proto === 'arp') {
     const a = f.arp;
     return pad([...eth, ...tag, 0x08, 0x06, 0, 1, 0x08, 0x00, 6, 4, ...u16(a.op), ...macBytes(a.sha), ...ip4(a.sip), ...macBytes(a.op === 1 ? '00:00:00:00:00:00' : a.tha || f.dmac), ...ip4(a.tip)], 60);

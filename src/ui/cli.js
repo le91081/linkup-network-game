@@ -31,6 +31,7 @@ import { portByName } from '../engine/ios.js';
 import { isIos, confregOf, hex4 } from '../engine/ios.js';
 import { fmtMask } from '../engine/ip.js';
 import { nat64Rows, nat64Stats, clearNat64 } from '../engine/sim6.js';
+import { ndRows, clearNd } from '../engine/ndp.js';
 import { vtpCapable, vtpOf, vtpStatusLines } from '../engine/vtp.js';
 import { zbfActive } from '../engine/zbf.js';
 import { envPowerLines } from '../engine/power.js';
@@ -834,6 +835,21 @@ const SHOW = {
     for (const x of reflexLists(st, d)) o.push(`Reflexive IP access list ${x.name}`, ...x.rows.map((e) => `     permit ${e.proto} ${ph(e.src, e.sport)} ${ph(e.dst, e.dport)}${e.hits ? ` (${e.hits} matches)` : ''} (time left ${e.left})`));
     return o.length ? o : ['沒有設定任何 ACL'];
   },
+  // IPv6 的鄰居快取（相當於 IPv4 的 ARP 表）。Age 是距離上一次確認對方還在過了幾分鐘
+  'show ipv6 neighbors': (st, d) => {
+    if (!d.ifaces.some((i) => i.rt && i.rt.v6 && i.rt.v6.ll != null)) return ['% 這台設備沒有 IPv6'];
+    const rows = ndRows(st, d), lab = (id) => (d.ifaces.find((i) => i.id === id) || {}).label || id;
+    if (isNexus(d)) {
+      const live = rows.filter((r) => r.mac);
+      return ['IPv6 Adjacency Table for VRF default', `Total number of entries: ${live.length}`, pad('Address', 40) + pad('Age', 10) + pad('MAC Address', 16) + pad('Pref', 5) + pad('Source', 11) + 'Interface',
+        ...live.map((r) => pad(r.key, 40) + pad(hms(r.age), 10) + pad(dotMac(r.mac), 16) + pad('50', 5) + pad('icmpv6', 11) + longIf(lab(r.iface)))];
+    }
+    const o = [pad('IPv6 Address', 42) + 'Age Link-layer Addr State Interface'];
+    for (const r of rows) o.push(pad(r.key.toUpperCase(), 41) + String(Math.floor(r.age / 60)).padStart(4) + ' ' + pad(r.mac ? dotMac(r.mac) : '-', 15) + ' ' + pad(r.state, 5) + ' ' + lab(r.iface));
+    if (!rows.length) o.push('（鄰居快取是空的：要送 IPv6 封包給同一個網段的位址時，才會用 Neighbor Solicitation 問它的 MAC）');
+    return o;
+  },
+  'show ipv6 neighbor': (st, d) => SHOW['show ipv6 neighbors'](st, d),
   'show ip arp': (st, d) => SHOW['show arp'](st, d),
   'show arp': (st, d) => {
     const o = [pad('Protocol', 10) + pad('Address', 18) + pad('Age (min)', 11) + pad('Hardware Addr', 17) + 'Type'];
@@ -2765,6 +2781,7 @@ function showOrPing(app, devId, line, print) {
   if (tok[0] === 'clear' && tok.length > 1) {
     const rest = tok.slice(1).join(' ');
     if (rest.startsWith('arp')) clearArp(st, d);
+    else if (/^ipv6 nei/.test(rest)) clearNd(st, d);
     else if (/^mac/.test(rest)) clearMac(st, d);
     else if (/^ip nat tr/.test(rest)) { clearSessions(st, d); if (st.dyn.natPool) delete st.dyn.natPool[d.id]; }
     else if (/^nat64 tr/.test(rest)) clearNat64(st, d);

@@ -538,6 +538,8 @@ function statusTab(ctx, body) {
       return rows.length ? rows : note('muted', '目前沒有發出任何租約。');
     })));
     body.append(M.arpCard(ctx));
+    const nd = M.ndCard(ctx);
+    if (nd) body.append(nd);
   }
   if (dev.kind === 'router' || dev.kind === 'homerouter') body.append(M.sessionTableCard(ctx), M.sessionCard(ctx, '連線紀錄（最新的在上面）'));
   if ((dev.sw && dev.sw.mode === 'vlan') || dev.kind === 'router' || dev.kind === 'firewall') body.append(DG.countersCard(ctx));

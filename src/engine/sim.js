@@ -12,7 +12,8 @@ import { fmtIp, hostAddrProblem, netOf, parseIp, parseMask, sameNet } from './ip
 import { phoneTick } from './voice.js';
 import { prepTimeRanges } from './timerange.js';
 import { prepCloud } from './cloud.js';
-import { recompute6 } from './sim6.js';
+import { recompute6, ndBlocked } from './sim6.js';
+import { ndMaintain } from './ndp.js';
 import { setCdpCheck } from './qos.js';
 import { slaTick, trackTick } from './track.js';
 import { syncVsw } from './virt.js';
@@ -51,13 +52,13 @@ setCdpCheck((d, pid, x, xp) => cdpOn(d, pid) && cdpOn(x, xp));
 
 export { clearSessionLog, ephPort, fmtDur, hitsOf, ifaceMac, initTtl, isTrunk, legacyMac, macOf, osOf, pbrHits, sessionLog, vrfOf } from './sim/core.js';
 export { macVendor } from './oui.js';
-export { MAC_AGE, VRRP_MAC, arpRows, clearArp, clearMac, ifaceActive, isBridgePort, l2Explore, macAgeOf, macRows, macsBehind, vlanAllowed } from './sim/l2.js';
+export { MAC_AGE, VRRP_MAC, arpRows, clearArp, clearMac, ifaceActive, isBridgePort, l2Explore, learnPath, macAgeOf, macRows, macsBehind, reversed, vlanAllowed } from './sim/l2.js';
 export { ERR_CAUSES, ERR_RECOVERY_DEFAULT, bouncePort, dtpSpeaker, errRecoverSecs, errdisRows, poeTable, portfastOn } from './sim/phys.js';
 export { CAPWAP_JOIN, WALL_MATS, WIFI_SEC, apRange, rfAt, ssidsOf, visibleSsids, wallsBetween, wlansOf, CH5, DFS, blockOf, apChannel, CH6, on6, has6, airOf, lowRate, MIN_RATES, wifiEff, fairShare, crowdOf } from './sim/wifi.js';
 export { DEFAULT_LEASE, dhcpRelease, dhcpRenew, dhcpTrace, lookupRoute, ospfOn, routeRows, routesTo, setOspf } from './sim/l3.js';
 export { IKE_TIME, P1, P2, ikeVer, pskOf, saInfo } from './sim/tunnels.js';
 export { GRE_OVERHEAD, MODE_TEXT, NHRP_HOLD, isTun, nhrpCache, tunMode, tunOverhead } from './sim/gre.js';
-export { SERVICE_NAMES, accessOf, clearSessions, forward, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
+export { SERVICE_NAMES, accessOf, buildWave, clearSessions, forward, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
 export { closeFlow, flowSend, transact } from './sim/transact.js';
 export { dnsQuery, dualStack, resolveName, dnsXferTick, dnsSoa, dnsAxfr } from './sim/resolve.js';
 import { dnsXferTick } from './sim/resolve.js';
@@ -155,6 +156,7 @@ export function recompute(state) {
     prepMcast(state);
     state.rt.ltmOk = true; // 路由算好了：負載平衡器的健康檢查從這裡開始算一次就留著用
     background(state, { isBridge: isBridgePort, uptime0: UPTIME0, explore: l2Explore });
+    if (state.v6) ndMaintain(state, ndBlocked); // IPv6 的鄰居快取：RA 帶來的路由器、DELAY 到期的確認、過期的項目
     // DoS：攻擊流量打不打得到、有沒有被 DoS 政策丟掉（要等路由與政策都算好）
     if ((state.attacks || []).length) {
       state.rt.dos = computeDos(state, (from, spec) => transact(state, from, spec));

@@ -27,7 +27,9 @@ export const IPV6 = [
   {
     id: 'ndp', t: 'NDP', en: 'Neighbor Discovery Protocol', cat: 'ipv6', keys: ['NDP', 'Neighbor Discovery', 'Neighbor Solicitation', 'DAD'], tags: [],
     sum: 'IPv6 用 ICMPv6 取代 ARP 與很多零碎的功能：問鄰居的 MAC（NS / NA）、找路由器（RS / RA）、檢查位址有沒有重複（DAD）、Redirect。',
-    body: ['因為 NDP 都是 ICMPv6：IPv6 的 ACL 隱含的 permit icmp nd-na / nd-ns 被自己寫的 deny ipv6 any any 蓋掉時，鄰居會找不到彼此。'],
+    body: ['因為 NDP 都是 ICMPv6：IPv6 的 ACL 隱含的 permit icmp nd-na / nd-ns 被自己寫的 deny ipv6 any any 蓋掉時，鄰居會找不到彼此。',
+      'NS 不是廣播：送到「被請求節點的多點傳送位址」ff02::1:ff 加上目標位址的最後 24 個位元（MAC 是 33:33:ff 加那 24 個位元），只有位址尾巴一樣的設備才要處理。NA 單點傳送回來，Hop Limit 都是 255（經過路由器的假封包會被丟掉）。',
+      '問到的 MAC 記在鄰居快取（show ipv6 neighbors、ip -6 neigh）。每一筆有狀態：REACHABLE（30 秒內確認過）→ STALE（沒再確認，還是可以用）→ 用到就變 DELAY → 5 秒後用單點傳送的 NS 確認 (PROBE)，沒回就刪掉。看到一堆 STALE 是正常的，不代表有問題；INCMP / FAILED 才是問了沒人回。'],
     see: ['arp', 'slaac', 'ra-guard'],
   },
   {

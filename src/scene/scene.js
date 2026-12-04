@@ -96,13 +96,15 @@ class CableCurve extends THREE.Curve {
   }
 }
 
-const PKT_COLOR = { req: 0x7df3ff, reply: 0x7dffb0, dns: 0xc9b0ff, esp: 0xffc857, arp: 0xff9f5a, dhcp: 0xff8fd0, gre: 0x9fd4ff };
-const PKT_TAG = { arp: 'ARP', dhcp: 'DHCP', gre: 'GRE' };
+const PKT_COLOR = { req: 0x7df3ff, reply: 0x7dffb0, dns: 0xc9b0ff, esp: 0xffc857, arp: 0xff9f5a, nd: 0xffb37a, dhcp: 0xff8fd0, gre: 0x9fd4ff };
+// nd：IPv6 的鄰居探索（NS 送到多點傳送位址、NA 單點傳送回來），相當於 IPv4 的 ARP
+const PKT_TAG = { arp: 'ARP', nd: 'NDP', dhcp: 'DHCP', gre: 'GRE' };
 const hex = (c) => '#' + (c >>> 0).toString(16).padStart(6, '0');
 /** 封包旁邊的小標籤：這一段送的是什麼（協定、埠號、三向交握的哪一步、VLAN 標籤） */
 function pktText(h, esp) {
   let t;
   if (esp) t = h.ssl ? 'TLS 加密' : h.natt ? 'ESP 加密 (UDP 4500)' : 'ESP 加密';
+  else if (h.proto === 'nd') t = h.reply ? 'NA 回覆' : 'NS';
   else if (PKT_TAG[h.proto]) t = PKT_TAG[h.proto] + (h.proto === 'arp' ? ' 回覆' : '');
   else if (h.proto === 'icmp') t = h.reply ? 'ICMP 回應' : 'ICMP 請求';
   else if (h.proto === 'icmp6') t = h.reply ? 'ICMPv6 回應' : 'ICMPv6 請求';
@@ -1194,7 +1196,7 @@ export class Scene3D {
           if (!segs.length) continue;
           const gs = segs.map((_, i) => this.ghost(i, color));
           this.tagPos = gs[0].position;
-          const wtag = (PKT_TAG[h.proto] || '') + ' 廣播';
+          const wtag = h.proto === 'nd' ? 'NS 多點傳送' : (PKT_TAG[h.proto] || '') + ' 廣播';
           this.setTag(wtag, color);
           const len = Math.max(...segs.map((y) => y.s.curve.getLength()));
           await this.anim(clamp(len * 46, 220, 560), (k) => {

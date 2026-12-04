@@ -13,7 +13,9 @@
 //   d.rt.routes6、state.dyn.lease6（DHCPv6 的 binding）、state.dyn.rtSince6（OSPFv3 路由的存在時間）、
 //   state.dyn.tmp6（暫時位址是什麼時候產生的）
 import { parseIp6, fmtIp6, parseCidr6, net6, linkLocal, eui64, isLinkLocal, hashIid, LL_PREFIX } from './ip6.js';
-import { l2Explore } from './sim.js';
+import { l2Explore, learnPath } from './sim.js';
+import { onHop } from './wire.js';
+import { solicited, ndResolve, ndFail, ndConfirm, dataFrame6 } from './ndp.js';
 import { computeOspf6 } from './ospf.js';
 
 import { raBlocked } from './l2sec.js';
@@ -48,8 +50,6 @@ export function duidOf(i) {
 }
 /** Windows 的 IAID（每張網路卡一個 32 位元的識別碼） */
 export const iaidOf = (i) => 100000000 + (fnv('iaid:' + ((i.rt && i.rt.mac) || '')) % 900000000);
-/** 被請求節點的多點傳送位址 ff02::1:ffXX:XXXX（Neighbor Solicitation 的目的位址） */
-const solicited = (ip) => parseIp6('ff02::1:ff00:0') | (ip & 0xffffffn);
 
 // ───────────────────────── 主機的介面識別碼 ─────────────────────────
 
@@ -242,7 +242,7 @@ export function recompute6(state, logEvent = () => {}, computeEigrp6 = () => {},
       // 路由器要寫 ipv6 address autoconfig default 才會把 RA 的路由器當成預設路由
       v.gw = hosts || i.v6default ? ra.ll : null;
       v.router = ra.dev;
-      v.routers = ra.all.map((x) => ({ dev: x.dev, ll: fmtIp6(x.ll), prio: x.prio, rogue: !!x.rogue }));
+      v.routers = ra.all.map((x) => ({ dev: x.dev, ll: fmtIp6(x.ll), prio: x.prio, rogue: !!x.rogue, mac: x.iface.rt.mac }));
       if (ra.blocked.length) v.raBlocked = ra.blocked.map((x) => ({ dev: x.dev, where: x.guard }));
     }
   }
@@ -431,7 +431,7 @@ export function lookup6(d, ip, src) {
 }
 
 /** 鄰居探索本身也要通過 ACL：對方進方向的 ACL 要讓 NS 進來，自己進方向的 ACL 要讓 NA 回來 */
-function ndBlocked(state, dev, ifc, tgt) {
+export function ndBlocked(state, dev, ifc, tgt) {
   const td = state.devices[tgt.dev];
   const myAddr = ifc.rt.v6.ll, nh = tgt.iface.rt.v6.ll;
   const tell = (d, i, name, what, x) => `鄰居探索 (NDP) 失敗：${d.name} 的 ${i.label} 進方向的 IPv6 ACL「${name}」擋掉了 ${what}（${x.text}）。`
@@ -534,11 +534,22 @@ function forward6(state, ctx, startId, pkt) {
     const eps = l2Explore(state, dev.id, r.iface);
     if (eps.storm) return drop(`廣播風暴！${state.devices[eps.storm].name} 所在的網段形成了迴圈`);
     const tgt = eps.find((e) => owns6(e.iface, nh));
-    if (!tgt) return drop(`鄰居探索 (NDP) 沒有回應：這個網段上找不到 ${fmtIp6(nh)}`);
+    if (!tgt) { ndFail(state, ctx, dev, r.iface, nh, eps, pkt); return drop(`鄰居探索 (NDP) 沒有回應：這個網段上找不到 ${fmtIp6(nh)}`); }
     const nd = ndBlocked(state, dev, r.iface, tgt);
-    if (nd) return drop(nd);
-    ctx.log.push({ dev: dev.id, kind: 'l2', text: (r.via != null ? `查路由 → 下一站 ${fmtIp6(nh)}${r.type === 'O' ? '（OSPFv3）' : r.type === 'E' ? '（EIGRP）' : r.type === 'R' ? '（RIPng）' : ''}：` : '') + [dev.name, ...tgt.path.map((h) => state.devices[h.to].name)].join(' → ') });
-    for (const h of tgt.path) ctx.hops.push({ ...h, reply: pkt.reply, proto: 'icmp6' });
+    if (nd) { ndFail(state, ctx, dev, r.iface, nh, eps, pkt); return drop(nd); }
+    // 鄰居快取裡沒有下一站的 MAC 就先問（NS / NA）；有的話直接用
+    const tmac = ndResolve(state, ctx, dev, r.iface, nh, tgt, eps, pkt, !inIf);
+    ctx.log.push({ dev: dev.id, kind: 'l2', text: (r.via != null ? `查路由 → 下一站 ${fmtIp6(nh)}${r.type === 'O' ? '（OSPFv3）' : r.type === 'E' ? '（EIGRP）' : r.type === 'R' ? '（RIPng）' : ''}：` : '') + [dev.name, ...tgt.path.map((h) => state.devices[h.to].name)].join(' → '),
+      // 這一段第二層旅程上的訊框內容，給「封包檢視」用
+      frame: { v6: true, smac: r.iface.rt.mac, dmac: tmac, tags: [...new Set(tgt.path.map((h) => h.tag).filter((t) => t != null))], src6: fmtIp6(pkt.src), dst6: fmtIp6(pkt.dst), hl: pkt.hl,
+        proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply, id: pkt.id, wifi: tgt.path.some((h) => h.wifi) } });
+    for (const h of tgt.path) ctx.hops.push({ ...h, reply: pkt.reply, proto: pkt.proto === 'icmp' ? 'icmp6' : pkt.proto, ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}) });
+    if (!ctx.quiet) {
+      // 線路上真的有訊框：沿路的交換器學到來源 MAC，介面的計數器、封包擷取、SPAN 都看得到
+      learnPath(state, tgt.path, r.iface.rt.mac);
+      const f = dataFrame6(pkt, r.iface.rt.mac, tmac);
+      for (const h of tgt.path) onHop(state, h, f, null);
+    }
     dev = state.devices[tgt.dev];
     inIf = tgt.iface;
   }
@@ -595,7 +606,9 @@ export function transact6(state, fromId, dst, spec = {}) {
   }
   from = srcFor(src, dst);
   const sport = spec.sport || (proto === 'icmp' ? 0 : 49152 + (fnv(String(fromId) + dst.toString(16)) % 16000));
-  const req = { src: from, dst, hl: 64, reply: false, proto, sport, dport: spec.dport || 0, icmp: proto === 'icmp' ? 'echo-request' : undefined };
+  // ICMPv6 Echo 的識別碼（同一個 ping 的每個封包都一樣）與序號
+  const echo = proto === 'icmp' ? { id: 1 + (fnv('echo|' + fromId) % 65000), seq: spec.seq || 1 } : {};
+  const req = { src: from, dst, hl: 64, reply: false, proto, sport, dport: spec.dport || 0, icmp: proto === 'icmp' ? 'echo-request' : undefined, ...echo };
   ctx.log.push({ dev: fromId, kind: 'tx', text: '送出 ' + desc6(req) });
   const a = forward6(state, ctx, fromId, req);
   if (!a.ok) return done({ ok: false, reason: a.reason, failDev: a.dev, phase: 'request' });
@@ -603,11 +616,12 @@ export function transact6(state, fromId, dst, spec = {}) {
   const target = state.devices[a.dev];
   const refuse = deliver6(target, req);
   if (refuse) { ctx.log.push({ dev: a.dev, kind: 'drop', text: refuse }); return done({ ok: false, reason: refuse, failDev: a.dev, phase: 'request', responder: a.dev, rxIf: a.rxIf }); }
-  const rep = { src: dst, dst: from, hl: 64, reply: true, proto, sport: req.dport, dport: sport, icmp: proto === 'icmp' ? 'echo-reply' : undefined };
+  const rep = { src: dst, dst: from, hl: 64, reply: true, proto, sport: req.dport, dport: sport, icmp: proto === 'icmp' ? 'echo-reply' : undefined, ...echo };
   ctx.log.push({ dev: a.dev, kind: 'rx', text: '收到，回覆 ' + desc6(rep) });
   const b = forward6(state, ctx, a.dev, rep);
   if (!b.ok) return done({ ok: false, reason: '回程失敗：' + b.reason, failDev: b.dev, phase: 'reply', responder: a.dev, rxIf: a.rxIf });
   ctx.log.push({ dev: fromId, kind: 'ok', text: proto === 'tcp' ? 'TCP 連線建立完成' : '收到回應，連線成功' });
+  if (proto === 'tcp') ndConfirm(state, ctx.nd); // 三向交握完成：兩端的上層都知道對方還在
   return done({ ok: true, responder: a.dev, rxIf: a.rxIf });
 }
 

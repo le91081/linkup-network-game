@@ -7,6 +7,7 @@
 // l3Hellos(state, d, i) → [{ f: 訊框, every: 幾秒送一次, elect: 'igmp'（同一個網段只有 IP 最小的那一台會送）}]
 // （只讀各協定算好放在 d.rt 裡的結果，不 import 那些模組：wire.js 會被它們間接 import，繞一圈回來容易出事）
 import { parseIp } from './ip.js';
+import { fmtIp6, parseCidr6, net6 } from './ip6.js';
 
 const BCAST = 'ff:ff:ff:ff:ff:ff';
 const K_DEFAULT = [1, 0, 1, 0, 0];
@@ -89,5 +90,23 @@ export function l3Hellos(state, d, i) {
   // ── 多點傳送：PIM Hello（每 30 秒，224.0.0.13）；IGMP 的一般查詢（每 60 秒，224.0.0.1，只有 querier 送）──
   if (d.routing && i.pim) out.push({ every: 30, f: ipf('pim', G(13), 54, { pim: { hold: 105, drPrio: 1, mode: i.pim } }) });
   if (igmpCand(d, i)) out.push({ every: 60, elect: 'igmp', f: ipf('igmp', G(1), 32, { igmp: { ver: 2, max: 10 } }) });
-  return out;
+
+  // ── IPv6 的 Router Advertisement：每 200 秒送到 ff02::1（所有節點，MAC 是 33:33:00:00:00:01）。
+  //    主機靠它知道前綴（自己組出位址）、預設閘道（就是 RA 的來源：路由器的 link-local）與 M / O 旗標。
+  //    ra: true → 路上有交換器在進來的埠掛了 RA Guard（host 政策）的話，後面的主機收不到 ──
+  const v6 = rt.v6;
+  if (state.v6 && v6 && v6.ll != null) {
+    const raf = (prefix, bits, more) => ({ v6: true, proto: 'icmp6', smac: mac, dmac: '33:33:00:00:00:01', src6: fmtIp6(v6.ll), dst6: 'ff02::1', hl: 255, len: 104,
+      icmp6: { type: 'ra', lla: mac, prefix: `${fmtIp6(prefix)}/${bits}`, life: 1800, mtu: 1500, a: true, ...more } });
+    if (d.routing && (d.v6routing || d.kind === 'internet' || d.kind === 'firewall') && i.ra && v6.addrs.length) {
+      const p = v6.addrs.find((a) => a.bits === 64) || v6.addrs[0];
+      out.push({ every: 200, ra: true, f: raf(net6(p.ip, p.bits), p.bits, { m: !!i.raM, o: !!i.raO, a: !i.raNoAuto, pref: 'medium' }) });
+    } else if (i.rogueRa) {
+      // 冒牌的 RA（私接的家用路由器、攻擊工具）：優先權通常設成 high，主機就把它當成預設閘道
+      const c = parseCidr6(i.rogueRa.prefix || '');
+      if (c) out.push({ every: 200, ra: true, f: raf(net6(c.ip, c.bits), c.bits, { m: false, o: false, pref: i.rogueRa.prio || 'high' }) });
+    }
+  }
+  // 只有 IPv6 的介面：上面那些 IPv4 的控制封包都不會有
+  return ip != null ? out : out.filter((h) => h.f.v6);
 }

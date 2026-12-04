@@ -3,7 +3,7 @@
 //
 // state.dyn.epc[設備][名稱] = { port, label, dir: 'both' | 'in' | 'out', match, on, frames: [], t0, start, stopAt, got }
 import { fmtIp, parseIp, netOf } from './ip.js';
-import { protoName, frameLen } from './wire.js';
+import { protoName, frameLen, infoOf } from './wire.js';
 import { pcapBytes } from './pcap.js';
 
 const MAX = 1000;
@@ -38,7 +38,7 @@ function parseMatch(words) {
   const s = addr(), d = s && addr();
   if (!s || !d) return null;
   const pr = (f) => !proto || f.proto === proto || (proto === 'udp' && f.proto === 'dhcp');
-  return { text: `ipv4${proto ? ' protocol ' + proto : ''} ${s.t} ${d.t}`, src: s.t, dst: d.t, proto: proto || 'any', fn: (f) => f.proto !== 'arp' && f.proto !== 'stp' && f.proto !== 'cdp' && f.proto !== 'lldp' && f.proto !== 'dtp' && pr(f) && s.fn(f.src) && d.fn(f.dst) };
+  return { text: `ipv4${proto ? ' protocol ' + proto : ''} ${s.t} ${d.t}`, src: s.t, dst: d.t, proto: proto || 'any', fn: (f) => !f.v6 && f.proto !== 'arp' && f.proto !== 'stp' && f.proto !== 'cdp' && f.proto !== 'lldp' && f.proto !== 'dtp' && pr(f) && s.fn(f.src) && d.fn(f.dst) };
 }
 
 /** onHop 時呼叫：這個埠上有在擷取的 capture point 就記下來 */
@@ -117,9 +117,10 @@ export function epcShow(state, d, name, buffer) {
     const [, c] = list[0];
     const o = [' ----------------------------------------------------------------------------', ' #   size   timestamp     source             destination      dscp    protocol', ' ----------------------------------------------------------------------------'];
     c.frames.forEach((f, k) => {
-      const ip = f.proto !== 'arp' && f.src != null;
-      o.push(`${String(k).padStart(4)}  ${String(f.len).padStart(4)}  ${f.t.toFixed(6).padStart(10)}   ${ip ? fmtIp(f.src).padEnd(16) : (f.smac || '').padEnd(16)} ->  ${ip ? fmtIp(f.dst).padEnd(16) : (f.dmac || '').padEnd(16)} ${String(f.dscp || 0).padStart(2)}  ${f.dscp === 46 ? 'EF' : 'BE'}   ${protoName(f)}`);
-      if (buffer === 'detailed') o.push(`      ${f.proto === 'icmp' ? `ICMP ${f.reply ? 'echo reply' : 'echo request'}` : f.proto === 'tcp' || f.proto === 'udp' ? `${f.proto.toUpperCase()} ${f.sport} > ${f.dport}` : f.proto.toUpperCase()}  TTL ${f.ttl ?? 64}`);
+      const ip = f.proto !== 'arp' && f.src != null, v6 = !!f.v6;
+      o.push(`${String(k).padStart(4)}  ${String(f.len).padStart(4)}  ${f.t.toFixed(6).padStart(10)}   ${(v6 ? f.src6 : ip ? fmtIp(f.src) : f.smac || '').padEnd(16)} ->  ${(v6 ? f.dst6 : ip ? fmtIp(f.dst) : f.dmac || '').padEnd(16)} ${String(f.dscp || 0).padStart(2)}  ${f.dscp === 46 ? 'EF' : 'BE'}   ${protoName(f)}`);
+      if (buffer === 'detailed' && v6) o.push(`      ${infoOf(f)}`);
+      else if (buffer === 'detailed') o.push(`      ${f.proto === 'icmp' ? `ICMP ${f.reply ? 'echo reply' : 'echo request'}` : f.proto === 'tcp' || f.proto === 'udp' ? `${f.proto.toUpperCase()} ${f.sport} > ${f.dport}` : f.proto.toUpperCase()}  TTL ${f.ttl ?? 64}`);
     });
     if (!c.frames.length) o.push('（緩衝區是空的：start 之後讓流量經過這個介面）');
     return o;

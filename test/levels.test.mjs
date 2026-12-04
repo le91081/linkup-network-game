@@ -11011,6 +11011,176 @@ console.log('\nSTP 照 BPDU 跑：傳統的 PVST+（listening / learning、max a
   }
 }
 
+// ── IPv6 的鄰居快取（NDP）：NS / NA、REACH → STALE → DELAY → 單點傳送的確認；IPv6 的封包進得了擷取、MAC 位址表、pcap ──
+console.log('\nIPv6 的鄰居快取（NDP）與 IPv6 封包擷取');
+{
+  const { transact6, globalIp6 } = await import('../src/engine/sim6.js');
+  const { ndRows, clearNd, mcastMac6, solicited } = await import('../src/engine/ndp.js');
+  const { parseIp6, fmtIp6 } = await import('../src/engine/ip6.js');
+  const { setCapture, captureOf, infoOf, protoName, addrPair, displayFilter, bpf, counters } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l34');
+  const s = lv.setup(); lv.solve(s); settle(s);
+  const pc = s.devices['pc-a'], srv = s.devices.srv, rt = s.devices.rt, pcb = s.devices['pc-b'];
+  const SRV = parseIp6('2001:db8:a::10'), pmac = pc.ifaces[0].rt.mac, smac = srv.ifaces[0].rt.mac;
+  const row = (d, ip) => ndRows(s, d).find((r) => r.key === fmtIp6(ip));
+  const text = (r) => r.log.map((l) => l.text).join('\n');
+  const cli = (id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+
+  // 開機之後：主機還沒送過任何 IPv6 封包，但已經從 RA 知道路由器的 link-local 與 MAC
+  const gwLl = pc.ifaces[0].rt.v6.gw, viaRa = row(pc, gwLl);
+  ok(viaRa && viaRa.router && viaRa.state === 'STALE' && rt.ifaces.some((i) => i.rt.mac === viaRa.mac) && !ndRows(s, srv).length,
+    '開機之後：收 RA 的主機已經有路由器的 link-local（STALE、router），手動設定的伺服器是空的');
+  ok(mcastMac6(solicited(SRV)) === '33:33:ff:00:00:10' && fmtIp6(solicited(SRV)) === 'ff02::1:ff00:10', '被請求節點的多點傳送位址 ff02::1:ffXX:XXXX，MAC 是 33:33:ffXX:XXXX');
+
+  // 第一次 ping：先 NS（多點傳送）、NA（單點傳送），再送 Echo
+  setCapture(s, 'pc-a', true);
+  sim.clearMac(s, s.devices.sw);
+  const r1 = transact6(s, 'pc-a', SRV, { seq: 1 }), src = r1.srcIp;
+  ok(r1.ok && /Neighbor Solicitation，誰是 2001:db8:a::10？送到 ff02::1:ff00:10/.test(text(r1)) && new RegExp('Neighbor Advertisement：2001:db8:a::10 的 MAC 位址是 ' + smac).test(text(r1)),
+    '第一次 ping：先用 Neighbor Solicitation 問（送到被請求節點的多點傳送位址），對方用 Neighbor Advertisement 回答');
+  ok(r1.hops[0].wave && r1.hops[0].proto === 'nd' && r1.hops.some((h) => h.proto === 'nd' && h.reply) && r1.hops.filter((h) => h.proto === 'icmp6').length === 4, '動畫：NS 泛洪到整個 VLAN、NA 單點傳送回來，然後才是 Echo 的來回');
+  const e1 = row(pc, SRV), back = row(srv, src);
+  ok(e1 && e1.mac === smac && e1.state === 'REACH' && !e1.router && e1.iface === 'eth0', '發問的一方：項目是 REACH（剛剛才確認過）');
+  ok(back && back.mac === pmac && back.state === 'DELAY', '被問的一方：從 NS 的 Source link-layer address 記下發問者（還沒確認過，是 STALE），回 Echo Reply 用到它就變 DELAY');
+  const fr = () => captureOf(s, 'pc-a').frames;
+  const [ns, na, rq, rp] = fr();
+  ok(fr().length === 4 && ns.v6 && ns.icmp6.type === 'ns' && ns.dmac === '33:33:ff:00:00:10' && ns.dst6 === 'ff02::1:ff00:10' && ns.src6 === fmtIp6(src) && ns.hl === 255 && ns.len === 86
+    && na.icmp6.type === 'na' && na.dmac === pmac && na.smac === smac && na.icmp6.s && na.icmp6.o && !na.icmp6.r && na.dst6 === fmtIp6(src),
+  '擷取：NS 的目的 MAC 是 33:33:ff:00:00:10、Hop Limit 255、86 個位元組；NA 單點傳送，旗標 Solicited + Override');
+  ok(rq.icmp6.type === 'echo' && rp.icmp6.type === 'reply' && rq.icmp6.id === rp.icmp6.id && rq.len === 118 && rq.hl === 64 && protoName(rq) === 'ICMPv6'
+    && /^Echo \(ping\) request {2}id=0x[0-9a-f]{4}, seq=1, hop limit=64$/.test(infoOf(rq)) && addrPair(rq).join(' → ') === `${fmtIp6(src)} → 2001:db8:a::10`
+    && infoOf(ns) === `Neighbor Solicitation for 2001:db8:a::10 from ${pmac}` && infoOf(na) === `Neighbor Advertisement 2001:db8:a::10 (sol, ovr) is at ${smac}`,
+  '擷取：Echo request / reply（ICMPv6、118 個位元組），Info 欄和 Wireshark 一樣');
+  const pass = (t) => fr().filter(displayFilter(t).fn).length, tcpd = (t) => fr().filter(bpf(t).fn).length;
+  ok(pass('icmpv6') === 4 && pass('ipv6') === 4 && pass('ip') === 0 && pass('icmp') === 0 && pass('ipv6.addr == 2001:db8:a::10') === 3 && pass('ipv6.dst == ff02::1:ff00:10') === 1
+    && tcpd('icmp6') === 4 && tcpd('ip6') === 4 && tcpd('ip') === 0 && tcpd('host 2001:db8:a::10') === 3 && !displayFilter('ipv6.addr == zz').fn,
+  '篩選：icmpv6、ipv6、ipv6.addr == …（顯示篩選）與 icmp6、ip6、host <IPv6>（tcpdump 的寫法）；ip 與 icmp 只看 IPv4');
+  const mt = sim.macRows(s, s.devices.sw).map((m) => m.mac);
+  ok(mt.includes(pmac) && mt.includes(smac), '交換器從 IPv6 的訊框學到兩邊的 MAC');
+
+  // 馬上再 ping：快取裡有了，不用再問
+  const r2 = transact6(s, 'pc-a', SRV, { seq: 2 });
+  ok(r2.ok && !/Neighbor Solicitation/.test(text(r2)) && !r2.hops.some((h) => h.wave) && fr().length === 6 && fr()[4].icmp6.seq === 2, '馬上再 ping：鄰居快取裡有了，直接送 Echo，不用再問');
+
+  // 5 秒之後：被問的那一方（DELAY）用單點傳送的 NS 確認發問者還在
+  advance(s, 6);
+  const pns = fr().find((f) => f.icmp6 && f.icmp6.type === 'ns' && f.icmp6.probe), pna = fr().find((f) => f.icmp6 && f.icmp6.type === 'na' && f.smac === pmac);
+  ok(row(srv, src).state === 'REACH' && pns && pns.smac === smac && pns.dmac === pmac && pns.dst6 === fmtIp6(src) && pns.src6 === fmtIp6(srv.ifaces[0].rt.v6.ll) && pns.t >= 5 && pns.t < 5.3
+    && pna && pna.icmp6.target === fmtIp6(src) && pna.t > pns.t && fr().every((f, k, a) => !k || a[k - 1].t <= f.t),
+  'DELAY 的 5 秒到了：伺服器用單點傳送的 NS（來源是 link-local）確認，PC 回 NA，項目回到 REACH；擷取照時間排');
+  ok(row(pc, srv.ifaces[0].rt.v6.ll) && row(pc, srv.ifaces[0].rt.v6.ll).state === 'STALE', 'PC 從那個 NS 記下伺服器的 link-local（STALE）');
+
+  // 30 秒沒再確認 → STALE；用到就 DELAY，5 秒後確認回到 REACH
+  advance(s, 40);
+  ok(row(pc, SRV).state === 'STALE' && row(pc, SRV).age >= 40, '超過 30 秒沒有確認：REACH → STALE（項目還在）');
+  const r3 = transact6(s, 'pc-a', SRV);
+  ok(r3.ok && /項目是 STALE（超過 30 秒沒有確認過對方還在）。封包照樣送出去/.test(text(r3)) && !r3.hops.some((h) => h.wave) && row(pc, SRV).state === 'DELAY', '用到 STALE 的項目：封包照樣送出去，不重新廣播，狀態變 DELAY');
+  advance(s, 3);
+  ok(row(pc, SRV).state === 'DELAY', '3 秒後還是 DELAY');
+  advance(s, 3);
+  ok(row(pc, SRV).state === 'REACH' && row(pc, SRV).age <= 1, '5 秒到了：單點傳送的 NS 得到回答，回到 REACH');
+
+  // TCP 連線成功：上層順便確認，不用 DELAY / PROBE
+  srv.services = [...(srv.services || []), { proto: 'tcp', port: 8443 }];
+  advance(s, 45);
+  const n0 = fr().length, t1 = transact6(s, 'pc-a', SRV, { proto: 'tcp', dport: 8443 });
+  ok(t1.ok && row(pc, SRV).state === 'REACH' && row(srv, src).state === 'REACH', 'TCP 連線成功：兩端的上層都知道對方還在，STALE 的項目直接回到 REACH');
+  const syn = fr()[n0], sa = fr()[n0 + 1];
+  ok(syn && syn.v6 && syn.proto === 'tcp' && syn.dport === 8443 && syn.len === 86 && sa.reply && protoName(syn) === 'TCP' && t1.hops.every((h) => h.proto === 'tcp' && h.port === 8443), '擷取：IPv6 的 TCP SYN / SYN-ACK（86 個位元組），動畫標的是 TCP 不是 ICMPv6');
+
+  // 引擎內部的檢查（quiet）不動快取
+  clearNd(s, pc);
+  ok(transact6(s, 'pc-a', SRV, { quiet: true }).ok && !ndRows(s, pc).length, '引擎內部的檢查（quiet）：不動鄰居快取');
+  advance(s, 1);
+  ok(!row(pc, gwLl), '清掉之後，路由器的項目要等下一個 RA（每 200 秒）或自己用到才會回來');
+  advance(s, 200);
+  ok(row(pc, gwLl) && row(pc, gwLl).router && row(pc, gwLl).state === 'STALE', '下一個 RA 到了：路由器的 link-local 回到快取裡');
+  {
+    // 路由器每 200 秒送一次的 RA 也擷取得到：送到 ff02::1，帶著前綴、MTU 與自己的 MAC
+    const ra = fr().find((f) => f.icmp6 && f.icmp6.type === 'ra'), b = ra ? frameBytes(ra) : [];
+    const gwIf = rt.ifaces.find((i) => i.rt.v6 && i.rt.v6.ll === gwLl);
+    ok(ra && ra.dmac === '33:33:00:00:00:01' && ra.dst6 === 'ff02::1' && ra.src6 === fmtIp6(gwLl) && ra.smac === gwIf.rt.mac && ra.hl === 255 && ra.icmp6.prefix === '2001:db8:a::/64' && ra.icmp6.a && !ra.icmp6.m
+      && infoOf(ra) === `Router Advertisement from ${gwIf.rt.mac}` && protoName(ra) === 'ICMPv6' && b.length === ra.len && b[54] === 134 && b[70] === 1 && b[78] === 5 && b[86] === 3 && b[88] === 64 && (b[89] & 0xc0) === 0xc0,
+    '擷取：路由器定期送的 Router Advertisement（ff02::1、前綴 2001:db8:a::/64、Autonomous = 1），匯出的位元組帶三個選項');
+    gwIf.raM = true; recomputeNow(s); advance(s, 200);
+    const ra2 = fr().filter((f) => f.icmp6 && f.icmp6.type === 'ra').pop();
+    ok(ra2 && ra2.icmp6.m && (frameBytes(ra2)[59] & 0x80) === 0x80, 'ipv6 nd managed-config-flag：RA 的 M 旗標變成 1');
+    delete gwIf.raM; recomputeNow(s);
+  }
+
+  // 問了沒有人回答
+  const bad = transact6(s, 'pc-a', parseIp6('2001:db8:a::99'));
+  ok(!bad.ok && /鄰居探索 \(NDP\) 沒有回應/.test(bad.reason) && bad.hops.some((h) => h.wave && h.proto === 'nd') && row(pc, parseIp6('2001:db8:a::99')).state === 'INCMP' && row(pc, parseIp6('2001:db8:a::99')).mac == null,
+    '位址沒有人用：NS 送出去了但沒有人回答，項目是 INCMP');
+  advance(s, 11);
+  ok(!row(pc, parseIp6('2001:db8:a::99')), '沒有回答的項目過一會兒就清掉');
+
+  // 經過路由器：主機問的是閘道的 link-local；路由器替別人轉送，NS 的來源是自己的 link-local
+  const PCB = globalIp6(pcb);
+  clearNd(s, pc); clearNd(s, rt); clearNd(s, pcb);
+  const r5 = transact6(s, 'pc-a', PCB);
+  const rtOut = rt.ifaces.find((i) => i.rt.v6 && i.rt.v6.addrs.some((a) => (a.ip >> 64n) === (PCB >> 64n)));
+  ok(r5.ok && row(pc, gwLl) && row(pc, gwLl).router && row(pc, gwLl).state === 'REACH' && !row(pc, PCB), '不同網段：主機問的是預設閘道的 link-local（NA 的 R 旗標 → router），不是目的地');
+  ok(row(rt, PCB) && row(rt, PCB).state === 'REACH' && row(rt, PCB).iface === rtOut.id && row(pcb, rtOut.rt.v6.ll) && !row(pcb, rtOut.rt.v6.addrs[0].ip),
+    '路由器替別人轉送：NS 的來源是出口介面的 link-local，目的主機記下的也是它');
+  const out = cli('rt')('enable', 'show ipv6 neighbors');
+  ok(/^IPv6 Address\s+Age Link-layer Addr State Interface$/m.test(out) && new RegExp('^' + fmtIp6(PCB).toUpperCase() + '\\s+0 [0-9a-f]{4}\\.[0-9a-f]{4}\\.[0-9a-f]{4}\\s+REACH ' + rtOut.label + '$', 'm').test(out),
+    'show ipv6 neighbors：位址、Age（分鐘）、MAC、狀態、介面');
+  cli('rt')('enable', 'clear ipv6 neighbors');
+  ok(!ndRows(s, rt).length && /鄰居快取是空的/.test(cli('rt')('enable', 'show ipv6 neighbors')), 'clear ipv6 neighbors：整張清掉');
+
+  // 介面的計數器、對方關機
+  const c0 = counters(s, 'pc-a', pc.ports[0].id);
+  ok(c0.op > 0 && c0.omc > 0, '介面的計數器：IPv6 的訊框算進去，NS 算多點傳送');
+  transact6(s, 'pc-a', SRV);
+  s.down = { ...(s.down || {}), srv: true }; recomputeNow(s);
+  ok(!ndRows(s, srv).length && row(pc, SRV).mac === smac, '伺服器關機：它自己的快取沒了；PC 的項目還在（還不知道）');
+  const dead = transact6(s, 'pc-a', SRV);
+  ok(!dead.ok && row(pc, SRV).state === 'INCMP', '再送就發現問不到了');
+  delete s.down.srv; recomputeNow(s);
+
+  // 匯出的位元組：IPv6 標頭、ICMPv6 / TCP 的檢查碼（含假標頭）
+  const sum = (b) => { let x = 0; for (let k = 0; k < b.length; k += 2) x += (b[k] << 8) + (b[k + 1] || 0); while (x >>> 16) x = (x & 0xffff) + (x >>> 16); return x; };
+  const l4ok = (f) => { const b = frameBytes(f), nh = b[20], len = (b[18] << 8) + b[19], l4 = b.slice(54, 54 + len); return b.length === f.len && b[12] === 0x86 && b[13] === 0xdd && (b[14] >> 4) === 6 && sum([...b.slice(22, 54), 0, 0, len >> 8, len & 255, 0, 0, 0, nh, ...l4]) === 0xffff; };
+  const nb = frameBytes(ns);
+  ok(l4ok(ns) && l4ok(na) && l4ok(rq) && l4ok(rp) && l4ok(syn) && nb[20] === 58 && nb[21] === 255 && nb[54] === 135 && nb[78] === 1 && nb[79] === 1 && frameBytes(na)[54] === 136 && (frameBytes(na)[58] & 0x60) === 0x60 && frameBytes(rq)[54] === 128 && frameBytes(syn)[20] === 6,
+    '匯出 pcap：EtherType 0x86dd、IPv6 標頭、NS (135) / NA (136) / Echo (128)，ICMPv6 與 TCP 的檢查碼把假標頭算進去');
+
+  // 冒牌的 RA：擷取得到（優先權 High、別人的前綴）；交換器開了 RA Guard 之後就只剩公司路由器的
+  {
+    const lv2 = LEVELS.find((l) => l.id === 'l87');
+    const s2 = lv2.setup(); settle(s2);
+    const ras = () => { setCapture(s2, 'pc1', true); advance(s2, 201); return captureOf(s2, 'pc1').frames.filter((f) => f.icmp6 && f.icmp6.type === 'ra'); };
+    const before = ras(), bad = before.find((f) => f.icmp6.pref === 'high');
+    const r1mac = s2.devices.r1.ifaces.map((i) => i.rt.mac);
+    ok(before.length === 2 && bad && bad.icmp6.prefix === '2001:db8:bad::/64' && !r1mac.includes(bad.smac) && bad.dst6 === 'ff02::1' && bad.dmac === '33:33:00:00:00:01' && bad.hl === 255
+      && before.some((f) => r1mac.includes(f.smac) && f.icmp6.pref === 'medium' && f.icmp6.prefix === '2001:db8:10::/64') && !('rogue' in bad.icmp6),
+    '冒牌的 RA：主機的擷取看得到兩台在送 RA，冒牌的那一台優先權是 High、前綴是別人的（訊框本身不會寫「我是冒牌的」）');
+    ok(/^Router Advertisement from [0-9a-f:]{17}$/.test(infoOf(bad)) && frameBytes(bad).length === bad.len && frameBytes(bad)[54] === 134 && (frameBytes(bad)[59] & 0x18) === 0x08,
+      'RA 的 Info 欄與位元組：type 134、Router Preference = High (01)');
+    lv2.solve(s2); settle(s2);
+    const after = ras();
+    ok(after.length === 1 && r1mac.includes(after[0].smac) && after[0].icmp6.pref === 'medium', '開了 RA Guard：冒牌的 RA 在交換器的埠就被丟掉，主機只收得到公司路由器的');
+  }
+
+  // FortiGate 的 sniffer 也看得到 IPv6（鄰居探索與 Echo）
+  {
+    const { startSniff, consoleRows } = await import('../src/engine/wire.js');
+    const lv3 = LEVELS.find((l) => l.id === 'l119');
+    const s3 = lv3.setup(); lv3.solve(s3); settle(s3);
+    startSniff(s3, 'fg', 'any', 'icmp6', 4, 0);
+    const r = transact6(s3, 'pc1', parseIp6('2001:4860:4860::8888'));
+    const con = consoleRows(s3, 'fg').map((x) => x.line).join('\n');
+    ok(r.ok && /internal in \S+ -> 2001:4860:4860::8888: icmp6: echo request seq 1/.test(con) && /icmp6: neighbor sol: who has /.test(con) && /icmp6: neighbor adv: tgt is /.test(con) && /icmp6: echo reply seq 1/.test(con),
+      'FortiGate 的 diagnose sniffer packet：filter 寫 icmp6 看得到 neighbor sol / adv 與 echo request / reply');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

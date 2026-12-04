@@ -9,9 +9,11 @@
 import { linkInfo, DTP_MODELS } from './model.js';
 import { cdpOn, lldpTxOn, cdpCfg, lldpCfg, deviceIdOf } from './disc.js';
 import { fmtIp, parseIp, parseCidr, netOf, parseVlanList } from './ip.js';
+import { fmtIp6, parseIp6 } from './ip6.js';
 import { epcRecord } from './epc.js';
 import { bpduSilent, udldOn, udldMode, stpTimersCfg, mstOf } from './stpcfg.js';
 import { l3Hellos, igmpCand, mcastMac, HELLO_KEEP } from './hello.js';
+import { raBlocked } from './l2sec.js';
 /** 接終端設備的 PortFast 埠（不是交換器之間跑 STP 的線） */
 const edgePort = (d, pc, pid) => !(d.rt.stp && d.rt.stp.roles[pid]) && (pc.portfast != null ? !!pc.portfast : !!(d.sw.stp && d.sw.stp.portfastDefault) && pc.mode !== 'trunk');
 
@@ -40,7 +42,8 @@ export function frameLen(f) {
   if (f.proto === 'tcp') return (f.data ? (f.data.kind === 'out' ? 590 : 110) : 66) + tag;
   return 64 + tag;
 }
-const isMulti = (mac) => mac === BCAST || /^01:/.test(mac || '');
+/** 群組位址（廣播、多點傳送）：第一個位元組的最低位元是 1（01:00:5e…、01:80:c2…、IPv6 的 33:33…） */
+const isMulti = (mac) => mac === BCAST || (parseInt(String(mac || '00').slice(0, 2), 16) & 1) === 1;
 
 /** Wireshark 的 Protocol 欄位 */
 export function protoName(f) {
@@ -57,6 +60,7 @@ export function protoName(f) {
   if (f.rip) return 'RIPv' + f.rip.ver;
   if (f.proto === 'dhcp') return 'DHCP';
   if (f.proto === 'icmp') return 'ICMP';
+  if (f.proto === 'icmp6') return 'ICMPv6';
   if (f.proto === 'esp') return f.ssl ? 'TLSv1.3' : 'ESP';
   if (f.proto === 'gre') return 'GRE';
   if (f.natt) return 'ESP';
@@ -66,10 +70,18 @@ export function protoName(f) {
 }
 const L2_NAME = { lacp: 'LACP', udld: 'UDLD', vtp: 'VTP' };
 const L3_NAME = { ospf: 'OSPF', eigrp: 'EIGRP', vrrp: 'VRRP', pim: 'PIMv2', igmp: 'IGMPv2' };
-/** 沒有 IP 標頭的訊框（位址欄位顯示 MAC） */
-export const isL2Frame = (f) => f.proto === 'arp' || f.src == null;
-/** IP 標頭裡的協定號碼 */
-export const IP_PROTO = { icmp: 1, igmp: 2, tcp: 6, udp: 17, dhcp: 17, gre: 47, esp: 50, eigrp: 88, ospf: 89, pim: 103, vrrp: 112 };
+/** 沒有 IP 標頭的訊框（位址欄位顯示 MAC）。IPv6 的訊框（f.v6）位址在 src6 / dst6（已經是字串） */
+export const isL2Frame = (f) => f.proto === 'arp' || (f.src == null && !f.v6);
+/** IP 標頭裡的協定號碼（IPv6 是 Next Header） */
+export const IP_PROTO = { icmp: 1, igmp: 2, tcp: 6, udp: 17, dhcp: 17, gre: 47, esp: 50, icmp6: 58, eigrp: 88, ospf: 89, pim: 103, vrrp: 112 };
+/** 擷取畫面的位址欄：[來源, 目的] */
+export function addrPair(f) {
+  if (f.v6) return [f.src6, f.dst6];
+  if (isL2Frame(f)) return [f.smac, f.dmac === BCAST ? 'Broadcast' : f.dmac];
+  return [fmtIp(f.src), f.dst === 0xffffffff ? '255.255.255.255' : fmtIp(f.dst)];
+}
+/** ICMPv6 的類型號碼 */
+export const ICMP6_TYPE = { echo: 128, reply: 129, rs: 133, ra: 134, ns: 135, na: 136 };
 const flags = (f) => (f.proto !== 'tcp' ? '' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
 const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK' };
 
@@ -94,6 +106,14 @@ export function infoOf(f) {
   if (f.glbp) return `G: ${f.glbp.grp}, Hello, IPv4${f.glbp.fwd ? ', Request/Response?' : ''}`;
   if (f.rip) return 'Response';
   if (f.proto === 'dhcp') return `DHCP ${DHCP_TYPE[f.dhcp.type]}  - Transaction ID 0x${f.dhcp.xid}`;
+  if (f.proto === 'icmp6') {
+    const m = f.icmp6;
+    if (m.type === 'ns') return `Neighbor Solicitation for ${m.target} from ${m.lla}`;
+    if (m.type === 'na') return `Neighbor Advertisement ${m.target} (${[m.r && 'rtr', m.s && 'sol', m.o && 'ovr'].filter(Boolean).join(', ')}) is at ${m.lla}`;
+    if (m.type === 'ra') return `Router Advertisement from ${m.lla}`;
+    if (m.type === 'rs') return `Router Solicitation from ${m.lla}`;
+    return `Echo (ping) ${m.type === 'reply' ? 'reply  ' : 'request'}  id=0x${(m.id || 0).toString(16).padStart(4, '0')}, seq=${m.seq || 1}, hop limit=${f.hl}`;
+  }
   if (f.proto === 'icmp' && f.icmpErr) return `Destination unreachable (Fragmentation needed)  next-hop MTU=${f.mtu}`;
   if (f.proto === 'icmp') return `Echo (ping) ${f.reply ? 'reply  ' : 'request'}  id=0x${(f.reply ? f.dport : f.sport).toString(16).padStart(4, '0')}, seq=1/256, ttl=${f.ttl}`;
   if (f.proto === 'esp') return f.ssl ? 'Application Data（SSL-VPN 的加密內容）' : `ESP (SPI=0x${(f.spi || 0).toString(16).padStart(8, '0')})`;
@@ -230,12 +250,19 @@ const MAX_FRAMES = 500;
 /** at：這個訊框真正的時間（背景的控制訊框是事後補上去的）；沒有給就是現在 */
 function record(state, devId, f, how, at) {
   const c = (state.dyn.cap || {})[devId];
-  if (!c || !c.on) return;
+  if (!c || !c.on || (at != null && at < c.t0)) return;
   const d = state.devices[devId], own = d && d.ifaces.some((i) => i.rt && i.rt.mac === f.dmac || i.rt && i.rt.mac === f.smac);
   c.seq++;
   // 同一秒之內的訊框，時間往後錯開一點點，才排得出先後
   const t = at != null ? Math.max(0, at - c.t0) : state.clock - c.t0 + ((c.seq % 5000) * 0.000213) % 0.95;
   c.frames.push({ ...f, no: c.seq, t, how: how || (own || isMulti(f.dmac) ? '' : 'promisc'), len: frameLen(f) });
+  // 事後補上的訊框比已經記下來的早：照時間排回去，編號跟著重排
+  const n = c.frames.length;
+  if (at != null && n > 1 && c.frames[n - 2].t > t) {
+    c.frames.sort((a, b) => a.t - b.t);
+    const base = c.seq - n;
+    c.frames.forEach((x, k) => { x.no = base + k + 1; });
+  }
   if (c.frames.length > MAX_FRAMES) c.frames.shift();
 }
 
@@ -307,11 +334,11 @@ export function rspanReach(state, swId, vlan) {
  * 訊框走過一段線路（引擎的每一個 hop 都會呼叫）：計數、擷取、鏡像、FortiGate 的 sniffer。
  * h: { cable, wifi, from, fromPort, to, toPort, tag }；leak: Hub 或泛洪時多送出去的副本
  */
-export function onHop(state, h, frame, leak) {
+export function onHop(state, h, frame, leak, at) {
   const f = { ...frame, tag: h.tag ?? null };
   if (!h.wifi) countFrame(state, h.from, h.fromPort, h.to, h.toPort, f);
-  record(state, h.from, f, 'out');
-  record(state, h.to, f);
+  record(state, h.from, f, 'out', at);
+  record(state, h.to, f, undefined, at);
   sniff(state, h.from, h.fromPort, 'out', f);
   sniff(state, h.to, h.toPort, 'in', f);
   epcRecord(state, h.from, h.fromPort, 'out', f); // IOS 的 monitor capture
@@ -499,6 +526,8 @@ export function background(state, { isBridge, uptime0, explore }) {
       }
       for (const e of dom) {
         if (!caps[e.dev]) continue;
+        // RA Guard：RA 從掛了 host 政策的埠進到交換器就被丟掉，後面的主機收不到
+        if (h.ra && e.path.some((x) => { const sw = state.devices[x.to]; return !!(sw && sw.sw && x.toPort && raBlocked(sw, x.toPort)); })) continue;
         const tag = (e.path[e.path.length - 1] || {}).tag;
         capture(e.dev, tag != null ? { ...h.f, tag } : h.f, h.tk);
       }
@@ -570,7 +599,7 @@ export function background(state, { isBridge, uptime0, explore }) {
       }
     }
     for (const i of d.ifaces) {
-      if (!i.rt || i.rt.ip == null || !i.rt.link || !i.rt.mac || !L3_BIND.has(i.bind.t)) continue;
+      if (!i.rt || (i.rt.ip == null && !(i.rt.v6 && i.rt.v6.ll != null)) || !i.rt.link || !i.rt.mac || !L3_BIND.has(i.bind.t)) continue;
       l3(d, i);
     }
   }
@@ -616,7 +645,12 @@ export function bpf(text) {
     const [a, b, c] = t;
     const ipOk = (x) => parseIp(x) != null;
     const ips = (f) => (f.proto === 'arp' ? [f.arp.sip, f.arp.tip] : [f.src, f.dst]);
-    if (t.length === 1 && ['icmp', 'tcp', 'udp', 'arp', 'esp', 'stp', 'gre', 'igmp', 'pim', 'vrrp'].includes(a)) return wrap((f) => f.proto === a || (a === 'esp' && !!f.natt));
+    if (t.length === 1 && ['icmp', 'tcp', 'udp', 'arp', 'esp', 'stp', 'gre', 'igmp', 'pim', 'vrrp', 'icmp6'].includes(a)) return wrap((f) => f.proto === a || (a === 'esp' && !!f.natt));
+    // ip 只看 IPv4、ip6 只看 IPv6；host 後面可以是 IPv6 位址
+    if (t.length === 1 && (a === 'ip' || a === 'ip6')) return wrap((f) => (a === 'ip6' ? !!f.v6 : f.src != null && f.proto !== 'arp'));
+    const v6 = (x) => { const n = parseIp6(x || ''); return n == null ? null : fmtIp6(n); };
+    if (a === 'host' && v6(b) && t.length === 2) return wrap((f) => !!f.v6 && (f.src6 === v6(b) || f.dst6 === v6(b)));
+    if ((a === 'src' || a === 'dst') && (b === 'host' ? v6(c) : v6(b))) { const x = v6(b === 'host' ? c : b); return wrap((f) => !!f.v6 && (a === 'src' ? f.src6 : f.dst6) === x); }
     // ip proto 89、proto ospf：照 IP 標頭裡的協定號碼
     const pn = (a === 'ip' && b === 'proto' && t.length === 3 ? c : a === 'proto' && t.length === 2 ? b : null);
     if (pn != null) { const num = isFinite(+pn) ? +pn : IP_PROTO[pn]; if (num != null) return wrap((f) => f.src != null && IP_PROTO[f.proto] === num); }
@@ -647,7 +681,7 @@ export function displayFilter(text) {
     t = t.trim();
     if (t.startsWith('!')) { not = true; t = t.slice(1).trim(); } else if (t.startsWith('not ')) { not = true; t = t.slice(4).trim(); }
     const wrap = (fn) => (not ? (f) => !fn(f) : fn);
-    const m = t.match(/^([a-z.]+)\s*==\s*([\w.:/]+)$/);
+    const m = t.match(/^([a-z0-9.]+)\s*==\s*([\w.:/]+)$/);
     if (m) {
       const [, k, v] = m, ip = parseIp(v), cidr = parseCidr(v);
       const ips = (f) => (f.proto === 'arp' ? [f.arp.sip, f.arp.tip] : [f.src, f.dst]);
@@ -656,6 +690,10 @@ export function displayFilter(text) {
       if (k === 'ip.src' && (ip != null || cidr)) return wrap((f) => inNet(ips(f)[0]));
       if (k === 'ip.dst' && (ip != null || cidr)) return wrap((f) => inNet(ips(f)[1]));
       if ((k === 'tcp.port' || k === 'udp.port') && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && (f.sport === +v || f.dport === +v));
+      const ip6 = k.startsWith('ipv6.') && parseIp6(v) != null ? fmtIp6(parseIp6(v)) : null;
+      if (k === 'ipv6.addr' && ip6) return wrap((f) => !!f.v6 && (f.src6 === ip6 || f.dst6 === ip6));
+      if (k === 'ipv6.src' && ip6) return wrap((f) => !!f.v6 && f.src6 === ip6);
+      if (k === 'ipv6.dst' && ip6) return wrap((f) => !!f.v6 && f.dst6 === ip6);
       if (k === 'eth.addr') return wrap((f) => f.smac === v || f.dmac === v);
       if (k === 'vlan.id' && /^\d+$/.test(v)) return wrap((f) => f.tag === +v);
       return null;
@@ -664,7 +702,9 @@ export function displayFilter(text) {
       lldp: 'LLDP', dtp: 'DTP', lacp: 'LACP', udld: 'UDLD', vtp: 'VTP', ospf: 'OSPF', eigrp: 'EIGRP', vrrp: 'VRRP', hsrp: 'HSRP', glbp: 'GLBP', pim: 'PIMv2', igmp: 'IGMPv2',
       ntp: 'NTP', snmp: 'SNMP', syslog: 'Syslog', gre: 'GRE', ftp: 'FTP', tftp: 'TFTP', radius: 'RADIUS', isakmp: 'ISAKMP' };
     if (t === 'rip') return wrap((f) => !!f.rip);
-    if (t === 'ip') return wrap((f) => !isL2Frame(f));
+    if (t === 'ip') return wrap((f) => !isL2Frame(f) && !f.v6);
+    if (t === 'ipv6') return wrap((f) => !!f.v6);
+    if (t === 'icmpv6') return wrap((f) => f.proto === 'icmp6');
     if (Object.hasOwn(names, t)) return wrap((f) => (names[t] ? protoName(f) === names[t] : f.proto === t));
     return null;
   };
@@ -713,7 +753,12 @@ function sniff(state, devId, pid, dir, f) {
   const ep = (ip, port) => (f.proto === 'tcp' || f.proto === 'udp' ? `${fmtIp(ip)}.${port}` : fmtIp(ip));
   let body;
   if (f.proto === 'arp') body = f.arp.op === 1 ? `arp who-has ${fmtIp(f.arp.tip)} tell ${fmtIp(f.arp.sip)}` : `arp reply ${fmtIp(f.arp.sip)} is-at ${f.arp.sha}`;
-  else {
+  else if (f.v6) {
+    const m = f.icmp6, e6 = (ip, port) => (f.proto === 'tcp' || f.proto === 'udp' ? `${ip}.${port}` : ip);
+    const what = m ? (m.type === 'ns' ? `icmp6: neighbor sol: who has ${m.target}` : m.type === 'na' ? `icmp6: neighbor adv: tgt is ${m.target}` : m.type === 'ra' ? 'icmp6: router advertisement' : `icmp6: echo ${m.type === 'reply' ? 'reply' : 'request'} seq ${m.seq || 1}`)
+      : f.proto === 'tcp' ? (f.reply ? 'syn 1 ack 1' : 'syn 1') : `${f.proto} ${Math.max(0, (f.len || 48) - 48)}`;
+    body = `${e6(f.src6, f.sport)} -> ${e6(f.dst6, f.dport)}: ${what}`;
+  } else {
     const what = f.proto === 'icmp' ? `icmp: echo ${f.reply ? 'reply' : 'request'}` : f.proto === 'tcp' ? (f.data ? 'psh 1 ack 1' : f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : f.proto === 'udp' ? `udp ${frameLen(f) - 42}` : f.proto;
     body = `${ep(f.src, f.sport)} -> ${ep(f.dst, f.dport)}: ${what}`;
   }

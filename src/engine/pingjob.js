@@ -42,7 +42,7 @@ export function pingStep(state, job) {
   const d = state.devices[job.dev], lines = [], n = job.sent + 1;
   const put = (t, c) => { if (!job.quiet) lines.push({ t, c }); };
   const v6 = job.fam === 6;
-  const res = v6 ? transact6(state, job.dev, job.dst) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, ...(job.df ? { df: true } : {}) });
+  const res = v6 ? transact6(state, job.dev, job.dst, { seq: n }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, ...(job.df ? { df: true } : {}) });
   const addr = v6 ? fmtIp6(job.dst) : fmtIp(job.dst);
   let mine = null;
   if (!v6) { const out = lookupRoute(d, job.dst); mine = out && out.iface && out.iface.rt ? out.iface.rt.ip : null; }
