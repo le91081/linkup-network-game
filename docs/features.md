@@ -165,7 +165,7 @@
 | HSRP / GLBP 接手 | holdtime 10 秒 | Hello 3 秒、Hold 10 秒；`standby <g> timers 1 3`（或 `msec 200 msec 700`）只要設在 Active，其他台照它的 Hello 用 |
 | DHCP 租約 | 預設 1 天 | 過一半時間自動續約；伺服器連不到時，到期前繼續使用，到期後退回 169.254.x.x |
 | ARP 快取 | 主機 2 分鐘、防火牆與家用路由器 5 分鐘、Cisco 4 小時 | 逐筆計時，用到就更新；介面斷線時清掉 |
-| MAC 位址表 | 300 秒 | 交換器收到訊框才學到來源 MAC，太久沒看到就忘記；斷線或生成樹拓撲改變時清掉。不認得目的 MAC 時會把訊框送往整個 VLAN |
+| MAC 位址表 | 300 秒 | 交換器收到訊框才學到來源 MAC，太久沒看到就忘記；斷線或生成樹拓撲改變時清掉。不認得目的 MAC 時會把訊框送往整個 VLAN。HSRP / VRRP 的虛擬 MAC 由 Active 的 Hello 持續更新，換手之後馬上指到新的那一台 |
 | NAT 轉換與連線表 | ICMP 60 秒、UDP 3 – 5 分鐘、TCP 關閉後 1 – 2 分鐘 | 依設備種類不同（IOS、FortiGate、家用路由器），可以調整 |
 | IPsec 協商 | 2 秒 | 兩端設定好之後要先完成 IKE 才會 Up |
 | IPsec 金鑰壽命 | 第一階段 1 天；第二階段 IOS 1 小時、FortiGate 12 小時 | 兩端不同時取較短的，到期自動重新協商，流量不中斷 |
@@ -329,6 +329,7 @@
 - **BGP 的最佳路徑**：weight → local-preference → 自己發出的 → AS path 長短 → origin → MED（同一個鄰居 AS 才比）→ eBGP 比 iBGP 好 → 往下一站的 IGP metric → Router ID。下一站查不到 (inaccessible) 的路不能當最佳路徑。
 - **iBGP**：可以隔好幾台路由器，通常用 Loopback 建立：沒有 `update-source` 時 TCP 179 從出口介面的位址送出，對方設定的鄰居對不上就停在 Active（只要一個方向對得上就起得來）。送給 iBGP 鄰居時 AS path 與下一站都不變，邊界路由器要 `next-hop-self`；從 iBGP 學到的路不轉送給其他 iBGP 鄰居，中間沒有 BGP 的路由器會變成黑洞，要全網狀或 route reflector（反射的路帶 Originator 與 Cluster list）。iBGP 的管理距離 200，比 OSPF 大；`redistribute bgp` 預設不包含 iBGP 的路。eBGP 的 TTL 是 1，用 Loopback 建立要 `ebgp-multihop`。community 要 `send-community` 才會送出去，`no-export` 不出 AS、`no-advertise` 不送任何人；沒有 `ip bgp-community new-format` 時 IOS 印成十進位。同時接兩家 ISP 時，從 ISP-A 學到的路如果沒有過濾就送給 ISP-B，ISP-B 會把往 ISP-A 的流量丟給你（ISP 偏好客戶給的路），公司就成了兩家 ISP 之間的轉運站。
 - **Port Security**：maximum 預設 1，安全位址依序是設定的（靜態、sticky）、再來是先看到的 MAC；超過就是違規：protect 默默丟掉、restrict 丟掉並記紀錄與計次數、shutdown（預設）把埠關成 err-disabled。先打開 switchport port-security 再設 maximum，預設的 shutdown 可能已經把埠關掉了。
+- **MAC 位址表決定訊框送到哪裡**：靜態項目（`mac address-table static <MAC> vlan <n> interface <埠>`）指到別的埠時，要給那個 MAC 的訊框只送往它寫的埠（接在那裡的設備收得到，封包擷取看得到），真正的主人收不到，連單點傳送的 ARP 回覆也回不來。主機可以改網卡的 MAC（`sudo ip link set dev eth0 address <MAC>`，`ethtool -P eth0` 看燒在網卡上的那一個）：同一個 VLAN 裡兩張網卡用同一個 MAC 時，交換器只記得最後送出訊框的那一張，訊框就送給它（冒用的那一台看得到別人的流量，真的那一台收不到；誰送訊框表就指回誰）。交換器的記錄檔印 `%SW_MATM-4-MACFLAP_NOTIF: Host … is flapping between port … and port …`。同一組 HSRP / VRRP 有兩台都當 Active 時，夾在中間的交換器也會看到虛擬 MAC 在兩個埠之間跳。Port Security 指定了那個埠原本的 MAC，冒用的訊框一進來就違規。
 - **MAC 位址表的容量**：表滿了新的 MAC 學不進來，目的地不在表裡的訊框泛洪到整個 VLAN；MAC flooding 的攻擊工具送得到的每一台交換器都會被塞滿。擋住之後亂造的項目要等老化（300 秒）或 clear；學到它們的埠斷線時會立刻清掉。靜態的 MAC 不受影響。
 - **雙重標籤**：Access 埠照收標籤剛好是自己 VLAN 的訊框；Trunk 送出 Native VLAN 時不加標籤，所以外層被拿掉後，裡面那層就被對面當真。只能單向（回覆回不去）。
 - **管理存取**：FortiGate 每個介面各自決定開放 ping / HTTPS / SSH / SNMP / HTTP / Telnet。

@@ -16,7 +16,7 @@ import { fmtIp, isPrivate, parseIp, sameNet } from '../ip.js';
 import { aclRules } from '../policy.js';
 import { TR_OFF } from './core.js';
 import { PBR_HITS, PROTO_NUM, QUIET, cidrList, denyLog, fmtDur, hash, hit, ipLen, selMatch, sess, sessId, vrfOf, isVlanSw, isTrunk } from './core.js';
-import { answerMac, arpTtl, floodPorts, l2Explore, learnPath, learns, macAgeOf, macKnown, reversed } from './l2.js';
+import { answerMac, arpTtl, floodPorts, l2Explore, learnPath, learns, macAgeOf, macKnown, macTwin, reversed, staticStray } from './l2.js';
 import { arpSuppressed, evpnVrfWhy } from '../evpn.js';
 import { daiBlock } from './auth.js';
 import { findTunnel } from './tunnels.js';
@@ -455,6 +455,9 @@ function deliver(dev, inIf, pkt) {
   return no(`${dev.name} 沒有在 ${PROTO}/${pkt.dport} 提供服務（連線被拒絕）`);
 }
 
+/** MAC 位址寫成 Cisco 的 xxxx.xxxx.xxxx */
+const dotted = (mac) => String(mac || '').replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
+
 export function forward(state, ctx, startId, pkt) {
   const { log, hops } = ctx;
   let dev = state.devices[startId];
@@ -463,6 +466,7 @@ export function forward(state, ctx, startId, pkt) {
     log.push({ dev: dev.id, kind: 'drop', text: reason });
     return { ok: false, dev: dev.id, reason };
   };
+  let twinWhy = ''; // 訊框被送到另一張用同一個 MAC 的網卡那裡（見 macTwin）
   if ((state.down || {})[dev.id]) return drop(`${dev.name} 已經關機`);
   if (state.rt.rommon && state.rt.rommon[dev.id]) return drop(`${dev.name} 停在 ROMMON，沒有開機成功：${state.rt.rommon[dev.id]}`);
   if (state.rt.booting && state.rt.booting[dev.id] > 0) return drop(`${dev.name} 還在開機中（還要 ${Math.ceil(state.rt.booting[dev.id])} 秒）`);
@@ -573,7 +577,7 @@ export function forward(state, ctx, startId, pkt) {
         }
         return r;
       }
-      if (!dev.routing) return drop(`${dev.name} 收到不是給自己的封包（目的 ${fmtIp(pkt.dst)}），它不是路由器所以直接丟棄`);
+      if (!dev.routing) return drop(`${dev.name} 收到不是給自己的封包（目的 ${fmtIp(pkt.dst)}），它不是路由器所以直接丟棄${twinWhy ? '。' + twinWhy : ''}`);
       // ACI：從 iVXLAN 拆出來的封包，TTL 在進入 fabric 的那台 Leaf 已經處理過了
       if (!(inIf.bind && inIf.bind.t === 'aci') && --pkt.ttl <= 0) return drop('TTL 歸零，封包被丟棄（可能有路由迴圈）');
       if (!pkt.reply && !pkt.ack && pkt.proto !== 'esp' && !pkt.natt && !pkt.outer) ctx.l3.push({ dev: dev.id, ip: inIf.rt.ip });
@@ -982,6 +986,14 @@ export function forward(state, ctx, startId, pkt) {
     }
     const tmac = gl ? gl.mac : answerMac(tgt, nh);
     if (!needArp) known.t = state.clock; // 有流量在走，項目就會一直被確認、不會過期
+    if (needArp && !sup) {
+      // ARP 回覆是單點傳送給發問者的：回程路上有交換器用靜態項目把發問者的 MAC 指到別的埠，回覆就回不來
+      const lost = staticStray(state, reversed(tgt.path), outIf.rt.mac);
+      if (lost) {
+        const lab = (lost.sw.ports.find((p) => p.id === lost.port) || {}).label || lost.port;
+        return drop(`ARP 沒有回應：${state.devices[tgt.dev].name} 有回覆，但是 ${lost.sw.name} 的靜態項目（mac address-table static ${dotted(outIf.rt.mac)} vlan ${lost.vlan} interface ${lab}）把 ${dev.name} 的 MAC 指到 ${lab}，回覆被送往那個埠，回不到 ${dev.name}。靜態的項目不會被學到的位址蓋掉，也不會過期`);
+      }
+    }
     if (needArp) {
       cache[nh] = { mac: tmac, t: state.clock, i: outIf.id };
       if (outIf.rt.ip != null && !sup) (state.dyn.arp[tgt.dev] ||= {})[outIf.rt.ip] = { mac: outIf.rt.mac, t: state.clock, i: tgt.iface.id }; // 被問的那一方也順便記下發問者
@@ -997,6 +1009,20 @@ export function forward(state, ctx, startId, pkt) {
     if (cands.length > 1 && !dai && !gl) {
       log.push({ dev: dev.id, kind: 'info', text: `注意：這個網段上有 ${cands.length} 台設備都聲稱自己是 ${fmtIp(nh)}（IP 衝突或 ARP 欺騙），封包被送往最先回應的 ${state.devices[tgt.dev].name}` });
     }
+    // 對方的 MAC 和自己的一樣（有一邊是改過的）：訊框的來源和目的 MAC 相同，交換器認為目的地就在進來的那個埠，不轉送
+    if (tmac === outIf.rt.mac && tgt.iface !== outIf && (outIf.hwaddr || tgt.iface.hwaddr) && tgt.path.length > 1 && learns(state.devices[tgt.path[0].to])) {
+      return drop(`${dev.name} 和 ${state.devices[tgt.dev].name} 用的是同一個 MAC 位址（${tmac}）：送出去的訊框來源和目的 MAC 一樣，${state.devices[tgt.path[0].to].name} 剛從進來的埠學到這個 MAC，認為目的地就在同一個埠，不會往別的埠送`);
+    }
+    // 同一個廣播網域裡有另一張網卡用同一個 MAC：交換器的 MAC 位址表記的是「最後送出訊框的那一張」在哪個埠
+    const tw = !gl && !dai ? macTwin(state, dev, outIf, eps, tgt, tmac) : null;
+    if (tw) {
+      const real = state.devices[tgt.dev], other = state.devices[tw.twin.dev], pl = (tw.sw.ports.find((p) => p.id === tw.e.port) || {}).label || tw.e.port;
+      log.push({ dev: tw.sw.id, kind: 'info', text: `${tw.sw.name} 的 MAC 位址表：${tmac} 在 ${pl}（${Math.max(0, Math.floor(state.clock - tw.e.t))} 秒前從那個埠收到這個來源 MAC 的訊框）。${other.name} 的網卡用了和 ${real.name} 一樣的 MAC 位址，而且比較晚送出訊框：要給 ${real.name} 的訊框被送到 ${other.name} 那裡` });
+      twinWhy = `這個訊框本來是要給 ${real.name} 的：${other.name} 的網卡用了和它一樣的 MAC 位址（${tmac}），${tw.sw.name} 的 MAC 位址表現在把這個 MAC 指到 ${pl}（最後送出訊框的那一張）`;
+      tgt = tw.twin;
+    } else twinWhy = '';
+    // 靜態項目把目的 MAC 指到別的埠：訊框走到那一台交換器就被送錯地方
+    const stray = staticStray(state, tgt.path, tmac);
     let giant = null;
     {
       // h.over：這一段是 VXLAN 的 underlay，外層多了 50 位元組（裡面 1500 的封包在這裡是 1550）
@@ -1019,7 +1045,8 @@ export function forward(state, ctx, startId, pkt) {
         if (size > lim) { giant = { k, lim, to, size, port: out || h.toPort, ...(out ? { egress: true } : {}), ...(size > len ? { vx: true } : {}) }; break; }
       }
     }
-    const path = giant ? tgt.path.slice(0, giant.k + 1) : tgt.path;
+    const astray = stray && (!giant || stray.n <= giant.k) ? stray : null;
+    const path = astray ? tgt.path.slice(0, astray.n) : giant ? tgt.path.slice(0, giant.k + 1) : tgt.path;
     const names = [dev.name, ...path.map((h) => state.devices[h.to].name)];
     const tags = [...new Set(path.map((h) => h.tag).filter((t) => t != null))];
     log.push({
@@ -1059,6 +1086,18 @@ export function forward(state, ctx, startId, pkt) {
         }, leak);
       }
     });
+    if (astray) {
+      const sw = astray.sw, lab = (pid) => (sw.ports.find((p) => p.id === pid) || {}).label || pid;
+      const l = state.rt.links[sw.id + ':' + astray.port], nb = l ? state.devices[l.dev] : null;
+      if (l) {
+        const hop = { cable: l.cable, from: sw.id, fromPort: astray.port, to: l.dev, toPort: l.port, tag: null };
+        hops.push({ ...hop, reply: pkt.reply, proto: pkt.proto });
+        if (!QUIET) onHop(state, hop, { proto: pkt.proto, smac: outIf.rt.mac, dmac: tmac, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, ttl: pkt.ttl, reply: !!pkt.reply }, null);
+      }
+      const reason = `${sw.name} 的靜態項目（mac address-table static ${dotted(tmac)} vlan ${astray.vlan} interface ${lab(astray.port)}）說 ${tmac} 在 ${lab(astray.port)}：訊框只送往那個埠${nb ? `（${nb.name} 收到，發現不是給自己的就丟掉）` : '（那個埠沒有連線）'}，到不了在 ${lab(tgt.path[astray.n].fromPort)} 那一側的 ${state.devices[tgt.dev].name}。靜態的項目不會被學到的位址蓋掉，也不會過期：設備換了埠，項目要跟著改`;
+      log.push({ dev: sw.id, kind: 'drop', text: reason });
+      return { ok: false, dev: sw.id, reason, l2: true };
+    }
     if (giant) {
       // 第二層的設備不會回 ICMP：送的人只會一直等到逾時
       if (!QUIET) countGiant(state, giant.to.id, giant.port);

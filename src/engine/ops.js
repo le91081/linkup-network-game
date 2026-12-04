@@ -739,6 +739,19 @@ function diffDevice(state, d, a, b) {
     if (v.proto === 'hsrp') ev(5, 'HSRP-5-STATECHANGE', `${longIf(ifLabel(id))} Grp ${g} state ${HSRP_CAP[was]} -> ${HSRP_CAP[st]}`);
     else ev(6, 'VRRP-6-STATECHANGE', `${ifLabel(id)} Grp ${g} state ${CAP[was]} -> ${CAP[st]}`);
   }
+  // MAC 在兩個埠之間跳：每 30 秒最多印一次
+  const flaps = (state.dyn.flap || {})[d.id];
+  if (flaps) {
+    for (const [k, f] of Object.entries(flaps)) {
+      if (state.clock - f.t > 120) { delete flaps[k]; continue; }
+      if (f.logged != null && (f.t <= f.logged || f.t - f.logged < 30)) continue;
+      f.logged = f.t;
+      const cut = k.indexOf('|'), vlan = k.slice(0, cut) === 'u' ? 1 : +k.slice(0, cut), mac = k.slice(cut + 1).replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
+      const lab = (pid) => (d.ports.find((p) => p.id === pid) || {}).label || pid;
+      ev(4, 'SW_MATM-4-MACFLAP_NOTIF', `Host ${mac} in vlan ${vlan} is flapping between port ${lab(f.a)} and port ${lab(f.b)}`);
+    }
+    if (!Object.keys(flaps).length) delete state.dyn.flap[d.id];
+  }
   // FHRP 的驗證對不上：對方的 Hello 被丟掉（每一個對方第一次出現時記一筆；真的設備會一直重複印）
   for (const [id, list] of Object.entries(b.vbad || {})) {
     const was = (a.vbad || {})[id] || [];

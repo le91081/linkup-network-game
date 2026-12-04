@@ -8,7 +8,7 @@
 
 - 無損乙太網路是「算結果」的模型，不是一個一個封包排隊：丟封包的流固定剩下理想速率的 25%、只有 ECN 沒有 PFC 是 70%、ECN 與 PFC 都有是 98%；只靠 PFC 時，被拖慢的流降到和塞住的那一條一樣快。pause 的次數、丟棄與 ECN 標記的數量是依超出的流量估的，用來看「有沒有、在哪裡」，不是實際設備會出現的數字。沒有模擬緩衝區的大小（headroom、xoff 的門檻）、PFC 的死結、DCQCN 的參數、CNP 走哪一個佇列；PFC watchdog 沒有自動恢復的計時。Nexus 之間的 DCBX 只看兩邊有沒有 no-drop 的類別；伺服器一律不跑 DCBX。
 - GPU 伺服器的 BMC 在模擬裡是主機的一張網路卡（真的 BMC 是主機板上獨立的一台小電腦，有自己的作業系統與路由表）。
-- MAC 位址表會學習、過期與泛洪，但實際的轉送路徑仍然由拓撲算出，所以不會出現「表裡的項目指到錯的埠」這種狀況。
+- MAC 位址表會學習、過期與泛洪。訊框「照表送錯地方」只做了兩種情況：靜態項目（`mac address-table static`）指到別的埠，以及同一個 VLAN 裡兩張網卡用同一個 MAC（其中一張是 `ip link set … address` 改的），這時候由兩條路分岔的那一台交換器的表決定送給誰。其他情況（設備換了埠、閘道換手、VM 搬家、無線漫遊）一律當作新的位置馬上被學到（真的設備一上線就會送 gratuitous ARP 之類的訊框），不會被舊的項目卡住。冒用別人 MAC 的主機收到訊框之後只會丟掉，不會幫忙轉送回去。MAC flapping 的記錄同一個 MAC 每 30 秒最多一筆（要一分鐘內換過去又換回來才算），非網管型交換器沒有記錄檔，Nexus 印的也是 IOS 的 `%SW_MATM-4-MACFLAP_NOTIF`。HSRP / VRRP 的虛擬 MAC 由 Active 的 Hello 持續更新（GLBP 的虛擬 MAC 沒有）；其他設備的 MAC 還是要有流量經過才學得到。主機的 MAC 只能在終端機改（`sudo ip link set dev eth0 address …`），設定畫面只顯示「改過」。
 - 電腦與伺服器一律是 Linux（Ubuntu 風格的 bash、iproute2、NetworkManager、systemd-resolved），沒有 Windows 與 macOS 的主機。DHCP 要不到位址時主機會自己編一個 169.254.x.x（IPv4 link-local，Windows 叫 APIPA；一般的 Linux 要開 `ipv4.link-local` 才會這樣做）。`ping` 預設送 4 個就停（真的要按 Ctrl-C）。`nslookup`、`dig` 直接問伺服器（相當於 `/etc/resolv.conf` 指向真正的伺服器，而不是 127.0.0.53 的 stub）。
 - 網際網路裡的那幾站（traceroute 的 100.64.x.x 與 `* * *`）是依目的位址固定算出來的，只是讓「不是一站就到」看得出來，不是真的路由；網際網路上的主機一律當成 TTL 從 64 開始。
 - 只有 SSH / Telnet 是長時間保持的連線；ping、curl、iperf3 建立之後就結束了。

@@ -16,7 +16,7 @@ import { recompute6 } from './sim6.js';
 import { setCdpCheck } from './qos.js';
 import { slaTick, trackTick } from './track.js';
 import { syncVsw } from './virt.js';
-import { acquire, computeEigrp6, computeRipng, leaseLen, prepVrrp, putLease, relayPass, routesAll } from './sim/l3.js';
+import { acquire, computeEigrp6, computeRipng, fhrpAnnounce, leaseLen, prepVrrp, putLease, relayPass, routesAll } from './sim/l3.js';
 import { capwapTick, prepWifi, wlcVlans } from './sim/wifi.js';
 import { computeAuth } from './sim/auth.js';
 import { dnsList, hash, ifaceMac, isVlanSw, vrfOf } from './sim/core.js';
@@ -362,5 +362,6 @@ function computePass(state, auth) {
       else state.dyn.ct[d.id] = ct.filter((e) => now - e.t < sessionTtl(d, e));
     }
   }
+  fhrpAnnounce(state);
   return state;
 }

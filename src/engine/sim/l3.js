@@ -13,7 +13,16 @@ import { fmtIp, netOf, parseIp, parseMask, sameNet } from '../ip.js';
 import { logEvent } from '../ops.js';
 import { buildWave } from './forward.js';
 import { NULL0, cmp, dnsList, hash, isVlanSw, vrfOf } from './core.js';
-import { hostDomain, l2Explore, learnPath, reversed } from './l2.js';
+import { fhrpMac, hostDomain, l2Explore, learnPath, reversed } from './l2.js';
+
+/**
+ * HSRP Active / VRRP Master 定期送的 Hello 用虛擬 MAC 當來源：整個 VLAN 的交換器都從往它的那個埠學到虛擬 MAC
+ * （換手之後馬上改指到新的那一台）。兩台都當 Active 的話，虛擬 MAC 就在兩個埠之間跳（%SW_MATM-4-MACFLAP_NOTIF）。
+ * 要在這一輪的 MAC 位址表清理（斷線、拓撲改變）之後才做：清掉之後下一個 Hello 馬上又學回來
+ */
+export function fhrpAnnounce(state) {
+  for (const a of state.rt.vmacs || []) { const done = new Set(); for (const e of a.eps) learnPath(state, e.path, a.mac, done); }
+}
 import { transact } from './transact.js';
 import { greLines, greReach, greRecursion, isTun, nhrpRoutes, tunIfaces } from './gre.js';
 import { prepTunnels } from './tunnels.js';
@@ -238,6 +247,7 @@ export function relayPass(state, old) {
 
 export function prepVrrp(state) {
   const dyn = state.dyn, now = state.clock;
+  state.rt.vmacs = [];
   const c = [];
   for (const d of Object.values(state.devices)) {
     for (const i of d.ifaces) {
@@ -260,7 +270,8 @@ export function prepVrrp(state) {
   const better = (a, b) => cmp(a.k, b.k) > 0;
   for (const x of c) {
     // 同一個廣播網域裡、同一個協定與群組號碼的才是同一組（VRRP 和 HSRP 彼此聽不懂，群組號碼不同也各做各的）
-    const seen = l2Explore(state, x.d.id, x.i).map((e) => c.find((y) => y.i === e.iface)).filter(Boolean);
+    const eps = l2Explore(state, x.d.id, x.i);
+    const seen = eps.map((e) => c.find((y) => y.i === e.iface)).filter(Boolean);
     // 同一組、但是驗證對不上的：對方的 Hello 一律丟掉，等於聽不到（兩台都當 Active）。VRRP 的通告間隔不一樣也是丟掉，除非有一邊設了 timers learn
     const same = seen.filter((y) => y.proto === x.proto && y.grp === x.grp && y.vip === x.vip);
     const tmOk = (y) => x.proto !== 'vrrp' || y.tm.hello === x.tm.hello || x.learn || y.learn;
@@ -301,7 +312,10 @@ export function prepVrrp(state) {
       members: peers.map((p) => [p.d.id, p.i.id]), odd: odd ? { dev: odd.d.id, proto: odd.proto, grp: odd.grp } : null,
       hello: st === 'master' ? x.tm.hello : tm.hello, hold: x.hold, ...(st !== 'master' && !x.own && rec.tm && (tm.hello !== x.tm.hello || tm.hold !== x.tm.hold) ? { learned: true } : {}), auth: fhrpAuth(x.d, x.i.vrrp),
       ...(badAuth.length ? { badAuth: badAuth.map((p) => ({ dev: p.d.id, ip: p.i.rt.ip })) } : {}), ...(badTimer.length ? { badTimer: badTimer.map((p) => ({ dev: p.d.id, ip: p.i.rt.ip, adv: p.tm.hello })) } : {}) };
-    if (st === 'master' && x.proto !== 'glbp') x.i.rt.vips.push(x.vip);
+    if (st === 'master' && x.proto !== 'glbp') {
+      x.i.rt.vips.push(x.vip);
+      state.rt.vmacs.push({ mac: fhrpMac(x.i.vrrp), eps }); // 見 fhrpAnnounce
+    }
   }
   // 這一輪有人接手了：整組的「聽不到 Master」計時歸零（下次 Master 消失才從頭計時）
   for (const x of c) if ([x, ...(x.peers || [])].some((p) => dyn.vrrp[p.key].state === 'master')) dyn.vrrp[x.key].lost = null;

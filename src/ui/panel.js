@@ -195,7 +195,7 @@ function ifaceCard(ctx, i, o = {}) {
 const macLine = (ctx, i) => ctx.live(() => h('div', {
   class: 'macline', title: '點一下複製',
   onclick: () => navigator.clipboard?.writeText(i.rt.mac).then(() => toast('已複製 MAC：' + i.rt.mac), () => {}),
-}, h('span', { text: 'MAC 位址' }), h('b', { class: 'mono', text: i.rt.mac })));
+}, h('span', { text: 'MAC 位址' }), h('b', { class: 'mono', text: i.rt.mac }), i.hwaddr ? h('em', { class: 'chip tiny warn', title: '用 ip link set … address 改過，不是燒在網卡上的那一個', text: '改過' }) : null));
 
 // ───────────────────────── 各類設備的分頁 ─────────────────────────
 

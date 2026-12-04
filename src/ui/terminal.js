@@ -1,7 +1,7 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
-import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, unreachOf } from '../engine/sim.js';
+import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, unreachOf, ifaceMac } from '../engine/sim.js';
 import { rttSamples, ispRows } from '../engine/latency.js';
 import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
@@ -61,6 +61,7 @@ const HELP = [
   '  ip route                路由表與預設閘道（ip route get <位址> 看實際走哪一條；收到 ICMP Redirect 的標 <redirected>）',
   '  ip neigh                鄰居表，也就是 ARP 快取：IP 對應到哪個 MAC（sudo ip neigh flush all 清掉）',
   '  ip -s link              網卡收送了多少封包、有沒有錯誤（sudo ip link set eth0 mtu 9000 改 MTU；ip maddr 看加入的群播群組）',
+  '  sudo ip link set dev eth0 address <MAC>   改網卡用的 MAC 位址（ethtool -P eth0 看燒在網卡上的那一個）',
   '  ethtool eth0            速率、雙工、有沒有連線（ethtool -S eth0 看錯誤的計數器）',
   '  nmcli device show       每張網卡的位址、閘道、DNS、DHCP 伺服器與租約一次看完',
   '  nmcli connection show [eth0]   連線設定；sudo nmcli connection modify eth0 ipv4.method manual ipv4.addresses <IP/長度> ipv4.gateway <閘道> → sudo nmcli connection up eth0',
@@ -647,8 +648,20 @@ export function buildTerminal(ctx, body) {
       // ip link set eth0 mtu 9000
       const name = argv[2] === 'dev' ? argv[3] : argv[2], i = ifOf(name || '');
       const k = argv.indexOf('mtu'), v = k > 0 ? +argv[k + 1] : NaN;
+      const ka = argv.findIndex((a, n) => n > 2 && a.length >= 4 && 'address'.startsWith(a));
       if (!i) { print(`Cannot find device "${name || ''}"`, 'bad'); return; }
-      if (k < 0) { print('用法：sudo ip link set <介面> mtu <68-9000>', 'warn'); return; }
+      if (ka > 0) {
+        // ip link set dev eth0 address aa:bb:cc:dd:ee:ff：改網卡用的 MAC。燒在網卡上的那一個還在（ethtool -P），設回去就復原
+        const m = String(argv[ka + 1] || '').toLowerCase();
+        if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(m)) { print(`Error: "${argv[ka + 1] || ''}" is invalid lladdr.`, 'bad'); return; }
+        if (!sudo) { needRoot('改網卡的設定'); return; }
+        // 第一個位元組的最低位元是 1 = 群播位址，不能當網卡自己的位址
+        if ((parseInt(m.slice(0, 2), 16) & 1) || m === '00:00:00:00:00:00') { print('RTNETLINK answers: Cannot assign requested address', 'bad'); return; }
+        if (m === permMac(i)) delete i.hwaddr; else i.hwaddr = m;
+        ctx.commit(true);
+        return;
+      }
+      if (k < 0) { print('用法：sudo ip link set <介面> mtu <68-9000>，或 sudo ip link set dev <介面> address <MAC>', 'warn'); return; }
       if (!sudo) { needRoot('改網卡的設定'); return; }
       if (!(v >= 68 && v <= (jumboCapable(dev) && i.bind.t !== 'wlan' ? 9000 : 1500))) { print('Error: mtu greater than device maximum.', 'bad'); return; }
       if (v === 1500) delete i.mtu; else i.mtu = v;
@@ -760,7 +773,7 @@ export function buildTerminal(ctx, body) {
       if (!shown.includes(i)) continue;
       const rt = i.rt || {}, up = !!rt.link, v6 = v6Of(i), wl = i.bind.t === 'wlan';
       print(`${n}: ${i.id}: <${flagsOf(up)}> mtu ${ipMtu(st(), dev, i)} qdisc ${wl ? 'noqueue' : 'fq_codel'} state ${up ? 'UP' : 'DOWN'} group default qlen 1000`, up ? 'pre' : 'warn');
-      print(`    link/ether ${String(rt.mac || '').toLowerCase()} brd ff:ff:ff:ff:ff:ff`, 'pre');
+      print(`    link/ether ${String(rt.mac || '').toLowerCase()} brd ff:ff:ff:ff:ff:ff${i.hwaddr ? ' permaddr ' + permMac(i) : ''}`, 'pre');
       if (stats && i.bind.port) {
         const x = counters(st(), dev.id, i.bind.port), rxErr = x.crc + x.runts + (x.giants || 0);
         print('    RX:  bytes packets errors dropped  missed   mcast', 'pre');
@@ -811,8 +824,17 @@ export function buildTerminal(ctx, body) {
     for (const x of notes) print('  ↳ ' + x, 'hint');
   }
 
+  /** 燒在網卡上的 MAC（ip link set … address 改的是另外一個） */
+  function permMac(i) { return String(ifaceMac(dev, { ...i, hwaddr: null }) || '').toLowerCase(); }
   /** ethtool eth0：速率、雙工、有沒有連線；ethtool -S eth0：網卡的計數器 */
   function ethtool(args, sudo) {
+    if (args[0] === '-P' || args[0] === '--show-permaddr') {
+      const pi = args[1] && ifOf(args[1]);
+      if (!pi) { print('ethtool: bad command line argument(s)', 'bad'); print('  ↳ 用法：ethtool -P eth0', 'hint'); return; }
+      print(`Permanent address: ${permMac(pi)}`, 'pre');
+      if (pi.hwaddr) print(`  ↳ 現在用的是 ${pi.hwaddr}（ip link set 改的）。sudo ip link set dev ${pi.id} address ${permMac(pi)} 改回來`, 'hint');
+      return;
+    }
     // FEC：ethtool --show-fec <網路卡>、sudo ethtool --set-fec <網路卡> encoding auto | off | rs | baser
     if (args[0] === '--show-fec' || args[0] === '--set-fec') {
       const fi = args[1] && ifOf(args[1]);

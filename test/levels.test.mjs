@@ -10715,6 +10715,110 @@ console.log('\nFHRP 的驗證與計時器（standby / vrrp / glbp 的 authentica
   }
 }
 
+console.log('\nMAC 位址表決定訊框送到哪裡（靜態項目指錯埠、兩張網卡同一個 MAC、MAC flapping）');
+{
+  const wire = await import('../src/engine/wire.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { macRows, ifaceMac } = await import('../src/engine/sim.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const cli = (s, id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) { const r = iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); if (r.changed) settle(s); } return out.join('\n'); }; };
+  const start = (id) => { const lv = LEVELS.find((x) => x.id === id), s = lv.setup(); lv.solve(s); settle(s); return s; };
+  const logs = (s, id) => ((s.dyn.log || {})[id] || []).map((e) => e.line).join('\n');
+  const dot = (m) => m.replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
+  const ipOf = (s, id) => s.devices[id].ifaces[0].rt.ip, macOf = (s, id) => s.devices[id].ifaces[0].rt.mac;
+  const ping = (s, a, b) => transact(s, a, { proto: 'icmp', dst: ipOf(s, b) });
+  const where = (s, sw, mac) => (macRows(s, s.devices[sw]).find((r) => r.mac === mac) || {}).label;
+
+  // ── 靜態項目指到別的埠（一台交換器：PC-A Gi0/2、PC-B Gi0/5、印表機 Gi0/6）──
+  {
+    const s = start('l174'), SW = cli(s, 'sw'), b = macOf(s, 'pc-b');
+    ok(ping(s, 'pc-a', 'pc-b').ok && where(s, 'sw', b) === 'Gi0/5', '平常：交換器從 Gi0/5 學到 PC-B 的 MAC，PC-A ping 得到 PC-B');
+    SW('enable', 'configure terminal', `mac address-table static ${dot(b)} vlan 1 interface Gi0/6`, 'end');
+    wire.setCapture(s, 'prn', true);
+    const r1 = ping(s, 'pc-a', 'pc-b'), got = wire.captureOf(s, 'prn').frames;
+    ok(!r1.ok && /靜態項目（mac address-table static \S+ vlan 1 interface Gi0\/6）/.test(r1.reason) && /印表機 收到，發現不是給自己的就丟掉/.test(r1.reason) && /到不了在 Gi0\/5 那一側的 PC-B/.test(r1.reason),
+      '靜態項目把 PC-B 的 MAC 指到印表機的埠：要給 PC-B 的訊框只送往 Gi0/6，到不了 PC-B（說明裡寫出是哪一筆靜態項目）');
+    ok(got.length === 1 && got[0].dmac === b && got[0].dst === ipOf(s, 'pc-b') && where(s, 'sw', b) === 'Gi0/6' && macRows(s, s.devices.sw).find((r) => r.mac === b).type === 'STATIC',
+      '那個訊框真的從 Gi0/6 送出去了：印表機的封包擷取看得到（目的 MAC 是 PC-B 的）；show mac address-table 是 STATIC Gi0/6');
+    const r2 = ping(s, 'pc-b', 'pc-a');
+    ok(!r2.ok && /^回程失敗/.test(r2.reason) && /靜態項目/.test(r2.reason), 'PC-B 自己送得出去（PC-A 收到了），但是回程的訊框一樣被送錯埠');
+    advance(s, 200);
+    const r3 = ping(s, 'pc-b', 'pc-a');
+    ok(!r3.ok && /^ARP 沒有回應：PC-A 有回覆/.test(r3.reason) && /把 PC-B 的 MAC 指到 Gi0\/6/.test(r3.reason), 'ARP 快取過期之後：PC-A 的 ARP 回覆（單點傳送給 PC-B）也被送錯埠，PC-B 連 ARP 都問不到');
+    ok(ping(s, 'pc-a', 'nas').ok && ping(s, 'prn', 'pc-a').ok, '其他設備不受影響');
+    SW('configure terminal', `no mac address-table static ${dot(b)} vlan 1`, 'end');
+    ok(ping(s, 'pc-a', 'pc-b').ok && ping(s, 'pc-b', 'pc-a').ok && where(s, 'sw', b) === 'Gi0/5', '拿掉靜態項目：重新學到 Gi0/5，恢復正常');
+    // 指到對的埠就沒事
+    SW('configure terminal', `mac address-table static ${dot(b)} vlan 1 interface Gi0/5`, 'end');
+    ok(ping(s, 'pc-a', 'pc-b').ok, '靜態項目指到真正接著它的埠：正常');
+  }
+
+  // ── 兩張網卡用同一個 MAC（兩台交換器：SW-1F 的 Gi0/1 業務、Gi0/2 研發，Gi0/9 是往 SW-2F 的 Trunk）──
+  {
+    const s = start('l07'), victim = macOf(s, 'pc-s2'), burned = macOf(s, 'pc-r1'), atk = s.devices['pc-r1'].ifaces[0];
+    atk.hwaddr = victim;
+    settle(s);
+    ok(macOf(s, 'pc-r1') === victim && ifaceMac(s.devices['pc-r1'], { ...atk, hwaddr: null }) === burned && ping(s, 'pc-r1', 'pc-r2').ok && ping(s, 'pc-s1', 'pc-s2').ok,
+      'ip link set … address 改的 MAC 立刻生效（燒在網卡上的那一個還查得到）；和另一個 VLAN 的電腦撞 MAC 不會怎樣：MAC 位址表是每一個 VLAN 各一份');
+    // 研發那台搬進業務的 VLAN 10
+    cli(s, 'sw1')('enable', 'configure terminal', 'interface Gi0/2', 'switchport access vlan 10', 'end');
+    Object.assign(atk, { ip: '192.168.10.66', mask: '255.255.255.0' });
+    settle(s);
+    ok(ping(s, 'pc-s1', 'pc-s2').ok && where(s, 'sw1', victim) === 'Gi0/9', '同一個 VLAN 裡有兩張網卡用同一個 MAC：冒用的那一台還沒送過訊框，表指著真的那一台（Gi0/9），一切正常');
+    ok(ping(s, 'pc-r1', 'pc-s1').ok && where(s, 'sw1', victim) === 'Gi0/2', '冒用的那一台一送訊框，SW-1F 就把這個 MAC 改指到它的埠 Gi0/2');
+    wire.setCapture(s, 'pc-r1', true);
+    const r = ping(s, 'pc-s1', 'pc-s2'), cap = wire.captureOf(s, 'pc-r1').frames;
+    ok(!r.ok && /收到不是給自己的封包（目的 192\.168\.10\.12）/.test(r.reason) && /用了和它一樣的 MAC 位址/.test(r.reason) && /SW-1F 的 MAC 位址表現在把這個 MAC 指到 Gi0\/2/.test(r.reason),
+      '這時候要給 2F 業務的訊框被送到冒用的那一台：它發現 IP 不是自己的就丟掉，真的那一台收不到');
+    ok(cap.length === 1 && cap[0].dst === ipOf(s, 'pc-s2') && cap[0].src === ipOf(s, 'pc-s1'), '冒用的那一台開封包擷取，看得到別人要給 2F 業務的封包');
+    ok(ping(s, 'pc-s2', 'pc-s1').ok && where(s, 'sw1', victim) === 'Gi0/9' && ping(s, 'pc-s1', 'pc-s2').ok, '真的那一台一送訊框，表又指回 Gi0/9：誰最後送，訊框就給誰');
+    const self = ping(s, 'pc-r1', 'pc-s2');
+    ok(!self.ok && /用的是同一個 MAC 位址/.test(self.reason) && /來源和目的 MAC 一樣/.test(self.reason), '冒用的那一台 ping 真的那一台：來源和目的 MAC 一樣，交換器不會把訊框送回進來的埠');
+    advance(s, 1);
+    ok(/%SW_MATM-4-MACFLAP_NOTIF: Host \S+ in vlan 10 is flapping between port Gi0\/(2|9) and port Gi0\/(2|9)/.test(logs(s, 'sw1')) && /MACFLAP_NOTIF: Host \S+ in vlan 10 is flapping between port Gi0\/(1|9) and port Gi0\/(1|9)/.test(logs(s, 'sw2')),
+      '兩台交換器的記錄檔都印 %SW_MATM-4-MACFLAP_NOTIF：這個 MAC 在兩個埠之間跳');
+    const n1 = (logs(s, 'sw1').match(/MACFLAP/g) || []).length;
+    for (let k = 0; k < 6; k++) { ping(s, 'pc-r1', 'pc-s1'); ping(s, 'pc-s2', 'pc-s1'); advance(s, 2); }
+    ok((logs(s, 'sw1').match(/MACFLAP/g) || []).length === n1, '一直在跳的時候，同一個 MAC 30 秒內只印一次');
+    // Port Security：研發那個埠只准原本的 MAC
+    cli(s, 'sw1')('configure terminal', 'interface Gi0/2', 'switchport mode access', 'switchport port-security', `switchport port-security mac-address ${dot(burned)}`, 'end');
+    const p = ping(s, 'pc-r1', 'pc-s1');
+    ok(!p.ok && /Port Security/.test(p.reason) && ping(s, 'pc-s1', 'pc-s2').ok, 'Port Security 指定了那個埠原本的 MAC：冒用別人 MAC 的訊框一進來就違規，埠被關掉，真的那一台不再受影響');
+    delete atk.hwaddr;
+    settle(s);
+    ok(macOf(s, 'pc-r1') === burned, '把 MAC 改回燒在網卡上的那一個：回到原本的位址');
+  }
+
+  // ── 一台電腦換了埠（沒有重複的 MAC）：不會被舊的項目卡住 ──
+  {
+    const s = start('l174'), b = macOf(s, 'pc-b');
+    ping(s, 'pc-a', 'pc-b');
+    const c = s.cables.find((x) => (x.a.dev === 'pc-b' || x.b.dev === 'pc-b')), end = c.a.dev === 'sw' ? c.a : c.b;
+    end.port = 'Gi0/7';
+    settle(s);
+    ok(ping(s, 'pc-a', 'pc-b').ok && where(s, 'sw', b) === 'Gi0/7' && !/MACFLAP/.test(logs(s, 'sw')), 'PC-B 改接到 Gi0/7：舊的埠一斷線項目就清掉，重新學到新的埠，只搬一次不算 flapping');
+  }
+
+  // ── FHRP 的虛擬 MAC：Active 的 Hello 用它當來源；兩台都當 Active 時，中間的交換器看到它在兩個埠之間跳 ──
+  {
+    const s = start('l183'), vmac = '00:00:0c:07:ac:0a';
+    ok(where(s, 'asw1', vmac) === 'Gi0/9' && where(s, 'dsw2', vmac) != null, 'HSRP 的虛擬 MAC 不用等到有人送流量：Active 定期送的 Hello 就讓整個 VLAN 的交換器學到它（ASW-1 在往 DSW-1 的上行）');
+    // 兩台核心之間的直連斷掉，只剩經過 ASW-1 的那條路
+    cli(s, 'dsw1')('enable', 'configure terminal', 'interface Gi1/0/21', 'shutdown', 'interface Gi1/0/22', 'shutdown', 'end');
+    const v = (id) => s.devices[id].ifaces.find((i) => i.id === 'vlan10').rt.vrrp.state;
+    ok(v('dsw1') === 'master' && v('dsw2') === 'backup' && where(s, 'asw1', vmac) === 'Gi0/9' && !/MACFLAP/.test(logs(s, 'asw1')), '核心之間的直連斷了：HSRP 的 Hello 改走 ASW-1，還是一台 Active 一台 Standby');
+    cli(s, 'dsw1')('configure terminal', 'interface Vlan10', 'standby 10 authentication md5 key-string OnlyHere', 'end');
+    advance(s, 3);
+    advance(s, 3);
+    ok(v('dsw1') === 'master' && v('dsw2') === 'master' && /%SW_MATM-4-MACFLAP_NOTIF: Host 0000\.0c07\.ac0a in vlan 10 is flapping between port Gi0\/(9|10) and port Gi0\/(9|10)/.test(logs(s, 'asw1')),
+      '驗證對不上、兩台都當 Active：ASW-1 從兩條上行輪流收到同一個虛擬 MAC，印 %SW_MATM-4-MACFLAP_NOTIF（現場通常就是從這一行發現的）');
+    s.down = { dsw1: true };
+    settle(s);
+    ok(where(s, 'asw1', vmac) === 'Gi0/10', 'DSW-1 關機：虛擬 MAC 只剩 DSW-2 在送，ASW-1 的表指到 Gi0/10');
+  }
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

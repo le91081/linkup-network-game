@@ -328,13 +328,63 @@ export const MAC_AGE = 300;
 export const macAgeOf = (d) => (d.sw && +d.sw.macAge > 0 ? +d.sw.macAge : MAC_AGE);
 export const learns = (d) => !!d && !!d.sw && d.sw.mode !== 'hub'; // Hub 不看位址，什麼都不學
 
+/** 同一個邏輯埠：同一個埠，或同一條 EtherChannel 的成員 */
+export const sameLag = (d, a, b) => a === b || (!!d.sw && +((d.sw.ports[a] || {}).lag) > 0 && +(d.sw.ports[a] || {}).lag === +((d.sw.ports[b] || {}).lag));
+const FLAP_WIN = 60; // 一分鐘內同一個 MAC 換了埠又換回去：在兩個埠之間跳 (MAC flapping)
+const flapPort = (d, p) => p !== 'wlan' && !/^nve/.test(String(p)) && !!d.ports.some((x) => x.id === p);
+
 function macLearn(state, d, key, mac, port) {
   if (!learns(d) || !mac) return;
   if (d.sw && d.sw.mode === 'vlan' && staticMac(d, key === 'u' ? 1 : key, mac)) return; // 靜態的項目不會被動態學習蓋掉（MAC 偽造也搬不走它）
   const tbl = (state.dyn.mac[d.id] ||= {}), k = key + '|' + mac;
   // 表被 MAC flooding 塞滿了：已經在表裡的照樣更新時間，新的 MAC 學不進來
   if (!tbl[k] && camFull(state, d, macAgeOf(d))) return;
-  tbl[k] = { port, t: state.clock };
+  const old = tbl[k], now = state.clock, e = { port, t: now };
+  if (old && old.mv) e.mv = old.mv;
+  if (old && old.port !== port && now - old.t < macAgeOf(d) && !sameLag(d, old.port, port) && flapPort(d, old.port) && flapPort(d, port)
+    && d.kind !== 'hypervisor' && mac !== d.anycastMac) {
+    // 同一個來源 MAC 從另一個埠進來：表改指到新的埠。短時間內來回換 = 兩張網卡用同一個 MAC、有迴圈，或同一組 FHRP 有兩台都當 Active
+    const n = old.mv && now - old.mv.t < FLAP_WIN ? old.mv.n + 1 : 1;
+    e.mv = { from: old.port, t: now, n };
+    if (n >= 2) { const f = ((state.dyn.flap ||= {})[d.id] ||= {}); f[k] = { a: old.port, b: port, t: now, n, ...(f[k] && f[k].logged != null ? { logged: f[k].logged } : {}) }; }
+  }
+  tbl[k] = e;
+}
+
+/**
+ * 同一個廣播網域裡另一張網卡用了同一個 MAC（ip link set … address 改的）：訊框送到誰那裡，由兩條路分岔的那台交換器的 MAC 位址表決定
+ * （表裡記的是「最後一次從哪個埠收到這個來源 MAC」）。回傳 { twin, sw, e }：這個訊框會被送到 twin 那裡；送得到原本的對象就回傳 null
+ */
+export function macTwin(state, dev, outIf, eps, tgt, tmac) {
+  if (!tgt || !tgt.path || !tgt.path.length || tgt.path.some((h) => h.vx || h.wifi)) return null;
+  const twin = eps.find((x) => x.iface !== tgt.iface && x.iface.rt && x.iface.rt.mac === tmac && (x.iface.hwaddr || tgt.iface.hwaddr) && x.path.length && !x.path.some((h) => h.vx || h.wifi));
+  if (!twin) return null;
+  let k = 0;
+  while (k < tgt.path.length && k < twin.path.length && tgt.path[k].cable === twin.path[k].cable && tgt.path[k].to === twin.path[k].to) k++;
+  if (k >= tgt.path.length || k >= twin.path.length) return null;
+  const sw = state.devices[tgt.path[k].from];
+  if (!sw || !learns(sw)) return null; // Hub：兩邊都收得到
+  // 分岔的那一台在哪個 VLAN 收到這個訊框（從頭走到這裡，沿路順便學到來源 MAC）
+  const key = k === 0 ? (outIf.bind.t === 'svi' ? outIf.bind.vlan : outIf.bind.t === 'bridge' ? bridgeKey(sw) : null) : learnPath(state, tgt.path.slice(0, k), outIf.rt.mac)[k - 1];
+  if (key == null) return null;
+  const e = macKnown(state, sw, key, tmac);
+  return e && sameLag(sw, e.port, twin.path[k].fromPort) && !sameLag(sw, e.port, tgt.path[k].fromPort) ? { twin, sw, e } : null;
+}
+
+/**
+ * 訊框沿著 path 走到目的 MAC：路上有沒有哪一台交換器的靜態項目（mac address-table static）把這個 MAC 指到別的埠。
+ * 靜態的項目不會被學到的蓋掉、也不會過期：訊框只送往它寫的那個埠。回傳 { n（path 的第幾段之前）, sw, port, vlan } 或 null
+ */
+export function staticStray(state, path, dmac) {
+  if (!path.some((h) => { const d = state.devices[h.from]; return d && d.sw && d.sw.staticMacs && d.sw.staticMacs.length; })) return null;
+  const keys = learnPath(state, path, null); // 來源 MAC 給 null：只算每一站的 VLAN，不學
+  for (let n = 1; n < path.length; n++) {
+    const sw = state.devices[path[n].from], key = keys[n - 1];
+    if (!sw || !sw.sw || sw.sw.mode !== 'vlan' || key == null || path[n].wifi || path[n].vx) continue;
+    const st = staticMac(sw, key === 'u' ? 1 : key, dmac);
+    if (st && !st.drop && st.port && !sameLag(sw, st.port, path[n].fromPort)) return { n, sw, port: st.port, vlan: key === 'u' ? 1 : +key };
+  }
+  return null;
 }
 
 export function macKnown(state, d, key, mac) {

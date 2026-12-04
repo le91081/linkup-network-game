@@ -7,8 +7,13 @@ export const SWITCHING = [
       '項目一段時間沒有再看到就忘記（Cisco 預設 300 秒）。表是空的並不代表不通：不認得的目的地會被泛洪，對方一回覆交換器就學起來了。',
       '每個 VLAN 各自一份表（同一個 MAC 在不同 VLAN 是不同的項目）。表的大小有限：被塞滿之後新的 MAC 學不進來，全部變成泛洪（MAC flooding 攻擊就是利用這一點）。',
     ],
+    pit: [
+      '靜態項目（mac address-table static）不會被學到的位址蓋掉、也不會過期：設備換了埠，項目還指著舊的埠，要給它的訊框全部送錯地方。',
+      '同一個 VLAN 裡兩張網卡用同一個 MAC（複製出來的 VM、有人改了網卡的 MAC）：交換器只記得最後送出訊框的那一張，流量時通時不通，記錄檔一直印 %SW_MATM-4-MACFLAP_NOTIF。同一個訊息也可能是迴圈，或同一組 HSRP 有兩台都當 Active。',
+    ],
     steps: { t: '交換器收到一個訊框', items: ['學習：記下「來源 MAC → 進來的埠」（同時更新時間）。', '查表：目的 MAC 是廣播或查不到 → 送往同一個 VLAN 的其他所有埠（泛洪）。', '查得到 → 只從那個埠送出去；如果就是進來的那個埠，直接丟掉（過濾）。'] },
-    cmd: [{ v: 'Cisco IOS', c: ['show mac address-table', 'show mac address-table dynamic vlan 10', 'clear mac address-table dynamic'] }],
+    cmd: [{ v: 'Cisco IOS', c: ['show mac address-table', 'show mac address-table dynamic vlan 10', 'show mac address-table static', 'clear mac address-table dynamic'] },
+      { v: 'Linux', c: ['ip link show eth0', 'sudo ip link set dev eth0 address 02:00:00:aa:bb:cc', 'ethtool -P eth0'] }],
     see: ['mac', 'vlan', 'l2-attacks'],
   },
   {

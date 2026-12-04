@@ -81,6 +81,7 @@ export const ephPort = (dev, n) => 32768 + ((n * 7919) % 28232);
 export function ifaceMac(dev, i) {
   const b = i.bind;
   if (b.t === 'port' && dev.ucsMac && dev.ucsMac[b.port]) return dev.ucsMac[b.port];
+  if (i.hwaddr) return i.hwaddr; // 主機用 ip link set dev <介面> address 改的（燒在網卡上的那一個還在，拿掉就回來）
   if (i.macOv) return i.macOv; // mac-address（SD-Access 的 anycast gateway：每台 edge 的 VLAN 介面同一個 MAC） // UCS 刀鋒：服務設定檔從 MAC 集區分到的
   // anycast gateway：每台 Leaf 的這個 VLAN 介面用同一個虛擬 MAC（主機搬到哪一台底下，閘道的 MAC 都不變）
   if (b.t === 'svi' && i.anycast && dev.anycastMac) return dev.anycastMac;
