@@ -1,6 +1,7 @@
 // Linux 主機上和 TCP 連線佇列有關的指令：sysctl（net.ipv4.tcp_syncookies…）、dmesg、nstat、ss -ltn
 // 設定存在 dev.sysctl（見 engine/dos.js 的 sysctlOf）；被 SYN flood 打的狀況從 state.rt.dos 讀。
 import { SYSCTL_KEYS, sysctlOf, synFloodOn } from '../engine/dos.js';
+import { ip6Mtu } from '../engine/mtu.js';
 
 export const KERN_CMDS = new Set(['sysctl', 'dmesg', 'nstat', 'ss']);
 export const isKernLine = (c, args) => KERN_CMDS.has(c) || (c === 'cat' && /^\/proc\/sys\/net\/ipv4\/tcp_/.test(args[0] || ''));
@@ -30,6 +31,15 @@ export function kernCmd(app, dev, c, args, sudo, line, print, commit) {
     if (!rest.length) { print('usage:  sysctl [options] [variable[=value] ...]', 'warn'); return true; }
     for (const a of rest) {
       const [k, v] = a.split('=');
+      // 這張網卡的 IPv6 MTU：路由器的 RA 公告了比較小的 MTU（MTU 選項）的話，核心會照它的
+      const m6 = st.v6 && k.match(/^net\.ipv6\.conf\.([\w.-]+)\.mtu$/), i6 = m6 && dev.ifaces.find((x) => x.id === m6[1]);
+      if (i6) {
+        if (v != null) { print(`sysctl: setting key "${k}": 這個模擬只能看，不能改（它跟著網卡的 MTU 與路由器的 RA）`, 'warn'); continue; }
+        const mine = +i6.mtu || 1500, now = ip6Mtu(st, dev, i6);
+        print(`${k} = ${now}`, 'pre');
+        if (now < mine) hint(`網卡的 MTU 是 ${mine}，但路由器的 RA 公告這個網段的 MTU 是 ${now}：這台送 IPv6 封包時不會超過它（IPv4 不受影響）`);
+        continue;
+      }
       if (!SYSCTL_KEYS[k]) { print(`sysctl: cannot stat /proc/sys/${k.replace(/\./g, '/')}: No such file or directory`, 'bad'); continue; }
       if (v == null) { print(`${k} = ${sysctlOf(dev, k)}`, 'pre'); continue; }
       if (!flags.includes('-w') && !a.includes('=')) continue;

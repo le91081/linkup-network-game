@@ -77,6 +77,35 @@ export function rxMtu(state, d, i) {
   return ipMtu(state, d, i);
 }
 
+/** IPv6 規定每一段鏈路至少要能送 1280 位元組的封包（RFC 8200）：ipv6 mtu 不能設得比它小 */
+export const MTU6_MIN = 1280;
+/**
+ * IPv6 封包從這個介面送出去最大多大。
+ * 路由器、Catalyst 的第三層交換器：ipv6 mtu（i.mtu6）；沒有設就跟著介面本身的 MTU —— ip mtu 只管 IPv4。Tunnel 是外層的 MTU 扣掉封裝的標頭。
+ * 自動取得位址的介面（主機）：自己網卡的 MTU；路由器的 RA 公告了比較小的 MTU（RA 的 MTU 選項）就照它的
+ */
+export function ip6Mtu(state, d, i) {
+  if (!i) return MTU_DEF;
+  if (+i.mtu6 >= MTU6_MIN) return +i.mtu6;
+  const b = i.bind || {};
+  // Nexus 的 SVI、Dialer、FortiGate、主機的 mtu 是介面本身的，IPv6 也照它；IOS 的 ip mtu 只限制 IPv4
+  const v4only = +i.mtu > 0 && (d.kind === 'router' || (d.kind === 'l3switch' && !isNexus(d))) && b.t !== 'dialer';
+  let m = ipMtu(state, d, v4only ? { ...i, mtu: 0 } : i);
+  const ra = i.rt && i.rt.v6 && i.rt.v6.ra;
+  if (ra && ra.mtu >= MTU6_MIN && ra.mtu < m) m = ra.mtu;
+  return Math.max(MTU6_MIN, m);
+}
+/** IPv6 的 ipv6 tcp adjust-mss（i.adjMss6）：經過的 SYN 裡的 MSS 會被改成多少；家用路由器照 WAN 的 MTU − 60 自動調整 */
+export function mssClamp6Of(state, d, inIf, outIf) {
+  let m = Infinity;
+  for (const i of [inIf, outIf]) if (i && +i.adjMss6 > 0) m = Math.min(m, +i.adjMss6);
+  if (d.kind === 'homerouter') {
+    const wan = [inIf, outIf].find((i) => i && /^wan/.test(i.id));
+    if (wan) m = Math.min(m, ip6Mtu(state, d, wan) - 60);
+  }
+  return m;
+}
+
 /** IP 封包加上乙太網路的標頭（不含 FCS）：Windows 的「Jumbo Packet 9014 Bytes」就是 9000 + 14 */
 export const frameOf = (len) => len + 14;
 

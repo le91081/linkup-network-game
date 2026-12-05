@@ -132,6 +132,12 @@ function ip6Bytes(s) {
  */
 function frameBytes6(f, eth, tag) {
   const src = ip6Bytes(f.src6), dst = ip6Bytes(f.dst6);
+  if (f.frag6) {
+    // 來源切開的封包：先照完整的封包算出第四層的內容（檢查碼是整個算的），再切出這一片；IPv6 標頭的 Next Header 是 44（Fragment）
+    const q = f.frag6, whole = frameBytes6({ ...f, frag6: null, len: q.total + 14 }, [], []);
+    const part = whole.slice(42 + q.off, 42 + q.off + Math.max(0, f.len - 14 - tag.length - 48));
+    return [...eth, ...tag, 0x86, 0xdd, 0x60, 0, 0, 0, ...u16(8 + part.length), 44, f.hl ?? 64, ...src, ...dst, whole[8], 0, ...u16(q.off | (q.more ? 1 : 0)), ...u32(q.id), ...part];
+  }
   const want = Math.max(8, (f.len || 62) - 14 - tag.length - 40); // IPv6 標頭後面有幾個位元組
   let nh, l4, at;
   if (f.proto === 'icmp6') {
@@ -144,18 +150,19 @@ function frameBytes6(f, eth, tag) {
       l4 = [134, 0, 0, 0, 64, (m.m ? 0x80 : 0) | (m.o ? 0x40 : 0) | (m.pref === 'high' ? 0x08 : m.pref === 'low' ? 0x18 : 0), ...u16(m.life ?? 1800), ...u32(0), ...u32(0),
         1, 1, ...macBytes(m.lla), 5, 1, 0, 0, ...u32(m.mtu || 1500), 3, 4, +bits || 64, 0x80 | (m.a ? 0x40 : 0), ...u32(2592000), ...u32(604800), 0, 0, 0, 0, ...ip6Bytes(p)];
     } else if (m.type === 'na') l4 = [136, 0, 0, 0, (m.r ? 0x80 : 0) | (m.s ? 0x40 : 0) | (m.o ? 0x20 : 0), 0, 0, 0, ...ip6Bytes(m.target), 2, 1, ...macBytes(m.lla)];
-    else if (m.type === 'unreach' || m.type === 'timex') {
-      // 錯誤訊息：type、code、檢查碼、4 個沒用到的位元組，後面接著原本的封包（從 IPv6 標頭開始）
-      const o = m.orig || {};
-      const inner = frameBytes6({ v6: true, proto: o.proto || 'icmp6', src6: o.src6, dst6: o.dst6, hl: o.hl, len: (o.len || 104) + 14, icmp6: { type: 'echo', id: o.id, seq: o.seq }, sport: o.sport, dport: o.dport }, [], []).slice(2);
-      l4 = [m.type === 'timex' ? 3 : 1, m.code || 0, 0, 0, 0, 0, 0, 0, ...inner];
+    else if (m.type === 'unreach' || m.type === 'timex' || m.type === 'toobig') {
+      // 錯誤訊息：type、code、檢查碼、4 個位元組（Packet Too Big 放的是下一段的 MTU，其他的沒用到），後面接著原本的封包（從 IPv6 標頭開始，放得下多少就放多少）
+      const o = m.orig || {}, ol = o.len || 104;
+      const whole = frameBytes6({ v6: true, proto: o.proto || 'icmp6', src6: o.src6, dst6: o.dst6, hl: o.hl, len: Math.max(ol, o.full || 0) + 14, icmp6: { type: o.reply ? 'reply' : 'echo', id: o.id, seq: o.seq }, sport: o.sport, dport: o.dport, reply: !!o.reply, ack: !!o.ack, bulk: !!o.ack && ol > 60 }, [], []).slice(2);
+      l4 = [m.type === 'timex' ? 3 : m.type === 'toobig' ? 2 : 1, m.code || 0, 0, 0, ...u32(m.type === 'toobig' ? m.mtu || 1280 : 0), ...whole.slice(0, ol)];
     }
     // Linux 的 ping：前 16 個位元組是送出的時間，後面是 0x10、0x11、0x12…
     else l4 = [m.type === 'reply' ? 129 : 128, 0, 0, 0, ...u16(m.id || 1), ...u16(m.seq || 1), ...Array.from({ length: Math.max(0, want - 8) }, (_, k) => (k < 16 ? (k === 0 ? 0x5e : 0) : k & 255))];
   } else if (f.proto === 'tcp') {
     nh = 6; at = 16;
-    // SYN / SYN-ACK 帶選項：MSS 1440（IPv6 的標頭比 IPv4 多 20）、SACK permitted、Window scale
-    l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(1000), ...u32(f.reply ? 2001 : 0), 0x80, f.reply ? 0x12 : 0x02, ...u16(64800), 0, 0, 0, 0, 2, 4, 0x05, 0xa0, 4, 2, 1, 3, 3, 7, 1, 1];
+    // SYN / SYN-ACK 帶選項：MSS（IPv6 的標頭比 IPv4 多 20，1500 的 MTU 是 1440）、SACK permitted、Window scale；之後的 ACK 與資料區段只有 20 個位元組的標頭
+    if (f.ack) l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(f.reply ? 2002 : 1001), ...u32(f.reply ? 1001 : 2002), 0x50, 0x10, ...u16(64800), 0, 0, 0, 0, ...Array.from({ length: Math.max(0, want - 20) }, (_, k) => 0x61 + (k % 23))];
+    else l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(f.reply ? 2001 : 1000), ...u32(f.reply ? 1001 : 0), 0x80, f.reply ? 0x12 : 0x02, ...u16(64800), 0, 0, 0, 0, 2, 4, ...u16(f.mss || 1440), 4, 2, 1, 3, 3, 7, 1, 1];
   } else {
     nh = 17; at = 6;
     const pay = udpPayload(f, Math.max(0, want - 8));

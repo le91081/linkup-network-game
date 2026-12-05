@@ -50,7 +50,8 @@ export function pingStep(state, job) {
   const d = state.devices[job.dev], lines = [], n = job.sent + 1;
   const put = (t, c) => { if (!job.quiet) lines.push({ t, c }); };
   const v6 = job.fam === 6;
-  const res = v6 ? transact6(state, job.dev, job.dst, { seq: n }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, ...(job.df ? { df: true } : {}) });
+  // IPv6：資料前面是 40 位元組的 IPv6 標頭與 8 位元組的 ICMPv6 標頭
+  const res = v6 ? transact6(state, job.dev, job.dst, { seq: n, ...(job.size !== 56 || job.df ? { size: job.size + 48 } : {}), ...(job.df ? { df: true } : {}) }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, ...(job.df ? { df: true } : {}) });
   const addr = v6 ? fmtIp6(job.dst) : fmtIp(job.dst);
   let mine = null;
   if (!v6) { const out = lookupRoute(d, job.dst); mine = out && out.iface && out.iface.rt ? out.iface.rt.ip : null; }
@@ -79,7 +80,10 @@ export function pingStep(state, job) {
   } else if (v6) {
     // 路上的路由器回了 ICMPv6 錯誤（來源是那台路由器）；同一個網段上問不到鄰居的話是自己的核心回報的（來源是自己的位址）
     const u = res.unr;
-    if (u) { job.errs++; put(`From ${fmtIp6(u.from)} icmp_seq=${n} ${PING6_ERR[u.code]}`, 'bad'); }
+    // 比自己的 MTU（或記下來的路徑 MTU）大又不准分段：核心直接拒絕；路上的路由器回了 Packet Too Big：印出它說的 MTU（下一個封包來源就會自己切小）
+    if (res.dfLocal) { job.errs++; put(`ping: local error: message too long, mtu: ${res.dfLocal}`, 'bad'); }
+    else if (u && u.code === 'P') { job.errs++; put(`From ${fmtIp6(u.from)} icmp_seq=${n} Packet too big: mtu=${u.mtu}`, 'bad'); }
+    else if (u) { job.errs++; put(`From ${fmtIp6(u.from)} icmp_seq=${n} ${PING6_ERR[u.code]}`, 'bad'); }
     else if (res.phase !== 'reply' && !res.silent && res.failDev === job.dev && res.failCode === 'H') { job.errs++; put(`From ${res.srcIp != null ? fmtIp6(res.srcIp) : addr} icmp_seq=${n} ${PING6_ERR.H}`, 'bad'); }
   } else {
     const unr = unreachOf(state, job.dev, res);

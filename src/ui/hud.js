@@ -424,10 +424,13 @@ function openFrame(l, state, x, y) {
     h('div', null, h('b', { text: name }), h('span', { class: 'mono', text }), extra && h('em', { text: extra })));
   const upper = f.v6
     ? (f.err
-      ? layer(3, 'ICMPv6', f.err.type === 'timex' ? 'Time Exceeded（type 3）' : `Destination Unreachable（type 1，code ${f.err.code}）`, `路由器丟掉封包之後回給來源的錯誤訊息，裡面帶著原本那個封包（${f.err.orig.src6} → ${f.err.orig.dst6}）的開頭`)
+      ? layer(3, 'ICMPv6', f.err.type === 'timex' ? 'Time Exceeded（type 3）' : f.err.type === 'toobig' ? `Packet Too Big（type 2，MTU ${f.err.mtu}）` : `Destination Unreachable（type 1，code ${f.err.code}）`,
+        f.err.type === 'toobig' ? `封包比下一段的 MTU 大：IPv6 的路由器不會分段，只能丟掉，並把那一段的 MTU 告訴來源（${f.err.orig.src6}）。來源收到之後自己改小` : `路由器丟掉封包之後回給來源的錯誤訊息，裡面帶著原本那個封包（${f.err.orig.src6} → ${f.err.orig.dst6}）的開頭`)
       : f.proto === 'icmp'
-      ? layer(3, 'ICMPv6', f.reply ? 'Echo Reply（type 129）' : 'Echo Request（type 128）', `識別碼 ${f.id || 1} · IPv6 的 ping。鄰居探索（NS / NA）與 RA 也都是 ICMPv6：IPv6 沒有 ARP`)
-      : layer(4, f.proto.toUpperCase(), `埠 ${port(f.sport)}  →  埠 ${port(f.dport)}`, f.proto === 'tcp' ? (f.reply ? '旗標 SYN + ACK：三向交握的第二步' : '旗標 SYN：三向交握的第一步，請求建立連線') : 'UDP 不建立連線，直接送出'))
+      ? layer(3, 'ICMPv6', f.reply ? 'Echo Reply（type 129）' : 'Echo Request（type 128）', `識別碼 ${f.id || 1} · IPv6 的 ping。${f.frag ? `整個封包 ${f.len} 個位元組，來源切成 ${f.pieces} 片（每一片最大 ${f.frag}，各自帶著 Fragment 標頭）：IPv6 只有來源可以分段` : '鄰居探索（NS / NA）與 RA 也都是 ICMPv6：IPv6 沒有 ARP'}`)
+      : layer(4, f.proto.toUpperCase(), `埠 ${port(f.sport)}  →  埠 ${port(f.dport)}`, f.proto === 'tcp'
+        ? (f.bulk ? `旗標 ACK：資料區段，整個封包 ${f.len} 個位元組（資料 ${f.len - 60}）。IPv6 的封包在路上不能分段` : f.ack ? '旗標 ACK：三向交握的第三步，連線建立完成'
+          : `${f.reply ? '旗標 SYN + ACK：三向交握的第二步' : '旗標 SYN：三向交握的第一步，請求建立連線'}${f.mss ? ` · MSS ${f.mss}` : ''}`) : 'UDP 不建立連線，直接送出'))
     : f.proto === 'icmp' && f.icmpErr
     ? layer(3, 'ICMP', f.icmpErr === 'unreach' ? `Destination Unreachable（type 3，code ${f.code}）` : `需要分段（type 3，code 4，下一段的 MTU ${f.mtu}）`, '路由器丟掉封包之後回給來源的錯誤訊息，裡面帶著原本那個封包的 IP 標頭和後面 8 個位元組')
     : f.proto === 'icmp'

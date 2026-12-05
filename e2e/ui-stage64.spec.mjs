@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -397,4 +397,88 @@ test('IPv4 的 Destination Unreachable 是真的封包：路由器回的錯誤�
   await filter.fill('icmp.type == 3');
   await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 2 個');
   expect(await scan(page, '#panel', 'PC-1・封包擷取')).toEqual([]);
+});
+
+test('IPv6 的路由器不分段：Packet Too Big 是真的封包，來源記下路徑 MTU 之後自己切成幾片；IOS 的 ping ipv6 … size 與 show ipv6 mtu', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l52');
+  const G1 = 'interface GigabitEthernet0/0/1';
+  // 兩台 PC 的位址是 SLAAC 組出來的：從終端機讀出來
+  const addrOf = async (id, net) => {
+    await pick(page, id, '終端機');
+    await typeCmd(page, 'ip -6 addr');
+    await expect(out(page)).toContainText('scope global');
+    return ((await out(page).innerText()).match(new RegExp(`inet6 (2001:db8:${net}:[0-9a-f:]+)/64 scope global`)) || [])[1];
+  };
+  const a1 = await addrOf('pc1', '1'), a2 = await addrOf('pc2', '2');
+  expect(a1 && a2).toBeTruthy();
+  // 只改一端的 ipv6 mtu：OSPFv3 的 DBD 裡寫的 MTU 不一樣，鄰居卡在 EXSTART
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', G1, 'ipv6 mtu 1200', 'ipv6 mtu 1400', 'end', 'show ipv6 ospf neighbor');
+  await expect(out(page)).toContainText('% ipv6 mtu 的範圍是 1280 – 1500');
+  await expect(out(page)).toContainText(/10\.2\.0\.1\s+1\s+EXSTART\/DR/);
+  await expect(out(page)).toContainText('IPv6 MTU 不一致（這一端 1400，對面 1500）');
+  await pick(page, 'r2', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', G1, 'ipv6 mtu 1400', 'end', 'show ipv6 interface GigabitEthernet0/0/1', 'show ipv6 ospf neighbor');
+  await expect(out(page)).toContainText('MTU is 1400 bytes');
+  await expect(out(page)).toContainText(/10\.1\.0\.1\s+1\s+FULL\//);
+  expect(await scan(page, '#panel', 'R2・CLI')).toEqual([]);
+  // 主機的 ping：第一個被 R1 丟掉並回 Packet Too Big；第二個到得了，但一樣大的回應在回程被 R2 丟掉（Packet Too Big 是回給對方的）；第三個起就通了
+  await pick(page, 'pc1', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'sysctl net.ipv6.conf.eth0.mtu', `ping -c 4 -s 1400 ${a2}`);
+  await tick(page, 4);
+  await expect(out(page)).toContainText('net.ipv6.conf.eth0.mtu = 1500');
+  await expect(out(page)).toContainText('From 2001:db8:1::1 icmp_seq=1 Packet too big: mtu=1400');
+  await expect(out(page)).toContainText(`1408 bytes from ${a2}: icmp_seq=3 ttl=62`);
+  await expect(out(page)).toContainText('4 packets transmitted, 2 received, +1 errors, 50% packet loss');
+  // 核心記下往那個位址的路徑 MTU（10 分鐘）
+  await typeCmd(page, `ip -6 route get ${a2}`, 'ip -6 route show cache');
+  await expect(out(page)).toContainText(new RegExp(`${a2} from :: via fe80::[0-9a-f:]+ dev eth0 proto ra src 2001:db8:1:[0-9a-f:]+ metric 100 expires \\d+sec mtu 1400 pref medium`));
+  await expect(out(page)).toContainText(new RegExp(`${a2} via fe80::[0-9a-f:]+ dev eth0 metric 100 expires \\d+sec mtu 1400 pref medium`));
+  // 指定不可分段：已經知道路徑 MTU，本機就送不出去
+  await typeCmd(page, `ping -c 1 -M do -s 1400 ${a2}`);
+  await expect(out(page)).toContainText('ping: local error: message too long, mtu: 1400');
+  // 清掉快取要 root；nc 也可以直接用 IPv6 位址
+  await typeCmd(page, 'ip -6 route flush cache', 'sudo ip -6 route flush cache', 'ip -6 route show cache', `nc -zv ${a2} 22`);
+  await expect(out(page)).toContainText('Failed to send flush request: Operation not permitted');
+  await expect(out(page)).toContainText('沒有例外的路由');
+  await expect(out(page)).toContainText(`nc: connect to ${a2} port 22 (tcp) failed: Connection refused`);
+  expect(await scan(page, '#panel', '總部 PC・終端機')).toEqual([]);
+  // 擷取：Packet Too Big 帶著下一段的 MTU 與原本的封包；來源切過的封包是兩片，第一片只看得到 Fragment 標頭
+  await pick(page, 'pc1', '封包擷取');
+  const list = page.locator('#panel .cap-list'), det = page.locator('#panel .cap-detail');
+  const ptb = list.locator('.cap-row', { hasText: /Packet Too Big\s+MTU=1400/ });
+  await expect(ptb).toHaveCount(1);
+  await ptb.click();
+  await expect(det).toContainText('Packet Too Big (2)');
+  await expect(det).toContainText(/MTU\s*1400/);
+  await expect(det).toContainText(new RegExp(`原本的封包\\s*2001:db8:1:[0-9a-f:]+ → ${a2}，ICMPv6 Echo request（seq=1），1448 個位元組`));
+  await expect(det).toContainText('IPv6 的路由器不會分段');
+  // 第二個請求、第三與第四個的請求與回應：五個封包各切成兩片
+  const frag = list.locator('.cap-row', { hasText: /IPv6 fragment \(off=0 more=y ident=0x[0-9a-f]{8} nxt=58\)/ });
+  await expect(frag).toHaveCount(5);
+  await frag.first().click();
+  await expect(det).toContainText('44 (Fragment Header for IPv6)');
+  await expect(det).toContainText(/More Fragments\s*1/);
+  await expect(det).toContainText('原本的封包有 1448 個位元組');
+  const filter = page.locator('#panel input[placeholder^="篩選"]');
+  await filter.fill('icmpv6.type == 2');
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 1 個');
+  await filter.fill('ipv6.fraghdr');
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 10 個');
+  expect(await scan(page, '#panel', '總部 PC・封包擷取')).toEqual([]);
+  // IOS：R1 — R3 的線斷掉之後，R3 往總部要經過 R2 那條 MTU 1400 的線。B 是收到 Packet Too Big，. 是回應在回程被丟掉
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'interface GigabitEthernet0/0/2', 'shutdown', 'end');
+  await tick(page, 60);
+  await pick(page, 'r3', 'CLI');
+  await typeCmd(page, 'enable', `ping ipv6 ${a1} size 1450`, 'show ipv6 mtu');
+  await expect(out(page)).toContainText(/Sending 5, 1450-byte ICMP Echos to 2001:DB8:1:[0-9A-F:]+, timeout is 2 seconds:\s*B\.!!!\s*Success rate is 60 percent \(3\/5\)/);
+  await expect(out(page)).toContainText('B 代表 2001:DB8:23::2 回了 ICMPv6 Packet Too Big');
+  await expect(out(page)).toContainText(new RegExp(`MTU\\s+Since\\s+Destination Address\\s*1400\\s+00:00:\\d\\d\\s+${a1.toUpperCase()}`));
+  await typeCmd(page, 'clear ipv6 mtu', 'show ipv6 mtu');
+  await expect(out(page)).toContainText('空的：這台自己送出去的 IPv6 封包還沒有收過 ICMPv6 Packet Too Big');
+  expect(await scan(page, '#panel', 'R3・CLI')).toEqual([]);
 });

@@ -36,6 +36,7 @@ import { NULL0 } from './sim/core.js';
 import { coppRoutingWhy } from './copp.js';
 import { ospfExternals, plHit, rmRoute } from './policy.js';
 import { l2Explore } from './sim.js';
+import { ip6Mtu } from './mtu.js';
 
 export const OSPF_WAIT = 40; // 新的廣播網段：先等 Wait timer（= Dead interval）才選 DR / BDR
 export const P2P_UP = 4; // 點對點：交換完 Hello 與資料庫就是 FULL，幾秒鐘
@@ -219,6 +220,8 @@ const V4 = (ospfOn) => ({
   keyOf: (vrf) => ospfKeys(vrf).key, nkeyOf: (vrf) => ospfKeys(vrf).nkey, ridKey: (vrf) => 'rid' + ospfKeys(vrf).ns,
   on: (d, i) => ospfOn(d, i) && i.rt.ip != null,
   area: ospfArea, cost: ospfCost, passive: ospfPassive, prio: ospfPrio, hello: ospfHello, dead: ospfDead, netType: ospfNetType,
+  // 資料庫描述 (DBD) 封包裡寫的介面 MTU：兩端不一樣就卡在 EXSTART（ip ospf mtu-ignore 可以不比）
+  mtu: (state, d, i) => mtuOf(i), mtuIgnore: (i) => !!i.ospfMtuIgnore,
   rid: (state, v) => ospfRid(state, v.dev, v.vrf),
   mismatch: (d, i, x, j, ai, aj) => coppRoutingWhy(d, 'ospf', j.rt.ip, 0xe0000005) || coppRoutingWhy(x, 'ospf', i.rt.ip, 0xe0000005) || helloMismatch(d, i, x, j, ai, aj) || stubMismatch(d, i, x, j, ai),
   areaType: (v, area) => ospfAreaType(ospfProc(v.dev, v.vrf), area),
@@ -259,6 +262,8 @@ const V6 = {
   enc: (x) => (x == null ? x : x.toString()), dec: (x) => (x == null ? x : BigInt(x)),
   on: (d, i) => !!d.v6routing && !!i.rt.v6 && i.rt.v6.ll != null,
   area: ospf6Area, cost: ospf6Cost, passive: ospf6Passive, prio: ospf6Prio, hello: ospf6Hello, dead: ospf6Dead, netType: ospf6NetType,
+  // OSPFv3 的 DBD 寫的是介面的 IPv6 MTU（ipv6 mtu）：只改一端，鄰居就卡在 EXSTART（ipv6 ospf mtu-ignore 可以不比）
+  mtu: (state, d, i) => ip6Mtu(state, d, i), mtuIgnore: (i) => !!i.ospf6MtuIgnore,
   rid: (state, v) => ospf6Rid(state, v.dev),
   // OSPFv3 的 Hello 沒有子網路遮罩，也沒有自己的驗證欄位（靠 IPsec），所以只比區域與計時器
   mismatch: (d, i, x, j, ai, aj) => (ai !== aj ? `區域不一致（這一端 area ${ai}，對面 area ${aj}）`
@@ -482,7 +487,7 @@ function computeOspfAf(state, af) {
     const seg = segOf[key(a.d, a.i)];
     const up = rec.since + (p2p ? P2P_UP : seg && seg.since + OSPF_WAIT <= rec.since ? JOIN_UP : 0) - now;
     const waitSeg = seg && seg.since + OSPF_WAIT > now;
-    const mtuBad = mtuOf(a.i) !== mtuOf(b.i) && !a.i.ospfMtuIgnore && !b.i.ospfMtuIgnore;
+    const mtuBad = af.mtu(state, a.d.dev, a.i) !== af.mtu(state, b.d.dev, b.i) && !af.mtuIgnore(a.i) && !af.mtuIgnore(b.i);
     const typeBad = af.netType(a.i) !== af.netType(b.i);
     // 兩台都不是 DR / BDR：只到 2WAY，不交換資料庫（路還是通的，經過 DR 同步）
     const twoWay = !p2p && ra === 'DROTHER' && rb === 'DROTHER';
@@ -496,7 +501,7 @@ function computeOspfAf(state, af) {
       const left = st === 'INIT' ? seg.since + OSPF_WAIT - now : st === 'LOADING' ? up : 0;
       const dead = Math.max(1, af.dead(s.i) - ((now - Math.max(rec.since, 0)) % af.hello(s.i)));
       NB(s.d).push({ dev: o.d.dev.id, iface: s.i.id, ip: af.addr(o.i), rid: rid[o.d.id], prio: af.prio(o.i), cost: af.cost(state, s.d.dev, s.i), state: st === 'FULL' || st === '2WAY' ? st.toLowerCase() : st === 'EXSTART' ? 'exstart' : 'forming', role: ro, left, dead,
-        note: st === 'EXSTART' ? `MTU 不一致（這一端 ${mtuOf(s.i)}，對面 ${mtuOf(o.i)}）：資料庫交換卡在 EXSTART` : typeBad ? `網路類型不一致（這一端 ${af.netType(s.i)}，對面 ${af.netType(o.i)}）` : '' });
+        note: st === 'EXSTART' ? `${af.ns === '6' ? 'IPv6 ' : ''}MTU 不一致（這一端 ${af.mtu(state, s.d.dev, s.i)}，對面 ${af.mtu(state, o.d.dev, o.i)}）：資料庫交換卡在 EXSTART` : typeBad ? `網路類型不一致（這一端 ${af.netType(s.i)}，對面 ${af.netType(o.i)}）` : '' });
       if (st === 'FULL') O(s.d).ifs[s.i.id].full++;
     }
     if (left(st)) state.rt.pending.push({ at: now + left(st), dev: a.d.dev.id, kind: 'ospf', text: `${a.d.name} ↔ ${b.d.name}：${af.name} 鄰居關係建立中` });

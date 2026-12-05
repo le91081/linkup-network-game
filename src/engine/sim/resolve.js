@@ -308,7 +308,8 @@ export function dualStack(state, devId, name, spec = {}) {
   if (r6 && r6.ok) {
     const t = transact6(state, devId, r6.ip6, proto === 'icmp' ? {} : { proto, dport: spec.dport });
     log.push(...t.log); hops.push(...t.hops);
-    if (t.ok || !spec.happy) return { ok: t.ok, family: 6, ip6: r6.ip6, reason: t.reason, res: t, log, hops };
+    // Happy Eyeballs 只看「連不連得上」：TCP 已經建立、之後資料過不來（PMTUD 黑洞）的話不會改用 IPv4
+    if (t.ok || !spec.happy || t.phase === 'data') return { ok: t.ok, family: 6, ip6: r6.ip6, reason: t.reason, res: t, log, hops };
     // Happy Eyeballs：IPv6 等不到回應，兩百多毫秒後改試 IPv4
     log.push({ dev: devId, kind: 'info', text: `Happy Eyeballs：IPv6 ${fmtIp6(r6.ip6)} 沒有回應（${t.reason}），250 毫秒後改用 IPv4` });
     const r4 = resolveName(state, devId, name, 0, { nocache: spec.nocache });

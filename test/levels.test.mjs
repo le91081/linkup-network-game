@@ -11370,6 +11370,169 @@ console.log('\nIPv4 的 ICMP Destination Unreachable 是真的封包');
   'ACL 拒絕：code 13（administratively prohibited），ping 印 Packet filtered');
 }
 
+console.log('\nIPv6 的 MTU：路由器不分段、Packet Too Big、來源分段、路徑 MTU 的快取、TCP 的 PMTUD 與黑洞');
+{
+  const { transact6, globalIp6, pmtuRows, clearPmtu } = await import('../src/engine/sim6.js');
+  const { fmtIp6 } = await import('../src/engine/ip6.js');
+  const { setCapture, captureOf, infoOf, protoName, displayFilter } = await import('../src/engine/wire.js');
+  const { ip6Mtu, ipMtu } = await import('../src/engine/mtu.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { pingStart, pingStep } = await import('../src/engine/pingjob.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mk = (s) => (id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const text = (r) => r.log.map((l) => l.text).join('\n');
+  const sum = (b) => { let x = 0; for (let k = 0; k < b.length; k += 2) x += (b[k] << 8) + (b[k + 1] || 0); while (x >>> 16) x = (x & 0xffff) + (x >>> 16); return x; };
+  // IPv6 的第四層檢查碼：虛擬標頭（來源、目的、長度、Next Header）加上內容
+  const ck6 = (b, nh, data) => sum([...b.slice(22, 54), 0, 0, data.length >> 8, data.length & 255, 0, 0, 0, nh, ...data]);
+
+  // 三台路由器跑 OSPFv3：PC1 — R1 — R2 — PC2，R3 接在旁邊
+  const lv = LEVELS.find((l) => l.id === 'l52');
+  const s = lv.setup(); lv.solve(s); settle(s);
+  const cli = mk(s), D = s.devices, G1 = 'interface GigabitEthernet0/0/1';
+  const i12 = D.r1.ifaces.find((i) => i.rt.v6 && i.rt.v6.addrs.some((a) => fmtIp6(a.ip) === '2001:db8:12::1'));
+  const pc2 = globalIp6(D.pc2), a2 = fmtIp6(pc2);
+  const flush = () => { for (const d of Object.values(D)) clearPmtu(s, d); };
+
+  // 設定
+  const bad = cli('r1')('enable', 'configure terminal', G1, 'ipv6 mtu 1200', 'ipv6 tcp adjust-mss 30', 'end');
+  ok(/% ipv6 mtu 的範圍是 1280 – 1500/.test(bad) && /% ipv6 tcp adjust-mss 的範圍是 40 – 1454/.test(bad) && !i12.mtu6, 'ipv6 mtu 不能比 1280 小（IPv6 規定每一段鏈路至少要能送 1280 位元組）');
+  cli('r1')('enable', 'configure terminal', G1, 'ipv6 mtu 1400', 'end');
+  settle(s);
+  const run = cli('r1')('enable', 'show running-config interface GigabitEthernet0/0/1', 'show ipv6 interface GigabitEthernet0/0/1');
+  ok(i12.mtu6 === 1400 && ip6Mtu(s, D.r1, i12) === 1400 && ipMtu(s, D.r1, i12) === 1500 && /^ ipv6 mtu 1400$/m.test(run) && /^ {2}MTU is 1400 bytes$/m.test(run), 'ipv6 mtu 1400：只影響 IPv6（show ipv6 interface 的 MTU is 1400 bytes），IPv4 的 MTU 不變');
+  // 只改一端：OSPFv3 的資料庫交換卡在 EXSTART，流量繞過這條線
+  const nb = cli('r1')('enable', 'show ipv6 ospf neighbor');
+  const detour = transact6(s, 'pc1', pc2);
+  ok(/EXSTART/.test(nb) && detour.ok && detour.l3.map((x) => x.dev).join() === 'r1,r3,r2', '只改一端的 ipv6 mtu：OSPFv3 的鄰居卡在 EXSTART（DBD 裡的 MTU 不一樣），流量改走 R3');
+  cli('r1')('enable', 'configure terminal', G1, 'ipv6 ospf mtu-ignore', 'end');
+  settle(s);
+  ok(!/EXSTART/.test(cli('r1')('enable', 'show ipv6 ospf neighbor')) && /^ ipv6 ospf mtu-ignore$/m.test(cli('r1')('enable', 'show running-config interface GigabitEthernet0/0/1')), 'ipv6 ospf mtu-ignore：不比 MTU，鄰居回到 FULL');
+  cli('r1')('enable', 'configure terminal', G1, 'no ipv6 ospf mtu-ignore', 'end');
+  cli('r2')('enable', 'configure terminal', G1, 'ipv6 mtu 1400', 'end');
+  settle(s);
+  const small = transact6(s, 'pc1', pc2);
+  ok(!/EXSTART/.test(cli('r1')('enable', 'show ipv6 ospf neighbor')) && small.ok && small.l3.map((x) => x.dev).join() === 'r1,r2' && !small.learned, '兩端都改成 1400：鄰居 FULL，一般大小的 ping 不受影響');
+
+  // 大的 ping：第一個被 R1 丟掉並回 Packet Too Big
+  setCapture(s, 'pc1', true);
+  const q = transact6(s, 'pc1', pc2, { size: 1448, quiet: true });
+  ok(!q.ok && q.unr && q.unr.code === 'P' && !pmtuRows(s, D.pc1).length && !captureOf(s, 'pc1').frames.length, '引擎內部的檢查 (quiet)：算得出會收到 Packet Too Big，但不留下路徑 MTU、線路上也沒有封包');
+  const p1 = transact6(s, 'pc1', pc2, { size: 1448 });
+  ok(!p1.ok && p1.failDev === 'r1' && p1.failCode === 'P' && p1.unr && p1.unr.code === 'P' && p1.unr.mtu === 1400 && fmtIp6(p1.unr.from) === '2001:db8:1::1' && p1.learned
+    && /IPv6 的路由器不會分段，只能丟掉，並回報 ICMPv6 Packet Too Big（MTU 1400）/.test(text(p1)) && /記下往 .* 的路徑 MTU 是 1400（10 分鐘內有效）/.test(text(p1)) && p1.hops.some((h) => h.err === 'toobig'),
+  '1448 位元組的 ping：R1 的出口 MTU 只有 1400，IPv6 的路由器不會分段 → 丟掉，回 Packet Too Big（MTU 1400）');
+  const tb = captureOf(s, 'pc1').frames.find((f) => f.icmp6 && f.icmp6.type === 'toobig'), bb = frameBytes(tb);
+  ok(tb && tb.icmp6.mtu === 1400 && tb.len === 1294 && tb.icmp6.orig.len === 1232 && tb.icmp6.orig.full === 1448 && infoOf(tb) === 'Packet Too Big  MTU=1400' && protoName(tb) === 'ICMPv6',
+    '擷取：Packet Too Big（type 2）帶著下一段的 MTU；整個錯誤訊息剛好 1280 個位元組（原本的封包放得下多少就放多少）');
+  ok(bb.length === tb.len && bb[54] === 2 && bb[55] === 0 && ((bb[60] << 8) + bb[61]) === 1400 && bb[58] === 0 && (bb[62] >> 4) === 6 && ((bb[66] << 8) + bb[67]) === 1408 && bb[102] === 128 && ck6(bb, 58, bb.slice(54)) === 0xffff,
+    '匯出 pcap：type 2、MTU 1400，後面是原本那個封包的開頭（Payload Length 還是原本的 1408），檢查碼正確');
+  const row = pmtuRows(s, D.pc1)[0];
+  ok(pmtuRows(s, D.pc1).length === 1 && row.dst === a2 && row.mtu === 1400 && row.left === 600, '來源記下往那個位址的路徑 MTU：1400，600 秒後過期');
+  // 第二個：來源自己切成兩片，到得了；一樣大的回應在回程被 R2 丟掉，Packet Too Big 是回給 PC2 的
+  const p2 = transact6(s, 'pc1', pc2, { size: 1448, seq: 2 });
+  ok(!p2.ok && p2.phase === 'reply' && p2.failDev === 'r2' && p2.learned && !p2.unr && /分段：1448 位元組的封包超過往 .* 的路徑 MTU 1400，.* 自己切成 2 片送出/.test(text(p2)) && /記下回程的路徑 MTU 是 1400/.test(p2.reason)
+    && pmtuRows(s, D.pc2).length === 1 && pmtuRows(s, D.pc2)[0].dst === fmtIp6(p2.srcIp),
+  '第二個：來源先切成 2 片所以到得了，但回應在回程被 R2 丟掉 —— Packet Too Big 回給回應的那一台，由它記下路徑 MTU');
+  const fr = captureOf(s, 'pc1').frames.filter((f) => f.frag6 && !f.reply), b0 = frameBytes(fr[0]), b1 = frameBytes(fr[1]), whole = [...b0.slice(62), ...b1.slice(62)];
+  ok(fr.length === 2 && fr[0].len === 1414 && fr[1].len === 118 && fr[0].frag6.more && !fr[1].frag6.more && fr[0].frag6.id === fr[1].frag6.id && fr[1].frag6.off === 1352
+    && protoName(fr[0]) === 'IPv6' && /^IPv6 fragment \(off=0 more=y ident=0x[0-9a-f]{8} nxt=58\)$/.test(infoOf(fr[0])) && protoName(fr[1]) === 'ICMPv6' && /^Echo \(ping\) request/.test(infoOf(fr[1])),
+  '擷取：兩片（1400 + 104 個位元組），第一片只看得到 Fragment 標頭，最後一片到了才拼得回來');
+  ok(b0.length === fr[0].len && b1.length === fr[1].len && b0[20] === 44 && b1[20] === 44 && b0[54] === 58 && (b0[57] & 1) === 1 && (b1[57] & 1) === 0 && (((b1[56] << 8) + b1[57]) & 0xfff8) === 1352
+    && whole.length === 1408 && whole[0] === 128 && ck6(b0, 58, whole) === 0xffff,
+  '匯出 pcap：Next Header 44（Fragment），把兩片接起來就是原本的 Echo request，檢查碼正確');
+  const p3 = transact6(s, 'pc1', pc2, { size: 1448, seq: 3 });
+  ok(p3.ok && !p3.learned && (text(p3).match(/自己切成 2 片送出/g) || []).length === 2, '第三個：兩邊都知道路徑 MTU 了，請求與回應各自切成 2 片，通了');
+  const F = captureOf(s, 'pc1').frames;
+  ok(F.filter(displayFilter('icmpv6.type == 2').fn).length === 1 && F.filter(displayFilter('ipv6.fraghdr').fn).length === 6, '顯示篩選：icmpv6.type == 2、ipv6.fraghdr');
+
+  // 主機的 ping
+  flush();
+  const job = pingStart(s, 'pc1', { fam: 6, dst: pc2, name: a2, size: 1400 }), L = [1, 2, 3].map(() => pingStep(s, job).lines.map((l) => l.t));
+  ok(L[0][0] === 'From 2001:db8:1::1 icmp_seq=1 Packet too big: mtu=1400' && !L[1].some((t) => /^(From|\d+ bytes)/.test(t)) && L[2][0].startsWith(`1408 bytes from ${a2}: icmp_seq=3 `) && job.errs === 1 && job.got === 1,
+    '主機的 ping -s 1400：第一個 From R1 … Packet too big: mtu=1400，第二個沒有回應，第三個起就通了');
+  const dj = pingStart(s, 'pc1', { fam: 6, dst: pc2, name: a2, size: 1400, df: true }), dl = pingStep(s, dj);
+  ok(dl.lines[0].t === 'ping: local error: message too long, mtu: 1400' && dl.res.dfLocal === 1400, 'ping -M do -s 1400：已經知道路徑 MTU，核心直接拒絕（local error: message too long, mtu: 1400）');
+  advance(s, 601);
+  ok(!pmtuRows(s, D.pc1).length && !(s.dyn.pmtu6 || {}).pc1, '路徑 MTU 記 10 分鐘：過期之後就忘掉');
+
+  // TCP：交握的封包都很小，裝滿的資料區段才會遇到 MTU
+  flush(); setCapture(s, 'pc1', false); setCapture(s, 'pc1', true);
+  const t1 = transact6(s, 'pc2', globalIp6(D.pc1), { proto: 'tcp', dport: 5201 });
+  const T = captureOf(s, 'pc1').frames.filter((f) => f.proto === 'tcp').map(infoOf);
+  ok(t1.ok && t1.mss === 1340 && /Path MTU Discovery：.* 記下往 .* 的路徑 MTU 是 1400，改送 1400 位元組的區段再試一次/.test(text(t1)) && t1.l3.map((x) => x.dev).join() === 'r2,r1'
+    && T.length === 5 && /\[SYN\] Seq=0 Win=64240 Len=0 MSS=1440$/.test(T[0]) && /\[SYN, ACK\] .* MSS=1440$/.test(T[1]) && /\[ACK\] Seq=1 Ack=1 Win=64240 Len=0$/.test(T[2]) && / Len=1440$/.test(T[3]) && / Len=1340$/.test(T[4]),
+  'TCP：SYN / SYN-ACK / ACK 之後送出裝滿的區段（1440）→ R1 回 Packet Too Big → 改成 1340 再送（Path MTU Discovery）');
+  const tcpB = frameBytes(captureOf(s, 'pc1').frames.filter((f) => f.proto === 'tcp')[4]);
+  ok(tcpB.length === 1414 && tcpB[20] === 6 && tcpB[67] === 0x10 && ck6(tcpB, 6, tcpB.slice(54)) === 0xffff, '匯出 pcap：資料區段是 20 個位元組的 TCP 標頭（ACK）加上 1340 個位元組的資料');
+  const t2 = transact6(s, 'pc2', globalIp6(D.pc1), { proto: 'tcp', dport: 5201 });
+  ok(t2.ok && t2.mss === 1340 && !/Packet Too Big/.test(text(t2)), '同一個目的地再連一次：送的那一端已經記得路徑 MTU，一開始就裝 1340');
+  // ipv6 tcp adjust-mss：路由器把經過的 SYN 裡的 MSS 改小，兩端一開始就不會送太大的區段
+  flush();
+  cli('r1')('enable', 'configure terminal', G1, 'ipv6 tcp adjust-mss 1340', 'end');
+  settle(s);
+  const t3 = transact6(s, 'pc2', globalIp6(D.pc1), { proto: 'tcp', dport: 5201 });
+  ok(t3.ok && t3.mss === 1340 && !/Packet Too Big/.test(text(t3)) && /把 SYN 裡的 MSS 從 1440 改成 1340（ipv6 tcp adjust-mss）/.test(text(t3)) && /^ ipv6 tcp adjust-mss 1340$/m.test(cli('r1')('enable', 'show running-config interface GigabitEthernet0/0/1')),
+    'ipv6 tcp adjust-mss 1340：SYN 經過時 MSS 被改小，不用靠 Packet Too Big');
+  cli('r1')('enable', 'configure terminal', G1, 'no ipv6 tcp adjust-mss', 'end');
+  settle(s);
+
+  // IOS 的 ping：R1 — R3 的線斷掉，R3 往 PC1 要經過 R2 那條 MTU 1400 的線
+  flush();
+  cli('r1')('enable', 'configure terminal', 'interface GigabitEthernet0/0/2', 'shutdown', 'end');
+  settle(s); advance(s, 60); settle(s);
+  const a1 = fmtIp6(globalIp6(D.pc1));
+  const io = cli('r3')('enable', `ping ipv6 ${a1} size 1450`, 'show ipv6 mtu');
+  ok(/^Sending 5, 1450-byte ICMP Echos to /m.test(io) && /^B\.!!!$/m.test(io) && /^Success rate is 60 percent \(3\/5\)/m.test(io) && new RegExp('^1400 +00:00:0\\d +' + a1.toUpperCase() + '$', 'm').test(io),
+    'IOS 的 ping ipv6 … size 1450：B.!!!（B 是 Packet Too Big，. 是回應在回程被丟掉），show ipv6 mtu 記著路徑 MTU');
+  ok(/^MTU +Since +Destination Address$/m.test(io) && !/1400/.test(cli('r3')('enable', 'clear ipv6 mtu', 'show ipv6 mtu')), 'clear ipv6 mtu 清掉快取');
+
+  // PMTUD 黑洞：R3 的 ACL 把 Packet Too Big 擋掉，PC3 永遠不知道要改小
+  flush();
+  cli('r3')('enable', 'configure terminal', 'ipv6 access-list NOICMP', 'deny icmp any any packet-too-big', 'permit ipv6 any any', 'exit', 'interface GigabitEthernet0/0/2', 'ipv6 traffic-filter NOICMP in', 'end');
+  settle(s);
+  const hole = transact6(s, 'pc1', globalIp6(D.pc3), { proto: 'tcp', dport: 5201 });
+  ok(transact6(s, 'pc1', globalIp6(D.pc3)).ok && !hole.ok && hole.phase === 'data' && hole.failDev === 'r3' && /PMTUD 黑洞/.test(hole.reason) && /NOICMP/.test(hole.reason) && /packet-too-big 一定要放行/.test(hole.reason),
+    'PMTUD 黑洞：ping 會通、TCP 連線也建立得起來，但裝滿的資料區段被 R2 丟掉，它回的 Packet Too Big 又被 R3 的 ACL 擋掉');
+  const bigp = transact6(s, 'pc3', globalIp6(D.pc1), { size: 1448 });
+  ok(!bigp.ok && !bigp.unr && !pmtuRows(s, D.pc3).length && /Packet Too Big 也送不回來/.test(bigp.reason), '大的 ping 也一樣：Packet Too Big 送不回來，來源只看到逾時');
+  cli('r3')('enable', 'configure terminal', 'ipv6 access-list NOICMP', 'no deny icmp any any packet-too-big', 'end');
+  settle(s);
+  const fixed = transact6(s, 'pc1', globalIp6(D.pc3), { proto: 'tcp', dport: 5201 });
+  ok(fixed.ok && fixed.mss === 1340, '拿掉擋 packet-too-big 的那一條：PMTUD 正常運作，連線通了');
+
+  // 比自己出口的 MTU 還大的封包：來源照出口的 MTU 切，除了最後一片，資料都是 8 的倍數 —— MTU 1500 切出來的第一片是 1496，不是 1500
+  flush(); setCapture(s, 'pc1', false); setCapture(s, 'pc1', true);
+  const j1 = transact6(s, 'pc1', pc2, { size: 2048 });
+  const jf = captureOf(s, 'pc1').frames.filter((f) => f.frag6 && !f.reply), jb = captureOf(s, 'pc1').frames.find((f) => f.icmp6 && f.icmp6.type === 'toobig');
+  ok(!j1.ok && j1.unr && j1.unr.mtu === 1400 && /自己切成 2 片送出/.test(text(j1)) && /送出 1496 位元組的封包/.test(text(j1)) && jf.length === 2 && jf[0].len === 1510 && jf[1].len === 622 && jb && jb.icmp6.orig.full === 1496,
+    '2048 位元組的 ping：來源照出口的 MTU 1500 切成 1496 + 608，第一片在 R1 還是太大 → Packet Too Big（裡面帶的是那一片）');
+  // 擷取的時間不會倒退：鄰居快取的項目用過五秒之後，背景補上一個確認對方還在的 NS（帶著一點延遲），接著才送的封包要排在它後面
+  advance(s, 60); settle(s);
+  setCapture(s, 'pc1', false); setCapture(s, 'pc1', true);
+  transact6(s, 'pc1', pc2); advance(s, 5); settle(s); transact6(s, 'pc1', pc2);
+  const tm = captureOf(s, 'pc1').frames;
+  ok(tm.some((f) => f.icmp6 && f.icmp6.type === 'ns' && f.icmp6.probe) && tm.every((f, k) => !k || (f.t > tm[k - 1].t && f.no === tm[k - 1].no + 1)),
+    '擷取的時間與編號一路往後：背景補上的 NS（確認鄰居還在）之後才送的封包，不會排到它前面');
+
+  // RA 的 MTU 選項：主機照路由器公告的 MTU 送 IPv6 封包
+  const lv2 = LEVELS.find((l) => l.id === 'l34');
+  const s2 = lv2.setup(); lv2.solve(s2); settle(s2);
+  const c2 = mk(s2), E = s2.devices;
+  setCapture(s2, 'pc-b', true);
+  c2('rt')('enable', 'configure terminal', 'interface GigabitEthernet0/0/1', 'ipv6 mtu 1280', 'end');
+  settle(s2); advance(s2, 200); settle(s2);
+  const ra = captureOf(s2, 'pc-b').frames.filter((f) => f.icmp6 && f.icmp6.type === 'ra').pop(), rab = frameBytes(ra);
+  ok(ip6Mtu(s2, E['pc-b'], E['pc-b'].ifaces[0]) === 1280 && ipMtu(s2, E['pc-b'], E['pc-b'].ifaces[0]) === 1500 && ip6Mtu(s2, E['pc-a'], E['pc-a'].ifaces[0]) === 1500 && ra && ra.icmp6.mtu === 1280 && ((rab[84] << 8) + rab[85]) === 1280,
+    'RA 的 MTU 選項跟著 ipv6 mtu：那個網段的主機送 IPv6 封包就不會超過 1280（IPv4 還是 1500），別的網段不受影響');
+  const t4 = transact6(s2, 'pc-a', globalIp6(E['pc-b']), { proto: 'tcp', dport: 5201 });
+  ok(t4.ok && t4.mss === 1220 && !/Packet Too Big/.test(text(t4)), 'TCP：PC-B 在 SYN-ACK 裡說的 MSS 就是 1220（1280 − 60），兩端一開始就不會送太大的區段');
+  const e1 = transact6(s2, 'pc-a', globalIp6(E['pc-b']), { size: 1448 });
+  const e2 = transact6(s2, 'pc-a', globalIp6(E['pc-b']), { size: 1448, seq: 2 });
+  ok(!e1.ok && e1.unr && e1.unr.code === 'P' && e1.unr.mtu === 1280 && e2.ok && /出口介面 .* 的 MTU 1280（路由器的 RA 公告的）/.test(text(e2)), '大的 ping：去程靠 Packet Too Big 學到 1280；回程 PC-B 自己就照 RA 公告的 MTU 切好了');
+}
+
 // ── 題庫與證照對照表的資料檢查 ──
 {
   const { QUESTIONS, TOPICS, LEVEL_TOPIC } = await import('../src/data/quiz.js');

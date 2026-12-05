@@ -46,15 +46,42 @@ const naFrame = (smac, target, dmac, dst, router) => v6f('icmp6', smac, dmac, ta
   { hl: 255, len: 72, reply: true, icmp6: { type: 'na', target: fmtIp6(target), lla: smac, r: !!router, s: true, o: true } });
 
 /** 一般的 IPv6 封包走過一段第二層的路：擷取畫面上的訊框。len 是 IPv6 封包的長度（標頭 40 個位元組） */
+/**
+ * IPv6 封包的大小（含 40 位元組的標頭）。沒有指定的話：ping 帶 56 位元組的資料；TCP 的 SYN / SYN-ACK 帶著選項（MSS、SACK、Window scale），
+ * 之後的 ACK 只有標頭；ICMPv6 的錯誤訊息是 8 個位元組的標頭加上原本的封包
+ */
+export const len6 = (p) => p.len || (p.err ? 48 + (p.err.orig.len || 104) : p.proto === 'icmp' ? 104 : p.proto === 'tcp' ? (p.ack ? 60 : 72) : p.sport === 53 || p.dport === 53 ? 88 : 96);
+
 export function dataFrame6(pkt, smac, dmac) {
-  const base = { v6: true, smac, dmac, src6: fmtIp6(pkt.src), dst6: fmtIp6(pkt.dst), hl: pkt.hl, reply: !!pkt.reply };
-  // ICMPv6 的錯誤訊息：8 個位元組的標頭後面接著原本的封包（放得下多少就放多少，不超過 1280 個位元組）
-  if (pkt.err) { const o = pkt.err.orig, ol = o.proto === 'icmp6' ? 104 : o.proto === 'tcp' ? 72 : 96; return { ...base, proto: 'icmp6', len: 48 + ol, icmp6: { type: pkt.err.type, code: pkt.err.code, orig: { ...o, len: ol } } }; }
-  if (pkt.proto === 'icmp') return { ...base, proto: 'icmp6', len: 104, icmp6: { type: pkt.reply ? 'reply' : 'echo', id: pkt.id || 1, seq: pkt.seq || 1 } };
-  if (pkt.proto === 'tcp') return { ...base, proto: 'tcp', sport: pkt.sport, dport: pkt.dport, len: 72 };
-  const dns = pkt.sport === 53 || pkt.dport === 53;
-  return { ...base, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, len: dns ? 88 : 96 };
+  const base = { v6: true, smac, dmac, src6: fmtIp6(pkt.src), dst6: fmtIp6(pkt.dst), hl: pkt.hl, reply: !!pkt.reply, len: len6(pkt) };
+  // ICMPv6 的錯誤訊息：後面接著原本的封包（放得下多少就放多少，整個不超過 1280 個位元組）；Packet Too Big 還帶著下一段的 MTU
+  if (pkt.err) return { ...base, proto: 'icmp6', icmp6: { type: pkt.err.type, code: pkt.err.code, ...(pkt.err.mtu ? { mtu: pkt.err.mtu } : {}), orig: pkt.err.orig } };
+  if (pkt.proto === 'icmp') return { ...base, proto: 'icmp6', icmp6: { type: pkt.reply ? 'reply' : 'echo', id: pkt.id || 1, seq: pkt.seq || 1 } };
+  // TCP：SYN / SYN-ACK 帶著 MSS（路上的 ipv6 tcp adjust-mss 會把它改小）；交握之後的封包都有 ACK，bulk 是裝滿的資料區段
+  if (pkt.proto === 'tcp') return { ...base, proto: 'tcp', sport: pkt.sport, dport: pkt.dport, ...(pkt.ack ? { ack: true } : { mss: pkt.mss || 1440 }), ...(pkt.bulk ? { bulk: true } : {}) };
+  return { ...base, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport };
 }
+
+/**
+ * 來源把太大的封包切成幾片（IPv6 只有來源可以分段）：每一片是 IPv6 標頭 40、Fragment 標頭 8，再加上一段資料（除了最後一片都是 8 的倍數）。
+ * f 是 dataFrame6 的訊框（len 是整個 IPv6 封包的大小）；mtu 是每一片最大多大。不用切就原樣回傳
+ */
+export function fragments6(f, mtu) {
+  if (!mtu || f.len <= mtu) return [f];
+  const per = Math.floor((mtu - 48) / 8) * 8, total = f.len - 40, out = [];
+  // Fragment 標頭裡的識別碼：同一個封包的每一片都一樣，接收端靠它拼回來
+  let id = 2166136261;
+  for (const ch of `${f.src6}>${f.dst6}|${f.proto}|${(f.icmp6 && f.icmp6.seq) || 0}|${f.sport || 0}|${f.reply ? 1 : 0}`) { id ^= ch.charCodeAt(0); id = Math.imul(id, 16777619); }
+  for (let off = 0; off < total; off += per) {
+    const n = Math.min(per, total - off);
+    out.push({ ...f, len: 48 + n, frag6: { off, more: off + n < total, id: id >>> 0, total: f.len, n: Math.ceil(total / per) } });
+  }
+  return out;
+}
+/** 切過之後，線路上最大的那一片有多大（沒切就是整個封包）：資料部分是 8 的倍數，所以 MTU 1500 切出來是 1496 */
+export const piece6 = (len, mtu) => (!mtu || len <= mtu ? len : 48 + Math.floor((mtu - 48) / 8) * 8);
+/** 切成幾片 */
+export const fragCount6 = (len, mtu) => (len <= mtu ? 1 : Math.ceil((len - 40) / (Math.floor((mtu - 48) / 8) * 8)));
 
 // ───────────────────────── 查詢與學習 ─────────────────────────
 

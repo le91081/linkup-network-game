@@ -18,7 +18,7 @@ import { fortiSession } from '../engine/fortios.js';
 import { iosRun, IOS_CMDS, consoleFollow } from './cli.js';
 import { counters, onBulk } from '../engine/wire.js';
 import { fortiRun } from './forticli.js';
-import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6 } from '../engine/sim6.js';
+import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
@@ -103,6 +103,15 @@ export function buildTerminal(ctx, body) {
   };
   const print = (t, c) => logs.push({ t, c });
   const st = () => app.state;
+  // TCP 連 IPv6 位址連不上的原因，照 Linux 的 errno：對方回 RST 是 Connection refused；路上的路由器回了 ICMPv6 錯誤的話，
+  // no route → Network is unreachable、address unreachable → No route to host、administratively prohibited → Permission denied；什麼都沒收到（null）才是逾時
+  const connErr6 = (res) => {
+    const u = res.unr, mine = res.failDev === dev.id && res.phase === 'request';
+    return res.responder && res.phase === 'request' ? 'Connection refused'
+      : (u && u.code === 'N') || (mine && res.failCode === 'N') ? 'Network is unreachable'
+        : (u && u.code === 'H') || (mine && res.failCode === 'H') ? 'No route to host'
+          : u && u.code === 'A' ? 'Permission denied' : null;
+  };
 
   const resolve = (name) => {
     if (parseIp(name) != null) return { ok: true, ip: parseIp(name), hops: [], log: [] };
@@ -440,18 +449,20 @@ export function buildTerminal(ctx, body) {
       const d6 = parseIp6(addr);
       if (d6 == null) print('IPv6 位址的格式不正確（網址裡的 IPv6 位址要加中括號，例如 curl http://[2001:db8::10]/）', 'bad');
       else {
-        const res = transact6(st(), dev.id, d6, { proto: 'tcp', dport: port });
+        // telnet 只看連不連得上；curl 還要把網頁抓回來（裝滿的資料區段：路徑 MTU 的問題到這一步才會出現）
+        const res = transact6(st(), dev.id, d6, { proto: 'tcp', dport: port, ...(c === 'telnet' ? { bulk: false } : {}) });
         app.showTrace(`${dev.name}> ${line}`, res.log, res.hops, res);
         if (res.ok && c === 'telnet') { print(`Trying ${fmtIp6(d6)}...`); print(`Connected to ${fmtIp6(d6)}.`, 'ok'); print("Escape character is '^]'.", 'dim'); }
         else if (res.ok) print('HTTP/1.1 200 OK', 'ok');
-        else {
+        else if (res.phase === 'data') {
+          // 連線建立了、要求也送出去了，但是伺服器回的大封包一直過不來：curl 就這樣等到逾時
+          print('curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received', 'bad');
+          print('  ↳ TCP 連線有建立起來（SYN、SYN-ACK、ACK 都很小），卡住的是後面裝滿的資料封包', 'hint');
+          print('  ↳ ' + res.reason, 'hint');
+        } else {
           // 連不上的原因照 Linux 的 errno：對方回 RST 是 Connection refused；路上的路由器回了 ICMPv6 錯誤的話，
           // no route → Network is unreachable、address unreachable → No route to host、administratively prohibited → Permission denied；什麼都沒收到才是逾時
-          const u = res.unr, mine = res.failDev === dev.id && res.phase === 'request';
-          const why = res.responder && res.phase === 'request' ? 'Connection refused'
-            : (u && u.code === 'N') || (mine && res.failCode === 'N') ? 'Network is unreachable'
-              : (u && u.code === 'H') || (mine && res.failCode === 'H') ? 'No route to host'
-                : u && u.code === 'A' ? 'Permission denied' : null;
+          const u = res.unr, why = connErr6(res);
           print(c === 'telnet' ? `telnet: Unable to connect to remote host: ${why || 'Connection timed out'}` : why ? `curl: (7) Failed to connect to ${fmtIp6(d6)} port ${port}: ${why}` : `curl: (28) Failed to connect to ${fmtIp6(d6)} port ${port}: Timed out`, 'bad');
           if (u) print(`  ↳ ${fmtIp6(u.from)}（${st().devices[u.dev].name}）回了 ICMPv6 Destination Unreachable，所以馬上就知道連不上，不用等到逾時`, 'hint');
           print('  ↳ ' + res.reason, 'hint');
@@ -478,8 +489,15 @@ export function buildTerminal(ctx, body) {
       }
     } else if (c === 'nc' || c === 'ncat' || c === 'netcat') {
       const pos = args.filter((x) => !x.startsWith('-')), t = pos[0] || '', port = +pos[1];
+      const d6 = t.includes(':') ? parseIp6(t) : null;
       if (!t || !(port >= 1 && port <= 65535)) print('用法：nc -zv <IP 或網域> <埠>（-z 只測連線、不送資料；-v 顯示結果）', 'warn');
-      else {
+      else if (d6 != null) {
+        // IPv6 位址：只做三向交握（-z 不送資料），連不上的原因照 Linux 的 errno
+        const res = transact6(st(), dev.id, d6, { proto: 'tcp', dport: port, bulk: false });
+        app.showTrace(`${dev.name}> ${line}`, res.log, res.hops, res);
+        if (res.ok) print(`Connection to ${fmtIp6(d6)} ${port} port [tcp/*] succeeded!`, 'ok');
+        else { print(`nc: connect to ${fmtIp6(d6)} port ${port} (tcp) failed: ${connErr6(res) || 'Connection timed out'}`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+      } else {
         const r = resolve(t);
         if (!r.ok) { print(`nc: getaddrinfo for host "${t}" port ${port}: Name or service not known`, 'bad'); print('  ↳ ' + r.reason, 'hint'); }
         else {
@@ -678,6 +696,28 @@ export function buildTerminal(ctx, body) {
       if (!(v >= 68 && v <= (jumboCapable(dev) && i.bind.t !== 'wlan' ? 9000 : 1500))) { print('Error: mtu greater than device maximum.', 'bad'); return; }
       if (v === 1500) delete i.mtu; else i.mtu = v;
       ctx.commit(true);
+      return;
+    }
+    if (is('route') && st().v6 && (only6 || (argv[2] || '').includes(':')) && (argv[1] === 'get' || (argv[1] === 'show' && argv[2] === 'cache') || (argv[1] === 'flush' && argv[2] === 'cache'))) {
+      // IPv6 的路徑 MTU：收到 Packet Too Big 之後，核心替那個目的地記一筆例外（10 分鐘過期）
+      if (argv[1] === 'flush') { if (!sudo) { print('Failed to send flush request: Operation not permitted', 'bad'); return; } clearPmtu(st(), dev); return; }
+      const rows = pmtuRows(st(), dev);
+      const one = (ip, get) => {
+        const r = lookup6(dev, ip), e = rows.find((x) => x.ip === ip);
+        if (!r) return null;
+        return `${fmtIp6(ip)}${get ? ' from ::' : ''}${r.via != null ? ` via ${fmtIp6(r.via)}` : ''} dev ${r.iface.id}${get ? ` proto ${r.via == null ? 'kernel' : r.nd ? 'ra' : 'static'} src ${fmtIp6(src6For(dev, ip))}` : ''} metric ${r.via == null ? 256 : 100} ${e ? `expires ${e.left}sec mtu ${e.mtu} ` : ''}pref medium`;
+      };
+      if (argv[1] === 'get') {
+        const ip = parseIp6(argv[2]);
+        if (ip == null) { print(`Error: inet6 prefix is expected rather than "${argv[2]}".`, 'bad'); return; }
+        const l = one(ip, true), e = rows.find((x) => x.ip === ip);
+        if (!l) { print('RTNETLINK answers: Network is unreachable', 'bad'); return; }
+        print(l, 'pre');
+        if (e) print(`  ↳ mtu ${e.mtu}：路上的路由器回過 ICMPv6 Packet Too Big，核心記下往這個位址的封包最大只能 ${e.mtu} 位元組（${Math.ceil(e.left / 60)} 分鐘後過期；sudo ip -6 route flush cache 清掉）`, 'hint');
+        return;
+      }
+      for (const e of rows) { const l = one(e.ip, false); if (l) print(l, 'pre'); }
+      if (!rows.length) print('  ↳ 沒有例外的路由：還沒有收過 ICMPv6 Packet Too Big', 'hint');
       return;
     }
     if (is('route') && argv[1] === 'get' && argv[2]) {

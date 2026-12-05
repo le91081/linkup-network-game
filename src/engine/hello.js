@@ -8,6 +8,7 @@
 // （只讀各協定算好放在 d.rt 裡的結果，不 import 那些模組：wire.js 會被它們間接 import，繞一圈回來容易出事）
 import { parseIp } from './ip.js';
 import { fmtIp6, parseCidr6, net6 } from './ip6.js';
+import { ip6Mtu } from './mtu.js';
 
 const BCAST = 'ff:ff:ff:ff:ff:ff';
 const K_DEFAULT = [1, 0, 1, 0, 0];
@@ -97,7 +98,7 @@ export function l3Hellos(state, d, i) {
   const v6 = rt.v6;
   if (state.v6 && v6 && v6.ll != null) {
     const raf = (prefix, bits, more) => ({ v6: true, proto: 'icmp6', smac: mac, dmac: '33:33:00:00:00:01', src6: fmtIp6(v6.ll), dst6: 'ff02::1', hl: 255, len: 104,
-      icmp6: { type: 'ra', lla: mac, prefix: `${fmtIp6(prefix)}/${bits}`, life: 1800, mtu: 1500, a: true, ...more } });
+      icmp6: { type: 'ra', lla: mac, prefix: `${fmtIp6(prefix)}/${bits}`, life: 1800, mtu: i.rogueRa && !(d.routing && i.ra) ? 1500 : ip6Mtu(state, d, i), a: true, ...more } });
     if (d.routing && (d.v6routing || d.kind === 'internet' || d.kind === 'firewall') && i.ra && v6.addrs.length) {
       const p = v6.addrs.find((a) => a.bits === 64) || v6.addrs[0];
       out.push({ every: 200, ra: true, f: raf(net6(p.ip, p.bits), p.bits, { m: !!i.raM, o: !!i.raO, a: !i.raNoAuto, pref: 'medium' }) });

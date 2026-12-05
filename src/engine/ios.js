@@ -1042,6 +1042,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['ip ospf bfd [...]', ([rest]) => onL3((i) => { if (/disable/i.test(rest || '')) { i.ospfBfdOff = true; delete i.ospfBfd; } else { i.ospfBfd = true; delete i.ospfBfdOff; } })],
     ['no ip ospf bfd [...]', () => onL3((i) => { delete i.ospfBfd; delete i.ospfBfdOff; })],
     ['no ip ospf mtu-ignore', () => onL3((i) => { delete i.ospfMtuIgnore; })],
+    ['ipv6 ospf mtu-ignore', () => onL3((i) => { i.ospf6MtuIgnore = true; })],
+    ['no ipv6 ospf mtu-ignore', () => onL3((i) => { delete i.ospf6MtuIgnore; })],
     ['ip mtu <n>', ([n]) => (+n >= 68 && +n <= 9216 ? onL3((i) => {
       const lim = l2Of(i);
       if (+n > lim) return err(`% ip mtu 不能比介面本身的 MTU（${lim}）大${dev().kind === 'router' ? '：先用 mtu <1500-9216> 把介面的 MTU 調大' : isCat9300(dev()) ? '：先用 system mtu 調大' : ''}`);
@@ -1049,6 +1051,16 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       return undefined;
     }) : err('ip mtu 的範圍是 68 – 9216'))],
     ['no ip mtu', () => onL3((i) => { delete i.mtu; })],
+    // ipv6 mtu：IPv6 封包從這個介面送出去最大多大（至少 1280）。RA 的 MTU 選項也跟著它，這個網段的主機就會照著用
+    ['ipv6 mtu <n>', ([n]) => onL3((i) => {
+      const lim = l2Of(i);
+      if (!/^\d+$/.test(n) || +n < 1280 || +n > lim) return err(`% ipv6 mtu 的範圍是 1280 – ${lim}（IPv6 規定每一段鏈路至少要能送 1280 位元組；上限是介面本身的 MTU）`);
+      if (+n === lim) delete i.mtu6; else i.mtu6 = +n;
+      return undefined;
+    })],
+    ['no ipv6 mtu [...]', () => onL3((i) => { delete i.mtu6; })],
+    ['ipv6 tcp adjust-mss <n>', ([n]) => (/^\d+$/.test(n) && +n >= 40 && +n <= 1454 ? onL3((i) => { i.adjMss6 = +n; }) : err('% ipv6 tcp adjust-mss 的範圍是 40 – 1454（IPv6 的 MSS 是 MTU − 60：6in4 通道用 1420、GRE 用 1416）'))],
+    ['no ipv6 tcp adjust-mss [...]', () => onL3((i) => { delete i.adjMss6; })],
     ['ip policy route-map <name>', ([name]) => onL3((i) => { i.policyRm = name; })],
     ['no ip policy route-map [...]', () => onL3((i) => { delete i.policyRm; })],
     ['ip tcp adjust-mss <n>', ([n]) => (/^\d+$/.test(n) && +n >= 500 && +n <= 1460 ? onL3((i) => { i.adjMss = +n; }) : err('% ip tcp adjust-mss 的範圍是 500 – 1460（IPsec 常用 1360、PPPoE 用 1452）'))],
@@ -6449,6 +6461,9 @@ export function runningConfig(state, dev) {
     if (i.ip6) l.push(` ipv6 address ${i.ip6.toUpperCase()}`);
     if (i.gp6) l.push(` ipv6 address ${i.gp6.name} ${i.gp6.suffix.toUpperCase()}`);
     if (i.mode6 === 'auto' && dev.kind !== 'host') l.push(` ipv6 address autoconfig${i.v6default ? ' default' : ''}`);
+    if (+i.mtu6) l.push(` ipv6 mtu ${+i.mtu6}`);
+    if (+i.adjMss6) l.push(` ipv6 tcp adjust-mss ${+i.adjMss6}`);
+    if (i.ospf6MtuIgnore) l.push(' ipv6 ospf mtu-ignore');
     if (i.raNoAuto) l.push(' ipv6 nd prefix default no-autoconfig');
     if (i.raM) l.push(' ipv6 nd managed-config-flag');
     if (i.raO) l.push(' ipv6 nd other-config-flag');

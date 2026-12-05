@@ -7,7 +7,7 @@ import { lispShow, deviceTracking } from '../engine/sda.js';
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, parseMask, netOf } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, net6 } from '../engine/ip6.js';
-import { dhcp6Bindings, hits6Of, DHCP6_PREF, DHCP6_VALID, transact6 } from '../engine/sim6.js';
+import { dhcp6Bindings, hits6Of, DHCP6_PREF, DHCP6_VALID, transact6, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { acl6Text } from '../engine/ios.js';
 import { vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsOf, fmtDur, portfastOn, macRows, clearMac, macAgeOf, sessionRows, clearSessions, saInfo, isTrunk, dtpSpeaker, unreachOf } from '../engine/sim.js';
 import { rttSamples, pingStats, iosMs, ispRows } from '../engine/latency.js';
@@ -59,7 +59,7 @@ import { registerShow } from '../engine/automation.js';
 import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
 import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs } from '../engine/ios.js';
-import { ipMtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
+import { ipMtu, ip6Mtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
 import { tunByName, tunnelDetail, dmvpnLines, nhrpLines, nhsLines, ipsecProfileLines, cryptoSessionLines, transformSetLines, bfdLines, pkiCertLines, pkiTrustpointLines } from './cli-tun.js';
 import { cacheFlowLines, flowMonitorLines, flowExporterLines } from './cli-flow.js';
 import { stpDetailLines, stpRootCost } from './cli-stp.js';
@@ -850,6 +850,13 @@ const SHOW = {
     return o;
   },
   'show ipv6 neighbor': (st, d) => SHOW['show ipv6 neighbors'](st, d),
+  // 路徑 MTU 的快取：這台自己送的封包收到 ICMPv6 Packet Too Big 之後記下來的（10 分鐘過期）
+  'show ipv6 mtu': (st, d) => {
+    if (!d.ifaces.some((i) => i.rt && i.rt.v6 && i.rt.v6.ll != null)) return ['% 這台設備沒有 IPv6'];
+    const rows = pmtuRows(st, d);
+    return [pad('MTU', 8) + pad('Since', 10) + 'Destination Address', ...rows.map((r) => pad(String(r.mtu), 8) + pad(hms(r.age), 10) + r.dst.toUpperCase()),
+      ...(rows.length ? [] : ['（空的：這台自己送出去的 IPv6 封包還沒有收過 ICMPv6 Packet Too Big。轉送別人的封包不會記在這裡 —— 路徑 MTU 是來源自己要記的）'])];
+  },
   'show ip arp': (st, d) => SHOW['show arp'](st, d),
   'show arp': (st, d) => {
     const o = [pad('Protocol', 10) + pad('Address', 18) + pad('Age (min)', 11) + pad('Hardware Addr', 17) + 'Type'];
@@ -1786,7 +1793,7 @@ function ipv6IfLines(st, d, i) {
   const hosts = i.raM ? 'Hosts use DHCP to obtain routable addresses.' : i.raO ? 'Hosts use stateless autoconfig for addresses.\n  Hosts use DHCP to obtain other configuration.' : 'Hosts use stateless autoconfig for addresses.';
   return [`${longIf(i.label)} is up, line protocol is up`, `  IPv6 is enabled, link-local address is ${v6up(v.ll)}`, '  No Virtual link-local address(es):',
     ...(v.addrs.length ? ['  Global unicast address(es):', ...v.addrs.map((a) => `    ${v6up(a.ip)}, subnet is ${v6up(net6(a.ip, a.bits))}/${a.bits}${a.src === 'slaac' ? ' [EUI]' : ''}`)] : ['  No global unicast address is configured']),
-    '  Joined group address(es):', ...groups.map((g) => '    ' + g), `  MTU is ${ipMtu(st, d, i)} bytes`, '  ICMP error messages limited to one every 100 milliseconds', '  ICMP redirects are enabled', '  ICMP unreachables are sent',
+    '  Joined group address(es):', ...groups.map((g) => '    ' + g), `  MTU is ${ip6Mtu(st, d, i)} bytes`, '  ICMP error messages limited to one every 100 milliseconds', '  ICMP redirects are enabled', '  ICMP unreachables are sent',
     ...(i.acl6In ? [`  Inbound access list ${i.acl6In}`] : []), ...(i.acl6Out ? [`  Outgoing access list ${i.acl6Out}`] : []),
     '  ND DAD is enabled, number of DAD attempts: 1', '  ND reachable time is 30000 milliseconds (using 30000)',
     ...(d.routing ? ['  ND advertised reachable time is 0 (unspecified)', '  ND advertised retransmit interval is 0 (unspecified)',
@@ -2150,10 +2157,12 @@ function v6Ready(st, d, print) {
 /** IOS 的 IPv6 ping：ping <IPv6 位址>、ping ipv6 <位址> [source <介面 | 位址>] */
 function ping6Lines(app, d, target, print, line) {
   const st = app.state, ip = parseIp6(target || '');
-  if (ip == null) { print('% 用法：ping ipv6 <IPv6 位址> [source <介面 | IPv6 位址>]', 'warn'); return; }
+  if (ip == null) { print('% 用法：ping ipv6 <IPv6 位址> [size <位元組>] [source <介面 | IPv6 位址>]', 'warn'); return; }
   if (!v6Ready(st, d, print)) return;
-  // source <介面 | 位址>：用哪個位址當來源
+  // source <介面 | 位址>：用哪個位址當來源；size：整個 IPv6 封包的大小（含 40 位元組的標頭，預設 100）
   const words = line.trim().split(/\s+/), so = words.findIndex((w, k) => k > 1 && 'source'.startsWith(w.toLowerCase()) && w.length >= 2);
+  const sz = words.findIndex((w, k) => k > 1 && 'size'.startsWith(w.toLowerCase()) && w.length >= 2), size = sz > 0 ? +words[sz + 1] : 100;
+  if (!(Number.isInteger(size) && size >= 48 && size <= 18024)) { print('% 用法：ping ipv6 <IPv6 位址> size <48-18024>', 'warn'); return; }
   let src;
   if (so > 0) {
     const nm = words[so + 1] || '', a = parseIp6(nm), sub = nm.match(/\.(\d+)$/);
@@ -2165,10 +2174,23 @@ function ping6Lines(app, d, target, print, line) {
     if (!v || v.ll == null) { print('% Invalid source. Must use IPv6 address or full interface name without spaces (e.g. Serial0/1)', 'warn'); return; }
     src = a != null ? a : v.addrs[0] ? v.addrs[0].ip : v.ll;
   }
-  const r = transact6(st, d.id, ip, src != null ? { src } : {});
-  app.showTrace(`${d.name}# ${line}`, r.log, r.hops, r);
+  const opt = { ...(src != null ? { src } : {}), ...(size !== 100 ? { size } : {}) };
+  // 五個封包一個一個送。有人收到 Packet Too Big、記下路徑 MTU 的那一個會掉（來源收到的印 B，回程才掉的印 .），下一個就照新的 MTU 切小：最多看到第三個就知道後面的結果
+  let r, first = null;
+  const log = [], hops = [], lost = [];
+  for (let n = 1; n <= 3; n++) {
+    r = transact6(st, d.id, ip, { ...opt, seq: n });
+    log.push(...r.log); hops.push(...r.hops);
+    if (r.ok || !r.learned) break;
+    const b = !!(r.unr && r.unr.code === 'P');
+    if (b && !first) first = r;
+    lost.push(b ? 'B' : '.');
+    if (n === 3) lost.pop();
+  }
+  const big = lost.length > 0;
+  app.showTrace(`${d.name}# ${line}`, log, hops, r);
   print('Type escape sequence to abort.', 'dim');
-  print(`Sending 5, 100-byte ICMP Echos to ${fmtIp6(ip).toUpperCase()}, timeout is 2 seconds:`);
+  print(`Sending 5, ${size}-byte ICMP Echos to ${fmtIp6(ip).toUpperCase()}, timeout is 2 seconds:`);
   if (src != null) print(`Packet sent with a source address of ${fmtIp6(src).toUpperCase()}`);
   // 自己的路由表裡就沒有往那裡的路：一個都送不出去
   if (!r.ok && r.failDev === d.id && r.failCode === 'N') {
@@ -2179,11 +2201,14 @@ function ping6Lines(app, d, target, print, line) {
     return;
   }
   // 路上的路由器回了 ICMPv6 錯誤：U 沒有路由、A 被 ACL 擋掉、H 問不到那個位址、T Hop Limit 用完
-  const u = r.unr, ch = u ? { N: 'U', A: 'A', H: 'H', T: 'T' }[u.code] : '.';
-  print(r.ok ? '!!!!!' : u && u.code === 'H' ? '.H.H.' : ch.repeat(5), r.ok ? 'ok' : 'bad');
-  const t = r.ok ? pingStats(st, r, 5, 118) : null;
-  print(`Success rate is ${r.ok ? 100 : 0} percent (${r.ok ? 5 : 0}/5)${r.ok ? `, round-trip min/avg/max = ${iosMs(t.min)}/${iosMs(t.avg)}/${iosMs(t.max)} ms` : ''}`);
-  if (u) print(`（${ch} 代表 ${fmtIp6(u.from).toUpperCase()} 回了 ICMPv6 ${{ N: 'Destination Unreachable（no route to destination：它沒有往這裡的路由）', A: 'Destination Unreachable（administratively prohibited：被 ACL 擋掉）', H: 'Destination Unreachable（address unreachable：它在自己的網段上問不到這個位址）。中間的 . 是它要先用 Neighbor Solicitation 問三次（3 秒）才放棄，比 ping 等的 2 秒還久', T: 'Time Exceeded（Hop Limit 用完了，路上有迴圈）' }[u.code]}）`, 'hint');
+  const u = r.unr, ch = u ? { N: 'U', A: 'A', H: 'H', T: 'T', P: 'B' }[u.code] : '.';
+  const rest = 5 - lost.length, got = r.ok ? rest : 0;
+  print(lost.join('') + (r.ok ? '!'.repeat(rest) : u && u.code === 'H' ? '.H.H.'.slice(0, rest) : ch.repeat(rest)), r.ok && !big ? 'ok' : r.ok ? 'warn' : 'bad');
+  const t = r.ok ? pingStats(st, r, got, size + 18) : null;
+  print(`Success rate is ${got * 20} percent (${got}/5)${r.ok ? `, round-trip min/avg/max = ${iosMs(t.min)}/${iosMs(t.avg)}/${iosMs(t.max)} ms` : ''}`);
+  if (first) print(`（B 代表 ${fmtIp6(first.unr.from).toUpperCase()} 回了 ICMPv6 Packet Too Big：${size} 位元組的封包比它下一段的 MTU（${first.unr.mtu}）大，IPv6 的路由器不會分段。這台記下路徑 MTU 之後，後面的封包自己先切成幾片再送 —— show ipv6 mtu 看得到）`, 'hint');
+  if (lost.includes('.') && r.ok) print('（前面的 . ：封包到了，但是一樣大的回應在回程被丟掉 —— Packet Too Big 是回給對方的，它記下路徑 MTU 之後，下一個回應才會自己切小）', 'hint');
+  if (u) print(`（${ch} 代表 ${fmtIp6(u.from).toUpperCase()} 回了 ICMPv6 ${{ N: 'Destination Unreachable（no route to destination：它沒有往這裡的路由）', A: 'Destination Unreachable（administratively prohibited：被 ACL 擋掉）', H: 'Destination Unreachable（address unreachable：它在自己的網段上問不到這個位址）。中間的 . 是它要先用 Neighbor Solicitation 問三次（3 秒）才放棄，比 ping 等的 2 秒還久', T: 'Time Exceeded（Hop Limit 用完了，路上有迴圈）', P: `Packet Too Big（封包比它下一段的 MTU ${u.mtu} 大）` }[u.code]}）`, 'hint');
   if (!r.ok) print('  ↳ ' + r.reason, 'hint');
 }
 /** IOS 的 IPv6 traceroute */
@@ -2863,6 +2888,7 @@ function showOrPing(app, devId, line, print) {
     const rest = tok.slice(1).join(' ');
     if (rest.startsWith('arp')) clearArp(st, d);
     else if (/^ipv6 nei/.test(rest)) clearNd(st, d);
+    else if (/^ipv6 mtu/.test(rest)) clearPmtu(st, d);
     else if (/^mac/.test(rest)) clearMac(st, d);
     else if (/^ip nat tr/.test(rest)) { clearSessions(st, d); if (st.dyn.natPool) delete st.dyn.natPool[d.id]; }
     else if (/^nat64 tr/.test(rest)) clearNat64(st, d);

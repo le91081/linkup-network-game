@@ -184,8 +184,15 @@ function v6Layers(f, L) {
   const out = [], m = f.icmp6, nd = m && (m.type === 'ns' || m.type === 'na' || m.type === 'ra');
   const mc = /^ff/i.test(f.dst6);
   out.push(L('Internet Protocol Version 6', [['來源', f.src6], ['目的', mc ? `${f.dst6}（多點傳送）` : f.dst6], ['Payload Length', String(Math.max(0, f.len - 54 - (f.tag != null ? 4 : 0)))],
-    ['Next Header', f.proto === 'icmp6' ? '58 (ICMPv6)' : f.proto === 'tcp' ? '6 (TCP)' : '17 (UDP)'],
+    ['Next Header', f.frag6 ? '44 (Fragment Header for IPv6)' : f.proto === 'icmp6' ? '58 (ICMPv6)' : f.proto === 'tcp' ? '6 (TCP)' : '17 (UDP)'],
     ['Hop Limit', nd ? `${f.hl}（鄰居探索的封包一定是 255：經過路由器就會少 1，收到不是 255 的直接丟掉，所以別的網段的人假造不了）` : String(f.hl)]]));
+  if (f.frag6) {
+    // 來源切開的封包：每一片都帶著 Fragment 標頭
+    const q = f.frag6, nx = f.proto === 'icmp6' ? '58 (ICMPv6)' : f.proto === 'tcp' ? '6 (TCP)' : '17 (UDP)';
+    out.push(L('Fragment Header for IPv6', [['Next Header', nx], ['Fragment Offset', String(q.off)], ['More Fragments', q.more ? '1（後面還有）' : '0（這是最後一片）'], ['Identification', '0x' + q.id.toString(16).padStart(8, '0')],
+      ['說明', `原本的封包有 ${q.total} 個位元組，比路徑上的 MTU 大，來源把它切成 ${q.n} 片：每一片都有自己的 IPv6 標頭與這個 Fragment 標頭，同一個封包的每一片 Identification 都一樣，目的地照 Offset 拼回來。IPv6 只有來源可以分段 —— 路上的路由器遇到太大的封包不會幫忙切，只會丟掉並回 ICMPv6 Packet Too Big${q.more ? '。這一片還不是最後一片，所以還看不出裡面完整的內容' : ''}`]]));
+    if (q.more) return out;
+  }
   if (m && m.type === 'ns') {
     out.push(L('Internet Control Message Protocol v6', [['Type', `Neighbor Solicitation (${ICMP6_TYPE.ns})`], ['Target Address', m.target], ['ICMPv6 Option', `Source link-layer address：${m.lla}`],
       ['說明', m.probe
@@ -197,11 +204,16 @@ function v6Layers(f, L) {
   } else if (m && m.type === 'ra') {
     out.push(L('Internet Control Message Protocol v6', [['Type', `Router Advertisement (${ICMP6_TYPE.ra})`], ['Cur Hop Limit', '64'],
       ['Flags', `Managed ${m.m ? 1 : 0}、Other ${m.o ? 1 : 0}、Prf (預設路由器的優先權)：${m.pref === 'high' ? 'High' : m.pref === 'low' ? 'Low' : 'Medium'}`], ['Router Lifetime', `${m.life} 秒（這段時間內可以把我當成預設閘道）`],
-      ['ICMPv6 Option', `Source link-layer address：${m.lla}`], ['ICMPv6 Option', `MTU：${m.mtu}`],
+      ['ICMPv6 Option', `Source link-layer address：${m.lla}`], ['ICMPv6 Option', `MTU：${m.mtu}${m.mtu < 1500 ? '（路由器這個介面的 ipv6 mtu：收到的主機送 IPv6 封包時就不會超過它）' : ''}`],
       ['ICMPv6 Option', `Prefix information：${m.prefix}，On-link 1、Autonomous ${m.a ? 1 : 0}，Valid 2592000 秒、Preferred 604800 秒`],
       ['說明', m.pref === 'high'
         ? '優先權是 High：同一個網段有好幾台在送 RA 的話，主機會優先把這一台當成預設閘道。正常的路由器很少改這個值 —— 先看來源的 MAC 是不是自己的路由器。RA 沒有任何驗證，誰都可以送：接使用者的埠要開 RA Guard'
         : `路由器每 200 秒向 ff02::1（所有節點）送一次。主機靠它知道三件事：預設閘道是誰（就是這個封包的來源，路由器的 link-local）、這個網段的前綴${m.a ? '（Autonomous = 1：自己用前綴組出位址，SLAAC）' : '（Autonomous = 0：不要自己組位址）'}、${m.m ? '位址要向 DHCPv6 要（Managed = 1）' : m.o ? '位址以外的設定（DNS）向 DHCPv6 要（Other = 1）' : '不需要 DHCPv6（M、O 都是 0）'}`]], m.pref === 'high' ? 'warn' : ''));
+  } else if (m && m.type === 'toobig') {
+    const o = m.orig || {};
+    out.push(L('Internet Control Message Protocol v6', [['Type', `Packet Too Big (${ICMP6_TYPE.toobig})`], ['Code', '0'], ['MTU', String(m.mtu)],
+      ['原本的封包', `${o.src6} → ${o.dst6}，${o.proto === 'icmp6' ? `ICMPv6 Echo ${o.reply ? 'reply' : 'request'}（seq=${o.seq || 1}）` : `${String(o.proto || '').toUpperCase()} ${o.sport} → ${o.dport}`}，${o.full || o.len} 個位元組`],
+      ['說明', `送這個訊息的路由器要把封包從 MTU 只有 ${m.mtu} 的介面送出去，封包比它大。IPv6 的路由器不會分段，只能丟掉，並且把那個介面的 MTU 告訴來源。來源記下這條路徑的 MTU（10 分鐘），之後自己先切小、或把 TCP 的區段裝小一點 —— 這就是 Path MTU Discovery。這個訊息被 ACL 或防火牆擋掉的話，來源永遠不知道要改小：ping 會通、網頁卻打不開（PMTUD 黑洞），所以 ICMPv6 的 packet-too-big 一定要放行。錯誤訊息後面帶著原本那個封包（放得下多少就放多少，整個不超過 1280 個位元組）`]], 'warn'));
   } else if (m && (m.type === 'unreach' || m.type === 'timex')) {
     const o = m.orig || {}, tx = m.type === 'timex';
     const why = tx ? 'Hop Limit 減到 0，封包被這台路由器丟掉。traceroute 就是靠它：故意送 Hop Limit 是 1、2、3… 的封包，看是誰回這個訊息。平常的流量收到它，代表路上有路由迴圈'
@@ -215,7 +227,12 @@ function v6Layers(f, L) {
   } else if (m) {
     out.push(L('Internet Control Message Protocol v6', [['Type', m.type === 'reply' ? `Echo (ping) reply (${ICMP6_TYPE.reply})` : `Echo (ping) request (${ICMP6_TYPE.echo})`], ['Identifier', '0x' + (m.id || 0).toString(16).padStart(4, '0')], ['Sequence', String(m.seq || 1)]]));
   }
-  if (f.proto === 'tcp') out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', f.reply ? 'SYN, ACK' : 'SYN']]));
+  if (f.proto === 'tcp') {
+    const data = f.bulk ? Math.max(0, f.len - 74 - (f.tag != null ? 4 : 0)) : 0;
+    out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', f.ack ? 'ACK' : f.reply ? 'SYN, ACK' : 'SYN'],
+      !f.ack && f.mss && ['Options', `Maximum segment size：${f.mss}（自己那一段的 MTU − 60：IPv6 的標頭 40 加上 TCP 的 20。兩端取小的那一個；路上的 ipv6 tcp adjust-mss 可以把它改小）`],
+      f.bulk && ['資料', `${data} 個位元組（裝滿一個區段）。IPv6 的封包在路上不能分段：比某一段的 MTU 大就會被那台路由器丟掉，它回的 Packet Too Big 要送得回來，送的人才知道要改小`]]));
+  }
   if (f.proto === 'udp') out.push(L('User Datagram Protocol', [['埠', `${f.sport} → ${f.dport}`]]));
   return out;
 }

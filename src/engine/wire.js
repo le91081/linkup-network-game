@@ -26,6 +26,7 @@ const PROTO_NO = { icmp: 1, tcp: 6, udp: 17, esp: 50 };
 /** 訊框的長度（位元組，不含前導碼與 FCS），給計數器與擷取畫面用 */
 export function frameLen(f) {
   const tag = f.tag != null ? 4 : 0;
+  if (f.no != null && f.len) return f.len; // 擷取下來的訊框（有編號）：len 已經是整個訊框的長度
   if (f.len) return f.len + 14 + tag; // 知道 IP 封包有多大（大的 ping、TCP 的資料區段、ICMP 需要分段）
   if (f.proto === 'arp') return 42 + tag;
   if (f.proto === 'stp') return (f.stp.ver === 3 ? 119 : 60) + tag; // 設定 BPDU 35、RST BPDU 36 個位元組（補到 60）；MST BPDU 另外帶區域的設定
@@ -45,9 +46,13 @@ export function frameLen(f) {
 /** 群組位址（廣播、多點傳送）：第一個位元組的最低位元是 1（01:00:5e…、01:80:c2…、IPv6 的 33:33…） */
 const isMulti = (mac) => mac === BCAST || (parseInt(String(mac || '00').slice(0, 2), 16) & 1) === 1;
 
+/** 第四層的資料有幾個位元組：訊框的長度扣掉前面 hdr 個位元組的標頭（Ethernet + IP + TCP / UDP），有 802.1Q 標籤再扣 4 */
+const payload = (f, hdr) => Math.max(0, frameLen(f) - (f.tag != null ? 4 : 0) - hdr);
+
 /** Wireshark 的 Protocol 欄位 */
 export function protoName(f) {
   const p = (n) => f.sport === n || f.dport === n;
+  if (f.frag6 && f.frag6.more) return 'IPv6'; // 還沒拼回來的那幾片：只看得到 IPv6 的 Fragment 標頭
   if (f.proto === 'arp') return 'ARP';
   if (f.proto === 'stp') return 'STP';
   if (f.proto === 'cdp') return 'CDP';
@@ -81,7 +86,7 @@ export function addrPair(f) {
   return [fmtIp(f.src), f.dst === 0xffffffff ? '255.255.255.255' : fmtIp(f.dst)];
 }
 /** ICMPv6 的類型號碼 */
-export const ICMP6_TYPE = { unreach: 1, timex: 3, echo: 128, reply: 129, rs: 133, ra: 134, ns: 135, na: 136 };
+export const ICMP6_TYPE = { unreach: 1, toobig: 2, timex: 3, echo: 128, reply: 129, rs: 133, ra: 134, ns: 135, na: 136 };
 /** ICMP（IPv4）Destination Unreachable 的 code（Wireshark 的寫法） */
 export const ICMP_UNREACH = { 0: 'Network unreachable', 1: 'Host unreachable', 4: 'Fragmentation needed', 13: 'Communication administratively filtered' };
 /** ICMPv6 Destination Unreachable 的 code（Wireshark 的寫法） */
@@ -110,8 +115,11 @@ export function infoOf(f) {
   if (f.glbp) return `G: ${f.glbp.grp}, Hello, IPv4${f.glbp.fwd ? ', Request/Response?' : ''}`;
   if (f.rip) return 'Response';
   if (f.proto === 'dhcp') return `DHCP ${DHCP_TYPE[f.dhcp.type]}  - Transaction ID 0x${f.dhcp.xid}`;
+  // 來源切開的 IPv6 封包：前面幾片只有 Fragment 標頭（nxt 是裡面的協定），最後一片到了才拼得回來
+  if (f.frag6 && f.frag6.more) return `IPv6 fragment (off=${f.frag6.off} more=y ident=0x${f.frag6.id.toString(16).padStart(8, '0')} nxt=${IP_PROTO[f.proto] ?? 59})`;
   if (f.proto === 'icmp6') {
     const m = f.icmp6;
+    if (m.type === 'toobig') return `Packet Too Big  MTU=${m.mtu}`;
     if (m.type === 'ns') return `Neighbor Solicitation for ${m.target} from ${m.lla}`;
     if (m.type === 'na') return `Neighbor Advertisement ${m.target} (${[m.r && 'rtr', m.s && 'sol', m.o && 'ovr'].filter(Boolean).join(', ')}) is at ${m.lla}`;
     if (m.type === 'ra') return `Router Advertisement from ${m.lla}`;
@@ -143,14 +151,14 @@ export function infoOf(f) {
     }
     if (name === 'SSHv2') return `${f.reply ? 'Server' : 'Client'}: Encrypted packet (len=${f.data.kind === 'out' ? 524 : 52})`;
     if (name === 'FTP') return f.data.kind === 'ftp' ? `Request: USER ${f.data.user}　Request: PASS ${f.data.pass}　Request: ${f.data.cmd}` : 'Response: 226 Transfer complete';
-    return `${f.sport} → ${f.dport} [PSH, ACK] Len=${frameLen(f) - 66}`;
+    return `${f.sport} → ${f.dport} [PSH, ACK] Len=${payload(f, 66)}`;
   }
-  if (f.proto === 'tcp' && f.bulk) return `${f.sport} → ${f.dport} [ACK] Seq=1 Ack=1 Win=64240 Len=${f.len - 40}${f.df ? '  [DF]' : ''}`;
-  if (f.proto === 'tcp') return `${f.sport} → ${f.dport} ${flags(f)} Seq=${f.ack ? 1 : 0}${f.ack || f.reply ? ' Ack=1' : ''} Win=64240 Len=0`;
+  if (f.proto === 'tcp' && f.bulk) return `${f.sport} → ${f.dport} [ACK] Seq=1 Ack=1 Win=64240 Len=${payload(f, f.v6 ? 74 : 54)}${f.df ? '  [DF]' : ''}`;
+  if (f.proto === 'tcp') return `${f.sport} → ${f.dport} ${flags(f)} Seq=${f.ack ? 1 : 0}${f.ack || f.reply ? ' Ack=1' : ''} Win=64240 Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
   if (name === 'DNS') return f.reply ? 'Standard query response A' : 'Standard query A';
   if (name === 'TFTP') return f.data && f.data.kind === 'tftp' ? `${f.data.op === 'RRQ' ? 'Read' : 'Write'} Request, File: ${f.data.file}, Transfer type: octet` : 'Acknowledgement, Block: 1';
   if (name === 'SNMP') return snmpInfo(f);
-  return `${f.sport} → ${f.dport} Len=${frameLen(f) - 42}`;
+  return `${f.sport} → ${f.dport} Len=${payload(f, f.v6 ? 62 : 42)}`;
 }
 
 /** SNMP：v1 / v2c 的 community 是明文；v3 加密之後只看得到使用者名稱 */
@@ -261,7 +269,10 @@ function record(state, devId, f, how, at) {
   const d = state.devices[devId], own = d && d.ifaces.some((i) => i.rt && i.rt.mac === f.dmac || i.rt && i.rt.mac === f.smac);
   c.seq++;
   // 同一秒之內的訊框，時間往後錯開一點點，才排得出先後
-  const t = at != null ? Math.max(0, at - c.t0) : state.clock - c.t0 + ((c.seq % 5000) * 0.000213) % 0.95;
+  let t = at != null ? Math.max(0, at - c.t0) : state.clock - c.t0 + ((c.seq % 5000) * 0.000213) % 0.95;
+  // 現在才送的訊框不會排在已經記下來的前面（背景的訊框帶著一點隨機的延遲，可能剛好落在這一秒的後面）
+  const last = c.frames[c.frames.length - 1];
+  if (at == null && last && last.t >= t) t = last.t + 0.000213;
   c.frames.push({ ...f, no: c.seq, t, how: how || (own || isMulti(f.dmac) ? '' : 'promisc'), len: frameLen(f) });
   // 事後補上的訊框比已經記下來的早：照時間排回去，編號跟著重排
   const n = c.frames.length;
@@ -715,6 +726,7 @@ export function displayFilter(text) {
     if (t === 'rip') return wrap((f) => !!f.rip);
     if (t === 'ip') return wrap((f) => !isL2Frame(f) && !f.v6);
     if (t === 'ipv6') return wrap((f) => !!f.v6);
+    if (t === 'ipv6.fraghdr') return wrap((f) => !!f.frag6); // 來源切開的 IPv6 封包（帶著 Fragment 標頭）
     if (t === 'icmpv6') return wrap((f) => f.proto === 'icmp6');
     if (Object.hasOwn(names, t)) return wrap((f) => (names[t] ? protoName(f) === names[t] : f.proto === t));
     return null;
@@ -766,9 +778,9 @@ function sniff(state, devId, pid, dir, f) {
   if (f.proto === 'arp') body = f.arp.op === 1 ? `arp who-has ${fmtIp(f.arp.tip)} tell ${fmtIp(f.arp.sip)}` : `arp reply ${fmtIp(f.arp.sip)} is-at ${f.arp.sha}`;
   else if (f.v6) {
     const m = f.icmp6, e6 = (ip, port) => (f.proto === 'tcp' || f.proto === 'udp' ? `${ip}.${port}` : ip);
-    const what = m ? (m.type === 'ns' ? `icmp6: neighbor sol: who has ${m.target}` : m.type === 'na' ? `icmp6: neighbor adv: tgt is ${m.target}` : m.type === 'ra' ? 'icmp6: router advertisement' : m.type === 'unreach' ? `icmp6: ${(m.orig || {}).dst6} unreachable ${{ 0: 'route', 1: 'prohibited', 3: 'address' }[m.code] || 'code ' + m.code}` : m.type === 'timex' ? `icmp6: time exceed in-transit for ${(m.orig || {}).dst6}` : `icmp6: echo ${m.type === 'reply' ? 'reply' : 'request'} seq ${m.seq || 1}`)
-      : f.proto === 'tcp' ? (f.reply ? 'syn 1 ack 1' : 'syn 1') : `${f.proto} ${Math.max(0, (f.len || 48) - 48)}`;
-    body = `${e6(f.src6, f.sport)} -> ${e6(f.dst6, f.dport)}: ${what}`;
+    const what = m ? (m.type === 'ns' ? `icmp6: neighbor sol: who has ${m.target}` : m.type === 'na' ? `icmp6: neighbor adv: tgt is ${m.target}` : m.type === 'ra' ? 'icmp6: router advertisement' : m.type === 'unreach' ? `icmp6: ${(m.orig || {}).dst6} unreachable ${{ 0: 'route', 1: 'prohibited', 3: 'address' }[m.code] || 'code ' + m.code}` : m.type === 'timex' ? `icmp6: time exceed in-transit for ${(m.orig || {}).dst6}` : m.type === 'toobig' ? `icmp6: too big ${m.mtu}` : `icmp6: echo ${m.type === 'reply' ? 'reply' : 'request'} seq ${m.seq || 1}`)
+      : f.proto === 'tcp' ? (f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : `${f.proto} ${Math.max(0, (f.len || 48) - 48)}`;
+    body = `${e6(f.src6, f.sport)} -> ${e6(f.dst6, f.dport)}: ${f.frag6 && f.frag6.more ? `frag (0x${f.frag6.id.toString(16).padStart(8, '0')}:${f.len - 48}@${f.frag6.off}+)` : what}`;
   } else {
     const q = f.inner || {};
     const what = f.proto === 'icmp' && f.icmpErr === 'unreach' ? `icmp: ${f.code === 0 ? 'net' : 'host'} ${q.dst != null ? fmtIp(q.dst) : ''} unreachable${f.code === 13 ? ' - admin prohibited filter' : ''}`
