@@ -281,7 +281,7 @@ export const LEVELS93 = [
       { t: '三向交握', d: 'TCP 傳資料之前要先建立連線：用戶端送 SYN，伺服器回 SYN-ACK，用戶端再回 ACK。三個封包走完，兩邊才開始傳資料。' },
       { t: '埠號：送給哪一個程式', d: 'IP 位址找到主機，埠號找到主機上的程式。伺服器在固定的埠「聽」（HTTPS 443、SSH 22）；用戶端每條連線隨機挑一個來源埠（暫時埠），回應就送回那個埠。' },
       { t: '被拒絕 (refused)', d: 'SYN 到了主機，但那個埠沒有程式在聽：主機馬上回一個 RST。用戶端立刻知道連不上。代表「路是通的，只是服務沒開」。' },
-      { t: '沒有回應 (timed out)', d: 'SYN 在半路被防火牆或 ACL 丟掉：沒有任何人回應，用戶端重送幾次之後才放棄。代表要去查路徑上的過濾與路由。' },
+      { t: '沒有回應 (timed out)', d: 'SYN 在半路被防火牆或 ACL 丟掉：沒有任何人回應。用戶端（Linux）等 1、2、4、8、16、32 秒各重送一次 SYN，再等 64 秒、總共兩分鐘多才放棄 —— 這段時間終端機就停在那裡（按 Ctrl+C 中斷；nc -w 3、curl --connect-timeout 3 只等 3 秒），封包擷取裡看得到一個一個重送的 SYN。代表要去查路徑上的過濾與路由。' },
       { t: '路由器回的 ICMP', d: '路由器丟掉封包時，預設會回一個 ICMP Destination Unreachable 告訴來源（被 ACL 擋掉是 administratively prohibited），用戶端馬上顯示 No route to host。防火牆不回；路由器的介面設了 no ip unreachables 也不回（這一關的 R1 就是）—— 這時候才是逾時。' },
     ],
     setup() {
@@ -332,7 +332,7 @@ export const LEVELS93 = [
         answer: 'rst', explain: '「連線被拒絕」反而是好消息：代表封包到得了那台主機，只是那個服務沒有開。',
       },
       {
-        type: 'ask', id: 'filtered', label: '連 3389 等很久才逾時，原因是？', tip: '在 PC 的終端機輸入 telnet 10.2.2.80 3389，再看 R1 →「ACL」分頁每一條規則的命中次數（或 CLI 的 show access-lists）。',
+        type: 'ask', id: 'filtered', label: '連 3389 等很久才逾時，原因是？', tip: '在 PC 的終端機輸入 telnet 10.2.2.80 3389：它印了 Trying 就停在那裡，SYN 在第 1、3、7、15… 秒重送（不想等就按 Ctrl+C，或改用 nc -zv -w 3 10.2.2.80 3389）。再看 R1 →「ACL」分頁每一條規則的命中次數（或 CLI 的 show access-lists）：每重送一次就多一次命中。',
         q: '伺服器的 3389 明明開著，但 PC 上 telnet 10.2.2.80 3389 等了很久才逾時。為什麼和 22 埠的反應不一樣？',
         options: [
           { v: 'drop', t: 'SYN 在 R1 就被 ACL 丟掉，沒有任何人回應，PC 只能等到逾時' },

@@ -304,11 +304,14 @@ test('ICMPv6 的錯誤訊息：主機的 ping / traceroute / curl 看得到路�
   await expect(out(page)).toContainText(/1\s+2001:db8:a::1 \(2001:db8:a::1\)\s+[\d.]+ ms !N\s+[\d.]+ ms !N\s+[\d.]+ ms !N/);
   // TCP 連線馬上就知道連不上，不用等逾時
   await typeCmd(page, 'curl http://[2001:db8:b::99]/');
-  await expect(out(page)).toContainText('curl: (7) Failed to connect to 2001:db8:b::99 port 80: No route to host');
+  await expect(out(page)).toContainText(/curl: \(7\) Failed to connect to 2001:db8:b::99 port 80 after \d+ ms: Couldn't connect to server/);
+  await expect(out(page)).toContainText('No route to host（curl 不印原因，加 -v 才看得到）');
   await typeCmd(page, 'curl http://[2001:db8:ffff::1]/');
-  await expect(out(page)).toContainText('curl: (7) Failed to connect to 2001:db8:ffff::1 port 80: Network is unreachable');
-  await typeCmd(page, 'curl http://[2001:db8:a::10]:8081/');
-  await expect(out(page)).toContainText('curl: (7) Failed to connect to 2001:db8:a::10 port 8081: Connection refused');
+  await expect(out(page)).toContainText(/curl: \(7\) Failed to connect to 2001:db8:ffff::1 port 80 after \d+ ms: Couldn't connect to server/);
+  await expect(out(page)).toContainText('Network is unreachable（curl 不印原因，加 -v 才看得到）');
+  await typeCmd(page, 'curl -v http://[2001:db8:a::10]:8081/');
+  await expect(out(page)).toContainText(/[*] connect to 2001:db8:a::10 port 8081 from 2001:db8:a:[0-9a-f:]+ port \d+ failed: Connection refused/);
+  await expect(out(page)).toContainText(/curl: \(7\) Failed to connect to 2001:db8:a::10 port 8081 after \d+ ms: Couldn't connect to server/);
   expect(await scan(page, '#panel', 'PC-A・終端機')).toEqual([]);
   // 擷取：錯誤訊息裡帶著原本那個封包
   await pick(page, 'pc-a', '封包擷取');
@@ -817,14 +820,38 @@ test('TCP 連不上的原因：對方回的 RST 擷取得到（Connection refuse
   await page.keyboard.press('Escape');
   // 3389 被 R1 的 ACL 擋掉，介面又設了 no ip unreachables：什麼都沒收到，等到逾時
   await pick(page, 'pc', '終端機');
+  // telnet 印了 Trying 就停在那裡：核心在第 1、3、7、15、31、63 秒重送 SYN，第 127 秒才放棄
+  const input = page.locator('#panel .term-input');
   await typeCmd(page, 'telnet 10.2.2.80 3389');
-  await expect(out(page)).toContainText('telnet: Unable to connect to remote host: Connection timed out');
+  await expect(out(page)).toContainText('Trying 10.2.2.80...');
   await expect(out(page)).toContainText('R1 的 Gi0/0/0 設了 no ip unreachables：不回 ICMP Destination Unreachable，PC 什麼都收不到');
-  await typeCmd(page, 'nc -zv 10.2.2.80 3389', 'curl http://10.2.2.80:3389/', 'nc -zv 10.2.2.80 22', 'curl http://10.2.2.80:8081/');
-  await expect(out(page)).toContainText('nc: connect to 10.2.2.80 (10.2.2.80) port 3389 (tcp) failed: Connection timed out');
-  await expect(out(page)).toContainText('curl: (28) Failed to connect to 10.2.2.80 port 3389 after 21032 ms: Timed out');
-  await expect(out(page)).toContainText('nc: connect to 10.2.2.80 (10.2.2.80) port 22 (tcp) failed: Connection refused');
-  await expect(out(page)).toContainText('curl: (7) Failed to connect to 10.2.2.80 port 8081: Connection refused');
+  await expect(out(page)).toContainText('連線卡住了（connect 還沒回來）：SYN 送出去之後什麼都沒收到。Linux 會在第 1、3、7、15、31、63 秒重送 SYN');
+  await expect(out(page)).not.toContainText('Connection timed out');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止'); // 指令還在跑：沒有提示字元
+  await expect(page.locator('#panel .prompt')).toHaveText('');
+  await tick(page, 127);
+  await expect(out(page)).toContainText('telnet: Unable to connect to remote host: Connection timed out');
+  await expect(out(page)).toContainText('等了 127 秒，SYN 重送了 6 次都沒有回答：核心放棄了（ETIMEDOUT）');
+  await expect(input).toHaveAttribute('placeholder', 'ping 192.168.1.1');
+  // 程式自己的期限：nc -w、curl --connect-timeout
+  await typeCmd(page, 'clear', 'nc -zv -w 3 10.2.2.80 3389');
+  await tick(page, 3);
+  await expect(out(page)).toContainText('nc: connect to 10.2.2.80 port 3389 (tcp) timed out: Operation now in progress');
+  await expect(out(page)).toContainText('等了 3 秒（-w 3），這段時間 SYN 重送了 1 次，都沒有回答');
+  await typeCmd(page, 'curl --connect-timeout 5 http://10.2.2.80:3389/');
+  await tick(page, 5);
+  await expect(out(page)).toContainText(/curl: \(28\) Connection timed out after 500\d milliseconds/);
+  // Ctrl+C：不等了
+  await typeCmd(page, 'nc -zv 10.2.2.80 3389');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await input.press('Control+c');
+  await expect(out(page)).toContainText('^C');
+  await expect(input).toHaveAttribute('placeholder', 'ping 192.168.1.1');
+  // 被拒絕的馬上就知道（nc 給的是位址的時候不重複印一次；curl 8 只說花了多久，原因在 -v 或下面的提示）
+  await typeCmd(page, 'nc -zv 10.2.2.80 22', 'curl http://10.2.2.80:8081/');
+  await expect(out(page)).toContainText('nc: connect to 10.2.2.80 port 22 (tcp) failed: Connection refused');
+  await expect(out(page)).toContainText(/curl: \(7\) Failed to connect to 10.2.2.80 port 8081 after \d+ ms: Couldn't connect to server/);
+  await expect(out(page)).toContainText('Connection refused（curl 不印原因，加 -v 才看得到）');
   expect(await scan(page, '#panel', 'PC・終端機（Connection refused / timed out）')).toEqual([]);
   // R1：介面上是 never sent；改回預設
   await pick(page, 'r1', 'CLI');
@@ -838,8 +865,9 @@ test('TCP 連不上的原因：對方回的 RST 擷取得到（Connection refuse
   await expect(out(page)).toContainText('telnet: Unable to connect to remote host: No route to host');
   await expect(out(page)).toContainText('10.1.1.1（R1）回了 ICMP Destination Unreachable，所以馬上就知道連不上，不用等到逾時');
   await typeCmd(page, 'curl http://10.2.2.80:3389/', 'nc -zv 10.9.9.9 80', 'ssh admin@10.2.2.99');
-  await expect(out(page)).toContainText('curl: (7) Failed to connect to 10.2.2.80 port 3389: No route to host');
-  await expect(out(page)).toContainText('nc: connect to 10.9.9.9 (10.9.9.9) port 80 (tcp) failed: Network is unreachable');
+  await expect(out(page)).toContainText(/curl: \(7\) Failed to connect to 10.2.2.80 port 3389 after \d+ ms: Couldn't connect to server/);
+  await expect(out(page)).toContainText('No route to host（curl 不印原因，加 -v 才看得到）');
+  await expect(out(page)).toContainText('nc: connect to 10.9.9.9 port 80 (tcp) failed: Network is unreachable');
   await expect(out(page)).toContainText('ssh: connect to host 10.2.2.99 port 22: No route to host');
   expect(await scan(page, '#panel', 'PC・終端機（No route to host）')).toEqual([]);
   // 擷取：RST, ACK 那一列與它的細節；用旗標篩選
@@ -855,7 +883,13 @@ test('TCP 連不上的原因：對方回的 RST 擷取得到（Connection refuse
   await expect(det).toContainText('RST, ACK（那個埠不接受連線');
   await filter.fill('icmp.type == 3');
   await expect(list.locator('.cap-row', { hasText: 'Destination unreachable (Communication administratively filtered)' }).first()).toBeVisible();
-  expect(await scan(page, '#panel', 'PC・封包擷取（RST）')).toEqual([]);
+  // 重送的 SYN：[TCP Retransmission]，同一個來源埠、同一個序號
+  await filter.fill('tcp.analysis.retransmission');
+  const again = list.locator('.cap-row', { hasText: /\[TCP Retransmission\] \d+ → 3389 \[SYN\] Seq=0 Win=64240 Len=0/ }).last(); // 清單是最新的在上面：最下面那一個是第一次重送
+  await expect(again).toBeVisible();
+  await again.click();
+  await expect(det).toContainText('這個 SYN 是重送的（第 1 次）：前一個送出去之後什麼都沒收到');
+  expect(await scan(page, '#panel', 'PC・封包擷取（RST、重送的 SYN）')).toEqual([]);
 });
 
 test('TCP 的結束與重設：連線做完的 FIN, ACK 擷取得到；BIG-IP 沒有成員時先交握再 RST（nc 說成功、curl 是 Connection reset by peer）', async ({ page }) => {
@@ -865,7 +899,7 @@ test('TCP 的結束與重設：連線做完的 FIN, ACK 擷取得到；BIG-IP �
   await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
   await pick(page, 'pc', '終端機');
   await typeCmd(page, 'nc -zv 10.2.2.80 80');
-  await expect(out(page)).toContainText('Connection to 10.2.2.80 (10.2.2.80) 80 port [tcp/*] succeeded!');
+  await expect(out(page)).toContainText('Connection to 10.2.2.80 80 port [tcp/http] succeeded!');
   // 追蹤紀錄最後多一行：FIN 不播動畫
   await expect(page.locator('.cl', { hasText: '連線結束：FIN, ACK → FIN, ACK → ACK（這三個封包不播動畫，封包擷取裡看得到）' })).toBeVisible();
   await pick(page, 'pc', '封包擷取');
@@ -893,7 +927,7 @@ test('TCP 的結束與重設：連線做完的 FIN, ACK 擷取得到；BIG-IP �
   await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
   await pick(page, 'pc', '終端機');
   await typeCmd(page, 'nc -zv 10.0.20.100 80');
-  await expect(out(page)).toContainText('Connection to 10.0.20.100 (10.0.20.100) 80 port [tcp/*] succeeded!');
+  await expect(out(page)).toContainText('Connection to 10.0.20.100 80 port [tcp/http] succeeded!');
   await expect(out(page)).toContainText('nc -z 只看三向交握有沒有完成，所以它說成功');
   await expect(page.locator('.cl', { hasText: 'BIG-IP 先收下連線（還沒挑成員），回覆 TCP SYN-ACK' })).toBeVisible();
   await expect(page.locator('.cl', { hasText: '三向交握已經完成，BIG-IP 把這條連線重設：回覆 TCP RST' })).toBeVisible();
@@ -915,4 +949,55 @@ test('TCP 的結束與重設：連線做完的 FIN, ACK 擷取得到；BIG-IP �
   await rst.click();
   await expect(page.locator('#panel .cap-detail')).toContainText('RST, ACK（連線剛建立就被對方重設：三向交握已經完成');
   expect(await scan(page, '#panel', '使用者 PC・封包擷取（RST）')).toEqual([]);
+});
+
+test('SYN 的重送：連線卡住的時候去 R1 把 ACL 拿掉，下一次重送的 SYN 就連上；ssh -o ConnectTimeout、暫停時的提示、Ctrl+C 之後 && 後面的不做', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l176');
+  await pick(page, 'pc', '終端機');
+  const input = page.locator('#panel .term-input');
+  // 3389 被 R1 的 ACL 擋掉（介面是 no ip unreachables）：nc 什麼都不印，停在那裡
+  await typeCmd(page, 'nc -zv 10.2.2.80 3389');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await expect(out(page)).toContainText('連線卡住了（connect 還沒回來）');
+  await expect(out(page)).toContainText('或是用 nc -zv -w 3 10.2.2.80 3389 只等 3 秒');
+  await expect(out(page)).not.toContainText('nc: connect to');
+  // nc 還在跑：到 R1 把 ACL 從介面上拿掉
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'interface GigabitEthernet0/0/0', 'no ip access-group NO-RDP in', 'end');
+  await tick(page, 8);
+  // 回到 PC：這段時間裡重送的 SYN 連上了，結果已經印在終端機裡；追蹤紀錄是那一次重送
+  await pick(page, 'pc', '終端機');
+  await expect(out(page)).toContainText(/第 \d+ 秒重送的 SYN（第 \d 次重送）有了結果/);
+  await expect(out(page)).toContainText('Connection to 10.2.2.80 3389 port [tcp/ms-wbt-server] succeeded!');
+  await expect(input).toHaveAttribute('placeholder', 'ping 192.168.1.1');
+  await expect(page.locator('.cl', { hasText: /等了 \d+ 秒沒有回答，重送 TCP SYN → 埠 3389（第 \d 次重送）/ })).toBeVisible();
+  await page.locator('.cl.has-frame').first().click();
+  await expect(page.locator('.popover.frame')).toContainText(/旗標 SYN：三向交握的第一步，請求建立連線（第 \d 次重送：前一個 SYN 送出去之後什麼都沒收到）/);
+  await page.keyboard.press('Escape');
+  // ssh：10.2.2.99 沒有人用，R1 問不到它的 MAC 又不回 ICMP —— 等到 ConnectTimeout
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'clear', 'ssh -o ConnectTimeout=5 admin@10.2.2.99');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await expect(out(page)).not.toContainText('ssh: connect to host');
+  await tick(page, 5);
+  await expect(out(page)).toContainText('ssh: connect to host 10.2.2.99 port 22: Connection timed out');
+  await expect(out(page)).toContainText('等了 5 秒（ConnectTimeout=5），這段時間 SYN 重送了 2 次，都沒有回答');
+  // 模擬時間暫停的時候：提醒重送的 SYN 要等按了繼續才會送
+  await page.evaluate(() => { window.linkup.paused = true; });
+  await typeCmd(page, 'clear', 'curl http://10.2.2.99/ && date');
+  await expect(out(page)).toContainText('模擬時間暫停中：按上方的繼續，重送的 SYN 才會送出去');
+  await page.evaluate(() => { window.linkup.paused = false; });
+  // Ctrl+C：curl 不等了，&& 後面的 date 也不會做
+  await input.press('Control+c');
+  await expect(out(page)).toContainText('^C');
+  await expect(input).toHaveAttribute('placeholder', 'ping 192.168.1.1');
+  await expect(out(page)).not.toContainText('CST');
+  await expect(out(page)).not.toContainText('curl: (');
+  // 沒有卡住的照舊：-v 看得到連上的那一行
+  await typeCmd(page, 'curl -v --connect-timeout 3 http://10.2.2.80/');
+  await expect(out(page)).toContainText('*   Trying 10.2.2.80:80...');
+  await expect(out(page)).toContainText('* Connected to 10.2.2.80 (10.2.2.80) port 80');
+  await expect(out(page)).toContainText('HTTP/1.1 200 OK');
+  expect(await scan(page, '#panel', 'PC・終端機（SYN 的重送）')).toEqual([]);
 });

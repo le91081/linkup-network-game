@@ -75,10 +75,11 @@ const ends = (c) => ({ from: c.from, to: c.to, src: c.src, sport: c.sport, dst: 
  * 開始連線：完成 TCP 三向交握。回傳 { ok, reason, res（給動畫用的追蹤結果）, conn }。
  * 連得上不代表可以登入：接下來還要用 remoteLogin 驗證帳號密碼。
  */
-export function remoteOpen(state, fromId, proto, ip, user) {
+export function remoteOpen(state, fromId, proto, ip, user, extra) {
   const dport = PORT[proto];
   const cid = 'c' + (state.dyn.cseq = (state.dyn.cseq || 0) + 1);
-  const res = transact(state, fromId, { proto: 'tcp', dst: ip, dport, keep: cid });
+  // extra：{ sport, retx, retxBack } —— connect 卡住之後重送的 SYN（engine/connjob.js）
+  const res = transact(state, fromId, { proto: 'tcp', dst: ip, dport, keep: cid, ...(extra || {}) });
   if (!res.ok) return { ok: false, res, reason: res.reason };
   const d = state.devices[res.responder];
   const conn = { cid, from: fromId, to: d.id, proto, ip, user: user || '', src: res.srcIp, sport: res.sport, dport, seen: fmtIp(res.seenSrc ?? res.srcIp), tries: 0, authed: false };

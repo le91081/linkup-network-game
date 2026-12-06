@@ -21,7 +21,7 @@ import { portSpecHit, portSpecText } from './aclport.js';
 import { computeOspf6 } from './ospf.js';
 
 import { raBlocked } from './l2sec.js';
-import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact } from './sim.js';
+import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO } from './sim.js';
 import { fmtIp } from './ip.js';
 import { zoneHas } from './sdwan.js';
 
@@ -472,7 +472,7 @@ function deliver6(dev, pkt) {
   return `${dev.name} 沒有在 ${pkt.proto.toUpperCase()}/${pkt.dport} 提供服務（連線被拒絕）`;
 }
 
-const desc6 = (p) => (p.err ? `ICMPv6 ${ERR6[p.err.k].name}` : p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
+const desc6 = (p) => (p.err ? `ICMPv6 ${ERR6[p.err.k].name}` : p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}${p.retx ? '，重送' : ''}）` : `TCP SYN → 埠 ${p.dport}${p.retx ? `（第 ${p.retx} 次重送）` : ''}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
   + `　${fmtIp6(p.src)} → ${fmtIp6(p.dst)}`;
 
 function forward6(state, ctx, startId, pkt) {
@@ -607,7 +607,7 @@ function forward6(state, ctx, startId, pkt) {
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
       frame: { v6: true, smac: r.iface.rt.mac, dmac: tmac, tags: [...new Set(tgt.path.map((h) => h.tag).filter((t) => t != null))], src6: fmtIp6(pkt.src), dst6: fmtIp6(pkt.dst), hl: pkt.hl,
         proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply, id: pkt.id, wifi: tgt.path.some((h) => h.wifi), len: len6(pkt), ...(pkt.err ? { err: pkt.err } : {}),
-        ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.mss && !pkt.ack ? { mss: pkt.mss } : {}), ...(pkt.frag && len6(pkt) > pkt.frag ? { frag: pkt.frag, pieces: fragCount6(len6(pkt), pkt.frag) } : {}) } });
+        ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.retx ? { retx: pkt.retx } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.mss && !pkt.ack ? { mss: pkt.mss } : {}), ...(pkt.frag && len6(pkt) > pkt.frag ? { frag: pkt.frag, pieces: fragCount6(len6(pkt), pkt.frag) } : {}) } });
     for (const h of tgt.path) ctx.hops.push({ ...h, reply: pkt.reply, proto: pkt.proto === 'icmp' ? 'icmp6' : pkt.proto, ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.err ? { err: pkt.err.type } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.bulk ? { bulk: true } : {}) });
     if (!ctx.quiet) {
       // 線路上真的有訊框：沿路的交換器學到來源 MAC，介面的計數器、封包擷取、SPAN 都看得到
@@ -813,21 +813,22 @@ export function transact6(state, fromId, dst, spec = {}) {
   const proto = spec.proto || 'icmp';
   let from = null;
   // learned：這一趟有人（來源或回應方）收到 Packet Too Big、記下了新的路徑 MTU —— 下一個封包的結果會不一樣
-  const done = (r) => ({ ...r, srcIp: from, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.pmtu ? { learned: true } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}) });
+  const done = (r) => ({ ...(ctx.sport ? { sport: ctx.sport } : {}), ...r, srcIp: from, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.pmtu ? { learned: true } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}) });
   if (isLocal6(src, dst)) {
     ctx.log.push({ dev: fromId, kind: 'ok', text: `${fmtIp6(dst)} 就是自己，本機迴路成功` });
     return done({ ok: true, responder: fromId });
   }
   from = spec.src ?? srcFor(src, dst);
   const sport = spec.sport || (proto === 'icmp' ? 0 : 49152 + (fnv(String(fromId) + dst.toString(16)) % 16000));
+  if (proto === 'tcp') ctx.sport = sport;
   // ICMPv6 Echo 的識別碼（同一個 ping 的每個封包都一樣）與序號
   const echo = proto === 'icmp' ? { id: 1 + (fnv('echo|' + fromId) % 65000), seq: spec.seq || 1 } : {};
   // spec.size：整個 IPv6 封包的大小（ping -s 的資料 + 48）；spec.df：不讓來源分段（ping -M do）；spec.pmtuProbe：不准分段，而且不理會之前記下來的路徑 MTU（tracepath）
   const size = proto !== 'tcp' && +spec.size > 0 ? Math.max(48, +spec.size) : 0;
   const myIf = (lookup6(src, dst, from) || {}).iface || null;
   const req = { src: from, dst, hl: spec.hl || 64, reply: false, proto, sport, dport: spec.dport || 0, icmp: proto === 'icmp' ? 'echo-request' : undefined, ...echo,
-    ...(size ? { len: size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.pmtuProbe ? { pmtuProbe: true } : {}), ...(proto === 'tcp' ? { mss: ip6Mtu(state, src, myIf) - 60 } : {}) };
-  ctx.log.push({ dev: fromId, kind: 'tx', text: '送出 ' + desc6(req) + (size ? `（${size} 位元組）` : '') });
+    ...(size ? { len: size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.pmtuProbe ? { pmtuProbe: true } : {}), ...(proto === 'tcp' ? { mss: ip6Mtu(state, src, myIf) - 60 } : {}), ...(spec.retx && proto === 'tcp' ? { retx: +spec.retx } : {}) };
+  ctx.log.push({ dev: fromId, kind: 'tx', text: (req.retx ? `等了 ${SYN_RTO[req.retx - 1] || 64} 秒沒有回答，重送 ` : '送出 ') + desc6(req) + (size ? `（${size} 位元組）` : '') });
   const a = forward6(state, ctx, fromId, req);
   // 比自己的 MTU（或記下來的路徑 MTU）大，又不准分段：在本機就送不出去
   if (!a.ok && a.local) return done({ ok: false, reason: a.reason, failDev: fromId, phase: 'request', dfLocal: a.mtu });
@@ -890,7 +891,7 @@ export function transact6(state, fromId, dst, spec = {}) {
   // 回應方從哪個介面回（Echo reply 和請求一樣大；SYN-ACK 帶著自己的 MSS）
   const peerIf = (lookup6(target, from, dst) || {}).iface || a.rxIf || null;
   const rep = { src: dst, dst: from, hl: 64, reply: true, proto, sport: req.dport, dport: sport, icmp: proto === 'icmp' ? 'echo-reply' : undefined, ...echo,
-    ...(size ? { len: size } : {}), ...(proto === 'tcp' ? { mss: ip6Mtu(state, target, peerIf) - 60 } : {}) };
+    ...(size ? { len: size } : {}), ...(proto === 'tcp' ? { mss: ip6Mtu(state, target, peerIf) - 60 } : {}), ...(spec.retxBack && proto === 'tcp' ? { retx: true } : {}) };
   ctx.log.push({ dev: a.dev, kind: 'rx', text: '收到，回覆 ' + desc6(rep) });
   const b = forward6(state, ctx, a.dev, rep);
   if (!b.ok) {

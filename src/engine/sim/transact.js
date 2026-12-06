@@ -3,7 +3,7 @@
 import { fmtIp, isPrivate, parseIp } from '../ip.js';
 import { ipMtu } from '../mtu.js';
 import { QUIET, ephPort, hash, initTtl, selMatch, setQuiet } from './core.js';
-import { dropCode, forward, isLocal, noRouteReason, pktDesc, sessionTtl, unreachMuted, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
+import { dropCode, forward, isLocal, noRouteReason, pktDesc, sessionTtl, SYN_RTO, unreachMuted, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
 import { debugOf } from '../wire.js';
 import { debugLog } from '../ops.js';
 import { lookupRoute } from './l3.js';
@@ -173,9 +173,11 @@ function bulkSend(state, ctx, o, mss) {
 import { portalGate } from '../portal.js';
 function transactInner(state, fromId, spec) {
   // vsLater：負載平衡器沒有成員可以接 TCP 連線時，原因等它交握完、回 RST 的那一步才寫進追蹤紀錄
-  const ctx = { ct: {}, log: [], hops: [], l3: [], cid: spec.keep || null, vrf: spec.vrf || '', vrfDev: fromId, vsLater: spec.proto === 'tcp' };
+  // retx：這是重送的 SYN（connect 卡住時 Linux 照 1、3、7… 秒重送，engine/connjob.js）—— 路上有連線紀錄的設備不會多一筆
+  const ctx = { ct: {}, log: [], hops: [], l3: [], cid: spec.keep || null, vrf: spec.vrf || '', vrfDev: fromId, vsLater: spec.proto === 'tcp', ...(spec.retx ? { retx: true } : {}) };
   const src = state.devices[fromId];
-  const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.deep ? { deep: ctx.deep } : {}), ...(ctx.wfBlock ? { wfBlock: ctx.wfBlock } : {}), ...(ctx.dnsf ? { dnsf: ctx.dnsf } : {}), ...(ctx.mailTag ? { mailTag: ctx.mailTag } : {}), ...(ctx.utm ? { utm: ctx.utm } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}), ...(ctx.rttl != null ? { rttl: ctx.rttl } : {}) });
+  // sport / srcIp：TCP 連不上的時候也回傳用了哪個來源位址與來源埠（重送的 SYN 要用同一個埠）
+  const done = (r) => ({ ...(ctx.sport != null ? { sport: ctx.sport, srcIp: ctx.srcIp } : {}), ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.deep ? { deep: ctx.deep } : {}), ...(ctx.wfBlock ? { wfBlock: ctx.wfBlock } : {}), ...(ctx.l7 ? { l7: true } : {}), ...(ctx.dnsf ? { dnsf: ctx.dnsf } : {}), ...(ctx.mailTag ? { mailTag: ctx.mailTag } : {}), ...(ctx.utm ? { utm: ctx.utm } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}), ...(ctx.rttl != null ? { rttl: ctx.rttl } : {}) });
   let srcIp = spec.srcIp;
   if (srcIp == null) {
     if (isLocal(src, spec.dst, spec.vrf || '')) {
@@ -203,8 +205,9 @@ function transactInner(state, fromId, spec) {
   const sp = icmp ? id : spec.sport ?? ephPort(src, id); // ICMP 沒有埠，這裡放的是識別碼
   // 從網際網路上的用戶端連進來：到業者的閘道之前，已經在骨幹裡走了幾站
   const far = src.kind === 'internet' && !src.ifaces.some((i) => i.rt && i.rt.ip === srcIp) ? ispPath(src, srcIp, spec.dst).hops.length + 1 : 0;
-  const pkt = { proto: spec.proto, src: srcIp, dst: spec.dst, sport: sp, dport: icmp ? 0 : spec.dport, ttl: spec.ttl || initTtl(src, srcIp) - far, reply: false, data: spec.data || null, ...(spec.size ? { len: +spec.size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.host ? { host: spec.host } : {}), ...(spec.qname ? { qname: spec.qname } : {}), ...(spec.attack ? { attack: spec.attack } : {}), ...(spec.mail ? { mail: spec.mail } : {}), ...(spec.flood ? { flood: true } : {}), ...(spec.ecmp ? { ecmp: spec.ecmp } : {}), ...(spec.oif ? { oif: spec.oif } : {}) };
-  ctx.log.push({ dev: fromId, kind: 'tx', text: `送出 ${pktDesc(pkt)}` });
+  const pkt = { proto: spec.proto, src: srcIp, dst: spec.dst, sport: sp, dport: icmp ? 0 : spec.dport, ttl: spec.ttl || initTtl(src, srcIp) - far, reply: false, data: spec.data || null, ...(spec.size ? { len: +spec.size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.host ? { host: spec.host } : {}), ...(spec.qname ? { qname: spec.qname } : {}), ...(spec.attack ? { attack: spec.attack } : {}), ...(spec.mail ? { mail: spec.mail } : {}), ...(spec.flood ? { flood: true } : {}), ...(spec.ecmp ? { ecmp: spec.ecmp } : {}), ...(spec.oif ? { oif: spec.oif } : {}), ...(spec.retx && spec.proto === 'tcp' ? { retx: +spec.retx } : {}) };
+  if (spec.proto === 'tcp') { ctx.sport = sp; ctx.srcIp = srcIp; }
+  ctx.log.push({ dev: fromId, kind: 'tx', text: `${pkt.retx ? `等了 ${SYN_RTO[pkt.retx - 1] || 64} 秒沒有回答，重送` : '送出'} ${pktDesc(pkt)}` });
   const a = forward(state, ctx, fromId, pkt);
   if (!a.ok && a.local) return done({ ok: false, reason: a.reason, failDev: fromId, phase: 'request', dfLocal: a.mtu });
   if (!a.ok && a.ptb) {
@@ -312,9 +315,9 @@ function transactInner(state, fromId, spec) {
       const lost = (what, f, phase) => {
         const why = !f.ok ? f.reason : f.dev !== fromId ? `被送到 ${state.devices[f.dev].name}，不是 ${src.name}` : `來源不是當初連的 ${fmtIp(spec.dst)}，${src.name} 不認得`;
         delete res.reset;
-        Object.assign(res, { phase, failDev: f.dev, responder: a.dev, rstLost: true, reason: `${a.reason}。但是 ${lb.name} 回的 ${what} 沒有回到 ${src.name}：${why}。${src.name} 什麼都沒收到，只能等到逾時` });
+        Object.assign(res, { phase, failDev: f.dev, responder: a.dev, rstLost: true, ...(what === 'SYN-ACK' ? { saLost: true } : {}), reason: `${a.reason}。但是 ${lb.name} 回的 ${what} 沒有回到 ${src.name}：${why}。${src.name} 什麼都沒收到，只能等到逾時` });
       };
-      const sa = { proto: 'tcp', ...view, ttl: t0, reply: true };
+      const sa = { proto: 'tcp', ...view, ttl: t0, reply: true, ...(spec.retxBack ? { retx: true } : {}) };
       ctx.log.push({ dev: a.dev, kind: 'rx', text: `${lb.name} 先收下連線（還沒挑成員），回覆 ${pktDesc(sa)}` });
       const b = forward(state, ctx, a.dev, sa);
       if (!(b.ok && b.dev === fromId && sa.src === spec.dst)) { lost('SYN-ACK', b, 'reply'); return done(res); }
@@ -358,7 +361,7 @@ function transactInner(state, fromId, spec) {
   const resp = state.devices[a.dev];
   // 目的地是網際網路上的主機（不是業者的閘道自己）：業者的骨幹裡還有幾站，回應回到業者的閘道時 TTL 已經少了這麼多
   if (resp.kind === 'internet' && !resp.ifaces.some((i) => i.rt && i.rt.ip === rv.src)) ctx.isp = ispPath(resp, rv.src, rv.dst);
-  const rp = { proto: pkt.proto, ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ...(icmp && spec.size ? { len: +spec.size } : {}) };
+  const rp = { proto: pkt.proto, ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ...(icmp && spec.size ? { len: +spec.size } : {}), ...(spec.retxBack && spec.proto === 'tcp' ? { retx: true } : {}) };
   ctx.log.push({ dev: a.dev, kind: 'rx', text: `收到請求，回覆 ${pktDesc(rp)}` });
   const b = forward(state, ctx, a.dev, rp);
   if (b.ok) ctx.rttl = rp.ttl; // 回應到達時剩下的 TTL（ping 顯示的就是這個）
@@ -412,14 +415,14 @@ function transactInner(state, fromId, spec) {
  *  'netunreach'：自己就沒有往那裡的路由，或收到 ICMP network unreachable / ICMPv6 no route（ENETUNREACH）
  *  'hostunreach'：自己問不到下一站的 MAC，或收到 ICMP host unreachable、administratively prohibited（code 13）/ ICMPv6 address unreachable（EHOSTUNREACH）
  *  'denied'：收到 ICMPv6 administratively prohibited（EACCES；IPv4 的 code 13 是 EHOSTUNREACH）
- *  'reset'：連線建立之後馬上被對方重設（ECONNRESET）
+ *  'reset'：連線建立之後馬上被對方重設（ECONNRESET）—— 防火牆的安全設定檔看到內容之後才擋掉的（r.l7：網頁過濾、應用程式控管、IPS、防毒）也算這一種
  *  'timeout'：什麼都沒收到，SYN 重送到放棄（ETIMEDOUT）
  * 用戶端只看得到「自己收到了什麼」：封包在路上被丟掉、對方的 RST 或路由器的 ICMP 錯誤送不回來，結果都是逾時
  */
 export function connErrno(r, fromId, v6 = false) {
   if (!r || r.ok) return null;
   if (r.rst) return 'refused';
-  if (r.reset) return 'reset';
+  if (r.reset || r.l7) return 'reset';
   const u = r.unr, mine = r.failDev === fromId && r.phase === 'request';
   if ((u && u.code === 'N') || (mine && r.failCode === 'N')) return 'netunreach';
   if ((u && u.code === 'H') || (mine && r.failCode === 'H')) return 'hostunreach';

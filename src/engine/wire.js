@@ -94,6 +94,10 @@ export const ICMP6_UNREACH = { 0: 'no route to destination', 1: 'Administrativel
 /** 封包細節裡 TCP 旗標那一行（含說明）。RST 有 seq：三向交握已經完成才被重設的；沒有：SYN 直接被拒絕 */
 export const tcpFlagNote = (f) => (f.rst ? (f.seq != null ? 'RST, ACK（連線剛建立就被對方重設：三向交握已經完成，用戶端看到的是 Connection reset by peer）' : 'RST, ACK（那個埠不接受連線：對方的核心直接重設，用戶端看到的是 Connection refused）')
   : f.fin ? 'FIN, ACK（這一端沒有資料要送了，結束連線：對方也回一個 FIN, ACK，最後再一個 ACK）' : f.data ? 'PSH, ACK' : f.ack ? 'ACK' : f.reply ? 'SYN, ACK' : 'SYN');
+/** 重送的 SYN / SYN-ACK（Wireshark 的 [TCP Retransmission]）：細節裡的說明 */
+export const tcpRetxNote = (f) => (!f.retx ? null : f.reply
+  ? '這個 SYN-ACK 是重送的：伺服器又收到同一個 SYN，表示它上一個 SYN-ACK 沒有送到用戶端，再回一次（序號和上一個一樣）'
+  : `這個 SYN 是重送的${typeof f.retx === 'number' ? `（第 ${f.retx} 次）` : ''}：前一個送出去之後什麼都沒收到。Linux 等 1、2、4、8、16、32 秒各重送一次（序號和第一個一樣），最後再等 64 秒才放棄（Connection timed out）`);
 const flags = (f) => (f.proto !== 'tcp' ? '' : f.rst ? '[RST, ACK]' : f.fin ? '[FIN, ACK]' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
 const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK' };
 
@@ -159,7 +163,7 @@ export function infoOf(f) {
   }
   if (f.proto === 'tcp' && f.bulk) return `${f.sport} → ${f.dport} [ACK] Seq=1 Ack=1 Win=64240 Len=${payload(f, f.v6 ? 74 : 54)}${f.df ? '  [DF]' : ''}`;
   if (f.proto === 'tcp' && f.rst) return `${f.sport} → ${f.dport} [RST, ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=0 Len=0`;
-  if (f.proto === 'tcp') return `${f.sport} → ${f.dport} ${flags(f)} Seq=${f.seq ?? (f.ack ? 1 : 0)}${f.ack || f.reply ? ` Ack=${f.ackno ?? 1}` : ''} Win=64240 Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
+  if (f.proto === 'tcp') return `${f.retx ? '[TCP Retransmission] ' : ''}${f.sport} → ${f.dport} ${flags(f)} Seq=${f.seq ?? (f.ack ? 1 : 0)}${f.ack || f.reply ? ` Ack=${f.ackno ?? 1}` : ''} Win=64240 Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
   if (name === 'DNS') return f.reply ? 'Standard query response A' : 'Standard query A';
   if (name === 'TFTP') return f.data && f.data.kind === 'tftp' ? `${f.data.op === 'RRQ' ? 'Read' : 'Write'} Request, File: ${f.data.file}, Transfer type: octet` : 'Acknowledgement, Block: 1';
   if (name === 'SNMP') return snmpInfo(f);
@@ -270,7 +274,13 @@ const MAX_FRAMES = 500;
 /** at：這個訊框真正的時間（背景的控制訊框是事後補上去的）；沒有給就是現在 */
 function record(state, devId, f, how, at) {
   const c = (state.dyn.cap || {})[devId];
-  if (!c || !c.on || (at != null && at < c.t0)) return;
+  if (!c || !c.on) return;
+  // 補送的封包（engine/connjob.js：時間一次跳了很多秒，時鐘暫時撥回它該送的那一秒）：照那個時間排回去，同一趟裡的先後照舊
+  const rp = state.dyn.replay;
+  if (at == null && rp) { at = Math.max(state.clock + (((c.seq + 1) % 5000) * 0.000213) % 0.95, (rp[devId] || 0) + 0.000213); rp[devId] = at; }
+  if (at != null && at < c.t0) return;
+  // [TCP Retransmission]：和 Wireshark 一樣，要在這一份擷取裡看過同一個 SYN（或 SYN-ACK）才標成重送 —— 擷取是後來才開始的話，第一個看到的不標
+  if (f.retx && !c.frames.some((x) => x.proto === 'tcp' && !x.ack && !x.rst && !!x.reply === !!f.reply && x.sport === f.sport && x.dport === f.dport && (f.v6 ? x.src6 === f.src6 && x.dst6 === f.dst6 : !x.v6 && x.src === f.src && x.dst === f.dst))) { f = { ...f }; delete f.retx; }
   const d = state.devices[devId], own = d && d.ifaces.some((i) => i.rt && i.rt.mac === f.dmac || i.rt && i.rt.mac === f.smac);
   c.seq++;
   // 同一秒之內的訊框，時間往後錯開一點點，才排得出先後
@@ -744,6 +754,7 @@ export function displayFilter(text) {
       lldp: 'LLDP', dtp: 'DTP', lacp: 'LACP', udld: 'UDLD', vtp: 'VTP', ospf: 'OSPF', eigrp: 'EIGRP', vrrp: 'VRRP', hsrp: 'HSRP', glbp: 'GLBP', pim: 'PIMv2', igmp: 'IGMPv2',
       ntp: 'NTP', snmp: 'SNMP', syslog: 'Syslog', gre: 'GRE', ftp: 'FTP', tftp: 'TFTP', radius: 'RADIUS', isakmp: 'ISAKMP' };
     if (t === 'rip') return wrap((f) => !!f.rip);
+    if (t === 'tcp.analysis.retransmission') return wrap((f) => f.proto === 'tcp' && !!f.retx); // 重送的 SYN / SYN-ACK
     if (/^tcp\.flags\.(syn|ack|reset|push|fin)$/.test(t)) { const bit = TCP_FLAG[t.slice(10)]; return wrap((f) => f.proto === 'tcp' && bit(f)); } // 只寫欄位名稱：這個旗標有設
     if (t === 'ip') return wrap((f) => !isL2Frame(f) && !f.v6);
     if (t === 'ipv6') return wrap((f) => !!f.v6);

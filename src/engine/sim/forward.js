@@ -106,13 +106,16 @@ function aclCheck(list, pkt, rx) {
 export const UNREACH_CODE = { N: 0, H: 1, U: 3, A: 13 };
 export const UNREACH_NAME = { 0: 'network unreachable', 1: 'host unreachable', 3: 'port unreachable', 13: 'administratively prohibited' };
 
+/** connect() 卡住的時候 Linux 重送 SYN 的間隔（秒）：1、2、4、8、16、32（tcp_syn_retries = 6），最後一次再等 64 秒才放棄 */
+export const SYN_RTO = [1, 2, 4, 8, 16, 32];
+
 export function pktDesc(p) {
   const what =
     p.icmpErr === 'timex' ? 'ICMP Time Exceeded (type 11 code 0，TTL 在轉送途中用完)'
     : p.icmpErr === 'unreach' ? `ICMP Destination Unreachable (type 3 code ${p.code}，${UNREACH_NAME[p.code] || ''})`
     : p.icmpErr ? `ICMP 需要分段 (type 3 code 4，MTU ${p.mtu})`
     : p.proto === 'icmp' ? (p.reply ? 'ICMP Echo Reply' : 'ICMP Echo Request')
-      : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`)
+      : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}${p.retx ? '，重送' : ''}）` : `TCP SYN → 埠 ${p.dport}${p.retx ? `（第 ${p.retx} 次重送）` : ''}`)
         : p.proto === 'esp' ? 'ESP 加密封包' : p.proto === 'gre' ? 'GRE 封包' : p.natt ? 'NAT-T（UDP 4500 裡的 ESP）'
           : (p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`);
   return `${what}　${fmtIp(p.src)} → ${fmtIp(p.dst)}`;
@@ -865,16 +868,17 @@ export function forward(state, ctx, startId, pkt) {
         const u = utmCheck(state, dev, dev.policies[v.rule - 1], v.rule, pkt);
         if (u.note) log.push({ dev: dev.id, kind: 'info', text: u.note });
         if (u.deep) ctx.deep = { dev: dev.id, rule: v.rule };
-        if (u.drop) { T('fw_forward_handler', `webfilter block, policy-${v.rule}`); if (u.block) ctx.wfBlock = { ...u.block, dev: dev.id }; return drop(u.drop); }
+        // ctx.l7：安全設定檔是看到內容（網址、應用程式、檔案）之後才擋的 —— 三向交握其實已經完成，用戶端不會卡在 connect 重送 SYN
+        if (u.drop) { T('fw_forward_handler', `webfilter block, policy-${v.rule}`); if (u.block) ctx.wfBlock = { ...u.block, dev: dev.id }; ctx.l7 = true; return drop(u.drop); }
         const ai = appIpsCheck(dev, dev.policies[v.rule - 1], v.rule, pkt);
         if (ai.note) log.push({ dev: dev.id, kind: 'info', text: ai.note });
-        if (ai.drop) { T('fw_forward_handler', `${ai.ips ? 'IPS' : 'application control'} block, policy-${v.rule}`); return drop(ai.drop); }
+        if (ai.drop) { T('fw_forward_handler', `${ai.ips ? 'IPS' : 'application control'} block, policy-${v.rule}`); ctx.l7 = true; return drop(ai.drop); }
         const avr = avCheck(state, dev, dev.policies[v.rule - 1], v.rule, pkt);
         if (avr.note) log.push({ dev: dev.id, kind: 'info', text: avr.note });
-        if (avr.drop) { T('fw_forward_handler', `antivirus block, policy-${v.rule}`); return drop(avr.drop); }
+        if (avr.drop) { T('fw_forward_handler', `antivirus block, policy-${v.rule}`); ctx.l7 = true; return drop(avr.drop); }
         const efr = emailCheck(state, dev, dev.policies[v.rule - 1], v.rule, pkt);
         if (efr.note) log.push({ dev: dev.id, kind: efr.tag ? 'warn' : 'info', text: efr.note });
-        if (efr.drop) { T('fw_forward_handler', `emailfilter block, policy-${v.rule}`); return drop(efr.drop); }
+        if (efr.drop) { T('fw_forward_handler', `emailfilter block, policy-${v.rule}`); ctx.l7 = true; return drop(efr.drop); }
         if (efr.tag) ctx.mailTag = { ...efr.tag, dev: dev.id };
         const pol = dev.policies[v.rule - 1];
         if (pol && pol.utm && pol.dnsf && pkt.proto === 'udp' && pkt.dport === 53 && !pkt.reply) ctx.dnsf = { dev: dev.id, rule: v.rule };
@@ -1108,7 +1112,7 @@ export function forward(state, ctx, startId, pkt) {
         + (path.some((h) => h.vx) ? `　[VXLAN VNI ${[...new Set(path.filter((h) => h.vx).map((h) => h.vx.vni))].join(',')}：${[...new Set(path.filter((h) => h.vx).map((h) => `${fmtIp(h.vx.a.ip)} → ${fmtIp(h.vx.b.ip)}`))].join('、')}]` : '')
         + (tgt.path.some((h) => h.wifi) ? '　[Wi-Fi]' : ''),
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
-      frame: { smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.seq != null ? { seq: pkt.seq, ackno: pkt.ackno } : {}), ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, code: pkt.code, mtu: pkt.mtu } : {}), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
+      frame: { smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.retx ? { retx: pkt.retx } : {}), ...(pkt.seq != null ? { seq: pkt.seq, ackno: pkt.ackno } : {}), ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, code: pkt.code, mtu: pkt.mtu } : {}), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
     });
     // 沿路的交換器從進來的埠學到來源 MAC。目的 MAC 不在表裡（太久沒看到而過期）的話，只能往整個 VLAN 泛洪
     const keys = learnPath(state, path, outIf.rt.mac);
@@ -1133,7 +1137,7 @@ export function forward(state, ctx, startId, pkt) {
       if (!QUIET) {
         onHop(state, h, {
           proto: pkt.proto, smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, ttl: pkt.ttl,
-          reply: !!pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.seq != null ? { seq: pkt.seq } : {}), ...(pkt.ackno != null ? { ackno: pkt.ackno } : {}), ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
+          reply: !!pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.retx ? { retx: pkt.retx } : {}), ...(pkt.seq != null ? { seq: pkt.seq } : {}), ...(pkt.ackno != null ? { ackno: pkt.ackno } : {}), ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
           ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu, code: pkt.code, inner: pkt.inner } : {}),
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}),
         }, leak);
@@ -1195,6 +1199,11 @@ function track(state, ctx, dev, e) {
   e.st = e.proto === 'tcp' ? (ctx.mid ? 'est' : 'syn') : 'new';
   if (ctx.cid) e.cid = ctx.cid; // 屬於哪一條長時間保持的連線（SSH / Telnet）
   const tbl = (state.dyn.ct[dev.id] ||= []);
+  // 重送的 SYN：這台設備已經有這條連線還沒建立完成的那一筆，不會多一筆（閒置的計時重新開始，建立的時間照舊）
+  if (ctx.retx && e.proto === 'tcp') {
+    const k = tbl.findIndex((x) => x.proto === 'tcp' && x.st !== 'fin' && x.src === e.src && x.sport === e.sport && x.dst === e.dst && x.dport === e.dport);
+    if (k >= 0) { e.t0 = tbl[k].t0; tbl.splice(k, 1); }
+  }
   tbl.push(e);
   if (tbl.length > 200) tbl.shift();
 }

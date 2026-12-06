@@ -58,7 +58,7 @@ export function dataFrame6(pkt, smac, dmac) {
   if (pkt.err) return { ...base, proto: 'icmp6', icmp6: { type: pkt.err.type, code: pkt.err.code, ...(pkt.err.mtu ? { mtu: pkt.err.mtu } : {}), orig: pkt.err.orig } };
   if (pkt.proto === 'icmp') return { ...base, proto: 'icmp6', icmp6: { type: pkt.reply ? 'reply' : 'echo', id: pkt.id || 1, seq: pkt.seq || 1 } };
   // TCP：SYN / SYN-ACK 帶著 MSS（路上的 ipv6 tcp adjust-mss 會把它改小）；交握之後的封包都有 ACK，bulk 是裝滿的資料區段
-  if (pkt.proto === 'tcp') return { ...base, proto: 'tcp', sport: pkt.sport, dport: pkt.dport, ...(pkt.rst ? { rst: true } : pkt.ack ? { ack: true } : { mss: pkt.mss || 1440 }), ...(pkt.fin ? { fin: true } : {}), ...(pkt.tseq != null ? { seq: pkt.tseq, ackno: pkt.tack } : {}), ...(pkt.bulk ? { bulk: true } : {}) };
+  if (pkt.proto === 'tcp') return { ...base, proto: 'tcp', sport: pkt.sport, dport: pkt.dport, ...(pkt.rst ? { rst: true } : pkt.ack ? { ack: true } : { mss: pkt.mss || 1440 }), ...(pkt.fin ? { fin: true } : {}), ...(pkt.retx ? { retx: pkt.retx } : {}), ...(pkt.tseq != null ? { seq: pkt.tseq, ackno: pkt.tack } : {}), ...(pkt.bulk ? { bulk: true } : {}) };
   return { ...base, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport };
 }
 

@@ -12412,5 +12412,183 @@ console.log('\nTCP 的結束與重設：FIN, ACK → FIN, ACK → ACK 是真的�
   }
 }
 
+console.log('\nSYN 的重送：connect 卡住時照 1、3、7、15、31、63 秒重送（真的封包），127 秒才放棄；修好之後下一次重送就連上');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { transact, connErrno, sessionRows } = sim;
+  const { transact6, globalIp6 } = await import('../src/engine/sim6.js');
+  const { setCapture, captureOf, infoOf, displayFilter, tcpRetxNote } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { remoteOpen, remoteClose } = await import('../src/engine/remote.js');
+  const { SYN_RETX_AT, SYN_GIVE_UP, connHangs, connStart, connDue, connOver, connStep } = await import('../src/engine/connjob.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mkCli = (st) => (id) => { const S = iosSession(() => st.devices[id], () => st); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  const u32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+  const tcpOf = (st, id) => captureOf(st, id).frames.filter((f) => f.proto === 'tcp');
+  const drain = (st, job) => { let last = null; while (connDue(st, job)) last = connStep(st, job); return last; };
+  const srv = parseIp('10.2.2.80');
+
+  // ── 18-4：3389 被 R1 的 ACL 擋掉，介面又是 no ip unreachables —— PC 什麼都收不到 ──
+  {
+    const s = fresh('l176'), r1 = mkCli(s)('r1'), spec = { proto: 'tcp', dst: srv, dport: 3389 };
+    r1('enable');
+    ok(SYN_RETX_AT.join(',') === '1,3,7,15,31,63' && SYN_GIVE_UP === 127, '時間表：等 1、2、4、8、16、32 秒各重送一次（第 1、3、7、15、31、63 秒），再等 64 秒、第 127 秒放棄');
+    const no = transact(s, 'pc', { ...spec, dport: 8081 }), yes = transact(s, 'pc', { ...spec, dport: 80 });
+    setCapture(s, 'pc', true);
+    const a = transact(s, 'pc', spec);
+    ok(!a.ok && a.sport > 1023 && a.srcIp === parseIp('10.1.1.10') && connHangs(a, 'pc') && no.rst && no.sport > 1023 && !connHangs(no, 'pc') && yes.ok && !connHangs(yes, 'pc') && !connHangs(null, 'pc'),
+      '被 ACL 擋掉又沒有 ICMP：connect 卡住（失敗的結果裡也有來源位址與來源埠）；被拒絕、連上了都不算卡住');
+    const job = connStart(s, 'pc', { spec, first: a });
+    ok(job.sport === a.sport && job.giveUp === 127 && !job.byApp && connDue(s, job) === 0 && !connOver(s, job), '剛開始等：還沒有要重送的，期限是核心的 127 秒');
+    advance(s, 1);
+    const due1 = connDue(s, job), s1 = connStep(s, job);
+    ok(due1 === 1 && !s1.done && s1.at === 1 && s1.res.sport === a.sport && /^等了 1 秒沒有回答，重送 TCP SYN → 埠 3389（第 1 次重送）/.test(s1.res.log[0].text) && connDue(s, job) === 0,
+      '第 1 秒：重送第一次，用同一個來源埠；追蹤紀錄寫「等了 1 秒沒有回答，重送 TCP SYN（第 1 次重送）」');
+    advance(s, 1);
+    const due2 = connDue(s, job);
+    advance(s, 1);
+    const s2 = connStep(s, job);
+    // 一次跳 30 秒（快轉）：第 7、15、31 秒的三次一起補送，時鐘暫時撥回它們該送的那一秒
+    advance(s, 30);
+    const due3 = connDue(s, job), now = s.clock;
+    drain(s, job);
+    ok(due2 === 0 && s2.at === 3 && /^等了 2 秒沒有回答/.test(s2.res.log[0].text) && due3 === 3 && job.sent === 5 && s.clock === now && !s.dyn.replay && !connOver(s, job),
+      '第 2 秒沒有要送的、第 3 秒重送第二次；時間一次跳 30 秒就補送三次（第 7、15、31 秒），時鐘沒有被動到');
+    const all = captureOf(s, 'pc').frames, cap = tcpOf(s, 'pc'), dt = cap.map((f) => Math.round(f.t - cap[0].t));
+    ok(cap.length === 6 && dt.join(',') === '0,1,3,7,15,31' && cap.every((f) => f.sport === a.sport && f.dport === 3389) && !cap[0].retx && cap.slice(1).map((f) => f.retx).join(',') === '1,2,3,4,5'
+      && infoOf(cap[0]) === `${a.sport} → 3389 [SYN] Seq=0 Win=64240 Len=0` && infoOf(cap[1]) === `[TCP Retransmission] ${a.sport} → 3389 [SYN] Seq=0 Win=64240 Len=0`
+      && all.every((f, k) => !k || (all[k - 1].t <= f.t && f.no === all[k - 1].no + 1)),
+      '擷取：重送的 SYN 標 [TCP Retransmission]，時間是第 1、3、7、15、31 秒（補送的照它該送的時間排回去，編號跟著重排）');
+    const n = (q) => all.filter(displayFilter(q).fn).length;
+    ok(n('tcp.analysis.retransmission') === 5 && n('tcp.flags.syn == 1 && tcp.dstport == 3389') === 6 && n('!tcp.analysis.retransmission && tcp') === 1 && /^這個 SYN 是重送的（第 2 次）：前一個送出去之後什麼都沒收到/.test(tcpRetxNote(cap[2])) && tcpRetxNote(cap[0]) === null,
+      '顯示篩選 tcp.analysis.retransmission 只留下重送的五個；細節裡說明是第幾次重送');
+    const B = cap.map(frameBytes), at = 14 + 20;
+    ok(B[1][at + 13] === 0x02 && u32(B[1], at + 4) === 1000 && u32(B[0], at + 4) === 1000 && B[1].length === B[0].length && B[5][at + 13] === 0x02 && u32(B[5], at + 4) === 1000,
+      'pcap：重送的 SYN 序號和第一個一樣（1000）、旗標 0x02 —— Wireshark 打開來自己會標成重送');
+    ok(/10 deny tcp any any eq 3389 \(6 matches\)/.test(r1('show access-lists')), 'R1 的 ACL：六個 SYN 都被那一條 deny 擋掉，命中次數是 6');
+    advance(s, 94);
+    const due6 = connDue(s, job), s6 = drain(s, job);
+    ok(due6 === 1 && s6.at === 63 && !s6.done && job.sent === 6 && connOver(s, job) && !job.res && connErrno(job.last, 'pc') === 'timeout' && tcpOf(s, 'pc').length === 7,
+      '第 127 秒：第 63 秒重送了第六次還是沒有回答，期限到了就放棄（ETIMEDOUT），擷取裡一共七個 SYN');
+  }
+
+  // ── 等的時候把問題修好：下一次重送的 SYN 就連上了 ──
+  {
+    const s = fresh('l176'), r1 = mkCli(s)('r1'), spec = { proto: 'tcp', dst: srv, dport: 3389 };
+    r1('enable');
+    setCapture(s, 'pc', true);
+    const a = transact(s, 'pc', spec), job = connStart(s, 'pc', { spec, first: a });
+    advance(s, 1);
+    const s1 = connStep(s, job);
+    r1('configure terminal', 'interface GigabitEthernet0/0/0', 'no ip access-group NO-RDP in', 'end');
+    advance(s, 2);
+    const s2 = connStep(s, job), info = tcpOf(s, 'pc').map(infoOf), P = a.sport;
+    ok(!s1.done && s2.done && s2.res.ok && s2.at === 3 && job.res === s2.res && s2.res.sport === P && s2.res.responder === 'srv',
+      '第 1 秒重送的還是被擋；把 ACL 從介面上拿掉之後，第 3 秒重送的 SYN 就連上了');
+    ok(info[1] === `[TCP Retransmission] ${P} → 3389 [SYN] Seq=0 Win=64240 Len=0` && info[2] === info[1] && info[3] === `3389 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && info[4] === `${P} → 3389 [ACK] Seq=1 Ack=1 Win=64240 Len=0`
+      && /\[FIN, ACK\]/.test(info[6]) && info.length === 9,
+      '擷取：SYN、重送兩次、對方第一次回的 SYN-ACK（不是重送）、ACK，接著是資料與 FIN');
+    // 換成被拒絕：伺服器上沒有程式在聽 8081 —— 這種本來就馬上知道；先擋掉、等的時候放行，重送的 SYN 收到 RST
+    r1('configure terminal', 'ip access-list extended NO-8081', 'deny tcp any any eq 8081', 'permit ip any any', 'exit', 'interface GigabitEthernet0/0/0', 'ip access-group NO-8081 in', 'end');
+    const b = transact(s, 'pc', { ...spec, dport: 8081 }), j2 = connStart(s, 'pc', { spec: { ...spec, dport: 8081 }, first: b });
+    r1('configure terminal', 'interface GigabitEthernet0/0/0', 'no ip access-group NO-8081 in', 'end');
+    advance(s, 1);
+    const t1 = connStep(s, j2);
+    ok(connHangs(b, 'pc') && t1.done && !t1.res.ok && t1.res.rst && connErrno(t1.res, 'pc') === 'refused' && j2.res === t1.res, '重送的 SYN 收到 RST：也算有了結果（Connection refused），不再等');
+  }
+
+  // ── 程式自己的期限（nc -w、curl --connect-timeout、ssh -o ConnectTimeout）──
+  {
+    const s = fresh('l176'), spec = { proto: 'tcp', dst: srv, dport: 3389 };
+    const a = transact(s, 'pc', spec), j3 = connStart(s, 'pc', { spec, first: a, timeout: 3 });
+    advance(s, 3);
+    const due = connDue(s, j3);
+    drain(s, j3);
+    const j200 = connStart(s, 'pc', { spec, first: a, timeout: 200 }), jHalf = connStart(s, 'pc', { spec, first: a, timeout: 0.5 });
+    advance(s, 1);
+    ok(j3.giveUp === 3 && j3.byApp && due === 1 && j3.sent === 1 && connOver(s, j3) && j200.giveUp === 127 && !j200.byApp && jHalf.byApp && connDue(s, jHalf) === 0 && connOver(s, jHalf),
+      '期限 3 秒：只來得及重送一次（第 1 秒；第 3 秒期限到了不再送）；比 127 秒長的期限還是核心先放棄；不到 1 秒的期限一次都不重送');
+  }
+
+  // ── 對方有回，只是 SYN-ACK 在回程被擋掉：重送的 SYN 到了，它再回一次 SYN-ACK（也是重送）──
+  {
+    const s = fresh('l176'), r1 = mkCli(s)('r1'), spec = { proto: 'tcp', dst: srv, dport: 80 };
+    r1('enable', 'configure terminal', 'ip access-list extended NO-BACK', 'deny tcp host 10.2.2.80 eq 80 any', 'permit ip any any', 'exit', 'interface GigabitEthernet0/0/1', 'ip access-group NO-BACK in', 'end');
+    setCapture(s, 'srv', true);
+    const a = transact(s, 'pc', spec), job = connStart(s, 'pc', { spec, first: a }), P = a.sport;
+    advance(s, 1);
+    const s1 = connStep(s, job), cap = tcpOf(s, 'srv'), info = cap.map(infoOf);
+    ok(a.phase === 'reply' && a.responder === 'srv' && connHangs(a, 'pc') && !s1.done && /回覆 TCP SYN-ACK（來自埠 80，重送）/.test(s1.res.log.map((l) => l.text).join('\n')),
+      'SYN-ACK 在 R1 被擋掉：PC 一樣什麼都沒收到、卡住；重送的 SYN 到了伺服器，它再回一次 SYN-ACK');
+    ok(info.length === 4 && info[0] === `${P} → 80 [SYN] Seq=0 Win=64240 Len=0` && info[1] === `80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && info[2] === `[TCP Retransmission] ${P} → 80 [SYN] Seq=0 Win=64240 Len=0`
+      && info[3] === `[TCP Retransmission] 80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && /^這個 SYN-ACK 是重送的/.test(tcpRetxNote(cap[3])) && frameBytes(cap[3])[14 + 20 + 13] === 0x12,
+      '伺服器的擷取：SYN、SYN-ACK、[TCP Retransmission] SYN、[TCP Retransmission] SYN-ACK');
+    // 擷取是後來才開始的：這一份裡第一次看到的那個 SYN / SYN-ACK 不標成重送（Wireshark 也是看這一份擷取裡有沒有出現過）
+    setCapture(s, 'srv', false);
+    setCapture(s, 'srv', true);
+    advance(s, 2);
+    connStep(s, job);
+    advance(s, 4);
+    connStep(s, job);
+    const late = tcpOf(s, 'srv').map(infoOf);
+    ok(late.length === 4 && late[0] === `${P} → 80 [SYN] Seq=0 Win=64240 Len=0` && late[1] === `80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && /^\[TCP Retransmission\] /.test(late[2]) && /^\[TCP Retransmission\] /.test(late[3]),
+      '重新開始擷取：第一個看到的 SYN / SYN-ACK 不標，之後的才是 [TCP Retransmission]');
+  }
+
+  // ── 路上有連線表的設備（FortiGate）：重送的 SYN 不會多一筆半開的連線，閒置的計時重新開始 ──
+  {
+    const s = fresh('l09'), spec = { proto: 'tcp', dst: parseIp('172.16.1.10'), dport: 443 };
+    s.devices.web.ifaces[0].gateway = ''; // Web 伺服器沒有預設閘道：SYN 到得了，SYN-ACK 回不來
+    settle(s);
+    const a = transact(s, 'pc-1', spec), job = connStart(s, 'pc-1', { spec, first: a });
+    const rows = () => sessionRows(s, s.devices.fw).filter((e) => e.proto === 'tcp' && e.dport === 443);
+    const r0 = rows();
+    advance(s, 1);
+    connStep(s, job);
+    advance(s, 2);
+    connStep(s, job);
+    const r2 = rows();
+    ok(a.phase === 'reply' && connHangs(a, 'pc-1') && r0.length === 1 && r0[0].st === 'syn' && r2.length === 1 && r2[0].st === 'syn' && r2[0].sport === a.sport && r2[0].age === 3 && r2[0].left === 10,
+      'FortiGate 的連線表：重送了兩次還是只有一筆半開的連線（建立了 3 秒，閒置的 10 秒重新算）');
+  }
+
+  // ── IPv6 也一樣；SSH 登入的連線（remoteOpen）用同一個來源埠再連一次 ──
+  {
+    const s = fresh('l35'), r1 = mkCli(s)('r1'), d6 = globalIp6(s.devices.pc2), spec = { proto: 'tcp', dport: 5201, bulk: false };
+    r1('enable', 'configure terminal', 'ipv6 access-list NO5201', 'deny tcp any any eq 5201', 'permit ipv6 any any', 'exit', 'interface GigabitEthernet0/0/0', 'ipv6 traffic-filter NO5201 in', 'no ipv6 unreachables', 'end');
+    setCapture(s, 'pc1', true);
+    const a = transact6(s, 'pc1', d6, spec), job = connStart(s, 'pc1', { v6: true, dst: d6, spec, first: a });
+    advance(s, 1);
+    const s1 = connStep(s, job);
+    r1('configure terminal', 'interface GigabitEthernet0/0/0', 'no ipv6 traffic-filter NO5201 in', 'end');
+    advance(s, 2);
+    const s2 = connStep(s, job), info = tcpOf(s, 'pc1').map(infoOf), P = a.sport;
+    ok(connHangs(a, 'pc1', true) && a.sport === P && !s1.done && /^等了 1 秒沒有回答，重送 TCP SYN → 埠 5201（第 1 次重送）/.test(s1.res.log[0].text) && s2.done && s2.res.ok && s2.at === 3
+      && info[0] === `${P} → 5201 [SYN] Seq=0 Win=64240 Len=0 MSS=1440` && info[1] === `[TCP Retransmission] ${P} → 5201 [SYN] Seq=0 Win=64240 Len=0 MSS=1440` && info[2] === info[1] && / \[SYN, ACK\] /.test(info[3]) && !/Retransmission/.test(info[3]),
+      'IPv6：被 ACL 擋掉又設了 no ipv6 unreachables 一樣卡住；重送的 SYN 標 [TCP Retransmission]，ACL 拿掉之後第 3 秒就連上');
+  }
+  {
+    const s = fresh('l176'), r1ip = parseIp('10.1.1.1');
+    const o = remoteOpen(s, 'pc', 'ssh', r1ip, 'admin');
+    remoteClose(s, o.conn);
+    setCapture(s, 'pc', true);
+    const again = remoteOpen(s, 'pc', 'ssh', r1ip, 'admin', { sport: o.res.sport, retx: 1 });
+    const syn = tcpOf(s, 'pc')[0];
+    ok(o.ok && again.ok && again.conn.sport === o.res.sport && syn.sport === o.res.sport && syn.dport === 22 && !syn.retx && infoOf(syn) === `${o.res.sport} → 22 [SYN] Seq=0 Win=64240 Len=0`,
+      'remoteOpen 的重送：用指定的來源埠再連一次（這一份擷取裡沒看過前一個 SYN，所以不標成重送）');
+    remoteClose(s, again.conn);
+  }
+  {
+    // FortiGate 的網頁過濾是看到網址之後才擋的：三向交握其實完成了，curl 馬上拿到封鎖頁面，不會卡在 connect
+    const s = fresh('l124'), casino = sim.resolveName(s, 'pc1', 'www.lucky-casino.example'), okSite = sim.resolveName(s, 'pc1', 'www.example.com');
+    const blk = transact(s, 'pc1', { proto: 'tcp', dst: casino.ip, dport: 80, host: 'www.lucky-casino.example' }), pass = transact(s, 'pc1', { proto: 'tcp', dst: okSite.ip, dport: 443, host: 'www.example.com' });
+    ok(!blk.ok && blk.wfBlock && blk.l7 && connErrno(blk, 'pc1') === 'reset' && !connHangs(blk, 'pc1') && pass.ok && !pass.l7,
+      '安全設定檔（網頁過濾）擋下的連線不算卡住：結果標成 l7，errno 是連線被重設，不是逾時');
+  }
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

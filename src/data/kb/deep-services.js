@@ -46,12 +46,13 @@ export const DEEP_SERVICES = {
       ],
       p: ['「連線被拒絕」與「逾時」是兩種完全不同的訊號。被拒絕代表封包到了對方、對方（或中間的設備）明確回了 RST：路是通的，是那個埠沒開。逾時代表完全沒有回應：路不通，或被防火牆默默丟掉。排錯時光看這一點就能少走一半的路。',
         '還有第三種：馬上失敗，但訊息是 No route to host 或 Network is unreachable。那是路上的路由器丟掉封包之後，回了一個 ICMP Destination Unreachable —— 被 ACL 擋掉（administratively prohibited）、問不到下一站的 MAC（host unreachable）都是 No route to host，沒有路由（network unreachable）是 Network is unreachable。'
-        + '路由器的介面設了 no ip unreachables、或中間是防火牆的話就不回，結果又變成逾時。所以「逾時」只代表用戶端什麼都沒收到，不代表封包是在哪裡不見的。'],
+        + '路由器的介面設了 no ip unreachables、或中間是防火牆的話就不回，結果又變成逾時。所以「逾時」只代表用戶端什麼都沒收到，不代表封包是在哪裡不見的。',
+        '逾時為什麼要等那麼久：SYN 沒有回答，用戶端的核心不會馬上放棄，而是等 1、2、4、8、16、32 秒各重送一次（Linux 的 tcp_syn_retries 預設是 6），最後再等 64 秒 —— 加起來 127 秒才回 Connection timed out。封包擷取裡看得到一個一個間隔加倍的 SYN（Wireshark 標成 [TCP Retransmission]）。所以測試的時候通常自己設期限：nc -w 3、curl --connect-timeout 3、ssh -o ConnectTimeout=3。'],
       table: { head: ['用戶端看到的', '它收到了什麼', '代表'], rows: [
         ['Connection refused', '目的主機回的 TCP RST', '路是通的，那個埠沒有程式在聽（或程式不接受這個來源）'],
         ['No route to host', 'ICMP host unreachable / administratively prohibited，或自己問不到下一站的 MAC', '路上的路由器丟掉了：ACL、ARP 問不到'],
         ['Network is unreachable', 'ICMP network unreachable，或自己就沒有路由', '路由表裡沒有那個網段'],
-        ['Connection timed out', '什麼都沒有', '封包被默默丟掉（防火牆、no ip unreachables），或回應走不回來'],
+        ['Connection timed out', '什麼都沒有（等了兩分鐘多）', '封包被默默丟掉（防火牆、no ip unreachables），或回應走不回來'],
       ] },
     },
     {

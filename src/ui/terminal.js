@@ -5,6 +5,7 @@ import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearAr
 import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
+import { SYN_GIVE_UP, connHangs, connStart } from '../engine/connjob.js';
 import { jobOf, jobStop } from './jobs.js';
 import { linkInfo, portSpeed } from '../engine/model.js';
 import { FEC_HOST, fecApplies, fecOper } from '../engine/fec.js';
@@ -76,7 +77,7 @@ const HELP = [
   '  dig <網域> [mx|aaaa]    同上，看得到 TTL 與旗標（dig +short 只印答案、dig -x <IP> 反查）',
   '  resolvectl status       這台用哪幾台 DNS 伺服器（resolvectl show-cache 看快取、resolvectl flush-caches 清掉、resolvectl query <網域> 經過快取查詢）',
   '  curl http(s)://<主機>[:埠]   開網頁：HTTPS 會驗證憑證（-k 略過、-v 看憑證、-I 只看標頭、-L 跟著轉址）',
-  '  nc -zv <IP> <埠>        測試某個 TCP 連接埠通不通（telnet <IP> <埠> 也可以）',
+  '  nc -zv <IP> <埠>        測試某個 TCP 連接埠通不通（telnet <IP> <埠> 也可以）。SYN 沒有回答會停在那裡等重送，Ctrl+C 停止；nc -w 3、curl --connect-timeout 3 只等 3 秒',
   '  ssh <帳號>@<IP>         登入網路設備的命令列（加密）。輸入 exit 登出；telnet <IP> 是明文的，帳號密碼在線路上看得到',
   '  snmpwalk -v2c -c <community> <IP> [OID]   用 SNMP 問設備（snmpget 問幾個物件、snmpset 改值；OID 例如 system、ifDescr、sysName.0）',
   '  iperf3 -c <IP> [-R]     量測到另一台主機的實際傳輸速率（跑 10 秒；-R 反過來：對方送、這台收，也就是下載的方向）',
@@ -85,8 +86,13 @@ const HELP = [
   '  clear                   清除畫面',
 ];
 
+// nc -v 連上的時候印的服務名稱（/etc/services）：查不到的埠印 *
+const SVC_NAME = { 20: 'ftp-data', 21: 'ftp', 22: 'ssh', 23: 'telnet', 25: 'smtp', 53: 'domain', 80: 'http', 88: 'kerberos', 110: 'pop3', 111: 'sunrpc', 143: 'imap2', 179: 'bgp', 389: 'ldap', 443: 'https', 445: 'microsoft-ds',
+  465: 'submissions', 514: 'shell', 587: 'submission', 636: 'ldaps', 873: 'rsync', 993: 'imaps', 995: 'pop3s', 1433: 'ms-sql-s', 2049: 'nfs', 3306: 'mysql', 3389: 'ms-wbt-server', 5432: 'postgresql', 8080: 'http-alt' };
+
 export function buildTerminal(ctx, body) {
-  const { app, dev } = ctx;
+  const { app } = ctx;
+  let dev = ctx.dev; // 卡住的連線等到結果的時候，設備的物件可能已經換過一個（復原 / 重做）：見 waitConn
   // 電腦與伺服器都是 Linux：提示字元是「使用者@主機名稱:~$」
   const HOST = dev.git ? 'backup' : dev.name.replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || (dev.ansible ? 'ansible' : dev.id.replace(/[^\w-]+/g, '-').toLowerCase());
   const USER = dev.git || dev.ansible || dev.tf ? 'netops' : dev.docker ? 'admin' : 'user';
@@ -135,6 +141,82 @@ export function buildTerminal(ctx, body) {
     return resolveName(st(), dev.id, name);
   };
 
+  // ── connect() 卡住：SYN 送出去之後什麼都沒收到（沒有 SYN-ACK、沒有 RST、也沒有 ICMP 錯誤訊息）。真的終端機會停在那裡：
+  //    核心在第 1、3、7、15、31、63 秒重送 SYN，到第 127 秒才放棄（Connection timed out）；程式自己設了期限（nc -w…）就照它的 ──
+  /**
+   * first：第一次的結果。沒有卡住就原樣回傳；卡住的話先印出原因，再等到有結果（ui/jobs.js 跟著模擬時鐘重送 SYN）、逾時或 Ctrl+C。
+   * o = { v6, dst, spec（transact / transact6 的 spec）, run（自己決定怎麼再連一次）, timeout（程式自己的期限，秒）, by（那個期限是怎麼寫的）,
+   *       opt（這個工具可以用什麼選項縮短等待）, title（追蹤紀錄的標題）, onAbort（Ctrl+C 之後工具自己印的那幾行） }
+   * 回傳 { res（最後一次的結果）, aborted, timedOut: 'kernel' | 'app', waited（秒）, retx（重送了幾次）, note（逾時的說明，接在工具自己的訊息後面） }
+   */
+  const waitConn = (first, o = {}) => {
+    if (!connHangs(first, dev.id, !!o.v6)) return Promise.resolve({ res: first });
+    print('  ↳ ' + first.reason, 'hint');
+    if (!app.connTold) {
+      app.connTold = true;
+      print(`  ↳ 連線卡住了（connect 還沒回來）：SYN 送出去之後什麼都沒收到。Linux 會在第 1、3、7、15、31、63 秒重送 SYN（封包擷取看得到），到第 ${SYN_GIVE_UP} 秒才放棄。不想等就按 Ctrl+C${o.opt ? `，或是用 ${o.opt} 只等 3 秒` : ''}；等的時候可以去改別台設備，下一次重送的 SYN 走的就是改過之後的網路`, 'hint');
+    }
+    if (app.paused) print('  ↳ 模擬時間暫停中：按上方的繼續，重送的 SYN 才會送出去', 'hint');
+    const waiting = new Promise((done) => {
+      const job = connStart(st(), dev.id, { v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run, timeout: o.timeout, first });
+      if (o.onAbort) job.onAbort = o.onAbort;
+      job.finish = (w) => {
+        dev = st().devices[dev.id] || dev;
+        if (w.changed) {
+          // 這一次重送有了結果（連上了、被拒絕、收到 ICMP 錯誤訊息）：場景裡播這一趟
+          app.showTrace(`${o.title || dev.name}（第 ${w.waited} 秒重送的 SYN）`, w.res.log, w.res.hops, w.res);
+          print(`  ↳ 第 ${w.waited} 秒重送的 SYN（第 ${w.retx} 次重送）有了結果`, 'hint');
+        }
+        if (w.timedOut === 'kernel') w.note = `等了 ${SYN_GIVE_UP} 秒，SYN 重送了 ${w.retx} 次都沒有回答：核心放棄了（ETIMEDOUT）`;
+        else if (w.timedOut) w.note = `等了 ${w.waited} 秒（${o.by}）${w.retx ? `，這段時間 SYN 重送了 ${w.retx} 次` : ''}，都沒有回答`;
+        done(w);
+      };
+      (app.jobs ||= {})[dev.id] = job;
+    });
+    draw(); // 指令還在跑：提示字元收起來，輸入框提示 Ctrl+C
+    return waiting;
+  };
+  /** curl 的 --connect-timeout <秒>、-m / --max-time <秒>：連線階段的期限是兩個裡面比較短的那一個。rest 是拿掉這些選項之後的參數 */
+  const curlOpts = (args) => {
+    const ct = takeSecs(args, ['--connect-timeout']), mt = takeSecs(ct.rest, ['-m', '--max-time']);
+    const secs = ct.secs && mt.secs ? Math.min(ct.secs, mt.secs) : ct.secs || mt.secs;
+    return { rest: mt.rest, secs, by: ct.secs && secs === ct.secs ? `--connect-timeout ${ct.secs}` : `--max-time ${mt.secs}` };
+  };
+  /**
+   * curl 連不上（照 curl 8.5 的訊息）：只說花了多久，原因（errno）要加 -v 才印。收到 RST 或 ICMP 錯誤訊息是 (7)；
+   * 核心重送 SYN 到放棄是 (28)，文字一樣；自己設的期限到了是 (28) Connection timed out after … milliseconds。
+   * o = { host（網址裡寫的主機）, shown（實際連的位址）, port, v6, verbose }；w 是 waitConn 的結果
+   */
+  const curlFail = (res, w, o) => {
+    const e = connErrno(res, dev.id, o.v6), ms = (s) => Math.round(s * 1000) + 1 + ((res.sport || 0) % 3);
+    if (e === 'reset') print('curl: (56) Recv failure: Connection reset by peer', 'bad');
+    else if (w.timedOut === 'app') print(`curl: (28) Connection timed out after ${ms(w.waited)} milliseconds`, 'bad');
+    else {
+      const from = res.srcIp != null && res.sport ? ` from ${o.v6 ? fmtIp6(res.srcIp) : fmtIp(res.srcIp)} port ${res.sport}` : '';
+      if (o.verbose) print(`* connect to ${o.shown} port ${o.port}${from} failed: ${CONN_ERR[e]}`, 'dim');
+      print(`curl: (${e === 'timeout' ? 28 : 7}) Failed to connect to ${o.host} port ${o.port} after ${e === 'timeout' ? ms(w.waited || SYN_GIVE_UP) : Math.max(1, Math.round(res.hops.length / 2))} ms: Couldn't connect to server`, 'bad');
+    }
+    // 路由器回了 ICMP / ICMPv6 的錯誤訊息：馬上就知道連不上
+    const u = res.unr;
+    if (o.v6 && u) print(`  ↳ ${fmtIp6(u.from)}（${st().devices[u.dev].name}）回了 ICMPv6 Destination Unreachable，所以馬上就知道連不上，不用等到逾時`, 'hint');
+    if (!o.v6) unrHint(res);
+    print('  ↳ ' + (w.note || `${e !== 'timeout' && e !== 'reset' && !o.verbose ? `${CONN_ERR[e]}（curl 不印原因，加 -v 才看得到）：` : ''}${res.reason}`), 'hint');
+  };
+  /** 等待被 Ctrl+C 打斷：這個指令到此為止（後面用 && 接的也不做） */
+  const stop = () => { draw(); return false; };
+  /** 選項後面跟著的秒數：-w 3、--connect-timeout 2.5。回傳 { secs, rest（拿掉這些選項之後的參數） }；names 是選項的名字，glued 是可以黏在一起寫的短選項（-w3） */
+  const takeSecs = (args, names, glued) => {
+    const rest = [];
+    let secs = 0;
+    for (let k = 0; k < args.length; k++) {
+      const x = args[k], g = glued && x.match(glued);
+      if (g && g[1] != null && g[1] !== '') { secs = +g[1] || 0; continue; }
+      if (names.includes(x) || g) { secs = +args[++k] || 0; continue; }
+      rest.push(x);
+    }
+    return { secs, rest };
+  };
+
   // ── 遠端登入 (SSH / Telnet)：登入之後，這個終端機打的每一行都送到對方的命令列 ──
   const remote = () => (app.remote ||= {})[dev.id];
   const endRemote = (msg, cls, hint) => {
@@ -145,13 +227,17 @@ export function buildTerminal(ctx, body) {
   const askPass = (r) => { r.stage = 'pass'; if (r.conn.proto === 'ssh') print(`${r.conn.user}@${r.ip}'s password:`); };
   const banner = (r) => { const b = (st().devices[r.conn.to].mgmt || {}).banner; if (b) { print(''); print(b); print(''); } };
 
-  const startRemote = (line, proto, target, user) => {
+  const startRemote = async (line, proto, target, user, timeout) => {
     const r0 = resolve(target);
     if (!r0.ok) { print(`${proto}: Could not resolve hostname ${target}: ${r0.reason}`, 'bad'); return; }
     const ip = fmtIp(r0.ip);
-    const o = remoteOpen(st(), dev.id, proto, r0.ip, user);
+    let o = remoteOpen(st(), dev.id, proto, r0.ip, user);
     app.showTrace(`${dev.name}> ${line}`, [...r0.log, ...o.res.log], [...r0.hops, ...o.res.hops], o.res);
-    if (proto === 'telnet') print(`Trying ${ip} ...`);
+    if (proto === 'telnet') print(`Trying ${ip}...`);
+    // SYN 沒有回答：停在這裡等重送（每一次重送都是重新連一次，用同一個來源埠）
+    const w = await waitConn(o.res, { run: (s, extra) => (o = remoteOpen(s, dev.id, proto, r0.ip, user, extra)).res, title: `${dev.name}> ${line}`,
+      ...(proto === 'ssh' ? { timeout, by: `ConnectTimeout=${timeout}`, opt: `ssh -o ConnectTimeout=3 ${user}@${target}` } : {}) });
+    if (w.aborted) return false;
     if (o.noPass) {
       // TCP 連得上，但設備說「這條線路要密碼，可是沒有設定」就把連線關掉
       print(`Connected to ${ip}.`);
@@ -171,7 +257,7 @@ export function buildTerminal(ctx, body) {
       const why = o.refused ? 'Connection refused' : connErr4(o.res) || 'Connection timed out';
       print(proto === 'ssh' ? `ssh: connect to host ${ip} port 22: ${why}` : `telnet: Unable to connect to remote host: ${why}`, 'bad');
       unrHint(o.res);
-      print('  ↳ ' + o.reason, 'hint');
+      print('  ↳ ' + (w.note || o.reason), 'hint');
       return;
     }
     const r = (app.remote[dev.id] = { conn: o.conn, kind: o.kind, key: o.key, ip, stage: null, sess: null, auth: o.auth });
@@ -289,14 +375,14 @@ export function buildTerminal(ctx, body) {
   };
 
   const run = async (line, chained) => {
-    // 前一個指令（ping）還在跑：真的終端機要先按 Ctrl+C。這裡直接幫忙停掉，再執行新的指令
+    // 前一個指令（ping、卡住的連線）還在跑：真的終端機要先按 Ctrl+C。這裡直接幫忙停掉，再執行新的指令
     if (!chained) jobStop(app, dev.id);
     if (remote()) { remoteInput(line); draw(); return; }
     // terraform apply 在等 yes / no
     if (dev.tf && (app.tfAsk || {})[dev.id]) { tfAnswer(app, dev, line, print); ctx.commit(false); draw(); return; }
     if (!chained) print(PS + ' ' + line, 'cmd');
-    // a && b：前一個做完再做下一個
-    if (!chained && /\s&&\s/.test(line)) { for (const part of line.split(/\s&&\s/)) if (part.trim()) await run(part.trim(), true); return; }
+    // a && b：前一個做完再做下一個（前一個被 Ctrl+C 打斷，後面的就不做了）
+    if (!chained && /\s&&\s/.test(line)) { for (const part of line.split(/\s&&\s/)) if (part.trim() && (await run(part.trim(), true)) === false) break; return; }
     const parts = line.trim().split(/\s+/);
     const sudo = parts[0] === 'sudo' && parts.length > 1;
     if (sudo) parts.shift();
@@ -327,14 +413,21 @@ export function buildTerminal(ctx, body) {
     }
     else if (c === 'ssh' || (c === 'telnet' && args[0] && (args[1] == null || args[1] === '23') && !args[0].includes(':'))) {
       // ssh admin@10.0.99.1、ssh -l admin 10.0.99.1、telnet 10.0.99.1
-      let user = '', target = '';
-      const rest = args.slice();
+      let user = '', target = '', timeout = 0;
+      const rest = [];
+      // ssh 的 -o 選項（-o ConnectTimeout=5、-oConnectTimeout=5）：只認 ConnectTimeout，其他的不管
+      for (let k = 0; k < args.length; k++) {
+        const o = args[k] === '-o' ? args[++k] || '' : args[k].startsWith('-o') ? args[k].slice(2) : null;
+        if (o == null) { rest.push(args[k]); continue; }
+        const m = o.match(/^ConnectTimeout[= ]?(\d+)$/i);
+        if (m) timeout = +m[1];
+      }
       const l = rest.indexOf('-l');
       if (l >= 0) { user = rest[l + 1] || ''; rest.splice(l, 2); }
       target = rest.find((x) => !x.startsWith('-')) || '';
       if (target.includes('@')) [user, target] = target.split('@');
-      if (!target || (c === 'ssh' && !user)) print(c === 'ssh' ? '用法：ssh <帳號>@<IP>，例如 ssh admin@10.0.99.1' : '用法：telnet <IP>', 'warn');
-      else startRemote(line, c, target, user);
+      if (!target || (c === 'ssh' && !user)) print(c === 'ssh' ? '用法：ssh [-o ConnectTimeout=秒] <帳號>@<IP>，例如 ssh admin@10.0.99.1' : '用法：telnet <IP>', 'warn');
+      else if ((await startRemote(line, c, target, user, timeout)) === false) return stop();
     } else if (c === 'ssh-keygen') {
       const ip = args[0] === '-R' ? args[1] : null;
       if (!ip) print('用法：ssh-keygen -R <IP>（把這個位址的主機金鑰紀錄刪掉）', 'warn');
@@ -468,20 +561,26 @@ export function buildTerminal(ctx, body) {
       ctx.commit(false);
     } else if (dev.ansible && ['ls', 'cat', 'less', 'more', 'ansible', 'ansible-galaxy'].includes(c) && fileCmd(dev, c, args, print)) {
       // 控制主機上的檔案
-    } else if ((c === 'curl' || c === 'telnet') && /^(https?:\/\/)?\[|^[0-9a-f]*:[0-9a-f:]*:/i.test(args.find((x) => !x.startsWith('-')) || '')) {
-      const url6 = args.find((x) => !x.startsWith('-')) || '';
+    } else if ((c === 'curl' || c === 'telnet') && /^(https?:\/\/)?\[|^[0-9a-f]*:[0-9a-f:]*:/i.test(curlOpts(args).rest.find((x) => !x.startsWith('-')) || '')) {
+      const co = curlOpts(args), pos = co.rest.filter((x) => !x.startsWith('-'));
+      const url6 = pos[0] || '';
       const raw = url6.replace(/^https?:\/\//, '');
       const m6 = raw.match(/^\[([^\]]+)\](?::(\d+))?/);
       const addr = m6 ? m6[1] : raw.replace(/\/.*$/, '');
       let port = m6 && m6[2] ? +m6[2] : /^http:/.test(url6) ? 80 : 443;
-      if (args[1] && /^\d+$/.test(args[1])) port = +args[1];
+      if (pos[1] && /^\d+$/.test(pos[1])) port = +pos[1];
       const d6 = parseIp6(addr);
       if (d6 == null) print('IPv6 位址的格式不正確（網址裡的 IPv6 位址要加中括號，例如 curl http://[2001:db8::10]/）', 'bad');
       else {
         // telnet 只看連不連得上；curl 還要把網頁抓回來（裝滿的資料區段：路徑 MTU 的問題到這一步才會出現）
-        const res = transact6(st(), dev.id, d6, { proto: 'tcp', dport: port, ...(c === 'telnet' ? { bulk: false } : {}) });
-        app.showTrace(`${dev.name}> ${line}`, res.log, res.hops, res);
-        if (res.ok && c === 'telnet') { print(`Trying ${fmtIp6(d6)}...`); print(`Connected to ${fmtIp6(d6)}.`, 'ok'); print("Escape character is '^]'.", 'dim'); }
+        const spec = { proto: 'tcp', dport: port, ...(c === 'telnet' ? { bulk: false } : {}) };
+        const first = transact6(st(), dev.id, d6, spec);
+        app.showTrace(`${dev.name}> ${line}`, first.log, first.hops, first);
+        if (c === 'telnet') print(`Trying ${fmtIp6(d6)}...`);
+        const w = await waitConn(first, { v6: true, dst: d6, spec, title: `${dev.name}> ${line}`, ...(c === 'curl' ? { timeout: co.secs, by: co.by, opt: `curl --connect-timeout 3 ${url6}` } : {}) });
+        if (w.aborted) return stop();
+        const res = w.res;
+        if (res.ok && c === 'telnet') { print(`Connected to ${fmtIp6(d6)}.`, 'ok'); print("Escape character is '^]'.", 'dim'); }
         else if (res.ok) print('HTTP/1.1 200 OK', 'ok');
         else if (res.phase === 'data') {
           // 連線建立了、要求也送出去了，但是伺服器回的大封包一直過不來：curl 就這樣等到逾時
@@ -491,14 +590,17 @@ export function buildTerminal(ctx, body) {
         } else {
           // 連不上的原因照 Linux 的 errno：對方回 RST 是 Connection refused；路上的路由器回了 ICMPv6 錯誤的話，
           // no route → Network is unreachable、address unreachable → No route to host、administratively prohibited → Permission denied；什麼都沒收到才是逾時
-          const u = res.unr, why = connErr6(res);
-          print(c === 'telnet' ? `telnet: Unable to connect to remote host: ${why || 'Connection timed out'}` : why ? `curl: (7) Failed to connect to ${fmtIp6(d6)} port ${port}: ${why}` : `curl: (28) Failed to connect to ${fmtIp6(d6)} port ${port}: Timed out`, 'bad');
-          if (u) print(`  ↳ ${fmtIp6(u.from)}（${st().devices[u.dev].name}）回了 ICMPv6 Destination Unreachable，所以馬上就知道連不上，不用等到逾時`, 'hint');
-          print('  ↳ ' + res.reason, 'hint');
+          if (c === 'curl') curlFail(res, w, { host: fmtIp6(d6), shown: fmtIp6(d6), port, v6: true, verbose: co.rest.some((x) => /^-[a-zA-Z]*v/.test(x) || x === '--verbose') });
+          else {
+            const u = res.unr;
+            print(`telnet: Unable to connect to remote host: ${connErr6(res) || 'Connection timed out'}`, 'bad');
+            if (u) print(`  ↳ ${fmtIp6(u.from)}（${st().devices[u.dev].name}）回了 ICMPv6 Destination Unreachable，所以馬上就知道連不上，不用等到逾時`, 'hint');
+            print('  ↳ ' + (w.note || res.reason), 'hint');
+          }
         }
       }
     } else if (c === 'curl') {
-      webCurl(args);
+      if ((await webCurl(args)) === false) return stop();
     } else if (c === 'telnet') {
       let t = (args[0] || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
       let port = /^http:/.test(args[0] || '') ? 80 : 443;
@@ -510,44 +612,70 @@ export function buildTerminal(ctx, body) {
         const r = resolve(t);
         if (!r.ok) { print(`telnet: could not resolve ${t}/${port}: Name or service not known`, 'bad'); print('  ↳ ' + r.reason, 'hint'); }
         else {
-          const res = transact(st(), dev.id, { proto: 'tcp', dst: r.ip, dport: port });
-          app.showTrace(`${dev.name}> ${line}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
-          if (res.ok) { print(`Trying ${fmtIp(r.ip)}...`); print(`Connected to ${t}.`, 'ok'); print("Escape character is '^]'.", 'dim'); print('  ↳ TCP 三向交握完成：這個埠是通的（之後畫面一片空白是正常的）', 'hint'); }
-          else if (wasReset(res)) { print(`Trying ${fmtIp(r.ip)}...`); print(`Connected to ${t}.`, 'ok'); print("Escape character is '^]'.", 'dim'); print('Connection closed by foreign host.', 'bad'); print('  ↳ ' + RESET_NOTE + res.reason, 'hint'); }
-          else { print(`Trying ${fmtIp(r.ip)}...`); print(`telnet: Unable to connect to remote host: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
+          const spec = { proto: 'tcp', dst: r.ip, dport: port };
+          const first = transact(st(), dev.id, spec);
+          app.showTrace(`${dev.name}> ${line}`, [...r.log, ...first.log], [...r.hops, ...first.hops], first);
+          print(`Trying ${fmtIp(r.ip)}...`);
+          const w = await waitConn(first, { spec, title: `${dev.name}> ${line}` });
+          if (w.aborted) return stop();
+          const res = w.res;
+          if (res.ok) { print(`Connected to ${t}.`, 'ok'); print("Escape character is '^]'.", 'dim'); print('  ↳ TCP 三向交握完成：這個埠是通的（之後畫面一片空白是正常的）', 'hint'); }
+          else if (wasReset(res)) { print(`Connected to ${t}.`, 'ok'); print("Escape character is '^]'.", 'dim'); print('Connection closed by foreign host.', 'bad'); print('  ↳ ' + RESET_NOTE + res.reason, 'hint'); }
+          else { print(`telnet: Unable to connect to remote host: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + (w.note || res.reason), 'hint'); }
         }
       }
     } else if (c === 'nc' || c === 'ncat' || c === 'netcat') {
-      const pos = args.filter((x) => !x.startsWith('-')), t = pos[0] || '', port = +pos[1];
+      // -w <秒>：連線最多等這麼久（可以和別的選項黏在一起寫：-zvw 3、-w3）
+      const wo = takeSecs(args, ['-w'], /^-[a-zA-Z]*w(\d+(?:\.\d+)?)?$/);
+      const pos = wo.rest.filter((x) => !x.startsWith('-')), t = pos[0] || '', port = +pos[1];
       const d6 = t.includes(':') ? parseIp6(t) : null;
-      if (!t || !(port >= 1 && port <= 65535)) print('用法：nc -zv <IP 或網域> <埠>（-z 只測連線、不送資料；-v 顯示結果）', 'warn');
+      const svc = `[tcp/${SVC_NAME[port] || '*'}]`, wait = { timeout: wo.secs, by: `-w ${wo.secs}`, opt: `nc -zv -w 3 ${t} ${port}`, title: `${dev.name}> ${line}` };
+      if (!t || !(port >= 1 && port <= 65535)) print('用法：nc -zv [-w 秒] <IP 或網域> <埠>（-z 只測連線、不送資料；-v 顯示結果；-w 最多等幾秒）', 'warn');
       else if (d6 != null) {
         // IPv6 位址：只做三向交握（-z 不送資料），連不上的原因照 Linux 的 errno
-        const res = transact6(st(), dev.id, d6, { proto: 'tcp', dport: port, bulk: false });
-        app.showTrace(`${dev.name}> ${line}`, res.log, res.hops, res);
-        if (res.ok) print(`Connection to ${fmtIp6(d6)} ${port} port [tcp/*] succeeded!`, 'ok');
-        else { print(`nc: connect to ${fmtIp6(d6)} port ${port} (tcp) failed: ${connErr6(res) || 'Connection timed out'}`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+        const spec = { proto: 'tcp', dport: port, bulk: false };
+        const first = transact6(st(), dev.id, d6, spec);
+        app.showTrace(`${dev.name}> ${line}`, first.log, first.hops, first);
+        const w = await waitConn(first, { v6: true, dst: d6, spec, ...wait });
+        if (w.aborted) return stop();
+        const res = w.res;
+        if (res.ok) print(`Connection to ${fmtIp6(d6)} ${port} port ${svc} succeeded!`, 'ok');
+        else if (w.timedOut === 'app') { print(`nc: connect to ${fmtIp6(d6)} port ${port} (tcp) timed out: Operation now in progress`, 'bad'); print('  ↳ ' + w.note, 'hint'); }
+        else { print(`nc: connect to ${fmtIp6(d6)} port ${port} (tcp) failed: ${connErr6(res) || 'Connection timed out'}`, 'bad'); print('  ↳ ' + (w.note || res.reason), 'hint'); }
       } else {
         const r = resolve(t);
         if (!r.ok) { print(`nc: getaddrinfo for host "${t}" port ${port}: Name or service not known`, 'bad'); print('  ↳ ' + r.reason, 'hint'); }
         else {
-          const res = transact(st(), dev.id, { proto: 'tcp', dst: r.ip, dport: port });
-          app.showTrace(`${dev.name}> ${line}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
-          if (res.ok) print(`Connection to ${t} (${fmtIp(r.ip)}) ${port} port [tcp/*] succeeded!`, 'ok');
-          else if (wasReset(res)) { print(`Connection to ${t} (${fmtIp(r.ip)}) ${port} port [tcp/*] succeeded!`, 'ok'); print('  ↳ nc -z 只看三向交握有沒有完成，所以它說成功；但是真的要傳資料會失敗。' + RESET_NOTE + res.reason, 'hint'); }
-          else { print(`nc: connect to ${t} (${fmtIp(r.ip)}) port ${port} (tcp) failed: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
+          // 給的是名稱的時候，後面的括號裡是它解析出來的位址；給的就是位址的話不重複印
+          const who = parseIp(t) == null ? `${t} (${fmtIp(r.ip)})` : t;
+          const spec = { proto: 'tcp', dst: r.ip, dport: port };
+          const first = transact(st(), dev.id, spec);
+          app.showTrace(`${dev.name}> ${line}`, [...r.log, ...first.log], [...r.hops, ...first.hops], first);
+          const w = await waitConn(first, { spec, ...wait });
+          if (w.aborted) return stop();
+          const res = w.res;
+          if (res.ok) print(`Connection to ${who} ${port} port ${svc} succeeded!`, 'ok');
+          else if (wasReset(res)) { print(`Connection to ${who} ${port} port ${svc} succeeded!`, 'ok'); print('  ↳ nc -z 只看三向交握有沒有完成，所以它說成功；但是真的要傳資料會失敗。' + RESET_NOTE + res.reason, 'hint'); }
+          else if (w.timedOut === 'app') { print(`nc: connect to ${who} port ${port} (tcp) timed out: Operation now in progress`, 'bad'); print('  ↳ ' + w.note, 'hint'); }
+          else { print(`nc: connect to ${who} port ${port} (tcp) failed: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + (w.note || res.reason), 'hint'); }
         }
       }
     } else if (c === 'iperf3' || c === 'iperf') {
-      const t = args.filter((x) => !x.startsWith('-'))[0];
+      // --connect-timeout <毫秒>：建立控制連線最多等這麼久
+      const io = takeSecs(args, ['--connect-timeout']);
+      const t = io.rest.filter((x) => !x.startsWith('-'))[0];
       const ip = parseIp(t || '');
       if (ip == null) print('用法：iperf3 -c <伺服器 IP>', 'warn');
       else {
         const rev = args.some((x) => x === '-R' || x === '--reverse'); // 反方向：資料是對方送過來的
-        const res = transact(st(), dev.id, { proto: 'tcp', dst: ip, dport: 5201 });
-        app.showTrace(`${dev.name}> ${line}`, res.log, res.hops, res);
+        const spec = { proto: 'tcp', dst: ip, dport: 5201 };
+        const first = transact(st(), dev.id, spec);
+        app.showTrace(`${dev.name}> ${line}`, first.log, first.hops, first);
+        const w = await waitConn(first, { spec, timeout: io.secs / 1000, by: `--connect-timeout ${io.secs}`, title: `${dev.name}> ${line}`, onAbort: [{ t: 'iperf3: interrupt - the client has terminated', c: 'bad' }] });
+        if (w.aborted) return stop();
+        const res = w.res;
         if (!res.ok && wasReset(res)) { print('iperf3: error - unable to receive control message - port may not be available, the other side may have stopped running, etc.: Connection reset by peer', 'bad'); print('  ↳ ' + RESET_NOTE + res.reason, 'hint'); }
-        else if (!res.ok) { print(`iperf3: error - unable to connect to server: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
+        else if (!res.ok) { print(`iperf3: error - unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + (w.note || res.reason), 'hint'); }
         else {
           const m = throughput(st(), res.hops, res.mss, rev, res.utm);
           onBulk(st(), res.hops, m.mbps, 10, m.retr); // 10 秒內實際送了多少資料：計數器跟著增加
@@ -1432,12 +1560,14 @@ export function buildTerminal(ctx, body) {
   }
 
   /** curl：HTTP 會跟著 301 轉到 HTTPS（加 -L）、HTTPS 會驗證憑證（-k 略過）、-I 只看標頭、-v 看 TLS 的細節 */
-  function webCurl(args) {
+  async function webCurl(args0) {
+    // --connect-timeout <秒>、-m <秒>：連線最多等這麼久（沒有設的話，連不上要等核心重送 SYN 到放棄）
+    const co = curlOpts(args0), args = co.rest;
     const flags = new Set(args.filter((a) => a.startsWith('-')).flatMap((a) => (a.startsWith('--') ? [a] : a.slice(1).split('').map((x) => '-' + x))));
     const k = flags.has('-k') || flags.has('--insecure'), head = flags.has('-I') || flags.has('--head'), verbose = flags.has('-v') || flags.has('--verbose'), follow = flags.has('-L') || flags.has('--location');
     const url = args.find((a) => !a.startsWith('-'));
-    if (!url) { print('用法：curl [-k] [-I] [-v] [-L] http(s)://<主機>[:埠]/', 'warn'); return; }
-    const one = (u, hop) => {
+    if (!url) { print('用法：curl [-k] [-I] [-v] [-L] [--connect-timeout 秒] http(s)://<主機>[:埠]/', 'warn'); return; }
+    const one = async (u, hop) => {
       const https = /^https:\/\//i.test(u); // 和真的 curl 一樣：沒寫 https:// 就是 HTTP
       let host = u.replace(/^https?:\/\//i, '').replace(/\/.*$/, ''), port = https ? 443 : 80;
       const m = host.match(/^(.*):(\d+)$/);
@@ -1447,27 +1577,34 @@ export function buildTerminal(ctx, body) {
         const dk = dev.docker ? dockerDeliver(dev, { proto: 'tcp', dport: port, src: 0x7f000001 }, true) : null;
         if (dk && dk.ok) { print('HTTP/1.1 200 OK', 'ok'); print(`Server: ${dk.ctr.image.split(':')[0] === 'nginx' ? 'nginx/1.27.3' : dk.ctr.image}`, 'pre'); print(`（${dk.text}）`, 'hint'); }
         else if (dk && dk.reset) { print('curl: (56) Recv failure: Connection reset by peer', 'bad'); print('  ↳ ' + dk.reason, 'hint'); }
-        else if (dk) { print(`curl: (7) Failed to connect to ${host} port ${port}: Connection refused`, 'bad'); print('  ↳ ' + dk.reason, 'hint'); }
-        else print(`curl: (7) Failed to connect to ${host} port ${port}: Connection refused`, 'bad');
+        else if (dk) { print(`curl: (7) Failed to connect to ${host} port ${port} after 0 ms: Couldn't connect to server`, 'bad'); print('  ↳ Connection refused（curl 不印原因，加 -v 才看得到）：' + dk.reason, 'hint'); }
+        else print(`curl: (7) Failed to connect to ${host} port ${port} after 0 ms: Couldn't connect to server`, 'bad');
         return;
       }
-      let r, res;
+      let r, res, spec;
       if (parseIp(host) == null && st().v6) {
         // 雙協定：先試 IPv6，連不上就改用 IPv4（Happy Eyeballs）
         const ds = dualStack(st(), dev.id, host, { proto: 'tcp', dport: port, happy: true });
         if (!ds.res) { print(`curl: (6) Could not resolve host: ${host}`, 'bad'); print('  ↳ ' + ds.reason, 'hint'); app.showTrace(`${dev.name}> curl ${u}`, ds.log, ds.hops, ds); return; }
         res = ds.res;
         r = { ip: ds.family === 4 ? ds.ip : null, ip6: ds.family === 6 ? ds.ip6 : null };
+        spec = ds.family === 6 ? { proto: 'tcp', dport: port } : { proto: 'tcp', dst: ds.ip, dport: port };
         app.showTrace(`${dev.name}> curl ${u}`, ds.log, ds.hops, res);
         if (ds.fallback && verbose) print(`*   Trying [${fmtIp6(ds.ip6)}]:${port}...`, 'dim'), print('* Happy Eyeballs timeout，改試 IPv4', 'dim');
-        if (ds.fallback) print(`（Happy Eyeballs：先試 IPv6 [${fmtIp6(ds.ip6)}] 沒有回應：${ds.fallback}。250 毫秒後改用 IPv4 才連上，所以感覺「卡一下」）`, 'hint');
+        if (ds.fallback) print(`（Happy Eyeballs：先試 IPv6 [${fmtIp6(ds.ip6)}] 沒有回應：${ds.fallback}。250 毫秒後改用 IPv4${res.ok ? ' 才連上，所以感覺「卡一下」' : ''}）`, 'hint');
       } else {
         r = resolve(host);
         if (!r.ok) { print(`curl: (6) Could not resolve host: ${host}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
-        res = transact(st(), dev.id, { proto: 'tcp', dst: r.ip, dport: port, ...(parseIp(host) == null ? { host } : {}) });
+        spec = { proto: 'tcp', dst: r.ip, dport: port, ...(parseIp(host) == null ? { host } : {}) };
+        res = transact(st(), dev.id, spec);
         app.showTrace(`${dev.name}> curl ${u}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
       }
-      const shown = r.ip6 != null ? fmtIp6(r.ip6) : fmtIp(r.ip);
+      const v6 = r.ip6 != null, shown = v6 ? fmtIp6(r.ip6) : fmtIp(r.ip);
+      if (verbose) print(`*   Trying ${v6 ? `[${shown}]` : shown}:${port}...`, 'dim');
+      // SYN 沒有回答：curl 沒有自己的期限，就這樣等核心重送到放棄（兩種協定都卡住的話，這裡只重送最後試的那一種）
+      const w = await waitConn(res, { v6, dst: r.ip6, spec, timeout: co.secs, by: co.by, opt: `curl --connect-timeout 3 ${u}`, title: `${dev.name}> curl ${u}` });
+      if (w.aborted) return false;
+      res = w.res;
       // FortiGate 的網頁過濾：HTTP 收到一頁封鎖頁面，HTTPS（沒有解密）只能把連線重設
       if (!res.ok && res.wfBlock) {
         if (res.wfBlock.http) { print('HTTP/1.1 403 Forbidden', 'bad'); print('<h1>Web Page Blocked!</h1>', 'pre'); print(`<p>The page you have requested has been blocked because the URL is categorized as ${FG_CATS[res.wfBlock.cat] || 'Unrated'}.</p>`, 'pre'); }
@@ -1475,16 +1612,17 @@ export function buildTerminal(ctx, body) {
         print('  ↳ ' + res.reason, 'hint');
         return;
       }
-      if (!res.ok) {
-        // 連線建立之後被重設是 (56)；連不上的原因照 Linux 的 errno 是 (7)；什麼都沒收到、等到逾時是 (28)
-        const v6 = r.ip6 != null, e = connErrno(res, dev.id, v6);
-        print(e === 'reset' ? 'curl: (56) Recv failure: Connection reset by peer' : e === 'timeout' ? `curl: (28) Failed to connect to ${host} port ${port} after 21032 ms: Timed out` : `curl: (7) Failed to connect to ${host} port ${port}: ${CONN_ERR[e]}`, 'bad');
-        if (!v6) unrHint(res);
+      if (!res.ok && res.phase === 'data') {
+        // 連線建立了、要求也送出去了，但是伺服器回的大封包一直過不來：curl 就這樣等下去（這裡等 30 秒）
+        print('curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received', 'bad');
+        print('  ↳ TCP 連線有建立起來（SYN、SYN-ACK、ACK 都很小），卡住的是後面裝滿的資料封包', 'hint');
         print('  ↳ ' + res.reason, 'hint');
         return;
       }
+      // 連線建立之後被重設是 (56)；收到 RST 或 ICMP 錯誤訊息是 (7)；什麼都沒收到、等到逾時是 (28)
+      if (!res.ok) { curlFail(res, w, { host, shown, port, v6, verbose }); return; }
       const srv = st().devices[res.responder], web = (srv && srv.web) || {};
-      if (verbose) print(`*   Trying ${r.ip6 != null ? `[${shown}]` : shown}:${port}...`, 'dim'), print(`* Connected to ${host} (${shown}) port ${port}`, 'dim');
+      if (verbose) print(`* Connected to ${host} (${shown}) port ${port}`, 'dim');
       // 協定和連接埠對不上：明文的 HTTP 送到 443、TLS 送到 80
       if (!https && port === 443) { print('HTTP/1.1 400 Bad Request', 'warn'); print('<center>The plain HTTP request was sent to HTTPS port</center>', 'pre'); print('  ↳ 443 是 HTTPS：網址要寫 https://', 'hint'); return; }
       if (https && port === 80) { print('curl: (35) OpenSSL/3.0.13: error:0A00010B:SSL routines::wrong version number', 'bad'); print('  ↳ 80 是明文的 HTTP：要用 https:// 就連 443，或把網址改成 http://', 'hint'); return; }
@@ -1509,7 +1647,7 @@ export function buildTerminal(ctx, body) {
       } else if (web.redirect && hop < 3) {
         print('HTTP/1.1 301 Moved Permanently', 'ok');
         print(`Location: https://${host}/`, 'pre');
-        if (follow) { print(''); one(`https://${host}/`, hop + 1); } else print('（網站把 HTTP 轉到 HTTPS：加 -L 會跟著轉過去）', 'hint');
+        if (follow) { print(''); return one(`https://${host}/`, hop + 1); } print('（網站把 HTTP 轉到 HTTPS：加 -L 會跟著轉過去）', 'hint');
         return;
       }
       const hs = httpStatus(srv);
@@ -1517,11 +1655,11 @@ export function buildTerminal(ctx, body) {
       if (head || verbose) { print(`Server: ${srv.kind === 'internet' ? 'ECAcc (sec/96EE)' : web.server || 'nginx'}`, 'pre'); print('Content-Type: text/html; charset=UTF-8', 'pre'); if (https) print('Strict-Transport-Security: max-age=31536000', 'pre'); }
       if (!head) print(`<title>${hs.code >= 400 ? hs.code + ' ' + hs.text : srv.kind === 'internet' ? 'Example Domain' : web.title || srv.name}</title>`, 'pre');
     };
-    one(url, 0);
+    return one(url, 0);
   }
 
   input.addEventListener('keydown', (e) => {
-    // Ctrl+C：停掉正在跑的指令（ping），印出統計；沒有東西在跑就和 bash 一樣丟掉這一行。選了一段字的時候留給瀏覽器複製
+    // Ctrl+C：停掉正在跑的指令（ping 印出統計；卡住的連線不再等）；沒有東西在跑就和 bash 一樣丟掉這一行。選了一段字的時候留給瀏覽器複製
     if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && !remote()) {
       const picked = String(window.getSelection ? window.getSelection() : '') || input.selectionStart !== input.selectionEnd;
       if (jobOf(app, dev.id)) { e.preventDefault(); jobStop(app, dev.id); draw(); return; }
@@ -1578,7 +1716,7 @@ export function buildTerminal(ctx, body) {
   };
   // 沒有在打字的時候，設備那一端也可能因為閒置太久而把連線切掉
   app.refreshers.push(() => {
-    if (logs.length !== shown) draw(); // 還在跑的 ping 又印了幾行（ui/jobs.js）
+    if (logs.length !== shown) draw(); // 還在跑的 ping 又印了幾行、卡住的連線有了結果（ui/jobs.js）
     const r = remote();
     if (!r || r.stage !== 'shell') return;
     const a = remoteAlive(st(), r.conn);

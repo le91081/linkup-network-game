@@ -1,0 +1,63 @@
+// 卡住的 TCP 連線：SYN 送出去之後什麼都沒收到（沒有 SYN-ACK、沒有 RST、也沒有 ICMP 錯誤訊息），connect() 不會馬上失敗 ——
+// Linux 等 1、2、4、8、16、32 秒各重送一次 SYN（net.ipv4.tcp_syn_retries = 6），也就是第 1、3、7、15、31、63 秒，
+// 最後一次再等 64 秒（第 127 秒）才放棄，回 ETIMEDOUT（Connection timed out）。
+// 重送的 SYN 是真的封包：用同一個來源埠再走一次，那時候的網路是什麼樣子就是什麼結果 —— 等的時候把問題修好，下一次重送就連上了。
+// 這裡只有引擎的部分（Node 測得到）；終端機那邊由 ui/jobs.js 跟著模擬時鐘呼叫 connDue / connStep / connOver。
+import { SYN_RTO, connErrno, transact } from './sim.js';
+import { transact6 } from './sim6.js';
+
+/** 第幾秒重送 SYN（1、3、7、15、31、63），以及第幾秒放棄（127） */
+export const SYN_RETX_AT = SYN_RTO.map((_, k) => SYN_RTO.slice(0, k + 1).reduce((a, b) => a + b, 0));
+export const SYN_GIVE_UP = SYN_RETX_AT[SYN_RETX_AT.length - 1] + 2 * SYN_RTO[SYN_RTO.length - 1];
+
+/**
+ * 這個結果是不是「connect() 還卡著」：SYN、或對方回的 SYN-ACK / RST 在路上不見了，用戶端什麼都沒收到。
+ * 自己就送不出去（沒有路由、問不到下一站的 MAC）、收到 RST 或 ICMP 錯誤訊息都是馬上知道；交握完成之後資料才卡住的不算
+ */
+export function connHangs(res, fromId, v6 = false) {
+  if (!res || res.ok || res.portal || res.dfLocal || res.sport == null) return false;
+  if (res.phase !== 'request' && res.phase !== 'reply') return false;
+  return connErrno(res, fromId, v6) === 'timeout';
+}
+
+/**
+ * 開始等。o = { v6, dst（IPv6 的目的位址；IPv4 的寫在 spec 裡）, spec（transact / transact6 的 spec）, first（第一次的結果）,
+ *   timeout（程式自己設的期限，秒：nc -w、curl --connect-timeout、ssh -o ConnectTimeout；沒有就是核心的 127 秒）,
+ *   run（選用：(state, extra) => 結果，自己決定怎麼再連一次；extra = { sport, retx, retxBack }） }
+ */
+export function connStart(state, devId, o) {
+  const app = o.timeout > 0 && o.timeout < SYN_GIVE_UP;
+  return { kind: 'conn', dev: devId, v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run || null, sport: o.first.sport, t0: state.clock || 0, sent: 0,
+    giveUp: app ? +o.timeout : SYN_GIVE_UP, byApp: app, last: o.first, res: null };
+}
+
+/** 照模擬時鐘，現在還欠幾次重送沒送（期限到了的那一刻不再送） */
+export function connDue(state, job) {
+  const el = (state.clock || 0) - job.t0;
+  return Math.max(0, SYN_RETX_AT.filter((t) => t <= el + 1e-9 && t < job.giveUp).length - job.sent);
+}
+
+/** 期限到了：放棄（核心的 ETIMEDOUT，或程式自己設的期限） */
+export const connOver = (state, job) => (state.clock || 0) - job.t0 >= job.giveUp - 1e-9;
+
+/**
+ * 重送一次 SYN。回傳 { res, done, at }：done 是這一次有了結果（連上了，或收到 RST / ICMP 錯誤訊息），at 是第幾秒送的。
+ * retxBack：上一次對方其實有回（SYN-ACK 在回程不見了），這一次它回的也是重送
+ */
+export function connStep(state, job) {
+  const n = job.sent + 1, extra = { sport: job.sport, retx: n, ...(job.last && job.last.phase === 'reply' && (!job.last.rstLost || job.last.saLost) ? { retxBack: true } : {}) };
+  // 時間一次跳了很多秒（快轉、加速）：這一次重送其實是早一點送的。時鐘暫時撥回它該送的那一秒，擷取裡的時間才會是第 1、3、7… 秒
+  const now = state.clock || 0, due = job.t0 + SYN_RETX_AT[n - 1], past = due < now - 1e-9;
+  if (past) { state.clock = due; state.dyn.replay = {}; }
+  let res;
+  try {
+    res = job.run ? job.run(state, extra) : job.v6 ? transact6(state, job.dev, job.dst, { ...job.spec, ...extra }) : transact(state, job.dev, { ...job.spec, ...extra });
+  } finally {
+    if (past) { state.clock = now; delete state.dyn.replay; }
+  }
+  job.sent = n;
+  job.last = res;
+  const done = !!res.ok || !connHangs(res, job.dev, job.v6);
+  if (done) job.res = res;
+  return { res, done, at: SYN_RETX_AT[n - 1] };
+}
