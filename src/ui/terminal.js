@@ -28,6 +28,7 @@ import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
 import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
 import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js';
 import { IW_HELP, iwCmd } from './term-iw.js';
+import { PATH_CMDS, PATH_HELP, pathCmd } from './term-path.js';
 import { fcHostCmd, FC_HOST_HELP, hasFc } from '../engine/fc.js';
 import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
@@ -42,7 +43,7 @@ import { ipMtu, jumboCapable } from '../engine/mtu.js';
 const WIN_CMD = {
   ipconfig: 'ip addr 看位址與 MAC、ip route 看閘道、resolvectl status 看 DNS，或 nmcli device show 一次看完（/renew → sudo dhclient -v eth0；/displaydns → resolvectl show-cache；/flushdns → resolvectl flush-caches）',
   tracert: 'traceroute <IP 或網域>',
-  pathping: 'traceroute <IP 或網域>',
+  pathping: 'mtr -r <IP 或網域>（traceroute 加 ping，每一站的掉包率與時間）',
   netsh: 'ip link（MTU）、ip route get <位址>（實際走哪一條）、ip maddr（加入的群播群組）',
   w32tm: 'timedatectl 看時間同步；sudo timedatectl set-ntp true 打開自動校時',
   certutil: 'sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/ 再 sudo update-ca-certificates',
@@ -70,7 +71,8 @@ const HELP = [
   '  ping <IP 或網域>        測試連線（會在場景中播放封包動畫）。一秒送一個，一直送到按 Ctrl+C；-c 次數、-i 間隔、-w 幾秒後結束、-4 / -6',
   '  ping -M do -s 1472 <IP> 送 1472 位元組的資料、設 DF 不可分段：找出路徑上的 MTU（1472 + 28 = 1500；Jumbo Frame 是 8972）',
   '  traceroute <IP 或網域>  顯示封包經過的每一台路由器',
-  '  nslookup <網域>         直接向 DNS 伺服器查詢，不經過本機的快取（-type=mx 查郵件伺服器、-type=aaaa 查 IPv6 位址、nslookup <IP> 反查）',
+  ...PATH_HELP,
+  '  nslookup <網域>        直接向 DNS 伺服器查詢，不經過本機的快取（-type=mx 查郵件伺服器、-type=aaaa 查 IPv6 位址、nslookup <IP> 反查）',
   '  dig <網域> [mx|aaaa]    同上，看得到 TTL 與旗標（dig +short 只印答案、dig -x <IP> 反查）',
   '  resolvectl status       這台用哪幾台 DNS 伺服器（resolvectl show-cache 看快取、resolvectl flush-caches 清掉、resolvectl query <網域> 經過快取查詢）',
   '  curl http(s)://<主機>[:埠]   開網頁：HTTPS 會驗證憑證（-k 略過、-v 看憑證、-I 只看標頭、-L 跟著轉址）',
@@ -102,6 +104,17 @@ export function buildTerminal(ctx, body) {
     drawPrompt();
   };
   const print = (t, c) => logs.push({ t, c });
+  // 終端機一行放得下幾個等寬的字（量不出來就是 0）：tracepath / mtr 那種很寬的欄位，面板窄的時候靠它縮短
+  const cols = () => {
+    try {
+      if (!out.clientWidth) return 0;
+      const cs = getComputedStyle(out), g = document.createElement('canvas').getContext('2d');
+      g.font = `${cs.fontSize} ${cs.fontFamily}`;
+      const w = g.measureText('0'.repeat(40)).width / 40;
+      // 還沒有捲軸的時候先留兩個字的位置給它
+      return w > 0 ? Math.floor((out.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) / w) - (out.scrollHeight > out.clientHeight ? 0 : 2) : 0;
+    } catch { return 0; }
+  };
   const st = () => app.state;
   // TCP 連 IPv6 位址連不上的原因，照 Linux 的 errno：對方回 RST 是 Connection refused；路上的路由器回了 ICMPv6 錯誤的話，
   // no route → Network is unreachable、address unreachable → No route to host、administratively prohibited → Permission denied；什麼都沒收到（null）才是逾時
@@ -406,6 +419,9 @@ export function buildTerminal(ctx, body) {
       snmpCmd(c, args, line);
     } else if (c === 'traceroute' || c === 'traceroute6') {
       traceCmd(c, args, line, sudo);
+    } else if (PATH_CMDS.has(c)) {
+      // tracepath（順便量路徑 MTU）、mtr（每一站的掉包率與時間）
+      pathCmd(app, dev, c, args, line, print, { host: HOST, cols: cols() });
     } else if (c === 'ping' || c === 'ping6') {
       pingCmd(c, args, line);
     } else if (c === 'nslookup' || c === 'dig' || c === 'host') {

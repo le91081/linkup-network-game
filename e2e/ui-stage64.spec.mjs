@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -715,4 +715,87 @@ test('IPv6 的業者骨幹：traceroute6 過了業者的閘道還有幾站（3ff
   await expect(out(page)).toContainText(/1\s+2001:db8:ff00:61::1\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s*2\s+\* \* \*\s*3\s+3fff:[0-9a-f:]+\s+[\d.]+ ms/);
   await expect(out(page)).toContainText(/5\s+2001:4860:4860::8888\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms/);
   expect(await scan(page, '#panel', 'FortiGate・CLI（IPv6 的骨幹）')).toEqual([]);
+});
+
+test('主機的 tracepath 與 mtr：tracepath 一站一站量出路徑 MTU（[LOCALHOST]、pmtu、reached、Resume），探測封包擷取得到；mtr -r 的報表（??? 是不回應的那一站）；help 列得出來', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l35');
+  // R1 往 R2 的介面 MTU 改小：路徑 MTU 變成 1400
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'interface GigabitEthernet0/0/1', 'ip mtu 1400', 'ipv6 mtu 1400', 'end');
+  await pick(page, 'pc1', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc1', '終端機');
+  const ms = '\\d+[.]\\d{3}ms';
+  await typeCmd(page, 'tracepath 10.2.0.50');
+  await expect(out(page)).toContainText(/1[?]: \[LOCALHOST\]\s+pmtu 1500/);
+  await expect(out(page)).toContainText(new RegExp(`1:\\s+_gateway\\s+${ms}\\s+（R1）\\s*1:\\s+_gateway\\s+${ms}\\s+（R1）\\s*2:\\s+_gateway\\s+${ms} pmtu 1400\\s+（R1）\\s*2:\\s+10[.]0[.]12[.]2\\s+${ms}\\s+（R2）\\s*3:\\s+10[.]2[.]0[.]50\\s+${ms} reached`));
+  await expect(out(page)).toContainText('Resume: pmtu 1400 hops 3 back 3');
+  await expect(out(page)).toContainText('所以第 1 站出現兩次');
+  await expect(out(page)).toContainText('第 2 站那一行的 pmtu 1400：R1（10.1.0.1）');
+  // 面板一行放不到 80 個字：名稱那一欄縮短，每一站還是一行（不折成兩行）
+  const heights = await page.evaluate(() => [...document.querySelectorAll('#panel .term-out .tl')].filter((e) => /^\s*\d+[:?]/.test(e.textContent)).map((e) => Math.round(e.getBoundingClientRect().height)));
+  expect(heights.length).toBe(6);
+  expect(Math.max(...heights) - Math.min(...heights)).toBeLessThan(2);
+  // 探測封包的動畫與追蹤紀錄
+  await expect(page.locator('.cl', { hasText: '送出 1400 位元組、不准分段、TTL = 2 的探測封包' })).not.toHaveCount(0);
+  await expect(page.locator('.cl', { hasText: '回報 ICMP「需要分段」(type 3 code 4，下一段的 MTU 是 1400) 給 10.1.0.50' })).not.toHaveCount(0);
+  // IPv6：回的是 Packet Too Big；-n 只印位址
+  const pc2 = '2001:db8:2:0:7691:c2f6:62b:e62e';
+  await typeCmd(page, 'clear', `tracepath -6 -n ${pc2}`);
+  await expect(out(page)).toContainText(new RegExp(`2:\\s+2001:db8:1::1\\s+${ms} pmtu 1400\\s+（R1）\\s*2:\\s+2001:db8:12::2\\s+${ms}\\s+（R2）\\s*3:\\s+${pc2}\\s+${ms} reached`));
+  await expect(out(page)).toContainText('ICMPv6 Packet Too Big');
+  await expect(out(page)).toContainText('Resume: pmtu 1400 hops 3 back 3');
+  // 同一個網段上沒有這台、選項寫錯
+  await typeCmd(page, 'clear', 'tracepath 10.1.0.222', 'tracepath -x 10.2.0.50', 'tracepath -m 999 10.2.0.50');
+  await expect(out(page)).toContainText(new RegExp('1:\\s+pc-1\\s+3052[.]\\d{3}ms !H'));
+  await expect(out(page)).toContainText("tracepath: invalid option -- 'x'");
+  await expect(out(page)).toContainText("tracepath: invalid argument: '999': out of range: 1 <= value <= 255");
+  expect(await scan(page, '#panel', 'PC-1・終端機（tracepath）')).toEqual([]);
+  // mtr：每一站 10 輪的統計
+  await typeCmd(page, 'clear', 'mtr -r 10.2.0.50');
+  await expect(out(page)).toContainText(/Start: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+]0800/);
+  await expect(out(page)).toContainText(/HOST: pc-1\s+Loss%\s+Snt\s+Last\s+Avg\s+Best\s+Wrst\s+StDev/);
+  await expect(out(page)).toContainText(/1[.][|]-- _gateway\s+0[.]0%\s+10(\s+\d+[.]\d){5}\s+（R1）\s*2[.][|]-- 10[.]0[.]12[.]2\s+0[.]0%\s+10(\s+\d+[.]\d){5}\s+（R2）\s*3[.][|]-- 10[.]2[.]0[.]50\s+0[.]0%\s+10(\s+\d+[.]\d){5}/);
+  await expect(out(page)).toContainText('每一站送的是 ICMP Echo');
+  // 報表不折行：比面板寬就左右捲動，並提示
+  await expect(page.locator('#panel .term-out .tl.pre', { hasText: '|-- _gateway' })).toHaveCount(1);
+  await expect(out(page)).toContainText('這張表比面板寬');
+  await typeCmd(page, 'clear', 'mtr -rnc3 -u 10.2.0.50', 'mtr -r 10.1.0.222', 'mtr 10.2.0.50', 'mtr -r -k 10.2.0.50');
+  await expect(out(page)).toContainText(/1[.][|]-- 10[.]1[.]0[.]1\s+0[.]0%\s+3\s/);
+  await expect(out(page)).toContainText(/1[.][|]-- [?]{3}\s+100[.]0\s+10\s+0[.]0\s+0[.]0\s+0[.]0\s+0[.]0\s+0[.]0/);
+  await expect(out(page)).toContainText('真的 mtr 不加 -r 是全螢幕');
+  await expect(out(page)).toContainText("mtr: invalid option -- 'k'");
+  expect(await scan(page, '#panel', 'PC-1・終端機（mtr）')).toEqual([]);
+  // help 與 Windows 的 pathping
+  await typeCmd(page, 'clear', 'help', 'pathping 10.2.0.50');
+  await expect(out(page)).toContainText('tracepath <IP 或網域>');
+  await expect(out(page)).toContainText('mtr -r <IP 或網域>');
+  await expect(out(page)).toContainText('pathping: command not found');
+  await expect(out(page)).toContainText('那是 Windows 的指令。這台是 Linux：mtr -r');
+  // 封包擷取：1500 位元組、不准分段的 UDP 探測封包（目的埠 44444 起），R1 回「需要分段」
+  await pick(page, 'pc1', '封包擷取');
+  const list = page.locator('#panel .cap-list'), det = page.locator('#panel .cap-detail');
+  await page.locator('#panel input[placeholder^="篩選"]').fill('udp.dstport == 44444');
+  // IPv4 與 IPv6 的 tracepath 各一個（每送一個埠就加 1；本機就被拒絕的那一次沒有上線路）
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 2 個');
+  await list.locator('.cap-row', { hasText: '→ 44444 Len=1472' }).first().click();
+  await expect(det).toContainText(/Total Length\s*1500/);
+  await expect(det).toContainText("0x2, Don't fragment");
+  await page.locator('#panel input[placeholder^="篩選"]').fill('icmp.type == 3');
+  await expect(list.locator('.cap-row', { hasText: 'Destination unreachable (Fragmentation needed)  next-hop MTU=1400' }).first()).toBeVisible();
+  expect(await scan(page, '#panel', 'PC-1・封包擷取（tracepath）')).toEqual([]);
+  // 往網際網路：PPPoE 的 1492、骨幹裡不回應的那一站
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  await typeCmd(page, 'tracepath -n 8.8.8.8');
+  await expect(out(page)).toContainText(new RegExp(`2:\\s+192[.]168[.]50[.]1\\s+${ms} pmtu 1492`));
+  await expect(out(page)).toContainText(/\d:\s+no reply/);
+  await expect(out(page)).toContainText(new RegExp(`7:\\s+8[.]8[.]8[.]8\\s+${ms} reached`));
+  await expect(out(page)).toContainText('Resume: pmtu 1492 hops 7 back 7');
+  await typeCmd(page, 'clear', 'mtr -rn 8.8.8.8');
+  await expect(out(page)).toContainText(/4[.][|]-- [?]{3}\s+100[.]0\s+10/);
+  await expect(out(page)).toContainText(/7[.][|]-- 8[.]8[.]8[.]8\s+0[.]0%\s+10/);
+  await expect(out(page)).toContainText('中間的 ???（Loss 100%）：那一站不回 Time Exceeded');
+  expect(await scan(page, '#panel', 'PC-1・終端機（往網際網路的 tracepath / mtr）')).toEqual([]);
 });

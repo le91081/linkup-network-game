@@ -129,16 +129,17 @@ export const BASICS = [
     see: ['tcp-udp', 'nat', 'acl'],
   },
   {
-    id: 'icmp', t: 'ICMP、ping 與 traceroute', en: 'ICMP', cat: 'basics', keys: ['ICMP', 'ping', 'traceroute', 'tracert'], tags: ['TTL', 'ICMP', 'traceroute'],
+    id: 'icmp', t: 'ICMP、ping 與 traceroute', en: 'ICMP', cat: 'basics', keys: ['ICMP', 'ping', 'traceroute', 'tracert', 'tracepath', 'mtr'], tags: ['TTL', 'ICMP', 'traceroute', 'tracepath', 'mtr'],
     sum: 'ICMP 是網路層的「回報」訊息：ping 用 echo 測試通不通，traceroute 利用 TTL 一站一站找出路徑。',
     body: [
       '每個 IP 封包都有 TTL，每經過一台路由器減 1，減到 0 就丟掉並回報「TTL 逾時」。traceroute 先送 TTL 1、再送 TTL 2…，每一站回報的位址就是路徑。',
       'ICMP 也負責回報「目的地無法到達」「需要分段」（PMTUD 靠它）與 Redirect。把 ICMP 全擋掉會讓 PMTUD 失效，大封包莫名其妙送不過去。',
       'traceroute 的探測封包不一定是 ICMP：Linux、Cisco IOS、FortiGate 預設送 UDP（目的埠從 33434 開始，故意挑沒有程式在聽的埠），到了目的地換來的是 ICMP「連接埠無法到達」(Port Unreachable)；Windows 的 tracert 送的是 ICMP Echo。Linux 可以用 traceroute -I 改送 ICMP Echo、sudo traceroute -T -p 443 改送 TCP SYN。',
+      'Linux 上另外兩個常用的：tracepath 不用 root，探測封包設成不可分段、和路徑的 MTU 一樣大 —— 路上哪一站回「需要分段」就把大小改小（那一行後面是 pmtu 1492），最後一行 Resume 的 pmtu 就是整條路徑的 MTU；asymm 表示那一站的回答走回來的站數和去的不一樣（去回不同路）。mtr 把 traceroute 和 ping 合在一起：每一站連續送好幾輪，列出掉包率與來回時間。判讀 mtr：中間某一站掉包、後面的站卻沒有掉，只是那一站限制自己回 ICMP 的速率；從某一站開始一路掉到最後一站，才是真的在那裡掉包。',
     ],
     steps: { t: 'traceroute 怎麼找出路徑', items: ['送出 TTL = 1 的封包：第一台路由器把 TTL 減成 0，丟掉並回報 ICMP Time Exceeded → 知道第一站。', '再送 TTL = 2：第二台回報 → 知道第二站。', '一直加，直到目的地回應（echo reply 或連接埠無法到達）。', '某一站顯示 * 表示那一站沒有回報（可能擋了 ICMP），不一定代表不通。'] },
     pit: ['ping 不通不一定是斷線：主機的防火牆常常擋 ping（Windows 預設不回 ping）。', '有些設備（FortiGate 的 wan、雲端的安全群組）預設不回 ping，要測試連線用 TCP 比較準。', 'ping 得到、traceroute 卻走不完：路上的 ACL 或防火牆只放行 ICMP，UDP 的探測封包被擋掉（Linux 印 !X、IOS 印 !A）。改用 traceroute -I，或 sudo traceroute -T -p 443。', 'ping 收到 Time to live exceeded（IOS 的 ping 印 &）不是「太遠」，是路由迴圈：封包在幾台路由器之間繞到 TTL 用完，traceroute 會看到同樣的幾站一再出現。'],
-    cmd: [{ v: 'Linux', c: ['ping -c 4 8.8.8.8', 'ping -t 3 8.8.8.8', 'traceroute 8.8.8.8', 'traceroute -I 8.8.8.8', 'sudo traceroute -T -p 443 8.8.8.8'] }, { v: 'Cisco IOS', c: ['ping 10.1.0.10 source Gi0/0/1', 'traceroute 10.1.0.10', 'traceroute 10.1.0.10 source Gi0/0/1 probe 2 ttl 1 5'] }],
+    cmd: [{ v: 'Linux', c: ['ping -c 4 8.8.8.8', 'ping -t 3 8.8.8.8', 'traceroute 8.8.8.8', 'traceroute -I 8.8.8.8', 'sudo traceroute -T -p 443 8.8.8.8', 'tracepath 8.8.8.8', 'mtr -r -c 10 8.8.8.8'] }, { v: 'Cisco IOS', c: ['ping 10.1.0.10 source Gi0/0/1', 'traceroute 10.1.0.10', 'traceroute 10.1.0.10 source Gi0/0/1 probe 2 ttl 1 5'] }],
     see: ['mtu', 'tcp-udp', 'routing-table'],
   },
   {
@@ -146,11 +147,11 @@ export const BASICS = [
     sum: '一個介面一次能送的最大封包（乙太網路 1500 位元組）；路上任何一段比較小，大封包就要分段，或靠 PMTUD 讓來源送小一點。',
     body: [
       'MSS 是 TCP 每一段資料的大小，通常是 MTU − 40（IP 與 TCP 標頭）。PPPoE 多了 8 位元組（MTU 1492）、IPsec 多了五六十位元組，經過這些地方大封包會超過 MTU。',
-      '封包設了 DF（不可分段）又太大：路由器丟掉並回報 ICMP「需要分段」，來源收到後改用小一點的大小（PMTUD）。這個 ICMP 被擋掉，就會出現「網頁開到一半卡住、ping 小封包卻正常」的黑洞。路由器上的 ip tcp adjust-mss 直接把 TCP 的 MSS 改小，最省事。',
+      '封包設了 DF（不可分段）又太大：路由器丟掉並回報 ICMP「需要分段」，來源收到後改用小一點的大小（PMTUD）。這個 ICMP 被擋掉，就會出現「網頁開到一半卡住、ping 小封包卻正常」的黑洞。路由器上的 ip tcp adjust-mss 直接把 TCP 的 MSS 改小，最省事。要知道一條路徑的 MTU 是多少、是哪一台變小的：Linux 的 tracepath 一站一站量，回報「需要分段」的那一台就列在 pmtu 那一行。',
       'Jumbo Frame（9000）讓儲存、備份這類大流量更有效率，但整條路上每一台都要開，不然大的訊框會被當成 giant 丟掉（第二層不會回報 ICMP）。',
     ],
     pit: ['只開一端的 Jumbo Frame：小封包都正常，大的傳檔、vMotion 失敗。', '擋掉所有 ICMP：PMTUD 失效。'],
-    cmd: [{ v: 'Cisco IOS', c: ['interface Dialer1', ' mtu 1492', ' ip tcp adjust-mss 1452'] }, { v: 'FortiOS', c: ['config system interface', ' edit "wan1"', '  set mtu-override enable', '  set mtu 1492', '  set tcp-mss 1452', ' next', 'end', 'config firewall policy', ' edit 1', '  set tcp-mss-sender 1350', '  set tcp-mss-receiver 1350', ' next', 'end'] }, { v: 'Linux', c: ['ping -M do -s 1472 10.1.0.10'] }],
+    cmd: [{ v: 'Cisco IOS', c: ['interface Dialer1', ' mtu 1492', ' ip tcp adjust-mss 1452'] }, { v: 'FortiOS', c: ['config system interface', ' edit "wan1"', '  set mtu-override enable', '  set mtu 1492', '  set tcp-mss 1452', ' next', 'end', 'config firewall policy', ' edit 1', '  set tcp-mss-sender 1350', '  set tcp-mss-receiver 1350', ' next', 'end'] }, { v: 'Linux', c: ['ping -M do -s 1472 10.1.0.10', 'tracepath -n 10.1.0.10'] }],
     see: ['icmp', 'pppoe', 'ipsec'],
   },
 ];

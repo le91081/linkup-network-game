@@ -73,6 +73,8 @@ export function closeFlow(state, cid) {
  * ptb.unreach（'N' | 'H' | 'A' | 'U'）：Destination Unreachable —— 沒有路由、ARP 問不到、被 ACL 擋掉、目的地的那個 UDP 埠沒有程式在聽；
  * ptb.timex：Time Exceeded (type 11 code 0) —— TTL 在這一站減到 0（traceroute 靠它知道每一站是誰）。
  * ptb.srcIp：錯誤訊息的來源位址（沒有給就是往來源那個方向的介面位址）；ptb.name：畫面上怎麼稱呼回報的那一台（業者骨幹裡的路由器沒有自己的設備）。
+ * ptb.ttl：錯誤訊息一開始的 TTL（沒有給就照那台設備的系統：64 或 255）—— 骨幹深處的路由器、網際網路上的主機回的，到業者的閘道時已經少了幾站。
+ * 回傳的 ttl 是它送到來源時還剩多少（tracepath 靠這個回推回程走了幾站）。
  * 錯誤訊息是真的封包：照那台路由器的路由表走回去，路上的 ACL、NAT（還原成內部的位址）、防火牆都照樣算
  */
 function icmpBack(state, ctx, ptb, senderId) {
@@ -90,14 +92,14 @@ function icmpBack(state, ctx, ptb, senderId) {
     if (dbg && dbg.icmp) debugLog(state, r, tx ? `ICMP: time exceeded (time to live) sent to ${fmtIp(p.src)} (dest was ${fmtIp(p.dst)}), topology BASE, dscp 0 topoid 0`
       : `ICMP: dst (${fmtIp(p.dst)}) ${un === 'A' ? 'administratively prohibited unreachable' : un === 'H' ? 'host unreachable' : un === 'U' ? 'port unreachable' : 'net unreachable'} sent to ${fmtIp(p.src)}`);
   }
-  const ic = { proto: 'icmp', icmpErr: tx ? 'timex' : un ? 'unreach' : 'frag', ...(tx ? {} : un ? { code } : { mtu: ptb.mtu }), src: srcIp, dst: p.src, sport: 0, dport: 0, ttl: initTtl(r), reply: false, len: 56, inner: { proto: p.proto, src: p.src, sport: p.sport, dst: p.dst, dport: p.dport, ttl: p.ttl } };
+  const ic = { proto: 'icmp', icmpErr: tx ? 'timex' : un ? 'unreach' : 'frag', ...(tx ? {} : un ? { code } : { mtu: ptb.mtu }), src: srcIp, dst: p.src, sport: 0, dport: 0, ttl: ptb.ttl ?? initTtl(r), reply: false, len: 56, inner: { proto: p.proto, src: p.src, sport: p.sport, dst: p.dst, dport: p.dport, ttl: p.ttl } };
   const f = forward(state, ctx, r.id, ic);
   if (f.ok && f.dev === senderId) {
     ctx.log.push({ dev: senderId, kind: 'rx', text: tx
       ? `收到 ${fmtIp(srcIp)}（${who}）的 ICMP Time Exceeded：封包的 TTL 在它那裡減到 0`
       : un ? `收到 ${fmtIp(srcIp)}（${who}）的 ICMP Destination Unreachable（${UNREACH_NAME[code]}）`
       : `收到 ${r.name} 的 ICMP「需要分段」：通往 ${fmtIp(p.dst)} 的路徑 MTU 是 ${ptb.mtu}` });
-    return { ok: true, srcIp };
+    return { ok: true, srcIp, ttl: ic.ttl };
   }
   return { ok: false, reason: f.ok ? `送到了 ${state.devices[f.dev].name}，不是原本送封包的那一台` : f.reason, failDev: f.dev };
 }
@@ -166,7 +168,7 @@ function transactInner(state, fromId, spec) {
     // 路由器回報「需要分段」：ping -f 會直接顯示這個訊息
     const back = icmpBack(state, ctx, a.ptb, fromId);
     const who = state.devices[a.ptb.at].name;
-    if (back.ok) return done({ ok: false, reason: `${who} 回報 ICMP「需要分段，但設定了 DF」：往下一段的 MTU 只有 ${a.ptb.mtu}`, failDev: a.dev, phase: 'request', ptb: { mtu: a.ptb.mtu, from: back.srcIp, dev: a.ptb.at } });
+    if (back.ok) return done({ ok: false, reason: `${who} 回報 ICMP「需要分段，但設定了 DF」：往下一段的 MTU 只有 ${a.ptb.mtu}`, failDev: a.dev, phase: 'request', ptb: { mtu: a.ptb.mtu, from: back.srcIp, dev: a.ptb.at, rttl: back.ttl } });
     return done({ ok: false, reason: `${a.reason}；它回報的 ICMP「需要分段」也送不回來（${back.reason}）`, failDev: back.failDev || a.dev, phase: 'request' });
   }
   // traceroute 的探測封包：spec.probe 是這一站的第幾個（0 起）。IOS 的 ICMP unreachable 有速率限制（ip icmp rate-limit unreachable，預設 500 毫秒一個）：
@@ -184,7 +186,7 @@ function transactInner(state, fromId, spec) {
     if (x.ip == null) { res.noIp = true; res.reason += `。${who.name} 收到封包的那個介面沒有 IP 位址，回不了 ICMP Time Exceeded`; }
     else {
       const back = icmpBack(state, ctx, { ...x, timex: true, srcIp: x.ip }, fromId);
-      if (back.ok) res.unr = { code: 'T', from: back.srcIp, dev: x.at };
+      if (back.ok) res.unr = { code: 'T', from: back.srcIp, dev: x.at, rttl: back.ttl };
       else res.reason += `；${who.name} 回報的 ICMP Time Exceeded 也送不回來（${back.reason}）`;
     }
     return done(res);
@@ -203,8 +205,10 @@ function transactInner(state, fromId, spec) {
         return done(res);
       }
       ctx.log.push({ dev: a.dev, kind: 'drop', text: res.reason });
-      const back = icmpBack(state, ctx, { at: a.dev, timex: true, srcIp: at, ...(edge ? {} : { name: '業者骨幹裡的路由器' }), pkt: { ...pkt, ttl: 1 } }, fromId);
-      if (back.ok) res.unr = { code: 'T', from: at, dev: a.dev, isp: true };
+      // 骨幹裡第幾站回的：它的 Time Exceeded（一開始 255）回到業者的閘道時已經少了這麼多
+      const deep = pkt.ttl - (ctx.isp.edge != null ? 1 : 0);
+      const back = icmpBack(state, ctx, { at: a.dev, timex: true, srcIp: at, ttl: 255 - deep, ...(edge ? {} : { name: '業者骨幹裡的路由器' }), pkt: { ...pkt, ttl: 1 } }, fromId);
+      if (back.ok) res.unr = { code: 'T', from: at, dev: a.dev, isp: true, rttl: back.ttl };
       else res.reason += `；它回報的 ICMP Time Exceeded 送不回來（${back.reason}）`;
       return done(res);
     }
@@ -215,8 +219,9 @@ function transactInner(state, fromId, spec) {
     if (pkt.proto === 'udp') {
       if (limited(a.dev)) res.limited = true;
       else {
-        const back = icmpBack(state, ctx, { at: a.dev, unreach: 'U', vrf: a.vrf, srcIp: pkt.dst, pkt: { ...pkt } }, fromId);
-        if (back.ok) res.unr = { code: 'U', from: back.srcIp, dev: a.dev };
+        // 網際網路上的主機（Linux，一開始 64）回的：回到業者的閘道時已經過了骨幹裡的那幾站
+        const back = icmpBack(state, ctx, { at: a.dev, unreach: 'U', vrf: a.vrf, srcIp: pkt.dst, ...(ctx.isp ? { ttl: initTtl(net, pkt.dst) - ctx.isp.hops.length - 1 } : {}), pkt: { ...pkt } }, fromId);
+        if (back.ok) res.unr = { code: 'U', from: back.srcIp, dev: a.dev, rttl: back.ttl };
       }
     }
     return done(res);
@@ -234,7 +239,7 @@ function transactInner(state, fromId, spec) {
     if (un && limited(un.dev)) res.limited = true;
     else if (un) {
       const back = icmpBack(state, ctx, { at: un.dev, unreach: un.code, vrf: a.vrf, pkt: { ...pkt } }, fromId);
-      if (back.ok) res.unr = { code: un.code, from: back.srcIp, dev: un.dev };
+      if (back.ok) res.unr = { code: un.code, from: back.srcIp, dev: un.dev, rttl: back.ttl };
     }
     return done(res);
   }

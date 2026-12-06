@@ -11750,6 +11750,212 @@ console.log('\nACL 的埠條件（eq 好幾個 / neq / gt / lt / range）、show
   }
 }
 
+console.log('\ntracepath（路徑 MTU、asymm、!N / !H / !A、send failed）、mtr 的報表、ICMP 錯誤回來時剩下的 TTL、ACI 同一個 BD 橋接不算一站');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { tracepath, mtrReport, traceroute, TRACEPATH_PORT } = await import('../src/engine/traceroute.js');
+  const { transact6, globalIp6, pmtuRows } = await import('../src/engine/sim6.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const { fmtIp6, parseIp6 } = await import('../src/engine/ip6.js');
+  const { setCapture, captureOf } = await import('../src/engine/wire.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { pathCmd, PATH_CMDS, PATH_HELP } = await import('../src/ui/term-path.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mkCli = (st) => (id) => { const S = iosSession(() => st.devices[id], () => st); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  // 一列寫成「站數 + 種類」：L 本機說太大、位址、✓ 到了、!N、pmtu
+  const brief = (t, f = fmtIp) => t.rows.map((x) => x.ttl + (x.kind === 'local' ? 'L' + x.pmtu : x.kind === 'none' ? '-' : x.kind === 'sendfail' ? 'F' : x.kind === 'reply' ? 'R' : ':' + f(x.from) + (x.pmtu ? '/pmtu' + x.pmtu : '') + (x.reached ? '✓' : '') + (x.code ? '!' + x.code : '') + (x.asymm != null ? '~' + x.asymm : ''))).join(' ');
+  // 終端機：把指令印出來的每一行收起來
+  const term = (st, devId, host = 'pc-1', cols = 0) => (line) => {
+    const out = [], cls = [], [c, ...args] = line.split(' ').filter(Boolean);
+    let shown = null;
+    pathCmd({ state: st, showTrace: (title, log, hops, res) => { shown = { title, log, hops, res }; } }, st.devices[devId], c, args, line, (t, k) => { out.push(t); cls.push(k || ''); }, { host, cols });
+    return { text: out.join('\n'), lines: out, cls, shown };
+  };
+
+  // ── PC-1（10.1.0.50）— R1 — R2 — PC-2（10.2.0.50）──
+  const s = fresh('l35'), cli = mkCli(s), r1 = cli('r1'), dst = parseIp('10.2.0.50'), d6 = globalIp6(s.devices.pc2), a6 = fmtIp6(d6);
+  {
+    const t = tracepath(s, 'pc1', { dst });
+    ok(brief(t) === '1L1500 1:10.1.0.1 1:10.1.0.1 2:10.0.12.2 3:10.2.0.50✓' && t.reached && t.pmtu === 1500 && t.hopsTo === 3 && t.hopsFrom === 3 && !t.stuck && !t.stop && !t.tooMany,
+      'tracepath：先送 65535 位元組，本機回報 MTU 1500；大小變了所以第 1 站探測兩次；到了之後 pmtu 1500、去 3 站回 3 站');
+    ok(t.rows.filter((x) => x.kind === 'hop').every((x) => x.ms > 0 && x.dev) && t.rows[1].dev === 'r1' && t.rows[4].dev === 'pc2' && t.sent === 4 && t.log.some((l) => /1500 位元組、不准分段、TTL = 2/.test(l.text)) && t.hops.length > 0,
+      '每一列有回答的設備與時間；追蹤紀錄寫出每一站送的大小');
+    // 探測封包是真的：UDP、目的埠 44444 起、不准分段、和路徑 MTU 一樣大
+    setCapture(s, 'r1', true);
+    tracepath(s, 'pc1', { dst });
+    const cap = captureOf(s, 'r1').frames.filter((f) => f.proto === 'udp' && f.dst === dst);
+    ok(cap.length >= 3 && cap.every((f) => f.dport >= TRACEPATH_PORT && f.dport < TRACEPATH_PORT + 64 && f.df && f.len === 1514) && [...new Set(cap.map((f) => f.dport))].join() === [0, 1, 2, 3].map((k) => TRACEPATH_PORT + k).join(),
+      '擷取得到探測封包：UDP、目的埠 44444 起每個加 1（本機就被拒絕的那一次不算）、DF、IP 封包 1500 位元組（訊框 1514）');
+    setCapture(s, 'r1', false);
+  }
+  // ICMP 錯誤訊息回來時還剩多少 TTL：Cisco 一開始 255、Linux 64；IPv6 都是 64
+  {
+    const p4 = (ttl) => sim.transact(s, 'pc1', { proto: 'udp', dport: 44444, dst, ttl, bulk: false }).unr;
+    const p6 = (hl) => transact6(s, 'pc1', d6, { proto: 'udp', dport: 44444, hl, bulk: false }).unr;
+    ok(p4(1).code === 'T' && p4(1).rttl === 255 && p4(2).rttl === 254 && p4(64).code === 'U' && p4(64).rttl === 62 && p6(1).rttl === 64 && p6(2).rttl === 63 && p6(64).code === 'U' && p6(64).rttl === 62,
+      '收到的 ICMP 錯誤訊息剩下的 TTL：R1 回的 255、R2 回的 254、PC-2 回的 62；IPv6 是 64、63、62');
+  }
+  // R1 往 R2 的介面 MTU 改成 1400：第 2 站那一行是 R1 回報的 pmtu 1400，然後用 1400 再探測第 2 站
+  r1('enable', 'configure terminal', 'interface GigabitEthernet0/0/1', 'ip mtu 1400', 'ipv6 mtu 1400', 'end');
+  settle(s);
+  {
+    const t = tracepath(s, 'pc1', { dst });
+    ok(brief(t) === '1L1500 1:10.1.0.1 1:10.1.0.1 2:10.1.0.1/pmtu1400 2:10.0.12.2 3:10.2.0.50✓' && t.pmtu === 1400 && t.hopsTo === 3 && t.hopsFrom === 3 && t.rows[3].dev === 'r1',
+      '路上的 MTU 比較小：R1 回報「需要分段」，那一行是 R1 的位址加 pmtu 1400；之後的探測封包都是 1400');
+    const t6 = tracepath(s, 'pc1', { dst: d6, v6: true });
+    ok(brief(t6, fmtIp6) === `1L1500 1:2001:db8:1::1 1:2001:db8:1::1 2:2001:db8:1::1/pmtu1400 2:2001:db8:12::2 3:${a6}✓` && t6.pmtu === 1400 && t6.hopsFrom === 3,
+      'IPv6：一開始 128000 位元組，本機回報 1500；R1 回的是 Packet Too Big（MTU 1400）');
+    // IPV6_PMTUDISC_PROBE：核心記下了路徑 MTU（一般的封包會照它），但 tracepath 每次都從網卡的 MTU 重新量
+    const cache = pmtuRows(s, s.devices.pc1), plain = transact6(s, 'pc1', d6, { proto: 'udp', dport: 9, size: 1500, df: true, bulk: false });
+    ok(cache.length === 1 && cache[0].mtu === 1400 && plain.dfLocal === 1400 && brief(tracepath(s, 'pc1', { dst: d6, v6: true }), fmtIp6) === brief(t6, fmtIp6),
+      'tracepath 收到的 Packet Too Big 讓核心記下路徑 MTU 1400（一般不准分段的 1500 位元組封包在本機就被拒絕）；再跑一次 tracepath 還是從 1500 量起');
+    ok(brief(tracepath(s, 'pc1', { dst, len: 1300 })) === '1:10.1.0.1 2:10.0.12.2 3:10.2.0.50✓' && tracepath(s, 'pc1', { dst, len: 1300 }).pmtu === 1300,
+      '-l 1300：一開始就比路上的 MTU 小，沒有 [LOCALHOST] 那一行，每一站只探測一次');
+    const few = tracepath(s, 'pc1', { dst, max: 2 });
+    ok(!few.reached && few.tooMany && few.hopsTo === -1 && few.rows[few.rows.length - 1].ttl === 2 && few.pmtu === 1400, '-m 2：走完 2 站還沒到（Too many hops）');
+  }
+  // 走不到的幾種樣子
+  {
+    const n = tracepath(s, 'pc1', { dst: parseIp('172.31.9.9') });
+    ok(brief(n) === '1L1500 1:10.1.0.1!N 1:10.1.0.1!N' && n.stop === 'N' && !n.reached && n.hopsTo === -1, 'R1 沒有路由：它回 network unreachable，那一行是 !N（大小變過，所以印兩次）');
+    const h = tracepath(s, 'pc1', { dst: parseIp('10.1.0.222') });
+    ok(brief(h) === '1L1500 1:10.1.0.50!H 1:10.1.0.50!H' && h.stop === 'H' && h.rows[1].self && h.rows[1].ms > 3000, '同一個網段上沒有這台：等 3 秒問不到 MAC，核心自己回報 !H（來源是這台電腦的位址）');
+    const me = tracepath(s, 'pc1', { dst: parseIp('10.1.0.50') });
+    ok(brief(me) === '1:10.1.0.50✓' && me.rows[0].self && me.pmtu === 65535 && me.hopsTo === 1 && me.hopsFrom === 1, '目的地是自己：走 loopback，一站就到，pmtu 65535');
+    const me6 = tracepath(s, 'pc1', { dst: globalIp6(s.devices.pc1), v6: true });
+    ok(me6.rows[0].kind === 'local' && me6.rows[0].pmtu === 65536 && me6.reached && me6.pmtu === 65536 && me6.rows.filter((x) => x.reached).length === 2, 'IPv6 的自己：128000 比 loopback 的 MTU 大，先回報 pmtu 65536，再到兩次');
+    // UDP 被 R1 的 ACL 擋掉：administratively prohibited
+    r1('configure terminal', 'ip access-list extended NOUDP', 'deny udp any any', 'permit ip any any', 'interface GigabitEthernet0/0/0', 'ip access-group NOUDP in', 'end');
+    settle(s);
+    const a = tracepath(s, 'pc1', { dst });
+    ok(a.stop === 'A' && !a.reached && a.rows[a.rows.length - 1].code === 'A' && a.rows[a.rows.length - 1].dev === 'r1' && sim.transact(s, 'pc1', { proto: 'icmp', dst }).ok, 'R1 的 ACL 擋掉 UDP：那一行是 !A；ping（ICMP）照樣通');
+    const out = term(s, 'pc1')('tracepath 10.2.0.50');
+    ok(/^ 1: {2}_gateway {44} {0,2}\d+\.\d{3}ms !A {2}（R1）$/m.test(out.text) && /^ {5}Resume: pmtu 1500 $/m.test(out.text) && /ping 得到 10\.2\.0\.50，tracepath 卻走不完：tracepath 只會送 UDP（目的埠 44444 起）.*traceroute -I 10\.2\.0\.50/.test(out.text),
+      '終端機：!A 那一行、Resume 沒有 hops / back，並提示 tracepath 只會送 UDP、改用 traceroute -I');
+    r1('configure terminal', 'interface GigabitEthernet0/0/0', 'no ip access-group NOUDP in', 'end');
+    settle(s);
+    // 這台電腦自己沒有路由：sendto 就失敗了
+    const s2 = fresh('l35');
+    s2.devices.pc1.ifaces[0].gateway = '';
+    settle(s2);
+    const f = tracepath(s2, 'pc1', { dst });
+    ok(brief(f) === '1F' && f.sendFail && !f.reached && f.pmtu === 65535, '沒有預設閘道：send failed，連 [LOCALHOST] 那一行都沒有（pmtu 還是一開始的 65535）');
+    const o2 = term(s2, 'pc1')('tracepath 10.2.0.50');
+    ok(o2.lines[0] === ' 1:  send failed' && o2.lines[1] === '     Resume: pmtu 65535 ', '終端機：「 1:  send failed」與「Resume: pmtu 65535」');
+  }
+
+  // ── 終端機印出來的樣子（iputils 的格式）──
+  {
+    const sh = term(s, 'pc1'), o = sh('tracepath 10.2.0.50'), L = o.lines;
+    const line = (n, name, tail) => new RegExp('^' + n + ': {2}' + name.replace(/[.()]/g, '\\$&').padEnd(52 + (name.match(/[.()]/g) || []).length) + ' {0,2}\\d+\\.\\d{3}ms ' + tail + '$');
+    ok(L[0] === ' 1?: [LOCALHOST]                      pmtu 1500' && line(' 1', '_gateway', ' {2}（R1）').test(L[1]) && L[1] === L[2] && line(' 2', '_gateway', 'pmtu 1400 {2}（R1）').test(L[3])
+      && line(' 2', '10.0.12.2', ' {2}（R2）').test(L[4]) && line(' 3', '10.2.0.50', 'reached').test(L[5]) && L[6] === '     Resume: pmtu 1400 hops 3 back 3 ',
+      'tracepath 的輸出：[LOCALHOST] 補到 32 個字、名稱補到 52 個字、時間是「0.711ms 」、後面接 pmtu / reached；預設閘道顯示成 _gateway；最後一行 Resume');
+    ok(/\[LOCALHOST\] pmtu 1500：.*第 1 站出現兩次/.test(o.text) && /第 2 站那一行的 pmtu 1400：R1（10\.1\.0\.1）.*ICMP「需要分段」/.test(o.text) && /Resume：這條路徑的 MTU 是 1400.*去 3 站、回 3 站/.test(o.text)
+      && o.shown && o.shown.res.ok === true && o.shown.hops.length > 0 && /tracepath 10\.2\.0\.50$/.test(o.shown.title), '說明：為什麼第 1 站兩次、pmtu 那一行是誰回報的、Resume 的意思；場景播放探測封包的動畫');
+    const n = sh('tracepath -n 10.2.0.50').lines, b = sh('tracepath -b 10.2.0.50').lines, nb = sh('tracepath -n -b 10.2.0.50').lines;
+    ok(line(' 1', '10.1.0.1', ' {2}（R1）').test(n[1]) && line(' 1', '_gateway (10.1.0.1)', ' {2}（R1）').test(b[1]) && line(' 2', '10.0.12.2 (10.0.12.2)', ' {2}（R2）').test(b[4]) && line(' 1', '10.1.0.1 (_gateway)', ' {2}（R1）').test(nb[1]),
+      '-n 只印位址、-b 名稱和位址都印（-n -b 是位址在前）');
+    const v6 = sh('tracepath6 -n ' + a6).lines, v6b = sh('tracepath -6 ' + a6).lines;
+    ok(v6[0] === ' 1?: [LOCALHOST]                      pmtu 1500' && line(' 2', '2001:db8:1::1', 'pmtu 1400 {2}（R1）').test(v6[3]) && line(' 3', a6, 'reached').test(v6[5]) && v6[6] === '     Resume: pmtu 1400 hops 3 back 3 ' && v6b[6] === v6[6]
+      && /ICMPv6 Packet Too Big/.test(sh('tracepath6 ' + a6).text), 'tracepath6 / tracepath -6：IPv6 的位址，pmtu 那一行是 Packet Too Big');
+    ok(sh('tracepath -l 1300 10.2.0.50').lines[3] === '     Resume: pmtu 1300 hops 3 back 3 ' && sh('tracepath 10.2.0.50/33434').shown.log.some((l) => /埠 33434/.test(l.text))
+      && sh('tracepath -p 5000 10.2.0.50').shown.log.some((l) => /埠 5000/.test(l.text)) && /^ {5}Too many hops: pmtu 1400\n {5}Resume: pmtu 1400 $/m.test(sh('tracepath -m 2 10.2.0.50').text),
+      '-l 一開始的大小、-p 與「目的地/埠」指定目的埠、-m 走完還沒到印 Too many hops');
+    const self = sh('tracepath 10.1.0.50'), gone = sh('tracepath 10.1.0.222');
+    ok(line(' 1', 'pc-1', 'reached').test(self.lines[0]) && self.lines[1] === '     Resume: pmtu 65535 hops 1 back 1 ' && /^ 1: {2}pc-1 {48}3052\.\d{3}ms !H$/m.test(gone.text) && /問不到它的 MAC（ARP 等了 3 秒沒有回應）/.test(gone.text),
+      '自己的位址：名稱是主機名稱，一站就到；同網段沒有人：主機名稱那一行 3052 ms !H');
+    ok(sh('tracepath').lines[0].startsWith('用法：tracepath') && sh('tracepath -x 1.1.1.1').lines[0] === "tracepath: invalid option -- 'x'" && sh('tracepath -m 999 1.1.1.1').lines[0] === "tracepath: invalid argument: '999': out of range: 1 <= value <= 255"
+      && sh('tracepath -m abc 1.1.1.1').lines[0] === "tracepath: invalid argument: 'abc'" && sh('tracepath -l 20 10.2.0.50').lines[0] === 'tracepath: pktlen must be within: 28 < value <= 2147483647'
+      && sh('tracepath -l 40 ' + a6).lines[0] === 'tracepath: pktlen must be within: 48 < value <= 2147483647' && sh('tracepath nosuch.example').lines[0] === 'tracepath: nosuch.example: Name or service not known'
+      && sh('tracepath -4 ' + a6).lines[0] === `tracepath: ${a6}: Address family for hostname not supported` && sh('tracepath -V').lines[0] === 'tracepath from iputils 20240117',
+      '錯誤訊息照 iputils：invalid option、invalid argument … out of range、pktlen must be within、Name or service not known、Address family for hostname not supported');
+    ok(PATH_CMDS.has('tracepath') && PATH_CMDS.has('tracepath6') && PATH_CMDS.has('mtr') && PATH_HELP.length === 2 && /tracepath/.test(PATH_HELP[0]) && /mtr -r/.test(PATH_HELP[1]), 'help 多了 tracepath 與 mtr 兩行');
+  }
+
+  // ── mtr 的報表 ──
+  {
+    const m = mtrReport(s, 'pc1', { dst });
+    ok(m.reached && m.rows.length === 3 && m.rows.every((x) => x.snt === 10 && x.loss === 0 && x.best <= x.avg && x.avg <= x.wrst && x.best > 0 && x.stdev >= 0) && m.rows.map((x) => fmtIp(x.from)).join() === '10.1.0.1,10.0.12.2,10.2.0.50' && m.rows[2].reached && !m.rows[0].reached,
+      'mtrReport：每一站 10 輪、掉包率 0、Best ≤ Avg ≤ Wrst，最後一列是目的地');
+    ok(mtrReport(s, 'pc1', { dst, cycles: 3 }).rows.every((x) => x.snt === 3) && mtrReport(s, 'pc1', { dst, method: 'tcp', port: 22 }).reached && mtrReport(s, 'pc1', { dst, method: 'udp', port: 33000 }).reached && mtrReport(s, 'pc1', { dst: d6, v6: true }).rows.length === 3,
+      '-c 幾輪；TCP、UDP、IPv6 也都到得了');
+    // traceroute 連續送三個：目的地是 IOS 的話中間那個撞到 ICMP unreachable 的速率限制；mtr 一秒才送一輪，不會
+    const tr = traceroute(s, 'pc1', { dst: parseIp('10.0.12.2') }), mu = mtrReport(s, 'pc1', { dst: parseIp('10.0.12.2'), method: 'udp', port: 33000 });
+    ok(tr.rows[1].probes.map((p) => (p.from == null ? '*' : 'o')).join('') === 'o*o' && mu.rows.length === 2 && mu.rows[1].loss === 0 && mu.rows[1].reached, 'UDP 打到 R2：traceroute 的三個探測中間那個沒有回答（速率限制），mtr 一輪一個所以不掉');
+    const gone = mtrReport(s, 'pc1', { dst: parseIp('10.1.0.222') }), noroute = mtrReport(s, 'pc1', { dst: parseIp('172.31.9.9') });
+    ok(gone.rows.length === 1 && gone.rows[0].from == null && gone.rows[0].loss === 100 && gone.rows[0].avg === 0 && !gone.reached && noroute.rows.length === 1 && noroute.rows[0].code === 'N' && noroute.rows[0].loss === 0,
+      '完全沒有回答：只有一列 ???（Loss 100%）；路由器回 Destination Unreachable：那一列就是最後一列');
+    const sh = term(s, 'pc1'), o = sh('mtr -r 10.2.0.50'), L = o.lines;
+    ok(/^Start: \d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+0800$/.test(L[0]) && L[1] === 'HOST: pc-1                        Loss%   Snt   Last   Avg  Best  Wrst StDev'
+      && /^ {2}1\.\|-- _gateway {19}0\.0% {4}10 ( {1,4}\d+\.\d){5} {2}（R1）$/.test(L[2]) && /^ {2}2\.\|-- 10\.0\.12\.2 {18}0\.0% {4}10 ( {1,4}\d+\.\d){5} {2}（R2）$/.test(L[3]) && /^ {2}3\.\|-- 10\.2\.0\.50 {18}0\.0% {4}10 ( {1,4}\d+\.\d){5}$/.test(L[4])
+      && L.slice(2, 5).every((x) => x.indexOf('0.0%') === 35) && /Loss% 掉了幾成.*每一站送的是 ICMP Echo/.test(o.text) && o.shown.res.ok === true,
+      'mtr -r 的報表：Start 是 ISO 的時間、HOST 那一行、每一站「  1.|-- 名稱」，統計欄位從第 34 個字開始');
+    ok(sh('mtr 10.2.0.50').lines[0].includes('真的 mtr 不加 -r 是全螢幕') && sh('mtr -rnc3 10.2.0.50').lines[2] === sh('mtr -r -n -c 3 10.2.0.50').lines[2] && /^ {2}1\.\|-- 10\.1\.0\.1 {19}0\.0% {5}3 /.test(sh('mtr --report --no-dns --report-cycles=3 10.2.0.50').lines[2])
+      && /^ {2}1\.\|-- _gateway \(10\.1\.0\.1\) {8}0\.0%/.test(sh('mtr -rb 10.2.0.50').lines[2]) && /每一站送的是 UDP/.test(sh('mtr -r -u 10.2.0.50').text) && /TCP SYN（埠 22）/.test(sh('mtr -r -T -P 22 10.2.0.50').text),
+      '不加 -r 也給報表並說明；短的選項可以黏在一起（-rnc3）、長的選項（--report-cycles=3）、-b 名稱和位址、-u、-T -P');
+    // 不加 -w：名稱超過 25 個字被統計欄位蓋掉；-w 照最長的名稱放寬（HOST 那一行比下面少兩個字，真的 mtr 也是）
+    const nar = sh('mtr -r ' + a6), wid = sh('mtr -rw ' + a6), W = a6.length;
+    ok(nar.lines[4] === '  3.|-- ' + a6.slice(0, 25) + '  0.0%' + nar.lines[4].slice(39) && /加 -w（--report-wide）就不會截斷/.test(nar.text) && wid.lines[1] === 'HOST: ' + 'pc-1'.padEnd(W) + ' Loss%   Snt   Last   Avg  Best  Wrst StDev'
+      && wid.lines[4].startsWith('  3.|-- ' + a6 + '  0.0%    10 ') && wid.lines[2].startsWith('  1.|-- ' + '2001:db8:1::1'.padEnd(W) + '  0.0%') && !/--report-wide/.test(wid.text) && /ICMPv6 Echo/.test(wid.text),
+      '不加 -w 長的 IPv6 位址被截掉並提示；-w 整個位址都在');
+    const g = sh('mtr -r 10.1.0.222');
+    ok(g.lines[2] === '  1.|-- ???                       100.0    10    0.0   0.0   0.0   0.0   0.0' && /沒有到 10\.1\.0\.222/.test(g.text) && /最後一站 10\.1\.0\.1 回的是 Destination Unreachable：它沒有通往目的地的路由/.test(sh('mtr -r 172.31.9.9').text),
+      '??? 那一列：Loss 是 100.0（百分比符號放不下）、時間都是 0.0；Destination Unreachable 的說明');
+    ok(sh('mtr').lines[0].startsWith('用法：mtr') && sh('mtr -r -k 1.1.1.1').lines[0] === "mtr: invalid option -- 'k'" && sh('mtr -r -c 0 1.1.1.1').lines[0] === "mtr: invalid argument: '0'" && sh('mtr --bogus 1.1.1.1').lines[0] === "mtr: unrecognized option '--bogus'"
+      && sh('mtr -r nosuch.example').lines[0] === 'mtr: Failed to resolve host: nosuch.example: Name or service not known' && /沒有 JSON/.test(sh('mtr --json 10.2.0.50').text) && sh('mtr -v').lines[0] === 'mtr 0.95' && sh('mtr -r -f 5 -m 3 10.2.0.50').lines[0] === 'mtr: first ttl is greater than max ttl'
+      && /^ {2}2\.\|-- /.test(sh('mtr -r -f 2 10.2.0.50').lines[2]), '錯誤訊息：invalid option、invalid argument、unrecognized option、Failed to resolve host；-f 從第幾站開始');
+    // 遊戲的面板比一般的終端機窄（一行放不到 80 個字）：知道一行放得下幾個字的時候，名稱那一欄縮到剛好放得下；夠寬就照原樣
+    const cw = (x) => [...x.trimEnd()].reduce((n, ch) => n + (ch.codePointAt(0) > 0x2e7f ? 2 : 1), 0), rowsOf = (o) => o.lines.filter((x, k) => o.cls[k] !== 'hint');
+    const t43 = term(s, 'pc1', 'pc-1', 43)('tracepath 10.2.0.50'), t90 = term(s, 'pc1', 'pc-1', 90)('tracepath 10.2.0.50'), t0 = sh('tracepath 10.2.0.50');
+    ok(rowsOf(t43).every((x) => cw(x) <= 43) && /^ 1\?: \[LOCALHOST\] +pmtu 1500$/.test(t43.lines[0]) && t43.lines.some((x) => /^ 1: {2}_gateway {2,12}\d+\.\d{3}ms {3}（R1）$/.test(x)) && t43.lines.some((x) => /^ 3: {2}10\.2\.0\.50 {1,11}\d+\.\d{3}ms reached$/.test(x))
+      && new Set(rowsOf(t43).filter((x) => /ms/.test(x)).map((x) => x.search(/\d+\.\d{3}ms/) + x.match(/\d+\.\d{3}ms/)[0].length)).size === 1 && t90.text === t0.text && rowsOf(t0).some((x) => cw(x) > 60),
+      'tracepath：一行只放得下 43 個字的時候名稱那一欄縮短（每一行都放得下、時間還是對齊），放得下 90 個字就和真的一樣（52 個字的欄位）');
+    const m56 = term(s, 'pc1', 'pc-1', 56)('mtr -r 10.2.0.50'), m90 = term(s, 'pc1', 'pc-1', 90)('mtr -r 10.2.0.50');
+    ok(m56.lines[1] === 'HOST: pc-1        Loss%   Snt   Last   Avg  Best  Wrst StDev' && /^ {2}1\.\|-- _gateway {3}0\.0% {4}10 /.test(m56.lines[2]) && /^ {2}2\.\|-- 10\.0\.12\.2 {2}0\.0% {4}10 /.test(m56.lines[3]) && /這張表比面板寬/.test(m56.text)
+      && m56.cls.slice(1, 5).join() === 'pre,pre,pre,ok pre' && m90.lines[1] === L[1] && m90.lines[3].indexOf('0.0%') === 35 && !/這張表比面板寬/.test(m90.text),
+      'mtr：面板窄的時候統計欄位往前縮到最長的名稱後面、整張表不折行（放不下就左右捲動，並提示）；放得下 90 個字就照原樣從第 34 個字開始');
+  }
+
+  // ── 網際網路：PPPoE 的 1492、業者骨幹裡的那幾站、去回不同路 ──
+  {
+    const s4 = fresh('l04'), g = parseIp('8.8.8.8'), t = tracepath(s4, 'pc-1', { dst: g }), isp = t.rows.filter((x) => x.isp);
+    ok(t.reached && t.pmtu === 1492 && t.hopsFrom === t.hopsTo && !t.rows.some((x) => x.asymm != null) && isp.length >= 3 && isp.some((x) => x.kind === 'none') && isp.filter((x) => x.ms != null).every((x, k, a) => k === 0 || x.ms > a[k - 1].ms),
+      'PPPoE 的線路：tracepath 量到 pmtu 1492；骨幹裡的那幾站時間一站比一站長，不回應的那一站是 no reply；回程的站數算得和去程一樣（沒有 asymm）');
+    const o = term(s4, 'pc-1')('tracepath 8.8.8.8');
+    ok(/^ 2: {2}_gateway {44} {0,2}\d+\.\d{3}ms pmtu 1492/m.test(o.text) && /^ ?\d+: {2}no reply$/m.test(o.text) && /（業者的閘道）$/m.test(o.text) && new RegExp('^ {5}Resume: pmtu 1492 hops ' + t.hopsTo + ' back ' + t.hopsTo + ' $', 'm').test(o.text) && /站在網際網路上.*100\.64\.x\.x.*no reply 是那一站不回應/.test(o.text),
+      '終端機：pmtu 1492 那一行、骨幹裡的 no reply、業者的閘道，並說明 100.64.x.x');
+    const m = mtrReport(s4, 'pc-1', { dst: g }), q = m.rows.find((x) => x.from == null), mo = term(s4, 'pc-1')('mtr -r 8.8.8.8');
+    ok(m.reached && q && q.isp && q.loss === 100 && m.rows[m.rows.length - 1].reached && m.rows.length === t.hopsTo && new RegExp('^ {2}' + q.ttl + '\\.\\|-- \\?\\?\\? {23}100\\.0 {4}10 {4}0\\.0', 'm').test(mo.text) && /中間的 \?\?\?（Loss 100%）：那一站不回 Time Exceeded/.test(mo.text),
+      'mtr：骨幹裡不回應的那一站是 ???、Loss 100.0，後面的站照樣有回答；並說明這不是斷線');
+    const far = mtrReport(s4, 'pc-1', { dst: parseIp('203.0.113.77') });
+    ok(!far.reached && far.rows.length === 2 && far.rows[0].from != null && far.rows[1].from == null, 'mtr 到不了：列到最後一個有回答的站，後面只多一列 ???');
+    // IPv6 的網際網路：骨幹的站數也算進回程
+    const s6 = fresh('l118'), web = parseIp6('2606:2800:220:1:248:1893:25c8:1946'), t6 = tracepath(s6, 'pc1', { dst: web, v6: true });
+    ok(t6.reached && t6.hopsFrom === t6.hopsTo && !t6.rows.some((x) => x.asymm != null) && t6.rows.some((x) => x.isp && x.from != null && (x.from >> 108n) === 0x3fff0n), 'IPv6 的網際網路：3fff:… 的那幾站，回程的站數和去程一樣');
+  }
+  {
+    // 兩家業者：去走 ISP-A、回來走 ISP-B（多一站）—— 回答剩下的 TTL 看得出來
+    const s8 = fresh('l180'), t = tracepath(s8, 'pc1', { dst: parseIp('8.8.8.8') }), as = t.rows.filter((x) => x.asymm != null);
+    ok(t.reached && t.hopsFrom === t.hopsTo + 1 && as.length >= 1 && as.every((x) => x.asymm === x.ttl + 1) && t.rows.some((x) => x.isp && x.from != null && (x.from >>> 22) === 0x191),
+      '去回不同路：回程多一站，那幾列標 asymm（去的站數 + 1）；骨幹路由器（100.64.0.0/10）回的 Time Exceeded 經過另一家業者也回得來');
+    const o = term(s8, 'pc1')('tracepath -n 8.8.8.8');
+    ok(new RegExp('ms asymm {1,2}' + as[0].asymm + ' ').test(o.text) && new RegExp('^ {5}Resume: pmtu 1500 hops ' + t.hopsTo + ' back ' + (t.hopsTo + 1) + ' $', 'm').test(o.text) && /asymm \d+：去的時候這是第 \d+ 站，它的回答卻走了 \d+ 站才回來/.test(o.text),
+      '終端機：「asymm  6 」、Resume 的 hops 與 back 不一樣，並說明去回不是同一條路');
+    // 客戶自己漏出去的私有位址照樣被業者丟掉（沒有做 NAT）
+    const r = sim.transact(s8, 'pc1', { proto: 'icmp', dst: parseIp('8.8.8.8'), srcIp: parseIp('10.0.4.2') });
+    ok(!r.ok && /是私有 IP，ISP 直接丟棄/.test(r.reason || ''), '來源是私有位址的一般封包，業者照樣丟掉');
+  }
+  {
+    // ACI：同一個 BD 裡橋接到別台 Leaf 的端點不算一站，TTL = 1 也送得到
+    const s9 = fresh('l229'), w2 = parseIp('10.10.10.12'), t = tracepath(s9, 'web1', { dst: w2 }), tr = traceroute(s9, 'web1', { dst: w2 });
+    ok(t.reached && t.hopsTo === 1 && t.hopsFrom === 1 && tr.reached && tr.rows.length === 1 && sim.transact(s9, 'web1', { proto: 'icmp', dst: w2, ttl: 1 }).ok && sim.transact(s9, 'web1', { proto: 'icmp', dst: w2 }).rttl === 64,
+      'ACI 同一個 BD（橋接）：tracepath / traceroute 一站就到，TTL = 1 的 ping 也通，回來的 TTL 還是 64');
+  }
+}
+
 console.log('\nIPv6 的 MTU：路由器不分段、Packet Too Big、來源分段、路徑 MTU 的快取、TCP 的 PMTUD 與黑洞');
 {
   const { transact6, globalIp6, pmtuRows, clearPmtu } = await import('../src/engine/sim6.js');

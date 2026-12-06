@@ -256,6 +256,7 @@ function layers(f) {
   if (l2) return [...out, ...l2];
   const pn = IP_PROTO[f.proto], mc = f.dst != null && f.dst !== 0xffffffff && (f.dst >>> 28) === 14;
   out.push(L('Internet Protocol Version 4', [['來源', fmtIp(f.src)], ['目的', f.dst === 0xffffffff ? '255.255.255.255（廣播）' : mc ? `${fmtIp(f.dst)}（多點傳送）` : fmtIp(f.dst)],
+    f.len > 14 && ['Total Length', String(f.len - 14 - (f.tag != null ? 4 : 0))], f.df && ['Flags', "0x2, Don't fragment（不可分段：比路上某一段的 MTU 大就被丟掉，那台路由器回 ICMP「需要分段」）"],
     f.ttl != null && ['TTL', mc && f.ttl <= 2 ? `${f.ttl}（不會被路由器轉送出這個網段）` : String(f.ttl)], ['Protocol', `${pn} (${IP_PROTO_NAME[pn] || f.proto.toUpperCase()})`]]));
   if (f.proto === 'icmp' && f.icmpErr) {
     // 路由器回給來源的錯誤訊息

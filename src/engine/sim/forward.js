@@ -583,7 +583,8 @@ export function forward(state, ctx, startId, pkt) {
           pkt.dst = dnat.ip; pkt.dport = dnat.port;
         }
       }
-      if (dev.kind === 'internet' && !pkt.reply && isPrivate(pkt.src)) {
+      // 例外：骨幹路由器自己回的 ICMP 錯誤（來源在 100.64.0.0/10，業者之間共用的位址）不是客戶沒做 NAT 漏出來的封包，別家業者照樣轉送 —— traceroute 才看得到那幾站
+      if (dev.kind === 'internet' && !pkt.reply && isPrivate(pkt.src) && !(pkt.icmpErr && (pkt.src >>> 22) === 0x191)) {
         return drop(`來源 ${fmtIp(pkt.src)} 是私有 IP，ISP 直接丟棄 — 出口路由器沒有做 NAT`);
       }
       // 業者內部故障：線路的燈號正常、ISP 那一端的閘道也回應，但封包再也出不去（只看介面狀態的備援偵測不到）
@@ -717,6 +718,8 @@ export function forward(state, ctx, startId, pkt) {
       // VXLAN EVPN 的租戶 VRF：說得出是哪一台的哪個 VRF 有這個網段、為什麼沒有匯入
       return drop((vrfNow && evpnVrfWhy(state, dev, vrfNow, pkt.dst)) || noRouteReason(state, dev, pkt.dst));
     }
+    // ACI：同一個 BD 裡橋接到別台 Leaf 的封包不算一站（TTL 不變，見下面包進 iVXLAN 的地方）：TTL 只剩 1 也照樣送得到
+    if (ttlDead && route.aci && !pkt.aci) { const s = epgOfIf(inIf), e = route.aci.ep; if (s && e && s.tenant === e.tenant && s.bd === e.bd) ttlDead = false; }
     if (ttlDead) return ttlDrop();
     if (route.rtbh) {
       const cust = state.devices[route.rtbh];
