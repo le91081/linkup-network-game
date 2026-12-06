@@ -40,7 +40,7 @@ export function frameLen(f) {
   if (f.proto === 'icmp') return (f.big ? 114 : 74) + tag;
   if (f.proto === 'udp') return (f.dport === 53 || f.sport === 53 ? 82 : f.dport === 514 ? 150 : 90) + tag;
   if (f.proto === 'esp') return (f.ssl ? 140 : 134) + tag;
-  if (f.proto === 'tcp') return (f.data ? (f.data.kind === 'out' ? 590 : 110) : 66) + tag;
+  if (f.proto === 'tcp') return (f.data ? (f.data.kind === 'out' ? 590 : 110) : f.rst ? 54 : 66) + tag; // RST 沒有選項：IP 20 + TCP 20
   return 64 + tag;
 }
 /** 群組位址（廣播、多點傳送）：第一個位元組的最低位元是 1（01:00:5e…、01:80:c2…、IPv6 的 33:33…） */
@@ -91,7 +91,7 @@ export const ICMP6_TYPE = { unreach: 1, toobig: 2, timex: 3, echo: 128, reply: 1
 export const ICMP_UNREACH = { 0: 'Network unreachable', 1: 'Host unreachable', 3: 'Port unreachable', 4: 'Fragmentation needed', 13: 'Communication administratively filtered' };
 /** ICMPv6 Destination Unreachable 的 code（Wireshark 的寫法） */
 export const ICMP6_UNREACH = { 0: 'no route to destination', 1: 'Administratively prohibited', 3: 'Address unreachable', 4: 'Port unreachable' };
-const flags = (f) => (f.proto !== 'tcp' ? '' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
+const flags = (f) => (f.proto !== 'tcp' ? '' : f.rst ? '[RST, ACK]' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
 const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK' };
 
 /** LACP 的狀態旗標，照 Wireshark 的寫法：Activity、Timeout（F = 每秒送）、Aggregation、Synchronization、Collecting、Distributing */
@@ -155,6 +155,7 @@ export function infoOf(f) {
     return `${f.sport} → ${f.dport} [PSH, ACK] Len=${payload(f, 66)}`;
   }
   if (f.proto === 'tcp' && f.bulk) return `${f.sport} → ${f.dport} [ACK] Seq=1 Ack=1 Win=64240 Len=${payload(f, f.v6 ? 74 : 54)}${f.df ? '  [DF]' : ''}`;
+  if (f.proto === 'tcp' && f.rst) return `${f.sport} → ${f.dport} [RST, ACK] Seq=1 Ack=1 Win=0 Len=0`;
   if (f.proto === 'tcp') return `${f.sport} → ${f.dport} ${flags(f)} Seq=${f.ack ? 1 : 0}${f.ack || f.reply ? ' Ack=1' : ''} Win=64240 Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
   if (name === 'DNS') return f.reply ? 'Standard query response A' : 'Standard query A';
   if (name === 'TFTP') return f.data && f.data.kind === 'tftp' ? `${f.data.op === 'RRQ' ? 'Read' : 'Write'} Request, File: ${f.data.file}, Transfer type: octet` : 'Acknowledgement, Block: 1';
@@ -691,7 +692,15 @@ export function bpf(text) {
   return { fn: (f) => groups.some((g) => g.every((fn) => fn(f))) };
 }
 
-/** Wireshark 的顯示篩選：ip.addr == x、ip.src、ip.dst、tcp.port == n、udp.port（.dstport / .srcport）、ip.ttl、icmp.type、協定名稱，用 && || ! 組合 */
+/** TCP 的旗標（擷取到的訊框）：SYN 與 SYN-ACK 有 SYN；除了第一個 SYN 以外都有 ACK；對 SYN 回的 RST 是 RST + ACK；帶資料的是 PSH + ACK */
+const TCP_FLAG = {
+  syn: (f) => !f.rst && !f.ack && !f.data && !f.bulk,
+  ack: (f) => !!(f.rst || f.ack || f.reply || f.data || f.bulk),
+  reset: (f) => !!f.rst,
+  push: (f) => !!f.data,
+};
+
+/** Wireshark 的顯示篩選：ip.addr == x、ip.src、ip.dst、tcp.port == n、udp.port（.dstport / .srcport）、tcp.flags.reset == 1、ip.ttl、icmp.type、協定名稱，用 && || ! 組合 */
 export function displayFilter(text) {
   const s = String(text || '').trim().toLowerCase();
   if (!s) return { fn: () => true };
@@ -711,6 +720,8 @@ export function displayFilter(text) {
       if ((k === 'tcp.port' || k === 'udp.port') && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && (f.sport === +v || f.dport === +v));
       // tcp.dstport / tcp.srcport / udp.dstport / udp.srcport；ip.ttl == 1、ipv6.hlim == 1（traceroute 的探測封包）
       if (/^(tcp|udp)\.(dst|src)port$/.test(k) && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && (k.includes('dst') ? f.dport : f.sport) === +v);
+      // tcp.flags.syn / ack / reset / push == 1（或 0）：只看 SYN、只看被拒絕的連線（RST）…
+      if (/^tcp\.flags\.(syn|ack|reset|push)$/.test(k) && /^[01]$/.test(v)) { const bit = TCP_FLAG[k.slice(10)]; return wrap((f) => f.proto === 'tcp' && bit(f) === (v === '1')); }
       if (k === 'ip.ttl' && /^\d+$/.test(v)) return wrap((f) => !isL2Frame(f) && !f.v6 && f.ttl === +v);
       if (k === 'ipv6.hlim' && /^\d+$/.test(v)) return wrap((f) => !!f.v6 && f.hl === +v);
       const ip6 = k.startsWith('ipv6.') && parseIp6(v) != null ? fmtIp6(parseIp6(v)) : null;
@@ -729,6 +740,7 @@ export function displayFilter(text) {
       lldp: 'LLDP', dtp: 'DTP', lacp: 'LACP', udld: 'UDLD', vtp: 'VTP', ospf: 'OSPF', eigrp: 'EIGRP', vrrp: 'VRRP', hsrp: 'HSRP', glbp: 'GLBP', pim: 'PIMv2', igmp: 'IGMPv2',
       ntp: 'NTP', snmp: 'SNMP', syslog: 'Syslog', gre: 'GRE', ftp: 'FTP', tftp: 'TFTP', radius: 'RADIUS', isakmp: 'ISAKMP' };
     if (t === 'rip') return wrap((f) => !!f.rip);
+    if (/^tcp\.flags\.(syn|ack|reset|push)$/.test(t)) { const bit = TCP_FLAG[t.slice(10)]; return wrap((f) => f.proto === 'tcp' && bit(f)); } // 只寫欄位名稱：這個旗標有設
     if (t === 'ip') return wrap((f) => !isL2Frame(f) && !f.v6);
     if (t === 'ipv6') return wrap((f) => !!f.v6);
     if (t === 'ipv6.fraghdr') return wrap((f) => !!f.frag6); // 來源切開的 IPv6 封包（帶著 Fragment 標頭）
@@ -739,7 +751,7 @@ export function displayFilter(text) {
   const groups = [];
   for (const o of s.split(/\s*\|\|\s*|\s+or\s+/)) {
     const ands = o.split(/\s*&&\s*|\s+and\s+/).map(prim);
-    if (ands.some((x) => !x)) return { error: '篩選條件的寫法：ip.addr == 10.0.0.1、tcp.port == 22、udp.dstport == 33434、ip.ttl == 1、icmp.type == 11、arp、icmp、telnet、ssh、dhcp、stp、cdp、ospf、eigrp、rip、hsrp、vrrp，用 && 或 || 組合，前面加 ! 是排除' };
+    if (ands.some((x) => !x)) return { error: '篩選條件的寫法：ip.addr == 10.0.0.1、tcp.port == 22、udp.dstport == 33434、tcp.flags.reset == 1、ip.ttl == 1、icmp.type == 11、arp、icmp、telnet、ssh、dhcp、stp、cdp、ospf、eigrp、rip、hsrp、vrrp，用 && 或 || 組合，前面加 ! 是排除' };
     groups.push(ands);
   }
   return { fn: (f) => groups.some((g) => g.every((fn) => fn(f))) };

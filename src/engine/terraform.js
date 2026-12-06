@@ -5,7 +5,7 @@
 // 控制主機：d.tf = { main（main.tf 的內容）, inited, state: { 'aws_security_group.web': { id, in, out } } }
 //   state 記的是「上一次 apply 之後」的樣子：plan 拿它和雲端現在的樣子比，就知道有人在 Terraform 之外改過（drift）
 import { parseCidr, parseIp } from './ip.js';
-import { transact } from './sim.js';
+import { transact, connErrno } from './sim.js';
 
 // ───────────────────────── HCL ─────────────────────────
 
@@ -277,7 +277,7 @@ export function addTfHosts(inet) {
 function reach(state, devId, host) {
   const h = TF_HOSTS.find((x) => x.name === host);
   const r = transact(state, devId, { proto: 'tcp', dst: parseIp(h.ip), dport: 443, quiet: true });
-  return r.ok ? null : `dial tcp ${h.ip}:443: ${/拒絕|refused|RST/i.test(r.reason || '') ? 'connect: connection refused' : 'i/o timeout'}（${r.reason || '連不上'}）`;
+  return r.ok ? null : `dial tcp ${h.ip}:443: ${connErrno(r, devId) === 'refused' ? 'connect: connection refused' : 'i/o timeout'}（${r.reason || '連不上'}）`;
 }
 
 // ───────────────────────── 指令 ─────────────────────────

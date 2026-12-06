@@ -276,12 +276,13 @@ export const LEVELS93 = [
   {
     id: 'l176', chapter: 18, title: '敲門的三個步驟', subtitle: 'TCP 三向交握、埠號，以及「被拒絕」和「沒有回應」的差別', tags: ['TCP', '三向交握', '埠號', 'UDP', 'ACL'], noDrill: true,
     brief: '「連不上」有兩種：一種是馬上跳出連線被拒絕，一種是轉圈圈轉很久才逾時。兩種的原因完全不同，分得出來，除錯就快一半。這台伺服器的 443 開著、22 沒有開、3389 在半路被 ACL 擋掉，請用 PC 一個一個連連看。',
-    given: [['PC', '10.1.1.10 · DNS 10.2.2.80'], ['伺服器', '10.2.2.80 · www.lab.local'], ['開著的服務', 'HTTPS 443、HTTP 80、DNS 53 (UDP)、遠端桌面 3389'], ['R1 的 ACL', 'NO-RDP：擋掉到 3389 的連線（套在 Gi0/0/0 進方向）']],
+    given: [['PC', '10.1.1.10 · DNS 10.2.2.80'], ['伺服器', '10.2.2.80 · www.lab.local'], ['開著的服務', 'HTTPS 443、HTTP 80、DNS 53 (UDP)、遠端桌面 3389'], ['R1 的 ACL', 'NO-RDP：擋掉到 3389 的連線（套在 Gi0/0/0 進方向；這個介面設了 no ip unreachables，被擋掉的封包不回 ICMP）']],
     learn: [
       { t: '三向交握', d: 'TCP 傳資料之前要先建立連線：用戶端送 SYN，伺服器回 SYN-ACK，用戶端再回 ACK。三個封包走完，兩邊才開始傳資料。' },
       { t: '埠號：送給哪一個程式', d: 'IP 位址找到主機，埠號找到主機上的程式。伺服器在固定的埠「聽」（HTTPS 443、SSH 22）；用戶端每條連線隨機挑一個來源埠（暫時埠），回應就送回那個埠。' },
       { t: '被拒絕 (refused)', d: 'SYN 到了主機，但那個埠沒有程式在聽：主機馬上回一個 RST。用戶端立刻知道連不上。代表「路是通的，只是服務沒開」。' },
-      { t: '沒有回應 (timed out)', d: 'SYN 在半路被防火牆或 ACL 丟掉，或根本沒有路：沒有任何人回應，用戶端重送幾次之後才放棄。代表要去查路徑上的過濾與路由。' },
+      { t: '沒有回應 (timed out)', d: 'SYN 在半路被防火牆或 ACL 丟掉：沒有任何人回應，用戶端重送幾次之後才放棄。代表要去查路徑上的過濾與路由。' },
+      { t: '路由器回的 ICMP', d: '路由器丟掉封包時，預設會回一個 ICMP Destination Unreachable 告訴來源（被 ACL 擋掉是 administratively prohibited），用戶端馬上顯示 No route to host。防火牆不回；路由器的介面設了 no ip unreachables 也不回（這一關的 R1 就是）—— 這時候才是逾時。' },
     ],
     setup() {
       const s = makeState([
@@ -296,7 +297,7 @@ export const LEVELS93 = [
         }),
       ], [['pc:eth0', 'sw1:1'], ['sw1:8', 'r1:Gi0/0/0'], ['r1:Gi0/0/1', 'sw2:8'], ['srv:eth0', 'sw2:1']]);
       recompute(s);
-      typeIn(s, 'r1', ['configure terminal', 'ip access-list extended NO-RDP', 'deny tcp any any eq 3389', 'permit ip any any', 'exit', 'interface Gi0/0/0', 'ip access-group NO-RDP in', 'end', 'write memory']);
+      typeIn(s, 'r1', ['configure terminal', 'ip access-list extended NO-RDP', 'deny tcp any any eq 3389', 'permit ip any any', 'exit', 'interface Gi0/0/0', 'ip access-group NO-RDP in', 'no ip unreachables', 'end', 'write memory']);
       return s;
     },
     objectives: [
@@ -339,7 +340,7 @@ export const LEVELS93 = [
           { v: 'busy', t: '伺服器太忙，來不及回', why: '443 馬上就連得上，伺服器並不忙。看 R1 的 ACL 命中次數。' },
           { v: 'dns', t: 'DNS 查不到名稱', why: '這裡直接用 IP 位址連，和 DNS 無關。' },
         ],
-        answer: 'drop', explain: '逾時代表「沒有人回」：通常是路徑上有設備把它丟掉（ACL、防火牆），或是根本沒有路由。要查的是中間，不是伺服器。',
+        answer: 'drop', explain: '逾時代表「沒有人回」：通常是路徑上有設備把它丟掉（ACL、防火牆）。要查的是中間，不是伺服器。R1 的 Gi0/0/0 設了 no ip unreachables，所以連 ICMP 錯誤訊息都不回；沒有這一行的話，IOS 會回 administratively prohibited，telnet 馬上顯示 No route to host。',
       },
       {
         type: 'ask', id: 'udp', label: 'DNS 查詢（UDP 53）有三向交握嗎？', tip: '在 PC 的終端機輸入 nslookup www.lab.local，看封包追蹤：紫色的光點是 DNS 查詢與回應。',
@@ -355,7 +356,7 @@ export const LEVELS93 = [
     ],
     hints: [
       '按「執行測試」，在封包追蹤裡把每一段的「封包」點開：前三個 TCP 封包的旗標分別是 SYN、SYN-ACK、ACK。伺服器回的那一個，來源埠是 443。',
-      '到 PC 的終端機分別輸入 telnet 10.2.2.80 22 與 telnet 10.2.2.80 3389。前者馬上失敗（伺服器回 RST：沒有程式在聽）；後者要等到逾時（SYN 被 R1 的 ACL 丟掉，沒有人回）。',
+      '到 PC 的終端機分別輸入 telnet 10.2.2.80 22 與 telnet 10.2.2.80 3389。前者馬上失敗（伺服器回 RST：沒有程式在聽）；後者要等到逾時（SYN 被 R1 的 ACL 丟掉，R1 的介面又設了 no ip unreachables，沒有人回）。',
       '答案：SYN → SYN-ACK → ACK；來源埠 443；22 埠是伺服器回 RST；3389 是 SYN 被 R1 的 ACL 丟掉；DNS 查詢用 UDP，沒有三向交握。',
     ],
     solve(s) { s.answers = { order: 'ok', sport: '443', refused: 'rst', filtered: 'drop', udp: 'no' }; },

@@ -1112,6 +1112,13 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     // ICMP Redirect：預設開著
     ['ip redirects', () => onL3((i) => { delete i.redirects; })],
     ['no ip redirects', () => onL3((i) => { i.redirects = false; })],
+    // ICMP Destination Unreachable：預設會送。關掉之後，從這個介面進來又被丟掉的封包（沒有路由、被 ACL 擋掉、問不到下一站、太大又設了 DF、打到沒開的 UDP 埠）
+    // 一律不回錯誤訊息 —— 外面的人掃不出網路的樣子，代價是來源只能等到逾時，IPv4 的 Path MTU Discovery 也會變成黑洞。Time Exceeded（traceroute）不受影響
+    ['ip unreachables', () => onL3((i) => { delete i.unreach; })],
+    ['no ip unreachables', () => onL3((i) => { i.unreach = false; })],
+    // IPv6：只關掉 Destination Unreachable（type 1）。Packet Too Big（type 2）是另一種類型，照樣會送
+    ['ipv6 unreachables', () => onL3((i) => { delete i.unreach6; })],
+    ['no ipv6 unreachables', () => onL3((i) => { i.unreach6 = false; })],
     // NX-OS：這個埠用哪一種 FEC（兩端要一樣）
     ['fec <mode>', ([m]) => {
       const d = dev(), v = m.toLowerCase();
@@ -6490,6 +6497,7 @@ export function runningConfig(state, dev) {
     if (i.mtu) l.push(isNexus(dev) || i.bind.t === 'dialer' ? ` mtu ${i.mtu}` : ` ip mtu ${i.mtu}`);
     if (+i.adjMss) l.push(` ip tcp adjust-mss ${+i.adjMss}`);
     if (i.redirects === false) l.push(' no ip redirects');
+    if (i.unreach === false) l.push(' no ip unreachables');
     if (i.pim) l.push(` ip pim ${i.pim}-mode`);
     if (i.ospfAuth) l.push(i.ospfAuth === 'md5' ? ' ip ospf authentication message-digest' : i.ospfAuth === 'null' ? ' ip ospf authentication null' : ' ip ospf authentication');
     if (i.ospfKey && i.ospfKey.id !== '' && i.ospfKey.id != null) l.push(` ip ospf message-digest-key ${i.ospfKey.id} md5 7 ${hex(i.ospfKey.key || '')}`);
@@ -6516,6 +6524,7 @@ export function runningConfig(state, dev) {
     if (i.mode6 === 'auto' && dev.kind !== 'host') l.push(` ipv6 address autoconfig${i.v6default ? ' default' : ''}`);
     if (+i.mtu6) l.push(` ipv6 mtu ${+i.mtu6}`);
     if (+i.adjMss6) l.push(` ipv6 tcp adjust-mss ${+i.adjMss6}`);
+    if (i.unreach6 === false) l.push(' no ipv6 unreachables');
     if (i.ospf6MtuIgnore) l.push(' ipv6 ospf mtu-ignore');
     if (i.raNoAuto) l.push(' ipv6 nd prefix default no-autoconfig');
     if (i.raM) l.push(' ipv6 nd managed-config-flag');

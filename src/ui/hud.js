@@ -429,7 +429,7 @@ function openFrame(l, state, x, y) {
       : f.proto === 'icmp'
       ? layer(3, 'ICMPv6', f.reply ? 'Echo Reply（type 129）' : 'Echo Request（type 128）', `識別碼 ${f.id || 1} · IPv6 的 ping。${f.frag ? `整個封包 ${f.len} 個位元組，來源切成 ${f.pieces} 片（每一片最大 ${f.frag}，各自帶著 Fragment 標頭）：IPv6 只有來源可以分段` : '鄰居探索（NS / NA）與 RA 也都是 ICMPv6：IPv6 沒有 ARP'}`)
       : layer(4, f.proto.toUpperCase(), `埠 ${port(f.sport)}  →  埠 ${port(f.dport)}`, f.proto === 'tcp'
-        ? (f.bulk ? `旗標 ACK：資料區段，整個封包 ${f.len} 個位元組（資料 ${f.len - 60}）。IPv6 的封包在路上不能分段` : f.ack ? '旗標 ACK：三向交握的第三步，連線建立完成'
+        ? (f.rst ? '旗標 RST + ACK：那個埠不接受連線，對方的核心直接重設。用戶端收到之後馬上知道被拒絕（Connection refused），不用等到逾時' : f.bulk ? `旗標 ACK：資料區段，整個封包 ${f.len} 個位元組（資料 ${f.len - 60}）。IPv6 的封包在路上不能分段` : f.ack ? '旗標 ACK：三向交握的第三步，連線建立完成'
           : `${f.reply ? '旗標 SYN + ACK：三向交握的第二步' : '旗標 SYN：三向交握的第一步，請求建立連線'}${f.mss ? ` · MSS ${f.mss}` : ''}`) : 'UDP 不建立連線，直接送出'))
     : f.proto === 'icmp' && f.icmpErr
     ? layer(3, 'ICMP', f.icmpErr === 'timex' ? 'Time Exceeded（type 11，code 0）' : f.icmpErr === 'unreach' ? `Destination Unreachable（type 3，code ${f.code}）` : `需要分段（type 3，code 4，下一段的 MTU ${f.mtu}）`,
@@ -447,7 +447,7 @@ function openFrame(l, state, x, y) {
       : f.proto === 'gre'
       ? layer(3, 'GRE', `裡面：${fmtIp((f.gre && f.gre.inner && f.gre.inner.src) || 0)}  →  ${fmtIp((f.gre && f.gre.inner && f.gre.inner.dst) || 0)}`, '原本的封包外面再包一層 IP + GRE 標頭（多 24 位元組），沒有加密：中途的設備看得到裡面的位址與內容')
       : layer(4, f.proto.toUpperCase(), `埠 ${port(f.sport)}  →  埠 ${port(f.dport)}`,
-        f.proto === 'tcp' ? (f.ack ? '旗標 ACK：三向交握的第三步，連線建立完成' : f.reply ? '旗標 SYN + ACK：三向交握的第二步' : '旗標 SYN：三向交握的第一步，請求建立連線') : 'UDP 不建立連線，直接送出');
+        f.proto === 'tcp' ? (f.rst ? '旗標 RST + ACK：那個埠不接受連線，對方的核心直接重設。用戶端收到之後馬上知道被拒絕（Connection refused），不用等到逾時' : f.ack ? '旗標 ACK：三向交握的第三步，連線建立完成' : f.reply ? '旗標 SYN + ACK：三向交握的第二步' : '旗標 SYN：三向交握的第一步，請求建立連線') : 'UDP 不建立連線，直接送出');
   popover = h('div', { class: 'popover frame', style: { left: Math.max(12, Math.min(x - 60, innerWidth - 404)) + 'px' } },
     h('div', { class: 'fr-head' }, h('b', { text: '封包檢視' }), h('span', { text: `${state.devices[l.dev]?.name || ''} 送出的這一段` })),
     // VXLAN：兩台 VTEP 之間多了一層外層標頭，中間的設備只看得到這一層

@@ -6,7 +6,7 @@
 //                 開機用哪一個映像檔：設定裡的 boot system（d.bootSys），沒有就用 flash 裡第一個能用的
 import { mgmtSpec } from './mgmtsrc.js';
 import { CATALOG } from './model.js';
-import { transact, throughput } from './sim.js';
+import { transact, throughput, connErrno } from './sim.js';
 import { fmtIp } from './ip.js';
 
 export const isCiscoOs = (d) => !d.locked && CATALOG[d.model] && CATALOG[d.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(d.kind);
@@ -166,7 +166,7 @@ export function transfer(state, devId, o) {
   // ip tftp | ftp source-interface：從那個介面（和它的 VRF，例如帶外管理埠的 Mgmt-vrf）送出去
   const res = transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : scp ? 22 : 21, data, ...mgmtSpec(d, tftp ? 'tftp' : scp ? 'scp' : 'ftp') });
   const fail = (err, reason) => ({ ok: false, err, reason, res, secs: tftp ? 30 : 0 });
-  if (!res.ok) return fail(tftp ? 'Timed out' : /拒絕/.test(res.reason) ? 'Connection refused' : 'Timed out', res.reason);
+  if (!res.ok) return fail(tftp ? 'Timed out' : connErrno(res, devId) === 'refused' ? 'Connection refused' : 'Timed out', res.reason);
   const srv = state.devices[res.responder];
   if (scp && !srv.files) return fail('Connection refused', `${srv.name} 有 SSH，但不是放檔案的伺服器（沒有開 SCP / SFTP 伺服器的角色）`);
   if (scp && !(srv.ftpUsers || []).some((u) => u.user === o.user && u.pass === o.pass)) return fail('Permission denied', `${srv.name} 的 SSH 帳號或密碼錯誤（${o.proto}://帳號@伺服器/檔名；密碼會另外問）`);

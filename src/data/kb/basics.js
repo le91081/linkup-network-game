@@ -118,7 +118,7 @@ export const BASICS = [
       '防火牆、ACL 放行的時候要注意協定：DNS 平常走 UDP 53，回應太大時改走 TCP 53；只放行其中一種就會有些情況失敗。',
     ],
     fig: { type: 'ladder', a: '用戶端', b: '伺服器 :443', msgs: [{ from: 'a', t: 'SYN（我要連線）' }, { from: 'b', t: 'SYN-ACK（好，我也要）' }, { from: 'a', t: 'ACK（連線建立）' }, { from: 'a', t: '資料…（每一段都要 ACK）' }] },
-    pit: ['連接埠沒開（服務沒跑）：TCP 會收到 RST「連線被拒絕」；被防火牆丟掉：什麼都收不到，等到逾時。'],
+    pit: ['連接埠沒開（服務沒跑）：TCP 會收到 RST「連線被拒絕」；被防火牆丟掉：什麼都收不到，等到逾時；被路由器的 ACL 擋掉：路由器預設會回 ICMP，用戶端馬上顯示 No route to host（介面設了 no ip unreachables 就不回，變成逾時）。'],
     see: ['ports', 'icmp', 'stateful-fw'],
   },
   {

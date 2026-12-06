@@ -42,9 +42,17 @@ export const DEEP_SERVICES = {
         '建立（三向交握）：SYN → SYN-ACK → ACK。雙方各自選一個起始序號並確認對方的。',
         '傳輸：送出的資料要在逾時之前被確認，沒有就重送。連續收到三個重複的確認代表中間掉了一個區段，不等逾時就重送（fast retransmit）。',
         '結束（四次揮手）：一方送 FIN、對方 ACK；另一方送完自己的資料再 FIN、再 ACK。主動關閉的那一方會在 TIME_WAIT 停一下。',
-        'RST：對方沒有在聽這個埠（Connection refused）、防火牆主動拒絕、或一方覺得這條連線不該存在。',
+        'RST：對方沒有在聽這個埠（Connection refused）、防火牆主動拒絕、或一方覺得這條連線不該存在。RST 是一個真的封包，要走得回來才算數：回程被 ACL 擋掉的話，用戶端看到的還是逾時。',
       ],
-      p: ['「連線被拒絕」與「逾時」是兩種完全不同的訊號。被拒絕代表封包到了對方、對方（或中間的設備）明確回了 RST：路是通的，是那個埠沒開。逾時代表完全沒有回應：路不通，或被防火牆默默丟掉。排錯時光看這一點就能少走一半的路。'],
+      p: ['「連線被拒絕」與「逾時」是兩種完全不同的訊號。被拒絕代表封包到了對方、對方（或中間的設備）明確回了 RST：路是通的，是那個埠沒開。逾時代表完全沒有回應：路不通，或被防火牆默默丟掉。排錯時光看這一點就能少走一半的路。',
+        '還有第三種：馬上失敗，但訊息是 No route to host 或 Network is unreachable。那是路上的路由器丟掉封包之後，回了一個 ICMP Destination Unreachable —— 被 ACL 擋掉（administratively prohibited）、問不到下一站的 MAC（host unreachable）都是 No route to host，沒有路由（network unreachable）是 Network is unreachable。'
+        + '路由器的介面設了 no ip unreachables、或中間是防火牆的話就不回，結果又變成逾時。所以「逾時」只代表用戶端什麼都沒收到，不代表封包是在哪裡不見的。'],
+      table: { head: ['用戶端看到的', '它收到了什麼', '代表'], rows: [
+        ['Connection refused', '目的主機回的 TCP RST', '路是通的，那個埠沒有程式在聽（或程式不接受這個來源）'],
+        ['No route to host', 'ICMP host unreachable / administratively prohibited，或自己問不到下一站的 MAC', '路上的路由器丟掉了：ACL、ARP 問不到'],
+        ['Network is unreachable', 'ICMP network unreachable，或自己就沒有路由', '路由表裡沒有那個網段'],
+        ['Connection timed out', '什麼都沒有', '封包被默默丟掉（防火牆、no ip unreachables），或回應走不回來'],
+      ] },
     },
     {
       h: '壅塞控制：為什麼掉一點封包速度就掉很多',

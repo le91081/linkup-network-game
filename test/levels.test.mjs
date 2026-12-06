@@ -12144,5 +12144,145 @@ console.log('\nIPv6 的 MTU：路由器不分段、Packet Too Big、來源分段
   console.log(`\n資料檢查：${nq} 題觀念題、${items} 個證照條目、${ids.size} 個關卡`);
 }
 
+console.log('\nTCP 連不上的原因：RST 是真的封包、Linux 的 errno（connErrno）、no ip unreachables / no ipv6 unreachables');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { transact, connErrno, CONN_ERR, sessionRows } = sim;
+  const { traceroute, tracepath } = await import('../src/engine/traceroute.js');
+  const { transact6, globalIp6 } = await import('../src/engine/sim6.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const { parseIp6 } = await import('../src/engine/ip6.js');
+  const { setCapture, captureOf, infoOf, frameLen, displayFilter } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { pingStart, pingStep } = await import('../src/engine/pingjob.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mkCli = (st) => (id) => { const S = iosSession(() => st.devices[id], () => st); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+
+  // ── 18-4：PC（10.1.1.10）— R1（ACL NO-RDP、no ip unreachables）— 伺服器（10.2.2.80：443 / 80 / 3389 開著，22 沒開）──
+  {
+    const s = fresh('l176'), r1 = mkCli(s)('r1'), srv = parseIp('10.2.2.80');
+    const T = (dport, dst = srv) => transact(s, 'pc', { proto: 'tcp', dst, dport });
+    const a = T(22);
+    ok(!a.ok && a.closed && a.rst && a.responder === 'srv' && a.failDev === 'srv' && a.phase === 'request' && a.rttl === 63 && connErrno(a, 'pc') === 'refused' && CONN_ERR.refused === 'Connection refused',
+      '連到沒開的埠：伺服器回的 RST 真的走回 PC（剩下的 TTL 63），connErrno 是 refused');
+    ok(a.log.some((l) => l.dev === 'srv' && /回覆 TCP RST（來自埠 22）/.test(l.text)) && a.log.some((l) => l.dev === 'pc' && /收到 10\.2\.2\.80 的 RST：連線被拒絕/.test(l.text)) && a.hops.some((h) => h.rst && h.reply && h.from === 'r1') && a.hops.filter((h) => h.rst).length === a.hops.filter((h) => h.proto === 'tcp' && !h.reply).length,
+      '追蹤紀錄：伺服器回覆 RST、PC 收到 RST；動畫裡 RST 沿著原路走回來');
+    // 擷取：SYN 與 RST, ACK
+    setCapture(s, 'pc', true);
+    T(22);
+    const cap = captureOf(s, 'pc').frames.filter((f) => f.proto === 'tcp'), rst = cap.find((f) => f.rst), bytes = frameBytes(rst);
+    ok(cap.length === 2 && /^\d+ → 22 \[SYN\] Seq=0 Win=64240 Len=0$/.test(infoOf(cap[0])) && infoOf(rst) === `22 → ${cap[0].sport} [RST, ACK] Seq=1 Ack=1 Win=0 Len=0` && frameLen(rst) === 54 && rst.ttl === 63,
+      '擷取：SYN 之後是 22 → 來源埠 [RST, ACK] Seq=1 Ack=1 Win=0 Len=0（54 個位元組，沒有選項）');
+    ok(bytes[14 + 20 + 13] === 0x14 && bytes[14 + 20 + 14] === 0 && bytes[14 + 20 + 15] === 0 && ((bytes[16] << 8) | bytes[17]) === 40 && bytes.slice(14 + 20 + 4, 14 + 20 + 8).every((x) => x === 0),
+      'pcap：TCP 旗標 0x14（RST + ACK）、序號 0、視窗 0、IP 總長度 40');
+    const n = (q) => captureOf(s, 'pc').frames.filter(displayFilter(q).fn).length;
+    ok(n('tcp.flags.reset == 1') === 1 && n('tcp.flags.reset') === 1 && n('tcp.flags.syn == 1') === 1 && n('tcp.flags.ack == 0') === 1 && n('tcp && !tcp.flags.reset') === 1 && !!displayFilter('tcp.flags.reset == 2').error,
+      '顯示篩選：tcp.flags.reset == 1、tcp.flags.syn == 1、tcp.flags.ack == 0');
+    setCapture(s, 'pc', false);
+
+    // 被 R1 的 ACL 擋掉：介面設了 no ip unreachables，什麼都不回 → 逾時
+    const b = T(3389);
+    ok(!b.ok && !b.rst && !b.unr && b.muted && b.failDev === 'r1' && b.failCode === 'A' && connErrno(b, 'pc') === 'timeout' && /ACL 第 1 條規則拒絕了這個封包。R1 的 Gi0\/0\/0 設了 no ip unreachables：不回 ICMP Destination Unreachable，PC 什麼都收不到/.test(b.reason),
+      '被 ACL 擋掉、介面設了 no ip unreachables：沒有 RST 也沒有 ICMP，connErrno 是 timeout；原因裡寫出 no ip unreachables');
+    ok(/ICMP unreachables are never sent/.test(r1('show ip interface GigabitEthernet0/0/0')) && /ICMP redirects are always sent/.test(r1('show ip interface GigabitEthernet0/0/0')) && /ICMP unreachables are always sent/.test(r1('show ip interface GigabitEthernet0/0/1'))
+      && /\n no ip unreachables\n/.test(r1('show running-config interface GigabitEthernet0/0/0')) && !/unreachables/.test(r1('show running-config interface GigabitEthernet0/0/1')),
+      'show ip interface：ICMP unreachables are never sent（另一個介面是 always sent）；running-config 有 no ip unreachables');
+    // 改回預設（ip unreachables）：R1 回 administratively prohibited → No route to host
+    r1('configure terminal', 'interface GigabitEthernet0/0/0', 'ip unreachables', 'no ip redirects', 'end');
+    const c = T(3389), d = T(80, parseIp('10.9.9.9')), e = T(80, parseIp('10.2.2.99')), f = T(80, parseIp('10.1.1.99'));
+    ok(c.unr && c.unr.code === 'A' && fmtIp(c.unr.from) === '10.1.1.1' && !c.muted && connErrno(c, 'pc') === 'hostunreach' && CONN_ERR.hostunreach === 'No route to host',
+      'ip unreachables（預設）：R1 回 ICMP administratively prohibited，connErrno 是 hostunreach（No route to host）');
+    ok(d.unr.code === 'N' && connErrno(d, 'pc') === 'netunreach' && CONN_ERR.netunreach === 'Network is unreachable' && e.unr.code === 'H' && connErrno(e, 'pc') === 'hostunreach' && !f.unr && f.failDev === 'pc' && f.failCode === 'H' && connErrno(f, 'pc') === 'hostunreach',
+      'R1 沒有路由 → Network is unreachable；R1 問不到那台主機的 MAC、PC 自己問不到 → No route to host');
+    ok(/ICMP unreachables are always sent/.test(r1('show ip interface GigabitEthernet0/0/0')) && /ICMP redirects are never sent/.test(r1('show ip interface GigabitEthernet0/0/0')) && !/unreachables/.test(r1('show running-config interface GigabitEthernet0/0/0')),
+      'ip unreachables 之後 running-config 沒有那一行；no ip redirects 之後 show ip interface 是 ICMP redirects are never sent');
+    // PC 沒有預設閘道：自己就沒有路由
+    s.devices.pc.ifaces[0].gateway = '';
+    settle(s);
+    const g = T(443);
+    ok(!g.ok && g.failDev === 'pc' && g.failCode === 'N' && connErrno(g, 'pc') === 'netunreach', 'PC 沒有預設閘道：connect() 馬上回 Network is unreachable');
+    s.devices.pc.ifaces[0].gateway = '10.1.1.1';
+    settle(s);
+
+    // RST 回不來：R1 的 Gi0/0/1 進方向擋掉來源埠 22 的 TCP → PC 什麼都沒收到
+    r1('configure terminal', 'ip access-list extended NO-RST', 'deny tcp any eq 22 any', 'permit ip any any', 'exit', 'interface GigabitEthernet0/0/1', 'ip access-group NO-RST in', 'end');
+    const h = T(22);
+    ok(!h.ok && !h.rst && !h.closed && h.rstLost && h.phase === 'reply' && h.failDev === 'r1' && h.responder === 'srv' && connErrno(h, 'pc') === 'timeout' && /它回了 RST，但是 RST 沒有回到 PC：R1 的 Gi0\/0\/1（進入方向）：ACL 第 1 條規則拒絕了這個封包。PC 什麼都沒收到/.test(h.reason),
+      '回程的 ACL 擋掉 RST：PC 什麼都沒收到（rstLost），connErrno 是 timeout');
+    const tr = traceroute(s, 'pc', { dst: srv, method: 'tcp', port: 22 });
+    ok(!tr.reached && tr.rows[tr.rows.length - 1].probes.every((p) => p.from == null), 'traceroute -T 打到沒開的埠、RST 回不來：最後那一站是 * * *');
+    // established 比對得到 RST（有 ACK）
+    r1('configure terminal', 'ip access-list extended NO-RST', 'no deny tcp any eq 22 any', 'no permit ip any any', 'permit tcp any any established', 'deny ip any any', 'end');
+    const k = T(22);
+    ok(k.rst && connErrno(k, 'pc') === 'refused' && /permit tcp any any established \(1 match\)/.test(r1('show access-lists NO-RST')), 'ACL 的 permit tcp any any established 比對得到 RST（RST, ACK）：RST 回得來');
+    const tr2 = traceroute(s, 'pc', { dst: srv, method: 'tcp', port: 22 });
+    ok(tr2.reached && fmtIp(tr2.rows[tr2.rows.length - 1].probes[0].from) === '10.2.2.80', 'traceroute -T：RST 回得來就算到了');
+  }
+
+  // ── 會回 RST 的情況：沒有 RSA 金鑰的 SSH、vty 的 access-class、不是 BGP 鄰居、沒開 NETCONF；BIG-IP；FortiGate 默默丟掉 ──
+  {
+    const s = fresh('l35'), r1 = mkCli(s)('r1'), T = (dport, dst = '10.1.0.1') => transact(s, 'pc1', { proto: 'tcp', dst: parseIp(dst), dport });
+    const isRst = (r) => !r.ok && r.rst && r.closed && r.failDev === 'r1' && connErrno(r, 'pc1') === 'refused';
+    ok(T(22).ok && isRst(T(179)) && isRst(T(830)) && isRst(T(8081)), 'IOS：TCP 179（不是設定的 BGP 鄰居）、830（沒有 netconf-yang）、沒開的埠都回 RST');
+    r1('configure terminal', 'crypto key zeroize rsa', 'yes', 'ip access-list standard VTY', 'permit 10.9.9.0 0.0.0.255', 'exit', 'line vty 0 4', 'access-class VTY in', 'end');
+    ok(isRst(T(22)) && /SSH 沒有啟用/.test(T(22).reason) && isRst(T(23)) && /不在 R1 允許管理的位址範圍內/.test(T(23).reason), 'IOS：沒有 RSA 金鑰的 SSH、被 vty 的 access-class 擋掉的 Telnet 也是 RST（Connection refused）');
+    const lb = fresh('l152'), L = (dst, dport, proto = 'tcp') => transact(lb, 'pc', { proto, dst: parseIp(dst), dport });
+    const v = L('10.0.20.100', 8443), w = L('10.0.20.5', 22), u = L('10.0.20.100', 53, 'udp');
+    ok(v.rst && connErrno(v, 'pc') === 'refused' && /沒有 virtual server/.test(v.reason) && w.rst && /Port Lockdown/.test(w.reason) && u.closed && u.unr && u.unr.code === 'U' && /BIG-IP 回 ICMP Port Unreachable/.test(u.reason),
+      'BIG-IP：virtual address 上沒有 virtual server 的埠、self IP 的 Port Lockdown 回 RST；UDP 回 ICMP Port Unreachable');
+    const fg = fresh('l09'), web = parseIp('93.184.216.34');
+    const x = transact(fg, 'pc-1', { proto: 'tcp', dst: web, dport: 8081 }), row = sessionRows(fg, fg.devices.fw).find((e2) => e2.dport === 8081);
+    const y = transact(fg, 'pc-1', { proto: 'tcp', dst: parseIp('192.168.1.1'), dport: 8081 });
+    ok(x.rst && connErrno(x, 'pc-1') === 'refused' && x.log.some((l) => l.dev === 'fw' && /NAT 還原/.test(l.text)) && row && row.st === 'fin' && row.rst && row.ttl === 5,
+      'RST 經過 FortiGate 的 NAT 還原成內部位址送回 PC；連線表裡那一筆剩 5 秒（tcp-rst-timer）');
+    ok(!y.ok && !y.rst && !y.closed && connErrno(y, 'pc-1') === 'timeout', 'FortiGate 自己的位址上沒開的埠：默默丟掉，不回 RST（逾時）');
+    const nat = fresh('l16'), z = transact(nat, 'pc-1', { proto: 'tcp', dst: web, dport: 8081 }), nrow = sessionRows(nat, nat.devices.rt).find((e2) => e2.dport === 8081);
+    ok(z.rst && z.rttl === 57 && nrow && nrow.rst && nrow.ttl === 60, 'RST 經過路由器的 NAT 回得來（網際網路上的主機回的：TTL 剩 57）；轉換表那一筆剩 60 秒（finrst-timeout）');
+  }
+
+  // ── no ip unreachables：ping、PMTUD、traceroute、tracepath；IPv6 的 no ipv6 unreachables 與 RST ──
+  {
+    const s = fresh('l35'), r1 = mkCli(s)('r1'), pc2 = parseIp('10.2.0.50');
+    const ping = (dst, o = {}) => pingStep(s, pingStart(s, 'pc1', { fam: 4, dst: parseIp(dst), name: dst, count: 1, ...o })).lines.map((l) => l.t).join('\n');
+    const big = () => transact(s, 'pc1', { proto: 'tcp', dst: pc2, dport: 5201, bulk: 'up' });
+    r1('configure terminal', 'interface GigabitEthernet0/0/1', 'ip mtu 1400', 'ipv6 mtu 1300', 'end');
+    const a = ping('10.9.9.9'), m = big();
+    ok(/^From 10\.1\.0\.1 icmp_seq=1 Destination Net Unreachable$/m.test(a) && m.ok && m.mss === 1360, '預設：ping 沒有路由的位址看得到 Destination Net Unreachable；TCP 靠「需要分段」把 MSS 改成 1360');
+    r1('configure terminal', 'interface GigabitEthernet0/0/0', 'no ip unreachables', 'end');
+    const b = ping('10.9.9.9'), n = big(), u = transact(s, 'pc1', { proto: 'udp', dst: parseIp('10.0.12.1'), dport: 33434 });
+    ok(!/^From /m.test(b) && /R1 的 Gi0\/0\/0 設了 no ip unreachables/.test(b) && !n.ok && n.phase === 'data' && /PMTUD 黑洞/.test(n.reason) && /R1 的 Gi0\/0\/0 設了 no ip unreachables：連「需要分段」這種 ICMP 錯誤訊息也不送/.test(n.reason),
+      'no ip unreachables：ping 只看到逾時；「需要分段」也不送，TCP 的大封包變成 PMTUD 黑洞');
+    ok(!u.ok && u.closed && u.muted && !u.unr && /不回 ICMP Port Unreachable/.test(u.reason), 'no ip unreachables：打到路由器自己沒開的 UDP 埠，不回 Port Unreachable');
+    const t1 = traceroute(s, 'pc1', { dst: parseIp('10.0.12.1') }), t2 = traceroute(s, 'pc1', { dst: pc2 }), tp = tracepath(s, 'pc1', { dst: pc2 });
+    ok(!t1.reached && t1.rows[0].probes.every((p) => p.from == null) && t2.reached && t2.rows.length === 3 && fmtIp(t2.rows[0].probes[0].from) === '10.1.0.1',
+      'no ip unreachables：traceroute 到路由器自己是 * * *；經過它的 traceroute 不受影響（Time Exceeded 照樣回）');
+    ok(tp.stuck && !tp.reached && tp.rows.some((x) => x.kind === 'hop' && fmtIp(x.from) === '10.1.0.1') && !tp.rows.some((x) => x.pmtu === 1400), 'no ip unreachables：tracepath 量不到路徑 MTU（R1 不回「需要分段」）');
+    // IPv6：no ipv6 unreachables 只關掉 Destination Unreachable，Packet Too Big 照樣送
+    const d6 = globalIp6(s.devices.pc2), far = parseIp6('2001:db8:ffff::1');
+    const v0 = transact6(s, 'pc1', far, { proto: 'tcp', dport: 80 });
+    r1('configure terminal', 'interface GigabitEthernet0/0/0', 'no ipv6 unreachables', 'end');
+    const v1 = transact6(s, 'pc1', far, { proto: 'tcp', dport: 80 }), v2 = transact6(s, 'pc1', d6, { proto: 'tcp', dport: 5201, bulk: 'up' });
+    ok(v0.unr && v0.unr.code === 'N' && connErrno(v0, 'pc1', true) === 'netunreach' && !v1.unr && v1.muted && connErrno(v1, 'pc1', true) === 'timeout' && /R1 的 Gi0\/0\/0 設了 no ipv6 unreachables/.test(v1.reason) && v2.ok && v2.mss === 1240,
+      'no ipv6 unreachables：沒有路由的位址不回 no route（逾時）；Packet Too Big 照樣送，TCP 的 MSS 改成 1240');
+    ok(/ICMP unreachables are not sent/.test(r1('show ipv6 interface GigabitEthernet0/0/0')) && /ICMP unreachables are sent/.test(r1('show ipv6 interface GigabitEthernet0/0/1')) && /\n no ipv6 unreachables\n/.test(r1('show running-config interface GigabitEthernet0/0/0')),
+      'show ipv6 interface：ICMP unreachables are not sent；running-config 有 no ipv6 unreachables');
+    // IPv6 的 RST
+    setCapture(s, 'pc1', true);
+    const w = transact6(s, 'pc1', d6, { proto: 'tcp', dport: 8081 });
+    const cap = captureOf(s, 'pc1').frames.filter((f) => f.proto === 'tcp'), rst = cap.find((f) => f.rst), bytes = frameBytes(rst);
+    ok(!w.ok && w.rst && w.closed && w.rhl === 62 && connErrno(w, 'pc1', true) === 'refused' && cap.length === 2 && infoOf(rst) === `8081 → ${cap[0].sport} [RST, ACK] Seq=1 Ack=1 Win=0 Len=0` && frameLen(rst) === 74 && bytes[14 + 40 + 13] === 0x14,
+      'IPv6：沒開的埠回 RST, ACK（訊框 74 個位元組、Hop Limit 剩 62），connErrno 是 refused');
+    setCapture(s, 'pc1', false);
+    // 回程的 IPv6 ACL 擋掉 RST
+    r1('configure terminal', 'ipv6 access-list NO-RST6', 'deny tcp any eq 8081 any', 'permit ipv6 any any', 'exit', 'interface GigabitEthernet0/0/1', 'ipv6 traffic-filter NO-RST6 in', 'end');
+    const w2 = transact6(s, 'pc1', d6, { proto: 'tcp', dport: 8081 });
+    ok(!w2.ok && !w2.rst && !w2.closed && w2.rstLost && w2.phase === 'reply' && w2.failDev === 'r1' && connErrno(w2, 'pc1', true) === 'timeout' && /它回了 RST，但是 RST 沒有回到 PC-1/.test(w2.reason),
+      'IPv6：回程的 ACL 擋掉 RST，PC 什麼都沒收到（逾時）');
+  }
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

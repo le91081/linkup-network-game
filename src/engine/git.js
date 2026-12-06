@@ -4,7 +4,7 @@
 // 備份伺服器：d.git = { commits: [{ id, parent, author, email, t, msg, files }], index: { 檔名: 內容 }, wt: { 檔名: 內容 }, devices: [{ id, ip, file }], backups: [...] }
 //   commits[最後一筆] 是 HEAD（main 分支）。t 是相對模擬開始的秒數（可以是負的：模擬開始以前的提交）。
 import { parseIp } from './ip.js';
-import { transact } from './sim.js';
+import { transact, connErrno, CONN_ERR } from './sim.js';
 import { runningConfig } from './ios.js';
 import { SIM_EPOCH } from './ops.js';
 
@@ -171,7 +171,7 @@ export function runBackup(state, devId) {
     if (!dev || !r.ok) {
       res[x.id] = false;
       const why = r.reason || '';
-      P(`${x.file.replace(/\.cfg$/, '').padEnd(6)} ${x.ip.padEnd(13)} FAILED  ssh: connect to host ${x.ip} port 22: ${/拒絕|refused|允許管理/.test(why) ? 'Connection refused' : 'Connection timed out'}`, 'bad');
+      P(`${x.file.replace(/\.cfg$/, '').padEnd(6)} ${x.ip.padEnd(13)} FAILED  ssh: connect to host ${x.ip} port 22: ${CONN_ERR[connErrno(r, devId)] || 'Connection timed out'}`, 'bad');
       P(`         ↳ ${why}`, 'hint');
       continue;
     }

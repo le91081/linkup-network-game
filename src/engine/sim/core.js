@@ -107,7 +107,7 @@ export const fmtDur = (s) => {
 };
 export const PROTO_NUM = { icmp: 1, tcp: 6, udp: 17, esp: 50 };
 /** IP 封包的長度（debug ip packet 的 len） */
-export const ipLen = (p) => p.len || (p.proto === 'icmp' ? 60 : p.proto === 'tcp' ? (p.data ? 96 : p.ack ? 40 : 44) : p.proto === 'udp' ? 68 : 120);
+export const ipLen = (p) => p.len || (p.proto === 'icmp' ? 60 : p.proto === 'tcp' ? (p.data ? 96 : p.ack || p.rst ? 40 : 44) : p.proto === 'udp' ? 68 : 120);
 /** FortiGate 連線的編號（同一條連線固定） */
 export const sessId = (e) => hash(`${e.proto}|${e.src}|${e.sport}|${e.dst}|${e.dport}`).toString(16).padStart(8, '0');
 /** 防火牆拒絕連線時留下的流量紀錄（會送到 Syslog 伺服器） */

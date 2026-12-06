@@ -112,7 +112,7 @@ export function pktDesc(p) {
     : p.icmpErr === 'unreach' ? `ICMP Destination Unreachable (type 3 code ${p.code}，${UNREACH_NAME[p.code] || ''})`
     : p.icmpErr ? `ICMP 需要分段 (type 3 code 4，MTU ${p.mtu})`
     : p.proto === 'icmp' ? (p.reply ? 'ICMP Echo Reply' : 'ICMP Echo Request')
-      : p.proto === 'tcp' ? (p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`)
+      : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`)
         : p.proto === 'esp' ? 'ESP 加密封包' : p.proto === 'gre' ? 'GRE 封包' : p.natt ? 'NAT-T（UDP 4500 裡的 ESP）'
           : (p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`);
   return `${what}　${fmtIp(p.src)} → ${fmtIp(p.dst)}`;
@@ -382,6 +382,8 @@ function glbpPick(state, dev, outIf, nh, cands, known, eps) {
 function deliver(dev, inIf, pkt) {
   const ok = { ok: true, dev: dev.id };
   const no = (reason) => ({ ok: false, dev: dev.id, reason });
+  // 那個埠沒有程式在聽（或程式不接受這個來源）：TCP 回 RST、UDP 回 ICMP Port Unreachable —— 送的人馬上就知道，不用等到逾時
+  const refuse = (reason) => ({ ...no(reason), closed: true });
   if (pkt.proto === 'esp' || (pkt.proto === 'udp' && pkt.natt)) {
     // 同一個對端可能有好幾個 SA（crypto map、VTI、DMVPN）：用 SPI 找出是哪一個
     const cand = dev.rt.tunnels.filter((x) => x.up && x.peerIp === pkt.src);
@@ -398,22 +400,24 @@ function deliver(dev, inIf, pkt) {
   // BGP：只接受設定成鄰居的那個位址連進來的 TCP 179
   // Cisco SD-WAN：TLOC（sdwan 底下設了 tunnel-interface 的 WAN 介面）收 DTLS / BFD / IPsec（UDP 12346）
   // SD-Access：LISP 的控制連線（TCP 4342，map-server / map-resolver）與 VXLAN（UDP 4789，fabric 節點的 RLOC）
-  if (pkt.proto === 'tcp' && pkt.dport === 4342 && dev.lisp) return dev.lisp.v4.ms || dev.lisp.v4.mr ? ok : no(`${dev.name} 不是 map-server / map-resolver：TCP 4342 沒有在聽（連線被拒絕）`);
+  if (pkt.proto === 'tcp' && pkt.dport === 4342 && dev.lisp) return dev.lisp.v4.ms || dev.lisp.v4.mr ? ok : refuse(`${dev.name} 不是 map-server / map-resolver：TCP 4342 沒有在聽（連線被拒絕）`);
   if (pkt.proto === 'udp' && pkt.dport === 4789 && dev.lisp && rlocOf(dev) === pkt.dst) return ok;
   if (pkt.proto === 'udp' && pkt.dport === 12346 && isEdge(dev)) return tlocsOf(dev).some((x) => x.up && x.ip === pkt.dst) ? ok : no(`${dev.name} 的 ${fmtIp(pkt.dst)} 不是 TLOC：WAN 介面要在 sdwan 底下設 tunnel-interface（encapsulation ipsec）`);
-  if (pkt.proto === 'tcp' && pkt.dport === 179) return bgpAccepts(dev, pkt.src) ? ok : no(`${dev.name} 沒有把 ${fmtIp(pkt.src)} 設成 BGP 鄰居，拒絕了 TCP 179 的連線`);
+  if (pkt.proto === 'tcp' && pkt.dport === 179) return bgpAccepts(dev, pkt.src) ? ok : refuse(`${dev.name} 沒有把 ${fmtIp(pkt.src)} 設成 BGP 鄰居，拒絕了 TCP 179 的連線`);
   if (dev.kind === 'internet') {
     const h = dev.inet.hosts.find((x) => parseIp(x.ip) === pkt.dst);
     if (pkt.proto === 'icmp') return ok;
     if (h && h.services.some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return ok;
-    return { ...no(`${h ? h.name : fmtIp(pkt.dst)} 沒有在 ${PROTO}/${pkt.dport} 提供服務`), closed: true };
+    return refuse(`${h ? h.name : fmtIp(pkt.dst)} 沒有在 ${PROTO}/${pkt.dport} 提供服務`);
   }
   const owner = dev.ifaces.find((i) => i.rt.ip === pkt.dst);
   const fromWan = inIf && /^wan/.test(inIf.id) && (dev.kind === 'firewall' || dev.kind === 'homerouter');
-  // 負載平衡器：virtual address 上沒有這個埠的 virtual server 就重設；self IP 的 Port Lockdown 預設 Allow None（管理在獨立的管理埠）
+  // 負載平衡器：virtual address 上沒有這個埠的 virtual server 就重設；self IP 的 Port Lockdown 預設 Allow None（管理在獨立的管理埠）。
+  // BIG-IP 預設（tm.rejectunmatched）對這種封包回 RST（UDP 是 ICMP Port Unreachable），不是默默丟掉
   if (dev.kind === 'lb' && pkt.proto !== 'icmp') {
-    return no(owner ? `${dev.name} 的 self IP ${fmtIp(pkt.dst)} 的 Port Lockdown 是 Allow None：不接受 ${PROTO}/${pkt.dport} 的連線，連線被重設（BIG-IP 的管理介面在獨立的管理埠）`
-      : `${fmtIp(pkt.dst)} 是 ${dev.name} 的 virtual address，但 ${PROTO}/${pkt.dport} 沒有 virtual server（或被停用了）：BIG-IP 直接重設連線，連線被重設 (RST)`);
+    const udp = pkt.proto === 'udp';
+    return refuse(owner ? `${dev.name} 的 self IP ${fmtIp(pkt.dst)} 的 Port Lockdown 是 Allow None：不接受 ${PROTO}/${pkt.dport} 的${udp ? '封包，回 ICMP Port Unreachable' : '連線，連線被重設'}（BIG-IP 的管理介面在獨立的管理埠）`
+      : `${fmtIp(pkt.dst)} 是 ${dev.name} 的 virtual address，但 ${PROTO}/${pkt.dport} 沒有 virtual server（或被停用了）：${udp ? 'BIG-IP 回 ICMP Port Unreachable' : 'BIG-IP 直接重設連線，連線被重設 (RST)'}`);
   }
   if (pkt.proto === 'icmp') {
     if (dev.kind === 'firewall' && owner && inIf === owner && !accessOf(dev, owner).includes('ping')) return no(`${dev.name} 的 ${owner.label} 介面沒有開放 ping（allowaccess 裡沒有 ping）`);
@@ -438,9 +442,9 @@ function deliver(dev, inIf, pkt) {
   if (pkt.proto === 'tcp' && dev.vpnServer && dev.vpnServer.on && pkt.dport === (+dev.vpnServer.port || 10443)) return ok; // SSL-VPN
   // NETCONF（SSH 的 830 埠）：netconf-yang 開了、而且有 RSA 金鑰（SSH 伺服器在聽）
   if (pkt.proto === 'tcp' && pkt.dport === 830 && dev.mgmt && dev.kind !== 'firewall' && dev.kind !== 'host') {
-    if (!dev.mgmt.netconf) return no(`${dev.name} 沒有啟用 NETCONF（netconf-yang），830 埠沒有在聽（連線被拒絕）`);
-    if (!(dev.mgmt.sshKey && dev.mgmt.sshKey.bits >= 768)) return no(`${dev.name} 沒有 RSA 金鑰，SSH（NETCONF 的 830 埠）沒有在聽（連線被拒絕）`);
-    if (!addrMatch(String(dev.mgmt.allow || '').replace(/[,\s]+/g, ','), pkt.src)) return no(`來源 ${fmtIp(pkt.src)} 不在 ${dev.name} 允許管理的位址範圍內`);
+    if (!dev.mgmt.netconf) return refuse(`${dev.name} 沒有啟用 NETCONF（netconf-yang），830 埠沒有在聽（連線被拒絕）`);
+    if (!(dev.mgmt.sshKey && dev.mgmt.sshKey.bits >= 768)) return refuse(`${dev.name} 沒有 RSA 金鑰，SSH（NETCONF 的 830 埠）沒有在聽（連線被拒絕）`);
+    if (!addrMatch(String(dev.mgmt.allow || '').replace(/[,\s]+/g, ','), pkt.src)) return refuse(`來源 ${fmtIp(pkt.src)} 不在 ${dev.name} 允許管理的位址範圍內`);
     return ok;
   }
   if (pkt.proto === 'tcp' && dev.mgmt && MGMT[pkt.dport]) {
@@ -448,24 +452,25 @@ function deliver(dev, inIf, pkt) {
     if (dev.kind === 'firewall' && inIf) {
       if (!accessOf(dev, inIf).includes(k)) return no(`${dev.name} 的 ${inIf.label} 介面沒有開放 ${name} 管理（allowaccess 裡沒有 ${k}）`);
     } else {
-      if (!dev.mgmt[k]) return { ...no(`${dev.name} 沒有開啟 ${name} 管理服務（連線被拒絕）`), closed: true };
+      if (!dev.mgmt[k]) return refuse(`${dev.name} 沒有開啟 ${name} 管理服務（連線被拒絕）`);
       if (fromWan) return no(`${dev.name} 的管理介面不對 WAN 開放`);
       // IOS 沒有 RSA 金鑰就沒有 SSH 伺服器在聽
       const cisco = !dev.locked && CATALOG[dev.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind);
       if (k === 'ssh' && cisco && !(dev.mgmt.sshKey && dev.mgmt.sshKey.bits >= 768)) {
-        return no(`${dev.name} 的 SSH 沒有啟用（連線被拒絕）：${dev.mgmt.sshKey ? 'RSA 金鑰只有 ' + dev.mgmt.sshKey.bits + ' 位元，SSH 2 至少要 768' : '還沒有 RSA 金鑰。先設定 ip domain name，再 crypto key generate rsa modulus 2048'}`);
+        return refuse(`${dev.name} 的 SSH 沒有啟用（連線被拒絕）：${dev.mgmt.sshKey ? 'RSA 金鑰只有 ' + dev.mgmt.sshKey.bits + ' 位元，SSH 2 至少要 768' : '還沒有 RSA 金鑰。先設定 ip domain name，再 crypto key generate rsa modulus 2048'}`);
       }
     }
-    if (!addrMatch(String(dev.mgmt.allow || '').replace(/[,\s]+/g, ','), pkt.src)) return no(`來源 ${fmtIp(pkt.src)} 不在 ${dev.name} 允許管理的位址範圍內`);
+    // 來源不在允許的範圍：IOS 的 access-class 回 RST（Connection refused）；FortiGate 的 trusted hosts 默默丟掉（逾時）
+    if (!addrMatch(String(dev.mgmt.allow || '').replace(/[,\s]+/g, ','), pkt.src)) return (dev.kind === 'firewall' ? no : refuse)(`來源 ${fmtIp(pkt.src)} 不在 ${dev.name} 允許管理的位址範圍內`);
     return ok;
   }
-  if (dev.docker) { const dk = dockerDeliver(dev, pkt); if (dk) return dk.ok ? ok : no(dk.reason); }
+  if (dev.docker) { const dk = dockerDeliver(dev, pkt); if (dk) return dk.ok ? ok : dk.reset ? { ...no(dk.reason), reset: true } : refuse(dk.reason); }
   if (pkt.proto === 'tcp' && pkt.dport === 5201 && dev.kind === 'host') return ok; // 每台主機都當作有跑 iperf3 -s，可以拿來測速
   if ((dev.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return ok;
   // 家用路由器 / 光纖數據機：從網際網路連進來、又沒有對應的連接埠轉發，到這裡就被擋下
   if (fromWan && dev.kind === 'homerouter') return no(`${dev.name} 沒有 ${PROTO} ${pkt.dport} 的連接埠轉發：從網際網路連進來的連線到了它這裡就被擋下${dev.ont ? '，轉不到後面的路由器（兩層 NAT：後面那台設的連接埠轉發根本收不到）' : ''}`);
-  // closed：到了目的地，那個埠沒有程式在聽 —— TCP 是對方回 RST，UDP 是對方回 ICMP Port Unreachable（traceroute 靠它知道到了）。防火牆、負載平衡器對自己的位址默默丟掉
-  return { ...no(`${dev.name} 沒有在 ${PROTO}/${pkt.dport} 提供服務（連線被拒絕）`), ...(dev.kind === 'firewall' || dev.kind === 'lb' ? {} : { closed: true }) };
+  // closed：到了目的地，那個埠沒有程式在聽 —— TCP 是對方回 RST，UDP 是對方回 ICMP Port Unreachable（traceroute 靠它知道到了）。防火牆對自己的位址默默丟掉
+  return (dev.kind === 'firewall' ? no : refuse)(`${dev.name} 沒有在 ${PROTO}/${pkt.dport} 提供服務（連線被拒絕）`);
 }
 
 /** MAC 位址寫成 Cisco 的 xxxx.xxxx.xxxx */
@@ -477,7 +482,7 @@ export function forward(state, ctx, startId, pkt) {
   let inIf = null;
   const drop = (reason) => {
     log.push({ dev: dev.id, kind: 'drop', text: reason });
-    return { ok: false, dev: dev.id, reason, vrf: vrfOf(inIf) }; // vrf：封包進來的那個介面屬於哪個 VRF（回 ICMP 錯誤訊息時要查那張路由表）
+    return { ok: false, dev: dev.id, reason, vrf: vrfOf(inIf), rxIf: inIf }; // vrf：封包進來的那個介面屬於哪個 VRF（回 ICMP 錯誤訊息時要查那張路由表）；rxIf：從哪個介面進來的
   };
   let twinWhy = ''; // 訊框被送到另一張用同一個 MAC 的網卡那裡（見 macTwin）
   if ((state.down || {})[dev.id]) return drop(`${dev.name} 已經關機`);
@@ -531,7 +536,7 @@ export function forward(state, ctx, startId, pkt) {
       if (tr) {
         const n = PROTO_NUM[pkt.proto] || 0, dp = pkt.proto === 'icmp' ? (pkt.reply ? 0 : 2048) : pkt.dport;
         const extra = pkt.proto === 'icmp' ? ` type=${pkt.reply ? 0 : 8}, code=0, id=${pkt.reply ? pkt.dport : pkt.sport}, seq=1.`
-          : pkt.proto === 'tcp' ? ` flag [${pkt.data ? 'P.' : pkt.ack ? '.' : pkt.reply ? 'S.' : 'S'}], seq 1, ack ${pkt.ack || pkt.reply ? 1 : 0}, win 64240` : '';
+          : pkt.proto === 'tcp' ? ` flag [${pkt.rst ? 'R.' : pkt.data ? 'P.' : pkt.ack ? '.' : pkt.reply ? 'S.' : 'S'}], seq ${pkt.rst ? 0 : 1}, ack ${pkt.ack || pkt.reply ? 1 : 0}, win ${pkt.rst ? 0 : 64240}` : '';
         T('print_pkt_detail', `vd-root:0 received a packet(proto=${n}, ${fmtIp(pkt.src)}:${pkt.sport}->${fmtIp(pkt.dst)}:${dp}) tun_id=0.0.0.0 from ${inIf.id.replace(/^vpn:/, '')}.${extra}`);
       }
       const deny = pkt.mpls ? null : aclCheck(inIf.aclIn, pkt, { state, dev });
@@ -564,6 +569,7 @@ export function forward(state, ctx, startId, pkt) {
         T('resolve_ip_tuple_fast', `Find an existing session, id-${sessId(e)}, reply direction`);
         if (e.nSrc !== e.src) T('__ip_session_run_tuple', `DNAT ${fmtIp(pkt.dst)}:${pkt.dport}->${fmtIp(e.src)}:${e.sport}`);
         e.t = state.clock; // 有封包經過，閒置的計時重新開始
+        if (pkt.rst) { e.st = 'fin'; e.rst = true; } // 對方回 RST：連線被拒絕，這條紀錄很快就會被清掉
         if (e.src !== pkt.dst || e.dst !== pkt.src) {
           log.push({ dev: dev.id, kind: 'nat', text: `NAT 還原：${fmtIp(pkt.src)} → ${fmtIp(pkt.dst)}　改回　${fmtIp(e.dst)} → ${fmtIp(e.src)}` });
         }
@@ -576,7 +582,7 @@ export function forward(state, ctx, startId, pkt) {
           return drop(`${dev.name} 從 inside 介面 ${inIf.label} 收到要給 ${sn.pub} 的封包：傳統的 inside / outside NAT 只轉換「從 outside 介面進來」的封包，這個位址只是路由器替靜態 NAT 回應 ARP 的別名，封包到不了伺服器（NAT hairpin 不通）。內部的人要用內部位址連（內部 DNS 回私有位址：split DNS），或改用 NVI（介面上 ip nat enable、ip nat source static），不分 inside / outside 都會轉換`);
         }
         dnat = sn ? { ip: parseIp(sn.priv), port: pkt.dport, stat: true } : matchPortForward(dev, inIf, pkt) || nattMap(state, dev, pkt) || ltmPick(state, dev, pkt);
-        if (dnat && dnat.drop) return drop(dnat.drop); // 負載平衡器：virtual server 沒有可用的成員
+        if (dnat && dnat.drop) return { ...drop(dnat.drop), reset: true }; // 負載平衡器：virtual server 沒有可用的成員（連線被重設）
         if (dnat) {
           sess(dev, { act: 'dnat', proto: pkt.proto, src: pkt.src, sport: pkt.sport, dst: pkt.dst, dport: pkt.dport, ndst: dnat.ip, ndport: dnat.port });
           log.push({ dev: dev.id, kind: 'nat', text: dnat.lb ? pickText(dnat, pkt) : dnat.stat ? `靜態 NAT：目的位址 ${fmtIp(pkt.dst)} 換成 ${fmtIp(dnat.ip)}` : dnat.natt ? `NAT 還原（NAT-T）：UDP 4500 的轉換一直有 IPsec 的封包在用，${fmtIp(pkt.dst)}:4500 轉回裡面的 ${fmtIp(dnat.ip)}:4500` : `連接埠轉發：${fmtIp(pkt.dst)}:${pkt.dport} → ${fmtIp(dnat.ip)}:${dnat.port}` });
@@ -609,7 +615,7 @@ export function forward(state, ctx, startId, pkt) {
         }
         // 外層的封裝封包（VXLAN、NAT-T…）打到沒在聽的埠：那是封裝的那兩台之間的事，不是原本的來源會收到的錯誤
         if (r.closed && (pkt.outer || pkt.natt)) delete r.closed;
-        return r.ok ? r : { ...r, vrf: vrfOf(inIf) };
+        return r.ok ? r : { ...r, vrf: vrfOf(inIf), rxIf: inIf };
       }
       if (!dev.routing) return drop(`${dev.name} 收到不是給自己的封包（目的 ${fmtIp(pkt.dst)}），它不是路由器所以直接丟棄${twinWhy ? '。' + twinWhy : ''}`);
       // ACI：從 iVXLAN 拆出來的封包，TTL 在進入 fabric 的那台 Leaf 已經處理過了
@@ -661,7 +667,7 @@ export function forward(state, ctx, startId, pkt) {
             const reason = `${dev.name} 要把 ${ipLen(pkt)} 位元組的封包送進 VPN 通道「${tun.name}」：加密後多了 ${IPSEC_OVERHEAD} 位元組的標頭，會超過 ${wan ? wan.iface.label : 'WAN'} 的 MTU ${wm}（通道裡最多只能放 ${tm}）。封包設了 DF 不能分段，只好丟掉`;
             log.push({ dev: dev.id, kind: 'drop', text: reason });
             if (!inIf) return { ok: false, dev: dev.id, local: true, mtu: tm, reason };
-            return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: tm, vrf: vrfOf(inIf), pkt: { ...pkt } } };
+            return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: tm, vrf: vrfOf(inIf), pkt: { ...pkt }, ...(unreachMuted(inIf) ? { muted: inIf.label } : {}) } };
           }
           const n = Math.ceil((ipLen(pkt) - 20) / (tm - 20));
           log.push({ dev: dev.id, kind: 'info', text: `加密前先分段：${ipLen(pkt)} 位元組加上 IPsec 的標頭會超過 MTU ${wm}，先切成 ${n} 片（每片最多 ${tm}）再分別加密` });
@@ -925,11 +931,11 @@ export function forward(state, ctx, startId, pkt) {
           pkt.len = m; // 自己送的 TCP 資料：作業系統知道自己的介面 MTU，一開始就送小一點
         } else if (pkt.df) {
           const reason = !inIf ? `封包 ${len} 位元組比 ${dev.name} 自己的 ${outIf.label} 的 MTU（${m}）還大，又設了 DF（不可分段）：在本機就送不出去`
-            : `${dev.name} 要從 ${outIf.label}（MTU ${m}）送出 ${len} 位元組的封包，但封包設了 DF（不可分段）：丟掉，並回報 ICMP「需要分段」`;
+            : `${dev.name} 要從 ${outIf.label}（MTU ${m}）送出 ${len} 位元組的封包，但封包設了 DF（不可分段）：丟掉${unreachMuted(inIf) ? `。${inIf.label} 設了 no ip unreachables：不回報 ICMP「需要分段」，送的人不會知道要改小` : '，並回報 ICMP「需要分段」'}`;
           log.push({ dev: dev.id, kind: 'drop', text: reason });
           if (!inIf) return { ok: false, dev: dev.id, local: true, mtu: m, reason };
           // ICMP 回給「封包進來時」的來源：這一台自己剛做過 NAT 的話，要用轉換之前的位址（不然會回給自己的對外位址，送的人永遠收不到）
-          return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: m, vrf: vrfOf(inIf), pkt: { ...pkt, ...o } } };
+          return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: m, vrf: vrfOf(inIf), pkt: { ...pkt, ...o }, ...(unreachMuted(inIf) ? { muted: inIf.label } : {}) } };
         } else {
           const n = Math.ceil((len - 20) / (m - 20));
           log.push({ dev: dev.id, kind: 'info', text: `分段：${len} 位元組的封包超過 ${outIf.label} 的 MTU ${m}，切成 ${n} 片送出（到了目的地再組回來）` });
@@ -1094,7 +1100,7 @@ export function forward(state, ctx, startId, pkt) {
         + (path.some((h) => h.vx) ? `　[VXLAN VNI ${[...new Set(path.filter((h) => h.vx).map((h) => h.vx.vni))].join(',')}：${[...new Set(path.filter((h) => h.vx).map((h) => `${fmtIp(h.vx.a.ip)} → ${fmtIp(h.vx.b.ip)}`))].join('、')}]` : '')
         + (tgt.path.some((h) => h.wifi) ? '　[Wi-Fi]' : ''),
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
-      frame: { smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, code: pkt.code, mtu: pkt.mtu } : {}), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
+      frame: { smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, code: pkt.code, mtu: pkt.mtu } : {}), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
     });
     // 沿路的交換器從進來的埠學到來源 MAC。目的 MAC 不在表裡（太久沒看到而過期）的話，只能往整個 VLAN 泛洪
     const keys = learnPath(state, path, outIf.rt.mac);
@@ -1115,11 +1121,11 @@ export function forward(state, ctx, startId, pkt) {
         leaked = true;
         log.push({ dev: h.from, kind: 'info', text: `${state.devices[h.from].name} 是 Hub：訊框被複製到其他所有連接埠，${leak.map((x) => state.devices[x.to].name).join('、')} 也收到了，發現不是給自己的就丟棄` });
       }
-      hops.push({ ...h, reply: pkt.reply, proto: pkt.proto, ssl: !!pkt.ssl, leak, ...(pkt.natt ? { natt: true } : {}), ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { err: pkt.icmpErr } : {}) });
+      hops.push({ ...h, reply: pkt.reply, proto: pkt.proto, ssl: !!pkt.ssl, leak, ...(pkt.natt ? { natt: true } : {}), ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { err: pkt.icmpErr } : {}) });
       if (!QUIET) {
         onHop(state, h, {
           proto: pkt.proto, smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, ttl: pkt.ttl,
-          reply: !!pkt.reply, ack: !!pkt.ack, ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
+          reply: !!pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
           ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu, code: pkt.code, inner: pkt.inner } : {}),
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}),
         }, leak);
@@ -1161,17 +1167,18 @@ export function forward(state, ctx, startId, pkt) {
 // 每一筆都有閒置逾時：沒有新的封包經過，時間到就從表裡移除。
 const SESSION_TTL = {
   // 路由器 (IOS)：ip nat translation 的預設值
-  router: { tcp: 86400, syn: 60, fin: 60, udp: 300, dns: 60, icmp: 60 },
-  // FortiGate：session-ttl 預設 3600 秒、UDP 180 秒、半開的連線 10 秒
-  firewall: { tcp: 3600, syn: 10, fin: 120, udp: 180, dns: 180, icmp: 60 },
+  router: { tcp: 86400, syn: 60, fin: 60, rst: 60, udp: 300, dns: 60, icmp: 60 },
+  // FortiGate：session-ttl 預設 3600 秒、UDP 180 秒、半開的連線 10 秒、收到 RST 之後 5 秒（tcp-rst-timer）
+  firewall: { tcp: 3600, syn: 10, fin: 120, rst: 5, udp: 180, dns: 180, icmp: 60 },
   // 家用路由器
-  homerouter: { tcp: 1800, syn: 120, fin: 120, udp: 180, dns: 180, icmp: 30 },
+  homerouter: { tcp: 1800, syn: 120, fin: 120, rst: 10, udp: 180, dns: 180, icmp: 30 },
 };
 /** 這一筆連線可以閒置多久（秒）。可以用 ip nat translation … 或 config system session-ttl 調整 */
 export function sessionTtl(dev, e) {
   const base = SESSION_TTL[dev.kind] || SESSION_TTL.router, o = dev.natTimeout || {};
-  const k = e.proto === 'tcp' ? (e.st === 'est' ? 'tcp' : e.st === 'fin' ? 'fin' : 'syn') : e.proto === 'udp' ? (e.dport === 53 ? 'dns' : 'udp') : 'icmp';
-  return +o[k] > 0 ? +o[k] : base[k];
+  const k = e.proto === 'tcp' ? (e.st === 'est' ? 'tcp' : e.st === 'fin' ? (e.rst ? 'rst' : 'fin') : 'syn') : e.proto === 'udp' ? (e.dport === 53 ? 'dns' : 'udp') : 'icmp';
+  // IOS 的 ip nat translation finrst-timeout 一個數字管 FIN 與 RST
+  return +o[k] > 0 ? +o[k] : k === 'rst' && +o.fin > 0 ? +o.fin : base[k];
 }
 function track(state, ctx, dev, e) {
   (ctx.ct[dev.id] ||= []).push(e);
@@ -1225,15 +1232,27 @@ function hubLeak(state, path, n) {
 /** 這一次失敗有沒有收到 ICMP Destination Unreachable（路由器回的錯誤訊息真的送回來了才算）：回傳 { code: 'A' | 'N' | 'H', from: 送出它的路由器位址, dev } 或 null */
 export const unreachOf = (state, srcId, r) => (r && r.unr) || null;
 
-/** 這一次失敗，丟掉封包的那台設備會不會回 ICMP Destination Unreachable：回傳 { code: 'A' | 'N' | 'H', from, dev } 或 null */
+/** 封包為什麼被丟掉（照原因的文字分類）：'A' 被 ACL 擋掉、'H' ARP 問不到下一站、'N' 沒有路由；其他的是 null */
+export const dropCode = (reason) => {
+  const why = String(reason || '');
+  return /ACL|access-list|拒絕了這個封包|隱含拒絕/.test(why) ? 'A' : /^ARP 沒有回應/.test(why) ? 'H' : /路由表裡(還)?沒有通往/.test(why) ? 'N' : null;
+};
+
+/** 這個介面設了 no ip unreachables：從它進來的封包被丟掉時，路由器不回 ICMP Destination Unreachable（包括「需要分段」） */
+export const unreachMuted = (iface) => !!iface && iface.unreach === false;
+
+/**
+ * 這一次失敗，丟掉封包的那台設備會不會回 ICMP Destination Unreachable：回傳 { code: 'A' | 'N' | 'H', from, dev } 或 null。
+ * r.rxIf：封包是從哪個介面進到那台設備的 —— 那個介面設了 no ip unreachables 就不回（{ muted: 介面 }），錯誤訊息的來源位址也是它的位址
+ */
 export function unreachWould(state, srcId, r) {
   if (!r || r.ok || r.phase === 'reply' || r.silent || !r.failDev || r.failDev === srcId) return null;
   const fd = state.devices[r.failDev];
   if (!fd || !(fd.kind === 'router' || fd.kind === 'l3switch')) return null; // FortiGate 預設不回 ICMP，直接丟掉
-  const why = String(r.reason || '');
-  const code = /ACL|access-list|拒絕了這個封包|隱含拒絕/.test(why) ? 'A' : /^ARP 沒有回應/.test(why) ? 'H' : /路由表裡(還)?沒有通往/.test(why) ? 'N' : null;
+  const code = dropCode(r.reason);
   if (!code) return null;
+  if (unreachMuted(r.rxIf)) return { muted: r.rxIf, dev: fd.id };
   const hop = (r.l3 || []).slice().reverse().find((x) => x.dev === fd.id && x.ip != null);
-  const ip = hop ? hop.ip : (fd.ifaces.find((i) => i.rt && i.rt.ip != null) || { rt: {} }).rt.ip;
+  const ip = r.rxIf && r.rxIf.rt && r.rxIf.rt.ip != null ? r.rxIf.rt.ip : hop ? hop.ip : (fd.ifaces.find((i) => i.rt && i.rt.ip != null) || { rt: {} }).rt.ip;
   return ip == null ? null : { code, from: ip, dev: fd.id };
 }

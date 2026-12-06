@@ -1762,7 +1762,7 @@ function ipIfLines(st, d, i) {
     ...(rt.ip != null ? [
       `  MTU is ${ipMtu(st, d, i)} bytes`, `  Helper address is ${i.helper || 'not set'}`, '  Directed broadcast forwarding is disabled',
       `  Outgoing Common access list is not set`, `  Outgoing access list is ${outs || 'not set'}`, `  Inbound Common access list is not set`, `  Inbound  access list is ${ins || 'not set'}`,
-      '  Proxy ARP is enabled', '  Security level is default', '  Split horizon is enabled', '  ICMP redirects are always sent', '  ICMP unreachables are always sent', '  ICMP mask replies are never sent',
+      '  Proxy ARP is enabled', '  Security level is default', '  Split horizon is enabled', `  ICMP redirects are ${i.redirects === false ? 'never' : 'always'} sent`, `  ICMP unreachables are ${i.unreach === false ? 'never' : 'always'} sent`, '  ICMP mask replies are never sent',
       '  IP fast switching is enabled', '  IP Flow switching is disabled', '  IP CEF switching is enabled', '  IP multicast fast switching is enabled',
       `  Network address translation is ${i.nat || i.natOut || i.natRule ? 'enabled, interface in domain ' + (i.nat || i.natOut ? 'outside' : 'inside') : 'disabled'}`,
       ...(+i.adjMss ? [`  TCP Adjust MSS is ${+i.adjMss}`] : []),
@@ -1779,7 +1779,7 @@ function ipv6IfLines(st, d, i) {
   const hosts = i.raM ? 'Hosts use DHCP to obtain routable addresses.' : i.raO ? 'Hosts use stateless autoconfig for addresses.\n  Hosts use DHCP to obtain other configuration.' : 'Hosts use stateless autoconfig for addresses.';
   return [`${longIf(i.label)} is up, line protocol is up`, `  IPv6 is enabled, link-local address is ${v6up(v.ll)}`, '  No Virtual link-local address(es):',
     ...(v.addrs.length ? ['  Global unicast address(es):', ...v.addrs.map((a) => `    ${v6up(a.ip)}, subnet is ${v6up(net6(a.ip, a.bits))}/${a.bits}${a.src === 'slaac' ? ' [EUI]' : ''}`)] : ['  No global unicast address is configured']),
-    '  Joined group address(es):', ...groups.map((g) => '    ' + g), `  MTU is ${ip6Mtu(st, d, i)} bytes`, '  ICMP error messages limited to one every 100 milliseconds', '  ICMP redirects are enabled', '  ICMP unreachables are sent',
+    '  Joined group address(es):', ...groups.map((g) => '    ' + g), `  MTU is ${ip6Mtu(st, d, i)} bytes`, '  ICMP error messages limited to one every 100 milliseconds', '  ICMP redirects are enabled', `  ICMP unreachables are ${i.unreach6 === false ? 'not sent' : 'sent'}`,
     ...(i.acl6In ? [`  Inbound access list ${i.acl6In}`] : []), ...(i.acl6Out ? [`  Outgoing access list ${i.acl6Out}`] : []),
     '  ND DAD is enabled, number of DAD attempts: 1', '  ND reachable time is 30000 milliseconds (using 30000)',
     ...(d.routing ? ['  ND advertised reachable time is 0 (unspecified)', '  ND advertised retransmit interval is 0 (unspecified)',

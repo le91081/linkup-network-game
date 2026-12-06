@@ -1,7 +1,7 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
-import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac } from '../engine/sim.js';
+import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
 import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
@@ -116,14 +116,15 @@ export function buildTerminal(ctx, body) {
     } catch { return 0; }
   };
   const st = () => app.state;
-  // TCP 連 IPv6 位址連不上的原因，照 Linux 的 errno：對方回 RST 是 Connection refused；路上的路由器回了 ICMPv6 錯誤的話，
-  // no route → Network is unreachable、address unreachable → No route to host、administratively prohibited → Permission denied；什麼都沒收到（null）才是逾時
-  const connErr6 = (res) => {
-    const u = res.unr, mine = res.failDev === dev.id && res.phase === 'request';
-    return res.responder && res.phase === 'request' ? 'Connection refused'
-      : (u && u.code === 'N') || (mine && res.failCode === 'N') ? 'Network is unreachable'
-        : (u && u.code === 'H') || (mine && res.failCode === 'H') ? 'No route to host'
-          : u && u.code === 'A' ? 'Permission denied' : null;
+  // TCP 連不上的原因，照 Linux 的 errno（connErrno）：收到對方的 RST 是 Connection refused；路上的路由器回了 ICMP 錯誤的話，
+  // network unreachable / no route → Network is unreachable、host unreachable / address unreachable → No route to host、
+  // administratively prohibited → IPv4 是 No route to host、IPv6 是 Permission denied；什麼都沒收到（null）才是逾時
+  const connErr = (res, v6) => { const e = connErrno(res, dev.id, v6); return e && e !== 'timeout' ? CONN_ERR[e] : null; };
+  const connErr6 = (res) => connErr(res, true), connErr4 = (res) => connErr(res, false);
+  // 路由器回了 ICMP 錯誤訊息：馬上就知道連不上
+  const unrHint = (res) => {
+    const u = res.unr;
+    if (u && 'NHA'.includes(u.code)) print(`  ↳ ${fmtIp(u.from)}（${st().devices[u.dev].name}）回了 ICMP Destination Unreachable，所以馬上就知道連不上，不用等到逾時`, 'hint');
   };
 
   const resolve = (name) => {
@@ -158,8 +159,9 @@ export function buildTerminal(ctx, body) {
       return;
     }
     if (!o.ok) {
-      const why = o.refused ? 'Connection refused' : o.res.phase === 'request' && /沒有.*路由|沒有設定預設閘道/.test(o.reason) ? 'No route to host' : /連線被拒絕|沒有開啟|沒有開放|不在.*允許/.test(o.reason) ? 'Connection refused' : 'Connection timed out';
+      const why = o.refused ? 'Connection refused' : connErr4(o.res) || 'Connection timed out';
       print(proto === 'ssh' ? `ssh: connect to host ${ip} port 22: ${why}` : `telnet: Unable to connect to remote host: ${why}`, 'bad');
+      unrHint(o.res);
       print('  ↳ ' + o.reason, 'hint');
       return;
     }
@@ -502,7 +504,7 @@ export function buildTerminal(ctx, body) {
           const res = transact(st(), dev.id, { proto: 'tcp', dst: r.ip, dport: port });
           app.showTrace(`${dev.name}> ${line}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
           if (res.ok) { print(`Trying ${fmtIp(r.ip)}...`); print(`Connected to ${t}.`, 'ok'); print("Escape character is '^]'.", 'dim'); print('  ↳ TCP 三向交握完成：這個埠是通的（之後畫面一片空白是正常的）', 'hint'); }
-          else { print(`Trying ${fmtIp(r.ip)}...`); print(`telnet: Unable to connect to remote host: ${/拒絕|沒有在|重設/.test(res.reason || '') ? 'Connection refused' : 'Connection timed out'}`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+          else { print(`Trying ${fmtIp(r.ip)}...`); print(`telnet: Unable to connect to remote host: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
         }
       }
     } else if (c === 'nc' || c === 'ncat' || c === 'netcat') {
@@ -522,7 +524,7 @@ export function buildTerminal(ctx, body) {
           const res = transact(st(), dev.id, { proto: 'tcp', dst: r.ip, dport: port });
           app.showTrace(`${dev.name}> ${line}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
           if (res.ok) print(`Connection to ${t} (${fmtIp(r.ip)}) ${port} port [tcp/*] succeeded!`, 'ok');
-          else { print(`nc: connect to ${t} (${fmtIp(r.ip)}) port ${port} (tcp) failed: ${/拒絕|沒有在|重設/.test(res.reason || '') ? 'Connection refused' : 'Connection timed out'}`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+          else { print(`nc: connect to ${t} (${fmtIp(r.ip)}) port ${port} (tcp) failed: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
         }
       }
     } else if (c === 'iperf3' || c === 'iperf') {
@@ -533,7 +535,7 @@ export function buildTerminal(ctx, body) {
         const rev = args.some((x) => x === '-R' || x === '--reverse'); // 反方向：資料是對方送過來的
         const res = transact(st(), dev.id, { proto: 'tcp', dst: ip, dport: 5201 });
         app.showTrace(`${dev.name}> ${line}`, res.log, res.hops, res);
-        if (!res.ok) { print(`iperf3: error - unable to connect to server: ${res.phase === 'reply' ? 'Connection timed out' : 'No route to host'}`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+        if (!res.ok) { print(`iperf3: error - unable to connect to server: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
         else {
           const m = throughput(st(), res.hops, res.mss, rev, res.utm);
           onBulk(st(), res.hops, m.mbps, 10, m.retr); // 10 秒內實際送了多少資料：計數器跟著增加
@@ -1462,8 +1464,10 @@ export function buildTerminal(ctx, body) {
         return;
       }
       if (!res.ok) {
-        const reset = /連線被重設/.test(res.reason || ''), refused = /拒絕|沒有在/.test(res.reason || '');
-        print(reset ? 'curl: (56) Recv failure: Connection reset by peer' : `curl: (${refused ? 7 : 28}) ${refused ? `Failed to connect to ${host} port ${port}: Connection refused` : `Failed to connect to ${host} port ${port} after 21032 ms: Timed out`}`, 'bad');
+        // 連線建立之後被重設是 (56)；連不上的原因照 Linux 的 errno 是 (7)；什麼都沒收到、等到逾時是 (28)
+        const v6 = r.ip6 != null, e = connErrno(res, dev.id, v6);
+        print(e === 'reset' ? 'curl: (56) Recv failure: Connection reset by peer' : e === 'timeout' ? `curl: (28) Failed to connect to ${host} port ${port} after 21032 ms: Timed out` : `curl: (7) Failed to connect to ${host} port ${port}: ${CONN_ERR[e]}`, 'bad');
+        if (!v6) unrHint(res);
         print('  ↳ ' + res.reason, 'hint');
         return;
       }

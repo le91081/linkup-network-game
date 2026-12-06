@@ -3,7 +3,7 @@
 import { fmtIp, isPrivate, parseIp } from '../ip.js';
 import { ipMtu } from '../mtu.js';
 import { QUIET, ephPort, hash, initTtl, selMatch, setQuiet } from './core.js';
-import { forward, isLocal, noRouteReason, pktDesc, sessionTtl, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
+import { dropCode, forward, isLocal, noRouteReason, pktDesc, sessionTtl, unreachMuted, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
 import { debugOf } from '../wire.js';
 import { debugLog } from '../ops.js';
 import { lookupRoute } from './l3.js';
@@ -79,6 +79,7 @@ export function closeFlow(state, cid) {
  */
 function icmpBack(state, ctx, ptb, senderId) {
   const r = state.devices[ptb.at], p = ptb.pkt, un = ptb.unreach, tx = !!ptb.timex, code = tx ? 0 : un ? UNREACH_CODE[un] : 4, who = ptb.name || r.name;
+  if (ptb.muted) return { ok: false, muted: true, reason: `${r.name} 的 ${ptb.muted} 設了 no ip unreachables：連「需要分段」這種 ICMP 錯誤訊息也不送`, failDev: r.id };
   const route = lookupRoute(r, p.src, undefined, ptb.vrf || '');
   if (!route || route.null0 || !route.iface || !route.iface.rt || route.iface.rt.ip == null) return { ok: false, reason: `${r.name} 沒有回到 ${fmtIp(p.src)} 的路由`, failDev: r.id };
   const srcIp = ptb.srcIp ?? route.iface.rt.ip;
@@ -119,7 +120,7 @@ function bulkSend(state, ctx, o, mss) {
       const back = icmpBack(state, ctx, f.ptb, o.from);
       if (back.ok && f.ptb.mtu < len) { len = f.ptb.mtu; ctx.log.push({ dev: o.from, kind: 'info', text: `Path MTU Discovery：改送 ${len} 位元組的區段再試一次` }); continue; }
       const who = state.devices[f.ptb.at].name, me = state.devices[o.from].name;
-      return { ok: false, dev: back.failDev || f.dev, reason: `PMTUD 黑洞：TCP 連線建立得起來，但 ${len} 位元組的資料區段到了 ${who} 就過不去（下一段的 MTU 只有 ${f.ptb.mtu}，封包又設了 DF）。${who} 回報的 ICMP「需要分段」送不回 ${me}：${back.reason}。${me} 不知道要改小，一直重送一樣大的封包` };
+      return { ok: false, dev: back.failDev || f.dev, reason: `PMTUD 黑洞：TCP 連線建立得起來，但 ${len} 位元組的資料區段到了 ${who} 就過不去（下一段的 MTU 只有 ${f.ptb.mtu}，封包又設了 DF）。${back.muted ? back.reason : `${who} 回報的 ICMP「需要分段」送不回 ${me}：${back.reason}`}。${me} 不知道要改小，一直重送一樣大的封包` };
     }
     if (f.l2) return { ok: false, dev: f.dev, reason: `TCP 連線建立了（交握的封包都很小），但 ${len} 位元組的資料區段被丟掉：${f.reason}。兩端協商出來的 MSS 是 ${len - 40}，中間卻有設備收不下這麼大的訊框——同一個網段裡每一台的 MTU 要一致` };
     return { ok: false, dev: f.dev, reason: '資料送不過去：' + f.reason };
@@ -146,7 +147,7 @@ function transactInner(state, fromId, spec) {
         : r0 ? `${src.name}：往 ${fmtIp(spec.dst)} 最符合的路由是 ${fmtIp(r0.net)}/${r0.bits} → Null0（${r0.type === 'S' ? '靜態的丟棄路由' : '彙總自動產生的丟棄路由：彙總的範圍裡沒有這個位址更明確的路'}），封包直接丟掉`
           : noRouteReason(state, src, spec.dst);
       ctx.log.push({ dev: fromId, kind: 'drop', text: reason });
-      return done({ ok: false, reason, failDev: fromId, phase: 'request' });
+      return done({ ok: false, reason, failDev: fromId, phase: 'request', failCode: 'N' });
     }
     srcIp = t ? t.vip : r.iface.rt.ip;
   }
@@ -169,6 +170,7 @@ function transactInner(state, fromId, spec) {
     const back = icmpBack(state, ctx, a.ptb, fromId);
     const who = state.devices[a.ptb.at].name;
     if (back.ok) return done({ ok: false, reason: `${who} 回報 ICMP「需要分段，但設定了 DF」：往下一段的 MTU 只有 ${a.ptb.mtu}`, failDev: a.dev, phase: 'request', ptb: { mtu: a.ptb.mtu, from: back.srcIp, dev: a.ptb.at, rttl: back.ttl } });
+    if (back.muted) return done({ ok: false, reason: a.reason.includes('no ip unreachables') ? a.reason : `${a.reason}。${back.reason}`, failDev: a.dev, phase: 'request' });
     return done({ ok: false, reason: `${a.reason}；它回報的 ICMP「需要分段」也送不回來（${back.reason}）`, failDev: back.failDev || a.dev, phase: 'request' });
   }
   // traceroute 的探測封包：spec.probe 是這一站的第幾個（0 起）。IOS 的 ICMP unreachable 有速率限制（ip icmp rate-limit unreachable，預設 500 毫秒一個）：
@@ -217,11 +219,36 @@ function transactInner(state, fromId, spec) {
   if (!a.ok && a.closed) {
     const res = { ok: false, reason: a.reason, failDev: a.dev, phase: 'request', closed: true };
     if (pkt.proto === 'udp') {
-      if (limited(a.dev)) res.limited = true;
+      // 封包進來的那個介面設了 no ip unreachables：不回 Port Unreachable，送的人只能等到逾時
+      if (unreachMuted(a.rxIf)) {
+        res.muted = true;
+        const note = `${state.devices[a.dev].name} 的 ${a.rxIf.label} 設了 no ip unreachables：不回 ICMP Port Unreachable，${src.name} 什麼都收不到，只能等到逾時`;
+        ctx.log.push({ dev: a.dev, kind: 'info', text: note });
+        res.reason += '。' + note;
+      } else if (limited(a.dev)) res.limited = true;
       else {
         // 網際網路上的主機（Linux，一開始 64）回的：回到業者的閘道時已經過了骨幹裡的那幾站
         const back = icmpBack(state, ctx, { at: a.dev, unreach: 'U', vrf: a.vrf, srcIp: pkt.dst, ...(ctx.isp ? { ttl: initTtl(net, pkt.dst) - ctx.isp.hops.length - 1 } : {}), pkt: { ...pkt } }, fromId);
         if (back.ok) res.unr = { code: 'U', from: back.srcIp, dev: a.dev, rttl: back.ttl };
+      }
+    } else if (pkt.proto === 'tcp') {
+      // RST 是真的封包：對方的核心回 RST, ACK，沿著回程的路走回來 —— 路上的 ACL（established 比對得到）、NAT、防火牆的連線表照樣算。
+      // 回得來，用戶端才知道「被拒絕」（Connection refused）；回不來的話它什麼都沒收到，只能一直重送 SYN 到逾時
+      const who = state.devices[a.dev];
+      const rst = { proto: 'tcp', src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport, ttl: initTtl(who, pkt.dst) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, rst: true };
+      ctx.log.push({ dev: a.dev, kind: 'rx', text: `那個埠不接受連線，回覆 ${pktDesc(rst)}：重設這條連線` });
+      const b = forward(state, ctx, a.dev, rst);
+      if (b.ok && b.dev === fromId && rst.src === spec.dst) {
+        res.rst = true;
+        res.responder = a.dev;
+        ctx.rttl = rst.ttl;
+        ctx.log.push({ dev: fromId, kind: 'drop', text: `收到 ${fmtIp(spec.dst)} 的 RST：連線被拒絕 (Connection refused)。封包到得了那一台，只是那個埠不接受連線` });
+      } else {
+        // 用戶端沒有收到 RST：不知道被拒絕
+        const lost = !b.ok ? b.reason : b.dev !== fromId ? `被送到 ${state.devices[b.dev].name}，不是 ${src.name}` : `來源是 ${fmtIp(rst.src)}，不是當初連的 ${fmtIp(spec.dst)}（回程沒有經過做 NAT 的那台設備），${src.name} 不認得`;
+        if (b.ok) ctx.log.push({ dev: b.dev, kind: 'drop', text: `RST ${lost}` });
+        delete res.closed;
+        Object.assign(res, { phase: 'reply', failDev: b.dev, responder: a.dev, rstLost: true, reason: `${a.reason.replace(/（連線被拒絕）$/, '')}，它回了 RST，但是 RST 沒有回到 ${src.name}：${lost}。${src.name} 什麼都沒收到，只能等到逾時` });
       }
     }
     return done(res);
@@ -233,10 +260,18 @@ function transactInner(state, fromId, spec) {
       reason = `${src.name} 的 VPN 沒有連上（${v.why}），所以封包沒有走加密通道`;
       ctx.log.push({ dev: fromId, kind: 'drop', text: reason });
     }
-    const res = { ok: false, reason, failDev: a.dev, phase: 'request', ...(a.l2 ? { silent: true } : {}) }; // silent：被第二層的設備默默丟掉，沒有任何回應
+    // silent：被第二層的設備默默丟掉，沒有任何回應；failCode：為什麼丟掉（'A' ACL、'H' 問不到下一站的 MAC、'N' 沒有路由）；reset：TCP 連線建立之後馬上被對方重設
+    const fc = dropCode(a.reason);
+    const res = { ok: false, reason, failDev: a.dev, phase: 'request', ...(a.l2 ? { silent: true } : {}), ...(fc ? { failCode: fc } : {}), ...(a.reset ? { reset: true } : {}) };
     // 路由器丟掉轉送中的封包時回的 ICMP Destination Unreachable：真的送回來了，來源才會知道（ping 的 U、Destination Host Unreachable）
-    const un = unreachWould(state, fromId, { ...res, l3: ctx.l3 });
-    if (un && limited(un.dev)) res.limited = true;
+    const un = unreachWould(state, fromId, { ...res, l3: ctx.l3, rxIf: a.rxIf });
+    if (un && un.muted) {
+      // 介面上的 no ip unreachables：路由器照樣丟掉封包，只是不告訴來源 —— ping 看到的是逾時，TCP 要等到重送的次數用完
+      res.muted = true;
+      const note = `${state.devices[un.dev].name} 的 ${un.muted.label} 設了 no ip unreachables：不回 ICMP Destination Unreachable，${src.name} 什麼都收不到，只能等到逾時`;
+      ctx.log.push({ dev: un.dev, kind: 'info', text: note });
+      res.reason += '。' + note;
+    } else if (un && limited(un.dev)) res.limited = true;
     else if (un) {
       const back = icmpBack(state, ctx, { at: un.dev, unreach: un.code, vrf: a.vrf, pkt: { ...pkt } }, fromId);
       if (back.ok) res.unr = { code: un.code, from: back.srcIp, dev: un.dev, rttl: back.ttl };
@@ -291,3 +326,26 @@ function transactInner(state, fromId, spec) {
   ctx.log.push({ dev: fromId, kind: 'ok', text: '收到回應，連線成功' });
   return done({ ok: true, responder: a.dev, srcIp, seenSrc });
 }
+
+/**
+ * TCP 連不上的時候，Linux 的 connect() 回哪一個 errno（r 是 transact / transact6 的結果，fromId 是用戶端，v6：是不是 IPv6）：
+ *  'refused'：收到對方的 RST（ECONNREFUSED）
+ *  'netunreach'：自己就沒有往那裡的路由，或收到 ICMP network unreachable / ICMPv6 no route（ENETUNREACH）
+ *  'hostunreach'：自己問不到下一站的 MAC，或收到 ICMP host unreachable、administratively prohibited（code 13）/ ICMPv6 address unreachable（EHOSTUNREACH）
+ *  'denied'：收到 ICMPv6 administratively prohibited（EACCES；IPv4 的 code 13 是 EHOSTUNREACH）
+ *  'reset'：連線建立之後馬上被對方重設（ECONNRESET）
+ *  'timeout'：什麼都沒收到，SYN 重送到放棄（ETIMEDOUT）
+ * 用戶端只看得到「自己收到了什麼」：封包在路上被丟掉、對方的 RST 或路由器的 ICMP 錯誤送不回來，結果都是逾時
+ */
+export function connErrno(r, fromId, v6 = false) {
+  if (!r || r.ok) return null;
+  if (r.rst) return 'refused';
+  if (r.reset) return 'reset';
+  const u = r.unr, mine = r.failDev === fromId && r.phase === 'request';
+  if ((u && u.code === 'N') || (mine && r.failCode === 'N')) return 'netunreach';
+  if ((u && u.code === 'H') || (mine && r.failCode === 'H')) return 'hostunreach';
+  if (u && u.code === 'A') return v6 ? 'denied' : 'hostunreach';
+  return 'timeout';
+}
+/** errno 的文字（strerror） */
+export const CONN_ERR = { refused: 'Connection refused', netunreach: 'Network is unreachable', hostunreach: 'No route to host', denied: 'Permission denied', reset: 'Connection reset by peer', timeout: 'Connection timed out' };

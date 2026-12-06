@@ -7,7 +7,7 @@ import { parseYaml, yamlErrorText, YamlError } from './yaml.js';
 import { remoteOpen, remoteLogin, remoteSend, remoteClose } from './remote.js';
 import { iosSession, runningConfig, isIos, IOS_XE, hostName, saveStartup, iosDirty } from './ios.js';
 import { parseIp, parseMask, fmtMask, parseCidr } from './ip.js';
-import { recompute, advance } from './sim.js';
+import { recompute, advance, connErrno } from './sim.js';
 import { CATALOG, defaultPortMode } from './model.js';
 import { ensureFlash } from './files.js';
 import { vtyRows, longIf } from './ops.js';
@@ -282,7 +282,7 @@ export class Conn {
     const o = remoteOpen(st, this.from, 'ssh', ip, user || 'root');
     this.res = o.res;
     if (!o.ok) {
-      const refused = o.refused || /連線被拒絕|沒有開啟|沒有開放|不在.*允許|SSH 沒有啟用/.test(o.reason || '');
+      const refused = o.refused || connErrno(o.res, this.from) === 'refused'; // 收到對方的 RST 才是 Connection refused；封包被丟掉、RST 回不來都是逾時
       return { unreachable: `ssh connection failed: ssh connect failed: ${refused ? 'Connection refused' : `Timeout connecting to ${String(v.ansible_host ?? this.host)}`}`, hint: o.reason };
     }
     if (o.open) { this.conn = o.conn; } else {

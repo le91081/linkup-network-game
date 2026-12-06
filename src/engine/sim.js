@@ -59,7 +59,7 @@ export { DEFAULT_LEASE, dhcpRelease, dhcpRenew, dhcpTrace, lookupRoute, ospfOn, 
 export { IKE_TIME, P1, P2, ikeVer, pskOf, saInfo } from './sim/tunnels.js';
 export { GRE_OVERHEAD, MODE_TEXT, NHRP_HOLD, isTun, nhrpCache, tunMode, tunOverhead } from './sim/gre.js';
 export { SERVICE_NAMES, accessOf, buildWave, clearSessions, forward, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
-export { closeFlow, flowSend, transact } from './sim/transact.js';
+export { CONN_ERR, closeFlow, connErrno, flowSend, transact } from './sim/transact.js';
 export { dnsQuery, dualStack, resolveName, dnsXferTick, dnsSoa, dnsAxfr } from './sim/resolve.js';
 import { dnsXferTick } from './sim/resolve.js';
 export { evaluate, runObjective } from './sim/objectives.js';

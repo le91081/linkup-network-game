@@ -10,7 +10,7 @@
 //   Cisco-IOS-XE-native:native/vlan                   GET、PATCH、POST（交換器）
 //   Cisco-IOS-XE-native:native/ip/route               GET（靜態路由）
 import { parseIp, fmtIp, fmtMask, parseMask } from './ip.js';
-import { transact } from './sim.js';
+import { transact, connErrno, CONN_ERR } from './sim.js';
 import { IOS_XE } from './ios.js';
 import { logEvent, localUsers } from './ops.js';
 import { CATALOG, newIface } from './model.js';
@@ -263,7 +263,7 @@ export function netconf(state, fromId, req) {
   const ip = parseIp(req.host || ''), port = +(req.port || 830), op = req.op || 'hello';
   if (ip == null) return { ok: false, error: '要指定設備的 IP（--host）' };
   const res = transact(state, fromId, { proto: 'tcp', dst: ip, dport: port, quiet: !!req.quiet });
-  if (!res.ok) return { ok: false, error: `ssh: connect to host ${fmtIp(ip)} port ${port}: ${/沒有啟用|拒絕|沒有開啟|沒有在/.test(res.reason) ? 'Connection refused' : 'Connection timed out'}`, why: res.reason, res };
+  if (!res.ok) return { ok: false, error: `ssh: connect to host ${fmtIp(ip)} port ${port}: ${CONN_ERR[connErrno(res, fromId)]}`, why: res.reason, res };
   const d = state.devices[res.responder];
   if (!d.mgmt || !IOS_XE.has(d.model)) return { ok: false, error: `${d.name} 不支援 NETCONF（不是 IOS XE）`, res, dev: d.id };
   if (!localUsers(d.mgmt).some((u) => u.user === (req.user || '') && u.pass === (req.pass || ''))) return { ok: false, error: 'ncclient.transport.errors.AuthenticationError: AuthenticationException(\'Authentication failed.\')', why: 'NETCONF 走 SSH，用 username … privilege 15 建立的帳號登入', res, dev: d.id };

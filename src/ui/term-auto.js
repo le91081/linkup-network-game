@@ -77,7 +77,7 @@ export function curlApi(app, dev, line, print) {
       print('More details here: https://curl.se/docs/sslcerts.html', 'dim');
       print('  ↳ 設備的 HTTPS 憑證是它自己簽的。實驗環境可以加 -k（--insecure）略過驗證；正式環境應該讓設備用公司 CA 簽的憑證。', 'hint');
     } else if (/URL 的格式/.test(res.error)) print(`curl: (3) URL rejected: ${res.error}`, 'bad');
-    else { print(`curl: (7) Failed to connect to ${host} port 443 after ${10 + Math.floor(Math.random() * 20)} ms: ${/拒絕|沒有開啟/.test(res.error) ? 'Connection refused' : "Couldn't connect to server"}`, 'bad'); print('  ↳ ' + res.error.replace(/^連不上 [^：]+：/, ''), 'hint'); }
+    else { print(`curl: (7) Failed to connect to ${host} port 443 after ${10 + Math.floor(Math.random() * 20)} ms: ${res.res && res.res.rst ? 'Connection refused' : "Couldn't connect to server"}`, 'bad'); print('  ↳ ' + res.error.replace(/^連不上 [^：]+：/, ''), 'hint'); }
     return;
   }
   if (verbose) {

@@ -472,7 +472,7 @@ function deliver6(dev, pkt) {
   return `${dev.name} 沒有在 ${pkt.proto.toUpperCase()}/${pkt.dport} 提供服務（連線被拒絕）`;
 }
 
-const desc6 = (p) => (p.err ? `ICMPv6 ${ERR6[p.err.k].name}` : p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
+const desc6 = (p) => (p.err ? `ICMPv6 ${ERR6[p.err.k].name}` : p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
   + `　${fmtIp6(p.src)} → ${fmtIp6(p.dst)}`;
 
 function forward6(state, ctx, startId, pkt) {
@@ -607,8 +607,8 @@ function forward6(state, ctx, startId, pkt) {
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
       frame: { v6: true, smac: r.iface.rt.mac, dmac: tmac, tags: [...new Set(tgt.path.map((h) => h.tag).filter((t) => t != null))], src6: fmtIp6(pkt.src), dst6: fmtIp6(pkt.dst), hl: pkt.hl,
         proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply, id: pkt.id, wifi: tgt.path.some((h) => h.wifi), len: len6(pkt), ...(pkt.err ? { err: pkt.err } : {}),
-        ...(pkt.ack ? { ack: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.mss && !pkt.ack ? { mss: pkt.mss } : {}), ...(pkt.frag && len6(pkt) > pkt.frag ? { frag: pkt.frag, pieces: fragCount6(len6(pkt), pkt.frag) } : {}) } });
-    for (const h of tgt.path) ctx.hops.push({ ...h, reply: pkt.reply, proto: pkt.proto === 'icmp' ? 'icmp6' : pkt.proto, ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.err ? { err: pkt.err.type } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.bulk ? { bulk: true } : {}) });
+        ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.mss && !pkt.ack ? { mss: pkt.mss } : {}), ...(pkt.frag && len6(pkt) > pkt.frag ? { frag: pkt.frag, pieces: fragCount6(len6(pkt), pkt.frag) } : {}) } });
+    for (const h of tgt.path) ctx.hops.push({ ...h, reply: pkt.reply, proto: pkt.proto === 'icmp' ? 'icmp6' : pkt.proto, ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.err ? { err: pkt.err.type } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.bulk ? { bulk: true } : {}) });
     if (!ctx.quiet) {
       // 線路上真的有訊框：沿路的交換器學到來源 MAC，介面的計數器、封包擷取、SPAN 都看得到
       learnPath(state, tgt.path, r.iface.rt.mac);
@@ -724,11 +724,17 @@ export function pmtuMaintain(state) {
  */
 function icmpError6(state, ctx, fromId, req, a) {
   const fd = state.devices[a.dev], e = ERR6[a.code], inIf = a.inIf;
-  delete ctx.errLost;
+  delete ctx.errLost; delete ctx.errMuted;
   if (!e || !fd || a.dev === fromId || !inIf || !inIf.rt || !inIf.rt.v6) return null;
   // Packet Too Big（不回的話大的封包永遠過不去）與 Time Exceeded，每一種會轉送的設備都回；Port Unreachable 是目的地自己回的（防火牆對自己的位址默默丟掉）；
   // 其他的錯誤，防火牆預設不回
   if (!(fd.kind === 'router' || fd.kind === 'l3switch' || fd.kind === 'internet' || a.code === 'P' || a.code === 'T' || (a.code === 'U' && fd.kind !== 'firewall'))) return null;
+  // 介面上的 no ipv6 unreachables：不回 Destination Unreachable（type 1 的每一種 code）。Packet Too Big（type 2）與 Time Exceeded（type 3）是別的類型，照樣回 —— IPv6 的 PMTUD 不會因為它變成黑洞
+  if (e.type === 'unreach' && inIf.unreach6 === false) {
+    ctx.errMuted = `${fd.name} 的 ${inIf.label} 設了 no ipv6 unreachables：不回 ICMPv6 Destination Unreachable，${state.devices[fromId].name} 什麼都收不到，只能等到逾時`;
+    ctx.log.push({ dev: fd.id, kind: 'info', text: ctx.errMuted });
+    return null;
+  }
   // 來源位址：封包進來的那個介面的全域位址（往來源的方向）；那個介面只有 link-local 的話，用這台設備別的全域位址
   const v = inIf.rt.v6, other = fd.ifaces.find((i) => i.rt && i.rt.v6 && i.rt.v6.addrs.length);
   // a.srcIp / a.name：業者骨幹裡的路由器（沒有自己的設備，由業者的閘道代送）
@@ -833,8 +839,9 @@ export function transact6(state, fromId, dst, spec = {}) {
       pmtuLearn(state, ctx, fromId, dst, unr.mtu);
       ctx.log.push({ dev: fromId, kind: 'info', text: `${src.name} 記下往 ${fmtIp6(dst)} 的路徑 MTU 是 ${unr.mtu}（${PMTU6_EXPIRES / 60} 分鐘內有效）：下一個封包它會自己先切小` });
     } else if (a.code === 'P' && ctx.errLost) reason += `；它回報的 ICMPv6 Packet Too Big 也送不回來（${ctx.errLost.reason}）`;
+    else if (ctx.errMuted) reason += '。' + ctx.errMuted;
     // ttlx：Hop Limit 在路上用完（traceroute 的探測封包就是要這樣；有沒有收到 Time Exceeded 看 unr）
-    return done({ ok: false, reason, failDev: a.dev, failCode: a.code, phase: 'request', ...(unr ? { unr } : {}), ...(a.code === 'T' ? { ttlx: true } : {}) });
+    return done({ ok: false, reason, failDev: a.dev, failCode: a.code, phase: 'request', ...(unr ? { unr } : {}), ...(a.code === 'T' ? { ttlx: true } : {}), ...(ctx.errMuted ? { muted: true } : {}) });
   }
   if (a.nat64) return done(nat64Trip(state, ctx, state.devices[a.dev], req, sport, from, fromId));
   const target = state.devices[a.dev];
@@ -859,9 +866,26 @@ export function transact6(state, fromId, dst, spec = {}) {
   const refuse = deliver6(target, req);
   if (refuse) {
     ctx.log.push({ dev: a.dev, kind: 'drop', text: refuse });
-    // closed：到了目的地，那個埠沒有程式在聽。TCP 是對方回 RST；UDP 是對方回 ICMPv6 Port Unreachable（traceroute 靠它知道到了）。防火牆對自己的位址默默丟掉
+    // closed：到了目的地，那個埠沒有程式在聽。TCP 是對方回 RST（rst：它真的回到來源了）；UDP 是對方回 ICMPv6 Port Unreachable（traceroute 靠它知道到了）。防火牆對自己的位址默默丟掉
     const unr = proto === 'udp' ? icmpError6(state, ctx, fromId, req, { dev: a.dev, code: 'U', inIf: a.rxIf, ...(ctx.isp ? { deep: ctx.isp.hops.length + 1 } : {}) }) : null;
-    return done({ ok: false, reason: refuse, failDev: a.dev, phase: 'request', responder: a.dev, rxIf: a.rxIf, ...(target.kind !== 'firewall' ? { closed: true } : {}), ...(unr ? { unr } : {}) });
+    const res = { ok: false, reason: refuse + (proto === 'udp' && ctx.errMuted ? '。' + ctx.errMuted : ''), failDev: a.dev, phase: 'request', responder: a.dev, rxIf: a.rxIf, ...(target.kind !== 'firewall' ? { closed: true } : {}), ...(unr ? { unr } : {}), ...(proto === 'udp' && ctx.errMuted ? { muted: true } : {}) };
+    if (proto === 'tcp' && res.closed) {
+      // RST 是真的封包：對方的核心回 RST, ACK，沿著回程的路走回來（路上的 ACL、鄰居探索照樣算）。回得來，用戶端才知道被拒絕；回不來就只能等到逾時
+      const rst = { src: dst, dst: from, hl: 64 - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, rst: true, proto, sport: req.dport, dport: sport };
+      ctx.log.push({ dev: a.dev, kind: 'rx', text: `那個埠不接受連線，回覆 ${desc6(rst)}：重設這條連線` });
+      const b = forward6(state, ctx, a.dev, rst);
+      if (b.ok && b.dev === fromId) {
+        res.rst = true;
+        res.rhl = rst.hl;
+        ctx.log.push({ dev: fromId, kind: 'drop', text: `收到 ${fmtIp6(dst)} 的 RST：連線被拒絕 (Connection refused)。封包到得了那一台，只是那個埠不接受連線` });
+      } else {
+        const lost = b.ok ? `被送到 ${state.devices[b.dev].name}，不是 ${src.name}` : b.reason;
+        if (b.ok) ctx.log.push({ dev: b.dev, kind: 'drop', text: `RST ${lost}` });
+        delete res.closed;
+        Object.assign(res, { phase: 'reply', failDev: b.dev, rstLost: true, reason: `${refuse.replace(/（連線被拒絕）$/, '')}，它回了 RST，但是 RST 沒有回到 ${src.name}：${lost}。${src.name} 什麼都沒收到，只能等到逾時` });
+      }
+    }
+    return done(res);
   }
   // 回應方從哪個介面回（Echo reply 和請求一樣大；SYN-ACK 帶著自己的 MSS）
   const peerIf = (lookup6(target, from, dst) || {}).iface || a.rxIf || null;

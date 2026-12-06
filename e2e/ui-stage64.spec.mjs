@@ -799,3 +799,61 @@ test('主機的 tracepath 與 mtr：tracepath 一站一站量出路徑 MTU（[LO
   await expect(out(page)).toContainText('中間的 ???（Loss 100%）：那一站不回 Time Exceeded');
   expect(await scan(page, '#panel', 'PC-1・終端機（往網際網路的 tracepath / mtr）')).toEqual([]);
 });
+
+test('TCP 連不上的原因：對方回的 RST 擷取得到（Connection refused）；被 ACL 擋掉、介面設了 no ip unreachables 是逾時，改回 ip unreachables 是 No route to host', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l176');
+  await pick(page, 'pc', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc', '終端機');
+  // 22 沒有開：伺服器回 RST，馬上知道
+  await typeCmd(page, 'telnet 10.2.2.80 22');
+  await expect(out(page)).toContainText('telnet: Unable to connect to remote host: Connection refused');
+  // 追蹤紀錄：RST 是真的封包，走回 PC；「封包檢視」是 RST + ACK
+  await expect(page.locator('.cl', { hasText: '那個埠不接受連線，回覆 TCP RST（來自埠 22）' })).toBeVisible();
+  await expect(page.locator('.cl', { hasText: '收到 10.2.2.80 的 RST：連線被拒絕 (Connection refused)' })).toBeVisible();
+  await page.locator('.cl.has-frame').last().click();
+  await expect(page.locator('.popover.frame')).toContainText('旗標 RST + ACK：那個埠不接受連線');
+  await page.keyboard.press('Escape');
+  // 3389 被 R1 的 ACL 擋掉，介面又設了 no ip unreachables：什麼都沒收到，等到逾時
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'telnet 10.2.2.80 3389');
+  await expect(out(page)).toContainText('telnet: Unable to connect to remote host: Connection timed out');
+  await expect(out(page)).toContainText('R1 的 Gi0/0/0 設了 no ip unreachables：不回 ICMP Destination Unreachable，PC 什麼都收不到');
+  await typeCmd(page, 'nc -zv 10.2.2.80 3389', 'curl http://10.2.2.80:3389/', 'nc -zv 10.2.2.80 22', 'curl http://10.2.2.80:8081/');
+  await expect(out(page)).toContainText('nc: connect to 10.2.2.80 (10.2.2.80) port 3389 (tcp) failed: Connection timed out');
+  await expect(out(page)).toContainText('curl: (28) Failed to connect to 10.2.2.80 port 3389 after 21032 ms: Timed out');
+  await expect(out(page)).toContainText('nc: connect to 10.2.2.80 (10.2.2.80) port 22 (tcp) failed: Connection refused');
+  await expect(out(page)).toContainText('curl: (7) Failed to connect to 10.2.2.80 port 8081: Connection refused');
+  expect(await scan(page, '#panel', 'PC・終端機（Connection refused / timed out）')).toEqual([]);
+  // R1：介面上是 never sent；改回預設
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'show ip interface GigabitEthernet0/0/0');
+  await expect(out(page)).toContainText('ICMP unreachables are never sent');
+  await typeCmd(page, 'configure terminal', 'interface GigabitEthernet0/0/0', 'ip unreachables', 'end', 'show ip interface GigabitEthernet0/0/0');
+  await expect(out(page)).toContainText('ICMP unreachables are always sent');
+  // R1 回 ICMP administratively prohibited：馬上就知道，訊息是 No route to host
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'clear', 'telnet 10.2.2.80 3389');
+  await expect(out(page)).toContainText('telnet: Unable to connect to remote host: No route to host');
+  await expect(out(page)).toContainText('10.1.1.1（R1）回了 ICMP Destination Unreachable，所以馬上就知道連不上，不用等到逾時');
+  await typeCmd(page, 'curl http://10.2.2.80:3389/', 'nc -zv 10.9.9.9 80', 'ssh admin@10.2.2.99');
+  await expect(out(page)).toContainText('curl: (7) Failed to connect to 10.2.2.80 port 3389: No route to host');
+  await expect(out(page)).toContainText('nc: connect to 10.9.9.9 (10.9.9.9) port 80 (tcp) failed: Network is unreachable');
+  await expect(out(page)).toContainText('ssh: connect to host 10.2.2.99 port 22: No route to host');
+  expect(await scan(page, '#panel', 'PC・終端機（No route to host）')).toEqual([]);
+  // 擷取：RST, ACK 那一列與它的細節；用旗標篩選
+  await pick(page, 'pc', '封包擷取');
+  const list = page.locator('#panel .cap-list'), det = page.locator('#panel .cap-detail');
+  const filter = page.locator('#panel input[placeholder^="篩選"]');
+  await filter.fill('tcp.flags.reset == 1');
+  // 兩次 telnet / nc 到 22、一次 curl 到 8081
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 3 個');
+  const row = list.locator('.cap-row', { hasText: /22 → \d+ \[RST, ACK\] Seq=1 Ack=1 Win=0 Len=0/ }).first();
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect(det).toContainText('RST, ACK（那個埠不接受連線');
+  await filter.fill('icmp.type == 3');
+  await expect(list.locator('.cap-row', { hasText: 'Destination unreachable (Communication administratively filtered)' }).first()).toBeVisible();
+  expect(await scan(page, '#panel', 'PC・封包擷取（RST）')).toEqual([]);
+});

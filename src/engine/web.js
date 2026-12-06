@@ -102,7 +102,7 @@ export function acmeRenew(state, server, transact, { dry = false } = {}) {
   const fail = (type, detail) => ({ ok: false, why: detail, lines: [...head, '', 'Certbot failed to authenticate some domains (authenticator: standalone). The Certificate Authority reported these problems:', `  Domain: ${a.domain}`, `  Type:   ${type}`, `  Detail: ${a.publicIp}: Fetching http://${a.domain}/.well-known/acme-challenge/kZb3yJ7p: ${detail}`, '', 'Hint: The Certificate Authority failed to download the challenge files from the temporary standalone webserver started by Certbot on port 80. Ensure that the listed domains point to this machine and that it can accept inbound connections from the internet.'] });
   if (!inet) return fail('dns', 'DNS problem: NXDOMAIN looking up A for ' + a.domain);
   const r = transact(state, inet.id, { proto: 'tcp', dst: parseIp(a.publicIp), dport: 80, srcIp: parseIp(inet.inet.client), quiet: true, bulk: false });
-  if (!r.ok) return fail('connection', /拒絕|沒有在/.test(r.reason || '') ? 'Connection refused' : 'Timeout during connect (likely firewall problem)');
+  if (!r.ok) return fail('connection', r.rst ? 'Connection refused' : 'Timeout during connect (likely firewall problem)');
   if (r.responder !== server.id) return fail('unauthorized', 'Invalid response from http://' + a.domain + '/.well-known/acme-challenge/kZb3yJ7p: 404（連到的是別台機器）');
   if (!dry) { server.web.cert = issueCert(state, { cn: a.domain, san: [a.domain], issuer: "Let's Encrypt R11", days: 90 }); server.web.chain = true; }
   return { ok: true, lines: [...head, '', dry ? 'Congratulations, all simulated renewals succeeded:' : 'Congratulations, all renewals succeeded:', `  /etc/letsencrypt/live/${a.domain}/fullchain.pem (success)`] };
