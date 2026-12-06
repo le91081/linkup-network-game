@@ -12783,5 +12783,125 @@ console.log('\n主機的 scp / sftp / tftp：家目錄的檔案、走 SSH 傳檔
   }
 }
 
+console.log('\nICMP 的錯誤訊息：往 Null0 的封包回 host unreachable（interface Null0 的 no ip unreachables）、NX-OS 的介面預設不回（ip unreachables、ip port-unreachable）');
+{
+  const { transact, connErrno } = await import('../src/engine/sim.js');
+  const { traceroute, tracepath } = await import('../src/engine/traceroute.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const { setCapture, captureOf, infoOf } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { pingStart, pingStep } = await import('../src/engine/pingjob.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mkCli = (st) => (id) => { const S = iosSession(() => st.devices[id], () => st); const f = (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; f.S = S; return f; };
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  const pinger = (st, from) => (dst) => pingStep(st, pingStart(st, from, { fam: 4, dst: parseIp(dst), name: dst, count: 1 })).lines.map((l) => l.t).join('\n');
+
+  // ── IOS：PC-1（10.1.0.50）— R1 — R2 — PC-2。R1 加一條丟棄路由 10.9.9.0/24 → Null0 ──
+  {
+    const s = fresh('l35'), r1 = mkCli(s)('r1'), ping = pinger(s, 'pc1'), far = parseIp('10.9.9.9');
+    const T = (dst = far) => transact(s, 'pc1', { proto: 'tcp', dst, dport: 80 });
+    const errs = () => captureOf(s, 'pc1').frames.filter((f) => f.icmpErr);
+    const n = T();
+    ok(n.unr && n.unr.code === 'N' && connErrno(n, 'pc1') === 'netunreach', '還沒有丟棄路由：R1 沒有往那裡的路，回的是 network unreachable（Network is unreachable）');
+    r1('enable', 'debug ip icmp', 'configure terminal', 'ip route 10.9.9.0 255.255.255.0 Null0', 'end'); settle(s);
+    setCapture(s, 'pc1', true);
+    const a = T(), p = ping('10.9.9.9');
+    ok(!a.ok && a.failDev === 'r1' && a.unr && a.unr.code === 'H' && fmtIp(a.unr.from) === '10.1.0.1' && a.unr.dev === 'r1' && !a.muted && connErrno(a, 'pc1') === 'hostunreach'
+      && /10\.9\.9\.0\/24 → Null0（靜態的丟棄路由），封包在這裡丟掉$/.test(a.reason) && a.log.some((l) => l.dev === 'r1' && /回報 ICMP Destination Unreachable（type 3 code 1，host unreachable）給 10\.1\.0\.50/.test(l.text)),
+      'ip route … Null0：R1 丟掉封包，並回 ICMP host unreachable（type 3 code 1）給來源 —— TCP 馬上是 No route to host');
+    ok(/^From 10\.1\.0\.1 icmp_seq=1 Destination Host Unreachable$/m.test(p) && errs().length === 2 && errs()[0].code === 1 && infoOf(errs()[0]) === 'Destination unreachable (Host unreachable)' && frameBytes(errs()[0])[35] === 1
+      && /ICMP: dst \(10\.9\.9\.9\) host unreachable sent to 10\.1\.0\.50/.test(r1('show logging')),
+      'ping 看到 From 10.1.0.1 … Destination Host Unreachable；擷取與 pcap 是 code 1；debug ip icmp 記下 host unreachable sent to …');
+    setCapture(s, 'pc1', false);
+    const t = traceroute(s, 'pc1', { dst: far }), last = t.rows[t.rows.length - 1];
+    ok(!t.reached && t.rows.length === 2 && fmtIp(t.rows[0].probes[0].from) === '10.1.0.1' && !t.rows[0].probes[0].code && last.probes[0].code === 'H' && fmtIp(last.probes[0].from) === '10.1.0.1' && last.probes[1].from == null && last.probes[2].code === 'H',
+      'traceroute：第一站是 R1（Time Exceeded），第二站還是它，回的是 !H（緊接著的那一個被 ICMP 的速率限制擋掉：!H * !H）');
+    // interface Null0：底下只有 ip unreachables 可以設
+    r1('configure terminal', 'interface Null0');
+    ok(r1.S.mode === 'null0' && /Invalid input/.test(r1('ip address 1.1.1.1 255.255.255.0')) && /Invalid input/.test(r1('shutdown')) && r1.S.mode === 'null0',
+      'interface Null0 進得去（提示字元是 config-if）；底下不能設位址、也不能 shutdown');
+    r1('no ip unreachables', 'end');
+    const b = T(), p2 = ping('10.9.9.9');
+    ok(!b.ok && b.failDev === 'r1' && !b.unr && b.muted && connErrno(b, 'pc1') === 'timeout' && /R1 的 Null0 設了 no ip unreachables：不回 ICMP Destination Unreachable，PC-1 什麼都收不到/.test(b.reason) && !/^From /m.test(p2),
+      'interface Null0 → no ip unreachables：默默丟掉，ping 與 TCP 都只能等到逾時；原因裡寫出是 Null0 的設定');
+    ok(/\ninterface Null0\n no ip unreachables\n!\n/.test(r1('show running-config')) && T(parseIp('203.0.113.9')).unr.code === 'N',
+      'running-config 多了 interface Null0 / no ip unreachables；它只管被丟棄路由丟掉的封包，沒有路由的照樣回 network unreachable');
+    ok(/^Null0 is up, line protocol is up ?$/m.test(r1('show interfaces Null0')) && /現在是 no ip unreachables，被丟棄路由丟掉的封包不回 ICMP/.test(r1('show interfaces Null0')) && /^ {2}Internet protocol processing disabled$/m.test(r1('show ip interface Null0'))
+      && /interface Null0\n no ip unreachables\nend/.test(r1('show running-config interface Null0')),
+      'show interfaces Null0：永遠是 up；show ip interface Null0：沒有位址；show running-config interface Null0 看得到那一行');
+    r1('configure terminal', 'interface null 0', 'ip unreachables', 'exit', 'interface GigabitEthernet0/0/0', 'no ip unreachables', 'end');
+    const c = T(), c2 = T(parseIp('203.0.113.9'));
+    ok(c.unr && c.unr.code === 'H' && !c.muted && !c2.unr && c2.muted && /R1 的 Gi0\/0\/0 設了 no ip unreachables/.test(c2.reason) && !/interface Null0/.test(r1('show running-config')),
+      'ip unreachables 改回預設之後 running-config 沒有 interface Null0；往 Null0 的看的是 Null0 自己的設定：封包進來的介面設了 no ip unreachables，沒有路由的不回了，往 Null0 的照樣回');
+    ok(/ip port-unreachable 是 NX-OS 的指令/.test(r1('configure terminal', 'interface GigabitEthernet0/0/0', 'ip port-unreachable')), 'IOS 沒有 ip port-unreachable 這個指令（Port Unreachable 跟著 ip unreachables）');
+  }
+
+  // ── 彙總自動產生的丟棄路由（OSPF 的 area range）也一樣 ──
+  {
+    const s = fresh('l49');
+    const r = transact(s, 'pchq', { proto: 'tcp', dst: parseIp('10.10.9.9'), dport: 80 });
+    ok(!r.ok && r.failDev === 'dist' && r.unr && r.unr.code === 'H' && fmtIp(r.unr.from) === '10.0.1.2' && /10\.10\.0\.0\/16 → Null0（彙總自動產生的丟棄路由/.test(r.reason) && connErrno(r, 'pchq') === 'hostunreach',
+      '彙總範圍裡不存在的網段：ABR 的丟棄路由丟掉，回 host unreachable（來源是封包進來的那個介面）');
+  }
+
+  // ── NX-OS：web-1（10.10.100.11）— Core（Nexus：Vlan100 / Vlan200）— db-1（10.10.200.11）──
+  {
+    const s = fresh('l11'), core = mkCli(s)('core'), ping = pinger(s, 'web-1'), db = parseIp('10.10.200.11'), me = parseIp('10.10.100.1');
+    const T = (dst, dport = 80) => transact(s, 'web-1', { proto: 'tcp', dst: parseIp(dst), dport });
+    const U = () => transact(s, 'web-1', { proto: 'udp', dst: me, dport: 33434 });
+    const big = () => transact(s, 'web-1', { proto: 'tcp', dst: db, dport: 3306, bulk: 'up' });
+    core('enable');
+    const a = T('10.9.9.9'), p = ping('10.9.9.9'), u = U();
+    ok(!a.ok && a.failDev === 'core' && !a.unr && a.muted && connErrno(a, 'web-1') === 'timeout' && !/^From /m.test(p)
+      && /Core 的 Vlan100 沒有設 ip unreachables（NX-OS 的介面預設不回這種 ICMP 錯誤訊息）：不回 ICMP Destination Unreachable，web-1 什麼都收不到/.test(a.reason),
+      'NX-OS 的預設：沒有路由的封包默默丟掉，ping 與 TCP 只能等到逾時；原因裡寫出 NX-OS 預設不回');
+    ok(!u.ok && u.closed && u.unr && u.unr.code === 'U' && fmtIp(u.unr.from) === '10.10.100.1' && !u.muted, 'NX-OS 的預設：打到它自己沒開的 UDP 埠，Port Unreachable 照樣回（ip port-unreachable 預設開著）');
+    const sh = core('show ip interface Vlan100');
+    ok(/^IP Interface Status for VRF "default"\(1\)$/m.test(sh) && /^Vlan100, Interface status: protocol-up\/link-up\/admin-up, iod: \d+,$/m.test(sh) && /^ {2}IP address: 10\.10\.100\.1, IP subnet: 10\.10\.100\.0\/24 /m.test(sh)
+      && /^ {2}IP icmp redirects: enabled$/m.test(sh) && /^ {2}IP icmp unreachables \(except port\): disabled$/m.test(sh) && /^ {2}IP icmp port-unreachable: enabled$/m.test(sh) && !/unreach/.test(core('show running-config interface Vlan100')),
+      'show ip interface 是 NX-OS 的格式：IP icmp unreachables (except port): disabled、IP icmp port-unreachable: enabled；running-config 沒有這兩行');
+    core('configure terminal', 'interface Vlan100', 'ip unreachables', 'end');
+    const b = T('10.9.9.9'), p2 = ping('10.9.9.9');
+    ok(b.unr && b.unr.code === 'N' && fmtIp(b.unr.from) === '10.10.100.1' && !b.muted && connErrno(b, 'web-1') === 'netunreach' && /^From 10\.10\.100\.1 icmp_seq=1 Destination Net Unreachable$/m.test(p2)
+      && /\n ip unreachables\n/.test(core('show running-config interface Vlan100')) && /IP icmp unreachables \(except port\): enabled/.test(core('show ip interface Vlan100')),
+      'ip unreachables：Core 回 network unreachable 了；running-config 有 ip unreachables，show ip interface 是 enabled');
+    core('configure terminal', 'interface Vlan100', 'no ip port-unreachable', 'end');
+    const u2 = U(), t0 = traceroute(s, 'web-1', { dst: me });
+    ok(!u2.unr && u2.muted && /Core 的 Vlan100 設了 no ip port-unreachable：不回 ICMP Port Unreachable/.test(u2.reason) && !t0.reached && /\n no ip port-unreachable\n/.test(core('show running-config interface Vlan100'))
+      && /IP icmp port-unreachable: disabled/.test(core('show ip interface Vlan100')),
+      'no ip port-unreachable：不回 Port Unreachable，traceroute 到 Nexus 自己變成 * * *；running-config 與 show ip interface 跟著變');
+    core('configure terminal', 'interface Vlan100', 'ip port-unreachable', 'no ip unreachables', 'end');
+    ok(!/unreach/.test(core('show running-config interface Vlan100')) && U().unr.code === 'U' && T('10.9.9.9').muted, '兩個都改回預設：running-config 那兩行不見了，行為也回到預設');
+    // PMTUD：Vlan200 的 MTU 改小
+    core('configure terminal', 'interface Vlan200', 'mtu 1400', 'end');
+    const m1 = big(), tp1 = tracepath(s, 'web-1', { dst: db });
+    ok(!m1.ok && m1.phase === 'data' && /PMTUD 黑洞/.test(m1.reason) && /Core 的 Vlan100 沒有設 ip unreachables（NX-OS 的介面預設不回這種 ICMP 錯誤訊息）：連「需要分段」這種 ICMP 錯誤訊息也不送/.test(m1.reason)
+      && tp1.stuck && !tp1.reached && !tp1.rows.some((x) => x.pmtu === 1400),
+      'NX-OS 的預設連「需要分段」也不回：中間的 MTU 變小，TCP 的大封包就是 PMTUD 黑洞，tracepath 量不到路徑 MTU');
+    core('configure terminal', 'interface Vlan100', 'ip unreachables', 'end');
+    const m2 = big(), tp2 = tracepath(s, 'web-1', { dst: db });
+    ok(m2.ok && m2.mss === 1360 && tp2.reached && tp2.rows.some((x) => x.pmtu === 1400), '封包進來的那個介面設了 ip unreachables：Core 回「需要分段」，TCP 把 MSS 改成 1360，tracepath 量得到 1400');
+    core('configure terminal', 'interface Vlan100', 'no ip unreachables', 'interface Vlan200', 'no mtu', 'end');
+    const t1 = traceroute(s, 'web-1', { dst: db }), t2 = traceroute(s, 'web-1', { dst: me });
+    ok(t1.reached && t1.rows.length === 2 && fmtIp(t1.rows[0].probes[0].from) === '10.10.100.1' && t2.reached && t2.rows.length === 1,
+      'traceroute 不受影響：經過 Nexus 的那一站靠 Time Exceeded，到 Nexus 自己靠 Port Unreachable');
+    // 被 ACL 擋掉
+    core('configure terminal', 'ip access-list extended NODB', 'deny tcp any any eq 3306', 'permit ip any any', 'interface Vlan100', 'ip access-group NODB in', 'end');
+    const c1 = T('10.10.200.11', 3306);
+    core('configure terminal', 'interface Vlan100', 'ip unreachables', 'end');
+    const c2 = T('10.10.200.11', 3306);
+    ok(!c1.unr && c1.muted && c1.failDev === 'core' && connErrno(c1, 'web-1') === 'timeout' && c2.unr && c2.unr.code === 'A' && connErrno(c2, 'web-1') === 'hostunreach',
+      '被 Nexus 的 ACL 擋掉：預設是逾時；設了 ip unreachables 才回 administratively prohibited（No route to host）');
+    // Null0：NX-OS 在硬體裡丟掉，設了 ip unreachables 也不回
+    core('configure terminal', 'ip route 10.9.9.0 255.255.255.0 Null0', 'end'); settle(s);
+    const z = T('10.9.9.9');
+    ok(!z.ok && z.failDev === 'core' && !z.unr && !z.muted && connErrno(z, 'web-1') === 'timeout' && /→ Null0（靜態的丟棄路由），封包在這裡丟掉（NX-OS 往 Null0 的封包在硬體裡直接丟掉，不回 ICMP）$/.test(z.reason)
+      && /% Invalid interface format/.test(core('configure terminal', 'interface Null0')) && core.S.mode === 'config',
+      'NX-OS 往 Null0 的封包：介面設了 ip unreachables 也不回 ICMP；沒有 interface Null0 可以設');
+  }
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

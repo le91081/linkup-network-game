@@ -27,6 +27,7 @@ export const DEEP_ROUTING = {
       p: [
         '下一站不是直連的位址時（BGP 最常見），路由器要再查一次路由表找出「往下一站怎麼走」。查不到，那條路就不能用；查到的結果剛好是預設路由，在某些情況下也不算數（BGP 預設不接受用預設路由解析下一站的 iBGP 路徑）。',
         'Null0 是一個永遠 up、把封包直接丟掉的介面。彙總路由常常會自動帶一條「彙總 → Null0」的路：彙總範圍裡真的存在的小網段有更長的前綴會贏；不存在的小網段落到 Null0 被丟掉，而不是順著預設路由送出去再被送回來，形成迴圈。',
+        'Null0 丟掉封包的時候，IOS 預設還會回一個 ICMP host unreachable 給來源（ping 看到 U、traceroute 是 !H、Linux 的 TCP 馬上顯示 No route to host）。拿 Null0 擋攻擊流量的時候不要它回 —— 不然路由器得替每一個被丟掉的封包回一個 ICMP，也等於告訴對方「這裡有一條黑洞」：在 interface Null0 底下設 no ip unreachables（Null0 底下能設的就只有這個）。NX-OS 往 Null0 的封包在硬體裡直接丟掉，本來就不回。',
       ],
       note: '看到 traceroute 在兩台路由器之間來回跳，先想兩件事：有沒有彙總卻少了 Null0 的丟棄路由、兩台的預設路由是不是互相指著對方。',
     },

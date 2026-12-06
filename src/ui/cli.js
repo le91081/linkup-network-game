@@ -1757,6 +1757,21 @@ function ipIfLines(st, d, i) {
   const rt = i.rt || {}, up = rt.link && !i.shut;
   const acl = (dir, k) => (i[k] && i[k].length ? aclName(i, dir) : null);
   const ins = acl('in', 'aclIn'), outs = acl('out', 'aclOut');
+  if (isNexus(d)) {
+    // NX-OS 的格式。ICMP unreachable 分兩行：Port Unreachable 預設開著，其他的（沒有路由、被 ACL 擋掉、需要分段）預設不回，要在介面上設 ip unreachables
+    const vrf = vrfOf(i) || 'default', vid = vrf === 'default' ? 1 : vrf === 'management' ? 2 : 3 + Object.keys(d.vrfs || {}).filter((k) => k !== 'management').sort().indexOf(vrf);
+    const name = i.bind.t === 'svi' ? 'Vlan' + i.bind.vlan : longIf(i.label), st3 = `${up ? 'protocol-up/link-up' : 'protocol-down/link-down'}/${i.shut ? 'admin-down' : 'admin-up'}`;
+    if (rt.ip == null) return [`IP Interface Status for VRF "${vrf}"(${vid})`, `${name}, Interface status: ${st3}, iod: ${d.ifaces.indexOf(i) + 2},`, '  IP is disabled'];
+    const mtu = ipMtu(st, d, i);
+    return [`IP Interface Status for VRF "${vrf}"(${vid})`, `${name}, Interface status: ${st3}, iod: ${d.ifaces.indexOf(i) + 2},`,
+      `  IP address: ${fmtIp(rt.ip)}, IP subnet: ${fmtIp(netOf(rt.ip, rt.bits))}/${rt.bits} route-preference: 0, tag: 0 `, '  IP broadcast address: 255.255.255.255', '  IP multicast groups locally joined: none',
+      `  IP MTU: ${mtu} bytes (using link MTU)`, '  IP primary address route-preference: 0, tag: 0', '  IP proxy ARP : disabled', '  IP Local Proxy ARP : disabled', `  IP multicast routing: ${i.pim ? 'enabled' : 'disabled'}`,
+      `  IP icmp redirects: ${i.redirects === false ? 'disabled' : 'enabled'}`, '  IP directed-broadcast: disabled ', `  IP Forwarding: ${i.ipFwd ? 'enabled' : 'disabled'} `,
+      `  IP icmp unreachables (except port): ${i.unreach === true ? 'enabled' : 'disabled'}`, `  IP icmp port-unreachable: ${i.portUnreach === false ? 'disabled' : 'enabled'}`,
+      '  IP unicast reverse path forwarding: none', '  IP load sharing: none ', '  IP interface statistics last reset: never',
+      ...(ins ? [`  IP inbound access list: ${ins}`] : []), ...(outs ? [`  IP outbound access list: ${outs}`] : []),
+      ...(i.unreach === true ? [] : ['', '（NX-OS 的介面預設不回 ICMP unreachable：封包太大又設了 DF 時來源收不到「需要分段」，PMTUD 會失效。要回的話在介面上設 ip unreachables）'])];
+  }
   return [`${longIf(i.label)} is ${i.shut ? 'administratively down' : up ? 'up' : 'down'}, line protocol is ${up ? 'up' : 'down'}`,
     ...(rt.ip != null ? [`  Internet address is ${fmtIp(rt.ip)}/${rt.bits}`, '  Broadcast address is 255.255.255.255'] : ['  Internet protocol processing disabled']),
     ...(rt.ip != null ? [
@@ -2763,6 +2778,16 @@ function showOrPing(app, devId, line, print) {
   }
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] && tok[1].length >= 3 && 'interfaces'.startsWith(tok[1]) && !(tok[2] && ['status', 'trunk', 'counters', 'switchport', 'transceiver'].some((w) => tok[2].length >= 2 && w.startsWith(tok[2])))) {
     const name = tok.slice(2).join('');
+    // Null0：永遠是 up 的丟棄介面（IOS）。被丟棄路由丟掉的封包走 CEF，不會算進這裡的計數器
+    if (/^null0$/i.test(name) && !isNexus(d) && (d.kind === 'router' || d.kind === 'l3switch')) {
+      ['Null0 is up, line protocol is up ', '  Hardware is Unknown', '  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 0 usec, ', '     reliability 255/255, txload 0/255, rxload 0/255', '  Encapsulation ARPA, loopback not set', '  Keepalive set (10 sec)',
+        '  Last input never, output never, output hang never', '  Last clearing of "show interface" counters never', '  Input queue: 0/75/0/0 (size/max/drops/flushes); Total output drops: 0', '  Queueing strategy: fifo', '  Output queue: 0/0 (size/max)',
+        '  5 minute input rate 0 bits/sec, 0 packets/sec', '  5 minute output rate 0 bits/sec, 0 packets/sec', '     0 packets input, 0 bytes, 0 no buffer', '     Received 0 broadcasts (0 IP multicasts)', '     0 runts, 0 giants, 0 throttles ',
+        '     0 input errors, 0 CRC, 0 frame, 0 overrun, 0 ignored, 0 abort', '     0 packets output, 0 bytes, 0 underruns', '     0 output errors, 0 collisions, 0 interface resets', '     0 unknown protocol drops', '     0 output buffer failures, 0 output buffers swapped out',
+        `（Null0 永遠是 up，底下只能設 ip unreachables${d.null0Unreach === false ? '：現在是 no ip unreachables，被丟棄路由丟掉的封包不回 ICMP' : '：現在是預設值，被丟棄路由丟掉的封包會回 ICMP host unreachable 給來源'}。封包是在 CEF 裡丟掉的，不會算進這裡的計數器）`,
+      ].forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
+      return true;
+    }
     const tu = name ? tunByName(d, name) : undefined;
     if (tu !== undefined) {
       if (!tu) { print(`% 找不到介面「${tok.slice(2).join(' ')}」`, 'warn'); return true; }
@@ -2800,6 +2825,8 @@ function showOrPing(app, devId, line, print) {
   }
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] === 'ip' && (tok[2] || '').length >= 3 && 'interface'.startsWith(tok[2]) && tok[3] && !'brief'.startsWith(tok[3])) {
     const name = tok.slice(3).join('');
+    // Null0 沒有位址
+    if (/^null0$/i.test(name) && !isNexus(d) && (d.kind === 'router' || d.kind === 'l3switch')) { print('Null0 is up, line protocol is up', 'pre'); print('  Internet protocol processing disabled', 'pre'); return true; }
     const lo = name.match(/^lo[a-z]*(\d+)$/i), vl = name.match(/^vl[a-z]*(\d+)$/i);
     const i = lo ? d.ifaces.find((x) => isLoopback(x) && x.bind.n === +lo[1]) : vl ? d.ifaces.find((x) => x.bind.t === 'svi' && x.bind.vlan === +vl[1])
       : (() => { const p = portByName(d, name.replace(/\.\d+$/, '')); const sub = name.match(/\.(\d+)$/); return p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port')); })();

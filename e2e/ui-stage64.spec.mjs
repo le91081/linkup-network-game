@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -1117,4 +1117,72 @@ test('主機的 scp / sftp / tftp：家目錄的檔案、主機金鑰與密碼�
   await expect(prompt).toContainText(':~$');
   await expect(out(page)).toContainText(/-rw-rw-r-- 1 user user +0 .* c4[.]cfg/);
   expect(await scan(page, '#panel', 'PC・終端機（scp / sftp / tftp）')).toEqual([]);
+});
+
+test('ICMP 的錯誤訊息：往 Null0 的封包 IOS 回 host unreachable（!H、No route to host），interface Null0 設了 no ip unreachables 就默默丟掉；Nexus 的介面預設不回，設了 ip unreachables 才回', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l35');
+  // R1 加一條丟棄路由
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'ip route 10.9.9.0 255.255.255.0 Null0', 'end', 'show ip route 10.9.9.9');
+  await expect(out(page)).toContainText('* directly connected, via Null0');
+  // IOS 丟掉之後回 host unreachable：ping、nc、traceroute 都馬上知道
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'ping -c 1 10.9.9.9');
+  await expect(out(page)).toContainText('From 10.1.0.1 icmp_seq=1 Destination Host Unreachable');
+  await expect(out(page)).toContainText('最符合的路由是 10.9.9.0/24 → Null0（靜態的丟棄路由），封包在這裡丟掉');
+  await typeCmd(page, 'nc -zv 10.9.9.9 80', 'traceroute 10.9.9.9');
+  await expect(out(page)).toContainText('nc: connect to 10.9.9.9 port 80 (tcp) failed: No route to host');
+  await expect(out(page)).toContainText('10.1.0.1（R1）回了 ICMP Destination Unreachable，所以馬上就知道連不上，不用等到逾時');
+  await expect(out(page)).toContainText(/ 2 {2}_gateway \(10\.1\.0\.1\) {2}[\d.]+ ms !H \* {2}[\d.]+ ms !H/);
+  await expect(out(page)).toContainText('!H：那一站找不到目的主機（host unreachable）');
+  expect(await scan(page, '#panel', 'PC-1・終端機（Null0 回 host unreachable）')).toEqual([]);
+  // interface Null0：底下只有 ip unreachables 可以設
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'configure terminal', 'interface Null0');
+  await expect(page.locator('#panel .prompt')).toHaveText('R1(config-if)#');
+  await typeCmd(page, 'shutdown');
+  await expect(out(page)).toContainText('不認識的指令「shutdown」');
+  await typeCmd(page, '?');
+  await expect(out(page)).toContainText('no ip unreachables   封包被丟棄路由丟掉時不回 ICMP host unreachable（預設會回）');
+  await typeCmd(page, 'no ip unreachables', 'end', 'show running-config interface Null0', 'show interfaces Null0', 'show ip interface Null0');
+  await expect(out(page)).toContainText(/interface Null0\s*no ip unreachables\s*end/);
+  await expect(out(page)).toContainText('Null0 is up, line protocol is up');
+  await expect(out(page)).toContainText('現在是 no ip unreachables，被丟棄路由丟掉的封包不回 ICMP');
+  await expect(out(page)).toContainText('Internet protocol processing disabled');
+  expect(await scan(page, '#panel', 'R1・CLI（interface Null0）')).toEqual([]);
+  // 默默丟掉：ping 沒有 From …，只有逾時
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'ping -c 1 10.9.9.9');
+  await expect(out(page)).toContainText('R1 的 Null0 設了 no ip unreachables：不回 ICMP Destination Unreachable，PC-1 什麼都收不到，只能等到逾時');
+  await expect(out(page)).toContainText('1 packets transmitted, 0 received, 100% packet loss');
+  await expect(out(page)).not.toContainText('Destination Host Unreachable');
+
+  // ── Nexus：介面預設不回 ICMP unreachable ──
+  await open(page, 'l11');
+  await pick(page, 'web-1', '終端機');
+  await typeCmd(page, 'ping -c 1 10.9.9.9');
+  await expect(out(page)).toContainText('Core 的 Vlan100 沒有設 ip unreachables（NX-OS 的介面預設不回這種 ICMP 錯誤訊息）：不回 ICMP Destination Unreachable，web-1 什麼都收不到，只能等到逾時');
+  await expect(out(page)).not.toContainText('From 10.10.100.1');
+  // traceroute 不受影響（Time Exceeded 照樣回）
+  await typeCmd(page, 'traceroute 10.10.200.11');
+  await expect(out(page)).toContainText(/ 1 {2}_gateway \(10\.10\.100\.1\)/);
+  await expect(out(page)).toContainText(/ 2 {2}10\.10\.200\.11 \(10\.10\.200\.11\)/);
+  // show ip interface 是 NX-OS 的格式
+  await pick(page, 'core', 'CLI');
+  await typeCmd(page, 'enable', 'show ip interface Vlan100');
+  await expect(out(page)).toContainText('IP Interface Status for VRF "default"(1)');
+  await expect(out(page)).toContainText('IP icmp unreachables (except port): disabled');
+  await expect(out(page)).toContainText('IP icmp port-unreachable: enabled');
+  await expect(out(page)).toContainText('NX-OS 的介面預設不回 ICMP unreachable');
+  await typeCmd(page, 'clear', 'configure terminal', 'interface Vlan100', 'ip unreachables', 'end', 'show running-config interface Vlan100', 'show ip interface Vlan100');
+  await expect(out(page)).toContainText(/ip address 10\.10\.100\.1\/24\s*ip unreachables\s*no shutdown/);
+  await expect(out(page)).toContainText('IP icmp unreachables (except port): enabled');
+  expect(await scan(page, '#panel', 'Core・CLI（NX-OS 的 show ip interface）')).toEqual([]);
+  // 設了 ip unreachables：馬上知道
+  await pick(page, 'web-1', '終端機');
+  await typeCmd(page, 'clear', 'ping -c 1 10.9.9.9', 'nc -zv 10.9.9.9 80');
+  await expect(out(page)).toContainText('From 10.10.100.1 icmp_seq=1 Destination Net Unreachable');
+  await expect(out(page)).toContainText('nc: connect to 10.9.9.9 port 80 (tcp) failed: Network is unreachable');
+  expect(await scan(page, '#panel', 'web-1・終端機（Nexus 設了 ip unreachables）')).toEqual([]);
 });

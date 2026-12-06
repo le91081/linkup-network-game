@@ -15,7 +15,7 @@ import { debugLog, longIf } from '../ops.js';
 import { dockerDeliver } from '../docker.js';
 import { fmtIp, isPrivate, parseIp, sameNet } from '../ip.js';
 import { aclRules } from '../policy.js';
-import { TR_OFF } from './core.js';
+import { NULL0, TR_OFF } from './core.js';
 import { PBR_HITS, PROTO_NUM, QUIET, cidrList, denyLog, fmtDur, hash, hit, ipLen, selMatch, sess, sessId, vrfOf, isVlanSw, isTrunk } from './core.js';
 import { answerMac, arpTtl, floodPorts, l2Explore, learnPath, learns, macAgeOf, macKnown, macTwin, reversed, staticStray } from './l2.js';
 import { arpSuppressed, evpnVrfWhy } from '../evpn.js';
@@ -678,7 +678,7 @@ export function forward(state, ctx, startId, pkt) {
             const reason = `${dev.name} 要把 ${ipLen(pkt)} 位元組的封包送進 VPN 通道「${tun.name}」：加密後多了 ${IPSEC_OVERHEAD} 位元組的標頭，會超過 ${wan ? wan.iface.label : 'WAN'} 的 MTU ${wm}（通道裡最多只能放 ${tm}）。封包設了 DF 不能分段，只好丟掉`;
             log.push({ dev: dev.id, kind: 'drop', text: reason });
             if (!inIf) return { ok: false, dev: dev.id, local: true, mtu: tm, reason };
-            return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: tm, vrf: vrfOf(inIf), pkt: { ...pkt }, ...(unreachMuted(inIf) ? { muted: inIf.label } : {}) } };
+            return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: tm, vrf: vrfOf(inIf), pkt: { ...pkt }, ...(unreachMuted(dev, inIf) ? { muted: inIf } : {}) } };
           }
           const n = Math.ceil((ipLen(pkt) - 20) / (tm - 20));
           log.push({ dev: dev.id, kind: 'info', text: `加密前先分段：${ipLen(pkt)} 位元組加上 IPsec 的標頭會超過 MTU ${wm}，先切成 ${n} 片（每片最多 ${tm}）再分別加密` });
@@ -746,7 +746,8 @@ export function forward(state, ctx, startId, pkt) {
       D('packet', `IP: s=${fmtIp(pkt.src)} (${inIf ? longIf(inIf.label) : 'local'}), d=${fmtIp(pkt.dst)} (Null0), len ${ipLen(pkt)}, discard`);
       // SD-Access 的 border：fabric 的 IP pool 是 LISP 裝的 Null0 路由，註冊過的端點才有 /32 的 map-cache
       if (route.sda) return drop(`${dev.name}：${fmtIp(pkt.dst)} 在 fabric 的 IP pool ${fmtIp(route.net)}/${route.bits} 裡，但 map-resolver 回的是 Negative Map-Reply —— 沒有任何 edge 註冊這個端點（control plane 上 show lisp site 看不到它），封包丟掉`);
-      return drop(`${dev.name}：往 ${fmtIp(pkt.dst)} 最符合的路由是 ${fmtIp(route.net)}/${route.bits} → Null0（${route.type === 'S' ? '靜態的丟棄路由' : '彙總自動產生的丟棄路由：彙總的範圍裡沒有這個位址更明確的路'}），封包在這裡丟掉`);
+      // null0：丟棄路由丟掉的 —— IOS 會回 ICMP host unreachable 給來源（見 unreachWould）
+      return { ...drop(`${dev.name}：往 ${fmtIp(pkt.dst)} 最符合的路由是 ${fmtIp(route.net)}/${route.bits} → Null0（${route.type === 'S' ? '靜態的丟棄路由' : '彙總自動產生的丟棄路由：彙總的範圍裡沒有這個位址更明確的路'}），封包在這裡丟掉${isNexus(dev) ? '（NX-OS 往 Null0 的封包在硬體裡直接丟掉，不回 ICMP）' : ''}`), null0: true };
     }
     if (route.mpls && !pkt.mpls) {
       const L = route.mpls, pe = state.devices[L.pe];
@@ -943,11 +944,11 @@ export function forward(state, ctx, startId, pkt) {
           pkt.len = m; // 自己送的 TCP 資料：作業系統知道自己的介面 MTU，一開始就送小一點
         } else if (pkt.df) {
           const reason = !inIf ? `封包 ${len} 位元組比 ${dev.name} 自己的 ${outIf.label} 的 MTU（${m}）還大，又設了 DF（不可分段）：在本機就送不出去`
-            : `${dev.name} 要從 ${outIf.label}（MTU ${m}）送出 ${len} 位元組的封包，但封包設了 DF（不可分段）：丟掉${unreachMuted(inIf) ? `。${inIf.label} 設了 no ip unreachables：不回報 ICMP「需要分段」，送的人不會知道要改小` : '，並回報 ICMP「需要分段」'}`;
+            : `${dev.name} 要從 ${outIf.label}（MTU ${m}）送出 ${len} 位元組的封包，但封包設了 DF（不可分段）：丟掉${unreachMuted(dev, inIf) ? `。${mutedIf(dev, inIf)}：不回報 ICMP「需要分段」，送的人不會知道要改小` : '，並回報 ICMP「需要分段」'}`;
           log.push({ dev: dev.id, kind: 'drop', text: reason });
           if (!inIf) return { ok: false, dev: dev.id, local: true, mtu: m, reason };
           // ICMP 回給「封包進來時」的來源：這一台自己剛做過 NAT 的話，要用轉換之前的位址（不然會回給自己的對外位址，送的人永遠收不到）
-          return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: m, vrf: vrfOf(inIf), pkt: { ...pkt, ...o }, ...(unreachMuted(inIf) ? { muted: inIf.label } : {}) } };
+          return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: m, vrf: vrfOf(inIf), pkt: { ...pkt, ...o }, ...(unreachMuted(dev, inIf) ? { muted: inIf } : {}) } };
         } else {
           const n = Math.ceil((len - 20) / (m - 20));
           log.push({ dev: dev.id, kind: 'info', text: `分段：${len} 位元組的封包超過 ${outIf.label} 的 MTU ${m}，切成 ${n} 片送出（到了目的地再組回來）` });
@@ -1255,20 +1256,35 @@ export const dropCode = (reason) => {
   return /ACL|access-list|拒絕了這個封包|隱含拒絕/.test(why) ? 'A' : /^ARP 沒有回應/.test(why) ? 'H' : /路由表裡(還)?沒有通往/.test(why) ? 'N' : null;
 };
 
-/** 這個介面設了 no ip unreachables：從它進來的封包被丟掉時，路由器不回 ICMP Destination Unreachable（包括「需要分段」） */
-export const unreachMuted = (iface) => !!iface && iface.unreach === false;
+/**
+ * 從這個介面進來的封包被丟掉時，這台設備不回 ICMP Destination Unreachable（沒有路由、問不到主機、被 ACL 擋掉、「需要分段」）。
+ * IOS 預設會回，介面上設了 no ip unreachables 才不回；NX-OS 反過來：介面預設不回，要設 ip unreachables 才回
+ */
+export const unreachMuted = (dev, iface) => !!iface && (isNexus(dev) ? iface.unreach !== true : iface.unreach === false);
+/**
+ * 打到這台設備自己沒開的 UDP 埠時，不回 ICMP Port Unreachable。IOS 和上面是同一個開關（no ip unreachables）；
+ * NX-OS 是另一個指令 ip port-unreachable，預設開著（traceroute 的最後一站靠它），no ip port-unreachable 才不回
+ */
+export const portUnreachMuted = (dev, iface) => !!iface && (isNexus(dev) ? iface.portUnreach === false : iface.unreach === false);
+/** 畫面上怎麼說「這個介面不回」：IOS 是有人設了 no ip unreachables；NX-OS 是預設就不回（沒有設 ip unreachables）。port：說的是 Port Unreachable */
+export const mutedIf = (dev, iface, port = false) => (!isNexus(dev) || iface.null0 ? `${iface.label} 設了 no ip unreachables`
+  : port ? `${iface.label} 設了 no ip port-unreachable` : `${iface.label} 沒有設 ip unreachables（NX-OS 的介面預設不回這種 ICMP 錯誤訊息）`);
+export const mutedWhy = (dev, iface, port = false) => `${dev.name} 的 ${mutedIf(dev, iface, port)}`;
 
 /**
  * 這一次失敗，丟掉封包的那台設備會不會回 ICMP Destination Unreachable：回傳 { code: 'A' | 'N' | 'H', from, dev } 或 null。
- * r.rxIf：封包是從哪個介面進到那台設備的 —— 那個介面設了 no ip unreachables 就不回（{ muted: 介面 }），錯誤訊息的來源位址也是它的位址
+ * r.rxIf：封包是從哪個介面進到那台設備的 —— 那個介面不回的話（IOS 的 no ip unreachables、NX-OS 沒有設 ip unreachables）是 { muted: 介面 }，錯誤訊息的來源位址也是它的位址。
+ * r.null0：封包被路由到 Null0（丟棄路由）。IOS 回 host unreachable（interface Null0 底下設了 no ip unreachables 才不回）；NX-OS 在硬體裡直接丟掉，什麼都不回
  */
 export function unreachWould(state, srcId, r) {
   if (!r || r.ok || r.phase === 'reply' || r.silent || !r.failDev || r.failDev === srcId) return null;
   const fd = state.devices[r.failDev];
   if (!fd || !(fd.kind === 'router' || fd.kind === 'l3switch')) return null; // FortiGate 預設不回 ICMP，直接丟掉
-  const code = dropCode(r.reason);
+  if (r.null0 && isNexus(fd)) return null;
+  const code = r.null0 ? 'H' : dropCode(r.reason);
   if (!code) return null;
-  if (unreachMuted(r.rxIf)) return { muted: r.rxIf, dev: fd.id };
+  // 往 Null0 的看的是 Null0 自己的設定（出口那個介面），和封包從哪個介面進來無關
+  if (r.null0 ? fd.null0Unreach === false : unreachMuted(fd, r.rxIf)) return { muted: r.null0 ? NULL0 : r.rxIf, dev: fd.id };
   const hop = (r.l3 || []).slice().reverse().find((x) => x.dev === fd.id && x.ip != null);
   const ip = r.rxIf && r.rxIf.rt && r.rxIf.rt.ip != null ? r.rxIf.rt.ip : hop ? hop.ip : (fd.ifaces.find((i) => i.rt && i.rt.ip != null) || { rt: {} }).rt.ip;
   return ip == null ? null : { code, from: ip, dev: fd.id };

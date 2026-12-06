@@ -194,7 +194,7 @@ const PROMPT = {
   ...NXL3_PROMPT,
   eigrp: '(config-router)#', eigrpn: '(config-router)#', eigrpaf: '(config-router-af)#', eigrpafif: '(config-router-af-interface)#', eigrptopo: '(config-router-af-topology)#', eigrp6: '(config-rtr)#', ripng: '(config-rtr)#', rip: '(config-router)#', trange: '(config-time-range)#', mstcfg: '(config-mst)#', keychain: '(config-keychain)#', kckey: '(config-keychain-key)#',
   zone: '(config-sec-zone)#', zpair: '(config-sec-zone-pair)#', icmap: '(config-cmap)#', ipmap: '(config-pmap)#', ipmapc: '(config-pmap-c)#',
-  exec: '#', config: '(config)#', if: '(config-if)#', vlan: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
+  exec: '#', config: '(config)#', if: '(config-if)#', null0: '(config-if)#', vlan: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
   nxbgpaf: '(config-router-af)#', nxbgpnbr: '(config-router-neighbor)#', nxbgpnbraf: '(config-router-neighbor-af)#', cplane: '(config-cp)#', eem: '(config-applet)#', line: '(config-line)#', tacacs: '(config-server-tacacs)#', acl: '(config-ext-nacl)#', acl6: '(config-ipv6-acl)#', stdacl: '(config-std-nacl)#', radius: '(config-radius-server)#',
   isakmp: '(config-isakmp)#', tset: '(cfg-crypto-trans)#', cmap: '(config-crypto-map)#', ipsecprof: '(ipsec-profile)#', flowrec: '(config-flow-record)#', flowexp: '(config-flow-exporter)#', flowmon: '(config-flow-monitor)#', pkitp: '(ca-trustpoint)#', pkichain: '(config-cert-chain)#', pkicert: '(config-pubkey)#',
   ikev2prop: '(config-ikev2-proposal)#', ikev2pol: '(config-ikev2-policy)#', ikev2kr: '(config-ikev2-keyring)#', ikev2peer: '(config-ikev2-keyring-peer)#', ikev2prof: '(config-ikev2-profile)#', track: '(config-track)#', vrfdef: '(config-vrf)#', vpcdom: '(config-vpc-domain)#', vrfctx: '(config-vrf)#', vrfaf: '(config-vrf-af)#', ipvrf: '(config-vrf)#', archive: '(config-archive)#', archlog: '(config-archive-log-cfg)#', ipsla: '(config-ip-sla)#', slaecho: '(config-ip-sla-echo)#', bgp: '(config-router)#', rmap: '(config-route-map)#', qcmap: '(config-cmap)#', pmap: '(config-pmap)#', pmapc: '(config-pmap-c)#',
@@ -720,6 +720,7 @@ const HELP = {
     'router ospf 1', 'router bgp <AS>', 'system mode maintenance / no system mode maintenance（Nexus：維護之前先把流量引走；router bgp 底下也可以單獨下 isolate）', 'route-map / ip prefix-list / ip as-path access-list', 'ip dhcp pool <名稱> / ip dhcp excluded-address <起> <迄>', 'ip nat inside source list 1 interface <介面> overload',
     'ip nat inside source static <內部 IP> <公用 IP>', 'ip access-list extended <名稱>', 'spanning-tree vlan <清單> priority <值>', 'spanning-tree mode pvst | rapid-pvst | mst', 'spanning-tree vlan <清單> hello-time | forward-time | max-age <秒>',
     'ip dhcp snooping / ip arp inspection vlan <清單>', 'line vty 0 4', 'ntp server <IP> [key <n>] [prefer] / ntp authenticate / ntp authentication-key <n> md5 <密碼> / ntp trusted-key <n>', 'logging host / snmp-server community', 'archive → path flash:<名稱> / maximum <n> / write-memory / log config → logging enable / notify syslog / hidekeys', 'cdp run / no cdp run / lldp run / cdp timer / lldp timer', 'class-map / policy-map（QoS）', 'mls qos（Catalyst 2960）', 'do <show 指令>、end、exit'],
+  null0: ['no ip unreachables   封包被丟棄路由丟掉時不回 ICMP host unreachable（預設會回）', 'ip unreachables      恢復預設', 'no ipv6 unreachables / ipv6 unreachables', '（Null0 底下只有這兩個可以設：它永遠是 up，沒有位址、不能 shutdown）'],
   if: ['ip address <IP> <遮罩> | ip address dhcp', 'shutdown / no shutdown', 'switchport mode access|trunk|dynamic auto|dynamic desirable', 'switchport nonegotiate', 'switchport voice vlan <ID>', 'no cdp enable / no lldp transmit / no lldp receive', 'service-policy input | output <政策>', 'mls qos trust dscp | cos | device cisco-phone', 'auto qos voip cisco-phone', 'power inline auto | never', 'switchport access vlan <ID>',
     'switchport trunk native vlan <ID> / allowed vlan <清單>', 'no switchport（L3 交換器改成 Routed 埠）', 'ip nat inside|outside', 'ip helper-address <IP>',
     'ip ospf cost <值>', 'ip access-group <名稱> in|out', 'encapsulation dot1q <VLAN>（子介面）', 'vrrp 1 ip <虛擬 IP> / vrrp 1 priority <值> / vrrp 1 track <物件> decrement <值>', 'standby 1 ip <虛擬 IP> / standby 1 priority <值> / standby 1 preempt / standby 1 track <物件> decrement <值>',
@@ -1114,8 +1115,12 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['no ip redirects', () => onL3((i) => { i.redirects = false; })],
     // ICMP Destination Unreachable：預設會送。關掉之後，從這個介面進來又被丟掉的封包（沒有路由、被 ACL 擋掉、問不到下一站、太大又設了 DF、打到沒開的 UDP 埠）
     // 一律不回錯誤訊息 —— 外面的人掃不出網路的樣子，代價是來源只能等到逾時，IPv4 的 Path MTU Discovery 也會變成黑洞。Time Exceeded（traceroute）不受影響
-    ['ip unreachables', () => onL3((i) => { delete i.unreach; })],
-    ['no ip unreachables', () => onL3((i) => { i.unreach = false; })],
+    // NX-OS 反過來：介面預設不回（no ip unreachables），要 ip unreachables 才回 —— Nexus 上 PMTUD 要靠它
+    ['ip unreachables', () => onL3((i) => { if (isNexus(dev())) i.unreach = true; else delete i.unreach; })],
+    ['no ip unreachables', () => onL3((i) => { if (isNexus(dev())) delete i.unreach; else i.unreach = false; })],
+    // NX-OS：打到自己沒開的 UDP 埠時回的 Port Unreachable 是另一個開關，預設開著（traceroute 的最後一站靠它）
+    ['ip port-unreachable', () => (isNexus(dev()) ? onL3((i) => { delete i.portUnreach; }) : err('% Invalid input detected：ip port-unreachable 是 NX-OS 的指令（IOS 的 Port Unreachable 跟著 ip unreachables）'))],
+    ['no ip port-unreachable', () => (isNexus(dev()) ? onL3((i) => { i.portUnreach = false; }) : err('% Invalid input detected：ip port-unreachable 是 NX-OS 的指令（IOS 的 Port Unreachable 跟著 ip unreachables）'))],
     // IPv6：只關掉 Destination Unreachable（type 1）。Packet Too Big（type 2）是另一種類型，照樣會送
     ['ipv6 unreachables', () => onL3((i) => { delete i.unreach6; })],
     ['no ipv6 unreachables', () => onL3((i) => { i.unreach6 = false; })],
@@ -2030,6 +2035,14 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     }],
     ['interface range <...>', ([text]) => { const r = resolveRange(dev(), text); if (isErr(r)) return r; enter('if', r); return undefined; }],
     ['interface <...>', ([text]) => {
+      // interface Null0：丟棄路由用的那個介面，底下只有「要不要回 ICMP unreachable」可以設
+      if (/^null\s*0$/i.test(text.trim())) {
+        const d = dev();
+        if (isNexus(d)) return err('% Invalid interface format：NX-OS 的 Null0 沒有可以設定的東西（往 Null0 的封包在硬體裡直接丟掉，不回 ICMP）');
+        if (!(d.kind === 'router' || d.kind === 'l3switch')) return err('% Invalid input detected：這台設備不轉送封包，沒有 Null0 可以設定');
+        enter('null0', null);
+        return undefined;
+      }
       // NX-OS：interface ethernet 1/1-3、interface ethernet 1/1, ethernet 1/5 就是一個範圍（不用寫 range）
       if (isNexus(dev()) && /^e[a-z]*\s*[\d/]+\s*(-\s*\d+|,)/i.test(text)) { const r = resolveRange(dev(), text); if (isErr(r)) return r; enter('if', r); return undefined; }
       // interface port-channel N：設定套用到它全部的成員埠（NX-OS 的 vpc N、vpc peer-link 也在這裡下）
@@ -3677,6 +3690,14 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ...NXEV.sub,
     ...NXL3.sub,
     if: IF,
+    // interface Null0：封包被丟棄路由（ip route … Null0、彙總自動產生的）丟掉時，IOS 預設回 ICMP host unreachable 給來源；no ip unreachables 之後默默丟掉。
+    // 擋攻擊流量的黑洞路由都會配這一行 —— 不然路由器要替每一個被丟掉的封包回一個 ICMP
+    null0: [
+      ['ip unreachables', () => { delete dev().null0Unreach; return undefined; }],
+      ['no ip unreachables', () => { dev().null0Unreach = false; return undefined; }],
+      ['ipv6 unreachables', () => { delete dev().null0Unreach6; return undefined; }],
+      ['no ipv6 unreachables', () => { dev().null0Unreach6 = false; return undefined; }],
+    ],
     vlan: [
       ...NXV.vlan,
       ['name <...>', ([name]) => {
@@ -6500,7 +6521,9 @@ export function runningConfig(state, dev) {
     if (i.mtu) l.push(isNexus(dev) || i.bind.t === 'dialer' ? ` mtu ${i.mtu}` : ` ip mtu ${i.mtu}`);
     if (+i.adjMss) l.push(` ip tcp adjust-mss ${+i.adjMss}`);
     if (i.redirects === false) l.push(' no ip redirects');
-    if (i.unreach === false) l.push(' no ip unreachables');
+    // IOS 預設會回 ICMP unreachable，NX-OS 預設不回：只寫出和預設不一樣的
+    if (isNexus(dev) ? i.unreach === true : i.unreach === false) l.push(isNexus(dev) ? ' ip unreachables' : ' no ip unreachables');
+    if (isNexus(dev) && i.portUnreach === false) l.push(' no ip port-unreachable');
     if (i.pim) l.push(` ip pim ${i.pim}-mode`);
     if (i.ospfAuth) l.push(i.ospfAuth === 'md5' ? ' ip ospf authentication message-digest' : i.ospfAuth === 'null' ? ' ip ospf authentication null' : ' ip ospf authentication');
     if (i.ospfKey && i.ospfKey.id !== '' && i.ospfKey.id != null) l.push(` ip ospf message-digest-key ${i.ospfKey.id} md5 7 ${hex(i.ospfKey.key || '')}`);
@@ -6623,6 +6646,8 @@ export function runningConfig(state, dev) {
       ...(t.key != null ? [` tunnel key ${t.key}`] : []), ...(t.prot ? [` tunnel protection ipsec profile ${t.prot}`] : []),
       ...(i.shut ? [' shutdown'] : []), '!');
   }
+  // interface Null0：改過預設值才出現（IOS 把它排在 Loopback、Tunnel 這些軟體介面後面，實體介面前面）
+  if (!isNexus(dev) && (dev.null0Unreach === false || dev.null0Unreach6 === false)) o.push('interface Null0', ...(dev.null0Unreach === false ? [' no ip unreachables'] : []), ...(dev.null0Unreach6 === false ? [' no ipv6 unreachables'] : []), '!');
   for (const p of dev.ports) {
     const peer = state.cables.find((c) => (c.a.dev === dev.id && c.a.port === p.id) || (c.b.dev === dev.id && c.b.port === p.id));
     const other = peer && state.devices[peer.a.dev === dev.id ? peer.b.dev : peer.a.dev];

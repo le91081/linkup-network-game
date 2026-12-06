@@ -118,7 +118,7 @@ export const BASICS = [
       '防火牆、ACL 放行的時候要注意協定：DNS 平常走 UDP 53，回應太大時改走 TCP 53；只放行其中一種就會有些情況失敗。',
     ],
     fig: { type: 'ladder', a: '用戶端', b: '伺服器 :443', msgs: [{ from: 'a', t: 'SYN（我要連線）' }, { from: 'b', t: 'SYN-ACK（好，我也要）' }, { from: 'a', t: 'ACK（連線建立）' }, { from: 'a', t: '資料…（每一段都要 ACK）' }] },
-    pit: ['連接埠沒開（服務沒跑）：TCP 會收到 RST「連線被拒絕」；被防火牆丟掉：什麼都收不到，等到逾時；被路由器的 ACL 擋掉：路由器預設會回 ICMP，用戶端馬上顯示 No route to host（介面設了 no ip unreachables 就不回，變成逾時）。'],
+    pit: ['連接埠沒開（服務沒跑）：TCP 會收到 RST「連線被拒絕」；被防火牆丟掉：什麼都收不到，等到逾時；被路由器的 ACL 擋掉：路由器預設會回 ICMP，用戶端馬上顯示 No route to host（介面設了 no ip unreachables 就不回，變成逾時；Nexus 的介面預設就不回，要設 ip unreachables）。'],
     see: ['ports', 'icmp', 'stateful-fw'],
   },
   {
@@ -150,7 +150,7 @@ export const BASICS = [
       '封包設了 DF（不可分段）又太大：路由器丟掉並回報 ICMP「需要分段」，來源收到後改用小一點的大小（PMTUD）。這個 ICMP 被擋掉，就會出現「網頁開到一半卡住、ping 小封包卻正常」的黑洞。路由器上的 ip tcp adjust-mss 直接把 TCP 的 MSS 改小，最省事。要知道一條路徑的 MTU 是多少、是哪一台變小的：Linux 的 tracepath 一站一站量，回報「需要分段」的那一台就列在 pmtu 那一行。',
       'Jumbo Frame（9000）讓儲存、備份這類大流量更有效率，但整條路上每一台都要開，不然大的訊框會被當成 giant 丟掉（第二層不會回報 ICMP）。',
     ],
-    pit: ['只開一端的 Jumbo Frame：小封包都正常，大的傳檔、vMotion 失敗。', '擋掉所有 ICMP：PMTUD 失效。'],
+    pit: ['只開一端的 Jumbo Frame：小封包都正常，大的傳檔、vMotion 失敗。', '擋掉所有 ICMP：PMTUD 失效。', 'MTU 變小的那台路由器，封包進來的介面設了 no ip unreachables（Nexus 的介面預設就是這樣，要設 ip unreachables）：它不回「需要分段」，沒有人擋 ICMP 也一樣是黑洞。'],
     cmd: [{ v: 'Cisco IOS', c: ['interface Dialer1', ' mtu 1492', ' ip tcp adjust-mss 1452'] }, { v: 'FortiOS', c: ['config system interface', ' edit "wan1"', '  set mtu-override enable', '  set mtu 1492', '  set tcp-mss 1452', ' next', 'end', 'config firewall policy', ' edit 1', '  set tcp-mss-sender 1350', '  set tcp-mss-receiver 1350', ' next', 'end'] }, { v: 'Linux', c: ['ping -M do -s 1472 10.1.0.10', 'tracepath -n 10.1.0.10'] }],
     see: ['icmp', 'pppoe', 'ipsec'],
   },

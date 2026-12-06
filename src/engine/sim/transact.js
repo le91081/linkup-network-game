@@ -3,7 +3,7 @@
 import { fmtIp, isPrivate, parseIp } from '../ip.js';
 import { ipMtu } from '../mtu.js';
 import { QUIET, ephPort, hash, initTtl, selMatch, setQuiet } from './core.js';
-import { dropCode, forward, isLocal, noRouteReason, pktDesc, sessionTtl, SYN_RTO, unreachMuted, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
+import { dropCode, forward, isLocal, mutedWhy, noRouteReason, pktDesc, portUnreachMuted, sessionTtl, SYN_RTO, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
 import { debugOf } from '../wire.js';
 import { debugLog } from '../ops.js';
 import { lookupRoute } from './l3.js';
@@ -120,7 +120,7 @@ export function closeFlow(state, cid, flow) {
  */
 function icmpBack(state, ctx, ptb, senderId) {
   const r = state.devices[ptb.at], p = ptb.pkt, un = ptb.unreach, tx = !!ptb.timex, code = tx ? 0 : un ? UNREACH_CODE[un] : 4, who = ptb.name || r.name;
-  if (ptb.muted) return { ok: false, muted: true, reason: `${r.name} 的 ${ptb.muted} 設了 no ip unreachables：連「需要分段」這種 ICMP 錯誤訊息也不送`, failDev: r.id };
+  if (ptb.muted) return { ok: false, muted: true, reason: `${mutedWhy(r, ptb.muted)}：連「需要分段」這種 ICMP 錯誤訊息也不送`, failDev: r.id };
   const route = lookupRoute(r, p.src, undefined, ptb.vrf || '');
   if (!route || route.null0 || !route.iface || !route.iface.rt || route.iface.rt.ip == null) return { ok: false, reason: `${r.name} 沒有回到 ${fmtIp(p.src)} 的路由`, failDev: r.id };
   const srcIp = ptb.srcIp ?? route.iface.rt.ip;
@@ -243,7 +243,7 @@ function transactInner(state, fromId, spec) {
     const back = icmpBack(state, ctx, a.ptb, fromId);
     const who = state.devices[a.ptb.at].name;
     if (back.ok) return done({ ok: false, reason: `${who} 回報 ICMP「需要分段，但設定了 DF」：往下一段的 MTU 只有 ${a.ptb.mtu}`, failDev: a.dev, phase: 'request', ptb: { mtu: a.ptb.mtu, from: back.srcIp, dev: a.ptb.at, rttl: back.ttl } });
-    if (back.muted) return done({ ok: false, reason: a.reason.includes('no ip unreachables') ? a.reason : `${a.reason}。${back.reason}`, failDev: a.dev, phase: 'request' });
+    if (back.muted) return done({ ok: false, reason: a.reason.includes('ip unreachables') ? a.reason : `${a.reason}。${back.reason}`, failDev: a.dev, phase: 'request' });
     return done({ ok: false, reason: `${a.reason}；它回報的 ICMP「需要分段」也送不回來（${back.reason}）`, failDev: back.failDev || a.dev, phase: 'request' });
   }
   // traceroute 的探測封包：spec.probe 是這一站的第幾個（0 起）。IOS 的 ICMP unreachable 有速率限制（ip icmp rate-limit unreachable，預設 500 毫秒一個）：
@@ -292,10 +292,10 @@ function transactInner(state, fromId, spec) {
   if (!a.ok && a.closed) {
     const res = { ok: false, reason: a.reason, failDev: a.dev, phase: 'request', closed: true };
     if (pkt.proto === 'udp') {
-      // 封包進來的那個介面設了 no ip unreachables：不回 Port Unreachable，送的人只能等到逾時
-      if (unreachMuted(a.rxIf)) {
+      // 封包進來的那個介面設了 no ip unreachables（NX-OS 是 no ip port-unreachable）：不回 Port Unreachable，送的人只能等到逾時
+      if (portUnreachMuted(state.devices[a.dev], a.rxIf)) {
         res.muted = true;
-        const note = `${state.devices[a.dev].name} 的 ${a.rxIf.label} 設了 no ip unreachables：不回 ICMP Port Unreachable，${src.name} 什麼都收不到，只能等到逾時`;
+        const note = `${mutedWhy(state.devices[a.dev], a.rxIf, true)}：不回 ICMP Port Unreachable，${src.name} 什麼都收不到，只能等到逾時`;
         ctx.log.push({ dev: a.dev, kind: 'info', text: note });
         res.reason += '。' + note;
       } else if (limited(a.dev)) res.limited = true;
@@ -370,11 +370,11 @@ function transactInner(state, fromId, spec) {
       return done(res);
     }
     // 路由器丟掉轉送中的封包時回的 ICMP Destination Unreachable：真的送回來了，來源才會知道（ping 的 U、Destination Host Unreachable）
-    const un = unreachWould(state, fromId, { ...res, l3: ctx.l3, rxIf: a.rxIf });
+    const un = unreachWould(state, fromId, { ...res, l3: ctx.l3, rxIf: a.rxIf, null0: a.null0 });
     if (un && un.muted) {
-      // 介面上的 no ip unreachables：路由器照樣丟掉封包，只是不告訴來源 —— ping 看到的是逾時，TCP 要等到重送的次數用完
+      // 介面上的 no ip unreachables（NX-OS 的介面預設就是這樣）：路由器照樣丟掉封包，只是不告訴來源 —— ping 看到的是逾時，TCP 要等到重送的次數用完
       res.muted = true;
-      const note = `${state.devices[un.dev].name} 的 ${un.muted.label} 設了 no ip unreachables：不回 ICMP Destination Unreachable，${src.name} 什麼都收不到，只能等到逾時`;
+      const note = `${mutedWhy(state.devices[un.dev], un.muted)}：不回 ICMP Destination Unreachable，${src.name} 什麼都收不到，只能等到逾時`;
       ctx.log.push({ dev: un.dev, kind: 'info', text: note });
       res.reason += '。' + note;
     } else if (un && limited(un.dev)) res.limited = true;

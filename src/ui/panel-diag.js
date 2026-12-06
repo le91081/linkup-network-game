@@ -265,8 +265,8 @@ function layers(f) {
       : un && f.code === 3 ? '封包到了目的地，但是那個 UDP 埠沒有程式在聽。traceroute 的探測封包故意打一個不會有人用的埠（33434 起），收到這個訊息就知道已經到目的地了'
       : !un ? '封包比下一段的 MTU 大，又設了 DF 不能分段。來源收到之後改送小一點的封包（Path MTU Discovery）；這個訊息被 ACL 擋掉的話，大的封包永遠過不去（PMTUD 黑洞）'
       : f.code === 0 ? '送這個訊息的路由器沒有往目的地的路由，所以把封包丟掉，並且告訴來源。來源位址就是那一台路由器：去看它的 show ip route 少了什麼'
-        : f.code === 13 ? '封包被這台路由器的 ACL 拒絕了。IOS 預設會回這個訊息（介面上設 no ip unreachables 就不回，來源只會看到逾時）；防火牆通常直接丟掉、什麼都不回'
-          : '路由器有往那個網段的路由（通常就是它直接連接的網段），但是 ARP 問不到這台主機：那個位址上沒有設備，或是它關機了';
+        : f.code === 13 ? '封包被這台路由器的 ACL 拒絕了。IOS 預設會回這個訊息（介面上設 no ip unreachables 就不回，來源只會看到逾時）；NX-OS 的介面要設 ip unreachables 才回；防火牆通常直接丟掉、什麼都不回'
+          : '路由器有往那個網段的路由（通常就是它直接連接的網段），但是 ARP 問不到這台主機：那個位址上沒有設備，或是它關機了。另一種情形是最符合的路由指向 Null0（丟棄路由）：IOS 丟掉之後回的也是這個（interface Null0 底下設 no ip unreachables 就不回）';
     out.push(L('ICMP', [['Type', tx ? '11 (Time-to-live exceeded)' : '3 (Destination unreachable)'], ['Code', tx ? '0 (Time to live exceeded in transit)' : `${un ? f.code : 4} (${ICMP_UNREACH[un ? f.code : 4] || '?'})`], !un && !tx && ['MTU of next hop', String(f.mtu)],
       q.src != null && ['原本的封包', `${fmtIp(q.src)} → ${fmtIp(q.dst)}，${q.proto === 'icmp' ? 'ICMP Echo request' : `${String(q.proto || '').toUpperCase()} ${q.sport} → ${q.dport}`}${tx ? `，TTL ${q.ttl ?? 1}` : ''}`],
       ['說明', why + '。錯誤訊息裡帶著原本那個封包的 IP 標頭和後面 8 個位元組，來源靠它知道是哪一個連線出了問題']], 'warn'));
