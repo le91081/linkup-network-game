@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -323,7 +323,12 @@ test('ICMPv6 的錯誤訊息：主機的 ping / traceroute / curl 看得到路�
   await expect(det).toContainText('用 Neighbor Solicitation 問了三次都沒有人回答');
   const filter = page.locator('#panel input[placeholder^="篩選"]');
   await filter.fill('icmpv6.type == 1');
-  // 兩次 ping、兩次 traceroute、兩次 curl 各收到一個（Connection refused 是對方的 TCP RST，不是 ICMPv6）
+  // 兩次 ping、兩次 curl 各收到一個，兩次 traceroute 最後那一站的三個探測封包各一個（Connection refused 是對方的 TCP RST，不是 ICMPv6）
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 10 個');
+  // 第一次 traceroute 的第一站：三個 Hop Limit = 1 的探測封包，各換回一個 Time Exceeded
+  await filter.fill('icmpv6.type == 3');
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 3 個');
+  await filter.fill('ipv6.hlim == 1 && udp');
   await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 6 個');
   expect(await scan(page, '#panel', 'PC-A・封包擷取')).toEqual([]);
 });
@@ -481,4 +486,125 @@ test('IPv6 的路由器不分段：Packet Too Big 是真的封包，來源記下
   await typeCmd(page, 'clear ipv6 mtu', 'show ipv6 mtu');
   await expect(out(page)).toContainText('空的：這台自己送出去的 IPv6 封包還沒有收過 ICMPv6 Packet Too Big');
   expect(await scan(page, '#panel', 'R3・CLI')).toEqual([]);
+});
+
+test('traceroute 是真的探測封包：一站一個 TTL，UDP / ICMP / TCP 三種探測；擷取得到 Time Exceeded 與 Port Unreachable；ACL 擋掉 UDP 的那一站是 !X', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l35');
+  await pick(page, 'pc1', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc1', '終端機');
+  const row = (n, who, tail = '') => new RegExp(`${n}\\s+${who}\\s+[\\d.]+ ms\\s+[\\d.]+ ms\\s+[\\d.]+ ms${tail}`);
+  const last = row(3, '10[.]2[.]0[.]50 [(]10[.]2[.]0[.]50[)]');
+  // 預設送 UDP（目的埠 33434 起）：路由器回 Time Exceeded，目的地回 Port Unreachable
+  await typeCmd(page, 'traceroute 10.2.0.50');
+  await expect(out(page)).toContainText('traceroute to 10.2.0.50 (10.2.0.50), 30 hops max, 60 byte packets');
+  await expect(out(page)).toContainText(row(1, '_gateway [(]10[.]1[.]0[.]1[)]', '\\s+（R1）'));
+  await expect(out(page)).toContainText(row(2, '10[.]0[.]12[.]2 [(]10[.]0[.]12[.]2[)]', '\\s+（R2）'));
+  await expect(out(page)).toContainText(last);
+  // -n 不反查名稱、-q 每一站幾個、-m 最多幾站
+  await typeCmd(page, 'clear', 'traceroute -n -q 1 -m 2 10.2.0.50');
+  await expect(out(page)).toContainText(/1\s+10[.]1[.]0[.]1\s+[\d.]+ ms\s+（R1）\s*2\s+10[.]0[.]12[.]2\s+[\d.]+ ms\s+（R2）/);
+  await expect(out(page)).toContainText('走了 2 站還沒到');
+  // TCP SYN 的探測封包要 root；不認得的選項照 traceroute 的寫法報錯
+  await typeCmd(page, 'clear', 'traceroute -T -p 22 10.2.0.50', 'traceroute -x 10.2.0.50');
+  await expect(out(page)).toContainText('You do not have enough privileges to use this traceroute method.');
+  await expect(out(page)).toContainText("Bad option `-x' (argc 1)");
+  await typeCmd(page, 'sudo traceroute -T -p 22 10.2.0.50');
+  await expect(out(page)).toContainText(last);
+  // ping -t：TTL 不夠走到，那一站回 Time Exceeded
+  await typeCmd(page, 'clear', 'ping -c 1 -t 2 10.2.0.50');
+  await expect(out(page)).toContainText('From 10.0.12.2 icmp_seq=1 Time to live exceeded');
+  await expect(out(page)).toContainText('-t 2：封包的 TTL 只有 2');
+  await expect(out(page)).toContainText('1 packets transmitted, 0 received, +1 errors, 100% packet loss');
+  expect(await scan(page, '#panel', 'PC-1・終端機')).toEqual([]);
+  // 擷取：Time Exceeded 帶著原本那個探測封包；到了目的地是 Port Unreachable
+  await pick(page, 'pc1', '封包擷取');
+  const list = page.locator('#panel .cap-list'), det = page.locator('#panel .cap-detail'), sum = page.locator('#panel .cap-sum');
+  await list.locator('.cap-row', { hasText: 'Time-to-live exceeded (Time to live exceeded in transit)' }).first().click();
+  await expect(det).toContainText('11 (Time-to-live exceeded)');
+  await expect(det).toContainText(/原本的封包\s*10[.]1[.]0[.]50 → 10[.]2[.]0[.]50，ICMP Echo request，TTL 1/);
+  await expect(det).toContainText('traceroute 就是靠它');
+  await list.locator('.cap-row', { hasText: 'Destination unreachable (Port unreachable)' }).first().click();
+  await expect(det).toContainText('3 (Port unreachable)');
+  await expect(det).toContainText(/原本的封包\s*10[.]1[.]0[.]50 → 10[.]2[.]0[.]50，UDP \d+ → 3344\d/);
+  await expect(det).toContainText('那個 UDP 埠沒有程式在聽');
+  const filter = page.locator('#panel input[placeholder^="篩選"]');
+  // 兩次 UDP 的 traceroute 各從 33434 開始；TTL 1 的 UDP 探測：第一次三個、第二次一個；Port Unreachable 只有走完的那一次（三個）
+  await filter.fill('udp.dstport == 33434');
+  await expect(sum).toContainText('符合篩選的 2 個');
+  await filter.fill('ip.ttl == 1 && udp');
+  await expect(sum).toContainText('符合篩選的 4 個');
+  await filter.fill('icmp.type == 3');
+  await expect(sum).toContainText('符合篩選的 3 個');
+  expect(await scan(page, '#panel', 'PC-1・封包擷取')).toEqual([]);
+  // IOS：自己不算一站；probe 每一站幾個、ttl 從第幾站到第幾站
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'traceroute 10.2.0.50');
+  await expect(out(page)).toContainText('Tracing the route to 10.2.0.50');
+  await expect(out(page)).toContainText(/1 10[.]0[.]12[.]2 \d+ msec \d+ msec \d+ msec\s*2 10[.]2[.]0[.]50 \d+ msec \d+ msec \d+ msec/);
+  await typeCmd(page, 'traceroute 10.2.0.50 probe 2 ttl 2 3');
+  await expect(out(page)).toContainText(/ttl 2 3\s*Type escape sequence to abort[.]\s*Tracing the route to 10[.]2[.]0[.]50\s*VRF info: [(]vrf in name\/id, vrf out name\/id[)]\s*2 10[.]2[.]0[.]50 \d+ msec \d+ msec\s*$/);
+  // 進來的方向擋掉 UDP：主機的 traceroute 第一站就是 !X（中間的 * 是 IOS 對 unreachable 的速率限制），改用 ICMP Echo 就走得完
+  await typeCmd(page, 'configure terminal', 'access-list 101 deny udp any any', 'access-list 101 permit ip any any', 'interface GigabitEthernet0/0/0', 'ip access-group 101 in', 'end');
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'traceroute 10.2.0.50');
+  await expect(out(page)).toContainText(/1\s+_gateway [(]10[.]1[.]0[.]1[)]\s+[\d.]+ ms !X \*\s+[\d.]+ ms !X\s+（R1）/);
+  await expect(out(page)).toContainText('traceroute 預設送的是 UDP');
+  await typeCmd(page, 'traceroute -I 10.2.0.50');
+  await expect(out(page)).toContainText(last);
+  expect(await scan(page, '#panel', 'PC-1・終端機（ACL）')).toEqual([]);
+  // 刪掉編號的 ACL：介面上那一行還在，但 ACL 不存在了，等於全部放行
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'configure terminal', 'no access-list 101', 'end', 'show access-lists', 'show running-config interface GigabitEthernet0/0/0');
+  await expect(out(page)).toContainText('沒有設定任何 ACL');
+  await expect(out(page)).toContainText(/沒有設定任何 ACL[\s\S]*ip access-group 101 in/);
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'traceroute 10.2.0.50');
+  await expect(out(page)).toContainText(last);
+  expect(await scan(page, '#panel', 'R1・CLI')).toEqual([]);
+});
+
+test('路由迴圈：traceroute 看得到同樣的兩站輪流出現到第 30 站，ping 收到 Time to live exceeded（IOS 印 &）；網際網路上的那幾站；FortiGate 的 execute traceroute', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l186', false);
+  await pick(page, 'mon', '終端機');
+  await typeCmd(page, 'traceroute 192.168.50.10');
+  await expect(out(page)).toContainText(/29\s+10[.]0[.]14[.]2 [(]10[.]0[.]14[.]2[)]\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s+（DC-Core）\s*30\s+10[.]0[.]14[.]1 [(]10[.]0[.]14[.]1[)]\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s+（ASBR-1）/);
+  await expect(out(page)).toContainText('同樣的幾台路由器一再出現，就是路由迴圈');
+  // 追蹤紀錄：重複出現的站只留一行，不會把 30 站的每一步都列出來
+  await expect(page.locator('.cl', { hasText: '同樣的幾站一再出現，封包在繞圈' })).not.toHaveCount(0);
+  await typeCmd(page, 'clear', 'ping -c 2 192.168.50.10');
+  await tick(page, 2);
+  await expect(out(page)).toContainText('From 10.0.14.1 icmp_seq=2 Time to live exceeded');
+  await expect(out(page)).toContainText('2 packets transmitted, 0 received, +2 errors, 100% packet loss');
+  await expect(page.locator('.cl', { hasText: '路由迴圈：封包又從' })).not.toHaveCount(0);
+  expect(await scan(page, '#panel', '監控主機・終端機')).toEqual([]);
+  // IOS 的 ping：& 是 TTL 用完；traceroute 的 ttl 選項只看前四站
+  await pick(page, 'r4', 'CLI');
+  await typeCmd(page, 'enable', 'ping 192.168.50.10');
+  await expect(out(page)).toContainText(/&&&&&\s*Success rate is 0 percent \(0\/5\)/);
+  await expect(out(page)).toContainText('& 代表 10.0.14.1 回了 ICMP Time Exceeded');
+  await typeCmd(page, 'traceroute 192.168.50.10 ttl 1 4');
+  await expect(out(page)).toContainText(/1 10[.]0[.]14[.]1 \d+ msec \d+ msec \d+ msec\s*2 10[.]0[.]14[.]2 \d+ msec \d+ msec \d+ msec\s*3 10[.]0[.]14[.]1 \d+ msec \d+ msec \d+ msec\s*4 10[.]0[.]14[.]2 \d+ msec \d+ msec \d+ msec/);
+  expect(await scan(page, '#panel', 'DC-Core・CLI')).toEqual([]);
+  // 網際網路：業者的閘道之後是骨幹裡的路由器，有的不回應（* * *）；TTL 只給 3 的 ping 死在骨幹的第一台
+  await open(page, 'l05');
+  await pick(page, 'pc-1', '終端機');
+  await typeCmd(page, 'traceroute -n 8.8.8.8');
+  await expect(out(page)).toContainText(/1\s+192[.]168[.]10[.]1\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s+（Router）\s*2\s+203[.]0[.]113[.]9\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s+（業者的閘道）\s*3\s+100[.]\d+[.]\d+[.]\d+\s+[\d.]+ ms/);
+  await expect(out(page)).toContainText(/\d\s+\* \* \*\s/);
+  await expect(out(page)).toContainText(/7\s+8[.]8[.]8[.]8\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms/);
+  await expect(out(page)).toContainText('第 2–6 站在網際網路上');
+  await typeCmd(page, 'clear', 'ping -c 1 -t 3 8.8.8.8');
+  await expect(out(page)).toContainText(/From 100[.]\d+[.]\d+[.]\d+ icmp_seq=1 Time to live exceeded/);
+  expect(await scan(page, '#panel', 'PC-1・終端機（網際網路）')).toEqual([]);
+  // FortiGate：busybox 風格的輸出，最多 32 站
+  await open(page, 'l119');
+  await pick(page, 'fg', 'CLI');
+  await typeCmd(page, 'execute traceroute 8.8.8.8');
+  await expect(out(page)).toContainText('traceroute to 8.8.8.8 (8.8.8.8), 32 hops max, 3 probe packets per hop, 84 byte packets');
+  await expect(out(page)).toContainText(/1\s+203[.]0[.]113[.]33\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s*2\s+100[.]\d+[.]\d+[.]\d+\s+[\d.]+ ms/);
+  await expect(out(page)).toContainText(/\d\s+8[.]8[.]8[.]8\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms/);
+  expect(await scan(page, '#panel', 'FortiGate・CLI')).toEqual([]);
 });

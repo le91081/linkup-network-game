@@ -88,9 +88,9 @@ export function addrPair(f) {
 /** ICMPv6 的類型號碼 */
 export const ICMP6_TYPE = { unreach: 1, toobig: 2, timex: 3, echo: 128, reply: 129, rs: 133, ra: 134, ns: 135, na: 136 };
 /** ICMP（IPv4）Destination Unreachable 的 code（Wireshark 的寫法） */
-export const ICMP_UNREACH = { 0: 'Network unreachable', 1: 'Host unreachable', 4: 'Fragmentation needed', 13: 'Communication administratively filtered' };
+export const ICMP_UNREACH = { 0: 'Network unreachable', 1: 'Host unreachable', 3: 'Port unreachable', 4: 'Fragmentation needed', 13: 'Communication administratively filtered' };
 /** ICMPv6 Destination Unreachable 的 code（Wireshark 的寫法） */
-export const ICMP6_UNREACH = { 0: 'no route to destination', 1: 'Administratively prohibited', 3: 'Address unreachable' };
+export const ICMP6_UNREACH = { 0: 'no route to destination', 1: 'Administratively prohibited', 3: 'Address unreachable', 4: 'Port unreachable' };
 const flags = (f) => (f.proto !== 'tcp' ? '' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
 const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK' };
 
@@ -128,6 +128,7 @@ export function infoOf(f) {
     if (m.type === 'timex') return 'Time Exceeded (hop limit exceeded in transit)';
     return `Echo (ping) ${m.type === 'reply' ? 'reply  ' : 'request'}  id=0x${(m.id || 0).toString(16).padStart(4, '0')}, seq=${m.seq || 1}, hop limit=${f.hl}`;
   }
+  if (f.proto === 'icmp' && f.icmpErr === 'timex') return 'Time-to-live exceeded (Time to live exceeded in transit)';
   if (f.proto === 'icmp' && f.icmpErr === 'unreach') return `Destination unreachable (${ICMP_UNREACH[f.code] || 'code ' + f.code})`;
   if (f.proto === 'icmp' && f.icmpErr) return `Destination unreachable (Fragmentation needed)  next-hop MTU=${f.mtu}`;
   if (f.proto === 'icmp') return `Echo (ping) ${f.reply ? 'reply  ' : 'request'}  id=0x${(f.reply ? f.dport : f.sport).toString(16).padStart(4, '0')}, seq=1/256, ttl=${f.ttl}`;
@@ -690,7 +691,7 @@ export function bpf(text) {
   return { fn: (f) => groups.some((g) => g.every((fn) => fn(f))) };
 }
 
-/** Wireshark 的顯示篩選：ip.addr == x、ip.src、ip.dst、tcp.port == n、udp.port、協定名稱，用 && || ! 組合 */
+/** Wireshark 的顯示篩選：ip.addr == x、ip.src、ip.dst、tcp.port == n、udp.port（.dstport / .srcport）、ip.ttl、icmp.type、協定名稱，用 && || ! 組合 */
 export function displayFilter(text) {
   const s = String(text || '').trim().toLowerCase();
   if (!s) return { fn: () => true };
@@ -708,12 +709,16 @@ export function displayFilter(text) {
       if (k === 'ip.src' && (ip != null || cidr)) return wrap((f) => inNet(ips(f)[0]));
       if (k === 'ip.dst' && (ip != null || cidr)) return wrap((f) => inNet(ips(f)[1]));
       if ((k === 'tcp.port' || k === 'udp.port') && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && (f.sport === +v || f.dport === +v));
+      // tcp.dstport / tcp.srcport / udp.dstport / udp.srcport；ip.ttl == 1、ipv6.hlim == 1（traceroute 的探測封包）
+      if (/^(tcp|udp)\.(dst|src)port$/.test(k) && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && (k.includes('dst') ? f.dport : f.sport) === +v);
+      if (k === 'ip.ttl' && /^\d+$/.test(v)) return wrap((f) => !isL2Frame(f) && !f.v6 && f.ttl === +v);
+      if (k === 'ipv6.hlim' && /^\d+$/.test(v)) return wrap((f) => !!f.v6 && f.hl === +v);
       const ip6 = k.startsWith('ipv6.') && parseIp6(v) != null ? fmtIp6(parseIp6(v)) : null;
       if (k === 'ipv6.addr' && ip6) return wrap((f) => !!f.v6 && (f.src6 === ip6 || f.dst6 === ip6));
       if (k === 'ipv6.src' && ip6) return wrap((f) => !!f.v6 && f.src6 === ip6);
       if (k === 'ipv6.dst' && ip6) return wrap((f) => !!f.v6 && f.dst6 === ip6);
-      // icmp.type == 3（Destination unreachable）、8（Echo request）、0（Echo reply）
-      if (k === 'icmp.type' && /^\d+$/.test(v)) return wrap((f) => f.proto === 'icmp' && !f.v6 && (f.icmpErr ? 3 : f.reply ? 0 : 8) === +v);
+      // icmp.type == 3（Destination unreachable）、11（Time-to-live exceeded）、8（Echo request）、0（Echo reply）
+      if (k === 'icmp.type' && /^\d+$/.test(v)) return wrap((f) => f.proto === 'icmp' && !f.v6 && (f.icmpErr === 'timex' ? 11 : f.icmpErr ? 3 : f.reply ? 0 : 8) === +v);
       // icmpv6.type == 1（Destination Unreachable）、135（Neighbor Solicitation）…
       if (k === 'icmpv6.type' && /^\d+$/.test(v)) return wrap((f) => f.proto === 'icmp6' && !!f.icmp6 && ICMP6_TYPE[f.icmp6.type] === +v);
       if (k === 'eth.addr') return wrap((f) => f.smac === v || f.dmac === v);
@@ -734,7 +739,7 @@ export function displayFilter(text) {
   const groups = [];
   for (const o of s.split(/\s*\|\|\s*|\s+or\s+/)) {
     const ands = o.split(/\s*&&\s*|\s+and\s+/).map(prim);
-    if (ands.some((x) => !x)) return { error: '篩選條件的寫法：ip.addr == 10.0.0.1、tcp.port == 22、arp、icmp、telnet、ssh、dhcp、stp、cdp、ospf、eigrp、rip、hsrp、vrrp，用 && 或 || 組合，前面加 ! 是排除' };
+    if (ands.some((x) => !x)) return { error: '篩選條件的寫法：ip.addr == 10.0.0.1、tcp.port == 22、udp.dstport == 33434、ip.ttl == 1、icmp.type == 11、arp、icmp、telnet、ssh、dhcp、stp、cdp、ospf、eigrp、rip、hsrp、vrrp，用 && 或 || 組合，前面加 ! 是排除' };
     groups.push(ands);
   }
   return { fn: (f) => groups.some((g) => g.every((fn) => fn(f))) };
@@ -778,12 +783,14 @@ function sniff(state, devId, pid, dir, f) {
   if (f.proto === 'arp') body = f.arp.op === 1 ? `arp who-has ${fmtIp(f.arp.tip)} tell ${fmtIp(f.arp.sip)}` : `arp reply ${fmtIp(f.arp.sip)} is-at ${f.arp.sha}`;
   else if (f.v6) {
     const m = f.icmp6, e6 = (ip, port) => (f.proto === 'tcp' || f.proto === 'udp' ? `${ip}.${port}` : ip);
-    const what = m ? (m.type === 'ns' ? `icmp6: neighbor sol: who has ${m.target}` : m.type === 'na' ? `icmp6: neighbor adv: tgt is ${m.target}` : m.type === 'ra' ? 'icmp6: router advertisement' : m.type === 'unreach' ? `icmp6: ${(m.orig || {}).dst6} unreachable ${{ 0: 'route', 1: 'prohibited', 3: 'address' }[m.code] || 'code ' + m.code}` : m.type === 'timex' ? `icmp6: time exceed in-transit for ${(m.orig || {}).dst6}` : m.type === 'toobig' ? `icmp6: too big ${m.mtu}` : `icmp6: echo ${m.type === 'reply' ? 'reply' : 'request'} seq ${m.seq || 1}`)
+    const what = m ? (m.type === 'ns' ? `icmp6: neighbor sol: who has ${m.target}` : m.type === 'na' ? `icmp6: neighbor adv: tgt is ${m.target}` : m.type === 'ra' ? 'icmp6: router advertisement' : m.type === 'unreach' ? `icmp6: ${(m.orig || {}).dst6} unreachable ${{ 0: 'route', 1: 'prohibited', 3: 'address', 4: 'port' }[m.code] || 'code ' + m.code}` : m.type === 'timex' ? `icmp6: time exceed in-transit for ${(m.orig || {}).dst6}` : m.type === 'toobig' ? `icmp6: too big ${m.mtu}` : `icmp6: echo ${m.type === 'reply' ? 'reply' : 'request'} seq ${m.seq || 1}`)
       : f.proto === 'tcp' ? (f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : `${f.proto} ${Math.max(0, (f.len || 48) - 48)}`;
     body = `${e6(f.src6, f.sport)} -> ${e6(f.dst6, f.dport)}: ${f.frag6 && f.frag6.more ? `frag (0x${f.frag6.id.toString(16).padStart(8, '0')}:${f.len - 48}@${f.frag6.off}+)` : what}`;
   } else {
     const q = f.inner || {};
-    const what = f.proto === 'icmp' && f.icmpErr === 'unreach' ? `icmp: ${f.code === 0 ? 'net' : 'host'} ${q.dst != null ? fmtIp(q.dst) : ''} unreachable${f.code === 13 ? ' - admin prohibited filter' : ''}`
+    const what = f.proto === 'icmp' && f.icmpErr === 'timex' ? 'icmp: time exceeded in-transit'
+      : f.proto === 'icmp' && f.icmpErr === 'unreach' && f.code === 3 ? `icmp: ${q.dst != null ? fmtIp(q.dst) : ''} udp port ${q.dport} unreachable`
+      : f.proto === 'icmp' && f.icmpErr === 'unreach' ? `icmp: ${f.code === 0 ? 'net' : 'host'} ${q.dst != null ? fmtIp(q.dst) : ''} unreachable${f.code === 13 ? ' - admin prohibited filter' : ''}`
       : f.proto === 'icmp' && f.icmpErr ? `icmp: ${q.dst != null ? fmtIp(q.dst) : ''} unreachable - need to frag (mtu ${f.mtu})`
       : f.proto === 'icmp' ? `icmp: echo ${f.reply ? 'reply' : 'request'}` : f.proto === 'tcp' ? (f.data ? 'psh 1 ack 1' : f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : f.proto === 'udp' ? `udp ${frameLen(f) - 42}` : f.proto;
     body = `${ep(f.src, f.sport)} -> ${ep(f.dst, f.dport)}: ${what}`;

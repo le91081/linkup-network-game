@@ -106,8 +106,8 @@ function pktText(h, esp) {
   if (esp) t = h.ssl ? 'TLS 加密' : h.natt ? 'ESP 加密 (UDP 4500)' : 'ESP 加密';
   else if (h.proto === 'nd') t = h.reply ? 'NA 回覆' : 'NS';
   else if (PKT_TAG[h.proto]) t = PKT_TAG[h.proto] + (h.proto === 'arp' ? ' 回覆' : '');
-  else if (h.proto === 'icmp') t = h.err ? (h.err === 'frag' ? 'ICMP 需要分段' : 'ICMP 無法到達') : h.reply ? 'ICMP 回應' : 'ICMP 請求';
-  else if (h.proto === 'icmp6') t = h.err ? (h.err === 'timex' ? 'ICMPv6 Time Exceeded' : h.err === 'toobig' ? 'ICMPv6 封包太大' : 'ICMPv6 無法到達') : h.reply ? 'ICMPv6 回應' : 'ICMPv6 請求';
+  else if (h.proto === 'icmp') t = h.err ? (h.err === 'frag' ? 'ICMP 需要分段' : h.err === 'timex' ? 'ICMP TTL 用完' : 'ICMP 無法到達') : h.reply ? 'ICMP 回應' : 'ICMP 請求';
+  else if (h.proto === 'icmp6') t = h.err ? (h.err === 'timex' ? 'ICMPv6 Hop Limit 用完' : h.err === 'toobig' ? 'ICMPv6 封包太大' : 'ICMPv6 無法到達') : h.reply ? 'ICMPv6 回應' : 'ICMPv6 請求';
   else if (h.proto === 'udp') t = h.port === 53 ? (h.reply ? 'DNS 回應' : 'DNS 查詢') : 'UDP' + (h.port ? ' ' + h.port : '');
   else if (h.proto === 'tcp') t = 'TCP' + (h.port ? ' ' + h.port : '') + ' · ' + (h.bulk ? '資料' : h.ack ? 'ACK' : h.reply ? 'SYN-ACK' : 'SYN');
   else t = (h.proto || '').toUpperCase();
@@ -1228,7 +1228,8 @@ export class Scene3D {
       const leaks = leakHops.map((x) => this.seg(x));
       const lg = leaks.map((_, i) => this.ghost(i, color, 0.55));
       const len = c.curve.getLength();
-      await this.anim(clamp(len * 46, 190, 560), (k) => {
+      // quick：traceroute 一站一站的探測封包，同一段路要來回好幾次，播快一點
+      await this.anim(clamp(len * 46, 190, 560) * (h.quick ? 0.55 : 1), (k) => {
         if (token !== this.playToken) return;
         const t = c.fwd ? k : 1 - k;
         place(this.packet, c, t);

@@ -1,8 +1,8 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
-import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, unreachOf, ifaceMac } from '../engine/sim.js';
-import { rttSamples, ispRows } from '../engine/latency.js';
+import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac } from '../engine/sim.js';
+import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
 import { jobOf, jobStop } from './jobs.js';
@@ -404,7 +404,9 @@ export function buildTerminal(ctx, body) {
       }
     } else if (c === 'snmpget' || c === 'snmpwalk' || c === 'snmpset') {
       snmpCmd(c, args, line);
-    } else if (c === 'ping' || c === 'ping6' || c === 'traceroute' || c === 'traceroute6') {
+    } else if (c === 'traceroute' || c === 'traceroute6') {
+      traceCmd(c, args, line, sudo);
+    } else if (c === 'ping' || c === 'ping6') {
       pingCmd(c, args, line);
     } else if (c === 'nslookup' || c === 'dig' || c === 'host') {
       dnsTool(c, args, line);
@@ -1115,9 +1117,11 @@ export function buildTerminal(ctx, body) {
     // 伺服器有回答「沒有這個名稱」，和「根本問不到伺服器」是兩回事
     const nx = !r.ok && /NXDOMAIN|Non-existent|沒有 IPv6 位址|找不到/.test(r.reason || '') && !/沒有設定 DNS/.test(r.reason || '');
     const dead = !r.ok && !nx;
+    // 伺服器那台沒有在聽 UDP 53，回了 ICMP Port Unreachable：馬上就知道，不是等到逾時
+    const how = r.connRefused ? 'connection refused' : 'timed out', why = (r.reason || '') + (r.connRefused ? '（對方回了 ICMP Port Unreachable：馬上就知道那個埠沒有程式在聽，不用等到逾時）' : '');
     const alias = r.ok && r.alias && r.canonical && r.canonical !== target ? r.canonical : null;
     if (c === 'nslookup') {
-      if (dead) { if (cfg) print(`;; communications error to ${cfg}#53: timed out`, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+      if (dead) { if (cfg) print(`;; communications error to ${cfg}#53: ${how}`, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + why, 'hint'); return; }
       print(`Server:\t\t${srv}`);
       print(`Address:\t${srv}#53`);
       print('');
@@ -1132,7 +1136,7 @@ export function buildTerminal(ctx, body) {
       return;
     }
     if (c === 'host') {
-      if (dead) { print(';; communications error to ' + (cfg || '?') + '#53: timed out', 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+      if (dead) { print(';; communications error to ' + (cfg || '?') + '#53: ' + how, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + why, 'hint'); return; }
       if (!r.ok) { print(`Host ${qname} not found: 3(NXDOMAIN)`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
       if (alias) print(`${target} is an alias for ${alias}.`);
       for (const x of recs) print(type === 'MX' ? `${target} mail is handled by ${x.value}` : type === 'PTR' ? `${qname} domain name pointer ${x.value}` : `${x.name} has ${type === 'AAAA' ? 'IPv6 ' : ''}address ${x.value}`, 'ok');
@@ -1140,11 +1144,11 @@ export function buildTerminal(ctx, body) {
       return;
     }
     // dig
-    if (short) { if (dead) { print(';; communications error to ' + (cfg || '?') + '#53: timed out', 'bad'); print('  ↳ ' + r.reason, 'hint'); } else { if (alias) print(alias + '.', 'pre'); for (const x of recs) print(x.value, 'ok'); if (!r.ok) print('  ↳ ' + r.reason, 'hint'); } return; }
+    if (short) { if (dead) { print(';; communications error to ' + (cfg || '?') + '#53: ' + how, 'bad'); print('  ↳ ' + why, 'hint'); } else { if (alias) print(alias + '.', 'pre'); for (const x of recs) print(x.value, 'ok'); if (!r.ok) print('  ↳ ' + r.reason, 'hint'); } return; }
     print('');
     print(`; <<>> DiG 9.18.28-0ubuntu0.24.04.1-Ubuntu <<>> ${args.join(' ')}`, 'dim');
     print(';; global options: +cmd', 'dim');
-    if (dead) { if (cfg) print(`;; communications error to ${cfg}#53: timed out`, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+    if (dead) { if (cfg) print(`;; communications error to ${cfg}#53: ${how}`, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + why, 'hint'); return; }
     const answers = [...(alias ? [{ name: target, type: 'CNAME', value: alias + '.', ttl: recs[0].ttl }] : []), ...recs];
     print(';; Got answer:', 'dim');
     print(`;; ->>HEADER<<- opcode: QUERY, status: ${r.ok ? 'NOERROR' : 'NXDOMAIN'}, id: ${10000 + (Math.floor(st().clock * 7) % 50000)}`, r.ok ? 'dim' : 'bad');
@@ -1213,11 +1217,137 @@ export function buildTerminal(ctx, body) {
     if (a.changed) { print(`  ↳ ${st().devices[a.dev].name} 的設定被改掉了：SNMP 的 SET 不用登入，知道 RW 的 community 就能改`, 'hint'); ctx.commit(false); }
   }
 
-  /** ping（iputils）與 traceroute。ping -M do -s 1472 <IP>：-s 是資料的大小（IP 封包再多 28 位元組），-M do 設 DF 不可分段 */
+  /**
+   * traceroute（Linux 的那一套）：一站一站送探測封包，每一站三個。預設是 UDP（目的埠 33434 起，每送一個加 1），-I 改用 ICMP Echo、-T 用 TCP SYN（要 root）。
+   * -p 埠、-m 最多幾站、-f 從第幾站開始、-q 每一站送幾個、-n 不把位址反解成名稱、-4 / -6；最後面的數字是探測封包的大小
+   */
+  function traceCmd(c, args, line, sudo) {
+    const takes = ['-p', '-m', '-f', '-q', '-w', '-N', '-z', '-s', '-i', '-t'];
+    let target = '', method = 'udp', port = null, max = 30, first = 1, nq = 3, bad = null, size = null;
+    const int = (v, lo, hi) => /^\d+$/.test(String(v ?? '')) && +v >= lo && +v <= hi;
+    for (let k = 0; k < args.length; k++) {
+      const x = args[k];
+      if (takes.includes(x)) {
+        const v = args[++k];
+        if (x === '-p') { if (int(v, 1, 65535)) port = +v; else bad = `Cannot handle \`-p' option with arg \`${v ?? ''}' (argc ${k})`; }
+        if (x === '-m') { if (int(v, 1, 255)) max = +v; else bad = 'max hops cannot be more than 255'; }
+        if (x === '-f') { if (int(v, 1, 255)) first = +v; else bad = 'first hop out of range'; }
+        if (x === '-q') { if (int(v, 1, 10)) nq = +v; else bad = 'no more than 10 probes per hop'; }
+        continue;
+      }
+      if (x === '-I' || x === '--icmp') method = 'icmp';
+      else if (x === '-T' || x === '--tcp') method = 'tcp';
+      else if (x === '-U' || x === '--udp') method = 'udp';
+      else if (!x.startsWith('-')) { if (!target) target = x; else if (int(x, 28, 65000)) size = +x; }
+      else if (!['-n', '-4', '-6', '-F', '-r', '-e', '-A', '-d'].includes(x)) bad ||= `Bad option \`${x}' (argc ${k + 1})`;
+    }
+    const numeric = args.includes('-n');
+    const fam = args.includes('-4') ? 4 : args.includes('-6') || c.endsWith('6') ? 6 : 0;
+    if (!target) { print('用法：traceroute [-I | -T] [-p 埠] [-m 最多幾站] [-f 從第幾站] [-q 每站幾個] [-n] [-4 | -6] <IP 或網域>', 'warn'); return; }
+    if (bad) { print(bad, 'bad'); return; }
+    if (first > max) { print('first hop out of range', 'bad'); return; }
+    // TCP SYN 的探測封包要自己組（raw socket），一般使用者不行
+    if (method === 'tcp' && !sudo) {
+      print('You do not have enough privileges to use this traceroute method.', 'bad');
+      print('socket: Operation not permitted', 'bad');
+      print('  ↳ -T（TCP SYN）要 root 權限：前面加 sudo。預設的 UDP 與 -I（ICMP Echo）不用', 'hint');
+      return;
+    }
+    const named = !target.includes(':') && parseIp(target) == null;
+    // 用名稱：電腦有全域的 IPv6 位址、名稱又有 AAAA 時優先用 IPv6（-4 / -6 可以指定）
+    const r6 = named && fam !== 4 && st().v6 && (fam === 6 || dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.length)) ? resolveName(st(), dev.id, target, 0, { type: 'AAAA' }) : null;
+    if (named && fam === 6 && !(r6 && r6.ok)) { print(`${target}: Name or service not known`, 'bad'); print('  ↳ ' + (r6 ? r6.reason : '這台電腦沒有 IPv6'), 'hint'); return; }
+    const v6 = target.includes(':') || !!(r6 && r6.ok);
+    let dst, pre = { log: [], hops: [] };
+    if (v6) {
+      dst = r6 && r6.ok ? r6.ip6 : parseIp6(target);
+      if (dst == null) { print(`traceroute: ${target}: Name or service not known`, 'bad'); print('  ↳ IPv6 位址的格式不正確', 'hint'); return; }
+      if (r6) pre = r6;
+    } else {
+      const r = resolve(target);
+      if (!r.ok) { print(`${target}: ${/逾時|沒有回應|連不到|失敗/.test(r.reason || '') ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+      dst = r.ip; pre = r;
+    }
+    const a = v6 ? fmtIp6(dst) : fmtIp(dst), bytes = size ?? (v6 ? 80 : 60);
+    const t = traceroute(st(), dev.id, { dst, v6, method, ...(port ? { port } : {}), max, first, probes: nq, bytes });
+    const res = t.res, name = (id) => (st().devices[id] ? st().devices[id].name : '');
+    app.showTrace(`${dev.name}> ${line}`, [...pre.log, ...t.log], [...pre.hops, ...t.hops], { ...res, ok: t.reached });
+    if (v6 && r6 && r6.ok && fam !== 6) print(`  ↳ ${target} 有 AAAA 記錄，這台電腦也有 IPv6 位址，所以用 IPv6；要用 IPv4 請加 -4`, 'hint');
+    print(`traceroute to ${named ? target : a} (${a}), ${max} hops max, ${bytes} byte packets`);
+    const out = v6 ? null : lookupRoute(dev, dst), mine = out && out.iface && out.iface.rt ? out.iface.rt.ip : null;
+    const local = !t.reached && res.failDev === dev.id && res.phase === 'request' && !res.ttlx;
+    // 這台電腦自己就沒有往那裡的路由：探測封包根本送不出去
+    if (local && (v6 ? res.failCode === 'N' : mine == null)) {
+      print('connect: Network is unreachable', 'bad');
+      print('  ↳ ' + res.reason, 'hint');
+      return;
+    }
+    // Ubuntu 會把預設閘道顯示成 _gateway；其他的站沒有反解，名稱就是位址
+    const gw = out && out.iface && out.iface.rt ? out.iface.rt.gw : null;
+    const nm = (ip) => (v6 ? (numeric ? fmtIp6(ip) : `${fmtIp6(ip)} (${fmtIp6(ip)})`) : numeric ? fmtIp(ip) : `${ip === gw ? '_gateway' : fmtIp(ip)} (${fmtIp(ip)})`);
+    const dstName = numeric ? a : `${named ? target : a} (${a})`;
+    const row = (n, text, cls) => print(`${String(n).padStart(2)} ${text}`, cls);
+    // 目的地和自己在同一個網段，卻問不到它的 MAC：三秒之後核心自己回報 Host Unreachable（來源是自己的位址）
+    if (local && !res.silent && (v6 ? res.failCode === 'H' : /^ARP 沒有回應/.test(res.reason || ''))) {
+      const me = v6 ? (res.srcIp != null ? fmtIp6(res.srcIp) : a) : fmtIp(mine);
+      row(first, ` ${numeric ? me : `${dev.name.replace(/\s+/g, '-')} (${me})`}  3052.345 ms !H  3052.312 ms !H  3052.284 ms !H`, 'bad');
+      print(`  ↳ !H：${a} 和這台電腦在同一個網段，但是問不到它的 MAC（${v6 ? '鄰居探索' : 'ARP'} 等了 3 秒沒有回應），核心自己回報 Host Unreachable`, 'hint');
+      print('  ↳ ' + res.reason, 'hint');
+      return;
+    }
+    const MARK = { N: '!N', H: '!H', A: '!X' };
+    let mark = null, firstIsp = 0, lastIsp = 0, lost = null;
+    for (const x of t.rows) {
+      const ans = x.probes.filter((p) => p.from != null);
+      if (x.isp) { firstIsp ||= x.ttl; lastIsp = x.ttl; }
+      // 括號裡的設備名稱是遊戲加的註解：真的 traceroute 只有位址（查得到反解的才有名稱）
+      if (!ans.length) {
+        if (!x.isp && !x.noIp && x.why && !lost && !(t.stuck && x === t.rows[t.rows.length - 1])) lost = x;
+        row(x.ttl, ' ' + Array(nq).fill('*').join(' ') + (x.noIp ? `  （VPN 通道裡的那一站：${name(x.dev)}）` : ''), t.stuck && x === t.rows[t.rows.length - 1] ? 'bad' : undefined);
+        continue;
+      }
+      // 和真的一樣：每一個探測封包前面一個空白；位址換了才再印一次；沒有回答的印 *
+      let prev = null, text = '';
+      for (const p of x.probes) {
+        if (p.from == null) { text += ' *'; continue; }
+        if (p.from !== prev) text += ' ' + (p.reached ? dstName : nm(p.from));
+        prev = p.from;
+        text += `  ${p.ms.toFixed(3)} ms${p.code ? ' ' + MARK[p.code] : ''}`;
+      }
+      const hit = ans.some((p) => p.reached), m = ans.find((p) => p.code);
+      if (m) mark = m;
+      const note = hit ? '' : x.isp ? (x.ttl === firstIsp && res.isp && res.isp.edge === ans[0].from ? '  （業者的閘道）' : '') : `  （${name(ans[0].dev)}）`;
+      row(x.ttl, text + note, hit ? 'ok' : m ? 'bad' : undefined);
+    }
+    const last = t.rows.length ? t.rows[t.rows.length - 1].ttl : first - 1;
+    if (lastIsp > firstIsp) print(`  ↳ 第 ${firstIsp}–${lastIsp} 站在網際網路上：業者與上游骨幹的路由器。100.64.x.x 是電信業者內部共用的位址（RFC 6598），「* * *」是那一站不回應 traceroute — 都很常見，不代表不通`, 'hint');
+    if (lost) print(`  ↳ 第 ${lost.ttl} 站的 * * *：探測封包到了那一站，它回的錯誤訊息卻沒有回到這裡 —— ${lost.why}`, 'hint');
+    if (t.reached) {
+      // 目的地是 IOS 的設備：它的 ICMP unreachable 有速率限制，中間那一個探測封包得不到回答
+      if (t.rows[t.rows.length - 1].probes.some((p) => p.from == null)) print('  ↳ 最後一站中間的 *：目的地（Cisco IOS）的 ICMP unreachable 有速率限制（預設 500 毫秒一個），緊接著送的那個探測封包沒有得到回答 —— 不是掉封包', 'hint');
+      return;
+    }
+    if (mark) {
+      const code = MARK[mark.code];
+      print(`  ↳ ${code}：${mark.code === 'A' ? `被那一站的 ACL 擋掉（${v6 ? 'ICMPv6 ' : ''}administratively prohibited）` : mark.code === 'N' ? `那一站沒有通往目的地的路由（${v6 ? 'ICMPv6 no route to destination' : 'network unreachable'}）` : v6 ? '那一站在自己的網段上問不到這個位址（ICMPv6 address unreachable）' : '那一站找不到目的主機（host unreachable）'}`, 'hint');
+      print('  ↳ ' + res.reason, 'hint');
+    } else if (t.stuck) {
+      // 探測封包在同一個地方被默默丟掉：之後每一站都一樣（真的 traceroute 會一站一站等到逾時，一直印到最後一站）
+      for (let n = last + 1; n <= Math.min(max, last + 2); n++) row(n, ' ' + Array(nq).fill('*').join(' '), 'bad');
+      if (last + 2 < max) print(`  ↳ 之後一直到第 ${max} 站都是 * * *：真的 traceroute 每一站都要等到逾時才換下一站，這裡省略`, 'hint');
+      print('  ↳ ' + res.reason, 'hint');
+    } else if (last >= max) print(t.looped ? `  ↳ 走了 ${max} 站還沒到：同樣的幾台路由器一再出現，就是路由迴圈 —— 封包在它們之間繞到 TTL 用完` : `  ↳ 走了 ${max} 站還沒到（-m 可以調整最多幾站，預設 30）`, 'hint');
+    // 預設的探測封包是 UDP：只放行 ping 的防火牆 / ACL 會把它擋掉
+    if (method === 'udp' && (t.stuck || (mark && mark.code === 'A'))) {
+      const icmp = v6 ? transact6(st(), dev.id, dst, { quiet: true }) : transact(st(), dev.id, { proto: 'icmp', dst, quiet: true });
+      if (icmp.ok) print(`  ↳ ping 得到 ${a}，traceroute 卻走不完：traceroute 預設送的是 UDP（目的埠 33434 起），路上的防火牆或 ACL 只放行了 ICMP。加 -I 改用 ICMP Echo（traceroute -I ${named ? target : a}），或 sudo traceroute -T -p 443 用 TCP SYN`, 'hint');
+    }
+  }
+
+  /** ping（iputils）。ping -M do -s 1472 <IP>：-s 是資料的大小（IP 封包再多 28 位元組），-M do 設 DF 不可分段；-t 是送出去的 TTL（IPv6 的 Hop Limit） */
   function pingCmd(c, args, line) {
-    const trace = c.startsWith('trace');
     const takes = ['-s', '-c', '-M', '-W', '-i', '-t', '-I', '-w', '-m'];
-    let target = '', data = null, df = false, badSize = null, count = null, every = 1, limit = null, bad = null;
+    let target = '', data = null, df = false, badSize = null, count = null, every = 1, limit = null, bad = null, ttl = null;
     for (let k = 0; k < args.length; k++) {
       const x = args[k];
       if (takes.includes(x)) {
@@ -1227,23 +1357,22 @@ export function buildTerminal(ctx, body) {
         if (x === '-c') { if (Number.isInteger(+v) && +v >= 1) count = +v; else bad = `ping: invalid argument: '${v ?? ''}': out of range: 1 <= value <= 9223372036854775807`; }
         if (x === '-i') { if (+v >= 0.2) every = +v; else bad = +v >= 0 ? 'ping: cannot flood; minimal interval allowed for user is 200ms' : `ping: invalid argument: '${v ?? ''}'`; }
         if (x === '-w') { if (+v >= 1) limit = +v; else bad = `ping: invalid argument: '${v ?? ''}': out of range: 0 <= value <= 2147483`; }
+        if (x === '-t') { if (Number.isInteger(+v) && +v >= 1 && +v <= 255) ttl = +v; else bad = `ping: invalid argument: '${v ?? ''}': out of range: 0 <= value <= 255`; }
         continue;
       }
       if (!x.startsWith('-') && !target) target = x;
     }
     const quiet = args.includes('-q');
     if (badSize != null) { print(`ping: invalid argument: '${badSize}': out of range: 0 <= value <= 65507`, 'bad'); return; }
-    if (bad && !trace) { print(bad, 'bad'); return; }
-    const dataLen = data ?? 56, numeric = args.includes('-n');
+    if (bad) { print(bad, 'bad'); return; }
+    const dataLen = data ?? 56;
     // 用名稱連線：電腦有全域的 IPv6 位址、名稱又有 AAAA 時優先用 IPv6（-4 / -6 可以指定）
     const fam = args.includes('-4') ? 4 : args.includes('-6') || c.endsWith('6') ? 6 : 0;
     const named = !!target && !target.includes(':') && parseIp(target) == null;
     const r6 = named && fam !== 4 && st().v6 && (fam === 6 || dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.length)) ? resolveName(st(), dev.id, target, 0, { type: 'AAAA' }) : null;
-    const ms3 = (list) => list.map((v) => `${v.toFixed(3)} ms`).join('  ');
-    const row = (n, text, cls) => print(`${String(n).padStart(2)}  ${text}`, cls);
     // ping：送第一個封包（場景裡播這一個的動畫），之後照模擬時鐘一秒一個（ui/jobs.js），到 Ctrl+C、送滿 -c 或 -w 的期限為止
     const start = (spec, head, pre, note) => {
-      const job = pingStart(st(), dev.id, { ...spec, size: dataLen, df, count, every, limit, quiet });
+      const job = pingStart(st(), dev.id, { ...spec, size: dataLen, df, count, every, limit, quiet, ...(ttl ? { ttl } : {}) });
       const first = pingStep(st(), job);
       app.showTrace(`${dev.name}> ${line}`, [...pre.log, ...first.res.log], [...pre.hops, ...first.res.hops], first.res);
       if (note) print(note, 'hint');
@@ -1255,67 +1384,21 @@ export function buildTerminal(ctx, body) {
       if (!count && !limit && !app.pingTold) { app.pingTold = true; print('  ↳ ping 會一直送到按 Ctrl+C 為止（真的終端機也是）；只要送幾個就加 -c，例如 ping -c 4 8.8.8.8。它在跑的時候可以去改別台設備，回來看哪幾個封包掉了', 'hint'); }
       if (app.paused) print('  ↳ 模擬時間暫停中：按上方的繼續，下一個封包才會送出去', 'hint');
     };
-    if (!target) { print(trace ? '用法：traceroute <IP 或網域>' : '用法：ping [-c 次數] [-i 間隔] [-w 期限] [-4 | -6] <IP 或網域>', 'warn'); return; }
-    if (named && fam === 6 && !(r6 && r6.ok)) { print(`${trace ? target : 'ping'}: ${trace ? 'Name or service not known' : `${target}: Name or service not known`}`, 'bad'); print('  ↳ ' + (r6 ? r6.reason : '這台電腦沒有 IPv6'), 'hint'); return; }
+    if (!target) { print('用法：ping [-c 次數] [-i 間隔] [-w 期限] [-s 資料大小] [-t TTL] [-4 | -6] <IP 或網域>', 'warn'); return; }
+    if (named && fam === 6 && !(r6 && r6.ok)) { print(`ping: ${target}: Name or service not known`, 'bad'); print('  ↳ ' + (r6 ? r6.reason : '這台電腦沒有 IPv6'), 'hint'); return; }
     if (target.includes(':') || (r6 && r6.ok)) {
       // ── IPv6 ──
       const d6 = r6 && r6.ok ? r6.ip6 : parseIp6(target);
-      if (d6 == null) { print(`${trace ? 'traceroute' : 'ping'}: ${target}: Name or service not known`, 'bad'); print('  ↳ IPv6 位址的格式不正確', 'hint'); return; }
+      if (d6 == null) { print(`ping: ${target}: Name or service not known`, 'bad'); print('  ↳ IPv6 位址的格式不正確', 'hint'); return; }
       const a6 = fmtIp6(d6), why6 = r6 && r6.ok && fam !== 6 ? `  ↳ ${target} 有 AAAA 記錄，這台電腦也有 IPv6 位址，所以用 IPv6；要用 IPv4 請加 -4` : '';
-      if (!trace) { start({ fam: 6, dst: d6, name: named ? target : a6 }, `PING ${named ? target : a6}(${a6}) ${dataLen} data bytes`, r6 || { log: [], hops: [] }, why6); return; }
-      const res = transact6(st(), dev.id, d6);
-      app.showTrace(`${dev.name}> ${line}`, [...(r6 ? r6.log : []), ...res.log], [...(r6 ? r6.hops : []), ...res.hops], res);
-      if (why6) print(why6, 'hint');
-      {
-        print(`traceroute to ${named ? target : a6} (${a6}), 30 hops max, 80 byte packets`);
-        const cols = (dv) => ms3(rttSamples(st(), res, 3, 74, dv));
-        // 這台電腦自己就沒有往那裡的路由：探測封包根本送不出去
-        if (!res.ok && res.failDev === dev.id && res.failCode === 'N') { print('connect: Network is unreachable', 'bad'); print('  ↳ ' + res.reason, 'hint'); return; }
-        const nm6 = (a) => (numeric ? fmtIp6(a) : `${fmtIp6(a)} (${fmtIp6(a)})`);
-        // 路由器回了 ICMPv6 Destination Unreachable：那一站的時間後面有記號。沒有路由的那一台只出現一次（它連 Hop Limit 都還沒檢查就丟了）；
-        // 問不到位址、出方向的 ACL 則是同一台出現兩次 —— 前一列是它回的 Time Exceeded，後一列才是錯誤
-        const u = res.unr, mark = u ? { N: '!N', A: '!X', H: '!H' }[u.code] : null;
-        const list = mark && u.same ? res.l3.slice(0, -1) : res.l3;
-        list.forEach((x, n) => row(n + 1, `${nm6(x.ip6)}  ${cols(x.dev)}  （${st().devices[x.dev].name}）`));
-        if (res.ok) row(list.length + 1, `${numeric ? a6 : `${named ? target : a6} (${a6})`}  ${cols(null)}`, 'ok');
-        else if (mark) {
-          row(list.length + 1, `${nm6(u.from)}  ${rttSamples(st(), res, 3, 74, u.dev).map((v) => `${v.toFixed(3)} ms ${mark}`).join('  ')}  （${st().devices[u.dev].name}）`, 'bad');
-          print(`  ↳ ${mark}：${u.code === 'A' ? '被那一站的 ACL 擋掉（ICMPv6 administratively prohibited）' : u.code === 'N' ? '那一站沒有通往目的地的路由（ICMPv6 no route to destination）' : '那一站在自己的網段上問不到這個位址（ICMPv6 address unreachable）'}`, 'hint');
-          print('  ↳ ' + res.reason, 'hint');
-        } else { row(list.length + 1, '* * *', 'bad'); print('  ↳ ' + res.reason, 'hint'); }
-        return;
-      }
+      start({ fam: 6, dst: d6, name: named ? target : a6 }, `PING ${named ? target : a6}(${a6}) ${dataLen} data bytes`, r6 || { log: [], hops: [] }, why6);
+      return;
     }
     // ── IPv4 ──
     const r = resolve(target);
-    if (!r.ok) { print(`${trace ? target : 'ping: ' + target}: ${/逾時|沒有回應|連不到|失敗/.test(r.reason || '') ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
-    const ip = fmtIp(r.ip), isName = target !== ip;
-    if (!trace) { start({ fam: 4, dst: r.ip, name: target }, `PING ${target} (${ip}) ${dataLen}(${dataLen + 28}) bytes of data.`, r); return; }
-    const res = transact(st(), dev.id, { proto: 'icmp', dst: r.ip });
-    app.showTrace(`${dev.name}> ${line}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
-    const unr = unreachOf(st(), dev.id, res);
-    const out = lookupRoute(dev, r.ip);
-    {
-      print(`traceroute to ${target} (${ip}), 30 hops max, 60 byte packets`);
-      const gw = out && out.iface && out.iface.rt ? out.iface.rt.gw : null;
-      // Ubuntu 會把預設閘道顯示成 _gateway；其他的站沒有反解，名稱就是位址
-      const nm = (a) => (numeric ? fmtIp(a) : `${a === gw ? '_gateway' : fmtIp(a)} (${fmtIp(a)})`);
-      const cols = (dv) => ms3(rttSamples(st(), res, 3, 74, dv));
-      let n = 0;
-      // 括號裡的設備名稱是遊戲加的註解：真的 traceroute 只有位址（查得到反解的才有名稱）
-      for (const x of res.l3) row(++n, x.ip == null ? `* * *  （VPN 通道裡的那一站：${st().devices[x.dev].name}）` : `${nm(x.ip)}  ${cols(x.dev)}  （${st().devices[x.dev].name}）`);
-      // 目的地在網際網路上：業者的閘道之後，骨幹裡還有幾站
-      const far = res.ok || res.phase === 'reply' ? ispRows(st(), res, 3, 74) : [], first = n + 1;
-      far.forEach((x, k) => row(++n, x.ip == null ? '* * *' : `${nm(x.ip)}  ${ms3(x.ms)}${k === 0 && res.isp.edge != null ? '  （業者的閘道）' : ''}`));
-      if (res.ok) row(++n, `${numeric ? ip : `${isName ? target : ip} (${ip})`}  ${cols(null)}`, 'ok');
-      else if (unr) { row(++n, `${nm(unr.from)}  ${cols(unr.dev)} !${unr.code === 'A' ? 'X' : unr.code}  * *`, 'bad'); print(`  ↳ !${unr.code === 'A' ? 'X' : unr.code}：${unr.code === 'A' ? '被那一站的 ACL 擋掉（administratively prohibited）' : unr.code === 'N' ? '那一站沒有通往目的地的路由（network unreachable）' : '那一站找不到目的主機（host unreachable）'}。${res.reason}`, 'hint'); }
-      else {
-        if (res.phase === 'reply') row(++n, '* * *');
-        row(++n, '* * *', 'bad');
-        print('  ↳ ' + res.reason, 'hint');
-      }
-      if (far.length > 1) print(`  ↳ 第 ${first}–${first + far.length - 1} 站在網際網路上：業者與上游骨幹的路由器。100.64.x.x 是電信業者內部共用的位址（RFC 6598），「* * *」是那一站不回應 traceroute — 都很常見，不代表不通`, 'hint');
-    }
+    if (!r.ok) { print(`ping: ${target}: ${/逾時|沒有回應|連不到|失敗/.test(r.reason || '') ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+    const ip = fmtIp(r.ip);
+    start({ fam: 4, dst: r.ip, name: target }, `PING ${target} (${ip}) ${dataLen}(${dataLen + 28}) bytes of data.`, r);
   }
 
   /** curl：HTTP 會跟著 301 轉到 HTTPS（加 -L）、HTTPS 會驗證憑證（-k 略過）、-I 只看標頭、-v 看 TLS 的細節 */

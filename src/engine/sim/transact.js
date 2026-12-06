@@ -70,27 +70,32 @@ export function closeFlow(state, cid) {
 /**
  * 路由器把 ICMP 錯誤訊息送回給原本送封包的那一台：回傳 { ok, srcIp } 或 { ok:false, reason, failDev }。
  * ptb.mtu：「需要分段」(type 3 code 4)，中途的 ACL 擋掉 ICMP 就會送不到（PMTUD 黑洞）；
- * ptb.unreach（'N' | 'H' | 'A'）：Destination Unreachable —— 沒有路由、ARP 問不到、被 ACL 擋掉。
+ * ptb.unreach（'N' | 'H' | 'A' | 'U'）：Destination Unreachable —— 沒有路由、ARP 問不到、被 ACL 擋掉、目的地的那個 UDP 埠沒有程式在聽；
+ * ptb.timex：Time Exceeded (type 11 code 0) —— TTL 在這一站減到 0（traceroute 靠它知道每一站是誰）。
+ * ptb.srcIp：錯誤訊息的來源位址（沒有給就是往來源那個方向的介面位址）；ptb.name：畫面上怎麼稱呼回報的那一台（業者骨幹裡的路由器沒有自己的設備）。
  * 錯誤訊息是真的封包：照那台路由器的路由表走回去，路上的 ACL、NAT（還原成內部的位址）、防火牆都照樣算
  */
 function icmpBack(state, ctx, ptb, senderId) {
-  const r = state.devices[ptb.at], p = ptb.pkt, un = ptb.unreach, code = un ? UNREACH_CODE[un] : 4;
+  const r = state.devices[ptb.at], p = ptb.pkt, un = ptb.unreach, tx = !!ptb.timex, code = tx ? 0 : un ? UNREACH_CODE[un] : 4, who = ptb.name || r.name;
   const route = lookupRoute(r, p.src, undefined, ptb.vrf || '');
   if (!route || route.null0 || !route.iface || !route.iface.rt || route.iface.rt.ip == null) return { ok: false, reason: `${r.name} 沒有回到 ${fmtIp(p.src)} 的路由`, failDev: r.id };
-  const srcIp = route.iface.rt.ip;
-  ctx.log.push({ dev: r.id, kind: 'tx', text: un
-    ? `回報 ICMP Destination Unreachable（type 3 code ${code}，${UNREACH_NAME[code]}）給 ${fmtIp(p.src)}`
-    : `回報 ICMP「需要分段」(type 3 code 4，下一段的 MTU 是 ${ptb.mtu}) 給 ${fmtIp(p.src)}` });
-  if (un && !QUIET) {
+  const srcIp = ptb.srcIp ?? route.iface.rt.ip;
+  ctx.log.push({ dev: r.id, kind: 'tx', text: tx
+    ? `${ptb.name ? ptb.name + ' ' : ''}回報 ICMP Time Exceeded（type 11 code 0，TTL 在轉送途中用完）給 ${fmtIp(p.src)}，來源位址 ${fmtIp(srcIp)}`
+    : un ? `回報 ICMP Destination Unreachable（type 3 code ${code}，${UNREACH_NAME[code]}）給 ${fmtIp(p.src)}`
+      : `回報 ICMP「需要分段」(type 3 code 4，下一段的 MTU 是 ${ptb.mtu}) 給 ${fmtIp(p.src)}` });
+  if ((un || tx) && !QUIET && !ptb.name) {
     // debug ip icmp
     const dbg = debugOf(state, r.id);
-    if (dbg && dbg.icmp) debugLog(state, r, `ICMP: dst (${fmtIp(p.dst)}) ${un === 'A' ? 'administratively prohibited unreachable' : un === 'H' ? 'host unreachable' : 'net unreachable'} sent to ${fmtIp(p.src)}`);
+    if (dbg && dbg.icmp) debugLog(state, r, tx ? `ICMP: time exceeded (time to live) sent to ${fmtIp(p.src)} (dest was ${fmtIp(p.dst)}), topology BASE, dscp 0 topoid 0`
+      : `ICMP: dst (${fmtIp(p.dst)}) ${un === 'A' ? 'administratively prohibited unreachable' : un === 'H' ? 'host unreachable' : un === 'U' ? 'port unreachable' : 'net unreachable'} sent to ${fmtIp(p.src)}`);
   }
-  const ic = { proto: 'icmp', icmpErr: un ? 'unreach' : 'frag', ...(un ? { code } : { mtu: ptb.mtu }), src: srcIp, dst: p.src, sport: 0, dport: 0, ttl: initTtl(r), reply: false, len: 56, inner: { proto: p.proto, src: p.src, sport: p.sport, dst: p.dst, dport: p.dport, ttl: p.ttl } };
+  const ic = { proto: 'icmp', icmpErr: tx ? 'timex' : un ? 'unreach' : 'frag', ...(tx ? {} : un ? { code } : { mtu: ptb.mtu }), src: srcIp, dst: p.src, sport: 0, dport: 0, ttl: initTtl(r), reply: false, len: 56, inner: { proto: p.proto, src: p.src, sport: p.sport, dst: p.dst, dport: p.dport, ttl: p.ttl } };
   const f = forward(state, ctx, r.id, ic);
   if (f.ok && f.dev === senderId) {
-    ctx.log.push({ dev: senderId, kind: 'rx', text: un
-      ? `收到 ${fmtIp(srcIp)}（${r.name}）的 ICMP Destination Unreachable（${UNREACH_NAME[code]}）`
+    ctx.log.push({ dev: senderId, kind: 'rx', text: tx
+      ? `收到 ${fmtIp(srcIp)}（${who}）的 ICMP Time Exceeded：封包的 TTL 在它那裡減到 0`
+      : un ? `收到 ${fmtIp(srcIp)}（${who}）的 ICMP Destination Unreachable（${UNREACH_NAME[code]}）`
       : `收到 ${r.name} 的 ICMP「需要分段」：通往 ${fmtIp(p.dst)} 的路徑 MTU 是 ${ptb.mtu}` });
     return { ok: true, srcIp };
   }
@@ -164,6 +169,58 @@ function transactInner(state, fromId, spec) {
     if (back.ok) return done({ ok: false, reason: `${who} 回報 ICMP「需要分段，但設定了 DF」：往下一段的 MTU 只有 ${a.ptb.mtu}`, failDev: a.dev, phase: 'request', ptb: { mtu: a.ptb.mtu, from: back.srcIp, dev: a.ptb.at } });
     return done({ ok: false, reason: `${a.reason}；它回報的 ICMP「需要分段」也送不回來（${back.reason}）`, failDev: back.failDev || a.dev, phase: 'request' });
   }
+  // traceroute 的探測封包：spec.probe 是這一站的第幾個（0 起）。IOS 的 ICMP unreachable 有速率限制（ip icmp rate-limit unreachable，預設 500 毫秒一個）：
+  // 第一個探測的回答一到，traceroute 馬上送第二個 —— 它就得不到回答（等 3 秒逾時之後送的第三個又有了）：熟悉的「1 msec * 1 msec」。Time Exceeded 不受這個限制
+  const limited = (id) => {
+    const d = state.devices[id];
+    if (spec.probe !== 1 || !(d.kind === 'router' || d.kind === 'l3switch' || d.kind === 'mswitch')) return false;
+    ctx.log.push({ dev: id, kind: 'info', text: `${d.name} 的 ICMP unreachable 有速率限制（500 毫秒一個）：緊接著的這一個不回` });
+    return true;
+  };
+  // TTL 在某一台路由器減到 0：它丟掉封包，回 ICMP Time Exceeded（來源位址是封包進來的那個介面）
+  if (!a.ok && a.ttlx) {
+    const x = a.ttlx, who = state.devices[x.at];
+    const res = { ok: false, reason: a.reason, failDev: a.dev, phase: 'request', ttlx: true };
+    if (x.ip == null) { res.noIp = true; res.reason += `。${who.name} 收到封包的那個介面沒有 IP 位址，回不了 ICMP Time Exceeded`; }
+    else {
+      const back = icmpBack(state, ctx, { ...x, timex: true, srcIp: x.ip }, fromId);
+      if (back.ok) res.unr = { code: 'T', from: back.srcIp, dev: x.at };
+      else res.reason += `；${who.name} 回報的 ICMP Time Exceeded 也送不回來（${back.reason}）`;
+    }
+    return done(res);
+  }
+  // 目的地在網際網路上（不是業者的閘道自己）：到了業者的閘道之後，骨幹裡還有幾站。TTL 不夠走完的話，停在其中一站
+  const net = a.ok || a.closed ? state.devices[a.dev] : null;
+  if (net && net.kind === 'internet' && !net.ifaces.some((i) => i.rt && i.rt.ip === pkt.dst)) {
+    ctx.isp = ispPath(net, pkt.dst, pkt.src);
+    const list = [ctx.isp.edge, ...ctx.isp.hops].filter((x, k) => k > 0 || x != null);
+    if (pkt.ttl <= list.length) {
+      const at = list[pkt.ttl - 1], edge = pkt.ttl === 1 && ctx.isp.edge != null;
+      const res = { ok: false, failDev: a.dev, phase: 'request', ttlx: true, ispHop: true, ispIdx: pkt.ttl - 1, reason: `TTL 用完了：封包停在${edge ? `業者的閘道（${net.name}）` : '業者骨幹裡的一台路由器'}，還沒到 ${fmtIp(pkt.dst)}` };
+      if (at == null) {
+        res.reason += '。這一站不回應 traceroute（骨幹的路由器常常不回 ICMP Time Exceeded，不代表不通）';
+        ctx.log.push({ dev: a.dev, kind: 'drop', text: res.reason });
+        return done(res);
+      }
+      ctx.log.push({ dev: a.dev, kind: 'drop', text: res.reason });
+      const back = icmpBack(state, ctx, { at: a.dev, timex: true, srcIp: at, ...(edge ? {} : { name: '業者骨幹裡的路由器' }), pkt: { ...pkt, ttl: 1 } }, fromId);
+      if (back.ok) res.unr = { code: 'T', from: at, dev: a.dev, isp: true };
+      else res.reason += `；它回報的 ICMP Time Exceeded 送不回來（${back.reason}）`;
+      return done(res);
+    }
+  }
+  // 到了目的地，但那個埠沒有程式在聽：TCP 是對方回 RST；UDP 是對方回 ICMP Port Unreachable（type 3 code 3）—— traceroute 靠它知道到了
+  if (!a.ok && a.closed) {
+    const res = { ok: false, reason: a.reason, failDev: a.dev, phase: 'request', closed: true };
+    if (pkt.proto === 'udp') {
+      if (limited(a.dev)) res.limited = true;
+      else {
+        const back = icmpBack(state, ctx, { at: a.dev, unreach: 'U', vrf: a.vrf, srcIp: pkt.dst, pkt: { ...pkt } }, fromId);
+        if (back.ok) res.unr = { code: 'U', from: back.srcIp, dev: a.dev };
+      }
+    }
+    return done(res);
+  }
   if (!a.ok) {
     let reason = a.reason;
     const v = src.rt.vpn;
@@ -174,7 +231,8 @@ function transactInner(state, fromId, spec) {
     const res = { ok: false, reason, failDev: a.dev, phase: 'request', ...(a.l2 ? { silent: true } : {}) }; // silent：被第二層的設備默默丟掉，沒有任何回應
     // 路由器丟掉轉送中的封包時回的 ICMP Destination Unreachable：真的送回來了，來源才會知道（ping 的 U、Destination Host Unreachable）
     const un = unreachWould(state, fromId, { ...res, l3: ctx.l3 });
-    if (un) {
+    if (un && limited(un.dev)) res.limited = true;
+    else if (un) {
       const back = icmpBack(state, ctx, { at: un.dev, unreach: un.code, vrf: a.vrf, pkt: { ...pkt } }, fromId);
       if (back.ok) res.unr = { code: un.code, from: back.srcIp, dev: un.dev };
     }

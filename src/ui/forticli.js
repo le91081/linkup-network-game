@@ -5,7 +5,8 @@ import { transact } from '../engine/sim.js';
 import { transact6 } from '../engine/sim6.js';
 import { parseIp6, fmtIp6 } from '../engine/ip6.js';
 import { PING6_ERR } from '../engine/pingjob.js';
-import { rttSamples, pingStats, ispRows } from '../engine/latency.js';
+import { pingStats } from '../engine/latency.js';
+import { traceroute } from '../engine/traceroute.js';
 import { fortiSession } from '../engine/fortios.js';
 import { sniffing, stopSniff } from '../engine/wire.js';
 import { consoleFollow } from './cli.js';
@@ -63,27 +64,57 @@ export function fortiRun(app, devId, sess, line, print) {
       if (!res.ok) print('  ↳ ' + res.reason, 'hint');
     }
   }
-  if (r.trace) {
-    const st = app.state, d = st.devices[devId], ip = parseIp(r.trace);
-    const res = transact(st, d.id, { proto: 'icmp', dst: ip });
-    app.showTrace(`${d.name} # ${text}`, res.log, res.hops, res);
-    print(`traceroute to ${fmtIp(ip)} (${fmtIp(ip)}), 32 hops max, 3 probe packets per hop, 84 byte packets`);
-    const t = (dv) => rttSamples(st, res, 3, 84, dv).map((v) => `${v.toFixed(3)} ms`).join('  ');
-    res.l3.forEach((x, n) => print(` ${n + 1}  ${x.ip == null ? '*' : `${fmtIp(x.ip)}  ${t(x.dev)}`}`, 'pre'));
-    // 目的地在網際網路上：業者的閘道之後，骨幹裡還有幾站
-    const far = res.ok ? ispRows(st, res, 3, 84) : [];
-    far.forEach((x, k) => print(` ${res.l3.length + k + 1}  ${x.ip == null ? '* * *' : `${fmtIp(x.ip)}  ${x.ms.map((v) => `${v.toFixed(3)} ms`).join('  ')}`}`, 'pre'));
-    if (res.ok) print(` ${res.l3.length + far.length + 1}  ${fmtIp(ip)}  ${t(null)}`, 'ok');
-    else { for (let k = 1; k <= 3; k++) print(` ${res.l3.length + k}  * * *`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+  // execute traceroute / tracert6：busybox 那一套 —— UDP 的探測封包（目的埠 33434 起），一站一站送，每一站三個
+  if (r.trace || r.trace6) {
+    const st = app.state, d = st.devices[devId], v6 = !!r.trace6, dst = v6 ? parseIp6(r.trace6) : parseIp(r.trace);
+    const fa = (x) => (v6 ? fmtIp6(x) : fmtIp(x)), a = fa(dst);
+    if (v6 && !st.v6) { print('connect: Network is unreachable', 'bad'); print(`  ↳ ${d.name} 沒有任何介面設定 IPv6 位址`, 'hint'); }
+    else {
+      const max = v6 ? 30 : 32, t = traceroute(st, d.id, { dst, v6, max, bytes: v6 ? 56 : 84 }), res = t.res;
+      app.showTrace(`${d.name} # ${text}`, t.log, t.hops, { ...res, ok: t.reached });
+      if (v6 && !t.reached && res.failDev === d.id && res.failCode === 'N') { print('connect: Network is unreachable', 'bad'); print('  ↳ ' + res.reason, 'hint'); }
+      else {
+        print(v6 ? `traceroute to ${a} (${a}) from ${fmtIp6(res.srcIp)}, 30 hops max, 16 byte packets` : `traceroute to ${a} (${a}), 32 hops max, 3 probe packets per hop, 84 byte packets`);
+        const MARK = { N: '!N', H: '!H', A: '!X' }, row = (n, s, cls) => print(`${String(n).padStart(2)}  ${s}`, cls);
+        let mark = null;
+        for (const x of t.rows) {
+          // 位址只印一次，後面每個探測封包一格；沒有回答的是 *
+          let shown = false, s = '', prevStar = false;
+          x.probes.forEach((p, k) => {
+            const star = p.from == null;
+            if (k) s += star && prevStar ? ' ' : '  ';
+            if (star) s += '*';
+            else { s += `${shown ? '' : fa(p.from) + '  '}${p.ms.toFixed(3)} ms${p.code ? ' ' + MARK[p.code] : ''}`; shown = true; }
+            prevStar = star;
+          });
+          const m = x.probes.find((p) => p.code), hit = x.probes.some((p) => p.reached);
+          if (m) mark = m;
+          row(x.ttl, s, hit ? 'ok' : m || (t.stuck && !shown && x === t.rows[t.rows.length - 1]) ? 'bad' : 'pre');
+        }
+        const last = t.rows.length ? t.rows[t.rows.length - 1] : null, n = last ? last.ttl : 0;
+        if (t.reached) {
+          if (last.probes.some((p) => p.from == null)) print('  ↳ 最後一站中間的 *：目的地（Cisco IOS）的 ICMP unreachable 有速率限制（預設 500 毫秒一個），緊接著送的那個探測封包沒有得到回答 —— 不是掉封包', 'hint');
+        } else if (mark) {
+          print(`  ↳ ${MARK[mark.code]}：${mark.code === 'A' ? '被那一站的 ACL 擋掉（administratively prohibited）' : mark.code === 'N' ? '那一站沒有通往目的地的路由' : '那一站找不到目的主機'}`, 'hint');
+          print('  ↳ ' + res.reason, 'hint');
+        } else if (t.stuck) {
+          for (let j = n + 1; j <= Math.min(max, n + 2); j++) row(j, '* * *', 'bad');
+          if (n + 2 < max) print(`  ↳ 之後一直到第 ${max} 站都是 * * *：真的設備每一站都要等到逾時才換下一站，這裡省略`, 'hint');
+          print('  ↳ ' + res.reason, 'hint');
+          const icmp = v6 ? transact6(st, d.id, dst, { quiet: true }) : transact(st, d.id, { proto: 'icmp', dst, quiet: true });
+          if (icmp.ok) print(`  ↳ ping 得到 ${a}，traceroute 卻走不完：traceroute 送的是 UDP（目的埠 33434 起），路上的防火牆或 ACL 只放行了 ICMP`, 'hint');
+        } else if (n >= max) print(t.looped ? `  ↳ 走了 ${max} 站還沒到：同樣的幾台路由器一再出現，就是路由迴圈 —— 封包在它們之間繞到 TTL 用完` : `  ↳ 走了 ${max} 站還沒到`, 'hint');
+      }
+    }
   }
-  // IPv6：FortiOS 的 ping6 / tracert6 是 Linux 那一套的輸出
-  if (r.ping6 || r.trace6) {
-    const st = app.state, d = st.devices[devId], ip = parseIp6(r.ping6 || r.trace6), a = fmtIp6(ip);
+  // IPv6：FortiOS 的 ping6 是 Linux 那一套的輸出
+  if (r.ping6) {
+    const st = app.state, d = st.devices[devId], ip = parseIp6(r.ping6), a = fmtIp6(ip);
     const res = st.v6 ? transact6(st, d.id, ip) : { ok: false, failDev: d.id, failCode: 'N', reason: `${d.name} 沒有任何介面設定 IPv6 位址`, log: [], hops: [], l3: [] };
     app.showTrace(`${d.name} # ${text}`, res.log, res.hops, res);
     const u = res.unr;
     if (!res.ok && res.failDev === d.id && res.failCode === 'N') { print('connect: Network is unreachable', 'bad'); print('  ↳ ' + res.reason, 'hint'); }
-    else if (r.ping6) {
+    else {
       print(`PING ${a}(${a}) 56 data bytes`);
       const t = pingStats(st, res, 5, 118);
       for (let n = 1; n <= 5; n++) {
@@ -95,14 +126,6 @@ export function fortiRun(app, devId, sess, line, print) {
       print(`5 packets transmitted, ${res.ok ? 5 : 0} packets received, ${u ? '+5 errors, ' : ''}${res.ok ? 0 : 100}% packet loss, time 4005ms`, res.ok ? 'ok' : 'bad');
       if (res.ok) { const dev = Math.sqrt(t.list.reduce((x, v) => x + (v - t.avg) ** 2, 0) / t.list.length); print(`rtt min/avg/max/mdev = ${[t.min, t.avg, t.max, dev].map((v) => v.toFixed(3)).join('/')} ms`); }
       if (!res.ok) print('  ↳ ' + res.reason, 'hint');
-    } else {
-      print(`traceroute to ${a} (${a}) from ${fmtIp6(res.srcIp)}, 30 hops max, 16 byte packets`);
-      const t = (dv) => rttSamples(st, res, 3, 78, dv).map((v) => `${v.toFixed(3)} ms`).join('  ');
-      const mark = u ? { N: '!N', A: '!X', H: '!H' }[u.code] : null, list = mark && u.same ? res.l3.slice(0, -1) : res.l3;
-      list.forEach((x, n) => print(` ${n + 1}  ${fmtIp6(x.ip6)}  ${t(x.dev)}`, 'pre'));
-      if (res.ok) print(` ${list.length + 1}  ${a}  ${t(null)}`, 'ok');
-      else if (mark) { print(` ${list.length + 1}  ${fmtIp6(u.from)}  ${rttSamples(st, res, 3, 78, u.dev).map((v) => `${v.toFixed(3)} ms ${mark}`).join('  ')}`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
-      else { for (let k = 1; k <= 3; k++) print(` ${list.length + k}  * * *`, 'bad'); print('  ↳ ' + res.reason, 'hint'); }
     }
   }
   const d = app.state.devices[devId];

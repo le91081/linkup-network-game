@@ -26,6 +26,7 @@ export const PING6_ERR = {
  *   every  -i（幾秒送一個，預設 1）
  *   limit  -w（幾秒之後不管送了幾個都結束）
  *   quiet  -q（只印最後的統計）
+ *   ttl    -t（送出去的 TTL / Hop Limit；路上用完的話，那一站回 Time Exceeded）
  */
 export function pingStart(state, devId, spec) {
   return { dev: devId, ...spec, size: spec.size ?? 56, every: Math.max(0.2, spec.every || 1), t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null };
@@ -51,7 +52,7 @@ export function pingStep(state, job) {
   const put = (t, c) => { if (!job.quiet) lines.push({ t, c }); };
   const v6 = job.fam === 6;
   // IPv6：資料前面是 40 位元組的 IPv6 標頭與 8 位元組的 ICMPv6 標頭
-  const res = v6 ? transact6(state, job.dev, job.dst, { seq: n, ...(job.size !== 56 || job.df ? { size: job.size + 48 } : {}), ...(job.df ? { df: true } : {}) }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, ...(job.df ? { df: true } : {}) });
+  const res = v6 ? transact6(state, job.dev, job.dst, { seq: n, ...(job.size !== 56 || job.df ? { size: job.size + 48 } : {}), ...(job.df ? { df: true } : {}), ...(job.ttl ? { hl: job.ttl } : {}) }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, ...(job.df ? { df: true } : {}), ...(job.ttl ? { ttl: job.ttl } : {}) });
   const addr = v6 ? fmtIp6(job.dst) : fmtIp(job.dst);
   let mine = null;
   if (!v6) { const out = lookupRoute(d, job.dst); mine = out && out.iface && out.iface.rt ? out.iface.rt.ip : null; }
@@ -89,11 +90,13 @@ export function pingStep(state, job) {
     const unr = unreachOf(state, job.dev, res);
     if (res.dfLocal) { job.errs++; put(`ping: local error: message too long, mtu=${res.dfLocal}`, 'bad'); }
     else if (res.ptb) { job.errs++; put(`From ${fmtIp(res.ptb.from)} icmp_seq=${n} Frag needed and DF set (mtu = ${res.ptb.mtu})`, 'bad'); }
-    else if (unr) { job.errs++; put(`From ${fmtIp(unr.from)} icmp_seq=${n} ${unr.code === 'A' ? 'Packet filtered' : unr.code === 'N' ? 'Destination Net Unreachable' : 'Destination Host Unreachable'}`, 'bad'); }
+    // T：TTL 在路上用完（路由迴圈，或 -t 給的 TTL 不夠走到）：那一站回了 Time Exceeded
+    else if (unr) { job.errs++; put(`From ${fmtIp(unr.from)} icmp_seq=${n} ${unr.code === 'T' ? 'Time to live exceeded' : unr.code === 'A' ? 'Packet filtered' : unr.code === 'N' ? 'Destination Net Unreachable' : 'Destination Host Unreachable'}`, 'bad'); }
     else if (res.phase !== 'reply' && !res.silent && res.failDev === job.dev && mine != null) { job.errs++; put(`From ${fmtIp(mine)} icmp_seq=${n} Destination Host Unreachable`, 'bad'); }
   }
   // 不通的原因（遊戲加的註解）：第一次不通、或原因換了才說一次，不會每一個封包都重複
-  const why = res.ok ? null : res.reason || '';
+  // -t 給的 TTL 不夠走到：不是路由迴圈，是自己叫它只走這幾站
+  const why = res.ok ? null : job.ttl && res.ttlx ? `-t ${job.ttl}：封包的 ${v6 ? 'Hop Limit' : 'TTL'} 只有 ${job.ttl}，走到第 ${job.ttl} 站就用完了，那一站回了 Time Exceeded（traceroute 就是這樣一站一站把路徑探出來的）` : res.reason || '';
   if (why && why !== job.why) put('  ↳ ' + why, 'hint');
   job.why = why;
   return { res, lines };

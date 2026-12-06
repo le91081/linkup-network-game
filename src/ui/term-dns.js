@@ -79,7 +79,7 @@ export function dnsxCmd(app, dev, c, args, sudo, line, print, commit) {
     const r = dnsSoa(st, dev.id, name, server != null ? { server } : {});
     app.showTrace(`${dev.name}> ${line}`, r.log || [], r.hops || [], r);
     head();
-    if (!r.ok && r.dead) { print(`;; communications error to ${srvTxt || (r.serverIp != null ? fmtIp(r.serverIp) : '?')}#53: timed out`, 'bad'); hint(r.reason); return true; }
+    if (!r.ok && r.dead) { print(`;; communications error to ${srvTxt || (r.serverIp != null ? fmtIp(r.serverIp) : '?')}#53: ${r.connRefused ? 'connection refused' : 'timed out'}`, 'bad'); hint(r.reason + (r.connRefused ? '（對方回了 ICMP Port Unreachable：馬上就知道那個埠沒有程式在聽，不用等到逾時）' : '')); return true; }
     print(';; Got answer:', 'dim');
     print(`;; ->>HEADER<<- opcode: QUERY, status: ${r.ok ? 'NOERROR' : r.servfail ? 'SERVFAIL' : r.refused ? 'REFUSED' : 'NXDOMAIN'}, id: ${id}`, r.ok ? 'dim' : 'bad');
     print(`;; flags: qr${r.ok && r.auth ? ' aa' : ''} rd${r.auth ? '' : ' ra'}; QUERY: 1, ANSWER: ${r.ok ? 1 : 0}, AUTHORITY: 0, ADDITIONAL: 1`, 'dim');
@@ -116,7 +116,7 @@ export function dnsxCmd(app, dev, c, args, sudo, line, print, commit) {
     return true;
   }
   head();
-  if (dead) { print(`;; communications error to ${srvTxt || (r.serverIp != null ? fmtIp(r.serverIp) : '?')}#53: timed out`, 'bad'); print(';; no servers could be reached', 'bad'); hint(r.reason); return true; }
+  if (dead) { print(`;; communications error to ${srvTxt || (r.serverIp != null ? fmtIp(r.serverIp) : '?')}#53: ${r.connRefused ? 'connection refused' : 'timed out'}`, 'bad'); print(';; no servers could be reached', 'bad'); hint(r.reason + (r.connRefused ? '（對方回了 ICMP Port Unreachable：馬上就知道那個埠沒有程式在聽，不用等到逾時）' : '')); return true; }
   const ok = r.ok, status = ok ? 'NOERROR' : r.servfail ? 'SERVFAIL' : 'NXDOMAIN';
   const ad = ok && sec && sec.status === 'secure';
   const ans = ok ? [{ t: six ? 'AAAA' : 'A', v: six ? fmtIp6(r.ip6) : fmtIp(r.ip) }] : [];

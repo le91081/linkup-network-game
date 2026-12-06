@@ -122,11 +122,15 @@ export function mssClampOf(state, d, inIf, outIf) {
 }
 
 /** ACL 可以比對的 ICMP 類型 */
-export const ICMP_TYPES = ['echo', 'echo-reply', 'unreachable', 'packet-too-big', 'time-exceeded', 'administratively-prohibited'];
+export const ICMP_TYPES = ['echo', 'echo-reply', 'unreachable', 'port-unreachable', 'packet-too-big', 'time-exceeded', 'administratively-prohibited'];
 /** 一個 ICMP 封包符不符合 ACL 寫的類型 */
 export function icmpTypeMatch(type, pkt) {
   if (!type) return true;
+  if (pkt.icmpErr === 'timex') return type === 'time-exceeded';
   if (pkt.icmpErr === 'frag') return type === 'packet-too-big' || type === 'unreachable';
+  // unreachable 是整個 type 3；port-unreachable（code 3）、administratively-prohibited（code 13）只比對那一種
+  if (pkt.icmpErr === 'unreach' && pkt.code === 3 && type === 'port-unreachable') return true;
+  if (pkt.icmpErr === 'unreach' && pkt.code === 13 && type === 'administratively-prohibited') return true;
   if (pkt.icmpErr) return type === 'unreachable';
   return type === (pkt.reply ? 'echo-reply' : 'echo');
 }

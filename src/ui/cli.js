@@ -10,7 +10,8 @@ import { fmtIp6, parseIp6, parseCidr6, net6 } from '../engine/ip6.js';
 import { dhcp6Bindings, hits6Of, DHCP6_PREF, DHCP6_VALID, transact6, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { acl6Text } from '../engine/ios.js';
 import { vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsOf, fmtDur, portfastOn, macRows, clearMac, macAgeOf, sessionRows, clearSessions, saInfo, isTrunk, dtpSpeaker, unreachOf } from '../engine/sim.js';
-import { rttSamples, pingStats, iosMs, ispRows } from '../engine/latency.js';
+import { pingStats, iosMs } from '../engine/latency.js';
+import { traceroute } from '../engine/traceroute.js';
 import { cdpCfg, lldpCfg, cdpOn, lldpTxOn, lldpRxOn, neighbors, ndCounters, cdpCapText } from '../engine/disc.js';
 import { dscpName, COS_DSCP_DEFAULT, portTrust, egressOf, QLIMIT } from '../engine/qos.js';
 import { ospfArea, ospfPassive, isLoopback, ospfProcs, ospfKeys, ospfAreaCfg, ospfAreaType } from '../engine/ospf.js';
@@ -2211,51 +2212,100 @@ function ping6Lines(app, d, target, print, line) {
   if (u) print(`（${ch} 代表 ${fmtIp6(u.from).toUpperCase()} 回了 ICMPv6 ${{ N: 'Destination Unreachable（no route to destination：它沒有往這裡的路由）', A: 'Destination Unreachable（administratively prohibited：被 ACL 擋掉）', H: 'Destination Unreachable（address unreachable：它在自己的網段上問不到這個位址）。中間的 . 是它要先用 Neighbor Solicitation 問三次（3 秒）才放棄，比 ping 等的 2 秒還久', T: 'Time Exceeded（Hop Limit 用完了，路上有迴圈）', P: `Packet Too Big（封包比它下一段的 MTU ${u.mtu} 大）` }[u.code]}）`, 'hint');
   if (!r.ok) print('  ↳ ' + r.reason, 'hint');
 }
-/** IOS 的 IPv6 traceroute */
-function trace6Lines(app, d, target, print, line) {
-  const st = app.state, ip = parseIp6(target || '');
-  if (ip == null) { print('% 用法：traceroute ipv6 <IPv6 位址>', 'warn'); return; }
-  if (!v6Ready(st, d, print)) return;
-  const r = transact6(st, d.id, ip);
-  app.showTrace(`${d.name}# ${line}`, r.log, r.hops, r);
-  print('Type escape sequence to abort.');
-  print(`Tracing the route to ${fmtIp6(ip).toUpperCase()}`);
-  print('');
-  if (!r.ok && r.failDev === d.id && r.failCode === 'N') { print('% No valid route for destination', 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
-  const ms = (dv) => rttSamples(st, r, 3, 60, dv).map((v) => `${Math.round(v)} msec`).join(' ');
-  // 回了 ICMPv6 Destination Unreachable 的那一站：沒有路由的只出現一次；問不到位址、出方向 ACL 的同一台會出現兩次（前一列是它回的 Time Exceeded）
-  const u = r.unr, mark = u ? { N: '!N', A: '!A', H: '!H' }[u.code] : null;
-  const list = mark && u.same ? r.l3.slice(0, -1) : r.l3;
-  list.forEach((x, n) => print(`  ${n + 1} ${fmtIp6(x.ip6).toUpperCase()} ${ms(x.dev)}`, 'pre'));
-  if (r.ok) print(`  ${list.length + 1} ${fmtIp6(ip).toUpperCase()} ${ms(null)}`, 'ok');
-  else {
-    if (mark) print(`  ${list.length + 1} ${fmtIp6(u.from).toUpperCase()} ${mark}  ${mark}  ${mark} `, 'bad');
-    else for (let k = 1; k <= 3; k++) print(`  ${list.length + k}  *  *  * `, 'bad');
-    if (mark) print(`  ↳ ${mark}：${u.code === 'A' ? '被那一站的 ACL 擋掉（administratively prohibited）' : u.code === 'N' ? '那一站沒有通往目的地的路由（no route to destination）' : '那一站在自己的網段上問不到這個位址（address unreachable）'}`, 'hint');
-    print('  ↳ ' + r.reason, 'hint');
-  }
+/** source <介面 | 位址> 指到的介面（traceroute 用）：找不到就是 null */
+function sourceIface(d, nm, v6) {
+  const a = v6 ? parseIp6(nm) : parseIp(nm), sub = nm.match(/\.(\d+)$/);
+  const p = a == null && portByName(d, nm.replace(/\.\d+$/, ''));
+  if (a != null) return d.ifaces.find((x) => x.rt && (v6 ? x.rt.v6 && (x.rt.v6.ll === a || x.rt.v6.addrs.some((y) => y.ip === a)) : x.rt.ip === a)) || null;
+  if (/^lo/i.test(nm)) return d.ifaces.find((x) => isLoopback(x) && x.bind.n === +(nm.match(/(\d+)$/) || [])[1]) || null;
+  return (p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port'))) || null;
 }
 
-/** IOS 的 traceroute：每一站的路由器回應一次 */
-function traceLines(app, d, ip, print, line) {
-  const st = app.state, r = transact(st, d.id, { proto: 'icmp', dst: ip });
-  app.showTrace(`${d.name}# ${line}`, r.log, r.hops, r);
-  print('Type escape sequence to abort.');
-  print(`Tracing the route to ${fmtIp(ip)}`);
-  print('VRF info: (vrf in name/id, vrf out name/id)');
-  // 每一站送三個探測封包；回應的是那台設備的 CPU
-  const ms = (dv) => rttSamples(st, r, 3, 60, dv).map((v) => `${Math.round(v)} msec`).join(' ');
-  r.l3.forEach((x, n) => print(`  ${n + 1} ${x.ip == null ? '*' : `${fmtIp(x.ip)} ${ms(x.dev)}`}`, 'pre'));
-  // 目的地在網際網路上：業者的閘道之後，骨幹裡還有幾站
-  const far = r.ok ? ispRows(st, r, 3, 60) : [];
-  far.forEach((x, k) => print(`  ${r.l3.length + k + 1} ${x.ip == null ? ' *  *  * ' : `${fmtIp(x.ip)} ${x.ms.map((v) => `${Math.max(1, Math.round(v))} msec`).join(' ')}`}`, 'pre'));
-  if (r.ok) print(`  ${r.l3.length + far.length + 1} ${fmtIp(ip)} ${ms(null)}`, 'ok');
-  else {
-    const un = unreachOf(st, d.id, r);
-    if (un) print(`  ${r.l3.length + 1} ${fmtIp(un.from)} !${un.code}  *  !${un.code}`, 'bad');
-    else for (let k = 1; k <= 3; k++) print(`  ${r.l3.length + k}  *  *  * `, 'bad');
-    print('  ↳ ' + r.reason, 'hint');
+/**
+ * IOS 的 traceroute：一站一站送 UDP 的探測封包（目的埠 33434 起，每送一個加 1），每一站三個。
+ * traceroute [vrf <名稱>] <位址> [source <介面 | 位址>] [probe <幾個>] [ttl <從第幾站> <到第幾站>] [port <埠>] [numeric]；IPv6 是 traceroute ipv6 <位址>（或直接給 IPv6 位址）
+ */
+function traceLines(app, d, line, print) {
+  const st = app.state, words = line.trim().split(/\s+/), low = words.map((w) => w.toLowerCase());
+  let k = 1, vrf = '';
+  if (low[k] === 'vrf') {
+    vrf = words[k + 1] || '';
+    if (!(d.vrfs || {})[vrf]) { print(`% VRF ${vrf || '<名稱>'} does not have a usable source address`, 'warn'); return; }
+    k += 2;
   }
+  const v6 = low[0] === 'traceroute6' || low[k] === 'ipv6' || (words[k] || '').includes(':');
+  if (low[k] === 'ipv6' || low[k] === 'ip') k++;
+  const dst = v6 ? parseIp6(words[k] || '') : parseIp(words[k] || '');
+  if (dst == null) { print(v6 ? '% 用法：traceroute ipv6 <IPv6 位址> [source <介面 | 位址>] [probe <1-65535>] [ttl <最小> <最大>]' : '% 用法：traceroute [vrf <名稱>] <IPv4 位址> [source <介面 | 位址>] [probe <1-65535>] [ttl <最小> <最大>] [port <埠>]', 'warn'); return; }
+  if (v6 ? !v6Ready(st, d, print) : !d.ifaces.some((i) => i.rt && i.rt.ip != null)) { if (!v6) print('% 這台設備沒有任何 IP 位址，無法送出封包', 'warn'); return; }
+  // 後面的選項：source、probe、ttl、port、timeout、numeric（縮寫也可以）
+  const opt = (name, min = 2) => low.findIndex((w, n) => n > k && w.length >= min && name.startsWith(w));
+  const num = (at, lo, hi) => { const v = words[at]; return /^\d+$/.test(v || '') && +v >= lo && +v <= hi ? +v : null; };
+  let src, probes = 3, first = 1, max = 30, port;
+  const so = opt('source');
+  if (so > 0) {
+    const si = sourceIface(d, words[so + 1] || '', v6), r = si && si.rt, a = v6 ? parseIp6(words[so + 1] || '') : null;
+    if (v6 ? !(r && r.v6 && r.v6.ll != null) : !(r && r.ip != null)) { print(v6 ? '% Invalid source. Must use IPv6 address or full interface name without spaces (e.g. Serial0/1)' : '% Invalid source address- IP address not on any of our up interfaces', 'warn'); return; }
+    src = v6 ? (a != null ? a : r.v6.addrs[0] ? r.v6.addrs[0].ip : r.v6.ll) : r.ip;
+  }
+  const po = opt('probe');
+  if (po > 0) { probes = num(po + 1, 1, 10); if (probes == null) { print('% 用法：traceroute <位址> probe <1-10>（真的 IOS 可以到 65535，這裡最多 10）', 'warn'); return; } }
+  const to = opt('ttl');
+  if (to > 0) {
+    first = num(to + 1, 1, 255); max = num(to + 2, 1, 255);
+    if (first == null || max == null || first > max) { print('% 用法：traceroute <位址> ttl <最小 1-255> <最大 1-255>', 'warn'); return; }
+  }
+  const pt = v6 ? -1 : opt('port');
+  if (pt > 0) { port = num(pt + 1, 1, 65535); if (port == null) { print('% 用法：traceroute <位址> port <1-65535>', 'warn'); return; } }
+  const up = (a) => (v6 ? fmtIp6(a).toUpperCase() : fmtIp(a));
+  const t = traceroute(st, d.id, { dst, v6, probes, first, max, bytes: v6 ? 60 : 46, ...(port ? { port } : {}), ...(src != null ? { src } : {}), ...(vrf ? { vrf } : {}) });
+  const res = t.res;
+  app.showTrace(`${d.name}# ${line}`, t.log, t.hops, { ...res, ok: t.reached });
+  print('Type escape sequence to abort.');
+  print(`Tracing the route to ${up(dst)}`);
+  print(v6 ? '' : 'VRF info: (vrf in name/id, vrf out name/id)');
+  // 自己的路由表裡就沒有往那裡的路：一個都送不出去
+  if (v6 && !t.reached && res.failDev === d.id && res.failCode === 'N') { print('% No valid route for destination', 'bad'); print('  ↳ ' + res.reason, 'hint'); return; }
+  // 每一列：站數、回答的位址，然後每個探測封包一格 —— 時間、*（沒有回答）、或回的是哪一種 Destination Unreachable（!N 沒有路由、!H 找不到主機、!A 被 ACL 擋掉）
+  const MARK = { N: '!N', H: '!H', A: '!A' }, stars = String(' * ').repeat(probes);
+  const lineOf = (x) => {
+    let text = String(x.ttl).padStart(3) + ' ', shown = false;
+    for (const p of x.probes) {
+      if (p.from == null) { text += ' * '; continue; }
+      if (!shown) { text += up(p.from); shown = true; }
+      text += p.code ? ` ${MARK[p.code]} ` : ` ${Math.round(p.ms)} msec`;
+    }
+    return shown ? text.trimEnd() : text;
+  };
+  let mark = null;
+  for (const x of t.rows) {
+    const m = x.probes.find((p) => p.code), hit = x.probes.some((p) => p.reached), none = !x.probes.some((p) => p.from != null);
+    if (m) mark = m;
+    print(lineOf(x), hit ? 'ok' : m || (t.stuck && none && x === t.rows[t.rows.length - 1]) ? 'bad' : 'pre');
+  }
+  const last = t.rows.length ? t.rows[t.rows.length - 1] : null, n = last ? last.ttl : first - 1;
+  const lost = t.rows.find((x) => x !== last && x.why && !x.isp && !x.noIp);
+  if (lost) print(`  ↳ 第 ${lost.ttl} 站的 * ：探測封包到了那一站，它回的錯誤訊息卻沒有回到這裡 —— ${lost.why}`, 'hint');
+  if (t.reached) {
+    if (last.probes.some((p) => p.from == null)) print('  ↳ 最後一站中間的 * ：目的地的 ICMP unreachable 有速率限制（ip icmp rate-limit unreachable，預設 500 毫秒一個），緊接著送的那個探測封包沒有得到回答 —— 不是掉封包', 'hint');
+    return;
+  }
+  if (mark) {
+    print(`  ↳ ${MARK[mark.code]}：${mark.code === 'A' ? '被那一站的 ACL 擋掉（administratively prohibited）' : mark.code === 'N' ? `那一站沒有通往目的地的路由（${v6 ? 'no route to destination' : 'network unreachable'}）` : v6 ? '那一站在自己的網段上問不到這個位址（address unreachable）' : '那一站找不到目的主機（host unreachable）'}${!v6 && last.probes.some((p) => p.from == null) ? '。中間的 * 是那一站限制 ICMP 錯誤訊息的速率' : ''}`, 'hint');
+    print('  ↳ ' + res.reason, 'hint');
+    return;
+  }
+  if (t.stuck) {
+    // 探測封包在同一個地方被默默丟掉：之後每一站都一樣（真的 IOS 會一站一站等到逾時，一直印到第 30 站）
+    for (let j = n + 1; j <= Math.min(max, n + 2); j++) print(String(j).padStart(3) + ' ' + stars, 'bad');
+    if (n + 2 < max) print(`  ↳ 之後一直到第 ${max} 站都是 * ：真的 IOS 每一個探測封包都要等 3 秒逾時，這裡省略（Ctrl+Shift+6 可以中斷）`, 'hint');
+    print('  ↳ ' + res.reason, 'hint');
+    // 探測封包是 UDP：只放行 ping 的 ACL / 防火牆會把它擋掉
+    const icmp = v6 ? transact6(st, d.id, dst, { quiet: true, ...(src != null ? { src } : {}) }) : transact(st, d.id, { proto: 'icmp', dst, quiet: true, ...(vrf ? { vrf } : {}), ...(src != null ? { srcIp: src } : {}) });
+    if (icmp.ok) print(`  ↳ ping 得到 ${up(dst)}，traceroute 卻走不完：IOS 的 traceroute 送的是 UDP（目的埠 33434 起），路上的防火牆或 ACL 只放行了 ICMP`, 'hint');
+    return;
+  }
+  if (n >= max) print(t.looped ? `  ↳ 走了 ${max} 站還沒到：同樣的幾台路由器一再出現，就是路由迴圈 —— 封包在它們之間繞到 TTL 用完` : `  ↳ 走到第 ${max} 站還沒到（ttl <最小> <最大> 可以調整，預設到 30）`, 'hint');
 }
 
 /**
@@ -2434,7 +2484,7 @@ function showOrPing(app, devId, line, print) {
     return true;
   }
   if (tok[0] === 'traceroute6' || (tok[0].length >= 4 && 'traceroute'.startsWith(tok[0]) && (tok[1] === 'ipv6' || (tok[1] || '').includes(':')))) {
-    trace6Lines(app, d, tok[1] === 'ipv6' ? w1[2] : w1[1], print, line);
+    traceLines(app, d, line, print);
     return true;
   }
   if ('ping'.startsWith(tok[0]) && tok[0].length >= 2) {
@@ -2471,11 +2521,13 @@ function showOrPing(app, devId, line, print) {
       if (df) print('Packet sent with the DF bit set');
       // M：收到「需要分段」(could not fragment)
       const un = unreachOf(st, d.id, r);
-      print(r.ok ? '!!!!!' : r.ptb || r.dfLocal ? 'MMMMM' : un ? 'U.U.U' : '.....', r.ok ? 'ok' : 'bad');
+      // &：收到 Time Exceeded（packet lifetime exceeded）—— TTL 在路上用完了，路上有迴圈。它不受 unreachable 的速率限制，五個都收得到
+      print(r.ok ? '!!!!!' : r.ptb || r.dfLocal ? 'MMMMM' : un && un.code === 'T' ? '&&&&&' : un ? 'U.U.U' : '.....', r.ok ? 'ok' : 'bad');
       const t = r.ok ? pingStats(st, r, 5, size + 18) : null;
       print(`Success rate is ${r.ok ? 100 : 0} percent (${r.ok ? 5 : 0}/5)${r.ok ? `, round-trip min/avg/max = ${iosMs(t.min)}/${iosMs(t.avg)}/${iosMs(t.max)} ms` : ''}`);
       if (r.ptb || r.dfLocal) print(`（M 代表 could not fragment：路徑上的 MTU 只有 ${r.ptb ? r.ptb.mtu : r.dfLocal}）`, 'hint');
-      if (un) print(`（U 代表 ${fmtIp(un.from)} 回了 ICMP Destination Unreachable（${{ A: 'administratively prohibited：被 ACL 擋掉', N: 'network unreachable：它沒有往這裡的路由', H: 'host unreachable：找不到這台主機' }[un.code]}）；中間的 . 是路由器限制 ICMP 錯誤訊息的速率）`, 'hint');
+      if (un && un.code === 'T') print(`（& 代表 ${fmtIp(un.from)} 回了 ICMP Time Exceeded（packet lifetime exceeded）：封包的 TTL 在路上用完了 —— 路上有路由迴圈，traceroute 看得到是哪幾台在互相丟）`, 'hint');
+      else if (un) print(`（U 代表 ${fmtIp(un.from)} 回了 ICMP Destination Unreachable（${{ A: 'administratively prohibited：被 ACL 擋掉', N: 'network unreachable：它沒有往這裡的路由', H: 'host unreachable：找不到這台主機' }[un.code]}）；中間的 . 是路由器限制 ICMP 錯誤訊息的速率）`, 'hint');
       if (!r.ok) print('  ↳ ' + r.reason, 'hint');
     }
     return true;
@@ -2483,10 +2535,7 @@ function showOrPing(app, devId, line, print) {
   if (tok[tok.length - 1] === '?' && 'show'.startsWith(tok[0])) { CMDS.forEach((c) => print('  ' + c, 'dim')); return true; }
   // traceroute <IP>
   if (tok[0].length >= 4 && 'traceroute'.startsWith(tok[0])) {
-    const ip = parseIp(tok[1] || '');
-    if (ip == null) print('% 用法：traceroute <IPv4 位址>', 'warn');
-    else if (!d.ifaces.some((i) => i.rt && i.rt.ip != null)) print('% 這台設備沒有任何 IP 位址，無法送出封包', 'warn');
-    else traceLines(app, d, ip, print, line);
+    traceLines(app, d, line, print);
     return true;
   }
   // debug / undebug：只是執行期的開關，不會寫進設定

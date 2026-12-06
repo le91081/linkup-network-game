@@ -4922,8 +4922,10 @@ console.log('\nICMP Destination Unreachable：U.U.U、!A、!N、!H');
   HQ('enable', 'configure terminal', 'ip access-list extended NO-PING', 'deny icmp any host 10.1.0.10', 'permit ip any any', 'exit', 'interface Gi0/0/0', 'ip access-group NO-PING in', 'end');
   BR('enable');
   const p = BR('ping 10.1.0.10');
+  ok(/^ +1 10\.0\.12\.1 \d+ msec \d+ msec \d+ msec$/m.test(BR('traceroute 10.1.0.10')) && /^ +2 10\.1\.0\.10 \d+ msec \d+ msec \d+ msec$/m.test(BR('traceroute 10.1.0.10')), '只擋 ICMP 的 ACL 擋不到 traceroute：它送的是 UDP（目的埠 33434 起）');
+  HQ('configure terminal', 'no ip access-list extended NO-PING', 'ip access-list extended NO-PING', 'deny icmp any host 10.1.0.10', 'deny udp any host 10.1.0.10', 'permit ip any any', 'end');
   ok(/^U\.U\.U$/m.test(p) && /10\.0\.12\.1 回了 ICMP Destination Unreachable（administratively prohibited/.test(p), 'HQ-RT 的 ACL 擋掉：BR-RT 的 ping 是 U.U.U（administratively prohibited）');
-  ok(/^ +1 10\.0\.12\.1 !A {2}\* {2}!A$/m.test(BR('traceroute 10.1.0.10')), 'traceroute：被擋的那一站是 !A');
+  ok(/^ +1 10\.0\.12\.1 !A {2}\* {2}!A$/m.test(BR('traceroute 10.1.0.10')), 'traceroute：ACL 也擋 UDP 的話，被擋的那一站是 !A（中間的 * 是 unreachable 的速率限制）');
   ok(/^\.\.\.\.\.$/m.test(BR('ping 172.31.9.9')), 'BR-RT 自己沒有路由：.....（不會收到 ICMP）');
   const r = transact(s, 'pc', { proto: 'icmp', dst: parseIp('172.31.9.9'), quiet: true });
   const u = unreachOf(s, 'pc', r);
@@ -11263,7 +11265,7 @@ console.log('\nICMPv6 的錯誤訊息（Destination Unreachable）與 IOS 的 IP
     const c2 = mk(s2), p3 = fmtIp6(globalIp6(s2.devices.pc3)), bad = p3.replace(/:[0-9a-f]+$/, ':dead');
     const o1 = c2('r1')('enable', `ping ${bad}`), o2 = c2('r1')('enable', `traceroute ${bad}`);
     ok(/^\.H\.H\.$/m.test(o1) && /H 代表 2001:DB8:13::3 回了 ICMPv6 Destination Unreachable（address unreachable/.test(o1), 'IOS 的 ping：遠端的路由器回 address unreachable → H（它要先問三次鄰居，所以夾著逾時）');
-    ok(/^ {2}1 2001:DB8:13::3 \d+ msec \d+ msec \d+ msec$/m.test(o2) && /^ {2}2 2001:DB8:13::3 !H {2}!H {2}!H $/m.test(o2), 'traceroute：同一台路由器出現兩次，第二列是 !H');
+    ok(/^ {2}1 2001:DB8:13::3 \d+ msec \d+ msec \d+ msec$/m.test(o2) && /^ {2}2 2001:DB8:13::3 !H {2}!H {2}!H$/m.test(o2), 'traceroute：同一台路由器出現兩次，第二列是 !H');
     const r = transact6(s2, 'pc1', parseIp6(bad));
     ok(r.unr && r.unr.dev === 'r3' && r.unr.code === 'H' && !r.unr.same && r.l3.map((x) => x.dev).join() === 'r1,r3', '主機那邊：錯誤訊息經過 R1 送回 PC');
   }
@@ -11273,7 +11275,7 @@ console.log('\nICMPv6 的錯誤訊息（Destination Unreachable）與 IOS 的 IP
     const s3 = lv3.setup(); lv3.solve(s3); settle(s3);
     const c3 = mk(s3), o1 = c3('r1')('enable', 'ping 2001:db8:dead::1'), o2 = c3('r1')('enable', 'traceroute ipv6 2001:db8:dead::1');
     ok(/^UUUUU$/m.test(o1) && /U 代表 2001:DB8:FF00:12::1 回了 ICMPv6 Destination Unreachable（no route to destination/.test(o1), 'IOS 的 ping：下一站沒有路由 → U');
-    ok(/^ {2}1 2001:DB8:FF00:12::1 !N {2}!N {2}!N $/m.test(o2) && !/msec/.test(o2), 'traceroute：沒有路由的那一站只出現一次（!N）');
+    ok(/^ {2}1 2001:DB8:FF00:12::1 !N {2}!N {2}!N$/m.test(o2) && !/msec/.test(o2), 'traceroute：沒有路由的那一站只出現一次（!N）');
     const r = transact6(s3, 'pc1', parseIp6('2001:db8:dead::1'));
     ok(r.unr && r.unr.dev === 'inet' && r.unr.same && r.l3.map((x) => x.dev).join() === 'r1,inet', '主機那邊：ISP 回的 no route 經過 R1 送回來');
   }
@@ -11368,6 +11370,181 @@ console.log('\nIPv4 的 ICMP Destination Unreachable 是真的封包');
   ok(!a.ok && a.failDev === 'r1' && a.unr && a.unr.code === 'A' && fmtIp(a.unr.from) === '10.1.0.1' && ea.code === 13 && infoOf(ea) === 'Destination unreachable (Communication administratively filtered)' && frameBytes(ea)[35] === 13
     && /^From 10\.1\.0\.1 icmp_seq=1 Packet filtered$/m.test(step('10.2.0.50')),
   'ACL 拒絕：code 13（administratively prohibited），ping 印 Packet filtered');
+}
+
+console.log('\ntraceroute 是真的探測封包：TTL 一站一站加、Time Exceeded、Port Unreachable、速率限制、路由迴圈');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { traceroute, TRACE_PORT } = await import('../src/engine/traceroute.js');
+  const { transact6, globalIp6 } = await import('../src/engine/sim6.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const { fmtIp6 } = await import('../src/engine/ip6.js');
+  const { setCapture, captureOf, infoOf, displayFilter } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { fortiSession } = await import('../src/engine/fortios.js');
+  const { fortiRun } = await import('../src/ui/forticli.js');
+  const { pingStart, pingStep } = await import('../src/engine/pingjob.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mkCli = (st) => (id) => { const S = iosSession(() => st.devices[id], () => st); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const text = (r) => r.log.map((l) => l.text).join('\n');
+  // 每一列寫成「位址 位址 位址」：* 沒有回答、!N / !H / !A 是回了 Destination Unreachable、✓ 是到了
+  const show = (t, f = fmtIp) => t.rows.map((x) => x.probes.map((p) => (p.from == null ? '*' : f(p.from) + (p.code ? '!' + p.code : '') + (p.reached ? '✓' : ''))).join(' ')).join(' | ');
+  const sum = (b) => { let x = 0; for (let k = 0; k < b.length; k += 2) x += (b[k] << 8) + (b[k + 1] || 0); while (x >>> 16) x = (x & 0xffff) + (x >>> 16); return x; };
+
+  // PC-1（10.1.0.50）— R1 — R2 — PC-2（10.2.0.50）
+  const lv = LEVELS.find((l) => l.id === 'l35');
+  const s = lv.setup(); lv.solve(s); settle(s);
+  const cli = mkCli(s), dst = parseIp('10.2.0.50');
+  const probe = (ttl, more) => sim.transact(s, 'pc1', { proto: 'udp', dport: TRACE_PORT, dst, ttl, ...more });
+  setCapture(s, 'pc1', true);
+  cli('r1')('enable', 'debug ip icmp');
+
+  // 一個一個探測封包
+  const p1 = probe(1), p2 = probe(2), p3 = probe(3);
+  ok(!p1.ok && p1.ttlx && p1.failDev === 'r1' && p1.unr && p1.unr.code === 'T' && fmtIp(p1.unr.from) === '10.1.0.1' && p1.unr.dev === 'r1'
+    && /回報 ICMP Time Exceeded（type 11 code 0，TTL 在轉送途中用完）給 10\.1\.0\.50，來源位址 10\.1\.0\.1/.test(text(p1)) && /收到 10\.1\.0\.1（R1）的 ICMP Time Exceeded/.test(text(p1)),
+  'TTL = 1 的封包：第一台路由器把 TTL 減到 0，丟掉，回 ICMP Time Exceeded（來源是封包進來的那個介面）');
+  ok(!p2.ok && p2.ttlx && p2.failDev === 'r2' && p2.unr.code === 'T' && fmtIp(p2.unr.from) === '10.0.12.2' && p2.hops.filter((x) => x.err === 'timex').length === 2, 'TTL = 2：停在第二台，Time Exceeded 經過 R1 送回來（動畫看得到回程）');
+  ok(!p3.ok && !p3.ttlx && p3.closed && p3.failDev === 'pc2' && p3.unr && p3.unr.code === 'U' && fmtIp(p3.unr.from) === '10.2.0.50'
+    && /回報 ICMP Destination Unreachable（type 3 code 3，port unreachable）給 10\.1\.0\.50/.test(text(p3)),
+  'TTL = 3：到了目的地，UDP 33434 沒有人在聽，目的地回 Port Unreachable（type 3 code 3）');
+  ok(/ICMP: time exceeded \(time to live\) sent to 10\.1\.0\.50 \(dest was 10\.2\.0\.50\)/.test(cli('r1')('enable', 'show logging')), 'debug ip icmp：ICMP: time exceeded (time to live) sent to …');
+  // 擷取與 pcap
+  const cap = () => captureOf(s, 'pc1').frames, te = cap().filter((f) => f.icmpErr === 'timex'), pu = cap().filter((f) => f.icmpErr === 'unreach' && f.code === 3);
+  const b = frameBytes(te[0]), bu = frameBytes(pu[0]);
+  ok(te.length === 2 && pu.length === 1 && infoOf(te[0]) === 'Time-to-live exceeded (Time to live exceeded in transit)' && infoOf(pu[0]) === 'Destination unreachable (Port unreachable)'
+    && cap().filter(displayFilter('icmp.type == 11').fn).length === 2 && cap().filter(displayFilter('icmp.type == 3').fn).length === 1 && cap().filter(displayFilter('udp.dstport == 33434').fn).length === 3,
+  '擷取：三個 UDP 探測封包、兩個 Time-to-live exceeded、一個 Port unreachable；icmp.type == 11 篩得出來');
+  ok(b.length === 70 && b[23] === 1 && b[34] === 11 && b[35] === 0 && sum(b.slice(34)) === 0xffff && b[42] === 0x45 && b[50] === 1 && b[51] === 17 && b.slice(54, 58).join('.') === '10.1.0.50' && b.slice(58, 62).join('.') === '10.2.0.50'
+    && ((b[64] << 8) | b[65]) === 33434 && bu[34] === 3 && bu[35] === 3 && sum(bu.slice(34)) === 0xffff,
+  '匯出 pcap：type 11 code 0，後面是原本那個封包的 IP 標頭（TTL 1、UDP）與前 8 個位元組（目的埠 33434），檢查碼正確');
+
+  // 整個 traceroute
+  const before = cap().length, t = traceroute(s, 'pc1', { dst });
+  const ports = cap().slice(before).filter((f) => f.proto === 'udp' && !f.reply && !f.icmpErr).map((f) => f.dport);
+  ok(t.reached && !t.stuck && !t.looped && show(t) === '10.1.0.1 10.1.0.1 10.1.0.1 | 10.0.12.2 10.0.12.2 10.0.12.2 | 10.2.0.50✓ 10.2.0.50✓ 10.2.0.50✓' && t.rows.map((x) => x.dev).join() === 'r1,r2,pc2',
+    `traceroute：三站，每一站三個探測封包（${show(t)}）`);
+  ok(ports.join() === Array.from({ length: 9 }, (_, k) => TRACE_PORT + k).join(), `目的埠從 33434 起，每送一個加 1（${ports.join(' ')}）`);
+  ok(t.rows[0].probes[0].ms < t.rows[1].probes[0].ms && t.rows.every((x) => x.probes.every((p) => p.ms > 0)) && new Set(t.rows[0].probes.map((p) => p.ms.toFixed(3))).size === 3, '每一站的時間：越遠越久，三個探測封包之間有一點差異');
+  ok(t.log.filter((l) => /── 第 \d 站：送出 TTL = \d 的探測封包 ──/.test(l.text)).length === 3 && t.hops.every((h) => h.quick) && t.hops.some((h) => h.err === 'timex') && t.hops.some((h) => h.err === 'unreach'), '追蹤紀錄與動畫：每一站第一個探測封包的來回');
+  // 探測的方式與選項
+  const ti = traceroute(s, 'pc1', { dst, method: 'icmp' }), tt = traceroute(s, 'pc1', { dst, method: 'tcp', port: 80 });
+  ok(ti.reached && ti.rows.length === 3 && ti.res.ok && tt.reached && tt.rows.length === 3 && tt.res.closed && !tt.res.unr, '-I 用 ICMP Echo（到了的那一站是 Echo Reply）、-T 用 TCP SYN（沒開的埠回 RST 也算到了）');
+  const tf = traceroute(s, 'pc1', { dst, first: 2, probes: 1 }), tm = traceroute(s, 'pc1', { dst, max: 2 });
+  ok(tf.rows.map((x) => x.ttl).join() === '2,3' && tf.rows.every((x) => x.probes.length === 1) && tf.reached && tm.rows.length === 2 && !tm.reached && !tm.stuck && !tm.looped, '從第幾站開始、每一站幾個、最多幾站');
+
+  // 目的地是 IOS 的設備：ICMP unreachable 有速率限制，中間那個探測封包沒有回答；Time Exceeded 不受限制
+  const tc = traceroute(s, 'pc1', { dst: parseIp('10.2.0.1') });
+  ok(tc.reached && show(tc) === '10.1.0.1 10.1.0.1 10.1.0.1 | 10.2.0.1✓ * 10.2.0.1✓', `目的地是路由器：最後一站是「時間 * 時間」（${show(tc)}）`);
+  const io = cli('r1')('enable', 'traceroute 10.2.0.50', 'traceroute 10.2.0.1', 'traceroute 10.2.0.50 probe 2 ttl 2 5');
+  ok(/^Tracing the route to 10\.2\.0\.50$/m.test(io) && /^VRF info: \(vrf in name\/id, vrf out name\/id\)$/m.test(io) && /^ {2}1 10\.0\.12\.2 \d+ msec \d+ msec \d+ msec$/m.test(io) && /^ {2}2 10\.2\.0\.50 \d+ msec \d+ msec \d+ msec$/m.test(io),
+    'IOS 的 traceroute：一站一列，三個時間');
+  ok(/^ {2}1 10\.2\.0\.1 \d+ msec \* {2}\d+ msec$/m.test(io) && /ip icmp rate-limit unreachable/.test(io), 'IOS：目的地是另一台路由器時「1 msec *  1 msec」');
+  ok(/^ {2}2 10\.2\.0\.50 \d+ msec \d+ msec$/m.test(io) && !/^ {2}1 .*\n {2}2 10\.2\.0\.50 \d+ msec \d+ msec$/m.test(io), 'IOS：probe 2、ttl 2 5 —— 從第二站開始，每一站兩個');
+
+  // 走不到：沒有那台主機（同一台路由器出現兩次）、沒有路由（只出現一次）
+  const th = traceroute(s, 'pc1', { dst: parseIp('10.2.0.99') }), tn = traceroute(s, 'pc1', { dst: parseIp('203.0.113.9') });
+  ok(!th.reached && show(th) === '10.1.0.1 10.1.0.1 10.1.0.1 | 10.0.12.2 10.0.12.2 10.0.12.2 | 10.0.12.2!H * 10.0.12.2!H', `目的網段上沒有那台主機：R2 先回 Time Exceeded，下一列才是 !H（中間的 * 是速率限制）（${show(th)}）`);
+  ok(!tn.reached && show(tn) === '10.1.0.1!N * 10.1.0.1!N', `沒有路由的那一台只出現一次：它還沒檢查 TTL 就丟了（${show(tn)}）`);
+  const ih = cli('r1')('enable', 'traceroute 10.2.0.99');
+  ok(/^ {2}1 10\.0\.12\.2 \d+ msec \d+ msec \d+ msec$/m.test(ih) && /^ {2}2 10\.0\.12\.2 !H {2}\* {2}!H$/m.test(ih), 'IOS：!H  *  !H');
+
+  // ACL：進方向擋掉 UDP —— 預設的 traceroute 走不過去，-I 可以
+  cli('r1')('enable', 'configure terminal', 'access-list 101 deny udp any any', 'access-list 101 permit ip any any', 'interface GigabitEthernet0/0/0', 'ip access-group 101 in', 'end');
+  settle(s);
+  const ta = traceroute(s, 'pc1', { dst }), tai = traceroute(s, 'pc1', { dst, method: 'icmp' });
+  ok(!ta.reached && show(ta) === '10.1.0.1!A * 10.1.0.1!A' && tai.reached && tai.rows.length === 3, `路由器的 ACL 擋掉 UDP：第一站就是 !A（Linux 印 !X）；改用 ICMP Echo 就走得完（${show(ta)}）`);
+  cli('r1')('enable', 'configure terminal', 'interface GigabitEthernet0/0/0', 'no ip access-group 101 in', 'end');
+  // 回程擋掉 time-exceeded：那一站是 * * *，後面的照樣出現
+  cli('r1')('enable', 'configure terminal', 'access-list 102 deny icmp any any time-exceeded', 'access-list 102 permit ip any any', 'interface GigabitEthernet0/0/1', 'ip access-group 102 in', 'end');
+  settle(s);
+  const tb = traceroute(s, 'pc1', { dst });
+  ok(tb.reached && show(tb) === '10.1.0.1 10.1.0.1 10.1.0.1 | * * * | 10.2.0.50✓ 10.2.0.50✓ 10.2.0.50✓' && /ICMP Time Exceeded 也送不回來/.test(tb.rows[1].why || ''), `回程的 ACL 擋掉 time-exceeded：那一站是 * * *，下一站照樣出現（${show(tb)}）`);
+  // 回程擋掉 port-unreachable：到了也不知道，之後每一站都沒有回答
+  cli('r1')('enable', 'configure terminal', 'no access-list 102', 'end');
+  settle(s);
+  ok(traceroute(s, 'pc1', { dst }).rows[1].probes.every((p) => p.from != null) && /ip access-group 102 in/.test(cli('r1')('enable', 'show running-config')), 'no access-list 102：介面上還掛著，但 ACL 不存在了 —— 全部放行');
+  cli('r1')('enable', 'configure terminal', 'access-list 102 deny icmp any any port-unreachable', 'access-list 102 permit ip any any', 'end');
+  settle(s);
+  const tp = traceroute(s, 'pc1', { dst });
+  ok(!tp.reached && tp.stuck && show(tp) === '10.1.0.1 10.1.0.1 10.1.0.1 | 10.0.12.2 10.0.12.2 10.0.12.2 | * * *' && tp.res.closed, `回程擋掉 port-unreachable：封包到了，traceroute 卻不知道（${show(tp)}）`);
+  // DNS 查詢打到沒有在聽 UDP 53 的那一台：Port Unreachable 送得回來就馬上知道（connection refused），被回程的 ACL 擋掉才是等到逾時
+  const ask = (server) => sim.resolveName(s, 'pc1', 'www.example.com', 0, { nocache: true, server });
+  const dq0 = ask(dst);
+  cli('r1')('enable', 'configure terminal', 'interface GigabitEthernet0/0/1', 'no ip access-group 102 in', 'end');
+  settle(s);
+  const dq1 = ask(dst), dq2 = ask(parseIp('10.0.12.2')), dq3 = sim.dnsSoa(s, 'pc1', 'example.com', { server: dst }), dq4 = ask(parseIp('10.2.0.99'));
+  ok(!dq0.ok && !dq0.connRefused && !dq1.ok && dq1.connRefused && dq1.serverIp === dst && /沒有在 UDP\/53 提供服務/.test(dq1.reason) && !dq2.ok && dq2.connRefused && !dq3.ok && dq3.connRefused && !dq4.ok && !dq4.connRefused,
+    'DNS 查詢打到沒開的埠：對方（主機或路由器）回 Port Unreachable 就是 connection refused；回程被 ACL 擋掉、或那個位址根本沒有人，才是逾時');
+
+  // ping -t：TTL 不夠走到，那一站回 Time Exceeded
+  const step = (st, id, spec) => pingStep(st, pingStart(st, id, spec)).lines.map((l) => l.t).join('\n');
+  ok(/^From 10\.1\.0\.1 icmp_seq=1 Time to live exceeded$/m.test(step(s, 'pc1', { fam: 4, dst, name: '10.2.0.50', ttl: 1 })) && /^64 bytes from 10\.2\.0\.50: icmp_seq=1 ttl=62 /m.test(step(s, 'pc1', { fam: 4, dst, name: '10.2.0.50', ttl: 3 })),
+    'ping -t 1：From <第一台路由器> … Time to live exceeded；-t 3 就到了');
+
+  // IPv6：Hop Limit、ICMPv6 Time Exceeded（type 3）、Port Unreachable（type 1 code 4）
+  {
+    const d6 = globalIp6(s.devices.pc2), q1 = transact6(s, 'pc1', d6, { proto: 'udp', dport: TRACE_PORT, hl: 1 }), q3 = transact6(s, 'pc1', d6, { proto: 'udp', dport: TRACE_PORT, hl: 3 });
+    ok(!q1.ok && q1.ttlx && q1.failDev === 'r1' && q1.unr && q1.unr.code === 'T' && !q3.ok && q3.closed && q3.unr && q3.unr.code === 'U' && q3.unr.from === d6, 'IPv6：Hop Limit = 1 停在第一台（Time Exceeded）；到了目的地回 Port Unreachable（來源是被探測的那個位址）');
+    const t6 = traceroute(s, 'pc1', { dst: d6, v6: true });
+    ok(t6.reached && t6.rows.length === 3 && t6.rows.map((x) => x.dev).join() === 'r1,r2,pc2' && t6.rows.every((x) => x.probes.every((p) => p.from != null)), `IPv6 的 traceroute：三站（${show(t6, fmtIp6)}）`);
+    const f6 = cap().filter((f) => f.v6 && f.icmp6);
+    // 前面兩個單獨的探測各有一個回答，加上 traceroute 的 2 站 × 3 個 Time Exceeded、3 個 Port Unreachable
+    ok(f6.filter((f) => f.icmp6.type === 'timex' && infoOf(f) === 'Time Exceeded (hop limit exceeded in transit)').length === 7 && f6.filter((f) => f.icmp6.type === 'unreach' && f.icmp6.code === 4 && infoOf(f) === 'Destination Unreachable (Port unreachable)').length === 4
+      && cap().filter(displayFilter('ipv6.hlim == 1 && udp').fn).length >= 3 && cap().filter(displayFilter('ip.ttl == 1 && udp').fn).length >= 3, '擷取：ICMPv6 Time Exceeded 與 Destination Unreachable (Port unreachable)；ip.ttl == 1、ipv6.hlim == 1 篩得出探測封包');
+    const i6 = cli('r1')('enable', `traceroute ${fmtIp6(d6)}`, `traceroute ipv6 ${fmtIp6(globalIp6(s.devices.r2))}`);
+    ok(new RegExp('^ {2}2 ' + fmtIp6(d6).toUpperCase() + ' \\d+ msec \\d+ msec \\d+ msec$', 'm').test(i6) && /^ {2}1 \S+ \d+ msec \d+ msec \d+ msec$/m.test(i6), 'IOS 的 traceroute ipv6：ICMPv6 沒有 unreachable 的速率限制，三個都有回答');
+  }
+
+  // 網際網路上的目的地：業者的閘道之後還有幾站，有的不回應；路徑上的 NAT 會把錯誤訊息還原給裡面的電腦
+  {
+    const lv5 = LEVELS.find((l) => l.id === 'l05'), s5 = lv5.setup(); lv5.solve(s5); settle(s5);
+    const t5 = traceroute(s5, 'pc-1', { dst: parseIp('8.8.8.8') }), isp = t5.res.isp, far = t5.rows.filter((x) => x.isp);
+    ok(t5.reached && isp && t5.rows.length === isp.hops.length + 3 && fmtIp(t5.rows[0].probes[0].from) === '192.168.10.1' && t5.rows[1].probes[0].from === isp.edge && far.length === isp.hops.length + 1
+      && far.filter((x) => x.probes.every((p) => p.from == null)).length === isp.hops.filter((x) => x == null).length && far.slice(1).every((x, k) => x.probes[0].from === isp.hops[k]),
+    `8.8.8.8：電腦 → 路由器 → 業者的閘道 → 骨幹的 ${isp.hops.length} 站 → 目的地（${show(t5)}）`);
+    const ms = t5.rows.filter((x) => x.probes[0].from != null).map((x) => x.probes[0].ms);
+    ok(ms.every((v, k) => k === 0 || v > ms[k - 1] - 1.3) && ms[ms.length - 1] > ms[0] + 5, `時間一站比一站長（${ms.map((v) => v.toFixed(1)).join(' / ')} ms）`);
+    ok(t5.log.some((l) => /NAT 還原：ICMP 錯誤訊息裡夾帶的原始封包/.test(l.text)) && t5.log.some((l) => /業者骨幹裡的/.test(l.text)) && t5.hops.length < 40, '骨幹回的 Time Exceeded 穿過 NAT 還原給裡面的電腦；骨幹那幾站的動畫只播一次');
+    const io5 = mkCli(s5)('rt')('enable', 'traceroute 8.8.8.8');
+    ok(io5.split('\n').filter((l) => /^ {2}\d+ /.test(l)).length === isp.hops.length + 2 && /^ {2}\d+ 8\.8\.8\.8 \d+ msec \d+ msec \d+ msec$/m.test(io5) && (isp.hops.includes(null) ? /^ {2}\d+ {2}\* {2}\* {2}\* $/m.test(io5) : true), 'IOS 從路由器追：少一站，不回應的那一站是「 *  *  * 」');
+  }
+
+  // 路由迴圈：同樣的兩台一再出現，一直到第 30 站；ping 收到 Time Exceeded
+  {
+    const lvL = LEVELS.find((l) => l.id === 'l186'), sL = lvL.setup(); settle(sL);
+    const hmi = parseIp('192.168.50.10'), tl = traceroute(sL, 'mon', { dst: hmi });
+    const froms = tl.rows.map((x) => fmtIp(x.probes[0].from));
+    ok(!tl.reached && !tl.stuck && tl.looped && tl.rows.length === 30 && froms[0] === '10.40.0.1' && froms.slice(1).every((a, k) => a === (k % 2 ? '10.0.14.2' : '10.0.14.1')),
+      `路由迴圈：第 2 站之後兩台路由器輪流出現，到第 30 站為止（${froms.slice(0, 6).join(' → ')} …）`);
+    ok(tl.rows.every((x, k) => k === 0 || x.probes[0].ms > tl.rows[k - 1].probes[0].ms) && tl.log.length < 120 && tl.hops.length < 40 && tl.log.filter((l) => /同樣的幾站一再出現/.test(l.text)).length === 27, '迴圈裡越後面的站時間越長；追蹤紀錄與動畫只留每一台的第一次');
+    const one = sim.transact(sL, 'mon', { proto: 'icmp', dst: hmi });
+    ok(!one.ok && one.ttlx && one.unr && one.unr.code === 'T' && fmtIp(one.unr.from) === '10.0.14.1' && /路由迴圈：封包又從 \S+ 回到 ASBR-1（繞一圈 TTL 少 2）/.test(text(one)) && one.hops.length < 30,
+      '一般的封包（TTL 64）：繞到 TTL 用完，最後一台回 Time Exceeded；中間那幾十圈不一站一站畫');
+    ok(/^From 10\.0\.14\.1 icmp_seq=1 Time to live exceeded$/m.test(step(sL, 'mon', { fam: 4, dst: hmi, name: '192.168.50.10' })), '主機的 ping：From … Time to live exceeded');
+    const il = mkCli(sL)('r4')('enable', 'ping 192.168.50.10', 'traceroute 192.168.50.10 ttl 1 4');
+    ok(/^&&&&&$/m.test(il) && /& 代表 10\.0\.14\.1 回了 ICMP Time Exceeded/.test(il) && /^ {2}1 10\.0\.14\.1 .*\n {2}2 10\.0\.14\.2 .*\n {2}3 10\.0\.14\.1 .*\n {2}4 10\.0\.14\.2 /m.test(il), 'IOS 的 ping 印 &&&&&（packet lifetime exceeded），traceroute 看得到是哪兩台在互相丟');
+    lvL.solve(sL); settle(sL);
+    const fixed = traceroute(sL, 'mon', { dst: hmi });
+    ok(fixed.reached && fixed.rows.length === 5 && !fixed.looped, `修好之後五站就到（${show(fixed)}）`);
+  }
+
+  // 防火牆：自己那一站會回 Time Exceeded；政策沒有放行 UDP 33434 的話，後面就都沒有回答（-I 可以，因為政策放行了 PING）
+  {
+    const lvF = LEVELS.find((l) => l.id === 'l119'), sF = lvF.setup(); lvF.solve(sF); settle(sF);
+    const F = fortiSession(() => sF.devices.fg, () => sF), fg = (...lines) => { const o = []; for (const l of lines) fortiRun({ state: sF, showTrace() {}, refreshLive() {} }, 'fg', F, l, (x) => o.push(x)); return o.join('\n'); };
+    const g = parseIp('8.8.8.8'), t0 = traceroute(sF, 'pc1', { dst: g });
+    ok(t0.reached && fmtIp(t0.rows[0].probes[0].from) === '192.168.1.1' && t0.rows[0].dev === 'fg', 'FortiGate 也是一站：TTL 用完它會回 Time Exceeded');
+    const ft = fg('execute traceroute 8.8.8.8');
+    ok(/^traceroute to 8\.8\.8\.8 \(8\.8\.8\.8\), 32 hops max, 3 probe packets per hop, 84 byte packets$/m.test(ft) && /^ 1 {2}\S+ {2}[\d.]+ ms {2}[\d.]+ ms {2}[\d.]+ ms$/m.test(ft) && /^ ?\d+ {2}8\.8\.8\.8 {2}[\d.]+ ms {2}[\d.]+ ms {2}[\d.]+ ms$/m.test(ft), 'execute traceroute：busybox 的格式，一站一列');
+    for (const p of sF.devices.fg.policies) p.service = 'PING,HTTP,HTTPS,DNS';
+    settle(sF);
+    const t1 = traceroute(sF, 'pc1', { dst: g }), t2 = traceroute(sF, 'pc1', { dst: g, method: 'icmp' });
+    ok(!t1.reached && t1.stuck && t1.rows.length === 2 && fmtIp(t1.rows[0].probes[0].from) === '192.168.1.1' && t1.rows[1].probes.every((p) => p.from == null) && t2.reached,
+      `政策只放行 PING 與網頁：UDP 的探測封包過了防火牆那一站就沒有回答，-I 走得完（${show(t1)}）`);
+  }
 }
 
 console.log('\nIPv6 的 MTU：路由器不分段、Packet Too Big、來源分段、路徑 MTU 的快取、TCP 的 PMTUD 與黑洞');

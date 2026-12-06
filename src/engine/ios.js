@@ -697,7 +697,7 @@ const HELP = {
   router: ['network <網段> <萬用遮罩> area 0', 'default-information originate', 'redistribute static | connected | bgp <AS> [subnets] [metric <n>] [metric-type 1|2] [route-map <名稱>]'],
   dhcp: ['network <網段> <遮罩>', 'default-router <IP>', 'dns-server <IP> [IP]', 'option 150 ip <TFTP 伺服器>（IP 電話下載設定檔）', 'option 43 hex f104.<WLC 的 IP（十六進位）>（Cisco AP 找無線控制器）', 'lease <天> [小時] [分鐘]', 'host <IP> <遮罩> 加上 hardware-address <MAC>（保留位址）'],
   line: ['transport input ssh | telnet | all | none', 'access-class <名稱> in', 'login local'],
-  acl: ['permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> <目的> [eq <埠>]', 'ICMP 可以指定類型：echo、echo-reply、unreachable、packet-too-big、time-exceeded', '來源 / 目的的寫法：any、host <IP>、<網段> <萬用遮罩>', 'no <序號>   刪除一條規則'],
+  acl: ['permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> <目的> [eq <埠>]', 'ICMP 可以指定類型：echo、echo-reply、unreachable、port-unreachable、packet-too-big、time-exceeded（traceroute 要放行 time-exceeded 與 port-unreachable 回來）', '來源 / 目的的寫法：any、host <IP>、<網段> <萬用遮罩>', 'no <序號>   刪除一條規則'],
   stdacl: ['permit <網段> <萬用遮罩> | permit host <IP>'],
   radius: ['address ipv4 <IP>', 'key <共用密鑰>'],
   isakmp: ['encryption aes | aes 256', 'hash sha | sha256', 'group 2 | 5 | 14 | 19', 'authentication pre-share'],
@@ -2702,11 +2702,13 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (rule && rule.reflect) return err('% Reflexive ACL（reflect）只能寫在具名的延伸 ACL：ip access-list extended <名稱>');
       if (!rule) return err(+n < 100 ? '用法：access-list <1-99> permit|deny <any | host IP | 網段 萬用遮罩>' : '用法：access-list <100-199> permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> <目的> [eq <埠>]');
       if (n === '1' && !(d.aclDefs || {})['1'] && same(rule, { action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' })) return undefined; // 預設的 NAT 清單
-      addUnique(((d.aclDefs ||= {})[n] ||= []), rule);
+      // 已經用 ip access-group 掛在介面上的 ACL：規則直接加進去，馬上生效（和 ip access-list extended 裡面加一樣）
+      for (const l of aclLists(d, n)) if (!l.some((x) => same(stripSeq(x), rule))) l.push({ ...rule });
       syncVpnAcl(d, n);
       return undefined;
     }],
-    ['no access-list <n>', ([n]) => { const d = dev(); if (d.aclDefs) delete d.aclDefs[n]; }],
+    // 整個刪掉：介面上還寫著 ip access-group <n>，但 ACL 不存在了 —— 等於全部放行，之後再建同一個編號就又生效
+    ['no access-list <n>', ([n]) => { const d = dev(); for (const l of aclLists(d, n)) l.length = 0; if (d.aclDefs) delete d.aclDefs[n]; }],
     ['ip multicast-routing [...]', () => { const e = needRouting(); if (e) return e; dev().mcastRouting = true; return undefined; }],
     ['no ip multicast-routing [...]', () => { delete dev().mcastRouting; }],
     ['ip pim rp-address <ip> [...]', ([ip]) => { const e = needRouting(); if (e) return e; if (parseIp(ip) == null) return err('% 用法：ip pim rp-address <RP 的 IP>'); dev().pimRp = ip; return undefined; }],
@@ -6454,8 +6456,9 @@ export function runningConfig(state, dev) {
     if (i.ospfBfdOff) l.push(' ip ospf bfd disable');
     if (i.bfd) l.push(` bfd interval ${i.bfd.tx} min_rx ${i.bfd.rx} multiplier ${i.bfd.mult}`);
     if (ospfOn(dev, i) && i.ospfCost) l.push(` ip ospf cost ${i.ospfCost}`);
-    if (i.aclIn && i.aclIn.length) l.push(` ip access-group ${aclName(i, 'in')} in`);
-    if (i.aclOut && i.aclOut.length) l.push(` ip access-group ${aclName(i, 'out')} out`);
+    // 掛著的 ACL 是空的（還沒建、或被 no access-list 刪掉了）：那一行還在，只是等於全部放行
+    if (i.aclIn && (i.aclIn.length || (i.aclNames && i.aclNames.in))) l.push(` ip access-group ${aclName(i, 'in')} in`);
+    if (i.aclOut && (i.aclOut.length || (i.aclNames && i.aclNames.out))) l.push(` ip access-group ${aclName(i, 'out')} out`);
     if (i.vrrp && (i.vrrp.on || +i.vrrp.prio !== 100 || (i.vrrp.track || []).length)) l.push(...fhrpLines(i.vrrp));
     if (i.ll6) l.push(` ipv6 address ${i.ll6.toUpperCase()} link-local`);
     if (i.ip6) l.push(` ipv6 address ${i.ip6.toUpperCase()}`);

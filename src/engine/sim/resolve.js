@@ -8,6 +8,9 @@ import { noRouteReason } from './forward.js';
 import { transact } from './transact.js';
 import { dnsfVerdict, DNS_BLOCK_IP } from '../utm.js';
 
+/** 查詢送到了，但那台沒有在聽 UDP 53，而且它回的 ICMP Port Unreachable 送得回來：馬上就知道（connection refused），不用等到逾時 */
+const refusedBy = (r) => !!(r && r.closed && r.unr && r.unr.code === 'U');
+
 function devDns(dev) {
   for (const i of dev.ifaces) if (i.rt.dns && i.rt.dns.length && i.rt.link) return i.rt.dns;
   return [];
@@ -83,7 +86,7 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
   log.push({ dev: devId, kind: 'dns', text: `向 DNS 伺服器 ${v6t ? fmtIp6(server) : fmtIp(server)} 查詢 ${name}${six ? ' 的 AAAA（IPv6 位址）' : ''}${v6t ? '（用 IPv6 查詢）' : ''}` });
   const r = v6t ? transact6(state, devId, server, { proto: 'udp', dport: 53 }) : transact(state, devId, { proto: 'udp', dst: server, dport: 53, qname: name });
   log.push(...r.log); hops.push(...r.hops);
-  if (!r.ok) return { ok: false, reason: `DNS 查詢失敗：${r.reason}`, failDev: r.failDev, log, hops };
+  if (!r.ok) return { ok: false, reason: `DNS 查詢失敗：${r.reason}`, failDev: r.failDev, log, hops, ...(refusedBy(r) ? { connRefused: true, serverIp: server } : {}) };
   const sd = state.devices[r.responder];
   let ip = null, ip6 = null, ttl = INET_TTL, alias = null, auth = false, canonical = name, nodata = false, fwdNodata = false, sec = null;
   const servfail = (reason, extra = {}) => { log.push({ dev: sd.id, kind: 'drop', text: reason }); return { ok: false, servfail: true, reason, failDev: sd.id, log, hops, serverIp: server, ...extra }; };
@@ -237,7 +240,7 @@ export function dnsSoa(state, devId, zone, opts = {}) {
   const server = opts.server ?? devDns(dev)[0];
   if (server == null) return { ok: false, reason: `${dev.name} 沒有設定 DNS 伺服器`, log: [], hops: [] };
   const r = transact(state, devId, { proto: 'udp', dst: server, dport: 53, quiet: true });
-  if (!r.ok) return { ok: false, dead: true, reason: `DNS 查詢失敗：${r.reason}`, log: r.log, hops: r.hops, serverIp: server };
+  if (!r.ok) return { ok: false, dead: true, reason: `DNS 查詢失敗：${r.reason}`, log: r.log, hops: r.hops, serverIp: server, ...(refusedBy(r) ? { connRefused: true } : {}) };
   let sd = state.devices[r.responder], auth = true;
   if (sd.kind === 'internet') {
     const del = delegationOf(sd, zone);
@@ -273,7 +276,7 @@ export function dnsQuery(state, devId, name, type) {
   const servers = devDns(dev);
   if (!servers.length) return { ok: false, reason: `${dev.name} 沒有設定 DNS 伺服器`, log: [], hops: [] };
   const r = transact(state, devId, { proto: 'udp', dst: servers[0], dport: 53 });
-  if (!r.ok) return { ok: false, reason: `DNS 查詢失敗：${r.reason}`, log: r.log, hops: r.hops, serverIp: servers[0] };
+  if (!r.ok) return { ok: false, reason: `DNS 查詢失敗：${r.reason}`, log: r.log, hops: r.hops, serverIp: servers[0], ...(refusedBy(r) ? { connRefused: true } : {}) };
   const sd = state.devices[r.responder];
   const a = isDnsServer(sd) ? serverAnswer(sd, name, type) : { nx: true };
   return a.nx ? { ok: false, reason: `${sd.name} 找不到 ${name} 的 ${type} 記錄 (Non-existent domain)`, log: r.log, hops: r.hops, server: sd.id, serverIp: servers[0] }

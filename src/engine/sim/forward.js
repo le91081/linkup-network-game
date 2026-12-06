@@ -100,13 +100,14 @@ function aclCheck(list, pkt, rx) {
   return 'ACL 沒有任何規則符合，隱含拒絕 (implicit deny any)';
 }
 
-/** ICMP Destination Unreachable 的 code：0 路由器沒有往那個網段的路由、1 問不到那台主機（ARP 沒有回應）、13 被 ACL 擋掉 */
-export const UNREACH_CODE = { N: 0, H: 1, A: 13 };
-export const UNREACH_NAME = { 0: 'network unreachable', 1: 'host unreachable', 13: 'administratively prohibited' };
+/** ICMP Destination Unreachable 的 code：0 路由器沒有往那個網段的路由、1 問不到那台主機（ARP 沒有回應）、3 目的地的那個 UDP 埠沒有程式在聽、13 被 ACL 擋掉 */
+export const UNREACH_CODE = { N: 0, H: 1, U: 3, A: 13 };
+export const UNREACH_NAME = { 0: 'network unreachable', 1: 'host unreachable', 3: 'port unreachable', 13: 'administratively prohibited' };
 
 export function pktDesc(p) {
   const what =
-    p.icmpErr === 'unreach' ? `ICMP Destination Unreachable (type 3 code ${p.code}，${UNREACH_NAME[p.code] || ''})`
+    p.icmpErr === 'timex' ? 'ICMP Time Exceeded (type 11 code 0，TTL 在轉送途中用完)'
+    : p.icmpErr === 'unreach' ? `ICMP Destination Unreachable (type 3 code ${p.code}，${UNREACH_NAME[p.code] || ''})`
     : p.icmpErr ? `ICMP 需要分段 (type 3 code 4，MTU ${p.mtu})`
     : p.proto === 'icmp' ? (p.reply ? 'ICMP Echo Reply' : 'ICMP Echo Request')
       : p.proto === 'tcp' ? (p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`)
@@ -403,7 +404,7 @@ function deliver(dev, inIf, pkt) {
     const h = dev.inet.hosts.find((x) => parseIp(x.ip) === pkt.dst);
     if (pkt.proto === 'icmp') return ok;
     if (h && h.services.some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return ok;
-    return no(`${h ? h.name : fmtIp(pkt.dst)} 沒有在 ${PROTO}/${pkt.dport} 提供服務`);
+    return { ...no(`${h ? h.name : fmtIp(pkt.dst)} 沒有在 ${PROTO}/${pkt.dport} 提供服務`), closed: true };
   }
   const owner = dev.ifaces.find((i) => i.rt.ip === pkt.dst);
   const fromWan = inIf && /^wan/.test(inIf.id) && (dev.kind === 'firewall' || dev.kind === 'homerouter');
@@ -445,7 +446,7 @@ function deliver(dev, inIf, pkt) {
     if (dev.kind === 'firewall' && inIf) {
       if (!accessOf(dev, inIf).includes(k)) return no(`${dev.name} 的 ${inIf.label} 介面沒有開放 ${name} 管理（allowaccess 裡沒有 ${k}）`);
     } else {
-      if (!dev.mgmt[k]) return no(`${dev.name} 沒有開啟 ${name} 管理服務（連線被拒絕）`);
+      if (!dev.mgmt[k]) return { ...no(`${dev.name} 沒有開啟 ${name} 管理服務（連線被拒絕）`), closed: true };
       if (fromWan) return no(`${dev.name} 的管理介面不對 WAN 開放`);
       // IOS 沒有 RSA 金鑰就沒有 SSH 伺服器在聽
       const cisco = !dev.locked && CATALOG[dev.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind);
@@ -461,7 +462,8 @@ function deliver(dev, inIf, pkt) {
   if ((dev.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return ok;
   // 家用路由器 / 光纖數據機：從網際網路連進來、又沒有對應的連接埠轉發，到這裡就被擋下
   if (fromWan && dev.kind === 'homerouter') return no(`${dev.name} 沒有 ${PROTO} ${pkt.dport} 的連接埠轉發：從網際網路連進來的連線到了它這裡就被擋下${dev.ont ? '，轉不到後面的路由器（兩層 NAT：後面那台設的連接埠轉發根本收不到）' : ''}`);
-  return no(`${dev.name} 沒有在 ${PROTO}/${pkt.dport} 提供服務（連線被拒絕）`);
+  // closed：到了目的地，那個埠沒有程式在聽 —— TCP 是對方回 RST，UDP 是對方回 ICMP Port Unreachable（traceroute 靠它知道到了）。防火牆、負載平衡器對自己的位址默默丟掉
+  return { ...no(`${dev.name} 沒有在 ${PROTO}/${pkt.dport} 提供服務（連線被拒絕）`), ...(dev.kind === 'firewall' || dev.kind === 'lb' ? {} : { closed: true }) };
 }
 
 /** MAC 位址寫成 Cisco 的 xxxx.xxxx.xxxx */
@@ -480,9 +482,27 @@ export function forward(state, ctx, startId, pkt) {
   if (state.rt.rommon && state.rt.rommon[dev.id]) return drop(`${dev.name} 停在 ROMMON，沒有開機成功：${state.rt.rommon[dev.id]}`);
   if (state.rt.booting && state.rt.booting[dev.id] > 0) return drop(`${dev.name} 還在開機中（還要 ${Math.ceil(state.rt.booting[dev.id])} 秒）`);
   if (state.rt.off[dev.id]) return drop((state.rt.offWhy || {})[dev.id] || `${dev.name} 沒有電 — 它需要接在有 PoE 供電的連接埠上`);
-  for (let n = 0; n < 48; n++) {
-    let established = false, dnat = null;
+  const seen = new Map(); // 路由迴圈：這個封包從哪個介面進過哪一台（當時的 TTL）
+  for (let n = 0; n < 64; n++) {
+    let established = false, dnat = null, ttlDead = false;
+    // 路由迴圈：同一個封包第二次從同一個介面進同一台設備，之後就是一圈一圈重複到 TTL 用完。中間那幾十圈不一站一站走（紀錄與動畫會多到看不完）：
+    // 算出每一圈 TTL 少多少，直接跳到最後一圈 —— TTL 在哪一台歸零、誰回 Time Exceeded，和一圈一圈走的結果一樣
+    if (inIf) {
+      const key = [dev.id, inIf.id, pkt.proto, pkt.src, pkt.sport, pkt.dst, pkt.dport].join('|'), was = seen.get(key);
+      if (was == null) seen.set(key, pkt.ttl);
+      else if (was > pkt.ttl) {
+        const lap = was - pkt.ttl, laps = Math.floor((pkt.ttl - 1) / lap);
+        if (laps > 0) {
+          log.push({ dev: dev.id, kind: 'info', text: `路由迴圈：封包又從 ${inIf.label} 回到 ${dev.name}（繞一圈 TTL 少 ${lap}）。它會這樣一圈一圈繞到 TTL 用完：中間的 ${laps} 圈不畫了，TTL ${pkt.ttl} → ${pkt.ttl - laps * lap}` });
+          pkt.ttl -= laps * lap;
+        }
+      }
+    }
     const o = { src: pkt.src, sport: pkt.sport, dst: pkt.dst, dport: pkt.dport };
+    // TTL 用完：丟掉，並且讓呼叫的人知道是誰、從哪個介面收到的（它要回 ICMP Time Exceeded；裡面夾帶的是封包剛進來時的樣子）。
+    // 外層的封裝封包（ESP、VXLAN、GRE…）與 ICMP 錯誤訊息自己用完 TTL，不會有人回給原本的來源
+    const ttlDrop = () => ({ ...drop('TTL 歸零，封包被丟棄（可能有路由迴圈）'),
+      ...(pkt.outer || pkt.proto === 'esp' || pkt.natt || pkt.icmpErr ? {} : { ttlx: { at: dev.id, ip: inIf.rt.ip ?? null, vrf: vrfOf(inIf), pkt: { ...pkt, ...o, ttl: 1 } } }) });
     const stateful = dev.kind === 'firewall' || dev.kind === 'homerouter';
     // FortiGate 的 diagnose debug flow：記下這個封包在防火牆裡的每一步
     const tr = !QUIET && inIf ? flowTraceStart(state, dev, pkt) : null;
@@ -584,11 +604,14 @@ export function forward(state, ctx, startId, pkt) {
           D('packet', `IP: s=${fmtIp(pkt.src)} (${longIf(inIf.label)}), d=${fmtIp(pkt.dst)} (${longIf(inIf.label)}), len ${ipLen(pkt)}, rcvd 3`);
           if (pkt.proto === 'icmp') D('icmp', pkt.reply ? `ICMP: echo reply rcvd, src ${fmtIp(pkt.src)}, dst ${fmtIp(pkt.dst)}, topology BASE, dscp 0 topoid 0` : `ICMP: echo reply sent, src ${fmtIp(pkt.dst)}, dst ${fmtIp(pkt.src)}, topology BASE, dscp 0 topoid 0`);
         }
-        return r;
+        // 外層的封裝封包（VXLAN、NAT-T…）打到沒在聽的埠：那是封裝的那兩台之間的事，不是原本的來源會收到的錯誤
+        if (r.closed && (pkt.outer || pkt.natt)) delete r.closed;
+        return r.ok ? r : { ...r, vrf: vrfOf(inIf) };
       }
       if (!dev.routing) return drop(`${dev.name} 收到不是給自己的封包（目的 ${fmtIp(pkt.dst)}），它不是路由器所以直接丟棄${twinWhy ? '。' + twinWhy : ''}`);
       // ACI：從 iVXLAN 拆出來的封包，TTL 在進入 fabric 的那台 Leaf 已經處理過了
-      if (!(inIf.bind && inIf.bind.t === 'aci') && --pkt.ttl <= 0) return drop('TTL 歸零，封包被丟棄（可能有路由迴圈）');
+      // TTL 減到 0 就不轉送了。但「沒有路由」檢查得比它早（回的是 Destination Unreachable，traceroute 上那一台只出現一次），所以等查完路由才真的丟
+      ttlDead = !(inIf.bind && inIf.bind.t === 'aci') && --pkt.ttl <= 0;
       if (!pkt.reply && !pkt.ack && !pkt.icmpErr && pkt.proto !== 'esp' && !pkt.natt && !pkt.outer) ctx.l3.push({ dev: dev.id, ip: inIf.rt.ip });
     } else if (!cloud && isLocal(dev, pkt.dst, dev.id === ctx.vrfDev ? ctx.vrf : '')) {
       return { ok: true, dev: dev.id };
@@ -609,6 +632,7 @@ export function forward(state, ctx, startId, pkt) {
     // 已經建立的連線，半路上的封包來到防火牆時連線表裡卻沒有它（閒置太久被移除了）：FortiGate 不會把它當成新連線
     if (tr && !established && !pkt.reply && !ctx.mid) T('init_ip_session_common', `allocate a new session-${sessId({ proto: pkt.proto, ...o })}, tun_id=0.0.0.0`);
     const lostSession = () => (T('ip_session_handler', 'no session matched'), drop(haLostNote(state, dev) || `${dev.name} 的連線表裡已經沒有這條連線：閒置超過 ${sessionTtl(dev, { proto: 'tcp', st: 'est' })} 秒就會被移除。防火牆不會讓半路出現、不是 SYN 的 TCP 封包通過，直接丟棄 (no session matched)`));
+    if (tun && ttlDead) return ttlDrop();
     if (tun) {
       if (!tun.up) return drop(`VPN 通道「${tun.name}」沒有建立：${tun.why}`);
       if (inIf && !established && ctx.mid && dev.kind === 'firewall') return lostSession();
@@ -691,6 +715,7 @@ export function forward(state, ctx, startId, pkt) {
       // VXLAN EVPN 的租戶 VRF：說得出是哪一台的哪個 VRF 有這個網段、為什麼沒有匯入
       return drop((vrfNow && evpnVrfWhy(state, dev, vrfNow, pkt.dst)) || noRouteReason(state, dev, pkt.dst));
     }
+    if (ttlDead) return ttlDrop();
     if (route.rtbh) {
       const cust = state.devices[route.rtbh];
       return drop(`${dev.name} 把往 ${fmtIp(pkt.dst)} 的封包丟掉了：${cust ? cust.name : '客戶'} 用 BGP 發布了 ${fmtIp(route.net)}/${route.bits}，帶著黑洞的 community 65535:666（RTBH）。往這個位址的流量在業者的網路裡就被丟掉，不會再進客戶的線路 —— 代價是它從外面完全連不到`);

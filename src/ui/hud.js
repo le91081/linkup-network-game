@@ -432,7 +432,10 @@ function openFrame(l, state, x, y) {
         ? (f.bulk ? `旗標 ACK：資料區段，整個封包 ${f.len} 個位元組（資料 ${f.len - 60}）。IPv6 的封包在路上不能分段` : f.ack ? '旗標 ACK：三向交握的第三步，連線建立完成'
           : `${f.reply ? '旗標 SYN + ACK：三向交握的第二步' : '旗標 SYN：三向交握的第一步，請求建立連線'}${f.mss ? ` · MSS ${f.mss}` : ''}`) : 'UDP 不建立連線，直接送出'))
     : f.proto === 'icmp' && f.icmpErr
-    ? layer(3, 'ICMP', f.icmpErr === 'unreach' ? `Destination Unreachable（type 3，code ${f.code}）` : `需要分段（type 3，code 4，下一段的 MTU ${f.mtu}）`, '路由器丟掉封包之後回給來源的錯誤訊息，裡面帶著原本那個封包的 IP 標頭和後面 8 個位元組')
+    ? layer(3, 'ICMP', f.icmpErr === 'timex' ? 'Time Exceeded（type 11，code 0）' : f.icmpErr === 'unreach' ? `Destination Unreachable（type 3，code ${f.code}）` : `需要分段（type 3，code 4，下一段的 MTU ${f.mtu}）`,
+      f.icmpErr === 'timex' ? 'TTL 減到 0 的那一台路由器回給來源的訊息（traceroute 靠它知道每一站是誰），裡面帶著原本那個封包的 IP 標頭和後面 8 個位元組'
+        : f.icmpErr === 'unreach' && f.code === 3 ? '目的地回的：那個 UDP 埠沒有程式在聽（traceroute 靠它知道到了）。裡面帶著原本那個封包的 IP 標頭和後面 8 個位元組'
+          : '路由器丟掉封包之後回給來源的錯誤訊息，裡面帶著原本那個封包的 IP 標頭和後面 8 個位元組')
     : f.proto === 'icmp'
     ? layer(3, 'ICMP', f.reply ? 'Echo Reply（type 0）' : 'Echo Request（type 8）', `識別碼 ${f.reply ? f.dport : f.sport} · ICMP 沒有埠號，靠識別碼配對請求與回應`)
     : f.proto === 'esp' && f.ssl

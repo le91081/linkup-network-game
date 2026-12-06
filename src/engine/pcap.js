@@ -176,7 +176,7 @@ function frameBytes6(f, eth, tag) {
 
 /** ICMP 錯誤訊息裡夾帶的原始封包：IP 標頭（20 個位元組）加上第四層的前 8 個位元組 */
 function quotedPacket(q) {
-  const proto = { icmp: 1, tcp: 6, udp: 17 }[q.proto] ?? 17, total = q.proto === 'icmp' ? 60 : q.proto === 'tcp' ? 60 : 56;
+  const proto = { icmp: 1, tcp: 6, udp: 17 }[q.proto] ?? 17, total = q.len || (q.proto === 'icmp' ? 60 : q.proto === 'tcp' ? 60 : 56);
   const ip = [0x45, 0, ...u16(total), 0, 0, 0x40, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   let l4;
@@ -205,9 +205,10 @@ export function frameBytes(f) {
   const ipLen = Math.max(28, (f.len || 74) - 14 - tag.length); // 擷取到的訊框：len 是整個 Ethernet 訊框的長度
   let l4;
   if (f.proto === 'icmp') {
-    const un = f.icmpErr === 'unreach';
-    const type = f.icmpErr ? 3 : f.ttlExceeded ? 11 : f.reply ? 0 : 8, code = un ? f.code || 0 : f.icmpErr ? 4 : 0;
-    const rest = un ? [0, 0, 0, 0] : f.icmpErr ? [0, 0, ...u16(f.mtu || 1400)] : [...u16(f.reply ? f.dport : f.sport), 0, 1];
+    const un = f.icmpErr === 'unreach', tx = f.icmpErr === 'timex';
+    // Time Exceeded 是 type 11 code 0；Destination Unreachable 是 type 3（需要分段是 code 4，後面帶著下一段的 MTU）
+    const type = tx ? 11 : f.icmpErr ? 3 : f.reply ? 0 : 8, code = tx ? 0 : un ? f.code || 0 : f.icmpErr ? 4 : 0;
+    const rest = un || tx ? [0, 0, 0, 0] : f.icmpErr ? [0, 0, ...u16(f.mtu || 1400)] : [...u16(f.reply ? f.dport : f.sport), 0, 1];
     // 錯誤訊息的內容：原本那個封包的 IP 標頭，加上它後面的 8 個位元組（來源靠這些知道是哪一個連線）
     const quoted = f.icmpErr && f.inner && f.inner.src != null ? quotedPacket(f.inner) : null;
     const body = [type, code, 0, 0, ...rest, ...(quoted || Array.from({ length: Math.max(0, ipLen - 28) }, (_, k) => 0x61 + (k % 23)))]; // Windows 的 ping：abcdefghijklmnopqrstuvw…

@@ -134,10 +134,11 @@ export const BASICS = [
     body: [
       '每個 IP 封包都有 TTL，每經過一台路由器減 1，減到 0 就丟掉並回報「TTL 逾時」。traceroute 先送 TTL 1、再送 TTL 2…，每一站回報的位址就是路徑。',
       'ICMP 也負責回報「目的地無法到達」「需要分段」（PMTUD 靠它）與 Redirect。把 ICMP 全擋掉會讓 PMTUD 失效，大封包莫名其妙送不過去。',
+      'traceroute 的探測封包不一定是 ICMP：Linux、Cisco IOS、FortiGate 預設送 UDP（目的埠從 33434 開始，故意挑沒有程式在聽的埠），到了目的地換來的是 ICMP「連接埠無法到達」(Port Unreachable)；Windows 的 tracert 送的是 ICMP Echo。Linux 可以用 traceroute -I 改送 ICMP Echo、sudo traceroute -T -p 443 改送 TCP SYN。',
     ],
     steps: { t: 'traceroute 怎麼找出路徑', items: ['送出 TTL = 1 的封包：第一台路由器把 TTL 減成 0，丟掉並回報 ICMP Time Exceeded → 知道第一站。', '再送 TTL = 2：第二台回報 → 知道第二站。', '一直加，直到目的地回應（echo reply 或連接埠無法到達）。', '某一站顯示 * 表示那一站沒有回報（可能擋了 ICMP），不一定代表不通。'] },
-    pit: ['ping 不通不一定是斷線：主機的防火牆常常擋 ping（Windows 預設不回 ping）。', '有些設備（FortiGate 的 wan、雲端的安全群組）預設不回 ping，要測試連線用 TCP 比較準。'],
-    cmd: [{ v: 'Linux', c: ['ping -c 4 8.8.8.8', 'traceroute 8.8.8.8'] }, { v: 'Cisco IOS', c: ['ping 10.1.0.10 source Gi0/0/1', 'traceroute 10.1.0.10'] }],
+    pit: ['ping 不通不一定是斷線：主機的防火牆常常擋 ping（Windows 預設不回 ping）。', '有些設備（FortiGate 的 wan、雲端的安全群組）預設不回 ping，要測試連線用 TCP 比較準。', 'ping 得到、traceroute 卻走不完：路上的 ACL 或防火牆只放行 ICMP，UDP 的探測封包被擋掉（Linux 印 !X、IOS 印 !A）。改用 traceroute -I，或 sudo traceroute -T -p 443。', 'ping 收到 Time to live exceeded（IOS 的 ping 印 &）不是「太遠」，是路由迴圈：封包在幾台路由器之間繞到 TTL 用完，traceroute 會看到同樣的幾站一再出現。'],
+    cmd: [{ v: 'Linux', c: ['ping -c 4 8.8.8.8', 'ping -t 3 8.8.8.8', 'traceroute 8.8.8.8', 'traceroute -I 8.8.8.8', 'sudo traceroute -T -p 443 8.8.8.8'] }, { v: 'Cisco IOS', c: ['ping 10.1.0.10 source Gi0/0/1', 'traceroute 10.1.0.10', 'traceroute 10.1.0.10 source Gi0/0/1 probe 2 ttl 1 5'] }],
     see: ['mtu', 'tcp-udp', 'routing-table'],
   },
   {

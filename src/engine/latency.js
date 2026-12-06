@@ -48,7 +48,8 @@ export function pathTimes(state, res, bytes = 74) {
   const out = [];
   let acc = 0, jit = 0.05;
   for (const h of res.hops || []) {
-    if (h.wave || h.reply || h.proto === 'arp' || (!h.cable && !h.wifi && !h.cloud)) continue;
+    // 路由器回的 ICMP 錯誤訊息（Time Exceeded、Unreachable）是回程：不算在去程裡
+    if (h.wave || h.reply || h.err || h.proto === 'arp' || (!h.cable && !h.wifi && !h.cloud)) continue;
     const x = hopMs(state, h, bytes);
     acc += x.ms; jit = Math.max(jit, x.jit);
     out.push({ dev: h.to, ms: acc, jit });
