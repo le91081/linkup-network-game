@@ -10,6 +10,7 @@ import { saveBinary } from './save.js';
 import { nmsOf, pollOne } from '../engine/snmp.js';
 import { nfTop } from '../engine/netflow.js';
 import { genKey, vtyMode, hostKey } from '../engine/remote.js';
+import { isNexus } from '../engine/mtu.js';
 
 const SERVER_MODELS = new Set(['tower', 'rack1u', 'nas', 'gpusrv', 'gpusrv8', 'stornode']);
 export const isServer = (d) => SERVER_MODELS.has(d.model);
@@ -60,7 +61,7 @@ export function serverRolesCard(ctx) {
 export function filesTab(ctx, body) {
   const { dev, state } = ctx;
   const files = (dev.files ||= {});
-  body.append(h('p', { class: 'tip', text: '網路設備用 TFTP / FTP 把設定備份到這裡，也從這裡下載設定與韌體。設備端的指令：copy running-config tftp:、copy tftp: flash:（Cisco），execute backup config tftp …（FortiGate）。' }));
+  body.append(h('p', { class: 'tip', text: '網路設備用 TFTP / FTP 把設定備份到這裡，也從這裡下載設定與韌體。設備端的指令：copy running-config tftp:、copy tftp: flash:（Cisco），execute backup config tftp …（FortiGate）。電腦的終端機也可以來拿：tftp <IP> -c get <檔名>；開了 SCP / SFTP 的話是 scp <帳號>@<IP>:<檔名> . 與 sftp <帳號>@<IP>。' }));
   const card = h('div', { class: 'card' }, cardHead(`檔案（${Object.keys(files).length}）`));
   const names = Object.keys(files).sort();
   if (!names.length) card.append(note('muted', '還沒有任何檔案。'));
@@ -206,6 +207,8 @@ export function sshCard(ctx) {
       field('SSH 版本', sel(ctx, () => (m.sshVer === 2 ? '2' : '1.99'), (v) => { if (v === '2') m.sshVer = 2; else delete m.sshVer; }, [['1.99', '1.99（相容 1 與 2）'], ['2', '只用 2（建議）']])),
       field('vty 的登入方式', sel(ctx, () => vtyMode(dev), (v) => { m.vtyLogin = v; }, [['local', 'login local（本機帳號）'], ['line', 'login（線路密碼）'], ['none', 'no login（不驗證）']], { rerender: true })),
       vtyMode(dev) === 'line' && field('線路密碼 (password)', inp(ctx, () => m.vtyPass || '', (v) => { if (v) m.vtyPass = v; else delete m.vtyPass; }, { ph: '沒有設定就不能 Telnet 進來' }))),
+    // IOS 的 SCP 伺服器：電腦上的 scp -O 靠它抓設定檔、傳韌體（NX-OS 是 feature scp-server / sftp-server，用 CLI 開）
+    !isNexus(dev) && h('div', { class: 'toggles' }, toggle(ctx, () => !!m.scpServer, (on) => { if (on) m.scpServer = true; else delete m.scpServer; }, 'SCP 伺服器（ip scp server enable）')),
     ctx.live(() => {
       const k = m.sshKey;
       return h('div', { class: 'kv ' + (k && k.bits >= 768 ? 'ok' : '') },

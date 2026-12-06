@@ -3,6 +3,7 @@
 // 最後一次再等 64 秒（第 127 秒）才放棄，回 ETIMEDOUT（Connection timed out）。
 // 重送的 SYN 是真的封包：用同一個來源埠再走一次，那時候的網路是什麼樣子就是什麼結果 —— 等的時候把問題修好，下一次重送就連上了。
 // 這裡只有引擎的部分（Node 測得到）；終端機那邊由 ui/jobs.js 跟著模擬時鐘呼叫 connDue / connStep / connOver。
+// 同一套「等、重送、放棄」也給主機的 tftp 用（engine/hostxfer.js）：它是 UDP，時間表是自己的（每 5 秒重送一次要求，25 秒放棄）。
 import { SYN_RTO, connErrno, transact } from './sim.js';
 import { transact6 } from './sim6.js';
 
@@ -23,18 +24,19 @@ export function connHangs(res, fromId, v6 = false) {
 /**
  * 開始等。o = { v6, dst（IPv6 的目的位址；IPv4 的寫在 spec 裡）, spec（transact / transact6 的 spec）, first（第一次的結果）,
  *   timeout（程式自己設的期限，秒：nc -w、curl --connect-timeout、ssh -o ConnectTimeout；沒有就是核心的 127 秒）,
- *   run（選用：(state, extra) => 結果，自己決定怎麼再連一次；extra = { sport, retx, retxBack }） }
+ *   run（選用：(state, extra) => 結果，自己決定怎麼再連一次；extra = { sport, retx, retxBack }）,
+ *   at / giveUp（選用：不是 TCP 的 SYN 的時候，自己的重送時間表與放棄的秒數）, hangs（選用：(結果) => 是不是還要繼續等） }
  */
 export function connStart(state, devId, o) {
-  const app = o.timeout > 0 && o.timeout < SYN_GIVE_UP;
-  return { kind: 'conn', dev: devId, v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run || null, sport: o.first.sport, t0: state.clock || 0, sent: 0,
-    giveUp: app ? +o.timeout : SYN_GIVE_UP, byApp: app, last: o.first, res: null };
+  const at = o.at || SYN_RETX_AT, end = o.at ? +o.giveUp : SYN_GIVE_UP, app = o.timeout > 0 && o.timeout < end;
+  return { kind: 'conn', dev: devId, v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run || null, sport: o.first.sport, t0: state.clock || 0, sent: 0, at,
+    giveUp: app ? +o.timeout : end, byApp: app, last: o.first, res: null, hangs: o.hangs || null };
 }
 
 /** 照模擬時鐘，現在還欠幾次重送沒送（期限到了的那一刻不再送） */
 export function connDue(state, job) {
   const el = (state.clock || 0) - job.t0;
-  return Math.max(0, SYN_RETX_AT.filter((t) => t <= el + 1e-9 && t < job.giveUp).length - job.sent);
+  return Math.max(0, (job.at || SYN_RETX_AT).filter((t) => t <= el + 1e-9 && t < job.giveUp).length - job.sent);
 }
 
 /** 期限到了：放棄（核心的 ETIMEDOUT，或程式自己設的期限） */
@@ -47,7 +49,7 @@ export const connOver = (state, job) => (state.clock || 0) - job.t0 >= job.giveU
 export function connStep(state, job) {
   const n = job.sent + 1, extra = { sport: job.sport, retx: n, ...(job.last && job.last.phase === 'reply' && (!job.last.rstLost || job.last.saLost) ? { retxBack: true } : {}) };
   // 時間一次跳了很多秒（快轉、加速）：這一次重送其實是早一點送的。時鐘暫時撥回它該送的那一秒，擷取裡的時間才會是第 1、3、7… 秒
-  const now = state.clock || 0, due = job.t0 + SYN_RETX_AT[n - 1], past = due < now - 1e-9;
+  const at = (job.at || SYN_RETX_AT)[n - 1], now = state.clock || 0, due = job.t0 + at, past = due < now - 1e-9;
   if (past) { state.clock = due; state.dyn.replay = {}; }
   let res;
   try {
@@ -57,7 +59,7 @@ export function connStep(state, job) {
   }
   job.sent = n;
   job.last = res;
-  const done = !!res.ok || !connHangs(res, job.dev, job.v6);
+  const done = !!res.ok || !(job.hangs ? job.hangs(res) : connHangs(res, job.dev, job.v6));
   if (done) job.res = res;
-  return { res, done, at: SYN_RETX_AT[n - 1] };
+  return { res, done, at };
 }

@@ -2219,7 +2219,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['feature <...>', ([f]) => {
       if (!isNexus(dev())) return err('% Invalid input detected：feature 是 NX-OS 的指令（Nexus）');
       const k = f.trim().toLowerCase();
-      if (!['vpc', 'lacp', 'interface-vlan', 'ospf', 'hsrp', 'lldp', 'bgp', 'nv overlay', 'vn-segment-vlan-based', 'fabric forwarding'].includes(k)) return err(`% 這個模擬沒有 feature ${k}`);
+      if (!['vpc', 'lacp', 'interface-vlan', 'ospf', 'hsrp', 'lldp', 'bgp', 'nv overlay', 'vn-segment-vlan-based', 'fabric forwarding', 'scp-server', 'sftp-server'].includes(k)) return err(`% 這個模擬沒有 feature ${k}`);
       (dev().features ||= {})[k] = true;
       return undefined;
     }],
@@ -3376,6 +3376,9 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['ip domain-name <name>', ([n]) => { if (!dev().mgmt) return err('這台設備不支援'); dev().mgmt.domain = n; return undefined; }],
     ['no ip domain name [...]', () => { if (dev().mgmt) delete dev().mgmt.domain; }],
     ['no ip domain-name [...]', () => { if (dev().mgmt) delete dev().mgmt.domain; }],
+    // SCP 伺服器：別人可以用 scp 連進來拿檔案、放檔案（走 SSH，帳號要權限等級 15）。IOS 只會舊的 SCP 協定，沒有 SFTP
+    ['ip scp server enable', () => { if (!dev().mgmt) return err('這台設備不支援'); dev().mgmt.scpServer = true; return undefined; }],
+    ['no ip scp server enable', () => { if (dev().mgmt) delete dev().mgmt.scpServer; }],
     ['ip ssh version <v>', ([v]) => { if (!['1', '2'].includes(v)) return err('用法：ip ssh version 2'); if (v === '2') dev().mgmt.sshVer = 2; else delete dev().mgmt.sshVer; return undefined; }],
     ['no ip ssh version [...]', () => { delete dev().mgmt.sshVer; }],
     ['ip ssh time-out <n>', ([n]) => { if (!/^\d+$/.test(n) || +n < 1 || +n > 120) return err('用法：ip ssh time-out <1-120>'); if (+n === 120) delete dev().mgmt.sshTimeout; else dev().mgmt.sshTimeout = +n; return undefined; }],
@@ -6249,9 +6252,9 @@ export function runningConfig(state, dev) {
     o.push('!');
   }
   if (m && localUsers(m).length) o.push(...localUsers(m).map((u) => `username ${u.user}${u.priv === 1 ? '' : ` privilege ${u.priv}`} ${u.kind === 'password' ? `password ${u.enc ? `7 ${hex(u.pass || '')}` : `0 ${u.pass || ''}`}` : `secret 9 ${secret9(u.pass || '')}`}`), '!');
-  if (m && (m.domain || m.sshVer === 2 || m.sshTimeout || m.sshRetries)) {
+  if (m && (m.domain || m.sshVer === 2 || m.sshTimeout || m.sshRetries || (m.scpServer && !isNexus(dev)))) {
     o.push(...(m.domain ? [`ip domain name ${m.domain}`] : []), ...(m.sshVer === 2 ? ['ip ssh version 2'] : []),
-      ...(m.sshTimeout ? [`ip ssh time-out ${m.sshTimeout}`] : []), ...(m.sshRetries ? [`ip ssh authentication-retries ${m.sshRetries}`] : []), '!');
+      ...(m.sshTimeout ? [`ip ssh time-out ${m.sshTimeout}`] : []), ...(m.sshRetries ? [`ip ssh authentication-retries ${m.sshRetries}`] : []), ...(m.scpServer && !isNexus(dev) ? ['ip scp server enable'] : []), '!');
   }
   if (dev.v6routing) o.push('ipv6 unicast-routing', '!');
   for (const [name, p] of Object.entries(dev.dhcp6Pools || {})) {

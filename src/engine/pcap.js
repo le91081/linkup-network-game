@@ -103,7 +103,7 @@ function udpPayload(f, want) {
     }
   }
   if (f.natt) return [...u32(f.spi || 0x1001), ...u32(1), ...noise(f.spi || 7, Math.max(0, want - 8))];
-  if (p(69) && f.data && f.data.kind === 'tftp') return [0, f.data.op === 'RRQ' ? 1 : 2, ...ascii(f.data.file || 'file'), 0, ...ascii('octet'), 0];
+  if (p(69) && f.data && f.data.kind === 'tftp') return [0, f.data.op === 'RRQ' ? 1 : 2, ...ascii(f.data.file || 'file'), 0, ...ascii(f.data.mode || 'octet'), 0];
   if (p(514)) return ascii(`<189>${f.data && f.data.text ? f.data.text : '%SYS-5-CONFIG_I: Configured from console'}`);
   return new Array(Math.max(0, want)).fill(0);
 }

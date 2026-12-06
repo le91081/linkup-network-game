@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -1000,4 +1000,121 @@ test('SYN 的重送：連線卡住的時候去 R1 把 ACL 拿掉，下一次重�
   await expect(out(page)).toContainText('* Connected to 10.2.2.80 (10.2.2.80) port 80');
   await expect(out(page)).toContainText('HTTP/1.1 200 OK');
   expect(await scan(page, '#panel', 'PC・終端機（SYN 的重送）')).toEqual([]);
+});
+
+test('主機的 scp / sftp / tftp：家目錄的檔案、主機金鑰與密碼、連 IOS 要 -O 與 ip scp server enable、sftp 的互動模式、tftp 卡住時重送與 Ctrl+C', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143', false);
+  // 檔案伺服器加上 SCP / SFTP（TCP 22）；帳號和 FTP 共用
+  const svc = (on) => page.evaluate((on) => {
+    const app = window.linkup, d = app.state.devices.srv;
+    d.services = d.services.filter((x) => x.port !== 69);
+    if (on) d.services.push({ proto: 'udp', port: 69, name: 'TFTP' });
+    if (!d.services.some((x) => x.port === 22)) d.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    app.changed();
+  }, on);
+  await svc(true);
+  await pick(page, 'pc1', '終端機');
+  const input = page.locator('#panel .term-input'), prompt = page.locator('#panel .term-line');
+  await typeCmd(page, 'ls -l');
+  await expect(out(page)).toContainText(/-rw-rw-r-- 1 user user +1338 .* corp-root-ca[.]crt/);
+  await expect(out(page)).toContainText(/drwxr-xr-x 2 user user +4096 .* Downloads/);
+  // scp 下載：第一次連要確認主機金鑰；密碼不顯示，打錯一次再打對
+  await typeCmd(page, 'scp netadmin@10.10.99.30:cat9k_iosxe.17.12.04.SPA.bin .');
+  await expect(out(page)).toContainText("The authenticity of host '10.10.99.30 (10.10.99.30)' can't be established.");
+  await expect(out(page)).toContainText('ED25519 key fingerprint is SHA256:');
+  await expect(prompt).toContainText('(yes/no)?');
+  await typeCmd(page, 'yes');
+  await expect(out(page)).toContainText("Warning: Permanently added '10.10.99.30' (ED25519) to the list of known hosts.");
+  await expect(prompt).toContainText('Password:');
+  await expect(input).toHaveAttribute('type', 'password');
+  await typeCmd(page, 'wrong');
+  await expect(out(page)).toContainText('Permission denied, please try again.');
+  await typeCmd(page, 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText(/100% 1191MB +\d+[.]\dMB\/s +00:1\d/);
+  await expect(out(page)).not.toContainText('Fw#Upgrade2026');
+  await expect(input).toHaveAttribute('type', 'text');
+  await typeCmd(page, 'ls -lh', 'md5sum cat9k_iosxe.17.12.04.SPA.bin');
+  await expect(out(page)).toContainText(/1[.]2G .* cat9k_iosxe[.]17[.]12[.]04[.]SPA[.]bin/);
+  await expect(out(page)).toContainText(/[0-9a-f]{32} {2}cat9k_iosxe[.]17[.]12[.]04[.]SPA[.]bin/);
+  // 伺服器上沒有的檔案；本機沒有的檔案（連上、登入之後才發現）
+  await typeCmd(page, 'clear', 'scp netadmin@10.10.99.30:nope.bin .', 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText('scp: nope.bin: No such file or directory');
+  await typeCmd(page, 'scp nothere.txt netadmin@10.10.99.30:', 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText('scp: stat local "nothere.txt": No such file or directory');
+  // Cisco IOS：OpenSSH 9 的 scp 預設走 SFTP 協定，IOS 沒有 SFTP 伺服器；加了 -O，設備還要 ip scp server enable
+  await typeCmd(page, 'clear', 'scp admin@10.10.99.1:running-config core.cfg', 'yes', 'admin');
+  await expect(out(page)).toContainText('RSA key fingerprint is SHA256:');
+  await expect(out(page)).toContainText('subsystem request failed on channel 0');
+  await expect(out(page)).toContainText('scp: Connection closed');
+  await expect(out(page)).toContainText('連 IOS 要加 -O 改用舊的 SCP 協定');
+  await typeCmd(page, 'scp -O admin@10.10.99.1:running-config core.cfg', 'admin');
+  await expect(out(page)).toContainText('Administratively disabled.');
+  // 到交換器的「管理」分頁把 SCP 伺服器打開：和 CLI 的 ip scp server enable 是同一個設定
+  await pick(page, 'core', /^管理$/);
+  const sw = page.locator('#panel label.switch', { hasText: 'SCP 伺服器（ip scp server enable）' });
+  await expect(sw.locator('input')).not.toBeChecked();
+  await sw.click();
+  expect(await scan(page, '#panel', 'Core-SW・管理（SCP 伺服器）')).toEqual([]);
+  await pick(page, 'core', 'CLI');
+  await typeCmd(page, 'enable', 'show running-config | include scp');
+  await expect(out(page)).toContainText('ip scp server enable');
+  // 回到 PC：scp -O 抓得到 running-config；&& 後面的指令等它傳完才做
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'scp -O admin@10.10.99.1:running-config core.cfg && head -n 2 core.cfg', 'admin');
+  await expect(out(page)).toContainText(/100% +\d+ +\d+[.]\d[KM]B\/s +00:00/);
+  await expect(out(page)).toContainText('hostname Core-SW');
+  await expect(out(page)).not.toContainText('Building configuration');
+  // sftp：互動模式
+  await typeCmd(page, 'clear', 'sftp netadmin@10.10.99.30', 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText('Connected to 10.10.99.30.');
+  await expect(prompt).toContainText('sftp>');
+  await typeCmd(page, 'pwd', 'put core.cfg', 'ls -l', 'get core.cfg Downloads/', 'get nope', 'frob');
+  await expect(out(page)).toContainText('Remote working directory: /home/netadmin');
+  await expect(out(page)).toContainText('Uploading core.cfg to /home/netadmin/core.cfg');
+  await expect(out(page)).toContainText(/-rw-r--r-- +1 netadmin netadmin +\d+ .* core[.]cfg/);
+  await expect(out(page)).toContainText('Fetching /home/netadmin/core.cfg to Downloads/core.cfg');
+  await expect(out(page)).toContainText('File "/home/netadmin/nope" not found.');
+  await expect(out(page)).toContainText('Invalid command.');
+  // Ctrl+C 在 sftp> 只是丟掉打到一半的那一行；bye 才離開
+  await input.click();
+  await input.fill('get half');
+  await input.press('Control+c');
+  await expect(out(page)).toContainText('sftp> get half^C');
+  await expect(prompt).toContainText('sftp>');
+  await typeCmd(page, 'bye', 'clear', 'ls -l Downloads');
+  await expect(prompt).toContainText(':~$');
+  await expect(out(page)).toContainText(/-rw-rw-r-- 1 user user +\d+ .* core[.]cfg/);
+  // tftp：-v 才說傳了多少；成功的時候什麼都不印（第一次有一行說明）；沒有的檔案是伺服器回的錯誤
+  await typeCmd(page, 'clear', 'tftp -v 10.10.99.30 -c put core.cfg', 'tftp 10.10.99.30 -c get core.cfg c2.cfg', 'tftp 10.10.99.30 -c get nope.bin');
+  await expect(out(page)).toContainText('putting core.cfg to 10.10.99.30:core.cfg [netascii]');
+  await expect(out(page)).toContainText(/Sent \d+ bytes in 0[.]\d seconds \[\d+ bit\/s\]/);
+  await expect(out(page)).toContainText('tftp 成功的時候什麼都不印');
+  await expect(out(page)).toContainText('Error code 1: File not found');
+  await expect(out(page)).toContainText('留下一個 0 位元組的 nope.bin');
+  // 伺服器的 TFTP 服務關掉：要求沒有回答，tftp 停在那裡每 5 秒重送一次；等的時候把服務開回來，下一次重送就成功
+  await svc(false);
+  await typeCmd(page, 'clear', 'tftp 10.10.99.30');
+  await expect(prompt).toContainText('tftp>');
+  await typeCmd(page, 'verbose', 'get core.cfg c3.cfg');
+  await expect(out(page)).toContainText('Verbose mode on.');
+  await expect(out(page)).toContainText('getting from 10.10.99.30:core.cfg to c3.cfg [netascii]');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await expect(out(page)).toContainText('每 5 秒重送一次');
+  await svc(true);
+  await tick(page, 5);
+  await expect(out(page)).toContainText('第 5 秒重送的要求（第 1 次重送）有了結果');
+  await expect(out(page)).toContainText(/Received \d+ bytes in 5[.]\d seconds/);
+  await expect(prompt).toContainText('tftp>');
+  // 再關掉，這一次不等了：Ctrl+C 回到 tftp>，本機留下一個 0 位元組的檔案
+  await svc(false);
+  await typeCmd(page, 'get core.cfg c4.cfg');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await input.press('Control+c');
+  await expect(out(page)).toContainText('^C');
+  await expect(prompt).toContainText('tftp>');
+  await typeCmd(page, 'quit', 'ls -l c4.cfg');
+  await expect(prompt).toContainText(':~$');
+  await expect(out(page)).toContainText(/-rw-rw-r-- 1 user user +0 .* c4[.]cfg/);
+  expect(await scan(page, '#panel', 'PC・終端機（scp / sftp / tftp）')).toEqual([]);
 });

@@ -30,6 +30,7 @@ import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
 import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js';
 import { IW_HELP, iwCmd } from './term-iw.js';
 import { PATH_CMDS, PATH_HELP, pathCmd } from './term-path.js';
+import { XFER_CMDS, XFER_HELP, xferTools } from './term-xfer.js';
 import { fcHostCmd, FC_HOST_HELP, hasFc } from '../engine/fc.js';
 import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
@@ -146,28 +147,32 @@ export function buildTerminal(ctx, body) {
   /**
    * first：第一次的結果。沒有卡住就原樣回傳；卡住的話先印出原因，再等到有結果（ui/jobs.js 跟著模擬時鐘重送 SYN）、逾時或 Ctrl+C。
    * o = { v6, dst, spec（transact / transact6 的 spec）, run（自己決定怎麼再連一次）, timeout（程式自己的期限，秒）, by（那個期限是怎麼寫的）,
-   *       opt（這個工具可以用什麼選項縮短等待）, title（追蹤紀錄的標題）, onAbort（Ctrl+C 之後工具自己印的那幾行） }
+   *       opt（這個工具可以用什麼選項縮短等待）, title（追蹤紀錄的標題）, onAbort（Ctrl+C 之後工具自己印的那幾行）,
+   *       不是 TCP 的時候（tftp）：hangs（(結果) => 還要不要等）, at / giveUp（自己的重送時間表）, noun（重送的是什麼）, traceOf（(結果) => 給動畫用的那一趟）,
+   *       tip（{ flag, text }：第一次卡住時的說明）, giveNote（(w) => 放棄時的說明） }
    * 回傳 { res（最後一次的結果）, aborted, timedOut: 'kernel' | 'app', waited（秒）, retx（重送了幾次）, note（逾時的說明，接在工具自己的訊息後面） }
    */
   const waitConn = (first, o = {}) => {
-    if (!connHangs(first, dev.id, !!o.v6)) return Promise.resolve({ res: first });
+    if (!(o.hangs ? o.hangs(first) : connHangs(first, dev.id, !!o.v6))) return Promise.resolve({ res: first });
+    const noun = o.noun || ' SYN';
     print('  ↳ ' + first.reason, 'hint');
-    if (!app.connTold) {
+    if (o.tip) { if (!app[o.tip.flag]) { app[o.tip.flag] = true; print('  ↳ ' + o.tip.text, 'hint'); } } else if (!app.connTold) {
       app.connTold = true;
       print(`  ↳ 連線卡住了（connect 還沒回來）：SYN 送出去之後什麼都沒收到。Linux 會在第 1、3、7、15、31、63 秒重送 SYN（封包擷取看得到），到第 ${SYN_GIVE_UP} 秒才放棄。不想等就按 Ctrl+C${o.opt ? `，或是用 ${o.opt} 只等 3 秒` : ''}；等的時候可以去改別台設備，下一次重送的 SYN 走的就是改過之後的網路`, 'hint');
     }
-    if (app.paused) print('  ↳ 模擬時間暫停中：按上方的繼續，重送的 SYN 才會送出去', 'hint');
+    if (app.paused) print(`  ↳ 模擬時間暫停中：按上方的繼續，重送的${o.noun || ' SYN '}才會送出去`, 'hint');
     const waiting = new Promise((done) => {
-      const job = connStart(st(), dev.id, { v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run, timeout: o.timeout, first });
+      const job = connStart(st(), dev.id, { v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run, timeout: o.timeout, first, at: o.at, giveUp: o.giveUp, hangs: o.hangs });
       if (o.onAbort) job.onAbort = o.onAbort;
       job.finish = (w) => {
         dev = st().devices[dev.id] || dev;
         if (w.changed) {
           // 這一次重送有了結果（連上了、被拒絕、收到 ICMP 錯誤訊息）：場景裡播這一趟
-          app.showTrace(`${o.title || dev.name}（第 ${w.waited} 秒重送的 SYN）`, w.res.log, w.res.hops, w.res);
-          print(`  ↳ 第 ${w.waited} 秒重送的 SYN（第 ${w.retx} 次重送）有了結果`, 'hint');
+          const tr = o.traceOf ? o.traceOf(w.res) : w.res;
+          app.showTrace(`${o.title || dev.name}（第 ${w.waited} 秒重送的${noun}）`, tr.log, tr.hops, tr);
+          print(`  ↳ 第 ${w.waited} 秒重送的${noun}（第 ${w.retx} 次重送）有了結果`, 'hint');
         }
-        if (w.timedOut === 'kernel') w.note = `等了 ${SYN_GIVE_UP} 秒，SYN 重送了 ${w.retx} 次都沒有回答：核心放棄了（ETIMEDOUT）`;
+        if (w.timedOut === 'kernel') w.note = o.giveNote ? o.giveNote(w) : `等了 ${SYN_GIVE_UP} 秒，SYN 重送了 ${w.retx} 次都沒有回答：核心放棄了（ETIMEDOUT）`;
         else if (w.timedOut) w.note = `等了 ${w.waited} 秒（${o.by}）${w.retx ? `，這段時間 SYN 重送了 ${w.retx} 次` : ''}，都沒有回答`;
         done(w);
       };
@@ -374,10 +379,15 @@ export function buildTerminal(ctx, body) {
     }
   };
 
+  // 檔案傳輸（scp / sftp / tftp）與家目錄裡的檔案：ui/term-xfer.js
+  const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, cols, unrHint, USER, RESET_NOTE });
+
   const run = async (line, chained) => {
     // 前一個指令（ping、卡住的連線）還在跑：真的終端機要先按 Ctrl+C。這裡直接幫忙停掉，再執行新的指令
     if (!chained) jobStop(app, dev.id);
     if (remote()) { remoteInput(line); draw(); return; }
+    // scp / sftp 在問主機金鑰或密碼，或是 sftp> / tftp> 的互動模式：這一行是給它的
+    if (xfer.active()) { const r = await xfer.input(line); draw(); if (r === false) return false; return; }
     // terraform apply 在等 yes / no
     if (dev.tf && (app.tfAsk || {})[dev.id]) { tfAnswer(app, dev, line, print); ctx.commit(false); draw(); return; }
     if (!chained) print(PS + ' ' + line, 'cmd');
@@ -394,6 +404,7 @@ export function buildTerminal(ctx, body) {
       if ((dev.mounts || []).length) NFS_HELP.forEach((x) => print(x, 'dim'));
       if ((dev.services || []).some((x) => x.proto === 'tcp')) KERN_HELP.forEach((x) => print(x, 'dim'));
       DNSX_HELP.forEach((x) => print(x, 'dim'));
+      XFER_HELP.forEach((x) => print(x, 'dim'));
       if (dev.ifaces.some((x) => x.bind.t === 'wlan')) print(IW_HELP, 'dim');
       if (hasFc(dev)) print(FC_HOST_HELP, 'dim');
       if (isDnsServer(dev)) DNSX_SERVER_HELP.forEach((x) => print(x, 'dim'));
@@ -433,6 +444,11 @@ export function buildTerminal(ctx, body) {
       if (!ip) print('用法：ssh-keygen -R <IP>（把這個位址的主機金鑰紀錄刪掉）', 'warn');
       else if (((app.knownHosts || {})[dev.id] || {})[ip]) { delete app.knownHosts[dev.id][ip]; print(`# Host ${ip} found: line 1`); print('known_hosts updated.'); } else print(`Host ${ip} not found in known_hosts`, 'dim');
     }
+    else if (XFER_CMDS.has(c)) {
+      if ((await xfer.cmd(c, args, line)) === false) return stop();
+      // a && b：scp 還在問密碼、sftp / tftp 還在互動模式的時候，後面的等它結束才做
+      if (chained && xfer.active()) { draw(); await xfer.wait(); }
+    }
     else if (c === 'clear') logs.length = 0;
     else if (WIN_CMD[c]) {
       print(`${cmd}: command not found`, 'warn');
@@ -458,6 +474,8 @@ export function buildTerminal(ctx, body) {
     else if (isEnvLine(dev, c, line)) envCmd(app, dev, c, args, line, print, () => ctx.commit(false));
     // BMC：這台用多少電、每個電源供應器的狀態
     else if (c === 'ipmitool') ipmiCmd(app, dev, args, sudo, print, linuxDate(plainStamp(st(), dev)));
+    // 家目錄裡的檔案（scp / sftp / tftp 抓回來的、dd 做出來的）：ls、cat、head、tail、rm、mv、cp、md5sum、dd of=<家目錄裡的檔名>
+    else if (xfer.isHome(c, args)) xfer.home(c, args);
     // NFS：mount、umount、df、showmount、nfsstat、cat /etc/fstab、dd（寫入測試）
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat、ss -ltn
@@ -695,6 +713,8 @@ export function buildTerminal(ctx, body) {
     } else if ((c === 'ls' || c === 'pwd') && !dev.git && !dev.tf && !dev.ansible) {
       print(c === 'pwd' ? `/home/${USER}` : 'Desktop  Documents  Downloads  corp-root-ca.crt', 'pre');
     } else if (c) print(`${cmd}: command not found（輸入 help 查看可用指令）`, 'warn');
+    // 自動化的控制主機：ls 列的是它的工作目錄，傳回來放在家目錄裡的檔案另外補一行
+    if (c === 'ls' && !args.some((a) => !a.startsWith('-')) && (dev.git || dev.tf || dev.ansible || dev.py) && xfer.names().length) print(xfer.names().join('  '), 'pre');
     draw();
   };
 
@@ -1663,12 +1683,14 @@ export function buildTerminal(ctx, body) {
     if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && !remote()) {
       const picked = String(window.getSelection ? window.getSelection() : '') || input.selectionStart !== input.selectionEnd;
       if (jobOf(app, dev.id)) { e.preventDefault(); jobStop(app, dev.id); draw(); return; }
+      // scp / sftp 在問密碼：中斷連線；sftp> / tftp>：丟掉這一行
+      if (xfer.active() && !picked) { e.preventDefault(); xfer.ctrlC(input.value); input.value = ''; draw(); return; }
       if (!picked) { e.preventDefault(); print(`${PS} ${input.value}^C`, 'cmd'); input.value = ''; draw(); return; }
     }
     if (escLine(e, input)) return;
     const r = remote();
     if (e.key === 'Enter') {
-      const secret = r && (r.stage === 'pass' || !!(r.sess && r.sess.pending && r.sess.pending.secret));
+      const secret = (r && (r.stage === 'pass' || !!(r.sess && r.sess.pending && r.sess.pending.secret))) || (!r && xfer.secret());
       const line = secret ? input.value : input.value.trim();
       input.value = '';
       // 密碼可以是空的；reload 的 [confirm] 也可以直接按 Enter
@@ -1693,7 +1715,7 @@ export function buildTerminal(ctx, body) {
   // 一次貼上好幾行（例如 SSH 進設備之後貼整份設定）：一行一行送出
   input.addEventListener('paste', async (e) => {
     const t = (e.clipboardData && e.clipboardData.getData('text')) || '';
-    if (!/\n/.test(t) || (remote() && remote().stage === 'pass')) return;
+    if (!/\n/.test(t) || (remote() && remote().stage === 'pass') || xfer.secret()) return;
     e.preventDefault();
     const lines = t.replace(/\r/g, '').split('\n');
     const last = lines.pop();
@@ -1710,9 +1732,10 @@ export function buildTerminal(ctx, body) {
     const r = remote();
     const sec = !!(r && r.sess && r.sess.pending && r.sess.pending.secret);
     const busy = !r && !!jobOf(app, dev.id); // 指令還在跑：沒有提示字元
-    promptEl.textContent = busy ? '' : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS) : r.stage === 'key' ? '(yes/no)?' : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess.prompt();
-    input.type = r && (r.stage === 'pass' || sec) ? 'password' : 'text';
-    input.placeholder = busy ? 'Ctrl+C 停止' : r ? '' : 'ping 192.168.1.1';
+    const x = r ? null : xfer.active(); // scp / sftp / tftp 在等輸入
+    promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS) : r.stage === 'key' ? '(yes/no)?' : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess.prompt();
+    input.type = (r && (r.stage === 'pass' || sec)) || (x && xfer.secret()) ? 'password' : 'text';
+    input.placeholder = busy ? 'Ctrl+C 停止' : r || x ? '' : 'ping 192.168.1.1';
   };
   // 沒有在打字的時候，設備那一端也可能因為閒置太久而把連線切掉
   app.refreshers.push(() => {

@@ -169,6 +169,34 @@ function bulkSend(state, ctx, o, mss) {
   return { ok: false, dev: o.from, reason: '資料一直送不過去（路徑上的 MTU 一再變小）' };
 }
 
+/**
+ * 在一條已經建立的 TCP 連線上傳一大筆資料（scp / sftp 的檔案內容）：先送一個小封包（要求），再送一個裝滿的資料區段（設了 DF）——
+ * MTU 的問題（PMTUD 黑洞）到這一步才會出現。up：資料是用戶端送出去的（上傳），否則是對方送過來的（下載）。
+ * flow: { cid, to, src, sport, dst, dport, data, echo, clamp（建立連線時路上的設備改過的 MSS：{ both, up, down }） }
+ * 回傳 { ok, mss, reason, failDev, phase: 'request' | 'data' | 'reply', log, hops, l3 }
+ */
+export function flowBulk(state, fromId, flow, up) {
+  const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid: flow.cid };
+  const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
+  const me = state.devices[fromId];
+  const pkt = { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, ttl: initTtl(me), reply: false, ack: true, data: flow.data || null };
+  const a = forward(state, ctx, fromId, pkt);
+  if (!a.ok) return done({ ok: false, reason: a.reason, failDev: a.dev, phase: 'request' });
+  if (a.dev !== flow.to) return done({ ok: false, reason: `封包被送到 ${state.devices[a.dev].name}，不是原本連線的那一台`, failDev: a.dev, phase: 'request' });
+  // pkt 走過去之後就是對方看到的位址與埠（路上的 NAT 會改）
+  const peer = state.devices[a.dev], rv = { src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport };
+  const myIf = me.ifaces.find((i) => i.rt && i.rt.ip === flow.src), peerIf = peer.ifaces.find((i) => i.rt && i.rt.ip === rv.src), c = flow.clamp || {};
+  const mss = Math.min(ipMtu(state, me, myIf) - 40, ipMtu(state, peer, peerIf) - 40, c.both ?? Infinity, (up ? c.up : c.down) ?? Infinity);
+  const d = bulkSend(state, ctx, up ? { from: fromId, seg: { src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, reply: false } } : { from: a.dev, seg: { ...rv, reply: true } }, mss);
+  if (!d.ok) return done({ ok: false, reason: d.reason, failDev: d.dev, phase: 'data' });
+  if (up) {
+    // 上傳：對方的確認要回得來
+    const b = forward(state, ctx, a.dev, { proto: 'tcp', ...rv, ttl: initTtl(peer, rv.src), reply: true, ack: true, data: flow.echo || null });
+    if (!b.ok || b.dev !== fromId) return done({ ok: false, reason: '回程失敗：' + (b.ok ? `回應被送到 ${state.devices[b.dev].name}` : b.reason), failDev: b.dev, phase: 'reply' });
+  }
+  return done({ ok: true, mss: d.mss });
+}
+
 /** 訪客入口：還沒同意的 Wi-Fi 用戶端只能連入口網頁與認證前允許的位址 */
 import { portalGate } from '../portal.js';
 function transactInner(state, fromId, spec) {
@@ -176,7 +204,7 @@ function transactInner(state, fromId, spec) {
   // retx：這是重送的 SYN（connect 卡住時 Linux 照 1、3、7… 秒重送，engine/connjob.js）—— 路上有連線紀錄的設備不會多一筆
   const ctx = { ct: {}, log: [], hops: [], l3: [], cid: spec.keep || null, vrf: spec.vrf || '', vrfDev: fromId, vsLater: spec.proto === 'tcp', ...(spec.retx ? { retx: true } : {}) };
   const src = state.devices[fromId];
-  // sport / srcIp：TCP 連不上的時候也回傳用了哪個來源位址與來源埠（重送的 SYN 要用同一個埠）
+  // sport / srcIp：TCP / UDP 沒有成功的時候也回傳用了哪個來源位址與來源埠（重送的 SYN、tftp 重送的要求要用同一個埠）
   const done = (r) => ({ ...(ctx.sport != null ? { sport: ctx.sport, srcIp: ctx.srcIp } : {}), ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.deep ? { deep: ctx.deep } : {}), ...(ctx.wfBlock ? { wfBlock: ctx.wfBlock } : {}), ...(ctx.l7 ? { l7: true } : {}), ...(ctx.dnsf ? { dnsf: ctx.dnsf } : {}), ...(ctx.mailTag ? { mailTag: ctx.mailTag } : {}), ...(ctx.utm ? { utm: ctx.utm } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}), ...(ctx.rttl != null ? { rttl: ctx.rttl } : {}) });
   let srcIp = spec.srcIp;
   if (srcIp == null) {
@@ -206,7 +234,7 @@ function transactInner(state, fromId, spec) {
   // 從網際網路上的用戶端連進來：到業者的閘道之前，已經在骨幹裡走了幾站
   const far = src.kind === 'internet' && !src.ifaces.some((i) => i.rt && i.rt.ip === srcIp) ? ispPath(src, srcIp, spec.dst).hops.length + 1 : 0;
   const pkt = { proto: spec.proto, src: srcIp, dst: spec.dst, sport: sp, dport: icmp ? 0 : spec.dport, ttl: spec.ttl || initTtl(src, srcIp) - far, reply: false, data: spec.data || null, ...(spec.size ? { len: +spec.size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.host ? { host: spec.host } : {}), ...(spec.qname ? { qname: spec.qname } : {}), ...(spec.attack ? { attack: spec.attack } : {}), ...(spec.mail ? { mail: spec.mail } : {}), ...(spec.flood ? { flood: true } : {}), ...(spec.ecmp ? { ecmp: spec.ecmp } : {}), ...(spec.oif ? { oif: spec.oif } : {}), ...(spec.retx && spec.proto === 'tcp' ? { retx: +spec.retx } : {}) };
-  if (spec.proto === 'tcp') { ctx.sport = sp; ctx.srcIp = srcIp; }
+  if (spec.proto === 'tcp' || spec.proto === 'udp') { ctx.sport = sp; ctx.srcIp = srcIp; }
   ctx.log.push({ dev: fromId, kind: 'tx', text: `${pkt.retx ? `等了 ${SYN_RTO[pkt.retx - 1] || 64} 秒沒有回答，重送` : '送出'} ${pktDesc(pkt)}` });
   const a = forward(state, ctx, fromId, pkt);
   if (!a.ok && a.local) return done({ ok: false, reason: a.reason, failDev: fromId, phase: 'request', dfLocal: a.mtu });
@@ -403,7 +431,9 @@ function transactInner(state, fromId, spec) {
       const sent = mss && spec.bulk === 'up' ? mss : 0, got = mss && spec.bulk !== 'up' ? mss : 0;
       tcpClose(state, ctx, { from: fromId, to: a.dev, fwd: { src: srcIp, dst: spec.dst, sport: sp, dport: spec.dport, ttl: initTtl(src) }, back: { ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0) }, sent, got });
     }
-    return done({ ok: true, responder: a.dev, srcIp, seenSrc, sport: sp, ...(mss ? { mss } : {}) });
+    // 要保持的連線（SSH）：建立的時候路上的設備把 MSS 改成多少，之後在這條連線上傳檔案（flowBulk）要照這個算
+    const clamp = spec.keep && (ctx.mssClamp != null || ctx.mssUp != null || ctx.mssDown != null) ? { both: ctx.mssClamp, up: ctx.mssUp, down: ctx.mssDown } : null;
+    return done({ ok: true, responder: a.dev, srcIp, seenSrc, sport: sp, ...(mss ? { mss } : {}), ...(clamp ? { clamp } : {}) });
   }
   ctx.log.push({ dev: fromId, kind: 'ok', text: '收到回應，連線成功' });
   return done({ ok: true, responder: a.dev, srcIp, seenSrc });

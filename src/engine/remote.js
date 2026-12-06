@@ -6,6 +6,7 @@ import { transact, flowSend, closeFlow } from './sim.js';
 import { logEvent, iosClock, idleLimit, vtyRows, localUsers } from './ops.js';
 import { isIos } from './ios.js';
 import { aaaLogin } from './aaa.js';
+import { isScp } from './files.js';
 
 /** aaa new-model：vty 的登入交給方法清單（見 aaa.js） */
 const aaaOn = (d) => isIos(d) && !!(d.aaa && d.aaa.on);
@@ -74,15 +75,17 @@ const ends = (c) => ({ from: c.from, to: c.to, src: c.src, sport: c.sport, dst: 
 /**
  * 開始連線：完成 TCP 三向交握。回傳 { ok, reason, res（給動畫用的追蹤結果）, conn }。
  * 連得上不代表可以登入：接下來還要用 remoteLogin 驗證帳號密碼。
+ * opt.files：scp / sftp（engine/hostxfer.js）—— Linux 的主機沒有命令列可以登入，但是開著 SSH 的可以傳檔案（conn.files）
  */
-export function remoteOpen(state, fromId, proto, ip, user, extra) {
+export function remoteOpen(state, fromId, proto, ip, user, extra, opt) {
   const dport = PORT[proto];
   const cid = 'c' + (state.dyn.cseq = (state.dyn.cseq || 0) + 1);
   // extra：{ sport, retx, retxBack } —— connect 卡住之後重送的 SYN（engine/connjob.js）
   const res = transact(state, fromId, { proto: 'tcp', dst: ip, dport, keep: cid, ...(extra || {}) });
   if (!res.ok) return { ok: false, res, reason: res.reason };
   const d = state.devices[res.responder];
-  const conn = { cid, from: fromId, to: d.id, proto, ip, user: user || '', src: res.srcIp, sport: res.sport, dport, seen: fmtIp(res.seenSrc ?? res.srcIp), tries: 0, authed: false };
+  const conn = { cid, from: fromId, to: d.id, proto, ip, user: user || '', src: res.srcIp, sport: res.sport, dport, seen: fmtIp(res.seenSrc ?? res.srcIp), tries: 0, authed: false, ...(res.clamp ? { clamp: res.clamp } : {}) };
+  if (opt && opt.files && !d.mgmt && (d.kind === 'host' || d.kind === 'server')) { conn.files = true; return { ok: true, res, conn, kind: 'files', key: hostKey(d), auth: 'local' }; }
   const kind = isIos(d) ? 'ios' : d.kind === 'firewall' ? 'forti' : null;
   if (!d.mgmt || !kind) { closeFlow(state, cid, ends(conn)); return { ok: false, res, reason: `${d.name} 接受了連線，但這個模擬沒有它的命令列可以登入`, refused: true }; }
   const q = quietLeft(state, d);
@@ -101,6 +104,13 @@ export function remoteLogin(state, conn, pass) {
   const d = state.devices[conn.to];
   const sent = flowSend(state, conn.from, flowOf(conn, conn.proto === 'telnet' ? { kind: 'login', user: conn.user, pass } : null));
   if (!sent.ok) { closeFlow(state, conn.cid, ends(conn)); return { ok: false, closed: true, reason: sent.reason }; }
+  if (conn.files) {
+    // 放檔案的伺服器：帳號和 FTP 共用（伺服器的「檔案」分頁）。OpenSSH 的用戶端密碼最多問三次
+    if (isScp(d) && (d.ftpUsers || []).some((u) => u.user === conn.user && u.pass === pass)) { conn.authed = true; conn.priv = 15; return { ok: true, priv: 15 }; }
+    if (++conn.tries < MAX_TRIES) return { ok: false, closed: false, hint: '' };
+    closeFlow(state, conn.cid, ends(conn));
+    return { ok: false, closed: true, reason: isScp(d) ? `密碼錯了 ${MAX_TRIES} 次，連線被切斷（帳號和密碼在 ${d.name} 的「檔案」分頁）` : `${d.name} 開著 SSH，但不是放檔案的伺服器（伺服器角色沒有開 SCP / SFTP），沒有可以登入的帳號` };
+  }
   const m = d.mgmt, now = state.clock;
   const viaAaa = aaaOn(d);
   const mode = viaAaa ? 'aaa' : vtyMode(d);
@@ -136,8 +146,8 @@ export function remoteLogin(state, conn, pass) {
 /** 設備正在執行一個要花時間的指令（例如 copy）：這段時間不算閒置 */
 export function remoteBusy(state, conn, on) {
   const v = vtyRows(state, state.devices[conn.to] || {}).find((x) => x.cid === conn.cid);
-  if (!v) return;
-  if (on) v.busy = true; else { delete v.busy; v.last = state.clock; }
+  if (!v && !conn.files) return;
+  if (v) { if (on) v.busy = true; else { delete v.busy; v.last = state.clock; } }
   if (!on) for (const list of Object.values(state.dyn.ct || {})) for (const e of list) if (e.cid === conn.cid) e.t = state.clock;
 }
 
@@ -155,10 +165,11 @@ export function remoteAlive(state, conn) {
  * 回傳 { ok } 或 { ok: false, by: 'device' | 'net', reason }
  */
 export function remoteSend(state, conn, text) {
-  const alive = remoteAlive(state, conn);
+  const alive = conn.files ? { ok: true } : remoteAlive(state, conn);
   const sent = flowSend(state, conn.from, flowOf(conn, conn.proto === 'telnet' ? { kind: 'cmd', text } : null));
   if (!sent.ok) return { ok: false, by: 'net', reason: sent.reason, res: sent };
   if (!alive.ok) return alive;
+  if (conn.files) return { ok: true, res: sent }; // sftp 的指令：沒有 vty 那一列
   const v = vtyRows(state, state.devices[conn.to]).find((x) => x.cid === conn.cid);
   v.last = state.clock;
   return { ok: true, res: sent };

@@ -152,19 +152,21 @@ export const configFile = (lines, t) => ({ size: lines.join('\n').length + 1, md
 
 /** 設備自己的檔案寫入速度（位元組 / 秒）：小交換器的 flash 寫得很慢 */
 const WRITE = { c2960cx: 2_200_000, isr4300: 28_000_000, cat9k: 45_000_000, n9k: 60_000_000, FGT_60F: 18_000_000, FGT_100F: 25_000_000 };
+export const writeRate = (d) => WRITE[PLATFORM[d.model]] || 50_000_000;
 
 /**
  * 和 TFTP / FTP 伺服器之間傳一個檔案。
- * o: { proto: 'tftp' | 'ftp' | 'scp' | 'sftp', server（IP 數值）, file, dir: 'get' | 'put', bytes（put 的大小）, user, pass, blksize, put（要寫入的檔案物件） }
+ * o: { proto: 'tftp' | 'ftp' | 'scp' | 'sftp', server（IP 數值）, file, dir: 'get' | 'put', bytes（put 的大小）, user, pass, blksize, put（要寫入的檔案物件）,
+ *      spec（多帶給 transact 的欄位：主機的 tftp 重送要求時用同一個來源埠） }
  * 回傳 { ok, err（IOS 風格的錯誤原因）, reason（說明）, res（給動畫用）, secs, bytes, file（get 到的檔案）, srv（伺服器設備） }
  */
 export function transfer(state, devId, o) {
   const d = state.devices[devId];
   const tftp = o.proto === 'tftp', scp = o.proto === 'scp' || o.proto === 'sftp';
   // SCP 與 SFTP 都走 SSH（TCP 22）：帳號、密碼與檔案內容都加密了，擷取只看得到 Encrypted packet
-  const data = tftp ? { kind: 'tftp', op: o.dir === 'get' ? 'RRQ' : 'WRQ', file: o.file } : scp ? { kind: 'out' } : { kind: 'ftp', user: o.user || 'anonymous', pass: o.pass || '', cmd: `${o.dir === 'get' ? 'RETR' : 'STOR'} ${o.file}` };
+  const data = tftp ? { kind: 'tftp', op: o.dir === 'get' ? 'RRQ' : 'WRQ', file: o.file, ...(o.mode ? { mode: o.mode } : {}) } : scp ? { kind: 'out' } : { kind: 'ftp', user: o.user || 'anonymous', pass: o.pass || '', cmd: `${o.dir === 'get' ? 'RETR' : 'STOR'} ${o.file}` };
   // ip tftp | ftp source-interface：從那個介面（和它的 VRF，例如帶外管理埠的 Mgmt-vrf）送出去
-  const res = transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : scp ? 22 : 21, data, ...mgmtSpec(d, tftp ? 'tftp' : scp ? 'scp' : 'ftp') });
+  const res = transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : scp ? 22 : 21, data, ...mgmtSpec(d, tftp ? 'tftp' : scp ? 'scp' : 'ftp'), ...(o.spec || {}) });
   const fail = (err, reason) => ({ ok: false, err, reason, res, secs: tftp ? 30 : 0 });
   if (!res.ok) return fail(tftp ? 'Timed out' : connErrno(res, devId) === 'refused' ? 'Connection refused' : 'Timed out', res.reason);
   const srv = state.devices[res.responder];

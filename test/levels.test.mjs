@@ -12590,5 +12590,198 @@ console.log('\nSYN 的重送：connect 卡住時照 1、3、7、15、31、63 秒
   }
 }
 
+console.log('\n主機的 scp / sftp / tftp：家目錄的檔案、走 SSH 傳檔案（Linux 伺服器、IOS 的 ip scp server enable、NX-OS 的 feature）、TFTP 的重送');
+{
+  const { setCapture, captureOf, infoOf } = await import('../src/engine/wire.js');
+  const { remoteLogin, remoteClose } = await import('../src/engine/remote.js');
+  const { connStart, connDue, connOver, connStep, connHangs } = await import('../src/engine/connjob.js');
+  const { connErrno } = await import('../src/engine/sim.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const X = await import('../src/engine/hostxfer.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mkCli = (st) => (id) => { const S = iosSession(() => st.devices[id], () => st); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const level = (id, solved) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); if (solved) lv.solve(st); settle(st); return st; };
+  const IMG = 'cat9k_iosxe.17.12.04.SPA.bin', SIZE = 1249050624;
+  const login = (st, from, ip, user, pass) => { const c = X.sshOpen(st, from, parseIp(ip), user); return { c, a: c.ok ? remoteLogin(st, c.conn, pass) : null }; };
+
+  // ── 家目錄的路徑、畫面上的格式、tftp 的時間表 ──
+  {
+    const hp = (p) => X.homePath('user', p), flat = (r) => (r.ok ? `${r.dir}|${r.name}|${r.key}` : r.why);
+    ok(flat(hp('.')) === '||' && flat(hp('~')) === '||' && flat(hp('r1.cfg')) === '|r1.cfg|r1.cfg' && flat(hp('~/Downloads/')) === 'Downloads||' && flat(hp('Downloads/r1.cfg')) === 'Downloads|r1.cfg|Downloads/r1.cfg'
+      && flat(hp('/home/user/x.bin')) === '|x.bin|x.bin' && flat(hp('./a.txt')) === '|a.txt|a.txt',
+      '本機的路徑：家目錄（.、~、/home/user）和它底下的 Desktop / Documents / Downloads');
+    ok(flat(hp('/etc/passwd')) === 'outside' && flat(hp('../x')) === 'outside' && flat(hp('foo/bar')) === 'nodir' && flat(hp('x/')) === 'nodir', '家目錄以外的（/etc/…、..）與沒有的目錄分得出來');
+    const pc = { home: {} };
+    X.homePut({ clock: 42 }, pc, 'a.bin', { size: 7, md5: 'm', kind: 'other' });
+    ok(X.isBuiltin('corp-root-ca.crt') && !X.isBuiltin('a.bin') && Object.keys(X.homeFiles(pc)).sort().join(',') === 'a.bin,corp-root-ca.crt' && pc.home['a.bin'].t === 42 && X.homeFiles({})['corp-root-ca.crt'].size === 1338,
+      '家目錄本來就有公司的根憑證；homePut 放進去的檔案記下寫入的時間');
+    const m80 = X.meterLine(IMG, SIZE, 108100000, 11.55, 80), m40 = X.meterLine(IMG, SIZE, 108100000, 11.55, 40), small = X.meterLine('r1-confg', 1523, 1400000, 0.02, 80), st = X.meterLine('big.bin', 0, 0, 0, 80, true);
+    ok(m80 === IMG.padEnd(44) + ' 100% 1191MB 103.1MB/s   00:12' && m40 === 'cat9 100% 1191MB 103.1MB/s   00:12' && small === 'r1-confg'.padEnd(44) + ' 100% 1523     1.3MB/s   00:00',
+      'scp / sftp 的進度列照 OpenSSH 的格式（大小、速率、時間）；終端機窄的時候檔名被截短');
+    ok(/^big\.bin +0% +0 +0\.0KB\/s - stalled -$/.test(st) && X.meterLine('x', 5e9, 1e8, 3725, 80).endsWith(' 1:02:05'), '卡住的時候是 0% … - stalled -；超過一小時的時間寫成 1:02:05');
+    ok(X.humanSize(1023) === '1023' && X.humanSize(1338) === '1.4K' && X.humanSize(20971520) === '20M' && X.humanSize(SIZE) === '1.2G', 'ls -lh 的大小：1023、1.4K、20M、1.2G');
+    const d = X.tftpSchedule(), q = X.tftpSchedule(2, 6), odd = X.tftpSchedule(5, 12);
+    ok(X.TFTP_REXMT === 5 && X.TFTP_TIMEOUT === 25 && d.at.join(',') === '5,10,15,20' && d.giveUp === 25 && q.at.join(',') === '2,4' && q.giveUp === 6 && odd.at.join(',') === '5,10' && odd.giveUp === 15,
+      'tftp 的時間表：每 rexmt 秒重送一次，累計到 timeout 就放棄（預設第 5、10、15、20 秒重送，第 25 秒放棄）');
+  }
+
+  // ── 11-13：放檔案的伺服器（Linux）開了 SCP / SFTP ──
+  {
+    const s = level('l143', false), srv = s.devices.srv, pc = s.devices.pc1;
+    const no = X.sshOpen(s, 'pc1', parseIp('10.10.99.30'), 'netadmin');
+    ok(!no.ok && connErrno(no.res, 'pc1') === 'refused' && !connHangs(no.res, 'pc1'), '伺服器沒有開 SSH：連 22 埠被拒絕（Connection refused），不是卡住');
+    srv.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    const bad = X.sshOpen(s, 'pc1', parseIp('10.10.99.30'), 'netadmin');
+    const t1 = remoteLogin(s, bad.conn, 'nope'), t2 = remoteLogin(s, bad.conn, 'nope'), t3 = remoteLogin(s, bad.conn, 'nope');
+    ok(bad.ok && bad.kind === 'files' && /^SHA256:/.test(bad.key) && bad.conn.files && !t1.ok && !t1.closed && !t2.ok && !t2.closed && !t3.ok && t3.closed && !!t3.reason,
+      '連上了：對方是 Linux 的檔案伺服器（有主機金鑰）；密碼錯三次連線才被關掉');
+    setCapture(s, 'pc1', true);
+    const { c, a } = login(s, 'pc1', '10.10.99.30', 'netadmin', 'Fw#Upgrade2026');
+    ok(c.ok && a.ok && X.remoteHome(s, c.conn) === '/home/netadmin' && X.sshGate(s, c.conn, false) === null && X.sshGate(s, c.conn, true) === null, '帳號是伺服器上 FTP / SCP 共用的那一組；登入之後在 /home/netadmin，SFTP 與舊的 SCP 協定都可以');
+    const l1 = X.sshList(s, c.conn);
+    ok(l1.ok && l1.rows.length === 1 && l1.rows[0].name === IMG && l1.rows[0].size === SIZE && !l1.rows[0].dir, 'sftp 的 ls：看得到伺服器上的映像檔');
+    const g = X.sshXfer(s, c.conn, { dir: 'get', path: IMG });
+    ok(g.ok && g.bytes === SIZE && g.name === IMG && g.file.md5 === srv.files[IMG].md5 && g.file.kind === 'image' && g.rate > 80e6 && g.rate <= 120e6 && Math.abs(g.secs - SIZE / g.rate) < 0.01 && g.secs > 10 && g.secs < 16 && !!g.where,
+      '下載 1.2 GB 的映像檔：1 Gbps 的線路上大約 12 秒（線路速度與 SSH 加解密，取慢的那個），MD5 和伺服器上的一樣');
+    X.homePut(s, pc, 'test.bin', { size: 20971520, md5: 'feedbeef', kind: 'other' });
+    const now = s.clock, p = X.sshXfer(s, c.conn, { dir: 'put', path: '.', file: X.homeFiles(pc)['test.bin'], base: 'test.bin' });
+    const p2 = X.sshXfer(s, c.conn, { dir: 'put', path: '~/renamed.bin', file: X.homeFiles(pc)['test.bin'], base: 'test.bin' });
+    ok(p.ok && p.name === 'test.bin' && srv.files['test.bin'].size === 20971520 && srv.files['test.bin'].md5 === 'feedbeef' && srv.files['test.bin'].t === now + Math.round(p.secs) && p2.ok && p2.name === 'renamed.bin' && !!srv.files['renamed.bin'],
+      '上傳：沒有寫檔名就用本機的檔名，寫了就用寫的那個；伺服器上多了這個檔案');
+    const nf = X.sshXfer(s, c.conn, { dir: 'get', path: 'nope.bin' }), out = X.sshXfer(s, c.conn, { dir: 'get', path: '/etc/passwd' }), sub = X.sshXfer(s, c.conn, { dir: 'get', path: 'sub/x.bin' }), dir = X.sshXfer(s, c.conn, { dir: 'get', path: '.' });
+    ok(!nf.ok && nf.err === 'nofile' && /有：/.test(nf.reason) && !out.ok && out.err === 'nofile' && !sub.ok && sub.err === 'nofile' && !dir.ok && dir.err === 'notfile', '沒有這個檔案、家目錄以外的路徑、目錄：各有各的錯誤');
+    const r1 = X.sshRemove(s, c.conn, 'renamed.bin'), r2 = X.sshRemove(s, c.conn, 'renamed.bin');
+    ok(r1.ok && r1.name === 'renamed.bin' && !srv.files['renamed.bin'] && !r2.ok && r2.err === 'nofile' && X.sshList(s, c.conn).rows.map((x) => x.name).join(',') === `${IMG},test.bin`, 'sftp 的 rm：刪掉伺服器上的檔案，再刪一次就沒有了');
+    remoteClose(s, c.conn);
+    const tcp = captureOf(s, 'pc1').frames.filter((f) => f.proto === 'tcp'), info = tcp.map(infoOf);
+    ok(tcp.length >= 6 && tcp.every((f) => f.dport === 22 || f.sport === 22) && info.some((x) => /\[SYN\]/.test(x)) && info.some((x) => /\[SYN, ACK\]/.test(x)) && info.filter((x) => /\[FIN, ACK\]/.test(x)).length === 2,
+      '擷取：整段都是同一條到 22 埠的 TCP 連線，從三向交握到最後兩邊各一個 FIN');
+    // 開著 SSH 卻不是放檔案的伺服器
+    const s2 = level('l176', true);
+    s2.devices.srv.services.push({ proto: 'tcp', port: 22, name: 'SSH' });
+    const o = X.sshOpen(s2, 'pc', parseIp('10.2.2.80'), 'root');
+    remoteLogin(s2, o.conn, 'x'); remoteLogin(s2, o.conn, 'x');
+    const last = remoteLogin(s2, o.conn, 'x');
+    ok(o.ok && o.kind === 'files' && last.closed && /不是放檔案的伺服器/.test(last.reason), '只開了 22 埠、沒有放檔案的主機：連得上，但沒有帳號可以登入');
+  }
+
+  // ── 11-13：Cisco IOS 要 ip scp server enable，而且只會舊的 SCP 協定 ──
+  {
+    const s = level('l143', false), core = mkCli(s)('core'), dev = s.devices.core;
+    core('enable');
+    const { c, a } = login(s, 'pc1', '10.10.99.1', 'admin', 'admin');
+    const g0 = X.sshGate(s, c.conn, false), g1 = X.sshGate(s, c.conn, true);
+    ok(c.ok && c.kind === 'ios' && a.ok && a.priv === 15 && g0.err === 'subsystem' && g1.err === 'disabled' && /ip scp server enable/.test(g1.reason) && X.remoteHome(s, c.conn) === '/bootflash',
+      'IOS 沒有 SFTP 伺服器（subsystem request failed）；用舊的 SCP 協定，沒開 ip scp server enable 是 Administratively disabled.');
+    core('configure terminal', 'ip scp server enable', 'end');
+    ok(dev.mgmt.scpServer === true && /^ip scp server enable$/m.test(core('show running-config')) && X.sshGate(s, c.conn, true) === null && X.sshGate(s, c.conn, false).err === 'subsystem' && !X.sshList(s, c.conn).ok,
+      'ip scp server enable：running-config 裡看得到，舊的 SCP 協定（scp -O）可以用了，SFTP 還是不行');
+    const run = X.sshXfer(s, c.conn, { dir: 'get', path: 'running-config', legacy: true }), noO = X.sshXfer(s, c.conn, { dir: 'get', path: 'running-config' });
+    ok(run.ok && run.name === 'running-config' && run.file.kind === 'config' && run.file.lines[0] === '!' && run.file.lines.includes('hostname Core-SW') && run.file.lines.includes('ip scp server enable') && !run.file.lines.some((l) => /^Building configuration/.test(l)) && !noO.ok && noO.err === 'subsystem',
+      'scp -O 抓 running-config：拿到的是設定檔本身（從第一個 ! 開始，沒有 Building configuration...）；不加 -O 還是不行');
+    const big = X.sshXfer(s, c.conn, { dir: 'put', path: 'flash:', file: { size: SIZE, md5: 'q', kind: 'image' }, base: IMG, legacy: true });
+    ok(!big.ok && big.err === 'nospace' && /只剩/.test(big.reason) && !dev.flash.files[IMG], '把 1.2 GB 的映像檔傳到滿了的 flash：No space left on device，檔案沒有進去');
+    const now = s.clock, up = X.sshXfer(s, c.conn, { dir: 'put', path: 'flash:core-backup.cfg', file: run.file, base: 'core.cfg', legacy: true });
+    const back = X.sshXfer(s, c.conn, { dir: 'get', path: 'flash:core-backup.cfg', legacy: true }), nf = X.sshXfer(s, c.conn, { dir: 'get', path: 'flash:nope.bin', legacy: true });
+    ok(up.ok && up.name === 'core-backup.cfg' && dev.flash.files['core-backup.cfg'].size === run.file.size && dev.flash.files['core-backup.cfg'].t >= now && /core-backup\.cfg/.test(core('dir')) && back.ok && back.file.md5 === run.file.md5
+      && !nf.ok && nf.err === 'nofile' && /…等 \d+ 個/.test(nf.reason),
+      '小檔案傳到 flash:core-backup.cfg：dir 看得到，再抓回來 MD5 一樣；沒有的檔案只列出前幾個檔名');
+    const cfg = { size: 60, md5: 'z', kind: 'config', lines: ['!', 'snmp-server location Lab-7F', 'bogus command here', 'end'] };
+    const merge = X.sshXfer(s, c.conn, { dir: 'put', path: 'running-config', file: cfg, base: 'x.cfg', legacy: true });
+    ok(merge.ok && merge.name === 'running-config' && merge.bad === 1 && /^snmp-server location Lab-7F$/m.test(core('show running-config')) && /Configured from scp by admin/.test(core('show logging')),
+      '傳到 running-config：一行一行合併進去（看不懂的那一行算失敗），日誌記下 Configured from scp');
+    const st = X.sshXfer(s, c.conn, { dir: 'put', path: 'startup-config', file: { size: 10, md5: 'b', kind: 'other' }, base: 'fw.bin', legacy: true });
+    ok(!st.ok && st.err === 'notcfg', '不是設定檔的東西不能放進 startup-config');
+    core('configure terminal', 'no ip scp server enable', 'end');
+    ok(!dev.mgmt.scpServer && !/ip scp server enable/.test(core('show running-config')) && X.sshGate(s, c.conn, true).err === 'disabled', 'no ip scp server enable：又關起來了');
+    remoteClose(s, c.conn);
+    ok(!((s.dyn.vty || {}).core || []).length, '傳完連線關掉：設備的 vty 沒有留下東西');
+    // 權限等級不夠的帳號
+    const s2 = level('l143', false), core2 = mkCli(s2)('core');
+    core2('enable', 'configure terminal', 'username op privilege 1 secret Op#12345', 'ip scp server enable', 'end');
+    const op = login(s2, 'pc1', '10.10.99.1', 'op', 'Op#12345'), deny = X.sshXfer(s2, op.c.conn, { dir: 'get', path: 'running-config', legacy: true });
+    ok(op.a.ok && op.a.priv === 1 && !deny.ok && deny.err === 'priv' && /權限等級 15/.test(deny.reason), '權限等級 1 的帳號登得進去，SCP 卻是 Privilege denied.（要權限等級 15）');
+  }
+
+  // ── NX-OS：feature scp-server 是舊的 SCP 協定，feature sftp-server 才是 SFTP；FortiGate 沒有做 ──
+  {
+    const s = level('l159', true), leaf = mkCli(s)('leaf');
+    leaf('enable');
+    const { c, a } = login(s, 'nb', '10.99.0.21', 'admin', 'admin');
+    ok(c.ok && a.ok && X.sshGate(s, c.conn, true).err === 'nxexec' && X.sshGate(s, c.conn, false).err === 'subsystem' && X.remoteHome(s, c.conn) === '/bootflash', 'Nexus 兩個功能都沒開：SCP、SFTP 都不行');
+    leaf('configure terminal', 'feature scp-server', 'end');
+    ok(X.sshGate(s, c.conn, true) === null && X.sshGate(s, c.conn, false).err === 'subsystem' && /^feature scp-server$/m.test(leaf('show running-config')), 'feature scp-server：只開了舊的 SCP 協定（scp -O）');
+    leaf('configure terminal', 'feature sftp-server', 'end');
+    const put = X.sshXfer(s, c.conn, { dir: 'put', path: 'bootflash:leaf.cfg', file: { size: 900, md5: 'n', kind: 'config', lines: ['hostname Leaf-1'] }, base: 'leaf.cfg' });
+    const get = X.sshXfer(s, c.conn, { dir: 'get', path: 'leaf.cfg' }), rc = X.sshXfer(s, c.conn, { dir: 'get', path: 'running-config' });
+    ok(X.sshGate(s, c.conn, false) === null && put.ok && put.name === 'leaf.cfg' && get.ok && get.bytes === 900 && X.sshList(s, c.conn).rows.some((x) => x.name === 'leaf.cfg') && !rc.ok && rc.err === 'nofile',
+      'feature sftp-server：sftp 與不加 -O 的 scp 可以用了，檔案放在 bootflash（NX-OS 沒有 running-config 這個路徑）');
+    remoteClose(s, c.conn);
+    const s2 = level('l124', true), f = login(s2, 'pc1', '192.168.1.1', 'admin', s2.devices.fg.mgmt.pass);
+    ok(f.c.ok && f.c.kind === 'forti' && f.a.ok && X.sshGate(s2, f.c.conn, false).err === 'subsystem' && X.sshGate(s2, f.c.conn, true).err === 'exec', 'FortiGate：SSH 登得進去，但這個模擬沒有做它的 SCP（admin-scp）');
+    remoteClose(s2, f.c.conn);
+  }
+
+  // ── 18-4：路上的 MTU 變小又收不到 ICMP —— 登入沒問題，檔案的內容卡住 ──
+  {
+    const s = level('l176', true), r1 = mkCli(s)('r1'), srv = s.devices.srv;
+    srv.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    srv.files = { 'big.bin': { size: 50000000, md5: 'x', kind: 'other', t: -1 } };
+    srv.ftpUsers = [{ user: 'backup', pass: 'Backup#2026' }];
+    const file = { size: 30000000, md5: 'y', kind: 'other' };
+    const a = login(s, 'pc', '10.2.2.80', 'backup', 'Backup#2026'), g0 = X.sshXfer(s, a.c.conn, { dir: 'get', path: 'big.bin' });
+    remoteClose(s, a.c.conn);
+    r1('enable', 'configure terminal', 'interface GigabitEthernet0/0/0', 'ip mtu 1400', 'interface GigabitEthernet0/0/1', 'ip mtu 1400', 'interface GigabitEthernet0/0/2', 'ip mtu 1400', 'end');
+    const b = login(s, 'pc', '10.2.2.80', 'backup', 'Backup#2026');
+    const g1 = X.sshXfer(s, b.c.conn, { dir: 'get', path: 'big.bin' }), p1 = X.sshXfer(s, b.c.conn, { dir: 'put', path: '.', file, base: 'up.bin' });
+    ok(g0.ok && b.c.ok && b.a.ok && g1.ok && g1.rate < g0.rate && !p1.ok && p1.err === 'stall' && p1.res.phase === 'data' && /PMTUD 黑洞/.test(p1.reason) && p1.name === 'up.bin' && !srv.files['up.bin'],
+      'R1 的 MTU 改成 1400：下載照樣可以（伺服器收到 ICMP、把封包改小，速率低一點）；上傳卡住 —— PC 這一側的介面是 no ip unreachables，PC 不知道要改小');
+    remoteClose(s, b.c.conn);
+  }
+
+  // ── tftp：UDP、不看 ICMP、每 5 秒重送一次要求 ──
+  {
+    const s = level('l143', false), srv = s.devices.srv, ip = parseIp('10.10.99.30');
+    const g = X.hostTftp(s, 'pc1', { server: ip, dir: 'get', name: IMG });
+    ok(g.ok && g.bytes === SIZE && g.file.md5 === srv.files[IMG].md5 && g.secs > 600 && g.sport > 1023, 'tftp 下載 1.2 GB 的映像檔：傳得完，但一次 512 位元組、每一塊都要等確認，要十幾分鐘以上');
+    const p = X.hostTftp(s, 'pc1', { server: ip, dir: 'put', name: 'pc.cfg', file: { size: 1500, md5: 'c', kind: 'config', lines: ['!'] } });
+    const nf = X.hostTftp(s, 'pc1', { server: ip, dir: 'get', name: 'nope.bin' });
+    ok(p.ok && srv.files['pc.cfg'].size === 1500 && !nf.ok && nf.err === 'nofile' && !X.tftpHangs(nf) && !X.tftpHangs(g) && !X.tftpHangs(null), '上傳的檔案出現在伺服器上；沒有的檔案是伺服器回的錯誤（Error code 1），不用等');
+    // 伺服器沒有在聽 UDP 69：回來的是 ICMP Port Unreachable，tftp 不看，照樣等到逾時
+    const svc = srv.services.slice();
+    srv.services = svc.filter((x) => x.port !== 69);
+    setCapture(s, 'pc1', true);
+    const sch = X.tftpSchedule(), run = (st, extra) => X.hostTftp(st, 'pc1', { server: ip, dir: 'get', name: 'pc.cfg', sport: extra.sport });
+    const h = X.hostTftp(s, 'pc1', { server: ip, dir: 'get', name: 'pc.cfg' });
+    ok(!h.ok && h.err === 'timeout' && X.tftpHangs(h) && h.sport > 1023 && !h.mid, '伺服器沒有 TFTP 服務：tftp 什麼都沒等到（它不管 ICMP 的錯誤訊息），停在那裡');
+    const job = connStart(s, 'pc1', { first: h, at: sch.at, giveUp: sch.giveUp, hangs: X.tftpHangs, run });
+    advance(s, 4);
+    const d0 = connDue(s, job);
+    advance(s, 1);
+    const d1 = connDue(s, job), s1 = connStep(s, job);
+    const req = () => captureOf(s, 'pc1').frames.filter((f) => f.proto === 'udp' && f.dport === 69);
+    ok(job.giveUp === 25 && d0 === 0 && d1 === 1 && s1.at === 5 && !s1.done && s1.res.sport === h.sport && req().length === 2 && req().every((f) => f.sport === h.sport) && Math.round(req()[1].t - req()[0].t) === 5
+      && infoOf(req()[0]) === 'Read Request, File: pc.cfg, Transfer type: netascii',
+      '第 5 秒重送同一個要求（同一個來源埠）；擷取裡兩個要求相隔 5 秒，傳輸模式是 tftp-hpa 預設的 netascii');
+    srv.services = svc;
+    advance(s, 5);
+    const s2 = connStep(s, job);
+    ok(s2.done && s2.at === 10 && s2.res.ok && s2.res.bytes === 1500 && job.res === s2.res, '等的時候把 TFTP 服務開回來：第 10 秒重送的要求就傳成功了');
+    srv.services = svc.filter((x) => x.port !== 69);
+    const h2 = X.hostTftp(s, 'pc1', { server: ip, dir: 'get', name: 'pc.cfg' }), job2 = connStart(s, 'pc1', { first: h2, at: sch.at, giveUp: sch.giveUp, hangs: X.tftpHangs, run });
+    advance(s, 25);
+    const due = connDue(s, job2);
+    while (connDue(s, job2)) connStep(s, job2);
+    ok(due === 4 && job2.sent === 4 && connOver(s, job2) && !job2.res && X.tftpHangs(job2.last), '一直沒有回答：第 5、10、15、20 秒各重送一次，第 25 秒放棄（Transfer timed out.）');
+    // 自己就沒有路由：sendto 馬上失敗，不用等
+    const s3 = level('l143', false);
+    s3.devices.pc1.ifaces[0].gateway = '';
+    settle(s3);
+    const far = X.hostTftp(s3, 'pc1', { server: parseIp('10.10.99.30'), dir: 'get', name: IMG });
+    ok(!far.ok && far.err === 'sendto' && !X.tftpHangs(far), '電腦沒有預設閘道：要求根本送不出去（sendto: Network is unreachable），不用等');
+  }
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
