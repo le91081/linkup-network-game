@@ -8,6 +8,16 @@ import { parseIp6 } from './ip6.js';
 const macBytes = (m) => String(m || '00:00:00:00:00:00').split(/[:.-]/).join('').padEnd(12, '0').match(/../g).map((x) => parseInt(x, 16) || 0);
 const u16 = (n) => [(n >>> 8) & 255, n & 255];
 const u32 = (n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+/**
+ * TCP 的序號與確認號：用戶端的起始序號是 1000、伺服器是 S。擷取畫面上的 Seq / Ack 是相對值（1 = 起始序號 + 1），
+ * 封包上的 seq / ackno 也是相對值（沒有就是 1：交握剛完成）。對 SYN 回的 RST：序號 0、確認號是對方的序號 + 1
+ */
+const tcpNums = (f, S) => {
+  const mine = f.reply ? S : 1000, peer = f.reply ? 1000 : S;
+  if (f.rst && f.seq == null) return [0, 1001];
+  if (!f.ack && !f.rst && !f.data && !f.bulk) return [mine, f.reply ? peer + 1 : 0]; // SYN、SYN-ACK
+  return [mine + (f.seq ?? 1), peer + (f.ackno ?? 1)];
+};
 const ip4 = (n) => u32((n ?? 0) >>> 0);
 const ascii = (s) => [...new TextEncoder().encode(String(s))];
 /** 可重現的「亂數」：同一個訊框每次匯出都一樣 */
@@ -162,8 +172,9 @@ function frameBytes6(f, eth, tag) {
     nh = 6; at = 16;
     // SYN / SYN-ACK 帶選項：MSS（IPv6 的標頭比 IPv4 多 20，1500 的 MTU 是 1440）、SACK permitted、Window scale；之後的 ACK 與資料區段只有 20 個位元組的標頭
     // 對 SYN 回的 RST：序號 0、確認號是對方的序號 + 1、視窗 0
-    if (f.rst) l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(0), ...u32(1001), 0x50, 0x14, 0, 0, 0, 0, 0, 0];
-    else if (f.ack) l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(f.reply ? 2002 : 1001), ...u32(f.reply ? 1001 : 2002), 0x50, 0x10, ...u16(64800), 0, 0, 0, 0, ...Array.from({ length: Math.max(0, want - 20) }, (_, k) => 0x61 + (k % 23))];
+    const [sq, ak] = tcpNums(f, 2001);
+    if (f.rst) l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(sq), ...u32(ak), 0x50, 0x14, 0, 0, 0, 0, 0, 0];
+    else if (f.ack) l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(sq), ...u32(ak), 0x50, f.fin ? 0x11 : 0x10, ...u16(64800), 0, 0, 0, 0, ...Array.from({ length: Math.max(0, want - 20) }, (_, k) => 0x61 + (k % 23))];
     else l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(f.reply ? 2001 : 1000), ...u32(f.reply ? 1001 : 0), 0x80, f.reply ? 0x12 : 0x02, ...u16(64800), 0, 0, 0, 0, 2, 4, ...u16(f.mss || 1440), 4, 2, 1, 3, 3, 7, 1, 1];
   } else {
     nh = 17; at = 6;
@@ -217,11 +228,10 @@ export function frameBytes(f) {
     const c = csum(body); body[2] = c >>> 8; body[3] = c & 255;
     l4 = body;
   } else if (f.proto === 'tcp') {
-    const fl = f.rst ? 0x14 : f.data ? 0x18 : f.ack ? 0x10 : f.reply ? 0x12 : 0x02;
+    const fl = f.rst ? 0x14 : f.fin ? 0x11 : f.data ? 0x18 : f.ack ? 0x10 : f.reply ? 0x12 : 0x02, [sq, ak] = tcpNums(f, 2000);
     const pay = f.data ? tcpPayload(f, ipLen - 40) : f.bulk ? new Array(Math.max(0, ipLen - 40)).fill(0) : [];
     // 對 SYN 回的 RST：序號 0、確認號是對方的序號 + 1、視窗 0
-    l4 = f.rst ? [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(0), ...u32(1001), 0x50, fl, 0, 0, 0, 0, 0, 0]
-      : [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(f.ack || f.data ? 1001 : 1000), ...u32(f.ack || f.reply || f.data ? 2001 : 0), 0x50, fl, ...u16(64240), 0, 0, 0, 0, ...pay];
+    l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(sq), ...u32(ak), 0x50, fl, ...u16(f.rst ? 0 : 64240), 0, 0, 0, 0, ...pay];
     const ph = [...ip4(f.src), ...ip4(f.dst), 0, 6, ...u16(l4.length)];
     const c = csum([...ph, ...l4]); l4[16] = c >>> 8; l4[17] = c & 255;
   } else if (f.proto === 'esp') {

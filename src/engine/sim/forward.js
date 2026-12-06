@@ -112,7 +112,7 @@ export function pktDesc(p) {
     : p.icmpErr === 'unreach' ? `ICMP Destination Unreachable (type 3 code ${p.code}，${UNREACH_NAME[p.code] || ''})`
     : p.icmpErr ? `ICMP 需要分段 (type 3 code 4，MTU ${p.mtu})`
     : p.proto === 'icmp' ? (p.reply ? 'ICMP Echo Reply' : 'ICMP Echo Request')
-      : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`)
+      : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`)
         : p.proto === 'esp' ? 'ESP 加密封包' : p.proto === 'gre' ? 'GRE 封包' : p.natt ? 'NAT-T（UDP 4500 裡的 ESP）'
           : (p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`);
   return `${what}　${fmtIp(p.src)} → ${fmtIp(p.dst)}`;
@@ -536,7 +536,7 @@ export function forward(state, ctx, startId, pkt) {
       if (tr) {
         const n = PROTO_NUM[pkt.proto] || 0, dp = pkt.proto === 'icmp' ? (pkt.reply ? 0 : 2048) : pkt.dport;
         const extra = pkt.proto === 'icmp' ? ` type=${pkt.reply ? 0 : 8}, code=0, id=${pkt.reply ? pkt.dport : pkt.sport}, seq=1.`
-          : pkt.proto === 'tcp' ? ` flag [${pkt.rst ? 'R.' : pkt.data ? 'P.' : pkt.ack ? '.' : pkt.reply ? 'S.' : 'S'}], seq ${pkt.rst ? 0 : 1}, ack ${pkt.ack || pkt.reply ? 1 : 0}, win ${pkt.rst ? 0 : 64240}` : '';
+          : pkt.proto === 'tcp' ? ` flag [${pkt.rst ? 'R.' : pkt.fin ? 'F.' : pkt.data ? 'P.' : pkt.ack ? '.' : pkt.reply ? 'S.' : 'S'}], seq ${pkt.rst ? 0 : pkt.seq ?? 1}, ack ${pkt.ack || pkt.reply ? pkt.ackno ?? 1 : 0}, win ${pkt.rst ? 0 : 64240}` : '';
         T('print_pkt_detail', `vd-root:0 received a packet(proto=${n}, ${fmtIp(pkt.src)}:${pkt.sport}->${fmtIp(pkt.dst)}:${dp}) tun_id=0.0.0.0 from ${inIf.id.replace(/^vpn:/, '')}.${extra}`);
       }
       const deny = pkt.mpls ? null : aclCheck(inIf.aclIn, pkt, { state, dev });
@@ -551,7 +551,8 @@ export function forward(state, ctx, startId, pkt) {
       if (flow) {
         established = true;
         T('resolve_ip_tuple_fast', `Find an existing session, id-${sessId(flow)}, original direction`);
-        flow.t = state.clock; flow.st = 'est';
+        // 看到 FIN：這條連線進入關閉中，之後的 ACK 不會讓它變回「已建立」
+        flow.t = state.clock; flow.st = pkt.fin || flow.st === 'fin' ? 'fin' : 'est';
         pkt.src = flow.nSrc; pkt.sport = flow.nSport; pkt.dst = flow.nDst; pkt.dport = flow.nDport;
       } else if (pkt.icmpErr && ct && pkt.inner) {
         const q = pkt.inner;
@@ -570,6 +571,7 @@ export function forward(state, ctx, startId, pkt) {
         if (e.nSrc !== e.src) T('__ip_session_run_tuple', `DNAT ${fmtIp(pkt.dst)}:${pkt.dport}->${fmtIp(e.src)}:${e.sport}`);
         e.t = state.clock; // 有封包經過，閒置的計時重新開始
         if (pkt.rst) { e.st = 'fin'; e.rst = true; } // 對方回 RST：連線被拒絕，這條紀錄很快就會被清掉
+        else if (pkt.fin) e.st = 'fin'; // 對方的 FIN：關閉中
         if (e.src !== pkt.dst || e.dst !== pkt.src) {
           log.push({ dev: dev.id, kind: 'nat', text: `NAT 還原：${fmtIp(pkt.src)} → ${fmtIp(pkt.dst)}　改回　${fmtIp(e.dst)} → ${fmtIp(e.src)}` });
         }
@@ -582,7 +584,13 @@ export function forward(state, ctx, startId, pkt) {
           return drop(`${dev.name} 從 inside 介面 ${inIf.label} 收到要給 ${sn.pub} 的封包：傳統的 inside / outside NAT 只轉換「從 outside 介面進來」的封包，這個位址只是路由器替靜態 NAT 回應 ARP 的別名，封包到不了伺服器（NAT hairpin 不通）。內部的人要用內部位址連（內部 DNS 回私有位址：split DNS），或改用 NVI（介面上 ip nat enable、ip nat source static），不分 inside / outside 都會轉換`);
         }
         dnat = sn ? { ip: parseIp(sn.priv), port: pkt.dport, stat: true } : matchPortForward(dev, inIf, pkt) || nattMap(state, dev, pkt) || ltmPick(state, dev, pkt);
-        if (dnat && dnat.drop) return { ...drop(dnat.drop), reset: true }; // 負載平衡器：virtual server 沒有可用的成員（連線被重設）
+        // 負載平衡器：virtual server 沒有可用的成員（連線被重設）。ctx.vsHold：用戶端交握的 ACK 到了（BIG-IP 先收下連線，接著才回 RST）
+        // TCP 的 SYN 先不寫進追蹤紀錄：BIG-IP 是先收下連線（SYN-ACK），交握完成才重設 —— 那幾步由 transact 接著做，原因寫在 RST 那裡
+        if (dnat && dnat.drop) {
+          if (ctx.vsHold) return { ok: false, dev: dev.id, held: true, reason: dnat.drop };
+          const syn = pkt.proto === 'tcp' && !pkt.ack && !pkt.reply && dev.kind === 'lb' && ctx.vsLater;
+          return { ...(syn ? { ok: false, dev: dev.id, reason: dnat.drop, vrf: vrfOf(inIf), rxIf: inIf } : drop(dnat.drop)), reset: true };
+        }
         if (dnat) {
           sess(dev, { act: 'dnat', proto: pkt.proto, src: pkt.src, sport: pkt.sport, dst: pkt.dst, dport: pkt.dport, ndst: dnat.ip, ndport: dnat.port });
           log.push({ dev: dev.id, kind: 'nat', text: dnat.lb ? pickText(dnat, pkt) : dnat.stat ? `靜態 NAT：目的位址 ${fmtIp(pkt.dst)} 換成 ${fmtIp(dnat.ip)}` : dnat.natt ? `NAT 還原（NAT-T）：UDP 4500 的轉換一直有 IPsec 的封包在用，${fmtIp(pkt.dst)}:4500 轉回裡面的 ${fmtIp(dnat.ip)}:4500` : `連接埠轉發：${fmtIp(pkt.dst)}:${pkt.dport} → ${fmtIp(dnat.ip)}:${dnat.port}` });
@@ -1100,7 +1108,7 @@ export function forward(state, ctx, startId, pkt) {
         + (path.some((h) => h.vx) ? `　[VXLAN VNI ${[...new Set(path.filter((h) => h.vx).map((h) => h.vx.vni))].join(',')}：${[...new Set(path.filter((h) => h.vx).map((h) => `${fmtIp(h.vx.a.ip)} → ${fmtIp(h.vx.b.ip)}`))].join('、')}]` : '')
         + (tgt.path.some((h) => h.wifi) ? '　[Wi-Fi]' : ''),
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
-      frame: { smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, code: pkt.code, mtu: pkt.mtu } : {}), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
+      frame: { smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, tags, src: pkt.src, dst: pkt.dst, ttl: pkt.ttl, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.seq != null ? { seq: pkt.seq, ackno: pkt.ackno } : {}), ssl: !!pkt.ssl, wifi: tgt.path.some((h) => h.wifi), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, code: pkt.code, mtu: pkt.mtu } : {}), ...(path.some((h) => h.vx) ? { vx: { vni: path.find((h) => h.vx).vx.vni, src: path.find((h) => h.vx).vx.a.ip, dst: path.find((h) => h.vx).vx.b.ip } } : {}), ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.vx3 ? { vx3: pkt.vx3 } : {}), ...(pkt.natt ? { natt: true } : {}) },
     });
     // 沿路的交換器從進來的埠學到來源 MAC。目的 MAC 不在表裡（太久沒看到而過期）的話，只能往整個 VLAN 泛洪
     const keys = learnPath(state, path, outIf.rt.mac);
@@ -1121,11 +1129,11 @@ export function forward(state, ctx, startId, pkt) {
         leaked = true;
         log.push({ dev: h.from, kind: 'info', text: `${state.devices[h.from].name} 是 Hub：訊框被複製到其他所有連接埠，${leak.map((x) => state.devices[x.to].name).join('、')} 也收到了，發現不是給自己的就丟棄` });
       }
-      hops.push({ ...h, reply: pkt.reply, proto: pkt.proto, ssl: !!pkt.ssl, leak, ...(pkt.natt ? { natt: true } : {}), ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { err: pkt.icmpErr } : {}) });
+      hops.push({ ...h, reply: pkt.reply, proto: pkt.proto, ssl: !!pkt.ssl, leak, ...(pkt.natt ? { natt: true } : {}), ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { err: pkt.icmpErr } : {}) });
       if (!QUIET) {
         onHop(state, h, {
           proto: pkt.proto, smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, ttl: pkt.ttl,
-          reply: !!pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
+          reply: !!pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.seq != null ? { seq: pkt.seq } : {}), ...(pkt.ackno != null ? { ackno: pkt.ackno } : {}), ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
           ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu, code: pkt.code, inner: pkt.inner } : {}),
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}),
         }, leak);

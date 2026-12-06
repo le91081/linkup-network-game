@@ -472,7 +472,7 @@ function deliver6(dev, pkt) {
   return `${dev.name} 沒有在 ${pkt.proto.toUpperCase()}/${pkt.dport} 提供服務（連線被拒絕）`;
 }
 
-const desc6 = (p) => (p.err ? `ICMPv6 ${ERR6[p.err.k].name}` : p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
+const desc6 = (p) => (p.err ? `ICMPv6 ${ERR6[p.err.k].name}` : p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}）` : `TCP SYN → 埠 ${p.dport}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
   + `　${fmtIp6(p.src)} → ${fmtIp6(p.dst)}`;
 
 function forward6(state, ctx, startId, pkt) {
@@ -607,7 +607,7 @@ function forward6(state, ctx, startId, pkt) {
       // 這一段第二層旅程上的訊框內容，給「封包檢視」用
       frame: { v6: true, smac: r.iface.rt.mac, dmac: tmac, tags: [...new Set(tgt.path.map((h) => h.tag).filter((t) => t != null))], src6: fmtIp6(pkt.src), dst6: fmtIp6(pkt.dst), hl: pkt.hl,
         proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply, id: pkt.id, wifi: tgt.path.some((h) => h.wifi), len: len6(pkt), ...(pkt.err ? { err: pkt.err } : {}),
-        ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.mss && !pkt.ack ? { mss: pkt.mss } : {}), ...(pkt.frag && len6(pkt) > pkt.frag ? { frag: pkt.frag, pieces: fragCount6(len6(pkt), pkt.frag) } : {}) } });
+        ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.mss && !pkt.ack ? { mss: pkt.mss } : {}), ...(pkt.frag && len6(pkt) > pkt.frag ? { frag: pkt.frag, pieces: fragCount6(len6(pkt), pkt.frag) } : {}) } });
     for (const h of tgt.path) ctx.hops.push({ ...h, reply: pkt.reply, proto: pkt.proto === 'icmp' ? 'icmp6' : pkt.proto, ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.err ? { err: pkt.err.type } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.bulk ? { bulk: true } : {}) });
     if (!ctx.quiet) {
       // 線路上真的有訊框：沿路的交換器學到來源 MAC，介面的計數器、封包擷取、SPAN 都看得到
@@ -925,6 +925,21 @@ export function transact6(state, fromId, dst, spec = {}) {
     const d = bulkSend6(state, ctx, spec.bulk === 'up' ? { from: fromId, seg: { src: from, dst, sport, dport: req.dport, reply: false } } : { from: a.dev, seg: { src: dst, dst: from, sport: req.dport, dport: sport, reply: true } }, mss);
     if (!d.ok) return done({ ok: false, reason: d.reason, failDev: d.dev, phase: 'data', responder: a.dev, rxIf: a.rxIf, mss });
     mss = d.mss;
+  }
+  // 做完就關掉：FIN, ACK → FIN, ACK → ACK 也是真的封包（擷取、計數器、ACL 的命中次數都算；動畫與追蹤紀錄只留一行）。
+  // tseq / tack：相對的序號與確認號 —— 送了多少位元組的資料，對方就確認到哪裡
+  if (!ctx.quiet) {
+    const sent = mss && spec.bulk === 'up' ? mss : 0, got = mss && spec.bulk !== 'up' ? mss : 0, sub = { ...ctx, log: [], hops: [], l3: [] };
+    const fwd = { src: from, dst, hl: 64, reply: false, ack: true, proto, sport, dport: req.dport };
+    const f1 = forward6(state, sub, fromId, { ...fwd, fin: true, tseq: 1 + sent, tack: 1 + got });
+    const f2 = f1.ok && f1.dev === a.dev ? forward6(state, sub, a.dev, { src: dst, dst: from, hl: 64 - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ack: true, fin: true, proto, sport: req.dport, dport: sport, tseq: 1 + got, tack: 2 + sent }) : null;
+    if (f2 && f2.ok && f2.dev === fromId) {
+      forward6(state, sub, fromId, { ...fwd, tseq: 2 + sent, tack: 2 + got });
+      ctx.log.push({ dev: fromId, kind: 'info', text: '連線結束：FIN, ACK → FIN, ACK → ACK（這三個封包不播動畫，封包擷取裡看得到）' });
+    } else {
+      const x = f2 || f1;
+      ctx.log.push({ dev: fromId, kind: 'info', text: `連線結束：${f2 ? '對方回的 FIN, ACK 沒有回來' : `${src.name} 送出的 FIN 沒有到對方`}（${x.ok ? `被送到 ${state.devices[x.dev].name}` : x.reason}）` });
+    }
   }
   return done({ ok: true, responder: a.dev, rxIf: a.rxIf, ...(mss ? { mss } : {}) });
 }

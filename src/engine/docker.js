@@ -61,7 +61,12 @@ export function dockerDeliver(d, pkt, local = false) {
     if (!p) continue;
     if (c.state !== 'running') return { ok: false, reason: `${d.name} 的 ${pkt.dport} 發佈給容器 ${c.name}，但它沒有在執行（docker ps -a 看得到它是 Exited）：連線被拒絕` };
     if (p.hostIp === '127.0.0.1' && !local) return { ok: false, reason: `容器 ${c.name} 的埠只發佈在 127.0.0.1:${p.host}（只有主機自己連得到），從 ${fmtIp(pkt.src)} 連過來被拒絕` };
-    if (!imagePorts(c.image).includes(p.ctr)) return { ok: false, reset: true, reason: `連線被重設：${d.name} 的 ${p.host} 轉給容器 ${c.name} 的 ${p.ctr}，可是 ${imageBase(c.image)} 在容器裡聽的是 ${imagePorts(c.image).join('、') || '（沒有）'}` };
+    if (!imagePorts(c.image).includes(p.ctr)) {
+      const what = `${d.name} 的 ${p.host} 轉給容器 ${c.name} 的 ${p.ctr}，可是 ${imageBase(c.image)} 在容器裡聽的是 ${imagePorts(c.image).join('、') || '（沒有）'}`;
+      // 主機自己連 localhost：走的是 docker-proxy，它先收下連線、連不到容器裡的那個埠才關掉 —— Connection reset by peer。
+      // 從別台連進來：iptables 的 DNAT 把封包直接送進容器，那個埠沒有程式在聽，容器的核心回 RST —— Connection refused
+      return local ? { ok: false, reset: true, reason: `連線被重設：${what}` } : { ok: false, reason: `連線被拒絕：${what}（封包被轉進容器，那個埠沒有程式在聽，容器回 RST）` };
+    }
     return { ok: true, ctr: c, text: `Docker：${d.name} 的 ${p.host} 轉給容器 ${c.name}（${c.ip}）的 ${p.ctr}` };
   }
   return null;

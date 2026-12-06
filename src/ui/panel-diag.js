@@ -3,7 +3,7 @@ import { h, button, icon, ownKeys } from './dom.js';
 import { note, cardHead, field, sel } from './form.js';
 import { fmtIp } from '../engine/ip.js';
 import { isBridgePort } from '../engine/sim.js';
-import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, ICMP6_UNREACH, ICMP_UNREACH, BCAST } from '../engine/wire.js';
+import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, ICMP6_UNREACH, ICMP_UNREACH, BCAST, tcpFlagNote } from '../engine/wire.js';
 import { pcapBytes } from '../engine/pcap.js';
 import { SIM_EPOCH } from '../engine/ops.js';
 import { saveBinary } from './save.js';
@@ -230,7 +230,7 @@ function v6Layers(f, L) {
   }
   if (f.proto === 'tcp') {
     const data = f.bulk ? Math.max(0, f.len - 74 - (f.tag != null ? 4 : 0)) : 0;
-    out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', f.rst ? 'RST, ACK（那個埠不接受連線：對方的核心直接重設，用戶端看到的是 Connection refused）' : f.ack ? 'ACK' : f.reply ? 'SYN, ACK' : 'SYN'],
+    out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', tcpFlagNote(f)], f.seq != null && ['Sequence / Acknowledgment', `${f.seq} / ${f.ackno}（相對值）`],
       !f.ack && f.mss && ['Options', `Maximum segment size：${f.mss}（自己那一段的 MTU − 60：IPv6 的標頭 40 加上 TCP 的 20。兩端取小的那一個；路上的 ipv6 tcp adjust-mss 可以把它改小）`],
       f.bulk && ['資料', `${data} 個位元組（裝滿一個區段）。IPv6 的封包在路上不能分段：比某一段的 MTU 大就會被那台路由器丟掉，它回的 Packet Too Big 要送得回來，送的人才知道要改小`]]));
   }
@@ -271,7 +271,7 @@ function layers(f) {
       q.src != null && ['原本的封包', `${fmtIp(q.src)} → ${fmtIp(q.dst)}，${q.proto === 'icmp' ? 'ICMP Echo request' : `${String(q.proto || '').toUpperCase()} ${q.sport} → ${q.dport}`}${tx ? `，TTL ${q.ttl ?? 1}` : ''}`],
       ['說明', why + '。錯誤訊息裡帶著原本那個封包的 IP 標頭和後面 8 個位元組，來源靠它知道是哪一個連線出了問題']], 'warn'));
   } else if (f.proto === 'icmp') out.push(L('ICMP', [['Type', f.reply ? '0 (Echo reply)' : '8 (Echo request)'], ['Identifier', '0x' + (f.reply ? f.dport : f.sport).toString(16)]]));
-  if (f.proto === 'tcp') out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', f.rst ? 'RST, ACK（那個埠不接受連線：對方的核心直接重設，用戶端看到的是 Connection refused）' : f.data ? 'PSH, ACK' : f.ack ? 'ACK' : f.reply ? 'SYN, ACK' : 'SYN'], f.rst && ['Window', '0']]));
+  if (f.proto === 'tcp') out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', tcpFlagNote(f)], f.seq != null && ['Sequence / Acknowledgment', `${f.seq} / ${f.ackno}（相對值）`], f.rst && ['Window', '0']]));
   if (f.proto === 'udp' || f.proto === 'dhcp') out.push(L('User Datagram Protocol', [['埠', `${f.sport} → ${f.dport}`]]));
   const hello = helloLayers(f, L);
   if (hello) return [...out, ...hello];

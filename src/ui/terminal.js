@@ -121,6 +121,9 @@ export function buildTerminal(ctx, body) {
   // administratively prohibited → IPv4 是 No route to host、IPv6 是 Permission denied；什麼都沒收到（null）才是逾時
   const connErr = (res, v6) => { const e = connErrno(res, dev.id, v6); return e && e !== 'timeout' ? CONN_ERR[e] : null; };
   const connErr6 = (res) => connErr(res, true), connErr4 = (res) => connErr(res, false);
+  // 三向交握有完成、對方接著才回 RST（負載平衡器沒有成員可以接）：connect() 其實成功了，要等到讀寫的時候才知道
+  const wasReset = (res) => connErrno(res, dev.id) === 'reset';
+  const RESET_NOTE = '三向交握有完成（connect 成功），對方接著就把這條連線重設了（RST）：';
   // 路由器回了 ICMP 錯誤訊息：馬上就知道連不上
   const unrHint = (res) => {
     const u = res.unr;
@@ -156,6 +159,12 @@ export function buildTerminal(ctx, body) {
       print('Password required, but none set', 'bad');
       print('Connection closed by foreign host.', 'dim');
       print('  ↳ ' + o.reason, 'hint');
+      return;
+    }
+    if (!o.ok && !o.refused && wasReset(o.res)) {
+      if (proto === 'ssh') { print('kex_exchange_identification: read: Connection reset by peer', 'bad'); print(`Connection reset by ${ip} port 22`, 'bad'); }
+      else { print(`Connected to ${ip}.`, 'ok'); print("Escape character is '^]'.", 'dim'); print('Connection closed by foreign host.', 'bad'); }
+      print('  ↳ ' + RESET_NOTE + o.reason, 'hint');
       return;
     }
     if (!o.ok) {
@@ -504,6 +513,7 @@ export function buildTerminal(ctx, body) {
           const res = transact(st(), dev.id, { proto: 'tcp', dst: r.ip, dport: port });
           app.showTrace(`${dev.name}> ${line}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
           if (res.ok) { print(`Trying ${fmtIp(r.ip)}...`); print(`Connected to ${t}.`, 'ok'); print("Escape character is '^]'.", 'dim'); print('  ↳ TCP 三向交握完成：這個埠是通的（之後畫面一片空白是正常的）', 'hint'); }
+          else if (wasReset(res)) { print(`Trying ${fmtIp(r.ip)}...`); print(`Connected to ${t}.`, 'ok'); print("Escape character is '^]'.", 'dim'); print('Connection closed by foreign host.', 'bad'); print('  ↳ ' + RESET_NOTE + res.reason, 'hint'); }
           else { print(`Trying ${fmtIp(r.ip)}...`); print(`telnet: Unable to connect to remote host: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
         }
       }
@@ -524,6 +534,7 @@ export function buildTerminal(ctx, body) {
           const res = transact(st(), dev.id, { proto: 'tcp', dst: r.ip, dport: port });
           app.showTrace(`${dev.name}> ${line}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
           if (res.ok) print(`Connection to ${t} (${fmtIp(r.ip)}) ${port} port [tcp/*] succeeded!`, 'ok');
+          else if (wasReset(res)) { print(`Connection to ${t} (${fmtIp(r.ip)}) ${port} port [tcp/*] succeeded!`, 'ok'); print('  ↳ nc -z 只看三向交握有沒有完成，所以它說成功；但是真的要傳資料會失敗。' + RESET_NOTE + res.reason, 'hint'); }
           else { print(`nc: connect to ${t} (${fmtIp(r.ip)}) port ${port} (tcp) failed: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
         }
       }
@@ -535,7 +546,8 @@ export function buildTerminal(ctx, body) {
         const rev = args.some((x) => x === '-R' || x === '--reverse'); // 反方向：資料是對方送過來的
         const res = transact(st(), dev.id, { proto: 'tcp', dst: ip, dport: 5201 });
         app.showTrace(`${dev.name}> ${line}`, res.log, res.hops, res);
-        if (!res.ok) { print(`iperf3: error - unable to connect to server: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
+        if (!res.ok && wasReset(res)) { print('iperf3: error - unable to receive control message - port may not be available, the other side may have stopped running, etc.: Connection reset by peer', 'bad'); print('  ↳ ' + RESET_NOTE + res.reason, 'hint'); }
+        else if (!res.ok) { print(`iperf3: error - unable to connect to server: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + res.reason, 'hint'); }
         else {
           const m = throughput(st(), res.hops, res.mss, rev, res.utm);
           onBulk(st(), res.hops, m.mbps, 10, m.retr); // 10 秒內實際送了多少資料：計數器跟著增加

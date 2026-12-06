@@ -857,3 +857,62 @@ test('TCP 連不上的原因：對方回的 RST 擷取得到（Connection refuse
   await expect(list.locator('.cap-row', { hasText: 'Destination unreachable (Communication administratively filtered)' }).first()).toBeVisible();
   expect(await scan(page, '#panel', 'PC・封包擷取（RST）')).toEqual([]);
 });
+
+test('TCP 的結束與重設：連線做完的 FIN, ACK 擷取得到；BIG-IP 沒有成員時先交握再 RST（nc 說成功、curl 是 Connection reset by peer）', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l176');
+  await pick(page, 'pc', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'nc -zv 10.2.2.80 80');
+  await expect(out(page)).toContainText('Connection to 10.2.2.80 (10.2.2.80) 80 port [tcp/*] succeeded!');
+  // 追蹤紀錄最後多一行：FIN 不播動畫
+  await expect(page.locator('.cl', { hasText: '連線結束：FIN, ACK → FIN, ACK → ACK（這三個封包不播動畫，封包擷取裡看得到）' })).toBeVisible();
+  await pick(page, 'pc', '封包擷取');
+  const list = page.locator('#panel .cap-list'), det = page.locator('#panel .cap-detail');
+  const filter = page.locator('#panel input[placeholder^="篩選"]');
+  await filter.fill('tcp.flags.fin == 1');
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 2 個');
+  const fin = list.locator('.cap-row', { hasText: /\d+ → 80 \[FIN, ACK\] Seq=1 Ack=1461 Win=64240 Len=0/ }).first();
+  await expect(fin).toBeVisible();
+  await expect(list.locator('.cap-row', { hasText: /80 → \d+ \[FIN, ACK\] Seq=1461 Ack=2 Win=64240 Len=0/ }).first()).toBeVisible();
+  await fin.click();
+  await expect(det).toContainText('FIN, ACK（這一端沒有資料要送了，結束連線');
+  await expect(det).toContainText('1 / 1461（相對值）');
+  expect(await scan(page, '#panel', 'PC・封包擷取（FIN）')).toEqual([]);
+
+  // BIG-IP：成員全部離線。它先收下連線（三向交握），才發現沒有成員可以接 → RST
+  await open(page, 'l152');
+  await page.evaluate(() => {
+    const app = window.linkup;
+    for (const m of app.state.devices.lb.ltm.pools[0].members) m.state = 'offline';
+    app.changed();
+    app.settleNow();
+  });
+  await pick(page, 'pc', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'nc -zv 10.0.20.100 80');
+  await expect(out(page)).toContainText('Connection to 10.0.20.100 (10.0.20.100) 80 port [tcp/*] succeeded!');
+  await expect(out(page)).toContainText('nc -z 只看三向交握有沒有完成，所以它說成功');
+  await expect(page.locator('.cl', { hasText: 'BIG-IP 先收下連線（還沒挑成員），回覆 TCP SYN-ACK' })).toBeVisible();
+  await expect(page.locator('.cl', { hasText: '三向交握已經完成，BIG-IP 把這條連線重設：回覆 TCP RST' })).toBeVisible();
+  await expect(page.locator('.cl', { hasText: '收到 10.0.20.100 的 RST：連線剛建立就被重設 (Connection reset by peer)' })).toBeVisible();
+  // 封包檢視：這個 RST 是交握之後的
+  await page.locator('.cl.has-frame').last().click();
+  await expect(page.locator('.popover.frame')).toContainText('旗標 RST + ACK：三向交握已經完成，連線剛建立就被對方重設');
+  await page.keyboard.press('Escape');
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'clear', 'telnet 10.0.20.100 80', 'curl http://10.0.20.100/');
+  await expect(out(page)).toContainText('Connected to 10.0.20.100.');
+  await expect(out(page)).toContainText('Connection closed by foreign host.');
+  await expect(out(page)).toContainText('curl: (56) Recv failure: Connection reset by peer');
+  expect(await scan(page, '#panel', '使用者 PC・終端機（Connection reset by peer）')).toEqual([]);
+  await pick(page, 'pc', '封包擷取');
+  await page.locator('#panel input[placeholder^="篩選"]').fill('tcp.flags.reset == 1');
+  const rst = page.locator('#panel .cap-list .cap-row', { hasText: /80 → \d+ \[RST, ACK\] Seq=1 Ack=1 Win=0 Len=0/ }).first();
+  await expect(rst).toBeVisible();
+  await rst.click();
+  await expect(page.locator('#panel .cap-detail')).toContainText('RST, ACK（連線剛建立就被對方重設：三向交握已經完成');
+  expect(await scan(page, '#panel', '使用者 PC・封包擷取（RST）')).toEqual([]);
+});

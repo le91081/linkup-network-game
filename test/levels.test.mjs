@@ -2320,7 +2320,7 @@ console.log('\n容器：連接埠發佈、只綁 127.0.0.1、埠對錯、停止�
   const s = lv.setup(); settle(s);
   const d = s.devices.dk, tcp = (port) => sim.transact(s, 'pc', { proto: 'tcp', dst: parseIp('10.0.50.20'), dport: port });
   const w = tcp(8080), g = tcp(3000), m = tcp(3306), x = tcp(9000);
-  ok(!w.ok && /連線被重設/.test(w.reason) && /聽的是 80/.test(w.reason), '-p 8080:8080 但 nginx 聽 80：連得上主機，馬上被重設');
+  ok(!w.ok && w.rst && sim.connErrno(w, 'pc') === 'refused' && /連線被拒絕/.test(w.reason) && /聽的是 80/.test(w.reason), '-p 8080:8080 但 nginx 聽 80：封包被轉進容器，那個埠沒有程式在聽，回 RST（Connection refused）');
   ok(!g.ok && /127\.0\.0\.1/.test(g.reason), '-p 127.0.0.1:3000:3000：別台連不進來');
   ok(m.ok, '資料庫發佈在 0.0.0.0:3306：從辦公室就連得到（弱點）');
   ok(!x.ok && /沒有在/.test(x.reason), '沒有發佈的埠：主機沒有在聽');
@@ -12048,8 +12048,8 @@ console.log('\nIPv6 的 MTU：路由器不分段、Packet Too Big、來源分段
   const t1 = transact6(s, 'pc2', globalIp6(D.pc1), { proto: 'tcp', dport: 5201 });
   const T = captureOf(s, 'pc1').frames.filter((f) => f.proto === 'tcp').map(infoOf);
   ok(t1.ok && t1.mss === 1340 && /Path MTU Discovery：.* 記下往 .* 的路徑 MTU 是 1400，改送 1400 位元組的區段再試一次/.test(text(t1)) && t1.l3.map((x) => x.dev).join() === 'r2,r1'
-    && T.length === 5 && /\[SYN\] Seq=0 Win=64240 Len=0 MSS=1440$/.test(T[0]) && /\[SYN, ACK\] .* MSS=1440$/.test(T[1]) && /\[ACK\] Seq=1 Ack=1 Win=64240 Len=0$/.test(T[2]) && / Len=1440$/.test(T[3]) && / Len=1340$/.test(T[4]),
-  'TCP：SYN / SYN-ACK / ACK 之後送出裝滿的區段（1440）→ R1 回 Packet Too Big → 改成 1340 再送（Path MTU Discovery）');
+    && T.length === 8 && /\[FIN, ACK\] Seq=1 Ack=1341 Win=64240 Len=0$/.test(T[5]) && /\[FIN, ACK\] Seq=1341 Ack=2 Win=64240 Len=0$/.test(T[6]) && /\[ACK\] Seq=2 Ack=1342 Win=64240 Len=0$/.test(T[7]) && /\[SYN\] Seq=0 Win=64240 Len=0 MSS=1440$/.test(T[0]) && /\[SYN, ACK\] .* MSS=1440$/.test(T[1]) && /\[ACK\] Seq=1 Ack=1 Win=64240 Len=0$/.test(T[2]) && / Len=1440$/.test(T[3]) && / Len=1340$/.test(T[4]),
+  'TCP：SYN / SYN-ACK / ACK 之後送出裝滿的區段（1440）→ R1 回 Packet Too Big → 改成 1340 再送（Path MTU Discovery）；最後是 FIN, ACK → FIN, ACK → ACK');
   const tcpB = frameBytes(captureOf(s, 'pc1').frames.filter((f) => f.proto === 'tcp')[4]);
   ok(tcpB.length === 1414 && tcpB[20] === 6 && tcpB[67] === 0x10 && ck6(tcpB, 6, tcpB.slice(54)) === 0xffff, '匯出 pcap：資料區段是 20 個位元組的 TCP 標頭（ACK）加上 1340 個位元組的資料');
   const t2 = transact6(s, 'pc2', globalIp6(D.pc1), { proto: 'tcp', dport: 5201 });
@@ -12281,6 +12281,134 @@ console.log('\nTCP 連不上的原因：RST 是真的封包、Linux 的 errno（
     const w2 = transact6(s, 'pc1', d6, { proto: 'tcp', dport: 8081 });
     ok(!w2.ok && !w2.rst && !w2.closed && w2.rstLost && w2.phase === 'reply' && w2.failDev === 'r1' && connErrno(w2, 'pc1', true) === 'timeout' && /它回了 RST，但是 RST 沒有回到 PC-1/.test(w2.reason),
       'IPv6：回程的 ACL 擋掉 RST，PC 什麼都沒收到（逾時）');
+  }
+}
+
+console.log('\nTCP 的結束與重設：FIN, ACK → FIN, ACK → ACK 是真的封包；BIG-IP 沒有成員先交握再 RST；pcap 的序號分方向');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { transact, connErrno, sessionRows, closeFlow, recompute } = sim;
+  const { transact6, globalIp6 } = await import('../src/engine/sim6.js');
+  const { setCapture, captureOf, infoOf, frameLen, displayFilter, tcpFlagNote } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { remoteOpen, remoteClose } = await import('../src/engine/remote.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mkCli = (st) => (id) => { const S = iosSession(() => st.devices[id], () => st); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  const u32 =(b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+  const tcpOf = (st, id) => captureOf(st, id).frames.filter((f) => f.proto === 'tcp');
+  const recap = (st, id) => { setCapture(st, id, false); setCapture(st, id, true); };
+
+  // ── 18-4：PC — R1 — 伺服器（80 開著）──
+  {
+    const s = fresh('l176'), r1 = mkCli(s)('r1'), srv = parseIp('10.2.2.80');
+    r1('enable');
+    setCapture(s, 'pc', true);
+    const a = transact(s, 'pc', { proto: 'tcp', dst: srv, dport: 80 });
+    const cap = tcpOf(s, 'pc'), P = cap[0].sport, info = cap.map(infoOf);
+    ok(a.ok && a.mss === 1460 && cap.length === 7 && info[3] === `80 → ${P} [ACK] Seq=1 Ack=1 Win=64240 Len=1460  [DF]`
+      && info[4] === `${P} → 80 [FIN, ACK] Seq=1 Ack=1461 Win=64240 Len=0` && info[5] === `80 → ${P} [FIN, ACK] Seq=1461 Ack=2 Win=64240 Len=0` && info[6] === `${P} → 80 [ACK] Seq=2 Ack=1462 Win=64240 Len=0`
+      && cap.slice(4).every((f) => frameLen(f) === 66) && cap[5].ttl === 63,
+      '連線做完就關掉：擷取裡多了 FIN, ACK → FIN, ACK → ACK，序號接在 1460 個位元組的資料後面');
+    ok(!a.hops.some((h) => h.fin) && a.hops.filter((h) => h.proto === 'tcp' && h.ack && !h.bulk).length === 4 && a.log.filter((l) => /^連線結束：FIN, ACK → FIN, ACK → ACK/.test(l.text)).length === 1 && a.log[a.log.length - 1].dev === 'pc',
+      '動畫不播這三個封包（交握的 ACK 還是只有一趟），追蹤紀錄最後多一行「連線結束」');
+    const B = cap.map(frameBytes), at = 14 + 20, fl = (b) => b[at + 13], sq = (b) => u32(b, at + 4), ak = (b) => u32(b, at + 8);
+    ok(fl(B[0]) === 0x02 && sq(B[0]) === 1000 && ak(B[0]) === 0 && fl(B[1]) === 0x12 && sq(B[1]) === 2000 && ak(B[1]) === 1001 && fl(B[2]) === 0x10 && sq(B[2]) === 1001 && ak(B[2]) === 2001 && sq(B[3]) === 2001 && ak(B[3]) === 1001,
+      'pcap 的序號分方向：SYN 1000 / 0、SYN-ACK 2000 / 1001、ACK 1001 / 2001、伺服器的資料 2001 / 1001');
+    ok(fl(B[4]) === 0x11 && sq(B[4]) === 1001 && ak(B[4]) === 3461 && fl(B[5]) === 0x11 && sq(B[5]) === 3461 && ak(B[5]) === 1002 && fl(B[6]) === 0x10 && sq(B[6]) === 1002 && ak(B[6]) === 3462,
+      'pcap：FIN 的旗標 0x11（FIN + ACK），序號 1001 / 3461、3461 / 1002，最後的 ACK 1002 / 3462');
+    const n = (q) => captureOf(s, 'pc').frames.filter(displayFilter(q).fn).length;
+    ok(n('tcp.flags.fin == 1') === 2 && n('tcp.flags.fin') === 2 && n('tcp && tcp.flags.fin == 0') === 5 && n('tcp.flags.syn == 1') === 2 && /^FIN, ACK（這一端沒有資料要送了/.test(tcpFlagNote(cap[4])) && tcpFlagNote(cap[6]) === 'ACK',
+      '顯示篩選 tcp.flags.fin == 1：兩個方向各一個；細節裡的旗標是 FIN, ACK');
+    ok(/20 permit ip any any \(4 matches\)/.test(r1('show access-lists')), 'R1 的 ACL：一條連線從 PC 過來的封包有四個（SYN、ACK、FIN、ACK），命中次數是 4');
+    // 送資料的方向反過來、不送資料
+    recap(s, 'pc');
+    const up = transact(s, 'pc', { proto: 'tcp', dst: srv, dport: 80, bulk: 'up' }), U = tcpOf(s, 'pc').map(infoOf);
+    recap(s, 'pc');
+    const nb = transact(s, 'pc', { proto: 'tcp', dst: srv, dport: 80, bulk: false }), N = tcpOf(s, 'pc').map(infoOf);
+    ok(up.ok && / \[FIN, ACK\] Seq=1461 Ack=1 /.test(U[4]) && / \[FIN, ACK\] Seq=1 Ack=1462 /.test(U[5]) && / \[ACK\] Seq=1462 Ack=2 /.test(U[6])
+      && nb.ok && N.length === 6 && / \[FIN, ACK\] Seq=1 Ack=1 /.test(N[3]) && / \[FIN, ACK\] Seq=1 Ack=2 /.test(N[4]) && / \[ACK\] Seq=2 Ack=2 /.test(N[5]),
+      '用戶端送資料（bulk: up）：FIN 的序號是 1461；不送資料：1 / 1、1 / 2、2 / 2');
+    // 不留紀錄的測試（目標的檢查）：不送 FIN、不進擷取
+    recap(s, 'pc');
+    const q = transact(s, 'pc', { proto: 'tcp', dst: srv, dport: 80, quiet: true });
+    ok(q.ok && tcpOf(s, 'pc').length === 0 && !q.log.some((l) => /連線結束/.test(l.text)), 'quiet 的測試不送 FIN，也不進擷取');
+    // SSH 登入 R1 再離開：FIN 也是真的封包
+    recap(s, 'pc');
+    const o = remoteOpen(s, 'pc', 'ssh', parseIp('10.1.1.1'), 'admin');
+    const before = tcpOf(s, 'pc').length;
+    remoteClose(s, o.conn);
+    const S = tcpOf(s, 'pc').map(infoOf);
+    ok(o.ok && before === 3 && S.length === 6 && new RegExp(`^${o.conn.sport} → 22 \\[FIN, ACK\\] Seq=1 Ack=1 `).test(S[3]) && new RegExp(`^22 → ${o.conn.sport} \\[FIN, ACK\\] Seq=1 Ack=2 `).test(S[4]) && / \[ACK\] Seq=2 Ack=2 /.test(S[5]),
+      'SSH 連線結束（remoteClose）：用戶端的 FIN, ACK、R1 的 FIN, ACK、最後的 ACK 都在擷取裡');
+  }
+
+  // ── 路由器的 NAT 與防火牆的連線表：看到 FIN 才標成關閉中 ──
+  {
+    const s = fresh('l16'), web = parseIp('93.184.216.34'), row = (st, id, dport) => sessionRows(st, st.devices[id]).find((e) => e.proto === 'tcp' && e.dport === dport);
+    const a = transact(s, 'pc-1', { proto: 'tcp', dst: web, dport: 80 }), k = transact(s, 'pc-1', { proto: 'tcp', dst: web, dport: 443, keep: 'cK' });
+    ok(a.ok && row(s, 'rt', 80).st === 'fin' && row(s, 'rt', 80).ttl === 60 && k.ok && row(s, 'rt', 443).st === 'est' && row(s, 'rt', 443).ttl === 86400,
+      'NAT 路由器：做完的連線看到 FIN，轉換紀錄剩 60 秒；保持的連線還是「已建立」（24 小時）');
+    setCapture(s, 'pc-1', true);
+    closeFlow(s, 'cK', { from: 'pc-1', to: k.responder, src: k.srcIp, sport: k.sport, dst: web, dport: 443 });
+    const F = tcpOf(s, 'pc-1'), fb = frameBytes(F[1]);
+    ok(row(s, 'rt', 443).st === 'fin' && F.length === 3 && F[0].fin && F[1].fin && F[1].reply && !F[2].fin && fmtIp(F[1].src) === '93.184.216.34' && fmtIp(F[1].dst) === '192.168.10.100' && fb[14 + 20 + 13] === 0x11,
+      '保持的連線結束（closeFlow）：FIN 經過 NAT 走到對方、對方的 FIN, ACK 還原成內部位址回來，轉換紀錄變成關閉中');
+    // 沒有給兩端的資料（設備那一端因為閒置把登入切斷）：只把紀錄標成關閉中，沒有封包
+    const k2 = transact(s, 'pc-1', { proto: 'tcp', dst: web, dport: 443, keep: 'cL' });
+    recap(s, 'pc-1');
+    closeFlow(s, 'cL');
+    ok(k2.ok && sessionRows(s, s.devices.rt).filter((e) => e.cid === 'cL').every((e) => e.st === 'fin') && tcpOf(s, 'pc-1').length === 0, 'closeFlow 沒有給兩端的資料：只標成關閉中，不送封包');
+
+    // FortiGate：FIN 過不去（中間的交換器關機了），連線表那一筆還是「已建立」，要等閒置逾時
+    const f = fresh('l09'), dmz = parseIp('172.16.1.10');
+    const d = transact(f, 'pc-1', { proto: 'tcp', dst: dmz, dport: 443 }), d1 = row(f, 'fw', 443), kk = transact(f, 'pc-1', { proto: 'tcp', dst: dmz, dport: 443, keep: 'cF' });
+    const rowK = () => sessionRows(f, f.devices.fw).find((e) => e.cid === 'cF');
+    ok(d.ok && d1.st === 'fin' && d1.ttl === 120 && kk.ok && rowK().st === 'est', 'FortiGate：做完的連線是關閉中（120 秒），保持的連線是已建立');
+    f.down = { ...(f.down || {}), sw: true };
+    recompute(f);
+    closeFlow(f, 'cF', { from: 'pc-1', to: kk.responder, src: kk.srcIp, sport: kk.sport, dst: dmz, dport: 443 });
+    ok(rowK().st === 'est' && rowK().ttl === 3600, 'FIN 到不了防火牆（交換器關機）：那一筆還是已建立，要等 3600 秒的閒置逾時');
+  }
+
+  // ── BIG-IP：virtual server 沒有可用的成員 —— 先完成三向交握，再把連線重設 ──
+  {
+    const s = fresh('l152'), r1 = mkCli(s)('r1'), vip = parseIp('10.0.20.100');
+    for (const m of s.devices.lb.ltm.pools[0].members) m.state = 'offline';
+    settle(s);
+    setCapture(s, 'pc', true);
+    const a = transact(s, 'pc', { proto: 'tcp', dst: vip, dport: 80 });
+    const cap = tcpOf(s, 'pc'), P = cap[0].sport, info = cap.map(infoOf), rb = frameBytes(cap[3]);
+    ok(!a.ok && a.reset && !a.rst && connErrno(a, 'pc') === 'reset' && a.responder === 'lb' && a.failDev === 'lb' && a.rttl === 254 && /沒有可用的成員，連線被重設/.test(a.reason),
+      '成員都離線：結果是 reset（Connection reset by peer），不是 Connection refused');
+    ok(cap.length === 4 && info[1] === `80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && info[2] === `${P} → 80 [ACK] Seq=1 Ack=1 Win=64240 Len=0` && info[3] === `80 → ${P} [RST, ACK] Seq=1 Ack=1 Win=0 Len=0`
+      && rb[14 + 20 + 13] === 0x14 && u32(rb, 14 + 20 + 4) === 2001 && u32(rb, 14 + 20 + 8) === 1001 && /^RST, ACK（連線剛建立就被對方重設/.test(tcpFlagNote(cap[3])),
+      '擷取：SYN → SYN, ACK → ACK → RST, ACK（pcap 的序號 2001、確認號 1001：三向交握已經完成）');
+    const L = a.log.map((l) => l.text), at = (re) => L.findIndex((t) => re.test(t));
+    ok(at(/BIG-IP 先收下連線（還沒挑成員），回覆 TCP SYN-ACK/) >= 0 && at(/BIG-IP 先收下連線/) < at(/送出 TCP ACK → 埠 80/) && at(/送出 TCP ACK → 埠 80/) < at(/沒有可用的成員，連線被重設/) && at(/沒有可用的成員，連線被重設/) < at(/三向交握已經完成，BIG-IP 把這條連線重設：回覆 TCP RST/)
+      && at(/收到 10\.0\.20\.100 的 RST：連線剛建立就被重設 \(Connection reset by peer\)/) === L.length - 1 && L.filter((t) => /沒有可用的成員/.test(t)).length === 1 && a.hops.some((h) => h.rst && h.reply),
+      '追蹤紀錄的順序：BIG-IP 回 SYN-ACK → PC 的 ACK → 沒有成員 → 回 RST → PC 收到 RST');
+    // SYN-ACK 回不來（R1 伺服器那一側的介面擋掉 VIP 送出來的封包）：PC 什麼都沒收到
+    r1('enable', 'configure terminal', 'ip access-list extended NOVIP', 'deny tcp host 10.0.20.100 any', 'permit ip any any', 'interface GigabitEthernet0/0/1', 'ip access-group NOVIP in', 'no ip unreachables', 'end');
+    recap(s, 'pc');
+    const b = transact(s, 'pc', { proto: 'tcp', dst: vip, dport: 80 });
+    ok(!b.ok && !b.reset && b.rstLost && b.phase === 'reply' && b.failDev === 'r1' && connErrno(b, 'pc') === 'timeout' && tcpOf(s, 'pc').length === 1 && /BIG-IP 回的 SYN-ACK 沒有回到 使用者 PC/.test(b.reason),
+      'BIG-IP 回的 SYN-ACK 被 R1 的 ACL 擋掉：PC 只送出一個 SYN，什麼都沒收到（逾時）');
+  }
+
+  // ── IPv6：FIN 的訊框與 pcap ──
+  {
+    const s = fresh('l35'), d6 = globalIp6(s.devices.pc2);
+    setCapture(s, 'pc1', true);
+    const a = transact6(s, 'pc1', d6, { proto: 'tcp', dport: 5201, bulk: false });
+    const cap = tcpOf(s, 'pc1'), info = cap.map(infoOf), b3 = frameBytes(cap[3]), b4 = frameBytes(cap[4]), at = 14 + 40;
+    ok(a.ok && cap.length === 6 && / \[FIN, ACK\] Seq=1 Ack=1 Win=64240 Len=0$/.test(info[3]) && / \[FIN, ACK\] Seq=1 Ack=2 Win=64240 Len=0$/.test(info[4]) && / \[ACK\] Seq=2 Ack=2 Win=64240 Len=0$/.test(info[5])
+      && frameLen(cap[3]) === 74 && b3[at + 13] === 0x11 && u32(b3, at + 4) === 1001 && u32(b3, at + 8) === 2002 && b4[at + 13] === 0x11 && u32(b4, at + 4) === 2002 && u32(b4, at + 8) === 1002
+      && !a.hops.some((h) => h.fin) && a.log.some((l) => /^連線結束：FIN, ACK → FIN, ACK → ACK/.test(l.text)),
+      'IPv6：FIN, ACK → FIN, ACK → ACK（74 個位元組，旗標 0x11，序號 1001 / 2002、2002 / 1002）');
   }
 }
 

@@ -91,7 +91,10 @@ export const ICMP6_TYPE = { unreach: 1, toobig: 2, timex: 3, echo: 128, reply: 1
 export const ICMP_UNREACH = { 0: 'Network unreachable', 1: 'Host unreachable', 3: 'Port unreachable', 4: 'Fragmentation needed', 13: 'Communication administratively filtered' };
 /** ICMPv6 Destination Unreachable 的 code（Wireshark 的寫法） */
 export const ICMP6_UNREACH = { 0: 'no route to destination', 1: 'Administratively prohibited', 3: 'Address unreachable', 4: 'Port unreachable' };
-const flags = (f) => (f.proto !== 'tcp' ? '' : f.rst ? '[RST, ACK]' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
+/** 封包細節裡 TCP 旗標那一行（含說明）。RST 有 seq：三向交握已經完成才被重設的；沒有：SYN 直接被拒絕 */
+export const tcpFlagNote = (f) => (f.rst ? (f.seq != null ? 'RST, ACK（連線剛建立就被對方重設：三向交握已經完成，用戶端看到的是 Connection reset by peer）' : 'RST, ACK（那個埠不接受連線：對方的核心直接重設，用戶端看到的是 Connection refused）')
+  : f.fin ? 'FIN, ACK（這一端沒有資料要送了，結束連線：對方也回一個 FIN, ACK，最後再一個 ACK）' : f.data ? 'PSH, ACK' : f.ack ? 'ACK' : f.reply ? 'SYN, ACK' : 'SYN');
+const flags = (f) => (f.proto !== 'tcp' ? '' : f.rst ? '[RST, ACK]' : f.fin ? '[FIN, ACK]' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
 const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK' };
 
 /** LACP 的狀態旗標，照 Wireshark 的寫法：Activity、Timeout（F = 每秒送）、Aggregation、Synchronization、Collecting、Distributing */
@@ -155,8 +158,8 @@ export function infoOf(f) {
     return `${f.sport} → ${f.dport} [PSH, ACK] Len=${payload(f, 66)}`;
   }
   if (f.proto === 'tcp' && f.bulk) return `${f.sport} → ${f.dport} [ACK] Seq=1 Ack=1 Win=64240 Len=${payload(f, f.v6 ? 74 : 54)}${f.df ? '  [DF]' : ''}`;
-  if (f.proto === 'tcp' && f.rst) return `${f.sport} → ${f.dport} [RST, ACK] Seq=1 Ack=1 Win=0 Len=0`;
-  if (f.proto === 'tcp') return `${f.sport} → ${f.dport} ${flags(f)} Seq=${f.ack ? 1 : 0}${f.ack || f.reply ? ' Ack=1' : ''} Win=64240 Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
+  if (f.proto === 'tcp' && f.rst) return `${f.sport} → ${f.dport} [RST, ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=0 Len=0`;
+  if (f.proto === 'tcp') return `${f.sport} → ${f.dport} ${flags(f)} Seq=${f.seq ?? (f.ack ? 1 : 0)}${f.ack || f.reply ? ` Ack=${f.ackno ?? 1}` : ''} Win=64240 Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
   if (name === 'DNS') return f.reply ? 'Standard query response A' : 'Standard query A';
   if (name === 'TFTP') return f.data && f.data.kind === 'tftp' ? `${f.data.op === 'RRQ' ? 'Read' : 'Write'} Request, File: ${f.data.file}, Transfer type: octet` : 'Acknowledgement, Block: 1';
   if (name === 'SNMP') return snmpInfo(f);
@@ -695,6 +698,7 @@ export function bpf(text) {
 /** TCP 的旗標（擷取到的訊框）：SYN 與 SYN-ACK 有 SYN；除了第一個 SYN 以外都有 ACK；對 SYN 回的 RST 是 RST + ACK；帶資料的是 PSH + ACK */
 const TCP_FLAG = {
   syn: (f) => !f.rst && !f.ack && !f.data && !f.bulk,
+  fin: (f) => !!f.fin,
   ack: (f) => !!(f.rst || f.ack || f.reply || f.data || f.bulk),
   reset: (f) => !!f.rst,
   push: (f) => !!f.data,
@@ -720,8 +724,8 @@ export function displayFilter(text) {
       if ((k === 'tcp.port' || k === 'udp.port') && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && (f.sport === +v || f.dport === +v));
       // tcp.dstport / tcp.srcport / udp.dstport / udp.srcport；ip.ttl == 1、ipv6.hlim == 1（traceroute 的探測封包）
       if (/^(tcp|udp)\.(dst|src)port$/.test(k) && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && (k.includes('dst') ? f.dport : f.sport) === +v);
-      // tcp.flags.syn / ack / reset / push == 1（或 0）：只看 SYN、只看被拒絕的連線（RST）…
-      if (/^tcp\.flags\.(syn|ack|reset|push)$/.test(k) && /^[01]$/.test(v)) { const bit = TCP_FLAG[k.slice(10)]; return wrap((f) => f.proto === 'tcp' && bit(f) === (v === '1')); }
+      // tcp.flags.syn / ack / reset / push / fin == 1（或 0）：只看 SYN、只看被拒絕的連線（RST）、只看連線的結束（FIN）…
+      if (/^tcp\.flags\.(syn|ack|reset|push|fin)$/.test(k) && /^[01]$/.test(v)) { const bit = TCP_FLAG[k.slice(10)]; return wrap((f) => f.proto === 'tcp' && bit(f) === (v === '1')); }
       if (k === 'ip.ttl' && /^\d+$/.test(v)) return wrap((f) => !isL2Frame(f) && !f.v6 && f.ttl === +v);
       if (k === 'ipv6.hlim' && /^\d+$/.test(v)) return wrap((f) => !!f.v6 && f.hl === +v);
       const ip6 = k.startsWith('ipv6.') && parseIp6(v) != null ? fmtIp6(parseIp6(v)) : null;
@@ -740,7 +744,7 @@ export function displayFilter(text) {
       lldp: 'LLDP', dtp: 'DTP', lacp: 'LACP', udld: 'UDLD', vtp: 'VTP', ospf: 'OSPF', eigrp: 'EIGRP', vrrp: 'VRRP', hsrp: 'HSRP', glbp: 'GLBP', pim: 'PIMv2', igmp: 'IGMPv2',
       ntp: 'NTP', snmp: 'SNMP', syslog: 'Syslog', gre: 'GRE', ftp: 'FTP', tftp: 'TFTP', radius: 'RADIUS', isakmp: 'ISAKMP' };
     if (t === 'rip') return wrap((f) => !!f.rip);
-    if (/^tcp\.flags\.(syn|ack|reset|push)$/.test(t)) { const bit = TCP_FLAG[t.slice(10)]; return wrap((f) => f.proto === 'tcp' && bit(f)); } // 只寫欄位名稱：這個旗標有設
+    if (/^tcp\.flags\.(syn|ack|reset|push|fin)$/.test(t)) { const bit = TCP_FLAG[t.slice(10)]; return wrap((f) => f.proto === 'tcp' && bit(f)); } // 只寫欄位名稱：這個旗標有設
     if (t === 'ip') return wrap((f) => !isL2Frame(f) && !f.v6);
     if (t === 'ipv6') return wrap((f) => !!f.v6);
     if (t === 'ipv6.fraghdr') return wrap((f) => !!f.frag6); // 來源切開的 IPv6 封包（帶著 Fragment 標頭）
@@ -796,7 +800,7 @@ function sniff(state, devId, pid, dir, f) {
   else if (f.v6) {
     const m = f.icmp6, e6 = (ip, port) => (f.proto === 'tcp' || f.proto === 'udp' ? `${ip}.${port}` : ip);
     const what = m ? (m.type === 'ns' ? `icmp6: neighbor sol: who has ${m.target}` : m.type === 'na' ? `icmp6: neighbor adv: tgt is ${m.target}` : m.type === 'ra' ? 'icmp6: router advertisement' : m.type === 'unreach' ? `icmp6: ${(m.orig || {}).dst6} unreachable ${{ 0: 'route', 1: 'prohibited', 3: 'address', 4: 'port' }[m.code] || 'code ' + m.code}` : m.type === 'timex' ? `icmp6: time exceed in-transit for ${(m.orig || {}).dst6}` : m.type === 'toobig' ? `icmp6: too big ${m.mtu}` : `icmp6: echo ${m.type === 'reply' ? 'reply' : 'request'} seq ${m.seq || 1}`)
-      : f.proto === 'tcp' ? (f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : `${f.proto} ${Math.max(0, (f.len || 48) - 48)}`;
+      : f.proto === 'tcp' ? (f.fin ? 'fin 1 ack 1' : f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : `${f.proto} ${Math.max(0, (f.len || 48) - 48)}`;
     body = `${e6(f.src6, f.sport)} -> ${e6(f.dst6, f.dport)}: ${f.frag6 && f.frag6.more ? `frag (0x${f.frag6.id.toString(16).padStart(8, '0')}:${f.len - 48}@${f.frag6.off}+)` : what}`;
   } else {
     const q = f.inner || {};
@@ -804,7 +808,7 @@ function sniff(state, devId, pid, dir, f) {
       : f.proto === 'icmp' && f.icmpErr === 'unreach' && f.code === 3 ? `icmp: ${q.dst != null ? fmtIp(q.dst) : ''} udp port ${q.dport} unreachable`
       : f.proto === 'icmp' && f.icmpErr === 'unreach' ? `icmp: ${f.code === 0 ? 'net' : 'host'} ${q.dst != null ? fmtIp(q.dst) : ''} unreachable${f.code === 13 ? ' - admin prohibited filter' : ''}`
       : f.proto === 'icmp' && f.icmpErr ? `icmp: ${q.dst != null ? fmtIp(q.dst) : ''} unreachable - need to frag (mtu ${f.mtu})`
-      : f.proto === 'icmp' ? `icmp: echo ${f.reply ? 'reply' : 'request'}` : f.proto === 'tcp' ? (f.data ? 'psh 1 ack 1' : f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : f.proto === 'udp' ? `udp ${frameLen(f) - 42}` : f.proto;
+      : f.proto === 'icmp' ? `icmp: echo ${f.reply ? 'reply' : 'request'}` : f.proto === 'tcp' ? (f.rst ? 'rst 1 ack 1' : f.fin ? 'fin 1 ack 1' : f.data ? 'psh 1 ack 1' : f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : f.proto === 'udp' ? `udp ${frameLen(f) - 42}` : f.proto;
     body = `${ep(f.src, f.sport)} -> ${ep(f.dst, f.dport)}: ${what}`;
   }
   consoleLine(state, devId, s.level >= 4 ? `${t} ${name} ${dir} ${body}` : `${t} ${body}`);

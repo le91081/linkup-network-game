@@ -62,9 +62,50 @@ export function flowSend(state, fromId, flow) {
   return done({ ok: true });
 }
 
-/** 連線結束 (FIN)：連線表裡的項目進入關閉中的狀態，很快就會被清掉 */
-export function closeFlow(state, cid) {
-  for (const list of Object.values((state.dyn && state.dyn.ct) || {})) for (const e of list) if (e.cid === cid) { e.st = 'fin'; e.t = state.clock; }
+/**
+ * 連線結束：用戶端的 FIN, ACK → 對方的 FIN, ACK → 用戶端的 ACK。三個都是真的封包 —— 擷取、計數器、ACL 的命中次數都算，
+ * 路上有連線紀錄的設備（NAT、防火牆）看到 FIN 才把那一筆標成關閉中；FIN 過不去的話，那一筆要等閒置逾時才會清掉。
+ * 動畫與追蹤紀錄不播這三個封包，只留一行說明。
+ * o = { from, to, fwd: 用戶端送出去的位址與埠（還沒被 NAT 改過）, back: 對方看到的這條連線（回程用）, sent / got: 用戶端送了 / 收了多少位元組的資料 }
+ */
+function tcpClose(state, ctx, o) {
+  if (QUIET) return { ok: true };
+  const sub = { ...ctx, log: [], hops: [], l3: [] };
+  const sent = o.sent || 0, got = o.got || 0, note = (text) => ctx.log.push({ dev: o.from, kind: 'info', text });
+  const fin = { proto: 'tcp', ...o.fwd, reply: false, ack: true, fin: true, seq: 1 + sent, ackno: 1 + got };
+  const a = forward(state, sub, o.from, fin);
+  if (!a.ok || a.dev !== o.to) {
+    note(`連線結束：${state.devices[o.from].name} 送出的 FIN 沒有到對方（${a.ok ? `被送到 ${state.devices[a.dev].name}` : a.reason}）。路上的 NAT / 連線表沒看到 FIN，這條連線的紀錄要等閒置逾時才會清掉`);
+    return { ok: false };
+  }
+  const back = { proto: 'tcp', ...o.back, reply: true, ack: true, fin: true, seq: 1 + got, ackno: 2 + sent };
+  const b = forward(state, sub, o.to, back);
+  if (!b.ok || b.dev !== o.from) {
+    note(`連線結束：${state.devices[o.from].name} 的 FIN 送到了，對方回的 FIN, ACK 沒有回來（${b.ok ? `被送到 ${state.devices[b.dev].name}` : b.reason}）`);
+    return { ok: false };
+  }
+  forward(state, sub, o.from, { proto: 'tcp', ...o.fwd, reply: false, ack: true, seq: 2 + sent, ackno: 2 + got });
+  note('連線結束：FIN, ACK → FIN, ACK → ACK（這三個封包不播動畫，封包擷取裡看得到）。路上的 NAT 與連線表看到 FIN，把這條連線標成關閉中');
+  return { ok: true };
+}
+
+/**
+ * 長時間保持的連線（SSH / Telnet）結束。flow：{ from, to, src, sport, dst, dport } —— 有給的話 FIN 是真的封包（用戶端先送），
+ * 路上看到 FIN 的設備把連線紀錄標成關閉中；沒有給（設備那一端因為閒置把登入切斷）就直接把這條連線的紀錄標成關閉中
+ */
+export function closeFlow(state, cid, flow) {
+  const mark = () => { for (const list of Object.values((state.dyn && state.dyn.ct) || {})) for (const e of list) if (e.cid === cid) { e.st = 'fin'; e.t = state.clock; } };
+  if (!flow || QUIET || !state.devices[flow.from] || !state.devices[flow.to]) return mark();
+  const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid };
+  // 第一個 FIN 走過去之後才知道對方看到的位址與埠（路上的 NAT 會改）
+  const fwd = { src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, ttl: initTtl(state.devices[flow.from]) };
+  const fin = { proto: 'tcp', ...fwd, reply: false, ack: true, fin: true, seq: 1, ackno: 1 };
+  const a = forward(state, ctx, flow.from, fin);
+  if (!a.ok || a.dev !== flow.to) return;
+  const back = { proto: 'tcp', src: fin.dst, dst: fin.src, sport: fin.dport, dport: fin.sport, ttl: initTtl(state.devices[a.dev], fin.dst), reply: true, ack: true, fin: true, seq: 1, ackno: 2 };
+  const b = forward(state, ctx, a.dev, back);
+  if (!b.ok || b.dev !== flow.from) return;
+  forward(state, ctx, flow.from, { proto: 'tcp', ...fwd, reply: false, ack: true, seq: 2, ackno: 2 });
 }
 
 /**
@@ -131,7 +172,8 @@ function bulkSend(state, ctx, o, mss) {
 /** 訪客入口：還沒同意的 Wi-Fi 用戶端只能連入口網頁與認證前允許的位址 */
 import { portalGate } from '../portal.js';
 function transactInner(state, fromId, spec) {
-  const ctx = { ct: {}, log: [], hops: [], l3: [], cid: spec.keep || null, vrf: spec.vrf || '', vrfDev: fromId };
+  // vsLater：負載平衡器沒有成員可以接 TCP 連線時，原因等它交握完、回 RST 的那一步才寫進追蹤紀錄
+  const ctx = { ct: {}, log: [], hops: [], l3: [], cid: spec.keep || null, vrf: spec.vrf || '', vrfDev: fromId, vsLater: spec.proto === 'tcp' };
   const src = state.devices[fromId];
   const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.deep ? { deep: ctx.deep } : {}), ...(ctx.wfBlock ? { wfBlock: ctx.wfBlock } : {}), ...(ctx.dnsf ? { dnsf: ctx.dnsf } : {}), ...(ctx.mailTag ? { mailTag: ctx.mailTag } : {}), ...(ctx.utm ? { utm: ctx.utm } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}), ...(ctx.rttl != null ? { rttl: ctx.rttl } : {}) });
   let srcIp = spec.srcIp;
@@ -263,6 +305,39 @@ function transactInner(state, fromId, spec) {
     // silent：被第二層的設備默默丟掉，沒有任何回應；failCode：為什麼丟掉（'A' ACL、'H' 問不到下一站的 MAC、'N' 沒有路由）；reset：TCP 連線建立之後馬上被對方重設
     const fc = dropCode(a.reason);
     const res = { ok: false, reason, failDev: a.dev, phase: 'request', ...(a.l2 ? { silent: true } : {}), ...(fc ? { failCode: fc } : {}), ...(a.reset ? { reset: true } : {}) };
+    // 負載平衡器是 full proxy：先和用戶端完成三向交握，才挑成員；沒有成員可以用，就把剛建立的連線重設。SYN-ACK、ACK、RST 都是真的封包：
+    // RST 回得來，用戶端看到的是 Connection reset by peer；SYN-ACK 或 RST 在回程被丟掉，它只能等到逾時
+    if (a.reset && pkt.proto === 'tcp' && state.devices[a.dev].kind === 'lb') {
+      const lb = state.devices[a.dev], view = { src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport }, t0 = initTtl(lb, view.src);
+      const lost = (what, f, phase) => {
+        const why = !f.ok ? f.reason : f.dev !== fromId ? `被送到 ${state.devices[f.dev].name}，不是 ${src.name}` : `來源不是當初連的 ${fmtIp(spec.dst)}，${src.name} 不認得`;
+        delete res.reset;
+        Object.assign(res, { phase, failDev: f.dev, responder: a.dev, rstLost: true, reason: `${a.reason}。但是 ${lb.name} 回的 ${what} 沒有回到 ${src.name}：${why}。${src.name} 什麼都沒收到，只能等到逾時` });
+      };
+      const sa = { proto: 'tcp', ...view, ttl: t0, reply: true };
+      ctx.log.push({ dev: a.dev, kind: 'rx', text: `${lb.name} 先收下連線（還沒挑成員），回覆 ${pktDesc(sa)}` });
+      const b = forward(state, ctx, a.dev, sa);
+      if (!(b.ok && b.dev === fromId && sa.src === spec.dst)) { lost('SYN-ACK', b, 'reply'); return done(res); }
+      const ack = { proto: 'tcp', src: srcIp, dst: spec.dst, sport: sp, dport: spec.dport, ttl: initTtl(src), reply: false, ack: true };
+      ctx.log.push({ dev: fromId, kind: 'tx', text: `收到 SYN-ACK，送出 ${pktDesc(ack)}（三向交握的第三步）` });
+      ctx.vsHold = true;
+      const c = forward(state, ctx, fromId, ack);
+      delete ctx.vsHold;
+      if (!(c.held && c.dev === a.dev)) {
+        delete res.reset;
+        Object.assign(res, { phase: 'ack', failDev: c.dev, responder: a.dev, reason: '三向交握的最後一步 (ACK) 沒有送達：' + c.reason });
+        return done(res);
+      }
+      const rst = { proto: 'tcp', ...view, ttl: t0, reply: true, rst: true, seq: 1, ackno: 1 };
+      ctx.log.push({ dev: a.dev, kind: 'drop', text: a.reason });
+      ctx.log.push({ dev: a.dev, kind: 'rx', text: `三向交握已經完成，${lb.name} 把這條連線重設：回覆 ${pktDesc(rst)}` });
+      const d = forward(state, ctx, a.dev, rst);
+      if (!(d.ok && d.dev === fromId && rst.src === spec.dst)) { lost('RST', d, 'reply'); return done(res); }
+      res.responder = a.dev;
+      ctx.rttl = rst.ttl;
+      ctx.log.push({ dev: fromId, kind: 'drop', text: `收到 ${fmtIp(spec.dst)} 的 RST：連線剛建立就被重設 (Connection reset by peer)` });
+      return done(res);
+    }
     // 路由器丟掉轉送中的封包時回的 ICMP Destination Unreachable：真的送回來了，來源才會知道（ping 的 U、Destination Host Unreachable）
     const un = unreachWould(state, fromId, { ...res, l3: ctx.l3, rxIf: a.rxIf });
     if (un && un.muted) {
@@ -320,7 +395,11 @@ function transactInner(state, fromId, spec) {
       if (!d.ok) return done({ ok: false, reason: d.reason, failDev: d.dev, phase: 'data', responder: a.dev, mss });
       mss = d.mss;
     }
-    if (!spec.keep) for (const l of Object.values(ctx.ct)) for (const e of l) if (e.st === 'est') e.st = 'fin';
+    // 測試用的連線做完就關掉：FIN, ACK → FIN, ACK → ACK 也是真的封包（序號接在資料後面：送了多少位元組，對方就確認到哪裡）
+    if (!spec.keep) {
+      const sent = mss && spec.bulk === 'up' ? mss : 0, got = mss && spec.bulk !== 'up' ? mss : 0;
+      tcpClose(state, ctx, { from: fromId, to: a.dev, fwd: { src: srcIp, dst: spec.dst, sport: sp, dport: spec.dport, ttl: initTtl(src) }, back: { ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0) }, sent, got });
+    }
     return done({ ok: true, responder: a.dev, srcIp, seenSrc, sport: sp, ...(mss ? { mss } : {}) });
   }
   ctx.log.push({ dev: fromId, kind: 'ok', text: '收到回應，連線成功' });

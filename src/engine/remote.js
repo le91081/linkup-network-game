@@ -68,6 +68,8 @@ function grant(state, d, conn) {
 }
 const flowOf = (c, data) => ({ cid: c.cid, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport, data: c.proto === 'ssh' ? { kind: 'enc' } : data, echo: { kind: 'out' } });
 const ui = (c) => `${c.proto}(${c.seen})`;
+// 這條連線的兩端：結束的時候 FIN 是真的封包（closeFlow）
+const ends = (c) => ({ from: c.from, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport });
 
 /**
  * 開始連線：完成 TCP 三向交握。回傳 { ok, reason, res（給動畫用的追蹤結果）, conn }。
@@ -81,12 +83,12 @@ export function remoteOpen(state, fromId, proto, ip, user) {
   const d = state.devices[res.responder];
   const conn = { cid, from: fromId, to: d.id, proto, ip, user: user || '', src: res.srcIp, sport: res.sport, dport, seen: fmtIp(res.seenSrc ?? res.srcIp), tries: 0, authed: false };
   const kind = isIos(d) ? 'ios' : d.kind === 'firewall' ? 'forti' : null;
-  if (!d.mgmt || !kind) { closeFlow(state, cid); return { ok: false, res, reason: `${d.name} 接受了連線，但這個模擬沒有它的命令列可以登入`, refused: true }; }
+  if (!d.mgmt || !kind) { closeFlow(state, cid, ends(conn)); return { ok: false, res, reason: `${d.name} 接受了連線，但這個模擬沒有它的命令列可以登入`, refused: true }; }
   const q = quietLeft(state, d);
-  if (q) { closeFlow(state, cid); return { ok: false, res, reason: `${d.name} 因為登入失敗太多次，正在拒絕所有登入（還要 ${q} 秒）`, refused: true }; }
+  if (q) { closeFlow(state, cid, ends(conn)); return { ok: false, res, reason: `${d.name} 因為登入失敗太多次，正在拒絕所有登入（還要 ${q} 秒）`, refused: true }; }
   const auth = aaaOn(d) ? 'aaa' : vtyMode(d);
   if (proto === 'telnet' && auth === 'line' && !d.mgmt.vtyPass) {
-    closeFlow(state, cid);
+    closeFlow(state, cid, ends(conn));
     return { ok: false, res, noPass: true, reason: `${d.name} 的 line vty 是 login（用線路密碼登入），但還沒有設定密碼。原廠預設就是這樣：一定要先設定，才能遠端登入` };
   }
   if (auth === 'none') { conn.priv = kind === 'ios' ? d.mgmt.vtyPriv ?? 1 : 15; grant(state, d, conn); return { ok: true, res, conn, kind, key: hostKey(d), auth, open: true }; }
@@ -97,7 +99,7 @@ export function remoteOpen(state, fromId, proto, ip, user) {
 export function remoteLogin(state, conn, pass) {
   const d = state.devices[conn.to];
   const sent = flowSend(state, conn.from, flowOf(conn, conn.proto === 'telnet' ? { kind: 'login', user: conn.user, pass } : null));
-  if (!sent.ok) { closeFlow(state, conn.cid); return { ok: false, closed: true, reason: sent.reason }; }
+  if (!sent.ok) { closeFlow(state, conn.cid, ends(conn)); return { ok: false, closed: true, reason: sent.reason }; }
   const m = d.mgmt, now = state.clock;
   const viaAaa = aaaOn(d);
   const mode = viaAaa ? 'aaa' : vtyMode(d);
@@ -120,13 +122,13 @@ export function remoteLogin(state, conn, pass) {
       L.quiet = now + rule.sec;
       logEvent(state, d, 1, 'SEC_LOGIN-1-QUIET_MODE_ON', `Still timeleft for watching failures is ${Math.max(0, Math.ceil(rule.within - (now - L.fails[0])))} secs, [user: ${conn.user}] [Source: ${conn.seen}] [localport: ${conn.dport}] [Reason: Login Authentication Failed] [ACL: sl_def_acl] at ${at}`,
         `logid="0100032021" type="event" subtype="system" level="alert" vd="root" logdesc="Admin login disabled" ui="${ui(conn)}" action="login" status="failed" reason="exceed_limit" msg="Login disabled from IP ${conn.seen} for ${rule.sec} seconds because of ${rule.tries} bad attempts"`);
-      closeFlow(state, conn.cid);
+      closeFlow(state, conn.cid, ends(conn));
       return { ok: false, closed: true, locked: rule.sec, reason: `登入失敗太多次，${d.name} 接下來 ${rule.sec} 秒拒絕所有登入` };
     }
   }
   const max = conn.proto === 'ssh' && isIos(d) ? +m.sshRetries || MAX_TRIES : MAX_TRIES;
   if (sshNeedsLocal && conn.tries >= max) return { ok: false, closed: true, reason: `${d.name} 的 line vty 沒有設定 login local：SSH 要用 username 建立的帳號登入，只設 login（線路密碼）的話永遠登入不了` };
-  if (conn.tries >= max) { closeFlow(state, conn.cid); return { ok: false, closed: true, reason: `密碼錯了 ${max} 次，連線被切斷` }; }
+  if (conn.tries >= max) { closeFlow(state, conn.cid, ends(conn)); return { ok: false, closed: true, reason: `密碼錯了 ${max} 次，連線被切斷` }; }
   return { ok: false, closed: false, hint: sshNeedsLocal ? 'line vty 沒有設定 login local' : aaa ? aaa.trail.join(' → ') : '', aaa };
 }
 
@@ -164,7 +166,7 @@ export function remoteSend(state, conn, text) {
 /** 自己登出 (exit) */
 export function remoteClose(state, conn) {
   const d = state.devices[conn.to];
-  closeFlow(state, conn.cid);
+  closeFlow(state, conn.cid, ends(conn));
   if (!d || !state.dyn.vty || !state.dyn.vty[d.id]) return;
   const had = state.dyn.vty[d.id].some((v) => v.cid === conn.cid);
   state.dyn.vty[d.id] = state.dyn.vty[d.id].filter((v) => v.cid !== conn.cid);
