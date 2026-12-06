@@ -132,6 +132,8 @@ export function sess(dev, e) {
   if (l.length > 40) l.pop();
 }
 export function hit(rule) { if (!QUIET) HITS.set(rule, (HITS.get(rule) || 0) + 1); }
+/** clear access-list counters：這一條規則的命中次數歸零 */
+export function clearHits(rule) { HITS.delete(rule); }
 
 /** transact 期間暫時不記錄（引擎內部的控制流量）：回傳原本的值，用完要還原 */
 export function setQuiet(v) { const p = QUIET; QUIET = v; return p; }

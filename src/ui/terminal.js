@@ -1320,7 +1320,7 @@ export function buildTerminal(ctx, body) {
       row(x.ttl, text + note, hit ? 'ok' : m ? 'bad' : undefined);
     }
     const last = t.rows.length ? t.rows[t.rows.length - 1].ttl : first - 1;
-    if (lastIsp > firstIsp) print(`  ↳ 第 ${firstIsp}–${lastIsp} 站在網際網路上：業者與上游骨幹的路由器。100.64.x.x 是電信業者內部共用的位址（RFC 6598），「* * *」是那一站不回應 traceroute — 都很常見，不代表不通`, 'hint');
+    if (lastIsp > firstIsp) print(`  ↳ 第 ${firstIsp}–${lastIsp} 站在網際網路上：業者與上游骨幹的路由器。${v6 ? '3fff:… 是保留給文件用的位址（RFC 9637），這裡代表骨幹路由器的全域位址' : '100.64.x.x 是電信業者內部共用的位址（RFC 6598）'}，「* * *」是那一站不回應 traceroute — 都很常見，不代表不通`, 'hint');
     if (lost) print(`  ↳ 第 ${lost.ttl} 站的 * * *：探測封包到了那一站，它回的錯誤訊息卻沒有回到這裡 —— ${lost.why}`, 'hint');
     if (t.reached) {
       // 目的地是 IOS 的設備：它的 ICMP unreachable 有速率限制，中間那一個探測封包得不到回答

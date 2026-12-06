@@ -5229,7 +5229,7 @@ console.log('\nReflexive ACL 與 established');
   const rows = reflexLists(s, s.devices.rt)[0].rows;
   ok(rows.some((e) => e.proto === 'udp' && e.src === parseIp('8.8.8.8') && e.sport === 53 && e.dst === parseIp('203.0.113.34')) && rows.every((e) => e.left <= REFLEX_TIMEOUT), '暫時規則是反過來的：來源 8.8.8.8 埠 53 → 路由器的公用位址（NAT 之後）');
   const sh = R('show access-lists');
-  ok(/Reflexive IP access list MIRROR\n {5}permit udp host 8\.8\.8\.8 eq 53 host 203\.0\.113\.34 eq \d+ \(1 matches\) \(time left \d+\)/.test(sh) && /15 evaluate MIRROR \(\d+ matches\)/.test(sh), 'show access-lists：Reflexive IP access list 與暫時規則、evaluate 的比對次數');
+  ok(/Reflexive IP access list MIRROR\n {5}permit udp host 8\.8\.8\.8 eq 53 host 203\.0\.113\.34 eq \d+ \(1 match\) \(time left \d+\)/.test(sh) && /15 evaluate MIRROR \(\d+ match(es)?\)/.test(sh), 'show access-lists：Reflexive IP access list 與暫時規則、evaluate 的比對次數');
   ok(!transact(s, 'inet', { proto: 'icmp', dst: parseIp('203.0.113.34') }).ok, '外面主動 ping 路由器：沒有對應的暫時規則，擋掉');
   advance(s, REFLEX_TIMEOUT + 5);
   ok(!reflexLists(s, s.devices.rt)[0].rows.length, `閒置 ${REFLEX_TIMEOUT} 秒之後暫時規則消失`);
@@ -11544,6 +11544,209 @@ console.log('\ntraceroute 是真的探測封包：TTL 一站一站加、Time Exc
     const t1 = traceroute(sF, 'pc1', { dst: g }), t2 = traceroute(sF, 'pc1', { dst: g, method: 'icmp' });
     ok(!t1.reached && t1.stuck && t1.rows.length === 2 && fmtIp(t1.rows[0].probes[0].from) === '192.168.1.1' && t1.rows[1].probes.every((p) => p.from == null) && t2.reached,
       `政策只放行 PING 與網頁：UDP 的探測封包過了防火牆那一站就沒有回答，-I 走得完（${show(t1)}）`);
+  }
+}
+
+console.log('\nACL 的埠條件（eq 好幾個 / neq / gt / lt / range）、show access-lists <名稱>、clear access-list counters、IPv6 ACL 的 ICMP 類型、IPv6 的業者骨幹');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { traceroute } = await import('../src/engine/traceroute.js');
+  const { transact6, globalIp6 } = await import('../src/engine/sim6.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const { fmtIp6, parseIp6 } = await import('../src/engine/ip6.js');
+  const { portSpecOk, portSpecHit, portSpecText, portSpecWords, readPortSpec } = await import('../src/engine/aclport.js');
+  const { setCapture, captureOf, infoOf } = await import('../src/engine/wire.js');
+  const { iosSession, runningConfig, aclCatalog } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mkCli = (st) => (id) => { const S = iosSession(() => st.devices[id], () => st); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const show = (t, f = fmtIp) => t.rows.map((x) => x.probes.map((p) => (p.from == null ? '*' : f(p.from) + (p.code ? '!' + p.code : '') + (p.reached ? '✓' : ''))).join(' ')).join(' | ');
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+
+  // ── 埠條件本身 ──
+  ok(['443', '80,443', '1024-65535', '>1023', '<1024', '!23', '0', '65535'].every(portSpecOk) && !['x', '9-1', '70000', '1-2-3', '>', '1,2,3,4,5,6,7,8,9,10,11', '80,', '-5'].some(portSpecOk),
+    '埠條件的寫法：443、80,443（最多 10 個）、1024-65535、>1023、<1024、!23；寫錯的（9-1、70000、11 個埠…）不收');
+  ok(portSpecHit('80,443', 443) && !portSpecHit('80,443', 8080) && portSpecHit('1024-65535', 1024) && portSpecHit('1024-65535', 65535) && !portSpecHit('1024-65535', 1023)
+    && portSpecHit('>1023', 1024) && !portSpecHit('>1023', 1023) && portSpecHit('<1024', 1023) && !portSpecHit('<1024', 1024) && portSpecHit('!23', 22) && !portSpecHit('!23', 23) && portSpecHit('', 5),
+    '比對：eq 是其中一個、range 兩端都算、gt / lt 不含那個數字、neq 是那個以外、空的條件不看埠');
+  {
+    const names = { www: 80, domain: 53 }, rd = (s) => readPortSpec(s.split(' '), 0, names);
+    ok(JSON.stringify(rd('eq www 443 any')) === '{"spec":"80,443","n":3}' && rd('range 33534 33434 log').spec === '33434-33534' && rd('gt 1023').spec === '>1023' && rd('lt 1024').n === 2 && rd('neq domain').spec === '!53'
+      && rd('any').spec === '' && rd('any').n === 0 && rd('eq abc') == null && rd('range 1') == null && rd('gt 70000') == null && rd('eq 80 80 443').spec === '80,443',
+      'IOS 的寫法讀成條件：eq 後面可以好幾個（可以寫名稱 www、domain）、range 寫反了會對調、不是運算子就不讀、寫錯回 null');
+    ok(portSpecText('80,443') === ' eq 80 443' && portSpecText('5-9') === ' range 5 9' && portSpecText('>1023') === ' gt 1023' && portSpecText('<1024') === ' lt 1024' && portSpecText('!23') === ' neq 23' && portSpecText('') === ''
+      && portSpecWords('') === '全部' && portSpecWords('>1023') === '大於 1023' && portSpecWords('!23') === '23 以外' && portSpecWords('5-9') === '5 – 9' && portSpecWords('80,443') === '80、443', '印回 IOS 的寫法與白話的說法');
+  }
+
+  // ── IOS：PC-1（10.1.0.50）— R1 — R2 — PC-2（10.2.0.50），ACL 掛在 R1 往 PC-1 的那個介面進來的方向 ──
+  const s = fresh('l35'), cli = mkCli(s), r1 = cli('r1'), dst = parseIp('10.2.0.50');
+  const tr = (o) => sim.transact(s, 'pc1', { dst, ...o });
+  const through = (r) => r.ok || !!r.closed; // 過了 ACL：到了 PC-2（那個埠有沒有程式在聽是另一回事）
+  r1('enable', 'configure terminal', 'ip access-list extended EDGE', 'deny udp any any range 33434 33534', 'permit tcp any gt 1023 any eq 22 443', 'deny tcp any any lt 1024', 'permit udp any any neq 53', 'permit icmp any any', '15 deny tcp any any range www 90', 'end');
+  const sh0 = r1('show access-lists EDGE');
+  ok(sh0 === ['Extended IP access list EDGE', '    10 deny udp any any range 33434 33534', '    15 deny tcp any any range 80 90', '    20 permit tcp any gt 1023 any eq 22 443', '    30 deny tcp any any lt 1024', '    40 permit udp any any neq 53', '    50 permit icmp any any'].join('\n'),
+    'ip access-list extended：range / gt / lt / neq / eq 好幾個埠都收，來源埠也可以寫；序號 15 插在 10 與 20 之間；show access-lists EDGE 還沒掛到介面上也看得到');
+  ok(/這台設備沒有叫「NOPE」的 ACL/.test(r1('show access-lists NOPE')) && r1('show access-lists edge') === sh0 && r1('show ip access-lists EDGE') === sh0 && r1('show ip access-lists').includes(sh0) && r1('sh access-l EDGE') === sh0,
+    'show access-lists <名稱>：名稱不分大小寫、可以縮寫、show ip access-lists 一樣；沒有那個名稱會說明');
+  {
+    const e1 = r1('configure terminal', 'ip access-list extended EDGE', 'permit tcp any any range 1 x', 'permit tcp any any eq', 'permit tcp any any gt 70000', 'end');
+    ok((e1.match(/% 用法：\[序號\] permit\|deny/g) || []).length === 3 && r1('show access-lists EDGE') === sh0, '寫錯的埠條件（range 1 x、eq 後面沒有埠、gt 70000）：回用法，規則不會加進去');
+  }
+  const rc0 = runningConfig(s, s.devices.r1).join('\n');
+  ok(/^ip access-list extended EDGE\n deny udp any any range 33434 33534\n deny tcp any any range 80 90\n permit tcp any gt 1023 any eq 22 443\n deny tcp any any lt 1024\n permit udp any any neq 53\n permit icmp any any$/m.test(rc0), 'running-config 照順序印出每一條（埠條件用 IOS 的寫法）');
+  {
+    // 貼回另一台：規則一模一樣
+    const s2 = fresh('l35'), c2 = mkCli(s2)('r1'), sec = rc0.slice(rc0.indexOf('ip access-list extended EDGE')).split('\n'), end = sec.findIndex((l, k) => k > 0 && !l.startsWith(' '));
+    c2('enable', 'configure terminal', ...sec.slice(0, end), 'end');
+    const strip = (d) => JSON.stringify((aclCatalog(d).find((a) => a.name === 'EDGE') || { lists: [[]] }).lists[0].map(({ seq, ...r }) => r));
+    ok(end === 7 && strip(s2.devices.r1) === strip(s.devices.r1) && strip(s.devices.r1).includes('"port":"33434-33534"') && strip(s.devices.r1).includes('"sport":">1023"'), 'running-config 的那一段貼到另一台：規則一模一樣（port 是 33434-33534、sport 是 >1023 這種字串）');
+  }
+  r1('configure terminal', 'interface GigabitEthernet0/0/0', 'ip access-group EDGE in', 'end');
+  settle(s);
+  {
+    const a22 = tr({ proto: 'tcp', dport: 22 }), a443 = tr({ proto: 'tcp', dport: 443 }), a80 = tr({ proto: 'tcp', dport: 80 }), a85 = tr({ proto: 'tcp', dport: 85 }), a23 = tr({ proto: 'tcp', dport: 23 }), a8080 = tr({ proto: 'tcp', dport: 8080 });
+    ok(through(a22) && through(a443) && !through(a80) && /ACL 第 2 條規則拒絕/.test(a80.reason) && !through(a85) && /第 2 條/.test(a85.reason), 'TCP 22、443 過得去（eq 22 443）；80、85 被 range 80 90 那一條擋掉');
+    ok(!through(a23) && /ACL 第 4 條規則拒絕/.test(a23.reason) && !through(a8080) && /隱含拒絕/.test(a8080.reason), 'TCP 23 被 lt 1024 那一條擋掉；8080 沒有任何一條符合，隱含拒絕');
+    const low = tr({ proto: 'tcp', dport: 22, sport: 1000 });
+    ok(!through(low) && /第 4 條/.test(low.reason), '來源埠 1000 的 TCP 22：不符合 gt 1023，往下比到 lt 1024 的 deny');
+    const u53 = tr({ proto: 'udp', dport: 53 }), u123 = tr({ proto: 'udp', dport: 123 }), u33500 = tr({ proto: 'udp', dport: 33500 }), u33535 = tr({ proto: 'udp', dport: 33535 });
+    ok(!through(u53) && /隱含拒絕/.test(u53.reason) && through(u123) && !through(u33500) && /ACL 第 1 條規則拒絕/.test(u33500.reason) && through(u33535), 'UDP：53 不符合 neq 53（隱含拒絕）、123 過得去；33500 在 range 33434 33534 裡被擋掉，33535 剛好在範圍外');
+    const t = traceroute(s, 'pc1', { dst }), ti = traceroute(s, 'pc1', { dst, method: 'icmp' });
+    ok(!t.reached && t.rows.length === 1 && t.rows[0].probes.some((p) => p.code === 'A') && ti.reached && ti.rows.length === 3, `擋掉 UDP 33434–33534：預設的 traceroute 第一站就是 !A，traceroute -I（ICMP）走得完（${show(t)}）`);
+  }
+  // 命中次數、clear access-list counters
+  {
+    const sh = r1('show access-lists EDGE');
+    ok(/10 deny udp any any range 33434 33534 \(\d+ matches\)/.test(sh) && /20 permit tcp any gt 1023 any eq 22 443 \(2 matches\)/.test(sh) && /15 deny tcp any any range 80 90 \(2 matches\)/.test(sh) && /30 deny tcp any any lt 1024 \(2 matches\)/.test(sh), 'show access-lists：每一條後面是命中次數');
+    r1('clear access-list counters EDGE');
+    const one = tr({ proto: 'udp', dport: 123 }), sh2 = r1('show access-lists EDGE');
+    ok(through(one) && /40 permit udp any any neq 53 \(1 match\)$/m.test(sh2) && (sh2.match(/match/g) || []).length === 1, 'clear access-list counters EDGE：次數歸零；之後命中一次寫成 (1 match)');
+    ok(/沒有叫「NOPE」的 ACL/.test(r1('clear access-list counters NOPE')) && /用法：clear access-list counters/.test(r1('clear access-list')) && r1('clear ip access-list counters') === '' && !/match/.test(r1('show access-lists EDGE')),
+      'clear access-list counters 不寫名稱是全部歸零（clear ip access-list counters 也可以）；名稱不存在、少了 counters 會說明');
+  }
+  // no <整條規則>：用內容刪
+  {
+    const o = r1('configure terminal', 'ip access-list extended EDGE', 'no deny tcp any any lt 1024', 'no deny tcp any any lt 1024', 'no 15', 'end'), sh = r1('show access-lists EDGE');
+    ok((o.match(/這個 ACL 裡沒有這一條規則/g) || []).length === 1 && sh === ['Extended IP access list EDGE', '    10 deny udp any any range 33434 33534', '    20 permit tcp any gt 1023 any eq 22 443', '    40 permit udp any any neq 53', '    50 permit icmp any any'].join('\n'),
+      'no deny tcp any any lt 1024：用內容刪掉那一條（再刪一次會說沒有這一條）；no 15 用序號刪；後面的規則保留原本的序號');
+    ok(through(tr({ proto: 'tcp', dport: 22 })) && /隱含拒絕/.test(tr({ proto: 'tcp', dport: 23 }).reason), '刪掉之後馬上生效：TCP 23 變成隱含拒絕');
+  }
+  // 沒掛的、編號的、標準的 ACL 都列得出來；同一份掛在兩個介面上只列一次
+  {
+    r1('configure terminal', 'access-list 10 permit 10.1.0.0 0.0.0.255', 'access-list 10 permit host 10.9.9.9', 'access-list 110 permit tcp any any range 8000 8100', 'ip access-list extended SPARE', 'permit udp any any eq 53 123', 'end');
+    const all = r1('show access-lists');
+    ok(all.startsWith('Standard IP access list 10\n    10 permit 10.1.0.0, wildcard bits 0.0.0.255\n    20 permit 10.9.9.9\nExtended IP access list 110\n    10 permit tcp any any range 8000 8100\nExtended IP access list EDGE\n')
+      && all.endsWith('Extended IP access list SPARE\n    10 permit udp any any eq 53 123') && r1('show access-lists 10').split('\n').length === 3 && r1('show access-lists 110') === 'Extended IP access list 110\n    10 permit tcp any any range 8000 8100',
+      'show access-lists：標準的在前面（Standard IP access list 10，萬用遮罩寫成 wildcard bits）、編號的排在具名的前面，還沒掛到介面上的也列出來');
+    r1('configure terminal', 'interface GigabitEthernet0/0/1', 'ip access-group EDGE out', 'end');
+    settle(s);
+    r1('clear access-list counters');
+    const a = tr({ proto: 'tcp', dport: 22 }), sh = r1('show access-lists'), rc = runningConfig(s, s.devices.r1).join('\n');
+    ok(through(a) && (sh.match(/Extended IP access list EDGE/g) || []).length === 1 && /20 permit tcp any gt 1023 any eq 22 443 \(2 matches\)/.test(sh) && (rc.match(/^ip access-list extended EDGE$/gm) || []).length === 1
+      && / ip access-group EDGE in/.test(rc) && / ip access-group EDGE out/.test(rc), '同一份 ACL 掛在兩個介面上：show access-lists 與 running-config 都只列一次，命中次數是兩個介面加起來的（進一次、出一次）');
+    r1('configure terminal', 'ip access-list extended EDGE', '45 permit tcp any any eq 8080', 'end');
+    ok(through(tr({ proto: 'tcp', dport: 8080 })) && (aclCatalog(s.devices.r1).find((x) => x.name === 'EDGE') || { lists: [] }).lists.length === 2 && /45 permit tcp any any eq 8080 \(2 matches\)/.test(r1('show access-lists EDGE')), '掛在兩個介面上的 ACL 加一條規則：兩邊一起生效');
+  }
+  // 圖形介面設定的 NAT（沒有指定 ACL）與管理連線的來源限制，也列得出來
+  {
+    const s3 = fresh('l19'), o3 = mkCli(s3)('rt')('enable', 'show access-lists');
+    ok(/^Standard IP access list MGMT\n {4}10 permit 10\.0\.99\.0, wildcard bits 0\.0\.0\.255/m.test(o3), '管理連線的來源限制（ip access-list standard MGMT）列在 show access-lists 裡');
+    const s4 = fresh('l03'), o4 = mkCli(s4)('rt')('enable', 'show access-lists');
+    ok(o4 === 'Standard IP access list 1\n    10 permit any' && /^access-list 1 permit any$/m.test(runningConfig(s4, s4.devices.rt).join('\n')), '預設的 NAT 範圍 access-list 1 permit any：running-config 有，show access-lists 也有');
+  }
+
+  // ── IPv6 的 ACL：埠條件與 ICMP 類型 ──
+  {
+    const s6 = fresh('l35'), c6 = mkCli(s6)('r1'), d6 = globalIp6(s6.devices.pc2);
+    const t6 = (o) => transact6(s6, 'pc1', d6, o);
+    c6('enable', 'configure terminal', 'ipv6 access-list V6EDGE', 'deny udp any any range 33434 33534', 'permit tcp any gt 1023 any eq 22 443', 'deny tcp any any lt 1024', 'permit ipv6 any any', 'exit', 'interface GigabitEthernet0/0/0', 'ipv6 traffic-filter V6EDGE in', 'end');
+    settle(s6);
+    const sh = c6('show ipv6 access-list V6EDGE'), rc = runningConfig(s6, s6.devices.r1).join('\n');
+    ok(/^IPv6 access list V6EDGE\n {4}deny udp any any range 33434 33534 sequence 10\n {4}permit tcp any gt 1023 any eq 22 443 sequence 20\n {4}deny tcp any any lt 1024 sequence 30\n {4}permit ipv6 any any sequence 40\n/.test(sh)
+      && /^ipv6 access-list V6EDGE\n deny udp any any range 33434 33534\n permit tcp any gt 1023 any eq 22 443\n deny tcp any any lt 1024\n permit ipv6 any any$/m.test(rc) && /沒有叫「NOPE」的 IPv6 ACL/.test(c6('show ipv6 access-list NOPE')),
+      'ipv6 access-list：range / gt / lt / eq 好幾個埠；show ipv6 access-list <名稱> 與 running-config');
+    const b = t6({ proto: 'udp', dport: 33500 }), p22 = t6({ proto: 'tcp', dport: 22 }), p23 = t6({ proto: 'tcp', dport: 23 }), p8080 = t6({ proto: 'tcp', dport: 8080 });
+    ok(!b.ok && !b.closed && /sequence 10「deny udp any any range 33434 33534」/.test(b.reason) && through(p22) && !through(p23) && /sequence 30/.test(p23.reason) && through(p8080), 'IPv6：UDP 33500 被 range 那一條擋掉、TCP 22 過得去、TCP 23 被 lt 1024 擋掉、8080 走最後的 permit ipv6 any any');
+    const tu = traceroute(s6, 'pc1', { dst: d6, v6: true }), ti = traceroute(s6, 'pc1', { dst: d6, v6: true, method: 'icmp' });
+    ok(!tu.reached && tu.rows.length === 1 && tu.rows[0].probes.every((p) => p.code === 'A') && ti.reached && ti.rows.length === 3, `IPv6 的 traceroute：UDP 的探測封包第一站就被擋（三個都是 !A，ICMPv6 沒有 unreachable 的速率限制），-I 走得完（${show(tu, fmtIp6)}）`);
+    c6('clear ipv6 access-list V6EDGE');
+    ok(!/match/.test(c6('show ipv6 access-list')) && /沒有叫「NOPE」的 IPv6 ACL/.test(c6('clear ipv6 access-list NOPE')), 'clear ipv6 access-list：命中次數歸零');
+    // ICMP 類型：擋在回程會經過的那個介面（R1 往 R2 的介面，進來的方向）
+    c6('configure terminal', 'interface GigabitEthernet0/0/0', 'no ipv6 traffic-filter V6EDGE in', 'exit', 'ipv6 access-list BACK', 'deny icmp any any time-exceeded', 'permit ipv6 any any', 'exit', 'interface GigabitEthernet0/0/1', 'ipv6 traffic-filter BACK in', 'end');
+    settle(s6);
+    const t1 = traceroute(s6, 'pc1', { dst: d6, v6: true });
+    ok(t1.reached && t1.rows.length === 3 && t1.rows[0].probes.every((p) => p.from != null) && t1.rows[1].probes.every((p) => p.from == null) && /deny icmp any any time-exceeded \(3 matches\) sequence 10/.test(c6('show ipv6 access-list BACK')),
+      `deny icmp any any time-exceeded：R2 回的 Time Exceeded 過不了 R1，那一站變成 * * *，但目的地回的 Port Unreachable 過得去，還是到得了（${show(t1, fmtIp6)}）`);
+    c6('configure terminal', 'ipv6 access-list BACK', 'no deny icmp any any time-exceeded', 'sequence 5 deny icmp any any port-unreachable', 'end');
+    settle(s6);
+    const t2 = traceroute(s6, 'pc1', { dst: d6, v6: true }), t3 = traceroute(s6, 'pc1', { dst: d6, v6: true, method: 'icmp' });
+    ok(!t2.reached && t2.stuck && t2.rows.length === 3 && t2.rows[1].probes.every((p) => p.from != null) && t2.rows[2].probes.every((p) => p.from == null) && t3.reached && /deny icmp any any port-unreachable \(3 matches\) sequence 5/.test(c6('show ipv6 access-list BACK')),
+      `deny icmp any any port-unreachable：每一站都有回答，就是最後那一站等不到 Port Unreachable；-I 用的是 Echo Reply，不受影響（${show(t2, fmtIp6)}）`);
+    const o = c6('configure terminal', 'ipv6 access-list TYPES', 'permit icmp any any hop-limit', 'permit icmp any any no-route', 'permit icmp any any no-admin', 'permit icmp any any destination-unreachable', 'permit icmp any any packet-too-big', 'permit icmp any any bogus-type', 'end', 'show ipv6 access-list TYPES');
+    ok(/permit icmp any any hop-limit sequence 10\n {4}permit icmp any any no-route sequence 20\n {4}permit icmp any any no-admin sequence 30\n {4}permit icmp any any unreachable sequence 40\n {4}permit icmp any any packet-too-big sequence 50\n/.test(o) && !/bogus/.test(o.split('IPv6 access list')[1]),
+      'ICMPv6 的類型：hop-limit（Time Exceeded）、no-route、no-admin、destination-unreachable（存成 unreachable）、packet-too-big；不認識的類型不收');
+  }
+  // no-route / no-admin 比的是 Destination Unreachable 的 code
+  {
+    const s7 = fresh('l35'), c7 = mkCli(s7)('r1'), d7 = globalIp6(s7.devices.pc2), ghost = parseIp6('2001:db8:dead::1');
+    c7('enable', 'configure terminal', 'ipv6 access-list BACK', 'deny icmp any any no-admin', 'permit ipv6 any any', 'exit', 'interface GigabitEthernet0/0/0', 'ipv6 traffic-filter BACK out', 'end');
+    // R2 上擋掉 TCP 23：回的是 administratively prohibited（code 1）；這個封包要從 R1 的 Gi0/0/0 出去才回得到 PC-1
+    mkCli(s7)('r2')('enable', 'configure terminal', 'ipv6 access-list NO23', 'deny tcp any any eq 23', 'permit ipv6 any any', 'exit', 'interface GigabitEthernet0/0/1', 'ipv6 traffic-filter NO23 in', 'end');
+    settle(s7);
+    const x = transact6(s7, 'pc1', d7, { proto: 'tcp', dport: 23 }), y = transact6(s7, 'pc1', ghost, {});
+    ok(!x.ok && !x.unr && /NO23/.test(x.reason) && !y.ok && y.unr && y.unr.code === 'N' && /deny icmp any any no-admin \(1 match\) sequence 10/.test(c7('show ipv6 access-list BACK')),
+      'deny icmp any any no-admin：只擋 code 1（被 ACL 擋掉的回報），所以來源只看到逾時；沒有路由的回報（code 0）照樣回得來');
+  }
+
+  // ── IPv6 的業者骨幹：traceroute6 過了業者的閘道之後還有幾站 ──
+  {
+    const s8 = fresh('l118'), web = parseIp6('2606:2800:220:1:248:1893:25c8:1946');
+    const p = transact6(s8, 'pc1', web, {}), list = p.isp ? [p.isp.edge, ...p.isp.hops] : [];
+    ok(p.ok && p.isp && p.isp.edge != null && p.isp.hops.length >= 2 && p.isp.hops.length <= 5 && p.isp.hops.every((h) => h == null || fmtIp6(h).startsWith('3fff:')) && p.isp.hops.filter((h) => h == null).length <= 1,
+      `目的地在網際網路上：平常的 ping 不受影響；業者的閘道後面還有 ${p.isp ? p.isp.hops.length : '?'} 站骨幹（位址在 3fff::/20，最多一站不回應）`);
+    setCapture(s8, 'pc1', true);
+    const t = traceroute(s8, 'pc1', { dst: web, v6: true });
+    const rowsOk = t.rows.length === list.length + 2 && t.rows[0].dev === 'r1' && !t.rows[0].isp && t.rows.slice(1, -1).every((x, k) => x.isp && x.ispIdx === k && (list[k] == null ? x.probes.every((q) => q.from == null) : x.probes.every((q) => q.from === list[k])));
+    const ms = t.rows.filter((x) => x.probes[0].ms != null).map((x) => x.probes[0].ms);
+    ok(t.reached && rowsOk && t.rows[t.rows.length - 1].probes.every((q) => q.reached) && ms.every((v, k) => k === 0 || v > ms[k - 1]),
+      `traceroute6：家裡的路由器、業者的閘道、骨幹那幾站、目的地，時間一站比一站長（${show(t, fmtIp6)}）`);
+    const k = list.findIndex((h, n) => n > 0 && h != null), one = transact6(s8, 'pc1', web, { proto: 'udp', dport: 33434, hl: k + 2 });
+    ok(!one.ok && one.ttlx && one.ispHop && one.ispIdx === k && one.unr && one.unr.code === 'T' && one.unr.isp && one.unr.from === list[k] && /停在業者骨幹裡的一台路由器/.test(one.reason)
+      && one.log.some((l) => l.dev === 'pc1' && l.kind === 'rx' && l.text.includes(fmtIp6(list[k])) && /業者骨幹裡的路由器/.test(l.text) && /Time Exceeded/.test(l.text)),
+      'Hop Limit 在骨幹裡用完：那一站回 ICMPv6 Time Exceeded（真的封包，照業者閘道的路由送回來）');
+    const frames = captureOf(s8, 'pc1').frames.filter((f) => f.v6 && f.icmp6 && f.icmp6.type === 'timex');
+    ok(frames.some((f) => f.src6 === fmtIp6(list[k]) && infoOf(f) === 'Time Exceeded (hop limit exceeded in transit)') && frames.some((f) => f.src6 === fmtIp6(list[0])), '擷取得到骨幹路由器與業者閘道回的 Time Exceeded（來源就是那一站的位址）');
+    const q = list.findIndex((h) => h == null);
+    if (q > 0) {
+      const mute = transact6(s8, 'pc1', web, { proto: 'udp', dport: 33434, hl: q + 2 });
+      ok(!mute.ok && mute.ttlx && mute.ispHop && !mute.unr && /這一站不回應 traceroute/.test(mute.reason), '不回應的那一站：Hop Limit 用完了，但是沒有 Time Exceeded（traceroute 上是 * * *）');
+    }
+    const edge = transact6(s8, 'pc1', web, { proto: 'udp', dport: 33434, hl: 2 });
+    ok(!edge.ok && edge.ispHop && edge.ispIdx === 0 && edge.unr && edge.unr.from === list[0] && /停在業者的閘道/.test(edge.reason), 'Hop Limit = 2：停在業者的閘道（它用自己的位址回）');
+    // 業者閘道自己的位址：不是網際網路上的主機，沒有骨幹那幾站
+    const self = traceroute(s8, 'pc1', { dst: list[0], v6: true });
+    ok(self.reached && self.rows.length === 2 && !self.rows.some((x) => x.isp), '目的地就是業者的閘道：兩站就到，沒有骨幹那幾站');
+  }
+  // 圖形介面改過的規則（欄位的順序和指令讀出來的不一樣）：no <整條規則> 照樣找得到；提示字元
+  {
+    const s9 = fresh('l35'), S9 = iosSession(() => s9.devices.r1, () => s9), run9 = (...lines) => { const o = []; for (const l of lines) iosRun({ state: s9, showTrace() {}, refreshLive() {} }, 'r1', S9, l, (x) => o.push(x)); return o.join('\n'); };
+    const i0 = s9.devices.r1.ifaces.find((i) => i.label === 'Gi0/0/0');
+    i0.aclIn = [{ dst: 'any', src: 'any', proto: 'tcp', action: 'permit', port: '443', sport: '>1023' }, { action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' }];
+    settle(s9);
+    run9('enable', 'configure terminal', `ip access-list extended ${aclCatalog(s9.devices.r1)[0].name}`);
+    const p1 = S9.prompt(), o = run9('permit tcp any gt 1023 any eq 443', 'no permit tcp any gt 1023 any eq 443', 'exit', 'ipv6 access-list V6'), p2 = S9.prompt();
+    ok(o === '' && i0.aclIn.length === 1 && i0.aclIn[0].proto === 'ip' && p1 === 'R1(config-ext-nacl)#' && p2 === 'R1(config-ipv6-acl)#',
+      '圖形介面建立的規則（欄位順序不同）：同樣的規則不會重複加、no permit … 找得到那一條；提示字元是 (config-ext-nacl)# 與 (config-ipv6-acl)#');
+  }
+  // ping -t 停在不回應的那一站：沒有 From … 那一行，說明也不會說「那一站回了」
+  {
+    const { pingStart, pingStep } = await import('../src/engine/pingjob.js');
+    const s10 = fresh('l118'), web = parseIp6('2606:2800:220:1:248:1893:25c8:1946'), p = transact6(s10, 'pc1', web, {}), list = [p.isp.edge, ...p.isp.hops];
+    const q = list.findIndex((h) => h == null), k = list.findIndex((h, n) => n > 0 && h != null);
+    const ping = (ttl) => pingStep(s10, pingStart(s10, 'pc1', { fam: 6, dst: web, name: fmtIp6(web), count: 1, ttl })).lines.map((l) => l.t).join('\n');
+    const a = ping(k + 2), b = q > 0 ? ping(q + 2) : '';
+    ok(new RegExp('^From ' + fmtIp6(list[k]) + ' icmp_seq=1 Time exceeded: Hop limit$', 'm').test(a) && /那一站回了 Time Exceeded/.test(a) && (q < 0 || (!/^From /m.test(b) && /沒有收到那一站的 Time Exceeded/.test(b))),
+      'ping -t：Hop Limit 在骨幹裡用完，回答的那一站印 From 3fff:… Time exceeded: Hop limit；不回應的那一站只有逾時');
   }
 }
 

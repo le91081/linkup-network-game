@@ -11,7 +11,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- |
 | 階段 | 第 19 節的 64 個階段全部完成；第 20、21 節的設計全部做完 |
 | 內容 | 22 章 231 關、知識庫 206 則（12 類）、題庫 297 題、證照對照表 7 種 |
-| 測試 | 引擎測試、ESLint、853 個瀏覽器端測試全部通過 |
+| 測試 | 引擎測試、ESLint、857 個瀏覽器端測試全部通過 |
 | 還沒做的 | 集中在「還可以做的」：只剩遊戲系統暫停的部分（⏸）；不得不簡化的地方在 [docs/limits.md](docs/limits.md) |
 
 ## 目標與原則
@@ -167,7 +167,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 功能 | 狀態 | 說明 | 關卡 |
 | --- | --- | --- | --- |
-| ACL | ✅ | 標準、延伸、具名與編號；套用在介面的進 / 出方向；顯示命中次數 | 6-3、6-9 |
+| ACL | ✅ | 標準、延伸、具名與編號；套用在介面的進 / 出方向；埠的條件 `eq`（好幾個埠）/ `neq` / `gt` / `lt` / `range`，來源埠與目的埠都可以寫；`show access-lists [<名稱>]`（沒掛的與標準的也列出來，同一份只列一次）、`clear access-list counters`、`no <整條規則>`；顯示命中次數 | 6-3、6-9 |
 | 防火牆政策 | ✅ | 介面、位址物件與群組、服務、動作、NAT、順序調整、命中次數、隱含拒絕 | 3-1、3-7 |
 | 狀態檢查 | ✅ | TCP 三向交握、連線紀錄，後續封包不重新比對政策 | 3-1、6-19 |
 | DMZ 與 VIP | ✅ | DMZ 是獨立的介面與區域，照政策和內網、外網互通；FortiGate 的 VIP 把公用位址的連接埠轉給內部的主機 | 3-1、3-6 |
@@ -234,7 +234,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 靜態路由與雙協定 | ✅ | `ping` 支援 IPv6；`show ipv6 route`、`show ipv6 interface brief` | 9-2 |
 | DHCPv6 | ✅ | RA 的 M / O / A 旗標、Stateless 與 Stateful、Relay、binding、DUID / IAID；收不到 RA 時自己試 DHCPv6（Windows 的行為）；Prefix Delegation：ISP 的線路委派 /56，IOS 的 `ipv6 dhcp client pd`、一般前綴 `ipv6 address <名稱> ::1:0:0:0:1/64`、`ipv6 address autoconfig [default]`、`show ipv6 general-prefix`、`show ipv6 dhcp interface`；網際網路有 IPv6 的主機與 AAAA、委派出去的前綴路由指回客戶，別的前綴沒有回程 | 9-3、9-9 |
 | OSPFv3 | ✅ | 和 OSPFv2 共用同一套計算（DR / BDR、計時、多區域、ECMP、E2 預設路由）；link-local 鄰居與下一站、Router ID 仍是 32 位元（NORTRID）、被動介面、`show ipv6 ospf …` | 9-4、9-8 |
-| IPv6 的 ACL 與防火牆政策 | ✅ | IOS 的 IPv6 ACL（`ipv6 traffic-filter`、序號、隱含的 ND 允許規則、命中次數）；FortiGate 的 IPv6：介面的 `config ipv6`（static、dhcp 與前綴委派、delegated 子網路、送 RA）、政策的 srcaddr6 / dstaddr6（只寫 IPv4 位址的政策不放行 IPv6，隱含拒絕會指出是哪一條）、圖形介面的 IPv6 欄位 | 9-5、9-10 |
+| IPv6 的 ACL 與防火牆政策 | ✅ | IOS 的 IPv6 ACL（`ipv6 traffic-filter`、序號、隱含的 ND 允許規則、命中次數；埠的條件 `eq` / `neq` / `gt` / `lt` / `range`；ICMP 類型含 `time-exceeded`、`port-unreachable`、`no-route`、`no-admin`；`show ipv6 access-list [<名稱>]`、`clear ipv6 access-list`）；FortiGate 的 IPv6：介面的 `config ipv6`（static、dhcp 與前綴委派、delegated 子網路、送 RA）、政策的 srcaddr6 / dstaddr6（只寫 IPv4 位址的政策不放行 IPv6，隱含拒絕會指出是哪一條）、圖形介面的 IPv6 欄位 | 9-5、9-10 |
 | DNS 的 AAAA 記錄 | ✅ | AAAA（CNAME 一樣追下去）、快取、`nslookup -type=aaaa`；有全域 IPv6 的電腦優先用 AAAA（RFC 6724），`ping -4 / -6`，瀏覽器與 curl 的 Happy Eyeballs。DNS 查詢走 IPv4 | 9-7 |
 | 過渡機制 | ✅ | IPv6 經過 IPv4 的 Tunnel（GRE、`tunnel mode ipv6ip`，OSPFv3 在 Tunnel 上）；IOS XE 的 stateful NAT64（`nat64 prefix stateful`、`nat64 v6v4 list … overload`、介面的 `nat64 enable`、`show nat64 translations / statistics`）與 DNS 伺服器的 DNS64（只有 A 記錄時用前綴合成 AAAA）、DNS 伺服器的轉送 (forwarder)、IPv6-only 的主機用 IPv6 查 DNS | 9-11 |
 | EIGRP for IPv6 | ✅ | 傳統模式（`ipv6 router eigrp <AS>`、介面上 `ipv6 eigrp <AS>`、Hello / Hold / 彙總 / 驗證 / split-horizon、`shutdown`）與 named mode（`address-family ipv6`，所有 IPv6 介面自動加入、`af-interface` 底下 `shutdown` 排除）；和 IPv4 同一套 DUAL、stub、Active 與 SIA；鄰居與下一站是 link-local；Router ID 仍是 32 位元，純 IPv6 的路由器選不出來就不啟動；`redistribute connected \| static \| rip <名稱>`；`show ipv6 eigrp neighbors \| topology \| interfaces`、`show ipv6 route eigrp`、`show ipv6 protocols`；路由分頁的 EIGRP for IPv6 卡片 | 9-12 |
@@ -398,7 +398,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- | --- |
 | 引擎測試 | ✅ | 關卡重播、負面案例、故障情境、CLI 來回驗證、時鐘、頻寬、資料檢查 | — |
 | 建置 | ✅ | `vite build` | — |
-| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 853 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 827 個約 11 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
+| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 857 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 827 個約 11 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
 | 靜態檢查 | ✅ | ESLint 9（`npm run lint`）：`eslint.config.js` 用 recommended 的規則，瀏覽器、Node、Service Worker 各自的全域變數；沒用到的參數不算（面板函式的介面一致），中文的全形空白與比對命令列輸出的多個空白是故意的。第一次跑抓到的真正問題：Linux 終端機的 `sudo ip link set … mtu` 與 `sudo ip route flush cache` 用到另一個函式裡的 `sudo`（一執行就 ReferenceError）、`show cdp neighbors` 定義了兩次（前面那個舊的從來沒有用到）、return 之後到不了的程式、六十幾個沒用到的 import 與變數，都已經修好 | — |
 | 模組拆分 | ✅ | `sim.js` 原本 3200 行，依層級拆成 `engine/sim/` 底下 12 個模組（core、phys、l2、wifi、l3、tunnels、auth、forward、transact、resolve、objectives、bandwidth），各 60 – 660 行；`sim.js` 只留重新計算與模擬時鐘（約 270 行），並匯出和拆開之前一模一樣的 71 個公開名稱，其他程式不用改 | — |
 | 打包體積 | ✅ | 分成 three.js、引擎、關卡與題庫、介面四個檔案（各 220 – 520 KB），改關卡時不用重新下載 three.js 與引擎 | — |
@@ -524,7 +524,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 61 | UCS 的維運：Full state 與 All configuration 備份（Password Encryption Key、SCP、失敗的 End Point Timed Out）、Auto Install（subordinate 自己重開、primary 在 Pending Activities 確認、primary 換手）、vNIC 的 fabric failover（另一台 FI 的上行要帶得到同樣的 VLAN）、主機韌體套件與維護政策、升級期間監看服務設定檔的位址；FI 的 mgmt0、本機開機 | 4-14 | 「還可以做的」資料中心的 UCS 韌體與備份；DCCOR 2.4、2.5 |
 | 62 | 依章節延遲載入：關卡清單（`npm run levels:manifest` 產生，選單、搜尋、學習路線、證照地圖、知識庫、故障演練都只看它）、一章一個分塊、打開時才載入（載入中、失敗時說明要重新整理）、背景一次一章載入其他章節；第 1 – 4 章最早的十二關搬到 basics.js | — | 「還可以做的」工程品質的依章節延遲載入 |
 | 63 | 版面 2.0 與逐關巡檢：兩側面板的寬度跟著視窗、可以拖曳；任務面板的小節收合、目標圓點、兩欄、收成窄邊；設定面板加寬（直排選單）；欄位寬度跟著內容（`ui/fit.js`）、表格放不下才改成帶標籤的格子；擠在一起的設備標籤分兩級縮小、小螢幕的鏡頭對焦；每一關每台設備每個分頁在 1440、1024、1920、加寬、最窄、任務面板兩欄六種情況量過，修掉截斷、重疊與超出面板的地方，修完再量一輪（1440、1920 預設寬度與最窄的面板都是 0 項；1024 從 93 項降到 15 項，剩下的是場景只剩三百多像素時同一排的設備標籤互相碰到）；關卡清單、測驗、證照、機櫃、平面圖、故障演練、模擬考、參考解法的視窗在兩種螢幕也逐一看過；面板圖不用往右捲；選取設備時線上的埠名不再蓋住設備名稱（1440：2900 個埠名裡有遮擋的從 1751 個降到 29 個；1024：2508 → 375 個）；加寬時正在設定的設備留在畫面裡；SD-Access 的 map-cache 列出 dynamic-EID、Catalyst Center 佈建與範本部署之後存進 startup-config | — | 設定與任務說明擠在窄面板裡，困難的關卡讀起來吃力；「還可以做的」SD-Access 的細節 |
-| 64 | 模擬更接近真的設備（沒有新關卡，每一項都有單元測試）：主機的 ping 一直送到 Ctrl+C、`snmpget` / `snmpwalk` / `snmpset`、SFTP；SLAAC 的穩定隱私識別碼與暫時位址；NTP 的多台伺服器、金鑰驗證與時鐘漂移；PoE 的 802.3bt、UPOE 的模式與降級供電；`line con 0` 的登入與逾時、BREAK 進 ROMMON 的密碼復原；時間型 ACL 的 `absolute`，圖形介面可以編輯 established、reflect / evaluate 與 time-range；FortiGate 介面的 MTU 與 tcp-mss、政策的 tcp-mss、政策路由；封包擷取看得到背景的控制訊框（依時間排序、匯出成真的位元組）；FHRP 的驗證與計時器；MAC 位址表真的決定訊框送到哪裡（靜態項目指錯埠、冒用 MAC、MAC flapping）；傳統的 PVST+（listening / learning、max age、根橋的計時器、UplinkFast、BackboneFast、依模式的 BPDU）；IPv6 的鄰居快取（NS / NA、REACHABLE / STALE / DELAY）與擷取得到 IPv6 的封包（含定期的 RA）；ICMPv6 的 Destination Unreachable 與 IOS / FortiGate 的 IPv6 ping、traceroute；IPv4 的 Destination Unreachable 也是真的封包；IPv6 的 Packet Too Big、來源分段與路徑 MTU；traceroute 是真的探測封包（Time Exceeded、Port Unreachable，UDP / ICMP / TCP 三種探測，路由迴圈時 TTL 真的減到 0），`dig` 打到沒開的埠是 connection refused | — | 很多行為原本是「一次算好、馬上完成」，和真的設備上看到的過程、訊息、封包對不起來；使用者要求能做的都盡量做到最真實 |
+| 64 | 模擬更接近真的設備（沒有新關卡，每一項都有單元測試）：主機的 ping 一直送到 Ctrl+C、`snmpget` / `snmpwalk` / `snmpset`、SFTP；SLAAC 的穩定隱私識別碼與暫時位址；NTP 的多台伺服器、金鑰驗證與時鐘漂移；PoE 的 802.3bt、UPOE 的模式與降級供電；`line con 0` 的登入與逾時、BREAK 進 ROMMON 的密碼復原；時間型 ACL 的 `absolute`，圖形介面可以編輯 established、reflect / evaluate 與 time-range；FortiGate 介面的 MTU 與 tcp-mss、政策的 tcp-mss、政策路由；封包擷取看得到背景的控制訊框（依時間排序、匯出成真的位元組）；FHRP 的驗證與計時器；MAC 位址表真的決定訊框送到哪裡（靜態項目指錯埠、冒用 MAC、MAC flapping）；傳統的 PVST+（listening / learning、max age、根橋的計時器、UplinkFast、BackboneFast、依模式的 BPDU）；IPv6 的鄰居快取（NS / NA、REACHABLE / STALE / DELAY）與擷取得到 IPv6 的封包（含定期的 RA）；ICMPv6 的 Destination Unreachable 與 IOS / FortiGate 的 IPv6 ping、traceroute；IPv4 的 Destination Unreachable 也是真的封包；IPv6 的 Packet Too Big、來源分段與路徑 MTU；traceroute 是真的探測封包（Time Exceeded、Port Unreachable，UDP / ICMP / TCP 三種探測，路由迴圈時 TTL 真的減到 0），`dig` 打到沒開的埠是 connection refused；ACL 的埠條件（`eq` 好幾個埠 / `neq` / `gt` / `lt` / `range`）與 `show access-lists <名稱>`、`clear access-list counters`，IPv6 ACL 的 ICMP 類型，IPv6 的 traceroute 也有業者骨幹那幾站 | — | 很多行為原本是「一次算好、馬上完成」，和真的設備上看到的過程、訊息、封包對不起來；使用者要求能做的都盡量做到最真實 |
 
 ## 20. 大型資料中心與 AI 資料中心的設計
 

@@ -3,6 +3,7 @@ import { ipsecCards } from './panel-tun.js';
 import { acl6Cards } from './panel-v6.js';
 import { zbfCard } from './panel-zbf.js';
 import { ICMP_TYPES, isNexus } from '../engine/mtu.js';
+import { portSpecOk, portSpecText } from '../engine/aclport.js';
 import { h, icon, button, toast } from './dom.js';
 import {
   inp, sel, toggle, field, note, kv, del, cardHead, badge, grid2, bind, linkBadge, ifaceNote,
@@ -665,11 +666,15 @@ const aclRules = (dev) => dev.ifaces.flatMap((i) => [...(i.aclIn || []), ...(i.a
 function aclAdv(ctx, r) {
   const { dev } = ctx;
   const ranges = Object.keys(dev.timeRanges || {});
-  const set = [r.established ? 'established' : '', r.reflect ? `reflect ${r.reflect}${r.rtimeout ? ' timeout ' + r.rtimeout : ''}` : '', r.tr ? `time-range ${r.tr}` : ''].filter(Boolean);
+  const l4 = r.proto === 'tcp' || r.proto === 'udp';
+  const set = [l4 && r.sport ? '來源埠' + portSpecText(r.sport) : '', r.established ? 'established' : '', r.reflect ? `reflect ${r.reflect}${r.rtimeout ? ' timeout ' + r.rtimeout : ''}` : '', r.tr ? `time-range ${r.tr}` : ''].filter(Boolean);
   const off = () => r.tr && !rangeActive(ctx.state, dev, r.tr);
   return h('details', { class: 'api-tpl acl-adv', open: advOpen.has(r), ontoggle: (e) => { if (e.target.open) advOpen.add(r); else advOpen.delete(r); } },
-    h('summary', {}, h('span', { text: '進階' }), set.length ? h('span', { class: 'mono', text: set.join(' ') }) : h('span', { class: 'muted', text: 'established、reflect、time-range' }),
+    h('summary', {}, h('span', { text: '進階' }), set.length ? h('span', { class: 'mono', text: set.join(' ') }) : h('span', { class: 'muted', text: '來源埠、established、reflect、time-range' }),
       r.tr ? ctx.live(() => h('span', { class: 'hits' + (off() ? '' : ' hot'), text: off() ? '現在不生效' : '生效中' })) : null),
+    // 來源埠：回應的封包（permit tcp any eq 443 any）、或限制對方只能從某些埠連過來
+    l4 && field('來源埠', Object.assign(inp(ctx, () => r.sport || '', (v) => { if (v) r.sport = v; else delete r.sport; }, { ph: '全部（例如 443、>1023、1024-65535）', check: portSpecOk, rerender: true }),
+      { title: '來源埠：443、80,443（好幾個）、1024-65535（範圍）、>1023（大於）、<1024（小於）、!23（不等於）；空白是全部' })),
     r.proto === 'tcp' && h('div', { class: 'toggles' }, toggle(ctx, () => r.established, (v) => { if (v) r.established = true; else delete r.established; },
       'established：只比對連線的回應（有 ACK 或 RST 的 TCP），主動連進來的 SYN 不算', { rerender: true })),
     r.action === 'permit' && grid2(
@@ -761,12 +766,15 @@ export function aclTab(ctx, body) {
             }), hitBadge(ctx, r))));
           return;
         }
+        // 埠的條件比較長（範圍、好幾個埠）：和 ICMP 的類型一樣放到第二列，不擠在 58 像素的小格子裡
+        const widePort = (r.proto === 'tcp' || r.proto === 'udp') && String(r.port || '').length > 5;
         card.append(h('div', { class: 'acl-row ' + r.action },
-          h('div', { class: 'acl-l1' + (r.proto === 'icmp' ? ' icmp' : '') }, h('span', { class: 'pno', text: n + 1 }),
+          h('div', { class: 'acl-l1' + (r.proto === 'icmp' || widePort ? ' icmp' : '') }, h('span', { class: 'pno', text: n + 1 }),
             sel(ctx, () => r.action, (v) => { r.action = v; if (v !== 'permit') { delete r.reflect; delete r.rtimeout; } }, [['permit', '允許 permit'], ['deny', '拒絕 deny']], { rerender: true }),
-            sel(ctx, () => r.proto, (v) => { r.proto = v; if (v !== 'icmp') delete r.icmp; if (v !== 'tcp' && v !== 'udp') r.port = ''; if (v !== 'tcp') delete r.established; }, [['ip', 'ip（全部）'], ['tcp', 'tcp'], ['udp', 'udp'], ['icmp', 'icmp']], { rerender: true }),
+            sel(ctx, () => r.proto, (v) => { r.proto = v; if (v !== 'icmp') delete r.icmp; if (v !== 'tcp' && v !== 'udp') { r.port = ''; delete r.sport; } if (v !== 'tcp') delete r.established; }, [['ip', 'ip（全部）'], ['tcp', 'tcp'], ['udp', 'udp'], ['icmp', 'icmp']], { rerender: true }),
             r.proto === 'icmp' ? sel(ctx, () => r.icmp || '', (v) => { if (v) r.icmp = v; else delete r.icmp; }, [['', '全部類型'], ...ICMP_TYPES.map((t) => [t, t])])
-              : inp(ctx, ...bind(r, 'port'), { ph: '埠', check: isPortNo, w: '58px' }),
+              : Object.assign(inp(ctx, ...bind(r, 'port'), { ph: '埠', check: portSpecOk, rerender: true, ...(widePort ? {} : { w: '58px' }) }),
+                { title: '目的埠：443、80,443（好幾個）、1024-65535（範圍）、>1023（大於）、<1024（小於）、!23（不等於）；空白是全部' }),
             up, del(() => { list.splice(n, 1); ctx.commit(true); })),
           h('div', { class: 'acl-l2' },
             inp(ctx, ...bind(r, 'src'), { ph: '來源：any 或 10.0.20.0/24', check: isAddr }), h('span', { text: '→' }),

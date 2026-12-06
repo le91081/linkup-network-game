@@ -608,3 +608,111 @@ test('路由迴圈：traceroute 看得到同樣的兩站輪流出現到第 30 �
   await expect(out(page)).toContainText(/\d\s+8[.]8[.]8[.]8\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms/);
   expect(await scan(page, '#panel', 'FortiGate・CLI')).toEqual([]);
 });
+
+test('ACL 的埠條件：range / gt / lt / neq / eq 好幾個埠；圖形介面的欄位放得下、來源埠在「進階」；show access-lists <名稱>、clear access-list counters、no <整條規則>', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l35');
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'ip access-list extended EDGE', 'deny udp any any range 33434 33534', 'permit tcp any gt 1023 any eq 22 443', 'deny tcp any any lt 1024', 'permit udp any any neq 53', 'permit icmp any any', 'exit',
+    'ipv6 access-list V6EDGE', 'deny udp any any range 33434 33534', 'permit tcp any gt 1023 any eq 22 443', 'permit ipv6 any any');
+  // IPv6 ACL 模式的提示字元
+  await expect(out(page)).toContainText('R1(config-ipv6-acl)# permit ipv6 any any');
+  await typeCmd(page, 'exit', 'interface GigabitEthernet0/0/0', 'ip access-group EDGE in', 'ipv6 traffic-filter V6EDGE in', 'end', 'clear', 'show access-lists EDGE', 'show ipv6 access-list V6EDGE');
+  await expect(out(page)).toContainText(/Extended IP access list EDGE\s*10 deny udp any any range 33434 33534\s*20 permit tcp any gt 1023 any eq 22 443\s*30 deny tcp any any lt 1024\s*40 permit udp any any neq 53\s*50 permit icmp any any/);
+  await expect(out(page)).toContainText(/IPv6 access list V6EDGE\s*deny udp any any range 33434 33534 sequence 10\s*permit tcp any gt 1023 any eq 22 443 sequence 20\s*permit ipv6 any any sequence 30/);
+  // 主機：預設的 traceroute（UDP 33434 起）被擋掉，-I 走得完；IPv6 也一樣
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'traceroute -n 10.2.0.50');
+  await expect(out(page)).toContainText(/1\s+10[.]1[.]0[.]1\s+[\d.]+ ms !X \*\s+[\d.]+ ms !X/);
+  await typeCmd(page, 'clear', 'traceroute -n -I 10.2.0.50');
+  await expect(out(page)).toContainText(/3\s+10[.]2[.]0[.]50\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms/);
+  await typeCmd(page, 'clear', 'traceroute -n 2001:db8:2:0:7691:c2f6:62b:e62e');
+  await expect(out(page)).toContainText(/1\s+2001:db8:1::1\s+[\d.]+ ms !X\s+[\d.]+ ms !X\s+[\d.]+ ms !X/);
+  expect(await scan(page, '#panel', 'PC-1・終端機（ACL 的埠條件）')).toEqual([]);
+  // 命中次數、只清一份、用內容刪規則
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'clear', 'show access-lists EDGE');
+  await expect(out(page)).toContainText(/10 deny udp any any range 33434 33534 \(3 matches\)/);
+  await expect(out(page)).toContainText(/50 permit icmp any any \(\d+ matches\)/);
+  await typeCmd(page, 'clear access-list counters EDGE', 'clear', 'show access-lists', 'show access-lists NOPE');
+  await expect(out(page)).toContainText(/10 deny udp any any range 33434 33534\s*20 permit tcp/);
+  await expect(out(page)).not.toContainText('matches');
+  await expect(out(page)).toContainText('這台設備沒有叫「NOPE」的 ACL');
+  await typeCmd(page, 'configure terminal', 'ip access-list extended EDGE', 'no deny tcp any any lt 1024', 'no deny tcp any any lt 1024', 'end', 'clear', 'show access-lists EDGE');
+  await expect(out(page)).toContainText(/20 permit tcp any gt 1023 any eq 22 443\s*40 permit udp any any neq 53/);
+  expect(await scan(page, '#panel', 'R1・CLI（ACL 的埠條件）')).toEqual([]);
+  // 圖形介面：長的埠條件換到第二行、整個看得到；來源埠在「進階」裡
+  await pick(page, 'r1', 'ACL');
+  const port = (n) => page.locator('#panel .acl-l1 input.inp').nth(n);
+  await expect(port(0)).toHaveValue('33434-33534');
+  await expect(port(0)).not.toHaveClass(/bad/);
+  expect(await port(0).evaluate((e) => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().width > 100)).toBe(true);
+  await expect(port(1)).toHaveValue('22,443');
+  await expect(port(2)).toHaveValue('!53');
+  await expect(page.locator('#panel .acl-adv summary').nth(1)).toContainText('來源埠 gt 1023');
+  await expect(page.locator('#panel .acl-l2.note', { hasText: '來源埠 gt 1023（用指令設定的條件）' })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'R1・ACL（埠條件）')).toEqual([]);
+  await page.locator('#panel .acl-adv summary').nth(1).click();
+  const sport = page.locator('#panel .acl-adv[open] .field', { hasText: '來源埠' }).locator('input');
+  await expect(sport).toHaveValue('>1023');
+  await sport.fill('1024-65535'); await sport.press('Enter');
+  await port(0).fill('abc');
+  await expect(port(0)).toHaveClass(/bad/);
+  await port(0).fill('>1023'); await port(0).press('Enter');
+  await expect(port(0)).toHaveValue('>1023');
+  expect(await port(0).evaluate((e) => Math.round(e.getBoundingClientRect().width))).toBeLessThan(100);
+  expect(await scan(page, '#panel', 'R1・ACL（改過之後）')).toEqual([]);
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'clear', 'show access-lists EDGE');
+  await expect(out(page)).toContainText(/10 deny udp any any gt 1023\s*20 permit tcp any range 1024 65535 any eq 22 443/);
+});
+
+test('IPv6 的業者骨幹：traceroute6 過了業者的閘道還有幾站（3fff:…，有的不回應）；ping -t 停在骨幹裡；IOS 與 FortiGate 的 traceroute 也看得到', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l118');
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'traceroute -6 -n 2606:2800:220:1:248:1893:25c8:1946');
+  await expect(out(page)).toContainText(/1\s+2001:db8:[0-9a-f:]+::1\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s+（R1）\s*2\s+2001:db8:ff00:12::1\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s+（業者的閘道）\s*3\s+3fff:[0-9a-f:]+\s+[\d.]+ ms/);
+  await expect(out(page)).toContainText(/\d\s+\* \* \*\s/);
+  await expect(out(page)).toContainText(/7\s+2606:2800:220:1:248:1893:25c8:1946\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms/);
+  await expect(out(page)).toContainText('第 2–6 站在網際網路上');
+  await expect(out(page)).toContainText('3fff:… 是保留給文件用的位址（RFC 9637）');
+  // 名稱有 AAAA：自己選 IPv6，最後一站印名稱
+  await typeCmd(page, 'clear', 'traceroute www.example.com');
+  await expect(out(page)).toContainText(/7\s+www[.]example[.]com [(]2606:2800:220:1:248:1893:25c8:1946[)]\s+[\d.]+ ms/);
+  // Hop Limit 只給 3：死在骨幹的第一台，它回 Time Exceeded；給 5：那一站不回應，只有逾時
+  await typeCmd(page, 'clear', 'ping -c 1 -t 3 2606:2800:220:1:248:1893:25c8:1946');
+  await expect(out(page)).toContainText(/From 3fff:[0-9a-f:]+ icmp_seq=1 Time exceeded: Hop limit/);
+  await expect(out(page)).toContainText('那一站回了 Time Exceeded');
+  await typeCmd(page, 'clear', 'ping -c 1 -t 5 2606:2800:220:1:248:1893:25c8:1946');
+  await tick(page, 2);
+  await expect(out(page)).toContainText('沒有收到那一站的 Time Exceeded');
+  await expect(out(page)).not.toContainText('From 3fff');
+  await expect(out(page)).toContainText('1 packets transmitted, 0 received, 100% packet loss');
+  expect(await scan(page, '#panel', '辦公室 PC・終端機（IPv6 的骨幹）')).toEqual([]);
+  // 封包擷取：骨幹路由器回的 Time Exceeded 是真的封包
+  await pick(page, 'pc1', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'traceroute -6 -n -q 1 2606:2800:220:1:248:1893:25c8:1946');
+  await expect(out(page)).toContainText(/7\s+2606:2800:220:1:248:1893:25c8:1946/);
+  await pick(page, 'pc1', '封包擷取');
+  await page.locator('#panel input[placeholder^="篩選"]').fill('icmpv6.type == 3');
+  // 七站一站一個探測封包：R1、業者的閘道、骨幹三台有回（一台不回應），目的地回的是 Port Unreachable
+  await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 5 個');
+  await expect(page.locator('#panel .cap-list .cap-row', { hasText: '3fff:' })).toHaveCount(3);
+  expect(await scan(page, '#panel', '辦公室 PC・封包擷取（IPv6 的骨幹）')).toEqual([]);
+  // IOS：位址是大寫
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'traceroute ipv6 2606:2800:220:1:248:1893:25c8:1946');
+  await expect(out(page)).toContainText(/1 2001:DB8:FF00:12::1 \d+ msec \d+ msec \d+ msec\s*2 3FFF:[0-9A-F:]+ \d+ msec \d+ msec \d+ msec/);
+  await expect(out(page)).toContainText(/6 2606:2800:220:1:248:1893:25C8:1946 \d+ msec \d+ msec \d+ msec/);
+  expect(await scan(page, '#panel', 'R1・CLI（IPv6 的骨幹）')).toEqual([]);
+  // FortiGate
+  await open(page, 'l119');
+  await pick(page, 'fg', 'CLI');
+  await typeCmd(page, 'execute tracert6 2001:4860:4860::8888');
+  await expect(out(page)).toContainText(/1\s+2001:db8:ff00:61::1\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms\s*2\s+\* \* \*\s*3\s+3fff:[0-9a-f:]+\s+[\d.]+ ms/);
+  await expect(out(page)).toContainText(/5\s+2001:4860:4860::8888\s+[\d.]+ ms\s+[\d.]+ ms\s+[\d.]+ ms/);
+  expect(await scan(page, '#panel', 'FortiGate・CLI（IPv6 的骨幹）')).toEqual([]);
+});

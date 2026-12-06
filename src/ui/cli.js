@@ -7,9 +7,9 @@ import { lispShow, deviceTracking } from '../engine/sda.js';
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, parseMask, netOf } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, net6 } from '../engine/ip6.js';
-import { dhcp6Bindings, hits6Of, DHCP6_PREF, DHCP6_VALID, transact6, pmtuRows, clearPmtu } from '../engine/sim6.js';
+import { dhcp6Bindings, hits6Of, clearHits6, DHCP6_PREF, DHCP6_VALID, transact6, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { acl6Text } from '../engine/ios.js';
-import { vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsOf, fmtDur, portfastOn, macRows, clearMac, macAgeOf, sessionRows, clearSessions, saInfo, isTrunk, dtpSpeaker, unreachOf } from '../engine/sim.js';
+import { vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsOf, clearHits, fmtDur, portfastOn, macRows, clearMac, macAgeOf, sessionRows, clearSessions, saInfo, isTrunk, dtpSpeaker, unreachOf } from '../engine/sim.js';
 import { pingStats, iosMs } from '../engine/latency.js';
 import { traceroute } from '../engine/traceroute.js';
 import { cdpCfg, lldpCfg, cdpOn, lldpTxOn, lldpRxOn, neighbors, ndCounters, cdpCapText } from '../engine/disc.js';
@@ -59,7 +59,7 @@ import { showEvpnSummary, showEvpnTable, showL2routeMac, showL2routeMacIp, showA
 import { registerShow } from '../engine/automation.js';
 import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
-import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs } from '../engine/ios.js';
+import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs, aclCatalog } from '../engine/ios.js';
 import { ipMtu, ip6Mtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
 import { tunByName, tunnelDetail, dmvpnLines, nhrpLines, nhsLines, ipsecProfileLines, cryptoSessionLines, transformSetLines, bfdLines, pkiCertLines, pkiTrustpointLines } from './cli-tun.js';
 import { cacheFlowLines, flowMonitorLines, flowExporterLines } from './cli-flow.js';
@@ -359,12 +359,7 @@ const SHOW = {
       ? [`${longIf(i.label)} is in server mode`, `  Using pool: ${i.dhcp6}`, '  Preference value: 0', '  Hint from client: ignored', '  Rapid-Commit: disabled']
       : [`${longIf(i.label)} is in relay mode`, '  Relay destinations:', `    ${i.relay6.toUpperCase()}`]);
   },
-  'show ipv6 access-list': (st, d) => {
-    const all = Object.entries(d.acl6 || {});
-    if (!all.length) return ['（沒有任何 IPv6 ACL）'];
-    return all.flatMap(([name, l]) => [`IPv6 access list ${name}`, ...l.slice().sort((a, b) => a.seq - b.seq).map((r) => `    ${acl6Text(r)}${hits6Of(r) ? ` (${hits6Of(r)} match${hits6Of(r) > 1 ? 'es' : ''})` : ''} sequence ${r.seq}`),
-      '（結尾隱含：permit icmp any any nd-na、permit icmp any any nd-ns、deny ipv6 any any）']);
-  },
+  'show ipv6 access-list': (st, d) => acl6ShowLines(d),
   'show vlan brief': (st, d) => {
     if (!isSw(d)) return ['% 這個指令只適用於交換器'];
     const o = [pad('VLAN', 6) + pad('Name', 18) + pad('Status', 10) + 'Ports', '---- ' + '-'.repeat(17) + ' --------- ' + '-'.repeat(30)];
@@ -824,18 +819,8 @@ const SHOW = {
     return o;
   },
   'show time-range': (st, d) => timeRangeLines(st, d),
-  'show access-lists': (st, d) => {
-    const o = [];
-    for (const i of d.ifaces) for (const [key, dir] of [['aclIn', 'in'], ['aclOut', 'out']]) {
-      if (!i[key] || !i[key].length) continue;
-      o.push(`Extended IP access list ${aclName(i, dir)}`);
-      { const qs = aclSeqs(i[key]); i[key].forEach((r, n) => o.push(`    ${qs[n]} ${aclLine(r)}${r.tr ? (TR_OFF.has(r) ? ' (inactive)' : ' (active)') : ''}${hitsOf(r) ? ` (${hitsOf(r)} matches)` : ''}`)); }
-    }
-    // Reflexive ACL：暫時規則（位址與埠和送出去的那個封包相反）與剩下的秒數
-    const ph = (ip, p) => `host ${fmtIp(ip)}${p != null ? ' eq ' + p : ''}`;
-    for (const x of reflexLists(st, d)) o.push(`Reflexive IP access list ${x.name}`, ...x.rows.map((e) => `     permit ${e.proto} ${ph(e.src, e.sport)} ${ph(e.dst, e.dport)}${e.hits ? ` (${e.hits} matches)` : ''} (time left ${e.left})`));
-    return o.length ? o : ['沒有設定任何 ACL'];
-  },
+  'show access-lists': (st, d) => aclShowLines(st, d),
+  'show ip access-lists': (st, d) => aclShowLines(st, d),
   // IPv6 的鄰居快取（相當於 IPv4 的 ARP 表）。Age 是距離上一次確認對方還在過了幾分鐘
   'show ipv6 neighbors': (st, d) => {
     if (!d.ifaces.some((i) => i.rt && i.rt.v6 && i.rt.v6.ll != null)) return ['% 這台設備沒有 IPv6'];
@@ -2465,6 +2450,36 @@ function udldLines(st, d, nb) {
   if (nb) return ['Port       Device Name       Device ID     Port ID       Neighbor State', '----       -----------       ---------     -------       --------------', ...ports.map((p) => { const s = stateOf(p); return `${p.label.padEnd(11)}${(s[1] || '').padEnd(18)}${'1'.padEnd(14)}${(s[2] || '-').padEnd(14)}${s[0]}`; })];
   return ports.flatMap((p) => { const s = stateOf(p); return ['', `Interface ${longIf(p.label)}`, '---', `Port enable administrative configuration setting: Enabled${udldMode(d, p.id) === 'aggressive' ? ' / in aggressive mode' : ''}`, 'Port enable operational state: Enabled', `Current bidirectional state: ${s[0]}`, `Current operational state: ${/err/.test(s[0]) ? 'Disabled port' : 'Advertisement - Single neighbor detected'}`, 'Message interval: 15000 ms', 'Time out interval: 5000 ms']; });
 }
+/**
+ * show access-lists [<名稱>]：這台設備上每一份 IPv4 ACL —— 掛在介面上的、還沒掛的、標準 ACL、reflexive list。
+ * 同一份 ACL 掛在好幾個介面上只列一次，命中次數是每個介面加起來的（真的設備上本來就只有一份）
+ */
+function aclShowLines(st, d, want) {
+  const W = want == null ? null : String(want).toUpperCase(), o = [];
+  const stdAddr = (src) => { const c = String(src); if (c === 'any') return 'any'; const [ip, b] = c.split('/'); return b == null || +b === 32 ? ip : `${ip}, wildcard bits ${fmtIp((~parseIp(fmtMask(+b))) >>> 0)}`; };
+  for (const a of aclCatalog(d)) {
+    if (W != null && a.name.toUpperCase() !== W) continue;
+    const l = a.lists[0], qs = aclSeqs(l);
+    o.push(`${a.std ? 'Standard' : 'Extended'} IP access list ${a.name}`);
+    l.forEach((r, n) => {
+      const hits = a.lists.reduce((s, x) => s + (x[n] ? hitsOf(x[n]) : 0), 0);
+      o.push(`    ${qs[n]} ${a.std ? `${r.action} ${stdAddr(r.src)}` : aclLine(r)}${r.tr ? (TR_OFF.has(r) ? ' (inactive)' : ' (active)') : ''}${hits ? ` (${hits} match${hits > 1 ? 'es' : ''})` : ''}`);
+    });
+  }
+  // Reflexive ACL：暫時規則（位址與埠和送出去的那個封包相反）與剩下的秒數
+  const ph = (ip, p) => `host ${fmtIp(ip)}${p != null ? ' eq ' + p : ''}`;
+  for (const x of reflexLists(st, d)) if (W == null || x.name.toUpperCase() === W) o.push(`Reflexive IP access list ${x.name}`, ...x.rows.map((e) => `     permit ${e.proto} ${ph(e.src, e.sport)} ${ph(e.dst, e.dport)}${e.hits ? ` (${e.hits} match${e.hits > 1 ? 'es' : ''})` : ''} (time left ${e.left})`));
+  if (o.length) return o;
+  return [W == null ? '沒有設定任何 ACL' : `（這台設備沒有叫「${W}」的 ACL：show access-lists 不加名稱可以列出全部）`];
+}
+/** show ipv6 access-list [<名稱>] */
+function acl6ShowLines(d, want) {
+  const W = want == null ? null : String(want).toUpperCase();
+  const all = Object.entries(d.acl6 || {}).filter(([name]) => W == null || name.toUpperCase() === W);
+  if (!all.length) return [W == null ? '（沒有任何 IPv6 ACL）' : `（這台設備沒有叫「${W}」的 IPv6 ACL：show ipv6 access-list 不加名稱可以列出全部）`];
+  return all.flatMap(([name, l]) => [`IPv6 access list ${name}`, ...l.slice().sort((a, b) => a.seq - b.seq).map((r) => `    ${acl6Text(r)}${hits6Of(r) ? ` (${hits6Of(r)} match${hits6Of(r) > 1 ? 'es' : ''})` : ''} sequence ${r.seq}`),
+    '（結尾隱含：permit icmp any any nd-na、permit icmp any any nd-ns、deny ipv6 any any）']);
+}
 const CMDS = Object.keys(SHOW).filter((k) => !k.startsWith('_'));
 const match = (tokens, cmd) => {
   const w = cmd.split(' ');
@@ -2933,9 +2948,32 @@ function showOrPing(app, devId, line, print) {
     monitorLines(d, tok[3], st).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     return true;
   }
+  // show [ip] access-lists <名稱或編號>、show ipv6 access-list <名稱>：只看那一份
+  if (tok[0].length >= 2 && 'show'.startsWith(tok[0])) {
+    const k = tok[1] === 'ip' || tok[1] === 'ipv6' ? 2 : 1, w = tok[k] || '';
+    if (tok.length === k + 2 && w.length >= 3 && 'access-lists'.startsWith(w)) {
+      const name = line.trim().split(/\s+/)[k + 1];
+      (tok[1] === 'ipv6' ? acl6ShowLines(d, name) : aclShowLines(st, d, name)).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
+      return true;
+    }
+  }
   if (tok[0] === 'clear' && tok.length > 1) {
     const rest = tok.slice(1).join(' ');
     if (rest.startsWith('arp')) clearArp(st, d);
+    else if (/^(ip )?access-list( |$)/.test(rest)) {
+      // clear [ip] access-list counters [<名稱或編號>]：命中次數歸零（不寫名稱就是全部）
+      const k = tok[1] === 'ip' ? 3 : 2, want = tok[k + 1];
+      if (!tok[k] || !'counters'.startsWith(tok[k]) || tok.length > k + 2) { print('% 用法：clear access-list counters [<名稱或編號>]', 'warn'); return true; }
+      const hitList = aclCatalog(d).filter((a) => !want || a.name.toUpperCase() === want.toUpperCase());
+      if (want && !hitList.length) { print(`% 這台設備沒有叫「${want.toUpperCase()}」的 ACL（show access-lists 可以列出全部）`, 'warn'); return true; }
+      for (const a of hitList) for (const l of a.lists) l.forEach(clearHits);
+    }
+    else if (/^ipv6 access-list( |$)/.test(rest)) {
+      // clear ipv6 access-list [<名稱>]
+      const want = tok[3], all = Object.entries(d.acl6 || {}).filter(([n]) => !want || n.toUpperCase() === want.toUpperCase());
+      if (want && !all.length) { print(`% 這台設備沒有叫「${want.toUpperCase()}」的 IPv6 ACL（show ipv6 access-list 可以列出全部）`, 'warn'); return true; }
+      for (const [, l] of all) l.forEach(clearHits6);
+    }
     else if (/^ipv6 nei/.test(rest)) clearNd(st, d);
     else if (/^ipv6 mtu/.test(rest)) clearPmtu(st, d);
     else if (/^mac/.test(rest)) clearMac(st, d);

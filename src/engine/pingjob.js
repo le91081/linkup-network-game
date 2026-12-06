@@ -96,7 +96,7 @@ export function pingStep(state, job) {
   }
   // 不通的原因（遊戲加的註解）：第一次不通、或原因換了才說一次，不會每一個封包都重複
   // -t 給的 TTL 不夠走到：不是路由迴圈，是自己叫它只走這幾站
-  const why = res.ok ? null : job.ttl && res.ttlx ? `-t ${job.ttl}：封包的 ${v6 ? 'Hop Limit' : 'TTL'} 只有 ${job.ttl}，走到第 ${job.ttl} 站就用完了，那一站回了 Time Exceeded（traceroute 就是這樣一站一站把路徑探出來的）` : res.reason || '';
+  const why = res.ok ? null : job.ttl && res.ttlx ? `-t ${job.ttl}：封包的 ${v6 ? 'Hop Limit' : 'TTL'} 只有 ${job.ttl}，走到第 ${job.ttl} 站就用完了，${res.unr && res.unr.code === 'T' ? '那一站回了 Time Exceeded' : '但是沒有收到那一站的 Time Exceeded（有的路由器不回，或它的回答送不回來）'}（traceroute 就是這樣一站一站把路徑探出來的）` : res.reason || '';
   if (why && why !== job.why) put('  ↳ ' + why, 'hint');
   job.why = why;
   return { res, lines };

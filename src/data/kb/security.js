@@ -6,12 +6,13 @@ export const SECURITY = [
     body: [
       '標準 ACL（1–99）只看來源位址，要放在靠近目的地的地方；延伸 ACL（100–199 或命名）看來源、目的、協定與連接埠，放在靠近來源的地方，早點擋掉。',
       '套在介面上要指定方向：in 是進入這個介面時比對，out 是離開時。萬用遮罩和子網路遮罩相反：0 表示要一樣、1 表示不管（0.0.0.255 = 前三段要一樣）。',
+      '連接埠不只能寫 eq：eq 後面可以列好幾個埠（eq 80 443），range 是一段範圍（range 1024 65535，兩端都算），gt / lt 是大於 / 小於，neq 是那個埠以外。寫在來源位址後面的是來源埠，寫在目的位址後面的是目的埠：用戶端的來源埠是隨機的高位埠，所以「permit tcp any gt 1023 any eq 443」很常見；traceroute 的 UDP 探測封包用 33434 起的埠（range 33434 33534）。',
       'ACL 沒有狀態：放行了去程，回程一樣要被放行（或用 established、reflexive ACL、ZBF / 防火牆的狀態檢查）。',
       '規則後面加 time-range <名稱> 就只在那個時段生效：periodic 是每週固定的時間，absolute 是一段固定的日期時間（例如只開放到月底的臨時規則）；兩種都有的時候，periodic 只在 absolute 的期間裡才算。看的是設備自己的時鐘與時區：沒有對時、沒有設 clock timezone 的設備，會在錯的時間生效。',
     ],
     steps: { t: '比對順序', items: ['從第一條開始，依序號由小到大比對。', '第一條符合的：permit 就放行、deny 就丟掉，結束。', '全部都不符合：隱含的 deny any，丟掉。', '介面上沒有套 ACL（或套了不存在的 ACL）：全部放行。'] },
     pit: ['少了最後的 permit any：只想擋一台，結果全部被擋。', 'permit any 寫在最前面：後面的 deny 永遠不會被比對到。', '方向套反了（in / out）。'],
-    cmd: [{ v: 'Cisco IOS', c: ['ip access-list extended WEB-ONLY', ' permit tcp 10.2.0.0 0.0.0.255 host 10.1.0.10 eq 443', ' deny ip any any log', 'interface Gi0/0/1', ' ip access-group WEB-ONLY in', 'show access-lists'] }],
+    cmd: [{ v: 'Cisco IOS', c: ['ip access-list extended WEB-ONLY', ' permit tcp 10.2.0.0 0.0.0.255 host 10.1.0.10 eq 443', ' permit tcp any gt 1023 host 10.1.0.10 range 8000 8100', ' deny ip any any log', 'interface Gi0/0/1', ' ip access-group WEB-ONLY in', 'show access-lists WEB-ONLY', 'clear access-list counters WEB-ONLY'] }],
     see: ['stateful-fw', 'zbf', 'ports'],
   },
   {

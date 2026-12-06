@@ -6,6 +6,7 @@ import { fmtIp } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, isLinkLocal } from '../engine/ip6.js';
 import { route6Rows, mode6, hits6Of, ACL6_IMPLICIT, acl6Line, ICMP6_TYPES, duidOf } from '../engine/sim6.js';
 import { stubText } from '../engine/eigrp.js';
+import { portSpecOk, portSpecText } from '../engine/aclport.js';
 
 const isLl = (v) => isIp6(v) && isLinkLocal(parseIp6(v));
 /** ACL 的位址：any、host <位址>、<前綴>/<長度> */
@@ -206,6 +207,9 @@ export function dhcp6PoolsCard(ctx) {
   return card;
 }
 
+/** 埠的條件寫成範圍、好幾個埠時比較長：欄位換到第二行、放寬（和 IPv4 的 ACL 一樣） */
+const widePort = (r) => (r.proto === 'tcp' || r.proto === 'udp') && String(r.port || '').length > 5;
+const PORT_TIP = '目的埠：443、80,443（好幾個）、1024-65535（範圍）、>1023（大於）、<1024（小於）、!23（不等於）；空白是全部';
 /** ACL 分頁的 IPv6 部分 */
 export function acl6Cards(ctx, body) {
   const { dev, state } = ctx;
@@ -220,17 +224,19 @@ export function acl6Cards(ctx, body) {
     const sorted = list.slice().sort((a, b) => a.seq - b.seq);
     sorted.forEach((r, n) => {
       card.append(h('div', { class: 'acl-row ' + r.action },
-        h('div', { class: 'acl-l1' + (r.proto === 'icmp' ? ' icmp' : r.proto === 'tcp' || r.proto === 'udp' ? '' : ' noport') }, h('span', { class: 'pno', text: r.seq }),
+        h('div', { class: 'acl-l1' + (r.proto === 'icmp' || widePort(r) ? ' icmp' : r.proto === 'tcp' || r.proto === 'udp' ? '' : ' noport') }, h('span', { class: 'pno', text: r.seq }),
           sel(ctx, ...bind(r, 'action'), [['permit', '允許 permit'], ['deny', '拒絕 deny']], { rerender: true }),
           sel(ctx, () => r.proto || 'ipv6', (v) => { r.proto = v; if (v !== 'icmp') delete r.icmp; if (v !== 'tcp' && v !== 'udp') delete r.port; }, [['ipv6', 'ipv6（全部）'], ['tcp', 'tcp'], ['udp', 'udp'], ['icmp', 'icmp']], { rerender: true }),
           r.proto === 'icmp' ? sel(ctx, () => r.icmp || '', (v) => { if (v) r.icmp = v; else delete r.icmp; }, [['', '全部類型'], ...ICMP6_TYPES.map((t) => [t, t])])
-            : (r.proto === 'tcp' || r.proto === 'udp') ? inp(ctx, () => r.port || '', (v) => { if (v) r.port = v; else delete r.port; }, { ph: '目的埠', check: (v) => /^\d+$/.test(v) && +v <= 65535, w: '72px' }) : null,
+            : (r.proto === 'tcp' || r.proto === 'udp') ? Object.assign(inp(ctx, () => r.port || '', (v) => { if (v) r.port = v; else delete r.port; }, { ph: '目的埠', check: portSpecOk, rerender: true, ...(widePort(r) ? {} : { w: '72px' }) }), { title: PORT_TIP }) : null,
           h('button', { class: 'mini', type: 'button', title: '上移', disabled: n === 0, onclick: () => { const a = sorted[n - 1]; [a.seq, r.seq] = [r.seq, a.seq]; ctx.commit(true); } }, '↑'),
           del(() => { list.splice(list.indexOf(r), 1); ctx.commit(true); })),
         h('div', { class: 'acl-l2 v6' },
           inp(ctx, ...bind(r, 'src'), { ph: '來源：any、host 2001:db8::5、2001:db8:a::/64', check: isAddr6 }), h('span', { text: '→' }),
           inp(ctx, ...bind(r, 'dst'), { ph: '目的', check: isAddr6 }),
-          ctx.live(() => h('span', { class: 'hits' + (hits6Of(r) ? ' hot' : ''), title: '這條規則被比對命中的次數（執行測試或 ping 之後會增加）', text: `命中 ${hits6Of(r)}` })))));
+          ctx.live(() => h('span', { class: 'hits' + (hits6Of(r) ? ' hot' : ''), title: '這條規則被比對命中的次數（執行測試或 ping 之後會增加）', text: `命中 ${hits6Of(r)}` }))),
+        // 來源埠只能用指令設定（permit tcp any gt 1023 any eq 443）：這裡至少看得到，不會以為這一條沒有這個條件
+        (r.proto === 'tcp' || r.proto === 'udp') && r.sport ? h('div', { class: 'acl-l2 note' }, h('span', { class: 'muted', text: `來源埠${portSpecText(r.sport)}（用指令設定的條件）` })) : null));
     });
     card.append(...ACL6_IMPLICIT.map((r) => h('div', { class: 'acl-deny', text: '（隱含）' + acl6Line(r) })),
       h('div', { class: 'addrow' }, button('新增規則', { ic: 'plus', small: true, onclick: () => {

@@ -7,6 +7,7 @@ import { BCAST, countGiant, debugOf, flowTraceStart, onHop } from '../wire.js';
 import { sdwanPick, zoneHas, isMember, ZONE } from '../sdwan.js';
 import { CATALOG } from '../model.js';
 import { IPSEC_OVERHEAD, MTU_DEF, WIFI_MTU, icmpTypeMatch, ipMtu, isNexus, l2Mtu, mssClampOf, rxMtu } from '../mtu.js';
+import { portSpecHit } from '../aclport.js';
 import { agentOn } from '../snmp.js';
 import { bgpAccepts } from '../bgp.js';
 import { cloudOwns, cloudStep } from '../cloud.js';
@@ -91,8 +92,9 @@ function aclCheck(list, pkt, rx) {
     if (r.proto && r.proto !== 'ip' && r.proto !== pkt.proto) continue;
     if (r.icmp && !icmpTypeMatch(r.icmp, pkt)) continue; // permit icmp any any packet-too-big
     if (!addrMatch(r.src, pkt.src) || !addrMatch(r.dst, pkt.dst)) continue;
-    if (r.port && (pkt.proto === 'tcp' || pkt.proto === 'udp') && +r.port !== pkt.dport) continue;
-    if (r.sport && (pkt.proto === 'tcp' || pkt.proto === 'udp') && +r.sport !== pkt.sport) continue;
+    // 埠：eq（可以好幾個）、neq、gt、lt、range
+    if (r.port && (pkt.proto === 'tcp' || pkt.proto === 'udp') && !portSpecHit(r.port, pkt.dport)) continue;
+    if (r.sport && (pkt.proto === 'tcp' || pkt.proto === 'udp') && !portSpecHit(r.sport, pkt.sport)) continue;
     hit(r);
     if (r.action === 'permit' && r.reflect && rx) reflexAdd(rx.state, rx.dev, r.reflect, pkt, r.rtimeout);
     return r.action === 'permit' ? null : `ACL 第 ${n + 1} 條規則拒絕了這個封包`;

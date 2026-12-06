@@ -19,6 +19,7 @@ import { tpOf, urlTarget, caCert, validityError, issue, certHex, hexCert } from 
 import { logEvent, markReboot, transitFlows, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock, ntpServers } from './ops.js';
 import { girCommands, inMaint } from './nxgir.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
+import { portSpecText, readPortSpec } from './aclport.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
 import { CTS_PROMPT, CTS_HELP, CTS_UP, ctsCommands, ctsLines, ctsPortLines } from './cts.js';
 import { TEL_PROMPT, TEL_HELP, TEL_UP, telCommands, telLines } from './nxtel.js';
@@ -194,7 +195,7 @@ const PROMPT = {
   eigrp: '(config-router)#', eigrpn: '(config-router)#', eigrpaf: '(config-router-af)#', eigrpafif: '(config-router-af-interface)#', eigrptopo: '(config-router-af-topology)#', eigrp6: '(config-rtr)#', ripng: '(config-rtr)#', rip: '(config-router)#', trange: '(config-time-range)#', mstcfg: '(config-mst)#', keychain: '(config-keychain)#', kckey: '(config-keychain-key)#',
   zone: '(config-sec-zone)#', zpair: '(config-sec-zone-pair)#', icmap: '(config-cmap)#', ipmap: '(config-pmap)#', ipmapc: '(config-pmap-c)#',
   exec: '#', config: '(config)#', if: '(config-if)#', vlan: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
-  nxbgpaf: '(config-router-af)#', nxbgpnbr: '(config-router-neighbor)#', nxbgpnbraf: '(config-router-neighbor-af)#', cplane: '(config-cp)#', eem: '(config-applet)#', line: '(config-line)#', tacacs: '(config-server-tacacs)#', acl: '(config-ext-nacl)#', stdacl: '(config-std-nacl)#', radius: '(config-radius-server)#',
+  nxbgpaf: '(config-router-af)#', nxbgpnbr: '(config-router-neighbor)#', nxbgpnbraf: '(config-router-neighbor-af)#', cplane: '(config-cp)#', eem: '(config-applet)#', line: '(config-line)#', tacacs: '(config-server-tacacs)#', acl: '(config-ext-nacl)#', acl6: '(config-ipv6-acl)#', stdacl: '(config-std-nacl)#', radius: '(config-radius-server)#',
   isakmp: '(config-isakmp)#', tset: '(cfg-crypto-trans)#', cmap: '(config-crypto-map)#', ipsecprof: '(ipsec-profile)#', flowrec: '(config-flow-record)#', flowexp: '(config-flow-exporter)#', flowmon: '(config-flow-monitor)#', pkitp: '(ca-trustpoint)#', pkichain: '(config-cert-chain)#', pkicert: '(config-pubkey)#',
   ikev2prop: '(config-ikev2-proposal)#', ikev2pol: '(config-ikev2-policy)#', ikev2kr: '(config-ikev2-keyring)#', ikev2peer: '(config-ikev2-keyring-peer)#', ikev2prof: '(config-ikev2-profile)#', track: '(config-track)#', vrfdef: '(config-vrf)#', vpcdom: '(config-vpc-domain)#', vrfctx: '(config-vrf)#', vrfaf: '(config-vrf-af)#', ipvrf: '(config-vrf)#', archive: '(config-archive)#', archlog: '(config-archive-log-cfg)#', ipsla: '(config-ip-sla)#', slaecho: '(config-ip-sla-echo)#', bgp: '(config-router)#', rmap: '(config-route-map)#', qcmap: '(config-cmap)#', pmap: '(config-pmap)#', pmapc: '(config-pmap-c)#',
 };
@@ -203,9 +204,10 @@ const SERVICE_PORT = { www: 80, http: 80, https: 443, domain: 53, dns: 53, ssh: 
 /** IOS 印 IPv6 位址一律用大寫 */
 export const up6 = (a) => (a === 'any' ? 'any' : String(a).startsWith('host ') ? 'host ' + String(a).slice(5).toUpperCase() : String(a).toUpperCase());
 /** IPv6 ACL 的一條規則（IOS 的寫法） */
-export const acl6Text = (r) => `${r.action} ${r.proto || 'ipv6'} ${up6(r.src)}${r.sport ? ' eq ' + r.sport : ''} ${up6(r.dst)}${r.port ? ' eq ' + r.port : ''}${r.icmp ? ' ' + r.icmp : ''}`;
+export const acl6Text = (r) => `${r.action} ${r.proto || 'ipv6'} ${up6(r.src)}${portSpecText(r.sport)} ${up6(r.dst)}${portSpecText(r.port)}${r.icmp ? ' ' + r.icmp : ''}`;
 /**
- * [sequence <n>] permit|deny <ipv6|tcp|udp|icmp> <來源> [eq <埠>] <目的> [eq <埠>] [ICMP 類型] [log] [sequence <n>]
+ * [sequence <n>] permit|deny <ipv6|tcp|udp|icmp> <來源> [埠] <目的> [埠] [ICMP 類型] [log] [sequence <n>]
+ * 埠：eq <埠>…、neq <埠>、gt <埠>、lt <埠>、range <小> <大>（engine/aclport.js）
  * 位址：any、host <位址>、<前綴>/<長度>。回傳規則物件或 null
  */
 export function parseAcl6(t) {
@@ -227,10 +229,11 @@ export function parseAcl6(t) {
     return null;
   };
   const port = () => {
-    if (low(n) !== 'eq' || (proto !== 'tcp' && proto !== 'udp')) return '';
-    const v = SERVICE_PORT[low(n + 1)] || low(n + 1);
-    n += 2;
-    return /^\d+$/.test(String(v)) && +v <= 65535 ? String(v) : null;
+    if (proto !== 'tcp' && proto !== 'udp') return '';
+    const ps = readPortSpec(t, n, SERVICE_PORT);
+    if (!ps) return null;
+    n = ps.n;
+    return ps.spec;
   };
   const src = addr();
   if (!src) return null;
@@ -242,6 +245,7 @@ export function parseAcl6(t) {
   if (dport == null) return null;
   let icmp = '';
   if (proto === 'icmp' && ICMP6_TYPES.includes(low(n))) icmp = low(n++);
+  else if (proto === 'icmp' && low(n) === 'destination-unreachable') { icmp = 'unreachable'; n++; }
   if (low(n) === 'log') n++;
   if (low(n) === 'sequence' && /^\d+$/.test(t[n + 1] || '')) { seq = +t[n + 1]; n += 2; }
   if (n < t.length) return null;
@@ -308,6 +312,35 @@ const vpnAclOf = (t) => t.acl || 'VPN-' + String(t.name || 'VPN').replace(/[^\w.
 const splitList = (s) => String(s || '').split(/[,\s]+/).filter(Boolean);
 /** 通道的本地 / 遠端網段 → 定義「哪些流量要加密」的 ACL 規則 */
 const selRules = (t) => splitList(t.local).flatMap((src) => splitList(t.remote).map((dst) => ({ action: 'permit', proto: 'ip', src, dst, port: '' })));
+/**
+ * 這台設備上每一份 IPv4 ACL（show access-lists 用，和 running-config 印出來的是同一批）：
+ * 掛在介面上的（同一份掛在好幾個介面上時，每個介面各有一份內容一樣的複本）、還沒掛上去的、VPN 與 NAT 例外自動產生的、標準 ACL。
+ * 回傳 [{ name, std, lists: [規則清單…] }]：標準的在前面，編號的排在具名的前面
+ */
+export function aclCatalog(dev) {
+  const all = new Map();
+  const add = (name, std, list) => {
+    if (!list || !list.length) return;
+    if (!all.has(name)) all.set(name, { name, std, lists: [] });
+    all.get(name).lists.push(list);
+  };
+  for (const i of dev.ifaces || []) for (const [key, dir] of [['aclIn', 'in'], ['aclOut', 'out']]) if (i[key] && i[key].length) add(aclName(i, dir), false, i[key]);
+  for (const [name, list] of Object.entries(dev.aclDefs || {})) if (!all.has(name)) add(name, /^\d+$/.test(name) && +name < 100, list);
+  for (const t of dev.vpns || []) if (!all.has(vpnAclOf(t))) add(vpnAclOf(t), false, selRules(t));
+  // NAT 的範圍：圖形介面填的「NAT 例外」轉成一份 ACL；什麼都沒指定就是預設的 access-list 1 permit any
+  for (const i of dev.ifaces || []) {
+    if (!(i.nat || (i.natRule && !i.natOut)) || i.viaDialer || i.natAcl) continue;
+    const skip = splitList(i.natSkip);
+    if (skip.length) { const n = 'NAT-' + i.label.replace(/[^\w.]+/g, '_').toUpperCase(); if (!all.has(n)) add(n, false, [...skip.map((dst) => ({ action: 'deny', proto: 'ip', src: 'any', dst, port: '' })), { action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' }]); }
+    else if (!all.has('1')) add('1', true, [{ action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' }]);
+  }
+  // 具名的標準 ACL（只有 permit）；管理連線的來源限制在圖形介面改的時候只存在 mgmt.allow
+  const std = { ...(dev.stdAcls || {}) };
+  if (dev.mgmt && splitList(dev.mgmt.allow).length) std[dev.mgmt.aclName || 'MGMT'] = splitList(dev.mgmt.allow);
+  for (const [name, l] of Object.entries(std)) if (!all.has(name)) add(name, true, l.map((src) => ({ action: 'permit', proto: 'ip', src, dst: 'any', port: '' })));
+  const num = (n) => (/^\d+$/.test(n) ? 0 : 1);
+  return [...all.values()].sort((a, b) => (b.std - a.std) || (num(a.name) - num(b.name)) || (num(a.name) ? a.name.localeCompare(b.name) : +a.name - +b.name));
+}
 /** 這台設備的第一階段政策：用指令設定過就是那一份，否則從各通道的設定整理出來 */
 function isakmpOf(d) {
   if (d.isakmp && d.isakmp.length) return d.isakmp;
@@ -599,7 +632,8 @@ export function aclSeqs(list) {
   let last = 0;
   return (list || []).map((r) => (last = r.seq != null && +r.seq > last ? +r.seq : last + 10));
 }
-const stripSeq = ({ seq, ...r }) => r;
+/** 兩條 ACL 規則是不是同一條：比印出來的那一行（不看序號；圖形介面改過的規則，欄位的順序不一定和指令讀出來的一樣） */
+const sameRule = (a, b) => aclLine(a) === aclLine(b);
 
 function parseAclRule(tok0) {
   const tok1 = [...tok0], extra = {};
@@ -647,21 +681,19 @@ function parseAclRule0(tok) {
   const src = addr();
   if (!src) return null;
   // 來源埠：permit tcp any eq 179 any（回應的封包、或對方主動連過來時的來源埠）
+  // 埠的條件：eq <埠>…、neq、gt、lt、range <小> <大>（engine/aclport.js）
   let sport = '';
-  if ((tok[n] || '').toLowerCase() === 'eq' && (proto === 'tcp' || proto === 'udp')) {
-    const p = (tok[n + 1] || '').toLowerCase();
-    sport = String(SERVICE_PORT[p] || (p === 'bgp' ? 179 : p));
-    if (!/^\d+$/.test(sport)) return null;
-    n += 2;
+  if (proto === 'tcp' || proto === 'udp') {
+    const ps = readPortSpec(tok, n, SERVICE_PORT);
+    if (!ps) return null;
+    sport = ps.spec; n = ps.n;
   }
   const dst = addr();
   if (!dst) return null;
-  let port = '';
-  if ((tok[n] || '').toLowerCase() === 'eq') {
-    const p = (tok[n + 1] || '').toLowerCase();
-    port = String(SERVICE_PORT[p] || p);
-    if (!/^\d+$/.test(port)) return null;
-  }
+  const dp = readPortSpec(tok, n, SERVICE_PORT);
+  if (!dp) return null;
+  const port = dp.spec;
+  n = dp.n;
   // permit icmp any any packet-too-big：只比對某一種 ICMP
   let icmp = '';
   if (proto === 'icmp' && tok[n] && !/^(log|log-input)$/i.test(tok[n])) {
@@ -697,7 +729,7 @@ const HELP = {
   router: ['network <網段> <萬用遮罩> area 0', 'default-information originate', 'redistribute static | connected | bgp <AS> [subnets] [metric <n>] [metric-type 1|2] [route-map <名稱>]'],
   dhcp: ['network <網段> <遮罩>', 'default-router <IP>', 'dns-server <IP> [IP]', 'option 150 ip <TFTP 伺服器>（IP 電話下載設定檔）', 'option 43 hex f104.<WLC 的 IP（十六進位）>（Cisco AP 找無線控制器）', 'lease <天> [小時] [分鐘]', 'host <IP> <遮罩> 加上 hardware-address <MAC>（保留位址）'],
   line: ['transport input ssh | telnet | all | none', 'access-class <名稱> in', 'login local'],
-  acl: ['permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> <目的> [eq <埠>]', 'ICMP 可以指定類型：echo、echo-reply、unreachable、port-unreachable、packet-too-big、time-exceeded（traceroute 要放行 time-exceeded 與 port-unreachable 回來）', '來源 / 目的的寫法：any、host <IP>、<網段> <萬用遮罩>', 'no <序號>   刪除一條規則'],
+  acl: ['permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> [埠] <目的> [埠]', '埠的寫法：eq <埠> [<埠>…]、neq <埠>、gt <埠>、lt <埠>、range <小> <大>（可以寫名稱：www、domain、bgp…）', 'ICMP 可以指定類型：echo、echo-reply、unreachable、port-unreachable、packet-too-big、time-exceeded（traceroute 要放行 time-exceeded 與 port-unreachable 回來）', '來源 / 目的的寫法：any、host <IP>、<網段> <萬用遮罩>', 'no <序號>   刪除一條規則'],
   stdacl: ['permit <網段> <萬用遮罩> | permit host <IP>'],
   radius: ['address ipv4 <IP>', 'key <共用密鑰>'],
   isakmp: ['encryption aes | aes 256', 'hash sha | sha256', 'group 2 | 5 | 14 | 19', 'authentication pre-share'],
@@ -2700,10 +2732,10 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
         if (action && src) rule = { action, proto: 'ip', src, dst: 'any', port: '' };
       } else rule = parseAclRule(t);
       if (rule && rule.reflect) return err('% Reflexive ACL（reflect）只能寫在具名的延伸 ACL：ip access-list extended <名稱>');
-      if (!rule) return err(+n < 100 ? '用法：access-list <1-99> permit|deny <any | host IP | 網段 萬用遮罩>' : '用法：access-list <100-199> permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> <目的> [eq <埠>]');
+      if (!rule) return err(+n < 100 ? '用法：access-list <1-99> permit|deny <any | host IP | 網段 萬用遮罩>' : '用法：access-list <100-199> permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> <目的> [eq <埠> | gt <埠> | lt <埠> | neq <埠> | range <小> <大>]');
       if (n === '1' && !(d.aclDefs || {})['1'] && same(rule, { action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' })) return undefined; // 預設的 NAT 清單
       // 已經用 ip access-group 掛在介面上的 ACL：規則直接加進去，馬上生效（和 ip access-list extended 裡面加一樣）
-      for (const l of aclLists(d, n)) if (!l.some((x) => same(stripSeq(x), rule))) l.push({ ...rule });
+      for (const l of aclLists(d, n)) if (!l.some((x) => sameRule(x, rule))) l.push({ ...rule });
       syncVpnAcl(d, n);
       return undefined;
     }],
@@ -3899,7 +3931,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       }],
       ['<...>', ([line]) => {
         const r = parseAcl6(line.split(/\s+/));
-        if (!r) return err('用法：permit|deny <ipv6|tcp|udp|icmp> <來源> [eq <埠>] <目的> [eq <埠>] [nd-ns|nd-na|echo-request|…]，位址寫 any、host <位址> 或 <前綴>/<長度>');
+        if (!r) return err('用法：permit|deny <ipv6|tcp|udp|icmp> <來源> [埠] <目的> [埠] [nd-ns|nd-na|echo-request|time-exceeded|…]，位址寫 any、host <位址> 或 <前綴>/<長度>；埠寫 eq <埠>、gt / lt / neq <埠> 或 range <小> <大>');
         const l = dev().acl6[S.cur];
         if (l.some((x) => acl6Text(x) === acl6Text(r))) return undefined;
         if (r.seq == null) r.seq = (l.reduce((m, x) => Math.max(m, x.seq), 0) || 0) + 10;
@@ -4037,18 +4069,36 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
         syncVpnAcl(d, S.cur);
         return undefined;
       }],
+      // no permit … / no deny … / no evaluate …：用內容刪掉那一條（前面寫不寫序號都可以）
+      ['no <...>', ([rest]) => {
+        const t = rest.split(/\s+/), d = dev();
+        const ev = /^\d+$/.test(t[0]) ? 1 : 0;
+        const rule = (t[ev] || '').toLowerCase() === 'evaluate' ? (t[ev + 1] ? { action: 'evaluate', proto: 'ip', src: 'any', dst: 'any', port: '', evaluate: t[ev + 1] } : null) : parseAclRule(t);
+        if (!rule) return err('用法：no <序號>，或 no 後面接整條規則（例如 no permit tcp any any eq 22）');
+        let gone = false;
+        for (const l of aclLists(d, S.cur)) {
+          const k = l.findIndex((x) => sameRule(x, rule));
+          if (k < 0) continue;
+          aclSeqs(l).forEach((q, j) => { l[j].seq = q; }); // 後面的規則保留原本的序號
+          l.splice(k, 1);
+          gone = true;
+        }
+        if (!gone) return err(`這個 ACL 裡沒有這一條規則（show access-lists ${S.cur} 看得到每一條的寫法與序號）`);
+        syncVpnAcl(d, S.cur);
+        return undefined;
+      }],
       ['<...>', ([line]) => {
         const t = line.split(/\s+/);
         // evaluate <名稱>：在這裡比對 reflexive list 的暫時規則
         const ev = /^\d+$/.test(t[0]) ? 1 : 0;
         let rule = (t[ev] || '').toLowerCase() === 'evaluate' ? (t[ev + 1] ? { action: 'evaluate', proto: 'ip', src: 'any', dst: 'any', port: '', evaluate: t[ev + 1] } : null) : parseAclRule(t);
         if (!rule && (t[ev] || '').toLowerCase() === 'evaluate') return err('用法：evaluate <reflexive list 的名稱>');
-        if (!rule) return err('用法：[序號] permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> <目的> [eq <埠> | ICMP 類型]，位址寫 any、host <IP> 或 <網段> <萬用遮罩>');
+        if (!rule) return err('用法：[序號] permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> <目的> [埠 | ICMP 類型]，位址寫 any、host <IP> 或 <網段> <萬用遮罩>；埠寫 eq <埠>、gt / lt / neq <埠> 或 range <小> <大>');
         const seq = /^\d+$/.test(t[0]) ? +t[0] : null;
         const lists = aclLists(dev(), S.cur);
-        if (seq != null && lists.some((l) => { const k = aclSeqs(l).indexOf(seq); return k >= 0 && !same(stripSeq(l[k]), rule); })) return err('% Duplicate sequence number');
+        if (seq != null && lists.some((l) => { const k = aclSeqs(l).indexOf(seq); return k >= 0 && !sameRule(l[k], rule); })) return err('% Duplicate sequence number');
         for (const l of lists) {
-          if (l.some((x) => same(stripSeq(x), rule))) continue;
+          if (l.some((x) => sameRule(x, rule))) continue;
           const qs = aclSeqs(l);
           qs.forEach((q, k) => { l[k].seq = q; });
           if (seq == null) l.push({ ...rule, seq: (qs[qs.length - 1] || 0) + 10 });
@@ -6137,7 +6187,7 @@ function nxBgpLines(dev) {
 
 /** running-config 裡的 redistribute：metric、metric-type、subnets、tag、route-map 的順序和 IOS 一樣 */
 const redistLine = (r, into) => ` redistribute ${r.src}${r.as != null ? ' ' + r.as : ''}${r.metric != null ? ' metric ' + r.metric : ''}${r.type === 1 ? ' metric-type 1' : ''}${into === 'ospf' && r.src !== 'ospf' ? ' subnets' : ''}${r.tag ? ' tag ' + r.tag : ''}${r.rm ? ' route-map ' + r.rm : ''}`;
-export const aclLine = (r) => (r.evaluate ? `evaluate ${r.evaluate}` : `${r.action} ${r.proto || 'ip'} ${aclAddr(r.src)}${r.sport ? ' eq ' + r.sport : ''} ${aclAddr(r.dst)}${r.port && r.proto !== 'ip' && r.proto !== 'icmp' ? ' eq ' + r.port : ''}${r.icmp ? ' ' + r.icmp : ''}${r.established ? ' established' : ''}${r.reflect ? ` reflect ${r.reflect}${r.rtimeout ? ' timeout ' + r.rtimeout : ''}` : ''}${r.tr ? ' time-range ' + r.tr : ''}`);
+export const aclLine = (r) => (r.evaluate ? `evaluate ${r.evaluate}` : `${r.action} ${r.proto || 'ip'} ${aclAddr(r.src)}${portSpecText(r.sport)} ${aclAddr(r.dst)}${r.port && r.proto !== 'ip' && r.proto !== 'icmp' ? portSpecText(r.port) : ''}${r.icmp ? ' ' + r.icmp : ''}${r.established ? ' established' : ''}${r.reflect ? ` reflect ${r.reflect}${r.rtimeout ? ' timeout ' + r.rtimeout : ''}` : ''}${r.tr ? ' time-range ' + r.tr : ''}`);
 
 /** 產生等效的 running-config */
 /**
@@ -6829,9 +6879,11 @@ export function runningConfig(state, dev) {
   if (+dev.reflexTimeout) o.push(`ip reflexive-list timeout ${+dev.reflexTimeout}`);
   if (dev.mcastRouting) o.push(PLATFORM[dev.model] === 'isr4300' || PLATFORM[dev.model] === 'cat9k' ? 'ip multicast-routing distributed' : 'ip multicast-routing');
   if (dev.pimRp) o.push(`ip pim rp-address ${dev.pimRp}`);
+  const printed = new Set(); // 同一份 ACL 掛在好幾個介面上：只印一次
   for (const i of dev.ifaces) {
     for (const [key, dir] of [['aclIn', 'in'], ['aclOut', 'out']]) {
-      if (!i[key] || !i[key].length) continue;
+      if (!i[key] || !i[key].length || printed.has(aclName(i, dir))) continue;
+      printed.add(aclName(i, dir));
       o.push('!', `ip access-list extended ${aclName(i, dir)}`);
       for (const r of i[key]) o.push(' ' + aclLine(r));
     }

@@ -91,7 +91,7 @@ export function traceroute(state, fromId, o) {
   }
   // 業者骨幹裡那幾站的時間：照距離攤開（從業者的閘道到目的地依序增加）
   const end = reached && res && res.isp ? res : ispRes;
-  if (!v6 && end) {
+  if (end) {
     const far = ispRows(state, end, n, frame);
     for (const row of rows) { const f = row.isp ? far[row.ispIdx] : null; if (f) row.probes.forEach((p, j) => { if (p.from != null) p.ms = f.ms[j]; }); }
   }

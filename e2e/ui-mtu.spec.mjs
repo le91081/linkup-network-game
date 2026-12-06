@@ -92,7 +92,7 @@ test('PMTUD 黑洞：ping 回「需要分段」、ACL 擋掉 ICMP、在介面上
   expect(o).toContain('Outgoing access list is SERVERS');
   expect(o).toContain('MTU is 1500 bytes');
   o = await outOf(page, 'show access-lists');
-  expect(o).toMatch(/30 deny icmp any any \(\d+ matches\)/);
+  expect(o).toMatch(/30 deny icmp any any \(\d+ match(es)?\)/);
   // 分公司的路由器：在 Gi0/0/1 的卡片打開「MTU 與 TCP MSS」，填 1360
   await clickDevice(page, 'br');
   await tab(page, '介面');

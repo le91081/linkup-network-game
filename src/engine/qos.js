@@ -12,6 +12,7 @@
 // 把語音放進 priority（LLQ）就不用排隊；線路被營運商管制 (police) 時要先在自己這端 shape，佇列才會在自己手上。
 import { fmtIp, parseIp, parseCidr, netOf } from './ip.js';
 import { linkInfo, CATALOG } from './model.js';
+import { portSpecHit } from './aclport.js';
 
 export const DSCP = { default: 0, cs1: 8, af11: 10, af12: 12, af13: 14, cs2: 16, af21: 18, af22: 20, af23: 22, cs3: 24, af31: 26, af32: 28, af33: 30, cs4: 32, af41: 34, af42: 36, af43: 38, cs5: 40, ef: 46, cs6: 48, cs7: 56 };
 const DSCP_NAME = Object.fromEntries(Object.entries(DSCP).map(([k, v]) => [v, k]));
@@ -54,10 +55,8 @@ function aclPermit(list, p) {
   for (const r of list) {
     if (r.proto !== 'ip' && r.proto !== p.proto) continue;
     if (!addrHit(r.src, p.src) || !addrHit(r.dst, p.dst)) continue;
-    if (r.port) {
-      const m = String(r.port).match(/^(\d+)(?:-(\d+))?$/);
-      if (m && !(p.dport >= +m[1] && p.dport <= +(m[2] || m[1]))) continue;
-    }
+    if (r.port && !portSpecHit(r.port, p.dport)) continue;
+    if (r.sport && !portSpecHit(r.sport, p.sport)) continue;
     return r.action === 'permit';
   }
   return false;

@@ -17,6 +17,7 @@ import { l2Explore, learnPath } from './sim.js';
 import { onHop } from './wire.js';
 import { solicited, ndResolve, ndFail, ndConfirm, dataFrame6, len6, fragments6, fragCount6, piece6 } from './ndp.js';
 import { ip6Mtu, mssClamp6Of } from './mtu.js';
+import { portSpecHit, portSpecText } from './aclport.js';
 import { computeOspf6 } from './ospf.js';
 
 import { raBlocked } from './l2sec.js';
@@ -128,13 +129,23 @@ export function lft6(state, i, a) {
 const HITS6 = new WeakMap();
 /** 某條 IPv6 ACL 規則被命中的次數 */
 export const hits6Of = (rule) => HITS6.get(rule) || 0;
+/** clear ipv6 access-list：這一條規則的命中次數歸零 */
+export function clearHits6(rule) { HITS6.delete(rule); }
 /** IOS 的 IPv6 ACL 結尾有三條看不見的規則：允許鄰居探索，然後全部拒絕 */
 export const ACL6_IMPLICIT = [
   { action: 'permit', proto: 'icmp', src: 'any', dst: 'any', icmp: 'nd-na', implicit: true },
   { action: 'permit', proto: 'icmp', src: 'any', dst: 'any', icmp: 'nd-ns', implicit: true },
   { action: 'deny', proto: 'ipv6', src: 'any', dst: 'any', implicit: true },
 ];
-export const ICMP6_TYPES = ['echo-request', 'echo-reply', 'nd-ns', 'nd-na', 'router-solicitation', 'router-advertisement', 'packet-too-big', 'unreachable'];
+export const ICMP6_TYPES = ['echo-request', 'echo-reply', 'nd-ns', 'nd-na', 'router-solicitation', 'router-advertisement', 'packet-too-big', 'unreachable', 'no-route', 'no-admin', 'port-unreachable', 'time-exceeded', 'hop-limit'];
+/** Destination Unreachable 的 code：no-route 0、no-admin 1（被擋掉）、port-unreachable 4 */
+const UNREACH6_CODE = { 'no-route': 0, 'no-admin': 1, 'port-unreachable': 4 };
+/** 一個 ICMPv6 封包符不符合 ACL 寫的類型（unreachable 是所有的 Destination Unreachable；hop-limit 是 Time Exceeded 的 code 0，這裡的 Time Exceeded 只有這一種） */
+function icmp6TypeMatch(type, pkt) {
+  if (type in UNREACH6_CODE) return pkt.icmp === 'unreachable' && !!pkt.err && pkt.err.code === UNREACH6_CODE[type];
+  if (type === 'hop-limit') return pkt.icmp === 'time-exceeded';
+  return pkt.icmp === type;
+}
 function addr6Match(spec, ip) {
   const s = String(spec || 'any').trim().toLowerCase();
   if (s === 'any') return true;
@@ -146,12 +157,12 @@ function acl6Match(r, pkt) {
   if (r.proto && r.proto !== 'ipv6' && r.proto !== pkt.proto) return false;
   if (!addr6Match(r.src, pkt.src) || !addr6Match(r.dst, pkt.dst)) return false;
   const l4 = pkt.proto === 'tcp' || pkt.proto === 'udp';
-  if (r.port && (!l4 || +r.port !== pkt.dport)) return false;
-  if (r.sport && (!l4 || +r.sport !== pkt.sport)) return false;
-  if (r.icmp && (pkt.proto !== 'icmp' || pkt.icmp !== r.icmp)) return false;
+  if (r.port && (!l4 || !portSpecHit(r.port, pkt.dport))) return false;
+  if (r.sport && (!l4 || !portSpecHit(r.sport, pkt.sport))) return false;
+  if (r.icmp && (pkt.proto !== 'icmp' || !icmp6TypeMatch(r.icmp, pkt))) return false;
   return true;
 }
-export const acl6Line = (r) => `${r.action} ${r.proto || 'ipv6'} ${r.src}${r.sport ? ' eq ' + r.sport : ''} ${r.dst}${r.port ? ' eq ' + r.port : ''}${r.icmp ? ' ' + r.icmp : ''}`;
+export const acl6Line = (r) => `${r.action} ${r.proto || 'ipv6'} ${r.src}${portSpecText(r.sport)} ${r.dst}${portSpecText(r.port)}${r.icmp ? ' ' + r.icmp : ''}`;
 /** 依序比對；回傳 null 代表放行，不然是 { rule, text }。套用了不存在的 ACL：IOS 當作全部放行 */
 export function acl6Check(d, name, pkt, quiet) {
   const list = (d.acl6 || {})[name];
@@ -516,6 +527,8 @@ function forward6(state, ctx, startId, pkt) {
       const any = dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.length);
       const note = dev.ifaces.map((i) => i.rt.v6 && i.rt.v6.note).find(Boolean);
       if (dev.kind === 'host') return drop(any ? `${fmtIp6(pkt.dst)} 不在 ${dev.name} 的網段內，而且沒有 IPv6 預設閘道${note ? '（' + note + '）' : ''}` : `${dev.name} 沒有可用的 IPv6 位址${note ? '（' + note + '）' : ''}`, 'N');
+      // 3fff::/20：traceroute 上那幾站骨幹路由器的位址（ispPath6）。它們不是真的設備，直接送給它們的封包沒有人回
+      if (dev.kind === 'internet' && pkt.dst >> 108n === 0x3fff0n) return drop(`${fmtIp6(pkt.dst)} 是業者骨幹裡的路由器（traceroute 上看到的那幾站）：這個模擬裡它們只負責轉送，不回應直接送給它們的封包`);
       if (dev.kind === 'internet') return drop(`${fmtIp6(pkt.dst)} 不是 ISP 配給任何客戶的前綴：網際網路上沒有往它的路由（是不是用了以前的 ISP 或自己編的前綴？）`, 'N');
       const bad = (dev.rt.routes6 || []).find((x) => x.bad);
       return drop(`${dev.name} 的 IPv6 路由表裡沒有通往 ${fmtIp6(pkt.dst)} 的路由${bad ? '（' + bad.bad + '）' : ''}`, 'N');
@@ -717,7 +730,8 @@ function icmpError6(state, ctx, fromId, req, a) {
   if (!(fd.kind === 'router' || fd.kind === 'l3switch' || fd.kind === 'internet' || a.code === 'P' || a.code === 'T' || (a.code === 'U' && fd.kind !== 'firewall'))) return null;
   // 來源位址：封包進來的那個介面的全域位址（往來源的方向）；那個介面只有 link-local 的話，用這台設備別的全域位址
   const v = inIf.rt.v6, other = fd.ifaces.find((i) => i.rt && i.rt.v6 && i.rt.v6.addrs.length);
-  const ip = a.code === 'U' ? req.dst : v.addrs[0] ? v.addrs[0].ip : other ? other.rt.v6.addrs[0].ip : v.ll; // Port Unreachable 是被探測的那個位址回的
+  // a.srcIp / a.name：業者骨幹裡的路由器（沒有自己的設備，由業者的閘道代送）
+  const ip = a.srcIp ?? (a.code === 'U' ? req.dst : v.addrs[0] ? v.addrs[0].ip : other ? other.rt.v6.addrs[0].ip : v.ll); // Port Unreachable 是被探測的那個位址回的
   // 錯誤訊息裡帶著原本那個封包（到這一站時的樣子），來源靠它知道是哪一個連線出了問題
   // 整個錯誤訊息不超過 1280 個位元組（IPv6 最小的 MTU）：原本的封包放得下多少就放多少
   const whole = piece6(len6(req), req.frag);
@@ -732,8 +746,8 @@ function icmpError6(state, ctx, fromId, req, a) {
     ctx.errLost = { by: fd.id, dev: b.dev, reason: b.ok ? `送到了 ${state.devices[b.dev].name}，不是原本送封包的那一台` : b.reason };
     return null;
   }
-  ctx.log.push({ dev: fromId, kind: 'rx', text: `收到 ${fmtIp6(ip)}（${fd.name}）的 ICMPv6 錯誤訊息：${e.name}${a.code === 'P' ? `：下一段的 MTU 只有 ${a.mtu}` : ''}` });
-  return { code: a.code, from: ip, dev: fd.id, same, ...(a.code === 'P' ? { mtu: a.mtu } : {}) };
+  ctx.log.push({ dev: fromId, kind: 'rx', text: `收到 ${fmtIp6(ip)}（${a.name || fd.name}）的 ICMPv6 錯誤訊息：${e.name}${a.code === 'P' ? `：下一段的 MTU 只有 ${a.mtu}` : ''}` });
+  return { code: a.code, from: ip, dev: fd.id, same, ...(a.code === 'P' ? { mtu: a.mtu } : {}), ...(a.isp ? { isp: true } : {}) };
 }
 
 /**
@@ -766,6 +780,23 @@ function bulkSend6(state, ctx, o, mss) {
 }
 
 /**
+ * 網際網路裡面的那幾站（IPv6；IPv4 的在 sim/transact.js 的 ispPath）：目的地是網際網路上的主機時，封包到了業者的閘道之後，
+ * 還要在業者與上游的骨幹裡走幾站才到。骨幹路由器的位址用 3fff::/20（RFC 9637 保留給文件用的範圍，不會和關卡裡的 2001:db8:… 撞在一起），
+ * 其中一站可能不回應 traceroute（null，畫面上是 * * *）。每個目的地的站數與位址是固定的（由目的位址算出來）。
+ * 回傳 { edge: 業者閘道的位址（封包進來的那個介面）, hops: [位址 | null] }
+ */
+function ispPath6(net, dst, rxIf) {
+  const s = fmtIp6(dst), h = fnv('isp6/' + s), n = 2 + (h % 4);
+  const quiet = (h >>> 8) % (n + 1); // 哪一站不回應（等於 n 就是每一站都回應）
+  const hops = Array.from({ length: n }, (_, k) => {
+    const x = fnv(s + '/' + k);
+    return k === quiet ? null : parseIp6(`3fff:${(1 + (x % 0xffe)).toString(16)}:${(1 + ((x >>> 12) % 0xfe)).toString(16)}::${(1 + ((x >>> 20) % 0xfe)).toString(16)}`);
+  });
+  const g = (i) => (i && i.rt && i.rt.v6 && i.rt.v6.addrs[0] ? i.rt.v6.addrs[0].ip : null);
+  return { edge: g(rxIf) ?? g(net.ifaces.find((i) => g(i) != null)), hops };
+}
+
+/**
  * IPv6 的一次往返：dst 是 BigInt。spec.proto 預設 ICMPv6 Echo；'tcp' / 'udp' 要給 dport；spec.src 指定來源位址（IOS 的 ping … source）。
  * 回傳 { ok, reason, failDev, failCode, unr（收到的 ICMPv6 錯誤）, log, hops, l3, responder, rxIf, phase, srcIp（這台選的來源位址） }
  */
@@ -775,7 +806,7 @@ export function transact6(state, fromId, dst, spec = {}) {
   const proto = spec.proto || 'icmp';
   let from = null;
   // learned：這一趟有人（來源或回應方）收到 Packet Too Big、記下了新的路徑 MTU —— 下一個封包的結果會不一樣
-  const done = (r) => ({ ...r, srcIp: from, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.pmtu ? { learned: true } : {}) });
+  const done = (r) => ({ ...r, srcIp: from, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.pmtu ? { learned: true } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}) });
   if (isLocal6(src, dst)) {
     ctx.log.push({ dev: fromId, kind: 'ok', text: `${fmtIp6(dst)} 就是自己，本機迴路成功` });
     return done({ ok: true, responder: fromId });
@@ -806,6 +837,24 @@ export function transact6(state, fromId, dst, spec = {}) {
   }
   if (a.nat64) return done(nat64Trip(state, ctx, state.devices[a.dev], req, sport, from, fromId));
   const target = state.devices[a.dev];
+  // 目的地在網際網路上（不是業者的閘道自己）：到了業者的閘道之後，骨幹裡還有幾站。Hop Limit 不夠走完的話，停在其中一站
+  if (target.kind === 'internet' && !target.ifaces.some((i) => owns6(i, dst))) {
+    ctx.isp = ispPath6(target, dst, a.rxIf);
+    const list = [ctx.isp.edge, ...ctx.isp.hops].filter((x, k) => k > 0 || x != null);
+    if (req.hl <= list.length) {
+      const at = list[req.hl - 1], edge = req.hl === 1 && ctx.isp.edge != null;
+      const res = { ok: false, failDev: a.dev, failCode: 'T', phase: 'request', ttlx: true, ispHop: true, ispIdx: req.hl - 1 };
+      let reason = `Hop Limit 用完了：封包停在${edge ? `業者的閘道（${target.name}）` : '業者骨幹裡的一台路由器'}，還沒到 ${fmtIp6(dst)}`;
+      if (at == null) reason += '。這一站不回應 traceroute（骨幹的路由器常常不回 ICMPv6 Time Exceeded，不代表不通）';
+      ctx.log.push({ dev: a.dev, kind: 'drop', text: reason });
+      if (at != null) {
+        const unr = icmpError6(state, ctx, fromId, { ...req, hl: 1 }, { dev: a.dev, code: 'T', inIf: a.rxIf, srcIp: at, isp: true, ...(edge ? {} : { name: '業者骨幹裡的路由器' }) });
+        if (unr) res.unr = unr;
+        else if (ctx.errLost) reason += `；它回報的 ICMPv6 Time Exceeded 送不回來（${ctx.errLost.reason}）`;
+      }
+      return done({ ...res, reason });
+    }
+  }
   const refuse = deliver6(target, req);
   if (refuse) {
     ctx.log.push({ dev: a.dev, kind: 'drop', text: refuse });
