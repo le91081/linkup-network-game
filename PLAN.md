@@ -75,6 +75,12 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
+| TCP 連不上的原因（下一步） | 埠沒開時對方回的 RST 變成真的封包（IPv4 與 IPv6）：沿著回程的路走回來，路上的 ACL（`established` 比對得到）、NAT、防火牆的連線表照樣算；擷取、pcap、封包檢視、FortiGate 的 debug flow 看得到 `[RST, ACK]`。RST 回不來（回程被 ACL 擋掉、沒有回程的路由）就不是「被拒絕」而是逾時，`traceroute -T` 的那一站也變成 `* * *` | 現在 RST 只是結果上的一個標記，線路上沒有這個封包 |
+| TCP 連不上的原因（下一步） | 會回 RST 的情況補齊：BGP 沒有把對方設成鄰居、SSH 沒有 RSA 金鑰、NETCONF 沒開、vty 的 `access-class` 不允許、BIG-IP 沒有對應的 virtual server（或 self IP 的 Port Lockdown） | 現在這幾種的說明寫「連線被拒絕 / 重設」，結果卻當成默默丟掉 |
+| TCP 連不上的原因（下一步） | 主機的 `telnet` / `nc` / `curl` / `ssh` / `iperf3` 連 IPv4 位址失敗時照 Linux 的錯誤訊息：收到 RST 是 Connection refused；路由器回 ICMP network unreachable 是 Network is unreachable；host unreachable、administratively prohibited（被 IOS 的 ACL 擋掉）是 No route to host；什麼都沒收到才是 Connection timed out | IPv6 已經是這樣。IPv4 現在是看原因的文字裡有沒有「拒絕」：被 ACL 擋掉會誤印成 Connection refused（18-4 的 `telnet 10.2.2.80 3389` 就是，和關卡教的「逾時」對不上） |
+| TCP 連不上的原因（下一步） | IOS 介面的 `no ip unreachables` / `no ipv6 unreachables`：那個介面收到的封包被丟掉時不回 Destination Unreachable（被 ACL 擋掉變成逾時、打到路由器自己沒開的 UDP 埠時 traceroute 的最後一站是 `* * *`），IPv4 連「需要分段」也不回（PMTUD 黑洞）；`show ip interface` / `show ipv6 interface` 的 ICMP redirects、unreachables 那兩行跟著設定變 | 18-4 的 R1 要加上 `no ip unreachables`，「被 ACL 丟掉 = 逾時」才和實機一致；`show ip interface` 現在不管有沒有 `no ip redirects` 都印 always sent |
+| TCP 的封包（之後） | 連線結束的 FIN / ACK 也變成真的封包；SYN 逾時的重送出現在擷取裡 | 每一條 TCP 連線多三個封包，很多測試裡的封包數要跟著改 |
+| 主機的工具（之後） | 主機終端機的 `scp` / `sftp` / `tftp` 用戶端 | 現在檔案傳輸只能從網路設備的 `copy` 發起 |
 
 ---
 
