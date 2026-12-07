@@ -19,6 +19,8 @@ const two = (n) => String(n).padStart(2, '0');
 // ───────────────────────── 家目錄 ─────────────────────────
 
 export const HOME_DIRS = ['Desktop', 'Documents', 'Downloads'];
+/** 藏起來的目錄（ls 要加 -a 才看得到）：~/.ssh 放 SSH 的金鑰和 known_hosts（engine/sshkeys.js） */
+export const HIDDEN_DIRS = ['.ssh'];
 /** 每台電腦的家目錄裡本來就有的檔案：IT 放的公司根憑證（刪不掉、蓋不掉） */
 const BUILTIN = { 'corp-root-ca.crt': { size: 1338, md5: md5Of('corp-root-ca.crt'), kind: 'cert', t: -1 } };
 export const isBuiltin = (key) => Object.prototype.hasOwnProperty.call(BUILTIN, key);
@@ -26,7 +28,7 @@ export const isBuiltin = (key) => Object.prototype.hasOwnProperty.call(BUILTIN, 
 export const homeFiles = (d) => ({ ...BUILTIN, ...(d.home || {}) });
 
 /**
- * 使用者打的本機路徑指的是家目錄裡的什麼。只有家目錄和它底下的 Desktop / Documents / Downloads 三個目錄。
+ * 使用者打的本機路徑指的是家目錄裡的什麼。只有家目錄和它底下的 Desktop / Documents / Downloads 三個目錄，加上藏起來的 .ssh。
  * 回傳 { ok, dir（'' 是家目錄）, name（'' 代表指的是目錄本身）, key（d.home 的鍵） }
  * 或 { ok: false, why: 'outside'（家目錄以外）| 'nodir'（沒有這個目錄） }
  */
@@ -39,7 +41,7 @@ export function homePath(user, p) {
   else if (s.startsWith('/')) return { ok: false, why: 'outside' };
   const parts = s.split('/').filter((x) => x && x !== '.');
   if (parts.includes('..')) return { ok: false, why: 'outside' };
-  const dir = parts.length && HOME_DIRS.includes(parts[0]) ? parts.shift() : '';
+  const dir = parts.length && (HOME_DIRS.includes(parts[0]) || HIDDEN_DIRS.includes(parts[0])) ? parts.shift() : '';
   if (parts.length > 1 || (parts.length && slash)) return { ok: false, why: 'nodir' };
   const name = parts[0] || '';
   return { ok: true, dir, name, key: name ? (dir ? dir + '/' : '') + name : '' };

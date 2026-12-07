@@ -14,7 +14,7 @@ const LABEL = {
   ip: 'IP 位址', mask: '遮罩', gateway: '預設閘道', dns: 'DNS', mode: '模式', vlan: 'VLAN', native: 'Native VLAN', allowed: '允許的 VLAN', shut: '停用 (shutdown)',
   ifaces: '介面', routes: '靜態路由', policies: '防火牆政策', portForwards: '連接埠轉發', ftpAlgOff: '關閉 FTP ALG', ftpActive: 'FTP 用主動模式', staticNat: '靜態 NAT', vpns: 'VPN', sw: '交換', vlans: 'VLAN', stp: 'STP',
   prio: '優先權', dhcp: 'DHCP', start: '起始位址', end: '結束位址', on: '啟用', nat: 'NAT', ospf: 'OSPF', vrrp: 'VRRP / HSRP', vip: '虛擬 IP', wifi: 'Wi-Fi',
-  ssids: 'SSID', sec: '加密', pass: '密碼', user: '帳號', mgmt: '管理', ssh: 'SSH', telnet: 'Telnet', allow: '允許的管理來源', adminScp: 'SCP（admin-scp）', scpServer: 'SCP 伺服器', dnsZone: 'DNS', records: '記錄', ttl: 'TTL',
+  ssids: 'SSID', sec: '加密', pass: '密碼', user: '帳號', mgmt: '管理', ssh: 'SSH', telnet: 'Telnet', allow: '允許的管理來源', adminScp: 'SCP（admin-scp）', pubkeys: 'SSH 公鑰', sshPub: 'SSH 公鑰（ssh-public-key）', keys: '公鑰（authorized_keys）', sshNoPub: 'SSH 不收公開金鑰', sshNoKbd: 'SSH 不收 keyboard-interactive', sshNoPass: 'SSH 不收密碼', scpServer: 'SCP 伺服器', dnsZone: 'DNS', records: '記錄', ttl: 'TTL',
   track: '追蹤', sla: 'IP SLA', vsw: '虛擬交換器', pgs: '連接埠群組', vmkPg: 'vmk0 的連接埠群組', ps: 'Port Security', bpduguard: 'BPDU Guard', bpdufilter: 'BPDU Filter', loopguard: 'Loop Guard', bpduguardDefault: 'BPDU Guard 預設', bpdufilterDefault: 'BPDU Filter 預設', loopguardDefault: 'Loop Guard 預設', rootguard: 'Root Guard',
   trust: 'DHCP Snooping 信任埠', lag: 'Port-channel', lagMode: 'LACP 模式', ad: '管理距離', dst: '目的', via: '下一站', services: '服務', name: '名稱', psk: '預先共用金鑰',
   peer: '對端', local: '本地網段', remote: '遠端網段', enc: '加密', hash: '雜湊', dh: 'DH 群組', snoop: 'DHCP Snooping', dai: 'DAI', aclIn: 'ACL（進）', aclOut: 'ACL（出）',

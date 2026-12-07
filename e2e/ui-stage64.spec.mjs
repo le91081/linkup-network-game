@@ -1023,7 +1023,11 @@ test('主機的 scp / sftp / tftp：家目錄的檔案、主機金鑰與密碼�
   await typeCmd(page, 'scp netadmin@10.10.99.30:cat9k_iosxe.17.12.04.SPA.bin .');
   await expect(out(page)).toContainText("The authenticity of host '10.10.99.30 (10.10.99.30)' can't be established.");
   await expect(out(page)).toContainText('ED25519 key fingerprint is SHA256:');
-  await expect(prompt).toContainText('(yes/no)?');
+  await expect(out(page)).toContainText('This key is not known by any other names.');
+  await expect(prompt).toContainText('(yes/no/[fingerprint])?');
+  // 看不懂的回答：再問一次
+  await typeCmd(page, 'maybe');
+  await expect(prompt).toContainText("Please type 'yes', 'no' or the fingerprint:");
   await typeCmd(page, 'yes');
   await expect(out(page)).toContainText("Warning: Permanently added '10.10.99.30' (ED25519) to the list of known hosts.");
   await expect(prompt).toContainText('Password:');
@@ -1448,4 +1452,142 @@ test('FortiGate 的 SCP：不加 -O 是 subsystem request failed，沒開 admin-
   await expect(out(page)).toContainText('1 received');
   expect(await page.evaluate(() => window.linkup.state.devices.fg.mgmt.adminScp)).toBe(true);
   expect(await scan(page, '#panel', 'PC・終端機（scp 到 FortiGate）')).toEqual([]);
+});
+
+test('SSH 的金鑰登入：ssh-keygen 的問答與 randomart、ssh-copy-id 把公鑰裝到檔案伺服器之後 scp 不用密碼；IOS 的 ip ssh pubkey-chain 貼上折行的 RSA 公鑰，關掉密碼驗證之後只有金鑰進得去；有通關密語的私鑰與 BatchMode', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143', false);
+  await page.evaluate(() => {
+    const app = window.linkup, d = app.state.devices.srv;
+    if (!d.services.some((x) => x.port === 22)) d.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    app.changed();
+  });
+  await pick(page, 'pc1', '終端機');
+  const input = page.locator('#panel .term-input'), prompt = page.locator('#panel .term-line');
+  // ssh-keygen：一句一句問（放哪裡、通關密語兩次）；直接按 Enter 用預設值；兩次打的不一樣要重來
+  await typeCmd(page, 'ssh-keygen');
+  await expect(out(page)).toContainText('Generating public/private ed25519 key pair.');
+  await expect(prompt).toContainText('Enter file in which to save the key (/home/user/.ssh/id_ed25519):');
+  await typeCmd(page, '');
+  await expect(out(page)).toContainText("Created directory '/home/user/.ssh'.");
+  await expect(prompt).toContainText('Enter passphrase (empty for no passphrase):');
+  await expect(input).toHaveAttribute('type', 'password');
+  await typeCmd(page, 'one two', 'one 2');
+  await expect(out(page)).toContainText('Passphrases do not match.');
+  await expect(prompt).toContainText('Enter passphrase (empty for no passphrase):');
+  await typeCmd(page, '');
+  await expect(prompt).toContainText('Enter same passphrase again:');
+  await typeCmd(page, '');
+  await expect(out(page)).toContainText('Your identification has been saved in /home/user/.ssh/id_ed25519');
+  await expect(out(page)).toContainText('Your public key has been saved in /home/user/.ssh/id_ed25519.pub');
+  await expect(out(page)).toContainText(/SHA256:[A-Za-z0-9+/]{43} user@pc/);
+  await expect(out(page)).toContainText('+--[ED25519 256]--+');
+  await expect(out(page)).toContainText('+----[SHA256]-----+');
+  await expect(out(page)).not.toContainText('one two');
+  await expect(input).toHaveAttribute('type', 'text');
+  await expect(prompt).toContainText(':~$');
+  // 家目錄多了 .ssh：私鑰只有自己能讀（600），公鑰是 644
+  await typeCmd(page, 'clear', 'ls -la', 'ls -l ~/.ssh', 'cat ~/.ssh/id_ed25519.pub');
+  await expect(out(page)).toContainText(/drwx------ 2 user user +4096 .* [.]ssh/);
+  await expect(out(page)).toContainText(/-rw------- 1 user user +\d+ .* id_ed25519/);
+  await expect(out(page)).toContainText(/-rw-r--r-- 1 user user +\d+ .* id_ed25519[.]pub/);
+  await expect(out(page)).toContainText(/ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43} user@pc/);
+  // ssh-copy-id：先拿這把金鑰試著登入（還沒裝過，進不去），再用密碼登入，把公鑰接到 authorized_keys 後面
+  await typeCmd(page, 'clear', 'ssh-copy-id netadmin@10.10.99.30');
+  await expect(out(page)).toContainText('/usr/bin/ssh-copy-id: INFO: Source of key(s) to be installed: "/home/user/.ssh/id_ed25519.pub"');
+  await expect(prompt).toContainText('(yes/no/[fingerprint])?');
+  await typeCmd(page, 'yes');
+  await expect(out(page)).toContainText('INFO: 1 key(s) remain to be installed -- if you are prompted now it is to install the new keys');
+  await expect(prompt).toContainText('Password:');
+  await expect(input).toHaveAttribute('type', 'password');
+  await typeCmd(page, 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText('Number of key(s) added: 1');
+  await expect(out(page)).toContainText('Now try logging into the machine, with:');
+  await expect(prompt).toContainText(':~$');
+  // 之後 scp 不用打密碼
+  await typeCmd(page, 'clear', 'scp netadmin@10.10.99.30:cat9k_iosxe.17.12.04.SPA.bin .');
+  await expect(out(page)).toContainText(/100% 1191MB/);
+  await expect(out(page)).not.toContainText('password:');
+  await expect(prompt).toContainText(':~$');
+  // 再裝一次：對方已經有這一把
+  await typeCmd(page, 'ssh-copy-id netadmin@10.10.99.30');
+  await expect(out(page)).toContainText('WARNING: All keys were skipped because they already exist on the remote system.');
+  expect(await scan(page, '#panel', 'PC・終端機（ssh-keygen / ssh-copy-id）')).toEqual([]);
+  // 伺服器的「檔案」分頁：帳號底下看得到這把公鑰
+  await pick(page, 'srv', '檔案');
+  await expect(page.locator('#panel')).toContainText(/authorized_keys：ED25519 SHA256:[A-Za-z0-9+/]{43} user@pc/);
+  expect(await scan(page, '#panel', '檔案伺服器・檔案（authorized_keys）')).toEqual([]);
+
+  // Cisco IOS：只收 RSA。公鑰一行超過 254 個字，要先 fold 折行再貼進 key-string
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'ssh-keygen -q -t rsa -b 2048 -N "" -f ~/.ssh/id_rsa', 'ssh-keygen -l -E md5 -f ~/.ssh/id_rsa', 'fold -b -w 72 ~/.ssh/id_rsa.pub');
+  await expect(out(page)).toContainText(/2048 MD5:([0-9a-f]{2}:){15}[0-9a-f]{2} user@pc \(RSA\)/);
+  const info = await page.evaluate(() => ({
+    md5: document.querySelector('#panel .term-out').textContent.match(/MD5:([0-9a-f:]+)/)[1].split(':').join('').toUpperCase(),
+    pub: window.linkup.state.devices.pc1.home['.ssh/id_rsa.pub'].lines[0],
+  }));
+  const folded = info.pub.match(/.{1,72}/g);
+  expect(folded.length).toBeGreaterThan(5);
+  await expect(out(page)).toContainText(folded[1]);
+  await pick(page, 'core', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'ip ssh pubkey-chain');
+  await expect(page.locator('#panel .prompt')).toHaveText('Core-SW(conf-ssh-pubkey)#');
+  await typeCmd(page, 'username admin', 'key-string');
+  await expect(page.locator('#panel .prompt')).toHaveText('Core-SW(conf-ssh-pubkey-data)#');
+  // 整段貼上（好幾行），最後的 exit 結束 key-string
+  await page.evaluate((text) => {
+    const el = document.querySelector('#panel .term-input'), dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, folded.join('\n') + '\nexit\n');
+  await expect(page.locator('#panel .prompt')).toHaveText('Core-SW(conf-ssh-pubkey-user)#');
+  await typeCmd(page, 'end', 'show running-config | include key-hash');
+  await expect(out(page)).toContainText(`key-hash ssh-rsa ${info.md5} user@pc`);
+  // 「管理」分頁看得到這把公鑰（IOS 只存指紋）
+  await pick(page, 'core', /^管理$/);
+  await expect(page.locator('#panel')).toContainText(`key-hash ssh-rsa ${info.md5} user@pc`);
+  expect(await scan(page, '#panel', 'Core-SW・管理（SSH 公鑰）')).toEqual([]);
+  // 回到 PC：-v 看得到拿了哪一把出來、對方收不收；沒有問密碼就進去了
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'ssh -v admin@10.10.99.1', 'yes');
+  await expect(out(page)).toContainText('debug1: Authentications that can continue: publickey,keyboard-interactive,password');
+  await expect(out(page)).toContainText(/debug1: Server accepts key: \/home\/user\/[.]ssh\/id_rsa RSA SHA256:/);
+  await expect(out(page)).toContainText('using "publickey"');
+  await expect(out(page)).not.toContainText('password:');
+  await expect(prompt).toContainText('Core-SW');
+  await typeCmd(page, 'exit');
+  await expect(out(page)).toContainText('Connection to 10.10.99.1 closed.');
+  // 「管理」分頁把密碼驗證關掉：只剩公開金鑰
+  await pick(page, 'core', /^管理$/);
+  await page.locator('#panel label.switch', { hasText: 'SSH 收密碼' }).click();
+  await pick(page, 'core', 'CLI');
+  await typeCmd(page, 'enable', 'show ip ssh', 'show running-config | include authenticate');
+  await expect(out(page)).toContainText(/Authentication methods:publickey\s*Authentication Publickey Algorithms/);
+  await expect(out(page)).toContainText('no ip ssh server authenticate user password');
+  await expect(out(page)).toContainText('no ip ssh server authenticate user keyboard');
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'ssh -o PubkeyAuthentication=no admin@10.10.99.1');
+  await expect(out(page)).toContainText('admin@10.10.99.1: Permission denied (publickey).');
+  await expect(out(page)).toContainText('對方只收公開金鑰（密碼驗證關掉了），而這次連線也不用金鑰（PubkeyAuthentication=no）');
+  await expect(prompt).toContainText(':~$');
+  // 私鑰加上通關密語：問的是通關密語（不是對方的密碼），打錯再問；BatchMode 不會停下來問，所以進不去
+  await typeCmd(page, 'ssh-keygen -p -f ~/.ssh/id_rsa -N "open sesame"');
+  await expect(out(page)).toContainText('Your identification has been saved with the new passphrase.');
+  await typeCmd(page, 'clear', 'ssh admin@10.10.99.1');
+  await expect(prompt).toContainText("Enter passphrase for key '/home/user/.ssh/id_rsa':");
+  await expect(input).toHaveAttribute('type', 'password');
+  await typeCmd(page, 'wrong');
+  await expect(prompt).toContainText("Enter passphrase for key '/home/user/.ssh/id_rsa':");
+  await typeCmd(page, 'open sesame');
+  await expect(prompt).toContainText('Core-SW');
+  await expect(out(page)).not.toContainText('open sesame');
+  await typeCmd(page, 'exit');
+  await expect(prompt).toContainText(':~$');
+  await typeCmd(page, 'clear', 'ssh -o BatchMode=yes admin@10.10.99.1');
+  await expect(out(page)).toContainText('admin@10.10.99.1: Permission denied (publickey).');
+  await expect(out(page)).toContainText('金鑰 ~/.ssh/id_rsa 對方收，可是私鑰有通關密語，BatchMode=yes 不會停下來問；金鑰 ~/.ssh/id_ed25519 對方不收');
+  await expect(prompt).toContainText(':~$');
+  await typeCmd(page, 'ssh-keygen -R 10.10.99.1');
+  await expect(out(page)).toContainText('/home/user/.ssh/known_hosts updated.');
+  expect(await scan(page, '#panel', 'PC・終端機（金鑰登入 IOS）')).toEqual([]);
 });

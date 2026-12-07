@@ -10,6 +10,7 @@ import {
   isIp, isMask, isIpList, isAddr, isCidrList, isPortNo, isNum,
 } from './form.js';
 import { fmtIp } from '../engine/ip.js';
+import { parsePub, keyLabel, fpSha256 } from '../engine/sshkeys.js';
 import { newGuestCode } from '../engine/portal.js';
 import { loopGuardOn, stpMode, stpTimersCfg, STP_TIMERS } from '../engine/stpcfg.js';
 import { pdPower, poeStd } from '../engine/poe.js';
@@ -611,6 +612,15 @@ export function mgmtTab(ctx, body) {
     field('允許管理的來源', inp(ctx, ...bind(m, 'allow'), { ph: '留空＝任何位址都能連，例如 10.0.99.0/24', check: isCidrList })),
     // FortiGate 的 SCP：電腦上用 scp -O 抓設定檔（sys_config）、還原（fgt-restore-config）、傳韌體（fgt-image）；出廠是關的
     fw && h('div', { class: 'toggles' }, toggle(ctx, () => !!m.adminScp, (on) => { if (on) m.adminScp = true; else delete m.adminScp; }, 'SCP（config system global 的 set admin-scp enable）')),
+    // 管理員的 SSH 公鑰（config system admin 的 set ssh-public-key1 ~ 3）：用 CLI 貼進來，這裡看得到、刪得掉
+    fw && ctx.live(() => {
+      const pub = m.sshPub || {}, rows = Object.entries(pub);
+      if (!rows.length) return null;
+      return h('div', {}, h('div', { class: 'muted', style: { fontSize: '12px', margin: '6px 0 2px' }, text: `${m.user || 'admin'} 的 SSH 公鑰（有對應私鑰的人登入不用密碼）` }),
+        ...rows.map(([n, line]) => { const p = parsePub(line); return h('div', { class: 'line' }, h('b', { class: 'mono', text: `ssh-public-key${n}` }),
+          h('span', { class: 'mono muted', style: { fontSize: '11px', marginLeft: '8px', overflowWrap: 'anywhere' }, text: p ? `${keyLabel(p.type)} ${fpSha256(p.blob)}${p.comment ? ' ' + p.comment : ''}` : line }),
+          h('span', { style: { marginLeft: 'auto' } }, del(() => { delete pub[n]; if (!Object.keys(pub).length) delete m.sshPub; ctx.commit(true); }))); }));
+    }),
     ctx.live(() => {
       const w = [];
       if (!fw && m.telnet) w.push('Telnet 是明文協定，應該關閉。');

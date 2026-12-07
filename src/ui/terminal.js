@@ -13,7 +13,7 @@ import { lookupRoute } from '../engine/sim.js';
 import { redirectRows, redirectRoute, clearRedirects } from '../engine/redirect.js';
 import { cacheRows, cacheFlush, ptrName } from '../engine/dns.js';
 import { plainStamp } from '../engine/ops.js';
-import { remoteOpen, remoteLogin, remoteSend, remoteAlive, remoteClose, remoteBusy } from '../engine/remote.js';
+import { remoteOpen, remoteLogin, remoteSend, remoteAlive, remoteClose, remoteBusy, sshMethods } from '../engine/remote.js';
 import { iosSession } from '../engine/ios.js';
 import { fortiSession } from '../engine/fortios.js';
 import { iosRun, IOS_CMDS, consoleFollow } from './cli.js';
@@ -31,6 +31,7 @@ import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js'
 import { IW_HELP, iwCmd } from './term-iw.js';
 import { PATH_CMDS, PATH_HELP, pathCmd } from './term-path.js';
 import { XFER_CMDS, XFER_HELP, xferTools } from './term-xfer.js';
+import { sshAuthOpts } from './term-sshkey.js';
 import { fcHostCmd, FC_HOST_HELP, hasFc } from '../engine/fc.js';
 import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
@@ -232,7 +233,15 @@ export function buildTerminal(ctx, body) {
   const askPass = (r) => { r.stage = 'pass'; if (r.conn.proto === 'ssh') print(`${r.conn.user}@${r.ip}'s password:`); };
   const banner = (r) => { const b = (st().devices[r.conn.to].mgmt || {}).banner; if (b) { print(''); print(b); print(''); } };
 
-  const startRemote = async (line, proto, target, user, timeout) => {
+  /** SSH：主機金鑰確認過了，接著驗證自己 —— 手上有金鑰先試金鑰，不行才問密碼（ui/term-sshkey.js） */
+  const sshLogin = (r, k) => {
+    if (k === 'ok') { banner(r); shell(r); print(''); }
+    else if (k === 'phrase') r.stage = 'phrase';
+    else if (k === 'pass') askPass(r);
+    else endRemote();
+  };
+
+  const startRemote = async (line, proto, target, user, timeout, auth) => {
     const r0 = resolve(target);
     if (!r0.ok) { print(`${proto}: Could not resolve hostname ${target}: ${r0.reason}`, 'bad'); return; }
     const ip = fmtIp(r0.ip);
@@ -266,6 +275,8 @@ export function buildTerminal(ctx, body) {
       return;
     }
     const r = (app.remote[dev.id] = { conn: o.conn, kind: o.kind, key: o.key, ip, stage: null, sess: null, auth: o.auth });
+    // 主機金鑰與公開金鑰驗證用的那一份（網路設備的主機金鑰是 RSA）
+    r.ks = { conn: o.conn, ip, host: ip, user, key: o.key, ktype: 'RSA', auth: auth || {} };
     if (o.open) {
       // no login：不用驗證就直接進去了
       print(`Connected to ${ip}.`);
@@ -276,20 +287,13 @@ export function buildTerminal(ctx, body) {
     }
     if (proto === 'ssh') {
       // 第一次連到這台主機：先確認它的金鑰指紋。之後同一個 IP 換了一台設備（或有人冒充），用戶端會拒絕連線
-      const known = ((app.knownHosts ||= {})[dev.id] ||= {});
-      if (known[ip] && known[ip] !== o.key) {
+      const hk = xfer.keys.hostCheck(r.ks);
+      if (hk === 'ask') r.stage = 'key';
+      else if (hk === 'ok') sshLogin(r, xfer.keys.auth(r.ks));
+      else {
         remoteClose(st(), o.conn);
-        ['@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@', '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @', '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@',
-          'IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!', `The fingerprint for the RSA key sent by the remote host is ${o.key}.`, 'Host key verification failed.'].forEach((l) => print(l, 'bad'));
-        endRemote(null, null, `${ip} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${ip} 把舊的紀錄刪掉再連一次。`);
-        return;
+        endRemote(null, null, hk === 'changed' ? `${ip} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${ip} 把舊的紀錄刪掉再連一次。` : null);
       }
-      if (!known[ip]) {
-        print(`The authenticity of host '${ip} (${ip})' can't be established.`);
-        print(`RSA key fingerprint is ${o.key}.`);
-        print('Are you sure you want to continue connecting (yes/no)?');
-        r.stage = 'key';
-      } else askPass(r);
     } else {
       print(`Connected to ${ip}.`);
       banner(r);
@@ -310,14 +314,12 @@ export function buildTerminal(ctx, body) {
   const remoteInput = (line) => {
     const r = remote(), s = st(), c = r.conn, ip = r.ip;
     if (r.stage === 'key') {
-      print('(yes/no)? ' + line, 'cmd');
-      if (/^y(es)?$/i.test(line.trim())) {
-        app.knownHosts[dev.id][ip] = r.key;
-        print(`Warning: Permanently added '${ip}' (RSA) to the list of known hosts.`, 'dim');
-        askPass(r);
-      } else { remoteClose(s, c); endRemote('Host key verification failed.', 'bad'); }
+      const a = xfer.keys.hostAnswer(r.ks, line);
+      if (a === 'ok') sshLogin(r, xfer.keys.auth(r.ks));
+      else if (a === 'no') { remoteClose(s, c); endRemote(); }
       return;
     }
+    if (r.stage === 'phrase') { sshLogin(r, xfer.keys.phrase(r.ks, line)); return; }
     if (r.stage === 'user') { print('Username: ' + line, 'cmd'); c.user = line.trim(); r.stage = 'pass'; return; }
     if (r.stage === 'pass') {
       if (c.proto === 'telnet') print('Password: ', 'cmd'); // 密碼不會顯示在畫面上
@@ -329,7 +331,7 @@ export function buildTerminal(ctx, body) {
         shell(r);
         print('');
       } else if (a.closed) {
-        endRemote(c.proto === 'ssh' ? `${c.user}@${ip}: Permission denied (publickey,password).` : r.auth === 'line' ? '% Bad passwords' : '% Login invalid', 'bad', a.reason);
+        endRemote(c.proto === 'ssh' ? `${c.user}@${ip}: Permission denied (${sshMethods(s.devices[c.to]).join(',')}).` : r.auth === 'line' ? '% Bad passwords' : '% Login invalid', 'bad', a.reason);
         if (c.proto === 'telnet') print('Connection closed by foreign host.', 'dim');
       } else if (c.proto === 'ssh') { print('Permission denied, please try again.', 'bad'); if (a.aaa) print('  ↳ AAA：' + a.aaa.trail.join(' → '), 'hint'); askPass(r); }
       else if (r.auth === 'line') { print('% Login invalid', 'bad'); print(''); r.stage = 'pass'; }
@@ -343,8 +345,9 @@ export function buildTerminal(ctx, body) {
     const atTop = ios ? r.sess.mode === 'exec' && !r.sess.pending : !r.sess.depth;
     if (atTop && ['exit', 'logout', 'quit'].includes(low)) {
       remoteClose(s, c);
-      ctx.commit(false);
+      // 先把這段登入收掉再重畫：不然畫面更新的時候會以為是對方把連線切斷的
       endRemote(c.proto === 'ssh' ? `Connection to ${ip} closed.` : 'Connection closed by foreign host.', 'dim');
+      ctx.commit(false);
       return;
     }
     const sent = remoteSend(s, c, line);
@@ -380,7 +383,7 @@ export function buildTerminal(ctx, body) {
   };
 
   // 檔案傳輸（scp / sftp / tftp / ftp）與家目錄裡的檔案：ui/term-xfer.js、ui/term-ftp.js
-  const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, cols, unrHint, USER, RESET_NOTE });
+  const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, cols, unrHint, USER, HOST, RESET_NOTE });
 
   const run = async (line, chained) => {
     // 前一個指令（ping、卡住的連線）還在跑：真的終端機要先按 Ctrl+C。這裡直接幫忙停掉，再執行新的指令
@@ -424,25 +427,17 @@ export function buildTerminal(ctx, body) {
     }
     else if (c === 'ssh' || (c === 'telnet' && args[0] && (args[1] == null || args[1] === '23') && !args[0].includes(':'))) {
       // ssh admin@10.0.99.1、ssh -l admin 10.0.99.1、telnet 10.0.99.1
-      let user = '', target = '', timeout = 0;
-      const rest = [];
-      // ssh 的 -o 選項（-o ConnectTimeout=5、-oConnectTimeout=5）：只認 ConnectTimeout，其他的不管
-      for (let k = 0; k < args.length; k++) {
-        const o = args[k] === '-o' ? args[++k] || '' : args[k].startsWith('-o') ? args[k].slice(2) : null;
-        if (o == null) { rest.push(args[k]); continue; }
-        const m = o.match(/^ConnectTimeout[= ]?(\d+)$/i);
-        if (m) timeout = +m[1];
-      }
+      let user = '', target = '';
+      // ssh 的選項：-i <金鑰檔>、-v、-o ConnectTimeout=5 / PubkeyAuthentication=no / PasswordAuthentication=no / BatchMode=yes / StrictHostKeyChecking=…（ui/term-sshkey.js）
+      const auth = c === 'ssh' ? sshAuthOpts(args) : null, rest = auth ? auth.rest : [...args], timeout = auth ? auth.timeout : 0;
       const l = rest.indexOf('-l');
       if (l >= 0) { user = rest[l + 1] || ''; rest.splice(l, 2); }
+      const pi = c === 'ssh' ? rest.indexOf('-p') : -1;
+      if (pi >= 0) rest.splice(pi, 2); // ssh -p 22：連接埠後面的數字不是主機
       target = rest.find((x) => !x.startsWith('-')) || '';
       if (target.includes('@')) [user, target] = target.split('@');
-      if (!target || (c === 'ssh' && !user)) print(c === 'ssh' ? '用法：ssh [-o ConnectTimeout=秒] <帳號>@<IP>，例如 ssh admin@10.0.99.1' : '用法：telnet <IP>', 'warn');
-      else if ((await startRemote(line, c, target, user, timeout)) === false) return stop();
-    } else if (c === 'ssh-keygen') {
-      const ip = args[0] === '-R' ? args[1] : null;
-      if (!ip) print('用法：ssh-keygen -R <IP>（把這個位址的主機金鑰紀錄刪掉）', 'warn');
-      else if (((app.knownHosts || {})[dev.id] || {})[ip]) { delete app.knownHosts[dev.id][ip]; print(`# Host ${ip} found: line 1`); print('known_hosts updated.'); } else print(`Host ${ip} not found in known_hosts`, 'dim');
+      if (!target || (c === 'ssh' && !user)) print(c === 'ssh' ? '用法：ssh [-i <金鑰檔>] [-v] [-o ConnectTimeout=秒] <帳號>@<IP>，例如 ssh admin@10.0.99.1' : '用法：telnet <IP>', 'warn');
+      else if ((await startRemote(line, c, target, user, timeout, auth)) === false) return stop();
     }
     else if (XFER_CMDS.has(c)) {
       if ((await xfer.cmd(c, args, line)) === false) return stop();
@@ -1690,11 +1685,11 @@ export function buildTerminal(ctx, body) {
     if (escLine(e, input)) return;
     const r = remote();
     if (e.key === 'Enter') {
-      const secret = (r && (r.stage === 'pass' || !!(r.sess && r.sess.pending && r.sess.pending.secret))) || (!r && xfer.secret());
+      const secret = (r && (r.stage === 'pass' || r.stage === 'phrase' || !!(r.sess && r.sess.pending && r.sess.pending.secret))) || (!r && xfer.secret());
       const line = secret ? input.value : input.value.trim();
       input.value = '';
       // 密碼可以是空的；reload 的 [confirm] 也可以直接按 Enter
-      if (!line && !(secret || (r && r.sess && r.sess.pending) || (!r && xfer.blankOk()))) return; // ftp 問帳號的時候也可以直接按 Enter
+      if (!line && !(secret || (r && (r.stage === 'key' || (r.sess && r.sess.pending))) || (!r && xfer.blankOk()))) return; // ftp 問帳號的時候也可以直接按 Enter
       if (!secret && line) { hist.push(line); hi = hist.length; } // 密碼不留在歷史紀錄裡
       run(line);
     } else if (e.key === 'Tab' && r && r.stage === 'shell') {
@@ -1715,7 +1710,7 @@ export function buildTerminal(ctx, body) {
   // 一次貼上好幾行（例如 SSH 進設備之後貼整份設定）：一行一行送出
   input.addEventListener('paste', async (e) => {
     const t = (e.clipboardData && e.clipboardData.getData('text')) || '';
-    if (!/\n/.test(t) || (remote() && remote().stage === 'pass') || xfer.secret()) return;
+    if (!/\n/.test(t) || (remote() && (remote().stage === 'pass' || remote().stage === 'phrase')) || xfer.secret()) return;
     e.preventDefault();
     const lines = t.replace(/\r/g, '').split('\n');
     const last = lines.pop();
@@ -1733,8 +1728,8 @@ export function buildTerminal(ctx, body) {
     const sec = !!(r && r.sess && r.sess.pending && r.sess.pending.secret);
     const busy = !r && !!jobOf(app, dev.id); // 指令還在跑：沒有提示字元
     const x = r ? null : xfer.active(); // scp / sftp / tftp 在等輸入
-    promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS) : r.stage === 'key' ? '(yes/no)?' : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess.prompt();
-    input.type = (r && (r.stage === 'pass' || sec)) || (x && xfer.secret()) ? 'password' : 'text';
+    promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS) : r.stage === 'key' ? xfer.keys.hostPrompt(r.ks) : r.stage === 'phrase' ? r.ks.ask : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess ? r.sess.prompt() : ''; // 還在驗證（試金鑰）的時候沒有提示字元
+    input.type =(r && (r.stage === 'pass' || r.stage === 'phrase' || sec)) || (x && xfer.secret()) ? 'password' : 'text';
     input.placeholder = busy ? 'Ctrl+C 停止' : r || x ? '' : 'ping 192.168.1.1';
   };
   // 沒有在打字的時候，設備那一端也可能因為閒置太久而把連線切掉

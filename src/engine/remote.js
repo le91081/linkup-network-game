@@ -5,7 +5,9 @@
 import { transact, flowSend, closeFlow } from './sim.js';
 import { logEvent, iosClock, idleLimit, vtyRows, localUsers } from './ops.js';
 import { isIos } from './ios.js';
-import { aaaLogin } from './aaa.js';
+import { isNexus } from './mtu.js';
+import { aaaLogin, aaaExecPriv } from './aaa.js';
+import { parsePub, sameKey, authKeysAdd, fpFromSeed } from './sshkeys.js';
 import { isScp } from './files.js';
 
 /** aaa new-model：vty 的登入交給方法清單（見 aaa.js） */
@@ -15,15 +17,10 @@ import { fmtIp } from './ip.js';
 const PORT = { ssh: 22, telnet: 23 };
 const MAX_TRIES = 3;
 
-function hashHex(s) {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
-  return (h >>> 0).toString(16).padStart(8, '0');
-}
 /** 設備的 SSH 主機金鑰指紋。換了一台設備，或重新產生過金鑰，指紋就不一樣 */
 export const hostKey = (d) => {
   const g = d.mgmt && d.mgmt.sshKey ? d.mgmt.sshKey.gen : 0;
-  return 'SHA256:' + (hashHex(d.id + '/k1/' + g) + hashHex(d.id + '/k2/' + g) + hashHex(d.id + '/k3/' + g) + hashHex(d.id + '/k4/' + g)).slice(0, 27);
+  return fpFromSeed(d.id + '/' + g);
 };
 /**
  * vty 的登入方式：local（login local，用 username 建的帳號）、line（login，只問 line 底下設定的密碼）、
@@ -67,6 +64,26 @@ function grant(state, d, conn) {
   if (m.loginLog && m.loginLog.ok) logEvent(state, d, 5, 'SEC_LOGIN-5-LOGIN_SUCCESS', `Login Success [user: ${conn.user}] [Source: ${conn.seen}] [localport: ${conn.dport}] at ${at}`);
   logEvent(state, d, 6, '', '', `logid="0100032001" type="event" subtype="system" level="information" vd="root" logdesc="Admin login successful" user="${conn.user}" ui="${ui(conn)}" method="${conn.proto}" srcip=${conn.seen} action="login" status="success" reason="none" msg="Administrator ${conn.user} logged in successfully from ${ui(conn)}"`);
 }
+/**
+ * SSH 伺服器肯用的驗證方法（用戶端被拒絕的時候印在括號裡的那一串）。
+ * IOS 可以一種一種關掉：no ip ssh server authenticate user publickey | keyboard | password
+ */
+export function sshMethods(d) {
+  const m = d.mgmt;
+  if (!m || !isIos(d) || isNexus(d)) return ['publickey', 'password'];
+  return [...(m.sshNoPub ? [] : ['publickey']), ...(m.sshNoKbd ? [] : ['keyboard-interactive']), ...(m.sshNoPass ? [] : ['password'])];
+}
+/** 這個帳號在對方那一端裝了哪些公鑰：[{ blob } 或 { hash }] */
+function keysOf(d, conn) {
+  if (conn.files) { const u = isScp(d) && (d.ftpUsers || []).find((x) => x.user === conn.user); return u ? (u.keys || []).map(parsePub).filter(Boolean) : []; }
+  const m = d.mgmt;
+  if (!m) return [];
+  if (d.kind === 'firewall') return conn.user === (m.user || 'admin') ? Object.values(m.sshPub || {}).map(parsePub).filter(Boolean) : [];
+  if (!isIos(d) || m.sshNoPub) return [];
+  // IOS：line vty 只設 login（線路密碼）的話，SSH 沒有帳號可以對，金鑰也一樣用不了
+  if (!aaaOn(d) && vtyMode(d) !== 'local') return [];
+  return (m.pubkeys || {})[conn.user] || [];
+}
 const flowOf = (c, data) => ({ cid: c.cid, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport, data: c.proto === 'ssh' ? { kind: 'enc' } : data, echo: { kind: 'out' } });
 const ui = (c) => `${c.proto}(${c.seen})`;
 // 這條連線的兩端：結束的時候 FIN 是真的封包（closeFlow）
@@ -99,6 +116,46 @@ export function remoteOpen(state, fromId, proto, ip, user, extra, opt) {
   return { ok: true, res, conn, kind, key: hostKey(d), auth };
 }
 
+/**
+ * 公開金鑰驗證的第一步：用戶端把一把公鑰拿出來問「這一把你收不收」（還沒有用私鑰簽章）。
+ * 回傳 { ok: true }（對方有這一把）或 { ok: false, closed, many, reason }：
+ * IOS 把每一把被拒絕的金鑰都算一次驗證失敗（ip ssh authentication-retries，預設 3），用完就切斷 —— 手上金鑰一多，還沒輪到密碼就被踢掉；
+ * FortiGate 會記一筆「invalid ssh key」的登入失敗（之後用密碼登入成功也一樣留著）
+ */
+export function remoteKeyOffer(state, conn, pub) {
+  const d = state.devices[conn.to];
+  const sent = flowSend(state, conn.from, flowOf(conn, null));
+  if (!sent.ok) { closeFlow(state, conn.cid, ends(conn)); return { ok: false, closed: true, reason: sent.reason }; }
+  if (keysOf(d, conn).some((e) => sameKey(e, pub))) return { ok: true };
+  if (conn.files || !d.mgmt) return { ok: false, closed: false };
+  if (d.kind === 'firewall') {
+    logEvent(state, d, 1, '', '', `logid="0100032002" type="event" subtype="system" level="alert" vd="root" logdesc="Admin login failed" user="${conn.user}" ui="${ui(conn)}" method="${conn.proto}" srcip=${conn.seen} action="login" status="failed" reason="ssh_key_invalid" msg="Administrator ${conn.user} login failed from ${ui(conn)} because of invalid ssh key"`);
+    return { ok: false, closed: false };
+  }
+  conn.tries++;
+  const max = +d.mgmt.sshRetries || MAX_TRIES;
+  if (conn.tries >= max) {
+    closeFlow(state, conn.cid, ends(conn));
+    return { ok: false, closed: true, many: true, reason: `${d.name} 把每一把被拒絕的金鑰都算一次驗證失敗：${max} 次（ip ssh authentication-retries）用完就切斷，還沒輪到密碼。用 -o IdentitiesOnly=yes -i <金鑰> 只拿對的那一把，或 -o PubkeyAuthentication=no 直接用密碼` };
+  }
+  return { ok: false, closed: false };
+}
+
+/** 第二步：用私鑰簽章，證明這把公鑰是自己的 → 登入（不用密碼）。回傳 { ok, priv } 或 { ok: false, closed, reason } */
+export function remoteKeyLogin(state, conn, pub) {
+  const d = state.devices[conn.to];
+  const sent = flowSend(state, conn.from, flowOf(conn, null));
+  if (!sent.ok) { closeFlow(state, conn.cid, ends(conn)); return { ok: false, closed: true, reason: sent.reason }; }
+  if (!keysOf(d, conn).some((e) => sameKey(e, pub))) return { ok: false, closed: false };
+  conn.key = true;
+  if (conn.files) { conn.authed = true; conn.priv = 15; return { ok: true, priv: 15 }; }
+  // 權限等級：IOS 看本機帳號的 privilege（aaa new-model 的話由 aaa authorization exec 決定），沒有這個本機帳號就是 line vty 的等級
+  const who = localUsers(d.mgmt).find((u) => u.user === conn.user);
+  conn.priv = !isIos(d) ? 15 : aaaOn(d) ? aaaExecPriv(state, d, conn.user) : who ? who.priv : d.mgmt.vtyPriv ?? 1;
+  grant(state, d, conn);
+  return { ok: true, priv: conn.priv };
+}
+
 /** 驗證帳號密碼。回傳 { ok, closed, reason }：closed 代表連線已經被切斷，不能再試 */
 export function remoteLogin(state, conn, pass) {
   const d = state.devices[conn.to];
@@ -118,7 +175,9 @@ export function remoteLogin(state, conn, pass) {
   const sshNeedsLocal = !viaAaa && conn.proto === 'ssh' && mode !== 'local';
   const aaa = viaAaa ? aaaLogin(state, d, conn.user, pass) : null;
   const who = viaAaa || mode === 'line' ? null : localUsers(m).find((u) => u.user === conn.user && u.pass === pass);
-  const good = viaAaa ? aaa.ok : !sshNeedsLocal && (mode === 'line' ? pass === (m.vtyPass || '') && !!m.vtyPass : !!who);
+  // IOS 把密碼驗證（password 和 keyboard-interactive）都關掉之後，只剩金鑰可以登入
+  const noPass = conn.proto === 'ssh' && !sshMethods(d).some((x) => x !== 'publickey');
+  const good = !noPass && (viaAaa ? aaa.ok : !sshNeedsLocal && (mode === 'line' ? pass === (m.vtyPass || '') && !!m.vtyPass : !!who));
   const at = isIos(d) ? iosClock(state, d) : '';
   // 權限等級：aaa 由授權決定；本機帳號看帳號的 privilege；用線路密碼登入看 line vty 的 privilege level（預設 1）
   if (good) { conn.priv = !isIos(d) ? 15 : aaa ? aaa.priv : who ? who.priv : m.vtyPriv ?? 1; conn.aaa = aaa; grant(state, d, conn); return { ok: true, priv: conn.priv, aaa }; }
@@ -141,6 +200,21 @@ export function remoteLogin(state, conn, pass) {
   if (sshNeedsLocal && conn.tries >= max) return { ok: false, closed: true, reason: `${d.name} 的 line vty 沒有設定 login local：SSH 要用 username 建立的帳號登入，只設 login（線路密碼）的話永遠登入不了` };
   if (conn.tries >= max) { closeFlow(state, conn.cid, ends(conn)); return { ok: false, closed: true, reason: `密碼錯了 ${max} 次，連線被切斷` }; }
   return { ok: false, closed: false, hint: sshNeedsLocal ? 'line vty 沒有設定 login local' : aaa ? aaa.trail.join(' → ') : '', aaa };
+}
+
+/**
+ * ssh-copy-id 的最後一步：登入之後在對方執行一串 shell 指令，把公鑰接到 ~/.ssh/authorized_keys 後面。
+ * 只有 Linux 的伺服器做得到；網路設備沒有 shell（by：'ios' | 'nxos' | 'forti'），公鑰要用它們自己的指令設定。
+ * 回傳 { ok, added } 或 { ok: false, by, reason }
+ */
+export function remoteInstallKeys(state, conn, lines) {
+  const d = state.devices[conn.to];
+  const sent = flowSend(state, conn.from, flowOf(conn, null));
+  if (!sent.ok) return { ok: false, by: 'net', reason: sent.reason };
+  if (!conn.files) return { ok: false, by: d.kind === 'firewall' ? 'forti' : isNexus(d) ? 'nxos' : 'ios' };
+  const u = (d.ftpUsers || []).find((x) => x.user === conn.user);
+  if (!u) return { ok: false, by: 'net', reason: `${d.name} 上已經沒有 ${conn.user} 這個帳號` };
+  return { ok: true, added: authKeysAdd(u, lines) };
 }
 
 /** 設備正在執行一個要花時間的指令（例如 copy）：這段時間不算閒置 */

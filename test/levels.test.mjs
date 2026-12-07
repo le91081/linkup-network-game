@@ -13365,5 +13365,211 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
     'Nexus 的管理埠在 VRF management：沒有指定來源介面時查的是預設的路由表（到不了）；ip ftp source-interface mgmt0 之後，控制連線與資料連線都從管理埠出去');
   }
 }
+console.log('\nSSH 的金鑰登入：ssh-keygen 的金鑰與指紋、authorized_keys（ssh-copy-id）、IOS 的 ip ssh pubkey-chain、NX-OS 的 username … sshkey、FortiGate 的 ssh-public-key1');
+{
+  const R = await import('../src/engine/remote.js');
+  const K = await import('../src/engine/sshkeys.js');
+  const X = await import('../src/engine/hostxfer.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { fortiSession } = await import('../src/engine/fortios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const level = (id, solved) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); if (solved) lv.solve(st); settle(st); return st; };
+  const cliOf = (st, id) => { const S = iosSession(() => st.devices[id], () => st); const run = (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; return { S, run }; };
+  const gen = (st, d, kind, bits, path, more) => { const sp = K.keygenSpec(kind, bits); return K.sshKeygen(st, d, { type: sp.type, bits: sp.bits, comment: 'user@pc1', path, ...(more || {}) }); };
+  const fold = (t, w) => t.match(new RegExp('.{1,' + w + '}', 'g'));
+  const open = (st, from, ip, user) => X.sshOpen(st, from, parseIp(ip), user);
+
+  // ── 金鑰、公鑰的格式、指紋 ──
+  {
+    const st = { clock: 100, dyn: {} }, pc = { id: 'pc1', home: {} };
+    const d0 = K.keygenSpec(), rsa0 = K.keygenSpec('rsa'), ec = K.keygenSpec('ecdsa', '384');
+    ok(d0.type === 'ssh-ed25519' && d0.bits === 256 && rsa0.type === 'ssh-rsa' && rsa0.bits === 3072 && ec.type === 'ecdsa-sha2-nistp384' && K.keygenSpec('ed25519', '4096').bits === 256,
+      'ssh-keygen 預設做 ed25519；-t rsa 預設 3072 位元；ecdsa 可以選 256 / 384 / 521；ed25519 的長度是固定的');
+    ok(K.keygenSpec('dsa1').err === 'unknown key type dsa1' && /minimum is 1024 bits/.test(K.keygenSpec('rsa', '512').err) && /valid lengths are 256, 384 or 521 bits/.test(K.keygenSpec('ecdsa', '300').err) && /Bits has bad value/.test(K.keygenSpec('rsa', 'abc').err),
+      '不認得的種類、太短的 RSA、不存在的 ECDSA 長度：ssh-keygen 的錯誤訊息');
+    const ed = gen(st, pc, 'ed25519', null, '.ssh/id_ed25519'), f = pc.home['.ssh/id_ed25519'], p = pc.home['.ssh/id_ed25519.pub'];
+    ok(f.kind === 'sshkey' && f.key.blob === ed.blob && f.t === 100 && p.kind === 'sshpub' && p.lines.length === 1 && p.lines[0] === `ssh-ed25519 ${ed.blob} user@pc1` && p.size === p.lines[0].length + 1
+      && /^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/.test(ed.blob), 'ed25519：私鑰和 .pub 放進家目錄的 ~/.ssh/；公鑰一行，blob 是 68 個字、AAAAC3NzaC1lZDI1NTE5AAAAI 開頭');
+    const r2 = gen(st, pc, 'rsa', '2048', '.ssh/id_rsa'), r3 = gen(st, pc, 'rsa', null, 'k3072'), r4 = gen(st, pc, 'rsa', '4096', 'k4096'), e2 = gen(st, pc, 'ecdsa', null, '.ssh/id_ecdsa');
+    ok(r2.blob.length === 372 && r2.blob.startsWith('AAAAB3NzaC1yc2EAAAADAQABAAABAQ') && /^[CD]/.test(r2.blob.slice(30)) && !r2.blob.endsWith('=') && r3.blob.length === 544 && r3.blob.startsWith('AAAAB3NzaC1yc2EAAAADAQABAAABgQ') && /[^=]=$/.test(r3.blob)
+      && r4.blob.length === 716 && r4.blob.startsWith('AAAAB3NzaC1yc2EAAAADAQABAAACAQ') && r4.blob.endsWith('=='), 'RSA 的公鑰：2048 位元 372 個字、3072 位元 544 個字（一個 =）、4096 位元 716 個字（兩個 =），開頭和真的一樣');
+    ok(e2.type === 'ecdsa-sha2-nistp256' && e2.blob.startsWith('AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBB') && e2.blob.length === 140 && e2.blob.endsWith('='), 'ECDSA 的公鑰：ecdsa-sha2-nistp256，blob 140 個字');
+    const back = K.parsePub(p.lines[0]), cut = K.parsePub(`ssh-rsa ${r2.blob.slice(0, 252)}`), swap = K.parsePub(`ssh-rsa ${ed.blob}`);
+    ok(back && back.type === 'ssh-ed25519' && back.blob === ed.blob && back.comment === 'user@pc1' && back.bits === 256 && K.parsePub(K.pubLine(r3)).bits === 3072 && K.parsePub(K.pubLine(r4)).bits === 4096 && K.parsePub(K.pubLine(e2)).bits === 256
+      && cut === null && swap === null && K.parsePub('ssh-ed25519') === null && K.parseBlob(r2.blob).bits === 2048 && K.parseBlob(r2.blob.slice(0, 200)) === null,
+      '一行公鑰解得回來（型別、位元數、註解）；被截斷的、型別和內容對不起來的解不開');
+    const again = gen(st, pc, 'ed25519', null, 'other');
+    ok(again.blob !== ed.blob && /^SHA256:[A-Za-z0-9+/]{43}$/.test(K.fpSha256(ed.blob)) && K.fpSha256(ed.blob) !== K.fpSha256(again.blob) && /^MD5:([0-9a-f]{2}:){15}[0-9a-f]{2}$/.test(K.fpMd5(r2.blob))
+      && /^[0-9A-F]{32}$/.test(K.fpMd5Hex(r2.blob)) && K.fpMd5(r2.blob).slice(4).split(':').join('').toUpperCase() === K.fpMd5Hex(r2.blob) && K.fpSha256(ed.blob) === K.fpSha256(ed.blob),
+      '每次做出來的金鑰都不一樣；指紋：SHA256:… 43 個字、MD5:xx:xx:…（IOS 的 key-hash 是同一串，大寫、沒有冒號）');
+    const art = K.randomart(ed), artR = K.randomart(r3);
+    ok(art.length === 11 && art[0] === '+--[ED25519 256]--+' && art[10] === '+----[SHA256]-----+' && art.every((l) => l.length === 19) && art.slice(1, 10).every((l) => /^\|.{17}\|$/.test(l)) && /S/.test(art.join('')) && /E/.test(art.join(''))
+      && artR[0] === '+---[RSA 3072]----+' && K.randomart(e2)[0] === '+---[ECDSA 256]---+', 'randomart：17×9 的格子，上面寫金鑰的種類和長度，裡面有起點 S 和終點 E');
+    const pv = K.privLines(ed), locked = gen(st, pc, 'ed25519', null, 'locked', { pass: 'open sesame' }), pl = K.privLines(locked);
+    ok(pv[0] === '-----BEGIN OPENSSH PRIVATE KEY-----' && pv[pv.length - 1] === '-----END OPENSSH PRIVATE KEY-----' && pv[1].startsWith('b3BlbnNzaC1rZXktdjEAAAAABG5vbmU') && pv.slice(1, -2).every((l) => l.length === 70)
+      && pl[1].startsWith('b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHI') && pc.home.locked.size > f.size && pc.home.locked.key.pass === 'open sesame' && f.size > 380 && f.size < 440 && pc.home['k3072'].size > 2500 && pc.home['k3072'].size < 2700,
+      '私鑰檔：OpenSSH 的格式（每行 70 個字）；有通關密語的檔頭寫的是 aes256-ctr，檔案也比較大');
+    ok(K.sshRekey(st, pc, 'locked', '') && !pc.home.locked.key.pass && pc.home.locked.key.blob === locked.blob && K.sshRekey(st, pc, 'locked', 'new phrase') && pc.home.locked.key.pass === 'new phrase' && !K.sshRekey(st, pc, 'nope', 'x'),
+      'ssh-keygen -p：改通關密語，公鑰不變');
+    const ids = K.sshIdentities(X.homeFiles(pc)), withI = K.sshIdentities(X.homeFiles(pc), ['k4096', 'missing', '.ssh/id_ed25519.pub', 'k4096', null]), none = K.sshIdentities(X.homeFiles(pc), ['missing']);
+    ok(ids.list.map((x) => x.path).join(',') === '.ssh/id_rsa,.ssh/id_ecdsa,.ssh/id_ed25519' && !ids.missing.length && !ids.bad.length && withI.list.map((x) => x.path).join(',') === 'k4096' && withI.missing.length === 2 && withI.missing[0] === 'missing'
+      && withI.bad.join(',') === '.ssh/id_ed25519.pub' && none.list.length === 3 && none.missing.length === 1,
+      'ssh 會拿出來試的身分：沒有指定的時候是 ~/.ssh/id_rsa、id_ecdsa、id_ed25519；-i 指定了就只用那幾把（同一把不重複）；指定的檔案不存在不算數（還是用預設的），不是私鑰的另外列出來');
+    const hp = X.homePath('user', '~/.ssh/id_ed25519.pub'), dir = X.homePath('user', '.ssh/');
+    ok(hp.ok && hp.dir === '.ssh' && hp.key === '.ssh/id_ed25519.pub' && dir.ok && dir.dir === '.ssh' && !dir.name && !X.homePath('user', '.config/x').ok, '家目錄多一個藏起來的 .ssh 目錄（其他 . 開頭的目錄沒有）');
+    ok(K.keyOfFile(f).blob === ed.blob && K.keyOfFile(p).blob === ed.blob && K.keyOfFile({ lines: ['hello'] }) === null && K.keyOfFile(null) === null && K.keyLabel('ssh-rsa') === 'RSA' && K.keyLabel('ecdsa-sha2-nistp521') === 'ECDSA', '私鑰檔、公鑰檔都認得出是哪一把金鑰');
+    const same = gen({ clock: 100, dyn: {} }, { id: 'pc1', home: {} }, 'ed25519', null, '.ssh/id_ed25519');
+    const other = gen({ clock: 100, dyn: {} }, { id: 'pc1', name: '業務 PC', home: {}, ifaces: [{ id: 'eth0', ip: '192.168.1.21' }] }, 'ed25519', null, '.ssh/id_ed25519');
+    ok(same.blob === ed.blob && other.blob !== ed.blob, '同一台電腦、同一個時間做的第一把重播得出同一把；別的電腦（名稱、位址不同）做出來的不一樣');
+  }
+
+  // ── Linux 的伺服器：~/.ssh/authorized_keys（ssh-copy-id 裝的） ──
+  {
+    const s = level('l143', false), srv = s.devices.srv, pc = s.devices.pc1;
+    srv.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    const ed = gen(s, pc, 'ed25519', null, '.ssh/id_ed25519');
+    const c1 = open(s, 'pc1', '10.10.99.30', 'netadmin'), off = R.remoteKeyOffer(s, c1.conn, ed);
+    ok(c1.ok && c1.kind === 'files' && !off.ok && !off.closed && !c1.conn.authed && R.sshMethods(srv).join(',') === 'publickey,password', '還沒裝公鑰：伺服器不收這一把（不算失敗，連線還在），接著可以問密碼');
+    const a1 = R.remoteLogin(s, c1.conn, 'Fw#Upgrade2026'), ins = R.remoteInstallKeys(s, c1.conn, [K.pubLine(ed)]), twice = R.remoteInstallKeys(s, c1.conn, [K.pubLine(ed)]);
+    ok(a1.ok && ins.ok && ins.added === 1 && twice.ok && twice.added === 0 && srv.ftpUsers[0].keys.length === 1 && srv.ftpUsers[0].keys[0] === K.pubLine(ed), 'ssh-copy-id：用密碼登入之後，把公鑰接到那個帳號的 authorized_keys 後面；已經有的不會重複加');
+    R.remoteClose(s, c1.conn);
+    const c2 = open(s, 'pc1', '10.10.99.30', 'netadmin'), off2 = R.remoteKeyOffer(s, c2.conn, ed), in2 = R.remoteKeyLogin(s, c2.conn, ed);
+    srv.files['r1-confg'] = { size: 1523, md5: 'x', kind: 'config', lines: ['hostname R1'], t: 0 };
+    const got = X.sshXfer(s, c2.conn, { dir: 'get', path: 'r1-confg' });
+    ok(off2.ok && in2.ok && in2.priv === 15 && c2.conn.authed && c2.conn.key === true && got.ok && got.name === 'r1-confg', '裝好之後：伺服器收這把公鑰，用私鑰簽章就登入了 —— 沒有打密碼，scp 直接抓得到檔案');
+    R.remoteClose(s, c2.conn);
+    const other = gen(s, pc, 'ed25519', null, 'other'), c3 = open(s, 'pc1', '10.10.99.30', 'netadmin'), c4 = open(s, 'pc1', '10.10.99.30', 'root');
+    ok(!R.remoteKeyOffer(s, c3.conn, other).ok && !R.remoteKeyLogin(s, c3.conn, other).ok && !c3.conn.authed && !R.remoteKeyOffer(s, c4.conn, ed).ok, '別把金鑰、別的帳號都不行：公鑰是裝在某一個帳號底下的');
+    R.remoteClose(s, c3.conn); R.remoteClose(s, c4.conn);
+    // 私鑰檔複製到別台電腦一樣能用：誰拿到這個檔案誰就能登入
+    const pc2 = Object.values(s.devices).find((d) => d.kind === 'host' && d.id !== 'pc1');
+    X.homePut(s, pc2, '.ssh/id_ed25519', pc.home['.ssh/id_ed25519']);
+    const stolen = K.sshIdentities(X.homeFiles(pc2)).list[0], c5 = open(s, pc2.id, '10.10.99.30', 'netadmin');
+    ok(!!pc2 && stolen && stolen.key.blob === ed.blob && (!c5.ok || (R.remoteKeyOffer(s, c5.conn, stolen.key).ok && R.remoteKeyLogin(s, c5.conn, stolen.key).ok)), '私鑰檔被複製到別台電腦：那台電腦也能用它登入（所以私鑰不能外流）');
+    srv.ftpUsers[0].keys = [];
+    const c6 = open(s, 'pc1', '10.10.99.30', 'netadmin');
+    ok(!R.remoteKeyOffer(s, c6.conn, ed).ok && R.remoteLogin(s, c6.conn, 'Fw#Upgrade2026').ok, '伺服器那邊把公鑰拿掉（「檔案」分頁）：又要打密碼了');
+  }
+
+  // ── Cisco IOS：ip ssh pubkey-chain ──
+  {
+    const s = level('l143', false), pc = s.devices.pc1, dev = s.devices.core, { S, run } = cliOf(s, 'core');
+    const rsa = gen(s, pc, 'rsa', '2048', '.ssh/id_rsa'), ed = gen(s, pc, 'ed25519', null, '.ssh/id_ed25519'), hash = K.fpMd5Hex(rsa.blob);
+    run('configure terminal', 'ip ssh pubkey-chain');
+    const p1 = S.prompt(); run('username admin'); const p2 = S.prompt(); run('key-string'); const p3 = S.prompt();
+    ok(/\(conf-ssh-pubkey\)#$/.test(p1) && /\(conf-ssh-pubkey-user\)#$/.test(p2) && /\(conf-ssh-pubkey-data\)#$/.test(p3), 'ip ssh pubkey-chain → username → key-string：三層的提示字元和 IOS 一樣');
+    // 整行公鑰太長（一行最多 254 個字）：被截斷，exit 的時候解不開
+    const long = run(K.pubLine(rsa), 'exit');
+    ok(/%SSH: Failed to decode the Key Value/.test(long) && !dev.mgmt.pubkeys && /\(conf-ssh-pubkey-user\)#$/.test(S.prompt()) && K.pubLine(rsa).length > 254, '整把 RSA 公鑰貼成一行：超過 254 個字的部分被截掉，exit 的時候 %SSH: Failed to decode the Key Value');
+    const good = run('key-string', ...fold(K.pubLine(rsa), 72), 'exit');
+    ok(!/%/.test(good) && dev.mgmt.pubkeys.admin.length === 1 && dev.mgmt.pubkeys.admin[0].hash === hash && dev.mgmt.pubkeys.admin[0].comment === 'user@pc1' && !('blob' in dev.mgmt.pubkeys.admin[0]),
+      '用 fold -b -w 72 折開再貼：收下來了，IOS 只存 MD5 指紋（key-hash）和註解，整把公鑰不留');
+    const bad = run('key-string', K.pubLine(ed), 'exit');
+    ok(/%SSH: Failed to decode the Key Value/.test(bad) && dev.mgmt.pubkeys.admin.length === 1, 'ed25519 的公鑰：IOS 只收 RSA，解不開');
+    run('exit', 'exit', 'end');
+    const rc = run('show running-config');
+    ok(new RegExp(`^ip ssh pubkey-chain\\r?\\n {2}username admin\\r?\\n {3}key-hash ssh-rsa ${hash} user@pc1\\r?\\n {2}quit$`, 'm').test(rc) && /Authentication methods:publickey,keyboard-interactive,password/.test(run('show ip ssh')),
+      'running-config：ip ssh pubkey-chain / username admin / key-hash ssh-rsa <指紋> 註解 / quit；show ip ssh 列出三種驗證方法');
+    // 用金鑰登入
+    const c1 = open(s, 'pc1', '10.10.99.1', 'admin'), o1 = R.remoteKeyOffer(s, c1.conn, ed), o2 = R.remoteKeyOffer(s, c1.conn, rsa), in1 = R.remoteKeyLogin(s, c1.conn, rsa);
+    ok(c1.ok && c1.kind === 'ios' && !o1.ok && !o1.closed && c1.conn.tries === 1 && o2.ok && in1.ok && in1.priv === 15 && c1.conn.authed && (s.dyn.vty.core || []).some((v) => v.cid === c1.conn.cid && v.user === 'admin'),
+      'ed25519 那一把被拒絕（算一次驗證失敗），RSA 那一把收了：不用密碼就登入，權限等級是本機帳號的 15，show users 看得到這條 vty');
+    R.remoteClose(s, c1.conn);
+    // 被拒絕的金鑰用掉驗證次數
+    run('configure terminal', 'ip ssh authentication-retries 2', 'end');
+    const x1 = gen(s, pc, 'rsa', '2048', 'x1'), x2 = gen(s, pc, 'rsa', '2048', 'x2'), c2 = open(s, 'pc1', '10.10.99.1', 'admin'), m1 = R.remoteKeyOffer(s, c2.conn, x1), m2 = R.remoteKeyOffer(s, c2.conn, x2);
+    ok(!m1.ok && !m1.closed && !m2.ok && m2.closed && m2.many && /authentication-retries/.test(m2.reason), '手上金鑰太多：每一把被拒絕都算一次，ip ssh authentication-retries 用完就被切斷（Too many authentication failures），還沒輪到密碼');
+    run('configure terminal', 'no ip ssh authentication-retries', 'end');
+    // key-hash：不貼整把公鑰，只給指紋；一個帳號最多兩把
+    const h1 = K.fpMd5Hex(x1.blob), h2 = K.fpMd5Hex(x2.blob);
+    const kh = run('configure terminal', 'ip ssh pubkey-chain', 'username admin', `key-hash ssh-rsa ${h1.toLowerCase()} laptop`, `key-hash ssh-rsa ${h2}`, 'key-hash ssh-rsa 1234', `key-hash ssh-ed25519 ${h2}`);
+    ok(/最多 2 把/.test(kh) && /Invalid keyhash data/.test(kh) && /只收 RSA/.test(kh) && dev.mgmt.pubkeys.admin.length === 2 && dev.mgmt.pubkeys.admin[1].hash === h1 && dev.mgmt.pubkeys.admin[1].comment === 'laptop',
+      'key-hash ssh-rsa <MD5 指紋>：不用貼整把公鑰；一個帳號最多兩把，指紋要 32 個十六進位字，只收 ssh-rsa');
+    run(`no key-hash ssh-rsa ${hash}`, 'exit', 'username op', `key-hash ssh-rsa ${h2}`, 'end');
+    const c3 = open(s, 'pc1', '10.10.99.1', 'admin'), c4 = open(s, 'pc1', '10.10.99.1', 'op');
+    const in3 = R.remoteKeyOffer(s, c3.conn, x1).ok && R.remoteKeyLogin(s, c3.conn, x1), in4 = R.remoteKeyOffer(s, c4.conn, x2).ok && R.remoteKeyLogin(s, c4.conn, x2);
+    ok(dev.mgmt.pubkeys.admin.length === 1 && in3.ok && in3.priv === 15 && in4.ok && in4.priv === (dev.mgmt.vtyPriv ?? 1) && !R.remoteKeyOffer(s, open(s, 'pc1', '10.10.99.1', 'admin').conn, rsa).ok,
+      'no key-hash 刪掉一把（那把就登不進來了）；只在 pubkey-chain 裡、沒有本機帳號的人登入之後是 line vty 的權限等級');
+    R.remoteClose(s, c3.conn); R.remoteClose(s, c4.conn);
+    // 只收金鑰：把密碼驗證關掉
+    const off = run('configure terminal', 'no ip ssh server authenticate user password', 'no ip ssh server authenticate user keyboard', 'no ip ssh server authenticate user publickey', 'end'), rc2 = run('show running-config');
+    const c5 = open(s, 'pc1', '10.10.99.1', 'admin'), pw = R.remoteLogin(s, c5.conn, 'admin'), c6 = open(s, 'pc1', '10.10.99.1', 'admin');
+    ok(/至少要留一種/.test(off) && R.sshMethods(dev).join(',') === 'publickey' && /^no ip ssh server authenticate user keyboard$/m.test(rc2) && /^no ip ssh server authenticate user password$/m.test(rc2) && !/authenticate user publickey/.test(rc2)
+      && !pw.ok && R.remoteKeyOffer(s, c6.conn, x1).ok && R.remoteKeyLogin(s, c6.conn, x1).ok && /Authentication methods:publickey$/m.test(run('show ip ssh')),
+      'no ip ssh server authenticate user password / keyboard：只剩金鑰可以登入（密碼對了也不行）；三種不能全部關掉');
+    R.remoteClose(s, c6.conn);
+    run('configure terminal', 'ip ssh server authenticate user password', 'ip ssh server authenticate user keyboard', 'no ip ssh server authenticate user publickey', 'end');
+    const c7 = open(s, 'pc1', '10.10.99.1', 'admin');
+    ok(R.sshMethods(dev).join(',') === 'keyboard-interactive,password' && !R.remoteKeyOffer(s, c7.conn, x1).ok && R.remoteLogin(s, c7.conn, 'admin').ok, 'no ip ssh server authenticate user publickey：金鑰不收了，只能用密碼');
+    R.remoteClose(s, c7.conn);
+    run('configure terminal', 'ip ssh server authenticate user publickey', 'end');
+    dev.mgmt.vtyLogin = 'line';
+    const c8 = open(s, 'pc1', '10.10.99.1', 'admin');
+    ok(!R.remoteKeyOffer(s, c8.conn, x1).ok, 'line vty 只設 login（線路密碼）：SSH 沒有帳號可以對，金鑰也用不了');
+    dev.mgmt.vtyLogin = 'local';
+    // 設定貼回去（另一台設備）得到一樣的結果
+    const s2 = level('l143', false), t2 = cliOf(s2, 'core'), blk = run('show running-config').split(/\r?\n/), from = blk.indexOf('ip ssh pubkey-chain'), upto = blk.indexOf('!', from);
+    t2.run('configure terminal', ...blk.slice(from, upto), 'end');
+    ok(from > 0 && JSON.stringify(s2.devices.core.mgmt.pubkeys) === JSON.stringify(dev.mgmt.pubkeys) && t2.S.mode === 'exec', '把 running-config 的那一段貼到另一台設備：公鑰的設定一模一樣');
+    const none = run('configure terminal', 'no ip ssh pubkey-chain', 'end', 'show running-config');
+    ok(!dev.mgmt.pubkeys && !/pubkey-chain/.test(none), 'no ip ssh pubkey-chain：全部拿掉');
+    const d1 = open(s, 'pc1', '10.10.99.1', 'admin');
+    R.remoteLogin(s, d1.conn, 'admin');
+    ok(R.remoteInstallKeys(s, d1.conn, [K.pubLine(rsa)]).by === 'ios', 'ssh-copy-id 對 IOS 沒有用：它沒有 shell，也沒有 authorized_keys');
+    R.remoteClose(s, d1.conn);
+  }
+
+  // ── NX-OS：username <帳號> sshkey … ──
+  {
+    const s = level('l159', true), nb = s.devices.nb, dev = s.devices.leaf, { run } = cliOf(s, 'leaf');
+    const ed = gen(s, nb, 'ed25519', null, '.ssh/id_ed25519'), rsa = gen(s, nb, 'rsa', '2048', '.ssh/id_rsa');
+    const no = run('configure terminal', 'ip ssh pubkey-chain', `username ghost sshkey ${K.pubLine(ed)}`, 'username admin sshkey ssh-rsa AAAA', 'end');
+    ok(/NX-OS 的公鑰寫在帳號上/.test(no) && /does not exist/.test(no) && /Invalid sshkey/.test(no) && !dev.mgmt.pubkeys, 'NX-OS 沒有 ip ssh pubkey-chain；帳號要先存在，公鑰要整行、解得開');
+    run('configure terminal', `username admin sshkey ${K.pubLine(ed)}`, 'end');
+    const rc = run('show running-config'), ua = run('show user-account');
+    ok(rc.split(/\r?\n/).includes(`username admin sshkey ${K.pubLine(ed)}`) && /^user:admin$/m.test(ua) && /^ {8}roles:network-admin$/m.test(ua) && ua.includes(`        ssh public key: ${K.pubLine(ed)}`),
+      'username admin sshkey <整行公鑰>：running-config 和 show user-account 都看得到整把公鑰');
+    const c1 = open(s, 'nb', '10.99.0.21', 'admin'), in1 = R.remoteKeyOffer(s, c1.conn, ed).ok && R.remoteKeyLogin(s, c1.conn, ed);
+    ok(c1.ok && in1.ok && in1.priv === 15 && c1.conn.tries === 0, 'NX-OS 收 ed25519 的金鑰：不用密碼就登入');
+    ok(R.remoteInstallKeys(s, c1.conn, [K.pubLine(ed)]).by === 'nxos', 'ssh-copy-id 對 NX-OS 也沒有用');
+    R.remoteClose(s, c1.conn);
+    // 從 bootflash 的檔案讀公鑰
+    dev.flash.files['id_rsa.pub'] = { ...nb.home['.ssh/id_rsa.pub'], t: 0 };
+    const viaFile = run('configure terminal', 'username admin sshkey file bootflash:nothere.pub', 'username admin sshkey file bootflash:id_rsa.pub', 'end');
+    const c2 = open(s, 'nb', '10.99.0.21', 'admin');
+    ok(/找不到 bootflash:nothere\.pub/.test(viaFile) && dev.mgmt.pubkeys.admin.length === 1 && dev.mgmt.pubkeys.admin[0].blob === rsa.blob && !R.remoteKeyOffer(s, c2.conn, ed).ok && R.remoteKeyOffer(s, c2.conn, rsa).ok,
+      'username admin sshkey file bootflash:id_rsa.pub：從傳上去的 .pub 檔讀；一個帳號一把，新的蓋掉舊的');
+    R.remoteClose(s, c2.conn);
+    run('configure terminal', 'no username admin sshkey', 'end');
+    ok(!dev.mgmt.pubkeys && !/sshkey/.test(run('show running-config')) && R.sshMethods(dev).join(',') === 'publickey,password', 'no username admin sshkey：公鑰拿掉，帳號還在');
+  }
+
+  // ── FortiGate：config system admin 的 ssh-public-key1 ──
+  {
+    const s = level('l124', true), fg = s.devices.fg, pc = s.devices.pc1, F = fortiSession(() => s.devices.fg, () => s), fcli = (...l) => l.flatMap((x) => F.exec(x).out).join('\n');
+    const ed = gen(s, pc, 'ed25519', null, '.ssh/id_ed25519'), rsa = gen(s, pc, 'rsa', null, '.ssh/id_rsa'), admin = fg.mgmt.user || 'admin';
+    const bad = fcli('config system admin', `edit ${admin}`, 'set ssh-public-key1 "ssh-ed25519 notakey"', 'end');
+    ok(/ssh-public-key1 的格式/.test(bad) && !fg.mgmt.sshPub, '公鑰的格式不對（解不開）：不收');
+    const set = fcli('config system admin', `edit ${admin}`, `set ssh-public-key1 "${K.pubLine(ed)}"`, 'end', 'show system admin');
+    ok(fg.mgmt.sshPub && fg.mgmt.sshPub[1] === K.pubLine(ed) && set.includes(`set ssh-public-key1 "${K.pubLine(ed)}"`) && fg.mgmt.pass && fg.mgmt.user === admin, 'set ssh-public-key1 "<整行公鑰>"：show system admin 看得到；密碼和其他設定不受影響');
+    // 拿錯的金鑰：FortiGate 記一筆 invalid ssh key，之後還是可以用密碼
+    const c1 = open(s, 'pc1', '192.168.1.1', admin), wrong = R.remoteKeyOffer(s, c1.conn, rsa), pw = R.remoteLogin(s, c1.conn, fg.mgmt.pass);
+    ok(c1.ok && c1.kind === 'forti' && !wrong.ok && !wrong.closed && pw.ok && JSON.stringify(s.dyn).includes('reason=\\"ssh_key_invalid\\"') && JSON.stringify(s.dyn).includes('because of invalid ssh key'),
+      '拿出來的金鑰 FortiGate 沒有：記一筆 Admin login failed（reason="ssh_key_invalid"），接著用密碼登入還是成功');
+    ok(R.remoteInstallKeys(s, c1.conn, [K.pubLine(rsa)]).by === 'forti', 'ssh-copy-id 對 FortiGate 沒有用');
+    R.remoteClose(s, c1.conn);
+    const c2 = open(s, 'pc1', '192.168.1.1', admin), in2 = R.remoteKeyOffer(s, c2.conn, ed).ok && R.remoteKeyLogin(s, c2.conn, ed);
+    fcli('config system global', 'set admin-scp enable', 'end');
+    const cfg = X.sshXfer(s, c2.conn, { dir: 'get', path: 'sys_config', legacy: true });
+    ok(in2.ok && in2.priv === 15 && cfg.ok && cfg.file.kind === 'config' && !R.remoteKeyOffer(s, open(s, 'pc1', '192.168.1.1', 'someone').conn, ed).ok, '對的金鑰：不用密碼就登入；配上 admin-scp，scp -O 不用打密碼就能抓 sys_config（排程備份就是這樣做的）；別的帳號名稱不行');
+    R.remoteClose(s, c2.conn);
+    fcli('config system admin', `edit ${admin}`, `set ssh-public-key2 "${K.pubLine(rsa)}"`, 'unset ssh-public-key1', 'end');
+    const c3 = open(s, 'pc1', '192.168.1.1', admin);
+    ok(!fg.mgmt.sshPub[1] && fg.mgmt.sshPub[2] === K.pubLine(rsa) && !R.remoteKeyOffer(s, c3.conn, ed).ok && R.remoteKeyOffer(s, c3.conn, rsa).ok && !/ssh-public-key1/.test(fcli('show system admin')), '可以放三把（ssh-public-key1 ~ 3），也收 RSA；unset 之後那一把就不能用了');
+    R.remoteClose(s, c3.conn);
+  }
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

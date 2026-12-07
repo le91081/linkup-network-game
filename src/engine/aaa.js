@@ -94,6 +94,8 @@ export function aaaLogin(state, d, user, pass) {
   return { ok: false, trail, reason: `方法清單 ${methods.map((x) => METHOD_TEXT[x]).join(' ')} 全部出錯，沒有方法可以驗證` };
 }
 
+/** 用金鑰登入 SSH 的人（沒有經過 aaa authentication login）：權限等級一樣由 aaa authorization exec 決定 */
+export const aaaExecPriv = (state, d, user) => execPriv(state, d, user, 'local', null);
 /** 登入之後的權限等級：aaa authorization exec 決定；沒有設定就是 1 */
 function execPriv(state, d, user, via, q) {
   const list = d.aaa.authzExec;

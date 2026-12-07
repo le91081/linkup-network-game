@@ -10,7 +10,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 項目 | 現況 |
 | --- | --- |
 | 階段 | 第 19 節的 64 個階段全部完成；第 20、21 節的設計全部做完 |
-| 內容 | 22 章 231 關、知識庫 206 則（12 類）、題庫 297 題、證照對照表 7 種 |
+| 內容 | 22 章 231 關、知識庫 208 則（12 類）、題庫 297 題、證照對照表 7 種 |
 | 測試 | 引擎測試、ESLint、875 個瀏覽器端測試全部通過 |
 | 還沒做的 | 集中在「還可以做的」：只剩遊戲系統暫停的部分（⏸）；不得不簡化的地方在 [docs/limits.md](docs/limits.md) |
 
@@ -75,7 +75,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
-| 主機的檔案傳輸（之後） | `scp -r` 與子目錄、金鑰登入；IPv6 的 `scp` / `sftp` / `tftp` / `ftp`；網際網路上的公開 FTP 伺服器（anonymous）；NX-OS 的 `copy … vrf management` 與它自己的提示 | 現在一次只能傳一個檔案，只有密碼驗證，只走 IPv4 |
+| 主機的檔案傳輸（之後） | `scp -r` 與子目錄；IPv6 的 `scp` / `sftp` / `tftp` / `ftp`；網際網路上的公開 FTP 伺服器（anonymous）；NX-OS 的 `copy … vrf management` 與它自己的提示 | 現在一次只能傳一個檔案，只走 IPv4 |
 
 ---
 
@@ -168,6 +168,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | TFTP / FTP / SCP | ✅ | TFTP（UDP 69，512 位元組區塊，速度看來回時間）與 FTP（帳號密碼、明文）：設定備份與還原、映像檔下載、伺服器的檔案分頁；SCP（`copy … scp://帳號@伺服器/檔名`，走 SSH TCP 22，密碼另外問、內容加密，伺服器的「SCP / SFTP 伺服器」角色，帳號和 FTP 共用） | 11-1、11-2 |
 | 主機的 scp / sftp / tftp | ✅ | 主機終端機的檔案傳輸用戶端（照 Ubuntu 24.04：OpenSSH 9.6、tftp-hpa 5.2）與家目錄（`ls -l`、`cat`、`md5sum`、`cp`、`mv`、`rm`、`dd`）。`scp` / `sftp` 整段走同一條 SSH 連線（三向交握、主機金鑰、密碼、資料、FIN 都是真的封包；SYN 沒有回答就停著重送）：OpenSSH 的進度列，速率取線路 / SSH 加解密 / flash 寫入裡最慢的，PMTUD 黑洞時卡在 `- stalled -`；對象是檔案伺服器（SCP / SFTP 角色）、Cisco IOS（`ip scp server enable`、「管理」分頁的開關；只會舊協定，要 `scp -O`，否則 `subsystem request failed`；`running-config` / `startup-config` / `flash:`；權限等級 15）、NX-OS（`feature scp-server` / `feature sftp-server`）、FortiGate（`set admin-scp enable`、「管理」分頁的開關；沒開是 `501-Permission Denied`，只會舊協定；`sys_config` 下載設定、`fgt-restore-config` 還原後重新開機、`fgt-image` 上傳韌體）。`sftp` 的互動模式（`ls`、`get`、`put`、`rm`、`pwd`…）。`tftp`（`-c get | put` 或互動的 `tftp>`）：成功不印東西、`Error code 1: File not found`、不看 ICMP，每 5 秒重送要求、第 25 秒 `Transfer timed out.`，等的時候修好就接上；Ctrl+C 中斷 | 11-1、11-2、11-13 |
 | 主機的 ftp 與設備的 FTP 用戶端 | ✅ | 主機終端機的 `ftp`（照 Ubuntu 24.04 的 tnftp，對面是 vsftpd）：控制連線（TCP 21）是一條真的連線，每個指令與回應都是擷取得到的明文封包（`PASS` 看得到密碼），閒置 300 秒 `421 Timeout.`；每次列目錄 / 傳檔案另外開資料連線 —— 被動（`EPSV` / `PASV`，`passive auto` 不通就退回主動）或主動（`EPRT` / `PORT`，伺服器從 20 埠連回來，連不上 60 秒後 425），擷取裡是 `FTP-DATA`；`ls`、`get`、`put`、`delete`、`rename`、`size`、`status`…可以縮寫，tnftp 的進度列。路上的設備：無狀態 ACL 只放行 21 埠時登入成功卻傳不了；FortiGate 的 session helper、ZBF 的 `match protocol ftp` 自動開洞；NAT 的 FTP ALG 改寫 `PORT` / `227` 裡的位址（家用路由器可以關：`500 Illegal PORT command.`）；PMTUD 黑洞卡在 `- stalled -`。IOS / NX-OS 的 `copy ftp://` 與 FortiGate 的 `execute backup | restore … ftp` 改走同一套封包（`USER`、`PASS`、`TYPE I`、`PASV`、`SIZE`、`RETR` / `STOR`、`QUIT`）：`[no] ip ftp passive`、`debug ip ftp`，資料連線被擋是 `(Timed out)`（SYN 重送與放棄的時間擷取得到） | 11-1、11-2、11-13 |
+| SSH 的金鑰登入 | ✅ | 主機終端機的 `ssh-keygen`（Ed25519 / RSA / ECDSA，互動的問答、通關密語、指紋與 randomart，`-l` / `-y` / `-p` / `-R`）在 `~/.ssh/` 做出私鑰與公鑰；`ssh` / `scp` / `sftp` 先把手上的金鑰一把一把拿出來問，對方收才用它登入，都不收才問密碼（`-i`、`-v` 的 debug1、`-o PubkeyAuthentication` / `PasswordAuthentication` / `BatchMode` / `StrictHostKeyChecking`）；主機金鑰的提示改成現在的 `(yes/no/[fingerprint])?`。公鑰裝到對方：Linux 伺服器用 `ssh-copy-id`（authorized_keys，「檔案」分頁看得到），Cisco IOS 用 `ip ssh pubkey-chain` 的 `key-string` / `key-hash`（只收 RSA、一行 254 個字的限制、`no ip ssh server authenticate user password` 關掉密碼驗證、被拒絕的金鑰算進 authentication-retries），NX-OS 用 `username … sshkey`，FortiGate 用 `set ssh-public-key1`（拿錯金鑰記 `ssh_key_invalid`）；配上 SCP 伺服器，抓設定檔不用密碼 | 11-1、11-13 |
 | HTTP(S) 服務內容與憑證 | ✅ | 網站伺服器的「網站」分頁（標題、HTTP 301 轉到 HTTPS、目前的憑證、產生 CSR 交給 CA 簽發）；`curl` 會驗證憑證並給出和真的 curl 一樣的錯誤（`(60)` 過期 / 尚未生效 / 名稱不符 / 自簽 / 不信任的簽發者、`(35)` 沒有憑證），`-k`、`-v`、`-I`、`-L`；任務目標 `https`。網路設備的管理網頁出廠是自簽憑證 | 11-6、11-14、11-17 |
 | 負載平衡（地端） | ✅ | F5 BIG-IP i2800：self IP 與預設閘道；virtual server（VIP:埠、pool、SNAT None / Auto Map、source_addr persistence、Enabled / Disabled）；pool（Round Robin、Least Connections，成員 Enabled / Disabled / Forced Offline）；健康檢查（內建 tcp、http、https、gateway_icmp，自訂 http monitor 的 Send / Receive String：Receive String 空的時候 500 也算活著）；BIG-IP 替 VIP 回應 ARP、不屬於 virtual server 的流量預設拒絕、self IP 的 Port Lockdown；沒有 SNAT 時伺服器直接回給用戶端（非對稱路由）；網站伺服器的 HTTP 狀態碼（curl、`http` 任務目標的 `tries`） | 4-8 |
 
@@ -371,7 +372,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 模擬考模式 | ✅ | CCNA / Network+，限時、依領域比重抽題、交卷後依領域計分與逐題解說；實作題用限時的故障演練練習 | — |
 | 題庫進階 | ✅ | 錯題本：測驗、小考、模擬考答錯的題目照間隔重複排程（1 → 3 → 7 → 14 → 30 天，答錯回到第一盒），頂端列顯示到期題數 | — |
 | 預算與採購 | ⏸ | 依需求挑設備，有成本限制 | — |
-| 名詞表 | ✅ | 知識庫（左側面板的第二個分頁、K 鍵）：206 則觀念 / 技術 / 演算法，12 類（其中 83 則有「深入了解」：原理細節、設定範例、驗證指令、常見考點，閱讀視窗有每一篇的小節目錄），每則有摘要、說明、流程或演算法步驟、圖（欄位、訊息往來、表格、子網路位元）、常見錯誤、指令、相關觀念與練習的關卡；搜尋；這一關會用到的觀念；關卡說明、學習筆記與提示裡的名詞連結（滑鼠移上去看摘要、點一下開文章）。名詞連結看上下文（`src/data/kb/context.js`：同一個詞不同意思時不連或改連，連字號接起來的名稱裡的縮寫不連），「這一關用到的觀念」要標籤、學習卡標題或多段內文對得上才列，有歧義的標籤要內文佐證；測試裡有 38 個連錯過的例子與 25 個關卡的對照 | — |
+| 名詞表 | ✅ | 知識庫（左側面板的第二個分頁、K 鍵）：208 則觀念 / 技術 / 演算法，12 類（其中 83 則有「深入了解」：原理細節、設定範例、驗證指令、常見考點，閱讀視窗有每一篇的小節目錄），每則有摘要、說明、流程或演算法步驟、圖（欄位、訊息往來、表格、子網路位元）、常見錯誤、指令、相關觀念與練習的關卡；搜尋；這一關會用到的觀念；關卡說明、學習筆記與提示裡的名詞連結（滑鼠移上去看摘要、點一下開文章）。名詞連結看上下文（`src/data/kb/context.js`：同一個詞不同意思時不連或改連，連字號接起來的名稱裡的縮寫不連），「這一關用到的觀念」要標籤、學習卡標題或多段內文對得上才列，有歧義的標籤要內文佐證；測試裡有 38 個連錯過的例子與 25 個關卡的對照 | — |
 | 帳號與雲端存檔 | ⏸ | — | — |
 | 多人 | ⏸ | 協作，或紅隊藍隊對抗 | — |
 

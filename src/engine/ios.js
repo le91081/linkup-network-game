@@ -35,6 +35,7 @@ import { FEC_NX } from './fec.js';
 import { peerOf, portSpeed } from './model.js';
 import { isUpoe } from './poe.js';
 import { genKey } from './remote.js';
+import { iosKeyString, fpMd5Hex, parsePub, pubLine, keyOfFile, IOS_KEYS_PER_USER, IOS_KEY_USERS } from './sshkeys.js';
 import { fhrpProto, fhrpGroup, fhrpPreempt, fhrpTimers, fhrpTimeText } from './track.js';
 import { setEemRunner, eemActions } from './eem.js';
 import { archiveNow, archiveLines, cfgLog, cfgDiff, ARCH_MAX_DEFAULT } from './archive.js';
@@ -197,7 +198,7 @@ const PROMPT = {
   zone: '(config-sec-zone)#', zpair: '(config-sec-zone-pair)#', icmap: '(config-cmap)#', ipmap: '(config-pmap)#', ipmapc: '(config-pmap-c)#',
   exec: '#', config: '(config)#', if: '(config-if)#', null0: '(config-if)#', vlan: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
   nxbgpaf: '(config-router-af)#', nxbgpnbr: '(config-router-neighbor)#', nxbgpnbraf: '(config-router-neighbor-af)#', cplane: '(config-cp)#', eem: '(config-applet)#', line: '(config-line)#', tacacs: '(config-server-tacacs)#', acl: '(config-ext-nacl)#', acl6: '(config-ipv6-acl)#', stdacl: '(config-std-nacl)#', radius: '(config-radius-server)#',
-  isakmp: '(config-isakmp)#', tset: '(cfg-crypto-trans)#', cmap: '(config-crypto-map)#', ipsecprof: '(ipsec-profile)#', flowrec: '(config-flow-record)#', flowexp: '(config-flow-exporter)#', flowmon: '(config-flow-monitor)#', pkitp: '(ca-trustpoint)#', pkichain: '(config-cert-chain)#', pkicert: '(config-pubkey)#',
+  isakmp: '(config-isakmp)#', tset: '(cfg-crypto-trans)#', cmap: '(config-crypto-map)#', ipsecprof: '(ipsec-profile)#', flowrec: '(config-flow-record)#', flowexp: '(config-flow-exporter)#', flowmon: '(config-flow-monitor)#', pkitp: '(ca-trustpoint)#', pkichain: '(config-cert-chain)#', pkicert: '(config-pubkey)#', sshpk: '(conf-ssh-pubkey)#', sshpku: '(conf-ssh-pubkey-user)#', sshpkd: '(conf-ssh-pubkey-data)#',
   ikev2prop: '(config-ikev2-proposal)#', ikev2pol: '(config-ikev2-policy)#', ikev2kr: '(config-ikev2-keyring)#', ikev2peer: '(config-ikev2-keyring-peer)#', ikev2prof: '(config-ikev2-profile)#', track: '(config-track)#', vrfdef: '(config-vrf)#', vpcdom: '(config-vpc-domain)#', vrfctx: '(config-vrf)#', vrfaf: '(config-vrf-af)#', ipvrf: '(config-vrf)#', archive: '(config-archive)#', archlog: '(config-archive-log-cfg)#', ipsla: '(config-ip-sla)#', slaecho: '(config-ip-sla-echo)#', bgp: '(config-router)#', rmap: '(config-route-map)#', qcmap: '(config-cmap)#', pmap: '(config-pmap)#', pmapc: '(config-pmap-c)#',
 };
 const SERVICE_PORT = { www: 80, http: 80, https: 443, domain: 53, dns: 53, ssh: 22, telnet: 23, ftp: 21, smtp: 25, ntp: 123, snmp: 161, snmptrap: 162, tftp: 69, bgp: 179, syslog: 514, isakmp: 500, bootps: 67, bootpc: 68, 'non500-isakmp': 4500 };
@@ -741,6 +742,9 @@ const HELP = {
   ikev2kr: ['peer <名稱>'],
   ikev2peer: ['address <對端 IP>', 'pre-shared-key <金鑰>', 'pre-shared-key local <金鑰> / pre-shared-key remote <金鑰>'],
   ikev2prof: ['match identity remote address <對端 IP> 255.255.255.255 | fqdn domain <網域>', 'identity local address <IP> | fqdn <名稱>', 'match identity remote any', 'authentication remote pre-share | rsa-sig', 'authentication local pre-share | rsa-sig', 'keyring local <名稱>', 'pki trustpoint <名稱>'],
+  sshpk: ['username <帳號>      設定這個帳號的 SSH 公鑰（最多十個帳號）', 'no username <帳號>   把這個帳號的公鑰全部刪掉'],
+  sshpku: ['key-string          接下來一行一行貼公鑰（每行最多 254 個字：在電腦上用 fold -b -w 72 ~/.ssh/id_rsa.pub 折開），exit 結束', 'key-hash ssh-rsa <MD5 指紋，32 個十六進位字> [註解]   不貼整把公鑰，只給指紋（ssh-keygen -l -E md5 -f ~/.ssh/id_rsa.pub）', 'no key-hash [指紋]   刪掉一把（不寫指紋就全部刪掉）', '（一個帳號最多兩把；只收 RSA 的金鑰）'],
+  sshpkd: ['<公鑰的內容>        可以只貼 base64 那一段，也可以整行（ssh-rsa AAAA… 註解）折成幾行貼', 'exit                結束：IOS 這時候才把它解開，存成 key-hash（解不開是 %SSH: Failed to decode the Key Value）'],
   pkitp: ['enrollment url http://<CA 的 IP>[:埠][/路徑]', 'subject-name CN=<名稱>', 'revocation-check none | crl | crl none', 'rsakeypair <名稱>', 'fqdn <名稱>', 'serial-number none', 'ip-address none'],
   qcmap: ['match dscp ef | af41 | cs3 | <0-63>', 'match access-group name <ACL>', 'match protocol rtp | sip', 'match cos <0-7>', 'match any'],
   pmap: ['class <class-map 名稱> | class class-default'],
@@ -1816,6 +1820,31 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
   const pvlanOk = () => isCat9300(dev()) || isNexus(dev());
   const needRouting = () => (dev().routing ? null : err('這台是 L2 交換器，沒有路由功能（要讓它能被遠端管理請用 ip default-gateway）'));
   const enter = (mode, cur) => { S.mode = mode; S.cur = cur; };
+  /** [no] ip ssh server authenticate user publickey | keyboard | password：SSH 伺服器肯用哪幾種驗證方法（預設三種都開） */
+  const sshAuthMethod = (x, on) => {
+    const d = dev(), m = d.mgmt, k = ['publickey', 'keyboard', 'password'].find((n) => n.startsWith(String(x).toLowerCase()));
+    if (!m || isNexus(d)) return err('這台設備不支援');
+    if (!k) return err('用法：[no] ip ssh server authenticate user publickey | keyboard | password');
+    const f = { publickey: 'sshNoPub', keyboard: 'sshNoKbd', password: 'sshNoPass' }[k];
+    if (on) { delete m[f]; return undefined; }
+    if (['sshNoPub', 'sshNoKbd', 'sshNoPass'].every((n) => n === f || m[n])) return err('SSH 至少要留一種驗證方法：三種都關掉就沒有人登入得了');
+    m[f] = true;
+    return undefined;
+  };
+  /** ip ssh pubkey-chain：幫一個帳號加一把公鑰。IOS 只存 MD5 指紋（key-hash），一個帳號最多兩把 */
+  const pubkeyAdd = (user, e) => {
+    const pk = (dev().mgmt.pubkeys ||= {}), list = (pk[user] ||= []), had = list.find((x) => x.hash === e.hash);
+    if (had) { if (e.comment) had.comment = e.comment; return undefined; }
+    if (list.length >= IOS_KEYS_PER_USER) return err(`一個帳號最多 ${IOS_KEYS_PER_USER} 把公鑰：先用 no key-hash <指紋> 刪掉一把`);
+    list.push(e);
+    return undefined;
+  };
+  const pubkeyDel = (user, rest) => {
+    const m = dev().mgmt, pk = m.pubkeys || {}, h = (String(rest || '').match(/[0-9a-f]{32}/i) || [''])[0].toUpperCase();
+    if (pk[user]) { pk[user] = h ? pk[user].filter((x) => x.hash !== h) : []; if (!pk[user].length) delete pk[user]; }
+    if (!Object.keys(pk).length) delete m.pubkeys;
+    return undefined;
+  };
   // router ospf 模式：目前在設定哪一個程序（全域的放在設備上，router ospf <pid> vrf <名稱> 的放在 d.ospfVrf）
   const ocVrf = () => (S.cur && S.cur.vrf) || '';
   const oc = () => ospfProc(dev(), ocVrf()) || dev();
@@ -3227,6 +3256,22 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['no snmp-server', () => void (dev().mgmt && (dev().mgmt.snmp = 'off'))],
     ['username <...>', ([rest]) => {
       const m = dev().mgmt, t = rest.split(/\s+/);
+      // NX-OS：username <帳號> sshkey <整行公鑰>（或 sshkey file bootflash:<檔名>）—— 公鑰寫在帳號上，一個帳號一把
+      if (/^sshkey$/i.test(t[1] || '')) {
+        const d = dev();
+        if (!m) return err('這台設備不支援');
+        if (!isNexus(d)) return err('% Invalid input detected：IOS 的公鑰在 ip ssh pubkey-chain 底下設定（username … sshkey 是 NX-OS 的寫法）');
+        if (!localUsers(m).some((u) => u.user === t[0])) return err(`user ${t[0]} does not exist：先用 username ${t[0]} password <密碼> role network-admin 建立帳號`);
+        let key = null;
+        if (/^file$/i.test(t[2] || '')) {
+          const name = flashPath(t[3] || ''), f = ((d.flash && d.flash.files) || {})[name];
+          if (!f) return err(`% 找不到 bootflash:${name}（先把 .pub 檔傳到交換器上：scp 或 copy scp://…）`);
+          key = f.kind === 'sshkey' ? null : keyOfFile(f);
+        } else key = parsePub(t.slice(2).join(' '));
+        if (!key) return err('% Invalid sshkey：要整行公鑰（<型別> <base64> [註解]），例如 username admin sshkey ssh-rsa AAAAB3NzaC1yc2E…');
+        (m.pubkeys ||= {})[t[0]] = [{ type: key.type, blob: key.blob, ...(key.comment ? { comment: key.comment } : {}) }];
+        return undefined;
+      }
       const k = t.findIndex((x) => ['secret', 'password'].includes(x.toLowerCase()));
       if (!m || k < 0 || !t[k + 1]) return err('用法：username <帳號> privilege 15 secret <密碼>');
       const name = t[0], pass = readSecret(t.slice(k + 1)), kind = t[k].toLowerCase() === 'password' ? 'password' : undefined;
@@ -3243,9 +3288,12 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (cur) { Object.assign(cur, { pass, priv }); delete cur.kind; delete cur.enc; Object.assign(cur, extra); } else list.push({ user: name, pass, priv, ...extra });
       return undefined;
     }],
-    ['no username <name> [...]', ([name]) => {
+    ['no username <name> [...]', ([name, more]) => {
       const m = dev().mgmt;
       if (!m) return err('這台設備不支援');
+      // NX-OS：no username <帳號> sshkey —— 只把公鑰拿掉，帳號留著
+      if (/^sshkey\b/i.test(more || '') && isNexus(dev())) { if (m.pubkeys) { delete m.pubkeys[name]; if (!Object.keys(m.pubkeys).length) delete m.pubkeys; } return undefined; }
+      if (m.pubkeys && isNexus(dev())) { delete m.pubkeys[name]; if (!Object.keys(m.pubkeys).length) delete m.pubkeys; }
       if (!localUsers(m).some((u) => u.user === name)) return err(`% 沒有 ${name} 這個帳號`);
       if ((m.user ?? 'admin') === name) {
         const nx = (m.users || []).shift();
@@ -3396,6 +3444,17 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     // SCP 伺服器：別人可以用 scp 連進來拿檔案、放檔案（走 SSH，帳號要權限等級 15）。IOS 只會舊的 SCP 協定，沒有 SFTP
     ['ip scp server enable', () => { if (!dev().mgmt) return err('這台設備不支援'); dev().mgmt.scpServer = true; return undefined; }],
     ['no ip scp server enable', () => { if (dev().mgmt) delete dev().mgmt.scpServer; }],
+    // SSH 的公開金鑰驗證：ip ssh pubkey-chain → username <帳號> → key-string（貼公鑰）或 key-hash ssh-rsa <MD5 指紋>
+    ['ip ssh pubkey-chain', () => {
+      const d = dev();
+      if (!d.mgmt) return err('這台設備不支援');
+      if (isNexus(d)) return err('% Invalid command：NX-OS 的公鑰寫在帳號上 —— username <帳號> sshkey <整行公鑰>');
+      enter('sshpk', null);
+      return undefined;
+    }],
+    ['no ip ssh pubkey-chain', () => { if (dev().mgmt) delete dev().mgmt.pubkeys; }],
+    ['ip ssh server authenticate user <m>', ([x]) => sshAuthMethod(x, true)],
+    ['no ip ssh server authenticate user <m>', ([x]) => sshAuthMethod(x, false)],
     ['ip ssh version <v>', ([v]) => { if (!['1', '2'].includes(v)) return err('用法：ip ssh version 2'); if (v === '2') dev().mgmt.sshVer = 2; else delete dev().mgmt.sshVer; return undefined; }],
     ['no ip ssh version [...]', () => { delete dev().mgmt.sshVer; }],
     ['ip ssh time-out <n>', ([n]) => { if (!/^\d+$/.test(n) || +n < 1 || +n > 120) return err('用法：ip ssh time-out <1-120>'); if (+n === 120) delete dev().mgmt.sshTimeout; else dev().mgmt.sshTimeout = +n; return undefined; }],
@@ -4231,6 +4290,31 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
         return undefined;
       }],
       ['<...>', ([x]) => { if (!/^[0-9A-F ]+$/i.test(x)) return err('% 憑證的內容是十六進位，最後一行輸入 quit 結束'); S.cur.lines.push(x); return undefined; }],
+    ],
+    // ip ssh pubkey-chain：每個帳號的 SSH 公鑰。IOS 不存整把公鑰，只存它的 MD5 指紋（key-hash）
+    sshpk: [
+      ['username <name>', ([n]) => {
+        const pk = dev().mgmt.pubkeys || {};
+        if (!pk[n] && Object.keys(pk).length >= IOS_KEY_USERS) return err(`最多只能設定 ${IOS_KEY_USERS} 個帳號的公鑰`);
+        enter('sshpku', n);
+        return undefined;
+      }],
+      ['no username <name>', ([n]) => pubkeyDel(n, '')],
+    ],
+    sshpku: [
+      ['key-string', () => { enter('sshpkd', { user: S.cur, lines: [] }); return undefined; }],
+      ['key-hash <type> <hash> [...]', ([type, hash, note]) => {
+        if (String(type).toLowerCase() !== 'ssh-rsa') return err('% SSH: Invalid key type：IOS 只收 RSA 的金鑰（key-hash ssh-rsa <MD5 指紋>）');
+        if (!/^[0-9a-f]{32}$/i.test(hash)) return err('% SSH: Invalid keyhash data');
+        return pubkeyAdd(S.cur, { type: 'ssh-rsa', hash: hash.toUpperCase(), ...(note ? { comment: note } : {}) });
+      }],
+      ['no key-hash [...]', ([rest]) => pubkeyDel(S.cur, rest)],
+      ['no key-string', () => pubkeyDel(S.cur, '')],
+      ['quit', () => { enter('sshpk', null); return undefined; }],
+    ],
+    // key-string 底下：每一行都是金鑰的資料（exit 才結束，在指令分派的最前面處理）
+    sshpkd: [
+      ['<...>', ([x]) => { S.cur.lines.push(x); return undefined; }],
     ],
     flowrec: [
       ['match <...>', ([x]) => { const r = dev().nf.records[S.cur]; r.lines = [...new Set([...r.lines, 'match ' + x.toLowerCase()])]; }],
@@ -5521,6 +5605,20 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (touched) logEvent(getState(), dev(), 5, 'SYS-5-CONFIG_I', who ? `Configured from console by ${who.user} on ${who.line} (${who.ip})` : 'Configured from console by console');
       return done(touched);
     };
+    // ip ssh pubkey-chain 的 key-string：底下每一行都是金鑰的資料，exit（或 end）才結束 —— IOS 這時候才把它解開、存成 key-hash
+    // （金鑰折開之後最後一行可能只剩一兩個字，所以這裡不認縮寫：要打完整的 exit）
+    if (S.mode === 'sshpkd' && /^(exit|end|quit|\^z)$/i.test(text.trim())) {
+      const c = S.cur, key = iosKeyString(c.lines), out0 = /^(end|\^z)$/i.test(text.trim());
+      let bad = null;
+      if (c.lines.length) {
+        const r = key ? pubkeyAdd(c.user, { type: 'ssh-rsa', hash: fpMd5Hex(key.blob), ...(key.comment ? { comment: key.comment } : {}) }) : '%SSH: Failed to decode the Key Value';
+        if (isErr(r)) bad = r; else S.touched = true;
+      }
+      if (bad) out.push(bad);
+      S.mode = out0 ? 'exec' : 'sshpku'; S.cur = out0 ? null : c.user;
+      return out0 ? leave() : done(!bad && c.lines.length > 0);
+    }
+    if (match(tok, 'exit') && S.mode === 'sshpku') { S.mode = 'sshpk'; S.cur = null; return done(false); }
     if (match(tok, 'end') || t0 === '^z') { S.mode = 'exec'; S.cur = null; return leave(); }
     if (match(tok, 'exit') && S.mode === 'bgp' && S.bgpAf) { S.bgpAf = null; return done(false); }
     if (match(tok, 'exit') && S.mode === 'nxbgpnbraf') { S.mode = 'nxbgpnbr'; return done(false); }
@@ -6284,9 +6382,18 @@ export function runningConfig(state, dev) {
     o.push('!');
   }
   if (m && localUsers(m).length) o.push(...localUsers(m).map((u) => `username ${u.user}${u.priv === 1 ? '' : ` privilege ${u.priv}`} ${u.kind === 'password' ? `password ${u.enc ? `7 ${hex(u.pass || '')}` : `0 ${u.pass || ''}`}` : `secret 9 ${secret9(u.pass || '')}`}`), '!');
+  // NX-OS：公鑰寫在帳號上（username <帳號> sshkey <整行公鑰>）
+  if (m && isNexus(dev) && m.pubkeys) o.push(...Object.entries(m.pubkeys).flatMap(([u, list]) => list.filter((e) => e.blob).map((e) => `username ${u} sshkey ${pubLine(e)}`)), '!');
   if (m && (m.domain || m.sshVer === 2 || m.sshTimeout || m.sshRetries || (m.scpServer && !isNexus(dev)))) {
     o.push(...(m.domain ? [`ip domain name ${m.domain}`] : []), ...(m.sshVer === 2 ? ['ip ssh version 2'] : []),
       ...(m.sshTimeout ? [`ip ssh time-out ${m.sshTimeout}`] : []), ...(m.sshRetries ? [`ip ssh authentication-retries ${m.sshRetries}`] : []), ...(m.scpServer && !isNexus(dev) ? ['ip scp server enable'] : []), '!');
+  }
+  // IOS：SSH 的公開金鑰驗證。存的是 MD5 指紋（key-hash），整把公鑰不在設定裡；關掉的驗證方法寫成 no …
+  if (m && !isNexus(dev) && (m.sshNoPub || m.sshNoKbd || m.sshNoPass)) o.push(...(m.sshNoPub ? ['no ip ssh server authenticate user publickey'] : []), ...(m.sshNoKbd ? ['no ip ssh server authenticate user keyboard'] : []), ...(m.sshNoPass ? ['no ip ssh server authenticate user password'] : []), '!');
+  if (m && !isNexus(dev) && Object.values(m.pubkeys || {}).some((l) => l.length)) {
+    o.push('ip ssh pubkey-chain');
+    for (const [u, list] of Object.entries(m.pubkeys)) if (list.length) o.push(`  username ${u}`, ...list.map((e) => `   key-hash ssh-rsa ${e.hash}${e.comment ? ' ' + e.comment : ''}`), '  quit');
+    o.push('!');
   }
   if (dev.v6routing) o.push('ipv6 unicast-routing', '!');
   for (const [name, p] of Object.entries(dev.dhcp6Pools || {})) {

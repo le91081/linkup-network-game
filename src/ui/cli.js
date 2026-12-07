@@ -21,12 +21,13 @@ import { ERR_RECOVERY_CAUSES } from '../engine/ios.js';
 import { fhrpProto, fhrpGroup, fhrpAuth, fhrpTimers, trackUp, trackText, trackUsers, slaKey, SLA_FREQ } from '../engine/track.js';
 import { archiveFiles, nextArchiveName, cfgDiff, ARCH_MAX_DEFAULT } from '../engine/archive.js';
 import { psMax, psMode, psConfigured, camSize, stormLimit } from '../engine/l2sec.js';
-import { iosClock, deviceTime, ntpInfo, ntpNums, logRows, clearLog, syslogStats, uptimeOf, routerId, longIf, SEVERITY, NTP_POLL, vtyRows, idleLimit } from '../engine/ops.js';
+import { iosClock, deviceTime, ntpInfo, ntpNums, logRows, clearLog, syslogStats, uptimeOf, routerId, longIf, SEVERITY, NTP_POLL, vtyRows, idleLimit, localUsers } from '../engine/ops.js';
 import { quietLeft } from '../engine/remote.js';
 import { counters, clearCounters, clearedAt, spanDest, rspanReach, debugOf, setDebug, consoleRows } from '../engine/wire.js';
 import { DEBUG_KINDS } from '../engine/debug.js';
 import { ensureFlash, IMAGES, PLATFORM, fsName, flashUsed, buildOf, installedImgs, imgTag } from '../engine/files.js';
-import { hostKey, vtyMode } from '../engine/remote.js';
+import { hostKey, vtyMode, sshMethods } from '../engine/remote.js';
+import { pubLine } from '../engine/sshkeys.js';
 import { snmpStats } from '../engine/snmp.js';
 import { portByName } from '../engine/ios.js';
 import { isIos, confregOf, hex4 } from '../engine/ios.js';
@@ -162,14 +163,14 @@ const SHOW = {
     const m = d.mgmt || {}, k = m.sshKey;
     if (!k || k.bits < 768) return [`SSH Disabled - version ${m.sshVer === 2 ? '2.0' : '1.99'}`, '%Please create RSA keys to enable SSH (and of atleast 768 bits for SSH v2).',
       ...(!m.domain ? ['（還沒有設定 ip domain name：產生金鑰之前要先有網域名稱）'] : []), ...(/^(Router|Switch)$/i.test(host(d)) ? ['（主機名稱還是原廠的預設值：產生金鑰之前要先改掉）'] : [])];
-    return [`SSH Enabled - version ${m.sshVer === 2 ? '2.0' : '1.99'}`, 'Authentication methods:publickey,keyboard-interactive,password',
+    return [`SSH Enabled - version ${m.sshVer === 2 ? '2.0' : '1.99'}`, `Authentication methods:${sshMethods(d).join(',')}`, 'Authentication Publickey Algorithms:x509v3-ssh-rsa,ssh-rsa', 'Hostkey Algorithms:x509v3-ssh-rsa,ssh-rsa',
       `Authentication timeout: ${m.sshTimeout || 120} secs; Authentication retries: ${m.sshRetries || 3}`, 'Minimum expected Diffie Hellman key size : 2048 bits',
       `IOS Keys in SECSH format(ssh-rsa, base64 encoded): ${host(d)}.${m.domain}`, `（RSA 金鑰 ${k.bits} 位元，指紋 ${hostKey(d)}；line vty 的登入方式：${{ local: 'login local（本機帳號）', line: 'login（只問線路密碼，SSH 不能用）', none: 'no login（不驗證）' }[vtyMode(d)]}）`];
   },
   'show crypto key mypubkey rsa': (st, d) => {
     const m = d.mgmt || {}, k = m.sshKey;
     if (!k) return ['% No Signature RSA Keys found in configuration.'];
-    return [`% Key pair was generated at: ${iosClock(st, d)}`, `Key name: ${host(d)}.${m.domain || ''}`, 'Key type: RSA KEYS', ` Storage Device: private-config`, ' Usage: General Purpose Key', ' Key is not exportable.', ' Key Data:', `  ${hostKey(d).replace('SHA256:', '30820122 300D0609 2A864886 F70D0101 ').slice(0, 60)} ...（${k.bits} 位元）`];
+    return [`% Key pair was generated at: ${iosClock(st, d)}`, `Key name: ${host(d)}.${m.domain || ''}`, 'Key type: RSA KEYS', ` Storage Device: private-config`, ' Usage: General Purpose Key', ' Key is not exportable.', ' Key Data:', `  30820122 300D0609 2A864886 F70D0101 ${[...hostKey(d).slice(7, 19)].map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join('').match(/.{8}/g).join(' ')} ...（${k.bits} 位元）`];
   },
   'show ip interface brief': (st, d) => {
     const o = [pad('Interface', 24) + pad('IP-Address', 16) + pad('OK? Method', 11) + pad('Status', 22) + 'Protocol'];
@@ -1004,6 +1005,13 @@ const SHOW = {
     if (!(m.trapHosts || []).length) return ['（沒有設定 Trap 的接收端：snmp-server host）'];
     return (m.trapHosts || []).flatMap((h) => [`Notification host: ${h.ip}  udp-port: 162  type: trap`, `user: ${h.name}  security model: ${h.ver === 'v3' ? 'v3 priv' : 'v2c'}`, ''])
       .concat(m.traps ? [] : ['（還沒有 snmp-server enable traps：設定好了也不會送）']);
+  },
+  // NX-OS：帳號、角色，和寫在帳號上的 SSH 公鑰（username <帳號> sshkey …）
+  'show user-account': (st, d) => {
+    if (!isNexus(d)) return ['% Invalid input detected：show user-account 是 NX-OS 的指令（IOS 看 show running-config | include username、show ip ssh）'];
+    const pk = (d.mgmt && d.mgmt.pubkeys) || {};
+    return localUsers(d.mgmt).flatMap((u) => [`user:${u.user}`, '        this user account has no expiry date', `        roles:${u.priv >= 15 ? 'network-admin' : 'network-operator'}`,
+      ...(pk[u.user] || []).filter((e) => e.blob).map((e) => `        ssh public key: ${pubLine(e)}`)]);
   },
   'show users': (st, d) => {
     const o = ['    Line       User       Host(s)              Idle       Location', '*  0 con 0                idle                 00:00:00'];

@@ -2,17 +2,21 @@
 // 引擎在 engine/hostxfer.js；這裡只管指令怎麼打、畫面上印什麼 —— 照 Ubuntu 24.04 的版本（OpenSSH 9.6、tftp-hpa 5.2）
 import { fmtIp } from '../engine/ip.js';
 import { connErrno, CONN_ERR } from '../engine/sim.js';
-import { remoteLogin, remoteClose, remoteBusy, remoteSend } from '../engine/remote.js';
+import { remoteLogin, remoteClose, remoteBusy, remoteSend, sshMethods, hostKey } from '../engine/remote.js';
 import { md5Of } from '../engine/files.js';
 import {
-  HOME_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileStamp, humanSize,
+  HOME_DIRS, HIDDEN_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileStamp, humanSize,
   sshOpen, sshGate, sshList, sshRemove, sshXfer, fgScpDone, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
 } from '../engine/hostxfer.js';
+import { privLines } from '../engine/sshkeys.js';
 import { ftpTool, FTP_HELP } from './term-ftp.js';
+import { sshKeyTool, sshAuthOpts } from './term-sshkey.js';
 
-export const XFER_CMDS = new Set(['scp', 'sftp', 'tftp', 'ftp']);
-const HOME_CMDS = new Set(['ls', 'cat', 'head', 'tail', 'less', 'more', 'rm', 'mv', 'cp', 'md5sum', 'dd']);
+export const XFER_CMDS = new Set(['scp', 'sftp', 'tftp', 'ftp', 'ssh-keygen', 'ssh-copy-id']);
+const HOME_CMDS = new Set(['ls', 'cat', 'head', 'tail', 'less', 'more', 'rm', 'mv', 'cp', 'md5sum', 'dd', 'fold']);
 export const XFER_HELP = [
+  '  ssh-keygen                  做一把 SSH 金鑰（~/.ssh/id_ed25519 和 .pub）；-t rsa -b 2048 做 RSA 的；-l -f <檔案> 看指紋',
+  '  ssh-copy-id <帳號>@<IP>      把公鑰裝到 Linux 伺服器的 authorized_keys：之後 scp / sftp 不用打密碼',
   '  scp <帳號>@<IP>:<檔名> .     用 SSH 把檔案抓回來（反過來寫是上傳：scp <檔名> <帳號>@<IP>:）；連 Cisco IOS 要加 -O',
   '  sftp <帳號>@<IP>            互動式的 SFTP：ls、get、put、rm、pwd、bye',
   '  tftp <IP> -c get <檔名>     TFTP（不用帳號密碼）；不加 -c 是互動式：get、put、status、verbose、quit',
@@ -54,7 +58,6 @@ const TFTP_HELP = [
   '?       \tprint help information',
   'help    \tprint help information',
 ];
-const KNOWN_CHANGED = ['@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@', '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @', '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@', 'IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!'];
 
 /** 選項後面跟著值的那幾個（值不是路徑）：跳過去 */
 const SSH_VAL_OPTS = new Set(['-i', '-c', '-l', '-F', '-J', '-S', '-D', '-B', '-b', '-R', '-X']);
@@ -84,6 +87,8 @@ export function xferTools(env) {
   };
   const meter = (name, r) => print(meterLine(name, r.bytes, r.rate, r.secs, env.cols()), 'pre');
   const ftp = ftpTool(env, { begin, end, sess, hint, spend });
+  const keyt = sshKeyTool(env, { begin, end, sess, hint });
+  const ownTool = (x) => (x.tool === 'keygen' || x.tool === 'copyid' ? keyt : null);
 
   // ───────────────────────── 家目錄裡的檔案 ─────────────────────────
 
@@ -93,7 +98,7 @@ export function xferTools(env) {
     const out = [];
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
-      if ((c === 'head' || c === 'tail') && a === '-n') { k++; continue; }
+      if (((c === 'head' || c === 'tail') && a === '-n') || (c === 'fold' && a === '-w')) { k++; continue; }
       if (a.startsWith('-') && a.length > 1) continue;
       out.push(a);
     }
@@ -111,19 +116,37 @@ export function xferTools(env) {
     const files = homeFiles(dev());
     return ps.some((p) => { const h = homePath(USER, p); return h.ok && h.name && !!files[h.key]; });
   };
+  /** ~/.ssh/known_hosts：連過的主機（這個檔案不在 d.home 裡，是這台電腦記得的主機金鑰）。Ubuntu 預設把主機名稱雜湊過再存 */
+  const KNOWN = '.ssh/known_hosts';
+  const knownLines = () => Object.entries(keyt.known()).map(([ip, fp]) => {
+    // 這個指紋現在是哪一台設備的：網路設備的主機金鑰是 RSA，Linux 的伺服器是 ED25519
+    const owner = Object.values(st().devices).find((x) => hostKey(x) === fp), rsa = !!(owner && owner.mgmt);
+    const b64 = (seed, n) => { let h = 2166136261, o = ''; for (let k = 0; k < n; k++) { for (const ch of seed + k) h = Math.imul(h ^ ch.charCodeAt(0), 16777619); o += 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'[(h >>> 7) % 64]; } return o; };
+    return `|1|${b64('s' + ip, 27)}=|${b64('h' + ip, 27)}= ${rsa ? 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC' + b64(fp, 341) : 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI' + b64(fp, 43)}`;
+  });
+  /** 家目錄裡所有的檔案，加上 known_hosts（有連過主機才有） */
+  const allFiles = () => {
+    const f = homeFiles(dev()), kl = knownLines();
+    return kl.length ? { ...f, [KNOWN]: { size: kl.reduce((a, l) => a + l.length + 1, 0), kind: 'known', lines: kl, t: st().clock || 0 } } : f;
+  };
   /** 家目錄（或它底下某個目錄）裡的檔名 */
-  const namesIn = (dir) => Object.keys(homeFiles(dev())).filter((k) => (dir ? k.startsWith(dir + '/') : !k.includes('/'))).map((k) => (dir ? k.slice(dir.length + 1) : k));
+  const namesIn = (dir) => Object.keys(allFiles()).filter((k) => (dir ? k.startsWith(dir + '/') : !k.includes('/'))).map((k) => (dir ? k.slice(dir.length + 1) : k));
   /** 控制主機的 ls 另外補一行：從別的地方傳回來、放在家目錄裡的檔案 */
   const names = () => Object.keys(dev().home || {}).filter((k) => !k.includes('/')).sort();
 
   function ls(args) {
-    const d = dev(), s = st(), files = homeFiles(d);
-    const flags = args.filter((a) => a.startsWith('-')).join(''), long = /l/.test(flags), human = /h/.test(flags);
+    const d = dev(), s = st(), files = allFiles();
+    const flags = args.filter((a) => a.startsWith('-')).join(''), long = /l/.test(flags), human = /h/.test(flags), all = /a/.test(flags);
     const ps = pathsOf('ls', args);
-    const row = (name, f) => `${f ? '-rw-rw-r--' : 'drwxr-xr-x'} ${f ? 1 : 2} ${USER} ${USER} ${(f ? (human ? humanSize(f.size || 0) : String(f.size || 0)) : human ? '4.0K' : '4096').padStart(human ? 5 : 10)} ${fileStamp(s, d, f ? f.t ?? -1 : -1)} ${name}`;
+    // 私鑰和 known_hosts 只有自己能讀；.ssh 這個目錄也是（權限太鬆的話 ssh 會拒絕用那把私鑰）
+    const mode = (name, f) => (f ? (f.kind === 'sshkey' || f.kind === 'known' ? '-rw-------' : f.kind === 'sshpub' ? '-rw-r--r--' : '-rw-rw-r--') : name === '.ssh' ? 'drwx------' : name === '.' ? 'drwxr-x---' : 'drwxr-xr-x');
+    // 目錄的時間是裡面最後一次有檔案進出的時間（這裡只有 .ssh 會變：第一次用 ssh / ssh-keygen 的時候才建立）
+    const dirTime = (name) => (name === '.ssh' || name === '.' ? Math.max(-1, ...Object.entries(files).filter(([k]) => name === '.' || k.startsWith('.ssh/')).map(([, f]) => f.t ?? -1)) : -1);
+    const row = (name, f) => { const own = name === '..' ? 'root' : USER; return `${mode(name, f)} ${f ? 1 : name === '.' ? 6 : name === '..' ? 3 : 2} ${own} ${own} ${(f ? (human ? humanSize(f.size || 0) : String(f.size || 0)) : human ? '4.0K' : '4096').padStart(human ? 5 : 10)} ${fileStamp(s, d, f ? f.t ?? -1 : dirTime(name))} ${name}`; };
     const list = (dir) => {
-      const dirs = dir ? [] : HOME_DIRS, fs = namesIn(dir).sort();
-      if (!long) { const all = [...dirs, ...fs].sort(); if (all.length) print(all.join('  '), 'pre'); return; }
+      // 藏起來的（. 開頭）要加 -a 才列出來；~/.ssh 第一次用 ssh / ssh-keygen 之後才有
+      const dirs = dir ? (all ? ['.', '..'] : []) : [...(all ? ['.', '..', ...HIDDEN_DIRS.filter(() => keyt.sshDir())] : []), ...HOME_DIRS], fs = namesIn(dir).sort();
+      if (!long) { const every = [...dirs, ...fs].sort(); if (every.length) print(every.join('  '), 'pre'); return; }
       const blocks = dirs.length * 4 + fs.reduce((a, n) => a + Math.max(4, Math.ceil((files[(dir ? dir + '/' : '') + n].size || 0) / 4096) * 4), 0);
       print(`total ${human ? humanSize(blocks * 1024) : blocks}`, 'pre');
       for (const n of [...dirs, ...fs].sort()) print(row(n, dirs.includes(n) ? null : files[(dir ? dir + '/' : '') + n]), 'pre');
@@ -131,15 +154,15 @@ export function xferTools(env) {
     if (!ps.length) { list(''); return; }
     for (const p of ps) {
       const h = homePath(USER, p);
-      if (!h.ok || (h.name && !files[h.key])) { print(`ls: cannot access '${p}': No such file or directory`, 'bad'); continue; }
+      if (!h.ok || (h.name && !files[h.key]) || (!h.name && HIDDEN_DIRS.includes(h.dir) && !keyt.sshDir())) { print(`ls: cannot access '${p}': No such file or directory`, 'bad'); continue; }
       if (ps.length > 1 && !h.name) print(`${p}:`, 'pre');
       if (!h.name) list(h.dir); else print(long ? row(p, files[h.key]) : p, 'pre');
     }
   }
 
-  /** 家目錄裡的檔案：ls、cat / head / tail、rm、mv、cp、md5sum、dd */
+  /** 家目錄裡的檔案：ls、cat / head / tail、fold、rm、mv、cp、md5sum、dd */
   function home(c, args) {
-    const d = dev(), s = st(), files = homeFiles(d);
+    const d = dev(), s = st(), files = allFiles();
     const ps = pathsOf(c, args);
     const need = (p, what) => {
       const h = homePath(USER, p);
@@ -156,9 +179,24 @@ export function xferTools(env) {
         if (!h) continue;
         const f = files[h.key];
         if (f.kind === 'cert') { ['-----BEGIN CERTIFICATE-----', 'MIIDqzCCApOgAwIBAgIUQ29ycCBSb290IENBIChMaW5rVXApMA0GCSqGSIb3DQEB', '…', '-----END CERTIFICATE-----'].forEach((l) => print(l, 'pre')); continue; }
-        if (!f.lines) { if (f.size) { print(`（${p} 是二進位檔，${f.size} 位元組：內容不是文字，這裡不印出來。md5sum ${p} 可以核對內容）`, 'hint'); } continue; }
-        const lines = c === 'head' ? f.lines.slice(0, n) : c === 'tail' ? f.lines.slice(-n) : f.lines;
+        const text = f.kind === 'sshkey' && f.key ? privLines(f.key) : f.lines;
+        if (!text) { if (f.size) { print(`（${p} 是二進位檔，${f.size} 位元組：內容不是文字，這裡不印出來。md5sum ${p} 可以核對內容）`, 'hint'); } continue; }
+        const lines = c === 'head' ? text.slice(0, n) : c === 'tail' ? text.slice(-n) : text;
         lines.forEach((l) => print(l, 'pre'));
+        if (f.kind === 'sshkey' && c === 'cat') hint('這是私鑰：誰拿到這個檔案，誰就能用它登入裝了對應公鑰的地方。要給別人的是 .pub 那一個');
+      }
+      return;
+    }
+    if (c === 'fold') {
+      // fold -b -w 72 ~/.ssh/id_rsa.pub：把很長的一行折成固定的寬度（IOS 的 key-string 一行最多 254 個字，整把公鑰要折開才貼得進去）
+      const wi = args.indexOf('-w'), glued = args.find((a) => /^-w\d+$/.test(a)), w = Math.max(1, +(wi >= 0 ? args[wi + 1] : glued ? glued.slice(2) : 80) || 80);
+      if (!ps.length) { print('用法：fold -b -w 72 <檔名>（把每一行折成 72 個字寬）', 'warn'); return; }
+      for (const p of ps) {
+        const h = need(p, 'fold');
+        if (!h) continue;
+        const f = files[h.key], text = f.kind === 'sshkey' && f.key ? privLines(f.key) : f.lines;
+        if (!text) { print(`（${p} 是二進位檔：fold 是給文字檔用的）`, 'hint'); continue; }
+        for (const l of text) (l.match(new RegExp(`.{1,${w}}`, 'g')) || ['']).forEach((x) => print(x, 'pre'));
       }
       return;
     }
@@ -173,6 +211,7 @@ export function xferTools(env) {
         const h = need(p, 'rm');
         if (!h) continue;
         if (isBuiltin(h.key)) { print(`rm: cannot remove '${p}': Operation not permitted`, 'bad'); hint('這個檔案是 IT 放的公司根憑證，留著'); continue; }
+        if (h.key === KNOWN) { const k = keyt.known(); for (const ip of Object.keys(k)) delete k[ip]; continue; } // 連過的主機全部忘掉：下次連又會問一次指紋
         delete d.home[h.key];
       }
       env.commit();
@@ -209,7 +248,6 @@ export function xferTools(env) {
   // ───────────────────────── SSH：連線、主機金鑰、密碼 ─────────────────────────
 
   const askPass = (x) => { x.stage = 'pass'; print(`${x.user}@${x.host}'s password:`); };
-  const keyType = (x) => (x.skind === 'files' ? 'ED25519' : 'RSA');
 
   /** scp / sftp 共用：解析名稱、連到 TCP 22（沒有回答就停在那裡重送 SYN）、確認主機金鑰、問密碼。被 Ctrl+C 打斷回傳 false */
   async function sshStart(tool, R, o, line, job) {
@@ -232,25 +270,29 @@ export function xferTools(env) {
       hint(w.note || c.reason);
       return undefined;
     }
-    const x = begin({ tool, conn: c.conn, skind: c.kind, key: c.key, ip, host: R.host, user: R.user, o, job, line, closed, stage: 'busy' });
+    const x = begin({ tool, conn: c.conn, skind: c.kind, key: c.key, ktype: c.kind === 'files' ? 'ED25519' : 'RSA', ip, host: R.host, user: R.user, auth: o.auth, o, job, line, closed, stage: 'busy' });
     env.commit();
     if (c.open) { authed(x); return x; } // IOS 的 line vty 是 no login：不用密碼
-    const known = ((app.knownHosts ||= {})[d.id] ||= {});
-    if (known[ip] && known[ip] !== c.key) {
+    // 先確認對方的主機金鑰（known_hosts），再驗證自己：手上有金鑰就先試金鑰，不行才問密碼（ui/term-sshkey.js）
+    const hk = keyt.hostCheck(x);
+    if (hk === 'ask') { x.stage = 'key'; return x; }
+    if (hk !== 'ok') {
       remoteClose(st(), c.conn);
-      [...KNOWN_CHANGED, `The fingerprint for the ${keyType(x)} key sent by the remote host is ${c.key}.`, 'Host key verification failed.'].forEach((l) => print(l, 'bad'));
       closed();
-      hint(`${ip} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${ip} 把舊的紀錄刪掉再連一次`);
+      if (hk === 'changed') hint(`${ip} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${ip} 把舊的紀錄刪掉再連一次`);
+      env.commit();
       end(x);
       return x;
     }
-    if (!known[ip]) {
-      print(`The authenticity of host '${R.host} (${ip})' can't be established.`);
-      print(`${keyType(x)} key fingerprint is ${c.key}.`);
-      print('Are you sure you want to continue connecting (yes/no)?');
-      x.stage = 'key';
-    } else askPass(x);
+    login(x, keyt.auth(x));
     return x;
+  }
+  /** 公開金鑰驗證走到哪裡了：登入了、要問私鑰的通關密語、改問密碼，或連線已經結束 */
+  function login(x, k) {
+    if (k === 'ok') authed(x);
+    else if (k === 'phrase') x.stage = 'phrase';
+    else if (k === 'pass') askPass(x);
+    else end(x);
   }
 
   /** 登入好了：scp 開始傳，sftp 進互動模式 */
@@ -329,7 +371,7 @@ export function xferTools(env) {
 
   /** scp [-O] [-q] [-o ConnectTimeout=秒] <來源> <目的>：其中一邊是 [帳號@]主機:路徑 */
   async function scp(args, line) {
-    const o = { legacy: false, quiet: false, timeout: 0, rest: '' }, pos = [], kept = [];
+    const o = { legacy: false, quiet: false, timeout: 0, rest: '', auth: sshAuthOpts(args) }, pos = [], kept = [];
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
       if (a === '-o' || /^-o./.test(a)) { const m = (a === '-o' ? args[++k] || '' : a.slice(2)).match(/^ConnectTimeout[= ]?(\d+)$/i); if (m) o.timeout = +m[1]; continue; }
@@ -352,7 +394,7 @@ export function xferTools(env) {
   // ───────────────────────── sftp ─────────────────────────
 
   async function sftp(args, line) {
-    const o = { timeout: 0, rest: '' }, pos = [], kept = [];
+    const o = { timeout: 0, rest: '', auth: sshAuthOpts(args) }, pos = [], kept = [];
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
       if (a === '-o' || /^-o./.test(a)) { const m = (a === '-o' ? args[++k] || '' : a.slice(2)).match(/^ConnectTimeout[= ]?(\d+)$/i); if (m) o.timeout = +m[1]; continue; }
@@ -550,7 +592,7 @@ export function xferTools(env) {
     isHome, home, names,
     /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */
     cmd: async (c, args, line) => {
-      const r = await (c === 'scp' ? scp(args, line) : c === 'sftp' ? sftp(args, line) : c === 'ftp' ? ftp.start(args, line) : tftp(args, line));
+      const r = await (c === 'scp' ? scp(args, line) : c === 'sftp' ? sftp(args, line) : c === 'ftp' ? ftp.start(args, line) : c === 'ssh-keygen' || c === 'ssh-copy-id' ? keyt.start(c, args, line) : tftp(args, line));
       return r === false ? false : undefined;
     },
     /** 正在等使用者輸入的那一段（主機金鑰、密碼、sftp>、tftp>、ftp>）收到一行 */
@@ -558,17 +600,19 @@ export function xferTools(env) {
       const x = sess(), s = st();
       if (!x) return undefined;
       if (x.tool === 'ftp') { await ftp.input(x, line); return undefined; }
+      if (ownTool(x)) { ownTool(x).input(x, line); return undefined; }
       if (x.stage === 'key') {
-        print('(yes/no)? ' + line, 'cmd');
-        if (/^y(es)?$/i.test(line.trim())) { app.knownHosts[dev().id][x.ip] = x.key; print(`Warning: Permanently added '${x.host}' (${keyType(x)}) to the list of known hosts.`, 'dim'); askPass(x); }
-        else { remoteClose(s, x.conn); print('Host key verification failed.', 'bad'); x.closed(); env.commit(); end(x); }
+        const a = keyt.hostAnswer(x, line);
+        if (a === 'ok') login(x, keyt.auth(x));
+        else if (a === 'no') { remoteClose(s, x.conn); x.closed(); env.commit(); end(x); }
         return undefined;
       }
+      if (x.stage === 'phrase') { login(x, keyt.phrase(x, line)); return undefined; }
       if (x.stage === 'pass') {
         const a = remoteLogin(s, x.conn, line);
         env.commit();
         if (a.ok) { authed(x); return undefined; }
-        if (a.closed) { print(`${x.user}@${x.host}: Permission denied (publickey,password).`, 'bad'); x.closed(); hint(a.reason); end(x); return undefined; }
+        if (a.closed) { print(`${x.user}@${x.host}: Permission denied (${sshMethods(s.devices[x.conn.to]).join(',')}).`, 'bad'); x.closed(); hint(a.reason); end(x); return undefined; }
         print('Permission denied, please try again.', 'bad');
         if (a.aaa) hint('AAA：' + a.aaa.trail.join(' → '));
         askPass(x);
@@ -580,15 +624,18 @@ export function xferTools(env) {
     },
     active: sess,
     /** 現在輸入的是不是密碼（不顯示、不進歷史紀錄） */
-    secret: () => { const x = sess(); return !!x && x.stage === 'pass'; },
-    prompt: () => { const x = sess(); return !x ? null : x.tool === 'ftp' ? ftp.prompt(x) : x.stage === 'key' ? '(yes/no)?' : x.stage === 'pass' ? 'Password:' : x.stage === 'cmd' ? `${x.tool}>` : ''; },
-    /** 這一行可不可以是空的：ftp 問帳號的時候直接按 Enter 是用本機的帳號 */
-    blankOk: () => { const x = sess(); return !!x && x.tool === 'ftp' && ftp.blankOk(x); },
+    secret: () => { const x = sess(); return !!x && (ownTool(x) ? ownTool(x).secret(x) : x.stage === 'pass' || x.stage === 'phrase'); },
+    prompt: () => { const x = sess(); return !x ? null : x.tool === 'ftp' ? ftp.prompt(x) : ownTool(x) ? ownTool(x).prompt(x) : x.stage === 'key' ? keyt.hostPrompt(x) : x.stage === 'phrase' ? x.ask : x.stage === 'pass' ? 'Password:' : x.stage === 'cmd' ? `${x.tool}>` : ''; },
+    /** 這一行可不可以是空的：ftp 問帳號的時候直接按 Enter 是用本機的帳號；ssh-keygen 問檔名的時候直接按 Enter 是用預設的 */
+    blankOk: () => { const x = sess(); return !!x && ((x.tool === 'ftp' && ftp.blankOk(x)) || (ownTool(x) ? ownTool(x).blankOk(x) : x.stage === 'key')); },
+    /** ssh 用的那兩段（主機金鑰、公開金鑰驗證）和 ssh-keygen / ssh-copy-id：ui/term-sshkey.js */
+    keys: keyt,
     /** Ctrl+C：問主機金鑰 / 密碼的時候是中斷連線；sftp>、tftp>、ftp> 只是丟掉這一行 */
     ctrlC: (typed) => {
       const x = sess();
       if (!x) return;
       if (x.tool === 'ftp') { ftp.ctrlC(x, typed); return; }
+      if (ownTool(x)) { ownTool(x).ctrlC(x, typed); return; }
       if (x.stage === 'cmd') { print(`${x.tool}> ${typed || ''}^C`, 'cmd'); return; }
       print('^C');
       if (x.conn) { remoteClose(st(), x.conn); env.commit(); }

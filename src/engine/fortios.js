@@ -15,6 +15,7 @@ import { SSL_PROFILES, wfConfigLines, applyWfCli, appIpsConfigLines, applyAppIps
 import { dosConfigLines, applyDosCli, diagAnomaly, floodSessions, SESSION_MAX, sessFull } from './dos.js';
 import { ipMtu } from './mtu.js';
 import { prouteRows } from './proute.js';
+import { parsePub, pubLine } from './sshkeys.js';
 
 // HA 的密碼在設定裡顯示成 ENC <十六進位>（貼回來也認得），也可以直接打明文
 const encPass = (p) => Array.from(new TextEncoder().encode(p)).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -276,10 +277,12 @@ const SEC = {
     remove: () => ERR('實體介面不能刪除'),
   },
   'system admin': {
-    only: (d) => !!d.mgmt, fields: { accprofile: 'q', password: 'b', ...Object.fromEntries(Array.from({ length: 10 }, (_, n) => [`trusthost${n + 1}`, 'b'])) },
+    // ssh-public-key1 ~ 3：這個管理員的 SSH 公鑰（整行寫在引號裡："<金鑰類型> <金鑰內容>"）。裝了之後用對應的私鑰登入不用密碼
+    only: (d) => !!d.mgmt, fields: { accprofile: 'q', password: 'b', ...Object.fromEntries(Array.from({ length: 10 }, (_, n) => [`trusthost${n + 1}`, 'b'])), 'ssh-public-key1': 'q', 'ssh-public-key2': 'q', 'ssh-public-key3': 'q' },
     read: (d) => [{
       key: d.mgmt.user || 'admin',
-      f: { accprofile: ['super_admin'], ...Object.fromEntries(list(d.mgmt.allow).filter(normCidr).map((c, n) => [`trusthost${n + 1}`, cidrTok(c)])), password: [d.mgmt.pass || ''] },
+      f: { accprofile: ['super_admin'], ...Object.fromEntries(list(d.mgmt.allow).filter(normCidr).map((c, n) => [`trusthost${n + 1}`, cidrTok(c)])), password: [d.mgmt.pass || ''],
+        ...Object.fromEntries(Object.entries(d.mgmt.sshPub || {}).map(([n, k]) => [`ssh-public-key${n}`, [k]])) },
     }],
     write(d, key, f) {
       const hosts = [];
@@ -290,9 +293,18 @@ const SEC = {
         if (!c) return ERR(`trusthost${n} 的格式：<IP> <遮罩>`);
         if (c !== '0.0.0.0/0') hosts.push(c);
       }
+      const pub = {};
+      for (let n = 1; n <= 3; n++) {
+        const t = f['ssh-public-key' + n], text = t ? t.join(' ').trim() : '';
+        if (!text) continue;
+        const k = parsePub(text);
+        if (!k) return ERR(`ssh-public-key${n} 的格式："<金鑰類型> <金鑰內容>"，整把公鑰寫在同一行、用引號包起來（類型是 ssh-rsa、ssh-ed25519、ecdsa-sha2-nistp256 / 384 / 521）`);
+        pub[n] = pubLine(k);
+      }
       d.mgmt.user = key;
       if (f.password) d.mgmt.pass = f.password.join(' ');
       d.mgmt.allow = hosts.join(', ');
+      if (Object.keys(pub).length) d.mgmt.sshPub = pub; else delete d.mgmt.sshPub;
       return undefined;
     },
     remove: () => ERR('唯一的管理員帳號不能刪除'),

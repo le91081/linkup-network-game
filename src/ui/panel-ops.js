@@ -11,6 +11,7 @@ import { nmsOf, pollOne } from '../engine/snmp.js';
 import { nfTop } from '../engine/netflow.js';
 import { genKey, vtyMode, hostKey } from '../engine/remote.js';
 import { isNexus } from '../engine/mtu.js';
+import { parsePub, keyLabel, fpSha256 } from '../engine/sshkeys.js';
 
 const SERVER_MODELS = new Set(['tower', 'rack1u', 'nas', 'gpusrv', 'gpusrv8', 'stornode']);
 export const isServer = (d) => SERVER_MODELS.has(d.model);
@@ -77,9 +78,18 @@ export function filesTab(ctx, body) {
   if (isFtp(dev) || isScp(dev)) {
     const users = (dev.ftpUsers ||= []);
     const c2 = h('div', { class: 'card' }, cardHead(isScp(dev) && !isFtp(dev) ? 'SCP 帳號' : isScp(dev) ? 'FTP / SCP 帳號' : 'FTP 帳號'), h('div', { class: 'thead c-user' }, h('span', { text: '帳號' }), h('span', { text: '密碼' }), h('span')));
-    users.forEach((u, n) => c2.append(h('div', { class: 'trow c-user' }, inp(ctx, ...bind(u, 'user'), { ph: '帳號', mono: false }), inp(ctx, ...bind(u, 'pass'), { ph: '密碼' }), del(() => { users.splice(n, 1); ctx.commit(true); }))));
+    users.forEach((u, n) => {
+      c2.append(h('div', { class: 'trow c-user' }, inp(ctx, ...bind(u, 'user'), { ph: '帳號', mono: false }), inp(ctx, ...bind(u, 'pass'), { ph: '密碼' }), del(() => { users.splice(n, 1); ctx.commit(true); })));
+      // 這個帳號的 ~/.ssh/authorized_keys：電腦用 ssh-copy-id 裝上來的公鑰（有對應私鑰的人登入不用密碼）
+      if (isScp(dev)) (u.keys || []).forEach((line, k) => {
+        const p = parsePub(line);
+        c2.append(h('div', { class: 'line', style: { paddingLeft: '10px' } }, h('span', { class: 'mono muted', style: { fontSize: '11px', overflowWrap: 'anywhere' }, text: p ? `authorized_keys：${keyLabel(p.type)} ${fpSha256(p.blob)}${p.comment ? ' ' + p.comment : ''}` : `authorized_keys：${line}` }),
+          h('span', { style: { marginLeft: 'auto' } }, del(() => { u.keys.splice(k, 1); if (!u.keys.length) delete u.keys; ctx.commit(true); }))));
+      });
+    });
     c2.append(h('div', { class: 'addrow' }, button('新增帳號', { ic: 'plus', small: true, onclick: () => { users.push({ user: '', pass: '' }); ctx.commit(true); } })),
-      note('warn', 'FTP 的帳號密碼和 Telnet 一樣是明文：在線路上側錄就看得到。'));
+      isFtp(dev) && note('warn', 'FTP 的帳號密碼和 Telnet 一樣是明文：在線路上側錄就看得到。'),
+      isScp(dev) && note('muted', 'SCP / SFTP 走 SSH：電腦上用 ssh-keygen 做一把金鑰，再用 ssh-copy-id <帳號>@<IP> 把公鑰裝上來，之後登入就不用打密碼。'));
     body.append(c2);
   }
   void isTftp;
@@ -209,6 +219,18 @@ export function sshCard(ctx) {
       vtyMode(dev) === 'line' && field('線路密碼 (password)', inp(ctx, () => m.vtyPass || '', (v) => { if (v) m.vtyPass = v; else delete m.vtyPass; }, { ph: '沒有設定就不能 Telnet 進來' }))),
     // IOS 的 SCP 伺服器：電腦上的 scp -O 靠它抓設定檔、傳韌體（NX-OS 是 feature scp-server / sftp-server，用 CLI 開）
     !isNexus(dev) && h('div', { class: 'toggles' }, toggle(ctx, () => !!m.scpServer, (on) => { if (on) m.scpServer = true; else delete m.scpServer; }, 'SCP 伺服器（ip scp server enable）')),
+    // SSH 的公開金鑰驗證：IOS 是 ip ssh pubkey-chain（只存 MD5 指紋），NX-OS 是 username <帳號> sshkey（整把公鑰）。公鑰用 CLI 貼進來，這裡看得到、刪得掉
+    ctx.live(() => {
+      const pk = m.pubkeys || {}, rows = Object.entries(pk).flatMap(([u, list]) => list.map((e, k) => ({ u, e, k })));
+      if (!rows.length) return null;
+      return h('div', {}, h('div', { class: 'muted', style: { fontSize: '12px', margin: '6px 0 2px' }, text: isNexus(dev) ? 'SSH 公鑰（username … sshkey）' : 'SSH 公鑰（ip ssh pubkey-chain）' }),
+        ...rows.map(({ u, e, k }) => h('div', { class: 'line' }, h('b', { class: 'mono', text: u }),
+          h('span', { class: 'mono muted', style: { fontSize: '11px', marginLeft: '8px', overflowWrap: 'anywhere' }, text: e.blob ? `${keyLabel(e.type)} ${fpSha256(e.blob)}${e.comment ? ' ' + e.comment : ''}` : `key-hash ssh-rsa ${e.hash}${e.comment ? ' ' + e.comment : ''}` }),
+          h('span', { style: { marginLeft: 'auto' } }, del(() => { pk[u].splice(k, 1); if (!pk[u].length) delete pk[u]; if (!Object.keys(pk).length) delete m.pubkeys; ctx.commit(true); })))));
+    }),
+    !isNexus(dev) && ctx.live(() => (Object.keys(m.pubkeys || {}).length || m.sshNoPass || m.sshNoKbd || m.sshNoPub ? h('div', { class: 'toggles' },
+      toggle(ctx, () => !m.sshNoPub, (on) => { if (on) delete m.sshNoPub; else if (!(m.sshNoPass && m.sshNoKbd)) m.sshNoPub = true; }, 'SSH 收公開金鑰（ip ssh server authenticate user publickey）'),
+      toggle(ctx, () => !(m.sshNoPass && m.sshNoKbd), (on) => { if (on) { delete m.sshNoPass; delete m.sshNoKbd; } else if (!m.sshNoPub) { m.sshNoPass = true; m.sshNoKbd = true; } }, 'SSH 收密碼（… authenticate user password / keyboard）')) : null)),
     ctx.live(() => {
       const k = m.sshKey;
       return h('div', { class: 'kv ' + (k && k.bits >= 768 ? 'ok' : '') },
@@ -228,6 +250,7 @@ export function sshCard(ctx) {
       if (vtyMode(dev) === 'none') w.push('no login：任何人連進來都不用帳號密碼就能下指令。');
       if (vtyMode(dev) !== 'local' && m.ssh) w.push('SSH 要用本機帳號登入：登入方式請選 login local。');
       if (!m.sshKey) w.push(/^(Router|Switch)$/i.test(dev.name) ? '產生金鑰之前，要先把主機名稱改掉（不能是原廠的 Router / Switch），也要設定網域名稱。' : '產生金鑰之前要先設定網域名稱。');
+      if (m.sshNoPass && m.sshNoKbd && !Object.keys(m.pubkeys || {}).length) w.push('SSH 的密碼驗證關掉了，可是 ip ssh pubkey-chain 裡沒有任何公鑰：沒有人能用 SSH 登入。');
       return w.map((x) => note('warn', x));
     }));
 }
