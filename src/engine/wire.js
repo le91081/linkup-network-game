@@ -40,9 +40,13 @@ export function frameLen(f) {
   if (f.proto === 'icmp') return (f.big ? 114 : 74) + tag;
   if (f.proto === 'udp') return (f.dport === 53 || f.sport === 53 ? 82 : f.dport === 514 ? 150 : 90) + tag;
   if (f.proto === 'esp') return (f.ssl ? 140 : 134) + tag;
+  if (f.proto === 'tcp' && f.data && isFtpText(f.data)) return 66 + ftpText(f.data).length + tag; // FTP 的指令、回應、目錄清單：一行一行的文字
   if (f.proto === 'tcp') return (f.data ? (f.data.kind === 'out' ? 590 : 110) : f.rst ? 54 : 66) + tag; // RST 沒有選項：IP 20 + TCP 20
   return 64 + tag;
 }
+/** FTP 控制連線上的一個指令（req）或回應（rsp），以及資料連線上的目錄清單（kind: 'ftpdata'）：封包裡就是這些文字，每行以 CRLF 結尾 */
+export const isFtpText = (d) => !!d && (d.req != null || d.rsp != null || d.kind === 'ftpdata');
+export const ftpText = (d) => String(d.req ?? d.rsp ?? d.text ?? '').split('\n').join('\r\n') + '\r\n';
 /** 群組位址（廣播、多點傳送）：第一個位元組的最低位元是 1（01:00:5e…、01:80:c2…、IPv6 的 33:33…） */
 const isMulti = (mac) => mac === BCAST || (parseInt(String(mac || '00').slice(0, 2), 16) & 1) === 1;
 
@@ -70,6 +74,7 @@ export function protoName(f) {
   if (f.proto === 'gre') return 'GRE';
   if (f.natt) return 'ESP';
   if (f.proto === 'udp') return p(53) ? 'DNS' : p(123) ? 'NTP' : p(514) ? 'Syslog' : p(500) || p(4500) ? 'ISAKMP' : p(1812) ? 'RADIUS' : p(69) || (f.data && f.data.kind === 'tftp') ? 'TFTP' : p(161) || p(162) ? 'SNMP' : 'UDP';
+  if (f.proto === 'tcp' && (f.ftpd || (f.data && f.data.kind === 'ftpdata'))) return 'FTP-DATA'; // FTP 的資料連線（埠是控制連線裡講好的）
   if (f.proto === 'tcp' && f.data) return p(23) ? 'TELNET' : p(22) ? 'SSHv2' : p(21) ? 'FTP' : p(443) || p(10443) ? 'TLSv1.3' : p(80) ? 'HTTP' : 'TCP';
   return f.proto.toUpperCase();
 }
@@ -152,13 +157,16 @@ export function infoOf(f) {
     return `GRE${f.gre && f.gre.key != null ? ` (key ${f.gre.key})` : ''}  裡面：${q.src != null ? fmtIp(q.src) : '?'} → ${q.dst != null ? fmtIp(q.dst) : '?'}  ${what}`;
   }
   const name = protoName(f);
+  // FTP 的資料連線：Wireshark 會寫是哪一個指令開的（LIST、RETR 檔名…）、用哪一種方式講好的（EPASV / PASV / EPRT / PORT）
+  if (name === 'FTP-DATA') { const m = f.ftpd || f.data; return `FTP Data: ${f.ftpd ? payload(f, f.v6 ? 74 : 54) : ftpText(f.data).length} bytes (${m.via}) (${m.cmd})`; }
   if (f.proto === 'tcp' && f.data) {
     if (name === 'TELNET') {
       const d = f.data;
       return d.kind === 'login' ? `Telnet Data …  使用者名稱：${d.user}　密碼：${d.pass}` : d.kind === 'cmd' ? `Telnet Data …  ${d.text}` : 'Telnet Data …（設備回傳的畫面）';
     }
     if (name === 'SSHv2') return `${f.reply ? 'Server' : 'Client'}: Encrypted packet (len=${f.data.kind === 'out' ? 524 : 52})`;
-    if (name === 'FTP') return f.data.kind === 'ftp' ? `Request: USER ${f.data.user}　Request: PASS ${f.data.pass}　Request: ${f.data.cmd}` : 'Response: 226 Transfer complete';
+    if (name === 'FTP' && f.data.req != null) return `Request: ${f.data.req}`;
+    if (name === 'FTP' && f.data.rsp != null) return `Response: ${String(f.data.rsp).split('\n')[0]}`;
     return `${f.sport} → ${f.dport} [PSH, ACK] Len=${payload(f, 66)}`;
   }
   if (f.proto === 'tcp' && f.bulk) return `${f.sport} → ${f.dport} [ACK] Seq=1 Ack=1 Win=64240 Len=${payload(f, f.v6 ? 74 : 54)}${f.df ? '  [DF]' : ''}`;
@@ -752,7 +760,7 @@ export function displayFilter(text) {
     }
     const names = { arp: 'ARP', icmp: 'ICMP', tcp: null, udp: null, telnet: 'TELNET', ssh: 'SSHv2', dns: 'DNS', dhcp: 'DHCP', stp: 'STP', cdp: 'CDP', esp: 'ESP', tls: 'TLSv1.3', http: 'HTTP',
       lldp: 'LLDP', dtp: 'DTP', lacp: 'LACP', udld: 'UDLD', vtp: 'VTP', ospf: 'OSPF', eigrp: 'EIGRP', vrrp: 'VRRP', hsrp: 'HSRP', glbp: 'GLBP', pim: 'PIMv2', igmp: 'IGMPv2',
-      ntp: 'NTP', snmp: 'SNMP', syslog: 'Syslog', gre: 'GRE', ftp: 'FTP', tftp: 'TFTP', radius: 'RADIUS', isakmp: 'ISAKMP' };
+      ntp: 'NTP', snmp: 'SNMP', syslog: 'Syslog', gre: 'GRE', ftp: 'FTP', 'ftp-data': 'FTP-DATA', tftp: 'TFTP', radius: 'RADIUS', isakmp: 'ISAKMP' };
     if (t === 'rip') return wrap((f) => !!f.rip);
     if (t === 'tcp.analysis.retransmission') return wrap((f) => f.proto === 'tcp' && !!f.retx); // 重送的 SYN / SYN-ACK
     if (/^tcp\.flags\.(syn|ack|reset|push|fin)$/.test(t)) { const bit = TCP_FLAG[t.slice(10)]; return wrap((f) => f.proto === 'tcp' && bit(f)); } // 只寫欄位名稱：這個旗標有設

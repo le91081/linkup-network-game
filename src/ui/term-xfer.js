@@ -1,4 +1,4 @@
-// 主機終端機的檔案傳輸：scp、sftp、tftp，以及家目錄裡的檔案（ls、cat、head、tail、rm、mv、cp、md5sum、dd）。
+// 主機終端機的檔案傳輸：scp、sftp、tftp、ftp（ftp 在 ui/term-ftp.js），以及家目錄裡的檔案（ls、cat、head、tail、rm、mv、cp、md5sum、dd）。
 // 引擎在 engine/hostxfer.js；這裡只管指令怎麼打、畫面上印什麼 —— 照 Ubuntu 24.04 的版本（OpenSSH 9.6、tftp-hpa 5.2）
 import { fmtIp } from '../engine/ip.js';
 import { connErrno, CONN_ERR } from '../engine/sim.js';
@@ -8,13 +8,15 @@ import {
   HOME_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileStamp, humanSize,
   sshOpen, sshGate, sshList, sshRemove, sshXfer, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
 } from '../engine/hostxfer.js';
+import { ftpTool, FTP_HELP } from './term-ftp.js';
 
-export const XFER_CMDS = new Set(['scp', 'sftp', 'tftp']);
+export const XFER_CMDS = new Set(['scp', 'sftp', 'tftp', 'ftp']);
 const HOME_CMDS = new Set(['ls', 'cat', 'head', 'tail', 'less', 'more', 'rm', 'mv', 'cp', 'md5sum', 'dd']);
 export const XFER_HELP = [
   '  scp <帳號>@<IP>:<檔名> .     用 SSH 把檔案抓回來（反過來寫是上傳：scp <檔名> <帳號>@<IP>:）；連 Cisco IOS 要加 -O',
   '  sftp <帳號>@<IP>            互動式的 SFTP：ls、get、put、rm、pwd、bye',
   '  tftp <IP> -c get <檔名>     TFTP（不用帳號密碼）；不加 -c 是互動式：get、put、status、verbose、quit',
+  FTP_HELP,
   '  ls [-l]、cat、head、rm、mv、cp、md5sum <檔名>   家目錄裡的檔案；dd if=/dev/zero of=test.bin bs=1M count=100 做一個測試用的檔案',
 ];
 const SFTP_HELP = [
@@ -81,6 +83,7 @@ export function xferTools(env) {
     if (conn) remoteBusy(st(), conn, false);
   };
   const meter = (name, r) => print(meterLine(name, r.bytes, r.rate, r.secs, env.cols()), 'pre');
+  const ftp = ftpTool(env, { begin, end, sess, hint, spend });
 
   // ───────────────────────── 家目錄裡的檔案 ─────────────────────────
 
@@ -538,15 +541,16 @@ export function xferTools(env) {
 
   return {
     isHome, home, names,
-    /** scp / sftp / tftp：被 Ctrl+C 打斷回傳 false */
+    /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */
     cmd: async (c, args, line) => {
-      const r = await (c === 'scp' ? scp(args, line) : c === 'sftp' ? sftp(args, line) : tftp(args, line));
+      const r = await (c === 'scp' ? scp(args, line) : c === 'sftp' ? sftp(args, line) : c === 'ftp' ? ftp.start(args, line) : tftp(args, line));
       return r === false ? false : undefined;
     },
-    /** 正在等使用者輸入的那一段（主機金鑰、密碼、sftp>、tftp>）收到一行 */
+    /** 正在等使用者輸入的那一段（主機金鑰、密碼、sftp>、tftp>、ftp>）收到一行 */
     input: async (line) => {
       const x = sess(), s = st();
       if (!x) return undefined;
+      if (x.tool === 'ftp') { await ftp.input(x, line); return undefined; }
       if (x.stage === 'key') {
         print('(yes/no)? ' + line, 'cmd');
         if (/^y(es)?$/i.test(line.trim())) { app.knownHosts[dev().id][x.ip] = x.key; print(`Warning: Permanently added '${x.host}' (${keyType(x)}) to the list of known hosts.`, 'dim'); askPass(x); }
@@ -570,11 +574,14 @@ export function xferTools(env) {
     active: sess,
     /** 現在輸入的是不是密碼（不顯示、不進歷史紀錄） */
     secret: () => { const x = sess(); return !!x && x.stage === 'pass'; },
-    prompt: () => { const x = sess(); return !x ? null : x.stage === 'key' ? '(yes/no)?' : x.stage === 'pass' ? 'Password:' : x.stage === 'cmd' ? `${x.tool}>` : ''; },
-    /** Ctrl+C：問主機金鑰 / 密碼的時候是中斷連線；sftp> 與 tftp> 只是丟掉這一行 */
+    prompt: () => { const x = sess(); return !x ? null : x.tool === 'ftp' ? ftp.prompt(x) : x.stage === 'key' ? '(yes/no)?' : x.stage === 'pass' ? 'Password:' : x.stage === 'cmd' ? `${x.tool}>` : ''; },
+    /** 這一行可不可以是空的：ftp 問帳號的時候直接按 Enter 是用本機的帳號 */
+    blankOk: () => { const x = sess(); return !!x && x.tool === 'ftp' && ftp.blankOk(x); },
+    /** Ctrl+C：問主機金鑰 / 密碼的時候是中斷連線；sftp>、tftp>、ftp> 只是丟掉這一行 */
     ctrlC: (typed) => {
       const x = sess();
       if (!x) return;
+      if (x.tool === 'ftp') { ftp.ctrlC(x, typed); return; }
       if (x.stage === 'cmd') { print(`${x.tool}> ${typed || ''}^C`, 'cmd'); return; }
       print('^C');
       if (x.conn) { remoteClose(st(), x.conn); env.commit(); }

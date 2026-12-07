@@ -571,6 +571,12 @@ function forwardsTab(ctx, body) {
     ic: 'plus', small: true, onclick: () => { dev.portForwards.push({ proto: 'tcp', port: '', toIp: '', toPort: '' }); ctx.commit(true); },
   })));
   body.append(card);
+  if (dev.kind === 'homerouter') {
+    // FTP 把「資料連線要連到哪個位址、哪個埠」寫在控制連線的內容裡：NAT 只改 IP 標頭不夠（engine/sim/forward.js 的 ftpAlg）
+    body.append(h('div', { class: 'card' }, cardHead('NAT 的 ALG'),
+      h('div', { class: 'toggles' }, toggle(ctx, () => !dev.ftpAlgOff, (on) => { if (on) delete dev.ftpAlgOff; else dev.ftpAlgOff = true; }, 'FTP ALG（改寫 FTP 控制連線裡寫的位址，資料連線跟著做同樣的位址轉換）')),
+      note('muted', 'FTP 的控制連線（TCP 21）裡寫著資料連線要連的位址：主動模式的 PORT / EPRT 寫的是用戶端自己的位址，PASV 的回應寫的是伺服器自己的位址。開著的時候路由器看得懂 FTP，會把內容裡的私有位址一起換掉；關掉之後，內部的用戶端只剩被動模式能用（主動模式會被伺服器拒絕：500 Illegal PORT command），內部的 FTP 伺服器只轉發 21 埠也不夠（資料連線進不來）。FTPS 是加密的，路由器看不到內容，開著也幫不上忙。')));
+  }
   if (dev.staticNat) body.append(M.staticNatCard(ctx));
   const npc = M.natPoolCard(ctx);
   if (npc) body.append(npc);

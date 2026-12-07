@@ -12,11 +12,12 @@ import { cdpCfg, lldpCfg, portNd, setPortNd, speaksCdp, clearNeighbors, CDP_TIME
 import { parseDscp, dscpName, COS_DSCP_DEFAULT } from './qos.js';
 import { clearOspfProcess, clearOspfAll, ospfProc, ospfKeys, ospfProcs } from './ospf.js';
 import { parseComm } from './bgp.js';
-import { transfer, configFile, ensureFlash, flashFree, flashPath, fsName, IMAGES, PLATFORM, PLATFORM_NAME, fmtBytes, pkgFiles, pkgConfFile, pkgNames, buildOf, installedImgs } from './files.js';
+import { transfer as transferFile, configFile, ensureFlash, flashFree, flashPath, fsName, IMAGES, PLATFORM, PLATFORM_NAME, fmtBytes, pkgFiles, pkgConfFile, pkgNames, buildOf, installedImgs } from './files.js';
 import { recompute, ospfOn, ikeVer, isTun, tunMode, transact } from './sim.js';
 import { parseMethods, METHOD_TEXT, aaaAuthorize, aaaAccount } from './aaa.js';
 import { tpOf, urlTarget, caCert, validityError, issue, certHex, hexCert } from './pki.js';
-import { logEvent, markReboot, transitFlows, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock, ntpServers } from './ops.js';
+import { logEvent, markReboot, transitFlows, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock, ntpServers, debugLog } from './ops.js';
+import { debugOf } from './wire.js';
 import { girCommands, inMaint } from './nxgir.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { portSpecText, readPortSpec } from './aclport.js';
@@ -2898,6 +2899,9 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['ip ftp password <...>', ([p]) => { (dev().ftpLogin ||= {}).pass = readSecret(p.split(/\s+/)); }],
     ['no ip ftp username [...]', () => { if (dev().ftpLogin) delete dev().ftpLogin.user; }],
     ['no ip ftp password [...]', () => { if (dev().ftpLogin) delete dev().ftpLogin.pass; }],
+    // FTP 的資料連線由誰發起：預設是被動模式（設備自己連到伺服器說的埠）；no ip ftp passive 是主動模式（伺服器從 20 埠連回來）
+    ['ip ftp passive', () => { delete dev().ftpActive; }],
+    ['no ip ftp passive', () => { dev().ftpActive = true; }],
     // 管理流量從哪個介面送出去（帶外管理埠在 Mgmt-vrf：TFTP 伺服器只接在管理網路時一定要設）
     ...['tftp', 'ftp'].flatMap((k) => [
       [`ip ${k} source-interface <if>`, ([name]) => { const i = ifByName(name); if (isErr(i)) return i; (dev().srcIf ||= {})[k] = i.id; return undefined; }],
@@ -5976,6 +5980,12 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     if (overSsh(rem) && rem.pass == null) { out.push('Password: '); S.pending = { secret: true, fn: (text, o) => { S.pending = null; rem.pass = text; return copyStep(job, o) || { out: o, changed: false }; } }; return { out, changed: false }; }
     const creds = rem.kind === 'ftp' ? { user: rem.user || (d.ftpLogin || {}).user || '', pass: rem.pass ?? (d.ftpLogin || {}).pass ?? '' } : overSsh(rem) ? { user: rem.user, pass: rem.pass } : {};
     const url = urlOf(rem, rem.host, rem.file);
+    // debug ip ftp：控制連線上的每一句（FTP: ---> USER x、FTP: 230 …）
+    const transfer = (s, id, o) => {
+      const r = transferFile(s, id, o), dbg = debugOf(s, id);
+      if (r.talk && dbg && dbg.ftp) for (const l of r.talk) debugLog(s, d, `FTP: ${l}`);
+      return r;
+    };
     const failed = (r, verb) => {
       out.push(`%Error ${verb} ${url} (${r.err})`);
       if (r.reason) out.push(`（${r.reason}）`);
@@ -6252,6 +6262,7 @@ export function runningConfig(state, dev) {
   }
   if ((dev.bootSys || []).length) o.push(...dev.bootSys.map((b) => `boot system ${b}`), '!');
   if (dev.ftpLogin && (dev.ftpLogin.user || dev.ftpLogin.pass)) o.push(...(dev.ftpLogin.user ? [`ip ftp username ${dev.ftpLogin.user}`] : []), ...(dev.ftpLogin.pass ? [`ip ftp password 7 ${hex(dev.ftpLogin.pass)}`] : []), '!');
+  if (dev.ftpActive) o.push('no ip ftp passive', '!');
   if (+dev.tftpBlk > 512) o.push(`ip tftp blocksize ${+dev.tftpBlk}`, '!');
   for (const [k, id] of Object.entries(dev.srcIf || {})) { const i = dev.ifaces.find((x) => x.id === id); if (i) o.push(`ip ${k} source-interface ${longIf(i.label)}`); }
   const m = dev.mgmt;

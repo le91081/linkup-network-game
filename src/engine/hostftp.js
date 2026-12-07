@@ -1,0 +1,635 @@
+// 主機（Linux）的 ftp 用戶端連到 FTP 伺服器：照 Ubuntu 24.04 的 tnftp 20230507 與 vsftpd 3.0.5。
+//
+// FTP 用兩條 TCP 連線：
+//   控制連線（TCP 21）：USER / PASS / LIST / RETR… 與伺服器的回應，全部是明文 —— 擷取裡看得到帳號與密碼；
+//   資料連線：每列一次目錄、每傳一個檔案都另外開一條，傳完就關。
+//     被動模式（EPSV / PASV，tnftp 的預設）：伺服器臨時開一個埠，用戶端連過去；
+//     主動模式（EPRT / PORT）：用戶端臨時開一個埠，伺服器從 20 埠連回來。
+// 兩種都是真的 TCP 連線：路上的 ACL、防火牆、NAT 照樣算。那個埠是在控制連線裡講好的，
+// 路上的設備看不看得懂 FTP（FortiGate 的 session helper、NAT 的 ALG、ZBF 的 match protocol ftp）見 sim/forward.js 的 relCtl。
+//
+// conn（控制連線）= { cid, from, to, ip（用戶端連的位址）, src, sport, dport: 21, back（伺服器看到的這條連線）, seen（伺服器看到的用戶端位址）,
+//                    user, authed, fails, type: 'A' | 'I'（伺服器那邊現在的傳輸型態）, last（上一次有動靜的時間）, dead: 'idle' | 'closed' | 'lost' | 'quit' }
+// data（資料連線）= { cid, init（發起連線的那一台：被動模式是用戶端，主動模式是伺服器）, peer, src, sport, dst, dport, back, via: 'EPASV' | 'PASV' | 'EPRT' | 'PORT', active }
+import { closeFlow, connHangs, ephPort, flowBulk, flowPush, flowSend, ftpAlg, throughput, transact } from './sim.js';
+import { fmtIp, parseIp } from './ip.js';
+import { deviceTime } from './ops.js';
+import { ftpText, onBulk } from './wire.js';
+import { isFtp } from './files.js';
+
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const two = (n) => String(n).padStart(2, '0');
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export const FTP_SERVER = 'vsFTPd 3.0.5';
+/** vsftpd 的預設值：控制連線閒置 300 秒就切斷（idle_session_timeout）；等資料連線最多 60 秒（accept_timeout / connect_timeout）；登入失敗 3 次就切斷（max_login_fails） */
+export const FTP_IDLE = 300, FTP_WAIT = 60, FTP_MAX_FAILS = 3;
+/** 主動模式下伺服器連回用戶端沒有回答：它的核心在第 1、3、7、15、31 秒重送 SYN，vsftpd 等到第 60 秒放棄（425） */
+export const FTP_ACTIVE_RETX = [1, 3, 7, 15, 31];
+const FEAT = ['211-Features:', ' EPRT', ' EPSV', ' MDTM', ' PASV', ' REST STREAM', ' SIZE', ' TVFS', ' UTF8', '211 End'].join('\n');
+const NOLOGIN = '530 Please login with USER and PASS.';
+
+const newCid = (state) => 'c' + (state.dyn.cseq = (state.dyn.cseq || 0) + 1);
+const ends = (c) => ({ from: c.from, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport, sent: c.cs || 0, got: c.sr || 0 });
+/** 一行指令 / 回應在線路上佔幾個位元組（每行以 CRLF 結尾） */
+const wireLen = (t) => ftpText({ req: t }).length;
+const commas = (ip) => fmtIp(ip).split('.').join(',');
+const someNames = (names, max = 6) => (!names.length ? '上面沒有任何檔案' : `有：${names.slice(0, max).join('、')}${names.length > max ? ` …等 ${names.length} 個` : ''}`);
+
+// ───────────────────────── 暫時在聽的埠 ─────────────────────────
+
+function listenAdd(state, devId, port, secs) {
+  const now = state.clock || 0, all = (state.dyn.listen ||= {});
+  all[devId] = (all[devId] || []).filter((x) => x.until > now && x.port !== port);
+  all[devId].push({ port, until: now + secs });
+}
+function listenDrop(state, devId, port) {
+  const all = state.dyn.listen;
+  if (!all || !all[devId]) return;
+  all[devId] = all[devId].filter((x) => x.port !== port);
+  if (!all[devId].length) delete all[devId];
+}
+
+// ───────────────────────── 控制連線 ─────────────────────────
+
+const ctl = (c) => ({ cid: c.cid, from: c.from, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport, back: c.back });
+/**
+ * 一問一答：用戶端的指令、伺服器的回應都是明文的封包（rsp 是 null：伺服器只回 ACK，回應晚一點才來）。
+ * rsp 可以是函式：(伺服器實際收到的指令) => 回應 —— 路上做位址轉換的設備可能改過指令裡的位址（ALG）。
+ * conn.cs / conn.sr：用戶端、伺服器在這條連線上已經送了多少位元組（封包的序號與確認號）。回傳的 rsp 是回應到用戶端時的內容
+ */
+function say(state, conn, req, rsp) {
+  const c0 = conn.cs || 0, s0 = conn.sr || 0, c1 = c0 + wireLen(req);
+  let sent = null;
+  const echo = rsp == null ? null : (d) => { sent = typeof rsp === 'function' ? rsp(d && d.req != null ? d.req : req) : rsp; return { kind: 'ftp', rsp: sent }; };
+  const r = flowSend(state, conn.from, { ...ctl(conn), data: { kind: 'ftp', req }, echo, tcp: { seq: 1 + c0, ackno: 1 + s0 }, rtcp: { seq: 1 + s0, ackno: 1 + c1 } });
+  conn.cs = c1;
+  if (sent != null) conn.sr = s0 + wireLen(sent);
+  if (!r.ok) { conn.dead = 'lost'; conn.why = r.reason; return { ok: false, res: r, reason: r.reason }; }
+  conn.last = state.clock || 0;
+  return { ok: true, res: r, rsp: r.got ? r.got.rsp : sent };
+}
+/** 伺服器自己送過來的回應（歡迎訊息、150、226、425…） */
+function tell(state, conn, rsp) {
+  const c0 = conn.cs || 0, s0 = conn.sr || 0, s1 = s0 + wireLen(rsp);
+  const r = flowPush(state, { ...ctl(conn), data: { kind: 'ftp', rsp }, tcp: { seq: 1 + s0, ackno: 1 + c0 }, atcp: { seq: 1 + c0, ackno: 1 + s1 } });
+  conn.sr = s1;
+  if (!r.ok) { conn.dead = 'lost'; conn.why = r.reason; return { ok: false, res: r, reason: r.reason }; }
+  conn.last = state.clock || 0;
+  return { ok: true, res: r };
+}
+/**
+ * 這條控制連線還能不能用。回傳 null（可以）或為什麼不行：
+ *   'idle'：閒置超過 300 秒，伺服器送了「421 Timeout.」把連線關了（那兩個封包是閒置滿 300 秒的那一刻送的）；
+ *   'closed'：伺服器關的（登入失敗太多次）；'lost'：封包過不去（路上的防火牆 / NAT 已經把這條連線忘了）；'quit'：自己關的
+ */
+function gate(state, conn) {
+  if (conn.dead) return conn.dead;
+  if (!state.devices[conn.to] || !state.devices[conn.from]) return (conn.dead = 'closed');
+  const now = state.clock || 0;
+  if (now - conn.last > FTP_IDLE) {
+    state.clock = conn.last + FTP_IDLE; state.dyn.replay = {};
+    try {
+      tell(state, conn, '421 Timeout.');
+      closeFlow(state, conn.cid, { ...ends(conn), peerFirst: true, back: conn.back });
+    } finally { state.clock = now; delete state.dyn.replay; }
+    conn.dead = 'idle';
+  }
+  return conn.dead || null;
+}
+/** 控制連線不能用了：gone 是原因（見 gate） */
+const gone = (conn, s) => ({ ok: false, gone: conn.dead, lines: conn.dead === 'idle' ? ['421 Timeout.'] : [], reason: conn.why || (s && s.reason) || '', res: s ? s.res : null });
+/** 控制連線路上做了位址轉換的設備（它們的連線表裡這條連線的紀錄） */
+function natHops(state, cid) {
+  const out = [];
+  for (const [id, list] of Object.entries(state.dyn.ct || {})) {
+    const e = list.find((x) => x.cid === cid && x.st !== 'fin'), dev = state.devices[id];
+    if (e && dev && (e.nSrc !== e.src || e.nDst !== e.dst)) out.push({ dev, e });
+  }
+  return out;
+}
+
+/**
+ * 連到伺服器的 TCP 21：三向交握，接著伺服器送歡迎訊息（220）。extra：重送的 SYN（engine/connjob.js）
+ * 回傳 { ok, res, conn, lines } 或 { ok: false, res, reason }
+ */
+export function ftpOpen(state, fromId, ip, extra) {
+  const cid = newCid(state);
+  const res = transact(state, fromId, { proto: 'tcp', dst: ip, dport: 21, keep: cid, ...(extra || {}) });
+  if (!res.ok) return { ok: false, res, reason: res.reason };
+  const srv = state.devices[res.responder];
+  const conn = { cid, from: fromId, to: srv.id, ip, src: res.srcIp, sport: res.sport, dport: 21, back: res.back, seen: res.seenSrc ?? res.srcIp, user: '', authed: false, fails: 0, type: 'A', last: state.clock || 0, ...(res.clamp ? { clamp: res.clamp } : {}) };
+  const hello = `220 (${FTP_SERVER})`, p = tell(state, conn, hello);
+  if (!p.ok) { closeFlow(state, cid, ends(conn)); return { ok: false, res: p.res, mute: true, reason: `TCP 連線建立了，但 ${srv.name} 的歡迎訊息（220）送不回來：${p.reason}` }; }
+  return { ok: true, res, conn, lines: [hello] };
+}
+
+/** USER <帳號>。回傳 { ok（伺服器要密碼）, lines } */
+export function ftpUser(state, conn, user) {
+  if (gate(state, conn)) return gone(conn);
+  const rsp = conn.authed ? "530 Can't change to another user." : '331 Please specify the password.';
+  const s = say(state, conn, `USER ${user}`, rsp);
+  if (!s.ok) return gone(conn, s);
+  if (!conn.authed) conn.user = user;
+  return { ok: !conn.authed, lines: [rsp], res: s.res };
+}
+/**
+ * PASS <密碼>：帳號是伺服器「檔案」分頁的 FTP 帳號。失敗的回應 vsftpd 會慢 1 秒才回（delay），失敗 3 次就把連線關了（closed）。
+ * 密碼在控制連線上是明文的
+ */
+export function ftpPass(state, conn, pass) {
+  if (gate(state, conn)) return gone(conn);
+  const srv = state.devices[conn.to];
+  const good = isFtp(srv) && !!srv.files && (srv.ftpUsers || []).some((u) => u.user === conn.user && u.pass === pass);
+  const rsp = good ? '230 Login successful.' : '530 Login incorrect.';
+  const s = say(state, conn, `PASS ${pass}`, rsp);
+  if (!s.ok) return gone(conn, s);
+  if (good) { conn.authed = true; conn.fails = 0; return { ok: true, lines: [rsp], res: s.res }; }
+  const who = conn.user;
+  conn.user = '';
+  if (++conn.fails >= FTP_MAX_FAILS) { closeFlow(state, conn.cid, { ...ends(conn), peerFirst: true, back: conn.back }); conn.dead = 'closed'; }
+  return { ok: false, lines: [rsp], res: s.res, delay: 1, ...(conn.dead ? { closed: true } : {}),
+    reason: srv.files && isFtp(srv) ? `${srv.name} 沒有 ${who} 這個 FTP 帳號，或密碼不對（帳號和密碼在 ${srv.name} 的「檔案」分頁）${conn.dead ? `；失敗 ${FTP_MAX_FAILS} 次，伺服器把連線關了` : ''}` : `${srv.name} 的 TCP 21 有開，但它不是放檔案的伺服器，沒有可以登入的帳號` };
+}
+/** 登入之後 tnftp 自己問的兩件事：SYST（是 UNIX 就改用 binary）與 FEAT（伺服器會哪些擴充指令；不印出來） */
+export function ftpPost(state, conn) {
+  if (gate(state, conn)) return gone(conn);
+  let s = say(state, conn, 'SYST', '215 UNIX Type: L8');
+  if (s.ok) s = say(state, conn, 'FEAT', FEAT);
+  if (!s.ok) return gone(conn, s);
+  return { ok: true, lines: ['Remote system type is UNIX.', 'Using binary mode to transfer files.'] };
+}
+
+// ───────────────────────── 伺服器上的檔案（vsftpd） ─────────────────────────
+
+const homeOf = (conn) => `/home/${conn.user}`;
+/** 伺服器上的路徑指的是什麼：{ dir: true }（登入之後的那個目錄）、{ name }（那個目錄裡的檔案），或 null（別的目錄：這個模擬沒有） */
+function locOf(conn, p) {
+  let s = String(p ?? '').trim();
+  const home = homeOf(conn);
+  if (s === home || s === home + '/') s = '.';
+  else if (s.startsWith(home + '/')) s = s.slice(home.length + 1);
+  else if (s.startsWith('/')) return null;
+  const parts = s.split('/').filter((x) => x && x !== '.');
+  if (parts.length > 1 || parts[0] === '..') return null;
+  return parts.length ? { name: parts[0] } : { dir: true };
+}
+/** 檔案的時間（GMT：vsftpd 沒有設 use_localtime）。t 是寫入時的模擬時鐘；負的是關卡開始之前就有的檔案 */
+function stamp(state, srv, t) {
+  const now = deviceTime(state, srv), ago = t >= 0 ? (state.clock || 0) - t : (state.clock || 0) + 269100;
+  return new Date(now.ms - ago * 1000);
+}
+const mdtm = (x) => `${x.getUTCFullYear()}${two(x.getUTCMonth() + 1)}${two(x.getUTCDate())}${two(x.getUTCHours())}${two(x.getUTCMinutes())}${two(x.getUTCSeconds())}`;
+/** LIST 的一行（vsftpd 自己排的格式，擁有者是數字）：用 FTP 傳上來的檔案是 600（local_umask 的預設值 077） */
+function listLine(state, srv, name, f) {
+  const dir = f.kind === 'dir', x = stamp(state, srv, f.t ?? -1);
+  return `${dir ? 'drwxr-xr-x' : (f.t ?? -1) >= 0 ? '-rw-------' : '-rw-r--r--'}    ${dir ? 2 : 1} 1000     1000     ${String(dir ? 4096 : f.size || 0).padStart(8)} ${MON[x.getUTCMonth()]} ${two(x.getUTCDate())} ${two(x.getUTCHours())}:${two(x.getUTCMinutes())} ${name.replace(/\/$/, '')}`;
+}
+function listRows(state, conn, path) {
+  const srv = state.devices[conn.to], files = srv.files || {}, loc = path ? locOf(conn, path) : { dir: true };
+  if (!loc) return [];
+  return Object.keys(files).filter((n) => loc.dir || n.replace(/\/$/, '') === loc.name).sort().map((n) => ({ name: n.replace(/\/$/, ''), line: listLine(state, srv, n, files[n]) }));
+}
+
+/**
+ * 只用控制連線的指令：PWD、CWD、CDUP、DELE、SIZE、MDTM、MKD、RMD、RNFR、RNTO、TYPE、SYST、FEAT、NOOP。
+ * 回傳 { ok（伺服器回的是不是成功）, lines: [伺服器的回應], reason }
+ */
+export function ftpSimple(state, conn, verb, arg = '') {
+  if (gate(state, conn)) return gone(conn);
+  const srv = state.devices[conn.to], files = (srv.files ||= {}), V = String(verb).toUpperCase(), req = arg ? `${V} ${arg}` : V;
+  const out = (rsp, ok = true, reason = '') => { const s = say(state, conn, req, rsp); return s.ok ? { ok, lines: [rsp], res: s.res, reason } : gone(conn, s); };
+  if (V === 'NOOP') return out('200 NOOP ok.');
+  if (V === 'SYST') return out('215 UNIX Type: L8');
+  if (V === 'FEAT') return out(FEAT);
+  if (V === 'TYPE') {
+    const t = /^(i|l)/i.test(arg) ? 'I' : 'A', r = out(t === 'I' ? '200 Switching to Binary mode.' : '200 Switching to ASCII mode.');
+    if (r.ok) conn.type = t;
+    return r;
+  }
+  if (!conn.authed) return out(NOLOGIN, false);
+  const home = homeOf(conn), loc = arg ? locOf(conn, arg) : null, f = loc && loc.name ? files[loc.name] : null, isFile = !!f && f.kind !== 'dir';
+  const only = `這個模擬的伺服器上只有登入之後的那個目錄（${home}）`;
+  if (V === 'PWD') return out(`257 "${home}" is the current directory`);
+  if (V === 'CWD') return loc && loc.dir ? out('250 Directory successfully changed.') : out('550 Failed to change directory.', false, only);
+  if (V === 'CDUP') return out('550 Failed to change directory.', false, only);
+  if (V === 'DELE') {
+    if (!isFile) return out('550 Delete operation failed.', false, `${srv.name} 上沒有 ${arg} 這個檔案`);
+    delete files[loc.name];
+    return out('250 Delete operation successful.');
+  }
+  if (V === 'SIZE') return isFile && conn.type === 'I' ? out(`213 ${f.size || 0}`) : out('550 Could not get file size.', false, isFile ? '伺服器那一端現在是 ASCII 型態：tnftp 列目錄的時候會切成 ASCII，要傳檔案時才切回 binary，vsftpd 在 ASCII 型態下不回答檔案大小（換行字元要轉換，大小不一定）。打 binary 明確切換一次再問' : `${srv.name} 上沒有 ${arg} 這個檔案`);
+  if (V === 'MDTM') return isFile ? out(`213 ${mdtm(stamp(state, srv, f.t ?? -1))}`) : out('550 Could not get file modification time.', false);
+  if (V === 'MKD') return out('550 Create directory operation failed.', false, only);
+  if (V === 'RMD') return out('550 Remove directory operation failed.', false, only);
+  if (V === 'RNFR') {
+    if (!isFile) return out('550 RNFR command failed.', false, `${srv.name} 上沒有 ${arg} 這個檔案`);
+    conn.rnfr = loc.name;
+    return out('350 Ready for RNTO.');
+  }
+  if (V === 'RNTO') {
+    const from = conn.rnfr;
+    delete conn.rnfr;
+    if (!from) return out('503 RNFR required first.', false);
+    if (!loc || !loc.name || !files[from] || (files[loc.name] && files[loc.name].kind === 'dir')) return out('550 Rename failed.', false);
+    const moved = files[from];
+    delete files[from];
+    files[loc.name] = moved;
+    return out('250 Rename successful.');
+  }
+  return out('500 Unknown command.', false);
+}
+
+/** QUIT：伺服器回 221 之後把連線關了 */
+export function ftpQuit(state, conn) {
+  if (gate(state, conn)) return gone(conn);
+  const s = say(state, conn, 'QUIT', '221 Goodbye.');
+  if (!s.ok) return gone(conn, s);
+  closeFlow(state, conn.cid, { ...ends(conn), peerFirst: true, back: conn.back });
+  conn.dead = 'quit';
+  return { ok: true, lines: ['221 Goodbye.'] };
+}
+/** 沒有說 QUIT 就走了（Ctrl+C、終端機關掉）：用戶端這一邊直接關 */
+export function ftpDrop(state, conn) {
+  if (conn.dead) return;
+  closeFlow(state, conn.cid, ends(conn));
+  conn.dead = 'quit';
+}
+
+// ───────────────────────── 資料連線 ─────────────────────────
+
+/**
+ * 開始傳之前：需要的話先換傳輸型態（列目錄一定是 ASCII；檔案照現在設的 binary / ascii），下載再問一下檔案多大（進度列用）。
+ * 這幾個指令 tnftp 不印出來，擷取裡看得到。o = { cmd: 'LIST' | 'NLST' | 'RETR' | 'STOR', path, type: 'I' | 'A' }
+ */
+export function ftpPrep(state, conn, o) {
+  if (gate(state, conn)) return gone(conn);
+  if (!conn.authed) return { ok: true, lines: [], size: null };
+  const want = o.cmd === 'LIST' || o.cmd === 'NLST' ? 'A' : o.type || 'I';
+  if (conn.type !== want) { const r = ftpSimple(state, conn, 'TYPE', want); if (r.gone) return r; }
+  let size = null;
+  if (o.cmd === 'RETR' && want === 'I') { const r = ftpSimple(state, conn, 'SIZE', o.path); if (r.gone) return r; if (r.ok) size = +r.lines[0].slice(4); }
+  return { ok: true, lines: [], size };
+}
+
+/**
+ * 被動模式：請伺服器開一個埠（EPSV；epsv = false 是舊的 PASV）。伺服器（vsftpd 沒有設 pasv_min_port / pasv_max_port）在 1024–65535 之間隨便挑一個。
+ * EPSV 的回應只有埠，用戶端連的是控制連線的那個位址；PASV 的回應裡寫著伺服器自己的位址 —— 伺服器在 NAT 後面的話那是它內部的位址，
+ * 路上做位址轉換的設備看得懂 FTP（ALG）才會改成對外的（priv：沒有改，用戶端會連去一個到不了的位址）。
+ * 回傳 { ok, lines, ip, port, via } 或 { ok: false, lines }（還沒登入）
+ */
+export function ftpPasv(state, conn, epsv = true) {
+  if (gate(state, conn)) return gone(conn);
+  const verb = epsv ? 'EPSV' : 'PASV';
+  if (!conn.authed) { const s = say(state, conn, verb, NOLOGIN); return s.ok ? { ok: false, lines: [NOLOGIN], noauth: true } : gone(conn, s); }
+  const seq = (state.dyn.pseq = (state.dyn.pseq || 0) + 1), port = 1024 + ((seq * 40503 + (conn.sport || 0) * 31) % 64512);
+  listenAdd(state, conn.to, port, FTP_IDLE);
+  // 227 裡伺服器寫的是它自己的位址（控制連線在它那一端的位址）；用戶端照「收到的」內容去連 —— 路上的 ALG 改過就是改過的那個
+  const s = say(state, conn, verb, epsv ? `229 Entering Extended Passive Mode (|||${port}|)` : `227 Entering Passive Mode (${commas(conn.back.src)},${port >> 8},${port & 255}).`);
+  if (!s.ok) { listenDrop(state, conn.to, port); return gone(conn, s); }
+  let ip = conn.ip;
+  if (!epsv) { const h = s.rsp.slice(s.rsp.indexOf('(') + 1, s.rsp.indexOf(')')).split(','); ip = parseIp(h.slice(0, 4).join('.')) ?? conn.ip; }
+  return { ok: true, lines: [s.rsp], ip, port, via: epsv ? 'EPASV' : 'PASV', ...(ip !== conn.ip ? { priv: true } : {}) };
+}
+/** 被動模式的資料連線：用戶端連到伺服器剛才說的那個埠。extra：重送的 SYN。回傳 { ok, res, data } 或 { ok: false, res, reason } */
+export function ftpPasvConnect(state, conn, pv, extra) {
+  const cid = newCid(state);
+  const res = transact(state, conn.from, { proto: 'tcp', dst: pv.ip, dport: pv.port, keep: cid, rel: { ctl: conn.cid }, ...(extra || {}) });
+  if (!res.ok) return { ok: false, res, reason: res.reason };
+  return { ok: true, res, data: { cid, init: conn.from, peer: res.responder, src: res.srcIp, sport: res.sport, dst: pv.ip, dport: pv.port, back: res.back, seen: res.seenSrc ?? res.srcIp, via: pv.via, ...(res.clamp ? { clamp: res.clamp } : {}) } };
+}
+/** 被動模式的資料連線連不上，不試了：伺服器那個埠收掉 */
+export function ftpPasvDrop(state, conn, pv) { listenDrop(state, conn.to, pv.port); }
+
+/**
+ * 主動模式：用戶端自己開一個埠，用 EPRT（epsv = false 是舊的 PORT）告訴伺服器「連回這個位址的這個埠」。
+ * 指令裡寫的是用戶端自己的位址。vsftpd 只肯連回控制連線的那個來源位址（port_promiscuous=NO）：用戶端在 NAT 後面的話，
+ * 做位址轉換的設備要看得懂 FTP（ALG），把指令裡的位址一起改掉，不然伺服器回 500（illegal）—— tnftp 接著會試 PORT，一樣被拒絕。
+ * 回傳 { ok, lines, port, target（伺服器要連的位址）, via, alg（改寫位址的設備名稱） } 或 { ok: false, lines, illegal, reason }
+ */
+export function ftpPort(state, conn, epsv = true) {
+  if (gate(state, conn)) return gone(conn);
+  const me = state.devices[conn.from], srv = state.devices[conn.to];
+  const port = ephPort(me, 5000 + (state.dyn.pseq = (state.dyn.pseq || 0) + 1));
+  if (!conn.authed) {
+    // 還沒登入：tnftp 的 EPRT 被拒絕就改送 PORT，一樣被拒絕
+    let s = epsv ? say(state, conn, `EPRT |1|${fmtIp(conn.src)}|${port}|`, NOLOGIN) : { ok: true };
+    if (s.ok) s = say(state, conn, `PORT ${commas(conn.src)},${port >> 8},${port & 255}`, NOLOGIN);
+    return s.ok ? { ok: false, lines: epsv ? [NOLOGIN, NOLOGIN] : [NOLOGIN], noauth: true } : gone(conn, s);
+  }
+  const nat = natHops(state, conn.cid).filter((x) => x.e.nSrc !== x.e.src), moved = conn.seen !== conn.src, lines = [];
+  listenAdd(state, conn.from, port, FTP_IDLE);
+  // 伺服器看的是它實際收到的指令：裡面的位址要和控制連線的來源一樣（路上的 ALG 改過才會一樣）
+  let good = true;
+  const send = (req, yes, no) => { const s = say(state, conn, req, (heard) => { good = addrIn(heard) === conn.seen; return good ? yes : no; }); if (s.ok) lines.push(s.rsp); return s; };
+  let s = { ok: true }, req = `EPRT |1|${fmtIp(conn.src)}|${port}|`;
+  if (epsv) s = send(req, '200 EPRT command successful. Consider using EPSV.', '500 Illegal EPRT command.');
+  if (s.ok && (!epsv || !good)) s = send((req = `PORT ${commas(conn.src)},${port >> 8},${port & 255}`), '200 PORT command successful. Consider using PASV.', '500 Illegal PORT command.');
+  const alg = moved && good;
+  if (!s.ok) { listenDrop(state, conn.from, port); return gone(conn, s); }
+  if (!good) {
+    listenDrop(state, conn.from, port);
+    return { ok: false, lines, illegal: true, req, reason: `${srv.name} 看到的用戶端是 ${fmtIp(conn.seen)}（路上${nat.length ? `的 ${nat.map((x) => x.dev.name).join('、')} ` : '有設備'}做了位址轉換），指令裡寫的卻是 ${me.name} 自己的 ${fmtIp(conn.src)}：vsftpd 只肯連回控制連線的來源位址。做位址轉換的設備${nat.some((x) => !ftpAlg(x.dev)) ? `（${nat.filter((x) => !ftpAlg(x.dev)).map((x) => x.dev.name).join('、')}）` : ''}看不懂 FTP，沒有把指令裡的位址一起改掉 —— 改用被動模式（passive）` };
+  }
+  return { ok: true, lines, port, req, target: conn.seen, via: epsv ? 'EPRT' : 'PORT', ...(alg ? { alg: nat.filter((x) => ftpAlg(x.dev)).map((x) => x.dev.name) } : {}) };
+}
+/** EPRT |1|位址|埠| 或 PORT h1,h2,h3,h4,p1,p2 裡寫的位址；看不懂就是 null */
+function addrIn(req) {
+  if (req.startsWith('EPRT ')) { const p = req.slice(5).split('|'); return p[1] === '1' ? parseIp(p[2] || '') : null; }
+  if (req.startsWith('PORT ')) { const p = req.slice(5).split(','); return p.length === 6 ? parseIp(p.slice(0, 4).join('.')) : null; }
+  return null;
+}
+/** 主動模式的資料連線：伺服器從 20 埠連回用戶端。extra：重送的 SYN。回傳 { ok, res, data } 或 { ok: false, res, reason } */
+export function ftpActiveConnect(state, conn, pt, extra) {
+  const cid = newCid(state);
+  const res = transact(state, conn.to, { proto: 'tcp', srcIp: conn.back.src, sport: 20, dst: pt.target, dport: pt.port, keep: cid, rel: { ctl: conn.cid, rev: true }, ...(extra || {}) });
+  if (!res.ok) return { ok: false, res, reason: res.reason };
+  if (res.responder !== conn.from) { closeFlow(state, cid, { from: conn.to, to: res.responder, src: res.srcIp, sport: 20, dst: pt.target, dport: pt.port }); return { ok: false, res: { ...res, ok: false }, reason: `伺服器連到的是 ${state.devices[res.responder].name}，不是用戶端` }; }
+  return { ok: true, res, data: { cid, init: conn.to, peer: conn.from, src: res.srcIp, sport: 20, dst: pt.target, dport: pt.port, back: res.back, via: pt.via, active: true, ...(res.clamp ? { clamp: res.clamp } : {}) } };
+}
+/** 主動模式：指令被伺服器拒絕（550…）或不等了，用戶端把自己開的那個埠收掉 */
+export function ftpPortDrop(state, conn, pt) { listenDrop(state, conn.from, pt.port); }
+/** 主動模式下伺服器連不回來：它回 425，用戶端把自己開的那個埠收掉 */
+export function ftpActiveFail(state, conn, pt) {
+  listenDrop(state, conn.from, pt.port);
+  if (conn.dead) return gone(conn);
+  conn.last = state.clock || 0;
+  const rsp = '425 Failed to establish connection.', t = tell(state, conn, rsp);
+  return t.ok ? { ok: false, lines: [rsp] } : gone(conn, t);
+}
+
+const dataEnds = (d) => ({ from: d.init, to: d.peer, src: d.src, sport: d.sport, dst: d.dst, dport: d.dport, back: d.back });
+/** 資料連線結束：送資料的那一端送完就關。initFirst：先關的是不是發起連線的那一台；sent / got：發起的那一台送了 / 收了多少位元組 */
+function dataClose(state, data, initFirst, sent = 0, got = 0) {
+  closeFlow(state, data.cid, { ...dataEnds(data), peerFirst: !initFirst, sent, got });
+  listenDrop(state, data.peer, data.dport); // 臨時開的那個埠到這裡才收掉：連線還在的時候，送到那個埠的封包都要有人收
+}
+
+/**
+ * 把指令送過去（LIST / NLST / RETR / STOR）。伺服器先看這個指令做不做得了：做不了就直接回錯誤（被動模式下已經連好的資料連線由用戶端關掉）。
+ * o = { cmd, path, file（STOR：本機的檔案） }；m = { data（被動模式：已經連好的資料連線） }
+ * 回傳 { ok, lines: [], name（伺服器上的檔名）, file（RETR：那個檔案） } 或 { ok: false, lines: [錯誤的回應], reason }
+ */
+export function ftpCommand(state, conn, o, m = {}) {
+  if (gate(state, conn)) return gone(conn);
+  const srv = state.devices[conn.to], files = (srv.files ||= {}), list = o.cmd === 'LIST' || o.cmd === 'NLST';
+  const req = o.path ? `${o.cmd} ${o.path}` : o.cmd;
+  const fail = (rsp, reason = '') => {
+    const s = say(state, conn, req, rsp);
+    if (m.data) dataClose(state, m.data, true);
+    return s.ok ? { ok: false, lines: [rsp], reason } : gone(conn, s);
+  };
+  if (!conn.authed) return fail(NOLOGIN);
+  let name = '', file = null;
+  if (!list) {
+    const loc = locOf(conn, o.path), had = loc && loc.name ? files[loc.name] : null, plain = Object.keys(files).filter((n) => files[n].kind !== 'dir');
+    if (o.cmd === 'RETR' && (!had || had.kind === 'dir')) return fail('550 Failed to open file.', `${srv.name} 上沒有 ${o.path} 這個檔案（${someNames(plain)}）`);
+    if (o.cmd === 'STOR' && (!loc || !loc.name || (had && had.kind === 'dir'))) return fail('553 Could not create file.', `${srv.name} 上沒有 ${o.path} 這個路徑（這個模擬的伺服器上只有登入之後的那個目錄）`);
+    name = loc.name; file = o.cmd === 'RETR' ? had : null;
+  }
+  const s = say(state, conn, req, null);
+  if (!s.ok) { if (m.data) dataClose(state, m.data, true); return gone(conn, s); }
+  return { ok: true, lines: [], name, file };
+}
+
+/**
+ * 資料連線好了：伺服器回 150，資料開始傳。目錄清單是一個小封包；檔案是裝滿的資料區段（設了 DF：MTU 的問題到這裡才出現）。
+ * c 是 ftpCommand 的結果。回傳 { ok, lines: ['150 …'], rows（清單的每一行）, secs, bytes, rate, file（RETR 到的檔案）, name, where, up }
+ * 或 { ok: false, lines, reason }（425 Security）、{ ok: false, stall: true, lines, res, reason }（資料過不去：傳輸卡住）
+ */
+export function ftpTransfer(state, conn, data, o, c) {
+  const list = o.cmd === 'LIST' || o.cmd === 'NLST', up = o.cmd === 'STOR';
+  conn.last = state.clock || 0;
+  // 被動模式：連進來的要是控制連線的那個來源位址（pasv_promiscuous=NO）—— NAT 的位址池替兩條連線挑了不同的位址就會這樣
+  if (!data.active && data.seen !== conn.seen) {
+    const rsp = '425 Security: Bad IP connecting.', t = tell(state, conn, rsp);
+    dataClose(state, data, false);
+    return t.ok ? { ok: false, lines: [rsp], reason: `資料連線到了伺服器那裡，來源是 ${fmtIp(data.seen)}，控制連線的來源卻是 ${fmtIp(conn.seen)}：路上的 NAT 替兩條連線挑了不同的位址，vsftpd 不收（怕有人搶別人的資料連線）` } : gone(conn, t);
+  }
+  const mark = { ftpd: { cmd: list ? o.cmd : `${o.cmd} ${c.name}`, via: data.via } };
+  const flow = { cid: data.cid, from: data.init, to: data.peer, src: data.src, sport: data.sport, dst: data.dst, dport: data.dport, back: data.back, clamp: data.clamp, mark, bytes: !list && (up ? o.file : c.file) ? (up ? o.file : c.file).size || 0 : 0 };
+  if (list) {
+    const hello = '150 Here comes the directory listing.', t = tell(state, conn, hello);
+    if (!t.ok) { dataClose(state, data, !data.active); return gone(conn, t); }
+    const rows = listRows(state, conn, o.path).map((r) => (o.cmd === 'NLST' ? r.name : r.line)), bytes = rows.reduce((a, l) => a + l.length + 2, 0);
+    let res = null;
+    if (rows.length) {
+      const d = { kind: 'ftpdata', text: rows.join('\n'), cmd: o.cmd, via: data.via };
+      const one = { seq: 1, ackno: 1 }, acked = { seq: 1, ackno: 1 + bytes };
+      res = data.active ? flowSend(state, data.init, { ...flow, data: d, echo: null, tcp: one, rtcp: acked }) : flowPush(state, { ...flow, data: d, tcp: one, atcp: acked });
+      if (!res.ok) return { ok: false, stall: true, lines: [hello], res, reason: res.reason, bytes: 0 };
+    }
+    return { ok: true, lines: [hello], rows, bytes, secs: 0, res, list: true };
+  }
+  const file = up ? o.file : c.file, bytes = file.size || 0;
+  // vsftpd 的預設（ascii_download_enable=NO）：就算用戶端設了 TYPE A，檔案還是原樣送，這裡也照實說 BINARY
+  const hello = up ? '150 Ok to send data.' : `150 Opening BINARY mode data connection for ${c.name} (${bytes} bytes).`;
+  const t = tell(state, conn, hello);
+  if (!t.ok) { dataClose(state, data, up !== !!data.active); return gone(conn, t); }
+  // 資料是誰送的：下載是伺服器，上傳是用戶端。發起資料連線的那一台：被動模式是用戶端，主動模式是伺服器
+  const initSends = up !== !!data.active;
+  if (!bytes) return { ok: true, lines: [hello], res: null, secs: 0, bytes: 0, rate: 0, file: up ? null : clone(file), name: c.name, where: '', up, initSends };
+  const b = flowBulk(state, data.init, flow, initSends);
+  if (!b.ok) return { ok: false, stall: true, lines: [hello], res: b, reason: b.reason, name: c.name, bytes, up };
+  const m = throughput(state, b.hops, b.mss, !initSends);
+  // o.cap：收檔案的那一端寫得多快（網路設備的 flash 比線路慢）
+  const secs = Math.max(0.02, bytes / Math.min(((Math.max(0.05, m.mbps) * 1e6) / 8) * 0.92, o.cap > 0 ? o.cap : Infinity));
+  onBulk(state, initSends ? b.hops : b.hops.filter((h) => h.reply).map((h) => ({ ...h, reply: false })), (bytes * 8) / secs / 1e6, secs, m.retr);
+  return { ok: true, lines: [hello], res: b, secs, bytes, rate: Math.round(bytes / secs), file: up ? null : clone(file), name: c.name, where: m.where, up, initSends };
+}
+
+/**
+ * 傳完了（時鐘已經走過傳輸花的時間）：送資料的那一端關掉資料連線，伺服器在控制連線上回 226；下載完 tnftp 再問一下檔案的修改時間（MDTM）。
+ * 資料連線這段時間一直有封包，控制連線卻是閒著的 —— 檔案很大、路上的防火牆 / NAT 的閒置時間又短的話，226 會回不來（gone: 'lost'，檔案其實已經傳完）。
+ * x 是 ftpTransfer 的結果。回傳 { ok, lines: ['226 …'] }
+ */
+export function ftpFinish(state, conn, data, o, x) {
+  const srv = state.devices[conn.to], list = o.cmd === 'LIST' || o.cmd === 'NLST', up = o.cmd === 'STOR', now = state.clock || 0;
+  for (const tbl of Object.values(state.dyn.ct || {})) for (const e of tbl) if (e.cid === data.cid) e.t = now;
+  const initSends = list ? !!data.active : x.initSends, bytes = x.bytes || 0;
+  dataClose(state, data, initSends, initSends ? bytes : 0, initSends ? 0 : bytes);
+  if (up && srv) (srv.files ||= {})[x.name] = { ...clone(o.file), t: now };
+  conn.last = now;
+  const rsp = list ? '226 Directory send OK.' : '226 Transfer complete.', t = tell(state, conn, rsp);
+  if (!t.ok) return { ...gone(conn, t), done: true };
+  if (o.cmd === 'RETR' && conn.type === 'I' && !o.noMdtm) ftpSimple(state, conn, 'MDTM', x.name);
+  return { ok: true, lines: [rsp] };
+}
+
+/** 傳到一半卡住，使用者按了 Ctrl+C：用戶端把資料連線關了，伺服器回 426。回傳 { lines } */
+export function ftpDataAbort(state, conn, data, o) {
+  dataClose(state, data, !data.active);
+  if (gate(state, conn)) return gone(conn);
+  const rsp = o.cmd === 'STOR' ? '426 Failure reading network stream.' : '426 Failure writing network stream.', t = tell(state, conn, rsp);
+  return t.ok ? { ok: false, lines: [rsp] } : gone(conn, t);
+}
+
+// ───────────────────────── 網路設備的 copy ftp://… ─────────────────────────
+
+/** 網路設備連不上的時候等多久才放棄（IOS 的 ip tcp synwait-time 預設 30 秒） */
+export const FTP_DEV_WAIT = 30;
+/** 這 30 秒裡 SYN 在第幾秒重送：IOS 從 2 秒開始加倍（隔 2、4、8 秒 → 第 2、6、14 秒）；FortiOS 的核心是 Linux（第 1、3、7、15 秒） */
+export const FTP_DEV_RETX = [2, 6, 14], FTP_LINUX_RETX = [1, 3, 7, 15];
+
+/** 時鐘暫時撥到 dt 秒之後做一件事：擷取裡的時間就是那一刻。模擬時鐘本身不動（由呼叫的人照 secs 去走）。bag：同一趟共用的 state.dyn.replay */
+function later(state, dt, fn, bag) {
+  if (!(dt > 0)) return fn();
+  const now = state.clock || 0, keep = state.dyn.replay;
+  state.clock = now + dt; state.dyn.replay = bag || {};
+  try { return fn(); } finally { state.clock = now; if (keep) state.dyn.replay = keep; else delete state.dyn.replay; }
+}
+
+/**
+ * 網路設備當 FTP 用戶端（IOS / NX-OS 的 copy ftp://…、FortiGate 的 execute backup / restore … ftp）：整段一次做完 ——
+ * 連線、USER / PASS、TYPE I、開資料連線（設備的用戶端只會舊的 PASV / PORT）、SIZE（下載）、RETR / STOR、226、QUIT，和主機的 ftp 走的是同一套封包。
+ * o = { server, file, dir: 'get' | 'put', user, pass, put（要上傳的檔案）, active（主動模式：IOS 的 no ip ftp passive）,
+ *       cap（下載：這台設備的 flash 寫得多快，位元組 / 秒）, retx（SYN 沒有回答的時候第幾秒重送，預設是 IOS 的）, spec（來源介面與 VRF：多帶給 transact 的欄位） }
+ * 回傳 { ok, res（追蹤紀錄與動畫用：控制連線、資料連線、資料的紀錄接在一起）, lines（控制連線上的對話：'---> USER x'、'230 …'，debug ip ftp 印的就是這些）, srv,
+ *        secs（從頭到尾花了多久：等重送、等伺服器放棄、傳檔案） }
+ *   成功：{ bytes, rate, file, where, note（檔案傳完了但 226 回不來） }
+ *   失敗：{ stage: 'connect' | 'login' | 'data' | 'file' | 'stall' | 'lost', reason, hang（對方沒有回答：等到逾時） }
+ * 模擬時鐘不在這裡走（呼叫的人照 secs 去走）。等的那段時間裡的封包 —— 重送的 SYN、伺服器放棄之後的 425、傳完之後的 226 與 QUIT ——
+ * 擷取裡的時間是它們真正送出去的那一刻；這一趟裡網路不會變，所以重送的 SYN 通常和第一個是一樣的下場（除非第一次的 ICMP 錯誤訊息被速率限制擋掉）
+ */
+export function ftpCopy(state, fromId, o) {
+  const talk = [], up = o.dir === 'put', spec = o.spec || {}, retx = o.retx || FTP_DEV_RETX, bag = {};
+  let off = 0; // 到現在過了幾秒
+  const at = (fn) => later(state, off, fn, bag);
+  const heard = (req, r) => { talk.push(`---> ${req}`); if (r && r.lines) talk.push(...r.lines.map((l) => String(l).split('\n')[0])); return r; };
+  /** SYN 沒有回答：照時間表重送（同一個來源埠），到 giveUp 秒放棄。off 走到「有了結果」或放棄的那一秒。回傳 { r（最後一次的結果）, hang, n（重送了幾次） } */
+  const wait = (first, who, times, giveUp, again) => {
+    const t0 = off;
+    let r = first, n = 0;
+    while (!r.ok && connHangs(r.res, who) && n < times.length && times[n] < giveUp) {
+      const prev = r.res;
+      off = t0 + times[n++];
+      r = at(() => again({ sport: first.res.sport, retx: n, ...(prev.phase === 'reply' && (!prev.rstLost || prev.saLost) ? { retxBack: true } : {}) }));
+    }
+    const hang = !r.ok && connHangs(r.res, who);
+    if (hang) off = t0 + giveUp;
+    return { r, hang, n };
+  };
+  const tried = (w, times, who) => (w.hang && w.n ? `。${who}在第 ${times.slice(0, w.n).join('、')} 秒重送了 SYN，一樣沒有回答` : '');
+  let open = ftpOpen(state, fromId, o.server, spec);
+  if (!open.ok) {
+    // 交握完成了，歡迎訊息（220）卻回不來：不是 SYN 的問題，設備就是一直等
+    if (open.mute) return { ok: false, stage: 'connect', reason: open.reason, res: open.res, lines: talk, hang: true, secs: FTP_DEV_WAIT };
+    const first = open, w = wait(open, fromId, retx, FTP_DEV_WAIT, (x) => ftpOpen(state, fromId, o.server, { ...spec, ...x }));
+    if (!w.r.ok) return { ok: false, stage: 'connect', reason: `${w.r.reason}${tried(w, retx, state.devices[fromId].name)}`, res: w.hang ? first.res : w.r.res, lines: talk, hang: w.hang, secs: off };
+    open = w.r;
+  }
+  const conn = open.conn, srv = state.devices[conn.to], me = state.devices[fromId];
+  talk.push(...open.lines);
+  const log = [...open.res.log], hops = [...open.res.hops];
+  const add = (r) => { if (r && r.log) { log.push(...r.log); hops.push(...(r.hops || [])); } };
+  const note = (text) => log.push({ dev: fromId, kind: 'info', text });
+  const res = (r, reason) => ({ ...open.res, ...(reason ? { ok: false, reason, failDev: (r && r.failDev) || undefined, phase: (r && r.phase) || 'request' } : {}), log, hops });
+  const fail = (stage, reason, r, extra = {}) => {
+    if (!conn.dead) heard('QUIT', at(() => ftpQuit(state, conn)));
+    return { ok: false, stage, reason, res: res(r, reason), lines: talk, srv, hang: false, ...extra, secs: off };
+  };
+  const lost = (r) => { off += FTP_DEV_WAIT; return fail('lost', `控制連線（TCP 21）中途斷了：${r.reason || conn.why || '伺服器把連線關了'}`, r.res, { hang: true }); };
+  // 登入
+  const u = heard(`USER ${o.user}`, at(() => ftpUser(state, conn, o.user)));
+  if (u.gone) return lost(u);
+  const p = heard(`PASS ${o.pass}`, at(() => ftpPass(state, conn, o.pass)));
+  if (p.gone) return lost(p);
+  if (!p.ok) { off += p.delay || 0; return fail('login', p.reason); }
+  const t = heard('TYPE I', at(() => ftpSimple(state, conn, 'TYPE', 'I')));
+  if (t.gone) return lost(t);
+  note(`FTP 的控制連線（TCP 21）：USER ${o.user}、PASS、TYPE I 都是明文（封包擷取裡看得到）。接著另外開一條資料連線（${o.active ? '主動模式：伺服器從 20 埠連回來' : '被動模式：這台設備連到伺服器說的那個埠'}）`);
+  const op = { cmd: up ? 'STOR' : 'RETR', path: o.file, file: o.put, type: 'I', cap: o.cap, noMdtm: true };
+  const size = () => (up ? null : heard(`SIZE ${o.file}`, at(() => ftpSimple(state, conn, 'SIZE', o.file))));
+  let data = null, cm = null;
+  if (!o.active) {
+    // 被動模式（IOS 的預設：ip ftp passive）
+    const pv = heard('PASV', at(() => ftpPasv(state, conn, false)));
+    if (pv.gone) return lost(pv);
+    let dc = at(() => ftpPasvConnect(state, conn, pv, spec));
+    add(dc.res);
+    if (!dc.ok) {
+      const w = wait(dc, fromId, retx, FTP_DEV_WAIT, (x) => ftpPasvConnect(state, conn, pv, { ...spec, ...x }));
+      dc = w.r;
+      if (!dc.ok) {
+        ftpPasvDrop(state, conn, pv);
+        if (w.hang) note(`資料連線的 SYN 沒有回答：等了 ${FTP_DEV_WAIT} 秒（重送 ${w.n} 次）才放棄`);
+        return fail('data', `控制連線（TCP 21）通了、也登入了，另外開的資料連線卻連不上 ${srv.name} 臨時開的 ${pv.port} 埠${pv.priv ? `（它在 227 裡寫的位址是 ${fmtIp(pv.ip)}）` : ''}：${dc.reason}${tried(w, retx, me.name)}`, dc.res, { hang: w.hang, passive: true });
+      }
+    }
+    data = dc.data;
+    const sz = size();
+    if (sz && sz.gone) return lost(sz);
+    cm = at(() => ftpCommand(state, conn, op, { data }));
+    talk.push(`---> ${op.cmd} ${o.file}`);
+    if (cm.gone) return lost(cm);
+    if (!cm.ok) { talk.push(...cm.lines); return fail('file', cm.reason, null, { code: +cm.lines[0].slice(0, 3) }); }
+  } else {
+    // 主動模式（no ip ftp passive）
+    const pt = at(() => ftpPort(state, conn, false));
+    if (pt.gone) return lost(pt);
+    heard(pt.req || 'PORT', pt);
+    if (!pt.ok) return fail('data', pt.reason || `${srv.name} 不收 PORT 指令`, null, { passive: false });
+    const sz = size();
+    if (sz && sz.gone) { ftpPortDrop(state, conn, pt); return lost(sz); }
+    cm = at(() => ftpCommand(state, conn, op, {}));
+    talk.push(`---> ${op.cmd} ${o.file}`);
+    if (cm.gone) { ftpPortDrop(state, conn, pt); return lost(cm); }
+    if (!cm.ok) { ftpPortDrop(state, conn, pt); talk.push(...cm.lines); return fail('file', cm.reason, null, { code: +cm.lines[0].slice(0, 3) }); }
+    let ac = at(() => ftpActiveConnect(state, conn, pt));
+    add(ac.res);
+    if (!ac.ok) {
+      // 伺服器（Linux）的核心重送 SYN，vsftpd 等到 connect_timeout（60 秒）才放棄、回 425
+      const w = wait(ac, conn.to, FTP_ACTIVE_RETX, FTP_WAIT, (x) => ftpActiveConnect(state, conn, pt, x));
+      ac = w.r;
+      if (!ac.ok) {
+        if (w.hang) note(`伺服器連回來的 SYN 沒有回答：它等了 ${FTP_WAIT} 秒（重送 ${w.n} 次）才放棄，回 425`);
+        const f = at(() => ftpActiveFail(state, conn, pt));
+        if (f.lines) talk.push(...f.lines);
+        return fail('data', `控制連線（TCP 21）通了、也登入了，${srv.name} 卻連不回 ${me.name} 的 ${pt.port} 埠（主動模式：資料連線是伺服器從 20 埠連過來）：${ac.reason}${tried(w, FTP_ACTIVE_RETX, srv.name)}`, ac.res, { hang: w.hang, passive: false });
+      }
+    }
+    data = ac.data;
+  }
+  const xf = at(() => ftpTransfer(state, conn, data, op, cm));
+  if (xf.gone) return lost(xf);
+  talk.push(...xf.lines);
+  add(xf.res);
+  if (!xf.ok) {
+    if (!xf.stall) return fail('data', xf.reason, null, { passive: !o.active });
+    // 資料過不去：兩邊的 TCP 一直重送，等不到就放棄
+    off += FTP_WAIT;
+    const ab = at(() => ftpDataAbort(state, conn, data, op));
+    if (ab.lines) talk.push(...ab.lines);
+    return fail('stall', `登入、指令、資料連線都沒問題（那些封包都很小），卡住的是裝滿的資料封包：${xf.reason}`, xf.res, { hang: true });
+  }
+  // 傳完了：226 與 QUIT 是傳完的那一刻送的
+  off += xf.secs;
+  const fin = at(() => ftpFinish(state, conn, data, op, xf));
+  if (fin.lines) talk.push(...fin.lines);
+  if (!conn.dead) heard('QUIT', at(() => ftpQuit(state, conn)));
+  note('FTP 的資料連線傳完就關（FIN），伺服器在控制連線上回 226，設備再送 QUIT：這幾個封包不播動畫，封包擷取裡看得到');
+  return { ok: true, res: res(), lines: talk, srv, secs: off, bytes: xf.bytes, rate: xf.rate, file: xf.file, where: xf.where,
+    ...(fin.gone ? { note: `檔案傳完了，伺服器的 226 卻回不來：${fin.reason || '控制連線已經不通'}` } : {}) };
+}
+
+// ───────────────────────── 畫面上的格式（tnftp） ─────────────────────────
+
+const SUF = ['', 'KiB', 'MiB', 'GiB', 'TiB'];
+/** 大小、速率的寫法（progressbar.c）：大小到 100000 才換單位（1024 KiB），速率最小的單位是 KiB/s */
+const rateOf = (bps) => { let b = Math.max(0, Math.round(bps)), j = 1; for (; b >= 1024000 && j < SUF.length - 1; j++) b = Math.floor(b / 1024); return `${Math.floor(b / 1024)}.${two(Math.floor(((b % 1024) * 100) / 1024))} ${SUF[j].slice(0, 2)}B/s`; };
+/**
+ * tnftp 的進度列，傳完之後留在畫面上的樣子：100% |*****|  大小  速率  00:00 ETA。
+ * cols：終端機一行幾個字（量不出來就當 80；星號那一段是寬度減 45）；stalled：卡住不動（0%、- stalled -）
+ */
+export function ftpMeter(bytes, rate, cols = 0, stalled = false) {
+  const bar = Math.min(cols > 0 ? cols : 80, 200) - 45, stars = stalled ? 0 : Math.max(0, bar);
+  let ab = stalled ? 0 : Math.max(0, Math.round(bytes)), i = 0;
+  for (; ab >= 100000 && i < SUF.length - 1; i++) ab = Math.floor(ab / 1024);
+  // 終端機太窄、放不下星號那一段的時候，tnftp 整段不畫（連兩邊的 | 都沒有）
+  return `${stalled ? '  0' : '100'}% ${bar > 0 ? `|${'*'.repeat(stars)}${' '.repeat(bar - stars)}|` : ''} ${String(ab).padStart(5)} ${SUF[i].padEnd(3)}  ${rateOf(stalled ? 0 : rate).padStart(12)} ${stalled ? ' - stalled -' : '   00:00 ETA'}`;
+}
+/** 傳完之後的那一行：1523 bytes received in 00:00 (1.38 MiB/s) */
+export function ftpSummary(bytes, secs, up) {
+  const t = Math.max(0, Math.floor(secs)), hh = Math.floor(t / 3600), mm = Math.floor((t % 3600) / 60), ss = t % 60;
+  return `${bytes} byte${bytes === 1 ? '' : 's'} ${up ? 'sent' : 'received'} in ${hh ? `${String(hh).padStart(2)}:` : ''}${two(mm)}:${two(ss)} (${rateOf(bytes / Math.max(secs, 0.001))})`;
+}

@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -1185,4 +1185,218 @@ test('ICMP 的錯誤訊息：往 Null0 的封包 IOS 回 host unreachable（!H�
   await expect(out(page)).toContainText('From 10.10.100.1 icmp_seq=1 Destination Net Unreachable');
   await expect(out(page)).toContainText('nc: connect to 10.9.9.9 port 80 (tcp) failed: Network is unreachable');
   expect(await scan(page, '#panel', 'web-1・終端機（Nexus 設了 ip unreachables）')).toEqual([]);
+});
+
+test('主機的 ftp：登入（密碼是明文）、被動模式的 ls / get / put、指令可以縮寫；ACL 只放行 21 埠時改用主動模式、卡住的時候去改 ACL、Ctrl+C；擷取到的 FTP 與 FTP-DATA；家用路由器的 FTP ALG 開關', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143');
+  await pick(page, 'pc1', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc1', '終端機');
+  const input = page.locator('#panel .term-input'), prompt = page.locator('#panel .term-line');
+  const IMG = 'cat9k_iosxe.17.12.04.SPA.bin';
+  // 連線：伺服器的歡迎訊息，接著問帳號；密碼不顯示，打錯了是 530
+  await typeCmd(page, 'ftp 10.10.99.30');
+  await expect(out(page)).toContainText('Connected to 10.10.99.30.');
+  await expect(out(page)).toContainText('220 (vsFTPd 3.0.5)');
+  await expect(prompt).toContainText('Name (10.10.99.30:user):');
+  await typeCmd(page, 'netadmin');
+  await expect(out(page)).toContainText('331 Please specify the password.');
+  await expect(prompt).toContainText('Password:');
+  await expect(input).toHaveAttribute('type', 'password');
+  await typeCmd(page, 'wrong');
+  await expect(out(page)).toContainText('530 Login incorrect.');
+  await expect(out(page)).toContainText('ftp: Login failed');
+  await expect(prompt).toContainText('ftp>');
+  await expect(input).toHaveAttribute('type', 'text');
+  // 還沒登入就列目錄：PASV、EPRT、PORT 都是 530，tnftp 最後說 Can't bind
+  await typeCmd(page, 'ls');
+  await expect(out(page)).toContainText('530 Please login with USER and PASS.');
+  await expect(out(page)).toContainText("ftp: Can't bind for data connection: Address already in use");
+  await expect(out(page)).toContainText('還沒登入（或剛才登入失敗）：伺服器只收 USER 和 PASS');
+  // user 再登入一次；passive auto 改回預設。clear 不是 ftp 的指令
+  await typeCmd(page, 'clear', 'user netadmin Fw#Upgrade2026', 'passive auto', 'status');
+  await expect(out(page)).toContainText('?Invalid command.');
+  await expect(out(page)).toContainText('230 Login successful.');
+  await expect(out(page)).toContainText('Remote system type is UNIX.');
+  await expect(out(page)).toContainText('Using binary mode to transfer files.');
+  await expect(out(page)).toContainText('Passive mode: on; fallback to active mode: on.');
+  // 剛才 EPSV 被拒絕過一次（還沒登入）：tnftp 在這條連線上之後都用舊的 PASV
+  await expect(out(page)).toContainText('Use of EPSV/EPRT cmds for IPv4: on (disabled for this connection).');
+  await typeCmd(page, 'ls');
+  await expect(out(page)).toContainText(/227 Entering Passive Mode \(10,10,99,30,\d+,\d+\)[.]/);
+  await expect(out(page)).toContainText('150 Here comes the directory listing.');
+  await expect(out(page)).toContainText(/-rw-r--r-- {4}1 1000 {5}1000 {5}1249050624 \w{3} \d\d \d\d:\d\d cat9k_iosxe[.]17[.]12[.]04[.]SPA[.]bin/);
+  await expect(out(page)).toContainText('226 Directory send OK.');
+  await expect(out(page)).toContainText('FTP 每列一次目錄、每傳一個檔案都另外開一條 TCP 連線（資料連線）：這一次是被動模式');
+  // epsv4 on 重新允許 EPSV。get：進度列與傳完的那一行；檔案放進家目錄
+  await typeCmd(page, 'epsv4 on', `get ${IMG} fw.bin`);
+  await expect(out(page)).toContainText('EPSV/EPRT on IPv4 on.');
+  await expect(out(page)).toContainText(/229 Entering Extended Passive Mode \([|]{3}\d+[|]\)/);
+  await expect(out(page)).toContainText(`local: fw.bin remote: ${IMG}`);
+  await expect(out(page)).toContainText(`150 Opening BINARY mode data connection for ${IMG} (1249050624 bytes).`);
+  await expect(out(page)).toContainText(/100% .*1191 MiB +\d+[.]\d\d MiB\/s +00:00 ETA/);
+  await expect(out(page)).toContainText('226 Transfer complete.');
+  await expect(out(page)).toContainText(/1249050624 bytes received in 00:\d\d \(\d+[.]\d\d MiB\/s\)/);
+  // put、rename、delete、size、pwd、cd；指令可以只打前幾個字
+  await typeCmd(page, 'put corp-root-ca.crt ca.crt', 'ren ca.crt ca2.crt', 'size ca2.crt', 'del ca2.crt', 'pwd', 'cd /tmp', 'p', 'foo');
+  await expect(out(page)).toContainText('local: corp-root-ca.crt remote: ca.crt');
+  await expect(out(page)).toContainText('150 Ok to send data.');
+  await expect(out(page)).toContainText(/1338 bytes sent in 00:00 \(\d+[.]\d\d [KM]iB\/s\)/);
+  await expect(out(page)).toContainText('350 Ready for RNTO.');
+  await expect(out(page)).toContainText('250 Rename successful.');
+  await expect(out(page)).toContainText(/ca2[.]crt\s+1338/);
+  await expect(out(page)).toContainText('250 Delete operation successful.');
+  await expect(out(page)).toContainText('Remote directory: /home/netadmin');
+  await expect(out(page)).toContainText('550 Failed to change directory.');
+  await expect(out(page)).toContainText('?Ambiguous command.');
+  await expect(out(page)).toContainText('?Invalid command.');
+  await typeCmd(page, 'status', 'bye', 'ls -l fw.bin');
+  await expect(out(page)).toContainText('Use of EPSV/EPRT cmds for IPv4: on.');
+  await expect(out(page)).toContainText('Version: tnftp 20230507');
+  await expect(out(page)).toContainText('221 Goodbye.');
+  await expect(prompt).toContainText(':~$');
+  await expect(out(page)).toContainText(/-rw-rw-r-- 1 user user 1249050624 .* fw[.]bin/);
+  expect(await scan(page, '#panel', 'PC・終端機（ftp）')).toEqual([]);
+
+  // ── 核心交換器的 ACL 只放行 TCP 21：登入可以，資料連線過不去 ──
+  await pick(page, 'core', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'ip access-list extended OFFICE-IN', 'permit tcp any host 10.10.99.30 eq 21', 'permit icmp any any', 'deny ip any any', 'exit', 'interface Vlan10', 'ip access-group OFFICE-IN in', 'end');
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'ftp netadmin@10.10.99.30');
+  await expect(prompt).toContainText('Password:');
+  await typeCmd(page, 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText('230 Login successful.');
+  // 被動模式連不上（No route to host）→ tnftp 自己改用主動模式 → 伺服器連不回來，停在那裡
+  await typeCmd(page, 'ls');
+  await expect(out(page)).toContainText(/ftp: Can't connect to `10[.]10[.]99[.]30:\d+': No route to host/);
+  await expect(out(page)).toContainText('tnftp 的預設是 passive auto：被動模式連不上就改用主動模式');
+  await expect(out(page)).toContainText('200 EPRT command successful. Consider using EPSV.');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await expect(out(page)).toContainText('主動模式是伺服器從 20 埠連回這台電腦的');
+  await expect(out(page)).not.toContainText('150 Here comes the directory listing.');
+  // ls 還在等：到核心交換器加一條 established，下一次重送的 SYN 就連得回來
+  await pick(page, 'core', 'CLI');
+  await typeCmd(page, 'configure terminal', 'ip access-list extended OFFICE-IN', '15 permit tcp any any established', 'end');
+  await tick(page, 8);
+  await pick(page, 'pc1', '終端機');
+  await expect(out(page)).toContainText(/第 \d+ 秒重送的 SYN（第 \d 次重送）有了結果/);
+  await expect(out(page)).toContainText('150 Here comes the directory listing.');
+  await expect(out(page)).toContainText('226 Directory send OK.');
+  await expect(prompt).toContainText('ftp>');
+  // passive on：只用被動模式，連不上就是連不上（不再改用主動模式）
+  const count = async (text) => (await out(page).innerText()).split(text).length - 1;
+  await typeCmd(page, 'passive on', 'ls');
+  await expect(out(page)).toContainText('Passive mode: on; fallback to active mode: off.');
+  await expect.poll(() => count("': No route to host")).toBe(2);
+  await expect(prompt).toContainText('ftp>');
+  expect(await count('200 EPRT command successful')).toBe(1);
+  // 把 established 拿掉、改回主動模式：卡住的時候按 Ctrl+C，伺服器回 425
+  await pick(page, 'core', 'CLI');
+  await typeCmd(page, 'configure terminal', 'ip access-list extended OFFICE-IN', 'no 15', 'end');
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'passive off', 'ls');
+  await expect(out(page)).toContainText('Passive mode: off; fallback to active mode: off.');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await input.press('Control+c');
+  await expect(out(page)).toContainText('^C');
+  await expect(out(page)).toContainText('receive aborted. Waiting for remote to finish abort.');
+  await expect(out(page)).toContainText('425 Failed to establish connection.');
+  await expect(prompt).toContainText('ftp>');
+  // 再一次，這一次等到 vsftpd 放棄（60 秒）
+  await typeCmd(page, 'ls');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await tick(page, 61);
+  await expect.poll(() => count('425 Failed to establish connection.')).toBe(2);
+  await expect(out(page)).toContainText('等了 60 秒，伺服器重送了 5 次 SYN 都連不回來：vsftpd 放棄了（connect_timeout）');
+  await typeCmd(page, 'bye');
+  await expect(prompt).toContainText(':~$');
+  expect(await scan(page, '#panel', 'PC・終端機（ftp 遇到 ACL）')).toEqual([]);
+
+  // ── 擷取：指令、回應、密碼都是明文；資料連線是 FTP-DATA ──
+  await pick(page, 'pc1', '封包擷取');
+  const list = page.locator('#panel .cap-list'), det = page.locator('#panel .cap-detail');
+  const filter = page.locator('#panel input[placeholder^="篩選"]');
+  await filter.fill('ftp');
+  const pass = list.locator('.cap-row', { hasText: 'Request: PASS Fw#Upgrade2026' }).first();
+  await expect(pass).toBeVisible();
+  await pass.click();
+  await expect(det).toContainText('File Transfer Protocol（明文）');
+  await expect(det).toContainText('FTP 不加密：帳號（USER）和密碼（PASS）就這樣寫在封包裡');
+  const eprt = list.locator('.cap-row', { hasText: /Request: EPRT [|]1[|]10[.]10[.]10[.]21[|]\d+[|]/ }).first();
+  await eprt.click();
+  await expect(det).toContainText('主動模式：用戶端告訴伺服器「連回這個位址的這個埠」');
+  await expect(list.locator('.cap-row', { hasText: /Response: 229 Entering Extended Passive Mode/ }).first()).toBeVisible();
+  await filter.fill('ftp-data');
+  await expect(list.locator('.cap-row', { hasText: 'FTP Data: 88 bytes (PASV) (LIST)' }).first()).toBeVisible();
+  await expect(list.locator('.cap-row', { hasText: `FTP Data: 1460 bytes (EPASV) (RETR ${IMG})` })).toHaveCount(1);
+  await expect(list.locator('.cap-row', { hasText: 'FTP Data: 1338 bytes (EPASV) (STOR ca.crt)' })).toHaveCount(1);
+  const act = list.locator('.cap-row', { hasText: 'FTP Data: 88 bytes (EPRT) (LIST)' }).first();
+  await act.click();
+  await expect(det).toContainText('主動模式：伺服器從 20 埠連回用戶端開的埠');
+  await expect(det).toContainText(IMG);
+  expect(await scan(page, '#panel', 'PC・封包擷取（FTP）')).toEqual([]);
+
+  // ── 家用路由器：「連接埠轉發」分頁的 FTP ALG 開關 ──
+  await open(page, 'l04');
+  await pick(page, 'rt', '連接埠轉發');
+  const alg = page.locator('#panel .card', { hasText: 'NAT 的 ALG' });
+  await expect(alg).toContainText('FTP ALG（改寫 FTP 控制連線裡寫的位址，資料連線跟著做同樣的位址轉換）');
+  await expect(alg).toContainText('關掉之後，內部的用戶端只剩被動模式能用');
+  const sw = alg.locator('input[type=checkbox]');
+  await expect(sw).toBeChecked();
+  await alg.locator('.switch').click();
+  await expect(page.locator('#panel .card', { hasText: 'NAT 的 ALG' }).locator('input[type=checkbox]')).not.toBeChecked();
+  expect(await page.evaluate(() => window.linkup.state.devices.rt.ftpAlgOff)).toBe(true);
+  await page.locator('#panel .card', { hasText: 'NAT 的 ALG' }).locator('.switch').click();
+  await expect(page.locator('#panel .card', { hasText: 'NAT 的 ALG' }).locator('input[type=checkbox]')).toBeChecked();
+  expect(await page.evaluate(() => window.linkup.state.devices.rt.ftpAlgOff)).toBeUndefined();
+  expect(await scan(page, '#panel', '家用路由器・連接埠轉發（FTP ALG）')).toEqual([]);
+});
+
+test('設備的 copy ftp://：debug ip ftp 印出控制連線上的每一句（密碼是明文），伺服器那一端擷取得到 PASV、SIZE、RETR 與 FTP-DATA；no ip ftp passive 改用主動模式（PORT）', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l41', false);
+  const NEW = 'isr4300-universalk9.17.09.05a.SPA.bin';
+  await pick(page, 'srv', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'rt', 'CLI');
+  await typeCmd(page, 'enable', 'delete bootflash:isr4300-universalk9.17.03.04a.SPA.bin', '', '', 'debug ip ftp');
+  await expect(out(page)).toContainText('FTP transactions debugging is on');
+  await typeCmd(page, 'show debugging');
+  await expect(out(page)).toContainText('FTP:');
+  // 下載：整段是真的封包，時鐘走過傳檔案花的時間
+  const t0 = await page.evaluate(() => window.linkup.state.clock);
+  await typeCmd(page, `copy ftp://netadmin:Fw#Upgrade2026@10.0.99.30/${NEW} bootflash:`, '');
+  await expect(out(page)).toContainText('[OK - 722546688 bytes]');
+  await expect(out(page)).toContainText('FTP: ---> USER netadmin');
+  await expect(out(page)).toContainText('FTP: ---> PASS Fw#Upgrade2026');
+  await expect(out(page)).toContainText('FTP: ---> PASV');
+  await expect(out(page)).toContainText(/FTP: 227 Entering Passive Mode \(10,0,99,30,\d+,\d+\)[.]/);
+  await expect(out(page)).toContainText(`FTP: ---> SIZE ${NEW}`);
+  await expect(out(page)).toContainText('FTP: 226 Transfer complete.');
+  await expect(out(page)).toContainText('FTP: 221 Goodbye.');
+  await expect.poll(() => page.evaluate(() => window.linkup.state.clock)).toBeGreaterThan(t0 + 20);
+  // 密碼不對
+  await typeCmd(page, 'undebug all', `copy ftp://netadmin:nope@10.0.99.30/${NEW} bootflash:x.bin`, '');
+  await expect(out(page)).toContainText(`%Error opening ftp://10.0.99.30/${NEW} (Incorrect Login/Password)`);
+  // 主動模式：上傳設定檔
+  await typeCmd(page, 'configure terminal', 'no ip ftp passive', 'ip ftp username netadmin', 'ip ftp password Fw#Upgrade2026', 'end', 'show running-config | include ftp');
+  await expect(out(page)).toContainText('no ip ftp passive');
+  await typeCmd(page, 'copy running-config ftp://10.0.99.30/rt-confg', '', '');
+  await expect(out(page)).toContainText(/\d+ bytes copied in/);
+  expect(await page.evaluate(() => (window.linkup.state.devices.srv.files['rt-confg'] || {}).kind)).toBe('config');
+  expect(await scan(page, '#panel', 'IOS・CLI（copy ftp:// 與 debug ip ftp）')).toEqual([]);
+  // 伺服器那一端的擷取
+  await pick(page, 'srv', '封包擷取');
+  const list = page.locator('#panel .cap-list');
+  await page.locator('#panel input[placeholder^="篩選"]').fill('ftp || ftp-data');
+  await expect(list.locator('.cap-row', { hasText: 'Request: PASS Fw#Upgrade2026' }).first()).toBeVisible();
+  await expect(list.locator('.cap-row', { hasText: 'Request: PASV' }).first()).toBeVisible();
+  await expect(list.locator('.cap-row', { hasText: `Request: SIZE ${NEW}` }).first()).toBeVisible();
+  await expect(list.locator('.cap-row', { hasText: `FTP Data: 1460 bytes (PASV) (RETR ${NEW})` })).toHaveCount(1);
+  await expect(list.locator('.cap-row', { hasText: 'Response: 530 Login incorrect.' }).first()).toBeVisible();
+  await expect(list.locator('.cap-row', { hasText: /Request: PORT 10,0,99,1,\d+,\d+/ }).first()).toBeVisible();
+  await expect(list.locator('.cap-row', { hasText: /FTP Data: \d+ bytes \(PORT\) \(STOR rt-confg\)/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', '伺服器・封包擷取（設備的 FTP）')).toEqual([]);
 });

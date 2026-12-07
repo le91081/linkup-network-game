@@ -12,7 +12,7 @@ import { askText } from '../engine/ask.js';
 const SKIP = new Set(['rt', 'pos', 'ports', 'startup', 'flash', 'fw', 'fwNext', 'note', 'locked', 'model', 'kind', 'id', 'seq', 'files', 'sshKey']);
 const LABEL = {
   ip: 'IP 位址', mask: '遮罩', gateway: '預設閘道', dns: 'DNS', mode: '模式', vlan: 'VLAN', native: 'Native VLAN', allowed: '允許的 VLAN', shut: '停用 (shutdown)',
-  ifaces: '介面', routes: '靜態路由', policies: '防火牆政策', portForwards: '連接埠轉發', staticNat: '靜態 NAT', vpns: 'VPN', sw: '交換', vlans: 'VLAN', stp: 'STP',
+  ifaces: '介面', routes: '靜態路由', policies: '防火牆政策', portForwards: '連接埠轉發', ftpAlgOff: '關閉 FTP ALG', ftpActive: 'FTP 用主動模式', staticNat: '靜態 NAT', vpns: 'VPN', sw: '交換', vlans: 'VLAN', stp: 'STP',
   prio: '優先權', dhcp: 'DHCP', start: '起始位址', end: '結束位址', on: '啟用', nat: 'NAT', ospf: 'OSPF', vrrp: 'VRRP / HSRP', vip: '虛擬 IP', wifi: 'Wi-Fi',
   ssids: 'SSID', sec: '加密', pass: '密碼', user: '帳號', mgmt: '管理', ssh: 'SSH', telnet: 'Telnet', allow: '允許的管理來源', dnsZone: 'DNS', records: '記錄', ttl: 'TTL',
   track: '追蹤', sla: 'IP SLA', vsw: '虛擬交換器', pgs: '連接埠群組', vmkPg: 'vmk0 的連接埠群組', ps: 'Port Security', bpduguard: 'BPDU Guard', bpdufilter: 'BPDU Filter', loopguard: 'Loop Guard', bpduguardDefault: 'BPDU Guard 預設', bpdufilterDefault: 'BPDU Filter 預設', loopguardDefault: 'Loop Guard 預設', rootguard: 'Root Guard',

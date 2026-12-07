@@ -12903,5 +12903,433 @@ console.log('\nICMP 的錯誤訊息：往 Null0 的封包回 host unreachable（
   }
 }
 
+console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 主動）、明文的帳號密碼、NAT 的 ALG、ACL、ZBF、閒置逾時、PMTUD 黑洞；設備的 copy ftp://（ip ftp passive、debug ip ftp）與 FortiGate 的 execute backup config ftp');
+{
+  const { makeDevice: D, makeState } = await import('../src/engine/model.js');
+  const { recompute, connErrno, ftpAlg } = await import('../src/engine/sim.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const F = await import('../src/engine/hostftp.js');
+  const X = await import('../src/engine/hostxfer.js');
+  const { remoteLogin, remoteClose } = await import('../src/engine/remote.js');
+  const { connHangs } = await import('../src/engine/connjob.js');
+  const { setCapture, captureOf, infoOf, protoName } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mkCli = (st) => (id) => { const S = iosSession(() => st.devices[id], () => st); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
+  const level = (id, solved) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); if (solved) lv.solve(st); settle(st); return st; };
+  const IMG = 'cat9k_iosxe.17.12.04.SPA.bin', SIZE = 1249050624;
+  /** 連線、登入、SYST / FEAT。回傳 { o（ftpOpen 的結果）, c（控制連線）, p（PASS 的結果） } */
+  const login = (st, from, ip, user, pass) => {
+    const o = F.ftpOpen(st, from, parseIp(ip));
+    if (!o.ok) return { o, c: null, p: null };
+    F.ftpUser(st, o.conn, user);
+    const p = F.ftpPass(st, o.conn, pass);
+    if (p.ok) F.ftpPost(st, o.conn);
+    return { o, c: o.conn, p };
+  };
+  /** 一次列目錄 / 傳檔案，照終端機的 ftp 走的順序。o = { active, epsv: false（用 PASV / PORT）, file } */
+  const run = (st, c, cmd, path, o = {}) => {
+    const op = { cmd, path, file: o.file, type: 'I' }, r = { ok: false, prep: F.ftpPrep(st, c, op) };
+    if (!r.prep.ok) return r;
+    if (!o.active) {
+      r.pv = F.ftpPasv(st, c, o.epsv !== false);
+      if (!r.pv.ok) return r;
+      r.dc = F.ftpPasvConnect(st, c, r.pv);
+      if (!r.dc.ok) { F.ftpPasvDrop(st, c, r.pv); r.errno = connErrno(r.dc.res, c.from); r.hangs = connHangs(r.dc.res, c.from); return r; }
+      r.data = r.dc.data;
+      r.cm = F.ftpCommand(st, c, op, { data: r.data });
+      if (!r.cm.ok) return r;
+    } else {
+      r.pt = F.ftpPort(st, c, o.epsv !== false);
+      if (!r.pt.ok) return r;
+      r.cm = F.ftpCommand(st, c, op, {});
+      if (!r.cm.ok) { F.ftpPortDrop(st, c, r.pt); return r; }
+      r.ac = F.ftpActiveConnect(st, c, r.pt);
+      if (!r.ac.ok) { r.hangs = connHangs(r.ac.res, c.to); r.fail = F.ftpActiveFail(st, c, r.pt); return r; }
+      r.data = r.ac.data;
+    }
+    r.x = F.ftpTransfer(st, c, r.data, op, r.cm);
+    if (!r.x.ok) { if (r.x.stall) r.abort = F.ftpDataAbort(st, c, r.data, op); return r; }
+    if (r.x.secs) advance(st, r.x.secs);
+    r.fin = F.ftpFinish(st, c, r.data, op, r.x);
+    r.ok = r.fin.ok;
+    return r;
+  };
+  const tcpOf = (st, id) => captureOf(st, id).frames.filter((f) => f.proto === 'tcp');
+  const shown = (st, id) => tcpOf(st, id).map((f) => `${protoName(f)} ${infoOf(f)}`);
+  const has = (list, text) => list.some((l) => l === text);
+  const noListen = (st) => !Object.keys((st.dyn || {}).listen || {}).length;
+
+  // ── 畫面上的格式（tnftp） ──
+  {
+    const m = F.ftpMeter(SIZE, 108100000, 80), s40 = F.ftpMeter(1523, 1400000, 40), st = F.ftpMeter(0, 0, 80, true);
+    ok(m === '100% |' + '*'.repeat(35) + '|  1191 MiB  103.09 MiB/s    00:00 ETA' && m.length === 79, '進度列（80 個字寬）：100% |35 個星號|  1191 MiB  103.09 MiB/s    00:00 ETA');
+    ok(s40 === '100%   1523        1.33 MiB/s    00:00 ETA' && st === '  0% |' + ' '.repeat(35) + '|     0        0.00 KiB/s  - stalled -',
+      '終端機太窄（寬度減 45 放不下）整段星號不畫；卡住的時候是 0% … 0.00 KiB/s  - stalled -');
+    ok(F.ftpSummary(SIZE, 11.55, false) === '1249050624 bytes received in 00:11 (103.13 MiB/s)' && F.ftpSummary(1, 0.02, true) === '1 byte sent in 00:00 (0.04 KiB/s)' && F.ftpSummary(5e9, 3725, false).startsWith('5000000000 bytes received in  1:02:05 ('),
+      '傳完的那一行：N bytes received / sent in 00:11 (103.13 MiB/s)；一個位元組是 byte，超過一小時多一段時數');
+    ok(F.FTP_SERVER === 'vsFTPd 3.0.5' && F.FTP_IDLE === 300 && F.FTP_WAIT === 60 && F.FTP_MAX_FAILS === 3 && F.FTP_ACTIVE_RETX.join(',') === '1,3,7,15,31', 'vsftpd 的預設值：閒置 300 秒、等資料連線 60 秒、登入失敗 3 次');
+  }
+
+  // ── 11-13：PC（10.10.10.21）— 核心交換器 — 檔案伺服器（10.10.99.30） ──
+  {
+    const s = level('l143', true), srv = s.devices.srv, pc = s.devices.pc1;
+    setCapture(s, 'pc1', true);
+    const o = F.ftpOpen(s, 'pc1', parseIp('10.10.99.30')), c = o.conn;
+    ok(o.ok && o.lines.join() === '220 (vsFTPd 3.0.5)' && c.dport === 21 && c.to === 'srv' && c.type === 'A' && !c.authed, 'ftpOpen：TCP 21 三向交握，伺服器送 220 (vsFTPd 3.0.5)');
+    const noauth = F.ftpPasv(s, c, true), noauth2 = F.ftpPort(s, c, true), pwd0 = F.ftpSimple(s, c, 'PWD');
+    ok(!noauth.ok && noauth.noauth && noauth.lines.join() === '530 Please login with USER and PASS.' && !noauth2.ok && noauth2.noauth && noauth2.lines.length === 2 && !pwd0.ok && /^530 /.test(pwd0.lines[0]) && noListen(s),
+      '還沒登入：EPSV、EPRT / PORT、PWD 都是 530 Please login with USER and PASS.，沒有留下在聽的埠');
+    const u1 = F.ftpUser(s, c, 'netadmin'), bad = F.ftpPass(s, c, 'nope');
+    ok(u1.ok && u1.lines.join() === '331 Please specify the password.' && !bad.ok && bad.lines.join() === '530 Login incorrect.' && bad.delay === 1 && !bad.closed && /檔案」分頁/.test(bad.reason) && !c.authed,
+      'USER → 331；密碼不對 → 530 Login incorrect.（vsftpd 慢 1 秒才回）');
+    F.ftpUser(s, c, 'netadmin');
+    const good = F.ftpPass(s, c, 'Fw#Upgrade2026'), post = F.ftpPost(s, c), again = F.ftpUser(s, c, 'root');
+    ok(good.ok && good.lines.join() === '230 Login successful.' && c.authed && post.lines.join('|') === 'Remote system type is UNIX.|Using binary mode to transfer files.' && !again.ok && again.lines.join() === "530 Can't change to another user.",
+      '密碼對了 → 230；接著 tnftp 自己問 SYST / FEAT；登入之後不能再換帳號（530 Can\'t change to another user.）');
+    const pwd = F.ftpSimple(s, c, 'PWD'), cd = F.ftpSimple(s, c, 'CWD', '/tmp'), cd2 = F.ftpSimple(s, c, 'CWD', '/home/netadmin'), up = F.ftpSimple(s, c, 'CDUP'), mk = F.ftpSimple(s, c, 'MKD', 'x'), unk = F.ftpSimple(s, c, 'SITE', 'HELP');
+    ok(pwd.ok && pwd.lines.join() === '257 "/home/netadmin" is the current directory' && !cd.ok && cd.lines.join() === '550 Failed to change directory.' && cd2.ok && !up.ok && !mk.ok && mk.lines.join() === '550 Create directory operation failed.' && unk.lines.join() === '500 Unknown command.',
+      'PWD 是 /home/netadmin；這個模擬的伺服器只有登入之後的那個目錄（CWD /tmp、CDUP、MKD 都是 550）');
+
+    // 被動模式（預設）：EPSV → 用戶端連過去 → LIST → 150 → 資料 → 226
+    const ls = run(s, c, 'LIST', '');
+    ok(ls.ok && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)$/.test(ls.pv.lines[0]) && ls.pv.port >= 1024 && ls.pv.ip === parseIp('10.10.99.30') && ls.data.init === 'pc1' && ls.data.via === 'EPASV'
+      && ls.x.lines.join() === '150 Here comes the directory listing.' && ls.x.rows.length === 1 && /^-rw-r--r-- {4}1 1000 {5}1000 {5}1249050624 [A-Z][a-z]{2} \d\d \d\d:\d\d cat9k_iosxe\.17\.12\.04\.SPA\.bin$/.test(ls.x.rows[0]) && ls.fin.lines.join() === '226 Directory send OK.' && noListen(s),
+      'ls（被動模式）：229 Entering Extended Passive Mode (|||埠|)，資料連線是 PC 連過去；清單是 vsftpd 的格式（擁有者是數字）；傳完那個埠就收掉');
+    const get = run(s, c, 'RETR', IMG);
+    ok(get.ok && get.prep.size === SIZE && c.type === 'I' && get.x.lines.join() === `150 Opening BINARY mode data connection for ${IMG} (${SIZE} bytes).` && get.x.bytes === SIZE && get.x.secs > 5 && get.x.secs < 60 && get.x.rate > 2e7 && get.x.file.md5 === srv.files[IMG].md5
+      && !get.x.initSends && get.fin.lines.join() === '226 Transfer complete.',
+      'get 1.2 GB 的映像檔：先 TYPE I、SIZE 問大小，150 Opening BINARY mode data connection …，十幾秒傳完，226 Transfer complete.');
+    const nf = run(s, c, 'RETR', 'nofile');
+    ok(!nf.ok && nf.dc.ok && !nf.cm.ok && nf.cm.lines.join() === '550 Failed to open file.' && /沒有 nofile 這個檔案（有：cat9k/.test(nf.cm.reason) && noListen(s) && !(s.dyn.ct.core || []).some((e) => e.cid === nf.data.cid && e.st !== 'fin'),
+      'get 沒有的檔案：資料連線已經連好了，伺服器回 550 Failed to open file.，用戶端把資料連線關掉');
+    const file = { size: 5000, md5: 'u', kind: 'other' }, t0 = s.clock;
+    const put = run(s, c, 'STOR', 'up.bin', { file }), ls2 = run(s, c, 'LIST', 'up.bin');
+    ok(put.ok && put.x.lines.join() === '150 Ok to send data.' && put.x.initSends && put.x.bytes === 5000 && srv.files['up.bin'].size === 5000 && srv.files['up.bin'].t >= t0 && ls2.x.rows.length === 1 && /^-rw------- .* 5000 .* up\.bin$/.test(ls2.x.rows[0]),
+      'put：150 Ok to send data.，檔案出現在伺服器上（用 FTP 傳上去的是 -rw-------）；ls 檔名只列那一個');
+    const sz0 = F.ftpSimple(s, c, 'SIZE', 'up.bin');
+    F.ftpSimple(s, c, 'TYPE', 'I');
+    const sz = F.ftpSimple(s, c, 'SIZE', 'up.bin'), md = F.ftpSimple(s, c, 'MDTM', 'up.bin'), rf = F.ftpSimple(s, c, 'RNFR', 'up.bin'), rt = F.ftpSimple(s, c, 'RNTO', 'new.bin'), rt2 = F.ftpSimple(s, c, 'RNTO', 'x.bin');
+    const del0 = F.ftpSimple(s, c, 'DELE', 'up.bin'), del = F.ftpSimple(s, c, 'DELE', 'new.bin');
+    ok(!sz0.ok && sz0.lines.join() === '550 Could not get file size.' && /ASCII 型態/.test(sz0.reason) && sz.lines.join() === '213 5000' && /^213 \d{14}$/.test(md.lines[0]) && rf.lines.join() === '350 Ready for RNTO.' && rt.lines.join() === '250 Rename successful.'
+      && rt2.lines.join() === '503 RNFR required first.' && del0.lines.join() === '550 Delete operation failed.' && del.lines.join() === '250 Delete operation successful.' && !srv.files['up.bin'] && !srv.files['new.bin'],
+      'SIZE 在 ASCII 型態下是 550（剛列完目錄），切成 binary 才回 213；MDTM、RNFR / RNTO、DELE');
+    const nl = run(s, c, 'NLST', '');
+    ok(nl.ok && nl.x.rows.join() === IMG && c.type === 'A', 'nlist（NLST）只有檔名；列目錄之前先切回 ASCII 型態');
+
+    // 主動模式：EPRT → 200 → LIST → 伺服器從 20 埠連回來 → 150 → 資料 → 226
+    const act = run(s, c, 'LIST', '', { active: true }), act2 = run(s, c, 'RETR', IMG, { active: true, epsv: false });
+    ok(act.ok && act.pt.lines.join() === '200 EPRT command successful. Consider using EPSV.' && act.pt.target === parseIp('10.10.10.21') && !act.pt.alg && act.data.init === 'srv' && act.data.sport === 20 && act.data.active && act.x.rows.length === 1
+      && act2.ok && act2.pt.lines.join() === '200 PORT command successful. Consider using PASV.' && act2.pt.via === 'PORT' && act2.x.initSends && act2.x.bytes === SIZE && noListen(s),
+      '主動模式：EPRT（或舊的 PORT）告訴伺服器連回哪個埠，伺服器從 20 埠連過來；列目錄、下載都可以');
+    const cs = c.cs, sr = c.sr, q = F.ftpQuit(s, c), after = F.ftpSimple(s, c, 'PWD');
+    ok(q.ok && q.lines.join() === '221 Goodbye.' && !after.ok && after.gone === 'quit' && !(s.dyn.ct.core || []).some((e) => e.st !== 'fin' && e.cid === c.cid), 'QUIT → 221 Goodbye.，伺服器把連線關了；之後這條連線不能用');
+
+    // 擷取：指令、回應、帳號密碼都是明文
+    const cap = shown(s, 'pc1'), frames = tcpOf(s, 'pc1');
+    ok(has(cap, 'FTP Response: 220 (vsFTPd 3.0.5)') && has(cap, 'FTP Request: USER netadmin') && has(cap, 'FTP Request: PASS Fw#Upgrade2026') && has(cap, 'FTP Response: 230 Login successful.') && has(cap, 'FTP Request: SYST') && has(cap, 'FTP Response: 211-Features:')
+      && has(cap, `FTP Request: RETR ${IMG}`) && has(cap, `FTP Request: SIZE ${IMG}`) && has(cap, `FTP Response: 213 ${SIZE}`) && has(cap, `FTP Request: MDTM ${IMG}`) && has(cap, 'FTP Request: QUIT'),
+      '擷取看得到每一個指令與回應：USER、PASS（密碼是明文）、SYST、FEAT、SIZE、RETR、MDTM、QUIT');
+    const passFrame = frames.find((f) => infoOf(f) === 'Request: PASS Fw#Upgrade2026'), raw = Buffer.from(frameBytes(passFrame)).toString('latin1');
+    ok(raw.endsWith('PASS Fw#Upgrade2026\r\n') && raw.length === 54 + 21, 'pcap 裡那個封包的內容就是 PASS Fw#Upgrade2026\\r\\n（Wireshark 打開直接看得到密碼）');
+    // 登入之後的第一個 EPSV（回 229）與第一個被接受的 EPRT（回 200）
+    const epsv = cap.findIndex((l, i) => l === 'FTP Request: EPSV' && /^FTP Response: 229 /.test(cap[i + 1])), eprt = cap.findIndex((l, i) => /^FTP Request: EPRT \|1\|10\.10\.10\.21\|\d+\|$/.test(l) && /^FTP Response: 200 EPRT/.test(cap[i + 1]));
+    const syn = (from) => cap.findIndex((l, i) => i > from && /\[SYN\] Seq=0/.test(l));
+    ok(epsv > 0 && /^TCP \d+ → \d+ \[SYN\]/.test(cap[epsv + 2]) && cap.indexOf('FTP Request: LIST') > syn(epsv) && has(cap, 'FTP-DATA FTP Data: 88 bytes (EPASV) (LIST)')
+      && eprt > 0 && cap[eprt + 2] === 'FTP Request: LIST' && /^TCP 20 → \d+ \[SYN\] Seq=0/.test(cap[syn(eprt)]) && has(cap, 'FTP-DATA FTP Data: 88 bytes (EPRT) (LIST)')
+      && cap.some((l) => /^FTP-DATA FTP Data: 1460 bytes \(EPASV\) \(RETR cat9k/.test(l)) && cap.some((l) => /^FTP-DATA FTP Data: 1460 bytes \(PORT\) \(RETR cat9k/.test(l)) && cap.some((l) => /^FTP-DATA FTP Data: 1460 bytes \(EPASV\) \(STOR up\.bin\)$/.test(l)),
+      '順序：被動模式是 EPSV → 229 → PC 的 SYN → LIST；主動模式是 EPRT → 200 → LIST → 伺服器從 20 埠來的 SYN；資料連線上的封包是 FTP-DATA');
+    const fins = frames.filter((f) => f.dport === 21 || f.sport === 21).map((f) => infoOf(f)).filter((t) => /FIN, ACK/.test(t));
+    ok(fins.length === 2 && fins[0] === `21 → ${c.sport} [FIN, ACK] Seq=${1 + sr + 14} Ack=${1 + cs + 6} Win=64240 Len=0` && fins[1] === `${c.sport} → 21 [FIN, ACK] Seq=${1 + cs + 6} Ack=${2 + sr + 14} Win=64240 Len=0`,
+      '控制連線的序號照實際送了多少位元組在走：最後的 FIN 接在 QUIT（6 個位元組）與 221 Goodbye.（14 個位元組）之後，伺服器先關');
+    ok(!pc.home || !Object.keys(pc.home).length, '引擎不碰本機的檔案（下載到的檔案由終端機存進家目錄）');
+  }
+
+  // ── 登入失敗三次、閒置 300 秒 ──
+  {
+    const s = level('l143', true), ip = parseIp('10.10.99.30');
+    const c = F.ftpOpen(s, 'pc1', ip).conn, res = [];
+    for (let k = 0; k < 3; k++) { F.ftpUser(s, c, 'netadmin'); res.push(F.ftpPass(s, c, 'bad' + k)); }
+    const dead = F.ftpUser(s, c, 'netadmin');
+    ok(!res[0].closed && !res[1].closed && res[2].closed && /失敗 3 次，伺服器把連線關了/.test(res[2].reason) && !dead.ok && dead.gone === 'closed' && !dead.lines.length, '密碼錯三次：第三次的 530 之後伺服器把連線關了（max_login_fails）');
+    setCapture(s, 'pc1', true);
+    const { c: c2 } = login(s, 'pc1', '10.10.99.30', 'netadmin', 'Fw#Upgrade2026'), t0 = s.clock;
+    advance(s, 200);
+    const a = F.ftpSimple(s, c2, 'NOOP'), t1 = s.clock;
+    advance(s, 301);
+    const b = F.ftpSimple(s, c2, 'PWD'), b2 = run(s, c2, 'LIST', ''), at = (text) => tcpOf(s, 'pc1').find((f) => infoOf(f) === text), bye = at('Response: 421 Timeout.'), noop = at('Response: 200 NOOP ok.');
+    ok(t1 - t0 === 200 && s.clock - t1 === 301 && a.ok && a.lines.join() === '200 NOOP ok.' && !b.ok && b.gone === 'idle' && b.lines.join() === '421 Timeout.' && !b2.ok && b2.prep.gone === 'idle' && bye && noop && Math.abs(bye.t - noop.t - 300) < 0.05 && !has(shown(s, 'pc1'), 'FTP Request: PWD'),
+      '控制連線閒置 300 秒：伺服器在滿 300 秒的那一刻送 421 Timeout. 把連線關了（擷取的時間是那一刻）；之後打的指令送不出去');
+    const o = F.ftpOpen(s, 'pc3', ip), wrong = F.ftpOpen(s, 'pc1', parseIp('10.10.99.31'));
+    ok(o.ok && !wrong.ok && !wrong.conn, '別台 PC 也連得上；沒有這台主機就連不上');
+    const sw = s.devices.srv.services, i21 = sw.findIndex((x) => x.port === 21);
+    sw.splice(i21, 1);
+    const ref = F.ftpOpen(s, 'pc1', ip);
+    ok(!ref.ok && connErrno(ref.res, 'pc1') === 'refused' && !connHangs(ref.res, 'pc1'), '伺服器沒有開 TCP 21：Connection refused，不用等');
+  }
+
+  // ── 無狀態的 ACL：控制連線放行了，資料連線沒有 ──
+  {
+    const s = level('l143', true), core = mkCli(s)('core');
+    const svi = s.devices.core.ifaces.find((i) => i.rt && i.rt.ip === parseIp('10.10.10.1'));
+    core('enable', 'configure terminal', 'ip access-list extended OFFICE-IN', 'permit tcp any host 10.10.99.30 eq 21', 'permit icmp any any', 'deny ip any any', 'exit', `interface ${svi.label}`, 'ip access-group OFFICE-IN in', 'end');
+    settle(s);
+    const { c, p } = login(s, 'pc1', '10.10.99.30', 'netadmin', 'Fw#Upgrade2026');
+    const pas = run(s, c, 'LIST', ''), act = run(s, c, 'LIST', '', { active: true });
+    ok(p.ok && !pas.ok && pas.pv.ok && !pas.dc.ok && pas.errno === 'hostunreach' && !pas.hangs && noListen(s), 'ACL 只放行 TCP 21：登入沒問題；被動模式的資料連線（往伺服器臨時開的埠）被 ACL 擋下，核心交換器回 ICMP —— No route to host');
+    ok(!act.ok && act.pt.ok && act.cm.ok && !act.ac.ok && act.hangs && act.fail.lines.join() === '425 Failed to establish connection.' && noListen(s),
+      '主動模式：伺服器的 SYN 到得了 PC，PC 回的 SYN-ACK 被同一條 ACL 擋下 —— 伺服器等不到回答（重送 SYN），最後回 425 Failed to establish connection.');
+    core('configure terminal', 'ip access-list extended OFFICE-IN', '15 permit tcp any any established', 'end');
+    const act2 = run(s, c, 'LIST', '', { active: true }), pas2 = run(s, c, 'LIST', '');
+    ok(act2.ok && act2.x.rows.length === 1 && !pas2.ok && pas2.errno === 'hostunreach', '加一條 permit tcp any any established：主動模式通了（PC 回的封包帶著 ACK）；被動模式是 PC 發起的新連線，照樣被擋');
+    core('configure terminal', 'ip access-list extended OFFICE-IN', '16 permit tcp any host 10.10.99.30 gt 1023', 'end');
+    ok(run(s, c, 'LIST', '').ok && F.ftpQuit(s, c).ok, '再放行往伺服器 1024 以上的埠，被動模式也通了（無狀態的 ACL 只能這樣一整段開）');
+  }
+
+  // ── 位址轉換：用戶端在 NAT 後面（192.168.x.21 → 203.0.113.1），伺服器在外面 203.0.113.30 ──
+  const SRV = '203.0.113.30', WAN = '203.0.113.1';
+  const allow = (name, srcIf, dstIf, o = {}) => ({ name, srcIf, dstIf, src: 'any', dst: 'any', service: 'ALL', action: 'accept', nat: false, ...o });
+  const ftpd = (ip, gw) => D('tower', 'srv', { name: 'FTP 伺服器', ip, gw, services: [{ proto: 'tcp', port: 21, name: 'FTP' }],
+    init(d) { d.files = { 'readme.txt': { size: 1523, md5: 'x', kind: 'other', t: -1 }, 'big.iso': { size: 734003200, md5: 'y', kind: 'other', t: -1 } }; d.ftpUsers = [{ user: 'ftpuser', pass: 'Ftp#2026' }]; } });
+  const g = (d, id) => d.ifaces.find((i) => i.id === id);
+  /** inside：裝在 NAT 裡面的那一台（'pc' 或 'srv'）。裡面的網段：家用路由器是 192.168.50.0/24，其他是 192.168.1.0/24 */
+  const lab = (kind, inside) => {
+    const net = kind === 'home' ? '192.168.50' : '192.168.1', gw = `${net}.1`;
+    const srv = inside === 'srv' ? ftpd(`${net}.30`, gw) : ftpd(SRV, WAN);
+    const pc = inside === 'pc' ? D('pc', 'pc', { name: 'PC', ip: `${net}.21`, gw }) : D('pc', 'pc', { name: '外面的 PC', ip: '203.0.113.50', gw: WAN });
+    const fwd = { proto: 'tcp', port: 21, toIp: `${net}.30`, toPort: 21 }, inId = inside, outId = inside === 'pc' ? 'srv' : 'pc';
+    let nat, cables;
+    if (kind === 'ios') {
+      nat = D('isr4321', 'nat', { name: 'R1', init(d) {
+        Object.assign(g(d, 'Gi0/0/0'), { ip: WAN, mask: '255.255.255.0', nat: true });
+        Object.assign(g(d, 'Gi0/0/1'), { ip: gw, mask: '255.255.255.0' });
+        if (inside === 'srv') d.portForwards.push(fwd);
+      } });
+      cables = [[`${inId}:eth0`, 'nat:Gi0/0/1'], [`${outId}:eth0`, 'nat:Gi0/0/0']];
+    } else if (kind === 'fg') {
+      nat = D('fg60f', 'nat', { name: 'FortiGate', init(d) {
+        Object.assign(g(d, 'wan1'), { ip: WAN, mask: '255.255.255.0' });
+        Object.assign(g(d, 'internal'), { ip: gw, mask: '255.255.255.0' });
+        if (inside === 'srv') { d.portForwards.push(fwd); d.policies.push(allow('FTP 進來', 'wan1', 'internal', { service: 'FTP' })); } else d.policies.push(allow('上網', 'internal', 'wan1', { nat: true }));
+      } });
+      cables = [[`${inId}:eth0`, 'nat:1'], [`${outId}:eth0`, 'nat:wan1']];
+    } else {
+      nat = D('homerouter', 'nat', { name: '家用路由器', init(d) {
+        Object.assign(g(d, 'wan'), { mode: 'static', ip: WAN, mask: '255.255.255.0' });
+        if (inside === 'srv') d.portForwards.push(fwd);
+      } });
+      cables = [[`${inId}:eth0`, 'nat:lan1'], [`${outId}:eth0`, 'nat:wan']];
+    }
+    const st = makeState([pc, nat, srv], cables);
+    recompute(st); settle(st);
+    return st;
+  };
+  for (const [kind, name] of [['ios', 'IOS 路由器（ip nat inside source … overload）'], ['fg', 'FortiGate（政策開了 NAT）'], ['home', '家用路由器']]) {
+    const s = lab(kind, 'pc'), mine = kind === 'home' ? '192.168.50.21' : '192.168.1.21';
+    setCapture(s, 'srv', true); setCapture(s, 'pc', true);
+    const { c, p } = login(s, 'pc', SRV, 'ftpuser', 'Ftp#2026');
+    const a = run(s, c, 'LIST', ''), b = run(s, c, 'RETR', 'readme.txt', { epsv: false }), d = run(s, c, 'LIST', '', { active: true }), e = run(s, c, 'RETR', 'big.iso', { active: true }), f = run(s, c, 'STOR', 'up.txt', { active: true, epsv: false, file: { size: 4000, md5: 'z', kind: 'other' } });
+    const q = F.ftpQuit(s, c), far = shown(s, 'srv'), near = shown(s, 'pc'), natName = s.devices.nat.name;
+    ok(p.ok && fmtIp(c.src) === mine && fmtIp(c.seen) === WAN && ftpAlg(s.devices.nat) && a.ok && a.x.rows.length === 2 && b.ok && b.pv.lines[0].startsWith('227 Entering Passive Mode (203,0,113,30,') && !b.pv.priv && b.x.bytes === 1523,
+      `用戶端在 ${name} 後面：被動模式（EPSV、PASV）都是用戶端往外連，位址轉換照常做`);
+    ok(d.ok && d.pt.alg.join() === natName && fmtIp(d.pt.target) === WAN && e.ok && e.x.bytes === 734003200 && f.ok && f.pt.via === 'PORT' && s.devices.srv.files['up.txt'].size === 4000 && q.ok && noListen(s),
+      `　主動模式也通：${natName} 看得懂 FTP（ALG），伺服器連回來的資料連線被它轉給裡面的 PC`);
+    ok(near.some((l) => l.startsWith(`FTP Request: EPRT |1|${mine}|`)) && !far.some((l) => l.includes(mine)) && far.some((l) => new RegExp('^FTP Request: EPRT [|]1[|]203[.]0[.]113[.]1[|]\\d+[|]$').test(l))
+      && near.some((l) => l.startsWith(`FTP Request: PORT ${mine.split('.').join(',')},`)) && far.some((l) => l.startsWith('FTP Request: PORT 203,0,113,1,')),
+      '　PC 送出去的 EPRT / PORT 寫的是自己的私有位址；伺服器收到的已經被改成對外的位址（封包的內容被改寫）');
+  }
+  // 家用路由器的 FTP ALG 關掉
+  {
+    const s = lab('home', 'pc');
+    s.devices.nat.ftpAlgOff = true;
+    setCapture(s, 'srv', true);
+    const { c } = login(s, 'pc', SRV, 'ftpuser', 'Ftp#2026'), a = run(s, c, 'LIST', ''), b = run(s, c, 'LIST', '', { active: true }), b2 = run(s, c, 'LIST', '', { active: true, epsv: false });
+    ok(!ftpAlg(s.devices.nat) && a.ok && !b.ok && b.pt.illegal && b.pt.lines.join('|') === '500 Illegal EPRT command.|500 Illegal PORT command.' && /家用路由器）看不懂 FTP/.test(b.pt.reason) && b2.pt.lines.join() === '500 Illegal PORT command.' && noListen(s)
+      && shown(s, 'srv').some((l) => l.startsWith('FTP Request: EPRT |1|192.168.50.21|')),
+      '家用路由器的 FTP ALG 關掉：被動模式照樣可以；主動模式的 EPRT / PORT 原樣送到伺服器（裡面寫著私有位址），vsftpd 回 500 Illegal EPRT / PORT command.');
+    ok(F.ftpQuit(s, c).ok, '　控制連線不受影響');
+  }
+
+  // ── 伺服器在 NAT 後面（只轉發 TCP 21），用戶端在外面 203.0.113.50 ──
+  for (const [kind, name] of [['ios', 'IOS 路由器（ip nat inside source static tcp … 21）'], ['fg', 'FortiGate（VIP + 政策只放行 FTP）'], ['home', '家用路由器（連接埠轉發 21）']]) {
+    const s = lab(kind, 'srv');
+    setCapture(s, 'pc', true);
+    const { c, p } = login(s, 'pc', WAN, 'ftpuser', 'Ftp#2026');
+    const a = run(s, c, 'LIST', ''), b = run(s, c, 'RETR', 'readme.txt', { epsv: false }), d = run(s, c, 'LIST', '', { active: true }), near = shown(s, 'pc');
+    ok(p.ok && a.ok && a.x.rows.length === 2 && b.ok && b.pv.lines[0].startsWith('227 Entering Passive Mode (203,0,113,1,') && !b.pv.priv && fmtIp(b.pv.ip) === WAN && d.ok && !d.pt.alg && F.ftpQuit(s, c).ok && noListen(s)
+      && near.some((l) => /^FTP-DATA FTP Data: \d+ bytes \(EPRT\) \(LIST\)$/.test(l)) && tcpOf(s, 'pc').every((f) => fmtIp(f.src) !== '192.168.1.30' && fmtIp(f.src) !== '192.168.50.30'),
+      `伺服器在 ${name} 後面：資料連線的埠沒有另外轉發也通（ALG 跟著控制連線開），227 裡的私有位址被改成對外的 203,0,113,1，主動模式連出來的來源也是對外的位址`);
+  }
+  {
+    const s = lab('home', 'srv');
+    s.devices.nat.ftpAlgOff = true;
+    const { c, p } = login(s, 'pc', WAN, 'ftpuser', 'Ftp#2026');
+    const a = run(s, c, 'LIST', ''), b = run(s, c, 'LIST', '', { epsv: false }), d = run(s, c, 'LIST', '', { active: true });
+    ok(p.ok && !a.ok && a.pv.ok && fmtIp(a.pv.ip) === WAN && !a.dc.ok && a.errno === 'timeout' && a.hangs && /沒有 TCP \d+ 的連接埠轉發/.test(a.dc.reason), '伺服器在家用路由器後面、FTP ALG 關掉：登入可以，EPSV 說的那個埠沒有轉發，資料連線連不進去（等到逾時）');
+    ok(!b.ok && b.pv.priv && b.pv.lines[0].startsWith('227 Entering Passive Mode (192,168,50,30,') && fmtIp(b.pv.ip) === '192.168.50.30' && !b.dc.ok && d.ok && noListen(s),
+      '　PASV 的 227 原樣寫著伺服器的私有位址（192,168,50,30）—— 用戶端照那個位址連，到不了；主動模式是伺服器往外連，反而可以');
+  }
+
+  // ── ZBF：match protocol ftp 才看得懂資料連線 ──
+  {
+    const zbf = (how) => {
+      const s = level('l123', true), r1 = mkCli(s)('r1'), web = s.devices.web;
+      web.services.push({ proto: 'tcp', port: 21, name: 'FTP' }); web.files = { 'a.txt': { size: 300, md5: 'a', kind: 'other', t: -1 } }; web.ftpUsers = [{ user: 'u', pass: 'p' }];
+      settle(s);
+      r1('enable');
+      if (how === 'acl') r1('configure terminal', 'ip access-list extended FTP21', 'permit tcp any any eq 21', 'exit', 'class-map type inspect match-any IN-DMZ-CM', 'match access-group name FTP21', 'end');
+      else r1('configure terminal', 'class-map type inspect match-any IN-DMZ-CM', 'match protocol ' + how, 'end');
+      settle(s);
+      const { c, p } = login(s, 'pc2', '192.168.20.10', 'u', 'p');
+      return { p, pas: run(s, c, 'LIST', ''), act: run(s, c, 'LIST', '', { active: true }), q: F.ftpQuit(s, c) };
+    };
+    const f = zbf('ftp'), t = zbf('tcp'), a = zbf('acl');
+    ok(f.p.ok && f.pas.ok && f.act.ok && f.q.ok, 'ZBF 的 class-map 寫 match protocol ftp：路由器檢查 FTP 的內容，被動、主動的資料連線都自動放行');
+    ok(t.p.ok && t.pas.ok && !t.act.ok && t.act.hangs && /沒有 DMZ → INSIDE 的 zone-pair/.test(t.act.ac.reason) && t.act.fail.lines.join() === '425 Failed to establish connection.',
+      '　match protocol tcp：被動模式是裡面往外連的新連線，照政策放行；主動模式是 DMZ 連回 INSIDE，沒有那個方向的 zone-pair —— 425');
+    ok(a.p.ok && !a.pas.ok && a.pas.hangs && a.pas.errno === 'timeout' && /class-default 丟掉/.test(a.pas.dc.reason) && !a.act.ok && a.act.hangs, '　只用 ACL 比對 TCP 21：控制連線可以，兩種資料連線都被丟掉（ZBF 默默丟，不回 ICMP：等到逾時）');
+  }
+
+  // ── 18-4：路上的 MTU 變小又收不到 ICMP —— 登入、列目錄、小檔案沒問題，大檔案卡住 ──
+  {
+    const s = level('l176', true), r1 = mkCli(s)('r1'), srv = s.devices.srv;
+    srv.services.push({ proto: 'tcp', port: 21, name: 'FTP' }, { proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    srv.files = { 'big.bin': { size: 50000000, md5: 'x', kind: 'other', t: -1 }, 'note.txt': { size: 300, md5: 'n', kind: 'other', t: -1 } };
+    srv.ftpUsers = [{ user: 'backup', pass: 'Backup#2026' }];
+    r1('enable', 'configure terminal', 'interface GigabitEthernet0/0/0', 'ip mtu 1400', 'interface GigabitEthernet0/0/1', 'ip mtu 1400', 'interface GigabitEthernet0/0/2', 'ip mtu 1400', 'end');
+    const { c, p } = login(s, 'pc', '10.2.2.80', 'backup', 'Backup#2026');
+    const ls = run(s, c, 'LIST', ''), dl = run(s, c, 'RETR', 'big.bin'), small = run(s, c, 'STOR', 'small.txt', { file: { size: 300, md5: 's', kind: 'other' } });
+    const big = run(s, c, 'STOR', 'up.bin', { file: { size: 30000000, md5: 'y', kind: 'other' } }), pwd = F.ftpSimple(s, c, 'PWD');
+    ok(p.ok && ls.ok && ls.x.rows.length === 2 && dl.ok && dl.x.bytes === 50000000 && small.ok && srv.files['small.txt'].size === 300, 'R1 的 MTU 改成 1400：登入、列目錄、下載（伺服器收得到 ICMP）、上傳 300 個位元組的小檔案（一個小封包）都可以');
+    ok(!big.ok && big.x.stall && big.x.lines.join() === '150 Ok to send data.' && /PMTUD 黑洞/.test(big.x.reason) && big.abort.lines.join() === '426 Failure reading network stream.' && !srv.files['up.bin'] && pwd.ok && noListen(s),
+      '　上傳大檔案：150 之後裝滿的資料區段過不去（PC 收不到 ICMP）—— 卡住；按 Ctrl+C 之後伺服器回 426 Failure reading network stream.，控制連線還能用');
+    F.ftpQuit(s, c);
+    // scp 的小檔案也是一個小封包：過得去
+    const sc = X.sshOpen(s, 'pc', parseIp('10.2.2.80'), 'backup'), au = remoteLogin(s, sc.conn, 'Backup#2026');
+    const sp = X.sshXfer(s, sc.conn, { dir: 'put', path: '.', file: { size: 300, md5: 't', kind: 'other' }, base: 'tiny.txt' }), bp = X.sshXfer(s, sc.conn, { dir: 'put', path: '.', file: { size: 30000000, md5: 'y', kind: 'other' }, base: 'up.bin' });
+    ok(au.ok && sp.ok && srv.files['tiny.txt'].size === 300 && !bp.ok && bp.err === 'stall', '　scp 也一樣：300 個位元組的小檔案傳得過去，大檔案卡住');
+    remoteClose(s, sc.conn);
+  }
+  /** 直接跑引擎的 CLI：拿得到 wait（這個指令要等幾秒） */
+  const exec = (st, id, mk = iosSession) => { const S = mk(() => st.devices[id], () => st); return (...lines) => { const res = lines.map((l) => S.exec(l)); recompute(st); settle(st); return { out: res.flatMap((r) => r.out).join('\n'), wait: res.reduce((a, r) => a + (r.wait || 0), 0) }; }; };
+  const retxSyn = (list, dport) => list.filter((l) => l.startsWith('TCP [TCP Retransmission] ') && l.includes(`→ ${dport} [SYN]`)).length;
+  // ── 設備自己的 FTP 用戶端：IOS 的 copy ftp://…、FortiGate 的 execute backup config ftp 也是真的控制連線 + 資料連線 ──
+  {
+    const s = level('l41', false), rt = mkCli(s)('rt'), NEW = 'isr4300-universalk9.17.09.05a.SPA.bin', BYTES = 722546688;
+    rt('delete bootflash:isr4300-universalk9.17.03.04a.SPA.bin', '', '');
+    setCapture(s, 'srv', true);
+    const on = rt('debug ip ftp'), sd = rt('show debugging'), t0 = s.clock;
+    const out = rt(`copy ftp://netadmin:Fw#Upgrade2026@10.0.99.30/${NEW} bootflash:`, ''), cap = shown(s, 'srv'), fr = tcpOf(s, 'srv');
+    const at = (text) => cap.indexOf(text), seq = ['FTP Response: 220 (vsFTPd 3.0.5)', 'FTP Request: USER netadmin', 'FTP Request: PASS Fw#Upgrade2026', 'FTP Request: TYPE I', 'FTP Request: PASV',
+      `FTP Request: SIZE ${NEW}`, `FTP Request: RETR ${NEW}`, `FTP-DATA FTP Data: 1460 bytes (PASV) (RETR ${NEW})`, 'FTP Response: 226 Transfer complete.', 'FTP Request: QUIT', 'FTP Response: 221 Goodbye.'];
+    ok(out.includes(`[OK - ${BYTES} bytes]`) && seq.every((x, k) => at(x) >= 0 && (!k || at(x) > at(seq[k - 1]))) && !cap.some((l) => /EPSV|MDTM|SYST|FEAT/.test(l)),
+      'IOS copy ftp://：USER、PASS（明文）、TYPE I、PASV、SIZE、RETR，檔案走另一條資料連線，傳完才是 226 與 QUIT；IOS 不用 EPSV，也不問 SYST / FEAT / MDTM');
+    const t150 = fr[cap.findIndex((l) => l.startsWith('FTP Response: 150 '))].t, t226 = fr[at('FTP Response: 226 Transfer complete.')].t, secs = +(/copied in ([\d.]+) secs/.exec(out) || [])[1];
+    ok(s.clock === t0 && secs > 20 && secs < 40 && Math.abs(t226 - t150 - secs) < 0.5 && s.devices.rt.flash.files[NEW] && noListen(s),
+      `　722 MB 寫進 bootflash 要 ${Math.round(secs)} 秒：擷取到的 226 與 QUIT 在 ${Math.round(t226 - t150)} 秒之後（時鐘交給終端機去走），資料連線的埠用完就關`);
+    const log = rt('show logging').split('\n').filter((l) => / FTP: /.test(l)).map((l) => l.replace(/^.* FTP: /, ''));
+    ok(/FTP transactions debugging is on/.test(on) && /FTP:\n {2}FTP transactions debugging is on/.test(sd) && log.join('|').startsWith('220 (vsFTPd 3.0.5)|---> USER netadmin|331 Please specify the password.|---> PASS Fw#Upgrade2026|230 Login successful.|---> TYPE I')
+      && log.includes('---> PASV') && log.some((l) => /^227 Entering Passive Mode \(10,0,99,30,\d+,\d+\)\.$/.test(l)) && log[log.length - 1] === '221 Goodbye.',
+    'debug ip ftp：控制連線上的每一句都進日誌（---> 是設備送的，三位數開頭的是伺服器回的），密碼也看得到');
+    const n0 = log.length;
+    rt('undebug all');
+    const bad = rt(`copy ftp://netadmin:bad@10.0.99.30/${NEW} bootflash:x.bin`, ''), none = rt(`copy ftp://10.0.99.30/${NEW} bootflash:x.bin`, ''), miss = rt('copy ftp://netadmin:Fw#Upgrade2026@10.0.99.30/nope.bin bootflash:', '');
+    const cap2 = shown(s, 'srv');
+    ok(/\(Incorrect Login\/Password\)/.test(bad) && /\(Incorrect Login\/Password\)/.test(none) && /ip ftp username/.test(none) && !/ip ftp username/.test(bad) && has(cap2, 'FTP Request: USER anonymous') && has(cap2, 'FTP Response: 530 Login incorrect.')
+      && /\(No such file or directory\)/.test(miss) && has(cap2, 'FTP Request: SIZE nope.bin') && has(cap2, 'FTP Response: 550 Could not get file size.') && !s.devices.rt.flash.files['x.bin'] && noListen(s)
+      && rt('show logging').split('\n').filter((l) => / FTP: /.test(l)).length === n0,
+    '　密碼錯、沒有設定帳號（用 anonymous 登入）：Incorrect Login/Password；沒有那個檔案：SIZE 就回 550，No such file or directory；undebug all 之後不再記');
+    // 主動模式：no ip ftp passive
+    const cfg = rt('configure terminal', 'no ip ftp passive', 'ip ftp username netadmin', 'ip ftp password Fw#Upgrade2026', 'end', 'show running-config | include ftp');
+    captureOf(s, 'srv').frames.length = 0;
+    const up = rt('copy running-config ftp://10.0.99.30/rt-confg', '', ''), cap3 = shown(s, 'srv'), saved = s.devices.srv.files['rt-confg'];
+    ok(/^no ip ftp passive$/m.test(cfg) && s.devices.rt.ftpActive === true && /bytes copied in/.test(up) && saved && saved.kind === 'config' && cap3.some((l) => /^FTP Request: PORT 10,0,99,1,\d+,\d+$/.test(l))
+      && cap3.some((l) => /^TCP 20 → \d+ \[SYN\]/.test(l)) && has(cap3, `FTP-DATA FTP Data: ${saved.size} bytes (PORT) (STOR rt-confg)`) && !has(cap3, 'FTP Request: PASV') && !cap3.some((l) => /SIZE/.test(l)),
+    'no ip ftp passive：改用主動模式 —— 設備送 PORT，伺服器從 20 埠連回來；copy running-config ftp:（帳號用 ip ftp username / password）存到伺服器');
+    const back = rt('configure terminal', 'ip ftp passive', 'end', 'show running-config | include ftp');
+    ok(!/no ip ftp passive/.test(back) && !('ftpActive' in s.devices.rt), '　ip ftp passive 改回預設（被動模式），running-config 不再有那一行');
+  }
+  // R1 自己當用戶端，WAN 介面的 inbound ACL 只放行「從 21 埠回來的」：控制連線通，資料連線不通
+  {
+    const s = lab('ios', 'pc'), r1 = exec(s, 'nat'), URL = 'ftp://ftpuser:Ftp#2026@203.0.113.30/readme.txt', wipe = () => { captureOf(s, 'srv').frames.length = 0; };
+    const tOf = (text, from = 0) => { const l = shown(s, 'srv'), k = l.findIndex((x, j) => j >= from && x.startsWith(text)); return k < 0 ? NaN : tcpOf(s, 'srv')[k].t; };
+    r1('configure terminal', 'ip access-list extended WAN-IN', 'permit tcp any eq 21 any', 'interface GigabitEthernet0/0/0', 'ip access-group WAN-IN in', 'end');
+    setCapture(s, 'srv', true);
+    const t0 = s.clock, pas = r1(`copy ${URL} flash:`, ''), capP = shown(s, 'srv'), port = +(/\((?:\d+,){4}(\d+),(\d+)\)/.exec(capP.find((l) => l.startsWith('FTP Response: 227 ')) || '') || []).slice(1).reduce((a, b) => a * 256 + +b, 0);
+    ok(/%Error opening ftp:\/\/203\.0\.113\.30\/readme\.txt \(Timed out\)/.test(pas.out) && /被動模式（ip ftp passive，預設）/.test(pas.out) && /第 2、6、14 秒重送了 SYN/.test(pas.out) && pas.wait === 30 && s.clock === t0
+      && has(capP, 'FTP Response: 230 Login successful.') && retxSyn(capP, port) === 3 && Math.abs(tOf('FTP Request: QUIT') - tOf('FTP Response: 227 ') - 30) < 0.5 && !s.devices.nat.flash.files['readme.txt'] && noListen(s),
+    'R1 的 WAN 介面只放行從 21 埠回來的封包：登入沒問題，被動模式的資料連線（伺服器的 SYN-ACK）被自己的 ACL 丟掉 —— SYN 在第 2、6、14 秒重送，30 秒放棄：(Timed out)，擷取裡 QUIT 在 30 秒之後');
+    // 主動模式：伺服器從 20 埠連回來，R1 的 ACL 擋下之後回 ICMP —— 伺服器馬上知道，回 425
+    r1('configure terminal', 'no ip ftp passive', 'end');
+    wipe();
+    const act = r1(`copy ${URL} flash:`, ''), capA = shown(s, 'srv');
+    ok(/\(Timed out\)/.test(act.out) && /主動模式（no ip ftp passive）/.test(act.out) && act.wait < 1 && capA.some((l) => /^TCP 20 → \d+ \[SYN\]/.test(l)) && has(capA, 'FTP Response: 425 Failed to establish connection.') && !capA.some((l) => l.includes('Retransmission')) && noListen(s),
+      '　no ip ftp passive：伺服器從 20 埠連回來的 SYN 被 ACL 擋下，R1 回了 ICMP unreachable —— 伺服器馬上回 425 Failed to establish connection.，不用等');
+    // 介面設了 no ip unreachables：伺服器什麼都收不到，重送到 vsftpd 的 connect_timeout（60 秒）才回 425
+    r1('configure terminal', 'interface GigabitEthernet0/0/0', 'no ip unreachables', 'end');
+    wipe();
+    const mute = r1(`copy ${URL} flash:`, ''), capM = shown(s, 'srv'), myPort = +(/PORT (?:\d+,){4}(\d+),(\d+)/.exec(capM.find((l) => l.startsWith('FTP Request: PORT ')) || '') || []).slice(1).reduce((a, b) => a * 256 + +b, 0);
+    ok(/\(Timed out\)/.test(mute.out) && /第 1、3、7、15、31 秒重送了 SYN/.test(mute.out) && mute.wait === 60 && retxSyn(capM, myPort) === 5 && Math.abs(tOf('FTP Response: 425 ') - tOf('FTP Request: RETR ') - 60) < 0.5,
+      '　再設 no ip unreachables：伺服器的 SYN 默默被丟掉，它的核心在第 1、3、7、15、31 秒重送，vsftpd 等滿 60 秒才回 425（擷取裡的時間也是那一刻）');
+    r1('configure terminal', 'ip access-list extended WAN-IN', 'permit tcp any eq 20 any', 'end');
+    wipe();
+    const act2 = r1(`copy ${URL} flash:`, ''), f = s.devices.nat.flash.files['readme.txt'];
+    r1('configure terminal', 'ip ftp passive', 'end');
+    const pas2 = r1(`copy ${URL} flash:r2.txt`, '');
+    ok(/\[OK - 1523 bytes\]/.test(act2.out) && f && f.size === 1523 && has(shown(s, 'srv'), 'FTP-DATA FTP Data: 1460 bytes (PORT) (RETR readme.txt)') && /\(Timed out\)/.test(pas2.out) && !s.devices.nat.flash.files['r2.txt'],
+      '　ACL 再放行從 20 埠來的封包：主動模式通了，檔案進了 flash；被動模式還是不行（伺服器臨時開的埠沒有放行）');
+    // 連 TCP 21 都回不來：控制連線的 SYN 重送到 30 秒
+    r1('configure terminal', 'ip access-list extended WAN-IN', 'no permit tcp any eq 21 any', 'end');
+    wipe();
+    const dead = r1(`copy ${URL} flash:r3.txt`, ''), capD = shown(s, 'srv');
+    ok(/\(Timed out\)/.test(dead.out) && dead.wait === 30 && retxSyn(capD, 21) === 3 && !capD.some((l) => l.startsWith('FTP ')), '　ACL 連 21 埠回來的都不放行：控制連線的 SYN 重送 3 次（第 2、6、14 秒），30 秒之後 (Timed out)，一個 FTP 指令都沒送出去');
+  }
+  // FortiGate：execute backup config ftp / execute restore config ftp
+  {
+    const s = lab('fg', 'pc'), { fortiSession } = await import('../src/engine/fortios.js'), fg = exec(s, 'nat', fortiSession);
+    setCapture(s, 'srv', true);
+    const bk = fg('execute backup config ftp fg.conf 203.0.113.30 ftpuser Ftp#2026'), cap = shown(s, 'srv'), saved = s.devices.srv.files['fg.conf'];
+    const bad = fg('execute backup config ftp fg2.conf 203.0.113.30 ftpuser nope');
+    ok(/Send config file to ftp server OK\./.test(bk.out) && saved && saved.kind === 'config' && has(cap, 'FTP Request: PASS Ftp#2026') && has(cap, 'FTP Request: PASV') && has(cap, 'FTP Request: STOR fg.conf')
+      && has(cap, `FTP-DATA FTP Data: ${Math.min(1460, saved.size)} bytes (PASV) (STOR fg.conf)`) && /Return code -3/.test(bad.out) && /帳號或密碼錯誤/.test(bad.out) && !s.devices.srv.files['fg2.conf'] && noListen(s),
+    'FortiGate execute backup config ftp：一樣是 USER / PASS / TYPE I / PASV / STOR 加一條資料連線；密碼錯是 Return code -3');
+    captureOf(s, 'srv').frames.length = 0;
+    const rs = fg('execute restore config ftp fg.conf 203.0.113.30 ftpuser Ftp#2026', 'y'), cap2 = shown(s, 'srv');
+    ok(/Get config file from ftp server OK\./.test(rs.out) && has(cap2, 'FTP Request: SIZE fg.conf') && has(cap2, 'FTP Request: RETR fg.conf') && has(cap2, 'FTP Response: 226 Transfer complete.'), '　execute restore config ftp：SIZE、RETR 把設定檔抓回來');
+  }
+  // 路上的 MTU 變小又收不到 ICMP：R0 —— R1（ip mtu 1400、no ip unreachables）—— 伺服器。登入沒問題，檔案卡住
+  {
+    const r0 = D('isr4321', 'r0', { name: 'R0', init(d) { Object.assign(g(d, 'Gi0/0/0'), { ip: '10.9.0.2', mask: '255.255.255.0' }); } });
+    const r1 = D('isr4321', 'r1', { name: 'R1', init(d) { Object.assign(g(d, 'Gi0/0/0'), { ip: '10.9.0.1', mask: '255.255.255.0' }); Object.assign(g(d, 'Gi0/0/1'), { ip: WAN, mask: '255.255.255.0' }); } });
+    const s = makeState([r0, r1, ftpd(SRV, WAN)], [['r0:Gi0/0/0', 'r1:Gi0/0/0'], ['srv:eth0', 'r1:Gi0/0/1']]);
+    recompute(s); settle(s);
+    const c0 = exec(s, 'r0'), c1 = exec(s, 'r1'), URL = 'ftp://ftpuser:Ftp#2026@203.0.113.30';
+    c0('configure terminal', 'ip route 0.0.0.0 0.0.0.0 10.9.0.1', 'end');
+    const fine = c0(`copy ${URL}/readme.txt flash:`, '');
+    c1('configure terminal', 'interface GigabitEthernet0/0/0', 'ip mtu 1400', 'interface GigabitEthernet0/0/1', 'ip mtu 1400', 'no ip unreachables', 'end');
+    setCapture(s, 'srv', true);
+    const stuck = c0(`copy ${URL}/readme.txt flash:r2.txt`, ''), cap = shown(s, 'srv'), fr = tcpOf(s, 'srv');
+    const t150 = fr[cap.findIndex((l) => l.startsWith('FTP Response: 150 '))], t426 = fr[cap.indexOf('FTP Response: 426 Failure writing network stream.')];
+    ok(/\[OK - 1523 bytes\]/.test(fine.out) && /\(Timed out\)/.test(stuck.out) && /卡住的是裝滿的資料封包/.test(stuck.out) && stuck.wait === 60 && has(cap, 'FTP Response: 230 Login successful.') && t150 && t426 && Math.abs(t426.t - t150.t - 60) < 0.5
+      && !s.devices.r0.flash.files['r2.txt'] && noListen(s),
+    'PMTUD 黑洞：登入、PASV、SIZE、RETR 都過得去（小封包），150 之後裝滿的資料區段被 R1 默默丟掉 —— 等 60 秒放棄，伺服器回 426，(Timed out)');
+  }
+  // Nexus：管理埠在 VRF management 裡。沒有指定來源介面就查預設的路由表（到不了）；ip ftp source-interface mgmt0 之後兩條連線都從管理埠出去
+  {
+    const s = level('l159', true), leaf = exec(s, 'leaf'), nb = s.devices.nb, URL = 'ftp://ftpuser:Ftp#2026@10.99.0.50/readme.txt';
+    nb.services = [...(nb.services || []), { proto: 'tcp', port: 21, name: 'FTP' }];
+    nb.files = { 'readme.txt': { size: 1523, md5: 'x', kind: 'other', t: -1 } }; nb.ftpUsers = [{ user: 'ftpuser', pass: 'Ftp#2026' }];
+    recompute(s); settle(s);
+    setCapture(s, 'nb', true);
+    const no = leaf('enable', `copy ${URL} bootflash:`, '');
+    leaf('configure terminal', 'ip ftp source-interface mgmt0', 'end');
+    const yes = leaf(`copy ${URL} bootflash:`, ''), cap = shown(s, 'nb'), mine = tcpOf(s, 'nb').filter((f, k) => cap[k].includes(' [SYN] '));
+    ok(/\(Timed out\)/.test(no.out) && /沒有通往 10\.99\.0\.50 的路由/.test(no.out) && /\[OK - 1523 bytes\]/.test(yes.out) && has(cap, 'FTP-DATA FTP Data: 1460 bytes (PASV) (RETR readme.txt)')
+      && mine.length === 2 && mine.every((f) => fmtIp(f.src) === '10.99.0.21') && s.devices.leaf.flash.files['readme.txt'] && noListen(s),
+    'Nexus 的管理埠在 VRF management：沒有指定來源介面時查的是預設的路由表（到不了）；ip ftp source-interface mgmt0 之後，控制連線與資料連線都從管理埠出去');
+  }
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

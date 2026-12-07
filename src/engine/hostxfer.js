@@ -238,7 +238,8 @@ export function sshXfer(state, conn, o) {
     }
   }
   // 檔案的內容：一個裝滿的區段要過得去（MTU 的問題到這一步才會出現）
-  const b = flowBulk(state, conn.from, flowOf(conn), up);
+  // （比一個區段小的檔案只有一個小封包：SSH 的封包標頭、填充與 MAC 大約多 68 位元組）
+  const b = flowBulk(state, conn.from, { ...flowOf(conn), bytes: (file.size || 0) + 68 }, up);
   if (!b.ok) return fail('stall', b.reason, { res: b, name, bytes: file.size || 0 });
   const bytes = file.size || 0, m = throughput(state, b.hops, b.mss, !up);
   const line = (Math.max(0.05, m.mbps) * 1e6) / 8;

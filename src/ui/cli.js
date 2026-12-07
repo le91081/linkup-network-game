@@ -907,7 +907,7 @@ const SHOW = {
     const x = debugOf(st, d.id);
     if (!x) return ['（目前沒有開啟任何 debug）'];
     const grp = (title, keys) => (keys.some((k) => x[k]) ? [title, ...keys.filter((k) => x[k]).map((k) => `  ${DEBUG_KINDS[k]} on`)] : []);
-    return [...grp('IP:', ['packet', 'icmp']), ...grp('OSPF:', ['ospfAdj', 'ospfHello']), ...grp('IP routing:', ['rip']), ...grp('DHCP server:', ['dhcpPkt', 'dhcpEv']),...grp('Cryptographic Subsystem:', ['isakmp', 'ipsec']), ...grp('IKEv2:', ['ikev2']),
+    return [...grp('IP:', ['packet', 'icmp']), ...grp('OSPF:', ['ospfAdj', 'ospfHello']), ...grp('IP routing:', ['rip']), ...grp('DHCP server:', ['dhcpPkt', 'dhcpEv']), ...grp('FTP:', ['ftp']), ...grp('Cryptographic Subsystem:', ['isakmp', 'ipsec']), ...grp('IKEv2:', ['ikev2']),
       '','（debug 的輸出會出現在 console 上，也會進紀錄緩衝區 (show logging)。用 SSH 登入的話，要先輸入 terminal monitor 才看得到）'];
   },
   'show ip protocols': (st, d) => {
@@ -2578,9 +2578,9 @@ function showOrPing(app, devId, line, print) {
       : a0 === 'ip' && pre(a1, 'packet') ? 'packet' : a0 === 'ip' && pre(a1, 'icmp') ? 'icmp'
       : a0 === 'ip' && pre(a1, 'ospf') && pre(a2, 'adjacency', 1) ? 'ospfAdj' : a0 === 'ip' && pre(a1, 'ospf') && pre(a2, 'hello', 1) ? 'ospfHello'
       : a0 === 'ip' && pre(a1, 'dhcp') && pre(a2, 'server', 1) && pre(rest[3], 'packet', 1) ? 'dhcpPkt' : a0 === 'ip' && pre(a1, 'dhcp') && pre(a2, 'server', 1) && pre(rest[3], 'events', 1) ? 'dhcpEv'
-      : a0 === 'ip' && pre(a1, 'rip', 2) ? 'rip'
+      : a0 === 'ip' && pre(a1, 'rip', 2) ? 'rip' : a0 === 'ip' && pre(a1, 'ftp', 2) ? 'ftp'
       : pre(a0, 'crypto') && pre(a1, 'isakmp', 1) ? 'isakmp' : pre(a0, 'crypto') && pre(a1, 'ipsec', 2) ? 'ipsec' : pre(a0, 'crypto') && pre(a1, 'ikev2', 2) ? 'ikev2' : null;
-    const SUPPORTED = 'debug ip packet、debug ip icmp、debug ip ospf adj、debug ip ospf hello、debug ip rip、debug ip dhcp server packet、debug ip dhcp server events、debug crypto isakmp、debug crypto ikev2、debug crypto ipsec、undebug all';
+    const SUPPORTED = 'debug ip packet、debug ip icmp、debug ip ospf adj、debug ip ospf hello、debug ip rip、debug ip dhcp server packet、debug ip dhcp server events、debug ip ftp、debug crypto isakmp、debug crypto ikev2、debug crypto ipsec、undebug all';
     if (!what) { print(`% 這個模擬支援：${SUPPORTED}`, 'warn'); return true; }
     if (what === 'all' && !isUndebug) { print(`% debug all 會把設備塞爆，真的設備上請不要這樣做。這個模擬支援：${SUPPORTED}`, 'warn'); return true; }
     const had = { ...(debugOf(st, d.id) || {}) };
@@ -2590,6 +2590,7 @@ function showOrPing(app, devId, line, print) {
     if (!isUndebug && what === 'packet') print('（只看得到給這台路由器自己、或它自己送出的封包，以及它丟掉的封包；經過它轉送的封包由 CEF 處理，不會出現在這裡）', 'hint');
     if (!isUndebug && (what === 'ospfAdj' || what === 'ospfHello') && !had.ospfAdj && !had.ospfHello) print('（鄰居建不起來的話，每個 Hello 間隔就會印出原因：區域、計時器、遮罩、驗證、MTU。讓時間前進就看得到；建好的鄰居不會一直印）', 'hint');
     if (!isUndebug && what === 'rip') print('（每 30 秒印一次送出、收到、被丟掉的 RIP 更新：版本不對是 illegal version、驗證不對是 invalid authentication。讓時間前進就看得到）', 'hint');
+    if (!isUndebug && what === 'ftp') print('（copy ftp://… 的時候，控制連線（TCP 21）上的每一句都會印出來：---> 是這台設備送的指令，三位數開頭的是伺服器的回應。密碼會照樣印出來：FTP 是明文）', 'hint');
     if (!isUndebug && (what === 'dhcpPkt' || what === 'dhcpEv') && !had.dhcpPkt && !had.dhcpEv) print('（這台路由器發出或續約租約的時候會印出 DISCOVER / OFFER / REQUEST / ACK。用戶端 sudo dhclient -v eth0 或重新接線就看得到）', 'hint');
     if (!isUndebug && ['isakmp', 'ikev2', 'ipsec'].includes(what) && !had.isakmp && !had.ikev2 && !had.ipsec) print('（通道協商的過程與失敗的原因會印在這裡。IKEv1 看 debug crypto isakmp，IKEv2 看 debug crypto ikev2，第二階段看 debug crypto ipsec）', 'hint');
     return true;

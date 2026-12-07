@@ -121,8 +121,8 @@ function dhcpPayload(f) {
 function tcpPayload(f, want) {
   const p = (n) => f.sport === n || f.dport === n, d = f.data;
   if (!d) return new Array(Math.max(0, want)).fill(0);
+  if (d.req != null || d.rsp != null || d.kind === 'ftpdata') return ascii(String(d.req ?? d.rsp ?? d.text ?? '').split('\n').join('\r\n') + '\r\n'); // FTP：一行一行的明文
   if (p(23)) return ascii(d.kind === 'login' ? `${d.user}\r\n${d.pass}\r\n` : d.kind === 'cmd' ? `${d.text}\r\n` : 'Router#\r\n');
-  if (p(21)) return ascii(d.kind === 'ftp' ? `USER ${d.user}\r\nPASS ${d.pass}\r\n${d.cmd || ''}\r\n` : '226 Transfer complete.\r\n');
   if (p(80)) return ascii(f.reply ? 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n' : `GET / HTTP/1.1\r\nHost: ${f.host || 'www.example.com'}\r\n\r\n`);
   const n = Math.max(16, want);
   if (p(443) || p(10443)) return [0x17, 0x03, 0x03, ...u16(n - 5), ...noise(f.sport + f.dport, n - 5)];

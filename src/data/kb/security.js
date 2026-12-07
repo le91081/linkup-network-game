@@ -7,7 +7,7 @@ export const SECURITY = [
       '標準 ACL（1–99）只看來源位址，要放在靠近目的地的地方；延伸 ACL（100–199 或命名）看來源、目的、協定與連接埠，放在靠近來源的地方，早點擋掉。',
       '套在介面上要指定方向：in 是進入這個介面時比對，out 是離開時。萬用遮罩和子網路遮罩相反：0 表示要一樣、1 表示不管（0.0.0.255 = 前三段要一樣）。',
       '連接埠不只能寫 eq：eq 後面可以列好幾個埠（eq 80 443），range 是一段範圍（range 1024 65535，兩端都算），gt / lt 是大於 / 小於，neq 是那個埠以外。寫在來源位址後面的是來源埠，寫在目的位址後面的是目的埠：用戶端的來源埠是隨機的高位埠，所以「permit tcp any gt 1023 any eq 443」很常見；traceroute 的 UDP 探測封包用 33434 起的埠（range 33434 33534）。',
-      'ACL 沒有狀態：放行了去程，回程一樣要被放行（或用 established、reflexive ACL、ZBF / 防火牆的狀態檢查）。',
+      'ACL 沒有狀態：放行了去程，回程一樣要被放行（或用 established、reflexive ACL、ZBF / 防火牆的狀態檢查）。它也不看內容：FTP 的資料連線用哪個埠是在控制連線裡講好的，ACL 只放行 TCP 21 的話登入成功、一列目錄就不通 —— 被動模式要再放行往伺服器 1024 以上的埠，主動模式要放行伺服器從 20 埠連回來的那一條。',
       '規則後面加 time-range <名稱> 就只在那個時段生效：periodic 是每週固定的時間，absolute 是一段固定的日期時間（例如只開放到月底的臨時規則）；兩種都有的時候，periodic 只在 absolute 的期間裡才算。看的是設備自己的時鐘與時區：沒有對時、沒有設 clock timezone 的設備，會在錯的時間生效。',
     ],
     steps: { t: '比對順序', items: ['從第一條開始，依序號由小到大比對。', '第一條符合的：permit 就放行、deny 就丟掉，結束。', '全部都不符合：隱含的 deny any，丟掉。', '介面上沒有套 ACL（或套了不存在的 ACL）：全部放行。'] },
@@ -21,6 +21,7 @@ export const SECURITY = [
     body: [
       'FortiGate 的政策也是由上往下比對，第一條符合的生效，最後是隱含的拒絕（implicit deny）。政策上決定要不要 NAT、要不要套安全設定檔（網頁過濾、IPS）。',
       '連線表的項目閒置太久會被移除：之後才出現、不是 SYN 開頭的 TCP 封包，防火牆不會當成新連線，直接丟掉（no session matched）。',
+      '有些協定會在一條連線裡講好「等一下另外開哪一條」：FTP 的資料連線就是。FortiGate 的 session helper 看得懂 FTP 的控制連線（TCP 21），會替講好的那條資料連線預先開洞（expectation），所以政策只放行 FTP 就夠了，不用把 1024 以上的埠整段打開。',
     ],
     pit: ['只寫了 internal → wan1 的政策，從 VPN 或 DMZ 來的流量就沒有政策可用。', '放行太寬（any → any、ALL）：最小權限原則是只放行真正需要的服務。'],
     cmd: [{ v: 'FortiOS', c: ['config firewall policy', ' edit 0', '  set srcintf internal', '  set dstintf wan1', '  set srcaddr all', '  set dstaddr all', '  set action accept', '  set service ALL', '  set nat enable', ' next', 'end', 'diagnose sys session list'] }],
@@ -35,7 +36,8 @@ export const SECURITY = [
   {
     id: 'zbf', t: 'ZBF（區域式防火牆）', en: 'Zone-Based Firewall', cat: 'security', keys: ['ZBF', 'zone-pair', 'Zone-Based Firewall', 'inspect'], tags: ['ZBF', 'zone', 'inspect'],
     sum: 'Cisco 路由器上的有狀態防火牆：介面分進不同的 zone，zone 之間預設全部擋，用 zone-pair 加上 policy-map 決定放行（inspect 會記住連線、回程自動放行）。',
-    body: ['同一個 zone 的介面之間預設互通；介面一放進 zone，跟沒有 zone 的介面之間就完全不通。pass 是無狀態的放行（回程要另外寫），inspect 才有狀態。'],
+    body: ['同一個 zone 的介面之間預設互通；介面一放進 zone，跟沒有 zone 的介面之間就完全不通。pass 是無狀態的放行（回程要另外寫），inspect 才有狀態。',
+      'class-map 用 match protocol 比對的時候，路由器會照那個協定去看內容：match protocol ftp 加上 inspect，FTP 的資料連線（被動、主動都算）自動放行。只寫 match protocol tcp 或用 ACL 比對 TCP 21，路由器不知道那是 FTP：被動模式要靠政策本來就放行那些高位埠，主動模式從伺服器連回來的那一條沒有對應的 zone-pair，過不去。'],
     cmd: [{ v: 'Cisco IOS', c: ['zone security INSIDE', 'zone security OUTSIDE', 'class-map type inspect match-any WEB', ' match protocol https', 'policy-map type inspect IN-OUT', ' class type inspect WEB', '  inspect', 'zone-pair security IN-OUT source INSIDE destination OUTSIDE', ' service-policy type inspect IN-OUT', 'interface Gi0/0/1', ' zone-member security INSIDE'] }],
     see: ['acl', 'stateful-fw'],
   },

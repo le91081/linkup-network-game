@@ -8,6 +8,7 @@ import { mgmtSpec } from './mgmtsrc.js';
 import { CATALOG } from './model.js';
 import { transact, throughput, connErrno } from './sim.js';
 import { fmtIp } from './ip.js';
+import { ftpCopy, FTP_LINUX_RETX } from './hostftp.js';
 
 export const isCiscoOs = (d) => !d.locked && CATALOG[d.model] && CATALOG[d.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(d.kind);
 
@@ -158,24 +159,21 @@ export const writeRate = (d) => WRITE[PLATFORM[d.model]] || 50_000_000;
  * 和 TFTP / FTP 伺服器之間傳一個檔案。
  * o: { proto: 'tftp' | 'ftp' | 'scp' | 'sftp', server（IP 數值）, file, dir: 'get' | 'put', bytes（put 的大小）, user, pass, blksize, put（要寫入的檔案物件）,
  *      spec（多帶給 transact 的欄位：主機的 tftp 重送要求時用同一個來源埠） }
- * 回傳 { ok, err（IOS 風格的錯誤原因）, reason（說明）, res（給動畫用）, secs, bytes, file（get 到的檔案）, srv（伺服器設備） }
+ * 回傳 { ok, err（IOS 風格的錯誤原因）, reason（說明）, res（給動畫用）, secs, bytes, file（get 到的檔案）, srv（伺服器設備）, talk（FTP：控制連線上的對話） }
  */
 export function transfer(state, devId, o) {
   const d = state.devices[devId];
-  const tftp = o.proto === 'tftp', scp = o.proto === 'scp' || o.proto === 'sftp';
+  if (o.proto === 'ftp') return ftpXfer(state, d, o);
+  const tftp = o.proto === 'tftp', scp = !tftp;
   // SCP 與 SFTP 都走 SSH（TCP 22）：帳號、密碼與檔案內容都加密了，擷取只看得到 Encrypted packet
-  const data = tftp ? { kind: 'tftp', op: o.dir === 'get' ? 'RRQ' : 'WRQ', file: o.file, ...(o.mode ? { mode: o.mode } : {}) } : scp ? { kind: 'out' } : { kind: 'ftp', user: o.user || 'anonymous', pass: o.pass || '', cmd: `${o.dir === 'get' ? 'RETR' : 'STOR'} ${o.file}` };
-  // ip tftp | ftp source-interface：從那個介面（和它的 VRF，例如帶外管理埠的 Mgmt-vrf）送出去
-  const res = transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : scp ? 22 : 21, data, ...mgmtSpec(d, tftp ? 'tftp' : scp ? 'scp' : 'ftp'), ...(o.spec || {}) });
+  const data = tftp ? { kind: 'tftp', op: o.dir === 'get' ? 'RRQ' : 'WRQ', file: o.file, ...(o.mode ? { mode: o.mode } : {}) } : { kind: 'out' };
+  // ip tftp source-interface：從那個介面（和它的 VRF，例如帶外管理埠的 Mgmt-vrf）送出去
+  const res = transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : 22, data, ...mgmtSpec(d, tftp ? 'tftp' : 'scp'), ...(o.spec || {}) });
   const fail = (err, reason) => ({ ok: false, err, reason, res, secs: tftp ? 30 : 0 });
   if (!res.ok) return fail(tftp ? 'Timed out' : connErrno(res, devId) === 'refused' ? 'Connection refused' : 'Timed out', res.reason);
   const srv = state.devices[res.responder];
   if (scp && !srv.files) return fail('Connection refused', `${srv.name} 有 SSH，但不是放檔案的伺服器（沒有開 SCP / SFTP 伺服器的角色）`);
   if (scp && !(srv.ftpUsers || []).some((u) => u.user === o.user && u.pass === o.pass)) return fail('Permission denied', `${srv.name} 的 SSH 帳號或密碼錯誤（${o.proto}://帳號@伺服器/檔名；密碼會另外問）`);
-  if (!tftp && !scp) {
-    const users = srv.ftpUsers || [];
-    if (!users.some((u) => u.user === o.user && u.pass === o.pass)) return fail('Not logged in', `${srv.name} 的 FTP 帳號或密碼錯誤${o.user ? '' : '（還沒有設定 FTP 帳號：ip ftp username / ip ftp password，或寫在網址裡 ftp://帳號:密碼@伺服器/檔名）'}`);
-  }
   const files = (srv.files ||= {});
   let file = null, bytes = o.bytes || 0;
   if (o.dir === 'get') {
@@ -194,6 +192,30 @@ export function transfer(state, devId, o) {
   const secs = Math.max(0.1, bytes / rate);
   if (o.dir === 'put') files[o.file] = { ...o.put, t: state.clock };
   return { ok: true, res, secs, bytes, rate: Math.round(bytes / secs), file, srv, where: m.where };
+}
+
+/**
+ * FTP：和主機的 ftp 一樣是真的兩條連線（engine/hostftp.js 的 ftpCopy）—— 控制連線（TCP 21，USER / PASS 是明文）加上每個檔案另外開的資料連線。
+ * 設備預設用被動模式（IOS 的 ip ftp passive）；d.ftpActive（no ip ftp passive）是主動模式，伺服器從 20 埠連回來。
+ * 錯誤原因照 IOS 的寫法：Connection refused、Timed out、Incorrect Login/Password、No such file or directory、Permission denied。
+ * 回傳的 talk 是控制連線上的每一句（---> USER x、230 …）：IOS 的 debug ip ftp 印的就是這些
+ */
+function ftpXfer(state, d, o) {
+  // ip ftp source-interface：從那個介面（和它的 VRF）送出去
+  const spec = { ...mgmtSpec(d, 'ftp'), ...(o.spec || {}) }, get = o.dir === 'get';
+  const r = ftpCopy(state, d.id, { server: o.server, file: o.file, dir: o.dir, user: o.user || 'anonymous', pass: o.pass || '', put: o.put, active: !!d.ftpActive, cap: get ? writeRate(d) : 0, spec,
+    ...(isCiscoOs(d) ? {} : { retx: FTP_LINUX_RETX }) });
+  if (r.ok) return { ok: true, talk: r.lines, res: r.res, secs: Math.max(0.1, r.secs), bytes: r.bytes, rate: Math.round(r.bytes / Math.max(0.1, r.secs)), file: r.file, srv: r.srv, where: r.where, ...(r.note ? { note: r.note } : {}) };
+  const srv = r.srv, mode = d.ftpActive ? '主動' : '被動', cisco = isCiscoOs(d);
+  const fail = (err, reason) => ({ ok: false, err, reason, res: r.res, secs: r.secs || 0, talk: r.lines });
+  if (r.stage === 'connect') return fail(connErrno(r.res, d.id) === 'refused' ? 'Connection refused' : 'Timed out', r.reason);
+  if (r.stage === 'login') return fail('Incorrect Login/Password', `${srv.name} 的 FTP 帳號或密碼錯誤${o.user ? '' : cisco ? '（還沒有設定 FTP 帳號：ip ftp username / ip ftp password，或寫在網址裡 ftp://帳號:密碼@伺服器/檔名）' : ''}`);
+  if (r.stage === 'file') return fail(get ? 'No such file or directory' : 'Permission denied', r.reason);
+  if (r.stage === 'data') {
+    return fail('Timed out', `${r.reason}。FTP 每傳一個檔案都另外開一條 TCP 連線：現在是${mode}模式${cisco ? `（${d.ftpActive ? 'no ip ftp passive' : 'ip ftp passive，預設'}）` : ''}，${d.ftpActive
+      ? '路上要放行伺服器從 20 埠連回來的連線' : '路上要放行往伺服器 1024 以上的埠'}${cisco ? `；或是改用${d.ftpActive ? '被動模式（ip ftp passive）' : '主動模式（no ip ftp passive）'}試試` : ''}，不然就改用只走一條連線的 SCP`);
+  }
+  return fail('Timed out', r.reason);
 }
 
 /** 檔案大小的寫法 */

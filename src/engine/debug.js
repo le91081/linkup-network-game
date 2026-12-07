@@ -1,7 +1,7 @@
 // IOS 的 debug ip ospf adj / hello、debug crypto isakmp / ikev2 / ipsec
 // 這些 debug 開著的時候，每過一個 Hello 間隔（或 IKE 的重送間隔），就把鄰居 / 通道現在卡在哪裡用 IOS 的格式印出來：
 // 和 debug ip packet 一樣進紀錄緩衝區、出現在 console（SSH 要 terminal monitor）
-// state.dyn.dbg[設備] = { packet, icmp, ospfAdj, ospfHello, isakmp, ikev2, ipsec }
+// state.dyn.dbg[設備] = { packet, icmp, ospfAdj, ospfHello, isakmp, ikev2, ipsec, dhcpPkt, dhcpEv, rip, ftp }
 // state.dyn.dbgSeen[設備][訊息的鍵] = { t: 上次印的時間, n: 印了幾次 }
 import { fmtIp, maskOf } from './ip.js';
 import { debugLog, logEvent, longIf } from './ops.js';
@@ -18,6 +18,7 @@ export const DEBUG_KINDS = {
   dhcpPkt: 'DHCP server packet debugging is',
   dhcpEv: 'DHCP server event debugging is',
   rip: 'RIP protocol debugging is',
+  ftp: 'FTP transactions debugging is',
 };
 
 const ridTxt = (r) => (r != null ? fmtIp(r) : '0.0.0.0');

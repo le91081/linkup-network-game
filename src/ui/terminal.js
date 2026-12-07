@@ -379,14 +379,14 @@ export function buildTerminal(ctx, body) {
     }
   };
 
-  // 檔案傳輸（scp / sftp / tftp）與家目錄裡的檔案：ui/term-xfer.js
+  // 檔案傳輸（scp / sftp / tftp / ftp）與家目錄裡的檔案：ui/term-xfer.js、ui/term-ftp.js
   const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, cols, unrHint, USER, RESET_NOTE });
 
   const run = async (line, chained) => {
     // 前一個指令（ping、卡住的連線）還在跑：真的終端機要先按 Ctrl+C。這裡直接幫忙停掉，再執行新的指令
     if (!chained) jobStop(app, dev.id);
     if (remote()) { remoteInput(line); draw(); return; }
-    // scp / sftp 在問主機金鑰或密碼，或是 sftp> / tftp> 的互動模式：這一行是給它的
+    // scp / sftp 在問主機金鑰或密碼，或是 sftp> / tftp> / ftp> 的互動模式：這一行是給它的
     if (xfer.active()) { const r = await xfer.input(line); draw(); if (r === false) return false; return; }
     // terraform apply 在等 yes / no
     if (dev.tf && (app.tfAsk || {})[dev.id]) { tfAnswer(app, dev, line, print); ctx.commit(false); draw(); return; }
@@ -446,7 +446,7 @@ export function buildTerminal(ctx, body) {
     }
     else if (XFER_CMDS.has(c)) {
       if ((await xfer.cmd(c, args, line)) === false) return stop();
-      // a && b：scp 還在問密碼、sftp / tftp 還在互動模式的時候，後面的等它結束才做
+      // a && b：scp 還在問密碼、sftp / tftp / ftp 還在互動模式的時候，後面的等它結束才做
       if (chained && xfer.active()) { draw(); await xfer.wait(); }
     }
     else if (c === 'clear') logs.length = 0;
@@ -1694,8 +1694,8 @@ export function buildTerminal(ctx, body) {
       const line = secret ? input.value : input.value.trim();
       input.value = '';
       // 密碼可以是空的；reload 的 [confirm] 也可以直接按 Enter
-      if (!line && !(secret || (r && r.sess && r.sess.pending))) return;
-      if (!secret) { hist.push(line); hi = hist.length; } // 密碼不留在歷史紀錄裡
+      if (!line && !(secret || (r && r.sess && r.sess.pending) || (!r && xfer.blankOk()))) return; // ftp 問帳號的時候也可以直接按 Enter
+      if (!secret && line) { hist.push(line); hi = hist.length; } // 密碼不留在歷史紀錄裡
       run(line);
     } else if (e.key === 'Tab' && r && r.stage === 'shell') {
       e.preventDefault();

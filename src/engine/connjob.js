@@ -4,22 +4,14 @@
 // 重送的 SYN 是真的封包：用同一個來源埠再走一次，那時候的網路是什麼樣子就是什麼結果 —— 等的時候把問題修好，下一次重送就連上了。
 // 這裡只有引擎的部分（Node 測得到）；終端機那邊由 ui/jobs.js 跟著模擬時鐘呼叫 connDue / connStep / connOver。
 // 同一套「等、重送、放棄」也給主機的 tftp 用（engine/hostxfer.js）：它是 UDP，時間表是自己的（每 5 秒重送一次要求，25 秒放棄）。
-import { SYN_RTO, connErrno, transact } from './sim.js';
+import { SYN_RTO, connHangs, transact } from './sim.js';
 import { transact6 } from './sim6.js';
 
 /** 第幾秒重送 SYN（1、3、7、15、31、63），以及第幾秒放棄（127） */
 export const SYN_RETX_AT = SYN_RTO.map((_, k) => SYN_RTO.slice(0, k + 1).reduce((a, b) => a + b, 0));
 export const SYN_GIVE_UP = SYN_RETX_AT[SYN_RETX_AT.length - 1] + 2 * SYN_RTO[SYN_RTO.length - 1];
 
-/**
- * 這個結果是不是「connect() 還卡著」：SYN、或對方回的 SYN-ACK / RST 在路上不見了，用戶端什麼都沒收到。
- * 自己就送不出去（沒有路由、問不到下一站的 MAC）、收到 RST 或 ICMP 錯誤訊息都是馬上知道；交握完成之後資料才卡住的不算
- */
-export function connHangs(res, fromId, v6 = false) {
-  if (!res || res.ok || res.portal || res.dfLocal || res.sport == null) return false;
-  if (res.phase !== 'request' && res.phase !== 'reply') return false;
-  return connErrno(res, fromId, v6) === 'timeout';
-}
+export { connHangs };
 
 /**
  * 開始等。o = { v6, dst（IPv6 的目的位址；IPv4 的寫在 spec 裡）, spec（transact / transact6 的 spec）, first（第一次的結果）,

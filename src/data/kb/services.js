@@ -45,9 +45,10 @@ export const SERVICES = [
       '路由器的順序是「先 NAT、再看要不要進 VPN」：往對方內網的流量要設成 NAT 例外，不然來源被換掉，就不符合 VPN 的加密範圍了。',
     ],
     fig: { type: 'table', head: ['', '內部（換之前）', '外部（換之後）'], rows: [['PC-1 的連線', '192.168.1.10:51034', '203.0.113.5:1024'], ['PC-2 的連線', '192.168.1.11:51034', '203.0.113.5:1025'], ['目的地', '8.8.8.8:53', '8.8.8.8:53']] },
-    pit: ['少了 NAT：ISP 看到私有來源位址直接丟掉。', '兩層 NAT（光纖數據機和自己的路由器都在做 NAT）：從外面連進來要在兩台都做連接埠轉發，改成橋接模式最乾淨。', 'ESP 沒有連接埠號碼，PAT 沒辦法轉換：中間有 NAT 時 IPsec 要用 NAT-T。'],
+    pit: ['少了 NAT：ISP 看到私有來源位址直接丟掉。', '兩層 NAT（光纖數據機和自己的路由器都在做 NAT）：從外面連進來要在兩台都做連接埠轉發，改成橋接模式最乾淨。', 'ESP 沒有連接埠號碼，PAT 沒辦法轉換：中間有 NAT 時 IPsec 要用 NAT-T。',
+      '把位址寫在內容裡的協定（FTP 的 PORT / 227、SIP）：NAT 只改 IP 標頭的話，對方會照內容裡那個私有位址去連。做轉換的設備要有那個協定的 ALG 把內容一起改掉（家用路由器的「FTP ALG」、IOS 的 NAT、FortiGate 的 session helper）；內容加密了就改不到。'],
     cmd: [{ v: 'Cisco IOS', c: ['interface Gi0/0/0', ' ip nat outside', 'interface Gi0/0/1', ' ip nat inside', 'access-list 1 permit 192.168.1.0 0.0.0.255', 'ip nat inside source list 1 interface Gi0/0/0 overload', 'show ip nat translations'] }],
-    see: ['private-ip', 'port-forward', 'nat-t'],
+    see: ['private-ip', 'port-forward', 'nat-t', 'ftp-tftp'],
   },
   {
     id: 'port-forward', t: '連接埠轉發', en: 'Port forwarding / static NAT / VIP', cat: 'services', keys: ['連接埠轉發', '靜態 NAT', 'Static NAT', 'VIP', 'Port Forward', 'hairpin', 'NAT hairpin'], tags: ['連接埠轉發', 'Port Forward', 'Static NAT', 'VIP', 'hairpin'],

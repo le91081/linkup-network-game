@@ -288,6 +288,20 @@ function layers(f) {
     const d = f.data;
     out.push(L('Telnet（明文）', d.kind === 'login' ? [['使用者名稱', d.user], ['密碼', d.pass], ['說明', 'Telnet 不加密：線路上任何一個看得到這個訊框的人，都能直接讀到帳號密碼']] : d.kind === 'cmd' ? [['輸入的指令', d.text]] : [['內容', '設備回傳的畫面（也是明文）']], 'bad'));
   }
+  if (name === 'FTP' && f.data && (f.data.req != null || f.data.rsp != null)) {
+    const req = f.data.req, verb = req != null ? req.split(' ')[0] : '', arg = req != null ? req.slice(verb.length + 1) : '';
+    out.push(L('File Transfer Protocol（明文）', req != null
+      ? [['Request command', verb], arg && ['Request arg', arg], verb === 'PASS' && ['說明', 'FTP 不加密：帳號（USER）和密碼（PASS）就這樣寫在封包裡，線路上任何一個看得到這個訊框的人都讀得到。要加密就用 SFTP / SCP（走 SSH）'],
+        (verb === 'EPRT' || verb === 'PORT') && ['說明', '主動模式：用戶端告訴伺服器「連回這個位址的這個埠」。指令裡寫的是用戶端自己的位址 —— 中間有 NAT 的話，做轉換的設備要看得懂 FTP 才會把它一起改掉'],
+        (verb === 'EPSV' || verb === 'PASV') && ['說明', '被動模式：請伺服器開一個埠，用戶端自己連過去（資料連線也是用戶端發起的，比較容易通過防火牆與 NAT）']]
+      : [['Response', String(f.data.rsp).split('\n').join(' / ')], /^22[79] /.test(f.data.rsp) && ['說明', '伺服器替資料連線開的埠寫在這裡：下一條 TCP 連線就是連到它。防火牆只放行 TCP 21 的話，那一條過不去'],
+        /^150 /.test(f.data.rsp) && ['說明', '資料連線好了，內容走另一條 TCP 連線（擷取裡的 FTP-DATA）；傳完之後這裡再回 226']], req != null && verb === 'PASS' ? 'bad' : ''));
+  }
+  if (name === 'FTP-DATA') {
+    const m = f.ftpd || f.data;
+    out.push(L('FTP Data', [['Setup method', m.via], ['Command', m.cmd], f.data && f.data.text && ['內容', f.data.text.split('\n').join(' / ')],
+      ['說明', `FTP 的資料連線：每列一次目錄、每傳一個檔案都另外開一條 TCP 連線，傳完就關。${/PASV/.test(m.via) ? '被動模式：用戶端連到伺服器臨時開的埠' : '主動模式：伺服器從 20 埠連回用戶端開的埠'}。內容一樣沒有加密`]]));
+  }
   if (name === 'SSHv2') out.push(L('SSH Protocol', [['內容', 'Encrypted packet：帳號密碼與指令都加密了，就算被擷取也看不到'], ['方向', f.reply ? 'Server → Client' : 'Client → Server']]));
   return out;
 }

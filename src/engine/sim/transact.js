@@ -46,20 +46,41 @@ function liveSessions(state) {
 
 /**
  * 在一條已經建立的 TCP 連線上再送一次資料並等對方回應（例如在 SSH 裡打了一行指令）。
- * flow: { cid, to, src, sport, dst, dport }。路上有狀態的設備如果已經把這條連線忘了，封包會被丟掉。
+ * flow: { cid, to, src, sport, dst, dport, data, echo }。路上有狀態的設備如果已經把這條連線忘了，封包會被丟掉。
+ * echo 可以是函式：(對方實際收到的內容) => 回應 —— 路上的設備可能改過內容（FTP 的 ALG）。tcp / rtcp：這個區段、回應的序號 { seq, ackno }。
+ * 回傳的 heard 是對方實際收到的內容，got 是回應到這裡時的內容
  */
 export function flowSend(state, fromId, flow) {
   const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid: flow.cid };
   const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
-  const pkt = { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, ttl: initTtl(state.devices[fromId]), reply: false, ack: true, data: flow.data || null };
+  const pkt = { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, ttl: initTtl(state.devices[fromId]), reply: false, ack: true, data: flow.data || null, ...(flow.tcp || {}) };
   const a = forward(state, ctx, fromId, pkt);
   if (!a.ok) return done({ ok: false, reason: a.reason, failDev: a.dev, phase: 'request' });
   if (a.dev !== flow.to) return done({ ok: false, reason: `封包被送到 ${state.devices[a.dev].name}，不是原本連線的那一台`, failDev: a.dev, phase: 'request' });
-  const rp = { proto: 'tcp', src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport, ttl: initTtl(state.devices[a.dev], pkt.dst), reply: true, ack: true, data: flow.echo || null };
+  const echo = typeof flow.echo === 'function' ? flow.echo(pkt.data) : flow.echo;
+  const rp = { proto: 'tcp', src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport, ttl: initTtl(state.devices[a.dev], pkt.dst), reply: true, ack: true, data: echo || null, ...(flow.rtcp || {}) };
   const b = forward(state, ctx, a.dev, rp);
   if (!b.ok) return done({ ok: false, reason: '回程失敗：' + b.reason, failDev: b.dev, phase: 'reply' });
   if (b.dev !== fromId) return done({ ok: false, reason: `回應被送到 ${state.devices[b.dev].name}`, failDev: b.dev, phase: 'reply' });
-  return done({ ok: true });
+  return done({ ok: true, heard: pkt.data, got: rp.data });
+}
+
+/**
+ * 在一條已經建立的 TCP 連線上，對方（伺服器）先送資料過來，用戶端回一個 ACK：FTP 伺服器的歡迎訊息、「150 …」「226 …」，資料連線上的目錄清單。
+ * flow: { cid, from, to, src, sport, dst, dport, back（對方看到的這條連線：transact 回傳的 back）, data, tcp / atcp（資料、ACK 的序號 { seq, ackno }） }
+ * 回傳的 got 是資料到這裡時的內容
+ */
+export function flowPush(state, flow) {
+  const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid: flow.cid };
+  const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
+  const peer = state.devices[flow.to], me = state.devices[flow.from];
+  if (!peer || !me) return done({ ok: false, reason: '連線的另一端已經不存在', failDev: flow.to, phase: 'reply' });
+  const rp = { proto: 'tcp', ...flow.back, ttl: initTtl(peer, flow.back.src), reply: true, ack: true, data: flow.data || null, ...(flow.tcp || {}) };
+  const a = forward(state, ctx, flow.to, rp);
+  if (!a.ok) return done({ ok: false, reason: a.reason, failDev: a.dev, phase: 'reply' });
+  if (a.dev !== flow.from) return done({ ok: false, reason: `對方送的資料被送到 ${state.devices[a.dev].name}`, failDev: a.dev, phase: 'reply' });
+  forward(state, ctx, flow.from, { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, ttl: initTtl(me), reply: false, ack: true, ...(flow.atcp || {}) });
+  return done({ ok: true, got: rp.data });
 }
 
 /**
@@ -91,7 +112,8 @@ function tcpClose(state, ctx, o) {
 
 /**
  * 長時間保持的連線（SSH / Telnet）結束。flow：{ from, to, src, sport, dst, dport } —— 有給的話 FIN 是真的封包（用戶端先送），
- * 路上看到 FIN 的設備把連線紀錄標成關閉中；沒有給（設備那一端因為閒置把登入切斷）就直接把這條連線的紀錄標成關閉中
+ * 路上看到 FIN 的設備把連線紀錄標成關閉中；沒有給（設備那一端因為閒置把登入切斷）就直接把這條連線的紀錄標成關閉中。
+ * flow.peerFirst（要有 flow.back）：對方先送 FIN（FTP 的資料連線：伺服器送完檔案就關）；flow.sent / flow.got：用戶端送了 / 收了多少位元組（序號接在資料後面）
  */
 export function closeFlow(state, cid, flow) {
   const mark = () => { for (const list of Object.values((state.dyn && state.dyn.ct) || {})) for (const e of list) if (e.cid === cid) { e.st = 'fin'; e.t = state.clock; } };
@@ -99,13 +121,23 @@ export function closeFlow(state, cid, flow) {
   const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid };
   // 第一個 FIN 走過去之後才知道對方看到的位址與埠（路上的 NAT 會改）
   const fwd = { src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, ttl: initTtl(state.devices[flow.from]) };
-  const fin = { proto: 'tcp', ...fwd, reply: false, ack: true, fin: true, seq: 1, ackno: 1 };
+  const sent = flow.sent || 0, got = flow.got || 0;
+  if (flow.peerFirst && flow.back) {
+    const bk = { ...flow.back, ttl: initTtl(state.devices[flow.to], flow.back.src) };
+    const p = forward(state, ctx, flow.to, { proto: 'tcp', ...bk, reply: true, ack: true, fin: true, seq: 1 + got, ackno: 1 + sent });
+    if (!p.ok || p.dev !== flow.from) return;
+    const q = forward(state, ctx, flow.from, { proto: 'tcp', ...fwd, reply: false, ack: true, fin: true, seq: 1 + sent, ackno: 2 + got });
+    if (!q.ok || q.dev !== flow.to) return;
+    forward(state, ctx, flow.to, { proto: 'tcp', ...bk, reply: true, ack: true, seq: 2 + got, ackno: 2 + sent });
+    return;
+  }
+  const fin = { proto: 'tcp', ...fwd, reply: false, ack: true, fin: true, seq: 1 + sent, ackno: 1 + got };
   const a = forward(state, ctx, flow.from, fin);
   if (!a.ok || a.dev !== flow.to) return;
-  const back = { proto: 'tcp', src: fin.dst, dst: fin.src, sport: fin.dport, dport: fin.sport, ttl: initTtl(state.devices[a.dev], fin.dst), reply: true, ack: true, fin: true, seq: 1, ackno: 2 };
+  const back = { proto: 'tcp', src: fin.dst, dst: fin.src, sport: fin.dport, dport: fin.sport, ttl: initTtl(state.devices[a.dev], fin.dst), reply: true, ack: true, fin: true, seq: 1 + got, ackno: 2 + sent };
   const b = forward(state, ctx, a.dev, back);
   if (!b.ok || b.dev !== flow.from) return;
-  forward(state, ctx, flow.from, { proto: 'tcp', ...fwd, reply: false, ack: true, seq: 2, ackno: 2 });
+  forward(state, ctx, flow.from, { proto: 'tcp', ...fwd, reply: false, ack: true, seq: 2 + sent, ackno: 2 + got });
 }
 
 /**
@@ -172,29 +204,36 @@ function bulkSend(state, ctx, o, mss) {
 /**
  * 在一條已經建立的 TCP 連線上傳一大筆資料（scp / sftp 的檔案內容）：先送一個小封包（要求），再送一個裝滿的資料區段（設了 DF）——
  * MTU 的問題（PMTUD 黑洞）到這一步才會出現。up：資料是用戶端送出去的（上傳），否則是對方送過來的（下載）。
- * flow: { cid, to, src, sport, dst, dport, data, echo, clamp（建立連線時路上的設備改過的 MSS：{ both, up, down }） }
+ * flow: { cid, to, src, sport, dst, dport, data, echo, clamp（建立連線時路上的設備改過的 MSS：{ both, up, down }）,
+ *         back（對方看到的這條連線：有給就不先送那個小封包 —— FTP 的資料連線上用戶端不用先開口）, mark（資料區段上多帶的欄位：{ ftpd } 讓擷取認得是 FTP-DATA）,
+ *         bytes（總共要傳多少位元組：比 MSS 小的話只有一個小區段，MTU 再小也過得去 —— 「小檔案可以，大檔案卡住」） }
  * 回傳 { ok, mss, reason, failDev, phase: 'request' | 'data' | 'reply', log, hops, l3 }
  */
 export function flowBulk(state, fromId, flow, up) {
   const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid: flow.cid };
   const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
-  const me = state.devices[fromId];
-  const pkt = { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, ttl: initTtl(me), reply: false, ack: true, data: flow.data || null };
-  const a = forward(state, ctx, fromId, pkt);
-  if (!a.ok) return done({ ok: false, reason: a.reason, failDev: a.dev, phase: 'request' });
-  if (a.dev !== flow.to) return done({ ok: false, reason: `封包被送到 ${state.devices[a.dev].name}，不是原本連線的那一台`, failDev: a.dev, phase: 'request' });
-  // pkt 走過去之後就是對方看到的位址與埠（路上的 NAT 會改）
-  const peer = state.devices[a.dev], rv = { src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport };
+  const me = state.devices[fromId], mark = flow.mark || {};
+  let rv = flow.back || null;
+  if (!rv) {
+    const pkt = { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, ttl: initTtl(me), reply: false, ack: true, data: flow.data || null };
+    const a = forward(state, ctx, fromId, pkt);
+    if (!a.ok) return done({ ok: false, reason: a.reason, failDev: a.dev, phase: 'request' });
+    if (a.dev !== flow.to) return done({ ok: false, reason: `封包被送到 ${state.devices[a.dev].name}，不是原本連線的那一台`, failDev: a.dev, phase: 'request' });
+    // pkt 走過去之後就是對方看到的位址與埠（路上的 NAT 會改）
+    rv = { src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport };
+  }
+  const peer = state.devices[flow.to];
   const myIf = me.ifaces.find((i) => i.rt && i.rt.ip === flow.src), peerIf = peer.ifaces.find((i) => i.rt && i.rt.ip === rv.src), c = flow.clamp || {};
   const mss = Math.min(ipMtu(state, me, myIf) - 40, ipMtu(state, peer, peerIf) - 40, c.both ?? Infinity, (up ? c.up : c.down) ?? Infinity);
-  const d = bulkSend(state, ctx, up ? { from: fromId, seg: { src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, reply: false } } : { from: a.dev, seg: { ...rv, reply: true } }, mss);
+  const first = flow.bytes > 0 && flow.bytes < mss ? flow.bytes : mss;
+  const d = bulkSend(state, ctx, up ? { from: fromId, seg: { src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, reply: false, ...mark } } : { from: flow.to, seg: { ...rv, reply: true, ...mark } }, first);
   if (!d.ok) return done({ ok: false, reason: d.reason, failDev: d.dev, phase: 'data' });
   if (up) {
     // 上傳：對方的確認要回得來
-    const b = forward(state, ctx, a.dev, { proto: 'tcp', ...rv, ttl: initTtl(peer, rv.src), reply: true, ack: true, data: flow.echo || null });
+    const b = forward(state, ctx, flow.to, { proto: 'tcp', ...rv, ttl: initTtl(peer, rv.src), reply: true, ack: true, data: flow.echo || null });
     if (!b.ok || b.dev !== fromId) return done({ ok: false, reason: '回程失敗：' + (b.ok ? `回應被送到 ${state.devices[b.dev].name}` : b.reason), failDev: b.dev, phase: 'reply' });
   }
-  return done({ ok: true, mss: d.mss });
+  return done({ ok: true, mss: first < mss ? mss : d.mss });
 }
 
 /** 訪客入口：還沒同意的 Wi-Fi 用戶端只能連入口網頁與認證前允許的位址 */
@@ -202,7 +241,7 @@ import { portalGate } from '../portal.js';
 function transactInner(state, fromId, spec) {
   // vsLater：負載平衡器沒有成員可以接 TCP 連線時，原因等它交握完、回 RST 的那一步才寫進追蹤紀錄
   // retx：這是重送的 SYN（connect 卡住時 Linux 照 1、3、7… 秒重送，engine/connjob.js）—— 路上有連線紀錄的設備不會多一筆
-  const ctx = { ct: {}, log: [], hops: [], l3: [], cid: spec.keep || null, vrf: spec.vrf || '', vrfDev: fromId, vsLater: spec.proto === 'tcp', ...(spec.retx ? { retx: true } : {}) };
+  const ctx = { ct: {}, log: [], hops: [], l3: [], cid: spec.keep || null, vrf: spec.vrf || '', vrfDev: fromId, vsLater: spec.proto === 'tcp', ...(spec.retx ? { retx: true } : {}), ...(spec.rel ? { rel: spec.rel } : {}) };
   const src = state.devices[fromId];
   // sport / srcIp：TCP / UDP 沒有成功的時候也回傳用了哪個來源位址與來源埠（重送的 SYN、tftp 重送的要求要用同一個埠）
   const done = (r) => ({ ...(ctx.sport != null ? { sport: ctx.sport, srcIp: ctx.srcIp } : {}), ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3, ...(ctx.deep ? { deep: ctx.deep } : {}), ...(ctx.wfBlock ? { wfBlock: ctx.wfBlock } : {}), ...(ctx.l7 ? { l7: true } : {}), ...(ctx.dnsf ? { dnsf: ctx.dnsf } : {}), ...(ctx.mailTag ? { mailTag: ctx.mailTag } : {}), ...(ctx.utm ? { utm: ctx.utm } : {}), ...(ctx.isp ? { isp: ctx.isp } : {}), ...(ctx.rttl != null ? { rttl: ctx.rttl } : {}) });
@@ -433,7 +472,8 @@ function transactInner(state, fromId, spec) {
     }
     // 要保持的連線（SSH）：建立的時候路上的設備把 MSS 改成多少，之後在這條連線上傳檔案（flowBulk）要照這個算
     const clamp = spec.keep && (ctx.mssClamp != null || ctx.mssUp != null || ctx.mssDown != null) ? { both: ctx.mssClamp, up: ctx.mssUp, down: ctx.mssDown } : null;
-    return done({ ok: true, responder: a.dev, srcIp, seenSrc, sport: sp, ...(mss ? { mss } : {}), ...(clamp ? { clamp } : {}) });
+    // back：對方看到的這條連線（路上的 NAT 改過之後的位址與埠）—— 對方先開口的時候（FTP 伺服器的回應、主動關閉）要從這一組位址送
+    return done({ ok: true, responder: a.dev, srcIp, seenSrc, sport: sp, ...(mss ? { mss } : {}), ...(clamp ? { clamp } : {}), ...(spec.keep ? { back: rv } : {}) });
   }
   ctx.log.push({ dev: fromId, kind: 'ok', text: '收到回應，連線成功' });
   return done({ ok: true, responder: a.dev, srcIp, seenSrc });
@@ -458,6 +498,15 @@ export function connErrno(r, fromId, v6 = false) {
   if ((u && u.code === 'H') || (mine && r.failCode === 'H')) return 'hostunreach';
   if (u && u.code === 'A') return v6 ? 'denied' : 'hostunreach';
   return 'timeout';
+}
+/**
+ * 這個結果是不是「connect() 還卡著」：SYN、或對方回的 SYN-ACK / RST 在路上不見了，用戶端什麼都沒收到。
+ * 自己就送不出去（沒有路由、問不到下一站的 MAC）、收到 RST 或 ICMP 錯誤訊息都是馬上知道；交握完成之後資料才卡住的不算
+ */
+export function connHangs(res, fromId, v6 = false) {
+  if (!res || res.ok || res.portal || res.dfLocal || res.sport == null) return false;
+  if (res.phase !== 'request' && res.phase !== 'reply') return false;
+  return connErrno(res, fromId, v6) === 'timeout';
 }
 /** errno 的文字（strerror） */
 export const CONN_ERR = { refused: 'Connection refused', netunreach: 'Network is unreachable', hostunreach: 'No route to host', denied: 'Permission denied', reset: 'Connection reset by peer', timeout: 'Connection timed out' };
