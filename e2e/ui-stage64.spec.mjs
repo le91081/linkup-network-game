@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://。兩種螢幕大小都跑
+// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -1399,4 +1399,53 @@ test('設備的 copy ftp://：debug ip ftp 印出控制連線上的每一句（�
   await expect(list.locator('.cap-row', { hasText: /Request: PORT 10,0,99,1,\d+,\d+/ }).first()).toBeVisible();
   await expect(list.locator('.cap-row', { hasText: /FTP Data: \d+ bytes \(PORT\) \(STOR rt-confg\)/ })).toHaveCount(1);
   expect(await scan(page, '#panel', '伺服器・封包擷取（設備的 FTP）')).toEqual([]);
+});
+
+test('FortiGate 的 SCP：不加 -O 是 subsystem request failed，沒開 admin-scp 是 501-Permission Denied；「管理」分頁打開之後抓 sys_config，用 fgt-restore-config 還原之後 FortiGate 馬上重新開機', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l124');
+  const pass = await page.evaluate(() => window.linkup.state.devices.fg.mgmt.pass);
+  await pick(page, 'pc1', '終端機');
+  // OpenSSH 9 的 scp 預設走 SFTP：FortiOS 沒有 SFTP 伺服器
+  await typeCmd(page, 'scp admin@192.168.1.1:sys_config fw.conf', 'yes', pass);
+  await expect(out(page)).toContainText('subsystem request failed on channel 0');
+  await expect(out(page)).toContainText('連 FortiGate 要加 -O 改用舊的 SCP 協定');
+  // 加了 -O：SCP 出廠是關的
+  await typeCmd(page, 'scp -O admin@192.168.1.1:sys_config fw.conf', pass);
+  await expect(out(page)).toContainText('501-Permission Denied');
+  await expect(out(page)).toContainText('config system global → set admin-scp enable → end');
+  // 「管理」分頁的開關和 CLI 的 set admin-scp enable 是同一個設定
+  await pick(page, 'fg', /^管理$/);
+  const sw = page.locator('#panel label.switch', { hasText: 'SCP（config system global 的 set admin-scp enable）' });
+  await expect(sw.locator('input')).not.toBeChecked();
+  await sw.click();
+  await expect(page.locator('#panel label.switch', { hasText: 'SCP（config system global 的 set admin-scp enable）' }).locator('input')).toBeChecked();
+  expect(await scan(page, '#panel', 'FortiGate・管理（SCP）')).toEqual([]);
+  await pick(page, 'fg', 'CLI');
+  await typeCmd(page, 'show system global');
+  await expect(out(page)).toContainText('set admin-scp enable');
+  // 抓設定檔：名字是固定的 sys_config
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'scp -O admin@192.168.1.1:sys_config fw.conf && head -n 3 fw.conf', pass);
+  await expect(out(page)).toContainText(/100% +\d+ +\d+[.]\d[KM]B\/s +00:00/);
+  await expect(out(page)).toContainText('config system global');
+  await expect(out(page)).toContainText('set admin-scp enable');
+  await typeCmd(page, 'scp -O admin@192.168.1.1:backup.conf .', pass);
+  await expect(out(page)).toContainText('scp: backup.conf: No such file or directory');
+  await expect(out(page)).toContainText('FortiGate 的 SCP 只認得幾個固定的名字');
+  // 不是設定檔：scp 這一端只知道傳完了，FortiGate 不會套用
+  await typeCmd(page, 'clear', 'scp -O corp-root-ca.crt admin@192.168.1.1:fgt-restore-config', pass);
+  await expect(out(page)).toContainText(/100% +1338/);
+  await expect(out(page)).toContainText('沒有套用，也沒有重新開機');
+  await expect(out(page)).toContainText('File check failed.');
+  // 還原：傳完就整份換掉、重新開機；開機完才連得上
+  await typeCmd(page, 'clear', 'scp -O fw.conf admin@192.168.1.1:fgt-restore-config', pass);
+  await expect(out(page)).toContainText('馬上重新開機（大約 70 秒）');
+  await typeCmd(page, 'ping -c 1 192.168.1.1');
+  await expect(out(page)).toContainText('ping: connect: Network is unreachable');
+  await tick(page, 80);
+  await typeCmd(page, 'clear', 'ping -c 1 192.168.1.1');
+  await expect(out(page)).toContainText('1 received');
+  expect(await page.evaluate(() => window.linkup.state.devices.fg.mgmt.adminScp)).toBe(true);
+  expect(await scan(page, '#panel', 'PC・終端機（scp 到 FortiGate）')).toEqual([]);
 });

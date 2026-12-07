@@ -212,14 +212,18 @@ function fg6Write(d, i, e) {
 
 const SEC = {
   'system global': {
-    single: true, fields: { hostname: 'q', admintimeout: 'b' },
+    single: true, fields: { hostname: 'q', admintimeout: 'b', 'admin-scp': 'b' },
     // admintimeout：管理者登入之後閒置幾分鐘自動登出（預設 5）
-    read: (d) => [{ key: '', f: { hostname: [d.name], ...(d.mgmt && +d.mgmt.adminTimeout > 0 && +d.mgmt.adminTimeout !== 5 ? { admintimeout: [String(d.mgmt.adminTimeout)] } : {}) } }],
+    // admin-scp：讓管理者用 scp 抓設定檔（sys_config）、還原設定（fgt-restore-config）、傳韌體（fgt-image）；預設 disable
+    read: (d) => [{ key: '', f: { hostname: [d.name], ...(d.mgmt && +d.mgmt.adminTimeout > 0 && +d.mgmt.adminTimeout !== 5 ? { admintimeout: [String(d.mgmt.adminTimeout)] } : {}),
+      ...(d.mgmt && d.mgmt.adminScp ? { 'admin-scp': ['enable'] } : {}) } }],
     write(d, key, f) {
-      const a = (f.admintimeout || [])[0];
+      const a = (f.admintimeout || [])[0], scp = (f['admin-scp'] || [])[0];
       if (a != null && (!/^\d+$/.test(a) || +a < 1 || +a > 480)) return ERR('admintimeout 必須是 1 – 480 分鐘（預設 5）');
+      if (scp != null && scp !== 'enable' && scp !== 'disable') return ERR('admin-scp 必須是 enable 或 disable');
       if (f.hostname && f.hostname.length) { d.name = f.hostname.join(' '); delete d.host; }
       if (d.mgmt) { if (a == null || +a === 5) delete d.mgmt.adminTimeout; else d.mgmt.adminTimeout = +a; }
+      if (d.mgmt) { if (scp === 'enable') d.mgmt.adminScp = true; else delete d.mgmt.adminScp; }
       return undefined;
     },
   },
@@ -1018,6 +1022,21 @@ function block(name, sec, entries, indent = '') {
 }
 const hasContent = (entries) => entries.some((e) => Object.values(e.f).some((v) => v && v.length) || Object.values(e.sub || {}).some((r) => r.length));
 
+/**
+ * 傳進來的韌體能不能用：是不是 FortiGate 的韌體、型號、檔案完整、升級路徑（execute restore image 與 scp 傳到 fgt-image 共用）。
+ * 回傳 { ok: true, img } 或 { ok: false, lines: [FortiOS 印的那一行, （中文的說明）] }
+ */
+export function fortiImageCheck(d, file, name) {
+  const img = file && file.img && IMAGES[file.img];
+  if (!img || file.kind !== 'image') return { ok: false, lines: ['Image validation failed: invalid image', `（${name} 不是 FortiGate 的韌體）`] };
+  if (img.platform !== PLATFORM[d.model]) return { ok: false, lines: [`Image validation failed: The image is for ${PLATFORM_NAME[img.platform]}`, `（這台是 ${PLATFORM_NAME[PLATFORM[d.model]]}，要用給它的韌體）`] };
+  if (file.md5 !== img.md5 || file.size !== img.size) return { ok: false, lines: ['Image validation failed: the image is corrupted', '（檔案大小或 MD5 和原廠公布的不一樣：下載不完整或被竄改過）'] };
+  ensureFlash(d);
+  const [a, b] = verOf(d.fw.ver), [x, y] = verOf(img.ver);
+  if (a === x && y - b > 2) return { ok: false, lines: [`Upgrade path check failed: ${d.fw.ver} → ${img.ver}`, `（FortiOS 每次只能往上升一個主要版本：${d.fw.ver} 要先升到 ${a}.${b + 2}.x，再升到 ${img.ver}。跳著升，設定檔的轉換會出問題）`] };
+  return { ok: true, img };
+}
+
 /** 整台設備的設定（show full-configuration） */
 export function fortiConfig(state, dev) {
   const o = [];
@@ -1415,17 +1434,10 @@ export function fortiSession(getDev, getState) {
             return { out: o, changed: true, reloaded: true, wait: r.secs, xfer: r.res };
           }
           // 韌體：檢查型號、檔案完整、升級路徑，通過之後重新開機換成新版本
-          const img = r.file.img && IMAGES[r.file.img];
           o.push(`Get image from ${proto} server OK.`, 'Verifying the integrity of the firmware image.');
-          if (!img || r.file.kind !== 'image') { o.push('Image validation failed: invalid image', `（${file} 不是 FortiGate 的韌體）`); return R({ wait: r.secs, xfer: r.res }); }
-          if (img.platform !== PLATFORM[d.model]) { o.push(`Image validation failed: The image is for ${PLATFORM_NAME[img.platform]}`, `（這台是 ${PLATFORM_NAME[PLATFORM[d.model]]}，要用給它的韌體）`); return R({ wait: r.secs, xfer: r.res }); }
-          if (r.file.md5 !== img.md5 || r.file.size !== img.size) { o.push('Image validation failed: the image is corrupted', '（檔案大小或 MD5 和原廠公布的不一樣：下載不完整或被竄改過）'); return R({ wait: r.secs, xfer: r.res }); }
-          ensureFlash(d);
-          const [a, b] = verOf(d.fw.ver), [x, y] = verOf(img.ver);
-          if (a === x && y - b > 2) {
-            o.push(`Upgrade path check failed: ${d.fw.ver} → ${img.ver}`, `（FortiOS 每次只能往上升一個主要版本：${d.fw.ver} 要先升到 ${a}.${b + 2}.x，再升到 ${img.ver}。跳著升，設定檔的轉換會出問題）`);
-            return R({ wait: r.secs, xfer: r.res });
-          }
+          const chk = fortiImageCheck(d, r.file, file);
+          if (!chk.ok) { o.push(...chk.lines); return R({ wait: r.secs, xfer: r.res }); }
+          const img = chk.img;
           d.fwNext = { image: r.file.img, ver: img.ver };
           markReboot(st(), d.id);
           o.push('Please wait for system to restart.', '', `（新的韌體 ${img.ver} 會在重新開機之後生效，大約 ${bootTime(d)} 秒）`);

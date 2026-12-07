@@ -9,7 +9,8 @@ import { remoteOpen } from './remote.js';
 import { iosSession, runningConfig, startupConfig, startupFromText } from './ios.js';
 import { configFile, ensureFlash, flashFree, fmtBytes, fsName, md5Of, transfer, writeRate } from './files.js';
 import { isNexus } from './mtu.js';
-import { deviceTime, logEvent } from './ops.js';
+import { bootTime, deviceTime, logEvent, markReboot } from './ops.js';
+import { fortiConfig, fortiFromText, fortiImageCheck } from './fortios.js';
 import { onBulk } from './wire.js';
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -109,12 +110,16 @@ export const remoteHome = (state, conn) => (conn.files ? `/home/${conn.user}` : 
  * 回傳 null（可以）或 { err, reason }：
  *   'subsystem'：對方沒有 SFTP 伺服器（subsystem request failed on channel 0）
  *   'disabled'：IOS 沒有 ip scp server enable（Administratively disabled.）；'priv'：IOS 的帳號不是權限等級 15（Privilege denied.）
- *   'nxexec'：NX-OS 沒有 feature scp-server；'exec'：這個模擬沒有做它的 SCP 伺服器（FortiGate）
+ *   'nxexec'：NX-OS 沒有 feature scp-server；'fgdenied'：FortiGate 沒有 set admin-scp enable（501-Permission Denied）
  */
 export function sshGate(state, conn, legacy) {
   const d = state.devices[conn.to];
   if (conn.files) return null;
-  if (d.kind === 'firewall') return { err: legacy ? 'exec' : 'subsystem', reason: `${d.name}（FortiGate）的 SCP 要另外打開（config system global 的 set admin-scp enable），而且只能抓設定檔；這個模擬沒有做` };
+  if (d.kind === 'firewall') {
+    // FortiOS 沒有 SFTP 伺服器，只有舊的 SCP 協定，而且預設是關的
+    if (!legacy) return { err: 'subsystem', reason: `${d.name}（FortiGate）沒有 SFTP 伺服器。OpenSSH 9 之後的 scp 預設走 SFTP 協定，連 FortiGate 要加 -O 改用舊的 SCP 協定（設備那邊還要 config system global 的 set admin-scp enable）` };
+    return d.mgmt && d.mgmt.adminScp ? null : { err: 'fgdenied', reason: `${d.name} 沒有開 SCP（出廠是關的）。在它的 CLI：config system global → set admin-scp enable → end（「管理」分頁也有開關）` };
+  }
   if (isNexus(d)) {
     const f = d.features || {};
     if (legacy) return f['scp-server'] ? null : { err: 'nxexec', reason: `${d.name} 沒有開 SCP 伺服器：設定模式下 feature scp-server` };
@@ -134,10 +139,13 @@ function storeOf(d, conn) {
 }
 /**
  * 對方那邊的路徑指的是什麼：{ kind: 'file', name }、{ kind: 'dir' }（登入之後的那個目錄）、
- * IOS 的 { kind: 'run' }（running-config）與 { kind: 'start' }（startup-config），或 null（沒有這個路徑）
+ * IOS 的 { kind: 'run' }（running-config）與 { kind: 'start' }（startup-config），
+ * FortiGate 的 { kind: 'fgcfg', name }（sys_config / fgt-config：整份設定）、{ kind: 'fgrestore' }（fgt-restore-config）、{ kind: 'fgimage' }（fgt-image），或 null（沒有這個路徑）
  */
 function locOf(d, conn, p) {
   let s = String(p ?? '').trim();
+  // FortiGate 沒有檔案系統可以逛：SCP 只認得這幾個固定的名字
+  if (d.kind === 'firewall') return s === 'sys_config' || s === 'fgt-config' ? { kind: 'fgcfg', name: s } : s === 'fgt-restore-config' ? { kind: 'fgrestore' } : s === 'fgt-image' ? { kind: 'fgimage' } : null;
   if (conn.files) {
     const abs = '/home/' + conn.user;
     if (s === '~' || s === abs) s = '.';
@@ -197,7 +205,8 @@ function mergeRunning(state, d, conn, lines) {
 /**
  * 在登入好的 SSH 連線上傳一個檔案。
  * o = { dir: 'get' | 'put', path（對方那邊的路徑）, file（put：本機的檔案）, base（put：本機的檔名，對方沒有寫檔名的時候用）, legacy（scp -O） }
- * 回傳 { ok, res（傳檔案的那一趟，給動畫用）, secs, bytes, rate（位元組 / 秒）, file（get 到的檔案）, name（對方那邊的檔名）, where（最慢的一段）, bad（合併設定時失敗的行數） }
+ * 回傳 { ok, res（傳檔案的那一趟，給動畫用）, secs, bytes, rate（位元組 / 秒）, file（get 到的檔案）, name（對方那邊的檔名）, where（最慢的一段）, bad（合併設定時失敗的行數）,
+ *        fg（傳到 FortiGate 的 fgt-restore-config / fgt-image：傳完之後交給 fgScpDone 檢查、套用、重新開機） }
  * 或 { ok: false, err, reason, res }。err 除了 sshGate 的那幾種，還有：
  *   'nofile'（沒有這個檔案或路徑）、'notfile'（那是目錄）、'nospace'（flash 放不下）、'notcfg'（傳到 running-config / startup-config 的不是設定檔）、
  *   'stall'（連線還在，檔案的內容卻過不去：PMTUD 黑洞、路上的設備把這條連線忘了）
@@ -208,11 +217,14 @@ export function sshXfer(state, conn, o) {
   const g = sshGate(state, conn, !!o.legacy);
   if (g) return fail(g.err, g.reason);
   const loc = locOf(d, conn, o.path), files = storeOf(d, conn);
-  if (!loc) return fail('nofile', `${d.name} 上沒有 ${o.path} 這個路徑${conn.files ? `（登入之後只有 /home/${conn.user} 這一個目錄）` : ''}`);
-  let file, name, commit = null;
+  const FG_NAMES = 'FortiGate 的 SCP 只認得幾個固定的名字：sys_config（或 fgt-config）是下載整份設定，fgt-restore-config 是上傳設定檔來還原，fgt-image 是上傳韌體';
+  if (!loc) return fail('nofile', d.kind === 'firewall' ? `${d.name} 上沒有 ${o.path}。${FG_NAMES}` : `${d.name} 上沒有 ${o.path} 這個路徑${conn.files ? `（登入之後只有 /home/${conn.user} 這一個目錄）` : ''}`);
+  let file, name, commit = null, fg = null;
   if (!up) {
     if (loc.kind === 'dir') return fail('notfile', '那是目錄，不是檔案');
-    if (loc.kind === 'run') { file = configFile(cfgBody(runningConfig(state, d)), state.clock); name = 'running-config'; }
+    if (loc.kind === 'fgrestore' || loc.kind === 'fgimage') return fail('nofile', `${o.path} 是上傳用的名字，不能下載。${FG_NAMES}`);
+    if (loc.kind === 'fgcfg') { file = configFile(fortiConfig(state, d), state.clock); name = loc.name; }
+    else if (loc.kind === 'run') { file = configFile(cfgBody(runningConfig(state, d)), state.clock); name = 'running-config'; }
     else if (loc.kind === 'start') {
       const s = startupConfig(state, d);
       if (!s) return fail('nofile', `${d.name} 還沒有 startup-config（沒有存過檔）`);
@@ -223,7 +235,12 @@ export function sshXfer(state, conn, o) {
     }
   } else {
     file = o.file;
-    if (loc.kind === 'run' || loc.kind === 'start') {
+    if (loc.kind === 'fgcfg') return fail('nofile', `${loc.name} 只能下載。${FG_NAMES}`);
+    if (loc.kind === 'fgrestore' || loc.kind === 'fgimage') {
+      // 設備收完才看內容：設定檔 / 韌體對不對由 fgScpDone 檢查
+      name = loc.kind === 'fgrestore' ? 'fgt-restore-config' : 'fgt-image';
+      fg = { kind: loc.kind === 'fgrestore' ? 'restore' : 'image', file: clone(file), base: o.base };
+    } else if (loc.kind === 'run' || loc.kind === 'start') {
       name = loc.kind === 'run' ? 'running-config' : 'startup-config';
       if (file.kind !== 'config' || !file.lines) return fail('notcfg', `${o.base} 不是設定檔，不能放進 ${name}`);
       commit = loc.kind === 'start' ? () => startupFromText(state, d, file.lines).length : () => mergeRunning(state, d, conn, file.lines);
@@ -248,7 +265,28 @@ export function sshXfer(state, conn, o) {
   const secs = Math.max(0.02, bytes / cap);
   onBulk(state, up ? b.hops : b.hops.filter((h) => h.reply).map((h) => ({ ...h, reply: false })), (bytes * 8) / secs / 1e6, secs, m.retr);
   const bad = commit ? commit() : 0;
-  return { ok: true, res: b, secs, bytes, rate: Math.round(bytes / secs), file: up ? null : clone(file), name, where: m.where, bad };
+  return { ok: true, res: b, secs, bytes, rate: Math.round(bytes / secs), file: up ? null : clone(file), name, where: m.where, bad, ...(fg ? { fg } : {}) };
+}
+
+/**
+ * scp 傳到 FortiGate 的檔案傳完了（傳檔案花的時間已經過了）：設備檢查內容，通過就套用，然後馬上重新開機。
+ * fg 是 sshXfer 回傳的 { kind: 'restore' | 'image', file, base }。
+ * 回傳 { applied, boot（重新開機大約幾秒）, bad（設定檔裡沒辦法套用的行數）, ver（新的韌體版本）, lines（沒有套用：FortiOS 的檢查結果與說明） }
+ */
+export function fgScpDone(state, conn, fg) {
+  const d = state.devices[conn.to];
+  if (!d || d.kind !== 'firewall' || !fg) return { applied: false, lines: [] };
+  if (fg.kind === 'restore') {
+    if (fg.file.kind !== 'config' || !fg.file.lines) return { applied: false, lines: ['File check failed.', `（${fg.base} 不是設定檔：${d.name} 收下來之後沒有套用，也不會重新開機）`] };
+    const bad = fortiFromText(state, d, fg.file.lines);
+    markReboot(state, d.id);
+    return { applied: true, bad, boot: bootTime(d) };
+  }
+  const chk = fortiImageCheck(d, fg.file, fg.base);
+  if (!chk.ok) return { applied: false, lines: chk.lines };
+  d.fwNext = { image: fg.file.img, ver: chk.img.ver };
+  markReboot(state, d.id);
+  return { applied: true, ver: chk.img.ver, boot: bootTime(d) };
 }
 
 // ───────────────────────── tftp（tftp-hpa） ─────────────────────────

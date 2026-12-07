@@ -117,6 +117,7 @@
 | `vpn ipsec phase1-interface` / `phase2-interface` | 站對站 IPsec：`ike-version 1 | 2`、提案可以列好幾組，第二階段預設開啟 PFS；`keylife` / `keylifeseconds`（金鑰壽命）、`dpd`（對端失聯偵測）；IKEv2 可以用 `psksecret-remote` 讓兩個方向用不同的金鑰 |
 | `system session-ttl` | TCP 連線可以閒置多久 |
 | `system global` 的 `admintimeout` | 管理者登入之後閒置幾分鐘自動登出 |
+| `system global` 的 `admin-scp` | `enable` 之後電腦可以用 `scp -O` 抓設定檔（`sys_config`）、還原設定（`fgt-restore-config`）、傳韌體（`fgt-image`）；預設 `disable` |
 | `vpn ssl settings` / `vpn ssl web portal`、`user local` / `user group` | 遠端存取的 SSL-VPN |
 | `router static` | 靜態路由；用指令建立的通道要有一筆 `set device "<通道>"` 的路由才會導流量 |
 | `system global`、`system admin`、`system ntp`（`config ntpserver` 可以寫好幾台，`authentication enable`、`key-id`、`key`）、`log syslogd setting` | 主機名稱與管理設定 |
@@ -124,7 +125,7 @@
 
 查看狀態：`get system status`、`get system interface`、`get router info routing-table all`、`get vpn ipsec tunnel summary`、`diagnose vpn tunnel list`、`diagnose vpn ike gateway list`、`diagnose sys session list`、`diagnose sys session clear`、`diagnose sys ntp status`、`execute log display`、`execute date`、`execute time`、`execute ping`、`execute traceroute <位址>`（UDP 的探測封包，最多 32 站）、`execute ping6 <IPv6 位址>`、`execute tracert6 <IPv6 位址>`、`execute reboot`、`get system info admin status`、`diagnose hardware deviceinfo nic <埠>`。
 
-備份與升級：`execute backup config tftp <檔名> <伺服器>`、`execute backup config ftp <檔名> <伺服器> <帳號> <密碼>`、`execute restore config tftp …`（整份換掉，然後重新開機）、`execute restore image tftp <檔名> <伺服器>`（會檢查機型、MD5 與升級路徑）。
+備份與升級：`execute backup config tftp <檔名> <伺服器>`、`execute backup config ftp <檔名> <伺服器> <帳號> <密碼>`、`execute restore config tftp …`（整份換掉，然後重新開機）、`execute restore image tftp <檔名> <伺服器>`（會檢查機型、MD5 與升級路徑）。開了 `admin-scp` 之後也可以從電腦上做：`scp -O admin@<FortiGate>:sys_config fw.conf`、`scp -O fw.conf admin@<FortiGate>:fgt-restore-config`、`scp -O <韌體> admin@<FortiGate>:fgt-image`（後兩個傳完就重新開機）。
 
 排除故障：`diagnose sniffer packet <介面|any> '<篩選條件>' [詳細程度] [數量]`（篩選條件用 tcpdump 的寫法：`host`、`net`、`port`、`icmp`、`tcp`、`arp`，用 `and` / `or` / `not` 組合）；`diagnose debug flow filter addr <IP>`、`diagnose debug flow trace start <數量>`、`diagnose debug enable` 會逐步印出封包在防火牆裡經過的每一關（收到封包、找路由、符合哪一條政策、NAT、進 VPN）。
 

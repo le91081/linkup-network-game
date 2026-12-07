@@ -12704,7 +12704,7 @@ console.log('\n主機的 scp / sftp / tftp：家目錄的檔案、走 SSH 傳檔
     ok(op.a.ok && op.a.priv === 1 && !deny.ok && deny.err === 'priv' && /權限等級 15/.test(deny.reason), '權限等級 1 的帳號登得進去，SCP 卻是 Privilege denied.（要權限等級 15）');
   }
 
-  // ── NX-OS：feature scp-server 是舊的 SCP 協定，feature sftp-server 才是 SFTP；FortiGate 沒有做 ──
+  // ── NX-OS：feature scp-server 是舊的 SCP 協定，feature sftp-server 才是 SFTP ──
   {
     const s = level('l159', true), leaf = mkCli(s)('leaf');
     leaf('enable');
@@ -12718,9 +12718,43 @@ console.log('\n主機的 scp / sftp / tftp：家目錄的檔案、走 SSH 傳檔
     ok(X.sshGate(s, c.conn, false) === null && put.ok && put.name === 'leaf.cfg' && get.ok && get.bytes === 900 && X.sshList(s, c.conn).rows.some((x) => x.name === 'leaf.cfg') && !rc.ok && rc.err === 'nofile',
       'feature sftp-server：sftp 與不加 -O 的 scp 可以用了，檔案放在 bootflash（NX-OS 沒有 running-config 這個路徑）');
     remoteClose(s, c.conn);
-    const s2 = level('l124', true), f = login(s2, 'pc1', '192.168.1.1', 'admin', s2.devices.fg.mgmt.pass);
-    ok(f.c.ok && f.c.kind === 'forti' && f.a.ok && X.sshGate(s2, f.c.conn, false).err === 'subsystem' && X.sshGate(s2, f.c.conn, true).err === 'exec', 'FortiGate：SSH 登得進去，但這個模擬沒有做它的 SCP（admin-scp）');
-    remoteClose(s2, f.c.conn);
+    // ── FortiGate：SCP 出廠是關的（config system global 的 admin-scp），沒有 SFTP；只認得 sys_config / fgt-config、fgt-restore-config、fgt-image ──
+    {
+      const { fortiSession, fortiConfig } = await import('../src/engine/fortios.js'), { IMAGES } = await import('../src/engine/files.js');
+      const s2 = level('l124', true), fg = s2.devices.fg, S2 = fortiSession(() => s2.devices.fg, () => s2), fcli = (...l) => l.flatMap((x) => S2.exec(x).out).join('\n');
+      const f = login(s2, 'pc1', '192.168.1.1', 'admin', fg.mgmt.pass), conn = f.c.conn, sc = (dir, path, more) => X.sshXfer(s2, conn, { dir, path, legacy: true, ...(more || {}) });
+      ok(f.c.ok && f.c.kind === 'forti' && f.a.ok && X.sshGate(s2, conn, false).err === 'subsystem' && X.sshGate(s2, conn, true).err === 'fgdenied' && sc('get', 'sys_config').err === 'fgdenied' && !/admin-scp/.test(fcli('show system global')),
+        'FortiGate：SSH 登得進去，SCP 出廠是關的（scp -O 是 501-Permission Denied）；沒有 SFTP 伺服器，不加 -O 是 subsystem request failed');
+      const on = fcli('config system global', 'set admin-scp enable', 'end', 'show system global'), wrong = fcli('config system global', 'set admin-scp maybe', 'end');
+      ok(/^ {4}set admin-scp enable$/m.test(on) && fg.mgmt.adminScp === true && X.sshGate(s2, conn, true) === null && X.sshGate(s2, conn, false).err === 'subsystem' && !X.sshList(s2, conn).ok && /enable 或 disable/.test(wrong) && fg.mgmt.adminScp === true,
+        'set admin-scp enable：舊的 SCP 協定（scp -O）可以用了，設定裡多一行；SFTP 還是沒有');
+      const g = sc('get', 'sys_config'), g2 = sc('get', 'fgt-config'), no = sc('get', 'foo.conf'), upOnly = sc('get', 'fgt-image');
+      ok(g.ok && g.name === 'sys_config' && g.file.kind === 'config' && g.file.lines.join('\n') === fortiConfig(s2, fg).join('\n') && g.bytes === g.file.size && g2.ok && g2.name === 'fgt-config' && g2.bytes === g.bytes
+        && !no.ok && no.err === 'nofile' && /sys_config（或 fgt-config）/.test(no.reason) && !upOnly.ok && upOnly.err === 'nofile',
+      '下載 sys_config（fgt-config 也可以）：拿到整份設定；別的名字都沒有 —— FortiGate 沒有檔案系統可以逛');
+      // 還原：上傳到 fgt-restore-config。設備收完才看內容
+      const junk = sc('put', 'fgt-restore-config', { file: { size: 4096, md5: 'j', kind: 'other' }, base: 'notes.txt' }), jd = X.fgScpDone(s2, conn, junk.fg), ro = sc('put', 'sys_config', { file: g.file, base: 'fw.conf' });
+      ok(junk.ok && junk.name === 'fgt-restore-config' && junk.fg.kind === 'restore' && !jd.applied && jd.lines[0] === 'File check failed.' && !(s2.dyn.clk.fg || {}).reload && !ro.ok && ro.err === 'nofile',
+        '上傳到 fgt-restore-config 的不是設定檔：scp 那一端看到的是傳完了，FortiGate 收下來之後沒有套用、也沒有重新開機；sys_config 不能上傳');
+      const edited = { ...g.file, lines: g.file.lines.map((l) => (/^ {4}set hostname /.test(l) ? '    set hostname "FW-HQ"' : l)) };
+      const put = sc('put', 'fgt-restore-config', { file: edited, base: 'fw.conf' }), before = fg.name, done = X.fgScpDone(s2, conn, put.fg);
+      ok(put.ok && put.bytes === edited.size && before !== 'FW-HQ' && done.applied && done.bad === 0 && done.boot === 70 && fg.name === 'FW-HQ' && s2.dyn.clk.fg.reload === true && fg.mgmt.adminScp === true,
+        '上傳改過的設定檔：傳完之後整份換掉（主機名稱變了），馬上重新開機（大約 70 秒）');
+      // 韌體：上傳到 fgt-image。型號、完整性、升級路徑都要過
+      const s3 = level('l124', true), fg3 = s3.devices.fg, img = (n, more) => ({ size: IMAGES[n].size, md5: IMAGES[n].md5, kind: 'image', img: n, t: -1, ...(more || {}) });
+      fg3.mgmt.adminScp = true;
+      const f3 = login(s3, 'pc1', '192.168.1.1', 'admin', fg3.mgmt.pass), c3 = f3.c.conn, V72 = 'FGT_60F-v7.2.10.M-build1706-FORTINET.out', up = (file, base) => X.sshXfer(s3, c3, { dir: 'put', path: 'fgt-image', legacy: true, file, base });
+      const w = up(img('FGT_100F-v7.4.7.F-build2731-FORTINET.out'), 'fg100.out'), wd = X.fgScpDone(s3, c3, w.fg), br = up(img(V72, { md5: 'broken' }), V72), bd = X.fgScpDone(s3, c3, br.fg);
+      const tx = up({ size: 300, md5: 't', kind: 'other' }, 'readme.txt'), td = X.fgScpDone(s3, c3, tx.fg);
+      ok(w.ok && !wd.applied && /^Image validation failed: The image is for /.test(wd.lines[0]) && br.ok && !bd.applied && bd.lines[0] === 'Image validation failed: the image is corrupted' && tx.ok && !td.applied && td.lines[0] === 'Image validation failed: invalid image'
+        && !fg3.fwNext && !(s3.dyn.clk.fg || {}).reload,
+      '上傳到 fgt-image：別的型號的韌體、壞掉的檔案、不是韌體的檔案都傳得完，FortiGate 檢查之後不收');
+      const good = up(img(V72), V72), gd = X.fgScpDone(s3, c3, good.fg);
+      ok(good.ok && good.name === 'fgt-image' && good.bytes === IMAGES[V72].size && good.secs > 0.5 && gd.applied && gd.ver === '7.2.10' && fg3.fwNext.ver === '7.2.10' && s3.dyn.clk.fg.reload === true,
+        `　對的韌體（${Math.round(IMAGES[V72].size / 1048576)} MB，傳了 ${good.secs.toFixed(1)} 秒）：檢查通過，重新開機之後換成 7.2.10`);
+      fcli('config system global', 'unset admin-scp', 'end');
+      ok(!fg.mgmt.adminScp && !/admin-scp/.test(fcli('show system global')) && X.sshGate(s2, conn, true).err === 'fgdenied', 'unset admin-scp：又關起來了');
+    }
   }
 
   // ── 18-4：路上的 MTU 變小又收不到 ICMP —— 登入沒問題，檔案的內容卡住 ──

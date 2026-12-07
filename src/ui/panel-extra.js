@@ -609,6 +609,8 @@ export function mgmtTab(ctx, body) {
         toggle(ctx, ...bind(m, 'telnet'), 'Telnet（TCP 23，帳號密碼明文傳送）'),
         toggle(ctx, ...bind(m, 'http'), 'HTTP 管理頁面（TCP 80，明文傳送）')),
     field('允許管理的來源', inp(ctx, ...bind(m, 'allow'), { ph: '留空＝任何位址都能連，例如 10.0.99.0/24', check: isCidrList })),
+    // FortiGate 的 SCP：電腦上用 scp -O 抓設定檔（sys_config）、還原（fgt-restore-config）、傳韌體（fgt-image）；出廠是關的
+    fw && h('div', { class: 'toggles' }, toggle(ctx, () => !!m.adminScp, (on) => { if (on) m.adminScp = true; else delete m.adminScp; }, 'SCP（config system global 的 set admin-scp enable）')),
     ctx.live(() => {
       const w = [];
       if (!fw && m.telnet) w.push('Telnet 是明文協定，應該關閉。');

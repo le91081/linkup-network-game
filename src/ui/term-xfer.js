@@ -6,7 +6,7 @@ import { remoteLogin, remoteClose, remoteBusy, remoteSend } from '../engine/remo
 import { md5Of } from '../engine/files.js';
 import {
   HOME_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileStamp, humanSize,
-  sshOpen, sshGate, sshList, sshRemove, sshXfer, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
+  sshOpen, sshGate, sshList, sshRemove, sshXfer, fgScpDone, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
 } from '../engine/hostxfer.js';
 import { ftpTool, FTP_HELP } from './term-ftp.js';
 
@@ -301,7 +301,7 @@ export function xferTools(env) {
       else if (r.err === 'disabled') print('Administratively disabled.', 'bad');
       else if (r.err === 'priv') print('Privilege denied.', 'bad');
       else if (r.err === 'nxexec') { print(`Syntax error while parsing 'scp ${dir === 'get' ? '-f' : '-t'} ${rpath}'`, 'bad'); print('', 'bad'); print('Cmd exec error.', 'bad'); }
-      else if (r.err === 'exec') print('lost connection', 'bad');
+      else if (r.err === 'fgdenied') print('501-Permission Denied', 'bad');
       else if (r.err === 'notfile') print(legacy ? `scp: ${rpath}: not a regular file` : `scp: download "${rpath}": not a regular file`, 'bad');
       else if (r.err === 'nospace') print(`scp: ${rpath}: No space left on device`, 'bad');
       else if (r.err === 'notcfg') print(`scp: ${rpath}: Invalid argument`, 'bad');
@@ -317,6 +317,13 @@ export function xferTools(env) {
     if (dir === 'put' && r.name === 'startup-config') hint(`${x.host} 的 startup-config 換成這份檔案了：reload 之後才會生效${r.bad ? `；有 ${r.bad} 行看不懂` : ''}`);
     spend(r.secs, x.conn);
     if (key) homePut(st(), dev(), key, r.file); // 檔案的時間是傳完的那一刻
+    // FortiGate：收完才檢查內容，通過就套用、馬上重新開機（scp 這一端只知道檔案傳完了）
+    if (r.fg) {
+      const done = fgScpDone(st(), x.conn, r.fg);
+      if (!done.applied) hint(`scp 這一端只知道檔案傳完了；${x.host} 收下來之後沒有套用，也沒有重新開機 —— ${done.lines.join(' ')}`);
+      else if (r.fg.kind === 'restore') hint(`${x.host} 收完設定檔就整份換掉，馬上重新開機（大約 ${done.boot} 秒）${done.bad ? `；有 ${done.bad} 行沒有辦法套用` : ''}。開機完才連得上`);
+      else hint(`${x.host} 收完韌體、檢查通過，馬上重新開機換成 ${done.ver}（大約 ${done.boot} 秒）。開機完用 get system status 確認版本`);
+    }
     bye();
   }
 
