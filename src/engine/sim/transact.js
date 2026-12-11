@@ -7,6 +7,7 @@ import { dropCode, forward, isLocal, mutedWhy, noRouteReason, pktDesc, portUnrea
 import { debugOf } from '../wire.js';
 import { debugLog } from '../ops.js';
 import { lookupRoute } from './l3.js';
+import { closeFlow6, flowBulk6, flowPush6, flowSend6 } from '../sim6.js';
 
 let pktSeq = 0;
 
@@ -51,6 +52,7 @@ function liveSessions(state) {
  * 回傳的 heard 是對方實際收到的內容，got 是回應到這裡時的內容
  */
 export function flowSend(state, fromId, flow) {
+  if (typeof flow.dst === 'bigint') return flowSend6(state, fromId, flow); // IPv6 的連線（ssh、sftp、ftp 連 IPv6 的位址）
   const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid: flow.cid };
   const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
   const pkt = { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, ttl: initTtl(state.devices[fromId]), reply: false, ack: true, data: flow.data || null, ...(flow.tcp || {}) };
@@ -71,6 +73,7 @@ export function flowSend(state, fromId, flow) {
  * 回傳的 got 是資料到這裡時的內容
  */
 export function flowPush(state, flow) {
+  if (typeof flow.dst === 'bigint') return flowPush6(state, flow);
   const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid: flow.cid };
   const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
   const peer = state.devices[flow.to], me = state.devices[flow.from];
@@ -116,6 +119,7 @@ function tcpClose(state, ctx, o) {
  * flow.peerFirst（要有 flow.back）：對方先送 FIN（FTP 的資料連線：伺服器送完檔案就關）；flow.sent / flow.got：用戶端送了 / 收了多少位元組（序號接在資料後面）
  */
 export function closeFlow(state, cid, flow) {
+  if (flow && typeof flow.dst === 'bigint') { if (!QUIET) closeFlow6(state, flow); return; } // IPv6：路上的設備不記連線，只有 FIN 封包
   const mark = () => { for (const list of Object.values((state.dyn && state.dyn.ct) || {})) for (const e of list) if (e.cid === cid) { e.st = 'fin'; e.t = state.clock; } };
   if (!flow || QUIET || !state.devices[flow.from] || !state.devices[flow.to]) return mark();
   const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid };
@@ -210,6 +214,7 @@ function bulkSend(state, ctx, o, mss) {
  * 回傳 { ok, mss, reason, failDev, phase: 'request' | 'data' | 'reply', log, hops, l3 }
  */
 export function flowBulk(state, fromId, flow, up) {
+  if (typeof flow.dst === 'bigint') return flowBulk6(state, fromId, flow, up);
   const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid: flow.cid };
   const done = (r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
   const me = state.devices[fromId], mark = flow.mark || {};

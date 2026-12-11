@@ -13,6 +13,8 @@ import { isScp } from './files.js';
 /** aaa new-model：vty 的登入交給方法清單（見 aaa.js） */
 const aaaOn = (d) => isIos(d) && !!(d.aaa && d.aaa.on);
 import { fmtIp } from './ip.js';
+import { fmtIp6 } from './ip6.js';
+import { transact6 } from './sim6.js';
 
 const PORT = { ssh: 22, telnet: 23 };
 const MAX_TRIES = 3;
@@ -98,10 +100,13 @@ export function remoteOpen(state, fromId, proto, ip, user, extra, opt) {
   const dport = PORT[proto];
   const cid = 'c' + (state.dyn.cseq = (state.dyn.cseq || 0) + 1);
   // extra：{ sport, retx, retxBack } —— connect 卡住之後重送的 SYN（engine/connjob.js）
-  const res = transact(state, fromId, { proto: 'tcp', dst: ip, dport, keep: cid, ...(extra || {}) });
+  // ip 是 BigInt：IPv6 的連線（ssh admin@2001:db8::1）。IPv6 沒有 NAT，對方看到的來源就是自己選的來源位址
+  const v6 = typeof ip === 'bigint';
+  const res = v6 ? transact6(state, fromId, ip, { proto: 'tcp', dport, keep: cid, ...(extra || {}) }) : transact(state, fromId, { proto: 'tcp', dst: ip, dport, keep: cid, ...(extra || {}) });
   if (!res.ok) return { ok: false, res, reason: res.reason };
   const d = state.devices[res.responder];
-  const conn = { cid, from: fromId, to: d.id, proto, ip, user: user || '', src: res.srcIp, sport: res.sport, dport, seen: fmtIp(res.seenSrc ?? res.srcIp), tries: 0, authed: false, ...(res.clamp ? { clamp: res.clamp } : {}) };
+  const conn = { cid, from: fromId, to: d.id, proto, ip, user: user || '', src: res.srcIp, sport: res.sport, dport, seen: v6 ? fmtIp6(res.srcIp) : fmtIp(res.seenSrc ?? res.srcIp), tries: 0, authed: false,
+    ...(res.clamp ? { clamp: res.clamp } : {}), ...(v6 ? { v6: true, mss6: res.mss6 } : {}) };
   if (opt && opt.files && !d.mgmt && (d.kind === 'host' || d.kind === 'server')) { conn.files = true; return { ok: true, res, conn, kind: 'files', key: hostKey(d), auth: 'local' }; }
   const kind = isIos(d) ? 'ios' : d.kind === 'firewall' ? 'forti' : null;
   if (!d.mgmt || !kind) { closeFlow(state, cid, ends(conn)); return { ok: false, res, reason: `${d.name} 接受了連線，但這個模擬沒有它的命令列可以登入`, refused: true }; }

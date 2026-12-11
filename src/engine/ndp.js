@@ -50,7 +50,16 @@ const naFrame = (smac, target, dmac, dst, router) => v6f('icmp6', smac, dmac, ta
  * IPv6 封包的大小（含 40 位元組的標頭）。沒有指定的話：ping 帶 56 位元組的資料；TCP 的 SYN / SYN-ACK 帶著選項（MSS、SACK、Window scale），
  * 之後的 ACK 與 RST 只有標頭；ICMPv6 的錯誤訊息是 8 個位元組的標頭加上原本的封包
  */
-export const len6 = (p) => p.len || (p.err ? 48 + (p.err.orig.len || 104) : p.proto === 'icmp' ? 104 : p.proto === 'tcp' ? (p.ack || p.rst ? 60 : 72) : p.sport === 53 || p.dport === 53 ? 88 : 96);
+export const len6 = (p) => p.len || (p.err ? 48 + (p.err.orig.len || 104) : p.proto === 'icmp' ? 104 : p.proto === 'tcp' ? (p.ack || p.rst ? 60 + tcpData6(p.data) : 72) : p.sport === 53 || p.dport === 53 ? 88 : 96);
+/**
+ * 保持著的連線上一個區段帶的資料有多少位元組（和 IPv4 的 wire.js frameLen 一樣大）：FTP 的指令、回應、目錄清單是一行一行的文字（每行 CRLF），
+ * 加密的 SSH 封包是固定的大小（輸出畫面 524、一般 44）
+ */
+const tcpData6 = (d) => {
+  if (!d) return 0;
+  if (d.req != null || d.rsp != null || d.kind === 'ftpdata') return String(d.req ?? d.rsp ?? d.text ?? '').split('\n').join('\r\n').length + 2;
+  return d.kind === 'out' ? 524 : 44;
+};
 
 export function dataFrame6(pkt, smac, dmac) {
   const base = { v6: true, smac, dmac, src6: fmtIp6(pkt.src), dst6: fmtIp6(pkt.dst), hl: pkt.hl, reply: !!pkt.reply, len: len6(pkt) };
@@ -58,8 +67,10 @@ export function dataFrame6(pkt, smac, dmac) {
   if (pkt.err) return { ...base, proto: 'icmp6', icmp6: { type: pkt.err.type, code: pkt.err.code, ...(pkt.err.mtu ? { mtu: pkt.err.mtu } : {}), orig: pkt.err.orig } };
   if (pkt.proto === 'icmp') return { ...base, proto: 'icmp6', icmp6: { type: pkt.reply ? 'reply' : 'echo', id: pkt.id || 1, seq: pkt.seq || 1 } };
   // TCP：SYN / SYN-ACK 帶著 MSS（路上的 ipv6 tcp adjust-mss 會把它改小）；交握之後的封包都有 ACK，bulk 是裝滿的資料區段
-  if (pkt.proto === 'tcp') return { ...base, proto: 'tcp', sport: pkt.sport, dport: pkt.dport, ...(pkt.rst ? { rst: true } : pkt.ack ? { ack: true } : { mss: pkt.mss || 1440 }), ...(pkt.fin ? { fin: true } : {}), ...(pkt.retx ? { retx: pkt.retx } : {}), ...(pkt.tseq != null ? { seq: pkt.tseq, ackno: pkt.tack } : {}), ...(pkt.bulk ? { bulk: true } : {}) };
-  return { ...base, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport };
+  if (pkt.proto === 'tcp') return { ...base, proto: 'tcp', sport: pkt.sport, dport: pkt.dport, ...(pkt.rst ? { rst: true } : pkt.ack ? { ack: true } : { mss: pkt.mss || 1440 }), ...(pkt.fin ? { fin: true } : {}), ...(pkt.retx ? { retx: pkt.retx } : {}), ...(pkt.tseq != null ? { seq: pkt.tseq, ackno: pkt.tack } : pkt.seq != null ? { seq: pkt.seq, ackno: pkt.ackno } : {}), ...(pkt.bulk ? { bulk: true } : {}),
+    // 保持著的連線（SSH、FTP）上的內容：擷取裡認得出是加密的 SSH、FTP 的指令與回應、FTP-DATA
+    ...(pkt.data ? { data: pkt.data } : {}), ...(pkt.ftpd ? { ftpd: pkt.ftpd } : {}) };
+  return { ...base, proto: pkt.proto, sport: pkt.sport, dport: pkt.dport, ...(pkt.data ? { data: pkt.data } : {}) };
 }
 
 /**

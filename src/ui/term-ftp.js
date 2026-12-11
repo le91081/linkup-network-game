@@ -5,13 +5,14 @@
 //   預設是「passive auto」：先用被動模式（EPSV），資料連線連不上就改用主動模式（EPRT）再試一次，之後也都用主動模式；
 //   EPSV / EPRT 被伺服器拒絕過一次，這條連線之後就只用舊的 PASV / PORT；
 //   EPSV 的回應只有成功才印；TYPE、SIZE、MDTM、FEAT 這些自己問的不印（擷取裡看得到）。
-import { fmtIp } from '../engine/ip.js';
+import { fmtIp, parseIp } from '../engine/ip.js';
+import { fmtIp6, parseIp6 } from '../engine/ip6.js';
 import { connErrno, CONN_ERR } from '../engine/sim.js';
 import { connHangs } from '../engine/connjob.js';
 import { homeFiles, homePut, isBuiltin } from '../engine/hostxfer.js';
 import {
   FTP_ACTIVE_RETX, FTP_IDLE, FTP_MAX_FAILS, FTP_WAIT, ftpActiveConnect, ftpActiveFail, ftpCommand, ftpDataAbort, ftpDrop, ftpFinish, ftpMeter, ftpOpen, ftpPass,
-  ftpPasv, ftpPasvConnect, ftpPasvDrop, ftpPort, ftpPortDrop, ftpPost, ftpPrep, ftpQuit, ftpSimple, ftpSummary, ftpTransfer, ftpUser,
+  ftpPasv, ftpPasvConnect, ftpPasvDrop, ftpPort, ftpPortDrop, ftpPost, ftpPrep, ftpQuit, ftpSimple, ftpSummary, ftpTransfer, ftpUser, ftpAddr,
 } from '../engine/hostftp.js';
 
 export const FTP_HELP = '  ftp <IP>                    FTP（帳號、密碼、內容都是明文）：ls、get、put、passive、status、bye；列目錄、傳檔案都另外開一條資料連線';
@@ -23,7 +24,7 @@ const CMDS = ['!', '$', 'account', 'append', 'ascii', 'bell', 'binary', 'bye', '
   'pwd', 'quit', 'quote', 'rate', 'rcvbuf', 'recv', 'reget', 'remopts', 'rename', 'reset', 'restart', 'rhelp', 'rmdir', 'rstatus', 'runique', 'send', 'sendport', 'set', 'site', 'size', 'sndbuf',
   'status', 'struct', 'sunique', 'system', 'tenex', 'throttle', 'trace', 'type', 'umask', 'unset', 'usage', 'user', 'verbose', 'xferbuf', '?'];
 /** 這個模擬做了的 */
-const DONE = 'ls、dir、nlist、get、put、mget、mput、prompt、cd、cdup、pwd、mkdir、rmdir、lcd、lpwd、delete、rename、size、passive、epsv4、binary、ascii、system、status、user、open、close、bye';
+const DONE = 'ls、dir、nlist、get、put、mget、mput、prompt、cd、cdup、pwd、mkdir、rmdir、lcd、lpwd、delete、rename、size、passive、epsv4、epsv6、binary、ascii、system、status、user、open、close、bye';
 /** 打的那個字是哪一個指令：完全一樣的優先，不然看是不是只有一個指令以它開頭。null：沒有這個指令；''：不只一個 */
 function lookup(word) {
   if (CMDS.includes(word)) return word;
@@ -71,14 +72,18 @@ export function ftpTool(env, h) {
 
   /** 連到伺服器的 TCP 21，等它的歡迎訊息。回傳 true（連上了）、false（等的時候被 Ctrl+C 打斷）或 undefined（連不上） */
   async function connect(x, host) {
-    const d = dev();
-    const r0 = host.includes(':') || /[[\]]/.test(host) ? { ok: false, reason: '這個模擬的 ftp 只走 IPv4' } : env.resolve(host);
+    const d = dev(), lit6 = parseIp6(host);
+    // IPv6 的位址直接寫（ftp 2001:db8::10）；-4 / -6 限定只用那一種位址（getaddrinfo 的 AI_FAMILY）
+    if ((x.fam === 4 && lit6 != null) || (x.fam === 6 && parseIp(host) != null)) { bad(`ftp: Can't lookup \`${host}:ftp': Address family for hostname not supported`); hint(`加了 -${x.fam} 只用 IPv${x.fam}：拿掉 -${x.fam}，或改用 -${10 - x.fam}`); return undefined; }
+    if (x.fam === 6 && lit6 == null) { bad(`ftp: Can't lookup \`${host}:ftp': No address associated with hostname`); hint('加了 -6 只用 IPv6：這個模擬的 ftp 用名稱只查得到 IPv4 的位址（A 記錄），IPv6 要直接寫位址'); return undefined; }
+    if (/[[\]]/.test(host)) { bad(`ftp: Can't lookup \`${host}:ftp': Name or service not known`); hint('ftp 的 IPv6 位址直接寫，不用中括號：ftp ' + host.replace(/[[\]]/g, '')); return undefined; }
+    const r0 = lit6 != null ? { ok: true, ip: lit6, log: [], hops: [] } : env.resolve(host);
     if (!r0.ok) { bad(`ftp: Can't lookup \`${host}:ftp': Name or service not known`); hint(r0.reason); return undefined; }
-    const ip = fmtIp(r0.ip);
+    const v6 = lit6 != null, ip = v6 ? fmtIp6(r0.ip) : fmtIp(r0.ip);
     let o = ftpOpen(st(), d.id, r0.ip);
     app.showTrace(title(x), [...r0.log, ...o.res.log], [...r0.hops, ...o.res.hops], o.res);
     // SYN 沒有回答：停在這裡等重送
-    const w = await env.waitConn(o.res, { run: (s, extra) => (o = ftpOpen(s, d.id, r0.ip, extra)).res, title: title(x) });
+    const w = await env.waitConn(o.res, { v6, dst: v6 ? r0.ip : undefined, run: (s, extra) => (o = ftpOpen(s, d.id, r0.ip, extra)).res, title: title(x) });
     if (w.aborted) return false;
     if (!o.ok) {
       if (o.mute) {
@@ -89,14 +94,14 @@ export function ftpTool(env, h) {
         hint(o.reason);
         return undefined;
       }
-      const e = connErrno(o.res, d.id);
+      const e = connErrno(o.res, d.id, v6);
       bad(`ftp: Can't connect to \`${ip}:21': ${CONN_ERR[e] || CONN_ERR.timeout}`);
       bad(`ftp: Can't connect to \`${host}:ftp'`);
-      env.unrHint(o.res);
+      env.unrHint(o.res, v6);
       hint(w.note || o.reason);
       return undefined;
     }
-    Object.assign(x, { conn: o.conn, host, ip, epsvBad: false, type: 'ascii' });
+    Object.assign(x, { conn: o.conn, host, ip, epsvBad: false, epsv6Bad: false, type: 'ascii' });
     print(`Connected to ${host}.`);
     reply(o.lines);
     env.commit();
@@ -132,14 +137,14 @@ export function ftpTool(env, h) {
 
   /** ftp [-p] [-A] [-n] [[帳號@]主機 [埠]]：沒有寫主機就直接進 ftp>。被 Ctrl+C 打斷回傳 false */
   async function start(args, line) {
-    const x = { tool: 'ftp', stage: 'busy', conn: null, host: '', ip: '', passive: true, fallback: true, epsv: true, epsvBad: false, type: 'ascii', line, how: 'login', lcwd: h.cwd(), prompting: true };
+    const x = { tool: 'ftp', stage: 'busy', conn: null, host: '', ip: '', passive: true, fallback: true, epsv: true, epsvBad: false, epsv6: true, epsv6Bad: false, fam: 0, type: 'ascii', line, how: 'login', lcwd: h.cwd(), prompting: true };
     const pos = [];
     let auto = true;
     for (const a of args) {
       if (a === '-p') { x.passive = true; x.fallback = false; }
       else if (a === '-A') { x.passive = false; x.fallback = false; }
       else if (a === '-n') auto = false;
-      else if (a === '-6') { bad('ftp: Can\'t lookup `(null):ftp\': Address family for hostname not supported'); hint('這個模擬的 ftp 只走 IPv4'); return undefined; }
+      else if (a === '-4' || a === '-6') x.fam = +a[1];
       else if (/^-[46aadefgitVv]+$/.test(a)) continue;
       else if (a.startsWith('-')) {
         print('usage: ftp [-46AadefginpRtVv] [-N netrc] [-o outfile] [-P port] [-q quittime]', 'warn');
@@ -151,7 +156,8 @@ export function ftpTool(env, h) {
       } else pos.push(a);
     }
     let host = pos[0] || '', user = '';
-    if (/^[a-z]+:\/\//i.test(host) || /^[^@/]+:./.test(host.slice(host.lastIndexOf('@') + 1))) {
+    const bareHost = host.slice(host.lastIndexOf('@') + 1);
+    if (/^[a-z]+:\/\//i.test(host) || (/^[^@/]+:./.test(bareHost) && parseIp6(bareHost) == null)) {
       print('（這個模擬的 ftp 沒有「ftp://… 或 主機:路徑 直接抓檔案」的寫法：先 ftp <IP> 連上去，再用 get）', 'warn');
       return undefined;
     }
@@ -176,7 +182,9 @@ export function ftpTool(env, h) {
   async function dataOp(x, op, save, quiet) {
     // quiet（mget 的 NLST）：伺服器的回應只印錯誤的 5xx，清單收進 quiet 不印
     const rp = quiet ? (lines) => (lines || []).forEach((l) => String(l).split('\n').forEach((y) => { if (/^5\d\d[ -]/.test(y)) print(y, 'bad'); })) : reply;
-    const c = x.conn, list = op.cmd === 'LIST' || op.cmd === 'NLST', up = op.cmd === 'STOR';
+    const c = x.conn, list = op.cmd === 'LIST' || op.cmd === 'NLST', up = op.cmd === 'STOR', v6 = !!c.v6;
+    // 這條連線用不用 EPSV / EPRT：IPv4 看 epsv4、IPv6 看 epsv6（被伺服器拒絕過一次，這條連線之後就不用）
+    const useE = () => (v6 ? x.epsv6 && !x.epsv6Bad : x.epsv && !x.epsvBad), setBad = () => { if (v6) x.epsv6Bad = true; else x.epsvBad = true; };
     // 開始之前 tnftp 自己先送的：TYPE（列目錄用 ASCII，檔案照現在設的）、SIZE（下載：進度列要知道總共多大）
     const pr = ftpPrep(st(), c, op);
     if (pr.gone) { lost(x, pr); return; }
@@ -184,10 +192,10 @@ export function ftpTool(env, h) {
     // ── 被動模式：請伺服器開一個埠，自己連過去 ──
     if (x.passive) {
       let pv = null;
-      if (x.epsv && !x.epsvBad) {
+      if (useE()) {
         pv = ftpPasv(st(), c, true);
         if (pv.gone) { lost(x, pv); return; }
-        if (pv.ok) rp(pv.lines); else { x.epsvBad = true; pv = null; } // EPSV 被拒絕不印，改用 PASV
+        if (pv.ok) rp(pv.lines); else { setBad(); pv = null; } // EPSV 被拒絕不印，改用 PASV（IPv6 是 LPSV）
       }
       if (!pv) {
         pv = ftpPasv(st(), c, false);
@@ -201,7 +209,7 @@ export function ftpTool(env, h) {
         if (pv.priv) hint(`伺服器在 227 裡寫的是它自己的位址 ${fmtIp(pv.ip)}，不是你連的 ${x.ip}：伺服器在 NAT 後面，路上做位址轉換的設備又沒有把回應裡的位址改掉（沒有 FTP 的 ALG）。tnftp 照它說的位址去連`);
         let dc = ftpPasvConnect(st(), c, pv);
         trace(x, '被動模式的資料連線', dc.res);
-        const w = await env.waitConn(dc.res, { run: (s, extra) => (dc = ftpPasvConnect(s, c, pv, extra)).res, title: title(x, '被動模式的資料連線') });
+        const w = await env.waitConn(dc.res, { v6, dst: v6 ? pv.ip : undefined, run: (s, extra) => (dc = ftpPasvConnect(s, c, pv, extra)).res, title: title(x, '被動模式的資料連線') });
         if (w.aborted) { ftpPasvDrop(st(), c, pv); env.commit(); return; }
         if (dc.ok) {
           data = dc.data; port = pv.port;
@@ -210,8 +218,8 @@ export function ftpTool(env, h) {
           if (!cm.ok) { rp(cm.lines); hint(cm.reason); env.commit(); return; }
         } else {
           ftpPasvDrop(st(), c, pv);
-          bad(`ftp: Can't connect to \`${fmtIp(pv.ip)}:${pv.port}': ${CONN_ERR[connErrno(dc.res, dev().id)] || CONN_ERR.timeout}`);
-          env.unrHint(dc.res);
+          bad(`ftp: Can't connect to \`${ftpAddr(pv.ip)}:${pv.port}': ${CONN_ERR[connErrno(dc.res, dev().id, v6)] || CONN_ERR.timeout}`);
+          env.unrHint(dc.res, v6);
           hint(`控制連線（TCP 21）是通的，另外開的資料連線卻連不上伺服器臨時開的 ${pv.port} 埠：${w.note || dc.reason}`);
           env.commit();
           if (!x.fallback) return;
@@ -222,12 +230,12 @@ export function ftpTool(env, h) {
     }
     // ── 主動模式：自己開一個埠，叫伺服器連回來 ──
     if (!data) {
-      const pt = ftpPort(st(), c, x.epsv && !x.epsvBad);
+      const pt = ftpPort(st(), c, useE());
       if (pt.gone) { lost(x, pt); return; }
       rp(pt.lines);
       if (!pt.ok) {
         // EPRT 被拒絕 → 改送 PORT → 還是被拒絕：tnftp 接著想用控制連線的那個埠等伺服器連回來，那個埠正在用
-        if (x.epsv) x.epsvBad = true;
+        if (v6 ? x.epsv6 : x.epsv) setBad();
         bad('ftp: Can\'t bind for data connection: Address already in use');
         hint(pt.noauth ? `${NOAUTH}${flipped ? '。tnftp 先試被動模式、被拒絕就改用主動模式，這條連線之後也都用主動模式（登入之後打 passive auto 改回來）' : ''}` : pt.reason || '伺服器不收 EPRT / PORT：資料連線開不起來');
         env.commit();
@@ -241,7 +249,7 @@ export function ftpTool(env, h) {
       trace(x, '主動模式的資料連線', ac.res);
       const srv = st().devices[c.to];
       const w = await env.waitConn(ac.res, {
-        hangs: (r) => connHangs(r, c.to), at: FTP_ACTIVE_RETX, giveUp: FTP_WAIT, title: title(x, '主動模式的資料連線'),
+        hangs: (r) => connHangs(r, c.to, v6), at: FTP_ACTIVE_RETX, giveUp: FTP_WAIT, title: title(x, '主動模式的資料連線'),
         run: (s, extra) => (ac = ftpActiveConnect(s, c, pt, extra)).res,
         tip: { flag: 'ftpActTold', text: `主動模式是伺服器從 20 埠連回這台電腦的 ${pt.port} 埠：它的 SYN（或這台電腦回的 SYN-ACK）在路上不見了。${srv ? srv.name : '伺服器'} 的核心會在第 1、3、7、15、31 秒重送 SYN，vsftpd 等到第 ${FTP_WAIT} 秒放棄，回 425。不想等就按 Ctrl+C；等的時候可以去改別台設備` },
         giveNote: (q) => `等了 ${FTP_WAIT} 秒，伺服器重送了 ${q.retx} 次 SYN 都連不回來：vsftpd 放棄了（connect_timeout）`,
@@ -313,7 +321,7 @@ export function ftpTool(env, h) {
       `Mode: stream; Type: ${x.type}; Form: non-print; Structure: file.`, `Verbose: on; Bell: off; Prompting: ${onOff(x.prompting)}; Globbing: on.`, 'Store unique: off; Receive unique: off.',
       'Preserve modification times: on.', 'Case: off; CR stripping: on.', 'Ntrans: off.', 'Nmap: off.', 'Hash mark printing: off; Mark count: 1024; Progress bar: on.',
       'Get transfer rate throttle: off; maximum: 0; increment 1024.', 'Put transfer rate throttle: off; maximum: 0; increment 1024.', 'Socket buffer sizes: send 16384, receive 131072.',
-      'Use of PORT cmds: on.', `Use of EPSV/EPRT cmds for IPv4: ${onOff(x.epsv)}${x.epsv && x.epsvBad ? ' (disabled for this connection)' : ''}.`, 'Use of EPSV/EPRT cmds for IPv6: on.',
+      'Use of PORT cmds: on.', `Use of EPSV/EPRT cmds for IPv4: ${onOff(x.epsv)}${x.epsv && x.epsvBad ? ' (disabled for this connection)' : ''}.`, `Use of EPSV/EPRT cmds for IPv6: ${onOff(x.epsv6)}${x.epsv6 && x.epsv6Bad ? ' (disabled for this connection)' : ''}.`,
       'Command line editing: on.', 'Version: tnftp 20230507'].forEach((l) => print(l));
   }
   function help(a) {
@@ -376,10 +384,15 @@ export function ftpTool(env, h) {
       print(`Passive mode: ${onOff(x.passive)}; fallback to active mode: ${onOff(x.fallback)}.`);
       return;
     }
-    if (c === 'epsv' || c === 'epsv4') {
-      if (!a[0]) x.epsv = !x.epsv; else if (a[0] === 'on' || a[0] === 'off') x.epsv = a[0] === 'on'; else { print(`usage: ${c} [ on | off ]`); return; }
-      x.epsvBad = false;
-      print(`EPSV/EPRT on IPv4 ${onOff(x.epsv)}.`);
+    if (c === 'epsv' || c === 'epsv4' || c === 'epsv6') {
+      // epsv 是兩個都切（tnftp 的 setepsv 先做 epsv4 再做 epsv6）
+      if (a[0] && a[0] !== 'on' && a[0] !== 'off') { print(`usage: ${c} [ on | off ]`); return; }
+      for (const f of c === 'epsv' ? ['4', '6'] : [c.slice(-1)]) {
+        const k = f === '4' ? 'epsv' : 'epsv6';
+        x[k] = a[0] ? a[0] === 'on' : !x[k];
+        x[k + 'Bad'] = false;
+        print(`EPSV/EPRT on IPv${f} ${onOff(x[k])}.`);
+      }
       return;
     }
     if (c === 'lpwd') { print(`Local directory: ${h.absOf(x.lcwd)}`); return; }

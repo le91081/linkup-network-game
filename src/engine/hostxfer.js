@@ -145,7 +145,7 @@ const SSH_MAX = 120_000_000; // 一條 SSH 連線加解密的速度（位元組 
  */
 export const sshOpen = (state, fromId, ip, user, extra) => remoteOpen(state, fromId, 'ssh', ip, user, extra, { files: true });
 
-const flowOf = (c) => ({ cid: c.cid, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport, data: { kind: 'enc' }, echo: { kind: 'out' }, clamp: c.clamp });
+const flowOf = (c) => ({ cid: c.cid, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport, data: { kind: 'enc' }, echo: { kind: 'out' }, clamp: c.clamp, ...(c.mss6 ? { mss6: c.mss6 } : {}) });
 
 /** 登入之後所在的目錄（sftp 的 pwd） */
 export const remoteHome = (state, conn) => (conn.files ? `/home/${conn.user}` : `/${fsName(state.devices[conn.to])}`);

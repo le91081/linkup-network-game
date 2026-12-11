@@ -82,14 +82,16 @@ export const SECURITY = [
     see: ['dot1x', 'hardening'],
   },
   {
-    id: 'hardening', t: '設備加固', en: 'Device hardening', cat: 'security', keys: ['設備加固', 'enable secret', 'service password-encryption', 'type 7', 'login local', 'access-class', 'SSH', 'transport input ssh'], tags: ['設備加固', '加固', 'SSH', 'enable secret', 'type 7', 'service password-encryption', 'login local', 'access-class', 'RSA 金鑰', '密碼', '最小權限', '管理 VLAN', '稽核'],
+    id: 'hardening', t: '設備加固', en: 'Device hardening', cat: 'security', keys: ['設備加固', 'enable secret', 'service password-encryption', 'type 7', 'login local', 'access-class', 'ipv6 access-class', 'ip6-allowaccess', 'SSH', 'transport input ssh'], tags: ['設備加固', '加固', 'SSH', 'enable secret', 'type 7', 'service password-encryption', 'login local', 'access-class', 'RSA 金鑰', '密碼', '最小權限', '管理 VLAN', '稽核'],
     sum: '把網路設備本身保護好：只用 SSH（不用 Telnet）、用 enable secret、限制只有管理網段能登入、關掉不用的服務、記錄登入。',
     body: [
       'SSH 的前置條件：hostname、ip domain-name、產生 RSA 金鑰、本機帳號（或 AAA），vty 設 transport input ssh 與 login local。',
       'enable password 加上 service password-encryption 只是 type 7（可以直接還原），enable secret 才是雜湊（type 5 / 8 / 9）。vty 加 access-class 限定來源網段。',
+      '設備有 IPv6 位址的話，管理的限制要再做一次：IOS 的 access-class 只看 IPv4 的連線，從 IPv6 連進來的 SSH 不受它限制 —— line vty 底下還要 ipv6 access-class 套一個 IPv6 的 ACL。FortiGate 也一樣，介面的 allowaccess 只管 IPv4，IPv6 的管理在 config ipv6 底下的 ip6-allowaccess（預設是空的）。只封了 IPv4，等於替 IPv6 留了一扇門。',
     ],
-    cmd: [{ v: 'Cisco IOS', c: ['hostname R1', 'ip domain-name corp.local', 'crypto key generate rsa modulus 2048', 'username admin privilege 15 secret ****', 'enable secret ****', 'ip access-list standard MGMT', ' permit 10.0.99.0 0.0.0.255', 'line vty 0 4', ' transport input ssh', ' login local', ' access-class MGMT in'] }],
-    see: ['aaa', 'oob', 'ssh-keys'],
+    cmd: [{ v: 'Cisco IOS', c: ['hostname R1', 'ip domain-name corp.local', 'crypto key generate rsa modulus 2048', 'username admin privilege 15 secret ****', 'enable secret ****', 'ip access-list standard MGMT', ' permit 10.0.99.0 0.0.0.255', 'line vty 0 4', ' transport input ssh', ' login local', ' access-class MGMT in', 'ipv6 access-list V6-MGMT', ' permit ipv6 2001:db8:99::/64 any', 'line vty 0 4', ' ipv6 access-class V6-MGMT in'] },
+      { v: 'FortiGate', c: ['config system interface', '    edit "port1"', '        set allowaccess ping https ssh', '        config ipv6', '            set ip6-allowaccess ping https ssh', '        end', '    next', 'end'] }],
+    see: ['aaa', 'oob', 'ssh-keys', 'dual-stack'],
   },
   {
     id: 'ssh-keys', t: 'SSH 金鑰登入', en: 'SSH public-key authentication', cat: 'security', keys: ['金鑰登入', 'ssh-keygen', 'ssh-copy-id', 'authorized_keys', 'known_hosts', 'pubkey-chain', '公開金鑰驗證', '通關密語'], tags: ['金鑰登入', 'ssh-keygen', 'ssh-copy-id', 'authorized_keys', 'known_hosts', '通關密語', '主機金鑰'],

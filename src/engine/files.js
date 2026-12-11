@@ -7,6 +7,7 @@
 import { mgmtSpec } from './mgmtsrc.js';
 import { CATALOG } from './model.js';
 import { transact, throughput, connErrno } from './sim.js';
+import { transact6 } from './sim6.js';
 import { fmtIp } from './ip.js';
 import { ftpCopy, FTP_LINUX_RETX } from './hostftp.js';
 import { MODE_FILE } from './fstree.js';
@@ -169,7 +170,9 @@ export function transfer(state, devId, o) {
   // SCP 與 SFTP 都走 SSH（TCP 22）：帳號、密碼與檔案內容都加密了，擷取只看得到 Encrypted packet
   const data = tftp ? { kind: 'tftp', op: o.dir === 'get' ? 'RRQ' : 'WRQ', file: o.file, ...(o.mode ? { mode: o.mode } : {}) } : { kind: 'out' };
   // ip tftp source-interface：從那個介面（和它的 VRF，例如帶外管理埠的 Mgmt-vrf）送出去
-  const res = transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : 22, data, ...mgmtSpec(d, tftp ? 'tftp' : 'scp'), ...(o.spec || {}) });
+  // server 是 BigInt：IPv6 的伺服器（主機的 tftp 2001:db8::10）
+  const res = typeof o.server === 'bigint' ? transact6(state, devId, o.server, { proto: tftp ? 'udp' : 'tcp', dport: tftp ? 69 : 22, data, ...(o.spec || {}) })
+    : transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : 22, data, ...mgmtSpec(d, tftp ? 'tftp' : 'scp'), ...(o.spec || {}) });
   const fail = (err, reason) => ({ ok: false, err, reason, res, secs: tftp ? 30 : 0 });
   if (!res.ok) return fail(tftp ? 'Timed out' : connErrno(res, devId) === 'refused' ? 'Connection refused' : 'Timed out', res.reason);
   const srv = state.devices[res.responder];

@@ -21,8 +21,9 @@ import { portSpecHit, portSpecText } from './aclport.js';
 import { computeOspf6 } from './ospf.js';
 
 import { raBlocked } from './l2sec.js';
-import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO } from './sim.js';
+import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO, ephPort } from './sim.js';
 import { fmtIp } from './ip.js';
+import { CATALOG } from './model.js';
 import { zoneHas } from './sdwan.js';
 
 export const mode6 = (dev, i) => i.mode6 || (dev.kind === 'host' ? 'auto' : 'static');
@@ -460,7 +461,9 @@ export function ndBlocked(state, dev, ifc, tgt) {
 }
 
 /** 封包到了目的地：有沒有服務在聽 */
-function deliver6(dev, pkt) {
+function deliver6(state, dev, pkt, inIf, quiet) {
+  // FortiGate 介面設了 ip6-allowaccess：裡面沒有 ping 就不回 ping6（沒有設過的介面照舊回應）
+  if (pkt.proto === 'icmp' && !pkt.reply && dev.kind === 'firewall' && inIf && Array.isArray(inIf.access6) && !inIf.access6.includes('ping') && owns6(inIf, pkt.dst)) return `${dev.name} 的 ${inIf.label} 介面的 ip6-allowaccess 裡沒有 ping：不回應 IPv6 的 ping`;
   if (pkt.reply || pkt.proto === 'icmp') return '';
   const h = inetHost6(dev, pkt.dst);
   if (h) return (h.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport) ? '' : `${h.name} 沒有在 ${pkt.proto.toUpperCase()}/${pkt.dport} 提供服務（連線被拒絕）`;
@@ -468,8 +471,31 @@ function deliver6(dev, pkt) {
   if (pkt.proto === 'udp' && pkt.dport === 53 && (dev.dnsZone || dev.dnsRecords || dev.dnsProxy)) return ''; // DNS 伺服器也用 IPv6 回答
   if (pkt.proto === 'tcp' && pkt.dport === 5201 && dev.kind === 'host') return '';
   if ((dev.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return '';
-  if (pkt.proto === 'tcp' && dev.mgmt && ((pkt.dport === 22 && dev.mgmt.ssh) || (pkt.dport === 23 && dev.mgmt.telnet))) return '';
+  if (pkt.proto === 'tcp' && dev.mgmt && (pkt.dport === 22 || pkt.dport === 23)) return mgmt6(dev, inIf, pkt, quiet);
+  // FTP 的資料連線（EPSV 開的埠、EPRT 叫伺服器連回來的埠）：這個埠是暫時開的
+  if (pkt.proto === 'tcp' && (((state.dyn || {}).listen || {})[dev.id] || []).some((x) => x.port === pkt.dport && (state.clock || 0) < x.until)) return '';
   return `${dev.name} 沒有在 ${pkt.proto.toUpperCase()}/${pkt.dport} 提供服務（連線被拒絕）`;
+}
+
+/**
+ * 用 IPv6 連設備的管理介面（SSH / Telnet）。IPv4 的限制管不到 IPv6：IOS 的 line vty 要另外設 ipv6 access-class（access-class 只看 IPv4），
+ * FortiGate 的介面要在 config ipv6 底下設 ip6-allowaccess（allowaccess 只管 IPv4）。回傳拒絕的原因，空字串是接受
+ */
+function mgmt6(dev, inIf, pkt, quiet) {
+  const [k, name] = pkt.dport === 22 ? ['ssh', 'SSH'] : ['telnet', 'Telnet'], m = dev.mgmt;
+  if (dev.kind === 'firewall') {
+    if (!inIf) return '';
+    const acc = Array.isArray(inIf.access6) ? inIf.access6 : [];
+    return acc.includes(k) ? '' : `${dev.name} 的 ${inIf.label} 介面沒有開放 IPv6 的 ${name} 管理：IPv6 要在介面的 config ipv6 底下設 ip6-allowaccess（現在是${acc.length ? '「' + acc.join(' ') + '」' : '空的'}；IPv4 的 allowaccess 不管 IPv6）`;
+  }
+  if (!m[k]) return `${dev.name} 沒有開啟 ${name} 管理服務（連線被拒絕）`;
+  const cisco = !dev.locked && (CATALOG[dev.model] || {}).vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind);
+  if (k === 'ssh' && cisco && !(m.sshKey && m.sshKey.bits >= 768)) return `${dev.name} 的 SSH 沒有啟用（連線被拒絕）：${m.sshKey ? 'RSA 金鑰只有 ' + m.sshKey.bits + ' 位元，SSH 2 至少要 768' : '還沒有 RSA 金鑰。先設定 ip domain name，再 crypto key generate rsa modulus 2048'}`;
+  if (m.acl6Vty) {
+    const x = acl6Check(dev, m.acl6Vty, pkt, quiet);
+    if (x) return `來源 ${fmtIp6(pkt.src)} 被 ${dev.name} 的 line vty 的 ipv6 access-class ${m.acl6Vty} in 拒絕了（${x.text}）`;
+  }
+  return '';
 }
 
 const desc6 = (p) => (p.err ? `ICMPv6 ${ERR6[p.err.k].name}` : p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}${p.retx ? '，重送' : ''}）` : `TCP SYN → 埠 ${p.dport}${p.retx ? `（第 ${p.retx} 次重送）` : ''}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
@@ -536,9 +562,11 @@ function forward6(state, ctx, startId, pkt) {
     if (hlDead) return drop('Hop Limit 歸零，封包被丟棄（可能有路由迴圈）', 'T');
     // 防火牆的政策：IPv6 要比對政策的 srcaddr6 / dstaddr6（回程封包由連線紀錄放行）
     if (inIf && dev.kind === 'firewall' && !pkt.reply && !pkt.ack) {
-      const v = fw6Filter(dev, inIf, r.iface, pkt);
-      if (!v.ok) return drop(v.reason);
-      ctx.log.push({ dev: dev.id, kind: 'info', text: `${dev.name} 的政策 #${v.rule} 允許這個 IPv6 連線` });
+      // FTP 的資料連線：session helper 看得懂控制連線上的 EPSV / EPRT，照放行控制連線（TCP 21）的那一條政策開洞；
+      // 主動模式是伺服器連回來（rev），方向和控制連線相反
+      const v = pkt.rel6 ? (pkt.rel6.rev ? fw6Filter(dev, r.iface, inIf, { ...pkt, src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: 21 }) : fw6Filter(dev, inIf, r.iface, { ...pkt, dport: 21 })) : fw6Filter(dev, inIf, r.iface, pkt);
+      if (!v.ok) return drop(pkt.rel6 ? `${dev.name} 沒有放行這條 FTP 資料連線：${v.reason}` : v.reason);
+      ctx.log.push({ dev: dev.id, kind: 'info', text: pkt.rel6 ? `${dev.name} 的 FTP session helper 看過控制連線上的 ${pkt.rel6.rev ? 'EPRT' : 'EPSV'}，認得這條資料連線（${fmtIp6(pkt.src)} 埠 ${pkt.sport} → 埠 ${pkt.dport}）：跟著允許控制連線的政策 #${v.rule} 放行` : `${dev.name} 的政策 #${v.rule} 允許這個 IPv6 連線` });
     }
     // 出方向的 ACL 只檢查轉送的封包（路由器自己送出的不檢查，和 IOS 一樣）
     if (inIf && r.iface.acl6Out && dev.routing) {
@@ -807,6 +835,7 @@ function ispPath6(net, dst, rxIf) {
  * IPv6 的一次往返：dst 是 BigInt。spec.proto 預設 ICMPv6 Echo；'tcp' / 'udp' 要給 dport；spec.src 指定來源位址（IOS 的 ping … source）。
  * 回傳 { ok, reason, failDev, failCode, unr（收到的 ICMPv6 錯誤）, log, hops, l3, responder, rxIf, phase, srcIp（這台選的來源位址） }
  */
+let seq6 = 0;
 export function transact6(state, fromId, dst, spec = {}) {
   const ctx = { log: [], hops: [], l3: [], quiet: !!spec.quiet };
   const src = state.devices[fromId];
@@ -819,7 +848,8 @@ export function transact6(state, fromId, dst, spec = {}) {
     return done({ ok: true, responder: fromId });
   }
   from = spec.src ?? srcFor(src, dst);
-  const sport = spec.sport || (proto === 'icmp' ? 0 : 49152 + (fnv(String(fromId) + dst.toString(16)) % 16000));
+  // 每一條連線（每一次 UDP 的要求）換一個暫時埠，和 IPv4 一樣（Linux 的 32768–60999）：同時開著的控制連線與資料連線、前後兩次 ssh 不會是同一個埠
+  const sport = spec.sport || (proto === 'icmp' ? 0 : ephPort(src, 1000 + (seq6++ % 20000)));
   if (proto === 'tcp') ctx.sport = sport;
   // ICMPv6 Echo 的識別碼（同一個 ping 的每個封包都一樣）與序號
   const echo = proto === 'icmp' ? { id: 1 + (fnv('echo|' + fromId) % 65000), seq: spec.seq || 1 } : {};
@@ -827,7 +857,9 @@ export function transact6(state, fromId, dst, spec = {}) {
   const size = proto !== 'tcp' && +spec.size > 0 ? Math.max(48, +spec.size) : 0;
   const myIf = (lookup6(src, dst, from) || {}).iface || null;
   const req = { src: from, dst, hl: spec.hl || 64, reply: false, proto, sport, dport: spec.dport || 0, icmp: proto === 'icmp' ? 'echo-request' : undefined, ...echo,
-    ...(size ? { len: size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.pmtuProbe ? { pmtuProbe: true } : {}), ...(proto === 'tcp' ? { mss: ip6Mtu(state, src, myIf) - 60 } : {}), ...(spec.retx && proto === 'tcp' ? { retx: +spec.retx } : {}) };
+    ...(size ? { len: size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.pmtuProbe ? { pmtuProbe: true } : {}), ...(proto === 'tcp' ? { mss: ip6Mtu(state, src, myIf) - 60 } : {}), ...(spec.retx && proto === 'tcp' ? { retx: +spec.retx } : {}),
+    ...(proto === 'udp' && spec.data ? { data: spec.data } : {}), // UDP 的內容（TFTP 的 Read / Write Request）：擷取看得到
+    ...(spec.rel6 ? { rel6: spec.rel6 } : {}) }; // FTP 的資料連線（控制連線上講好的埠）：FortiGate 的 session helper 認得
   ctx.log.push({ dev: fromId, kind: 'tx', text: (req.retx ? `等了 ${SYN_RTO[req.retx - 1] || 64} 秒沒有回答，重送 ` : '送出 ') + desc6(req) + (size ? `（${size} 位元組）` : '') });
   const a = forward6(state, ctx, fromId, req);
   // 比自己的 MTU（或記下來的路徑 MTU）大，又不准分段：在本機就送不出去
@@ -843,6 +875,11 @@ export function transact6(state, fromId, dst, spec = {}) {
     else if (ctx.errMuted) reason += '。' + ctx.errMuted;
     // ttlx：Hop Limit 在路上用完（traceroute 的探測封包就是要這樣；有沒有收到 Time Exceeded 看 unr）
     return done({ ok: false, reason, failDev: a.dev, failCode: a.code, phase: 'request', ...(unr ? { unr } : {}), ...(a.code === 'T' ? { ttlx: true } : {}), ...(ctx.errMuted ? { muted: true } : {}) });
+  }
+  if (a.nat64 && spec.keep) {
+    const reason = `${state.devices[a.dev].name} 會把這個連線做 NAT64，但這個模擬的 NAT64 只做一次往返的連線：ssh、scp、sftp、ftp 這種一直開著的連線不能經過 NAT64（用 IPv4 連，或連目的地自己的 IPv6 位址）`;
+    ctx.log.push({ dev: a.dev, kind: 'drop', text: reason });
+    return done({ ok: false, reason, failDev: a.dev, phase: 'request', nat64keep: true });
   }
   if (a.nat64) return done(nat64Trip(state, ctx, state.devices[a.dev], req, sport, from, fromId));
   const target = state.devices[a.dev];
@@ -864,7 +901,11 @@ export function transact6(state, fromId, dst, spec = {}) {
       return done({ ...res, reason });
     }
   }
-  const refuse = deliver6(target, req);
+  const refuse = deliver6(state, target, req, a.rxIf, ctx.quiet);
+  // 只限制了 IPv4 的管理來源（access-class / trusted hosts）：IPv6 的連線不受它限制
+  if (!refuse && proto === 'tcp' && target.mgmt && target.kind !== 'firewall' && (req.dport === 22 || req.dport === 23) && String(target.mgmt.allow || '').trim() && !target.mgmt.acl6Vty) {
+    ctx.log.push({ dev: a.dev, kind: 'info', text: `${target.name} 的 line vty 只有 access-class（IPv4）：它不管 IPv6 的連線，所以 ${fmtIp6(from)} 連得進來。要限制 IPv6 的來源，line vty 底下還要設 ipv6 access-class <IPv6 ACL> in` });
+  }
   if (refuse) {
     ctx.log.push({ dev: a.dev, kind: 'drop', text: refuse });
     // closed：到了目的地，那個埠沒有程式在聽。TCP 是對方回 RST（rst：它真的回到來源了）；UDP 是對方回 ICMPv6 Port Unreachable（traceroute 靠它知道到了）。防火牆對自己的位址默默丟掉
@@ -920,7 +961,8 @@ export function transact6(state, fromId, dst, spec = {}) {
   ndConfirm(state, ctx.nd); // 三向交握完成：兩端的上層都知道對方還在
   // 交握完成之後送一個裝滿的資料區段：MTU 的問題要到這一步才會出現（交握的封包都很小）
   let mss;
-  if (spec.bulk !== false) {
+  // keep：連線先不關（ssh、scp、sftp、ftp 的控制連線）：資料之後由 flowSend6 / flowBulk6 送，結束時 closeFlow6 送 FIN
+  if (spec.bulk !== false && !spec.keep) {
     // 兩端各自在 SYN / SYN-ACK 裡說自己的 MSS（MTU − 60），路上的 ipv6 tcp adjust-mss 可能把它改小；取小的那一個
     mss = Math.max(1, Math.min(req.mss, rep.mss));
     const d = bulkSend6(state, ctx, spec.bulk === 'up' ? { from: fromId, seg: { src: from, dst, sport, dport: req.dport, reply: false } } : { from: a.dev, seg: { src: dst, dst: from, sport: req.dport, dport: sport, reply: true } }, mss);
@@ -929,7 +971,7 @@ export function transact6(state, fromId, dst, spec = {}) {
   }
   // 做完就關掉：FIN, ACK → FIN, ACK → ACK 也是真的封包（擷取、計數器、ACL 的命中次數都算；動畫與追蹤紀錄只留一行）。
   // tseq / tack：相對的序號與確認號 —— 送了多少位元組的資料，對方就確認到哪裡
-  if (!ctx.quiet) {
+  if (!ctx.quiet && !spec.keep) {
     const sent = mss && spec.bulk === 'up' ? mss : 0, got = mss && spec.bulk !== 'up' ? mss : 0, sub = { ...ctx, log: [], hops: [], l3: [] };
     const fwd = { src: from, dst, hl: 64, reply: false, ack: true, proto, sport, dport: req.dport };
     const f1 = forward6(state, sub, fromId, { ...fwd, fin: true, tseq: 1 + sent, tack: 1 + got });
@@ -942,7 +984,91 @@ export function transact6(state, fromId, dst, spec = {}) {
       ctx.log.push({ dev: fromId, kind: 'info', text: `連線結束：${f2 ? '對方回的 FIN, ACK 沒有回來' : `${src.name} 送出的 FIN 沒有到對方`}（${x.ok ? `被送到 ${state.devices[x.dev].name}` : x.reason}）` });
     }
   }
-  return done({ ok: true, responder: a.dev, rxIf: a.rxIf, ...(mss ? { mss } : {}) });
+  // back：對方看到的這條連線（IPv6 沒有 NAT，就是反過來）；mss6：兩端在 SYN / SYN-ACK 裡說的（路上的 adjust-mss 改過之後）比較小的那一個
+  return done({ ok: true, responder: a.dev, rxIf: a.rxIf, ...(mss ? { mss } : {}), ...(spec.keep ? { back: { src: dst, dst: from, sport: req.dport, dport: sport }, mss6: Math.max(1, Math.min(req.mss, rep.mss)) } : {}) });
+}
+
+// ───────────────────────── 保持著的 TCP 連線（IPv6）：sim/transact.js 的 flowSend / flowPush / flowBulk / closeFlow 遇到 IPv6 的位址就交給這裡 ─────────────────────────
+// IPv6 沒有 NAT，路上的設備也不記連線（FortiGate 的 IPv6 政策只看新的連線，之後的封包都放行；IOS 的 IPv6 ACL 每個封包都比對）
+
+const sub6 = () => ({ log: [], hops: [], l3: [] });
+const with6 = (ctx, r) => ({ ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 });
+
+/** 用戶端送一個小封包、對方回一個（指令與回應、加密的 SSH 封包）。flow 和 IPv4 的 flowSend 一樣（位址是 BigInt） */
+export function flowSend6(state, fromId, flow) {
+  const ctx = sub6();
+  const pkt = { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, hl: 64, reply: false, ack: true, data: flow.data || null, ...(flow.tcp || {}) };
+  const a = forward6(state, ctx, fromId, pkt);
+  if (!a.ok) return with6(ctx, { ok: false, reason: a.reason, failDev: a.dev, failCode: a.code, phase: 'request' });
+  if (a.dev !== flow.to) return with6(ctx, { ok: false, reason: `封包被送到 ${state.devices[a.dev].name}，不是原本連線的那一台`, failDev: a.dev, phase: 'request' });
+  const echo = typeof flow.echo === 'function' ? flow.echo(pkt.data) : flow.echo;
+  const rp = { proto: 'tcp', src: flow.dst, dst: flow.src, sport: flow.dport, dport: flow.sport, hl: 64, reply: true, ack: true, data: echo || null, ...(flow.rtcp || {}) };
+  const b = forward6(state, ctx, a.dev, rp);
+  if (!b.ok) return with6(ctx, { ok: false, reason: '回程失敗：' + b.reason, failDev: b.dev, phase: 'reply' });
+  if (b.dev !== fromId) return with6(ctx, { ok: false, reason: `回應被送到 ${state.devices[b.dev].name}`, failDev: b.dev, phase: 'reply' });
+  return with6(ctx, { ok: true, heard: pkt.data, got: rp.data });
+}
+
+/** 對方先送資料過來（FTP 伺服器的 150 / 226、資料連線上的目錄清單），用戶端回一個 ACK。flow.back 是 transact6 回傳的 back */
+export function flowPush6(state, flow) {
+  const ctx = sub6(), peer = state.devices[flow.to], me = state.devices[flow.from];
+  if (!peer || !me) return with6(ctx, { ok: false, reason: '連線的另一端已經不存在', failDev: flow.to, phase: 'reply' });
+  const rp = { proto: 'tcp', ...flow.back, hl: 64, reply: true, ack: true, data: flow.data || null, ...(flow.tcp || {}) };
+  const a = forward6(state, ctx, flow.to, rp);
+  if (!a.ok) return with6(ctx, { ok: false, reason: a.reason, failDev: a.dev, phase: 'reply' });
+  if (a.dev !== flow.from) return with6(ctx, { ok: false, reason: `對方送的資料被送到 ${state.devices[a.dev].name}`, failDev: a.dev, phase: 'reply' });
+  forward6(state, ctx, flow.from, { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, hl: 64, reply: false, ack: true, ...(flow.atcp || {}) });
+  return with6(ctx, { ok: true, got: rp.data });
+}
+
+/**
+ * 在一條建立好的連線上傳一大筆資料（scp / sftp 的檔案、FTP-DATA）：和 IPv4 的 flowBulk 一樣，先送一個小封包（要求，flow.back 有給就不送），
+ * 再送一個裝滿的資料區段 —— IPv6 的路由器不分段，太大就回 Packet Too Big；來源記下路徑 MTU 之後改小（收不到就是 PMTUD 黑洞）。
+ * flow.mss6：建立連線時兩端講好的 MSS（transact6 的 mss6）
+ */
+export function flowBulk6(state, fromId, flow, up) {
+  const ctx = sub6(), me = state.devices[fromId], peer = state.devices[flow.to], mark = flow.mark || {};
+  let rv = flow.back || null;
+  if (!rv) {
+    const pkt = { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, hl: 64, reply: false, ack: true, data: flow.data || null };
+    const a = forward6(state, ctx, fromId, pkt);
+    if (!a.ok) return with6(ctx, { ok: false, reason: a.reason, failDev: a.dev, phase: 'request' });
+    if (a.dev !== flow.to) return with6(ctx, { ok: false, reason: `封包被送到 ${state.devices[a.dev].name}，不是原本連線的那一台`, failDev: a.dev, phase: 'request' });
+    rv = { src: flow.dst, dst: flow.src, sport: flow.dport, dport: flow.sport };
+  }
+  const myIf = (lookup6(me, flow.dst, flow.src) || {}).iface || null, peerIf = (lookup6(peer, flow.src, flow.dst) || {}).iface || null;
+  const mss = Math.max(1, Math.min(ip6Mtu(state, me, myIf) - 60, ip6Mtu(state, peer, peerIf) - 60, flow.mss6 ?? Infinity));
+  const first = flow.bytes > 0 && flow.bytes < mss ? flow.bytes : mss;
+  const d = bulkSend6(state, ctx, up ? { from: fromId, seg: { src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, reply: false, ...mark } } : { from: flow.to, seg: { ...rv, reply: true, ...mark } }, first);
+  if (!d.ok) return with6(ctx, { ok: false, reason: d.reason, failDev: d.dev, phase: 'data' });
+  if (up) {
+    const b = forward6(state, ctx, flow.to, { proto: 'tcp', ...rv, hl: 64, reply: true, ack: true, data: flow.echo || null });
+    if (!b.ok || b.dev !== fromId) return with6(ctx, { ok: false, reason: '回程失敗：' + (b.ok ? `回應被送到 ${state.devices[b.dev].name}` : b.reason), failDev: b.dev, phase: 'reply' });
+  }
+  return with6(ctx, { ok: true, mss: first < mss ? mss : d.mss });
+}
+
+/**
+ * 連線結束：FIN, ACK → FIN, ACK → ACK（真的封包，不播動畫）。flow = { from, to, src, sport, dst, dport, peerFirst, back, sent, got }，和 IPv4 的 closeFlow 一樣
+ */
+export function closeFlow6(state, flow) {
+  if (!state.devices[flow.from] || !state.devices[flow.to]) return;
+  const ctx = sub6(), sent = flow.sent || 0, got = flow.got || 0;
+  const fwd = { proto: 'tcp', src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, hl: 64, reply: false, ack: true };
+  const bk = { proto: 'tcp', ...(flow.back || { src: flow.dst, dst: flow.src, sport: flow.dport, dport: flow.sport }), hl: 64, reply: true, ack: true };
+  if (flow.peerFirst) {
+    const p = forward6(state, ctx, flow.to, { ...bk, fin: true, seq: 1 + got, ackno: 1 + sent });
+    if (!p.ok || p.dev !== flow.from) return;
+    const q = forward6(state, ctx, flow.from, { ...fwd, fin: true, seq: 1 + sent, ackno: 2 + got });
+    if (!q.ok || q.dev !== flow.to) return;
+    forward6(state, ctx, flow.to, { ...bk, seq: 2 + got, ackno: 2 + sent });
+    return;
+  }
+  const a = forward6(state, ctx, flow.from, { ...fwd, fin: true, seq: 1 + sent, ackno: 1 + got });
+  if (!a.ok || a.dev !== flow.to) return;
+  const b = forward6(state, ctx, flow.to, { ...bk, fin: true, seq: 1 + got, ackno: 2 + sent });
+  if (!b.ok || b.dev !== flow.from) return;
+  forward6(state, ctx, flow.from, { ...fwd, seq: 2 + sent, ackno: 2 + got });
 }
 
 /**

@@ -35,8 +35,8 @@ export const IPV6 = [
   {
     id: 'dual-stack', t: '雙協定', en: 'Dual stack / Happy Eyeballs', cat: 'ipv6', keys: ['雙協定', 'Dual Stack', 'dual-stack', 'Happy Eyeballs', 'AAAA'], tags: ['Dual Stack', '雙協定', 'Happy Eyeballs', 'AAAA', '過渡機制'],
     sum: '設備同時有 IPv4 和 IPv6：DNS 同時查 A 與 AAAA，作業系統優先用 IPv6；Happy Eyeballs 讓 IPv6 一下子連不上時很快改用 IPv4，使用者感覺不到。',
-    body: ['IPv6 的路壞了但沒有完全不通（例如防火牆擋了 IPv6）：沒有 Happy Eyeballs 的程式會先卡在 IPv6 等很久才放棄。只有 IPv4 的防火牆政策也要記得補上 IPv6 的。'],
-    see: ['ipv6-addr', 'dns', 'nat64'],
+    body: ['IPv6 的路壞了但沒有完全不通（例如防火牆擋了 IPv6）：沒有 Happy Eyeballs 的程式會先卡在 IPv6 等很久才放棄。只有 IPv4 的防火牆政策也要記得補上 IPv6 的。', '安全設定也要做兩份：IPv4 的 ACL、vty 的 access-class、FortiGate 介面的 allowaccess 都管不到 IPv6 —— 封了 IPv4 的 SSH，從 IPv6 照樣連得進來。IOS 要另外 ipv6 traffic-filter 與 line vty 的 ipv6 access-class，FortiGate 要 IPv6 的政策與 config ipv6 底下的 ip6-allowaccess。'],
+    see: ['ipv6-addr', 'dns', 'nat64', 'hardening'],
   },
   {
     id: 'nat64', t: 'NAT64 與 DNS64', en: 'NAT64 / DNS64', cat: 'ipv6', keys: ['NAT64', 'DNS64', '64:ff9b::'], tags: ['NAT64', 'DNS64', 'IPv6-only'],

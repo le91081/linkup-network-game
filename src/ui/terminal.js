@@ -134,8 +134,10 @@ export function buildTerminal(ctx, body) {
   const wasReset = (res) => connErrno(res, dev.id) === 'reset';
   const RESET_NOTE = '三向交握有完成（connect 成功），對方接著就把這條連線重設了（RST）：';
   // 路由器回了 ICMP 錯誤訊息：馬上就知道連不上
-  const unrHint = (res) => {
+  const unrHint = (res, v6) => {
     const u = res.unr;
+    // IPv6：路由器回的是 ICMPv6 Destination Unreachable
+    if (v6) { if (u) print(`  ↳ ${fmtIp6(u.from)}（${st().devices[u.dev].name}）回了 ICMPv6 Destination Unreachable，所以馬上就知道連不上，不用等到逾時`, 'hint'); return; }
     if (u && 'NHA'.includes(u.code)) print(`  ↳ ${fmtIp(u.from)}（${st().devices[u.dev].name}）回了 ICMP Destination Unreachable，所以馬上就知道連不上，不用等到逾時`, 'hint');
   };
 
@@ -243,14 +245,21 @@ export function buildTerminal(ctx, body) {
   };
 
   const startRemote = async (line, proto, target, user, timeout, auth) => {
-    const r0 = resolve(target);
+    // ssh 的目的地可以直接寫 IPv6 的位址（ssh admin@2001:db8::1，不用中括號 —— 中括號只有 scp / sftp 要）
+    const lit6 = proto === 'ssh' ? parseIp6(target) : null;
+    if (proto === 'ssh' && /^\[.*\]$/.test(target)) {
+      print(`ssh: Could not resolve hostname ${target}: Name or service not known`, 'bad');
+      print('  ↳ ssh 的目的地不用中括號，直接寫位址：ssh ' + (user ? user + '@' : '') + target.slice(1, -1) + '（中括號是 scp / sftp 用來分開位址和路徑的）', 'hint');
+      return;
+    }
+    const r0 = lit6 != null ? { ok: true, ip: lit6, log: [], hops: [] } : resolve(target);
     if (!r0.ok) { print(`${proto}: Could not resolve hostname ${target}: ${r0.reason}`, 'bad'); return; }
-    const ip = fmtIp(r0.ip);
+    const v6 = lit6 != null, ip = v6 ? fmtIp6(r0.ip) : fmtIp(r0.ip);
     let o = remoteOpen(st(), dev.id, proto, r0.ip, user);
     app.showTrace(`${dev.name}> ${line}`, [...r0.log, ...o.res.log], [...r0.hops, ...o.res.hops], o.res);
     if (proto === 'telnet') print(`Trying ${ip}...`);
     // SYN 沒有回答：停在這裡等重送（每一次重送都是重新連一次，用同一個來源埠）
-    const w = await waitConn(o.res, { run: (s, extra) => (o = remoteOpen(s, dev.id, proto, r0.ip, user, extra)).res, title: `${dev.name}> ${line}`,
+    const w = await waitConn(o.res, { v6, dst: v6 ? r0.ip : undefined, run: (s, extra) => (o = remoteOpen(s, dev.id, proto, r0.ip, user, extra)).res, title: `${dev.name}> ${line}`,
       ...(proto === 'ssh' ? { timeout, by: `ConnectTimeout=${timeout}`, opt: `ssh -o ConnectTimeout=3 ${user}@${target}` } : {}) });
     if (w.aborted) return false;
     if (o.noPass) {
@@ -269,9 +278,9 @@ export function buildTerminal(ctx, body) {
       return;
     }
     if (!o.ok) {
-      const why = o.refused ? 'Connection refused' : connErr4(o.res) || 'Connection timed out';
+      const why = o.refused ? 'Connection refused' : (v6 ? connErr6(o.res) : connErr4(o.res)) || 'Connection timed out';
       print(proto === 'ssh' ? `ssh: connect to host ${ip} port 22: ${why}` : `telnet: Unable to connect to remote host: ${why}`, 'bad');
-      unrHint(o.res);
+      unrHint(o.res, v6);
       print('  ↳ ' + (w.note || o.reason), 'hint');
       return;
     }

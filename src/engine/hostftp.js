@@ -12,8 +12,14 @@
 //                    user, authed, fails, type: 'A' | 'I'（伺服器那邊現在的傳輸型態）, cwd（現在所在的目錄，相對於登入目錄；'' 是 /home/<帳號>）,
 //                    last（上一次有動靜的時間）, dead: 'idle' | 'closed' | 'lost' | 'quit' }
 // data（資料連線）= { cid, init（發起連線的那一台：被動模式是用戶端，主動模式是伺服器）, peer, src, sport, dst, dport, back, via: 'EPASV' | 'PASV' | 'EPRT' | 'PORT', active }
+//
+// IPv6（conn.v6，位址是 BigInt）：PASV / PORT 只寫得下 IPv4 的位址，所以 tnftp 在 IPv6 上只用 EPSV / EPRT（EPRT |2|位址|埠|）；
+// 關掉 epsv6 的話它改送 LPSV / LPRT，vsftpd 不認得（500 Unknown command.）。vsftpd 對 IPv6 的 PASV 回 227 (0,0,0,0,…)。
+// IPv6 沒有 NAT，伺服器看到的用戶端位址就是用戶端自己的位址
 import { closeFlow, connHangs, ephPort, flowBulk, flowPush, flowSend, ftpAlg, throughput, transact } from './sim.js';
 import { fmtIp, parseIp } from './ip.js';
+import { fmtIp6, parseIp6 } from './ip6.js';
+import { transact6 } from './sim6.js';
 import { deviceTime } from './ops.js';
 import { ftpText, onBulk } from './wire.js';
 import { isFtp } from './files.js';
@@ -36,6 +42,9 @@ const ends = (c) => ({ from: c.from, to: c.to, src: c.src, sport: c.sport, dst: 
 /** 一行指令 / 回應在線路上佔幾個位元組（每行以 CRLF 結尾） */
 const wireLen = (t) => ftpText({ req: t }).length;
 const commas = (ip) => fmtIp(ip).split('.').join(',');
+/** 位址寫成文字（IPv6 是 BigInt） */
+export const ftpAddr = (ip) => (typeof ip === 'bigint' ? fmtIp6(ip) : fmtIp(ip));
+const UNKNOWN = '500 Unknown command.';
 const someNames = (names, max = 6) => (!names.length ? '上面沒有任何檔案' : `有：${names.slice(0, max).join('、')}${names.length > max ? ` …等 ${names.length} 個` : ''}`);
 
 // ───────────────────────── 暫時在聽的埠 ─────────────────────────
@@ -116,11 +125,12 @@ function natHops(state, cid) {
  * 回傳 { ok, res, conn, lines } 或 { ok: false, res, reason }
  */
 export function ftpOpen(state, fromId, ip, extra) {
-  const cid = newCid(state);
-  const res = transact(state, fromId, { proto: 'tcp', dst: ip, dport: 21, keep: cid, ...(extra || {}) });
+  const cid = newCid(state), v6 = typeof ip === 'bigint';
+  const res = v6 ? transact6(state, fromId, ip, { proto: 'tcp', dport: 21, keep: cid, ...(extra || {}) }) : transact(state, fromId, { proto: 'tcp', dst: ip, dport: 21, keep: cid, ...(extra || {}) });
   if (!res.ok) return { ok: false, res, reason: res.reason };
   const srv = state.devices[res.responder];
-  const conn = { cid, from: fromId, to: srv.id, ip, src: res.srcIp, sport: res.sport, dport: 21, back: res.back, seen: res.seenSrc ?? res.srcIp, user: '', authed: false, fails: 0, type: 'A', cwd: '', last: state.clock || 0, ...(res.clamp ? { clamp: res.clamp } : {}) };
+  const conn = { cid, from: fromId, to: srv.id, ip, src: res.srcIp, sport: res.sport, dport: 21, back: res.back, seen: res.seenSrc ?? res.srcIp, user: '', authed: false, fails: 0, type: 'A', cwd: '', last: state.clock || 0,
+    ...(res.clamp ? { clamp: res.clamp } : {}), ...(v6 ? { v6: true, mss6: res.mss6 } : {}) };
   const hello = `220 (${FTP_SERVER})`, p = tell(state, conn, hello);
   if (!p.ok) { closeFlow(state, cid, ends(conn)); return { ok: false, res: p.res, mute: true, reason: `TCP 連線建立了，但 ${srv.name} 的歡迎訊息（220）送不回來：${p.reason}` }; }
   return { ok: true, res, conn, lines: [hello] };
@@ -316,12 +326,15 @@ export function ftpPrep(state, conn, o) {
  */
 export function ftpPasv(state, conn, epsv = true) {
   if (gate(state, conn)) return gone(conn);
-  const verb = epsv ? 'EPSV' : 'PASV';
+  // IPv6 上 tnftp 不送 PASV（裡面寫不下 IPv6 的位址）：EPSV 不行就改送 LPSV（RFC 1639），vsftpd 不認得
+  const verb = epsv ? 'EPSV' : conn.v6 ? 'LPSV' : 'PASV';
   if (!conn.authed) { const s = say(state, conn, verb, NOLOGIN); return s.ok ? { ok: false, lines: [NOLOGIN], noauth: true } : gone(conn, s); }
+  if (verb === 'LPSV') { const s = say(state, conn, verb, UNKNOWN); return s.ok ? { ok: false, lines: [UNKNOWN], unknown: true } : gone(conn, s); }
   const seq = (state.dyn.pseq = (state.dyn.pseq || 0) + 1), port = 1024 + ((seq * 40503 + (conn.sport || 0) * 31) % 64512);
   listenAdd(state, conn.to, port, FTP_IDLE);
   // 227 裡伺服器寫的是它自己的位址（控制連線在它那一端的位址）；用戶端照「收到的」內容去連 —— 路上的 ALG 改過就是改過的那個
-  const s = say(state, conn, verb, epsv ? `229 Entering Extended Passive Mode (|||${port}|)` : `227 Entering Passive Mode (${commas(conn.back.src)},${port >> 8},${port & 255}).`);
+  // vsftpd 的原文：EPSV 是「(|||埠|).」（括號後面有句點）；控制連線是 IPv6 的話 PASV 寫不出自己的位址，寫 0,0,0,0
+  const s = say(state, conn, verb, epsv ? `229 Entering Extended Passive Mode (|||${port}|).` : `227 Entering Passive Mode (${conn.v6 ? '0,0,0,0' : commas(conn.back.src)},${port >> 8},${port & 255}).`);
   if (!s.ok) { listenDrop(state, conn.to, port); return gone(conn, s); }
   let ip = conn.ip;
   if (!epsv) { const h = s.rsp.slice(s.rsp.indexOf('(') + 1, s.rsp.indexOf(')')).split(','); ip = parseIp(h.slice(0, 4).join('.')) ?? conn.ip; }
@@ -330,9 +343,11 @@ export function ftpPasv(state, conn, epsv = true) {
 /** 被動模式的資料連線：用戶端連到伺服器剛才說的那個埠。extra：重送的 SYN。回傳 { ok, res, data } 或 { ok: false, res, reason } */
 export function ftpPasvConnect(state, conn, pv, extra) {
   const cid = newCid(state);
-  const res = transact(state, conn.from, { proto: 'tcp', dst: pv.ip, dport: pv.port, keep: cid, rel: { ctl: conn.cid }, ...(extra || {}) });
+  // IPv6：路上的設備不記連線；FortiGate 的 session helper 照控制連線的政策放行（rel6，sim6.js 的 forward6）
+  const res = typeof pv.ip === 'bigint' ? transact6(state, conn.from, pv.ip, { proto: 'tcp', dport: pv.port, keep: cid, rel6: {}, ...(extra || {}) })
+    : transact(state, conn.from, { proto: 'tcp', dst: pv.ip, dport: pv.port, keep: cid, rel: { ctl: conn.cid }, ...(extra || {}) });
   if (!res.ok) return { ok: false, res, reason: res.reason };
-  return { ok: true, res, data: { cid, init: conn.from, peer: res.responder, src: res.srcIp, sport: res.sport, dst: pv.ip, dport: pv.port, back: res.back, seen: res.seenSrc ?? res.srcIp, via: pv.via, ...(res.clamp ? { clamp: res.clamp } : {}) } };
+  return { ok: true, res, data: { cid, init: conn.from, peer: res.responder, src: res.srcIp, sport: res.sport, dst: pv.ip, dport: pv.port, back: res.back, seen: res.seenSrc ?? res.srcIp, via: pv.via, ...(res.clamp ? { clamp: res.clamp } : {}), ...(res.mss6 ? { mss6: res.mss6 } : {}) } };
 }
 /** 被動模式的資料連線連不上，不試了：伺服器那個埠收掉 */
 export function ftpPasvDrop(state, conn, pv) { listenDrop(state, conn.to, pv.port); }
@@ -347,41 +362,54 @@ export function ftpPort(state, conn, epsv = true) {
   if (gate(state, conn)) return gone(conn);
   const me = state.devices[conn.from], srv = state.devices[conn.to];
   const port = ephPort(me, 5000 + (state.dyn.pseq = (state.dyn.pseq || 0) + 1));
+  // IPv6：EPRT |2|位址|埠|；EPRT 不行就改送 LPRT（6,16,位址的 16 個位元組,2,埠的 2 個位元組），vsftpd 不認得
+  const eprt = `EPRT |${conn.v6 ? 2 : 1}|${ftpAddr(conn.src)}|${port}|`, old = conn.v6 ? lprt(conn.src, port) : `PORT ${commas(conn.src)},${port >> 8},${port & 255}`;
   if (!conn.authed) {
-    // 還沒登入：tnftp 的 EPRT 被拒絕就改送 PORT，一樣被拒絕
-    let s = epsv ? say(state, conn, `EPRT |1|${fmtIp(conn.src)}|${port}|`, NOLOGIN) : { ok: true };
-    if (s.ok) s = say(state, conn, `PORT ${commas(conn.src)},${port >> 8},${port & 255}`, NOLOGIN);
+    // 還沒登入：tnftp 的 EPRT 被拒絕就改送 PORT（IPv6 是 LPRT），一樣被拒絕
+    let s = epsv ? say(state, conn, eprt, NOLOGIN) : { ok: true };
+    if (s.ok) s = say(state, conn, old, NOLOGIN);
     return s.ok ? { ok: false, lines: epsv ? [NOLOGIN, NOLOGIN] : [NOLOGIN], noauth: true } : gone(conn, s);
+  }
+  if (conn.v6 && !epsv) {
+    const s = say(state, conn, old, UNKNOWN);
+    return s.ok ? { ok: false, lines: [UNKNOWN], illegal: true, unknown: true, req: old, reason: `${srv.name}（vsftpd）不認得 LPRT：IPv6 上的主動模式要用 EPRT（epsv6 on）` } : gone(conn, s);
   }
   const nat = natHops(state, conn.cid).filter((x) => x.e.nSrc !== x.e.src), moved = conn.seen !== conn.src, lines = [];
   listenAdd(state, conn.from, port, FTP_IDLE);
   // 伺服器看的是它實際收到的指令：裡面的位址要和控制連線的來源一樣（路上的 ALG 改過才會一樣）
   let good = true;
   const send = (req, yes, no) => { const s = say(state, conn, req, (heard) => { good = addrIn(heard) === conn.seen; return good ? yes : no; }); if (s.ok) lines.push(s.rsp); return s; };
-  let s = { ok: true }, req = `EPRT |1|${fmtIp(conn.src)}|${port}|`;
+  let s = { ok: true }, req = eprt;
   if (epsv) s = send(req, '200 EPRT command successful. Consider using EPSV.', '500 Illegal EPRT command.');
-  if (s.ok && (!epsv || !good)) s = send((req = `PORT ${commas(conn.src)},${port >> 8},${port & 255}`), '200 PORT command successful. Consider using PASV.', '500 Illegal PORT command.');
+  if (s.ok && (!epsv || !good)) s = send((req = old), conn.v6 ? UNKNOWN : '200 PORT command successful. Consider using PASV.', conn.v6 ? UNKNOWN : '500 Illegal PORT command.');
   const alg = moved && good;
   if (!s.ok) { listenDrop(state, conn.from, port); return gone(conn, s); }
   if (!good) {
     listenDrop(state, conn.from, port);
-    return { ok: false, lines, illegal: true, req, reason: `${srv.name} 看到的用戶端是 ${fmtIp(conn.seen)}（路上${nat.length ? `的 ${nat.map((x) => x.dev.name).join('、')} ` : '有設備'}做了位址轉換），指令裡寫的卻是 ${me.name} 自己的 ${fmtIp(conn.src)}：vsftpd 只肯連回控制連線的來源位址。做位址轉換的設備${nat.some((x) => !ftpAlg(x.dev)) ? `（${nat.filter((x) => !ftpAlg(x.dev)).map((x) => x.dev.name).join('、')}）` : ''}看不懂 FTP，沒有把指令裡的位址一起改掉 —— 改用被動模式（passive）` };
+    return { ok: false, lines, illegal: true, req, reason: `${srv.name} 看到的用戶端是 ${ftpAddr(conn.seen)}（路上${nat.length ? `的 ${nat.map((x) => x.dev.name).join('、')} ` : '有設備'}做了位址轉換），指令裡寫的卻是 ${me.name} 自己的 ${ftpAddr(conn.src)}：vsftpd 只肯連回控制連線的來源位址。做位址轉換的設備${nat.some((x) => !ftpAlg(x.dev)) ? `（${nat.filter((x) => !ftpAlg(x.dev)).map((x) => x.dev.name).join('、')}）` : ''}看不懂 FTP，沒有把指令裡的位址一起改掉 —— 改用被動模式（passive）` };
   }
   return { ok: true, lines, port, req, target: conn.seen, via: epsv ? 'EPRT' : 'PORT', ...(alg ? { alg: nat.filter((x) => ftpAlg(x.dev)).map((x) => x.dev.name) } : {}) };
 }
 /** EPRT |1|位址|埠| 或 PORT h1,h2,h3,h4,p1,p2 裡寫的位址；看不懂就是 null */
 function addrIn(req) {
-  if (req.startsWith('EPRT ')) { const p = req.slice(5).split('|'); return p[1] === '1' ? parseIp(p[2] || '') : null; }
+  if (req.startsWith('EPRT ')) { const p = req.slice(5).split('|'); return p[1] === '1' ? parseIp(p[2] || '') : p[1] === '2' ? parseIp6(p[2] || '') : null; }
   if (req.startsWith('PORT ')) { const p = req.slice(5).split(','); return p.length === 6 ? parseIp(p.slice(0, 4).join('.')) : null; }
   return null;
+}
+/** LPRT 的寫法：位址家族 6、16 個位元組的位址、2 個位元組的埠（RFC 1639） */
+function lprt(ip, port) {
+  const b = [];
+  for (let k = 15; k >= 0; k--) b.push(Number((ip >> BigInt(k * 8)) & 255n));
+  return `LPRT 6,16,${b.join(',')},2,${port >> 8},${port & 255}`;
 }
 /** 主動模式的資料連線：伺服器從 20 埠連回用戶端。extra：重送的 SYN。回傳 { ok, res, data } 或 { ok: false, res, reason } */
 export function ftpActiveConnect(state, conn, pt, extra) {
   const cid = newCid(state);
-  const res = transact(state, conn.to, { proto: 'tcp', srcIp: conn.back.src, sport: 20, dst: pt.target, dport: pt.port, keep: cid, rel: { ctl: conn.cid, rev: true }, ...(extra || {}) });
+  const res = conn.v6 ? transact6(state, conn.to, pt.target, { proto: 'tcp', src: conn.back.src, sport: 20, dport: pt.port, keep: cid, rel6: { rev: true }, ...(extra || {}) })
+    : transact(state, conn.to, { proto: 'tcp', srcIp: conn.back.src, sport: 20, dst: pt.target, dport: pt.port, keep: cid, rel: { ctl: conn.cid, rev: true }, ...(extra || {}) });
   if (!res.ok) return { ok: false, res, reason: res.reason };
   if (res.responder !== conn.from) { closeFlow(state, cid, { from: conn.to, to: res.responder, src: res.srcIp, sport: 20, dst: pt.target, dport: pt.port }); return { ok: false, res: { ...res, ok: false }, reason: `伺服器連到的是 ${state.devices[res.responder].name}，不是用戶端` }; }
-  return { ok: true, res, data: { cid, init: conn.to, peer: conn.from, src: res.srcIp, sport: 20, dst: pt.target, dport: pt.port, back: res.back, via: pt.via, active: true, ...(res.clamp ? { clamp: res.clamp } : {}) } };
+  return { ok: true, res, data: { cid, init: conn.to, peer: conn.from, src: res.srcIp, sport: 20, dst: pt.target, dport: pt.port, back: res.back, via: pt.via, active: true, ...(res.clamp ? { clamp: res.clamp } : {}), ...(res.mss6 ? { mss6: res.mss6 } : {}) } };
 }
 /** 主動模式：指令被伺服器拒絕（550…）或不等了，用戶端把自己開的那個埠收掉 */
 export function ftpPortDrop(state, conn, pt) { listenDrop(state, conn.from, pt.port); }
@@ -441,10 +469,10 @@ export function ftpTransfer(state, conn, data, o, c) {
   if (!data.active && data.seen !== conn.seen) {
     const rsp = '425 Security: Bad IP connecting.', t = tell(state, conn, rsp);
     dataClose(state, data, false);
-    return t.ok ? { ok: false, lines: [rsp], reason: `資料連線到了伺服器那裡，來源是 ${fmtIp(data.seen)}，控制連線的來源卻是 ${fmtIp(conn.seen)}：路上的 NAT 替兩條連線挑了不同的位址，vsftpd 不收（怕有人搶別人的資料連線）` } : gone(conn, t);
+    return t.ok ? { ok: false, lines: [rsp], reason: `資料連線到了伺服器那裡，來源是 ${ftpAddr(data.seen)}，控制連線的來源卻是 ${ftpAddr(conn.seen)}：路上的 NAT 替兩條連線挑了不同的位址，vsftpd 不收（怕有人搶別人的資料連線）` } : gone(conn, t);
   }
   const mark = { ftpd: { cmd: list ? o.cmd : `${o.cmd} ${c.name}`, via: data.via } };
-  const flow = { cid: data.cid, from: data.init, to: data.peer, src: data.src, sport: data.sport, dst: data.dst, dport: data.dport, back: data.back, clamp: data.clamp, mark, bytes: !list && (up ? o.file : c.file) ? (up ? o.file : c.file).size || 0 : 0 };
+  const flow = { cid: data.cid, from: data.init, to: data.peer, src: data.src, sport: data.sport, dst: data.dst, dport: data.dport, back: data.back, clamp: data.clamp, ...(data.mss6 ? { mss6: data.mss6 } : {}), mark, bytes: !list && (up ? o.file : c.file) ? (up ? o.file : c.file).size || 0 : 0 };
   if (list) {
     const hello = '150 Here comes the directory listing.', t = tell(state, conn, hello);
     if (!t.ok) { dataClose(state, data, !data.active); return gone(conn, t); }

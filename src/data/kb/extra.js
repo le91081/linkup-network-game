@@ -28,7 +28,7 @@ export const EXTRA = [
   },
   // ── IP 服務 ──
   {
-    id: 'ftp-tftp', t: 'TFTP、FTP 與 SCP', en: 'File transfer: TFTP / FTP / SCP / SFTP', cat: 'services', keys: ['FTP', 'SCP', 'SFTP', '被動模式', '主動模式'], tags: ['FTP'],
+    id: 'ftp-tftp', t: 'TFTP、FTP 與 SCP', en: 'File transfer: TFTP / FTP / SCP / SFTP', cat: 'services', keys: ['FTP', 'SCP', 'SFTP', '被動模式', '主動模式', 'EPSV', 'EPRT'], tags: ['FTP'],
     sum: '把設定檔與韌體搬進搬出設備的幾種方式：TFTP 最簡單但沒有帳號、沒有加密；FTP 有帳號，還是明文；SCP / SFTP 走 SSH，有驗證也有加密。能選的時候用 SCP 或 SFTP。',
     body: [
       'TFTP（UDP 69）：沒有登入、不能列目錄，只能「拿這個檔」或「放這個檔」。自己處理重送，一次一個區塊等一次確認，大檔案很慢。優點是簡單到連開機程式 (ROMMON)、IP 電話、PXE 開機都做得出來，所以在同一個機房裡搬小檔案仍然常用。',
@@ -38,12 +38,13 @@ export const EXTRA = [
       'NAT 還多一件事：PORT / EPRT 與 227 的內容裡寫著私有位址。做轉換的設備要有 FTP 的 ALG，把內容裡的位址一起改掉、替資料連線做同樣的轉換；沒有的話，主動模式被伺服器拒絕（500 Illegal PORT command），NAT 後面的伺服器回的 227 讓用戶端去連一個到不了的位址。控制連線一加密（FTPS），路上的設備看不到內容，ALG 就幫不上忙了。',
       'SCP 與 SFTP 都跑在 SSH（TCP 22）上：同一條加密的連線裡驗證與傳檔，防火牆只要開一個埠。設備上要先有 SSH（主機名稱、網域名稱、RSA 金鑰、本機帳號），IOS 再加 ip scp server enable 才能當 SCP 的伺服器；FortiGate 是 config system global 的 set admin-scp enable，檔名是固定的（sys_config 下載設定、fgt-restore-config 上傳還原、fgt-image 上傳韌體，後兩個傳完就重新開機）。OpenSSH 9 之後的 scp 預設改走 SFTP 協定，IOS 與 FortiGate 都只會舊的 SCP 協定：要加 -O，不然是 subsystem request failed on channel 0。',
       '一次搬很多個檔案：scp -r 傳整個目錄（沒有 -r 的話目錄會被跳過：not a regular file），sftp 的 get -R / put -R 也是；萬用字元（*.cfg）在遠端那一邊要加引號，交給對方展開。FTP 是 mget / mput：預設每個檔案問一次（a 之後全部要、p 關掉詢問），比對由伺服器做。TFTP 沒有目錄可以列：檔名裡寫了目錄（backup/r1-confg），伺服器上就要先有那個目錄，TFTP 不會替你建。',
+      'IPv6 也一樣能傳，寫法有一點不同：scp 與 sftp 用冒號分開主機和路徑，所以 IPv6 的位址要放進中括號（scp sw1-confg admin@[2001:db8::10]:、sftp admin@[2001:db8::10]），ssh 和 ftp、tftp 直接寫位址就好。FTP 的 PASV / PORT 只寫得下 IPv4 的位址，IPv6 上只能用 EPSV（229 只寫埠）與 EPRT |2|位址|埠|。IPv6 通常沒有 NAT，ALG 的問題少了，但路上的 IPv6 ACL 一樣看不懂 FTP：只放行 TCP 21 的話，登入得了、資料連線過不去。',
       '傳完韌體一定要驗證雜湊值（verify /md5），和原廠網站公布的比對：傳壞的、空間不夠只寫了一半的映像檔，都要等重新開機才會發現，而那時候已經開不起來了。',
     ],
     fig: { type: 'table', head: ['協定', '埠', '帳號', '加密', '適合'], rows: [['TFTP', 'UDP 69', '沒有', '沒有', '機房內的小檔案、開機程式、IP 電話的設定檔'], ['FTP', 'TCP 21（資料另一條）', '有（明文）', '沒有', '內部的大檔案；不該經過網際網路'], ['SCP', 'TCP 22', '有', '有', '設備的設定與韌體'], ['SFTP', 'TCP 22', '有', '有', '同上，還能列目錄、續傳'], ['HTTPS', 'TCP 443', '有', '有', '從原廠或內部的檔案伺服器下載']] },
     pit: ['ACL 只開了 TCP：TFTP 是 UDP，被擋掉時只看到逾時。', 'copy 之前沒看 flash 還剩多少空間（dir flash:）。', '中間有防火牆時用主動模式的 FTP：登入成功，一列目錄就卡住。', '設備上 copy ftp:// 回 (Timed out)：不一定是伺服器沒開，也可能是登入成功之後資料連線被擋。debug ip ftp 看得到停在哪一句（PASV 之後沒有 150，就是資料連線）。', 'ACL 只放行 TCP 21 就以為 FTP 通了：能登入不代表能傳，資料連線是另一條。', '很大的檔案傳了很久，控制連線這段時間沒有任何封包，被路上的防火牆或 NAT 當成閒置的連線忘掉：檔案傳完了，226 卻回不來。', '經過網際網路用 TFTP / FTP 傳設定檔：裡面有密碼的雜湊、SNMP community、VPN 的金鑰。'],
     cmd: [{ v: 'Cisco IOS', c: ['dir flash:', 'copy running-config tftp://10.0.99.10/sw1-confg', 'copy ftp://admin:<密碼>@10.0.99.10/cat9k_iosxe.17.09.05.SPA.bin flash:', 'ip ftp username admin', 'ip ftp password <密碼>', 'no ip ftp passive        ! 設備的 FTP 用戶端改用主動模式（預設是被動模式）', 'debug ip ftp              ! 控制連線上的每一句', 'ip scp server enable', 'verify /md5 flash:cat9k_iosxe.17.09.05.SPA.bin'] },
-      { v: 'Linux', c: ['ftp 10.0.99.10', 'ftp> ls', 'ftp> get sw1-confg', 'ftp> put sw1-confg', 'ftp> passive        # 被動 / 主動模式切換（passive auto 是預設：被動不通就改主動）', 'ftp> status', 'ftp> bye', 'ftp> cd backup', 'ftp> mget *.cfg    # 每個檔案問一次：y / n / a（全部）/ q', 'scp admin@10.0.99.10:sw1-confg .', 'scp -r configs admin@10.0.99.10:backup/   # 整個目錄', "scp 'admin@10.0.99.10:backup/*.cfg' .   # 遠端的萬用字元加引號", 'scp -O admin@10.0.99.2:running-config sw1.cfg   # Cisco IOS：只會舊的 SCP 協定', 'scp -O admin@192.168.1.1:sys_config fw.conf     # FortiGate：設定檔的名字是固定的', 'tftp 10.0.99.10 -c get sw1-confg'] },
+      { v: 'Linux', c: ['ftp 10.0.99.10', 'ftp> ls', 'ftp> get sw1-confg', 'ftp> put sw1-confg', 'ftp> passive        # 被動 / 主動模式切換（passive auto 是預設：被動不通就改主動）', 'ftp> status', 'ftp> bye', 'ftp> cd backup', 'ftp> mget *.cfg    # 每個檔案問一次：y / n / a（全部）/ q', 'scp admin@10.0.99.10:sw1-confg .', 'scp sw1-confg admin@[2001:db8::10]:    # IPv6 的位址要加中括號', 'ftp 2001:db8::10    # IPv6：EPSV / EPRT |2|', 'scp -r configs admin@10.0.99.10:backup/   # 整個目錄', "scp 'admin@10.0.99.10:backup/*.cfg' .   # 遠端的萬用字元加引號", 'scp -O admin@10.0.99.2:running-config sw1.cfg   # Cisco IOS：只會舊的 SCP 協定', 'scp -O admin@192.168.1.1:sys_config fw.conf     # FortiGate：設定檔的名字是固定的', 'tftp 10.0.99.10 -c get sw1-confg'] },
       { v: 'FortiGate', c: ['config system global', '    set admin-scp enable', 'end', 'execute backup config tftp fw.conf 10.0.99.10', 'execute backup config ftp fw.conf 10.0.99.10 <帳號> <密碼>', 'execute restore image tftp <韌體檔名> 10.0.99.10'] }],
     see: ['config-mgmt', 'firmware', 'hardening', 'tcp-udp', 'ports', 'stateful-fw'],
   },

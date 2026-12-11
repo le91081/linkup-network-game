@@ -13029,7 +13029,7 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
 
     // 被動模式（預設）：EPSV → 用戶端連過去 → LIST → 150 → 資料 → 226
     const ls = run(s, c, 'LIST', '');
-    ok(ls.ok && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)$/.test(ls.pv.lines[0]) && ls.pv.port >= 1024 && ls.pv.ip === parseIp('10.10.99.30') && ls.data.init === 'pc1' && ls.data.via === 'EPASV'
+    ok(ls.ok && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)\.$/.test(ls.pv.lines[0]) && ls.pv.port >= 1024 && ls.pv.ip === parseIp('10.10.99.30') && ls.data.init === 'pc1' && ls.data.via === 'EPASV'
       && ls.x.lines.join() === '150 Here comes the directory listing.' && ls.x.rows.length === 1 && /^-rw-r--r-- {4}1 1000 {5}1000 {5}1249050624 [A-Z][a-z]{2} \d\d \d\d:\d\d cat9k_iosxe\.17\.12\.04\.SPA\.bin$/.test(ls.x.rows[0]) && ls.fin.lines.join() === '226 Directory send OK.' && noListen(s),
       'ls（被動模式）：229 Entering Extended Passive Mode (|||埠|)，資料連線是 PC 連過去；清單是 vsftpd 的格式（擁有者是數字）；傳完那個埠就收掉');
     const get = run(s, c, 'RETR', IMG);
@@ -13701,6 +13701,147 @@ console.log('\n家目錄與伺服器上的子目錄：目錄樹的工具、cd / 
     const c = transfer(st, 'core', { proto: 'tftp', server: parseIp('10.10.99.30'), file: '/srv/abs.cfg', dir: 'put', bytes: 900, put: cfg });
     ok(!a.ok && a.err === 'No such file or directory' && /backup 這個目錄/.test(a.reason) && b.ok && srv.files['backup/core.cfg'] && c.ok,
       '設備往伺服器放 backup/core.cfg：伺服器上沒有 backup 這個目錄就失敗（TFTP / SCP 不會替你建），有了就放進去；/ 開頭的是伺服器自己設好的位置（例如 UCS 的 /backups）照舊');
+  }
+}
+
+console.log('\nIPv6 的 ssh / scp / sftp / ftp / tftp：保持著的 TCP 連線（flowSend6 / flowBulk6 / closeFlow6）、擷取看得到 SSH / FTP 的內容、EPSV / EPRT |2|、無狀態的 IPv6 ACL、ipv6 access-class、ip6-allowaccess');
+{
+  const X = await import('../src/engine/hostxfer.js');
+  const F = await import('../src/engine/hostftp.js');
+  const R = await import('../src/engine/remote.js');
+  const W = await import('../src/engine/wire.js');
+  const { parseIp6, fmtIp6 } = await import('../src/engine/ip6.js');
+  const { connErrno } = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { fortiSession } = await import('../src/engine/fortios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const level = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  /** l34：srv（2001:db8:a::10）當作 SSH / FTP / TFTP 伺服器；pc-a 和它同一個網段，pc-b 在路由器 rt 的另一邊 */
+  const lab = () => {
+    const st = level('l34'), srv = st.devices.srv;
+    srv.services = [...(srv.services || []), { proto: 'tcp', port: 22, name: 'SSH' }, { proto: 'tcp', port: 21, name: 'FTP' }, { proto: 'udp', port: 69, name: 'TFTP' }];
+    srv.files = { 'a.cfg': { size: 3000, md5: 'x', kind: 'config', lines: ['hostname A'], t: 0 } };
+    srv.ftpUsers = [{ user: 'u', pass: 'p' }];
+    settle(st);
+    return st;
+  };
+  const SRV = parseIp6('2001:db8:a::10');
+  const ios = (st, id, lines) => { const sess = iosSession(() => st.devices[id], () => st); for (const l of lines) sess.exec(l); settle(st); };
+  const frames = (st, id) => W.captureOf(st, id).frames;
+
+  // ── scp / sftp（SSH）走 IPv6 ──
+  {
+    const st = lab();
+    W.setCapture(st, 'pc-b', true);
+    const o = X.sshOpen(st, 'pc-b', SRV, 'u');
+    // Ubuntu 的桌機對外連線用暫時位址（RFC 8981 的 privacy address，不在 addrs 裡）
+    const mine = st.devices['pc-b'].ifaces.some((i) => i.rt.v6 && [...i.rt.v6.addrs, ...(i.rt.v6.temps || [])].some((x) => x.ip === o.conn.src));
+    ok(o.ok && o.kind === 'files' && o.conn.v6 && typeof o.conn.src === 'bigint' && mine && o.conn.seen === fmtIp6(o.conn.src) && o.conn.mss6 > 0,
+      'sshOpen 收 IPv6 的位址（BigInt）：三向交握走 transact6，連線記著 v6、伺服器看到的來源就是 PC 自己的 IPv6 位址（暫時位址；沒有 NAT）、兩端講好的 MSS');
+    const l = R.remoteLogin(st, o.conn, 'p');
+    const put = X.sshXfer(st, o.conn, { dir: 'put', path: '.', file: { size: 50000, md5: 'b', kind: 'other' }, base: 'big.bin' });
+    const get = X.sshXfer(st, o.conn, { dir: 'get', path: 'a.cfg' });
+    ok(l.ok && put.ok && get.ok && st.devices.srv.files['big.bin'] && get.file && get.file.md5 === 'x', '登入、上傳（scp put）、下載（get）都走同一條 IPv6 的連線');
+    R.remoteClose(st, o.conn);
+    const f = frames(st, 'pc-b'), ssh = f.filter((x) => W.protoName(x) === 'SSHv2'), bulk = f.filter((x) => x.bulk), fin = f.filter((x) => x.fin), last = f[f.length - 1];
+    ok(ssh.length >= 4 && ssh.every((x) => x.v6 && x.src6 && x.dst6) && /Encrypted packet/.test(W.infoOf(ssh[0])) && W.frameLen(ssh[0]) === 118,
+      '擷取：IPv6 的 SSH 封包認得是 SSHv2（Encrypted packet），長度是 IPv6 標頭 40 + TCP 20 + 加密的內容');
+    ok(bulk.length >= 2 && bulk.every((x) => x.v6 && W.frameLen(x) === 1514) && fin.length === 2 && fin.every((x) => x.v6) && last.ack && !last.fin && !last.reply,
+      '資料區段是裝滿的（IPv6 的 MSS 1440）；連線結束是真的封包：FIN, ACK → FIN, ACK → ACK（closeFlow6）');
+  }
+  // ── 無狀態的 IPv6 ACL：只放行 TCP 22 的話，回程的封包也要另外放行 ──
+  {
+    const st = lab(), rt = st.devices.rt;
+    const bIf = rt.ifaces.find((i) => i.rt.v6 && i.rt.v6.addrs.some((a) => fmtIp6(a.ip).startsWith('2001:db8:b:')));
+    ios(st, 'rt', ['enable', 'conf t', 'ipv6 access-list NOSSH', 'deny tcp any any eq 22', 'permit ipv6 any any', 'exit', `interface ${bIf.label}`, 'ipv6 traffic-filter NOSSH in', 'end']);
+    const o = X.sshOpen(st, 'pc-b', SRV, 'u');
+    ok(!o.ok && /NOSSH/.test(o.reason) && ['denied', 'timeout'].includes(connErrno(o.res, 'pc-b', true)), `rt 進方向的 IPv6 ACL 擋掉 TCP 22：sshOpen 連不上，原因寫著 ACL 的名字（${connErrno(o.res, 'pc-b', true)}）`);
+    ios(st, 'rt', ['enable', 'conf t', 'no ipv6 access-list NOSSH', 'ipv6 access-list ONLY21', 'permit tcp any any eq 21', 'permit icmp any any', 'exit', `interface ${bIf.label}`, 'no ipv6 traffic-filter NOSSH in', 'ipv6 traffic-filter ONLY21 in', 'end']);
+    const c = F.ftpOpen(st, 'pc-b', SRV).conn;
+    F.ftpUser(st, c, 'u'); F.ftpPass(st, c, 'p');
+    const pv = F.ftpPasv(st, c, true), dc = F.ftpPasvConnect(st, c, pv);
+    ok(c && c.authed && pv.ok && !dc.ok && /ONLY21/.test(dc.reason),
+      'IPv6 的 ACL 只放行 TCP 21：控制連線登入得了，EPSV 講好的資料連線（另一個埠）被同一個 ACL 擋掉 —— IPv6 的 ACL 不記連線');
+  }
+  // ── ftp 走 IPv6：EPSV、EPRT |2|位址|埠|、LPSV / LPRT ──
+  {
+    const st = lab();
+    W.setCapture(st, 'pc-b', true);
+    const o = F.ftpOpen(st, 'pc-b', SRV), c = o.conn;
+    F.ftpUser(st, c, 'u'); F.ftpPass(st, c, 'p');
+    const op = { cmd: 'RETR', path: 'a.cfg', type: 'I' };
+    F.ftpPrep(st, c, op);
+    const pv = F.ftpPasv(st, c, true), dc = F.ftpPasvConnect(st, c, pv), cm = F.ftpCommand(st, c, op, { data: dc.data });
+    const xf = F.ftpTransfer(st, c, dc.data, op, cm), fin = F.ftpFinish(st, c, dc.data, op, xf);
+    ok(o.ok && c.v6 && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)\.$/.test(pv.lines[0]) && pv.ip === SRV && dc.ok && xf.ok && fin.lines[0] === '226 Transfer complete.',
+      'ftp 連 IPv6：EPSV 的回應照 vsftpd 的原文（括號後面有句點），資料連線連到控制連線的那個位址，下載完 226');
+    F.ftpPrep(st, c, op);
+    const pt = F.ftpPort(st, c, true), cm2 = F.ftpCommand(st, c, op, {}), ac = F.ftpActiveConnect(st, c, pt);
+    const xf2 = F.ftpTransfer(st, c, ac.data, op, cm2), fin2 = F.ftpFinish(st, c, ac.data, op, xf2);
+    ok(pt.ok && pt.req === `EPRT |2|${fmtIp6(c.src)}|${pt.port}|` && pt.lines[0] === '200 EPRT command successful. Consider using EPSV.' && ac.ok && ac.data.sport === 20 && xf2.ok && fin2.ok,
+      '主動模式：EPRT |2|自己的 IPv6 位址|埠|（2 是 IPv6），伺服器從 20 埠連回來');
+    const lp = F.ftpPasv(st, c, false), lr = F.ftpPort(st, c, false);
+    ok(lp.lines[0] === '500 Unknown command.' && !lp.ok && lr.lines[0] === '500 Unknown command.' && /^LPRT 6,16,(\d+,){16}2,\d+,\d+$/.test(lr.req),
+      '關掉 epsv6：tnftp 在 IPv6 上改送 LPSV / LPRT（PASV / PORT 寫不下 IPv6 的位址），vsftpd 不認得：500 Unknown command.');
+    const f = frames(st, 'pc-b'), names = f.map((x) => `${W.protoName(x)} ${W.infoOf(x)}`);
+    const epsv = f.find((x) => W.protoName(x) === 'FTP' && /Request: EPSV/.test(W.infoOf(x)));
+    ok(names.some((t) => /^FTP Request: PASS p$/.test(t)) && names.some((t) => /^FTP Request: EPRT \|2\|/.test(t)) && names.some((t) => /^FTP-DATA FTP Data: \d+ bytes \(EPASV\) \(RETR a\.cfg\)$/.test(t)) && names.some((t) => /^FTP-DATA .*\(EPRT\)/.test(t))
+      && epsv && epsv.v6 && W.frameLen(epsv) === 74 + 6,
+      '擷取：IPv6 的 FTP 指令與回應（PASS 是明文）、EPRT |2|、兩種模式的 FTP-DATA 都認得；EPSV 這一個封包 = 74 + 「EPSV」+ CRLF');
+  }
+  // ── tftp 走 IPv6 ──
+  {
+    const st = lab();
+    W.setCapture(st, 'pc-b', true);
+    const g = X.hostTftp(st, 'pc-b', { server: SRV, dir: 'get', name: 'a.cfg', mode: 'octet' });
+    const p = X.hostTftp(st, 'pc-b', { server: SRV, dir: 'put', name: 'up.cfg', file: { size: 100, md5: 'u', kind: 'config', lines: ['x'] } });
+    const rrq = frames(st, 'pc-b').find((x) => x.v6 && W.protoName(x) === 'TFTP' && x.data);
+    ok(g.ok && g.file && g.file.md5 === 'x' && p.ok && st.devices.srv.files['up.cfg'] && rrq && W.infoOf(rrq) === 'Read Request, File: a.cfg, Transfer type: octet',
+      'tftp 走 IPv6（UDP 69 由 transact6 送）：get / put 都成功，擷取裡的 Read Request 看得到檔名與模式');
+    st.devices.srv.services = st.devices.srv.services.filter((x) => x.port !== 69);
+    settle(st);
+    const n = X.hostTftp(st, 'pc-b', { server: SRV, dir: 'get', name: 'a.cfg' });
+    ok(!n.ok && n.err === 'timeout' && X.tftpHangs(n), '伺服器沒有 TFTP：一樣是等到逾時（tftp 不管 ICMPv6 的 Port Unreachable）');
+  }
+  // ── 用 IPv6 連設備的管理介面：access-class 只管 IPv4，IPv6 要 ipv6 access-class ──
+  {
+    const st = lab(), rt = st.devices.rt, rip = rt.ifaces.map((i) => i.rt.v6 && i.rt.v6.addrs.find((a) => a.src === 'static')).find(Boolean).ip;
+    ios(st, 'rt', ['enable', 'conf t', 'username admin privilege 15 secret Cisco123', 'ip access-list standard MGMT', 'permit 10.99.0.0 0.0.0.255', 'exit', 'line vty 0 4', 'transport input ssh', 'login local', 'access-class MGMT in', 'end']);
+    if (!(rt.mgmt.sshKey && rt.mgmt.sshKey.bits >= 768)) rt.mgmt.sshKey = { bits: 2048, gen: 1 };
+    const a = R.remoteOpen(st, 'pc-a', 'ssh', rip, 'admin');
+    ok(a.ok && a.kind === 'ios' && a.res.log.some((x) => /只有 access-class（IPv4）：它不管 IPv6 的連線/.test(x.text)) && R.remoteLogin(st, a.conn, 'Cisco123').ok,
+      'line vty 只有 access-class：IPv6 的 SSH 照樣連得進來，追蹤紀錄說要另外設 ipv6 access-class');
+    ok((st.dyn.vty.rt || []).some((v) => v.ip === fmtIp6(a.conn.src) && v.ip.startsWith('2001:db8:a:')), 'show users 看到的來源是 PC 的 IPv6 位址');
+    ios(st, 'rt', ['enable', 'conf t', 'ipv6 access-list V6MGMT', 'permit ipv6 2001:db8:b::/64 any', 'exit', 'line vty 0 4', 'ipv6 access-class V6MGMT in', 'end']);
+    const b = R.remoteOpen(st, 'pc-a', 'ssh', rip, 'admin'), c = R.remoteOpen(st, 'pc-b', 'ssh', rip, 'admin');
+    const cfg = [].concat(runningConfig(st, st.devices.rt)).join('\n');
+    ok(!b.ok && b.res.rst && /ipv6 access-class V6MGMT in 拒絕/.test(b.reason) && c.ok && / ipv6 access-class V6MGMT in/.test(cfg),
+      'ipv6 access-class V6MGMT in：不在 ACL 裡的來源被拒絕（RST），2001:db8:b::/64 的 pc-b 可以；running-config 有這一行');
+  }
+  // ── FortiGate：IPv6 的管理要 config ipv6 底下的 ip6-allowaccess ──
+  {
+    const st = level('l119'), fg = st.devices.fg, lan = fg.ifaces.find((i) => i.id === 'internal' || i.label === 'internal');
+    const fip = lan.rt.v6.addrs.find((a) => !fmtIp6(a.ip).startsWith('fe80')).ip;
+    fg.mgmt.ssh = true;
+    const a = R.remoteOpen(st, 'pc1', 'ssh', fip, 'admin');
+    const sess = fortiSession(() => st.devices.fg, () => st);
+    for (const l of ['config system interface', `edit ${lan.label}`, 'config ipv6', 'set ip6-allowaccess ping ssh', 'end', 'end']) sess.exec(l);
+    settle(st);
+    const b = R.remoteOpen(st, 'pc1', 'ssh', fip, 'admin');
+    const show = [];
+    for (const l of ['config system interface', `edit ${lan.label}`, 'config ipv6', 'show']) show.push(...sess.exec(l).out);
+    ok(!a.ok && !a.res.rst && /ip6-allowaccess/.test(a.reason) && b.ok && b.kind === 'forti' && show.some((l) => /set ip6-allowaccess ping ssh/.test(l)),
+      'FortiGate：介面的 allowaccess 只管 IPv4，IPv6 的 SSH 默默被丟掉（沒有 RST）；config ipv6 底下 set ip6-allowaccess ping ssh 之後連得進去，show 看得到');
+    const { transact6 } = await import('../src/engine/sim6.js');
+    const p1 = transact6(st, 'pc1', fip, { proto: 'icmp' });
+    for (const l of ['set ip6-allowaccess ssh', 'end', 'end']) sess.exec(l);
+    settle(st);
+    const p2 = transact6(st, 'pc1', fip, { proto: 'icmp' });
+    for (const l of ['config system interface', `edit ${lan.label}`, 'config ipv6', 'unset ip6-allowaccess', 'end', 'end']) sess.exec(l);
+    settle(st);
+    const p3 = transact6(st, 'pc1', fip, { proto: 'icmp' });
+    ok(p1.ok && !p2.ok && p2.log.some((x) => /ip6-allowaccess 裡沒有 ping/.test(x.text)) && p3.ok,
+      'ip6-allowaccess 裡沒有 ping：FortiGate 不回 IPv6 的 ping；unset 之後（沒有設過）照舊回應');
   }
 }
 

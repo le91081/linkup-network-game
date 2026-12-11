@@ -1,6 +1,7 @@
 // 主機終端機的檔案傳輸：scp、sftp、tftp、ftp（ftp 在 ui/term-ftp.js），以及家目錄裡的檔案（ls、cat、head、tail、rm、mv、cp、md5sum、dd）。
 // 引擎在 engine/hostxfer.js；這裡只管指令怎麼打、畫面上印什麼 —— 照 Ubuntu 24.04 的版本（OpenSSH 9.6、tftp-hpa 5.2）
-import { fmtIp } from '../engine/ip.js';
+import { fmtIp, parseIp } from '../engine/ip.js';
+import { fmtIp6, parseIp6 } from '../engine/ip6.js';
 import { connErrno, CONN_ERR } from '../engine/sim.js';
 import { remoteLogin, remoteClose, remoteBusy, remoteSend, sshMethods, hostKey } from '../engine/remote.js';
 import { md5Of } from '../engine/files.js';
@@ -70,8 +71,18 @@ const TFTP_HELP = [
 
 /** 選項後面跟著值的那幾個（值不是路徑）：跳過去 */
 const SSH_VAL_OPTS = new Set(['-i', '-c', '-l', '-F', '-J', '-S', '-D', '-B', '-b', '-R', '-X']);
-/** [帳號@]主機:路徑 —— scp 的遠端寫法（冒號前面不能有斜線，不然就是本機的路徑） */
-const remoteSpec = (s, user) => { const m = String(s).match(/^(?:([^@:/\s]+)@)?([^@:/\s]+):(.*)$/); return m ? { user: m[1] || user, host: m[2], path: m[3] } : null; };
+/**
+ * [帳號@]主機:路徑 —— scp 的遠端寫法（冒號前面不能有斜線，不然就是本機的路徑）。照 OpenSSH 的 colon()：IPv6 的位址要放在中括號裡
+ * （帳號@[2001:db8::1]:路徑），中括號裡的冒號不算；沒有中括號的話第一個冒號就是主機和路徑的分界（2001:db8::1:x 的主機變成 2001）
+ */
+const remoteSpec = (s, user) => {
+  const b = String(s).match(/^(?:([^@:/\s[\]]+)@)?\[([^\]\s/]+)\]:(.*)$/);
+  if (b) return { user: b[1] || user, host: b[2], path: b[3] };
+  const m = String(s).match(/^(?:([^@:/\s]+)@)?([^@:/\s[\]]+):(.*)$/);
+  return m ? { user: m[1] || user, host: m[2], path: m[3] } : null;
+};
+/** 主機和路徑合起來像一個沒有加中括號的 IPv6 位址（2001 + db8::1:x）：提示要加中括號 */
+const bareV6 = (host, rest) => /^[0-9a-f]{1,4}$/i.test(host) && /^[0-9a-f]{0,4}:/i.test(rest || '');
 const baseName = (p) => String(p).split('/').filter(Boolean).pop() || '';
 
 /**
@@ -410,21 +421,26 @@ export function xferTools(env) {
   /** scp / sftp 共用：解析名稱、連到 TCP 22（沒有回答就停在那裡重送 SYN）、確認主機金鑰、問密碼。被 Ctrl+C 打斷回傳 false */
   async function sshStart(tool, R, o, line, job) {
     const d = dev(), closed = () => print(tool === 'sftp' ? 'Connection closed' : o.legacy ? 'lost connection' : 'scp: Connection closed', 'bad');
-    if (/[[\]]/.test(R.host)) { print(`ssh: Could not resolve hostname ${R.host}: Name or service not known`, 'bad'); closed(); hint('這個模擬的 scp / sftp 只走 IPv4'); return undefined; }
-    const r0 = env.resolve(R.host);
-    if (!r0.ok) { print(`ssh: Could not resolve hostname ${R.host.toLowerCase()}: Name or service not known`, 'bad'); closed(); hint(r0.reason); return undefined; }
-    const ip = fmtIp(r0.ip), title = `${d.name}> ${line}`;
+    // IPv6 的位址（中括號已經拿掉了）：直接連，不用查 DNS
+    const lit6 = parseIp6(R.host);
+    const r0 = lit6 != null ? { ok: true, ip: lit6, log: [], hops: [] } : env.resolve(R.host);
+    if (!r0.ok) {
+      print(`ssh: Could not resolve hostname ${R.host.toLowerCase()}: Name or service not known`, 'bad'); closed();
+      hint(R.bare6 ? `${tool} 把第一個冒號當成主機和路徑的分界：主機變成「${R.host}」。IPv6 的位址要加中括號，例如 ${tool === 'scp' ? `scp r1-confg ${R.user}@[2001:db8::10]:` : `sftp ${R.user}@[2001:db8::10]`}` : r0.reason);
+      return undefined;
+    }
+    const v6 = lit6 != null, ip = v6 ? fmtIp6(r0.ip) : fmtIp(r0.ip), title = `${d.name}> ${line}`;
     let c = sshOpen(st(), d.id, r0.ip, R.user);
     app.showTrace(title, [...r0.log, ...c.res.log], [...r0.hops, ...c.res.hops], c.res);
     // SYN 沒有回答：和 ssh 一樣停在這裡等重送
-    const w = await env.waitConn(c.res, { run: (s, extra) => (c = sshOpen(s, d.id, r0.ip, R.user, extra)).res, title, timeout: o.timeout, by: `ConnectTimeout=${o.timeout}`, opt: `${tool} -o ConnectTimeout=3 ${o.rest}` });
+    const w = await env.waitConn(c.res, { v6, dst: v6 ? r0.ip : undefined, run: (s, extra) => (c = sshOpen(s, d.id, r0.ip, R.user, extra)).res, title, timeout: o.timeout, by: `ConnectTimeout=${o.timeout}`, opt: `${tool} -o ConnectTimeout=3 ${o.rest}` });
     if (w.aborted) return false;
     if (!c.ok) {
-      const e = connErrno(c.res, d.id);
+      const e = connErrno(c.res, d.id, v6);
       if (!c.refused && e === 'reset') { print('kex_exchange_identification: read: Connection reset by peer', 'bad'); print(`Connection reset by ${ip} port 22`, 'bad'); closed(); hint(env.RESET_NOTE + c.reason); return undefined; }
       print(`ssh: connect to host ${R.host} port 22: ${c.refused ? 'Connection refused' : e && e !== 'timeout' ? CONN_ERR[e] : 'Connection timed out'}`, 'bad');
       closed();
-      env.unrHint(c.res);
+      env.unrHint(c.res, v6);
       hint(w.note || c.reason);
       return undefined;
     }
@@ -702,7 +718,8 @@ export function xferTools(env) {
       const lh = hp(job.dst);
       if (!(lh.ok && !lh.name && dirThere(lh.dir))) { print(`${job.dst}: ${lh.ok && lh.name && allFiles()[lh.key] ? 'Not a directory' : 'No such file or directory'}`, 'bad'); return undefined; }
     }
-    return sshStart('scp', tgt || from[0], o, line, job);
+    const R = tgt || from[0];
+    return sshStart('scp', { ...R, bare6: bareV6(R.host, R.path) }, o, line, job);
   }
 
   // ───────────────────────── sftp ─────────────────────────
@@ -719,9 +736,10 @@ export function xferTools(env) {
     }
     o.rest = kept.join(' ');
     if (pos.length !== 1) { print('usage: sftp [-46AaCfNpqrv] [-B buffer_size] [-b batchfile] [-c cipher]', 'warn'); print('          [-D sftp_server_command] [-F ssh_config] [-i identity_file]', 'warn'); print('          [-J destination] [-l limit] [-o ssh_option] [-P port]', 'warn'); print('          [-R num_requests] [-S program] [-s subsystem | sftp_server]', 'warn'); print('          [-X sftp_option] destination', 'warn'); hint('例如 sftp backup@10.0.20.5'); return undefined; }
-    const m = pos[0].match(/^(?:([^@:/\s]+)@)?([^@:/\s]+)(?::(.*))?$/);
+    // 帳號@主機[:路徑]；IPv6 的位址要加中括號（帳號@[2001:db8::1]、帳號@[2001:db8::1]:目錄）
+    const m = pos[0].match(/^(?:([^@:/\s[\]]+)@)?\[([^\]\s/]+)\](?::(.*))?$/) || pos[0].match(/^(?:([^@:/\s]+)@)?([^@:/\s[\]]+)(?::(.*))?$/);
     if (!m) { print(`ssh: Could not resolve hostname ${pos[0]}: Name or service not known`, 'bad'); print('Connection closed', 'bad'); return undefined; }
-    return sshStart('sftp', { user: m[1] || USER, host: m[2] }, o, line, { path: m[3] || '' });
+    return sshStart('sftp', { user: m[1] || USER, host: m[2], bare6: bareV6(m[2], m[3]) }, o, line, { path: m[3] || '' });
   }
   const recOf = (x, args) => !!x.o.rec || args.some((y) => /^-[A-Za-z]*[rR]/.test(y));
 
@@ -922,7 +940,16 @@ export function xferTools(env) {
 
   // ───────────────────────── tftp ─────────────────────────
 
+  /** 連到哪一台：IPv4、IPv6 的位址（可以加中括號：[2001:db8::10]）或名稱。-4 / -6 限定只用那一種 */
   const tftpConnect = (x, host) => {
+    const bare = /^\[[^\]]*\]$/.test(host) ? host.slice(1, -1) : host, lit6 = parseIp6(bare);
+    if (lit6 != null) {
+      if (x.fam === 4) { print(`tftp: ${host}: Address family for hostname not supported`, 'bad'); hint('加了 -4 只用 IPv4：IPv6 的位址要拿掉 -4（或改用 -6）'); return false; }
+      x.host = bare; x.ip = lit6;
+      return true;
+    }
+    if (/[[\]]/.test(host)) { print(`tftp: ${host}: Name or service not known`, 'bad'); return false; }
+    if (x.fam === 6) { print(`tftp: ${host}: ${parseIp(host) != null ? 'Address family for hostname not supported' : 'Name or service not known'}`, 'bad'); hint('加了 -6 只用 IPv6：這個模擬的 tftp 用名稱只查 IPv4 的位址，IPv6 要直接寫位址'); return false; }
     const r = env.resolve(host);
     if (!r.ok) { print(`tftp: ${host}: Name or service not known`, 'bad'); hint(r.reason); return false; }
     x.host = host; x.ip = r.ip;
@@ -935,12 +962,12 @@ export function xferTools(env) {
     for (let k = 0; k < head.length; k++) {
       const a = head[k];
       if (a === '-v') x.verbose = true;
+      else if (a === '-4' || a === '-6') x.fam = +a[1];
       else if (a === '-m') x.mode = /^(bin|oct)/i.test(head[++k] || '') ? 'octet' : 'netascii';
       else if (a === '-V') { print('tftp-hpa 5.2, with readline, without tcpwrappers'); return undefined; }
       else if (a === '-R') k++;
       else if (!a.startsWith('-')) pos.push(a);
     }
-    if (pos[0] && (pos[0].includes(':') || /[[\]]/.test(pos[0]))) { print(`tftp: ${pos[0]}: Name or service not known`, 'bad'); hint('這個模擬的 tftp 只走 IPv4'); return undefined; }
     if (pos[0] && !tftpConnect(x, pos[0])) return undefined;
     if (cmd) {
       if (!x.ip || !cmd.length) { print('Usage: tftp [-4][-6][-v][-V][-l][-m mode][-w size][-R port:port] [host [port]] [-c command]', 'warn'); hint('例如 tftp 10.0.20.5 -c get r1-confg'); return undefined; }
@@ -1010,7 +1037,7 @@ export function xferTools(env) {
     if (is('get', 'g')) {
       // get <伺服器上的檔名> [本機的檔名]；還沒有 connect 的時候可以寫成 get <主機>:<檔名>
       let rname = a[0] || '';
-      const hm = rname.match(/^([^:/]+):(.+)$/);
+      const hm = rname.match(/^(\[[^\]/]+\]):(.+)$/) || rname.match(/^([^:/[\]]+):(.+)$/);
       if (hm) { if (!tftpConnect(x, hm[1])) return undefined; rname = hm[2]; }
       if (!rname || x.ip == null) { print('usage: get host:file host:file ... file, or', 'warn'); print('       get file file ... file if connected', 'warn'); return undefined; }
       const lname = a[1] || baseName(rname), lp = hp(lname);

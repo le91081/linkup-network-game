@@ -731,7 +731,7 @@ const HELP = {
   vlan: ['name <名稱>'],
   router: ['network <網段> <萬用遮罩> area 0', 'default-information originate', 'redistribute static | connected | bgp <AS> [subnets] [metric <n>] [metric-type 1|2] [route-map <名稱>]'],
   dhcp: ['network <網段> <遮罩>', 'default-router <IP>', 'dns-server <IP> [IP]', 'option 150 ip <TFTP 伺服器>（IP 電話下載設定檔）', 'option 43 hex f104.<WLC 的 IP（十六進位）>（Cisco AP 找無線控制器）', 'lease <天> [小時] [分鐘]', 'host <IP> <遮罩> 加上 hardware-address <MAC>（保留位址）'],
-  line: ['transport input ssh | telnet | all | none', 'access-class <名稱> in', 'login local'],
+  line: ['transport input ssh | telnet | all | none', 'access-class <名稱> in', 'ipv6 access-class <IPv6 ACL 名稱> in', 'login local'],
   acl: ['permit|deny <ip|tcp|udp|icmp|esp|gre> <來源> [埠] <目的> [埠]', '埠的寫法：eq <埠> [<埠>…]、neq <埠>、gt <埠>、lt <埠>、range <小> <大>（可以寫名稱：www、domain、bgp…）', 'ICMP 可以指定類型：echo、echo-reply、unreachable、port-unreachable、packet-too-big、time-exceeded（traceroute 要放行 time-exceeded 與 port-unreachable 回來）', '來源 / 目的的寫法：any、host <IP>、<網段> <萬用遮罩>', 'no <序號>   刪除一條規則'],
   stdacl: ['permit <網段> <萬用遮罩> | permit host <IP>'],
   radius: ['address ipv4 <IP>', 'key <共用密鑰>'],
@@ -4111,6 +4111,14 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
         return undefined;
       }],
       ['no access-class [...]', () => { dev().mgmt.allow = ''; delete dev().mgmt.aclName; }],
+      // ipv6 access-class：限制從 IPv6 連進來的 SSH / Telnet（access-class 只管 IPv4）。ACL 還不存在也收下，和 IOS 一樣（不存在等於全部放行）
+      ['ipv6 access-class <name> in', ([name]) => {
+        const m = dev().mgmt;
+        if (!m || S.cur === 'console') return undefined;
+        m.acl6Vty = name;
+        return undefined;
+      }],
+      ['no ipv6 access-class [...]', () => { const m = dev().mgmt; if (m) delete m.acl6Vty; }],
       // login local：用 username 建的帳號；login：只問線路密碼；no login：不驗證（非常危險）
       ['login authentication <name>', ([name]) => {
         const m = dev().mgmt;
@@ -7154,7 +7162,7 @@ export function runningConfig(state, dev) {
       if (m.conLogin === 'line') con.push(' login'); else if (m.conLogin === 'local') con.push(' login local');
       if (con.length) o.push('line con 0', ...con, '!');
     }
-    o.push('line vty 0 4', ` transport input ${tr}`, ...(allow.length ? [` access-class ${an} in`] : []),
+    o.push('line vty 0 4', ` transport input ${tr}`, ...(allow.length ? [` access-class ${an} in`] : []), ...(m.acl6Vty ? [` ipv6 access-class ${m.acl6Vty} in`] : []),
       ...(et != null && et !== 600 ? [` exec-timeout ${Math.floor(et / 60)} ${et % 60}`] : []), ...(m.vtyPriv != null ? [` privilege level ${m.vtyPriv}`] : []), ...(m.vtyPass ? [` password ${pw(m.vtyPass, m.vtyPassEnc ?? true)}`] : []),
       ...(dev.aaa && dev.aaa.on && (m.vtyAuthList || Object.keys(dev.aaa.authn || {}).length) ? (m.vtyAuthList ? [` login authentication ${m.vtyAuthList}`] : []) : [m.vtyLogin === 'local' ? ' login local' : m.vtyLogin === 'none' ? ' no login' : ' login']));
   }

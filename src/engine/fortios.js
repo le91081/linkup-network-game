@@ -187,6 +187,7 @@ function fg6Read(i) {
   else if (i.mode6 === 'auto') Object.assign(f, { 'ip6-mode': ['dhcp'], ...(i.pd6 ? { 'dhcp6-prefix-delegation': ['enable'] } : {}) });
   else if (i.ip6) Object.assign(f, { 'ip6-mode': ['static'], 'ip6-address': [i.ip6] });
   if (i.ra && (i.gp6 || i.ip6)) f['ip6-send-adv'] = ['enable'];
+  if (Array.isArray(i.access6) && i.access6.length) f['ip6-allowaccess'] = [...i.access6];
   return Object.keys(f).length ? [{ key: '', f }] : [];
 }
 function fg6Write(d, i, e) {
@@ -208,8 +209,14 @@ function fg6Write(d, i, e) {
     i.gp6 = { name: up, suffix: sfx.toLowerCase() };
   } else return ERR('ip6-mode 必須是 static、dhcp 或 delegated');
   i.ra = (one('ip6-send-adv') || '').toLowerCase() === 'enable';
+  // ip6-allowaccess：IPv6 從這個介面可以用哪些方式管理（和 IPv4 的 allowaccess 分開設定，預設是空的）
+  const acc = (f['ip6-allowaccess'] || []).map((x) => x.toLowerCase());
+  const bad = acc.find((x) => !FG6_ACCESS.includes(x));
+  if (bad) return ERR(`ip6-allowaccess 不認得「${bad}」：可以是 ${FG6_ACCESS.join(' ')}`);
+  if (acc.length) i.access6 = [...new Set(acc)]; else delete i.access6;
   return undefined;
 }
+const FG6_ACCESS = ['ping', 'https', 'ssh', 'http', 'telnet', 'snmp', 'fgfm'];
 
 const SEC = {
   'system global': {
@@ -231,7 +238,7 @@ const SEC = {
   'system interface': {
     noCreate: true, fields: { type: 'b', mode: 'b', ip: 'b', allowaccess: 'b', username: 'q', password: 'b', 'mtu-override': 'b', mtu: 'b', 'tcp-mss': 'b' },
     // config ipv6：static（固定位址）、dhcp（WAN：SLAAC 與 DHCPv6 前綴委派）、delegated（從上游介面委派的前綴切一段）
-    subs: { ipv6: { single: true, fields: { 'ip6-mode': 'b', 'ip6-address': 'b', 'ip6-send-adv': 'b', 'dhcp6-prefix-delegation': 'b', 'ip6-upstream-interface': 'q', 'ip6-subnet': 'b' } } },
+    subs: { ipv6: { single: true, fields: { 'ip6-mode': 'b', 'ip6-address': 'b', 'ip6-send-adv': 'b', 'dhcp6-prefix-delegation': 'b', 'ip6-upstream-interface': 'q', 'ip6-subnet': 'b', 'ip6-allowaccess': 'b' } } },
     read: (d) => d.ifaces.map((i) => ({
       key: i.id,
       sub: { ipv6: fg6Read(i) },

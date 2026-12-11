@@ -1662,3 +1662,61 @@ test('家目錄的子目錄：mkdir -p、cd 之後提示字元跟著變、ls -l 
   await expect(page.locator('#panel')).toContainText('r1/logs/');
   expect(await scan(page, '#panel', '伺服器・檔案（目錄）')).toEqual([]);
 });
+
+test('IPv6 的 ssh / scp / sftp / ftp / tftp：scp 與 sftp 的位址要中括號、ssh 不加；ftp 走 EPSV 與 EPRT |2|，關掉 epsv6 之後 vsftpd 不認得 LPSV；封包擷取看得到 IPv6 的 FTP 指令與 FTP-DATA', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l34');
+  await page.evaluate(() => {
+    const app = window.linkup, d = app.state.devices.srv;
+    d.services = [...(d.services || []), { proto: 'tcp', port: 22, name: 'SSH' }, { proto: 'tcp', port: 21, name: 'FTP' }, { proto: 'udp', port: 69, name: 'TFTP' }];
+    d.files = { 'a.cfg': { size: 1200, md5: 'abc', kind: 'config', lines: ['hostname A'], t: 0 } };
+    d.ftpUsers = [{ user: 'u', pass: 'p' }];
+    app.changed();
+  });
+  await pick(page, 'pc-b', '封包擷取');
+  await page.locator('#panel .btn', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc-b', '終端機');
+  const prompt = page.locator('#panel .term-line');
+  // ssh 不用中括號；scp 沒加中括號的話，第一個冒號前面的 2001 被當成主機
+  await typeCmd(page, 'ssh u@[2001:db8:a::10]');
+  await expect(out(page)).toContainText('ssh: Could not resolve hostname [2001:db8:a::10]: Name or service not known');
+  await typeCmd(page, 'scp a.cfg u@2001:db8:a::10:');
+  await expect(out(page)).toContainText('ssh: Could not resolve hostname 2001: Name or service not known');
+  await typeCmd(page, 'scp u@[2001:db8:a::10]:a.cfg .');
+  await expect(out(page)).toContainText("The authenticity of host '2001:db8:a::10 (2001:db8:a::10)' can't be established.");
+  await typeCmd(page, 'yes', 'p');
+  await expect(out(page)).toContainText("Warning: Permanently added '2001:db8:a::10' (ED25519) to the list of known hosts.");
+  await expect(out(page)).toContainText(/100% +1200/);
+  await typeCmd(page, 'sftp u@[2001:db8:a::10]', 'p');
+  await expect(out(page)).toContainText('Connected to 2001:db8:a::10.');
+  await typeCmd(page, 'ls -l', 'bye');
+  await expect(out(page)).toContainText(/-rw-r--r-- +1 u +u +1200 .* a[.]cfg/);
+  // ftp：IPv6 上是 EPSV（vsftpd 的回應後面有句點）與 EPRT |2|；epsv6 off 改送 LPSV / LPRT，vsftpd 不認得
+  await typeCmd(page, 'clear', 'ftp 2001:db8:a::10', 'u', 'p', 'ls');
+  await expect(out(page)).toContainText('230 Login successful.');
+  await expect(out(page)).toContainText(/229 Entering Extended Passive Mode \([|]{3}\d+[|]\)[.]/);
+  await expect(out(page)).toContainText('226 Directory send OK.');
+  await typeCmd(page, 'passive off', 'get a.cfg');
+  await expect(out(page)).toContainText('200 EPRT command successful. Consider using EPSV.');
+  await expect(out(page)).toContainText('226 Transfer complete.');
+  await typeCmd(page, 'passive on', 'epsv6 off', 'ls');
+  await expect(out(page)).toContainText('EPSV/EPRT on IPv6 off.');
+  await expect(out(page)).toContainText('500 Unknown command.');
+  await expect(out(page)).toContainText('Passive mode refused.');
+  await typeCmd(page, 'status');
+  await expect(out(page)).toContainText('Use of EPSV/EPRT cmds for IPv6: off.');
+  await typeCmd(page, 'bye');
+  await expect(prompt).toContainText('user@pc-b:~$');
+  // tftp：-4 配 IPv6 的位址是錯的；不加就走 IPv6
+  await typeCmd(page, 'clear', 'tftp -4 2001:db8:a::10 -c get a.cfg', 'tftp -v 2001:db8:a::10 -c get a.cfg b.cfg', 'ls');
+  await expect(out(page)).toContainText('Address family for hostname not supported');
+  await expect(out(page)).toContainText('getting from 2001:db8:a::10:a.cfg to b.cfg [netascii]');
+  await expect(out(page)).toContainText('Received 1200 bytes in');
+  expect(await scan(page, '#panel', 'PC・終端機（IPv6 的檔案傳輸）')).toEqual([]);
+  await pick(page, 'pc-b', '封包擷取');
+  await expect(page.locator('#panel')).toContainText('Request: EPSV');
+  await expect(page.locator('#panel')).toContainText(/Request: EPRT [|]2[|]2001:db8:b:/);
+  await expect(page.locator('#panel')).toContainText('(EPASV)');
+  await expect(page.locator('#panel')).toContainText('Encrypted packet');
+  await expect(page.locator('#panel')).toContainText('Read Request, File: a.cfg');
+});
