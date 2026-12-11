@@ -8,6 +8,7 @@
 //     pass：無狀態、只放行這一個方向，回程要另外一條 zone-pair 也 pass
 //     drop：丟掉（class-default 預設就是 drop）
 // - self zone 是路由器自己：沒有指向 self 的 zone-pair 時，進出路由器本身的流量都放行
+// - IPv4 與 IPv6 用同一套 zone、zone-pair 與 policy-map（IPv6 的部分在 sim6.js 的 zbf6）
 //
 // d.zbf = { zones: { 名稱: { desc } }, cmaps: { 名稱: { any, match: [{ t: 'protocol' | 'acl', v }] } },
 //           pmaps: { 名稱: [{ cls, act: 'inspect' | 'pass' | 'drop', log }] }, pairs: { 名稱: { src, dst, policy } } }
@@ -29,6 +30,15 @@ export function cmapHit(cm, pkt, aclOk) {
   const one = (m) => (m.t === 'protocol' ? protoHit(m.v, pkt) : m.t === 'acl' ? aclOk(m.v, pkt) : false);
   return cm.any ? cm.match.some(one) : cm.match.every(one);
 }
+/**
+ * show policy-map type inspect zone-pair sessions 那一行的協定：class 是用 match protocol <名稱> 比對到的就印那個名稱（ssh、https、dns…），
+ * 用 match protocol tcp | udp 或 match access-group 比對到的印 tcp / udp / icmp
+ */
+export function zbfL7(d, cls, e) {
+  const cm = d.zbf && d.zbf.cmaps[cls];
+  const m = cm && cm.match.find((x) => x.t === 'protocol' && protoHit(x.v, { proto: e.proto, dport: e.dport }));
+  return m ? m.v : e.proto;
+}
 /** 這兩個介面之間需不需要 zone-pair（null = 不受 ZBF 管） */
 export function zbfNeeds(d, inIf, outIf) {
   if (!zbfActive(d)) return false;
@@ -43,7 +53,7 @@ const pairOf = (d, zi, zo) => Object.entries((d.zbf && d.zbf.pairs) || {}).find(
  * 依 ZBF 判斷這個封包能不能從 inIf 到 outIf（inIf / outIf 是 null 代表路由器自己：self zone）。
  * 回傳 { ok, act, pair, cls, reason }
  */
-export function zbfCheck(d, inIf, outIf, pkt, aclOk) {
+export function zbfCheck(d, inIf, outIf, pkt, aclOk, quiet) {
   if (!zbfActive(d)) return { ok: true };
   const zi = inIf ? inIf.zone || null : 'self', zo = outIf ? outIf.zone || null : 'self';
   const lab = (i) => (i ? i.label : d.name);
@@ -65,15 +75,19 @@ export function zbfCheck(d, inIf, outIf, pkt, aclOk) {
   for (const c of pm) {
     if (c.cls === 'class-default') continue;
     if (cmapHit(d.zbf.cmaps[c.cls], pkt, aclOk)) {
-      c.hits = (c.hits || 0) + 1;
+      if (!quiet) c.hits = (c.hits || 0) + 1;
       return c.act === 'drop' ? { ok: false, act: 'drop', pair: name, cls: c.cls, reason: `${d.name} 的 zone-pair ${name} 裡 class ${c.cls} 的動作是 drop` }
         : { ok: true, act: c.act || 'inspect', pair: name, cls: c.cls };
     }
   }
   const def = pm.find((c) => c.cls === 'class-default');
+  if (def && !quiet) def.hits = (def.hits || 0) + 1; // class-default 也有計數（丟掉的封包數）
   if (def && def.act === 'pass') return { ok: true, act: 'pass', pair: name, cls: 'class-default' };
   if (def && def.act === 'inspect') return { ok: true, act: 'inspect', pair: name, cls: 'class-default' };
-  return { ok: false, act: 'drop', pair: name, cls: 'class-default', reason: `${d.name} 的 zone-pair ${name}（${zi} → ${zo}）沒有任何 class 符合這個封包，class-default 丟掉 (drop)` };
+  // 回程的封包（pass 是無狀態的）：來源埠才是服務的埠，match protocol 看的是目的埠，所以比對不到
+  const back = pkt.reply && (pkt.proto === 'tcp' || pkt.proto === 'udp') && pm.some((c) => c.act === 'pass' && c.cls !== 'class-default')
+    ? `。這是回程的封包（來源埠 ${pkt.sport} → 目的埠 ${pkt.dport}）：match protocol 比對的是目的埠（服務的埠），回程的封包比對不到 —— 要用 pass 放行回程，class-map 要用 match access-group（ACL 在來源那一邊寫 eq ${pkt.sport}）；或是去程直接用 inspect，回程就會自動放行` : '';
+  return { ok: false, act: 'drop', pair: name, cls: 'class-default', reason: `${d.name} 的 zone-pair ${name}（${zi} → ${zo}）沒有任何 class 符合這個封包，class-default 丟掉 (drop)${back}` };
 }
 
 /** running-config 的 ZBF 部分（class-map、policy-map、zone、zone-pair；介面的 zone-member 另外印） */

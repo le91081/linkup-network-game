@@ -98,7 +98,7 @@ function parseHop(d, line, sessUser) {
   if (nx && ip4 != null && c.endsWith('6')) return { err: `% Invalid host/interface ${host}`, hint: `${c} 只接 IPv6 的位址：IPv4 用 ${proto}` };
   if (port != null && port !== (proto === 'ssh' ? 22 : 23)) return { err: nx ? `${proto === 'ssh' ? `ssh: connect to host ${host} port ${port}` : 'telnet: Unable to connect to remote host'}: Connection refused` : IOS_ERR.refused, hint: '這個模擬的設備只在標準的埠（SSH 22、Telnet 23）上聽' };
   if (proto === 'ssh' && !user) user = sessUser || (nx ? 'admin' : '');
-  if (proto === 'ssh' && !user) return { err: '% ssh 要指定帳號：ssh -l <帳號> <位址>', hint: 'console 上沒有登入的帳號，IOS 不知道要用哪一個' };
+  if (proto === 'ssh' && !user) return { err: '% No user specified nor available for SSH client', hint: 'console 上沒有登入的帳號，IOS 不知道要用哪一個：用 ssh -l <帳號> <位址> 指定' };
   if (vrf && vrf !== 'default' && !(d.vrfs || {})[vrf] && !d.ifaces.some((i) => (i.vrf || '') === vrf)) return { err: nx ? `% VRF ${vrf} not found` : `% VRF ${vrf} does not have a usable source address` };
   return { proto, user, host, ip: ip4 != null ? ip4 : ip6, v6: ip6 != null, vrf: vrf === 'default' ? '' : vrf, src, port };
 }

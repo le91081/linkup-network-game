@@ -13993,7 +13993,7 @@ console.log('\n網路設備自己連到別台：IOS 的 ssh -l / telnet、NX-OS 
     const j = ort('ssh -l netadmin 192.168.100.2', 'Oob-Admin#26', 'configure terminal', 'exit', 'exit');
     ok(j.prompt === 'OOB-RT#' && (j.out.match(/closed by foreign host/g) || []).length === 1, '在對方的設定模式裡 exit 只是回上一層；最外層的 exit 才結束連線');
     const k = ort('ssh 192.168.100.2');
-    ok(/ssh 要指定帳號/.test(k.out) && !k.hop, 'console 上沒有登入的帳號：ssh 要加 -l');
+    ok(/^% No user specified nor available for SSH client/.test(k.out) && !k.hop, 'console 上沒有登入的帳號：% No user specified nor available for SSH client（要加 -l）');
   }
 
   // ── NX-OS（l159）：OpenSSH 的用戶端、vrf、ssh6；IOS → NX-OS → IOS 一層一層連 ──
@@ -14057,6 +14057,64 @@ console.log('\n網路設備自己連到別台：IOS 的 ssh -l / telnet、NX-OS 
     ok(srv.files['rt2.cfg'] && srv.files['rt3.cfg'] && /bytes copied/.test(e.out + f.out) && cap.includes('Request: EPSV') && !cap.includes('Request: PASV') && cap.some((l) => /^Write Request, File: rt\.cfg/.test(l)),
       'scp:// 與 ftp:// 也可以用 IPv6；IOS 的 FTP 用戶端在 IPv6 上送 EPSV（PASV 寫不下 IPv6 的位址）');
   }
+}
+
+console.log('\nIOS 的 ZBF 也管 IPv6：同一套 zone-pair；inspect 記下連線（閒置照 parameter-map 的預設值），pass 是無狀態的，match access-group 只比對 ipv6 access-list，self zone');
+{
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { transact6, flowSend6 } = await import('../src/engine/sim6.js');
+  const { parseIp6 } = await import('../src/engine/ip6.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l123'), s = lv.setup();
+  s.v6 = true; settle(s);
+  const app = { state: s, showTrace() {}, refreshLive() {}, tick() {} }, S = iosSession(() => s.devices.r1, () => s, null, { console: true });
+  const run = (...ls) => { const o = []; for (const l of ls) { const r = iosRun(app, 'r1', S, l, (t) => o.push(t)); if (r && r.changed) settle(s); } return o.join('\n'); };
+  run('enable', 'configure terminal', 'line con 0', 'exec-timeout 0 0', 'exit', 'ipv6 unicast-routing', 'interface gi0/0/1', 'ipv6 address 2001:db8:10::1/64', 'exit', 'interface gi0/0/2', 'ipv6 address 2001:db8:20::1/64', 'end');
+  Object.assign(s.devices.pc1.ifaces[0], { mode6: 'static', ip6: '2001:db8:10::21/64', gw6: '2001:db8:10::1' });
+  Object.assign(s.devices.web.ifaces[0], { mode6: 'static', ip6: '2001:db8:20::10/64', gw6: '2001:db8:20::1' });
+  settle(s);
+  const WEB = parseIp6('2001:db8:20::10'), PC = parseIp6('2001:db8:10::21');
+  const t6 = (from, ip, spec) => transact6(s, from, ip, spec);
+  ok(t6('pc1', WEB).ok && t6('web', PC, { proto: 'tcp', dport: 445 }).ok, '還沒有 zone：IPv6 什麼都通');
+  lv.solve(s); settle(s);
+  const p = t6('pc1', WEB), ssh = t6('pc1', WEB, { proto: 'tcp', dport: 22 }), w80 = t6('pc1', WEB, { proto: 'tcp', dport: 80 }), back = t6('web', PC, { proto: 'tcp', dport: 445 });
+  ok(p.ok && ssh.ok && p.log.some((x) => x.text === 'ZBF：zone-pair IN-DMZ 的 class IN-DMZ-CM → inspect（記下連線，回程自動放行）') && p.log.some((x) => /inspect 記下了這條連線，回程自動放行/.test(x.text)),
+    '加進 zone 之後，IPv6 也照 IPv4 的 zone-pair 走：match protocol icmp / ssh 的 inspect 放行 ping6 與 SSH，回程自動放行');
+  ok(!w80.ok && /class-default 丟掉 \(drop\)/.test(w80.reason) && !back.ok && /沒有 DMZ → INSIDE 的 zone-pair.*IPv6 也一樣/.test(back.reason), '沒有 class 符合（TCP 80）被 class-default 丟掉；DMZ → INSIDE 沒有 zone-pair，IPv6 也不通');
+  const cnt = run('show policy-map type inspect zone-pair'), dmz = cnt.slice(cnt.indexOf('Zone-pair: IN-DMZ'), cnt.indexOf('Zone-pair: OUT-DMZ'));
+  ok(/Class-map: class-default \(match-any\)\n      Match: any\n      Drop\n        1 packets/.test(dmz), 'class-default 也有計數：被丟掉的 TCP 80 算 1 個封包');
+  const sh = run('show policy-map type inspect zone-pair sessions');
+  ok(/Session ID 0x00000001 \[2001:DB8:10::21\]:128=>\[2001:DB8:20::10\]:\d+ icmp SIS_OPEN/.test(sh) && /Session ID 0x00000002 \[2001:DB8:10::21\]:\d+=>\[2001:DB8:20::10\]:22 ssh SIS_CLOSING/.test(sh),
+    'show policy-map type inspect zone-pair sessions 列出 IPv6 的連線（[位址]:埠、大寫）；協定印 class 比對到的那一個（ssh）；做完就關的 TCP 是 SIS_CLOSING');
+  const k = t6('pc1', WEB, { proto: 'tcp', dport: 22, keep: true }), flow = { src: k.srcIp, dst: WEB, sport: k.sport, dport: 22, to: 'web', data: 'x' };
+  s.clock += 11;
+  const sh2 = run('show policy-map type inspect zone-pair sessions');
+  ok(!/icmp SIS_OPEN/.test(sh2) && !/SIS_CLOSING/.test(sh2) && /:22 ssh SIS_OPEN/.test(sh2), '11 秒之後：ICMP（閒置 10 秒）與關掉的 TCP（finwait 1 秒）都不見了，還開著的 SSH 留著');
+  s.clock += 3000;
+  const f1 = flowSend6(s, 'pc1', flow);
+  s.clock += 3601;
+  const f2 = flowSend6(s, 'pc1', flow);
+  ok(f1.ok && !f2.ok && /inspect 的連線表裡沒有這條連線：不是 SYN 的 TCP 封包會被丟掉/.test(f2.reason), '開著的 SSH：有封包經過就重新計時；閒置超過 3600 秒，連線紀錄被移除，之後的封包被丟掉');
+  run('configure terminal', 'policy-map type inspect IN-DMZ-PM', 'class type inspect IN-DMZ-CM', 'pass', 'end');
+  const ps = t6('pc1', WEB);
+  ok(!ps.ok && ps.phase === 'reply' && /這是回程的封包：去程如果用的是 pass/.test(ps.reason), 'pass 是無狀態的：去程過得去，回程（DMZ → INSIDE）沒有 zone-pair 就回不來');
+  run('configure terminal', 'class-map type inspect match-any DMZ-IN-CM', 'match protocol icmp', 'match protocol ssh', 'exit', 'policy-map type inspect DMZ-IN-PM', 'class type inspect DMZ-IN-CM', 'pass', 'exit', 'exit',
+    'zone-pair security DMZ-IN source DMZ destination INSIDE', 'service-policy type inspect DMZ-IN-PM', 'end');
+  const pb = t6('pc1', WEB), sb = t6('pc1', WEB, { proto: 'tcp', dport: 22 });
+  ok(pb.ok && !sb.ok && /來源埠 22 → 目的埠 \d+）：match protocol 比對的是目的埠/.test(sb.reason), '回程也 pass：ICMPv6 過得去；SSH 的回程來源埠是 22，match protocol ssh 比對不到（提示用 match access-group）');
+  run('configure terminal', 'ip access-list extended ALT4', 'permit tcp any any eq 8443', 'exit', 'class-map type inspect match-all ALT-CM', 'match access-group name ALT4', 'exit', 'policy-map type inspect IN-DMZ-PM', 'class type inspect ALT-CM', 'inspect', 'end');
+  s.devices.web.services.push({ proto: 'tcp', port: 8443, name: 'ALT' }); settle(s);
+  const a4 = t6('pc1', WEB, { proto: 'tcp', dport: 8443 });
+  run('configure terminal', 'ipv6 access-list ALT6', 'permit tcp any any eq 8443', 'exit', 'class-map type inspect match-any ALT-CM', 'match access-group name ALT6', 'end');
+  const a6 = t6('pc1', WEB, { proto: 'tcp', dport: 8443 });
+  ok(!a4.ok && /match access-group name ALT4 是 IPv4 的 ACL，比對不到 IPv6 的封包/.test(a4.reason) && a6.ok, 'match access-group 只比對同一種的 ACL：IPv4 的 ALT4 比對不到 IPv6，加上 ipv6 access-list ALT6 就過得去');
+  run('configure terminal', 'class-map type inspect match-any SELF-CM', 'match protocol ssh', 'exit', 'policy-map type inspect SELF-PM', 'class type inspect SELF-CM', 'inspect', 'exit', 'exit',
+    'zone-pair security IN-SELF source INSIDE destination self', 'service-policy type inspect SELF-PM', 'end');
+  const me = t6('pc1', parseIp6('2001:db8:10::1'));
+  ok(!me.ok && /zone-pair IN-SELF（INSIDE → self）沒有任何 class 符合/.test(me.reason), 'self zone：有了 INSIDE → self 的 zone-pair，ping6 路由器自己也要它放行');
+  const n0 = (s.dyn.zbf6.r1 || []).length, q = t6('pc1', WEB, { quiet: true });
+  ok(q.ok && s.dyn.zbf6.r1.length === n0, '不留紀錄的檢查（quiet）也照 ZBF 判斷，但不會在連線表留下一筆');
 }
 
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');

@@ -27,7 +27,7 @@ export function zbfCard(ctx) {
   const edit = () => (dev.zbf ||= newZbf());
   const zones = Object.keys(z.zones);
   const card = h('div', { class: 'card zbf' }, cardHead('Zone-Based Firewall', badge(zbfActive(dev) ? 'on' : 'off', zbfActive(dev) ? '啟用中' : '沒有介面在 zone 裡')),
-    note('muted', '介面加進 zone 之後：同一個 zone 互通；不同 zone 之間要有 zone-pair 放行（inspect 回程自動放行，pass 只放單一方向）；有 zone 和沒有 zone 的介面之間一律不通。路由器自己是 self zone。'));
+    note('muted', '介面加進 zone 之後：同一個 zone 互通；不同 zone 之間要有 zone-pair 放行（inspect 回程自動放行，pass 只放單一方向）；有 zone 和沒有 zone 的介面之間一律不通。路由器自己是 self zone。IPv4 與 IPv6 都照同一套 zone-pair 走。'));
   // zone 與介面
   const zl = h('div', { class: 'chips' }, zones.map((n) => h('span', { class: 'chip mono' }, n, del(() => {
     if (dev.ifaces.some((i) => i.zone === n) || Object.values(z.pairs).some((p) => p.src === n || p.dst === n)) return toast(`zone ${n} 還有介面或 zone-pair 在用`, 'bad');

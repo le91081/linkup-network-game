@@ -37,8 +37,9 @@ export const SECURITY = [
     id: 'zbf', t: 'ZBF（區域式防火牆）', en: 'Zone-Based Firewall', cat: 'security', keys: ['ZBF', 'zone-pair', 'Zone-Based Firewall', 'inspect'], tags: ['ZBF', 'zone', 'inspect'],
     sum: 'Cisco 路由器上的有狀態防火牆：介面分進不同的 zone，zone 之間預設全部擋，用 zone-pair 加上 policy-map 決定放行（inspect 會記住連線、回程自動放行）。',
     body: ['同一個 zone 的介面之間預設互通；介面一放進 zone，跟沒有 zone 的介面之間就完全不通。pass 是無狀態的放行（回程要另外寫），inspect 才有狀態。',
+      'IPv6 也照同一套 zone 與 zone-pair 走：介面加進 zone 之後，只想著 IPv4 的政策會讓 IPv6 全部不通（或只放行 match protocol 比對得到的）。match protocol icmp 也比對 ICMPv6；match access-group name 只比對同一種的 ACL —— IPv6 的封包要另外寫 ipv6 access-list。鄰居探索（NS / NA / RA）不受 ZBF 管。inspect 記下的連線閒置太久會被移除（parameter-map type inspect 的預設：TCP 3600 秒、UDP 30 秒、ICMP 10 秒），之後的封包就被丟掉。',
       'class-map 用 match protocol 比對的時候，路由器會照那個協定去看內容：match protocol ftp 加上 inspect，FTP 的資料連線（被動、主動都算）自動放行。只寫 match protocol tcp 或用 ACL 比對 TCP 21，路由器不知道那是 FTP：被動模式要靠政策本來就放行那些高位埠，主動模式從伺服器連回來的那一條沒有對應的 zone-pair，過不去。'],
-    cmd: [{ v: 'Cisco IOS', c: ['zone security INSIDE', 'zone security OUTSIDE', 'class-map type inspect match-any WEB', ' match protocol https', 'policy-map type inspect IN-OUT', ' class type inspect WEB', '  inspect', 'zone-pair security IN-OUT source INSIDE destination OUTSIDE', ' service-policy type inspect IN-OUT', 'interface Gi0/0/1', ' zone-member security INSIDE'] }],
+    cmd: [{ v: 'Cisco IOS', c: ['zone security INSIDE', 'zone security OUTSIDE', 'class-map type inspect match-any WEB', ' match protocol https', 'policy-map type inspect IN-OUT', ' class type inspect WEB', '  inspect', 'zone-pair security IN-OUT source INSIDE destination OUTSIDE', ' service-policy type inspect IN-OUT', 'interface Gi0/0/1', ' zone-member security INSIDE', 'ipv6 access-list WEB6', ' permit tcp any any eq 8443', 'class-map type inspect match-any WEB', ' match access-group name WEB6', 'show policy-map type inspect zone-pair sessions'] }],
     see: ['acl', 'stateful-fw'],
   },
   {

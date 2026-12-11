@@ -33,10 +33,10 @@ import { portByName } from '../engine/ios.js';
 import { isHopCmd, hopStart, hopInput } from './ioshop.js';
 import { isIos, confregOf, hex4 } from '../engine/ios.js';
 import { fmtMask } from '../engine/ip.js';
-import { nat64Rows, nat64Stats, clearNat64 } from '../engine/sim6.js';
+import { nat64Rows, nat64Stats, clearNat64, zbf6Rows } from '../engine/sim6.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { vtpCapable, vtpOf, vtpStatusLines } from '../engine/vtp.js';
-import { zbfActive } from '../engine/zbf.js';
+import { zbfActive, zbfL7 } from '../engine/zbf.js';
 import { envPowerLines } from '../engine/power.js';
 import { powerInlineLines, powerInlineBtLines, powerInlineDetail } from '../engine/poe.js';
 import { coppLines, cpuLines } from '../engine/copp.js';
@@ -2385,7 +2385,10 @@ function zbfSessions(st, d, counts) {
   if (d.kind !== 'router') return ['% 這個指令只適用於路由器'];
   const z = d.zbf, pairs = Object.entries((z && z.pairs) || {});
   if (!zbfActive(d) || !pairs.length) return ['（沒有任何套用了政策的 zone-pair）'];
-  const rows = sessionRows(st, d).filter((e) => e.zp && !e.zbfPass);
+  const rows = sessionRows(st, d).filter((e) => e.zp && !e.zbfPass), rows6 = zbf6Rows(st, d);
+  // ICMP 的連線：來源那一邊印 Echo 的類型（ICMP 8、ICMPv6 128），目的那一邊印識別碼。IPv6 的位址放在中括號裡、印成大寫，外面沒有小括號
+  const v4 = (e) => (e.proto === 'icmp' ? `(${fmtIp(e.src)}:8)=>(${fmtIp(e.dst)}:${e.sport || 0})` : `(${fmtIp(e.src)}:${e.sport})=>(${fmtIp(e.dst)}:${e.dport})`);
+  const v6 = (e) => `[${e.src.toUpperCase()}]:${e.proto === 'icmp' ? 128 : e.sport}=>[${e.dst.toUpperCase()}]:${e.dport}`;
   const o = [];
   for (const [n, p] of pairs) {
     if (!p.policy) continue;
@@ -2399,9 +2402,10 @@ function zbfSessions(st, d, counts) {
       o.push(`      ${act === 'inspect' ? 'Inspect' : act === 'pass' ? 'Pass' : 'Drop'}`);
       if (counts || act !== 'inspect') o.push(`        ${c.hits || 0} packets`);
       if (act === 'inspect') {
-        const ss = rows.filter((e) => e.zp === n && e.zcls === c.cls);
-        o.push(ss.length ? '        Established Sessions' : '        （目前沒有連線）');
-        ss.forEach((e, k) => o.push(`         Session ID 0x${(k + 1).toString(16).padStart(8, '0')} (${fmtIp(e.src)}:${e.sport})=>(${fmtIp(e.dst)}:${e.dport}) ${e.proto} SIS_OPEN`));
+        const ss = rows.filter((e) => e.zp === n && e.zcls === c.cls), ss6 = rows6.filter((e) => e.zp === n && e.zcls === c.cls);
+        o.push(ss.length || ss6.length ? '        Established Sessions' : '        （目前沒有連線）');
+        ss.forEach((e, k) => o.push(`         Session ID 0x${(k + 1).toString(16).padStart(8, '0')} ${v4(e)} ${zbfL7(d, c.cls, e)} SIS_OPEN`));
+        ss6.forEach((e, k) => o.push(`         Session ID 0x${(ss.length + k + 1).toString(16).padStart(8, '0')} ${v6(e)} ${zbfL7(d, c.cls, e)} ${e.st === 'syn' ? 'SIS_OPENING' : e.st === 'fin' ? 'SIS_CLOSING' : 'SIS_OPEN'}`));
       }
       o.push('');
     }

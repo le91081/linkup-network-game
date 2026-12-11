@@ -1804,3 +1804,30 @@ test('設備自己連到別台：IOS 的 ssh -l（密碼不顯示、提示換成
   await expect(out(page)).toContainText('Loading ios.bin from 2001:db8:a::10 (via Gi0/0/0)');
   await expect(out(page)).toContainText('[OK - 40000 bytes]');
 });
+
+test('ZBF 也管 IPv6：ping6 由 inspect 放行、TCP 80 被 class-default 丟掉、show policy-map type inspect zone-pair sessions 列出 IPv6 的連線', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l123');
+  await page.evaluate(() => {
+    const app = window.linkup, s = app.state;
+    s.v6 = true;
+    app.level.solve(s);
+    Object.assign(s.devices.pc1.ifaces[0], { mode6: 'static', ip6: '2001:db8:10::21/64', gw6: '2001:db8:10::1' });
+    Object.assign(s.devices.web.ifaces[0], { mode6: 'static', ip6: '2001:db8:20::10/64', gw6: '2001:db8:20::1' });
+    app.changed(); app.settleNow();
+  });
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'ipv6 unicast-routing', 'interface gi0/0/1', 'ipv6 address 2001:db8:10::1/64', 'exit', 'interface gi0/0/2', 'ipv6 address 2001:db8:20::1/64', 'end');
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'ping -c 1 2001:db8:20::10');
+  await expect(out(page)).toContainText('1 packets transmitted, 1 received, 0% packet loss');
+  await typeCmd(page, 'nc -zv -w 1 2001:db8:20::10 80');
+  await expect(out(page)).toContainText('R1 的 zone-pair IN-DMZ（INSIDE → DMZ）沒有任何 class 符合這個封包，class-default 丟掉 (drop)');
+  await expect(out(page)).toContainText('timed out');
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'show policy-map type inspect zone-pair sessions');
+  await expect(out(page)).toContainText(/Session ID 0x00000001 \[2001:DB8:10::21\]:128=>\[2001:DB8:20::10\]:\d+ icmp SIS_OPEN/);
+  await typeCmd(page, 'show policy-map type inspect zone-pair');
+  await expect(out(page)).toContainText(/Drop\s+[1-9]\d* packets/);
+  expect(await scan(page, '#panel', 'Router・CLI（ZBF 與 IPv6）')).toEqual([]);
+});

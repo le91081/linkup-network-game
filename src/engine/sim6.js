@@ -25,6 +25,8 @@ import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO, eph
 import { fmtIp } from './ip.js';
 import { CATALOG } from './model.js';
 import { zoneHas } from './sdwan.js';
+import { zbfActive, zbfCheck } from './zbf.js';
+import { aclRules } from './policy.js';
 
 export const mode6 = (dev, i) => i.mode6 || (dev.kind === 'host' ? 'auto' : 'static');
 const owns6 = (i, ip) => !!i.rt.v6 && (i.rt.v6.ll === ip || i.rt.v6.addrs.some((a) => a.ip === ip) || (i.rt.v6.temps || []).some((a) => a.ip === ip));
@@ -498,6 +500,80 @@ function mgmt6(dev, inIf, pkt, quiet) {
   return '';
 }
 
+// ───────────────────────── IOS 的 ZBF 管 IPv6 ─────────────────────────
+// IPv4 與 IPv6 用同一套 zone、zone-pair、policy-map：介面加進 zone 之後，兩種位址的流量都要有 zone-pair 才過得去。
+// class-map 的 match protocol 兩種都比對（icmp 也比對 ICMPv6），match access-group name 只比對同一種的 ACL —— IPv6 的封包要用 ipv6 access-list 分類。
+// inspect 記下的連線放在 state.dyn.zbf6[設備]（位址是字串：state.dyn 會被 JSON 複製），閒置的時間照 parameter-map type inspect 的預設值：
+// TCP 建立之後 3600 秒（idle-time）、還在交握 30 秒（synwait-time）、FIN / RST 之後 1 秒（finwait-time）、UDP 30 秒、ICMP 10 秒。
+// 鄰居探索（NS / NA / RS / RA）、DHCPv6、OSPFv3 這些給路由器自己的控制封包不經過這裡（照樣放行）
+const ZBF6_TTL = { syn: 30, est: 3600, fin: 1, open: 30, udp: 30, icmp: 10 };
+const zbf6Ttl = (e) => (e.proto === 'tcp' ? ZBF6_TTL[e.st] || 30 : ZBF6_TTL[e.proto] || 30);
+/** 這台路由器還沒過期的 IPv6 inspect 連線（show policy-map type inspect zone-pair sessions 用），舊的在前面 */
+export function zbf6Rows(state, dev) {
+  const now = state.clock || 0;
+  return (((state.dyn || {}).zbf6 || {})[dev.id] || []).filter((e) => now - e.t < zbf6Ttl(e));
+}
+/** 清掉這台路由器的 IPv6 inspect 連線（clear zone-pair inspect sessions） */
+export function zbf6Clear(state, dev) { if (state.dyn && state.dyn.zbf6) delete state.dyn.zbf6[dev.id]; }
+// ICMPv6 Echo 用識別碼當作「埠」：Echo Request 與 Echo Reply 的識別碼一樣
+const zbf6Ports = (p) => (p.proto === 'icmp' ? [p.id || 0, p.id || 0] : [p.sport || 0, p.dport || 0]);
+const zbf6Find = (list, proto, a, ap, b, bp) => list.find((e) => e.proto === proto
+  && ((e.src === a && e.sport === ap && e.dst === b && e.dport === bp) || (e.src === b && e.sport === bp && e.dst === a && e.dport === ap)));
+/** class-map 的 match access-group name：IPv6 的封包只比對 ipv6 access-list（同名的 IPv4 ACL 比對不到） */
+const zbfAcl6 = (dev, quiet) => (name, p) => !!(dev.acl6 || {})[name] && acl6Check(dev, name, p, quiet) === null;
+/**
+ * ZBF 對這個 IPv6 封包的判斷（outIf 是 null：給路由器自己的，self zone）。回傳空字串是放行，不然是丟掉的原因（ZBF 丟掉不回 ICMPv6 錯誤）
+ */
+function zbf6(state, ctx, dev, inIf, outIf, pkt) {
+  const now = state.clock || 0, lab = (i) => (i ? i.label : dev.name);
+  const say = (text) => ctx.log.push({ dev: dev.id, kind: 'fwd', text });
+  // 同一次往返裡、不留紀錄的（quiet）連線記在 ctx.zs
+  const live = [...(ctx.zs || []).filter((e) => e.dev === dev.id), ...zbf6Rows(state, dev)];
+  // ICMPv6 的錯誤訊息（Packet Too Big、Time Exceeded、Destination Unreachable）：裡面夾帶的原始封包屬於一條 inspect 的連線，就跟著放行
+  if (pkt.err && pkt.err.orig) {
+    const o = pkt.err.orig, op = o.proto === 'icmp6' ? 'icmp' : o.proto, [oa, ob] = zbf6Ports({ ...o, proto: op });
+    const e = zbf6Find(live, op, o.src6, oa, o.dst6, ob);
+    if (e) { say(`ZBF：這個 ICMPv6 錯誤訊息裡夾帶的封包屬於 zone-pair ${e.zp} inspect 的連線，跟著放行`); return ''; }
+  }
+  const a = fmtIp6(pkt.src), b = fmtIp6(pkt.dst), [ap, bp] = zbf6Ports(pkt);
+  const e = pkt.err ? null : zbf6Find(live, pkt.proto, a, ap, b, bp);
+  if (e) {
+    if (e.q || !ctx.quiet) {
+      e.t = now;
+      if (pkt.proto === 'tcp') { if (pkt.rst || pkt.fin) e.st = 'fin'; else if (e.st === 'syn' && pkt.reply) e.st = 'est'; }
+    }
+    if (pkt.reply && !pkt.ack && !pkt.fin) say(`ZBF：zone-pair ${e.zp} 的 class ${e.zcls} inspect 記下了這條連線，回程自動放行`);
+    return '';
+  }
+  const z = zbfCheck(dev, inIf, outIf, pkt, zbfAcl6(dev, ctx.quiet), ctx.quiet);
+  if (!z.ok) {
+    if (!z.pair) return z.reason + '。IPv6 也一樣：介面加進 zone 之後，IPv4 與 IPv6 都照 zone-pair 走';
+    // class-map 只用 IPv4 的 ACL 分類：IPv6 的封包永遠比對不到
+    const pm = (dev.zbf.pmaps[dev.zbf.pairs[z.pair].policy] || []);
+    const v4 = pm.flatMap((c) => ((dev.zbf.cmaps[c.cls] || {}).match || []).filter((m) => m.t === 'acl' && !(dev.acl6 || {})[m.v] && aclRules(dev, m.v)).map((m) => [c.cls, m.v]));
+    return z.reason + (z.cls === 'class-default' && v4.length ? `（class ${v4[0][0]} 的 match access-group name ${v4[0][1]} 是 IPv4 的 ACL，比對不到 IPv6 的封包：IPv6 要另外寫 ipv6 access-list，再用 match access-group name 加進 class-map）` : '');
+  }
+  if (!z.pair) return ''; // 同一個 zone、或兩邊都不在 zone 裡
+  // inspect 只讓新連線的第一個封包建立紀錄：TCP 的 SYN、ICMPv6 的 Echo Request、UDP 的任何一個
+  const first = pkt.proto === 'tcp' ? !pkt.reply && !pkt.ack : pkt.proto === 'icmp' ? pkt.icmp === 'echo-request' : !pkt.err;
+  if (z.act === 'inspect') {
+    if (!first) {
+      const what = pkt.proto === 'tcp' ? (pkt.reply && !pkt.ack ? 'SYN-ACK' : '不是 SYN 的 TCP 封包') : pkt.err ? '不屬於任何連線的 ICMPv6 錯誤訊息' : '沒有對應 Echo Request 的 ICMPv6 封包';
+      const zn = (i) => (i ? i.zone : 'self');
+      return `${dev.name} 的 zone-pair ${z.pair}（${zn(inIf)} → ${zn(outIf)}）用 class ${z.cls} inspect，但是 inspect 的連線表裡沒有這條連線：${what}會被丟掉 —— 只有新連線的第一個封包能建立紀錄；記下的連線閒置太久也會被移除（TCP 3600 秒、UDP 30 秒、ICMP 10 秒）${pkt.reply ? '。去程如果是 pass（無狀態），回程要用 pass 放行；去程用 inspect 的話回程會自動放行' : ''}`;
+    }
+    const rec = { proto: pkt.proto, src: a, sport: ap, dst: b, dport: bp, zp: z.pair, zcls: z.cls, st: pkt.proto === 'tcp' ? 'syn' : 'open', t0: now, t: now, inIf: lab(inIf), outIf: lab(outIf) };
+    if (ctx.quiet) (ctx.zs ||= []).push({ ...rec, dev: dev.id, q: true });
+    else {
+      const tbl = (((state.dyn ||= {}).zbf6 ||= {})[dev.id] = zbf6Rows(state, dev));
+      tbl.push(rec);
+      if (tbl.length > 200) tbl.shift();
+    }
+    say(`ZBF：zone-pair ${z.pair} 的 class ${z.cls} → inspect（記下連線，回程自動放行）`);
+  } else if (first || (pkt.reply && !pkt.ack)) say(`ZBF：zone-pair ${z.pair} 的 class ${z.cls} → pass${pkt.reply ? '' : '（無狀態：回程要另外放行）'}`);
+  return '';
+}
+
 const desc6 = (p) => (p.err ? `ICMPv6 ${ERR6[p.err.k].name}` : p.proto === 'icmp' ? `ICMPv6 ${p.reply ? 'Echo Reply' : 'Echo Request'}` : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}${p.retx ? '，重送' : ''}）` : `TCP SYN → 埠 ${p.dport}${p.retx ? `（第 ${p.retx} 次重送）` : ''}`) : p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`)
   + `　${fmtIp6(p.src)} → ${fmtIp6(p.dst)}`;
 
@@ -531,7 +607,14 @@ function forward6(state, ctx, startId, pkt) {
       const x = acl6Check(dev, inIf.acl6In, pkt, ctx.quiet);
       if (x) return drop(`${dev.name} 的 ${inIf.label} 進方向的 IPv6 ACL「${inIf.acl6In}」拒絕了這個封包：${x.text}`, 'A');
     }
-    if (isLocal6(dev, pkt.dst)) return { ok: true, dev: dev.id, rxIf: inIf };
+    if (isLocal6(dev, pkt.dst)) {
+      // 給路由器自己的（self zone）：有指向 self 的 zone-pair 才檢查，和 IPv4 一樣
+      if (inIf && dev.kind === 'router' && !pkt.reply && zbfActive(dev)) {
+        const why = zbf6(state, ctx, dev, inIf, null, pkt);
+        if (why) return drop(why);
+      }
+      return { ok: true, dev: dev.id, rxIf: inIf };
+    }
     // NAT64：目的地在 NAT64 的前綴裡（例如 64:ff9b::/96），從啟用 nat64 的介面進來 → 交給 transact6 換成 IPv4
     if (inIf && !pkt.reply && dev.nat64 && dev.nat64.prefix) {
       const c = parseCidr6(dev.nat64.prefix);
@@ -567,6 +650,11 @@ function forward6(state, ctx, startId, pkt) {
       const v = pkt.rel6 ? (pkt.rel6.rev ? fw6Filter(dev, r.iface, inIf, { ...pkt, src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: 21 }) : fw6Filter(dev, inIf, r.iface, { ...pkt, dport: 21 })) : fw6Filter(dev, inIf, r.iface, pkt);
       if (!v.ok) return drop(pkt.rel6 ? `${dev.name} 沒有放行這條 FTP 資料連線：${v.reason}` : v.reason);
       ctx.log.push({ dev: dev.id, kind: 'info', text: pkt.rel6 ? `${dev.name} 的 FTP session helper 看過控制連線上的 ${pkt.rel6.rev ? 'EPRT' : 'EPSV'}，認得這條資料連線（${fmtIp6(pkt.src)} 埠 ${pkt.sport} → 埠 ${pkt.dport}）：跟著允許控制連線的政策 #${v.rule} 放行` : `${dev.name} 的政策 #${v.rule} 允許這個 IPv6 連線` });
+    }
+    // IOS 的 Zone-Based Firewall 也管 IPv6：同一套 zone 與 zone-pair（路由器自己送出的不檢查，和 IPv4 一樣）
+    if (inIf && dev.kind === 'router' && zbfActive(dev)) {
+      const why = zbf6(state, ctx, dev, inIf, r.iface, pkt);
+      if (why) return drop(why);
     }
     // 出方向的 ACL 只檢查轉送的封包（路由器自己送出的不檢查，和 IOS 一樣）
     if (inIf && r.iface.acl6Out && dev.routing) {
