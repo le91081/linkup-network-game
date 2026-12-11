@@ -13350,7 +13350,7 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
       && !s.devices.r0.flash.files['r2.txt'] && noListen(s),
     'PMTUD 黑洞：登入、PASV、SIZE、RETR 都過得去（小封包），150 之後裝滿的資料區段被 R1 默默丟掉 —— 等 60 秒放棄，伺服器回 426，(Timed out)');
   }
-  // Nexus：管理埠在 VRF management 裡。沒有指定來源介面就查預設的路由表（到不了）；ip ftp source-interface mgmt0 之後兩條連線都從管理埠出去
+  // Nexus：管理埠在 VRF management 裡。copy 沒寫 vrf 就問 Enter vrf，直接按 Enter 是 default（到不了）；ip ftp source-interface mgmt0 不會替 copy 選 VRF；vrf management 之後兩條連線都從管理埠出去
   {
     const s = level('l159', true), leaf = exec(s, 'leaf'), nb = s.devices.nb, URL = 'ftp://ftpuser:Ftp#2026@10.99.0.50/readme.txt';
     nb.services = [...(nb.services || []), { proto: 'tcp', port: 21, name: 'FTP' }];
@@ -13359,10 +13359,12 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
     setCapture(s, 'nb', true);
     const no = leaf('enable', `copy ${URL} bootflash:`, '');
     leaf('configure terminal', 'ip ftp source-interface mgmt0', 'end');
-    const yes = leaf(`copy ${URL} bootflash:`, ''), cap = shown(s, 'nb'), mine = tcpOf(s, 'nb').filter((f, k) => cap[k].includes(' [SYN] '));
-    ok(/\(Timed out\)/.test(no.out) && /沒有通往 10\.99\.0\.50 的路由/.test(no.out) && /\[OK - 1523 bytes\]/.test(yes.out) && has(cap, 'FTP-DATA FTP Data: 1460 bytes (PASV) (RETR readme.txt)')
+    const still = leaf(`copy ${URL} bootflash:`, '');
+    const yes = leaf(`copy ${URL} bootflash: vrf management`), cap = shown(s, 'nb'), mine = tcpOf(s, 'nb').filter((f, k) => cap[k].includes(' [SYN] '));
+    ok(/ftp: connect: No route to host\n\*\*\*\*\* Transfer of file aborted \*\*\*\*\*/.test(no.out) && /default 的路由表/.test(no.out) && /ftp: connect: No route to host/.test(still.out) && /ip ftp source-interface mgmt0 設的介面不在 default/.test(still.out)
+      && /\*\*\*\*\* Transfer of file Completed Successfully \*\*\*\*\*\nCopy complete, now saving to disk \(please wait\)\.\.\.\nCopy complete\./.test(yes.out) && has(cap, 'FTP-DATA FTP Data: 1460 bytes (PASV) (RETR readme.txt)')
       && mine.length === 2 && mine.every((f) => fmtIp(f.src) === '10.99.0.21') && s.devices.leaf.flash.files['readme.txt'] && noListen(s),
-    'Nexus 的管理埠在 VRF management：沒有指定來源介面時查的是預設的路由表（到不了）；ip ftp source-interface mgmt0 之後，控制連線與資料連線都從管理埠出去');
+    'Nexus 的管理埠在 VRF management：copy 沒寫 vrf、Enter vrf 直接按 Enter 查的是 default（ftp: connect: No route to host）；ip ftp source-interface mgmt0 不會替 copy 選 VRF；vrf management 之後控制連線與資料連線都從管理埠出去');
   }
 }
 console.log('\nSSH 的金鑰登入：ssh-keygen 的金鑰與指紋、authorized_keys（ssh-copy-id）、IOS 的 ip ssh pubkey-chain、NX-OS 的 username … sshkey、FortiGate 的 ssh-public-key1');
@@ -13843,6 +13845,118 @@ console.log('\nIPv6 的 ssh / scp / sftp / ftp / tftp：保持著的 TCP 連線�
     ok(p1.ok && !p2.ok && p2.log.some((x) => /ip6-allowaccess 裡沒有 ping/.test(x.text)) && p3.ok,
       'ip6-allowaccess 裡沒有 ping：FortiGate 不回 IPv6 的 ping；unset 之後（沒有設過）照舊回應');
   }
+}
+
+console.log('\nNX-OS 的 copy：vrf / source-interface、Enter vrf 等問題的順序、TFTP / SCP / SFTP / FTP 的輸出（照 NX-OS 9.3 / 10.x 的原文）、網址的路徑從根目錄算起');
+{
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const W = await import('../src/engine/wire.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  /** l159（解完）：工程師的筆電 10.99.0.50 和 Leaf-1 的 mgmt0（vrf management）同一個網段，當作 TFTP / FTP / SSH 的檔案伺服器 */
+  const lab = () => {
+    const lv = LEVELS.find((l) => l.id === 'l159'), s = lv.setup(); lv.solve(s); settle(s);
+    const nb = s.devices.nb;
+    nb.services = [...(nb.services || []), { proto: 'tcp', port: 22, name: 'SSH' }, { proto: 'tcp', port: 21, name: 'FTP' }, { proto: 'udp', port: 69, name: 'TFTP' }];
+    nb.files = { 'readme.txt': { size: 1523, md5: 'x', kind: 'other', t: -1 } };
+    nb.ftpUsers = [{ user: 'u', pass: 'p' }];
+    settle(s);
+    const S = iosSession(() => s.devices.leaf, () => s);
+    S.exec('enable');
+    // 每一行的輸出接起來；每一行之前的提示（問題本身就是提示）也記下來
+    const run = (...lines) => { const asked = [], out = []; for (const l of lines) { asked.push(S.prompt()); out.push(...S.exec(l).out); } return { out: out.join('\n'), asked, now: S.prompt(), secret: !!(S.pending && S.pending.secret) }; };
+    return { s, nb, S, run };
+  };
+  const DONE = 'Copy complete, now saving to disk (please wait)...\nCopy complete.';
+
+  // ── TFTP：問題的順序、沒寫 vrf 是 default（到不了）、vrf management ──
+  {
+    const { s, nb, run } = lab();
+    const a = run('copy running-config tftp:', '', '', '10.99.0.50');
+    ok(a.asked.slice(1).join('|') === "Enter destination filename: [Leaf-1-running-config]|Enter vrf (If no input, current vrf 'default' is considered):|Enter hostname for the tftp server:"
+      && a.out.includes('Trying to connect to tftp server......\nCould not connect to tftp server:No route to host') && /vrf management/.test(a.out) && !nb.files['Leaf-1-running-config'],
+    'copy running-config tftp:：問檔名（預設 <主機名稱>-running-config）→ Enter vrf → 伺服器；Enter vrf 直接按 Enter 是 default，mgmt0 在 management：Could not connect to tftp server:No route to host');
+    const b = run('copy running-config tftp:', 'leaf.cfg', 'management', '10.99.0.50');
+    ok(b.out === `Trying to connect to tftp server......\nConnection to Server Established.\nTFTP put operation was successful\n${DONE}` && nb.files['leaf.cfg'] && nb.files['leaf.cfg'].kind === 'config',
+      '回答 management：Trying to connect…… → Connection to Server Established. → TFTP put operation was successful → Copy complete');
+    const c = run('copy tftp://10.99.0.50/readme.txt bootflash: vrf management'), d = run('copy tftp://10.99.0.50/nope.bin bootflash: vrf management');
+    ok(/TFTP get operation was successful/.test(c.out) && s.devices.leaf.flash.files['readme.txt'] && c.asked.length === 1 && /TFTP get operation failed:File not found/.test(d.out),
+      '網址寫完整、加上 vrf management：什麼都不問，檔名就是來源的檔名；伺服器上沒有的檔案：TFTP get operation failed:File not found');
+    const e = run('copy running-config tftp://10.99.0.50/x.cfg source-interface mgmt0');
+    ok(/Using IP address of interface mgmt0\nConnection to Server Established\./.test(e.out) && e.asked.length === 1 && nb.files['x.cfg'], 'source-interface mgmt0：VRF 跟著介面（management），不問 vrf，印 Using IP address of interface mgmt0');
+    const f = run('copy running-config tftp://10.99.0.50/y.cfg vrf management source-interface mgmt0'), g = run('copy running-config startup-config vrf management'), h = run('copy running-config startup-config');
+    ok(f.out === "% Invalid command at '^' marker." && g.out === "% Invalid command at '^' marker." && h.out === '[########################################] 100%\n' + DONE,
+      'vrf 與 source-interface 只能二選一、本機的複製沒有 vrf；Nexus 的 copy running-config startup-config 印進度條與 Copy complete');
+    const leaf = iosSession(() => s.devices.leaf, () => s);
+    for (const l of ['enable', 'configure terminal', 'ip tftp source-interface mgmt0 vrf management', 'ip ssh source-interface mgmt0', 'end']) leaf.exec(l);
+    const rc = [].concat(runningConfig(s, s.devices.leaf)).join('\n'), i = run('copy running-config tftp://10.99.0.50/z.cfg vrf management');
+    ok(/^ip tftp source-interface mgmt0 vrf management$/m.test(rc) && /^ip ssh source-interface mgmt0$/m.test(rc) && /Using IP address of interface mgmt0/.test(i.out),
+      'ip tftp source-interface mgmt0 vrf management：management 這個 VRF 的來源介面（running-config 有這一行）；ip ssh source-interface 也有');
+  }
+
+  // ── SCP / SFTP：先連線、主機金鑰、密碼（三次）；網址的路徑從根目錄算起 ──
+  {
+    const { s, nb, run } = lab();
+    const a = run('copy scp://u@10.99.0.50/readme.txt bootflash:r1.txt vrf management');
+    ok(/^The authenticity of host '10\.99\.0\.50 \(10\.99\.0\.50\)' can't be established\.\nED25519 key fingerprint is SHA256:[A-Za-z0-9+/]{43}\.\nThis key is not known by any other names\.$/.test(a.out) && a.now === 'Are you sure you want to continue connecting (yes/no/[fingerprint])?',
+      'scp：連上之後先確認主機金鑰（OpenSSH 9.1 的問法，回答打在同一行）');
+    const b = run('maybe', 'yes');
+    ok(b.asked[1] === "Please type 'yes', 'no' or the fingerprint:" && /^Warning: Permanently added '10\.99\.0\.50' \(ED25519\) to the list of known hosts\.\nu@10\.99\.0\.50's password:$/.test(b.out) && b.secret && b.now === "u@10.99.0.50's password:",
+      '看不懂的回答再問一次；yes 之後記住主機，接著問 u@10.99.0.50\'s password:（不顯示打的字）');
+    const c = run('p');
+    ok(c.out.startsWith('scp: /readme.txt: No such file or directory') && /\/home\/u\/readme\.txt/.test(c.out) && !s.devices.leaf.flash.files['r1.txt'],
+      'scp://u@10.99.0.50/readme.txt 是根目錄的 /readme.txt：scp: /readme.txt: No such file or directory（家目錄的檔案要寫 /home/u/readme.txt）');
+    const d = run('copy scp://u@10.99.0.50/home/u/readme.txt bootflash:r2.txt vrf management', 'x', 'y', 'p');
+    ok(!/authenticity/.test(d.out) && (d.out.match(/Permission denied, please try again\./g) || []).length === 2 && /\nreadme\.txt +100% 1523 +[\d.]+KB\/s +00:00\n/.test(d.out) && d.out.endsWith(DONE) && s.devices.leaf.flash.files['r2.txt'],
+      '第二次不再問主機金鑰；密碼錯了可以再打（Permission denied, please try again.），對了就傳：OpenSSH 的進度列，然後 Copy complete');
+    const e = run('copy scp://u@10.99.0.50/home/u/readme.txt bootflash:r3.txt vrf management', 'a', 'b', 'c');
+    ok(/u@10\.99\.0\.50: Permission denied \(publickey,password\)\.\nlost connection/.test(e.out) && !s.devices.leaf.flash.files['r3.txt'], '密碼錯三次：u@10.99.0.50: Permission denied (publickey,password). 與 lost connection');
+    const f = run('copy sftp://u@10.99.0.50/home/u/readme.txt bootflash:r4.txt', 'management', 'p');
+    ok(f.asked[1] === "Enter vrf (If no input, current vrf 'default' is considered):" && /^u@10\.99\.0\.50's password:\nsftp> progress\nProgress meter enabled\nsftp> get {3}\/home\/u\/readme\.txt \/bootflash\/r4\.txt\nFetching \/home\/u\/readme\.txt to \/bootflash\/r4\.txt\n\/home\/u\/readme\.txt +100% .*\nsftp> exit\n/.test(f.out) && s.devices.leaf.flash.files['r4.txt'],
+      'sftp：NX-OS 跑一段 sftp> 批次（progress、get、Fetching、進度列、exit）');
+    const g = run('copy running-config scp://u@10.99.0.50/home/u/', '', 'p');
+    ok(g.asked[1] === 'Enter destination filename: [Leaf-1-running-config]' && g.asked[2] === "Enter vrf (If no input, current vrf 'default' is considered):" && /ssh: connect to host 10\.99\.0\.50 port 22: No route to host/.test(g.out) && !nb.files['Leaf-1-running-config'],
+      '網址只寫到目錄：問檔名；Enter vrf 直接按 Enter（default）：ssh: connect to host 10.99.0.50 port 22: No route to host');
+    const h = run('copy running-config scp://u@10.99.0.50/home/u/leaf.cfg vrf management', 'p');
+    ok(/^u@10\.99\.0\.50's password:\nLeaf-1-running-config +100% /.test(h.out) && nb.files['leaf.cfg'] && nb.files['leaf.cfg'].kind === 'config', '上傳 running-config：進度列的名稱是 <主機名稱>-running-config');
+  }
+
+  // ── FTP：帳號、密碼、登入失敗之後照樣送指令；***** Transfer of file … ***** ──
+  {
+    const { s, nb, run } = lab();
+    W.setCapture(s, 'nb', true);
+    const a = run('copy running-config ftp://10.99.0.50/', 'leaf.cfg', 'management', 'u', 'bad');
+    const cap = W.captureOf(s, 'nb').frames.map((x) => W.infoOf(x));
+    ok(a.asked.slice(1).join('|') === "Enter destination filename: [Leaf-1-running-config]|Enter vrf (If no input, current vrf 'default' is considered):|Enter username:|Password:"
+      && a.out.endsWith('Login incorrect.\nLogin failed.\nPlease login with USER and PASS.\nPlease login with USER and PASS.\nPlease login with USER and PASS.\n***** Transfer of file aborted, Login failed*****\n***** Transfer of file aborted *****' + a.out.slice(a.out.lastIndexOf('*****') + 5))
+      && cap.includes('Request: TYPE I') && cap.filter((l) => l === 'Response: 530 Please login with USER and PASS.').length === 3 && !nb.files['leaf.cfg'],
+    'ftp：Enter username → Password:；密碼錯了 NX-OS 照樣送 TYPE I、PASV、STOR（vsftpd 每一個都回 530），印伺服器的文字與 ***** Transfer of file aborted, Login failed*****');
+    const b = run('copy running-config ftp://u:p@10.99.0.50/leaf.cfg vrf management'), c = run('copy ftp://u:p@10.99.0.50/nope.bin bootflash: vrf management');
+    ok(b.out === `***** Transfer of file Completed Successfully *****\n${DONE}` && nb.files['leaf.cfg'] && c.out.startsWith('Failed to open file.\n***** Transfer of file aborted *****'),
+      'ftp://帳號:密碼@：不再問；成功是 ***** Transfer of file Completed Successfully *****，伺服器沒有的檔案是 vsftpd 的 Failed to open file.');
+  }
+}
+
+console.log('\nNX-OS 的 ping / traceroute：vrf 寫在最後（沒寫是 default），輸出是 NX-OS 的樣子');
+{
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l159'), s = lv.setup(); lv.solve(s); settle(s);
+  const S = iosSession(() => s.devices.leaf, () => s);
+  const C = (...lines) => { const out = []; for (const l of lines) { const r = iosRun({ state: s, showTrace() {}, refreshLive() {} }, 'leaf', S, l, (x) => out.push(x)); if (r && r.changed) settle(s); } return out.join('\n'); };
+  C('enable');
+  const a = C('ping 10.99.0.50'), b = C('ping 10.99.0.50 vrf management'), c = C('ping 10.99.0.50 vrf management count 2 packet-size 1000');
+  ok(a.startsWith('PING 10.99.0.50 (10.99.0.50): 56 data bytes\nping: sendto 10.99.0.50 64 chars, No route to host\nRequest 0 timed out\n') && /5 packets transmitted, 0 packets received, 100\.00% packet loss/.test(a) && /ping 10\.99\.0\.50 vrf management/.test(a),
+    'ping 10.99.0.50：查 default 的路由表，每一個都是 ping: sendto … No route to host 與 Request n timed out（提示加 vrf management）');
+  ok(/^64 bytes from 10\.99\.0\.50: icmp_seq=0 ttl=64 time=[\d.]+ ms$/m.test(b) && /^--- 10\.99\.0\.50 ping statistics ---\n5 packets transmitted, 5 packets received, 0\.00% packet loss\nround-trip min\/avg\/max = [\d.]+\/[\d.]+\/[\d.]+ ms$/m.test(b)
+    && /^PING 10\.99\.0\.50 \(10\.99\.0\.50\): 1000 data bytes\n1008 bytes from/.test(c) && /2 packets transmitted, 2 packets received/.test(c) && !/!!!!!|Success rate/.test(b),
+    'ping 10.99.0.50 vrf management：NX-OS 的輸出（64 bytes from … icmp_seq=0 ttl=64 time=… ms、ping statistics），count / packet-size');
+  const d = C('ping 10.99.0.77 vrf management count 2'), e = C('ping vrf management 10.99.0.50'), f = C('ping 10.99.0.50 vrf nope');
+  ok(/Request 0 timed out\nRequest 1 timed out/.test(d) && !/sendto/.test(d) && /^% Invalid host\/interface vrf\n.*ping 10\.99\.0\.50 vrf management/.test(e) && f === '% VRF nope not found',
+    '同網段沒有這台（ARP 沒有回應）只是逾時；IOS 的 ping vrf … 寫法不認（提示 NX-OS 的順序）；沒有的 VRF');
+  const g = C('traceroute 10.99.0.50'), h = C('traceroute 10.99.0.50 vrf management');
+  ok(g.startsWith('traceroute to 10.99.0.50 (10.99.0.50), 30 hops max, 40 byte packets\ntraceroute: sendto: No route to host') && /^ 1 {2}10\.99\.0\.50 \(10\.99\.0\.50\) {2}[\d.]+ ms {2}[\d.]+ ms {2}[\d.]+ ms$/m.test(h),
+    'traceroute：同樣 vrf 寫在最後；輸出像 Linux 的 traceroute（位址 (位址) 與三個時間）');
 }
 
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');

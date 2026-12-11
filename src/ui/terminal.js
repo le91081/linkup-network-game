@@ -365,10 +365,13 @@ export function buildTerminal(ctx, body) {
     // terminal monitor：用 SSH / Telnet 登入時，紀錄與 debug 的訊息預設只會出現在 console 上，要自己打開才看得到
     if (ios && /^term(i(n(a(l)?)?)?)?\s+mon/i.test(low)) r.monitor = true;
     if (ios && /^term(i(n(a(l)?)?)?)?\s+no\s+mon/i.test(low)) r.monitor = false;
+    // 回答設備的問題（檔名、密碼）時，封包追蹤的標題用開始問答的那一條指令：回答可能是密碼
+    const answer = !!(r.sess && r.sess.pending);
+    if (!answer) r.asked = line;
     const out = ios ? iosRun(app, c.to, r.sess, line, print) : fortiRun(app, c.to, r.sess, line, print);
     if (out.clear) logs.length = 0;
     if (out.changed) ctx.commit(false);
-    if (out.xfer) app.showTrace(`${st().devices[c.to].name}# ${line}`, out.xfer.log, out.xfer.hops, out.xfer);
+    if (out.xfer) app.showTrace(`${st().devices[c.to].name}# ${answer ? r.asked : line}`, out.xfer.log, out.xfer.hops, out.xfer);
     if (out.wait > 0) {
       // 指令執行期間（例如 copy 傳一個大檔案）時間照樣在走，但這條連線不算閒置
       remoteBusy(s, c, true);

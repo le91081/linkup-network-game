@@ -2,9 +2,12 @@
 // 帶外管理埠（Catalyst 9300 的 Gi0/0）在 Mgmt-vrf 裡：伺服器只接在管理網路時，要指定 source-interface 或 vrf，
 // 不然會照全域的路由表送，走正式的網路 (in-band)。
 //
-// d.srcIf = { tftp, ftp }（ip tftp | ftp source-interface <介面>）；d.mgmt.syslogVrf（logging host <IP> vrf <名稱>）、d.mgmt.ntpVrf（ntp server vrf <名稱> <IP>）
+// d.srcIf = { tftp, ftp, ssh }（ip tftp | ftp | ssh source-interface <介面>）；Nexus 另有 d.srcIfVrf = { VRF: { tftp, ftp, ssh } }（… source-interface <介面> vrf <名稱>）；d.mgmt.syslogVrf（logging host <IP> vrf <名稱>）、d.mgmt.ntpVrf（ntp server vrf <名稱> <IP>）
 export function mgmtSpec(d, kind) {
-  const id = (d.srcIf || {})[kind], i = id && d.ifaces.find((x) => x.id === id);
+  // Nexus 的 copy 自己決定 VRF 與來源位址（engine/nxcopy.js：vrf 參數、Enter vrf、每個 VRF 各自的 source-interface）
+  if (/^n9/.test(d.model) && (kind === 'tftp' || kind === 'ftp' || kind === 'scp')) return {};
+  // ip ssh source-interface 管 SSH 的用戶端，也管 SCP / SFTP 的 copy（UCS FI 直接記在 scp）
+  const si = d.srcIf || {}, id = si[kind] || (kind === 'scp' ? si.ssh : undefined), i = id && d.ifaces.find((x) => x.id === id);
   if (i && i.rt && i.rt.ip != null) return { vrf: i.vrf || '', srcIp: i.rt.ip };
   const m = d.mgmt || {}, v = kind === 'syslog' ? m.syslogVrf : kind === 'ntp' ? m.ntpVrf : '';
   return v ? { vrf: v } : {};

@@ -212,10 +212,10 @@ function ftpXfer(state, d, o) {
   // ip ftp source-interface：從那個介面（和它的 VRF）送出去
   const spec = { ...mgmtSpec(d, 'ftp'), ...(o.spec || {}) }, get = o.dir === 'get';
   const r = ftpCopy(state, d.id, { server: o.server, file: o.file, dir: o.dir, user: o.user || 'anonymous', pass: o.pass || '', put: o.put, active: !!d.ftpActive, cap: get ? writeRate(d) : 0, spec,
-    ...(isCiscoOs(d) ? {} : { retx: FTP_LINUX_RETX }) });
+    ...(isCiscoOs(d) ? {} : { retx: FTP_LINUX_RETX }), ...(o.nx ? { afterFail: true } : {}) });
   if (r.ok) return { ok: true, talk: r.lines, res: r.res, secs: Math.max(0.1, r.secs), bytes: r.bytes, rate: Math.round(r.bytes / Math.max(0.1, r.secs)), file: r.file, srv: r.srv, where: r.where, ...(r.note ? { note: r.note } : {}) };
   const srv = r.srv, mode = d.ftpActive ? '主動' : '被動', cisco = isCiscoOs(d);
-  const fail = (err, reason) => ({ ok: false, err, reason, res: r.res, secs: r.secs || 0, talk: r.lines });
+  const fail = (err, reason) => ({ ok: false, err, reason, res: r.res, secs: r.secs || 0, talk: r.lines, stage: r.stage });
   if (r.stage === 'connect') return fail(connErrno(r.res, d.id) === 'refused' ? 'Connection refused' : 'Timed out', r.reason);
   if (r.stage === 'login') return fail('Incorrect Login/Password', `${srv.name} 的 FTP 帳號或密碼錯誤${o.user ? '' : cisco ? '（還沒有設定 FTP 帳號：ip ftp username / ip ftp password，或寫在網址裡 ftp://帳號:密碼@伺服器/檔名）' : ''}`);
   if (r.stage === 'file') return fail(get ? 'No such file or directory' : 'Permission denied', r.reason);

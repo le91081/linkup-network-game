@@ -7,7 +7,7 @@ import { logEvent, iosClock, idleLimit, vtyRows, localUsers } from './ops.js';
 import { isIos } from './ios.js';
 import { isNexus } from './mtu.js';
 import { aaaLogin, aaaExecPriv } from './aaa.js';
-import { parsePub, sameKey, authKeysAdd, fpFromSeed } from './sshkeys.js';
+import { parsePub, sameKey, authKeysAdd, hostKey } from './sshkeys.js';
 import { isScp } from './files.js';
 
 /** aaa new-model：vty 的登入交給方法清單（見 aaa.js） */
@@ -19,11 +19,7 @@ import { transact6 } from './sim6.js';
 const PORT = { ssh: 22, telnet: 23 };
 const MAX_TRIES = 3;
 
-/** 設備的 SSH 主機金鑰指紋。換了一台設備，或重新產生過金鑰，指紋就不一樣 */
-export const hostKey = (d) => {
-  const g = d.mgmt && d.mgmt.sshKey ? d.mgmt.sshKey.gen : 0;
-  return fpFromSeed(d.id + '/' + g);
-};
+export { hostKey } from './sshkeys.js';
 /**
  * vty 的登入方式：local（login local，用 username 建的帳號）、line（login，只問 line 底下設定的密碼）、
  * none（no login，不驗證）。原廠預設是 line，而且沒有設密碼，所以 Telnet 進不去

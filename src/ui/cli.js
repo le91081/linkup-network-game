@@ -2233,8 +2233,53 @@ function sourceIface(d, nm, v6) {
  * IOS 的 traceroute：一站一站送 UDP 的探測封包（目的埠 33434 起，每送一個加 1），每一站三個。
  * traceroute [vrf <名稱>] <位址> [source <介面 | 位址>] [probe <幾個>] [ttl <從第幾站> <到第幾站>] [port <埠>] [numeric]；IPv6 是 traceroute ipv6 <位址>（或直接給 IPv6 位址）
  */
+/**
+ * NX-OS 的 traceroute：traceroute <IP> [source <IP>] [source-interface <介面>] [vrf <名稱>]（沒寫 vrf 是 default）。
+ * 輸出像 Linux：traceroute to … 30 hops max, 40 byte packets，每一站「位址 (位址)」再加三個時間，沒有回答是 *，!N / !H / !X
+ */
+function nxTrace(app, d, line, print) {
+  const st = app.state, w = line.trim().split(/\s+/), dst = parseIp(w[1] || '');
+  const opt = (k) => { const i = w.findIndex((x, n) => n >= 2 && x.toLowerCase() === k); return i > 0 ? w[i + 1] ?? '' : null; };
+  const vrfName = opt('vrf') ?? 'default', vrf = vrfName === 'default' ? '' : vrfName;
+  if (dst == null) { print(`% Invalid host/interface ${w[1] || ''}`, 'warn'); return; }
+  if (vrf && !(d.vrfs || {})[vrf]) { print(`% VRF ${vrfName} not found`, 'warn'); return; }
+  let src;
+  const sIf = opt('source-interface'), sIp = opt('source');
+  if (sIf || sIp != null) {
+    const i = sIf ? d.ifaces.find((x) => x.label.toLowerCase() === sIf.toLowerCase() || x.id.toLowerCase() === sIf.toLowerCase()) : d.ifaces.find((x) => x.rt && x.rt.ip === parseIp(sIp));
+    if (!i || !i.rt || i.rt.ip == null) { print("% Invalid command at '^' marker.", 'warn'); return; }
+    src = i.rt.ip;
+  }
+  const t = traceroute(st, d.id, { dst, v6: false, probes: 3, first: 1, max: 30, bytes: 40, ...(src != null ? { src } : {}), ...(vrf ? { vrf } : {}) });
+  const res = t.res, ip = fmtIp(dst);
+  app.showTrace(`${d.name}# ${line}`, t.log, t.hops, { ...res, ok: t.reached });
+  print(`traceroute to ${ip} (${ip}), 30 hops max, 40 byte packets`);
+  if (!t.reached && res.failDev === d.id && res.failCode === 'N' && !t.rows.some((x) => x.probes.some((p) => p.from != null))) {
+    print('traceroute: sendto: No route to host', 'bad');
+    const mg = d.ifaces.find((i) => (i.vrf || '') === 'management' && i.rt && i.rt.ip != null);
+    print(vrf === '' && mg ? `（沒寫 vrf 查的是 default 的路由表；往管理網路要寫 traceroute ${ip} vrf management）` : `（${vrfName} 這個路由表沒有往 ${ip} 的路）`, 'hint');
+    return;
+  }
+  const MARK = { N: '!N', H: '!H', A: '!X' }, ms = (v) => `${Math.max(0.001, v).toFixed(3)} ms`;
+  for (const x of t.rows) {
+    let text = String(x.ttl).padStart(2) + ' ', last = null;
+    for (const p of x.probes) {
+      if (p.from == null) { text += ' *'; continue; }
+      if (p.from !== last) { text += ` ${fmtIp(p.from)} (${fmtIp(p.from)})`; last = p.from; }
+      text += `  ${ms(p.ms)}${p.code ? ' ' + MARK[p.code] : ''}`;
+    }
+    print(text, x.probes.some((p) => p.reached) ? 'ok' : x.probes.some((p) => p.code) ? 'bad' : 'pre');
+  }
+  if (t.stuck) {
+    const n = t.rows.length ? t.rows[t.rows.length - 1].ttl : 0;
+    for (let j = n + 1; j <= Math.min(30, n + 2); j++) print(String(j).padStart(2) + '  * * *', 'bad');
+    print('  ↳ ' + res.reason, 'hint');
+  } else if (!t.reached && res.reason) print('  ↳ ' + res.reason, 'hint');
+}
+
 function traceLines(app, d, line, print) {
   const st = app.state, words = line.trim().split(/\s+/), low = words.map((w) => w.toLowerCase());
+  if (isNexus(d) && low[0] !== 'traceroute6' && low[1] !== 'ipv6' && low[1] !== 'vrf' && !(words[1] || '').includes(':')) { nxTrace(app, d, line, print); return; }
   let k = 1, vrf = '';
   if (low[k] === 'vrf') {
     vrf = words[k + 1] || '';
@@ -2511,6 +2556,66 @@ const match = (tokens, cmd) => {
 };
 
 /** show、clear 與 ping：回傳 false 表示不是這幾種指令 */
+/**
+ * NX-OS 的 ping：ping <IP> [count <n>] [packet-size <n>] [df-bit] [source <IP>] [source-interface <介面>] [vrf <名稱>]。
+ * 沒寫 vrf 就查 default 的路由表（mgmt0 在 vrf management 裡）。輸出是 NX-OS 的樣子（像 BSD 的 ping）：
+ * PING … 56 data bytes、64 bytes from …: icmp_seq=0 ttl=… time=… ms、Request 0 timed out、ping: sendto … No route to host
+ */
+function nxPing(app, d, line, print) {
+  const st = app.state, w = line.trim().split(/\s+/), dst = parseIp(w[1] || '');
+  const opt = (k) => { const i = w.findIndex((x, n) => n >= 2 && x.toLowerCase() === k); return i > 0 ? w[i + 1] ?? '' : null; };
+  const vrfName = opt('vrf') ?? 'default', vrf = vrfName === 'default' ? '' : vrfName;
+  const count = opt('count') == null ? 5 : opt('count') === 'unlimited' ? 5 : +opt('count'), size = opt('packet-size') == null ? 56 : +opt('packet-size');
+  const df = w.some((x) => x.toLowerCase() === 'df-bit');
+  if (dst == null) {
+    print(`% Invalid host/interface ${w[1] || ''}`, 'warn');
+    // IOS 的寫法 ping vrf <名稱> <IP>：NX-OS 的 vrf 寫在最後
+    if ((w[1] || '').toLowerCase() === 'vrf' && parseIp(w[3] || '') != null) print(`（NX-OS 的 vrf 寫在位址後面：ping ${w[3]} vrf ${w[2]}）`, 'hint');
+    return;
+  }
+  if (vrf && !(d.vrfs || {})[vrf]) { print(`% VRF ${vrfName} not found`, 'warn'); return; }
+  if (!(count >= 1 && count <= 655350) || !(size >= 1 && size <= 65468)) { print("% Invalid command at '^' marker.", 'warn'); return; }
+  let srcIp;
+  const sIf = opt('source-interface'), sIp = opt('source');
+  if (sIf) {
+    const i = d.ifaces.find((x) => x.label.toLowerCase() === sIf.toLowerCase() || x.id.toLowerCase() === sIf.toLowerCase() || ('loopback' + ((x.label.match(/^Lo(?:opback)?(\d+)$/i) || [])[1] ?? '')) === sIf.toLowerCase());
+    if (!i || !i.rt || i.rt.ip == null) { print("% Invalid command at '^' marker.", 'warn'); return; }
+    srcIp = i.rt.ip;
+  } else if (sIp != null) {
+    srcIp = parseIp(sIp);
+    if (srcIp == null || !d.ifaces.some((x) => x.rt && x.rt.ip === srcIp)) { print(`ping: bind: Cannot assign requested address`, 'bad'); return; }
+  }
+  const r = transact(st, d.id, { proto: 'icmp', dst, vrf, size: size + 28, df, ...(srcIp != null ? { srcIp } : {}) });
+  app.showTrace(`${d.name}# ${line}`, r.log, r.hops, r);
+  // 自己的路由表沒有路：sendto 就失敗（No route to host）；同網段問不到 MAC（ARP 沒有回應）只是逾時
+  const ip = fmtIp(dst), mine = r.failDev === d.id && r.phase === 'request' && r.failCode === 'N';
+  print(`PING ${ip} (${ip}): ${size} data bytes`);
+  if (r.ok) {
+    const t = pingStats(st, r, count, size + 46), ttl = r.rttl ?? 64 - r.l3.length, ms = (v) => String(parseFloat(v.toFixed(3)));
+    t.list.forEach((v, k) => print(`${size + 8} bytes from ${ip}: icmp_seq=${k} ttl=${ttl} time=${ms(v)} ms`, 'ok'));
+    print('');
+    print(`--- ${ip} ping statistics ---`);
+    print(`${count} packets transmitted, ${count} packets received, 0.00% packet loss`);
+    print(`round-trip min/avg/max = ${ms(t.min)}/${ms(t.avg)}/${ms(t.max)} ms`);
+    return;
+  }
+  for (let k = 0; k < count; k++) {
+    // 自己就送不出去（這個 VRF 沒有路由、問不到下一站的 MAC）：每一個都是 sendto 失敗
+    if (mine) print(`ping: sendto ${ip} ${size + 8} chars, No route to host`, 'bad');
+    else if (r.dfLocal) print(`ping: sendto ${ip} ${size + 8} chars, Message too long`, 'bad');
+    print(`Request ${k} timed out`, 'bad');
+  }
+  print('');
+  print(`--- ${ip} ping statistics ---`);
+  print(`${count} packets transmitted, 0 packets received, 100.00% packet loss`);
+  const mg = d.ifaces.find((i) => (i.vrf || '') === 'management' && i.rt && i.rt.ip != null);
+  if (mine && vrf === '' && mg) print(`（ping 沒寫 vrf 查的是 default 的路由表。往管理網路要寫 ping ${ip} vrf management：mgmt0 在 vrf management 裡）`, 'hint');
+  else if (mine) print(`（${vrfName} 這個路由表沒有往 ${ip} 的路：show ip route vrf ${vrfName}）`, 'hint');
+  const un = unreachOf(st, d.id, r);
+  if (un) print(`（${fmtIp(un.from)} 回了 ICMP ${un.code === 'T' ? 'Time Exceeded（路上有迴圈）' : 'Destination Unreachable'}：NX-OS 的 ping 一樣只印 Request timed out）`, 'hint');
+  if (r.reason) print('  ↳ ' + r.reason, 'hint');
+}
+
 function showOrPing(app, devId, line, print) {
   const tok = line.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const st = app.state, d = st.devices[devId];
@@ -2525,6 +2630,7 @@ function showOrPing(app, devId, line, print) {
     traceLines(app, d, line, print);
     return true;
   }
+  if ('ping'.startsWith(tok[0]) && tok[0].length >= 2 && isNexus(d)) { nxPing(app, d, line, print); return true; }
   if ('ping'.startsWith(tok[0]) && tok[0].length >= 2) {
     // ping vrf <名稱> <IP>：從那個 VRF 的路由表送出去
     let vrf = '';
@@ -3123,9 +3229,10 @@ export function buildCli(ctx, body) {
     out.replaceChildren(...logs.map((l) => h('div', { class: 'tl ' + (l.c || ''), text: l.t || ' ' })));
     out.scrollTop = out.scrollHeight;
     const sec = !!(sess.pending && sess.pending.secret), gate = !!(sess.pending && sess.pending.gate);
-    promptEl.textContent = sec ? 'Password:' : sess.prompt();
+    promptEl.textContent = sec ? sess.prompt() || 'Password:' : sess.prompt();
     input.type = sec ? 'password' : 'text';
-    input.placeholder = gate ? (sec || sess.prompt() ? '' : '按 Enter 開始') : 'configure terminal';
+    // 設備在等一個回答（檔名、vrf、yes / no）：不顯示建議的指令
+    input.placeholder = gate ? (sec || sess.prompt() ? '' : '按 Enter 開始') : sess.pending ? '' : 'configure terminal';
   };
   const print = (t, c) => logs.push({ t, c });
 
@@ -3133,12 +3240,15 @@ export function buildCli(ctx, body) {
   const wake = () => { const o = sess.poll(); o.forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'dim')); return o.length > 0; };
   const follow = () => { const a = consoleFollow(app, dev.id, 'cli:' + dev.id, print), b = wake(); return a || b; };
   follow(); // 上次離開這個分頁之後，console 上出現過的訊息
+  let asked = ''; // 開始這一串問答的那一條指令（封包追蹤的標題用它，不用回答的內容：回答可能是密碼）
   const run = (line) => {
+    const answer = !!sess.pending;
+    if (!answer) asked = line;
     if (!(sess.pending && sess.pending.secret)) print(sess.prompt() + ' ' + line, 'cmd');
     const r = iosRun(app, dev.id, sess, line, print);
     if (r.clear) logs.length = 0;
     if (r.changed) ctx.commit(false);
-    if (r.xfer) app.showTrace(`${dev.name}# ${line}`, r.xfer.log, r.xfer.hops, r.xfer);
+    if (r.xfer) app.showTrace(`${dev.name}# ${answer ? asked : line}`, r.xfer.log, r.xfer.hops, r.xfer);
     if (r.wait > 0) app.tick(Math.ceil(r.wait)); // copy 這類指令要花時間：模擬時間跟著往前走
     follow();
     if (r.renamed) app.renderPanel(); // 設備改名或重新開機了：整個面板要跟著更新

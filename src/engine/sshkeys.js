@@ -239,3 +239,9 @@ export function iosKeyString(lines) {
   const p = t.length === 1 ? parseBlob(t[0]) : parsePub(t.join(' '));
   return p && p.type === 'ssh-rsa' ? p : null;
 }
+
+/** 設備的 SSH 主機金鑰指紋。換了一台設備，或重新產生過金鑰，指紋就不一樣（engine/remote.js 也轉出這一個） */
+export const hostKey = (d) => {
+  const g = d.mgmt && d.mgmt.sshKey ? d.mgmt.sshKey.gen : 0;
+  return fpFromSeed(d.id + '/' + g);
+};

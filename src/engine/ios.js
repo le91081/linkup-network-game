@@ -18,6 +18,7 @@ import { parseMethods, METHOD_TEXT, aaaAuthorize, aaaAccount } from './aaa.js';
 import { tpOf, urlTarget, caCert, validityError, issue, certHex, hexCert } from './pki.js';
 import { logEvent, markReboot, transitFlows, setClock, SEVERITY, bootTime, longIf, localUsers, iosClock, ntpServers, debugLog } from './ops.js';
 import { debugOf } from './wire.js';
+import { nxCopy } from './nxcopy.js';
 import { girCommands, inMaint } from './nxgir.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { portSpecText, readPortSpec } from './aclport.js';
@@ -2932,7 +2933,12 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['ip ftp passive', () => { delete dev().ftpActive; }],
     ['no ip ftp passive', () => { dev().ftpActive = true; }],
     // 管理流量從哪個介面送出去（帶外管理埠在 Mgmt-vrf：TFTP 伺服器只接在管理網路時一定要設）
-    ...['tftp', 'ftp'].flatMap((k) => [
+    ...['tftp', 'ftp', 'ssh'].flatMap((k) => [
+      [`ip ${k} source-interface <if> vrf <name>`, ([name, v]) => {
+        if (!isNexus(dev())) return err('% Invalid input detected：IOS 的 ip ' + k + ' source-interface 後面沒有 vrf（介面在哪個 VRF 就從哪個 VRF 送）');
+        const i = ifByName(name); if (isErr(i)) return i; ((dev().srcIfVrf ||= {})[v] ||= {})[k] = i.id; return undefined;
+      }],
+      [`no ip ${k} source-interface <if> vrf <name>`, ([, v]) => { const m = dev().srcIfVrf; if (m && m[v]) { delete m[v][k]; if (!Object.keys(m[v]).length) delete m[v]; if (!Object.keys(m).length) delete dev().srcIfVrf; } return undefined; }],
       [`ip ${k} source-interface <if>`, ([name]) => { const i = ifByName(name); if (isErr(i)) return i; (dev().srcIf ||= {})[k] = i.id; return undefined; }],
       [`no ip ${k} source-interface [...]`, () => { const d = dev(); if (d.srcIf) { delete d.srcIf[k]; if (!Object.keys(d.srcIf).length) delete d.srcIf; } return undefined; }],
     ]),
@@ -5573,7 +5579,9 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (match(tok, 'enable') || match(tok, 'disable') || match(tok, 'end') || match(tok, 'terminal <...>')) return done(false);
       if (match(tok, 'write') || match(tok, 'write memory') || match(tok, 'copy running-config startup-config')) {
         saveStartup(dev());
-        out.push('Building configuration...', '[OK]');
+        // NX-OS 的 copy running-config startup-config：進度條與 Copy complete（IOS 是 Building configuration... [OK]）
+        if (isNexus(dev()) && match(tok, 'copy running-config startup-config')) out.push('[########################################] 100%', 'Copy complete, now saving to disk (please wait)...', 'Copy complete.');
+        else out.push('Building configuration...', '[OK]');
         if (dev().archive && dev().archive.wm) { const r = archiveRunning(getState(), dev()); if (r.err) out.push(r.err); }
         return done(true);
       }
@@ -5970,6 +5978,11 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     }
     // rename flash:config.old flash:config.text（Catalyst 2960 的密碼復原）
     if (c0.length >= 3 && 'rename'.startsWith(c0) && tok.length >= 3) return renameCfg(tok, out);
+    // NX-OS：copy … [vrf <名稱> | source-interface <介面>]，問法與輸出都和 IOS 不一樣（engine/nxcopy.js）
+    if (c0.length >= 3 && 'copy'.startsWith(c0) && tok.length >= 3 && isNexus(d)) {
+      const r = nxCopy(nxCtx(), text, out);
+      if (r) return r;
+    }
     // 本機的設定檔 → running-config：合併
     if (c0.length >= 3 && 'copy'.startsWith(c0) && tok.length >= 3) {
       const src = loc(tok[1]), dst = loc(tok[2]);
@@ -6166,6 +6179,28 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     if (n) out.push(`（有 ${n} 行套用失敗）`);
     return { out, changed: true, wait: r.secs, xfer: r.res };
   }
+  /** NX-OS 的 copy 用的工具（engine/nxcopy.js） */
+  const nxCtx = () => ({
+    S, dev, st: getState, loc, host: () => hostName(dev()),
+    iface: (name) => { const t = ifByName(name); return isErr(t) ? null : t; },
+    transfer: (s, id, o) => {
+      const r = transferFile(s, id, o), dbg = debugOf(s, id);
+      if (r.talk && dbg && dbg.ftp) for (const l of r.talk) debugLog(s, dev(), `FTP: ${l}`);
+      return r;
+    },
+    runLines: () => runningConfig(getState(), dev()), startLines: () => startupConfig(getState(), dev()),
+    setStartup: (lines) => startupFromText(getState(), dev(), lines),
+    merge: (lines) => {
+      const sub = iosSession(getDev, getState, who), bad = [];
+      sub.exec('configure terminal');
+      for (const l of lines) {
+        const t = l.trim();
+        if (!t || t === '!' || t === 'end' || /^Building configuration/.test(t) || /^Current configuration/i.test(t)) continue;
+        for (const e of sub.exec(l).out) if (e.startsWith('%')) bad.push(t, e);
+      }
+      return bad;
+    },
+  });
   const viaIf = (r) => {
     const i = dev().ifaces.find((x) => x.rt && x.rt.ip === r.res.srcIp);
     return i ? (i.bind.t === 'svi' ? 'Vlan' + i.bind.vlan : i.label) : 'unknown';
@@ -6371,6 +6406,7 @@ export function runningConfig(state, dev) {
   if (dev.ftpActive) o.push('no ip ftp passive', '!');
   if (+dev.tftpBlk > 512) o.push(`ip tftp blocksize ${+dev.tftpBlk}`, '!');
   for (const [k, id] of Object.entries(dev.srcIf || {})) { const i = dev.ifaces.find((x) => x.id === id); if (i) o.push(`ip ${k} source-interface ${longIf(i.label)}`); }
+  for (const [v, m] of Object.entries(dev.srcIfVrf || {})) for (const [k, id] of Object.entries(m)) { const i = dev.ifaces.find((x) => x.id === id); if (i) o.push(`ip ${k} source-interface ${longIf(i.label)} vrf ${v}`); }
   const m = dev.mgmt;
   const pw = (p, enc) => (enc ? `7 ${hex(p)}` : p); // 可逆的密碼：service password-encryption 之前是明文
   if (m && m.pwEnc) o.push('service password-encryption', '!');

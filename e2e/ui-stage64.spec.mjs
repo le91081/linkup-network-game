@@ -1720,3 +1720,50 @@ test('IPv6 的 ssh / scp / sftp / ftp / tftp：scp 與 sftp 的位址要中括�
   await expect(page.locator('#panel')).toContainText('Encrypted packet');
   await expect(page.locator('#panel')).toContainText('Read Request, File: a.cfg');
 });
+
+test('NX-OS 的 copy … vrf management：Enter vrf 等問題、TFTP / SCP / FTP 的 NX-OS 輸出、ping 的 vrf 寫在最後；密碼不會出現在封包追蹤的標題', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l159');
+  await page.evaluate(() => {
+    const app = window.linkup, nb = app.state.devices.nb;
+    nb.services = [...(nb.services || []), { proto: 'tcp', port: 22, name: 'SSH' }, { proto: 'tcp', port: 21, name: 'FTP' }, { proto: 'udp', port: 69, name: 'TFTP' }];
+    nb.files = { 'readme.txt': { size: 1523, md5: 'x', kind: 'other', t: -1 } };
+    nb.ftpUsers = [{ user: 'u', pass: 'Ftp#Secret9' }];
+    app.changed(); app.settleNow();
+  });
+  await pick(page, 'leaf', 'CLI');
+  const prompt = page.locator('#panel .term-line .prompt'), input = page.locator('#panel .term-input');
+  // 沒寫 vrf：問 Enter vrf，直接按 Enter 是 default（mgmt0 在 management）
+  await typeCmd(page, 'enable', 'copy running-config tftp:');
+  await expect(prompt).toHaveText('Enter destination filename: [Leaf-1-running-config]');
+  await expect(input).toHaveAttribute('placeholder', '');
+  await typeCmd(page, 'leaf1.cfg');
+  await expect(prompt).toHaveText("Enter vrf (If no input, current vrf 'default' is considered):");
+  await typeCmd(page, '', '10.99.0.50');
+  await expect(out(page)).toContainText('Could not connect to tftp server:No route to host');
+  await typeCmd(page, 'copy running-config tftp://10.99.0.50/leaf1.cfg vrf management');
+  await expect(out(page)).toContainText(/Connection to Server Established\.\s*TFTP put operation was successful\s*Copy complete, now saving to disk \(please wait\)\.\.\.\s*Copy complete\./);
+  // scp：主機金鑰、密碼（不顯示）、OpenSSH 的進度列；網址的路徑從根目錄算起
+  await typeCmd(page, 'clear', 'copy scp://u@10.99.0.50/home/u/readme.txt bootflash: vrf management');
+  await expect(prompt).toHaveText('Are you sure you want to continue connecting (yes/no/[fingerprint])?');
+  await typeCmd(page, 'yes');
+  await expect(prompt).toHaveText("u@10.99.0.50's password:");
+  await expect(input).toHaveAttribute('type', 'password');
+  await typeCmd(page, 'Ftp#Secret9');
+  await expect(out(page)).toContainText(/readme\.txt +100% 1523 /);
+  await expect(out(page)).not.toContainText('Ftp#Secret9');
+  // ftp：帳號、密碼都問；成功是 ***** Transfer of file Completed Successfully *****
+  await typeCmd(page, 'clear', 'copy running-config ftp://10.99.0.50/leaf.cfg', 'management', 'u');
+  await expect(prompt).toHaveText('Password:');
+  await typeCmd(page, 'Ftp#Secret9');
+  await expect(out(page)).toContainText('***** Transfer of file Completed Successfully *****');
+  await expect(page.locator('#console')).toContainText('Leaf-1# copy running-config ftp://10.99.0.50/leaf.cfg');
+  await expect(page.locator('#console')).not.toContainText('Ftp#Secret9');
+  // ping / traceroute：NX-OS 的輸出，vrf 寫在最後
+  await typeCmd(page, 'clear', 'ping 10.99.0.50', 'ping 10.99.0.50 vrf management count 3');
+  await expect(out(page)).toContainText('ping: sendto 10.99.0.50 64 chars, No route to host');
+  await expect(out(page)).toContainText(/64 bytes from 10\.99\.0\.50: icmp_seq=0 ttl=64 time=[\d.]+ ms/);
+  await expect(out(page)).toContainText('3 packets transmitted, 3 packets received, 0.00% packet loss');
+  await expect(out(page)).not.toContainText('Success rate');
+  expect(await scan(page, '#panel', 'Nexus・CLI（copy … vrf management）')).toEqual([]);
+});

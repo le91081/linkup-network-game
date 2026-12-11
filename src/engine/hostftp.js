@@ -241,7 +241,7 @@ export function ftpSimple(state, conn, verb, arg = '') {
   if (V === 'NOOP') return out('200 NOOP ok.');
   if (V === 'SYST') return out('215 UNIX Type: L8');
   if (V === 'FEAT') return out(FEAT);
-  if (V === 'TYPE') {
+  if (V === 'TYPE' && conn.authed) {
     const t = /^(i|l)/i.test(arg) ? 'I' : 'A', r = out(t === 'I' ? '200 Switching to Binary mode.' : '200 Switching to ASCII mode.');
     if (r.ok) conn.type = t;
     return r;
@@ -599,7 +599,16 @@ export function ftpCopy(state, fromId, o) {
   if (u.gone) return lost(u);
   const p = heard(`PASS ${o.pass}`, at(() => ftpPass(state, conn, o.pass)));
   if (p.gone) return lost(p);
-  if (!p.ok) { off += p.delay || 0; return fail('login', p.reason); }
+  if (!p.ok) {
+    off += p.delay || 0;
+    // NX-OS 的用戶端登入失敗之後還是照樣送 TYPE、PASV 與 RETR / STOR（vsftpd 每一個都回 530 Please login with USER and PASS.）
+    if (o.afterFail && !conn.dead) {
+      for (const [req, fn] of [['TYPE I', () => ftpSimple(state, conn, 'TYPE', 'I')], ['PASV', () => ftpPasv(state, conn, false)], [`${up ? 'STOR' : 'RETR'} ${o.file}`, () => ftpSimple(state, conn, up ? 'STOR' : 'RETR', o.file)]]) {
+        if (heard(req, at(fn)).gone) break;
+      }
+    }
+    return fail('login', p.reason);
+  }
   const t = heard('TYPE I', at(() => ftpSimple(state, conn, 'TYPE', 'I')));
   if (t.gone) return lost(t);
   note(`FTP 的控制連線（TCP 21）：USER ${o.user}、PASS、TYPE I 都是明文（封包擷取裡看得到）。接著另外開一條資料連線（${o.active ? '主動模式：伺服器從 20 埠連回來' : '被動模式：這台設備連到伺服器說的那個埠'}）`);
