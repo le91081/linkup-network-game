@@ -1,6 +1,6 @@
 # LinkUp 功能規劃
 
-最後更新：2026-12-04
+最後更新：2026-12-12
 
 README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、做到哪裡、還差什麼。每一項功能的行為細節、指令與簡化的地方在 [docs/](docs/)。
 每完成或新增一項功能，請同時更新這裡。
@@ -75,7 +75,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
-| 主機的檔案傳輸（之後） | `scp -r` 與子目錄；IPv6 的 `scp` / `sftp` / `tftp` / `ftp`；網際網路上的公開 FTP 伺服器（anonymous）；NX-OS 的 `copy … vrf management` 與它自己的提示 | 現在一次只能傳一個檔案，只走 IPv4 |
+| 主機的檔案傳輸（之後） | IPv6 的 `ssh` / `scp` / `sftp` / `tftp` / `ftp`（引擎的 IPv6 還沒有保持著的 TCP 連線）；網際網路上的公開 FTP 伺服器（anonymous）；NX-OS 的 `copy … vrf management` 與它自己的提示 | 現在只走 IPv4 |
 
 ---
 
@@ -169,6 +169,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 主機的 scp / sftp / tftp | ✅ | 主機終端機的檔案傳輸用戶端（照 Ubuntu 24.04：OpenSSH 9.6、tftp-hpa 5.2）與家目錄（`ls -l`、`cat`、`md5sum`、`cp`、`mv`、`rm`、`dd`）。`scp` / `sftp` 整段走同一條 SSH 連線（三向交握、主機金鑰、密碼、資料、FIN 都是真的封包；SYN 沒有回答就停著重送）：OpenSSH 的進度列，速率取線路 / SSH 加解密 / flash 寫入裡最慢的，PMTUD 黑洞時卡在 `- stalled -`；對象是檔案伺服器（SCP / SFTP 角色）、Cisco IOS（`ip scp server enable`、「管理」分頁的開關；只會舊協定，要 `scp -O`，否則 `subsystem request failed`；`running-config` / `startup-config` / `flash:`；權限等級 15）、NX-OS（`feature scp-server` / `feature sftp-server`）、FortiGate（`set admin-scp enable`、「管理」分頁的開關；沒開是 `501-Permission Denied`，只會舊協定；`sys_config` 下載設定、`fgt-restore-config` 還原後重新開機、`fgt-image` 上傳韌體）。`sftp` 的互動模式（`ls`、`get`、`put`、`rm`、`pwd`…）。`tftp`（`-c get | put` 或互動的 `tftp>`）：成功不印東西、`Error code 1: File not found`、不看 ICMP，每 5 秒重送要求、第 25 秒 `Transfer timed out.`，等的時候修好就接上；Ctrl+C 中斷 | 11-1、11-2、11-13 |
 | 主機的 ftp 與設備的 FTP 用戶端 | ✅ | 主機終端機的 `ftp`（照 Ubuntu 24.04 的 tnftp，對面是 vsftpd）：控制連線（TCP 21）是一條真的連線，每個指令與回應都是擷取得到的明文封包（`PASS` 看得到密碼），閒置 300 秒 `421 Timeout.`；每次列目錄 / 傳檔案另外開資料連線 —— 被動（`EPSV` / `PASV`，`passive auto` 不通就退回主動）或主動（`EPRT` / `PORT`，伺服器從 20 埠連回來，連不上 60 秒後 425），擷取裡是 `FTP-DATA`；`ls`、`get`、`put`、`delete`、`rename`、`size`、`status`…可以縮寫，tnftp 的進度列。路上的設備：無狀態 ACL 只放行 21 埠時登入成功卻傳不了；FortiGate 的 session helper、ZBF 的 `match protocol ftp` 自動開洞；NAT 的 FTP ALG 改寫 `PORT` / `227` 裡的位址（家用路由器可以關：`500 Illegal PORT command.`）；PMTUD 黑洞卡在 `- stalled -`。IOS / NX-OS 的 `copy ftp://` 與 FortiGate 的 `execute backup | restore … ftp` 改走同一套封包（`USER`、`PASS`、`TYPE I`、`PASV`、`SIZE`、`RETR` / `STOR`、`QUIT`）：`[no] ip ftp passive`、`debug ip ftp`，資料連線被擋是 `(Timed out)`（SYN 重送與放棄的時間擷取得到） | 11-1、11-2、11-13 |
 | SSH 的金鑰登入 | ✅ | 主機終端機的 `ssh-keygen`（Ed25519 / RSA / ECDSA，互動的問答、通關密語、指紋與 randomart，`-l` / `-y` / `-p` / `-R`）在 `~/.ssh/` 做出私鑰與公鑰；`ssh` / `scp` / `sftp` 先把手上的金鑰一把一把拿出來問，對方收才用它登入，都不收才問密碼（`-i`、`-v` 的 debug1、`-o PubkeyAuthentication` / `PasswordAuthentication` / `BatchMode` / `StrictHostKeyChecking`）；主機金鑰的提示改成現在的 `(yes/no/[fingerprint])?`。公鑰裝到對方：Linux 伺服器用 `ssh-copy-id`（authorized_keys，「檔案」分頁看得到），Cisco IOS 用 `ip ssh pubkey-chain` 的 `key-string` / `key-hash`（只收 RSA、一行 254 個字的限制、`no ip ssh server authenticate user password` 關掉密碼驗證、被拒絕的金鑰算進 authentication-retries），NX-OS 用 `username … sshkey`，FortiGate 用 `set ssh-public-key1`（拿錯金鑰記 `ssh_key_invalid`）；配上 SCP 伺服器，抓設定檔不用密碼 | 11-1、11-13 |
+| 家目錄與伺服器上的子目錄 | ✅ | 主機的家目錄可以自己建子目錄：`mkdir [-p]`、`rmdir`、`cd`（`..`、`-`、`~`），提示字元顯示現在所在的目錄（`user@pc:~/lab/r1$`），`ls -R` / `-d`、`cp -r`、`rm -r`，路徑與萬用字元照 bash 展開，`ls -l` 的欄寬照最寬的那一個；`scp -r` 傳整個目錄、好幾個來源、遠端的萬用字元（錯誤訊息照 OpenSSH 9.6 的原始碼：`not a regular file`、`Not a directory`、`realpath …: No such file`）；檔案伺服器的 `/home/<帳號>` 底下有子目錄，sftp 有 `mkdir` / `rmdir` / `rename` / `cd`、`get -R` / `put -R`、`mget` / `mput`、`lcd` / `lmkdir`，ftp 有 `cd` / `cdup`、`mkdir` / `rmdir`（vsftpd 的 `257 "…" created`）、`rename` 搬目錄、`mget` / `mput` 一個一個問（`[anpqy?]`）與 `prompt`、`lcd` / `lpwd`；伺服器的「檔案」分頁列出目錄；檔案的權限看是誰收的（vsftpd 600、sshd / tftpd 644）；設備往伺服器放 `backup/r1-confg`，那個目錄要先存在 | 11-13 |
 | HTTP(S) 服務內容與憑證 | ✅ | 網站伺服器的「網站」分頁（標題、HTTP 301 轉到 HTTPS、目前的憑證、產生 CSR 交給 CA 簽發）；`curl` 會驗證憑證並給出和真的 curl 一樣的錯誤（`(60)` 過期 / 尚未生效 / 名稱不符 / 自簽 / 不信任的簽發者、`(35)` 沒有憑證），`-k`、`-v`、`-I`、`-L`；任務目標 `https`。網路設備的管理網頁出廠是自簽憑證 | 11-6、11-14、11-17 |
 | 負載平衡（地端） | ✅ | F5 BIG-IP i2800：self IP 與預設閘道；virtual server（VIP:埠、pool、SNAT None / Auto Map、source_addr persistence、Enabled / Disabled）；pool（Round Robin、Least Connections，成員 Enabled / Disabled / Forced Offline）；健康檢查（內建 tcp、http、https、gateway_icmp，自訂 http monitor 的 Send / Receive String：Receive String 空的時候 500 也算活著）；BIG-IP 替 VIP 回應 ARP、不屬於 virtual server 的流量預設拒絕、self IP 的 Port Lockdown；沒有 SNAT 時伺服器直接回給用戶端（非對稱路由）；網站伺服器的 HTTP 狀態碼（curl、`http` 任務目標的 `tries`） | 4-8 |
 
@@ -407,7 +408,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- | --- |
 | 引擎測試 | ✅ | 關卡重播、負面案例、故障情境、CLI 來回驗證、時鐘、頻寬、資料檢查 | — |
 | 建置 | ✅ | `vite build` | — |
-| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 875 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 827 個約 11 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
+| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 879 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 827 個約 11 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
 | 靜態檢查 | ✅ | ESLint 9（`npm run lint`）：`eslint.config.js` 用 recommended 的規則，瀏覽器、Node、Service Worker 各自的全域變數；沒用到的參數不算（面板函式的介面一致），中文的全形空白與比對命令列輸出的多個空白是故意的。第一次跑抓到的真正問題：Linux 終端機的 `sudo ip link set … mtu` 與 `sudo ip route flush cache` 用到另一個函式裡的 `sudo`（一執行就 ReferenceError）、`show cdp neighbors` 定義了兩次（前面那個舊的從來沒有用到）、return 之後到不了的程式、六十幾個沒用到的 import 與變數，都已經修好 | — |
 | 模組拆分 | ✅ | `sim.js` 原本 3200 行，依層級拆成 `engine/sim/` 底下 12 個模組（core、phys、l2、wifi、l3、tunnels、auth、forward、transact、resolve、objectives、bandwidth），各 60 – 660 行；`sim.js` 只留重新計算與模擬時鐘（約 270 行），並匯出和拆開之前一模一樣的 71 個公開名稱，其他程式不用改 | — |
 | 打包體積 | ✅ | 分成 three.js、引擎、關卡與題庫、介面四個檔案（各 220 – 520 KB），改關卡時不用重新下載 three.js 與引擎 | — |

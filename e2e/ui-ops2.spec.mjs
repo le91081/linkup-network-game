@@ -571,7 +571,8 @@ test('Console 線：機房的交換器沒有設定分頁；工程筆電接 Conso
   await clickDevice(page, 'ops');
   await page.locator('#panel .tab', { hasText: '終端機' }).click();
   await typeCmd(page, 'ssh netadmin@10.1.98.11');
-  await expect(page.locator('#panel .term-out')).toContainText(/password:|\(yes\/no/);
+  // 主機金鑰的問題是提示字元本身（不在輸出裡）
+  await expect(page.locator('#panel')).toContainText(/password:|\(yes\/no/);
 });
 
 test('應用程式控管與 IPS：安全設定檔分頁建立清單與感測器，掛到兩條政策上', async ({ page }) => {

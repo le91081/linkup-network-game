@@ -12,6 +12,7 @@ import { isNexus } from './mtu.js';
 import { bootTime, deviceTime, logEvent, markReboot } from './ops.js';
 import { fortiConfig, fortiFromText, fortiImageCheck } from './fortios.js';
 import { onBulk } from './wire.js';
+import { walkPath, parentOf, baseOf, joinPath, childrenOf, treeOf, isEmptyDir, globIn, globMatcher, hasGlob, dirStamp, movePath, fileMode, MODE_FILE } from './fstree.js';
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const two = (n) => String(n).padStart(2, '0');
@@ -21,6 +22,11 @@ const two = (n) => String(n).padStart(2, '0');
 export const HOME_DIRS = ['Desktop', 'Documents', 'Downloads'];
 /** 藏起來的目錄（ls 要加 -a 才看得到）：~/.ssh 放 SSH 的金鑰和 known_hosts（engine/sshkeys.js） */
 export const HIDDEN_DIRS = ['.ssh'];
+const FIXED_DIRS = new Set([...HOME_DIRS, ...HIDDEN_DIRS]);
+/** 本來就有的目錄（刪不掉、搬不走） */
+export const isFixedDir = (path) => FIXED_DIRS.has(path);
+/** 家目錄裡所有的目錄（相對於家目錄的路徑）：本來就有的那幾個，加上 mkdir、scp -r 做出來的（d.homeDirs = { 路徑: 建立的時間 }） */
+export const homeDirSet = (d) => new Set([...FIXED_DIRS, ...Object.keys((d && d.homeDirs) || {})]);
 /** 每台電腦的家目錄裡本來就有的檔案：IT 放的公司根憑證（刪不掉、蓋不掉） */
 const BUILTIN = { 'corp-root-ca.crt': { size: 1338, md5: md5Of('corp-root-ca.crt'), kind: 'cert', t: -1 } };
 export const isBuiltin = (key) => Object.prototype.hasOwnProperty.call(BUILTIN, key);
@@ -28,28 +34,65 @@ export const isBuiltin = (key) => Object.prototype.hasOwnProperty.call(BUILTIN, 
 export const homeFiles = (d) => ({ ...BUILTIN, ...(d.home || {}) });
 
 /**
- * 使用者打的本機路徑指的是家目錄裡的什麼。只有家目錄和它底下的 Desktop / Documents / Downloads 三個目錄，加上藏起來的 .ssh。
- * 回傳 { ok, dir（'' 是家目錄）, name（'' 代表指的是目錄本身）, key（d.home 的鍵） }
- * 或 { ok: false, why: 'outside'（家目錄以外）| 'nodir'（沒有這個目錄） }
+ * 使用者打的本機路徑指的是家目錄裡的什麼。o = { cwd（現在所在的目錄，相對於家目錄；'' 是家目錄）, dirs（homeDirSet(d)：有哪些目錄） }；
+ * 沒有給 o 就是從家目錄算、只有本來就有的那幾個目錄。. 與 .. 會算掉；走到家目錄的上面、/etc 之類別的地方都算家目錄以外。
+ * 回傳 { ok, dir（所在的目錄，'' 是家目錄）, name（'' 代表指的是目錄本身）, key（d.home 的鍵；目錄是 ''） }
+ * 或 { ok: false, why: 'outside'（家目錄以外）| 'nodir'（上層沒有這個目錄） }
  */
-export function homePath(user, p) {
-  let s = String(p ?? '').trim();
-  const abs = '/home/' + user, slash = s.endsWith('/');
-  if (s === '~' || s === abs) s = '.';
-  else if (s.startsWith('~/')) s = s.slice(2);
-  else if (s.startsWith(abs + '/')) s = s.slice(abs.length + 1);
+export function homePath(user, p, o) {
+  const dirs = (o && o.dirs) || FIXED_DIRS;
+  let s = String(p ?? '').trim(), base = (o && o.cwd) || '';
+  const abs = '/home/' + user, slash = s.length > 1 && s.endsWith('/');
+  if (s === '~' || s === abs || s === abs + '/') { s = ''; base = ''; }
+  else if (s.startsWith('~/')) { s = s.slice(2); base = ''; }
+  else if (s.startsWith(abs + '/')) { s = s.slice(abs.length + 1); base = ''; }
   else if (s.startsWith('/')) return { ok: false, why: 'outside' };
-  const parts = s.split('/').filter((x) => x && x !== '.');
-  if (parts.includes('..')) return { ok: false, why: 'outside' };
-  const dir = parts.length && (HOME_DIRS.includes(parts[0]) || HIDDEN_DIRS.includes(parts[0])) ? parts.shift() : '';
-  if (parts.length > 1 || (parts.length && slash)) return { ok: false, why: 'nodir' };
-  const name = parts[0] || '';
-  return { ok: true, dir, name, key: name ? (dir ? dir + '/' : '') + name : '' };
+  const parts = walkPath(base, s);
+  if (!parts) return { ok: false, why: 'outside' };
+  const full = parts.join('/');
+  if (!parts.length || dirs.has(full)) return { ok: true, dir: full, name: '', key: '' };
+  const parent = parentOf(full);
+  if ((parent && !dirs.has(parent)) || slash) return { ok: false, why: 'nodir' };
+  return { ok: true, dir: parent, name: baseOf(full), key: full };
 }
 /** 把一個檔案放進家目錄（蓋掉同名的） */
 export function homePut(state, d, key, file) {
   (d.home ||= {})[key] = { ...clone(file), t: state.clock || 0 };
 }
+/**
+ * mkdir <相對於家目錄的路徑>。parents 是 -p：上層沒有的一起做，已經有了也不算錯。
+ * 回傳 { ok, made: [新做出來的目錄] } 或 { ok: false, err: 'exists'（已經有了，at 是檔案的話 file: true）| 'noparent'（上層不存在）| 'notdir'（上層是檔案）, at }
+ */
+export function homeMkdir(state, d, path, parents = false) {
+  const dirs = homeDirSet(d), files = homeFiles(d), parts = String(path).split('/').filter(Boolean), made = [];
+  if (!parts.length) return { ok: false, err: 'exists', at: '' };
+  for (let k = 1; k <= parts.length; k++) {
+    const cur = parts.slice(0, k).join('/'), last = k === parts.length;
+    if (files[cur]) return { ok: false, err: last ? 'exists' : 'notdir', at: cur, file: true };
+    if (dirs.has(cur)) { if (last && !parents) return { ok: false, err: 'exists', at: cur }; continue; }
+    if (!last && !parents) return { ok: false, err: 'noparent', at: cur };
+    (d.homeDirs ||= {})[cur] = state.clock || 0;
+    dirs.add(cur);
+    made.push(cur);
+  }
+  return { ok: true, made };
+}
+/** 把一個目錄連同裡面的東西刪掉（rm -r、rmdir）：本來就有的那幾個目錄只清空、目錄本身留著。回傳刪了幾個檔案 */
+export function homeRmTree(d, path) {
+  const pre = path + '/';
+  let n = 0;
+  for (const k of Object.keys(d.home || {})) if (k.startsWith(pre)) { delete d.home[k]; n++; }
+  for (const k of Object.keys(d.homeDirs || {})) if (k === path || k.startsWith(pre)) delete d.homeDirs[k];
+  if (d.homeDirs && !Object.keys(d.homeDirs).length) delete d.homeDirs;
+  return n;
+}
+/** 目錄的修改時間（engine/fstree.js；ui 那邊從這裡拿） */
+export { dirStamp };
+/** 家目錄的某個目錄裡有什麼：{ dirs: [名稱], files: [名稱] }（只看這一層）；homeTree 是底下每一層 */
+export const homeKids = (d, dir, files) => childrenOf(files || homeFiles(d), homeDirSet(d), dir);
+export const homeTree = (d, dir, files) => treeOf(files || homeFiles(d), homeDirSet(d), dir);
+/** 路徑的最後一段有萬用字元（*.cfg、Downloads/r?.cfg）：dir 裡符合的東西，[{ name, path, dir }] */
+export const homeGlob = (d, dir, pat, files) => globIn(files || homeFiles(d), homeDirSet(d), dir, pat);
 
 // ───────────────────────── 畫面上的格式 ─────────────────────────
 
@@ -144,18 +187,24 @@ function storeOf(d, conn) {
  * IOS 的 { kind: 'run' }（running-config）與 { kind: 'start' }（startup-config），
  * FortiGate 的 { kind: 'fgcfg', name }（sys_config / fgt-config：整份設定）、{ kind: 'fgrestore' }（fgt-restore-config）、{ kind: 'fgimage' }（fgt-image），或 null（沒有這個路徑）
  */
-function locOf(d, conn, p) {
+function locOf(d, conn, p, cwd = '') {
   let s = String(p ?? '').trim();
   // FortiGate 沒有檔案系統可以逛：SCP 只認得這幾個固定的名字
   if (d.kind === 'firewall') return s === 'sys_config' || s === 'fgt-config' ? { kind: 'fgcfg', name: s } : s === 'fgt-restore-config' ? { kind: 'fgrestore' } : s === 'fgt-image' ? { kind: 'fgimage' } : null;
   if (conn.files) {
-    const abs = '/home/' + conn.user;
-    if (s === '~' || s === abs) s = '.';
-    else if (s.startsWith('~/')) s = s.slice(2);
-    else if (s.startsWith(abs + '/')) s = s.slice(abs.length + 1);
+    // 放檔案的伺服器：登入之後在 /home/<帳號>，底下可以有子目錄（d.fileDirs）。name / path 都是相對於那個目錄的路徑
+    const abs = '/home/' + conn.user, slash = s.length > 1 && s.endsWith('/');
+    let base = cwd || '';
+    if (s === '~' || s === abs || s === abs + '/') { s = ''; base = ''; }
+    else if (s.startsWith('~/')) { s = s.slice(2); base = ''; }
+    else if (s.startsWith(abs + '/')) { s = s.slice(abs.length + 1); base = ''; }
     else if (s.startsWith('/')) return null;
-    const parts = s.split('/').filter((x) => x && x !== '.');
-    return parts.length > 1 || parts[0] === '..' ? null : parts.length ? { kind: 'file', name: parts[0] } : { kind: 'dir' };
+    const parts = walkPath(base, s);
+    if (!parts) return null;
+    const full = parts.join('/'), dirs = fileDirSet(d);
+    if (!parts.length || dirs.has(full)) return { kind: 'dir', path: full };
+    const parent = parentOf(full);
+    return (parent && !dirs.has(parent)) || slash ? null : { kind: 'file', name: full };
   }
   const low = s.toLowerCase();
   if (!isNexus(d) && (low === 'running-config' || low === 'system:running-config')) return { kind: 'run' };
@@ -163,22 +212,113 @@ function locOf(d, conn, p) {
   const fs = fsName(d);
   if (s.startsWith('/' + fs + '/')) s = s.slice(fs.length + 2); else if (s === '/' + fs) s = '';
   const f = s.match(/^(?:(?:boot)?flash:)?\/?([^/:]*)$/i);
-  return !f ? null : f[1] && f[1] !== '.' ? { kind: 'file', name: f[1] } : { kind: 'dir' };
+  return !f ? null : f[1] && f[1] !== '.' ? { kind: 'file', name: f[1] } : { kind: 'dir', path: '' };
 }
+/** 放檔案的伺服器上有哪些目錄（相對於登入之後的那個目錄；d.fileDirs = { 路徑: 建立的時間 }） */
+export const fileDirSet = (d) => new Set(Object.keys((d && d.fileDirs) || {}));
+const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 
-/** sftp 的 ls：對方那邊有哪些檔案。回傳 { ok, rows: [{ name, size, t, dir }] } 或 { ok: false, err, reason } */
-export function sshList(state, conn) {
+/**
+ * sftp 的 ls：對方那邊的一個目錄（path 沒寫就是現在所在的目錄 cwd）裡有什麼，或是 path 指到的那一個檔案。
+ * 回傳 { ok, rows: [{ name, size, t, dir }], one（path 指的是一個檔案） } 或 { ok: false, err: 'nofile' | sshGate 的那幾種, reason }
+ */
+export function sshList(state, conn, path = '', cwd = '') {
   const g = sshGate(state, conn, false);
   if (g) return { ok: false, ...g };
-  const d = state.devices[conn.to];
-  return { ok: true, rows: Object.entries(storeOf(d, conn)).map(([n, f]) => ({ name: n.replace(/\/$/, ''), size: f.size || 0, t: f.t ?? -1, dir: f.kind === 'dir' })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) };
+  const d = state.devices[conn.to], files = storeOf(d, conn), loc = locOf(d, conn, path || '.', cwd);
+  if (!loc || (loc.kind !== 'dir' && loc.kind !== 'file')) return { ok: false, err: 'nofile' };
+  if (!conn.files) {
+    const rows = Object.entries(files).map(([n, f]) => ({ name: n.replace(/\/$/, ''), size: f.size || 0, t: f.t ?? -1, dir: f.kind === 'dir' })).sort(byName);
+    if (loc.kind === 'dir') return { ok: true, rows };
+    const one = rows.filter((y) => y.name === loc.name);
+    return one.length ? { ok: true, rows: one, one: true } : { ok: false, err: 'nofile' };
+  }
+  if (loc.kind === 'file') { const f = files[loc.name]; return f ? { ok: true, one: true, rows: [{ name: path, size: f.size || 0, t: f.t ?? -1, dir: false, mode: fileMode(f) }] } : { ok: false, err: 'nofile' }; }
+  // 目錄的連結數：2 加上裡面的子目錄數
+  const dirs = fileDirSet(d), kids = childrenOf(files, dirs, loc.path), at = (n) => joinPath(loc.path, n);
+  return { ok: true, path: loc.path, rows: [...kids.dirs.map((n) => ({ name: n, size: 4096, t: dirStamp(files, d.fileDirs, at(n)), dir: true, links: 2 + childrenOf(files, dirs, at(n)).dirs.length })), ...kids.files.map((n) => ({ name: n, size: files[at(n)].size || 0, t: files[at(n)].t ?? -1, dir: false, mode: fileMode(files[at(n)]) }))].sort(byName) };
 }
-/** sftp 的 rm。回傳 { ok, name } 或 { ok: false, err: 'nofile' } */
-export function sshRemove(state, conn, path) {
-  const d = state.devices[conn.to], loc = locOf(d, conn, path), files = storeOf(d, conn);
+/** 對方那邊的路徑是什麼：{ kind: 'dir' | 'file' | 'none'（沒有這個東西，但是可以建立在這裡）| 'bad'（上層的目錄不存在）| 'special'（設備上固定的名字）, path（相對於登入目錄） } */
+export function sshStat(state, conn, path, cwd = '') {
+  const d = state.devices[conn.to], loc = locOf(d, conn, path, cwd), files = storeOf(d, conn);
+  if (!loc) return { kind: 'bad' };
+  if (loc.kind === 'dir') return { kind: 'dir', path: loc.path || '' };
+  if (loc.kind !== 'file') return { kind: 'special' };
+  const f = files[loc.name];
+  return { kind: !f ? 'none' : f.kind === 'dir' ? 'dir' : 'file', path: loc.name };
+}
+/** sftp 的 rm。回傳 { ok, name } 或 { ok: false, err: 'nofile' | 'isdir' } */
+export function sshRemove(state, conn, path, cwd = '') {
+  const d = state.devices[conn.to], loc = locOf(d, conn, path, cwd), files = storeOf(d, conn);
+  if (loc && loc.kind === 'dir') return { ok: false, err: 'isdir' };
   if (!loc || loc.kind !== 'file' || !files[loc.name] || files[loc.name].kind === 'dir') return { ok: false, err: 'nofile', name: loc && loc.name };
   delete files[loc.name];
   return { ok: true, name: loc.name };
+}
+/** sftp 的 mkdir（scp -r 上傳目錄的時候也用）。回傳 { ok, path } 或 { ok: false, err: 'exists' | 'noparent' | 'denied'（網路設備：不給建目錄） } */
+export function sshMkdir(state, conn, path, cwd = '') {
+  const d = state.devices[conn.to];
+  if (!conn.files) return { ok: false, err: 'denied' };
+  const loc = locOf(d, conn, path, cwd);
+  if (!loc) return { ok: false, err: 'noparent' };
+  if (loc.kind === 'dir' || (d.files || {})[loc.name]) return { ok: false, err: 'exists', path: loc.kind === 'dir' ? loc.path : loc.name };
+  (d.fileDirs ||= {})[loc.name] = state.clock || 0;
+  return { ok: true, path: loc.name };
+}
+/** sftp 的 rmdir：只能刪空的目錄。回傳 { ok, path } 或 { ok: false, err: 'nofile' | 'notdir' | 'notempty' | 'denied' } */
+export function sshRmdir(state, conn, path, cwd = '') {
+  const d = state.devices[conn.to];
+  if (!conn.files) return { ok: false, err: 'denied' };
+  const loc = locOf(d, conn, path, cwd), files = d.files || {};
+  if (!loc || (loc.kind === 'file' && !files[loc.name])) return { ok: false, err: 'nofile' };
+  if (loc.kind !== 'dir') return { ok: false, err: 'notdir' };
+  if (!loc.path) return { ok: false, err: 'denied' };
+  if (!isEmptyDir(files, fileDirSet(d), loc.path)) return { ok: false, err: 'notempty' };
+  delete d.fileDirs[loc.path];
+  if (!Object.keys(d.fileDirs).length) delete d.fileDirs;
+  return { ok: true, path: loc.path };
+}
+/**
+ * sftp 的 rename：檔案或目錄換名字 / 搬到別的目錄（目錄裡的東西跟著走）。目的已經有同名的檔案會蓋掉（OpenSSH 用的是 posix-rename）。
+ * 回傳 { ok, from, to } 或 { ok: false, err: 'nofile' | 'noparent' | 'exists'（目的是目錄）| 'invalid'（搬到自己裡面）| 'denied' }
+ */
+export function sshRename(state, conn, from, to, cwd = '') {
+  const d = state.devices[conn.to];
+  if (!conn.files) return { ok: false, err: 'denied' };
+  const a = locOf(d, conn, from, cwd), b = locOf(d, conn, to, cwd), files = (d.files ||= {});
+  if (!a || (a.kind === 'file' && !files[a.name]) || (a.kind === 'dir' && !a.path)) return { ok: false, err: 'nofile' };
+  if (!b) return { ok: false, err: 'noparent' };
+  if (b.kind === 'dir') return { ok: false, err: 'exists' };
+  const src = a.kind === 'dir' ? a.path : a.name, made = (d.fileDirs ||= {}), r = movePath(files, made, src, b.name);
+  if (!Object.keys(made).length) delete d.fileDirs;
+  return r.ok ? { ok: true, from: src, to: b.name, ...(r.dir ? { dir: true } : {}) } : r;
+}
+/**
+ * 對方那邊一個目錄底下所有的東西（scp -r、sftp 的 get -r 下載整個目錄用）。
+ * 回傳 { ok, root（相對於登入目錄）, name（目錄的名稱）, dirs: [相對於 root 的路徑], files: [{ rel, size }] } 或 { ok: false }（不是目錄，或對方是網路設備）
+ */
+export function sshTree(state, conn, path, cwd = '') {
+  const d = state.devices[conn.to], loc = locOf(d, conn, path, cwd);
+  if (!conn.files || !loc || loc.kind !== 'dir') return { ok: false };
+  const files = d.files || {}, t = treeOf(files, fileDirSet(d), loc.path);
+  return { ok: true, root: loc.path, name: baseOf(loc.path), dirs: t.dirs, files: t.files.map((rel) => ({ rel, size: files[joinPath(loc.path, rel)].size || 0 })) };
+}
+/**
+ * 遠端路徑的最後一段有萬用字元（*.cfg、backup/r?.cfg）：對方那邊符合的東西。
+ * 回傳 [{ shown（照使用者的寫法：前面的目錄 + 名稱）, path（相對於登入目錄）, dir }]，沒有符合的是空的；路徑裡沒有萬用字元回傳 null
+ */
+export function sshGlob(state, conn, pat, cwd = '') {
+  const s = String(pat ?? '');
+  if (!hasGlob(s)) return null;
+  const d = state.devices[conn.to], cut = s.lastIndexOf('/'), head = cut >= 0 ? s.slice(0, cut + 1) : '', tail = s.slice(cut + 1);
+  if (hasGlob(head)) return [];
+  const loc = locOf(d, conn, head || '.', cwd);
+  if (!loc || loc.kind !== 'dir') return [];
+  if (!conn.files) {
+    const fs = tail.match(/^((?:boot)?flash:\/?)(.*)$/i), pre = fs ? fs[1] : '', hit = globMatcher(fs ? fs[2] : tail);
+    return Object.entries(storeOf(d, conn)).filter(([n, f]) => f.kind !== 'dir' && hit(n)).map(([n]) => ({ shown: head + pre + n, path: n, name: n, dir: false })).sort(byName);
+  }
+  return globIn(d.files || {}, fileDirSet(d), loc.path, tail).map((x) => ({ shown: head + x.name, path: x.path, name: x.name, dir: x.dir }));
 }
 
 /** 設備交出來的設定檔：沒有 show running-config 開頭的 Building configuration... 那幾行，從第一個 ! 開始 */
@@ -207,7 +347,8 @@ function mergeRunning(state, d, conn, lines) {
 /**
  * 在登入好的 SSH 連線上傳一個檔案。
  * o = { dir: 'get' | 'put', path（對方那邊的路徑）, file（put：本機的檔案）, base（put：本機的檔名，對方沒有寫檔名的時候用）, legacy（scp -O） }
- * 回傳 { ok, res（傳檔案的那一趟，給動畫用）, secs, bytes, rate（位元組 / 秒）, file（get 到的檔案）, name（對方那邊的檔名）, where（最慢的一段）, bad（合併設定時失敗的行數）,
+ * o.cwd：對方那邊現在所在的目錄（sftp 的 cd；相對於登入之後的那個目錄）。
+ * 回傳 { ok, res（傳檔案的那一趟，給動畫用）, secs, bytes, rate（位元組 / 秒）, file（get 到的檔案）, name（對方那邊的檔名，不含目錄）, rpath（對方那邊的路徑，相對於登入之後的目錄）, where（最慢的一段）, bad（合併設定時失敗的行數）,
  *        fg（傳到 FortiGate 的 fgt-restore-config / fgt-image：傳完之後交給 fgScpDone 檢查、套用、重新開機） }
  * 或 { ok: false, err, reason, res }。err 除了 sshGate 的那幾種，還有：
  *   'nofile'（沒有這個檔案或路徑）、'notfile'（那是目錄）、'nospace'（flash 放不下）、'notcfg'（傳到 running-config / startup-config 的不是設定檔）、
@@ -218,10 +359,10 @@ export function sshXfer(state, conn, o) {
   const fail = (err, reason, more) => ({ ok: false, err, reason: reason || '', ...(more || {}) });
   const g = sshGate(state, conn, !!o.legacy);
   if (g) return fail(g.err, g.reason);
-  const loc = locOf(d, conn, o.path), files = storeOf(d, conn);
+  const loc = locOf(d, conn, o.path, o.cwd || ''), files = storeOf(d, conn);
   const FG_NAMES = 'FortiGate 的 SCP 只認得幾個固定的名字：sys_config（或 fgt-config）是下載整份設定，fgt-restore-config 是上傳設定檔來還原，fgt-image 是上傳韌體';
-  if (!loc) return fail('nofile', d.kind === 'firewall' ? `${d.name} 上沒有 ${o.path}。${FG_NAMES}` : `${d.name} 上沒有 ${o.path} 這個路徑${conn.files ? `（登入之後只有 /home/${conn.user} 這一個目錄）` : ''}`);
-  let file, name, commit = null, fg = null;
+  if (!loc) return fail('nofile', d.kind === 'firewall' ? `${d.name} 上沒有 ${o.path}。${FG_NAMES}` : `${d.name} 上沒有 ${o.path} 這個路徑${conn.files ? `（上層的目錄不存在，或是在 /home/${conn.user} 以外）` : ''}`);
+  let file, name, rpath = '', commit = null, fg = null;
   if (!up) {
     if (loc.kind === 'dir') return fail('notfile', '那是目錄，不是檔案');
     if (loc.kind === 'fgrestore' || loc.kind === 'fgimage') return fail('nofile', `${o.path} 是上傳用的名字，不能下載。${FG_NAMES}`);
@@ -232,7 +373,7 @@ export function sshXfer(state, conn, o) {
       if (!s) return fail('nofile', `${d.name} 還沒有 startup-config（沒有存過檔）`);
       file = configFile(cfgBody(s), state.clock); name = 'startup-config';
     } else {
-      file = files[loc.name]; name = loc.name;
+      file = files[loc.name]; name = baseOf(loc.name); rpath = loc.name;
       if (!file || file.kind === 'dir') return fail(file ? 'notfile' : 'nofile', `${d.name} 上沒有 ${loc.name} 這個檔案（${someNames(Object.keys(files).filter((n) => files[n].kind !== 'dir'))}）`);
     }
   } else {
@@ -247,13 +388,18 @@ export function sshXfer(state, conn, o) {
       if (file.kind !== 'config' || !file.lines) return fail('notcfg', `${o.base} 不是設定檔，不能放進 ${name}`);
       commit = loc.kind === 'start' ? () => startupFromText(state, d, file.lines).length : () => mergeRunning(state, d, conn, file.lines);
     } else {
-      name = loc.kind === 'dir' ? o.base : loc.name;
+      // 目的是目錄：放進去，檔名照本機的；不然就是指定的那個檔名
+      rpath = loc.kind === 'dir' ? joinPath(loc.path || '', o.base) : loc.name;
+      name = baseOf(rpath);
+      if (conn.files && fileDirSet(d).has(rpath)) return fail('isdir', `${d.name} 上的 ${rpath} 是目錄，不能用一個檔案蓋掉它`);
       if (!conn.files) {
         if (!d.flash) return fail('nofile', `${d.name} 沒有 flash 檔案系統`);
-        const old = files[name];
+        const old = files[rpath];
         if (file.size - (old ? old.size || 0 : 0) > flashFree(d)) return fail('nospace', `${d.name} 的 ${fsName(d)}: 只剩 ${fmtBytes(flashFree(d))}，這個檔案要 ${fmtBytes(file.size)}。先在設備上用 dir 看看有哪些檔案，把用不到的 delete 掉`);
       }
-      commit = () => { files[name] = { ...clone(file), t: (state.clock || 0) + Math.round(secs) }; return 0; }; // 檔案的時間是傳完的那一刻
+      const key = rpath;
+      // 檔案的時間是傳完的那一刻；sshd 收的檔案是 644（scp 沒有 -p：本機的 664 套上伺服器的 umask 022）
+      commit = () => { files[key] = { ...clone(file), t: (state.clock || 0) + Math.round(secs), ...(conn.files ? { mode: MODE_FILE } : {}) }; return 0; };
     }
   }
   // 檔案的內容：一個裝滿的區段要過得去（MTU 的問題到這一步才會出現）
@@ -267,7 +413,7 @@ export function sshXfer(state, conn, o) {
   const secs = Math.max(0.02, bytes / cap);
   onBulk(state, up ? b.hops : b.hops.filter((h) => h.reply).map((h) => ({ ...h, reply: false })), (bytes * 8) / secs / 1e6, secs, m.retr);
   const bad = commit ? commit() : 0;
-  return { ok: true, res: b, secs, bytes, rate: Math.round(bytes / secs), file: up ? null : clone(file), name, where: m.where, bad, ...(fg ? { fg } : {}) };
+  return { ok: true, res: b, secs, bytes, rate: Math.round(bytes / secs), file: up ? null : clone(file), name, rpath: rpath || name, where: m.where, bad, ...(fg ? { fg } : {}) };
 }
 
 /**

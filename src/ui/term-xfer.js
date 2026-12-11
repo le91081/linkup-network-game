@@ -5,41 +5,50 @@ import { connErrno, CONN_ERR } from '../engine/sim.js';
 import { remoteLogin, remoteClose, remoteBusy, remoteSend, sshMethods, hostKey } from '../engine/remote.js';
 import { md5Of } from '../engine/files.js';
 import {
-  HOME_DIRS, HIDDEN_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileStamp, humanSize,
-  sshOpen, sshGate, sshList, sshRemove, sshXfer, fgScpDone, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
+  HIDDEN_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileStamp, humanSize,
+  homeDirSet, isFixedDir, homeMkdir, homeRmTree, homeKids, homeTree, homeGlob, dirStamp,
+  sshOpen, sshGate, sshList, sshStat, sshRemove, sshMkdir, sshRmdir, sshRename, sshTree, sshGlob, sshXfer, fgScpDone, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
 } from '../engine/hostxfer.js';
 import { privLines } from '../engine/sshkeys.js';
+import { walkPath, parentOf, baseOf, joinPath, hasGlob } from '../engine/fstree.js';
 import { ftpTool, FTP_HELP } from './term-ftp.js';
 import { sshKeyTool, sshAuthOpts } from './term-sshkey.js';
 
 export const XFER_CMDS = new Set(['scp', 'sftp', 'tftp', 'ftp', 'ssh-keygen', 'ssh-copy-id']);
-const HOME_CMDS = new Set(['ls', 'cat', 'head', 'tail', 'less', 'more', 'rm', 'mv', 'cp', 'md5sum', 'dd', 'fold']);
+const HOME_CMDS = new Set(['ls', 'cd', 'pwd', 'mkdir', 'rmdir', 'cat', 'head', 'tail', 'less', 'more', 'rm', 'mv', 'cp', 'md5sum', 'dd', 'fold']);
 export const XFER_HELP = [
   '  ssh-keygen                  做一把 SSH 金鑰（~/.ssh/id_ed25519 和 .pub）；-t rsa -b 2048 做 RSA 的；-l -f <檔案> 看指紋',
   '  ssh-copy-id <帳號>@<IP>      把公鑰裝到 Linux 伺服器的 authorized_keys：之後 scp / sftp 不用打密碼',
-  '  scp <帳號>@<IP>:<檔名> .     用 SSH 把檔案抓回來（反過來寫是上傳：scp <檔名> <帳號>@<IP>:）；連 Cisco IOS 要加 -O',
-  '  sftp <帳號>@<IP>            互動式的 SFTP：ls、get、put、rm、pwd、bye',
+  '  scp <帳號>@<IP>:<檔名> .     用 SSH 把檔案抓回來（反過來寫是上傳：scp <檔名> <帳號>@<IP>:）；-r 整個目錄；連 Cisco IOS 要加 -O',
+  '  sftp <帳號>@<IP>            互動式的 SFTP：ls、cd、get、put（-R 整個目錄）、mkdir、rename、rm、lcd、bye',
   '  tftp <IP> -c get <檔名>     TFTP（不用帳號密碼）；不加 -c 是互動式：get、put、status、verbose、quit',
   FTP_HELP,
-  '  ls [-l]、cat、head、rm、mv、cp、md5sum <檔名>   家目錄裡的檔案；dd if=/dev/zero of=test.bin bs=1M count=100 做一個測試用的檔案',
+  '  ls [-l] [-a] [-R]、cat、head、rm [-r]、mv、cp [-r]、md5sum <檔名>   家目錄裡的檔案；dd if=/dev/zero of=test.bin bs=1M count=100 做一個測試用的檔案',
+  '  cd <目錄>、pwd、mkdir [-p] <目錄>、rmdir <目錄>   目錄（cd 不加參數回到家目錄）；*.cfg 這種萬用字元也可以用',
 ];
 const SFTP_HELP = [
   'Available commands:',
   'bye                                Quit sftp',
   'cd path                            Change remote directory to \'path\'',
-  'get remote [local]                 Download file',
+  'exit                               Quit sftp',
+  'get [-R] remote [local]            Download file',
   'help                               Display this help text',
+  'lcd path                           Change local directory to \'path\'',
   'lls [ls-options [path]]            Display local directory listing',
+  'lmkdir path                        Create local directory',
   'lpwd                               Print local working directory',
-  'ls [-l] [path]                     Display remote directory listing',
-  'put local [remote]                 Upload file',
+  'ls [-la] [path]                    Display remote directory listing',
+  'mkdir path                         Create remote directory',
+  'put [-R] local [remote]            Upload file',
   'pwd                                Display remote working directory',
   'quit                               Quit sftp',
+  'rename oldpath newpath             Rename remote file',
   'rm path                            Delete remote file',
+  'rmdir path                         Remove remote directory',
   'version                            Show SFTP version',
   '?                                  Synonym for help',
 ];
-const SFTP_MORE = new Set(['chgrp', 'chmod', 'chown', 'copy', 'cp', 'df', 'lcd', 'lmkdir', 'ln', 'lumask', 'mkdir', 'mget', 'mput', 'progress', 'reget', 'rename', 'reput', 'rmdir', 'symlink']);
+const SFTP_MORE = new Set(['chgrp', 'chmod', 'chown', 'copy', 'cp', 'df', 'ln', 'lumask', 'progress', 'reget', 'reput', 'symlink']);
 const TFTP_HELP = [
   'Commands may be abbreviated.  Commands are:',
   '',
@@ -86,13 +95,20 @@ export function xferTools(env) {
     if (conn) remoteBusy(st(), conn, false);
   };
   const meter = (name, r) => print(meterLine(name, r.bytes, r.rate, r.secs, env.cols()), 'pre');
-  const ftp = ftpTool(env, { begin, end, sess, hint, spend });
-  const keyt = sshKeyTool(env, { begin, end, sess, hint });
+  const ftp = ftpTool(env, { begin, end, sess, hint, spend, hp: (p, base) => hp(p, base), cwd: () => cwd(), dirThere: (p) => dirThere(p), absOf: (p) => absOf(p), expand: (ps, base) => expand(ps, base) });
+  const keyt = sshKeyTool(env, { begin, end, sess, hint, hp: (p) => hp(p) });
   const ownTool = (x) => (x.tool === 'keygen' || x.tool === 'copyid' ? keyt : null);
 
   // ───────────────────────── 家目錄裡的檔案 ─────────────────────────
 
   const special = () => { const d = dev(); return !!(d.git || d.tf || d.ansible || d.py); };
+  /** 現在所在的目錄（相對於家目錄，'' 是家目錄）：cd 換；那個目錄被刪掉了就回到家目錄 */
+  const cwd = () => { const c = (app.cwd ||= {})[dev().id] || ''; return c && !homeDirSet(dev()).has(c) ? '' : c; };
+  /** 使用者打的本機路徑 → 家目錄裡的什麼（相對路徑從 base 算起；沒給就是現在所在的目錄） */
+  const hp = (p, base) => homePath(USER, p, { cwd: base == null ? cwd() : base, dirs: homeDirSet(dev()) });
+  /** 提示字元和 pwd 用的寫法 */
+  const where = () => (cwd() ? '~/' + cwd() : '~');
+  const absOf = (dir) => `/home/${USER}${dir ? '/' + dir : ''}`;
   /** 指令後面的路徑（拿掉選項；head / tail 的 -n 5 連數字一起拿掉） */
   const pathsOf = (c, args) => {
     const out = [];
@@ -104,17 +120,20 @@ export function xferTools(env) {
     }
     return out;
   };
+  const flagsOf = (args) => args.filter((a) => a.startsWith('-') && a.length > 1 && !a.startsWith('--')).map((a) => a.slice(1)).join('');
   const ddArgs = (args) => Object.fromEntries(args.filter((a) => a.includes('=')).map((a) => [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)]));
+  const NAV = new Set(['ls', 'cd', 'pwd', 'mkdir', 'rmdir']);
   /** 這一行是不是在動家目錄裡的檔案。自動化的控制主機（git / terraform / ansible / python）有自己的工作目錄：指到家目錄裡真的有的檔案才算 */
   const isHome = (c, args) => {
     if (!HOME_CMDS.has(c)) return false;
-    if (c === 'dd') { const of = ddArgs(args).of; return !!of && homePath(USER, of).ok; }
+    if (c === 'cd' || c === 'pwd') return !special();
+    if (c === 'dd') { const of = ddArgs(args).of; return !!of && hp(of).ok; }
     const ps = pathsOf(c, args);
-    if (ps.some((p) => !homePath(USER, p).ok && homePath(USER, p).why === 'outside')) return false; // /etc/… 之類家目錄以外的：別的指令處理
-    if (c === 'ls') return !special();
+    if (ps.some((p) => !hp(p).ok && hp(p).why === 'outside')) return false; // /etc/… 之類家目錄以外的：別的指令處理
+    if (NAV.has(c)) return !special();
     if (!special()) return true;
     const files = homeFiles(dev());
-    return ps.some((p) => { const h = homePath(USER, p); return h.ok && h.name && !!files[h.key]; });
+    return ps.some((p) => { const h = hp(p); return h.ok && h.name && !!files[h.key]; });
   };
   /** ~/.ssh/known_hosts：連過的主機（這個檔案不在 d.home 裡，是這台電腦記得的主機金鑰）。Ubuntu 預設把主機名稱雜湊過再存 */
   const KNOWN = '.ssh/known_hosts';
@@ -129,55 +148,154 @@ export function xferTools(env) {
     const f = homeFiles(dev()), kl = knownLines();
     return kl.length ? { ...f, [KNOWN]: { size: kl.reduce((a, l) => a + l.length + 1, 0), kind: 'known', lines: kl, t: st().clock || 0 } } : f;
   };
-  /** 家目錄（或它底下某個目錄）裡的檔名 */
-  const namesIn = (dir) => Object.keys(allFiles()).filter((k) => (dir ? k.startsWith(dir + '/') : !k.includes('/'))).map((k) => (dir ? k.slice(dir.length + 1) : k));
   /** 控制主機的 ls 另外補一行：從別的地方傳回來、放在家目錄裡的檔案 */
   const names = () => Object.keys(dev().home || {}).filter((k) => !k.includes('/')).sort();
+  /** 這個目錄現在看不看得到：~/.ssh 第一次用 ssh / ssh-keygen 之後才有 */
+  const dirThere = (dir) => !HIDDEN_DIRS.includes(dir) || keyt.sshDir();
+  /**
+   * shell 會先把萬用字元展開（*.cfg、Downloads/r?.cfg；中間的段也可以有）：一段一段往下找，中間的段只留目錄，
+   * 符合的照名稱排好換上去（結尾有 / 的只留目錄）；沒有任何符合的就把那個字原樣交給指令（所以指令會說 No such file or directory）
+   */
+  const expand = (ps, base) => ps.flatMap((p) => {
+    if (!hasGlob(p)) return [p];
+    const slash = p.length > 1 && p.endsWith('/'), segs = p.replace(/\/+$/, '').split('/'), first = segs.findIndex(hasGlob), head = segs.slice(0, first).join('/');
+    const h = hp(first ? head || '/' : '.', base);
+    if (!h.ok || h.name || !dirThere(h.dir)) return [p];
+    const files = allFiles(), dirs = homeDirSet(dev());
+    let cur = [{ shown: first ? head + '/' : '', dir: h.dir }];
+    segs.slice(first).forEach((sg, k, arr) => {
+      const last = k === arr.length - 1, next = [];
+      for (const c of cur) {
+        let hits;
+        if (hasGlob(sg)) hits = homeGlob(dev(), c.dir, sg, files).filter((x) => !x.dir || dirThere(x.path));
+        else {
+          // 沒有萬用字元的那一段：要真的有這個東西（. 與 .. 照樣算）
+          const w = walkPath(c.dir, sg), path = w ? w.join('/') : null, isDir = path != null && (path === '' || dirs.has(path)) && dirThere(path);
+          hits = path != null && (isDir || files[path]) ? [{ name: sg, path, dir: isDir }] : [];
+        }
+        for (const x of hits) if (x.dir || (last && !slash)) next.push({ shown: c.shown + x.name + (!last || slash ? '/' : ''), dir: x.path });
+      }
+      cur = next;
+    });
+    return cur.length ? cur.map((c) => c.shown) : [p];
+  });
 
-  function ls(args) {
-    const d = dev(), s = st(), files = allFiles();
-    const flags = args.filter((a) => a.startsWith('-')).join(''), long = /l/.test(flags), human = /h/.test(flags), all = /a/.test(flags);
-    const ps = pathsOf('ls', args);
-    // 私鑰和 known_hosts 只有自己能讀；.ssh 這個目錄也是（權限太鬆的話 ssh 會拒絕用那把私鑰）
-    const mode = (name, f) => (f ? (f.kind === 'sshkey' || f.kind === 'known' ? '-rw-------' : f.kind === 'sshpub' ? '-rw-r--r--' : '-rw-rw-r--') : name === '.ssh' ? 'drwx------' : name === '.' ? 'drwxr-x---' : 'drwxr-xr-x');
-    // 目錄的時間是裡面最後一次有檔案進出的時間（這裡只有 .ssh 會變：第一次用 ssh / ssh-keygen 的時候才建立）
-    const dirTime = (name) => (name === '.ssh' || name === '.' ? Math.max(-1, ...Object.entries(files).filter(([k]) => name === '.' || k.startsWith('.ssh/')).map(([, f]) => f.t ?? -1)) : -1);
-    const row = (name, f) => { const own = name === '..' ? 'root' : USER; return `${mode(name, f)} ${f ? 1 : name === '.' ? 6 : name === '..' ? 3 : 2} ${own} ${own} ${(f ? (human ? humanSize(f.size || 0) : String(f.size || 0)) : human ? '4.0K' : '4096').padStart(human ? 5 : 10)} ${fileStamp(s, d, f ? f.t ?? -1 : dirTime(name))} ${name}`; };
-    const list = (dir) => {
-      // 藏起來的（. 開頭）要加 -a 才列出來；~/.ssh 第一次用 ssh / ssh-keygen 之後才有
-      const dirs = dir ? (all ? ['.', '..'] : []) : [...(all ? ['.', '..', ...HIDDEN_DIRS.filter(() => keyt.sshDir())] : []), ...HOME_DIRS], fs = namesIn(dir).sort();
-      if (!long) { const every = [...dirs, ...fs].sort(); if (every.length) print(every.join('  '), 'pre'); return; }
-      const blocks = dirs.length * 4 + fs.reduce((a, n) => a + Math.max(4, Math.ceil((files[(dir ? dir + '/' : '') + n].size || 0) / 4096) * 4), 0);
-      print(`total ${human ? humanSize(blocks * 1024) : blocks}`, 'pre');
-      for (const n of [...dirs, ...fs].sort()) print(row(n, dirs.includes(n) ? null : files[(dir ? dir + '/' : '') + n]), 'pre');
+  function ls(args, base) {
+    const d = dev(), s = st(), files = allFiles(), made = d.homeDirs || {};
+    const flags = flagsOf(args), long = /l/.test(flags), human = /h/.test(flags), all = /a/.test(flags), deep = /R/.test(flags), self = /d/.test(flags);
+    const ps = expand(pathsOf('ls', args), base);
+    // 私鑰和 known_hosts 只有自己能讀；.ssh 這個目錄也是（權限太鬆的話 ssh 會拒絕用那把私鑰）。自己 mkdir 的目錄是 775（umask 002）
+    const fmode = (f) => (f.kind === 'sshkey' || f.kind === 'known' ? '-rw-------' : f.kind === 'sshpub' ? '-rw-r--r--' : '-rw-rw-r--');
+    const dmode = (dir) => (dir === '' ? 'drwxr-x---' : dir === '.ssh' ? 'drwx------' : isFixedDir(dir) ? 'drwxr-xr-x' : 'drwxrwxr-x');
+    // 目錄的連結數：2 加上裡面的子目錄數（家目錄還有 .cache、.config 之類這裡看不到的）
+    const links = (dir) => (dir === '' ? 6 : 2) + homeKids(d, dir, files).dirs.filter((n) => dir !== '' || !isFixedDir(n)).length;
+    const dtime = (dir) => Math.max(dirStamp(files, made, dir), dir === '' && dirThere('.ssh') ? dirStamp(files, made, '.ssh') : -1);
+    // ls -l 的一行：[權限, 連結數, 擁有者, 群組, 大小, 時間, 名稱]。同一次列出來的那幾行一起對齊：每一欄照最寬的那一個（GNU ls 是這樣）
+    const fcols = (name, f) => [fmode(f), 1, USER, USER, human ? humanSize(f.size || 0) : String(f.size || 0), fileStamp(s, d, f.t ?? -1), name];
+    const dcols = (name, dir) => (dir == null ? ['drwxr-xr-x', 3, 'root', 'root', human ? '4.0K' : '4096', fileStamp(s, d, -1), name] : [dmode(dir), links(dir), USER, USER, human ? '4.0K' : '4096', fileStamp(s, d, dtime(dir)), name]);
+    const table = (rows) => {
+      const w = [1, 2, 3, 4].map((k) => Math.max(...rows.map((r) => String(r[k]).length)));
+      for (const r of rows) print(`${r[0]} ${String(r[1]).padStart(w[0])} ${r[2].padEnd(w[1])} ${r[3].padEnd(w[2])} ${r[4].padStart(w[3])} ${r[5]} ${r[6]}`, 'pre');
     };
-    if (!ps.length) { list(''); return; }
-    for (const p of ps) {
-      const h = homePath(USER, p);
-      if (!h.ok || (h.name && !files[h.key]) || (!h.name && HIDDEN_DIRS.includes(h.dir) && !keyt.sshDir())) { print(`ls: cannot access '${p}': No such file or directory`, 'bad'); continue; }
-      if (ps.length > 1 && !h.name) print(`${p}:`, 'pre');
-      if (!h.name) list(h.dir); else print(long ? row(p, files[h.key]) : p, 'pre');
+    const list = (dir) => {
+      // 藏起來的（. 開頭）要加 -a 才列出來
+      const kids = homeKids(d, dir, files), show = (n) => all || !n.startsWith('.');
+      const dn = kids.dirs.filter(show).filter((n) => dirThere(joinPath(dir, n))), fn = kids.files.filter(show), every = [...(all ? ['.', '..'] : []), ...dn, ...fn].sort();
+      if (!long) { if (every.length) print(every.join('  '), 'pre'); return dn; }
+      const blocks = (every.length - fn.length) * 4 + fn.reduce((a, n) => a + Math.max(4, Math.ceil((files[joinPath(dir, n)].size || 0) / 4096) * 4), 0);
+      print(`total ${human ? humanSize(blocks * 1024) : blocks}`, 'pre');
+      table(every.map((n) => (n === '.' ? dcols('.', dir) : n === '..' ? dcols('..', dir ? parentOf(dir) : null) : dn.includes(n) ? dcols(n, joinPath(dir, n)) : fcols(n, files[joinPath(dir, n)]))));
+      return dn;
+    };
+    /** -R：先列這個目錄，再一層一層往下 */
+    const walk = (dir, shown) => { print(`${shown}:`, 'pre'); for (const n of list(dir)) { print('', 'pre'); walk(joinPath(dir, n), `${shown}/${n}`); } };
+    if (!ps.length) { if (deep) walk(base == null ? cwd() : base, '.'); else if (self) { if (long) table([dcols('.', base == null ? cwd() : base)]); else print('.', 'pre'); } else list(base == null ? cwd() : base); return; }
+    // 先印檔案，再印目錄（和 ls 一樣）；一次列好幾個、或用了 -R 的時候，目錄前面有一行標題
+    const got = ps.map((p) => ({ p, h: hp(p, base) })), bad = (x) => !x.h.ok || (x.h.name && !files[x.h.key]) || (!x.h.name && !dirThere(x.h.dir));
+    got.filter(bad).forEach((x) => print(`ls: cannot access '${x.p}': No such file or directory`, 'bad'));
+    const good = got.filter((x) => !bad(x)), fs = good.filter((x) => x.h.name || self), ds = good.filter((x) => !x.h.name && !self);
+    if (fs.length) { if (long) table(fs.map((x) => (x.h.name ? fcols(x.p, files[x.h.key]) : dcols(x.p, x.h.dir)))); else print(fs.map((x) => x.p).join('  '), 'pre'); }
+    ds.forEach((x, k) => {
+      if (k || fs.length) print('', 'pre');
+      if (deep) walk(x.h.dir, x.p.replace(/\/+$/, '') || '/');
+      else { if (good.length > 1) print(`${x.p}:`, 'pre'); list(x.h.dir); }
+    });
+  }
+
+  /** 把一個目錄連同裡面的東西複製到另一個路徑（cp -r、mv、下載整個目錄之後的整理都用它） */
+  function copyTree(from, to, keep) {
+    const d = dev(), s = st(), files = allFiles(), t = homeTree(d, from, files);
+    homeMkdir(s, d, to, true);
+    t.dirs.filter((rel) => dirThere(joinPath(from, rel))).forEach((rel) => homeMkdir(s, d, joinPath(to, rel), true));
+    for (const rel of t.files) {
+      const f = files[joinPath(from, rel)], key = joinPath(to, rel);
+      if (keep) (d.home ||= {})[key] = { ...f, ...(f.kind === 'known' ? { kind: 'other' } : {}) }; else homePut(s, d, key, f.kind === 'known' ? { ...f, kind: 'other' } : f);
     }
   }
 
-  /** 家目錄裡的檔案：ls、cat / head / tail、fold、rm、mv、cp、md5sum、dd */
+  /** 家目錄裡的檔案：ls、cd、pwd、mkdir、rmdir、cat / head / tail、fold、rm、mv、cp、md5sum、dd */
   function home(c, args) {
-    const d = dev(), s = st(), files = allFiles();
-    const ps = pathsOf(c, args);
+    const d = dev(), s = st(), files = allFiles(), flags = flagsOf(args);
+    const ps = c === 'cd' || c === 'mkdir' || c === 'rmdir' ? pathsOf(c, args) : expand(pathsOf(c, args));
     const need = (p, what) => {
-      const h = homePath(USER, p);
-      if (!h.ok || (h.name && !files[h.key])) { print(`${what}: ${c === 'rm' ? `cannot remove '${p}'` : c === 'cp' || c === 'mv' ? `cannot stat '${p}'` : p}: No such file or directory`, 'bad'); return null; }
-      if (!h.name) { print(`${what}: ${c === 'rm' ? `cannot remove '${p}'` : c === 'cp' ? `-r not specified; omitting directory '${p}'` : p}${c === 'cp' ? '' : ': Is a directory'}`, 'bad'); return null; }
+      const h = hp(p);
+      if (!h.ok || (h.name && !files[h.key]) || (!h.name && !dirThere(h.dir))) { print(`${what}: ${c === 'rm' ? `cannot remove '${p}'` : c === 'cp' || c === 'mv' ? `cannot stat '${p}'` : p}: No such file or directory`, 'bad'); return null; }
+      if (!h.name) { print(`${what}: ${c === 'rm' ? `cannot remove '${p}'` : p}: Is a directory`, 'bad'); return null; }
       return h;
     };
     if (c === 'ls') { ls(args); return; }
+    if (c === 'pwd') { print(absOf(cwd()), 'pre'); return; }
+    if (c === 'cd') {
+      const p = ps[0], was = cwd(), go = (to) => { (app.cwdOld ||= {})[d.id] = was; (app.cwd ||= {})[d.id] = to; };
+      if (ps.length > 1) { print('bash: cd: too many arguments', 'bad'); return; }
+      if (p == null || p === '~') { go(''); return; }
+      if (p === '-') { const old = (app.cwdOld || {})[d.id] || ''; go(homeDirSet(d).has(old) ? old : ''); print(absOf(cwd()), 'pre'); return; }
+      const h = hp(p);
+      if (h.ok && !h.name && dirThere(h.dir)) { go(h.dir); return; }
+      if (!h.ok && h.why === 'outside') { print(`bash: cd: ${p}: Permission denied`, 'bad'); hint('這個模擬的電腦只有家目錄（~）和它底下的目錄可以進去'); return; }
+      print(`bash: cd: ${p}: ${h.ok && files[h.key] ? 'Not a directory' : 'No such file or directory'}`, 'bad');
+      return;
+    }
+    if (c === 'mkdir') {
+      if (!ps.length) { print('mkdir: missing operand', 'bad'); print("Try 'mkdir --help' for more information.", 'bad'); return; }
+      const par = /p/.test(flags) || args.includes('--parents'), loud = /v/.test(flags);
+      for (const p of ps) {
+        // 路徑算成相對於家目錄的（. 與 .. 算掉）；上層的目錄要已經有了，-p 的話一路做下來
+        const parts = relOf(p), fail = (why) => print(`mkdir: cannot create directory '${p}': ${why}`, 'bad');
+        if (!parts) { fail('Permission denied'); hint('這個模擬的電腦只能在家目錄（~）底下建目錄'); continue; }
+        const path = parts.join('/');
+        if (path === '.ssh' && !dirThere('.ssh')) { (d.homeDirs ||= {})['.ssh'] = s.clock || 0; if (loud) print(`mkdir: created directory '${p}'`, 'pre'); continue; }
+        if (!path || (homeDirSet(d).has(path) && dirThere(path))) { if (!par) fail('File exists'); continue; }
+        const r = homeMkdir(s, d, path, par);
+        if (!r.ok) { fail(r.err === 'exists' ? 'File exists' : r.err === 'notdir' ? 'Not a directory' : 'No such file or directory'); continue; }
+        const shown = (m) => (par ? (p.startsWith('~/') || p.startsWith('/') ? absOf(m) : m.slice(Math.max(0, path.length - p.replace(/\/+$/, '').length))) : p);
+        if (loud) r.made.forEach((m) => print(`mkdir: created directory '${shown(m)}'`, 'pre'));
+      }
+      env.commit();
+      return;
+    }
+    if (c === 'rmdir') {
+      if (!ps.length) { print('rmdir: missing operand', 'bad'); return; }
+      for (const p of ps) {
+        const h = hp(p), fail = (why) => print(`rmdir: failed to remove '${p}': ${why}`, 'bad');
+        if (!h.ok || (h.name && !files[h.key]) || (!h.name && !dirThere(h.dir))) { fail('No such file or directory'); continue; }
+        if (h.name) { fail('Not a directory'); continue; }
+        const kids = homeKids(d, h.dir, files);
+        if (kids.dirs.filter((n) => dirThere(joinPath(h.dir, n))).length || kids.files.length) { fail('Directory not empty'); continue; }
+        if (!h.dir || isFixedDir(h.dir)) { fail(h.dir ? 'Operation not permitted' : 'Invalid argument'); if (h.dir) hint(`${h.dir} 是本來就有的目錄，這個模擬裡留著`); continue; }
+        homeRmTree(d, h.dir);
+      }
+      env.commit();
+      return;
+    }
     if (c === 'cat' || c === 'less' || c === 'more' || c === 'head' || c === 'tail') {
-      if (!ps.length) { print(`用法：${c} <檔名>（ls 看家目錄裡有哪些檔案）`, 'warn'); return; }
+      if (!ps.length) { print(`用法：${c} <檔名>（ls 看這個目錄裡有哪些檔案）`, 'warn'); return; }
       const ni = args.indexOf('-n'), n = c === 'head' || c === 'tail' ? Math.max(1, +(ni >= 0 ? args[ni + 1] : (args.find((a) => /^-\d+$/.test(a)) || '').slice(1)) || 10) : 0;
       for (const p of ps) {
         const h = need(p, c);
         if (!h) continue;
         const f = files[h.key];
+        if (ps.length > 1 && (c === 'head' || c === 'tail')) print(`==> ${p} <==`, 'pre');
         if (f.kind === 'cert') { ['-----BEGIN CERTIFICATE-----', 'MIIDqzCCApOgAwIBAgIUQ29ycCBSb290IENBIChMaW5rVXApMA0GCSqGSIb3DQEB', '…', '-----END CERTIFICATE-----'].forEach((l) => print(l, 'pre')); continue; }
         const text = f.kind === 'sshkey' && f.key ? privLines(f.key) : f.lines;
         if (!text) { if (f.size) { print(`（${p} 是二進位檔，${f.size} 位元組：內容不是文字，這裡不印出來。md5sum ${p} 可以核對內容）`, 'hint'); } continue; }
@@ -207,9 +325,19 @@ export function xferTools(env) {
     }
     if (c === 'rm') {
       if (!ps.length) { print('rm: missing operand', 'bad'); return; }
+      const rec = /[rR]/.test(flags), force = /f/.test(flags);
       for (const p of ps) {
-        const h = need(p, 'rm');
-        if (!h) continue;
+        const h = hp(p);
+        if (!h.ok || (h.name && !files[h.key]) || (!h.name && !dirThere(h.dir))) { if (!force) print(`rm: cannot remove '${p}': No such file or directory`, 'bad'); continue; }
+        if (!h.name) {
+          // 目錄：要 -r，連裡面的東西一起刪
+          if (!rec) { print(`rm: cannot remove '${p}': Is a directory`, 'bad'); continue; }
+          if (!h.dir) { print(`rm: refusing to remove '.' or '..' directory: skipping '${p}'`, 'bad'); continue; }
+          if (h.dir === '.ssh') { const k = keyt.known(); for (const ip of Object.keys(k)) delete k[ip]; }
+          homeRmTree(d, h.dir);
+          if (isFixedDir(h.dir) && h.dir !== '.ssh') hint(`${h.dir} 裡面的東西刪掉了；目錄本身是本來就有的，這個模擬裡留著`);
+          continue;
+        }
         if (isBuiltin(h.key)) { print(`rm: cannot remove '${p}': Operation not permitted`, 'bad'); hint('這個檔案是 IT 放的公司根憑證，留著'); continue; }
         if (h.key === KNOWN) { const k = keyt.known(); for (const ip of Object.keys(k)) delete k[ip]; continue; } // 連過的主機全部忘掉：下次連又會問一次指紋
         delete d.home[h.key];
@@ -218,32 +346,62 @@ export function xferTools(env) {
       return;
     }
     if (c === 'cp' || c === 'mv') {
-      if (ps.length !== 2) { print(`${c}: missing file operand`, 'bad'); hint(`用法：${c} <來源> <目的>`); return; }
-      const a = need(ps[0], c), b = homePath(USER, ps[1]);
-      if (!a) return;
-      if (!b.ok) { print(`${c}: cannot ${c === 'cp' ? 'create regular file' : 'move'} '${ps[1]}': ${b.why === 'outside' ? 'Permission denied' : 'No such file or directory'}`, 'bad'); return; }
-      const key = b.name ? b.key : (b.dir ? b.dir + '/' : '') + a.name;
-      if (key === a.key) { print(`${c}: '${ps[0]}' and '${ps[1]}' are the same file`, 'bad'); return; }
-      if (isBuiltin(key) || (c === 'mv' && isBuiltin(a.key))) { print(`${c}: cannot ${c === 'cp' ? 'create regular file' : 'move'} '${c === 'mv' && isBuiltin(a.key) ? ps[0] : ps[1]}': Operation not permitted`, 'bad'); return; }
-      homePut(s, d, key, files[a.key]);
-      if (c === 'mv') delete d.home[a.key];
+      if (ps.length < 2) { print(ps.length ? `${c}: missing destination file operand after '${ps[0]}'` : `${c}: missing file operand`, 'bad'); hint(`用法：${c} <來源> <目的>${c === 'cp' ? '（整個目錄要加 -r）' : ''}`); return; }
+      const rec = c === 'cp' && /[rRa]/.test(flags), verb = c === 'cp' ? 'copy' : 'move';
+      const dst = ps[ps.length - 1], b = hp(dst), into = b.ok && !b.name && dirThere(b.dir);
+      if (ps.length > 2 && !into) { print(`${c}: target '${dst}'${b.ok && b.name && files[b.key] ? ' is not a directory' : ': No such file or directory'}`, 'bad'); return; }
+      for (const sp of ps.slice(0, -1)) {
+        const a = hp(sp);
+        if (!a.ok || (a.name && !files[a.key]) || (!a.name && !dirThere(a.dir))) { print(`${c}: cannot stat '${sp}': No such file or directory`, 'bad'); continue; }
+        if (!b.ok) { print(`${c}: cannot ${a.name ? (c === 'cp' ? 'create regular file' : 'move') : c === 'cp' ? 'create directory' : 'move'} '${dst}': ${b.why === 'outside' ? 'Permission denied' : 'No such file or directory'}`, 'bad'); continue; }
+        if (!a.name) {
+          // 來源是目錄：目的已經是目錄就放進去，不然就是做成那個名字
+          if (c === 'cp' && !rec) { print(`cp: -r not specified; omitting directory '${sp}'`, 'bad'); continue; }
+          const to = into ? joinPath(b.dir, a.dir ? baseOf(a.dir) : USER) : b.key;
+          if (!a.dir || to === a.dir || to.startsWith(a.dir + '/')) { print(c === 'cp' ? `cp: cannot copy a directory, '${sp}', into itself, '${into ? `${dst.replace(/\/+$/, '')}/${baseOf(a.dir) || USER}` : dst}'` : `mv: cannot move '${sp}' to a subdirectory of itself, '${into ? `${dst.replace(/\/+$/, '')}/${baseOf(a.dir) || USER}` : dst}'`, 'bad'); continue; }
+          if (files[to]) { print(`${c}: cannot overwrite non-directory '${into ? `${dst.replace(/\/+$/, '')}/${baseOf(a.dir)}` : dst}' with directory '${sp}'`, 'bad'); continue; }
+          if (c === 'mv' && isFixedDir(a.dir)) { print(`mv: cannot move '${sp}': Operation not permitted`, 'bad'); hint(`${a.dir} 是本來就有的目錄，這個模擬裡不能改名或搬走`); continue; }
+          if (c === 'mv' && homeDirSet(d).has(to) && !isEmptyHome(to)) { print(`mv: cannot overwrite '${into ? `${dst.replace(/\/+$/, '')}/${baseOf(a.dir)}` : dst}': Directory not empty`, 'bad'); continue; }
+          copyTree(a.dir, to, c === 'mv');
+          if (c === 'mv') homeRmTree(d, a.dir);
+          continue;
+        }
+        const key = into ? joinPath(b.dir, a.name) : b.key;
+        if (key === a.key) { print(`${c}: '${sp}' and '${into ? `${dst.replace(/\/+$/, '')}/${a.name}` : dst}' are the same file`, 'bad'); continue; }
+        if (isBuiltin(key) || (c === 'mv' && (isBuiltin(a.key) || a.key === KNOWN))) { print(`${c}: cannot ${c === 'cp' ? 'create regular file' : verb} '${c === 'mv' && (isBuiltin(a.key) || a.key === KNOWN) ? sp : dst}': Operation not permitted`, 'bad'); continue; }
+        if (homeDirSet(d).has(key)) { print(`${c}: cannot overwrite directory '${into ? `${dst.replace(/\/+$/, '')}/${a.name}` : dst}' with non-directory`, 'bad'); continue; }
+        const f = files[a.key].kind === 'known' ? { ...files[a.key], kind: 'other' } : files[a.key];
+        if (c === 'mv') { (d.home ||= {})[key] = { ...f }; delete d.home[a.key]; } else homePut(s, d, key, f);
+      }
       env.commit();
       return;
     }
     if (c === 'dd') {
       const kv = ddArgs(args), unit = { k: 1000, K: 1024, M: 1024 ** 2, G: 1024 ** 3 }, bm = String(kv.bs || '512').match(/^(\d+)([kKMG]?)B?$/);
-      const bs = bm ? +bm[1] * (unit[bm[2]] || 1) : 0, count = +kv.count || 0, bytes = bs * count, h = homePath(USER, kv.of || '');
+      const bs = bm ? +bm[1] * (unit[bm[2]] || 1) : 0, count = +kv.count || 0, bytes = bs * count, h = hp(kv.of || '');
       if (!bs || !count || !h.ok || !h.name || !/^\/dev\/(zero|urandom|random)$/.test(kv.if || '')) { print('用法：dd if=/dev/zero of=<檔名> bs=1M count=100（做一個 100 MB 的測試檔）', 'warn'); return; }
       if (isBuiltin(h.key)) { print(`dd: failed to open '${kv.of}': Permission denied`, 'bad'); return; }
       if (bytes > 200 * 1024 ** 3) { print(`dd: error writing '${kv.of}': No space left on device`, 'bad'); hint('這台電腦的硬碟放不下這麼大的檔案（上限 200 GB）'); return; }
       homePut(s, d, h.key, { size: bytes, md5: md5Of(`dd:${kv.if}:${bytes}:${kv.if === '/dev/zero' ? '' : s.clock}`), kind: 'other' });
-      const secs = Math.max(0.0004, bytes / (kv.if === '/dev/zero' ? 2.1e9 : 4.6e8)), mb = bytes / 1e6, mib = bytes / 1024 ** 2, rate = bytes / secs;
-      const dec = (v, u) => `${v >= 10 ? Math.round(v) : Math.round(v * 10) / 10} ${u}`;
+      const secs = Math.max(0.0004, bytes / (kv.if === '/dev/zero' ? 2.1e9 : 4.6e8)), mib = bytes / 1024 ** 2, rate = bytes / secs;
+      // GNU dd 的 human_readable：10 以下留一位小數（3.0 KiB）；速率也自動換單位（500 B/s、9.8 kB/s、2.1 GB/s）；秒數是 %g
+      const dec = (v, u) => `${v >= 10 ? Math.round(v) : (Math.round(v * 10) / 10).toFixed(1)} ${u}`;
+      const si = (v, u) => (v >= 1e9 ? dec(v / 1e9, 'G' + u) : v >= 1e6 ? dec(v / 1e6, 'M' + u) : v >= 1e3 ? dec(v / 1e3, 'k' + u) : `${Math.round(v)} ${u}`);
       print(`${count}+0 records in`); print(`${count}+0 records out`);
-      print(`${bytes} bytes${bytes >= 1000 ? ` (${mb >= 1000 ? dec(mb / 1000, 'GB') : mb >= 1 ? dec(mb, 'MB') : dec(bytes / 1000, 'kB')}${bytes >= 1024 ? `, ${mib >= 1024 ? dec(mib / 1024, 'GiB') : mib >= 1 ? dec(mib, 'MiB') : dec(bytes / 1024, 'KiB')}` : ''})` : ''} copied, ${secs.toFixed(secs < 0.1 ? 6 : 4).replace(/0+$/, '').replace(/\.$/, '')} s, ${rate >= 1e9 ? (rate / 1e9).toFixed(1) + ' GB/s' : Math.round(rate / 1e6) + ' MB/s'}`);
+      print(`${bytes} ${bytes === 1 ? 'byte' : 'bytes'}${bytes >= 1000 ? ` (${si(bytes, 'B')}${bytes >= 1024 ? `, ${mib >= 1024 ? dec(mib / 1024, 'GiB') : mib >= 1 ? dec(mib, 'MiB') : dec(bytes / 1024, 'KiB')}` : ''})` : ''} copied, ${String(+secs.toPrecision(6))} s, ${si(rate, 'B')}/s`);
       env.commit();
     }
   }
+  /** 家目錄裡的一個目錄是不是空的 */
+  const isEmptyHome = (dir) => { const k = homeKids(dev(), dir, allFiles()); return !k.dirs.length && !k.files.length; };
+  /** 使用者打的路徑 → 相對於家目錄的一段一段（不管有沒有這些目錄）；家目錄以外回傳 null */
+  const relOf = (p) => {
+    let s = String(p ?? '').trim(), base = cwd();
+    const abs = '/home/' + USER;
+    if (s === '~' || s === abs || s === abs + '/') return [];
+    if (s.startsWith('~/')) { s = s.slice(2); base = ''; } else if (s.startsWith(abs + '/')) { s = s.slice(abs.length + 1); base = ''; } else if (s.startsWith('/')) return null;
+    return walkPath(base, s);
+  };
 
   // ───────────────────────── SSH：連線、主機金鑰、密碼 ─────────────────────────
 
@@ -303,7 +461,16 @@ export function xferTools(env) {
     if (g) { print('subsystem request failed on channel 0', 'bad'); print('Connection closed', 'bad'); hint(g.reason); remoteClose(st(), x.conn); env.commit(); end(x); return; }
     print(`Connected to ${x.host}.`);
     x.stage = 'cmd';
-    if (x.job && x.job.path) { sftpGet(x, [x.job.path]); if (sess() === x) { remoteClose(st(), x.conn); env.commit(); end(x); } }
+    // 兩邊各自「現在所在的目錄」：對方那邊（cd 換，相對於登入之後的目錄）和 sftp 自己的本機目錄（lcd 換；一開始是 shell 的目錄，換了也不影響 shell）
+    x.rcwd = '';
+    x.lcwd = cwd();
+    // sftp 帳號@主機:路徑 —— 是目錄就直接 cd 進去，是檔案就抓下來然後結束
+    if (x.job && x.job.path) {
+      const k = sshStat(st(), x.conn, x.job.path, '');
+      if (k.kind === 'dir') { x.rcwd = k.path; print(`Changing to: ${rabs(x, k.path)}`); return; }
+      sftpGet(x, [x.job.path]);
+      if (sess() === x) { remoteClose(st(), x.conn); env.commit(); end(x); }
+    }
   }
   /** 檔案的內容過不去（或這條連線已經不通）：印出卡住的樣子，連線到此為止 */
   function stalled(x, r, name) {
@@ -317,44 +484,58 @@ export function xferTools(env) {
   const showXfer = (x, r) => { if (r.res) app.showTrace(`${dev().name}> ${x.line}（傳檔案）`, r.res.log, r.res.hops, r.res); };
   /** 下載的檔案要放在本機的哪裡：回傳 d.home 的鍵，放不了就回傳 null（錯誤訊息已經印了） */
   const localKey = (lp, name, pre, shown) => {
-    const key = lp.name ? lp.key : (lp.dir ? lp.dir + '/' : '') + name;
+    const key = lp.name ? lp.key : joinPath(lp.dir, name);
     if (isBuiltin(key)) { print(`${pre}open local "${shown || key}": Permission denied`, 'bad'); return null; }
     return key;
   };
-
-  function doScp(x) {
-    const { dir, rpath, lpath } = x.job, legacy = !!x.o.legacy, s = st(), d = dev(), files = homeFiles(d);
-    const bye = () => { remoteClose(s, x.conn); env.commit(); end(x); };
-    let file = null, base = '', lp = null;
-    if (dir === 'put') {
-      lp = homePath(USER, lpath);
-      file = lp.ok && lp.name ? files[lp.key] : null;
-      if (!file) { print(lp.ok && !lp.name ? `scp: local "${lpath}" is not a regular file` : legacy ? `scp: ${lpath}: No such file or directory` : `scp: stat local "${lpath}": No such file or directory`, 'bad'); if (lp.ok && !lp.name) hint('scp 一次傳一個檔案（這個模擬沒有 -r）'); bye(); return; }
-      base = lp.name;
-    } else {
-      lp = homePath(USER, lpath);
-      if (!lp.ok) { print(`scp: open local "${lpath}": ${lp.why === 'outside' ? 'Permission denied' : 'No such file or directory'}`, 'bad'); if (lp.why === 'outside') hint('這個模擬裡只能放在家目錄（. 或 ~）和它底下的 Desktop、Documents、Downloads'); bye(); return; }
+  /** 對方那邊的絕對路徑（給訊息用）：rel 是相對於登入之後的目錄 */
+  const rabs = (x, rel) => { const h0 = remoteHome(st(), x.conn); return rel ? `${h0}/${rel}` : h0; };
+  /** sftp 照使用者打的寫法算絕對路徑（OpenSSH 的 make_absolute：前面接上現在的目錄，. 與 .. 不整理） */
+  const rmake = (x, p) => (String(p).startsWith('/') ? String(p) : `${rabs(x, x.rcwd || '')}/${p}`);
+  const RECURSE = '整個目錄要加 -r（scp -r、sftp 的 get -R / put -R）';
+  /**
+   * 整個目錄要下載到本機一個已經有的「檔案」：mkdir 遇到已經有的東西不算錯（EEXIST），接著裡面的每一個東西都放不進去
+   * （OpenSSH 的 download_dir_internal）。verbose：sftp 的 get -R 會印 Retrieving
+   */
+  const intoFile = (x, rel, shown, pre, verbose) => {
+    const absr = rabs(x, rel), l = sshList(st(), x.conn, '.', rel);
+    for (const row of l.ok ? l.rows : []) {
+      if (row.dir) { if (verbose) print(`Retrieving ${absr}/${row.name}`); print(`${pre}mkdir ${shown}/${row.name}: Not a directory`, 'bad'); continue; }
+      print(`${pre}open local "${shown}/${row.name}": Not a directory`, 'bad');
+      print(`${pre}Download of file ${absr}/${row.name} to ${shown}/${row.name} failed`, 'bad');
     }
-    const r = sshXfer(s, x.conn, { dir, path: rpath, file, base, legacy });
+    hint(`本機的 ${shown} 是一個檔案，不是目錄：裡面放不了東西。換一個名字，或先把它 rm 掉`);
+  };
+
+  // ───────────────────────── scp ─────────────────────────
+
+  /** scp 傳不了的時候印的那一行（照 OpenSSH 9.6；legacy 是 -O 的舊協定） */
+  function scpErr(r, dir, rpath, legacy) {
+    if (r.err === 'subsystem') { print('subsystem request failed on channel 0', 'bad'); print('scp: Connection closed', 'bad'); }
+    else if (r.err === 'disabled') print('Administratively disabled.', 'bad');
+    else if (r.err === 'priv') print('Privilege denied.', 'bad');
+    else if (r.err === 'nxexec') { print(`Syntax error while parsing 'scp ${dir === 'get' ? '-f' : '-t'} ${rpath}'`, 'bad'); print('', 'bad'); print('Cmd exec error.', 'bad'); }
+    else if (r.err === 'fgdenied') print('501-Permission Denied', 'bad');
+    else if (r.err === 'notfile') print(legacy ? `scp: ${rpath}: not a regular file` : `scp: download ${r.abs || rpath}: not a regular file`, 'bad');
+    else if (r.err === 'isdir') print(legacy ? `scp: ${rpath}: Is a directory` : `scp: dest open "${r.abs || rpath}": Failure`, 'bad');
+    else if (r.err === 'nospace') print(`scp: ${rpath}: No space left on device`, 'bad');
+    else if (r.err === 'notcfg') print(`scp: ${rpath}: Invalid argument`, 'bad');
+    else print(dir === 'put' && !legacy ? `scp: dest open "${r.abs || rpath}": No such file or directory` : `scp: ${rpath}: No such file or directory`, 'bad');
+    hint(r.reason);
+  }
+  /**
+   * 一個檔案傳完（或沒傳成）：印進度列（只寫檔名，不寫目錄）、時間往前走、下載的放進家目錄（key）。
+   * 回傳 'stalled'（卡住了，連線已經收掉）、false（這一個失敗了）或 true
+   */
+  function scpOne(x, r, dir, shownName, rpath, legacy, key) {
     showXfer(x, r);
     if (!r.ok) {
-      if (r.err === 'stall') { stalled(x, r, dir === 'put' ? base : baseName(rpath) || rpath); return; }
-      if (r.err === 'subsystem') { print('subsystem request failed on channel 0', 'bad'); print('scp: Connection closed', 'bad'); }
-      else if (r.err === 'disabled') print('Administratively disabled.', 'bad');
-      else if (r.err === 'priv') print('Privilege denied.', 'bad');
-      else if (r.err === 'nxexec') { print(`Syntax error while parsing 'scp ${dir === 'get' ? '-f' : '-t'} ${rpath}'`, 'bad'); print('', 'bad'); print('Cmd exec error.', 'bad'); }
-      else if (r.err === 'fgdenied') print('501-Permission Denied', 'bad');
-      else if (r.err === 'notfile') print(legacy ? `scp: ${rpath}: not a regular file` : `scp: download "${rpath}": not a regular file`, 'bad');
-      else if (r.err === 'nospace') print(`scp: ${rpath}: No space left on device`, 'bad');
-      else if (r.err === 'notcfg') print(`scp: ${rpath}: Invalid argument`, 'bad');
-      else print(dir === 'put' && !legacy ? `scp: dest open "${rpath}": No such file or directory` : `scp: ${rpath}: No such file or directory`, 'bad');
-      hint(r.reason);
-      bye();
-      return;
+      if (r.err === 'stall') { stalled(x, r, shownName); return 'stalled'; }
+      scpErr(r, dir, rpath, legacy);
+      return false;
     }
-    const key = dir === 'get' ? localKey(lp, r.name, 'scp: ', lpath) : null;
-    if (dir === 'get' && !key) { bye(); return; }
-    if (!x.o.quiet) meter(dir === 'get' ? r.name : base, r);
+    // 0 位元組的檔案下載下來沒有進度列（OpenSSH 的 sftp_download 只在大小不是 0 的時候畫）
+    if (!x.o.quiet && (dir === 'put' || r.bytes || legacy)) meter(dir === 'get' ? r.name : shownName, r);
     if (dir === 'put' && r.name === 'running-config') hint(`內容合併進 ${x.host} 的 running-config（和一行一行貼進設定模式一樣）${r.bad ? `；有 ${r.bad} 行套用失敗` : ''}`);
     if (dir === 'put' && r.name === 'startup-config') hint(`${x.host} 的 startup-config 換成這份檔案了：reload 之後才會生效${r.bad ? `；有 ${r.bad} 行看不懂` : ''}`);
     spend(r.secs, x.conn);
@@ -366,41 +547,175 @@ export function xferTools(env) {
       else if (r.fg.kind === 'restore') hint(`${x.host} 收完設定檔就整份換掉，馬上重新開機（大約 ${done.boot} 秒）${done.bad ? `；有 ${done.bad} 行沒有辦法套用` : ''}。開機完才連得上`);
       else hint(`${x.host} 收完韌體、檢查通過，馬上重新開機換成 ${done.ver}（大約 ${done.boot} 秒）。開機完用 get system status 確認版本`);
     }
-    bye();
+    return true;
   }
 
-  /** scp [-O] [-q] [-o ConnectTimeout=秒] <來源> <目的>：其中一邊是 [帳號@]主機:路徑 */
+  function doScp(x) {
+    const { dir } = x.job, legacy = !!x.o.legacy, conn = x.conn;
+    const g = sshGate(st(), conn, legacy);
+    if (g) scpErr(g, dir, dir === 'get' ? x.job.srcs[0] : x.job.dst, legacy);
+    else if ((dir === 'put' ? scpPut(x, legacy) : scpGet(x, legacy)) === 'stalled') return; // stalled() 已經把連線收掉了
+    remoteClose(st(), conn);
+    env.commit();
+    end(x);
+  }
+
+  /** scp 上傳：每一個來源（本機的檔案，-r 的話也可以是目錄）傳到對方的 dst。回傳 'stalled'（卡住，連線已經收掉）或 undefined */
+  function scpPut(x, legacy) {
+    const { srcs, dst, rec } = x.job, s = st(), conn = x.conn, files = allFiles(), to = dst || '.';
+    let t = sshStat(s, conn, to, '');
+    // 好幾個來源：目的要是目錄（還沒有的話 scp 自己建一個，什麼都不說；是檔案或建不了就整個結束）
+    if (srcs.length > 1 && t.kind !== 'dir') {
+      if (!conn.files) { print(`scp: ${to}: Not a directory`, 'bad'); return undefined; }
+      const m = sshMkdir(s, conn, to, '');
+      if (!m.ok) { print(`scp: remote mkdir "${rmake(x, to)}": ${m.err === 'exists' ? 'Failure' : 'No such file or directory'}`, 'bad'); return undefined; }
+      t = sshStat(s, conn, to, '');
+    }
+    for (const p of srcs) {
+      const lp = hp(p), there = lp.ok && (lp.name ? !!files[lp.key] : dirThere(lp.dir));
+      // 本機沒有這個東西：SFTP 模式的 scp 直接結束（後面的也不傳了），舊協定只跳過這一個
+      if (!there) { print(legacy ? `scp: ${p}: No such file or directory` : `scp: stat local "${p}": No such file or directory`, 'bad'); if (legacy) continue; return undefined; }
+      if (lp.name) {
+        // 一個檔案：目的是目錄就放進去（檔名照本機的），不然就是那個名字
+        const r = sshXfer(st(), conn, { dir: 'put', path: to, file: files[lp.key], base: lp.name, legacy });
+        const abs = t.kind === 'dir' ? rabs(x, joinPath(t.path, lp.name)) : rmake(x, to);
+        const ok = scpOne(x, { ...r, abs }, 'put', lp.name, to, legacy);
+        if (ok === 'stalled') return 'stalled';
+        if (ok === false && !legacy) print(`scp: failed to upload file ${p} to ${to}`, 'bad');
+        continue;
+      }
+      if (!rec) {
+        print(legacy ? `scp: ${p}: not a regular file` : `scp: local "${p}" is not a regular file`, 'bad');
+        if (!legacy) print(`scp: failed to upload file ${p} to ${to}`, 'bad');
+        hint(RECURSE);
+        continue;
+      }
+      if (!conn.files) { print(`scp: ${to}: Permission denied`, 'bad'); hint(`${x.host} 是網路設備：這個模擬裡它的 flash 沒有子目錄，scp -r 傳不上去。一個一個檔案傳`); continue; }
+      // scp -r：目的已經是目錄就放在它裡面（和 cp -r 一樣），還沒有的話就用目的的名字
+      const root = t.kind === 'dir' ? joinPath(t.path, baseOf(lp.dir) || USER) : t.path, rs = t.kind === 'bad' ? t : sshStat(s, conn, root, '');
+      if (rs.kind === 'bad' || rs.kind === 'file') {
+        // 上一層不存在：對方的 realpath 就失敗了；已經有同名的檔案：建不了目錄
+        const absd = t.kind === 'dir' ? rabs(x, root) : rmake(x, to);
+        if (rs.kind === 'file') print(`scp: "${absd}" exists but is not a directory`, 'bad');
+        else { print(`scp: realpath ${absd}: No such file`, 'bad'); print(`scp: upload "${absd}": path canonicalization failed`, 'bad'); }
+        print(`scp: failed to upload directory ${p} to ${to}`, 'bad');
+        if (rs.kind === 'bad') hint(`${x.host} 上沒有 ${to} 的上一層目錄：scp -r 只會建最後那一層`);
+        continue;
+      }
+      if (scpPutTree(x, lp.dir, root, legacy) === 'stalled') return 'stalled';
+    }
+    return undefined;
+  }
+  /** scp -r 上傳一個目錄：對方那邊先建目錄（不說話），再一個一個檔案傳（進度列只寫檔名） */
+  function scpPutTree(x, from, root, legacy) {
+    const s = st(), conn = x.conn, files = allFiles(), t = homeTree(dev(), from, files);
+    sshMkdir(s, conn, root, '');
+    for (const rel of t.dirs) sshMkdir(s, conn, joinPath(root, rel), '');
+    for (const rel of t.files) {
+      const r = sshXfer(st(), conn, { dir: 'put', path: joinPath(root, rel), file: files[joinPath(from, rel)], base: baseOf(rel), legacy });
+      if (scpOne(x, r, 'put', baseOf(rel), joinPath(root, rel), legacy) === 'stalled') return 'stalled';
+    }
+    env.commit();
+    return undefined;
+  }
+
+  /** scp 下載：對方的每一個來源（可以有萬用字元；-r 的話也可以是目錄）放到本機的 dst。回傳 'stalled' 或 undefined */
+  function scpGet(x, legacy) {
+    const { srcs, dst, rec } = x.job, s = st(), conn = x.conn, files = allFiles(), lh = hp(dst);
+    if (!lh.ok && lh.why === 'outside') { print(`scp: open local "${dst}": Permission denied`, 'bad'); hint('這個模擬裡只能放在家目錄（. 或 ~）和它底下的目錄'); return undefined; }
+    let ldir = lh.ok && !lh.name && dirThere(lh.dir); // 本機的目的是一個已經有的目錄
+    // 好幾個來源：本機的目的一定要是目錄（scp 一開始就檢查，這一行沒有 scp: 開頭）
+    if (srcs.length > 1 && !ldir) { print(`${dst}: ${lh.ok && lh.name && files[lh.key] ? 'Not a directory' : 'No such file or directory'}`, 'bad'); return undefined; }
+    const items = [];
+    for (const p of srcs) {
+      const gl = sshGlob(s, conn, p, '');
+      if (gl) {
+        // 萬用字元在對方那邊展開；一個都沒有就是 No such file or directory
+        if (!gl.length) { print(`scp: ${p}: No such file or directory`, 'bad'); continue; }
+        if (gl.length > 1 && !ldir) {
+          // 好幾個符合：目的已經是檔案就不行；還沒有的話 scp 把它建成目錄
+          if (lh.ok && lh.name && files[lh.key]) { print(`scp: Multiple files match pattern, but destination "${dst}" is not a directory`, 'bad'); return undefined; }
+          const m = lh.ok && lh.name ? homeMkdir(st(), dev(), lh.key, false) : { ok: false };
+          if (!m.ok) { print(`scp: local mkdir "${dst}": ${!lh.ok && lh.why === 'outside' ? 'Permission denied' : 'No such file or directory'}`, 'bad'); return undefined; }
+          Object.assign(lh, { dir: lh.key, name: '', key: '' });
+          ldir = true;
+        }
+        gl.forEach((y) => items.push({ p: y.shown, path: y.path, dir: y.dir }));
+        continue;
+      }
+      const k = sshStat(s, conn, p, '');
+      items.push(k.kind === 'dir' ? { p, path: k.path, dir: true } : { p, path: p, dir: false });
+    }
+    for (const it of items) {
+      if (it.dir) {
+        if (!rec) { print(legacy ? `scp: ${it.p}: not a regular file` : `scp: download ${rabs(x, it.path)}/: not a regular file`, 'bad'); hint(RECURSE); continue; }
+        // scp -r：本機的目的已經是目錄就放在它裡面，還沒有的話就用目的的名字
+        if (!lh.ok) { print(`scp: mkdir ${dst}: No such file or directory`, 'bad'); continue; }
+        const root = ldir ? joinPath(lh.dir, baseOf(it.path) || x.user) : lh.key, shownR = ldir ? `${dst.replace(/\/+$/, '')}/${baseOf(it.path) || x.user}` : dst;
+        if (files[root]) { intoFile(x, it.path, shownR, 'scp: '); continue; }
+        const tr = sshTree(st(), conn, it.path, '');
+        homeMkdir(st(), dev(), root, true);
+        for (const rel of tr.dirs) homeMkdir(st(), dev(), joinPath(root, rel), true);
+        for (const f of tr.files) {
+          const r = sshXfer(st(), conn, { dir: 'get', path: joinPath(tr.root, f.rel), legacy });
+          if (scpOne(x, r, 'get', baseOf(f.rel), joinPath(tr.root, f.rel), legacy, joinPath(root, f.rel)) === 'stalled') return 'stalled';
+        }
+        env.commit();
+        continue;
+      }
+      if (!lh.ok) { print(`scp: open local "${dst}": No such file or directory`, 'bad'); continue; }
+      // 一個檔案：目的是目錄就放進去（檔名照對方的），不然就是那個名字
+      const r = sshXfer(st(), conn, { dir: 'get', path: it.path, legacy });
+      const key = r.ok ? localKey(lh, r.name, 'scp: ', dst) : null;
+      if (r.ok && !key) continue;
+      if (scpOne(x, r, 'get', r.name, it.p, legacy, key) === 'stalled') return 'stalled';
+    }
+    return undefined;
+  }
+
+  /** scp [-O] [-q] [-r] [-o ConnectTimeout=秒] <來源> … <目的>：一邊是 [帳號@]主機:路徑（本機的路徑可以有萬用字元） */
   async function scp(args, line) {
-    const o = { legacy: false, quiet: false, timeout: 0, rest: '', auth: sshAuthOpts(args) }, pos = [], kept = [];
+    const o = { legacy: false, quiet: false, rec: false, timeout: 0, rest: '', auth: sshAuthOpts(args) }, pos = [], kept = [];
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
       if (a === '-o' || /^-o./.test(a)) { const m = (a === '-o' ? args[++k] || '' : a.slice(2)).match(/^ConnectTimeout[= ]?(\d+)$/i); if (m) o.timeout = +m[1]; continue; }
       kept.push(a);
       if (a === '-P') { const p = args[++k]; kept.push(p || ''); if (p && +p !== 22) { print(`ssh: connect to host port ${p}: Connection refused`, 'bad'); print('scp: Connection closed', 'bad'); hint('這個模擬的 SSH 只在 22 埠'); return undefined; } continue; }
       if (SSH_VAL_OPTS.has(a)) { kept.push(args[++k] || ''); continue; }
-      if (/^-[A-Za-z0-9]+$/.test(a)) { if (a.includes('O')) o.legacy = true; if (a.includes('q')) o.quiet = true; continue; }
+      if (/^-[A-Za-z0-9]+$/.test(a)) { if (a.includes('O')) o.legacy = true; if (a.includes('q')) o.quiet = true; if (a.includes('r')) o.rec = true; continue; }
       pos.push(a);
     }
     o.rest = kept.join(' ');
-    const usage = () => { print('usage: scp [-346ABCOpqRrsTv] [-c cipher] [-D sftp_server_path] [-F ssh_config]', 'warn'); print('           [-i identity_file] [-J destination] [-l limit] [-o ssh_option]', 'warn'); print('           [-P port] [-S program] [-X sftp_option] source ... target', 'warn'); hint('例如 scp backup@10.0.20.5:r1-confg .（抓回來）、scp r1-confg backup@10.0.20.5:（上傳）；連 Cisco IOS 要加 -O'); };
-    if (pos.length !== 2) { usage(); return undefined; }
-    const ra = remoteSpec(pos[0], USER), rb = remoteSpec(pos[1], USER);
-    if (ra && rb) { print('（這個模擬的 scp 只能在這台電腦和一台遠端之間傳：兩邊都是遠端的寫法不支援）', 'warn'); return undefined; }
-    if (!ra && !rb) { print('（兩邊都是這台電腦上的路徑：那是 cp 的工作。遠端要寫成 <帳號>@<IP>:<檔名>）', 'warn'); return undefined; }
-    const R = ra || rb, job = { dir: ra ? 'get' : 'put', rpath: R.path, lpath: ra ? pos[1] : pos[0] };
-    return sshStart('scp', R, o, line, job);
+    const usage = () => { print('usage: scp [-346ABCOpqRrsTv] [-c cipher] [-D sftp_server_path] [-F ssh_config]', 'warn'); print('           [-i identity_file] [-J destination] [-l limit] [-o ssh_option]', 'warn'); print('           [-P port] [-S program] [-X sftp_option] source ... target', 'warn'); hint('例如 scp backup@10.0.20.5:r1-confg .（抓回來）、scp r1-confg backup@10.0.20.5:（上傳）、scp -r configs backup@10.0.20.5:（整個目錄）；連 Cisco IOS 要加 -O'); };
+    if (pos.length < 2) { usage(); return undefined; }
+    const specs = pos.map((p) => remoteSpec(p, USER)), tgt = specs[specs.length - 1], from = specs.slice(0, -1);
+    if (tgt ? from.some(Boolean) : from.some((y) => !y)) {
+      print(tgt ? '（這個模擬的 scp 只能在這台電腦和一台遠端之間傳：來源和目的都是遠端的寫法不支援）' : '（來源要嘛全部是遠端（<帳號>@<IP>:<路徑>），要嘛全部是這台電腦上的檔案）', 'warn');
+      return undefined;
+    }
+    if (!tgt && !from.some(Boolean)) { print('（兩邊都是這台電腦上的路徑：那是 cp 的工作。遠端要寫成 <帳號>@<IP>:<檔名>）', 'warn'); return undefined; }
+    if (!tgt && from.some((y) => y.host !== from[0].host || y.user !== from[0].user)) { print('（這個模擬的 scp 一次只能從一台遠端抓：來源要是同一個 <帳號>@<IP>）', 'warn'); return undefined; }
+    // 上傳：本機的來源先照 shell 的規則展開萬用字元
+    const job = tgt ? { dir: 'put', srcs: expand(pos.slice(0, -1)), dst: tgt.path, rec: o.rec } : { dir: 'get', srcs: from.map((y) => y.path), dst: pos[pos.length - 1], rec: o.rec };
+    // 下載好幾個來源：本機的目的一定要是目錄，scp 在連線之前就先檢查（verifydir，這一行沒有 scp: 開頭）
+    if (!tgt && from.length > 1) {
+      const lh = hp(job.dst);
+      if (!(lh.ok && !lh.name && dirThere(lh.dir))) { print(`${job.dst}: ${lh.ok && lh.name && allFiles()[lh.key] ? 'Not a directory' : 'No such file or directory'}`, 'bad'); return undefined; }
+    }
+    return sshStart('scp', tgt || from[0], o, line, job);
   }
 
   // ───────────────────────── sftp ─────────────────────────
 
   async function sftp(args, line) {
-    const o = { timeout: 0, rest: '', auth: sshAuthOpts(args) }, pos = [], kept = [];
+    const o = { timeout: 0, rest: '', rec: false, auth: sshAuthOpts(args) }, pos = [], kept = [];
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
       if (a === '-o' || /^-o./.test(a)) { const m = (a === '-o' ? args[++k] || '' : a.slice(2)).match(/^ConnectTimeout[= ]?(\d+)$/i); if (m) o.timeout = +m[1]; continue; }
       kept.push(a);
       if (a === '-P' || SSH_VAL_OPTS.has(a)) { kept.push(args[++k] || ''); continue; }
-      if (!a.startsWith('-')) pos.push(a);
+      if (/^-[A-Za-z0-9]+$/.test(a)) { if (a.includes('r')) o.rec = true; continue; } // sftp -r：get / put 預設就整個目錄
+      pos.push(a);
     }
     o.rest = kept.join(' ');
     if (pos.length !== 1) { print('usage: sftp [-46AaCfNpqrv] [-B buffer_size] [-b batchfile] [-c cipher]', 'warn'); print('          [-D sftp_server_command] [-F ssh_config] [-i identity_file]', 'warn'); print('          [-J destination] [-l limit] [-o ssh_option] [-P port]', 'warn'); print('          [-R num_requests] [-S program] [-s subsystem | sftp_server]', 'warn'); print('          [-X sftp_option] destination', 'warn'); hint('例如 sftp backup@10.0.20.5'); return undefined; }
@@ -408,73 +723,200 @@ export function xferTools(env) {
     if (!m) { print(`ssh: Could not resolve hostname ${pos[0]}: Name or service not known`, 'bad'); print('Connection closed', 'bad'); return undefined; }
     return sshStart('sftp', { user: m[1] || USER, host: m[2] }, o, line, { path: m[3] || '' });
   }
+  const recOf = (x, args) => !!x.o.rec || args.some((y) => /^-[A-Za-z]*[rR]/.test(y));
 
-  function sftpGet(x, pos) {
-    const s = st(), rhome = remoteHome(s, x.conn);
+  /** sftp 的 get（mget 一樣）：get [-R] <遠端> [本機]。遠端可以有萬用字元；本機沒寫就是 sftp 的本機目錄裡同樣的名字 */
+  function sftpGet(x, args) {
+    const s = st(), pos = args.filter((y) => !y.startsWith('-')), rec = recOf(x, args);
     if (!pos[0]) { print('You must specify at least one path after a get command.', 'bad'); return; }
-    const lp = homePath(USER, pos[1] || '.');
-    if (!lp.ok) { print(`open local "${pos[1]}": ${lp.why === 'outside' ? 'Permission denied' : 'No such file or directory'}`, 'bad'); return; }
-    const r = sshXfer(s, x.conn, { dir: 'get', path: pos[0] });
-    showXfer(x, r);
-    if (!r.ok && r.err === 'stall') { print(`Fetching ${rhome}/${baseName(pos[0])} to ${pos[1] || baseName(pos[0])}`); stalled(x, r, baseName(pos[0])); return; }
-    if (!r.ok) { print(`File "${pos[0].startsWith('/') ? pos[0] : `${rhome}/${pos[0]}`}" not found.`, 'bad'); hint(r.reason); return; }
-    const key = localKey(lp, r.name, '', pos[1]);
-    if (!key) return;
-    print(`Fetching ${rhome}/${r.name} to ${key}`);
-    meter(r.name, r);
-    spend(r.secs, x.conn);
-    homePut(st(), dev(), key, r.file);
+    const gl = sshGlob(s, x.conn, pos[0], x.rcwd);
+    let items;
+    if (gl) items = gl.map((y) => ({ path: y.path, dir: y.dir }));
+    else { const k = sshStat(s, x.conn, pos[0], x.rcwd); items = k.kind === 'none' || k.kind === 'bad' ? [] : [{ path: k.kind === 'special' ? pos[0] : k.path, dir: k.kind === 'dir' }]; }
+    if (!items.length) { print(`File "${rmake(x, pos[0])}" not found.`, 'bad'); hint(`ls 看看 ${rabs(x, x.rcwd)} 裡有什麼`); return; }
+    const dst = pos[1], lb = dst != null ? hp(dst, x.lcwd) : null, ldir = !lb || (lb.ok && !lb.name && dirThere(lb.dir));
+    if (items.length > 1 && !ldir) { print(`Multiple source paths, but destination "${dst}" is not a directory`, 'bad'); return; }
+    for (const it of items) {
+      const name = baseOf(it.path) || x.user, absr = rabs(x, it.path);
+      // 本機的目的：沒寫就是同樣的名字；寫的是目錄就放進去
+      const shownL = dst == null ? name : ldir ? `${dst.replace(/\/+$/, '')}/${name}` : dst, lp = hp(shownL, x.lcwd);
+      if (it.dir) {
+        print(`Fetching ${absr}/ to ${shownL}`);
+        if (!rec) { print(`download ${absr}/: not a regular file`, 'bad'); hint(RECURSE); continue; }
+        if (!lp.ok) { print(`mkdir ${shownL}: No such file or directory`, 'bad'); continue; }
+        if (lp.name && allFiles()[lp.key]) { print(`Retrieving ${absr}`); intoFile(x, it.path, shownL, '', true); continue; }
+        if (sftpGetTree(x, it.path, lp.name ? lp.key : lp.dir, absr) === 'stalled') return;
+        continue;
+      }
+      if (!lp.ok) { print(`Fetching ${absr} to ${shownL}`); print(`open local "${shownL}": ${lp.why === 'outside' ? 'Permission denied' : 'No such file or directory'}`, 'bad'); continue; }
+      const r = sshXfer(st(), x.conn, { dir: 'get', path: it.path });
+      showXfer(x, r);
+      print(`Fetching ${absr} to ${shownL}`);
+      if (!r.ok && r.err === 'stall') { stalled(x, r, name); return; }
+      if (!r.ok) { print(`File "${absr}" not found.`, 'bad'); hint(r.reason); continue; }
+      const key = localKey(lp, r.name, '', shownL);
+      if (!key) continue;
+      if (r.bytes) meter(r.name, r);
+      spend(r.secs, x.conn);
+      homePut(st(), dev(), key, r.file);
+      env.commit();
+    }
+  }
+  /** get -R：一層一層往下，每一個目錄印一行 Retrieving，檔案只有進度列 */
+  function sftpGetTree(x, rel, key, absr) {
+    print(`Retrieving ${absr}`);
+    homeMkdir(st(), dev(), key, true);
+    const l = sshList(st(), x.conn, '.', rel);
+    for (const row of l.ok ? l.rows : []) {
+      const r2 = joinPath(rel, row.name), k2 = joinPath(key, row.name);
+      if (row.dir) { if (sftpGetTree(x, r2, k2, `${absr}/${row.name}`) === 'stalled') return 'stalled'; continue; }
+      const r = sshXfer(st(), x.conn, { dir: 'get', path: r2 });
+      showXfer(x, r);
+      if (!r.ok) { if (r.err === 'stall') { stalled(x, r, row.name); return 'stalled'; } print(`download ${absr}/${row.name}: not a regular file`, 'bad'); continue; }
+      if (r.bytes) meter(row.name, r);
+      spend(r.secs, x.conn);
+      homePut(st(), dev(), k2, r.file);
+    }
     env.commit();
+    return undefined;
+  }
+  /** sftp 的 put（mput 一樣）：put [-R] <本機> [遠端]。本機可以有萬用字元；遠端沒寫就是對方現在的目錄裡同樣的名字 */
+  function sftpPut(x, args) {
+    const s = st(), pos = args.filter((y) => !y.startsWith('-')), rec = recOf(x, args), files = allFiles();
+    if (!pos[0]) { print('You must specify at least one path after a put command.', 'bad'); return; }
+    const srcs = expand([pos[0]], x.lcwd), dst = pos[1], ts = dst != null ? sshStat(s, x.conn, dst, x.rcwd) : null, rdir = !ts || ts.kind === 'dir';
+    if (srcs.length > 1 && !rdir) { print(`Multiple paths match, but destination "${rmake(x, dst)}" is not a directory`, 'bad'); return; }
+    for (const p of srcs) {
+      const lp = hp(p, x.lcwd), there = lp.ok && (lp.name ? !!files[lp.key] : dirThere(lp.dir));
+      if (!there) { print(`stat ${p}: No such file or directory`, 'bad'); continue; }
+      const name = lp.name || baseOf(lp.dir) || USER, shownS = lp.name ? p : p.replace(/\/+$/, '') + '/';
+      // 對方那邊的目的：沒寫就是現在的目錄裡同樣的名字；寫的是目錄就放進去（rel 是相對於登入目錄的路徑，上一層不存在是 null）
+      const rel = !ts ? joinPath(x.rcwd, name) : ts.kind === 'dir' ? joinPath(ts.path, name) : ts.kind === 'bad' ? null : ts.path;
+      const absd = dst == null ? rmake(x, name) : rdir ? `${rmake(x, dst).replace(/\/+$/, '')}/${name}` : rmake(x, dst);
+      print(`Uploading ${shownS} to ${absd}`);
+      if (!lp.name) {
+        if (!rec) { print(`local "${shownS}" is not a regular file`, 'bad'); hint(RECURSE); continue; }
+        if (!x.conn.files) { print(`remote mkdir "${absd}": Permission denied`, 'bad'); continue; }
+        // 上一層不存在：對方的 realpath 就失敗了
+        if (rel == null || sshStat(s, x.conn, rel, '').kind === 'bad') { print(`realpath ${absd}: No such file`, 'bad'); print(`upload "${absd}": path canonicalization failed`, 'bad'); continue; }
+        if (sftpPutTree(x, lp.dir, rel, shownS, absd) === 'stalled') return;
+        continue;
+      }
+      const r = sshXfer(s, x.conn, { dir: 'put', path: dst == null ? name : dst, cwd: x.rcwd, file: files[lp.key], base: lp.name });
+      showXfer(x, r);
+      if (!r.ok && r.err === 'stall') { stalled(x, r, lp.name); return; }
+      if (!r.ok) { print(r.err === 'nospace' ? `write remote "${absd}": No space left on device` : `dest open "${absd}": ${r.err === 'isdir' ? 'Failure' : 'No such file or directory'}`, 'bad'); hint(r.reason); continue; }
+      meter(lp.name, r);
+      spend(r.secs, x.conn);
+      env.commit();
+    }
+  }
+  /** put -R：對方那邊建目錄（已經有了也沒關係），每一個目錄印一行 Entering */
+  function sftpPutTree(x, from, rel, shown, absd) {
+    const s = st(), files = allFiles();
+    print(`Entering ${shown}`);
+    // 已經有這個目錄也沒關係（SFTP 沒有 EEXIST，失敗了再 stat 看看是不是目錄）
+    const m = sshMkdir(s, x.conn, rel, '');
+    if (!m.ok && sshStat(s, x.conn, rel, '').kind !== 'dir') { print(m.err === 'exists' ? `"${absd}" exists but is not a directory` : 'stat remote: No such file or directory', 'bad'); return undefined; }
+    const kids = homeKids(dev(), from, files);
+    for (const n of [...kids.dirs.filter((y) => dirThere(joinPath(from, y))), ...kids.files].sort()) {
+      const lk = joinPath(from, n), rk = joinPath(rel, n);
+      if (!files[lk]) { if (sftpPutTree(x, lk, rk, `${shown.replace(/\/+$/, '')}/${n}`, `${absd}/${n}`) === 'stalled') return 'stalled'; continue; }
+      const r = sshXfer(st(), x.conn, { dir: 'put', path: rk, file: files[lk], base: n });
+      showXfer(x, r);
+      if (!r.ok) { if (r.err === 'stall') { stalled(x, r, n); return 'stalled'; } print(`upload "${shown.replace(/\/+$/, '')}/${n}" to "${absd}/${n}" failed`, 'bad'); continue; }
+      meter(n, r);
+      spend(r.secs, x.conn);
+    }
+    env.commit();
+    return undefined;
   }
 
   function sftpLine(x, line) {
     print('sftp> ' + line, 'cmd');
     const parts = line.trim().split(/\s+/).filter(Boolean), c = (parts[0] || '').toLowerCase(), a = parts.slice(1);
     const pos = a.filter((y) => !y.startsWith('-')), flags = a.filter((y) => y.startsWith('-')).join('');
-    const s = st(), d = dev(), rhome = remoteHome(s, x.conn), srv = s.devices[x.conn.to];
+    const s = st(), d = dev(), srv = s.devices[x.conn.to];
     const bye = () => { remoteClose(s, x.conn); env.commit(); end(x); };
     if (!c) return;
     if (c === 'bye' || c === 'exit' || c === 'quit') { bye(); return; }
     if (c === 'help' || c === '?') { SFTP_HELP.forEach((l) => print(l, 'pre')); return; }
-    if (c === 'lpwd') { print(`Local working directory: /home/${USER}`); return; }
-    if (c === 'lls') { ls(a); return; }
     if (c === 'version') { print('SFTP protocol version 3'); return; }
-    if (c === 'get') { sftpGet(x, pos); return; }
-    if (c === 'put') {
-      if (!pos[0]) { print('You must specify at least one path after a put command.', 'bad'); return; }
-      const lp = homePath(USER, pos[0]), f = lp.ok && lp.name ? homeFiles(d)[lp.key] : null;
-      if (!f) { print(`stat ${pos[0]}: No such file or directory`, 'bad'); return; }
-      const r = sshXfer(s, x.conn, { dir: 'put', path: pos[1] || '.', file: f, base: lp.name });
-      showXfer(x, r);
-      const to = `${rhome}/${r.name || baseName(pos[1] || '') || lp.name}`;
-      print(`Uploading ${pos[0]} to ${to}`);
-      if (!r.ok && r.err === 'stall') { stalled(x, r, lp.name); return; }
-      if (!r.ok) { print(r.err === 'nospace' ? `write remote "${to}": No space left on device` : `dest open "${to}": No such file or directory`, 'bad'); hint(r.reason); return; }
-      meter(lp.name, r);
-      spend(r.secs, x.conn);
-      env.commit();
+    // 本機這一邊（sftp 自己的本機目錄）：不用問伺服器
+    if (c === 'lpwd') { print(`Local working directory: ${absOf(x.lcwd)}`); return; }
+    if (c === 'lls') { ls(a, x.lcwd); return; }
+    if (c === 'lcd') {
+      const p = pos[0] || '~', te = p === '~' ? absOf('') : p.startsWith('~/') ? absOf('') + p.slice(1) : p, h0 = hp(p, x.lcwd);
+      if (h0.ok && !h0.name && dirThere(h0.dir)) { x.lcwd = h0.dir; return; }
+      print(`Couldn't change local directory to "${te}": ${h0.ok && h0.name && allFiles()[h0.key] ? 'Not a directory' : !h0.ok && h0.why === 'outside' ? 'Permission denied' : 'No such file or directory'}`, 'bad');
+      if (!h0.ok && h0.why === 'outside') hint('這個模擬的電腦只有家目錄（~）和它底下的目錄');
       return;
     }
-    if (!['ls', 'dir', 'pwd', 'cd', 'rm'].includes(c)) {
-      if (SFTP_MORE.has(c)) print(`（這個模擬的 sftp 沒有 ${c}：有 ls、get、put、rm、pwd、cd、lls、lpwd、bye）`, 'warn'); else print('Invalid command.', 'bad');
+    if (c === 'lmkdir') {
+      if (!pos[0]) { print('You must specify a path after a lmkdir command.', 'bad'); return; }
+      const parts0 = relOf(pos[0], x.lcwd), r = parts0 && parts0.length ? homeMkdir(s, d, parts0.join('/'), false) : { ok: false, err: parts0 ? 'exists' : 'denied' };
+      if (!r.ok) print(`Couldn't create local directory "${pos[0]}": ${r.err === 'exists' ? 'File exists' : r.err === 'notdir' ? 'Not a directory' : r.err === 'denied' ? 'Permission denied' : 'No such file or directory'}`, 'bad'); else env.commit();
+      return;
+    }
+    if (c === 'get' || c === 'mget') { sftpGet(x, a); return; }
+    if (c === 'put' || c === 'mput') { sftpPut(x, a); return; }
+    if (!['ls', 'dir', 'pwd', 'cd', 'rm', 'mkdir', 'rmdir', 'rename'].includes(c)) {
+      if (SFTP_MORE.has(c)) print(`（這個模擬的 sftp 沒有 ${c}：有 ls、cd、get、put、mkdir、rmdir、rename、rm、pwd、lcd、lls、lmkdir、lpwd、bye）`, 'warn'); else print('Invalid command.', 'bad');
       return;
     }
     // 這幾個要問伺服器：連線還在嗎（路上的防火牆可能已經把這條連線忘了）
     const sent = remoteSend(s, x.conn, c);
     if (!sent.ok) { print('client_loop: send disconnect: Broken pipe', 'bad'); print('Connection closed', 'bad'); hint('這個指令沒有送到對方：' + sent.reason); bye(); return; }
-    if (c === 'pwd') { print(`Remote working directory: ${rhome}`); return; }
-    if (c === 'cd') { if (pos[0] && !['.', '~', rhome, rhome + '/'].includes(pos[0])) print('stat remote: No such file or directory', 'bad'); return; }
-    if (c === 'rm') {
-      if (!pos[0]) { print('You must specify at least one path after a rm command.', 'bad'); return; }
-      const r = sshRemove(s, x.conn, pos[0]), p = pos[0].startsWith('/') ? pos[0] : `${rhome}/${pos[0]}`;
-      print(`Removing ${p}`);
-      if (!r.ok) print(`remote delete ${p}: No such file or directory`, 'bad'); else env.commit();
+    if (c === 'pwd') { print(`Remote working directory: ${rabs(x, x.rcwd)}`); return; }
+    if (c === 'cd') {
+      if (!pos[0]) { x.rcwd = ''; return; }
+      const k = sshStat(s, x.conn, pos[0], x.rcwd);
+      if (k.kind === 'dir') { x.rcwd = k.path; return; }
+      if (k.kind === 'file' || k.kind === 'special') { print(`Can't change directory: "${rabs(x, k.path || pos[0])}" is not a directory`, 'bad'); return; }
+      print(`realpath ${rmake(x, pos[0])}: No such file`, 'bad');
+      if (k.kind === 'bad' && /^(\/|\.\.)/.test(pos[0])) hint(`這個模擬的伺服器上只有 ${rabs(x, '')} 和它底下的目錄`);
       return;
     }
-    const l = sshList(s, x.conn), rows = pos[0] && !['.', '~', rhome].includes(pos[0]) ? l.rows.filter((y) => y.name === pos[0]) : l.rows;
-    if (pos[0] && !rows.length) { print(`Can't ls: "${pos[0].startsWith('/') ? pos[0] : `${rhome}/${pos[0]}`}" not found`, 'bad'); return; }
-    const owner = x.conn.files ? x.user : 'root';
-    if (/l/.test(flags)) rows.forEach((y) => print(`${y.dir ? 'drwxr-xr-x' : '-rw-r--r--'}    1 ${owner.padEnd(8)} ${owner.padEnd(8)} ${String(y.size).padStart(8)} ${fileStamp(s, srv, y.t)} ${y.name}`, 'pre'));
+    if (c === 'mkdir' || c === 'rmdir') {
+      if (!pos[0]) { print(`You must specify a path after a ${c} command.`, 'bad'); return; }
+      const r = (c === 'mkdir' ? sshMkdir : sshRmdir)(s, x.conn, pos[0], x.rcwd);
+      if (r.ok) { env.commit(); return; }
+      print(`remote ${c} "${rmake(x, pos[0])}": ${r.err === 'denied' ? 'Permission denied' : r.err === 'noparent' || r.err === 'nofile' ? 'No such file or directory' : 'Failure'}`, 'bad');
+      if (r.err === 'notempty') hint('rmdir 只能刪空的目錄：裡面的檔案先 rm 掉');
+      return;
+    }
+    if (c === 'rename') {
+      if (pos.length < 2) { print('You must specify two paths after a rename command.', 'bad'); return; }
+      const r = sshRename(s, x.conn, pos[0], pos[1], x.rcwd);
+      if (r.ok) { env.commit(); return; }
+      print(`remote rename "${rmake(x, pos[0])}" to "${rmake(x, pos[1])}": ${r.err === 'denied' ? 'Permission denied' : r.err === 'nofile' || r.err === 'noparent' ? 'No such file or directory' : 'Failure'}`, 'bad');
+      return;
+    }
+    if (c === 'rm') {
+      if (!pos[0]) { print('You must specify at least one path after a rm command.', 'bad'); return; }
+      const gl = sshGlob(s, x.conn, pos[0], x.rcwd), list = gl && gl.length ? gl.map((y) => y.shown) : [pos[0]];
+      for (const p of list) {
+        const ap = rmake(x, p), r = sshRemove(s, x.conn, p, x.rcwd);
+        print(`Removing ${ap}`);
+        if (!r.ok) print(`remote delete ${ap}: ${r.err === 'isdir' ? 'Failure' : 'No such file or directory'}`, 'bad');
+      }
+      env.commit();
+      return;
+    }
+    // ls [-l] [-a] [路徑]：路徑可以是目錄、檔案或萬用字元
+    const p = pos[0] || '', all = /a/.test(flags), owner = x.conn.files ? x.user : 'root';
+    let rows;
+    const gl = p ? sshGlob(s, x.conn, p, x.rcwd) : null;
+    if (gl) {
+      if (!gl.length) { print(`Can't ls: "${rmake(x, p)}" not found`, 'bad'); return; }
+      const cut = p.lastIndexOf('/'), l = sshList(s, x.conn, cut >= 0 ? p.slice(0, cut + 1) : '.', x.rcwd), by = Object.fromEntries((l.rows || []).map((y) => [y.name, y]));
+      rows = gl.map((y) => ({ ...(by[y.name] || { size: 0, t: -1 }), name: y.shown + (y.dir && !/l/.test(flags) ? '/' : ''), dir: y.dir }));
+    } else {
+      const l = sshList(s, x.conn, p, x.rcwd);
+      if (!l.ok) { print(`Can't ls: "${rmake(x, p)}" not found`, 'bad'); return; }
+      rows = l.one ? l.rows : l.rows.filter((y) => all || !y.name.startsWith('.'));
+    }
+    if (/l/.test(flags)) rows.forEach((y) => print(`${y.dir ? 'drwxr-xr-x' : y.mode || '-rw-r--r--'} ${String(y.dir ? y.links || 2 : 1).padStart(4)} ${owner.padEnd(8)} ${owner.padEnd(8)} ${String(y.dir ? 4096 : y.size).padStart(8)} ${fileStamp(s, srv, y.t)} ${y.name}`, 'pre'));
     else if (rows.length) print(rows.map((y) => y.name).join('  '), 'pre');
   }
 
@@ -571,14 +1013,14 @@ export function xferTools(env) {
       const hm = rname.match(/^([^:/]+):(.+)$/);
       if (hm) { if (!tftpConnect(x, hm[1])) return undefined; rname = hm[2]; }
       if (!rname || x.ip == null) { print('usage: get host:file host:file ... file, or', 'warn'); print('       get file file ... file if connected', 'warn'); return undefined; }
-      const lname = a[1] || baseName(rname), lp = homePath(USER, lname);
+      const lname = a[1] || baseName(rname), lp = hp(lname);
       if (!lp.ok || !lp.name || isBuiltin(lp.key)) { print(`tftp: ${lname}: ${lp.ok && !lp.name ? 'Is a directory' : 'Permission denied'}`, 'bad'); return undefined; }
       return tftpXfer(x, 'get', rname, lname, lp, null);
     }
     if (is('put', 'p')) {
       // put <本機的檔名> [伺服器上的檔名]
       if (!a[0] || x.ip == null) { print('usage: put file ... host:target, or', 'warn'); print('       put file ... target (when already connected)', 'warn'); return undefined; }
-      const lp = homePath(USER, a[0]), f = lp.ok && lp.name ? homeFiles(d)[lp.key] : null;
+      const lp = hp(a[0]), f = lp.ok && lp.name ? homeFiles(d)[lp.key] : null;
       if (!f) { print(`tftp: ${a[0]}: No such file or directory`, 'bad'); return undefined; }
       return tftpXfer(x, 'put', a[1] || lp.name, a[0], lp, f);
     }
@@ -590,6 +1032,8 @@ export function xferTools(env) {
 
   return {
     isHome, home, names,
+    /** 現在所在的目錄：提示字元的寫法（~、~/Documents）與相對於家目錄的路徑 */
+    where, cwd,
     /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */
     cmd: async (c, args, line) => {
       const r = await (c === 'scp' ? scp(args, line) : c === 'sftp' ? sftp(args, line) : c === 'ftp' ? ftp.start(args, line) : c === 'ssh-keygen' || c === 'ssh-copy-id' ? keyt.start(c, args, line) : tftp(args, line));

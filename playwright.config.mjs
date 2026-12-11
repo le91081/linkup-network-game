@@ -1,6 +1,7 @@
 // 瀏覽器端測試：用電腦上已經裝好的 Google Chrome（channel: 'chrome'），不另外下載瀏覽器。
 // 開一個獨立的伺服器（4519 埠）：不同的埠就是不同的來源，瀏覽器的存檔和平常玩的 5173 完全分開。
-// （Windows 的 Hyper-V 會保留 5164–5363 等埠段，選在保留範圍之外）
+// （Windows 的 Hyper-V 會保留一些埠段，而且重開機之後可能換：netsh interface ipv4 show excludedportrange protocol=tcp 看得到。
+//  4519 剛好被保留的時候（EACCES: permission denied），用 PW_PORT=<別的埠> 換一個）
 //
 // 速度（563 個測試，8 核心 16 執行緒的電腦上量的）：
 // - 測的是打包好的版本（vite build --mode e2e → dist-e2e/，再用 vite preview 提供）：每開一頁只抓 6 個檔案。
@@ -12,7 +13,7 @@
 import os from 'node:os';
 import { defineConfig } from '@playwright/test';
 
-const PORT = 4519;
+const PORT = +process.env.PW_PORT || 4519;
 const DEV = !!process.env.PW_DEV;
 const WORKERS = +process.env.PW_WORKERS || Math.max(2, Math.min(8, Math.floor(os.cpus().length / 2)));
 

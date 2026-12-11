@@ -9,13 +9,15 @@
 // 路上的設備看不看得懂 FTP（FortiGate 的 session helper、NAT 的 ALG、ZBF 的 match protocol ftp）見 sim/forward.js 的 relCtl。
 //
 // conn（控制連線）= { cid, from, to, ip（用戶端連的位址）, src, sport, dport: 21, back（伺服器看到的這條連線）, seen（伺服器看到的用戶端位址）,
-//                    user, authed, fails, type: 'A' | 'I'（伺服器那邊現在的傳輸型態）, last（上一次有動靜的時間）, dead: 'idle' | 'closed' | 'lost' | 'quit' }
+//                    user, authed, fails, type: 'A' | 'I'（伺服器那邊現在的傳輸型態）, cwd（現在所在的目錄，相對於登入目錄；'' 是 /home/<帳號>）,
+//                    last（上一次有動靜的時間）, dead: 'idle' | 'closed' | 'lost' | 'quit' }
 // data（資料連線）= { cid, init（發起連線的那一台：被動模式是用戶端，主動模式是伺服器）, peer, src, sport, dst, dport, back, via: 'EPASV' | 'PASV' | 'EPRT' | 'PORT', active }
 import { closeFlow, connHangs, ephPort, flowBulk, flowPush, flowSend, ftpAlg, throughput, transact } from './sim.js';
 import { fmtIp, parseIp } from './ip.js';
 import { deviceTime } from './ops.js';
 import { ftpText, onBulk } from './wire.js';
 import { isFtp } from './files.js';
+import { walkPath, parentOf, baseOf, joinPath, childrenOf, isEmptyDir, dirStamp, movePath, hasGlob, globMatcher, fileMode, MODE_FTP } from './fstree.js';
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const two = (n) => String(n).padStart(2, '0');
@@ -118,7 +120,7 @@ export function ftpOpen(state, fromId, ip, extra) {
   const res = transact(state, fromId, { proto: 'tcp', dst: ip, dport: 21, keep: cid, ...(extra || {}) });
   if (!res.ok) return { ok: false, res, reason: res.reason };
   const srv = state.devices[res.responder];
-  const conn = { cid, from: fromId, to: srv.id, ip, src: res.srcIp, sport: res.sport, dport: 21, back: res.back, seen: res.seenSrc ?? res.srcIp, user: '', authed: false, fails: 0, type: 'A', last: state.clock || 0, ...(res.clamp ? { clamp: res.clamp } : {}) };
+  const conn = { cid, from: fromId, to: srv.id, ip, src: res.srcIp, sport: res.sport, dport: 21, back: res.back, seen: res.seenSrc ?? res.srcIp, user: '', authed: false, fails: 0, type: 'A', cwd: '', last: state.clock || 0, ...(res.clamp ? { clamp: res.clamp } : {}) };
   const hello = `220 (${FTP_SERVER})`, p = tell(state, conn, hello);
   if (!p.ok) { closeFlow(state, cid, ends(conn)); return { ok: false, res: p.res, mute: true, reason: `TCP 連線建立了，但 ${srv.name} 的歡迎訊息（220）送不回來：${p.reason}` }; }
   return { ok: true, res, conn, lines: [hello] };
@@ -163,16 +165,27 @@ export function ftpPost(state, conn) {
 // ───────────────────────── 伺服器上的檔案（vsftpd） ─────────────────────────
 
 const homeOf = (conn) => `/home/${conn.user}`;
-/** 伺服器上的路徑指的是什麼：{ dir: true }（登入之後的那個目錄）、{ name }（那個目錄裡的檔案），或 null（別的目錄：這個模擬沒有） */
-function locOf(conn, p) {
-  let s = String(p ?? '').trim();
+/** 現在所在的目錄（絕對路徑：PWD、MKD 的回應） */
+const cwdOf = (conn) => homeOf(conn) + (conn.cwd ? '/' + conn.cwd : '');
+/** 伺服器上有哪些目錄（相對於登入目錄；srv.fileDirs = { 路徑: 建立的時間 }，和 SFTP 共用） */
+const dirsOf = (srv) => new Set(Object.keys(srv.fileDirs || {}));
+/**
+ * 伺服器上的路徑指的是什麼（相對路徑從現在所在的目錄 conn.cwd 算起，. 與 .. 會算掉）：
+ * { dir: true, path }（目錄；path 相對於登入目錄，'' 是登入目錄本身）、{ name }（檔案，或還沒有的東西：相對於登入目錄的路徑），
+ * 或 null（上一層的目錄不存在，或在登入目錄以外：這個模擬的伺服器上只有 /home/<帳號> 和它底下的目錄）
+ */
+function locOf(srv, conn, p) {
+  let s = String(p ?? '').trim(), base = conn.cwd || '';
   const home = homeOf(conn);
-  if (s === home || s === home + '/') s = '.';
-  else if (s.startsWith(home + '/')) s = s.slice(home.length + 1);
+  if (s === home || s === home + '/') { s = ''; base = ''; }
+  else if (s.startsWith(home + '/')) { s = s.slice(home.length + 1); base = ''; }
   else if (s.startsWith('/')) return null;
-  const parts = s.split('/').filter((x) => x && x !== '.');
-  if (parts.length > 1 || parts[0] === '..') return null;
-  return parts.length ? { name: parts[0] } : { dir: true };
+  const parts = walkPath(base, s);
+  if (!parts) return null;
+  const full = parts.join('/'), dirs = dirsOf(srv);
+  if (!parts.length || dirs.has(full)) return { dir: true, path: full };
+  const parent = parentOf(full);
+  return parent && !dirs.has(parent) ? null : { name: full };
 }
 /** 檔案的時間（GMT：vsftpd 沒有設 use_localtime）。t 是寫入時的模擬時鐘；負的是關卡開始之前就有的檔案 */
 function stamp(state, srv, t) {
@@ -180,15 +193,31 @@ function stamp(state, srv, t) {
   return new Date(now.ms - ago * 1000);
 }
 const mdtm = (x) => `${x.getUTCFullYear()}${two(x.getUTCMonth() + 1)}${two(x.getUTCDate())}${two(x.getUTCHours())}${two(x.getUTCMinutes())}${two(x.getUTCSeconds())}`;
-/** LIST 的一行（vsftpd 自己排的格式，擁有者是數字）：用 FTP 傳上來的檔案是 600（local_umask 的預設值 077） */
+/** LIST 的一行（vsftpd 自己排的格式，擁有者是數字）：用 FTP 傳上來的檔案是 600（local_umask 的預設值 077），scp / sftp 傳上來的是 644 */
 function listLine(state, srv, name, f) {
   const dir = f.kind === 'dir', x = stamp(state, srv, f.t ?? -1);
-  return `${dir ? 'drwxr-xr-x' : (f.t ?? -1) >= 0 ? '-rw-------' : '-rw-r--r--'}    ${dir ? 2 : 1} 1000     1000     ${String(dir ? 4096 : f.size || 0).padStart(8)} ${MON[x.getUTCMonth()]} ${two(x.getUTCDate())} ${two(x.getUTCHours())}:${two(x.getUTCMinutes())} ${name.replace(/\/$/, '')}`;
+  return `${dir ? 'drwxr-xr-x' : fileMode(f)} ${String(dir ? f.links || 2 : 1).padStart(4)} 1000     1000     ${String(dir ? 4096 : f.size || 0).padStart(8)} ${MON[x.getUTCMonth()]} ${two(x.getUTCDate())} ${two(x.getUTCHours())}:${two(x.getUTCMinutes())} ${name.replace(/\/$/, '')}`;
 }
-function listRows(state, conn, path) {
-  const srv = state.devices[conn.to], files = srv.files || {}, loc = path ? locOf(conn, path) : { dir: true };
+/**
+ * LIST / NLST 的內容：沒寫路徑是現在所在的目錄；路徑是目錄就列它裡面的東西，是檔案就只有那一行；
+ * 最後一段有 * 或 ? 是篩選（vsftpd 自己比對，只看那一層）。. 開頭的不列（dots：ls -a）。NLST 有寫目錄的話，名稱前面照打的寫法接上那個目錄（vsftpd 是這樣）
+ */
+function listRows(state, conn, path, nlst, dots) {
+  const srv = state.devices[conn.to], files = srv.files || {}, made = srv.fileDirs || {}, dirs = dirsOf(srv);
+  let arg = String(path || '').trim(), filter = null;
+  if (hasGlob(arg)) { const cut = arg.lastIndexOf('/'); filter = globMatcher(arg.slice(cut + 1)); arg = cut >= 0 ? arg.slice(0, cut + 1) : ''; }
+  const loc = arg ? locOf(srv, conn, arg) : { dir: true, path: conn.cwd || '' };
   if (!loc) return [];
-  return Object.keys(files).filter((n) => loc.dir || n.replace(/\/$/, '') === loc.name).sort().map((n) => ({ name: n.replace(/\/$/, ''), line: listLine(state, srv, n, files[n]) }));
+  if (!loc.dir) {
+    const f = files[loc.name];
+    return f ? [{ name: nlst ? arg : baseOf(loc.name), line: listLine(state, srv, baseOf(loc.name), f) }] : [];
+  }
+  const kids = childrenOf(files, dirs, loc.path), hit = filter || ((n) => dots || !n.startsWith('.')), pre = arg && nlst ? arg.replace(/\/+$/, '') + '/' : '';
+  const rows = [
+    ...kids.dirs.filter(hit).map((n) => { const p = joinPath(loc.path, n); return { n, f: { kind: 'dir', t: dirStamp(files, made, p), links: 2 + childrenOf(files, dirs, p).dirs.length } }; }),
+    ...kids.files.filter(hit).map((n) => ({ n, f: files[joinPath(loc.path, n)] })),
+  ].sort((a, b) => (a.n < b.n ? -1 : a.n > b.n ? 1 : 0));
+  return rows.map(({ n, f }) => ({ name: pre + n, line: listLine(state, srv, n, f) }));
 }
 
 /**
@@ -208,34 +237,41 @@ export function ftpSimple(state, conn, verb, arg = '') {
     return r;
   }
   if (!conn.authed) return out(NOLOGIN, false);
-  const home = homeOf(conn), loc = arg ? locOf(conn, arg) : null, f = loc && loc.name ? files[loc.name] : null, isFile = !!f && f.kind !== 'dir';
-  const only = `這個模擬的伺服器上只有登入之後的那個目錄（${home}）`;
-  if (V === 'PWD') return out(`257 "${home}" is the current directory`);
-  if (V === 'CWD') return loc && loc.dir ? out('250 Directory successfully changed.') : out('550 Failed to change directory.', false, only);
-  if (V === 'CDUP') return out('550 Failed to change directory.', false, only);
+  const home = homeOf(conn), loc = arg ? locOf(srv, conn, arg) : null, f = loc && loc.name ? files[loc.name] : null, isFile = !!f && f.kind !== 'dir';
+  const only = `這個模擬的伺服器上只有 ${home} 和它底下的目錄`, none = (what) => (!loc && arg && (arg.startsWith('/') || arg.startsWith('..')) ? only : `${srv.name} 的 ${cwdOf(conn)} 底下沒有 ${arg} 這個${what}`);
+  /** 回應成功才改伺服器上的東西（指令沒送到就什麼都沒發生） */
+  const then = (r, fn) => { if (r.ok) fn(); return r; };
+  if (V === 'PWD') return out(`257 "${cwdOf(conn)}" is the current directory`);
+  if (V === 'CWD') return loc && loc.dir ? then(out('250 Directory successfully changed.'), () => { conn.cwd = loc.path; }) : out('550 Failed to change directory.', false, isFile ? `${arg} 是檔案，不是目錄` : none('目錄'));
+  // 這個模擬的伺服器上沒有 /home 那一層：真的 vsftpd 會到 /home
+  if (V === 'CDUP') return conn.cwd ? then(out('250 Directory successfully changed.'), () => { conn.cwd = parentOf(conn.cwd); }) : out('550 Failed to change directory.', false, only);
+  if (V === 'MKD') {
+    // 257 的回應是絕對路徑：不是 / 開頭的就接在現在的目錄後面（照打的寫法，. 與 .. 不整理）
+    if (!loc || loc.dir || f) return out('550 Create directory operation failed.', false, !loc ? none('上一層目錄') : `已經有 ${arg} 了`);
+    return then(out(`257 "${arg.startsWith('/') ? arg : cwdOf(conn) + '/' + arg}" created`), () => { (srv.fileDirs ||= {})[loc.name] = state.clock || 0; });
+  }
+  if (V === 'RMD') {
+    if (!loc || !loc.dir || !loc.path || !isEmptyDir(files, dirsOf(srv), loc.path)) return out('550 Remove directory operation failed.', false, loc && loc.dir && loc.path ? `${arg} 裡面還有東西：vsftpd 的 RMD 只能刪空的目錄，先把裡面的檔案 delete 掉` : isFile ? `${arg} 是檔案：檔案用 delete` : loc && loc.dir ? '登入之後的那個目錄刪不掉' : none('目錄'));
+    return then(out('250 Remove directory operation successful.'), () => { delete srv.fileDirs[loc.path]; if (!Object.keys(srv.fileDirs).length) delete srv.fileDirs; });
+  }
   if (V === 'DELE') {
-    if (!isFile) return out('550 Delete operation failed.', false, `${srv.name} 上沒有 ${arg} 這個檔案`);
-    delete files[loc.name];
-    return out('250 Delete operation successful.');
+    if (!isFile) return out('550 Delete operation failed.', false, loc && loc.dir ? `${arg} 是目錄：目錄用 rmdir（要先清空）` : none('檔案'));
+    return then(out('250 Delete operation successful.'), () => { delete files[loc.name]; });
   }
   if (V === 'SIZE') return isFile && conn.type === 'I' ? out(`213 ${f.size || 0}`) : out('550 Could not get file size.', false, isFile ? '伺服器那一端現在是 ASCII 型態：tnftp 列目錄的時候會切成 ASCII，要傳檔案時才切回 binary，vsftpd 在 ASCII 型態下不回答檔案大小（換行字元要轉換，大小不一定）。打 binary 明確切換一次再問' : `${srv.name} 上沒有 ${arg} 這個檔案`);
   if (V === 'MDTM') return isFile ? out(`213 ${mdtm(stamp(state, srv, f.t ?? -1))}`) : out('550 Could not get file modification time.', false);
-  if (V === 'MKD') return out('550 Create directory operation failed.', false, only);
-  if (V === 'RMD') return out('550 Remove directory operation failed.', false, only);
   if (V === 'RNFR') {
-    if (!isFile) return out('550 RNFR command failed.', false, `${srv.name} 上沒有 ${arg} 這個檔案`);
-    conn.rnfr = loc.name;
-    return out('350 Ready for RNTO.');
+    // 檔案或目錄都可以（登入之後的那個目錄不行）
+    if (!isFile && !(loc && loc.dir && loc.path)) return out('550 RNFR command failed.', false, none('檔案或目錄'));
+    return then(out('350 Ready for RNTO.'), () => { conn.rnfr = loc.dir ? loc.path : loc.name; });
   }
   if (V === 'RNTO') {
     const from = conn.rnfr;
     delete conn.rnfr;
-    if (!from) return out('503 RNFR required first.', false);
-    if (!loc || !loc.name || !files[from] || (files[loc.name] && files[loc.name].kind === 'dir')) return out('550 Rename failed.', false);
-    const moved = files[from];
-    delete files[from];
-    files[loc.name] = moved;
-    return out('250 Rename successful.');
+    if (from == null) return out('503 RNFR required first.', false);
+    const made = srv.fileDirs || {}, test = loc && !loc.dir ? movePath({ ...files }, { ...made }, from, loc.name) : { ok: false, err: loc ? 'exists' : 'noparent' };
+    if (!test.ok) return out('550 Rename failed.', false, test.err === 'exists' ? `${arg} 已經是一個目錄了` : test.err === 'invalid' ? '目錄不能搬到它自己裡面' : test.err === 'noparent' ? none('上一層目錄') : '');
+    return then(out('250 Rename successful.'), () => { const m = (srv.fileDirs ||= {}); movePath(files, m, from, loc.name); if (!Object.keys(m).length) delete srv.fileDirs; });
   }
   return out('500 Unknown command.', false);
 }
@@ -373,23 +409,24 @@ function dataClose(state, data, initFirst, sent = 0, got = 0) {
 export function ftpCommand(state, conn, o, m = {}) {
   if (gate(state, conn)) return gone(conn);
   const srv = state.devices[conn.to], files = (srv.files ||= {}), list = o.cmd === 'LIST' || o.cmd === 'NLST';
-  const req = o.path ? `${o.cmd} ${o.path}` : o.cmd;
+  const req = [o.cmd, o.opts, o.path].filter(Boolean).join(' '); // ls -la：選項原樣送過去（LIST -la）
   const fail = (rsp, reason = '') => {
     const s = say(state, conn, req, rsp);
     if (m.data) dataClose(state, m.data, true);
     return s.ok ? { ok: false, lines: [rsp], reason } : gone(conn, s);
   };
   if (!conn.authed) return fail(NOLOGIN);
-  let name = '', file = null;
+  let name = '', key = '', file = null;
   if (!list) {
-    const loc = locOf(conn, o.path), had = loc && loc.name ? files[loc.name] : null, plain = Object.keys(files).filter((n) => files[n].kind !== 'dir');
-    if (o.cmd === 'RETR' && (!had || had.kind === 'dir')) return fail('550 Failed to open file.', `${srv.name} 上沒有 ${o.path} 這個檔案（${someNames(plain)}）`);
-    if (o.cmd === 'STOR' && (!loc || !loc.name || (had && had.kind === 'dir'))) return fail('553 Could not create file.', `${srv.name} 上沒有 ${o.path} 這個路徑（這個模擬的伺服器上只有登入之後的那個目錄）`);
-    name = loc.name; file = o.cmd === 'RETR' ? had : null;
+    const loc = locOf(srv, conn, o.path), had = loc && loc.name ? files[loc.name] : null, here = childrenOf(files, dirsOf(srv), conn.cwd || '').files;
+    if (o.cmd === 'RETR' && (!had || had.kind === 'dir')) return fail('550 Failed to open file.', loc && loc.dir ? `${o.path} 是目錄，不是檔案（ftp 的 get 一次抓一個檔案）` : `${srv.name} 的 ${cwdOf(conn)} 底下沒有 ${o.path} 這個檔案（${someNames(here)}）`);
+    if (o.cmd === 'STOR' && (!loc || !loc.name)) return fail('553 Could not create file.', loc ? `${o.path} 是目錄：要放進去的話寫 put <檔名> ${o.path.replace(/\/+$/, '')}/<檔名>` : `${srv.name} 上沒有 ${o.path} 的上一層目錄（先 mkdir）`);
+    // name：照打的寫法（150 的那一行）；key：伺服器上的路徑（相對於登入目錄）
+    name = o.path; key = loc.name; file = o.cmd === 'RETR' ? had : null;
   }
   const s = say(state, conn, req, null);
   if (!s.ok) { if (m.data) dataClose(state, m.data, true); return gone(conn, s); }
-  return { ok: true, lines: [], name, file };
+  return { ok: true, lines: [], name, key, file };
 }
 
 /**
@@ -411,7 +448,7 @@ export function ftpTransfer(state, conn, data, o, c) {
   if (list) {
     const hello = '150 Here comes the directory listing.', t = tell(state, conn, hello);
     if (!t.ok) { dataClose(state, data, !data.active); return gone(conn, t); }
-    const rows = listRows(state, conn, o.path).map((r) => (o.cmd === 'NLST' ? r.name : r.line)), bytes = rows.reduce((a, l) => a + l.length + 2, 0);
+    const rows = listRows(state, conn, o.path, o.cmd === 'NLST', /a/.test(o.opts || '')).map((r) => (o.cmd === 'NLST' ? r.name : r.line)), bytes = rows.reduce((a, l) => a + l.length + 2, 0);
     let res = null;
     if (rows.length) {
       const d = { kind: 'ftpdata', text: rows.join('\n'), cmd: o.cmd, via: data.via };
@@ -428,14 +465,14 @@ export function ftpTransfer(state, conn, data, o, c) {
   if (!t.ok) { dataClose(state, data, up !== !!data.active); return gone(conn, t); }
   // 資料是誰送的：下載是伺服器，上傳是用戶端。發起資料連線的那一台：被動模式是用戶端，主動模式是伺服器
   const initSends = up !== !!data.active;
-  if (!bytes) return { ok: true, lines: [hello], res: null, secs: 0, bytes: 0, rate: 0, file: up ? null : clone(file), name: c.name, where: '', up, initSends };
+  if (!bytes) return { ok: true, lines: [hello], res: null, secs: 0, bytes: 0, rate: 0, file: up ? null : clone(file), name: c.name, key: c.key, where: '', up, initSends };
   const b = flowBulk(state, data.init, flow, initSends);
   if (!b.ok) return { ok: false, stall: true, lines: [hello], res: b, reason: b.reason, name: c.name, bytes, up };
   const m = throughput(state, b.hops, b.mss, !initSends);
   // o.cap：收檔案的那一端寫得多快（網路設備的 flash 比線路慢）
   const secs = Math.max(0.02, bytes / Math.min(((Math.max(0.05, m.mbps) * 1e6) / 8) * 0.92, o.cap > 0 ? o.cap : Infinity));
   onBulk(state, initSends ? b.hops : b.hops.filter((h) => h.reply).map((h) => ({ ...h, reply: false })), (bytes * 8) / secs / 1e6, secs, m.retr);
-  return { ok: true, lines: [hello], res: b, secs, bytes, rate: Math.round(bytes / secs), file: up ? null : clone(file), name: c.name, where: m.where, up, initSends };
+  return { ok: true, lines: [hello], res: b, secs, bytes, rate: Math.round(bytes / secs), file: up ? null : clone(file), name: c.name, key: c.key, where: m.where, up, initSends };
 }
 
 /**
@@ -448,11 +485,11 @@ export function ftpFinish(state, conn, data, o, x) {
   for (const tbl of Object.values(state.dyn.ct || {})) for (const e of tbl) if (e.cid === data.cid) e.t = now;
   const initSends = list ? !!data.active : x.initSends, bytes = x.bytes || 0;
   dataClose(state, data, initSends, initSends ? bytes : 0, initSends ? 0 : bytes);
-  if (up && srv) (srv.files ||= {})[x.name] = { ...clone(o.file), t: now };
+  if (up && srv) (srv.files ||= {})[x.key || x.name] = { ...clone(o.file), t: now, mode: MODE_FTP };
   conn.last = now;
   const rsp = list ? '226 Directory send OK.' : '226 Transfer complete.', t = tell(state, conn, rsp);
   if (!t.ok) return { ...gone(conn, t), done: true };
-  if (o.cmd === 'RETR' && conn.type === 'I' && !o.noMdtm) ftpSimple(state, conn, 'MDTM', x.name);
+  if (o.cmd === 'RETR' && conn.type === 'I' && !o.noMdtm) ftpSimple(state, conn, 'MDTM', o.path);
   return { ok: true, lines: [rsp] };
 }
 

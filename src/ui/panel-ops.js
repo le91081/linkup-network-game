@@ -64,8 +64,20 @@ export function filesTab(ctx, body) {
   const files = (dev.files ||= {});
   body.append(h('p', { class: 'tip', text: '網路設備用 TFTP / FTP 把設定備份到這裡，也從這裡下載設定與韌體。設備端的指令：copy running-config tftp:、copy tftp: flash:（Cisco），execute backup config tftp …（FortiGate）。電腦的終端機也可以來拿：tftp <IP> -c get <檔名>；開了 SCP / SFTP 的話是 scp <帳號>@<IP>:<檔名> . 與 sftp <帳號>@<IP>。' }));
   const card = h('div', { class: 'card' }, cardHead(`檔案（${Object.keys(files).length}）`));
-  const names = Object.keys(files).sort();
-  if (!names.length) card.append(note('muted', '還沒有任何檔案。'));
+  const names = Object.keys(files).sort(), made = dev.fileDirs || {};
+  if (!names.length && !Object.keys(made).length) card.append(note('muted', '還沒有任何檔案。'));
+  // 用 sftp 的 mkdir、scp -r、ftp 的 mkdir 做出來的目錄（裡面的檔案照路徑列在下面）；刪目錄連同裡面的東西一起刪
+  for (const p of Object.keys(made).sort()) {
+    const pre = p + '/', n = names.filter((k) => k.startsWith(pre)).length;
+    card.append(h('div', { class: 'line' }, h('b', { class: 'mono', text: pre }),
+      h('span', { class: 'mono muted', style: { marginLeft: 'auto' }, text: `目錄 · ${n ? `${n} 個檔案` : '空的'}` }),
+      del(() => {
+        for (const k of Object.keys(files)) if (k.startsWith(pre)) delete files[k];
+        for (const k of Object.keys(made)) if (k === p || k.startsWith(pre)) delete made[k];
+        if (!Object.keys(made).length) delete dev.fileDirs;
+        ctx.commit(true);
+      })));
+  }
   for (const n of names) {
     const f = files[n];
     card.append(h('div', { class: 'line' }, h('b', { class: 'mono', text: n }),
@@ -87,9 +99,10 @@ export function filesTab(ctx, body) {
           h('span', { style: { marginLeft: 'auto' } }, del(() => { u.keys.splice(k, 1); if (!u.keys.length) delete u.keys; ctx.commit(true); }))));
       });
     });
+    // 只開 SCP（或只開 FTP）的伺服器只有其中一段說明：false 不能直接放進去（畫面上會變成「false」）
     c2.append(h('div', { class: 'addrow' }, button('新增帳號', { ic: 'plus', small: true, onclick: () => { users.push({ user: '', pass: '' }); ctx.commit(true); } })),
-      isFtp(dev) && note('warn', 'FTP 的帳號密碼和 Telnet 一樣是明文：在線路上側錄就看得到。'),
-      isScp(dev) && note('muted', 'SCP / SFTP 走 SSH：電腦上用 ssh-keygen 做一把金鑰，再用 ssh-copy-id <帳號>@<IP> 把公鑰裝上來，之後登入就不用打密碼。'));
+      ...[isFtp(dev) && note('warn', 'FTP 的帳號密碼和 Telnet 一樣是明文：在線路上側錄就看得到。'),
+        isScp(dev) && note('muted', 'SCP / SFTP 走 SSH：電腦上用 ssh-keygen 做一把金鑰，再用 ssh-copy-id <帳號>@<IP> 把公鑰裝上來，之後登入就不用打密碼。')].filter(Boolean));
     body.append(c2);
   }
   void isTftp;

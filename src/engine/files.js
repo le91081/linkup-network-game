@@ -9,6 +9,7 @@ import { CATALOG } from './model.js';
 import { transact, throughput, connErrno } from './sim.js';
 import { fmtIp } from './ip.js';
 import { ftpCopy, FTP_LINUX_RETX } from './hostftp.js';
+import { MODE_FILE } from './fstree.js';
 
 export const isCiscoOs = (d) => !d.locked && CATALOG[d.model] && CATALOG[d.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(d.kind);
 
@@ -180,6 +181,10 @@ export function transfer(state, devId, o) {
     file = files[o.file];
     if (!file) return fail('No such file or directory', `${srv.name} 上沒有 ${o.file} 這個檔案（有：${Object.keys(files).join('、') || '沒有任何檔案'}）`);
     bytes = file.size;
+  } else if (String(o.file).includes('/') && !String(o.file).startsWith('/')) {
+    // 檔名帶著目錄（backup/r1-confg）：伺服器上要先有那個目錄，TFTP / SCP 不會替你建（/ 開頭的是伺服器自己設好的位置，例如 UCS 的 /backups）
+    const parent = String(o.file).slice(0, String(o.file).lastIndexOf('/'));
+    if (parent && !Object.prototype.hasOwnProperty.call(srv.fileDirs || {}, parent)) return fail('No such file or directory', `${srv.name} 上沒有 ${parent} 這個目錄：先在伺服器上建好（電腦上 sftp 進去 mkdir，或 scp -r 整個目錄傳上去）`);
   }
   // 傳輸要多久：TFTP 一次只送一個區塊（預設 512 位元組），等對方確認才送下一個，所以很慢；FTP 走 TCP，跑得到線路的速度
   const m = throughput(state, res.hops);
@@ -190,7 +195,7 @@ export function transfer(state, devId, o) {
   const rtt = 0.0011 + 0.0006 * l3 + (res.l3.some((x) => state.devices[x.dev].kind === 'internet') ? 0.02 : 0);
   const rate = tftp ? Math.min(line, (o.blksize || 512) / rtt) : Math.min(line * 0.92, WRITE[p] || 50_000_000);
   const secs = Math.max(0.1, bytes / rate);
-  if (o.dir === 'put') files[o.file] = { ...o.put, t: state.clock };
+  if (o.dir === 'put') files[o.file] = { ...o.put, t: state.clock, mode: MODE_FILE }; // tftpd / sshd 收的檔案是 644
   return { ok: true, res, secs, bytes, rate: Math.round(bytes / secs), file, srv, where: m.where };
 }
 

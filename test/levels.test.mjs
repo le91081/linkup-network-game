@@ -13023,9 +13023,9 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
     const good = F.ftpPass(s, c, 'Fw#Upgrade2026'), post = F.ftpPost(s, c), again = F.ftpUser(s, c, 'root');
     ok(good.ok && good.lines.join() === '230 Login successful.' && c.authed && post.lines.join('|') === 'Remote system type is UNIX.|Using binary mode to transfer files.' && !again.ok && again.lines.join() === "530 Can't change to another user.",
       '密碼對了 → 230；接著 tnftp 自己問 SYST / FEAT；登入之後不能再換帳號（530 Can\'t change to another user.）');
-    const pwd = F.ftpSimple(s, c, 'PWD'), cd = F.ftpSimple(s, c, 'CWD', '/tmp'), cd2 = F.ftpSimple(s, c, 'CWD', '/home/netadmin'), up = F.ftpSimple(s, c, 'CDUP'), mk = F.ftpSimple(s, c, 'MKD', 'x'), unk = F.ftpSimple(s, c, 'SITE', 'HELP');
-    ok(pwd.ok && pwd.lines.join() === '257 "/home/netadmin" is the current directory' && !cd.ok && cd.lines.join() === '550 Failed to change directory.' && cd2.ok && !up.ok && !mk.ok && mk.lines.join() === '550 Create directory operation failed.' && unk.lines.join() === '500 Unknown command.',
-      'PWD 是 /home/netadmin；這個模擬的伺服器只有登入之後的那個目錄（CWD /tmp、CDUP、MKD 都是 550）');
+    const pwd = F.ftpSimple(s, c, 'PWD'), cd = F.ftpSimple(s, c, 'CWD', '/tmp'), cd2 = F.ftpSimple(s, c, 'CWD', '/home/netadmin'), up = F.ftpSimple(s, c, 'CDUP'), mk = F.ftpSimple(s, c, 'MKD', 'x'), rd = F.ftpSimple(s, c, 'RMD', 'x'), unk = F.ftpSimple(s, c, 'SITE', 'HELP');
+    ok(pwd.ok && pwd.lines.join() === '257 "/home/netadmin" is the current directory' && !cd.ok && cd.lines.join() === '550 Failed to change directory.' && cd2.ok && !up.ok && mk.ok && mk.lines.join() === '257 "/home/netadmin/x" created' && rd.lines.join() === '250 Remove directory operation successful.' && !srv.fileDirs && unk.lines.join() === '500 Unknown command.',
+      'PWD 是 /home/netadmin；這個模擬的伺服器只有 /home/netadmin 和它底下（CWD /tmp、在登入目錄 CDUP 是 550）；MKD → 257 "…" created，RMD → 250');
 
     // 被動模式（預設）：EPSV → 用戶端連過去 → LIST → 150 → 資料 → 226
     const ls = run(s, c, 'LIST', '');
@@ -13568,6 +13568,139 @@ console.log('\nSSH 的金鑰登入：ssh-keygen 的金鑰與指紋、authorized_
     const c3 = open(s, 'pc1', '192.168.1.1', admin);
     ok(!fg.mgmt.sshPub[1] && fg.mgmt.sshPub[2] === K.pubLine(rsa) && !R.remoteKeyOffer(s, c3.conn, ed).ok && R.remoteKeyOffer(s, c3.conn, rsa).ok && !/ssh-public-key1/.test(fcli('show system admin')), '可以放三把（ssh-public-key1 ~ 3），也收 RSA；unset 之後那一把就不能用了');
     R.remoteClose(s, c3.conn);
+  }
+}
+
+console.log('\n家目錄與伺服器上的子目錄：目錄樹的工具、cd / mkdir 的路徑、scp -r 與 sftp 用的遠端目錄、vsftpd 的 CWD / MKD / RMD / RNFR、TFTP 的目錄');
+{
+  const T = await import('../src/engine/fstree.js');
+  const X = await import('../src/engine/hostxfer.js');
+  const F = await import('../src/engine/hostftp.js');
+  const { transfer } = await import('../src/engine/files.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const level = (id, solved) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); if (solved) lv.solve(st); settle(st); return st; };
+  const withSsh = (st) => { const d = st.devices.srv; if (!d.services.some((x) => x.port === 22)) d.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' }); settle(st); return st; };
+
+  // ── 目錄樹的工具（engine/fstree.js）──
+  {
+    ok(T.walkPath('', 'a/./b//c').join('/') === 'a/b/c' && T.walkPath('a/b', '../c').join('/') === 'a/c' && T.walkPath('a', '../..') === null && T.walkPath('a/b', '..').join('/') === 'a' && T.walkPath('', '.').length === 0,
+      'walkPath：. 與多的斜線算掉、.. 往上一層；走到根的上面是 null');
+    ok(T.parentOf('a/b/c') === 'a/b' && T.parentOf('x') === '' && T.baseOf('a/b/c') === 'c' && T.joinPath('', 'x') === 'x' && T.joinPath('a', 'x') === 'a/x' && T.joinPath('a', '') === 'a', 'parentOf / baseOf / joinPath');
+    const files = { 'r1.cfg': { t: 5 }, 'r2.cfg': { t: 7 }, '.hidden': { t: 1 }, 'backup/old.cfg': { t: 9 }, 'backup/2026/a.cfg': { t: 3 } }, dirs = ['backup', 'backup/2026', 'empty'];
+    const k = T.childrenOf(files, dirs, ''), kb = T.childrenOf(files, dirs, 'backup'), tr = T.treeOf(files, dirs, 'backup');
+    ok(k.dirs.join() === 'backup,empty' && k.files.join() === '.hidden,r1.cfg,r2.cfg' && kb.dirs.join() === '2026' && kb.files.join() === 'old.cfg' && tr.dirs.join() === '2026' && tr.files.join() === '2026/a.cfg,old.cfg'
+      && T.isEmptyDir(files, dirs, 'empty') && !T.isEmptyDir(files, dirs, 'backup'), 'childrenOf 只看那一層（目錄與檔案分開、照名稱排）；treeOf 是底下每一層；isEmptyDir');
+    const g = T.globMatcher('r?.cfg'), star = T.globMatcher('*'), cls = T.globMatcher('r[!2].cfg'), dot = T.globMatcher('.*');
+    ok(g('r1.cfg') && !g('r10.cfg') && star('r1.cfg') && !star('.hidden') && dot('.hidden') && cls('r1.cfg') && !cls('r2.cfg') && T.globMatcher('[a-c]x')('bx') && !T.globMatcher('a.c')('abc') && T.hasGlob('*.cfg') && !T.hasGlob('r1.cfg'),
+      '萬用字元：? 一個字、* 任意、[!2] 之外、[a-c] 範圍；. 開頭的名稱要樣式也是 . 開頭；. 不是萬用字元');
+    const gl = T.globIn(files, dirs, '', '*');
+    ok(gl.map((x) => x.name + (x.dir ? '/' : '')).join() === 'backup/,empty/,r1.cfg,r2.cfg' && T.globIn(files, dirs, 'backup', '*.cfg').map((x) => x.path).join() === 'backup/old.cfg', 'globIn：目錄和檔案一起照名稱排，path 是從根算的路徑');
+    ok(T.dirStamp(files, { backup: 2, 'backup/2026': 4 }, 'backup') === 9 && T.dirStamp(files, { backup: 2, 'backup/2026': 4 }, 'backup/2026') === 4 && T.dirStamp(files, {}, 'empty') === -1 && T.dirStamp(files, { backup: 2 }, '') === 7,
+      'dirStamp：目錄的時間是建立的時間與直接放在裡面的東西（檔案、子目錄）裡最新的那一個；根看的是根底下那一層');
+    const fs2 = { 'a.cfg': { n: 1 }, 'b.cfg': { n: 2 }, 'd/x.cfg': { n: 3 }, 'd/e/y.cfg': { n: 4 } }, made = { d: 1, 'd/e': 2, z: 3 };
+    const m1 = T.movePath(fs2, made, 'a.cfg', 'b.cfg'), m2 = T.movePath(fs2, made, 'd', 'z/d2'), m3 = T.movePath(fs2, made, 'z', 'z/d2/in'), m4 = T.movePath(fs2, made, 'nope', 'x'), m5 = T.movePath(fs2, made, 'b.cfg', 'q/b.cfg'), m6 = T.movePath(fs2, made, 'b.cfg', 'z');
+    ok(m1.ok && fs2['b.cfg'].n === 1 && !fs2['a.cfg'] && m2.ok && m2.dir && fs2['z/d2/x.cfg'].n === 3 && fs2['z/d2/e/y.cfg'].n === 4 && made['z/d2'] === 1 && made['z/d2/e'] === 2 && !made.d && !fs2['d/x.cfg']
+      && !m3.ok && m3.err === 'invalid' && m4.err === 'nofile' && m5.err === 'noparent' && m6.err === 'exists',
+      'movePath（rename(2)）：檔案可以蓋掉同名的檔案；目錄搬走裡面跟著走；搬到自己裡面、沒有這個東西、上一層不存在、目的是目錄都不行');
+  }
+
+  // ── 本機的家目錄：路徑、mkdir、刪掉、列出 ──
+  {
+    const st = { clock: 50, dyn: {} }, d = { id: 'pc', home: { 'Documents/a.cfg': { size: 3, t: 1 } } };
+    const o = (cwd) => ({ cwd, dirs: X.homeDirSet(d) });
+    ok(X.homeMkdir(st, d, 'lab/net', false).err === 'noparent' && X.homeMkdir(st, d, 'lab/net', true).ok && d.homeDirs.lab === 50 && d.homeDirs['lab/net'] === 50 && X.homeMkdir(st, d, 'lab', false).err === 'exists'
+      && X.homeMkdir(st, d, 'lab', true).ok && X.homeMkdir(st, d, 'Documents/a.cfg/x', true).err === 'notdir' && X.homeMkdir(st, d, 'Documents/a.cfg', false).file,
+      'mkdir：上一層沒有是 noparent，-p 一起做；已經有了是 exists（-p 不算錯）；路上有檔案是 notdir');
+    const p1 = X.homePath('user', 'net', o('lab')), p2 = X.homePath('user', '../../Documents/a.cfg', o('lab/net')), p3 = X.homePath('user', '~/lab/', o('Documents')), p4 = X.homePath('user', '/home/user/lab/net/x.cfg', o('')), p5 = X.homePath('user', '../../..', o('lab')), p6 = X.homePath('user', 'nodir/x', o('')), p7 = X.homePath('user', '/etc/hosts', o(''));
+    ok(p1.ok && p1.dir === 'lab/net' && !p1.name && p2.ok && p2.key === 'Documents/a.cfg' && p2.name === 'a.cfg' && p3.ok && p3.dir === 'lab' && p4.ok && p4.key === 'lab/net/x.cfg' && p4.dir === 'lab/net'
+      && !p5.ok && p5.why === 'outside' && !p6.ok && p6.why === 'nodir' && !p7.ok && p7.why === 'outside',
+      'homePath：相對路徑從現在所在的目錄算（..、~、/home/user/… 都可以）；走到家目錄上面或 /etc 是 outside；上一層不存在是 nodir');
+    ok(X.homeKids(d, '').dirs.join() === '.ssh,Desktop,Documents,Downloads,lab' && X.homeTree(d, 'lab').dirs.join() === 'net' && X.homeGlob(d, 'Documents', '*.cfg').map((y) => y.path).join() === 'Documents/a.cfg' && X.isFixedDir('Desktop') && !X.isFixedDir('lab'),
+      '本來就有的 .ssh、Desktop / Documents / Downloads 加上 mkdir 做的目錄；homeGlob 在一個目錄裡比對');
+    d.home['lab/net/r1.cfg'] = { size: 1, t: 2 };
+    ok(X.homeRmTree(d, 'lab') === 1 && !d.homeDirs && !d.home['lab/net/r1.cfg'] && d.home['Documents/a.cfg'], 'rm -r：目錄連同裡面的檔案一起刪（d.homeDirs 空了就拿掉）');
+  }
+
+  // ── 檔案伺服器上的目錄（sftp 的 mkdir / cd / ls / rename / rmdir，scp -r 用的 sshTree / sshGlob）──
+  {
+    const st = withSsh(level('l143', false)), srv = st.devices.srv, c = X.sshOpen(st, 'pc1', parseIp('10.10.99.30'), 'netadmin');
+    ok(c.ok && c.conn.files, 'sshOpen 連到檔案伺服器（l143 的 srv，加上 SCP / SFTP）');
+    const cn = c.conn, IMG = 'cat9k_iosxe.17.12.04.SPA.bin';
+    const mk = X.sshMkdir(st, cn, 'cfgs', ''), mk2 = X.sshMkdir(st, cn, 'cfgs', ''), mk3 = X.sshMkdir(st, cn, 'x/y', ''), mk4 = X.sshMkdir(st, cn, 'r1', 'cfgs'), mk5 = X.sshMkdir(st, cn, IMG, '');
+    ok(mk.ok && srv.fileDirs.cfgs != null && mk2.err === 'exists' && mk3.err === 'noparent' && mk4.ok && srv.fileDirs['cfgs/r1'] != null && mk5.err === 'exists', 'sshMkdir：已經有了、上一層不存在都失敗；cwd 是 sftp 現在所在的目錄（相對於登入目錄）');
+    const s1 = X.sshStat(st, cn, 'cfgs', ''), s2 = X.sshStat(st, cn, '../r1', 'cfgs/r1'), s3 = X.sshStat(st, cn, 'new.cfg', 'cfgs'), s4 = X.sshStat(st, cn, 'nope/x', ''), s5 = X.sshStat(st, cn, '/home/netadmin/cfgs/r1/', ''), s6 = X.sshStat(st, cn, '..', '');
+    ok(s1.kind === 'dir' && s1.path === 'cfgs' && s2.kind === 'dir' && s2.path === 'cfgs/r1' && s3.kind === 'none' && s3.path === 'cfgs/new.cfg' && s4.kind === 'bad' && s5.kind === 'dir' && s5.path === 'cfgs/r1' && s6.kind === 'bad',
+      'sshStat：dir / file / none（可以建在這裡）/ bad（上一層不存在、或在 /home/netadmin 外面）');
+    const file = { size: 2048, md5: 'q', kind: 'config', lines: ['hostname R1'] };
+    const up = X.sshXfer(st, cn, { dir: 'put', path: 'cfgs/r1', file, base: 'r1.cfg' }), up2 = X.sshXfer(st, cn, { dir: 'put', path: 'b.cfg', cwd: 'cfgs', file, base: 'x' }), up3 = X.sshXfer(st, cn, { dir: 'put', path: 'cfgs', file, base: 'r1' }), up4 = X.sshXfer(st, cn, { dir: 'put', path: 'nope/x.cfg', file, base: 'x' });
+    ok(up.ok && up.name === 'r1.cfg' && up.rpath === 'cfgs/r1/r1.cfg' && srv.files['cfgs/r1/r1.cfg'] && up2.ok && srv.files['cfgs/b.cfg'] && !up3.ok && up3.err === 'isdir' && !up4.ok && up4.err === 'nofile',
+      'sshXfer 上傳：目的是目錄就放進去（檔名照本機的）；cwd 之下的相對路徑；目的是一個目錄的名字（cfgs/r1）不能被檔案蓋掉；上一層不存在');
+    const dn = X.sshXfer(st, cn, { dir: 'get', path: 'r1/r1.cfg', cwd: 'cfgs' }), dd = X.sshXfer(st, cn, { dir: 'get', path: 'cfgs' });
+    ok(dn.ok && dn.name === 'r1.cfg' && dn.file.lines[0] === 'hostname R1' && !dd.ok && dd.err === 'notfile', 'sshXfer 下載：子目錄裡的檔案（name 是不含目錄的檔名）；目錄不能直接下載（notfile）');
+    const l0 = X.sshList(st, cn, '', ''), l1 = X.sshList(st, cn, 'cfgs', ''), l2 = X.sshList(st, cn, 'r1/r1.cfg', 'cfgs');
+    ok(l0.ok && l0.rows.map((r) => r.name + (r.dir ? '/' : '')).join() === `${IMG},cfgs/` && l1.rows.map((r) => r.name).join() === 'b.cfg,r1' && l1.rows.find((r) => r.name === 'r1').size === 4096 && l2.one && l2.rows[0].size === 2048,
+      'sshList：目錄也是一行（4096、照名稱和檔案排在一起）；路徑是檔案的話只有那一行');
+    const tr = X.sshTree(st, cn, 'cfgs', ''), gl = X.sshGlob(st, cn, 'cfgs/*.cfg', ''), gl2 = X.sshGlob(st, cn, '*', 'cfgs'), gl0 = X.sshGlob(st, cn, 'zz*', ''), gn = X.sshGlob(st, cn, 'cfgs', '');
+    ok(tr.ok && tr.root === 'cfgs' && tr.dirs.join() === 'r1' && tr.files.map((f) => `${f.rel}:${f.size}`).join() === 'b.cfg:2048,r1/r1.cfg:2048' && gl.map((y) => y.shown).join() === 'cfgs/b.cfg' && gl[0].path === 'cfgs/b.cfg'
+      && gl2.map((y) => y.name + (y.dir ? '/' : '')).join() === 'b.cfg,r1/' && gl0.length === 0 && gn === null,
+      'sshTree（scp -r 下載整個目錄）：底下每一層的目錄與檔案；sshGlob：shown 照使用者的寫法、path 從登入目錄算；沒有萬用字元回傳 null');
+    const rn = X.sshRename(st, cn, 'cfgs/r1', 'moved', ''), rn2 = X.sshRename(st, cn, 'moved', 'moved/in', ''), rn3 = X.sshRename(st, cn, 'cfgs/b.cfg', 'cfgs', ''), rn4 = X.sshRename(st, cn, 'b.cfg', 'b2.cfg', 'cfgs');
+    ok(rn.ok && rn.dir && srv.files['moved/r1.cfg'] && srv.fileDirs.moved != null && !srv.fileDirs['cfgs/r1'] && !rn2.ok && rn2.err === 'invalid' && rn3.err === 'exists' && rn4.ok && srv.files['cfgs/b2.cfg'] && !srv.files['cfgs/b.cfg'],
+      'sshRename：目錄搬走裡面跟著走；搬到自己裡面不行；目的是目錄不行；cwd 之下的相對路徑');
+    const rd = X.sshRmdir(st, cn, 'moved', ''), rm = X.sshRemove(st, cn, 'moved', ''), rm2 = X.sshRemove(st, cn, 'moved/r1.cfg', ''), rd2 = X.sshRmdir(st, cn, 'moved', ''), rd3 = X.sshRmdir(st, cn, 'nope', ''), rd4 = X.sshRmdir(st, cn, 'cfgs/b2.cfg', '');
+    ok(rd.err === 'notempty' && rm.err === 'isdir' && rm2.ok && rd2.ok && srv.fileDirs.moved == null && rd3.err === 'nofile' && rd4.err === 'notdir', 'sshRmdir 只能刪空的目錄；sshRemove 不刪目錄（isdir）');
+    const dev = { ...cn, files: false, to: 'core' }, fl = X.sshGlob(st, dev, 'flash:*.bin', ''), fl2 = X.sshGlob(st, dev, '*.conf', '');
+    ok(X.sshMkdir(st, dev, 'x', '').err === 'denied' && X.sshTree(st, dev, '', '').ok === false && fl.length > 0 && fl.every((y) => y.shown === 'flash:' + y.name && /\.bin$/.test(y.name)) && fl2.length > 0 && fl2.every((y) => y.shown === y.name && /\.conf$/.test(y.name)),
+      '網路設備的 flash 沒有子目錄：mkdir 不行、scp -r 拿不到目錄樹；萬用字元前面的 flash: 照打的寫法留著');
+  }
+
+  // ── vsftpd：CWD / CDUP / PWD / MKD / RMD / RNFR / RNTO / LIST / NLST / RETR / STOR 的路徑 ──
+  {
+    const st = level('l143', false), srv = st.devices.srv, o = F.ftpOpen(st, 'pc1', parseIp('10.10.99.30')), c = o.conn;
+    F.ftpUser(st, c, 'netadmin'); F.ftpPass(st, c, 'Fw#Upgrade2026');
+    const S = (v, a) => F.ftpSimple(st, c, v, a).lines.join('|');
+    ok(S('MKD', 'cfgs') === '257 "/home/netadmin/cfgs" created' && S('MKD', 'cfgs') === '550 Create directory operation failed.' && S('MKD', 'a/b') === '550 Create directory operation failed.' && S('CWD', 'cfgs') === '250 Directory successfully changed.'
+      && c.cwd === 'cfgs' && S('PWD') === '257 "/home/netadmin/cfgs" is the current directory' && S('MKD', '../cfgs/r1') === '257 "/home/netadmin/cfgs/../cfgs/r1" created' && srv.fileDirs['cfgs/r1'] != null,
+      'MKD → 257 "絕對路徑" created（不是 / 開頭的接在現在的目錄後面，照打的寫法）；已經有了、上一層不存在 550；CWD 進去之後 PWD 跟著變');
+    const run = (cmd, path, file) => {
+      const op = { cmd, path, file, type: 'I' };
+      F.ftpPrep(st, c, op);
+      const pv = F.ftpPasv(st, c, true), dc = F.ftpPasvConnect(st, c, pv), cm = F.ftpCommand(st, c, op, { data: dc.data });
+      if (!cm.ok) return { cm };
+      const x = F.ftpTransfer(st, c, dc.data, op, cm);
+      if (x.secs) advance(st, x.secs);
+      return { cm, x, fin: F.ftpFinish(st, c, dc.data, op, x) };
+    };
+    const put = run('STOR', 'r1/a.cfg', { size: 1000, md5: 'a', kind: 'config', lines: ['!'] }), put2 = run('STOR', 'nope/a.cfg', { size: 1, md5: 'b', kind: 'other' }), put3 = run('STOR', 'r1', { size: 1, md5: 'b', kind: 'other' });
+    ok(put.fin.ok && srv.files['cfgs/r1/a.cfg'] && srv.files['cfgs/r1/a.cfg'].size === 1000 && put2.cm.lines.join() === '553 Could not create file.' && /上一層目錄/.test(put2.cm.reason) && put3.cm.lines.join() === '553 Could not create file.',
+      'STOR 照現在的目錄放（cfgs/r1/a.cfg）；上一層不存在、目的是目錄都是 553 Could not create file.');
+    const ls = run('LIST', ''), ls2 = run('LIST', 'r1'), nl = run('NLST', 'r1'), nl2 = run('NLST', ''), lsg = run('LIST', 'r1/*.cfg'), ls3 = run('LIST', 'r1/a.cfg');
+    ok(ls.x.rows.length === 1 && /^drwxr-xr-x {4}2 1000 {5}1000 {9}4096 [A-Z][a-z]{2} \d\d \d\d:\d\d r1$/.test(ls.x.rows[0]) && ls2.x.rows.length === 1 && / a\.cfg$/.test(ls2.x.rows[0]) && nl.x.rows.join() === 'r1/a.cfg' && nl2.x.rows.join() === 'r1'
+      && lsg.x.rows.length === 1 && ls3.x.rows.length === 1 && / a\.cfg$/.test(ls3.x.rows[0]),
+      'LIST：現在的目錄（目錄的那一行是 drwxr-xr-x、4096）；LIST r1 列它裡面；NLST r1 的名稱前面接上 r1/（vsftpd 是這樣）；萬用字元與單一檔案');
+    const get = run('RETR', 'r1/a.cfg'), get2 = run('RETR', 'r1');
+    ok(get.fin.ok && get.x.lines.join() === '150 Opening BINARY mode data connection for r1/a.cfg (1000 bytes).' && get.x.file.size === 1000 && get2.cm.lines.join() === '550 Failed to open file.' && /是目錄/.test(get2.cm.reason),
+      'RETR 子目錄裡的檔案：150 那一行照打的寫法；目錄不能 RETR（550）');
+    ok(S('RNFR', 'r1') === '350 Ready for RNTO.' && S('RNTO', '/home/netadmin/r1x') === '250 Rename successful.' && srv.files['r1x/a.cfg'] && srv.fileDirs.r1x != null && !srv.fileDirs['cfgs/r1']
+      && S('RNFR', '../r1x/a.cfg') === '350 Ready for RNTO.' && S('RNTO', 'nope/a.cfg') === '550 Rename failed.' && S('RNFR', 'zz') === '550 RNFR command failed.',
+      'RNFR / RNTO：目錄也可以搬（裡面跟著走）；目的的上一層不存在 550 Rename failed.');
+    ok(S('CDUP') === '250 Directory successfully changed.' && c.cwd === '' && S('CDUP') === '550 Failed to change directory.' && S('RMD', 'r1x') === '550 Remove directory operation failed.' && S('DELE', 'r1x') === '550 Delete operation failed.'
+      && S('DELE', 'r1x/a.cfg') === '250 Delete operation successful.' && S('RMD', 'r1x') === '250 Remove directory operation successful.' && S('CWD', 'r1x') === '550 Failed to change directory.' && S('CWD', '/tmp') === '550 Failed to change directory.',
+      'CDUP 回到上一層（登入目錄再往上這個模擬沒有）；RMD 只刪空的目錄、DELE 不刪目錄');
+    const t = F.ftpOpen(st, 'pc1', parseIp('10.10.99.30')).conn || {};
+    ok(t.cwd === '', '新的控制連線從登入目錄開始');
+  }
+
+  // ── TFTP / 設備的 copy：檔名帶著目錄 ──
+  {
+    const st = level('l143', true), srv = st.devices.srv;
+    const cfg = { size: 900, md5: 'c', kind: 'config', lines: ['hostname X'] };
+    const a = transfer(st, 'core', { proto: 'tftp', server: parseIp('10.10.99.30'), file: 'backup/core.cfg', dir: 'put', bytes: 900, put: cfg });
+    srv.fileDirs = { backup: 0 };
+    const b = transfer(st, 'core', { proto: 'tftp', server: parseIp('10.10.99.30'), file: 'backup/core.cfg', dir: 'put', bytes: 900, put: cfg });
+    const c = transfer(st, 'core', { proto: 'tftp', server: parseIp('10.10.99.30'), file: '/srv/abs.cfg', dir: 'put', bytes: 900, put: cfg });
+    ok(!a.ok && a.err === 'No such file or directory' && /backup 這個目錄/.test(a.reason) && b.ok && srv.files['backup/core.cfg'] && c.ok,
+      '設備往伺服器放 backup/core.cfg：伺服器上沒有 backup 這個目錄就失敗（TFTP / SCP 不會替你建），有了就放進去；/ 開頭的是伺服器自己設好的位置（例如 UCS 的 /backups）照舊');
   }
 }
 

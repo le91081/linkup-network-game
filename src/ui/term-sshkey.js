@@ -4,7 +4,7 @@
 import { fmtIp } from '../engine/ip.js';
 import { connErrno, CONN_ERR } from '../engine/sim.js';
 import { remoteLogin, remoteClose, remoteKeyOffer, remoteKeyLogin, remoteInstallKeys, sshMethods } from '../engine/remote.js';
-import { homeFiles, homePath, sshOpen, isBuiltin } from '../engine/hostxfer.js';
+import { homeFiles, sshOpen, isBuiltin } from '../engine/hostxfer.js';
 import { KEYGEN_TYPES, keygenSpec, sshKeygen, sshRekey, sshIdentities, keyOfFile, keyLabel, fpSha256, fpMd5, randomart, pubLine } from '../engine/sshkeys.js';
 
 const ME = '/usr/bin/ssh-copy-id';
@@ -84,7 +84,7 @@ export function sshKeyTool(env, t) {
   /** 這台電腦的 known_hosts：{ IP: 指紋 } */
   const known = () => ((app.knownHosts ||= {})[dev().id] ||= {});
   /** ~/.ssh 這個目錄有沒有東西（第一次用 ssh / ssh-keygen 的時候才會建立） */
-  const sshDir = () => Object.keys(dev().home || {}).some((k) => k.startsWith('.ssh/')) || Object.keys(known()).length > 0;
+  const sshDir = () => Object.keys(dev().home || {}).some((k) => k.startsWith('.ssh/')) || Object.keys(known()).length > 0 || Object.keys(dev().homeDirs || {}).some((k) => k === '.ssh' || k.startsWith('.ssh/'));
   const dbg = (S, text) => { if (S.auth && S.auth.verbose) print('debug1: ' + text, 'dim'); };
 
   // ───────────────────────── 主機金鑰（known_hosts） ─────────────────────────
@@ -116,7 +116,7 @@ export function sshKeyTool(env, t) {
     print(`The authenticity of host '${S.host} (${S.ip})' can't be established.`);
     print(`${S.ktype} key fingerprint is ${S.key}.`);
     print('This key is not known by any other names.');
-    print('Are you sure you want to continue connecting (yes/no/[fingerprint])?');
+    // 「Are you sure …?」是提示字元本身：回答打在同一行（hostPrompt）
     return 'ask';
   }
   function remember(S) {
@@ -126,13 +126,13 @@ export function sshKeyTool(env, t) {
   /** 使用者對「要不要繼續連」的回答：'ok'、'no'（已經印了 Host key verification failed.）、'again'（看不懂，再問一次） */
   function hostAnswer(S, line) {
     const a = line.trim();
-    print(`${S.again ? "Please type 'yes', 'no' or the fingerprint:" : '(yes/no/[fingerprint])?'} ${line}`, 'cmd');
+    print(`${hostPrompt(S)} ${line}`, 'cmd');
     if (/^yes$/i.test(a) || a === S.key) { remember(S); return 'ok'; }
     if (/^no$/i.test(a)) { print('Host key verification failed.', 'bad'); return 'no'; }
     S.again = true;
     return 'again';
   }
-  const hostPrompt = (S) => (S.again ? "Please type 'yes', 'no' or the fingerprint:" : '(yes/no/[fingerprint])?');
+  function hostPrompt(S) { return S.again ? "Please type 'yes', 'no' or the fingerprint:" : 'Are you sure you want to continue connecting (yes/no/[fingerprint])?'; }
 
   // ───────────────────────── 公開金鑰驗證 ─────────────────────────
 
@@ -150,7 +150,7 @@ export function sshKeyTool(env, t) {
   function auth(S) {
     const s = st(), d = dev(), o = S.auth || {}, ka = (S.ka ||= { k: 0, list: null, tries: 0, turned: [], locked: [] });
     if (!ka.list) {
-      const ids = (o.ids || []).map((p) => { const h = homePath(USER, p); return h.ok && h.name ? h.key : null; });
+      const ids = (o.ids || []).map((p) => { const h = t.hp(p); return h.ok && h.name ? h.key : null; });
       const got = sshIdentities(homeFiles(d), ids);
       (o.ids || []).forEach((p, n) => {
         if (ids[n] == null || got.missing.includes(ids[n])) print(`Warning: Identity file ${tilde(p)} not accessible: No such file or directory.`);
@@ -234,14 +234,14 @@ export function sshKeyTool(env, t) {
   // ───────────────────────── ssh-keygen ─────────────────────────
 
   /** 使用者打的路徑 → 家目錄裡的鍵；不在家目錄裡（或指到目錄）回傳 null */
-  const keyAt = (p) => { const h = homePath(USER, p); return h.ok && h.name ? h.key : null; };
+  const keyAt = (p) => { const h = t.hp(p); return h.ok && h.name ? h.key : null; };
   const defPath = (kind) => `${HOME}/.ssh/${KEYGEN_TYPES[kind].file}`;
   /** 預設的金鑰檔：ed25519 的那一個，沒有的話找 ~/.ssh 裡第一把私鑰 */
   const firstKey = () => { const f = homeFiles(dev()); return ['id_ed25519', 'id_ecdsa', 'id_rsa'].map((n) => '.ssh/' + n).find((k) => f[k]) || '.ssh/id_ed25519'; };
 
   /** 讀一個金鑰檔（私鑰或公鑰）。找不到 / 不是金鑰：印 ssh-keygen 的錯誤訊息，回傳 null */
   function loadKey(p, forPriv) {
-    const h = homePath(USER, p), f = h.ok && h.name ? homeFiles(dev())[h.key] : null;
+    const h = t.hp(p), f = h.ok && h.name ? homeFiles(dev())[h.key] : null;
     if (!f) { print(`ssh-keygen: ${p}: No such file or directory`, 'bad'); return null; }
     const k = keyOfFile(f);
     if (!k || (forPriv && f.kind !== 'sshkey')) { print(forPriv ? `Load key "${p}": error in libcrypto` : `${p} is not a public key file.`, 'bad'); return null; }
@@ -335,7 +335,7 @@ export function sshKeyTool(env, t) {
       first();
     };
     const place = (shown) => {
-      const h = homePath(USER, shown), key = h.ok && h.name ? h.key : null;
+      const h = t.hp(shown), key = h.ok && h.name ? h.key : null;
       if (!key || isBuiltin(key) || isBuiltin(key + '.pub')) { print(`Saving key "${shown}" failed: ${!h.ok && h.why === 'nodir' ? 'No such file or directory' : h.ok && !h.name ? 'Is a directory' : 'Permission denied'}`, 'bad'); if (!h.ok && h.why === 'outside') hint('這個模擬裡只能放在家目錄和它底下的 .ssh、Desktop、Documents、Downloads'); return; }
       if (key.startsWith('.ssh/') && !sshDir()) print(`Created directory '${HOME}/.ssh'.`);
       if (!homeFiles(d)[key]) { phrases(shown, key); return; }

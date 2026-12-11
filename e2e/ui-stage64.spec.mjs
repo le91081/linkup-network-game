@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP。兩種螢幕大小都跑
+// 家目錄的子目錄（cd、scp -r、sftp / ftp 的目錄指令）、MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -1590,4 +1590,75 @@ test('SSH 的金鑰登入：ssh-keygen 的問答與 randomart、ssh-copy-id 把�
   await typeCmd(page, 'ssh-keygen -R 10.10.99.1');
   await expect(out(page)).toContainText('/home/user/.ssh/known_hosts updated.');
   expect(await scan(page, '#panel', 'PC・終端機（金鑰登入 IOS）')).toEqual([]);
+});
+
+test('家目錄的子目錄：mkdir -p、cd 之後提示字元跟著變、ls -l 的欄寬；scp -r 整個目錄傳上去，sftp 的 cd / mkdir / rename / get -R，ftp 的 cd / mkdir / mget 的確認；伺服器的「檔案」分頁列出目錄', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143');
+  await page.evaluate(() => {
+    const app = window.linkup, d = app.state.devices.srv;
+    if (!d.services.some((x) => x.port === 22)) d.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    app.changed();
+  });
+  await pick(page, 'pc1', '終端機');
+  const prompt = page.locator('#panel .term-line');
+  // 本機：建目錄、進去、複製檔案；提示字元是現在所在的目錄
+  await typeCmd(page, 'mkdir lab/r1');
+  await expect(out(page)).toContainText("mkdir: cannot create directory 'lab/r1': No such file or directory");
+  await typeCmd(page, 'mkdir -p lab/r1', 'cd lab/r1', 'cp ~/corp-root-ca.crt a.crt', 'cp a.crt b.crt', 'ls -l');
+  await expect(prompt).toContainText(':~/lab/r1$');
+  await expect(out(page)).toContainText('-rw-rw-r-- 1 user user 1338 ');
+  await typeCmd(page, 'cd ..', 'ls -l');
+  await expect(prompt).toContainText(':~/lab$');
+  await expect(out(page)).toContainText(/drwxrwxr-x 2 user user 4096 .* r1/);
+  // scp 沒有 -r 不傳目錄；-r 一個一個檔案傳上去（主機金鑰的問題是提示字元本身，回答打在同一行）
+  await typeCmd(page, 'scp r1 netadmin@10.10.99.30:');
+  await expect(prompt).toContainText('Are you sure you want to continue connecting (yes/no/[fingerprint])?');
+  await typeCmd(page, 'yes', 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText('Are you sure you want to continue connecting (yes/no/[fingerprint])? yes');
+  await expect(out(page)).toContainText('scp: local "r1" is not a regular file');
+  await expect(out(page)).toContainText('scp: failed to upload file r1 to .');
+  await typeCmd(page, 'clear', 'scp -r r1 netadmin@10.10.99.30:', 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText(/b[.]c[a-z]* +100% 1338 /); // 面板窄的時候檔名被截短
+  // sftp：伺服器上的目錄
+  await typeCmd(page, 'clear', 'sftp netadmin@10.10.99.30', 'Fw#Upgrade2026');
+  await expect(prompt).toContainText('sftp>');
+  await typeCmd(page, 'cd r1', 'pwd', 'mkdir old', 'mkdir old', 'rename a.crt old/a.crt', 'ls -l');
+  await expect(out(page)).toContainText('Remote working directory: /home/netadmin/r1');
+  await expect(out(page)).toContainText('remote mkdir "/home/netadmin/r1/old": Failure');
+  await expect(out(page)).toContainText(/-rw-r--r-- +1 netadmin netadmin +1338 .* b[.]crt/);
+  await expect(out(page)).toContainText(/drwxr-xr-x +2 netadmin netadmin +4096 .* old/);
+  await typeCmd(page, 'get old', 'get -R old', 'rmdir old', 'lls');
+  await expect(out(page)).toContainText('download /home/netadmin/r1/old/: not a regular file');
+  await expect(out(page)).toContainText('Fetching /home/netadmin/r1/old/ to old');
+  await expect(out(page)).toContainText('Retrieving /home/netadmin/r1/old');
+  await expect(out(page)).toContainText('remote rmdir "/home/netadmin/r1/old": Failure');
+  await expect(out(page)).toContainText('sftp> llsold  r1');
+  await typeCmd(page, 'bye');
+  await expect(prompt).toContainText(':~/lab$');
+  // ftp：CWD / PWD / MKD 與 mget 的確認（? 列出選項、y 抓這一個）
+  await typeCmd(page, 'clear', 'ftp 10.10.99.30', 'netadmin', 'Fw#Upgrade2026', 'cd r1', 'pwd', 'mkdir logs');
+  await expect(out(page)).toContainText('250 Directory successfully changed.');
+  await expect(out(page)).toContainText('Remote directory: /home/netadmin/r1');
+  await expect(out(page)).toContainText('257 "/home/netadmin/r1/logs" created');
+  await typeCmd(page, 'ls');
+  await expect(out(page)).toContainText(/drwxr-xr-x +2 1000 +1000 +4096 .* logs/);
+  await expect(out(page)).toContainText(/-rw-r--r-- +1 1000 +1000 +1338 .* b[.]crt/);
+  await typeCmd(page, 'mget *.crt');
+  await expect(prompt).toContainText('mget b.crt [anpqy?]?');
+  await typeCmd(page, '?');
+  await expect(out(page)).toContainText("a  answer `yes' for the duration of mget");
+  await typeCmd(page, 'y');
+  await expect(out(page)).toContainText('1338 bytes received in');
+  await typeCmd(page, 'cdup', 'cdup');
+  await expect(out(page)).toContainText('550 Failed to change directory.');
+  await typeCmd(page, 'bye', 'ls');
+  await expect(out(page)).toContainText('$ lsb.crt  old  r1');
+  expect(await scan(page, '#panel', 'PC・終端機（子目錄）')).toEqual([]);
+  // 伺服器的「檔案」分頁：目錄是一行，後面是裡面有幾個檔案
+  await pick(page, 'srv', '檔案');
+  await expect(page.locator('#panel')).toContainText('r1/');
+  await expect(page.locator('#panel')).toContainText('目錄 · 1 個檔案');
+  await expect(page.locator('#panel')).toContainText('r1/logs/');
+  expect(await scan(page, '#panel', '伺服器・檔案（目錄）')).toEqual([]);
 });

@@ -98,7 +98,8 @@ export function buildTerminal(ctx, body) {
   // 電腦與伺服器都是 Linux：提示字元是「使用者@主機名稱:~$」
   const HOST = dev.git ? 'backup' : dev.name.replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || (dev.ansible ? 'ansible' : dev.id.replace(/[^\w-]+/g, '-').toLowerCase());
   const USER = dev.git || dev.ansible || dev.tf ? 'netops' : dev.docker ? 'admin' : 'user';
-  const PS = dev.git ? 'netops@backup:~/network-configs$' : `${USER}@${HOST}:~$`;
+  // cd 之後跟著變：user@pc:~/Documents$
+  const PS = () => (dev.git ? 'netops@backup:~/network-configs$' : `${USER}@${HOST}:${xfer.where()}$`);
   const logs = (app.termLog[dev.id] ||= [{ t: `${dev.name} 終端機 — 輸入 help 查看指令`, c: 'dim' }]);
   const hist = (app.termHist[dev.id] ||= []);
   let hi = hist.length;
@@ -393,7 +394,7 @@ export function buildTerminal(ctx, body) {
     if (xfer.active()) { const r = await xfer.input(line); draw(); if (r === false) return false; return; }
     // terraform apply 在等 yes / no
     if (dev.tf && (app.tfAsk || {})[dev.id]) { tfAnswer(app, dev, line, print); ctx.commit(false); draw(); return; }
-    if (!chained) print(PS + ' ' + line, 'cmd');
+    if (!chained) print(PS() + ' ' + line, 'cmd');
     // a && b：前一個做完再做下一個（前一個被 Ctrl+C 打斷，後面的就不做了）
     if (!chained && /\s&&\s/.test(line)) { for (const part of line.split(/\s&&\s/)) if (part.trim() && (await run(part.trim(), true)) === false) break; return; }
     const parts = line.trim().split(/\s+/);
@@ -1680,7 +1681,7 @@ export function buildTerminal(ctx, body) {
       if (jobOf(app, dev.id)) { e.preventDefault(); jobStop(app, dev.id); draw(); return; }
       // scp / sftp 在問密碼：中斷連線；sftp> / tftp>：丟掉這一行
       if (xfer.active() && !picked) { e.preventDefault(); xfer.ctrlC(input.value); input.value = ''; draw(); return; }
-      if (!picked) { e.preventDefault(); print(`${PS} ${input.value}^C`, 'cmd'); input.value = ''; draw(); return; }
+      if (!picked) { e.preventDefault(); print(`${PS()} ${input.value}^C`, 'cmd'); input.value = ''; draw(); return; }
     }
     if (escLine(e, input)) return;
     const r = remote();
@@ -1720,7 +1721,7 @@ export function buildTerminal(ctx, body) {
     hi = hist.length;
     input.value = last;
   });
-  const promptEl = h('span', { class: 'prompt', text: PS });
+  const promptEl = h('span', { class: 'prompt', text: PS() });
   const term = h('div', { class: 'term', onclick: () => input.focus() }, out, h('div', { class: 'term-line' }, promptEl, input));
   // 提示字元跟著目前的狀態變：本機、等待輸入密碼，或已經登入對方的命令列
   drawPrompt = () => {
@@ -1728,7 +1729,7 @@ export function buildTerminal(ctx, body) {
     const sec = !!(r && r.sess && r.sess.pending && r.sess.pending.secret);
     const busy = !r && !!jobOf(app, dev.id); // 指令還在跑：沒有提示字元
     const x = r ? null : xfer.active(); // scp / sftp / tftp 在等輸入
-    promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS) : r.stage === 'key' ? xfer.keys.hostPrompt(r.ks) : r.stage === 'phrase' ? r.ks.ask : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess ? r.sess.prompt() : ''; // 還在驗證（試金鑰）的時候沒有提示字元
+    promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS()) : r.stage === 'key' ? xfer.keys.hostPrompt(r.ks) : r.stage === 'phrase' ? r.ks.ask : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess ? r.sess.prompt() : ''; // 還在驗證（試金鑰）的時候沒有提示字元
     input.type =(r && (r.stage === 'pass' || r.stage === 'phrase' || sec)) || (x && xfer.secret()) ? 'password' : 'text';
     input.placeholder = busy ? 'Ctrl+C 停止' : r || x ? '' : 'ping 192.168.1.1';
   };
