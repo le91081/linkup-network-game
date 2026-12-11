@@ -603,7 +603,7 @@ export function ftpCopy(state, fromId, o) {
     off += p.delay || 0;
     // NX-OS 的用戶端登入失敗之後還是照樣送 TYPE、PASV 與 RETR / STOR（vsftpd 每一個都回 530 Please login with USER and PASS.）
     if (o.afterFail && !conn.dead) {
-      for (const [req, fn] of [['TYPE I', () => ftpSimple(state, conn, 'TYPE', 'I')], ['PASV', () => ftpPasv(state, conn, false)], [`${up ? 'STOR' : 'RETR'} ${o.file}`, () => ftpSimple(state, conn, up ? 'STOR' : 'RETR', o.file)]]) {
+      for (const [req, fn] of [['TYPE I', () => ftpSimple(state, conn, 'TYPE', 'I')], [conn.v6 ? 'EPSV' : 'PASV', () => ftpPasv(state, conn, !!conn.v6)], [`${up ? 'STOR' : 'RETR'} ${o.file}`, () => ftpSimple(state, conn, up ? 'STOR' : 'RETR', o.file)]]) {
         if (heard(req, at(fn)).gone) break;
       }
     }
@@ -617,7 +617,8 @@ export function ftpCopy(state, fromId, o) {
   let data = null, cm = null;
   if (!o.active) {
     // 被動模式（IOS 的預設：ip ftp passive）
-    const pv = heard('PASV', at(() => ftpPasv(state, conn, false)));
+    // IPv6 的伺服器：PASV 裡寫不下 IPv6 的位址，IOS 改送 EPSV（主動模式是 EPRT）
+    const pv = heard(conn.v6 ? 'EPSV' : 'PASV', at(() => ftpPasv(state, conn, !!conn.v6)));
     if (pv.gone) return lost(pv);
     let dc = at(() => ftpPasvConnect(state, conn, pv, spec));
     add(dc.res);
@@ -639,7 +640,7 @@ export function ftpCopy(state, fromId, o) {
     if (!cm.ok) { talk.push(...cm.lines); return fail('file', cm.reason, null, { code: +cm.lines[0].slice(0, 3) }); }
   } else {
     // 主動模式（no ip ftp passive）
-    const pt = at(() => ftpPort(state, conn, false));
+    const pt = at(() => ftpPort(state, conn, !!conn.v6));
     if (pt.gone) return lost(pt);
     heard(pt.req || 'PORT', pt);
     if (!pt.ok) return fail('data', pt.reason || `${srv.name} 不收 PORT 指令`, null, { passive: false });

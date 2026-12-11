@@ -4,7 +4,7 @@
 //                 d.ftpUsers = [{ user, pass }]；services 裡有 UDP 69 是 TFTP、TCP 21 是 FTP
 // 網路設備：     d.flash = { size, files: { 檔名: { size, md5, kind, img?, t } } }   d.fw = { image, ver }
 //                 開機用哪一個映像檔：設定裡的 boot system（d.bootSys），沒有就用 flash 裡第一個能用的
-import { mgmtSpec } from './mgmtsrc.js';
+import { mgmtSpec, mgmtSrc6 } from './mgmtsrc.js';
 import { CATALOG } from './model.js';
 import { transact, throughput, connErrno } from './sim.js';
 import { transact6 } from './sim6.js';
@@ -171,7 +171,7 @@ export function transfer(state, devId, o) {
   const data = tftp ? { kind: 'tftp', op: o.dir === 'get' ? 'RRQ' : 'WRQ', file: o.file, ...(o.mode ? { mode: o.mode } : {}) } : { kind: 'out' };
   // ip tftp source-interface：從那個介面（和它的 VRF，例如帶外管理埠的 Mgmt-vrf）送出去
   // server 是 BigInt：IPv6 的伺服器（主機的 tftp 2001:db8::10）
-  const res = typeof o.server === 'bigint' ? transact6(state, devId, o.server, { proto: tftp ? 'udp' : 'tcp', dport: tftp ? 69 : 22, data, ...(o.spec || {}) })
+  const res = typeof o.server === 'bigint' ? transact6(state, devId, o.server, { proto: tftp ? 'udp' : 'tcp', dport: tftp ? 69 : 22, data, ...mgmtSrc6(d, tftp ? 'tftp' : 'scp'), ...(o.spec || {}) })
     : transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : 22, data, ...mgmtSpec(d, tftp ? 'tftp' : 'scp'), ...(o.spec || {}) });
   const fail = (err, reason) => ({ ok: false, err, reason, res, secs: tftp ? 30 : 0 });
   if (!res.ok) return fail(tftp ? 'Timed out' : connErrno(res, devId) === 'refused' ? 'Connection refused' : 'Timed out', res.reason);
@@ -210,7 +210,7 @@ export function transfer(state, devId, o) {
  */
 function ftpXfer(state, d, o) {
   // ip ftp source-interface：從那個介面（和它的 VRF）送出去
-  const spec = { ...mgmtSpec(d, 'ftp'), ...(o.spec || {}) }, get = o.dir === 'get';
+  const spec = { ...(typeof o.server === 'bigint' ? mgmtSrc6(d, 'ftp') : mgmtSpec(d, 'ftp')), ...(o.spec || {}) }, get = o.dir === 'get';
   const r = ftpCopy(state, d.id, { server: o.server, file: o.file, dir: o.dir, user: o.user || 'anonymous', pass: o.pass || '', put: o.put, active: !!d.ftpActive, cap: get ? writeRate(d) : 0, spec,
     ...(isCiscoOs(d) ? {} : { retx: FTP_LINUX_RETX }), ...(o.nx ? { afterFail: true } : {}) });
   if (r.ok) return { ok: true, talk: r.lines, res: r.res, secs: Math.max(0.1, r.secs), bytes: r.bytes, rate: Math.round(r.bytes / Math.max(0.1, r.secs)), file: r.file, srv: r.srv, where: r.where, ...(r.note ? { note: r.note } : {}) };

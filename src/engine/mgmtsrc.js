@@ -16,3 +16,13 @@ export function mgmtSpec(d, kind) {
 export const isMgmtPort = (d, pid) => !!(d.ports || []).find((p) => p.id === pid && p.mgmt);
 /** 管理用的 VRF 叫什麼：Nexus 是 management，Catalyst 9300 是 Mgmt-vrf */
 export const mgmtVrf = (d) => (/^n9/.test(d.model) ? 'management' : 'Mgmt-vrf');
+/**
+ * IPv6 的來源位址：ip tftp | ftp | ssh | telnet source-interface 指定的介面上第一個全域位址（{ src }，給 transact6）。
+ * 沒有指定、或那個介面沒有 IPv6 位址：{}（transact6 自己照出去的介面選）。IPv6 這裡沒有 VRF
+ */
+export function mgmtSrc6(d, kind) {
+  if (/^n9/.test(d.model) && kind !== 'ssh' && kind !== 'telnet') return {};
+  const si = d.srcIf || {}, id = si[kind] || (kind === 'scp' ? si.ssh : undefined), i = id && d.ifaces.find((x) => x.id === id);
+  const a = i && i.rt && i.rt.v6 && (i.rt.v6.addrs || [])[0];
+  return a ? { src: a.ip } : {};
+}

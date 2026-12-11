@@ -30,6 +30,7 @@ import { hostKey, vtyMode, sshMethods } from '../engine/remote.js';
 import { pubLine } from '../engine/sshkeys.js';
 import { snmpStats } from '../engine/snmp.js';
 import { portByName } from '../engine/ios.js';
+import { isHopCmd, hopStart, hopInput } from './ioshop.js';
 import { isIos, confregOf, hex4 } from '../engine/ios.js';
 import { fmtMask } from '../engine/ip.js';
 import { nat64Rows, nat64Stats, clearNat64 } from '../engine/sim6.js';
@@ -1015,7 +1016,7 @@ const SHOW = {
   },
   'show users': (st, d) => {
     const o = ['    Line       User       Host(s)              Idle       Location', '*  0 con 0                idle                 00:00:00'];
-    vtyRows(st, d).forEach((v, n) => o.push(`   ${String(n + 2).padStart(1)} vty ${n}     ${pad(v.user, 11)}${pad('idle', 21)}${hms(st.clock - v.last)} ${v.ip}`));
+    vtyRows(st, d).forEach((v, n) => o.push(`   ${String(n + 2).padStart(1)} vty ${n}     ${pad(v.user, 11)}${pad('idle', 21)}${hms(st.clock - v.last)} ${String(v.ip).includes(':') ? String(v.ip).toUpperCase() : v.ip}`)); // IOS 印 IPv6 的位址是大寫
     const lim = idleLimit(d);
     o.push('', lim > 0 ? `（遠端登入閒置超過 ${fmtDur(lim)}會自動登出：line vty 的 exec-timeout）` : '（exec-timeout 0 0：遠端登入不會因為閒置而登出）');
     return o;
@@ -3145,6 +3146,8 @@ function showOrPing(app, devId, line, print) {
  * 回傳 { clear：要清空畫面, changed：設定或狀態有變動, renamed：設備改名或重新開機了 }
  */
 export function iosRun(app, devId, sess, line, print) {
+  // 連到別台了（ssh / telnet）：這一行是給對方的（ui/ioshop.js）
+  if (sess.hop) return hopInput(app, devId, sess, line, print);
   const text = line.trim(), low = text.toLowerCase();
   if (app.state.devices[devId].kind === 'wlc' && low && !/^(sh|sho|show|ping|tr|traceroute|ter|terminal|exit|end|\?|help|cls|clear$)/.test(low)) {
     print('% 這個模擬的 Catalyst 9800 請用圖形介面設定（CCNA 也只要求用 GUI 設定 WLAN）；CLI 可以用 show ap summary、show wlan summary、show wireless client summary、show ap dot11 24ghz summary 查看', 'warn');
@@ -3166,6 +3169,8 @@ export function iosRun(app, devId, sess, line, print) {
     return {};
   }
   if (low === 'cls' || low === 'clear') return { clear: true };
+  // ssh / telnet：設備自己連到別台（設定模式裡不行）
+  if ((sess.mode === 'exec' || !sess.mode) && !sess.pending && isHopCmd(app.state.devices[devId], text)) return hopStart(app, devId, sess, text, print);
   // 輸出篩選：show … | include / exclude / begin / section / count <正規表示式>
   const pipe = text.match(/^((?:do\s+)?sh\S*\s.*?\S)\s+\|\s*(\S+)(?:\s+(.*))?$/i);
   if (pipe) {

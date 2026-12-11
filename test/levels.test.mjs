@@ -13959,5 +13959,105 @@ console.log('\nNX-OS 的 ping / traceroute：vrf 寫在最後（沒寫是 defaul
     'traceroute：同樣 vrf 寫在最後；輸出像 Linux 的 traceroute（位址 (位址) 與三個時間）');
 }
 
+console.log('\n網路設備自己連到別台：IOS 的 ssh -l / telnet、NX-OS 的 ssh / ssh6 / telnet（vrf）、一層一層往下連、IPv6；IOS copy 的 IPv6 網址（[位址]）');
+{
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const W = await import('../src/engine/wire.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lab = (id) => { const lv = LEVELS.find((l) => l.id === id), s = lv.setup(); lv.solve(s); settle(s); return s; };
+  /** 一台設備的 console：回傳 run(...行) → { out（全部的輸出）, prompt（最後的提示）, secret } */
+  const cons = (s, id) => {
+    const app = { state: s, showTrace() {}, refreshLive() {}, tick() {} }, S = iosSession(() => s.devices[id], () => s, null, { console: true });
+    const run = (...lines) => { const out = []; for (const l of lines) { const r = iosRun(app, id, S, l, (t) => out.push(t)); if (r && r.changed) settle(s); } return { out: out.join('\n'), prompt: S.prompt(), secret: !!(S.pending && S.pending.secret), hop: !!S.hop }; };
+    return run;
+  };
+
+  // ── IOS → IOS（l142：管理路由器 → 核心交換器的 Gi0/0，Mgmt-vrf）──
+  {
+    const s = lab('l142'), ort = cons(s, 'ort'), core = cons(s, 'core');
+    const a = ort('enable', 'ssh -l netadmin 192.168.100.2');
+    ok(a.out === 'Password:' && a.prompt === 'Password:' && a.secret && a.hop, 'IOS 的 ssh -l：不問主機金鑰（ip ssh stricthostkeycheck 預設關著），直接問 Password:（不顯示打的字）');
+    const b = ort('wrong'), c = ort('Oob-Admin#26');
+    ok(b.out === 'Password:' && c.prompt === 'Core-SW#' && !c.secret, '密碼錯了再問一次 Password:；對了就是對方的提示 Core-SW#');
+    const d = ort('show users');
+    ok(/vty 0 +netadmin +idle +\S+ 192\.168\.100\.1$/m.test(d.out), '打的指令在對方執行：show users 看到這條 vty，來源是管理路由器 192.168.100.1');
+    const e = ort('exit');
+    ok(e.out === '\n[Connection to 192.168.100.2 closed by foreign host]' && e.prompt === 'OOB-RT#' && !e.hop && !(s.dyn.vty.core || []).length, 'exit：[Connection to 192.168.100.2 closed by foreign host]，回到自己的 OOB-RT#，對方的 vty 收掉');
+    const f = ort('ssh -l netadmin 192.168.100.2', 'a', 'b', 'c');
+    ok(/Password:\nPassword:\nPassword:\n% Authentication failed\.\n.*3 次/.test(f.out) && f.prompt === 'OOB-RT#', '密碼錯三次：% Authentication failed.');
+    const g = ort('telnet 192.168.100.2');
+    ok(/^Trying 192\.168\.100\.2 \.\.\.\n% Connection refused by remote host/.test(g.out) && !g.hop, 'telnet 到沒開 Telnet 的設備：Trying 192.168.100.2 ... 與 % Connection refused by remote host');
+    const h = core('enable', 'ssh -l x 192.168.200.1'), i = core('ssh -vrf Mgmt-vrf -l x 192.168.200.1');
+    ok(/^% Destination unreachable; gateway or host down\n.*ssh -vrf Mgmt-vrf -l x 192\.168\.200\.1/.test(h.out) && i.out === 'Password:' && i.hop, '核心交換器沒寫 -vrf：查全域的路由表（% Destination unreachable; gateway or host down，提示 -vrf Mgmt-vrf）；ssh -vrf Mgmt-vrf 連得上');
+    const j = ort('ssh -l netadmin 192.168.100.2', 'Oob-Admin#26', 'configure terminal', 'exit', 'exit');
+    ok(j.prompt === 'OOB-RT#' && (j.out.match(/closed by foreign host/g) || []).length === 1, '在對方的設定模式裡 exit 只是回上一層；最外層的 exit 才結束連線');
+    const k = ort('ssh 192.168.100.2');
+    ok(/ssh 要指定帳號/.test(k.out) && !k.hop, 'console 上沒有登入的帳號：ssh 要加 -l');
+  }
+
+  // ── NX-OS（l159）：OpenSSH 的用戶端、vrf、ssh6；IOS → NX-OS → IOS 一層一層連 ──
+  {
+    const s = lab('l159'), ort = cons(s, 'ort'), leaf = cons(s, 'leaf');
+    leaf('enable', 'configure terminal', 'username netops password Nx0s#2026x role network-admin', 'end');
+    const rc = [].concat(runningConfig(s, s.devices.leaf)).join('\n');
+    ok(/^username netops password 5 \$5\$[0-9a-f]+ {2}role network-admin$/m.test(rc), 'NX-OS 的 running-config：username … password 5 $5$… role network-admin（沒有 privilege）');
+    const a = ort('enable', 'ssh -l netops 10.99.0.21', 'Nx0s#2026x');
+    ok(a.prompt === 'Leaf-1#', 'role network-admin：登入之後就有全部的權限（Leaf-1#）');
+    const b = ort('ssh netops@10.99.0.1');
+    ok(/^ssh: connect to host 10\.99\.0\.1 port 22: No route to host\n.*vrf management/.test(b.out) && b.prompt === 'Leaf-1#', '在 Leaf-1 上 ssh 沒寫 vrf：查 default（ssh: connect to host … No route to host，提示 vrf management）');
+    const c = ort('ssh netops@10.99.0.1 vrf management');
+    ok(/^The authenticity of host '10\.99\.0\.1 \(10\.99\.0\.1\)' can't be established\.\nRSA key fingerprint is SHA256:\S{43}\.\nThis key is not known by any other names\.$/.test(c.out) && c.prompt === 'Are you sure you want to continue connecting (yes/no/[fingerprint])?',
+      'NX-OS 的 ssh 是 OpenSSH：第一次連要確認主機金鑰');
+    const d = ort('yes');
+    ok(d.out === "Warning: Permanently added '10.99.0.1' (RSA) to the list of known hosts.\nnetops@10.99.0.1's password:" && d.secret, "yes 之後問 netops@10.99.0.1's password:");
+    const e = ort('x', 'y', 'z');
+    ok((e.out.match(/Permission denied, please try again\./g) || []).length === 2 && /netops@10\.99\.0\.1: Permission denied \(publickey,keyboard-interactive,password\)\./.test(e.out) && e.prompt === 'Leaf-1#',
+      'R-MGMT 上沒有 netops 這個帳號：錯兩次再問、第三次 Permission denied (publickey,keyboard-interactive,password).，回到 Leaf-1#（還在 R-MGMT → Leaf-1 那一層）');
+    const f = ort('ssh6 netops@10.99.0.1', 'telnet 10.99.0.1 vrf management');
+    ok(/ssh6 只接 IPv6/.test(f.out) && /Trying 10\.99\.0\.1\.\.\.\nConnected to 10\.99\.0\.1\.\nEscape character is '\^\]'\.\n\nUser Access Verification\n/.test(f.out) && f.prompt === 'Username:',
+      'ssh6 只接 IPv6 的位址；NX-OS 的 telnet 印 Trying / Connected to / Escape character，接著是對方（IOS）的 User Access Verification');
+    const g = ort('admin', 'admin', 'exit');
+    const h = ort('exit');
+    ok(g.out.includes('Connection closed by foreign host.') && h.prompt === 'R-MGMT#' && /\[Connection to 10\.99\.0\.21 closed by foreign host\]/.test(h.out),
+      '三層：R-MGMT → Leaf-1 → R-MGMT；最裡面的 exit 回到 Leaf-1（NX-OS 印 Connection closed by foreign host.），再 exit 回到 R-MGMT（IOS 印 [Connection to … closed by foreign host]）');
+  }
+
+  // ── IPv6（l52）：IOS 用 IPv6 的位址 ssh / telnet ──
+  {
+    const s = lab('l52'), r1 = cons(s, 'r1'), r3 = cons(s, 'r3');
+    r3('enable', 'configure terminal', 'ip domain name lab.local', 'crypto key generate rsa modulus 2048', 'yes', 'username ops privilege 15 secret Ops#2026v6', 'line vty 0 4', 'login local', 'transport input ssh telnet', 'end');
+    const a = r1('enable', 'ssh -l ops 2001:db8:3::1', 'Ops#2026v6', 'show users');
+    const src = s.dyn.vty.r3[0].ip;
+    ok(/^2001:db8:13::1$/.test(src) && a.out.includes(' 2001:DB8:13::1') && /^R3#$|#$/.test(a.prompt), 'ssh -l ops 2001:db8:3::1：IPv6 的連線，對方的 show users 印來源（IOS 的 IPv6 位址是大寫）');
+    const b = r1('exit', 'telnet 2001:db8:3::1', 'ops', 'Ops#2026v6');
+    ok(/\[Connection to 2001:db8:3::1 closed by foreign host\]/.test(b.out) && /Trying 2001:DB8:3::1 \.\.\. Open\n\nUser Access Verification/.test(b.out) && /#$/.test(b.prompt), 'telnet 2001:db8:3::1：Trying 2001:DB8:3::1 ... Open，帳號密碼對了就進去');
+    r1('exit');
+  }
+
+  // ── IOS copy 的 IPv6 網址（l34：路由器 → 伺服器 2001:db8:a::10）──
+  {
+    const s = lab('l34'), srv = s.devices.srv;
+    srv.services = [...(srv.services || []), { proto: 'tcp', port: 22, name: 'SSH' }, { proto: 'tcp', port: 21, name: 'FTP' }, { proto: 'udp', port: 69, name: 'TFTP' }];
+    srv.files = { 'ios.bin': { size: 40000, md5: 'x', kind: 'other', t: -1 } };
+    srv.ftpUsers = [{ user: 'u', pass: 'p' }];
+    settle(s);
+    W.setCapture(s, 'srv', true);
+    const rt = cons(s, 'rt');
+    const a = rt('enable', 'copy running-config tftp://[2001:db8:a::10]/rt.cfg', '');
+    const b = rt('copy tftp://[2001:db8:a::10]/ios.bin flash:', '');
+    ok(/bytes copied in/.test(a.out) && srv.files['rt.cfg'] && /Accessing tftp:\/\/\[2001:db8:a::10\]\/ios\.bin\.\.\.\nLoading ios\.bin from 2001:db8:a::10 \(via Gi0\/0\/0\): !\n\[OK - 40000 bytes\]/.test(b.out),
+      'copy … tftp://[2001:db8:a::10]/…：IPv6 的伺服器要加中括號；Loading … from 2001:db8:a::10 (via Gi0/0/0)');
+    const c = rt('copy tftp://2001:db8:a::10/ios.bin flash:');
+    ok(/^%Error parsing tftp:\/\/2001:db8:a::10\/ios\.bin \(Invalid IP address\)\n.*中括號/.test(c.out), '沒加中括號：解析網址就錯了（%Error parsing … (Invalid IP address)），不會再問檔名');
+    const d = rt('copy tftp: flash:', '2001:db8:a::10', 'ios.bin', 'x.bin');
+    ok(/Accessing tftp:\/\/\[2001:db8:a::10\]\/ios\.bin\.\.\./.test(d.out) && s.devices.rt.flash.files['x.bin'], 'Address or name of remote host 這一題可以直接寫 IPv6 的位址（不用中括號）');
+    const e = rt('copy running-config scp://u@[2001:db8:a::10]/rt2.cfg', '', 'p'), f = rt('copy running-config ftp://u:p@[2001:db8:a::10]/rt3.cfg', '');
+    const cap = W.captureOf(s, 'srv').frames.map((x) => W.infoOf(x));
+    ok(srv.files['rt2.cfg'] && srv.files['rt3.cfg'] && /bytes copied/.test(e.out + f.out) && cap.includes('Request: EPSV') && !cap.includes('Request: PASV') && cap.some((l) => /^Write Request, File: rt\.cfg/.test(l)),
+      'scp:// 與 ftp:// 也可以用 IPv6；IOS 的 FTP 用戶端在 IPv6 上送 EPSV（PASV 寫不下 IPv6 的位址）');
+  }
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

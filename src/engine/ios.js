@@ -264,6 +264,8 @@ function readSecret(tok) {
   if (tok.length < 2 || !/^[0579]$/.test(tok[0])) return tok[0] || '';
   const v = tok[1];
   if (tok[0] === '9' && /^\$9\$([0-9a-f]{4})*$/i.test(v)) return unhex(v.slice(3));
+  // NX-OS 的 password 5 $5$…（running-config 印出來的編碼，可以原樣貼回去）
+  if (tok[0] === '5' && /^\$5\$([0-9a-f]{4})*$/i.test(v)) return unhex(v.slice(3));
   if (tok[0] === '7' && /^([0-9a-f]{4})+$/i.test(v)) return unhex(v);
   return v;
 }
@@ -2933,7 +2935,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['ip ftp passive', () => { delete dev().ftpActive; }],
     ['no ip ftp passive', () => { dev().ftpActive = true; }],
     // 管理流量從哪個介面送出去（帶外管理埠在 Mgmt-vrf：TFTP 伺服器只接在管理網路時一定要設）
-    ...['tftp', 'ftp', 'ssh'].flatMap((k) => [
+    ...['tftp', 'ftp', 'ssh', 'telnet'].flatMap((k) => [
       [`ip ${k} source-interface <if> vrf <name>`, ([name, v]) => {
         if (!isNexus(dev())) return err('% Invalid input detected：IOS 的 ip ' + k + ' source-interface 後面沒有 vrf（介面在哪個 VRF 就從哪個 VRF 送）');
         const i = ifByName(name); if (isErr(i)) return i; ((dev().srcIfVrf ||= {})[v] ||= {})[k] = i.id; return undefined;
@@ -3285,7 +3287,9 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       const enc = kind === 'password' && (t[k + 1] === '7' || !!m.pwEnc);
       const pk = t.findIndex((x) => x.toLowerCase() === 'privilege');
       if (pk >= 0 && pk < k && !(/^\d+$/.test(t[pk + 1] || '') && +t[pk + 1] <= 15)) return err('用法：username <帳號> privilege <0-15> secret <密碼>');
-      const priv = pk >= 0 && pk < k ? +t[pk + 1] : 1; // 沒寫 privilege 就是 1：登入之後在使用者模式 (>)，要 enable 才能設定
+      // 沒寫 privilege 就是 1：登入之後在使用者模式 (>)，要 enable 才能設定。NX-OS 沒有 privilege，看 role：network-admin 是全部的權限（沒寫 role 是 network-operator，只能看）
+      const role = t.findIndex((x) => x.toLowerCase() === 'role');
+      const priv = pk >= 0 && pk < k ? +t[pk + 1] : isNexus(dev()) && role > 0 && /^(network-admin|vdc-admin)$/i.test(t[role + 1] || '') ? 15 : 1;
       // 第一個帳號（或同名）是主要帳號，其他人的帳號另外存。
       // 模擬裡出廠的 admin / admin 只是方便用的預設值（真的 IOS 出廠沒有帳號），建立第一個帳號就取代它
       const factory = m.user === 'admin' && m.pass === 'admin' && !(m.users || []).length;
@@ -5840,7 +5844,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
   }
   const overSsh = (x) => x.kind === 'scp' || x.kind === 'sftp'; // 兩個都走 SSH（TCP 22），帳號在網址裡、密碼另外問
   const remoteKind = (x) => x.kind === 'tftp' || x.kind === 'ftp' || overSsh(x);
-  const urlOf = (x, ip, file) => `${x.kind}://${ip}/${file}`;
+  const urlOf = (x, ip, file) => `${x.kind}://${String(ip).includes(':') && !/^\[/.test(ip) ? `[${ip}]` : ip}/${file}`; // IPv6 的位址在網址裡要加中括號
   /** 問一個問題，答案交給 next；直接按 Enter 就用中括號裡的預設值 */
   const ask = (out, q, def, next) => {
     out.push(`${q} [${def || ''}]? `);
@@ -6079,7 +6083,9 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
   /** copy 的每一步：缺什麼就問什麼，問完就開始傳 */
   function copyStep(job, out) {
     const d = dev(), { src, dst } = job, rem = remoteKind(src) ? src : dst;
-    if (!rem.host) return ask(out, 'Address or name of remote host', '', (v, o) => { rem.host = v; return copyStep(job, o); });
+    if (!rem.host) return ask(out, 'Address or name of remote host', '', (v, o) => { rem.host = v; rem.typed = true; return copyStep(job, o); });
+    // 網址裡的位址不對（例如 IPv6 沒加中括號）：解析網址的時候就錯了，不會再問檔名
+    if (!rem.typed && parseIp(rem.host) == null && !/^\[.+\]$/.test(String(rem.host))) return copyRun(job, out);
     if (remoteKind(src) && !src.file) return ask(out, 'Source filename', '', (v, o) => { src.file = v; return copyStep(job, o); });
     if (src.kind === 'flash' && !src.file) return ask(out, 'Source filename', '', (v, o) => { src.file = flashPath(v); return copyStep(job, o); });
     if (!job.asked) {
@@ -6092,8 +6098,14 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
 
   function copyRun(job, out) {
     const st = getState(), d = dev(), { src, dst } = job, rem = remoteKind(src) ? src : dst;
-    const ip = parseIp(rem.host);
-    if (ip == null) { out.push(`%Error parsing ${rem.kind}://${rem.host}/ (Invalid IP address)`); return { out, changed: false }; }
+    // IPv6 的伺服器：網址裡要加中括號（tftp://[2001:DB8::10]/r1-confg）；Address or name of remote host 這一題可以直接寫位址
+    const br = String(rem.host).match(/^\[(.+)\]$/), ip = br ? parseIp6(br[1]) : parseIp(rem.host) ?? (rem.typed ? parseIp6(rem.host) : null);
+    if (ip == null) {
+      out.push(`%Error parsing ${rem.kind}://${rem.host}/${rem.file || ''} (Invalid IP address)`);
+      if (!br && parseIp6(String(rem.host)) != null) out.push(`（網址裡的 IPv6 位址要放進中括號：${rem.kind}://[${rem.host}]/${rem.file || '<檔名>'}，不然冒號會被當成分隔）`);
+      return { out, changed: false };
+    }
+    const host = br ? br[1] : rem.host; // 印出來的 Loading … from <位址> 不帶中括號
     // SCP：帳號寫在網址裡（scp://帳號@伺服器/檔名），密碼另外問，不會出現在設定或指令紀錄裡
     if (overSsh(rem) && !rem.user) return ask(out, `${job.dst === rem ? 'Destination' : 'Source'} username`, '', (v, o) => { rem.user = v; return copyStep(job, o); });
     if (overSsh(rem) && rem.pass == null) { out.push('Password: '); S.pending = { secret: true, fn: (text, o) => { S.pending = null; rem.pass = text; return copyStep(job, o) || { out: o, changed: false }; } }; return { out, changed: false }; }
@@ -6144,7 +6156,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
           return { out, changed: false, wait: 2, xfer: r.res };
         }
         d.flash.files[dst.file] = { ...JSON.parse(JSON.stringify(r.file)), t: st.clock };
-        out.push(`Accessing ${url}...`, `Loading ${rem.file} from ${rem.host} (via ${viaIf(r)}): ${bang(r.bytes)}`, `[OK - ${r.bytes} bytes]`, '', copied(r));
+        out.push(`Accessing ${url}...`, `Loading ${rem.file} from ${host} (via ${viaIf(r)}): ${bang(r.bytes)}`, `[OK - ${r.bytes} bytes]`, '', copied(r));
         return { out, changed: true, wait: r.secs, xfer: r.res };
       };
       if (exists) { out.push('%Warning:There is a file already existing with this name'); return confirm(out, 'Do you want to over write?', go); }
@@ -6156,7 +6168,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       out.push(`Accessing ${url}...`, `%Error: ${rem.file} 不是設定檔`);
       return { out, changed: false, wait: r.secs, xfer: r.res };
     }
-    out.push(`Accessing ${url}...`, `Loading ${rem.file} from ${rem.host} (via ${viaIf(r)}): ${bang(r.bytes)}`, `[OK - ${r.bytes} bytes]`);
+    out.push(`Accessing ${url}...`, `Loading ${rem.file} from ${host} (via ${viaIf(r)}): ${bang(r.bytes)}`, `[OK - ${r.bytes} bytes]`);
     if (dst.kind === 'start') {
       const bad = startupFromText(st, d, r.file.lines);
       out.push('', copied(r));
@@ -6202,7 +6214,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     },
   });
   const viaIf = (r) => {
-    const i = dev().ifaces.find((x) => x.rt && x.rt.ip === r.res.srcIp);
+    const s = r.res.srcIp, v6 = typeof s === 'bigint';
+    const i = dev().ifaces.find((x) => x.rt && (v6 ? !!x.rt.v6 && (x.rt.v6.ll === s || (x.rt.v6.addrs || []).some((a) => a.ip === s)) : x.rt.ip === s));
     return i ? (i.bind.t === 'svi' ? 'Vlan' + i.bind.vlan : i.label) : 'unknown';
   };
 
@@ -6303,13 +6316,19 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
 
   return {
     exec,
-    complete,
+    // 連到別台 (ssh / telnet) 的時候，補齊、提示、問題都是對方的（ui/ioshop.js）
+    complete: (...a) => (S.hop && S.hop.sess && S.hop.sess.complete ? S.hop.sess.complete(...a) : complete(...a)),
     poll,
     sendBreak,
-    prompt: () => ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? (dev().kind === 'router' ? 'rommon 1 >' : 'switch:') : conOn() && ((getState().rt && getState().rt.booting) || {})[dev().id] > 0 ? '' : S.pending ? (S.pending.prompt || '') : hostName(dev()) + (inMaint(dev()) ? '(maint-mode)' : '') + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : typeof PROMPT[S.mode] === 'function' ? PROMPT[S.mode](S.cur, dev()) : PROMPT[S.mode])),
-    get pending() { return S.pending; },
-    help: () => HELP[S.mode] || [],
-    get mode() { return S.mode; },
+    prompt: () => S.hop ? S.hop.prompt() : ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? (dev().kind === 'router' ? 'rommon 1 >' : 'switch:') : conOn() && ((getState().rt && getState().rt.booting) || {})[dev().id] > 0 ? '' : S.pending ? (S.pending.prompt || '') : hostName(dev()) + (inMaint(dev()) ? '(maint-mode)' : '') + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : typeof PROMPT[S.mode] === 'function' ? PROMPT[S.mode](S.cur, dev()) : PROMPT[S.mode])),
+    get pending() { return S.hop ? S.hop.pending : S.pending; },
+    help: () => (S.hop && S.hop.sess ? S.hop.sess.help() : HELP[S.mode] || []),
+    get mode() { return S.hop ? 'hop' : S.mode; },
+    /** 從這台連出去的那一段（ssh / telnet，ui/ioshop.js）；null 是沒有 */
+    get hop() { return S.hop || null; },
+    set hop(v) { S.hop = v || null; },
+    /** 遠端登入的帳號（console 是 null） */
+    get user() { return who && who.user && who.user !== '(line)' ? who.user : null; },
   };
 }
 
@@ -6425,7 +6444,9 @@ export function runningConfig(state, dev) {
     if (aaa.acctCmd) o.push(`aaa accounting commands 15 default ${aaa.acctCmd} group tacacs+`);
     o.push('!');
   }
-  if (m && localUsers(m).length) o.push(...localUsers(m).map((u) => `username ${u.user}${u.priv === 1 ? '' : ` privilege ${u.priv}`} ${u.kind === 'password' ? `password ${u.enc ? `7 ${hex(u.pass || '')}` : `0 ${u.pass || ''}`}` : `secret 9 ${secret9(u.pass || '')}`}`), '!');
+  // NX-OS：username <帳號> password 5 $5$… role network-admin | network-operator（沒有 privilege）
+  if (m && localUsers(m).length && isNexus(dev)) o.push(...localUsers(m).map((u) => `username ${u.user} password 5 $5$${hex(u.pass || '')}  role ${u.priv >= 15 ? 'network-admin' : 'network-operator'}`), '!');
+  else if (m && localUsers(m).length) o.push(...localUsers(m).map((u) => `username ${u.user}${u.priv === 1 ? '' : ` privilege ${u.priv}`} ${u.kind === 'password' ? `password ${u.enc ? `7 ${hex(u.pass || '')}` : `0 ${u.pass || ''}`}` : `secret 9 ${secret9(u.pass || '')}`}`), '!');
   // NX-OS：公鑰寫在帳號上（username <帳號> sshkey <整行公鑰>）
   if (m && isNexus(dev) && m.pubkeys) o.push(...Object.entries(m.pubkeys).flatMap(([u, list]) => list.filter((e) => e.blob).map((e) => `username ${u} sshkey ${pubLine(e)}`)), '!');
   if (m && (m.domain || m.sshVer === 2 || m.sshTimeout || m.sshRetries || (m.scpServer && !isNexus(dev)))) {

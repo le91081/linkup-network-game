@@ -1767,3 +1767,40 @@ test('NX-OS 的 copy … vrf management：Enter vrf 等問題、TFTP / SCP / FTP
   await expect(out(page)).not.toContainText('Success rate');
   expect(await scan(page, '#panel', 'Nexus・CLI（copy … vrf management）')).toEqual([]);
 });
+
+test('設備自己連到別台：IOS 的 ssh -l（密碼不顯示、提示換成對方的、exit 回來）、telnet 被拒絕、copy 的 IPv6 網址', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l142');
+  await pick(page, 'ort', 'CLI');
+  const prompt = page.locator('#panel .term-line .prompt'), input = page.locator('#panel .term-input');
+  await typeCmd(page, 'enable', 'ssh -l netadmin 192.168.100.2');
+  await expect(prompt).toHaveText('Password:');
+  await expect(input).toHaveAttribute('type', 'password');
+  await expect(input).toHaveAttribute('placeholder', '');
+  await typeCmd(page, 'Oob-Admin#26');
+  await expect(prompt).toHaveText('Core-SW#');
+  await expect(out(page)).not.toContainText('Oob-Admin#26');
+  await expect(page.locator('#console')).not.toContainText('Oob-Admin#26');
+  await typeCmd(page, 'show users');
+  await expect(out(page)).toContainText(/vty 0 +netadmin/);
+  await typeCmd(page, 'exit');
+  await expect(out(page)).toContainText('[Connection to 192.168.100.2 closed by foreign host]');
+  await expect(prompt).toHaveText('OOB-RT#');
+  await typeCmd(page, 'telnet 192.168.100.2');
+  await expect(out(page)).toContainText('% Connection refused by remote host');
+  expect(await scan(page, '#panel', 'Router・CLI（ssh -l / telnet）')).toEqual([]);
+  // IPv6：copy 的網址要加中括號
+  await open(page, 'l34');
+  await page.evaluate(() => {
+    const app = window.linkup, srv = app.state.devices.srv;
+    srv.services = [...(srv.services || []), { proto: 'udp', port: 69, name: 'TFTP' }];
+    srv.files = { 'ios.bin': { size: 40000, md5: 'x', kind: 'other', t: -1 } };
+    app.changed(); app.settleNow();
+  });
+  await pick(page, 'rt', 'CLI');
+  await typeCmd(page, 'enable', 'copy tftp://2001:db8:a::10/ios.bin flash:');
+  await expect(out(page)).toContainText('%Error parsing tftp://2001:db8:a::10/ios.bin (Invalid IP address)');
+  await typeCmd(page, 'copy tftp://[2001:db8:a::10]/ios.bin flash:', '');
+  await expect(out(page)).toContainText('Loading ios.bin from 2001:db8:a::10 (via Gi0/0/0)');
+  await expect(out(page)).toContainText('[OK - 40000 bytes]');
+});
