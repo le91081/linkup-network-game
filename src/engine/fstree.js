@@ -35,7 +35,9 @@ export const isEmptyDir = (files, dirs, dir) => { const t = childrenOf(files, di
  */
 export const dirStamp = (files, made, dir) => {
   const pre = dir ? dir + '/' : '', direct = (k) => k.startsWith(pre) && k.length > pre.length && !k.slice(pre.length).includes('/'), m = made || {};
-  return Math.max(-1, dir ? m[dir] ?? -1 : -1, ...Object.keys(files).filter(direct).map((k) => files[k].t ?? -1), ...Object.keys(m).filter(direct).map((k) => m[k]));
+  // 都沒有就是 -1（關卡開始之前）；時間比 -1 還早的（公開的 FTP 伺服器上確切的時間）照實比
+  const all = [...(dir && m[dir] != null ? [m[dir]] : []), ...Object.keys(files).filter(direct).map((k) => files[k].t ?? -1), ...Object.keys(m).filter(direct).map((k) => m[k])];
+  return all.length ? Math.max(...all) : -1;
 };
 /**
  * 換名字 / 搬到別的目錄（rename(2)：sftp 的 rename、FTP 的 RNFR / RNTO）。files 是平的檔案表，made 是 { 目錄: 建立的時間 }，兩個都直接改。

@@ -19,6 +19,7 @@ import { debugTick } from './debug.js';
 import { dlbCfg } from './ecmp.js';
 import { powerOff } from './power.js';
 import { girTick } from './nxgir.js';
+import { ensureInetFtp } from './pubftp.js';
 
 export const SIM_EPOCH = Date.UTC(2026, 0, 5, 1, 0, 0); // 模擬世界開始的那一刻：2026-01-05 09:00（UTC+8）
 const FACTORY = Date.UTC(1993, 2, 1, 0, 0, 0); // 沒有硬體時鐘的 IOS 交換器，每次開機都從這一刻算起
@@ -533,7 +534,7 @@ export function opsBefore(state) {
       if (now >= c.up) { c.boot = c.up; c.restarted = true; c.boots = (c.boots || 0) + 1; delete c.up; } // 開機完成：時鐘從這一刻重新開始（c.boots：關卡開始之後重新開機過幾次）
       else booting[d.id] = c.up - now;
     }
-    if (d.kind === 'internet') ensureInetNtp(d);
+    if (d.kind === 'internet') { ensureInetNtp(d); ensureInetFtp(d); }
   }
   // 用 PoE 供電的設備（IP 電話、基地台）：交換器開始供電之後才開機。交換器重新開機，它們也跟著斷電重開
   const tbl = poeTable(state, (id) => !!down[id] || booting[id] > 0);

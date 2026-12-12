@@ -12,7 +12,7 @@ import { connHangs } from '../engine/connjob.js';
 import { homeFiles, homePut, isBuiltin } from '../engine/hostxfer.js';
 import {
   FTP_ACTIVE_RETX, FTP_IDLE, FTP_MAX_FAILS, FTP_WAIT, ftpActiveConnect, ftpActiveFail, ftpCommand, ftpDataAbort, ftpDrop, ftpFinish, ftpMeter, ftpOpen, ftpPass,
-  ftpPasv, ftpPasvConnect, ftpPasvDrop, ftpPort, ftpPortDrop, ftpPost, ftpPrep, ftpQuit, ftpSimple, ftpSummary, ftpTransfer, ftpUser, ftpAddr,
+  ftpPasv, ftpPasvConnect, ftpPasvDrop, ftpPort, ftpPortDrop, ftpPost, ftpPrep, ftpQuit, ftpSimple, ftpSummary, ftpTransfer, ftpUser, ftpAddr, ftpServerOf,
 } from '../engine/hostftp.js';
 
 export const FTP_HELP = '  ftp <IP>                    FTP（帳號、密碼、內容都是明文）：ls、get、put、passive、status、bye；列目錄、傳檔案都另外開一條資料連線';
@@ -23,8 +23,10 @@ const CMDS = ['!', '$', 'account', 'append', 'ascii', 'bell', 'binary', 'bye', '
   'mlst', 'mode', 'modtime', 'more', 'mput', 'mreget', 'msend', 'newer', 'nlist', 'nmap', 'ntrans', 'open', 'page', 'passive', 'pdir', 'pls', 'pmlsd', 'preserve', 'progress', 'prompt', 'proxy', 'put',
   'pwd', 'quit', 'quote', 'rate', 'rcvbuf', 'recv', 'reget', 'remopts', 'rename', 'reset', 'restart', 'rhelp', 'rmdir', 'rstatus', 'runique', 'send', 'sendport', 'set', 'site', 'size', 'sndbuf',
   'status', 'struct', 'sunique', 'system', 'tenex', 'throttle', 'trace', 'type', 'umask', 'unset', 'usage', 'user', 'verbose', 'xferbuf', '?'];
+/** tnftp 的 anonpass 預設值（main.c：anonuser 後面接 @；環境變數 FTPANONPASS 可以改） */
+const ANONPASS = 'anonymous@';
 /** 這個模擬做了的 */
-const DONE = 'ls、dir、nlist、get、put、mget、mput、prompt、cd、cdup、pwd、mkdir、rmdir、lcd、lpwd、delete、rename、size、passive、epsv4、epsv6、binary、ascii、system、status、user、open、close、bye';
+const DONE = 'ls、dir、nlist、get、put、mget、mput、prompt、cd、cdup、pwd、mkdir、rmdir、lcd、lpwd、delete、rename、size、passive、epsv4、epsv6、preserve、binary、ascii、system、status、user、open、close、bye';
 /** 打的那個字是哪一個指令：完全一樣的優先，不然看是不是只有一個指令以它開頭。null：沒有這個指令；''：不只一個 */
 function lookup(word) {
   if (CMDS.includes(word)) return word;
@@ -108,6 +110,8 @@ export function ftpTool(env, h) {
     return true;
   }
   const askName = (x) => { x.stage = 'name'; x.ask = `Name (${x.host}:${USER}):`; };
+  /** 連上之後登入：ftp -a 是 anonymous（密碼是 tnftp 的 anonpass，預設「anonymous@」；有寫帳號也一樣），有寫帳號就直接送，不然問 */
+  const login = (x, user) => (x.anon ? sendUser(x, 'anonymous', 'login', ANONPASS) : user ? sendUser(x, user, 'login') : askName(x));
   /** USER：伺服器要密碼（331）就接著問。how：'login'（一開始 / open）或 'user'（user 指令）—— 失敗時 tnftp 說的話不一樣 */
   function sendUser(x, name, how, pass) {
     x.how = how;
@@ -115,7 +119,7 @@ export function ftpTool(env, h) {
     if (r.gone) { lost(x, r); return; }
     reply(r.lines);
     env.commit();
-    if (!r.ok) { loginFailed(x); return; }
+    if (!r.ok) { loginFailed(x); if (r.reason) hint(r.anonOnly ? `${r.reason}。ftp -a 會自動用 anonymous 登入` : r.reason); return; }
     if (pass != null) sendPass(x, pass); else x.stage = 'pass';
   }
   const loginFailed = (x) => { x.stage = 'cmd'; if (x.how === 'user') print('Login failed.'); else bad('ftp: Login failed'); };
@@ -132,28 +136,36 @@ export function ftpTool(env, h) {
     if (p.gone) { lost(x, p); return; }
     p.lines.forEach((l) => print(l));
     x.type = 'binary';
+    if (r.note && !app.ftpAnonTold) { app.ftpAnonTold = true; hint(r.note); }
     env.commit();
   }
 
-  /** ftp [-p] [-A] [-n] [[帳號@]主機 [埠]]：沒有寫主機就直接進 ftp>。被 Ctrl+C 打斷回傳 false */
+  /** ftp [-p] [-A] [-n] [-a] [[帳號@]主機 [埠]]：沒有寫主機就直接進 ftp>。被 Ctrl+C 打斷回傳 false */
   async function start(args, line) {
     const x = { tool: 'ftp', stage: 'busy', conn: null, host: '', ip: '', passive: true, fallback: true, epsv: true, epsvBad: false, epsv6: true, epsv6Bad: false, fam: 0, type: 'ascii', line, how: 'login', lcwd: h.cwd(), prompting: true };
     const pos = [];
     let auto = true;
+    // 選項可以合在一起寫（-ap）。-a：anonymous 登入；-d -e -f -g -i -t -V -v 這個模擬不管
+    const flag = (ch) => {
+      if (ch === 'p') { x.passive = true; x.fallback = false; }
+      else if (ch === 'A') { x.passive = false; x.fallback = false; }
+      else if (ch === 'n') auto = false;
+      else if (ch === 'a') x.anon = true;
+      else if (ch === '4' || ch === '6') x.fam = +ch;
+      else if (!'defgitVv'.includes(ch)) return false;
+      return true;
+    };
     for (const a of args) {
-      if (a === '-p') { x.passive = true; x.fallback = false; }
-      else if (a === '-A') { x.passive = false; x.fallback = false; }
-      else if (a === '-n') auto = false;
-      else if (a === '-4' || a === '-6') x.fam = +a[1];
-      else if (/^-[46aadefgitVv]+$/.test(a)) continue;
-      else if (a.startsWith('-')) {
+      if (/^-[^-]/.test(a) && [...a.slice(1)].every(flag)) continue;
+      if (a.startsWith('-')) {
         print('usage: ftp [-46AadefginpRtVv] [-N netrc] [-o outfile] [-P port] [-q quittime]', 'warn');
         print('           [-r retry] [-s srcaddr] [-T dir,max[,inc]] [-x xferbufsize]', 'warn');
         print('           [[user@]host [port]] [host:path[/]] [file:///file]', 'warn');
         print('           [ftp://[user[:pass]@]host[:port]/path[/]]', 'warn');
-        hint('例如 ftp 10.0.99.30（-p：只用被動模式；-A：只用主動模式；-n：先不登入）');
+        hint('例如 ftp 10.0.99.30（-p：只用被動模式；-A：只用主動模式；-n：先不登入；-a：用 anonymous 登入公開的伺服器，例如 ftp -a ftp.example.org）');
         return undefined;
-      } else pos.push(a);
+      }
+      pos.push(a);
     }
     let host = pos[0] || '', user = '';
     const bareHost = host.slice(host.lastIndexOf('@') + 1);
@@ -168,7 +180,7 @@ export function ftpTool(env, h) {
       if (ok === false) return false; // 一開始連線的時候按 Ctrl+C：tnftp 直接結束，回到 shell
       h.begin(x);
       x.stage = 'cmd';
-      if (ok && auto) { if (user) sendUser(x, user, 'login'); else askName(x); }
+      if (ok && auto) login(x, user);
     } else { h.begin(x); x.stage = 'cmd'; }
     return x;
   }
@@ -247,7 +259,7 @@ export function ftpTool(env, h) {
       if (!cm.ok) { ftpPortDrop(st(), c, pt); rp(cm.lines); hint(cm.reason); env.commit(); return; }
       let ac = ftpActiveConnect(st(), c, pt);
       trace(x, '主動模式的資料連線', ac.res);
-      const srv = st().devices[c.to];
+      const srv = ftpServerOf(st(), c);
       const w = await env.waitConn(ac.res, {
         hangs: (r) => connHangs(r, c.to, v6), at: FTP_ACTIVE_RETX, giveUp: FTP_WAIT, title: title(x, '主動模式的資料連線'),
         run: (s, extra) => (ac = ftpActiveConnect(s, c, pt, extra)).res,
@@ -297,7 +309,8 @@ export function ftpTool(env, h) {
     if (list && quiet) quiet.push(...xf.rows); else if (list) xf.rows.forEach((l) => print(l, 'pre')); else print(ftpMeter(xf.bytes, xf.rate, env.cols()), 'pre');
     h.spend(xf.secs); // 傳檔案花掉的時間：模擬時鐘跟著走
     const fin = ftpFinish(st(), c, data, op, xf);
-    if (save && xf.file) homePut(st(), dev(), save, xf.file); // 檔案的時間是傳完的那一刻
+    // 檔案的時間：preserve（tnftp 的預設）照伺服器上的修改時間（傳完之後問的 MDTM），關掉的話是傳完的那一刻
+    if (save && xf.file) homePut(st(), dev(), save, xf.file, x.preserve !== false ? (xf.file.t ?? -1) : undefined);
     if (fin.gone) {
       // 資料傳完了，控制連線上的 226 卻回不來
       print('（資料傳完了，伺服器的「226 Transfer complete.」卻一直沒有來。按 Ctrl+C 中斷）', 'warn');
@@ -309,6 +322,7 @@ export function ftpTool(env, h) {
       return;
     }
     rp(fin.lines);
+    if (xf.note) hint(xf.note);
     if (!list) print(ftpSummary(xf.bytes, xf.secs, up));
     env.commit();
   }
@@ -319,7 +333,7 @@ export function ftpTool(env, h) {
     print(x.conn ? `Connected to ${x.host}.` : 'Not connected.');
     ['No proxy connection.', 'Gate ftp: off, server (none), port ftpgate.', `Passive mode: ${onOff(x.passive)}; fallback to active mode: ${onOff(x.fallback)}.`,
       `Mode: stream; Type: ${x.type}; Form: non-print; Structure: file.`, `Verbose: on; Bell: off; Prompting: ${onOff(x.prompting)}; Globbing: on.`, 'Store unique: off; Receive unique: off.',
-      'Preserve modification times: on.', 'Case: off; CR stripping: on.', 'Ntrans: off.', 'Nmap: off.', 'Hash mark printing: off; Mark count: 1024; Progress bar: on.',
+      `Preserve modification times: ${onOff(x.preserve !== false)}.`, 'Case: off; CR stripping: on.', 'Ntrans: off.', 'Nmap: off.', 'Hash mark printing: off; Mark count: 1024; Progress bar: on.',
       'Get transfer rate throttle: off; maximum: 0; increment 1024.', 'Put transfer rate throttle: off; maximum: 0; increment 1024.', 'Socket buffer sizes: send 16384, receive 131072.',
       'Use of PORT cmds: on.', `Use of EPSV/EPRT cmds for IPv4: ${onOff(x.epsv)}${x.epsv && x.epsvBad ? ' (disabled for this connection)' : ''}.`, `Use of EPSV/EPRT cmds for IPv6: ${onOff(x.epsv6)}${x.epsv6 && x.epsv6Bad ? ' (disabled for this connection)' : ''}.`,
       'Command line editing: on.', 'Version: tnftp 20230507'].forEach((l) => print(l));
@@ -364,7 +378,7 @@ export function ftpTool(env, h) {
       const ok = await connect(x, a[0]);
       x.stage = 'cmd';
       x.opened = true; // 之後問帳號 / 密碼的時候按 Ctrl+C：回到 ftp>，不是整個結束
-      if (ok) askName(x);
+      if (ok) login(x, '');
       return;
     }
     if (c === 'user') {
@@ -409,6 +423,13 @@ export function ftpTool(env, h) {
       return;
     }
     if (c === 'prompt') { x.prompting = !x.prompting; print(`Interactive mode ${onOff(x.prompting)}.`); return; }
+    if (c === 'preserve') {
+      // 抓回來的檔案要不要照伺服器上的修改時間（tnftp 的 togglevar）
+      if (a[0] && a[0] !== 'on' && a[0] !== 'off') { print('usage: preserve [ on | off ]'); return; }
+      x.preserve = a[0] ? a[0] === 'on' : x.preserve === false;
+      print(`Preserve modification times ${onOff(x.preserve)}.`);
+      return;
+    }
     if (c === 'type') {
       if (!a[0]) { print(`Using ${x.type} mode to transfer files.`); return; }
       if (!['ascii', 'binary', 'image'].includes(a[0])) { print(`${a[0]}: unknown mode.`); return; }
@@ -524,7 +545,7 @@ export function ftpTool(env, h) {
     if (names) print(`local: ${local} remote: ${remote}`);
     if (!lp.ok || isBuiltin(lp.key)) { bad(`ftp: Can't access \`${local}': ${!lp.ok && lp.why === 'nodir' ? 'No such file or directory' : 'Permission denied'}`); if (!lp.ok && lp.why === 'outside') hint('這個模擬的電腦只有家目錄（~）和它底下的目錄'); else if (!lp.ok) hint(`本機沒有 ${local} 的上一層目錄：先在 shell 用 mkdir，或 get 的第二個參數寫別的檔名`); return; }
     if (!lp.name) { bad(`ftp: Can't open \`${local}': Is a directory`); return; }
-    await dataOp(x, { cmd: 'RETR', path: remote, type: x.type === 'binary' ? 'I' : 'A' }, lp.key);
+    await dataOp(x, { cmd: 'RETR', path: remote, type: x.type === 'binary' ? 'I' : 'A', ...(x.preserve === false ? { noMdtm: true } : {}) }, lp.key);
   }
   /** 上傳一個檔案（sendrequest）：本機打不開、不是一般的檔案，就什麼都不送 */
   async function putOne(x, local, remote, names) {

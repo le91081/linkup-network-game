@@ -14159,5 +14159,88 @@ console.log('\nFortiGate 連到別台：execute ssh <帳號>@<位址>、execute 
     'execute ssh-options source 不是自己的位址：bind … Cannot assign requested address；reset 改回自動，interface 指定出去的介面，view-settings 看目前的設定');
 }
 
+console.log('\n網際網路上的公開 FTP 伺服器（ftp.example.org）：只收 anonymous、chroot 在 /、.message、唯讀、/upload 只能寫；本機的伺服器不開 anonymous；IOS 的 copy ftp:// 沒寫帳號就是 anonymous');
+{
+  const F = await import('../src/engine/hostftp.js');
+  const X = await import('../src/engine/hostxfer.js');
+  const { PUB_FTP } = await import('../src/engine/pubftp.js');
+  const { parseIp6 } = await import('../src/engine/ip6.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const level = (id, v6) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); if (v6) st.v6 = true; settle(st); return st; };
+  /** 一次列目錄 / 傳檔案（被動模式），照終端機的 ftp 走的順序 */
+  const run = (st, c, cmd, path, o = {}) => {
+    const op = { cmd, path, file: o.file, type: 'I', opts: o.opts }, r = { ok: false };
+    F.ftpPrep(st, c, op);
+    r.pv = F.ftpPasv(st, c, true); if (!r.pv.ok) return r;
+    r.dc = F.ftpPasvConnect(st, c, r.pv); if (!r.dc.ok) return r;
+    r.cm = F.ftpCommand(st, c, op, { data: r.dc.data }); if (!r.cm.ok) return r;
+    r.x = F.ftpTransfer(st, c, r.dc.data, op, r.cm); if (!r.x.ok) return r;
+    r.fin = F.ftpFinish(st, c, r.dc.data, op, r.x); r.ok = r.fin.ok;
+    return r;
+  };
+  const s = level('l04'), inet = s.devices.inet, pub = inet.inet.hosts.find((h) => h.ftp && h.ftp.pub);
+  ok(pub && pub.ip === PUB_FTP.ip && inet.inet.dns['ftp.example.org'] === PUB_FTP.ip && !pub.ip6 && pub.services.some((x) => x.port === 21),
+    '網際網路上有 ftp.example.org（93.184.215.21，TCP 21，DNS 查得到）；沒有 IPv6 的網際網路不給它 AAAA');
+  const o = F.ftpOpen(s, 'pc-1', parseIp(PUB_FTP.ip)), c = o.conn;
+  const u1 = F.ftpUser(s, c, 'bob'), p1 = F.ftpPass(s, c, 'x');
+  ok(o.ok && o.lines[0] === '220 (vsFTPd 3.0.5)' && !u1.ok && u1.lines[0] === '530 This FTP server is anonymous only.' && u1.anonOnly && p1.lines[0] === '503 Login with USER first.' && !c.authed,
+    '從家裡的電腦（NAT 後面）連得到；別的帳號一送 USER 就是 530 This FTP server is anonymous only.，接著的 PASS 是 503 Login with USER first.');
+  const u2 = F.ftpUser(s, c, 'Anonymous'), p2 = F.ftpPass(s, c, 'user@');
+  F.ftpPost(s, c);
+  ok(u2.lines[0] === '331 Please specify the password.' && p2.ok && p2.lines[0] === '230 Login successful.' && /chroot/.test(p2.note) && F.ftpSimple(s, c, 'PWD').lines[0] === '257 "/" is the current directory',
+    'anonymous（大小寫都可以）：還是會問密碼，隨便填都是 230 Login successful.；PWD 是 "/"（chroot 在伺服器的 /srv/ftp）');
+  const l1 = run(s, c, 'LIST', '');
+  ok(l1.ok && l1.x.rows.join('\n') === ['-rw-r--r--    1 ftp      ftp           587 Mar 18  2025 README', 'drwxr-xr-x    3 ftp      ftp          4096 Nov 02  2024 pub', 'drwx-wx-wx    2 ftp      ftp          4096 Jun 20  2023 upload'].join('\n'),
+    'LIST：擁有者一律是 ftp（hide_ids=YES），半年以前的檔案寫年份（Mar 18  2025），/upload 是 drwx-wx-wx；被動模式的資料連線連得到伺服器暫時開的埠');
+  const cw = F.ftpSimple(s, c, 'CWD', 'pub/test'), cw2 = F.ftpSimple(s, c, 'CWD', '/pub/test');
+  ok(/^250-The sizes are exact: 1MB\.bin is 1048576 bytes.*\n250-Use "binary".*\n250 Directory successfully changed\.$/.test(cw.lines[0]) && cw2.lines[0] === '250 Directory successfully changed.' && F.ftpSimple(s, c, 'PWD').lines[0] === '257 "/pub/test" is the current directory',
+    'cd 進有 .message 的目錄：250 前面先印它的內容（250-…，dirmessage_enable=YES）；同一個連線再進去一次就不印了');
+  const g = run(s, c, 'RETR', '1MB.bin');
+  ok(g.ok && g.x.lines[0] === '150 Opening BINARY mode data connection for 1MB.bin (1048576 bytes).' && g.x.file.size === 1048576 && F.ftpSimple(s, c, 'MDTM', '1MB.bin').lines[0] === '213 20241102031500' && /^226 Transfer complete/.test(g.fin.lines[0]),
+    'get 1MB.bin：大小剛好 1048576；MDTM 是伺服器上確切的時間（20241102031500）');
+  const den = ['DELE 1MB.bin', 'MKD x', 'RNFR MD5SUMS', 'RMD x'].map((v) => F.ftpSimple(s, c, ...v.split(' ')));
+  ok(den.every((r) => !r.ok && r.lines[0] === '550 Permission denied.') && /anon_other_write_enable/.test(den[0].reason), '刪除、建目錄、改名都是 550 Permission denied.（anon_mkdir_write_enable、anon_other_write_enable 都是 NO）');
+  const up = ['CDUP', 'CDUP', 'CDUP'].map((v) => F.ftpSimple(s, c, v)), et = F.ftpSimple(s, c, 'CWD', '/etc');
+  ok(up.every((r) => r.ok) && F.ftpSimple(s, c, 'PWD').lines[0] === '257 "/" is the current directory' && et.lines[0] === '550 Failed to change directory.' && /chroot|\/srv\/ftp/.test(et.reason),
+    'chroot：在 / 的 cd .. 還是 /（250），/etc 看不到（550，說明伺服器把 anonymous 關在 /srv/ftp）');
+  const file = { size: 2000, md5: 'aa', kind: 'other' };
+  const s1 = run(s, c, 'STOR', 'note.txt', { file }), s2 = run(s, c, 'STOR', '/upload/note.txt', { file }), s3 = run(s, c, 'STOR', 'upload/note.txt', { file });
+  ok(s1.cm.lines[0] === '553 Could not create file.' && s2.ok && s2.x.lines[0] === '150 Ok to send data.' && pub.files['upload/note.txt'].mode === '-rw-------' && s3.cm.lines[0] === '553 Could not create file.' && /O_EXCL/.test(s3.cm.reason),
+    '上傳：/ 底下是 553 Could not create file.；/upload 收得下（存成 600）；同名的不能蓋（553，anonymous 的上傳是 O_EXCL）');
+  const lu = run(s, c, 'LIST', 'upload'), ru = run(s, c, 'RETR', 'upload/note.txt');
+  ok(lu.ok && !lu.x.rows.length && lu.fin.lines[0] === '226 Transfer done (but failed to open directory).' && lu.x.note && ru.cm.lines[0] === '550 Failed to open file.',
+    '/upload 列不出來：150 之後什麼都沒有，226 Transfer done (but failed to open directory).；自己傳的也抓不回來（550 Failed to open file.）');
+  F.ftpQuit(s, c);
+  s.clock = (s.clock || 0) + 3601;
+  const o2 = F.ftpOpen(s, 'pc-1', parseIp(PUB_FTP.ip));
+  F.ftpUser(s, o2.conn, 'ftp'); F.ftpPass(s, o2.conn, '');
+  const s4 = run(s, o2.conn, 'STOR', 'upload/note.txt', { file });
+  ok(s4.ok && !!pub.files['upload/note.txt'], '一小時之後 /upload 裡的檔案被清掉（README 說的）：同樣的名字又傳得上去；ftp 這個帳號也是 anonymous，空的密碼也可以');
+  F.ftpQuit(s, o2.conn);
+  // tnftp 的 preserve：抓回來的檔案照伺服器上的時間；GNU ls 半年以前的寫年份
+  X.homePut(s, s.devices['pc-1'], '1MB.bin', g.x.file, g.x.file.t);
+  ok(X.fileStamp(s, s.devices['pc-1'], s.devices['pc-1'].home['1MB.bin'].t) === 'Nov  2  2024' && X.fileStamp(s, s.devices['pc-1'], -1).includes(':'), '抓回來的檔案保留伺服器上的修改時間（preserve）：ls -l 半年以前的寫年份（Nov  2  2024）');
+  // 區網裡的伺服器（anonymous_enable=NO）
+  const t = level('l143'), lo = F.ftpOpen(t, 'pc1', parseIp('10.10.99.30'));
+  const lu1 = F.ftpUser(t, lo.conn, 'anonymous'), lp1 = F.ftpPass(t, lo.conn, 'me@');
+  ok(lu1.lines[0] === '331 Please specify the password.' && lp1.lines[0] === '530 Login incorrect.' && /anonymous_enable=NO/.test(lp1.reason), '區網裡的伺服器沒有開 anonymous（Ubuntu 預設）：331 照樣問密碼，接著 530 Login incorrect.，說明 anonymous 在那裡只是不存在的帳號');
+  // IPv6
+  const v = level('l118', true), vi = v.devices.inet.inet.hosts.find((h) => h.ftp);
+  const vo = F.ftpOpen(v, 'pc1', parseIp6(PUB_FTP.ip6));
+  F.ftpUser(v, vo.conn, 'anonymous'); F.ftpPass(v, vo.conn, 'x@');
+  const vl = run(v, vo.conn, 'LIST', '');
+  ok(vi.ip6 === PUB_FTP.ip6 && v.devices.inet.inet.dns6['ftp.example.org'] === PUB_FTP.ip6 && vo.ok && vl.ok && vl.pv.lines[0].startsWith('229 Entering Extended Passive Mode (|||'), '有 IPv6 的網際網路也給它 AAAA（2606:2800:220:1::21）：IPv6 一樣登入、EPSV 的資料連線連得到');
+  // IOS 的 copy
+  const r = level('l29'), S = iosSession(() => r.devices.rt, () => r, null, { console: true });
+  const cli = async (...ls) => { const out = []; for (const l of ls) { const x = await iosRun({ state: r, showTrace() {}, refreshLive() {}, tick() {} }, 'rt', S, l, (y) => out.push(y)); if (x && x.changed) settle(r); } return out.join('\n'); };
+  const a = await cli('enable', `copy ftp://${PUB_FTP.ip}/pub/test/1MB.bin flash:`, '');
+  const b = await cli(`copy running-config ftp://${PUB_FTP.ip}/r1-confg`, '');
+  const d = await cli(`copy ftp://bob:x@${PUB_FTP.ip}/README flash:`, '');
+  ok(/Destination filename \[1MB\.bin\]\?/.test(a) && /\[OK - 1048576 bytes\]/.test(a) && r.devices.rt.flash.files['1MB.bin'] && /\(Permission denied\)/.test(b) && /\(Incorrect Login\/Password\)/.test(d) && /anonymous only|只收 anonymous/.test(d),
+    'IOS 的 copy ftp://：沒寫帳號就是 anonymous，抓得下來；預設的檔名是網址最後那一段（[1MB.bin]）；上傳到 / 是 Permission denied；別的帳號是 Incorrect Login/Password（說明只收 anonymous）');
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

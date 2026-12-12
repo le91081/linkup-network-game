@@ -1856,3 +1856,34 @@ test('FortiGate 的 execute ssh：不問主機金鑰、密碼欄不顯示、提�
   await expect(out(page)).toContainText('Telnet to local telnet server is not allowed');
   expect(await scan(page, '#panel', 'FortiGate・CLI（execute ssh）')).toEqual([]);
 });
+
+test('網際網路上的公開 FTP 伺服器：ftp -a 用 anonymous 登入、cd 進去先印 .message、抓回來保留伺服器上的時間、只能下載、/upload 列不出來', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const prompt = page.locator('#panel .term-line');
+  await typeCmd(page, 'ftp -a ftp.example.org');
+  await expect(out(page)).toContainText('Connected to ftp.example.org.');
+  await expect(out(page)).toContainText('331 Please specify the password.');
+  await expect(out(page)).toContainText('230 Login successful.');
+  await expect(out(page)).toContainText('看到的 / 其實是伺服器上的 /srv/ftp');
+  await expect(prompt).toContainText('ftp>');
+  await typeCmd(page, 'ls');
+  await expect(out(page)).toContainText(/-rw-r--r-- +1 ftp +ftp +587 Mar 18 {2}2025 README/);
+  await expect(out(page)).toContainText(/drwx-wx-wx +2 ftp +ftp +4096 Jun 20 {2}2023 upload/);
+  await typeCmd(page, 'cd pub/test');
+  await expect(out(page)).toContainText('250-The sizes are exact: 1MB.bin is 1048576 bytes');
+  await expect(out(page)).toContainText('250 Directory successfully changed.');
+  await typeCmd(page, 'get 1MB.bin');
+  await expect(out(page)).toContainText('150 Opening BINARY mode data connection for 1MB.bin (1048576 bytes).');
+  await expect(out(page)).toContainText('1048576 bytes received in');
+  await typeCmd(page, 'delete MD5SUMS');
+  await expect(out(page)).toContainText('550 Permission denied.');
+  await typeCmd(page, 'ls /upload');
+  await expect(out(page)).toContainText('226 Transfer done (but failed to open directory).');
+  await typeCmd(page, 'bye');
+  await expect(out(page)).toContainText('221 Goodbye.');
+  await typeCmd(page, 'ls -l 1MB.bin');
+  await expect(out(page)).toContainText(/1048576 Nov {2}2 {2}2024 1MB\.bin/);
+  expect(await scan(page, '#panel', '主機・終端機（公開的 FTP 伺服器）')).toEqual([]);
+});

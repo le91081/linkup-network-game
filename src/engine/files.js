@@ -217,6 +217,7 @@ function ftpXfer(state, d, o) {
   const srv = r.srv, mode = d.ftpActive ? '主動' : '被動', cisco = isCiscoOs(d);
   const fail = (err, reason) => ({ ok: false, err, reason, res: r.res, secs: r.secs || 0, talk: r.lines, stage: r.stage });
   if (r.stage === 'connect') return fail(connErrno(r.res, d.id) === 'refused' ? 'Connection refused' : 'Timed out', r.reason);
+  if (r.stage === 'login' && r.anonOnly) return fail('Incorrect Login/Password', `${r.reason}（網址裡不要寫帳號，或寫 ftp://anonymous:<email>@…；IOS 沒寫帳號就是 anonymous）`);
   if (r.stage === 'login') return fail('Incorrect Login/Password', `${srv.name} 的 FTP 帳號或密碼錯誤${o.user ? '' : cisco ? '（還沒有設定 FTP 帳號：ip ftp username / ip ftp password，或寫在網址裡 ftp://帳號:密碼@伺服器/檔名）' : ''}`);
   if (r.stage === 'file') return fail(get ? 'No such file or directory' : 'Permission denied', r.reason);
   if (r.stage === 'data') {

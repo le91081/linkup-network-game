@@ -459,6 +459,8 @@ function deliver(dev, inIf, pkt, state) {
     const h = dev.inet.hosts.find((x) => parseIp(x.ip) === pkt.dst);
     if (pkt.proto === 'icmp') return ok;
     if (h && h.services.some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return ok;
+    // 公開的 FTP 伺服器（engine/pubftp.js）：被動模式的資料連線連的是它暫時開的埠
+    if (h && h.ftp && pkt.proto === 'tcp' && state && listening(state, dev, pkt.dport)) return ok;
     return refuse(`${h ? h.name : fmtIp(pkt.dst)} 沒有在 ${PROTO}/${pkt.dport} 提供服務`);
   }
   const owner = dev.ifaces.find((i) => i.rt.ip === pkt.dst);

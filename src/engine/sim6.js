@@ -468,7 +468,12 @@ function deliver6(state, dev, pkt, inIf, quiet) {
   if (pkt.proto === 'icmp' && !pkt.reply && dev.kind === 'firewall' && inIf && Array.isArray(inIf.access6) && !inIf.access6.includes('ping') && owns6(inIf, pkt.dst)) return `${dev.name} 的 ${inIf.label} 介面的 ip6-allowaccess 裡沒有 ping：不回應 IPv6 的 ping`;
   if (pkt.reply || pkt.proto === 'icmp') return '';
   const h = inetHost6(dev, pkt.dst);
-  if (h) return (h.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport) ? '' : `${h.name} 沒有在 ${pkt.proto.toUpperCase()}/${pkt.dport} 提供服務（連線被拒絕）`;
+  if (h) {
+    if ((h.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return '';
+    // 公開的 FTP 伺服器：EPSV 暫時開的埠
+    if (h.ftp && pkt.proto === 'tcp' && (((state.dyn || {}).listen || {})[dev.id] || []).some((x) => x.port === pkt.dport && (state.clock || 0) < x.until)) return '';
+    return `${h.name} 沒有在 ${pkt.proto.toUpperCase()}/${pkt.dport} 提供服務（連線被拒絕）`;
+  }
   if (pkt.proto === 'udp' && pkt.dport === 547 && dev.ifaces.some((i) => i.dhcp6)) return '';
   if (pkt.proto === 'udp' && pkt.dport === 53 && (dev.dnsZone || dev.dnsRecords || dev.dnsProxy)) return ''; // DNS 伺服器也用 IPv6 回答
   if (pkt.proto === 'tcp' && pkt.dport === 5201 && dev.kind === 'host') return '';

@@ -56,8 +56,9 @@ export function homePath(user, p, o) {
   return { ok: true, dir: parent, name: baseOf(full), key: full };
 }
 /** 把一個檔案放進家目錄（蓋掉同名的） */
-export function homePut(state, d, key, file) {
-  (d.home ||= {})[key] = { ...clone(file), t: state.clock || 0 };
+/** 放進家目錄。t：檔案的時間（預設是現在；tnftp 的 preserve 照伺服器上的時間） */
+export function homePut(state, d, key, file, t) {
+  (d.home ||= {})[key] = { ...clone(file), t: t ?? (state.clock || 0) };
 }
 /**
  * mkdir <相對於家目錄的路徑>。parents 是 -p：上層沒有的一起做，已經有了也不算錯。
@@ -100,8 +101,11 @@ export { meterLine } from './meter.js';
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 /** ls -l 的日期：Jan  5 09:12。t 是檔案寫入時的模擬時鐘；負的是關卡開始之前就有的檔案 */
 export function fileStamp(state, d, t) {
-  const now = deviceTime(state, d), ago = t >= 0 ? (state.clock || 0) - t : (state.clock || 0) + 269100;
+  // -1：關卡開始之前（三天前）；比 -1 更小的是確切的時間（公開的 FTP 伺服器上抓回來、保留了修改時間的檔案）
+  const now = deviceTime(state, d), ago = t >= 0 || t < -1 ? (state.clock || 0) - t : (state.clock || 0) + 269100;
   const x = new Date(now.ms - ago * 1000 + now.tz.off * 3600000);
+  // GNU ls：半年以前（或在未來）的寫年份，不寫時刻
+  if (ago > 15778476 || ago < 0) return `${MON[x.getUTCMonth()]} ${String(x.getUTCDate()).padStart(2)}  ${x.getUTCFullYear()}`;
   return `${MON[x.getUTCMonth()]} ${String(x.getUTCDate()).padStart(2)} ${two(x.getUTCHours())}:${two(x.getUTCMinutes())}`;
 }
 /** ls -lh 的大小：1523、1.5K、664M、1.1G */

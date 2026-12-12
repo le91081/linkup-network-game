@@ -75,7 +75,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
-| 主機的檔案傳輸（之後） | 網際網路上的公開 FTP 伺服器（anonymous） | 現在只有關卡裡的檔案伺服器 |
+| 主機的檔案傳輸（之後） | tnftp 的 `ftp ftp://主機/路徑` 直接抓檔（auto-fetch）、`wget` / `curl` 的 ftp:// | 現在要先 `ftp <主機>` 連上去再 `get` |
 
 ---
 
@@ -175,6 +175,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 設備連到別台與 copy 的 IPv6 | ✅ | IOS 的 `ssh -l … [-vrf]` / `telnet … [/vrf] [/source-interface]`、NX-OS 的 `ssh` / `ssh6` / `telnet` / `telnet6 … [vrf]`（IPv4 與 IPv6）：連上之後打的每一行在對方執行（sess.hop），可以一層一層往下連；IOS 不問主機金鑰、`% Authentication failed.`、`[Connection to … closed by foreign host]`，NX-OS 是 OpenSSH 的問法；連不上的訊息照各自的用戶端；`ip ssh \| telnet source-interface`（IPv6 也看它）；IOS `copy` 的 `tftp://[IPv6]/`、`scp://`、`ftp://`（FTP 送 EPSV / EPRT），沒加中括號是 `%Error parsing`；NX-OS 的 `username … role network-admin`（完整權限）與 `password 5` 的 running-config；IOS `show users` 的 IPv6 是大寫 | 11-12、11-15、9-1、9-4 |
 | ZBF 管 IPv6 | ✅ | 同一套 zone、zone-pair、policy-map 管 IPv6（轉送與給路由器自己的 self zone）：沒有 zone-pair 不通、class-default 丟掉；`match protocol` 兩種都比對、`match access-group` 只比對 `ipv6 access-list`（只有 IPv4 的 ACL 時提示）；inspect 的 IPv6 連線表（state.dyn.zbf6，照 parameter-map 的預設值計時，過期後的封包被丟掉），相關的 ICMPv6 錯誤跟著放行；pass 的回程比對不到 match protocol 時提示；`show policy-map type inspect zone-pair sessions` 印 IPv6 的連線與 SIS_OPENING / SIS_CLOSING，協定欄印比對到的協定（IPv4 也是） | 6-14 |
 | FortiGate 連到別台 | ✅ | `execute ssh <帳號>@<IP> [<埠>]`、`execute ssh6`、`execute telnet <IP> [<埠>]`（sess.hop，和 IOS / NX-OS 共用 ui/ioshop.js）：不問主機金鑰（Warning: Permanently added）、OpenSSH 的密碼與錯誤訊息、ssh 只走 IPv4 / ssh6 只走 IPv6、telnet 沒有 Escape 那一行、telnet 到自己被拒絕、`Failed to connect to specified unit.`；`execute ssh-options | ssh6-options | telnet-options interface | source | view-settings | reset`（不是自己的位址：bind 失敗）；FortiGate 的 CLI 分頁在問密碼時隱藏輸入、封包追蹤的標題用原本的指令；fortiSession 的 hop / pending / depth | 7-6 |
+| 公開的 FTP 伺服器 | ✅ | 網際網路上的 ftp.example.org（engine/pubftp.js，inet.hosts 裡的一筆，hostftp.js 的 srvOf 找到它）：anonymous_enable=YES、local_enable=NO（530 This FTP server is anonymous only.）、chroot、hide_ids、dirmessage（250-）、只能下載（550 Permission denied.）、/upload 只能寫（226 Transfer done (but failed to open directory).、O_EXCL、一小時清掉）；`ftp -a`、`preserve`（抓回來的檔案保留伺服器上的時間）、vsftpd 與 GNU ls 半年以前寫年份；IPv6 的 AAAA；被動模式的資料連線連得到網際網路上的主機；IOS copy 沒寫帳號是 anonymous、預設檔名是網址最後那一段 | 1-4 |
 | HTTP(S) 服務內容與憑證 | ✅ | 網站伺服器的「網站」分頁（標題、HTTP 301 轉到 HTTPS、目前的憑證、產生 CSR 交給 CA 簽發）；`curl` 會驗證憑證並給出和真的 curl 一樣的錯誤（`(60)` 過期 / 尚未生效 / 名稱不符 / 自簽 / 不信任的簽發者、`(35)` 沒有憑證），`-k`、`-v`、`-I`、`-L`；任務目標 `https`。網路設備的管理網頁出廠是自簽憑證 | 11-6、11-14、11-17 |
 | 負載平衡（地端） | ✅ | F5 BIG-IP i2800：self IP 與預設閘道；virtual server（VIP:埠、pool、SNAT None / Auto Map、source_addr persistence、Enabled / Disabled）；pool（Round Robin、Least Connections，成員 Enabled / Disabled / Forced Offline）；健康檢查（內建 tcp、http、https、gateway_icmp，自訂 http monitor 的 Send / Receive String：Receive String 空的時候 500 也算活著）；BIG-IP 替 VIP 回應 ARP、不屬於 virtual server 的流量預設拒絕、self IP 的 Port Lockdown；沒有 SNAT 時伺服器直接回給用戶端（非對稱路由）；網站伺服器的 HTTP 狀態碼（curl、`http` 任務目標的 `tries`） | 4-8 |
 
@@ -413,7 +414,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | --- | --- | --- | --- |
 | 引擎測試 | ✅ | 關卡重播、負面案例、故障情境、CLI 來回驗證、時鐘、頻寬、資料檢查 | — |
 | 建置 | ✅ | `vite build` | — |
-| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 889 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 827 個約 11 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
+| 瀏覽器端測試 | ✅ | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 891 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 827 個約 11 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
 | 靜態檢查 | ✅ | ESLint 9（`npm run lint`）：`eslint.config.js` 用 recommended 的規則，瀏覽器、Node、Service Worker 各自的全域變數；沒用到的參數不算（面板函式的介面一致），中文的全形空白與比對命令列輸出的多個空白是故意的。第一次跑抓到的真正問題：Linux 終端機的 `sudo ip link set … mtu` 與 `sudo ip route flush cache` 用到另一個函式裡的 `sudo`（一執行就 ReferenceError）、`show cdp neighbors` 定義了兩次（前面那個舊的從來沒有用到）、return 之後到不了的程式、六十幾個沒用到的 import 與變數，都已經修好 | — |
 | 模組拆分 | ✅ | `sim.js` 原本 3200 行，依層級拆成 `engine/sim/` 底下 12 個模組（core、phys、l2、wifi、l3、tunnels、auth、forward、transact、resolve、objectives、bandwidth），各 60 – 660 行；`sim.js` 只留重新計算與模擬時鐘（約 270 行），並匯出和拆開之前一模一樣的 71 個公開名稱，其他程式不用改 | — |
 | 打包體積 | ✅ | 分成 three.js、引擎、關卡與題庫、介面四個檔案（各 220 – 520 KB），改關卡時不用重新下載 three.js 與引擎 | — |

@@ -6090,7 +6090,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     if (src.kind === 'flash' && !src.file) return ask(out, 'Source filename', '', (v, o) => { src.file = flashPath(v); return copyStep(job, o); });
     if (!job.asked) {
       job.asked = true;
-      const def = remoteKind(dst) ? (src.kind === 'flash' ? src.file : `${hostName(d).toLowerCase()}-confg`) : dst.kind === 'flash' ? (dst.file || src.file) : dst.kind === 'run' ? 'running-config' : 'startup-config';
+      // 從伺服器抓到 flash：預設的檔名是網址裡最後那一段（ftp://…/pub/test/1MB.bin → 1MB.bin），目錄不帶過來
+      const def = remoteKind(dst) ? (src.kind === 'flash' ? src.file : `${hostName(d).toLowerCase()}-confg`) : dst.kind === 'flash' ? (dst.file || (remoteKind(src) ? String(src.file).slice(String(src.file).lastIndexOf('/') + 1) : src.file)) : dst.kind === 'run' ? 'running-config' : 'startup-config';
       return ask(out, 'Destination filename', dst.file || def, (v, o) => { if (dst.kind !== 'run' && dst.kind !== 'start') dst.file = dst.kind === 'flash' ? flashPath(v) : v; return copyStep(job, o); });
     }
     return copyRun(job, out);

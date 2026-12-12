@@ -16,6 +16,9 @@
 // IPv6（conn.v6，位址是 BigInt）：PASV / PORT 只寫得下 IPv4 的位址，所以 tnftp 在 IPv6 上只用 EPSV / EPRT（EPRT |2|位址|埠|）；
 // 關掉 epsv6 的話它改送 LPSV / LPRT，vsftpd 不認得（500 Unknown command.）。vsftpd 對 IPv6 的 PASV 回 227 (0,0,0,0,…)。
 // IPv6 沒有 NAT，伺服器看到的用戶端位址就是用戶端自己的位址
+//
+// 網際網路上的公開 FTP 伺服器（ftp.example.org，engine/pubftp.js）：連線的另一端是 internet 那台設備，伺服器本身是 inet.hosts 裡的一筆（srvOf）。
+// anonymous 登入（conn.anon）：chroot 在 /（伺服器的 /srv/ftp），只能下載，/upload 只能寫
 import { closeFlow, connHangs, ephPort, flowBulk, flowPush, flowSend, ftpAlg, throughput, transact } from './sim.js';
 import { fmtIp, parseIp } from './ip.js';
 import { fmtIp6, parseIp6 } from './ip6.js';
@@ -23,6 +26,7 @@ import { transact6 } from './sim6.js';
 import { deviceTime } from './ops.js';
 import { ftpText, onBulk } from './wire.js';
 import { isFtp } from './files.js';
+import { pubFtpAt, pubPrune, inWo } from './pubftp.js';
 import { walkPath, parentOf, baseOf, joinPath, childrenOf, isEmptyDir, dirStamp, movePath, hasGlob, globMatcher, fileMode, MODE_FTP } from './fstree.js';
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -46,6 +50,16 @@ const commas = (ip) => fmtIp(ip).split('.').join(',');
 export const ftpAddr = (ip) => (typeof ip === 'bigint' ? fmtIp6(ip) : fmtIp(ip));
 const UNKNOWN = '500 Unknown command.';
 const someNames = (names, max = 6) => (!names.length ? '上面沒有任何檔案' : `有：${names.slice(0, max).join('、')}${names.length > max ? ` …等 ${names.length} 個` : ''}`);
+/** 控制連線另一端的伺服器：網際網路上的公開 FTP 伺服器是 internet 那台設備裡、照連的位址找到的那一筆（/upload 裡放太久的檔案順便刪掉），其他就是那台設備本身 */
+function srvOf(state, conn) {
+  const d = state.devices[conn.to], pub = pubFtpAt(d, conn.ip, parseIp, parseIp6);
+  if (pub) pubPrune(state, pub);
+  return pub || d;
+}
+export const ftpServerOf = srvOf;
+/** 給大家用的 FTP 伺服器（anonymous_enable=YES、local_enable=NO、hide_ids=YES） */
+const isPub = (srv) => !!(srv && srv.ftp && srv.ftp.anon);
+const ANON = /^(anonymous|ftp)$/i;
 
 // ───────────────────────── 暫時在聽的埠 ─────────────────────────
 
@@ -132,18 +146,21 @@ export function ftpOpen(state, fromId, ip, extra) {
   const conn = { cid, from: fromId, to: srv.id, ip, src: res.srcIp, sport: res.sport, dport: 21, back: res.back, seen: res.seenSrc ?? res.srcIp, user: '', authed: false, fails: 0, type: 'A', cwd: '', last: state.clock || 0,
     ...(res.clamp ? { clamp: res.clamp } : {}), ...(v6 ? { v6: true, mss6: res.mss6 } : {}) };
   const hello = `220 (${FTP_SERVER})`, p = tell(state, conn, hello);
-  if (!p.ok) { closeFlow(state, cid, ends(conn)); return { ok: false, res: p.res, mute: true, reason: `TCP 連線建立了，但 ${srv.name} 的歡迎訊息（220）送不回來：${p.reason}` }; }
+  if (!p.ok) { closeFlow(state, cid, ends(conn)); return { ok: false, res: p.res, mute: true, reason: `TCP 連線建立了，但 ${srvOf(state, conn).name} 的歡迎訊息（220）送不回來：${p.reason}` }; }
   return { ok: true, res, conn, lines: [hello] };
 }
 
 /** USER <帳號>。回傳 { ok（伺服器要密碼）, lines } */
 export function ftpUser(state, conn, user) {
   if (gate(state, conn)) return gone(conn);
-  const rsp = conn.authed ? "530 Can't change to another user." : '331 Please specify the password.';
+  const srv = srvOf(state, conn), anon = ANON.test(user);
+  // 公開的伺服器（local_enable=NO）：不是 anonymous / ftp 的帳號，USER 就被拒絕（vsftpd 不算進登入失敗的次數）
+  const only = !conn.authed && isPub(srv) && !anon;
+  const rsp = conn.authed ? "530 Can't change to another user." : only ? '530 This FTP server is anonymous only.' : '331 Please specify the password.';
   const s = say(state, conn, `USER ${user}`, rsp);
   if (!s.ok) return gone(conn, s);
-  if (!conn.authed) conn.user = user;
-  return { ok: !conn.authed, lines: [rsp], res: s.res };
+  if (!conn.authed) { conn.user = only ? '' : user; conn.anonTry = !only && anon && isPub(srv); }
+  return { ok: !conn.authed && !only, lines: [rsp], res: s.res, ...(only ? { anonOnly: true, reason: `${srv.name} 是公開的 FTP 伺服器（vsftpd 的 local_enable=NO）：只收 anonymous（或 ftp），密碼隨便填，習慣上填自己的 email` } : {}) };
 }
 /**
  * PASS <密碼>：帳號是伺服器「檔案」分頁的 FTP 帳號。失敗的回應 vsftpd 會慢 1 秒才回（delay），失敗 3 次就把連線關了（closed）。
@@ -151,17 +168,25 @@ export function ftpUser(state, conn, user) {
  */
 export function ftpPass(state, conn, pass) {
   if (gate(state, conn)) return gone(conn);
-  const srv = state.devices[conn.to];
-  const good = isFtp(srv) && !!srv.files && (srv.ftpUsers || []).some((u) => u.user === conn.user && u.pass === pass);
+  const srv = srvOf(state, conn);
+  // 已經登入了、或還沒送 USER（帳號被拒絕之後）：vsftpd 不看密碼
+  if (conn.authed || !conn.user) { const rsp = conn.authed ? '230 Already logged in.' : '503 Login with USER first.', s = say(state, conn, `PASS ${pass}`, rsp); return s.ok ? { ok: conn.authed, lines: [rsp], res: s.res, reason: conn.authed ? '' : '要先送 USER（帳號）才能送密碼' } : gone(conn, s); }
+  // anonymous：密碼隨便填（no_anon_password=NO 只是照樣問）
+  const anon = !!conn.anonTry;
+  const good = anon || (isFtp(srv) && !!srv.files && (srv.ftpUsers || []).some((u) => u.user === conn.user && u.pass === pass));
   const rsp = good ? '230 Login successful.' : '530 Login incorrect.';
   const s = say(state, conn, `PASS ${pass}`, rsp);
   if (!s.ok) return gone(conn, s);
-  if (good) { conn.authed = true; conn.fails = 0; return { ok: true, lines: [rsp], res: s.res }; }
+  if (good) {
+    conn.authed = true; conn.fails = 0;
+    if (anon) { conn.anon = true; conn.cwd = ''; }
+    return { ok: true, lines: [rsp], res: s.res, ...(anon ? { note: `用 anonymous 登入了 ${srv.name}：看到的 / 其實是伺服器上的 /srv/ftp（chroot，cd .. 出不去）。這裡只能下載；/upload 只能放檔案進去，放了也列不出來、抓不回來` } : {}) };
+  }
   const who = conn.user;
   conn.user = '';
   if (++conn.fails >= FTP_MAX_FAILS) { closeFlow(state, conn.cid, { ...ends(conn), peerFirst: true, back: conn.back }); conn.dead = 'closed'; }
   return { ok: false, lines: [rsp], res: s.res, delay: 1, ...(conn.dead ? { closed: true } : {}),
-    reason: srv.files && isFtp(srv) ? `${srv.name} 沒有 ${who} 這個 FTP 帳號，或密碼不對（帳號和密碼在 ${srv.name} 的「檔案」分頁）${conn.dead ? `；失敗 ${FTP_MAX_FAILS} 次，伺服器把連線關了` : ''}` : `${srv.name} 的 TCP 21 有開，但它不是放檔案的伺服器，沒有可以登入的帳號` };
+    reason: srv.files && isFtp(srv) ? `${ANON.test(who) ? `${srv.name} 的 vsftpd 沒有開放 anonymous 登入（Ubuntu 的預設 anonymous_enable=NO）：${who} 在這裡只是一個不存在的帳號，要用 ${srv.name} 的「檔案」分頁裡的 FTP 帳號` : `${srv.name} 沒有 ${who} 這個 FTP 帳號，或密碼不對（帳號和密碼在 ${srv.name} 的「檔案」分頁）`}${conn.dead ? `；失敗 ${FTP_MAX_FAILS} 次，伺服器把連線關了` : ''}` : `${srv.name} 的 TCP 21 有開，但它不是放檔案的伺服器，沒有可以登入的帳號` };
 }
 /** 登入之後 tnftp 自己問的兩件事：SYST（是 UNIX 就改用 binary）與 FEAT（伺服器會哪些擴充指令；不印出來） */
 export function ftpPost(state, conn) {
@@ -174,60 +199,74 @@ export function ftpPost(state, conn) {
 
 // ───────────────────────── 伺服器上的檔案（vsftpd） ─────────────────────────
 
-const homeOf = (conn) => `/home/${conn.user}`;
-/** 現在所在的目錄（絕對路徑：PWD、MKD 的回應） */
-const cwdOf = (conn) => homeOf(conn) + (conn.cwd ? '/' + conn.cwd : '');
+const homeOf = (conn) => (conn.anon ? '' : `/home/${conn.user}`);
+/** 現在所在的目錄（絕對路徑：PWD、MKD 的回應）。anonymous 看到的是 chroot 之後的路徑（/、/pub） */
+const cwdOf = (conn) => (conn.anon ? '/' + (conn.cwd || '') : homeOf(conn) + (conn.cwd ? '/' + conn.cwd : ''));
 /** 伺服器上有哪些目錄（相對於登入目錄；srv.fileDirs = { 路徑: 建立的時間 }，和 SFTP 共用） */
 const dirsOf = (srv) => new Set(Object.keys(srv.fileDirs || {}));
 /**
  * 伺服器上的路徑指的是什麼（相對路徑從現在所在的目錄 conn.cwd 算起，. 與 .. 會算掉）：
  * { dir: true, path }（目錄；path 相對於登入目錄，'' 是登入目錄本身）、{ name }（檔案，或還沒有的東西：相對於登入目錄的路徑），
- * 或 null（上一層的目錄不存在，或在登入目錄以外：這個模擬的伺服器上只有 /home/<帳號> 和它底下的目錄）
+ * 或 null（上一層的目錄不存在，或在登入目錄以外：這個模擬的伺服器上只有 /home/<帳號> 和它底下的目錄）。
+ * anonymous（conn.anon）：chroot 在 /，/ 開頭的是從根算起，.. 到了 / 就停在 /
  */
 function locOf(srv, conn, p) {
-  let s = String(p ?? '').trim(), base = conn.cwd || '';
-  const home = homeOf(conn);
-  if (s === home || s === home + '/') { s = ''; base = ''; }
-  else if (s.startsWith(home + '/')) { s = s.slice(home.length + 1); base = ''; }
-  else if (s.startsWith('/')) return null;
-  const parts = walkPath(base, s);
-  if (!parts) return null;
+  let s = String(p ?? '').trim(), base = conn.cwd || '', parts;
+  if (conn.anon) {
+    if (s.startsWith('/')) base = '';
+    parts = base ? base.split('/') : [];
+    for (const x of s.split('/')) { if (!x || x === '.') continue; if (x === '..') parts.pop(); else parts.push(x); }
+  } else {
+    const home = homeOf(conn);
+    if (s === home || s === home + '/') { s = ''; base = ''; }
+    else if (s.startsWith(home + '/')) { s = s.slice(home.length + 1); base = ''; }
+    else if (s.startsWith('/')) return null;
+    parts = walkPath(base, s);
+    if (!parts) return null;
+  }
   const full = parts.join('/'), dirs = dirsOf(srv);
   if (!parts.length || dirs.has(full)) return { dir: true, path: full };
   const parent = parentOf(full);
   return parent && !dirs.has(parent) ? null : { name: full };
 }
-/** 檔案的時間（GMT：vsftpd 沒有設 use_localtime）。t 是寫入時的模擬時鐘；負的是關卡開始之前就有的檔案 */
+/** 檔案的時間（GMT：vsftpd 沒有設 use_localtime）。t 是寫入時的模擬時鐘；-1 是關卡開始之前就有的檔案（三天前），比 -1 更小的是確切的時間（公開的伺服器上的檔案） */
 function stamp(state, srv, t) {
-  const now = deviceTime(state, srv), ago = t >= 0 ? (state.clock || 0) - t : (state.clock || 0) + 269100;
+  const now = deviceTime(state, srv), ago = t >= 0 || t < -1 ? (state.clock || 0) - t : (state.clock || 0) + 269100;
   return new Date(now.ms - ago * 1000);
 }
 const mdtm = (x) => `${x.getUTCFullYear()}${two(x.getUTCMonth() + 1)}${two(x.getUTCDate())}${two(x.getUTCHours())}${two(x.getUTCMinutes())}${two(x.getUTCSeconds())}`;
-/** LIST 的一行（vsftpd 自己排的格式，擁有者是數字）：用 FTP 傳上來的檔案是 600（local_umask 的預設值 077），scp / sftp 傳上來的是 644 */
-function listLine(state, srv, name, f) {
-  const dir = f.kind === 'dir', x = stamp(state, srv, f.t ?? -1);
-  return `${dir ? 'drwxr-xr-x' : fileMode(f)} ${String(dir ? f.links || 2 : 1).padStart(4)} 1000     1000     ${String(dir ? 4096 : f.size || 0).padStart(8)} ${MON[x.getUTCMonth()]} ${two(x.getUTCDate())} ${two(x.getUTCHours())}:${two(x.getUTCMinutes())} ${name.replace(/\/$/, '')}`;
+/**
+ * LIST 的一行（vsftpd 自己排的格式，擁有者是數字；公開的伺服器是 hide_ids=YES，一律寫 ftp）：用 FTP 傳上來的檔案是 600（local_umask 的預設值 077），scp / sftp 傳上來的是 644。
+ * 半年（182 天）以前的、或時間在未來的，寫年份不寫時刻（Nov 02  2024）。path：相對於根的路徑（只能寫的目錄是 drwx-wx-wx）
+ */
+function listLine(state, srv, name, f, path = '') {
+  const dir = f.kind === 'dir', x = stamp(state, srv, f.t ?? -1), now = deviceTime(state, srv).ms, own = isPub(srv) ? 'ftp' : '1000';
+  const old = x.getTime() > now || now - x.getTime() > 182 * 86400000;
+  const when = `${MON[x.getUTCMonth()]} ${two(x.getUTCDate())} ${old ? ` ${x.getUTCFullYear()}` : `${two(x.getUTCHours())}:${two(x.getUTCMinutes())}`}`;
+  return `${dir ? (inWo(srv, path) ? 'drwx-wx-wx' : 'drwxr-xr-x') : fileMode(f)} ${String(dir ? f.links || 2 : 1).padStart(4)} ${own.padEnd(8)} ${own.padEnd(8)} ${String(dir ? 4096 : f.size || 0).padStart(8)} ${when} ${name.replace(/\/$/, '')}`;
 }
 /**
  * LIST / NLST 的內容：沒寫路徑是現在所在的目錄；路徑是目錄就列它裡面的東西，是檔案就只有那一行；
- * 最後一段有 * 或 ? 是篩選（vsftpd 自己比對，只看那一層）。. 開頭的不列（dots：ls -a）。NLST 有寫目錄的話，名稱前面照打的寫法接上那個目錄（vsftpd 是這樣）
+ * 最後一段有 * 或 ? 是篩選（vsftpd 自己比對，只看那一層）。. 開頭的不列（dots：ls -a）。NLST 有寫目錄的話，名稱前面照打的寫法接上那個目錄（vsftpd 是這樣）。
+ * 只能寫的目錄（公開的伺服器的 /upload，drwx-wx-wx）打不開：回傳 null
  */
 function listRows(state, conn, path, nlst, dots) {
-  const srv = state.devices[conn.to], files = srv.files || {}, made = srv.fileDirs || {}, dirs = dirsOf(srv);
+  const srv = srvOf(state, conn), files = srv.files || {}, made = srv.fileDirs || {}, dirs = dirsOf(srv);
   let arg = String(path || '').trim(), filter = null;
   if (hasGlob(arg)) { const cut = arg.lastIndexOf('/'); filter = globMatcher(arg.slice(cut + 1)); arg = cut >= 0 ? arg.slice(0, cut + 1) : ''; }
   const loc = arg ? locOf(srv, conn, arg) : { dir: true, path: conn.cwd || '' };
   if (!loc) return [];
+  if (inWo(srv, loc.dir ? loc.path : parentOf(loc.name))) return null;
   if (!loc.dir) {
     const f = files[loc.name];
-    return f ? [{ name: nlst ? arg : baseOf(loc.name), line: listLine(state, srv, baseOf(loc.name), f) }] : [];
+    return f ? [{ name: nlst ? arg : baseOf(loc.name), line: listLine(state, srv, baseOf(loc.name), f, loc.name) }] : [];
   }
   const kids = childrenOf(files, dirs, loc.path), hit = filter || ((n) => dots || !n.startsWith('.')), pre = arg && nlst ? arg.replace(/\/+$/, '') + '/' : '';
   const rows = [
-    ...kids.dirs.filter(hit).map((n) => { const p = joinPath(loc.path, n); return { n, f: { kind: 'dir', t: dirStamp(files, made, p), links: 2 + childrenOf(files, dirs, p).dirs.length } }; }),
-    ...kids.files.filter(hit).map((n) => ({ n, f: files[joinPath(loc.path, n)] })),
+    ...kids.dirs.filter(hit).map((n) => { const p = joinPath(loc.path, n); return { n, p, f: { kind: 'dir', t: dirStamp(files, made, p), links: 2 + childrenOf(files, dirs, p).dirs.length } }; }),
+    ...kids.files.filter(hit).map((n) => ({ n, p: joinPath(loc.path, n), f: files[joinPath(loc.path, n)] })),
   ].sort((a, b) => (a.n < b.n ? -1 : a.n > b.n ? 1 : 0));
-  return rows.map(({ n, f }) => ({ name: pre + n, line: listLine(state, srv, n, f) }));
+  return rows.map(({ n, p, f }) => ({ name: pre + n, line: listLine(state, srv, n, f, p) }));
 }
 
 /**
@@ -236,7 +275,7 @@ function listRows(state, conn, path, nlst, dots) {
  */
 export function ftpSimple(state, conn, verb, arg = '') {
   if (gate(state, conn)) return gone(conn);
-  const srv = state.devices[conn.to], files = (srv.files ||= {}), V = String(verb).toUpperCase(), req = arg ? `${V} ${arg}` : V;
+  const srv = srvOf(state, conn), files = (srv.files ||= {}), V = String(verb).toUpperCase(), req = arg ? `${V} ${arg}` : V;
   const out = (rsp, ok = true, reason = '') => { const s = say(state, conn, req, rsp); return s.ok ? { ok, lines: [rsp], res: s.res, reason } : gone(conn, s); };
   if (V === 'NOOP') return out('200 NOOP ok.');
   if (V === 'SYST') return out('215 UNIX Type: L8');
@@ -247,14 +286,22 @@ export function ftpSimple(state, conn, verb, arg = '') {
     return r;
   }
   if (!conn.authed) return out(NOLOGIN, false);
+  // 公開的伺服器：anonymous 不能建目錄、刪除、改名（anon_mkdir_write_enable、anon_other_write_enable 都是 NO：vsftpd 連指令都不接）
+  if (conn.anon && ['MKD', 'XMKD', 'RMD', 'XRMD', 'DELE', 'RNFR', 'RNTO'].includes(V)) return out('550 Permission denied.', false, `${srv.name} 是公開的 FTP 伺服器：anonymous 只能下載（/upload 只能放檔案進去），不能建目錄、刪除或改名（vsftpd 的 anon_mkdir_write_enable、anon_other_write_enable 都是 NO）`);
   const home = homeOf(conn), loc = arg ? locOf(srv, conn, arg) : null, f = loc && loc.name ? files[loc.name] : null, isFile = !!f && f.kind !== 'dir';
-  const only = `這個模擬的伺服器上只有 ${home} 和它底下的目錄`, none = (what) => (!loc && arg && (arg.startsWith('/') || arg.startsWith('..')) ? only : `${srv.name} 的 ${cwdOf(conn)} 底下沒有 ${arg} 這個${what}`);
+  const only = `這個模擬的伺服器上只有 ${home} 和它底下的目錄`;
+  const none = (what) => (conn.anon && arg.startsWith('/') ? `${srv.name} 上沒有 ${arg} 這個${what}（anonymous 被關在伺服器的 /srv/ftp 裡，看到的 / 就是那個目錄，外面的東西看不到）` : !conn.anon && !loc && arg && (arg.startsWith('/') || arg.startsWith('..')) ? only : `${srv.name} 的 ${cwdOf(conn)} 底下沒有 ${arg} 這個${what}`);
+  /** 換目錄成功：那個目錄裡有 .message 的話，這個連線第一次進去時 250 前面先印它的內容（dirmessage_enable=YES） */
+  const moved = (path) => {
+    const m = files[joinPath(path, '.message')], seen = (conn.msgSeen ||= []), show = !!(m && m.lines) && !seen.includes(path);
+    return then(out(`${show ? m.lines.map((l) => '250-' + l).join('\n') + '\n' : ''}250 Directory successfully changed.`), () => { conn.cwd = path; if (show) seen.push(path); });
+  };
   /** 回應成功才改伺服器上的東西（指令沒送到就什麼都沒發生） */
   const then = (r, fn) => { if (r.ok) fn(); return r; };
   if (V === 'PWD') return out(`257 "${cwdOf(conn)}" is the current directory`);
-  if (V === 'CWD') return loc && loc.dir ? then(out('250 Directory successfully changed.'), () => { conn.cwd = loc.path; }) : out('550 Failed to change directory.', false, isFile ? `${arg} 是檔案，不是目錄` : none('目錄'));
-  // 這個模擬的伺服器上沒有 /home 那一層：真的 vsftpd 會到 /home
-  if (V === 'CDUP') return conn.cwd ? then(out('250 Directory successfully changed.'), () => { conn.cwd = parentOf(conn.cwd); }) : out('550 Failed to change directory.', false, only);
+  if (V === 'CWD') return loc && loc.dir ? moved(loc.path) : out('550 Failed to change directory.', false, isFile ? `${arg} 是檔案，不是目錄` : none('目錄'));
+  // 這個模擬的伺服器上沒有 /home 那一層：真的 vsftpd 會到 /home。anonymous 是 chroot：在 / 的 cd .. 還是 /
+  if (V === 'CDUP') return conn.cwd || conn.anon ? moved(parentOf(conn.cwd || '')) : out('550 Failed to change directory.', false, only);
   if (V === 'MKD') {
     // 257 的回應是絕對路徑：不是 / 開頭的就接在現在的目錄後面（照打的寫法，. 與 .. 不整理）
     if (!loc || loc.dir || f) return out('550 Create directory operation failed.', false, !loc ? none('上一層目錄') : `已經有 ${arg} 了`);
@@ -360,7 +407,7 @@ export function ftpPasvDrop(state, conn, pv) { listenDrop(state, conn.to, pv.por
  */
 export function ftpPort(state, conn, epsv = true) {
   if (gate(state, conn)) return gone(conn);
-  const me = state.devices[conn.from], srv = state.devices[conn.to];
+  const me = state.devices[conn.from], srv = srvOf(state, conn);
   const port = ephPort(me, 5000 + (state.dyn.pseq = (state.dyn.pseq || 0) + 1));
   // IPv6：EPRT |2|位址|埠|；EPRT 不行就改送 LPRT（6,16,位址的 16 個位元組,2,埠的 2 個位元組），vsftpd 不認得
   const eprt = `EPRT |${conn.v6 ? 2 : 1}|${ftpAddr(conn.src)}|${port}|`, old = conn.v6 ? lprt(conn.src, port) : `PORT ${commas(conn.src)},${port >> 8},${port & 255}`;
@@ -436,7 +483,7 @@ function dataClose(state, data, initFirst, sent = 0, got = 0) {
  */
 export function ftpCommand(state, conn, o, m = {}) {
   if (gate(state, conn)) return gone(conn);
-  const srv = state.devices[conn.to], files = (srv.files ||= {}), list = o.cmd === 'LIST' || o.cmd === 'NLST';
+  const srv = srvOf(state, conn), files = (srv.files ||= {}), list = o.cmd === 'LIST' || o.cmd === 'NLST';
   const req = [o.cmd, o.opts, o.path].filter(Boolean).join(' '); // ls -la：選項原樣送過去（LIST -la）
   const fail = (rsp, reason = '') => {
     const s = say(state, conn, req, rsp);
@@ -447,6 +494,12 @@ export function ftpCommand(state, conn, o, m = {}) {
   let name = '', key = '', file = null;
   if (!list) {
     const loc = locOf(srv, conn, o.path), had = loc && loc.name ? files[loc.name] : null, here = childrenOf(files, dirsOf(srv), conn.cwd || '').files;
+    // 公開的伺服器：/upload 裡的檔案 anonymous 讀不到（600、anon_world_readable_only=YES）；上傳只能放進 /upload，同名的不能蓋
+    if (conn.anon && o.cmd === 'RETR' && loc && loc.name && inWo(srv, parentOf(loc.name))) return fail('550 Failed to open file.', `${srv.name} 的 /upload 只能寫：傳上去的檔案是 600（vsftpd 的 anon_umask 077），anon_world_readable_only=YES 的 anonymous 讀不到 —— 自己傳的也抓不回來`);
+    if (conn.anon && o.cmd === 'STOR') {
+      if (!loc || !loc.name || !inWo(srv, parentOf(loc.name))) return fail('553 Could not create file.', `${srv.name} 只有 /upload 收得下檔案：其他目錄是 root 的，anonymous（伺服器上的 ftp 帳號）寫不進去。要傳的話放進 /upload/<檔名>`);
+      if (had) return fail('553 Could not create file.', `/upload 裡已經有 ${baseOf(loc.name)} 了：anonymous 不能蓋掉已經在的檔案（anon_other_write_enable=NO，vsftpd 用 O_EXCL 開檔）。換個名字再傳`);
+    }
     if (o.cmd === 'RETR' && (!had || had.kind === 'dir')) return fail('550 Failed to open file.', loc && loc.dir ? `${o.path} 是目錄，不是檔案（ftp 的 get 一次抓一個檔案）` : `${srv.name} 的 ${cwdOf(conn)} 底下沒有 ${o.path} 這個檔案（${someNames(here)}）`);
     if (o.cmd === 'STOR' && (!loc || !loc.name)) return fail('553 Could not create file.', loc ? `${o.path} 是目錄：要放進去的話寫 put <檔名> ${o.path.replace(/\/+$/, '')}/<檔名>` : `${srv.name} 上沒有 ${o.path} 的上一層目錄（先 mkdir）`);
     // name：照打的寫法（150 的那一行）；key：伺服器上的路徑（相對於登入目錄）
@@ -476,7 +529,8 @@ export function ftpTransfer(state, conn, data, o, c) {
   if (list) {
     const hello = '150 Here comes the directory listing.', t = tell(state, conn, hello);
     if (!t.ok) { dataClose(state, data, !data.active); return gone(conn, t); }
-    const rows = listRows(state, conn, o.path, o.cmd === 'NLST', /a/.test(o.opts || '')).map((r) => (o.cmd === 'NLST' ? r.name : r.line)), bytes = rows.reduce((a, l) => a + l.length + 2, 0);
+    // 只能寫的目錄：vsftpd 照樣開了資料連線、回了 150，打不開目錄就什麼都不送，最後回 226 Transfer done (but failed to open directory).
+    const got = listRows(state, conn, o.path, o.cmd === 'NLST', /a/.test(o.opts || '')), rows = (got || []).map((r) => (o.cmd === 'NLST' ? r.name : r.line)), bytes = rows.reduce((a, l) => a + l.length + 2, 0);
     let res = null;
     if (rows.length) {
       const d = { kind: 'ftpdata', text: rows.join('\n'), cmd: o.cmd, via: data.via };
@@ -484,7 +538,7 @@ export function ftpTransfer(state, conn, data, o, c) {
       res = data.active ? flowSend(state, data.init, { ...flow, data: d, echo: null, tcp: one, rtcp: acked }) : flowPush(state, { ...flow, data: d, tcp: one, atcp: acked });
       if (!res.ok) return { ok: false, stall: true, lines: [hello], res, reason: res.reason, bytes: 0 };
     }
-    return { ok: true, lines: [hello], rows, bytes, secs: 0, res, list: true };
+    return { ok: true, lines: [hello], rows, bytes, secs: 0, res, list: true, ...(got ? {} : { noread: true, note: `${srvOf(state, conn).name} 的這個目錄是 drwx-wx-wx：anonymous 寫得進去、列不出來。vsftpd 打不開它，照樣回 226（但寫著 failed to open directory）` }) };
   }
   const file = up ? o.file : c.file, bytes = file.size || 0;
   // vsftpd 的預設（ascii_download_enable=NO）：就算用戶端設了 TYPE A，檔案還是原樣送，這裡也照實說 BINARY
@@ -509,15 +563,16 @@ export function ftpTransfer(state, conn, data, o, c) {
  * x 是 ftpTransfer 的結果。回傳 { ok, lines: ['226 …'] }
  */
 export function ftpFinish(state, conn, data, o, x) {
-  const srv = state.devices[conn.to], list = o.cmd === 'LIST' || o.cmd === 'NLST', up = o.cmd === 'STOR', now = state.clock || 0;
+  const srv = srvOf(state, conn), list = o.cmd === 'LIST' || o.cmd === 'NLST', up = o.cmd === 'STOR', now = state.clock || 0;
   for (const tbl of Object.values(state.dyn.ct || {})) for (const e of tbl) if (e.cid === data.cid) e.t = now;
   const initSends = list ? !!data.active : x.initSends, bytes = x.bytes || 0;
   dataClose(state, data, initSends, initSends ? bytes : 0, initSends ? 0 : bytes);
   if (up && srv) (srv.files ||= {})[x.key || x.name] = { ...clone(o.file), t: now, mode: MODE_FTP };
   conn.last = now;
-  const rsp = list ? '226 Directory send OK.' : '226 Transfer complete.', t = tell(state, conn, rsp);
+  const rsp = list ? (x.noread ? '226 Transfer done (but failed to open directory).' : '226 Directory send OK.') : '226 Transfer complete.', t = tell(state, conn, rsp);
   if (!t.ok) return { ...gone(conn, t), done: true };
-  if (o.cmd === 'RETR' && conn.type === 'I' && !o.noMdtm) ftpSimple(state, conn, 'MDTM', o.path);
+  // tnftp 的 preserve（預設開著）：每抓完一個檔案就問一次修改時間，binary 或 ascii 都一樣；關掉的話不問（noMdtm）
+  if (o.cmd === 'RETR' && !o.noMdtm) ftpSimple(state, conn, 'MDTM', o.path);
   return { ok: true, lines: [rsp] };
 }
 
@@ -583,7 +638,7 @@ export function ftpCopy(state, fromId, o) {
     if (!w.r.ok) return { ok: false, stage: 'connect', reason: `${w.r.reason}${tried(w, retx, state.devices[fromId].name)}`, res: w.hang ? first.res : w.r.res, lines: talk, hang: w.hang, secs: off };
     open = w.r;
   }
-  const conn = open.conn, srv = state.devices[conn.to], me = state.devices[fromId];
+  const conn = open.conn, srv = srvOf(state, conn), me = state.devices[fromId];
   talk.push(...open.lines);
   const log = [...open.res.log], hops = [...open.res.hops];
   const add = (r) => { if (r && r.log) { log.push(...r.log); hops.push(...(r.hops || [])); } };
@@ -597,6 +652,7 @@ export function ftpCopy(state, fromId, o) {
   // 登入
   const u = heard(`USER ${o.user}`, at(() => ftpUser(state, conn, o.user)));
   if (u.gone) return lost(u);
+  if (!u.ok) return fail('login', u.reason || `${srv.name} 不收 ${o.user} 這個帳號`, null, u.anonOnly ? { anonOnly: true } : {});
   const p = heard(`PASS ${o.pass}`, at(() => ftpPass(state, conn, o.pass)));
   if (p.gone) return lost(p);
   if (!p.ok) {
