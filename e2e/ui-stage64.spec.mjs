@@ -1956,3 +1956,41 @@ test('curl ftp:// 與 wget ftp://：curl 沒寫帳號是 anonymous、-O 存檔�
   await expect(out(page)).toContainText('1MB.bin.1');
   expect(await scan(page, '#panel', '主機・終端機（curl / wget 的 ftp://）')).toEqual([]);
 });
+
+test('名稱有 IPv6 與 IPv4 兩個位址：ftp、wget、curl、ssh 先試 IPv6，連不上就換 IPv4（getaddrinfo 的順序）', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l118');
+  await pick(page, 'pc1', '終端機');
+  // PC 有全域的 IPv6 位址：AAAA 排在前面，IPv6 連得上就用 IPv6
+  await typeCmd(page, 'ftp -a ftp.example.org');
+  await expect(out(page)).toContainText('Trying [2606:2800:220:1::21]:21 ...');
+  await expect(out(page)).toContainText('230 Login successful.');
+  await typeCmd(page, 'bye');
+  // R1 擋掉 IPv6 的 FTP（ACL 預設回 ICMPv6 administratively prohibited）
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'configure terminal', 'ipv6 access-list NOFTP6', 'deny tcp any any eq 21', 'permit ipv6 any any', 'exit',
+    'interface GigabitEthernet0/0/0', 'ipv6 traffic-filter NOFTP6 out', 'end');
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'ftp -a ftp.example.org');
+  await expect(out(page)).toContainText("ftp: Can't connect to `2606:2800:220:1::21:21': Permission denied");
+  await expect(out(page)).toContainText('ftp 接著試下一個位址 —— 這台有全域的 IPv6 位址，getaddrinfo 把 IPv6 排在 IPv4 前面');
+  await expect(out(page)).toContainText('Trying 93.184.215.21:21 ...');
+  await expect(out(page)).toContainText('230 Login successful.');
+  await typeCmd(page, 'bye', 'clear', 'wget ftp://ftp.example.org/README');
+  await expect(out(page)).toContainText('Resolving ftp.example.org (ftp.example.org)... 2606:2800:220:1::21, 93.184.215.21');
+  await expect(out(page)).toContainText('Connecting to ftp.example.org (ftp.example.org)|2606:2800:220:1::21|:21... failed: Permission denied.');
+  await expect(out(page)).toContainText('Connecting to ftp.example.org (ftp.example.org)|93.184.215.21|:21... connected.');
+  await expect(out(page)).toContainText("- ‘README’ saved [587]");
+  await typeCmd(page, 'clear', 'curl -v -s -o r2 ftp://ftp.example.org/README');
+  await expect(out(page)).toContainText('*   Trying [2606:2800:220:1::21]:21...');
+  await expect(out(page)).toContainText('* connect to 2606:2800:220:1::21 port 21 from 2001:db8:');
+  await expect(out(page)).toContainText('* Connected to ftp.example.org (93.184.215.21) port 21');
+  // ssh：連不上的位址只有 -v 才看得到；全部都連不上的話，錯誤寫的是名稱
+  await typeCmd(page, 'clear', 'ssh -v admin@ftp.example.org');
+  await expect(out(page)).toContainText('debug1: Connecting to ftp.example.org [2606:2800:220:1::21] port 22.');
+  await expect(out(page)).toContainText('debug1: connect to address 93.184.215.21 port 22: Connection refused');
+  await expect(out(page)).toContainText('ssh: connect to host ftp.example.org port 22: Connection refused');
+  await typeCmd(page, 'clear', 'ssh -6 admin@93.184.215.21');
+  await expect(out(page)).toContainText('ssh: Could not resolve hostname 93.184.215.21: Address family for hostname not supported');
+  expect(await scan(page, '#panel', '主機・終端機（名稱有好幾個位址）')).toEqual([]);
+});

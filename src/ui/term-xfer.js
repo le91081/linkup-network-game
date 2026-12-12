@@ -1,8 +1,9 @@
 // 主機終端機的檔案傳輸：scp、sftp、tftp、ftp（ftp 在 ui/term-ftp.js），以及家目錄裡的檔案（ls、cat、head、tail、rm、mv、cp、md5sum、dd）。
 // 引擎在 engine/hostxfer.js；這裡只管指令怎麼打、畫面上印什麼 —— 照 Ubuntu 24.04 的版本（OpenSSH 9.6、tftp-hpa 5.2）
-import { fmtIp, parseIp } from '../engine/ip.js';
-import { fmtIp6, parseIp6 } from '../engine/ip6.js';
-import { connErrno, CONN_ERR } from '../engine/sim.js';
+import { parseIp } from '../engine/ip.js';
+import { parseIp6 } from '../engine/ip6.js';
+import { connErrno, CONN_ERR, resolveAll } from '../engine/sim.js';
+import { addrText, fam6Note, gaiText, nextNote, sshFam } from './term-addrs.js';
 import { remoteLogin, remoteClose, remoteBusy, remoteSend, sshMethods, hostKey } from '../engine/remote.js';
 import { md5Of } from '../engine/files.js';
 import {
@@ -424,24 +425,41 @@ export function xferTools(env) {
   /** scp / sftp 共用：解析名稱、連到 TCP 22（沒有回答就停在那裡重送 SYN）、確認主機金鑰、問密碼。被 Ctrl+C 打斷回傳 false */
   async function sshStart(tool, R, o, line, job) {
     const d = dev(), closed = () => print(tool === 'sftp' ? 'Connection closed' : o.legacy ? 'lost connection' : 'scp: Connection closed', 'bad');
-    // IPv6 的位址（中括號已經拿掉了）：直接連，不用查 DNS
-    const lit6 = parseIp6(R.host);
-    const r0 = lit6 != null ? { ok: true, ip: lit6, log: [], hops: [] } : env.resolve(R.host);
+    // IPv6 的位址（中括號已經拿掉了）直接連；名稱的 IPv6（AAAA）與 IPv4（A）位址照 RFC 6724 排好，一個一個試（-4 / -6 只問那一種）
+    const fam = sshFam(o.auth && o.auth.rest), verbose = !!(o.auth && o.auth.verbose), host = R.host.toLowerCase();
+    if ((fam === 4 && parseIp6(R.host) != null) || (fam === 6 && parseIp(R.host) != null)) {
+      print(`ssh: Could not resolve hostname ${host}: Address family for hostname not supported`, 'bad'); closed();
+      hint(`加了 -${fam} 只用 IPv${fam}：拿掉 -${fam}，或改用 -${10 - fam}`);
+      return undefined;
+    }
+    const r0 = resolveAll(st(), d.id, R.host, fam);
     if (!r0.ok) {
-      print(`ssh: Could not resolve hostname ${R.host.toLowerCase()}: Name or service not known`, 'bad'); closed();
+      print(`ssh: Could not resolve hostname ${host}: ${R.bare6 ? 'Name or service not known' : gaiText(r0)}`, 'bad'); closed();
       hint(R.bare6 ? `${tool} 把第一個冒號當成主機和路徑的分界：主機變成「${R.host}」。IPv6 的位址要加中括號，例如 ${tool === 'scp' ? `scp r1-confg ${R.user}@[2001:db8::10]:` : `sftp ${R.user}@[2001:db8::10]`}` : r0.reason);
       return undefined;
     }
-    const v6 = lit6 != null, ip = v6 ? fmtIp6(r0.ip) : fmtIp(r0.ip), title = `${d.name}> ${line}`;
-    let c = sshOpen(st(), d.id, r0.ip, R.user);
-    app.showTrace(title, [...r0.log, ...c.res.log], [...r0.hops, ...c.res.hops], c.res);
-    // SYN 沒有回答：和 ssh 一樣停在這裡等重送
-    const w = await env.waitConn(c.res, { v6, dst: v6 ? r0.ip : undefined, run: (s, extra) => (c = sshOpen(s, d.id, r0.ip, R.user, extra)).res, title, timeout: o.timeout, by: `ConnectTimeout=${o.timeout}`, opt: `${tool} -o ConnectTimeout=3 ${o.rest}` });
-    if (w.aborted) return false;
+    const title = `${d.name}> ${line}`;
+    let c = null, ip = '', v6 = false, w = null;
+    for (let i = 0; i < r0.addrs.length; i++) {
+      const a = r0.addrs[i], last = i === r0.addrs.length - 1;
+      v6 = a.v6; ip = addrText(a);
+      if (verbose) print(`debug1: Connecting to ${host} [${ip}] port 22.`, 'dim');
+      c = sshOpen(st(), d.id, a.ip, R.user);
+      app.showTrace(title, [...(i ? [] : r0.log), ...c.res.log], [...(i ? [] : r0.hops), ...c.res.hops], c.res);
+      // SYN 沒有回答：和 ssh 一樣停在這裡等重送
+      w = await env.waitConn(c.res, { v6, dst: v6 ? a.ip : undefined, run: (s, extra) => (c = sshOpen(s, d.id, a.ip, R.user, extra)).res, title, timeout: o.timeout, by: `ConnectTimeout=${o.timeout}`, opt: `${tool} -o ConnectTimeout=3 ${o.rest}` });
+      if (w.aborted) return false;
+      const e = c.ok ? null : connErrno(c.res, d.id, v6);
+      if (c.ok || (!c.refused && e === 'reset')) break;
+      if (verbose) print(`debug1: connect to address ${ip} port 22: ${c.refused ? 'Connection refused' : e && e !== 'timeout' ? CONN_ERR[e] : 'Connection timed out'}`, 'dim');
+      if (last) break;
+      hint(nextNote(tool, R.host, { v6, shown: ip, w, reason: c.reason, r0 }));
+    }
+    if (c.ok && verbose) print('debug1: Connection established.', 'dim');
     if (!c.ok) {
       const e = connErrno(c.res, d.id, v6);
       if (!c.refused && e === 'reset') { print('kex_exchange_identification: read: Connection reset by peer', 'bad'); print(`Connection reset by ${ip} port 22`, 'bad'); closed(); hint(env.RESET_NOTE + c.reason); return undefined; }
-      print(`ssh: connect to host ${R.host} port 22: ${c.refused ? 'Connection refused' : e && e !== 'timeout' ? CONN_ERR[e] : 'Connection timed out'}`, 'bad');
+      print(`ssh: connect to host ${host} port 22: ${c.refused ? 'Connection refused' : e && e !== 'timeout' ? CONN_ERR[e] : 'Connection timed out'}`, 'bad');
       closed();
       env.unrHint(c.res, v6);
       hint(w.note || c.reason);
@@ -952,10 +970,12 @@ export function xferTools(env) {
       return true;
     }
     if (/[[\]]/.test(host)) { print(`tftp: ${host}: Name or service not known`, 'bad'); return false; }
-    if (x.fam === 6) { print(`tftp: ${host}: ${parseIp(host) != null ? 'Address family for hostname not supported' : 'Name or service not known'}`, 'bad'); hint('加了 -6 只用 IPv6：這個模擬的 tftp 用名稱只查 IPv4 的位址，IPv6 要直接寫位址'); return false; }
-    const r = env.resolve(host);
-    if (!r.ok) { print(`tftp: ${host}: Name or service not known`, 'bad'); hint(r.reason); return false; }
-    x.host = host; x.ip = r.ip;
+    if (x.fam === 6 && parseIp(host) != null) { print(`tftp: ${host}: Address family for hostname not supported`, 'bad'); hint('加了 -6 只用 IPv6：IPv4 的位址要拿掉 -6（或改用 -4）'); return false; }
+    // 名稱：tftp-hpa 只用 getaddrinfo 排在第一個的位址（有全域 IPv6 位址的電腦是 AAAA）。UDP 沒有「連不上就換下一個」
+    const r = resolveAll(st(), dev().id, host, x.fam);
+    if (!r.ok) { print(`tftp: ${host}: ${gaiText(r)}`, 'bad'); hint(r.nodata ? `${r.reason}。加了 -6 只用 IPv6：拿掉 -6 就會改用 IPv4` : r.reason); return false; }
+    x.host = host; x.ip = r.addrs[0].ip;
+    if (r.addrs.length > 1 && r.addrs[0].v6) hint(`${host} 有 IPv6 與 IPv4 兩個位址：tftp 只用第一個 ${addrText(r.addrs[0])}（${fam6Note(r)}）。要用 IPv4 就加 -4`);
     return true;
   };
   /** tftp [-v] [-m 模式] [主機] [-c get|put <檔名> …]：沒有 -c 是互動式 */

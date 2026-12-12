@@ -283,6 +283,33 @@ export function dnsQuery(state, devId, name, type) {
     : { ok: true, records: a.records, server: sd.id, serverIp: servers[0], log: r.log, hops: r.hops };
 }
 
+/** 這台有沒有可以用的全域 IPv6 位址（RFC 6724 選來源位址：只有 link-local 的話，連全域的 IPv6 位址排在 IPv4 後面） */
+export const hasGlobal6 = (state, dev) => !!state.v6 && dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.some((a) => !a.rogue));
+
+/**
+ * getaddrinfo（AF_UNSPEC、沒有 AI_ADDRCONFIG —— tnftp、OpenSSH、wget 都這樣問）：一個名稱的所有位址，照 RFC 6724 的預設順序排好。
+ * 這台有全域的 IPv6 位址就 IPv6（AAAA）在前、IPv4（A）在後；沒有的話 IPv4 在前（IPv6 的位址還是列出來，輪到它的時候連不出去）。
+ * fam：4 / 6 只問那一種（-4 / -6）。有 IPv6 的關卡（state.v6）才問 AAAA。直接寫位址的話就是那一個。
+ * 回傳 { ok, addrs: [{ v6, ip }], has6, log, hops } 或 { ok: false, reason, nodata（名稱存在，只是沒有那一種位址：No address associated with hostname）, dead（DNS 伺服器問不到：Temporary failure in name resolution）, log, hops }
+ */
+export function resolveAll(state, devId, name, fam = 0) {
+  const dev = state.devices[devId], log = [], hops = [], has6 = hasGlobal6(state, dev);
+  const lit = parseIp(String(name)), lit6 = parseIp6(String(name));
+  if (lit != null || lit6 != null) return { ok: true, addrs: [lit6 != null ? { v6: true, ip: lit6 } : { v6: false, ip: lit }], has6, log, hops };
+  const want4 = fam !== 6, want6 = fam === 6 || (fam !== 4 && !!state.v6);
+  const r4 = want4 ? resolveName(state, devId, name) : null;
+  if (r4) { log.push(...r4.log); hops.push(...r4.hops); }
+  // DNS 伺服器根本問不到（逾時、被拒絕）：AAAA 也一樣問不到，不再問一次
+  const dead = r4 && !r4.ok && (r4.connRefused || /^DNS 查詢失敗/.test(r4.reason || '') || /沒有設定 DNS 伺服器/.test(r4.reason || ''));
+  const r6 = want6 && !dead ? resolveName(state, devId, name, 0, { type: 'AAAA' }) : null;
+  if (r6) { log.push(...r6.log); hops.push(...r6.hops); }
+  const a4 = r4 && r4.ok ? [{ v6: false, ip: r4.ip }] : [], a6 = r6 && r6.ok ? [{ v6: true, ip: r6.ip6 }] : [];
+  const addrs = has6 ? [...a6, ...a4] : [...a4, ...a6];
+  if (addrs.length) return { ok: true, addrs, has6, log, hops };
+  const why = fam === 6 ? r6 : r4 || r6;
+  return { ok: false, reason: why ? why.reason : '找不到 ' + name, nodata: fam === 6 ? !!(r6 && r6.nodata) : false, dead: !!dead || (fam === 6 && !!r6 && /^DNS 查詢失敗/.test(r6.reason || '')), connRefused: !!(why && why.connRefused), failDev: why && why.failDev, log, hops };
+}
+
 /**
  * 用名稱連線（雙協定）：電腦有全域 IPv6 位址、名稱又有 AAAA 時優先用 IPv6（RFC 6724 的預設政策）。
  * spec.happy：瀏覽器 / curl 的 Happy Eyeballs（RFC 8305）— IPv6 連不上就改用 IPv4，會通但慢一點；ping 不會改用 IPv4。
@@ -292,7 +319,7 @@ export function dnsQuery(state, devId, name, type) {
 export function dualStack(state, devId, name, spec = {}) {
   const dev = state.devices[devId];
   const log = [], hops = [];
-  const has6 = !!state.v6 && dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.some((a) => !a.rogue));
+  const has6 = hasGlobal6(state, dev);
   const want6 = spec.family === 6 || (spec.family !== 4 && has6);
   const proto = spec.proto || 'icmp';
   const go4 = (r4, note) => {

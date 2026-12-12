@@ -60,7 +60,7 @@ export { IKE_TIME, P1, P2, ikeVer, pskOf, saInfo } from './sim/tunnels.js';
 export { GRE_OVERHEAD, MODE_TEXT, NHRP_HOLD, isTun, nhrpCache, tunMode, tunOverhead } from './sim/gre.js';
 export { SERVICE_NAMES, SYN_RTO, accessOf, buildWave, clearSessions, forward, ftpAlg, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
 export { CONN_ERR, closeFlow, connErrno, connHangs, flowBulk, flowPush, flowSend, transact } from './sim/transact.js';
-export { dnsQuery, dualStack, resolveName, dnsXferTick, dnsSoa, dnsAxfr } from './sim/resolve.js';
+export { dnsQuery, dualStack, hasGlobal6, resolveAll, resolveName, dnsXferTick, dnsSoa, dnsAxfr } from './sim/resolve.js';
 import { dnsXferTick } from './sim/resolve.js';
 export { evaluate, runObjective } from './sim/objectives.js';
 export { dirKeyOf, linkCap, linkUtil, throughput } from './sim/bandwidth.js';

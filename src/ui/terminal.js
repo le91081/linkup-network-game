@@ -1,7 +1,7 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
-import { transact, resolveName, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
+import { transact, resolveName, resolveAll, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
 import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
@@ -21,6 +21,7 @@ import { counters, onBulk } from '../engine/wire.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
+import { addrText, gaiText, nextNote, sshFam } from './term-addrs.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -248,22 +249,48 @@ export function buildTerminal(ctx, body) {
 
   const startRemote = async (line, proto, target, user, timeout, auth) => {
     // ssh 的目的地可以直接寫 IPv6 的位址（ssh admin@2001:db8::1，不用中括號 —— 中括號只有 scp / sftp 要）
-    const lit6 = proto === 'ssh' ? parseIp6(target) : null;
     if (proto === 'ssh' && /^\[.*\]$/.test(target)) {
       print(`ssh: Could not resolve hostname ${target}: Name or service not known`, 'bad');
       print('  ↳ ssh 的目的地不用中括號，直接寫位址：ssh ' + (user ? user + '@' : '') + target.slice(1, -1) + '（中括號是 scp / sftp 用來分開位址和路徑的）', 'hint');
       return;
     }
-    const r0 = lit6 != null ? { ok: true, ip: lit6, log: [], hops: [] } : resolve(target);
-    if (!r0.ok) { print(`${proto}: Could not resolve hostname ${target}: ${r0.reason}`, 'bad'); return; }
-    const v6 = lit6 != null, ip = v6 ? fmtIp6(r0.ip) : fmtIp(r0.ip);
-    let o = remoteOpen(st(), dev.id, proto, r0.ip, user);
-    app.showTrace(`${dev.name}> ${line}`, [...r0.log, ...o.res.log], [...r0.hops, ...o.res.hops], o.res);
-    if (proto === 'telnet') print(`Trying ${ip}...`);
-    // SYN 沒有回答：停在這裡等重送（每一次重送都是重新連一次，用同一個來源埠）
-    const w = await waitConn(o.res, { v6, dst: v6 ? r0.ip : undefined, run: (s, extra) => (o = remoteOpen(s, dev.id, proto, r0.ip, user, extra)).res, title: `${dev.name}> ${line}`,
-      ...(proto === 'ssh' ? { timeout, by: `ConnectTimeout=${timeout}`, opt: `ssh -o ConnectTimeout=3 ${user}@${target}` } : {}) });
-    if (w.aborted) return false;
+    // ssh -4 / -6：getaddrinfo 只問那一種位址；直接寫了另一種的位址就是 EAI_ADDRFAMILY
+    const fam = proto === 'ssh' && auth ? sshFam(auth.rest) : 0, verbose = !!(auth && auth.verbose), host = target.toLowerCase();
+    if ((fam === 4 && parseIp6(target) != null) || (fam === 6 && parseIp(target) != null)) {
+      print(`ssh: Could not resolve hostname ${host}: Address family for hostname not supported`, 'bad');
+      print(`  ↳ 加了 -${fam} 只用 IPv${fam}：拿掉 -${fam}，或改用 -${10 - fam}`, 'hint');
+      return;
+    }
+    // 名稱的 IPv6（AAAA）與 IPv4（A）位址照 RFC 6724 排好，一個一個試（OpenSSH 的 ssh_connect_direct、telnet 的 tn() 都這樣）
+    const r0 = proto === 'ssh' || parseIp6(target) == null ? resolveAll(st(), dev.id, target, fam) : { ok: false, reason: 'telnet 的 IPv6 位址' };
+    if (!r0.ok) {
+      print(proto === 'ssh' ? `ssh: Could not resolve hostname ${host}: ${gaiText(r0)}` : `telnet: could not resolve ${target}/telnet: ${gaiText(r0)}`, 'bad');
+      print('  ↳ ' + r0.reason, 'hint');
+      return;
+    }
+    const title = `${dev.name}> ${line}`;
+    let o = null, ip = '', v6 = false, w = null;
+    for (let i = 0; i < r0.addrs.length; i++) {
+      const a = r0.addrs[i], last = i === r0.addrs.length - 1;
+      v6 = a.v6; ip = addrText(a);
+      if (proto === 'ssh' && verbose) print(`debug1: Connecting to ${host} [${ip}] port 22.`, 'dim');
+      o = remoteOpen(st(), dev.id, proto, a.ip, user);
+      app.showTrace(title, [...(i ? [] : r0.log), ...o.res.log], [...(i ? [] : r0.hops), ...o.res.hops], o.res);
+      if (proto === 'telnet') print(`Trying ${ip}...`);
+      // SYN 沒有回答：停在這裡等重送（每一次重送都是重新連一次，用同一個來源埠）
+      w = await waitConn(o.res, { v6, dst: v6 ? a.ip : undefined, run: (s, extra) => (o = remoteOpen(s, dev.id, proto, a.ip, user, extra)).res, title,
+        ...(proto === 'ssh' ? { timeout, by: `ConnectTimeout=${timeout}`, opt: `ssh -o ConnectTimeout=3 ${user}@${target}` } : {}) });
+      if (w.aborted) return false;
+      // TCP 連上了（之後才被重設、或設備說要密碼也算）就不再換位址
+      if (o.ok || o.noPass || (!o.refused && wasReset(o.res))) break;
+      const why = o.refused ? 'Connection refused' : (v6 ? connErr6(o.res) : connErr4(o.res)) || 'Connection timed out';
+      if (proto === 'ssh' && verbose) print(`debug1: connect to address ${ip} port 22: ${why}`, 'dim');
+      if (last) break;
+      // telnet 換下一個位址之前把這一個的錯誤印出來；ssh 只有 -v 才看得到
+      if (proto === 'telnet') print(`telnet: connect to address ${ip}: ${why}`, 'bad');
+      print('  ↳ ' + nextNote(proto, target, { v6, shown: ip, w, reason: o.reason, r0 }), 'hint');
+    }
+    if (o.ok && proto === 'ssh' && verbose) print('debug1: Connection established.', 'dim');
     if (o.noPass) {
       // TCP 連得上，但設備說「這條線路要密碼，可是沒有設定」就把連線關掉
       print(`Connected to ${ip}.`);
@@ -281,7 +308,7 @@ export function buildTerminal(ctx, body) {
     }
     if (!o.ok) {
       const why = o.refused ? 'Connection refused' : (v6 ? connErr6(o.res) : connErr4(o.res)) || 'Connection timed out';
-      print(proto === 'ssh' ? `ssh: connect to host ${ip} port 22: ${why}` : `telnet: Unable to connect to remote host: ${why}`, 'bad');
+      print(proto === 'ssh' ? `ssh: connect to host ${host} port 22: ${why}` : `telnet: Unable to connect to remote host: ${why}`, 'bad');
       unrHint(o.res, v6);
       print('  ↳ ' + (w.note || o.reason), 'hint');
       return;

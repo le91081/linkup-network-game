@@ -7,7 +7,8 @@
 //   EPSV 的回應只有成功才印；TYPE、SIZE、MDTM、FEAT 這些自己問的不印（擷取裡看得到）。
 import { fmtIp, parseIp } from '../engine/ip.js';
 import { fmtIp6, parseIp6 } from '../engine/ip6.js';
-import { connErrno, CONN_ERR } from '../engine/sim.js';
+import { connErrno, CONN_ERR, resolveAll } from '../engine/sim.js';
+import { gaiText, nextNote } from './term-addrs.js';
 import { connHangs } from '../engine/connjob.js';
 import { homeFiles, homePut, isBuiltin } from '../engine/hostxfer.js';
 import {
@@ -111,17 +112,31 @@ export function ftpTool(env, h) {
     const d = dev(), lit6 = parseIp6(host);
     // IPv6 的位址直接寫（ftp 2001:db8::10）；-4 / -6 限定只用那一種位址（getaddrinfo 的 AI_FAMILY）
     if ((x.fam === 4 && lit6 != null) || (x.fam === 6 && parseIp(host) != null)) { bad(`ftp: Can't lookup \`${host}:ftp': Address family for hostname not supported`); hint(`加了 -${x.fam} 只用 IPv${x.fam}：拿掉 -${x.fam}，或改用 -${10 - x.fam}`); return undefined; }
-    if (x.fam === 6 && lit6 == null) { bad(`ftp: Can't lookup \`${host}:ftp': No address associated with hostname`); hint('加了 -6 只用 IPv6：這個模擬的 ftp 用名稱只查得到 IPv4 的位址（A 記錄），IPv6 要直接寫位址'); return undefined; }
     if (/[[\]]/.test(host)) { bad(`ftp: Can't lookup \`${host}:ftp': Name or service not known`); hint('ftp 的 IPv6 位址直接寫，不用中括號：ftp ' + host.replace(/[[\]]/g, '')); return undefined; }
-    const r0 = lit6 != null ? { ok: true, ip: lit6, log: [], hops: [] } : env.resolve(host);
-    if (!r0.ok) { bad(`ftp: Can't lookup \`${host}:ftp': Name or service not known`); hint(r0.reason); return undefined; }
-    const v6 = lit6 != null, ip = v6 ? fmtIp6(r0.ip) : fmtIp(r0.ip);
-    let o = ftpOpen(st(), d.id, r0.ip);
-    app.showTrace(title(x), [...r0.log, ...o.res.log], [...r0.hops, ...o.res.hops], o.res);
-    // SYN 沒有回答：停在這裡等重送
-    const w = await env.waitConn(o.res, { v6, dst: v6 ? r0.ip : undefined, run: (s, extra) => (o = ftpOpen(s, d.id, r0.ip, extra)).res, title: title(x) });
-    if (w.aborted) return false;
-    if (!o.ok) {
+    // getaddrinfo（AF_UNSPEC）：名稱的 IPv6（AAAA）與 IPv4（A）位址都拿回來，照 RFC 6724 排好；hookup 一個一個試
+    const r0 = resolveAll(st(), d.id, host, x.fam);
+    if (!r0.ok) {
+      bad(`ftp: Can't lookup \`${host}:ftp': ${gaiText(r0)}`);
+      hint(r0.nodata ? `${r0.reason}。加了 -${x.fam} 只用 IPv${x.fam}：拿掉 -${x.fam} 就會改用 IPv4` : r0.reason);
+      return undefined;
+    }
+    const many = r0.addrs.length > 1;
+    for (let i = 0; i < r0.addrs.length; i++) {
+      const a = r0.addrs[i], v6 = a.v6, ip = v6 ? fmtIp6(a.ip) : fmtIp(a.ip), last = i === r0.addrs.length - 1;
+      // 位址不只一個的時候，tnftp 每試一個先印 Trying（IPv6 加中括號）
+      if (many) print(`Trying ${v6 ? `[${ip}]` : ip}:21 ...`);
+      let o = ftpOpen(st(), d.id, a.ip);
+      app.showTrace(title(x), [...(i ? [] : r0.log), ...o.res.log], [...(i ? [] : r0.hops), ...o.res.hops], o.res);
+      // SYN 沒有回答：停在這裡等重送
+      const w = await env.waitConn(o.res, { v6, dst: v6 ? a.ip : undefined, run: (s, extra) => (o = ftpOpen(s, d.id, a.ip, extra)).res, title: title(x) });
+      if (w.aborted) return false;
+      if (o.ok) {
+        Object.assign(x, { conn: o.conn, host, ip, epsvBad: false, epsv6Bad: false, type: 'ascii' });
+        print(`Connected to ${host}.`);
+        reply(o.lines);
+        env.commit();
+        return true;
+      }
       if (o.mute) {
         // TCP 連上了，伺服器的 220 卻回不來：tnftp 會一直等
         print(`Connected to ${host}.`);
@@ -132,16 +147,13 @@ export function ftpTool(env, h) {
       }
       const e = connErrno(o.res, d.id, v6);
       bad(`ftp: Can't connect to \`${ip}:21': ${CONN_ERR[e] || CONN_ERR.timeout}`);
+      if (!last) { hint(nextNote('ftp', host, { v6, shown: ip, w, reason: o.reason, r0 })); continue; }
       bad(`ftp: Can't connect to \`${host}:ftp'`);
       env.unrHint(o.res, v6);
       hint(w.note || o.reason);
       return undefined;
     }
-    Object.assign(x, { conn: o.conn, host, ip, epsvBad: false, epsv6Bad: false, type: 'ascii' });
-    print(`Connected to ${host}.`);
-    reply(o.lines);
-    env.commit();
-    return true;
+    return undefined;
   }
   const askName = (x) => { x.stage = 'name'; x.ask = `Name (${x.host}:${USER}):`; };
   /** 連上之後登入：ftp -a 是 anonymous（密碼是 tnftp 的 anonpass，預設「anonymous@」；有寫帳號也一樣），有寫帳號就直接送，不然問 */

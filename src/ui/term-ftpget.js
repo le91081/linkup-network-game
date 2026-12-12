@@ -8,7 +8,9 @@
 //   Length、進度列、「… saved [位元組]」；同名的檔案不蓋掉（存成 檔名.1）；網址是目錄的話列出來（.listing）做成 index.html。
 import { fmtIp } from '../engine/ip.js';
 import { fmtIp6, parseIp6 } from '../engine/ip6.js';
-import { CONN_ERR, connErrno } from '../engine/sim.js';
+import { CONN_ERR, connErrno, resolveAll } from '../engine/sim.js';
+import { connHangs } from '../engine/connjob.js';
+import { addrText, nextNote } from './term-addrs.js';
 import { homeFiles, homePut, isBuiltin } from '../engine/hostxfer.js';
 import { md5Of } from '../engine/files.js';
 import { plainStamp, SIM_EPOCH } from '../engine/ops.js';
@@ -107,20 +109,33 @@ export function ftpGetTool(env, h) {
   const each = (lines) => (lines || []).flatMap((l) => String(l).split('\n'));
   const trace = (title, r) => { if (r && r.log) app.showTrace(title, r.log, r.hops, r); };
 
-  /** 連到 21 埠，等 220。before(shown, v6)：查到位址、開始連之前（-v 的 Trying）。被 Ctrl+C 打斷回傳 null */
-  async function open(host, title, before) {
-    const d = dev(), lit6 = parseIp6(host);
-    const r0 = lit6 != null ? { ok: true, ip: lit6, log: [], hops: [] } : env.resolve(host);
+  /**
+   * 連到 21 埠，等 220。名稱有好幾個位址（AAAA 與 A，getaddrinfo 的順序）就一個一個試。被 Ctrl+C 打斷回傳 null。
+   * k = { resolved(r)：查到位址之後（wget 的 Resolving 那一行）, before(shown, v6)：開始連每一個位址之前（Trying / Connecting to）,
+   *       failed(f)：不是最後一個的位址連不上（f.hang：卡住沒有回答）, happy：curl 的 Happy Eyeballs —— 還有下一個位址的話，卡住的這個不等核心重送，200 毫秒後就改試下一個 }
+   */
+  async function open(host, title, k = {}) {
+    const d = dev(), r0 = resolveAll(st(), d.id, host);
     if (!r0.ok) return { fail: 'resolve', reason: r0.reason };
-    const v6 = lit6 != null, shown = v6 ? fmtIp6(r0.ip) : fmtIp(r0.ip);
-    if (before) before(shown, v6);
-    let o = ftpOpen(st(), d.id, r0.ip);
-    app.showTrace(title, [...r0.log, ...o.res.log], [...r0.hops, ...o.res.hops], o.res);
-    const w = await env.waitConn(o.res, { v6, dst: v6 ? r0.ip : undefined, run: (s, extra) => (o = ftpOpen(s, d.id, r0.ip, extra)).res, title });
-    if (w.aborted) return null;
-    if (!o.ok) return { fail: o.mute ? 'mute' : 'connect', res: o.res, w, v6, shown, reason: o.reason };
-    env.commit();
-    return { ok: true, conn: o.conn, v6, shown, lines: o.lines };
+    if (k.resolved) k.resolved(r0);
+    for (let i = 0; i < r0.addrs.length; i++) {
+      const a = r0.addrs[i], v6 = a.v6, shown = addrText(a), last = i === r0.addrs.length - 1;
+      if (k.before) k.before(shown, v6);
+      let o = ftpOpen(st(), d.id, a.ip);
+      app.showTrace(title, [...(i ? [] : r0.log), ...o.res.log], [...(i ? [] : r0.hops), ...o.res.hops], o.res);
+      if (k.happy && !last && !o.ok && !o.mute && connHangs(o.res, d.id, v6)) {
+        h.spend(0.2);
+        if (k.failed) k.failed({ hang: true, v6, shown, res: o.res, reason: o.reason, r0, i });
+        continue;
+      }
+      const w = await env.waitConn(o.res, { v6, dst: v6 ? a.ip : undefined, run: (s, extra) => (o = ftpOpen(s, d.id, a.ip, extra)).res, title });
+      if (w.aborted) return null;
+      if (o.ok) { env.commit(); return { ok: true, conn: o.conn, v6, shown, lines: o.lines, r0, i }; }
+      const f = { fail: o.mute ? 'mute' : 'connect', res: o.res, w, v6, shown, reason: o.reason, r0, i };
+      if (o.mute || last) return f;
+      if (k.failed) k.failed(f);
+    }
+    return { fail: 'resolve', reason: host };
   }
   /** 被動模式的資料連線。回傳 { ok, data, pv } 或 { fail: 'cmd' | 'connect' | 'gone', … }；被 Ctrl+C 打斷回傳 null */
   async function passive(c, ext, title) {
@@ -242,7 +257,14 @@ export function ftpGetTool(env, h) {
     if (outName != null && outName !== '-' && upName == null && !spot) { err(23, 'Failure writing output to destination'); return undefined; }
 
     // ── 連線、登入 ──
-    const op0 = await open(u.host, title, (shown, v6) => say(`*   Trying ${v6 ? `[${shown}]` : shown}:21...`));
+    const op0 = await open(u.host, title, {
+      happy: true,
+      before: (shown, v6) => say(`*   Trying ${v6 ? `[${shown}]` : shown}:21...`),
+      failed: (f) => {
+        if (!f.hang) { const res = f.res, from = res.srcIp != null && res.sport ? ` from ${f.v6 ? fmtIp6(res.srcIp) : fmtIp(res.srcIp)} port ${res.sport}` : ''; say(`* connect to ${f.shown} port 21${from} failed: ${CONN_ERR[connErrno(res, dev().id, f.v6)] || CONN_ERR.timeout}`); }
+        hint(nextNote('curl', u.host, f) + (f.hang ? '（Happy Eyeballs：先連的那一個 200 毫秒沒有回答，就同時試下一個）' : ''));
+      },
+    });
     if (op0 === null) return false;
     if (op0.fail === 'resolve') { err(6, `Could not resolve host: ${u.host}`, op0.reason); return undefined; }
     if (op0.fail === 'mute') { say(`* Connected to ${u.host} (${op0.shown}) port 21`); print('（伺服器的歡迎訊息一直沒有來，卡住不動。按 Ctrl+C 中斷）', 'warn'); print('^C', 'dim'); hint(op0.reason); return undefined; }
@@ -438,9 +460,12 @@ export function ftpGetTool(env, h) {
     const isLit = parseIp6(u.host) != null || /^\d+\.\d+\.\d+\.\d+$/.test(u.host), nameShown = `${u.host} (${u.host})`;
     // Connecting to … 和結果（connected. / failed: …）在同一行
     let conning = '';
-    const op0 = await open(u.host, title, (shown, v6) => {
-      if (!isLit) out(`Resolving ${nameShown}... ${shown}`);
-      conning = `Connecting to ${isLit ? (v6 ? `[${shown}]` : shown) : `${nameShown}|${shown}|`}:21... `;
+    const op0 = await open(u.host, title, {
+      // Resolving 那一行列出所有的位址（getaddrinfo 的順序，最多三個）
+      resolved: (r) => { if (!isLit) out(`Resolving ${nameShown}... ${r.addrs.slice(0, 3).map(addrText).join(', ')}${r.addrs.length > 3 ? ', ...' : ''}`); },
+      before: (shown, v6) => { conning = `Connecting to ${isLit ? (v6 ? `[${shown}]` : shown) : `${nameShown}|${shown}|`}:21... `; },
+      // 連不上就換下一個位址（connect_to_host 的迴圈），failed: 那一行一樣印出來
+      failed: (f) => { bad(`${conning}failed: ${CONN_ERR[connErrno(f.res, dev().id, f.v6)] || CONN_ERR.timeout}.`); hint(nextNote('wget', u.host, f)); },
     });
     if (op0 === null) return false;
     if (op0.fail === 'resolve') { out(`Resolving ${nameShown}... failed: Name or service not known.`); bad(`wget: unable to resolve host address ‘${u.host}’`); hint(op0.reason); return undefined; }

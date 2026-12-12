@@ -14297,5 +14297,30 @@ console.log('\ncurl ftp:// 與 wget ftp://：curl 的進度表（max5data、time
     'wget 的 index.html：Index of /pub on h:21；目錄是 Directory、連結後面加 /；檔案寫大小；半年以前的沒有時間（空白），以內的寫時間');
 }
 
+console.log('\n名稱有好幾個位址：getaddrinfo（AF_UNSPEC）的 AAAA 與 A、RFC 6724 的順序、-4 / -6、gai_strerror 的文字');
+{
+  const S = await import('../src/engine/sim.js'), A = await import('../src/ui/term-addrs.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id) => { const l = LEVELS.find((x) => x.id === id), s = l.setup(); l.solve(s); settle(s); return s; };
+  const txt = (r) => (r.ok ? r.addrs.map(A.addrText).join(', ') : 'FAIL');
+  const s6 = lv('l118'), both = S.resolveAll(s6, 'pc1', 'ftp.example.org');
+  ok(both.ok && both.has6 && txt(both) === '2606:2800:220:1::21, 93.184.215.21' && both.addrs[0].v6 && !both.addrs[1].v6,
+    '有全域 IPv6 位址的 PC：ftp.example.org 是 IPv6 在前、IPv4 在後（RFC 6724）');
+  const only4 = S.resolveAll(s6, 'pc1', 'ftp.example.org', 4), only6 = S.resolveAll(s6, 'pc1', 'ftp.example.org', 6), lit = S.resolveAll(s6, 'pc1', '2001:db8::10');
+  ok(txt(only4) === '93.184.215.21' && txt(only6) === '2606:2800:220:1::21' && lit.ok && lit.addrs.length === 1 && lit.addrs[0].v6,
+    '-4 / -6 只問那一種；直接寫位址就是那一個，不查 DNS');
+  for (const i of s6.devices.pc1.ifaces) if (i.rt.v6) i.rt.v6.addrs = i.rt.v6.addrs.map((a) => ({ ...a, rogue: true }));
+  const no6 = S.resolveAll(s6, 'pc1', 'ftp.example.org');
+  ok(!no6.has6 && txt(no6) === '93.184.215.21, 2606:2800:220:1::21', '沒有全域 IPv6 位址的話 IPv4 排在前面（AAAA 還是問了，排在後面）');
+  const s4 = lv('l04'), v4 = S.resolveAll(s4, 'pc-1', 'ftp.example.org'), nd = S.resolveAll(s4, 'pc-1', 'ftp.example.org', 6), nx = S.resolveAll(s4, 'pc-1', 'nosuch.example.net');
+  ok(txt(v4) === '93.184.215.21' && !nd.ok && nd.nodata && A.gaiText(nd) === 'No address associated with hostname' && !nx.ok && !nx.nodata && A.gaiText(nx) === 'Name or service not known',
+    '沒有 IPv6 的關卡只問 A；-6 是 No address associated with hostname（名稱存在、沒有 AAAA），找不到的名稱是 Name or service not known');
+  for (const i of s4.devices['pc-1'].ifaces) if (i.rt.dns && i.rt.dns.length) i.rt.dns = [3221226183]; // 192.0.2.199：沒有這台
+  const dead = S.resolveAll(s4, 'pc-1', 'www.example.com'); // ftp.example.org 已經在 DNS 快取裡了
+  ok(!dead.ok && dead.dead && A.gaiText({ dead: true }) === 'Temporary failure in name resolution',
+    'DNS 伺服器問不到：Temporary failure in name resolution（EAI_AGAIN）');
+  ok(A.sshFam(['-4']) === 4 && A.sshFam(['-v6']) === 6 && A.sshFam(['-4', '-6']) === 6 && A.sshFam(['-p', '22']) === 0 && A.sshFam(['-o', 'ConnectTimeout=4']) === 0,
+    'ssh 的 -4 / -6：可以黏著別的旗標（-v6），最後寫的算數，-o 的值不算');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
