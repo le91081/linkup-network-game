@@ -36,6 +36,40 @@ function lookup(word) {
 const NOAUTH = '還沒登入（或剛才登入失敗）：伺服器只收 USER 和 PASS，其他指令一律回 530。用 user <帳號> 再登入一次';
 const onOff = (v) => (v ? 'on' : 'off');
 
+const dec = (s) => String(s).replace(/%([0-9a-f]{2})/gi, (_, hh) => String.fromCharCode(parseInt(hh, 16)));
+/** 拆一個參數（parse_url）。回傳 { ok, host, user, pass, port, dirs: [每一次 CWD 的參數], file, type: 'I' | 'A' } 或 { ok: false, lines } */
+export function parseFetch(arg) {
+  const m = /^ftp:\/\/([^/]*)(?:\/(.*))?$/i.exec(arg), url = !!m, bad1 = (t) => ({ ok: false, lines: [t, `ftp: Invalid URL \`${arg}'`] });
+  let host, path, user = null, pass = null, port = null, type = 'I';
+  if (url) {
+    host = m[1]; path = m[2] ?? '';
+    const at = host.lastIndexOf('@');
+    if (at >= 0) { const ui = host.slice(0, at), c = ui.indexOf(':'); user = dec(c >= 0 ? ui.slice(0, c) : ui); pass = c >= 0 ? dec(ui.slice(c + 1)) : null; host = host.slice(at + 1); }
+    if (host.startsWith('[')) {
+      const j = host.indexOf(']'), lit = j > 0 ? host.slice(1, j) : '';
+      if (j < 0 || parseIp6(lit) == null) return bad1(`ftp: Invalid IPv6 address \`${lit || host}' in URL \`${arg}'`);
+      if (host.slice(j + 1).startsWith(':')) port = host.slice(j + 2);
+      host = lit;
+    } else if (host.includes(':')) { port = host.slice(host.indexOf(':') + 1); host = host.slice(0, host.indexOf(':')); }
+    const sx = /;type=([aid])$/i.exec(path);
+    // ;type=d（列目錄）：tnftp 不支援
+    if (sx && sx[1].toLowerCase() === 'd') return { ok: false, lines: ['ftp: Directory listing via a URL is not supported'] };
+    if (sx) { type = sx[1].toLowerCase() === 'a' ? 'A' : 'I'; path = path.slice(0, sx.index); }
+  } else {
+    // 主機:路徑（CLASSIC_URL_T）：帳號@ 也可以寫在前面，沒有密碼
+    const at = arg.indexOf('@'), k = arg.indexOf(':', at + 1);
+    if (at >= 0 && at < k) user = arg.slice(0, at);
+    host = arg.slice(at >= 0 && at < k ? at + 1 : 0, k); path = arg.slice(k + 1);
+  }
+  if (port != null && (!/^\d+$/.test(port) || +port < 1 || +port > 65535)) return bad1(`ftp: Unknown port \`${port}' in URL \`${arg}'`);
+  if (!host) return bad1(`ftp: Invalid URL \`${arg}'`);
+  const cut = path.lastIndexOf('/');
+  let dir = null, file = path;
+  if (cut === 0 && !url) { dir = '/'; file = path.slice(1); } else if (cut >= 0) { dir = path.slice(0, cut); file = path.slice(cut + 1); }
+  const dirs = dir == null ? [] : url ? dir.split('/').map(dec) : [dir];
+  return { ok: true, host, user, pass, port: port == null ? null : +port, dirs, file: url ? dec(file) : file, type };
+}
+
 /**
  * env：ui/term-xfer.js 的那一份（app, dev, st, print, commit, resolve, waitConn, cols, unrHint, USER）；
  * h = { begin, end, sess, hint, spend, hp, cwd, dirThere, absOf }：term-xfer.js 管「正在等使用者輸入的那一段對話」的那幾個函式，
@@ -144,7 +178,7 @@ export function ftpTool(env, h) {
   async function start(args, line) {
     const x = { tool: 'ftp', stage: 'busy', conn: null, host: '', ip: '', passive: true, fallback: true, epsv: true, epsvBad: false, epsv6: true, epsv6Bad: false, fam: 0, type: 'ascii', line, how: 'login', lcwd: h.cwd(), prompting: true };
     const pos = [];
-    let auto = true;
+    let auto = true, out = null;
     // 選項可以合在一起寫（-ap）。-a：anonymous 登入；-d -e -f -g -i -t -V -v 這個模擬不管
     const flag = (ch) => {
       if (ch === 'p') { x.passive = true; x.fallback = false; }
@@ -155,23 +189,29 @@ export function ftpTool(env, h) {
       else if (!'defgitVv'.includes(ch)) return false;
       return true;
     };
-    for (const a of args) {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      // -o：直接抓檔的時候，第一個網址存成這個名字（之後的照自己的檔名）
+      // getopt 的寫法：-o 後面的字（-ospeed.bin）或下一個參數；也可以跟別的選項合在一起（-ao speed.bin）
+      const oi = a.indexOf('o');
+      if (/^-[^-]/.test(a) && oi > 0 && [...a.slice(1, oi)].every(flag) && (a.length > oi + 1 || args[i + 1] != null)) { out = a.length > oi + 1 ? a.slice(oi + 1) : args[++i]; continue; }
       if (/^-[^-]/.test(a) && [...a.slice(1)].every(flag)) continue;
       if (a.startsWith('-')) {
         print('usage: ftp [-46AadefginpRtVv] [-N netrc] [-o outfile] [-P port] [-q quittime]', 'warn');
         print('           [-r retry] [-s srcaddr] [-T dir,max[,inc]] [-x xferbufsize]', 'warn');
         print('           [[user@]host [port]] [host:path[/]] [file:///file]', 'warn');
         print('           [ftp://[user[:pass]@]host[:port]/path[/]]', 'warn');
-        hint('例如 ftp 10.0.99.30（-p：只用被動模式；-A：只用主動模式；-n：先不登入；-a：用 anonymous 登入公開的伺服器，例如 ftp -a ftp.example.org）');
+        hint('例如 ftp 10.0.99.30（-p：只用被動模式；-A：只用主動模式；-n：先不登入；-a：用 anonymous 登入公開的伺服器，例如 ftp -a ftp.example.org；直接抓一個檔案：ftp ftp://ftp.example.org/pub/test/1MB.bin）');
         return undefined;
       }
       pos.push(a);
     }
     let host = pos[0] || '', user = '';
     const bareHost = host.slice(host.lastIndexOf('@') + 1);
-    if (/^[a-z]+:\/\//i.test(host) || (/^[^@/]+:./.test(bareHost) && parseIp6(bareHost) == null)) {
-      print('（這個模擬的 ftp 沒有「ftp://… 或 主機:路徑 直接抓檔案」的寫法：先 ftp <IP> 連上去，再用 get）', 'warn');
-      return undefined;
+    // 第一個參數裡有 : 而且不是 IPv6 的位址：直接抓檔（auto-fetch：ftp ftp://主機/路徑、ftp 主機:路徑）
+    if (host.includes(':') && parseIp6(bareHost) == null && !/^\[.*\]$/.test(bareHost)) {
+      if (/^(https?|file):\/\//i.test(host)) { print('（這個模擬的 ftp 只做了 ftp:// 的直接抓檔：http:// 用 curl）', 'warn'); return undefined; }
+      return autoFetch(x, pos, out);
     }
     if (pos[1] && +pos[1] !== 21) { print(`（這個模擬的 FTP 伺服器只在 21 埠：不用另外寫埠號）`, 'warn'); return undefined; }
     if (host.includes('@')) { user = host.slice(0, host.lastIndexOf('@')); host = host.slice(host.lastIndexOf('@') + 1); }
@@ -185,12 +225,88 @@ export function ftpTool(env, h) {
     return x;
   }
 
+  // ───────────────────────── 直接抓檔（auto-fetch）：ftp ftp://主機/路徑、ftp 主機:路徑 ─────────────────────────
+  //
+  // 照 tnftp 的 fetch.c（fetch_ftp / auto_fetch）：
+  //   每一個網址都重新連線（前一個先 QUIT）；網址裡沒有帳號就用 anonymous（密碼是 anonpass），有帳號沒有密碼就問 Password:；
+  //   登入之後一定送 TYPE I（;type=a 是 ASCII），路徑照 / 一段一段 CWD（%2F 是 /；主機:路徑 的寫法整段一次 CWD，開頭的 / 保留），
+  //   接著 get（local: … remote: …，存在 ftp 開始時所在的目錄；-o 只給第一個網址）；
+  //   網址最後是 /（沒有檔名）：換到那個目錄就停在 ftp>；有一個失敗就不做後面的；全部做完送 QUIT、回到 shell
+  const ctl = (x, verb, arg) => { const r = ftpSimple(st(), x.conn, verb, arg); if (r.gone) { lost(x, r); return null; } reply(r.lines); env.commit(); return r; };
+  const quitConn = (x) => { const r = ftpQuit(st(), x.conn); if (!r.gone) reply(r.lines); x.conn = null; env.commit(); };
+  async function autoFetch(x, args, out) {
+    x.fetch = { args, i: 0, out, rval: 0, cur: null };
+    x.how = 'login';
+    h.begin(x);
+    return fetchLoop(x);
+  }
+  /** 一個一個網址做；停下來等密碼的時候回傳 x（這段對話還在），做完回到 shell */
+  async function fetchLoop(x) {
+    const f = x.fetch;
+    while (f.rval === 0 && f.i < f.args.length && f.args[f.i].includes(':')) {
+      const r = await fetchOne(x, f.args[f.i], f.i === 0 || f.out === '-' ? f.out : null);
+      if (r === 'wait') return x;
+      if (h.sess() !== x) { x.fetch = null; return false; }
+      if (r === false) { x.fetch = null; if (x.conn) { ftpDrop(st(), x.conn); env.commit(); } h.end(x); return false; } // 連線的時候按 Ctrl+C
+      f.rval = r > 0 ? f.i + 1 : r;
+      f.i++;
+    }
+    x.fetch = null;
+    // 網址最後是 /：停在 ftp>（連線還在，在那個目錄）
+    if (f.rval === -1 && x.conn) { x.stage = 'cmd'; x.opened = true; env.commit(); return x; }
+    if (x.conn) quitConn(x);
+    h.end(x);
+    return undefined;
+  }
+  async function resumeFetch(x) {
+    const f = x.fetch, it = f.cur;
+    f.cur = null;
+    x.stage = 'busy';
+    const r = await afterLogin(x, it, f.i === 0 || f.out === '-' ? f.out : null);
+    if (h.sess() !== x) { x.fetch = null; return; }
+    f.rval = r > 0 ? f.i + 1 : r;
+    f.i++;
+    await fetchLoop(x);
+  }
+  async function fetchOne(x, arg, out) {
+    const it = parseFetch(arg);
+    if (!it.ok) { it.lines.forEach((l) => bad(l)); return 1; }
+    if (it.port && it.port !== 21) { print('（這個模擬的 FTP 伺服器只在 21 埠：網址裡不用寫埠號）', 'warn'); return 1; }
+    if (x.conn) quitConn(x); // fetch_ftp：if (connected) disconnect
+    x.stage = 'busy';
+    const ok = await connect(x, it.host);
+    if (ok === false) return false;
+    if (!ok) { bad(`ftp: Can't connect or login to host \`${it.host}:ftp'`); return 1; }
+    if (it.user == null) sendUser(x, 'anonymous', 'login', ANONPASS);
+    else if (it.pass != null) sendUser(x, it.user, 'login', it.pass);
+    else { sendUser(x, it.user, 'login'); if (x.stage === 'pass') { x.fetch.cur = it; return 'wait'; } }
+    return afterLogin(x, it, out);
+  }
+  /** 登入之後：TYPE、一段一段 CWD、get。回傳 0（抓到了）、1（失敗）、-1（網址沒有檔名：停在 ftp>） */
+  async function afterLogin(x, it, out) {
+    if (!x.conn || !x.conn.authed) { bad(`ftp: Can't connect or login to host \`${it.host}:ftp'`); return 1; }
+    x.stage = 'busy';
+    const t = ctl(x, 'TYPE', it.type);
+    if (!t) return 1;
+    if (t.ok) x.type = it.type === 'A' ? 'ascii' : 'binary';
+    for (const d of it.dirs) { const r = ctl(x, 'CWD', d); if (!r) return 1; if (!r.ok) { hint(r.reason); return 1; } }
+    if (!it.file) return -1;
+    x.xferOk = false;
+    await getOne(x, it.file, out || it.file.slice(it.file.lastIndexOf('/') + 1), true);
+    return x.xferOk && x.conn ? 0 : 1;
+  }
+
   // ───────────────────────── 資料連線：ls / get / put ─────────────────────────
 
   /**
    * 列目錄或傳一個檔案。op = { cmd: 'LIST' | 'NLST' | 'RETR' | 'STOR', path, file（STOR）, type }；
    * save（RETR）：傳完之後放進家目錄的哪裡
    */
+  /** 下載到 stdout（get <檔案> -、ftp -o - ftp://…）：文字檔照印；二進位檔不印 */
+  function outLines(f) {
+    if (f && f.lines) f.lines.forEach((l) => print(l, 'pre'));
+    else if (f) print(`（這是二進位檔，${f.size} 位元組：內容不是文字，這裡不印出來）`, 'hint');
+  }
   async function dataOp(x, op, save, quiet) {
     // quiet（mget 的 NLST）：伺服器的回應只印錯誤的 5xx，清單收進 quiet 不印
     const rp = quiet ? (lines) => (lines || []).forEach((l) => String(l).split('\n').forEach((y) => { if (/^5\d\d[ -]/.test(y)) print(y, 'bad'); })) : reply;
@@ -306,11 +422,11 @@ export function ftpTool(env, h) {
       app.ftpDataTold = true;
       hint(`FTP 每列一次目錄、每傳一個檔案都另外開一條 TCP 連線（資料連線）：這一次是${data.active ? `主動模式，伺服器從 20 埠連回這台電腦的 ${port} 埠` : `被動模式，這台電腦連到伺服器臨時開的 ${port} 埠`}，傳完就關。封包擷取裡看得到（FTP-DATA）；路上只放行 TCP 21 的話，這一條會過不去`);
     }
-    if (list && quiet) quiet.push(...xf.rows); else if (list) xf.rows.forEach((l) => print(l, 'pre')); else print(ftpMeter(xf.bytes, xf.rate, env.cols()), 'pre');
+    if (list && quiet) quiet.push(...xf.rows); else if (list) xf.rows.forEach((l) => print(l, 'pre')); else if (save === '-') outLines(xf.file); else print(ftpMeter(xf.bytes, xf.rate, env.cols()), 'pre');
     h.spend(xf.secs); // 傳檔案花掉的時間：模擬時鐘跟著走
     const fin = ftpFinish(st(), c, data, op, xf);
     // 檔案的時間：preserve（tnftp 的預設）照伺服器上的修改時間（傳完之後問的 MDTM），關掉的話是傳完的那一刻
-    if (save && xf.file) homePut(st(), dev(), save, xf.file, x.preserve !== false ? (xf.file.t ?? -1) : undefined);
+    if (save && save !== '-' && xf.file) homePut(st(), dev(), save, xf.file, x.preserve !== false ? (xf.file.t ?? -1) : undefined);
     if (fin.gone) {
       // 資料傳完了，控制連線上的 226 卻回不來
       print('（資料傳完了，伺服器的「226 Transfer complete.」卻一直沒有來。按 Ctrl+C 中斷）', 'warn');
@@ -323,6 +439,7 @@ export function ftpTool(env, h) {
     }
     rp(fin.lines);
     if (xf.note) hint(xf.note);
+    if (!list) x.xferOk = true;
     if (!list) print(ftpSummary(xf.bytes, xf.secs, up));
     env.commit();
   }
@@ -541,8 +658,9 @@ export function ftpTool(env, h) {
    * names：要不要印「local: … remote: …」（get 一定印；mget 在 prompt 開著的時候不印）
    */
   async function getOne(x, remote, local, names) {
-    const lp = h.hp(local, x.lcwd);
     if (names) print(`local: ${local} remote: ${remote}`);
+    if (local === '-') { await dataOp(x, { cmd: 'RETR', path: remote, type: x.type === 'binary' ? 'I' : 'A', noMdtm: true }, '-'); return; }
+    const lp = h.hp(local, x.lcwd);
     if (!lp.ok || isBuiltin(lp.key)) { bad(`ftp: Can't access \`${local}': ${!lp.ok && lp.why === 'nodir' ? 'No such file or directory' : 'Permission denied'}`); if (!lp.ok && lp.why === 'outside') hint('這個模擬的電腦只有家目錄（~）和它底下的目錄'); else if (!lp.ok) hint(`本機沒有 ${local} 的上一層目錄：先在 shell 用 mkdir，或 get 的第二個參數寫別的檔名`); return; }
     if (!lp.name) { bad(`ftp: Can't open \`${local}': Is a directory`); return; }
     await dataOp(x, { cmd: 'RETR', path: remote, type: x.type === 'binary' ? 'I' : 'A', ...(x.preserve === false ? { noMdtm: true } : {}) }, lp.key);
@@ -597,7 +715,7 @@ export function ftpTool(env, h) {
       if (prev) await prev.catch(() => {});
       if (h.sess() !== x) return;
       if (x.stage === 'name') { print(`${x.ask} ${line}`, 'cmd'); sendUser(x, line.trim() || USER, 'login'); return; }
-      if (x.stage === 'pass') { print('Password: ', 'cmd'); sendPass(x, line); return; }
+      if (x.stage === 'pass') { print('Password: ', 'cmd'); sendPass(x, line); if (x.fetch && x.fetch.cur) await resumeFetch(x); return; }
       if (x.stage === 'mask' && x.mq) { await manswer(x, line); return; }
       if (x.stage !== 'cmd') return;
       print('ftp> ' + line, 'cmd');

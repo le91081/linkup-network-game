@@ -14242,5 +14242,36 @@ console.log('\n網際網路上的公開 FTP 伺服器（ftp.example.org）：只
     'IOS 的 copy ftp://：沒寫帳號就是 anonymous，抓得下來；預設的檔名是網址最後那一段（[1MB.bin]）；上傳到 / 是 Permission denied；別的帳號是 Incorrect Login/Password（說明只收 anonymous）');
 }
 
+console.log('\nftp 直接抓檔（auto-fetch）：ftp ftp://主機/路徑、ftp 主機:路徑 照 tnftp 的 fetch.c 拆成 CWD / RETR；網址裡的 // 是空的 CWD，vsftpd 回 550');
+{
+  const { parseFetch } = await import('../src/ui/term-ftp.js');
+  const F = await import('../src/engine/hostftp.js');
+  const { PUB_FTP } = await import('../src/engine/pubftp.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  // tnftp fetch.c 開頭那張表：網址 → 送出去的 CWD 和 RETR
+  const TABLE = [
+    ['ftp://host/foo/file', ['foo'], 'file'], ['ftp://host/foo/bar/file', ['foo', 'bar'], 'file'], ['ftp://host//file', [''], 'file'],
+    ['ftp://host///file', ['', ''], 'file'], ['ftp://host/%2F/file', ['/'], 'file'], ['ftp://host//foo/bar/file', ['', 'foo', 'bar'], 'file'],
+    ['ftp://host/foo//bar/file', ['foo', '', 'bar'], 'file'], ['ftp://host/%2F/foo/bar/file', ['/', 'foo', 'bar'], 'file'], ['ftp://host/%2Ffoo/bar/file', ['/foo', 'bar'], 'file'],
+    ['ftp://host/%2Ffoo%2Fbar/file', ['/foo/bar'], 'file'], ['ftp://host/%2Ffoo%2Fbar%2Ffile', [], '/foo/bar/file'], ['ftp://host/file', [], 'file'],
+    ['ftp://host/dir/', ['dir'], ''], ['ftp://host/', [], ''], ['host:', [], ''], ['host:file', [], 'file'], ['host:dir/', ['dir'], ''], ['host:/file', ['/'], 'file'],
+  ];
+  const bad = TABLE.filter(([u, dirs, file]) => { const r = parseFetch(u); return !r.ok || r.host !== 'host' || JSON.stringify(r.dirs) !== JSON.stringify(dirs) || r.file !== file; });
+  ok(!bad.length, `tnftp 那張表的 ${TABLE.length} 列都對：一段一段 CWD（// 是空的 CWD，%2F 是 /），主機:路徑 的目錄整段一次 CWD、開頭的 / 保留，最後是 / 就沒有檔名（停在 ftp>）${bad.length ? '：' + bad.map((b) => b[0]).join('、') : ''}`);
+  const cl = parseFetch('host:/pub/test/MD5SUMS'), us = parseFetch('ftp://bob:p%40ss@host/x'), u2 = parseFetch('bob@host:/x'), an = parseFetch('ftp://host/x');
+  ok(JSON.stringify(cl.dirs) === '["/pub/test"]' && us.user === 'bob' && us.pass === 'p@ss' && u2.user === 'bob' && u2.pass === null && an.user === null && an.type === 'I' && parseFetch('ftp://host/README;type=a').type === 'A' && parseFetch('ftp://host/README;type=a').file === 'README',
+    '主機:/pub/test/MD5SUMS 是一次 CWD /pub/test；網址裡的帳號、密碼照 %xx 解開（p%40ss 是 p@ss），只寫帳號沒有密碼（之後問 Password:），沒寫帳號是 anonymous；;type=a 用 ASCII，預設 TYPE I');
+  const v6 = parseFetch('ftp://[2001:db8::1]:2121/x'), bp = parseFetch('ftp://host:abc/x'), b6 = parseFetch('ftp://[zz]/x');
+  ok(v6.ok && v6.host === '2001:db8::1' && v6.port === 2121 && !bp.ok && bp.lines.join('|') === "ftp: Unknown port `abc' in URL `ftp://host:abc/x'|ftp: Invalid URL `ftp://host:abc/x'" && !b6.ok && b6.lines[0] === "ftp: Invalid IPv6 address `zz' in URL `ftp://[zz]/x'",
+    'IPv6 的位址寫在 [ ] 裡（[2001:db8::1]:2121）；不是數字的埠號：Unknown port `abc` in URL … 再一行 Invalid URL；[ ] 裡不是 IPv6 位址：Invalid IPv6 address');
+  const s = LEVELS.find((l) => l.id === 'l04').setup();
+  LEVELS.find((l) => l.id === 'l04').solve(s); settle(s);
+  const c = F.ftpOpen(s, 'pc-1', parseIp(PUB_FTP.ip)).conn;
+  F.ftpUser(s, c, 'anonymous'); F.ftpPass(s, c, 'anonymous@'); F.ftpPost(s, c);
+  const e = F.ftpSimple(s, c, 'CWD', ''), r = F.ftpSimple(s, c, 'CWD', '/'), m = F.ftpSimple(s, c, 'CWD', '/pub/test');
+  ok(!e.ok && e.lines[0] === '550 Failed to change directory.' && /chdir\(""\)/.test(e.reason) && /%2F/.test(e.reason) && r.ok && r.lines[0] === '250 Directory successfully changed.' && /^250-The sizes are exact/.test(m.lines[0]),
+    '空的 CWD（網址裡的 //）：vsftpd 的 chdir("") 失敗，550 Failed to change directory.，原因說要從根目錄算就寫 %2F；CWD /（%2F）換得過去；主機:/pub/test/… 那一次 CWD 一樣印 .message');
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

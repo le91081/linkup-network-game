@@ -1887,3 +1887,37 @@ test('網際網路上的公開 FTP 伺服器：ftp -a 用 anonymous 登入、cd 
   await expect(out(page)).toContainText(/1048576 Nov {2}2 {2}2024 1MB\.bin/);
   expect(await scan(page, '#panel', '主機・終端機（公開的 FTP 伺服器）')).toEqual([]);
 });
+
+test('ftp 直接抓檔：ftp ftp://主機/路徑 一段一段 CWD、抓完 221 回到 shell；-o - 印在螢幕上；帳號沒有密碼會問 Password:；網址最後是 / 停在 ftp>', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const prompt = page.locator('#panel .term-line');
+  await typeCmd(page, 'ftp ftp://ftp.example.org/pub/test/1MB.bin');
+  await expect(out(page)).toContainText('200 Switching to Binary mode.');
+  await expect(out(page)).toContainText('250-The sizes are exact: 1MB.bin is 1048576 bytes');
+  await expect(out(page)).toContainText('local: 1MB.bin remote: 1MB.bin');
+  await expect(out(page)).toContainText('1048576 bytes received in');
+  await expect(out(page)).toContainText('221 Goodbye.');
+  await expect(prompt).toContainText('user@pc-1:~$');
+  await typeCmd(page, 'ftp -o - ftp.example.org:/pub/test/MD5SUMS');
+  await expect(out(page)).toContainText('local: - remote: MD5SUMS');
+  await expect(out(page)).toContainText(/[0-9a-f]{32} {2}1MB\.bin/);
+  await typeCmd(page, 'ftp ftp://ftp.example.org//README');
+  await expect(out(page)).toContainText('550 Failed to change directory.');
+  await expect(out(page)).toContainText('chdir("") 失敗');
+  await typeCmd(page, 'ftp ftp://anonymous@ftp.example.org/README');
+  await expect(prompt).toContainText('Password:');
+  await typeCmd(page, 'me@example.com');
+  await expect(out(page)).toContainText('587 bytes received in');
+  await typeCmd(page, 'ftp ftp://ftp.example.org/pub/');
+  await expect(prompt).toContainText('ftp>');
+  await typeCmd(page, 'pwd');
+  await expect(out(page)).toContainText('Remote directory: /pub');
+  await typeCmd(page, 'bye');
+  await expect(prompt).toContainText('user@pc-1:~$');
+  await typeCmd(page, 'ls -l 1MB.bin README');
+  await expect(out(page)).toContainText(/1048576 Nov {2}2 {2}2024 1MB\.bin/);
+  await expect(out(page)).toContainText(/587 Mar 18 {2}2025 README/);
+  expect(await scan(page, '#panel', '主機・終端機（ftp 直接抓檔）')).toEqual([]);
+});

@@ -299,6 +299,8 @@ export function ftpSimple(state, conn, verb, arg = '') {
   /** 回應成功才改伺服器上的東西（指令沒送到就什麼都沒發生） */
   const then = (r, fn) => { if (r.ok) fn(); return r; };
   if (V === 'PWD') return out(`257 "${cwdOf(conn)}" is the current directory`);
+  // CWD 後面是空的（ftp://主機//檔案：網址裡連著兩個 /，tnftp 照段送出一個空的 CWD）：vsftpd 的 chdir("") 失敗
+  if (V === 'CWD' && !arg) return out('550 Failed to change directory.', false, 'CWD 後面沒有目錄名稱，vsftpd 換不過去（chdir("") 失敗）：網址裡連著兩個 /（//）時，tnftp 會送出一個空的 CWD。網址的路徑本來就從登入後的目錄算起；要從根目錄算，第一段寫 %2F（ftp://主機/%2Fpub/…）');
   if (V === 'CWD') return loc && loc.dir ? moved(loc.path) : out('550 Failed to change directory.', false, isFile ? `${arg} 是檔案，不是目錄` : none('目錄'));
   // 這個模擬的伺服器上沒有 /home 那一層：真的 vsftpd 會到 /home。anonymous 是 chroot：在 / 的 cd .. 還是 /
   if (V === 'CDUP') return conn.cwd || conn.anon ? moved(parentOf(conn.cwd || '')) : out('550 Failed to change directory.', false, only);
