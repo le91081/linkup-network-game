@@ -1831,3 +1831,28 @@ test('ZBF 也管 IPv6：ping6 由 inspect 放行、TCP 80 被 class-default 丟�
   await expect(out(page)).toContainText(/Drop\s+[1-9]\d* packets/);
   expect(await scan(page, '#panel', 'Router・CLI（ZBF 與 IPv6）')).toEqual([]);
 });
+
+test('FortiGate 的 execute ssh：不問主機金鑰、密碼欄不顯示、提示換成對方的、exit 回到 FortiGate；telnet 到自己不行', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l76');
+  await page.evaluate(() => { const app = window.linkup; app.level.solve(app.state); app.changed(); app.settleNow(); });
+  await pick(page, 'hq', 'CLI');
+  const prompt = page.locator('#panel .term-line .prompt'), input = page.locator('#panel .term-input');
+  await typeCmd(page, 'execute ssh admin@10.1.0.2');
+  await expect(out(page)).toContainText("Warning: Permanently added '10.1.0.2' (RSA) to the list of known hosts.");
+  await expect(prompt).toHaveText("admin@10.1.0.2's password:");
+  await expect(input).toHaveAttribute('type', 'password');
+  await typeCmd(page, 'admin');
+  await expect(prompt).toHaveText('HQ-Core#');
+  await expect(input).toHaveAttribute('type', 'text');
+  await typeCmd(page, 'show users');
+  await expect(out(page)).toContainText('HQ-Core# show users');
+  await expect(out(page)).toContainText(/vty 0 +admin/);
+  await expect(page.locator('#console')).not.toContainText('# admin');
+  await typeCmd(page, 'exit');
+  await expect(out(page)).toContainText('Connection to 10.1.0.2 closed.');
+  await expect(prompt).toHaveText('HQ-FW #');
+  await typeCmd(page, 'execute telnet 10.1.0.1');
+  await expect(out(page)).toContainText('Telnet to local telnet server is not allowed');
+  expect(await scan(page, '#panel', 'FortiGate・CLI（execute ssh）')).toEqual([]);
+});

@@ -14117,5 +14117,47 @@ console.log('\nIOS 的 ZBF 也管 IPv6：同一套 zone-pair；inspect 記下連
   ok(q.ok && s.dyn.zbf6.r1.length === n0, '不留紀錄的檢查（quiet）也照 ZBF 判斷，但不會在連線表留下一筆');
 }
 
+console.log('\nFortiGate 連到別台：execute ssh <帳號>@<位址>、execute ssh6、execute telnet（不問主機金鑰、密碼不顯示、exit 回來），execute ssh-options 的來源，telnet 到自己不行');
+{
+  const { fortiSession } = await import('../src/engine/fortios.js');
+  const { fortiRun } = await import('../src/ui/forticli.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l76'), s = lv.setup(); lv.solve(s); s.v6 = true; settle(s);
+  const app = { state: s, showTrace() {}, refreshLive() {}, tick() {} };
+  const S = fortiSession(() => s.devices.hq, () => s), C = iosSession(() => s.devices.core, () => s, null, { console: true });
+  const run = (...ls) => { const o = []; for (const l of ls) { const r = fortiRun(app, 'hq', S, l, (t) => o.push(t)); if (r && r.changed) settle(s); } return { out: o.join('\n'), prompt: S.prompt(), secret: !!(S.pending && S.pending.secret) }; };
+  const a = run('execute ssh admin@10.1.0.2');
+  ok(a.out === "Warning: Permanently added '10.1.0.2' (RSA) to the list of known hosts.\nadmin@10.1.0.2's password:" && a.secret && a.prompt === "admin@10.1.0.2's password: ",
+    "execute ssh admin@10.1.0.2：FortiOS 不問主機金鑰，直接記下來（Warning: Permanently added …），接著問 admin@10.1.0.2's password:");
+  const b = run('wrong'), c = run('admin');
+  ok(b.out === "Permission denied, please try again.\nadmin@10.1.0.2's password:" && c.prompt === 'HQ-Core# ' && !c.secret, '密碼錯了：Permission denied, please try again.；對了就是對方的提示（後面帶一個空白，FortiGate 的命令列直接接在後面）');
+  const d = run('show users');
+  ok(/vty 0 +admin +idle +\S+ 10\.1\.0\.1$/m.test(d.out) && S.depth > 0, '打的指令在對方執行（show users 看到來源 10.1.0.1）；連線中 depth 不是 0（從主機 SSH 進來再連出去也一樣）');
+  const e = run('exit');
+  ok(e.out === 'Connection to 10.1.0.2 closed.' && e.prompt === 'HQ-FW # ' && S.depth === 0, 'exit：Connection to 10.1.0.2 closed.，回到 HQ-FW #');
+  const f = run('execute ssh admin@10.1.0.2');
+  ok(f.out === "admin@10.1.0.2's password:", '第二次連：已經記下主機金鑰，直接問密碼');
+  run('admin', 'exit');
+  const g = run('execute telnet 10.1.0.2', 'admin', 'admin');
+  ok(/^Trying 10\.1\.0\.2\.\.\.\nConnected to 10\.1\.0\.2\.\n\nUser Access Verification\n/.test(g.out) && !/Escape character/.test(g.out) && g.prompt === 'HQ-Core# ', 'execute telnet：Trying / Connected to（FortiOS 沒有 Escape character 那一行），接著是對方的 User Access Verification');
+  ok(run('exit').out === 'Connection closed by foreign host.', 'telnet 的 exit：Connection closed by foreign host.');
+  const h = run('execute telnet 10.1.0.1'), i = run('execute ssh admin@2001:db8::1'), j = run('execute ssh6 admin@10.1.0.2'), k = run('execute ssh');
+  ok(h.out === 'Telnet to local telnet server is not allowed\nCommand fail. Return code -61' && /^ssh: Could not resolve hostname 2001:db8::1: Address family for hostname not supported\n.*execute ssh6/.test(i.out)
+    && /^ssh: Could not resolve hostname 10\.1\.0\.2: Address family for hostname not supported/.test(j.out) && k.out === "command parse error before 'ssh'\nCommand fail. Return code -61",
+    'telnet 到自己：Telnet to local telnet server is not allowed；execute ssh 只走 IPv4、ssh6 只走 IPv6（Address family for hostname not supported）；少了位址是 command parse error');
+  const m = run('execute telnet 10.9.9.9');
+  ok(/^Trying 10\.9\.9\.9\.\.\.\nFailed to connect to specified unit\./.test(m.out), 'telnet 連不上：Failed to connect to specified unit.');
+  // ssh6：FortiGate 與核心交換器之間設 IPv6
+  run('config system interface', 'edit internal', 'config ipv6', 'set ip6-address 2001:db8:1::1/64', 'end', 'next', 'end');
+  for (const l of ['enable', 'configure terminal', 'ipv6 unicast-routing', 'interface gi1/0/1', 'ipv6 address 2001:db8:1::2/64', 'end']) { const r = iosRun(app, 'core', C, l, () => {}); if (r && r.changed) settle(s); }
+  const n = run('execute ssh6 admin@2001:db8:1::2', 'admin', 'show users', 'exit');
+  ok(/Warning: Permanently added '2001:db8:1::2' \(RSA\)/.test(n.out) && / 2001:DB8:1::1$/m.test(n.out) && /Connection to 2001:db8:1::2 closed\./.test(n.out), 'execute ssh6 admin@2001:db8:1::2：用 IPv6 連，對方看到的來源是 2001:DB8:1::1');
+  const p = run('execute ssh-options source 10.1.0.9', 'execute ssh admin@10.1.0.2'), q = run('execute ssh-options reset', 'execute ssh-options interface internal', 'execute ssh-options view-settings');
+  ok(/bind 10\.1\.0\.9: Cannot assign requested address\nssh: connect to host 10\.1\.0\.2 port 22: Cannot assign requested address/.test(p.out) && q.out === 'interface: internal\nsource: auto' && !S.hop,
+    'execute ssh-options source 不是自己的位址：bind … Cannot assign requested address；reset 改回自動，interface 指定出去的介面，view-settings 看目前的設定');
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

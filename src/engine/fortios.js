@@ -1478,7 +1478,7 @@ export function fortiSession(getDev, getState) {
           ...(sub === 'time' ? [n.synced ? `last ntp sync: 已和 ${fmtIp(n.server)} 同步` : 'last ntp sync: 尚未同步（時間來自設備自己的硬體時鐘，可能有偏差）'] : []));
         return res();
       }
-      return fail('用法：execute ping <IP>、execute traceroute <IP>、execute ping6 <IPv6 位址>、execute tracert6 <IPv6 位址>、execute log display、execute date、execute time、execute reboot');
+      return fail('用法：execute ping <IP>、execute traceroute <IP>、execute ping6 <IPv6 位址>、execute tracert6 <IPv6 位址>、execute ssh <帳號>@<IP>、execute ssh6 <帳號>@<IPv6 位址>、execute telnet <IP>、execute log display、execute date、execute time、execute reboot');
     }
     if (cmd === 'exit' || cmd === 'quit') return res();
     return fail([`Unknown action 0`, ...parseErr(tok[0])]);
@@ -1508,10 +1508,14 @@ export function fortiSession(getDev, getState) {
     return { line: common.length > partial.length || done ? [...tok.map((x) => (/\s/.test(x) ? qv(x) : x)), word].join(' ') + (done ? ' ' : '') : null, options };
   }
 
+  // hop：execute ssh / telnet 連到別台的時候（ui/ioshop.js），提示、問題與補齊都跟著對方
+  let hop = null;
   return {
     exec,
-    complete: words,
-    prompt: () => { if (pend) return ''; const t = top(); return `${hostOf(dev())}${!t ? '' : ` (${t.t === 'edit' && !t.single ? t.key : t.label})`} # `; },
-    get depth() { return stack.length; },
+    complete: (...a) => (hop && hop.sess && hop.sess.complete ? hop.sess.complete(...a) : words(...a)),
+    prompt: () => { if (hop) return hop.prompt(); if (pend) return ''; const t = top(); return `${hostOf(dev())}${!t ? '' : ` (${t.t === 'edit' && !t.single ? t.key : t.label})`} # `; },
+    get depth() { return stack.length + (hop ? 1 : 0); },
+    get hop() { return hop; }, set hop(v) { hop = v || null; },
+    get pending() { return hop ? hop.pending : null; },
   };
 }

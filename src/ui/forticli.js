@@ -10,13 +10,15 @@ import { traceroute } from '../engine/traceroute.js';
 import { fortiSession } from '../engine/fortios.js';
 import { sniffing, stopSniff } from '../engine/wire.js';
 import { consoleFollow } from './cli.js';
+// 互相 import：ioshop.js 也用這個檔案的 fortiRun（都是 function 宣告，呼叫的時候早就初始化好了）
+import { hopStart, hopInput, isFortiHop } from './ioshop.js';
 
 const HELP = {
   config: '進入一個設定區段，例如 config firewall policy',
   show: '顯示設定；在最外層可以接區段名稱，例如 show firewall policy',
   get: 'get system status / get system interface / get system ha status / get router info routing-table all / get vpn ipsec tunnel summary / get system info admin status',
   diagnose: "diagnose sniffer packet any 'host <IP>' 4 / diagnose debug flow … / diagnose sys session list | stat / diagnose vpn tunnel list / diagnose hardware deviceinfo nic <埠> / diagnose sys ntp status",
-  execute: 'execute ping / traceroute <IP> / ping6 / tracert6 <IPv6 位址> / backup config tftp <檔名> <IP> / restore config tftp <檔名> <IP> / restore image tftp <檔名> <IP> / log display / date / reboot',
+  execute: 'execute ping / traceroute <IP> / ping6 / tracert6 <IPv6 位址> / ssh <帳號>@<IP> / ssh6 <帳號>@<IPv6> / telnet <IP> / ssh-options source <IP> / backup config tftp <檔名> <IP> / restore config tftp <檔名> <IP> / restore image tftp <檔名> <IP> / log display / date / reboot',
   edit: '編輯或新增一筆，例如 edit 1、edit "HQ"；edit 0 會自動用下一個編號',
   delete: '刪除一筆',
   move: 'move <政策編號> before|after <政策編號>（政策由上往下比對）',
@@ -38,6 +40,9 @@ export function fortiRun(app, devId, sess, line, print) {
   if (booting > 0) { print(`設備還在開機中，還要 ${Math.ceil(booting)} 秒才能下指令`, 'warn'); return {}; }
   // sniffer 執行中：輸入任何東西都等於按了 Ctrl-C
   if (sniffing(app.state, devId)) stopSniff(app.state, devId);
+  // execute ssh / telnet 連到別台：之後打的每一行送到對方（ui/ioshop.js）
+  if (sess.hop) return hopInput(app, devId, sess, line, print);
+  if (!sess.depth && isFortiHop(text)) return hopStart(app, devId, sess, text, print);
   const before = app.state.devices[devId].name;
   if (text.endsWith('?')) {
     const r = sess.complete(text.slice(0, -1));
@@ -147,17 +152,24 @@ export function buildFortiCli(ctx, body) {
     out.replaceChildren(...logs.map((l) => h('div', { class: 'tl ' + (l.c || ''), text: l.t || ' ' })));
     out.scrollTop = out.scrollHeight;
     promptEl.textContent = sess.prompt();
+    const pd = sess.pending;
+    input.type = pd && pd.secret ? 'password' : 'text';
+    input.placeholder = pd ? '' : 'config firewall policy';
   };
   const print = (t, c) => logs.push({ t, c });
 
   const follow = () => consoleFollow(app, dev.id, 'cli:' + dev.id, print);
   follow();
+  let asked = '';
   const run = (line) => {
-    print(sess.prompt() + line, 'cmd');
+    // 在回答問題（execute ssh 的密碼…）：密碼不顯示，封包追蹤的標題用問問題的那一個指令
+    const pd = sess.pending, pr = sess.prompt();
+    if (!(pd && pd.secret)) print(pr + (pr && !/\s$/.test(pr) ? ' ' : '') + line, 'cmd');
+    if (!pd) asked = line;
     const r = fortiRun(app, dev.id, sess, line, print);
     if (r.clear) logs.length = 0;
     if (r.changed) ctx.commit(false);
-    if (r.xfer) app.showTrace(`${dev.name} # ${line}`, r.xfer.log, r.xfer.hops, r.xfer);
+    if (r.xfer) app.showTrace(`${dev.name} # ${asked}`, r.xfer.log, r.xfer.hops, r.xfer);
     if (r.wait > 0) app.tick(Math.ceil(r.wait));
     follow();
     if (r.renamed) app.renderPanel();
@@ -170,8 +182,8 @@ export function buildFortiCli(ctx, body) {
     if (e.key === 'Enter') {
       const line = input.value.trim();
       input.value = '';
-      if (!line) return;
-      hist.push(line); hi = hist.length;
+      if (!line && !sess.pending) return;
+      if (line && !(sess.pending && sess.pending.secret)) { hist.push(line); hi = hist.length; }
       run(line);
     } else if (e.key === 'Tab') {
       e.preventDefault();
