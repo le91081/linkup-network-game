@@ -13,6 +13,7 @@ import {
 import { privLines } from '../engine/sshkeys.js';
 import { walkPath, parentOf, baseOf, joinPath, hasGlob } from '../engine/fstree.js';
 import { ftpTool, FTP_HELP } from './term-ftp.js';
+import { ftpGetTool } from './term-ftpget.js';
 import { sshKeyTool, sshAuthOpts } from './term-sshkey.js';
 
 export const XFER_CMDS = new Set(['scp', 'sftp', 'tftp', 'ftp', 'ssh-keygen', 'ssh-copy-id']);
@@ -108,6 +109,8 @@ export function xferTools(env) {
   const meter = (name, r) => print(meterLine(name, r.bytes, r.rate, r.secs, env.cols()), 'pre');
   const ftp = ftpTool(env, { begin, end, sess, hint, spend, hp: (p, base) => hp(p, base), cwd: () => cwd(), dirThere: (p) => dirThere(p), absOf: (p) => absOf(p), expand: (ps, base) => expand(ps, base) });
   const keyt = sshKeyTool(env, { begin, end, sess, hint, hp: (p) => hp(p) });
+  // curl ftp:// 與 wget ftp://：一次抓完就結束，不進互動模式
+  const ftpget = ftpGetTool(env, { hint, spend, hp: (p, base) => hp(p, base), cwd: () => cwd() });
   const ownTool = (x) => (x.tool === 'keygen' || x.tool === 'copyid' ? keyt : null);
 
   // ───────────────────────── 家目錄裡的檔案 ─────────────────────────
@@ -1058,7 +1061,7 @@ export function xferTools(env) {
   // ───────────────────────── 給終端機用的介面 ─────────────────────────
 
   return {
-    isHome, home, names,
+    isHome, home, names, ftpget,
     /** 現在所在的目錄：提示字元的寫法（~、~/Documents）與相對於家目錄的路徑 */
     where, cwd,
     /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */

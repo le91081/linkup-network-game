@@ -1921,3 +1921,38 @@ test('ftp 直接抓檔：ftp ftp://主機/路徑 一段一段 CWD、抓完 221 �
   await expect(out(page)).toContainText(/587 Mar 18 {2}2025 README/);
   expect(await scan(page, '#panel', '主機・終端機（ftp 直接抓檔）')).toEqual([]);
 });
+
+test('curl ftp:// 與 wget ftp://：curl 沒寫帳號是 anonymous、-O 存檔印進度表、-v 看每一句、錯誤碼；wget 的 ==> 那一串、同名存成 .1、目錄做成 index.html', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  await typeCmd(page, 'curl ftp://ftp.example.org/README');
+  await expect(out(page)).toContainText('Welcome to ftp.example.org');
+  await typeCmd(page, 'curl -v -O ftp://ftp.example.org/pub/test/1MB.bin');
+  await expect(out(page)).toContainText('> PASS ftp@example.com');
+  await expect(out(page)).toContainText("* Entry path is '/'");
+  await expect(out(page)).toContainText('> CWD test');
+  await expect(out(page)).toContainText('< 150 Opening BINARY mode data connection for 1MB.bin (1048576 bytes).');
+  await expect(out(page)).toContainText('100 1024k  100 1024k    0     0  50.0M      0 --:--:-- --:--:-- --:--:-- 50.0M');
+  await typeCmd(page, 'curl ftp://ftp.example.org/pub/test/10MB.bin');
+  await expect(out(page)).toContainText('Warning: Binary output can mess up your terminal.');
+  await typeCmd(page, 'curl ftp://ftp.example.org/pub/nope.bin');
+  await expect(out(page)).toContainText('curl: (78) RETR response: 550');
+  await typeCmd(page, 'curl -T 1MB.bin ftp://ftp.example.org/');
+  await expect(out(page)).toContainText('curl: (25) Failed FTP upload: 553');
+  await typeCmd(page, 'wget ftp://ftp.example.org/pub/test/1MB.bin');
+  await expect(out(page)).toContainText("=> ‘1MB.bin.1’");
+  await expect(out(page)).toContainText('Connecting to ftp.example.org (ftp.example.org)|93.184.215.21|:21... connected.');
+  await expect(out(page)).toContainText('==> TYPE I ... done.  ==> CWD (1) /pub/test ... done.');
+  await expect(out(page)).toContainText('==> PASV ... done.    ==> RETR 1MB.bin ... done.');
+  await expect(out(page)).toContainText('Length: 1048576 (1.0M) (unauthoritative)');
+  await expect(out(page)).toContainText("- ‘1MB.bin.1’ saved [1048576]");
+  await typeCmd(page, 'wget ftp://ftp.example.org/');
+  await expect(out(page)).toContainText("Removed ‘.listing’.");
+  await expect(out(page)).toContainText("Wrote HTML-ized index to ‘index.html’");
+  await typeCmd(page, 'cat index.html');
+  await expect(out(page)).toContainText('<a href="ftp://ftp.example.org:21/pub/">pub/</a>');
+  await typeCmd(page, 'ls');
+  await expect(out(page)).toContainText('1MB.bin.1');
+  expect(await scan(page, '#panel', '主機・終端機（curl / wget 的 ftp://）')).toEqual([]);
+});

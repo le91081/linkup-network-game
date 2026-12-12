@@ -79,6 +79,8 @@ const HELP = [
   '  dig <網域> [mx|aaaa]    同上，看得到 TTL 與旗標（dig +short 只印答案、dig -x <IP> 反查）',
   '  resolvectl status       這台用哪幾台 DNS 伺服器（resolvectl show-cache 看快取、resolvectl flush-caches 清掉、resolvectl query <網域> 經過快取查詢）',
   '  curl http(s)://<主機>[:埠]   開網頁：HTTPS 會驗證憑證（-k 略過、-v 看憑證、-I 只看標頭、-L 跟著轉址）',
+  '  curl -O ftp://<主機>/<路徑>  用 FTP 抓檔案（沒寫帳號是 anonymous；-u 帳號:密碼、-T <檔名> 上傳、網址最後是 / 列目錄、-v 看每一句指令）',
+  '  wget ftp://<主機>/<路徑>    同上，印出 ==> CWD、RETR 每一步；-O <檔名> 換名字（-O - 印在螢幕上），同名的不蓋掉（存成 檔名.1）',
   '  nc -zv <IP> <埠>        測試某個 TCP 連接埠通不通（telnet <IP> <埠> 也可以）。SYN 沒有回答會停在那裡等重送，Ctrl+C 停止；nc -w 3、curl --connect-timeout 3 只等 3 秒',
   '  ssh <帳號>@<IP>         登入網路設備的命令列（加密）。輸入 exit 登出；telnet <IP> 是明文的，帳號密碼在線路上看得到',
   '  snmpwalk -v2c -c <community> <IP> [OID]   用 SNMP 問設備（snmpget 問幾個物件、snmpset 改值；OID 例如 system、ifDescr、sysName.0）',
@@ -558,6 +560,12 @@ export function buildTerminal(ctx, body) {
       dnsTool(c, args, line);
     } else if (c === 'docker' && dev.docker) {
       dockerCmd(app, dev, args, print, () => ctx.commit(false));
+    } else if (c === 'curl' && curlOpts(args).rest.some((x) => /^ftp:\/\//i.test(x))) {
+      // curl ftp://…：和 ftp 指令同一套伺服器，輸出照 curl
+      const co = curlOpts(args);
+      if ((await xfer.ftpget.curl(co.rest, line, co, curlFail)) === false) return stop();
+    } else if (c === 'wget') {
+      if ((await xfer.ftpget.wget(args, line)) === false) return stop();
     } else if (c === 'curl' && isApiCurl(line)) {
       curlApi(app, dev, line.trim(), print);
       ctx.commit(false);

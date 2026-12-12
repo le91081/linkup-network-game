@@ -14273,5 +14273,29 @@ console.log('\nftp 直接抓檔（auto-fetch）：ftp ftp://主機/路徑、ftp 
     '空的 CWD（網址裡的 //）：vsftpd 的 chdir("") 失敗，550 Failed to change directory.，原因說要從根目錄算就寫 %2F；CWD /（%2F）換得過去；主機:/pub/test/… 那一次 CWD 一樣印 .message');
 }
 
+console.log('\ncurl ftp:// 與 wget ftp://：curl 的進度表（max5data、time2str）、wget 的 Length / 進度列 / 速度、網址拆成 CWD（curl 的 multicwd）、wget 的 index.html');
+{
+  const G = await import('../src/ui/term-ftpget.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  ok(G.curl5(587) === '  587' && G.curl5(1048576) === '1024k' && G.curl5(10485760) === '10.0M' && G.curl5(104857600) === ' 100M' && G.curl5(1073741824) === '1024M' && G.curl5(99999) === '99999' && G.curl5(100000) === '  97k',
+    'curl 的五個字寬：十萬以下寫位元組，再來是 k（1024k）、XX.XM（10.0M）、M（ 100M、1024M）');
+  const dl = G.curlMeterLine(1048576, 52428800, 0.02, false), up = G.curlMeterLine(1338, 66900, 0.02, true), big = G.curlMeterLine(1073741824, 104857600, 10.24, false);
+  ok(G.CURL_HEAD[0] === '  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current' && dl === '100 1024k  100 1024k    0     0  50.0M      0 --:--:-- --:--:-- --:--:-- 50.0M'
+    && up === '100  1338    0     0  100  1338      0  66900 --:--:-- --:--:-- --:--:-- 66900' && / 0:00:10  0:00:10 --:--:-- /.test(big),
+    'curl 的進度表：下載是 % Received、上傳是 % Xferd；不到一秒的時間是 --:--:--，十秒是 " 0:00:10"');
+  ok(G.wgetHuman(1048576) === '1.0M' && G.wgetHuman(10485760) === '10M' && G.wgetHuman(1073741824) === '1.0G' && G.wgetHuman(1338) === '1.3K' && G.wgetHuman(1048576, 1000, 2) === '1.00M' && G.wgetHuman(12533, 1000, 2) === '12.24K'
+    && G.wgetRate(52428800) === '50.0 MB/s' && G.wgetRate(29350) === '28.7 KB/s' && G.wgetRate(500) === '500 B/s',
+    'wget 的大小：Length 後面是 (1.0M)、(10M)，進度列是 1.00M、12.24K；速度照大小用 2 / 1 / 0 位小數（50.0 MB/s、28.7 KB/s、500 B/s）');
+  const b1 = G.wgetBar('1MB.bin', 1048576, 1048576, 0.02, 52428800, 80), b2 = G.wgetBar('big.iso', 1073741824, 1073741824, 21, 52428800, 80), b3 = G.wgetBar('.listing', 189, null, 0, 1e6, 80), b4 = G.wgetBar('1MB.bin', 1048576, 1048576, 0.02, 52428800, 50);
+  ok(b1 === '1MB.bin             100%[===================>]   1.00M  --.-KB/s    in 0.02s   ' && b1.length === 79 && / 50\.0MB\/s {4}in 21s {5}$/.test(b2) && /^\.listing {12} {4}\[ <=> {16}\] {5}189  --\.-KB\/s {4}in 0s/.test(b3) && !b4.includes('['),
+    'wget 的進度列（80 欄）：檔名佔四分之一、100%、[====>]、1.00M、速度（一下子就傳完是 --.-KB/s）、in 0.02s；不知道大小（.listing）是 <=>；終端機太窄就沒有中間那一條');
+  const a = G.ftpUrl('ftp://h//etc/x'), b = G.ftpUrl('ftp://h/a//b/f'), c = G.ftpUrl('ftp://u:p%40s@[2001:db8::1]/f;type=a'), d = G.ftpUrl('ftp://h/pub/');
+  ok(JSON.stringify(a.dirs) === '["/","etc"]' && JSON.stringify(b.dirs) === '["a","b"]' && b.dir === 'a//b' && c.user === 'u' && c.pass === 'p@s' && c.host === '2001:db8::1' && c.type === 'A' && c.file === 'f' && d.file === '' && JSON.stringify(d.dirs) === '["pub"]' && G.ftpUrl('ftp://h:x/f').badPort,
+    'curl 的網址：一段一段 CWD，空的那段不送（a//b 是 CWD a、CWD b），// 開頭是 CWD /；帳號密碼照 %xx 解開；IPv6 寫在 [ ] 裡；最後是 / 就是列目錄');
+  const ix = G.wgetIndex('h', 'pub', ['drwxr-xr-x    3 ftp      ftp          4096 Nov 02  2024 test', '-rw-r--r--    1 ftp      ftp           587 Jan 05 08:00 README']);
+  ok(ix[3] === '<title>Index of /pub on h:21</title>' && ix.includes('  2024 Nov 02        Directory   <a href="ftp://h:21/pub/test/">test/</a> ') && ix.includes('  2026 Jan 05 08:00  File        <a href="ftp://h:21/pub/README">README</a>  (587 bytes)') && ix[ix.length - 1] === '</html>',
+    'wget 的 index.html：Index of /pub on h:21；目錄是 Directory、連結後面加 /；檔案寫大小；半年以前的沒有時間（空白），以內的寫時間');
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
