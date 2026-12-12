@@ -6,6 +6,25 @@
 // 同一套「等、重送、放棄」也給主機的 tftp 用（engine/hostxfer.js）：它是 UDP，時間表是自己的（每 5 秒重送一次要求，25 秒放棄）。
 import { SYN_RTO, connHangs, transact } from './sim.js';
 import { transact6 } from './sim6.js';
+import { sysctlOf } from './dos.js';
+
+/** TCP_RTO_MAX：重送的間隔最多 120 秒 */
+const RTO_MAX = 120;
+/**
+ * net.ipv4.tcp_syn_retries 次重送的時間表：間隔從 1 秒（TCP_TIMEOUT_INIT）開始加倍、最多 120 秒，最後一次之後再等一個間隔才放棄
+ * （核心的 tcp_model_timeout：6 次是 (2 << 6) - 1 = 127 秒；超過 6 次之後每多一次多 120 秒）。回傳 { at: [第幾秒重送…], giveUp: 第幾秒放棄 }
+ */
+export function synSchedule(retries = 6) {
+  const n = Math.max(1, Math.min(127, Math.floor(+retries) || 6)), at = [];
+  let t = 0, gap = 1;
+  for (let k = 0; k < n; k++) { t += gap; at.push(t); gap = Math.min(gap * 2, RTO_MAX); }
+  return { at, giveUp: t + gap, retries: n };
+}
+/** 這台設備的時間表：主機照自己的 sysctl（sudo sysctl -w net.ipv4.tcp_syn_retries=2），其他的是 Linux 的預設 */
+export const synScheduleOf = (state, devId) => {
+  const d = state.devices[devId];
+  return synSchedule(d && d.kind === 'host' ? +sysctlOf(d, 'net.ipv4.tcp_syn_retries') : 6);
+};
 
 /** 第幾秒重送 SYN（1、3、7、15、31、63），以及第幾秒放棄（127） */
 export const SYN_RETX_AT = SYN_RTO.map((_, k) => SYN_RTO.slice(0, k + 1).reduce((a, b) => a + b, 0));
@@ -20,7 +39,7 @@ export { connHangs };
  *   at / giveUp（選用：不是 TCP 的 SYN 的時候，自己的重送時間表與放棄的秒數）, hangs（選用：(結果) => 是不是還要繼續等） }
  */
 export function connStart(state, devId, o) {
-  const at = o.at || SYN_RETX_AT, end = o.at ? +o.giveUp : SYN_GIVE_UP, app = o.timeout > 0 && o.timeout < end;
+  const sch = o.at ? null : synScheduleOf(state, devId), at = o.at || sch.at, end = o.at ? +o.giveUp : sch.giveUp, app = o.timeout > 0 && o.timeout < end;
   return { kind: 'conn', dev: devId, v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run || null, sport: o.first.sport, t0: state.clock || 0, sent: 0, at,
     giveUp: app ? +o.timeout : end, byApp: app, last: o.first, res: null, hangs: o.hangs || null };
 }

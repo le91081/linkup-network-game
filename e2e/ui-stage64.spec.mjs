@@ -2024,3 +2024,24 @@ test('nc 一個位址一個位址試；curl -u 只寫帳號會問 Enter host pas
   await expect(page.locator('#panel .prompt')).toHaveText('user@pc:~$');
   expect(await scan(page, '#panel', '主機・終端機（nc 與 curl -u 的密碼）')).toEqual([]);
 });
+
+test('net.ipv4.tcp_syn_retries：sudo sysctl -w 改成 2 之後，卡住的連線第 1、3 秒重送、第 7 秒就放棄', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l176');
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'sysctl net.ipv4.tcp_syn_retries');
+  await expect(out(page)).toContainText('net.ipv4.tcp_syn_retries = 6');
+  await typeCmd(page, 'sudo sysctl -w net.ipv4.tcp_syn_retries=200');
+  await expect(out(page)).toContainText('sysctl: setting key "net.ipv4.tcp_syn_retries": Invalid argument');
+  await typeCmd(page, 'sudo sysctl -w net.ipv4.tcp_syn_retries=2');
+  await expect(out(page)).toContainText('net.ipv4.tcp_syn_retries = 2');
+  await expect(out(page)).toContainText('第 1、3 秒重送，第 7 秒放棄（Connection timed out）');
+  await typeCmd(page, 'clear', 'nc -zv 10.2.2.80 3389');
+  await expect(out(page)).toContainText('Linux 會在第 1、3 秒重送 SYN（封包擷取看得到；net.ipv4.tcp_syn_retries = 2），到第 7 秒才放棄');
+  await tick(page, 7);
+  await expect(out(page)).toContainText('nc: connect to 10.2.2.80 port 3389 (tcp) failed: Connection timed out');
+  await expect(out(page)).toContainText('等了 7 秒，SYN 重送了 2 次都沒有回答：核心放棄了（ETIMEDOUT；net.ipv4.tcp_syn_retries = 2）');
+  await typeCmd(page, 'cat /proc/sys/net/ipv4/tcp_syn_retries');
+  await expect(page.locator('#panel .term-out > *').last()).toHaveText('2');
+  expect(await scan(page, '#panel', '主機・終端機（tcp_syn_retries）')).toEqual([]);
+});

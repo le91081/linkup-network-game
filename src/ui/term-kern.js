@@ -1,6 +1,7 @@
 // Linux 主機上和 TCP 連線佇列有關的指令：sysctl（net.ipv4.tcp_syncookies…）、dmesg、nstat、ss -ltn
 // 設定存在 dev.sysctl（見 engine/dos.js 的 sysctlOf）；被 SYN flood 打的狀況從 state.rt.dos 讀。
 import { SYSCTL_KEYS, sysctlOf, synFloodOn } from '../engine/dos.js';
+import { synSchedule } from '../engine/connjob.js';
 import { ip6Mtu } from '../engine/mtu.js';
 
 export const KERN_CMDS = new Set(['sysctl', 'dmesg', 'nstat', 'ss']);
@@ -25,7 +26,7 @@ export function kernCmd(app, dev, c, args, sudo, line, print, commit) {
     const flags = args.filter((a) => a.startsWith('-')), rest = args.filter((a) => !a.startsWith('-'));
     if (flags.includes('-a') || flags.includes('--all')) {
       for (const k of Object.keys(SYSCTL_KEYS)) print(`${k} = ${sysctlOf(dev, k)}`, 'pre');
-      hint('只列出和 TCP 連線佇列有關的幾個。tcp_syncookies：0 關、1 佇列滿了才用、2 一律使用');
+      hint('只列出和 TCP 連線有關的幾個。tcp_syncookies：0 關、1 佇列滿了才用、2 一律使用；tcp_syn_retries：connect() 的 SYN 重送幾次才放棄');
       return true;
     }
     if (!rest.length) { print('usage:  sysctl [options] [variable[=value] ...]', 'warn'); return true; }
@@ -48,6 +49,7 @@ export function kernCmd(app, dev, c, args, sudo, line, print, commit) {
       if (!/^\d+$/.test(v) || +v < lo || +v > hi) { print(`sysctl: setting key "${k}": Invalid argument`, 'bad'); continue; }
       (dev.sysctl ||= {})[k] = +v;
       print(`${k} = ${+v}`, 'pre');
+      if (k === 'net.ipv4.tcp_syn_retries') { const sc = synSchedule(+v); hint(`之後這台用 connect() 連不上（SYN 沒有回答）的時候：第 ${sc.at.length > 8 ? sc.at.slice(0, 8).join('、') + '…' : sc.at.join('、')} 秒重送，第 ${sc.giveUp} 秒放棄（Connection timed out）。nc -w、curl --connect-timeout、ssh -o ConnectTimeout 這些程式自己的期限比較短的話照它們的`); }
       if (k === 'net.ipv4.tcp_syncookies') hint(+v > 0 ? 'SYN cookie 開了：半開連線的佇列滿了之後，伺服器不再替每個 SYN 留位置，而是把狀態編進回覆的序號裡，對方真的回 ACK 才建立連線。sysctl -w 只到下次重新開機，要留著得寫進 /etc/sysctl.d/' : 'SYN cookie 關掉了：佇列一滿，新的 SYN 直接被丟掉');
       commit();
     }

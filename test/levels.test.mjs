@@ -14322,5 +14322,23 @@ console.log('\n名稱有好幾個位址：getaddrinfo（AF_UNSPEC）的 AAAA 與
   ok(A.sshFam(['-4']) === 4 && A.sshFam(['-v6']) === 6 && A.sshFam(['-4', '-6']) === 6 && A.sshFam(['-p', '22']) === 0 && A.sshFam(['-o', 'ConnectTimeout=4']) === 0,
     'ssh 的 -4 / -6：可以黏著別的旗標（-v6），最後寫的算數，-o 的值不算');
 }
+console.log('\nnet.ipv4.tcp_syn_retries：SYN 重送的時間表（tcp_model_timeout：間隔加倍、最多 120 秒）跟著主機的 sysctl');
+{
+  const J = await import('../src/engine/connjob.js'), D = await import('../src/engine/dos.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const s6 = J.synSchedule(6), s2 = J.synSchedule(2), s7 = J.synSchedule(7), s15 = J.synSchedule(15), s1 = J.synSchedule(1);
+  ok(s6.at.join(',') === '1,3,7,15,31,63' && s6.giveUp === 127 && J.SYN_GIVE_UP === 127 && s2.at.join(',') === '1,3' && s2.giveUp === 7 && s1.giveUp === 3,
+    '預設 6 次：第 1、3、7、15、31、63 秒重送，第 127 秒放棄；2 次是第 7 秒、1 次是第 3 秒');
+  ok(s7.at[6] === 127 && s7.giveUp === 247 && s15.giveUp === 1207 && D.SYSCTL_KEYS['net.ipv4.tcp_syn_retries'].range.join('-') === '1-127',
+    '超過 6 次之後間隔停在 120 秒（TCP_RTO_MAX）：7 次 247 秒、15 次 1207 秒；只能設 1 – 127');
+  const lv = LEVELS.find((x) => x.id === 'l176'), s = lv.setup(); lv.solve(s); settle(s);
+  const first = transact(s, 'pc', { proto: 'tcp', dst: 0x0a020250, dport: 3389 });
+  const j0 = J.connStart(s, 'pc', { spec: { proto: 'tcp', dst: 0x0a020250, dport: 3389 }, first });
+  s.devices.pc.sysctl = { 'net.ipv4.tcp_syn_retries': 2 };
+  const j2 = J.connStart(s, 'pc', { spec: { proto: 'tcp', dst: 0x0a020250, dport: 3389 }, first });
+  const jw = J.connStart(s, 'pc', { spec: { proto: 'tcp', dst: 0x0a020250, dport: 3389 }, first, timeout: 3 });
+  ok(j0.giveUp === 127 && j2.giveUp === 7 && j2.at.join(',') === '1,3' && jw.giveUp === 3 && jw.byApp && !j2.byApp,
+    'connStart 照這台主機的 sysctl：改成 2 之後第 7 秒放棄；程式自己的期限（-w 3）比較短的話照程式的');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

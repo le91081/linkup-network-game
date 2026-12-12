@@ -5,7 +5,7 @@ import { transact, resolveName, resolveAll, dualStack, dnsQuery, dhcpTrace, arpR
 import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
-import { SYN_GIVE_UP, connHangs, connStart } from '../engine/connjob.js';
+import { SYN_GIVE_UP, connHangs, connStart, synScheduleOf } from '../engine/connjob.js';
 import { jobOf, jobStop } from './jobs.js';
 import { linkInfo, portSpeed } from '../engine/model.js';
 import { FEC_HOST, fecApplies, fecOper } from '../engine/fec.js';
@@ -165,7 +165,8 @@ export function buildTerminal(ctx, body) {
     print('  ↳ ' + first.reason, 'hint');
     if (o.tip) { if (!app[o.tip.flag]) { app[o.tip.flag] = true; print('  ↳ ' + o.tip.text, 'hint'); } } else if (!app.connTold) {
       app.connTold = true;
-      print(`  ↳ 連線卡住了（connect 還沒回來）：SYN 送出去之後什麼都沒收到。Linux 會在第 1、3、7、15、31、63 秒重送 SYN（封包擷取看得到），到第 ${SYN_GIVE_UP} 秒才放棄。不想等就按 Ctrl+C${o.opt ? `，或是用 ${o.opt} 只等 3 秒` : ''}；等的時候可以去改別台設備，下一次重送的 SYN 走的就是改過之後的網路`, 'hint');
+      const sch = synScheduleOf(st(), dev.id), when = sch.at.length > 8 ? `${sch.at.slice(0, 8).join('、')}…` : sch.at.join('、');
+      print(`  ↳ 連線卡住了（connect 還沒回來）：SYN 送出去之後什麼都沒收到。Linux 會在第 ${when} 秒重送 SYN（封包擷取看得到；net.ipv4.tcp_syn_retries = ${sch.retries}${sch.retries === 6 ? '，sudo sysctl -w net.ipv4.tcp_syn_retries=2 可以改成第 7 秒就放棄' : ''}），到第 ${sch.giveUp} 秒才放棄。不想等就按 Ctrl+C${o.opt ? `，或是用 ${o.opt} 只等 3 秒` : ''}；等的時候可以去改別台設備，下一次重送的 SYN 走的就是改過之後的網路`, 'hint');
     }
     if (app.paused) print(`  ↳ 模擬時間暫停中：按上方的繼續，重送的${o.noun || ' SYN '}才會送出去`, 'hint');
     const waiting = new Promise((done) => {
@@ -179,7 +180,7 @@ export function buildTerminal(ctx, body) {
           app.showTrace(`${o.title || dev.name}（第 ${w.waited} 秒重送的${noun}）`, tr.log, tr.hops, tr);
           print(`  ↳ 第 ${w.waited} 秒重送的${noun}（第 ${w.retx} 次重送）有了結果`, 'hint');
         }
-        if (w.timedOut === 'kernel') w.note = o.giveNote ? o.giveNote(w) : `等了 ${SYN_GIVE_UP} 秒，SYN 重送了 ${w.retx} 次都沒有回答：核心放棄了（ETIMEDOUT）`;
+        if (w.timedOut === 'kernel') w.note = o.giveNote ? o.giveNote(w) : `等了 ${job.giveUp} 秒，SYN 重送了 ${w.retx} 次都沒有回答：核心放棄了（ETIMEDOUT${job.giveUp !== SYN_GIVE_UP ? `；net.ipv4.tcp_syn_retries = ${job.at.length}` : ''}）`;
         else if (w.timedOut) w.note = `等了 ${w.waited} 秒（${o.by}）${w.retx ? `，這段時間 SYN 重送了 ${w.retx} 次` : ''}，都沒有回答`;
         done(w);
       };

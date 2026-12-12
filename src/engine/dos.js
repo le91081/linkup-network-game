@@ -35,6 +35,8 @@ export const SYSCTL_KEYS = {
   'net.ipv4.tcp_max_syn_backlog': { def: 4096, range: [1, 2147483647] },
   'net.ipv4.tcp_synack_retries': { def: 5, range: [0, 255] },
   'net.core.somaxconn': { def: 4096, range: [0, 2147483647] },
+  // connect() 的 SYN 重送幾次才放棄（engine/connjob.js 的 synSchedule）：核心限定 1 – 127（MAX_TCP_SYNCNT）
+  'net.ipv4.tcp_syn_retries': { def: 6, range: [1, 127] },
 };
 export const sysctlOf = (d, k) => (d.sysctl && d.sysctl[k] != null ? d.sysctl[k] : SYSCTL_KEYS[k].def);
 /** 這台有沒有 SYN cookie 可以用：一般的主機（Linux），而且沒有被關掉 */
