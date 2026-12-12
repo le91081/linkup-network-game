@@ -223,6 +223,12 @@ export function ftpGetTool(env, h) {
       urls.push(a);
     }
     if (!['multicwd', 'singlecwd', 'nocwd'].includes(o.method)) { bad(`curl: unrecognized ftp file method '${o.method}', using default`); o.method = 'multicwd'; }
+    // -u 只寫帳號（沒有冒號）：開始傳之前先問一次密碼，每個網址都用這一個
+    if (o.user != null && !o.user.includes(':') && urls.some((u) => /^ftp:\/\//i.test(u))) {
+      const pw = await h.ask(`Enter host password for user '${o.user}':`);
+      if (pw === null) return false;
+      o.user = `${o.user}:${pw}`;
+    }
     for (const u of urls) {
       if (!/^ftp:\/\//i.test(u)) { print('（這個模擬的 curl 一次只做一種：ftp:// 的網址和 http(s):// 分開打）', 'warn'); continue; }
       if ((await curlOne(u, o, line, co, curlFail)) === false) return false;
@@ -239,7 +245,7 @@ export function ftpGetTool(env, h) {
     if (u.port && u.port !== 21) { print('（這個模擬的 FTP 伺服器只在 21 埠：網址裡不用寫埠號）', 'warn'); return undefined; }
     let user = u.user, pass = u.pass;
     if (o.user != null) { const c = o.user.indexOf(':'); user = c >= 0 ? o.user.slice(0, c) : o.user; pass = c >= 0 ? o.user.slice(c + 1) : null; }
-    if (user != null && pass == null) { print(`（curl 這時會問「Enter host password for user '${user}':」：這個模擬的 curl 不問密碼，寫成 -u ${user}:<密碼> 或 ftp://${user}:<密碼>@…）`, 'warn'); return undefined; }
+    if (user != null && pass == null) pass = ''; // 網址裡只寫帳號：密碼是空的（curl 不會問）
     if (u.type === 'D') u.file = ''; // ;type=d：列目錄（只列檔名）
     // 要傳的本機檔案、要存的地方
     const upName = o.up != null ? o.up : null;

@@ -1994,3 +1994,33 @@ test('名稱有 IPv6 與 IPv4 兩個位址：ftp、wget、curl、ssh 先試 IPv6
   await expect(out(page)).toContainText('ssh: Could not resolve hostname 93.184.215.21: Address family for hostname not supported');
   expect(await scan(page, '#panel', '主機・終端機（名稱有好幾個位址）')).toEqual([]);
 });
+
+test('nc 一個位址一個位址試；curl -u 只寫帳號會問 Enter host password（不顯示、Ctrl+C 中斷）', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l118');
+  await pick(page, 'r1', 'CLI');
+  await typeCmd(page, 'configure terminal', 'ipv6 access-list NOFTP6', 'deny tcp any any eq 21', 'permit ipv6 any any', 'exit',
+    'interface GigabitEthernet0/0/0', 'ipv6 traffic-filter NOFTP6 out', 'end');
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'nc -zv ftp.example.org 21');
+  await expect(out(page)).toContainText('nc: connect to ftp.example.org (2606:2800:220:1::21) port 21 (tcp) failed: Permission denied');
+  await expect(out(page)).toContainText('Connection to ftp.example.org (93.184.215.21) 21 port [tcp/ftp] succeeded!');
+  await typeCmd(page, 'clear', 'nc -zv6 ftp.example.org 21');
+  await expect(out(page)).toContainText('nc: connect to ftp.example.org (2606:2800:220:1::21) port 21 (tcp) failed: Permission denied');
+  await expect(out(page)).not.toContainText('93.184.215.21');
+  // curl -u bob：先問密碼（輸入框是密碼欄），問完才連線
+  const input = page.locator('#panel .term-input');
+  await typeCmd(page, 'clear', 'curl -u bob ftp://ftp.example.org/README');
+  await expect(page.locator('#panel .prompt')).toHaveText("Enter host password for user 'bob':");
+  await expect(input).toHaveAttribute('type', 'password');
+  await typeCmd(page, 'not-shown-pw');
+  await expect(out(page)).toContainText('curl: (67) Access denied: 530');
+  await expect(out(page)).not.toContainText('not-shown-pw');
+  await expect(input).toHaveAttribute('type', 'text');
+  await typeCmd(page, 'clear', 'curl -u bob ftp://ftp.example.org/README');
+  await expect(page.locator('#panel .prompt')).toHaveText("Enter host password for user 'bob':");
+  await input.press('Control+c');
+  await expect(out(page)).toContainText("Enter host password for user 'bob':^C");
+  await expect(page.locator('#panel .prompt')).toHaveText('user@pc:~$');
+  expect(await scan(page, '#panel', '主機・終端機（nc 與 curl -u 的密碼）')).toEqual([]);
+});

@@ -111,7 +111,11 @@ export function xferTools(env) {
   const ftp = ftpTool(env, { begin, end, sess, hint, spend, hp: (p, base) => hp(p, base), cwd: () => cwd(), dirThere: (p) => dirThere(p), absOf: (p) => absOf(p), expand: (ps, base) => expand(ps, base) });
   const keyt = sshKeyTool(env, { begin, end, sess, hint, hp: (p) => hp(p) });
   // curl ftp:// 與 wget ftp://：一次抓完就結束，不進互動模式
-  const ftpget = ftpGetTool(env, { hint, spend, hp: (p, base) => hp(p, base), cwd: () => cwd() });
+  const ftpget = ftpGetTool(env, { hint, spend, hp: (p, base) => hp(p, base), cwd: () => cwd(), ask });
+  /** 問一句話、等使用者回答（curl -u 帳號 問密碼）：回傳打的那一行，Ctrl+C 是 null。secret：不顯示、不進歷史紀錄 */
+  function ask(question, secret = true) {
+    return new Promise((ok) => { begin({ tool: 'ask', stage: 'ask', ask: question, secret, answer: ok }); env.commit(); });
+  }
   const ownTool = (x) => (x.tool === 'keygen' || x.tool === 'copyid' ? keyt : null);
 
   // ───────────────────────── 家目錄裡的檔案 ─────────────────────────
@@ -1093,6 +1097,7 @@ export function xferTools(env) {
     input: async (line) => {
       const x = sess(), s = st();
       if (!x) return undefined;
+      if (x.tool === 'ask') { end(x); print(x.ask, 'cmd'); x.answer(line); return undefined; }
       if (x.tool === 'ftp') { await ftp.input(x, line); return undefined; }
       if (ownTool(x)) { ownTool(x).input(x, line); return undefined; }
       if (x.stage === 'key') {
@@ -1118,16 +1123,17 @@ export function xferTools(env) {
     },
     active: sess,
     /** 現在輸入的是不是密碼（不顯示、不進歷史紀錄） */
-    secret: () => { const x = sess(); return !!x && (ownTool(x) ? ownTool(x).secret(x) : x.stage === 'pass' || x.stage === 'phrase'); },
-    prompt: () => { const x = sess(); return !x ? null : x.tool === 'ftp' ? ftp.prompt(x) : ownTool(x) ? ownTool(x).prompt(x) : x.stage === 'key' ? keyt.hostPrompt(x) : x.stage === 'phrase' ? x.ask : x.stage === 'pass' ? 'Password:' : x.stage === 'cmd' ? `${x.tool}>` : ''; },
+    secret: () => { const x = sess(); return !!x && (x.tool === 'ask' ? !!x.secret : ownTool(x) ? ownTool(x).secret(x) : x.stage === 'pass' || x.stage === 'phrase'); },
+    prompt: () => { const x = sess(); return !x ? null : x.tool === 'ask' ? x.ask : x.tool === 'ftp' ? ftp.prompt(x) : ownTool(x) ? ownTool(x).prompt(x) : x.stage === 'key' ? keyt.hostPrompt(x) : x.stage === 'phrase' ? x.ask : x.stage === 'pass' ? 'Password:' : x.stage === 'cmd' ? `${x.tool}>` : ''; },
     /** 這一行可不可以是空的：ftp 問帳號的時候直接按 Enter 是用本機的帳號；ssh-keygen 問檔名的時候直接按 Enter 是用預設的 */
-    blankOk: () => { const x = sess(); return !!x && ((x.tool === 'ftp' && ftp.blankOk(x)) || (ownTool(x) ? ownTool(x).blankOk(x) : x.stage === 'key')); },
+    blankOk: () => { const x = sess(); return !!x && (x.tool === 'ask' || (x.tool === 'ftp' && ftp.blankOk(x)) || (ownTool(x) ? ownTool(x).blankOk(x) : x.stage === 'key')); },
     /** ssh 用的那兩段（主機金鑰、公開金鑰驗證）和 ssh-keygen / ssh-copy-id：ui/term-sshkey.js */
     keys: keyt,
     /** Ctrl+C：問主機金鑰 / 密碼的時候是中斷連線；sftp>、tftp>、ftp> 只是丟掉這一行 */
     ctrlC: (typed) => {
       const x = sess();
       if (!x) return;
+      if (x.tool === 'ask') { print(`${x.ask}^C`, 'cmd'); end(x); x.answer(null); return; }
       if (x.tool === 'ftp') { ftp.ctrlC(x, typed); return; }
       if (ownTool(x)) { ownTool(x).ctrlC(x, typed); return; }
       if (x.stage === 'cmd') { print(`${x.tool}> ${typed || ''}^C`, 'cmd'); return; }

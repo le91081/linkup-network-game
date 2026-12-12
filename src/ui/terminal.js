@@ -689,36 +689,35 @@ export function buildTerminal(ctx, body) {
       // -w <秒>：連線最多等這麼久（可以和別的選項黏在一起寫：-zvw 3、-w3）
       const wo = takeSecs(args, ['-w'], /^-[a-zA-Z]*w(\d+(?:\.\d+)?)?$/);
       const pos = wo.rest.filter((x) => !x.startsWith('-')), t = pos[0] || '', port = +pos[1];
-      const d6 = t.includes(':') ? parseIp6(t) : null;
       const svc = `[tcp/${SVC_NAME[port] || '*'}]`, wait = { timeout: wo.secs, by: `-w ${wo.secs}`, opt: `nc -zv -w 3 ${t} ${port}`, title: `${dev.name}> ${line}` };
       if (!t || !(port >= 1 && port <= 65535)) print('用法：nc -zv [-w 秒] <IP 或網域> <埠>（-z 只測連線、不送資料；-v 顯示結果；-w 最多等幾秒）', 'warn');
-      else if (d6 != null) {
-        // IPv6 位址：只做三向交握（-z 不送資料），連不上的原因照 Linux 的 errno
-        const spec = { proto: 'tcp', dport: port, bulk: false };
-        const first = transact6(st(), dev.id, d6, spec);
-        app.showTrace(`${dev.name}> ${line}`, first.log, first.hops, first);
-        const w = await waitConn(first, { v6: true, dst: d6, spec, ...wait });
-        if (w.aborted) return stop();
-        const res = w.res;
-        if (res.ok) print(`Connection to ${fmtIp6(d6)} ${port} port ${svc} succeeded!`, 'ok');
-        else if (w.timedOut === 'app') { print(`nc: connect to ${fmtIp6(d6)} port ${port} (tcp) timed out: Operation now in progress`, 'bad'); print('  ↳ ' + w.note, 'hint'); }
-        else { print(`nc: connect to ${fmtIp6(d6)} port ${port} (tcp) failed: ${connErr6(res) || 'Connection timed out'}`, 'bad'); print('  ↳ ' + (w.note || res.reason), 'hint'); }
-      } else {
-        const r = resolve(t);
-        if (!r.ok) { print(`nc: getaddrinfo for host "${t}" port ${port}: Name or service not known`, 'bad'); print('  ↳ ' + r.reason, 'hint'); }
+      else {
+        // -4 / -6（可以黏著別的旗標：-zv6）；名稱的 IPv6（AAAA）與 IPv4（A）位址照 RFC 6724 排好，一個一個試
+        let fam = 0;
+        for (const x of wo.rest) if (/^-[a-zA-Z46]+$/.test(x)) for (const ch of x) if (ch === '4' || ch === '6') fam = +ch;
+        const r = resolveAll(st(), dev.id, t, fam), named = parseIp(t) == null && parseIp6(t) == null;
+        if (!r.ok) { print(`nc: getaddrinfo for host "${t}" port ${port}: ${gaiText(r)}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); }
         else {
-          // 給的是名稱的時候，後面的括號裡是它解析出來的位址；給的就是位址的話不重複印
-          const who = parseIp(t) == null ? `${t} (${fmtIp(r.ip)})` : t;
-          const spec = { proto: 'tcp', dst: r.ip, dport: port };
-          const first = transact(st(), dev.id, spec);
-          app.showTrace(`${dev.name}> ${line}`, [...r.log, ...first.log], [...r.hops, ...first.hops], first);
-          const w = await waitConn(first, { spec, ...wait });
-          if (w.aborted) return stop();
-          const res = w.res;
-          if (res.ok) print(`Connection to ${who} ${port} port ${svc} succeeded!`, 'ok');
-          else if (wasReset(res)) { print(`Connection to ${who} ${port} port ${svc} succeeded!`, 'ok'); print('  ↳ nc -z 只看三向交握有沒有完成，所以它說成功；但是真的要傳資料會失敗。' + RESET_NOTE + res.reason, 'hint'); }
-          else if (w.timedOut === 'app') { print(`nc: connect to ${who} port ${port} (tcp) timed out: Operation now in progress`, 'bad'); print('  ↳ ' + w.note, 'hint'); }
-          else { print(`nc: connect to ${who} port ${port} (tcp) failed: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + (w.note || res.reason), 'hint'); }
+          for (let i = 0; i < r.addrs.length; i++) {
+            const a = r.addrs[i], v6 = a.v6, last = i === r.addrs.length - 1;
+            // 給的是名稱的時候，後面的括號裡是它解析出來的位址；給的就是位址的話不重複印
+            const who = named ? `${t} (${addrText(a)})` : addrText(a);
+            // IPv6 只做三向交握（-z 不送資料）
+            const spec = v6 ? { proto: 'tcp', dport: port, bulk: false } : { proto: 'tcp', dst: a.ip, dport: port };
+            const first = v6 ? transact6(st(), dev.id, a.ip, spec) : transact(st(), dev.id, spec);
+            app.showTrace(`${dev.name}> ${line}`, [...(i ? [] : r.log), ...first.log], [...(i ? [] : r.hops), ...first.hops], first);
+            const w = await waitConn(first, v6 ? { v6: true, dst: a.ip, spec, ...wait } : { spec, ...wait });
+            if (w.aborted) return stop();
+            const res = w.res;
+            if (res.ok) { print(`Connection to ${who} ${port} port ${svc} succeeded!`, 'ok'); break; }
+            if (connErrno(res, dev.id, v6) === 'reset') { print(`Connection to ${who} ${port} port ${svc} succeeded!`, 'ok'); print('  ↳ nc -z 只看三向交握有沒有完成，所以它說成功；但是真的要傳資料會失敗。' + RESET_NOTE + res.reason, 'hint'); break; }
+            // 每一個連不上的位址都印一行（-w 的期限是每個位址各自算）
+            if (w.timedOut === 'app') print(`nc: connect to ${who} port ${port} (tcp) timed out: Operation now in progress`, 'bad');
+            else print(`nc: connect to ${who} port ${port} (tcp) failed: ${(v6 ? connErr6(res) : connErr4(res)) || 'Connection timed out'}`, 'bad');
+            if (!last) { print('  ↳ ' + nextNote('nc', t, { v6, shown: addrText(a), w, reason: res.reason, r0: r }), 'hint'); continue; }
+            unrHint(res, v6);
+            print('  ↳ ' + (w.note || res.reason), 'hint');
+          }
         }
       }
     } else if (c === 'iperf3' || c === 'iperf') {
