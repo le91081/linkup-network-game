@@ -15322,5 +15322,62 @@ console.log('\n終端機的顏色（ECMA-48 的 SGR）、dircolors 與 ls --colo
     && aliasBuiltin(sh, 'unalias', ['-a'], pr) === 0 && !Object.keys(sh.alias).length && sh.vars.LS_COLORS === dc.s && sh.exp.has('LS_COLORS'),
     'alias / unalias 照 alias.def：照名稱排、值用單引號（裡面的 \' 寫成 \'\\\'\'）、不合法的名稱與找不到的；登入的時候 ~/.bashrc 已經 export 了 LS_COLORS');
 }
+console.log('\ngrep 的顏色（grep 3.11 的 GREP_COLORS 與 prline）、--help / -V、好幾個樣式、less 怎麼顯示控制字元');
+{
+  const { pipeFilter } = await import('../src/ui/term-pipe.js');
+  const { grepColors, grepLine, GREP_HELP, GREP_VERSION } = await import('../src/ui/term-grep.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const E = '\x1b', J = JSON.stringify;
+  const files = { 'a.txt': ['error: disk full', 'ok', 'warn: Error again'], 'b.txt': ['no match'], pats: ['ok', 'full'], empty: [] };
+  const env0 = { readFile: (f) => (files[f] ? { lines: files[f] } : { err: 'No such file or directory' }), environ: { TERM: 'xterm-256color' } };
+  const g = (args, input = [], o = {}) => {
+    const f = pipeFilter(['grep', ...args], { ...env0, ...o });
+    if (!f.ok) return { out: [], err: f.err, status: 2 };
+    const r = f.run(input.map((t) => ({ t, c: 'pre' })), true);
+    return { out: r.lines.map((l) => l.t), err: [...f.err, ...r.err], status: r.status };
+  };
+  const S = (c, t) => `${E}[${c}m${E}[K${t}${E}[m${E}[K`, R = (t) => S('01;31', t), SEP = (t) => S('36', t);
+  ok(J(g(['--color=auto', 'error'], ['error: disk full', 'x error y'], { tty: true }).out) === J([R('error') + ': disk full', 'x ' + R('error') + ' y'])
+    && J(g(['--color=auto', 'error'], ['error'], { tty: false }).out) === J(['error']) && J(g(['--color', 'error'], ['error'], { tty: true, environ: { TERM: 'dumb' } }).out) === J(['error'])
+    && J(g(['--color', 'error'], ['error'], { tty: true, environ: {} }).out) === J(['error']) && J(g(['--colour=ALWAYS', 'error'], ['error']).out) === J([R('error')])
+    && J(g(['error'], ['error'], { tty: true }).out) === J(['error']),
+    '--color=auto 只在輸出是終端機、TERM 有設定又不是 dumb 的時候上色（gnulib 的 should_colorize）；always 不管；沒給 --color 不上色');
+  ok(J(g(['--color=always', '-n', 'disk', 'a.txt', 'b.txt']).out) === J([S('35', 'a.txt') + SEP(':') + S('32', '1') + SEP(':') + 'error: ' + R('disk') + ' full'])
+    && J(g(['--color=always', '-i', 'error', 'a.txt']).out) === J([R('error') + ': disk full', 'warn: ' + R('Error') + ' again'])
+    && J(g(['--color=always', '-l', 'disk', 'a.txt', 'b.txt']).out) === J([S('35', 'a.txt')]) && J(g(['--color=always', '-c', 'o', 'a.txt', 'b.txt']).out) === J([S('35', 'a.txt') + SEP(':') + '3', S('35', 'b.txt') + SEP(':') + '1']),
+    'print_line_head：檔名紫色、行號綠色、分隔字元青色，比對到的字粗體紅色（-i 照原來的大小寫）；-l、-c 的檔名也上色');
+  ok(J(g(['--color=always', '-o', 'o'], ['foo']).out) === J([R('o'), R('o')]) && J(g(['-o', '-v', 'x'], ['abc'])) === J({ out: [], err: [], status: 0 })
+    && J(g(['--color=always', '-A1', 'error'], ['error', 'b', 'c', 'error', 'd']).out) === J([R('error'), 'b', SEP('--'), R('error'), 'd'])
+    && J(g(['-A1', 'error'], ['error', 'b', 'c', 'error', 'd']).out) === J(['error', 'b', '--', 'error', 'd'])
+    && J(g(['-A1', '--group-separator=XX', 'error'], ['error', 'b', 'c', 'error']).out) === J(['error', 'b', 'XX', 'error'])
+    && J(g(['-A1', '--no-group-separator', 'error'], ['error', 'b', 'c', 'error']).out) === J(['error', 'b', 'error'])
+    && J(g(['--color=always', '-v', '-B1', 'x'], ['ax', 'b']).out) === J(['a' + R('x'), 'b']),
+    '-o 每一段各一行、-o -v 什麼都不印；前後文的那幾行不上色（-v 的時候反過來，是 mc 的顏色）；分隔線上色、--group-separator / --no-group-separator');
+  const c1 = grepColors(1, {});
+  ok(grepLine('abc', ':', { c: c1, re: /x*/g }).text === 'abc' && grepLine('axxb', ':', { c: c1, re: /x*/g }).text === 'a' + R('xx') + 'b'
+    && J(g(['--color=always', '-H', 'b'], ['abc'], { environ: { GREP_COLORS: 'mt=01;32:sl=1:fn=:ne' } }).out) === J([`(standard input)${E}[36m:${E}[m${E}[1ma${E}[01;32mb${E}[m${E}[1mc${E}[m`])
+    && J(g(['--color=always', '-v', 'x'], ['ab'], { environ: { GREP_COLORS: 'sl=1:cx=2:rv' } }).out) === J([S('2', 'ab')]) && J(g(['--color=always', '-v', 'x'], ['ab'], { environ: { GREP_COLORS: 'sl=1:cx=2' } }).out) === J([S('1', 'ab')])
+    && J(grepColors(1, { GREP_COLORS: 'ms=1:x=5:mc=a2:fn=7' })) === J({ ms: '1', mc: '01;31', fn: '35', ln: '32', bn: '32', se: '36', sl: '', cx: '', rv: false, ne: false, warn: [] }),
+    'GREP_COLORS 照 parse_grep_colors：mt / sl / fn= 空的不上色 / ne 不加 \\e[K / rv 讓 -v 的時候 sl 與 cx 對調；認不得的名稱略過、遇到不合格式的字就停；空的比對不上色');
+  const w1 = g(['--color=always', 'b'], ['abc'], { environ: { GREP_COLOR: '1;32' } }), w2 = g(['--color=always', 'b'], ['abc'], { environ: { GREP_COLOR: '1;32', GREP_COLORS: 'mt=1;33' } });
+  ok(J(w1) === J({ out: ['a' + S('1;32', 'b') + 'c'], err: ["grep: warning: GREP_COLOR='1;32' is deprecated; use GREP_COLORS='mt=1;32'"], status: 0 })
+    && J(w2) === J({ out: ['a' + S('1;33', 'b') + 'c'], err: [], status: 0 }) && J(g(['--color=always', 'b'], ['b'], { environ: { GREP_COLOR: 'red' } }).out) === J([R('b')]),
+    '舊的 GREP_COLOR 還有作用的話警告（GREP_COLORS 的 mt 蓋過就不警告；不是數字與 ; 的不算）');
+  const h = g(['--color=sometimes', 'x']);
+  ok(J(h.out) === J(GREP_HELP) && h.status === 0 && GREP_HELP.length === 74 && GREP_HELP.at(-1) === 'General help using GNU software: <https://www.gnu.org/gethelp/>'
+    && J(g(['-V']).out) === J(GREP_VERSION) && GREP_VERSION[0] === 'grep (GNU grep) 3.11' && GREP_VERSION.at(-1) === 'grep -P uses PCRE2 10.42 2022-12-11'
+    && J(g(['--help', '-k']).err) === J(["grep: invalid option -- 'k'", 'Usage: grep [OPTION]... PATTERNS [FILE]...', "Try 'grep --help' for more information."])
+    && J(g(['-u', 'a'], ['a'])) === J({ out: ['a'], err: ['grep: warning: --unix-byte-offsets (-u) is obsolete'], status: 0 }) && g(['-i', '--no-ignore-case', 'ERROR'], ['error']).status === 1,
+    '--help（usage 的全文）與 -V；--color 的值認不得的話也是印 --help；-u 已經沒有作用（警告）；--no-ignore-case 蓋過 -i');
+  ok(J(g(['-e', 'ok', '-e', 'full', 'a.txt']).out) === J(['error: disk full', 'ok']) && J(g(['-f', 'pats', 'a.txt']).out) === J(['error: disk full', 'ok'])
+    && J(g(['ok\nfull', 'a.txt']).out) === J(['error: disk full', 'ok']) && J(g(['-e', 'disk', '--', '-x'], [], {}).err) === J(['grep: -x: No such file or directory'])
+    && J(g(['-f', 'nope', 'x']).err) === J(['grep: nope: No such file or directory']) && g(['-f', 'empty', 'a.txt']).status === 1 && g(['-v', '-f', 'empty', 'a.txt']).out.length === 3
+    && J(g(['-cH', 'a'], ['a', 'b']).out) === J(['(standard input):1']) && J(g(['-c', 'o', 'a.txt', 'a.txt']).out) === J(['a.txt:3', 'a.txt:3']) && J(g(['-l', 'disk', 'b.txt', 'a.txt', 'a.txt']).out) === J(['a.txt', 'a.txt']) && J(g(['-H', '--label=in', 'a'], ['a']).out) === J(['in:a']),
+    '好幾個樣式（-e 好幾次、-f 檔案、樣式裡的換行）任何一個比對到就算；-f 空的檔案什麼都比對不到；--label 換掉 (standard input)');
+  const less = (args, t) => pipeFilter(args, env0).run([{ t, c: 'pre' }], true).lines[0].t;
+  ok(less(['less'], `${E}[01;34mDesktop${E}[0m`) === `${E}[7mESC${E}[27m[01;34mDesktop${E}[7mESC${E}[27m[0m` && less(['less', '-R'], `${E}[1mx`) === `${E}[1mx`
+    && less(['less', '-SR'], `${E}[1mx`) === `${E}[1mx` && less(['less'], 'a\x01b\tc') === `a${E}[7m^A${E}[27mb\tc` && less(['more'], `${E}[1mx`) === `${E}[1mx`,
+    'less 沒有 -R / -r：ESC 印成反白的 ESC、其他控制字元是反白的 ^A（ls --color=always | less 看到 ESC[01;34m）；more 照原樣');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

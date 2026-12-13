@@ -104,7 +104,7 @@ const HELP = [
   '  iperf3 -c <IP 或名稱> [-t 秒] [-R] [-4|-6]   量測到另一台主機的實際傳輸速率（預設跑 10 秒、每秒印一行；-R 反過來：對方送、這台收，也就是下載的方向）',
   '  date / timedatectl      這台電腦的時間、NTP 同步的狀態（sudo timedatectl set-ntp true 打開自動校時）',
   '  sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   安裝公司的根憑證（ls /etc/ssl/certs 看信任哪些）',
-  '  指令 | grep 字 | wc -l   管線：grep [-i -v -c -n -o -w -E -A/-B/-C 行數]、head / tail -n、wc -l、sort [-n -r -u -k -V]、uniq -c、cut -d -f、awk \'{print $2}\'、tee、tr',
+  '  指令 | grep 字 | wc -l   管線：grep [-i -v -c -n -o -w -E -e 樣式 -f 檔案 -A/-B/-C 行數]（grep 是 grep --color=auto 的別名：比對到的字是紅色）、head / tail -n、wc -l、sort [-n -r -u -k -V]、uniq -c、cut -d -f、awk \'{print $2}\'、tee、tr',
   '  指令 > 檔名 / >> 檔名    輸出存成檔案（2>/dev/null 丟掉錯誤訊息、2>&1 錯誤訊息也一起）；echo、history',
   '  a; b · a && b · a || b  指令串：照順序做 / 前一個成功才做 / 失敗才做；echo $? 看上一個指令的結束狀態',
   '  for h in 10.0.20.{11..13}; do ping -c 1 -W 1 $h; done   迴圈（while / until、if … then … fi、[ "$X" = up ] 比較、x=$(指令) 把輸出放進變數）',
@@ -603,15 +603,16 @@ export function buildTerminal(ctx, body) {
   });
   /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc/resolv.conf、/etc/hostname、/etc/os-release */
   const readFile = (name) => (/^\/etc\/(resolv\.conf|os-release|hostname)$/.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
-  const pipeEnv = () => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a) });
+  // environ：程式看得到的環境變數（export 的，加上這個指令前面的 X=1）
+  const pipeEnv = (over) => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a), environ: envOf(bashOf(), pwd(), over) });
   const KEYBOARD = (w) => (w[0] === 'tr' ? `  ↳ tr 只讀「標準輸入」（不能給檔名）—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：接在管線後面（echo hello | ${w.join(' ')}），或用 < 檔名`
     : `  ↳ ${w[0]} 沒有給檔名：它讀的是「標準輸入」—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：給它檔名，或接在管線後面，例如 ip addr | ${w.join(' ')}`);
 
   /** 單獨用的過濾器（grep x 檔名、wc -l 檔名、sort 檔名） */
-  function filterAlone(line) {
+  function filterAlone(line, over) {
     const w = shellWords(line, shVars());
     if (w[0] === 'sudo') w.shift();
-    const f = pipeFilter(w, pipeEnv());
+    const f = pipeFilter(w, { ...pipeEnv(over), tty: !piped() }); // 輸出直接上畫面（grep --color=auto 會上色）
     for (const e of f.err) print(e, 'bad');
     if (!f.ok) { setCode(/grep$/.test(f.name || w[0]) ? 2 : 1); return; } // 選項不對：grep 是 2，coreutils 是 1
     if (!f.files.length && !f.noInput) { print(KEYBOARD(w), 'hint'); return; }
@@ -976,7 +977,16 @@ export function buildTerminal(ctx, body) {
   async function runPipe(pl, collect) {
     if (pl.bad) { print(`bash: syntax error near unexpected token \`${pl.bad}'`, 'bad'); return false; }
     if (pl.open) { print('>', 'dim'); print('  ↳ 最後是 |：真的 bash 會出現「>」等你把管線的下一段打完。這個模擬要一次打完整條（例如 ip addr | grep inet）', 'hint'); return false; }
-    const vars = shVars(), env = pipeEnv(), segs = pl.segs, n = segs.length, first = segs[0];
+    const vars = shVars(), env = pipeEnv(), segs = pl.segs, n = segs.length, first = segs[0], ttyOut = !collect && !piped();
+    // 後面那幾段前面的 X=1（… | GREP_COLORS='mt=01;32' grep x、… | LC_ALL=C sort）：只放進那一個程式的環境
+    const segAssign = (text) => {
+      const a = splitAssign(text);
+      if (!a.assigns.length || a.viaEnv || !a.rest) return { text, over: {} };
+      let vv = vars;
+      const over = {};
+      for (const x of a.assigns) { const v = assignValue(x.raw, vv), nv = x.append ? (vv[x.name] ?? '') + v : v; over[x.name] = nv; vv = { ...vv, [x.name]: nv }; }
+      return { text: a.rest, over };
+    };
     const file = (to) => !!to && typeof to === 'object';
     const open = (to) => {
       if (!file(to)) return { ok: true };
@@ -998,7 +1008,9 @@ export function buildTerminal(ctx, body) {
     const chain = [];
     if (n > 1 && file(first.out)) chain.push(tap(opened[0].o));
     for (let i = 1; i < n; i++) {
-      let f = pipeFilter(shellWords(segs[i].text, vars), env);
+      // 最後一段的輸出直接上畫面（沒有 > 檔名、不是 $( ) 收起來的）：grep --color=auto 會上色
+      const sa = segAssign(segs[i].text);
+      let f = pipeFilter(shellWords(sa.text, vars), { ...env, environ: { ...env.environ, ...sa.over }, tty: ttyOut && i === n - 1 && !segs[i].out });
       if (opened[i].e.nul) f = quiet(f);
       else for (const e of f.err) print(e, 'bad');
       chain.push(f);
@@ -1015,7 +1027,7 @@ export function buildTerminal(ctx, body) {
     const end = () => { const r = pipeFlush(app, dev.id, true); return r && r.status ? false : undefined; };
     // 第一段自己就是過濾器（grep x 檔名 | wc -l、wc -l < 檔名）：在這裡跑，讀檔案或 < 的內容
     if (FILTER_PROGS.has(prog) || (PIPE_PROGS.has(prog) && first.inLines)) {
-      let f0 = pipeFilter(w0[0] === 'sudo' ? w0.slice(1) : w0, env);
+      let f0 = pipeFilter(w0[0] === 'sudo' ? w0.slice(1) : w0, { ...env, tty: ttyOut && n === 1 && !first.out });
       if (e0.nul) f0 = quiet(f0);
       else for (const e of f0.err) print(e, 'bad');
       if (f0.ok && !f0.files.length && !f0.noInput && !first.inLines) print(KEYBOARD(w0[0] === 'sudo' ? w0.slice(1) : w0), 'hint');
@@ -1307,7 +1319,7 @@ export function buildTerminal(ctx, body) {
       else if (args[0] && !/^\d+$/.test(args[0])) print(`bash: history: ${args[0]}: numeric argument required`, 'bad');
       else { const from = Math.max(0, H.length - (args[0] ? +args[0] : H.length)); H.slice(from).forEach((x, i) => print(`${String(from + i + 1).padStart(5)}  ${x}`, 'pre')); }
     }
-    else if (FILTER_PROGS.has(c)) filterAlone(line);
+    else if (FILTER_PROGS.has(c)) filterAlone(line, cmdEnv);
     else if (c === 'whoami') print(sudo ? 'root' : USER);
     else if (c === 'uname') print(args.some((a) => /^-\w*a/.test(a)) ? `Linux ${HOST} 6.8.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC x86_64 x86_64 x86_64 GNU/Linux` : 'Linux');
     // RDMA 網路卡的工具（GPU 伺服器）：mlnx_qos、cma_roce_tos、rdma、ib_write_bw、ECN 的 sysfs

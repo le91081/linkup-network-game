@@ -2959,3 +2959,47 @@ test('終端機的顏色與別名：ls 照 LS_COLORS 上色（目錄亮藍、/tm
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', '顏色與別名')).toEqual([]);
 });
+
+test('grep 的顏色（grep 3.11）：別名的 --color=auto 只在終端機上上色（比對到的字粗體紅、行號綠、分隔字元青、檔名紫）、管線中間與 \\grep 不上色、GREP_COLORS、--help / -V、-e 好幾個樣式、less 沒有 -R 看到 ESC', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  const span = (re) => lines.locator('span', { hasText: re });
+  // ip addr | grep inet：grep 是 grep --color=auto 的別名，最後一段直接上畫面，inet 是粗體紅色（亮紅）
+  await typeCmd(page, 'clear', 'ip addr | grep inet');
+  await expect(lines.filter({ hasText: /^\s+inet 10\.0\.10\.50\/24 / })).toHaveCount(1);
+  await expect(span(/^inet$/).first()).toHaveCSS('color', 'rgb(239, 41, 41)');
+  // grep 後面還有管線（| head）：輸出不是終端機，不上色
+  await typeCmd(page, 'clear', 'ip addr | grep inet | head -1');
+  await expect(lines.filter({ hasText: /^\s+inet 127\.0\.0\.1\/8/ })).toHaveCount(1);
+  await expect(span(/^inet$/)).toHaveCount(0);
+  // -n -A1：行號綠色、分隔字元青色（前後文的那一行用 -）；-c 兩個檔案：檔名紫色
+  await typeCmd(page, 'printf "boot ok\\nerror: disk full\\nlink up\\nerror: timeout\\n" > log.txt', 'clear', 'grep -n -A1 error log.txt');
+  await expect(lines.filter({ hasText: /^3-link up$/ })).toHaveCount(1);
+  await expect(span(/^2$/)).toHaveCSS('color', 'rgb(78, 154, 6)');
+  await expect(span(/^-$/)).toHaveCSS('color', 'rgb(6, 152, 154)');
+  await expect(span(/^error$/)).toHaveCount(2);
+  await typeCmd(page, 'clear', 'grep -c error log.txt log.txt');
+  await expect(lines.filter({ hasText: /^log\.txt:2$/ })).toHaveCount(2);
+  await expect(span(/^log\.txt$/).first()).toHaveCSS('color', 'rgb(117, 80, 123)');
+  // \grep 不用別名：沒有顏色；GREP_COLORS='mt=01;32' 只給這一個指令：比對到的字是亮綠色
+  await typeCmd(page, 'clear', '\\grep error log.txt', 'GREP_COLORS="mt=01;32" grep timeout log.txt');
+  await expect(span(/^error$/)).toHaveCount(0);
+  await expect(span(/^timeout$/)).toHaveCSS('color', 'rgb(138, 226, 52)');
+  // -e 好幾個樣式：任何一個比對到就算
+  await typeCmd(page, 'clear', 'grep -e boot -e link log.txt');
+  await expect(lines.filter({ hasText: /^(boot ok|link up)$/ })).toHaveCount(2);
+  // --help、-V；--color 的值認不得的話 grep 印出 --help
+  await typeCmd(page, 'clear', 'grep --colour=maybe x | head -2', 'grep -V | head -1');
+  await expect(lines.filter({ hasText: /^Usage: grep \[OPTION\]\.\.\. PATTERNS \[FILE\]\.\.\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^grep \(GNU grep\) 3\.11$/ })).toHaveCount(1);
+  // less 沒有 -R：顏色碼印成反白的 ESC；less -R 才是顏色
+  await typeCmd(page, 'clear', 'ls --color=always -d Desktop | less', 'ls --color=always -d Desktop | less -R');
+  await expect(lines.filter({ hasText: /^ESC\[0mESC\[01;34mDesktopESC\[0m$/ })).toHaveCount(1);
+  await expect(span(/^ESC$/).first()).toHaveCSS('background-color', 'rgb(200, 210, 234)');
+  await expect(span(/^Desktop$/)).toHaveCSS('color', 'rgb(114, 159, 207)');
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', 'grep 的顏色')).toEqual([]);
+});

@@ -11,6 +11,7 @@
 
 import { subEnd } from './term-loop.js';
 import { trLines, trParse } from './term-text.js';
+import { GREP_HELP, GREP_VERSION, colorWhen, grepColors, grepLine, sgrWrap } from './term-grep.js';
 
 /** bash 的變數（echo $HOME）：$名稱、${名稱}、$? */
 const expandVar = (s, k, vars) => {
@@ -195,6 +196,9 @@ export const FILTER_PROGS = new Set(['grep', 'egrep', 'fgrep', 'wc', 'sort', 'un
 
 const bytesOf = (t) => new TextEncoder().encode(t).length;
 const TRY = (p) => `Try '${p} --help' for more information.`;
+/** less 沒有 -R / -r 的時候怎麼顯示控制字元：ESC 是反白的 ESC，其他的是反白的 ^A 這種（退格與 CR 照舊） */
+// eslint-disable-next-line no-control-regex
+const lessCtl = (t) => t.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, (ch) => (ch === '\x1b' ? '\x1b[7mESC\x1b[27m' : ch === '\b' || ch === '\r' ? ch : `\x1b[7m^${String.fromCharCode(ch.charCodeAt(0) ^ 0x40)}\x1b[27m`));
 const optErr = (p, a) => (a.startsWith('--') ? `${p}: unrecognized option '${a}'` : `${p}: invalid option -- '${a.replace(/^-+/, '')[0]}'`);
 /** 選項後面該有值卻沒有（cut -f、head -n 放在最後） */
 const needArg = (p, a) => (a.startsWith('--') ? `${p}: option '${a}' requires an argument` : `${p}: option requires an argument -- '${a.slice(1)}'`);
@@ -213,31 +217,48 @@ export function pipeFilter(words, env = {}) {
   const input = (files, lines, errOf) => {
     if (!files.length) return { lines, err: [] };
     const out = [], err = [];
-    for (const f of files) { const r = read(f); if (r.err) err.push(errOf(f, r.err)); else out.push(...r.lines.map((t) => ({ t, c: 'pre', f }))); }
+    for (const [fi, f] of files.entries()) { const r = read(f); if (r.err) err.push(errOf(f, r.err)); else out.push(...r.lines.map((t) => ({ t, c: 'pre', f, fi }))); }
     return { lines: out, err };
   };
   if (prog === 'cat' || prog === 'less' || prog === 'more') {
     const num = args.includes('-n') || args.includes('--number'), files = args.filter((a) => !a.startsWith('-'));
     const badOpt = prog === 'cat' && args.find((a) => a.startsWith('-') && a !== '-' && !['-n', '--number'].includes(a));
     if (badOpt) return fail(1, optErr('cat', badOpt), TRY('cat'));
+    const rawCtl = prog !== 'less' || args.some((a) => /^-[A-Za-z]*[rR]/.test(a) || a === '--RAW-CONTROL-CHARS' || a === '--raw-control-chars');
     return make((lines) => {
       const got = input(files, lines, (f, e) => `${prog}: ${f}: ${e}`);
+      // less 沒有 -R：顏色碼不會變成顏色，ESC 印成反白的「ESC」（ls --color=always | less 看到 ESC[01;34m 這種）
+      const shown = rawCtl ? got.lines : got.lines.map((l) => ({ ...l, t: lessCtl(l.t) }));
       // cat -n：每一行前面是補到 6 個字寬的行號和一個 tab
-      return { lines: num ? got.lines.map((l, i) => ({ t: `${String(i + 1).padStart(6)}\t${l.t}`, c: l.c })) : got.lines, err: got.err, status: got.err.length ? 1 : 0 };
+      return { lines: num ? shown.map((l, i) => ({ t: `${String(i + 1).padStart(6)}\t${l.t}`, c: l.c })) : shown, err: got.err, status: got.err.length ? 1 : 0 };
     }, true, files);
   }
   if (prog === 'grep' || prog === 'egrep' || prog === 'fgrep') {
-    const o = { ext: prog === 'egrep', fixed: prog === 'fgrep', icase: false, invert: false, count: false, num: false, word: false, line: false, only: false, quiet: false, noName: false, withName: false, max: Infinity, after: 0, before: 0 };
-    let pat = null;
+    const o = { ext: prog === 'egrep', fixed: prog === 'fgrep', icase: false, invert: false, count: false, num: false, word: false, line: false, only: false, quiet: false, noName: false, withName: false, max: Infinity, after: 0, before: 0, color: 0, group: '--', label: null };
+    // 樣式：-e / -f 給的（可以給好幾個）、或是第一個不是選項的字；一個樣式裡有換行的話是好幾個樣式
+    const pats = [], warn = [];
+    let pat = null, given = false;
     const files = [], USE = 'Usage: grep [OPTION]... PATTERNS [FILE]...', bad = (...m) => fail(2, ...m, USE, TRY('grep'));
-    const FLAG = { i: 'icase', y: 'icase', v: 'invert', c: 'count', n: 'num', w: 'word', x: 'line', o: 'only', q: 'quiet', E: 'ext', F: 'fixed', G: 'basic', s: 'silent', h: 'noName', H: 'withName', l: 'listHit', L: 'listMiss', Z: 'nul', a: 'text', I: 'text', U: 'text' };
-    const LONG = { '--ignore-case': 'icase', '--invert-match': 'invert', '--count': 'count', '--line-number': 'num', '--word-regexp': 'word', '--line-regexp': 'line', '--only-matching': 'only', '--quiet': 'quiet', '--silent': 'quiet', '--extended-regexp': 'ext', '--fixed-strings': 'fixed', '--basic-regexp': 'basic', '--no-filename': 'noName', '--with-filename': 'withName', '--no-messages': 'silent', '--files-with-matches': 'listHit', '--files-without-match': 'listMiss', '--null': 'nul', '--text': 'text' };
-    const LONG_ARG = { '--regexp': 'e', '--max-count': 'm', '--after-context': 'A', '--before-context': 'B', '--context': 'C' };
+    const FLAG = { i: 'icase', y: 'icase', v: 'invert', c: 'count', n: 'num', w: 'word', x: 'line', o: 'only', q: 'quiet', E: 'ext', F: 'fixed', G: 'basic', s: 'silent', h: 'noName', H: 'withName', l: 'listHit', L: 'listMiss', Z: 'nul', a: 'text', I: 'text', U: 'text', V: 'version', u: 'obsU' };
+    const LONG = { '--ignore-case': 'icase', '--invert-match': 'invert', '--count': 'count', '--line-number': 'num', '--word-regexp': 'word', '--line-regexp': 'line', '--only-matching': 'only', '--quiet': 'quiet', '--silent': 'quiet', '--extended-regexp': 'ext', '--fixed-strings': 'fixed', '--basic-regexp': 'basic', '--no-filename': 'noName', '--with-filename': 'withName', '--no-messages': 'silent', '--files-with-matches': 'listHit', '--files-without-match': 'listMiss', '--null': 'nul', '--text': 'text', '--help': 'help', '--version': 'version', '--no-ignore-case': 'noIcase', '--fixed-regexp': 'fixed', '--line-buffered': 'text', '--binary': 'text', '--no-group-separator': 'noGroup', '--unix-byte-offsets': 'obsU' };
+    const LONG_ARG = { '--regexp': 'e', '--max-count': 'm', '--after-context': 'A', '--before-context': 'B', '--context': 'C', '--file': 'f', '--label': 'label', '--group-separator': 'group' };
     // -l 與 -L 後面的蓋過前面的；-a / -I / -U 只跟二進位檔有關，這裡的檔案都是文字
-    const flag = (key) => { if (key === 'basic') { o.ext = false; o.fixed = false; } else if (key === 'listHit' || key === 'listMiss') o.list = key === 'listHit' ? 'l' : 'L'; else if (key !== 'text') o[key] = true; };
+    // --no-ignore-case 蓋過前面的 -i；--no-group-separator 不印「--」；-u 已經沒有作用了（還是警告一下）
+    const flag = (key) => {
+      if (key === 'basic') { o.ext = false; o.fixed = false; }
+      else if (key === 'listHit' || key === 'listMiss') o.list = key === 'listHit' ? 'l' : 'L';
+      else if (key === 'noIcase') o.icase = false;
+      else if (key === 'noGroup') o.group = null;
+      else if (key === 'obsU') warn.push('grep: warning: --unix-byte-offsets (-u) is obsolete');
+      else if (key !== 'text') o[key] = true;
+    };
     // 帶值的選項：-e 樣式、-m 次數、-A / -B / -C 行數（值可以緊接在後面：-A2、-m1）
     const setArg = (ch, v) => {
-      if (ch === 'e') { pat = v; return ''; }
+      if (ch === 'e') { pats.push(v); given = true; return ''; }
+      // -f 檔案：每一行是一個樣式（空的檔案：什麼都比對不到）；打不開的話馬上結束
+      if (ch === 'f') { const r = read(v); if (r.err) return `grep: ${v}: ${r.err}`; pats.push(...r.lines); given = true; return ''; }
+      if (ch === 'label') { o.label = v; return ''; }
+      if (ch === 'group') { o.group = v; return ''; }
       if (!/^\d+$/.test(v)) return ch === 'm' ? 'grep: invalid max count' : `grep: ${v}: invalid context length argument`;
       if (ch === 'm') o.max = +v;
       if (ch === 'A' || ch === 'C') o.after = +v;
@@ -246,8 +267,10 @@ export function pipeFilter(words, env = {}) {
     };
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
-      if (a === '--') { if (pat == null) pat = args[++k] ?? null; files.push(...args.slice(k + 1)); break; }
-      if (/^--colou?r(=\w+)?$/.test(a)) continue;
+      if (a === '--') { if (!given && pat == null) pat = args[++k] ?? null; files.push(...args.slice(k + 1)); break; }
+      // --color 沒有值是 auto；值不分大小寫，認不得的話 grep 印出 --help
+      const cm = /^--colou?r(?:=([\s\S]*))?$/.exec(a);
+      if (cm) { const w = cm[1] == null ? 2 : colorWhen(cm[1]); if (w == null) o.help = true; else o.color = w; continue; }
       if (a.startsWith('--')) {
         const [name, val] = a.includes('=') ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a, null];
         if (LONG[name] && val == null) { flag(LONG[name]); continue; }
@@ -264,7 +287,7 @@ export function pipeFilter(words, env = {}) {
         if (/^-\d+$/.test(a)) { o.after = o.before = +a.slice(1); continue; }
         for (let i = 1; i < a.length; i++) {
           const ch = a[i];
-          if ('emABC'.includes(ch)) {
+          if ('efmABC'.includes(ch)) {
             const v = a.slice(i + 1) || (k + 1 < args.length ? args[++k] : null);
             if (v == null) return bad(needArg('grep', '-' + ch));
             const e = setArg(ch, v);
@@ -276,31 +299,45 @@ export function pipeFilter(words, env = {}) {
         }
         continue;
       }
-      if (pat == null) pat = a; else files.push(a);
+      if (!given && pat == null) pat = a; else files.push(a);
     }
-    if (pat == null) return fail(2, USE, TRY('grep'));
+    // --version、--help 比其他的都先（樣式也不用給），印完就結束、不讀輸入
+    if (o.version || o.help) {
+      const m = make(() => ({ lines: (o.version ? GREP_VERSION : GREP_HELP).map((t) => ({ t, c: 'pre' })), closed: true }), true, []);
+      m.err = warn;
+      m.noInput = true;
+      return m;
+    }
+    if (!given && pat == null) return fail(2, ...warn, USE, TRY('grep'));
     if (o.fixed) o.ext = false;
-    const rx = grepRegex(pat, o);
-    if (rx.err) return fail(2, rx.err);
+    const C = grepColors(o.color, env.environ || {}, !!env.tty);
+    if (C) warn.push(...C.warn);
+    // 好幾個樣式：任何一個比對到就算（每個各自照 -w / -x）；一個都沒有的話（-f 空的檔案）什麼都比對不到
+    const list = (given ? pats : [pat]).flatMap((p) => String(p).split('\n')), rxs = [];
+    for (const p of list) { const r = grepRegex(p, o); if (r.err) return fail(2, ...warn, r.err); rxs.push(r.re); }
+    const rx = { re: rxs.length === 1 ? rxs[0] : new RegExp(rxs.length ? rxs.map((r) => `(?:${r.source})`).join('|') : '(?!)', o.icase ? 'i' : '') };
     const re = rx.re, reG = new RegExp(re.source, re.flags + 'g'), ctx = o.after || o.before;
-    return make((input0, final0) => {
+    const res = make((input0, final0) => {
       const got = input(files, input0, (f, e) => `grep: ${f}: ${e}`), many = (files.length > 1 || o.withName) && !o.noName, out = [];
-      const name = (l) => (many ? (files.length ? l.f : '(standard input)') : '');
+      const stdinName = o.label ?? '(standard input)';
+      // print_line_head：檔名（-Z 的話後面是 NUL 不是分隔字元）、行號；上色的話各自包起來（檔名紫色、行號綠色、分隔字元青色）
+      const W = (k, t) => sgrWrap(C, C ? C[k] : '', t);
+      const head = (l, sep) => (many ? W('fn', files.length ? l.f : stdinName) + (o.nul ? '' : W('se', sep)) : '') + (o.num ? W('ln', String(l.n)) + W('se', sep) : '');
       // 每個檔案自己算行號、自己算 -m；-c 印每個檔案的數目
       const per = new Map();
       let hits = 0, closed = false, lastShown = -2, lastFile = null, afterLeft = 0;
       const shown = new Set();
-      const emit = (l, i, sep, text) => {
-        // -A / -B / -C：不相連的兩段中間印「--」；比對到的那一行用「:」、前後的那幾行用「-」
-        if (ctx && lastShown >= 0 && (i !== lastShown + 1 || l.f !== lastFile)) out.push({ t: '--', c: 'dim' });
-        const pre = (many ? name(l) + (o.nul ? '' : sep) : '') + (o.num ? l.n + sep : '');
-        out.push({ t: pre + text, c: l.c });
+      const emit = (l, i, sep) => {
+        // -A / -B / -C：不相連的兩段中間印分隔線（「--」；--group-separator 換掉、--no-group-separator 不印；上色的話是青色）。
+        // 比對到的那一行用「:」、前後的那幾行用「-」；上色的話比對到的字是粗體紅色（prline）
+        if (ctx && lastShown >= 0 && (i !== lastShown + 1 || l.key !== lastFile) && o.group != null) out.push({ t: W('se', o.group), c: 'pre' });
+        out.push({ t: head(l, sep) + grepLine(l.t, sep, { c: C, re: reG, invert: o.invert, only: false }).text, c: l.c });
         lastShown = i;
-        lastFile = l.f;
+        lastFile = l.key;
         shown.add(i);
       };
       const lines = got.lines.map((l) => {
-        const key = l.f ?? '';
+        const key = l.fi ?? ''; // 第幾個檔名（同一個檔案給兩次也分開算）；讀管線的是 ''
         if (!per.has(key)) per.set(key, { n: 0, hit: 0 });
         const st = per.get(key);
         st.n++;
@@ -311,11 +348,10 @@ export function pipeFilter(words, env = {}) {
         // -l：有比對到的檔名（每個檔案找到一行就不再往下讀；讀管線的話找到就結束 —— 前面的程式下次寫的時候收到 SIGPIPE）
         // -L：一行都沒比對到的檔名（要讀完才知道）。結束狀態（grep 3.5 之後）：有比對到任何一行是 0
         const hitKeys = new Set(lines.filter((l) => re.test(l.t) !== o.invert).map((l) => l.key));
-        const names = files.length ? files.filter((f) => !got.err.some((e) => e.startsWith(`grep: ${f}:`))) : ['(standard input)'];
-        const keyOf = (f) => (files.length ? f : '');
-        const pick = o.list === 'L' && !final0 ? [] : names.filter((f) => hitKeys.has(keyOf(f)) === (o.list === 'l'));
+        const names = files.length ? [...files.entries()].filter(([, f]) => !got.err.some((e) => e.startsWith(`grep: ${f}:`))) : [['', stdinName]];
+        const pick = o.list === 'L' && !final0 ? [] : names.filter(([k]) => hitKeys.has(k) === (o.list === 'l')).map(([, f]) => f);
         // -Z：檔名後面是 NUL 不是換行 —— 終端機上看起來全部黏在同一行
-        const listed = o.quiet ? [] : o.nul ? (pick.length ? [{ t: pick.join(''), c: 'pre' }] : []) : pick.map((f) => ({ t: f, c: 'pre' }));
+        const listed = o.quiet ? [] : o.nul ? (pick.length ? [{ t: pick.map((f) => W('fn', f)).join(''), c: 'pre' }] : []) : pick.map((f) => ({ t: W('fn', f), c: 'pre' }));
         return { lines: listed, err: errs, status: got.err.length && !o.quiet ? 2 : hitKeys.size ? 0 : 1, closed: o.list === 'l' && !files.length && hitKeys.size > 0 };
       }
       for (let i = 0; i < lines.length; i++) {
@@ -323,7 +359,7 @@ export function pipeFilter(words, env = {}) {
         const hit = re.test(l.t) !== o.invert && st.hit < o.max;
         if (!hit) {
           // 比對到的那一行後面的 -A 行（-m 用完之後也照樣印完）
-          if (afterLeft > 0 && !o.count && !o.quiet && !o.only) { emit(l, i, '-', l.t); afterLeft--; }
+          if (afterLeft > 0 && !o.count && !o.quiet && !o.only) { emit(l, i, '-'); afterLeft--; }
           if (st.hit >= o.max && afterLeft <= 0 && files.length <= 1) { closed = true; break; }
           continue;
         }
@@ -331,19 +367,23 @@ export function pipeFilter(words, env = {}) {
         st.hit++;
         if (o.quiet) { closed = true; break; }
         if (o.count) continue;
-        if (o.before && !o.only) for (let j = Math.max(0, i - o.before); j < i; j++) if (!shown.has(j) && lines[j].key === l.key) emit(lines[j], j, '-', lines[j].t);
-        if (o.only && !o.invert) { for (const m of l.t.match(reG) || []) if (m) { const pre = (many ? name(l) + ':' : '') + (o.num ? l.n + ':' : ''); out.push({ t: pre + m, c: l.c }); } }
-        else emit(l, i, ':', l.t);
+        if (o.before && !o.only) for (let j = Math.max(0, i - o.before); j < i; j++) if (!shown.has(j) && lines[j].key === l.key) emit(lines[j], j, '-');
+        // -o：比對到的每一段各一行（前面照樣有檔名、行號）；-o -v 選到的是沒有比對到的行，什麼都不印
+        if (o.only) for (const p of grepLine(l.t, ':', { c: C, re: reG, invert: o.invert, only: true, head: (sp) => head(l, sp) }).parts) out.push({ t: p, c: l.c });
+        else emit(l, i, ':');
         afterLeft = o.after;
         // -m 用完、後面也不用再印：grep 馬上結束（不再讀下一行）
         if (st.hit >= o.max && !o.after && files.length <= 1) { closed = true; break; }
       }
       if (o.count) {
-        if (files.length > 1 || (o.withName && files.length)) for (const f of files) { if (!got.err.some((e) => e.startsWith(`grep: ${f}:`))) out.push({ t: `${o.noName ? '' : f + ':'}${(per.get(f) || { hit: 0 }).hit}`, c: 'pre' }); }
+        // -c：兩個以上的檔案（或是 -H）每個一行；檔名與冒號上色、數目不上色
+        if (files.length > 1 || o.withName) for (const [k, f] of (files.length ? files : [null]).entries()) { if (f == null || !got.err.some((e) => e.startsWith(`grep: ${f}:`))) out.push({ t: (many ? W('fn', f ?? stdinName) + (o.nul ? '' : W('se', ':')) : '') + (per.get(f == null ? '' : k) || { hit: 0 }).hit, c: 'pre' }); }
         else out.push({ t: String(hits), c: 'pre' });
       }
       return { lines: out, err: errs, status: got.err.length && !o.quiet ? 2 : hits ? 0 : 1, closed };
     }, !o.count && o.list !== 'L', files);
+    res.err = warn;
+    return res;
   }
   if (prog === 'head' || prog === 'tail') {
     let n = 10, from = false;
