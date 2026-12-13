@@ -513,5 +513,15 @@ export function connHangs(res, fromId, v6 = false) {
   if (res.phase !== 'request' && res.phase !== 'reply') return false;
   return connErrno(res, fromId, v6) === 'timeout';
 }
+// 問不到鄰居要多久才放棄：Linux 的 ARP 與 NDP 都是每秒問一次（retrans_time_ms 1000）、問三次（mcast_solicit 3）
+export const NEIGH_FAIL = 3;
+/**
+ * 這個 TCP 的結果是不是「自己問不到下一站的 MAC」（同一個網段上的對方或閘道沒有回 ARP / NDP）：
+ * 真的核心不會馬上說，SYN 先排隊，每秒再問一次，問了三次（NEIGH_FAIL 秒）都沒有回答，connect() 才回 EHOSTUNREACH
+ */
+export function neighHangs(res, fromId) {
+  if (!res || res.ok || res.sport == null || res.unr) return false;
+  return res.failDev === fromId && res.phase === 'request' && res.failCode === 'H';
+}
 /** errno 的文字（strerror） */
 export const CONN_ERR = { refused: 'Connection refused', netunreach: 'Network is unreachable', hostunreach: 'No route to host', denied: 'Permission denied', reset: 'Connection reset by peer', timeout: 'Connection timed out' };

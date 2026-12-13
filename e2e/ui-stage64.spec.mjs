@@ -2500,3 +2500,28 @@ test('ping 問不到同一個網段的鄰居：ARP 每秒問一次、問三次�
   await expect(lines.last()).toHaveText('rc=1');
   expect(await scan(page, '#panel', 'ping・ARP 排隊')).toEqual([]);
 });
+
+test('connect() 問不到同一個網段的對方：SYN 在核心裡排隊等 ARP，3 秒後才是 No route to host（nc、curl 的 after 3xxx ms、wget 不再試）', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out > *');
+  const input = page.locator('#panel .term-input');
+  await typeCmd(page, 'nc -zv 192.168.50.99 22');
+  await expect(lines.filter({ hasText: '核心還在問 ARP（每秒問一次、問三次）：SYN 在核心裡排隊' })).toHaveCount(1);
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await expect(lines.filter({ hasText: /No route to host$/ })).toHaveCount(0);
+  await tick(page, 3);
+  await expect(lines.filter({ hasText: /^nc: connect to 192\.168\.50\.99 port 22 \(tcp\) failed: No route to host$/ })).toHaveCount(1);
+  await expect(input).toHaveAttribute('placeholder', 'ping 192.168.1.1');
+  await typeCmd(page, 'clear', 'curl http://192.168.50.99/');
+  await tick(page, 3);
+  await expect(lines.filter({ hasText: /^curl: \(7\) Failed to connect to 192\.168\.50\.99 port 80 after 300\d ms: Couldn't connect to server$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'wget 192.168.50.99; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^Connecting to 192\.168\.50\.99:80\.\.\.\s*$/ })).toHaveCount(1);
+  await tick(page, 3);
+  await expect(lines.filter({ hasText: /^Connecting to 192\.168\.50\.99:80\.\.\. failed: No route to host\.$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=4');
+  await expect(lines.filter({ hasText: /^Retrying\.$/ })).toHaveCount(0);
+  expect(await scan(page, '#panel', 'connect()・ARP 排隊')).toEqual([]);
+});

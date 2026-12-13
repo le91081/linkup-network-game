@@ -5,7 +5,7 @@ import { transact, resolveName, resolveAll, eaiAgain, dualStack, dnsQuery, dhcpT
 import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
-import { SYN_GIVE_UP, connHangs, connStart, synScheduleOf } from '../engine/connjob.js';
+import { NEIGH_FAIL, SYN_GIVE_UP, connHangs, connStart, neighHangs, synScheduleOf } from '../engine/connjob.js';
 import { jobOf, jobStop } from './jobs.js';
 import { linkInfo, portSpeed } from '../engine/model.js';
 import { FEC_HOST, fecApplies, fecOper } from '../engine/fec.js';
@@ -186,12 +186,15 @@ export function buildTerminal(ctx, body) {
    * 回傳 { res（最後一次的結果）, aborted, timedOut: 'kernel' | 'app', waited（秒）, retx（重送了幾次）, note（逾時的說明，接在工具自己的訊息後面） }
    */
   const waitConn = (first, o = {}) => {
-    if (!(o.hangs ? o.hangs(first) : connHangs(first, dev.id, !!o.v6))) return Promise.resolve({ res: first });
+    // 自己問不到下一站的 MAC：SYN 在核心裡排隊（每秒再問一次 ARP / NDP），問了三次都沒有回答，connect() 才回 EHOSTUNREACH（No route to host）
+    const neigh = !o.hangs && neighHangs(first, dev.id);
+    if (!neigh && !(o.hangs ? o.hangs(first) : connHangs(first, dev.id, !!o.v6))) return Promise.resolve({ res: first });
     const noun = o.noun || ' SYN';
     // quiet：同一個工具再試一次（wget 的 --tries），原因與說明第一次已經說過了
     if (!o.quiet) {
       print('  ↳ ' + first.reason, 'hint');
-      if (o.tip) { if (!app[o.tip.flag]) { app[o.tip.flag] = true; print('  ↳ ' + o.tip.text, 'hint'); } } else if (!app.connTold) {
+      if (neigh) { if (!app.neighTold) { app.neighTold = true; print(`  ↳ 核心還在問 ${o.v6 ? 'Neighbor Solicitation' : 'ARP'}（每秒問一次、問三次）：SYN 在核心裡排隊，${NEIGH_FAIL} 秒後還是問不到，connect() 才會失敗（No route to host）。等的時候可以去把對方開機、接上線`, 'hint'); } }
+      else if (o.tip) { if (!app[o.tip.flag]) { app[o.tip.flag] = true; print('  ↳ ' + o.tip.text, 'hint'); } } else if (!app.connTold) {
         app.connTold = true;
         const sch = synScheduleOf(st(), dev.id), when = sch.at.length > 8 ? `${sch.at.slice(0, 8).join('、')}…` : sch.at.join('、');
         print(`  ↳ 連線卡住了（connect 還沒回來）：SYN 送出去之後什麼都沒收到。Linux 會在第 ${when} 秒重送 SYN（封包擷取看得到；net.ipv4.tcp_syn_retries = ${sch.retries}${sch.retries === 6 ? '，sudo sysctl -w net.ipv4.tcp_syn_retries=2 可以改成第 7 秒就放棄' : ''}），到第 ${sch.giveUp} 秒才放棄。不想等就按 Ctrl+C${o.opt ? `，或是用 ${o.opt} 只等 3 秒` : ''}；等的時候可以去改別台設備，下一次重送的 SYN 走的就是改過之後的網路`, 'hint');
@@ -199,7 +202,8 @@ export function buildTerminal(ctx, body) {
     }
     if (app.paused) print(`  ↳ 模擬時間暫停中：按上方的繼續，重送的${o.noun || ' SYN '}才會送出去`, 'hint');
     const waiting = new Promise((done) => {
-      const job = connStart(st(), dev.id, { v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run, timeout: o.timeout, first, at: o.at, giveUp: o.giveUp, hangs: o.hangs });
+      const job = connStart(st(), dev.id, { v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run, timeout: o.timeout, first,
+        ...(neigh ? { at: [1, 2], giveUp: NEIGH_FAIL, hangs: (r) => neighHangs(r, dev.id) } : { at: o.at, giveUp: o.giveUp, hangs: o.hangs }) });
       if (o.onAbort) job.onAbort = o.onAbort;
       if (o.tail) job.tail = o.tail; // 還沒印完的那一行：Ctrl+C 的 ^C 回顯在它後面
       job.finish = (w) => {
@@ -207,10 +211,14 @@ export function buildTerminal(ctx, body) {
         if (w.changed) {
           // 這一次重送有了結果（連上了、被拒絕、收到 ICMP 錯誤訊息）：場景裡播這一趟
           const tr = o.traceOf ? o.traceOf(w.res) : w.res;
-          app.showTrace(`${o.title || dev.name}（第 ${w.waited} 秒重送的${noun}）`, tr.log, tr.hops, tr);
-          print(`  ↳ 第 ${w.waited} 秒重送的${noun}（第 ${w.retx} 次重送）有了結果`, 'hint');
+          // 等鄰居的那一種：第幾秒再問一次 ARP / NDP 有了回答，排隊的 SYN 這時才送出去
+          const what = neigh ? `再問一次 ${o.v6 ? 'Neighbor Solicitation' : 'ARP'}` : `重送的${noun}`;
+          app.showTrace(`${o.title || dev.name}（第 ${w.waited} 秒${what}）`, tr.log, tr.hops, tr);
+          print(neigh ? `  ↳ 第 ${w.waited} 秒${what}有了回答：排隊的 SYN 這時才送出去` : `  ↳ 第 ${w.waited} 秒${what}（第 ${w.retx} 次重送）有了結果`, 'hint');
         }
-        if (w.timedOut === 'kernel') w.note = o.giveNote ? o.giveNote(w) : `等了 ${job.giveUp} 秒，SYN 重送了 ${w.retx} 次都沒有回答：核心放棄了（ETIMEDOUT${job.giveUp !== SYN_GIVE_UP ? `；net.ipv4.tcp_syn_retries = ${job.at.length}` : ''}）`;
+        // 問了三次都沒有回答：不是逾時，是 EHOSTUNREACH（結果就是最後那一次問不到的）
+        if (neigh && w.timedOut === 'kernel') { w.timedOut = null; w.waited = NEIGH_FAIL; w.note = `問了三次 ${o.v6 ? 'Neighbor Solicitation' : 'ARP'}（${NEIGH_FAIL} 秒）都沒有回答：核心放棄了，connect() 回 EHOSTUNREACH（No route to host）`; }
+        else if (w.timedOut === 'kernel') w.note = o.giveNote ? o.giveNote(w) : `等了 ${job.giveUp} 秒，SYN 重送了 ${w.retx} 次都沒有回答：核心放棄了（ETIMEDOUT${job.giveUp !== SYN_GIVE_UP ? `；net.ipv4.tcp_syn_retries = ${job.at.length}` : ''}）`;
         else if (w.timedOut) w.note = `等了 ${w.waited} 秒（${o.by}）${w.retx ? `，這段時間 SYN 重送了 ${w.retx} 次` : ''}，都沒有回答`;
         done(w);
       };
@@ -264,7 +272,7 @@ export function buildTerminal(ctx, body) {
     else {
       const from = res.srcIp != null && res.sport ? ` from ${o.v6 ? fmtIp6(res.srcIp) : fmtIp(res.srcIp)} port ${res.sport}` : '';
       if (o.verbose) print(`* connect to ${o.shown} port ${o.port}${from} failed: ${CONN_ERR[e]}`, 'dim');
-      print(`curl: (${e === 'timeout' ? 28 : 7}) Failed to connect to ${o.host} port ${o.port} after ${e === 'timeout' ? ms(w.waited || SYN_GIVE_UP) : Math.max(1, Math.round(res.hops.length / 2))} ms: Couldn't connect to server`, 'bad');
+      print(`curl: (${e === 'timeout' ? 28 : 7}) Failed to connect to ${o.host} port ${o.port} after ${e === 'timeout' ? ms(w.waited || SYN_GIVE_UP) : w.waited ? ms(w.waited) : Math.max(1, Math.round(res.hops.length / 2))} ms: Couldn't connect to server`, 'bad');
     }
     // 路由器回了 ICMP / ICMPv6 的錯誤訊息：馬上就知道連不上
     const u = res.unr;

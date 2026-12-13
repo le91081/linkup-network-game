@@ -1,7 +1,7 @@
 // 持續的 ping（Linux 的 iputils）：一秒送一個，一直送到 Ctrl-C、送滿 -c 的次數，或 -w 的期限到了。
 // 每一個封包都用當下的網路狀態真的走一次：拔線、改設定、備援切換的那幾秒掉了哪幾個封包，回頭看序號就知道。
 // 這裡只管「送一個、算統計」；什麼時候該送下一個由呼叫的人照模擬時鐘決定（pingDue）。
-import { lookupRoute, transact, unreachOf } from './sim.js';
+import { NEIGH_FAIL, lookupRoute, transact, unreachOf } from './sim.js';
 import { transact6 } from './sim6.js';
 import { fmtIp } from './ip.js';
 import { fmtIp6 } from './ip6.js';
@@ -32,8 +32,7 @@ export function pingStart(state, devId, spec) {
   return { dev: devId, ...spec, size: spec.size ?? 56, every: Math.max(0.2, spec.every || 1), t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null, nq: null, pipe: -1 };
 }
 
-// 問不到鄰居要多久才放棄：Linux 的 ARP 與 NDP 都是每秒問一次（retrans_time_ms 1000）、問三次（mcast_solicit 3）
-export const NEIGH_FAIL = 3;
+export { NEIGH_FAIL };
 
 /** 第 n 個封包排定的送出時間（模擬時鐘；時間一次跳很多秒的時候，補送的那幾個不是現在送的） */
 const sendAt = (job, n) => job.t0 + (n - 1) * job.every;

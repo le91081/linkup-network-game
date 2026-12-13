@@ -4,7 +4,7 @@
 // 重送的 SYN 是真的封包：用同一個來源埠再走一次，那時候的網路是什麼樣子就是什麼結果 —— 等的時候把問題修好，下一次重送就連上了。
 // 這裡只有引擎的部分（Node 測得到）；終端機那邊由 ui/jobs.js 跟著模擬時鐘呼叫 connDue / connStep / connOver。
 // 同一套「等、重送、放棄」也給主機的 tftp 用（engine/hostxfer.js）：它是 UDP，時間表是自己的（每 5 秒重送一次要求，25 秒放棄）。
-import { SYN_RTO, connHangs, transact } from './sim.js';
+import { NEIGH_FAIL, SYN_RTO, connHangs, neighHangs, transact } from './sim.js';
 import { transact6 } from './sim6.js';
 import { sysctlOf } from './dos.js';
 
@@ -30,7 +30,7 @@ export const synScheduleOf = (state, devId) => {
 export const SYN_RETX_AT = SYN_RTO.map((_, k) => SYN_RTO.slice(0, k + 1).reduce((a, b) => a + b, 0));
 export const SYN_GIVE_UP = SYN_RETX_AT[SYN_RETX_AT.length - 1] + 2 * SYN_RTO[SYN_RTO.length - 1];
 
-export { connHangs };
+export { connHangs, neighHangs, NEIGH_FAIL };
 
 /**
  * 開始等。o = { v6, dst（IPv6 的目的位址；IPv4 的寫在 spec 裡）, spec（transact / transact6 的 spec）, first（第一次的結果）,

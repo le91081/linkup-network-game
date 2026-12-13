@@ -8,7 +8,7 @@ import { fmtIp } from '../engine/ip.js';
 import { fmtIp6 } from '../engine/ip6.js';
 import { CONN_ERR, connErrno, resolveAll, transact } from '../engine/sim.js';
 import { transact6 } from '../engine/sim6.js';
-import { connHangs } from '../engine/connjob.js';
+import { connHangs, neighHangs } from '../engine/connjob.js';
 import { tlsCheck, certSelf } from '../engine/web.js';
 import { homeFiles, homePut } from '../engine/hostxfer.js';
 import { md5Of } from '../engine/files.js';
@@ -260,7 +260,7 @@ export function wgetHttpTool(env, h) {
       let res = v6 ? transact6(st(), d.id, a.ip, spec) : transact(st(), d.id, spec);
       app.showTrace(k.title, [...(i || k.n > 1 ? [] : r0.log), ...res.log], [...(i || k.n > 1 ? [] : r0.hops), ...res.hops], res);
       // connect() 卡住：真的 wget 停在「Connecting to …... 」這一行，有了結果才接著印 connected. / failed: …
-      const hang = !k.quiet && !k.nv && connHangs(res, d.id, v6);
+      const hang = !k.quiet && !k.nv && (connHangs(res, d.id, v6) || neighHangs(res, d.id));
       if (hang) print(conning, '');
       const w = await env.waitConn(res, { v6, dst: v6 ? a.ip : undefined, spec, timeout: k.secs, by: k.by, opt: `wget --connect-timeout=3 ${k.url}`, title: k.title, quiet: k.n > 1, tail: hang ? conning : undefined });
       if (w.aborted) return false;
