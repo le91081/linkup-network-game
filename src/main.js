@@ -624,6 +624,14 @@ installLayout(app, {
 
 // 模擬時間跟著真實時間走（可以暫停或加速）。對話框開著、或分頁在背景時暫停
 let lastTick = performance.now(), carry = 0;
+/**
+ * 上一次 tick 之後又過了多少秒（還沒算進 state.clock 的部分）：date +%N、date -Ins 用。暫停、對話框開著、分頁在背景的時候不動；
+ * 下一次 tick 最多晚 250 ms，這段時間可以超過 1 秒，時間才不會卡在 .999999
+ */
+app.subSec = () => {
+  const live = !app.paused && !document.hidden && !hud.modalOpen();
+  return Math.max(0, carry + (live ? Math.min(2, (performance.now() - lastTick) / 1000) * app.speed : 0));
+};
 setInterval(() => {
   const t = performance.now(), dt = Math.min(2, (t - lastTick) / 1000);
   lastTick = t;

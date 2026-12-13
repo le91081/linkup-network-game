@@ -2562,8 +2562,8 @@ test('ping 的選項照 iputils：-c2、寫在目的地後面的 -qc2；沒有�
   await tick(page, 1);
   await expect(lines.filter({ hasText: /^2 packets transmitted, 2 received/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /icmp_seq=/ })).toHaveCount(0);
-  // NAT 關掉：封包默默不見，沒有任何錯誤訊息
-  await page.evaluate(() => { const a = window.linkup; a.state.devices.rt.ifaces[0].nat = false; a.changed(); a.settleNow(); });
+  // NAT 關掉：封包默默不見，沒有任何錯誤訊息（要看第 9 秒還沒結束：停住自己走的時鐘，只用 tick 前進）
+  await page.evaluate(() => { const a = window.linkup; a.paused = true; a.state.devices.rt.ifaces[0].nat = false; a.changed(); a.settleNow(); });
   await typeCmd(page, 'clear', 'ping -c 2 8.8.8.8; echo "rc=$?"');
   await tick(page, 1);
   await expect(lines.filter({ hasText: '-c 2 都送出去了，一個回覆都還沒收到：ping 再等 10 秒（-W 可以改）才印統計' })).toHaveCount(1);
@@ -2576,6 +2576,7 @@ test('ping 的選項照 iputils：-c2、寫在目的地後面的 -qc2；沒有�
   await tick(page, 5);
   await expect(lines.filter({ hasText: /^5 packets transmitted, 0 received, 100% packet loss, time 4006ms$/ })).toHaveCount(1);
   await expect(lines.last()).toHaveText('rc=1');
+  await page.evaluate(() => { window.linkup.paused = false; });
   await typeCmd(page, 'clear', 'ping -z 8.8.8.8; echo "rc=$?"');
   await expect(lines.filter({ hasText: "ping: invalid option -- 'z'" })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^For more details see ping\(8\)\.$/ })).toHaveCount(1);
@@ -2605,4 +2606,27 @@ test('ping -D 每一行前面印時間戳記、-O 上一個沒有回覆就說 no
   await expect(lines.filter({ hasText: /^3 packets transmitted, 0 received, 100% packet loss/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: 'no answer yet for icmp_seq=3' })).toHaveCount(0);
   expect(await scan(page, '#panel', 'ping -D / -O')).toEqual([]);
+});
+
+test('date 照 GNU coreutils 9.4：+FORMAT、-d、-u、-I、寫錯的選項；不是 root 不能改時間，sudo 而且關掉自動校時才改得動', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'date +%F', "date -u -d @0 '+%Y-%m-%d %H:%M:%S %Z'", 'date -Iseconds');
+  await expect(lines.filter({ hasText: /^2026-01-05$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^1970-01-01 00:00:00 UTC$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^2026-01-05T09:\d\d:\d\d\+08:00$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'date -x; echo "rc=$?"', 'date 010512002026; echo "rc=$?"', 'date --help | head -1');
+  await expect(lines.filter({ hasText: "date: invalid option -- 'x'" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "Try 'date --help' for more information." })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'date: cannot set date: Operation not permitted' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Mon Jan {2}5 12:00:00 CST 2026$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^Usage: date \[OPTION\]\.\.\. \[\+FORMAT\]$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Display date and time/ })).toHaveCount(0);
+  await typeCmd(page, 'clear', 'sudo timedatectl set-ntp false', 'sudo date -s "2026-01-05 12:00"', 'date +%H:%M');
+  await expect(lines.filter({ hasText: /^12:00$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: '時鐘改好了：這台電腦的自動校時是關的' })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'date・GNU coreutils')).toEqual([]);
 });

@@ -100,10 +100,14 @@ export const homeGlob = (d, dir, pat, files) => globIn(files || homeFiles(d), ho
 export { meterLine } from './meter.js';
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 /** ls -l 的日期：Jan  5 09:12。t 是檔案寫入時的模擬時鐘；負的是關卡開始之前就有的檔案 */
+/** 檔案最後修改的時間（這台電腦的時鐘，毫秒）：-1 是關卡開始之前（三天前）；比 -1 更小的是確切的時間（公開的 FTP 伺服器上抓回來、保留了修改時間的檔案） */
+export function fileMs(state, d, t) {
+  const ago = t >= 0 || t < -1 ? (state.clock || 0) - t : (state.clock || 0) + 269100;
+  return { ms: deviceTime(state, d).ms - ago * 1000, ago };
+}
 export function fileStamp(state, d, t) {
-  // -1：關卡開始之前（三天前）；比 -1 更小的是確切的時間（公開的 FTP 伺服器上抓回來、保留了修改時間的檔案）
-  const now = deviceTime(state, d), ago = t >= 0 || t < -1 ? (state.clock || 0) - t : (state.clock || 0) + 269100;
-  const x = new Date(now.ms - ago * 1000 + now.tz.off * 3600000);
+  const now = deviceTime(state, d), { ms, ago } = fileMs(state, d, t);
+  const x = new Date(ms + now.tz.off * 3600000);
   // GNU ls：半年以前（或在未來）的寫年份，不寫時刻
   if (ago > 15778476 || ago < 0) return `${MON[x.getUTCMonth()]} ${String(x.getUTCDate()).padStart(2)}  ${x.getUTCFullYear()}`;
   return `${MON[x.getUTCMonth()]} ${String(x.getUTCDate()).padStart(2)} ${two(x.getUTCHours())}:${two(x.getUTCMinutes())}`;

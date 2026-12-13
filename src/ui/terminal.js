@@ -13,7 +13,8 @@ import { FEC_HOST, fecApplies, fecOper } from '../engine/fec.js';
 import { lookupRoute } from '../engine/sim.js';
 import { redirectRows, redirectRoute, clearRedirects } from '../engine/redirect.js';
 import { cacheRows, cacheFlush, ptrName } from '../engine/dns.js';
-import { plainStamp } from '../engine/ops.js';
+import { deviceTime, plainStamp } from '../engine/ops.js';
+import { dateCmd } from './term-date.js';
 import { remoteOpen, remoteLogin, remoteSend, remoteAlive, remoteClose, remoteBusy, sshMethods } from '../engine/remote.js';
 import { iosSession } from '../engine/ios.js';
 import { fortiSession } from '../engine/fortios.js';
@@ -822,9 +823,22 @@ export function buildTerminal(ctx, body) {
       print(`  ↳ ${cmd} 屬於舊的 ${pkg}，新的 Linux 預設沒有裝：改用 ${NET_TOOLS[c]}`, 'hint');
     }
     else if (c === 'date') {
-      const t = plainStamp(st(), dev), off = dev.clock && !dev.clock.sync;
-      print(linuxDate(t), off ? 'warn' : '');
-      if (off) print('  ↳ 這台電腦的自動校時是關的（timedatectl 看得到）：時間可能不準，HTTPS 憑證的有效期間也是用這個時間判斷。sudo timedatectl set-ntp true 打開，或到「網路設定」分頁打開自動校時', 'hint');
+      // GNU coreutils 9.4 的 date（ui/term-date.js）：+FORMAT、-d、-u、-I、-R、-s …；引號由 bash 先處理
+      const t = deviceTime(st(), dev), off = dev.clock && !dev.clock.sync, argv = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+      const r = dateCmd(argv, {
+        now: t.ms + (app.subSec ? app.subSec() * 1000 + Math.random() * 0.1 : 0), tz: t.tz, root: sudo, fileTime: (n) => xfer.statTime(n),
+        readFile: (n) => { const x = xfer.readText(n); return x.err || x.binary ? null : x.lines.join('\n') + '\n'; },
+      });
+      for (const l of r.lines) print(l.t, l.err ? 'bad stderr' : off && !r.info ? 'warn stdout' : 'stdout');
+      setCode(r.code);
+      for (const h of r.hints) print('  ↳ ' + h, 'hint');
+      if (r.set != null) {
+        // sudo date -s：自動校時關著的話，時鐘就一直差這麼多；開著的話 systemd-timesyncd 對時又改回正確的時間（這裡馬上就改回來）
+        if (off) { dev.clock = { ...dev.clock, skew: (r.set - (SIM_EPOCH + (st().clock || 0) * 1000)) / 1000 }; ctx.commit(true); }
+        print(off ? '  ↳ 時鐘改好了：這台電腦的自動校時是關的，時間會一直照這樣走（timedatectl、HTTPS 憑證的有效期間都用這個時間）' : '  ↳ 自動校時（systemd-timesyncd）開著：下一次對時就會把時間改回正確的（這裡馬上就改回來了）。要固定在這個時間，先 sudo timedatectl set-ntp false', 'hint');
+      }
+      if (r.code === 0 && !app.dateFmtTold && !argv.length) { app.dateFmtTold = true; print('  ↳ 指定格式：date +%F（2026-01-05）、date +%s（從 1970 年起的秒數）、date -Iseconds、date -d yesterday、date -u（UTC）', 'hint'); }
+      if (off && r.set == null && r.code === 0 && !r.info && !(app.dateOffTold ||= {})[dev.id] && (app.dateOffTold[dev.id] = true)) print('  ↳ 這台電腦的自動校時是關的（timedatectl 看得到）：時間可能不準，HTTPS 憑證的有效期間也是用這個時間判斷。sudo timedatectl set-ntp true 打開，或到「網路設定」分頁打開自動校時', 'hint');
     }
     else if (c === 'hostname') print(HOST);
     else if (c === 'echo' && !isEnvLine(dev, c, line) && !isEcnSysfs(line)) {

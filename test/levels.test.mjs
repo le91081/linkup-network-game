@@ -14803,5 +14803,37 @@ console.log('\nping -D（時間戳記）、-O（no answer yet）與 time= 的位
   ok([[99.97, '100'], [150.4, '150'], [9.996, '10.0'], [12.34, '12.3'], [9.481, '9.48'], [0.9996, '1.00'], [0.123, '0.123'], [0.0004, '0.000']].every(([v, w]) => linuxMs(v) === w),
     'time= 的位數：整數微秒，>= 99.95 ms 印整數、>= 9.995 一位小數、>= 1 兩位、其他三位');
 }
+console.log('\ndate 照 GNU coreutils 9.4：+FORMAT（strftime 的旗標、欄寬、%:z）、-u、-R、-I、--rfc-3339、-d、-r、-f、-s、錯誤訊息與結束狀態');
+{
+  const { dateCmd } = await import('../src/ui/term-date.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const now = Date.UTC(2026, 0, 5, 1, 0, 10) + 123.456, tz = { name: 'CST', off: 8 };
+  const ctx = { now, tz, root: false, fileTime: (n) => (n === 'a.txt' ? Date.UTC(2026, 0, 4, 2, 3, 4) : null), readFile: (n) => (n === 'd.txt' ? 'now\nbogus\n2026-02-01\n' : null) };
+  const run = (argv, c = ctx) => dateCmd(argv, c);
+  const out = (argv, c) => run(argv, c).lines.filter((l) => !l.err).map((l) => l.t).join('\n');
+  const errs = (argv, c) => run(argv, c).lines.filter((l) => l.err).map((l) => l.t);
+  ok(out([]) === 'Mon Jan  5 09:00:10 CST 2026', '沒有格式：%a %b %e %H:%M:%S %Z %Y');
+  ok(out(['+%s']) === '1767574810' && out(['+%s.%3N']) === '1767574810.123', '+%s、%3N（毫秒）');
+  ok(out(['+%F %T %z %:z %::z %:::z']) === '2026-01-05 09:00:10 +0800 +08:00 +08:00:00 +08', '%F %T 與 %z 的冒號');
+  ok(out(['+%-d|%_d|%e|%^a|%#Z|%10A|%k|%l%P|%j|%U|%V|%u|%q|%Q|%']) === '5| 5| 5|MON|cst|    Monday| 9| 9am|005|01|02|1|1|%Q|%', 'strftime 的旗標 - _ ^ #、欄寬、ISO 週；認不得的 %Q 照印');
+  ok(out(['-u']) === 'Mon Jan  5 01:00:10 UTC 2026' && out(['-R']) === 'Mon, 05 Jan 2026 09:00:10 +0800', '-u 是 UTC、-R 是 RFC 5322');
+  ok(out(['-I']) === '2026-01-05' && out(['-Iseconds']) === '2026-01-05T09:00:10+08:00' && out(['--iso-8601=m']) === '2026-01-05T09:00+08:00' && out(['--rfc-3339=ns']) === '2026-01-05 09:00:10.123456000+08:00', '-I、--iso-8601=m（開頭不會搞混就好）、--rfc-3339=ns');
+  ok(errs(['-Ix']).join('|') === "date: invalid argument ‘x’ for ‘--iso-8601’|Valid arguments are:|  - ‘hours’|  - ‘minutes’|  - ‘date’|  - ‘seconds’|  - ‘ns’|Try 'date --help' for more information." && run(['-Ix']).code === 1, '-I 的值寫錯：列出可以用的值，結束狀態 1');
+  ok(out(['-d', '@0']) === 'Thu Jan  1 08:00:00 CST 1970' && out(['-d', 'yesterday', '+%F']) === '2026-01-04' && out(['-d', '3 days ago', '+%F']) === '2026-01-02', '-d @0、yesterday、3 days ago');
+  ok(out(['-d', 'next friday', '+%F %T']) === '2026-01-09 00:00:00' && out(['-d', 'last monday', '+%F']) === '2025-12-29' && out(['-d', 'tomorrow 8am', '+%F %T']) === '2026-01-06 08:00:00', 'next friday（那一天的 00:00）、last monday、tomorrow 8am');
+  ok(out(['-d', 'Jan 31 2026 +1 month', '+%F']) === '2026-03-03' && out(['-d', '2026-01-05T10:00:00Z']) === 'Mon Jan  5 18:00:00 CST 2026', '加一個月照 mktime 進位（1/31 → 3/3）；ISO 8601 的 Z 是 UTC');
+  ok(errs(['-d', 'bogus'])[0] === 'date: invalid date ‘bogus’' && run(['-d', 'bogus']).code === 1, '看不懂的日期：invalid date，結束狀態 1');
+  const set = run(['010512002026']);
+  ok(set.lines[0].err && set.lines[0].t === 'date: cannot set date: Operation not permitted' && set.lines[1].t === 'Mon Jan  5 12:00:00 CST 2026' && set.code === 1 && set.set == null, 'date MMDDhhmmYYYY 不是 root：cannot set date，還是印出那個時間，結束狀態 1');
+  const rs = run(['-s', '2026-01-05 12:00'], { ...ctx, root: true });
+  ok(rs.code === 0 && rs.set === Date.UTC(2026, 0, 5, 4, 0, 0), 'sudo date -s：要設定的時間');
+  ok(errs(['-x'])[0] === "date: invalid option -- 'x'" && errs(['--foo'])[0] === "date: unrecognized option '--foo'" && errs(['--rfc'])[0] === "date: option '--rfc' is ambiguous; possibilities: '--rfc-email' '--rfc-3339'" && out(['--ut']) === 'Mon Jan  5 01:00:10 UTC 2026', '選項寫錯；--rfc 會搞混（glibc 只列出先找到的與作用不一樣的）、--ut 不會（--uct、--utc、--universal 都是 -u）');
+  ok(errs(['-R', '-I'])[0] === 'date: multiple output formats specified' && errs(['+%a', '+%b'])[0] === 'date: extra operand ‘+%b’' && errs(['-d', 'now', 'foo'])[0] === "date: the argument ‘foo’ lacks a leading '+';", '兩種格式、多一個參數、-d 的時候參數要 + 開頭');
+  ok(out(['-r', 'a.txt']) === 'Sun Jan  4 10:03:04 CST 2026' && errs(['-r', 'nope'])[0] === 'date: nope: No such file or directory', '-r：檔案最後修改的時間');
+  const fr = run(['-f', 'd.txt']);
+  ok(fr.lines.map((l) => (l.err ? 'E:' : '') + l.t).join('|') === 'Mon Jan  5 09:00:10 CST 2026|E:date: invalid date ‘bogus’|Sun Feb  1 00:00:00 CST 2026' && fr.code === 1, '-f：一行一個日期，看不懂的那一行照順序印錯誤，結束狀態 1');
+  ok(out(['-d', 'x', '-d', '@0', '+%F']) === '1970-01-01' && out(['+%-10A|%^P|%#P']) === 'Monday|am|am', '-d 打兩次用後面那個；- 不補空白、%P 一律小寫');
+  ok(out(['--help']).split('\n')[0] === 'Usage: date [OPTION]... [+FORMAT]' && out(['--version']).split('\n')[0] === 'date (GNU coreutils) 9.4' && out(['--resolution']) === '0.000000001', '--help、--version、--resolution');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

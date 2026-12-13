@@ -7,7 +7,7 @@ import { addrText, fam6Note, gaiText, nextNote, sshFam } from './term-addrs.js';
 import { remoteLogin, remoteClose, remoteBusy, remoteSend, sshMethods, hostKey } from '../engine/remote.js';
 import { md5Of } from '../engine/files.js';
 import {
-  HIDDEN_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileStamp, humanSize,
+  HIDDEN_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileMs, fileStamp, humanSize,
   homeDirSet, isFixedDir, homeMkdir, homeRmTree, homeKids, homeTree, homeGlob, dirStamp,
   sshOpen, sshGate, sshList, sshStat, sshRemove, sshMkdir, sshRmdir, sshRename, sshTree, sshGlob, sshXfer, fgScpDone, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
 } from '../engine/hostxfer.js';
@@ -1118,6 +1118,12 @@ export function xferTools(env) {
     if (f.kind === 'sshkey' && f.key) return { lines: privLines(f.key) };
     return { lines: f.lines || [], binary: !f.lines };
   };
+  /** date -r：檔案（或目錄）最後修改的時間，毫秒；找不到回傳 null */
+  const statTime = (name) => {
+    const h = hp(name), files = homeFiles(dev());
+    if (!h.ok || (h.name ? !files[h.key] : !dirThere(h.dir))) return null;
+    return fileMs(env.st(), dev(), h.name ? files[h.key].t ?? -1 : -1).ms;
+  };
   /** tee 寫檔案：回傳錯誤訊息（沒有錯就是空字串） */
   const writeText = (name, lines, append) => {
     const h = hp(name);
@@ -1128,7 +1134,7 @@ export function xferTools(env) {
   };
 
   return {
-    isHome, home, names, ftpget, redirOpen, redirWrite, readText, writeText,
+    isHome, home, names, ftpget, redirOpen, redirWrite, readText, writeText, statTime,
     /** 現在所在的目錄：提示字元的寫法（~、~/Documents）與相對於家目錄的路徑 */
     where, cwd,
     /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */
