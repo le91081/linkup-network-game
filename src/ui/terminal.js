@@ -21,7 +21,7 @@ import { counters, onBulk } from '../engine/wire.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
-import { addrText, gaiText, nextNote, sshFam } from './term-addrs.js';
+import { addrText, gaiText, nextNote, sshFam, sshRemote } from './term-addrs.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -84,6 +84,7 @@ const HELP = [
   '  wget ftp://<主機>/<路徑>    同上，印出 ==> CWD、RETR 每一步；-O <檔名> 換名字（-O - 印在螢幕上），同名的不蓋掉（存成 檔名.1）',
   '  nc -zv <IP> <埠>        測試某個 TCP 連接埠通不通（telnet <IP> <埠> 也可以）。SYN 沒有回答會停在那裡等重送，Ctrl+C 停止；nc -w 3、curl --connect-timeout 3 只等 3 秒',
   '  ssh <帳號>@<IP>         登入網路設備的命令列（加密）。輸入 exit 登出；telnet <IP> 是明文的，帳號密碼在線路上看得到',
+  '  ssh <帳號>@<IP> "<指令>"  只在對方執行這一條、印出結果就回來（加 > 檔名 存成本機的檔案，例如 ssh admin@10.0.99.1 "show running-config" > sw1.cfg）',
   '  snmpwalk -v2c -c <community> <IP> [OID]   用 SNMP 問設備（snmpget 問幾個物件、snmpset 改值；OID 例如 system、ifDescr、sysName.0）',
   '  iperf3 -c <IP> [-R]     量測到另一台主機的實際傳輸速率（跑 10 秒；-R 反過來：對方送、這台收，也就是下載的方向）',
   '  date / timedatectl      這台電腦的時間、NTP 同步的狀態（sudo timedatectl set-ntp true 打開自動校時）',
@@ -242,7 +243,7 @@ export function buildTerminal(ctx, body) {
 
   /** SSH：主機金鑰確認過了，接著驗證自己 —— 手上有金鑰先試金鑰，不行才問密碼（ui/term-sshkey.js） */
   const sshLogin = (r, k) => {
-    if (k === 'ok') { banner(r); shell(r); print(''); }
+    if (k === 'ok') { if (r.exec) { execOnce(r); return; } banner(r); shell(r); print(''); }
     else if (k === 'phrase') r.stage = 'phrase';
     else if (k === 'pass') askPass(r);
     else endRemote();
@@ -314,9 +315,10 @@ export function buildTerminal(ctx, body) {
       print('  ↳ ' + (w.note || o.reason), 'hint');
       return;
     }
-    const r = (app.remote[dev.id] = { conn: o.conn, kind: o.kind, key: o.key, ip, stage: null, sess: null, auth: o.auth });
+    const r = (app.remote[dev.id] = { conn: o.conn, kind: o.kind, key: o.key, ip, stage: null, sess: null, auth: o.auth, exec: (auth && auth.exec) || '', tty: !!(auth && auth.tty), mute: !!(auth && auth.mute), save: (auth && auth.save) || null });
     // 主機金鑰與公開金鑰驗證用的那一份（網路設備的主機金鑰是 RSA）
     r.ks = { conn: o.conn, ip, host: ip, user, key: o.key, ktype: 'RSA', auth: auth || {} };
+    if (o.open && r.exec) { execOnce(r); return; } // no login 又帶著指令：直接執行
     if (o.open) {
       // no login：不用驗證就直接進去了
       print(`Connected to ${ip}.`);
@@ -342,6 +344,38 @@ export function buildTerminal(ctx, body) {
       if (o.auth === 'line') { r.stage = 'pass'; } else r.stage = 'user';
     }
   };
+  /**
+   * ssh 帳號@設備 <指令>：SSH 的 exec（不開互動的命令列）—— 登入之後對方執行這一條，印出結果就結束連線、回到本機。
+   * 沒有 MOTD 的 banner、沒有提示字元；指令要回答問題的話沒有人回答，設備直接結束。-t 要了終端機，結束時印 Connection to … closed.
+   */
+  const execOnce = (r) => {
+    const c = r.conn, s = st(), ios = r.kind === 'ios';
+    shell(r);
+    if (r.ks && r.ks.auth && r.ks.auth.verbose) print(`debug1: Sending command: ${r.exec}`, 'dim');
+    const sent = remoteSend(s, c, r.exec);
+    if (!sent.ok) { lost(r, sent); return; }
+    r.asked = r.exec;
+    // 輸出接到本機的管線（沒加引號的 |）：畫面上看不到；> 檔名：輸出寫進本機的檔案（錯誤訊息與密碼提示照樣在畫面上）
+    const got = [];
+    const say = r.mute ? () => {} : r.save ? (t) => { got.push(...String(t ?? '').split('\n')); } : print;
+    const out = ios ? iosRun(app, c.to, r.sess, r.exec, say) : fortiRun(app, c.to, r.sess, r.exec, say);
+    if (out.changed) ctx.commit(false);
+    if (out.xfer) app.showTrace(`${s.devices[c.to].name}# ${r.exec}`, out.xfer.log, out.xfer.hops, out.xfer);
+    if (out.wait > 0) { remoteBusy(s, c, true); app.tick(Math.ceil(out.wait)); remoteBusy(s, c, false); }
+    const asks = !!(r.sess && r.sess.pending), conf = ios ? r.sess.mode !== 'exec' : !!r.sess.depth;
+    if (r.save) {
+      // show running-config（FortiOS 的 show / show full-configuration）存下來的是設定檔：之後可以用 scp 放回設備
+      const cfg = ios ? /^sh(o(w)?)?\s+(run(n(i(n(g(-(c(o(n(f(i(g)?)?)?)?)?)?)?)?)?)?)?|start(u(p(-(c(o(n(f(i(g)?)?)?)?)?)?)?)?)?)\s*$/i.test(r.exec) : /^show(\s+full-configuration)?\s*$/i.test(r.exec);
+      xfer.redirWrite(r.save, got, r.save.append, cfg && got.length ? 'config' : 'other');
+      if (!app.sshSaveTold) { app.sshSaveTold = true; print(`  ↳ 輸出存進了本機的 ${r.save.name}（${got.length} 行，畫面上不會出現）：cat ${r.save.name} 看內容${cfg ? '；這是設定檔，可以當作備份，之後用 scp 放回設備' : ''}`, 'hint'); }
+    }
+    remoteClose(st(), c);
+    endRemote(r.tty ? `Connection to ${r.ip} closed.` : null, 'dim');
+    if (out.reloaded) print('  ↳ 設備重新開機了', 'hint');
+    else if (asks) print('  ↳ 這條指令還要回答問題，但 ssh 後面帶著指令時沒有互動的命令列可以回答：設備直接結束了。要回答就先 ssh 進去再打這條指令', 'hint');
+    else if (conf) print(`  ↳ 指令執行完連線就結束了：進了設定模式也做不了下一步。要改設定就先 ssh 進去，或用 Ansible / ${ios ? 'RESTCONF' : 'FortiOS 的 REST API'} 這類自動化工具`, 'hint');
+    ctx.commit(false);
+  };
   /** 登入成功，接下來打的每一行都送到對方的命令列 */
   const shell = (r) => {
     const c = r.conn;
@@ -366,6 +400,7 @@ export function buildTerminal(ctx, body) {
       const a = remoteLogin(s, c, line);
       ctx.commit(false);
       if (a.ok) {
+        if (c.proto === 'ssh' && r.exec) { if (a.aaa) print(`（AAA：${a.aaa.trail.join(' → ')}；權限等級 ${a.priv}）`, 'dim'); execOnce(r); return; }
         if (c.proto === 'ssh') banner(r);
         if (a.aaa) print(`（AAA：${a.aaa.trail.join(' → ')}；權限等級 ${a.priv}）`, 'dim');
         shell(r);
@@ -473,13 +508,36 @@ export function buildTerminal(ctx, body) {
       let user = '', target = '';
       // ssh 的選項：-i <金鑰檔>、-v、-o ConnectTimeout=5 / PubkeyAuthentication=no / PasswordAuthentication=no / BatchMode=yes / StrictHostKeyChecking=…（ui/term-sshkey.js）
       const auth = c === 'ssh' ? sshAuthOpts(args) : null, rest = auth ? auth.rest : [...args], timeout = auth ? auth.timeout : 0;
-      const l = rest.indexOf('-l');
-      if (l >= 0) { user = rest[l + 1] || ''; rest.splice(l, 2); }
-      const pi = c === 'ssh' ? rest.indexOf('-p') : -1;
-      if (pi >= 0) rest.splice(pi, 2); // ssh -p 22：連接埠後面的數字不是主機
-      target = rest.find((x) => !x.startsWith('-')) || '';
+      // 選項可以寫在主機的前面或後面（ssh 10.0.99.1 -l admin）；-l 後面是帳號、-p 後面是埠號，都不是主機。
+      // ssh：主機後面第一個不是選項的字開始，是要在對方執行的指令（ssh admin@10.0.99.1 show version）—— 指令裡的 -l 不算 ssh 的選項
+      let k = 0, j = 0, exec = '';
+      const opt = (i) => { if (rest[i] === '-l') { user = rest[i + 1] || ''; return 2; } return c === 'ssh' && rest[i] === '-p' ? 2 : 1; };
+      while (k < rest.length && rest[k].startsWith('-')) k += opt(k);
+      target = rest[k] || '';
+      if (c === 'ssh' && target) {
+        for (j = k + 1; j < rest.length && rest[j].startsWith('-');) j += opt(j);
+        // 本機的 bash 先處理這一行：引號裡的是同一段、引號本身拿掉（"show running-config | include aaa" 整段送到設備）；
+        // 引號外面的 | 是本機的管線（ssh 的輸出送給 | 後面那個本機的程式），> / >> 是把輸出存成本機的檔案
+        const sp = sshRemote(rest.slice(j)), to = sp.to;
+        exec = sp.cmd;
+        if (sp.op === '|') {
+          print(to ? `${to}: command not found` : 'bash: syntax error near unexpected token `|\'', 'warn');
+          print(`  ↳ 沒加引號的 | 是本機 bash 的管線：ssh 的輸出被送給本機的「${to}」（電腦上沒有這個程式），畫面上什麼都不會有。要在設備上過濾，整條指令加引號：ssh ${rest[k]} "${sp.all}"`, 'hint');
+          if (!to) return;
+          auth.mute = true;
+        } else if (sp.op) {
+          if (!to || /^[|>]/.test(to)) { print(`bash: syntax error near unexpected token \`${to || 'newline'}'`, 'bad'); return; }
+          // bash 先把檔案打開，才執行 ssh：打不開的話 ssh 根本不會跑
+          const at = xfer.redirOpen(to, sp.op === '>>');
+          if (!at) return;
+          auth.save = { ...at, append: sp.op === '>>' };
+        }
+        // -t：要一個終端機（pty），結束時 ssh 會印 Connection to … closed.
+        auth.exec = exec;
+        auth.tty = rest.slice(0, j).some((x) => /^-[46AaCfGgKkMNnOqrsTtVvXxYy]+$/.test(x) && x.includes('t'));
+      }
       if (target.includes('@')) [user, target] = target.split('@');
-      if (!target || (c === 'ssh' && !user)) print(c === 'ssh' ? '用法：ssh [-i <金鑰檔>] [-v] [-o ConnectTimeout=秒] <帳號>@<IP>，例如 ssh admin@10.0.99.1' : '用法：telnet <IP>', 'warn');
+      if (!target || (c === 'ssh' && !user)) print(c === 'ssh' ? '用法：ssh [-i <金鑰檔>] [-v] [-t] [-o ConnectTimeout=秒] <帳號>@<IP> [<在對方執行的指令>]，例如 ssh admin@10.0.99.1、ssh admin@10.0.99.1 show ip interface brief' : '用法：telnet <IP>', 'warn');
       else if ((await startRemote(line, c, target, user, timeout, auth)) === false) return stop();
     }
     else if (XFER_CMDS.has(c)) {

@@ -2045,3 +2045,55 @@ test('net.ipv4.tcp_syn_retries：sudo sysctl -w 改成 2 之後，卡住的連�
   await expect(page.locator('#panel .term-out > *').last()).toHaveText('2');
   expect(await scan(page, '#panel', '主機・終端機（tcp_syn_retries）')).toEqual([]);
 });
+
+test('ssh 帳號@設備 <指令>：登入之後只執行這一條、印出結果就回到本機；引號裡的 | 在設備上過濾，沒加引號是本機的管線；-t、-v', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l116');
+  await pick(page, 'ops', '終端機');
+  const prompt = page.locator('#panel .prompt');
+  await typeCmd(page, 'ssh vendor@10.1.99.11 "show running-config | include aaa new"');
+  if (await page.locator('#panel .prompt', { hasText: 'yes/no' }).count()) await typeCmd(page, 'yes');
+  await typeCmd(page, 'V3nd0r#Read');
+  await expect(out(page)).toContainText('aaa new-model');
+  await expect(prompt).toHaveText('user@netops:~$');
+  await expect(out(page)).not.toContainText('SW-1#');
+  // 沒加引號：| 後面是本機的程式
+  await typeCmd(page, 'clear', 'ssh vendor@10.1.99.11 show version | include uptime');
+  await expect(out(page)).toContainText('include: command not found');
+  await expect(out(page)).toContainText('整條指令加引號：ssh vendor@10.1.99.11 "show version | include uptime"');
+  await typeCmd(page, 'V3nd0r#Read');
+  await expect(prompt).toHaveText('user@netops:~$');
+  // -t 要了終端機：結束時印 Connection to … closed.；-v 印 Sending command；選項寫在主機後面也可以
+  await typeCmd(page, 'clear', 'ssh -t -v 10.1.99.11 -l vendor show ip interface brief', 'V3nd0r#Read');
+  await expect(out(page)).toContainText('debug1: Sending command: show ip interface brief');
+  await expect(out(page)).toContainText('Vlan99                  10.1.99.11      YES manual up');
+  await expect(out(page)).toContainText('Connection to 10.1.99.11 closed.');
+  // TACACS+ 的指令授權照樣管
+  await typeCmd(page, 'clear', 'ssh vendor@10.1.99.11 configure terminal', 'V3nd0r#Read');
+  await expect(out(page)).toContainText('Command authorization failed.');
+  await expect(prompt).toHaveText('user@netops:~$');
+  expect(await scan(page, '#panel', '主機・終端機（ssh 帶著指令）')).toEqual([]);
+});
+
+test('ssh 帳號@設備 "show running-config" > 檔名：輸出存進本機的檔案（>> 接在後面）；bash 先開檔案，開不了 ssh 就不跑', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l116');
+  await pick(page, 'ops', '終端機');
+  await typeCmd(page, 'ssh vendor@10.1.99.11 "show running-config" > sw1.cfg');
+  if (await page.locator('#panel .prompt', { hasText: 'yes/no' }).count()) await typeCmd(page, 'yes');
+  await typeCmd(page, 'V3nd0r#Read');
+  await expect(out(page)).toContainText('輸出存進了本機的 sw1.cfg');
+  await expect(out(page)).not.toContainText('hostname SW-1');
+  await typeCmd(page, 'clear', 'head -4 sw1.cfg');
+  await expect(page.locator('#panel .term-out > *').last()).toHaveText('hostname SW-1');
+  expect(await page.evaluate(() => window.linkup.state.devices.ops.home['sw1.cfg'].kind)).toBe('config');
+  await typeCmd(page, 'ssh vendor@10.1.99.11 show clock >> sw1.cfg', 'V3nd0r#Read', 'clear', 'tail -2 sw1.cfg');
+  await expect(page.locator('#panel .term-out > *').nth(1)).toHaveText('end');
+  await expect(page.locator('#panel .term-out > *').last()).toContainText('UTC');
+  await typeCmd(page, 'clear', 'ssh vendor@10.1.99.11 show clock > /etc/clock.txt', 'ssh vendor@10.1.99.11 show clock > Documents', 'ssh vendor@10.1.99.11 show clock >');
+  await expect(out(page)).toContainText('bash: /etc/clock.txt: Permission denied');
+  await expect(out(page)).toContainText('bash: Documents: Is a directory');
+  await expect(out(page)).toContainText("bash: syntax error near unexpected token `newline'");
+  await expect(out(page)).not.toContainText('password:');
+  expect(await scan(page, '#panel', '主機・終端機（ssh 的輸出存成檔案）')).toEqual([]);
+});

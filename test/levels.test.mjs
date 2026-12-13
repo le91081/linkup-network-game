@@ -14321,6 +14321,11 @@ console.log('\n名稱有好幾個位址：getaddrinfo（AF_UNSPEC）的 AAAA 與
     'DNS 伺服器問不到：Temporary failure in name resolution（EAI_AGAIN）');
   ok(A.sshFam(['-4']) === 4 && A.sshFam(['-v6']) === 6 && A.sshFam(['-4', '-6']) === 6 && A.sshFam(['-p', '22']) === 0 && A.sshFam(['-o', 'ConnectTimeout=4']) === 0,
     'ssh 的 -4 / -6：可以黏著別的旗標（-v6），最後寫的算數，-o 的值不算');
+  const w = (s) => A.sshRemote(s.split(' ')), j = (r) => [r.cmd, r.op, r.to].join('|');
+  ok(j(w('show version')) === 'show version||' && j(w('"show running-config | include aaa"')) === 'show running-config | include aaa||' && j(w("show 'ip interface' brief")) === 'show ip interface brief||',
+    'ssh 主機後面的指令：引號裡是同一段、引號拿掉；引號裡的 | 是設備上的過濾');
+  ok(j(w('show version | include uptime')) === 'show version|||include' && j(w('"show run" > sw.cfg')) === 'show run|>|sw.cfg' && j(w('sh clock >>log.txt')) === 'sh clock|>>|log.txt' && j(w('show run >')) === 'show run|>|',
+    '引號外面的 | 是本機的管線、> / >> 是存成本機的檔案（>檔名 黏著也算），> 後面沒有檔名是空的');
 }
 console.log('\nnet.ipv4.tcp_syn_retries：SYN 重送的時間表（tcp_model_timeout：間隔加倍、最多 120 秒）跟著主機的 sysctl');
 {

@@ -1084,8 +1084,28 @@ export function xferTools(env) {
 
   // ───────────────────────── 給終端機用的介面 ─────────────────────────
 
+  /**
+   * 本機 bash 的 > 檔名 / >> 檔名：指令還沒開始跑，bash 就先把檔案打開（> 清成空的，>> 沒有就建一個）。
+   * 打不開就印 bash 的錯誤、回傳 null（指令根本不會執行）；打得開回傳 { key, name }
+   */
+  const redirOpen = (name, append) => {
+    const h = hp(name), files = homeFiles(dev());
+    if (!h.ok) { print(`bash: ${name}: ${h.why === 'outside' ? 'Permission denied' : 'No such file or directory'}`, 'bad'); return null; }
+    if (!h.name) { print(`bash: ${name}: Is a directory`, 'bad'); return null; }
+    if (!append || !files[h.key]) homePut(st(), dev(), h.key, { size: 0, md5: md5Of(''), kind: 'other', lines: [] });
+    env.commit();
+    return { key: h.key, name };
+  };
+  /** 指令的輸出寫進 redirOpen 打開的檔案。kind：'config'（show running-config 存下來的，可以 scp 回設備）或 'other' */
+  const redirWrite = (o, lines, append, kind) => {
+    const d = dev(), old = append ? homeFiles(d)[o.key] : null, prev = old && old.lines ? old.lines : [];
+    const all = prev.concat(lines), text = all.join('\n');
+    homePut(st(), d, o.key, { size: all.length ? text.length + 1 : 0, md5: md5Of(text), kind: prev.length ? 'other' : kind, lines: all });
+    env.commit();
+  };
+
   return {
-    isHome, home, names, ftpget,
+    isHome, home, names, ftpget, redirOpen, redirWrite,
     /** 現在所在的目錄：提示字元的寫法（~、~/Documents）與相對於家目錄的路徑 */
     where, cwd,
     /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */

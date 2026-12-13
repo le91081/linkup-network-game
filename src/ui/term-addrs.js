@@ -3,6 +3,27 @@
 import { fmtIp } from '../engine/ip.js';
 import { fmtIp6 } from '../engine/ip6.js';
 
+/**
+ * ssh 主機後面的那幾個字（words：照空白切開的，引號還在）先給本機的 bash 處理：
+ * 引號裡的是同一段、引號本身拿掉；引號外面的 | 是本機的管線，> / >> 是把輸出存成本機的檔案（>檔名 黏在一起也可以）。
+ * 回傳 { cmd（送到對方執行的那一條）, op（'' | '|' | '>' | '>>'）, to（| 後面的程式或 > 後面的檔名；'' 是沒寫）, all（引號拿掉的整條，給提示用） }
+ */
+export function sshRemote(words) {
+  let q = '', cut = -1;
+  for (let w = 0; w < words.length; w++) {
+    const x = words[w];
+    if (!q && (x === '|' || /^>>?/.test(x))) { cut = w; break; }
+    for (const ch of x) { if (q) { if (ch === q) q = ''; } else if (ch === '"' || ch === "'") q = ch; }
+  }
+  const strip = (ws) => ws.join(' ').replace(/(['"])(.*?)\1/g, '$2').trim();
+  const cmd = strip(cut >= 0 ? words.slice(0, cut) : words), all = strip(words);
+  if (cut < 0) return { cmd, op: '', to: '', all };
+  const x = words[cut];
+  if (x === '|') return { cmd, op: '|', to: words[cut + 1] || '', all };
+  const m = x.match(/^(>>?)(.*)$/);
+  return { cmd, op: m[1], to: m[2] || words[cut + 1] || '', all };
+}
+
 /** 位址的文字（IPv6 不加中括號） */
 export const addrText = (a) => (a.v6 ? fmtIp6(a.ip) : fmtIp(a.ip));
 
