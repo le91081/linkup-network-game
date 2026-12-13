@@ -534,7 +534,7 @@ test('網頁過濾：安全設定檔分頁建立設定檔、政策啟用並選 c
   await expect(out).toContainText('Web Page Blocked!');
   await expect(out).toContainText('Gambling');
   await typeCmd(page, 'curl https://www.example.com');
-  await expect(out).toContainText('HTTP/1.1 200 OK');
+  await expect(out).toContainText('<title>Example Domain</title>');
 });
 
 test('電力備援：show environment power 看到 PSU 2 沒裝；電源分頁裝上 PSU 2、接 B 路之後變成兩路備援', async ({ page }) => {

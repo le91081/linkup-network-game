@@ -15,6 +15,7 @@
 // 兩個都沒有：成員把回應直接送給用戶端，來源是成員自己的 IP，用戶端不認得，連線失敗（非對稱路由）
 import { parseIp, fmtIp } from './ip.js';
 import { transact } from './sim/transact.js';
+import { QUIET } from './sim/core.js';
 
 export const BUILTIN_MONITORS = [
   { name: 'gateway_icmp', type: 'gateway_icmp', builtin: true },
@@ -63,16 +64,17 @@ function probe(state, d, pool, m) {
   return { st: 'up', why: `${mon.name}：回應「${s.line}」${mon.recv ? `，符合「${mon.recv}」` : '（Receive String 是空的：有回應就算活著）'}` };
 }
 
-let rrFallback = 0;
+// Round Robin 的序號：跟著 virtual server（設定物件）走，重新計算路由不會歸零 —— 真的 BIG-IP 也是一直往下數，連續 curl 三次就是三台輪一遍
+const RR = new WeakMap();
 /**
- * 這台 BIG-IP 每個 pool 的成員狀態：{ pools: { 名稱: [{ ip, port, st, why }] }, rr: { virtual 的名稱: 計數 } }
+ * 這台 BIG-IP 每個 pool 的成員狀態：{ pools: { 名稱: [{ ip, port, st, why }] } }
  * 一次計算之後算一次就好（state.rt.ltmOk：路由已經算好），之後的查詢都用同一份
  */
 export function ltmHealth(state, d) {
   const rt = state.rt || {};
   const cache = rt.ltmOk ? (rt.ltm ||= {}) : null;
   if (cache && cache[d.id]) return cache[d.id];
-  const out = { pools: {}, rr: {} };
+  const out = { pools: {} };
   if (cache) cache[d.id] = out;
   for (const p of d.ltm.pools || []) out.pools[p.name] = (p.members || []).map((m) => ({ ip: m.ip, port: +m.port, ...probe(state, d, p, m) }));
   return out;
@@ -104,7 +106,8 @@ export function ltmPick(state, d, pkt) {
   if (!a.length) return { drop: `${d.name} 的 virtual server ${vs.name}（${vs.dst}:${vs.port}）：pool ${pool.name} 沒有可用的成員，連線被重設 (RST)。${h.map((x) => `${x.ip}:${x.port} ${x.why}`).join('；') || 'pool 裡沒有成員'}` };
   let k;
   if (vs.persist === 'source_addr') k = hash(fmtIp(pkt.src));
-  else { k = H.rr[vs.name] ?? rrFallback++; H.rr[vs.name] = k + 1; }
+  else if (QUIET) k = RR.get(vs) ?? 0; // 引擎內部的檢查（不記入紀錄的那種）不算一次連線，不輪下一台
+  else { k = RR.get(vs) ?? 0; RR.set(vs, k + 1); }
   const m = a[k % a.length];
   return { ip: parseIp(m.ip), port: m.port || pkt.dport, lb: { vs, pool, member: m, n: a.length, total: h.length } };
 }

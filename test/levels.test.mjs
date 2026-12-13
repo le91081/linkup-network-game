@@ -14508,5 +14508,62 @@ console.log('\nbash 的指令串（; && ||）與結束狀態（$?）、grep -l /
   ok(/^ERR grep: invalid option -- 'k'\|Usage: grep/.test(G(['grep', '-k', 'x'])) && G(['grep', '-a', '-I', '-U', 'inet', 'a.txt']) === JSON.stringify([['inet 10.0.0.1'], [], 0, false]),
     'grep 沒有的選項（-k）是 invalid option；-a / -I / -U 只跟二進位檔有關，文字檔照常');
 }
+console.log('\ncurl 照 curl 8.5：選項、網址、伺服器的回應、-w、容器裡的程式；BIG-IP 的 Round Robin 一直往下數');
+{
+  const C = await import('../src/ui/term-curl.js');
+  const { isErrLine } = await import('../src/ui/term-pipe.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  let p = C.parseCurl(['-sSL', '-o', 'out.html', '-w', '%{http_code}', 'http://a/']);
+  ok(p.o.silent && p.o.showErr && p.o.follow && p.o.out === 'out.html' && p.o.writeOut === '%{http_code}' && p.urls.join() === 'http://a/' && !p.err.length,
+    '-sSL 合在一起、-o 檔名、-w 格式');
+  p = C.parseCurl(['-so', '/dev/null', '-H', 'Accept: text/html', '-H', 'X-A: 1', 'a']);
+  ok(p.o.silent && p.o.out === '/dev/null' && p.o.headers.length === 2, '-so /dev/null：-o 接在 -s 後面，值是下一個字；-H 可以好幾個');
+  p = C.parseCurl(['--output=x', 'a']);
+  ok(p.err[0] === 'curl: option --output=x: is unknown' && p.err[1] === C.CURL_TRY, 'curl 不認得 --output=x 這種寫法（長選項的值要分開寫）');
+  ok(C.parseCurl(['-o']).err[0] === 'curl: option -o: requires parameter' && C.parseCurl([]).err[0] === 'curl: no URL specified!' &&
+    C.parseCurl(['--max-time', 'abc', 'a']).err[0] === 'curl: option --max-time: expected a proper numerical parameter', '缺值、沒有網址、數字選項不是數字：照 curl 的錯誤訊息');
+  ok(C.parseCurl(['-b', 'c.txt', 'a']).skipped.join() === '-b' && C.parseCurl(['-V']).o.version && !C.parseCurl(['-V']).err.length, '認得、沒有做的選項列在 skipped；-V 不用網址');
+  let u = C.parseUrl('example.com');
+  ok(u.scheme === 'http' && u.port === 80 && u.path === '/' && u.url === 'http://example.com/', '沒寫 scheme 是 http://、路徑是 /');
+  u = C.parseUrl('https://[2001:DB8::1]:8443/a?b=1#frag');
+  ok(u.https && u.v6lit && u.host === '2001:db8::1' && u.port === 8443 && u.path === '/a?b=1', 'IPv6 位址寫在 [ ] 裡、埠、查詢字串留著、# 後面不送');
+  ok(C.parseUrl('gopher://x/').err === 1 && C.parseUrl('gopher://x/').msg === 'Protocol "gopher" not supported' && C.parseUrl('http://:80/').err === 3, '不支援的協定是 (1)、沒有主機是 (3)');
+  const now = Date.UTC(2026, 0, 5, 1);
+  let r = C.httpReply({ kind: 'internet', host: 'www.example.com', port: 80, path: '/', method: 'GET', now });
+  ok(r.code === 200 && r.body.some((l) => l.includes('<title>Example Domain</title>')) && r.headers[0][1] === 'ECAcc (sec/96EE)' && +r.headers.find(([k]) => k === 'Content-Length')[1] === r.bytes,
+    '首頁：內容本身、Server 標頭、Content-Length 是內容的位元組數');
+  ok(C.httpReply({ kind: 'web', host: 'a', port: 80, path: '/nope', now }).code === 404 && C.httpReply({ kind: 'web', host: 'a', port: 80, path: '/', method: 'POST', now }).code === 405 &&
+    C.httpReply({ kind: 'web', host: 'a', port: 80, path: '/health', status: 500, now }).code === 500, '沒有的路徑 404、靜態網站收到 POST 是 405、/health 跟著網站的狀態');
+  r = C.httpReply({ kind: 'web', host: 'intra', port: 80, path: '/x', redirect: true, now });
+  ok(r.code === 301 && r.location === 'https://intra/x' && C.headLines(r)[0] === 'HTTP/1.1 301 Moved Permanently' && C.headLines(r).at(-1) === '', 'HTTP 轉 HTTPS：301、Location 帶著原本的路徑；標頭最後是空行');
+  r = C.httpReply({ kind: 'web', server: 'Apache', host: 'a', port: 80, path: '/', now });
+  ok(r.headers[0][0] === 'Date' && r.headers[1][1] === 'Apache/2.4.58 (Ubuntu)', 'Apache 先送 Date 再送 Server（nginx 相反）');
+  let w = C.writeOut('%{http_code} %{time_total}\\n%{header{content-type}}|%%|%{nope}', { code: 0, time_total: 0.0123456, headers: [['Content-Type', 'text/html']] });
+  ok(w.out[0] === '000 0.012346' && w.out[1] === 'text/html|%|' && w.err[0] === "curl: unknown --write-out variable: 'nope'", '-w：沒有回應的 http_code 是 000、時間六位小數、%{header{…}} 不分大小寫、不認得的變數印警告');
+  w = C.writeOut('a%{stderr}b\\n%{stdout}c', {});
+  ok(w.out.join() === 'a,c' && w.err.join() === 'b', '%{stderr} 之後寫到 stderr、%{stdout} 換回來');
+  ok(C.writeOut('ok%{onerror}fail', { exitcode: 0 }).out.join() === 'ok' && C.writeOut('ok%{onerror} fail', { exitcode: 7 }).out.join() === 'ok fail', '%{onerror}：成功的時候後面的不印');
+  r = C.containerReply({ image: 'nginx:latest', host: 'localhost', port: 8080, path: '/', method: 'GET', now });
+  ok(r.code === 200 && r.bytes === 615 && r.body.includes('<title>Welcome to nginx!</title>') && r.headers[0][1] === 'nginx/1.27.3', '官方 nginx 映像檔的預設首頁：615 位元組');
+  r = C.containerReply({ image: 'grafana/grafana', host: 'localhost', port: 3000, path: '/', method: 'GET', now });
+  ok(r.code === 302 && r.location === '/login' && !r.headers.some(([k]) => k === 'Server') && C.containerReply({ image: 'grafana/grafana', path: '/api/health', now }).code === 200,
+    'Grafana：還沒登入先 302 轉到 /login（Go 的伺服器沒有 Server 標頭）；/api/health 不用登入');
+  ok(C.containerReply({ image: 'mysql', path: '/', now }).fail.code === 1 && C.containerReply({ image: 'redis', path: '/', now }).fail.code === 1 && C.containerReply({ image: 'postgres', path: '/', now }).fail.code === 52,
+    '資料庫不講 HTTP：MySQL / Redis 回的不是 HTTP（1）、PostgreSQL 直接關掉（52）');
+  r = C.containerReply({ image: 'portainer/portainer-ce', path: '/', https: false, now });
+  ok(C.headLines(r)[0] === 'HTTP/1.0 400 Bad Request' && r.body[0] === 'Client sent an HTTP request to an HTTPS server.', 'Portainer 的 9443 是 HTTPS：明文的要求拿到 Go 的 HTTP/1.0 400');
+  ok(C.asn1Date(now) === 'Jan  5 01:00:00 2026 GMT', '憑證日期照 OpenSSL 的格式（日期補空白）');
+  const m = C.curlMeter(338, 0.0073, false);
+  ok(m.length === 1 && isErrLine('curl', m[0]) && C.meterHead(false).every((l) => isErrLine('curl', l)) && !isErrLine('curl', '<title>x</title>'), '進度表的每一行都是 stderr（管線、> 檔名接不到）');
+  // BIG-IP 的 Round Robin：序號跟著 virtual server 走，重新計算路由不會歸零；不記入紀錄的內部檢查不算一次
+  const s = LEVELS.find((l) => l.id === 'l152').setup();
+  s.devices.lb.ltm.virtuals[0].snat = 'automap'; settle(s);
+  const hit = () => transact(s, 'pc', { proto: 'tcp', dst: parseIp('10.0.20.100'), dport: 80 }).responder;
+  const seq = [hit(), hit(), hit()];
+  recomputeNow(s);
+  transact(s, 'pc', { proto: 'tcp', dst: parseIp('10.0.20.100'), dport: 80, quiet: true });
+  seq.push(hit(), hit(), hit());
+  ok(new Set(seq.slice(0, 3)).size === 3 && seq.slice(3).join() === seq.slice(0, 3).join(), `Round Robin：連三次三台輪一遍，重新計算路由、內部檢查之後照樣接下去（${seq.join(' → ')}）`);
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

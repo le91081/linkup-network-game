@@ -39,9 +39,10 @@ import { sshAuthOpts } from './term-sshkey.js';
 import { fcHostCmd, FC_HOST_HELP, hasFc } from '../engine/fc.js';
 import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
-import { dockerDeliver } from '../engine/docker.js';
+import { dockerDeliver, imagePorts, imageBase } from '../engine/docker.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
-import { httpStatus } from '../engine/ltm.js';
+import { SIM_EPOCH } from '../engine/ops.js';
+import { parseCurl, parseUrl, httpReply, containerReply, ctrSpeaks, headLines, serverSoft, httpDate, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS } from './term-curl.js';
 import { FG_CATS } from '../engine/utm.js';
 import { ipMtu, jumboCapable } from '../engine/mtu.js';
 
@@ -129,6 +130,8 @@ export function buildTerminal(ctx, body) {
   const setCode = (n) => { if (tap) tap.code = n; };
   const print = (t, c) => {
     if (tap && tap.code == null) { const x = exitOf(tap.prog, t, c); if (x != null) tap.code = x; }
+    // curl 的進度表已經開始了：錯誤訊息之前先留下最後那一行（0）
+    if (tap && tap.beforeErr && c === 'bad' && /^curl: \(\d+\) /.test(String(t))) { const f = tap.beforeErr; tap.beforeErr = null; f(); }
     // curl -s（沒有 -S）：連錯誤訊息都不印 —— 結束狀態照樣記下來；告訴使用者藏起來的是哪一句
     if (tap && tap.quiet && c === 'bad' && /^curl: \(\d+\) /.test(String(t))) {
       if (!tap.quietTold) { tap.quietTold = true; print(`  ↳ -s 讓 curl 連錯誤訊息都不印（這次是「${t}」）：要看到就加 -S（curl -sS）；結束狀態 echo $? 看得到（${exitOf('curl', t, c)}）`, 'hint'); }
@@ -881,7 +884,7 @@ export function buildTerminal(ctx, body) {
       if ((await xfer.ftpget.curl(co.rest, line, co, curlFail)) === false) return stop();
     } else if (c === 'wget') {
       if ((await xfer.ftpget.wget(args, line)) === false) return stop();
-    } else if (c === 'curl' && isApiCurl(line)) {
+    } else if (c === 'curl' && isApiCurl(line) && /\/(restconf|dna)\b/.test(line)) {
       curlApi(app, dev, line.trim(), print);
       ctx.commit(false);
     } else if (c === 'netconf-console2' && ((dev.apps || []).includes('api') || dev.ansible)) {
@@ -910,7 +913,7 @@ export function buildTerminal(ctx, body) {
       ctx.commit(false);
     } else if (dev.ansible && ['ls', 'cat', 'less', 'more', 'ansible', 'ansible-galaxy'].includes(c) && fileCmd(dev, c, args, print)) {
       // 控制主機上的檔案
-    } else if ((c === 'curl' || c === 'telnet') && /^(https?:\/\/)?\[|^[0-9a-f]*:[0-9a-f:]*:/i.test(curlOpts(args).rest.find((x) => !x.startsWith('-')) || '')) {
+    } else if (c === 'telnet' && /^(https?:\/\/)?\[|^[0-9a-f]*:[0-9a-f:]*:/i.test(curlOpts(args).rest.find((x) => !x.startsWith('-')) || '')) {
       const co = curlOpts(args), pos = co.rest.filter((x) => !x.startsWith('-'));
       const url6 = pos[0] || '';
       const raw = url6.replace(/^https?:\/\//, '');
@@ -949,7 +952,10 @@ export function buildTerminal(ctx, body) {
         }
       }
     } else if (c === 'curl') {
-      if ((await webCurl(args)) === false) return stop();
+      // 參數照 bash 切（引號裡的空白是同一個字：-w "%{http_code} %{time_total}\n"、-H "Accept: text/html"）
+      const cw = shellWords(line, shVars());
+      if (cw[0] === 'sudo') cw.shift();
+      if ((await webCurl(cw.slice(1))) === false) return stop();
     } else if (c === 'telnet') {
       let t = (args[0] || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
       let port = /^http:/.test(args[0] || '') ? 80 : 443;
@@ -1943,103 +1949,279 @@ export function buildTerminal(ctx, body) {
     start({ fam: 4, dst: r.ip, name: target }, `PING ${target} (${ip}) ${dataLen}(${dataLen + 28}) bytes of data.`, r);
   }
 
-  /** curl：HTTP 會跟著 301 轉到 HTTPS（加 -L）、HTTPS 會驗證憑證（-k 略過）、-I 只看標頭、-v 看 TLS 的細節 */
+  /**
+   * curl 的 HTTP / HTTPS（照 curl 8.5.0，選項與伺服器的回應在 ui/term-curl.js）：預設只印網頁本身；-i 前面加狀態列與標頭、-I 只要標頭（HEAD）、
+   * -v 把連線的過程與要求 / 回應的標頭（* > <）印在 stderr。-o 檔名 / -O 存成家目錄的檔案，這時 stdout 不是終端機：stderr 印進度表（-s 才不印）。
+   * -f 遇到 4xx / 5xx 是 (22)、-L 跟著 301 轉過去、-w 印這次傳輸的數值。回傳 false：被 Ctrl+C 打斷
+   */
   async function webCurl(args0) {
-    // --connect-timeout <秒>、-m <秒>：連線最多等這麼久（沒有設的話，連不上要等核心重送 SYN 到放棄）
-    const co = curlOpts(args0), args = co.rest;
-    const flags = new Set(args.filter((a) => a.startsWith('-')).flatMap((a) => (a.startsWith('--') ? [a] : a.slice(1).split('').map((x) => '-' + x))));
-    const k = flags.has('-k') || flags.has('--insecure'), head = flags.has('-I') || flags.has('--head'), verbose = flags.has('-v') || flags.has('--verbose'), follow = flags.has('-L') || flags.has('--location');
-    const url = args.find((a) => !a.startsWith('-'));
-    if (!url) { print('用法：curl [-k] [-I] [-v] [-L] [--connect-timeout 秒] http(s)://<主機>[:埠]/', 'warn'); return; }
-    const one = async (u, hop) => {
-      const https = /^https:\/\//i.test(u); // 和真的 curl 一樣：沒寫 https:// 就是 HTTP
-      let host = u.replace(/^https?:\/\//i, '').replace(/\/.*$/, ''), port = https ? 443 : 80;
-      const m = host.match(/^(.*):(\d+)$/);
-      if (m) { host = m[1]; port = +m[2]; }
-      // Docker 主機自己連自己：看發佈的連接埠
-      if (/^(localhost|127\.0\.0\.1)$/i.test(host)) {
-        const dk = dev.docker ? dockerDeliver(dev, { proto: 'tcp', dport: port, src: 0x7f000001 }, true) : null;
-        if (dk && dk.ok) { print('HTTP/1.1 200 OK', 'ok'); print(`Server: ${dk.ctr.image.split(':')[0] === 'nginx' ? 'nginx/1.27.3' : dk.ctr.image}`, 'pre'); print(`（${dk.text}）`, 'hint'); }
-        else if (dk && dk.reset) { print('curl: (56) Recv failure: Connection reset by peer', 'bad'); print('  ↳ ' + dk.reason, 'hint'); }
-        else if (dk) { print(`curl: (7) Failed to connect to ${host} port ${port} after 0 ms: Couldn't connect to server`, 'bad'); print('  ↳ Connection refused（curl 不印原因，加 -v 才看得到）：' + dk.reason, 'hint'); }
-        else print(`curl: (7) Failed to connect to ${host} port ${port} after 0 ms: Couldn't connect to server`, 'bad');
-        return;
+    const P = parseCurl(args0);
+    for (const e of P.err) print(e, 'bad');
+    if (P.err.length) { setCode(2); return undefined; }
+    const o = P.o;
+    if (o.version) { CURL_VERSION.forEach((l) => print(l, 'pre')); return undefined; }
+    if (o.help || o.manual) { CURL_HELP.forEach((l) => print(l, 'pre')); return undefined; }
+    if (P.skipped.length) print(`  ↳ 這個模擬的 curl 沒有做 ${P.skipped.join('、')}：照沒有${P.skipped.length > 1 ? '這些' : '這個'}選項執行`, 'hint');
+    const method0 = o.method ? o.method.toUpperCase() : o.head ? 'HEAD' : o.data.length && !o.get ? 'POST' : 'GET';
+    const now = () => SIM_EPOCH + (st().clock || 0) * 1000;
+    for (let i = 0; i < P.urls.length; i++) {
+      let u = P.urls[i];
+      if (o.get && o.data.length) u += (u.includes('?') ? '&' : '?') + o.data.join('&');
+      const r = await curlOne(u, o, { method: method0, out: i === 0 ? o.out : null, secs: P.secs, by: P.by, now });
+      if (r === false) return false;
+    }
+    return undefined;
+  }
+
+  /** 一個網址：連線、送出要求、照選項把回應印出來或存起來；跟著轉址（-L）的時候自己再呼叫一次 */
+  async function curlOne(u0, o, ctx0, hop = 0, acc = { redirs: 0, t: 0 }) {
+    const U = parseUrl(u0), verbose = !!o.verbose;
+    const ecode = () => (tap && tap.code) || 0;
+    const toFile = !!(ctx0.out && ctx0.out !== '-') || !!o.remoteName, toTty = !piped() && !toFile;
+    const meterOn = !o.silent && !o.noMeter && !toTty;
+    // -w：不管成功失敗，傳輸結束都印（連不上的話 http_code 是 000）
+    const zero = () => { if (meterOn && !acc.line) { acc.line = true; curlMeter(0, acc.t, o.bar, false).forEach((l) => print(l, 'pre')); } };
+    const done = (v = {}) => {
+      zero();
+      if (o.writeOut == null) return undefined;
+      const w = writeOut(o.writeOut, { exitcode: ecode(), url: u0, url_effective: U.url || u0, method: ctx0.method, scheme: U.scheme, host: U.host, path: U.path, time_total: acc.t, ...v });
+      w.err.forEach((l) => print(l, 'bad'));
+      w.out.forEach((l) => print(l, 'pre'));
+      return undefined;
+    };
+    if (U.err) { print(`curl: (${U.err}) ${U.msg}`, 'bad'); return done(); }
+    // -O：檔名是網址最後一段；網址以 / 結尾就沒有檔名（連線之前就失敗）
+    if (o.remoteName && !(ctx0.out && ctx0.out !== '-') && !U.path.replace(/\?.*$/, '').split('/').pop()) { print('curl: Remote file name has no length!', 'bad'); setCode(23); return o.writeOut == null ? undefined : done(); }
+    // 進度表：傳輸一開始就印標頭；之後失敗的話，錯誤訊息之前留下 0 的那一行
+    if (meterOn && !acc.head) { acc.head = true; meterHead(o.bar).forEach((l) => print(l, 'pre')); if (tap) tap.beforeErr = zero; }
+    const { host, port, https } = U, isName = parseIp(host) == null && parseIp6(host) == null;
+    const shownHost = U.v6lit ? `[${host}]` : host;
+    let x = null, res = null, r = null, w = { waited: 0 };
+    // ── 連線 ──
+    if (/^(localhost|127\.\d+\.\d+\.\d+|::1)$/i.test(host)) {
+      // 自己連自己（loopback）：Docker 發佈的埠（docker-proxy 收下）、或這台自己在聽的服務。
+      // localhost 有兩個位址，curl 先試 ::1；docker-proxy 只聽 IPv4（docker ps 上是 0.0.0.0:埠），主機自己的服務兩種都聽
+      const dk = dev.docker ? dockerDeliver(dev, { proto: 'tcp', dport: port, src: 0x7f000001 }, true) : null;
+      const own = !dk && (dev.services || []).find((s) => s.proto === 'tcp' && +s.port === port);
+      const up4 = !!((dk && (dk.ok || dk.reset)) || own), up6 = !!own, v4lo = host === '::1' ? null : host === 'localhost' ? '127.0.0.1' : host;
+      const lport = () => 32768 + ((port * 7919 + acc.redirs * 131 + (st().clock || 0)) % 28000);
+      if (verbose && host === 'localhost') { print(`* Host localhost:${port} was resolved.`, 'dim'); print('* IPv6: ::1', 'dim'); print('* IPv4: 127.0.0.1', 'dim'); }
+      let via = null;
+      if (host === 'localhost' || host === '::1') {
+        if (verbose) print(`*   Trying [::1]:${port}...`, 'dim');
+        if (up6) via = '::1';
+        else if (verbose) print(`* connect to ::1 port ${port} from ::1 port ${lport()} failed: Connection refused`, 'dim');
       }
-      let r, res, spec;
-      if (parseIp(host) == null && st().v6) {
+      if (!via && v4lo) {
+        if (verbose) print(`*   Trying ${v4lo}:${port}...`, 'dim');
+        if (up4) via = v4lo;
+        else if (verbose) print(`* connect to ${v4lo} port ${port} from 127.0.0.1 port ${lport()} failed: Connection refused`, 'dim');
+      }
+      if (!via) {
+        print(`curl: (7) Failed to connect to ${host} port ${port} after 0 ms: Couldn't connect to server`, 'bad');
+        if (dk && host === '::1' && (dk.ok || dk.reset)) print(`  ↳ Connection refused：docker-proxy 只聽 IPv4（docker ps 上是 ${((dk.ctr && dk.ctr.publish.find((p) => p.host === port)) || { hostIp: '0.0.0.0' }).hostIp}:${port}），::1 連不到；改用 127.0.0.1 或 localhost（curl 會再試 IPv4）`, 'hint');
+        else if (dk) print('  ↳ Connection refused（curl 不印原因，加 -v 才看得到）：' + dk.reason, 'hint');
+        else {
+          // 容器裡有程式在聽這個埠，可是沒有發佈到主機：主機的 localhost 上沒有人收
+          const inner = dev.docker && (dev.docker.containers || []).find((c) => c.state === 'running' && imagePorts(c.image).includes(port));
+          print(inner ? `  ↳ Connection refused：容器 ${inner.name}（${imageBase(inner.image)}）在容器裡聽 ${port}，但是沒有發佈到主機（docker ps 的 PORTS 沒有 …:${port}->）。要從主機連就 docker run -p ${port}:${port}`
+            : `  ↳ Connection refused：這台自己沒有程式在聽 TCP/${port}（ss -ltn 看得到在聽哪些埠）`, 'hint');
+        }
+        return done({ remote_ip: host === '::1' ? '::1' : v4lo || '', remote_port: port });
+      }
+      if (verbose) print(`* Connected to ${host} (${via}) port ${port}`, 'dim');
+      if (dk && dk.reset) x = { kind: 'reset', reason: dk.reason };
+      else if (dk) x = { kind: 'ctr', image: dk.ctr.image, note: `（${dk.text}）` };
+      else { const web = dev.web || {}; x = { kind: 'web', server: web.server, title: web.title || dev.name, name: dev.name, status: web.status, redirect: web.redirect, srv: dev, hsts: !!web.cert }; }
+      r = { lo: via };
+      res = { ok: true, hops: [] };
+    } else {
+      let spec;
+      if (!isName && parseIp6(host) != null) {
+        // 網址裡直接寫 IPv6 位址（http://[2001:db8::10]/）
+        const d6 = parseIp6(host);
+        spec = { proto: 'tcp', dport: port };
+        res = transact6(st(), dev.id, d6, spec);
+        r = { ip6: d6 };
+        app.showTrace(`${dev.name}> curl ${u0}`, res.log, res.hops, res);
+      } else if (isName && st().v6 && !o.v4) {
         // 雙協定：先試 IPv6，連不上就改用 IPv4（Happy Eyeballs）
         const ds = dualStack(st(), dev.id, host, { proto: 'tcp', dport: port, happy: true });
-        if (!ds.res) { print(`curl: (6) Could not resolve host: ${host}`, 'bad'); print('  ↳ ' + ds.reason, 'hint'); app.showTrace(`${dev.name}> curl ${u}`, ds.log, ds.hops, ds); return; }
+        if (!ds.res) { print(`curl: (6) Could not resolve host: ${host}`, 'bad'); print('  ↳ ' + ds.reason, 'hint'); app.showTrace(`${dev.name}> curl ${u0}`, ds.log, ds.hops, ds); return done(); }
         res = ds.res;
-        r = { ip: ds.family === 4 ? ds.ip : null, ip6: ds.family === 6 ? ds.ip6 : null };
+        r = { ip: ds.family === 4 ? ds.ip : null, ip6: ds.family === 6 ? ds.ip6 : null, v4: ds.ip, v6: ds.ip6 };
         spec = ds.family === 6 ? { proto: 'tcp', dport: port } : { proto: 'tcp', dst: ds.ip, dport: port };
-        app.showTrace(`${dev.name}> curl ${u}`, ds.log, ds.hops, res);
-        if (ds.fallback && verbose) print(`*   Trying [${fmtIp6(ds.ip6)}]:${port}...`, 'dim'), print('* Happy Eyeballs timeout，改試 IPv4', 'dim');
+        app.showTrace(`${dev.name}> curl ${u0}`, ds.log, ds.hops, res);
+        if (verbose) { print(`* Host ${host}:${port} was resolved.`, 'dim'); print(`* IPv6: ${ds.ip6 != null ? fmtIp6(ds.ip6) : '(none)'}`, 'dim'); print(`* IPv4: ${ds.ip != null ? fmtIp(ds.ip) : '(none)'}`, 'dim'); }
+        if (ds.fallback && verbose) { print(`*   Trying [${fmtIp6(ds.ip6)}]:${port}...`, 'dim'); }
         if (ds.fallback) print(`（Happy Eyeballs：先試 IPv6 [${fmtIp6(ds.ip6)}] 沒有回應：${ds.fallback}。250 毫秒後改用 IPv4${res.ok ? ' 才連上，所以感覺「卡一下」' : ''}）`, 'hint');
       } else {
         r = resolve(host);
-        if (!r.ok) { print(`curl: (6) Could not resolve host: ${host}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
-        spec = { proto: 'tcp', dst: r.ip, dport: port, ...(parseIp(host) == null ? { host } : {}) };
+        if (!r.ok) { print(`curl: (6) Could not resolve host: ${host}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return done(); }
+        if (verbose && isName) { print(`* Host ${host}:${port} was resolved.`, 'dim'); print('* IPv6: (none)', 'dim'); print(`* IPv4: ${fmtIp(r.ip)}`, 'dim'); }
+        spec = { proto: 'tcp', dst: r.ip, dport: port, ...(isName ? { host } : {}) };
         res = transact(st(), dev.id, spec);
-        app.showTrace(`${dev.name}> curl ${u}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
+        app.showTrace(`${dev.name}> curl ${u0}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
       }
       const v6 = r.ip6 != null, shown = v6 ? fmtIp6(r.ip6) : fmtIp(r.ip);
       if (verbose) print(`*   Trying ${v6 ? `[${shown}]` : shown}:${port}...`, 'dim');
       // SYN 沒有回答：curl 沒有自己的期限，就這樣等核心重送到放棄（兩種協定都卡住的話，這裡只重送最後試的那一種）
-      const w = await waitConn(res, { v6, dst: r.ip6, spec, timeout: co.secs, by: co.by, opt: `curl --connect-timeout 3 ${u}`, title: `${dev.name}> curl ${u}` });
+      w = await waitConn(res, { v6, dst: r.ip6, spec, timeout: ctx0.secs, by: ctx0.by, opt: `curl --connect-timeout 3 ${u0}`, title: `${dev.name}> curl ${u0}` });
       if (w.aborted) return false;
       res = w.res;
+      acc.t += w.waited || 0;
       // FortiGate 的網頁過濾：HTTP 收到一頁封鎖頁面，HTTPS（沒有解密）只能把連線重設
       if (!res.ok && res.wfBlock) {
-        if (res.wfBlock.http) { print('HTTP/1.1 403 Forbidden', 'bad'); print('<h1>Web Page Blocked!</h1>', 'pre'); print(`<p>The page you have requested has been blocked because the URL is categorized as ${FG_CATS[res.wfBlock.cat] || 'Unrated'}.</p>`, 'pre'); }
-        else print('curl: (35) Recv failure: Connection reset by peer', 'bad');
-        print('  ↳ ' + res.reason, 'hint');
-        return;
-      }
-      if (!res.ok && res.phase === 'data') {
+        if (!res.wfBlock.http) { print('curl: (35) Recv failure: Connection reset by peer', 'bad'); print('  ↳ ' + res.reason, 'hint'); return done(); }
+        x = { kind: 'block', reason: res.reason, cat: res.wfBlock.cat };
+      } else if (!res.ok && res.phase === 'data') {
         // 連線建立了、要求也送出去了，但是伺服器回的大封包一直過不來：curl 就這樣等下去（這裡等 30 秒）
+        if (verbose) print(`* Connected to ${host} (${shown}) port ${port}`, 'dim');
         print('curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received', 'bad');
         print('  ↳ TCP 連線有建立起來（SYN、SYN-ACK、ACK 都很小），卡住的是後面裝滿的資料封包', 'hint');
         print('  ↳ ' + res.reason, 'hint');
-        return;
+        acc.t += 30;
+        return done();
+      } else if (!res.ok) {
+        // 連線建立之後被重設是 (56)；收到 RST 或 ICMP 錯誤訊息是 (7)；什麼都沒收到、等到逾時是 (28)
+        curlFail(res, w, { host, shown, port, v6, verbose });
+        return done({ remote_ip: shown, remote_port: port });
       }
-      // 連線建立之後被重設是 (56)；收到 RST 或 ICMP 錯誤訊息是 (7)；什麼都沒收到、等到逾時是 (28)
-      if (!res.ok) { curlFail(res, w, { host, shown, port, v6, verbose }); return; }
-      const srv = st().devices[res.responder], web = (srv && srv.web) || {};
       if (verbose) print(`* Connected to ${host} (${shown}) port ${port}`, 'dim');
-      // 協定和連接埠對不上：明文的 HTTP 送到 443、TLS 送到 80
-      if (!https && port === 443) { print('HTTP/1.1 400 Bad Request', 'warn'); print('<center>The plain HTTP request was sent to HTTPS port</center>', 'pre'); print('  ↳ 443 是 HTTPS：網址要寫 https://', 'hint'); return; }
-      if (https && port === 80) { print('curl: (35) OpenSSL/3.0.13: error:0A00010B:SSL routines::wrong version number', 'bad'); print('  ↳ 80 是明文的 HTTP：要用 https:// 就連 443，或把網址改成 http://', 'hint'); return; }
-      if (https) {
-        const t = tlsCheck(st(), dev, srv, host, res.deep && st().devices[res.deep.dev], { aia: false });
-        if (verbose && t.cert) {
-          print('* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384', 'dim');
-          print('* Server certificate:', 'dim');
-          print(`*  subject: CN=${t.cert.cn}`, 'dim');
-          print(`*  start date: ${fmtDate(t.cert.from)}`, 'dim');
-          print(`*  expire date: ${fmtDate(t.cert.to)}`, 'dim');
-          print(`*  subjectAltName: ${(t.cert.san || [t.cert.cn]).map((n) => 'DNS:' + n).join(', ')}`, 'dim');
-          print(`*  issuer: CN=${certSelf(t.cert) ? t.cert.cn : t.cert.issuer}`, 'dim');
-        }
-        if (!t.ok && !k) {
-          print(`curl: (${t.code}) ${t.msg}`, 'bad');
-          if (t.code === 60) print('More details here: https://curl.se/docs/sslcerts.html', 'dim');
-          print('  ↳ ' + t.why, 'hint');
-          return;
-        }
-        if (!t.ok) print(`（-k：略過憑證檢查。真正的問題還在：${t.why}）`, 'warn');
-      } else if (web.redirect && hop < 3) {
-        print('HTTP/1.1 301 Moved Permanently', 'ok');
-        print(`Location: https://${host}/`, 'pre');
-        if (follow) { print(''); return one(`https://${host}/`, hop + 1); } print('（網站把 HTTP 轉到 HTTPS：加 -L 會跟著轉過去）', 'hint');
-        return;
+      const dsrv = st().devices[res.responder];
+      const dk2 = !x && dsrv && dsrv.docker ? dockerDeliver(dsrv, { proto: 'tcp', dport: port, src: r.ip || 0 }) : null;
+      if (dk2 && dk2.ok) x = { kind: 'ctr', image: dk2.ctr.image };
+      if (!x) {
+        const srv = dsrv, web = (srv && srv.web) || {};
+        x = { kind: srv && srv.kind === 'internet' ? 'internet' : 'web', server: web.server, title: web.title || (srv && srv.name) || host, name: (srv && srv.name) || host, status: web.status, redirect: web.redirect, srv, hsts: !!web.cert };
       }
-      const hs = httpStatus(srv);
-      print(hs.line, hs.code >= 400 ? 'bad' : 'ok');
-      if (head || verbose) { print(`Server: ${srv.kind === 'internet' ? 'ECAcc (sec/96EE)' : web.server || 'nginx'}`, 'pre'); print('Content-Type: text/html; charset=UTF-8', 'pre'); if (https) print('Strict-Transport-Security: max-age=31536000', 'pre'); }
-      if (!head) print(`<title>${hs.code >= 400 ? hs.code + ' ' + hs.text : srv.kind === 'internet' ? 'Example Domain' : web.title || srv.name}</title>`, 'pre');
+    }
+    const v6 = r.lo ? r.lo.includes(':') : r.ip6 != null, remoteIp = r.lo || (v6 ? fmtIp6(r.ip6) : fmtIp(r.ip));
+    const speaks = x.kind === 'ctr' ? ctrSpeaks(x.image) : 'http';
+    // ── 協定和連接埠對不上：明文的 HTTP 送到 443（nginx 回 400）、TLS 送到 80 ──
+    let plain443 = false;
+    if (!https && port === 443 && x.kind !== 'block' && x.kind !== 'ctr' && x.kind !== 'reset') plain443 = true;
+    if (https && x.kind === 'ctr' && speaks !== 'https') {
+      // TLS 送到不講 TLS 的程式：nginx 回的明文錯誤頁、MySQL 的問候封包都不是 TLS 的格式；PostgreSQL 直接關掉連線
+      if (verbose) ['* ALPN: curl offers h2,http/1.1', '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs'].forEach((l) => print(l, 'dim'));
+      print(speaks === 'postgres' ? `curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to ${host}:${port} ` : 'curl: (35) OpenSSL/3.0.13: error:0A00010B:SSL routines::wrong version number', 'bad');
+      print(`  ↳ 容器 ${x.image} 在 ${port} 講的不是 TLS：${speaks === 'http' ? '要用 http://' : '它根本不是網頁伺服器'}`, 'hint');
+      return done({ remote_ip: remoteIp, remote_port: port });
+    }
+    if (https && port === 80 && x.kind !== 'ctr') { print('curl: (35) OpenSSL/3.0.13: error:0A00010B:SSL routines::wrong version number', 'bad'); print('  ↳ 80 是明文的 HTTP：要用 https:// 就連 443，或把網址改成 http://', 'hint'); return done({ remote_ip: remoteIp, remote_port: port }); }
+    // ── TLS：交握、驗證憑證（-k 略過） ──
+    if (https && x.kind === 'ctr') {
+      // Portainer 第一次啟動自己產生的憑證：自己簽給自己，系統的 CA 清單裡沒有它
+      if (verbose) ['* ALPN: curl offers h2,http/1.1', '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs', '* TLSv1.3 (IN), TLS handshake, Server hello (2):', '* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):', '* TLSv1.3 (IN), TLS handshake, Certificate (11):'].forEach((l) => print(l, 'dim'));
+      if (!o.insecure) {
+        if (verbose) ['* TLSv1.3 (OUT), TLS alert, unknown CA (560):', '* SSL certificate problem: self-signed certificate', '* Closing connection'].forEach((l) => print(l, 'dim'));
+        print('curl: (60) SSL certificate problem: self-signed certificate', 'bad');
+        print('More details here: https://curl.se/docs/sslcerts.html', 'dim'); print('', 'dim'); ['curl failed to verify the legitimacy of the server and therefore could not', 'establish a secure connection to it. To learn more about this situation and', 'how to fix it, please visit the web page mentioned above.'].forEach((l) => print(l, 'dim'));
+        print('  ↳ Portainer 第一次啟動時自己產生的憑證（自己簽的）：瀏覽器也會警告。測試用 -k 略過，正式的做法是換成公司 CA 簽的憑證', 'hint');
+        return done({ remote_ip: remoteIp, remote_port: port });
+      }
+      if (verbose) ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):', '* SSL connection using TLSv1.3 / TLS_AES_128_GCM_SHA256 / X25519 / RSASSA-PSS', '* ALPN: server accepted h2', '* Server certificate:', '*  subject: O=Portainer.io; CN=localhost', `*  start date: ${asn1Date(ctx0.now() - 86400000 * 40)}`, `*  expire date: ${asn1Date(ctx0.now() + 86400000 * 325)}`, '*  issuer: O=Portainer.io; CN=localhost', '*  SSL certificate verify result: self-signed certificate (18), continuing anyway.'].forEach((l) => print(l, 'dim'));
+      acc.t += 0.004;
+    }
+    if (https && x.kind !== 'docker' && x.kind !== 'ctr' && x.kind !== 'reset' && x.srv !== undefined) {
+      const t = tlsCheck(st(), dev, x.srv, host, res.deep && st().devices[res.deep.dev], { aia: false });
+      if (verbose) {
+        ['* ALPN: curl offers h2,http/1.1', '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs', '* TLSv1.3 (IN), TLS handshake, Server hello (2):',
+          '* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):', '* TLSv1.3 (IN), TLS handshake, Certificate (11):'].forEach((l) => print(l, 'dim'));
+      }
+      if (!t.ok && !o.insecure) {
+        if (verbose && /no alternative/.test(t.msg) && t.cert) {
+          // 憑證鏈本身沒問題、交握完成了，curl 才比對名稱：先印出憑證的內容，比對不到就關掉連線
+          ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):',
+            '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS', '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: CN=${t.cert.cn}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
+            `*  subjectAltName does not match ${host}`, `* ${t.msg}`, '* Closing connection'].forEach((l) => print(l, 'dim'));
+        } else if (verbose) {
+          // 憑證鏈驗證失敗（過期、不認得的 CA、自簽）：OpenSSL 在交握中途就送出 alert
+          print(`* TLSv1.3 (OUT), TLS alert, ${/expired/.test(t.msg) ? 'certificate expired (557)' : /revoked/.test(t.msg) ? 'certificate revoked (556)' : 'unknown CA (560)'}:`, 'dim'); print(`* ${t.msg}`, 'dim'); print('* Closing connection', 'dim');
+        }
+        print(`curl: (${t.code}) ${t.msg}`, 'bad');
+        if (t.code === 60) { print('More details here: https://curl.se/docs/sslcerts.html', 'dim'); print('', 'dim'); ['curl failed to verify the legitimacy of the server and therefore could not', 'establish a secure connection to it. To learn more about this situation and', 'how to fix it, please visit the web page mentioned above.'].forEach((l) => print(l, 'dim')); }
+        print('  ↳ ' + t.why, 'hint');
+        return done({ remote_ip: remoteIp, remote_port: port });
+      }
+      if (verbose && t.cert) {
+        const X509 = /expired/.test(t.msg || '') ? 'certificate has expired (10)' : /self-signed certificate in/.test(t.msg || '') ? 'self-signed certificate in certificate chain (19)' : /self-signed/.test(t.msg || '') ? 'self-signed certificate (18)' : /revoked/.test(t.msg || '') ? 'certificate revoked (23)' : 'unable to get local issuer certificate (20)';
+        ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):',
+          '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS', '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: CN=${t.cert.cn}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
+          ...((t.cert.san || [t.cert.cn]).some((n) => n.toLowerCase() === host) ? [`*  subjectAltName: host "${host}" matched cert's "${host}"`] : []), `*  issuer: CN=${certSelf(t.cert) ? t.cert.cn : t.cert.issuer}`,
+          t.ok ? '*  SSL certificate verify ok.' : `*  SSL certificate verify result: ${X509}, continuing anyway.`].forEach((l) => print(l, 'dim'));
+      }
+      if (!t.ok) print(`（-k：略過憑證檢查。真正的問題還在：${t.why}）`, 'hint');
+      acc.t += 0.004;
+    }
+    // ── 要求 ──
+    const method = ctx0.method, path = U.path;
+    const custom = o.headers.map((hd) => hd.match(/^([^:\s]+):\s*(.*)$/)).filter(Boolean);
+    const has = (n) => custom.some((m) => m[1].toLowerCase() === n.toLowerCase());
+    const data = o.data.length && !o.get ? o.data.join('&') : null;
+    const req = [`${method} ${path} HTTP/1.1`,
+      ...(has('Host') ? [] : [`Host: ${shownHost}${(https ? port !== 443 : port !== 80) ? ':' + port : ''}`]),
+      ...(o.user ? [`Authorization: Basic ${btoa(unescape(encodeURIComponent(o.user.includes(':') ? o.user : o.user + ':')))}`] : []),
+      ...(has('User-Agent') ? [] : [`User-Agent: ${o.ua || CURL_UA}`]), ...(has('Accept') ? [] : ['Accept: */*']),
+      ...(o.compressed && !has('Accept-Encoding') ? ['Accept-Encoding: deflate, gzip, br, zstd'] : []), ...(o.referer ? [`Referer: ${o.referer}`] : []),
+      ...custom.filter((m) => m[2] !== '').map((m) => `${m[1]}: ${m[2]}`),
+      ...(data != null ? [`Content-Length: ${new TextEncoder().encode(data).length}`, ...(has('Content-Type') ? [] : ['Content-Type: application/x-www-form-urlencoded'])] : [])];
+    if (verbose) { req.forEach((l) => print('> ' + l, 'dim')); print('> ', 'dim'); }
+    // ── 回應 ──
+    const rep = x.kind === 'block'
+      ? { code: 403, reason: 'Forbidden', headers: [['Content-Type', 'text/html'], ['Connection', 'close']], body: ['<html><body>', '<h1>Web Page Blocked!</h1>', `<p>The page you have requested has been blocked because the URL is categorized as ${FG_CATS[x.cat] || x.cat}.</p>`, '</body></html>'], location: null }
+      : plain443
+        ? (() => { const soft = serverSoft(x), b = ['<html>', '<head><title>400 The plain HTTP request was sent to HTTPS port</title></head>', '<body>', '<center><h1>400 Bad Request</h1></center>', '<center>The plain HTTP request was sent to HTTPS port</center>', `<hr><center>${soft.name}</center>`, '</body>', '</html>'];
+          return { code: 400, reason: 'Bad Request', headers: [['Server', soft.name], ['Date', httpDate(ctx0.now())], ['Content-Type', 'text/html'], ['Content-Length', String(b.reduce((a, l) => a + l.length + 1, 0))], ['Connection', 'close']], body: b, location: null }; })()
+        : x.kind === 'ctr' ? containerReply({ image: x.image, host: shownHost, port, path, https, method, now: ctx0.now() })
+          : x.kind === 'reset' ? { fail: { code: 56, msg: 'Recv failure: Connection reset by peer', v: 'Recv failure: Connection reset by peer', why: x.reason } }
+            : httpReply({ ...x, host: shownHost, port, path, https, method, now: ctx0.now() });
+    if (rep.fail) {
+      // 連上了、要求也送出去了，可是回來的不是 HTTP（或連線被關掉）
+      if (verbose) { print(`* ${rep.fail.v}`, 'dim'); print('* Closing connection', 'dim'); }
+      print(`curl: (${rep.fail.code}) ${rep.fail.msg}`, 'bad');
+      print('  ↳ ' + rep.fail.why, 'hint');
+      return done({ remote_ip: remoteIp, remote_port: port });
+    }
+    // 轉址的 Location 可以是相對的（Grafana 的 /login）：照目前的網址補成完整的
+    if (rep.location && !/^\w+:\/\//.test(rep.location)) rep.location = `${U.scheme}://${shownHost}${(https ? port !== 443 : port !== 80) ? ':' + port : ''}${rep.location.startsWith('/') ? '' : '/'}${rep.location}`;
+    const bytes = rep.body.reduce((a, l) => a + new TextEncoder().encode(l).length + 1, 0), heads = headLines(rep);
+    const hops = (res.hops || []).length, rtt = 0.0003 + 0.00025 * hops;
+    const t0 = acc.t + (isName ? 0.0021 : 0.00002), tConn = t0 + rtt, tApp = https ? tConn + 2 * rtt + 0.004 : 0, tPre = (tApp || tConn) + 0.00004, tStart = tPre + rtt + 0.0005;
+    const tTotal = tStart + (method === 'HEAD' ? 0 : bytes / 11.5e6);
+    acc.t = tTotal;
+    if (verbose) { heads.forEach((l) => print('< ' + l, 'dim')); }
+    const vars = {
+      code: rep.code, headers: rep.headers, remote_ip: remoteIp, remote_port: port, local_ip: '', local_port: res.sport || 0, size_download: method === 'HEAD' ? 0 : bytes, size_header: heads.reduce((a, l) => a + l.length + 2, 0),
+      size_request: req.reduce((a, l) => a + l.length + 2, 2), content_type: (rep.headers.find(([k]) => k === 'Content-Type') || [])[1] || '', num_headers: rep.headers.length, num_redirects: acc.redirs,
+      redirect_url: rep.location || '', time_namelookup: t0, time_connect: tConn, time_appconnect: tApp, time_pretransfer: tPre, time_starttransfer: tStart, time_total: tTotal, speed_download: bytes / Math.max(tTotal, 0.0001), https,
     };
-    return one(url, 0);
+    // -L：跟著 301 / 302 轉過去（前一個回應的內容不印；-I 的話每一個的標頭都印 —— curl -IL 看得到整串轉址）
+    if (rep.location && o.follow) {
+      if (o.include || method === 'HEAD') heads.forEach((l) => print(l, 'pre'));
+      if (acc.redirs >= (+o.maxRedirs >= 0 && o.maxRedirs != null ? +o.maxRedirs : MAX_REDIRS)) { print(`curl: (47) Maximum (${o.maxRedirs != null ? +o.maxRedirs : MAX_REDIRS}) redirects followed`, 'bad'); return done(vars); }
+      if (verbose) { if (method !== 'HEAD') print('* Ignoring the response-body', 'dim'); print(`* Connection #0 to host ${host} left intact`, 'dim'); print(`* Issue another request to this URL: '${rep.location}'`, 'dim'); }
+      acc.redirs++;
+      return curlOne(rep.location, o, ctx0, hop + 1, acc);
+    }
+    if (o.include || method === 'HEAD') heads.forEach((l) => print(l, 'pre'));
+    const failed = rep.code >= 400 && (o.fail || o.failBody);
+    if (method !== 'HEAD' && (!failed || o.failBody)) {
+      // 網頁本身：stdout（終端機或管線），或是存成檔案（-o / -O）
+      const name = ctx0.out && ctx0.out !== '-' ? ctx0.out : o.remoteName ? path.replace(/\?.*$/, '').split('/').pop() : null;
+      if (name && name !== '/dev/null') {
+        const e = xfer.writeText(name, rep.body, false);
+        if (e) { print(`Warning: Failed to open the file ${name}: ${e}`, 'bad'); print('curl: (23) Failure writing output to destination', 'bad'); return done(vars); }
+      } else if (!name) rep.body.forEach((l) => print(l, 'pre'));
+      if (meterOn && !acc.line) { acc.line = true; curlMeter(bytes, tTotal, o.bar).forEach((l) => print(l, 'pre')); }
+    }
+    if (failed) print(`curl: (22) The requested URL returned error: ${rep.code}`, 'bad');
+    if (verbose) print(`* Connection #0 to host ${host} left intact`, 'dim');
+    if (x.note) print(x.note, 'hint');
+    if (x.kind === 'block') print('  ↳ ' + x.reason, 'hint');
+    if (rep.location && !o.follow && !o.silent) print(x.redirect && !https ? `（網站把 HTTP 轉到 HTTPS（${rep.code} → ${rep.location}）：curl 不會自己跟過去，印出來的是轉址那一頁；加 -L 才會跟著轉，-I 看得到 Location）` : `（伺服器回 ${rep.code} ${rep.reason}，要你改去 ${rep.location}：curl 不會自己跟過去；加 -L 才會跟著轉）`, 'hint');
+    else if (rep.code >= 400 && !failed && !o.include && method !== 'HEAD' && x.kind !== 'block' && toTty && o.writeOut == null) print(`  ↳ 伺服器回 ${rep.code} ${rep.reason}：curl 照樣把內容（錯誤頁）印出來，結束狀態還是 0；-i 看得到狀態列，-f 讓它變成失敗（22）`, 'hint');
+    return done(vars);
   }
 
   input.addEventListener('keydown', (e) => {

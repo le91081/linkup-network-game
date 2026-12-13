@@ -554,6 +554,8 @@ export function isErrLine(prog, t, c) {
   const s = String(t ?? '');
   if (prog === 'wget' || prog === 'nc' || prog === 'netcat' || prog === 'ncat') return true;
   if (prog === 'curl' && /^[*<>{}] |^[*<>]$/.test(s)) return true;
+  // curl 的進度表（兩行標頭、數字那一行、-# 的進度條）
+  if (prog === 'curl' && (/^ {2}% Total {4}% Received|^ {33}Dload {2}Upload|^#{10,} +\d+\.\d%$/.test(s) || /^ *\d{1,3} +\S+ +\d{1,3} +\S+ +\d{1,3} +\S+ +\S+ +\S+ +(--:--:--|\d+:\d\d:\d\d) /.test(s))) return true;
   if (/^traceroute/.test(prog) && /^traceroute6? to /.test(s)) return true;
   if (/^debug\d: /.test(s)) return true;
   if (c !== 'bad' && c !== 'warn') return false;

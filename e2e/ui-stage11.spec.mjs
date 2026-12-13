@@ -73,13 +73,16 @@ test('容器：docker ps、連接埠對錯、只綁 127.0.0.1、重建之後連�
   expect(o).toContain('0.0.0.0:8080->8080/tcp, 80/tcp');
   o = await outOf(page, 'curl http://localhost:8080');
   expect(o).toContain('curl: (56) Recv failure: Connection reset by peer');
-  o = await outOf(page, 'curl http://localhost:3000');
-  expect(o).toContain('HTTP/1.1 200 OK');
+  o = await outOf(page, 'curl -i http://localhost:3000');
+  expect(o).toContain('HTTP/1.1 302 Found'); // Grafana：還沒登入先轉到 /login
+  expect(o).toContain('Location: /login');
+  o = await outOf(page, 'curl -sL http://localhost:3000');
+  expect(o).toContain('<title>Grafana</title>');
   o = await outOf(page, 'docker rm web');
   expect(o).toContain('You cannot remove a running container');
   o = await outOf(page, 'docker rm -f web', 'docker run -d --name web -p 8080:80 nginx');
   expect(o).toMatch(/^web$/m);
-  o = await outOf(page, 'curl http://localhost:8080');
+  o = await outOf(page, 'curl -i http://localhost:8080');
   expect(o).toContain('HTTP/1.1 200 OK');
   o = await outOf(page, 'docker port web');
   expect(o).toContain('80/tcp -> 0.0.0.0:8080');
@@ -99,7 +102,7 @@ test('容器：docker ps、連接埠對錯、只綁 127.0.0.1、重建之後連�
   // 同事的電腦：8080 通了，3000 還是只綁在 127.0.0.1
   await clickDevice(page, 'pc');
   await tab(page, '終端機');
-  o = await outOf(page, 'curl http://10.0.50.20:8080');
+  o = await outOf(page, 'curl -i http://10.0.50.20:8080');
   expect(o).toContain('HTTP/1.1 200 OK');
   o = await outOf(page, 'curl http://10.0.50.20:3000');
   expect(o).toMatch(/Connection refused/);
@@ -133,13 +136,13 @@ test('HTTPS：curl 的憑證錯誤、-k 與 -v、換憑證、匯入根憑證、�
   let o = await outOf(page, 'curl https://intranet.corp.local');
   expect(o).toContain('curl: (60) SSL certificate problem: certificate has expired');
   o = await outOf(page, 'curl -v https://portal.corp.local');
-  expect(o).toContain('*  subjectAltName: DNS:intranet.corp.local');
-  expect(o).toContain('*  issuer: CN=Corp Root CA');
+  expect(o).toContain('* TLSv1.3 (OUT), TLS alert, certificate expired (557):');
+  expect(o).toContain('* SSL certificate problem: certificate has expired');
   o = await outOf(page, 'curl -k https://intranet.corp.local');
-  expect(o).toContain('HTTP/1.1 200 OK');
+  expect(o).toContain('<title>員工入口網站</title>');
   expect(o).toContain('-k：略過憑證檢查');
   o = await outOf(page, 'curl http://intranet.corp.local');
-  expect(o).toContain('HTTP/1.1 301 Moved Permanently');
+  expect(o).toContain('<head><title>301 Moved Permanently</title></head>');
   o = await outOf(page, 'curl intranet.corp.local:443');
   expect(o).toContain('The plain HTTP request was sent to HTTPS port');
   expect(await scan(page, '#panel', 'HTTPS・PC-1 終端機')).toEqual([]);
@@ -163,7 +166,7 @@ test('HTTPS：curl 的憑證錯誤、-k 與 -v、換憑證、匯入根憑證、�
   await clickDevice(page, 'pc1');
   await tab(page, '終端機');
   o = await outOf(page, 'curl https://portal.corp.local');
-  expect(o).toContain('HTTP/1.1 200 OK');
+  expect(o).not.toContain('HTTP/1.1 200 OK'); // 沒有 -i：只印網頁本身
   expect(o).toContain('<title>員工入口網站</title>');
   // 新同事的筆電：不信任 Corp Root CA，把根憑證放進 /usr/local/share/ca-certificates/ 再 update-ca-certificates
   await clickDevice(page, 'byod');
@@ -179,7 +182,7 @@ test('HTTPS：curl 的憑證錯誤、-k 與 -v、換憑證、匯入根憑證、�
   o = await outOf(page, 'ls /etc/ssl/certs');
   expect(o).toContain('Corp_Root_CA.pem');
   o = await outOf(page, 'curl https://intranet.corp.local');
-  expect(o).toContain('HTTP/1.1 200 OK');
+  expect(o).toContain('<h1>員工入口網站</h1>');
   // 會議室電腦：時間在 2024 年；在網路設定分頁打開自動校時
   await clickDevice(page, 'meet');
   await tab(page, '終端機');
@@ -202,7 +205,7 @@ test('HTTPS：curl 的憑證錯誤、-k 與 -v、換憑證、匯入根憑證、�
   await expect(page.locator('#panel .card', { hasText: '憑證與時間' })).not.toContainText('自動校時關著');
   await tab(page, '終端機');
   o = await outOf(page, 'curl https://portal.corp.local');
-  expect(o).toContain('HTTP/1.1 200 OK');
+  expect(o).toContain('<title>員工入口網站</title>');
   // 按「測試」：五個目標全部通過（空白鍵快轉）
   await page.locator('#mission .m-foot .btn').click();
   await page.waitForFunction(() => window.linkup.running);

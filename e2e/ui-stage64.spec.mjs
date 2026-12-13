@@ -2338,3 +2338,55 @@ test('curl 在指令串裡：Ctrl+C 停掉卡住的連線（130）後面都不�
   await expect(lines.filter({ hasText: /^curl: \(6\) Could not resolve host: nosuch\.invalid$/ })).toHaveCount(1);
   await expect(lines.last()).toHaveText('rc=6');
 });
+
+test('curl 照 curl 8.5：預設只印網頁本身，-I 只要標頭、-o 存檔印進度表、-f 是 (22)、-w 印狀態碼；-L 跟著 301；Docker 的 Grafana 先轉到 /login', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out > *');
+  await typeCmd(page, 'curl http://www.example.com');
+  await expect(lines.filter({ hasText: /^ {4}<title>Example Domain<\/title>$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^HTTP\/1\.1 / })).toHaveCount(0);
+  await typeCmd(page, 'clear', 'curl -I http://www.example.com');
+  await expect(lines.filter({ hasText: /^HTTP\/1\.1 200 OK$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Content-Length: 338$/ })).toHaveCount(1);
+  await expect(out(page)).not.toContainText('Example Domain');
+  // 存成檔案：stdout 不是終端機，stderr 印進度表；接在管線裡的也是
+  await typeCmd(page, 'clear', 'curl -o page.html http://www.example.com && wc -l page.html');
+  await expect(lines.filter({ hasText: /^ {2}% Total {4}% Received % Xferd/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^100 {3}338 {2}100 {3}338 {4}0 {5}0 / })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('15 page.html');
+  await typeCmd(page, 'clear', 'curl http://www.example.com 2>/dev/null | grep -c Example');
+  await expect(lines.last()).toHaveText('2');
+  await expect(lines.filter({ hasText: /% Total/ })).toHaveCount(0);
+  // 錯誤的狀態碼：curl 照樣印錯誤頁、結束狀態 0；-f 才是 (22)；-w 只印狀態碼
+  await typeCmd(page, 'clear', 'curl -f http://www.example.com/nope; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^curl: \(22\) The requested URL returned error: 404$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=22');
+  await typeCmd(page, 'clear', 'curl -s -o /dev/null -w "%{http_code} %{remote_ip}\\n" http://www.example.com/nope');
+  await expect(lines.last()).toHaveText('404 93.184.216.34');
+  await typeCmd(page, 'clear', 'curl -s -w "%{http_code}\\n" http://nosuch.invalid');
+  await expect(lines.last()).toHaveText('000');
+  await typeCmd(page, 'clear', 'curl -v -o /dev/null http://www.example.com');
+  await expect(out(page)).toContainText('* Host www.example.com:80 was resolved.');
+  await expect(lines.filter({ hasText: /^> GET \/ HTTP\/1\.1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^> User-Agent: curl\/8\.5\.0$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^< HTTP\/1\.1 200 OK$/ })).toHaveCount(1);
+  await expect(out(page)).toContainText('* Connection #0 to host www.example.com left intact');
+  // HTTP 轉 HTTPS：-I 看得到 Location，-IL 每一站的標頭都印
+  await open(page, 'l74');
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'curl -kIL http://intranet.corp.local');
+  await expect(lines.filter({ hasText: /^HTTP\/1\.1 301 Moved Permanently$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Location: https:\/\/intranet\.corp\.local\/$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^HTTP\/1\.1 200 OK$/ })).toHaveCount(1);
+  // Docker：Grafana 還沒登入先 302 到 /login（相對的網址），-L 跟過去；MySQL 不講 HTTP
+  await open(page, 'l73');
+  await pick(page, 'dk', '終端機');
+  await typeCmd(page, 'curl -sL -w "%{num_redirects} %{url_effective}\\n" localhost:3000 | tail -1');
+  await expect(lines.filter({ hasText: /^1 http:\/\/localhost:3000\/login$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'docker run -d --name db2 -p 13306:3306 mysql', 'clear', 'curl localhost:13306; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^curl: \(1\) Received HTTP\/0\.9 when not allowed$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=1');
+  expect(await scan(page, '#panel', 'Docker・curl')).toEqual([]);
+});
