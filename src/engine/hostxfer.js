@@ -1,6 +1,6 @@
 // 主機（Linux）的檔案傳輸用戶端：scp、sftp（走 SSH，TCP 22）與 tftp（UDP 69），以及家目錄裡的檔案。
 //
-// 主機：d.home = { 路徑: { size, md5, kind, lines?, img?, t } } —— 路徑相對於家目錄（r1.cfg、Downloads/r1.cfg）
+// 主機：d.home = { 路徑: { size, md5, kind, lines?, img?, t } } —— 路徑相對於家目錄（r1.cfg、Downloads/r1.cfg）；/tmp 底下的用絕對路徑當鍵（/tmp/out.txt）
 // 對象：放檔案的伺服器（engine/files.js 的 d.files、d.ftpUsers；伺服器角色開了 SCP / SFTP 或 TFTP）；
 //       開了 ip scp server enable 的 Cisco IOS（只會舊的 SCP 協定：OpenSSH 9 之後的 scp 要加 -O，沒有 SFTP）；
 //       Nexus（feature scp-server 是舊的 SCP 協定，feature sftp-server 是 SFTP）
@@ -22,7 +22,10 @@ const two = (n) => String(n).padStart(2, '0');
 export const HOME_DIRS = ['Desktop', 'Documents', 'Downloads'];
 /** 藏起來的目錄（ls 要加 -a 才看得到）：~/.ssh 放 SSH 的金鑰和 known_hosts（engine/sshkeys.js） */
 export const HIDDEN_DIRS = ['.ssh'];
-const FIXED_DIRS = new Set([...HOME_DIRS, ...HIDDEN_DIRS]);
+/** /tmp：大家都能寫的暫存目錄（drwxrwxrwt root root）。裡面的東西用絕對路徑當鍵（/tmp/a.txt、/tmp/run/log），和家目錄的鍵（相對路徑）分得開 */
+export const TMP = '/tmp';
+export const isTmp = (key) => key === TMP || String(key).startsWith(TMP + '/');
+const FIXED_DIRS = new Set([...HOME_DIRS, ...HIDDEN_DIRS, TMP]);
 /** 本來就有的目錄（刪不掉、搬不走） */
 export const isFixedDir = (path) => FIXED_DIRS.has(path);
 /** 家目錄裡所有的目錄（相對於家目錄的路徑）：本來就有的那幾個，加上 mkdir、scp -r 做出來的（d.homeDirs = { 路徑: 建立的時間 }） */
@@ -36,6 +39,7 @@ export const homeFiles = (d) => ({ ...BUILTIN, ...(d.home || {}) });
 /**
  * 使用者打的本機路徑指的是家目錄裡的什麼。o = { cwd（現在所在的目錄，相對於家目錄；'' 是家目錄）, dirs（homeDirSet(d)：有哪些目錄） }；
  * 沒有給 o 就是從家目錄算、只有本來就有的那幾個目錄。. 與 .. 會算掉；走到家目錄的上面、/etc 之類別的地方都算家目錄以外。
+ * /tmp 和它底下的也可以（鍵是絕對路徑：/tmp、/tmp/a.txt；cwd 也可以是 /tmp 底下的目錄），從 /tmp 走到 / 或別的地方算家目錄以外。
  * 回傳 { ok, dir（所在的目錄，'' 是家目錄）, name（'' 代表指的是目錄本身）, key（d.home 的鍵；目錄是 ''） }
  * 或 { ok: false, why: 'outside'（家目錄以外）| 'nodir'（上層沒有這個目錄） }
  */
@@ -46,14 +50,25 @@ export function homePath(user, p, o) {
   if (s === '~' || s === abs || s === abs + '/') { s = ''; base = ''; }
   else if (s.startsWith('~/')) { s = s.slice(2); base = ''; }
   else if (s.startsWith(abs + '/')) { s = s.slice(abs.length + 1); base = ''; }
+  else if (s === TMP || s.startsWith(TMP + '/')) base = '/';
   else if (s.startsWith('/')) return { ok: false, why: 'outside' };
-  const parts = walkPath(base, s);
-  if (!parts) return { ok: false, why: 'outside' };
-  const full = parts.join('/');
+  const full = walkKey(base, s);
+  if (full == null) return { ok: false, why: 'outside' };
+  const parts = full ? [full] : [];
   if (!parts.length || dirs.has(full)) return { ok: true, dir: full, name: '', key: '' };
   const parent = parentOf(full);
   if ((parent && !dirs.has(parent)) || slash) return { ok: false, why: 'nodir' };
   return { ok: true, dir: parent, name: baseOf(full), key: full };
+}
+/**
+ * 從 base（家目錄裡的目錄：相對路徑，或 /tmp 底下的絕對路徑；'/' 是從根開始）走 p → 鍵（家目錄本身是 ''）；
+ * 走到家目錄的上面、從 /tmp 走到 /tmp 以外回傳 null
+ */
+export function walkKey(base, p) {
+  const b = String(base ?? ''), parts = walkPath(b === '/' ? '' : b, p);
+  if (!parts) return null;
+  if (!b.startsWith('/')) return parts.join('/');
+  return parts[0] === TMP.slice(1) ? '/' + parts.join('/') : null;
 }
 /** 把一個檔案放進家目錄（蓋掉同名的） */
 /** 放進家目錄。t：檔案的時間（預設是現在；tnftp 的 preserve 照伺服器上的時間） */
@@ -66,6 +81,7 @@ export function homePut(state, d, key, file, t) {
  */
 export function homeMkdir(state, d, path, parents = false) {
   const dirs = homeDirSet(d), files = homeFiles(d), parts = String(path).split('/').filter(Boolean), made = [];
+  if (String(path).startsWith('/') && parts.length) parts[0] = '/' + parts[0]; // /tmp 底下：鍵是絕對路徑
   if (!parts.length) return { ok: false, err: 'exists', at: '' };
   for (let k = 1; k <= parts.length; k++) {
     const cur = parts.slice(0, k).join('/'), last = k === parts.length;
@@ -91,7 +107,8 @@ export function homeRmTree(d, path) {
 export { dirStamp };
 /** 家目錄的某個目錄裡有什麼：{ dirs: [名稱], files: [名稱] }（只看這一層）；homeTree 是底下每一層 */
 export const homeKids = (d, dir, files) => childrenOf(files || homeFiles(d), homeDirSet(d), dir);
-export const homeTree = (d, dir, files) => treeOf(files || homeFiles(d), homeDirSet(d), dir);
+/** 家目錄本身（dir 是 ''）底下的不包括 /tmp 的東西（它們的鍵也在同一張表裡） */
+export const homeTree = (d, dir, files) => { const t = treeOf(files || homeFiles(d), homeDirSet(d), dir); return dir ? t : { dirs: t.dirs.filter((k) => !isTmp(k)), files: t.files.filter((k) => !isTmp(k)) }; };
 /** 路徑的最後一段有萬用字元（*.cfg、Downloads/r?.cfg）：dir 裡符合的東西，[{ name, path, dir }] */
 export const homeGlob = (d, dir, pat, files) => globIn(files || homeFiles(d), homeDirSet(d), dir, pat);
 

@@ -4,7 +4,8 @@
 const Q = (s) => `‘${s}’`;
 const TRY = (p) => `Try '${p} --help' for more information.`;
 const HELP_OPT = ['      --help        display this help and exit', '      --version     output version information and exit'];
-const ANCILLARY = (p) => ['', 'GNU coreutils online help: <https://www.gnu.org/software/coreutils/>', `Full documentation <https://www.gnu.org/software/coreutils/${p}>`,
+/** coreutils 的 emit_ancillary_info：LC_MESSAGES 不是 en_ 開頭（C.UTF-8 也算）就有 Report any translation bugs 那一行 */
+export const ANCILLARY = (p) => ['', 'GNU coreutils online help: <https://www.gnu.org/software/coreutils/>', 'Report any translation bugs to <https://translationproject.org/team/>', `Full documentation <https://www.gnu.org/software/coreutils/${p}>`,
   `or available locally via: info '(coreutils) ${p} invocation'`];
 const VERSION = (p, by) => [`${p} (GNU coreutils) 9.4`, 'Copyright (C) 2023 Free Software Foundation, Inc.', 'License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.',
   'This is free software: you are free to change and redistribute it.', 'There is NO WARRANTY, to the extent permitted by law.', '', `Written by ${by}.`];

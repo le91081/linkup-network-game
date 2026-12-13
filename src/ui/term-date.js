@@ -116,6 +116,7 @@ export const DATE_HELP = [
   "  $ date --date='TZ=\"America/Los_Angeles\" 09:00 next Fri'",
   '',
   'GNU coreutils online help: <https://www.gnu.org/software/coreutils/>',
+  'Report any translation bugs to <https://translationproject.org/team/>',
   'Full documentation <https://www.gnu.org/software/coreutils/date>',
   "or available locally via: info '(coreutils) date invocation'",
 ];

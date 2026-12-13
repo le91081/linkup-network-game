@@ -2837,3 +2837,46 @@ test('bash 的 printf（printf.def）與 echo -e：排成表格、上色的 OK /
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', 'bash 的 printf')).toEqual([]);
 });
+
+test('/tmp 與 touch（coreutils 9.4）：輸出存進 /tmp、/tmp 是 root 的 1777、touch 建檔與 -d / -t / -r 改時間、家目錄以外的路徑照一般使用者的權限', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  // 腳本常見的寫法：結果先寫進 /tmp，再拿出來看
+  await typeCmd(page, 'for h in 11 12 13; do curl -s -o /dev/null -w "10.0.20.$h %{http_code}\\n" http://10.0.20.$h/ >> /tmp/codes.txt; done');
+  for (let k = 0; k < 30 && !(await page.evaluate(() => Object.keys(window.linkup.state.devices.pc.home || {}).includes('/tmp/codes.txt') && window.linkup.state.devices.pc.home['/tmp/codes.txt'].lines.length === 3)); k++) { await tick(page, 1); await page.waitForTimeout(80); }
+  await typeCmd(page, 'clear', 'grep -c 200 /tmp/codes.txt', 'ls -ld /tmp', '[ -k /tmp ] && [ -w /tmp ] && [ ! -O /tmp ] && echo sticky');
+  await expect(lines.filter({ hasText: /^2$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^drwxrwxrwt \d+ root root 4096 .* \/tmp$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^sticky$/ })).toHaveCount(1);
+  // cd /tmp：提示字元是 /tmp；mkdir -p 與 touch 在裡面建目錄、檔案；.. 是根目錄
+  await typeCmd(page, 'clear', 'cd /tmp', 'mkdir -p run/logs && touch run/logs/app.log', 'ls -la run');
+  await expect(lines.filter({ hasText: /^user@pc:\/tmp\$ mkdir -p run\/logs/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^drwxrwxrwt \d+ root root 4096 .* \.\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^drwxrwxr-x 2 user user 4096 .* logs$/ })).toHaveCount(1);
+  // touch 的時間：-d 用 date 的格式、-t 是 [[CC]YY]MMDDhhmm、-r 照參考檔案再加一天
+  await typeCmd(page, 'clear', 'cd', 'touch -d "2025-12-25 10:00" old.txt', 'touch -t 202501011200 older.txt', 'touch -r old.txt -d "+1 day" new.txt', 'ls -l old.txt older.txt new.txt', '[ new.txt -nt old.txt ] && echo newer');
+  await expect(lines.filter({ hasText: /^-rw-rw-r-- 1 user user 0 Dec 25 10:00 old\.txt$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^-rw-rw-r-- 1 user user 0 Jan  1  2025 older\.txt$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^-rw-rw-r-- 1 user user 0 Dec 26 10:00 new\.txt$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^newer$/ })).toHaveCount(1);
+  // 錯誤訊息照 touch.c
+  await typeCmd(page, 'clear', 'touch', 'touch -t 202602300000 x', 'touch -c nothere; echo "rc=$?"', 'touch nodir/x');
+  await expect(lines.filter({ hasText: /^touch: missing file operand$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "Try 'touch --help' for more information." })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'touch: invalid date format ‘202602300000’' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=0$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "touch: cannot touch 'nodir/x': No such file or directory" })).toHaveCount(1);
+  // 家目錄、/tmp 以外：一般使用者寫不進系統目錄；讀的說沒有模擬（不是 command not found）
+  await typeCmd(page, 'clear', 'touch /etc/x', 'cp new.txt /etc/', 'rm /etc/hosts', 'cat /etc/passwd; echo "rc=$?"');
+  await expect(lines.filter({ hasText: "touch: cannot touch '/etc/x': Permission denied" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "cp: cannot create regular file '/etc/new.txt': Permission denied" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "rm: cannot remove '/etc/hosts': Permission denied" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /\/etc\/passwd 沒有模擬/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /command not found/ })).toHaveCount(0);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', '/tmp 與 touch')).toEqual([]);
+});

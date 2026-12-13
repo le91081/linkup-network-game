@@ -1197,14 +1197,15 @@ export function buildTerminal(ctx, body) {
       const sys = (p) => {
         const q = p.replace(/\/+$/, '') || '/';
         if (/^\/dev\/(null|zero|tty|random|urandom)$/.test(q)) return { type: 'c', size: 0, r: true, w: true, id: q };
-        if (['/', '/etc', '/tmp', '/home', '/usr', '/usr/bin', '/usr/sbin', '/usr/local', '/bin', '/sbin', '/var', '/var/log', '/var/tmp', '/dev', '/proc', '/opt', '/srv', '/boot', '/mnt', '/media', '/run', '/sys'].includes(q)) return { type: 'd', size: 4096, r: true, w: q === '/tmp' || q === '/var/tmp', x: true, id: q };
+        if (['/', '/etc', '/tmp', '/home', '/usr', '/usr/bin', '/usr/sbin', '/usr/local', '/bin', '/sbin', '/var', '/var/log', '/var/tmp', '/dev', '/proc', '/opt', '/srv', '/boot', '/mnt', '/media', '/run', '/sys'].includes(q)) return { type: 'd', size: 4096, r: true, w: q === '/tmp' || q === '/var/tmp', x: true, k: q === '/tmp' || q === '/var/tmp', id: q };
         if (q === '/root') return { type: 'd', size: 4096, id: q };
         if (/^\/etc\/(resolv\.conf|hosts|hostname|os-release|passwd|group|fstab|timezone|localtime|services|protocols)$/.test(q)) return { type: 'f', size: 128, r: true, id: q };
         if (/^\/etc\/(shadow|sudoers)$/.test(q)) return { type: 'f', size: 128, id: q };
         if (q === '/bin/bash' || q === '/bin/sh' || q === '/usr/bin/bash') return { type: 'f', size: 1446024, r: true, x: true, id: q };
         return null;
       };
-      const stat = (p) => (p.startsWith('/') && p !== home && !p.startsWith(home + '/') ? sys(p) : xfer.statKind(p));
+      // 家目錄和 /tmp 底下的看模擬的檔案，其他的絕對路徑看常見的系統檔案
+      const stat = (p) => (p.startsWith('/') && p !== home && !p.startsWith(home + '/') && !/^\/tmp(\/|$)/.test(p) ? sys(p) : xfer.statKind(p));
       const r = testCmd(w[0], w.slice(1), { stat, vars: bashOf().vars, tty: (n) => n === 0 || n === 2 || (n === 1 && !piped()) });
       if (r.err) print(r.err, 'bad');
       setCode(r.code);
@@ -1293,7 +1294,11 @@ export function buildTerminal(ctx, body) {
     // BMC：這台用多少電、每個電源供應器的狀態
     else if (c === 'ipmitool') ipmiCmd(app, dev, args, sudo, print, linuxDate(deviceTime(st(), dev)));
     // 家目錄裡的檔案（scp / sftp / tftp 抓回來的、dd 做出來的）：ls、cat、head、tail、rm、mv、cp、md5sum、dd of=<家目錄裡的檔名>
-    else if (xfer.isHome(c, args)) xfer.home(c, args);
+    else if (xfer.isHome(c, args)) {
+      // touch -d "2025-12-25 10:00"：引號裡的空白不切開（bash 先處理引號）；touch 的時間照 TZ
+      const e = envOf(bashOf(), pwd(), cmdEnv), words = c === 'touch' ? shellWords(line, shVars()).slice(sudo ? 2 : 1) : args;
+      xfer.home(c, words, { sudo, zone: e.TZ != null ? tzEnv(e.TZ) : hostZone(dev) });
+    }
     // NFS：mount、umount、df、showmount、nfsstat、cat /etc/fstab、dd（寫入測試）
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat、ss -ltn
@@ -1583,6 +1588,9 @@ export function buildTerminal(ctx, body) {
           }
         }
       }
+    } else if (xfer.isOutside(c, args)) {
+      // 家目錄、/tmp 以外的路徑（cat /etc/passwd、ls /var/log、rm /etc/hosts）：讀的說沒有模擬，寫的是一般使用者的 Permission denied
+      xfer.outside(c, args, sudo);
     } else if ((c === 'ls' || c === 'pwd') && !dev.git && !dev.tf && !dev.ansible) {
       print(c === 'pwd' ? `/home/${USER}` : 'Desktop  Documents  Downloads  corp-root-ca.crt', 'pre');
     } else if (c) print(`${cmd}: command not found（輸入 help 查看可用指令）`, 'warn');

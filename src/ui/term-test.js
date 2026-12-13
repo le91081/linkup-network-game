@@ -44,8 +44,9 @@ export function testCmd(name, args, env = {}) {
       case '-w': return !!f && !!f.w;
       case '-x': return !!f && !!f.x;
       case '-O': case '-G': return !!f && !!f.own;
+      case '-k': return !!f && !!f.k; // sticky（/tmp、/var/tmp）
       case '-N': return false;
-      default: return false; // -b -g -h -k -p -u -L -S：沒有這種檔案
+      default: return false; // -b -g -h -p -u -L -S：沒有這種檔案
     }
   };
   const binary = (a, op, b) => {

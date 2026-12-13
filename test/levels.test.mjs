@@ -15102,5 +15102,54 @@ console.log('\nbash 的 printf（printf.def）與 echo -e（ansicstr）');
   ok(String(hx.m) === String(0xc000000000000000n) && hx.e === -62 && strtoldPrefix('1e5000').x.kind === 'inf' && strtoldPrefix('12abc').end === 2,
     'strtold：十六進位的浮點數、超出範圍是 inf、讀到哪裡為止');
 }
+console.log('\ntouch（coreutils 9.4 的 touch.c）與 /tmp');
+{
+  const { touchParse, posixStamp, quoteaf, TOUCH_HELP, TOUCH_VERSION } = await import('../src/ui/term-touch.js');
+  const { homePath, homeMkdir, homeTree, homeKids, walkKey, homeDirSet } = await import('../src/engine/hostxfer.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify;
+  const TPE = { off: 8, name: 'CST' }, NOW = Date.UTC(2026, 0, 5, 1, 0, 0);
+  const ctx = { zone: TPE, nowMs: NOW, refMs: (n) => (n === 'ref.txt' ? Date.UTC(2025, 11, 31, 16, 0, 0) : null) };
+  const P = (...a) => touchParse(a, ctx);
+  const iso = (r) => (r.when == null ? null : new Date(r.when).toISOString());
+  const TRY = "Try 'touch --help' for more information.";
+  ok(J(P('a', '-c', 'b').ops) === J(['a', 'b']) && P('a', '-c').noCreate && J(P('--', '-c').ops) === J(['-c']) && !P('-a', 'x').mtime && P('-am', 'x').mtime
+    && !P('--time=atime', 'x').mtime && P('--time', 'mod', 'x').mtime && !P('--time=a', 'x').mtime,
+    '選項照 getopt_long：可以寫在檔名後面、-- 之後都是檔名；-a 只改存取時間（修改時間不動）、--time=WORD 可以縮寫');
+  ok(J(P().err) === J(['touch: missing file operand', TRY]) && J(P('-x', 'f').err) === J(["touch: invalid option -- 'x'", TRY])
+    && J(P('--foo', 'f').err) === J(["touch: unrecognized option '--foo'", TRY]) && P('--no', 'f').err[0] === "touch: option '--no' is ambiguous; possibilities: '--no-create' '--no-dereference'"
+    && P('-d').err[0] === "touch: option requires an argument -- 'd'" && P('f', '--date').err[0] === "touch: option '--date' requires an argument"
+    && P('--no-create=1', 'f').err[0] === "touch: option '--no-create' doesn't allow an argument" && P().code === 1,
+    '錯誤訊息照 glibc 的 getopt 與 touch.c（Try \'touch --help\'，結束狀態 1）');
+  ok(J(P('--time=x', 'f').err) === J(['touch: invalid argument ‘x’ for ‘--time’', 'Valid arguments are:', '  - ‘atime’, ‘access’, ‘use’', '  - ‘mtime’, ‘modify’', TRY])
+    && P('--time=', 'f').err[0] === 'touch: ambiguous argument ‘’ for ‘--time’', '--time 的值照 argmatch（同一個意思的排在同一行）');
+  ok(iso(P('-d', '2026-01-01 12:00', 'f')) === '2026-01-01T04:00:00.000Z' && iso(P('--date=yesterday', 'f')) === '2026-01-04T01:00:00.000Z'
+    && J(P('-d', 'blah', 'f').err) === J(['touch: invalid date format ‘blah’']) && iso(P('-r', 'ref.txt', 'f')) === '2025-12-31T16:00:00.000Z'
+    && iso(P('-r', 'ref.txt', '-d', '+1 day', 'f')) === '2026-01-01T16:00:00.000Z' && J(P('-r', 'nope', 'f').err) === J(["touch: failed to get attributes of 'nope': No such file or directory"])
+    && J(P('-t', '202601020000', '-d', 'now', 'f').err) === J(['touch: cannot specify times from more than one source', TRY]),
+    '-d 用 date 的格式（在這台電腦的時區）、-r 參考檔案、-r 加 -d 是從參考檔案的時間算；-t 不能和 -d / -r 一起用');
+  ok(iso(P('-t', '202601021530', 'f')) === '2026-01-02T07:30:00.000Z' && iso(P('-t', '6901021530.45', 'f')) === '1969-01-02T07:30:45.000Z'
+    && iso(P('-t', '6801021530', 'f')) === '2068-01-02T07:30:00.000Z' && iso(P('-t', '03041200', 'f')) === '2026-03-04T04:00:00.000Z'
+    && iso(P('-t', '202601020000.60', 'f')) === '2026-01-01T16:01:00.000Z' && P('-t', '202609310000', 'f').code === 1 && P('-t', '202601020000.61', 'f').code === 1
+    && P('-t', '202601020000.5', 'f').code === 1 && P('-t', '2026', 'f').code === 1 && posixStamp('200001010000', { off: 0, name: 'UTC' }, NOW) === Date.UTC(2000, 0, 1),
+    '-t 照 posixtime：[[CC]YY]MMDDhhmm[.ss]、69–99 是 19xx、9 月 31 日不合法、秒數 60 是下一秒');
+  ok(touchParse(['--help', '-x']).code === 0 && TOUCH_HELP[0] === 'Usage: touch [OPTION]... FILE...' && touchParse(['-x', '--help']).code === 1
+    && TOUCH_HELP.includes('Report any translation bugs to <https://translationproject.org/team/>') && TOUCH_VERSION[TOUCH_VERSION.length - 1] === 'David MacKenzie, and Randy Smith.'
+    && J([quoteaf('a b'), quoteaf("it's")]) === J(["'a b'", '"it\'s"']) && J(touchParse(['-d', 'x', '-t', 'bad', 'f'], { opsOnly: true }).ops) === J(['f']),
+    '--help / --version（C.UTF-8 有 translation bugs 那一行）、檔名的引號、只要檔名的時候不檢查時間');
+  const d = {}, st = { clock: 50 };
+  const H = (p, cwd = '') => J(homePath('user', p, { cwd, dirs: homeDirSet(d) }));
+  ok(H('/tmp') === J({ ok: true, dir: '/tmp', name: '', key: '' }) && H('/tmp/a.txt') === J({ ok: true, dir: '/tmp', name: 'a.txt', key: '/tmp/a.txt' })
+    && H('a.txt', '/tmp') === J({ ok: true, dir: '/tmp', name: 'a.txt', key: '/tmp/a.txt' }) && H('..', '/tmp') === J({ ok: false, why: 'outside' })
+    && H('/tmp/../etc') === J({ ok: false, why: 'outside' }) && H('/tmpx') === J({ ok: false, why: 'outside' }) && H('~/x', '/tmp') === J({ ok: true, dir: '', name: 'x', key: 'x' })
+    && H('/tmp/run/x') === J({ ok: false, why: 'nodir' }) && walkKey('/tmp/run', '../a') === '/tmp/a' && walkKey('', 'Documents/../x') === 'x',
+    '/tmp 的路徑：鍵是絕對路徑、從 /tmp 走到外面是家目錄以外、在 /tmp 裡用相對路徑');
+  const m = homeMkdir(st, d, '/tmp/run/logs', true);
+  d.home = { 'a.txt': { size: 1 }, '/tmp/run/logs/x.log': { size: 2 } };
+  ok(J(m.made) === J(['/tmp/run', '/tmp/run/logs']) && H('/tmp/run/x') === J({ ok: true, dir: '/tmp/run', name: 'x', key: '/tmp/run/x' })
+    && J(homeTree(d, '').files) === J(['a.txt', 'corp-root-ca.crt']) && !homeTree(d, '').dirs.some((k) => k.startsWith('/')) && J(homeTree(d, '/tmp').files) === J(['run/logs/x.log'])
+    && J(homeKids(d, '').files) === J(['a.txt', 'corp-root-ca.crt']) && J(homeKids(d, '/tmp').dirs) === J(['run']),
+    'mkdir -p /tmp/run/logs；家目錄底下的東西不包括 /tmp 裡的');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

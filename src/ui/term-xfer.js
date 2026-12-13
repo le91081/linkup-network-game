@@ -6,19 +6,21 @@ import { connErrno, CONN_ERR, resolveAll } from '../engine/sim.js';
 import { addrText, fam6Note, gaiText, nextNote, sshFam } from './term-addrs.js';
 import { remoteLogin, remoteClose, remoteBusy, remoteSend, sshMethods, hostKey } from '../engine/remote.js';
 import { md5Of } from '../engine/files.js';
+import { deviceTime } from '../engine/ops.js';
+import { quoteaf, touchParse } from './term-touch.js';
 import {
   HIDDEN_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileMs, fileStamp, humanSize,
-  homeDirSet, isFixedDir, homeMkdir, homeRmTree, homeKids, homeTree, homeGlob, dirStamp,
+  homeDirSet, isFixedDir, homeMkdir, homeRmTree, homeKids, homeTree, homeGlob, dirStamp, walkKey, TMP,
   sshOpen, sshGate, sshList, sshStat, sshRemove, sshMkdir, sshRmdir, sshRename, sshTree, sshGlob, sshXfer, fgScpDone, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
 } from '../engine/hostxfer.js';
 import { privLines } from '../engine/sshkeys.js';
-import { walkPath, parentOf, baseOf, joinPath, hasGlob } from '../engine/fstree.js';
+import { parentOf, baseOf, joinPath, hasGlob } from '../engine/fstree.js';
 import { ftpTool, FTP_HELP } from './term-ftp.js';
 import { ftpGetTool } from './term-ftpget.js';
 import { sshKeyTool, sshAuthOpts } from './term-sshkey.js';
 
 export const XFER_CMDS = new Set(['scp', 'sftp', 'tftp', 'ftp', 'ssh-keygen', 'ssh-copy-id']);
-const HOME_CMDS = new Set(['ls', 'cd', 'pwd', 'mkdir', 'rmdir', 'cat', 'head', 'tail', 'less', 'more', 'rm', 'mv', 'cp', 'md5sum', 'dd', 'fold']);
+const HOME_CMDS = new Set(['ls', 'cd', 'pwd', 'mkdir', 'rmdir', 'cat', 'head', 'tail', 'less', 'more', 'rm', 'mv', 'cp', 'md5sum', 'dd', 'fold', 'touch']);
 export const XFER_HELP = [
   '  ssh-keygen                  做一把 SSH 金鑰（~/.ssh/id_ed25519 和 .pub）；-t rsa -b 2048 做 RSA 的；-l -f <檔案> 看指紋',
   '  ssh-copy-id <帳號>@<IP>      把公鑰裝到 Linux 伺服器的 authorized_keys：之後 scp / sftp 不用打密碼',
@@ -128,10 +130,12 @@ export function xferTools(env) {
   /** 使用者打的本機路徑 → 家目錄裡的什麼（相對路徑從 base 算起；沒給就是現在所在的目錄） */
   const hp = (p, base) => homePath(USER, p, { cwd: base == null ? cwd() : base, dirs: homeDirSet(dev()) });
   /** 提示字元和 pwd 用的寫法 */
-  const where = () => (cwd() ? '~/' + cwd() : '~');
-  const absOf = (dir) => `/home/${USER}${dir ? '/' + dir : ''}`;
+  const where = () => { const c = cwd(); return c.startsWith('/') ? c : c ? '~/' + c : '~'; };
+  /** 目錄的絕對路徑：家目錄裡的前面加上 /home/使用者，/tmp 底下的本來就是 */
+  const absOf = (dir) => (String(dir).startsWith('/') ? dir : `/home/${USER}${dir ? '/' + dir : ''}`);
   /** 指令後面的路徑（拿掉選項；head / tail 的 -n 5 連數字一起拿掉） */
   const pathsOf = (c, args) => {
+    if (c === 'touch') return touchParse(args, { opsOnly: true }).ops; // -d / -t / -r 後面的是時間或參考檔案，不是要 touch 的檔名
     const out = [];
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
@@ -148,6 +152,7 @@ export function xferTools(env) {
   const isHome = (c, args) => {
     if (!HOME_CMDS.has(c)) return false;
     if (c === 'cd' || c === 'pwd') return !special();
+    if (c === 'touch' && !special()) return true; // 家目錄以外的檔名 touch 自己說 Permission denied
     if (c === 'dd') { const of = ddArgs(args).of; return !!of && hp(of).ok; }
     const ps = pathsOf(c, args);
     if (ps.some((p) => !hp(p).ok && hp(p).why === 'outside')) return false; // /etc/… 之類家目錄以外的：別的指令處理
@@ -193,7 +198,7 @@ export function xferTools(env) {
         if (hasGlob(sg)) hits = homeGlob(dev(), c.dir, sg, files).filter((x) => !x.dir || dirThere(x.path));
         else {
           // 沒有萬用字元的那一段：要真的有這個東西（. 與 .. 照樣算）
-          const w = walkPath(c.dir, sg), path = w ? w.join('/') : null, isDir = path != null && (path === '' || dirs.has(path)) && dirThere(path);
+          const path = walkKey(c.dir, sg), isDir = path != null && (path === '' || dirs.has(path)) && dirThere(path);
           hits = path != null && (isDir || files[path]) ? [{ name: sg, path, dir: isDir }] : [];
         }
         for (const x of hits) if (x.dir || (last && !slash)) next.push({ shown: c.shown + x.name + (!last || slash ? '/' : ''), dir: x.path });
@@ -209,13 +214,16 @@ export function xferTools(env) {
     const ps = expand(pathsOf('ls', args), base);
     // 私鑰和 known_hosts 只有自己能讀；.ssh 這個目錄也是（權限太鬆的話 ssh 會拒絕用那把私鑰）。自己 mkdir 的目錄是 775（umask 002）
     const fmode = (f) => (f.kind === 'sshkey' || f.kind === 'known' ? '-rw-------' : f.kind === 'sshpub' ? '-rw-r--r--' : '-rw-rw-r--');
-    const dmode = (dir) => (dir === '' ? 'drwxr-x---' : dir === '.ssh' ? 'drwx------' : isFixedDir(dir) ? 'drwxr-xr-x' : 'drwxrwxr-x');
+    // /tmp 是 root 的 1777：大家都能寫，t（sticky）是只能刪自己的檔案
+    const dmode = (dir) => (dir === '' ? 'drwxr-x---' : dir === '.ssh' ? 'drwx------' : dir === TMP ? 'drwxrwxrwt' : isFixedDir(dir) ? 'drwxr-xr-x' : 'drwxrwxr-x');
     // 目錄的連結數：2 加上裡面的子目錄數（家目錄還有 .cache、.config 之類這裡看不到的）
     const links = (dir) => (dir === '' ? 6 : 2) + homeKids(d, dir, files).dirs.filter((n) => dir !== '' || !isFixedDir(n)).length;
     const dtime = (dir) => Math.max(dirStamp(files, made, dir), dir === '' && dirThere('.ssh') ? dirStamp(files, made, '.ssh') : -1);
     // ls -l 的一行：[權限, 連結數, 擁有者, 群組, 大小, 時間, 名稱]。同一次列出來的那幾行一起對齊：每一欄照最寬的那一個（GNU ls 是這樣）
     const fcols = (name, f) => [fmode(f), 1, USER, USER, human ? humanSize(f.size || 0) : String(f.size || 0), fileStamp(s, d, f.t ?? -1), name];
-    const dcols = (name, dir) => (dir == null ? ['drwxr-xr-x', 3, 'root', 'root', human ? '4.0K' : '4096', fileStamp(s, d, -1), name] : [dmode(dir), links(dir), USER, USER, human ? '4.0K' : '4096', fileStamp(s, d, dtime(dir)), name]);
+    // dir 是 null：/home（家目錄的上一層）；'/' 是根目錄（/tmp 的上一層）
+    const dcols = (name, dir) => (dir == null ? ['drwxr-xr-x', 3, 'root', 'root', human ? '4.0K' : '4096', fileStamp(s, d, -1), name] : dir === '/' ? ['drwxr-xr-x', 22, 'root', 'root', human ? '4.0K' : '4096', fileStamp(s, d, -1), name]
+      : [dmode(dir), links(dir), dir === TMP ? 'root' : USER, dir === TMP ? 'root' : USER, human ? '4.0K' : '4096', fileStamp(s, d, dtime(dir)), name]);
     const table = (rows) => {
       const w = [1, 2, 3, 4].map((k) => Math.max(...rows.map((r) => String(r[k]).length)));
       for (const r of rows) print(`${r[0]} ${String(r[1]).padStart(w[0])} ${r[2].padEnd(w[1])} ${r[3].padEnd(w[2])} ${r[4].padStart(w[3])} ${r[5]} ${r[6]}`, 'pre');
@@ -227,7 +235,7 @@ export function xferTools(env) {
       if (!long) { if (every.length) { if (env.piped && env.piped()) every.forEach((n) => print(n, 'pre')); else print(every.join('  '), 'pre'); } return dn; }
       const blocks = (every.length - fn.length) * 4 + fn.reduce((a, n) => a + Math.max(4, Math.ceil((files[joinPath(dir, n)].size || 0) / 4096) * 4), 0);
       print(`total ${human ? humanSize(blocks * 1024) : blocks}`, 'pre');
-      table(every.map((n) => (n === '.' ? dcols('.', dir) : n === '..' ? dcols('..', dir ? parentOf(dir) : null) : dn.includes(n) ? dcols(n, joinPath(dir, n)) : fcols(n, files[joinPath(dir, n)]))));
+      table(every.map((n) => (n === '.' ? dcols('.', dir) : n === '..' ? dcols('..', dir === TMP ? '/' : dir ? parentOf(dir) : null) : dn.includes(n) ? dcols(n, joinPath(dir, n)) : fcols(n, files[joinPath(dir, n)]))));
       return dn;
     };
     /** -R：先列這個目錄，再一層一層往下 */
@@ -256,8 +264,50 @@ export function xferTools(env) {
     }
   }
 
-  /** 家目錄裡的檔案：ls、cd、pwd、mkdir、rmdir、cat / head / tail、fold、rm、mv、cp、md5sum、dd */
-  function home(c, args) {
+  /**
+   * touch（ui/term-touch.js 解析參數）：沒有的檔案建一個空的（-c / -h 不建），有的改修改時間（現在、-d、-t、-r）；目錄也可以。
+   * 家目錄與 /tmp 以外：一般使用者在那些目錄沒有寫入的權限（Permission denied）；sudo 的話說這個模擬沒有那個地方。o = { zone, sudo }
+   */
+  function touch(args, o) {
+    const d = dev(), s = st(), now = deviceTime(s, d).ms;
+    const r = touchParse(args, { zone: o.zone || { off: 0, name: 'UTC' }, nowMs: now, refMs: (n) => statTime(n) });
+    r.out.forEach((l) => print(l, 'pre stdout'));
+    r.err.forEach((l) => print(l, 'bad stderr'));
+    if (r.code != null) { env.exit(r.code); return; }
+    // 指定的時間 → 這台電腦的模擬時鐘（fileMs 反過來算；-1 是「關卡開始之前」的記號，避開它）
+    let t = r.when == null ? s.clock || 0 : (s.clock || 0) - (now - r.when) / 1000;
+    if (t === -1) t = -1.001;
+    const files = allFiles();
+    let ok = true;
+    // -c 的時候不開檔案、直接設時間（utimensat）：失敗的訊息是 setting times of
+    const fail = (p, why) => { print(`touch: ${r.noCreate ? 'setting times of' : 'cannot touch'} ${quoteaf(p)}: ${why}`, 'bad'); ok = false; };
+    for (const p of r.ops) {
+      if (p === '-') continue; // 標準輸出（終端機）的時間
+      const h = hp(p);
+      if (!h.ok && h.why === 'outside') {
+        if (o.sudo) { hint(`這個模擬的電腦裡只有家目錄（~）和 /tmp 可以放檔案：${p} 沒有建（實機的 root 可以）`); ok = false; } else fail(p, 'Permission denied');
+        continue;
+      }
+      if (!h.ok) { if (!r.noCreate) fail(p, 'No such file or directory'); continue; }
+      if (!h.name) {
+        // 目錄：改它的修改時間（自己建的目錄才記得住時間）
+        if (r.mtime && d.homeDirs && Object.hasOwn(d.homeDirs, h.dir)) d.homeDirs[h.dir] = t;
+        continue;
+      }
+      if (isBuiltin(h.key)) { fail(p, 'Permission denied'); hint('這個檔案是 IT 放的公司根憑證，留著'); continue; }
+      if (h.key === KNOWN && files[KNOWN]) continue;
+      const f = (d.home || {})[h.key];
+      if (f) { if (r.mtime) f.t = t; continue; }
+      if (r.noCreate) continue;
+      homePut(s, d, h.key, { size: 0, md5: md5Of(''), kind: 'other', lines: [] }, r.mtime ? t : s.clock || 0);
+    }
+    env.commit();
+    env.exit(ok ? 0 : 1);
+  }
+
+  /** 家目錄（和 /tmp）裡的檔案：ls、cd、pwd、mkdir、rmdir、cat / head / tail、fold、rm、mv、cp、md5sum、dd、touch。o = { zone, sudo }（touch 用） */
+  function home(c, args, o = {}) {
+    if (c === 'touch') { touch(args, o); return; }
     const d = dev(), s = st(), files = allFiles(), flags = flagsOf(args);
     const ps = c === 'cd' || c === 'mkdir' || c === 'rmdir' ? pathsOf(c, args) : expand(pathsOf(c, args));
     const need = (p, what) => {
@@ -275,7 +325,7 @@ export function xferTools(env) {
       if (p === '-') { const old = (app.cwdOld || {})[d.id] || ''; go(homeDirSet(d).has(old) ? old : ''); print(absOf(cwd()), 'pre'); return; }
       const h = hp(p);
       if (h.ok && !h.name && dirThere(h.dir)) { go(h.dir); return; }
-      if (!h.ok && h.why === 'outside') { print(`bash: cd: ${p}: Permission denied`, 'bad'); hint('這個模擬的電腦只有家目錄（~）和它底下的目錄可以進去'); return; }
+      if (!h.ok && h.why === 'outside') { print(`bash: cd: ${p}: Permission denied`, 'bad'); hint('這個模擬的電腦只有家目錄（~）、它底下的目錄和 /tmp 可以進去'); return; }
       print(`bash: cd: ${p}: ${h.ok && files[h.key] ? 'Not a directory' : 'No such file or directory'}`, 'bad');
       return;
     }
@@ -285,7 +335,7 @@ export function xferTools(env) {
       for (const p of ps) {
         // 路徑算成相對於家目錄的（. 與 .. 算掉）；上層的目錄要已經有了，-p 的話一路做下來
         const parts = relOf(p), fail = (why) => print(`mkdir: cannot create directory '${p}': ${why}`, 'bad');
-        if (!parts) { fail('Permission denied'); hint('這個模擬的電腦只能在家目錄（~）底下建目錄'); continue; }
+        if (!parts) { fail('Permission denied'); hint('這個模擬的電腦只能在家目錄（~）和 /tmp 底下建目錄'); continue; }
         const path = parts.join('/');
         if (path === '.ssh' && !dirThere('.ssh')) { (d.homeDirs ||= {})['.ssh'] = s.clock || 0; if (loud) print(`mkdir: created directory '${p}'`, 'pre'); continue; }
         if (!path || (homeDirSet(d).has(path) && dirThere(path))) { if (!par) fail('File exists'); continue; }
@@ -305,6 +355,7 @@ export function xferTools(env) {
         if (h.name) { fail('Not a directory'); continue; }
         const kids = homeKids(d, h.dir, files);
         if (kids.dirs.filter((n) => dirThere(joinPath(h.dir, n))).length || kids.files.length) { fail('Directory not empty'); continue; }
+        if (h.dir === TMP) { fail('Permission denied'); continue; } // /tmp 在 / 底下：只有 root 能刪
         if (!h.dir || isFixedDir(h.dir)) { fail(h.dir ? 'Operation not permitted' : 'Invalid argument'); if (h.dir) hint(`${h.dir} 是本來就有的目錄，這個模擬裡留著`); continue; }
         homeRmTree(d, h.dir);
       }
@@ -358,6 +409,7 @@ export function xferTools(env) {
           if (!h.dir) { print(`rm: refusing to remove '.' or '..' directory: skipping '${p}'`, 'bad'); continue; }
           if (h.dir === '.ssh') { const k = keyt.known(); for (const ip of Object.keys(k)) delete k[ip]; }
           homeRmTree(d, h.dir);
+          if (h.dir === TMP) { print(`rm: cannot remove '${p}': Permission denied`, 'bad'); continue; } // 裡面的東西刪掉了；/tmp 本身在 / 底下，只有 root 能刪
           if (isFixedDir(h.dir) && h.dir !== '.ssh') hint(`${h.dir} 裡面的東西刪掉了；目錄本身是本來就有的，這個模擬裡留著`);
           continue;
         }
@@ -383,6 +435,7 @@ export function xferTools(env) {
           const to = into ? joinPath(b.dir, a.dir ? baseOf(a.dir) : USER) : b.key;
           if (!a.dir || to === a.dir || to.startsWith(a.dir + '/')) { print(c === 'cp' ? `cp: cannot copy a directory, '${sp}', into itself, '${into ? `${dst.replace(/\/+$/, '')}/${baseOf(a.dir) || USER}` : dst}'` : `mv: cannot move '${sp}' to a subdirectory of itself, '${into ? `${dst.replace(/\/+$/, '')}/${baseOf(a.dir) || USER}` : dst}'`, 'bad'); continue; }
           if (files[to]) { print(`${c}: cannot overwrite non-directory '${into ? `${dst.replace(/\/+$/, '')}/${baseOf(a.dir)}` : dst}' with directory '${sp}'`, 'bad'); continue; }
+          if (c === 'mv' && a.dir === TMP) { print(`mv: cannot move '${sp}' to '${dst}': Permission denied`, 'bad'); continue; }
           if (c === 'mv' && isFixedDir(a.dir)) { print(`mv: cannot move '${sp}': Operation not permitted`, 'bad'); hint(`${a.dir} 是本來就有的目錄，這個模擬裡不能改名或搬走`); continue; }
           if (c === 'mv' && homeDirSet(d).has(to) && !isEmptyHome(to)) { print(`mv: cannot overwrite '${into ? `${dst.replace(/\/+$/, '')}/${baseOf(a.dir)}` : dst}': Directory not empty`, 'bad'); continue; }
           copyTree(a.dir, to, c === 'mv');
@@ -415,15 +468,55 @@ export function xferTools(env) {
       env.commit();
     }
   }
+
+  /** 這一行指到家目錄、/tmp 以外的地方（/etc/passwd、/var/log/syslog、/opt）：別的指令都沒有處理的話由 outside 回答 */
+  const farOf = (c, args) => pathsOf(c, args).filter((p) => { const h = hp(p); return !h.ok && h.why === 'outside'; });
+  const isOutside = (c, args) => HOME_CMDS.has(c) && c !== 'cd' && c !== 'pwd' && c !== 'touch' && farOf(c, args).length > 0;
+  const READ_CMDS = new Set(['ls', 'cat', 'head', 'tail', 'less', 'more', 'md5sum', 'fold']);
+  /** 一般使用者寫不進去的系統目錄（cp 到這些目錄：檔名接在後面） */
+  const SYS_DIRS = new Set(['/', '/etc', '/usr', '/usr/bin', '/usr/sbin', '/usr/local', '/usr/local/bin', '/usr/local/sbin', '/usr/share', '/opt', '/srv', '/var', '/var/log', '/var/lib', '/root', '/boot', '/mnt', '/media', '/home', '/bin', '/sbin', '/lib']);
+  /**
+   * 讀的指令（cat / ls / head …）：家目錄裡的照樣做，家目錄以外的說這個模擬沒有它的內容（不假裝它不存在）；
+   * 寫的指令（rm / mkdir / cp / mv / dd）：一般使用者在系統目錄沒有寫入的權限，和實機一樣 Permission denied；sudo 的話說沒有模擬
+   */
+  function outside(c, args, sudo) {
+    const ps = pathsOf(c, args), far = farOf(c, args), near = ps.filter((p) => !far.includes(p));
+    const nope = (what) => { hint(`這個模擬的電腦只有家目錄（~）、/tmp，和 /etc/resolv.conf、/etc/hostname、/etc/os-release、/etc/fstab 這幾個系統檔：${what} 沒有模擬（實機上有）`); env.exit(1); };
+    if (READ_CMDS.has(c)) {
+      if (near.length) home(c, args.filter((a) => !far.includes(a)));
+      nope(far.join('、'));
+      return;
+    }
+    if (sudo) { nope(far.join('、')); return; }
+    const denied = (t) => print(`${t}: Permission denied`, 'bad');
+    if (c === 'rm') far.forEach((x) => denied(`rm: cannot remove '${x}'`));
+    else if (c === 'rmdir') far.forEach((x) => denied(`rmdir: failed to remove '${x}'`));
+    else if (c === 'mkdir') far.forEach((x) => denied(`mkdir: cannot create directory '${x}'`));
+    else if (c === 'dd') denied(`dd: failed to open '${far[0]}'`);
+    else if (c === 'cp' || c === 'mv') {
+      const dst = ps[ps.length - 1], srcs = ps.slice(0, -1);
+      if (!far.includes(dst) || srcs.some((x) => far.includes(x))) { nope(far.join('、')); return; }
+      const into = dst.endsWith('/') || SYS_DIRS.has(dst);
+      for (const sp of srcs) {
+        const to = into ? `${dst.replace(/\/+$/, '')}/${sp.replace(/\/+$/, '').split('/').pop()}` : dst;
+        denied(c === 'cp' ? `cp: cannot create regular file '${to}'` : `mv: cannot move '${sp}' to '${to}'`);
+      }
+    }
+    env.exit(1);
+  }
   /** 家目錄裡的一個目錄是不是空的 */
   const isEmptyHome = (dir) => { const k = homeKids(dev(), dir, allFiles()); return !k.dirs.length && !k.files.length; };
-  /** 使用者打的路徑 → 相對於家目錄的一段一段（不管有沒有這些目錄）；家目錄以外回傳 null */
+  /** 使用者打的路徑 → 相對於家目錄的一段一段（不管有沒有這些目錄；/tmp 底下的第一段是 '/tmp'）；家目錄與 /tmp 以外回傳 null */
   const relOf = (p) => {
     let s = String(p ?? '').trim(), base = cwd();
     const abs = '/home/' + USER;
     if (s === '~' || s === abs || s === abs + '/') return [];
-    if (s.startsWith('~/')) { s = s.slice(2); base = ''; } else if (s.startsWith(abs + '/')) { s = s.slice(abs.length + 1); base = ''; } else if (s.startsWith('/')) return null;
-    return walkPath(base, s);
+    if (s.startsWith('~/')) { s = s.slice(2); base = ''; } else if (s.startsWith(abs + '/')) { s = s.slice(abs.length + 1); base = ''; } else if (s === TMP || s.startsWith(TMP + '/')) base = '/'; else if (s.startsWith('/')) return null;
+    const k = walkKey(base, s);
+    if (k == null) return null;
+    if (!k) return [];
+    const parts = k.split('/');
+    return k.startsWith('/') ? ['/' + parts[1], ...parts.slice(2)] : parts;
   };
 
   // ───────────────────────── SSH：連線、主機金鑰、密碼 ─────────────────────────
@@ -1128,7 +1221,8 @@ export function xferTools(env) {
   const statKind = (name) => {
     const h = hp(name), files = homeFiles(dev());
     if (!h.ok) return null;
-    if (!h.name) return dirThere(h.dir) ? { type: 'd', size: 4096, r: true, w: true, x: true, own: true, ms: fileMs(env.st(), dev(), -1).ms, id: 'd:' + h.dir } : null;
+    // /tmp 是 root 的（-O 不成立），有 sticky 位元（-k）
+    if (!h.name) return dirThere(h.dir) ? { type: 'd', size: 4096, r: true, w: true, x: true, own: h.dir !== TMP, k: h.dir === TMP, ms: fileMs(env.st(), dev(), -1).ms, id: 'd:' + h.dir } : null;
     const f = files[h.key];
     if (!f) return null;
     return { type: 'f', size: f.size || 0, r: true, w: true, x: false, own: true, ms: fileMs(env.st(), dev(), f.t ?? -1).ms, id: 'f:' + h.key };
@@ -1143,7 +1237,7 @@ export function xferTools(env) {
   };
 
   return {
-    isHome, home, names, ftpget, redirOpen, redirWrite, readText, writeText, statTime, statKind,
+    isHome, home, names, ftpget, redirOpen, redirWrite, readText, writeText, statTime, statKind, isOutside, outside,
     /** 現在所在的目錄：提示字元的寫法（~、~/Documents）與相對於家目錄的路徑 */
     where, cwd,
     /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */
