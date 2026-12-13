@@ -2475,3 +2475,28 @@ test('wget 照實機再試：連線卡住先印 Connecting to 那一行，逾時
   await expect(lines.last()).toHaveText('rc=130');
   expect(await scan(page, '#panel', 'wget 再試・sleep')).toEqual([]);
 });
+
+test('ping 問不到同一個網段的鄰居：ARP 每秒問一次、問三次，排隊的封包三秒後一起回報 Destination Host Unreachable；統計有 +N errors、pipe 4；-w 收到錯誤就結束', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out > *');
+  const input = page.locator('#panel .term-input');
+  await typeCmd(page, 'ping -c 5 192.168.50.99');
+  await expect(lines.filter({ hasText: '核心還在問 ARP（每秒問一次、問三次）' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /Destination Host Unreachable$/ })).toHaveCount(0);
+  await tick(page, 3);
+  await expect(lines.filter({ hasText: /^From 192\.168\.50\.100 icmp_seq=[123] Destination Host Unreachable$/ })).toHaveCount(3);
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await tick(page, 3);
+  await expect(lines.filter({ hasText: /^From 192\.168\.50\.100 icmp_seq=[45] Destination Host Unreachable$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^5 packets transmitted, 0 received, \+5 errors, 100% packet loss, time 400\dms$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^pipe 4$/ })).toHaveCount(1);
+  await expect(input).toHaveAttribute('placeholder', 'ping 192.168.1.1');
+  // -w：有期限的 ping 收到錯誤就結束，不等到期限
+  await typeCmd(page, 'clear', 'ping -w 10 192.168.50.99; echo "rc=$?"');
+  await tick(page, 3);
+  await expect(lines.filter({ hasText: /^4 packets transmitted, 0 received, \+3 errors, 100% packet loss, time 300\dms$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=1');
+  expect(await scan(page, '#panel', 'ping・ARP 排隊')).toEqual([]);
+});

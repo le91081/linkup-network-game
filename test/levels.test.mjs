@@ -11191,7 +11191,7 @@ console.log('\nICMPv6 的錯誤訊息（Destination Unreachable）與 IOS 的 IP
   const { frameBytes } = await import('../src/engine/pcap.js');
   const { iosSession } = await import('../src/engine/ios.js');
   const { iosRun } = await import('../src/ui/cli.js');
-  const { pingStart, pingStep } = await import('../src/engine/pingjob.js');
+  const { pingStart, pingStep, pingFlush } = await import('../src/engine/pingjob.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
   const mk = (s) => (id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); return out.join('\n'); }; };
   const text = (r) => r.log.map((l) => l.text).join('\n');
@@ -11224,7 +11224,11 @@ console.log('\nICMPv6 的錯誤訊息（Destination Unreachable）與 IOS 的 IP
   ok(/^From 2001:db8:a::1 icmp_seq=1 Destination unreachable: Address unreachable$/m.test(step(s, 'pc-a', '2001:db8:b::99').text)
     && /^From 2001:db8:a::1 icmp_seq=1 Destination unreachable: No route$/m.test(step(s, 'pc-a', '2001:db8:ffff::1').text),
   '主機的 ping：From 路由器的位址 … Destination unreachable: Address unreachable / No route');
-  const loc = step(s, 'pc-a', '2001:db8:a::99');
+  // 自己問不到鄰居：先排隊，NDP 問了三次（三秒）都沒有回答才回報
+  const lj = pingStart(s, 'pc-a', { fam: 6, dst: parseIp6('2001:db8:a::99'), name: '2001:db8:a::99' }), l1 = pingStep(s, lj);
+  ok(!l1.lines.some((l) => /^From /.test(l.t)) && l1.lines.some((l) => /核心還在問 Neighbor Solicitation/.test(l.t)), '同一個網段上問不到：錯誤訊息不會馬上出來（還在問 Neighbor Solicitation）');
+  s.clock = (s.clock || 0) + 3;
+  const loc = { res: l1.res, text: [...l1.lines, ...pingFlush(s, lj).lines].map((l) => l.t).join('\n') };
   ok(!loc.res.unr && loc.res.failCode === 'H' && new RegExp('^From ' + fmtIp6(loc.res.srcIp) + ' icmp_seq=1 Destination unreachable: Address unreachable$', 'm').test(loc.text),
     '同一個網段上問不到：是自己的核心回報的，From 後面是自己的位址（線路上沒有錯誤訊息）');
 
@@ -14605,6 +14609,48 @@ console.log('\ncoreutils 9.4 的 sleep：秒數、s / m / h / d、好幾個加�
     '-- 之後是參數；--help、--version');
   const p = W.parseWget(['-t', '3', '--waitretry=2', '--retry-connrefused', 'a']);
   ok(p.o.tries === '3' && p.o.waitretry === '2' && p.o.retryRefused && !p.err.length && W.parseWget(['--waitretry=x', 'a']).err[0] === 'wget: --waitretry: Invalid number ‘x’.', 'wget 的 -t、--waitretry、--retry-connrefused');
+}
+console.log('\nping 問不到同一個網段的鄰居（iputils 20240117）：封包排隊、三秒後一起回報；對方中途出現；pipe、%g 的 packet loss、-w 收到錯誤就結束');
+{
+  const { pingStart, pingStep, pingOver, pingEnd, pingFlush } = await import('../src/engine/pingjob.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l04');
+  const s = lv.setup(); lv.solve(s); recompute(s);
+  const text = (x) => x.lines.map((l) => l.t).join('\n');
+  const unr = (t, seqs) => t.split('\n').filter((l) => new RegExp(`^From 192\\.168\\.50\\.100 icmp_seq=[${seqs}] Destination Host Unreachable$`).test(l)).length;
+  const job = pingStart(s, 'pc-1', { fam: 4, dst: parseIp('192.168.50.99'), name: '192.168.50.99', count: 5 });
+  const first = [pingStep(s, job)];
+  for (let k = 0; k < 2; k++) { advance(s, 1); first.push(pingStep(s, job)); }
+  ok(!/From /.test(first.map(text).join('\n')) && /核心還在問 ARP（每秒問一次、問三次）/.test(text(first[0])), '前三個封包：排隊等 ARP 的回答，還沒有錯誤訊息');
+  advance(s, 1);
+  const t3 = text(pingStep(s, job));
+  ok(unr(t3, '123') === 3 && !/icmp_seq=4/.test(t3), '第 3 秒：問了三次都沒有回答，排隊的 1、2、3 一起回報；第 4 個重新開始問');
+  advance(s, 1); pingStep(s, job);
+  ok(!pingOver(s, job), '-c 5 送完了，還在等第 4、5 個的結果');
+  advance(s, 2);
+  const f = text(pingFlush(s, job));
+  ok(unr(f, '45') === 2 && pingOver(s, job), '第 6 秒：4、5 一起回報，ping 結束（收到的加上錯誤的到了 -c 的個數）');
+  const end = pingEnd(job).map((l) => l.t);
+  ok(end[2] === '5 packets transmitted, 0 received, +5 errors, 100% packet loss, time 4006ms' && end[3] === 'pipe 4', '統計：+5 errors；pipe 4（第 4 個送出去的時候，1、2、3 的錯誤還沒讀到）：' + end.slice(2).join(' | '));
+  // 對方中途出現：排隊的封包這時才一起送出去，回覆的時間把排隊等的秒數算進去
+  s.down = { ...(s.down || {}), nb: true }; recompute(s);
+  const j2 = pingStart(s, 'pc-1', { fam: 4, dst: parseIp('192.168.50.101'), name: '192.168.50.101', count: 3 });
+  pingStep(s, j2); advance(s, 1); pingStep(s, j2);
+  delete s.down.nb; recompute(s); advance(s, 1);
+  const back = text(pingStep(s, j2)).split('\n').filter((l) => /bytes from/.test(l));
+  ok(back.length === 3 && /icmp_seq=1 .*time=20\d\d ms$/.test(back[0]) && /icmp_seq=2 .*time=10\d\d ms$/.test(back[1]) && /icmp_seq=3 .*time=[\d.]+ ms$/.test(back[2]) && pingOver(s, j2),
+    '筆電在第 2 秒開機：1、2、3 一起回來，時間是 2 秒多、1 秒多、幾毫秒：' + back.map((l) => l.replace(/^.*icmp_seq=/, '')).join(' | '));
+  ok(/^rtt min\/avg\/max\/mdev = [\d./]+ ms, pipe 3$/.test(pingEnd(j2)[3].t), 'rtt 與 pipe 在同一行（, pipe 3）');
+  // %g：三個掉一個是 33.3333%；沒有回覆、也沒有 pipe：第二行是空白
+  const fake = (o) => pingEnd({ name: 'x', every: 1, errs: 0, rtts: [], pipe: -1, ...o }).map((l) => l.t);
+  ok(fake({ sent: 3, got: 2, rtts: [1, 2] })[2] === '3 packets transmitted, 2 received, 33.3333% packet loss, time 2004ms' && fake({ sent: 3, got: 1, rtts: [1] })[2].includes(' 66.6667% packet loss')
+    && fake({ sent: 4, got: 0 })[2].includes(' 100% packet loss') && fake({ sent: 4, got: 0 })[3] === '' && fake({ sent: 8, got: 7, rtts: [1] })[2].includes(' 12.5% packet loss'),
+    'packet loss 是 %g（33.3333%、66.6667%、12.5%）；沒有回覆也沒有 pipe 的時候第二行空白');
+  // -w：有期限的 ping 收到錯誤就結束
+  const j3 = pingStart(s, 'pc-1', { fam: 4, dst: parseIp('192.168.50.99'), name: '192.168.50.99', limit: 10 });
+  pingStep(s, j3);
+  for (let k = 0; k < 3; k++) { advance(s, 1); pingStep(s, j3); }
+  ok(pingOver(s, j3) && j3.errs === 3 && j3.sent === 4, '-w 10：第 3 秒收到錯誤就結束（iputils 的 deadline && nerrors），不等到第 10 秒');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

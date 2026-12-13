@@ -29,7 +29,36 @@ export const PING6_ERR = {
  *   ttl    -t（送出去的 TTL / Hop Limit；路上用完的話，那一站回 Time Exceeded）
  */
 export function pingStart(state, devId, spec) {
-  return { dev: devId, ...spec, size: spec.size ?? 56, every: Math.max(0.2, spec.every || 1), t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null };
+  return { dev: devId, ...spec, size: spec.size ?? 56, every: Math.max(0.2, spec.every || 1), t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null, nq: null, pipe: -1 };
+}
+
+// 問不到鄰居要多久才放棄：Linux 的 ARP 與 NDP 都是每秒問一次（retrans_time_ms 1000）、問三次（mcast_solicit 3）
+export const NEIGH_FAIL = 3;
+
+/** 第 n 個封包排定的送出時間（模擬時鐘；時間一次跳很多秒的時候，補送的那幾個不是現在送的） */
+const sendAt = (job, n) => job.t0 + (n - 1) * job.every;
+
+/**
+ * 回覆或錯誤訊息到了（iputils 的 acknowledge）：pipe 是同時在路上的封包最多有幾個 —— 收到第 seq 個的時候已經送出 sent 個
+ */
+const ack = (job, seq, sent) => { job.pipe = Math.max(job.pipe, sent - seq + 1); };
+
+/**
+ * 排隊等鄰居的封包：核心問了三次都沒有回答，放棄的那一刻（at）每一個都回報一個 ICMP 錯誤（來源是自己的位址），ping 一起印出來。
+ * 到了 upto 這個時間該回報的印出來；sent 是那時已經送出的封包數（放棄的那一刻剛好又送了一個的話也算在內）
+ */
+function nqFlush(job, upto, put, sent) {
+  const q = job.nq;
+  if (!q || q.at > upto + 1e-9) return;
+  job.nq = null;
+  for (const k of q.seqs) { job.errs++; ack(job, k, sent); put(q.line(k), 'bad'); }
+}
+
+/** 時間往前走了、這段時間沒有封包要送：到期的排隊錯誤照樣印（ping -c 送完了，還在等最後那幾個的結果） */
+export function pingFlush(state, job) {
+  const lines = [];
+  nqFlush(job, state.clock || 0, (t, c) => { if (!job.quiet) lines.push({ t, c }); }, job.sent);
+  return { lines };
 }
 
 /** 照模擬時鐘，現在還欠幾個封包沒送（開始的那一刻就送第一個） */
@@ -40,17 +69,22 @@ export function pingDue(state, job) {
   return Math.max(0, n - job.sent);
 }
 
-/** 該結束了嗎：送滿了，或期限到了 */
-export const pingOver = (state, job) => (!!job.count && job.sent >= job.count) || (!!job.limit && (state.clock || 0) - job.t0 >= job.limit && job.sent > 0);
+/**
+ * 該結束了嗎（iputils 的 main_loop）：-c 送滿了而且每一個都有了結果（回覆或錯誤；還在等鄰居的那幾個要等它們）、-w 的期限到了，
+ * 或是有 -w 的時候收到了錯誤（deadline && nerrors：不等期限，馬上結束）
+ */
+export const pingOver = (state, job) => (!!job.limit && job.errs > 0) || (!!job.count && job.sent >= job.count && !job.nq) || (!!job.limit && (state.clock || 0) - job.t0 >= job.limit && job.sent > 0);
 
 /**
  * 送一個封包。回傳 { res, lines, fatal }：
  * lines 是要印在終端機上的（{ t, c }）；fatal 是第一個封包就送不出去（ping 直接結束，不印統計）
  */
 export function pingStep(state, job) {
-  const d = state.devices[job.dev], lines = [], n = job.sent + 1;
+  const d = state.devices[job.dev], lines = [], n = job.sent + 1, ts = sendAt(job, n);
   const put = (t, c) => { if (!job.quiet) lines.push({ t, c }); };
   const v6 = job.fam === 6;
+  // 上一輪等鄰居的封包在這個封包送出之前就放棄了：先印（剛好同一刻的話，這一個已經送出去了 —— pipe 多算一個）
+  if (job.nq && job.nq.at <= ts + 1e-9) nqFlush(job, ts, put, Math.abs(job.nq.at - ts) < 1e-6 ? n : n - 1);
   // IPv6：資料前面是 40 位元組的 IPv6 標頭與 8 位元組的 ICMPv6 標頭
   const res = v6 ? transact6(state, job.dev, job.dst, { seq: n, ...(job.size !== 56 || job.df ? { size: job.size + 48 } : {}), ...(job.df ? { df: true } : {}), ...(job.ttl ? { hl: job.ttl } : {}) }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, ...(job.df ? { df: true } : {}), ...(job.ttl ? { ttl: job.ttl } : {}) });
   const addr = v6 ? fmtIp6(job.dst) : fmtIp(job.dst);
@@ -71,34 +105,53 @@ export function pingStep(state, job) {
     return { res, lines };
   }
   job.sent = n;
+  // 自己問不到鄰居：封包先排隊（核心每秒再問一次），問了三次都沒有回答才一起回報；放棄之後的下一個封包重新開始問
+  let tell = null; // 排隊的說明（第一次排隊的時候說一次，接在不通的原因後面）
+  const queue = (line, how) => {
+    if (!job.nq) {
+      job.nq = { at: ts + NEIGH_FAIL, seqs: [], line };
+      if (!job.nqTold) { job.nqTold = true; tell = `  ↳ 核心還在問 ${how}（每秒問一次、問三次）：這段時間送出的封包先排隊，${NEIGH_FAIL} 秒後還是問不到才一起回報 —— 所以錯誤訊息是三個三個一起出來的`; }
+    }
+    job.nq.seqs.push(n);
+  };
   if (res.ok) {
     const bytes = job.size + (v6 ? 62 : 42);
     let ms = rttSamples(state, res, ((n - 1) % 8) + 1, bytes).pop();
     if (!v6 && n === 1) ms += res.hops.filter((x) => x.wave).length * 0.5; // 第一個封包要先等 ARP 的回答，所以比較慢
-    job.got++; job.rtts.push(ms);
     const from = v6 ? addr : job.name !== addr ? `${job.name} (${addr})` : addr;
+    // 還在問鄰居的時候對方出現了（剛接上線、剛設好位址）：排隊的封包這時才一起送出去，回覆的時間把排隊等的那幾秒算進去
+    if (job.nq) {
+      for (const k of job.nq.seqs) {
+        const wait = (ts - sendAt(job, k)) * 1000 + ms;
+        job.got++; job.rtts.push(wait); ack(job, k, n);
+        put(`${job.size + 8} bytes from ${from}: icmp_seq=${k} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length} time=${linuxMs(wait)} ms`, 'ok');
+      }
+      job.nq = null;
+    }
+    job.got++; job.rtts.push(ms); ack(job, n, n);
     put(`${job.size + 8} bytes from ${from}: icmp_seq=${n} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length} time=${linuxMs(ms)} ms`, 'ok');
   } else if (v6) {
     // 路上的路由器回了 ICMPv6 錯誤（來源是那台路由器）；同一個網段上問不到鄰居的話是自己的核心回報的（來源是自己的位址）
     const u = res.unr;
     // 比自己的 MTU（或記下來的路徑 MTU）大又不准分段：核心直接拒絕；路上的路由器回了 Packet Too Big：印出它說的 MTU（下一個封包來源就會自己切小）
     if (res.dfLocal) { job.errs++; put(`ping: local error: message too long, mtu: ${res.dfLocal}`, 'bad'); }
-    else if (u && u.code === 'P') { job.errs++; put(`From ${fmtIp6(u.from)} icmp_seq=${n} Packet too big: mtu=${u.mtu}`, 'bad'); }
-    else if (u) { job.errs++; put(`From ${fmtIp6(u.from)} icmp_seq=${n} ${PING6_ERR[u.code]}`, 'bad'); }
-    else if (res.phase !== 'reply' && !res.silent && res.failDev === job.dev && res.failCode === 'H') { job.errs++; put(`From ${res.srcIp != null ? fmtIp6(res.srcIp) : addr} icmp_seq=${n} ${PING6_ERR.H}`, 'bad'); }
+    else if (u && u.code === 'P') { job.errs++; ack(job, n, n); put(`From ${fmtIp6(u.from)} icmp_seq=${n} Packet too big: mtu=${u.mtu}`, 'bad'); }
+    else if (u) { job.errs++; ack(job, n, n); put(`From ${fmtIp6(u.from)} icmp_seq=${n} ${PING6_ERR[u.code]}`, 'bad'); }
+    else if (res.phase !== 'reply' && !res.silent && res.failDev === job.dev && res.failCode === 'H') { const src = res.srcIp != null ? fmtIp6(res.srcIp) : addr; queue((k) => `From ${src} icmp_seq=${k} ${PING6_ERR.H}`, 'Neighbor Solicitation'); }
   } else {
     const unr = unreachOf(state, job.dev, res);
     if (res.dfLocal) { job.errs++; put(`ping: local error: message too long, mtu=${res.dfLocal}`, 'bad'); }
-    else if (res.ptb) { job.errs++; put(`From ${fmtIp(res.ptb.from)} icmp_seq=${n} Frag needed and DF set (mtu = ${res.ptb.mtu})`, 'bad'); }
+    else if (res.ptb) { job.errs++; ack(job, n, n); put(`From ${fmtIp(res.ptb.from)} icmp_seq=${n} Frag needed and DF set (mtu = ${res.ptb.mtu})`, 'bad'); }
     // T：TTL 在路上用完（路由迴圈，或 -t 給的 TTL 不夠走到）：那一站回了 Time Exceeded
-    else if (unr) { job.errs++; put(`From ${fmtIp(unr.from)} icmp_seq=${n} ${unr.code === 'T' ? 'Time to live exceeded' : unr.code === 'A' ? 'Packet filtered' : unr.code === 'N' ? 'Destination Net Unreachable' : 'Destination Host Unreachable'}`, 'bad'); }
-    else if (res.phase !== 'reply' && !res.silent && res.failDev === job.dev && mine != null) { job.errs++; put(`From ${fmtIp(mine)} icmp_seq=${n} Destination Host Unreachable`, 'bad'); }
+    else if (unr) { job.errs++; ack(job, n, n); put(`From ${fmtIp(unr.from)} icmp_seq=${n} ${unr.code === 'T' ? 'Time to live exceeded' : unr.code === 'A' ? 'Packet filtered' : unr.code === 'N' ? 'Destination Net Unreachable' : 'Destination Host Unreachable'}`, 'bad'); }
+    else if (res.phase !== 'reply' && !res.silent && res.failDev === job.dev && mine != null) { const src = fmtIp(mine); queue((k) => `From ${src} icmp_seq=${k} Destination Host Unreachable`, 'ARP'); }
   }
   // 不通的原因（遊戲加的註解）：第一次不通、或原因換了才說一次，不會每一個封包都重複
   // -t 給的 TTL 不夠走到：不是路由迴圈，是自己叫它只走這幾站
   const why = res.ok ? null : job.ttl && res.ttlx ? `-t ${job.ttl}：封包的 ${v6 ? 'Hop Limit' : 'TTL'} 只有 ${job.ttl}，走到第 ${job.ttl} 站就用完了，${res.unr && res.unr.code === 'T' ? '那一站回了 Time Exceeded' : '但是沒有收到那一站的 Time Exceeded（有的路由器不回，或它的回答送不回來）'}（traceroute 就是這樣一站一站把路徑探出來的）` : res.reason || '';
   if (why && why !== job.why) put('  ↳ ' + why, 'hint');
   job.why = why;
+  if (tell) put(tell, 'hint');
   return { res, lines };
 }
 
@@ -106,12 +159,17 @@ export function pingStep(state, job) {
 export function pingEnd(job) {
   const { sent, got, errs, rtts } = job, lines = [{ t: '' }];
   lines.push({ t: `--- ${job.name} ping statistics ---` });
-  const loss = sent ? Math.round((1 - got / sent) * 100) : 0;
+  // packet loss 是 printf 的 %g（六位有效數字）：三個掉一個是 33.3333%
+  const loss = sent ? Number((((sent - got) * 100) / sent).toPrecision(6)) : 0;
   lines.push({ t: `${sent} packets transmitted, ${got} received, ${errs ? `+${errs} errors, ` : ''}${loss}% packet loss, time ${Math.round(Math.max(0, sent - 1) * job.every * 1001) + 2}ms`, c: got === sent ? '' : 'bad' });
+  // 第二行：rtt（有收到回覆才有）、pipe（同時在路上的封包超過一個才印），兩個都沒有就是一行空白
+  const more = [];
   if (rtts.length) {
     const avg = rtts.reduce((a, b) => a + b, 0) / rtts.length;
     const mdev = Math.sqrt(rtts.reduce((a, b) => a + (b - avg) ** 2, 0) / rtts.length);
-    lines.push({ t: `rtt min/avg/max/mdev = ${[Math.min(...rtts), avg, Math.max(...rtts), mdev].map((v) => v.toFixed(3)).join('/')} ms` });
+    more.push(`rtt min/avg/max/mdev = ${[Math.min(...rtts), avg, Math.max(...rtts), mdev].map((v) => v.toFixed(3)).join('/')} ms`);
   }
+  if (job.pipe > 1) more.push(`pipe ${job.pipe}`);
+  lines.push({ t: more.join(', ') });
   return lines;
 }

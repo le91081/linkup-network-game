@@ -1,7 +1,7 @@
 // 終端機裡還在跑的指令：ping，以及 connect() 還卡著的 TCP 連線（nc / telnet / curl / ssh / iperf3）。
 // 指令是那台電腦上的行程，不是畫面的一部分：選了別台設備、切到別的分頁它照樣在跑，輸出寫進那台電腦的終端機紀錄，回來就看得到。
 // 模擬時間每前進一次（main.js 的 tick）就補送這段時間該送的封包。
-import { pingDue, pingEnd, pingOver, pingStep } from '../engine/pingjob.js';
+import { pingDue, pingEnd, pingFlush, pingOver, pingStep } from '../engine/pingjob.js';
 import { connDue, connOver, connStep } from '../engine/connjob.js';
 import { pipeAbort, pipeFlush, pipeOf, pipeTake, setExit } from './term-pipe.js';
 
@@ -65,6 +65,7 @@ export function jobsTick(app) {
       }
     }
     if (jobs[id] !== job) continue;
+    put(app, id, pingFlush(app.state, job).lines); // 等鄰居的那幾個到期了（這段時間沒有新的封包要送）
     if (pingOver(app.state, job)) { put(app, id, pingEnd(job)); delete jobs[id]; setExit(app, id, pingCode(job)); pipeFlush(app, id, true); }
   }
 }
