@@ -14345,5 +14345,31 @@ console.log('\nnet.ipv4.tcp_syn_retries：SYN 重送的時間表（tcp_model_tim
   ok(j0.giveUp === 127 && j2.giveUp === 7 && j2.at.join(',') === '1,3' && jw.giveUp === 3 && jw.byApp && !j2.byApp,
     'connStart 照這台主機的 sysctl：改成 2 之後第 7 秒放棄；程式自己的期限（-w 3）比較短的話照程式的');
 }
+console.log('\niperf3 3.16 的報表：iperf_locale.c 的 report_bw_* 格式、units.c 的單位（傳輸量 1024 進位、速率 1000 進位）');
+{
+  const I = await import('../src/engine/iperf.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  ok(I.unitBytes(113 * 1024 * 1024) === ' 113 MBytes' && I.unitBytes(1.1 * 1024 ** 3) === '1.10 GBytes' && I.unitBytes(397 * 1024) === ' 397 KBytes' && I.unitBytes(50.5 * 1024 * 1024) === '50.5 MBytes',
+    '傳輸量：1024 進位；小於 9.995 兩位小數、小於 99.95 一位、其餘整數，寬度 4');
+  ok(I.unitBits(941e6 / 8) === ' 941 Mbits/sec' && I.unitBits(1.2e6 / 8) === '1.20 Mbits/sec' && I.unitBits(72e6 / 8) === '72.0 Mbits/sec' && I.unitBits(9.4e9 / 8) === '9.40 Gbits/sec',
+    '速率：位元、1000 進位（預設的 -f a）');
+  ok(I.iperfLine('cwnd', { from: 0, to: 1, bytes: 113 * 1024 * 1024, retr: 0, cwnd: 397 * 1024 }) === '[  5]   0.00-1.00   sec   113 MBytes   948 Mbits/sec    0    397 KBytes       '
+    && I.iperfLine('retr', { from: 0, to: 10, bytes: 1.1 * 1024 ** 3, retr: 0, tag: 'sender' }) === '[  5]   0.00-10.00  sec  1.10 GBytes   945 Mbits/sec    0             sender'
+    && I.iperfLine('bw', { from: 0, to: 10.04, bytes: 1.09 * 1024 ** 3, tag: 'receiver' }) === '[  5]   0.00-10.04  sec  1.09 GBytes   933 Mbits/sec                  receiver',
+    '一行的格式：[%3d] %6.2f-%-6.2f sec，Retr 是 %3u，Cwnd 的區間行、sender、receiver 各自的欄位');
+  const f = I.iperfReport({ mbps: 941, retr: 0, secs: 10, rev: false, rttMs: 0.3 }), t = f.lines.map((l) => l.t);
+  ok(t[0] === I.IPERF_HEAD_CWND && t.length === 1 + 10 + 2 + 2 + 2 && t[11] === I.IPERF_SEP && t[12] === I.IPERF_HEAD_RETR && /0\.00-10\.00  sec .* sender$/.test(t[13]) && /0\.00-10\.04  sec .* receiver$/.test(t[14]) && t[15] === '' && t[16] === 'iperf Done.',
+    '這台送：每秒一行帶 Retr 與 Cwnd、分隔線、sender 是 10.00 秒、receiver 多一點（10.04）、空一行、iperf Done.');
+  const r = I.iperfReport({ mbps: 941, retr: 0, secs: 3, rev: true, rttMs: 0.3 }), u = r.lines.map((l) => l.t);
+  ok(u[0] === I.IPERF_HEAD && /^\[  5\]   0\.00-1\.00   sec .* Mbits\/sec {18}$/.test(u[1]) && /0\.00-3\.04   sec .* sender$/.test(u[6]) && /0\.00-3\.00   sec .* receiver$/.test(u[7]) && u[8] === '' && u[9] === 'iperf Done.',
+    '-R：這台收，每秒那幾行沒有 Retr / Cwnd；送的那一端（對方）的時間多一點，收完是 -t 的秒數');
+  const bad = I.iperfReport({ mbps: 50, retr: 7, secs: 10, rev: false, rttMs: 20 });
+  const rs = bad.lines.slice(1, 11).map((l) => +l.t.match(/bits\/sec +(\d+) /)[1]), sum = rs.reduce((a, b) => a + b, 0);
+  ok(sum === 7 && /    7             sender$/.test(bad.lines[13].t) && bad.lines.slice(1, 11).some((l) => l.c === 'bad'),
+    '重送次數分到各秒，加起來等於總結那一行的 Retr；有重送的那幾秒標成紅色');
+  const long = I.iperfReport({ mbps: 941, retr: 0, secs: 3600, rttMs: 0.3 });
+  ok(long.lines.length === 1 + 5 + 1 + 5 + 6 && long.lines[6].c === 'dim' && /3590 秒/.test(long.lines[6].t) && /3599\.00-3600\.00 sec/.test(long.lines[11].t),
+    '很長的測試（-t 3600）：每秒的報表只留前後各 5 行，中間一行說明省略了幾秒');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

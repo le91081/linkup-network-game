@@ -2097,3 +2097,35 @@ test('ssh 帳號@設備 "show running-config" > 檔名：輸出存進本機的�
   await expect(out(page)).not.toContainText('password:');
   expect(await scan(page, '#panel', '主機・終端機（ssh 的輸出存成檔案）')).toEqual([]);
 });
+
+test('iperf3 3.16：IPv6 位址與名稱、每秒一行（Retr、Cwnd）、sender / receiver、iperf Done.；名稱只連第一個位址；-R、-p、-t 的錯誤', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l118');
+  await pick(page, 'pc1', '終端機');
+  const v6 = await page.evaluate(() => {
+    const d = window.linkup.state.devices.pc2, a = d.ifaces.flatMap((i) => ((i.rt && i.rt.v6 && i.rt.v6.addrs) || []))[0];
+    // 不壓縮的寫法（每段去掉前面的 0）：iperf3 的 Connecting to host 印的是打的字
+    return a.ip.toString(16).padStart(32, '0').match(/.{4}/g).map((x) => x.replace(/^0+(?=.)/, '')).join(':');
+  });
+  await typeCmd(page, `iperf3 -c ${v6} -t 3`);
+  await expect(out(page)).toContainText(`Connecting to host ${v6}, port 5201`, { timeout: 20000 });
+  await expect(out(page)).toContainText('[ ID] Interval           Transfer     Bitrate         Retr  Cwnd');
+  await expect(out(page)).toContainText(/\[  5\]   2\.00-3\.00   sec   11\d MBytes   9\d\d Mbits\/sec    0    \d+ KBytes/);
+  await expect(out(page)).toContainText('- - - - - - - - - - - - - - - - - - - - - - - - -');
+  await expect(out(page)).toContainText(/0\.00-3\.00   sec   3\d\d MBytes   9\d\d Mbits\/sec    0             sender/);
+  await expect(out(page)).toContainText(/0\.00-3\.0\d   sec   3\d\d MBytes   9\d\d Mbits\/sec                  receiver/);
+  await expect(page.locator('#panel .term-out > *', { hasText: 'iperf Done.' })).toHaveCount(1);
+  // 名稱有 IPv6 與 IPv4：iperf3 只連第一個位址（IPv6），失敗了不換
+  await typeCmd(page, 'clear', 'iperf3 -c ftp.example.org');
+  await expect(out(page)).toContainText('firewall issue, etc.: Connection refused');
+  await expect(out(page)).toContainText('iperf3 只連 getaddrinfo 給的第一個位址（2606:2800:220:1::21）');
+  // -R：這台收，每秒那幾行沒有 Retr / Cwnd
+  await typeCmd(page, 'clear', 'iperf3 -c 192.168.2.31 -R -t 2');
+  await expect(out(page)).toContainText('Reverse mode, remote host 192.168.2.31 is sending', { timeout: 20000 });
+  await expect(page.locator('#panel .term-out > *', { hasText: /^\[ ID\] Interval           Transfer     Bitrate$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'iperf3 -c 192.168.2.31 -p 5202', 'iperf3 -c 192.168.2.31 -t 100000', 'iperf3 192.168.2.31');
+  await expect(out(page)).toContainText('-p 5202 那裡沒有伺服器');
+  await expect(out(page)).toContainText('iperf3: parameter error - test duration too long (maximum = 86400 seconds)');
+  await expect(out(page)).toContainText('iperf3: parameter error - must either be a client (-c) or server (-s)');
+  expect(await scan(page, '#panel', '主機・終端機（iperf3 的報表）')).toEqual([]);
+});

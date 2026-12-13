@@ -32,7 +32,7 @@ test('10-16：空中時間被舊攝影機與一堆 SSID 的信標佔掉；調最
   // 筆電：訊號好、連線速率高，量出來卻只有 1 Mbps 左右，而且說得出時間被誰佔掉
   await pick(page, 'nb', '終端機');
   await typeCmd(page, 'iperf3 -c 10.0.0.20');
-  await expect(out(page)).toContainText(/ 1\.\d Mbits\/sec/, { timeout: 20000 });
+  await expect(out(page)).toContainText(/ 1\.\d\d Mbits\/sec/, { timeout: 20000 }); // iperf3 的 unit_snprintf：小於 10 是兩位小數
   await expect(out(page)).toContainText('Wi-Fi 連線速率 144 Mbps，但 AP 有 98% 的空中時間被佔掉了');
   await expect(out(page)).toContainText('停車場的攝影機 用 2 Mbps 的連線速率在送 0.8 Mbps 的資料（佔 79%）');
   await expect(out(page)).toContainText('8 個 SSID 的信標用 1 Mbps 送（佔 21%）');
@@ -77,7 +77,7 @@ test('10-16：空中時間被舊攝影機與一堆 SSID 的信標佔掉；調最
   // 筆電恢復到連線速率的一半左右（Wi-Fi 的實際吞吐量）
   await pick(page, 'nb', '終端機');
   await typeCmd(page, 'clear', 'iperf3 -c 10.0.0.20');
-  await expect(out(page)).toContainText(/ 72 Mbits\/sec/, { timeout: 20000 });
+  await expect(out(page)).toContainText(/72\.\d Mbits\/sec/, { timeout: 20000 });
   await expect(out(page)).not.toContainText('空中時間被佔掉了');
   await page.evaluate(() => { window.linkup.settleNow(); window.linkup.state.answers = { air: 'air', min: 'both' }; });
   expect(await runAll(page)).toEqual([true, true, true, true, true, true]);

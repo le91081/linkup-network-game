@@ -262,10 +262,11 @@ export const EXTRA = [
       '端到端的速率看最慢的一段：中間只要有一條 100 Mbps 的舊線、一個協商成半雙工的埠、一台 Hub、一段被灌滿的線路，兩端再快都沒有用。iperf3 量到的數字低，接著就是一段一段找出那個瓶頸。',
       '延遲（往返時間，ping 看得到）影響互動的感覺與 TCP 的速度：TCP 每送一批要等確認，延遲越長、掉包越多，速率掉得越兇。掉包 1% 對傳檔案是慢很多，對語音是聽得出來的破音。語音與視訊另外怕 jitter：一般的建議是單向延遲 150 ms 以內、jitter 30 ms 以內、掉包 1% 以內。',
       '量的時候要分清楚量的是什麼：ping 量延遲與掉包，不量頻寬；iperf3 量兩台主機之間的吞吐量（對面要先跑 iperf3 -s）；SNMP 與 show interfaces 看的是每一段線路的使用率與錯誤計數；NetFlow 告訴你是誰在用。',
+      'iperf3 的報表怎麼看：預設跑 10 秒、每秒一行。Transfer 是那一秒送了多少位元組（1 MByte = 1024 × 1024），Bitrate 是位元（1 Mbit = 1,000,000），所以 112 MBytes 一秒大約是 941 Mbits/sec。Retr 是那一秒重送了幾個區段 —— 健康的有線網路應該一直是 0；Cwnd 是送的那一端的擁塞視窗，遇到遺失會縮小。最後兩行是總結：sender 是送出去的量，receiver 是對方真的收到的量（時間多一點點，因為要等最後的資料到達）。-R 反過來量（對方送、這台收），這時每秒那幾行沒有 Retr 和 Cwnd，因為那是送的那一端才知道的。',
     ],
     steps: { t: '「很慢」的排查順序', items: ['先重現並量出數字：從哪裡到哪裡、iperf3 多少、ping 的延遲與掉包多少。', '換一個方向再量（iperf3 -R）：只有一個方向慢，多半是那個方向的線路被佔滿或有錯誤。', '沿著路徑看每一段：協商出來的速率與雙工、CRC 與 collisions 計數、使用率。', '找到最慢或有錯誤的那一段：是線材、設定（寫死的速率）、舊設備，還是真的被用滿。', '被用滿：用 NetFlow 找出是誰，決定要限速、排優先，還是升級線路。'] },
-    pit: ['用 ping 通不通判斷快不快：ping 只送幾個小封包，雙工不一致時照樣通，一傳大檔案就慢。', '把連線速率當成吞吐量：Wi-Fi 的 866 Mbps、交換器埠的 1 Gbps 都只是上限。', '只量一次、只量一個方向。', '測速的兩端自己就是瓶頸（舊筆電、USB 網卡、走 Wi-Fi）：先用有線、確定是好的設備當基準。', '看到線路使用率 100% 就直接升級頻寬：先看是誰在用，可能只是一台在備份。'],
-    cmd: [{ v: 'Linux', c: ['iperf3 -s', 'iperf3 -c 10.0.0.20', 'iperf3 -c 10.0.0.20 -R', 'ping -c 20 10.0.0.20', 'traceroute 10.0.0.20', 'ethtool eth0'] }, { v: 'Cisco IOS', c: ['show interfaces status', 'show interfaces GigabitEthernet0/1', 'show interfaces counters errors', 'show ip cache flow'] }],
+    pit: ['用 ping 通不通判斷快不快：ping 只送幾個小封包，雙工不一致時照樣通，一傳大檔案就慢。', 'iperf3 -c 名稱：iperf3 只連 getaddrinfo 給的第一個位址（有 IPv6 的電腦通常是 AAAA），那一個不通就直接失敗、不會換 IPv4 —— 量的可能根本不是你以為的那條路，用 -4 / -6 指定。', 'MBytes 和 Mbits 搞混：Transfer 是位元組（1024 進位），Bitrate 是位元（1000 進位），差了 8 倍多。', '把連線速率當成吞吐量：Wi-Fi 的 866 Mbps、交換器埠的 1 Gbps 都只是上限。', '只量一次、只量一個方向。', '測速的兩端自己就是瓶頸（舊筆電、USB 網卡、走 Wi-Fi）：先用有線、確定是好的設備當基準。', '看到線路使用率 100% 就直接升級頻寬：先看是誰在用，可能只是一台在備份。'],
+    cmd: [{ v: 'Linux', c: ['iperf3 -s', 'iperf3 -c 10.0.0.20', 'iperf3 -c 10.0.0.20 -R', 'iperf3 -c 10.0.0.20 -t 30                   # 跑 30 秒', 'iperf3 -c 2001:db8::20                       # IPv6', 'iperf3 -c srv.example.com -4                 # 名稱只連第一個位址：-4 / -6 指定用哪一種', 'ping -c 20 10.0.0.20', 'traceroute 10.0.0.20', 'ethtool eth0'] }, { v: 'Cisco IOS', c: ['show interfaces status', 'show interfaces GigabitEthernet0/1', 'show interfaces counters errors', 'show ip cache flow'] }],
     see: ['duplex', 'crc', 'tcp-flow', 'qos', 'snmp', 'netflow', 'wifi-slow', 'icmp', 'troubleshooting'],
   },
   {

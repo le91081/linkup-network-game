@@ -21,6 +21,8 @@ import { counters, onBulk } from '../engine/wire.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
+import { iperfReport, IPERF_PORT, IPERF_MAX_TIME } from '../engine/iperf.js';
+import { rttSamples } from '../engine/latency.js';
 import { addrText, gaiText, nextNote, sshFam, sshRemote } from './term-addrs.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
@@ -86,7 +88,7 @@ const HELP = [
   '  ssh <帳號>@<IP>         登入網路設備的命令列（加密）。輸入 exit 登出；telnet <IP> 是明文的，帳號密碼在線路上看得到',
   '  ssh <帳號>@<IP> "<指令>"  只在對方執行這一條、印出結果就回來（加 > 檔名 存成本機的檔案，例如 ssh admin@10.0.99.1 "show running-config" > sw1.cfg）',
   '  snmpwalk -v2c -c <community> <IP> [OID]   用 SNMP 問設備（snmpget 問幾個物件、snmpset 改值；OID 例如 system、ifDescr、sysName.0）',
-  '  iperf3 -c <IP> [-R]     量測到另一台主機的實際傳輸速率（跑 10 秒；-R 反過來：對方送、這台收，也就是下載的方向）',
+  '  iperf3 -c <IP 或名稱> [-t 秒] [-R] [-4|-6]   量測到另一台主機的實際傳輸速率（預設跑 10 秒、每秒印一行；-R 反過來：對方送、這台收，也就是下載的方向）',
   '  date / timedatectl      這台電腦的時間、NTP 同步的狀態（sudo timedatectl set-ntp true 打開自動校時）',
   '  sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   安裝公司的根憑證（ls /etc/ssl/certs 看信任哪些）',
   '  clear                   清除畫面',
@@ -780,35 +782,66 @@ export function buildTerminal(ctx, body) {
         }
       }
     } else if (c === 'iperf3' || c === 'iperf') {
-      // --connect-timeout <毫秒>：建立控制連線最多等這麼久
+      // iperf3 3.16：-c <伺服器> [-p 埠] [-t 秒] [-R] [-4 | -6] [--connect-timeout 毫秒]
       const io = takeSecs(args, ['--connect-timeout']);
-      const t = io.rest.filter((x) => !x.startsWith('-'))[0];
-      const ip = parseIp(t || '');
-      if (ip == null) print('用法：iperf3 -c <伺服器 IP>', 'warn');
-      else {
-        const rev = args.some((x) => x === '-R' || x === '--reverse'); // 反方向：資料是對方送過來的
-        const spec = { proto: 'tcp', dst: ip, dport: 5201 };
-        const first = transact(st(), dev.id, spec);
-        app.showTrace(`${dev.name}> ${line}`, first.log, first.hops, first);
-        const w = await waitConn(first, { spec, timeout: io.secs / 1000, by: `--connect-timeout ${io.secs}`, title: `${dev.name}> ${line}`, onAbort: [{ t: 'iperf3: interrupt - the client has terminated', c: 'bad' }] });
-        if (w.aborted) return stop();
-        const res = w.res;
-        if (!res.ok && wasReset(res)) { print('iperf3: error - unable to receive control message - port may not be available, the other side may have stopped running, etc.: Connection reset by peer', 'bad'); print('  ↳ ' + RESET_NOTE + res.reason, 'hint'); }
-        else if (!res.ok) { print(`iperf3: error - unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: ${connErr4(res) || 'Connection timed out'}`, 'bad'); unrHint(res); print('  ↳ ' + (w.note || res.reason), 'hint'); }
-        else {
-          const m = throughput(st(), res.hops, res.mss, rev, res.utm);
-          onBulk(st(), res.hops, m.mbps, 10, m.retr); // 10 秒內實際送了多少資料：計數器跟著增加
-          const amt = (mbps) => { const mb = (mbps * 10) / 8; return mb >= 1000 ? (mb / 1000).toFixed(2) + ' GBytes' : mb >= 1 ? mb.toFixed(1) + ' MBytes' : (mb * 1000).toFixed(0) + ' KBytes'; };
-          const rate = (mbps) => (mbps >= 1 ? `${mbps} Mbits/sec` : `${Math.round(mbps * 1000)} Kbits/sec`);
-          print(`Connecting to host ${fmtIp(ip)}, port 5201`);
-          if (rev) print(`Reverse mode, remote host ${fmtIp(ip)} is sending`);
-          print(`[  5] local ${fmtIp(res.srcIp)} port ${res.sport} connected to ${fmtIp(ip)} port 5201`, 'pre');
-          print('[ ID] Interval           Transfer     Bitrate         Retr', 'pre');
-          print(`[  5]   0.00-10.00  sec  ${amt(m.mbps).padStart(11)}  ${rate(m.mbps).padEnd(15)} ${String(m.retr).padStart(4)}   sender`, m.retr ? 'bad' : 'ok');
-          print(`[  5]   0.00-10.00  sec  ${amt(m.mbps).padStart(11)}  ${rate(m.mbps).padEnd(15)}        receiver`, 'pre');
-          print('');
-          print(`  ↳ 最慢的一段：${m.where}`, m.retr ? 'hint' : 'dim');
-          app.tick(10); // 測試本身跑了 10 秒
+      let host = '', port = IPERF_PORT, secs = 10, fam = 0, rev = false, server = false, bad = '';
+      for (let k = 0; k < io.rest.length; k++) {
+        const x = io.rest[k];
+        if (x === '-c' || x === '--client') host = io.rest[++k] || '';
+        else if (x === '-p' || x === '--port') { const p = +io.rest[++k]; if (!(Number.isInteger(p) && p >= 1 && p <= 65535)) bad ||= 'port number must be between 1 and 65535 inclusive'; else port = p; }
+        else if (x === '-t' || x === '--time') { secs = parseInt(io.rest[++k], 10) || 0; if (secs > IPERF_MAX_TIME) bad ||= `test duration too long (maximum = ${IPERF_MAX_TIME} seconds)`; }
+        else if (x === '-R' || x === '--reverse') rev = true;
+        else if (x === '-4' || x === '--version4') fam = 4;
+        else if (x === '-6' || x === '--version6') fam = 6;
+        else if (x === '-s' || x === '--server') server = true;
+      }
+      if (!host && !server && !bad) bad = 'must either be a client (-c) or server (-s)';
+      if (bad) {
+        print(`iperf3: parameter error - ${bad}`, 'bad');
+        print('');
+        print('Usage: iperf3 [-s|-c host] [options]', 'pre');
+        print('       iperf3 [-h|--help] [-v|--version]', 'pre');
+        if (!host && !server) print('  ↳ 用法：iperf3 -c <伺服器的 IP 或名稱> [-t 秒數] [-R] [-4 | -6]（-c 不能省略）', 'hint');
+      } else if (server && !host) {
+        print('  ↳ 模擬裡每台主機都已經在跑 iperf3 -s（聽 TCP 5201）：直接到另一台打 iperf3 -c <這台的位址> 就可以測', 'hint');
+      } else if (secs < 1) {
+        print('  ↳ -t 0 是一直跑到按 Ctrl+C 為止：模擬裡請給秒數（-t 30）', 'hint');
+      } else {
+        // 名稱：A 與 AAAA 都問（-4 / -6 只問那一種），但 iperf3 只連第一個位址（net.c 的 netdial 不會換下一個）
+        const r = resolveAll(st(), dev.id, host, fam);
+        if (!r.ok) {
+          print(`iperf3: error - unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: ${gaiText(r)}`, 'bad');
+          print('  ↳ ' + r.reason, 'hint');
+        } else {
+          const addr = r.addrs[0], v6 = addr.v6, at = addrText(addr);
+          const spec = v6 ? { proto: 'tcp', dport: port } : { proto: 'tcp', dst: addr.ip, dport: port };
+          const first = v6 ? transact6(st(), dev.id, addr.ip, spec) : transact(st(), dev.id, spec);
+          app.showTrace(`${dev.name}> ${line}`, [...r.log, ...first.log], [...r.hops, ...first.hops], first);
+          const w = await waitConn(first, { ...(v6 ? { v6: true, dst: addr.ip } : {}), spec, timeout: io.secs / 1000, by: `--connect-timeout ${io.secs}`, title: `${dev.name}> ${line}`, onAbort: [{ t: 'iperf3: interrupt - the client has terminated', c: 'bad' }] });
+          if (w.aborted) return stop();
+          const res = w.res;
+          const others = r.addrs.length > 1 ? `  ↳ ${host} 還有 ${r.addrs.slice(1).map(addrText).join('、')}，但 iperf3 只連 getaddrinfo 給的第一個位址（${at}），失敗了不會換下一個：加 ${v6 ? '-4' : '-6'} 指定用另一種` : '';
+          if (!res.ok && connErrno(res, dev.id, v6) === 'reset') { print('iperf3: error - unable to receive control message - port may not be available, the other side may have stopped running, etc.: Connection reset by peer', 'bad'); print('  ↳ ' + RESET_NOTE + res.reason, 'hint'); }
+          else if (!res.ok) {
+            print(`iperf3: error - unable to connect to server - server may have stopped running or use a different port, firewall issue, etc.: ${(v6 ? connErr6(res) : connErr4(res)) || 'Connection timed out'}`, 'bad');
+            unrHint(res, v6);
+            if (port !== IPERF_PORT && /refused/.test((v6 ? connErr6(res) : connErr4(res)) || '')) print(`  ↳ iperf3 -s 預設聽 ${IPERF_PORT} 埠：-p ${port} 那裡沒有伺服器`, 'hint');
+            else print('  ↳ ' + (w.note || res.reason), 'hint');
+            if (others) print(others, 'hint');
+          } else {
+            const m = throughput(st(), res.hops, res.mss, rev, res.utm);
+            const retr = Math.round((m.retr * secs) / 10); // throughput 的重送次數是 10 秒的量
+            const rtt = rttSamples(st(), res, 1, 1514)[0];
+            const rep = iperfReport({ mbps: m.mbps, retr, secs, rev, rttMs: rtt, mss: res.mss });
+            const me = v6 ? fmtIp6(res.srcIp) : fmtIp(res.srcIp), sport = res.sport ?? 40000 + (Number(BigInt.asUintN(16, BigInt(res.srcIp || 0))) % 20000);
+            print(`Connecting to host ${host}, port ${port}`);
+            if (rev) print(`Reverse mode, remote host ${host} is sending`);
+            print(`[  5] local ${me} port ${sport} connected to ${at} port ${port}`, 'pre');
+            for (const l of rep.lines) print(l.t, l.c);
+            print(`  ↳ 最慢的一段：${m.where}`, retr ? 'hint' : 'dim');
+            onBulk(st(), res.hops, m.mbps, secs, retr); // 這段時間實際送了多少資料：計數器跟著增加
+            app.tick(secs); // 測試本身跑了這麼久
+          }
         }
       }
     } else if ((c === 'ls' || c === 'pwd') && !dev.git && !dev.tf && !dev.ansible) {

@@ -39,7 +39,7 @@ test('6-22：專線被 UDP 洪水灌滿，請業者黑洞被打的位址；API �
   await pick(page, 'pc', '終端機');
   await typeCmd(page, 'iperf3 -c 93.184.216.50 -R');
   await expect(out(page)).toContainText('Reverse mode, remote host 93.184.216.50 is sending', { timeout: 20000 });
-  await expect(out(page)).toContainText(/ \d{1,2}(\.\d)? Mbits\/sec/);
+  await expect(out(page)).toContainText(/ \d{1,2}\.\d{1,2} Mbits\/sec/);
   await expect(out(page)).toContainText('整條線被洪水流量灌滿了');
   // API 伺服器：SYN flood，SYN cookie 是關著的
   await pick(page, 'api', '終端機');
