@@ -24,7 +24,7 @@ import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { iperfReport, IPERF_PORT, IPERF_MAX_TIME } from '../engine/iperf.js';
 import { rttSamples } from '../engine/latency.js';
 import { addrText, gaiText, nextNote, sshFam, sshRemote } from './term-addrs.js';
-import { FILTER_PROGS, PIPE_PROGS, exitOf, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, shellWords, splitList, splitPipeline } from './term-pipe.js';
+import { FILTER_PROGS, PIPE_PROGS, exitOf, parseSleep, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, shellWords, splitList, splitPipeline } from './term-pipe.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -83,6 +83,7 @@ const HELP = [
   '  resolvectl status       這台用哪幾台 DNS 伺服器（resolvectl show-cache 看快取、resolvectl flush-caches 清掉、resolvectl query <網域> 經過快取查詢）',
   '  curl http(s)://<主機>[:埠]   開網頁：HTTPS 會驗證憑證（-k 略過、-v 看憑證、-I 只看標頭、-L 跟著轉址）',
   '  curl -O ftp://<主機>/<路徑>  用 FTP 抓檔案（沒寫帳號是 anonymous；-u 帳號:密碼、-T <檔名> 上傳、網址最後是 / 列目錄、-v 看每一句指令）',
+  '  wget http(s)://<主機>/<路徑>   下載存成檔案（-O - 印在螢幕上、-q 安靜、-S 看伺服器的標頭、--spider 只確認在不在）；連線逾時會再試（-t 次數）',
   '  wget ftp://<主機>/<路徑>    同上，印出 ==> CWD、RETR 每一步；-O <檔名> 換名字（-O - 印在螢幕上），同名的不蓋掉（存成 檔名.1）',
   '  nc -zv <IP> <埠>        測試某個 TCP 連接埠通不通（telnet <IP> <埠> 也可以）。SYN 沒有回答會停在那裡等重送，Ctrl+C 停止；nc -w 3、curl --connect-timeout 3 只等 3 秒',
   '  ssh <帳號>@<IP>         登入網路設備的命令列（加密）。輸入 exit 登出；telnet <IP> 是明文的，帳號密碼在線路上看得到',
@@ -94,6 +95,7 @@ const HELP = [
   '  指令 | grep 字 | wc -l   管線：grep [-i -v -c -n -o -w -E -A/-B/-C 行數]、head / tail -n、wc -l、sort [-n -r -u -k -V]、uniq -c、cut -d -f、awk \'{print $2}\'、tee',
   '  指令 > 檔名 / >> 檔名    輸出存成檔案（2>/dev/null 丟掉錯誤訊息、2>&1 錯誤訊息也一起）；echo、history',
   '  a; b · a && b · a || b  指令串：照順序做 / 前一個成功才做 / 失敗才做；echo $? 看上一個指令的結束狀態',
+  '  sleep <秒>              等一下再做下一個（sleep 3; curl …；1.5、2m 也可以）：照模擬時間數，Ctrl+C 停止',
   '  clear                   清除畫面',
 ];
 
@@ -178,7 +180,7 @@ export function buildTerminal(ctx, body) {
   /**
    * first：第一次的結果。沒有卡住就原樣回傳；卡住的話先印出原因，再等到有結果（ui/jobs.js 跟著模擬時鐘重送 SYN）、逾時或 Ctrl+C。
    * o = { v6, dst, spec（transact / transact6 的 spec）, run（自己決定怎麼再連一次）, timeout（程式自己的期限，秒）, by（那個期限是怎麼寫的）,
-   *       opt（這個工具可以用什麼選項縮短等待）, title（追蹤紀錄的標題）, onAbort（Ctrl+C 之後工具自己印的那幾行）,
+   *       opt（這個工具可以用什麼選項縮短等待）, title（追蹤紀錄的標題）, onAbort（Ctrl+C 之後工具自己印的那幾行）, tail（還沒印完的那一行）, quiet（再試的時候不再說明）,
    *       不是 TCP 的時候（tftp）：hangs（(結果) => 還要不要等）, at / giveUp（自己的重送時間表）, noun（重送的是什麼）, traceOf（(結果) => 給動畫用的那一趟）,
    *       tip（{ flag, text }：第一次卡住時的說明）, giveNote（(w) => 放棄時的說明） }
    * 回傳 { res（最後一次的結果）, aborted, timedOut: 'kernel' | 'app', waited（秒）, retx（重送了幾次）, note（逾時的說明，接在工具自己的訊息後面） }
@@ -186,16 +188,20 @@ export function buildTerminal(ctx, body) {
   const waitConn = (first, o = {}) => {
     if (!(o.hangs ? o.hangs(first) : connHangs(first, dev.id, !!o.v6))) return Promise.resolve({ res: first });
     const noun = o.noun || ' SYN';
-    print('  ↳ ' + first.reason, 'hint');
-    if (o.tip) { if (!app[o.tip.flag]) { app[o.tip.flag] = true; print('  ↳ ' + o.tip.text, 'hint'); } } else if (!app.connTold) {
-      app.connTold = true;
-      const sch = synScheduleOf(st(), dev.id), when = sch.at.length > 8 ? `${sch.at.slice(0, 8).join('、')}…` : sch.at.join('、');
-      print(`  ↳ 連線卡住了（connect 還沒回來）：SYN 送出去之後什麼都沒收到。Linux 會在第 ${when} 秒重送 SYN（封包擷取看得到；net.ipv4.tcp_syn_retries = ${sch.retries}${sch.retries === 6 ? '，sudo sysctl -w net.ipv4.tcp_syn_retries=2 可以改成第 7 秒就放棄' : ''}），到第 ${sch.giveUp} 秒才放棄。不想等就按 Ctrl+C${o.opt ? `，或是用 ${o.opt} 只等 3 秒` : ''}；等的時候可以去改別台設備，下一次重送的 SYN 走的就是改過之後的網路`, 'hint');
+    // quiet：同一個工具再試一次（wget 的 --tries），原因與說明第一次已經說過了
+    if (!o.quiet) {
+      print('  ↳ ' + first.reason, 'hint');
+      if (o.tip) { if (!app[o.tip.flag]) { app[o.tip.flag] = true; print('  ↳ ' + o.tip.text, 'hint'); } } else if (!app.connTold) {
+        app.connTold = true;
+        const sch = synScheduleOf(st(), dev.id), when = sch.at.length > 8 ? `${sch.at.slice(0, 8).join('、')}…` : sch.at.join('、');
+        print(`  ↳ 連線卡住了（connect 還沒回來）：SYN 送出去之後什麼都沒收到。Linux 會在第 ${when} 秒重送 SYN（封包擷取看得到；net.ipv4.tcp_syn_retries = ${sch.retries}${sch.retries === 6 ? '，sudo sysctl -w net.ipv4.tcp_syn_retries=2 可以改成第 7 秒就放棄' : ''}），到第 ${sch.giveUp} 秒才放棄。不想等就按 Ctrl+C${o.opt ? `，或是用 ${o.opt} 只等 3 秒` : ''}；等的時候可以去改別台設備，下一次重送的 SYN 走的就是改過之後的網路`, 'hint');
+      }
     }
     if (app.paused) print(`  ↳ 模擬時間暫停中：按上方的繼續，重送的${o.noun || ' SYN '}才會送出去`, 'hint');
     const waiting = new Promise((done) => {
       const job = connStart(st(), dev.id, { v6: !!o.v6, dst: o.dst, spec: o.spec, run: o.run, timeout: o.timeout, first, at: o.at, giveUp: o.giveUp, hangs: o.hangs });
       if (o.onAbort) job.onAbort = o.onAbort;
+      if (o.tail) job.tail = o.tail; // 還沒印完的那一行：Ctrl+C 的 ^C 回顯在它後面
       job.finish = (w) => {
         dev = st().devices[dev.id] || dev;
         if (w.changed) {
@@ -212,6 +218,33 @@ export function buildTerminal(ctx, body) {
     });
     draw(); // 指令還在跑：提示字元收起來，輸入框提示 Ctrl+C
     return waiting;
+  };
+  /** 照模擬時鐘等 secs 秒（coreutils 的 sleep、wget 再試之前的等待）：時間暫停的時候不會往下數，inf 一直等；Ctrl+C 中斷回傳 { aborted: true } */
+  const sleepSim = (secs) => {
+    if (!(secs > 0)) return Promise.resolve({});
+    return new Promise((done) => {
+      const job = connStart(st(), dev.id, { at: [], giveUp: secs, first: {}, hangs: () => true, run: () => ({}) });
+      job.finish = (w) => { dev = st().devices[dev.id] || dev; done({ aborted: !!w.aborted }); };
+      (app.jobs ||= {})[dev.id] = job;
+      draw(); // 指令還在跑：提示字元收起來，輸入框提示 Ctrl+C
+    });
+  };
+  /**
+   * 接在同一行後面印：wget 的「Connecting to …... 」連線卡住時先印出來，有了結果再改成「… connected.」/「… failed: 原因.」。
+   * 那一行可能在畫面上、管線裡（2>&1）或 2> 的檔案裡；找不到（2>/dev/null）就照一般的印
+   */
+  const amend = (t0, t, c) => {
+    const back = (arr, f) => { for (let i = arr.length - 1; i >= Math.max(0, arr.length - 16); i--) if (f(arr[i])) return i; return -1; };
+    const p = pipeOf(app, dev.id);
+    if (p) {
+      const i = back(p.buf, (l) => l.t === t0);
+      if (i >= 0) { p.buf[i] = { t, c }; return; }
+      const j = back(p.errBuf, (l) => l === t0);
+      if (j >= 0) { p.errBuf[j] = t; return; }
+    }
+    const i = back(logs, (l) => l.t === t0);
+    if (i >= 0) { logs[i] = { t, c: c || logs[i].c }; return; }
+    print(t, c);
   };
   /** curl 的 --connect-timeout <秒>、-m / --max-time <秒>：連線階段的期限是兩個裡面比較短的那一個。rest 是拿掉這些選項之後的參數 */
   const curlOpts = (args) => {
@@ -492,7 +525,7 @@ export function buildTerminal(ctx, body) {
   };
 
   // 檔案傳輸（scp / sftp / tftp / ftp）與家目錄裡的檔案：ui/term-xfer.js、ui/term-ftp.js
-  const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, cols, unrHint, USER, HOST, RESET_NOTE, piped, exit: (n) => setCode(n) });
+  const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, sleep: sleepSim, amend, cols, unrHint, USER, HOST, RESET_NOTE, piped, exit: (n) => setCode(n) });
 
   /** bash 的變數：$HOME、$USER、$HOSTNAME、$PWD、$SHELL（$? 這類沒有做） */
   const shVars = () => { const rel = xfer.cwd(); return { HOME: `/home/${USER}`, USER, LOGNAME: USER, HOSTNAME: HOST, PWD: `/home/${USER}${rel ? '/' + rel : ''}`, SHELL: '/bin/bash', '?': (app.lastStatus || {})[dev.id] || 0 }; };
@@ -759,6 +792,16 @@ export function buildTerminal(ctx, body) {
     else if (c === 'clear') logs.length = 0;
     else if (c === 'true' || c === ':') { /* 什麼都不做，結束狀態 0 */ }
     else if (c === 'false') setCode(1);
+    else if (c === 'sleep') {
+      // coreutils 的 sleep：照模擬時鐘等（時間暫停的時候不會往下數），Ctrl+C 中斷是 130
+      const r = parseSleep(shellWords(line, shVars()).slice(sudo ? 2 : 1));
+      if (r.text) r.text.forEach((l) => print(l, 'pre'));
+      else if (r.err) { r.err.forEach((l) => print(l, /^sleep: /.test(l) ? 'bad' : '')); setCode(1); }
+      else {
+        if (app.paused) print('  ↳ 模擬時間暫停中：按上方的繼續，sleep 才會往下數', 'hint');
+        if ((await sleepSim(r.secs)).aborted) return stop();
+      }
+    }
     else if (WIN_CMD[c]) {
       print(`${cmd}: command not found`, 'warn');
       print('  ↳ 那是 Windows 的指令。這台是 Linux：' + WIN_CMD[c], 'hint');

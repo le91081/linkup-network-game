@@ -8,6 +8,7 @@ import { fmtIp } from '../engine/ip.js';
 import { fmtIp6 } from '../engine/ip6.js';
 import { CONN_ERR, connErrno, resolveAll, transact } from '../engine/sim.js';
 import { transact6 } from '../engine/sim6.js';
+import { connHangs } from '../engine/connjob.js';
 import { tlsCheck, certSelf } from '../engine/web.js';
 import { homeFiles, homePut } from '../engine/hostxfer.js';
 import { md5Of } from '../engine/files.js';
@@ -27,7 +28,7 @@ const FLAG_L = {
   '--quiet': 'quiet', '--verbose': 'verbose', '--no-verbose': 'noVerbose', '--server-response': 'serverResponse', '--spider': 'spider', '--no-check-certificate': 'insecure', '--check-certificate': 'checkCert',
   '--inet4-only': 'v4', '--inet6-only': 'v6', '--continue': 'cont', '--timestamping': 'timestamping', '--help': 'help', '--version': 'version', '--debug': 'debug', '--no-remove-listing': 'keepList',
   '--passive-ftp': 'passiveFtp', '--no-passive-ftp': 'activeFtp', '--no-proxy': 'noProxy', '--content-disposition': 'contentDisposition', '--convert-links': 'convertLinks', '--recursive': 'recursive',
-  '--mirror': 'mirror', '--page-requisites': 'pageReq', '--force-directories': 'forceDirs', '--no-clobber': 'noClobber', '--show-progress': 'showProgress', '--no-hsts': 'noHsts',
+  '--retry-connrefused': 'retryRefused', '--mirror': 'mirror', '--page-requisites': 'pageReq', '--force-directories': 'forceDirs', '--no-clobber': 'noClobber', '--show-progress': 'showProgress', '--no-hsts': 'noHsts',
 };
 // 要一個值的
 const VAL_S = { O: 'out', t: 'tries', T: 'timeout', U: 'ua', P: 'prefix', o: 'logFile', a: 'appendLog', e: 'execute', i: 'inputFile', l: 'level', w: 'wait', A: 'accept', R: 'reject' };
@@ -35,11 +36,11 @@ const VAL_L = {
   '--output-document': 'out', '--tries': 'tries', '--timeout': 'timeout', '--connect-timeout': 'connTimeout', '--read-timeout': 'readTimeout', '--dns-timeout': 'dnsTimeout', '--user-agent': 'ua',
   '--header': 'header', '--method': 'method', '--post-data': 'postData', '--body-data': 'bodyData', '--max-redirect': 'maxRedirect', '--user': 'user', '--password': 'pass', '--http-user': 'user',
   '--http-password': 'pass', '--ftp-user': 'ftpUser', '--ftp-password': 'ftpPass', '--directory-prefix': 'prefix', '--output-file': 'logFile', '--append-output': 'appendLog', '--referer': 'referer',
-  '--execute': 'execute', '--input-file': 'inputFile', '--level': 'level', '--wait': 'wait', '--limit-rate': 'limitRate', '--accept': 'accept', '--reject': 'reject', '--progress': 'progress',
+  '--waitretry': 'waitretry', '--execute': 'execute', '--input-file': 'inputFile', '--level': 'level', '--wait': 'wait', '--limit-rate': 'limitRate', '--accept': 'accept', '--reject': 'reject', '--progress': 'progress',
 };
 // 認得、這個模擬沒有做的（照沒有這個選項執行，說一聲）
 const UNMODELED = new Set(['timestamping', 'cont', 'debug', 'convertLinks', 'recursive', 'mirror', 'pageReq', 'forceDirs', 'prefix', 'logFile', 'appendLog', 'execute', 'inputFile', 'level', 'wait', 'limitRate', 'accept', 'reject', 'contentDisposition', 'noProxy']);
-const NUMERIC = new Set(['tries', 'timeout', 'connTimeout', 'readTimeout', 'dnsTimeout', 'maxRedirect']);
+const NUMERIC = new Set(['tries', 'timeout', 'connTimeout', 'readTimeout', 'dnsTimeout', 'maxRedirect', 'waitretry']);
 
 /**
  * wget 的參數（不含 wget 本身）：回傳 { o, urls, err（照 wget 印的錯誤，後面接 Usage，結束狀態 2）, skipped（認得、沒有做的選項） }。
@@ -108,8 +109,8 @@ export const WGET_HELP = [
   'GNU Wget 1.21.4, a non-interactive network retriever.', 'Usage: wget [OPTION]... [URL]...', '', 'Mandatory arguments to long options are mandatory for short options too.', '',
   'Startup:', '  -V,  --version                   display the version of Wget and exit', '  -h,  --help                      print this help', '',
   'Logging and input file:', '  -q,  --quiet                     quiet (no output)', '  -v,  --verbose                   be verbose (this is the default)', '  -nv, --no-verbose                turn off verboseness, without being quiet', '',
-  'Download:', '  -t,  --tries=NUMBER              set number of retries to NUMBER (0 unlimits)', '  -O,  --output-document=FILE      write documents to FILE', '  -S,  --server-response           print server response',
-  '       --spider                    don\'t download anything', '  -T,  --timeout=SECONDS           set all timeout values to SECONDS', '       --connect-timeout=SECS      set the connect timeout to SECS',
+  'Download:', '  -t,  --tries=NUMBER              set number of retries to NUMBER (0 unlimits)', '       --retry-connrefused         retry even if connection is refused', '  -O,  --output-document=FILE      write documents to FILE', '  -S,  --server-response           print server response',
+  '       --spider                    don\'t download anything', '       --waitretry=SECONDS         wait 1..SECONDS between retries of a retrieval', '  -T,  --timeout=SECONDS           set all timeout values to SECONDS', '       --connect-timeout=SECS      set the connect timeout to SECS',
   '  -4,  --inet4-only                connect only to IPv4 addresses', '  -6,  --inet6-only                connect only to IPv6 addresses', '       --user=USER                 set both ftp and http user to USER',
   '       --password=PASS             set both ftp and http password to PASS', '', 'HTTP options:', '       --header=STRING             insert STRING among the headers',
   '       --max-redirect              maximum redirections allowed per page', '  -U,  --user-agent=AGENT          identify as AGENT instead of Wget/VERSION', '       --post-data=STRING          use the POST method; send STRING as the data',
@@ -135,7 +136,7 @@ export function wgetCertWhy(msg) {
 // ───────────────────────── wget http(s):// ─────────────────────────
 
 /**
- * env：terminal.js 給檔案傳輸工具的那一份（app, dev(), st, print, commit, waitConn, cols, unrHint, exit）；
+ * env：terminal.js 給檔案傳輸工具的那一份（app, dev(), st, print, commit, waitConn, sleep（照模擬時鐘等）, amend（接在同一行後面印）, cols, unrHint, exit）；
  * h：{ hint, spend, hp, cwd, localSpot（存得下去嗎）, outText（-O - 的內容印在 stdout） }
  */
 export function wgetHttpTool(env, h) {
@@ -145,59 +146,74 @@ export function wgetHttpTool(env, h) {
   /** 一個網址（跟著轉址一直抓到最後）。o 是 parseWget 的選項；被 Ctrl+C 打斷回傳 false */
   async function one(url0, o, line) {
     const quiet = !!o.quiet, nv = !!o.noVerbose && !o.verbose;
-    const out = (t, c) => { if (!quiet && !nv) print(t, c); }; // 一般的訊息：-q、-nv 都不印
-    const err = (t) => { if (!quiet) print(t, 'bad'); }; // 錯誤：-nv 照印，-q 不印
+    const out = (t, c) => { if (!quiet && !nv) print(t, c); }; // 一般的訊息（LOG_VERBOSE）：-q、-nv 都不印
+    const err = (t) => { if (!quiet) print(t, 'bad'); }; // 錯誤（LOG_NOTQUIET）：-nv 照印，-q 不印
     const now = () => { const t = plainStamp(st(), dev()); return `${t.date} ${t.time}`; };
     const title = `${dev().name}> ${line}`;
     const method = o.method ? o.method.toUpperCase() : o.spider ? 'HEAD' : o.postData != null || o.bodyData != null ? 'POST' : 'GET';
     const maxR = o.maxRedirect != null ? +o.maxRedirect : WGET_MAX_REDIRS;
     const fam = o.v4 ? 4 : o.v6 ? 6 : 0, secs = +o.connTimeout || +o.timeout || 0, by = o.connTimeout ? `--connect-timeout=${o.connTimeout}` : `--timeout=${o.timeout}`;
+    // 再試（http.c 的 http_loop）：--tries 預設 20（0 或 inf 是一直試），第 n 次之前等 n−1 秒、最多 --waitretry 秒（預設 10）
+    const tries = o.tries == null ? 20 : /^inf/i.test(o.tries) || +o.tries === 0 ? Infinity : Math.max(1, Math.floor(+o.tries));
+    const wr = o.waitretry != null ? +o.waitretry : 10;
     let url = /^[a-z][a-z0-9+.-]*:\/\//i.test(url0) ? url0 : 'http://' + url0;
     let last = null; // 上一個連線（同一台主機、同一個埠：Reusing existing connection）
-    const seen = new Set(); // 查過的名稱（wget 有自己的 DNS 快取：轉址到同一台不會再印 Resolving）
+    const seen = new Set(); // 查過的名稱（wget 有自己的 DNS 快取：再試、轉址到同一台都不會再印 Resolving）
     for (let hop = 0; ; hop++) {
       const U = parseUrl(url);
       if (U.err) { err(U.err === 1 ? `${url}: Unsupported scheme ‘${U.scheme}’.` : `${url}: Invalid host name.`); env.exit(1); return undefined; }
       const { host, port, https } = U, shownUrl = U.url;
-      out(`--${now()}--  ${shownUrl}`);
-      // ── 連線 ──
-      const reuse = last && last.host === host && last.port === port && last.https === https;
-      let x = null, res = null, ipShown = '';
-      if (reuse) { out(`Reusing existing connection to ${U.v6lit ? `[${host}]` : host}:${port}.`); x = last.x; res = last.res; ipShown = last.ip; }
-      else {
-        const c = await connect(U, { out, err, title, fam, secs, by, seen, url: shownUrl });
-        if (c === false) return false;
-        if (c.fail) { env.exit(c.code || 4); return undefined; }
-        ({ x, res, ip: ipShown } = c);
-      }
-      // ── TLS ──
-      if (https && !reuse) {
-        const t = tls(x, res, host, port, o);
-        if (t.fail) {
-          for (const l of t.lines) err(l);
-          if (t.why) hint(t.why);
-          env.exit(t.code); return undefined;
+      let x = null, res = null, ipShown = '', rep = null;
+      for (let n = 1; ; n++) {
+        if (n > 1 && (await env.sleep(Math.min(n - 1, wr))).aborted) return false;
+        out(n > 1 ? `--${now()}--  (try:${String(n).padStart(2)})  ${shownUrl}` : `--${now()}--  ${shownUrl}`);
+        // 這一次沒成功（連線逾時、讀不到回應）：還能再試印 Retrying.，試滿了印 Giving up.
+        const again = () => {
+          if (n >= tries) { out('Giving up.'); out(''); return false; }
+          out('Retrying.'); out('');
+          if (n === 1 && !quiet) hint(`wget 會再試：第 n 次之前等 n−1 秒（最多 ${wr} 秒，--waitretry），${tries === Infinity ? '一直試下去' : `一共試 ${tries} 次`}（--tries${o.tries == null ? '，預設 20' : ''}）。按 Ctrl+C 停止；-t 1 只試一次`);
+          return true;
+        };
+        // ── 連線 ──
+        const reuse = n === 1 && last && last.host === host && last.port === port && last.https === https;
+        if (reuse) { out(`Reusing existing connection to ${U.v6lit ? `[${host}]` : host}:${port}.`); ({ x, res, ip: ipShown } = last); }
+        else {
+          const c = await connect(U, { out, err, quiet, nv, title, fam, secs, by, seen, url: shownUrl, n, retryRefused: !!o.retryRefused });
+          if (c === false) return false;
+          if (c.fail) { if (c.retry && again()) continue; env.exit(c.code || 4); return undefined; }
+          ({ x, res, ip: ipShown } = c);
+          // ── TLS ──（交握失敗、憑證驗證不過都不再試）
+          if (https) {
+            const t = tls(x, res, host, port, o);
+            if (t.fail) {
+              for (const l of t.lines) err(l);
+              if (t.why) hint(t.why);
+              env.exit(t.code); return undefined;
+            }
+            for (const l of t.warn || []) err(l);
+          }
         }
-        for (const l of t.warn || []) err(l);
+        // ── 要求與回應 ──
+        const plain443 = !https && port === 443 && x.kind !== 'block' && x.kind !== 'ctr' && x.kind !== 'reset';
+        rep = replyFor(x, { host: U.v6lit ? `[${host}]` : host, port, path: U.path, https, method, now: SIM_EPOCH + (st().clock || 0) * 1000, plain443 });
+        if (rep.fail && !rep.fail.h09) {
+          // 連上了、讀不到回應（被重設、對方一個字都沒送就關掉）：這條連線關掉，再試的時候重新連
+          const f = rep.fail, msg = f.code === 52 ? 'No data received.' : `Read error (${f.reset ? 'Connection reset by peer' : 'Connection timed out'}) in headers.`;
+          if (nv) err(msg); else out(`HTTP request sent, awaiting response... ${msg}`);
+          if (n === 1) hint(f.why);
+          last = null;
+          if (again()) continue;
+          env.exit(4); return undefined;
+        }
+        break;
       }
-      // ── 要求與回應 ──
-      const plain443 = !https && port === 443 && x.kind !== 'block' && x.kind !== 'ctr' && x.kind !== 'reset';
-      const rep = replyFor(x, { host: U.v6lit ? `[${host}]` : host, port, path: U.path, https, method, now: SIM_EPOCH + (st().clock || 0) * 1000, plain443 });
       const status = (t) => out(`HTTP request sent, awaiting response... ${t}`);
       const k = { out, err, now, nv, quiet, method, url: shownUrl, status };
-      if (rep.fail) {
-        const f = rep.fail, code = ctrSpeaks(x.image) === 'mysql' || ctrSpeaks(x.image) === 'redis' ? 0 : 4;
-        if (code === 0) return http09(rep, U, x, o, k);
-        status(f.code === 52 ? 'No data received.' : `Read error (${f.reset ? 'Connection reset by peer' : 'Connection timed out'}) in headers.`);
-        out('Retrying.'); out('');
-        hint(f.why);
-        hint('wget 讀不到回應會再試，預設最多 20 次（--tries）：這個模擬只試一次就停下來');
-        env.exit(4); return undefined;
-      }
+      if (rep.fail) return http09(rep, U, x, o, k);
       if (o.serverResponse) { status(''); for (const l of headLines(rep).slice(0, -1)) out('  ' + l); }
       else status(`${rep.code} ${rep.reason}`);
       last = { host, port, https, x, res, ip: ipShown };
-      // 轉址：Location 補成完整的網址，跟過去（--max-redirect）
+      // 轉址：Location 補成完整的網址，跟過去（--max-redirect）；再試的次數每個網址重新算
       if (rep.location && rep.code >= 300 && rep.code < 400) {
         const next = absLocation(rep.location, U);
         out(`Location: ${rep.location} [following]`);
@@ -211,22 +227,25 @@ export function wgetHttpTool(env, h) {
 
   /**
    * 查位址、照順序一個一個連（getaddrinfo 的順序：有全域 IPv6 的電腦 AAAA 在前），連不上的那個印 failed: 原因. 再換下一個。
-   * 回傳 { x（誰回答）, res, ip（印出來的位址） }、{ fail, code }，或 false（Ctrl+C）
+   * k.n 是第幾次試（第二次起不再說明原因）。回傳 { x（誰回答）, res, ip（印出來的位址） }、{ fail, code, retry（這種失敗會再試） }，或 false（Ctrl+C）
    */
   async function connect(U, k) {
     const { host, port } = U, d = dev(), lit = U.v6lit || /^\d+\.\d+\.\d+\.\d+$/.test(host);
     const nameShown = `${host} (${host})`;
+    // 被拒絕、沒有路由不再試（connect.c 的 retryable_socket_connect_error），加 --retry-connrefused 才會；逾時與其他的會
+    const retryable = (e) => k.retryRefused || !['refused', 'netunreach', 'hostunreach'].includes(e);
     // 自己連自己：localhost 是 ::1 與 127.0.0.1
     if (/^(localhost|127\.\d+\.\d+\.\d+|::1)$/i.test(host)) {
       const L = loopServe(d, port), addrs = host === 'localhost' ? (k.fam === 4 ? ['127.0.0.1'] : k.fam === 6 ? ['::1'] : ['::1', '127.0.0.1']) : [host];
-      if (host === 'localhost') k.out(`Resolving ${nameShown}... ${addrs.join(', ')}`);
+      if (host === 'localhost' && !k.seen.has(host)) k.out(`Resolving ${nameShown}... ${addrs.join(', ')}`);
+      k.seen.add(host);
       for (let i = 0; i < addrs.length; i++) {
         const a = addrs[i], v6 = a.includes(':'), conning = host === 'localhost' ? `Connecting to ${nameShown}|${a}|:${port}... ` : `Connecting to ${v6 ? `[${a}]` : a}:${port}... `;
         if (v6 ? L.up6 : L.up4) { k.out(conning + 'connected.'); return { x: L.x, res: { ok: true, hops: [] }, ip: a }; }
-        k.err(conning + 'failed: Connection refused.');
+        k.err(`${k.nv ? '' : conning}failed: Connection refused.`);
       }
-      hint(loopWhy(L, port, host));
-      return { fail: true, code: 4 };
+      if (k.n === 1) hint(loopWhy(L, port, host));
+      return { fail: true, code: 4, retry: retryable('refused') };
     }
     const r0 = resolveAll(st(), d.id, host, k.fam);
     if (!lit) {
@@ -239,33 +258,40 @@ export function wgetHttpTool(env, h) {
       const conning = lit ? `Connecting to ${v6 ? `[${shown}]` : shown}:${port}... ` : `Connecting to ${nameShown}|${shown}|:${port}... `;
       const spec = v6 ? { proto: 'tcp', dport: port } : { proto: 'tcp', dst: a.ip, dport: port, ...(lit ? {} : { host }) };
       let res = v6 ? transact6(st(), d.id, a.ip, spec) : transact(st(), d.id, spec);
-      app.showTrace(k.title, [...(i ? [] : r0.log), ...res.log], [...(i ? [] : r0.hops), ...res.hops], res);
-      const w = await env.waitConn(res, { v6, dst: v6 ? a.ip : undefined, spec, timeout: k.secs, by: k.by, opt: `wget --connect-timeout=3 ${k.url}`, title: k.title });
+      app.showTrace(k.title, [...(i || k.n > 1 ? [] : r0.log), ...res.log], [...(i || k.n > 1 ? [] : r0.hops), ...res.hops], res);
+      // connect() 卡住：真的 wget 停在「Connecting to …... 」這一行，有了結果才接著印 connected. / failed: …
+      const hang = !k.quiet && !k.nv && connHangs(res, d.id, v6);
+      if (hang) print(conning, '');
+      const w = await env.waitConn(res, { v6, dst: v6 ? a.ip : undefined, spec, timeout: k.secs, by: k.by, opt: `wget --connect-timeout=3 ${k.url}`, title: k.title, quiet: k.n > 1, tail: hang ? conning : undefined });
       if (w.aborted) return false;
       res = w.res;
+      const say = (t, bad) => {
+        if (hang) env.amend(conning, conning + t, bad ? 'bad' : '');
+        else if (bad) k.err(`${k.nv ? '' : conning}${t}`);
+        else k.out(conning + t);
+      };
       // FortiGate 的網頁過濾：HTTP 收到封鎖頁；HTTPS（沒有解密）連線被重設
       if (!res.ok && res.wfBlock) {
-        k.out(conning + 'connected.');
+        say('connected.');
         if (!res.wfBlock.http) { k.err('Unable to establish SSL connection.'); hint(res.reason); return { fail: true, code: 4 }; }
         hint(res.reason);
         return { x: { kind: 'block', reason: res.reason, cat: res.wfBlock.cat }, res, ip: shown };
       }
       if (!res.ok && res.phase === 'data') {
-        k.out(conning + 'connected.');
+        say('connected.');
         k.out('HTTP request sent, awaiting response... ');
         print('（卡住不動：wget 等回應最多 900 秒（--read-timeout）。按 Ctrl+C 中斷）', 'warn');
         print('^C', 'dim');
         hint('TCP 連線有建立起來（SYN、SYN-ACK、ACK 都很小），卡住的是後面裝滿的資料封包：' + res.reason);
         return { fail: true, code: 4 };
       }
-      if (res.ok) { k.out(conning + 'connected.'); return { x: serverFor(st(), res, port, v6 ? 0 : a.ip, host), res, ip: shown }; }
+      if (res.ok) { say('connected.'); return { x: serverFor(st(), res, port, v6 ? 0 : a.ip, host), res, ip: shown }; }
       const e = connErrno(res, d.id, v6);
-      k.err(`${conning}failed: ${CONN_ERR[e] || CONN_ERR.timeout}.`);
-      if (!v6) env.unrHint(res);
+      say(`failed: ${CONN_ERR[e] || CONN_ERR.timeout}.`, true);
+      if (!v6 && k.n === 1) env.unrHint(res);
       if (!lastAddr) continue;
-      if (e !== 'refused') { k.out('Retrying.'); k.out(''); hint('wget 連不上（不是被拒絕）會再試，預設最多 20 次（--tries）：這個模擬只試一次就停下來'); }
-      hint(w.note || res.reason);
-      return { fail: true, code: 4 };
+      if (k.n === 1) hint(w.note || res.reason);
+      return { fail: true, code: 4, retry: retryable(e) };
     }
     return { fail: true, code: 4 };
   }

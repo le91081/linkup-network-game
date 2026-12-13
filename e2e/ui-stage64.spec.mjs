@@ -2431,3 +2431,47 @@ test('wget http(s)://：Resolving、Connecting、200 OK、Length、saved；-qO- 
   await expect(lines.filter({ hasText: /- ‘login’ saved \[\d+\]$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'Docker・wget')).toEqual([]);
 });
+
+test('wget 照實機再試：連線卡住先印 Connecting to 那一行，逾時 Retrying.、等 1 秒、(try: 2)，試滿了 Giving up.（4）；被拒絕不再試；sleep 照模擬時間數、Ctrl+C 是 130', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l176');
+  await pick(page, 'pc', '終端機');
+  const lines = page.locator('#panel .term-out > *');
+  const input = page.locator('#panel .term-input');
+  // 3389 被 ACL 擋掉、又不回 ICMP：connect() 卡住，真的 wget 就停在這一行
+  await typeCmd(page, 'wget -t 2 --connect-timeout=2 http://10.2.2.80:3389/');
+  await expect(lines.filter({ hasText: /^Connecting to 10\.2\.2\.80:3389\.\.\.\s*$/ })).toHaveCount(1);
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await tick(page, 2);
+  await expect(lines.filter({ hasText: /^Connecting to 10\.2\.2\.80:3389\.\.\. failed: Connection timed out\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Retrying\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /\(try: 2\)/ })).toHaveCount(0);
+  await tick(page, 1); // 第 2 次之前等 1 秒
+  await expect(lines.filter({ hasText: /^--\d{4}-\d\d-\d\d \d\d:\d\d:\d\d-- {2}\(try: 2\) {2}http:\/\/10\.2\.2\.80:3389\/$/ })).toHaveCount(1);
+  await tick(page, 2);
+  await expect(lines.filter({ hasText: /^Connecting to 10\.2\.2\.80:3389\.\.\. failed: Connection timed out\.$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^Giving up\.$/ })).toHaveCount(1);
+  await expect(input).toHaveAttribute('placeholder', 'ping 192.168.1.1');
+  await typeCmd(page, 'echo "rc=$?"');
+  await expect(lines.last()).toHaveText('rc=4');
+  // 22 回 RST：被拒絕不再試（加 --retry-connrefused 才會）
+  await typeCmd(page, 'clear', 'wget http://10.2.2.80:22/; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^Connecting to 10\.2\.2\.80:22\.\.\. failed: Connection refused\.$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=4');
+  await expect(lines.filter({ hasText: /^Retrying\.$/ })).toHaveCount(0);
+  // sleep：照模擬時間數，數完才做下一個
+  await typeCmd(page, 'clear', 'sleep 5; echo done');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await tick(page, 5);
+  await expect(lines.last()).toHaveText('done');
+  await typeCmd(page, 'sleep 1x; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^sleep: invalid time interval ‘1x’$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=1');
+  await typeCmd(page, 'clear', 'sleep inf');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await input.press('Control+c');
+  await expect(lines.filter({ hasText: /^\^C$/ })).toHaveCount(1);
+  await typeCmd(page, 'echo "rc=$?"');
+  await expect(lines.last()).toHaveText('rc=130');
+  expect(await scan(page, '#panel', 'wget 再試・sleep')).toEqual([]);
+});

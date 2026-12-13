@@ -14587,5 +14587,24 @@ console.log('\nwget 照 GNU Wget 1.21.4：選項的寫法與錯誤、存成什�
   const C = await import('../src/ui/term-curl.js');
   ok(C.containerReply({ image: 'redis', path: '/', now: 0 }).fail.h09.size === 50 && C.containerReply({ image: 'mysql', path: '/', now: 0 }).fail.h09.size === 115, '資料庫送來的位元組（wget 當成 HTTP/0.9 照存）');
 }
+console.log('\ncoreutils 9.4 的 sleep：秒數、s / m / h / d、好幾個加起來、inf；錯的參數與選項；wget 的 --tries / --waitretry / --retry-connrefused');
+{
+  const { parseSleep } = await import('../src/ui/term-pipe.js');
+  const W = await import('../src/ui/term-wget.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const TRY = "Try 'sleep --help' for more information.";
+  ok(parseSleep(['3']).secs === 3 && parseSleep(['1.5']).secs === 1.5 && parseSleep(['.5']).secs === 0.5 && parseSleep(['1e2']).secs === 100 && parseSleep(['+2']).secs === 2, '秒數：整數、小數、.5、1e2、+2');
+  ok(parseSleep(['2m']).secs === 120 && parseSleep(['1h', '30m']).secs === 5400 && parseSleep(['1d']).secs === 86400 && parseSleep(['1s', '1']).secs === 2, 's / m / h / d，好幾個加起來');
+  ok(parseSleep(['inf']).secs === Infinity && parseSleep(['Infinity']).secs === Infinity, 'inf / infinity：一直等到 Ctrl+C');
+  ok(parseSleep([]).err.join('|') === `sleep: missing operand|${TRY}`, '沒有參數：missing operand');
+  ok(parseSleep(['abc', '2', 'x']).err.join('|') === `sleep: invalid time interval ‘abc’|sleep: invalid time interval ‘x’|${TRY}`, '每個錯的參數各一行，最後 Try 一次');
+  ok(parseSleep(['1S']).err && parseSleep(['1ms']).err && parseSleep(['']).err, '單位只有小寫的 s / m / h / d 一個字');
+  ok(parseSleep(['-1']).err[0] === "sleep: invalid option -- '1'" && parseSleep(['1', '-x']).err[0] === "sleep: invalid option -- 'x'" && parseSleep(['--foo']).err[0] === "sleep: unrecognized option '--foo'",
+    '-1 是不認得的選項（getopt 在哪裡都認選項）');
+  ok(parseSleep(['--', '-1']).err[0] === 'sleep: invalid time interval ‘-1’' && parseSleep(['--help']).text[0] === 'Usage: sleep NUMBER[SUFFIX]...' && parseSleep(['--version']).text[0] === 'sleep (GNU coreutils) 9.4',
+    '-- 之後是參數；--help、--version');
+  const p = W.parseWget(['-t', '3', '--waitretry=2', '--retry-connrefused', 'a']);
+  ok(p.o.tries === '3' && p.o.waitretry === '2' && p.o.retryRefused && !p.err.length && W.parseWget(['--waitretry=x', 'a']).err[0] === 'wget: --waitretry: Invalid number ‘x’.', 'wget 的 -t、--waitretry、--retry-connrefused');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

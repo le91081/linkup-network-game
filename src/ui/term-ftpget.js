@@ -420,13 +420,17 @@ export function ftpGetTool(env, h) {
 
   // ═════════════════════════ wget ═════════════════════════
 
+  // 好幾個網址的結束狀態（exits.c 的 inform_exit_status）：有錯的蓋過成功的；都是錯的時候 1（一般的錯誤）之外數字小的優先
+  let wexit = null;
+  const wgetExit = (n) => { wexit = wexit == null || wexit === 0 ? n : n === 0 ? wexit : wexit === 1 ? n : n === 1 ? wexit : Math.min(wexit, n); env.exit(wexit); };
   // http(s):// 的那一半（ui/term-wget.js）：存檔、-O - 用這裡的
-  const web = wgetHttpTool(env, { hint, spend: h.spend, hp: h.hp, cwd: h.cwd, localSpot,
+  const web = wgetHttpTool({ ...env, exit: wgetExit }, { hint, spend: h.spend, hp: h.hp, cwd: h.cwd, localSpot,
     outText: (body, bytes) => (body ? body.forEach((l) => print(l, 'pre stdout')) : print(`（收到的是二進位的資料，${bytes} 位元組：內容不是文字，這裡不印出來）`, 'hint')) });
 
   /** wget [選項] 網址…（選項照 GNU Wget 1.21.4，ui/term-wget.js 的 parseWget）：ftp:// 在這裡，http(s)://（沒寫 scheme 也是）交給 term-wget.js。被 Ctrl+C 打斷回傳 false */
   async function wget(args, line) {
     const P = parseWget(args);
+    wexit = null;
     for (const e of P.err) print(e, /^wget: /.test(e) ? 'bad' : '');
     if (P.err.length) { env.exit(2); return undefined; }
     const W = P.o;
@@ -438,7 +442,7 @@ export function ftpGetTool(env, h) {
     for (const u of P.urls) {
       if (/^ftp:\/\//i.test(u)) { if ((await wgetOne(u, o, line)) === false) return false; continue; }
       const sm = /^([a-z][a-z0-9+.-]*):\/\//i.exec(u);
-      if (sm && !/^https?$/i.test(sm[1])) { print(`${u}: Unsupported scheme ‘${sm[1].toLowerCase()}’.`, 'bad'); env.exit(1); continue; }
+      if (sm && !/^https?$/i.test(sm[1])) { print(`${u}: Unsupported scheme ‘${sm[1].toLowerCase()}’.`, 'bad'); wgetExit(1); continue; }
       if ((await web.one(u, W, line)) === false) return false;
     }
     return undefined;

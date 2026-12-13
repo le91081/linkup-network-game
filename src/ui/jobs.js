@@ -84,7 +84,10 @@ export function jobStop(app, id) {
     return true;
   }
   if (job.kind === 'conn') {
-    put(app, id, [{ t: '^C' }, ...(job.onAbort || [])]);
+    // 游標停在還沒印完的那一行後面（wget 的「Connecting to …... 」）：^C 就回顯在那一行的結尾（中間的是遊戲的說明，不是程式的輸出）
+    const L = app.termLog[id] || [], k = job.tail ? L.findLastIndex((l, i) => i >= L.length - 16 && l.t === job.tail) : -1;
+    if (k >= 0) { L[k] = { ...L[k], t: job.tail + '^C' }; put(app, id, job.onAbort || []); }
+    else put(app, id, [{ t: '^C' }, ...(job.onAbort || [])]);
     connEnd(app, id, job, { aborted: true, res: job.last, retx: job.sent });
     setExit(app, id, 130, true);
     return true;

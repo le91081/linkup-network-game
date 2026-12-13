@@ -594,6 +594,41 @@ export function splitList(line) {
   return { parts, bad, open };
 }
 
+const SLEEP_TRY = "Try 'sleep --help' for more information.";
+const SLEEP_HELP = ['Usage: sleep NUMBER[SUFFIX]...', '  or:  sleep OPTION', "Pause for NUMBER seconds.  SUFFIX may be 's' for seconds (the default),",
+  "'m' for minutes, 'h' for hours or 'd' for days.  NUMBER need not be an", 'integer.  Given two or more arguments, pause for the amount of time',
+  'specified by the sum of their values.', '', '      --help        display this help and exit', '      --version     output version information and exit', '',
+  'GNU coreutils online help: <https://www.gnu.org/software/coreutils/>', 'Full documentation <https://www.gnu.org/software/coreutils/sleep>',
+  "or available locally via: info '(coreutils) sleep invocation'"];
+const SLEEP_VERSION = ['sleep (GNU coreutils) 9.4', 'Copyright (C) 2023 Free Software Foundation, Inc.', 'License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.',
+  'This is free software: you are free to change and redistribute it.', 'There is NO WARRANTY, to the extent permitted by law.', '', 'Written by Jim Meyering and Paul Eggert.'];
+/**
+ * coreutils 9.4 的 sleep（bash 之後的參數）：每個參數是秒數（可以有小數、1e3、inf），後面可以接 s / m / h / d，好幾個加起來。
+ * 回傳 { secs }、{ err: [每個錯的參數一行…, Try …]（結束狀態 1） } 或 { text }（--help / --version）。選項在哪裡都會被 getopt 認出來（-1 是不認得的選項）
+ */
+export function parseSleep(args) {
+  const ops = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') { ops.push(...args.slice(i + 1)); break; }
+    if (a === '--help') return { text: SLEEP_HELP };
+    if (a === '--version') return { text: SLEEP_VERSION };
+    if (/^--./.test(a)) return { err: [`sleep: unrecognized option '${a}'`, SLEEP_TRY] };
+    if (/^-./.test(a)) return { err: [`sleep: invalid option -- '${a[1]}'`, SLEEP_TRY] };
+    ops.push(a);
+  }
+  if (!ops.length) return { err: ['sleep: missing operand', SLEEP_TRY] };
+  const mult = { '': 1, s: 1, m: 60, h: 3600, d: 86400 }, bad = [];
+  let secs = 0;
+  for (const a of ops) {
+    const m = /^(.*?)([smhd]?)$/.exec(a), num = m[1];
+    const v = /^\+?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(num) ? parseFloat(num) : /^\+?inf(inity)?$/i.test(num) ? Infinity : NaN;
+    if (Number.isNaN(v)) bad.push(`sleep: invalid time interval ‘${a}’`);
+    else secs += v * mult[m[2]];
+  }
+  return bad.length ? { err: [...bad, SLEEP_TRY] } : { secs };
+}
+
 /**
  * 從程式失敗時印的那一行看出結束狀態（`$?`）：照每個程式的慣例 —— curl: (7) 是 7、command not found 是 127、bash 的語法錯誤 2、
  * ssh 連不上 / 驗證失敗 255、ping 的錯誤 2、wget 連不上 4、HTTP 錯誤 8、dig 問不到 9；其他「程式名稱: …」的錯誤是 1。看不出來是 null
