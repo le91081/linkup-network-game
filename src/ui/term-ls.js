@@ -5,6 +5,7 @@
 // 這裡不碰檔案系統：要列的東西由呼叫的地方（ui/term-xfer.js）透過 fsi 給（stat / list / dots）
 import { DATE_VERSION, strftime } from './term-date.js';
 import { ANCILLARY } from './term-text.js';
+import { colorOf, isColored, parseLsColors } from './term-dircolors.js';
 
 const TRY = "Try 'ls --help' for more information.";
 
@@ -591,7 +592,6 @@ export function lsParse(args, ctx = {}) {
       if (env.TABSIZE != null) { const x = xstrtoumax(env.TABSIZE, ''); if (x.err === 'ok' && x.val <= UMAX) o.tabsize = Number(x.val); else r.err.push(`ls: ignoring invalid tab size in environment variable TABSIZE: ${quote(env.TABSIZE)}`); }
     }
   }
-  if (st.color) o.tabsize = 0; // 有顏色的時候不用 tab（控制序列會讓 tab 停的位置算錯）
   o.qmark = st.hideCtrl == null ? tty : st.hideCtrl;
   let qs = st.qs;
   if (qs == null && env.QUOTING_STYLE != null) {
@@ -631,6 +631,13 @@ export function lsParse(args, ctx = {}) {
       }
     }
   }
+  // main：要上色的話讀 LS_COLORS（parse_ls_color；讀不懂或是沒有 LS_COLORS、TERM 也不認得的話不上色）；有顏色就不用 tab
+  if (o.color) {
+    const pc = parseLsColors(env);
+    r.err.push(...pc.err);
+    if (pc.on) o.colors = pc; else o.color = false;
+  }
+  if (o.color) o.tabsize = 0;
   r.o = o;
   return r;
 }
@@ -658,6 +665,18 @@ function humanOptions(spec0, env = {}) {
 
 // ───────────────────────── 列出來 ─────────────────────────
 
+/** file_escape：RFC 3986 保留以外的位元組寫成 %xx（path 的話 / 不變） */
+function fileEscape(str, path) {
+  let out = '';
+  for (const b of new TextEncoder().encode(String(str))) {
+    const ch = String.fromCharCode(b);
+    if (path && ch === '/') out += '/';
+    else if (/[A-Za-z0-9~._-]/.test(ch)) out += ch;
+    else out += '%' + b.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
 /** ext4 的目錄順序（-U / -f）：照檔名的雜湊值（每個檔案系統的種子不一樣），不是建立的順序 */
 function dirHash(seed, name) {
   let h = 2166136261 ^ seed;
@@ -680,6 +699,14 @@ export function lsRun(args, fsi, ctx = {}) {
   const o = p.o, eol = o.zero ? '\0' : '\n', dired = [], subdired = [];
   let pos = 0;
   const emit = (s) => { res.out += s; pos += bytesOf(s); };
+  // 顏色的控制序列（put_indicator）：不算在 --dired 的位置裡；第一次用顏色之前先重設（prep_non_filename_text）
+  const pc = o.colors;
+  let usedColor = false;
+  const raw = (x) => { res.out += x ?? ''; };
+  const prep = () => { if (pc.ind.ec != null) putInd(pc.ind.ec); else { putInd(pc.ind.lc); putInd(pc.ind.rs); putInd(pc.ind.rc); } };
+  const putInd = (x) => { if (!usedColor) { usedColor = true; prep(); } raw(x); };
+  /** set_normal_color：no= 有設定的話，檔名以外的字用它 */
+  const normal = () => { if (o.color && isColored(pc, 'no')) { putInd(pc.ind.lc); putInd(pc.ind.no); putInd(pc.ind.rc); } };
   const ignored = (name) => {
     const fnm = (pat) => fnmatch(pat, name);
     return (o.ignore !== 'minimal' && name[0] === '.' && (o.ignore === 'default' || name.slice(1 + (name[1] === '.' ? 1 : 0)) === ''))
@@ -714,7 +741,7 @@ export function lsRun(args, fsi, ctx = {}) {
   /** 一組一起印的（同一個目錄的、或指令列上的那些檔案）：每個的引號、寬度（--sort=width 排序之前就要知道） */
   const prepare = (fs) => {
     const some = o.align && fs.some((f) => (f.q ||= qname(f.name)).quoted);
-    for (const f of fs) { f.q ||= qname(f.name); f.pad = o.align && some && !f.q.quoted; f.nw = f.q.width + (f.pad ? 1 : 0); }
+    for (const f of fs) { f.q ||= qname(f.name); f.pad = o.align && some && !f.q.quoted; f.nw = f.q.width + (f.pad ? 1 : 0); f.some = some; }
     return fs;
   };
   /** 照格式印一組 */
@@ -737,12 +764,26 @@ export function lsRun(args, fsi, ctx = {}) {
         W.sz = Math.max(W.sz, dispWidth(f.sz));
       }
     }
-    /** 名稱（加引號、對齊的空白；--dired 記下名稱的位置） */
-    const nameOut = (f, stack) => {
+    /**
+     * 名稱（print_name_with_quoting 與 quote_name）：對齊的空白、顏色、--hyperlink 的 OSC 8、--dired 記下名稱的位置；
+     * 用了顏色的話名稱後面重設，名稱可能跨到下一行的時候再清到行尾（\e[K）。startCol：這一項從第幾欄開始
+     */
+    const nameOut = (f, stack, startCol = 0) => {
+      const color = o.color ? colorOf(pc, f.e, f.name) : null, usedThis = o.color && (color != null || isColored(pc, 'no'));
       if (f.pad) emit(' ');
+      if (color != null) { if (isColored(pc, 'no')) { putInd(pc.ind.lc); putInd(pc.ind.rc); } putInd(pc.ind.lc); putInd(color); putInd(pc.ind.rc); }
+      const text = f.q.text, link = o.hyperlink && f.e.abs != null, skip = link && o.align && f.some && !f.pad;
+      if (skip) emit(text[0]);
+      if (link) raw(`\x1b]8;;file://${fileEscape(ctx.host || '', false)}${f.e.abs.startsWith('/') ? '' : '/'}${fileEscape(f.e.abs, true)}\x07`);
       const a = pos;
-      emit(f.q.text);
-      if (stack) stack.push(a, pos);
+      emit(skip ? text.slice(1, -1) : text);
+      if (stack) stack.push(skip ? a - 1 : a, skip ? pos + 1 : pos);
+      if (link) { raw('\x1b]8;;\x07'); if (skip) emit(text[text.length - 1]); }
+      if (usedThis) {
+        prep();
+        const len = bytesOf(text) + (f.pad ? 1 : 0), L = o.lineLength;
+        if (L && Math.floor(startCol / L) !== Math.floor((startCol + len - 1) / L)) putInd(pc.ind.cl);
+      }
     };
     const frills = (f) => {
       let s = '';
@@ -753,7 +794,7 @@ export function lsRun(args, fsi, ctx = {}) {
     };
     const lenOf = (f) => (o.inode ? 1 + (commas ? String(f.e.ino).length : W.ino) : 0) + (o.blocks ? 1 + (commas ? dispWidth(f.blk) : W.blk) : 0)
       + (o.scontext ? 1 + (commas ? 1 : W.sc) : 0) + f.nw + (ind(f) ? 1 : 0);
-    const plain = (f) => { emit(frills(f)); nameOut(f, null); emit(ind(f)); };
+    const plain = (f, col = 0) => { normal(); emit(frills(f)); nameOut(f, null, col); emit(ind(f)); };
     if (o.format === 'long') {
       for (const f of fs) {
         const e = f.e, t = timeOf(e), now = ctx.now ?? Date.now();
@@ -767,11 +808,13 @@ export function lsRun(args, fsi, ctx = {}) {
         if (o.author) s += ug(e.user, e.uid, W.au);
         if (o.scontext) s += '?' + ' '.repeat(W.sc);
         s += f.sz.padStart(W.sz) + ' ';
-        // 半年之內（也不在未來）的寫時刻，其他的寫年份
-        const recent = now - 15778476000 < t.ms && t.ms < now;
+        // 半年之內（也不在未來）的寫時刻，其他的寫年份。檔案的時間比 ls 開始的時候還新的話，ls.c 會再讀一次現在的時間：
+        // 剛剛才建的檔案（模擬的時鐘還是同一刻）也算是過去的
+        const recent = now - 15778476000 < t.ms && t.ms <= now;
         s += strftime(o.timeFmt[recent ? 1 : 0], t.ms, ctx.zone, t.ns) + ' ';
+        normal();
         emit(s);
-        nameOut(f, dired);
+        nameOut(f, dired, bytesOf(s) - (o.dired ? 2 : 0));
         emit(ind(f) + eol);
       }
       return;
@@ -782,7 +825,7 @@ export function lsRun(args, fsi, ctx = {}) {
       fs.forEach((f, k) => {
         const len = o.lineLength ? lenOf(f) : 0;
         if (k) { if (!o.lineLength || col + len + 2 < o.lineLength) { col += 2; emit(', '); } else { col = 0; emit(',' + eol); } }
-        plain(f);
+        plain(f, col);
         col += len;
       });
       emit(eol);
@@ -800,7 +843,7 @@ export function lsRun(args, fsi, ctx = {}) {
       for (let r = 0; r < rows; r++) {
         let col = 0, f = r, at = 0;
         for (;;) {
-          plain(fs[f]);
+          plain(fs[f], at);
           const w = widths[col++], len = lens[f];
           f += rows;
           if (f >= n) break;
@@ -816,7 +859,7 @@ export function lsRun(args, fsi, ctx = {}) {
     for (let f = 1; f < n; f++) {
       const c = f % cols;
       if (c === 0) { emit(eol); at = 0; } else { indent(at + lens[f - 1], at + widths[c - 1]); at += widths[c - 1]; }
-      plain(fs[f]);
+      plain(fs[f], at);
     }
     emit(eol);
   };
@@ -870,6 +913,8 @@ export function lsRun(args, fsi, ctx = {}) {
     if (subdired.length) res.out += `//SUBDIRED// ${subdired.join(' ')}\n`;
     res.out += `//DIRED-OPTIONS// --quoting-style=${o.qs}\n`;
   }
+  // 最後把顏色恢復成預設（lc 是 \e[、rc 是 m 的話就不用：前面每一個名稱後面都已經重設了）
+  if (o.color && usedColor && !(pc.ind.lc === '\x1b[' && pc.ind.rc === 'm')) { raw(pc.ind.lc); raw(pc.ind.rc); }
   return res;
 }
 

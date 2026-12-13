@@ -15251,5 +15251,76 @@ console.log('\nls（coreutils 9.4 的 ls.c）');
   ok(J([d.home['a.txt'].t, d.home['a.txt'].at, d.home['a.txt'].ct, d.home['a.txt'].bt]) === J([20, 10, 20, 10]),
     '蓋掉已經有的檔案：修改與狀態改變的時間是現在，建立與存取的時間不變（同一個 inode）');
 }
+console.log('\n終端機的顏色（ECMA-48 的 SGR）、dircolors 與 ls --color、bash 的別名');
+{
+  const { ttySpans, sgr, xterm256, spanStyle, promptSpans, stripAnsi } = await import('../src/ui/term-ansi.js');
+  const { dcParse, dircolorsRun, parseLsColors, colorOf, DIRCOLORS_DB } = await import('../src/ui/term-dircolors.js');
+  const { lsRun } = await import('../src/ui/term-ls.js');
+  const { aliasExpand, aliasBuiltin, UBUNTU_ALIASES, shellOf } = await import('../src/ui/term-env.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify, E = '\x1b';
+  ok(J(ttySpans(E + '[0m' + E + '[01;34mDesktop' + E + '[0m  a', null).spans) === J([{ t: 'Desktop', st: { b: true, fg: 4 } }, { t: '  a', st: {} }])
+    && J(ttySpans('x' + E + '[31my', null).st) === J({ fg: 1 }) && ttySpans('abc\rX', null).t === 'Xbc' && ttySpans('abcdef\r' + E + '[Kxy', null).t === 'xy'
+    && ttySpans(E + ']8;;file://h/a\x07a' + E + ']8;;\x07 b', null).t === 'a b' && ttySpans(E + '[1m中a\b\bb', null).t === ' ba' && stripAnsi(E + '[1ma\tb') === 'a       b',
+    '終端機上的樣子：SGR 分段、顏色的狀態接到下一行、\\r 回到行首、\\e[K 清到行尾、OSC 8 的超連結不顯示、蓋到寬字的一半整個字變空白、tab 跳到 8 的倍數');
+  ok(J(sgr({}, '38;2;1;2;3;48;5;21')) === J({ fg: '#010203', bg: 21 }) && J(sgr({ b: true, fg: 1 }, '22;39')) === J({}) && J([xterm256(196), xterm256(244), xterm256(9)]) === J(['#ff0000', '#808080', '#ef2929'])
+    && J(spanStyle({ b: true, fg: 4 })) === J({ color: '#729fcf', fontWeight: '700' }) && J(spanStyle({ r: true })) === J({ color: '#05080f', background: '#c8d2ea' }) && spanStyle({}) === null,
+    'SGR：256 色與 24 位元色、22 / 39 各自關掉；色盤是 GNOME Terminal 的 Tango，粗體用亮的顏色、反白對調前景與背景');
+  ok(J(promptSpans('user@pc:~$ ls')) === J([{ t: 'user@pc', st: { b: true, fg: 2 } }, { t: ':', st: {} }, { t: '~', st: { b: true, fg: 4 } }, { t: '$ ls', st: {} }])
+    && promptSpans('R1#show ip route') === null && promptSpans('user@pc:~/my dir$ ').length === 4,
+    '提示字元照 Ubuntu 的 PS1：user@host 亮綠色、路徑亮藍色（路由器的提示字元不是）');
+  const dc = dcParse(null, { TERM: 'xterm-256color' });
+  ok(dc.ok && dc.s.startsWith('rs=0:di=01;34:ln=01;36:mh=00:pi=40;33:so=01;35:do=01;35:bd=40;33;01:cd=40;33;01:or=40;31;01:mi=00:su=37;41:sg=30;43:ca=00:tw=30;42:ow=34;42:st=37;44:ex=01;32:*.tar=01;31:')
+    && dc.s.endsWith('*.ucf-new=00;90:*.ucf-old=00;90:') && dc.s.includes(':*~=00;90:*#=00;90:') && dcParse(null, { TERM: 'dumb' }).s === ''
+    && dcParse(null, { TERM: 'dumb', COLORTERM: 'truecolor' }).s.startsWith('rs=0:') && DIRCOLORS_DB.length === 236 && !DIRCOLORS_DB.includes(''),
+    'dircolors 的內建資料庫（dcgen 拿掉空行）：TERM 符合才有設定（dumb 沒有、COLORTERM 有值也算），副檔名照檔案裡的順序');
+  const dr = (a, ctx = { env: { TERM: 'xterm-256color', SHELL: '/bin/bash' } }) => dircolorsRun(a, ctx);
+  ok(J(dr(['-b']).out) === J([`LS_COLORS='${dc.s}';`, 'export LS_COLORS']) && dr([], { env: { TERM: 'xterm', SHELL: '/bin/tcsh' } }).out[0].startsWith("setenv LS_COLORS 'rs=0:")
+    && J(dr([], { env: { TERM: 'xterm' } }).err) === J(['dircolors: no SHELL environment variable, and no shell type option given']) && dr(['-p']).out.length === 236
+    && J(dr(['-p', '-b']).err) === J(['dircolors: the options to output non shell syntax,', 'and to select a shell syntax are mutually exclusive', "Try 'dircolors --help' for more information."])
+    && J(dr(['-p', 'x']).err.slice(0, 2)) === J(['dircolors: extra operand ‘x’', 'file operands cannot be combined with --print-database (-p)'])
+    && dr(['--p']).err[0] === "dircolors: option '--p' is ambiguous; possibilities: '--print-database' '--print-ls-colors'" && dr(['--print-ls-colors']).out[1] === E + '[01;34mdi\t01;34' + E + '[0m'
+    && J(dr(['-b', 'my.cfg'], { env: { TERM: 'xterm' }, read: () => ({ lines: ['DIR 01;33', 'TERM xterm*', 'BAR 2'] }) }).err) === J(['dircolors: my.cfg:3: unrecognized keyword BAR'])
+    && J(dr(['-b', 'nope'], { env: {} }).err) === J(['dircolors: nope: No such file or directory']),
+    'dircolors：-b / -c（沒有指定就看 SHELL）、-p、--print-ls-colors、選項互斥與多的運算元、讀檔案的錯誤（行號、unrecognized keyword）');
+  const pc = parseLsColors({ LS_COLORS: dc.s }), pe = parseLsColors({ LS_COLORS: '*.c=31:*.C=32:di=\\e[1m^[x' });
+  ok(pc.on && colorOf(pc, { type: 'd', mode: 'drwxr-xr-x' }, 'Desktop') === '01;34' && colorOf(pc, { type: 'd', mode: 'drwxrwxrwt' }, 'tmp') === '30;42'
+    && colorOf(pc, { type: '-', mode: '-rw-rw-r--' }, 'a.TAR') === '01;31' && colorOf(pc, { type: '-', mode: '-rw-rw-r--' }, 'a.cfg') === null && colorOf(pc, { type: '-', mode: '-rwxr-xr-x' }, 'run') === '01;32'
+    && J([parseLsColors({ TERM: 'dumb' }).on, parseLsColors({ TERM: 'xterm-256color' }).on]) === J([false, true])
+    && J(parseLsColors({ LS_COLORS: 'zz=1' }).err) === J(['ls: unrecognized prefix: ‘zz’', 'ls: unparsable value for LS_COLORS environment variable'])
+    && J([colorOf(pe, { type: '-', mode: '' }, 'a.c'), colorOf(pe, { type: '-', mode: '' }, 'a.C'), pe.ind.di]) === J(['31', '32', E + '[1m' + E + 'x']),
+    'ls 讀 LS_COLORS：目錄、/tmp（sticky 又人人可寫）黑字綠底、副檔名不分大小寫（兩種大小寫顏色不同的才分）、可執行的、跳脫字元；讀不懂的整個不上色');
+  const now = Date.UTC(2026, 11, 14, 2, 0, 0), t = now - 3600000;
+  const mk = (name, type, mode) => ({ name, type, size: 0, mode, nlink: 1, uid: 1000, gid: 1000, user: 'user', group: 'user', key: name, abs: '/home/user/' + name, blocks: 0, ino: 1, exec: false,
+    time: { mtime: t, atime: t, ctime: t, btime: t }, ns: {} });
+  const kids = [mk('Desktop', 'd', 'drwxr-xr-x'), mk('a.tar.gz', '-', '-rw-rw-r--'), mk('my file', '-', '-rw-rw-r--'), mk('tmp', 'd', 'drwxrwxrwt')];
+  const home = { ...mk('.', 'd', 'drwxr-x---'), abs: '/home/user' };
+  const fsi = { stat: (a) => (a === '.' ? home : kids.find((e) => e.name === a) || { err: 'No such file or directory' }), list: () => kids, dots: (e) => [{ ...e, name: '.' }, { ...home, name: '..' }] };
+  const ls = (args, o = {}) => lsRun(args, fsi, { tty: true, cols: 80, env: { LANG: 'C.UTF-8', TERM: 'xterm-256color', LS_COLORS: dc.s }, now, zone: { off: 8, name: 'CST' }, seed: 1, host: 'pc', ...o }).out;
+  ok(ls(['--color=auto']) === ` ${E}[0m${E}[01;34mDesktop${E}[0m   ${E}[01;31ma.tar.gz${E}[0m  'my file'   ${E}[30;42mtmp${E}[0m\n` && ls(['--color=auto'], { tty: false }) === 'Desktop\na.tar.gz\nmy file\ntmp\n'
+    && ls(['--color=always', '-d', 'Desktop'], { tty: false }) === `${E}[0m${E}[01;34mDesktop${E}[0m\n` && !ls(['--color'], { env: { TERM: 'dumb' } }).includes(E)
+    && ls(['--color', '-1', '-d', 'Desktop'], { cols: 5 }) === `${E}[0m${E}[01;34mDesktop${E}[0m${E}[K\n`
+    && ls(['--color', '-d', 'Desktop', 'my file'], { env: { LS_COLORS: 'ec=\\e[E:no=33:di=34' } }) === `${E}[E${E}[33m ${E}[m${E}[34mDesktop${E}[E  ${E}[33m'my file'${E}[E\n`
+    && ls(['--color', '-d', 'Desktop'], { env: { LS_COLORS: 'lc=<:rc=>:di=1' } }) === '<0><1>Desktop<0>\n<>',
+    'ls --color 照 print_name_with_quoting：第一次上色前先 \\e[0m、名稱後面重設、可能跨行的時候 \\e[K；auto 只在終端機上；沒有 tab；no= / ec= / lc= / rc= 照設定');
+  ok(ls(['--hyperlink', '-d', 'Desktop', 'my file']) === ` ${E}]8;;file://pc/home/user/Desktop\x07Desktop${E}]8;;\x07  '${E}]8;;file://pc/home/user/my%20file\x07my file${E}]8;;\x07'\n`,
+    '--hyperlink：OSC 8 的 file://主機/路徑（RFC 3986 以外的字寫成 %xx；對齊的時候引號放在連結外面）');
+  const A = UBUNTU_ALIASES, x = (l, a = A) => aliasExpand(l, a);
+  ok(x('ll Downloads') === 'ls --color=auto -alF Downloads' && x('cd /tmp && ll | grep x; la') === 'cd /tmp && ls --color=auto -alF | grep --color=auto x; ls --color=auto -A'
+    && x('X=1 ll') === 'X=1 ls --color=auto -alF' && x('echo ll') === 'echo ll' && J([x('\\ls'), x("'ls' -l"), x('"ll"')]) === J(['ls', 'ls -l', 'll'])
+    && x('for f in ll; do ll $f; done') === 'for f in ll; do ls --color=auto -alF $f; done' && x('if true; then l; fi') === 'if true; then ls --color=auto -CF; fi'
+    && x('s ll', { s: 'sudo ', ll: 'ls -l' }) === 'sudo  ls -l' && x('sudo ll') === 'sudo ll' && x('a', { a: 'b x', b: 'a y' }) === 'a y x',
+    '別名照 bash：每個簡單指令的第一個字展開、展開以後第一個字再展開（同一個不再展開）、值以空白結尾的下一個字也展開；\\ls 與加引號的不展開');
+  const sh = shellOf({}, { id: 'pc' }), out = [], pr = (s) => out.push(s);
+  aliasBuiltin(sh, 'alias', [], pr);
+  const listed = out.slice();
+  out.length = 0;
+  const c1 = aliasBuiltin(sh, 'alias', ['g=git status', 'a/b=x', 'nope', 'g'], pr);
+  ok(listed.length === 8 && listed[0].startsWith("alias alert='notify-send --urgency=low -i ") && listed[0].includes("sed -e '\\''s/^\\s*[0-9]\\+\\s*//;s/[;&|]\\s*alert$//'\\'')\"'")
+    && listed[7] === "alias ls='ls --color=auto'" && c1 === 1 && J(out) === J(["-bash: alias: `a/b': invalid alias name", '-bash: alias: nope: not found', "alias g='git status'"])
+    && aliasBuiltin(sh, 'unalias', ['zz'], pr) === 1 && aliasBuiltin(sh, 'unalias', [], pr) === 2 && aliasBuiltin(sh, 'alias', ['-x'], pr) === 2
+    && aliasBuiltin(sh, 'unalias', ['-a'], pr) === 0 && !Object.keys(sh.alias).length && sh.vars.LS_COLORS === dc.s && sh.exp.has('LS_COLORS'),
+    'alias / unalias 照 alias.def：照名稱排、值用單引號（裡面的 \' 寫成 \'\\\'\'）、不合法的名稱與找不到的；登入的時候 ~/.bashrc 已經 export 了 LS_COLORS');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

@@ -2804,13 +2804,15 @@ test('bash 的 printf（printf.def）與 echo -e：排成表格、上色的 OK /
   await pick(page, 'pc', '終端機');
   await page.evaluate(() => { window.linkup.paused = true; });
   const lines = page.locator('#panel .term-out .tl');
-  // 每台的 HTTP 狀態碼排成表格，狀態上色：\e[32m 這類的控制序列終端機上看不到，整行是綠的或紅的（顏色碼放在 %-6s 外面，欄寬才不會算到它）
+  // 每台的 HTTP 狀態碼排成表格，狀態上色：\e[32m 這類的控制序列終端機上看不到，只有 OK / FAIL 那一段是綠的或紅的（顏色碼放在 %-6s 外面，欄寬才不會算到它）
   await typeCmd(page, 'printf "%-6s %-8s %s\\n" STATE HOST CODE; for h in 11 12 13; do c=$(curl -s -o /dev/null -w "%{http_code}" http://10.0.20.$h/); if [ "$c" = 200 ]; then s=OK; col=32; else s=FAIL; col=31; fi; printf "\\e[%sm%-6s\\e[0m %-8s %s\\n" $col $s web-0$((h-10)) "$c"; done');
   for (let k = 0; k < 30 && (await lines.filter({ hasText: /^(OK|FAIL) .*web-0[1-3] {3}[25]00$/ }).count()) < 3; k++) { await tick(page, 1); await page.waitForTimeout(80); }
   await expect(lines.filter({ hasText: /^STATE  HOST     CODE$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^OK {5}web-0[12] {3}200$/ })).toHaveCount(2);
-  await expect(lines.filter({ hasText: /^OK / }).first()).toHaveClass(/\bok\b/);
-  await expect(lines.filter({ hasText: /^FAIL {3}web-03 {3}500$/ })).toHaveClass(/\bbad\b/);
+  await expect(lines.filter({ hasText: /^OK / }).first().locator('span').first()).toHaveText('OK    ');
+  await expect(lines.filter({ hasText: /^OK / }).first().locator('span').first()).toHaveCSS('color', 'rgb(78, 154, 6)');
+  await expect(lines.filter({ hasText: /^FAIL {3}web-03 {3}500$/ }).locator('span').first()).toHaveCSS('color', 'rgb(204, 0, 0)');
+  await expect(lines.filter({ hasText: /^FAIL {3}web-03 {3}500$/ }).locator('span')).toHaveCount(1);
   // 格式重複用到參數用完；不是數字的參數：錯誤訊息在 stderr 馬上出現（還沒印完的那一行在後面），當 0 用、結束狀態 1
   await typeCmd(page, 'clear', 'printf "%s=%d\\n" a 1 b 2', 'printf "top\\n%d %d\\n" x 5; echo "rc=$?"', 'printf "%.2f%%|%5.1f|%x\\n" 99.456 3.14159 255');
   await expect(lines.filter({ hasText: /^a=1$/ })).toHaveCount(1);
@@ -2916,4 +2918,44 @@ test('ls（coreutils 9.4 的 ls.c）：終端機上分欄、進管線一行一�
   await expect(lines.filter({ hasText: /^-rw-rw-r-- 1 user user 0 2025-12-25 10:00:00\.000000000 \+\d{4} old\.txt$/ })).toHaveCount(1);
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', 'ls')).toEqual([]);
+});
+
+test('終端機的顏色與別名：ls 照 LS_COLORS 上色（目錄亮藍、/tmp 黑字綠底、壓縮檔亮紅）、提示字元照 Ubuntu 的 PS1、ll / la 與 alias、\\ls 與管線不上色、dircolors', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  // 提示字元：user@pc 是亮綠色、~ 是亮藍色（粗體）
+  await typeCmd(page, 'touch backup.tar.gz notes.txt', 'clear', 'ls');
+  const prompt = lines.filter({ hasText: /^user@pc:~\$ ls$/ }).locator('span');
+  await expect(prompt.first()).toHaveText('user@pc');
+  await expect(prompt.first()).toHaveCSS('color', 'rgb(138, 226, 52)');
+  await expect(prompt.nth(1)).toHaveText('~');
+  await expect(prompt.nth(1)).toHaveCSS('color', 'rgb(114, 159, 207)');
+  // ls 是 ls --color=auto 的別名：目錄亮藍、.tar.gz 亮紅、一般檔案沒有顏色
+  await expect(lines.locator('span', { hasText: /^Desktop$/ })).toHaveCSS('color', 'rgb(114, 159, 207)');
+  await expect(lines.locator('span', { hasText: /^backup\.tar\.gz$/ })).toHaveCSS('color', 'rgb(239, 41, 41)');
+  await expect(lines.locator('span', { hasText: /^notes\.txt$/ })).toHaveCount(0);
+  // ll 是 ls -alF：目錄後面有 /；/tmp 是 sticky 又人人可寫，黑字綠底
+  await typeCmd(page, 'clear', 'll', 'ls -ld /tmp');
+  await expect(lines.filter({ hasText: /^drwxr-xr-x 2 user user 4096 .* Desktop\/$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^-rw-rw-r-- 1 user user    0 .* notes\.txt$/ })).toHaveCount(1);
+  await expect(lines.locator('span', { hasText: /^\/tmp$/ })).toHaveCSS('background-color', 'rgb(78, 154, 6)');
+  // \ls 不用別名（沒有顏色）；進管線的 --color=auto 也沒有顏色；--color=always 存進檔案、cat 出來還是有顏色
+  await typeCmd(page, 'clear', '\\ls -d Desktop', 'ls -d Desktop | cat', 'ls --color=always -d Desktop > c.txt', 'cat c.txt');
+  await expect(lines.filter({ hasText: /^Desktop$/ })).toHaveCount(3);
+  await expect(lines.locator('span', { hasText: /^Desktop$/ })).toHaveCount(1);
+  // alias：Ubuntu 的 .bashrc 設好的、自己設、unalias；找不到的結束狀態 1
+  await typeCmd(page, 'clear', 'alias ll', 'alias gs="git status"; alias gs', 'unalias gs; alias gs; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^alias ll='ls -alF'$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^alias gs='git status'$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: '-bash: alias: gs: not found' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  // dircolors -b：~/.bashrc 用 eval 設定 LS_COLORS 的那兩行；echo $LS_COLORS 是同一串
+  await typeCmd(page, 'clear', 'dircolors -b | tail -n 1', 'echo $LS_COLORS | cut -c1-14');
+  await expect(lines.filter({ hasText: /^export LS_COLORS$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rs=0:di=01;34:$/ })).toHaveCount(1);
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', '顏色與別名')).toEqual([]);
 });

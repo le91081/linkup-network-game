@@ -267,7 +267,7 @@ export function xferTools(env) {
       dots: (e) => [dirE('.', e.dir), dirE('..', e.dir === TMP ? '/' : e.dir === '' ? null : parentOf(e.dir))],
     };
     const tty = !(env.piped && env.piped());
-    const r = lsRun(args, fsi, { tty, cols: env.cols ? env.cols() : 0, env: o.env || {}, now: deviceTime(s, d).ms, zone: o.zone || deviceTime(s, d).tz, seed });
+    const r = lsRun(args, fsi, { tty, cols: env.cols ? env.cols() : 0, env: o.env || {}, now: deviceTime(s, d).ms, zone: o.zone || deviceTime(s, d).tz, seed, host: o.host });
     r.err.forEach((l) => print(l, 'bad'));
     if (r.out) {
       // 終端機上看不到 NUL（--zero）；進管線的照原樣

@@ -16,7 +16,8 @@ import { cacheRows, cacheFlush, ptrName } from '../engine/dns.js';
 import { deviceTime, hostZone } from '../engine/ops.js';
 import { dateCmd, strftime } from './term-date.js';
 import { SEQ_MAX, seqCmd } from './term-text.js';
-import { assignValue, envBuiltin, envOf, shellOf, splitAssign } from './term-env.js';
+import { dircolorsRun } from './term-dircolors.js';
+import { aliasBuiltin, aliasExpand, assignValue, envBuiltin, envOf, shellOf, splitAssign } from './term-env.js';
 import { tzEnv, zoneLine, zoneNames, zoneValid } from '../engine/tz.js';
 import { remoteOpen, remoteLogin, remoteSend, remoteAlive, remoteClose, remoteBusy, sshMethods } from '../engine/remote.js';
 import { iosSession } from '../engine/ios.js';
@@ -33,7 +34,8 @@ import { FILTER_PROGS, PIPE_PROGS, exitOf, logPush, parseSleep, pipeAbort, pipeF
 import { arithCmdOf, braceLine, splitTop, parseLoop, loopCtl, isCompound, strayWord, substSpans, varRefs } from './term-loop.js';
 import { testCmd } from './term-test.js';
 import { arithEval, arithExpand, isArithSub, letCmd } from './term-arith.js';
-import { echoText, printfCmd, ttyLine } from './term-printf.js';
+import { echoText, printfCmd } from './term-printf.js';
+import { ttySpans, spanStyle, promptSpans } from './term-ansi.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -109,6 +111,7 @@ const HELP = [
   '  echo $((2**10)) · (( i++ )) · let "x = x * 2" · for ((i=1; i<=3; i++)); do …; done   整數算術（64 位元；(( )) 的值是 0 的話結束狀態 1）',
   '  printf "%-8s %5.1f\\n" web-01 12.5 · printf -v x "%03d" 7 · echo -e "a\\tb"   格式化輸出（%s %d %x %f %q %b、%(%F %T)T 時間；格式會重複用到參數用完）',
   '  seq 1 5 · seq -w 01 10   印一串數字（-s 分隔字元、-f \'node%02g\' 格式）；tr a-z A-Z 換字、tr -d 刪字、tr -s \' \' 壓掉重複（接在管線後面）',
+  '  ls -l · ll · la · ls --color=always | less -R   列出檔案（ll 是 Ubuntu 的 .bashrc 設好的別名 ls -alF；alias 看全部的別名、alias x=\'指令\' 自己設、unalias 拿掉；dircolors -p 看顏色的設定）',
   '  sleep <秒>              等一下再做下一個（sleep 3; curl …；1.5、2m 也可以）：照模擬時間數，Ctrl+C 停止',
   '  clear                   清除畫面',
 ];
@@ -131,8 +134,22 @@ export function buildTerminal(ctx, body) {
   const out = h('div', { class: 'term-out' });
   const input = h('input', { class: 'term-input', spellcheck: 'false', autocomplete: 'off', placeholder: 'ping 192.168.1.1' });
   let drawPrompt = () => {}, shown = -1;
+  // 一行畫成 DOM：程式印出來的控制序列照終端機的方式顯示（ui/term-ansi.js：顏色、\r、\b、\e[K），顏色的狀態接到下一行；
+  // 提示字元照 Ubuntu 的 .bashrc（TERM 是 xterm-256color：user@host 是亮綠色、路徑是亮藍色，PS1 先重設顏色）；模擬的說明（↳）不吃程式留下來的顏色
+  const spansOf = (parts) => parts.map((p) => { const css = spanStyle(p.st); return css ? h('span', { style: css, text: p.t }) : p.t; });
+  const lineEl = (l, st) => {
+    const cls = 'tl ' + (l.c || ''), t = l.t == null ? '' : String(l.t);
+    if (/\bcmd\b/.test(l.c || '')) { const ps = promptSpans(t); return { el: ps ? h('div', { class: cls }, ...spansOf(ps)) : h('div', { class: cls, text: t || '\u00a0' }), st: null }; }
+    // eslint-disable-next-line no-control-regex
+    const ctl = /[\x00-\x08\x0b-\x1f\x7f]/.test(t);
+    if (/\bhint\b/.test(l.c || '')) return { el: h('div', { class: cls, text: (ctl ? ttySpans(t, null).t : t) || '\u00a0' }), st };
+    if (!ctl && !st) return { el: h('div', { class: cls, text: t || '\u00a0' }), st };
+    const r = ttySpans(t, st);
+    return { el: r.t ? h('div', { class: cls }, ...spansOf(r.spans)) : h('div', { class: cls, text: '\u00a0' }), st: Object.keys(r.st).length ? r.st : null };
+  };
   const draw = () => {
-    out.replaceChildren(...logs.map((l) => h('div', { class: 'tl ' + (l.c || ''), text: l.t || '\u00a0' })));
+    let st = null;
+    out.replaceChildren(...logs.map((l) => { const r = lineEl(l, st); st = r.st; return r.el; }));
     out.scrollTop = out.scrollHeight;
     shown = logs.length;
     drawPrompt();
@@ -162,17 +179,12 @@ export function buildTerminal(ctx, body) {
   const piped = () => !!(pipeOf(app, dev.id) || {}).capturing;
   /**
    * 程式寫到 stdout 的一段文字（printf、echo）：照換行切成一行一行，最後沒有換行的那一段接著下一個輸出（nonl）。
-   * 直接印在終端機上的照終端機的方式顯示（ui/term-printf.js 的 ttyLine：\r、\b、顏色的控制序列）；進管線、存成檔案的照原樣
+   * 控制序列原樣留著：終端機畫的時候才照終端機的方式顯示（draw）；進管線、存成檔案的也是原樣
    */
   const emitText = (text) => {
     const xs = String(text).split('\n'), tail = xs.pop();
-    const show = (x, more) => {
-      if (piped()) { print(x, 'pre stdout' + more); return; }
-      const r = ttyLine(x);
-      print(r.t, (r.color ? r.color + ' ' : '') + 'pre stdout' + more);
-    };
-    xs.forEach((x) => show(x, ''));
-    if (tail) show(tail, ' nonl');
+    xs.forEach((x) => print(x, 'pre stdout'));
+    if (tail) print(tail, 'pre stdout nonl');
   };
   // 終端機一行放得下幾個等寬的字（量不出來就是 0）：tracepath / mtr 那種很寬的欄位，面板窄的時候靠它縮短
   const cols = () => {
@@ -1060,8 +1072,9 @@ export function buildTerminal(ctx, body) {
       print(PS() + ' ' + line, 'cmd');
       pipeAbort(app, dev.id, true);
       ((app.bashHist ||= {})[dev.id] ||= []).push(line);
-      // a; b、a && b、a || b：一個一個照順序做，看前一個的結束狀態決定要不要做下一個（只有一個指令也走這裡，記下 $?）
-      const r = await runList(line);
+      // a; b、a && b、a || b：一個一個照順序做，看前一個的結束狀態決定要不要做下一個（只有一個指令也走這裡，記下 $?）。
+      // bash 讀進來的時候先展開別名（ll → ls -alF → ls --color=auto -alF）
+      const r = await runList(aliasExpand(line, bashOf().alias));
       draw();
       return r;
     }
@@ -1108,7 +1121,7 @@ export function buildTerminal(ctx, body) {
     const homeArgs = () => {
       const e = envOf(bashOf(), pwd(), cmdEnv), globs = [], full = c === 'touch' || c === 'ls', n = sudo ? 2 : 1;
       const words = full ? shellWords(line, shVars(), { globs, home: `/home/${USER}` }).slice(n) : args;
-      return { words, o: { sudo, zone: e.TZ != null ? tzEnv(e.TZ) : hostZone(dev), env: e, globs: c === 'ls' ? globs.slice(n) : null } };
+      return { words, o: { sudo, zone: e.TZ != null ? tzEnv(e.TZ) : hostZone(dev), env: e, globs: c === 'ls' ? globs.slice(n) : null, host: HOST } };
     };
     if (c === 'help' || c === '?') {
       HELP.forEach((x) => print(x, 'dim'));
@@ -1232,6 +1245,14 @@ export function buildTerminal(ctx, body) {
       if (r.hint && !shut) print(`  ↳ seq 印了 ${SEQ_MAX} 個數字就停了：這個模擬一次最多印這麼多（真的 seq 會一直印到最後一個，seq inf 會印到你按 Ctrl+C 或管線後面的程式不再讀為止）`, 'hint');
       setCode(r.code);
     }
+    else if (c === 'dircolors') {
+      // coreutils 9.4 的 dircolors（ui/term-dircolors.js）：-b 印出 ~/.bashrc 用 eval 設定 LS_COLORS 的那一段；FILE 讀家目錄裡的檔案
+      const words = shellWords(line, shVars(), { home: `/home/${USER}` }).slice(sudo ? 2 : 1);
+      const r = dircolorsRun(words, { env: envOf(bashOf(), pwd(), cmdEnv), read: (n) => { const x = xfer.readText(n); return x.err ? { err: x.err } : { lines: x.lines || [] }; } });
+      r.err.forEach((l) => print(l, 'bad'));
+      r.out.forEach((l) => print(l, 'pre stdout'));
+      setCode(r.code);
+    }
     else if (c === 'sleep') {
       // coreutils 的 sleep：照模擬時鐘等（時間暫停的時候不會往下數），Ctrl+C 中斷是 130
       const r = parseSleep(shellWords(line, shVars()).slice(sudo ? 2 : 1));
@@ -1292,6 +1313,8 @@ export function buildTerminal(ctx, body) {
     // RDMA 網路卡的工具（GPU 伺服器）：mlnx_qos、cma_roce_tos、rdma、ib_write_bw、ECN 的 sysfs
     else if (RDMA_CMDS.has(c) || isEcnSysfs(line)) rdmaCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(false));
     // bash 的 export、unset、env、printenv（ui/term-env.js）；訓練工作的 NCCL_IB_QPS_PER_CONNECTION 的 export / unset 在下面
+    // alias / unalias（ui/term-env.js 的 aliasBuiltin）：引號照 bash 切
+    else if (c === 'alias' || c === 'unalias') setCode(aliasBuiltin(bashOf(), c, shellWords(line, shVars()).slice(sudo ? 2 : 1), print));
     else if (c === 'env' || c === 'printenv' || ((c === 'export' || c === 'unset') && !(isEnvLine(dev, c, line) && /NCCL_/.test(line)))) {
       const words = shellWords(line, shVars(), c === 'export' ? { noSplit: true } : {}).slice(sudo ? 2 : 1);
       setCode(envBuiltin(bashOf(), c, words, { print, pwd: pwd(), overlay: { ...ncclEnv(dev), ...(cmdEnv || {}) } }));
@@ -2844,6 +2867,8 @@ export function buildTerminal(ctx, body) {
     const busy = !r && (!!jobOf(app, dev.id) || loopOn()); // 指令（或迴圈）還在跑：沒有提示字元
     const x = r ? null : xfer.active(); // scp / sftp / tftp 在等輸入
     promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS()) : r.stage === 'key' ? xfer.keys.hostPrompt(r.ks) : r.stage === 'phrase' ? r.ks.ask : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess ? r.sess.prompt() : ''; // 還在驗證（試金鑰）的時候沒有提示字元
+    // 自己的 shell 的提示字元照 Ubuntu 的 PS1 上色
+    if (!busy && !x && !r && promptEl.textContent === PS()) { const ps = promptSpans(PS() + ' '); if (ps) promptEl.replaceChildren(...spansOf(ps)); }
     input.type =(r && (r.stage === 'pass' || r.stage === 'phrase' || sec)) || (x && xfer.secret()) ? 'password' : 'text';
     input.placeholder = busy ? 'Ctrl+C 停止' : r || x ? '' : 'ping 192.168.1.1';
   };
