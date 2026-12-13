@@ -2797,3 +2797,43 @@ test('bash 的算術（expr.c）：for (( )) 掃主機、((ok++)) 數幾台通�
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', 'bash 的算術')).toEqual([]);
 });
+
+test('bash 的 printf（printf.def）與 echo -e：排成表格、上色的 OK / FAIL、格式重複用、錯誤訊息印在哪裡、-v 存進變數、%q、echo -e 的 \\c 與 \\r', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  // 每台的 HTTP 狀態碼排成表格，狀態上色：\e[32m 這類的控制序列終端機上看不到，整行是綠的或紅的（顏色碼放在 %-6s 外面，欄寬才不會算到它）
+  await typeCmd(page, 'printf "%-6s %-8s %s\\n" STATE HOST CODE; for h in 11 12 13; do c=$(curl -s -o /dev/null -w "%{http_code}" http://10.0.20.$h/); if [ "$c" = 200 ]; then s=OK; col=32; else s=FAIL; col=31; fi; printf "\\e[%sm%-6s\\e[0m %-8s %s\\n" $col $s web-0$((h-10)) "$c"; done');
+  for (let k = 0; k < 30 && (await lines.filter({ hasText: /^(OK|FAIL) .*web-0[1-3] {3}[25]00$/ }).count()) < 3; k++) { await tick(page, 1); await page.waitForTimeout(80); }
+  await expect(lines.filter({ hasText: /^STATE  HOST     CODE$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^OK {5}web-0[12] {3}200$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^OK / }).first()).toHaveClass(/\bok\b/);
+  await expect(lines.filter({ hasText: /^FAIL {3}web-03 {3}500$/ })).toHaveClass(/\bbad\b/);
+  // 格式重複用到參數用完；不是數字的參數：錯誤訊息在 stderr 馬上出現（還沒印完的那一行在後面），當 0 用、結束狀態 1
+  await typeCmd(page, 'clear', 'printf "%s=%d\\n" a 1 b 2', 'printf "top\\n%d %d\\n" x 5; echo "rc=$?"', 'printf "%.2f%%|%5.1f|%x\\n" 99.456 3.14159 255');
+  await expect(lines.filter({ hasText: /^a=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^b=2$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  const all = await lines.allTextContents(), at = (re) => all.findIndex((t) => re.test(t));
+  expect(at(/^top$/)).toBeGreaterThan(-1);
+  expect(at(/^bash: printf: x: invalid number$/)).toBe(at(/^top$/) + 1);
+  expect(at(/^0 5$/)).toBe(at(/^top$/) + 2);
+  await expect(lines.filter({ hasText: /^99\.46%\|  3\.1\|ff$/ })).toHaveCount(1);
+  // -v 存進變數不印出來；%q 加上反斜線；%(…)T 是模擬的時鐘；格式錯誤
+  await typeCmd(page, 'clear', 'printf -v pad "%05.1f" 3.14159; echo "[$pad]"', 'printf "%q\\n" "my file.txt"', 'printf "%(%Y)T\\n" -1', 'printf "%y"; echo " rc=$?"');
+  await expect(lines.filter({ hasText: /^\[003\.1\]$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^my\\ file\.txt$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^20\d\d$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "bash: printf: `y': invalid format character" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ rc=1$/ })).toHaveCount(1);
+  // echo -e：\t、\c 之後都不印（也不換行，下一個輸出接在後面）、\r 回到行首蓋過去；不是選項的 -x 照樣印
+  await typeCmd(page, 'clear', 'echo -e "a\\tb\\c" tail; echo END', 'echo -e "50%\\r100%"', 'echo -x -n', 'echo -e "\\x41\\0102\\103"');
+  await expect(lines.filter({ hasText: /^a\tbEND$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^100%$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^-x -n$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^AB\\103$/ })).toHaveCount(1);
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', 'bash 的 printf')).toEqual([]);
+});

@@ -15048,5 +15048,59 @@ console.log('\nbash 的算術（expr.c）：$(( ))、(( ))、let、for (( ; ; ))
   const line = 'echo $((x++)) $x "$y" \'$z\' \\$w ${v}';
   ok(J(varRefs(line, substSpans(line)).map((r) => r.name)) === J(['x', 'y', 'v']), '有算術展開的一行：照從左到右的順序取值的 $X（單引號裡、\\ 跳脫的、$(( )) 裡面的不算）');
 }
+console.log('\nbash 的 printf（printf.def）與 echo -e（ansicstr）');
+{
+  const { printfCmd, echoText, ttyLine, strtoldPrefix } = await import('../src/ui/term-printf.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify;
+  /** stdout 的文字和 stderr 的訊息（! 開頭）照順序接起來，加上結束狀態 */
+  const P = (...a) => { const r = printfCmd(a, { strftime: (f, ms) => (f === '%Y' ? String(new Date(ms).getUTCFullYear()) : f), now: 0 }); return J([r.events.map((e) => (e.err ? '!' + e.err : e.out)).join(''), r.code]); };
+  ok(P('%s-%s\n', 'a', 'b', 'c') === J(['a-b\nc-\n', 0]) && P('%d %d|%s %s|\n', '1') === J(['1 0| |\n', 0]) && P('abc') === J(['abc', 0]),
+    '格式重複用到參數用完、少的參數是 0 或空字串、沒有 \\n 就不換行');
+  ok(P('%d %d %d\n', '0x1f', '010', "'A") === J(['31 8 65\n', 0]) && P('%u\n', '-1') === J(['18446744073709551615\n', 0])
+    && P('%x %X %o %#x %#o %#x\n', '255', '255', '8', '255', '8', '0') === J(['ff FF 10 0xff 010 0\n', 0])
+    && P('%.3d|%5.3d|%.0d|%+d % d\n', '7', '7', '0', '5', '5') === J(['007|  007||+5  5\n', 0]),
+    '整數：0x 十六進位、0 開頭八進位、\'A 是字元碼、%u 的 -1、# 旗標、精確度是最少的位數');
+  ok(P('%d\n', 'abc') === J(['!bash: printf: abc: invalid number0\n', 1]) && P('%d\n', '3.5') === J(['!bash: printf: 3.5: invalid number3\n', 1])
+    && P('%d\n', '08') === J(['!bash: printf: 08: invalid octal number0\n', 1]) && P('%d\n', '0xg') === J(['!bash: printf: 0xg: invalid hex number0\n', 1])
+    && P('%d\n', '99999999999999999999') === J(['!bash: printf: warning: 99999999999999999999: Numerical result out of range9223372036854775807\n', 0]),
+    '不是數字：錯誤訊息照 sh_invalidnum（octal / hex）、前面讀得到的部分照用、結束狀態 1；太大的是警告、印最大值');
+  ok(P('a\n%d %d\n', 'x', '5') === J(['a\n!bash: printf: x: invalid number0 5\n', 1]), 'stdout 一行一行送出：錯誤訊息出現在還沒送出去的那一行前面');
+  ok(P('%5.2f|%-5s|%05s|%5s|\n', '3.14159', 'ab', 'ab', '中') === J([' 3.14|ab   |000ab|  中|\n', 0]) && P('%.1s|\n', '中') === J(['\uFFFD|\n', 0]),
+    '欄寬、精確度算位元組（「中」是 3 個位元組；切一半的是 �）');
+  ok(P('%.20f\n', '0.1') === J(['0.10000000000000000000\n', 0]) && P('%.25f\n', '0.1') === J(['0.1000000000000000000013553\n', 0])
+    && P('%a %a\n', '1', '0.5') === J(['0x8p-3 0x8p-4\n', 0]) && P('%e %g %g\n', '12345', '0.0001', '1e6') === J(['1.234500e+04 0.0001 1e+06\n', 0])
+    && P('%f %f %F\n', 'inf', '-nan', '-inf') === J(['inf -nan -INF\n', 0]) && P('%f\n', '-0') === J(['-0.000000\n', 0]),
+    '浮點數照 strtold 讀成 long double（0.1 的第 20 位之後才有誤差）、%a 的 0x8p-3、inf / nan');
+  ok(P('%q %q %q %q %q\n', 'a b', "it's", '', 'a\tb', '~/x') === J(["a\\ b it\\'s '' $'a\\tb' \\~/x\n", 0]) && P('%.3Q|\n', 'a b c d') === J(['a\\ b|\n', 0]),
+    '%q：特殊字元前面加反斜線、空的是 \'\'、印不出來的字用 $\'…\'、開頭的 ~；%Q 先切再引號');
+  ok(P('%b\n', 'a\\tb\\c', 'x') === J(['a\tb', 0]) && P('[%b]\n', '\\0101\\x42\\n') === J(['[AB\n]\n', 0])
+    && P('\\x41\\101\\u4e2d\\xe4\\xb8\\xad\\n') === J(['AA中中\n', 0]) && P('a\\qb\\c\\n') === J(['a\\qb\\c\n', 0])
+    && P('\\x\\n') === J(['!bash: printf: missing hex digit for \\x\\x\n', 0]),
+    '跳脫：%b 的 \\0NNN 與 \\c（之後都不印）、格式裡的 \\101 \\x41 \\u4e2d、不認得的反斜線留著、\\x 沒有數字');
+  ok(P('%z') === J(['!bash: printf: `%z\': missing format character', 1]) && P('ab%y\n') === J(['!bash: printf: `y\': invalid format character' + 'ab', 1])
+    && P('%(abc)x\n') === J(['!bash: printf: warning: `x\': invalid time format specification%(abc)x\n', 0]),
+    '格式錯誤：missing / invalid format character 馬上停（前面的照印）；%( 後面不是 T 的印 % 繼續');
+  ok(P('%*d|%-*d|%*d|%.*f\n', '5', '42', '4', '7', '-3', '1', '2', '3.14159') === J(['   42|7   |1  |3.14\n', 0]) && P('%c%c|%3c|\n', 'hello', 'world', 'x') === J(['hw|  x|\n', 0])
+    && P('%(%Y)T|%10(%Y)T|\n', '0', '86400') === J(['1970|      1970|\n', 0]) && P('%%d %s\n', 'x') === J(['%d x\n', 0]),
+    '* 的欄寬（負的是靠左）、%c 是第一個位元組、%(…)T 用 strftime（可以有欄寬）、%%');
+  const v = printfCmd(['-v', 'out', '%03d', '7']), vx = printfCmd(['-vx', '%s,', 'a', 'b']), bad = printfCmd(['-v', '1x', 'a']), n = printfCmd(['%s%n|\n', 'abc', 'cnt']);
+  ok(J(v.assign) === J(['out', '007']) && !v.events.length && J(vx.assign) === J(['x', 'a,b,']) && bad.code === 2 && bad.events[0].err === "bash: printf: `1x': not a valid identifier" && J(n.vars) === J([['cnt', '3']]),
+    '-v 存進變數（不印出來）、-v名稱、不合法的名稱是 2；%n 存目前印了幾個位元組');
+  const u = printfCmd([]), x = printfCmd(['-x']), h = printfCmd(['--help']);
+  ok(u.code === 2 && u.events[0].err === 'printf: usage: printf [-v var] format [arguments]' && J(x.events.map((e) => e.err)) === J(['bash: printf: -x: invalid option', 'printf: usage: printf [-v var] format [arguments]'])
+    && h.help[0] === 'printf: printf [-v var] format [arguments]' && J(printfCmd(['--', '-%s\n', 'a']).events) === J([{ out: '-a\n' }]),
+    '用法錯誤：沒有格式、不認得的選項是 2；--help；-- 之後的 - 是格式');
+  ok(echoText(['-e', 'a\\tb']) === 'a\tb\n' && echoText(['-n', 'x']) === 'x' && echoText(['-e', 'a\\cb', 'c']) === 'a' && echoText(['-', 'x']) === '- x\n'
+    && echoText(['-x', 'y']) === '-x y\n' && echoText(['-e', '-E', 'a\\tb']) === 'a\\tb\n' && echoText(['-e', '\\0101|\\101']) === 'A|\\101\n'
+    && echoText(['-e', '\\x41\\x|\\u|\\\'']) === "A\\x|\\u|\\'\n" && echoText(['a', '', 'b']) === 'a  b\n',
+    'echo：只有 n e E 的 -字是選項、-e 照 ansicstr（\\0101 是 A、\\101 不是、\\x 沒有數字照原樣、\\c 之後都不印）');
+  ok(J(ttyLine('abc\rX')) === J({ t: 'Xbc', color: '' }) && J(ttyLine('\x1b[1;31mERR\x1b[0m ok')) === J({ t: 'ERR ok', color: 'bad' })
+    && J(ttyLine('a \x1b[31mred\x1b[0m')) === J({ t: 'a red', color: '' }) && J(ttyLine('ab\bc\x07')) === J({ t: 'ac', color: '' }),
+    '終端機上的顯示：\\r 回到行首蓋過去、\\b 退一格、顏色的控制序列不顯示（第一個字是紅的整行是紅的）');
+  const hx = strtoldPrefix('0x1.8p1').x.v;
+  ok(String(hx.m) === String(0xc000000000000000n) && hx.e === -62 && strtoldPrefix('1e5000').x.kind === 'inf' && strtoldPrefix('12abc').end === 2,
+    'strtold：十六進位的浮點數、超出範圍是 inf、讀到哪裡為止');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

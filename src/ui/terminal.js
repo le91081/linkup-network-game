@@ -33,6 +33,7 @@ import { FILTER_PROGS, PIPE_PROGS, exitOf, logPush, parseSleep, pipeAbort, pipeF
 import { arithCmdOf, braceLine, splitTop, parseLoop, loopCtl, isCompound, strayWord, substSpans, varRefs } from './term-loop.js';
 import { testCmd } from './term-test.js';
 import { arithEval, arithExpand, isArithSub, letCmd } from './term-arith.js';
+import { echoText, printfCmd, ttyLine } from './term-printf.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -106,6 +107,7 @@ const HELP = [
   '  a; b · a && b · a || b  指令串：照順序做 / 前一個成功才做 / 失敗才做；echo $? 看上一個指令的結束狀態',
   '  for h in 10.0.20.{11..13}; do ping -c 1 -W 1 $h; done   迴圈（while / until、if … then … fi、[ "$X" = up ] 比較、x=$(指令) 把輸出放進變數）',
   '  echo $((2**10)) · (( i++ )) · let "x = x * 2" · for ((i=1; i<=3; i++)); do …; done   整數算術（64 位元；(( )) 的值是 0 的話結束狀態 1）',
+  '  printf "%-8s %5.1f\\n" web-01 12.5 · printf -v x "%03d" 7 · echo -e "a\\tb"   格式化輸出（%s %d %x %f %q %b、%(%F %T)T 時間；格式會重複用到參數用完）',
   '  seq 1 5 · seq -w 01 10   印一串數字（-s 分隔字元、-f \'node%02g\' 格式）；tr a-z A-Z 換字、tr -d 刪字、tr -s \' \' 壓掉重複（接在管線後面）',
   '  sleep <秒>              等一下再做下一個（sleep 3; curl …；1.5、2m 也可以）：照模擬時間數，Ctrl+C 停止',
   '  clear                   清除畫面',
@@ -158,6 +160,20 @@ export function buildTerminal(ctx, body) {
     if (p && p.capturing) pipeTake(p, t, c, raw); else raw(t, c);
   };
   const piped = () => !!(pipeOf(app, dev.id) || {}).capturing;
+  /**
+   * 程式寫到 stdout 的一段文字（printf、echo）：照換行切成一行一行，最後沒有換行的那一段接著下一個輸出（nonl）。
+   * 直接印在終端機上的照終端機的方式顯示（ui/term-printf.js 的 ttyLine：\r、\b、顏色的控制序列）；進管線、存成檔案的照原樣
+   */
+  const emitText = (text) => {
+    const xs = String(text).split('\n'), tail = xs.pop();
+    const show = (x, more) => {
+      if (piped()) { print(x, 'pre stdout' + more); return; }
+      const r = ttyLine(x);
+      print(r.t, (r.color ? r.color + ' ' : '') + 'pre stdout' + more);
+    };
+    xs.forEach((x) => show(x, ''));
+    if (tail) show(tail, ' nonl');
+  };
   // 終端機一行放得下幾個等寬的字（量不出來就是 0）：tracepath / mtr 那種很寬的欄位，面板窄的時候靠它縮短
   const cols = () => {
     if (piped()) return 0; // 輸出不是終端機：程式不知道畫面多寬
@@ -1149,6 +1165,19 @@ export function buildTerminal(ctx, body) {
     }
     else if (c === 'clear') logs.length = 0;
     else if (c === 'true' || c === ':') { /* 什麼都不做，結束狀態 0 */ }
+    else if (c === 'printf') {
+      // bash 的 printf 內建指令（ui/term-printf.js，照 printf.def）：格式重複用到參數用完、%b %q %(…)T、-v 存進變數；
+      // stdout 一行一行送出，錯誤訊息出現在還沒送出去的那一行前面
+      const w = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+      const t = deviceTime(st(), dev), env = envOf(bashOf(), pwd(), cmdEnv), zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(dev);
+      const r = printfCmd(w, { strftime: (f, ms) => strftime(f, ms, zone), now: t.ms });
+      setCode(r.code);
+      if (r.help) r.help.forEach((l) => print(l, 'pre stdout'));
+      for (const e of r.events) { if (e.err) print(e.err, 'bad stderr'); else emitText(e.out); }
+      const sh = bashOf();
+      for (const [k, v] of [...(r.assign ? [r.assign] : []), ...r.vars]) { if (sh.vars[k] !== v) varTick++; sh.vars[k] = v; }
+      if (r.arrayRef && !app.arrayTold) { app.arrayTold = true; print('  ↳ 這個模擬的 bash 沒有陣列：printf -v a[1] 的結果不會留著（用一般的變數：printf -v x …）', 'hint'); }
+    }
     else if (c === 'let') {
       // bash 的 let（let.def）：每個參數是一個式子（ui/term-arith.js），照順序算、第一個錯誤就停；最後一個是 0 的話結束狀態 1
       if (sudo) { print('sudo: let: command not found', 'bad'); setCode(1); }
@@ -1236,16 +1265,11 @@ export function buildTerminal(ctx, body) {
     }
     else if (c === 'hostname') print(HOST);
     else if (c === 'echo' && !isEnvLine(dev, c, line) && !isEcnSysfs(line)) {
-      // bash 內建的 echo：-n 不換行、-e 認得 \n \t；引號與 $HOME 這類變數由 bash 先處理
+      // bash 內建的 echo（echo.def，ui/term-printf.js）：-n 不換行（下一個輸出或提示字元接在同一行）、-e 照 ansicstr 的跳脫（\t \x41 \0101 \e[31m、\c 之後都不印）；
+      // 引號與 $HOME 這類變數由 bash 先處理
       const w = shellWords(line, shVars()).slice(sudo ? 2 : 1);
-      let esc = false;
-      let nl = true;
-      while (w.length && /^-[neE]+$/.test(w[0])) { const o = w.shift(); if (o.includes('e')) esc = true; if (o.includes('E')) esc = false; if (o.includes('n')) nl = false; }
-      let s = w.join(' ');
-      if (esc) s = s.split('\\n').join('\n').split('\\t').join('\t');
-      // -n：最後沒有換行，下一個輸出（或提示字元）接在同一行
-      const xs = s.split('\n');
-      xs.forEach((x, k) => print(x, !nl && k === xs.length - 1 ? 'pre nonl' : 'pre'));
+      setCode(0);
+      emitText(echoText(w));
     }
     else if (c === 'history') {
       // bash 的 history：這個終端機打過的指令（登入到設備之後打的不算，那是設備的命令列）；history N 只列最後 N 個、-c 清掉

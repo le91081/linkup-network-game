@@ -48,9 +48,10 @@ export function getoptLong(prog, args, short, long, neg = () => false) {
 }
 
 // ───────────────────────── printf（glibc 的 %f %e %g %a） ─────────────────────────
+// 數值一律是精確的 m × 2^e（m 是非負的 BigInt）：double 是 53 位元的尾數，long double（bash 的 printf 用 strtold）是 64 位元
 
-/** 正的有限 double 拆成 m × 2^e（m 是 BigInt 整數） */
-function decompose(x) {
+/** 正的有限 double 拆成 { m, e }：m × 2^e */
+export function decompose(x) {
   if (x === 0) return { m: 0n, e: 0 };
   const v = new DataView(new ArrayBuffer(8));
   v.setFloat64(0, x);
@@ -60,44 +61,47 @@ function decompose(x) {
   return { m, e: (ex || 1) - 1075 };
 }
 /** num / den 四捨六入五成雙（glibc 的 printf 照目前的捨入模式：預設是 round-to-nearest-even） */
-const divRound = (num, den) => { let q = num / den; const r2 = 2n * (num % den); if (r2 > den || (r2 === den && (q & 1n))) q += 1n; return q; };
-/** round(x × 10^k)，x ≥ 0；k 可以是負的 */
-function scaled(x, k) {
-  const { m, e } = decompose(x);
-  let num = m, den = 1n;
-  if (e >= 0) num <<= BigInt(e); else den <<= BigInt(-e);
+export const divRound = (num, den) => { let q = num / den; const r2 = 2n * (num % den); if (r2 > den || (r2 === den && (q & 1n))) q += 1n; return q; };
+/** round(v × 10^k)；k 可以是負的；v 是 { m, e } 或非負的 double（seq 的 seq_fast） */
+function scaled(v0, k) {
+  const v = typeof v0 === 'number' ? decompose(v0) : v0;
+  let num = v.m, den = 1n;
+  if (v.e >= 0) num <<= BigInt(v.e); else den <<= BigInt(-v.e);
   if (k >= 0) num *= 10n ** BigInt(k); else den *= 10n ** BigInt(-k);
   return divRound(num, den);
 }
-function fixed(x, p, alt) {
-  const s = scaled(x, p).toString();
+/** log10(v) 的估計（決定 %e 的指數從哪裡開始試） */
+const log10Of = (v) => { const s = v.m.toString(2).length, top = Number(v.m >> BigInt(Math.max(0, s - 53))); return Math.log10(top) + (Math.max(0, s - 53) + v.e) * LOG10_2; };
+const LOG10_2 = Math.log10(2);
+function fixed(v, p, alt) {
+  const s = scaled(v, p).toString();
   if (!p) return s + (alt ? '.' : '');
   const d = s.padStart(p + 1, '0');
   return `${d.slice(0, d.length - p)}.${d.slice(d.length - p)}`;
 }
 /** %e 的數字與指數：{ d（p + 1 位）, E } */
-function sci(x, p) {
-  if (x === 0) return { d: '0'.repeat(p + 1), E: 0 };
-  let E = Math.floor(Math.log10(x));
+function sci(v, p) {
+  if (v.m === 0n) return { d: '0'.repeat(p + 1), E: 0 };
+  let E = Math.floor(log10Of(v));
   for (let n = 0; n < 4; n++) {
-    const q = scaled(x, p - E), d = q.toString();
+    const q = scaled(v, p - E), d = q.toString();
     if (d.length > p + 1) { E++; continue; }
     if (d.length < p + 1) { E--; continue; }
     return { d, E };
   }
-  const d = scaled(x, p - E).toString();
+  const d = scaled(v, p - E).toString();
   return { d: d.slice(0, p + 1).padEnd(p + 1, '0'), E };
 }
 const expo = (E, up) => `${up ? 'E' : 'e'}${E < 0 ? '-' : '+'}${String(Math.abs(E)).padStart(2, '0')}`;
-function expForm(x, p, alt, up) {
-  const { d, E } = sci(x, p);
+function expForm(v, p, alt, up) {
+  const { d, E } = sci(v, p);
   return d[0] + (p || alt ? '.' : '') + d.slice(1) + expo(E, up);
 }
 /** %g：精確度 P（0 當成 1）；指數 X 在 [-4, P) 用 %f，不然 %e；沒有 # 的話拿掉小數後面的 0 */
-function general(x, P, alt, up) {
+function general(v, P, alt, up) {
   P = P || 1;
-  const { E } = sci(x, P - 1);
-  let s = P > E && E >= -4 ? fixed(x, P - 1 - E, alt) : expForm(x, P - 1, alt, up);
+  const { E } = sci(v, P - 1);
+  let s = P > E && E >= -4 ? fixed(v, P - 1 - E, alt) : expForm(v, P - 1, alt, up);
   if (!alt) {
     const k = s.search(/[eE]/), m = k < 0 ? s : s.slice(0, k), tail = k < 0 ? '' : s.slice(k);
     s = (m.includes('.') ? m.replace(/0+$/, '').replace(/\.$/, '') : m) + tail;
@@ -105,16 +109,16 @@ function general(x, P, alt, up) {
   return s;
 }
 /** %La（x86 的 long double：64 位元的尾數，第一個十六進位數字是 8 到 f，例如 1 → 0x8p-3） */
-function hexForm(x, p, alt, up) {
+function hexForm(v, p, alt, up) {
   let lead, rest, E;
-  if (x === 0) { lead = 0n; rest = 0n; E = 0; } else {
-    let { m, e } = decompose(x);
-    m <<= 11n; e -= 11;
-    while (!(m >> 63n)) { m <<= 1n; e--; }
+  if (v.m === 0n) { lead = 0n; rest = 0n; E = 0; } else {
+    let { m, e } = v;
+    const sh = 64 - m.toString(2).length;
+    m <<= BigInt(sh); e -= sh;
     lead = m >> 60n; rest = m & ((1n << 60n) - 1n); E = e + 60;
   }
   let frac = rest.toString(16).padStart(15, '0');
-  if (p == null) frac = x === 0 ? '' : frac.replace(/0+$/, '');
+  if (p == null) frac = v.m === 0n ? '' : frac.replace(/0+$/, '');
   else if (p < 15) {
     let q = divRound(rest, 1n << BigInt(4 * (15 - p)));
     if (q >> BigInt(4 * p)) { q = 0n; lead += 1n; }
@@ -123,25 +127,33 @@ function hexForm(x, p, alt, up) {
   const s = `0x${lead.toString(16)}${frac || alt ? '.' : ''}${frac}p${E < 0 ? '-' : '+'}${Math.abs(E)}`;
   return up ? s.toUpperCase() : s;
 }
-/** 一個轉換：spec = { flags, width, prec（null 是沒寫）, conv } */
-export function cfmt(spec, x) {
-  const { flags, width, prec, conv } = spec, up = conv === conv.toUpperCase(), alt = flags.includes('#');
-  const neg = x < 0 || Object.is(x, -0), v = Math.abs(x);
+/**
+ * 一個轉換：spec = { flags, width, prec（null 是沒寫）, conv }；x = { neg, kind（'num' | 'inf' | 'nan'）, v（{ m, e }） }。
+ * inf / nan 不補 0（glibc 補空白），nan 的正負號照符號位元（-nan）
+ */
+export function cfmtV(spec, x) {
+  const { flags, width, prec, conv } = spec, up = conv === conv.toUpperCase(), alt = flags.includes('#'), fin = x.kind === 'num';
   let body;
-  if (!Number.isFinite(v)) body = up ? 'INF' : 'inf';
-  else if (/[fF]/.test(conv)) body = fixed(v, prec ?? 6, alt);
-  else if (/[eE]/.test(conv)) body = expForm(v, prec ?? 6, alt, up);
-  else if (/[gG]/.test(conv)) body = general(v, prec ?? 6, alt, up);
-  else body = hexForm(v, prec, alt, up);
-  const sign = neg ? '-' : flags.includes('+') ? '+' : flags.includes(' ') ? ' ' : '';
+  if (x.kind === 'inf') body = up ? 'INF' : 'inf';
+  else if (x.kind === 'nan') body = up ? 'NAN' : 'nan';
+  else if (/[fF]/.test(conv)) body = fixed(x.v, prec ?? 6, alt);
+  else if (/[eE]/.test(conv)) body = expForm(x.v, prec ?? 6, alt, up);
+  else if (/[gG]/.test(conv)) body = general(x.v, prec ?? 6, alt, up);
+  else body = hexForm(x.v, prec, alt, up);
+  const sign = x.neg ? '-' : flags.includes('+') ? '+' : flags.includes(' ') ? ' ' : '';
   const len = sign.length + body.length;
   if (width <= len) return sign + body;
   if (flags.includes('-')) return (sign + body).padEnd(width);
-  if (flags.includes('0') && Number.isFinite(v)) {
+  if (flags.includes('0') && fin) {
     const pre = /^0x/i.test(body) ? body.slice(0, 2) : '';
     return sign + pre + body.slice(pre.length).padStart(width - len + body.length - pre.length, '0');
   }
   return (sign + body).padStart(width);
+}
+/** double 的轉換（seq 用的） */
+export function cfmt(spec, x) {
+  const neg = x < 0 || Object.is(x, -0), a = Math.abs(x);
+  return cfmtV(spec, Number.isNaN(x) ? { neg: false, kind: 'nan' } : !Number.isFinite(a) ? { neg, kind: 'inf' } : { neg, kind: 'num', v: decompose(a) });
 }
 
 // ───────────────────────── seq ─────────────────────────
