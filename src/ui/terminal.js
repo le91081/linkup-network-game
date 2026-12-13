@@ -45,7 +45,7 @@ import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
 import { SIM_EPOCH } from '../engine/ops.js';
-import { parseCurl, parseUrl, replyFor, loopServe, loopWhy, serverFor, absLocation, ctrSpeaks, headLines, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS } from './term-curl.js';
+import { parseCurl, parseUrl, replyFor, loopServe, loopWhy, serverFor, absLocation, ctrSpeaks, headLines, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS, RETRY_SLEEP_DEFAULT, RETRY_SLEEP_MAX, retryWhy, voutf } from './term-curl.js';
 import { ipMtu, jumboCapable } from '../engine/mtu.js';
 
 // ── 電腦與伺服器都是 Linux（終端機是 bash）──
@@ -134,6 +134,7 @@ export function buildTerminal(ctx, body) {
   let tap = null;
   const setCode = (n) => { if (tap) tap.code = n; };
   const print = (t, c) => {
+    if (tap && tap.hushHints && c === 'hint') return;
     if (tap && tap.code == null) { const x = exitOf(tap.prog, t, c); if (x != null) tap.code = x; }
     // curl 的進度表已經開始了：錯誤訊息之前先留下最後那一行（0）
     if (tap && tap.beforeErr && c === 'bad' && /^curl: \(\d+\) /.test(String(t))) { const f = tap.beforeErr; tap.beforeErr = null; f(); }
@@ -270,8 +271,11 @@ export function buildTerminal(ctx, body) {
    * 核心重送 SYN 到放棄是 (28)，文字一樣；自己設的期限到了是 (28) Connection timed out after … milliseconds。
    * o = { host（網址裡寫的主機）, shown（實際連的位址）, port, v6, verbose }；w 是 waitConn 的結果
    */
+  /** 這一次 curl 傳輸的結果（--retry 用）：{ http（狀態碼）, errno（連不上的原因）, retryAfter（秒）, wrote（寫進 -o 檔案的位元組） } */
+  let curlLast = {};
   const curlFail = (res, w, o) => {
     const e = connErrno(res, dev.id, o.v6), ms = (s) => Math.round(s * 1000) + 1 + ((res.sport || 0) % 3);
+    curlLast.errno = e;
     if (e === 'reset') print('curl: (56) Recv failure: Connection reset by peer', 'bad');
     else if (w.timedOut === 'app') print(`curl: (28) Connection timed out after ${ms(w.waited)} milliseconds`, 'bad');
     else {
@@ -2087,8 +2091,43 @@ export function buildTerminal(ctx, body) {
     for (let i = 0; i < P.urls.length; i++) {
       let u = P.urls[i];
       if (o.get && o.data.length) u += (u.includes('?') ? '&' : '?') + o.data.join('&');
-      const r = await curlOne(u, o, { method: method0, out: i === 0 ? o.out : null, secs: P.secs, by: P.by, now });
-      if (r === false) return false;
+      // --retry（curl 8.5.0 的 post_per_transfer）：暫時性的錯誤才再試；每一次失敗都印自己的 curl: (N)，接著 Warning: Problem …；
+      // 等的時間第一次 1 秒、之後加倍（--retry-delay 固定），HTTP 的錯誤有 Retry-After 就照它；--retry-max-time 從第一次開始算；
+      // 警告寫到 stderr（-s 就不印）；-w 只在最後一次印；結束狀態是最後一次的
+      let left = Math.floor(+o.retry || 0), sleep = o.retryDelay != null ? +o.retryDelay * 1000 : RETRY_SLEEP_DEFAULT, attempt = 0;
+      const t0 = st().clock || 0, maxT = +o.retryMaxTime || 0, scheme = ((/^([a-z][a-z0-9+.-]*):\/\//i.exec(u) || [])[1] || 'http').toLowerCase();
+      const ctx = { method: method0, out: i === 0 ? o.out : null, secs: P.secs, by: P.by, now, holdWo: left > 0 };
+      const before = tap ? tap.code : null;
+      for (;;) {
+        if (tap) { tap.code = null; tap.hushHints = attempt > 0; }
+        curlLast = {};
+        ctx.wo = null;
+        const r = await curlOne(u, o, ctx);
+        if (tap) tap.hushHints = false;
+        if (r === false) return false;
+        const code = (tap && tap.code) || 0;
+        const why = left > 0 && (!maxT || (st().clock || 0) - t0 < maxT) ? retryWhy(code, curlLast, o, scheme) : null;
+        if (left > 0 && code === 7 && !why && !app.retryRefTold) { app.retryRefTold = true; print(curlLast.errno === 'refused' ? '  ↳ 連線被拒絕（7）不算暫時性的錯誤：--retry 不會再試。要連這種也再試，加 --retry-connrefused（或 --retry-all-errors）' : '  ↳ 連不上（7）不算暫時性的錯誤：--retry 不會再試（--retry-all-errors 才會）', 'hint'); }
+        if (!why) break;
+        let ms = sleep;
+        if (why === ': HTTP error' && curlLast.retryAfter) {
+          if (maxT && (st().clock || 0) - t0 + curlLast.retryAfter > maxT) {
+            if (!o.silent) voutf('Warning: ', 'The Retry-After: time would make this command line exceed the maximum allowed time for retries.').forEach((l) => print(l, 'warn stderr'));
+            break;
+          }
+          ms = curlLast.retryAfter * 1000;
+        }
+        if (!o.silent) voutf('Warning: ', `Problem ${why}. Will retry in ${Math.floor(ms / 1000)} seconds. ${left} retries left.`).forEach((l) => print(l, 'warn stderr'));
+        left--;
+        if (o.retryDelay == null) sleep = Math.min(sleep * 2, RETRY_SLEEP_MAX);
+        // -o 的檔案：截回這次開始寫之前的長度（說一聲只在 -v / --trace 的時候：notef）
+        if (curlLast.wrote && o.verbose && !o.silent) print(`Note: Throwing away ${curlLast.wrote} bytes`, 'warn stderr');
+        if (!app.retryTold) { app.retryTold = true; print('  ↳ --retry：逾時、DNS 查不到、HTTP 408 / 429 / 500 / 502 / 503 / 504 這些「暫時性的錯誤」才再試；第一次等 1 秒，之後每次加倍（最多 10 分鐘），--retry-delay 固定等幾秒；每一次失敗都印自己的錯誤，結束狀態是最後一次的', 'hint'); }
+        attempt++;
+        if ((await sleepSim(ms / 1000)).aborted) return false;
+      }
+      if (tap && tap.code == null) tap.code = before;
+      if (ctx.wo) ctx.wo();
     }
     return undefined;
   }
@@ -2103,17 +2142,26 @@ export function buildTerminal(ctx, body) {
     const zero = () => { if (meterOn && !acc.line) { acc.line = true; curlMeter(0, acc.t, o.bar, false).forEach((l) => print(l, 'pre')); } };
     const done = (v = {}) => {
       zero();
+      if (v.code != null) {
+        curlLast.http = v.code;
+        const ra = (v.headers || []).find(([k]) => /^retry-after$/i.test(k));
+        curlLast.retryAfter = ra && /^\d+$/.test(String(ra[1]).trim()) ? +String(ra[1]).trim() : 0;
+      }
       if (o.writeOut == null) return undefined;
-      const w = writeOut(o.writeOut, { exitcode: ecode(), url: u0, url_effective: U.url || u0, method: ctx0.method, scheme: U.scheme, host: U.host, path: U.path, time_total: acc.t, ...v });
-      w.err.forEach((l) => print(l, 'bad'));
-      w.out.forEach((l) => print(l, 'pre'));
+      // -w 是傳輸「真的結束」才印（ourWriteOut 在 post_per_transfer 的 noretry 後面）：--retry 再試的那幾次不印
+      const show = () => {
+        const w = writeOut(o.writeOut, { exitcode: ecode(), url: u0, url_effective: U.url || u0, method: ctx0.method, scheme: U.scheme, host: U.host, path: U.path, time_total: acc.t, ...v });
+        w.err.forEach((l) => print(l, 'bad'));
+        w.out.forEach((l) => print(l, 'pre'));
+      };
+      if (ctx0.holdWo) ctx0.wo = show; else show();
       return undefined;
     };
     if (U.err) { print(`curl: (${U.err}) ${U.msg}`, 'bad'); return done(); }
     // -O：檔名是網址最後一段；網址以 / 結尾就沒有檔名（連線之前就失敗）
     if (o.remoteName && !(ctx0.out && ctx0.out !== '-') && !U.path.replace(/\?.*$/, '').split('/').pop()) { print('curl: Remote file name has no length!', 'bad'); setCode(23); return o.writeOut == null ? undefined : done(); }
     // 進度表：傳輸一開始就印標頭；之後失敗的話，錯誤訊息之前留下 0 的那一行
-    if (meterOn && !acc.head) { acc.head = true; meterHead(o.bar).forEach((l) => print(l, 'pre')); if (tap) tap.beforeErr = zero; }
+    if (meterOn && !acc.head) { acc.head = true; if (!ctx0.headOut) meterHead(o.bar).forEach((l) => print(l, 'pre')); ctx0.headOut = true; if (tap) tap.beforeErr = zero; }
     const { host, port, https } = U, isName = parseIp(host) == null && parseIp6(host) == null;
     const shownHost = U.v6lit ? `[${host}]` : host;
     let x = null, res = null, r = null, w = { waited: 0 };
@@ -2309,6 +2357,7 @@ export function buildTerminal(ctx, body) {
       if (name && name !== '/dev/null') {
         const e = xfer.writeText(name, rep.body, false);
         if (e) { print(`Warning: Failed to open the file ${name}: ${e}`, 'bad'); print('curl: (23) Failure writing output to destination', 'bad'); return done(vars); }
+        curlLast.wrote = bytes;
       } else if (!name) rep.body.forEach((l) => print(l, 'pre'));
       if (meterOn && !acc.line) { acc.line = true; curlMeter(bytes, tTotal, o.bar).forEach((l) => print(l, 'pre')); }
     }

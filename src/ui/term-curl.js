@@ -15,18 +15,56 @@ const VAL_L = {
   '--output': 'out', '--write-out': 'writeOut', '--request': 'method', '--header': 'header', '--user-agent': 'ua', '--data': 'data', '--data-raw': 'data', '--data-binary': 'data', '--data-ascii': 'data',
   '--data-urlencode': 'dataUrl', '--referer': 'referer', '--user': 'user', '--max-time': 'maxTime', '--connect-timeout': 'connTime', '--max-redirs': 'maxRedirs', '--cookie': 'cookie', '--cookie-jar': 'cookieJar',
   '--dump-header': 'dumpHeader', '--upload-file': 'upload', '--form': 'form', '--range': 'range', '--proxy': 'proxy', '--resolve': 'resolve', '--cacert': 'cacert', '--retry': 'retry', '--interface': 'iface',
-  '--dns-servers': 'dnsServers', '--continue-at': 'continueAt', '--cert': 'cert', '--key': 'key', '--config': 'config', '--limit-rate': 'limitRate', '--output-dir': 'outDir',
+  '--dns-servers': 'dnsServers', '--retry-delay': 'retryDelay', '--retry-max-time': 'retryMaxTime', '--continue-at': 'continueAt', '--cert': 'cert', '--key': 'key', '--config': 'config', '--limit-rate': 'limitRate', '--output-dir': 'outDir',
 };
 const FLAG_S = { s: 'silent', S: 'showErr', f: 'fail', L: 'follow', i: 'include', I: 'head', v: 'verbose', k: 'insecure', O: 'remoteName', 4: 'v4', 6: 'v6', G: 'get', '#': 'bar', N: 'noBuffer', g: 'globoff', q: 'noRc', n: 'netrc', l: 'listOnly', R: 'remoteTime', j: 'junkSession', J: 'remoteHeaderName', Z: 'parallel', 0: 'http10', 1: 'tlsv1', 2: 'sslv2', 3: 'sslv3', a: 'append', B: 'ascii', p: 'proxyTunnel', M: 'manual', h: 'help', V: 'version' };
 const FLAG_L = {
   '--silent': 'silent', '--show-error': 'showErr', '--fail': 'fail', '--fail-with-body': 'failBody', '--location': 'follow', '--location-trusted': 'follow', '--include': 'include', '--head': 'head',
   '--verbose': 'verbose', '--insecure': 'insecure', '--remote-name': 'remoteName', '--ipv4': 'v4', '--ipv6': 'v6', '--get': 'get', '--progress-bar': 'bar', '--compressed': 'compressed', '--http1.1': 'http11',
   '--http2': 'http2', '--no-progress-meter': 'noMeter', '--globoff': 'globoff', '--no-buffer': 'noBuffer', '--help': 'help', '--version': 'version', '--manual': 'manual', '--remote-header-name': 'remoteHeaderName',
-  '--fail-early': 'failEarly', '--no-keepalive': 'noKeepalive', '--tcp-nodelay': 'tcpNodelay', '--create-dirs': 'createDirs', '--remote-time': 'remoteTime', '--parallel': 'parallel',
+  '--retry-connrefused': 'retryConnrefused', '--retry-all-errors': 'retryAll', '--fail-early': 'failEarly', '--no-keepalive': 'noKeepalive', '--tcp-nodelay': 'tcpNodelay', '--create-dirs': 'createDirs', '--remote-time': 'remoteTime', '--parallel': 'parallel',
 };
 /** 這個模擬沒有做的選項：認得、照樣執行，告訴使用者被略過了 */
-const UNMODELED = new Set(['cookie', 'cookieJar', 'dumpHeader', 'upload', 'form', 'range', 'proxy', 'continueAt', 'cert', 'key', 'config', 'ftpPort', 'quote', 'telnetOpt', 'proxyUser', 'speedTime', 'speedLimit', 'timeCond', 'resolve', 'cacert', 'retry', 'iface', 'dnsServers', 'limitRate', 'outDir', 'netrc', 'listOnly', 'remoteTime', 'junkSession', 'remoteHeaderName', 'parallel', 'http10', 'tlsv1', 'sslv2', 'sslv3', 'append', 'ascii', 'proxyTunnel', 'http2', 'createDirs']);
-const NUMERIC = new Set(['maxTime', 'connTime', 'maxRedirs', 'retry', 'speedTime', 'speedLimit']);
+const UNMODELED = new Set(['cookie', 'cookieJar', 'dumpHeader', 'upload', 'form', 'range', 'proxy', 'continueAt', 'cert', 'key', 'config', 'ftpPort', 'quote', 'telnetOpt', 'proxyUser', 'speedTime', 'speedLimit', 'timeCond', 'resolve', 'cacert', 'iface', 'dnsServers', 'limitRate', 'outDir', 'netrc', 'listOnly', 'remoteTime', 'junkSession', 'remoteHeaderName', 'parallel', 'http10', 'tlsv1', 'sslv2', 'sslv3', 'append', 'ascii', 'proxyTunnel', 'http2', 'createDirs']);
+const NUMERIC = new Set(['maxTime', 'connTime', 'maxRedirs', 'retry', 'retryDelay', 'retryMaxTime', 'speedTime', 'speedLimit']);
+/** curl 用 str2unum 讀的（只收整數）：--retry 1.5 也是 expected a proper numerical parameter */
+const INTEGER = new Set(['retry', 'retryDelay', 'retryMaxTime']);
+
+/**
+ * curl 8.5.0 的 voutf（tool_msgs.c）：前綴（Warning: 、Note: 、curl: ）加上訊息；超過 79 - 前綴長度就從那個位置往回找空白折行
+ * （空白留在行尾），每一行都再印一次前綴
+ */
+export function voutf(prefix, msg) {
+  const width = 79 - prefix.length, out = [];
+  let s = String(msg ?? '');
+  while (s.length > 0) {
+    if (s.length > width) {
+      let cut = width - 1;
+      while (cut && !/[ \t]/.test(s[cut])) cut--;
+      if (!cut) cut = width - 1;
+      out.push(prefix + s.slice(0, cut + 1));
+      s = s.slice(cut + 1);
+    } else { out.push(prefix + s); s = ''; }
+  }
+  return out;
+}
+
+/** --retry 的等待（毫秒，tool_main.h）：第一次 1 秒，之後加倍到 10 分鐘為止；--retry-delay 是固定的秒數、不加倍 */
+export const RETRY_SLEEP_DEFAULT = 1000, RETRY_SLEEP_MAX = 600000;
+/**
+ * 這次的結果要不要再試（post_per_transfer）：回傳 m[] 的那一句（': timeout' …）或 null。
+ * code 是 curl 的結束狀態（0 是成功），last = { http（狀態碼）, errno（連不上的原因：refused …）, ftp（FTP 的回應碼） }，scheme 是 http / https / ftp
+ */
+export function retryWhy(code, last, o, scheme) {
+  let why = null;
+  // CURLE_OPERATION_TIMEDOUT（28）、COULDNT_RESOLVE_HOST（6）、COULDNT_RESOLVE_PROXY（5）、FTP_ACCEPT_TIMEOUT（12）：一律當成逾時再試
+  if ([28, 6, 5, 12].includes(code)) why = ': timeout';
+  else if (o.retryConnrefused && code === 7) { if (last.errno === 'refused') why = ': connection refused'; }
+  else if ((code === 0 || ((o.fail || o.failBody) && code === 22)) && /^https?$/.test(scheme) && [408, 429, 500, 502, 503, 504].includes(last.http)) why = ': HTTP error';
+  else if (code && /^ftps?$/.test(scheme) && Math.floor((last.ftp || 0) / 100) === 4) why = ': FTP error';
+  if (code && !why && o.retryAll) why = '(retrying all errors)';
+  return why;
+}
 
 /**
  * curl 的參數（不含 curl 本身）：回傳 { o, urls, err（照 curl 印的錯誤，結束狀態 2）, skipped（認得、沒有做的選項）, secs / by（連線的期限） }。
@@ -37,7 +75,7 @@ export function parseCurl(args) {
   const o = { headers: [], data: [] }, urls = [], skipped = [];
   const bad = (...m) => ({ err: [...m, CURL_TRY], o, urls, skipped });
   const setVal = (key, v, name) => {
-    if (NUMERIC.has(key) && !/^\d+(\.\d+)?$/.test(v)) return `curl: option ${name}: expected a proper numerical parameter`;
+    if (NUMERIC.has(key) && !(INTEGER.has(key) ? /^\d+$/ : /^\d+(\.\d+)?$/).test(v)) return `curl: option ${name}: expected a proper numerical parameter`;
     if (key === 'header') o.headers.push(v);
     else if (key === 'data' || key === 'dataUrl') o.data.push(key === 'dataUrl' ? encodeURIComponent(v).replace(/%3D/i, '=') : v);
     else o[key] = v;

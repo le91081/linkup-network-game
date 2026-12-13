@@ -2286,6 +2286,8 @@ test('bash 的指令串 ; && || 與 $?：看結束狀態決定做不做；後面
   await boot(page);
   await open(page, 'l35');
   await pick(page, 'pc1', '終端機');
+  // 模擬時鐘只照 tick 走：真的時間跑得慢的機器上，ping -c 2 可能在檢查「還沒做 echo」之前就自己跑完了
+  await page.evaluate(() => { window.linkup.paused = true; });
   const lines = page.locator('#panel .term-out > *'), input = page.locator('#panel .term-input');
   await typeCmd(page, 'false; echo "rc=$?"', 'true && echo yes || echo no', 'false && echo yes || echo no', 'nosuchcmd; echo "st=$?"');
   await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
@@ -2652,4 +2654,33 @@ test('bash 的變數：X=1 只有這個 shell 看得到、X=2 echo $X 還是舊�
   await expect(lines.filter({ hasText: /^ {16}Time zone: Europe\/London \(GMT, \+0000\)$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^GMT$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'bash 的變數・時區')).toEqual([]);
+});
+
+test('curl --retry 照 curl 8.5.0：HTTP 500 等 1 秒、2 秒再試（每次都印進度表那一行，-w 只在最後）；連線被拒絕不算暫時性的；--retry-all-errors 的警告照 79 個字折行', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'curl --retry 2 -o page.html -w "code=%{http_code}\\n" http://10.0.20.13/; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^Warning: Problem : HTTP error\. Will retry in 1 seconds\. 2 retries left\.$/ })).toHaveCount(1);
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: /^Warning: Problem : HTTP error\. Will retry in 2 seconds\. 1 retries left\.$/ })).toHaveCount(1);
+  await tick(page, 2);
+  await expect(lines.filter({ hasText: /^rc=0$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^code=500$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /% Total/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^100 +\d+ +100 +\d+/ })).toHaveCount(3);
+  await typeCmd(page, 'clear', 'curl --retry 1 http://10.0.20.11:81/; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^rc=7$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: '--retry 不會再試。要連這種也再試，加 --retry-connrefused' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Warning:/ })).toHaveCount(0);
+  await typeCmd(page, 'clear', 'curl --retry 1 --retry-all-errors http://10.0.20.11:81/; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^Warning: Problem \(retrying all errors\)\. Will retry in 1 seconds\. 1 retries $/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Warning: left\.$/ })).toHaveCount(1);
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: /^rc=7$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^curl: \(7\) Failed to connect to 10\.0\.20\.11 port 81/ })).toHaveCount(2);
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', 'curl --retry')).toEqual([]);
 });

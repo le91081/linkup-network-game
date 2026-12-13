@@ -14885,5 +14885,31 @@ console.log('\n時區（tzdata 2024a）與 TZ（glibc）；bash 的變數（X=1�
   ok(run('export', ['1X=2']) === 1 && out[0] === "-bash: export: `1X=2': not a valid identifier" && run('unset', ['X']) === 0 && !('X' in sh.vars) && run('unset', ['a-b']) === 1, 'export / unset 的名稱不對：not a valid identifier，結束狀態 1');
   ok(run('printenv', ['HOME']) === 0 && out[0] === '/home/user' && run('printenv', ['NOPE']) === 1 && !out.length && run('env', []) === 0 && out[out.length - 1] === '_=/usr/bin/env', 'printenv 沒有的是結束狀態 1；env 最後是 _=/usr/bin/env');
 }
+console.log('\ncurl --retry（curl 8.5.0 的 post_per_transfer、tool_msgs.c 的 voutf）');
+{
+  const { voutf, retryWhy, parseCurl, RETRY_SLEEP_DEFAULT, RETRY_SLEEP_MAX } = await import('../src/ui/term-curl.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const w1 = voutf('Warning: ', 'Problem : timeout. Will retry in 1 seconds. 3 retries left.');
+  const w2 = voutf('Warning: ', 'Problem (retrying all errors). Will retry in 1 seconds. 3 retries left.');
+  ok(w1.length === 1 && w1[0] === 'Warning: Problem : timeout. Will retry in 1 seconds. 3 retries left.', '79 個字以內一行；m[] 是 ": timeout"，所以是 "Problem : timeout."');
+  ok(w2.length === 2 && w2[0] === 'Warning: Problem (retrying all errors). Will retry in 1 seconds. 3 retries ' && w2[1] === 'Warning: left.' && w2.every((l) => l.length <= 79),
+    '超過 79 - 9 = 70 個字：從第 69 個往回找空白折行（空白留在行尾），下一行再印一次 Warning: ');
+  ok(voutf('Note: ', 'x'.repeat(80)).join('|') === 'Note: ' + 'x'.repeat(73) + '|Note: ' + 'x'.repeat(7), '找不到空白：直接在寬度的地方切');
+  const o = {}, http = (h) => ({ http: h });
+  ok(retryWhy(28, {}, o, 'http') === ': timeout' && retryWhy(6, {}, o, 'https') === ': timeout' && retryWhy(5, {}, o, 'http') === ': timeout' && retryWhy(7, { errno: 'refused' }, o, 'http') === null && retryWhy(56, {}, o, 'http') === null && retryWhy(35, {}, o, 'https') === null,
+    '逾時（28）、DNS 查不到（6、5）才算暫時性的；連線被拒絕（7）、被重設（56）、TLS（35）不算');
+  ok(retryWhy(7, { errno: 'refused' }, { retryConnrefused: true }, 'http') === ': connection refused' && retryWhy(7, { errno: 'hostunreach' }, { retryConnrefused: true }, 'http') === null && retryWhy(7, { errno: 'hostunreach' }, { retryAll: true }, 'http') === '(retrying all errors)',
+    '--retry-connrefused 只認 ECONNREFUSED；--retry-all-errors 什麼錯誤都再試');
+  ok([408, 429, 500, 502, 503, 504].every((c) => retryWhy(0, http(c), o, 'http') === ': HTTP error') && retryWhy(0, http(404), o, 'http') === null && retryWhy(0, http(501), o, 'http') === null && retryWhy(0, http(200), o, 'http') === null,
+    'HTTP 408 / 429 / 500 / 502 / 503 / 504（沒有 -f 也是：curl 的結果是 0）；404、501 不算');
+  ok(retryWhy(22, http(503), { fail: true }, 'https') === ': HTTP error' && retryWhy(22, http(404), { fail: true }, 'http') === null && retryWhy(22, http(404), { fail: true, retryAll: true }, 'http') === '(retrying all errors)' && retryWhy(0, http(404), { retryAll: true }, 'http') === null && retryWhy(0, http(503), o, 'ftp') === null && retryWhy(9, { ftp: 450 }, o, 'ftp') === ': FTP error',
+    '-f 的 22 也看狀態碼；--retry-all-errors 不管成功的（0）；FTP 4xx 是 ": FTP error"');
+  ok(RETRY_SLEEP_DEFAULT === 1000 && RETRY_SLEEP_MAX === 600000, 'tool_main.h：第一次等 1000 ms，最多 600000 ms（10 分鐘）');
+  const P = (a) => parseCurl(a);
+  ok(P(['--retry', '3', '--retry-delay', '2', '--retry-max-time', '10', '--retry-connrefused', '--retry-all-errors', 'http://x']).o.retry === '3' && P(['--retry', '3', 'http://x']).skipped.length === 0 && P(['--retry-delay', '2', 'http://x']).o.retryDelay === '2' && P(['--retry-all-errors', 'http://x']).o.retryAll === true,
+    '--retry、--retry-delay、--retry-max-time、--retry-connrefused、--retry-all-errors 都認得（不再說「沒有做」）');
+  ok(P(['--retry', '1.5', 'http://x']).err[0] === 'curl: option --retry: expected a proper numerical parameter' && P(['--retry', 'x', 'http://x']).err[0] === 'curl: option --retry: expected a proper numerical parameter' && P(['--retry', 'http://x']).err[0] === 'curl: option --retry: expected a proper numerical parameter' && !P(['-m', '1.5', 'http://x']).err.length,
+    '--retry 只收整數（str2unum）；-m 可以有小數');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
