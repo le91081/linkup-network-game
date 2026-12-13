@@ -17,15 +17,30 @@ const expandVar = (s, k, vars) => {
   return { v: vars && vars[name] != null ? String(vars[name]) : '', len: m[0].length };
 };
 
-/** 照 bash 切字：空白分開；單引號、雙引號裡的是同一個字（引號拿掉）；反斜線跳脫下一個字元；有 vars 的話展開 $變數（單引號裡不展開） */
-export function shellWords(s, vars) {
+/**
+ * 照 bash 切字：空白分開；單引號、雙引號裡的是同一個字（引號拿掉）；反斜線跳脫下一個字元；有 vars 的話展開 $變數（單引號裡不展開）。
+ * 引號外面的 $變數展開以後照空白再切開，空的就不算一個字（echo a $沒有設定的 b 是 a b）；o.noSplit：不切（X=$Y、export X=$Y）
+ */
+export function shellWords(s, vars, o = {}) {
   const out = [];
   let cur = '', q = '', has = false;
   const str = String(s ?? '');
   for (let k = 0; k < str.length; k++) {
     const ch = str[k];
     if (q === "'") { if (ch === "'") q = ''; else cur += ch; continue; }
-    if (vars && ch === '$') { const x = expandVar(str, k, vars); if (x) { cur += x.v; has = true; k += x.len; continue; } }
+    if (vars && ch === '$') {
+      const x = expandVar(str, k, vars);
+      if (x) {
+        k += x.len;
+        if (q || o.noSplit) { cur += x.v; if (o.noSplit) has = true; continue; }
+        const parts = x.v.split(/[ \t\n]+/);
+        for (let i = 0; i < parts.length; i++) {
+          if (i > 0) { if (cur || has) out.push(cur); cur = ''; has = false; }
+          cur += parts[i];
+        }
+        continue;
+      }
+    }
     if (q === '"') { if (ch === '"') q = ''; else if (ch === '\\' && /["\\$`]/.test(str[k + 1] || '')) cur += str[++k]; else cur += ch; continue; }
     if (ch === '"' || ch === "'") { q = ch; has = true; continue; }
     if (ch === '\\' && k + 1 < str.length) { cur += str[++k]; has = true; continue; }

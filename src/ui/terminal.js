@@ -13,8 +13,10 @@ import { FEC_HOST, fecApplies, fecOper } from '../engine/fec.js';
 import { lookupRoute } from '../engine/sim.js';
 import { redirectRows, redirectRoute, clearRedirects } from '../engine/redirect.js';
 import { cacheRows, cacheFlush, ptrName } from '../engine/dns.js';
-import { deviceTime, plainStamp } from '../engine/ops.js';
-import { dateCmd } from './term-date.js';
+import { deviceTime, hostZone } from '../engine/ops.js';
+import { dateCmd, strftime } from './term-date.js';
+import { assignValue, envBuiltin, envOf, shellOf, splitAssign } from './term-env.js';
+import { tzEnv, zoneLine, zoneNames, zoneValid } from '../engine/tz.js';
 import { remoteOpen, remoteLogin, remoteSend, remoteAlive, remoteClose, remoteBusy, sshMethods } from '../engine/remote.js';
 import { iosSession } from '../engine/ios.js';
 import { fortiSession } from '../engine/fortios.js';
@@ -30,7 +32,7 @@ import { FILTER_PROGS, PIPE_PROGS, exitOf, parseSleep, pipeAbort, pipeFilter, pi
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
-import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, rdmaCmd, rdmaEthtoolLines } from './term-roce.js';
+import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, ncclEnv, rdmaCmd, rdmaEthtoolLines, rdmaShell } from './term-roce.js';
 import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
 import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
 import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js';
@@ -63,7 +65,8 @@ const WIN_CMD = {
 // net-tools（ifconfig、arp、netstat、route）新的發行版預設沒有裝，已經由 iproute2 的 ip 指令取代
 const NET_TOOLS = { ifconfig: 'ip addr', arp: 'ip neigh（清掉：sudo ip neigh flush all）', netstat: 'ip -s link（網卡的計數器）', route: 'ip route', iwconfig: 'iw dev wlan0 link' };
 /** date 的格式：Mon Jan  5 09:00:12 CST 2026 */
-const linuxDate = (t) => `${t.day} ${t.mon} ${String(t.dd).padStart(2)} ${t.time} CST ${t.yyyy}`;
+/** date 預設的樣子（Mon Jan  5 09:00:01 CST 2026）：t 是 deviceTime，時區是這台電腦的 */
+const linuxDate = (t) => strftime('%a %b %e %H:%M:%S %Z %Y', t.ms, t.tz);
 
 const HELP = [
   '可用指令（這台是 Linux）：',
@@ -538,7 +541,10 @@ export function buildTerminal(ctx, body) {
   const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, sleep: sleepSim, amend, cols, unrHint, USER, HOST, RESET_NOTE, piped, exit: (n) => setCode(n) });
 
   /** bash 的變數：$HOME、$USER、$HOSTNAME、$PWD、$SHELL（$? 這類沒有做） */
-  const shVars = () => { const rel = xfer.cwd(); return { HOME: `/home/${USER}`, USER, LOGNAME: USER, HOSTNAME: HOST, PWD: `/home/${USER}${rel ? '/' + rel : ''}`, SHELL: '/bin/bash', '?': (app.lastStatus || {})[dev.id] || 0 }; };
+  /** 這台電腦的 bash 變數（ui/term-env.js）：登入就有的環境變數、HOSTNAME，與 X=1、export 設的 */
+  const bashOf = () => shellOf(app, dev, { user: USER, host: HOST, ...rdmaShell(dev) });
+  const pwd = () => { const rel = xfer.cwd(); return `/home/${USER}${rel ? '/' + rel : ''}`; };
+  const shVars = () => ({ ...bashOf().vars, PWD: pwd(), '?': (app.lastStatus || {})[dev.id] || 0 });
   /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc/resolv.conf、/etc/hostname、/etc/os-release */
   const readFile = (name) => (/^\/etc\/(resolv\.conf|os-release|hostname)$/.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
   const pipeEnv = () => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a) });
@@ -615,7 +621,7 @@ export function buildTerminal(ctx, body) {
   async function runOne(text, more, seq) {
     const ex = (app.jobExit ||= {});
     delete ex[dev.id];
-    const w = shellWords(text), prog = String((w[0] === 'sudo' ? w[1] : w[0]) || '').replace(/^.*\//, '');
+    const w = shellWords(splitAssign(text).rest || text), prog = String((w[0] === 'sudo' ? w[1] : w[0]) || '').replace(/^.*\//, '');
     const t = (tap = { prog, code: null, quiet: prog === 'curl' && curlSilent(w) });
     let r;
     try { r = await run(text, true); } finally { if (tap === t) tap = null; }
@@ -734,6 +740,29 @@ export function buildTerminal(ctx, body) {
     }
     // a | b、a > 檔名、2>/dev/null（ui/term-pipe.js）：bash 先切管線與重新導向，再執行每一段
     if (!bare && !isEcnSysfs(line)) { const pl = splitPipeline(line); if (pl) { const r = await runPipe(pl); draw(); return r; } }
+    // X=1、X=1 cmd、env X=1 cmd、sudo X=1 cmd（ui/term-env.js）：bash 先展開指令的參數（用舊的值），才把 X=1 放進那一個指令的環境；
+    // 只有 X=1 的話是這個 shell 的變數（沒有 export，另外執行的程式看不到）
+    let cmdEnv = null;
+    {
+      const lead = /^\s*sudo\s+/.exec(line), a = splitAssign(lead ? line.slice(lead[0].length) : line);
+      if ((a.assigns.length || a.viaEnv) && !(lead && !a.rest)) {
+        let vars = shVars();
+        const vals = {};
+        for (const x of a.assigns) {
+          const v = assignValue(x.raw, vars), nv = x.append ? (vars[x.name] ?? '') + v : v;
+          vals[x.name] = nv; vars = { ...vars, [x.name]: nv };
+        }
+        if (!a.rest && !a.viaEnv && !lead) {
+          const sh = bashOf();
+          Object.assign(sh.vars, vals);
+          if ('TZ' in vals && !sh.exp.has('TZ') && !app.tzVarTold) { app.tzVarTold = true; print('  ↳ TZ 現在只是這個 shell 的變數：沒有 export，date 這種另外執行的程式看不到。export TZ，或只給一個指令：TZ=' + vals.TZ + ' date', 'hint'); }
+          return;
+        }
+        if (!a.rest) { setCode(envBuiltin(bashOf(), 'env', [], { print, pwd: pwd(), overlay: { ...ncclEnv(dev), ...vals } })); return; }
+        cmdEnv = vals;
+        line = (lead ? lead[0] : '') + a.rest;
+      }
+    }
     const parts = line.trim().split(/\s+/);
     const sudo = parts[0] === 'sudo' && parts.length > 1;
     if (sudo) parts.shift();
@@ -825,8 +854,9 @@ export function buildTerminal(ctx, body) {
     else if (c === 'date') {
       // GNU coreutils 9.4 的 date（ui/term-date.js）：+FORMAT、-d、-u、-I、-R、-s …；引號由 bash 先處理
       const t = deviceTime(st(), dev), off = dev.clock && !dev.clock.sync, argv = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+      const env = envOf(bashOf(), pwd(), cmdEnv), zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(dev);
       const r = dateCmd(argv, {
-        now: t.ms + (app.subSec ? app.subSec() * 1000 + Math.random() * 0.1 : 0), tz: t.tz, root: sudo, fileTime: (n) => xfer.statTime(n),
+        now: t.ms + (app.subSec ? app.subSec() * 1000 + Math.random() * 0.1 : 0), tz: zone, root: sudo, fileTime: (n) => xfer.statTime(n),
         readFile: (n) => { const x = xfer.readText(n); return x.err || x.binary ? null : x.lines.join('\n') + '\n'; },
       });
       for (const l of r.lines) print(l.t, l.err ? 'bad stderr' : off && !r.info ? 'warn stdout' : 'stdout');
@@ -862,10 +892,15 @@ export function buildTerminal(ctx, body) {
     else if (c === 'uname') print(args.some((a) => /^-\w*a/.test(a)) ? `Linux ${HOST} 6.8.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC x86_64 x86_64 x86_64 GNU/Linux` : 'Linux');
     // RDMA 網路卡的工具（GPU 伺服器）：mlnx_qos、cma_roce_tos、rdma、ib_write_bw、ECN 的 sysfs
     else if (RDMA_CMDS.has(c) || isEcnSysfs(line)) rdmaCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(false));
-    // 訓練工作的環境變數（NCCL_IB_QPS_PER_CONNECTION）：export、unset、env、printenv、echo $NCCL_…
+    // bash 的 export、unset、env、printenv（ui/term-env.js）；訓練工作的 NCCL_IB_QPS_PER_CONNECTION 的 export / unset 在下面
+    else if (c === 'env' || c === 'printenv' || ((c === 'export' || c === 'unset') && !(isEnvLine(dev, c, line) && /NCCL_/.test(line)))) {
+      const words = shellWords(line, shVars(), c === 'export' ? { noSplit: true } : {}).slice(sudo ? 2 : 1);
+      setCode(envBuiltin(bashOf(), c, words, { print, pwd: pwd(), overlay: { ...ncclEnv(dev), ...(cmdEnv || {}) } }));
+    }
+    // 訓練工作的環境變數（NCCL_IB_QPS_PER_CONNECTION）：export、unset、echo $NCCL_…
     else if (isEnvLine(dev, c, line)) envCmd(app, dev, c, args, line, print, () => ctx.commit(false));
     // BMC：這台用多少電、每個電源供應器的狀態
-    else if (c === 'ipmitool') ipmiCmd(app, dev, args, sudo, print, linuxDate(plainStamp(st(), dev)));
+    else if (c === 'ipmitool') ipmiCmd(app, dev, args, sudo, print, linuxDate(deviceTime(st(), dev)));
     // 家目錄裡的檔案（scp / sftp / tftp 抓回來的、dd 做出來的）：ls、cat、head、tail、rm、mv、cp、md5sum、dd of=<家目錄裡的檔名>
     else if (xfer.isHome(c, args)) xfer.home(c, args);
     // NFS：mount、umount、df、showmount、nfsstat、cat /etc/fstab、dd（寫入測試）
@@ -921,12 +956,25 @@ export function buildTerminal(ctx, body) {
       if (args[0] === 'set-ntp') {
         if (!sudo) { print('Failed to set ntp: Interactive authentication required.', 'bad'); print('  ↳ 改系統的時間設定要 root 權限：前面加 sudo', 'hint'); }
         else { dev.clock = { ...(dev.clock || {}), sync: /^(true|yes|on|1)$/i.test(args[1] || '') }; ctx.commit(true); }
+      } else if (args[0] === 'set-timezone') {
+        // systemd 255：先檢查區域在不在 /usr/share/zoneinfo，一樣的就什麼都不做，要改才問權限（polkit）
+        const z = args[1], cur = dev.tz || 'Asia/Taipei';
+        if (args.length < 2) { print('Too few arguments.', 'bad'); setCode(1); }
+        else if (args.length > 2) { print('Too many arguments.', 'bad'); setCode(1); }
+        else if (!zoneValid(z)) { print(`Failed to set time zone: Invalid or not installed time zone '${z}'`, 'bad'); setCode(1); print('  ↳ 名稱要照 tzdata 的寫法（大小寫也要對）：Asia/Taipei、America/New_York、Europe/London、UTC。timedatectl list-timezones 列出全部', 'hint'); }
+        else if (z === cur) { /* 已經是了 */ }
+        else if (!sudo) { print('Failed to set time zone: Interactive authentication required.', 'bad'); setCode(1); print('  ↳ 改系統的時區要 root 權限：前面加 sudo', 'hint'); }
+        else { dev.tz = z === 'Asia/Taipei' ? undefined : z; ctx.commit(true); print(`  ↳ /etc/localtime 現在指到 /usr/share/zoneinfo/${z}：date、ls -l 的時間都照這個時區印；時鐘本身（UTC）沒有變，ping -D、憑證的有效期間不受影響`, 'hint'); }
+      } else if (args[0] === 'list-timezones') {
+        zoneNames().forEach((x) => print(x, 'pre'));
       } else if (args[0] === 'timesync-status') {
         if (off) { print('Failed to query server: The name org.freedesktop.timesync1 was not provided by any .service files', 'bad'); print('  ↳ 時間同步的服務沒有在跑：sudo timedatectl set-ntp true', 'hint'); }
         else ['       Server: 185.125.190.56 (ntp.ubuntu.com)', 'Poll interval: 34min 8s (min: 32s; max 34min 8s)', '         Leap: normal', '      Version: 4', '      Stratum: 2', '    Precision: 1us (-25)', 'Root distance: 1.220ms (max: 5s)', '       Offset: +412us', '        Delay: 11.874ms', '       Jitter: 1.013ms'].forEach((x) => print(x, 'pre'));
       } else {
-        const t = plainStamp(st(), dev);
-        [`               Local time: ${t.day} ${t.date} ${t.time} CST`, '                Time zone: Asia/Taipei (CST, +0800)', `System clock synchronized: ${off ? 'no' : 'yes'}`, `              NTP service: ${off ? 'inactive' : 'active'}`, '          RTC in local TZ: no'].forEach((x) => print(x, x.includes(': no') && off ? 'warn' : 'pre'));
+        // systemd 255 的 print_status_info：Local time 用系統的時區（不管 TZ 環境變數）；RTC time 這裡跟著系統的時鐘
+        const t = deviceTime(st(), dev), z = hostZone(dev), U = { name: 'UTC', off: 0 };
+        [`               Local time: ${strftime('%a %Y-%m-%d %H:%M:%S %Z', t.ms, z)}`, `           Universal time: ${strftime('%a %Y-%m-%d %H:%M:%S UTC', t.ms, U)}`, `                 RTC time: ${strftime('%a %Y-%m-%d %H:%M:%S', t.ms, U)}`,
+          `                Time zone: ${zoneLine(dev.tz || 'Asia/Taipei', t.ms)}`, `System clock synchronized: ${off ? 'no' : 'yes'}`, `              NTP service: ${off ? 'inactive' : 'active'}`, '          RTC in local TZ: no'].forEach((x) => print(x, x.includes(': no') && off ? 'warn' : 'pre'));
         if (off) print('  ↳ NTP 沒有開，時間不會自動校正：sudo timedatectl set-ntp true', 'hint');
       }
     } else if (c === 'snmpget' || c === 'snmpwalk' || c === 'snmpset') {
@@ -1784,7 +1832,7 @@ export function buildTerminal(ctx, body) {
     print('');
     print(`;; Query time: ${r.ok && r.auth ? 1 : 12} msec`, 'dim');
     print(`;; SERVER: ${srv}#53(${srv}) (UDP)`, 'dim');
-    print(`;; WHEN: ${linuxDate(plainStamp(st(), dev))}`, 'dim');
+    print(`;; WHEN: ${linuxDate(deviceTime(st(), dev))}`, 'dim');
     if (!r.ok) print('  ↳ ' + r.reason, 'hint');
     else print(`  ↳ 第二欄是 TTL（秒）：用戶端會把答案記在快取裡這麼久。${r.auth ? 'flags 裡的 aa 代表這台伺服器就是這個網域的權威伺服器' : '沒有 aa：這台伺服器是幫你去問別人再轉述的（遞迴查詢）'}`, 'hint');
   }

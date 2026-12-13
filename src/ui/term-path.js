@@ -8,7 +8,8 @@ import { transact6 } from '../engine/sim6.js';
 import { fmtIp, parseIp } from '../engine/ip.js';
 import { fmtIp6, parseIp6 } from '../engine/ip6.js';
 import { TRACEPATH_PORT, mtrReport, tracepath } from '../engine/traceroute.js';
-import { plainStamp } from '../engine/ops.js';
+import { deviceTime } from '../engine/ops.js';
+import { strftime } from './term-date.js';
 
 export const PATH_CMDS = new Set(['tracepath', 'tracepath6', 'mtr']);
 export const PATH_HELP = [
@@ -254,8 +255,8 @@ function mtrCmd(app, dev, args, line, print, env) {
   const HC = env.cols ? Math.min(33, Math.max(env.cols - HEAD.length, `HOST: ${env.host}`.length, ...rep.rows.map((x, k) => rowHead(x, k).length))) : 33;
   const lay = (head, pad, body) => (wide ? head.padEnd(pad) : head.padEnd(HC).slice(0, HC)) + body;
   const f1 = (v) => ' ' + v.toFixed(1).padStart(5);
-  const ts = plainStamp(st, dev);
-  print(`Start: ${ts.date}T${ts.time}+0800`);
+  const ts = deviceTime(st, dev);
+  print(`Start: ${strftime('%Y-%m-%dT%H:%M:%S%z', ts.ms, ts.tz)}`);
   print(lay(`HOST: ${env.host}`, 6 + W, HEAD), 'pre');
   const lastRow = rep.rows[rep.rows.length - 1];
   let firstIsp = 0, lastIsp = 0, quiet = null, cut = false;

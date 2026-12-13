@@ -14835,5 +14835,55 @@ console.log('\ndate 照 GNU coreutils 9.4：+FORMAT（strftime 的旗標、欄�
   ok(out(['-d', 'x', '-d', '@0', '+%F']) === '1970-01-01' && out(['+%-10A|%^P|%#P']) === 'Monday|am|am', '-d 打兩次用後面那個；- 不補空白、%P 一律小寫');
   ok(out(['--help']).split('\n')[0] === 'Usage: date [OPTION]... [+FORMAT]' && out(['--version']).split('\n')[0] === 'date (GNU coreutils) 9.4' && out(['--resolution']) === '0.000000001', '--help、--version、--resolution');
 }
+console.log('\n時區（tzdata 2024a）與 TZ（glibc）；bash 的變數（X=1、export、unset、env、printenv、X=1 cmd）；date 跨夏令時間');
+{
+  const { zone, tzEnv, zoneNames, zoneValid, zoneLine } = await import('../src/engine/tz.js');
+  const { dateCmd } = await import('../src/ui/term-date.js');
+  const { splitAssign, assignValue, envBuiltin, envOf, shellOf } = await import('../src/ui/term-env.js');
+  const { shellWords } = await import('../src/ui/term-pipe.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const at = (z, iso) => { const t = (typeof z === 'string' ? tzEnv(z) : z).at(Date.parse(iso)); return `${t.name} ${t.off}`; };
+  ok(at('America/New_York', '2026-03-08T06:59:59Z') === 'EST -5' && at('America/New_York', '2026-03-08T07:00:00Z') === 'EDT -4' && at('America/New_York', '2026-11-01T05:59:59Z') === 'EDT -4' && at('America/New_York', '2026-11-01T06:00:00Z') === 'EST -5',
+    'US：3 月第二個星期日 02:00 開始、11 月第一個星期日 02:00 結束（當地的時鐘）');
+  ok(at('Europe/London', '2026-03-29T00:59:59Z') === 'GMT 0' && at('Europe/London', '2026-03-29T01:00:00Z') === 'BST 1' && at('Europe/London', '2026-10-25T01:00:00Z') === 'GMT 0' && at('Europe/Berlin', '2026-07-01T00:00:00Z') === 'CEST 2' && at('Europe/Dublin', '2026-07-01T00:00:00Z') === 'IST 1',
+    'EU：3 月與 10 月最後一個星期日 01:00 UTC；Dublin 夏天是 IST');
+  ok(at('Australia/Sydney', '2026-01-05T01:00:00Z') === 'AEDT 11' && at('Australia/Sydney', '2026-04-04T16:00:00Z') === 'AEST 10' && at('Australia/Sydney', '2026-10-03T16:00:00Z') === 'AEDT 11' && at('Pacific/Auckland', '2026-09-26T14:00:00Z') === 'NZDT 13' && at('Australia/Brisbane', '2026-01-05T00:00:00Z') === 'AEST 10',
+    '南半球：Sydney 10 月第一個星期日開始、4 月結束；Auckland 9 月最後一個星期日；Brisbane 沒有夏令時間');
+  ok(at('Africa/Cairo', '2026-04-23T22:00:00Z') === 'EEST 3' && at('Africa/Cairo', '2026-10-29T21:00:00Z') === 'EET 2' && at('Asia/Kolkata', '2026-01-05T00:00:00Z') === 'IST 5.5' && at('Asia/Singapore', '2026-01-05T00:00:00Z') === '+08 8' && at('Japan', '2026-01-05T00:00:00Z') === 'JST 9',
+    'Egypt 的規則（4 月最後一個星期五、10 月最後一個星期四 24:00）；+05:30；縮寫是數字的 +08；Link（Japan）');
+  ok(at('', '2026-01-05T00:00:00Z') === 'UTC 0' && at(':Asia/Tokyo', '2026-01-05T00:00:00Z') === 'JST 9' && at('UTC-8', '2026-01-05T00:00:00Z') === 'UTC 8' && at('<+08>-8', '2026-01-05T00:00:00Z') === '+08 8' && at('EST5EDT', '2026-07-01T00:00:00Z') === 'EDT -4',
+    'TZ：空的是 UTC、開頭的 : 不管、POSIX 的 UTC-8 是 +8、<+08>-8、EST5EDT');
+  ok(at('CET-1CEST,M3.5.0,M10.5.0/3', '2026-03-29T01:00:00Z') === 'CEST 2' && at('CET-1CEST,M3.5.0,M10.5.0/3', '2026-10-25T01:00:00Z') === 'CET 1' && at('AAA3BBB', '2026-07-01T00:00:00Z') === 'BBB -2',
+    'POSIX 的規則（Mm.w.d/時間）；沒有寫規則用 US 的');
+  ok(at('Foo/Bar', '2026-01-05T00:00:00Z') === 'Foo 0' && at('Nowhere', '2026-01-05T00:00:00Z') === 'Nowhere 0' && at('X', '2026-01-05T00:00:00Z') === ' 0',
+    '沒有這個區域、也不是 POSIX：縮寫是開頭的字母（至少 3 個）、UTC');
+  const names = zoneNames();
+  ok(names.includes('UTC') && names.includes('Asia/Taipei') && names.includes('Japan') && names.join() === [...names].sort().join() && zoneValid('UTC') && zoneValid('Asia/Taipei') && !zoneValid('Foo/Bar') && !zoneValid('asia/taipei') && !zoneValid('/Asia/Taipei'),
+    'list-timezones：Zone 與 Link 加上 UTC、排序；set-timezone 要大小寫對、在 zoneinfo 裡');
+  ok(zoneLine('Asia/Taipei', Date.parse('2026-01-05T01:00:00Z')) === 'Asia/Taipei (CST, +0800)' && zoneLine('America/New_York', Date.parse('2026-07-01T00:00:00Z')) === 'America/New_York (EDT, -0400)' && zoneLine('Asia/Kolkata', 0) === 'Asia/Kolkata (IST, +0530)',
+    'timedatectl 的 Time zone 那一行');
+  const ny = zone('America/New_York'), now = Date.UTC(2026, 0, 5, 1, 0, 10);
+  const d = (argv) => dateCmd(argv, { now, tz: ny, root: false }).lines.map((l) => l.t).join('|');
+  ok(d([]) === 'Sun Jan  4 20:00:10 EST 2026' && d(['-d', '2026-07-04 12:00', '+%F %T %Z %z']) === '2026-07-04 12:00:00 EDT -0400', 'date 照區域的規則：冬天 EST、夏天 EDT');
+  ok(d(['-d', '2026-03-08 02:30']) === 'date: invalid date ‘2026-03-08 02:30’', '夏令時間開始時跳過的 02:30 不存在：invalid date');
+  ok(d(['-d', '2026-03-07 12:00 +1 day', '+%F %T %Z']) === '2026-03-08 12:00:00 EDT' && d(['-d', '2026-03-07 12:00 +24 hours', '+%F %T %Z']) === '2026-03-08 13:00:00 EDT', '跨夏令時間：+1 day 是日曆上的明天同一個時刻，+24 hours 是真的 24 小時');
+  // bash 的變數
+  ok(JSON.stringify(splitAssign('X=1 Y="a b" date +%s')) === JSON.stringify({ assigns: [{ name: 'X', append: false, raw: '1' }, { name: 'Y', append: false, raw: '"a b"' }], rest: 'date +%s', viaEnv: false })
+    && splitAssign('X=1').rest === '' && splitAssign('env TZ=UTC date').viaEnv && splitAssign('env TZ=UTC date').rest === 'date' && splitAssign('env -i date').rest === 'env -i date' && splitAssign('1X=2').rest === '1X=2' && splitAssign('echo X=1').rest === 'echo X=1',
+    '指令前面的 X=1：引號裡的空白不切開；env X=1 cmd；1X=2 不是變數');
+  const vars = { HOME: '/home/user', Y: 'a  b' };
+  ok(assignValue('$Y', vars) === 'a  b' && assignValue('"x $Y"', vars) === 'x a  b' && assignValue("'$Y'", vars) === '$Y' && assignValue('~/bin', vars) === '/home/user/bin' && assignValue('', vars) === '',
+    '等號後面：展開不切字、單引號不展開、~ 是家目錄');
+  ok(shellWords('echo a $NOPE b', {}).join('|') === 'echo|a|b' && shellWords('echo $Y "$Y"', vars).join('|') === 'echo|a|b|a  b' && shellWords('echo "$NOPE"', {}).join('|') === 'echo|',
+    '引號外面的 $變數照空白切開、空的不算一個字；雙引號裡原樣');
+  const app = {}, dev = { id: 'pc' }, sh = shellOf(app, dev, { user: 'user', host: 'pc-1' }), out = [];
+  const run = (c, w) => { out.length = 0; return envBuiltin(sh, c, w, { print: (t) => out.push(t), pwd: '/home/user' }); };
+  sh.vars.X = '1';
+  ok(!('X' in envOf(sh, '/home/user')) && envOf(sh, '/home/user').PWD === '/home/user' && !('HOSTNAME' in envOf(sh, '/home/user')) && sh.vars.HOSTNAME === 'pc-1', '沒有 export 的不在環境裡；HOSTNAME 是 bash 自己的變數');
+  ok(run('export', ['X']) === 0 && envOf(sh, '/home/user').X === '1' && run('export', ['Q=say "hi" $5']) === 0 && run('export', []) === 0 && out.includes('declare -x Q="say \\"hi\\" \\$5"') && out.includes('declare -x PWD="/home/user"') && out.join().indexOf('HOME') < out.join().indexOf('USER'),
+    'export X、export X=…；export 列出 declare -x（排序，" 與 $ 加反斜線）');
+  ok(run('export', ['1X=2']) === 1 && out[0] === "-bash: export: `1X=2': not a valid identifier" && run('unset', ['X']) === 0 && !('X' in sh.vars) && run('unset', ['a-b']) === 1, 'export / unset 的名稱不對：not a valid identifier，結束狀態 1');
+  ok(run('printenv', ['HOME']) === 0 && out[0] === '/home/user' && run('printenv', ['NOPE']) === 1 && !out.length && run('env', []) === 0 && out[out.length - 1] === '_=/usr/bin/env', 'printenv 沒有的是結束狀態 1；env 最後是 _=/usr/bin/env');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

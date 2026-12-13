@@ -2630,3 +2630,26 @@ test('date 照 GNU coreutils 9.4：+FORMAT、-d、-u、-I、寫錯的選項；�
   await expect(lines.filter({ hasText: '時鐘改好了：這台電腦的自動校時是關的' })).toHaveCount(1);
   expect(await scan(page, '#panel', 'date・GNU coreutils')).toEqual([]);
 });
+
+test('bash 的變數：X=1 只有這個 shell 看得到、X=2 echo $X 還是舊的值、export 了 date 才看得到 TZ；timedatectl set-timezone 改系統的時區，夏令時間照 tzdata', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'X=1', 'X=2 echo "x=$X"', 'TZ=UTC', 'date +%Z', 'printenv TZ; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^x=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'TZ 現在只是這個 shell 的變數：沒有 export' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^CST$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'export TZ=Asia/Tokyo; date +%Z', "TZ=America/New_York date -d '2026-07-04 12:00' '+%Z %z'", "TZ=America/New_York date -d '2026-03-08 02:30'", 'export | grep TZ');
+  await expect(lines.filter({ hasText: /^JST$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^EDT -0400$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'date: invalid date ‘2026-03-08 02:30’' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^declare -x TZ="Asia\/Tokyo"$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'unset TZ', 'timedatectl set-timezone Europe/London; echo "rc=$?"', 'sudo timedatectl set-timezone Europe/Londn', 'sudo timedatectl set-timezone Europe/London', 'timedatectl | grep "Time zone"', 'date +%Z');
+  await expect(lines.filter({ hasText: 'Failed to set time zone: Interactive authentication required.' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "Failed to set time zone: Invalid or not installed time zone 'Europe/Londn'" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ {16}Time zone: Europe\/London \(GMT, \+0000\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^GMT$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'bash 的變數・時區')).toEqual([]);
+});

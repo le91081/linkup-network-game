@@ -20,6 +20,7 @@ import { dlbCfg } from './ecmp.js';
 import { powerOff } from './power.js';
 import { girTick } from './nxgir.js';
 import { ensureInetFtp } from './pubftp.js';
+import { zone } from './tz.js';
 
 export const SIM_EPOCH = Date.UTC(2026, 0, 5, 1, 0, 0); // 模擬世界開始的那一刻：2026-01-05 09:00（UTC+8）
 const FACTORY = Date.UTC(1993, 2, 1, 0, 0, 0); // 沒有硬體時鐘的 IOS 交換器，每次開機都從這一刻算起
@@ -58,6 +59,9 @@ export function ensureInetNtp(d) {
 
 // ───────────────────────── 設備的時鐘 ─────────────────────────
 
+/** 電腦與伺服器的系統時區（/etc/localtime）：區域物件（engine/tz.js） */
+export const hostZone = (d) => zone(d.tz || 'Asia/Taipei') || zone('Asia/Taipei');
+
 /**
  * 這台設備「以為」現在幾點。回傳 { ms, src, auth, sync, tz }
  *  src：ntp（已對時）、manual（clock set）、rtc（硬體時鐘）、boot（從開機算起）、os（電腦與伺服器）
@@ -66,9 +70,9 @@ export function ensureInetNtp(d) {
 export function deviceTime(state, d, depth = 0) {
   const now = state.clock || 0, wall = SIM_EPOCH + now * 1000;
   const c = (state.dyn && state.dyn.clk && state.dyn.clk[d.id]) || {};
-  // 網路設備出廠是 UTC；一般的電腦裝好就是台北時間 (UTC+8)
-  const tz = (d.mgmt && d.mgmt.tz) || (d.mgmt ? { name: 'UTC', off: 0 } : { name: 'CST', off: 8 });
-  const out = (ms, src, auth, sync) => ({ ms, src, auth, sync, tz });
+  // 網路設備出廠是 UTC；一般的電腦裝好是台北時間（Asia/Taipei），timedatectl set-timezone 可以改（d.tz）：那一刻的縮寫與時差（有夏令時間的區域照規則）
+  const tz = d.mgmt ? d.mgmt.tz || { name: 'UTC', off: 0 } : null;
+  const out = (ms, src, auth, sync) => ({ ms, src, auth, sync, tz: tz || hostZone(d).at(ms) });
   // 一般的電腦：作業系統自動校時；關掉自動校時（或主機板電池沒電）的電腦，時鐘差多少就是多少
   if (!d.mgmt) return d.clock && !d.clock.sync ? out(wall + (+d.clock.skew || 0) * 1000, 'os', true, false) : out(wall, 'os', true, true);
   const n = c.ntp;

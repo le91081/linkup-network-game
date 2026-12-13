@@ -55,6 +55,10 @@ export function ipmiCmd(app, dev, args, sudo, print, dateStr) {
 
 /** NCCL 的環境變數：每條連線開幾個 QP */
 export const NCCL_VAR = 'NCCL_IB_QPS_PER_CONNECTION';
+/** GPU 伺服器登入就有的：PATH 前面多了 CUDA、CUDA_HOME（給 ui/term-env.js 的 shellOf） */
+export const rdmaShell = (dev) => (rdmaNics(dev).length ? { path: '/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', extra: [['CUDA_HOME', '/usr/local/cuda']] } : {});
+/** 訓練工作的環境變數設了的話（env、printenv、export 列出來的時候加上） */
+export const ncclEnv = (dev) => (dev.nccl && dev.nccl.qps ? { [NCCL_VAR]: String(dev.nccl.qps) } : {});
 /** 這一行是不是在讀寫環境變數（export / unset / env / printenv / echo $NCCL_…）：只有有 RDMA 網路卡的主機才處理 */
 export const isEnvLine = (dev, c, line) => rdmaNics(dev).length > 0 && (/^(export|unset|env|printenv)$/.test(c) || (c === 'echo' && /\$\{?NCCL_/.test(line)));
 

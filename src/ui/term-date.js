@@ -3,7 +3,8 @@
  * -d / --date（parse_datetime 常用的寫法：@秒數、now、yesterday、3 days ago、next friday、2026-01-05 10:00、10:30 …）、-r FILE、-f FILE、
  * -s / MMDDhhmm[[CC]YY][.ss]（要 root）、--resolution、--help、--version。getopt_long：長選項可以只打開頭（--utc 打 --ut）。
  * 純函式：dateCmd(args, ctx) → { lines: [{ t, err（寫到 stderr） }]（照印出來的順序）, code, set（要設定的時間，毫秒；只有 root 才有）, info（--help / --version：印的不是時間）, hints: [] }
- *   ctx = { now（這台電腦現在的時間，毫秒）, tz: { name, off（小時） }, root, readFile(name) → 字串或 null, fileTime(name) → 毫秒或 null }
+ *   ctx = { now（這台電腦現在的時間，毫秒）, tz（時區：{ name, off（小時） }，或 engine/tz.js 的區域物件 { at(ms) → { name, off } }：有夏令時間）,
+ *           root, readFile(name) → 字串或 null, fileTime(name) → 毫秒或 null }
  */
 
 const TRY = "Try 'date --help' for more information.";
@@ -125,9 +126,21 @@ const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const q = (s) => `‘${s}’`;
 
-/** 毫秒 → 這個時區的各個欄位（tz.off 是小時，沒有日光節約） */
+/** 那一刻的時區：{ name（縮寫）, off（小時） }；區域物件（engine/tz.js）照那一刻算夏令時間 */
+const zoneAt = (tz, ms) => (tz && typeof tz.at === 'function' ? tz.at(ms) : tz);
+/**
+ * 當地的時鐘（當成 UTC 的毫秒）→ 真正的那一刻。夏令時間開始時跳過的那一段（美國 3 月 02:30）不存在：回傳 null（mktime 對不上，date 說 invalid date）；
+ * 結束時重複的那一小時取先的那一個（還在夏令時間）
+ */
+export function localToUtc(local, tz) {
+  const offs = [...new Set([zoneAt(tz, local - 14 * 3600000).off, zoneAt(tz, local + 14 * 3600000).off, zoneAt(tz, local).off])].sort((a, b) => b - a);
+  for (const o of offs) { const t = local - o * 3600000; if (zoneAt(tz, t).off === o) return t; }
+  return null;
+}
+
+/** 毫秒 → 這個時區的各個欄位 */
 function fields(ms, tz, nsOver) {
-  const x = new Date(Math.floor(ms) + tz.off * 3600000);
+  const z = zoneAt(tz, ms), x = new Date(Math.floor(ms) + z.off * 3600000);
   const Y = x.getUTCFullYear(), m = x.getUTCMonth(), d = x.getUTCDate(), w = x.getUTCDay();
   const jan1 = Date.UTC(Y, 0, 1), yday = Math.floor((Date.UTC(Y, m, d) - jan1) / 86400000);
   // ISO 8601 的週：週一開始，包含那一年第一個星期四的那一週是第 1 週
@@ -151,7 +164,7 @@ const tzNum = (off, colons) => {
  * 認不得的轉換照原樣印出來。ns：指定奈秒（--resolution 的 1 ns）
  */
 export function strftime(fmt, ms, tz, ns) {
-  const f = fields(ms, tz, ns);
+  const f = fields(ms, tz, ns), z = zoneAt(tz, ms);
   let out = '';
   for (let k = 0; k < fmt.length; k++) {
     const ch = fmt[k];
@@ -231,8 +244,8 @@ export function strftime(fmt, ms, tz, ns) {
       case 'X': out += txt(strftime('%H:%M:%S', ms, tz)); break;
       case 'y': out += num(f.Y % 100, 2); break;
       case 'Y': out += num(f.Y, 1); break;
-      case 'z': if (colons > 3) out += fmt.slice(start, k + 1); else out += tzNum(tz.off, colons); break;
-      case 'Z': out += txt(tz.name, true); break;
+      case 'z': if (colons > 3) out += fmt.slice(start, k + 1); else out += tzNum(z.off, colons); break;
+      case 'Z': out += txt(z.name, true); break;
       default: out += fmt.slice(start, k + 1);
     }
   }
@@ -256,7 +269,7 @@ export function parseDate(str, now, tz) {
   if (/^@[+-]?\d+(?:\.\d+)?$/.test(s)) return +s.slice(1) * 1000;
   let src = s.toLowerCase().replace(/(\d{4}-\d{1,2}-\d{1,2})t(\d)/, '$1 $2').replace(/,/g, ' ');
   const f = fields(now, tz);
-  if (!src) return Date.UTC(f.Y, f.m, f.d) - tz.off * 3600000; // 空字串是今天的 00:00（parse_datetime 的行為）
+  if (!src) return localToUtc(Date.UTC(f.Y, f.m, f.d), tz); // 空字串是今天的 00:00（parse_datetime 的行為）
   let Y = f.Y, m = f.m, d = f.d, H = f.H, M = f.M, S = f.S, frac = now - Math.floor(now / 1000) * 1000;
   let haveDate = false, haveTime = false, dayWant = null, dayOrd = 0, zone = null;
   const rel = { Y: 0, m: 0, d: 0, H: 0, M: 0, S: 0 };
@@ -274,7 +287,8 @@ export function parseDate(str, now, tz) {
     if (w === 'tomorrow') { rel.d += 1; continue; }
     if (w === 'ago') { for (const k of Object.keys(rel)) rel[k] = -rel[k]; continue; }
     if (w === 'utc' || w === 'gmt' || w === 'z' || w === 'ut') { zone = 0; continue; }
-    if (w === tz.name.toLowerCase()) { zone = tz.off; continue; }
+    const here = zoneAt(tz, now);
+    if (w === here.name.toLowerCase()) { zone = here.off; continue; }
     if (/^[+-]\d{2}:\d{2}$/.test(w) || (/^[+-]\d{4}$/.test(w) && haveTime)) { const v = w.replace(':', ''); zone = (v[0] === '-' ? -1 : 1) * (+v.slice(1, 3) + +v.slice(3, 5) / 60); continue; }
     if (w === 'am' || w === 'pm') { if (!haveTime || H > 12 || H === 0) return null; if (w === 'pm' && H < 12) H += 12; if (w === 'am' && H === 12) H = 0; continue; }
     // 8am、8 pm：只有小時
@@ -318,14 +332,15 @@ export function parseDate(str, now, tz) {
     else if (dayOrd < 0) diff = diff ? diff - 7 : -7;
     base += diff * 86400000;
   }
-  const off = zone ?? tz.off;
-  let t = base - off * 3600000;
-  if (rel.Y || rel.m) {
-    const x = new Date(t + tz.off * 3600000);
-    x.setUTCFullYear(x.getUTCFullYear() + rel.Y, x.getUTCMonth() + rel.m);
-    t = x.getTime() - tz.off * 3600000;
+  // 年、月、日加在當地的日曆上（mktime 會進位：1 月 31 日加一個月是 3 月 3 日）；時、分、秒加在真正的時間上
+  if (rel.Y || rel.m || rel.d) {
+    const x = new Date(base);
+    x.setUTCFullYear(x.getUTCFullYear() + rel.Y, x.getUTCMonth() + rel.m, x.getUTCDate() + rel.d);
+    base = x.getTime();
   }
-  return t + rel.d * 86400000 + rel.H * 3600000 + rel.M * 60000 + rel.S * 1000;
+  const t = zone != null ? base - zone * 3600000 : localToUtc(base, tz);
+  if (t == null) return null;
+  return t + rel.H * 3600000 + rel.M * 60000 + rel.S * 1000;
 }
 
 /** date MMDDhhmm[[CC]YY][.ss]（posixtime）：看不懂回傳 null */
@@ -338,7 +353,7 @@ function posixTime(str, now, tz) {
   else if (m[5].length === 2) Y = +m[5] + (+m[5] < 69 ? 2000 : 1900);
   const mo = +m[1] - 1, d = +m[2], H = +m[3], M = +m[4], S = m[6] ? +m[6] : 0;
   if (mo > 11 || d < 1 || d > new Date(Date.UTC(Y, mo + 1, 0)).getUTCDate() || H > 23 || M > 59 || S > 60) return null;
-  return Date.UTC(Y, mo, d, H, M, S) - tz.off * 3600000;
+  return localToUtc(Date.UTC(Y, mo, d, H, M, S), tz);
 }
 
 const LONG = [['date', 'd', 1], ['debug', 'debug', 0], ['file', 'f', 1], ['iso-8601', 'I', 2], ['reference', 'r', 1], ['resolution', 'resolution', 0],
