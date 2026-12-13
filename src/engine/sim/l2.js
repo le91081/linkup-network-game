@@ -497,8 +497,14 @@ export const answerMac = (e, ip) => e.aciMac || (e.iface.rt.ip !== ip && e.iface
 export const arpRows = (state, dev) => Object.entries((state.dyn && state.dyn.arp[dev.id]) || {})
   .filter(([, e]) => state.clock - e.t < arpTtl(dev))
   .map(([ip, e]) => ({ ip: +ip, mac: e.mac, age: Math.floor(state.clock - e.t), left: Math.ceil(arpTtl(dev) - (state.clock - e.t)) }));
+/**
+ * 問了沒有人回答的位址（Linux 的主機）：開始問的 3 秒內是 INCOMPLETE（每秒再問一次），之後是 FAILED。
+ * 回傳 [{ ip, state, iface }]
+ */
+export const arpFailRows = (state, dev) => Object.entries((state.dyn && state.dyn.arpFail && state.dyn.arpFail[dev.id]) || {})
+  .map(([ip, e]) => ({ ip: +ip, state: state.clock - e.t < 3 ? 'INCOMPLETE' : 'FAILED', iface: e.i }));
 /** ip neigh flush all / clear arp-cache */
-export function clearArp(state, dev) { if (state.dyn) delete state.dyn.arp[dev.id]; }
+export function clearArp(state, dev) { if (state.dyn) { delete state.dyn.arp[dev.id]; if (state.dyn.arpFail) delete state.dyn.arpFail[dev.id]; } }
 
 // ── 攻擊工具與壞掉的網卡 ──
 /**

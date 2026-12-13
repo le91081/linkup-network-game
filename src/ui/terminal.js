@@ -1,7 +1,7 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
-import { transact, resolveName, resolveAll, eaiAgain, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
+import { transact, resolveName, resolveAll, eaiAgain, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
 import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
@@ -1373,16 +1373,21 @@ export function buildTerminal(ctx, body) {
         const ip6 = ip == null ? parseIp6(argv[2] || '') : null, tbl6 = ((st().dyn || {}).nd6 || {})[dev.id];
         if (ip == null && ip6 == null) { print('用法：sudo ip neigh del <IP> dev eth0', 'warn'); return; }
         if (!sudo) { needRoot('改鄰居表'); return; }
-        if (ip != null && tbl && tbl[ip] != null) { delete tbl[ip]; app.refreshLive(); }
+        const fail = ((st().dyn || {}).arpFail || {})[dev.id];
+        if (ip != null && ((tbl && tbl[ip] != null) || (fail && fail[ip]))) { if (tbl) delete tbl[ip]; if (fail) delete fail[ip]; app.refreshLive(); }
         else if (ip6 != null && tbl6 && tbl6[fmtIp6(ip6)]) { delete tbl6[fmtIp6(ip6)]; app.refreshLive(); }
         else print('RTNETLINK answers: No such file or directory', 'bad');
         return;
       }
-      const rows = only6 ? [] : arpRows(st(), dev).sort((a, b) => a.ip - b.ip), up = dev.ifaces.filter((x) => x.rt && x.rt.ip != null);
+      // 問不到的位址也列出來：INCOMPLETE（還在問）、FAILED（問了三次都沒有回答，沒有 lladdr）
+      const have = only6 ? [] : arpRows(st(), dev), haveIp = new Set(have.map((r) => r.ip));
+      const rows = [...have, ...(only6 ? [] : arpFailRows(st(), dev).filter((r) => !haveIp.has(r.ip)))].sort((a, b) => a.ip - b.ip), up = dev.ifaces.filter((x) => x.rt && x.rt.ip != null);
       for (const r of rows) {
         const i = up.find((x) => sameNet(r.ip, x.rt.ip, x.rt.bits)) || up[0];
-        print(`${fmtIp(r.ip)} dev ${i ? i.id : 'eth0'} lladdr ${r.mac} ${r.age < 30 ? 'REACHABLE' : 'STALE'}`, 'pre');
+        print(r.state ? `${fmtIp(r.ip)} dev ${i ? i.id : 'eth0'} ${r.state}` : `${fmtIp(r.ip)} dev ${i ? i.id : 'eth0'} lladdr ${r.mac} ${r.age < 30 ? 'REACHABLE' : 'STALE'}`, 'pre');
       }
+      if (rows.some((r) => r.state === 'INCOMPLETE') && !app.neighIncTold) { app.neighIncTold = true; print('  ↳ INCOMPLETE：ARP 已經問出去了、還在等回答（每秒再問一次），還沒有 MAC；送往這個位址的封包先在核心裡排隊。3 秒後還是問不到就變成 FAILED', 'hint'); }
+      if (rows.some((r) => r.state === 'FAILED') && !app.neighFailTold) { app.neighFailTold = true; print('  ↳ FAILED：問了三次 ARP 都沒有回答（沒有這台、關機了、線沒接上，或不在同一個 VLAN）。項目會一直留著，直到下一次問到或 sudo ip neigh flush all', 'hint'); }
       // IPv6：REACHABLE 30 秒沒再確認就變 STALE（項目還在、照樣能用）；用到 STALE 的項目是 DELAY，5 秒後用單點傳送的 NS 確認 (PROBE)
       const ND = { REACH: 'REACHABLE', STALE: 'STALE', DELAY: 'DELAY', PROBE: 'PROBE', INCMP: 'FAILED' };
       const rows6 = only4 ? [] : ndRows(st(), dev);

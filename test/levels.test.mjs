@@ -14652,5 +14652,35 @@ console.log('\nping 問不到同一個網段的鄰居（iputils 20240117）：�
   for (let k = 0; k < 3; k++) { advance(s, 1); pingStep(s, j3); }
   ok(pingOver(s, j3) && j3.errs === 3 && j3.sent === 4, '-w 10：第 3 秒收到錯誤就結束（iputils 的 deadline && nerrors），不等到第 10 秒');
 }
+
+console.log('\nip neigh 的 INCOMPLETE / FAILED（Linux）：問了沒有人回答的位址記在鄰居表，3 秒內是 INCOMPLETE、之後是 FAILED；問到了換成有 MAC 的；flush 清掉');
+{
+  const { arpRows, arpFailRows, clearArp } = await import('../src/engine/sim.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l04');
+  const s = lv.setup(); lv.solve(s); recompute(s);
+  const pc = s.devices['pc-1'], dst = parseIp('192.168.50.99'), row = () => arpFailRows(s, pc).find((r) => r.ip === dst);
+  ok(!transact(s, 'pc-1', { proto: 'icmp', dst }).ok && row() && row().state === 'INCOMPLETE', '問不到：鄰居表裡是 INCOMPLETE（還在問）');
+  advance(s, 1); transact(s, 'pc-1', { proto: 'icmp', dst }); advance(s, 1); transact(s, 'pc-1', { proto: 'icmp', dst });
+  ok(row().state === 'INCOMPLETE', '每秒再送一次：3 秒內一直是 INCOMPLETE（不會重新開始算）');
+  advance(s, 1.5);
+  ok(row().state === 'FAILED' && !arpRows(s, pc).some((r) => r.ip === dst), '問了三次都沒有回答：FAILED，沒有 MAC');
+  advance(s, 600);
+  ok(row() && row().state === 'FAILED', '鄰居不多的時候，FAILED 的項目一直留著');
+  transact(s, 'pc-1', { proto: 'icmp', dst });
+  ok(row().state === 'INCOMPLETE', '再送一次：重新開始問，又是 INCOMPLETE');
+  // 對方開機了：問到了，FAILED 的項目換成有 MAC 的
+  const nbIp = s.devices.nb.ifaces[0].rt.ip, nbRow = () => arpFailRows(s, pc).find((r) => r.ip === nbIp);
+  clearArp(s, pc); s.down = { ...(s.down || {}), nb: true }; recompute(s);
+  transact(s, 'pc-1', { proto: 'icmp', dst: nbIp }); advance(s, 3);
+  ok(nbRow() && nbRow().state === 'FAILED', '筆電關機：它的位址是 FAILED');
+  delete s.down.nb; recompute(s);
+  ok(transact(s, 'pc-1', { proto: 'icmp', dst: nbIp }).ok && !nbRow() && arpRows(s, pc).some((r) => r.ip === nbIp), '筆電開機之後再送：問到了，FAILED 的項目換成有 MAC 的（REACHABLE）');
+  transact(s, 'pc-1', { proto: 'icmp', dst: parseIp('192.168.50.98') });
+  clearArp(s, pc);
+  ok(!arpFailRows(s, pc).length && !arpRows(s, pc).length, 'ip neigh flush all：問不到的項目也一起清掉');
+  const r1 = s.devices.r1 || Object.values(s.devices).find((d) => d.kind !== 'host' && d.ifaces.some((i) => i.rt && i.rt.ip != null));
+  ok(!r1 || !arpFailRows(s, r1).length, '網路設備不記 INCOMPLETE / FAILED（IOS 的 Incomplete 另外處理）');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

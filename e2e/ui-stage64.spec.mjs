@@ -2525,3 +2525,21 @@ test('connect() 問不到同一個網段的對方：SYN 在核心裡排隊等 AR
   await expect(lines.filter({ hasText: /^Retrying\.$/ })).toHaveCount(0);
   expect(await scan(page, '#panel', 'connect()・ARP 排隊')).toEqual([]);
 });
+
+test('ip neigh 列出問不到的位址：還在問 ARP 是 INCOMPLETE，問了三次都沒有回答是 FAILED；flush all 一起清掉', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out > *');
+  await typeCmd(page, 'ping -c 1 -w 1 192.168.50.99; ip neigh');
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: /^192\.168\.50\.99 dev eth0 INCOMPLETE$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'INCOMPLETE：ARP 已經問出去了、還在等回答' })).toHaveCount(1);
+  await tick(page, 3);
+  await typeCmd(page, 'clear', 'ip neigh');
+  await expect(lines.filter({ hasText: /^192\.168\.50\.99 dev eth0 FAILED$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'FAILED：問了三次 ARP 都沒有回答' })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'sudo ip neigh flush all', 'ip neigh');
+  await expect(lines.filter({ hasText: /FAILED|INCOMPLETE/ })).toHaveCount(0);
+  expect(await scan(page, '#panel', 'ip neigh・INCOMPLETE / FAILED')).toEqual([]);
+});

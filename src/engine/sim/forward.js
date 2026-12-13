@@ -1095,6 +1095,8 @@ export function forward(state, ctx, startId, pkt) {
         for (const lvl of wave) for (const x of lvl) onHop(state, x, req, null);
       }
     }
+    // Linux 的主機記下問不到的位址（ip neigh 的 INCOMPLETE / FAILED）：鄰居不到 128 個的時候核心不做回收，項目一直留著，直到下一次問到或是 flush
+    if (!tgt && !dai && !QUIET && dev.kind === 'host') { const f = (state.dyn.arpFail ||= {}); const m = (f[dev.id] ||= {}); if (!m[nh] || state.clock - m[nh].t >= 3) m[nh] = { t: state.clock, i: outIf.id }; }
     if (!tgt) return drop(dai || sdaArpWhy(state, eps, nh) || aciArpWhy(state, eps, nh, dev, outIf) || arpFail(state, dev, outIf, nh, route.via != null, eps));
     if (lispPx && tgt === lispPx && needArp && state.devices[lispPx.dev].aciNode) log.push({ dev: lispPx.dev, kind: 'arp', text: `ACI：BD ${lispPx.iface.aci.bd} 沒有開 ARP flooding（hardware proxy），ARP 不在 BD 裡泛洪。${state.devices[lispPx.dev].name} 的端點表（Spine 的 COOP）知道 ${fmtIp(nh)} 在 ${state.devices[lispPx.aciEp.leaf].name}，把 ARP 請求以 unicast 包進 iVXLAN 送過去，由 ${state.devices[lispPx.aciEp.host].name} 自己回覆` });
     else if (lispPx && tgt === lispPx && needArp) log.push({ dev: lispPx.dev, kind: 'arp', text: `SD-Access：${state.devices[lispPx.dev].name} 的 map-cache 知道 ${fmtIp(nh)} 在別台 edge 底下，用 anycast gateway 的 MAC 代答（封包先交給這台 edge，再包進 VXLAN 送過去）` });
@@ -1115,6 +1117,7 @@ export function forward(state, ctx, startId, pkt) {
     }
     if (needArp) {
       cache[nh] = { mac: tmac, t: state.clock, i: outIf.id };
+      if (state.dyn.arpFail && state.dyn.arpFail[dev.id]) delete state.dyn.arpFail[dev.id][nh]; // 問到了：FAILED 的項目換成有 MAC 的
       if (outIf.rt.ip != null && !sup) (state.dyn.arp[tgt.dev] ||= {})[outIf.rt.ip] = { mac: outIf.rt.mac, t: state.clock, i: tgt.iface.id }; // 被問的那一方也順便記下發問者
       log.push({ dev: tgt.dev, kind: 'arp', text: `ARP 回覆：${fmtIp(nh)} 的 MAC 位址是 ${tmac}${gl ? `（GLBP 的 AVG 指派 ${state.devices[tgt.dev].name} 的虛擬 MAC：第 ${gl.n} 號 AVF）` : /^00:00:5e:00:01:/.test(tmac) ? '（VRRP 的虛擬 MAC）' : /^00:00:0c:07:ac:/.test(tmac) ? '（HSRP 的虛擬 MAC）' : ''}（${dev.name} 記入 ARP 快取）` });
       const back = sup ? tgt.path.slice(0, sup.cut) : tgt.path; // 代答：回覆是從那台 VTEP 送回來的
