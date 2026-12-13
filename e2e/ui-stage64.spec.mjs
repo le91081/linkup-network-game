@@ -3067,3 +3067,46 @@ test('ip 照 iproute2 6.1：物件與子指令只打開頭（ip a、ip r s）、
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', 'ip iproute2')).toEqual([]);
 });
+
+test('type / which / command / hash 照 bash 5.2 與 debianutils：別名、內建、merged /usr 的路徑、執行過的程式記進 hash 表、PATH 改掉之後 command-not-found 說少了哪個目錄', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  // type：Ubuntu 的 ~/.bashrc 把 ls 設成別名；cd 是內建、if 是保留字、ip 在 /usr/sbin（PATH 裡排在 /usr/bin 前面）
+  await typeCmd(page, 'clear', 'type ls cd if ip nosuch; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^ls is aliased to `ls --color=auto'$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^cd is a shell builtin$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^if is a shell keyword$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ip is \/usr\/sbin\/ip$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^-bash: type: nosuch: not found$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  // merged /usr：/bin 是 usr/bin 的連結，which -a 兩個都列；command -v 印別名的定義
+  await typeCmd(page, 'clear', 'which -a ls', 'command -v ls cd', 'which -x; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^\/usr\/bin\/ls$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\/bin\/ls$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^alias ls='ls --color=auto'$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^cd$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Illegal option -x$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Usage: \/usr\/bin\/which \[-a\] args$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=2$/ })).toHaveCount(1);
+  // hash：執行過的程式記住在哪裡（次數）；管線裡的 ip 不算（子程序記的）；type 也查表
+  await typeCmd(page, 'clear', 'hash -r', 'ip r > /dev/null', 'ip -br a > /dev/null', 'ip a | grep -c inet', 'hash', 'type ip');
+  await expect(lines.filter({ hasText: /^hits\tcommand$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ {3}2\t\/usr\/sbin\/ip$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ip is hashed \(\/usr\/sbin\/ip\)$/ })).toHaveCount(1);
+  // PATH 改掉（hash 表跟著清掉）：ethtool 在 sbin，command-not-found 說 PATH 少了哪些目錄、結束狀態 127
+  await typeCmd(page, 'clear', 'export PATH=/usr/bin:/bin', 'hash', 'ethtool eth0; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^hash: hash table empty$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Command 'ethtool' is available in the following places$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ \* \/usr\/sbin\/ethtool$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^The command could not be located because '\/sbin:\/usr\/sbin' is not included in the PATH environment variable\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ethtool: command not found$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=127$/ })).toHaveCount(1);
+  // sudo 用 secure_path：找得到 sbin 的程式
+  await typeCmd(page, 'clear', 'sudo which ethtool', 'help hash');
+  await expect(lines.filter({ hasText: /^\/usr\/sbin\/ethtool$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^hash: hash \[-lr\] \[-p pathname\] \[-dt\] \[name \.\.\.\]$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'type・which・hash')).toEqual([]);
+});

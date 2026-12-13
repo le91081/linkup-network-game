@@ -15451,5 +15451,58 @@ console.log('\nip 的選項、物件與顏色（iproute2 6.1 的 ip.c、lib/util
     && n.ifname('eth0') === 'eth0' && J([ipColorOn({ color: 2, json: 0 }, false), ipColorOn({ color: 1, json: 0 }, false), ipColorOn({ color: 1, json: 0 }, true), ipColorOn({ color: 2, json: 1 }, true), ipColorOn({ color: 0, json: 0 }, true)]) === J([true, false, true, false, false]),
     'lib/color.c：淺色背景的調色盤（介面青色、MAC 黃色、IPv4 紫紅、IPv6 藍色、UP 綠色、DOWN 紅色，UNKNOWN 不上色）；COLORFGBG 最後一段是 0–6 或 8 換成粗體的那一組；-j 不上色、auto 要是終端機');
 }
+console.log('\ntype、command、hash 與 which（bash 5.2 的 type.def、command.def、hash.def、hashlib.c；debianutils 的 which；command-not-found 的 advise()）');
+{
+  const T = await import('../src/ui/term-type.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify;
+  const PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin';
+  const mk = (o = {}) => ({ alias: { ls: 'ls --color=auto', ll: 'ls -alF' }, vars: { PATH, HOME: '/home/user', ...(o.vars || {}) }, sh: {}, feat: o.feat || {}, cwd: '/home/user', home: '/home/user' });
+  const txt = (r) => r.lines.map((l) => (l.e ? '!' : '') + l.t);
+  let x = mk();
+  ok(J(txt(T.typeBuiltin(['ls', 'll', 'cd', 'if', 'ip', 'nosuch'], x))) === J(["ls is aliased to `ls --color=auto'", "ll is aliased to `ls -alF'", 'cd is a shell builtin', 'if is a shell keyword', 'ip is /usr/sbin/ip', '!-bash: type: nosuch: not found'])
+    && T.typeBuiltin(['ls', 'nosuch'], x).code === 1 && T.typeBuiltin([], x).code === 0
+    && J(txt(T.typeBuiltin(['-a', 'ls', 'echo'], x))) === J(["ls is aliased to `ls --color=auto'", 'ls is /usr/bin/ls', 'ls is /bin/ls', 'echo is a shell builtin', 'echo is /usr/bin/echo', 'echo is /bin/echo'])
+    && J(txt(T.typeBuiltin(['-t', 'ls', 'cd', 'if', 'ip', 'nosuch'], x))) === J(['alias', 'builtin', 'keyword', 'file'])
+    && J(txt(T.typeBuiltin(['-p', 'ls', 'ip'], x))) === J(['/usr/sbin/ip']) && J(txt(T.typeBuiltin(['-P', 'ls', 'cd'], x))) === J(['/usr/bin/ls']) && J(txt(T.typeBuiltin(['--type', 'ls'], x))) === J(['alias'])
+    && J(txt(T.typeBuiltin(['-a', 'ip'], x))) === J(['ip is /usr/sbin/ip', 'ip is /usr/bin/ip', 'ip is /sbin/ip', 'ip is /bin/ip']) && J(txt(T.typeBuiltin(['/usr/bin/ls', '/nope'], x))) === J(['/usr/bin/ls is /usr/bin/ls', '!-bash: type: /nope: not found']),
+    'type：別名、保留字、內建、PATH 裡的檔案照順序（merged /usr：/usr/bin 的也在 /bin）；-a 全部、-t 一個字、-p / -P 只印路徑、舊的 --type；找不到的 not found、結束狀態 1');
+  ok(J(T.typeBuiltin(['-x', 'ls'], x)) === J({ lines: [{ t: '-bash: type: -x: invalid option', e: true }, { t: 'type: usage: type [-afptP] name [name ...]', e: true }], code: 2 })
+    && J(txt(T.typeBuiltin(['--foo'], x))[0]) === J('!-bash: type: --: invalid option') && T.typeBuiltin(['--help'], x).code === 2
+    && J(T.builtinHelp('type').slice(0, 3)) === J(['type: type [-afptP] name [name ...]', '    Display information about command type.', '    '])
+    && T.builtinHelp('type').includes('      -a\tdisplay all locations containing an executable named NAME;') && T.builtinHelp('hash').at(-1) === '    Returns success unless NAME is not found or an invalid option is given.',
+    'internal_getopt：不認得的選項（--foo 是「--」）印 invalid option 與 usage、結束狀態 2；--help 照 help.def 的 show_longdoc（每一行前面空四格，tab 照原文）');
+  x = mk();
+  const cv = T.commandBuiltin(['-v', 'ls', 'cd', 'ip', 'nosuch'], x), cV = T.commandBuiltin(['-V', 'll', 'nosuch'], x), cp = T.commandBuiltin(['-pv', 'ip', 'ethtool'], x);
+  ok(J(txt(cv)) === J(["alias ls='ls --color=auto'", 'cd', '/usr/sbin/ip']) && cv.code === 0 && J(txt(cV)) === J(["ll is aliased to `ls -alF'", '!-bash: command: nosuch: not found']) && cV.code === 0
+    && J(txt(cp)) === J(['/bin/ip']) && T.commandBuiltin(['-v', 'nosuch'], x).code === 1 && J(T.commandBuiltin(['-p', 'ls', '-l'], x)) === J({ run: 1, stdpath: true }) && J(T.commandBuiltin(['--', 'ls'], x)) === J({ run: 1, stdpath: false }),
+    'command -v 印得出來就能再用（alias ls=\'…\'、內建只印名稱）、-V 和 type 一樣；任何一個找到就是 0；-p 照 /bin:/usr/bin 找（ethtool 在 sbin 找不到）；沒有 -v / -V 是執行後面的指令');
+  x = mk();
+  T.searchForCommand(x, 'ip'); T.searchForCommand(x, 'ip'); T.searchForCommand(x, 'ping'); T.searchForCommand(x, 'which'); T.searchForCommand(x, 'grep', { noHash: true });
+  const order = ['which', 'ip', 'ping'].sort((a, b) => (T.hashString(a) & 255) - (T.hashString(b) & 255));
+  const h1 = txt(T.hashBuiltin([], x));
+  ok(T.hashString('a') === 0x050c5d7e && T.hashString('') === 2166136261 && h1[0] === 'hits\tcommand' && J(h1.slice(1)) === J(order.map((n) => ({ which: '   1\t/usr/bin/which', ip: '   2\t/usr/sbin/ip', ping: '   1\t/usr/bin/ping' })[n]))
+    && J(txt(T.typeBuiltin(['ip'], x))) === J(['ip is hashed (/usr/sbin/ip)']) && x.sh.hash.find((e) => e.name === 'ip').hits === 3 && !x.sh.hash.some((e) => e.name === 'grep'),
+    'hash 表：hash_string 是 FNV-1（"a" 是 0x050c5d7e），256 個桶子照順序印「%4d\\t路徑」；執行一次記一次（第一次 1）、管線裡的不記；type 用到也加一');
+  T.hashBuiltin(['ls'], x);
+  ok(J(txt(T.hashBuiltin(['-t', 'ip', 'ls'], x))) === J(['ip\t/usr/sbin/ip', 'ls\t/usr/bin/ls']) && J(txt(T.hashBuiltin(['-t', 'ip'], x))) === J(['/usr/sbin/ip'])
+    && txt(T.hashBuiltin(['-l'], x)).includes('builtin hash -p /usr/bin/ls ls') && x.sh.hash.find((e) => e.name === 'ls').hits === 1
+    && J(txt(T.hashBuiltin(['-d', 'nosuch'], x))) === J(['!-bash: hash: nosuch: not found']) && J(txt(T.hashBuiltin(['-d'], x))) === J(['!-bash: hash: -d: option requires an argument']) && T.hashBuiltin(['-d'], x).code === 1
+    && J(T.hashBuiltin(['-p'], x)) === J({ lines: [{ t: '-bash: hash: -p: option requires an argument', e: true }, { t: 'hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]', e: true }], code: 2 })
+    && J(txt(T.hashBuiltin(['-p', '/usr/bin', 'x'], x))) === J(['!-bash: hash: /usr/bin: Is a directory']) && J(txt(T.hashBuiltin(['cd', 'nosuch'], x))) === J(['!-bash: hash: nosuch: not found'])
+    && J(txt(T.hashBuiltin(['-r'], x))) === J([]) && J(txt(T.hashBuiltin([], x))) === J(['hash: hash table empty']) && J(txt(T.hashBuiltin(['-l'], x))) === J([]),
+    'hash 名稱：記下來（hits 從 0 開始）；-t 印路徑（多個的話前面加名稱）、-l 印成 builtin hash -p、-d 忘掉、-r 全部清掉（不印東西）、-p 給目錄是 Is a directory、內建的不記；表是空的印 hash table empty（-l 不印）');
+  ok(J(txt(T.whichCmd(['ip', 'ls', 'cd'], x, PATH))) === J(['/usr/sbin/ip', '/usr/bin/ls']) && T.whichCmd(['ip', 'cd'], x, PATH).code === 1 && T.whichCmd([], x, PATH).code === 1
+    && J(txt(T.whichCmd(['-a', 'ls'], x, PATH))) === J(['/usr/bin/ls', '/bin/ls']) && J(txt(T.whichCmd(['ls'], x, '/usr/bin/:/bin'))) === J(['/usr/bin//ls']) && J(txt(T.whichCmd(['ls'], x, ''))) === J([])
+    && J(T.whichCmd(['-x', 'ls'], x, PATH)) === J({ lines: [{ t: 'Illegal option -x', e: true }, { t: 'Usage: /usr/bin/which [-a] args' }], code: 2 }) && J(txt(T.whichCmd(['--help'], x, PATH, '/bin/which'))) === J(['!Illegal option --', 'Usage: /bin/which [-a] args'])
+    && J(txt(T.whichCmd(['/usr/sbin/ethtool', 'docker'], x, PATH))) === J(['/usr/sbin/ethtool']) && J(txt(T.whichCmd(['docker'], mk({ feat: { docker: true } }), PATH))) === J(['/usr/bin/docker']),
+    'which：照環境變數的 PATH 一個一個目錄找（"$ELEMENT/$PROGRAM"，所以 /usr/bin/ 會變成 /usr/bin//ls）、內建的找不到；dash 的 getopts：Illegal option 加腳本的 Usage（$0 是找到 which 的路徑）、結束狀態 2；這台沒裝的程式（docker）找不到');
+  x = mk({ vars: { PATH: '/tmp' } });
+  ok(J(T.searchForCommand(x, 'ls')) === J({ miss: true }) && J(T.notFoundAdvice('ls', x, '/tmp')) === J(["Command 'ls' is available in the following places", ' * /bin/ls', ' * /usr/bin/ls', "The command could not be located because '/bin:/usr/bin' is not included in the PATH environment variable.", 'ls: command not found'])
+    && J(T.notFoundAdvice('ethtool', x, '/usr/bin:/bin').slice(-3)) === J(["The command could not be located because '/sbin:/usr/sbin' is not included in the PATH environment variable.", 'This is most likely caused by the lack of administrative privileges associated with your user account.', 'ethtool: command not found'])
+    && J(T.searchForCommand(mk({ vars: { PATH: '' } }), 'ls')) === J({ miss: true, noPath: true }) && J(T.searchForCommand(mk(), 'ls', { tempPath: '/tmp' })) === J({ miss: true }) && J(T.searchForCommand(mk(), 'ls', { tempPath: '/bin' })) === J({ path: '/bin/ls' })
+    && T.normPath('../bin/./x', '/usr/sbin') === '/usr/bin/x',
+    'PATH 裡找不到：command-not-found 說程式在哪些目錄、PATH 少了哪些（少了 sbin 的再說是權限的關係）、最後是 command not found；PATH 是空的不叫它（No such file or directory）；指令前面的 PATH=… 只用在那一次、不記進表');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

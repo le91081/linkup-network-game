@@ -17,7 +17,7 @@ import { deviceTime, hostZone } from '../engine/ops.js';
 import { dateCmd, strftime } from './term-date.js';
 import { SEQ_MAX, seqCmd } from './term-text.js';
 import { dircolorsRun } from './term-dircolors.js';
-import { aliasBuiltin, aliasExpand, assignValue, envBuiltin, envOf, shellOf, splitAssign } from './term-env.js';
+import { UBUNTU_PATH, aliasBuiltin, aliasExpand, assignValue, envBuiltin, envOf, shellOf, splitAssign } from './term-env.js';
 import { tzEnv, zoneLine, zoneNames, zoneValid } from '../engine/tz.js';
 import { remoteOpen, remoteLogin, remoteSend, remoteAlive, remoteClose, remoteBusy, sshMethods } from '../engine/remote.js';
 import { iosSession } from '../engine/ios.js';
@@ -37,6 +37,8 @@ import { arithEval, arithExpand, isArithSub, letCmd } from './term-arith.js';
 import { echoText, printfCmd } from './term-printf.js';
 import { ttySpans, spanStyle, promptSpans } from './term-ansi.js';
 import { IP_HELP, IP_USAGE, ipColorOn, ipColors, ipObject, ipOptions, ipSub, ipUnknownSub, matches } from './term-ip.js';
+import { BASH_BUILTINS, BASH_KEYWORDS, HELP_TOPICS, builtinHelp, commandBuiltin, hashBuiltin, isDiskCmd, isExec, notFoundAdvice, pathSearch, searchForCommand, typeBuiltin, whichCmd } from './term-type.js';
+import { isGpuSrv } from '../engine/power.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -115,6 +117,7 @@ const HELP = [
   '  printf "%-8s %5.1f\\n" web-01 12.5 · printf -v x "%03d" 7 · echo -e "a\\tb"   格式化輸出（%s %d %x %f %q %b、%(%F %T)T 時間；格式會重複用到參數用完）',
   '  seq 1 5 · seq -w 01 10   印一串數字（-s 分隔字元、-f \'node%02g\' 格式）；tr a-z A-Z 換字、tr -d 刪字、tr -s \' \' 壓掉重複（接在管線後面）',
   '  ls -l · ll · la · ls --color=always | less -R   列出檔案（ll 是 Ubuntu 的 .bashrc 設好的別名 ls -alF；alias 看全部的別名、alias x=\'指令\' 自己設、unalias 拿掉；dircolors -p 看顏色的設定）',
+  '  type ls · which -a ip · command -v ping · hash   指令是什麼（別名、內建、哪個檔案）、在 PATH 的哪裡；hash 看 bash 記住的程式與用了幾次（PATH 一改就清掉）',
   '  sleep <秒>              等一下再做下一個（sleep 3; curl …；1.5、2m 也可以）：照模擬時間數，Ctrl+C 停止',
   '  clear                   清除畫面',
 ];
@@ -596,6 +599,33 @@ export function buildTerminal(ctx, body) {
   /** $RANDOM：每次取值都是新的 0 到 32767（bash 的 15 位元亂數） */
   const rand15 = () => String(Math.floor(Math.random() * 32768));
   const shVars = () => ({ ...bashOf().vars, ...csVars, PWD: pwd(), '?': (app.lastStatus || {})[dev.id] || 0, RANDOM: rand15() });
+  /** type / which / command / hash 看到的這台電腦（ui/term-type.js）：別名、PATH、hash 表、裝了哪些程式；over 是指令前面的 X=1 */
+  const typeCtx = (over) => ({
+    alias: bashOf().alias || {}, vars: { ...shVars(), ...(over || {}) }, sh: bashOf(), cwd: pwd(), home: `/home/${USER}`,
+    feat: { docker: !!dev.docker, git: !!dev.git, tf: !!dev.tf, ansible: !!dev.ansible, py: !!dev.py, gpu: isGpuSrv(dev), rdma: rdmaNics(dev).length > 0, fc: hasFc(dev), api: (dev.apps || []).includes('api') || !!dev.ansible },
+    exec: (p) => !!dev.git && p === `/home/${USER}/backup.sh`,
+  });
+  /**
+   * bash 執行一個程式之前先找到它（findcmd.c 的 search_for_command）：hash 表裡有的直接用、沒有的照 PATH 找再記進表裡（管線、$( ) 裡的是子程序記的，這個 shell 的表不變）。
+   * 找不到（PATH 被改掉了）：Ubuntu 的 command_not_found_handle 交給 command-not-found，說程式在哪個目錄、PATH 少了什麼，結束狀態 127。回傳 false 表示不執行
+   */
+  const findProg = (name, o = {}) => {
+    if (!name || name.includes('/') || BASH_BUILTINS.has(name) || BASH_KEYWORDS.has(name)) return true;
+    const tc = typeCtx();
+    if (!isDiskCmd(name, tc)) return true;
+    const temp = o.env && 'PATH' in o.env ? o.env.PATH : undefined;
+    const r = searchForCommand(tc, name, { noHash: o.noHash, tempPath: temp, stdpath: o.std });
+    if (r.path && !isExec(r.path, tc)) { print(`-bash: ${r.path}: No such file or directory`, 'bad stderr'); setCode(127); return false; }
+    if (!r.miss) return true;
+    const sh = bashOf(), envPath = temp !== undefined ? temp : sh.exp.has('PATH') ? sh.vars.PATH ?? '' : '', now = temp !== undefined ? temp : sh.vars.PATH;
+    if (r.noPath) print(`-bash: ${name}: No such file or directory`, 'bad stderr');
+    else for (const l of notFoundAdvice(name, tc, envPath)) print(l, 'warn');
+    if (!app.pathTold) { app.pathTold = true; print(`  ↳ PATH ${now ? `現在是「${now}」：bash 只在這些目錄裡找程式` : now == null ? '沒有設定：bash 只在目前的目錄找' : '是空的：bash 只在目前的目錄找'}。Ubuntu 預設的是 ${UBUNTU_PATH}`, 'hint'); }
+    setCode(127);
+    return false;
+  };
+  /** command -p：這一次照 /bin:/usr/bin 找、不記進 hash 表 */
+  let stdOnce = false;
   /** 算術（ui/term-arith.js）的變數：讀 shell 的變數、寫回去（十進位的字串）；varTick 記變數真的變了幾次（迴圈的空轉檢查） */
   let varTick = 0;
   const arithEnv = (name) => ({
@@ -1030,6 +1060,7 @@ export function buildTerminal(ctx, body) {
     const end = () => { const r = pipeFlush(app, dev.id, true); return r && r.status ? false : undefined; };
     // 第一段自己就是過濾器（grep x 檔名 | wc -l、wc -l < 檔名）：在這裡跑，讀檔案或 < 的內容
     if (FILTER_PROGS.has(prog) || (PIPE_PROGS.has(prog) && first.inLines)) {
+      if (!findProg(w0[0] === 'sudo' ? 'sudo' : prog, { noHash: n > 1 || !!collect })) return false;
       let f0 = pipeFilter(w0[0] === 'sudo' ? w0.slice(1) : w0, { ...env, tty: ttyOut && n === 1 && !first.out });
       if (e0.nul) f0 = quiet(f0);
       else for (const e of f0.err) print(e, 'bad');
@@ -1111,6 +1142,7 @@ export function buildTerminal(ctx, body) {
           const sh = bashOf();
           for (const [k, v] of Object.entries(vals)) if (sh.vars[k] !== v) varTick++;
           Object.assign(sh.vars, vals);
+          if ('PATH' in vals && sh.hash) sh.hash.length = 0; // sv_path：PATH 設定了（值一樣也算）就 hash -r
           if (csLast != null) setCode(csLast);
           if ('TZ' in vals && !sh.exp.has('TZ') && !app.tzVarTold) { app.tzVarTold = true; print('  ↳ TZ 現在只是這個 shell 的變數：沒有 export，date 這種另外執行的程式看不到。export TZ，或只給一個指令：TZ=' + vals.TZ + ' date', 'hint'); }
           return;
@@ -1131,6 +1163,11 @@ export function buildTerminal(ctx, body) {
     if (sudo) parts.shift();
     const [cmd, ...args] = parts;
     const c = (cmd || '').toLowerCase();
+    {
+      const pp = bare ? pipeOf(app, dev.id) : null, std = stdOnce;
+      stdOnce = false;
+      if (!findProg(sudo ? 'sudo' : cmd, { noHash: !!pp && ((pp.rest || []).length > 0 || pp.chain.some((f) => f.collect)), env: cmdEnv, std })) { draw(); return; }
+    }
     // touch -d "2025-12-25 10:00"、ls 'my file.txt'：引號裡的空白不切開（bash 先處理引號），~ 換成家目錄；touch、ls 的時間照 TZ；
     // ls 只展開沒有加引號的萬用字元（ls '*.txt' 是找叫做 *.txt 的檔案）
     const homeArgs = () => {
@@ -1138,7 +1175,33 @@ export function buildTerminal(ctx, body) {
       const words = full ? shellWords(line, shVars(), { globs, home: `/home/${USER}` }).slice(n) : args;
       return { words, o: { sudo, zone: e.TZ != null ? tzEnv(e.TZ) : hostZone(dev), env: e, globs: c === 'ls' ? globs.slice(n) : null, host: HOST } };
     };
-    if (c === 'help' || c === '?') {
+    if (c === 'help' && args.length && args.every((a) => HELP_TOPICS.has(a))) {
+      // bash 的 help：內建指令的說明（和 type --help 一樣）
+      for (const a of args) builtinHelp(a).forEach((l) => print(l, 'pre stdout'));
+    }
+    else if (c === 'type' || c === 'hash' || c === 'command' || c === 'which') {
+      // bash 5.2 的 type / command / hash 與 Debian 的 which（ui/term-type.js）
+      const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), tc = typeCtx(cmdEnv || undefined);
+      const out = (r) => { for (const l of r.lines) print(l.t, l.e ? 'bad stderr' : 'pre stdout'); setCode(r.code); };
+      if (sudo && c !== 'which') { print(`sudo: ${c}: command not found`, 'bad stderr'); setCode(1); }
+      else if (c === 'type') out(typeBuiltin(words, tc));
+      else if (c === 'hash') out(hashBuiltin(words, tc));
+      else if (c === 'which') {
+        // which 是另外執行的程式（sh 腳本）：看的是環境變數的 PATH；sudo 的話是 sudoers 的 secure_path
+        const env = envOf(bashOf(), pwd(), cmdEnv), p = sudo ? '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin' : env.PATH;
+        out(whichCmd(words, tc, p, pathSearch('which', sudo ? p : tc.vars.PATH, tc)[0] || '/usr/bin/which'));
+      } else {
+        const r = commandBuiltin(words, tc);
+        if (r.lines) out(r);
+        else {
+          // command ls：跳過別名（第一個字是 command，ls 不展開）直接執行；-p 照 /bin:/usr/bin 找
+          const m = /^\s*command((?:\s+-p+)*)(?:\s+--)?\s+/.exec(line);
+          if (m) { stdOnce = r.stdpath; const res = await run(line.slice(m[0].length), true, bare); stdOnce = false; return res; }
+          print('  ↳ 這個模擬的 command 只接 -p、-v、-V', 'hint');
+        }
+      }
+    }
+    else if (c === 'help' || c === '?') {
       HELP.forEach((x) => print(x, 'dim'));
       if (rdmaNics(dev).length) RDMA_HELP.forEach((x) => print(x, 'dim'));
       if ((dev.mounts || []).length) NFS_HELP.forEach((x) => print(x, 'dim'));

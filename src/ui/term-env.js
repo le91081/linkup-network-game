@@ -102,6 +102,7 @@ export function envBuiltin(sh, c, words, o) {
       const m = /^([^=+]*)(\+?=)?([\s\S]*)$/.exec(w), name = m[1];
       if (!isName(name)) { print(`-bash: export: \`${w}': not a valid identifier`, 'bad'); code = 1; continue; }
       if (m[2]) sh.vars[name] = m[2] === '+=' ? (sh.vars[name] ?? '') + m[3] : m[3];
+      if (m[2] && name === 'PATH' && sh.hash) sh.hash.length = 0; // sv_path：PATH 設定了就清掉 hash 表
       if (unexp) sh.exp.delete(name); else sh.exp.add(name);
     }
     return code;
@@ -113,6 +114,7 @@ export function envBuiltin(sh, c, words, o) {
       if (!isName(w)) { print(`-bash: unset: \`${w}': not a valid identifier`, 'bad'); code = 1; continue; }
       delete sh.vars[w];
       sh.exp.delete(w);
+      if (w === 'PATH' && sh.hash) sh.hash.length = 0;
     }
     return code;
   }
