@@ -3,7 +3,10 @@
 // 模擬時間每前進一次（main.js 的 tick）就補送這段時間該送的封包。
 import { pingDue, pingEnd, pingOver, pingStep } from '../engine/pingjob.js';
 import { connDue, connOver, connStep } from '../engine/connjob.js';
-import { pipeAbort, pipeFlush, pipeOf, pipeTake } from './term-pipe.js';
+import { pipeAbort, pipeFlush, pipeOf, pipeTake, setExit } from './term-pipe.js';
+
+/** ping 的結束狀態（iputils）：一個回應都沒有是 1；-c 與 -w 都給了、期限到了還收不滿 -c 個也是 1；其他是 0 */
+const pingCode = (job) => (!job.got || (job.limit && job.count && job.got < job.count) ? 1 : 0);
 
 const MAX_STEP = 20;   // 時間一次跳很多秒（+30 秒、設備重新開機）：最多補這麼多個，其餘的不送
 const MAX_LINES = 3000; // 終端機的紀錄留這麼多行，更舊的捨棄（真的終端機的捲動緩衝區也有上限）
@@ -57,12 +60,12 @@ export function jobsTick(app) {
       if (pipeOf(app, id) && (pipeFlush(app, id, false) || {}).closed) {
         delete jobs[id];
         pipeFlush(app, id, true);
-        if (!app.pipeCloseTold) { app.pipeCloseTold = true; put(app, id, [{ t: '  ↳ 後面的程式收夠了就結束（head -3 收到 3 行）：ping 下一次寫進管線的時候收到 SIGPIPE，跟著結束，所以沒有最後的統計', c: 'hint' }]); }
+        if (!app.pipeCloseTold) { app.pipeCloseTold = true; put(app, id, [{ t: '  ↳ 後面的程式收夠了就結束（head -3 收到 3 行、grep -m 1 / -q / -l 找到了）：ping 下一次寫進管線的時候收到 SIGPIPE，跟著結束，所以沒有最後的統計', c: 'hint' }]); }
         break;
       }
     }
     if (jobs[id] !== job) continue;
-    if (pingOver(app.state, job)) { put(app, id, pingEnd(job)); delete jobs[id]; pipeFlush(app, id, true); }
+    if (pingOver(app.state, job)) { put(app, id, pingEnd(job)); delete jobs[id]; setExit(app, id, pingCode(job)); pipeFlush(app, id, true); }
   }
 }
 
@@ -76,15 +79,19 @@ export function jobStop(app, id) {
     put(app, id, [{ t: '^C' }]);
     if (job.kind === 'conn') connEnd(app, id, job, { aborted: true, res: job.last, retx: job.sent });
     else delete app.jobs[id];
+    setExit(app, id, 130, true); // 後面的程式被 SIGINT 殺掉：bash 不做指令串後面的
     if (lost) put(app, id, [{ t: `  ↳ Ctrl+C 中斷的是整條管線：${lost} 要讀到結尾才會輸出，還沒輸出就被中斷了，所以什麼都沒印${job.kind === 'conn' ? '' : '（只要幾個封包的統計，用 ping -c）'}`, c: 'hint' }]);
     return true;
   }
   if (job.kind === 'conn') {
     put(app, id, [{ t: '^C' }, ...(job.onAbort || [])]);
     connEnd(app, id, job, { aborted: true, res: job.last, retx: job.sent });
+    setExit(app, id, 130, true);
     return true;
   }
   put(app, id, [{ t: '^C' }, ...pingEnd(job)]);
   delete app.jobs[id];
+  // ping 自己接住 SIGINT、印完統計正常結束（有收到回應是 0）：bash 看它不是被訊號殺掉的，指令串會繼續做下去
+  setExit(app, id, pingCode(job));
   return true;
 }

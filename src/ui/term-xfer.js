@@ -111,7 +111,7 @@ export function xferTools(env) {
   };
   const meter = (name, r) => print(meterLine(name, r.bytes, r.rate, r.secs, env.cols()), 'pre');
   const ftp = ftpTool(env, { begin, end, sess, hint, spend, hp: (p, base) => hp(p, base), cwd: () => cwd(), dirThere: (p) => dirThere(p), absOf: (p) => absOf(p), expand: (ps, base) => expand(ps, base) });
-  const keyt = sshKeyTool(env, { begin, end, sess, hint, hp: (p) => hp(p) });
+  const keyt = sshKeyTool(env, { begin, end, sess, hint, hp: (p) => hp(p), knownLine: (name) => knownLine(name, keyt.known()[name]) });
   // curl ftp:// 與 wget ftp://：一次抓完就結束，不進互動模式
   const ftpget = ftpGetTool(env, { hint, spend, hp: (p, base) => hp(p, base), cwd: () => cwd(), ask });
   /** 問一句話、等使用者回答（curl -u 帳號 問密碼）：回傳打的那一行，Ctrl+C 是 null。secret：不顯示、不進歷史紀錄 */
@@ -158,12 +158,14 @@ export function xferTools(env) {
   };
   /** ~/.ssh/known_hosts：連過的主機（這個檔案不在 d.home 裡，是這台電腦記得的主機金鑰）。Ubuntu 預設把主機名稱雜湊過再存 */
   const KNOWN = '.ssh/known_hosts';
-  const knownLines = () => Object.entries(keyt.known()).map(([ip, fp]) => {
+  const knownLines = () => Object.entries(keyt.known()).map(([name, fp]) => knownLine(name, fp));
+  /** known_hosts 的一行：|1|鹽|雜湊（HashKnownHosts yes，看不出是哪一台）、金鑰種類、公開金鑰 */
+  function knownLine(name, fp) {
     // 這個指紋現在是哪一台設備的：網路設備的主機金鑰是 RSA，Linux 的伺服器是 ED25519
     const owner = Object.values(st().devices).find((x) => hostKey(x) === fp), rsa = !!(owner && owner.mgmt);
     const b64 = (seed, n) => { let h = 2166136261, o = ''; for (let k = 0; k < n; k++) { for (const ch of seed + k) h = Math.imul(h ^ ch.charCodeAt(0), 16777619); o += 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'[(h >>> 7) % 64]; } return o; };
-    return `|1|${b64('s' + ip, 27)}=|${b64('h' + ip, 27)}= ${rsa ? 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC' + b64(fp, 341) : 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI' + b64(fp, 43)}`;
-  });
+    return `|1|${b64('s' + name, 27)}=|${b64('h' + name, 27)}= ${rsa ? 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC' + b64(fp, 341) : 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI' + b64(fp, 43)}`;
+  }
   /** 家目錄裡所有的檔案，加上 known_hosts（有連過主機才有） */
   const allFiles = () => {
     const f = homeFiles(dev()), kl = knownLines();
@@ -426,7 +428,7 @@ export function xferTools(env) {
 
   // ───────────────────────── SSH：連線、主機金鑰、密碼 ─────────────────────────
 
-  const askPass = (x) => { x.stage = 'pass'; print(`${x.user}@${x.host}'s password:`); };
+  const askPass = (x) => { x.stage = 'pass'; print(`${x.user}@${String(x.host).toLowerCase()}'s password:`); };
 
   /** scp / sftp 共用：解析名稱、連到 TCP 22（沒有回答就停在那裡重送 SYN）、確認主機金鑰、問密碼。被 Ctrl+C 打斷回傳 false */
   async function sshStart(tool, R, o, line, job) {
@@ -480,7 +482,7 @@ export function xferTools(env) {
     if (hk !== 'ok') {
       remoteClose(st(), c.conn);
       closed();
-      if (hk === 'changed') hint(`${ip} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${ip} 把舊的紀錄刪掉再連一次`);
+      if (hk === 'changed') hint(`${R.host} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${R.host.toLowerCase()} 把舊的紀錄刪掉再連一次`);
       env.commit();
       end(x);
       return x;

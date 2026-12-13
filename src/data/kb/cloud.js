@@ -108,11 +108,13 @@ export const CLOUD = [
       'grep、cut、awk、head 讀一行處理一行，馬上印；sort、tail、wc、uniq 要讀到結尾才知道答案，所以 ping 8.8.8.8 | tail -1 要等 ping 結束（加 -c）才會出現。head -3 收到三行就結束，左邊的 ping 下一次寫進管線時收到 SIGPIPE，跟著結束，不印統計。Ctrl+C 送給整條管線：還沒讀到結尾的 sort、tail 也一起被中斷，什麼都不印。',
       'ssh 帳號@設備 show running-config | grep hostname：沒加引號的 | 是本機的管線，整份設定傳回來、在電腦上過濾；整條加引號 "show running-config | include hostname" 是在設備上過濾，只傳回那幾行。設備上沒有 grep，電腦上也沒有 include。',
       'bash 先把 > 的檔案打開（清成空的）才執行指令：檔案打不開（沒有權限、是一個目錄），指令根本不會跑。',
+      '每個指令結束時留下一個數字（結束狀態，echo $? 看得到）：0 是成功，其他是各種失敗 —— grep 沒找到 1、command not found 127、curl 連不上 7、逾時 28、ssh 連不上 255。a && b 只有 a 成功才做 b、a || b 只有失敗才做、a; b 不管結果，腳本就是靠這個判斷，例如 ping -c 1 -W 1 10.0.0.1 > /dev/null && echo up || echo down。',
     ],
     pit: [
       'grep 預設是基本正規表示式（BRE）：| + ? ( ) 都是一般字元，要「或」得寫 grep "a\\|b" 或 grep -E "a|b"。沒加引號的 a\\|b 會被 bash 先拿掉反斜線，送到 grep 的是 a|b，什麼都比不到。',
       'ls 接在管線後面是一行一個（只有輸出到終端機才排成好幾欄），所以 ls | wc -l 是檔案的個數；ls -l | wc -l 多算了 total 那一行。',
       '指令 > 檔名 只存 stdout：錯誤訊息照樣出現在畫面上、檔案可能是空的。兩個都要存是 指令 > 檔名 2>&1。',
+      'a && b || c 不是 if / else：b 失敗的話 c 也會做。Ctrl+C 停掉的指令（結束狀態 130）後面都不做，但 ping 自己接住 Ctrl+C、正常結束，ping x; echo done 的 echo 還是會做。',
     ],
     cmd: [{ v: 'Linux', c: ['ip addr | grep inet', 'ip route | wc -l', "ip -4 addr | grep inet | awk '{print $2}'", 'ping -c 4 8.8.8.8 | tail -1', 'traceroute -n 8.8.8.8 2>/dev/null | wc -l', 'dig www.example.com | grep -A1 "ANSWER SECTION"', 'ip addr > ip.txt', 'history | grep ssh'] }],
     see: ['linux-net', 'ssh-keys'],

@@ -2233,3 +2233,108 @@ test('ssh 的輸出接本機的 grep / wc：沒加引號的 | 在這台電腦上
   await expect(page.locator('#panel .term-out > *').last()).toHaveText('0');
   await expect(page.locator('#panel .prompt')).toHaveText('user@netops:~$');
 });
+
+test('known_hosts 記的是打的名稱（小寫）：同一台用名稱和用 IP 連是兩筆，第二次列出 other names；ssh 問 yes/no、密碼的時候 Ctrl+C 直接結束', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l116');
+  // 這一關沒有 DNS：讓 Core 回答 sw1.corp.lan
+  await page.evaluate(() => {
+    const app = window.linkup, s = app.state, core = s.devices.core;
+    core.dnsZone = { records: [{ name: 'sw1.corp.lan', type: 'A', value: '10.1.99.11', ttl: 300 }] };
+    (core.services ||= []).push({ proto: 'udp', port: 53, name: 'DNS' });
+    s.devices.ops.ifaces[0].dns = '10.1.98.1';
+    app.changed(); app.settleNow();
+  });
+  await pick(page, 'ops', '終端機');
+  const input = page.locator('#panel .term-input'), prompt = page.locator('#panel .prompt');
+  await typeCmd(page, 'ssh vendor@SW1.corp.lan');
+  await expect(out(page)).toContainText("The authenticity of host 'sw1.corp.lan (10.1.99.11)' can't be established.");
+  await expect(out(page)).toContainText('This key is not known by any other names.');
+  await typeCmd(page, 'yes');
+  await expect(out(page)).toContainText("Warning: Permanently added 'sw1.corp.lan' (RSA) to the list of known hosts.");
+  await expect(out(page)).toContainText("vendor@sw1.corp.lan's password:");
+  // 問密碼的時候 Ctrl+C：本機的 ssh 收到 SIGINT 就結束，回到 bash
+  await input.press('Control+c');
+  await expect(prompt).toHaveText('user@netops:~$');
+  // 用 IP 連：known_hosts 裡沒有 10.1.99.11（CheckHostIP 預設是 no），再問一次，並列出同一把金鑰記過的名稱
+  await typeCmd(page, 'clear', 'ssh vendor@10.1.99.11');
+  await expect(out(page)).toContainText("The authenticity of host '10.1.99.11 (10.1.99.11)' can't be established.");
+  await expect(out(page)).toContainText('This host key is known by the following other names/addresses:');
+  await expect(out(page)).toContainText('~/.ssh/known_hosts:1: [hashed name]');
+  await input.fill('ye');
+  await input.press('Control+c');
+  await expect(out(page)).toContainText('(yes/no/[fingerprint])? ye^C');
+  await expect(prompt).toHaveText('user@netops:~$');
+  // ssh-keygen 照打的名稱找：-F 印那一行（雜湊過的），-l 印指紋；-R 用 IP 找不到，提示是用哪個名稱記的
+  await typeCmd(page, 'clear', 'ssh-keygen -F sw1.corp.lan', 'ssh-keygen -l -F sw1.corp.lan');
+  await expect(out(page)).toContainText('# Host sw1.corp.lan found: line 1');
+  await expect(page.locator('#panel .term-out > *', { hasText: /^\|1\|[^ ]+ ssh-rsa / })).toHaveCount(1);
+  await expect(out(page)).toContainText(/sw1[.]corp[.]lan RSA SHA256:/);
+  await typeCmd(page, 'clear', 'ssh-keygen -R 10.1.99.11');
+  await expect(out(page)).toContainText('Host 10.1.99.11 not found in /home/user/.ssh/known_hosts');
+  await expect(out(page)).toContainText('要刪就 ssh-keygen -R sw1.corp.lan');
+  await typeCmd(page, 'clear', 'ssh-keygen -R sw1.corp.lan');
+  await expect(out(page)).toContainText('/home/user/.ssh/known_hosts updated.');
+  expect(await scan(page, '#panel', '主機・終端機（known_hosts 記名稱）')).toEqual([]);
+});
+
+test('bash 的指令串 ; && || 與 $?：看結束狀態決定做不做；後面還有指令就等 ping 跑完；Ctrl+C 停掉 ping 後面照做、停掉 curl 後面不做；curl -s 不印錯誤', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l35');
+  await pick(page, 'pc1', '終端機');
+  const lines = page.locator('#panel .term-out > *'), input = page.locator('#panel .term-input');
+  await typeCmd(page, 'false; echo "rc=$?"', 'true && echo yes || echo no', 'false && echo yes || echo no', 'nosuchcmd; echo "st=$?"');
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^yes$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^no$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^st=127$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'grep zzz /etc/os-release || echo "grep rc=$?"', 'ip route | grep -q default && echo has-default', 'echo one;echo two&&echo three');
+  await expect(lines.filter({ hasText: /^grep rc=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^has-default$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^three$/ })).toHaveCount(1);
+  // 語法錯誤：整行一個都不做
+  await typeCmd(page, 'clear', 'echo a ;; echo b', 'ip route | ; echo x');
+  await expect(out(page)).toContainText("bash: syntax error near unexpected token `;;'");
+  await expect(out(page)).toContainText("bash: syntax error near unexpected token `;'");
+  await expect(lines.filter({ hasText: /^(a|x)$/ })).toHaveCount(0);
+  // 後面還有指令：等 ping 送完、印完統計才做
+  await typeCmd(page, 'clear', 'ping -c 2 10.1.0.1 && echo "done: $?"');
+  await expect(lines.filter({ hasText: /^done: 0$/ })).toHaveCount(0);
+  await tick(page, 3);
+  await expect(out(page)).toContainText('2 packets transmitted, 2 received');
+  await expect(lines.last()).toHaveText('done: 0');
+  // Ctrl+C：ping 自己接住、印完統計正常結束，後面的照做
+  await typeCmd(page, 'clear', 'ping 10.1.0.1; echo "after: $?"');
+  await tick(page, 2);
+  await input.press('Control+c');
+  await expect(out(page)).toContainText('ping statistics');
+  await expect(lines.last()).toHaveText('after: 0');
+  // ping -c 3 | grep -l：找到就結束，ping 收到 SIGPIPE
+  await typeCmd(page, 'clear', 'ping -c 3 10.1.0.1 | grep -l ttl; echo "st=$?"');
+  await tick(page, 3);
+  await expect(lines.filter({ hasText: /^\(standard input\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^st=0$/ })).toHaveCount(1);
+  await expect(out(page)).not.toContainText('ping statistics');
+  expect(await scan(page, '#panel', '主機・終端機（指令串）')).toEqual([]);
+});
+
+test('curl 在指令串裡：Ctrl+C 停掉卡住的連線（130）後面都不做；curl -s 連錯誤訊息都不印、-sS 才印，結束狀態照樣是 6', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out > *'), input = page.locator('#panel .term-input');
+  await typeCmd(page, 'curl http://203.0.113.77 && echo ok; echo next');
+  await expect(out(page)).toContainText('連線卡住了');
+  await input.press('Control+c');
+  await expect(out(page)).toContainText('^C');
+  await typeCmd(page, 'echo "status=$?"');
+  await expect(lines.last()).toHaveText('status=130');
+  await expect(lines.filter({ hasText: /^(ok|next)$/ })).toHaveCount(0);
+  await typeCmd(page, 'clear', 'curl -s http://nosuch.invalid || echo "rc=$?"');
+  await expect(lines.last()).toHaveText('rc=6');
+  await expect(lines.filter({ hasText: /^curl: \(6\)/ })).toHaveCount(0);
+  await expect(out(page)).toContainText('-s 讓 curl 連錯誤訊息都不印');
+  await typeCmd(page, 'clear', 'curl -sS http://nosuch.invalid; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^curl: \(6\) Could not resolve host: nosuch\.invalid$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=6');
+});

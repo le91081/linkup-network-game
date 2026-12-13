@@ -202,10 +202,11 @@ export function pipeFilter(words, env = {}) {
     const o = { ext: prog === 'egrep', fixed: prog === 'fgrep', icase: false, invert: false, count: false, num: false, word: false, line: false, only: false, quiet: false, noName: false, withName: false, max: Infinity, after: 0, before: 0 };
     let pat = null;
     const files = [], USE = 'Usage: grep [OPTION]... PATTERNS [FILE]...', bad = (...m) => fail(2, ...m, USE, TRY('grep'));
-    const FLAG = { i: 'icase', y: 'icase', v: 'invert', c: 'count', n: 'num', w: 'word', x: 'line', o: 'only', q: 'quiet', E: 'ext', F: 'fixed', G: 'basic', s: 'silent', h: 'noName', H: 'withName' };
-    const LONG = { '--ignore-case': 'icase', '--invert-match': 'invert', '--count': 'count', '--line-number': 'num', '--word-regexp': 'word', '--line-regexp': 'line', '--only-matching': 'only', '--quiet': 'quiet', '--silent': 'quiet', '--extended-regexp': 'ext', '--fixed-strings': 'fixed', '--basic-regexp': 'basic', '--no-filename': 'noName', '--with-filename': 'withName', '--no-messages': 'silent' };
+    const FLAG = { i: 'icase', y: 'icase', v: 'invert', c: 'count', n: 'num', w: 'word', x: 'line', o: 'only', q: 'quiet', E: 'ext', F: 'fixed', G: 'basic', s: 'silent', h: 'noName', H: 'withName', l: 'listHit', L: 'listMiss', Z: 'nul', a: 'text', I: 'text', U: 'text' };
+    const LONG = { '--ignore-case': 'icase', '--invert-match': 'invert', '--count': 'count', '--line-number': 'num', '--word-regexp': 'word', '--line-regexp': 'line', '--only-matching': 'only', '--quiet': 'quiet', '--silent': 'quiet', '--extended-regexp': 'ext', '--fixed-strings': 'fixed', '--basic-regexp': 'basic', '--no-filename': 'noName', '--with-filename': 'withName', '--no-messages': 'silent', '--files-with-matches': 'listHit', '--files-without-match': 'listMiss', '--null': 'nul', '--text': 'text' };
     const LONG_ARG = { '--regexp': 'e', '--max-count': 'm', '--after-context': 'A', '--before-context': 'B', '--context': 'C' };
-    const flag = (key) => { if (key === 'basic') { o.ext = false; o.fixed = false; } else if (key !== 'silent') o[key] = true; };
+    // -l 與 -L 後面的蓋過前面的；-a / -I / -U 只跟二進位檔有關，這裡的檔案都是文字
+    const flag = (key) => { if (key === 'basic') { o.ext = false; o.fixed = false; } else if (key === 'listHit' || key === 'listMiss') o.list = key === 'listHit' ? 'l' : 'L'; else if (key !== 'text') o[key] = true; };
     // 帶值的選項：-e 樣式、-m 次數、-A / -B / -C 行數（值可以緊接在後面：-A2、-m1）
     const setArg = (ch, v) => {
       if (ch === 'e') { pat = v; return ''; }
@@ -254,7 +255,7 @@ export function pipeFilter(words, env = {}) {
     const rx = grepRegex(pat, o);
     if (rx.err) return fail(2, rx.err);
     const re = rx.re, reG = new RegExp(re.source, re.flags + 'g'), ctx = o.after || o.before;
-    return make((input0) => {
+    return make((input0, final0) => {
       const got = input(files, input0, (f, e) => `grep: ${f}: ${e}`), many = (files.length > 1 || o.withName) && !o.noName, out = [];
       const name = (l) => (many ? (files.length ? l.f : '(standard input)') : '');
       // 每個檔案自己算行號、自己算 -m；-c 印每個檔案的數目
@@ -264,7 +265,7 @@ export function pipeFilter(words, env = {}) {
       const emit = (l, i, sep, text) => {
         // -A / -B / -C：不相連的兩段中間印「--」；比對到的那一行用「:」、前後的那幾行用「-」
         if (ctx && lastShown >= 0 && (i !== lastShown + 1 || l.f !== lastFile)) out.push({ t: '--', c: 'dim' });
-        const pre = (many ? name(l) + sep : '') + (o.num ? l.n + sep : '');
+        const pre = (many ? name(l) + (o.nul ? '' : sep) : '') + (o.num ? l.n + sep : '');
         out.push({ t: pre + text, c: l.c });
         lastShown = i;
         lastFile = l.f;
@@ -277,6 +278,18 @@ export function pipeFilter(words, env = {}) {
         st.n++;
         return { ...l, n: st.n, key };
       });
+      const errs = o.silent ? [] : got.err; // -s：檔案打不開不印，結束狀態照樣是 2
+      if (o.list) {
+        // -l：有比對到的檔名（每個檔案找到一行就不再往下讀；讀管線的話找到就結束 —— 前面的程式下次寫的時候收到 SIGPIPE）
+        // -L：一行都沒比對到的檔名（要讀完才知道）。結束狀態（grep 3.5 之後）：有比對到任何一行是 0
+        const hitKeys = new Set(lines.filter((l) => re.test(l.t) !== o.invert).map((l) => l.key));
+        const names = files.length ? files.filter((f) => !got.err.some((e) => e.startsWith(`grep: ${f}:`))) : ['(standard input)'];
+        const keyOf = (f) => (files.length ? f : '');
+        const pick = o.list === 'L' && !final0 ? [] : names.filter((f) => hitKeys.has(keyOf(f)) === (o.list === 'l'));
+        // -Z：檔名後面是 NUL 不是換行 —— 終端機上看起來全部黏在同一行
+        const listed = o.quiet ? [] : o.nul ? (pick.length ? [{ t: pick.join(''), c: 'pre' }] : []) : pick.map((f) => ({ t: f, c: 'pre' }));
+        return { lines: listed, err: errs, status: got.err.length && !o.quiet ? 2 : hitKeys.size ? 0 : 1, closed: o.list === 'l' && !files.length && hitKeys.size > 0 };
+      }
       for (let i = 0; i < lines.length; i++) {
         const l = lines[i], st = per.get(l.key);
         const hit = re.test(l.t) !== o.invert && st.hit < o.max;
@@ -301,8 +314,8 @@ export function pipeFilter(words, env = {}) {
         if (files.length > 1 || (o.withName && files.length)) for (const f of files) { if (!got.err.some((e) => e.startsWith(`grep: ${f}:`))) out.push({ t: `${o.noName ? '' : f + ':'}${(per.get(f) || { hit: 0 }).hit}`, c: 'pre' }); }
         else out.push({ t: String(hits), c: 'pre' });
       }
-      return { lines: out, err: got.err, status: got.err.length && !o.quiet ? 2 : hits ? 0 : 1, closed };
-    }, !o.count, files);
+      return { lines: out, err: errs, status: got.err.length && !o.quiet ? 2 : hits ? 0 : 1, closed };
+    }, !o.count && o.list !== 'L', files);
   }
   if (prog === 'head' || prog === 'tail') {
     let n = 10, from = false;
@@ -548,6 +561,65 @@ export function isErrLine(prog, t, c) {
   return (!!esc && new RegExp(`^(?:${esc}6?)(?:\\[\\d+\\])?: `).test(s)) || /^(?:bash|sudo): |^(?:Error:|RTNETLINK answers:|Usage:|usage:|用法：|Try '|Command ")/.test(s);
 }
 
+/**
+ * bash 的指令串：引號外面的 ;、&&、|| 把一行切成好幾個指令（| 是管線，留在指令裡；2>&1、&> 的 & 不是）。
+ * 回傳 null（只有一個指令）或 { parts: [{ text, op（前面的運算子；第一個是 ''）}], bad（bash 抱怨的那個記號）, open（最後是 && / ||：互動的 bash 會出現 > 等你打完） }
+ * 最後的 ; 可以有（a; 和 a 一樣）；開頭、連著兩個、;; 是語法錯誤 —— bash 整行一個都不做
+ */
+export function splitList(line) {
+  const s = String(line ?? ''), parts = [];
+  let q = '', cur = '', op = '', n = 0;
+  for (let k = 0; k < s.length; k++) {
+    const ch = s[k];
+    if (q) { if (ch === q) q = ''; else if (ch === '\\' && q === '"') { cur += ch + (s[k + 1] ?? ''); k++; continue; } cur += ch; continue; }
+    if (ch === '"' || ch === "'") { q = ch; cur += ch; continue; }
+    if (ch === '\\') { cur += ch + (s[k + 1] ?? ''); k++; continue; }
+    const two = s.slice(k, k + 2), tok = two === '&&' || two === '||' || two === ';;' ? two : ch === ';' ? ';' : '';
+    if (!tok) { cur += ch; continue; }
+    parts.push({ text: cur.trim(), op });
+    cur = ''; op = tok; n++; k += tok.length - 1;
+  }
+  parts.push({ text: cur.trim(), op });
+  if (!n) return null;
+  let bad = '';
+  for (let k = 0; k < parts.length && !bad; k++) {
+    if (parts[k].op === ';;') bad = ';;';
+    else if (!parts[k].text && k < parts.length - 1) bad = parts[k + 1].op;
+  }
+  const last = parts[parts.length - 1], open = !bad && !last.text && last.op !== ';';
+  if (!last.text) parts.pop();
+  return { parts, bad, open };
+}
+
+/**
+ * 從程式失敗時印的那一行看出結束狀態（`$?`）：照每個程式的慣例 —— curl: (7) 是 7、command not found 是 127、bash 的語法錯誤 2、
+ * ssh 連不上 / 驗證失敗 255、ping 的錯誤 2、wget 連不上 4、HTTP 錯誤 8、dig 問不到 9；其他「程式名稱: …」的錯誤是 1。看不出來是 null
+ */
+export function exitOf(prog, t, c) {
+  const s = String(t ?? '');
+  let m;
+  if ((m = /^curl: \((\d+)\)/.exec(s))) return +m[1];
+  if (/: command not found/.test(s) && (c === 'warn' || c === 'bad')) return 127;
+  if (/^bash: syntax error/.test(s)) return 2;
+  if (prog === 'ssh' && /^(?:ssh: |Host key verification failed\.|kex_exchange_identification: |Connection (?:closed|reset) by |\S+: Permission denied \()/.test(s)) return 255;
+  if ((prog === 'ping' || prog === 'ping6') && /^ping6?: /.test(s)) return 2;
+  if (prog === 'wget' && /ERROR \d{3}/.test(s)) return 8;
+  if (prog === 'wget' && /^wget: unable to resolve|failed: |^Giving up/.test(s)) return 4;
+  if (prog === 'dig' && /no servers could be reached/.test(s)) return 9;
+  if ((prog === 'nslookup' || prog === 'host') && /^\*\* server can't find|no servers could be reached|not found: \d/.test(s)) return 1;
+  if ((prog === 'nc' || prog === 'netcat' || prog === 'ncat') && /^nc: |failed: /.test(s)) return 1;
+  if (c !== 'bad' && c !== 'warn') return null;
+  if (/^RTNETLINK answers: /.test(s)) return 2;
+  const esc = String(prog || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return (esc && new RegExp(`^(?:${esc}6?)(?:\\[\\d+\\])?: `).test(s)) || /^(?:bash|sudo): |^(?:Error:|Usage:|usage:|用法：)/.test(s) ? 1 : null;
+}
+
+/** 一個指令結束了：記下結束狀態（`$?`）；intr：被 Ctrl+C 殺掉的（指令串後面的不做） */
+export function setExit(app, id, code, intr) {
+  (app.jobExit ||= {})[id] = { code, intr: !!intr };
+  (app.lastStatus ||= {})[id] = code;
+}
+
 /** 這台電腦現在接著的管線（還沒結束的） */
 export const pipeOf = (app, id) => { const p = (app.termPipe || {})[id]; return p && !p.done ? p : null; };
 
@@ -605,6 +677,8 @@ export function pipeFlush(app, id, final, kind = 'other') {
     p.done = true;
     p.status = res.status;
     if (app.termPipe[id] === p) delete app.termPipe[id];
+    // 管線的結束狀態是最後一個程式的（只有 > 檔名、沒有管線的話是那個指令自己的，由終端機判斷）
+    if (p.chain.length) setExit(app, id, p.status);
   }
   showHints(p, direct);
   return res;

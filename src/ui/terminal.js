@@ -24,7 +24,7 @@ import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { iperfReport, IPERF_PORT, IPERF_MAX_TIME } from '../engine/iperf.js';
 import { rttSamples } from '../engine/latency.js';
 import { addrText, gaiText, nextNote, sshFam, sshRemote } from './term-addrs.js';
-import { FILTER_PROGS, PIPE_PROGS, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, shellWords, splitPipeline } from './term-pipe.js';
+import { FILTER_PROGS, PIPE_PROGS, exitOf, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, shellWords, splitList, splitPipeline } from './term-pipe.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -94,6 +94,7 @@ const HELP = [
   '  sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   安裝公司的根憑證（ls /etc/ssl/certs 看信任哪些）',
   '  指令 | grep 字 | wc -l   管線：grep [-i -v -c -n -o -w -E -A/-B/-C 行數]、head / tail -n、wc -l、sort [-n -r -u -k -V]、uniq -c、cut -d -f、awk \'{print $2}\'、tee',
   '  指令 > 檔名 / >> 檔名    輸出存成檔案（2>/dev/null 丟掉錯誤訊息、2>&1 錯誤訊息也一起）；echo、history',
+  '  a; b · a && b · a || b  指令串：照順序做 / 前一個成功才做 / 失敗才做；echo $? 看上一個指令的結束狀態',
   '  clear                   清除畫面',
 ];
 
@@ -123,7 +124,19 @@ export function buildTerminal(ctx, body) {
   };
   const raw = (t, c) => logs.push({ t, c });
   // 指令接在管線左邊（或 > 檔名）的時候，它印的東西進管線（ui/term-pipe.js），不直接上畫面
-  const print = (t, c) => { const p = pipeOf(app, dev.id); if (p && p.capturing) pipeTake(p, t, c, raw); else raw(t, c); };
+  // 正在執行的指令（tap）：從它印的錯誤看出結束狀態（`$?`；ui/term-pipe.js 的 exitOf），程式自己知道的用 setCode 直接給
+  let tap = null;
+  const setCode = (n) => { if (tap) tap.code = n; };
+  const print = (t, c) => {
+    if (tap && tap.code == null) { const x = exitOf(tap.prog, t, c); if (x != null) tap.code = x; }
+    // curl -s（沒有 -S）：連錯誤訊息都不印 —— 結束狀態照樣記下來；告訴使用者藏起來的是哪一句
+    if (tap && tap.quiet && c === 'bad' && /^curl: \(\d+\) /.test(String(t))) {
+      if (!tap.quietTold) { tap.quietTold = true; print(`  ↳ -s 讓 curl 連錯誤訊息都不印（這次是「${t}」）：要看到就加 -S（curl -sS）；結束狀態 echo $? 看得到（${exitOf('curl', t, c)}）`, 'hint'); }
+      return;
+    }
+    const p = pipeOf(app, dev.id);
+    if (p && p.capturing) pipeTake(p, t, c, raw); else raw(t, c);
+  };
   const piped = () => !!(pipeOf(app, dev.id) || {}).capturing;
   // 終端機一行放得下幾個等寬的字（量不出來就是 0）：tracepath / mtr 那種很寬的欄位，面板窄的時候靠它縮短
   const cols = () => {
@@ -250,7 +263,7 @@ export function buildTerminal(ctx, body) {
     const pp = pipeOf(app, dev.id);
     if (pp && pp.prog === 'ssh' && !pp.capturing) pipeFlush(app, dev.id, true);
   };
-  const askPass = (r) => { r.stage = 'pass'; if (r.conn.proto === 'ssh') print(`${r.conn.user}@${r.ip}'s password:`); };
+  const askPass = (r) => { r.stage = 'pass'; if (r.conn.proto === 'ssh') print(`${r.conn.user}@${(r.ks && r.ks.host) || r.ip}'s password:`); };
   const banner = (r) => { const b = (st().devices[r.conn.to].mgmt || {}).banner; if (b) { print(''); print(b); print(''); } };
 
   /** SSH：主機金鑰確認過了，接著驗證自己 —— 手上有金鑰先試金鑰，不行才問密碼（ui/term-sshkey.js） */
@@ -330,7 +343,8 @@ export function buildTerminal(ctx, body) {
     }
     const r = (app.remote[dev.id] = { conn: o.conn, kind: o.kind, key: o.key, ip, stage: null, sess: null, auth: o.auth, exec: (auth && auth.exec) || '', tty: !!(auth && auth.tty), pipe: (auth && auth.pipe) || null });
     // 主機金鑰與公開金鑰驗證用的那一份（網路設備的主機金鑰是 RSA）
-    r.ks = { conn: o.conn, ip, host: ip, user, key: o.key, ktype: 'RSA', auth: auth || {} };
+    // known_hosts 記的是打的名稱（小寫）：用名稱連就記名稱
+    r.ks = { conn: o.conn, ip, host, user, key: o.key, ktype: 'RSA', auth: auth || {} };
     if (o.open && r.exec) { execOnce(r); return; } // no login 又帶著指令：直接執行
     if (o.open) {
       // no login：不用驗證就直接進去了
@@ -347,7 +361,7 @@ export function buildTerminal(ctx, body) {
       else if (hk === 'ok') sshLogin(r, xfer.keys.auth(r.ks));
       else {
         remoteClose(st(), o.conn);
-        endRemote(null, null, hk === 'changed' ? `${ip} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${ip} 把舊的紀錄刪掉再連一次。` : null);
+        endRemote(null, null, hk === 'changed' ? `${host} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${host} 把舊的紀錄刪掉再連一次。` : null);
       }
     } else {
       print(`Connected to ${ip}.`);
@@ -477,10 +491,10 @@ export function buildTerminal(ctx, body) {
   };
 
   // 檔案傳輸（scp / sftp / tftp / ftp）與家目錄裡的檔案：ui/term-xfer.js、ui/term-ftp.js
-  const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, cols, unrHint, USER, HOST, RESET_NOTE, piped });
+  const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, cols, unrHint, USER, HOST, RESET_NOTE, piped, exit: (n) => setCode(n) });
 
   /** bash 的變數：$HOME、$USER、$HOSTNAME、$PWD、$SHELL（$? 這類沒有做） */
-  const shVars = () => { const rel = xfer.cwd(); return { HOME: `/home/${USER}`, USER, LOGNAME: USER, HOSTNAME: HOST, PWD: `/home/${USER}${rel ? '/' + rel : ''}`, SHELL: '/bin/bash' }; };
+  const shVars = () => { const rel = xfer.cwd(); return { HOME: `/home/${USER}`, USER, LOGNAME: USER, HOSTNAME: HOST, PWD: `/home/${USER}${rel ? '/' + rel : ''}`, SHELL: '/bin/bash', '?': (app.lastStatus || {})[dev.id] || 0 }; };
   /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc/resolv.conf、/etc/hostname、/etc/os-release */
   const readFile = (name) => (/^\/etc\/(resolv\.conf|os-release|hostname)$/.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
   const pipeEnv = () => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a) });
@@ -492,11 +506,80 @@ export function buildTerminal(ctx, body) {
     if (w[0] === 'sudo') w.shift();
     const f = pipeFilter(w, pipeEnv());
     for (const e of f.err) print(e, 'bad');
-    if (!f.ok) return;
+    if (!f.ok) { setCode(/grep$/.test(f.name || w[0]) ? 2 : 1); return; } // 選項不對：grep 是 2，coreutils 是 1
     if (!f.files.length) { print(KEYBOARD(w), 'hint'); return; }
     const r = f.run([], true);
     for (const e of r.err) print(e, 'bad');
     for (const l of r.lines) print(l.t, l.c);
+    setCode(r.status || 0); // grep 沒找到是 1、檔案打不開是 2
+  }
+
+  /**
+   * 一行指令串（a; b、a && b、a || b）：bash 先看整行有沒有語法錯誤（有的話一個都不做），再照順序一個一個做 ——
+   * && 前一個成功（結束狀態 0）才做、|| 前一個失敗才做、; 不管。被 Ctrl+C 殺掉的（130）後面都不做了。回傳 false：最後一個失敗了
+   */
+  async function runList(line) {
+    const L = splitList(line), parts = L ? L.parts : [{ text: line.trim(), op: '' }];
+    const seqs = (app.listSeq ||= {}), seq = (seqs[dev.id] = (seqs[dev.id] || 0) + 1);
+    let bad = L ? L.bad : '';
+    for (let k = 0; k < parts.length && !bad; k++) {
+      if (isEcnSysfs(parts[k].text)) continue;
+      const pl = splitPipeline(parts[k].text);
+      if (pl && pl.bad) bad = pl.bad;
+      else if (pl && pl.open && k < parts.length - 1) bad = parts[k + 1].op; // a | ; b
+    }
+    if (bad) { print(`bash: syntax error near unexpected token \`${bad}'`, 'bad'); (app.lastStatus ||= {})[dev.id] = 2; return false; }
+    if (L && L.open) {
+      print('>', 'dim');
+      print('  ↳ 最後是 && 或 ||：真的 bash 會出現「>」等你把下一個指令打完。這個模擬要一次打完整行（例如 ping -c 1 10.0.0.1 && echo ok）', 'hint');
+      return undefined;
+    }
+    let status = null;
+    for (let k = 0; k < parts.length; k++) {
+      const p = parts[k];
+      if (status != null && ((p.op === '&&' && status !== 0) || (p.op === '||' && status === 0))) continue;
+      const res = await runOne(p.text, k < parts.length - 1, seq);
+      if (res.abort) return false;
+      status = res.code;
+      if (res.intr) return false;
+    }
+    return status ? false : undefined;
+  }
+  /** curl 的 -s（--silent）有、-S（--show-error）沒有：錯誤訊息也不印。短選項可以黏在一起（-fsSL），帶值的選項（-o 檔名）後面那個字不是選項 */
+  const curlSilent = (w) => {
+    let s = false, S = false;
+    const VAL = 'oudHXmwTAerxbcFKEyYzCPQ';
+    for (let k = 1; k < w.length; k++) {
+      const a = w[k];
+      if (a === '--silent') s = true;
+      else if (a === '--show-error') S = true;
+      else if (/^-[^-]/.test(a)) {
+        for (let i = 1; i < a.length; i++) {
+          const ch = a[i];
+          if (ch === 's') s = true;
+          else if (ch === 'S') S = true;
+          else if (VAL.includes(ch)) { if (i === a.length - 1) k++; break; }
+        }
+      }
+    }
+    return s && !S;
+  };
+  /**
+   * 指令串裡的一個指令（可能是一條管線）：回傳 { code, intr, abort }。後面還有指令的話，ping、scp / sftp 的互動、ssh 的登入都要等它結束
+   * （另外打了指令就不等了：abort）。最後一個還在跑的（ping）：結束狀態等它結束的時候才記（ui/jobs.js）
+   */
+  async function runOne(text, more, seq) {
+    const ex = (app.jobExit ||= {});
+    delete ex[dev.id];
+    const w = shellWords(text), prog = String((w[0] === 'sudo' ? w[1] : w[0]) || '').replace(/^.*\//, '');
+    const t = (tap = { prog, code: null, quiet: prog === 'curl' && curlSilent(w) });
+    let r;
+    try { r = await run(text, true); } finally { if (tap === t) tap = null; }
+    while (more && (jobOf(app, dev.id) || interactive()) && app.listSeq[dev.id] === seq) await new Promise((ok) => setTimeout(ok, 80));
+    if (app.listSeq[dev.id] !== seq) return { abort: true };
+    const j = ex[dev.id], res = j ? { ...j } : { code: t.code != null ? t.code : r === false ? 1 : 0 };
+    if (!jobOf(app, dev.id)) (app.lastStatus ||= {})[dev.id] = res.code;
+    return res;
   }
 
   /**
@@ -596,10 +679,15 @@ export function buildTerminal(ctx, body) {
     if (xfer.active()) { const r = await xfer.input(line); draw(); if (r === false) return false; return; }
     // terraform apply 在等 yes / no
     if (dev.tf && (app.tfAsk || {})[dev.id]) { tfAnswer(app, dev, line, print); ctx.commit(false); draw(); return; }
-    if (!chained) print(PS() + ' ' + line, 'cmd');
-    // a && b：前一個做完再做下一個（前一個被 Ctrl+C 打斷，後面的就不做了）
-    if (!chained && /\s&&\s/.test(line)) { for (const part of line.split(/\s&&\s/)) if (part.trim() && (await run(part.trim(), true)) === false) break; return; }
-    if (!chained) { pipeAbort(app, dev.id, true); ((app.bashHist ||= {})[dev.id] ||= []).push(line); }
+    if (!chained) {
+      print(PS() + ' ' + line, 'cmd');
+      pipeAbort(app, dev.id, true);
+      ((app.bashHist ||= {})[dev.id] ||= []).push(line);
+      // a; b、a && b、a || b：一個一個照順序做，看前一個的結束狀態決定要不要做下一個（只有一個指令也走這裡，記下 $?）
+      const r = await runList(line);
+      draw();
+      return r;
+    }
     // a | b、a > 檔名、2>/dev/null（ui/term-pipe.js）：bash 先切管線與重新導向，再執行每一段
     if (!bare && !isEcnSysfs(line)) { const pl = splitPipeline(line); if (pl) { const r = await runPipe(pl); draw(); return r; } }
     const parts = line.trim().split(/\s+/);
@@ -665,10 +753,11 @@ export function buildTerminal(ctx, body) {
     }
     else if (XFER_CMDS.has(c)) {
       if ((await xfer.cmd(c, args, line)) === false) return stop();
-      // a && b：scp 還在問密碼、sftp / tftp / ftp 還在互動模式的時候，後面的等它結束才做
-      if (chained && xfer.active()) { draw(); await xfer.wait(); }
+      // a && b：scp 還在問密碼、sftp / tftp / ftp 還在互動模式的時候，後面的等它結束才做（runOne）
     }
     else if (c === 'clear') logs.length = 0;
+    else if (c === 'true' || c === ':') { /* 什麼都不做，結束狀態 0 */ }
+    else if (c === 'false') setCode(1);
     else if (WIN_CMD[c]) {
       print(`${cmd}: command not found`, 'warn');
       print('  ↳ 那是 Windows 的指令。這台是 Linux：' + WIN_CMD[c], 'hint');
@@ -1954,6 +2043,20 @@ export function buildTerminal(ctx, body) {
   }
 
   input.addEventListener('keydown', (e) => {
+    // ssh 還在本機問問題（要不要相信主機金鑰、密碼、金鑰的通關密語）：Ctrl+C 是送給本機 ssh 的 SIGINT，它直接結束 ——
+    // 還沒登入，什麼都沒送到對方；接在管線裡的話整條管線一起結束（後面的 wc 也不會印 0）
+    const r0 = remote();
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && r0 && r0.conn.proto === 'ssh' && !r0.sess && ['key', 'pass', 'phrase'].includes(r0.stage)) {
+      e.preventDefault();
+      // 問 yes/no 的時候字會顯示（打到一半的也在），終端機印出 ^C；問密碼的時候不顯示，只換一行
+      if (r0.stage === 'key') print(`${xfer.keys.hostPrompt(r0.ks)} ${input.value}^C`, 'cmd');
+      input.value = '';
+      if (pipeOf(app, dev.id)) pipeAbort(app, dev.id, true);
+      remoteClose(st(), r0.conn);
+      endRemote();
+      draw();
+      return;
+    }
     // Ctrl+C：停掉正在跑的指令（ping 印出統計；卡住的連線不再等）；沒有東西在跑就和 bash 一樣丟掉這一行。選了一段字的時候留給瀏覽器複製
     if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && !remote()) {
       const picked = String(window.getSelection ? window.getSelection() : '') || input.selectionStart !== input.selectionEnd;

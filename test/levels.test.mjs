@@ -14410,7 +14410,7 @@ console.log('\nbash 的管線與重新導向（ui/term-pipe.js）：GNU grep 3.1
   ok(run('grep -A1 x', d).join() === 'x1,b,--,x2,e,--,x3' && run('grep -n -B1 x', d).join() === '1-a,2:x1,--,5-d,6:x2,--,10-h,11:x3' && run('grep -C 1 -n x2', d).join() === '5-d,6:x2,7-e'
     && run('grep -1 x3', d).join() === 'h,x3' && run('grep -m1 x', d).join() === 'x1' && run('grep --context=1 x1', d).join() === 'a,x1,b',
     '-A / -B / -C（-NUM）：前後的行用「-」、比對到的用「:」，不相連的兩段中間是「--」；-m 次數');
-  ok(run('grep -Z x', d)[0] === "grep: invalid option -- 'Z'" && run('grep -A', d)[0] === "grep: option requires an argument -- 'A'" && run('grep -A z x', d)[0] === 'grep: z: invalid context length argument'
+  ok(run('grep -k x', d)[0] === "grep: invalid option -- 'k'" && run('grep -A', d)[0] === "grep: option requires an argument -- 'A'" && run('grep -A z x', d)[0] === 'grep: z: invalid context length argument'
     && run('grep', d).join('|') === "Usage: grep [OPTION]... PATTERNS [FILE]...|Try 'grep --help' for more information." && run('grep --bogus x', d)[0] === "grep: unrecognized option '--bogus'"
     && P.grepRegex('a\\(', {}).err === 'grep: Unmatched ( or \\(' && P.grepRegex('[ab', {}).err === 'grep: Unmatched [, [^, [:, [., or [=',
     'grep 的錯誤訊息：invalid option、option requires an argument、invalid context length argument、Usage、unrecognized option、Unmatched ( / [');
@@ -14469,6 +14469,44 @@ console.log('\nbash 的管線與重新導向（ui/term-pipe.js）：GNU grep 3.1
   const r = P.pipeFlush(app, 'pc', true);
   ok(saved[0].join() === 'default via 10.0.0.1' && saved[1] === 'other' && app.termLog.pc.map((l) => l.t).join() === 'ip: bad' && r.status === 0 && !P.pipeOf(app, 'pc'),
     '> 檔名：輸出寫進檔案、不上畫面；錯誤訊息（stderr）照樣在畫面上');
+}
+console.log('\nbash 的指令串（; && ||）與結束狀態（$?）、grep -l / -L / -Z / -s');
+{
+  const P = await import('../src/ui/term-pipe.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const L = (s) => { const r = P.splitList(s); return r && JSON.stringify([r.parts.map((p) => p.op + '|' + p.text), r.bad, r.open]); };
+  ok(P.splitList('ip addr') === null && P.splitList('ip addr | grep inet 2>&1') === null, '沒有 ; && || 的一行不是指令串（| 和 2>&1 的 & 不算）');
+  ok(L('echo one;echo two&&echo three || echo four') === JSON.stringify([['|echo one', ';|echo two', '&&|echo three', '|||echo four'], '', false]),
+    '; && || 不用空白隔開也認得，op 是前面的運算子');
+  ok(L('echo "a;b" && echo \'c && d\'') === JSON.stringify([['|echo "a;b"', '&&|echo \'c && d\''], '', false]), '引號裡的 ; 與 && 是字的一部分');
+  ok(L('echo a;') === JSON.stringify([['|echo a'], '', false]), '最後的 ; 可以有');
+  ok(JSON.parse(L('echo a ;; echo b'))[1] === ';;' && JSON.parse(L('; ls'))[1] === ';' && JSON.parse(L('a && && b'))[1] === '&&' && JSON.parse(L('|| b'))[1] === '||',
+    ';;、開頭的 ;、連著兩個 &&、開頭的 || 是語法錯誤（bash 抱怨的那個記號）');
+  ok(JSON.parse(L('echo a &&'))[2] === true && JSON.parse(L('echo a ||'))[2] === true, '最後是 && / ||：互動的 bash 等你接著打（open）');
+  const X = (prog, t, c) => P.exitOf(prog, t, c);
+  ok(X('curl', 'curl: (7) Failed to connect to 10.0.0.9 port 80 after 3 ms: Connection refused', 'bad') === 7 && X('curl', 'curl: (28) Connection timed out after 3002 milliseconds', 'bad') === 28,
+    'curl 的結束狀態就是 curl: (N) 的 N');
+  ok(X('nosuch', 'nosuch: command not found', 'warn') === 127 && X('ls', 'bash: syntax error near unexpected token \u0060;\'', 'bad') === 2, 'command not found 是 127、語法錯誤 2');
+  ok(X('ssh', 'ssh: connect to host 10.0.0.9 port 22: Connection refused', 'bad') === 255 && X('ssh', 'Host key verification failed.', 'bad') === 255
+    && X('ssh', 'vendor@10.1.99.11: Permission denied (publickey,keyboard-interactive,password).', 'bad') === 255, 'ssh 連不上、主機金鑰不對、驗證失敗都是 255');
+  ok(X('ping', 'ping: nosuch: Name or service not known', 'bad') === 2 && X('wget', 'Connecting to 10.0.0.9:80... failed: Connection refused.', 'bad') === 4
+    && X('wget', '2026-12-13 10:00:00 ERROR 404: Not Found.', 'bad') === 8 && X('dig', ';; connection timed out; no servers could be reached', 'bad') === 9,
+    'ping 的錯誤 2、wget 連不上 4、HTTP 錯誤 8、dig 問不到伺服器 9');
+  ok(X('ip', 'RTNETLINK answers: File exists', 'bad') === 2 && X('ip', 'Error: any valid prefix is expected rather than "x".', 'bad') === 1 && X('traceroute', 'traceroute: unknown host', 'bad') === 1,
+    'RTNETLINK answers 是 2、其他「程式: …」的錯誤是 1');
+  ok(X('curl', 'HTTP/1.1 404 Not Found', 'bad') === null && X('ip', '    RX errors 12', 'bad') === null && X('ping', '64 bytes from 10.0.0.1: icmp_seq=1 ttl=64 time=0.4 ms') === null,
+    '紅色的一般輸出（HTTP 404 的標頭、錯誤計數）看不出失敗：不算（curl 沒加 -f 收到 404 還是 0）');
+  const files = { 'a.txt': ['inet 10.0.0.1', 'x'], 'b.txt': ['nothing'] };
+  const env = { readFile: (n) => (files[n] ? { lines: files[n] } : { err: 'No such file or directory' }) };
+  const G = (w, lines = []) => { const g = P.pipeFilter(w, env); if (!g.ok) return 'ERR ' + g.err.join('|'); const r = g.run(lines.map((t) => ({ t, c: 'pre' })), true); return JSON.stringify([r.lines.map((l) => l.t), r.err, r.status, r.closed]); };
+  ok(G(['grep', '-l', 'inet', 'a.txt', 'b.txt']) === JSON.stringify([['a.txt'], [], 0, false]) && G(['grep', '-L', 'inet', 'a.txt', 'b.txt']) === JSON.stringify([['b.txt'], [], 0, false]),
+    'grep -l 列出有比對到的檔名、-L 列出沒比對到的（-L 有比對到任何一行就是 0，grep 3.5 之後）');
+  ok(G(['grep', '-l', 'x'], ['a', 'x', 'y']) === JSON.stringify([['(standard input)'], [], 0, true]), 'grep -l 讀管線：印 (standard input)，找到就結束（前面的程式收到 SIGPIPE）');
+  ok(G(['grep', '-lZ', 'inet', 'a.txt', 'b.txt']) === JSON.stringify([['a.txt'], [], 0, false]) && G(['grep', '-HZ', 'inet', 'a.txt']) === JSON.stringify([['a.txtinet 10.0.0.1'], [], 0, false]),
+    'grep -Z：檔名後面是 NUL（終端機上看不到，和後面的字黏在一起）');
+  ok(G(['grep', '-s', 'inet', 'nope.txt', 'a.txt']) === JSON.stringify([['a.txt:inet 10.0.0.1'], [], 2, false]), 'grep -s：打不開的檔案不印錯誤，結束狀態照樣是 2');
+  ok(/^ERR grep: invalid option -- 'k'\|Usage: grep/.test(G(['grep', '-k', 'x'])) && G(['grep', '-a', '-I', '-U', 'inet', 'a.txt']) === JSON.stringify([['inet 10.0.0.1'], [], 0, false]),
+    'grep 沒有的選項（-k）是 invalid option；-a / -I / -U 只跟二進位檔有關，文字檔照常');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

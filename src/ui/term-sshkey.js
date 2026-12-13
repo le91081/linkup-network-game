@@ -1,13 +1,13 @@
 // 主機終端機的 SSH 金鑰：ssh-keygen、ssh-copy-id，以及 ssh / scp / sftp 共用的兩段流程 ——
 // 「確認對方的主機金鑰（known_hosts）」和「公開金鑰驗證（不行才問密碼）」。照 Ubuntu 24.04 的 OpenSSH 9.6。
 // 引擎在 engine/sshkeys.js（金鑰、指紋、對方裝了哪些公鑰）和 engine/remote.js（remoteKeyOffer / remoteKeyLogin）
-import { fmtIp, parseIp } from '../engine/ip.js';
+import { parseIp } from '../engine/ip.js';
 import { parseIp6 } from '../engine/ip6.js';
 import { connErrno, CONN_ERR, resolveAll } from '../engine/sim.js';
 import { addrText, gaiText, nextNote } from './term-addrs.js';
 import { remoteLogin, remoteClose, remoteKeyOffer, remoteKeyLogin, remoteInstallKeys, sshMethods } from '../engine/remote.js';
 import { homeFiles, sshOpen, isBuiltin } from '../engine/hostxfer.js';
-import { KEYGEN_TYPES, keygenSpec, sshKeygen, sshRekey, sshIdentities, keyOfFile, keyLabel, fpSha256, fpMd5, randomart, pubLine } from '../engine/sshkeys.js';
+import { KEYGEN_TYPES, keygenSpec, sshKeygen, sshRekey, sshIdentities, keyOfFile, keyLabel, fpSha256, fpMd5, randomart, pubLine, hostKey } from '../engine/sshkeys.js';
 
 const ME = '/usr/bin/ssh-copy-id';
 const KEYGEN_USAGE = [
@@ -85,8 +85,14 @@ export function sshKeyTool(env, t) {
   const abs = (key) => `${HOME}/${key}`;
   /** shell 會先把 ~ 換成家目錄，程式看到的（和印出來的）是完整的路徑 */
   const tilde = (p) => String(p).replace(/^~(?=\/|$)/, HOME);
-  /** 這台電腦的 known_hosts：{ IP: 指紋 } */
+  /**
+   * 這台電腦的 known_hosts：{ 名稱: 指紋 }。OpenSSH 9.6 記的是打的那個名稱（小寫）：ssh admin@sw1 記 sw1，ssh admin@10.1.99.11 記 10.1.99.11 ——
+   * CheckHostIP 從 8.5 起預設是 no，不會另外記 IP；同一台設備用名稱和用 IP 連，是兩筆紀錄（第二次照樣會問）
+   */
   const known = () => ((app.knownHosts ||= {})[dev().id] ||= {});
+  const nameOf = (S) => String(S.host || S.ip).toLowerCase();
+  /** 這個指紋是哪一種金鑰：網路設備的主機金鑰是 RSA，Linux 的伺服器是 ED25519 */
+  const keyType = (fp) => { const o = Object.values(st().devices).find((x) => hostKey(x) === fp); return o && o.mgmt ? 'RSA' : 'ED25519'; };
   /** ~/.ssh 這個目錄有沒有東西（第一次用 ssh / ssh-keygen 的時候才會建立） */
   const sshDir = () => Object.keys(dev().home || {}).some((k) => k.startsWith('.ssh/')) || Object.keys(known()).length > 0 || Object.keys(dev().homeDirs || {}).some((k) => k === '.ssh' || k.startsWith('.ssh/'));
   const dbg = (S, text) => { if (S.auth && S.auth.verbose) print('debug1: ' + text, 'dim'); };
@@ -100,32 +106,41 @@ export function sshKeyTool(env, t) {
    *   'changed' 和上次記的不一樣；'refused' StrictHostKeyChecking=yes 而且沒見過 —— 訊息都印了，連線要由呼叫的人關掉
    */
   function hostCheck(S) {
-    const k = known(), strict = (S.auth && S.auth.strict) || 'ask';
-    if (k[S.ip] && k[S.ip] === S.key) return 'ok';
-    if (k[S.ip]) {
+    const k = known(), strict = (S.auth && S.auth.strict) || 'ask', name = nameOf(S);
+    if (k[name] && k[name] === S.key) return 'ok';
+    if (k[name]) {
       ['@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@', '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @', '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@',
         'IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!', 'Someone could be eavesdropping on you right now (man-in-the-middle attack)!', 'It is also possible that a host key has just been changed.',
         `The fingerprint for the ${S.ktype} key sent by the remote host is`, `${S.key}.`, 'Please contact your system administrator.',
-        `Add correct host key in ${HOME}/.ssh/known_hosts to get rid of this message.`, `Offending ${S.ktype} key in ${HOME}/.ssh/known_hosts:${Object.keys(k).indexOf(S.ip) + 1}`,
-        '  remove with:', `  ssh-keygen -f '${HOME}/.ssh/known_hosts' -R '${S.ip}'`,
-        `Host key for ${S.ip} has changed and you have requested strict checking.`, 'Host key verification failed.'].forEach((l) => print(l, 'bad'));
+        `Add correct host key in ${HOME}/.ssh/known_hosts to get rid of this message.`, `Offending ${S.ktype} key in ${HOME}/.ssh/known_hosts:${Object.keys(k).indexOf(name) + 1}`,
+        // 「remove with:」那兩行是 Debian / Ubuntu 的修補加的（上游的 OpenSSH 沒有）
+        '  remove with:', `  ssh-keygen -f '${HOME}/.ssh/known_hosts' -R '${name}'`,
+        `Host key for ${name} has changed and you have requested strict checking.`, 'Host key verification failed.'].forEach((l) => print(l, 'bad'));
       return 'changed';
     }
     if (strict === 'yes') {
-      print(`No ${S.ktype} host key is known for ${S.host} and you have requested strict checking.`, 'bad');
+      print(`No ${S.ktype} host key is known for ${name} and you have requested strict checking.`, 'bad');
       print('Host key verification failed.', 'bad');
       return 'refused';
     }
     if (strict !== 'ask') { remember(S); return 'ok'; }
-    print(`The authenticity of host '${S.host} (${S.ip})' can't be established.`);
+    print(`The authenticity of host '${name} (${S.ip})' can't be established.`);
     print(`${S.ktype} key fingerprint is ${S.key}.`);
-    print('This key is not known by any other names.');
+    // 同一把金鑰已經用別的名稱記過了（先用 IP 連過、這次用名稱）：列出是 known_hosts 的第幾行；名稱是雜湊過的，印 [hashed name]（最多 8 個）
+    const other = Object.keys(k).map((n, i) => ({ n, i })).filter((x) => x.n !== name && k[x.n] === S.key);
+    if (!other.length) print('This key is not known by any other names.');
+    else {
+      print('This host key is known by the following other names/addresses:');
+      for (const x of other.slice(0, 8)) print(`    ~/.ssh/known_hosts:${x.i + 1}: [hashed name]`);
+      if (other.length > 8) print(`    (${other.length - 8} additional names omitted)`);
+    }
     // 「Are you sure …?」是提示字元本身：回答打在同一行（hostPrompt）
     return 'ask';
   }
   function remember(S) {
-    known()[S.ip] = S.key;
-    print(`Warning: Permanently added '${S.host}' (${S.ktype}) to the list of known hosts.`, 'dim');
+    const name = nameOf(S);
+    known()[name] = S.key;
+    print(`Warning: Permanently added '${name}' (${S.ktype}) to the list of known hosts.`, 'dim');
   }
   /** 使用者對「要不要繼續連」的回答：'ok'、'no'（已經印了 Host key verification failed.）、'again'（看不懂，再問一次） */
   function hostAnswer(S, line) {
@@ -265,18 +280,28 @@ export function sshKeyTool(env, t) {
     const d = dev(), s = st();
     if (o.R != null) {
       // 把一台主機的金鑰紀錄刪掉（設備換過、金鑰重新產生過之後）
-      const k = known(), r0 = env.resolve(o.R), ip = k[o.R] ? o.R : r0.ok ? fmtIp(r0.ip) : o.R;
+      const k = known(), name = String(o.R).toLowerCase();
       if (!o.R) { print('ssh-keygen: option requires an argument -- R', 'bad'); return; }
-      if (!k[ip]) { print(`Host ${o.R} not found in ${HOME}/.ssh/known_hosts`, 'dim'); return; }
-      print(`# Host ${o.R} found: line ${Object.keys(k).indexOf(ip) + 1}`);
-      delete k[ip];
+      if (!k[name]) {
+        print(`Host ${o.R} not found in ${HOME}/.ssh/known_hosts`, 'dim');
+        // 同一台設備可能是用別的名稱記的（用名稱連的就記名稱，不會記 IP）
+        const r0 = env.resolve(o.R), alt = Object.keys(k).filter((n) => { const r1 = env.resolve(n); return r0.ok && r1.ok && r1.ip === r0.ip; });
+        if (alt.length) hint(`known_hosts 記的是連線時打的名稱：這台是用「${alt.join('」、「')}」記的，要刪就 ssh-keygen -R ${alt[0]}`);
+        return;
+      }
+      print(`# Host ${o.R} found: line ${Object.keys(k).indexOf(name) + 1}`);
+      delete k[name];
       print(`${HOME}/.ssh/known_hosts updated.`);
       print(`Original contents retained as ${HOME}/.ssh/known_hosts.old`);
       return;
     }
     if (o.F != null) {
-      const k = known(), r0 = env.resolve(o.F), ip = k[o.F] ? o.F : r0.ok ? fmtIp(r0.ip) : o.F;
-      if (k[ip]) { print(`# Host ${o.F} found: line ${Object.keys(k).indexOf(ip) + 1}`); print(`${o.F} ${o.l ? k[ip] : '（known_hosts 裡的主機名稱是雜湊過的；加 -l 看指紋）'}`, o.l ? undefined : 'dim'); }
+      // 找到的話：「# Host 名稱 found: line N 」（最後有一個空白）接著那一行的原文（雜湊過的）；-l 印「名稱 種類 指紋」。找不到什麼都不印
+      const k = known(), name = String(o.F).toLowerCase();
+      if (k[name]) {
+        print(`# Host ${o.F} found: line ${Object.keys(k).indexOf(name) + 1} `, 'pre');
+        print(o.l ? `${o.F} ${keyType(k[name])} ${k[name]}` : t.knownLine(name), 'pre');
+      } else if (env.exit) env.exit(1);
       return;
     }
     if (o.l || o.y || o.p) {
@@ -419,7 +444,7 @@ export function sshKeyTool(env, t) {
     env.commit();
     const hk = c.open ? 'ok' : hostCheck(x);
     if (hk === 'ask') { x.stage = 'key'; return x; }
-    if (hk !== 'ok') { remoteClose(st(), x.conn); env.commit(); if (hk === 'changed') hint(`${ip} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${ip} 把舊的紀錄刪掉再連一次`); end(x); return x; }
+    if (hk !== 'ok') { remoteClose(st(), x.conn); env.commit(); if (hk === 'changed') hint(`${host} 現在是另一台設備在回應（金鑰和上次不一樣）。確定是設備換過的話，輸入 ssh-keygen -R ${host.toLowerCase()} 把舊的紀錄刪掉再連一次`); end(x); return x; }
     filter(x);
     return x;
   }
@@ -466,7 +491,7 @@ export function sshKeyTool(env, t) {
     if (c.open) { install(x); return; }
     after(x, auth(x));
   }
-  const askPass = (x) => { x.stage = 'pass'; print(`${x.user}@${x.host}'s password:`); };
+  const askPass = (x) => { x.stage = 'pass'; print(`${x.user}@${String(x.host).toLowerCase()}'s password:`); };
   function after(x, k) {
     if (k === 'ok') install(x);
     else if (k === 'phrase') x.stage = 'phrase';
