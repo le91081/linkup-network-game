@@ -41,8 +41,12 @@ test('Jumbo Frame：ping -M do -s 找出 MTU、giants、2960 要存檔重新開�
   await tab(page, '終端機');
   let o = await outOf(page, 'ping -M do -s 1472 10.0.50.20');
   expect(o).toContain('1480 bytes from 10.0.50.20: icmp_seq=1 ttl=64');
-  o = await outOf(page, 'ping -c 1 -M do -s 8972 10.0.50.20');
-  expect(o).toContain('1 packets transmitted, 0 received, 100% packet loss');
+  // 被當成 giant 默默丟掉：沒有回覆，-c 1 送完了再等 -W（1 秒）才印統計
+  const out = page.locator('#panel .term-out'), before = (await out.innerText()).length;
+  await typeCmd(page, 'ping -c 1 -W 1 -M do -s 8972 10.0.50.20');
+  await page.evaluate(() => window.linkup.tick(1));
+  await expect(out).toContainText('1 packets transmitted, 0 received, 100% packet loss');
+  o = (await out.innerText()).slice(before);
   expect(o).toContain('giant');
   o = await outOf(page, 'ping -M do -s 9000 10.0.50.20');
   expect(o).toContain('ping: local error: message too long, mtu=9000');

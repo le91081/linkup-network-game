@@ -687,7 +687,8 @@ test('IPv6 的業者骨幹：traceroute6 過了業者的閘道還有幾站（3ff
   await typeCmd(page, 'clear', 'ping -c 1 -t 3 2606:2800:220:1:248:1893:25c8:1946');
   await expect(out(page)).toContainText(/From 3fff:[0-9a-f:]+ icmp_seq=1 Time exceeded: Hop limit/);
   await expect(out(page)).toContainText('那一站回了 Time Exceeded');
-  await typeCmd(page, 'clear', 'ping -c 1 -t 5 2606:2800:220:1:248:1893:25c8:1946');
+  // 沒有回覆：-c 1 送完了再等 -W（1 秒）才印統計
+  await typeCmd(page, 'clear', 'ping -c 1 -W 1 -t 5 2606:2800:220:1:248:1893:25c8:1946');
   await tick(page, 2);
   await expect(out(page)).toContainText('沒有收到那一站的 Time Exceeded');
   await expect(out(page)).not.toContainText('From 3fff');
@@ -1157,7 +1158,8 @@ test('ICMP 的錯誤訊息：往 Null0 的封包 IOS 回 host unreachable（!H�
   expect(await scan(page, '#panel', 'R1・CLI（interface Null0）')).toEqual([]);
   // 默默丟掉：ping 沒有 From …，只有逾時
   await pick(page, 'pc1', '終端機');
-  await typeCmd(page, 'clear', 'ping -c 1 10.9.9.9');
+  await typeCmd(page, 'clear', 'ping -c 1 -W 1 10.9.9.9');
+  await tick(page, 1);
   await expect(out(page)).toContainText('R1 的 Null0 設了 no ip unreachables：不回 ICMP Destination Unreachable，PC-1 什麼都收不到，只能等到逾時');
   await expect(out(page)).toContainText('1 packets transmitted, 0 received, 100% packet loss');
   await expect(out(page)).not.toContainText('Destination Host Unreachable');
@@ -1165,7 +1167,9 @@ test('ICMP 的錯誤訊息：往 Null0 的封包 IOS 回 host unreachable（!H�
   // ── Nexus：介面預設不回 ICMP unreachable ──
   await open(page, 'l11');
   await pick(page, 'web-1', '終端機');
-  await typeCmd(page, 'ping -c 1 10.9.9.9');
+  await typeCmd(page, 'ping -c 1 -W 1 10.9.9.9');
+  await tick(page, 1);
+  await expect(out(page)).toContainText('1 packets transmitted, 0 received, 100% packet loss');
   await expect(out(page)).toContainText('Core 的 Vlan100 沒有設 ip unreachables（NX-OS 的介面預設不回這種 ICMP 錯誤訊息）：不回 ICMP Destination Unreachable，web-1 什麼都收不到，只能等到逾時');
   await expect(out(page)).not.toContainText('From 10.10.100.1');
   // traceroute 不受影響（Time Exceeded 照樣回）
@@ -2542,4 +2546,42 @@ test('ip neigh 列出問不到的位址：還在問 ARP 是 INCOMPLETE，問了�
   await typeCmd(page, 'clear', 'sudo ip neigh flush all', 'ip neigh');
   await expect(lines.filter({ hasText: /FAILED|INCOMPLETE/ })).toHaveCount(0);
   expect(await scan(page, '#panel', 'ip neigh・INCOMPLETE / FAILED')).toEqual([]);
+});
+
+test('ping 的選項照 iputils：-c2、寫在目的地後面的 -qc2；沒有回覆的時候 -c 送完了再等 10 秒（-W）；-c 1 -w 5 一直送到期限；不認得的選項印 usage、結束狀態 2', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l05');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out > *');
+  await typeCmd(page, 'ping -c2 8.8.8.8');
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: /^2 packets transmitted, 2 received, 0% packet loss, time 1003ms$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'ping 8.8.8.8 -qc2');
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: /^2 packets transmitted, 2 received/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /icmp_seq=/ })).toHaveCount(0);
+  // NAT 關掉：封包默默不見，沒有任何錯誤訊息
+  await page.evaluate(() => { const a = window.linkup; a.state.devices.rt.ifaces[0].nat = false; a.changed(); a.settleNow(); });
+  await typeCmd(page, 'clear', 'ping -c 2 8.8.8.8; echo "rc=$?"');
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: '-c 2 都送出去了，一個回覆都還沒收到：ping 再等 10 秒（-W 可以改）才印統計' })).toHaveCount(1);
+  await tick(page, 9);
+  await expect(lines.filter({ hasText: /packets transmitted/ })).toHaveCount(0);
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: /^2 packets transmitted, 0 received, 100% packet loss, time 1003ms$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=1');
+  await typeCmd(page, 'clear', 'ping -c 1 -w 5 8.8.8.8; echo "rc=$?"');
+  await tick(page, 5);
+  await expect(lines.filter({ hasText: /^5 packets transmitted, 0 received, 100% packet loss, time 4006ms$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=1');
+  await typeCmd(page, 'clear', 'ping -z 8.8.8.8; echo "rc=$?"');
+  await expect(lines.filter({ hasText: "ping: invalid option -- 'z'" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^For more details see ping\(8\)\.$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=2');
+  await typeCmd(page, 'clear', 'ping -c 0 8.8.8.8; echo "rc=$?"', 'ping -i 0.001 8.8.8.8; echo "rc=$?"', 'ping; echo "rc=$?"');
+  await expect(lines.filter({ hasText: "ping: invalid argument: '0': out of range: 1 <= value <= 9223372036854775807" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'ping: cannot flood, minimal interval for user must be >= 2 ms, use -i 0.002 (or higher)' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'ping: usage error: Destination address required' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=\d$/ })).toHaveText(['rc=1', 'rc=2', 'rc=1']);
+  expect(await scan(page, '#panel', 'ping・iputils 的選項')).toEqual([]);
 });

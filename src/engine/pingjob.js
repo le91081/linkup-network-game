@@ -24,12 +24,13 @@ export const PING6_ERR = {
  *   df     -M do
  *   count  -c（沒有給就一直送）
  *   every  -i（幾秒送一個，預設 1）
- *   limit  -w（幾秒之後不管送了幾個都結束）
+ *   limit  -w（幾秒之後不管送了幾個都結束；有 -w 的時候 -c 是「收到幾個回覆」，不夠就繼續送）
+ *   linger -W（-c 送完了、一個回覆都還沒收到的時候再等幾秒，預設 10；0 是一直等）
  *   quiet  -q（只印最後的統計）
  *   ttl    -t（送出去的 TTL / Hop Limit；路上用完的話，那一站回 Time Exceeded）
  */
 export function pingStart(state, devId, spec) {
-  return { dev: devId, ...spec, size: spec.size ?? 56, every: Math.max(0.2, spec.every || 1), t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null, nq: null, pipe: -1 };
+  return { dev: devId, ...spec, size: spec.size ?? 56, every: Math.max(0.002, spec.every || 1), linger: spec.linger ?? 10, t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null, nq: null, pipe: -1, lingerAt: null };
 }
 
 export { NEIGH_FAIL };
@@ -64,22 +65,32 @@ export function pingFlush(state, job) {
 export function pingDue(state, job) {
   const el = (state.clock || 0) - job.t0;
   let n = Math.floor(el / job.every + 1e-9) + 1;
-  if (job.count) n = Math.min(n, job.count);
+  if (job.count && !job.limit) n = Math.min(n, job.count);
+  if (job.limit) n = Math.min(n, Math.ceil(job.limit / job.every - 1e-9)); // -w 5：期限那一刻就結束，第 5 秒不會再送一個 // 有 -w 的時候 -c 是要收到幾個回覆：不夠就繼續送，直到期限
   return Math.max(0, n - job.sent);
 }
 
 /**
- * 該結束了嗎（iputils 的 main_loop）：-c 送滿了而且每一個都有了結果（回覆或錯誤；還在等鄰居的那幾個要等它們）、-w 的期限到了，
- * 或是有 -w 的時候收到了錯誤（deadline && nerrors：不等期限，馬上結束）
+ * 該結束了嗎（iputils 的 main_loop）：收到的回覆加上錯誤到了 -c 的個數（還在等鄰居的那幾個要等它們）、有 -w 的時候收到了錯誤
+ * （deadline && nerrors：不等期限，馬上結束）、-w 的期限到了，或是 -c 送完了、等回覆的時間也過了（schedule_exit）
  */
-export const pingOver = (state, job) => (!!job.limit && job.errs > 0) || (!!job.count && job.sent >= job.count && !job.nq) || (!!job.limit && (state.clock || 0) - job.t0 >= job.limit && job.sent > 0);
+export const pingOver = (state, job) => {
+  const now = state.clock || 0;
+  if (job.limit && job.errs > 0) return true;
+  if (job.count && job.got + job.errs >= job.count) return true;
+  if (job.limit && now - job.t0 >= job.limit && job.sent > 0) return true;
+  return job.lingerAt != null && now >= job.lingerAt - 1e-9;
+};
+
+/** ping 的結束狀態（finish() 的回傳值）：一個回覆都沒有收到，或是有 -w 的時候收到的不到 -c 個，是 1 */
+export const pingExit = (job) => (!job.got || (job.limit && job.count && job.got < job.count) ? 1 : 0);
 
 /**
  * 送一個封包。回傳 { res, lines, fatal }：
  * lines 是要印在終端機上的（{ t, c }）；fatal 是第一個封包就送不出去（ping 直接結束，不印統計）
  */
 export function pingStep(state, job) {
-  const d = state.devices[job.dev], lines = [], n = job.sent + 1, ts = sendAt(job, n);
+  const d = state.devices[job.dev], lines = [], n = job.sent + 1, ts = sendAt(job, n), gotBefore = job.got, tmax = job.rtts.length ? Math.max(...job.rtts) : 0;
   const put = (t, c) => { if (!job.quiet) lines.push({ t, c }); };
   const v6 = job.fam === 6;
   // 上一輪等鄰居的封包在這個封包送出之前就放棄了：先印（剛好同一刻的話，這一個已經送出去了 —— pipe 多算一個）
@@ -117,7 +128,7 @@ export function pingStep(state, job) {
     const bytes = job.size + (v6 ? 62 : 42);
     let ms = rttSamples(state, res, ((n - 1) % 8) + 1, bytes).pop();
     if (!v6 && n === 1) ms += res.hops.filter((x) => x.wave).length * 0.5; // 第一個封包要先等 ARP 的回答，所以比較慢
-    const from = v6 ? addr : job.name !== addr ? `${job.name} (${addr})` : addr;
+    const from = v6 ? addr : !job.numeric && job.name !== addr ? `${job.name} (${addr})` : addr; // -n：只印位址
     // 還在問鄰居的時候對方出現了（剛接上線、剛設好位址）：排隊的封包這時才一起送出去，回覆的時間把排隊等的那幾秒算進去
     if (job.nq) {
       for (const k of job.nq.seqs) {
@@ -151,6 +162,12 @@ export function pingStep(state, job) {
   if (why && why !== job.why) put('  ↳ ' + why, 'hint');
   job.why = why;
   if (tell) put(tell, 'hint');
+  if (job.count && !job.limit && n === job.count) {
+    job.lingerAt = ts + (gotBefore ? Math.max((2 * tmax) / 1000, job.every) : job.linger > 0 ? job.linger : Infinity);
+    if (!gotBefore && job.got + job.errs < job.count && !job.nq) put(job.linger > 0
+      ? `  ↳ -c ${job.count} 都送出去了，一個回覆都還沒收到：ping 再等 ${+job.linger.toFixed(3)} 秒（-W 可以改）才印統計 —— 真的 ping 也是這樣`
+      : '  ↳ -W 0：一個回覆都還沒收到的時候不設等待的期限，ping 會一直等下去（按 Ctrl+C 結束）', 'hint');
+  }
   return { res, lines };
 }
 

@@ -552,6 +552,7 @@ export const isNote = (t, c) => c === 'hint' || /^\s*↳/.test(t) || /^（.*）$
  */
 export function isErrLine(prog, t, c) {
   const s = String(t ?? '');
+  if (/\bstderr\b/.test(c || '')) return true; // 程式自己標了寫到 stderr（ping 的 usage）
   if (prog === 'wget') return !/\bstdout\b/.test(c || ''); // -O - 的內容印的時候標了 stdout
   if (prog === 'nc' || prog === 'netcat' || prog === 'ncat') return true;
   if (prog === 'curl' && /^[*<>{}] |^[*<>]$/.test(s)) return true;

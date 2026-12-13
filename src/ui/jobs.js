@@ -1,12 +1,11 @@
 // 終端機裡還在跑的指令：ping，以及 connect() 還卡著的 TCP 連線（nc / telnet / curl / ssh / iperf3）。
 // 指令是那台電腦上的行程，不是畫面的一部分：選了別台設備、切到別的分頁它照樣在跑，輸出寫進那台電腦的終端機紀錄，回來就看得到。
 // 模擬時間每前進一次（main.js 的 tick）就補送這段時間該送的封包。
-import { pingDue, pingEnd, pingFlush, pingOver, pingStep } from '../engine/pingjob.js';
+import { pingDue, pingEnd, pingExit, pingFlush, pingOver, pingStep } from '../engine/pingjob.js';
 import { connDue, connOver, connStep } from '../engine/connjob.js';
 import { pipeAbort, pipeFlush, pipeOf, pipeTake, setExit } from './term-pipe.js';
 
 /** ping 的結束狀態（iputils）：一個回應都沒有是 1；-c 與 -w 都給了、期限到了還收不滿 -c 個也是 1；其他是 0 */
-const pingCode = (job) => (!job.got || (job.limit && job.count && job.got < job.count) ? 1 : 0);
 
 const MAX_STEP = 20;   // 時間一次跳很多秒（+30 秒、設備重新開機）：最多補這麼多個，其餘的不送
 const MAX_LINES = 3000; // 終端機的紀錄留這麼多行，更舊的捨棄（真的終端機的捲動緩衝區也有上限）
@@ -52,7 +51,8 @@ export function jobsTick(app) {
     // 電腦不見了、關機了：行程跟著沒了，不會印統計
     if (!d || !app.termLog[id] || (app.state.down || {})[id]) { delete jobs[id]; pipeAbort(app, id, true); continue; }
     if (job.kind === 'conn') { connTick(app, id, job); continue; }
-    const due = pingDue(app.state, job), n = Math.min(due, MAX_STEP);
+    // 間隔很短（-i 0.05）：一秒要送好幾十個，每一次最多補送兩秒份（至多 200 個）
+    const due = pingDue(app.state, job), n = Math.min(due, Math.max(MAX_STEP, Math.min(200, Math.ceil(2 / job.every))));
     if (due > n) job.t0 += (due - n) * job.every;
     for (let k = 0; k < n; k++) {
       put(app, id, pingStep(app.state, job).lines);
@@ -66,7 +66,7 @@ export function jobsTick(app) {
     }
     if (jobs[id] !== job) continue;
     put(app, id, pingFlush(app.state, job).lines); // 等鄰居的那幾個到期了（這段時間沒有新的封包要送）
-    if (pingOver(app.state, job)) { put(app, id, pingEnd(job)); delete jobs[id]; setExit(app, id, pingCode(job)); pipeFlush(app, id, true); }
+    if (pingOver(app.state, job)) { put(app, id, pingEnd(job)); delete jobs[id]; setExit(app, id, pingExit(job)); pipeFlush(app, id, true); }
   }
 }
 
@@ -96,6 +96,6 @@ export function jobStop(app, id) {
   put(app, id, [{ t: '^C' }, ...pingEnd(job)]);
   delete app.jobs[id];
   // ping 自己接住 SIGINT、印完統計正常結束（有收到回應是 0）：bash 看它不是被訊號殺掉的，指令串會繼續做下去
-  setExit(app, id, pingCode(job));
+  setExit(app, id, pingExit(job));
   return true;
 }

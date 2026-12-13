@@ -9878,7 +9878,7 @@ console.log('\n持續的 ping');
   // -w 3：期限到了就結束；-i 0.5：一秒兩個
   const w3 = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', limit: 3, every: 0.5 });
   pingStep(s, w3); advance(s, 3);
-  if (pingDue(s, w3) !== 6) fail('-i 0.5 過了三秒應該欠 6 個，實際 ' + pingDue(s, w3));
+  if (pingDue(s, w3) !== 5) fail('-i 0.5 -w 3：三秒內一共送 6 個（第 3 秒那一刻期限到了，不會再送），應該欠 5 個，實際 ' + pingDue(s, w3));
   for (let k = pingDue(s, w3); k > 0; k--) pingStep(s, w3);
   if (!pingOver(s, w3)) fail('-w 3 的期限到了卻沒有結束'); else console.log('  ✔ -w 的期限、-i 的間隔');
   // 沒有預設閘道：第一個封包就送不出去，ping 直接結束
@@ -14681,6 +14681,94 @@ console.log('\nip neigh 的 INCOMPLETE / FAILED（Linux）：問了沒有人回�
   ok(!arpFailRows(s, pc).length && !arpRows(s, pc).length, 'ip neigh flush all：問不到的項目也一起清掉');
   const r1 = s.devices.r1 || Object.values(s.devices).find((d) => d.kind !== 'host' && d.ifaces.some((i) => i.rt && i.rt.ip != null));
   ok(!r1 || !arpFailRows(s, r1).length, '網路設備不記 INCOMPLETE / FAILED（IOS 的 Incomplete 另外處理）');
+}
+
+console.log('\nping 的選項照 iputils 20240117 的 getopt：-c4、-qc3、寫在目的地後面；寫錯的訊息與結束狀態；-W、-i 的小數');
+{
+  const { parsePing } = await import('../src/ui/term-ping.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const p = (str) => parsePing(str.split(' ').filter(Boolean));
+  let r = p('-c4 8.8.8.8');
+  ok(r.o.count === 4 && r.target === '8.8.8.8', '-c4：值直接接在選項後面');
+  r = p('8.8.8.8 -qc3');
+  ok(r.o.quiet && r.o.count === 3 && r.target === '8.8.8.8', '-qc3 寫在目的地後面：getopt 照樣當選項');
+  r = p('-c 0 8.8.8.8');
+  ok(r.fail.code === 1 && r.fail.lines[0] === "ping: invalid argument: '0': out of range: 1 <= value <= 9223372036854775807", '-c 0：超出範圍，結束狀態 1');
+  r = p('-c abc 8.8.8.8');
+  ok(r.fail.code === 1 && r.fail.lines.length === 1 && r.fail.lines[0] === "ping: invalid argument: 'abc'", '-c abc：invalid argument（不是數字就沒有 out of range）');
+  r = p('-w -1 8.8.8.8');
+  ok(r.fail.code === 1 && r.fail.lines[0] === "ping: invalid argument: '-1': out of range: 0 <= value <= 2147483647", '-w -1：0 到 INT_MAX');
+  r = p('-z 8.8.8.8');
+  ok(r.fail.code === 2 && r.fail.lines[0] === "ping: invalid option -- 'z'" && r.fail.lines[2] === 'Usage' && r.fail.lines.at(-1) === 'For more details see ping(8).', '不認得的選項：invalid option 加上 usage，結束狀態 2');
+  r = p('--help');
+  ok(r.fail.code === 2 && r.fail.lines[0] === "ping: invalid option -- '-'", '--help 也不認得（ping 只有短選項）');
+  r = p('-h');
+  ok(r.fail.code === 2 && r.fail.lines[0] === '' && r.fail.lines[1] === 'Usage', '-h：只印 usage，結束狀態一樣是 2');
+  r = p('8.8.8.8 -c');
+  ok(r.fail.code === 2 && r.fail.lines[0] === "ping: option requires an argument -- 'c'", '-c 後面沒有值：option requires an argument');
+  r = p('-W 0.5 -i 0.2 8.8.8.8');
+  ok(r.o.linger === 0.5 && r.o.every === 0.2 && !r.warn.length, '-W、-i 可以有小數');
+  r = p('-W 2s 8.8.8.8');
+  ok(r.o.linger === 2 && r.warn[0] === 'ping: option argument contains garbage: s' && r.warn[1] === 'ping: this will become fatal error in the future' && !r.fail, '-W 2s：後面多了字只是警告，照樣用 2');
+  r = p('-W -1 8.8.8.8');
+  ok(r.fail.code === 2 && r.fail.lines[0] === 'ping: bad linger time: -1', '-W -1：bad linger time，結束狀態 2');
+  r = p('-i inf 8.8.8.8');
+  ok(r.fail.code === 2 && r.fail.lines[0] === 'ping: bad timing interval: inf: Numerical result out of range', '-i inf：Numerical result out of range');
+  r = p('-w 0 -c 3 10.0.0.1 8.8.8.8');
+  ok(r.o.deadline === 0 && r.target === '8.8.8.8' && r.ops.length === 2, '-w 0 是沒有期限；好幾個位址的時候最後一個才是目的地');
+  r = p('-V -z');
+  ok(r.version && !r.fail, '-V：印版本就結束（後面的選項不看）');
+  r = p('-M maybe 1.1.1.1');
+  ok(r.fail.code === 2 && r.fail.lines[0] === 'ping: invalid -M argument: maybe', '-M 只能是 do / dont / want / probe');
+  r = p('-n -D -O 1.1.1.1');
+  ok(r.o.numeric && r.ignored.join('') === 'DO' && r.target === '1.1.1.1', '-n 不反查名稱；-D、-O 認得但沒有模擬');
+  r = p('-- -c 3');
+  ok(r.target === '3' && r.ops[0] === '-c' && r.o.count === null, '-- 之後都是位址');
+  r = p('-c 3');
+  ok(!r.fail && r.target === '', '沒有目的地：交給 ping 印 usage error');
+}
+
+console.log('\nping 什麼時候結束（iputils 的 schedule_exit）：-c 送完了一個回覆都沒有就再等 -W（預設 10 秒）、收過回覆就等兩倍最慢的時間（至少一個間隔）；-w 與 -c 一起的時候 -c 是要收到幾個回覆');
+{
+  const { pingStart, pingStep, pingDue, pingOver, pingEnd, pingExit } = await import('../src/engine/pingjob.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l05');
+  const s = lv.setup(); lv.solve(s); recompute(s);
+  const dst = parseIp('8.8.8.8'), nat = (on) => { s.devices.rt.ifaces[0].nat = on; recompute(s); };
+  const run = (job, secs) => { for (let k = 0; k < secs; k++) { advance(s, 1); for (let n = pingDue(s, job); n > 0; n--) pingStep(s, job); } };
+  nat(false);
+  const a = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', count: 3 });
+  pingStep(s, a); run(a, 1);
+  const last = pingStep(s, (advance(s, 1), a)).lines.map((l) => l.t).join('\n');
+  ok(!pingOver(s, a) && /-c 3 都送出去了，一個回覆都還沒收到：ping 再等 10 秒（-W 可以改）才印統計/.test(last), '-c 3 都沒有回覆：送完了不馬上結束，說明再等 10 秒');
+  advance(s, 9.9);
+  ok(!pingOver(s, a), '第 11.9 秒：還在等');
+  advance(s, 0.2);
+  ok(pingOver(s, a) && pingExit(a) === 1 && pingEnd(a)[2].t === '3 packets transmitted, 0 received, 100% packet loss, time 2004ms', '送完最後一個 10 秒後結束：統計的 time 是最後一個送出的時間，結束狀態 1');
+  const w2 = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', count: 1, linger: 2 });
+  pingStep(s, w2); advance(s, 1.9);
+  const w2a = pingOver(s, w2); advance(s, 0.2);
+  ok(!w2a && pingOver(s, w2), '-W 2：沒有回覆就等 2 秒');
+  const w0 = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', count: 1, linger: 0 });
+  pingStep(s, w0); advance(s, 300);
+  ok(!pingOver(s, w0), '-W 0：一個回覆都沒有的時候一直等');
+  nat(true);
+  const b = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', count: 3 });
+  pingStep(s, b); run(b, 1); nat(false); advance(s, 1); pingStep(s, b);
+  advance(s, 0.9);
+  const b1 = pingOver(s, b); advance(s, 0.2);
+  ok(!b1 && pingOver(s, b) && pingExit(b) === 0, '收過回覆、最後一個沒回來：等一個間隔（兩倍最慢的時間比較短）就結束，結束狀態 0');
+  nat(true);
+  const c = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', count: 2, limit: 5 });
+  pingStep(s, c); run(c, 1);
+  ok(pingOver(s, c) && c.sent === 2 && pingExit(c) === 0, '-c 2 -w 5：收到兩個回覆就結束');
+  nat(false);
+  const d = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', count: 1, limit: 5 });
+  pingStep(s, d); run(d, 4);
+  ok(!pingOver(s, d) && d.sent === 5, '-c 1 -w 5 沒有回覆：-c 不是送幾個，是要收到幾個，一直送');
+  advance(s, 1);
+  ok(pingOver(s, d) && pingExit(d) === 1 && pingEnd(d)[2].t === '5 packets transmitted, 0 received, 100% packet loss, time 4006ms', '期限到了：5 packets transmitted，結束狀態 1');
+  nat(true);
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

@@ -3,7 +3,8 @@ import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
 import { transact, resolveName, resolveAll, eaiAgain, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
 import { traceroute } from '../engine/traceroute.js';
-import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
+import { pingStart, pingStep, pingEnd, pingExit, pingOver } from '../engine/pingjob.js';
+import { PING_VERSION, parsePing } from './term-ping.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
 import { NEIGH_FAIL, SYN_GIVE_UP, connHangs, connStart, neighHangs, synScheduleOf } from '../engine/connjob.js';
 import { jobOf, jobStop } from './jobs.js';
@@ -922,7 +923,7 @@ export function buildTerminal(ctx, body) {
       // tracepath（順便量路徑 MTU）、mtr（每一站的掉包率與時間）
       pathCmd(app, dev, c, args, line, print, { host: HOST, cols: cols() });
     } else if (c === 'ping' || c === 'ping6') {
-      pingCmd(c, args, line);
+      pingCmd(c, args, line, sudo);
     } else if (c === 'nslookup' || c === 'dig' || c === 'host') {
       dnsTool(c, args, line);
     } else if (c === 'docker' && dev.docker) {
@@ -1950,46 +1951,46 @@ export function buildTerminal(ctx, body) {
   }
 
   /** ping（iputils）。ping -M do -s 1472 <IP>：-s 是資料的大小（IP 封包再多 28 位元組），-M do 設 DF 不可分段；-t 是送出去的 TTL（IPv6 的 Hop Limit） */
-  function pingCmd(c, args, line) {
-    const takes = ['-s', '-c', '-M', '-W', '-i', '-t', '-I', '-w', '-m'];
-    let target = '', data = null, df = false, badSize = null, count = null, every = 1, limit = null, bad = null, ttl = null;
-    for (let k = 0; k < args.length; k++) {
-      const x = args[k];
-      if (takes.includes(x)) {
-        const v = args[++k];
-        if (x === '-s') { data = +v; if (!(Number.isInteger(data) && data >= 0 && data <= 65507)) badSize = v; }
-        if (x === '-M') df = v === 'do';
-        if (x === '-c') { if (Number.isInteger(+v) && +v >= 1) count = +v; else bad = `ping: invalid argument: '${v ?? ''}': out of range: 1 <= value <= 9223372036854775807`; }
-        if (x === '-i') { if (+v >= 0.2) every = +v; else bad = +v >= 0 ? 'ping: cannot flood; minimal interval allowed for user is 200ms' : `ping: invalid argument: '${v ?? ''}'`; }
-        if (x === '-w') { if (+v >= 1) limit = +v; else bad = `ping: invalid argument: '${v ?? ''}': out of range: 0 <= value <= 2147483`; }
-        if (x === '-t') { if (Number.isInteger(+v) && +v >= 1 && +v <= 255) ttl = +v; else bad = `ping: invalid argument: '${v ?? ''}': out of range: 0 <= value <= 255`; }
-        continue;
-      }
-      if (!x.startsWith('-') && !target) target = x;
+  function pingCmd(c, args, line, sudo) {
+    // 選項照 iputils 20240117 的 getopt（ui/term-ping.js）：-c4、-qc3、寫在目的地後面都可以；寫錯照實機的訊息與結束狀態
+    const pp = parsePing(args);
+    for (const w of pp.warn || []) print(w, 'warn');
+    if (pp.warn && pp.warn.length) setCode(null); // 只是警告：ping 照樣跑，結束狀態看之後
+    if (pp.version) { for (const l of PING_VERSION) print(l, 'pre'); setCode(0); return; }
+    if (pp.fail) {
+      for (const l of pp.fail.lines) print(l, /^ping: /.test(l) ? 'bad' : 'pre stderr');
+      setCode(pp.fail.code);
+      if (pp.fail.lines.length > 2 && !app.pingUsageTold) { app.pingUsageTold = true; print('  ↳ iputils 的 ping 沒有 -h / --help：不認得的選項都是把 usage 印到 stderr，結束狀態 2。用法也可以看 man ping', 'hint'); }
+      return;
     }
-    const quiet = args.includes('-q');
-    if (badSize != null) { print(`ping: invalid argument: '${badSize}': out of range: 0 <= value <= 65507`, 'bad'); return; }
-    if (bad) { print(bad, 'bad'); return; }
-    const dataLen = data ?? 56;
-    // 用名稱連線：電腦有全域的 IPv6 位址、名稱又有 AAAA 時優先用 IPv6（-4 / -6 可以指定）
-    const fam = args.includes('-4') ? 4 : args.includes('-6') || c.endsWith('6') ? 6 : 0;
+    const o = pp.o, target = pp.target, data = o.size, dataLen = data ?? 56, df = o.pmtu === 'do', count = o.count, limit = o.deadline || null, quiet = o.quiet, ttl = o.ttl;
+    // sudo 才能用比 2 ms 還短的間隔（-f 沒有給 -i 是 0）；模擬最快 2 ms 一個
+    const ivMs = o.everyMs != null ? o.everyMs : o.flood ? 0 : 1000, every = Math.max(0.002, ivMs / 1000);
+    if (!target) { print('ping: usage error: Destination address required', 'bad'); setCode(1); return; }
+    if (data != null && data > 65507) { print(`ping: invalid argument: '${o.sizeArg}': out of range: 0 <= value <= 65507`, 'bad'); setCode(1); return; }
+    if (pp.ops.length > 1 && !app.pingRouteTold) { app.pingRouteTold = true; print(`  ↳ 寫了 ${pp.ops.length} 個位址：最後一個（${target}）才是目的地，前面的是要經過的路由器（IPv4 的 loose source route）—— 這裡沒有模擬 source route，直接 ping ${target}`, 'hint'); }
+    if (pp.ignored.length) { const nw = pp.ignored.filter((x) => !(app.pingIgnTold ||= new Set()).has(x)); if (nw.length) { nw.forEach((x) => app.pingIgnTold.add(x)); print(`  ↳ ${nw.map((x) => '-' + x).join('、')}：真的 ping 認得這個選項，這裡沒有模擬它的效果，照一般的 ping 送`, 'hint'); } }
+    const fam = o.fam || (c.endsWith('6') ? 6 : 0);
     const named = !!target && !target.includes(':') && parseIp(target) == null;
     const r6 = named && fam !== 4 && st().v6 && (fam === 6 || dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.length)) ? resolveName(st(), dev.id, target, 0, { type: 'AAAA' }) : null;
     // ping：送第一個封包（場景裡播這一個的動畫），之後照模擬時鐘一秒一個（ui/jobs.js），到 Ctrl+C、送滿 -c 或 -w 的期限為止
     const start = (spec, head, pre, note) => {
-      const job = pingStart(st(), dev.id, { ...spec, size: dataLen, df, count, every, limit, quiet, ...(ttl ? { ttl } : {}) });
+      // ping4_run 設 socket 的選項、setup() 檢查間隔：名稱解析之後、送第一個封包之前
+      if (ttl === 0 && spec.fam === 4) { print('ping: cannot set unicast time-to-live: Invalid argument', 'bad'); setCode(2); return; }
+      if (!sudo && ivMs < 2) { print('ping: cannot flood, minimal interval for user must be >= 2 ms, use -i 0.002 (or higher)', 'bad'); setCode(2); if (!app.floodTold) { app.floodTold = true; print('  ↳ 一般使用者最快 2 ms 送一個（-i 0.002）；更快或 -f（flood）要 sudo', 'hint'); } return; }
+      if (o.flood && !app.pingFloodTold) { app.pingFloodTold = true; print('  ↳ -f（flood）的輸出（送一個印一個 .、收到回覆就擦掉）沒有模擬：照一般的 ping 送，最快 2 ms 一個', 'hint'); }
+      const job = pingStart(st(), dev.id, { ...spec, size: dataLen, df, count, every, limit, quiet, linger: o.linger, numeric: o.numeric, ...(ttl ? { ttl } : {}) });
       const first = pingStep(st(), job);
       app.showTrace(`${dev.name}> ${line}`, [...pre.log, ...first.res.log], [...pre.hops, ...first.res.hops], first.res);
       if (note) print(note, 'hint');
       if (first.fatal) { for (const l of first.lines) print(l.t, l.c); print('  ↳ ' + first.res.reason, 'hint'); return; }
       print(head);
       for (const l of first.lines) print(l.t, l.c);
-      if (pingOver(st(), job)) { for (const l of pingEnd(job)) print(l.t, l.c); return; }
+      if (pingOver(st(), job)) { for (const l of pingEnd(job)) print(l.t, l.c); setCode(pingExit(job)); return; }
       (app.jobs ||= {})[dev.id] = job;
       if (!count && !limit && !app.pingTold) { app.pingTold = true; print('  ↳ ping 會一直送到按 Ctrl+C 為止（真的終端機也是）；只要送幾個就加 -c，例如 ping -c 4 8.8.8.8。它在跑的時候可以去改別台設備，回來看哪幾個封包掉了', 'hint'); }
       if (app.paused) print('  ↳ 模擬時間暫停中：按上方的繼續，下一個封包才會送出去', 'hint');
     };
-    if (!target) { print('用法：ping [-c 次數] [-i 間隔] [-w 期限] [-s 資料大小] [-t TTL] [-4 | -6] <IP 或網域>', 'warn'); return; }
     if (named && fam === 6 && !(r6 && r6.ok)) { print(`ping: ${target}: ${r6 ? gaiText(r6) : 'Name or service not known'}`, 'bad'); print('  ↳ ' + (r6 ? r6.reason : '這台電腦沒有 IPv6'), 'hint'); return; }
     if (target.includes(':') || (r6 && r6.ok)) {
       // ── IPv6 ──
