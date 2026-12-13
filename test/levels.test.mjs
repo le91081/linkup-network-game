@@ -15420,5 +15420,36 @@ console.log('\ngrep -P（PCRE2 10.42 轉成 JavaScript 的 RegExp）、-E / -F /
     && J(g(['-v', '-f', 'e'], ['a', 'b'], { readFile: () => ({ lines: [] }) }).out) === J(['a', 'b']) && J(g(['-c', '-f', 'e'], ['a'], { readFile: () => ({ lines: [] }) })) === J({ out: [], err: [], status: 1 }),
     '一定選不到的時候（-m 0、-v 只有空的樣式、-f 空的檔案）grep 不讀輸入就結束：-c 也不印，結束狀態 1');
 }
+console.log('\nip 的選項、物件與顏色（iproute2 6.1 的 ip.c、lib/utils.c 的 matches()、lib/color.c）');
+{
+  const { ipOptions, ipObject, ipSub, ipUnknownSub, ipColors, ipColorOn, matches, IP_USAGE, IP_HELP, IP_VERSION } = await import('../src/ui/term-ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify, E = '\x1b';
+  const opt = (s) => ipOptions(s.split(' ').filter(Boolean));
+  const P = opt('-s -s -br -c -4 a s');
+  ok(J([matches('a', 'address'), matches('', 'address'), matches('addrx', 'address'), matches('address', 'address')]) === J([true, false, false, true])
+    && P.o.stats === 2 && P.o.brief === 1 && P.o.color === 2 && P.o.fam === 'inet' && J(P.rest) === J(['a', 's'])
+    && opt('-h a').o.human === 1 && opt('-b x').o.batch === 'x' && opt('-r a').o.resolve === 1 && opt('-t a').o.ts === 1 && opt('--oneline a').o.oneline === 1 && opt('-0 a').o.fam === 'link'
+    && J(opt('-f inet6 -- -x').rest) === J(['-x']) && J(opt('a -4').rest) === J(['a', '-4']),
+    'ip.c 的 main()：選項照順序比對開頭（-h 是 -human、-b 是 -batch、-br 才是 -brief、-r 是 -resolve、-t 是 -timestamp），--x 當成 -x，-- 或第一個不是 - 開頭的字之後都不是選項');
+  ok(J(opt('-V')) === J({ out: [IP_VERSION], code: 0 }) && IP_VERSION === 'ip utility, iproute2-6.1.0, libbpf 1.3.0'
+    && J(opt('-v a')) === J({ err: ['Option "-v" is unknown, try "ip -help".'], code: 255 }) && J(opt('--bogus')) === J({ err: ['Option "-bogus" is unknown, try "ip -help".'], code: 255 })
+    && J(opt('-help')) === J({ err: IP_USAGE, code: 255 }) && J(opt('-f')) === J({ err: IP_USAGE, code: 255 }) && J(opt('-f foo a').err) === J(['Error: argument "foo" is wrong: invalid protocol family'])
+    && J(opt('-n x a').err) === J(['Cannot open network namespace "x": No such file or directory']) && J(opt('-rc 1x a').err) === J(["Invalid rcvbuf size '1x'"]) && opt('-rc 0x10 a').o != null
+    && J(opt('-c=blue a').err) === J(['Option "-c=blue" is unknown, try "ip -help".']) && J([opt('-color=auto a').o.color, opt('-c=never a').o.color, opt('--color a').o.color]) === J([1, 0, 2])
+    && IP_USAGE[0] === 'Usage: ip [ OPTIONS ] OBJECT { COMMAND | help }' && IP_USAGE.at(-1) === '                    -c[olor]}',
+    '-V、-help、不認得的選項（印出來的是拿掉一個 - 的樣子）、-family 的值、-netns 沒有這個命名空間、-rcvbuf、-color=always / auto / never（別的值不算）');
+  ok(J(['a', 'r', 'n', 'l', 'm', 'ro', 'ru', 'li', 'h', 'ne', 'neighbour', 'mo', 'moo', 'x', 'zz'].map(ipObject)) === J(['address', 'route', 'neighbor', 'link', 'maddress', 'route', 'rule', 'link', 'help', 'neighbor', 'neighbour', 'monitor', 'moo', 'xfrm', null])
+    && J([ipSub('address', 's'), ipSub('address', 'sa'), ipSub('address', 'l'), ipSub('address', 'chg'), ipSub('address', 'del'), ipSub('link', 's'), ipSub('link', 'sh'), ipSub('route', 'g'), ipSub('route', 'f'), ipSub('neigh', 'g'), ipSub('neigh', 'x'), ipSub('link', 'chg'), ipSub('rule', 'l')])
+      === J(['show', 'save', 'show', 'change', 'delete', 'set', 'show', 'get', 'flush', 'get', null, null, 'show'])
+    && ipUnknownSub('address', 'foo') === 'Command "foo" is unknown, try "ip address help".' && IP_HELP.address.at(-1) === '          xfrm | virt_wifi }' && IP_HELP.neigh[5].startsWith('\tip neigh { show | flush }'),
+    '物件照 cmds[] 的順序比對（ip r 是 route、ip ru 是 rule、ip m 是 maddress、ip h 是 help、ip x 是 xfrm）；子指令照 do_ipaddr / do_iplink 的順序（ip link s 是 set、ip a s 是 show、chg 要整個字）');
+  const c = ipColors(true, {}), d = ipColors(true, { COLORFGBG: '15;0' }), n = ipColors(false, {});
+  ok(c.ifname('eth0: ') === `${E}[36meth0: ${E}[0m` && c.mac('aa') === `${E}[33maa${E}[0m` && c.fam(false, '1.2.3.4') === `${E}[35m1.2.3.4${E}[0m` && c.fam(true, '::1') === `${E}[34m::1${E}[0m`
+    && c.state('UP', 'UP ') === `${E}[32mUP ${E}[0m` && c.state('DOWN', 'x') === `${E}[31mx${E}[0m` && c.state('UNKNOWN', 'UNKNOWN ') === 'UNKNOWN '
+    && d.ifname('x') === `${E}[1;36mx${E}[0m` && !ipColors(true, { COLORFGBG: '0;15' }).dark && !ipColors(true, { COLORFGBG: '15;10' }).dark && ipColors(true, { COLORFGBG: '7;default;8' }).dark && !ipColors(true, { COLORFGBG: '8' }).dark
+    && n.ifname('eth0') === 'eth0' && J([ipColorOn({ color: 2, json: 0 }, false), ipColorOn({ color: 1, json: 0 }, false), ipColorOn({ color: 1, json: 0 }, true), ipColorOn({ color: 2, json: 1 }, true), ipColorOn({ color: 0, json: 0 }, true)]) === J([true, false, true, false, false]),
+    'lib/color.c：淺色背景的調色盤（介面青色、MAC 黃色、IPv4 紫紅、IPv6 藍色、UP 綠色、DOWN 紅色，UNKNOWN 不上色）；COLORFGBG 最後一段是 0–6 或 8 換成粗體的那一組；-j 不上色、auto 要是終端機');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

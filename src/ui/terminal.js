@@ -36,6 +36,7 @@ import { testCmd } from './term-test.js';
 import { arithEval, arithExpand, isArithSub, letCmd } from './term-arith.js';
 import { echoText, printfCmd } from './term-printf.js';
 import { ttySpans, spanStyle, promptSpans } from './term-ansi.js';
+import { IP_HELP, IP_USAGE, ipColorOn, ipColors, ipObject, ipOptions, ipSub, ipUnknownSub, matches } from './term-ip.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -77,8 +78,9 @@ const linuxDate = (t) => strftime('%a %b %e %H:%M:%S %Z %Y', t.ms, t.tz);
 
 const HELP = [
   '可用指令（這台是 Linux）：',
-  '  ip addr                 網路介面的位址與 MAC（ip -br addr 是簡短版、ip -6 addr 只看 IPv6）',
-  '  ip route                路由表與預設閘道（ip route get <位址> 看實際走哪一條；收到 ICMP Redirect 的標 <redirected>）',
+  '  ip addr                 網路介面的位址與 MAC（ip a 也可以：物件與子指令只要打開頭；ip -br a 是簡短版、ip -6 a 只看 IPv6、ip -o -4 a 一個位址一行）',
+  '  ip -c a                 上色：介面名稱青色、MAC 黃色、IPv4 紫紅色、IPv6 藍色、UP 綠色、DOWN 紅色（-c=auto 只有直接上畫面才上色）',
+  '  ip route                路由表與預設閘道（ip r get <位址> 看實際走哪一條；ip r show table local 看自己的位址與廣播；ip rule 看原則路由的規則）',
   '  ip neigh                鄰居表，也就是 ARP 快取：IP 對應到哪個 MAC（sudo ip neigh flush all 清掉）；ip -6 neigh 只看 IPv6 的鄰居（NDP）',
   '  ip -s link              網卡收送了多少封包、有沒有錯誤（sudo ip link set eth0 mtu 9000 改 MTU；ip maddr 看加入的群播群組）',
   '  sudo ip link set dev eth0 address <MAC>   改網卡用的 MAC 位址（ethtool -P eth0 看燒在網卡上的那一個）',
@@ -1365,7 +1367,8 @@ export function buildTerminal(ctx, body) {
       } else print('用法：systemctl status systemd-timesyncd、sudo systemctl restart systemd-timesyncd', 'warn');
     }
     else if (c === 'ip') {
-      linuxIp(args, sudo);
+      // 參數照 bash 拿掉引號（ip a show label 'eth*'）
+      linuxIp(shellWords(line, shVars()).slice(sudo ? 2 : 1), sudo, envOf(bashOf(), pwd(), cmdEnv));
     } else if (c === 'certbot') {
       // Let's Encrypt 的 certbot：certificates 看憑證、renew [--dry-run] 續約（HTTP-01：CA 要從網際網路連得到這台的 TCP 80）
       const d = app.state.devices[dev.id], a = d.web && d.web.acme;
@@ -1768,139 +1771,312 @@ export function buildTerminal(ctx, body) {
    * iproute2 的 ip：addr、link、route、neigh、maddr（Docker 主機多了 docker0 與每個容器的 veth）。
    * 全域的選項寫在物件前面：-br 簡短、-s 統計、-4 / -6 只看一種位址
    */
-  function linuxIp(argv0, sudo) {
-    const flags = argv0.filter((a) => /^-/.test(a)), argv = argv0.filter((a) => !/^-/.test(a));
-    const brief = flags.some((f) => /^-br/.test(f)), stats = flags.some((f) => /^-s/.test(f)), only6 = flags.includes('-6'), only4 = flags.includes('-4');
-    const sub = argv[0] || '', is = (full) => !!sub && full.startsWith(sub);
-    if (!sub) {
-      print('Usage: ip [ OPTIONS ] OBJECT { COMMAND | help }', 'warn');
-      print('where  OBJECT := { address | link | route | neigh | maddress }', 'warn');
-      print('       OPTIONS := { -4 | -6 | -s[tatistics] | -br[ief] }', 'warn');
+  function linuxIp(argv0, sudo, env) {
+    // iproute2 6.1（ui/term-ip.js）：物件前面的選項照 ip.c 的 main()、物件與子指令照 matches() 比開頭（ip a s、ip r g、ip -br -c a）
+    const P = ipOptions(argv0);
+    // 寫到 stderr 的錯誤；說明（usage）是一般的字，不標成錯誤的顏色
+    const fail = (lines, code) => { const xs = [].concat(lines); for (const l of xs) print(l, xs.length > 2 ? 'pre stderr' : 'bad stderr'); setCode(code); };
+    const notSim = (what) => { print(`這個模擬的 ip 沒有 ${what}`, 'warn'); setCode(1); };
+    if (!P.o) { for (const l of P.out || []) print(l, 'pre'); if (P.err) fail(P.err, P.code); else setCode(P.code); return; }
+    const o = P.o;
+    if (o.batch != null) { notSim(`-batch（一次執行檔案 ${o.batch} 裡的每一行）：一行一行打 ip 指令`); return; }
+    if (o.json) { notSim('-j（JSON 輸出）：不加 -j 看一般的輸出'); return; }
+    if (!P.rest.length) { fail(IP_USAGE, 255); return; }
+    const obj = ipObject(P.rest[0]);
+    if (!obj) { fail(`Object "${P.rest[0]}" is unknown, try "ip help".`, 1); return; }
+    if (obj === 'help') { fail(IP_USAGE, 255); return; }
+    const kind = obj === 'neighbor' || obj === 'neighbour' ? 'neigh' : obj;
+    if (!['address', 'maddress', 'route', 'rule', 'neigh', 'link', 'netns'].includes(kind)) { notSim(`${obj} 這個物件`); return; }
+    if (o.fam === 'mpls' || o.fam === 'bridge') { notSim(`${o.fam === 'mpls' ? '-M（MPLS）' : '-B（bridge）'}這一類位址`); return; }
+    // -c / -color：always 一定上色、auto 只有輸出是終端機（沒進管線、沒存成檔案）的時候；調色盤看 COLORFGBG
+    const C = ipColors(ipColorOn(o, !piped()), env || {});
+    const brief = o.brief > 0, stats = o.stats > 0, only6 = o.fam === 'inet6', only4 = o.fam === 'inet';
+    const args = P.rest.slice(1), w0 = args[0];
+    const sub = kind === 'maddress' || kind === 'netns' ? null : w0 == null ? 'show' : ipSub(kind, w0);
+    const rest = args.slice(1);
+    if (kind === 'netns') {
+      // /run/netns 裡沒有東西：ip netns 什麼都不印
+      if (w0 == null || ['list', 'show', 'lst'].some((x) => matches(w0, x))) return;
+      notSim(`ip netns ${w0}（網路命名空間）`);
       return;
     }
-    if (is('link') && argv[1] === 'set') {
+    if (kind !== 'maddress' && !sub) { fail(ipUnknownSub(kind, w0), 255); return; }
+    if (sub === 'help') { fail(IP_HELP[kind], 255); return; }
+    // 改設定的子指令：一般使用者是核心拒絕（RTNETLINK answers: Operation not permitted，結束狀態 2）
+    const denied = () => { if (sudo) return false; print('RTNETLINK answers: Operation not permitted', 'bad stderr'); print('  ↳ 改網路的設定要 root 權限：前面加 sudo', 'hint'); setCode(2); return true; };
+    const noArg = () => { fail('Command line is not complete. Try option "help"', 255); };
+    if (kind === 'rule') {
+      // 原則路由的規則：沒有自己加的話就是核心預設的這幾條（IPv6 沒有 default 那一條）
+      if (sub === 'show') {
+        print('0:\tfrom all lookup local', 'pre');
+        print('32766:\tfrom all lookup main', 'pre');
+        if (!only6) print('32767:\tfrom all lookup default', 'pre');
+        return;
+      }
+      if ((sub === 'add' || sub === 'delete' || sub === 'flush') && denied()) return;
+      notSim(`ip rule ${sub}`);
+      return;
+    }
+    if (kind === 'link' && (sub === 'set' || sub === 'change')) {
       // ip link set eth0 mtu 9000
-      const name = argv[2] === 'dev' ? argv[3] : argv[2], i = ifOf(name || '');
-      const k = argv.indexOf('mtu'), v = k > 0 ? +argv[k + 1] : NaN;
-      const ka = argv.findIndex((a, n) => n > 2 && a.length >= 4 && 'address'.startsWith(a));
-      if (!i) { print(`Cannot find device "${name || ''}"`, 'bad'); return; }
+      const name = rest[0] === 'dev' ? rest[1] : rest[0], i = ifOf(name || '');
+      const k = rest.indexOf('mtu'), v = k >= 0 ? +rest[k + 1] : NaN;
+      const ka = rest.findIndex((a, n) => n > 0 && a.length >= 4 && 'address'.startsWith(a));
+      if (!i) { fail(`Cannot find device "${name || ''}"`, 1); return; }
       if (ka > 0) {
         // ip link set dev eth0 address aa:bb:cc:dd:ee:ff：改網卡用的 MAC。燒在網卡上的那一個還在（ethtool -P），設回去就復原
-        const m = String(argv[ka + 1] || '').toLowerCase();
-        if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(m)) { print(`Error: "${argv[ka + 1] || ''}" is invalid lladdr.`, 'bad'); return; }
-        if (!sudo) { needRoot('改網卡的設定'); return; }
+        const m = String(rest[ka + 1] || '').toLowerCase();
+        if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(m)) { fail(`Error: "${rest[ka + 1] || ''}" is invalid lladdr.`, 1); return; }
+        if (!sudo) { needRoot('改網卡的設定'); setCode(2); return; }
         // 第一個位元組的最低位元是 1 = 群播位址，不能當網卡自己的位址
-        if ((parseInt(m.slice(0, 2), 16) & 1) || m === '00:00:00:00:00:00') { print('RTNETLINK answers: Cannot assign requested address', 'bad'); return; }
+        if ((parseInt(m.slice(0, 2), 16) & 1) || m === '00:00:00:00:00:00') { fail('RTNETLINK answers: Cannot assign requested address', 2); return; }
         if (m === permMac(i)) delete i.hwaddr; else i.hwaddr = m;
         ctx.commit(true);
         return;
       }
-      if (k < 0) { print('用法：sudo ip link set <介面> mtu <68-9000>，或 sudo ip link set dev <介面> address <MAC>', 'warn'); return; }
-      if (!sudo) { needRoot('改網卡的設定'); return; }
-      if (!(v >= 68 && v <= (jumboCapable(dev) && i.bind.t !== 'wlan' ? 9000 : 1500))) { print('Error: mtu greater than device maximum.', 'bad'); return; }
+      if (k < 0) { print('用法：sudo ip link set <介面> mtu <68-9000>，或 sudo ip link set dev <介面> address <MAC>（這個模擬的 ip link set 只能改這兩個）', 'warn'); setCode(1); return; }
+      if (!sudo) { needRoot('改網卡的設定'); setCode(2); return; }
+      if (!(v >= 68 && v <= (jumboCapable(dev) && i.bind.t !== 'wlan' ? 9000 : 1500))) { fail('Error: mtu greater than device maximum.', 1); return; }
       if (v === 1500) delete i.mtu; else i.mtu = v;
       ctx.commit(true);
       return;
     }
-    if (is('route') && st().v6 && (only6 || (argv[2] || '').includes(':')) && (argv[1] === 'get' || (argv[1] === 'show' && argv[2] === 'cache') || (argv[1] === 'flush' && argv[2] === 'cache'))) {
-      // IPv6 的路徑 MTU：收到 Packet Too Big 之後，核心替那個目的地記一筆例外（10 分鐘過期）
-      if (argv[1] === 'flush') { if (!sudo) { print('Failed to send flush request: Operation not permitted', 'bad'); return; } clearPmtu(st(), dev); return; }
-      const rows = pmtuRows(st(), dev);
-      const one = (ip, get) => {
-        const r = lookup6(dev, ip), e = rows.find((x) => x.ip === ip);
-        if (!r) return null;
-        return `${fmtIp6(ip)}${get ? ' from ::' : ''}${r.via != null ? ` via ${fmtIp6(r.via)}` : ''} dev ${r.iface.id}${get ? ` proto ${r.via == null ? 'kernel' : r.nd ? 'ra' : 'static'} src ${fmtIp6(src6For(dev, ip))}` : ''} metric ${r.via == null ? 256 : 100} ${e ? `expires ${e.left}sec mtu ${e.mtu} ` : ''}pref medium`;
-      };
-      if (argv[1] === 'get') {
-        const ip = parseIp6(argv[2]);
-        if (ip == null) { print(`Error: inet6 prefix is expected rather than "${argv[2]}".`, 'bad'); return; }
-        const l = one(ip, true), e = rows.find((x) => x.ip === ip);
-        if (!l) { print('RTNETLINK answers: Network is unreachable', 'bad'); return; }
-        print(l, 'pre');
-        if (e) print(`  ↳ mtu ${e.mtu}：路上的路由器回過 ICMPv6 Packet Too Big，核心記下往這個位址的封包最大只能 ${e.mtu} 位元組（${Math.ceil(e.left / 60)} 分鐘後過期；sudo ip -6 route flush cache 清掉）`, 'hint');
+    if (kind === 'link' && sub !== 'show') {
+      if ((sub === 'add' || sub === 'replace' || sub === 'delete') && denied()) return;
+      notSim(`ip link ${sub}${sub === 'add' || sub === 'delete' ? '（建立 / 刪掉虛擬的網路卡）' : ''}`);
+      return;
+    }
+    if (kind === 'address' && sub !== 'show') {
+      if (sub === 'flush') {
+        if (!rest.length) { fail('Flush requires arguments.', 1); return; }
+        if (!sudo) { fail('Failed to send flush request: Operation not permitted', 1); return; }
+      } else if ((sub === 'add' || sub === 'change' || sub === 'replace' || sub === 'delete') && denied()) return;
+      if (sub === 'add' || sub === 'change' || sub === 'replace' || sub === 'delete' || sub === 'flush') {
+        print(`這個模擬不用 ip address ${sub} 改位址（真的電腦上這樣改，重開機或 NetworkManager 重新套用設定就不見了）：用 sudo nmcli connection modify …，或主機的「網路設定」`, 'warn');
+        setCode(1);
         return;
       }
-      for (const e of rows) { const l = one(e.ip, false); if (l) print(l, 'pre'); }
-      if (!rows.length) print('  ↳ 沒有例外的路由：還沒有收過 ICMPv6 Packet Too Big', 'hint');
-      return;
-    }
-    if (is('route') && argv[1] === 'get' && argv[2]) {
-      // ip route get <位址>：實際會走哪一條（收到 ICMP Redirect 的目的地標 <redirected>）
-      const ip = parseIp(argv[2]);
-      if (ip == null) { print(`Error: any valid prefix is expected rather than "${argv[2]}".`, 'bad'); return; }
-      const rd = redirectRoute(st(), dev, ip), r = rd || lookupRoute(dev, ip);
-      if (!r) { print('RTNETLINK answers: Network is unreachable', 'bad'); return; }
-      const e = rd && redirectRows(st(), dev).find((x) => x.dst === ip);
-      print(`${fmtIp(ip)} ${r.via != null ? `via ${fmtIp(r.via)} ` : ''}dev ${r.iface.id} src ${fmtIp(r.iface.rt.ip)} uid 1000`, 'pre');
-      print(`    cache${e ? ` <redirected> expires ${e.left}sec` : ''}`, 'pre');
-      if (e) print(`  ↳ ${st().devices[e.by] ? st().devices[e.by].name : '路由器'} 用 ICMP Redirect 告訴這台「往 ${fmtIp(ip)} 直接找 ${fmtIp(e.gw)} 比較近」，大約 ${Math.ceil(e.left / 60)} 分鐘後過期（sudo ip route flush cache 清掉）`, 'hint');
-      return;
-    }
-    if (is('route') && argv[1] === 'flush' && argv[2] === 'cache') {
-      if (!sudo) { print('Failed to send flush request: Operation not permitted', 'bad'); return; }
-      clearRedirects(st(), dev);
+      notSim(`ip address ${sub}`);
       return;
     }
     const ctrs = dev.docker ? dev.docker.containers.filter((x) => x.state === 'running') : [];
-    if (is('route')) {
-      if (only6) {
-        for (const i of dev.ifaces) {
-          const v = i.rt && i.rt.v6;
-          if (!v || v.ll == null) continue;
-          for (const a of v.addrs) if (a.bits < 128) print(`${fmtIp6(net6(a.ip, a.bits))}/${a.bits} dev ${i.id} proto ${a.src === 'slaac' ? 'ra' : 'kernel'} metric ${a.src === 'slaac' ? 100 : 256} pref medium`, 'pre');
-          print(`fe80::/64 dev ${i.id} proto kernel metric 1024 pref medium`, 'pre');
-          if (v.gw != null) print(`default via ${fmtIp6(v.gw)} dev ${i.id} proto ${v.ra ? 'ra' : 'static'} metric 100 pref medium`, 'pre');
+    // 路由與鄰居表的一行：每一段後面都有一個空白（iproute2 就是這樣印，行尾也有）
+    const famC = (v6, s) => C.fam(v6, s);
+    if (kind === 'route') {
+      if (sub === 'add' || sub === 'change' || sub === 'replace' || sub === 'prepend' || sub === 'append' || sub === 'test' || sub === 'delete') {
+        if (denied()) return;
+        print(`這個模擬不用 ip route ${sub} 改路由表（真的電腦上這樣改，重開機就不見了）：靜態路由到主機的「網路設定」加，或 sudo nmcli connection modify … +ipv4.routes`, 'warn');
+        setCode(1);
+        return;
+      }
+      if (sub === 'save' || sub === 'restore' || sub === 'showdump') { notSim(`ip route ${sub}`); return; }
+      const v6get = (x) => st().v6 && (only6 || String(x || '').includes(':'));
+      if (sub === 'flush' && !rest.length) { fail('"ip route flush" requires arguments.', 1); return; }
+      if ((sub === 'get' && v6get(rest[0])) || ((sub === 'show' || sub === 'flush') && rest[0] === 'cache' && only6 && st().v6)) {
+        // IPv6 的路徑 MTU：收到 Packet Too Big 之後，核心替那個目的地記一筆例外（10 分鐘過期）
+        if (sub === 'flush') { if (!sudo) { fail('Failed to send flush request: Operation not permitted', 1); return; } clearPmtu(st(), dev); return; }
+        const rows = pmtuRows(st(), dev);
+        const one = (ip, get) => {
+          const r = lookup6(dev, ip), e = rows.find((x) => x.ip === ip);
+          if (!r) return null;
+          return famC(true, fmtIp6(ip) + ' ') + (get ? famC(true, 'from :: ') : '') + (r.via != null ? 'via ' + famC(true, fmtIp6(r.via) + ' ') : '') + 'dev ' + C.ifname(r.iface.id + ' ')
+            + (get ? `proto ${r.via == null ? 'kernel' : r.nd ? 'ra' : 'static'} src ` + famC(true, fmtIp6(src6For(dev, ip)) + ' ') : '') + `metric ${r.via == null ? 256 : 100} ${e ? `expires ${e.left}sec mtu ${e.mtu} ` : ''}pref medium `;
+        };
+        if (sub === 'get') {
+          const ip = parseIp6(rest[0]);
+          if (ip == null) { fail(`Error: inet6 prefix is expected rather than "${rest[0]}".`, 1); return; }
+          const l = one(ip, true), e = rows.find((x) => x.ip === ip);
+          if (!l) { fail('RTNETLINK answers: Network is unreachable', 2); return; }
+          print(l, 'pre');
+          if (e) print(`  ↳ mtu ${e.mtu}：路上的路由器回過 ICMPv6 Packet Too Big，核心記下往這個位址的封包最大只能 ${e.mtu} 位元組（${Math.ceil(e.left / 60)} 分鐘後過期；sudo ip -6 route flush cache 清掉）`, 'hint');
+          return;
+        }
+        for (const e of rows) { const l = one(e.ip, false); if (l) print(l, 'pre'); }
+        if (!rows.length) print('  ↳ 沒有例外的路由：還沒有收過 ICMPv6 Packet Too Big', 'hint');
+        return;
+      }
+      if (sub === 'get') {
+        // ip route get <位址>：實際會走哪一條（收到 ICMP Redirect 的目的地標 <redirected>）
+        const a = rest.filter((x) => x !== 'fibmatch');
+        if (!a.length) { fail('need at least a destination address', 1); return; }
+        const ip = parseIp(a[0]);
+        if (ip == null) { fail(`Error: ${only4 ? 'inet' : 'any valid'} prefix is expected rather than "${a[0]}".`, 1); return; }
+        const rd = redirectRoute(st(), dev, ip), r = rd || lookupRoute(dev, ip);
+        if (!r) { fail('RTNETLINK answers: Network is unreachable', 2); return; }
+        const e = rd && redirectRows(st(), dev).find((x) => x.dst === ip);
+        print(famC(false, fmtIp(ip) + ' ') + (r.via != null ? 'via ' + famC(false, fmtIp(r.via) + ' ') : '') + 'dev ' + C.ifname(r.iface.id + ' ') + 'src ' + famC(false, fmtIp(r.iface.rt.ip) + ' ') + 'uid 1000 ', 'pre');
+        print(`    cache ${e ? `<redirected> expires ${e.left}sec ` : ''}`, 'pre');
+        if (e) print(`  ↳ ${st().devices[e.by] ? st().devices[e.by].name : '路由器'} 用 ICMP Redirect 告訴這台「往 ${fmtIp(ip)} 直接找 ${fmtIp(e.gw)} 比較近」，大約 ${Math.ceil(e.left / 60)} 分鐘後過期（sudo ip route flush cache 清掉）`, 'hint');
+        return;
+      }
+      if (sub === 'flush') {
+        if (!sudo) { fail('Failed to send flush request: Operation not permitted', 1); return; }
+        if (rest[0] === 'cache') { clearRedirects(st(), dev); return; }
+        print('這個模擬不用 ip route flush 清掉路由表（清掉之後這台就連不出去了）：sudo ip route flush cache 只清掉 ICMP Redirect 記下的例外', 'warn');
+        setCode(1);
+        return;
+      }
+      // ip route show [SELECTOR]：dev（指定了就不再印 dev 那一段）、default / 網段（exact）、table、proto、scope；cache 是 ICMP Redirect 記下的例外
+      const f = { dev: null, dst: null, table: 'main', proto: null, scope: null, cache: false };
+      for (let k = 0; k < rest.length; k++) {
+        const x = rest[k], next = () => (k + 1 < rest.length ? rest[++k] : null);
+        if (x === 'cache') f.cache = true;
+        else if (x === 'dev' || x === 'oif') { const v = next(); if (v == null) { noArg(); return; } f.dev = v; }
+        else if (x === 'table') {
+          const v = next();
+          if (v == null) { noArg(); return; }
+          if (!['main', 'local', 'all', '254', '255', '0'].includes(v)) { notSim(`ip route 的 table ${v}（這台只有 main 與 local 兩張路由表）`); return; }
+          f.table = v === '254' ? 'main' : v === '255' ? 'local' : v === '0' ? 'all' : v;
+        } else if (x === 'proto') { const v = next(); if (v == null) { noArg(); return; } f.proto = v; }
+        else if (x === 'scope') { const v = next(); if (v == null) { noArg(); return; } f.scope = v; }
+        else if (x === 'to' || x === 'exact' || x === 'root' || x === 'match') {
+          if (x !== 'to' && x !== 'exact') { notSim(`ip route show 的 ${x}（只有 exact：一模一樣的網段）`); return; }
+          const v = next(); if (v == null) { noArg(); return; } f.dst = v;
+        } else if (f.dst == null) f.dst = x;
+        else { fail(`Error: either "to" is duplicate, or "${x}" is a garbage.`, 255); return; }
+      }
+      if (f.dst === 'all' || f.dst === 'any') f.dst = null; // 任何網段
+      if (f.dev && ifOf(f.dev)) f.dev = ifOf(f.dev).id;
+      if (f.dev && f.dev !== 'lo' && !(f.dev === 'docker0' && dev.docker) && !ifOf(f.dev)) { fail(`Cannot find device "${f.dev}"`, 1); return; }
+      if (f.cache) {
+        if (only6) return;
+        for (const e of redirectRows(st(), dev)) {
+          const r = redirectRoute(st(), dev, e.dst);
+          if (!r || (f.dev && r.iface.id !== f.dev)) continue;
+          print(famC(false, fmtIp(e.dst) + ' ') + 'via ' + famC(false, fmtIp(e.gw) + ' ') + (f.dev ? '' : 'dev ' + C.ifname(r.iface.id + ' ')), 'pre');
+          print(`    cache <redirected> expires ${e.left}sec `, 'pre');
         }
         return;
       }
-      for (const i of dev.ifaces) if (i.rt && i.rt.ip != null && i.rt.gw != null) print(`default via ${fmtIp(i.rt.gw)} dev ${i.id} proto ${i.mode === 'dhcp' ? 'dhcp' : 'static'}`, 'pre');
-      for (const i of dev.ifaces) if (i.rt && i.rt.ip != null) print(`${fmtIp((i.rt.ip & (i.rt.bits ? 0xffffffff << (32 - i.rt.bits) : 0)) >>> 0)}/${i.rt.bits} dev ${i.id} proto kernel scope link src ${fmtIp(i.rt.ip)}`, 'pre');
-      if (dev.docker) print(`172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1${ctrs.length ? '' : ' linkdown'}`, 'pre');
-      // 靜態路由（ip route add … via … dev …）：例如多張網路卡的伺服器，後端的網段各走各的網路卡
-      const statics = ((dev.rt || {}).routes || []).filter((r) => r.type === 'S' && r.bits > 0 && !r.bad && r.iface && r.via != null);
-      for (const r of statics) print(`${fmtIp(r.net)}/${r.bits} via ${fmtIp(r.via)} dev ${r.iface.id}`, 'pre');
-      if (!dev.ifaces.some((i) => i.rt && i.rt.ip != null && i.rt.gw != null)) print(statics.length ? '  ↳ 沒有 default 那一行：這台沒有預設閘道，只到得了直連的網段與上面列出的靜態路由' : '  ↳ 沒有 default 那一行：這台沒有預設閘道，只到得了同一個網段', 'hint');
+      // 這台的路由：main 表（預設閘道、直連的網段、靜態路由）與 local 表（自己的位址、廣播位址），照核心的順序（網段由小到大，default 最前面）
+      const rows = [];
+      const add = (r) => rows.push(r);
+      if (only6) {
+        add({ t: 'main', v6: true, dst: '::1', dev: 'lo', proto: 'kernel', metric: 256, pref: true });
+        for (const i of dev.ifaces) {
+          const v = i.rt && i.rt.v6;
+          if (!v || v.ll == null) continue;
+          for (const a of v.addrs) if (a.bits < 128) add({ t: 'main', v6: true, dst: `${fmtIp6(net6(a.ip, a.bits))}/${a.bits}`, dev: i.id, proto: a.src === 'slaac' ? 'ra' : 'kernel', metric: a.src === 'slaac' ? 100 : 256, pref: true });
+          add({ t: 'main', v6: true, dst: 'fe80::/64', dev: i.id, proto: 'kernel', metric: 1024, pref: true });
+          if (v.gw != null) add({ t: 'main', v6: true, dst: 'default', via: fmtIp6(v.gw), dev: i.id, proto: v.ra ? 'ra' : 'static', metric: 100, pref: true });
+        }
+        rows.sort((a, b) => (a.dst === 'default') - (b.dst === 'default'));
+      } else {
+        const v4 = [];
+        for (const i of dev.ifaces) if (i.rt && i.rt.ip != null && i.rt.gw != null) add({ t: 'main', dst: 'default', via: fmtIp(i.rt.gw), dev: i.id, proto: i.mode === 'dhcp' ? 'dhcp' : 'static' });
+        for (const i of dev.ifaces) {
+          if (!i.rt || i.rt.ip == null) continue;
+          const net = (i.rt.ip & (i.rt.bits ? 0xffffffff << (32 - i.rt.bits) : 0)) >>> 0, bc = (i.rt.ip | (i.rt.bits >= 32 ? 0 : 0xffffffff >>> i.rt.bits)) >>> 0;
+          v4.push({ t: 'main', key: net, bits: i.rt.bits, dst: `${fmtIp(net)}/${i.rt.bits}`, dev: i.id, proto: 'kernel', scope: 'link', src: fmtIp(i.rt.ip) });
+          v4.push({ t: 'local', key: i.rt.ip, bits: 32, type: 'local', dst: fmtIp(i.rt.ip), dev: i.id, proto: 'kernel', scope: 'host', src: fmtIp(i.rt.ip) });
+          if (i.rt.bits < 31) v4.push({ t: 'local', key: bc, bits: 32, type: 'broadcast', dst: fmtIp(bc), dev: i.id, proto: 'kernel', scope: 'link', src: fmtIp(i.rt.ip) });
+        }
+        if (dev.docker) {
+          v4.push({ t: 'main', key: 0xac110000, bits: 16, dst: '172.17.0.0/16', dev: 'docker0', proto: 'kernel', scope: 'link', src: '172.17.0.1', linkdown: !ctrs.length });
+          v4.push({ t: 'local', key: 0xac110001, bits: 32, type: 'local', dst: '172.17.0.1', dev: 'docker0', proto: 'kernel', scope: 'host', src: '172.17.0.1' });
+          v4.push({ t: 'local', key: 0xac11ffff, bits: 32, type: 'broadcast', dst: '172.17.255.255', dev: 'docker0', proto: 'kernel', scope: 'link', src: '172.17.0.1', linkdown: !ctrs.length });
+        }
+        v4.push({ t: 'local', key: 0x7f000000, bits: 8, type: 'local', dst: '127.0.0.0/8', dev: 'lo', proto: 'kernel', scope: 'host', src: '127.0.0.1' });
+        v4.push({ t: 'local', key: 0x7f000001, bits: 32, type: 'local', dst: '127.0.0.1', dev: 'lo', proto: 'kernel', scope: 'host', src: '127.0.0.1' });
+        v4.push({ t: 'local', key: 0x7fffffff, bits: 32, type: 'broadcast', dst: '127.255.255.255', dev: 'lo', proto: 'kernel', scope: 'link', src: '127.0.0.1' });
+        // 靜態路由（ip route add … via … dev …）：例如多張網路卡的伺服器，後端的網段各走各的網路卡
+        for (const r of ((dev.rt || {}).routes || []).filter((x) => x.type === 'S' && x.bits > 0 && !x.bad && x.iface && x.via != null)) v4.push({ t: 'main', key: r.net >>> 0, bits: r.bits, dst: `${fmtIp(r.net)}/${r.bits}`, via: fmtIp(r.via), dev: r.iface.id, static: true });
+        // 核心的路由表是一棵照位址排的樹：先比位址，一樣的話短的前綴在前
+        v4.sort((a, b) => a.key - b.key || a.bits - b.bits);
+        rows.push(...v4);
+      }
+      const sel = rows.filter((r) => (f.table === 'all' || r.t === f.table) && (!f.dev || r.dev === f.dev) && (!f.proto || r.proto === f.proto || (f.proto === 'boot' && r.static))
+        && (!f.scope || (r.scope || 'global') === f.scope) && (f.dst == null || r.dst === f.dst || (f.dst === '0/0' && r.dst === 'default') || (!r.dst.includes('/') && r.dst !== 'default' && f.dst === r.dst + (r.v6 ? '/128' : '/32'))));
+      if (f.dst != null && f.dst !== 'default' && f.dst !== 'all' && !(only6 ? parseIp6(f.dst.split('/')[0]) != null : parseIp(f.dst.split('/')[0]) != null)) { fail(`Error: ${only6 ? 'inet6' : only4 ? 'inet' : 'any valid'} prefix is expected rather than "${f.dst}".`, 1); return; }
+      for (const r of sel) {
+        const p = [];
+        if (r.type) p.push(r.type + ' ');
+        p.push(r.dst === 'default' ? 'default ' : famC(!!r.v6, r.dst + ' '));
+        if (f.table === 'all' && r.t === 'local') p.push('table local ');
+        if (r.via) p.push('via ' + famC(!!r.v6, r.via + ' '));
+        if (!f.dev) p.push('dev ' + C.ifname(r.dev + ' '));
+        if (r.proto) p.push(`proto ${r.proto} `);
+        if (r.scope) p.push(`scope ${r.scope} `);
+        if (r.src) p.push('src ' + famC(false, r.src + ' '));
+        if (r.metric != null) p.push(`metric ${r.metric} `);
+        if (r.linkdown) p.push('linkdown ');
+        if (r.pref) p.push('pref medium ');
+        print(p.join(''), 'pre');
+      }
+      if (!only6 && f.table === 'main' && !f.dev && f.dst == null && !f.proto && !f.scope && !dev.ifaces.some((i) => i.rt && i.rt.ip != null && i.rt.gw != null)) {
+        const statics = rows.some((r) => r.static);
+        print(statics ? '  ↳ 沒有 default 那一行：這台沒有預設閘道，只到得了直連的網段與上面列出的靜態路由' : '  ↳ 沒有 default 那一行：這台沒有預設閘道，只到得了同一個網段', 'hint');
+      }
       return;
     }
-    if (is('neighbour') || is('neighbor')) {
+    if (kind === 'neigh') {
       // 鄰居表：IPv4 的部分就是 ARP 快取，IPv6 的部分是用 Neighbor Solicitation 問來的（-4 / -6 只看一種）
-      const act = argv[1] || 'show';
-      if (act === 'flush') {
-        if (!argv[2]) { print('Flush requires arguments.', 'bad'); print('  ↳ sudo ip neigh flush all（或 flush dev eth0）', 'hint'); return; }
-        if (!sudo) { needRoot('清掉鄰居表'); return; }
+      if (sub === 'flush') {
+        if (!rest.length) { fail('Flush requires arguments.', 1); print('  ↳ sudo ip neigh flush all（或 flush dev eth0）', 'hint'); return; }
+        if (!sudo) { needRoot('清掉鄰居表'); setCode(2); return; }
         if (!only6) clearArp(st(), dev);
         if (!only4) clearNd(st(), dev);
         app.refreshLive();
         return;
       }
-      if (/^del/.test(act)) {
-        const ip = parseIp(argv[2] || ''), tbl = ((st().dyn || {}).arp || {})[dev.id];
-        const ip6 = ip == null ? parseIp6(argv[2] || '') : null, tbl6 = ((st().dyn || {}).nd6 || {})[dev.id];
-        if (ip == null && ip6 == null) { print('用法：sudo ip neigh del <IP> dev eth0', 'warn'); return; }
-        if (!sudo) { needRoot('改鄰居表'); return; }
-        const fail = ((st().dyn || {}).arpFail || {})[dev.id];
-        if (ip != null && ((tbl && tbl[ip] != null) || (fail && fail[ip]))) { if (tbl) delete tbl[ip]; if (fail) delete fail[ip]; app.refreshLive(); }
+      if (sub === 'delete') {
+        const ip = parseIp(rest[0] || ''), tbl = ((st().dyn || {}).arp || {})[dev.id];
+        const ip6 = ip == null ? parseIp6(rest[0] || '') : null, tbl6 = ((st().dyn || {}).nd6 || {})[dev.id];
+        if (ip == null && ip6 == null) { print('用法：sudo ip neigh del <IP> dev eth0', 'warn'); setCode(1); return; }
+        if (!sudo) { needRoot('改鄰居表'); setCode(2); return; }
+        const failT = ((st().dyn || {}).arpFail || {})[dev.id];
+        if (ip != null && ((tbl && tbl[ip] != null) || (failT && failT[ip]))) { if (tbl) delete tbl[ip]; if (failT) delete failT[ip]; app.refreshLive(); }
         else if (ip6 != null && tbl6 && tbl6[fmtIp6(ip6)]) { delete tbl6[fmtIp6(ip6)]; app.refreshLive(); }
-        else print('RTNETLINK answers: No such file or directory', 'bad');
+        else fail('RTNETLINK answers: No such file or directory', 2);
         return;
       }
+      if (sub !== 'show') {
+        if ((sub === 'add' || sub === 'change' || sub === 'replace') && denied()) return;
+        notSim(`ip neigh ${sub}`);
+        return;
+      }
+      // ip neigh show [dev 介面] [位址] [nud 狀態]：指定了 dev 就不再印 dev 那一段
+      const f = { dev: null, to: null, nud: null };
+      for (let k = 0; k < rest.length; k++) {
+        const x = rest[k], next = () => (k + 1 < rest.length ? rest[++k] : null);
+        if (x === 'dev') { const v = next(); if (v == null) { noArg(); return; } f.dev = v; }
+        else if (x === 'nud') {
+          const v = next(); if (v == null) { noArg(); return; }
+          const S = ['delay', 'failed', 'incomplete', 'noarp', 'none', 'permanent', 'probe', 'reachable', 'stale', 'all'];
+          if (!S.includes(v.toLowerCase())) { fail(`Error: argument "${v}" is wrong: nud state is bad`, 255); return; }
+          f.nud = v.toUpperCase();
+        } else if (x === 'to') { const v = next(); if (v == null) { noArg(); return; } f.to = v; }
+        else if (f.to == null) f.to = x;
+        else { fail(`Error: either "to" is duplicate, or "${x}" is a garbage.`, 255); return; }
+      }
+      if (f.dev && f.dev !== 'lo' && !ifOf(f.dev)) { fail(`Cannot find device "${f.dev}"`, 1); return; }
       // 問不到的位址也列出來：INCOMPLETE（還在問）、FAILED（問了三次都沒有回答，沒有 lladdr）
       const have = only6 ? [] : arpRows(st(), dev), haveIp = new Set(have.map((r) => r.ip));
       const rows = [...have, ...(only6 ? [] : arpFailRows(st(), dev).filter((r) => !haveIp.has(r.ip)))].sort((a, b) => a.ip - b.ip), up = dev.ifaces.filter((x) => x.rt && x.rt.ip != null);
+      const ND = { REACH: 'REACHABLE', STALE: 'STALE', DELAY: 'DELAY', PROBE: 'PROBE', INCMP: 'FAILED' };
+      const all = [];
       for (const r of rows) {
         const i = up.find((x) => sameNet(r.ip, x.rt.ip, x.rt.bits)) || up[0];
-        print(r.state ? `${fmtIp(r.ip)} dev ${i ? i.id : 'eth0'} ${r.state}` : `${fmtIp(r.ip)} dev ${i ? i.id : 'eth0'} lladdr ${r.mac} ${r.age < 30 ? 'REACHABLE' : 'STALE'}`, 'pre');
+        all.push({ v6: false, ip: fmtIp(r.ip), dev: i ? i.id : 'eth0', mac: r.state ? null : r.mac, state: r.state || (r.age < 30 ? 'REACHABLE' : 'STALE') });
       }
-      if (rows.some((r) => r.state === 'INCOMPLETE') && !app.neighIncTold) { app.neighIncTold = true; print('  ↳ INCOMPLETE：ARP 已經問出去了、還在等回答（每秒再問一次），還沒有 MAC；送往這個位址的封包先在核心裡排隊。3 秒後還是問不到就變成 FAILED', 'hint'); }
-      if (rows.some((r) => r.state === 'FAILED') && !app.neighFailTold) { app.neighFailTold = true; print('  ↳ FAILED：問了三次 ARP 都沒有回答（沒有這台、關機了、線沒接上，或不在同一個 VLAN）。項目會一直留著，直到下一次問到或 sudo ip neigh flush all', 'hint'); }
       // IPv6：REACHABLE 30 秒沒再確認就變 STALE（項目還在、照樣能用）；用到 STALE 的項目是 DELAY，5 秒後用單點傳送的 NS 確認 (PROBE)
-      const ND = { REACH: 'REACHABLE', STALE: 'STALE', DELAY: 'DELAY', PROBE: 'PROBE', INCMP: 'FAILED' };
       const rows6 = only4 ? [] : ndRows(st(), dev);
-      for (const r of rows6) print(`${r.key} dev ${r.iface}${r.mac ? ' lladdr ' + r.mac : ''}${r.router ? ' router' : ''} ${ND[r.state]}`, 'pre');
-      if (!rows.length && !rows6.length) print(only6 ? '  ↳ IPv6 的鄰居表是空的：先 ping 一個 IPv6 位址，電腦才會用 Neighbor Solicitation 去問它的 MAC' : '  ↳ 鄰居表（ARP 快取）是空的：先 ping 一個位址，電腦才會去問它的 MAC。項目一陣子沒用到就會過期', 'hint');
+      for (const r of rows6) all.push({ v6: true, ip: r.key, dev: r.iface, mac: r.mac || null, router: !!r.router, state: ND[r.state] });
+      const inTo = (x) => {
+        if (f.to == null) return true;
+        const [a, b] = f.to.split('/');
+        if (x.v6) { const p = parseIp6(a), q = parseIp6(x.ip); return p != null && q != null && (b == null ? p === q : net6(p, +b) === net6(q, +b)); }
+        const p = parseIp(a), q = parseIp(x.ip);
+        return p != null && q != null && (b == null ? p === q : sameNet(p, q, +b));
+      };
+      const shown = all.filter((x) => (!f.dev || x.dev === f.dev) && inTo(x) && (!f.nud || f.nud === 'ALL' || x.state === f.nud));
+      for (const x of shown) print(famC(x.v6, x.ip + ' ') + (f.dev ? '' : 'dev ' + C.ifname(x.dev + ' ')) + (x.mac ? 'lladdr ' + C.mac(x.mac + ' ') : '') + (x.router ? 'router ' : '') + x.state + ' ', 'pre');
+      if (shown.some((r) => r.state === 'INCOMPLETE') && !app.neighIncTold) { app.neighIncTold = true; print('  ↳ INCOMPLETE：ARP 已經問出去了、還在等回答（每秒再問一次），還沒有 MAC；送往這個位址的封包先在核心裡排隊。3 秒後還是問不到就變成 FAILED', 'hint'); }
+      if (shown.some((r) => r.state === 'FAILED' && !r.v6) && !app.neighFailTold) { app.neighFailTold = true; print('  ↳ FAILED：問了三次 ARP 都沒有回答（沒有這台、關機了、線沒接上，或不在同一個 VLAN）。項目會一直留著，直到下一次問到或 sudo ip neigh flush all', 'hint'); }
+      if (!all.length) print(only6 ? '  ↳ IPv6 的鄰居表是空的：先 ping 一個 IPv6 位址，電腦才會用 Neighbor Solicitation 去問它的 MAC' : '  ↳ 鄰居表（ARP 快取）是空的：先 ping 一個位址，電腦才會去問它的 MAC。項目一陣子沒用到就會過期', 'hint');
       return;
     }
-    if (is('maddress')) {
+    if (kind === 'maddress') {
       // 加入的群播群組（224.0.0.1 是每台主機都在的 all-hosts 群組）
       print('1:\tlo', 'pre');
       print('\tinet  224.0.0.1', 'pre');
@@ -1911,83 +2087,169 @@ export function buildTerminal(ctx, body) {
       });
       return;
     }
-    if (!is('address') && !is('link')) { print(`Object "${sub}" is unknown, try "ip help".`, 'bad'); return; }
-    const linkOnly = !is('address');
-    const want = argv.includes('dev') ? argv[argv.indexOf('dev') + 1] : argv[1] === 'show' || argv[1] === 'list' ? argv[2] : null;
-    if (want && want !== 'lo' && !ifOf(want)) { print(`Device "${want}" does not exist.`, 'bad'); return; }
-    const bc = (ip, bits) => fmtIp((ip | (bits >= 32 ? 0 : 0xffffffff >>> bits)) >>> 0);
-    const lft = (sec) => { const s = sec == null ? 'forever' : Math.max(0, Math.ceil(sec)) + 'sec'; return `       valid_lft ${s} preferred_lft ${s}`; };
-    const flagsOf = (up) => (up ? 'BROADCAST,MULTICAST,UP,LOWER_UP' : 'NO-CARRIER,BROADCAST,MULTICAST,UP');
+    // ip address / ip link（ipaddress.c 的 ipaddr_list_flush_or_save）
+    const doLink = kind === 'link', fam = doLink ? 'link' : o.fam;
+    const f = { dev: null, scope: null, up: false, to: null, label: null, flags: [] };
+    // get_filter：位址的旗標（dynamic = 沒有 permanent、primary = 沒有 secondary；前面加 - 是反過來）
+    const FLAG = ['permanent', 'dynamic', 'secondary', 'primary', 'temporary', 'tentative', 'deprecated', 'dadfailed', 'home', 'nodad', 'mngtmpaddr', 'noprefixroute', 'autojoin', 'optimistic', 'stable-privacy'];
+    for (let k = 0; k < rest.length; k++) {
+      const x = rest[k], next = () => (k + 1 < rest.length ? rest[++k] : null);
+      if (x === 'to') { const v = next(); if (v == null) { noArg(); return; } f.to = v; }
+      else if (x === 'scope') {
+        const v = next(); if (v == null) { noArg(); return; }
+        if (!['host', 'link', 'global', 'site', 'all', '0', '200', '253', '254'].includes(v)) { fail([`Error: argument "${v}" is wrong: invalid "scope"`, ''], 255); return; }
+        f.scope = { 0: 'global', 200: 'site', 253: 'link', 254: 'host' }[v] || v;
+      } else if (x === 'up') f.up = true;
+      else if (!doLink && FLAG.includes(x.replace(/^-/, ''))) f.flags.push(x);
+      else if (x === 'label') { const v = next(); if (v == null) { noArg(); return; } f.label = v; }
+      else if (['group', 'master', 'vrf', 'type'].includes(x)) { notSim(`ip ${doLink ? 'link' : 'address'} show 的 ${x}`); return; }
+      else if (x === 'nomaster') { /* 這台的網路卡都沒有 master（veth 接在 docker0 的除外） */ }
+      else {
+        let d = x;
+        if (x === 'dev') { d = next(); if (d == null) { noArg(); return; } }
+        else if (matches(x, 'help')) { fail(doLink ? IP_HELP.link : IP_HELP.address, 255); return; }
+        if (f.dev != null) { fail(`Error: either "dev" is duplicate, or "${d}" is a garbage.`, 255); return; }
+        f.dev = d;
+      }
+    }
+    // 這台的網路卡（ifindex 1 是 lo），docker 主機多了 docker0 與每個容器的 veth
+    const lft = (sec) => (sec == null ? 'forever' : Math.max(0, Math.ceil(sec)) + 'sec');
     const v6Of = (i) => (i.rt && i.rt.v6 && i.rt.v6.ll != null ? i.rt.v6 : null);
-    const shown = dev.ifaces.filter((i) => !want || i === ifOf(want));
+    const links = [];
+    const notes = [];
+    let dyn6 = false, tmp6 = false;
+    links.push({
+      idx: 1, name: 'lo', flags: 'LOOPBACK,UP,LOWER_UP', mtu: 65536, qdisc: 'noqueue', state: 'UNKNOWN', qlen: 1000, type: 'loopback', mac: '00:00:00:00:00:00', brd: '00:00:00:00:00:00',
+      addrs: [
+        { v6: false, ip: '127.0.0.1', bits: 8, scope: 'host', flags: [], set: ['permanent'], label: 'lo', valid: 'forever', pref: 'forever' },
+        { v6: true, ip: '::1', bits: 128, scope: 'host', flags: ['noprefixroute'], set: ['permanent', 'noprefixroute'], valid: 'forever', pref: 'forever' },
+      ],
+    });
+    let n = 1;
+    for (const i of dev.ifaces) {
+      n++;
+      const rt = i.rt || {}, up = !!rt.link, v6 = v6Of(i), wl = i.bind.t === 'wlan';
+      const L = { idx: n, name: i.id, flags: up ? 'BROADCAST,MULTICAST,UP,LOWER_UP' : 'NO-CARRIER,BROADCAST,MULTICAST,UP', mtu: ipMtu(st(), dev, i), qdisc: wl ? 'noqueue' : 'fq_codel', state: up ? 'UP' : 'DOWN', qlen: 1000,
+        type: 'ether', mac: String(rt.mac || '').toLowerCase(), brd: 'ff:ff:ff:ff:ff:ff', perm: i.hwaddr ? permMac(i) : null, cls: up ? 'pre' : 'warn', addrs: [], iface: i };
+      if (rt.ip != null) {
+        const ll = rt.src === 'apipa', dyn = i.mode === 'dhcp' && !ll;
+        L.addrs.push({ v6: false, ip: fmtIp(rt.ip), bits: rt.bits, brd: fmtIp((rt.ip | (rt.bits >= 32 ? 0 : 0xffffffff >>> rt.bits)) >>> 0), scope: ll ? 'link' : 'global', flags: dyn ? ['dynamic'] : [], set: dyn ? ['dynamic'] : ['permanent'], label: i.id,
+          valid: lft(rt.exp != null && !ll ? rt.exp - st().clock : null), pref: lft(rt.exp != null && !ll ? rt.exp - st().clock : null), cls: ll ? 'warn' : 'pre' });
+      }
+      if (v6) {
+        for (const a of addrs6(v6)) {
+          const fl = a.tmp ? ['temporary', ...(a.dep ? ['deprecated'] : []), 'dynamic'] : a.src === 'slaac' ? ['dynamic', 'mngtmpaddr', 'noprefixroute'] : a.src === 'dhcp6' ? ['dynamic', 'noprefixroute'] : [];
+          const l = lft6(st(), i, a);
+          L.addrs.push({ v6: true, ip: fmtIp6(a.ip), bits: a.bits, scope: 'global', flags: fl, set: fl.length ? fl : ['permanent'], valid: l ? Math.ceil(l.valid) + 'sec' : 'forever', pref: l ? Math.ceil(l.pref) + 'sec' : 'forever', src: a.src, tmp: a.tmp });
+        }
+        const fl = privacy6(dev) ? ['noprefixroute'] : [];
+        L.addrs.push({ v6: true, ip: fmtIp6(v6.ll), bits: 64, scope: 'link', flags: fl, set: ['permanent', ...fl], valid: 'forever', pref: 'forever' });
+      }
+      links.push(L);
+    }
+    if (dev.docker) {
+      // 沒有容器的時候 docker0 沒有接任何一條 veth：NO-CARRIER、state DOWN
+      links.push({ idx: ++n, name: 'docker0', flags: ctrs.length ? 'BROADCAST,MULTICAST,UP,LOWER_UP' : 'NO-CARRIER,BROADCAST,MULTICAST,UP', mtu: 1500, qdisc: 'noqueue', state: ctrs.length ? 'UP' : 'DOWN', type: 'ether', mac: '02:42:5e:9a:1c:07', brd: 'ff:ff:ff:ff:ff:ff', docker: true,
+        addrs: [{ v6: false, ip: '172.17.0.1', bits: 16, brd: '172.17.255.255', scope: 'global', flags: [], set: ['permanent'], label: 'docker0', valid: 'forever', pref: 'forever' }] });
+      for (const x of ctrs) {
+        n++;
+        // veth 的 MAC 是核心亂數產生的（eth_random_addr：第一個位元組清掉群播位元、設定本地管理位元）
+        const b0 = ((parseInt(x.id.slice(0, 2), 16) & 0xfe) | 0x02).toString(16).padStart(2, '0');
+        links.push({ idx: n, name: `veth${x.id.slice(1, 8)}@if${2 * n}`, flags: 'BROADCAST,MULTICAST,UP,LOWER_UP', mtu: 1500, qdisc: 'noqueue', master: 'docker0', state: 'UP', type: 'ether', docker: true, netnsid: 0,
+          mac: `${b0}:${x.id.slice(2, 4)}:${x.id.slice(4, 6)}:1e:0b:${x.ip.split('.')[3].padStart(2, '0').slice(-2)}`, brd: 'ff:ff:ff:ff:ff:ff', addrs: [] });
+      }
+    }
+    // dev 指定的網路卡（veth 的名字可以只打 @ 前面那一段）
+    const byName = (x) => links.find((l) => l.name === x || l.name.split('@')[0] === x || (l.iface && l.iface.label === x));
+    if (f.dev != null && !byName(f.dev)) { fail(`Device "${f.dev}" does not exist.`, 1); return; }
+    // 位址的篩選：-4 / -6、scope、to 網段、label（fnmatch 的萬用字元）、旗標
+    const glob = (p) => new RegExp('^' + p.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+    const inPfx = (a) => {
+      if (f.to == null) return true;
+      const [x, b] = f.to.split('/');
+      if (a.v6) { const p = parseIp6(x), q = parseIp6(a.ip); return p != null && q != null && (b == null ? p === q : net6(p, +b) === net6(q, +b)); }
+      const p = parseIp(x), q = parseIp(a.ip);
+      return p != null && q != null && (b == null ? p === q : sameNet(p, q, +b));
+    };
+    const toFam = f.to == null ? null : f.to.includes(':') ? 'inet6' : 'inet';
+    const fam2 = fam || toFam;
+    const flagOk = (a) => f.flags.every((x) => {
+      const inv = x.startsWith('-'), nm = x.replace(/^-/, '');
+      const has = nm === 'dynamic' ? !a.set.includes('permanent') : nm === 'primary' ? !a.set.includes('secondary') && !a.set.includes('temporary') : nm === 'secondary' ? a.set.includes('temporary') : a.set.includes(nm);
+      return inv ? !has : has;
+    });
+    const addrOk = (L, a) => (!fam2 || fam2 === 'link' || (fam2 === 'inet6') === a.v6) && (!f.scope || f.scope === 'all' || a.scope === f.scope) && inPfx(a) && flagOk(a)
+      && (!f.label || glob(f.label).test(a.label || L.name));
+    let shown = links.filter((L) => f.dev == null || L === byName(f.dev));
+    // ipaddr_filter：-4 / -6 或有篩選的時候，沒有符合的位址的網路卡整個不列（完全沒有位址的網路卡，沒指定 -4 / -6 的話照列）
+    if (!doLink && fam2 !== 'link') shown = shown.filter((L) => L.addrs.some((a) => addrOk(L, a)) || (!L.addrs.length && !fam2));
+    const SL = o.oneline ? '\\' : null;
+    const linkHead = (L) => `${L.idx}: ` + C.ifname(`${L.name}: `) + `<${L.flags}> mtu ${L.mtu} qdisc ${L.qdisc} ` + (L.master ? `master ${L.master} ` : '') + 'state ' + C.state(L.state, L.state + ' ')
+      + (doLink ? 'mode DEFAULT ' : '') + 'group default ' + (L.qlen ? `qlen ${L.qlen}` : '');
+    const linkAddr = (L) => `    link/${L.type} ` + C.mac(L.mac) + ' brd ' + C.mac(L.brd) + (L.perm ? ' permaddr ' + C.mac(L.perm) : '') + (L.netnsid != null ? ` link-netnsid ${L.netnsid}` : '');
+    const statLines = (L) => {
+      const i = L.iface;
+      if (!stats || !i || !i.bind.port) return [];
+      const x = counters(st(), dev.id, i.bind.port), rxErr = x.crc + x.runts + (x.giants || 0);
+      if (x.giants) notes.push(`${i.id} 收到 ${x.giants} 個比網卡的 MTU 還大的訊框，被丟掉了：網段裡有人開了 Jumbo Frame，這台沒有`);
+      if (rxErr - (x.giants || 0) > 0 || x.late) notes.push(`${i.id} 有收送的錯誤：ethtool -S ${i.id} 看是哪一種（CRC、late collision…），ethtool ${i.id} 看雙工`);
+      if (x.imc) notes.push('收到的群播 (mcast) 大多是交換器的 STP BPDU（每 2 秒一個）');
+      return [
+        ['    RX:  bytes packets errors dropped  missed   mcast', 'pre'],
+        [`    ${String(x.ib).padStart(10)} ${String(x.ip).padStart(7)} ${String(rxErr).padStart(6)} ${'0'.padStart(7)} ${'0'.padStart(7)} ${String(x.imc).padStart(7)}`, rxErr ? 'bad' : 'pre'],
+        ['    TX:  bytes packets errors dropped carrier collsns', 'pre'],
+        [`    ${String(x.ob).padStart(10)} ${String(x.op).padStart(7)} ${String(x.late).padStart(6)} ${'0'.padStart(7)} ${'0'.padStart(7)} ${String(x.coll || 0).padStart(7)}`, x.late ? 'bad' : 'pre'],
+      ];
+    };
+    // 一個位址的兩行（print_addrinfo）：每一段後面都有空白，所以沒有 label 的 inet6 那一行結尾是空白
+    const addrLines = (L, a) => [
+      [`    ${a.v6 ? 'inet6' : 'inet'} ` + C.fam(a.v6, a.ip) + `/${a.bits} ` + (a.brd ? 'brd ' + C.fam(a.v6, a.brd + ' ') : '') + `scope ${a.scope} ` + a.flags.map((x) => x + ' ').join('') + (a.label || ''), a.cls || 'pre'],
+      [`       valid_lft ${a.valid} preferred_lft ${a.pref}`, 'pre'],
+    ];
     if (brief) {
-      if (!want || want === 'lo') print(`${'lo'.padEnd(17)}${'UNKNOWN'.padEnd(15)}${linkOnly ? '00:00:00:00:00:00 <LOOPBACK,UP,LOWER_UP>' : [only6 ? '' : '127.0.0.1/8', only4 ? '' : '::1/128'].filter(Boolean).join(' ')}`, 'pre');
-      for (const i of shown) {
-        const rt = i.rt || {}, v6 = v6Of(i);
-        const addrs = [rt.ip != null && !only6 ? `${fmtIp(rt.ip)}/${rt.bits}` : '', ...(v6 && !only4 ? [...addrs6(v6).map((a) => `${fmtIp6(a.ip)}/${a.bits}`), `${fmtIp6(v6.ll)}/64`] : [])].filter(Boolean).join(' ');
-        print(`${i.id.padEnd(17)}${(rt.link ? 'UP' : 'DOWN').padEnd(15)}${linkOnly ? `${String(rt.mac || '').toLowerCase()} <${flagsOf(!!rt.link)}>` : addrs}`, rt.link ? 'pre' : 'warn');
+      // ip -br：一張網路卡一行（名稱 16 格、狀態 14 格，顏色把補的空白也包進去）
+      for (const L of shown) {
+        const head = C.ifname(L.name.padEnd(16) + ' ') + C.state(L.state, L.state.padEnd(14) + ' ');
+        const body = doLink || fam2 === 'link' ? C.mac(L.mac + ' ') + `<${L.flags}> ` : L.addrs.filter((a) => addrOk(L, a)).map((a) => C.fam(a.v6, a.ip) + `/${a.bits} `).join('');
+        print(head + body, L.cls || 'pre');
       }
       return;
     }
-    const notes = [];
-    let n = 1, dyn6 = false, tmp6 = false;
-    if (!want || want === 'lo') {
-      print('1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000', 'pre');
-      print('    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00', 'pre');
-      if (!linkOnly && !only6) { print('    inet 127.0.0.1/8 scope host lo', 'pre'); print(lft(null), 'pre'); }
-      if (!linkOnly && !only4) { print('    inet6 ::1/128 scope host', 'pre'); print(lft(null), 'pre'); }
-    }
-    for (const i of dev.ifaces) {
-      n++;
-      if (!shown.includes(i)) continue;
-      const rt = i.rt || {}, up = !!rt.link, v6 = v6Of(i), wl = i.bind.t === 'wlan';
-      print(`${n}: ${i.id}: <${flagsOf(up)}> mtu ${ipMtu(st(), dev, i)} qdisc ${wl ? 'noqueue' : 'fq_codel'} state ${up ? 'UP' : 'DOWN'} group default qlen 1000`, up ? 'pre' : 'warn');
-      print(`    link/ether ${String(rt.mac || '').toLowerCase()} brd ff:ff:ff:ff:ff:ff${i.hwaddr ? ' permaddr ' + permMac(i) : ''}`, 'pre');
-      if (stats && i.bind.port) {
-        const x = counters(st(), dev.id, i.bind.port), rxErr = x.crc + x.runts + (x.giants || 0);
-        print('    RX:  bytes packets errors dropped  missed   mcast', 'pre');
-        print(`    ${String(x.ib).padStart(10)} ${String(x.ip).padStart(7)} ${String(rxErr).padStart(6)} ${'0'.padStart(7)} ${'0'.padStart(7)} ${String(x.imc).padStart(7)}`, rxErr ? 'bad' : 'pre');
-        print('    TX:  bytes packets errors dropped carrier collsns', 'pre');
-        print(`    ${String(x.ob).padStart(10)} ${String(x.op).padStart(7)} ${String(x.late).padStart(6)} ${'0'.padStart(7)} ${'0'.padStart(7)} ${String(x.coll || 0).padStart(7)}`, x.late ? 'bad' : 'pre');
-        if (x.giants) notes.push(`${i.id} 收到 ${x.giants} 個比網卡的 MTU 還大的訊框，被丟掉了：網段裡有人開了 Jumbo Frame，這台沒有`);
-        if (rxErr - (x.giants || 0) > 0 || x.late) notes.push(`${i.id} 有收送的錯誤：ethtool -S ${i.id} 看是哪一種（CRC、late collision…），ethtool ${i.id} 看雙工`);
-        if (x.imc) notes.push('收到的群播 (mcast) 大多是交換器的 STP BPDU（每 2 秒一個）');
+    for (const L of shown) {
+      const block = [];
+      const label = !doLink && f.label != null; // 用 label 篩選的時候只印位址，不印網路卡那兩行
+      const noLink = !doLink && fam2 !== 'link' && !!SL; // ip -o address：只印位址，每一行前面是「編號: 名稱」
+      if (!label && !noLink) {
+        block.push([linkHead(L), L.cls || 'pre']);
+        if (!fam2 || fam2 === 'link' || o.details) block.push([linkAddr(L), 'pre']);
+        if (doLink) block.push(...statLines(L));
       }
-      if (!linkOnly) {
-        if (rt.ip != null && !only6) {
-          const ll = rt.src === 'apipa';
-          print(`    inet ${fmtIp(rt.ip)}/${rt.bits} brd ${bc(rt.ip, rt.bits)} scope ${ll ? 'link' : 'global'} ${i.mode === 'dhcp' && !ll ? 'dynamic ' : ''}${i.id}`, ll ? 'warn' : 'pre');
-          print(lft(rt.exp != null && !ll ? rt.exp - st().clock : null), 'pre');
+      if (SL && block.length) print(block.map((b) => b[0]).join(SL), block.some((b) => b[1] === 'warn') ? 'warn' : 'pre');
+      else for (const b of block) print(b[0], b[1]);
+      if (!doLink && fam2 !== 'link') {
+        for (const a of L.addrs) {
+          if (!addrOk(L, a)) continue;
+          if (a.v6 && (a.src === 'slaac' || a.src === 'dhcp6')) dyn6 = true;
+          if (a.tmp) tmp6 = true;
+          const ls = addrLines(L, a);
+          // ip -o：「編號: 名稱」接著位址，兩行用 \ 接成一行
+          if (SL) print(`${L.idx}: ${L.name.split('@')[0]}` + ls.map((x) => x[0]).join(SL), ls[0][1]);
+          else for (const x of ls) print(x[0], x[1]);
         }
-        if (v6 && !only4) {
-          for (const a of addrs6(v6)) {
-            if (a.src === 'slaac' || a.src === 'dhcp6') dyn6 = true;
-            if (a.tmp) tmp6 = true;
-            const flags = a.tmp ? ` temporary${a.dep ? ' deprecated' : ''} dynamic` : a.src === 'slaac' ? ' dynamic mngtmpaddr noprefixroute' : a.src === 'dhcp6' ? ' dynamic noprefixroute' : '';
-            print(`    inet6 ${fmtIp6(a.ip)}/${a.bits} scope global${flags}`, 'pre');
-            const l = lft6(st(), i, a);
-            print(l ? `       valid_lft ${Math.ceil(l.valid)}sec preferred_lft ${Math.ceil(l.pref)}sec` : lft(null), 'pre');
-          }
-          print(`    inet6 ${fmtIp6(v6.ll)}/64 scope link${privacy6(dev) ? ' noprefixroute' : ''}`, 'pre');
-          print(lft(null), 'pre');
-        }
+      }
+      // ip -s address：計數器印在位址的後面（ip -s link 是接在 link/ether 那一行後面）
+      if (!doLink && !label && !noLink) for (const s of statLines(L)) print(s[0], s[1]);
+      const i = L.iface;
+      if (i && !doLink && fam2 !== 'link') {
+        const rt = i.rt || {}, v6 = v6Of(i);
         if (rt.src === 'apipa') notes.push(`${i.id} 的 169.254.x.x 是 IPv4 link-local 位址（Windows 叫 APIPA）：向 DHCP 要不到位址，自己編了一個。沒有閘道，只能和同網段裡同樣情況的主機互通${rt.note ? '（' + rt.note + '）' : ''}`);
-        else if (up && rt.ip == null && !only6) notes.push(`${i.id} 沒有 IPv4 位址${rt.note ? '：' + rt.note : ''}`);
+        else if (rt.link && rt.ip == null && !only6) notes.push(`${i.id} 沒有 IPv4 位址${rt.note ? '：' + rt.note : ''}`);
         if (rt.held) notes.push(`${i.id} 目前連不到 DHCP 伺服器，先繼續用還沒到期的租約（valid_lft 是剩下的秒數）`);
         if (v6 && v6.dhcp && !v6.dhcp.ok) notes.push(`${i.id} 的 DHCPv6 失敗：${v6.dhcp.why}`);
       }
-      if (!up) notes.push(`${i.id} 是 NO-CARRIER / DOWN：${wl ? 'Wi-Fi 沒有連上' : '網路線沒有接上，或對面的連接埠沒有啟用'}${rt.note && rt.ip == null ? '（' + rt.note + '）' : ''}`);
+      if (i && !(i.rt || {}).link) notes.push(`${i.id} 是 NO-CARRIER / DOWN：${i.bind.t === 'wlan' ? 'Wi-Fi 沒有連上' : '網路線沒有接上，或對面的連接埠沒有啟用'}${(i.rt || {}).note && (i.rt || {}).ip == null ? '（' + i.rt.note + '）' : ''}`);
     }
-    if (dev.docker && !want) {
-      print(`${++n}: docker0: <BROADCAST,MULTICAST,UP${ctrs.length ? ',LOWER_UP' : ''}> mtu 1500 qdisc noqueue state ${ctrs.length ? 'UP' : 'DOWN'} group default`, 'pre');
-      print('    link/ether 02:42:5e:9a:1c:07 brd ff:ff:ff:ff:ff:ff', 'pre');
-      if (!linkOnly) print('    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0', 'pre');
-      for (const x of ctrs) {
-        print(`${++n}: veth${x.id.slice(1, 8)}@if${2 * n}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue master docker0 state UP group default`, 'pre');
-        print(`    link/ether ${x.id.slice(0, 2)}:${x.id.slice(2, 4)}:${x.id.slice(4, 6)}:1e:0b:${x.ip.split('.')[3].padStart(2, '0').slice(-2)} brd ff:ff:ff:ff:ff:ff`, 'pre');
-      }
-      print('（容器的 172.17.0.x 只存在主機裡的 docker0 橋接網路：每個容器用一條 veth 接上去。外面要連，靠的是發佈的連接埠，docker ps 的 PORTS 欄）', 'hint');
-    }
+    if (dev.docker && f.dev == null && shown.some((L) => L.docker)) print('（容器的 172.17.0.x 只存在主機裡的 docker0 橋接網路：每個容器用一條 veth 接上去。外面要連，靠的是發佈的連接埠，docker ps 的 PORTS 欄）', 'hint');
     if (dyn6) notes.push('inet6 那幾行：dynamic mngtmpaddr 是照路由器通告 (RA) 的前綴自己組出來的（SLAAC）；/128 的 dynamic 是 DHCPv6 給的；scope link 的 fe80:: 是每張網卡都有的連結本機位址');
     if (tmp6) notes.push('temporary 是暫時位址（隱私延伸）：這台往外連線時用它當來源，大約一天換一個，舊的變成 deprecated、七天後消失。別人要連進來請用 mngtmpaddr 那一個，它不會變；兩個的後 64 位元都不是從 MAC 算出來的');
     for (const x of notes) print('  ↳ ' + x, 'hint');

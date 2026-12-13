@@ -2543,11 +2543,11 @@ test('ip neigh 列出問不到的位址：還在問 ARP 是 INCOMPLETE，問了�
   const lines = page.locator('#panel .term-out > *');
   await typeCmd(page, 'ping -c 1 -w 1 192.168.50.99; ip neigh');
   await tick(page, 1);
-  await expect(lines.filter({ hasText: /^192\.168\.50\.99 dev eth0 INCOMPLETE$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^192\.168\.50\.99 dev eth0 INCOMPLETE $/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: 'INCOMPLETE：ARP 已經問出去了、還在等回答' })).toHaveCount(1);
   await tick(page, 3);
   await typeCmd(page, 'clear', 'ip neigh');
-  await expect(lines.filter({ hasText: /^192\.168\.50\.99 dev eth0 FAILED$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^192\.168\.50\.99 dev eth0 FAILED $/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: 'FAILED：問了三次 ARP 都沒有回答' })).toHaveCount(1);
   await typeCmd(page, 'clear', 'sudo ip neigh flush all', 'ip neigh');
   await expect(lines.filter({ hasText: /FAILED|INCOMPLETE/ })).toHaveCount(0);
@@ -3030,4 +3030,40 @@ test('grep -P（PCRE2）：ip addr | grep -oP 取出位址（(?<=inet ) 與 \\K�
   await expect(lines.filter({ hasText: /^grep: the -P option only supports a single pattern$/ })).toHaveCount(1);
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', 'grep -P')).toEqual([]);
+});
+
+test('ip 照 iproute2 6.1：物件與子指令只打開頭（ip a、ip r s）、-c 上色、-o 一個位址一行、-4 不印 link/ether、ip link 有 mode DEFAULT、table local、ip rule、錯誤的結束狀態', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  // -c：介面名稱（連冒號）青色、IPv4 紫紅色、UP 綠色、MAC 黃色（GNOME Terminal 沒設 COLORFGBG，用淺色背景那一組）
+  await typeCmd(page, 'clear', 'ip -c a');
+  await expect(lines.locator('span', { hasText: /^eth0: $/ })).toHaveCSS('color', 'rgb(6, 152, 154)');
+  await expect(lines.locator('span', { hasText: /^10\.0\.10\.50$/ })).toHaveCSS('color', 'rgb(117, 80, 123)');
+  await expect(lines.locator('span', { hasText: /^UP\s*$/ })).toHaveCSS('color', 'rgb(78, 154, 6)');
+  await expect(lines.locator('span', { hasText: /^ff:ff:ff:ff:ff:ff$/ })).toHaveCSS('color', 'rgb(196, 160, 0)');
+  // -o -4：一個位址一行（\ 接起來）、沒有網路卡那兩行；-4 a 不印 link/ether
+  await typeCmd(page, 'clear', 'ip -o -4 a', 'ip -4 a s eth0');
+  await expect(lines.filter({ hasText: /^2: eth0 {4}inet 10\.0\.10\.50\/24 brd 10\.0\.10\.255 scope global eth0\\ {7}valid_lft forever preferred_lft forever$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP group default qlen 1000$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'link/ether' })).toHaveCount(0);
+  // ip l：mode DEFAULT；ip r s table local：自己的位址與廣播位址；ip rule：核心預設的三條規則
+  await typeCmd(page, 'clear', 'ip l', 'ip r s table local', 'ip rule');
+  await expect(lines.filter({ hasText: /^2: eth0: .* state UP mode DEFAULT group default qlen 1000$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^local 10\.0\.10\.50 dev eth0 proto kernel scope host src 10\.0\.10\.50\s*$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^broadcast 10\.0\.10\.255 dev eth0 proto kernel scope link src 10\.0\.10\.50\s*$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^32766:\s+from all lookup main$/ })).toHaveCount(1);
+  // 錯誤：不認得的選項（255）、物件（1）、子指令（255）、沒有這張網卡（1）；-V
+  await typeCmd(page, 'clear', 'ip -v; echo "rc=$?"', 'ip foo; echo "rc=$?"', 'ip a foo; echo "rc=$?"', 'ip a s dev nope; echo "rc=$?"', 'ip -V');
+  await expect(lines.filter({ hasText: /^Option "-v" is unknown, try "ip -help"\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Object "foo" is unknown, try "ip help"\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Command "foo" is unknown, try "ip address help"\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Device "nope" does not exist\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=255$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^ip utility, iproute2-6\.1\.0, libbpf 1\.3\.0$/ })).toHaveCount(1);
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', 'ip iproute2')).toEqual([]);
 });
