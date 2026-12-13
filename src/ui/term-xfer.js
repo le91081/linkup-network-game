@@ -1124,6 +1124,15 @@ export function xferTools(env) {
     if (!h.ok || (h.name ? !files[h.key] : !dirThere(h.dir))) return null;
     return fileMs(env.st(), dev(), h.name ? files[h.key].t ?? -1 : -1).ms;
   };
+  /** test -e / -f / -d / -s / -nt：家目錄裡的檔案與目錄 → { type, size, r, w, x, own, ms, id }；不在家目錄或沒有 → null */
+  const statKind = (name) => {
+    const h = hp(name), files = homeFiles(dev());
+    if (!h.ok) return null;
+    if (!h.name) return dirThere(h.dir) ? { type: 'd', size: 4096, r: true, w: true, x: true, own: true, ms: fileMs(env.st(), dev(), -1).ms, id: 'd:' + h.dir } : null;
+    const f = files[h.key];
+    if (!f) return null;
+    return { type: 'f', size: f.size || 0, r: true, w: true, x: false, own: true, ms: fileMs(env.st(), dev(), f.t ?? -1).ms, id: 'f:' + h.key };
+  };
   /** tee 寫檔案：回傳錯誤訊息（沒有錯就是空字串） */
   const writeText = (name, lines, append) => {
     const h = hp(name);
@@ -1134,7 +1143,7 @@ export function xferTools(env) {
   };
 
   return {
-    isHome, home, names, ftpget, redirOpen, redirWrite, readText, writeText, statTime,
+    isHome, home, names, ftpget, redirOpen, redirWrite, readText, writeText, statTime, statKind,
     /** 現在所在的目錄：提示字元的寫法（~、~/Documents）與相對於家目錄的路徑 */
     where, cwd,
     /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */

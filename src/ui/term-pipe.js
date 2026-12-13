@@ -9,6 +9,8 @@
 //   - ping 這種一直在跑的：每收到一行就送進管線。grep、cut、awk、head、tee、cat 一行一行處理，馬上印；sort、tail、wc、uniq 要讀到結尾才印；
 //     head 收夠了就結束，ping 下一次寫的時候收到 SIGPIPE 也跟著結束（不印統計）；Ctrl+C 中斷的是整條管線。
 
+import { subEnd } from './term-loop.js';
+
 /** bash 的變數（echo $HOME）：$名稱、${名稱}、$? */
 const expandVar = (s, k, vars) => {
   const m = s.slice(k + 1).match(/^(?:\{(\w+|\?)\}|(\w+|\?))/);
@@ -60,6 +62,8 @@ function redirsOf(seg) {
   const r = { out: null, err: null, in: null };
   for (let k = 0; k < seg.length; k++) {
     const ch = seg[k];
+    // $( … )、`…`：裡面的 > < 是那個指令自己的
+    if (q !== "'") { const e = subEnd(seg, k); if (e >= 0) { text += seg.slice(k, e + 1); k = e; continue; } }
     if (q) { if (ch === q) q = ''; else if (ch === '\\' && q === '"') { text += ch + (seg[k + 1] ?? ''); k++; continue; } text += ch; continue; }
     if (ch === '"' || ch === "'") { q = ch; text += ch; continue; }
     if (ch === '\\') { text += ch + (seg[k + 1] ?? ''); k++; continue; }
@@ -109,6 +113,8 @@ export function splitPipeline(line) {
   let q = '', cur = '';
   for (let k = 0; k < s.length; k++) {
     const ch = s[k];
+    // $( … | … )：裡面的 | 是那個指令自己的管線
+    if (q !== "'") { const e = subEnd(s, k); if (e >= 0) { cur += s.slice(k, e + 1); k = e; continue; } }
     if (q) { if (ch === q) q = ''; else if (ch === '\\' && q === '"') { cur += ch + (s[k + 1] ?? ''); k++; continue; } cur += ch; continue; }
     if (ch === '"' || ch === "'") { q = ch; cur += ch; continue; }
     if (ch === '\\') { cur += ch + (s[k + 1] ?? ''); k++; continue; }
@@ -549,7 +555,7 @@ export function runChain(chain, lines, final, upto = chain.length) {
     const r = f.run(cur, final);
     err.push(...r.err);
     cur = r.lines;
-    status = r.status;
+    if (r.status != null) status = r.status; // $( ) 收集輸出的那一段沒有自己的結束狀態
     if (r.closed) closed = true;
   }
   return { lines: cur, err, status, closed };
@@ -670,8 +676,8 @@ export function exitOf(prog, t, c) {
 }
 
 /** 一個指令結束了：記下結束狀態（`$?`）；intr：被 Ctrl+C 殺掉的（指令串後面的不做） */
-export function setExit(app, id, code, intr) {
-  (app.jobExit ||= {})[id] = { code, intr: !!intr };
+export function setExit(app, id, code, intr, sig) {
+  (app.jobExit ||= {})[id] = { code, intr: !!intr, sig: !!sig };
   (app.lastStatus ||= {})[id] = code;
 }
 
@@ -733,7 +739,7 @@ export function pipeFlush(app, id, final, kind = 'other') {
     p.status = res.status;
     if (app.termPipe[id] === p) delete app.termPipe[id];
     // 管線的結束狀態是最後一個程式的（只有 > 檔名、沒有管線的話是那個指令自己的，由終端機判斷）
-    if (p.chain.length) setExit(app, id, p.status);
+    if (p.chain.some((f) => !f.collect)) setExit(app, id, p.status);
   }
   showHints(p, direct);
   return res;

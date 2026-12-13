@@ -28,7 +28,9 @@ import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { iperfReport, IPERF_PORT, IPERF_MAX_TIME } from '../engine/iperf.js';
 import { rttSamples } from '../engine/latency.js';
 import { addrText, gaiText, nextNote, sshFam, sshRemote } from './term-addrs.js';
-import { FILTER_PROGS, PIPE_PROGS, exitOf, parseSleep, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, shellWords, splitList, splitPipeline } from './term-pipe.js';
+import { FILTER_PROGS, PIPE_PROGS, exitOf, parseSleep, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, shellWords, splitPipeline } from './term-pipe.js';
+import { braceLine, splitTop, parseLoop, loopCtl, isCompound, strayWord, substSpans } from './term-loop.js';
+import { testCmd } from './term-test.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -132,9 +134,13 @@ export function buildTerminal(ctx, body) {
   // 指令接在管線左邊（或 > 檔名）的時候，它印的東西進管線（ui/term-pipe.js），不直接上畫面
   // 正在執行的指令（tap）：從它印的錯誤看出結束狀態（`$?`；ui/term-pipe.js 的 exitOf），程式自己知道的用 setCode 直接給
   let tap = null;
+  /** 正在跑的迴圈已經印過的說明（ui/terminal.js 的 runLoop） */
+  let loopHints = null;
   const setCode = (n) => { if (tap) tap.code = n; };
   const print = (t, c) => {
     if (tap && tap.hushHints && c === 'hint') return;
+    // 迴圈在跑：一樣的說明（↳）只印第一次（每一圈都印的話畫面會被淹掉；不一樣的照印，例如每台主機的 ARP 沒有回應）
+    if (c === 'hint' && loopHints) { const k = String(t); if (loopHints.has(k)) return; loopHints.add(k); }
     if (tap && tap.code == null) { const x = exitOf(tap.prog, t, c); if (x != null) tap.code = x; }
     // curl 的進度表已經開始了：錯誤訊息之前先留下最後那一行（0）
     if (tap && tap.beforeErr && c === 'bad' && /^curl: \(\d+\) /.test(String(t))) { const f = tap.beforeErr; tap.beforeErr = null; f(); }
@@ -548,7 +554,10 @@ export function buildTerminal(ctx, body) {
   /** 這台電腦的 bash 變數（ui/term-env.js）：登入就有的環境變數、HOSTNAME，與 X=1、export 設的 */
   const bashOf = () => shellOf(app, dev, { user: USER, host: HOST, ...rdmaShell(dev) });
   const pwd = () => { const rel = xfer.cwd(); return `/home/${USER}${rel ? '/' + rel : ''}`; };
-  const shVars = () => ({ ...bashOf().vars, PWD: pwd(), '?': (app.lastStatus || {})[dev.id] || 0 });
+  /** 指令替換的結果（這一行用到的）：$( … ) 換成 ${__csN}，展開的規則跟變數一樣（引號外面照空白切開、引號裡原樣） */
+  const csVars = {};
+  let csSeq = 0, csLast = null;
+  const shVars = () => ({ ...bashOf().vars, ...csVars, PWD: pwd(), '?': (app.lastStatus || {})[dev.id] || 0 });
   /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc/resolv.conf、/etc/hostname、/etc/os-release */
   const readFile = (name) => (/^\/etc\/(resolv\.conf|os-release|hostname)$/.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
   const pipeEnv = () => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a) });
@@ -572,32 +581,182 @@ export function buildTerminal(ctx, body) {
    * 一行指令串（a; b、a && b、a || b）：bash 先看整行有沒有語法錯誤（有的話一個都不做），再照順序一個一個做 ——
    * && 前一個成功（結束狀態 0）才做、|| 前一個失敗才做、; 不管。被 Ctrl+C 殺掉的（130）後面都不做了。回傳 false：最後一個失敗了
    */
-  async function runList(line) {
-    const L = splitList(line), parts = L ? L.parts : [{ text: line.trim(), op: '' }];
-    const seqs = (app.listSeq ||= {}), seq = (seqs[dev.id] = (seqs[dev.id] || 0) + 1);
-    let bad = L ? L.bad : '';
-    for (let k = 0; k < parts.length && !bad; k++) {
-      if (isEcnSysfs(parts[k].text)) continue;
-      const pl = splitPipeline(parts[k].text);
-      if (pl && pl.bad) bad = pl.bad;
-      else if (pl && pl.open && k < parts.length - 1) bad = parts[k + 1].op; // a | ; b
+  /** 正在跑的迴圈（for / while / until）：Ctrl+C 停掉它；提示字元等它結束才出來 */
+  const loopOn = () => !!(app.loopRun || {})[dev.id];
+  const loopIntr = (seq) => (app.loopIntr || {})[dev.id] === seq;
+  const setLast = (code) => { (app.lastStatus ||= {})[dev.id] = code; };
+  /**
+   * bash 讀完一整行才執行：語法先整行檢查（複合指令裡面的也是）。回傳 { bad（bash 抱怨的 token）, open（還沒打完：list 是 && / || 結尾）, badName, trail } 或 {}
+   */
+  const listCheck = (text) => {
+    const L = splitTop(text), parts = L ? L.parts : [{ text: text.trim(), op: '' }];
+    if (L && L.bad) return { bad: L.bad };
+    for (let k = 0; k < parts.length; k++) {
+      const t = parts[k].text.replace(/^!\s+/, '');
+      const stray = strayWord(t);
+      if (stray) return { bad: stray };
+      if (isCompound(t)) {
+        const p = parseLoop(t);
+        if (p.bad || p.open || p.badName || p.trail) return p;
+        const subs = p.kind === 'if' ? [...p.arms.flatMap((a) => [a.cond, a.body]), p.els] : [p.cond, p.body];
+        for (const sub of subs) if (sub != null) { const r = listCheck(sub); if (r.bad || r.open || r.badName || r.trail) return r; }
+        continue;
+      }
+      if (isEcnSysfs(t)) continue;
+      const pl = splitPipeline(t);
+      if (pl && pl.bad) return { bad: pl.bad };
+      if (pl && pl.open && k < parts.length - 1) return { bad: parts[k + 1].op }; // a | ; b
     }
-    if (bad) { print(`bash: syntax error near unexpected token \`${bad}'`, 'bad'); (app.lastStatus ||= {})[dev.id] = 2; return false; }
-    if (L && L.open) {
+    if (L && L.open) return { open: true, list: true };
+    if (/\$\(|`/.test(text) && substSpans(text).some((x) => x.open)) return { open: true, sub: true };
+    return {};
+  };
+  /**
+   * 一整行：先做大括號展開（{1..3}、10.0.0.{1,2}：bash 第一個做的展開，引號裡的不算）、檢查語法，再一個一個照順序做
+   * （a; b、a && b、a || b，看前一個的結束狀態決定要不要做下一個）
+   */
+  async function runList(line) {
+    const text = braceLine(line), chk = listCheck(text);
+    if (chk.bad) { print(`bash: syntax error near unexpected token \`${chk.bad}'`, 'bad'); setLast(2); return false; }
+    if (chk.badName) { print(`bash: \`${chk.badName}': not a valid identifier`, 'bad'); setLast(1); return false; }
+    if (chk.open) {
       print('>', 'dim');
-      print('  ↳ 最後是 && 或 ||：真的 bash 會出現「>」等你把下一個指令打完。這個模擬要一次打完整行（例如 ping -c 1 10.0.0.1 && echo ok）', 'hint');
+      print(chk.sub ? '  ↳ 少了 ) 或 `：真的 bash 會出現「>」等你把指令替換打完。這個模擬要一次打完整行（例如 echo "$(hostname)"）' : chk.list ? '  ↳ 最後是 && 或 ||：真的 bash 會出現「>」等你把下一個指令打完。這個模擬要一次打完整行（例如 ping -c 1 10.0.0.1 && echo ok）'
+        : '  ↳ 還沒打完（少了 do / done、then / fi）：真的 bash 會出現「>」等你打下一行。這個模擬要一行打完，中間用 ; 隔開（for i in 1 2 3; do echo $i; done、if ping -c 1 10.0.0.1; then echo up; fi）', 'hint');
       return undefined;
     }
+    if (chk.trail) {
+      print(`  ↳ done / fi 後面接「${chk.trail}」（整個迴圈的輸出進管線或檔案）這個模擬沒有做：把 | 或 > 放進迴圈裡面（for i in 1 2; do ping -c 1 10.0.0.$i | grep ttl; done）`, 'hint');
+      setLast(1);
+      return false;
+    }
+    const seqs = (app.listSeq ||= {}), seq = (seqs[dev.id] = (seqs[dev.id] || 0) + 1);
+    const r = await runSeq(text, seq, 0, false);
+    return r.stop || r.code ? false : undefined;
+  }
+  /**
+   * 一串指令（整行，或迴圈、if 裡面的那一段）：回傳 { code, stop（'abort' 另外打了指令、'intr' Ctrl+C、'fatal' 整行放棄）, brk / cont（還要跳出幾層） }。
+   * loops：外面有幾層迴圈（break 有沒有意義）；nested：在複合指令裡面（每一個指令都要等它結束，下一圈才開始）
+   */
+  async function runSeq(text, seq, loops, nested, collect) {
+    const L = splitTop(text), parts = L ? L.parts : [{ text: text.trim(), op: '' }];
     let status = null;
     for (let k = 0; k < parts.length; k++) {
-      const p = parts[k];
+      const p = parts[k], more = nested || k < parts.length - 1;
       if (status != null && ((p.op === '&&' && status !== 0) || (p.op === '||' && status === 0))) continue;
-      const res = await runOne(p.text, k < parts.length - 1, seq);
-      if (res.abort) return false;
-      status = res.code;
-      if (res.intr) return false;
+      if (loopIntr(seq)) return { code: 130, stop: 'intr' };
+      // ! 指令：結束狀態反過來（0 變 1，其他變 0）
+      const neg = /^!(\s+|$)/.exec(p.text), t = neg ? p.text.slice(neg[0].length) : p.text;
+      let res;
+      if (neg && !t) res = { code: 0 };
+      else if (isCompound(t)) {
+        const c = parseLoop(t);
+        res = c.kind === 'if' ? await runIf(c, seq, loops, collect) : await runLoop(c, seq, loops + 1, collect);
+        if (res.stop) { if (res.stop === 'intr') setLast(res.code); return res; }
+        setLast(res.code);
+        if (res.brk || res.cont) return res;
+      } else {
+        const lc = loopCtl(t);
+        if (lc) {
+          // break / continue（bash 的 break.def）：外面沒有迴圈的話只說一聲，結束狀態 0
+          if (!loops) { print(`bash: ${lc.kind}: only meaningful in a \`for', \`while', or \`until' loop`, 'bad'); setLast(0); status = 0; continue; }
+          if (lc.fatal) { print(lc.err, 'bad'); const ls = (app.lastStatus ||= {}); ls[dev.id] = (ls[dev.id] || 0) | 128; return { code: ls[dev.id], stop: 'fatal' }; }
+          if (lc.err) print(lc.err, 'bad');
+          setLast(lc.code);
+          return { code: lc.code, [lc.kind === 'break' ? 'brk' : 'cont']: lc.n };
+        }
+        res = await runOne(t, more, seq, collect);
+        if (res.abort) return { code: 1, stop: 'abort' };
+        if (res.intr) return { code: res.code, stop: 'intr' };
+        if (res.sig && loops && !app.loopSigTold) {
+          app.loopSigTold = true;
+          print('  ↳ ping 自己接住了 Ctrl+C（印完統計、正常結束），bash 看它不是被訊號結束的，所以迴圈照樣做下一圈（真的 bash 也是這樣）。要停掉整個迴圈：在 sleep 這類直接被 Ctrl+C 結束的指令跑的時候按', 'hint');
+        }
+      }
+      status = neg ? (res.code ? 0 : 1) : res.code;
+      if (neg) setLast(status);
     }
-    return status ? false : undefined;
+    return { code: status ?? 0 };
+  }
+  /** if：照順序試每一個條件，第一個成功（0）的做它的 then；都不成功做 else。結束狀態是做的那一段的，什麼都沒做是 0 */
+  async function runIf(c, seq, loops, collect) {
+    for (const a of c.arms) {
+      const r = await runSeq(a.cond, seq, loops, true, collect);
+      if (r.stop || r.brk || r.cont) return r;
+      if (r.code === 0) return runSeq(a.body, seq, loops, true, collect);
+    }
+    return c.els != null ? runSeq(c.els, seq, loops, true, collect) : { code: 0 };
+  }
+  /** 模擬時間沒有前進的話，while / until 最多轉這麼多圈（真的 bash 會一直轉到 Ctrl+C） */
+  const SPIN_MAX = 1000;
+  /**
+   * for / while / until：for 的字照 bash 展開（$X 照空白切開）、每一圈設定變數（shell 的變數，迴圈結束後留著最後一個值）；
+   * break N / continue N 往外傳；結束狀態是最後一次做的指令的，一圈都沒做是 0
+   */
+  async function runLoop(c, seq, loops, collect) {
+    const runs = (app.loopRun ||= {}), own = !runs[dev.id];
+    if (own) { runs[dev.id] = seq; loopHints = new Set(); }
+    let status = 0, spins = 0, n = 0, clock = st().clock || 0;
+    // 每一圈結束：畫面有機會更新、Ctrl+C 有機會進來；另外打了指令就不做了
+    const step = async () => {
+      n++;
+      if ((st().clock || 0) !== clock) { clock = st().clock || 0; spins = 0; } else spins++;
+      // 讓出去一下（MessageChannel：背景的分頁也不會被拖慢成一秒一次）
+      if (n % 20 === 0) { draw(); await new Promise((ok) => { const ch = new MessageChannel(); ch.port1.onmessage = () => { ch.port1.close(); ok(); }; ch.port2.postMessage(0); }); }
+      if (app.listSeq[dev.id] !== seq) return { code: 1, stop: 'abort' };
+      if (loopIntr(seq)) return { code: 130, stop: 'intr' };
+      if (c.kind !== 'for' && spins >= SPIN_MAX) {
+        print('^C');
+        print(`  ↳ 這個迴圈轉了 ${SPIN_MAX} 圈，模擬時間都沒有前進（裡面沒有 sleep 或 ping 這種要等的指令）：真的 bash 會一直轉到你按 Ctrl+C，這裡先幫你停下來。監看的迴圈通常是 while true; do …; sleep 1; done`, 'hint');
+        return { code: 130, stop: 'intr' };
+      }
+      return null;
+    };
+    // 這一圈的結果：'next'（下一圈）、'stop'（跳出這個迴圈）或要往外傳的結果
+    const after = (r) => {
+      if (r.stop) return r;
+      status = r.code;
+      if (r.brk) return r.brk > 1 ? { code: status, brk: r.brk - 1 } : 'stop';
+      if (r.cont > 1) return { code: status, cont: r.cont - 1 };
+      return 'next';
+    };
+    try {
+      if (c.kind === 'for') {
+        let words = [];
+        if (c.words != null) {
+          const sub = await substAll(c.words.join(' '), seq);
+          if (sub.stop) return { code: sub.code ?? 1, stop: sub.stop };
+          words = shellWords(sub.text, shVars());
+          for (const k of sub.vars) delete csVars[k];
+        }
+        const vars = bashOf().vars;
+        for (const w of words) {
+          vars[c.name] = w;
+          const a = after(await runSeq(c.body, seq, loops, true, collect));
+          if (a === 'stop') break;
+          if (a !== 'next') return a;
+          const s = await step();
+          if (s) return s;
+        }
+      } else {
+        for (;;) {
+          const t = await runSeq(c.cond, seq, loops, true, collect);
+          if (t.stop) return t;
+          if (t.brk) { if (t.brk > 1) return { code: t.code, brk: t.brk - 1 }; status = t.code; break; }
+          if (!t.cont && (t.code === 0) !== (c.kind === 'while')) break;
+          if (!t.cont) {
+            const a = after(await runSeq(c.body, seq, loops, true, collect));
+            if (a === 'stop') break;
+            if (a !== 'next') return a;
+          }
+          const s = await step();
+          if (s) return s;
+        }
+      }
+    } finally {
+      if (own) { delete runs[dev.id]; loopHints = null; if (app.loopIntr) delete app.loopIntr[dev.id]; }
+    }
+    return { code: status };
   }
   /** curl 的 -s（--silent）有、-S（--show-error）沒有：錯誤訊息也不印。短選項可以黏在一起（-fsSL），帶值的選項（-o 檔名）後面那個字不是選項 */
   const curlSilent = (w) => {
@@ -622,13 +781,73 @@ export function buildTerminal(ctx, body) {
    * 指令串裡的一個指令（可能是一條管線）：回傳 { code, intr, abort }。後面還有指令的話，ping、scp / sftp 的互動、ssh 的登入都要等它結束
    * （另外打了指令就不等了：abort）。最後一個還在跑的（ping）：結束狀態等它結束的時候才記（ui/jobs.js）
    */
-  async function runOne(text, more, seq) {
+  async function runOne(text0, more, seq, collect) {
+    const sub = await substAll(text0, seq);
+    if (sub.stop) return sub.stop === 'abort' ? { abort: true } : { code: sub.code, intr: true };
+    const text = sub.text;
+    try {
+      return await runOne1(text, more, seq, collect, sub.code);
+    } finally { for (const k of sub.vars) delete csVars[k]; }
+  }
+  /**
+   * $( … ) 與 `…`：從左到右執行裡面的指令（它的 stderr 照樣印在畫面上），輸出去掉最後的換行，放進暫時的變數。
+   * 回傳 { text（換成 ${__csN} 的這一行）, vars（用到的暫時變數）, code（最後一個指令替換的結束狀態，沒有是 null）, stop }
+   */
+  async function substAll(text, seq) {
+    const spans = /\$\(|`/.test(text) ? substSpans(text) : [];
+    if (!spans.length) return { text, vars: [], code: null };
+    let out = '', at = 0, code = null;
+    const vars = [];
+    for (const s of spans) {
+      out += text.slice(at, s.at);
+      at = s.end;
+      if (s.arith) {
+        out += text.slice(s.at, s.end);
+        if (!app.arithTold) { app.arithTold = true; print('  ↳ 這個模擬的 bash 沒有算術展開 $(( … ))：照原樣留著', 'hint'); }
+        continue;
+      }
+      const r = await capture(s.inner, seq);
+      if (r.stop) { for (const k of vars) delete csVars[k]; return { stop: r.stop, code: r.code }; }
+      const name = `__cs${++csSeq}`;
+      csVars[name] = r.out;
+      vars.push(name);
+      code = r.code;
+      out += '${' + name + '}';
+    }
+    return { text: out + text.slice(at), vars, code };
+  }
+  /** 指令替換裡面的那個指令：一個指令或一條管線（大括號照樣展開）；輸出收進 got */
+  async function capture(inner, seq) {
+    const t = braceLine(inner).trim();
+    if (!t) return { out: '', code: 0 };
+    const chk = listCheck(t);
+    if (chk.bad) { print(`bash: command substitution: line 1: syntax error near unexpected token \`${chk.bad}'`, 'bad'); return { out: '', code: 2 }; }
+    if (chk.badName) { print(`bash: \`${chk.badName}': not a valid identifier`, 'bad'); return { out: '', code: 1 }; }
+    if (chk.open || chk.trail) return { out: '', code: 2 };
+    // 子 shell：裡面設定的變數、export 不會帶出來
+    const sh = bashOf(), keep = { vars: { ...sh.vars }, exp: new Set(sh.exp) }, got = [];
+    let r;
+    try { r = await runSeq(t, seq, 0, true, got); } finally {
+      for (const k of Object.keys(sh.vars)) if (!(k in keep.vars)) delete sh.vars[k];
+      Object.assign(sh.vars, keep.vars);
+      sh.exp.clear(); for (const k of keep.exp) sh.exp.add(k);
+    }
+    if (r.stop === 'abort') return { stop: 'abort' };
+    if (r.stop === 'intr') return { stop: 'intr', code: r.code };
+    return { out: got.join('\n').replace(/\n+$/, ''), code: r.code };
+  }
+  async function runOne1(text, more, seq, collect, csCode) {
     const ex = (app.jobExit ||= {});
     delete ex[dev.id];
     const w = shellWords(splitAssign(text).rest || text), prog = String((w[0] === 'sudo' ? w[1] : w[0]) || '').replace(/^.*\//, '');
     const t = (tap = { prog, code: null, quiet: prog === 'curl' && curlSilent(w) });
     let r;
-    try { r = await run(text, true); } finally { if (tap === t) tap = null; }
+    const savedTap = collect ? tap : null, savedCs = csLast;
+    csLast = csCode;
+    try {
+      if (collect) r = await runPipe(splitPipeline(text) || { segs: [{ text: text.trim(), out: null, err: null, in: null }], bad: '', open: false }, collect);
+      else r = await run(text, true);
+    } finally { if (tap === t) tap = savedTap; csLast = savedCs; }
     while (more && (jobOf(app, dev.id) || interactive()) && app.listSeq[dev.id] === seq) await new Promise((ok) => setTimeout(ok, 80));
     if (app.listSeq[dev.id] !== seq) return { abort: true };
     const j = ex[dev.id], res = j ? { ...j } : { code: t.code != null ? t.code : r === false ? 1 : 0 };
@@ -640,7 +859,7 @@ export function buildTerminal(ctx, body) {
    * 管線與重新導向（ui/term-pipe.js）：bash 先把每一段的 < / > / >> / 2> 檔案打開（> 清成空的；打不開整條都不執行），
    * 管線後面的程式同時啟動（沒有這個程式、選項不對的錯誤馬上印），左邊那個程式印的東西進管線。回傳 false：管線最後一個程式失敗了（a | grep x && b 的 b 不做）
    */
-  async function runPipe(pl) {
+  async function runPipe(pl, collect) {
     if (pl.bad) { print(`bash: syntax error near unexpected token \`${pl.bad}'`, 'bad'); return false; }
     if (pl.open) { print('>', 'dim'); print('  ↳ 最後是 |：真的 bash 會出現「>」等你把管線的下一段打完。這個模擬要一次打完整條（例如 ip addr | grep inet）', 'hint'); return false; }
     const vars = shVars(), env = pipeEnv(), segs = pl.segs, n = segs.length, first = segs[0];
@@ -672,6 +891,8 @@ export function buildTerminal(ctx, body) {
       if (i < n - 1 && file(segs[i].out)) chain.push(tap(opened[i].o));
     }
     const lastSeg = segs[n - 1], lo = opened[n - 1].o, e0 = opened[0].e;
+    // $( … )：最後的輸出收起來（最後一段自己有 > 的話，輸出進了檔案，收到的是空的）
+    if (collect && !lastSeg.out) chain.push({ ok: true, name: '', stream: true, files: [], err: [], collect: true, run: (lines) => { for (const l of lines) collect.push(l.t); return { lines: [], err: [], status: null, closed: false }; } });
     const out = file(lastSeg.out) && lo.at ? { write: (lines, kind) => xfer.redirWrite(lo.at, lines, lo.to.append, kind || 'other') } : null;
     const err = first.err === 'out' ? 'out' : e0.nul ? 'null' : e0.at ? { write: (lines) => xfer.redirWrite(e0.at, lines, e0.to.append, 'other') } : 'tty';
     const p = pipeNew(app, dev.id, { prog, chain, err, out, outNull: file(lastSeg.out) && !!lo.nul });
@@ -759,6 +980,7 @@ export function buildTerminal(ctx, body) {
         if (!a.rest && !a.viaEnv && !lead) {
           const sh = bashOf();
           Object.assign(sh.vars, vals);
+          if (csLast != null) setCode(csLast);
           if ('TZ' in vals && !sh.exp.has('TZ') && !app.tzVarTold) { app.tzVarTold = true; print('  ↳ TZ 現在只是這個 shell 的變數：沒有 export，date 這種另外執行的程式看不到。export TZ，或只給一個指令：TZ=' + vals.TZ + ' date', 'hint'); }
           return;
         }
@@ -766,6 +988,12 @@ export function buildTerminal(ctx, body) {
         cmdEnv = vals;
         line = (lead ? lead[0] : '') + a.rest;
       }
+    }
+    // bash 先展開參數（$X、${X}、$?、指令替換的結果）才執行：引號外面的照空白切開、空的不算一個字。大部分的指令直接拿這一行切空白，
+    // 所以有 $ 的話整行照 bash 的規則展開，再把每個字組回去（有空白或特殊字元的加上引號，後面照 bash 讀的指令拿到的還是同一個字）
+    if (line.includes('$') && !isEnvLine(dev, String(line.trim().split(/\s+/)[line.trim().startsWith('sudo ') ? 1 : 0] || '').toLowerCase(), line)) {
+      const q = (x) => (x !== '' && !/[\s'"\\$`;&|<>()]/.test(x) ? x : !/["\\$`]/.test(x) ? `"${x}"` : `'${x.split("'").join("'\\''")}'`);
+      line = shellWords(line, shVars()).map(q).join(' ');
     }
     const parts = line.trim().split(/\s+/);
     const sudo = parts[0] === 'sudo' && parts.length > 1;
@@ -834,6 +1062,30 @@ export function buildTerminal(ctx, body) {
     }
     else if (c === 'clear') logs.length = 0;
     else if (c === 'true' || c === ':') { /* 什麼都不做，結束狀態 0 */ }
+    else if (c === 'test' || c === '[') {
+      // bash 的 test / [（ui/term-test.js）：參數照 bash 展開（"$X" 是一個字，空的也算；沒加引號的空變數就不見了 —— [ $X = a ] 的經典錯誤）
+      const w = shellWords(line, shVars());
+      if (w[0] === 'sudo') w.shift();
+      const home = bashOf().vars.HOME || '';
+      const sys = (p) => {
+        const q = p.replace(/\/+$/, '') || '/';
+        if (/^\/dev\/(null|zero|tty|random|urandom)$/.test(q)) return { type: 'c', size: 0, r: true, w: true, id: q };
+        if (['/', '/etc', '/tmp', '/home', '/usr', '/usr/bin', '/usr/sbin', '/usr/local', '/bin', '/sbin', '/var', '/var/log', '/var/tmp', '/dev', '/proc', '/opt', '/srv', '/boot', '/mnt', '/media', '/run', '/sys'].includes(q)) return { type: 'd', size: 4096, r: true, w: q === '/tmp' || q === '/var/tmp', x: true, id: q };
+        if (q === '/root') return { type: 'd', size: 4096, id: q };
+        if (/^\/etc\/(resolv\.conf|hosts|hostname|os-release|passwd|group|fstab|timezone|localtime|services|protocols)$/.test(q)) return { type: 'f', size: 128, r: true, id: q };
+        if (/^\/etc\/(shadow|sudoers)$/.test(q)) return { type: 'f', size: 128, id: q };
+        if (q === '/bin/bash' || q === '/bin/sh' || q === '/usr/bin/bash') return { type: 'f', size: 1446024, r: true, x: true, id: q };
+        return null;
+      };
+      const stat = (p) => (p.startsWith('/') && p !== home && !p.startsWith(home + '/') ? sys(p) : xfer.statKind(p));
+      const r = testCmd(w[0], w.slice(1), { stat, vars: bashOf().vars, tty: (n) => n === 0 || n === 2 || (n === 1 && !piped()) });
+      if (r.err) print(r.err, 'bad');
+      setCode(r.code);
+      if (r.err && !app.testErrTold) {
+        app.testErrTold = true;
+        print(/unary operator expected|binary operator expected|too many arguments/.test(r.err) ? '  ↳ [ 是一個指令，括號裡的每一個字都是它的參數：變數要加雙引號（[ "$X" = up ]），沒有值的時候才不會少一個字；= 的兩邊要有空白' : '  ↳ -eq、-lt、-gt 這些是比數字的，兩邊都要是整數；比字串用 = 或 !=', 'hint');
+      }
+    }
     else if (c === 'false') setCode(1);
     else if (c === 'sleep') {
       // coreutils 的 sleep：照模擬時鐘等（時間暫停的時候不會往下數），Ctrl+C 中斷是 130
@@ -2389,6 +2641,7 @@ export function buildTerminal(ctx, body) {
     if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && !remote()) {
       const picked = String(window.getSelection ? window.getSelection() : '') || input.selectionStart !== input.selectionEnd;
       if (jobOf(app, dev.id)) { e.preventDefault(); jobStop(app, dev.id); draw(); return; }
+      if (loopOn() && !picked) { e.preventDefault(); (app.loopIntr ||= {})[dev.id] = app.loopRun[dev.id]; print('^C'); draw(); return; }
       // scp / sftp 在問密碼：中斷連線；sftp> / tftp>：丟掉這一行
       if (xfer.active() && !picked) { e.preventDefault(); xfer.ctrlC(input.value); input.value = ''; draw(); return; }
       if (!picked) { e.preventDefault(); print(`${PS()} ${input.value}^C`, 'cmd'); input.value = ''; draw(); return; }
@@ -2437,7 +2690,7 @@ export function buildTerminal(ctx, body) {
   drawPrompt = () => {
     const r = remote();
     const sec = !!(r && r.sess && r.sess.pending && r.sess.pending.secret);
-    const busy = !r && !!jobOf(app, dev.id); // 指令還在跑：沒有提示字元
+    const busy = !r && (!!jobOf(app, dev.id) || loopOn()); // 指令（或迴圈）還在跑：沒有提示字元
     const x = r ? null : xfer.active(); // scp / sftp / tftp 在等輸入
     promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS()) : r.stage === 'key' ? xfer.keys.hostPrompt(r.ks) : r.stage === 'phrase' ? r.ks.ask : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess ? r.sess.prompt() : ''; // 還在驗證（試金鑰）的時候沒有提示字元
     input.type =(r && (r.stage === 'pass' || r.stage === 'phrase' || sec)) || (x && xfer.secret()) ? 'password' : 'text';

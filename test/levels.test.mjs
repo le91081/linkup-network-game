@@ -14911,5 +14911,48 @@ console.log('\ncurl --retry（curl 8.5.0 的 post_per_transfer、tool_msgs.c 的
   ok(P(['--retry', '1.5', 'http://x']).err[0] === 'curl: option --retry: expected a proper numerical parameter' && P(['--retry', 'x', 'http://x']).err[0] === 'curl: option --retry: expected a proper numerical parameter' && P(['--retry', 'http://x']).err[0] === 'curl: option --retry: expected a proper numerical parameter' && !P(['-m', '1.5', 'http://x']).err.length,
     '--retry 只收整數（str2unum）；-m 可以有小數');
 }
+console.log('\nbash 的大括號展開、for / while / until / if 的語法、break / continue、test / [（bash 5.2）');
+{
+  const { braceExpand, braceLine, splitTop, parseLoop, loopCtl, isCompound, strayWord } = await import('../src/ui/term-loop.js');
+  const { testCmd } = await import('../src/ui/term-test.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = (x) => JSON.stringify(x);
+  ok(J(braceExpand('{1..3}')) === J(['1', '2', '3']) && J(braceExpand('{3..1}')) === J(['3', '2', '1']) && J(braceExpand('{01..10..3}')) === J(['01', '04', '07', '10']) && J(braceExpand('{a..e..2}')) === J(['a', 'c', 'e']) && J(braceExpand('{-1..1}')) === J(['-1', '0', '1']),
+    '{1..3}、倒數、{01..10..3} 補 0、{a..e..2}、負數');
+  ok(J(braceExpand('10.0.20.{11..13}')) === J(['10.0.20.11', '10.0.20.12', '10.0.20.13']) && J(braceExpand('{a,b}{1,2}')) === J(['a1', 'a2', 'b1', 'b2']) && J(braceExpand('a{,b}')) === J(['a', 'ab']) && J(braceExpand('{a,{b,c}}d')) === J(['ad', 'bd', 'cd']),
+    '前後接著字、兩組相乘、空的選項、一層包一層');
+  ok(J(braceExpand('x{a}{b,c}')) === J(['x{a}b', 'x{a}c']) && J(braceExpand('"{a,b}"')) === J(['"{a,b}"']) && J(braceExpand('${HOME}{1,2}')) === J(['${HOME}1', '${HOME}2']) && J(braceExpand('{}')) === J(['{}']) && J(braceExpand('{1..a}')) === J(['{1..a}']) && J(braceExpand('%{http_code}')) === J(['%{http_code}']),
+    '只有一個選項、引號裡、${變數}、{}、不合規則的、curl -w 的 %{…} 都不展開');
+  ok(braceLine('echo {a,b}>f; X={1,2} echo x{1,2}|wc') === 'echo a b>f; X={1,2} echo x1 x2|wc' && braceLine("awk '{print $1,$2}' f") === "awk '{print $1,$2}' f", '整行：運算子原樣、指令前面的變數設定不展開、單引號裡的 awk 不動');
+  ok(J(splitTop('echo a; for i in 1 2; do echo $i; done && echo b').parts.map((p) => [p.text, p.op])) === J([['echo a', ''], ['for i in 1 2; do echo $i; done', ';'], ['echo b', '&&']])
+    && splitTop('for i in 1 2; do for j in a b; do echo $i$j; done; done; echo z').parts.length === 2 && splitTop('if true; then echo a; fi; echo b').parts[0].text === 'if true; then echo a; fi' && splitTop('for i in 1 2; do echo $i').open && splitTop('echo for; echo done').parts.length === 2,
+    '指令串照 ; && || 切開，迴圈、if 整個是一個；還沒打完是 open；當參數的 for / done 不算');
+  ok(J(parseLoop('for i in 1 2 3; do echo $i; done')) === J({ kind: 'for', name: 'i', words: ['1', '2', '3'], body: 'echo $i' }) && parseLoop('for i do echo $i; done').words === null && J(parseLoop('for i in; do echo x; done').words) === '[]',
+    'for NAME in …; do …; done、沒有 in、in 後面沒有字');
+  const bad = (t) => parseLoop(t).bad;
+  ok(bad('for i in 1 2 3 do echo $i; done') === 'done' && bad('for i in 1 2; echo $i; done') === 'echo' && bad('for i in 1 2; do; echo $i; done') === ';' && bad('for i in 1 2; do done') === 'done' && bad('for') === 'newline' && bad('for i in 1; do echo; fi') === 'fi' && bad('for i in 1; do echo; done echo') === 'echo',
+    '語法錯誤：do 前面少了 ;、少了 do、do 後面馬上 ;、空的、for 後面什麼都沒有、用 fi 結束、done 後面接字');
+  ok(parseLoop('for 1x in a; do echo; done').badName === '1x' && parseLoop('for i').open && parseLoop('for i in 1 2').open && parseLoop('if true; then echo').open && parseLoop('for i in 1; do echo $i; done | wc -l').trail === '| wc -l' && parseLoop('for i in 1; do echo $i; done > f').trail === '> f',
+    '名稱不對、還沒打完、done 後面的管線與重新導向（這個模擬沒有做）');
+  ok(J(parseLoop('while true; do ping -c1 x && break; sleep 1; done')) === J({ kind: 'while', cond: 'true', body: 'ping -c1 x && break; sleep 1' }) && parseLoop('until ping -c1 -W1 10.0.0.1; do sleep 1; done').cond === 'ping -c1 -W1 10.0.0.1' && parseLoop('while ! ping -c1 -W1 10.0.0.1 >/dev/null; do sleep 1; done').cond === '! ping -c1 -W1 10.0.0.1 >/dev/null' && bad('while do echo; done') === 'do',
+    'while / until 的條件是一串指令（可以有 !）；while do 是語法錯誤');
+  ok(J(parseLoop('if ping -c1 -W1 $h >/dev/null; then echo "$h up"; else echo "$h down"; fi')) === J({ kind: 'if', arms: [{ cond: 'ping -c1 -W1 $h >/dev/null', body: 'echo "$h up"' }], els: 'echo "$h down"' }) && parseLoop('if a; then b; elif c; then d; fi').arms.length === 2
+    && bad('if true; fi') === 'fi' && bad('if true then echo; fi') === 'fi' && bad('if; then echo; fi') === ';' && bad('if true; then fi') === 'fi' && bad('if true; then echo; else echo; else echo; fi') === 'else',
+    'if / elif / else / fi；少了 then、then 不在指令的開頭、空的 then、兩個 else');
+  ok([strayWord('done'), strayWord('fi x'), strayWord('echo done'), strayWord('in'), strayWord('}')].join() === 'done,fi,,,}' && isCompound('while true; do :; done') && !isCompound('echo for'), '開頭是 done / fi / } 是語法錯誤，開頭的 in 只是找不到指令');
+  ok(J(loopCtl('break')) === J({ kind: 'break', n: 1, code: 0 }) && loopCtl('continue 2').n === 2 && loopCtl('break 0').err === 'bash: break: 0: loop count out of range' && loopCtl('break 0').code === 1 && loopCtl('break x').fatal && loopCtl('break x').err === 'bash: break: x: numeric argument required' && loopCtl('breaks') === null,
+    'break / continue N（break.def：0 是 loop count out of range，不是數字整行放棄）');
+  const FS = { 'notes.txt': { type: 'f', size: 12, r: 1, w: 1, own: 1, ms: 2 }, empty: { type: 'f', size: 0, r: 1, w: 1, own: 1, ms: 1 }, Desktop: { type: 'd', size: 4096, r: 1, w: 1, x: 1, own: 1 }, '/dev/null': { type: 'c', size: 0, r: 1, w: 1 }, '/etc/hosts': { type: 'f', size: 200, r: 1 } };
+  const env = { stat: (p) => FS[p] || null, vars: { HOME: '/home/user' }, tty: (n) => n >= 0 && n <= 2 };
+  const T = (a, n = '[') => { const r = testCmd(n, a, env); return r.err || r.code; };
+  ok(T(['-f', 'notes.txt', ']']) === 0 && T(['-f', 'Desktop', ']']) === 1 && T(['-d', 'Desktop', ']']) === 0 && T(['-e', 'nope', ']']) === 1 && T(['-s', 'empty', ']']) === 1 && T(['-w', '/etc/hosts', ']']) === 1 && T(['-c', '/dev/null', ']']) === 0 && T(['notes.txt', '-nt', 'empty', ']']) === 0,
+    '[ -f / -d / -e / -s / -w / -c / -nt ]');
+  ok(T(['-z', '', ']']) === 0 && T(['-n', '', ']']) === 1 && T(['-n', ']']) === 0 && T(['', ']']) === 1 && T([']']) === 1 && T(['a', '=', 'a', ']']) === 0 && T(['a', '!=', 'a', ']']) === 1 && T(['10', '-gt', '9', ']']) === 0 && T([' 3 ', '-eq', '+3', ']']) === 0 && T(['99999999999999999999', '-gt', '1', ']']) === 0,
+    '字串與整數；[ -n ] 只有一個參數所以是真的（經典的陷阱）；大的整數');
+  ok(T(['!', '-f', 'nope', ']']) === 0 && T(['-f', 'notes.txt', '-a', '-d', 'Desktop', ']']) === 0 && T(['-f', 'nope', '-o', '-d', 'Desktop', ']']) === 0 && T(['(', '-f', 'notes.txt', ')', ']']) === 0 && T(['(', 'a', '=', 'b', ')', '-o', 'x', ']']) === 0 && T(['-v', 'HOME', ']']) === 0 && T(['-t', '1', ']']) === 0 && T([], 'test') === 1,
+    '!、-a、-o、( )、-v、-t；test 沒有參數是假的');
+  ok(T(['1', '-eq', 'x', ']']) === 'bash: [: x: integer expression expected' && T(['a', 'b', ']']) === 'bash: [: a: unary operator expected' && T(['a', 'b', 'c', ']']) === 'bash: [: b: binary operator expected' && T(['a', 'b', 'c', 'd', 'e', ']']) === 'bash: [: too many arguments' && T(['-f', 'notes.txt']) === "bash: [: missing `]'" && T(['(', 'a', '=', 'b', ']']) === "bash: [: `)' expected" && testCmd('[', ['x', 'y', ']']).code === 2,
+    '錯誤訊息照 test.c，結束狀態 2');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

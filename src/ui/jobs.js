@@ -95,7 +95,7 @@ export function jobStop(app, id) {
   }
   put(app, id, [{ t: '^C' }, ...pingEnd(job)]);
   delete app.jobs[id];
-  // ping 自己接住 SIGINT、印完統計正常結束（有收到回應是 0）：bash 看它不是被訊號殺掉的，指令串會繼續做下去
-  setExit(app, id, pingExit(job));
+  // ping 自己接住 SIGINT、印完統計正常結束（有收到回應是 0）：bash 看它不是被訊號殺掉的，指令串（迴圈也是）會繼續做下去
+  setExit(app, id, pingExit(job), false, true);
   return true;
 }

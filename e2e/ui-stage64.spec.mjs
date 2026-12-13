@@ -2684,3 +2684,43 @@ test('curl --retry 照 curl 8.5.0：HTTP 500 等 1 秒、2 秒再試（每次都
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', 'curl --retry')).toEqual([]);
 });
+
+test('bash 的迴圈與指令替換：{11..14} 展開、for + if 掃一排主機、$( curl -w ) 拿狀態碼、x=$(false) 的 $?、while + sleep 按 Ctrl+C 整個停掉；[ ] 與語法錯誤照 bash 5.2', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl'), input = page.locator('#panel .term-input');
+  // 模擬時間一秒一秒往前走，直到看到 n 行（迴圈的每一圈要等 ping / sleep）
+  const until = async (re, n) => {
+    for (let k = 0; k < 30 && (await lines.filter({ hasText: re }).count()) < n; k++) { await tick(page, 1); await page.waitForTimeout(80); }
+    await expect(lines.filter({ hasText: re })).toHaveCount(n);
+  };
+  await typeCmd(page, 'echo {1..3} 10.0.20.{11..13} "{a,b}"');
+  await expect(lines.filter({ hasText: /^1 2 3 10\.0\.20\.11 10\.0\.20\.12 10\.0\.20\.13 \{a,b\}$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'for h in 10.0.20.{11..14}; do if ping -c 1 -W 1 $h > /dev/null; then echo "$h up"; else echo "$h down"; fi; done');
+  await until(/^10\.0\.20\.\d+ (up|down)$/, 4);
+  await expect(lines.filter({ hasText: /^10\.0\.20\.(11|12|13) up$/ })).toHaveCount(3);
+  await expect(lines.filter({ hasText: /^10\.0\.20\.14 down$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'for h in 10.0.20.{11..13}; do echo "$h $(curl -s -o /dev/null -w "%{http_code}" http://$h/)"; done', 'x=$(false); echo "rc=$?"; echo "I am $(hostname)"');
+  await expect(lines.filter({ hasText: /^10\.0\.20\.13 500$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^10\.0\.20\.1[12] 200$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^I am pc$/ })).toHaveCount(1);
+  // Ctrl+C 在 sleep 的時候：整個迴圈停掉，$? 是 130
+  await typeCmd(page, 'clear', 'while true; do echo tick; sleep 1; done');
+  await until(/^tick$/, 3);
+  await input.press('Control+c');
+  await expect(lines.filter({ hasText: /^\^C$/ })).toHaveCount(1);
+  await typeCmd(page, 'echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^rc=130$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: '模擬時間暫停中' })).toHaveCount(1); // 一樣的說明，迴圈裡只印一次
+  await typeCmd(page, 'clear', 'for i in 1 2; echo $i; done', '[ 1 -eq x ]; echo "rc=$?"', '[ -f /etc/hosts ] && [ -d /tmp ] && echo files-ok', 'for i in 1 2 3; do [ $i = 2 ] && continue; echo "n$i"; done');
+  await expect(lines.filter({ hasText: "bash: syntax error near unexpected token `echo'" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'bash: [: x: integer expression expected' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=2$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^files-ok$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^n[13]$/ })).toHaveCount(2);
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', 'bash 的迴圈與指令替換')).toEqual([]);
+});
