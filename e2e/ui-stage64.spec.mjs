@@ -2880,3 +2880,40 @@ test('/tmp 與 touch（coreutils 9.4）：輸出存進 /tmp、/tmp 是 root 的 
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', '/tmp 與 touch')).toEqual([]);
 });
+
+test('ls（coreutils 9.4 的 ls.c）：終端機上分欄、進管線一行一個、-l 的 total 與對齊、檔名的引號、萬用字元與 ~、排序與時間格式、錯誤訊息與結束狀態', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  // 有空白的檔名：其他檔名前面多一個空白對齊引號；進管線的話一行一個、不加引號
+  await typeCmd(page, 'touch "my file.txt" a1 a10 a2', 'clear', 'ls', 'ls | grep my', 'ls -v -1 a*');
+  await expect(lines.filter({ hasText: "'my file.txt'" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ Desktop/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^my file\.txt$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^a2$/ })).toHaveCount(1);
+  expect(await lines.allTextContents()).toContain('a10');
+  // -l：total 是 1K 的區塊數（空的檔案 0 塊）；目錄 4096；家目錄是 750、/tmp 是 root 的 1777
+  await typeCmd(page, 'clear', 'ls -la', 'ls -ld ~ /tmp');
+  await expect(lines.filter({ hasText: /^total 24$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^drwxr-x--- 6 user user 4096 .* \.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^drwxr-xr-x 3 root root 4096 .* \.\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^-rw-rw-r-- 1 user user    0 .* a1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^drwxr-x--- 6 user user 4096 .* \/home\/user$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^drwxrwxrwt 2 root root 4096 .* \/tmp$/ })).toHaveCount(1);
+  // 加了引號的萬用字元照字面；找不到的是 cannot access、結束狀態 2；選項的值不對是 1
+  await typeCmd(page, 'clear', 'ls "a*"; echo "rc=$?"', 'ls --sort=foo; echo "rc=$?"', 'ls -j');
+  await expect(lines.filter({ hasText: "ls: cannot access 'a*': No such file or directory" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=2$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'ls: invalid argument ‘foo’ for ‘--sort’' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "ls: invalid option -- 'j'" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "Try 'ls --help' for more information." })).toHaveCount(2);
+  // 時間：-t 照修改時間、--time-style、--full-time 有奈秒與時區
+  await typeCmd(page, 'clear', 'touch -d "2025-12-25 10:00" old.txt', 'ls -lt --time-style=long-iso old.txt a1', 'ls --full-time old.txt');
+  await expect(lines.filter({ hasText: /^-rw-rw-r-- 1 user user 0 2025-12-25 10:00 old\.txt$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^-rw-rw-r-- 1 user user 0 2025-12-25 10:00:00\.000000000 \+\d{4} old\.txt$/ })).toHaveCount(1);
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', 'ls')).toEqual([]);
+});

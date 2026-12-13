@@ -1103,6 +1103,13 @@ export function buildTerminal(ctx, body) {
     if (sudo) parts.shift();
     const [cmd, ...args] = parts;
     const c = (cmd || '').toLowerCase();
+    // touch -d "2025-12-25 10:00"、ls 'my file.txt'：引號裡的空白不切開（bash 先處理引號），~ 換成家目錄；touch、ls 的時間照 TZ；
+    // ls 只展開沒有加引號的萬用字元（ls '*.txt' 是找叫做 *.txt 的檔案）
+    const homeArgs = () => {
+      const e = envOf(bashOf(), pwd(), cmdEnv), globs = [], full = c === 'touch' || c === 'ls', n = sudo ? 2 : 1;
+      const words = full ? shellWords(line, shVars(), { globs, home: `/home/${USER}` }).slice(n) : args;
+      return { words, o: { sudo, zone: e.TZ != null ? tzEnv(e.TZ) : hostZone(dev), env: e, globs: c === 'ls' ? globs.slice(n) : null } };
+    };
     if (c === 'help' || c === '?') {
       HELP.forEach((x) => print(x, 'dim'));
       if (rdmaNics(dev).length) RDMA_HELP.forEach((x) => print(x, 'dim'));
@@ -1295,9 +1302,8 @@ export function buildTerminal(ctx, body) {
     else if (c === 'ipmitool') ipmiCmd(app, dev, args, sudo, print, linuxDate(deviceTime(st(), dev)));
     // 家目錄裡的檔案（scp / sftp / tftp 抓回來的、dd 做出來的）：ls、cat、head、tail、rm、mv、cp、md5sum、dd of=<家目錄裡的檔名>
     else if (xfer.isHome(c, args)) {
-      // touch -d "2025-12-25 10:00"：引號裡的空白不切開（bash 先處理引號）；touch 的時間照 TZ
-      const e = envOf(bashOf(), pwd(), cmdEnv), words = c === 'touch' ? shellWords(line, shVars()).slice(sudo ? 2 : 1) : args;
-      xfer.home(c, words, { sudo, zone: e.TZ != null ? tzEnv(e.TZ) : hostZone(dev) });
+      const h = homeArgs();
+      xfer.home(c, h.words, h.o);
     }
     // NFS：mount、umount、df、showmount、nfsstat、cat /etc/fstab、dd（寫入測試）
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
@@ -1590,7 +1596,8 @@ export function buildTerminal(ctx, body) {
       }
     } else if (xfer.isOutside(c, args)) {
       // 家目錄、/tmp 以外的路徑（cat /etc/passwd、ls /var/log、rm /etc/hosts）：讀的說沒有模擬，寫的是一般使用者的 Permission denied
-      xfer.outside(c, args, sudo);
+      const h = homeArgs();
+      xfer.outside(c, h.words, sudo, h.o);
     } else if ((c === 'ls' || c === 'pwd') && !dev.git && !dev.tf && !dev.ansible) {
       print(c === 'pwd' ? `/home/${USER}` : 'Desktop  Documents  Downloads  corp-root-ca.crt', 'pre');
     } else if (c) print(`${cmd}: command not found（輸入 help 查看可用指令）`, 'warn');

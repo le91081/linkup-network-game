@@ -15151,5 +15151,105 @@ console.log('\ntouch（coreutils 9.4 的 touch.c）與 /tmp');
     && J(homeKids(d, '').files) === J(['a.txt', 'corp-root-ca.crt']) && J(homeKids(d, '/tmp').dirs) === J(['run']),
     'mkdir -p /tmp/run/logs；家目錄底下的東西不包括 /tmp 裡的');
 }
+console.log('\nls（coreutils 9.4 的 ls.c）');
+{
+  const { lsRun, quotearg, quoteaf, humanReadable, HUMAN, filevercmp, xstrtoumax, LS_HELP, LS_VERSION } = await import('../src/ui/term-ls.js');
+  const { shellWords } = await import('../src/ui/term-pipe.js');
+  const { homePut } = await import('../src/engine/hostxfer.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify;
+  const se = (s) => quotearg(s, 'shell-escape');
+  ok(se('a.txt') === 'a.txt' && se('my file.txt') === "'my file.txt'" && se("it's") === '"it\'s"' && se("it's $5") === "'it'\\''s $5'" && se('a\nb') === "'a'$'\\n''b'"
+    && se('a\x01b') === "'a'$'\\001''b'" && J([se('#x'), se('a#x'), se('~x'), se('{'), se('{a}')]) === J(["'#x'", 'a#x', "'~x'", "'{'", '{a}'])
+    && J(['a*b', 'a=b', 'a]b', 'a@b'].map(se)) === J(["'a*b'", "'a=b'", 'a]b', 'a@b']) && J([se('報告.txt'), se('我的 檔案'), se('')]) === J(['報告.txt', "'我的 檔案'", "''"]),
+    'shell-escape 照 gnulib 的 quotearg：空白與 shell 的特殊字元加單引號、單引號改用雙引號、控制字元是 $\'\\n\'、# 和 ~ 只在開頭才要引號、中文不用引號');
+  ok(J([quotearg('a b', 'c'), quotearg('a\nb', 'c'), quotearg('a b', 'escape', new Set([' '])), quotearg('a b', 'c-maybe'), quotearg('a\nb', 'c-maybe'), quotearg('foo', 'locale')])
+    === J(['"a b"', '"a\\nb"', 'a\\ b', 'a b', '"a\\nb"', '‘foo’']) && J([quoteaf('x'), quoteaf("a'$b")]) === J(["'x'", "'a'\\''$b'"]),
+    '其他的引號樣式：c、escape（-b）、c-maybe、locale（錯誤訊息的 ‘’）；quoteaf 一定是 shell-escape');
+  const HU = HUMAN.autoscale | HUMAN.SI | HUMAN.base1024;
+  ok(J([1338, 4096, 1023, 1024, 10240, 1048576, 1572864000].map((n) => humanReadable(n, HU, 1, 1))) === J(['1.4K', '4.0K', '1023', '1.0K', '10K', '1.0M', '1.5G'])
+    && J([1338, 1000].map((n) => humanReadable(n, HUMAN.autoscale | HUMAN.SI, 1, 1))) === J(['1.4k', '1.0k']) && humanReadable(24, 0, 512, 1024) === '12'
+    && humanReadable(1338, HUMAN.SI | HUMAN.B, 1, 1000) === '2kB',
+    'human.c：-h 進位到小數點一位（1338 是 1.4K、不到 10 才有小數）、--si 是 1000 進位的小寫 k、區塊數照 512 換成 1024');
+  ok(J(['file10.txt', 'file9.txt', 'file1.txt', '.b', '.', '..', 'a~', 'a'].sort(filevercmp)) === J(['.', '..', '.b', 'a~', 'a', 'file1.txt', 'file9.txt', 'file10.txt'])
+    && J(['10', '0x10', '010'].map((x) => String(xstrtoumax(x, '').val))) === J(['10', '16', '8'])
+    && J(['M', '1KB', '2KiB'].map((x) => String(xstrtoumax(x, 'eEgGkKmMpPtTyYzZ0').val))) === J(['1048576', '1000', '2048'])
+    && J(['-1', '1k', '99999999999999999999999'].map((x) => xstrtoumax(x, '').err)) === J(['invalid', 'suffix', 'overflow']),
+    'filevercmp（-v 的自然排序：. 和 .. 最前面、file9 在 file10 前面）、xstrtoumax（--block-size 的 K / KB / KiB）');
+  const NOW = Date.UTC(2026, 11, 14, 2, 0, 0), zone = { off: 8, name: 'CST' }, T = (h) => NOW - h * 3600000;
+  const mk = (name, type, size, h) => ({ name, type, size, mode: type === 'd' ? 'drwxrwxr-x' : '-rw-rw-r--', nlink: type === 'd' ? 2 : 1, uid: 1000, gid: 1000, user: 'user', group: 'user',
+    key: name, blocks: type === 'd' ? 8 : Math.ceil(size / 4096) * 8, ino: 1000 + size, exec: false, time: { mtime: T(h), atime: T(h), ctime: T(h), btime: T(h) }, ns: {} });
+  const tree = {
+    '.': [mk('Desktop', 'd', 4096, 72), mk('Documents', 'd', 4096, 72), mk('Downloads', 'd', 4096, 1), mk('corp-root-ca.crt', '-', 1338, 72), mk('.bashrc', '-', 3771, 72)],
+    Downloads: [mk('r1.cfg', '-', 2210, 1), mk('file10.log', '-', 0, 2), mk('file9.log', '-', 50000, 3)],
+  };
+  const homeE = { ...mk('.', 'd', 4096, 1), mode: 'drwxr-x---', nlink: 6 };
+  const fsi = {
+    stat: (a) => {
+      if (a === '.') return homeE;
+      const top = tree['.'].find((e) => e.name === a.replace(/\/$/, ''));
+      if (top) return top;
+      const m = /^Downloads\/(.+)$/.exec(a), e = m && tree.Downloads.find((x) => x.name === m[1]);
+      return e || { err: 'No such file or directory' };
+    },
+    list: (e) => tree[e.key] || [],
+    dots: (e) => [{ ...e, name: '.' }, { ...mk('..', 'd', 4096, 900), mode: 'drwxr-xr-x', nlink: 3, user: 'root', group: 'root', uid: 0, gid: 0 }],
+  };
+  const ex = (s) => s.split('\n').map((ln) => { let o = ''; for (const ch of ln) o += ch === '\t' ? ' '.repeat(8 - (o.length % 8)) : ch; return o; }).join('\n');
+  const run = (args, o = {}) => lsRun(args, fsi, { tty: true, cols: 80, env: { LANG: 'C.UTF-8' }, now: NOW, zone, seed: 7, ...o });
+  ok(run([]).out === 'Desktop  Documents  Downloads  corp-root-ca.crt\n' && run([], { cols: 40 }).out === 'Desktop    Downloads\nDocuments  corp-root-ca.crt\n'
+    && run([], { tty: false }).out === 'Desktop\nDocuments\nDownloads\ncorp-root-ca.crt\n' && run(['-a']).out === '.  ..  .bashrc\tDesktop  Documents  Downloads  corp-root-ca.crt\n'
+    && ex(run(['-x'], { cols: 40 }).out) === 'Desktop           Documents  Downloads\ncorp-root-ca.crt\n' && run(['-m'], { cols: 30 }).out === 'Desktop, Documents, Downloads,\ncorp-root-ca.crt\n'
+    && run(['-C', 'Downloads'], { tty: false, cols: 0, env: { COLUMNS: '24' } }).out === 'file10.log  r1.cfg\nfile9.log\n',
+    '排版照 calculate_columns：終端機上一欄一欄由上往下、寬度不夠就多一列；進管線的一行一個；欄位之間用 tab 補到 8 的倍數（-C 進管線照 COLUMNS）');
+  ok(run(['-t', '-1']).out === 'Downloads\nDesktop\nDocuments\ncorp-root-ca.crt\n' && run(['-S', '-1', 'Downloads']).out === 'file9.log\nr1.cfg\nfile10.log\n'
+    && run(['-v', '-1', 'Downloads']).out === 'file9.log\nfile10.log\nr1.cfg\n' && run(['-X', '-1', 'Downloads']).out === 'r1.cfg\nfile10.log\nfile9.log\n'
+    && run(['--group-directories-first', '-1', '-r']).out === 'Downloads\nDocuments\nDesktop\ncorp-root-ca.crt\n' && run(['--sort=ti', '-1']).out === run(['-t', '-1']).out,
+    '排序：-t（一樣新的照名稱）、-S、-v、-X（副檔名）、-r、--group-directories-first、--sort 可以縮寫');
+  ok(J(run(['-l']).out.split('\n')) === J(['total 16', 'drwxrwxr-x 2 user user 4096 Dec 11 10:00 Desktop', 'drwxrwxr-x 2 user user 4096 Dec 11 10:00 Documents',
+    'drwxrwxr-x 2 user user 4096 Dec 14 09:00 Downloads', '-rw-rw-r-- 1 user user 1338 Dec 11 10:00 corp-root-ca.crt', ''])
+    && J(run(['-lh', 'Downloads']).out.split('\n')) === J(['total 56K', '-rw-rw-r-- 1 user user    0 Dec 14 08:00 file10.log', '-rw-rw-r-- 1 user user  49K Dec 14 07:00 file9.log', '-rw-rw-r-- 1 user user 2.2K Dec 14 09:00 r1.cfg', ''])
+    && J(run(['-la']).out.split('\n').slice(0, 3)) === J(['total 28', 'drwxr-x--- 6 user user 4096 Dec 14 09:00 .', 'drwxr-xr-x 3 root root 4096 Nov  6 22:00 ..'])
+    && run(['-ln', 'corp-root-ca.crt']).out === '-rw-rw-r-- 1 1000 1000 1338 Dec 11 10:00 corp-root-ca.crt\n' && run(['-g', 'corp-root-ca.crt']).out === '-rw-rw-r-- 1 user 1338 Dec 11 10:00 corp-root-ca.crt\n',
+    '-l 照 print_long_format：total 是 1K 區塊（空的檔案 0 塊）、每一欄靠右對齊、半年以前的顯示年份；-h、-n、-g');
+  ok(run(['--full-time', 'corp-root-ca.crt']).out === '-rw-rw-r-- 1 user user 1338 2026-12-11 10:00:00.000000000 +0800 corp-root-ca.crt\n'
+    && run(['-l', '--time-style=long-iso', 'corp-root-ca.crt']).out === '-rw-rw-r-- 1 user user 1338 2026-12-11 10:00 corp-root-ca.crt\n'
+    && run(['-l', '--time-style=posix-iso', 'corp-root-ca.crt'], { env: { LANG: 'C' } }).out === '-rw-rw-r-- 1 user user 1338 Dec 11 10:00 corp-root-ca.crt\n'
+    && run(['-l', '--time-style=+%s', 'corp-root-ca.crt']).out === '-rw-rw-r-- 1 user user 1338 ' + (T(72) / 1000) + ' corp-root-ca.crt\n'
+    && run(['-l'], { env: { LANG: 'C.UTF-8', TIME_STYLE: 'long-iso' } }).out.includes('2026-12-14 09:00 Downloads'),
+    '--time-style：full-iso、long-iso、posix- 在 C 語系照 locale、+FORMAT 用 date 的格式；TIME_STYLE 環境變數');
+  const miss = run(['nope', 'Downloads']);
+  ok(run(['corp-root-ca.crt', 'Downloads']).out === 'corp-root-ca.crt\n\nDownloads:\nfile10.log  file9.log  r1.cfg\n' && run(['Downloads', 'Desktop']).out === 'Desktop:\n\nDownloads:\nfile10.log  file9.log  r1.cfg\n'
+    && J(miss.err) === J(["ls: cannot access 'nope': No such file or directory"]) && miss.code === 2 && miss.out === 'Downloads:\nfile10.log  file9.log  r1.cfg\n'
+    && run(['-R']).out === '.:\nDesktop  Documents  Downloads  corp-root-ca.crt\n\n./Desktop:\n\n./Documents:\n\n./Downloads:\nfile10.log  file9.log  r1.cfg\n'
+    && run(['-d']).out === '.\n' && run(['-I', 'D*']).out === 'corp-root-ca.crt\n' && run(['--hide=D*', '-A']).out.startsWith('.bashrc'),
+    '檔案先列、目錄一個一個列（有標題）；找不到的是 cannot access（結束狀態 2）；-R、-d、-I / --hide（-A 的時候 --hide 不算）');
+  ok(J(run(['-l', '--dired', 'Downloads']).out.split('\n').slice(-3)) === J(['//DIRED// 55 65 110 119 164 170', '//DIRED-OPTIONS// --quoting-style=shell-escape', ''])
+    && run(['--zero']).out === 'Desktop\0Documents\0Downloads\0corp-root-ca.crt\0' && ex(run(['-s']).out) === 'total 16\n4 Desktop  4 Documents  4 Downloads  4 corp-root-ca.crt\n'
+    && run(['-l', '--block-size=M', 'Downloads/file9.log']).out === '-rw-rw-r-- 1 user user 1M Dec 14 07:00 Downloads/file9.log\n'
+    && run(['-l', '--si', 'Downloads/file9.log']).out === '-rw-rw-r-- 1 user user 50k Dec 14 07:00 Downloads/file9.log\n',
+    '--dired 的位置、--zero、-s、--block-size（無條件進位）、--si');
+  ok(J(run(['-j']).err) === J(["ls: invalid option -- 'j'", "Try 'ls --help' for more information."]) && run(['-j']).code === 2
+    && run(['--dere']).err[0] === "ls: option '--dere' is ambiguous; possibilities: '--dereference-command-line' '--dereference-command-line-symlink-to-dir' '--dereference'"
+    && J(run(['--sort=foo']).err.slice(0, 3)) === J(['ls: invalid argument ‘foo’ for ‘--sort’', 'Valid arguments are:', '  - ‘none’']) && run(['--sort=foo']).code === 1
+    && run(['--time=c']).err[0] === 'ls: ambiguous argument ‘c’ for ‘--time’' && J(run(['-w', 'x']).err) === J(['ls: invalid line width: ‘x’']) && run(['-w', 'x']).code === 2
+    && J(run(['--block-size=1X']).err) === J(['ls: invalid suffix in --block-size argument ‘1X’'])
+    && J(run(['-C'], { tty: false, cols: 0, env: { COLUMNS: 'x' } }).err) === J(['ls: ignoring invalid width in environment variable COLUMNS: ‘x’'])
+    && J(run(['--', '-l']).err) === J(["ls: cannot access '-l': No such file or directory"]),
+    '錯誤訊息照 getopt_long 與 ls.c：不認得的選項結束狀態 2、--sort / --time 的值不對是 1（ARGMATCH_DIE）、-w 與 --block-size 的錯誤');
+  ok(LS_HELP[0] === 'Usage: ls [OPTION]... [FILE]...' && run(['--help']).code === 0 && LS_VERSION.includes('Written by Richard M. Stallman and David MacKenzie.')
+    && run(['--help']).out.includes('  -l                         use a long listing format\n'),
+    '--help / --version 照 coreutils 9.4');
+  const g1 = [], g2 = [];
+  ok(J(shellWords("ls *.cfg 'a*' \"b?\" c", null, { globs: g1 })) === J(['ls', '*.cfg', 'a*', 'b?', 'c']) && J(g1) === J([false, true, false, false, false])
+    && J(shellWords('ls ~ ~/a "~" a~ ~x', null, { home: '/home/user', globs: g2 })) === J(['ls', '/home/user', '/home/user/a', '~', 'a~', '~x']),
+    'bash 切字：記下哪些字有沒有加引號的萬用字元；~ 和 ~/ 換成家目錄（加了引號、不在開頭的照字面）');
+  const st = { clock: 10 }, d = {};
+  homePut(st, d, 'a.txt', { size: 1 });
+  st.clock = 20;
+  homePut(st, d, 'a.txt', { size: 2 });
+  ok(J([d.home['a.txt'].t, d.home['a.txt'].at, d.home['a.txt'].ct, d.home['a.txt'].bt]) === J([20, 10, 20, 10]),
+    '蓋掉已經有的檔案：修改與狀態改變的時間是現在，建立與存取的時間不變（同一個 inode）');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

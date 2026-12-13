@@ -8,8 +8,9 @@ import { remoteLogin, remoteClose, remoteBusy, remoteSend, sshMethods, hostKey }
 import { md5Of } from '../engine/files.js';
 import { deviceTime } from '../engine/ops.js';
 import { quoteaf, touchParse } from './term-touch.js';
+import { lsParse, lsRun } from './term-ls.js';
 import {
-  HIDDEN_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileMs, fileStamp, humanSize,
+  HIDDEN_DIRS, homeFiles, homePath, homePut, isBuiltin, meterLine, fileMs, fileStamp,
   homeDirSet, isFixedDir, homeMkdir, homeRmTree, homeKids, homeTree, homeGlob, dirStamp, walkKey, TMP,
   sshOpen, sshGate, sshList, sshStat, sshRemove, sshMkdir, sshRmdir, sshRename, sshTree, sshGlob, sshXfer, fgScpDone, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
 } from '../engine/hostxfer.js';
@@ -136,6 +137,7 @@ export function xferTools(env) {
   /** 指令後面的路徑（拿掉選項；head / tail 的 -n 5 連數字一起拿掉） */
   const pathsOf = (c, args) => {
     if (c === 'touch') return touchParse(args, { opsOnly: true }).ops; // -d / -t / -r 後面的是時間或參考檔案，不是要 touch 的檔名
+    if (c === 'ls') return lsParse(args).ops; // -w 40、-I '*~'、--sort time 後面的不是檔名
     const out = [];
     for (let k = 0; k < args.length; k++) {
       const a = args[k];
@@ -208,49 +210,72 @@ export function xferTools(env) {
     return cur.length ? cur.map((c) => c.shown) : [p];
   });
 
-  function ls(args, base) {
+  /**
+   * ls（ui/term-ls.js 照 coreutils 9.4 的 ls.c 排版）：這裡給它檔案系統（家目錄、/tmp）。base：sftp / ftp 的 lls 從本機的那個目錄算起。
+   * o = { env（環境變數：COLUMNS、TIME_STYLE、QUOTING_STYLE…）, zone（時區，照 TZ）, globs（每個字有沒有沒加引號的萬用字元） }
+   */
+  function ls(args0, base, o = {}) {
     const d = dev(), s = st(), files = allFiles(), made = d.homeDirs || {};
-    const flags = flagsOf(args), long = /l/.test(flags), human = /h/.test(flags), all = /a/.test(flags), deep = /R/.test(flags), self = /d/.test(flags);
-    const ps = expand(pathsOf('ls', args), base);
-    // 私鑰和 known_hosts 只有自己能讀；.ssh 這個目錄也是（權限太鬆的話 ssh 會拒絕用那把私鑰）。自己 mkdir 的目錄是 775（umask 002）
+    // shell 先展開沒有加引號的萬用字元（*.cfg、r?.cfg）：沒有符合的照原樣交給 ls（ls 會說 cannot access）
+    const args = o.globs ? args0.flatMap((a, k) => (o.globs[k] ? expand([a], base) : [a])) : args0;
+    const hash = (x) => { let v = 2166136261; for (const ch of String(x)) v = Math.imul(v ^ ch.codePointAt(0), 16777619); return v >>> 0; };
+    const seed = hash(d.id);
+    // ext4 的 inode 編號：根目錄是 2，其他的照路徑固定一個（同一台電腦每次都一樣）
+    const inoOf = (abs) => (abs === '/' ? 2 : 1048577 + (hash(seed + abs) % 1900000));
+    const tms = (t) => fileMs(s, d, t ?? -1).ms;
+    // 奈秒：touch -d / -t 給的整數秒是 .000000000；其他的照那一刻（同一個時刻建的檔案奈秒也一樣，-t 的時候照名稱排）
+    const nsOf = (ms) => { const r = Math.round(ms * 1000) / 1000, frac = ((r % 1000) + 1000) % 1000; return frac < 1e-6 ? 0 : Math.floor(frac) * 1e6 + (hash(r) % 1000000); };
+    const times = (m, a, c, b) => ({ time: { mtime: m, atime: a, ctime: c, btime: b }, ns: { mtime: nsOf(m), atime: nsOf(a), ctime: nsOf(c), btime: nsOf(b) } });
+    // 私鑰和 known_hosts 只有自己能讀；自己 mkdir 的目錄是 775（umask 002）；/tmp 是 root 的 1777
     const fmode = (f) => (f.kind === 'sshkey' || f.kind === 'known' ? '-rw-------' : f.kind === 'sshpub' ? '-rw-r--r--' : '-rw-rw-r--');
-    // /tmp 是 root 的 1777：大家都能寫，t（sticky）是只能刪自己的檔案
     const dmode = (dir) => (dir === '' ? 'drwxr-x---' : dir === '.ssh' ? 'drwx------' : dir === TMP ? 'drwxrwxrwt' : isFixedDir(dir) ? 'drwxr-xr-x' : 'drwxrwxr-x');
     // 目錄的連結數：2 加上裡面的子目錄數（家目錄還有 .cache、.config 之類這裡看不到的）
     const links = (dir) => (dir === '' ? 6 : 2) + homeKids(d, dir, files).dirs.filter((n) => dir !== '' || !isFixedDir(n)).length;
     const dtime = (dir) => Math.max(dirStamp(files, made, dir), dir === '' && dirThere('.ssh') ? dirStamp(files, made, '.ssh') : -1);
-    // ls -l 的一行：[權限, 連結數, 擁有者, 群組, 大小, 時間, 名稱]。同一次列出來的那幾行一起對齊：每一欄照最寬的那一個（GNU ls 是這樣）
-    const fcols = (name, f) => [fmode(f), 1, USER, USER, human ? humanSize(f.size || 0) : String(f.size || 0), fileStamp(s, d, f.t ?? -1), name];
-    // dir 是 null：/home（家目錄的上一層）；'/' 是根目錄（/tmp 的上一層）
-    const dcols = (name, dir) => (dir == null ? ['drwxr-xr-x', 3, 'root', 'root', human ? '4.0K' : '4096', fileStamp(s, d, -1), name] : dir === '/' ? ['drwxr-xr-x', 22, 'root', 'root', human ? '4.0K' : '4096', fileStamp(s, d, -1), name]
-      : [dmode(dir), links(dir), dir === TMP ? 'root' : USER, dir === TMP ? 'root' : USER, human ? '4.0K' : '4096', fileStamp(s, d, dtime(dir)), name]);
-    const table = (rows) => {
-      const w = [1, 2, 3, 4].map((k) => Math.max(...rows.map((r) => String(r[k]).length)));
-      for (const r of rows) print(`${r[0]} ${String(r[1]).padStart(w[0])} ${r[2].padEnd(w[1])} ${r[3].padEnd(w[2])} ${r[4].padStart(w[3])} ${r[5]} ${r[6]}`, 'pre');
+    const who = (root) => (root ? { uid: 0, gid: 0, user: 'root', group: 'root' } : { uid: 1000, gid: 1000, user: USER, group: USER });
+    /** 目錄：dir 是 null 的是 /home（家目錄的上一層），'/' 是根目錄（/tmp 的上一層） */
+    const dirE = (name, dir) => {
+      const up = dir == null || dir === '/', m = up ? tms(-1) : tms(dtime(dir)), abs = dir == null ? '/home' : dir === '/' ? '/' : absOf(dir);
+      return { name, type: 'd', dir, abs, mode: up ? 'drwxr-xr-x' : dmode(dir), nlink: dir == null ? 3 : dir === '/' ? 22 : links(dir), ...who(up || dir === TMP),
+        size: 4096, blocks: 8, ino: inoOf(abs), exec: false, ...times(m, m, m, m) };
     };
-    const list = (dir) => {
-      // 藏起來的（. 開頭）要加 -a 才列出來
-      const kids = homeKids(d, dir, files), show = (n) => all || !n.startsWith('.');
-      const dn = kids.dirs.filter(show).filter((n) => dirThere(joinPath(dir, n))), fn = kids.files.filter(show), every = [...(all ? ['.', '..'] : []), ...dn, ...fn].sort();
-      if (!long) { if (every.length) { if (env.piped && env.piped()) every.forEach((n) => print(n, 'pre')); else print(every.join('  '), 'pre'); } return dn; }
-      const blocks = (every.length - fn.length) * 4 + fn.reduce((a, n) => a + Math.max(4, Math.ceil((files[joinPath(dir, n)].size || 0) / 4096) * 4), 0);
-      print(`total ${human ? humanSize(blocks * 1024) : blocks}`, 'pre');
-      table(every.map((n) => (n === '.' ? dcols('.', dir) : n === '..' ? dcols('..', dir === TMP ? '/' : dir ? parentOf(dir) : null) : dn.includes(n) ? dcols(n, joinPath(dir, n)) : fcols(n, files[joinPath(dir, n)]))));
-      return dn;
+    const fileE = (name, key) => {
+      const f = files[key], m = tms(f.t), a = f.at != null ? tms(f.at) : m, c = f.ct != null ? tms(f.ct) : m, b = f.bt != null ? tms(f.bt) : Math.min(m, a, c);
+      const abs = key.startsWith('/') ? key : absOf(parentOf(key)) + '/' + baseOf(key);
+      return { name, type: '-', key, abs, mode: fmode(f), nlink: 1, ...who(false), size: f.size || 0, blocks: Math.ceil((f.size || 0) / 4096) * 8, ino: inoOf(abs), exec: false, ...times(m, a, c, b) };
     };
-    /** -R：先列這個目錄，再一層一層往下 */
-    const walk = (dir, shown) => { print(`${shown}:`, 'pre'); for (const n of list(dir)) { print('', 'pre'); walk(joinPath(dir, n), `${shown}/${n}`); } };
-    if (!ps.length) { if (deep) walk(base == null ? cwd() : base, '.'); else if (self) { if (long) table([dcols('.', base == null ? cwd() : base)]); else print('.', 'pre'); } else list(base == null ? cwd() : base); return; }
-    // 先印檔案，再印目錄（和 ls 一樣）；一次列好幾個、或用了 -R 的時候，目錄前面有一行標題
-    const got = ps.map((p) => ({ p, h: hp(p, base) })), bad = (x) => !x.h.ok || (x.h.name && !files[x.h.key]) || (!x.h.name && !dirThere(x.h.dir));
-    got.filter(bad).forEach((x) => print(`ls: cannot access '${x.p}': No such file or directory`, 'bad'));
-    const good = got.filter((x) => !bad(x)), fs = good.filter((x) => x.h.name || self), ds = good.filter((x) => !x.h.name && !self);
-    if (fs.length) { if (long) table(fs.map((x) => (x.h.name ? fcols(x.p, files[x.h.key]) : dcols(x.p, x.h.dir)))); else if (env.piped && env.piped()) fs.forEach((x) => print(x.p, 'pre')); else print(fs.map((x) => x.p).join('  '), 'pre'); }
-    ds.forEach((x, k) => {
-      if (k || fs.length) print('', 'pre');
-      if (deep) walk(x.h.dir, x.p.replace(/\/+$/, '') || '/');
-      else { if (good.length > 1) print(`${x.p}:`, 'pre'); list(x.h.dir); }
-    });
+    /** 指令列上的名稱找不到的時候：上層有一段是檔案的話是 Not a directory */
+    const notDir = (p) => {
+      const t = String(p), bare = t.replace(/\/+$/, ''), isFile = (x) => { const h = hp(x, base); return h.ok && !!h.name && !!files[h.key]; };
+      if (bare !== t && bare && isFile(bare)) return true;
+      const parts = bare.split('/');
+      for (let k = 1; k < parts.length; k++) { const pre = parts.slice(0, k).join('/'); if (pre && isFile(pre)) return true; }
+      return false;
+    };
+    const fsi = {
+      stat: (p) => {
+        const h = hp(p, base);
+        if (!h.ok) return { err: h.why !== 'outside' && notDir(p) ? 'Not a directory' : 'No such file or directory' };
+        if (!h.name) return dirThere(h.dir) ? dirE(p, h.dir) : { err: 'No such file or directory' };
+        return files[h.key] ? fileE(p, h.key) : { err: 'No such file or directory' };
+      },
+      list: (e) => {
+        if (e.dir == null || e.dir === '/') return [];
+        const kids = homeKids(d, e.dir, files);
+        return [...kids.dirs.filter((n) => dirThere(joinPath(e.dir, n))).map((n) => dirE(n, joinPath(e.dir, n))), ...kids.files.map((n) => fileE(n, joinPath(e.dir, n)))];
+      },
+      dots: (e) => [dirE('.', e.dir), dirE('..', e.dir === TMP ? '/' : e.dir === '' ? null : parentOf(e.dir))],
+    };
+    const tty = !(env.piped && env.piped());
+    const r = lsRun(args, fsi, { tty, cols: env.cols ? env.cols() : 0, env: o.env || {}, now: deviceTime(s, d).ms, zone: o.zone || deviceTime(s, d).tz, seed });
+    r.err.forEach((l) => print(l, 'bad'));
+    if (r.out) {
+      // 終端機上看不到 NUL（--zero）；進管線的照原樣
+      const lines = r.out.split('\n'), tail = lines.pop(), show = (l) => (tty ? l.split('\0').join('') : l);
+      lines.forEach((l) => print(show(l), 'pre stdout'));
+      if (tail) print(show(tail), 'pre stdout nonl');
+    }
+    env.exit(r.code);
   }
 
   /** 把一個目錄連同裡面的東西複製到另一個路徑（cp -r、mv、下載整個目錄之後的整理都用它） */
@@ -270,13 +295,15 @@ export function xferTools(env) {
    */
   function touch(args, o) {
     const d = dev(), s = st(), now = deviceTime(s, d).ms;
-    const r = touchParse(args, { zone: o.zone || { off: 0, name: 'UTC' }, nowMs: now, refMs: (n) => statTime(n) });
+    const r = touchParse(args, { zone: o.zone || { off: 0, name: 'UTC' }, nowMs: now, refMs: (n) => statTime(n), refAtMs: (n) => statATime(n) });
     r.out.forEach((l) => print(l, 'pre stdout'));
     r.err.forEach((l) => print(l, 'bad stderr'));
     if (r.code != null) { env.exit(r.code); return; }
     // 指定的時間 → 這台電腦的模擬時鐘（fileMs 反過來算；-1 是「關卡開始之前」的記號，避開它）
     let t = r.when == null ? s.clock || 0 : (s.clock || 0) - (now - r.when) / 1000;
     if (t === -1) t = -1.001;
+    let ta = r.whenA == null ? t : (s.clock || 0) - (now - r.whenA) / 1000; // -r：存取時間照參考檔案的存取時間
+    if (ta === -1) ta = -1.001;
     const files = allFiles();
     let ok = true;
     // -c 的時候不開檔案、直接設時間（utimensat）：失敗的訊息是 setting times of
@@ -297,9 +324,11 @@ export function xferTools(env) {
       if (isBuiltin(h.key)) { fail(p, 'Permission denied'); hint('這個檔案是 IT 放的公司根憑證，留著'); continue; }
       if (h.key === KNOWN && files[KNOWN]) continue;
       const f = (d.home || {})[h.key];
-      if (f) { if (r.mtime) f.t = t; continue; }
+      // utimensat：改了哪個時間就設哪個；狀態改變的時間（ctime）一定是現在
+      if (f) { if (r.mtime) f.t = t; if (r.atime) f.at = ta; f.ct = s.clock || 0; continue; }
       if (r.noCreate) continue;
       homePut(s, d, h.key, { size: 0, md5: md5Of(''), kind: 'other', lines: [] }, r.mtime ? t : s.clock || 0);
+      if (r.atime) d.home[h.key].at = ta;
     }
     env.commit();
     env.exit(ok ? 0 : 1);
@@ -316,7 +345,7 @@ export function xferTools(env) {
       if (!h.name) { print(`${what}: ${c === 'rm' ? `cannot remove '${p}'` : p}: Is a directory`, 'bad'); return null; }
       return h;
     };
-    if (c === 'ls') { ls(args); return; }
+    if (c === 'ls') { ls(args, null, o); return; }
     if (c === 'pwd') { print(absOf(cwd()), 'pre'); return; }
     if (c === 'cd') {
       const p = ps[0], was = cwd(), go = (to) => { (app.cwdOld ||= {})[d.id] = was; (app.cwd ||= {})[d.id] = to; };
@@ -447,7 +476,8 @@ export function xferTools(env) {
         if (isBuiltin(key) || (c === 'mv' && (isBuiltin(a.key) || a.key === KNOWN))) { print(`${c}: cannot ${c === 'cp' ? 'create regular file' : verb} '${c === 'mv' && (isBuiltin(a.key) || a.key === KNOWN) ? sp : dst}': Operation not permitted`, 'bad'); continue; }
         if (homeDirSet(d).has(key)) { print(`${c}: cannot overwrite directory '${into ? `${dst.replace(/\/+$/, '')}/${a.name}` : dst}' with non-directory`, 'bad'); continue; }
         const f = files[a.key].kind === 'known' ? { ...files[a.key], kind: 'other' } : files[a.key];
-        if (c === 'mv') { (d.home ||= {})[key] = { ...f }; delete d.home[a.key]; } else homePut(s, d, key, f);
+        // mv 是改名（同一個 inode）：時間都不變，只有狀態改變的時間（ctime）是現在
+        if (c === 'mv') { (d.home ||= {})[key] = { ...f, ct: s.clock || 0 }; delete d.home[a.key]; } else homePut(s, d, key, f);
       }
       env.commit();
       return;
@@ -479,11 +509,12 @@ export function xferTools(env) {
    * 讀的指令（cat / ls / head …）：家目錄裡的照樣做，家目錄以外的說這個模擬沒有它的內容（不假裝它不存在）；
    * 寫的指令（rm / mkdir / cp / mv / dd）：一般使用者在系統目錄沒有寫入的權限，和實機一樣 Permission denied；sudo 的話說沒有模擬
    */
-  function outside(c, args, sudo) {
+  function outside(c, args, sudo, o = {}) {
     const ps = pathsOf(c, args), far = farOf(c, args), near = ps.filter((p) => !far.includes(p));
     const nope = (what) => { hint(`這個模擬的電腦只有家目錄（~）、/tmp，和 /etc/resolv.conf、/etc/hostname、/etc/os-release、/etc/fstab 這幾個系統檔：${what} 沒有模擬（實機上有）`); env.exit(1); };
     if (READ_CMDS.has(c)) {
-      if (near.length) home(c, args.filter((a) => !far.includes(a)));
+      const keep = args.map((a) => !far.includes(a));
+      if (near.length) home(c, args.filter((_, k) => keep[k]), { ...o, globs: o.globs ? o.globs.filter((_, k) => keep[k]) : null });
       nope(far.join('、'));
       return;
     }
@@ -1216,6 +1247,13 @@ export function xferTools(env) {
     const h = hp(name), files = homeFiles(dev());
     if (!h.ok || (h.name ? !files[h.key] : !dirThere(h.dir))) return null;
     return fileMs(env.st(), dev(), h.name ? files[h.key].t ?? -1 : -1).ms;
+  };
+  /** touch -r：參考檔案的存取時間，毫秒（沒有記的話和修改時間一樣） */
+  const statATime = (name) => {
+    const h = hp(name), files = homeFiles(dev());
+    if (!h.ok || (h.name ? !files[h.key] : !dirThere(h.dir))) return null;
+    const f = h.name ? files[h.key] : null;
+    return fileMs(env.st(), dev(), f ? f.at ?? f.t ?? -1 : -1).ms;
   };
   /** test -e / -f / -d / -s / -nt：家目錄裡的檔案與目錄 → { type, size, r, w, x, own, ms, id }；不在家目錄或沒有 → null */
   const statKind = (name) => {

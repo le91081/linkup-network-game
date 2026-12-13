@@ -73,7 +73,9 @@ export function walkKey(base, p) {
 /** 把一個檔案放進家目錄（蓋掉同名的） */
 /** 放進家目錄。t：檔案的時間（預設是現在；tnftp 的 preserve 照伺服器上的時間） */
 export function homePut(state, d, key, file, t) {
-  (d.home ||= {})[key] = { ...clone(file), t: t ?? (state.clock || 0) };
+  // 蓋掉已經有的檔案是同一個 inode：建立的時間（bt）、存取時間（at）不變；新的檔案這些時間都是現在。ct 是狀態改變的時間
+  const now = state.clock || 0, old = (d.home ||= {})[key];
+  d.home[key] = { ...clone(file), t: t ?? now, at: old ? old.at ?? old.t : now, ct: now, bt: old ? old.bt ?? old.t : now };
 }
 /**
  * mkdir <相對於家目錄的路徑>。parents 是 -p：上層沒有的一起做，已經有了也不算錯。

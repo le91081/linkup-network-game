@@ -92,10 +92,11 @@ function timeWord(w) {
  * 解析 touch 的參數。ctx = { zone（時區）, nowMs（現在，這台電腦的時鐘）, refMs(名稱) → 毫秒或 null（-r 的參考檔案） }。
  * ctx.opsOnly：只要檔名（不檢查時間、不讀參考檔案）。
  * 回傳 { ops（檔名）, out（--help / --version 印的）, err（錯誤訊息）, code（有的話就是結束了：選項錯誤、日期不合法、沒有檔名）,
- *        noCreate（-c / -h：沒有的檔案不建）, when（毫秒；null 是現在）, mtime（要不要改修改時間：只有 -a 的話不改） }
+ *        noCreate（-c / -h：沒有的檔案不建）, when（毫秒；null 是現在）, whenA（存取時間；-r 的時候和 when 不一樣）,
+ *        mtime（要不要改修改時間：只有 -a 的話不改）, atime（要不要改存取時間：只有 -m 的話不改） }
  */
 export function touchParse(args, ctx = {}) {
-  const r = { ops: [], out: [], err: [], code: null, noCreate: false, when: null, mtime: true };
+  const r = { ops: [], out: [], err: [], code: null, noCreate: false, when: null, whenA: null, mtime: true, atime: true };
   const stop = (lines, code = 1) => { r.err.push(...lines); r.code = code; return r; };
   let a = false, m = false, d = null, t = null, ref = null;
   for (let k = 0; k < args.length; k++) {
@@ -133,19 +134,24 @@ export function touchParse(args, ctx = {}) {
     }
   }
   r.mtime = m || !a;
+  r.atime = a || !m;
   if (ctx.opsOnly) return r;
   if (t != null && (ref != null || d != null)) return stop(['touch: cannot specify times from more than one source', TRY]);
   if (t != null) r.when = t;
   if (ref != null) {
     const base = ctx.refMs ? ctx.refMs(ref) : null;
     if (base == null) return stop([`touch: failed to get attributes of ${quoteaf(ref)}: No such file or directory`]);
+    // 存取時間與修改時間各自照參考檔案的（-d 的話各自再加減）
+    const baseA = (ctx.refAtMs ? ctx.refAtMs(ref) : null) ?? base;
     r.when = base;
-    if (d != null) { const ms = parseDate(d, base, ctx.zone); if (ms == null) return stop([`touch: invalid date format ${quote(d)}`]); r.when = ms; }
+    r.whenA = baseA;
+    if (d != null) { const ms = parseDate(d, base, ctx.zone); if (ms == null) return stop([`touch: invalid date format ${quote(d)}`]); r.when = ms; r.whenA = parseDate(d, baseA, ctx.zone) ?? ms; }
   } else if (d != null) {
     const ms = parseDate(d, ctx.nowMs ?? 0, ctx.zone);
     if (ms == null) return stop([`touch: invalid date format ${quote(d)}`]);
     r.when = ms;
   }
   if (!r.ops.length) return stop(['touch: missing file operand', TRY]);
+  if (r.whenA == null) r.whenA = r.when;
   return r;
 }

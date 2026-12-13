@@ -22,11 +22,14 @@ const expandVar = (s, k, vars) => {
 
 /**
  * 照 bash 切字：空白分開；單引號、雙引號裡的是同一個字（引號拿掉）；反斜線跳脫下一個字元；有 vars 的話展開 $變數（單引號裡不展開）。
- * 引號外面的 $變數展開以後照空白再切開，空的就不算一個字（echo a $沒有設定的 b 是 a b）；o.noSplit：不切（X=$Y、export X=$Y）
+ * 引號外面的 $變數展開以後照空白再切開，空的就不算一個字（echo a $沒有設定的 b 是 a b）；o.noSplit：不切（X=$Y、export X=$Y）。
+ * o.globs（陣列）：每個字有沒有引號外面的 * ? [（bash 只展開這些；'*.txt' 照字面）。
+ * o.home：字的開頭沒有加引號的 ~、~/ 換成家目錄（"~" 和 a~ 照字面）
  */
 export function shellWords(s, vars, o = {}) {
   const out = [];
-  let cur = '', q = '', has = false;
+  let cur = '', q = '', has = false, gl = false;
+  const push = () => { out.push(cur); if (o.globs) o.globs.push(gl); gl = false; };
   const str = String(s ?? '');
   for (let k = 0; k < str.length; k++) {
     const ch = str[k];
@@ -38,8 +41,9 @@ export function shellWords(s, vars, o = {}) {
         if (q || o.noSplit) { cur += x.v; if (o.noSplit) has = true; continue; }
         const parts = x.v.split(/[ \t\n]+/);
         for (let i = 0; i < parts.length; i++) {
-          if (i > 0) { if (cur || has) out.push(cur); cur = ''; has = false; }
+          if (i > 0) { if (cur || has) push(); cur = ''; has = false; }
           cur += parts[i];
+          if (/[*?[]/.test(parts[i])) gl = true;
         }
         continue;
       }
@@ -47,10 +51,12 @@ export function shellWords(s, vars, o = {}) {
     if (q === '"') { if (ch === '"') q = ''; else if (ch === '\\' && /["\\$`]/.test(str[k + 1] || '')) cur += str[++k]; else cur += ch; continue; }
     if (ch === '"' || ch === "'") { q = ch; has = true; continue; }
     if (ch === '\\' && k + 1 < str.length) { cur += str[++k]; has = true; continue; }
-    if (/\s/.test(ch)) { if (cur || has) out.push(cur); cur = ''; has = false; continue; }
+    if (/\s/.test(ch)) { if (cur || has) push(); cur = ''; has = false; continue; }
+    if (ch === '*' || ch === '?' || ch === '[') gl = true;
+    if (ch === '~' && o.home && cur === '' && !has && (k + 1 >= str.length || /[\s/]/.test(str[k + 1]))) { cur = o.home; continue; }
     cur += ch;
   }
-  if (cur || has) out.push(cur);
+  if (cur || has) push();
   return out;
 }
 
