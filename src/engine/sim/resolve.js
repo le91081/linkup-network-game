@@ -79,8 +79,13 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
   }
   const servers = opts.server != null ? [opts.server] : devDns(dev), servers6 = servers.length ? [] : devDns6(dev);
   if (!servers.length && !servers6.length) {
-    const up = dev.ifaces.some((i) => i.rt.ip != null && i.rt.link && i.rt.src !== 'apipa');
-    return fail(up ? `${dev.name} 沒有設定 DNS 伺服器，無法把 ${name} 轉成 IP 位址` : noRouteReason(state, dev, 0));
+    // 沒有 DNS 伺服器可問（systemd-resolved 沒有上游）：getaddrinfo 回 EAI_AGAIN（Temporary failure in name resolution），不是「找不到」
+    const up4 = dev.ifaces.some((i) => i.rt.ip != null && i.rt.link && i.rt.src !== 'apipa'), up6 = hasGlobal6(state, dev);
+    const f = fail(up4 || up6
+      ? `${dev.name} 沒有設定 DNS 伺服器，無法把 ${name} 轉成 IP 位址${up4 ? '' : '（只有 IPv6 的話，DNS 伺服器要由 RA 的 RDNSS 選項或 DHCPv6 給，或自己設定）'}`
+      : noRouteReason(state, dev, 0));
+    f.noServer = true;
+    return f;
   }
   const server = servers[0] ?? servers6[0], v6t = !servers.length;
   log.push({ dev: devId, kind: 'dns', text: `向 DNS 伺服器 ${v6t ? fmtIp6(server) : fmtIp(server)} 查詢 ${name}${six ? ' 的 AAAA（IPv6 位址）' : ''}${v6t ? '（用 IPv6 查詢）' : ''}` });
@@ -124,7 +129,8 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
     log.push({ dev: sd.id, kind: 'dns', text: `${sd.name} 代為向上游 DNS 查詢` });
     const up = resolveName(state, sd.id, name, depth + 1, six ? { type: 'AAAA' } : {});
     log.push(...up.log); hops.push(...up.hops);
-    if (!up.ok) return { ok: false, reason: up.reason, failDev: up.failDev, log, hops, nodata: up.nodata };
+    // 上游問不到（不是 NXDOMAIN / 沒有 AAAA 這種真的回答）：代理回給用戶端的是 SERVFAIL
+    if (!up.ok) return { ok: false, reason: up.reason, failDev: up.failDev, log, hops, nodata: up.nodata, ...(upServfail(up) ? { servfail: true } : {}) };
     ip = up.ip; ip6 = up.ip6 ?? null;
   } else if (isDnsServer(sd)) {
     const a = serverAnswer(sd, name, six ? 'AAAA' : 'A');
@@ -138,7 +144,7 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
         log.push({ dev: sd.id, kind: 'dns', text: `${sd.name} 的區域裡沒有 ${name}，轉送給上游的 DNS 伺服器查詢` });
         const up = resolveName(state, sd.id, name, depth + 1, six ? { type: 'AAAA', nocache: true } : { nocache: true });
         log.push(...up.log); hops.push(...up.hops);
-        if (up.ok) { ip = up.ip ?? null; ip6 = up.ip6 ?? null; } else if (!six) return fail(up.reason, up.failDev);
+        if (up.ok) { ip = up.ip ?? null; ip6 = up.ip6 ?? null; } else if (!six) { const f = fail(up.reason, up.failDev); if (upServfail(up)) f.servfail = true; return f; }
         else {
           // 上游說「名稱存在，但沒有 AAAA」：照實回給用戶端（DNS64 也許還能用 A 記錄合成）
           fwdNodata = !!up.nodata;
@@ -284,6 +290,13 @@ export function dnsQuery(state, devId, name, type) {
 }
 
 /** 這台有沒有可以用的全域 IPv6 位址（RFC 6724 選來源位址：只有 link-local 的話，連全域的 IPv6 位址排在 IPv4 後面） */
+/** 上游的失敗是不是「問不到」（轉送 / 代理的伺服器這時回 SERVFAIL），而不是 NXDOMAIN 或沒有 AAAA 這種真的回答 */
+const upServfail = (up) => !up.nodata && !/NXDOMAIN|沒有 IPv6 位址/.test(up.reason || '');
+/**
+ * getaddrinfo 會不會回 EAI_AGAIN（Temporary failure in name resolution）：沒有 DNS 伺服器、DNS 伺服器問不到或拒絕、回了 SERVFAIL。
+ * 其他的失敗（NXDOMAIN）是 EAI_NONAME（Name or service not known）
+ */
+export const eaiAgain = (r) => !!r && !r.ok && !r.nodata && (!!r.dead || !!r.noServer || !!r.servfail || !!r.connRefused || /逾時|沒有回應|連不到|失敗/.test(r.reason || ''));
 export const hasGlobal6 = (state, dev) => !!state.v6 && dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.some((a) => !a.rogue));
 
 /**
@@ -300,14 +313,14 @@ export function resolveAll(state, devId, name, fam = 0) {
   const r4 = want4 ? resolveName(state, devId, name) : null;
   if (r4) { log.push(...r4.log); hops.push(...r4.hops); }
   // DNS 伺服器根本問不到（逾時、被拒絕）：AAAA 也一樣問不到，不再問一次
-  const dead = r4 && !r4.ok && (r4.connRefused || /^DNS 查詢失敗/.test(r4.reason || '') || /沒有設定 DNS 伺服器/.test(r4.reason || ''));
+  const dead = r4 && !r4.ok && (r4.connRefused || r4.noServer || /^DNS 查詢失敗/.test(r4.reason || '') || /沒有設定 DNS 伺服器/.test(r4.reason || ''));
   const r6 = want6 && !dead ? resolveName(state, devId, name, 0, { type: 'AAAA' }) : null;
   if (r6) { log.push(...r6.log); hops.push(...r6.hops); }
   const a4 = r4 && r4.ok ? [{ v6: false, ip: r4.ip }] : [], a6 = r6 && r6.ok ? [{ v6: true, ip: r6.ip6 }] : [];
   const addrs = has6 ? [...a6, ...a4] : [...a4, ...a6];
   if (addrs.length) return { ok: true, addrs, has6, log, hops };
   const why = fam === 6 ? r6 : r4 || r6;
-  return { ok: false, reason: why ? why.reason : '找不到 ' + name, nodata: fam === 6 ? !!(r6 && r6.nodata) : false, dead: !!dead || (fam === 6 && !!r6 && /^DNS 查詢失敗/.test(r6.reason || '')), connRefused: !!(why && why.connRefused), failDev: why && why.failDev, log, hops };
+  return { ok: false, reason: why ? why.reason : '找不到 ' + name, noServer: !!(why && why.noServer), servfail: !!(why && why.servfail), nodata: fam === 6 ? !!(r6 && r6.nodata) : false, dead: !!dead || (fam === 6 && !!r6 && /^DNS 查詢失敗/.test(r6.reason || '')), connRefused: !!(why && why.connRefused), failDev: why && why.failDev, log, hops };
 }
 
 /**

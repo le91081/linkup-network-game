@@ -2,6 +2,7 @@
 // ftp、ssh、scp、sftp、telnet、wget、curl 一個一個試（connect 失敗就換下一個）。這裡是它們共用的說明文字。
 import { fmtIp } from '../engine/ip.js';
 import { fmtIp6 } from '../engine/ip6.js';
+import { eaiAgain } from '../engine/sim/resolve.js';
 
 /**
  * ssh 主機後面的那幾個字（words：照空白切開的，引號還在）先給本機的 bash 處理：
@@ -32,7 +33,7 @@ export const fam6Note = (r) =>
   r.has6 ? '這台有全域的 IPv6 位址，getaddrinfo 把 IPv6 排在 IPv4 前面' : '這台沒有全域的 IPv6 位址，getaddrinfo 把 IPv4 排在前面';
 
 /** getaddrinfo 失敗的文字（gai_strerror）：DNS 伺服器問不到是 EAI_AGAIN，名稱存在但沒有那一種位址是 EAI_NODATA，找不到是 EAI_NONAME */
-export const gaiText = (r) => (r.nodata ? 'No address associated with hostname' : r.dead ? 'Temporary failure in name resolution' : 'Name or service not known');
+export const gaiText = (r) => (r.nodata ? 'No address associated with hostname' : r.dead || eaiAgain(r) ? 'Temporary failure in name resolution' : 'Name or service not known');
 
 /** ssh 的 -4 / -6（可以和別的旗標黏在一起：-4v）：最後寫的那一個算數 */
 export function sshFam(rest) {

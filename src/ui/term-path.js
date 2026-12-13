@@ -2,7 +2,8 @@
 //   tracepath（iputils）：不用 root，一站一站走，順便量出這條路徑的 MTU
 //   mtr：traceroute 加上 ping —— 每一站送好幾輪，報表上是每一站的掉包率與來回時間
 // 探測封包都是真的走一次（engine/traceroute.js 的 tracepath / mtrReport）；這裡只管選項與印出來的樣子。
-import { lookupRoute, resolveName, transact } from '../engine/sim.js';
+import { eaiAgain, lookupRoute, resolveName, transact } from '../engine/sim.js';
+import { gaiText } from './term-addrs.js';
 import { transact6 } from '../engine/sim6.js';
 import { fmtIp, parseIp } from '../engine/ip.js';
 import { fmtIp6, parseIp6 } from '../engine/ip6.js';
@@ -29,10 +30,10 @@ function pickDst(st, dev, target, fam) {
   if (parseIp(target) != null) return fam === 6 ? { err: 'Address family for hostname not supported', why: '-6 是只用 IPv6，但是給的是 IPv4 位址' } : { v6: false, dst: parseIp(target), named: false, pre: none };
   const has6 = dev.ifaces.some((i) => i.rt && i.rt.v6 && i.rt.v6.addrs.length);
   const r6 = fam !== 4 && st.v6 && (fam === 6 || has6) ? resolveName(st, dev.id, target, 0, { type: 'AAAA' }) : null;
-  if (fam === 6 && !(r6 && r6.ok)) return { err: 'Name or service not known', why: r6 ? r6.reason : '這台電腦沒有 IPv6' };
+  if (fam === 6 && !(r6 && r6.ok)) return { err: r6 ? gaiText(r6) : 'Name or service not known', why: r6 ? r6.reason : '這台電腦沒有 IPv6' };
   if (r6 && r6.ok) return { v6: true, dst: r6.ip6, named: true, pre: r6, viaAAAA: fam !== 6 };
   const r = resolveName(st, dev.id, target);
-  if (!r.ok) return { err: /逾時|沒有回應|連不到|失敗/.test(r.reason || '') ? 'Temporary failure in name resolution' : 'Name or service not known', why: r.reason };
+  if (!r.ok) return { err: eaiAgain(r) ? 'Temporary failure in name resolution' : 'Name or service not known', why: r.reason };
   return { v6: false, dst: r.ip, named: true, pre: r };
 }
 

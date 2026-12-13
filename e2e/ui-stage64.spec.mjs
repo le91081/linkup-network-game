@@ -1679,7 +1679,8 @@ test('IPv6 的 ssh / scp / sftp / ftp / tftp：scp 與 sftp 的位址要中括�
   const prompt = page.locator('#panel .term-line');
   // ssh 不用中括號；scp 沒加中括號的話，第一個冒號前面的 2001 被當成主機
   await typeCmd(page, 'ssh u@[2001:db8:a::10]');
-  await expect(out(page)).toContainText('ssh: Could not resolve hostname [2001:db8:a::10]: Name or service not known');
+  // PC-B 沒有 DNS 伺服器：中括號那一整串被當成名稱去問，問不到是 Temporary failure in name resolution
+  await expect(out(page)).toContainText('ssh: Could not resolve hostname [2001:db8:a::10]: Temporary failure in name resolution');
   await typeCmd(page, 'scp a.cfg u@2001:db8:a::10:');
   await expect(out(page)).toContainText('ssh: Could not resolve hostname 2001: Name or service not known');
   await typeCmd(page, 'scp u@[2001:db8:a::10]:a.cfg .');
@@ -2146,7 +2147,9 @@ test('ssh-copy-id 走 IPv6、名稱查不到是 gai 的文字、-o AddressFamily
   await expect(out(page)).toContainText('Your public key has been saved in /home/user/.ssh/id_ed25519.pub');
   await typeCmd(page, 'clear', 'ssh-copy-id -o AddressFamily=inet u@2001:db8:a::10', 'ssh-copy-id u@nosuch.example.net');
   await expect(out(page)).toContainText('/usr/bin/ssh-copy-id: ERROR: ssh: Could not resolve hostname 2001:db8:a::10: Address family for hostname not supported');
-  await expect(out(page)).toContainText('/usr/bin/ssh-copy-id: ERROR: ssh: Could not resolve hostname nosuch.example.net: Name or service not known');
+  // PC-B 只有 IPv6、沒有 DNS 伺服器：EAI_AGAIN，說明 RDNSS / DHCPv6
+  await expect(out(page)).toContainText('/usr/bin/ssh-copy-id: ERROR: ssh: Could not resolve hostname nosuch.example.net: Temporary failure in name resolution');
+  await expect(out(page)).toContainText('DNS 伺服器要由 RA 的 RDNSS 選項或 DHCPv6 給');
   await typeCmd(page, 'clear', 'ssh-copy-id u@2001:db8:a::10');
   await expect(prompt).toContainText('(yes/no/[fingerprint])?');
   await typeCmd(page, 'yes');

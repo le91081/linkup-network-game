@@ -32,7 +32,7 @@ export const SERVICES = [
       '公司內外看到不同答案叫 split DNS：內部的 DNS 回私有位址，外面的 DNS 回公用位址，避開 NAT hairpin 的問題。',
     ],
     steps: { t: '查一個名稱的過程', items: ['先看自己的快取（還沒過期就直接用）。', '問設定的 DNS 伺服器（UDP 53）。', '伺服器有快取就回答；沒有的話，從根伺服器 → .com → example.com 的權威伺服器一層一層問下去（遞迴查詢）。', '拿到答案，連同 TTL 一起回給用戶端，雙方都快取起來。'] },
-    pit: ['DNS 指向一台沒有提供 DNS 服務的設備（例如沒開 DNS proxy 的路由器）：網址打不開，ping IP 卻通。', 'nslookup 不看本機快取，瀏覽器會：nslookup 已經是新的、瀏覽器還連到舊的，是快取還沒過期。', 'ACL 只放行 UDP 53：大的回應改走 TCP 53 就失敗。'],
+    pit: ['DNS 指向一台沒有提供 DNS 服務的設備（例如沒開 DNS proxy 的路由器）：網址打不開，ping IP 卻通。', 'Linux 的錯誤訊息分得出是哪一種問題：Name or service not known 是 DNS 回答了「沒有這個名稱」（NXDOMAIN，名字打錯或記錄沒建）；Temporary failure in name resolution 是根本沒問到（沒有設定 DNS 伺服器、伺服器連不上、或它回了 SERVFAIL）；No address associated with hostname 是名稱存在、但沒有要的那一種位址（例如 ping -6 而沒有 AAAA）。', 'nslookup 不看本機快取，瀏覽器會：nslookup 已經是新的、瀏覽器還連到舊的，是快取還沒過期。', 'ACL 只放行 UDP 53：大的回應改走 TCP 53 就失敗。'],
     cmd: [{ v: 'Linux', c: ['nslookup www.example.com', 'dig www.example.com', 'resolvectl show-cache', 'resolvectl flush-caches'] }],
     see: ['tcp-udp', 'nat', 'dual-stack', 'dns-xfer', 'dns-security'],
   },

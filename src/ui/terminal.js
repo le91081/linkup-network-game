@@ -1,7 +1,7 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
-import { transact, resolveName, resolveAll, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
+import { transact, resolveName, resolveAll, eaiAgain, dualStack, dnsQuery, dhcpTrace, arpRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
 import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingOver } from '../engine/pingjob.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
@@ -254,7 +254,8 @@ export function buildTerminal(ctx, body) {
   const startRemote = async (line, proto, target, user, timeout, auth) => {
     // ssh 的目的地可以直接寫 IPv6 的位址（ssh admin@2001:db8::1，不用中括號 —— 中括號只有 scp / sftp 要）
     if (proto === 'ssh' && /^\[.*\]$/.test(target)) {
-      print(`ssh: Could not resolve hostname ${target}: Name or service not known`, 'bad');
+      // 中括號不是位址的寫法：getaddrinfo 把整串當成名稱去問 DNS（沒有 DNS 伺服器就是 Temporary failure in name resolution）
+      print(`ssh: Could not resolve hostname ${target}: ${gaiText(resolveAll(st(), dev.id, target))}`, 'bad');
       print('  ↳ ssh 的目的地不用中括號，直接寫位址：ssh ' + (user ? user + '@' : '') + target.slice(1, -1) + '（中括號是 scp / sftp 用來分開位址和路徑的）', 'hint');
       return;
     }
@@ -732,7 +733,7 @@ export function buildTerminal(ctx, body) {
       if (!t) print(`用法：${c} <IP 或網域>[:埠]`, 'warn');
       else {
         const r = resolve(t);
-        if (!r.ok) { print(`telnet: could not resolve ${t}/${port}: Name or service not known`, 'bad'); print('  ↳ ' + r.reason, 'hint'); }
+        if (!r.ok) { print(`telnet: could not resolve ${t}/${port}: ${gaiText(r)}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); }
         else {
           const spec = { proto: 'tcp', dst: r.ip, dport: port };
           const first = transact(st(), dev.id, spec);
@@ -1568,7 +1569,7 @@ export function buildTerminal(ctx, body) {
     const named = !target.includes(':') && parseIp(target) == null;
     // 用名稱：電腦有全域的 IPv6 位址、名稱又有 AAAA 時優先用 IPv6（-4 / -6 可以指定）
     const r6 = named && fam !== 4 && st().v6 && (fam === 6 || dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.length)) ? resolveName(st(), dev.id, target, 0, { type: 'AAAA' }) : null;
-    if (named && fam === 6 && !(r6 && r6.ok)) { print(`${target}: Name or service not known`, 'bad'); print('  ↳ ' + (r6 ? r6.reason : '這台電腦沒有 IPv6'), 'hint'); return; }
+    if (named && fam === 6 && !(r6 && r6.ok)) { print(`${target}: ${r6 ? gaiText(r6) : 'Name or service not known'}`, 'bad'); print('  ↳ ' + (r6 ? r6.reason : '這台電腦沒有 IPv6'), 'hint'); return; }
     const v6 = target.includes(':') || !!(r6 && r6.ok);
     let dst, pre = { log: [], hops: [] };
     if (v6) {
@@ -1577,7 +1578,7 @@ export function buildTerminal(ctx, body) {
       if (r6) pre = r6;
     } else {
       const r = resolve(target);
-      if (!r.ok) { print(`${target}: ${/逾時|沒有回應|連不到|失敗/.test(r.reason || '') ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+      if (!r.ok) { print(`${target}: ${eaiAgain(r) ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
       dst = r.ip; pre = r;
     }
     const a = v6 ? fmtIp6(dst) : fmtIp(dst), bytes = size ?? (v6 ? 80 : 60);
@@ -1697,7 +1698,7 @@ export function buildTerminal(ctx, body) {
       if (app.paused) print('  ↳ 模擬時間暫停中：按上方的繼續，下一個封包才會送出去', 'hint');
     };
     if (!target) { print('用法：ping [-c 次數] [-i 間隔] [-w 期限] [-s 資料大小] [-t TTL] [-4 | -6] <IP 或網域>', 'warn'); return; }
-    if (named && fam === 6 && !(r6 && r6.ok)) { print(`ping: ${target}: Name or service not known`, 'bad'); print('  ↳ ' + (r6 ? r6.reason : '這台電腦沒有 IPv6'), 'hint'); return; }
+    if (named && fam === 6 && !(r6 && r6.ok)) { print(`ping: ${target}: ${r6 ? gaiText(r6) : 'Name or service not known'}`, 'bad'); print('  ↳ ' + (r6 ? r6.reason : '這台電腦沒有 IPv6'), 'hint'); return; }
     if (target.includes(':') || (r6 && r6.ok)) {
       // ── IPv6 ──
       const d6 = r6 && r6.ok ? r6.ip6 : parseIp6(target);
@@ -1708,7 +1709,7 @@ export function buildTerminal(ctx, body) {
     }
     // ── IPv4 ──
     const r = resolve(target);
-    if (!r.ok) { print(`ping: ${target}: ${/逾時|沒有回應|連不到|失敗/.test(r.reason || '') ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+    if (!r.ok) { print(`ping: ${target}: ${eaiAgain(r) ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
     const ip = fmtIp(r.ip);
     start({ fam: 4, dst: r.ip, name: target }, `PING ${target} (${ip}) ${dataLen}(${dataLen + 28}) bytes of data.`, r);
   }

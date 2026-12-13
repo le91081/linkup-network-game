@@ -11869,9 +11869,9 @@ console.log('\ntracepath（路徑 MTU、asymm、!N / !H / !A、send failed）、
       '自己的位址：名稱是主機名稱，一站就到；同網段沒有人：主機名稱那一行 3052 ms !H');
     ok(sh('tracepath').lines[0].startsWith('用法：tracepath') && sh('tracepath -x 1.1.1.1').lines[0] === "tracepath: invalid option -- 'x'" && sh('tracepath -m 999 1.1.1.1').lines[0] === "tracepath: invalid argument: '999': out of range: 1 <= value <= 255"
       && sh('tracepath -m abc 1.1.1.1').lines[0] === "tracepath: invalid argument: 'abc'" && sh('tracepath -l 20 10.2.0.50').lines[0] === 'tracepath: pktlen must be within: 28 < value <= 2147483647'
-      && sh('tracepath -l 40 ' + a6).lines[0] === 'tracepath: pktlen must be within: 48 < value <= 2147483647' && sh('tracepath nosuch.example').lines[0] === 'tracepath: nosuch.example: Name or service not known'
+      && sh('tracepath -l 40 ' + a6).lines[0] === 'tracepath: pktlen must be within: 48 < value <= 2147483647' && sh('tracepath nosuch.example').lines[0] === 'tracepath: nosuch.example: Temporary failure in name resolution'
       && sh('tracepath -4 ' + a6).lines[0] === `tracepath: ${a6}: Address family for hostname not supported` && sh('tracepath -V').lines[0] === 'tracepath from iputils 20240117',
-      '錯誤訊息照 iputils：invalid option、invalid argument … out of range、pktlen must be within、Name or service not known、Address family for hostname not supported');
+      '錯誤訊息照 iputils：invalid option、invalid argument … out of range、pktlen must be within、沒有 DNS 伺服器是 Temporary failure in name resolution、Address family for hostname not supported');
     ok(PATH_CMDS.has('tracepath') && PATH_CMDS.has('tracepath6') && PATH_CMDS.has('mtr') && PATH_HELP.length === 2 && /tracepath/.test(PATH_HELP[0]) && /mtr -r/.test(PATH_HELP[1]), 'help 多了 tracepath 與 mtr 兩行');
   }
 
@@ -11905,7 +11905,7 @@ console.log('\ntracepath（路徑 MTU、asymm、!N / !H / !A、send failed）、
     ok(g.lines[2] === '  1.|-- ???                       100.0    10    0.0   0.0   0.0   0.0   0.0' && /沒有到 10\.1\.0\.222/.test(g.text) && /最後一站 10\.1\.0\.1 回的是 Destination Unreachable：它沒有通往目的地的路由/.test(sh('mtr -r 172.31.9.9').text),
       '??? 那一列：Loss 是 100.0（百分比符號放不下）、時間都是 0.0；Destination Unreachable 的說明');
     ok(sh('mtr').lines[0].startsWith('用法：mtr') && sh('mtr -r -k 1.1.1.1').lines[0] === "mtr: invalid option -- 'k'" && sh('mtr -r -c 0 1.1.1.1').lines[0] === "mtr: invalid argument: '0'" && sh('mtr --bogus 1.1.1.1').lines[0] === "mtr: unrecognized option '--bogus'"
-      && sh('mtr -r nosuch.example').lines[0] === 'mtr: Failed to resolve host: nosuch.example: Name or service not known' && /沒有 JSON/.test(sh('mtr --json 10.2.0.50').text) && sh('mtr -v').lines[0] === 'mtr 0.95' && sh('mtr -r -f 5 -m 3 10.2.0.50').lines[0] === 'mtr: first ttl is greater than max ttl'
+      && sh('mtr -r nosuch.example').lines[0] === 'mtr: Failed to resolve host: nosuch.example: Temporary failure in name resolution' && /沒有 JSON/.test(sh('mtr --json 10.2.0.50').text) && sh('mtr -v').lines[0] === 'mtr 0.95' && sh('mtr -r -f 5 -m 3 10.2.0.50').lines[0] === 'mtr: first ttl is greater than max ttl'
       && /^ {2}2\.\|-- /.test(sh('mtr -r -f 2 10.2.0.50').lines[2]), '錯誤訊息：invalid option、invalid argument、unrecognized option、Failed to resolve host；-f 從第幾站開始');
     // 遊戲的面板比一般的終端機窄（一行放不到 80 個字）：知道一行放得下幾個字的時候，名稱那一欄縮到剛好放得下；夠寬就照原樣
     const cw = (x) => [...x.trimEnd()].reduce((n, ch) => n + (ch.codePointAt(0) > 0x2e7f ? 2 : 1), 0), rowsOf = (o) => o.lines.filter((x, k) => o.cls[k] !== 'hint');
@@ -14319,6 +14319,13 @@ console.log('\n名稱有好幾個位址：getaddrinfo（AF_UNSPEC）的 AAAA 與
   const dead = S.resolveAll(s4, 'pc-1', 'www.example.com'); // ftp.example.org 已經在 DNS 快取裡了
   ok(!dead.ok && dead.dead && A.gaiText({ dead: true }) === 'Temporary failure in name resolution',
     'DNS 伺服器問不到：Temporary failure in name resolution（EAI_AGAIN）');
+  // 沒有 DNS 伺服器（systemd-resolved 沒有上游可問）是 EAI_AGAIN；只有 IPv6 的主機也是（以前誤說「還沒有 IP 位址」）
+  const s34 = lv('l34'), v6only = S.resolveAll(s34, 'pc-b', 'www.example.com'), n4 = S.resolveName(s34, 'pc-b', 'www.example.com');
+  ok(!v6only.ok && v6only.noServer && A.gaiText(v6only) === 'Temporary failure in name resolution' && /沒有設定 DNS 伺服器/.test(n4.reason) && /RDNSS/.test(n4.reason) && S.eaiAgain(n4),
+    '只有 IPv6 位址、沒有 DNS 伺服器：Temporary failure in name resolution，說明 RA 的 RDNSS 或 DHCPv6 要給 DNS 伺服器');
+  const nx4 = S.resolveName(lv('l04'), 'pc-1', 'nosuch2.example.net'); // s4 的 DNS 已經被改成問不到的位址了，另外開一份
+  ok(!nx4.ok && !S.eaiAgain(nx4) && S.eaiAgain({ ok: false, servfail: true, reason: 'x 回 SERVFAIL' }) && !S.eaiAgain({ ok: false, nodata: true, reason: '沒有 IPv6 位址' }) && A.gaiText({ ok: false, servfail: true }) === 'Temporary failure in name resolution',
+    'NXDOMAIN 是 Name or service not known；SERVFAIL 是 Temporary failure in name resolution；沒有 AAAA 是 No address associated with hostname');
   ok(A.sshFam(['-4']) === 4 && A.sshFam(['-v6']) === 6 && A.sshFam(['-4', '-6']) === 6 && A.sshFam(['-p', '22']) === 0 && A.sshFam(['-o', 'ConnectTimeout=4']) === 0,
     'ssh 的 -4 / -6：可以黏著別的旗標（-v6），最後寫的算數，-o 的值不算');
   const w = (s) => A.sshRemote(s.split(' ')), j = (r) => [r.cmd, r.op, r.to].join('|');
