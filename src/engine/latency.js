@@ -87,6 +87,13 @@ export function ispRows(state, res, n = 3, bytes = 74) {
   return list.map((ip, k) => ({ ip, ms: end.map((v, j) => Math.max(0.4, v - span * (1 - (k + 1) / (cnt + 1)) + WOB[(k + j) % WOB.length] * 0.8)) }));
 }
 /** Linux（iputils）的寫法：100 ms 以上整數、10 ms 以上一位小數、1 ms 以上兩位、不到 1 ms 三位 */
-export const linuxMs = (ms) => ms.toFixed(ms >= 100 ? 0 : ms >= 10 ? 1 : ms >= 1 ? 2 : 3);
+// iputils 的 gather_statistics：往返時間是整數微秒，>= 99950 印整數、>= 9995 一位小數、>= 1000 兩位、其他三位（四捨五入）
+export const linuxMs = (ms) => {
+  const us = Math.round(ms * 1000);
+  if (us >= 99950) return String(Math.floor((us + 500) / 1000));
+  if (us >= 9995) { const v = Math.floor((us + 50) / 100); return `${Math.floor(v / 10)}.${v % 10}`; }
+  if (us >= 1000) { const v = Math.floor((us + 5) / 10); return `${Math.floor(v / 100)}.${String(v % 100).padStart(2, '0')}`; }
+  return `${Math.floor(us / 1000)}.${String(us % 1000).padStart(3, '0')}`;
+};
 /** IOS 的寫法：整數毫秒，最少 1 */
 export const iosMs = (ms) => Math.max(1, Math.round(ms));

@@ -1979,7 +1979,7 @@ export function buildTerminal(ctx, body) {
       if (ttl === 0 && spec.fam === 4) { print('ping: cannot set unicast time-to-live: Invalid argument', 'bad'); setCode(2); return; }
       if (!sudo && ivMs < 2) { print('ping: cannot flood, minimal interval for user must be >= 2 ms, use -i 0.002 (or higher)', 'bad'); setCode(2); if (!app.floodTold) { app.floodTold = true; print('  ↳ 一般使用者最快 2 ms 送一個（-i 0.002）；更快或 -f（flood）要 sudo', 'hint'); } return; }
       if (o.flood && !app.pingFloodTold) { app.pingFloodTold = true; print('  ↳ -f（flood）的輸出（送一個印一個 .、收到回覆就擦掉）沒有模擬：照一般的 ping 送，最快 2 ms 一個', 'hint'); }
-      const job = pingStart(st(), dev.id, { ...spec, size: dataLen, df, count, every, limit, quiet, linger: o.linger, numeric: o.numeric, ...(ttl ? { ttl } : {}) });
+      const job = pingStart(st(), dev.id, { ...spec, size: dataLen, df, count, every, limit, quiet, linger: o.linger, numeric: o.numeric, stamp: !!o.timestamps, outstanding: !!o.outstanding, ...(ttl ? { ttl } : {}) });
       const first = pingStep(st(), job);
       app.showTrace(`${dev.name}> ${line}`, [...pre.log, ...first.res.log], [...pre.hops, ...first.res.hops], first.res);
       if (note) print(note, 'hint');

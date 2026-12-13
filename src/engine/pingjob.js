@@ -6,6 +6,7 @@ import { transact6 } from './sim6.js';
 import { fmtIp } from './ip.js';
 import { fmtIp6 } from './ip6.js';
 import { linuxMs, rttSamples } from './latency.js';
+import { deviceTime } from './ops.js';
 
 /** iputils 的 ping 收到 ICMPv6 錯誤時印的字（N 沒有路由、A 被擋掉、H 問不到位址、T Hop Limit 用完） */
 export const PING6_ERR = {
@@ -28,12 +29,26 @@ export const PING6_ERR = {
  *   linger -W（-c 送完了、一個回覆都還沒收到的時候再等幾秒，預設 10；0 是一直等）
  *   quiet  -q（只印最後的統計）
  *   ttl    -t（送出去的 TTL / Hop Limit；路上用完的話，那一站回 Time Exceeded）
+ *   stamp  -D（回覆與 From … 的錯誤前面印 [秒.微秒]，是印出來那一刻這台電腦的時鐘）
+ *   outstanding -O（送下一個之前，上一個還沒有回覆就印 no answer yet for icmp_seq=N；-q 也照印）
  */
 export function pingStart(state, devId, spec) {
-  return { dev: devId, ...spec, size: spec.size ?? 56, every: Math.max(0.002, spec.every || 1), linger: spec.linger ?? 10, t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null, nq: null, pipe: -1, lingerAt: null };
+  return { dev: devId, ...spec, size: spec.size ?? 56, every: Math.max(0.002, spec.every || 1), linger: spec.linger ?? 10, t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null, nq: null, pipe: -1, lingerAt: null, replied: {} };
 }
 
 export { NEIGH_FAIL };
+
+/** -D 的時間戳記（iputils 的 print_timestamp）：at（模擬時鐘）那一刻這台電腦的時鐘，[秒.微秒] 後面一個空白 */
+function stampOf(state, job, at) {
+  const d = state.devices[job.dev];
+  const ms = (d ? deviceTime(state, d).ms : 0) - ((state.clock || 0) - at) * 1000, sec = Math.floor(ms / 1000);
+  return `[${sec}.${String(Math.min(999999, Math.floor((ms - sec * 1000) * 1000))).padStart(6, '0')}] `;
+}
+/** 印一行（-q 什麼都不印）：-D 的時候回覆與 From … 的錯誤前面加時間戳記（at 是印出來的那一刻，預設送出之後 1 ms） */
+const putter = (state, job, lines, ts) => (t, c, at) => {
+  if (job.quiet) return;
+  lines.push({ t: (job.stamp && /^(?:From |\d+ bytes from )/.test(t) ? stampOf(state, job, at ?? ts + 0.001) : '') + t, c });
+};
 
 /** 第 n 個封包排定的送出時間（模擬時鐘；時間一次跳很多秒的時候，補送的那幾個不是現在送的） */
 const sendAt = (job, n) => job.t0 + (n - 1) * job.every;
@@ -51,13 +66,13 @@ function nqFlush(job, upto, put, sent) {
   const q = job.nq;
   if (!q || q.at > upto + 1e-9) return;
   job.nq = null;
-  for (const k of q.seqs) { job.errs++; ack(job, k, sent); put(q.line(k), 'bad'); }
+  for (const k of q.seqs) { job.errs++; ack(job, k, sent); put(q.line(k), 'bad', q.at); }
 }
 
 /** 時間往前走了、這段時間沒有封包要送：到期的排隊錯誤照樣印（ping -c 送完了，還在等最後那幾個的結果） */
 export function pingFlush(state, job) {
   const lines = [];
-  nqFlush(job, state.clock || 0, (t, c) => { if (!job.quiet) lines.push({ t, c }); }, job.sent);
+  nqFlush(job, state.clock || 0, putter(state, job, lines, state.clock || 0), job.sent);
   return { lines };
 }
 
@@ -91,10 +106,12 @@ export const pingExit = (job) => (!job.got || (job.limit && job.count && job.got
  */
 export function pingStep(state, job) {
   const d = state.devices[job.dev], lines = [], n = job.sent + 1, ts = sendAt(job, n), gotBefore = job.got, tmax = job.rtts.length ? Math.max(...job.rtts) : 0;
-  const put = (t, c) => { if (!job.quiet) lines.push({ t, c }); };
+  const put = putter(state, job, lines, ts);
   const v6 = job.fam === 6;
   // 上一輪等鄰居的封包在這個封包送出之前就放棄了：先印（剛好同一刻的話，這一個已經送出去了 —— pipe 多算一個）
   if (job.nq && job.nq.at <= ts + 1e-9) nqFlush(job, ts, put, Math.abs(job.nq.at - ts) < 1e-6 ? n : n - 1);
+  // -O：送這一個之前，上一個還沒有收到回覆（錯誤訊息不算回覆）。iputils 在這裡沒有看 -q，所以 -q 也照印
+  if (job.outstanding && n > 1 && !job.replied[n - 1]) lines.push({ t: `${job.stamp ? stampOf(state, job, ts) : ''}no answer yet for icmp_seq=${n - 1}` });
   // IPv6：資料前面是 40 位元組的 IPv6 標頭與 8 位元組的 ICMPv6 標頭
   const res = v6 ? transact6(state, job.dev, job.dst, { seq: n, ...(job.size !== 56 || job.df ? { size: job.size + 48 } : {}), ...(job.df ? { df: true } : {}), ...(job.ttl ? { hl: job.ttl } : {}) }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, ...(job.df ? { df: true } : {}), ...(job.ttl ? { ttl: job.ttl } : {}) });
   const addr = v6 ? fmtIp6(job.dst) : fmtIp(job.dst);
@@ -133,13 +150,13 @@ export function pingStep(state, job) {
     if (job.nq) {
       for (const k of job.nq.seqs) {
         const wait = (ts - sendAt(job, k)) * 1000 + ms;
-        job.got++; job.rtts.push(wait); ack(job, k, n);
-        put(`${job.size + 8} bytes from ${from}: icmp_seq=${k} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length} time=${linuxMs(wait)} ms`, 'ok');
+        job.got++; job.rtts.push(wait); ack(job, k, n); job.replied[k] = true;
+        put(`${job.size + 8} bytes from ${from}: icmp_seq=${k} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length} time=${linuxMs(wait)} ms`, 'ok', ts + ms / 1000);
       }
       job.nq = null;
     }
-    job.got++; job.rtts.push(ms); ack(job, n, n);
-    put(`${job.size + 8} bytes from ${from}: icmp_seq=${n} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length} time=${linuxMs(ms)} ms`, 'ok');
+    job.got++; job.rtts.push(ms); ack(job, n, n); job.replied[n] = true;
+    put(`${job.size + 8} bytes from ${from}: icmp_seq=${n} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length} time=${linuxMs(ms)} ms`, 'ok', ts + ms / 1000);
   } else if (v6) {
     // 路上的路由器回了 ICMPv6 錯誤（來源是那台路由器）；同一個網段上問不到鄰居的話是自己的核心回報的（來源是自己的位址）
     const u = res.unr;

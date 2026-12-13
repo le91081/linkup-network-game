@@ -17,7 +17,7 @@ for (let k = 0; k < OPTSTRING.length; k++) {
 }
 
 /** 有模擬的選項；其他認得的選項照樣接受，只是沒有效果（說一次） */
-const MODELLED = new Set(['c', 'w', 'W', 'i', 'q', '4', '6', 's', 't', 'M', 'I', 'V', 'h', '?', 'f', 'n']);
+const MODELLED = new Set(['c', 'w', 'W', 'i', 'q', '4', '6', 's', 't', 'M', 'I', 'V', 'h', '?', 'f', 'n', 'D', 'O']);
 
 const LONG_MIN = -9223372036854775808n, LONG_MAX = 9223372036854775807n, INT_MAX = 2147483647;
 
@@ -152,6 +152,8 @@ export function parsePing(args) {
       else if (ch === '4' || ch === '6') o.fam = +ch;
       else if (ch === 'f') o.flood = true;
       else if (ch === 'n') o.numeric = true;
+      else if (ch === 'D') o.timestamps = true;
+      else if (ch === 'O') o.outstanding = true;
       else if (ch === 'I') o.iface = val;
       if (!MODELLED.has(ch) && !ignored.includes(ch)) ignored.push(ch);
     }

@@ -2442,7 +2442,8 @@ test('wget 照實機再試：連線卡住先印 Connecting to 那一行，逾時
   await pick(page, 'pc', '終端機');
   const lines = page.locator('#panel .term-out > *');
   const input = page.locator('#panel .term-input');
-  // 3389 被 ACL 擋掉、又不回 ICMP：connect() 卡住，真的 wget 就停在這一行
+  // 3389 被 ACL 擋掉、又不回 ICMP：connect() 卡住，真的 wget 就停在這一行（中間的每一步都要看，先停住自己走的時鐘，只用 tick 前進）
+  await page.evaluate(() => { window.linkup.paused = true; });
   await typeCmd(page, 'wget -t 2 --connect-timeout=2 http://10.2.2.80:3389/');
   await expect(lines.filter({ hasText: /^Connecting to 10\.2\.2\.80:3389\.\.\.\s*$/ })).toHaveCount(1);
   await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
@@ -2455,6 +2456,7 @@ test('wget 照實機再試：連線卡住先印 Connecting to 那一行，逾時
   await tick(page, 2);
   await expect(lines.filter({ hasText: /^Connecting to 10\.2\.2\.80:3389\.\.\. failed: Connection timed out\.$/ })).toHaveCount(2);
   await expect(lines.filter({ hasText: /^Giving up\.$/ })).toHaveCount(1);
+  await page.evaluate(() => { window.linkup.paused = false; });
   await expect(input).toHaveAttribute('placeholder', 'ping 192.168.1.1');
   await typeCmd(page, 'echo "rc=$?"');
   await expect(lines.last()).toHaveText('rc=4');
@@ -2584,4 +2586,23 @@ test('ping 的選項照 iputils：-c2、寫在目的地後面的 -qc2；沒有�
   await expect(lines.filter({ hasText: 'ping: usage error: Destination address required' })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^rc=\d$/ })).toHaveText(['rc=1', 'rc=2', 'rc=1']);
   expect(await scan(page, '#panel', 'ping・iputils 的選項')).toEqual([]);
+});
+
+test('ping -D 每一行前面印時間戳記、-O 上一個沒有回覆就說 no answer yet（照 iputils）', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l05');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out > *');
+  await typeCmd(page, 'ping -c 2 -D 8.8.8.8');
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: /^\[17\d{8}\.\d{6}\] 64 bytes from 8\.8\.8\.8: icmp_seq=[12] ttl=\d+ time=[\d.]+ ms$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^2 packets transmitted, 2 received/ })).toHaveCount(1);
+  await page.evaluate(() => { const a = window.linkup; a.state.devices.rt.ifaces[0].nat = false; a.changed(); a.settleNow(); });
+  await typeCmd(page, 'clear', 'ping -c 3 -O -W 1 8.8.8.8');
+  await tick(page, 2);
+  await expect(lines.filter({ hasText: /^no answer yet for icmp_seq=[12]$/ })).toHaveCount(2);
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: /^3 packets transmitted, 0 received, 100% packet loss/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'no answer yet for icmp_seq=3' })).toHaveCount(0);
+  expect(await scan(page, '#panel', 'ping -D / -O')).toEqual([]);
 });

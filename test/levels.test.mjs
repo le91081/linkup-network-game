@@ -14720,8 +14720,8 @@ console.log('\nping 的選項照 iputils 20240117 的 getopt：-c4、-qc3、寫�
   ok(r.version && !r.fail, '-V：印版本就結束（後面的選項不看）');
   r = p('-M maybe 1.1.1.1');
   ok(r.fail.code === 2 && r.fail.lines[0] === 'ping: invalid -M argument: maybe', '-M 只能是 do / dont / want / probe');
-  r = p('-n -D -O 1.1.1.1');
-  ok(r.o.numeric && r.ignored.join('') === 'DO' && r.target === '1.1.1.1', '-n 不反查名稱；-D、-O 認得但沒有模擬');
+  r = p('-n -aA -D -O 1.1.1.1');
+  ok(r.o.numeric && r.o.timestamps && r.o.outstanding && r.ignored.join('') === 'aA' && r.target === '1.1.1.1', '-n 不反查名稱、-D 時間戳記、-O no answer yet；-a、-A 認得但沒有模擬');
   r = p('-- -c 3');
   ok(r.target === '3' && r.ops[0] === '-c' && r.o.count === null, '-- 之後都是位址');
   r = p('-c 3');
@@ -14769,6 +14769,39 @@ console.log('\nping 什麼時候結束（iputils 的 schedule_exit）：-c 送�
   advance(s, 1);
   ok(pingOver(s, d) && pingExit(d) === 1 && pingEnd(d)[2].t === '5 packets transmitted, 0 received, 100% packet loss, time 4006ms', '期限到了：5 packets transmitted，結束狀態 1');
   nat(true);
+}
+
+console.log('\nping -D（時間戳記）、-O（no answer yet）與 time= 的位數（iputils 的 print_timestamp、pinger、gather_statistics）');
+{
+  const { pingStart, pingStep } = await import('../src/engine/pingjob.js');
+  const { linuxMs } = await import('../src/engine/latency.js');
+  const { SIM_EPOCH } = await import('../src/engine/ops.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l05');
+  const s = lv.setup(); lv.solve(s); recompute(s);
+  const dst = parseIp('8.8.8.8'), nat = (on) => { s.devices.rt.ifaces[0].nat = on; recompute(s); };
+  const txt = (x) => x.lines.map((l) => l.t);
+  const dj = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', stamp: true });
+  const d1 = txt(pingStep(s, dj))[0], m = /^\[(\d+)\.(\d{6})\] 64 bytes from 8\.8\.8\.8: icmp_seq=1 ttl=\d+ time=([\d.]+) ms$/.exec(d1);
+  const want = SIM_EPOCH + (s.clock || 0) * 1000 + dj.rtts[0];
+  ok(m && Math.abs(+m[1] * 1000 + +m[2] / 1000 - want) < 0.01, '-D：[秒.微秒] 是回覆印出來那一刻（送出的時間加上往返時間）這台電腦的時鐘');
+  nat(false);
+  const oj = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', outstanding: true });
+  const o1 = txt(pingStep(s, oj)); advance(s, 1);
+  const o2 = txt(pingStep(s, oj));
+  ok(!o1.some((l) => /no answer yet/.test(l)) && o2[0] === 'no answer yet for icmp_seq=1', '-O：送第 2 個之前，第 1 個還沒有回覆');
+  nat(true); advance(s, 1);
+  const o3 = txt(pingStep(s, oj)); advance(s, 1);
+  const o4 = txt(pingStep(s, oj));
+  ok(o3[0] === 'no answer yet for icmp_seq=2' && /icmp_seq=3 /.test(o3[1]) && !o4.some((l) => /no answer yet/.test(l)), '修好之後：第 3 個有回覆，送第 4 個之前不再說');
+  nat(false);
+  const qj = pingStart(s, 'pc-1', { fam: 4, dst, name: '8.8.8.8', outstanding: true, quiet: true, stamp: true });
+  pingStep(s, qj); advance(s, 1);
+  const q2 = txt(pingStep(s, qj));
+  ok(q2.length === 1 && /^\[\d+\.\d{6}\] no answer yet for icmp_seq=1$/.test(q2[0]), '-q -O：iputils 的 -O 沒有看 -q，照樣印（-D 的時間戳記也有）');
+  nat(true);
+  ok([[99.97, '100'], [150.4, '150'], [9.996, '10.0'], [12.34, '12.3'], [9.481, '9.48'], [0.9996, '1.00'], [0.123, '0.123'], [0.0004, '0.000']].every(([v, w]) => linuxMs(v) === w),
+    'time= 的位數：整數微秒，>= 99.95 ms 印整數、>= 9.995 一位小數、>= 1 兩位、其他三位');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
