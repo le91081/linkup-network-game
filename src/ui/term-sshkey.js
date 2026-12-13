@@ -1,8 +1,10 @@
 // 主機終端機的 SSH 金鑰：ssh-keygen、ssh-copy-id，以及 ssh / scp / sftp 共用的兩段流程 ——
 // 「確認對方的主機金鑰（known_hosts）」和「公開金鑰驗證（不行才問密碼）」。照 Ubuntu 24.04 的 OpenSSH 9.6。
 // 引擎在 engine/sshkeys.js（金鑰、指紋、對方裝了哪些公鑰）和 engine/remote.js（remoteKeyOffer / remoteKeyLogin）
-import { fmtIp } from '../engine/ip.js';
-import { connErrno, CONN_ERR } from '../engine/sim.js';
+import { fmtIp, parseIp } from '../engine/ip.js';
+import { parseIp6 } from '../engine/ip6.js';
+import { connErrno, CONN_ERR, resolveAll } from '../engine/sim.js';
+import { addrText, gaiText, nextNote } from './term-addrs.js';
 import { remoteLogin, remoteClose, remoteKeyOffer, remoteKeyLogin, remoteInstallKeys, sshMethods } from '../engine/remote.js';
 import { homeFiles, sshOpen, isBuiltin } from '../engine/hostxfer.js';
 import { KEYGEN_TYPES, keygenSpec, sshKeygen, sshRekey, sshIdentities, keyOfFile, keyLabel, fpSha256, fpMd5, randomart, pubLine } from '../engine/sshkeys.js';
@@ -41,12 +43,14 @@ const FLAGS = /^-[46AaCfGgKkMNnOqrsTtVvXxYy]+$/;
  * 回傳 { ids, pubkey, noPass, noKbd, batch, verbose, timeout, strict, rest（拿掉 -i / -o / -v 之後剩下的參數） }
  */
 export function sshAuthOpts(args) {
-  const o = { ids: [], pubkey: true, noPass: false, noKbd: false, batch: false, verbose: false, timeout: 0, strict: 'ask', rest: [] };
+  const o = { ids: [], pubkey: true, noPass: false, noKbd: false, batch: false, verbose: false, timeout: 0, strict: 'ask', fam: 0, rest: [] };
   const opt = (text) => {
     const m = String(text || '').match(/^([A-Za-z]+)\s*[= ]\s*(.*)$/);
     if (!m) return;
     const k = m[1].toLowerCase(), v = m[2].trim(), no = /^(no|false|off)$/i.test(v), yes = /^(yes|true|on)$/i.test(v);
     if (k === 'connecttimeout' && /^\d+$/.test(v)) o.timeout = +v;
+    // AddressFamily=inet / inet6 / any：和 -4 / -6 一樣（ssh_config 的選項是第一個寫的算數）
+    else if (k === 'addressfamily') { if (!o.famSet) { o.famSet = true; o.fam = /^inet6$/i.test(v) ? 6 : /^inet$/i.test(v) ? 4 : 0; } }
     else if (k === 'pubkeyauthentication') o.pubkey = !no;
     else if (k === 'passwordauthentication') o.noPass = no;
     else if (k === 'kbdinteractiveauthentication' || k === 'challengeresponseauthentication') o.noKbd = no;
@@ -387,16 +391,31 @@ export function sshKeyTool(env, t) {
     if (!m) { print(`${ME}: ERROR: ssh: Could not resolve hostname ${pos[0]}: Name or service not known`, 'bad'); return undefined; }
     const user = m[1] || USER, host = m[2];
     print(`${ME}: INFO: Source of key(s) to be installed: "${shown}"`);
-    const r0 = env.resolve(host);
-    if (!r0.ok) { print(`${ME}: ERROR: ssh: Could not resolve hostname ${host.toLowerCase()}: Name or service not known`, 'bad'); hint(r0.reason); return undefined; }
-    const ip = fmtIp(r0.ip), title = `${d.name}> ${line}`;
+    // ssh-copy-id 是一個 shell script，連線都交給 ssh：名稱的 IPv6（AAAA）與 IPv4（A）位址照 RFC 6724 排好、一個一個試；
+    // ssh-copy-id 沒有 -4 / -6，要用 -o AddressFamily=inet / inet6
+    if ((a.fam === 4 && parseIp6(host) != null) || (a.fam === 6 && parseIp(host) != null)) {
+      print(`${ME}: ERROR: ssh: Could not resolve hostname ${host.toLowerCase()}: Address family for hostname not supported`, 'bad');
+      hint(`-o AddressFamily=${a.fam === 6 ? 'inet6' : 'inet'} 只用 IPv${a.fam}，但 ${host} 是 IPv${10 - a.fam} 的位址`);
+      return undefined;
+    }
+    const r0 = resolveAll(st(), d.id, host, a.fam);
+    if (!r0.ok) { print(`${ME}: ERROR: ssh: Could not resolve hostname ${host.toLowerCase()}: ${gaiText(r0)}`, 'bad'); hint(r0.reason); return undefined; }
+    const title = `${d.name}> ${line}`;
     // 第一條連線：拿這把新的金鑰試著登入，登得進去就代表已經裝過了
-    let c = sshOpen(st(), d.id, r0.ip, user);
-    app.showTrace(title, [...r0.log, ...c.res.log], [...r0.hops, ...c.res.hops], c.res);
-    const w = await env.waitConn(c.res, { run: (s, extra) => (c = sshOpen(s, d.id, r0.ip, user, extra)).res, title, timeout: a.timeout, by: `ConnectTimeout=${a.timeout}`, opt: `ssh-copy-id -o ConnectTimeout=3 ${pos[0]}` });
-    if (w.aborted) return false;
-    if (!c.ok) { connFail(c, host, ip, w); return undefined; }
-    const x = begin({ tool: 'copyid', conn: c.conn, key: c.key, ktype: c.kind === 'files' ? 'ED25519' : 'RSA', ip, host, user, auth: { ...a, ids: [] }, o, pub, r0, line, stage: 'busy', noKeyHint: true });
+    let c = null, ip = '', v6 = false, w = null, at = null;
+    for (let i = 0; i < r0.addrs.length; i++) {
+      const cur = r0.addrs[i];
+      at = cur; v6 = cur.v6; ip = addrText(cur);
+      c = sshOpen(st(), d.id, cur.ip, user);
+      app.showTrace(title, [...(i ? [] : r0.log), ...c.res.log], [...(i ? [] : r0.hops), ...c.res.hops], c.res);
+      w = await env.waitConn(c.res, { v6, dst: v6 ? cur.ip : undefined, run: (s, extra) => (c = sshOpen(s, d.id, cur.ip, user, extra)).res, title, timeout: a.timeout, by: `ConnectTimeout=${a.timeout}`, opt: `ssh-copy-id -o ConnectTimeout=3 ${pos[0]}` });
+      if (w.aborted) return false;
+      const e = c.ok ? null : connErrno(c.res, d.id, v6);
+      if (c.ok || (!c.refused && e === 'reset') || i === r0.addrs.length - 1) break;
+      hint(nextNote('ssh', host, { v6, shown: ip, w, reason: c.reason, r0 }));
+    }
+    if (!c.ok) { connFail(c, host, ip, w, v6); return undefined; }
+    const x = begin({ tool: 'copyid', conn: c.conn, key: c.key, ktype: c.kind === 'files' ? 'ED25519' : 'RSA', ip, host, user, auth: { ...a, ids: [] }, o, pub, r0, at, v6, line, stage: 'busy', noKeyHint: true });
     env.commit();
     const hk = c.open ? 'ok' : hostCheck(x);
     if (hk === 'ask') { x.stage = 'key'; return x; }
@@ -404,11 +423,11 @@ export function sshKeyTool(env, t) {
     filter(x);
     return x;
   }
-  function connFail(c, host, ip, w) {
-    const e = connErrno(c.res, dev().id);
+  function connFail(c, host, ip, w, v6 = false) {
+    const e = connErrno(c.res, dev().id, v6);
     if (!c.refused && e === 'reset') { print(`${ME}: ERROR: kex_exchange_identification: read: Connection reset by peer`, 'bad'); print(`${ME}: ERROR: Connection reset by ${ip} port 22`, 'bad'); hint(env.RESET_NOTE + c.reason); return; }
     print(`${ME}: ERROR: ssh: connect to host ${host} port 22: ${c.refused ? 'Connection refused' : e && e !== 'timeout' ? CONN_ERR[e] : 'Connection timed out'}`, 'bad');
-    env.unrHint(c.res);
+    env.unrHint(c.res, v6);
     hint((w && w.note) || c.reason);
   }
   const bye = (x) => { if (x.conn) { remoteClose(st(), x.conn); x.conn = null; } env.commit(); end(x); };
@@ -438,10 +457,11 @@ export function sshKeyTool(env, t) {
       return;
     }
     // 第二條連線：正常登入（這時候通常要打密碼），把公鑰接到 authorized_keys 後面
-    const c = sshOpen(s, dev().id, x.r0.ip, x.user);
+    // 用第一條連線連得上的那個位址（ssh 再查一次名稱，順序一樣）
+    const c = sshOpen(s, dev().id, x.at.ip, x.user);
     app.showTrace(`${dev().name}> ${x.line}（安裝公鑰）`, c.res.log, c.res.hops, c.res);
     env.commit();
-    if (!c.ok) { connFail(c, x.host, x.ip, null); end(x); return; }
+    if (!c.ok) { connFail(c, x.host, x.ip, null, x.v6); end(x); return; }
     x.conn = c.conn; x.ka = null;
     if (c.open) { install(x); return; }
     after(x, auth(x));

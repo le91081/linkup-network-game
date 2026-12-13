@@ -14326,6 +14326,10 @@ console.log('\n名稱有好幾個位址：getaddrinfo（AF_UNSPEC）的 AAAA 與
     'ssh 主機後面的指令：引號裡是同一段、引號拿掉；引號裡的 | 是設備上的過濾');
   ok(j(w('show version | include uptime')) === 'show version|||include' && j(w('"show run" > sw.cfg')) === 'show run|>|sw.cfg' && j(w('sh clock >>log.txt')) === 'sh clock|>>|log.txt' && j(w('show run >')) === 'show run|>|',
     '引號外面的 | 是本機的管線、> / >> 是存成本機的檔案（>檔名 黏著也算），> 後面沒有檔名是空的');
+  const K = await import('../src/ui/term-sshkey.js');
+  const af = (s) => K.sshAuthOpts(s.split(' ')).fam;
+  ok(af('-o AddressFamily=inet6 u@h') === 6 && af('-oAddressFamily=inet u@h') === 4 && af('-o AddressFamily=any u@h') === 0 && af('-o AddressFamily=inet -o AddressFamily=inet6 u@h') === 4 && af('u@h') === 0,
+    '-o AddressFamily=inet / inet6 / any（ssh-copy-id 沒有 -4 / -6）：ssh_config 的選項是第一個寫的算數');
 }
 console.log('\nnet.ipv4.tcp_syn_retries：SYN 重送的時間表（tcp_model_timeout：間隔加倍、最多 120 秒）跟著主機的 sysctl');
 {

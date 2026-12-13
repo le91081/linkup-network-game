@@ -259,7 +259,7 @@ export function buildTerminal(ctx, body) {
       return;
     }
     // ssh -4 / -6：getaddrinfo 只問那一種位址；直接寫了另一種的位址就是 EAI_ADDRFAMILY
-    const fam = proto === 'ssh' && auth ? sshFam(auth.rest) : 0, verbose = !!(auth && auth.verbose), host = target.toLowerCase();
+    const fam = proto === 'ssh' && auth ? sshFam(auth.rest) || auth.fam : 0, verbose = !!(auth && auth.verbose), host = target.toLowerCase();
     if ((fam === 4 && parseIp6(target) != null) || (fam === 6 && parseIp(target) != null)) {
       print(`ssh: Could not resolve hostname ${host}: Address family for hostname not supported`, 'bad');
       print(`  ↳ 加了 -${fam} 只用 IPv${fam}：拿掉 -${fam}，或改用 -${10 - fam}`, 'hint');

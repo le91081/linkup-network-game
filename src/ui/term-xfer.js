@@ -430,7 +430,7 @@ export function xferTools(env) {
   async function sshStart(tool, R, o, line, job) {
     const d = dev(), closed = () => print(tool === 'sftp' ? 'Connection closed' : o.legacy ? 'lost connection' : 'scp: Connection closed', 'bad');
     // IPv6 的位址（中括號已經拿掉了）直接連；名稱的 IPv6（AAAA）與 IPv4（A）位址照 RFC 6724 排好，一個一個試（-4 / -6 只問那一種）
-    const fam = sshFam(o.auth && o.auth.rest), verbose = !!(o.auth && o.auth.verbose), host = R.host.toLowerCase();
+    const fam = sshFam(o.auth && o.auth.rest) || (o.auth && o.auth.fam) || 0, verbose = !!(o.auth && o.auth.verbose), host = R.host.toLowerCase();
     if ((fam === 4 && parseIp6(R.host) != null) || (fam === 6 && parseIp(R.host) != null)) {
       print(`ssh: Could not resolve hostname ${host}: Address family for hostname not supported`, 'bad'); closed();
       hint(`加了 -${fam} 只用 IPv${fam}：拿掉 -${fam}，或改用 -${10 - fam}`);

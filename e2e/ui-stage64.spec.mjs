@@ -2129,3 +2129,35 @@ test('iperf3 3.16：IPv6 位址與名稱、每秒一行（Retr、Cwnd）、sende
   await expect(out(page)).toContainText('iperf3: parameter error - must either be a client (-c) or server (-s)');
   expect(await scan(page, '#panel', '主機・終端機（iperf3 的報表）')).toEqual([]);
 });
+
+test('ssh-copy-id 走 IPv6、名稱查不到是 gai 的文字、-o AddressFamily=inet 配 IPv6 位址是 Address family for hostname not supported；ssh 也認得 AddressFamily', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l34');
+  await page.evaluate(() => {
+    const app = window.linkup, d = app.state.devices.srv;
+    d.services = [...(d.services || []), { proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' }];
+    d.files = { 'a.cfg': { size: 1200, md5: 'abc', kind: 'config', lines: ['hostname A'], t: 0 } };
+    d.ftpUsers = [{ user: 'u', pass: 'p' }];
+    app.changed();
+  });
+  await pick(page, 'pc-b', '終端機');
+  const prompt = page.locator('#panel .term-line');
+  await typeCmd(page, 'ssh-keygen', '', '', '');
+  await expect(out(page)).toContainText('Your public key has been saved in /home/user/.ssh/id_ed25519.pub');
+  await typeCmd(page, 'clear', 'ssh-copy-id -o AddressFamily=inet u@2001:db8:a::10', 'ssh-copy-id u@nosuch.example.net');
+  await expect(out(page)).toContainText('/usr/bin/ssh-copy-id: ERROR: ssh: Could not resolve hostname 2001:db8:a::10: Address family for hostname not supported');
+  await expect(out(page)).toContainText('/usr/bin/ssh-copy-id: ERROR: ssh: Could not resolve hostname nosuch.example.net: Name or service not known');
+  await typeCmd(page, 'clear', 'ssh-copy-id u@2001:db8:a::10');
+  await expect(prompt).toContainText('(yes/no/[fingerprint])?');
+  await typeCmd(page, 'yes');
+  await expect(out(page)).toContainText("u@2001:db8:a::10's password:");
+  await typeCmd(page, 'p');
+  await expect(out(page)).toContainText('Number of key(s) added: 1');
+  // 裝好之後 scp 走 IPv6 也不用密碼
+  await typeCmd(page, 'clear', 'scp u@[2001:db8:a::10]:a.cfg .');
+  await expect(out(page)).toContainText(/100% +1200/);
+  await expect(out(page)).not.toContainText('password:');
+  await typeCmd(page, 'clear', 'ssh -o AddressFamily=inet6 u@10.0.0.10');
+  await expect(out(page)).toContainText('ssh: Could not resolve hostname 10.0.0.10: Address family for hostname not supported');
+  expect(await scan(page, '#panel', 'PC・終端機（ssh-copy-id 走 IPv6）')).toEqual([]);
+});
