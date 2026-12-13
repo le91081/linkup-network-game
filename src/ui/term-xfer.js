@@ -86,6 +86,8 @@ const remoteSpec = (s, user) => {
 /** 主機和路徑合起來像一個沒有加中括號的 IPv6 位址（2001 + db8::1:x）：提示要加中括號 */
 const bareV6 = (host, rest) => /^[0-9a-f]{1,4}$/i.test(host) && /^[0-9a-f]{0,4}:/i.test(rest || '');
 const baseName = (p) => String(p).split('/').filter(Boolean).pop() || '';
+/** 憑證檔（PEM）印出來的樣子 */
+const CERT_LINES = ['-----BEGIN CERTIFICATE-----', 'MIIDqzCCApOgAwIBAgIUQ29ycCBSb290IENBIChMaW5rVXApMA0GCSqGSIb3DQEB', '…', '-----END CERTIFICATE-----'];
 
 /**
  * env = { app, dev（() => 這台電腦）, st（() => 狀態）, print, commit, resolve, waitConn, cols, unrHint, USER, RESET_NOTE }
@@ -220,7 +222,7 @@ export function xferTools(env) {
       // 藏起來的（. 開頭）要加 -a 才列出來
       const kids = homeKids(d, dir, files), show = (n) => all || !n.startsWith('.');
       const dn = kids.dirs.filter(show).filter((n) => dirThere(joinPath(dir, n))), fn = kids.files.filter(show), every = [...(all ? ['.', '..'] : []), ...dn, ...fn].sort();
-      if (!long) { if (every.length) print(every.join('  '), 'pre'); return dn; }
+      if (!long) { if (every.length) { if (env.piped && env.piped()) every.forEach((n) => print(n, 'pre')); else print(every.join('  '), 'pre'); } return dn; }
       const blocks = (every.length - fn.length) * 4 + fn.reduce((a, n) => a + Math.max(4, Math.ceil((files[joinPath(dir, n)].size || 0) / 4096) * 4), 0);
       print(`total ${human ? humanSize(blocks * 1024) : blocks}`, 'pre');
       table(every.map((n) => (n === '.' ? dcols('.', dir) : n === '..' ? dcols('..', dir ? parentOf(dir) : null) : dn.includes(n) ? dcols(n, joinPath(dir, n)) : fcols(n, files[joinPath(dir, n)]))));
@@ -233,7 +235,7 @@ export function xferTools(env) {
     const got = ps.map((p) => ({ p, h: hp(p, base) })), bad = (x) => !x.h.ok || (x.h.name && !files[x.h.key]) || (!x.h.name && !dirThere(x.h.dir));
     got.filter(bad).forEach((x) => print(`ls: cannot access '${x.p}': No such file or directory`, 'bad'));
     const good = got.filter((x) => !bad(x)), fs = good.filter((x) => x.h.name || self), ds = good.filter((x) => !x.h.name && !self);
-    if (fs.length) { if (long) table(fs.map((x) => (x.h.name ? fcols(x.p, files[x.h.key]) : dcols(x.p, x.h.dir)))); else print(fs.map((x) => x.p).join('  '), 'pre'); }
+    if (fs.length) { if (long) table(fs.map((x) => (x.h.name ? fcols(x.p, files[x.h.key]) : dcols(x.p, x.h.dir)))); else if (env.piped && env.piped()) fs.forEach((x) => print(x.p, 'pre')); else print(fs.map((x) => x.p).join('  '), 'pre'); }
     ds.forEach((x, k) => {
       if (k || fs.length) print('', 'pre');
       if (deep) walk(x.h.dir, x.p.replace(/\/+$/, '') || '/');
@@ -315,7 +317,7 @@ export function xferTools(env) {
         if (!h) continue;
         const f = files[h.key];
         if (ps.length > 1 && (c === 'head' || c === 'tail')) print(`==> ${p} <==`, 'pre');
-        if (f.kind === 'cert') { ['-----BEGIN CERTIFICATE-----', 'MIIDqzCCApOgAwIBAgIUQ29ycCBSb290IENBIChMaW5rVXApMA0GCSqGSIb3DQEB', '…', '-----END CERTIFICATE-----'].forEach((l) => print(l, 'pre')); continue; }
+        if (f.kind === 'cert') { CERT_LINES.forEach((l) => print(l, 'pre')); continue; }
         const text = f.kind === 'sshkey' && f.key ? privLines(f.key) : f.lines;
         if (!text) { if (f.size) { print(`（${p} 是二進位檔，${f.size} 位元組：內容不是文字，這裡不印出來。md5sum ${p} 可以核對內容）`, 'hint'); } continue; }
         const lines = c === 'head' ? text.slice(0, n) : c === 'tail' ? text.slice(-n) : text;
@@ -1103,9 +1105,28 @@ export function xferTools(env) {
     homePut(st(), d, o.key, { size: all.length ? text.length + 1 : 0, md5: md5Of(text), kind: prev.length ? 'other' : kind, lines: all });
     env.commit();
   };
+  /** 管線裡的程式讀檔案（grep x 檔名、wc -l 檔名）：回傳 { lines } 或 { err（strerror 的文字） } */
+  const readText = (name) => {
+    const h = hp(name), files = homeFiles(dev());
+    if (!h.ok) return { err: 'No such file or directory' };
+    if (!h.name) return dirThere(h.dir) ? { err: 'Is a directory' } : { err: 'No such file or directory' };
+    const f = files[h.key];
+    if (!f) return { err: 'No such file or directory' };
+    if (f.kind === 'cert') return { lines: CERT_LINES };
+    if (f.kind === 'sshkey' && f.key) return { lines: privLines(f.key) };
+    return { lines: f.lines || [], binary: !f.lines };
+  };
+  /** tee 寫檔案：回傳錯誤訊息（沒有錯就是空字串） */
+  const writeText = (name, lines, append) => {
+    const h = hp(name);
+    if (!h.ok) return h.why === 'outside' ? 'Permission denied' : 'No such file or directory';
+    if (!h.name) return 'Is a directory';
+    redirWrite({ key: h.key, name }, lines, append, 'other');
+    return '';
+  };
 
   return {
-    isHome, home, names, ftpget, redirOpen, redirWrite,
+    isHome, home, names, ftpget, redirOpen, redirWrite, readText, writeText,
     /** 現在所在的目錄：提示字元的寫法（~、~/Documents）與相對於家目錄的路徑 */
     where, cwd,
     /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */

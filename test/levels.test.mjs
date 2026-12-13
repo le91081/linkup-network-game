@@ -14382,5 +14382,93 @@ console.log('\niperf3 3.16 的報表：iperf_locale.c 的 report_bw_* 格式、u
   ok(long.lines.length === 1 + 5 + 1 + 5 + 6 && long.lines[6].c === 'dim' && /3590 秒/.test(long.lines[6].t) && /3599\.00-3600\.00 sec/.test(long.lines[11].t),
     '很長的測試（-t 3600）：每秒的報表只留前後各 5 行，中間一行說明省略了幾秒');
 }
+console.log('\nbash 的管線與重新導向（ui/term-pipe.js）：GNU grep 3.11、coreutils 9.4 的 head / tail / wc / sort / uniq / cut / tee、mawk');
+{
+  const P = await import('../src/ui/term-pipe.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const L = (a) => a.map((t) => ({ t, c: 'pre' }));
+  const run = (cmd, lines, env) => { const f = P.pipeFilter(P.shellWords(cmd), env); return f.ok ? f.run(L(lines), true).lines.map((x) => x.t) : f.err; };
+  const sp = P.splitPipeline;
+  // ── 切管線與重新導向 ──
+  const a = sp('ip addr | grep inet | wc -l'), q = sp("ssh a@b 'show run | inc x' > f.txt"), e = sp('ping x 2>/dev/null | tail -1');
+  ok(a.segs.map((x) => x.text).join(',') === 'ip addr,grep inet,wc -l' && q.segs.length === 1 && q.segs[0].text === "ssh a@b 'show run | inc x'" && q.segs[0].out.file === 'f.txt'
+    && e.segs[0].text === 'ping x' && e.segs[0].err.file === '/dev/null' && sp('a || b') === null && sp('ip route') === null,
+    '引號外面的 | 才是管線（引號裡的送到設備）；|| 不是管線；> 檔名、2>/dev/null 從那一段拿掉');
+  ok(sp('echo a>f').segs[0].out.file === 'f' && sp('cmd >> "my file"').segs[0].out.append && sp('cmd >> "my file"').segs[0].out.file === 'my file' && sp('x 2>&1 | y').segs[0].err === 'out'
+    && sp('cmd &> all.log').segs[0].err === 'out' && sp('cmd &> all.log').segs[0].out.file === 'all.log' && sp('wc -l < f.txt').segs[0].in === 'f.txt' && sp('echo 12>f').segs[0].text === 'echo 12',
+    '> 前面不用空白；>> 接在後面、檔名可以加引號；2>&1、&>；< 檔名；12> 不是檔案描述元（12 是 echo 的參數）');
+  ok(sp('cmd >').bad === 'newline' && sp('| grep x').bad === '|' && sp('a | | b').bad === '|' && sp('ip addr |').open && !sp('ip addr |').bad && sp('cmd > >f').bad === '>',
+    'bash 的語法錯誤：> 後面沒有檔名是 newline、| 開頭或連著兩個是 |；最後是 | 不是錯誤（bash 會出現 > 等你打完）');
+  ok(P.shellWords('echo "$HOME is" \'$HOME\' x\\ y ${USER}', { HOME: '/home/user', USER: 'u' }).join('|') === 'echo|/home/user is|$HOME|x y|u' && P.shellWords('a "" b').length === 3,
+    '切字：雙引號裡展開變數、單引號裡不展開、反斜線跳脫空白；空字串的引號也是一個字');
+  // ── grep ──
+  const ip = ['1: lo: <LOOPBACK,UP>', '    inet 127.0.0.1/8 scope host lo', '2: eth0: <BROADCAST>', '    inet 10.1.0.50/24 brd 10.1.0.255 scope global eth0', '    inet6 fe80::1/64 scope link'];
+  ok(run('grep inet', ip).length === 3 && run('grep -c inet', ip)[0] === '3' && run('grep -w inet', ip).length === 2 && run('grep -v inet', ip).length === 2 && run('grep -i LO:', ip).length === 1
+    && run("grep -E 'lo|eth0'", ip).length === 4 && run('grep lo|eth0', ip).length === 0 && run('grep "lo\\|eth0"', ip).length === 4 && run('grep -o "[0-9.]*/[0-9]*"', ip).join() === '127.0.0.1/8,10.1.0.50/24,1/64',
+    'grep：-c -w -v -i；BRE 的 | 是一般字元、\\| 才是「或」，-E 剛好反過來；-o 只印比對到的那一段');
+  const d = ['a', 'x1', 'b', 'c', 'd', 'x2', 'e', 'f', 'g', 'h', 'x3'];
+  ok(run('grep -A1 x', d).join() === 'x1,b,--,x2,e,--,x3' && run('grep -n -B1 x', d).join() === '1-a,2:x1,--,5-d,6:x2,--,10-h,11:x3' && run('grep -C 1 -n x2', d).join() === '5-d,6:x2,7-e'
+    && run('grep -1 x3', d).join() === 'h,x3' && run('grep -m1 x', d).join() === 'x1' && run('grep --context=1 x1', d).join() === 'a,x1,b',
+    '-A / -B / -C（-NUM）：前後的行用「-」、比對到的用「:」，不相連的兩段中間是「--」；-m 次數');
+  ok(run('grep -Z x', d)[0] === "grep: invalid option -- 'Z'" && run('grep -A', d)[0] === "grep: option requires an argument -- 'A'" && run('grep -A z x', d)[0] === 'grep: z: invalid context length argument'
+    && run('grep', d).join('|') === "Usage: grep [OPTION]... PATTERNS [FILE]...|Try 'grep --help' for more information." && run('grep --bogus x', d)[0] === "grep: unrecognized option '--bogus'"
+    && P.grepRegex('a\\(', {}).err === 'grep: Unmatched ( or \\(' && P.grepRegex('[ab', {}).err === 'grep: Unmatched [, [^, [:, [., or [=',
+    'grep 的錯誤訊息：invalid option、option requires an argument、invalid context length argument、Usage、unrecognized option、Unmatched ( / [');
+  const files = { 'a.txt': ['one', 'two'], 'b.txt': ['three', 'two'] }, env = { readFile: (n) => (files[n] ? { lines: files[n] } : { err: 'No such file or directory' }) };
+  const g = P.pipeFilter(['grep', 'two', 'a.txt', 'b.txt', 'nope'], env).run([], true);
+  ok(g.lines.map((l) => l.t).join() === 'a.txt:two,b.txt:two' && g.err[0] === 'grep: nope: No such file or directory' && g.status === 2 && run('grep -c two a.txt b.txt', [], env).join() === 'a.txt:1,b.txt:1'
+    && P.pipeFilter(['grep', 'zzz'], env).run(L(['a']), true).status === 1,
+    'grep 好幾個檔案：每一行前面加檔名；讀不到的檔案 No such file or directory、結束狀態 2；沒有比對到是 1');
+  // ── head / tail / wc / sort / uniq / cut / awk ──
+  ok(run('head -2', ip).length === 2 && run('head', d).length === 10 && run('tail -n 1', ip)[0] === ip[4] && run('tail -n +10', d).join() === 'h,x3' && run('head -n', d)[0] === "head: option requires an argument -- 'n'"
+    && run('head -n abc', d)[0] === 'head: invalid number of lines: ‘abc’' && P.pipeFilter(['head', '-2']).run(L(d), false).closed && !P.pipeFilter(['head', '-20']).run(L(d), false).closed,
+    'head / tail：-n、-NUM、tail -n +N；數字不對的錯誤訊息；head 收夠了就結束（closed）');
+  ok(run('wc -l', ip)[0] === '5' && run('wc', ['a b', 'c']).join() === '      2       3       6' && run('wc -c', ['中']).join() === '4' && run('wc -m', ['中']).join() === '2'
+    && run('wc -l a.txt', [], env).join() === '2 a.txt' && run('wc a.txt b.txt', [], env).join('|') === ' 2  2  8 a.txt| 2  2 10 b.txt| 4  4 18 total',
+    'wc：從管線讀只要一個數字就不補空白、三個數字各補到 7 個字；-c 是位元組（中文 3 個）、-m 是字元；檔案的寬度是檔案大小的位數，好幾個有 total');
+  ok(run('sort', ['b', 'a', 'B']).join() === 'B,a,b' && run('sort -n', ['10', '9', '100']).join() === '9,10,100' && run('sort -rn', ['1', '3', '2']).join() === '3,2,1' && run('sort -V', ['10.0.0.10', '10.0.0.9']).join() === '10.0.0.9,10.0.0.10'
+    && run('sort -u', ['b', 'a', 'b']).join() === 'a,b' && run('sort -k2 -n', ['x 3', 'y 1', 'z 2']).join() === 'y 1,z 2,x 3' && run('sort -t', [])[0] === "sort: option requires an argument -- 't'",
+    'sort：照位元組排（C.UTF-8：大寫在前）、-n 數值、-r、-V（位址照數值）、-u、-k 第幾欄');
+  ok(run('uniq', ['a', 'a', 'b', 'a']).join() === 'a,b,a' && run('uniq -c', ['a', 'a', 'b']).join() === '      2 a,      1 b' && run('uniq -d', ['a', 'a', 'b']).join() === 'a' && run('uniq -u', ['a', 'a', 'b']).join() === 'b',
+    'uniq：只合併相鄰的（所以通常先 sort）；-c 前面是補到 7 個字的次數；-d 只印重複的、-u 只印沒重複的');
+  ok(run('cut -d/ -f1', ['10.0.0.1/24']).join() === '10.0.0.1' && run('cut -d: -f1,3', ['a:b:c']).join() === 'a:c' && run('cut -c1-3', ['abcdef']).join() === 'abc' && run('cut -f2', ['a b']).join() === 'a b'
+    && run('cut -f', [])[0] === "cut: option requires an argument -- 'f'" && run('cut -d', [])[0] === "cut: option requires an argument -- 'd'" && run('cut -d ab -f1', [])[0] === 'cut: the delimiter must be a single character'
+    && run('cut -f0', [])[0] === 'cut: fields are numbered from 1' && run('cut x', [])[0] === 'cut: you must specify a list of bytes, characters, or fields',
+    'cut：-d -f、-c；預設的分隔字元是 tab（空白分開的那一行整行照印）；錯誤訊息照 coreutils');
+  ok(run("awk '{print $2}'", ip).join() === 'lo:,127.0.0.1/8,eth0:,10.1.0.50/24,fe80::1/64' && run("awk '/inet / {print $NF}'", ip).join() === 'lo,eth0' && run("awk -F: '{print $1}'", ['a:b']).join() === 'a'
+    && run("awk '{print NR, $1}'", ['x y']).join() === '1 x' && /只認得/.test(run("awk 'BEGIN{x=1}'", [])[0]),
+    "awk：'{print $2}'、/樣式/ {print $NF}、-F 分隔字元、NR；其他的寫法說明沒有做");
+  ok(run('include uptime', [])[0] === 'include: command not found' && P.pipeFilter(['include']).missing && P.pipeFilter(['include']).run([], true).status === 127,
+    '管線後面接的程式不存在（IOS 的 include 沒加引號）：command not found、結束狀態 127，什麼都不印');
+  // ── stderr、說明、執行中的管線 ──
+  ok(P.isErrLine('ping', 'ping: x: Name or service not known', 'bad') && !P.isErrLine('ping', 'From 10.1.0.1 icmp_seq=1 Destination Host Unreachable', 'bad') && P.isErrLine('traceroute', 'traceroute to x (1.1.1.1), 30 hops max, 60 byte packets', 'pre')
+    && P.isErrLine('nc', 'Connection to x 80 port [tcp/http] succeeded!', 'ok') && P.isErrLine('ssh', 'debug1: Sending command: x', 'dim') && P.isErrLine('ip', 'RTNETLINK answers: Network is unreachable', 'bad')
+    && P.isNote('  ↳ 說明', 'pre') && P.isNote('（AAA：PASS）', 'dim') && !P.isNote('hostname SW-1', 'pre'),
+    'stderr：程式自己的錯誤訊息、traceroute 的標頭、nc -v、ssh -v 的 debug1:、RTNETLINK；ping 的 Destination Host Unreachable 是 stdout；遊戲的說明另外放');
+  const app = { termLog: { pc: [] } }, raw = (t, c) => app.termLog.pc.push({ t, c });
+  let p = P.pipeNew(app, 'pc', { prog: 'ping', chain: [P.pipeFilter(['grep', 'ttl'])] });
+  ['PING x', '64 bytes from x: icmp_seq=1 ttl=62 time=0.3 ms  （R2）'].forEach((t) => P.pipeTake(p, t, 'pre', raw));
+  P.pipeTake(p, '  ↳ 說明', 'hint', raw);
+  P.pipeFlush(app, 'pc', false);
+  const t1 = app.termLog.pc.map((l) => l.t).join('|');
+  P.pipeTake(p, '64 bytes from x: icmp_seq=2 ttl=62 time=0.3 ms', 'pre', raw);
+  P.pipeFlush(app, 'pc', false);
+  ok(t1 === '64 bytes from x: icmp_seq=1 ttl=62 time=0.3 ms|  ↳ 說明' && app.termLog.pc.length === 3 && P.pipeOf(app, 'pc') === p,
+    '一行一行處理的管線（grep）：每收到一行馬上印；行尾遊戲標的設備名稱拿掉；說明印在輸出後面、同一句只印一次');
+  app.termLog.pc.length = 0;
+  p = P.pipeNew(app, 'pc', { prog: 'ping', chain: [P.pipeFilter(['tail', '-1'])] });
+  ['a', 'b', 'c'].forEach((t) => P.pipeTake(p, t, 'pre', raw));
+  P.pipeFlush(app, 'pc', false);
+  const before = app.termLog.pc.length, lost = P.pipeAbort(app, 'pc');
+  ok(before === 0 && lost === 'tail' && app.termLog.pc.length === 0 && !P.pipeOf(app, 'pc'),
+    '要讀到結尾的程式（tail）：還沒結束什麼都不印；Ctrl+C 中斷整條管線，tail 沒機會輸出');
+  const saved = [];
+  p = P.pipeNew(app, 'pc', { prog: 'ip', chain: [], out: { write: (lines, kind) => saved.push(lines, kind) } });
+  P.pipeTake(p, 'default via 10.0.0.1', 'pre', raw);
+  P.pipeTake(p, 'ip: bad', 'bad', raw);
+  const r = P.pipeFlush(app, 'pc', true);
+  ok(saved[0].join() === 'default via 10.0.0.1' && saved[1] === 'other' && app.termLog.pc.map((l) => l.t).join() === 'ip: bad' && r.status === 0 && !P.pipeOf(app, 'pc'),
+    '> 檔名：輸出寫進檔案、不上畫面；錯誤訊息（stderr）照樣在畫面上');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

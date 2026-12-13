@@ -2164,3 +2164,72 @@ test('ssh-copy-id 走 IPv6、名稱查不到是 gai 的文字、-o AddressFamily
   await expect(out(page)).toContainText('ssh: Could not resolve hostname 10.0.0.10: Address family for hostname not supported');
   expect(await scan(page, '#panel', 'PC・終端機（ssh-copy-id 走 IPv6）')).toEqual([]);
 });
+
+test('bash 的管線與重新導向：ip addr | grep inet | wc -l、> 檔名、2>/dev/null、traceroute 的標頭在 stderr；ping 接 tail 等到結束、接 head 收夠就停、Ctrl+C 中斷整條管線；echo、history', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l35');
+  await pick(page, 'pc1', '終端機');
+  const lines = page.locator('#panel .term-out > *');
+  await typeCmd(page, 'clear', "ip -4 addr show | grep inet | awk '{print $2}'");
+  await expect(lines.nth(1)).toHaveText('127.0.0.1/8');
+  await expect(lines.nth(2)).toHaveText('10.1.0.50/24');
+  await typeCmd(page, 'clear', 'ip route | wc -l');
+  await expect(lines.nth(1)).toHaveText('2');
+  // > 檔名：輸出不上畫面，存進家目錄；ls 接在管線的時候一行一個
+  await typeCmd(page, 'clear', 'ip addr > ip.txt', 'ls | grep txt', 'grep -n "inet " ip.txt');
+  await expect(out(page)).toContainText('ip.txt');
+  await expect(out(page)).toContainText('9:    inet 10.1.0.50/24 brd 10.1.0.255 scope global eth0');
+  // traceroute 的標頭寫到 stderr：grep 過濾不掉；2>/dev/null 丟掉；行尾遊戲標的設備名稱不進管線
+  await typeCmd(page, 'clear', 'traceroute -n 10.2.0.50 | grep " 3 "');
+  await expect(lines.nth(1)).toHaveText('traceroute to 10.2.0.50 (10.2.0.50), 30 hops max, 60 byte packets');
+  await expect(lines.nth(2)).toHaveText(/^ 3 {2}10\.2\.0\.50 {2}[\d.]+ ms {2}[\d.]+ ms {2}[\d.]+ ms$/);
+  await typeCmd(page, 'clear', 'traceroute -n 10.2.0.50 2>/dev/null | wc -l');
+  await expect(lines.nth(1)).toHaveText('3');
+  // ping -c 3 | tail -1：tail 要讀到結尾，ping 結束才印統計那一行
+  await typeCmd(page, 'clear', 'ping -c 3 10.2.0.50 | tail -1');
+  await expect(lines).toHaveCount(1);
+  await tick(page, 3);
+  await expect(lines.nth(1)).toHaveText(/^rtt min\/avg\/max\/mdev = /);
+  // head -3 收夠了就結束：ping 收到 SIGPIPE，沒有統計
+  await typeCmd(page, 'clear', 'ping 10.2.0.50 | head -3');
+  await tick(page, 4);
+  await expect(page.locator('#panel .term-out > *', { hasText: /icmp_seq=2 / })).toHaveCount(1);
+  await expect(page.locator('#panel .term-out > *', { hasText: /icmp_seq=3 / })).toHaveCount(0);
+  await expect(out(page)).toContainText('SIGPIPE');
+  await expect(out(page)).not.toContainText('packets transmitted');
+  expect(await page.evaluate(() => !!(window.linkup.jobs || {}).pc1)).toBe(false);
+  // Ctrl+C 中斷整條管線：sort 還沒讀到結尾，什麼都沒印
+  await typeCmd(page, 'clear', 'ping 10.2.0.50 | sort');
+  await tick(page, 2);
+  await page.locator('#panel .term-input').press('Control+c');
+  await expect(out(page)).toContainText('sort 要讀到結尾才會輸出');
+  await expect(out(page)).not.toContainText('icmp_seq');
+  // echo 與變數、>>、history | grep；bash 的錯誤
+  await typeCmd(page, 'clear', 'echo "hi $USER" > note.txt', 'echo again >> note.txt', 'cat note.txt');
+  await expect(out(page)).toContainText('hi user');
+  await expect(lines.last()).toHaveText('again');
+  await typeCmd(page, 'clear', 'history | grep note');
+  await expect(out(page)).toContainText(/ {2}echo "hi \$USER" > note\.txt/);
+  await typeCmd(page, 'clear', 'ip addr | include inet', 'ip addr > /etc/x', 'ip route >', 'grep inet');
+  await expect(out(page)).toContainText('include: command not found');
+  await expect(out(page)).toContainText('bash: /etc/x: Permission denied');
+  await expect(out(page)).toContainText("bash: syntax error near unexpected token `newline'");
+  await expect(out(page)).toContainText('它讀的是「標準輸入」');
+  expect(await scan(page, '#panel', '主機・終端機（管線與重新導向）')).toEqual([]);
+});
+
+test('ssh 的輸出接本機的 grep / wc：沒加引號的 | 在這台電腦上過濾整份輸出；密碼錯到連線切斷，wc -l 讀到的是空的（印 0）', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l116');
+  await pick(page, 'ops', '終端機');
+  await typeCmd(page, 'ssh vendor@10.1.99.11 show running-config | grep hostname');
+  if (await page.locator('#panel .prompt', { hasText: 'yes/no' }).count()) await typeCmd(page, 'yes');
+  await typeCmd(page, 'V3nd0r#Read');
+  await expect(out(page)).toContainText('grep 在這台電腦上執行，過濾的是 ssh 帶回來的整份輸出');
+  await expect(page.locator('#panel .term-out > *', { hasText: /^hostname SW-1$/ })).toHaveCount(1);
+  await expect(out(page)).not.toContainText('interface Vlan99');
+  await typeCmd(page, 'clear', 'ssh vendor@10.1.99.11 show ip interface brief | wc -l', 'nope1', 'nope2', 'nope3');
+  await expect(out(page)).toContainText('Permission denied (publickey,keyboard-interactive,password).');
+  await expect(page.locator('#panel .term-out > *').last()).toHaveText('0');
+  await expect(page.locator('#panel .prompt')).toHaveText('user@netops:~$');
+});

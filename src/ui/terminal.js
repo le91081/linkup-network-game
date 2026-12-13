@@ -24,6 +24,7 @@ import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { iperfReport, IPERF_PORT, IPERF_MAX_TIME } from '../engine/iperf.js';
 import { rttSamples } from '../engine/latency.js';
 import { addrText, gaiText, nextNote, sshFam, sshRemote } from './term-addrs.js';
+import { FILTER_PROGS, PIPE_PROGS, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, shellWords, splitPipeline } from './term-pipe.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -91,6 +92,8 @@ const HELP = [
   '  iperf3 -c <IP 或名稱> [-t 秒] [-R] [-4|-6]   量測到另一台主機的實際傳輸速率（預設跑 10 秒、每秒印一行；-R 反過來：對方送、這台收，也就是下載的方向）',
   '  date / timedatectl      這台電腦的時間、NTP 同步的狀態（sudo timedatectl set-ntp true 打開自動校時）',
   '  sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   安裝公司的根憑證（ls /etc/ssl/certs 看信任哪些）',
+  '  指令 | grep 字 | wc -l   管線：grep [-i -v -c -n -o -w -E -A/-B/-C 行數]、head / tail -n、wc -l、sort [-n -r -u -k -V]、uniq -c、cut -d -f、awk \'{print $2}\'、tee',
+  '  指令 > 檔名 / >> 檔名    輸出存成檔案（2>/dev/null 丟掉錯誤訊息、2>&1 錯誤訊息也一起）；echo、history',
   '  clear                   清除畫面',
 ];
 
@@ -118,9 +121,13 @@ export function buildTerminal(ctx, body) {
     shown = logs.length;
     drawPrompt();
   };
-  const print = (t, c) => logs.push({ t, c });
+  const raw = (t, c) => logs.push({ t, c });
+  // 指令接在管線左邊（或 > 檔名）的時候，它印的東西進管線（ui/term-pipe.js），不直接上畫面
+  const print = (t, c) => { const p = pipeOf(app, dev.id); if (p && p.capturing) pipeTake(p, t, c, raw); else raw(t, c); };
+  const piped = () => !!(pipeOf(app, dev.id) || {}).capturing;
   // 終端機一行放得下幾個等寬的字（量不出來就是 0）：tracepath / mtr 那種很寬的欄位，面板窄的時候靠它縮短
   const cols = () => {
+    if (piped()) return 0; // 輸出不是終端機：程式不知道畫面多寬
     try {
       if (!out.clientWidth) return 0;
       const cs = getComputedStyle(out), g = document.createElement('canvas').getContext('2d');
@@ -239,6 +246,9 @@ export function buildTerminal(ctx, body) {
     delete app.remote[dev.id];
     if (msg) print(msg, cls);
     if (hint) print('  ↳ ' + hint, 'hint');
+    // ssh 帶著指令接在管線左邊、還沒輸出就結束了（密碼錯、連線斷了）：後面的程式讀到結尾（wc -l 印 0）
+    const pp = pipeOf(app, dev.id);
+    if (pp && pp.prog === 'ssh' && !pp.capturing) pipeFlush(app, dev.id, true);
   };
   const askPass = (r) => { r.stage = 'pass'; if (r.conn.proto === 'ssh') print(`${r.conn.user}@${r.ip}'s password:`); };
   const banner = (r) => { const b = (st().devices[r.conn.to].mgmt || {}).banner; if (b) { print(''); print(b); print(''); } };
@@ -318,7 +328,7 @@ export function buildTerminal(ctx, body) {
       print('  ↳ ' + (w.note || o.reason), 'hint');
       return;
     }
-    const r = (app.remote[dev.id] = { conn: o.conn, kind: o.kind, key: o.key, ip, stage: null, sess: null, auth: o.auth, exec: (auth && auth.exec) || '', tty: !!(auth && auth.tty), mute: !!(auth && auth.mute), save: (auth && auth.save) || null });
+    const r = (app.remote[dev.id] = { conn: o.conn, kind: o.kind, key: o.key, ip, stage: null, sess: null, auth: o.auth, exec: (auth && auth.exec) || '', tty: !!(auth && auth.tty), pipe: (auth && auth.pipe) || null });
     // 主機金鑰與公開金鑰驗證用的那一份（網路設備的主機金鑰是 RSA）
     r.ks = { conn: o.conn, ip, host: ip, user, key: o.key, ktype: 'RSA', auth: auth || {} };
     if (o.open && r.exec) { execOnce(r); return; } // no login 又帶著指令：直接執行
@@ -358,19 +368,22 @@ export function buildTerminal(ctx, body) {
     const sent = remoteSend(s, c, r.exec);
     if (!sent.ok) { lost(r, sent); return; }
     r.asked = r.exec;
-    // 輸出接到本機的管線（沒加引號的 |）：畫面上看不到；> 檔名：輸出寫進本機的檔案（錯誤訊息與密碼提示照樣在畫面上）
-    const got = [];
-    const say = r.mute ? () => {} : r.save ? (t) => { got.push(...String(t ?? '').split('\n')); } : print;
-    const out = ios ? iosRun(app, c.to, r.sess, r.exec, say) : fortiRun(app, c.to, r.sess, r.exec, say);
+    // 輸出接到本機的管線（沒加引號的 |）或 > 檔名：設備印的東西進管線（錯誤訊息與密碼提示照樣在畫面上）
+    const pp = r.pipe && pipeOf(app, dev.id) === r.pipe ? r.pipe : null;
+    if (pp) pp.capturing = true;
+    let out;
+    try { out = ios ? iosRun(app, c.to, r.sess, r.exec, print) : fortiRun(app, c.to, r.sess, r.exec, print); } finally { if (pp) pp.capturing = false; }
     if (out.changed) ctx.commit(false);
     if (out.xfer) app.showTrace(`${s.devices[c.to].name}# ${r.exec}`, out.xfer.log, out.xfer.hops, out.xfer);
     if (out.wait > 0) { remoteBusy(s, c, true); app.tick(Math.ceil(out.wait)); remoteBusy(s, c, false); }
     const asks = !!(r.sess && r.sess.pending), conf = ios ? r.sess.mode !== 'exec' : !!r.sess.depth;
-    if (r.save) {
+    if (pp) {
       // show running-config（FortiOS 的 show / show full-configuration）存下來的是設定檔：之後可以用 scp 放回設備
       const cfg = ios ? /^sh(o(w)?)?\s+(run(n(i(n(g(-(c(o(n(f(i(g)?)?)?)?)?)?)?)?)?)?)?|start(u(p(-(c(o(n(f(i(g)?)?)?)?)?)?)?)?)?)\s*$/i.test(r.exec) : /^show(\s+full-configuration)?\s*$/i.test(r.exec);
-      xfer.redirWrite(r.save, got, r.save.append, cfg && got.length ? 'config' : 'other');
-      if (!app.sshSaveTold) { app.sshSaveTold = true; print(`  ↳ 輸出存進了本機的 ${r.save.name}（${got.length} 行，畫面上不會出現）：cat ${r.save.name} 看內容${cfg ? '；這是設定檔，可以當作備份，之後用 scp 放回設備' : ''}`, 'hint'); }
+      // 過濾過（| grep …）的就不是完整的設定檔了
+      const whole = cfg && pp.buf.length > 0 && !pp.chain.length;
+      const n = (pipeFlush(app, dev.id, true, whole ? 'config' : 'other') || { lines: [] }).lines.length;
+      if (pp.outName && !app.sshSaveTold) { app.sshSaveTold = true; print(`  ↳ 輸出存進了本機的 ${pp.outName}（${n} 行，畫面上不會出現）：cat ${pp.outName} 看內容${whole ? '；這是設定檔，可以當作備份，之後用 scp 放回設備' : ''}`, 'hint'); }
     }
     remoteClose(st(), c);
     endRemote(r.tty ? `Connection to ${r.ip} closed.` : null, 'dim');
@@ -464,9 +477,118 @@ export function buildTerminal(ctx, body) {
   };
 
   // 檔案傳輸（scp / sftp / tftp / ftp）與家目錄裡的檔案：ui/term-xfer.js、ui/term-ftp.js
-  const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, cols, unrHint, USER, HOST, RESET_NOTE });
+  const xfer = xferTools({ app, dev: () => dev, st, print, commit: () => ctx.commit(false), resolve, waitConn, cols, unrHint, USER, HOST, RESET_NOTE, piped });
 
-  const run = async (line, chained) => {
+  /** bash 的變數：$HOME、$USER、$HOSTNAME、$PWD、$SHELL（$? 這類沒有做） */
+  const shVars = () => { const rel = xfer.cwd(); return { HOME: `/home/${USER}`, USER, LOGNAME: USER, HOSTNAME: HOST, PWD: `/home/${USER}${rel ? '/' + rel : ''}`, SHELL: '/bin/bash' }; };
+  /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc/resolv.conf、/etc/hostname、/etc/os-release */
+  const readFile = (name) => (/^\/etc\/(resolv\.conf|os-release|hostname)$/.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
+  const pipeEnv = () => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a) });
+  const KEYBOARD = (w) => `  ↳ ${w[0]} 沒有給檔名：它讀的是「標準輸入」—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：給它檔名，或接在管線後面，例如 ip addr | ${w.join(' ')}`;
+
+  /** 單獨用的過濾器（grep x 檔名、wc -l 檔名、sort 檔名） */
+  function filterAlone(line) {
+    const w = shellWords(line, shVars());
+    if (w[0] === 'sudo') w.shift();
+    const f = pipeFilter(w, pipeEnv());
+    for (const e of f.err) print(e, 'bad');
+    if (!f.ok) return;
+    if (!f.files.length) { print(KEYBOARD(w), 'hint'); return; }
+    const r = f.run([], true);
+    for (const e of r.err) print(e, 'bad');
+    for (const l of r.lines) print(l.t, l.c);
+  }
+
+  /**
+   * 管線與重新導向（ui/term-pipe.js）：bash 先把每一段的 < / > / >> / 2> 檔案打開（> 清成空的；打不開整條都不執行），
+   * 管線後面的程式同時啟動（沒有這個程式、選項不對的錯誤馬上印），左邊那個程式印的東西進管線。回傳 false：管線最後一個程式失敗了（a | grep x && b 的 b 不做）
+   */
+  async function runPipe(pl) {
+    if (pl.bad) { print(`bash: syntax error near unexpected token \`${pl.bad}'`, 'bad'); return false; }
+    if (pl.open) { print('>', 'dim'); print('  ↳ 最後是 |：真的 bash 會出現「>」等你把管線的下一段打完。這個模擬要一次打完整條（例如 ip addr | grep inet）', 'hint'); return false; }
+    const vars = shVars(), env = pipeEnv(), segs = pl.segs, n = segs.length, first = segs[0];
+    const file = (to) => !!to && typeof to === 'object';
+    const open = (to) => {
+      if (!file(to)) return { ok: true };
+      if (to.file === '/dev/null') return { ok: true, nul: true };
+      const at = xfer.redirOpen(to.file, to.append);
+      return at ? { ok: true, at, to } : { ok: false };
+    };
+    const opened = [];
+    for (const s of segs) {
+      if (s.in) { const r = readFile(s.in); if (r.err) { print(`bash: ${s.in}: ${r.err}`, 'bad'); return false; } s.inLines = r.lines; }
+      const o = open(s.out), e = open(s.err);
+      if (!o.ok || !e.ok) return false;
+      opened.push({ o, e });
+    }
+    const w0 = shellWords(first.text, vars), prog = (w0[0] === 'sudo' ? w0[1] : w0[0]) || '';
+    // 中間那一段自己有 > 檔名：它的輸出進了檔案，下一段拿到的是空的
+    const tap = (x) => ({ ok: true, name: '', stream: true, files: [], err: [], run: (lines, final) => { if (final && x.at) xfer.redirWrite(x.at, lines.map((l) => l.t), x.to.append, 'other'); return { lines: [], err: [], status: 0, closed: false }; } });
+    const quiet = (f) => ({ ...f, err: [], run: (l, fin) => ({ ...f.run(l, fin), err: [] }) });
+    const chain = [];
+    if (n > 1 && file(first.out)) chain.push(tap(opened[0].o));
+    for (let i = 1; i < n; i++) {
+      let f = pipeFilter(shellWords(segs[i].text, vars), env);
+      if (opened[i].e.nul) f = quiet(f);
+      else for (const e of f.err) print(e, 'bad');
+      chain.push(f);
+      if (i < n - 1 && file(segs[i].out)) chain.push(tap(opened[i].o));
+    }
+    const lastSeg = segs[n - 1], lo = opened[n - 1].o, e0 = opened[0].e;
+    const out = file(lastSeg.out) && lo.at ? { write: (lines, kind) => xfer.redirWrite(lo.at, lines, lo.to.append, kind || 'other') } : null;
+    const err = first.err === 'out' ? 'out' : e0.nul ? 'null' : e0.at ? { write: (lines) => xfer.redirWrite(e0.at, lines, e0.to.append, 'other') } : 'tty';
+    const p = pipeNew(app, dev.id, { prog, chain, err, out, outNull: file(lastSeg.out) && !!lo.nul });
+    p.outName = file(lastSeg.out) && lo.at ? lastSeg.out.file : '';
+    p.rest = segs.slice(1).map((s) => s.text);
+    const end = () => { const r = pipeFlush(app, dev.id, true); return r && r.status ? false : undefined; };
+    // 第一段自己就是過濾器（grep x 檔名 | wc -l、wc -l < 檔名）：在這裡跑，讀檔案或 < 的內容
+    if (FILTER_PROGS.has(prog) || (PIPE_PROGS.has(prog) && first.inLines)) {
+      let f0 = pipeFilter(w0[0] === 'sudo' ? w0.slice(1) : w0, env);
+      if (e0.nul) f0 = quiet(f0);
+      else for (const e of f0.err) print(e, 'bad');
+      if (f0.ok && !f0.files.length && !first.inLines) print(KEYBOARD(w0[0] === 'sudo' ? w0.slice(1) : w0), 'hint');
+      p.chain = [f0, ...chain];
+      p.buf = (first.inLines || []).map((t) => ({ t, c: 'pre' }));
+      return end();
+    }
+    // ssh 帶著指令：可能要先問密碼（那是 /dev/tty，不經過管線），輸出等登入之後才來（execOnce）
+    if (prog === 'ssh') {
+      await run(first.text, true, p);
+      if (pipeOf(app, dev.id) === p && !remote()) return end();
+      return p.done && p.status ? false : undefined;
+    }
+    // 指令可能要等一陣子（連線卡住、ftp> 等你輸入）：一邊等一邊看 —— 變成互動的就不接管線；新的說明馬上印出來（不用等指令結束才知道它卡住了）
+    p.capturing = true;
+    const job = run(first.text, true, true);
+    let settled = false;
+    job.then(() => { settled = true; }, () => { settled = true; });
+    try {
+      while (!settled) {
+        await Promise.race([job, new Promise((ok) => setTimeout(ok, 60))]);
+        if (settled || pipeOf(app, dev.id) !== p) break;
+        if (interactive()) { releasePipe(p); draw(); return undefined; }
+        if (p.hints.length > p.hintShown) { pipeFlush(app, dev.id, false); draw(); }
+      }
+      await job;
+    } finally { p.capturing = false; }
+    if (pipeOf(app, dev.id) !== p) return p.status ? false : undefined; // 已經被中斷了
+    // ping 還在跑：之後每一行都進管線（ui/jobs.js），一行一行處理的程式馬上印
+    if (jobOf(app, dev.id)) { pipeFlush(app, dev.id, false); return undefined; }
+    if (interactive()) { releasePipe(p); return undefined; }
+    return end();
+  }
+  /** 會等使用者輸入（ftp>、sftp>、密碼、telnet、terraform 問 yes）：這個模擬不接管線 */
+  const interactive = () => !!(remote() || xfer.active() || (dev.tf && (app.tfAsk || {})[dev.id]));
+  /** 不接管線了：已經印的照原樣放回畫面，之後照一般的方式印 */
+  function releasePipe(p) {
+    p.done = true;
+    if (app.termPipe[dev.id] === p) delete app.termPipe[dev.id];
+    for (const l of p.buf) raw(l.t, l.c);
+    for (const x of p.hints.slice(p.hintShown)) raw(x.t, x.c);
+    print('  ↳ 這個指令會等你輸入（互動的）：這個模擬只把跑完就結束的指令接到管線或檔案，這裡照一般的方式執行', 'hint');
+  }
+
+  const run = async (line, chained, bare) => {
     // 前一個指令（ping、卡住的連線）還在跑：真的終端機要先按 Ctrl+C。這裡直接幫忙停掉，再執行新的指令
     if (!chained) jobStop(app, dev.id);
     if (remote()) { remoteInput(line); draw(); return; }
@@ -477,6 +599,9 @@ export function buildTerminal(ctx, body) {
     if (!chained) print(PS() + ' ' + line, 'cmd');
     // a && b：前一個做完再做下一個（前一個被 Ctrl+C 打斷，後面的就不做了）
     if (!chained && /\s&&\s/.test(line)) { for (const part of line.split(/\s&&\s/)) if (part.trim() && (await run(part.trim(), true)) === false) break; return; }
+    if (!chained) { pipeAbort(app, dev.id, true); ((app.bashHist ||= {})[dev.id] ||= []).push(line); }
+    // a | b、a > 檔名、2>/dev/null（ui/term-pipe.js）：bash 先切管線與重新導向，再執行每一段
+    if (!bare && !isEcnSysfs(line)) { const pl = splitPipeline(line); if (pl) { const r = await runPipe(pl); draw(); return r; } }
     const parts = line.trim().split(/\s+/);
     const sudo = parts[0] === 'sudo' && parts.length > 1;
     if (sudo) parts.shift();
@@ -521,19 +646,14 @@ export function buildTerminal(ctx, body) {
         for (j = k + 1; j < rest.length && rest[j].startsWith('-');) j += opt(j);
         // 本機的 bash 先處理這一行：引號裡的是同一段、引號本身拿掉（"show running-config | include aaa" 整段送到設備）；
         // 引號外面的 | 是本機的管線（ssh 的輸出送給 | 後面那個本機的程式），> / >> 是把輸出存成本機的檔案
-        const sp = sshRemote(rest.slice(j)), to = sp.to;
+        const sp = sshRemote(rest.slice(j)), pp = bare && bare.prog === 'ssh' ? bare : null;
         exec = sp.cmd;
-        if (sp.op === '|') {
-          print(to ? `${to}: command not found` : 'bash: syntax error near unexpected token `|\'', 'warn');
-          print(`  ↳ 沒加引號的 | 是本機 bash 的管線：ssh 的輸出被送給本機的「${to}」（電腦上沒有這個程式），畫面上什麼都不會有。要在設備上過濾，整條指令加引號：ssh ${rest[k]} "${sp.all}"`, 'hint');
-          if (!to) return;
-          auth.mute = true;
-        } else if (sp.op) {
-          if (!to || /^[|>]/.test(to)) { print(`bash: syntax error near unexpected token \`${to || 'newline'}'`, 'bad'); return; }
-          // bash 先把檔案打開，才執行 ssh：打不開的話 ssh 根本不會跑
-          const at = xfer.redirOpen(to, sp.op === '>>');
-          if (!at) return;
-          auth.save = { ...at, append: sp.op === '>>' };
+        if (pp) {
+          const miss = pp.chain.find((f) => f.missing), tail = pp.rest || [];
+          if (miss) print(`  ↳ 沒加引號的 | 是本機 bash 的管線：ssh 的輸出被送給本機的「${miss.name}」（電腦上沒有這個程式），畫面上什麼都不會有。要在設備上過濾，整條指令加引號：ssh ${rest[k]} "${[exec, ...tail].join(' | ')}"`, 'hint');
+          else if (pp.chain.length && !app.sshPipeTold) { app.sshPipeTold = true; print(`  ↳ 沒加引號的 | 是本機 bash 的管線：${pp.chain[0].name} 在這台電腦上執行，過濾的是 ssh 帶回來的整份輸出（加引號的 "show … | include …" 是在設備上過濾，送回來的就只有那幾行）`, 'hint'); }
+          if (exec) auth.pipe = pp;
+          else { pipeAbort(app, dev.id, true); print('  ↳ 互動的 ssh（沒有帶著指令）在這個模擬裡不接管線：照一般的方式登入', 'hint'); }
         }
         // -t：要一個終端機（pty），結束時 ssh 會印 Connection to … closed.
         auth.exec = exec;
@@ -565,6 +685,23 @@ export function buildTerminal(ctx, body) {
       if (off) print('  ↳ 這台電腦的自動校時是關的（timedatectl 看得到）：時間可能不準，HTTPS 憑證的有效期間也是用這個時間判斷。sudo timedatectl set-ntp true 打開，或到「網路設定」分頁打開自動校時', 'hint');
     }
     else if (c === 'hostname') print(HOST);
+    else if (c === 'echo' && !isEnvLine(dev, c, line) && !isEcnSysfs(line)) {
+      // bash 內建的 echo：-n 不換行、-e 認得 \n \t；引號與 $HOME 這類變數由 bash 先處理
+      const w = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+      let esc = false;
+      while (w.length && /^-[neE]+$/.test(w[0])) { const o = w.shift(); if (o.includes('e')) esc = true; if (o.includes('E')) esc = false; }
+      let s = w.join(' ');
+      if (esc) s = s.split('\\n').join('\n').split('\\t').join('\t');
+      for (const x of s.split('\n')) print(x, 'pre');
+    }
+    else if (c === 'history') {
+      // bash 的 history：這個終端機打過的指令（登入到設備之後打的不算，那是設備的命令列）；history N 只列最後 N 個、-c 清掉
+      const H = ((app.bashHist ||= {})[dev.id] ||= []);
+      if (args[0] === '-c') H.length = 0;
+      else if (args[0] && !/^\d+$/.test(args[0])) print(`bash: history: ${args[0]}: numeric argument required`, 'bad');
+      else { const from = Math.max(0, H.length - (args[0] ? +args[0] : H.length)); H.slice(from).forEach((x, i) => print(`${String(from + i + 1).padStart(5)}  ${x}`, 'pre')); }
+    }
+    else if (FILTER_PROGS.has(c)) filterAlone(line);
     else if (c === 'whoami') print(sudo ? 'root' : USER);
     else if (c === 'uname') print(args.some((a) => /^-\w*a/.test(a)) ? `Linux ${HOST} 6.8.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC x86_64 x86_64 x86_64 GNU/Linux` : 'Linux');
     // RDMA 網路卡的工具（GPU 伺服器）：mlnx_qos、cma_roce_tos、rdma、ib_write_bw、ECN 的 sysfs
@@ -1378,15 +1515,18 @@ export function buildTerminal(ctx, body) {
   }
 
   /** cat /etc/resolv.conf、/etc/os-release、/etc/hostname */
-  function sysFile(path) {
-    if (path === '/etc/hostname') { print(HOST, 'pre'); return; }
-    if (path === '/etc/os-release') { ['PRETTY_NAME="Ubuntu 24.04.1 LTS"', 'NAME="Ubuntu"', 'VERSION_ID="24.04"', 'VERSION="24.04.1 LTS (Noble Numbat)"', 'ID=ubuntu', 'ID_LIKE=debian'].forEach((x) => print(x, 'pre')); return; }
+  function sysFile(path) { for (const l of sysLines(path)) print(l.t, l.c); }
+  /** 這幾個系統檔案的內容（管線裡的 grep 也讀得到） */
+  function sysLines(path) {
+    const pre = (t) => ({ t, c: 'pre' });
+    if (path === '/etc/hostname') return [pre(HOST)];
+    if (path === '/etc/os-release') return ['PRETTY_NAME="Ubuntu 24.04.1 LTS"', 'NAME="Ubuntu"', 'VERSION_ID="24.04"', 'VERSION="24.04.1 LTS (Noble Numbat)"', 'ID=ubuntu', 'ID_LIKE=debian'].map(pre);
     const dns = [...new Set(dev.ifaces.flatMap(dnsOf))];
-    print('# This is /run/systemd/resolve/resolv.conf managed by man:systemd-resolved(8).', 'dim');
-    print('# Do not edit.', 'dim');
-    for (const d of dns) print(`nameserver ${d}`, 'pre');
-    print('search .', 'pre');
-    if (!dns.length) print('  ↳ 沒有 nameserver：這台沒有設定 DNS 伺服器', 'hint');
+    return [
+      { t: '# This is /run/systemd/resolve/resolv.conf managed by man:systemd-resolved(8).', c: 'dim' }, { t: '# Do not edit.', c: 'dim' },
+      ...dns.map((d) => pre(`nameserver ${d}`)), pre('search .'),
+      ...(dns.length ? [] : [{ t: '  ↳ 沒有 nameserver：這台沒有設定 DNS 伺服器', c: 'hint' }]),
+    ];
   }
 
   /**

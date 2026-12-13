@@ -3,6 +3,7 @@
 // 模擬時間每前進一次（main.js 的 tick）就補送這段時間該送的封包。
 import { pingDue, pingEnd, pingOver, pingStep } from '../engine/pingjob.js';
 import { connDue, connOver, connStep } from '../engine/connjob.js';
+import { pipeAbort, pipeFlush, pipeOf, pipeTake } from './term-pipe.js';
 
 const MAX_STEP = 20;   // 時間一次跳很多秒（+30 秒、設備重新開機）：最多補這麼多個，其餘的不送
 const MAX_LINES = 3000; // 終端機的紀錄留這麼多行，更舊的捨棄（真的終端機的捲動緩衝區也有上限）
@@ -10,6 +11,9 @@ const MAX_LINES = 3000; // 終端機的紀錄留這麼多行，更舊的捨棄�
 const put = (app, id, lines) => {
   const logs = app.termLog[id];
   if (!logs) return;
+  // ping 接在管線左邊（ping 8.8.8.8 | grep ttl）：輸出進管線，不直接上畫面
+  const p = pipeOf(app, id);
+  if (p) { for (const l of lines) pipeTake(p, l.t, l.c, (t, c) => logs.push({ t, c })); return; }
   for (const l of lines) logs.push({ t: l.t, c: l.c });
   if (logs.length > MAX_LINES) logs.splice(0, logs.length - MAX_LINES + 500);
 };
@@ -43,12 +47,22 @@ export function jobsTick(app) {
   for (const [id, job] of Object.entries(jobs)) {
     const d = app.state.devices[id];
     // 電腦不見了、關機了：行程跟著沒了，不會印統計
-    if (!d || !app.termLog[id] || (app.state.down || {})[id]) { delete jobs[id]; continue; }
+    if (!d || !app.termLog[id] || (app.state.down || {})[id]) { delete jobs[id]; pipeAbort(app, id, true); continue; }
     if (job.kind === 'conn') { connTick(app, id, job); continue; }
     const due = pingDue(app.state, job), n = Math.min(due, MAX_STEP);
     if (due > n) job.t0 += (due - n) * job.every;
-    for (let k = 0; k < n; k++) put(app, id, pingStep(app.state, job).lines);
-    if (pingOver(app.state, job)) { put(app, id, pingEnd(job)); delete jobs[id]; }
+    for (let k = 0; k < n; k++) {
+      put(app, id, pingStep(app.state, job).lines);
+      // 管線：一行一行處理的馬上印；head 收夠了就結束，ping 下一次寫的時候收到 SIGPIPE，跟著結束（不印統計）
+      if (pipeOf(app, id) && (pipeFlush(app, id, false) || {}).closed) {
+        delete jobs[id];
+        pipeFlush(app, id, true);
+        if (!app.pipeCloseTold) { app.pipeCloseTold = true; put(app, id, [{ t: '  ↳ 後面的程式收夠了就結束（head -3 收到 3 行）：ping 下一次寫進管線的時候收到 SIGPIPE，跟著結束，所以沒有最後的統計', c: 'hint' }]); }
+        break;
+      }
+    }
+    if (jobs[id] !== job) continue;
+    if (pingOver(app.state, job)) { put(app, id, pingEnd(job)); delete jobs[id]; pipeFlush(app, id, true); }
   }
 }
 
@@ -56,6 +70,15 @@ export function jobsTick(app) {
 export function jobStop(app, id) {
   const job = jobOf(app, id);
   if (!job) return false;
+  // 管線：Ctrl+C 送給整條管線（同一個行程群組）。^C 是終端機自己回顯的；ping 的統計印進管線，但後面的程式也被中斷了
+  if (pipeOf(app, id)) {
+    const lost = pipeAbort(app, id);
+    put(app, id, [{ t: '^C' }]);
+    if (job.kind === 'conn') connEnd(app, id, job, { aborted: true, res: job.last, retx: job.sent });
+    else delete app.jobs[id];
+    if (lost) put(app, id, [{ t: `  ↳ Ctrl+C 中斷的是整條管線：${lost} 要讀到結尾才會輸出，還沒輸出就被中斷了，所以什麼都沒印${job.kind === 'conn' ? '' : '（只要幾個封包的統計，用 ping -c）'}`, c: 'hint' }]);
+    return true;
+  }
   if (job.kind === 'conn') {
     put(app, id, [{ t: '^C' }, ...(job.onAbort || [])]);
     connEnd(app, id, job, { aborted: true, res: job.last, retx: job.sent });
