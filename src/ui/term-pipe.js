@@ -10,6 +10,7 @@
 //     head 收夠了就結束，ping 下一次寫的時候收到 SIGPIPE 也跟著結束（不印統計）；Ctrl+C 中斷的是整條管線。
 
 import { subEnd } from './term-loop.js';
+import { trLines, trParse } from './term-text.js';
 
 /** bash 的變數（echo $HOME）：$名稱、${名稱}、$? */
 const expandVar = (s, k, vars) => {
@@ -182,9 +183,9 @@ function fieldList(spec) {
 }
 
 /** 管線後面可以接的程式 */
-export const PIPE_PROGS = new Set(['grep', 'egrep', 'fgrep', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'awk', 'mawk', 'tee', 'cat', 'less', 'more']);
+export const PIPE_PROGS = new Set(['grep', 'egrep', 'fgrep', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'awk', 'mawk', 'tee', 'cat', 'less', 'more', 'tr']);
 /** 這幾個自己就是過濾器：單獨用（grep x 檔名）也是這裡處理 */
-export const FILTER_PROGS = new Set(['grep', 'egrep', 'fgrep', 'wc', 'sort', 'uniq', 'cut', 'awk', 'mawk', 'tee']);
+export const FILTER_PROGS = new Set(['grep', 'egrep', 'fgrep', 'wc', 'sort', 'uniq', 'cut', 'awk', 'mawk', 'tee', 'tr']);
 
 const bytesOf = (t) => new TextEncoder().encode(t).length;
 const TRY = (p) => `Try '${p} --help' for more information.`;
@@ -381,18 +382,19 @@ export function pipeFilter(words, env = {}) {
     }
     if (!want.l && !want.w && !want.c && !want.m) { want.l = true; want.w = true; want.c = true; }
     // 印的順序固定是 行、字、字元、位元組（和選項的順序無關）
-    const count = (text) => {
+    // open：最後一行沒有換行（tr '\n' ' ' 的輸出）—— wc -l 數的是換行字元，那一行不算，位元組也少一個
+    const count = (text, open = 0) => {
       const n = [];
-      if (want.l) n.push(text.length);
+      if (want.l) n.push(text.length - open);
       if (want.w) n.push(text.reduce((a, t) => a + (t.trim() ? t.trim().split(/\s+/).length : 0), 0));
-      if (want.m) n.push(text.reduce((a, t) => a + [...t].length + 1, 0));
-      if (want.c) n.push(text.reduce((a, t) => a + bytesOf(t) + 1, 0));
+      if (want.m) n.push(text.reduce((a, t) => a + [...t].length + 1, 0) - open);
+      if (want.c) n.push(text.reduce((a, t) => a + bytesOf(t) + 1, 0) - open);
       return n;
     };
     const one = Object.values(want).filter(Boolean).length === 1;
     return make((lines) => {
       // 從管線讀（不是一般的檔案）：每個數字補到 7 個字寬；只要一個數字就不補（GNU wc 的 compute_number_width）
-      if (!files.length) { const n = count(lines.map((l) => l.t)); return { lines: [{ t: one ? String(n[0]) : n.map((x) => String(x).padStart(7)).join(' '), c: 'pre' }] }; }
+      if (!files.length) { const n = count(lines.map((l) => l.t), lines.filter((l) => l.nonl).length); return { lines: [{ t: one ? String(n[0]) : n.map((x) => String(x).padStart(7)).join(' '), c: 'pre' }] }; }
       const rows = [], err = [];
       let size = 0;
       for (const f of files) {
@@ -467,6 +469,13 @@ export function pipeFilter(words, env = {}) {
       const keep = groups.filter((g) => (dup ? g.n > 1 : only ? g.n === 1 : true));
       return { lines: keep.map((g) => ({ t: cnt ? `${String(g.n).padStart(7)} ${g.l.t}` : g.l.t, c: g.l.c })), err: got.err, status: got.err.length ? 1 : 0 };
     }, false, files);
+  }
+  if (prog === 'tr') {
+    const t = trParse(args);
+    if (!t.ok) return fail(t.status, ...t.err);
+    // --help / --version：不讀標準輸入
+    if (t.info) return { ...make(() => ({ lines: t.info.map((x) => ({ t: x, c: 'pre' })) }), true, []), noInput: true };
+    return { ...make((lines, final) => ({ lines: trLines(t, lines, final) }), true, []), err: t.warn };
   }
   if (prog === 'cut') {
     let delim = null, list = null, by = '', only = false;
@@ -704,11 +713,26 @@ export function pipeTake(p, t, c, direct) {
     p.errBuf.push(s);
     return;
   }
-  // 行尾的「（R2）」是遊戲標的設備名稱，不是程式的輸出：進管線、存成檔案的時候拿掉
-  for (const x of s.split('\n')) p.buf.push({ t: x.replace(/\s*（[^（）]*）\s*$/, ''), c });
+  // 行尾的「（R2）」是遊戲標的設備名稱，不是程式的輸出：進管線、存成檔案的時候拿掉；最後沒有換行（echo -n）的記成 nonl
+  const open = /\bnonl\b/.test(c || ''), c1 = open ? String(c).replace(/\s*\bnonl\b/, '').trim() : c, xs = s.split('\n');
+  xs.forEach((x, k) => p.buf.push({ t: x.replace(/\s*（[^（）]*）\s*$/, ''), c: c1, ...(open && k === xs.length - 1 ? { nonl: true } : {}) }));
 }
 
-const termOf = (app, id) => (t, c) => { const l = app.termLog && app.termLog[id]; if (l) l.push({ t, c }); };
+/** 終端機的紀錄留這麼多行，更舊的捨棄（真的終端機的捲動緩衝區也有上限） */
+export const LOG_MAX = 3000;
+/**
+ * 終端機的紀錄加一行。上一行的輸出沒有換行（class 有 nonl：tr '\n' ' '、echo -n、curl -w '%{http_code}'）：接在它後面 ——
+ * 真的終端機上，下一個輸出（或下一個提示字元）就從那一行的尾巴開始
+ */
+export function logPush(logs, t, c) {
+  const last = logs[logs.length - 1];
+  if (last && /\bnonl\b/.test(last.c || '')) { last.t = String(last.t ?? '') + String(t ?? ''); last.c = c; }
+  else logs.push({ t, c });
+  if (logs.length > LOG_MAX) logs.splice(0, logs.length - LOG_MAX + 500);
+}
+/** 管線裡的一行（nonl 是屬性）印到畫面上（nonl 變成 class） */
+const shownClass = (l) => (l.nonl ? `${l.c || ''} nonl`.trim() : l.c);
+const termOf = (app, id) => (t, c) => { const l = app.termLog && app.termLog[id]; if (l) logPush(l, t, c); };
 
 /** 新的說明印出來（同一句只印一次） */
 const showHints = (p, direct) => {
@@ -729,7 +753,7 @@ export function pipeFlush(app, id, final, kind = 'other') {
   if (final || stream) {
     res = runChain(p.chain, p.buf, final);
     for (const e of res.err) if (!p.errSeen.has(e)) { p.errSeen.add(e); direct(e, 'bad'); }
-    if (!p.out && !p.outNull) { for (const l of res.lines.slice(p.shown)) direct(l.t, l.c); p.shown = res.lines.length; }
+    if (!p.out && !p.outNull) { for (const l of res.lines.slice(p.shown)) direct(l.t, shownClass(l)); p.shown = res.lines.length; }
     p.closed = res.closed;
   }
   if (final) {

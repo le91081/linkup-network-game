@@ -412,8 +412,10 @@ export function writeOut(fmt, v) {
     }
     cur += ch;
   }
+  // open：最後一行沒有換行（-w '%{http_code}'）
+  const open = !!cur && !toErr;
   if (cur) flush();
-  return { out, err: [...warn, ...err] };
+  return { out, err: [...warn, ...err], open };
 }
 
 /** 進度表（stdout 不是終端機、又沒有 -s 的時候印在 stderr）：傳輸一開始先印兩行標頭（-# 的進度條沒有標頭） */

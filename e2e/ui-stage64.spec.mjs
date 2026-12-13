@@ -2724,3 +2724,36 @@ test('bash 的迴圈與指令替換：{11..14} 展開、for + if 掃一排主機
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', 'bash 的迴圈與指令替換')).toEqual([]);
 });
+
+test('seq 與 tr（coreutils 9.4）：for i in $(seq 11 13) 掃主機、-w / -s / -f、tr 換字與刪字、沒有換行結尾的輸出（tr \'\\n\' ,、curl -w）下一個提示字元接在同一行，錯誤訊息照原始碼', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'for i in $(seq 11 13); do ping -c 1 -W 1 10.0.20.$i > /dev/null && echo "10.0.20.$i up"; done');
+  for (let k = 0; k < 30 && (await lines.filter({ hasText: /^10\.0\.20\.1[1-3] up$/ }).count()) < 3; k++) { await tick(page, 1); await page.waitForTimeout(80); }
+  await expect(lines.filter({ hasText: /^10\.0\.20\.1[1-3] up$/ })).toHaveCount(3);
+  await typeCmd(page, 'clear', 'seq -w 8 10', 'seq -s, 5', 'seq -f "web-%02g" 1 2', 'seq 1 0 3', 'seq -f %d 1');
+  await expect(lines.filter({ hasText: /^(08|09|10)$/ })).toHaveCount(3);
+  await expect(lines.filter({ hasText: /^1,2,3,4,5$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^web-0[12]$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: 'seq: invalid Zero increment value: ‘0’' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "Try 'seq --help' for more information." })).toHaveCount(1); // -f 的格式錯誤沒有 Try
+  await expect(lines.filter({ hasText: 'seq: format ‘%d’ has unknown %d directive' })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'hostname | tr a-z A-Z', 'echo "hi   there" | tr -s " "', 'ip -4 addr | grep inet | tr -s " " | cut -d" " -f3', 'echo x | tr -d a b');
+  await expect(lines.filter({ hasText: /^PC$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^hi there$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^10\.0\.10\.50\/24$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'tr: extra operand ‘b’' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'Only one string may be given when deleting without squeezing repeats.' })).toHaveCount(1);
+  // 沒有換行：下一個提示字元接在後面（真的終端機也是）
+  await typeCmd(page, 'clear', 'seq 3 | tr "\\n" ,', 'curl -s -o /dev/null -w "%{http_code}" http://10.0.20.13/', 'seq 5 | tr -d "\\n" | wc -c', 'seq inf | head -2');
+  await expect(lines.filter({ hasText: /^1,2,3,user@pc:~\$ curl -s/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^500user@pc:~\$ seq 5/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^5$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^[12]$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: '個數字就停了' })).toHaveCount(0); // head 不讀了：seq 收到 SIGPIPE 安靜地結束
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', 'seq 與 tr')).toEqual([]);
+});

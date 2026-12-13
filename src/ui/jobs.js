@@ -3,21 +3,19 @@
 // 模擬時間每前進一次（main.js 的 tick）就補送這段時間該送的封包。
 import { pingDue, pingEnd, pingExit, pingFlush, pingOver, pingStep } from '../engine/pingjob.js';
 import { connDue, connOver, connStep } from '../engine/connjob.js';
-import { pipeAbort, pipeFlush, pipeOf, pipeTake, setExit } from './term-pipe.js';
+import { logPush, pipeAbort, pipeFlush, pipeOf, pipeTake, setExit } from './term-pipe.js';
 
 /** ping 的結束狀態（iputils）：一個回應都沒有是 1；-c 與 -w 都給了、期限到了還收不滿 -c 個也是 1；其他是 0 */
 
 const MAX_STEP = 20;   // 時間一次跳很多秒（+30 秒、設備重新開機）：最多補這麼多個，其餘的不送
-const MAX_LINES = 3000; // 終端機的紀錄留這麼多行，更舊的捨棄（真的終端機的捲動緩衝區也有上限）
 
 const put = (app, id, lines) => {
   const logs = app.termLog[id];
   if (!logs) return;
   // ping 接在管線左邊（ping 8.8.8.8 | grep ttl）：輸出進管線，不直接上畫面
   const p = pipeOf(app, id);
-  if (p) { for (const l of lines) pipeTake(p, l.t, l.c, (t, c) => logs.push({ t, c })); return; }
-  for (const l of lines) logs.push({ t: l.t, c: l.c });
-  if (logs.length > MAX_LINES) logs.splice(0, logs.length - MAX_LINES + 500);
+  if (p) { for (const l of lines) pipeTake(p, l.t, l.c, (t, c) => logPush(logs, t, c)); return; }
+  for (const l of lines) logPush(logs, l.t, l.c);
 };
 
 /** 這台電腦的終端機現在有沒有指令在跑 */

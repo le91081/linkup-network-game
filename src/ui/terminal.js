@@ -15,6 +15,7 @@ import { redirectRows, redirectRoute, clearRedirects } from '../engine/redirect.
 import { cacheRows, cacheFlush, ptrName } from '../engine/dns.js';
 import { deviceTime, hostZone } from '../engine/ops.js';
 import { dateCmd, strftime } from './term-date.js';
+import { SEQ_MAX, seqCmd } from './term-text.js';
 import { assignValue, envBuiltin, envOf, shellOf, splitAssign } from './term-env.js';
 import { tzEnv, zoneLine, zoneNames, zoneValid } from '../engine/tz.js';
 import { remoteOpen, remoteLogin, remoteSend, remoteAlive, remoteClose, remoteBusy, sshMethods } from '../engine/remote.js';
@@ -28,7 +29,7 @@ import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { iperfReport, IPERF_PORT, IPERF_MAX_TIME } from '../engine/iperf.js';
 import { rttSamples } from '../engine/latency.js';
 import { addrText, gaiText, nextNote, sshFam, sshRemote } from './term-addrs.js';
-import { FILTER_PROGS, PIPE_PROGS, exitOf, parseSleep, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, shellWords, splitPipeline } from './term-pipe.js';
+import { FILTER_PROGS, PIPE_PROGS, exitOf, logPush, parseSleep, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, runChain, shellWords, splitPipeline } from './term-pipe.js';
 import { braceLine, splitTop, parseLoop, loopCtl, isCompound, strayWord, substSpans } from './term-loop.js';
 import { testCmd } from './term-test.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
@@ -99,9 +100,11 @@ const HELP = [
   '  iperf3 -c <IP 或名稱> [-t 秒] [-R] [-4|-6]   量測到另一台主機的實際傳輸速率（預設跑 10 秒、每秒印一行；-R 反過來：對方送、這台收，也就是下載的方向）',
   '  date / timedatectl      這台電腦的時間、NTP 同步的狀態（sudo timedatectl set-ntp true 打開自動校時）',
   '  sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   安裝公司的根憑證（ls /etc/ssl/certs 看信任哪些）',
-  '  指令 | grep 字 | wc -l   管線：grep [-i -v -c -n -o -w -E -A/-B/-C 行數]、head / tail -n、wc -l、sort [-n -r -u -k -V]、uniq -c、cut -d -f、awk \'{print $2}\'、tee',
+  '  指令 | grep 字 | wc -l   管線：grep [-i -v -c -n -o -w -E -A/-B/-C 行數]、head / tail -n、wc -l、sort [-n -r -u -k -V]、uniq -c、cut -d -f、awk \'{print $2}\'、tee、tr',
   '  指令 > 檔名 / >> 檔名    輸出存成檔案（2>/dev/null 丟掉錯誤訊息、2>&1 錯誤訊息也一起）；echo、history',
   '  a; b · a && b · a || b  指令串：照順序做 / 前一個成功才做 / 失敗才做；echo $? 看上一個指令的結束狀態',
+  '  for h in 10.0.20.{11..13}; do ping -c 1 -W 1 $h; done   迴圈（while / until、if … then … fi、[ "$X" = up ] 比較、x=$(指令) 把輸出放進變數）',
+  '  seq 1 5 · seq -w 01 10   印一串數字（-s 分隔字元、-f \'node%02g\' 格式）；tr a-z A-Z 換字、tr -d 刪字、tr -s \' \' 壓掉重複（接在管線後面）',
   '  sleep <秒>              等一下再做下一個（sleep 3; curl …；1.5、2m 也可以）：照模擬時間數，Ctrl+C 停止',
   '  clear                   清除畫面',
 ];
@@ -130,7 +133,7 @@ export function buildTerminal(ctx, body) {
     shown = logs.length;
     drawPrompt();
   };
-  const raw = (t, c) => logs.push({ t, c });
+  const raw = (t, c) => logPush(logs, t, c);
   // 指令接在管線左邊（或 > 檔名）的時候，它印的東西進管線（ui/term-pipe.js），不直接上畫面
   // 正在執行的指令（tap）：從它印的錯誤看出結束狀態（`$?`；ui/term-pipe.js 的 exitOf），程式自己知道的用 setCode 直接給
   let tap = null;
@@ -561,7 +564,8 @@ export function buildTerminal(ctx, body) {
   /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc/resolv.conf、/etc/hostname、/etc/os-release */
   const readFile = (name) => (/^\/etc\/(resolv\.conf|os-release|hostname)$/.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
   const pipeEnv = () => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a) });
-  const KEYBOARD = (w) => `  ↳ ${w[0]} 沒有給檔名：它讀的是「標準輸入」—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：給它檔名，或接在管線後面，例如 ip addr | ${w.join(' ')}`;
+  const KEYBOARD = (w) => (w[0] === 'tr' ? `  ↳ tr 只讀「標準輸入」（不能給檔名）—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：接在管線後面（echo hello | ${w.join(' ')}），或用 < 檔名`
+    : `  ↳ ${w[0]} 沒有給檔名：它讀的是「標準輸入」—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：給它檔名，或接在管線後面，例如 ip addr | ${w.join(' ')}`);
 
   /** 單獨用的過濾器（grep x 檔名、wc -l 檔名、sort 檔名） */
   function filterAlone(line) {
@@ -570,7 +574,7 @@ export function buildTerminal(ctx, body) {
     const f = pipeFilter(w, pipeEnv());
     for (const e of f.err) print(e, 'bad');
     if (!f.ok) { setCode(/grep$/.test(f.name || w[0]) ? 2 : 1); return; } // 選項不對：grep 是 2，coreutils 是 1
-    if (!f.files.length) { print(KEYBOARD(w), 'hint'); return; }
+    if (!f.files.length && !f.noInput) { print(KEYBOARD(w), 'hint'); return; }
     const r = f.run([], true);
     for (const e of r.err) print(e, 'bad');
     for (const l of r.lines) print(l.t, l.c);
@@ -904,7 +908,7 @@ export function buildTerminal(ctx, body) {
       let f0 = pipeFilter(w0[0] === 'sudo' ? w0.slice(1) : w0, env);
       if (e0.nul) f0 = quiet(f0);
       else for (const e of f0.err) print(e, 'bad');
-      if (f0.ok && !f0.files.length && !first.inLines) print(KEYBOARD(w0[0] === 'sudo' ? w0.slice(1) : w0), 'hint');
+      if (f0.ok && !f0.files.length && !f0.noInput && !first.inLines) print(KEYBOARD(w0[0] === 'sudo' ? w0.slice(1) : w0), 'hint');
       p.chain = [f0, ...chain];
       p.buf = (first.inLines || []).map((t) => ({ t, c: 'pre' }));
       return end();
@@ -1087,6 +1091,16 @@ export function buildTerminal(ctx, body) {
       }
     }
     else if (c === 'false') setCode(1);
+    else if (c === 'seq') {
+      // coreutils 9.4 的 seq（ui/term-text.js）：輸出標成 stdout（-f 'Usage: %g' 這種也不會被當成錯誤訊息）
+      const r = seqCmd(shellWords(line, shVars()).slice(sudo ? 2 : 1));
+      r.err.forEach((l) => print(l, 'bad'));
+      r.out.forEach((l) => print(l, 'pre stdout'));
+      // 管線後面的程式已經不讀了（seq inf | head -3）：真的 seq 收到 SIGPIPE 就安靜地結束，不用說明
+      const pp = pipeOf(app, dev.id), shut = r.hint && pp && pp.capturing && runChain(pp.chain, pp.buf, false).closed;
+      if (r.hint && !shut) print(`  ↳ seq 印了 ${SEQ_MAX} 個數字就停了：這個模擬一次最多印這麼多（真的 seq 會一直印到最後一個，seq inf 會印到你按 Ctrl+C 或管線後面的程式不再讀為止）`, 'hint');
+      setCode(r.code);
+    }
     else if (c === 'sleep') {
       // coreutils 的 sleep：照模擬時鐘等（時間暫停的時候不會往下數），Ctrl+C 中斷是 130
       const r = parseSleep(shellWords(line, shVars()).slice(sudo ? 2 : 1));
@@ -1131,10 +1145,13 @@ export function buildTerminal(ctx, body) {
       // bash 內建的 echo：-n 不換行、-e 認得 \n \t；引號與 $HOME 這類變數由 bash 先處理
       const w = shellWords(line, shVars()).slice(sudo ? 2 : 1);
       let esc = false;
-      while (w.length && /^-[neE]+$/.test(w[0])) { const o = w.shift(); if (o.includes('e')) esc = true; if (o.includes('E')) esc = false; }
+      let nl = true;
+      while (w.length && /^-[neE]+$/.test(w[0])) { const o = w.shift(); if (o.includes('e')) esc = true; if (o.includes('E')) esc = false; if (o.includes('n')) nl = false; }
       let s = w.join(' ');
       if (esc) s = s.split('\\n').join('\n').split('\\t').join('\t');
-      for (const x of s.split('\n')) print(x, 'pre');
+      // -n：最後沒有換行，下一個輸出（或提示字元）接在同一行
+      const xs = s.split('\n');
+      xs.forEach((x, k) => print(x, !nl && k === xs.length - 1 ? 'pre nonl' : 'pre'));
     }
     else if (c === 'history') {
       // bash 的 history：這個終端機打過的指令（登入到設備之後打的不算，那是設備的命令列）；history N 只列最後 N 個、-c 清掉
@@ -2404,7 +2421,8 @@ export function buildTerminal(ctx, body) {
       const show = () => {
         const w = writeOut(o.writeOut, { exitcode: ecode(), url: u0, url_effective: U.url || u0, method: ctx0.method, scheme: U.scheme, host: U.host, path: U.path, time_total: acc.t, ...v });
         w.err.forEach((l) => print(l, 'bad'));
-        w.out.forEach((l) => print(l, 'pre'));
+        // -w 的格式最後沒有 \n：下一個輸出（或提示字元）接在同一行（真的 curl 也是，所以大家都寫 -w "%{http_code}\n"）
+        w.out.forEach((l, k) => print(l, w.open && k === w.out.length - 1 ? 'pre nonl' : 'pre'));
       };
       if (ctx0.holdWo) ctx0.wo = show; else show();
       return undefined;

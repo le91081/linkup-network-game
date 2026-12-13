@@ -14954,5 +14954,55 @@ console.log('\nbash 的大括號展開、for / while / until / if 的語法、br
   ok(T(['1', '-eq', 'x', ']']) === 'bash: [: x: integer expression expected' && T(['a', 'b', ']']) === 'bash: [: a: unary operator expected' && T(['a', 'b', 'c', ']']) === 'bash: [: b: binary operator expected' && T(['a', 'b', 'c', 'd', 'e', ']']) === 'bash: [: too many arguments' && T(['-f', 'notes.txt']) === "bash: [: missing `]'" && T(['(', 'a', '=', 'b', ']']) === "bash: [: `)' expected" && testCmd('[', ['x', 'y', ']']).code === 2,
     '錯誤訊息照 test.c，結束狀態 2');
 }
+console.log('\nseq 與 tr（coreutils 9.4）、沒有換行結尾的輸出');
+{
+  const { seqCmd, trParse, trLines, cfmt, getoptLong } = await import('../src/ui/term-text.js');
+  const { logPush, pipeFilter } = await import('../src/ui/term-pipe.js');
+  const C = await import('../src/ui/term-curl.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = (x) => JSON.stringify(x);
+  const S = (...a) => seqCmd(a).out, E = (...a) => { const r = seqCmd(a); return [...r.err, r.code]; };
+  const TRY = "Try 'seq --help' for more information.";
+  ok(J(S('3')) === J(['1', '2', '3']) && J(S('5', '-1', '1')) === J(['5', '4', '3', '2', '1']) && J(S('10', '-3', '1')) === J(['10', '7', '4', '1']) && J(S('5', '1')) === '[]'
+    && J(S('-1', '1')) === J(['-1', '0', '1']) && J(S('-0', '1')) === J(['-0', '1']), '整數、倒數、FIRST 比 LAST 大什麼都不印；-1 開頭是負數不是選項；-0 印 -0');
+  ok(J(S('0', '0.1', '1')) === J(['0.0', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1.0']) && J(S('0.1', '0.1', '0.3')) === J(['0.1', '0.2', '0.3'])
+    && J(S('1', '1.5')) === J(['1']) && J(S('2.5')) === J(['1', '2']) && J(S('1e3', '1e3', '3e3')) === J(['1000', '2000', '3000']) && J(S('0x10', '0x12')) === J(['16', '17', '18']),
+    '小數的精確度照 FIRST / INCREMENT（%.PRECf）、FIRST + i × INCREMENT 不累積誤差、剛超過卻印成 LAST 的那一個照印、1e3 與 0x10');
+  ok(J(S('-w', '8', '10')) === J(['08', '09', '10']) && J(S('-w', '-1', '1')) === J(['-1', '00', '01']) && J(S('-w', '1', '0.5', '2')) === J(['1.0', '1.5', '2.0'])
+    && J(S('-s,', '5')) === J(['1,2,3,4,5']) && J(S('-s', ', ', '3')) === J(['1, 2, 3']) && J(S('-s', '', '3')) === J(['123']), '-w 補 0 到最寬的那個、-s 分隔字元（最後還是換行）');
+  ok(J(S('-f', 'node%02g', '1', '3')) === J(['node01', 'node02', 'node03']) && J(S('-f', '%.2f', '1', '2')) === J(['1.00', '2.00']) && J(S('-f', '100%%: %g', '1')) === J(['100%: 1'])
+    && J(S('-f', '%e', '1')) === J(['1.000000e+00']) && J(S('-f', '%a', '1', '3')) === J(['0x8p-3', '0x8p-2', '0xcp-2']) && J(S('-f', '%.0f', '0.5', '1', '2.5')) === J(['0', '2', '2'])
+    && J(S('-f', '%g', '1000000', '1000000', '2000000')) === J(['1e+06', '2e+06']), '-f：glibc 的 printf（%a 是 x86 的 long double 寫法、%.0f 四捨六入五成雙、%g 的指數）');
+  ok(J(S('99999999999999999998', '100000000000000000000')) === J(['99999999999999999998', '99999999999999999999', '100000000000000000000']), 'seq_fast：很大的正整數照字串加，精確');
+  ok(J(E()) === J(['seq: missing operand', TRY, 1]) && J(E('1', '2', '3', '4')) === J(['seq: extra operand ‘4’', TRY, 1]) && J(E('1', '0', '5')) === J(['seq: invalid Zero increment value: ‘0’', TRY, 1])
+    && J(E('x')) === J(['seq: invalid floating point argument: ‘x’', TRY, 1]) && J(E('nan')) === J(['seq: invalid ‘not-a-number’ argument: ‘nan’', TRY, 1])
+    && J(E('1', '-w', '3')) === J(['seq: invalid floating point argument: ‘-w’', TRY, 1]), 'seq 的錯誤訊息與 Try（getopt 遇到第一個運算元就停：1 -w 3 的 -w 是運算元）');
+  ok(J(E('-f', '%d', '3')) === J(['seq: format ‘%d’ has unknown %d directive', 1]) && J(E('-f', 'abc', '3')) === J(['seq: format ‘abc’ has no % directive', 1])
+    && J(E('-f', '%g %g', '3')) === J(['seq: format ‘%g %g’ has too many % directives', 1]) && J(E('-f', '%', '3')) === J(['seq: format ‘%’ ends in %', 1])
+    && J(E('-w', '-f', '%g', '3')) === J(['seq: format string may not be specified when printing equal width strings', TRY, 1]), '-f 的格式錯誤沒有 Try（error(EXIT_FAILURE)），-f 配 -w 有');
+  { const r = seqCmd(['inf']); ok(r.out.length === 100000 && r.hint && seqCmd(['--help']).out[0] === 'Usage: seq [OPTION]... LAST' && seqCmd(['--version']).out[6] === 'Written by Ulrich Drepper.', 'seq inf 印到上限就停（hint）；--help、--version'); }
+  ok(cfmt({ flags: '0', width: 8, prec: 2, conv: 'f' }, -3.14159) === '-0003.14' && cfmt({ flags: '#', width: 0, prec: null, conv: 'g' }, 1) === '1.00000'
+    && cfmt({ flags: '', width: 0, prec: null, conv: 'g' }, 0.00001) === '1e-05' && cfmt({ flags: '0', width: 6, prec: null, conv: 'f' }, Infinity) === '   inf'
+    && cfmt({ flags: '', width: 0, prec: 1, conv: 'f' }, 0.25) === '0.2' && cfmt({ flags: '', width: 0, prec: 2, conv: 'e' }, 9.999) === '1.00e+01', 'printf 的旗標、寬度與捨入（精確的十進位）');
+  ok(J(getoptLong('x', ['--eq', 'a'], { w: 0 }, [['equal-width', 'w', 0]])) === J({ opts: [['w', null]], ops: ['a'] }) && getoptLong('x', ['--equal-width=1'], {}, [['equal-width', 'w', 0]]).err === "x: option '--equal-width' doesn't allow an argument"
+    && getoptLong('x', ['-f'], { f: 1 }, []).err === "x: option requires an argument -- 'f'", 'getopt_long：長選項的開頭、不收參數、少了參數');
+  const L = (...a) => a.map((t) => ({ t, c: 'pre' }));
+  const tr = (args, ...input) => { const p = trParse(args); return p.ok ? trLines(p, L(...input), true).map((l) => l.t + (l.nonl ? '|' : '')) : p.err; };
+  ok(J(tr(['a-z', 'A-Z'], 'hello')) === J(['HELLO']) && J(tr(['[:upper:]', '[:lower:]'], 'Hi')) === J(['hi']) && J(tr(['abc', 'xy'], 'aabbcc')) === J(['xxyyyy'])
+    && J(tr(['-t', 'abc', 'xy'], 'abc')) === J(['xyc']) && J(tr(['aa', 'xy'], 'a')) === J(['y']) && J(tr(['abc', '[x*]'], 'cab')) === J(['xxx']), 'tr 換字：範圍、類別、string2 用最後一個字補長、-t、後面的蓋過前面的、[c*]');
+  ok(J(tr(['\\n', ','], 'a', 'b')) === J(['a,b,|']) && J(tr(['-d', '\\n'], 'a', 'b')) === J(['ab|']) && J(tr(['-s', ' '], 'a   b')) === J(['a b']) && J(tr(['-cd', '0-9\\n'], 'ip 10.0.0.1')) === J(['10001'])
+    && J(tr(['-ds', 'a-z', '0-9'], 'a11b22')) === J(['12']) && J(tr(['-s', '[:space:]', ' '], 'a \t b')) === J(['a b |']), '換行也是一個字元：tr \'\\n\' , 之後沒有換行；-d、-s、-c、-ds');
+  ok(J(tr([])) === J(['tr: missing operand', "Try 'tr --help' for more information."]) && J(tr(['a'])) === J(['tr: missing operand after ‘a’', 'Two strings must be given when translating.', "Try 'tr --help' for more information."])
+    && J(tr(['-d', 'a', 'b'])) === J(['tr: extra operand ‘b’', 'Only one string may be given when deleting without squeezing repeats.', "Try 'tr --help' for more information."])
+    && J(tr(['a', ''])) === J(['tr: when not truncating set1, string2 must be non-empty']) && J(tr(['z-a', 'x'])) === J(["tr: range-endpoints of 'z-a' are in reverse collating sequence order"])
+    && J(tr(['a-\\n', 'x'])) === J(["tr: range-endpoints of 'a-\\012' are in reverse collating sequence order"]) && J(tr(['[:foo:]', 'x'])) === J(['tr: invalid character class ‘foo’'])
+    && J(tr(['a-z', '[:upper:]'])) === J(['tr: misaligned [:upper:] and/or [:lower:] construct']) && J(tr(['[a*]', 'x'])) === J(['tr: the [c*] repeat construct may not appear in string1'])
+    && J(tr(['[:upper:]', '[:digit:]'])) === J(['tr: when translating, the only character classes that may appear in', "string2 are 'upper' and 'lower'"]), 'tr 的錯誤訊息照 tr.c（運算元的數量有 Try，集合的錯誤沒有）');
+  { const p = trParse(['\\400', 'x']); ok(p.ok && J(p.warn) === J(['tr: warning: the ambiguous octal escape \\400 is being', '\tinterpreted as the 2-byte sequence \\040, 0']) && J(trLines(p, L('a b0'), true).map((l) => l.t)) === J(['axbx']), '\\400 的警告：當成 \\040 和 0'); }
+  { const p = trParse(['\\n', ' ']); const part = trLines(p, L('a', 'b'), false); ok(part.length === 0 && trLines(p, L('a', 'b'), true)[0].nonl, '還沒讀完的時候，沒有換行的那一段先不印'); }
+  { const f = pipeFilter(['wc', '-l']), g = pipeFilter(['wc', '-c']); const lines = [{ t: '1,2,3,', c: 'pre', nonl: true }]; ok(f.run(lines, true).lines[0].t === '0' && g.run(lines, true).lines[0].t === '6', 'wc：最後沒有換行的那一行不算一行、少一個位元組'); }
+  { const logs = [{ t: '1,2,', c: 'pre nonl' }]; logPush(logs, 'user@pc:~$ ls', 'cmd'); logPush(logs, 'x', 'pre'); ok(J(logs) === J([{ t: '1,2,user@pc:~$ ls', c: 'cmd' }, { t: 'x', c: 'pre' }]), '終端機：下一個輸出接在沒有換行的那一行後面（提示字元也是）'); }
+  ok(C.writeOut('%{http_code}', { code: 200 }).open === true && C.writeOut('%{http_code}\\n', { code: 200 }).open === false, 'curl -w 的格式最後沒有 \\n：那一行沒有換行');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
