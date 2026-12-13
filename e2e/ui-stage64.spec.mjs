@@ -2390,3 +2390,44 @@ test('curl 照 curl 8.5：預設只印網頁本身，-I 只要標頭、-o 存檔
   await expect(lines.last()).toHaveText('rc=1');
   expect(await scan(page, '#panel', 'Docker・curl')).toEqual([]);
 });
+
+test('wget http(s)://：Resolving、Connecting、200 OK、Length、saved；-qO- 的內容進管線；404 是 ERROR 結束狀態 8；轉址跟過去、憑證過期是 5；Grafana 的 /login 重複用同一條連線', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  const lines = page.locator('#panel .term-out > *');
+  await typeCmd(page, 'wget http://www.example.com');
+  await expect(lines.filter({ hasText: /^--\d{4}-\d\d-\d\d \d\d:\d\d:\d\d-- {2}http:\/\/www\.example\.com\/$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Resolving www\.example\.com \(www\.example\.com\)\.\.\. 93\.184\.216\.34$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Connecting to www\.example\.com \(www\.example\.com\)\|93\.184\.216\.34\|:80\.\.\. connected\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^HTTP request sent, awaiting response\.\.\. 200 OK$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Length: 338 \[text\/html\]$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /- ‘index\.html’ saved \[338\/338\]$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'wget -qO- http://www.example.com | grep -c Example', 'wget -nv www.example.com && ls');
+  await expect(lines.filter({ hasText: /^2$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /URL:http:\/\/www\.example\.com\/ \[338\/338\] -> "index\.html\.1" \[1\]$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'wget www.example.com/nope; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ERROR 404: Not Found\.$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=8');
+  await typeCmd(page, 'clear', 'wget --bogus; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^wget: unrecognized option '--bogus'$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=2');
+  // 轉到 HTTPS：第二站不再 Resolving；憑證過期是 ERROR，結束狀態 5
+  await open(page, 'l74', false);
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'wget http://intranet.corp.local; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^Location: https:\/\/intranet\.corp\.local\/ \[following\]$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Resolving / })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ERROR: cannot verify intranet\.corp\.local's certificate, issued by ‘CN=Corp Root CA’:$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ {2}Issued certificate has expired\.$/ })).toHaveCount(1);
+  await expect(lines.last()).toHaveText('rc=5');
+  // Docker：localhost 先試 ::1；Grafana 302 到 /login，同一台同一個埠重複用連線，存成 login
+  await open(page, 'l73');
+  await pick(page, 'dk', '終端機');
+  await typeCmd(page, 'wget localhost:3000');
+  await expect(lines.filter({ hasText: /^Connecting to localhost \(localhost\)\|::1\|:3000\.\.\. failed: Connection refused\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Reusing existing connection to localhost:3000\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Length: unspecified \[text\/html\]$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /- ‘login’ saved \[\d+\]$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'Docker・wget')).toEqual([]);
+});

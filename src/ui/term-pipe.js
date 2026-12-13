@@ -552,7 +552,8 @@ export const isNote = (t, c) => c === 'hint' || /^\s*↳/.test(t) || /^（.*）$
  */
 export function isErrLine(prog, t, c) {
   const s = String(t ?? '');
-  if (prog === 'wget' || prog === 'nc' || prog === 'netcat' || prog === 'ncat') return true;
+  if (prog === 'wget') return !/\bstdout\b/.test(c || ''); // -O - 的內容印的時候標了 stdout
+  if (prog === 'nc' || prog === 'netcat' || prog === 'ncat') return true;
   if (prog === 'curl' && /^[*<>{}] |^[*<>]$/.test(s)) return true;
   // curl 的進度表（兩行標頭、數字那一行、-# 的進度條）
   if (prog === 'curl' && (/^ {2}% Total {4}% Received|^ {33}Dload {2}Upload|^#{10,} +\d+\.\d%$/.test(s) || /^ *\d{1,3} +\S+ +\d{1,3} +\S+ +\d{1,3} +\S+ +\S+ +\S+ +(--:--:--|\d+:\d\d:\d\d) /.test(s))) return true;

@@ -1,6 +1,8 @@
 // 主機終端機的 curl（HTTP / HTTPS 那一半）：照 Ubuntu 24.04 的 curl 8.5.0 —— 選項的寫法與錯誤、伺服器回來的內容（狀態列、標頭、網頁本身）、
 // -w 的變數、進度表的時機。連線本身（DNS、三向交握、逾時、憑證）在 ui/terminal.js 的 webCurl；ftp:// 在 ui/term-ftpget.js
 import { CURL_HEAD, curlMeterLine } from './term-ftpget.js';
+import { dockerDeliver, imagePorts, imageBase } from '../engine/docker.js';
+import { FG_CATS } from '../engine/utm.js';
 
 export const CURL_UA = 'curl/8.5.0';
 export const CURL_TRY = "curl: try 'curl --help' or 'curl --manual' for more information";
@@ -209,8 +211,9 @@ export function containerReply(x) {
   const sp = ctrSpeaks(x.image), b = String(x.image).replace(/:[\w.-]+$/, ''), path = x.path.replace(/\?.*$/, ''), method = (x.method || 'GET').toUpperCase();
   const date = ['Date', httpDate(x.now)];
   const done = (code, reason, headers, body, location = null) => ({ code, reason, headers, body, location, bytes: bytesOf(body) });
-  if (sp === 'mysql') return { fail: { code: 1, msg: 'Received HTTP/0.9 when not allowed', v: 'Received HTTP/0.9 when not allowed', why: 'MySQL 不講 HTTP：一連上它就先送自己的問候封包（版本、驗證方式），curl 看到的第一行不是「HTTP/1.1 …」' } };
-  if (sp === 'redis') return { fail: { code: 1, msg: 'Received HTTP/0.9 when not allowed', v: 'Received HTTP/0.9 when not allowed', why: 'Redis 不講 HTTP：它把「GET / HTTP/1.1」當成 GET 指令，回了 -ERR wrong number of arguments；接著看到「Host:」這一行，認定是從網頁發起的攻擊，直接關掉連線' } };
+  // h09：對方實際送來的位元組（wget 當成 HTTP/0.9 照存）—— MySQL 是問候封包加上「Got packets out of order」的錯誤封包
+  if (sp === 'mysql') return { fail: { code: 1, msg: 'Received HTTP/0.9 when not allowed', v: 'Received HTTP/0.9 when not allowed', why: 'MySQL 不講 HTTP：一連上它就先送自己的問候封包（版本、驗證方式），curl 看到的第一行不是「HTTP/1.1 …」', h09: { size: 115 } } };
+  if (sp === 'redis') return { fail: { code: 1, msg: 'Received HTTP/0.9 when not allowed', v: 'Received HTTP/0.9 when not allowed', why: 'Redis 不講 HTTP：它把「GET / HTTP/1.1」當成 GET 指令，回了 -ERR wrong number of arguments；接著看到「Host:」這一行，認定是從網頁發起的攻擊，直接關掉連線', h09: { size: 50, lines: ["-ERR wrong number of arguments for 'get' command"] } } };
   if (sp === 'postgres') return { fail: { code: 52, msg: 'Empty reply from server', v: 'Empty reply from server', why: 'PostgreSQL 不講 HTTP：它把「GET 」這四個字元當成封包長度（1195725856），不合理就直接關掉連線（日誌裡是 invalid length of startup packet）' } };
   if (sp === 'https' && !x.https) {
     // Go 的 TLS 伺服器收到明文：回一個 HTTP/1.0 的 400 就關掉
@@ -254,6 +257,66 @@ export function containerReply(x) {
   if (method !== 'GET' && method !== 'HEAD') return httpReply({ kind: 'docker', host: x.host, port: x.port, path: x.path, https: x.https, method, now: x.now });
   const body = NGINX_INDEX, n = bytesOf(body);
   return done(200, 'OK', [['Server', soft.name], date, ['Content-Type', 'text/html'], ['Content-Length', String(n)], ['Last-Modified', 'Tue, 26 Nov 2024 15:55:00 GMT'], ['Connection', 'keep-alive'], ['ETag', `"6745ef54-${n.toString(16)}"`], ['Accept-Ranges', 'bytes']], body);
+}
+
+// ───────────────────────── 連上之後是誰回答（curl 與 wget 共用） ─────────────────────────
+
+/** 那台設備的網站：網際網路上的範例網站、或關卡裡的網站伺服器（d.web） */
+const webOf = (srv, host) => {
+  const web = (srv && srv.web) || {};
+  return { kind: srv && srv.kind === 'internet' ? 'internet' : 'web', server: web.server, title: web.title || (srv && srv.name) || host, name: (srv && srv.name) || host, status: web.status, redirect: web.redirect, srv, hsts: !!web.cert };
+};
+
+/**
+ * 自己連自己（loopback）：Docker 發佈的埠由 docker-proxy 收下（它只聽 IPv4，docker ps 上是 0.0.0.0:埠），這台自己在聽的服務兩種位址都聽。
+ * 回傳 { dk, up4, up6, x（連上之後誰回答：容器、被重設、自己的網站）, inner（容器裡有在聽、可是沒有發佈到主機的那個容器） }
+ */
+export function loopServe(dev, port) {
+  const dk = dev.docker ? dockerDeliver(dev, { proto: 'tcp', dport: port, src: 0x7f000001 }, true) : null;
+  const own = !dk && (dev.services || []).find((s) => s.proto === 'tcp' && +s.port === port);
+  const up4 = !!((dk && (dk.ok || dk.reset)) || own), up6 = !!own;
+  const x = dk && dk.reset ? { kind: 'reset', reason: dk.reason } : dk && dk.ok ? { kind: 'ctr', image: dk.ctr.image, note: `（${dk.text}）` } : own ? webOf(dev, 'localhost') : null;
+  const inner = !up4 && dev.docker ? (dev.docker.containers || []).find((c) => c.state === 'running' && imagePorts(c.image).includes(port)) || null : null;
+  return { dk, up4, up6, x, inner, bind: dk && dk.ctr ? ((dk.ctr.publish.find((p) => p.host === port) || {}).hostIp || '0.0.0.0') : '' };
+}
+/** loopback 連不上的說明（curl 與 wget 共用） */
+export function loopWhy(L, port, host) {
+  if (L.dk && host === '::1' && (L.dk.ok || L.dk.reset)) return `docker-proxy 只聽 IPv4（docker ps 上是 ${L.bind}:${port}），::1 連不到；改用 127.0.0.1 或 localhost（會再試 IPv4）`;
+  if (L.dk) return L.dk.reason;
+  if (L.inner) return `容器 ${L.inner.name}（${imageBase(L.inner.image)}）在容器裡聽 ${port}，但是沒有發佈到主機（docker ps 的 PORTS 沒有 …:${port}->）。要從主機連就 docker run -p ${port}:${port}`;
+  return `這台自己沒有程式在聽 TCP/${port}（ss -ltn 看得到在聽哪些埠）`;
+}
+
+/** 從別台連進來、TCP 連上了：回答的是誰。Docker 主機發佈的埠是容器裡的程式；其他是那台的網站 */
+export function serverFor(state, res, port, src, host) {
+  const srv = state.devices[res.responder];
+  const dk = srv && srv.docker ? dockerDeliver(srv, { proto: 'tcp', dport: port, src: src || 0 }) : null;
+  if (dk && dk.ok) return { kind: 'ctr', image: dk.ctr.image };
+  return webOf(srv, host);
+}
+
+/**
+ * 送出要求之後的回應。x 是誰回答（serverFor / loopServe，或 { kind: 'block', cat }：FortiGate 的網頁過濾），
+ * q = { host（Host 標頭寫的）, port, path, https, method, now, plain443（明文的 HTTP 送到 443） }
+ */
+export function replyFor(x, q) {
+  if (x.kind === 'block') {
+    const body = ['<html><body>', '<h1>Web Page Blocked!</h1>', `<p>The page you have requested has been blocked because the URL is categorized as ${FG_CATS[x.cat] || x.cat}.</p>`, '</body></html>'];
+    return { code: 403, reason: 'Forbidden', headers: [['Content-Type', 'text/html'], ['Content-Length', String(bytesOf(body))], ['Connection', 'close']], body, location: null, bytes: bytesOf(body) };
+  }
+  if (q.plain443) {
+    const soft = serverSoft(x), body = ['<html>', '<head><title>400 The plain HTTP request was sent to HTTPS port</title></head>', '<body>', '<center><h1>400 Bad Request</h1></center>', '<center>The plain HTTP request was sent to HTTPS port</center>', `<hr><center>${soft.name}</center>`, '</body>', '</html>'];
+    return { code: 400, reason: 'Bad Request', headers: [['Server', soft.name], ['Date', httpDate(q.now)], ['Content-Type', 'text/html'], ['Content-Length', String(bytesOf(body))], ['Connection', 'close']], body, location: null, bytes: bytesOf(body) };
+  }
+  if (x.kind === 'ctr') return containerReply({ image: x.image, host: q.host, port: q.port, path: q.path, https: q.https, method: q.method, now: q.now });
+  if (x.kind === 'reset') return { fail: { code: 56, msg: 'Recv failure: Connection reset by peer', v: 'Recv failure: Connection reset by peer', why: x.reason, reset: true } };
+  return httpReply({ ...x, host: q.host, port: q.port, path: q.path, https: q.https, method: q.method, now: q.now });
+}
+/** 轉址的 Location 可以是相對的（Grafana 的 /login）：照目前的網址補成完整的 */
+export function absLocation(loc, U) {
+  if (!loc || /^\w+:\/\//.test(loc)) return loc;
+  const host = U.v6lit ? `[${U.host}]` : U.host, def = U.https ? 443 : 80;
+  return `${U.scheme}://${host}${U.port !== def ? ':' + U.port : ''}${loc.startsWith('/') ? '' : '/'}${loc}`;
 }
 
 // ───────────────────────── -w / --write-out ─────────────────────────

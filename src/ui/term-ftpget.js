@@ -14,6 +14,7 @@ import { addrText, nextNote } from './term-addrs.js';
 import { homeFiles, homePut, isBuiltin } from '../engine/hostxfer.js';
 import { md5Of } from '../engine/files.js';
 import { plainStamp, SIM_EPOCH } from '../engine/ops.js';
+import { parseWget, wgetHttpTool, WGET_VERSION, WGET_HELP } from './term-wget.js';
 import {
   ftpCommand, ftpDataAbort, ftpDrop, ftpFinish, ftpOpen, ftpPass, ftpPasv, ftpPasvConnect, ftpPasvDrop, ftpQuit, ftpSimple, ftpTransfer, ftpUser,
 } from '../engine/hostftp.js';
@@ -183,8 +184,8 @@ export function ftpGetTool(env, h) {
     return lp;
   };
   /** 文字檔照行印；二進位檔不印 */
-  const outLines = (f) => {
-    if (f && f.lines) f.lines.forEach((l) => print(l, 'pre'));
+  const outLines = (f, cls = 'pre') => {
+    if (f && f.lines) f.lines.forEach((l) => print(l, cls));
     else if (f) print(`（這是二進位檔，${f.size} 位元組：內容不是文字，這裡不印出來）`, 'hint');
   };
 
@@ -419,32 +420,29 @@ export function ftpGetTool(env, h) {
 
   // ═════════════════════════ wget ═════════════════════════
 
-  /** wget [-O 檔名 | -O -] [-q] [--user= --password=] [--no-remove-listing] ftp://…。被 Ctrl+C 打斷回傳 false */
+  // http(s):// 的那一半（ui/term-wget.js）：存檔、-O - 用這裡的
+  const web = wgetHttpTool(env, { hint, spend: h.spend, hp: h.hp, cwd: h.cwd, localSpot,
+    outText: (body, bytes) => (body ? body.forEach((l) => print(l, 'pre stdout')) : print(`（收到的是二進位的資料，${bytes} 位元組：內容不是文字，這裡不印出來）`, 'hint')) });
+
+  /** wget [選項] 網址…（選項照 GNU Wget 1.21.4，ui/term-wget.js 的 parseWget）：ftp:// 在這裡，http(s)://（沒寫 scheme 也是）交給 term-wget.js。被 Ctrl+C 打斷回傳 false */
   async function wget(args, line) {
-    const o = { out: null, q: false, user: null, pass: null, keepList: false };
-    const urls = [];
-    for (let i = 0; i < args.length; i++) {
-      const a = args[i], eq = a.indexOf('='), k = eq > 0 ? a.slice(0, eq) : a, val = eq > 0 ? a.slice(eq + 1) : null;
-      if (a === '-O' || a === '--output-document') { o.out = args[++i]; continue; }
-      if (/^-O./.test(a)) { o.out = a.slice(2); continue; }
-      if (k === '--output-document') { o.out = val; continue; }
-      if (a === '-q' || a === '--quiet') { o.q = true; continue; }
-      if ((k === '--user' || k === '--ftp-user') && val != null) { o.user = val; continue; }
-      if ((k === '--password' || k === '--ftp-password') && val != null) { o.pass = val; continue; }
-      if (a === '--no-remove-listing') { o.keepList = true; continue; }
-      if (a === '--passive-ftp') continue;
-      if (a.startsWith('--')) { bad(`wget: unrecognized option '${a}'`); usage(); return undefined; }
-      if (a.startsWith('-') && a.length > 1) { bad(`wget: invalid option -- '${a[1]}'`); usage(); hint('這個模擬的 wget 認得 -O 檔名（-O - 印在螢幕上）、-q、--user= / --password=、--no-remove-listing'); return undefined; }
-      urls.push(a);
-    }
-    if (!urls.length) { bad('wget: missing URL'); usage(); return undefined; }
-    for (const u of urls) {
-      if (!/^ftp:\/\//i.test(u)) { print(`（這個模擬的 wget 只做了 ftp://：${/^https?:/i.test(u) ? 'http(s):// 用 curl' : '網址要寫成 ftp://主機/路徑'}）`, 'warn'); continue; }
-      if ((await wgetOne(u, o, line)) === false) return false;
+    const P = parseWget(args);
+    for (const e of P.err) print(e, /^wget: /.test(e) ? 'bad' : '');
+    if (P.err.length) { env.exit(2); return undefined; }
+    const W = P.o;
+    if (W.version) { WGET_VERSION.forEach((l) => print(l, 'pre')); return undefined; }
+    if (W.help) { WGET_HELP.forEach((l) => print(l, 'pre')); return undefined; }
+    if (P.skipped.length) hint(`這個模擬的 wget 沒有做 ${P.skipped.join('、')}：照沒有${P.skipped.length > 1 ? '這些' : '這個'}選項執行`);
+    if (W.spider && !W.quiet) print('Spider mode enabled. Check if remote file exists.');
+    const o = { out: W.out ?? null, q: !!W.quiet, user: W.ftpUser ?? W.user ?? null, pass: W.ftpPass ?? W.pass ?? null, keepList: !!W.keepList };
+    for (const u of P.urls) {
+      if (/^ftp:\/\//i.test(u)) { if ((await wgetOne(u, o, line)) === false) return false; continue; }
+      const sm = /^([a-z][a-z0-9+.-]*):\/\//i.exec(u);
+      if (sm && !/^https?$/i.test(sm[1])) { print(`${u}: Unsupported scheme ‘${sm[1].toLowerCase()}’.`, 'bad'); env.exit(1); continue; }
+      if ((await web.one(u, W, line)) === false) return false;
     }
     return undefined;
   }
-  const usage = () => { print('Usage: wget [OPTION]... [URL]...'); print(''); print("Try `wget --help' for more options."); };
 
   async function wgetOne(url, o, line) {
     const title = `${dev().name}> ${line}`, out = (t, c) => { if (!o.q) print(t, c); }, bad = (t) => out(t, 'bad'); // -q：連錯誤也不印
@@ -565,7 +563,7 @@ export function ftpGetTool(env, h) {
       hint('檔案其實已經傳完。傳檔案的這段時間控制連線上沒有任何封包 —— 路上有設備（防火牆、NAT）把這條閒置的連線忘了：' + t.fin.reason);
       return undefined;
     }
-    if (stdout && !list) { if (!o.q) outLines(xf.file); }
+    if (stdout && !list) { if (!o.q) outLines(xf.file, 'pre stdout'); }
     out(wgetBar(locf, bytes, list ? null : size ?? bytes, xf.secs || 0, rate0, env.cols()), 'pre');
     out('');
     const tm = now(), rate = wgetRate(rate0);

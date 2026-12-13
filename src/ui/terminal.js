@@ -39,11 +39,9 @@ import { sshAuthOpts } from './term-sshkey.js';
 import { fcHostCmd, FC_HOST_HELP, hasFc } from '../engine/fc.js';
 import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
-import { dockerDeliver, imagePorts, imageBase } from '../engine/docker.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
 import { SIM_EPOCH } from '../engine/ops.js';
-import { parseCurl, parseUrl, httpReply, containerReply, ctrSpeaks, headLines, serverSoft, httpDate, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS } from './term-curl.js';
-import { FG_CATS } from '../engine/utm.js';
+import { parseCurl, parseUrl, replyFor, loopServe, loopWhy, serverFor, absLocation, ctrSpeaks, headLines, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS } from './term-curl.js';
 import { ipMtu, jumboCapable } from '../engine/mtu.js';
 
 // ── 電腦與伺服器都是 Linux（終端機是 bash）──
@@ -883,7 +881,10 @@ export function buildTerminal(ctx, body) {
       const co = curlOpts(args);
       if ((await xfer.ftpget.curl(co.rest, line, co, curlFail)) === false) return stop();
     } else if (c === 'wget') {
-      if ((await xfer.ftpget.wget(args, line)) === false) return stop();
+      // 參數照 bash 切（--header="Accept: text/html"、-U "Mozilla/5.0 …"）
+      const ww = shellWords(line, shVars());
+      if (ww[0] === 'sudo') ww.shift();
+      if ((await xfer.ftpget.wget(ww.slice(1), line)) === false) return stop();
     } else if (c === 'curl' && isApiCurl(line) && /\/(restconf|dna)\b/.test(line)) {
       curlApi(app, dev, line.trim(), print);
       ctx.commit(false);
@@ -2001,38 +2002,27 @@ export function buildTerminal(ctx, body) {
     if (/^(localhost|127\.\d+\.\d+\.\d+|::1)$/i.test(host)) {
       // 自己連自己（loopback）：Docker 發佈的埠（docker-proxy 收下）、或這台自己在聽的服務。
       // localhost 有兩個位址，curl 先試 ::1；docker-proxy 只聽 IPv4（docker ps 上是 0.0.0.0:埠），主機自己的服務兩種都聽
-      const dk = dev.docker ? dockerDeliver(dev, { proto: 'tcp', dport: port, src: 0x7f000001 }, true) : null;
-      const own = !dk && (dev.services || []).find((s) => s.proto === 'tcp' && +s.port === port);
-      const up4 = !!((dk && (dk.ok || dk.reset)) || own), up6 = !!own, v4lo = host === '::1' ? null : host === 'localhost' ? '127.0.0.1' : host;
+      const L = loopServe(dev, port), v4lo = host === '::1' ? null : host === 'localhost' ? '127.0.0.1' : host;
       const lport = () => 32768 + ((port * 7919 + acc.redirs * 131 + (st().clock || 0)) % 28000);
       if (verbose && host === 'localhost') { print(`* Host localhost:${port} was resolved.`, 'dim'); print('* IPv6: ::1', 'dim'); print('* IPv4: 127.0.0.1', 'dim'); }
       let via = null;
       if (host === 'localhost' || host === '::1') {
         if (verbose) print(`*   Trying [::1]:${port}...`, 'dim');
-        if (up6) via = '::1';
+        if (L.up6) via = '::1';
         else if (verbose) print(`* connect to ::1 port ${port} from ::1 port ${lport()} failed: Connection refused`, 'dim');
       }
       if (!via && v4lo) {
         if (verbose) print(`*   Trying ${v4lo}:${port}...`, 'dim');
-        if (up4) via = v4lo;
+        if (L.up4) via = v4lo;
         else if (verbose) print(`* connect to ${v4lo} port ${port} from 127.0.0.1 port ${lport()} failed: Connection refused`, 'dim');
       }
       if (!via) {
         print(`curl: (7) Failed to connect to ${host} port ${port} after 0 ms: Couldn't connect to server`, 'bad');
-        if (dk && host === '::1' && (dk.ok || dk.reset)) print(`  ↳ Connection refused：docker-proxy 只聽 IPv4（docker ps 上是 ${((dk.ctr && dk.ctr.publish.find((p) => p.host === port)) || { hostIp: '0.0.0.0' }).hostIp}:${port}），::1 連不到；改用 127.0.0.1 或 localhost（curl 會再試 IPv4）`, 'hint');
-        else if (dk) print('  ↳ Connection refused（curl 不印原因，加 -v 才看得到）：' + dk.reason, 'hint');
-        else {
-          // 容器裡有程式在聽這個埠，可是沒有發佈到主機：主機的 localhost 上沒有人收
-          const inner = dev.docker && (dev.docker.containers || []).find((c) => c.state === 'running' && imagePorts(c.image).includes(port));
-          print(inner ? `  ↳ Connection refused：容器 ${inner.name}（${imageBase(inner.image)}）在容器裡聽 ${port}，但是沒有發佈到主機（docker ps 的 PORTS 沒有 …:${port}->）。要從主機連就 docker run -p ${port}:${port}`
-            : `  ↳ Connection refused：這台自己沒有程式在聽 TCP/${port}（ss -ltn 看得到在聽哪些埠）`, 'hint');
-        }
+        print(`  ↳ Connection refused${L.dk && !(host === '::1' && L.up4) ? '（curl 不印原因，加 -v 才看得到）' : ''}：${loopWhy(L, port, host)}`, 'hint');
         return done({ remote_ip: host === '::1' ? '::1' : v4lo || '', remote_port: port });
       }
       if (verbose) print(`* Connected to ${host} (${via}) port ${port}`, 'dim');
-      if (dk && dk.reset) x = { kind: 'reset', reason: dk.reason };
-      else if (dk) x = { kind: 'ctr', image: dk.ctr.image, note: `（${dk.text}）` };
-      else { const web = dev.web || {}; x = { kind: 'web', server: web.server, title: web.title || dev.name, name: dev.name, status: web.status, redirect: web.redirect, srv: dev, hsts: !!web.cert }; }
+      x = L.x;
       r = { lo: via };
       res = { ok: true, hops: [] };
     } else {
@@ -2088,13 +2078,8 @@ export function buildTerminal(ctx, body) {
         return done({ remote_ip: shown, remote_port: port });
       }
       if (verbose) print(`* Connected to ${host} (${shown}) port ${port}`, 'dim');
-      const dsrv = st().devices[res.responder];
-      const dk2 = !x && dsrv && dsrv.docker ? dockerDeliver(dsrv, { proto: 'tcp', dport: port, src: r.ip || 0 }) : null;
-      if (dk2 && dk2.ok) x = { kind: 'ctr', image: dk2.ctr.image };
-      if (!x) {
-        const srv = dsrv, web = (srv && srv.web) || {};
-        x = { kind: srv && srv.kind === 'internet' ? 'internet' : 'web', server: web.server, title: web.title || (srv && srv.name) || host, name: (srv && srv.name) || host, status: web.status, redirect: web.redirect, srv, hsts: !!web.cert };
-      }
+      // 回答的是誰：Docker 主機發佈的埠是容器裡的程式，其他是那台的網站
+      if (!x) x = serverFor(st(), res, port, r.ip, host);
     }
     const v6 = r.lo ? r.lo.includes(':') : r.ip6 != null, remoteIp = r.lo || (v6 ? fmtIp6(r.ip6) : fmtIp(r.ip));
     const speaks = x.kind === 'ctr' ? ctrSpeaks(x.image) : 'http';
@@ -2168,14 +2153,7 @@ export function buildTerminal(ctx, body) {
       ...(data != null ? [`Content-Length: ${new TextEncoder().encode(data).length}`, ...(has('Content-Type') ? [] : ['Content-Type: application/x-www-form-urlencoded'])] : [])];
     if (verbose) { req.forEach((l) => print('> ' + l, 'dim')); print('> ', 'dim'); }
     // ── 回應 ──
-    const rep = x.kind === 'block'
-      ? { code: 403, reason: 'Forbidden', headers: [['Content-Type', 'text/html'], ['Connection', 'close']], body: ['<html><body>', '<h1>Web Page Blocked!</h1>', `<p>The page you have requested has been blocked because the URL is categorized as ${FG_CATS[x.cat] || x.cat}.</p>`, '</body></html>'], location: null }
-      : plain443
-        ? (() => { const soft = serverSoft(x), b = ['<html>', '<head><title>400 The plain HTTP request was sent to HTTPS port</title></head>', '<body>', '<center><h1>400 Bad Request</h1></center>', '<center>The plain HTTP request was sent to HTTPS port</center>', `<hr><center>${soft.name}</center>`, '</body>', '</html>'];
-          return { code: 400, reason: 'Bad Request', headers: [['Server', soft.name], ['Date', httpDate(ctx0.now())], ['Content-Type', 'text/html'], ['Content-Length', String(b.reduce((a, l) => a + l.length + 1, 0))], ['Connection', 'close']], body: b, location: null }; })()
-        : x.kind === 'ctr' ? containerReply({ image: x.image, host: shownHost, port, path, https, method, now: ctx0.now() })
-          : x.kind === 'reset' ? { fail: { code: 56, msg: 'Recv failure: Connection reset by peer', v: 'Recv failure: Connection reset by peer', why: x.reason } }
-            : httpReply({ ...x, host: shownHost, port, path, https, method, now: ctx0.now() });
+    const rep = replyFor(x, { host: shownHost, port, path, https, method, now: ctx0.now(), plain443 });
     if (rep.fail) {
       // 連上了、要求也送出去了，可是回來的不是 HTTP（或連線被關掉）
       if (verbose) { print(`* ${rep.fail.v}`, 'dim'); print('* Closing connection', 'dim'); }
@@ -2184,7 +2162,7 @@ export function buildTerminal(ctx, body) {
       return done({ remote_ip: remoteIp, remote_port: port });
     }
     // 轉址的 Location 可以是相對的（Grafana 的 /login）：照目前的網址補成完整的
-    if (rep.location && !/^\w+:\/\//.test(rep.location)) rep.location = `${U.scheme}://${shownHost}${(https ? port !== 443 : port !== 80) ? ':' + port : ''}${rep.location.startsWith('/') ? '' : '/'}${rep.location}`;
+    if (rep.location) rep.location = absLocation(rep.location, U);
     const bytes = rep.body.reduce((a, l) => a + new TextEncoder().encode(l).length + 1, 0), heads = headLines(rep);
     const hops = (res.hops || []).length, rtt = 0.0003 + 0.00025 * hops;
     const t0 = acc.t + (isName ? 0.0021 : 0.00002), tConn = t0 + rtt, tApp = https ? tConn + 2 * rtt + 0.004 : 0, tPre = (tApp || tConn) + 0.00004, tStart = tPre + rtt + 0.0005;

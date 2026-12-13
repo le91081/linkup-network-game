@@ -94,20 +94,21 @@ export const CLOUD = [
     see: ['port-forward', 'nat'],
   },
   {
-    id: 'http-curl', t: '用 curl 看 HTTP', en: 'HTTP with curl', cat: 'cloud', keys: ['curl', 'curl -I', 'curl -v', 'http_code', '-w %{http_code}'], tags: ['HTTP', 'curl', 'Linux'],
+    id: 'http-curl', t: '用 curl / wget 看 HTTP', en: 'HTTP with curl and wget', cat: 'cloud', keys: ['curl', 'curl -I', 'curl -v', 'http_code', '-w %{http_code}', 'wget'], tags: ['HTTP', 'curl', 'wget', 'Linux'],
     sum: 'curl 網址 印出伺服器回來的內容本身；-i 在前面加上狀態列與標頭、-I 只要標頭、-v 連線的過程與送出去的要求都看得到（印在 stderr）。',
     body: [
       '狀態碼：2xx 成功；3xx 要你改去別的網址（看 Location 標頭，curl 預設不跟，-L 才跟）；4xx 是要求的問題（404 沒有這一頁、405 不收這個方法）；5xx 是伺服器自己壞了。',
       '4xx / 5xx 對 curl 來說也是「收到回應了」：錯誤頁照樣印、結束狀態是 0。腳本裡要判斷成功就加 -f（變成 22），或用 -s -o /dev/null -w "%{http_code}\\n" 只拿狀態碼（連不上是 000）。',
       '負載平衡器後面有一台壞掉的時候，要多連幾次才會碰到它：Round Robin 每一條新的連線換下一台。',
       '同一台機器 curl localhost：名稱有 ::1 與 127.0.0.1 兩個位址，curl 先試 IPv6。Docker 發佈的埠由 docker-proxy 收下，再轉給容器裡的程式 —— 回答的是容器裡的那個程式。',
+      'wget 是「下載」：內容存成檔案（-O - 才印出來），轉址自己跟過去；錯誤的狀態碼不存檔，印 ERROR 404 並以 8 結束。curl 是「看」：預設印在螢幕上、不跟轉址、錯誤頁照印。',
     ],
     pit: [
       '畫面上印出錯誤頁不代表 curl 失敗：echo $? 還是 0。',
       '接在管線裡或存成檔案（-o）時，stderr 多一張進度表；-s 連它和錯誤訊息一起關掉，-sS 只關進度表。',
       '連資料庫的埠（3306、5432、6379）拿不到網頁：它們不講 HTTP，curl 說 Received HTTP/0.9 或 Empty reply from server。',
     ],
-    cmd: [{ v: 'Linux', c: ['curl -I https://www.example.com', 'curl -s -o /dev/null -w "%{http_code}\\n" http://10.0.20.100', 'curl -v -o /dev/null http://www.example.com', 'curl -L http://intranet.corp.local'] }],
+    cmd: [{ v: 'Linux', c: ['curl -I https://www.example.com', 'curl -s -o /dev/null -w "%{http_code}\\n" http://10.0.20.100', 'curl -v -o /dev/null http://www.example.com', 'curl -L http://intranet.corp.local', 'wget -qO- http://www.example.com | grep title', 'wget -S --spider http://www.example.com'] }],
     see: ['lb', 'pki', 'docker', 'linux-pipe'],
   },
   {

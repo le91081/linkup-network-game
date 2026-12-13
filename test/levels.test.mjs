@@ -14565,5 +14565,27 @@ console.log('\ncurl 照 curl 8.5：選項、網址、伺服器的回應、-w、�
   seq.push(hit(), hit(), hit());
   ok(new Set(seq.slice(0, 3)).size === 3 && seq.slice(3).join() === seq.slice(0, 3).join(), `Round Robin：連三次三台輪一遍，重新計算路由、內部檢查之後照樣接下去（${seq.join(' → ')}）`);
 }
+console.log('\nwget 照 GNU Wget 1.21.4：選項的寫法與錯誤、存成什麼檔名、憑證驗證不過的原因');
+{
+  const W = await import('../src/ui/term-wget.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  let p = W.parseWget(['-qO-', 'http://a/']);
+  ok(p.o.quiet && p.o.out === '-' && p.urls.join() === 'http://a/' && !p.err.length, '-qO-：短選項合在一起，O 的值接在後面');
+  p = W.parseWget(['-q', '-O', 'x.html', '--header=Accept: text/html', '--header', 'X-A: 1', '--max-redirect=3', '-S', '--spider', 'a']);
+  ok(p.o.out === 'x.html' && p.o.headers.length === 2 && p.o.maxRedirect === '3' && p.o.serverResponse && p.o.spider, '長選項的值用 = 或分開寫都可以；--header 可以好幾個');
+  ok(W.parseWget(['-nv', 'a']).o.noVerbose && W.parseWget(['--no-check-certificate', 'a']).o.insecure, '-nv 是一個選項（不是 -n -v）、--no-check-certificate');
+  ok(W.parseWget(['--bogus', 'a']).err[0] === "wget: unrecognized option '--bogus'" && W.parseWget(['-z', 'a']).err[0] === "wget: invalid option -- 'z'" &&
+    W.parseWget(['-O']).err[0] === "wget: option requires an argument -- 'O'" && W.parseWget(['--header']).err[0] === "wget: option '--header' requires an argument" &&
+    W.parseWget([]).err.join('|') === ['wget: missing URL', ...W.WGET_USAGE].join('|'), '不認得的選項、缺值、沒有網址：照 wget 的錯誤訊息，後面接 Usage');
+  ok(W.parseWget(['--tries=abc', 'a']).err[0] === 'wget: --tries: Invalid number ‘abc’.' && W.parseWget(['--spider=1', 'a']).err[0] === "wget: option '--spider' doesn't allow an argument", '數字選項不是數字、不收值的選項給了值');
+  ok(W.parseWget(['-r', '-k', 'a']).skipped.join() === '-r,-k' && !W.parseWget(['-V']).err.length, '認得、沒有做的選項（-r、-k）列在 skipped；-V 不用網址');
+  ok(W.wgetName('/') === 'index.html' && W.wgetName('/pub/a.iso') === 'a.iso' && W.wgetName('/login') === 'login' && W.wgetName('/x.php?id=3') === 'x.php?id=3' && W.wgetName('/?a=1') === 'index.html?a=1',
+    '檔名：網址最後一段，空的是 index.html，查詢字串也算在檔名裡');
+  ok(W.wgetCertWhy('SSL certificate problem: certificate has expired') === 'Issued certificate has expired.' && W.wgetCertWhy('SSL certificate problem: self-signed certificate') === 'Self-signed certificate encountered.' &&
+    W.wgetCertWhy('SSL certificate problem: unable to get local issuer certificate') === "Unable to locally verify the issuer's authority." && W.wgetCertWhy('SSL certificate problem: certificate is not yet valid') === 'Issued certificate not yet valid.',
+    '憑證驗證不過的原因：照 wget（openssl.c）的那一句');
+  const C = await import('../src/ui/term-curl.js');
+  ok(C.containerReply({ image: 'redis', path: '/', now: 0 }).fail.h09.size === 50 && C.containerReply({ image: 'mysql', path: '/', now: 0 }).fail.h09.size === 115, '資料庫送來的位元組（wget 當成 HTTP/0.9 照存）');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
