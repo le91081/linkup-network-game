@@ -2757,3 +2757,43 @@ test('seq 與 tr（coreutils 9.4）：for i in $(seq 11 13) 掃主機、-w / -s 
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', 'seq 與 tr')).toEqual([]);
 });
+
+test('bash 的算術（expr.c）：for (( )) 掃主機、((ok++)) 數幾台通、$(( )) 從左到右展開、除以 0 放棄整行、(( )) 與 let 的結束狀態、for (( )) 的語法錯誤', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'for ((h=11; h<=13; h++)); do curl -s -o /dev/null -w "web-0$((h-10)) %{http_code}\\n" http://10.0.20.$h/; done');
+  for (let k = 0; k < 30 && (await lines.filter({ hasText: /^web-0[1-3] [25]00$/ }).count()) < 3; k++) { await tick(page, 1); await page.waitForTimeout(80); }
+  await expect(lines.filter({ hasText: /^web-0[12] 200$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^web-03 500$/ })).toHaveCount(1);
+  await typeCmd(page, 'ok=0; for h in 11 12 13; do ping -c 1 -W 1 10.0.20.$h > /dev/null && ((ok++)); done; echo "$ok/3 up"');
+  for (let k = 0; k < 30 && (await lines.filter({ hasText: /^3\/3 up$/ }).count()) < 1; k++) { await tick(page, 1); await page.waitForTimeout(80); }
+  await expect(lines.filter({ hasText: /^3\/3 up$/ })).toHaveCount(1);
+  // bash 從左到右展開：$((x++)) 後面的 $x 已經加過了
+  await typeCmd(page, 'clear', 'x=5; echo $((x*2)) $((x++)) $x $((++x))', 'echo $((2**63)) $((0x1f + 2#101)) $((7 / 2))');
+  await expect(lines.filter({ hasText: /^10 5 6 7$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^-9223372036854775808 36 3$/ })).toHaveCount(1);
+  // $(( )) 算錯是展開的錯誤：整行都不做了，$? 是 1；(( )) 算錯只是那個指令失敗
+  await typeCmd(page, 'clear', 'echo $((1/0)); echo after1', 'echo "status=$?"', '((1/0)); echo "after2 $?"');
+  await expect(lines.filter({ hasText: 'bash: 1/0: division by 0 (error token is "0")' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^after1$/ })).toHaveCount(0);
+  await expect(lines.filter({ hasText: /^status=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'bash: ((: 1/0: division by 0 (error token is "0")' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^after2 1$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', '(( 3 > 2 )) && echo yes; (( 0 )) || echo "zero $?"', 'let a=3*4 b=a+1; echo "$a $b $?"', 'let x = 1', 'echo $((1.5))');
+  await expect(lines.filter({ hasText: /^yes$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^zero 1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^12 13 0$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'bash: let: =: syntax error: operand expected (error token is "=")' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: 'bash: 1.5: syntax error: invalid arithmetic operator (error token is ".5")' })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'for ((i=0; i<3)); do echo; done', 'echo "rc=$?"', 'for ((k=0; k<10; k++)); do (( k % 2 )) && continue; (( k > 6 )) && break; echo "k=$k"; done');
+  await expect(lines.filter({ hasText: 'bash: syntax error: arithmetic expression required' })).toHaveCount(1);
+  await expect(lines.filter({ hasText: "bash: syntax error: `((i=0; i<3))'" })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=2$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^k=[0246]$/ })).toHaveCount(4);
+  await expect(lines.filter({ hasText: /^k=8$/ })).toHaveCount(0);
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', 'bash 的算術')).toEqual([]);
+});

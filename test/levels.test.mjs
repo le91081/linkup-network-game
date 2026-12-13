@@ -15004,5 +15004,49 @@ console.log('\nseq 與 tr（coreutils 9.4）、沒有換行結尾的輸出');
   { const logs = [{ t: '1,2,', c: 'pre nonl' }]; logPush(logs, 'user@pc:~$ ls', 'cmd'); logPush(logs, 'x', 'pre'); ok(J(logs) === J([{ t: '1,2,user@pc:~$ ls', c: 'cmd' }, { t: 'x', c: 'pre' }]), '終端機：下一個輸出接在沒有換行的那一行後面（提示字元也是）'); }
   ok(C.writeOut('%{http_code}', { code: 200 }).open === true && C.writeOut('%{http_code}\\n', { code: 200 }).open === false, 'curl -w 的格式最後沒有 \\n：那一行沒有換行');
 }
+console.log('\nbash 的算術（expr.c）：$(( ))、(( ))、let、for (( ; ; ))');
+{
+  const { arithEval, letCmd, arithExpand, isArithSub, arithFor } = await import('../src/ui/term-arith.js');
+  const { parseLoop, arithCmdOf, shTokens, varRefs, substSpans } = await import('../src/ui/term-loop.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify;
+  const vars = {};
+  const env = { get: (n) => vars[n], set: (n, v) => { vars[n] = v; }, name: '' };
+  const A = (e, nm = '') => { const r = arithEval(e, { ...env, name: nm }); return r.ok ? String(r.value) : r.err; };
+  ok(A('1+2*3') === '7' && A('(1+2)*3') === '9' && A('2**3**2') === '512' && A('-2**2') === '4' && A('-7/2') === '-3' && A('-7%3') === '-1' && A('1, 2, 3') === '3'
+    && A('5 > 3 && 2 < 1') === '0' && A('!0') === '1' && A('~0') === '-1' && A('0 ? 2 : 3') === '3', '優先順序與結合：** 右結合、一元的 - 比 ** 先、除法往 0 截斷、逗號取最後一個');
+  ok(A('1<<63') === '-9223372036854775808' && A('1<<64') === '1' && A('9223372036854775807+1') === '-9223372036854775808'
+    && A('-9223372036854775808/-1') === '-9223372036854775808' && A('-9223372036854775808%-1') === '0', 'intmax_t：64 位元溢位繞回、位移次數只看低 6 位元、INTMAX_MIN / -1');
+  ok(A('0x1f') === '31' && A('017') === '15' && A('2#1010') === '10' && A('16#ff') === '255' && A('64#@') === '62' && A('36#Z') === '35' && A('37#A') === '36'
+    && A('08') === 'bash: 08: value too great for base (error token is "08")' && A('65#1') === 'bash: 65#1: invalid arithmetic base (error token is "65#1")'
+    && A('2#') === 'bash: 2#: invalid integer constant (error token is "2#")', '數字：0 開頭八進位、0x、底數#數字（大於 36 的底數大寫字母是 36 起算）');
+  ok(A('x = 5') === '5' && vars.x === '5' && A('x += 3') === '8' && A('x *= 2') === '16' && A('x++') === '16' && vars.x === '17' && A('++x') === '18' && A('x--') === '18' && A('--x') === '16'
+    && A('a = b = 3') === '3' && vars.a === '3' && vars.b === '3', '設定與 ++ / --：存回去的是十進位的字串');
+  vars.y = '1+2'; vars.z = '';
+  ok(A('y*2') === '6' && A('z+1') === '1' && A('nope + 4') === '4' && A('') === '0' && A('   ') === '0', '變數的值也是一個式子（y="1+2"）；沒有設定、空的是 0');
+  vars.r = 'r';
+  ok(A('r') === 'bash: r: expression recursion level exceeded (error token is "r")' && A('0 && 1/0') === '0' && A('1 || 1/0') === '1' && A('0 ? 1/0 : 5') === '5', '遞迴 1024 層的上限；&& || ?: 沒算的那一邊不會出錯');
+  ok(A('1/0') === 'bash: 1/0: division by 0 (error token is "0")' && A(' 10 / 0 ') === 'bash: 10 / 0 : division by 0 (error token is "0 ")' && A('1/0', '((') === 'bash: ((: 1/0: division by 0 (error token is "0")'
+    && A('1 +') === 'bash: 1 +: syntax error: operand expected (error token is "+")' && A('1.5') === 'bash: 1.5: syntax error: invalid arithmetic operator (error token is ".5")'
+    && A('2 3') === 'bash: 2 3: syntax error in expression (error token is "3")' && A('1=2') === 'bash: 1=2: attempted assignment to non-variable (error token is "=2")'
+    && A('(1+2') === "bash: (1+2: missing `)' (error token is \"2\")" && A('2**-1') === 'bash: 2**-1: exponent less than 0 (error token is "1")'
+    && A('1 ? 2') === "bash: 1 ? 2: `:' expected for conditional expression (error token is \"2\")" && A('x++ = 7') === 'bash: x++ = 7: attempted assignment to non-variable (error token is "= 7")',
+  '錯誤訊息照 evalerror：名稱、去掉開頭空白的式子、error token 是最後讀到的記號開始的剩下部分');
+  ok(J(letCmd(['n=3', 'n*2'], env)) === J({ code: 0, err: null }) && J(letCmd(['0'], env)) === J({ code: 1, err: null }) && J(letCmd([], env)) === J({ code: 1, err: 'bash: let: expression expected' })
+    && J(letCmd(['5/0', 'n=9'], env)) === J({ code: 1, err: 'bash: let: 5/0: division by 0 (error token is "0")' }) && vars.n === '3', 'let：最後一個是 0 的話結束狀態 1，第一個錯誤就停');
+  ok(arithExpand('"$a" + $b + ${c}', { a: '1', b: '2', c: '3' }) === '1 + 2 + 3' && arithExpand("'1' + 2", {}) === "'1' + 2" && arithExpand('\\$a', { a: '1' }) === '$a'
+    && isArithSub('(1+2)') && !isArithSub('(echo a); (echo b)') && !isArithSub(' (1)'), '式子照雙引號的規則展開（雙引號拿掉、單引號留著）；$( (a); (b) ) 不是算術');
+  ok(J(arithFor(' i=0; i<3; i++ ')) === J({ init: 'i=0', test: 'i<3', step: 'i++ ' }) && J(arithFor(' ; ; ')) === J({ init: '1', test: '1', step: '1' })
+    && J(arithFor('i=0; i<3')) === J({ perr: ['syntax error: arithmetic expression required', "syntax error: `((i=0; i<3))'"] })
+    && J(arithFor('a;b;c;')) === J({ perr: ["syntax error: `;' unexpected", "syntax error: `((a;b;c;))'"] }), 'for (( )) 照 ; 切成三段：空的是 1，不是三段的兩行錯誤');
+  ok(J(parseLoop('for ((i=0; i<3; i++)); do echo $i; done')) === J({ kind: 'for', arith: { init: 'i=0', test: 'i<3', step: 'i++' }, body: 'echo $i' })
+    && J(parseLoop('for((i=0;i<3;i++)) do echo; done').arith) === J({ init: 'i=0', test: 'i<3', step: 'i++' }) && parseLoop('for ((i=0; i<3; i++))').open
+    && parseLoop('for ((i=0; i<3; i++)); echo; done').bad === 'echo' && J(parseLoop('while (( i < 3 )); do (( i++ )); done')) === J({ kind: 'while', cond: '(( i < 3 ))', body: '(( i++ ))' }),
+  'for (( ; ; )) 的語法（保留字後面可以直接接 ((、)) 後面可以不加 ;）');
+  ok(J(arithCmdOf('(( x = 1 + 2 ))')) === J({ expr: ' x = 1 + 2 ', open: false, rest: '' }) && arithCmdOf('((1+2)').open && arithCmdOf('((echo a); (echo b))') === null && arithCmdOf('echo ((1))') === null
+    && J(shTokens('((a && b)) && echo').map((t) => t.w ?? t.op)) === J(['((a && b))', '&&', 'echo']), '(( )) 是一個記號：裡面的 && ; 不會被切開；第二個 ( 對應的 ) 後面要緊接著 )');
+  const line = 'echo $((x++)) $x "$y" \'$z\' \\$w ${v}';
+  ok(J(varRefs(line, substSpans(line)).map((r) => r.name)) === J(['x', 'y', 'v']), '有算術展開的一行：照從左到右的順序取值的 $X（單引號裡、\\ 跳脫的、$(( )) 裡面的不算）');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

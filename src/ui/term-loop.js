@@ -1,7 +1,9 @@
 // 主機 bash 的大括號展開與迴圈（照 bash 5.2）：{a,b}、{1..5}、{01..10}、{a..e}、{1..10..3}；
 // for NAME in WORDS; do LIST; done、for NAME; do …（沒有 in：位置參數，互動的 shell 是空的）、while / until LIST; do LIST; done、
 // if LIST; then LIST; [elif LIST; then LIST;]… [else LIST;] fi、! 指令（結束狀態反過來）、break / continue [N]。
-// 這裡只有字串的處理（切開、檢查語法）；執行在 ui/terminal.js 的 runList
+// 這裡只有字串的處理（切開、檢查語法）；執行在 ui/terminal.js 的 runList。
+// 算術：(( 式子 )) 與 for (( 初始; 條件; 每一圈 ))（式子在 ui/term-arith.js 算）
+import { arithFor } from './term-arith.js';
 
 const META = /[\s|&;<>()]/;
 
@@ -47,6 +49,27 @@ export function substSpans(s) {
     const inner = tick ? s.slice(k + 1, close ? e : e + 1).replace(/\\([`$\\])/g, (m, c) => c) : s.slice(k + 2, close ? e : e + 1);
     out.push({ at: k, end: e + 1, inner, arith: !tick && s[k + 2] === '(', open: !close });
     k = e;
+  }
+  return out;
+}
+/**
+ * 一行裡的 $名稱、${名稱}、$?（單引號裡、\ 跳脫的、spans 裡面的不算）：[{ at, end, name }]。
+ * 有算術展開的時候照順序先取值（bash 從左到右展開：echo $((x++)) $x 的 $x 是加過的值）
+ */
+export function varRefs(s, spans = []) {
+  const out = [];
+  let q = '', si = 0;
+  for (let k = 0; k < s.length; k++) {
+    while (si < spans.length && spans[si].end <= k) si++;
+    if (si < spans.length && k >= spans[si].at) { k = spans[si].end - 1; continue; }
+    const ch = s[k];
+    if (q === "'") { if (ch === "'") q = ''; continue; }
+    if (ch === '\\') { k++; continue; }
+    if (q === '"' && ch === '"') { q = ''; continue; }
+    if (!q && (ch === "'" || ch === '"')) { q = ch; continue; }
+    if (ch !== '$') continue;
+    const m = s.slice(k + 1).match(/^(?:\{(\w+|\?)\}|(\w+|\?))/);
+    if (m) { out.push({ at: k, end: k + 1 + m[0].length, name: m[1] || m[2] }); k += m[0].length; }
   }
   return out;
 }
@@ -169,8 +192,29 @@ export function braceLine(text) {
   return out;
 }
 
+/** 後面可以直接接 (( 的保留字 */
+const DPAREN_AFTER = new Set(['for', 'while', 'until', 'if', 'elif', 'then', 'do', 'else', '!']);
 /**
- * 切成一個一個的字與運算子（引號、\ 照原樣）：[{ w（字）| op（; && || | & 換行）, at（開始的位置）, end }]
+ * s[k] 開始的 ((：parse.y 的 parse_arith_cmd —— 讀到第二個 ( 對應的 )，緊接著還要一個 )。回傳 { end（不含）, open（還沒打完） }；
+ * 不是 ((…)) 的話（( (a); (b) ) 這種巢狀的子 shell）回傳 null
+ */
+function dparenEnd(s, k) {
+  const e = matchParen(s, k + 1);
+  if (e < 0 || e + 1 >= s.length) return { end: s.length, open: true };
+  return s[e + 1] === ')' ? { end: e + 2, open: false } : null;
+}
+/**
+ * 這個指令是不是 (( 式子 ))：回傳 { expr（兩層括號裡面的）, open, rest（)) 後面還有的東西）, next（)) 後面的第一個記號） }，不是的話 null
+ */
+export function arithCmdOf(text) {
+  const s = String(text ?? ''), toks = shTokens(s), t = toks[0];
+  if (!t || !t.arith) return null;
+  return { expr: t.open ? s.slice(t.at + 2) : t.w.slice(2, -2), open: t.open, rest: s.slice(t.end).trim(), next: toks[1] };
+}
+
+/**
+ * 切成一個一個的字與運算子（引號、\ 照原樣）：[{ w（字）| op（; && || | & 換行）, at（開始的位置）, end }]；
+ * 指令開頭的 ((…)) 是一個字（arith: true）
  */
 export function shTokens(line) {
   const s = String(line ?? ''), out = [];
@@ -181,8 +225,12 @@ export function shTokens(line) {
     const two = s.slice(k, k + 2);
     if (two === '&&' || two === '||' || two === ';;') { out.push({ op: two, at: k, end: k + 2 }); k += 2; continue; }
     if (ch === ';' || ch === '|' || ch === '&' || ch === '\n') { out.push({ op: ch, at: k, end: k + 1 }); k++; continue; }
+    const dp = ch === '(' && s[k + 1] === '(' ? dparenEnd(s, k) : null;
+    if (dp) { out.push({ w: s.slice(k, dp.end), at: k, end: dp.end, arith: true, open: dp.open }); k = dp.end; continue; }
     let e = k;
     while (e < s.length && !/[\s|&;]/.test(s[e])) {
+      // for((i=0; …))、while((…))、if((…))：保留字後面直接接 ((
+      if (s[e] === '(' && s[e + 1] === '(' && DPAREN_AFTER.has(s.slice(k, e))) break;
       { const c = subEnd(s, e); if (c >= 0) { e = c + 1; continue; } }
       if (s[e] === '\\') { e += 2; continue; }
       if (s[e] === "'" || s[e] === '"') { const c = closeQuote(s, e); e = c < 0 ? s.length : c + 1; continue; }
@@ -287,7 +335,21 @@ export function parseLoop(text) {
   const kind = toks[0].w;
   let i = 1, end = -1;
   const out = { kind };
-  if (kind === 'for') {
+  if (kind === 'for' && toks[i] && toks[i].arith) {
+    // for (( 初始; 條件; 每一圈 )) [;] do … done：三段不對的錯誤（make_arith_for_command）在整個迴圈讀完以後才說
+    const n = toks[i];
+    if (n.open) return { open: true };
+    const a = arithFor(n.w.slice(2, -2));
+    i++;
+    if (toks[i] && (toks[i].op === ';' || toks[i].op === '\n')) i++;
+    while (toks[i] && toks[i].op === '\n') i++;
+    if (i >= toks.length) return { open: true };
+    if (toks[i].w !== 'do') return { bad: tokText(toks[i]) };
+    const b = take(i + 1, new Set(['done']));
+    if (b.err) return b.err;
+    if (a.perr) return { perr: a.perr };
+    out.arith = a; out.body = b.text; end = b.at;
+  } else if (kind === 'for') {
     const n = toks[i];
     if (!n || n.op != null) return { bad: tokText(n) };
     out.name = n.w; i++;

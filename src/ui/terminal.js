@@ -30,8 +30,9 @@ import { iperfReport, IPERF_PORT, IPERF_MAX_TIME } from '../engine/iperf.js';
 import { rttSamples } from '../engine/latency.js';
 import { addrText, gaiText, nextNote, sshFam, sshRemote } from './term-addrs.js';
 import { FILTER_PROGS, PIPE_PROGS, exitOf, logPush, parseSleep, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, runChain, shellWords, splitPipeline } from './term-pipe.js';
-import { braceLine, splitTop, parseLoop, loopCtl, isCompound, strayWord, substSpans } from './term-loop.js';
+import { arithCmdOf, braceLine, splitTop, parseLoop, loopCtl, isCompound, strayWord, substSpans, varRefs } from './term-loop.js';
 import { testCmd } from './term-test.js';
+import { arithEval, arithExpand, isArithSub, letCmd } from './term-arith.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -104,6 +105,7 @@ const HELP = [
   '  指令 > 檔名 / >> 檔名    輸出存成檔案（2>/dev/null 丟掉錯誤訊息、2>&1 錯誤訊息也一起）；echo、history',
   '  a; b · a && b · a || b  指令串：照順序做 / 前一個成功才做 / 失敗才做；echo $? 看上一個指令的結束狀態',
   '  for h in 10.0.20.{11..13}; do ping -c 1 -W 1 $h; done   迴圈（while / until、if … then … fi、[ "$X" = up ] 比較、x=$(指令) 把輸出放進變數）',
+  '  echo $((2**10)) · (( i++ )) · let "x = x * 2" · for ((i=1; i<=3; i++)); do …; done   整數算術（64 位元；(( )) 的值是 0 的話結束狀態 1）',
   '  seq 1 5 · seq -w 01 10   印一串數字（-s 分隔字元、-f \'node%02g\' 格式）；tr a-z A-Z 換字、tr -d 刪字、tr -s \' \' 壓掉重複（接在管線後面）',
   '  sleep <秒>              等一下再做下一個（sleep 3; curl …；1.5、2m 也可以）：照模擬時間數，Ctrl+C 停止',
   '  clear                   清除畫面',
@@ -560,7 +562,17 @@ export function buildTerminal(ctx, body) {
   /** 指令替換的結果（這一行用到的）：$( … ) 換成 ${__csN}，展開的規則跟變數一樣（引號外面照空白切開、引號裡原樣） */
   const csVars = {};
   let csSeq = 0, csLast = null;
-  const shVars = () => ({ ...bashOf().vars, ...csVars, PWD: pwd(), '?': (app.lastStatus || {})[dev.id] || 0 });
+  /** $RANDOM：每次取值都是新的 0 到 32767（bash 的 15 位元亂數） */
+  const rand15 = () => String(Math.floor(Math.random() * 32768));
+  const shVars = () => ({ ...bashOf().vars, ...csVars, PWD: pwd(), '?': (app.lastStatus || {})[dev.id] || 0, RANDOM: rand15() });
+  /** 算術（ui/term-arith.js）的變數：讀 shell 的變數、寫回去（十進位的字串）；varTick 記變數真的變了幾次（迴圈的空轉檢查） */
+  let varTick = 0;
+  const arithEnv = (name) => ({
+    name,
+    get: (n) => { const v = bashOf().vars; return n === 'RANDOM' ? rand15() : Object.hasOwn(v, n) ? v[n] : Object.hasOwn(csVars, n) ? csVars[n] : n === 'PWD' ? pwd() : undefined; },
+    set: (n, x) => { const v = bashOf().vars; if (v[n] !== x) varTick++; v[n] = x; },
+    noArray: () => { if (!app.arrayTold) { app.arrayTold = true; print('  ↳ 這個模擬的 bash 沒有陣列：a[0] 就是 a，其他的元素（a[1]=5）設定了也不會留著', 'hint'); } },
+  });
   /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc/resolv.conf、/etc/hostname、/etc/os-release */
   const readFile = (name) => (/^\/etc\/(resolv\.conf|os-release|hostname)$/.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
   const pipeEnv = () => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a) });
@@ -599,11 +611,18 @@ export function buildTerminal(ctx, body) {
       const t = parts[k].text.replace(/^!\s+/, '');
       const stray = strayWord(t);
       if (stray) return { bad: stray };
+      const ac = arithCmdOf(t);
+      if (ac) {
+        // (( 式子 ))：後面只能接 ; && || 這些（重新導向、| 這個模擬沒有做）
+        if (ac.open) return { open: true, arith: true };
+        if (ac.rest) return ac.next && ac.next.w != null && !/^\d*[<>]/.test(ac.next.w) ? { bad: ac.next.w } : { trail: ac.rest, arith: true };
+        continue;
+      }
       if (isCompound(t)) {
         const p = parseLoop(t);
-        if (p.bad || p.open || p.badName || p.trail) return p;
+        if (p.bad || p.open || p.badName || p.trail || p.perr) return p;
         const subs = p.kind === 'if' ? [...p.arms.flatMap((a) => [a.cond, a.body]), p.els] : [p.cond, p.body];
-        for (const sub of subs) if (sub != null) { const r = listCheck(sub); if (r.bad || r.open || r.badName || r.trail) return r; }
+        for (const sub of subs) if (sub != null) { const r = listCheck(sub); if (r.bad || r.open || r.badName || r.trail || r.perr) return r; }
         continue;
       }
       if (isEcnSysfs(t)) continue;
@@ -623,14 +642,16 @@ export function buildTerminal(ctx, body) {
     const text = braceLine(line), chk = listCheck(text);
     if (chk.bad) { print(`bash: syntax error near unexpected token \`${chk.bad}'`, 'bad'); setLast(2); return false; }
     if (chk.badName) { print(`bash: \`${chk.badName}': not a valid identifier`, 'bad'); setLast(1); return false; }
+    // for (( )) 不是剛好三段（make_arith_for_command 的 parser_error）
+    if (chk.perr) { chk.perr.forEach((l) => print(`bash: ${l}`, 'bad')); setLast(2); return false; }
     if (chk.open) {
       print('>', 'dim');
-      print(chk.sub ? '  ↳ 少了 ) 或 `：真的 bash 會出現「>」等你把指令替換打完。這個模擬要一次打完整行（例如 echo "$(hostname)"）' : chk.list ? '  ↳ 最後是 && 或 ||：真的 bash 會出現「>」等你把下一個指令打完。這個模擬要一次打完整行（例如 ping -c 1 10.0.0.1 && echo ok）'
+      print(chk.arith ? '  ↳ (( 還沒打完（少了 ))）：真的 bash 會出現「>」等你打下一行。這個模擬要一次打完整行（例如 (( i++ ))、(( x > 3 )) && echo big）' : chk.sub ? '  ↳ 少了 ) 或 `：真的 bash 會出現「>」等你把指令替換打完。這個模擬要一次打完整行（例如 echo "$(hostname)"）' : chk.list ? '  ↳ 最後是 && 或 ||：真的 bash 會出現「>」等你把下一個指令打完。這個模擬要一次打完整行（例如 ping -c 1 10.0.0.1 && echo ok）'
         : '  ↳ 還沒打完（少了 do / done、then / fi）：真的 bash 會出現「>」等你打下一行。這個模擬要一行打完，中間用 ; 隔開（for i in 1 2 3; do echo $i; done、if ping -c 1 10.0.0.1; then echo up; fi）', 'hint');
       return undefined;
     }
     if (chk.trail) {
-      print(`  ↳ done / fi 後面接「${chk.trail}」（整個迴圈的輸出進管線或檔案）這個模擬沒有做：把 | 或 > 放進迴圈裡面（for i in 1 2; do ping -c 1 10.0.0.$i | grep ttl; done）`, 'hint');
+      print(chk.arith ? `  ↳ (( )) 後面接「${chk.trail}」這個模擬沒有做：(( )) 用來算數字、看結束狀態（(( x > 3 )) && echo big）` : `  ↳ done / fi 後面接「${chk.trail}」（整個迴圈的輸出進管線或檔案）這個模擬沒有做：把 | 或 > 放進迴圈裡面（for i in 1 2; do ping -c 1 10.0.0.$i | grep ttl; done）`, 'hint');
       setLast(1);
       return false;
     }
@@ -653,7 +674,13 @@ export function buildTerminal(ctx, body) {
       const neg = /^!(\s+|$)/.exec(p.text), t = neg ? p.text.slice(neg[0].length) : p.text;
       let res;
       if (neg && !t) res = { code: 0 };
-      else if (isCompound(t)) {
+      else if (arithCmdOf(t)) {
+        // (( 式子 ))（execute_arith_command）：算錯了只是這個指令失敗（結束狀態 1），後面的照做；值是 0 也是 1
+        const r = await arithRun(arithCmdOf(t).expr, seq, '((');
+        if (r.stop) { if (r.stop === 'intr') setLast(r.code); return { code: r.code ?? 1, stop: r.stop }; }
+        res = { code: r.ok && r.value !== 0n ? 0 : 1 };
+        setLast(res.code);
+      } else if (isCompound(t)) {
         const c = parseLoop(t);
         res = c.kind === 'if' ? await runIf(c, seq, loops, collect) : await runLoop(c, seq, loops + 1, collect);
         if (res.stop) { if (res.stop === 'intr') setLast(res.code); return res; }
@@ -671,6 +698,7 @@ export function buildTerminal(ctx, body) {
         }
         res = await runOne(t, more, seq, collect);
         if (res.abort) return { code: 1, stop: 'abort' };
+        if (res.fatal) return { code: res.code, stop: 'fatal' };
         if (res.intr) return { code: res.code, stop: 'intr' };
         if (res.sig && loops && !app.loopSigTold) {
           app.loopSigTold = true;
@@ -693,6 +721,8 @@ export function buildTerminal(ctx, body) {
   }
   /** 模擬時間沒有前進的話，while / until 最多轉這麼多圈（真的 bash 會一直轉到 Ctrl+C） */
   const SPIN_MAX = 1000;
+  /** 變數一直在變、模擬時間卻沒有前進（while true; do ((i++)); done）：最多轉這麼久（毫秒，真的時間；純算術一圈大約 0.1 ms） */
+  const IDLE_MS = 3000;
   /**
    * for / while / until：for 的字照 bash 展開（$X 照空白切開）、每一圈設定變數（shell 的變數，迴圈結束後留著最後一個值）；
    * break N / continue N 往外傳；結束狀態是最後一次做的指令的，一圈都沒做是 0
@@ -700,18 +730,20 @@ export function buildTerminal(ctx, body) {
   async function runLoop(c, seq, loops, collect) {
     const runs = (app.loopRun ||= {}), own = !runs[dev.id];
     if (own) { runs[dev.id] = seq; loopHints = new Set(); }
-    let status = 0, spins = 0, n = 0, clock = st().clock || 0;
+    let status = 0, spins = 0, n = 0, clock = st().clock || 0, vt = varTick, idle = 0, idleT = performance.now();
     // 每一圈結束：畫面有機會更新、Ctrl+C 有機會進來；另外打了指令就不做了
     const step = async () => {
       n++;
-      if ((st().clock || 0) !== clock) { clock = st().clock || 0; spins = 0; } else spins++;
+      // 變數變了（(( i++ ))、x=$((x+1))）也算有進展；只是變數在變的話最多轉 IDLE_MS
+      if ((st().clock || 0) !== clock) { clock = st().clock || 0; spins = 0; idle = 0; idleT = performance.now(); } else { idle++; if (varTick !== vt) { vt = varTick; spins = 0; } else spins++; }
       // 讓出去一下（MessageChannel：背景的分頁也不會被拖慢成一秒一次）
       if (n % 20 === 0) { draw(); await new Promise((ok) => { const ch = new MessageChannel(); ch.port1.onmessage = () => { ch.port1.close(); ok(); }; ch.port2.postMessage(0); }); }
       if (app.listSeq[dev.id] !== seq) return { code: 1, stop: 'abort' };
       if (loopIntr(seq)) return { code: 130, stop: 'intr' };
-      if (c.kind !== 'for' && spins >= SPIN_MAX) {
+      if ((c.kind !== 'for' || c.arith) && (spins >= SPIN_MAX || performance.now() - idleT >= IDLE_MS)) {
         print('^C');
-        print(`  ↳ 這個迴圈轉了 ${SPIN_MAX} 圈，模擬時間都沒有前進（裡面沒有 sleep 或 ping 這種要等的指令）：真的 bash 會一直轉到你按 Ctrl+C，這裡先幫你停下來。監看的迴圈通常是 while true; do …; sleep 1; done`, 'hint');
+        print(spins >= SPIN_MAX ? `  ↳ 這個迴圈轉了 ${SPIN_MAX} 圈，模擬時間都沒有前進（裡面沒有 sleep 或 ping 這種要等的指令）：真的 bash 會一直轉到你按 Ctrl+C，這裡先幫你停下來。監看的迴圈通常是 while true; do …; sleep 1; done`
+          : `  ↳ 這個迴圈轉了 ${idle} 圈（${IDLE_MS / 1000} 秒），變數一直在變、模擬時間卻都沒有前進：這個模擬最多轉這麼久就先停下來（真的 bash 會轉到條件不成立，或一直轉到你按 Ctrl+C）`, 'hint');
         return { code: 130, stop: 'intr' };
       }
       return null;
@@ -725,7 +757,27 @@ export function buildTerminal(ctx, body) {
       return 'next';
     };
     try {
-      if (c.kind === 'for') {
+      if (c.arith) {
+        // for (( 初始; 條件; 每一圈 ))（execute_arith_for_command）：初始算錯是 1、不做；條件、每一圈算錯也是 1；continue 照樣做「每一圈」
+        const ev = (e) => arithRun(e, seq, '((');
+        let r = await ev(c.arith.init);
+        if (r.stop) return { code: r.code ?? 1, stop: r.stop };
+        if (!r.ok) return { code: 1 };
+        for (;;) {
+          r = await ev(c.arith.test);
+          if (r.stop) return { code: r.code ?? 1, stop: r.stop };
+          if (!r.ok) { status = 1; break; }
+          if (r.value === 0n) break;
+          const a = after(await runSeq(c.body, seq, loops, true, collect));
+          if (a === 'stop') break;
+          if (a !== 'next') return a;
+          r = await ev(c.arith.step);
+          if (r.stop) return { code: r.code ?? 1, stop: r.stop };
+          if (!r.ok) { status = 1; break; }
+          const s = await step();
+          if (s) return s;
+        }
+      } else if (c.kind === 'for') {
         let words = [];
         if (c.words != null) {
           const sub = await substAll(c.words.join(' '), seq);
@@ -787,7 +839,7 @@ export function buildTerminal(ctx, body) {
    */
   async function runOne(text0, more, seq, collect) {
     const sub = await substAll(text0, seq);
-    if (sub.stop) return sub.stop === 'abort' ? { abort: true } : { code: sub.code, intr: true };
+    if (sub.stop) return sub.stop === 'abort' ? { abort: true } : sub.stop === 'fatal' ? { fatal: true, code: sub.code } : { code: sub.code, intr: true };
     const text = sub.text;
     try {
       return await runOne1(text, more, seq, collect, sub.code);
@@ -802,12 +854,28 @@ export function buildTerminal(ctx, body) {
     if (!spans.length) return { text, vars: [], code: null };
     let out = '', at = 0, code = null;
     const vars = [];
-    for (const s of spans) {
+    // 有算術展開的話，$X 也照從左到右的順序取值（換成暫時的變數，引號、切字的規則不變）
+    const items = spans.some((s) => s.arith) ? [...spans, ...varRefs(text, spans).map((r) => ({ ...r, ref: true }))].sort((a, b) => a.at - b.at) : spans;
+    for (const s of items) {
       out += text.slice(at, s.at);
       at = s.end;
-      if (s.arith) {
-        out += text.slice(s.at, s.end);
-        if (!app.arithTold) { app.arithTold = true; print('  ↳ 這個模擬的 bash 沒有算術展開 $(( … ))：照原樣留著', 'hint'); }
+      if (s.ref) {
+        const name = `__cs${++csSeq}`, v = shVars()[s.name];
+        csVars[name] = v == null ? '' : String(v);
+        vars.push(name);
+        out += '${' + name + '}';
+        continue;
+      }
+      if (s.arith && isArithSub(s.inner)) {
+        // $(( 式子 ))：算錯了是展開的錯誤 —— bash 放棄整行（exp_jump_to_top_level(DISCARD)），$? 是 1
+        const r = await arithRun(s.inner.slice(1, -1), seq, '');
+        if (r.stop || !r.ok) {
+          for (const k of vars) delete csVars[k];
+          if (r.stop) return { stop: r.stop, code: r.code };
+          setLast(1);
+          return { stop: 'fatal', code: 1 };
+        }
+        out += String(r.value);
         continue;
       }
       const r = await capture(s.inner, seq);
@@ -820,6 +888,19 @@ export function buildTerminal(ctx, body) {
     }
     return { text: out + text.slice(at), vars, code };
   }
+  /**
+   * 算一個式子（$(( ))、(( ))、for (( ))）：裡面的 $( ) 先執行、$X 照雙引號裡的規則展開，再照 bash 的 expr.c 算（ui/term-arith.js）。
+   * 回傳 { ok: true, value } / { ok: false }（錯誤已經印了）/ { stop }（指令替換被打斷）
+   */
+  async function arithRun(expr, seq, name) {
+    const sub = await substAll(expr, seq);
+    if (sub.stop) return { stop: sub.stop, code: sub.code };
+    const text = arithExpand(sub.text, shVars());
+    for (const k of sub.vars) delete csVars[k];
+    const r = arithEval(text, arithEnv(name));
+    if (!r.ok) print(r.err, 'bad');
+    return r;
+  }
   /** 指令替換裡面的那個指令：一個指令或一條管線（大括號照樣展開）；輸出收進 got */
   async function capture(inner, seq) {
     const t = braceLine(inner).trim();
@@ -827,6 +908,7 @@ export function buildTerminal(ctx, body) {
     const chk = listCheck(t);
     if (chk.bad) { print(`bash: command substitution: line 1: syntax error near unexpected token \`${chk.bad}'`, 'bad'); return { out: '', code: 2 }; }
     if (chk.badName) { print(`bash: \`${chk.badName}': not a valid identifier`, 'bad'); return { out: '', code: 1 }; }
+    if (chk.perr) { chk.perr.forEach((l) => print(`bash: command substitution: line 1: ${l}`, 'bad')); return { out: '', code: 2 }; }
     if (chk.open || chk.trail) return { out: '', code: 2 };
     // 子 shell：裡面設定的變數、export 不會帶出來
     const sh = bashOf(), keep = { vars: { ...sh.vars }, exp: new Set(sh.exp) }, got = [];
@@ -983,6 +1065,7 @@ export function buildTerminal(ctx, body) {
         }
         if (!a.rest && !a.viaEnv && !lead) {
           const sh = bashOf();
+          for (const [k, v] of Object.entries(vals)) if (sh.vars[k] !== v) varTick++;
           Object.assign(sh.vars, vals);
           if (csLast != null) setCode(csLast);
           if ('TZ' in vals && !sh.exp.has('TZ') && !app.tzVarTold) { app.tzVarTold = true; print('  ↳ TZ 現在只是這個 shell 的變數：沒有 export，date 這種另外執行的程式看不到。export TZ，或只給一個指令：TZ=' + vals.TZ + ' date', 'hint'); }
@@ -1066,6 +1149,17 @@ export function buildTerminal(ctx, body) {
     }
     else if (c === 'clear') logs.length = 0;
     else if (c === 'true' || c === ':') { /* 什麼都不做，結束狀態 0 */ }
+    else if (c === 'let') {
+      // bash 的 let（let.def）：每個參數是一個式子（ui/term-arith.js），照順序算、第一個錯誤就停；最後一個是 0 的話結束狀態 1
+      if (sudo) { print('sudo: let: command not found', 'bad'); setCode(1); }
+      else {
+        const args = shellWords(line, shVars()).slice(1);
+        if (args[0] === '--') args.shift();
+        const r = letCmd(args, arithEnv('let'));
+        if (r.err) print(r.err, 'bad');
+        setCode(r.code);
+      }
+    }
     else if (c === 'test' || c === '[') {
       // bash 的 test / [（ui/term-test.js）：參數照 bash 展開（"$X" 是一個字，空的也算；沒加引號的空變數就不見了 —— [ $X = a ] 的經典錯誤）
       const w = shellWords(line, shVars());
