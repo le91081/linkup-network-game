@@ -2490,6 +2490,8 @@ test('ping 問不到同一個網段的鄰居：ARP 每秒問一次、問三次�
   await pick(page, 'pc-1', '終端機');
   const lines = page.locator('#panel .term-out > *');
   const input = page.locator('#panel .term-input');
+  // 每一秒送出幾個、統計的 time 都要剛好：先停住自己走的時鐘，只用 tick 前進（機器忙的時候自己走的時鐘會多走一秒）
+  await page.evaluate(() => { window.linkup.paused = true; });
   await typeCmd(page, 'ping -c 5 192.168.50.99');
   await expect(lines.filter({ hasText: '核心還在問 ARP（每秒問一次、問三次）' })).toHaveCount(1);
   await expect(lines.filter({ hasText: /Destination Host Unreachable$/ })).toHaveCount(0);
@@ -3002,4 +3004,30 @@ test('grep 的顏色（grep 3.11）：別名的 --color=auto 只在終端機上�
   await expect(span(/^Desktop$/)).toHaveCSS('color', 'rgb(114, 159, 207)');
   await page.evaluate(() => { window.linkup.paused = false; });
   expect(await scan(page, '#panel', 'grep 的顏色')).toEqual([]);
+});
+
+test('grep -P（PCRE2）：ip addr | grep -oP 取出位址（(?<=inet ) 與 \\K）、比對到的那一段上色、往回看不是固定長度的錯誤、-E -F 混用、-P 只能一個樣式', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  // (?<=inet ) 只取出位址：127.0.0.1 與 10.0.10.50 各一行（inet6 的不算），別名的 --color=auto 讓它們是紅色
+  await typeCmd(page, 'clear', 'ip addr | grep -oP "(?<=inet )[\\d.]+"');
+  await expect(lines.filter({ hasText: /^127\.0\.0\.1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^10\.0\.10\.50$/ })).toHaveCount(1);
+  await expect(lines.locator('span', { hasText: /^10\.0\.10\.50$/ })).toHaveCSS('color', 'rgb(239, 41, 41)');
+  // \K：前面的 inet 不算在比對到的字裡；(?=/24) 往前看
+  await typeCmd(page, 'clear', 'ip addr | grep -oP "inet \\K[\\d.]+(?=/24)"', 'x=$(ip -4 addr show eth0 | grep -oP "inet \\K[\\d.]+"); echo "IP=$x"');
+  await expect(lines.filter({ hasText: /^10\.0\.10\.50$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^127\.0\.0\.1$/ })).toHaveCount(0);
+  await expect(lines.filter({ hasText: /^IP=10\.0\.10\.50$/ })).toHaveCount(1);
+  // PCRE2 的錯誤：往回看的長度不固定；-E 與 -F 混用；-P 只能一個樣式（結束狀態都是 2）
+  await typeCmd(page, 'clear', 'ip addr | grep -P "(?<=inet\\s+)\\d+"; echo "rc=$?"', 'grep -E -F x /etc/hostname', 'grep -P -e a -e b /etc/hostname');
+  await expect(lines.filter({ hasText: /^grep: lookbehind assertion is not fixed length$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=2$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^grep: conflicting matchers specified$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^grep: the -P option only supports a single pattern$/ })).toHaveCount(1);
+  await page.evaluate(() => { window.linkup.paused = false; });
+  expect(await scan(page, '#panel', 'grep -P')).toEqual([]);
 });

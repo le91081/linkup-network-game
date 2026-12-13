@@ -15379,5 +15379,46 @@ console.log('\ngrep 的顏色（grep 3.11 的 GREP_COLORS 與 prline）、--help
     && less(['less', '-SR'], `${E}[1mx`) === `${E}[1mx` && less(['less'], 'a\x01b\tc') === `a${E}[7m^A${E}[27mb\tc` && less(['more'], `${E}[1mx`) === `${E}[1mx`,
     'less 沒有 -R / -r：ESC 印成反白的 ESC、其他控制字元是反白的 ^A（ls --color=always | less 看到 ESC[01;34m）；more 照原樣');
 }
+console.log('\ngrep -P（PCRE2 10.42 轉成 JavaScript 的 RegExp）、-E / -F / -P 不能混用、一定選不到的時候直接結束');
+{
+  const { pipeFilter } = await import('../src/ui/term-pipe.js');
+  const { pcreRegex } = await import('../src/ui/term-pcre.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const E = '\x1b', J = JSON.stringify;
+  const g = (args, input = [], o = {}, prog = 'grep') => {
+    const f = pipeFilter([prog, ...args], { environ: { TERM: 'xterm-256color' }, readFile: () => ({ err: 'No such file or directory' }), ...o });
+    if (!f.ok) return { out: [], err: f.err, status: 2 };
+    const r = f.run(input.map((t) => ({ t, c: 'pre' })), true);
+    return { out: r.lines.map((l) => l.t), err: [...f.err, ...r.err], status: r.status };
+  };
+  const all = (p, t, o = {}) => { const r = pcreRegex(p, o); if (r.err) return r.err; const out = []; let cur = 0; while (cur < t.length) { r.reG.lastIndex = cur; const m = r.reG.exec(t); if (!m) break; if (m[0].length) out.push(m[0]); cur = m.index + Math.max(1, m[0].length); } return out; };
+  const sel = (p, t, o = {}) => { const r = pcreRegex(p, o); return r.err || r.re.test(t); };
+  const L = '    inet 10.0.10.50/24 brd 10.0.10.255 scope global eth0', R = (t) => `${E}[01;31m${E}[K${t}${E}[m${E}[K`;
+  ok(J(g(['-oP', '(?<=inet )[\\d.]+'], [L]).out) === J(['10.0.10.50']) && J(g(['-oP', 'inet \\K[\\d.]+'], [L]).out) === J(['10.0.10.50'])
+    && J(g(['-oP', '\\d{1,3}(?:\\.\\d{1,3}){3}'], [L]).out) === J(['10.0.10.50', '10.0.10.255']) && g(['--color=always', '-P', 'inet \\K[\\d.]+'], [L]).out[0] === '    inet ' + R('10.0.10.50') + '/24 brd 10.0.10.255 scope global eth0'
+    && g(['-wP', 'net'], [L]).status === 1 && g(['-iP', 'INET'], [L]).status === 0 && g(['-xP', 'a|ab'], ['ab']).status === 0,
+    'grep -oP：(?<=…) 往回看、\\K 前面的不算在比對到的字裡（上色也是從 \\K 開始）、\\d{1,3}；-w / -i / -x 照 Pcompile');
+  ok(J(all('i.*?t', 'inet input')) === J(['inet', 'input']) && J([sel('a++a', 'aaa'), sel('(?>a+)a', 'aaa'), sel('a+a', 'aaa')]) === J([false, false, true]) && J(all('(?>ab)+', 'ababx')) === J(['abab'])
+    && J([sel('(?<w>\\w)\\k<w>', 'abba'), sel('(?P<x>a)(?P=x)', 'aa'), sel('(a)\\g{-1}', 'aa'), sel('(?>x)(a)\\1', 'xaa')]) === J([true, true, true, true])
+    && J([sel('(?i)err(?-i)OR', 'ERRor'), sel('a(?i:b)c', 'aBc'), sel('(?i)[a-c]x', 'BX')]) === J([false, true, true]) && J(all('(?U)a.*b', 'aXbYb')) === J(['aXb'])
+    && J([sel('\\s', ' '), sel('\\h', ' '), sel('a.b', 'a\rb'), sel('(?x) a b # 註解', 'ab'), sel('\\Q1.2\\E', '1x2'), sel('\\x{263a}', '☺'), sel('\\p{Han}', '中'), sel('[^a[:^digit:]]', '5')])
+      === J([false, true, true, true, false, true, true, true]),
+    'PCRE2 的語法：非貪婪、佔有量詞與原子群組、具名群組與回頭參照（輔助群組不會打亂編號）、(?i) 只改一部分、(?U)、\\s 只有 ASCII（沒有 UCP）、\\h、. 不比對換行以外的都比對、(?x)、\\Q…\\E、\\x{…}、\\p{…}、[:^digit:]');
+  ok(J([pcreRegex('(?<=a+)b').err, pcreRegex('(?<=ab(c|de))x').err, pcreRegex('(?<=ab|cde)x').err, pcreRegex('a)').err, pcreRegex('(a').err, pcreRegex('[a').err, pcreRegex('*a').err,
+    pcreRegex('\\1').err, pcreRegex('(?=\\K)a').err, pcreRegex('[:alpha:]').err, pcreRegex('\\q').err, pcreRegex('\\U').err, pcreRegex('(?<a>x)(?<a>y)').err, pcreRegex('[\\d-z]').err]) === J([
+    'grep: lookbehind assertion is not fixed length', 'grep: lookbehind assertion is not fixed length', undefined, 'grep: unmatched closing parenthesis', 'grep: missing closing parenthesis',
+    'grep: missing terminating ] for character class', 'grep: quantifier does not follow a repeatable item', 'grep: reference to non-existent subpattern',
+    'grep: \\K is not allowed in lookarounds (but see PCRE2_EXTRA_ALLOW_LOOKAROUND_BSK)', 'grep: POSIX named classes are supported only within a class', 'grep: unrecognized character follows \\',
+    'grep: PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u', 'grep: two named subpatterns have the same name (PCRE2_DUPNAMES not set)', 'grep: invalid range in character class'])
+    && /^grep: 這個模擬的 -P 沒有 遞迴/.test(pcreRegex('(?R)').err) && J(g(['-P', '(?<=a+)b'], ['x'])) === J({ out: [], err: ['grep: lookbehind assertion is not fixed length'], status: 2 }),
+    'PCRE2 的錯誤訊息照 pcre2_error.c（往回看的長度要固定：最上層的選項可以不一樣長）；遞迴這種 JavaScript 做不到的說沒有模擬');
+  ok(J(g(['-P', '-e', 'a', '-e', 'b'], ['a']).err) === J(['grep: the -P option only supports a single pattern']) && J(g(['-E', '-F', 'x']).err) === J(['grep: conflicting matchers specified'])
+    && J(g(['-F', 'x'], [], {}, 'egrep').err) === J(['grep: conflicting matchers specified']) && g(['-E', '--extended-regexp', 'a+'], ['aa']).status === 0 && g(['-G', 'a+'], ['aa']).status === 1
+    && J(g(['\\-x'], ['a-x'])).includes('"a-x"') && J(g(['-F', '\\-x'], ['a\\-x', 'a-x']).out) === J(['a\\-x']),
+    '-P 只能一個樣式；-E / -F / -G / -P 前後不一樣是 conflicting matchers specified（egrep 是 grep -E）；樣式開頭的 \\- 拿掉反斜線（-F 不會）');
+  ok(J(g(['-c', '-m', '0', 'a'], ['a'])) === J({ out: [], err: [], status: 1 }) && J(g(['-vc', ''], ['a'])) === J({ out: [], err: [], status: 1 }) && J(g(['-cv', 'x'], ['a']).out) === J(['1'])
+    && J(g(['-v', '-f', 'e'], ['a', 'b'], { readFile: () => ({ lines: [] }) }).out) === J(['a', 'b']) && J(g(['-c', '-f', 'e'], ['a'], { readFile: () => ({ lines: [] }) })) === J({ out: [], err: [], status: 1 }),
+    '一定選不到的時候（-m 0、-v 只有空的樣式、-f 空的檔案）grep 不讀輸入就結束：-c 也不印，結束狀態 1');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

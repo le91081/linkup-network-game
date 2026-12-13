@@ -12,6 +12,7 @@
 import { subEnd } from './term-loop.js';
 import { trLines, trParse } from './term-text.js';
 import { GREP_HELP, GREP_VERSION, colorWhen, grepColors, grepLine, sgrWrap } from './term-grep.js';
+import { pcreRegex } from './term-pcre.js';
 
 /** bash 的變數（echo $HOME）：$名稱、${名稱}、$? */
 const expandVar = (s, k, vars) => {
@@ -239,18 +240,22 @@ export function pipeFilter(words, env = {}) {
     const pats = [], warn = [];
     let pat = null, given = false;
     const files = [], USE = 'Usage: grep [OPTION]... PATTERNS [FILE]...', bad = (...m) => fail(2, ...m, USE, TRY('grep'));
-    const FLAG = { i: 'icase', y: 'icase', v: 'invert', c: 'count', n: 'num', w: 'word', x: 'line', o: 'only', q: 'quiet', E: 'ext', F: 'fixed', G: 'basic', s: 'silent', h: 'noName', H: 'withName', l: 'listHit', L: 'listMiss', Z: 'nul', a: 'text', I: 'text', U: 'text', V: 'version', u: 'obsU' };
-    const LONG = { '--ignore-case': 'icase', '--invert-match': 'invert', '--count': 'count', '--line-number': 'num', '--word-regexp': 'word', '--line-regexp': 'line', '--only-matching': 'only', '--quiet': 'quiet', '--silent': 'quiet', '--extended-regexp': 'ext', '--fixed-strings': 'fixed', '--basic-regexp': 'basic', '--no-filename': 'noName', '--with-filename': 'withName', '--no-messages': 'silent', '--files-with-matches': 'listHit', '--files-without-match': 'listMiss', '--null': 'nul', '--text': 'text', '--help': 'help', '--version': 'version', '--no-ignore-case': 'noIcase', '--fixed-regexp': 'fixed', '--line-buffered': 'text', '--binary': 'text', '--no-group-separator': 'noGroup', '--unix-byte-offsets': 'obsU' };
+    const FLAG = { i: 'icase', y: 'icase', v: 'invert', c: 'count', n: 'num', w: 'word', x: 'line', o: 'only', q: 'quiet', E: 'ext', F: 'fixed', G: 'basic', P: 'perl', s: 'silent', h: 'noName', H: 'withName', l: 'listHit', L: 'listMiss', Z: 'nul', a: 'text', I: 'text', U: 'text', V: 'version', u: 'obsU' };
+    const LONG = { '--ignore-case': 'icase', '--invert-match': 'invert', '--count': 'count', '--line-number': 'num', '--word-regexp': 'word', '--line-regexp': 'line', '--only-matching': 'only', '--quiet': 'quiet', '--silent': 'quiet', '--extended-regexp': 'ext', '--fixed-strings': 'fixed', '--basic-regexp': 'basic', '--no-filename': 'noName', '--with-filename': 'withName', '--no-messages': 'silent', '--files-with-matches': 'listHit', '--files-without-match': 'listMiss', '--null': 'nul', '--text': 'text', '--help': 'help', '--version': 'version', '--no-ignore-case': 'noIcase', '--fixed-regexp': 'fixed', '--line-buffered': 'text', '--binary': 'text', '--no-group-separator': 'noGroup', '--unix-byte-offsets': 'obsU', '--perl-regexp': 'perl' };
     const LONG_ARG = { '--regexp': 'e', '--max-count': 'm', '--after-context': 'A', '--before-context': 'B', '--context': 'C', '--file': 'f', '--label': 'label', '--group-separator': 'group' };
     // -l 與 -L 後面的蓋過前面的；-a / -I / -U 只跟二進位檔有關，這裡的檔案都是文字
     // --no-ignore-case 蓋過前面的 -i；--no-group-separator 不印「--」；-u 已經沒有作用了（還是警告一下）
+    // -E / -F / -G / -P 選的是哪一種樣式（setmatcher）：前後選了不一樣的就結束（egrep / fgrep 是 grep -E / grep -F 的 script）
+    const MATCHER = { ext: 'egrep', fixed: 'fgrep', basic: 'grep', perl: 'perl' };
+    let matcher = prog === 'egrep' ? 'egrep' : prog === 'fgrep' ? 'fgrep' : null;
     const flag = (key) => {
-      if (key === 'basic') { o.ext = false; o.fixed = false; }
+      if (MATCHER[key]) { if (matcher && matcher !== MATCHER[key]) return 'grep: conflicting matchers specified'; matcher = MATCHER[key]; }
       else if (key === 'listHit' || key === 'listMiss') o.list = key === 'listHit' ? 'l' : 'L';
       else if (key === 'noIcase') o.icase = false;
       else if (key === 'noGroup') o.group = null;
       else if (key === 'obsU') warn.push('grep: warning: --unix-byte-offsets (-u) is obsolete');
       else if (key !== 'text') o[key] = true;
+      return '';
     };
     // 帶值的選項：-e 樣式、-m 次數、-A / -B / -C 行數（值可以緊接在後面：-A2、-m1）
     const setArg = (ch, v) => {
@@ -273,7 +278,7 @@ export function pipeFilter(words, env = {}) {
       if (cm) { const w = cm[1] == null ? 2 : colorWhen(cm[1]); if (w == null) o.help = true; else o.color = w; continue; }
       if (a.startsWith('--')) {
         const [name, val] = a.includes('=') ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)] : [a, null];
-        if (LONG[name] && val == null) { flag(LONG[name]); continue; }
+        if (LONG[name] && val == null) { const e = flag(LONG[name]); if (e) return fail(2, ...warn, e); continue; }
         if (LONG_ARG[name]) {
           if (val == null && k + 1 >= args.length) return bad(needArg('grep', name));
           const e = setArg(LONG_ARG[name], val ?? args[++k]);
@@ -295,7 +300,8 @@ export function pipeFilter(words, env = {}) {
             break;
           }
           if (!FLAG[ch]) return bad(`grep: invalid option -- '${ch}'`);
-          flag(FLAG[ch]);
+          const e = flag(FLAG[ch]);
+          if (e) return fail(2, ...warn, e);
         }
         continue;
       }
@@ -309,14 +315,36 @@ export function pipeFilter(words, env = {}) {
       return m;
     }
     if (!given && pat == null) return fail(2, ...warn, USE, TRY('grep'));
-    if (o.fixed) o.ext = false;
+    o.ext = matcher === 'egrep';
+    o.fixed = matcher === 'fgrep';
+    o.perl = matcher === 'perl';
+    // 第一個字當樣式的話，開頭的「\-」拿掉反斜線（grep '\-x'）；-F 不會
+    if (!given && !o.fixed && pat.startsWith('\\-')) pat = pat.slice(1);
+    let list = (given ? pats : [pat]).flatMap((p) => String(p).split('\n'));
+    // 一個樣式都沒有（-f 空的檔案）：什麼都比對不到 —— grep 把 -v 反過來、用一個空的樣式
+    if (!list.length) { o.invert = !o.invert; o.line = o.word = false; list = ['']; }
+    // 一定什麼都選不到（-m 0、只有一個空的樣式又是 -v）：grep 不讀輸入、什麼都不印（-c 也不印），結束狀態 1（-L 除外）
+    if ((o.max === 0 || (list.length === 1 && list[0] === '' && o.invert && !o.line && !o.word)) && o.list !== 'L') {
+      const m = make(() => ({ lines: [], status: 1, closed: true }), true, []);
+      m.err = warn;
+      m.noInput = true;
+      return m;
+    }
     const C = grepColors(o.color, env.environ || {}, !!env.tty);
     if (C) warn.push(...C.warn);
-    // 好幾個樣式：任何一個比對到就算（每個各自照 -w / -x）；一個都沒有的話（-f 空的檔案）什麼都比對不到
-    const list = (given ? pats : [pat]).flatMap((p) => String(p).split('\n')), rxs = [];
-    for (const p of list) { const r = grepRegex(p, o); if (r.err) return fail(2, ...warn, r.err); rxs.push(r.re); }
-    const rx = { re: rxs.length === 1 ? rxs[0] : new RegExp(rxs.length ? rxs.map((r) => `(?:${r.source})`).join('|') : '(?!)', o.icase ? 'i' : '') };
-    const re = rx.re, reG = new RegExp(re.source, re.flags + 'g'), ctx = o.after || o.before;
+    let rx;
+    if (o.perl) {
+      // -P（ui/term-pcre.js，PCRE2 10.42）：只能一個樣式
+      if (list.length > 1) return fail(2, ...warn, 'grep: the -P option only supports a single pattern');
+      rx = pcreRegex(list[0], o);
+      if (rx.err) return fail(2, ...warn, rx.err);
+    } else {
+      // 好幾個樣式：任何一個比對到就算（每個各自照 -w / -x）
+      const rxs = [];
+      for (const p of list) { const r = grepRegex(p, o); if (r.err) return fail(2, ...warn, r.err); rxs.push(r.re); }
+      rx = { re: rxs.length === 1 ? rxs[0] : new RegExp(rxs.map((r) => `(?:${r.source})`).join('|'), o.icase ? 'i' : '') };
+    }
+    const re = rx.re, reG = rx.reG || new RegExp(re.source, re.flags + 'g'), ctx = o.after || o.before;
     const res = make((input0, final0) => {
       const got = input(files, input0, (f, e) => `grep: ${f}: ${e}`), many = (files.length > 1 || o.withName) && !o.noName, out = [];
       const stdinName = o.label ?? '(standard input)';
