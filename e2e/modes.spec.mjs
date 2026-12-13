@@ -148,3 +148,26 @@ test('自由模式：放設備、拖曳接線、設定 IP、存目標並通過�
   await expect(page.locator('#modal-root .dialog')).toContainText('E2E 小辦公室');
   expect(await scan(page, '#modal-root', '自訂關卡清單')).toEqual([]);
 });
+
+test('自由模式：在任務面板打字的時候，時間前進不會把輸入框重畫掉（離開輸入框之後才補畫）', async ({ page }) => {
+  await boot(page);
+  await openMenu(page);
+  await page.locator('#modal-root .sbx-card').click();
+  await expect(page.locator('#topbar .crumb')).toContainText('自由模式');
+  const box = page.locator('#mission details.ed-box');
+  if (!(await box.getAttribute('open'))) await box.locator('summary').click();
+  const title = box.locator('input').first();
+  await title.click();
+  await page.keyboard.type('打到一半');
+  // 收斂完成之類的事情要重畫任務面板：正在打字，先不畫
+  await page.evaluate(() => { const a = window.linkup; a.renderMissionIdle(); a.tick(1); });
+  await expect(title).toBeFocused();
+  await expect(title).toHaveValue('打到一半');
+  expect(await page.evaluate(() => window.linkup.missionLater)).toBe(true);
+  await page.keyboard.type('的名稱');
+  await title.press('Tab');
+  await expect.poll(() => page.evaluate(() => window.linkup.missionLater)).toBe(false);
+  await expect(box.locator('input').first()).toHaveValue('打到一半的名稱');
+  await expect(page.locator('#mission details.ed-box .note.warn')).toContainText('還沒有任何目標');
+  await expect(page.locator('#mission details.ed-box .note.warn')).not.toContainText('還沒有關卡名稱');
+});

@@ -96,6 +96,22 @@ const app = {
     app.openLevel(lv, { fresh: true });
   },
   renderMissionNow() { hud.renderMission(app); },
+  /**
+   * 時間前進時要重畫任務面板（測試結果過期了），但使用者正在面板裡打字（輸入框有焦點）：等離開輸入框再畫 ——
+   * 立刻重畫會把輸入框換掉，打到一半的字就不見了（自由模式的關卡名稱、說明、提示）
+   */
+  renderMissionIdle() {
+    const a = document.activeElement;
+    if (a && a.closest && a.closest('#mission') && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) {
+      if (!app.missionLater) {
+        app.missionLater = true;
+        a.addEventListener('blur', () => { if (app.missionLater) setTimeout(() => app.renderMissionIdle(), 0); }, { once: true });
+      }
+      return;
+    }
+    app.missionLater = false;
+    hud.renderMission(app);
+  },
 
   openLevel(lv, { fresh = false } = {}) {
     if (!isLoaded(lv)) return app.loadThen(lv, () => app.openLevel(lv, { fresh }));
@@ -154,6 +170,7 @@ const app = {
     // 關卡劇本的事件（線路被挖斷、修好）：跳出通知
     for (const t of takeScriptNews(app.state)) toast(t.text, t.tone, 6000);
     jobsTick(app); // 終端機裡還在跑的 ping：補送這段時間該送的封包
+    if (app.missionLater) app.renderMissionIdle(); // 之前因為在打字而延後的重畫（沒收到 blur 的話，下一次時間前進時補畫）
     app.scene.sync(app.state);
     app.refreshLive();
     hud.updateClock(app);
@@ -162,7 +179,7 @@ const app = {
     if (pendingOf(app.state).map((p) => p.text + p.at).join('|') !== before) {
       let marked = false;
       for (const r of app.results) if (r && r !== 'running' && !r.stale) { r.stale = true; marked = true; }
-      if (marked) hud.renderMission(app);
+      if (marked) app.renderMissionIdle();
     }
     if (!app.tickSave) {
       app.tickSave = setTimeout(() => { app.tickSave = null; app.store.saves[app.level.id] = saveOf(app.state); app.saveStore(); }, 5000);
