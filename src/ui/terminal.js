@@ -26,7 +26,10 @@ import { iosRun, IOS_CMDS, consoleFollow } from './cli.js';
 import { counters, onBulk, setTap } from '../engine/wire.js';
 import { tcpdumpStart } from './term-tcpdump.js';
 import { ssRun } from './term-ss.js';
-import { cmdPid } from '../engine/procs.js';
+import { allocPid } from '../engine/procs.js';
+import { loadAvg, loadText, meminfoLines, memInfo, procTable } from '../engine/proctab.js';
+import { psCmd } from './term-ps.js';
+import { PROCPS_PROGS, procpsRun } from './term-procps.js';
 import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu } from '../engine/sim6.js';
@@ -43,7 +46,7 @@ import { ttySpans, spanStyle, promptSpans } from './term-ansi.js';
 import { IP_HELP, IP_USAGE, ipColorOn, ipColors, ipObject, ipOptions, ipSub, ipUnknownSub, matches } from './term-ip.js';
 import { BASH_BUILTINS, BASH_KEYWORDS, HELP_TOPICS, builtinHelp, commandBuiltin, hashBuiltin, isDiskCmd, isExec, notFoundAdvice, pathSearch, searchForCommand, typeBuiltin, whichCmd } from './term-type.js';
 import { isGpuSrv } from '../engine/power.js';
-import { getentCmd, groupLines, groupsCmd, HOSTNAME_PROGS, hostnameCmd, hostsLines, idCmd, passwdLines, unameCmd, whoamiCmd } from './term-id.js';
+import { accounts, getentCmd, groupLines, groupsCmd, HOSTNAME_PROGS, hostnameCmd, hostsLines, idCmd, KERNEL, passwdLines, unameCmd, whoamiCmd } from './term-id.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -210,6 +213,13 @@ export function buildTerminal(ctx, body) {
       // 還沒有捲軸的時候先留兩個字的位置給它
       return w > 0 ? Math.floor((out.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) / w) - (out.scrollHeight > out.clientHeight ? 0 : 2) : 0;
     } catch { return 0; }
+  };
+  // 終端機一頁有幾行（ps --headers 每一頁印一次標題；量不出來就當 24 行）
+  const rows = () => {
+    try {
+      const lh = parseFloat(getComputedStyle(out).lineHeight);
+      return out.clientHeight && lh > 0 ? Math.max(2, Math.floor(out.clientHeight / lh)) : 24;
+    } catch { return 24; }
   };
   const st = () => app.state;
   // TCP 連不上的原因，照 Linux 的 errno（connErrno）：收到對方的 RST 是 Connection refused；路上的路由器回了 ICMP 錯誤的話，
@@ -651,7 +661,7 @@ export function buildTerminal(ctx, body) {
   // environ：程式看得到的環境變數（export 的，加上這個指令前面的 X=1）
   const pipeEnv = (over) => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a), environ: envOf(bashOf(), pwd(), over) });
   /** cat、grep 讀得到的系統檔 */
-  const SYS_FILE = /^\/etc\/(resolv\.conf|os-release|hostname|hosts|passwd|group)$/;
+  const SYS_FILE = /^\/etc\/(resolv\.conf|os-release|hostname|hosts|passwd|group)$|^\/proc\/(uptime|loadavg|meminfo|swaps|sys\/kernel\/pid_max)$/;
   const KEYBOARD = (w) => (w[0] === 'tr' ? `  ↳ tr 只讀「標準輸入」（不能給檔名）—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：接在管線後面（echo hello | ${w.join(' ')}），或用 < 檔名`
     : `  ↳ ${w[0]} 沒有給檔名：它讀的是「標準輸入」—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：給它檔名，或接在管線後面，例如 ip addr | ${w.join(' ')}`);
 
@@ -1404,7 +1414,7 @@ export function buildTerminal(ctx, body) {
       const v4s = [...dev.ifaces.filter((i) => i.rt && i.rt.ip != null).map((i) => fmtIp(i.rt.ip)), ...(dev.docker ? ['172.17.0.1'] : [])];
       const v6s = dev.ifaces.flatMap((i) => (i.rt && i.rt.v6 && i.rt.v6.ll != null ? addrs6(i.rt.v6).map((a) => fmtIp6(a.ip)) : []));
       const kc = (app.kernNis ||= {});
-      const ctx = { user: USER, docker: !!dev.docker, root: sudo, host: KHOST(), etcHost: HOST, nis: kc[kernKey()] ?? null, addrs: [...v4s, ...v6s], has4: v4s.length > 0, has6: hasGlobal6(st(), dev),
+      const ctx = { user: USER, docker: !!dev.docker, root: sudo, dev, host: KHOST(), etcHost: HOST, nis: kc[kernKey()] ?? null, addrs: [...v4s, ...v6s], has4: v4s.length > 0, has6: hasGlobal6(st(), dev),
         dns: dnsQ, ptr: ptrQ, readFile: (p) => { const x = readFile(p); return x.err ? null : x.lines; },
         setHost: (n) => { app.kernHost[kernKey()] = n; }, setNis: (n) => { kc[kernKey()] = n; } };
       const r = c === 'getent' ? getentCmd(words, ctx) : hostnameCmd(c, words, ctx);
@@ -1431,7 +1441,7 @@ export function buildTerminal(ctx, body) {
     else if (FILTER_PROGS.has(c)) filterAlone(line, cmdEnv);
     else if (c === 'whoami' || c === 'uname' || c === 'id' || c === 'groups') {
       // coreutils 的 uname / id / groups / whoami（ui/term-id.js）：sudo 的話有效的使用者是 root
-      const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), ic = { user: USER, docker: !!dev.docker, root: sudo };
+      const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), ic = { user: USER, docker: !!dev.docker, root: sudo, dev };
       const r = c === 'uname' ? unameCmd(words, { host: KHOST() }) : c === 'id' ? idCmd(words, ic) : c === 'groups' ? groupsCmd(words, ic) : whoamiCmd(words, ic);
       for (const l of r.lines) print(l.t, l.e ? 'bad stderr' : 'pre stdout');
       setCode(r.code);
@@ -1458,6 +1468,8 @@ export function buildTerminal(ctx, body) {
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     // ss（iproute2 6.1.0：ui/term-ss.js）
     else if (c === 'ss') ssCmd(sudo, line);
+    // procps-ng 4.0.4 的 ps、uptime、free、w 與 coreutils 9.4 的 who、users（ui/term-ps.js、ui/term-procps.js）
+    else if (c === 'ps' || PROCPS_PROGS.has(c)) { if ((await procpsCmd(c, sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
     // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat
     else if (isKernLine(c, args)) kernCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (isDnsxLine(c, args)) dnsxCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
@@ -2384,6 +2396,58 @@ export function buildTerminal(ctx, body) {
    * ss（iproute2 6.1.0，ui/term-ss.js）：socket 的清單由 engine/hostsock.js 從模擬的狀態組出來。
    * 輸出是終端機的時候照畫面寬度排版；-r 與過濾式裡的名稱照 nsswitch.conf（/etc/hosts，再問 DNS，查詢是真的封包）
    */
+  /**
+   * 正在跑的這個指令在程式表上的樣子：bash 照管線的順序 fork 出每一段（各拿一個 pid）；sudo 的話之後還有監看的 sudo 與指令本身。
+   * 回傳 { pid0, segs, sudo, pid（這個指令自己的 pid） }
+   */
+  function cmdRun(sudo, line) {
+    const head = sudo ? String(line).trim().replace(/^sudo\s+/, '') : String(line).trim();
+    const segs = [head, ...((pipeOf(app, dev.id) || {}).rest || [])];
+    const pid0 = allocPid(st(), dev.id, segs.length + (sudo ? 2 : 0));
+    return { pid0, segs, sudo, pid: sudo ? pid0 + segs.length + 1 : pid0 };
+  }
+  /** ps、uptime、free、w、who、users：程式表、記憶體、負載都從 engine/proctab.js 來 */
+  async function procpsCmd(c, sudo, line, env) {
+    const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+    const run = cmdRun(sudo, line);
+    const tab = procTable(st(), dev, { user: USER, cmd: run }), mem = memInfo(st(), dev, tab);
+    const tty = sudo ? 'pts/0' : 'tty1', ttyDev = sudo ? 136 << 8 : (4 << 8) | 1;
+    const zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(dev);
+    const ctx = { state: st(), dev, tab, mem, load: loadAvg(st(), dev, tab), now: deviceTime(st(), dev).ms, zone, env, cols: cols(), rows: rows(), stdinTty: tty, euid: sudo ? 0 : 1000,
+      tty, ttyDev, acct: accounts({ user: USER, docker: !!dev.docker, dev }), devs: devNodes(sudo), kernel: KERNEL.release,
+      environ: Object.entries(env).map(([k, v]) => `${k}=${v}`).join(' ') };
+    const r = c === 'ps' ? psCmd(words, ctx) : procpsRun(c, words, ctx);
+    for (const l of r.err) print(l, 'bad stderr');
+    setCode(r.code);
+    if (!r.every) {
+      for (const l of r.out) print(l, 'pre stdout');
+      if (r.cut && !app.psCutTold && (app.psCutTold = true))
+        print(`  ↳ 畫面只有 ${r.cut} 個字寬：ps 輸出到終端機時，最後一欄（COMMAND）切在畫面的寬度（真的終端機也一樣）。看完整的指令：ps auxww（w 給兩次是不限寬度），或接到管線（ps aux | cat）`, 'hint');
+      return null;
+    }
+    // free -s N（-c 次數）：印一次、空一行（-L 不空），照模擬時鐘等 N 秒再讀一次 /proc/meminfo；沒有 -c 就一直印到按 Ctrl+C
+    const frame = () => { const t2 = procTable(st(), dev, { user: USER, cmd: run }); return procpsRun(c, words, { ...ctx, tab: t2, mem: memInfo(st(), dev, t2), now: deviceTime(st(), dev).ms }).frame(); };
+    let lines = r.frame();
+    for (let k = 1; ; k++) {
+      for (const l of lines) print(l, 'pre stdout');
+      if (r.count && k >= r.count) return null;
+      if (!r.line) print('', 'pre stdout');
+      if (k === 1 && app.paused && !piped()) print(`  ↳ 模擬時間暫停中：按上方的繼續，free 才會每 ${r.every} 秒再印一次`, 'hint');
+      if ((await sleepSim(r.every)).aborted) return 'aborted';
+      lines = frame();
+    }
+  }
+  /** /dev 底下的裝置（ps -t 照名稱找 tty）：{ 路徑: { chr（字元裝置）, dev（major << 8 | minor） } } */
+  function devNodes(sudo) {
+    const d = {}, chr = (p, ma, mi) => { d[p] = { chr: true, dev: (ma << 8) | mi }; };
+    chr('/dev/tty', 5, 0); chr('/dev/console', 5, 1); chr('/dev/ptmx', 5, 2);
+    for (let i = 0; i < 64; i++) chr(`/dev/tty${i}`, 4, i);
+    for (let i = 0; i < 32; i++) chr(`/dev/ttyS${i}`, 4, 64 + i);
+    for (const [n, mi] of [['mem', 1], ['null', 3], ['port', 4], ['zero', 5], ['full', 7], ['random', 8], ['urandom', 9], ['kmsg', 11]]) chr(`/dev/${n}`, 1, mi);
+    if (sudo) chr('/dev/pts/0', 136, 0);
+    for (const b of ['sda', 'sda1', 'sda2', 'loop0', 'loop1', 'loop2', 'loop3', 'dm-0']) d[`/dev/${b}`] = { chr: false, dev: 0 };
+    return d;
+  }
   function ssCmd(sudo, line) {
     const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
     const ETC4 = { '127.0.0.1': 'localhost', '127.0.1.1': HOST }, ETC6 = { '::1': 'ip6-localhost' };
@@ -2417,8 +2481,8 @@ export function buildTerminal(ctx, body) {
       return out;
     };
     const readF = (p) => { const x = readFile(p); return x.err ? { ok: false, why: x.err } : { ok: true, text: (x.lines || []).join('\n') }; };
-    const pid = cmdPid((app.cmdPids ||= {}), dev, USER);
-    const width = cols(), r = ssRun(words, { state: st(), dev, user: USER, root: sudo, cols: width, pid, readFile: readF, resolve, name });
+    const run = cmdRun(sudo, line), pid = run.pid;
+    const width = cols(), r = ssRun(words, { state: st(), dev, user: USER, root: sudo, cols: width, pid, cmd: run, readFile: readF, resolve, name });
     for (const l of r.out) print(l, 'pre stdout');
     for (const l of r.err) print(l, 'bad stderr');
     setCode(r.code);
@@ -2699,17 +2763,38 @@ export function buildTerminal(ctx, body) {
     const ps = args.filter((a, k) => !(a.startsWith('-') && a.length > 1) && !/^-n$|^-c$/.test(args[k - 1] || ''));
     return ps.length > 0 && ps.every((p) => SYS_FILE.test(p) || /^\/etc\/g?shadow$/.test(p));
   }
+  /**
+   * /proc 裡跟 free、uptime、w 同一份數字的檔案（procps 就是讀這幾個）：
+   * /proc/uptime（開機幾秒、每顆 CPU 閒著的秒數加起來）、/proc/loadavg（負載、可以跑的 / 全部的執行緒、最近發出去的 pid —— 就是讀它的這個程式）、
+   * /proc/meminfo、/proc/swaps（安裝程式建的 /swap.img，核心給第一個 swap 的優先順序是 -2）、/proc/sys/kernel/pid_max
+   */
+  function procLines(path) {
+    if (path === '/proc/sys/kernel/pid_max') return ['4194304'];
+    allocPid(st(), dev.id, 1); // 讀檔的這個程式（cat、grep…）
+    const tab = procTable(st(), dev, { user: USER });
+    if (path === '/proc/uptime') {
+      const busy = tab.list.reduce((a, p) => a + (p.cpu || 0), 0) * 1.04;
+      return [`${tab.up.toFixed(2)} ${Math.max(0, tab.up * tab.cpus - busy).toFixed(2)}`];
+    }
+    if (path === '/proc/loadavg') { const l = loadAvg(st(), dev, tab); return [`${l.avg.map(loadText).join(' ')} ${l.running}/${l.total + 1} ${l.last}`]; }
+    const m = memInfo(st(), dev, tab);
+    if (path === '/proc/meminfo') return meminfoLines(m);
+    // mm/swapfile.c 的 swap_show
+    const kb = m.SwapTotal, used = m.SwapTotal - m.SwapFree, name = '/swap.img';
+    return ['Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority', ...(kb ? [`${name}${' '.repeat(Math.max(1, 40 - name.length))}file\t\t${kb}\t${kb < 1e7 ? '\t' : ''}${used}\t${used < 1e7 ? '\t' : ''}-2`] : [])];
+  }
   /** 這幾個系統檔案的內容（管線裡的 grep 也讀得到） */
   function sysLines(path) {
     const pre = (t) => ({ t, c: 'pre' });
     if (path === '/etc/hostname') return [pre(HOST)];
+    if (path.startsWith('/proc/')) return procLines(path).map(pre);
     // base-files 13ubuntu10 的 /usr/lib/os-release（/etc/os-release 連到它）
     if (path === '/etc/os-release') return ['PRETTY_NAME="Ubuntu 24.04.1 LTS"', 'NAME="Ubuntu"', 'VERSION_ID="24.04"', 'VERSION="24.04.1 LTS (Noble Numbat)"', 'VERSION_CODENAME=noble', 'ID=ubuntu', 'ID_LIKE=debian',
       'HOME_URL="https://www.ubuntu.com/"', 'SUPPORT_URL="https://help.ubuntu.com/"', 'BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"',
       'PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"', 'UBUNTU_CODENAME=noble', 'LOGO=ubuntu-logo'].map(pre);
     // 安裝程式寫的 /etc/hosts；/etc/passwd、/etc/group（ui/term-id.js）
     if (path === '/etc/hosts') return hostsLines(HOST).map((t) => (t.startsWith('#') ? { t, c: 'dim' } : pre(t)));
-    if (path === '/etc/passwd' || path === '/etc/group') return (path === '/etc/passwd' ? passwdLines : groupLines)({ user: USER, docker: !!dev.docker }).map(pre);
+    if (path === '/etc/passwd' || path === '/etc/group') return (path === '/etc/passwd' ? passwdLines : groupLines)({ user: USER, docker: !!dev.docker, dev }).map(pre);
     // systemd-resolved 的 write_uplink_resolv_conf_contents()：每個上游的 DNS 伺服器一行 nameserver（第 4 個起 resolver 用不到，前面加一行說明）
     const dns = [...new Set(dev.ifaces.flatMap(dnsOf))];
     const head = ['# This is /run/systemd/resolve/resolv.conf managed by man:systemd-resolved(8).', '# Do not edit.', '#',

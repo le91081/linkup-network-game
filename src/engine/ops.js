@@ -485,7 +485,8 @@ export const bootTime = (d) => BOOT_TIME[d.model] ?? 30;
 /** 記憶體裡的東西全部消失：ARP、MAC 位址表、連線表、VPN 的 SA、紀錄緩衝區、登入的連線；連接埠要重新走一次 STP */
 function wipe(state, d) {
   const dyn = state.dyn, c = (dyn.clk[d.id] ||= {});
-  for (const k of ['arp', 'mac', 'ct', 'log', 'vty', 'login', 'ifc', 'dbg', 'dbgSeen', 'sniff', 'dflow', 'con', 'cap', 'rid', 'nb', 'ndTx']) if (dyn[k]) delete dyn[k][d.id];
+  // 主機：連線、sshd、發到哪一號 pid、logind 的 session 編號、被洪水打的紀錄都從頭來
+  for (const k of ['arp', 'mac', 'ct', 'log', 'vty', 'login', 'ifc', 'dbg', 'dbgSeen', 'sniff', 'dflow', 'con', 'cap', 'rid', 'nb', 'ndTx', 'socks', 'sshd', 'npid', 'lsess', 'flood']) if (dyn[k]) delete dyn[k][d.id];
   for (const k of Object.keys(dyn.sa || {})) if (k.startsWith(d.id + '/')) delete dyn.sa[k];
   for (const cb of state.cables) {
     if (cb.a.dev !== d.id && cb.b.dev !== d.id) continue;

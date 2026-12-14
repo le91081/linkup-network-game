@@ -111,6 +111,28 @@ export function computeDos(state, probe) {
   return out;
 }
 
+/**
+ * 主機被 SYN flood 打的時段（engine/proctab.js 的負載平均要看之前的）：state.dyn.flood[主機] = [{ a: 開始, b: 結束（還在打是 null）, pps }]。
+ * 每次算完 computeDos 之後記一次
+ */
+export function floodTrack(state) {
+  if (!state.dyn) return;
+  const now = state.clock || 0, on = {};
+  for (const e of ((state.rt && state.rt.dos) || { list: [] }).list) if (e.kind === 'syn' && e.reach && !e.stop && e.victim) on[e.victim] = (on[e.victim] || 0) + (e.pps || 0);
+  if (!Object.keys(on).length && !state.dyn.flood) return;
+  const m = (state.dyn.flood ||= {});
+  for (const [id, pps] of Object.entries(on)) {
+    const l = (m[id] ||= []), last = l[l.length - 1];
+    if (!last || last.b != null) l.push({ a: now, b: null, pps });
+    else last.pps = Math.max(last.pps, pps);
+  }
+  for (const [id, l] of Object.entries(m)) {
+    const last = l[l.length - 1];
+    if (last && last.b == null && !on[id]) last.b = now;
+    if (l.length > 20) l.splice(0, l.length - 20);
+  }
+}
+
 /** 這個封包要交給的服務是不是正在被 SYN flood 塞滿（新的連線排不進去）。回傳原因或 null */
 export function floodedWhy(state, dev, pkt) {
   if (pkt.proto !== 'tcp' || pkt.reply || pkt.ack || pkt.flood) return null;

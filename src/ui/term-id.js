@@ -6,6 +6,7 @@
  * 也有 hostname 3.23（Debian 的 hostname 套件，連同 dnsdomainname、domainname、nisdomainname、ypdomainname）、
  * glibc 的 getent（nss/getent.c），和 /etc/passwd、/etc/group、/etc/hosts（Ubuntu 安裝程式 subiquity 寫的）的內容
  */
+import { acctUid, OS_GROUPS, OS_PASSWD, PKG_ACCTS, pkgUsers } from '../engine/procs.js';
 
 export const KERNEL = { sysname: 'Linux', release: '6.8.0-45-generic', version: '#45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024', machine: 'x86_64', os: 'GNU/Linux' };
 
@@ -124,18 +125,39 @@ export const DOCKER_GID = 988;
 /** 24.04 的安裝程式（subiquity 用 user-setup 的清單）把第一個帳號加進 adm cdrom dip plugdev lxd（有這個群組的話），再加 sudo */
 const FIRST_USER = ['adm', 'cdrom', 'sudo', 'dip', 'plugdev'];
 
-/** ctx：{ user（登入的帳號，uid / gid 1000）, docker（這個帳號在 docker 群組）, root（sudo：有效的使用者是 root） } */
+/**
+ * ctx：{ user（登入的帳號，uid / gid 1000）, docker（這個帳號在 docker 群組）, root（sudo：有效的使用者是 root）, dev（這台主機：關卡給的服務建的帳號） }
+ * /etc/passwd：base-passwd 的、映像檔裡的套件建的（systemd-network、messagebus、syslog、sshd…）、安裝時建的第一個帳號、
+ * 之後裝的服務的套件建的（postfix、bind…，UID 與 GID 從 110 往上）、之後 adduser 建的（FTP / SSH 的帳號：1001 起，也加進 users 群組）
+ */
 function db(ctx) {
-  const users = [...SYS_USERS, [ctx.user, 1000, 1000, ctx.user, `/home/${ctx.user}`, '/bin/bash']];
-  // /etc/group：[名稱, GID, 成員]，順序照檔案（base-passwd 的、之後套件建立的、安裝時建立的帳號自己的群組）
-  const groups = [...SYS_GROUPS.map(([n, g]) => [n, g, FIRST_USER.includes(n) ? [ctx.user] : []]), ['lxd', LXD_GID, [ctx.user]], [ctx.user, 1000, []],
-    ...(ctx.docker ? [['docker', DOCKER_GID, [ctx.user]]] : [])];
+  const dev = ctx.dev || null, pkgs = dev ? pkgUsers(dev) : [], others = ((dev && dev.ftpUsers) || []).map((u) => u.user).filter((u, i, a) => u && u !== ctx.user && u !== 'root' && a.indexOf(u) === i);
+  const users = [...SYS_USERS, ...OS_PASSWD, [ctx.user, 1000, 1000, ctx.user, `/home/${ctx.user}`, '/bin/bash'],
+    ...pkgs.map(([n, u]) => [n, u, u, ...(PKG_ACCTS[n] || ['', '/nonexistent', '/usr/sbin/nologin'])]),
+    ...others.map((n) => { const u = acctUid(dev, ctx.user, n); return [n, u, u, ',,,', `/home/${n}`, '/bin/bash']; })];
+  // /etc/group：[名稱, GID, 成員]，順序照檔案（base-passwd 的、映像檔裡套件建的、安裝時建的帳號自己的群組、之後的套件與帳號）。
+  // adm 裡有 syslog（rsyslog 的 postinst 加的）與第一個帳號
+  const groups = [...SYS_GROUPS.map(([n, g]) => [n, g, n === 'adm' ? ['syslog', ctx.user] : FIRST_USER.includes(n) ? [ctx.user] : n === 'users' ? others : []]),
+    ...OS_GROUPS.map(([n, g]) => [n, g, n === 'lxd' ? [ctx.user] : []]), [ctx.user, 1000, []],
+    ...pkgs.map(([n, u]) => [n, u, []]),
+    ...(ctx.docker ? [['docker', DOCKER_GID, [ctx.user]]] : []),
+    ...others.map((n) => [n, acctUid(dev, ctx.user, n), []])];
   // getgrouplist：主要群組在最前面，之後照 /etc/group 的順序是這個帳號有在成員裡的
   const member = (name, gid) => [gid, ...groups.filter((x) => x[2].includes(name) && x[1] !== gid).map((x) => x[1])];
   return {
     users, groups, member,
     byName: (n) => users.find((u) => u[0] === n), byUid: (u) => users.find((x) => x[1] === u),
     grName: (g) => (groups.find((x) => x[1] === g) || [])[0], grByName: (n) => groups.find((x) => x[0] === n), grByGid: (g) => groups.find((x) => x[1] === g),
+  };
+}
+/** ps 用的帳號表：UID / GID 與名稱互查、一個帳號的補充群組（核心排好序的 Groups:） */
+export function accounts(ctx) {
+  const d = db(ctx);
+  return {
+    name: (u) => (d.byUid(u) || [])[0] ?? null, uidOf: (n) => (d.byName(n) || [])[1] ?? null,
+    group: (g) => d.grName(g) ?? null, gidOf: (n) => (d.grByName(n) || [])[1] ?? null,
+    gidOfUid: (u) => (d.byUid(u) || [null, null, u])[2],
+    groupsOf: (u) => { const pw = d.byUid(u); return pw ? [...new Set(d.member(pw[0], pw[2]))].sort((a, b) => a - b) : []; },
   };
 }
 const pwLine = (u) => `${u[0]}:x:${u[1]}:${u[2]}:${u[3]}:${u[4]}:${u[5]}`, grLine = (g) => `${g[0]}:x:${g[1]}:${g[2].join(',')}`;

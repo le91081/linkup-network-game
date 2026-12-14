@@ -8,7 +8,8 @@ import { fmtIp6 } from './ip6.js';
 import { addrs6 } from './sim6.js';
 import { hash } from './sim/core.js';
 import { sysctlOf, synFloodOn } from './dos.js';
-import { DAEMONS, acctUid, cpusOf, daemonsOf, hostProcs } from './procs.js';
+import { DAEMONS, cpusOf, daemonsOf } from './procs.js';
+import { procTable } from './proctab.js';
 import { hostConns } from './socks.js';
 import { daemonOf } from './procs.js';
 
@@ -17,16 +18,13 @@ const A6 = (n) => ({ a: { v: 6, n }, text: fmtIp6(n) });
 const ANY4 = A4(0), ANY6 = A6(0n), LO4 = A4(0x7f000001), LO6 = A6(1n);
 const MEM_TCP_L = { rb: 131072, tb: 16384 }, MEM_TCP = { rb: 131072, tb: 87040 }, MEM_UDP = { rb: 212992, tb: 212992 };
 
-/** ssh.socket 有沒有把 sshd 叫起來了：第一條連到 22 埠的連線進來的時候（engine/socks.js 記下的）；之後 sshd 一直在 */
-export const sshdStarted = (state, devId) => !!(((state.dyn || {}).sshd || {})[devId]);
-
 /**
- * 這台主機的 socket。o = { user（登入的帳號）}。
- * 回傳 { socks（ss 的每一筆）, sum（ss -s 的計數）, procs（engine/procs.js 的程式表）}
+ * 這台主機的 socket。o = { user（登入的帳號）, cmd（正在跑的指令：engine/proctab.js）}。
+ * 回傳 { socks（ss 的每一筆）, sum（ss -s 的計數）, procs（engine/proctab.js 的程式表）}
  */
 export function hostSockets(state, dev, o = {}) {
-  const sshd = sshdStarted(state, dev.id);
-  const procs = hostProcs(dev, { user: o.user, sync: !(dev.clock && dev.clock.sync === false), sshd, docker: !!dev.docker });
+  const procs = procTable(state, dev, { user: o.user, cmd: o.cmd });
+  const sshd = !!procs.by.sshd;
   const P = procs.by, U = procs.uid, seed = hash(String(dev.id));
   const socks = [];
   // inode 與 socket cookie：照開的先後（開機時開的小，之後的連線大）
@@ -224,21 +222,24 @@ export function hostSockets(state, dev, o = {}) {
 
   // ── 連線：保持著的（ESTAB）與剛結束的（TIME-WAIT） ──
   const now = state.clock || 0;
-  let late = Math.max(procs.last + 300, 1500);
+  const pidOf = (pid) => procs.list.find((q) => q.pid === pid);
+  let late = Math.max(procs.list[procs.list.length - 1].pid + 300, 1500);
   for (const e of hostConns(state, dev.id)) {
     const v6 = !!e.v6, L = v6 ? A6(e.l.ip) : A4(e.l.ip), R = v6 ? A6(e.r.ip) : A4(e.r.ip), peer = { ...R };
     if (e.st === 'TIME-WAIT') {
       inet('tcp', 'TIME-WAIT', L, e.l.port, peer, e.r.port, { timer: { n: 'timewait', ms: e.left, re: 0 }, mini: true, mem: null, ino: 0 });
       continue;
     }
-    const pid0 = late + Math.floor((e.t0 || 0) * 2) % 4000 + (hash(String(e.cid)) % 50);
-    late = Math.max(late, pid0 + 3);
+    // 舊的紀錄沒有記 pid（之前存下來的進度）：照連線的時間排一個
+    const pid0 = e.pid || late + Math.floor((e.t0 || 0) * 2) % 4000 + (hash(String(e.cid)) % 50);
+    if (!e.pid) late = Math.max(late, pid0 + 3);
     const users = [];
+    const proc = (pid, fd) => { const q = pidOf(pid); return q ? own(q, fd) : null; };
     if (e.server) {
       const port = e.l.port, k = port === 22 ? 'sshd' : daemonKey(dev, { proto: 'tcp', port });
-      // sshd：特權的那個（root）與登入之後換成那個帳號的子程式（privilege separation）
-      if (port === 22) users.push({ comm: 'sshd', pid: pid0 + 2, fd: 4, uid: acctUid(dev, o.user, e.login) }, { comm: 'sshd', pid: pid0, fd: 4, uid: 0 });
-      else if (k === 'vsftpd' || port === 20 || (port > 1023 && has('tcp', 21))) users.push({ comm: 'vsftpd', pid: pid0 + 1, fd: 0, uid: 65534 }, { comm: 'vsftpd', pid: pid0, fd: 0, uid: 0 });
+      // sshd：特權的那個（root，[priv]）與沒有權限的那個（登入之前是帳號 sshd 的 [net]，登入之後換成那個帳號的 user@notty）—— 見 engine/proctab.js
+      if (port === 22) users.push(proc(e.apid || pid0 + 1, 4) || { comm: 'sshd', pid: e.apid || pid0 + 1, fd: 4, uid: U.sshd ?? 109 }, proc(pid0, 4) || { comm: 'sshd', pid: pid0, fd: 4, uid: 0 });
+      else if (k === 'vsftpd' || port === 20 || (port > 1023 && has('tcp', 21))) users.push(proc(pid0 + 1, 0) || { comm: 'vsftpd', pid: pid0 + 1, fd: 0, uid: 65534 }, proc(pid0, 0) || { comm: 'vsftpd', pid: pid0, fd: 0, uid: 0 });
       else if (P[k]) users.push(own(procs.list.find((q) => q.key === k + ':w') || P[k], 9));
     } else {
       const comm = { 22: 'ssh', 21: 'ftp', 23: 'telnet' }[e.r.port] || (e.l.port === 20 || e.r.port === 20 ? 'ftp' : null);

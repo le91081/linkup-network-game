@@ -21,7 +21,7 @@ export const BASH_BUILTINS = new Set(['.', ':', '[', 'alias', 'bg', 'bind', 'bre
 const W = (s) => s.split(' ');
 const TABLE = [
   ['b', W('ls cat head tail wc sort uniq cut tr tee mkdir rmdir rm mv cp md5sum dd fold touch date uname whoami seq sleep pwd echo printf env printenv true false test [ dircolors df kill')],
-  ['b', W('grep egrep fgrep less more awk mawk hostname clear dmesg mount umount ss nstat sudo which bash sh dash id groups getent dnsdomainname domainname nisdomainname ypdomainname tcpdump')],
+  ['b', W('grep egrep fgrep less more awk mawk hostname clear dmesg mount umount ss nstat sudo which bash sh dash id groups getent dnsdomainname domainname nisdomainname ypdomainname tcpdump ps uptime free w who users')],
   ['b', W('ping ping6 tracepath tracepath6 traceroute traceroute6 mtr dig nslookup delv host curl wget ssh scp sftp ssh-keygen ssh-copy-id nc netcat ncat telnet ftp tftp')],
   ['b', W('nmcli iperf iperf3 snmpget snmpset snmpwalk systemctl resolvectl systemd-resolve timedatectl certbot')],
   ['bs', ['ip']],

@@ -23,7 +23,7 @@ import { computeAuth } from './sim/auth.js';
 import { dnsList, hash, ifaceMac, isVlanSw, vrfOf } from './sim/core.js';
 import { flowsTick } from './sim/bandwidth.js';
 import { roceTick } from './roce.js';
-import { computeDos, dosLog } from './dos.js';
+import { computeDos, dosLog, floodTrack } from './dos.js';
 import { fsbTick } from './utm.js';
 import { prepMacsec } from './cts.js';
 import { computeFc } from './fc.js';
@@ -166,6 +166,7 @@ export function recompute(state) {
       if (state.attacks.some((a) => a && a.cp)) { const cp = computeCopp(state, (from, spec) => transact(state, from, spec)); state.rt.copp = cp.byDev; state.rt.dos.list.push(...cp.list); }
       dosLog(state, (d, sev, forti) => logEvent(state, d, sev, '', '', forti));
     }
+    floodTrack(state); // 主機被 SYN flood 打的時段（負載平均）
     flowsTick(state);
     // 訓練工作的 RDMA 流量（無損乙太網路）：pause、丟棄、ECN 標記累加到計數器；watchdog 關掉佇列時記一筆
     if ((state.rdma || []).length) {

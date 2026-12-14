@@ -1083,7 +1083,7 @@ export function transact6(state, fromId, dst, spec = {}) {
   }
   // back：對方看到的這條連線（IPv6 沒有 NAT，就是反過來）；mss6：兩端在 SYN / SYN-ACK 裡說的（路上的 adjust-mss 改過之後）比較小的那一個
   if (spec.keep && !ctx.quiet) {
-    sockEstab(state, fromId, { cid: spec.keep, v6: true, l: { ip: from, port: sport }, r: { ip: dst, port: req.dport }, comm: spec.comm || null });
+    sockEstab(state, fromId, { cid: spec.keep, v6: true, l: { ip: from, port: sport }, r: { ip: dst, port: req.dport }, comm: spec.comm || null, login: spec.login || null });
     sockEstab(state, a.dev, { cid: spec.keep, v6: true, l: { ip: dst, port: req.dport }, r: { ip: from, port: sport }, server: true, login: spec.login || null });
   }
   return done({ ok: true, responder: a.dev, rxIf: a.rxIf, ...(mss ? { mss } : {}), ...(spec.keep ? { back: { src: dst, dst: from, sport: req.dport, dport: sport }, mss6: Math.max(1, Math.min(req.mss, rep.mss)) } : {}) });

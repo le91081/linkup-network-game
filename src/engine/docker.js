@@ -5,8 +5,19 @@
 //   -p 127.0.0.1:3000:3000 只綁在 127.0.0.1：只有主機自己連得到，別台連不進來
 //   主機的埠對到容器裡沒有程式在聽的埠：連得上主機，但馬上被重設 (Connection reset by peer)
 //   沒有發佈的埠（例如資料庫的 3306）：外面完全連不到，這通常是對的
-// d.docker = { containers: [{ id, name, image, state: 'running' | 'exited', ip, created, publish: [{ hostIp, host, ctr, proto }] }] }
+// d.docker = { containers: [{ id, name, image, state: 'running' | 'exited', ip, created, started, pid, publish: [{ hostIp, host, ctr, proto }] }] }
+//   pid：關卡進行中才啟動的容器，啟動時發的第一個 pid（docker-proxy、containerd-shim、容器裡的程式從這裡往後排：engine/procs.js 的 ctrProcs）；
+//   關卡一開始就在跑的沒有 pid：它們是開機時 dockerd 叫起來的
 import { parseIp, fmtIp } from './ip.js';
+import { allocPid } from './procs.js';
+
+const CTR_PIDS = 48; // 一個容器啟動時用掉的 pid（每個程式的執行緒也佔號碼）
+/** 啟動容器（docker start / restart、面板的「啟動」）：新的一組程式 */
+export function ctrStart(state, d, c) {
+  Object.assign(c, { state: 'running', started: state.clock });
+  const p = allocPid(state, d.id, CTR_PIDS);
+  if (p) c.pid = p; else delete c.pid;
+}
 
 export const IMAGES = {
   nginx: { ports: [80], cmd: '"/docker-entrypoint.…"', desc: 'Nginx 網頁伺服器（容器裡聽 80）' },
@@ -39,6 +50,8 @@ export function addContainer(state, d, { name, image, publish = [] }) {
   const k = dk.seq = (dk.seq || 1) + 1;
   const id = (k * 2654435761 >>> 0).toString(16).padStart(8, '0') + 'a3c9';
   const ctr = { id, name: n, image, state: 'running', ip: `172.17.0.${k}`, created: state.clock, publish: publish.map((p) => ({ hostIp: p.hostIp || '0.0.0.0', host: +p.host, ctr: +p.ctr, proto: p.proto || 'tcp' })) };
+  const pid = allocPid(state, d.id, CTR_PIDS);
+  if (pid) ctr.pid = pid;
   dk.containers.push(ctr);
   return { ctr };
 }

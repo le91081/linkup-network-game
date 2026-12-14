@@ -558,7 +558,7 @@ function transactInner(state, fromId, spec) {
     const clamp = spec.keep && (ctx.mssClamp != null || ctx.mssUp != null || ctx.mssDown != null) ? { both: ctx.mssClamp, up: ctx.mssUp, down: ctx.mssDown } : null;
     // 保持的連線：兩端各記一筆 ESTAB（ss 看得到；伺服器那端看到的是 NAT 之後的位址）
     if (spec.keep && !QUIET) {
-      sockEstab(state, fromId, { cid: spec.keep, l: { ip: srcIp, port: sp }, r: { ip: spec.dst, port: spec.dport }, comm: spec.comm || null });
+      sockEstab(state, fromId, { cid: spec.keep, l: { ip: srcIp, port: sp }, r: { ip: spec.dst, port: spec.dport }, comm: spec.comm || null, login: spec.login || null });
       sockEstab(state, a.dev, { cid: spec.keep, l: { ip: rv.src, port: rv.sport }, r: { ip: rv.dst, port: rv.dport }, server: true, login: spec.login || null });
     }
     // back：對方看到的這條連線（路上的 NAT 改過之後的位址與埠）—— 對方先開口的時候（FTP 伺服器的回應、主動關閉）要從這一組位址送

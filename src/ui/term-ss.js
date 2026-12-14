@@ -673,7 +673,7 @@ const PROTOS = { 0: 'ip', 1: 'icmp', 2: 'igmp', 6: 'tcp', 17: 'udp', 41: 'ipv6',
  * 回傳 ssMain 的結果，多了 socks（這台全部的 socket）
  */
 export function ssRun(argv, env) {
-  const { socks, sum } = hostSockets(env.state, env.dev, { user: env.user });
+  const { socks, sum } = hostSockets(env.state, env.dev, { user: env.user, cmd: env.cmd });
   const all = [...socks, ssSelf(env.pid, env.root ? 0 : 1000)];
   // net.ipv4.ip_local_port_range（臨時埠的範圍：這些埠不查 /etc/services）
   const range = String((env.dev.sysctl || {})['net.ipv4.ip_local_port_range'] || '32768 60999').split(/\s+/).map(Number);

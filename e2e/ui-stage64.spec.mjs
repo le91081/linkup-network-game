@@ -3282,3 +3282,59 @@ test('ss（iproute2 6.1.0）：在聽的埠是哪個程式要 sudo 才看得到�
   await expect(out(page)).toContainText('看起來像關掉了，其實一個也沒關');
   expect(await scan(page, '#panel', 'ss')).toEqual([]);
 });
+
+test('ps / uptime / free / w / who（procps-ng 4.0.4、coreutils 9.4）：ps 是 tty1 上的 bash 與 ps 自己、sudo ps 在 sudo 開的 pts/0；sftp 連進來之後 ps 看得到 sshd 的三個程式、w 與 uptime 多一個 session（who 照 utmp 沒有）；free 跟 /proc/meminfo 同一份數字，free -s 照模擬時鐘重印到 Ctrl+C', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143', false);
+  await page.evaluate(() => {
+    const app = window.linkup, d = app.state.devices.srv;
+    if (!d.services.some((x) => x.port === 22)) d.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    app.paused = true;
+    app.changed();
+  });
+  const lines = page.locator('#panel .term-out .tl');
+  await pick(page, 'srv', '終端機');
+  // 自己的、在這個終端機上的：登入的 bash 與 ps；sudo 開一個新的 pty
+  await typeCmd(page, 'clear', 'ps');
+  await expect(lines.filter({ hasText: /^ +PID TTY +TIME CMD$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +\d+ tty1 +00:00:00 (bash|ps)$/ })).toHaveCount(2);
+  await typeCmd(page, 'clear', 'sudo ps');
+  await expect(lines.filter({ hasText: /^ +\d+ pts\/0 +00:00:00 (sudo|ps)$/ })).toHaveCount(2);
+  await typeCmd(page, 'clear', 'ps aux | head -3', 'ps -e --forest -o pid,cmd | tail -5');
+  await expect(lines.filter({ hasText: /^USER +PID %CPU %MEM +VSZ +RSS TTY +STAT START +TIME COMMAND$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^root +1 .* Ss .* \/sbin\/init$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +\d+ +\\_ ps -e --forest -o pid,cmd$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +\d+ +\\_ tail -5$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +\d+  \\_ -bash$/ })).toHaveCount(1);
+  // 使用者的 systemd --user 比 login 晚啟動：PID 1 的子程式照啟動的時間排，印在最後
+  await expect(lines.filter({ hasText: /^ +\d+ \/usr\/lib\/systemd\/systemd --user$/ })).toHaveCount(1);
+  // 畫面窄：COMMAND 切在畫面的寬度
+  await typeCmd(page, 'clear', 'ps -ef');
+  await expect(out(page)).toContainText('最後一欄（COMMAND）切在畫面的寬度');
+  // PC 用 sftp 連進來：sshd 的 listener、[priv]、登入帳號的子程式與 sftp-server；w 與 uptime 多一個 session
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'sftp netadmin@10.10.99.30', 'yes', 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText('Connected to 10.10.99.30.');
+  await pick(page, 'srv', '終端機');
+  await typeCmd(page, 'clear', 'ps -e --forest -o user,cmd | grep -A3 listener', 'w | cat', 'who', 'uptime');
+  await expect(lines.filter({ hasText: /^root +sshd: \/usr\/sbin\/sshd -D \[listener\] 0 of 10-100 startups$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^root +\\_ sshd: netadmin \[priv\]$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^netadmin +\\_ sshd: netadmin@notty$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^netadmin +\\_ \/usr\/lib\/openssh\/sftp-server$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^netadmin +10\.10\.10\.21 +\d\d:\d\d .* sshd: netadmin \[priv\]$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^user +tty1 +\d{4}-\d\d-\d\d \d\d:\d\d$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ \d\d:\d\d:\d\d up .*,  2 users,  load average: / })).toHaveCount(2);
+  // free 與 /proc/meminfo；free -s 1 照模擬時鐘再印一次，Ctrl+C 停（結束狀態 130）
+  await typeCmd(page, 'clear', 'free', 'grep MemTotal /proc/meminfo', 'cat /proc/loadavg');
+  const total = (await lines.filter({ hasText: /^Mem:/ }).first().innerText()).split(/\s+/)[1];
+  await expect(lines.filter({ hasText: new RegExp(`^MemTotal: +${total} kB$`) })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\d+\.\d\d \d+\.\d\d \d+\.\d\d \d+\/\d+ \d+$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'free -m -s 1');
+  await expect(lines.filter({ hasText: /^Mem:/ })).toHaveCount(1);
+  await tick(page, 1);
+  await expect(lines.filter({ hasText: /^Mem:/ })).toHaveCount(2);
+  await page.locator('#panel .term-input').press('Control+c');
+  await typeCmd(page, 'echo $?');
+  await expect(lines.filter({ hasText: /^130$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'ps')).toEqual([]);
+});

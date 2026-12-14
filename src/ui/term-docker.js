@@ -2,7 +2,7 @@
 import { h, button, toast } from './dom.js';
 import { inp, sel, field, note, cardHead, badge, del } from './form.js';
 import { fmtDur } from '../engine/sim.js';
-import { IMAGES, findCtr, addContainer, parsePublish, portsText, imageBase, imagePorts } from '../engine/docker.js';
+import { IMAGES, findCtr, addContainer, ctrStart, parsePublish, portsText, imageBase, imagePorts } from '../engine/docker.js';
 
 const pad = (s, n) => String(s).padEnd(n);
 /** docker inspect 的 NetworkSettings.Ports：映像檔聽的埠，有發佈的列出主機的位址與埠 */
@@ -60,7 +60,7 @@ export function dockerCmd(app, dev, args, print, commit) {
   if (sub === 'start' || sub === 'restart') {
     const clash = c.publish.find((p) => ctrs.some((x) => x !== c && x.state === 'running' && x.publish.some((q) => q.host === p.host && q.proto === p.proto)));
     if (clash) { print(`Error response from daemon: driver failed programming external connectivity on endpoint ${c.name}: Bind for ${clash.hostIp}:${clash.host} failed: port is already allocated`, 'bad'); return; }
-    Object.assign(c, { state: 'running', started: st.clock });
+    ctrStart(st, dev, c);
     print(c.name); commit(); return;
   }
   if (sub === 'rm') {
@@ -108,7 +108,7 @@ export function dockerTab(ctx, body) {
             // 和 docker start 一樣：主機的埠已經被別的容器佔走就起不來
             const clash = c.publish.find((p) => ctrs.some((x) => x !== c && x.state === 'running' && x.publish.some((q) => q.host === p.host && q.proto === p.proto)));
             if (clash) return toast(`Bind for ${clash.hostIp}:${clash.host} failed: port is already allocated（主機的 ${clash.host} 已經發佈給別的容器）`, 'bad', 6000);
-            Object.assign(c, { state: 'running', started: state.clock });
+            ctrStart(state, dev, c);
           }
           ctx.commit(true);
           return undefined;

@@ -15576,7 +15576,7 @@ console.log('\nhostname 3.23、getent（glibc nss/getent.c）、/etc/passwd、/e
     'hostname 的 usage() 是 exit(-1)：結束狀態 255（--help 也是）；選項錯誤之後的 usage 印在 stdout、多的參數印在 stderr；長選項的縮寫有三種可能');
   const G = (a, c = base) => { const r = I.getentCmd(a.split(' ').filter(Boolean), c); return [...txt(r), 'rc=' + r.code]; };
   ok(J(G('passwd root 1000 nosuch')) === J(['root:x:0:0:root:/root:/bin/bash', 'user:x:1000:1000:user:/home/user:/bin/bash', 'rc=2']) && J(G('group sudo 27 lxd')) === J(['sudo:x:27:user', 'sudo:x:27:user', 'lxd:x:101:user', 'rc=0'])
-    && G('passwd').length === 20 && G('passwd')[15] === 'irc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin' && J(G('initgroups user nosuch')) === J(['user                  4 24 27 30 46 101', 'nosuch               ', 'rc=0'])
+    && G('passwd').length === 35 && G('passwd')[15] === 'irc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin' && G('passwd')[25] === 'syslog:x:103:104::/nonexistent:/usr/sbin/nologin' && J(G('initgroups user nosuch')) === J(['user                  4 24 27 30 46 101', 'nosuch               ', 'rc=0'])
     && J(G('shadow root')) === J(['rc=2']) && J(G('shadow')) === J(['rc=0']) && J(G('ethers')) === J(['!Enumeration not supported on ethers', 'rc=3'])
     && J(G('foo')) === J(['!Unknown database: foo', "Try 'getent --help' or 'getent --usage' for more information.", 'rc=1']) && J(G('')) === J(['!getent: wrong number of arguments', "!Try 'getent --help' or 'getent --usage' for more information.", 'rc=1'])
     && J(G('-x passwd')) === J(["!getent: invalid option -- 'x'", "!Try 'getent --help' or 'getent --usage' for more information.", 'rc=64']) && J(G('-s pass:dns passwd root')) === J(['rc=2'])
@@ -15590,8 +15590,15 @@ console.log('\nhostname 3.23、getent（glibc nss/getent.c）、/etc/passwd、/e
     && J(G('-A ahosts v6only.example.com').slice(0, 1)) === J(['2001:db8::80    STREAM v6only.example.com']),
     'getent hosts：列出全部時 ::1 那一行變成 127.0.0.1、其他 IPv6 的行跳過；名稱先找 IPv6 再找 IPv4（ip6-loopback 是 ::1）；ahosts 每個位址三筆、AI_ADDRCONFIG 沒有 IPv6 就不問 AAAA（-A 關掉）');
   ok(J(I.hostsLines('pc-1').slice(0, 5)) === J(['127.0.0.1 localhost', '127.0.1.1 pc-1', '', '# The following lines are desirable for IPv6 capable hosts', '::1     ip6-localhost ip6-loopback'])
-    && I.groupLines({ user: 'user', docker: true }).slice(-3).join('|') === 'lxd:x:101:user|user:x:1000:|docker:x:988:user' && I.passwdLines({ user: 'user' }).at(-1) === 'user:x:1000:1000:user:/home/user:/bin/bash',
-    '/etc/hosts 是 subiquity 的 HOSTS_CONTENT；/etc/group 的成員、/etc/passwd 的密碼欄是 x');
+    && I.groupLines({ user: 'user', docker: true }).slice(-3).join('|') === 'fwupd-refresh:x:989:|user:x:1000:|docker:x:988:user' && I.passwdLines({ user: 'user' }).at(-1) === 'user:x:1000:1000:user:/home/user:/bin/bash'
+    && I.groupLines({ user: 'user' }).includes('adm:x:4:syslog,user') && I.groupLines({ user: 'user' }).includes('lxd:x:101:user') && I.groupLines({ user: 'user' }).includes('messagebus:x:102:'),
+    '/etc/hosts 是 subiquity 的 HOSTS_CONTENT；/etc/group 的成員（adm 裡有 syslog）、/etc/passwd 的密碼欄是 x');
+  // 關卡給的服務的套件建的帳號（UID 110 起）、之後 adduser 建的 FTP / SSH 帳號（1001 起，也在 users 群組）
+  const pdev = { services: [{ proto: 'tcp', port: 25 }, { proto: 'udp', port: 53 }], ftpUsers: [{ user: 'alice', pass: 'x' }] };
+  const pw = I.passwdLines({ user: 'user', dev: pdev }), gr = I.groupLines({ user: 'user', dev: pdev });
+  ok(pw.slice(-3).join('|') === 'postfix:x:110:110::/var/spool/postfix:/usr/sbin/nologin|bind:x:111:111::/var/cache/bind:/usr/sbin/nologin|alice:x:1001:1001:,,,:/home/alice:/bin/bash'
+    && gr.includes('users:x:100:alice') && gr.at(-1) === 'alice:x:1001:' && gr.includes('postfix:x:110:'),
+    '/etc/passwd 之後裝的服務的套件建的帳號（postfix、bind：UID 與 GID 從 110 往上）、adduser 建的帳號（1001 起，加進 users 群組）');
 }
 console.log('\ntcpdump 4.99.4 / libpcap 1.10.4（ui/term-tcpdump.js、ui/term-bpf.js）');
 {
@@ -15840,6 +15847,134 @@ console.log('\nss（iproute2 6.1.0：ui/term-ss.js、engine/hostsock.js、engine
     ok(has(tw, /^0 +0 +10\.20\.0\.50:\d+ +10\.10\.0\.10:22 +timer:\(timewait,4\d(\.\d+)?sec,0\)/) && gone.out.length === 1 && /^TCP: +\d+ \(estab 0, closed \d+, orphaned 0, timewait 1\)$/.test(sum.out[1])
       && k.err.join() === 'SOCK_DESTROY answers: Operation not permitted' && k.out.length === 2 && kr.err.length === 0 && kr.out.length === 1 && late.out.length === 1,
     '離開之後：先關的用戶端留在 TIME-WAIT（60 秒，之後就不見了）、伺服器上沒有了；一般帳號的 -K 被拒絕又照樣列出來（改讀 /proc），root 的這個模擬不關、什麼都不印');
+  }
+}
+console.log('\nps / uptime / free / w / who（procps-ng 4.0.4、coreutils 9.4：ui/term-ps.js、ui/term-procps.js、engine/proctab.js）');
+{
+  const { psCmd } = await import('../src/ui/term-ps.js');
+  const { procpsRun } = await import('../src/ui/term-procps.js');
+  const { procTable, memInfo, loadAvg } = await import('../src/engine/proctab.js');
+  const { allocPid } = await import('../src/engine/procs.js');
+  const { accounts } = await import('../src/ui/term-id.js');
+  const { deviceTime, hostZone } = await import('../src/engine/ops.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  const J = (x) => JSON.stringify(x);
+  const ENV = { SHELL: '/bin/bash', PWD: '/home/user', LOGNAME: 'user', HOME: '/home/user', LANG: 'C.UTF-8', TERM: 'linux', USER: 'user', SHLVL: '1', PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' };
+  // 跟終端機一樣：bash 照管線 fork 出每一段（sudo 再多監看的 sudo 與指令本身），程式表裡就有這個指令自己
+  const ctxOf = (st, id, line, o = {}) => {
+    const dev = st.devices[id], sudo = !!o.sudo, segs = [line, ...(o.pipe || [])];
+    const tab = procTable(st, dev, { user: 'user', cmd: { pid0: allocPid(st, id, segs.length + (sudo ? 2 : 0)), segs, sudo } });
+    const devs = {}, chr = (p, a, b) => { devs[p] = { chr: true, dev: (a << 8) | b }; };
+    for (let i = 0; i < 64; i++) chr(`/dev/tty${i}`, 4, i);
+    chr('/dev/null', 1, 3); if (sudo) chr('/dev/pts/0', 136, 0); devs['/dev/sda'] = { chr: false, dev: 0 };
+    const env = { ...ENV, ...(o.env || {}) };
+    return { state: st, dev, tab, mem: memInfo(st, dev, tab), load: loadAvg(st, dev, tab), now: deviceTime(st, dev).ms, zone: hostZone(dev), env, cols: o.cols || 0, rows: 24,
+      stdinTty: sudo ? 'pts/0' : 'tty1', euid: sudo ? 0 : 1000, tty: sudo ? 'pts/0' : 'tty1', ttyDev: sudo ? 136 << 8 : (4 << 8) | 1, acct: accounts({ user: 'user', dev }), devs,
+      kernel: '6.8.0-45-generic', environ: Object.entries(env).map(([k, v]) => `${k}=${v}`).join(' ') };
+  };
+  const argv = (a) => (Array.isArray(a) ? a : a.split(' ').filter(Boolean));
+  const P = (st, a, o = {}) => psCmd(argv(a), ctxOf(st, o.dev || 'new', ['ps', ...argv(a)].join(' '), o));
+  const R = (st, prog, a, o = {}) => procpsRun(prog, argv(a), ctxOf(st, o.dev || 'new', [prog, ...argv(a)].join(' '), o));
+  const s = fresh('l71');
+  {
+    const e = (a) => P(s, a).err[0];
+    const bad = P(s, '--foo'), x = P(s, '-x'), bx = P(s, 'x');
+    ok(J(P(s, '-V').out) === J(['ps from procps-ng 4.0.4']) && bad.code === 1 && !bad.out.length && J(bad.err.slice(0, 4)) === J(['error: unknown gnu long option', '', 'Usage:', ' ps [options]'])
+      && bad.err.at(-1) === 'For more details see ps(1).' && e('-p') === 'error: list of process IDs must follow -p' && e('-p abc') === 'error: process ID list syntax error'
+      && e('-u nobodyx') === 'error: user name does not exist' && e('-e -V') === 'error: the option is exclusive: -V' && e('-o pid,bogus') === 'error: unknown user-defined format specifier "bogus"'
+      && e('-T -L') === "error: thread flags conflict; can't use both -L and -T" && e('f -L') === 'error: thread display conflicts with forest display' && e('-y') === 'error: modifier -y without format -l makes no sense'
+      && e('-t sda') === 'error: list member was not a TTY' && e('--sort=') === 'error: improper sort list'
+      && x.code === 0 && x.out[0] === '    PID TTY      STAT   TIME COMMAND' && x.out[0] === bx.out[0] && P(s, '-aux').out[0] === P(s, 'aux').out[0],
+    'ps 的選項：先當 UNIX 的解析、失敗了整個當 BSD 的再來一次（-x、-aux 就這樣變成 BSD 的），兩次都不行印第一次的錯誤與用法（stderr，結束狀態 1）');
+    const h = P(s, '--help'), ht = P(s, '--help t'), ha = P(s, '--help=all');
+    ok(J(h.out) === J(['', 'Usage:', ' ps [options]', '', " Try 'ps --help <simple|list|output|threads|misc|all>'", "  or 'ps --help <s|l|o|t|m|a>'", ' for additional help text.', '', 'For more details see ps(1).'])
+      && ht.out.includes('Show threads:') && !ht.out.includes('Basic options:') && ha.out.includes(' -A, -e               all processes') && ha.out.includes('                      display help and exit') && h.code === 0,
+    'ps --help：預設只印怎麼看各段的說明，--help t / --help=all 印那幾段（help.c 的原文）');
+  }
+  {
+    const d = P(s, ''), a = P(s, 'aux'), bash = d.out.find((l) => / bash$/.test(l)), me = d.out.at(-1);
+    ok(d.out[0] === '    PID TTY          TIME CMD' && d.out.length === 3 && /^ +\d+ tty1     00:00:00 bash$/.test(bash) && /^ +\d+ tty1     00:00:00 ps$/.test(me) && +bash.trim().split(' ')[0] < +me.trim().split(' ')[0],
+      'ps：自己的、在這個終端機（tty1）上的程式 —— 登入的 bash 與 ps 自己（pid 比較大）');
+    ok(a.out[0] === 'USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND' && /^root +1 +0\.\d +0\.\d +\d+ +\d+ \? +Ss +\w{3}\d\d +\d+:\d\d \/sbin\/init$/.test(a.out[1])
+      && /^root +2 +0\.0 +0\.0 +0 +0 \? +S +\w{3}\d\d +0:00 \[kthreadd\]$/.test(a.out[2]) && a.out.some((l) => /^message\+ .* Ss .* @dbus-daemon --system .* --syslog-only$/.test(l))
+      && a.out.some((l) => /^syslog .* Ssl .* \/usr\/sbin\/rsyslogd -n -iNONE$/.test(l)) && a.out.some((l) => /^www-data .* nginx: worker process$/.test(l))
+      && a.out.some((l) => /^root .* SLsl .* \/sbin\/multipathd -d -s$/.test(l)) && a.out.some((l) => /^root .* S<s .*\/systemd-journald$/.test(l)) && a.out.some((l) => /\[kworker\/R-rcu_g\]$/.test(l))
+      && /^user +\d+ +0\.0 +0\.\d +\d+ +\d+ tty1 +R\+ +\d\d:\d\d +0:00 ps aux$/.test(a.out.at(-1)) && a.out.slice(1).every((l, k, all) => !k || +l.split(/ +/)[1] > +all[k - 1].split(/ +/)[1]),
+    'ps aux：每個程式一列（照 pid）：核心的執行緒在 [] 裡、帳號名稱太長是 message+、STAT 的 s（session leader）、l（多執行緒）、L（鎖住記憶體）、<（nice 小於 0）、+（前景）');
+    const w80 = P(s, 'aux', { cols: 80 }), dbus = w80.out.find((l) => /dbus-daemon/.test(l));
+    ok(dbus.length === 80 && w80.out.every((l) => l.length <= 80) && P(s, 'aux', { cols: 60 }).out[1].length > 60 && P(s, 'auxww', { cols: 80 }).out.some((l) => /--syslog-only$/.test(l))
+      && P(s, 'aux --cols 100').out.find((l) => /dbus-daemon/.test(l)).length === 100 && P(s, 'aux', { cols: 80, env: { COLUMNS: '90' } }).out.find((l) => /dbus-daemon/.test(l)).length === 90,
+    '輸出到終端機：COMMAND 切在畫面的寬度（80）；固定的欄位就放不下的話當作兩倍寬（換行）；ww 不切、--cols 與 $COLUMNS 指定寬度');
+  }
+  {
+    const ef = P(s, '-ef'), lg = ef.out.find((l) => /\/bin\/login -p -- user$/.test(l)), bash = ef.out.find((l) => / -bash$/.test(l));
+    ok(ef.out[0] === 'UID          PID    PPID  C STIME TTY          TIME CMD' && /^root +\d+ +1 +0 +\w{3}\d\d tty1 +00:00:00 \/bin\/login -p -- user$/.test(lg) && bash.split(/ +/)[2] === lg.split(/ +/)[1]
+      && P(s, '-l').out[0] === 'F S   UID     PID    PPID  C PRI  NI ADDR SZ WCHAN  TTY          TIME CMD' && /^4 S  1000 .* 80   0 - +\d+ do_wai tty1     00:00:00 bash$/.test(P(s, '-l').out[1])
+      && /^0 R  1000 .* -      tty1     00:00:00 ps$/.test(P(s, '-l').out[2]) && P(s, 'l').out[0] === 'F   UID     PID    PPID PRI  NI    VSZ   RSS WCHAN  STAT TTY        TIME COMMAND'
+      && P(s, '-lc').out[0] === 'F S   UID     PID    PPID CLS PRI ADDR SZ WCHAN  TTY          TIME CMD' && P(s, '-ly').out[0] === 'S   UID     PID    PPID  C PRI  NI   RSS    SZ WCHAN  TTY          TIME CMD'
+      && P(s, '-F').out[0] === 'UID          PID    PPID  C    SZ   RSS PSR STIME TTY          TIME CMD' && P(s, '-j').out[0] === '    PID    PGID     SID TTY          TIME CMD'
+      && P(s, 'axj').out[0] === '   PPID     PID    PGID     SID TTY        TPGID STAT   UID   TIME COMMAND' && P(s, 's').out[0] === '  UID     PID          PENDING          BLOCKED          IGNORED           CAUGHT STAT TTY        TIME COMMAND'
+      && P(s, 'v').out[0] === '    PID TTY      STAT   TIME  MAJFL   TRS   DRS   RSS %MEM COMMAND' && P(s, '-fL').out[0] === 'UID          PID    PPID     LWP  C NLWP STIME TTY          TIME CMD'
+      && P(s, '-O rss').out[0] === '    PID   RSS S TTY          TIME COMMAND' && P(s, 'O rss').out[0] === '    PID   RSS S TTY          TIME COMMAND' && / bash$/.test(P(s, 'O rss').out[1]),
+    'ps -ef / -l / l / -lc / -ly / -F / -j / axj / s / v / -fL / -O / O：每一種格式的欄位（sortformat.c）；登入的 bash 的 F 是 4（login 用 root 換帳號）、ps 自己是 0');
+    const su = P(s, '', { sudo: true }), t = P(s, '-o pid,tty,ruser,user,stat,cmd -t tty1,pts/0', { sudo: true });
+    ok(su.out.length === 3 && /^ +\d+ pts\/0    00:00:00 sudo$/.test(su.out[1]) && /^ +\d+ pts\/0    00:00:00 ps$/.test(su.out[2])
+      && t.out.some((l) => /^ +\d+ tty1     user     root     S\+   sudo ps -o /.test(l)) && t.out.some((l) => /^ +\d+ pts\/0    root     root     Ss   sudo ps -o /.test(l)) && /^ +\d+ pts\/0    root     root     R\+   ps -o /.test(t.out.at(-1)),
+    'sudo ps：sudo 開一個新的 pty（pts/0），監看的 sudo 是那裡的 session leader、指令在前景；tty1 上的 sudo 是 setuid 的（RUSER 還是 user）');
+  }
+  {
+    const n = P(s, '-C nginx -o pid='), none = P(s, '-p 99999'), kids = P(s, '-o comm --ppid ' + n.out[0].trim()), www = P(s, '-u www-data -o user,comm');
+    ok(n.out.length === 5 && n.out.every((l) => /^ +\d+$/.test(l)) && J(none.out) === J(['    PID TTY          TIME CMD']) && none.code === 1 && kids.out.length === 5 && kids.out.slice(1).every((l) => l === 'nginx')
+      && www.out.length === 5 && www.out.slice(1).every((l) => l === 'www-data nginx') && J(P(s, 'r').out.slice(1).map((l) => l.trim().split(/ +/).pop())) === J(['r'])
+      && P(s, '-N -u user -o user=').out.every((l) => l !== 'user') && P(s, 'h -o user -p 1').out[0] === 'root' && P(s, '-t 1 -o tty=').out.every((l) => l === 'tty1'),
+    'ps 選程式：-C 名稱、--ppid、-u 帳號、-p 沒有的 pid 只印標題（結束狀態 1）、r 只有在跑的、-N 反過來、-t 1 是 tty1、h 不印標題');
+    const f = P(s, '-e --forest -o pid,cmd').out, kt = f.findIndex((l) => / \[kthreadd\]$/.test(l)), init = f.findIndex((l) => / \/sbin\/init$/.test(l));
+    ok(kt === 1 && init > kt && f.some((l) => /^ +\d+  \\_ nginx: worker process$/.test(l)) && f.some((l) => /^ +\d+  \\_ -bash$/.test(l)) && f.some((l) => /^ +\d+      \\_ ps -e --forest -o pid,cmd$/.test(l))
+      && f.some((l) => /^ +\d+ \/usr\/lib\/systemd\/systemd --user$/.test(l)) && P(s, '-ejH').out.some((l) => /^ +\d+ +\d+ +\d+ \?        00:00:0\d   systemd-logind$/.test(l)),
+    'ps --forest：從後面往前找樹根（kthreadd 的樹先印），PID 1 的子程式印在同一層（ADOPTED）；-H 用兩個空白縮排、PID 1 的子程式也縮進去');
+    const rs = P(s, '-eo rss --sort=-rss --no-headers').out.map(Number), kp = P(s, 'ax k -pid -o pid h').out.map(Number), ms = P(s, '-eo user --sort=user,-pid h').out;
+    ok(rs.length > 50 && rs.every((v, k) => !k || v <= rs[k - 1]) && kp.every((v, k) => !k || v < kp[k - 1]) && ms.every((v, k) => !k || v >= ms[k - 1]) && P(s, 'f O P').err[0] === 'error: PPID sort and forest output conflict',
+      'ps --sort / k：- 是由大到小、前面的優先；O P 跟 f 衝突');
+  }
+  {
+    const a = P(s, 'aux').out, snapd = a.find((l) => /\/snapd\/snapd$/.test(l)).split(/ +/)[1];
+    const L = P(s, `-L -p ${snapd} -o pid,lwp,nlwp,comm`), m = P(s, `m -p ${snapd}`), mm = P(s, `-m -o pid,tid,stat,comm -p ${snapd}`);
+    const n = +L.out[1].trim().split(/ +/)[2];
+    ok(n > 5 && L.out.length === n + 1 && L.out.slice(1).every((l, k) => +l.trim().split(/ +/)[1] === +snapd + k) && /^ +\d+ \? +- +\d+:\d\d \/usr\/lib\/snapd\/snapd$/.test(m.out[1])
+      && m.out.slice(2).every((l) => l.startsWith('      - -        Ssl ')) && m.out.length === n + 2 && /^ +\d+       - - +snapd$/.test(mm.out[1]) && /^ +- +\d+ Ssl  -$/.test(mm.out[2]),
+    'ps -L 每條執行緒一列（LWP 接在 pid 後面）；m / -m 程式一列之後接每條執行緒（只屬於程式的欄位在執行緒那列是 -，反過來也是）');
+    const u1 = P(s, '-o pid,wchan,exe -p 1'), r1 = P(s, '-o pid,wchan,exe -p 1', { sudo: true }), sd = P(s, '-o pid,unit,slice,cgroup,lsession,seat,ouid -p 1', { sudo: true });
+    const mine = P(s, '-o supgrp=,unit=,lsession=,seat= -C bash');
+    ok(u1.out[1] === '      1 -      -' && /^      1 \S+ +\/usr\/lib\/systemd\/systemd$/.test(r1.out[1]) && !/ - /.test(r1.out[1]) && /^      1 init\.scope +-\.slice +0::\/init\.scope +- +- +-$/.test(sd.out[1])
+      && /^adm,cdrom,sudo,dip,plugdev,lxd,user +session-1\.scope +1 +seat0$/.test(mine.out[0]) && / unconfined$/.test(P(s, '-o pid,label -p 1').out[1]) && / rsyslogd \(enforce\)$/.test(P(s, '-o pid,label -C rsyslogd').out[1]),
+    '別人的程式的 WCHAN、EXE 看不到（-）；root 看得到 /proc/1/exe 是 systemd；systemd 的 unit / slice / cgroup、logind 的 session 與 seat、補充群組、AppArmor 的 label');
+    const sig = P(s, '-o pid,pending,blocked,ignored,caught -p 1').out[1], nm = P(s, '--signames -o blocked -p 1').out[1], aix = P(s, ['-o', '%p %c', '-p', '1']);
+    ok(sig === '      1 0000000000000000 7be3c0fe28014a03 0000000000001000 00000001000004ec' && nm === '    HUP,INT,QUIT' && P(s, '--signames -o blocked,pid -p 1').out[1].trim().startsWith('HUP,INT+')
+      && J(aix.out) === J(['    PID COMMAND        ', '      1 systemd        ']) && P(s, ['-o', '%p,%c']).err[0] === 'error: improper AIX field descriptor',
+    '訊號的遮罩：寬的畫面印 16 個十六進位；--signames 照 4.0.4 拿十進位讀十六進位的遮罩（issue #341）、放不下印 +；AIX 的 %p %c 要用空白隔開（4.0.4 的狀態機多一個空的欄位）');
+    const pf = P(s, '', { env: { PS_FORMAT: 'pid,user' } }), pfb = P(s, '', { env: { PS_FORMAT: 'nope' } });
+    ok(pf.out[0] === '    PID USER' && pfb.err[0] === 'warning: $PS_FORMAT ignored. (unknown user-defined format specifier "nope")' && pfb.out[0] === '    PID TTY          TIME CMD'
+      && / me\+ messag\+ dbus-daemon$/.test(P(s, '-o pid,user:3,euser:7,comm -C dbus-daemon').out[1]) && / me\+ messagebus$/.test(P(s, '-o pid,user:3,euser:7 -C dbus-daemon').out[1]),
+    '$PS_FORMAT 是預設的欄位（寫錯了警告、照原來的）；寬度放不下的帳號名稱切掉換成 +（最後一欄不切）');
+  }
+  {
+    const up = R(s, 'uptime', ''), pr = R(s, 'uptime', '-p'), since = R(s, 'uptime', '-s'), bad = R(s, 'uptime', 'x');
+    ok(/^ \d\d:\d\d:\d\d up (\d+ days?, +)?[ \d]\d:\d\d,  1 user,  load average: \d+\.\d\d, \d+\.\d\d, \d+\.\d\d$/.test(up.out[0]) && /^up (\d+ days?, )?\d+ hours?, \d+ minutes?$/.test(pr.out[0])
+      && /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(since.out[0]) && bad.code === 1 && bad.err.includes(' uptime [options]'),
+    'uptime：時間、開機多久、登入的人數（logind 的 session）、負載平均；-p、-s；多了參數印用法');
+    const fx = ctxOf(s, 'new', 'free'), m = fx.mem, fr = procpsRun('free', [], fx), num = fr.out[1].split(/ +/).slice(1).map(Number);
+    const fh = R(s, 'free', '-h'), fw = R(s, 'free', '-mtw'), fc = R(s, 'free', '-c 2 -s 1');
+    ok(fr.out[0] === '               total        used        free      shared  buff/cache   available' && num[0] === m.MemTotal && num[1] === m.MemTotal - m.MemAvailable && num[5] === m.MemAvailable
+      && num[4] === m.Buffers + m.Cached + m.SReclaimable && /^Swap: +(\d+) +0 +\1$/.test(fr.out[2]) && /^Mem: +\d+(\.\d)?Gi +\d+(\.\d)?Mi/.test(fh.out[1])
+      && fw.out[0] === '               total        used        free      shared     buffers       cache   available' && /^Total: /.test(fw.out[3]) && fc.out.length === 7 && fc.out[3] === ''
+      && R(s, 'free', '-b -k').err[0] === "free: Multiple unit options don't make sense." && R(s, 'free', '-s 0').err[0] === "free: seconds argument `0' is not positive number",
+    'free：used 是 MemTotal − MemAvailable、buff/cache 是 Buffers + Cached + SReclaimable（跟 /proc/meminfo 同一份數字）；-h、-w、-t、-c');
+    const w = R(s, 'w', ''), ws = R(s, 'w', '-s'), who = R(s, 'who', ''), wa = R(s, 'who', '-a');
+    ok(w.out[0] === up.out[0] && w.out[1] === 'USER     TTY      FROM             LOGIN@   IDLE   JCPU   PCPU WHAT' && /^user     tty1     -                \d\d:\d\d    0\.00s  \d\.\d\ds   \?    w$/.test(w.out[2])
+      && ws.out[1] === 'USER     TTY      FROM              IDLE WHAT' && /^user +tty1 +\d{4}-\d\d-\d\d \d\d:\d\d$/.test(who.out[0]) && /^ +system boot +\d{4}-/.test(wa.out[0]) && /^ +run-level 5 /.test(wa.out[1])
+      && /^user     - tty1         \d{4}-\d\d-\d\d \d\d:\d\d   \. +\d+$/.test(wa.out[2]) && J(R(s, 'who', '-q').out) === J(['user', '# users=1']) && J(R(s, 'users', '').out) === J(['user']),
+    'w：登入的每個 session 一列（PCPU 是 ?：w 自己還沒用到一個 tick）；who 照 utmp（開機、run-level、tty1 的登入；mesg 是 -）、-q、users');
   }
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
