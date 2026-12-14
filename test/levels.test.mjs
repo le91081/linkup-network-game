@@ -8342,6 +8342,7 @@ console.log('\n流量型的 DoS：線路被灌滿、業者的黑洞（RTBH）、
   const { iosSession, runningConfig } = await import('../src/engine/ios.js');
   const { iosRun } = await import('../src/ui/cli.js');
   const { kernCmd } = await import('../src/ui/term-kern.js');
+  const { ssRun } = await import('../src/ui/term-ss.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
   const fresh = () => {
     const lv = LEVELS.find((x) => x.id === 'l205'), s = lv.setup();
@@ -8399,8 +8400,13 @@ console.log('\n流量型的 DoS：線路被灌滿、業者的黑洞（RTBH）、
     ok(/Possible SYN flooding on port 443\. Dropping request\./.test(d0) && /TcpExtListenDrops +450000/.test(n0) && /TcpExtSyncookiesSent +0 /.test(n0) && /permission denied on key "net\.ipv4\.tcp_syncookies"/.test(deny) && /Invalid argument/.test(bad) && off === '0' && noCookie,
       'SYN cookie 關著：dmesg 是 Dropping request、nstat 的 ListenDrops 一直增加；改核心參數要 sudo、值要在範圍內');
     ok(/^net\.ipv4\.tcp_syncookies = 1$/m.test(set) && s.devices.api.sysctl['net.ipv4.tcp_syncookies'] === 1 && passes()[3] === '1' && dos('syn').cookies === true && /Sending cookies\./.test(sh('api', 'dmesg')) && /TcpExtSyncookiesSent +450000/.test(sh('api', 'nstat'))
-      && /TcpExtListenDrops +0 /.test(sh('api', 'nstat')) && /^net\.ipv4\.tcp_syncookies = 1\nnet\.ipv4\.tcp_max_syn_backlog = 4096/.test(sh('api', 'sysctl -a')) && sh('api', 'cat /proc/sys/net/ipv4/tcp_syncookies') === '1' && /LISTEN +0 +4096 +0\.0\.0\.0:443/.test(sh('api', 'ss -ltn')),
+      && /TcpExtListenDrops +0 /.test(sh('api', 'nstat')) && /^net\.ipv4\.tcp_syncookies = 1\nnet\.ipv4\.tcp_max_syn_backlog = 4096/.test(sh('api', 'sysctl -a')) && sh('api', 'cat /proc/sys/net/ipv4/tcp_syncookies') === '1',
       '打開 SYN cookie：SYN flood 還在，新的連線照樣進得來；dmesg 變成 Sending cookies，nstat 的 SyncookiesSent 在增加');
+    // ss：nginx 在聽 443（backlog 511），被打的埠的半開連線佇列是滿的（SYN-RECV，ss -tn 預設不列）
+    const ss = (a) => ssRun(a.split(' '), { state: s, dev: s.devices.api, user: 'u', root: false, cols: 0, pid: 4321 }).out;
+    const syn = ss('-tn state syn-recv'), conn = ss('-tn');
+    ok(ss('-ltn').some((l) => /^LISTEN 0 +511 +0\.0\.0\.0:443 +0\.0\.0\.0:\*/.test(l)) && syn.length === 512 && /^Recv-Q Send-Q +Local Address:Port +Peer Address:Port +Process$/.test(syn[0]) && syn.slice(1).every((l) => /:443 +\d+\.\d+\.\d+\.\d+:\d+ *$/.test(l)) && conn.length === 1,
+      'ss -ltn：nginx 在聽 443（Send-Q 是 backlog 511）；被 SYN flood 打的時候半開連線的佇列是滿的：ss -tn state syn-recv 有 511 筆、ss -tn 預設不列');
     delete s.devices.api.sysctl; settle(s);
     const dflt = passes()[3];
     const l179 = LEVELS.find((x) => x.id === 'l179').setup(); settle(l179);
@@ -15760,6 +15766,81 @@ console.log('\nHTTP 的要求與回應是真的封包（curl / wget 的明文 HT
     && tdTxt('GET / HTTP/1.1\r\nA: b\r\n\r\n', 1) === ': HTTP, length: 24\n\tGET / HTTP/1.1\n\tA: b\n\t' && tdTxt('230 Login successful.\r\n', 0, 21) === ': FTP: 230 Login successful.'
     && tdTxt('anything here\r\n', 0, 21) === ': FTP: anything here' && tdTxt('GET / HTTP/1.1\r\n', 0, 3128) === '' && tdTxt('GET / HTTP/1.1\r\nHost: abc\r\n\r\n', 0, 80, 66 + 20) === ': HTTP: GET / HTTP/1.1' && tdTxt('GET / HTTP/1.1\r\nHost: abc\r\n\r\n', 1, 80, 66 + 20) === ': HTTP, length: 29\n\tGET / HTTP/1.1 [|http]',
   'tcpdump 的文字協定：httpcmds 有 WebDAV 的方法、沒有 PATCH（只印 HTTP），大小寫不拘；沒有行尾印 [|http]；-v 印每一行；FTP 每個內容都印；只有 80 / 8080 當 HTTP（3128 照一般的 TCP）；-s 截掉的部分不影響第一行，-v 的時候截在一行的中間，那一行不印（print_txt_line 要看到行尾才印），直接接 [|http]');
+}
+console.log('\nss（iproute2 6.1.0：ui/term-ss.js、engine/hostsock.js、engine/socks.js、engine/procs.js）');
+{
+  const { ssRun } = await import('../src/ui/term-ss.js');
+  const { remoteOpen } = await import('../src/engine/remote.js');
+  const { closeFlow } = await import('../src/engine/sim.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  const run = (st, dev, line, o = {}) => ssRun(line.split(' ').filter(Boolean), { state: st, dev: st.devices[dev], user: 'user', root: false, cols: 0, pid: 4321, ...o });
+  const has = (r, re) => r.out.some((l) => re.test(l));
+  const count = (r, re) => r.out.filter((l) => re.test(l)).length;
+  {
+    const s = fresh('l71');
+    const v = run(s, 'new', '-V'), bad = run(s, 'new', '-Q'), syn = run(s, 'new', '-t foo'), port = run(s, 'new', '-tn sport = :zz');
+    ok(v.out.join('\n') === 'ss utility, iproute2-6.1.0' && v.code === 0 && bad.code === 255 && bad.err[0] === "ss: invalid option -- 'Q'" && bad.err[1] === 'Usage: ss [ OPTIONS ]'
+      && syn.code === 255 && syn.err[0] === 'ss: bison bellows (while parsing filter): "syntax error!" Sorry.' && port.code === 1 && port.err[0] === 'Error: "zz" does not look like a port.',
+    'ss -V 是 iproute2-6.1.0；不認得的選項印 usage、結束碼 255；過濾式的語法錯誤是 bison 的訊息；不像埠的埠號');
+    const ln = run(s, 'new', '-tln'), l4 = run(s, 'new', '-tln -4'), l6 = run(s, 'new', '-tln -f inet6'), named = run(s, 'new', '-tl'), noh = run(s, 'new', '-H -tln');
+    ok(ln.out[0] === 'State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess' && has(ln, /^LISTEN 0 +511 +0\.0\.0\.0:80 +0\.0\.0\.0:\* +$/) && has(ln, /^LISTEN 0 +511 +\[::\]:443 +\[::\]:\* +$/)
+      && has(ln, /^LISTEN 0 +4096 +127\.0\.0\.53%lo:53 +0\.0\.0\.0:\*/) && has(ln, /^LISTEN 0 +4096 +127\.0\.0\.54:53 +0\.0\.0\.0:\*/) && !has(ln, /127\.0\.0\.54%lo/)
+      && !has(l4, /\[::\]/) && l4.out.length === 5 && l6.out.length === 3 && l6.out.slice(1).every((l) => /^LISTEN 0 +511 +\[::\]:(80|443) /.test(l))
+      && has(named, /0\.0\.0\.0:https /) && has(named, /127\.0\.0\.53%lo:domain /) && has(named, /\[::\]:http /) && noh.out.length === 6 && noh.out.every((l) => /^LISTEN/.test(l)),
+    'ss -tln：nginx 兩種位址都聽（backlog 511），systemd-resolved 的 127.0.0.53%lo 與 127.0.0.54（4096）；-4、-f inet6；沒有 -n 印服務名稱；-H 不印標題');
+    const p = run(s, 'new', '-tlp sport = :80', { root: true }), pu = run(s, 'new', '-tlp sport = :80'), m = run(s, 'new', '-tlm sport = :80'), i = run(s, 'new', '-tli sport = :80');
+    const users = (p.out[1].match(/users:\(\((.*)\)\)/) || [])[1] || '', pids = [...users.matchAll(/pid=(\d+)/g)].map((x) => +x[1]);
+    ok(p.out.length === 3 && /^"nginx",pid=\d+,fd=5(\),\("nginx",pid=\d+,fd=5){4}$/.test(users) && pids.every((x, k) => !k || x < pids[k - 1]) && /"nginx",pid=\d+,fd=6\)\)/.test(p.out[2])
+      && pu.out.length === 3 && !has(pu, /users:/) && /^\t skmem:\(r0,rb131072,t0,tb16384,f0,w0,o0,bl0,d0\)$/.test(m.out[2]) && /^\t cubic cwnd:10$/.test(i.out[2]),
+    'sudo ss -tlp：nginx 的 master 與四個 worker 都拿著這個 socket（pid 大的在前，IPv4 是 fd 5、IPv6 是 fd 6）；一般帳號看不到；-m 的 skmem、-i 的 cubic');
+    const nl = run(s, 'new', '-A netlink'), nln = run(s, 'new', '-A netlink -n'), x = run(s, 'new', '-xl'), sum = run(s, 'new', '-s');
+    ok(has(nl, /^0 +0 +tcpdiag:ss\/4321 +\* *$/) && has(nl, /^0 +0 +rtnl:kernel +\* *$/) && has(nl, /^0 +0 +rtnl:systemd\/1 +\* *$/) && has(nln, /^0 +0 +4:4321 +\* *$/) && has(nln, /^0 +0 +0:0 +\* *$/) && has(nl, /:-\d+ /)
+      && has(x, /^u_str LISTEN 0 +4096 +\/run\/systemd\/private \d+ +\* 0 *$/) && has(x, /^u_seq LISTEN 0 +4096 +\/run\/udev\/control \d+ +\* 0 *$/) && has(x, /^u_str LISTEN 0 +4096 +\/run\/dbus\/system_bus_socket \d+/)
+      && /^Total: \d+$/.test(sum.out[0]) && /^TCP: +\d+ \(estab 0, closed \d+, orphaned 0, timewait 0\)$/.test(sum.out[1]) && sum.out[3] === 'Transport Total     IP        IPv6' && /^TCP\t +6 +4 +2 +$/.test(sum.out.find((l) => /^TCP\t/.test(l)) || ''),
+    'netlink 的 socket（核心的是 kernel、程式的是 名稱/pid，ss 自己的 tcpdiag，-n 印協定與 pid 的號碼）、unix 的 LISTEN（systemd、udev、dbus），ss -s 的統計');
+    const tty = run(s, 'new', '-tlnp', { root: true, cols: 80 });
+    ok(tty.out.every((l) => l.length <= 80) && tty.out.some((l) => /^ users:\(\("nginx"/.test(l)) && tty.out[0].length === 80,
+      '輸出到終端機（80 個字寬）：每一行剛好放滿畫面，放不下的 Process 欄換到下一行');
+  }
+  {
+    const s = fresh('l03'), u = run(s, 'pc-1', '-uanp', { root: true });
+    ok(has(u, /^ESTAB +0 +0 +192\.168\.50\.100%eth0:68 +192\.168\.50\.1:67 +users:\(\("NetworkManager",pid=\d+,fd=\d+\)\)/) && has(u, /^UNCONN +0 +0 +127\.0\.0\.53%lo:53 +0\.0\.0\.0:\*/),
+      'DHCP 的用戶端：NetworkManager 的 UDP socket 綁在網卡上（%eth0:68），連到 DHCP 伺服器的 67，所以是 ESTAB');
+    const nas = run(s, 'nas', '-tln');
+    ok(has(nas, /^LISTEN 0 +50 +0\.0\.0\.0:445 /) && has(nas, /^LISTEN 0 +50 +\[::\]:445 /) && !has(nas, /:139 /) && has(nas, /^LISTEN 0 +511 +0\.0\.0\.0:5001 /), 'NAS：smbd 的 445（backlog 50），關卡沒開的 139 不列');
+  }
+  {
+    const s = fresh('l178'), d = s.devices.dns, ul = run(s, 'dns', '-uln'), tl = run(s, 'dns', '-tln');
+    const ip = (d.ifaces.find((x) => x.rt && x.rt.ip != null) || {}).rt.ip, me = `${ip >>> 24}.${(ip >>> 16) & 255}.${(ip >>> 8) & 255}.${ip & 255}`;
+    const n = count(ul, new RegExp(`^UNCONN 0 +0 +${me.replace(/\./g, '\\.')}:53 `));
+    ok(n >= 2 && n === count(ul, /^UNCONN 0 +0 +127\.0\.0\.1:53 /) && n === count(tl, new RegExp(`^LISTEN 0 +10 +${me.replace(/\./g, '\\.')}:53 `)) && n === count(tl, /^LISTEN 0 +5 +127\.0\.0\.1:953 /),
+      'BIND：每個位址、每顆 CPU 一個 socket（UDP 與 TCP 都是，TCP 的 backlog 10），rndc 的 127.0.0.1:953');
+  }
+  {
+    const s = fresh('l73'), t = run(s, 'dk', '-tlnp', { root: true });
+    ok(has(t, /^LISTEN 0 +4096 +0\.0\.0\.0:8080 +0\.0\.0\.0:\* +users:\(\("docker-proxy",pid=\d+,fd=4\)\)/) && !has(t, /\[::\]:8080/) && has(t, /^LISTEN 0 +4096 +\[::\]:22 +\[::\]:\* +users:\(\("systemd",pid=1,fd=\d+\)\)/),
+      'Docker 發佈的埠是 docker-proxy 在聽（fd 4）；22 埠是 ssh.socket（systemd）');
+  }
+  {
+    const s = fresh('l53');
+    const before = run(s, 'srv', '-tlnp sport = :22', { root: true });
+    const o = remoteOpen(s, 'staff', 'ssh', parseIp('10.10.0.10'), 'alice', null, { files: true });
+    s.clock += 5;
+    const srv = run(s, 'srv', '-tnp', { root: true }), srvU = run(s, 'srv', '-tnp'), after = run(s, 'srv', '-tlnp sport = :22', { root: true }), cli = run(s, 'staff', '-tnpo');
+    ok(o.ok && count(before, /users:\(\("systemd",pid=1,fd=\d+\)\) *$/) === 2 && has(srv, /^ESTAB 0 +0 +10\.10\.0\.10:22 +10\.20\.0\.50:\d+ +users:\(\("sshd",pid=\d+,fd=4\),\("sshd",pid=\d+,fd=4\)\)/)
+      && srvU.out.length === 2 && !has(srvU, /users:/) && count(after, /users:\(\("sshd",pid=\d+,fd=[34]\),\("systemd",pid=1,fd=\d+\)\)/) === 2
+      && has(cli, /^ESTAB 0 +0 +10\.20\.0\.50:\d+ +10\.10\.0\.10:22 +users:\(\("ssh",pid=\d+,fd=3\)\) timer:\(keepalive,119min,0\)$/),
+    'ssh 連進來：ssh.socket 把 sshd 叫起來（之後 sshd 與 systemd 都拿著 22 埠）；伺服器上的連線是 sshd 的兩個程式（登入的帳號不是自己，一般帳號看不到）；用戶端是 ssh、有 keepalive 的計時器');
+    closeFlow(s, o.conn.cid, { from: o.conn.from, to: o.conn.to, src: o.conn.src, sport: o.conn.sport, dst: o.conn.ip, dport: o.conn.dport });
+    s.clock += 12;
+    const tw = run(s, 'staff', '-tano state time-wait'), gone = run(s, 'srv', '-tn'), sum = run(s, 'staff', '-s'), k = run(s, 'staff', '-K state time-wait'), kr = run(s, 'staff', '-K state time-wait', { root: true });
+    s.clock += 60;
+    const late = run(s, 'staff', '-tan state time-wait');
+    ok(has(tw, /^0 +0 +10\.20\.0\.50:\d+ +10\.10\.0\.10:22 +timer:\(timewait,4\d(\.\d+)?sec,0\)/) && gone.out.length === 1 && /^TCP: +\d+ \(estab 0, closed \d+, orphaned 0, timewait 1\)$/.test(sum.out[1])
+      && k.err.join() === 'SOCK_DESTROY answers: Operation not permitted' && k.out.length === 2 && kr.err.length === 0 && kr.out.length === 1 && late.out.length === 1,
+    '離開之後：先關的用戶端留在 TIME-WAIT（60 秒，之後就不見了）、伺服器上沒有了；一般帳號的 -K 被拒絕又照樣列出來（改讀 /proc），root 的這個模擬不關、什麼都不印');
+  }
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

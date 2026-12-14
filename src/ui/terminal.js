@@ -25,6 +25,9 @@ import { fortiSession } from '../engine/fortios.js';
 import { iosRun, IOS_CMDS, consoleFollow } from './cli.js';
 import { counters, onBulk, setTap } from '../engine/wire.js';
 import { tcpdumpStart } from './term-tcpdump.js';
+import { ssRun } from './term-ss.js';
+import { cmdPid } from '../engine/procs.js';
+import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
@@ -1453,7 +1456,9 @@ export function buildTerminal(ctx, body) {
     }
     // NFS：mount、umount、df、showmount、nfsstat、cat /etc/fstab、dd（寫入測試）
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
-    // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat、ss -ltn
+    // ss（iproute2 6.1.0：ui/term-ss.js）
+    else if (c === 'ss') ssCmd(sudo, line);
+    // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat
     else if (isKernLine(c, args)) kernCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (isDnsxLine(c, args)) dnsxCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (c === 'ethtool') ethtool(args, sudo);
@@ -2375,6 +2380,61 @@ export function buildTerminal(ctx, body) {
    * tcpdump 4.99.4 / libpcap 1.10.4（ui/term-tcpdump.js）：sudo 才能抓（-D 列網路卡、-r 讀檔案不用）。抓的是經過網路卡的訊框（engine/wire.js 的 tap），
    * 從真正的位元組解碼，和匯出的 .pcap 是同一份；一邊收一邊印，到 Ctrl+C 或 -c 抓滿為止（ui/jobs.js）
    */
+  /**
+   * ss（iproute2 6.1.0，ui/term-ss.js）：socket 的清單由 engine/hostsock.js 從模擬的狀態組出來。
+   * 輸出是終端機的時候照畫面寬度排版；-r 與過濾式裡的名稱照 nsswitch.conf（/etc/hosts，再問 DNS，查詢是真的封包）
+   */
+  function ssCmd(sudo, line) {
+    const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+    const ETC4 = { '127.0.0.1': 'localhost', '127.0.1.1': HOST }, ETC6 = { '::1': 'ip6-localhost' };
+    const own4 = new Set(dev.ifaces.filter((i) => i.rt && i.rt.ip != null).map((i) => fmtIp(i.rt.ip)));
+    const gw4 = new Set(dev.ifaces.map((i) => i.rt && i.rt.gw).filter((x) => x != null).map((x) => fmtIp(x)));
+    const ptr = (q) => { const r = dnsQuery(st(), dev.id, q, 'PTR'); return r.ok && r.records[0] ? String(r.records[0].value).replace(/\.$/, '') : null; };
+    // -r：getnameinfo（systemd-resolved 自己回答這台的名稱、_gateway、_localdnsstub；其他的問 DNS 的 PTR）
+    const name = (a) => {
+      if (a.v === 4) {
+        const t = fmtIp(a.n);
+        if (a.n === 0) return null;
+        if (ETC4[t]) return ETC4[t];
+        if (own4.has(t)) return KHOST();
+        if (gw4.has(t)) return '_gateway';
+        if (t === '127.0.0.53') return '_localdnsstub';
+        if (t === '127.0.0.54') return '_localdnsproxy';
+        return ptr(ptrName(a.n));
+      }
+      const t = fmtIp6(a.n);
+      if (a.n === 0n) return null;
+      if (ETC6[t]) return ETC6[t];
+      return ptr([...a.n.toString(16).padStart(32, '0')].reverse().join('.') + '.ip6.arpa');
+    };
+    const resolve = (nm) => {
+      const low = String(nm).toLowerCase();
+      if (low === 'localhost') return [{ v: 4, n: 0x7f000001 }, { v: 6, n: 1n }];
+      if (low === HOST.toLowerCase() || low === KHOST().toLowerCase()) return [{ v: 4, n: 0x7f000101 }];
+      const out = [], r4 = resolveName(st(), dev.id, nm);
+      if (r4.ok) out.push({ v: 4, n: r4.ip >>> 0 });
+      if (st().v6) { const r6 = resolveName(st(), dev.id, nm, 0, { type: 'AAAA' }); if (r6.ok && r6.ip6 != null) out.push({ v: 6, n: r6.ip6 }); }
+      return out;
+    };
+    const readF = (p) => { const x = readFile(p); return x.err ? { ok: false, why: x.err } : { ok: true, text: (x.lines || []).join('\n') }; };
+    const pid = cmdPid((app.cmdPids ||= {}), dev, USER);
+    const width = cols(), r = ssRun(words, { state: st(), dev, user: USER, root: sudo, cols: width, pid, readFile: readF, resolve, name });
+    for (const l of r.out) print(l, 'pre stdout');
+    for (const l of r.err) print(l, 'bad stderr');
+    setCode(r.code);
+    if (piped()) return;
+    const told = (app.ssTold ||= {}), once = (k, t) => { if (!told[k]) { told[k] = true; print('  ↳ ' + t, 'hint'); } };
+    const shown = r.shown || [];
+    if (r.kill != null) once(sudo ? 'kill' : 'kill-u', sudo ? `-K 會把符合條件的 socket 強制關掉（核心送 RST 給對方，程式那邊收到 Connection reset），只印出真的關掉的那些。這個模擬不會替你關掉連線：${r.kill ? `符合的有 ${r.kill} 個，` : ''}要結束連線請從用戶端那一邊離開（exit、bye）`
+      : r.kill ? '-K 要 CAP_NET_ADMIN：一般帳號叫核心關 socket 被拒絕（SOCK_DESTROY answers: Operation not permitted），ss 就改讀 /proc/net/tcp，把符合的照樣印出來 —— 看起來像關掉了，其實一個也沒關。要 sudo ss -K' : '-K 要 CAP_NET_ADMIN（sudo）。這一次沒有符合條件的 socket，所以什麼也沒做');
+    else if (!sudo && /p/.test(words.filter((w) => /^-[^-]/.test(w)).join('')) && shown.some((s) => s.users && s.users.length && !s.users.some((u) => u.uid === 1000))) once('users', 'Process 欄是空的：ss 從 /proc/<pid>/fd 找哪個程式拿著這個 socket，一般帳號只看得到自己的程式（root 的、www-data 的都看不到）。sudo ss -tlnp 才看得到每個埠是哪個程式在聽');
+    else if (sudo && shown.some((s) => s.local && s.local.port === 22 && s.st === 'LISTEN' && s.users && s.users.length === 1 && s.users[0].comm === 'systemd')) once('sock', '22 埠是 systemd 在聽（ssh.socket）：Ubuntu 24.04 的 sshd 用 socket activation，第一條連線進來 systemd 才把 sshd 叫起來，把這個 socket 交給它（之後兩個都拿著，ss -p 會看到 sshd 與 systemd）');
+    // 畫面比一行的內容窄：ss 照 render_calc_width 把放不下的欄位換到下一行（真的終端機也是這樣）
+    const flags = words.filter((w) => /^-[^-]/.test(w)).join('');
+    if (width && width < 100 && !/[mi]/.test(flags) && r.out.length > shown.length + 1) once('narrow', `畫面只有 ${width} 個字寬：ss 輸出到終端機時照畫面的寬度排，一行放不下的欄位就換到下一行（真的終端機也一樣）。把右邊的面板拉寬，或接到管線（ss -tln | cat）就是不管寬度的緊密格式`);
+    if (shown.some((s) => s.db === 'tcp' && s.st === 'LISTEN') && synFloodOn(st(), dev).length)
+      once('syn', 'LISTEN 的 Recv-Q 是「已經完成三向交握、等程式 accept() 接走」的連線，Send-Q 是它的上限（backlog）。SYN flood 塞的是另一個佇列：半開連線（SYN-RECV），ss -tn 預設不列，要 ss -tn state syn-recv（ss -tn state syn-recv | wc -l 數有幾筆）；nstat 看得到被丟掉或改發 SYN cookie 的次數');
+  }
   function tcpdumpCmd(sudo, line, e, piped) {
     const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
     const ctrs = dev.docker ? dev.docker.containers.filter((x) => x.state === 'running') : [];

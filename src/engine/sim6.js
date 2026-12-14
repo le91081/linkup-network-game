@@ -27,6 +27,7 @@ import { CATALOG } from './model.js';
 import { zoneHas } from './sdwan.js';
 import { zbfActive, zbfCheck } from './zbf.js';
 import { aclRules } from './policy.js';
+import { sockAccepted, sockEstab, sockTimeWait } from './socks.js';
 
 export const mode6 = (dev, i) => i.mode6 || (dev.kind === 'host' ? 'auto' : 'static');
 const owns6 = (i, ip) => !!i.rt.v6 && (i.rt.v6.ll === ip || i.rt.v6.addrs.some((a) => a.ip === ip) || (i.rt.v6.temps || []).some((a) => a.ip === ip));
@@ -1054,6 +1055,7 @@ export function transact6(state, fromId, dst, spec = {}) {
   ndConfirm(state, ctx.nd); // 三向交握完成：兩端的上層都知道對方還在
   // 交握完成之後送一個裝滿的資料區段：MTU 的問題要到這一步才會出現（交握的封包都很小）
   let mss;
+  if (!ctx.quiet) sockAccepted(state, a.dev, req.dport);
   // keep：連線先不關（ssh、scp、sftp、ftp 的控制連線）：資料之後由 flowSend6 / flowBulk6 送，結束時 closeFlow6 送 FIN
   if (spec.bulk !== false && !spec.keep) {
     // 兩端各自在 SYN / SYN-ACK 裡說自己的 MSS（MTU − 60），路上的 ipv6 tcp adjust-mss 可能把它改小；取小的那一個
@@ -1072,6 +1074,7 @@ export function transact6(state, fromId, dst, spec = {}) {
     const f2 = f1.ok && f1.dev === a.dev ? forward6(state, sub, a.dev, { src: dst, dst: from, hl: 64 - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ack: true, fin: true, proto, sport: req.dport, dport: sport, tseq: 1 + got, tack: 2 + sent }) : null;
     if (f2 && f2.ok && f2.dev === fromId) {
       forward6(state, sub, fromId, { ...fwd, tseq: 2 + sent, tack: 2 + got });
+      sockTimeWait(state, fromId, { v6: true, l: { ip: from, port: sport }, r: { ip: dst, port: req.dport } });
       ctx.log.push({ dev: fromId, kind: 'info', text: '連線結束：FIN, ACK → FIN, ACK → ACK（這三個封包不播動畫，封包擷取裡看得到）' });
     } else {
       const x = f2 || f1;
@@ -1079,6 +1082,10 @@ export function transact6(state, fromId, dst, spec = {}) {
     }
   }
   // back：對方看到的這條連線（IPv6 沒有 NAT，就是反過來）；mss6：兩端在 SYN / SYN-ACK 裡說的（路上的 adjust-mss 改過之後）比較小的那一個
+  if (spec.keep && !ctx.quiet) {
+    sockEstab(state, fromId, { cid: spec.keep, v6: true, l: { ip: from, port: sport }, r: { ip: dst, port: req.dport }, comm: spec.comm || null });
+    sockEstab(state, a.dev, { cid: spec.keep, v6: true, l: { ip: dst, port: req.dport }, r: { ip: from, port: sport }, server: true, login: spec.login || null });
+  }
   return done({ ok: true, responder: a.dev, rxIf: a.rxIf, ...(mss ? { mss } : {}), ...(spec.keep ? { back: { src: dst, dst: from, sport: req.dport, dport: sport }, mss6: Math.max(1, Math.min(req.mss, rep.mss)) } : {}) });
 }
 

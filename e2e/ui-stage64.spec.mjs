@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// 家目錄的子目錄（cd、scp -r、sftp / ftp 的目錄指令）、MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP、主機的 tcpdump。兩種螢幕大小都跑
+// 家目錄的子目錄（cd、scp -r、sftp / ftp 的目錄指令）、MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP、主機的 tcpdump 與 ss。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -3239,4 +3239,46 @@ test('tcpdump 4.99.4：要 sudo；-D 列網路卡；抓到別台 ping 過來的�
   await expect(lines.filter({ hasText: /^Connection: Keep-Alive$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^2 packets captured$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'tcpdump')).toEqual([]);
+});
+
+test('ss（iproute2 6.1.0）：在聽的埠是哪個程式要 sudo 才看得到、22 埠是 systemd 先聽著（ssh.socket）；sftp 連進來之後伺服器上是 ESTAB（sshd 兩個程式），離開之後用戶端是 TIME-WAIT；ss -s、一般帳號的 -K', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143', false);
+  // 檔案伺服器加上 SFTP（TCP 22）；帳號和 FTP 共用
+  await page.evaluate(() => {
+    const app = window.linkup, d = app.state.devices.srv;
+    if (!d.services.some((x) => x.port === 22)) d.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    app.paused = true;
+    app.changed();
+  });
+  const lines = page.locator('#panel .term-out .tl');
+  await pick(page, 'srv', '終端機');
+  // 一般帳號：Process 欄是空的（看不到 root 的程式）；sudo 之後每個埠是哪個程式、哪個 fd
+  await typeCmd(page, 'clear', 'ss -tlnp');
+  await expect(out(page)).toContainText('Process 欄是空的');
+  await typeCmd(page, 'clear', 'sudo ss -tlnp | cat');
+  await expect(lines.filter({ hasText: /^LISTEN 0 +4096 +127\.0\.0\.53%lo:53 +0\.0\.0\.0:\* +users:\(\("systemd-resolve",pid=\d+,fd=15\)\) *$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^LISTEN 0 +4096 +0\.0\.0\.0:22 +0\.0\.0\.0:\* +users:\(\("systemd",pid=1,fd=\d+\)\) *$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^LISTEN 0 +32 +\*:21 +\*:\* +users:\(\("vsftpd",pid=\d+,fd=3\)\) *$/ })).toHaveCount(1);
+  await typeCmd(page, 'sudo ss -tlp4 sport = :ssh');
+  await expect(out(page)).toContainText('22 埠是 systemd 在聽（ssh.socket）');
+  // PC 用 sftp 連進來：伺服器上的連線是 sshd 的（特權的那個與登入帳號的子程式），netadmin 的程式 user 看不到
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'sftp netadmin@10.10.99.30', 'yes', 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText('Connected to 10.10.99.30.');
+  await pick(page, 'srv', '終端機');
+  await typeCmd(page, 'clear', 'ss -tnp | cat', 'sudo ss -tnpo | cat', 'sudo ss -tlnp sport = :22 | cat');
+  await expect(lines.filter({ hasText: /^ESTAB 0 +0 +10\.10\.99\.30:22 +10\.10\.10\.21:\d+ *$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ESTAB 0 +0 +10\.10\.99\.30:22 +10\.10\.10\.21:\d+ +users:\(\("sshd",pid=\d+,fd=4\),\("sshd",pid=\d+,fd=4\)\) timer:\(keepalive,\d+min,0\) *$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^LISTEN 0 +4096 +0\.0\.0\.0:22 +0\.0\.0\.0:\* +users:\(\("sshd",pid=\d+,fd=3\),\("systemd",pid=1,fd=\d+\)\) *$/ })).toHaveCount(1);
+  // 離開：先關的用戶端那一端留在 TIME-WAIT（60 秒）；一般帳號的 -K 被拒絕，又照樣列出來
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'bye');
+  await expect(page.locator('#panel .term-line')).toContainText(':~$');
+  await typeCmd(page, 'clear', 'ss -tano state time-wait | cat', 'ss -s', 'ss -K state time-wait');
+  await expect(lines.filter({ hasText: /^0 +0 +10\.10\.10\.21:\d+ +10\.10\.99\.30:22 +timer:\(timewait,\d+sec,0\) *$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^TCP: +3 \(estab 0, closed 1, orphaned 0, timewait 1\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^SOCK_DESTROY answers: Operation not permitted$/ })).toHaveCount(1);
+  await expect(out(page)).toContainText('看起來像關掉了，其實一個也沒關');
+  expect(await scan(page, '#panel', 'ss')).toEqual([]);
 });

@@ -98,7 +98,8 @@ export function remoteOpen(state, fromId, proto, ip, user, extra, opt) {
   // extra：{ sport, retx, retxBack } —— connect 卡住之後重送的 SYN（engine/connjob.js）
   // ip 是 BigInt：IPv6 的連線（ssh admin@2001:db8::1）。IPv6 沒有 NAT，對方看到的來源就是自己選的來源位址
   const v6 = typeof ip === 'bigint';
-  const res = v6 ? transact6(state, fromId, ip, { proto: 'tcp', dport, keep: cid, ...(extra || {}) }) : transact(state, fromId, { proto: 'tcp', dst: ip, dport, keep: cid, ...(extra || {}) });
+  // login：要登入的帳號（ss -p 看到伺服器上的 sshd 子程式是那個帳號的）
+  const res = v6 ? transact6(state, fromId, ip, { proto: 'tcp', dport, keep: cid, login: user || '', ...(extra || {}) }) : transact(state, fromId, { proto: 'tcp', dst: ip, dport, keep: cid, login: user || '', ...(extra || {}) });
   if (!res.ok) return { ok: false, res, reason: res.reason };
   const d = state.devices[res.responder];
   const conn = { cid, from: fromId, to: d.id, proto, ip, user: user || '', src: res.srcIp, sport: res.sport, dport, seen: v6 ? fmtIp6(res.srcIp) : fmtIp(res.seenSrc ?? res.srcIp), tries: 0, authed: false,

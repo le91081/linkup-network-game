@@ -1,14 +1,15 @@
-// Linux 主機上和 TCP 連線佇列有關的指令：sysctl（net.ipv4.tcp_syncookies…）、dmesg、nstat、ss -ltn
+// Linux 主機上和 TCP 連線佇列有關的指令：sysctl（net.ipv4.tcp_syncookies…）、dmesg、nstat（ss 在 ui/term-ss.js）
 // 設定存在 dev.sysctl（見 engine/dos.js 的 sysctlOf）；被 SYN flood 打的狀況從 state.rt.dos 讀。
 import { SYSCTL_KEYS, sysctlOf, synFloodOn } from '../engine/dos.js';
 import { synSchedule } from '../engine/connjob.js';
 import { ip6Mtu } from '../engine/mtu.js';
 
-export const KERN_CMDS = new Set(['sysctl', 'dmesg', 'nstat', 'ss']);
+export const KERN_CMDS = new Set(['sysctl', 'dmesg', 'nstat']);
 export const isKernLine = (c, args) => KERN_CMDS.has(c) || (c === 'cat' && /^\/proc\/sys\/net\/ipv4\/tcp_/.test(args[0] || ''));
 export const KERN_HELP = [
   '  sysctl net.ipv4.tcp_syncookies            SYN cookie 有沒有開（1 = 佇列滿了才用）；sudo sysctl -w net.ipv4.tcp_syncookies=1 打開',
-  '  ss -ltn、nstat、dmesg                     在聽的埠、SYN 被丟掉或改發 cookie 的計數、核心的警告（Possible SYN flooding）',
+  '  ss -tulnp、ss -tan、ss -s                在聽的埠、連線（ESTAB、TIME-WAIT、SYN-RECV）、統計；sudo 才看得到是哪個程式在聽',
+  '  nstat、dmesg                              SYN 被丟掉或改發 cookie 的計數、核心的警告（Possible SYN flooding）',
 ];
 const fmt = (n) => String(Math.round(n));
 
@@ -73,14 +74,6 @@ export function kernCmd(app, dev, c, args, sudo, line, print, commit) {
     row('TcpExtTCPReqQFullDrop', cookies ? 0 : n);
     row('TcpExtTCPReqQFullDoCookies', cookies ? n : 0);
     if (n) hint(cookies ? 'SyncookiesSent 一直增加：佇列滿了，核心用 cookie 回 SYN。SyncookiesRecv 是真的回了 ACK、建立起來的連線（正常的客人）' : 'ListenDrops / TCPReqQFullDrop 一直增加：SYN 因為佇列滿了被丟掉');
-    return true;
-  }
-  if (c === 'ss') {
-    if (!args.some((a) => /^-\w*l/.test(a))) { print('Netid State  Recv-Q Send-Q Local Address:Port  Peer Address:Port', 'dim'); hint('這個模擬的 ss 只看在聽的埠：ss -ltn'); return true; }
-    print('State    Recv-Q   Send-Q     Local Address:Port      Peer Address:Port', 'dim');
-    const backlog = sysctlOf(dev, 'net.core.somaxconn');
-    for (const s of (dev.services || []).filter((x) => x.proto === 'tcp')) print(`LISTEN   0        ${String(backlog).padEnd(10)} 0.0.0.0:${String(s.port).padEnd(15)} 0.0.0.0:*`, 'pre');
-    if (floods.length) hint(`Recv-Q 是「已經完成交握、等程式接走」的連線；SYN flood 塞的是另一個佇列（半開連線，上限 tcp_max_syn_backlog = ${sysctlOf(dev, 'net.ipv4.tcp_max_syn_backlog')}），這裡看不到，要看 nstat 或 dmesg`);
     return true;
   }
   return false;

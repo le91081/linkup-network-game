@@ -8,6 +8,7 @@ import { debugOf } from '../wire.js';
 import { debugLog } from '../ops.js';
 import { lookupRoute } from './l3.js';
 import { closeFlow6, flowBulk6, flowPush6, flowSend6, httpExchange6 } from '../sim6.js';
+import { sockAccepted, sockEstab, sockFin, sockTimeWait } from '../socks.js';
 
 let pktSeq = 0;
 
@@ -110,6 +111,8 @@ function tcpClose(state, ctx, o) {
   }
   forward(state, sub, o.from, { proto: 'tcp', ...o.fwd, reply: false, ack: true, seq: 2 + sent, ackno: 2 + got });
   note('連線結束：FIN, ACK → FIN, ACK → ACK（這三個封包不播動畫，封包擷取裡看得到）。路上的 NAT 與連線表看到 FIN，把這條連線標成關閉中');
+  // 先送 FIN 的用戶端進 TIME-WAIT（ss -tan 看得到 60 秒）
+  sockTimeWait(state, o.from, { l: { ip: o.fwd.src, port: o.fwd.sport }, r: { ip: o.fwd.dst, port: o.fwd.dport } });
   return { ok: true };
 }
 
@@ -119,6 +122,8 @@ function tcpClose(state, ctx, o) {
  * flow.peerFirst（要有 flow.back）：對方先送 FIN（FTP 的資料連線：伺服器送完檔案就關）；flow.sent / flow.got：用戶端送了 / 收了多少位元組（序號接在資料後面）
  */
 export function closeFlow(state, cid, flow) {
+  // ss 看到的兩端：先送 FIN 的那一端留下 TIME-WAIT，另一端消失；沒有 FIN（連線就這樣斷了）兩端都拿掉
+  if (!QUIET) sockFin(state, cid, flow && state.devices[flow.from] && state.devices[flow.to] ? (flow.peerFirst ? flow.to : flow.from) : null);
   if (flow && typeof flow.dst === 'bigint') { if (!QUIET) closeFlow6(state, flow); return; } // IPv6：路上的設備不記連線，只有 FIN 封包
   const mark = () => { for (const list of Object.values((state.dyn && state.dyn.ct) || {})) for (const e of list) if (e.cid === cid) { e.st = 'fin'; e.t = state.clock; } };
   if (!flow || QUIET || !state.devices[flow.from] || !state.devices[flow.to]) return mark();
@@ -529,6 +534,7 @@ function transactInner(state, fromId, spec) {
     const c = forward(state, ctx, fromId, ack);
     if (!c.ok) return done({ ok: false, reason: '三向交握的最後一步 (ACK) 沒有送達：' + c.reason, failDev: c.dev, phase: 'ack', responder: a.dev });
     ctx.log.push({ dev: c.dev, kind: 'ok', text: 'TCP 連線建立完成（SYN → SYN-ACK → ACK），可以開始傳送資料' });
+    if (!QUIET) sockAccepted(state, a.dev, spec.dport);
     // 測試用的連線建立之後就由用戶端關閉 (FIN)：連線表裡的項目進入關閉中的狀態，很快就會被清掉
     // 要保持的連線（SSH / Telnet）不關閉，之後每送一次資料，閒置的計時就重新開始
     // 交握完成之後送一個裝滿的資料區段（設了 DF）：MTU 的問題要到這一步才會出現
@@ -550,6 +556,11 @@ function transactInner(state, fromId, spec) {
     }
     // 要保持的連線（SSH）：建立的時候路上的設備把 MSS 改成多少，之後在這條連線上傳檔案（flowBulk）要照這個算
     const clamp = spec.keep && (ctx.mssClamp != null || ctx.mssUp != null || ctx.mssDown != null) ? { both: ctx.mssClamp, up: ctx.mssUp, down: ctx.mssDown } : null;
+    // 保持的連線：兩端各記一筆 ESTAB（ss 看得到；伺服器那端看到的是 NAT 之後的位址）
+    if (spec.keep && !QUIET) {
+      sockEstab(state, fromId, { cid: spec.keep, l: { ip: srcIp, port: sp }, r: { ip: spec.dst, port: spec.dport }, comm: spec.comm || null });
+      sockEstab(state, a.dev, { cid: spec.keep, l: { ip: rv.src, port: rv.sport }, r: { ip: rv.dst, port: rv.dport }, server: true, login: spec.login || null });
+    }
     // back：對方看到的這條連線（路上的 NAT 改過之後的位址與埠）—— 對方先開口的時候（FTP 伺服器的回應、主動關閉）要從這一組位址送
     return done({ ok: true, responder: a.dev, srcIp, seenSrc, sport: sp, ...(mss ? { mss } : {}), ...(clamp ? { clamp } : {}), ...(spec.keep ? { back: rv } : {}) });
   }
