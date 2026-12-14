@@ -3110,3 +3110,28 @@ test('type / which / command / hash 照 bash 5.2 與 debianutils：別名、內�
   await expect(lines.filter({ hasText: /^hash: hash \[-lr\] \[-p pathname\] \[-dt\] \[name \.\.\.\]$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'type・which・hash')).toEqual([]);
 });
+
+test('uname / id / groups / whoami 照 coreutils：uname -a 是 Ubuntu 24.04 的核心、id 列出 sudo 群組、sudo id 是 root、指定帳號與錯誤', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'clear', 'uname -a', 'uname -sr', 'uname -x; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^Linux \S+ 6\.8\.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024 x86_64 x86_64 x86_64 GNU\/Linux$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Linux 6\.8\.0-45-generic$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^uname: invalid option -- 'x'$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Try 'uname --help' for more information\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  // id：登入的帳號是 1000，在 sudo 群組（所以 sudo 可以用）；sudo id 是 root
+  await typeCmd(page, 'clear', 'id', 'sudo id', 'id -Gn', 'groups root', 'id nosuch; echo "rc=$?"', 'whoami; sudo whoami');
+  await expect(lines.filter({ hasText: /^uid=1000\(user\) gid=1000\(user\) groups=1000\(user\),4\(adm\),24\(cdrom\),27\(sudo\),30\(dip\),46\(plugdev\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^uid=0\(root\) gid=0\(root\) groups=0\(root\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^user adm cdrom sudo dip plugdev$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^root : root$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^id: ‘nosuch’: no such user$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^user$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^root$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'uname・id・groups')).toEqual([]);
+});

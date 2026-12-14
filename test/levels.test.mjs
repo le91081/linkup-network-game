@@ -15504,5 +15504,37 @@ console.log('\ntype、command、hash 與 which（bash 5.2 的 type.def、command
     && T.normPath('../bin/./x', '/usr/sbin') === '/usr/bin/x',
     'PATH 裡找不到：command-not-found 說程式在哪些目錄、PATH 少了哪些（少了 sbin 的再說是權限的關係）、最後是 command not found；PATH 是空的不叫它（No such file or directory）；指令前面的 PATH=… 只用在那一次、不記進表');
 }
+console.log('\nuname、id、groups、whoami（coreutils 的 uname.c、id.c、groups.c、group-list.c、whoami.c）');
+{
+  const I = await import('../src/ui/term-id.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify, txt = (r) => r.lines.map((l) => (l.e ? '!' : '') + l.t);
+  const U = (s) => txt(I.unameCmd(s.split(' ').filter(Boolean), { host: 'pc-1' }));
+  ok(J(U('')) === J(['Linux']) && J(U('-a')) === J(['Linux pc-1 6.8.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024 x86_64 x86_64 x86_64 GNU/Linux'])
+    && J(U('-rs')) === J(['Linux 6.8.0-45-generic']) && J(U('-o -m --nodename')) === J(['pc-1 x86_64 GNU/Linux']) && J(U('--kernel-r --rel')) === J(['6.8.0-45-generic'])
+    && J(U('-x')) === J(["!uname: invalid option -- 'x'", "!Try 'uname --help' for more information."]) && J(U('foo -a')) === J(['!uname: extra operand ‘foo’', "!Try 'uname --help' for more information."])
+    && J(U('--h')) === J(["!uname: option '--h' is ambiguous; possibilities: '--hardware-platform' '--help'", "!Try 'uname --help' for more information."])
+    && J(U('--all=1')[0]) === J("!uname: option '--all' doesn't allow an argument") && U('--help')[0] === 'Usage: uname [OPTION]...' && U('--version').at(-1) === 'Written by David MacKenzie.'
+    && I.unameCmd(['-x'], {}).code === 1,
+    'uname：沒有選項是 -s；欄位照固定的順序（-s -n -r -v -m -p -i -o）；Ubuntu 的 -p、-i 是 x86_64；getopt_long 的錯誤（不認得、多的參數、--h 有兩個可能、不帶參數的長選項）、結束狀態 1');
+  const me = { user: 'user' }, D = (s, c = me) => txt(I.idCmd(s.split(' ').filter(Boolean), c));
+  ok(J(D('')) === J(['uid=1000(user) gid=1000(user) groups=1000(user),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev)'])
+    && J(D('', { user: 'admin', docker: true })) === J([`uid=1000(admin) gid=1000(admin) groups=1000(admin),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),${I.DOCKER_GID}(docker)`])
+    && J(D('', { user: 'user', root: true })) === J(['uid=0(root) gid=0(root) groups=0(root)'])
+    && J(D('-un')) === J(['user']) && J(D('-u')) === J(['1000']) && J(D('-G')) === J(['1000 4 24 27 30 46']) && J(D('-Gn')) === J(['user adm cdrom sudo dip plugdev']) && J(D('-gn')) === J(['user'])
+    && J(D('root www-data nobody 0')) === J(['uid=0(root) gid=0(root) groups=0(root)', 'uid=33(www-data) gid=33(www-data) groups=33(www-data)', 'uid=65534(nobody) gid=65534(nogroup) groups=65534(nogroup)', 'uid=0(root) gid=0(root) groups=0(root)'])
+    && J(D('nosuch root')) === J(['!id: ‘nosuch’: no such user', 'uid=0(root) gid=0(root) groups=0(root)']) && I.idCmd(['nosuch', 'root'], me).code === 1,
+    'id：uid=…(名稱) gid=… groups=…（主要群組在前、逗號分開）；Docker 主機的帳號在 docker 群組、sudo 是 root；-u -g -G 與 -n；指定帳號（名稱或 UID）、沒有這個帳號的錯誤、結束狀態 1');
+  ok(J(D('-n')) === J(['!id: printing only names or real IDs requires -u, -g, or -G']) && J(D('-ug')) === J(['!id: cannot print "only" of more than one choice'])
+    && J(D('-z')) === J(['!id: option --zero not permitted in default format']) && J(D('-Z')) === J(['!id: --context (-Z) works only on an SELinux-enabled kernel']) && J(D('-a -u')) === J(['1000'])
+    && D('--help').includes('Without any OPTION, print some useful set of identified information.') && D('--version').at(-1) === 'Written by Arnold Robbins and David MacKenzie.',
+    'id 的選項檢查照 main()：-n / -r 要配 -u -g -G、-u -g -G 只能一個、-z 不能用在預設的格式、Ubuntu 沒有 SELinux 所以 -Z 不行；-a 不理它');
+  const G = (s, c = me) => txt(I.groupsCmd(s.split(' ').filter(Boolean), c)), W = (s, c = me) => txt(I.whoamiCmd(s.split(' ').filter(Boolean), c));
+  ok(J(G('')) === J(['user adm cdrom sudo dip plugdev']) && J(G('root user nosuch')) === J(['root : root', 'user : user adm cdrom sudo dip plugdev', '!groups: ‘nosuch’: no such user'])
+    && I.groupsCmd(['nosuch'], me).code === 1 && J(G('-x')) === J(["!groups: invalid option -- 'x'", "!Try 'groups --help' for more information."])
+    && J(W('')) === J(['user']) && J(W('', { user: 'user', root: true })) === J(['root']) && J(W('foo')) === J(['!whoami: extra operand ‘foo’', "!Try 'whoami --help' for more information."])
+    && J(W('--he').slice(0, 3)) === J(['Usage: whoami [OPTION]...', 'Print the user name associated with the current effective user ID.', 'Same as id -un.']),
+    'groups：沒有名稱是自己的群組、有名稱的前面加「名稱 : 」；whoami：有效的使用者（sudo 是 root）、多的參數是錯誤、--he 是 --help');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

@@ -39,6 +39,7 @@ import { ttySpans, spanStyle, promptSpans } from './term-ansi.js';
 import { IP_HELP, IP_USAGE, ipColorOn, ipColors, ipObject, ipOptions, ipSub, ipUnknownSub, matches } from './term-ip.js';
 import { BASH_BUILTINS, BASH_KEYWORDS, HELP_TOPICS, builtinHelp, commandBuiltin, hashBuiltin, isDiskCmd, isExec, notFoundAdvice, pathSearch, searchForCommand, typeBuiltin, whichCmd } from './term-type.js';
 import { isGpuSrv } from '../engine/power.js';
+import { groupsCmd, idCmd, unameCmd, whoamiCmd } from './term-id.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -117,6 +118,7 @@ const HELP = [
   '  printf "%-8s %5.1f\\n" web-01 12.5 · printf -v x "%03d" 7 · echo -e "a\\tb"   格式化輸出（%s %d %x %f %q %b、%(%F %T)T 時間；格式會重複用到參數用完）',
   '  seq 1 5 · seq -w 01 10   印一串數字（-s 分隔字元、-f \'node%02g\' 格式）；tr a-z A-Z 換字、tr -d 刪字、tr -s \' \' 壓掉重複（接在管線後面）',
   '  ls -l · ll · la · ls --color=always | less -R   列出檔案（ll 是 Ubuntu 的 .bashrc 設好的別名 ls -alF；alias 看全部的別名、alias x=\'指令\' 自己設、unalias 拿掉；dircolors -p 看顏色的設定）',
+  '  uname -a · id · groups · whoami   核心的版本；我是誰、在哪些群組（sudo 群組的才能用 sudo）',
   '  type ls · which -a ip · command -v ping · hash   指令是什麼（別名、內建、哪個檔案）、在 PATH 的哪裡；hash 看 bash 記住的程式與用了幾次（PATH 一改就清掉）',
   '  sleep <秒>              等一下再做下一個（sleep 3; curl …；1.5、2m 也可以）：照模擬時間數，Ctrl+C 停止',
   '  clear                   清除畫面',
@@ -1386,8 +1388,13 @@ export function buildTerminal(ctx, body) {
       else { const from = Math.max(0, H.length - (args[0] ? +args[0] : H.length)); H.slice(from).forEach((x, i) => print(`${String(from + i + 1).padStart(5)}  ${x}`, 'pre')); }
     }
     else if (FILTER_PROGS.has(c)) filterAlone(line, cmdEnv);
-    else if (c === 'whoami') print(sudo ? 'root' : USER);
-    else if (c === 'uname') print(args.some((a) => /^-\w*a/.test(a)) ? `Linux ${HOST} 6.8.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC x86_64 x86_64 x86_64 GNU/Linux` : 'Linux');
+    else if (c === 'whoami' || c === 'uname' || c === 'id' || c === 'groups') {
+      // coreutils 的 uname / id / groups / whoami（ui/term-id.js）：sudo 的話有效的使用者是 root
+      const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), ic = { user: USER, docker: !!dev.docker, root: sudo };
+      const r = c === 'uname' ? unameCmd(words, { host: HOST }) : c === 'id' ? idCmd(words, ic) : c === 'groups' ? groupsCmd(words, ic) : whoamiCmd(words, ic);
+      for (const l of r.lines) print(l.t, l.e ? 'bad stderr' : 'pre stdout');
+      setCode(r.code);
+    }
     // RDMA 網路卡的工具（GPU 伺服器）：mlnx_qos、cma_roce_tos、rdma、ib_write_bw、ECN 的 sysfs
     else if (RDMA_CMDS.has(c) || isEcnSysfs(line)) rdmaCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(false));
     // bash 的 export、unset、env、printenv（ui/term-env.js）；訓練工作的 NCCL_IB_QPS_PER_CONNECTION 的 export / unset 在下面
