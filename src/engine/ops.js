@@ -518,8 +518,11 @@ export function opsBefore(state) {
     if (c.dlb === undefined) c.dlb = dlbCfg(d); // 目前生效的動態負載平衡（hardware profile dlb 要重新開機才換）
     const dead = !!down[d.id] || !!noPower[d.id];
     ensureFlash(d);
+    if (dead && !c.off) c.downAt = now; // 斷電的那一刻（journal 的那一次開機到這裡為止，沒有正常關機）
     // 按下 reload，或剛從關機變成開機：記憶體清空，開始計算開機時間
     if (!dead && (c.reload || c.off)) {
+      // 上一次開機到這裡結束：reload 是正常的重新開機，斷電是沒有關機就沒了。開機途中又斷電的不算（那一次還沒開起來）
+      if (!c.prev) c.prev = { b: c.boot, end: c.off ? c.downAt ?? now : now, clean: !c.off };
       wipe(state, d);
       delete c.rommon;
       if (d.fwNext) { d.fw = d.fwNext; delete d.fwNext; } // FortiGate：新韌體在重新開機時生效
@@ -536,7 +539,11 @@ export function opsBefore(state) {
     c.off = dead || undefined;
     if (dead) delete c.up;
     if (c.up != null) {
-      if (now >= c.up) { c.boot = c.up; c.restarted = true; c.boots = (c.boots || 0) + 1; delete c.up; } // 開機完成：時鐘從這一刻重新開始（c.boots：關卡開始之後重新開機過幾次）
+      if (now >= c.up) {
+        // 開機完成：時鐘從這一刻重新開始（c.boots：關卡開始之後重新開機過幾次；c.hist：以前的每一次開機，engine/journal.js 的 --list-boots）
+        if (c.prev) { (c.hist ||= []).push(c.prev); if (c.hist.length > 20) c.hist.shift(); delete c.prev; }
+        c.boot = c.up; c.restarted = true; c.boots = (c.boots || 0) + 1; delete c.up; delete c.downAt;
+      }
       else booting[d.id] = c.up - now;
     }
     if (d.kind === 'internet') { ensureInetNtp(d); ensureInetFtp(d); }

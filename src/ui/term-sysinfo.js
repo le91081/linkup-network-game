@@ -3,6 +3,7 @@
 // 純函式：回傳 { out, err, code }；hostnamectl 改了設定再加上 set（{ kern, stat, info }，由呼叫的那一層記下來）。
 import { getopt } from './term-id.js';
 import { chassisOf } from '../engine/dmi.js';
+import { SD_FEATURES as FEATURES } from '../engine/journal.js';
 
 /** base-files 的 /usr/lib/os-release（Ubuntu 24.04.1） */
 export const OS = { NAME: 'Ubuntu', ID: 'ubuntu', PRETTY_NAME: 'Ubuntu 24.04.1 LTS', VERSION_ID: '24.04', VERSION_CODENAME: 'noble', HOME_URL: 'https://www.ubuntu.com/' };
@@ -46,7 +47,6 @@ export function lsbRelease(argv, c) {
 
 // ───────────── hostnamectl ─────────────
 export const SYSTEMD_VERSION = '255.4-1ubuntu8.4';
-const FEATURES = '+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified';
 // terminal-util.h 的顏色
 const A = { blue: '\x1b[0;94m', grey: '\x1b[0;38;5;245m', yellow: '\x1b[0;1;38;5;185m', hi: '\x1b[0;1;39m', green: '\x1b[0;32m', hgreen: '\x1b[0;1;32m', red: '\x1b[0;31m', hred: '\x1b[0;1;31m', n: '\x1b[0m' };
 
@@ -205,6 +205,9 @@ export function hostnamectlCmd(argv, c) {
   // systemd-hostnamed 這一邊
   const st = { kern: c.kern, stat: c.stat, info: { ...(c.info || {}) } };
   let changed = false;
+  // hostnamed 自己寫進 journal 的（log_info）：改了核心的名稱是 Hostname set to <…> (static|transient|default)，改 /etc/machine-info 是 Changed … to '…'
+  const logs = [];
+  const r0 = (() => {
   const chassis = () => st.info.CHASSIS || chassisOf(c.dmi);
   const icon = () => st.info.ICON_NAME || (chassis() ? `computer-${chassis()}` : 'computer');
   const hostname = () => (!st.kern || st.kern === '(none)' || /^localhost(\.localdomain)?$/i.test(st.kern) ? 'localhost' : st.kern);
@@ -212,7 +215,7 @@ export function hostnamectlCmd(argv, c) {
   // polkit：root（CAP_SYS_ADMIN）直接過；一般帳號在這個模擬裡沒有代理程式（pkttyagent）問密碼
   const auth = () => (c.root ? null : 'Interactive authentication required.');
   // context_update_kernel_hostname：/etc/hostname 優先，再來是指定的暫時名稱，都沒有就是 localhost
-  const kernUpdate = (transient) => { const n = st.stat || transient || 'localhost'; if (n !== st.kern) { st.kern = n; changed = true; } };
+  const kernUpdate = (transient) => { const n = st.stat || transient || 'localhost'; if (n !== st.kern) { st.kern = n; changed = true; logs.push(`Hostname set to <${n}> (${st.stat ? 'static' : transient ? 'transient' : 'default'})`); } };
   const call = {
     SetHostname: (name) => {
       name = name || null;
@@ -234,7 +237,7 @@ export function hostnamectlCmd(argv, c) {
     if (name && test && !test(name)) return `Invalid ${what} '${name}'`;
     const a = auth(); if (a) return a;
     if (name) st.info[key] = name; else delete st.info[key];
-    changed = true; return null;
+    changed = true; logs.push(`Changed ${what} to '${name || 'n/a'}'`); return null;
   };
   // eslint-disable-next-line no-control-regex
   const noCc = (s) => !/[\x00-\x1f\x7f]/.test(s);
@@ -280,6 +283,9 @@ export function hostnamectlCmd(argv, c) {
     if (+f.P + +f.S + +f.T > 1) return fail('Cannot query more than one name type at a time');
     return one(f.P ? 'PrettyHostname' : f.S ? 'StaticHostname' : 'Hostname');
   }
+  })();
+  // bus：問過 systemd-hostnamed（D-Bus 叫起來的服務，閒置 30 秒自己結束；journal 看得到 Starting / Started）
+  return { ...r0, bus: verb[3] !== 'help', logs };
 }
 
 /** hostnamed 的 Describe：一般帳號拿不到序號與 product UUID（polkit 的 get-description 沒有過） */

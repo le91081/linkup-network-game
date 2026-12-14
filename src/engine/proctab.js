@@ -88,6 +88,13 @@ export function procTable(state, dev, o = {}) {
     }
   }
   if (sshd) sshd.cmd = `sshd: /usr/sbin/sshd -D [listener] ${startups} of ${SSHD_MAX} startups`;
+  // ── 遠端登入的別的帳號自己的 user@UID.service（engine/socks.js 的 sockAuthed） ──
+  for (const [name, m] of Object.entries(((state && state.dyn && state.dyn.umgr) || {})[dev.id] || {})) {
+    if (m.b !== bootOf(state, dev.id) || !(m.n > 0 || now < m.until)) continue;
+    const u = uid[name] ?? 1001, unit = `user@${u}.service`, t = tAt(m.t);
+    add({ pid: m.pid, ppid: 1, sid: m.pid, pgid: m.pid, tty: null, user: nameOf(u), uid: u, comm: 'systemd', cmd: '/usr/lib/systemd/systemd --user', unit, key: 'usystemd:' + name, t: t + 0.01 });
+    add({ pid: m.pid + 1, ppid: m.pid, sid: m.pid, pgid: m.pid, tty: null, user: nameOf(u), uid: u, comm: '(sd-pam)', cmd: '(sd-pam)', unit, key: 'sdpam:' + name, t: t + 0.02 });
+  }
 
   // ── 之後才啟動的容器（docker run / start 的時候發的 pid） ──
   if (dev.docker && by.dockerd) {

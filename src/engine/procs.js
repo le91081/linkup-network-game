@@ -437,8 +437,12 @@ export function pidAt(dev, up, last = bootLast(dev)) { return last + Math.floor(
  * 回傳開機之後第幾秒，與那時候發的 pid：systemd --user（user@1000.service）、(sd-pam)、bash
  */
 export function loginOf(state, dev) {
-  const up = upOf(state, dev), lvl0 = up - ((state && state.clock) || 0);
-  const at = Math.max(26 + (hash(dev.id + '#lg') % 20), lvl0 - 180 - (hash(dev.id + '#login') % 1320));
+  const up = upOf(state, dev);
+  return loginAt(dev, ((state && state.clock) || 0) - up);
+}
+/** 開機時間是 b（模擬時鐘的秒；關卡開始時是 0）的那一次開機，tty1 是開機之後第幾秒登入的（engine/journal.js 列以前的開機也要用） */
+export function loginAt(dev, b) {
+  const at = Math.max(26 + (hash(dev.id + '#lg') % 20), -b - 180 - (hash(dev.id + '#login') % 1320));
   const base = pidAt(dev, at);
   return { t: at, usystemd: base + 2, sdpam: base + 3, bash: base + 7 };
 }

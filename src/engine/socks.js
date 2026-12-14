@@ -8,11 +8,14 @@
 //   vsftpd 是 pid（root）與 pid + 1（nobody）。auth：登入成功的時間；apid：登入之後 sshd 換成那個帳號的子程式（sshd: user@notty），sftp-server 是 apid + 1
 // （state.dyn 會被 JSON 複製：IPv6 位址存成十進位的字串，hostConns 再換回 BigInt）
 import { QUIET } from './sim/core.js';
+import { jrAdd } from './jrlog.js';
 import { allocPid, bootOf } from './procs.js';
 
 export const TW_LEN = 60;
 const MAX = 400;
 // 引擎內部的檢查（QUIET）不留紀錄
+// tty1 上登入的帳號（終端機的那個）：它的 user@1000.service 開機登入之後就在跑
+const consoleUser = (d) => (d && (d.git || d.ansible || d.tf) ? 'netops' : d && d.docker ? 'admin' : 'user');
 const isHost = (d) => !QUIET && !!d && (d.kind === 'host' || d.kind === 'server');
 const tab = (state, id) => ((state.dyn.socks ||= {})[id] ||= []);
 const store = (e) => ({ ...e, l: { ...e.l, ip: String(e.l.ip) }, r: { ...e.r, ip: String(e.r.ip) } });
@@ -25,7 +28,7 @@ export function sockAccepted(state, devId, port) {
   if (!state.dyn || !isHost(state.devices[devId]) || +port !== 22) return;
   const m = (state.dyn.sshd ||= {}), b = bootOf(state, devId), cur = m[devId];
   // 重新開機之後 sshd 又沒在跑了：ssh.socket 要等下一條連線
-  if (!cur || cur === true || cur.b !== b) m[devId] = { t: state.clock || 0, b, pid: allocPid(state, devId) };
+  if (!cur || cur === true || cur.b !== b) { m[devId] = { t: state.clock || 0, b, pid: allocPid(state, devId) }; jrAdd(state, devId, { k: 'sshd-start', pid: m[devId].pid }); }
 }
 /** 連線建立好了（keep）：這一端記一筆 ESTAB。comm 是用戶端的程式（curl、ssh…），伺服器那端由 ss 照埠號找 daemon */
 export function sockEstab(state, devId, e) {
@@ -40,15 +43,33 @@ export function sockEstab(state, devId, e) {
  * SSH 登入成功（scp / sftp 驗證過了）：伺服器那端的 sshd 換一個那個帳號的子程式（sshd: user@notty），再叫起 sftp-server。
  * 記在那條連線伺服器那一端的紀錄上（auth、apid）
  */
-export function sockAuthed(state, cid, devId) {
+export function sockAuthed(state, cid, devId, how = {}) {
   if (QUIET || !cid || !state.dyn || !state.dyn.socks) return;
   const e = (state.dyn.socks[devId] || []).find((x) => x.cid === cid && x.server && x.st === 'ESTAB');
   if (!e || e.auth != null) return;
   e.auth = state.clock || 0;
+  // 別的帳號的第一個 session：pam_systemd 請 systemd 起一個它自己的 user@UID.service（systemd-user-runtime-dir、systemd --user、(sd-pam)），
+  // 起好了 sshd 才 fork 那個帳號的子程式。最後一個 session 結束 10 秒之後才停（logind 的 UserStopDelaySec），這之間再登入就沿用
+  let upid;
+  if (e.l && +e.l.port === 22 && e.login && e.login !== consoleUser(state.devices[devId])) {
+    const b = bootOf(state, devId), um = ((state.dyn.umgr ||= {})[devId] ||= {}), m = um[e.login], now = state.clock || 0;
+    if (m && m.b === b && (m.n > 0 || now < m.until)) { m.n = (m.n || 0) + 1; delete m.until; }
+    else { upid = allocPid(state, devId, 3) + 1; um[e.login] = { pid: upid, b, n: 1, t: now }; }
+  }
   e.apid = allocPid(state, devId, 2);
   // logind 的 session 編號：開機之後照順序發（1 是 tty1 的登入）
   const m = (state.dyn.lsess ||= {});
   e.sess = m[devId] = Math.max(1, m[devId] || 1) + 1;
+  // sshd 寫進 journal 的：Accepted password / publickey、PAM 的 session、logind 的 New session（engine/journal.js）
+  if (e.l && +e.l.port === 22) jrAdd(state, devId, { k: 'ssh-ok', pid: e.pid, apid: e.apid, sess: e.sess, user: e.login, ip: String(e.r.ip), v6: !!e.v6, port: e.r.port, method: how.method || 'password', ktype: how.ktype, fp: how.fp, ...(upid ? { upid } : {}) });
+}
+/** SSH 還沒登入的這一端發生的事（密碼錯了）：記在那條連線伺服器那一端（失敗的次數，連線結束時 PAM 再報一次） */
+export function sockAuthFail(state, cid, devId) {
+  if (QUIET || !cid || !state.dyn || !state.dyn.socks) return;
+  const e = (state.dyn.socks[devId] || []).find((x) => x.cid === cid && x.server && x.st === 'ESTAB');
+  if (!e || e.auth != null || !e.l || +e.l.port !== 22) return;
+  e.fails = (e.fails || 0) + 1;
+  jrAdd(state, devId, { k: 'ssh-bad', pid: e.pid, user: e.login, ip: String(e.r.ip), v6: !!e.v6, port: e.r.port, n: e.fails, t0: e.t0 });
 }
 /** 直接記一筆 TIME-WAIT（測試用的連線在 transact 裡就關掉了：用戶端先送 FIN） */
 export function sockTimeWait(state, devId, e) {
@@ -64,6 +85,14 @@ export function sockFin(state, cid, active) {
     for (let k = list.length - 1; k >= 0; k--) {
       const e = list[k];
       if (e.cid !== cid || e.st !== 'ESTAB') continue;
+      // 伺服器那端的 sshd：登入過的是 Disconnected from user，還沒登入的是 Connection closed … [preauth]
+      if (e.server && e.l && +e.l.port === 22 && e.pid) {
+        const base = { pid: e.pid, apid: e.apid, sess: e.sess, user: e.login, ip: String(e.r.ip), v6: !!e.v6, port: e.r.port };
+        jrAdd(state, id, e.auth != null ? { k: 'ssh-end', ...base, lost: active == null } : { k: 'ssh-drop', ...base, fails: e.fails || 0, lost: active == null, byServer: active === id });
+        // 那個帳號的 user@UID.service：最後一個 session 結束 10 秒之後停（連線斷了沒有 FIN：sshd 要等 TCP keepalive 兩個多小時才發現）
+        const m = e.auth != null && (((state.dyn.umgr || {})[id]) || {})[e.login];
+        if (m && m.n > 0 && (m.n -= 1) <= 0) m.until = (state.clock || 0) + (active == null ? 7875 : 0) + 10;
+      }
       if (id === active) list[k] = { ...e, st: 'TIME-WAIT', t: state.clock || 0 };
       else list.splice(k, 1);
     }

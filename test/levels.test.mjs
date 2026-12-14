@@ -16027,5 +16027,120 @@ console.log('\nlsb_release 與 hostnamectl（lsb-release 12.0、systemd 255：ui
     && timespanDay(86399) === '' && timespanDay(400 * 86400) === '1y 1month 4d' && timespanDay(9 * 86400 + 3600) === '1w 2d' && chassisOf({ chassisType: 0x17, pmProfile: 0 }) === null && machineIdOf(dev('pc')) === machineIdOf(dev('pc')) && bootIdOf({ dyn: { clk: { srv: { boot: 5 } } } }, dev('pc')) !== bootIdOf(null, dev('pc')),
   'hostname_cleanup 與 hostname_is_valid（LDH、點與連字號的位置、64 個字）；format_timespan 到天；machine-id 固定、boot_id 每次開機不一樣');
 }
+console.log('\njournalctl（systemd 255：engine/journal.js 算紀錄、ui/term-journal.js、ui/term-pager.js 的 less）');
+{
+  const { journalctlCmd, journalCtx, journalFollow, fmtBytes, parseJournalArgs } = await import('../src/ui/term-journal.js');
+  const { pagerStart, pagerKey, pagerPaint } = await import('../src/ui/term-pager.js');
+  const { jrAdd } = await import('../src/engine/jrlog.js');
+  const { bootsOf } = await import('../src/engine/journal.js');
+  const { sockAccepted, sockEstab, sockAuthed, sockAuthFail, sockFin } = await import('../src/engine/socks.js');
+  const { procTable } = await import('../src/engine/proctab.js');
+  const { deviceTime, hostZone } = await import('../src/engine/ops.js');
+  const { settle } = await import('../src/engine/sim.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = (x) => JSON.stringify(x);
+  const W = (s) => s.split(' ').filter(Boolean);
+  const lv = LEVELS.find((l) => l.id === 'l143'), st = lv.setup();
+  st.devices.srv.services.push({ proto: 'tcp', port: 22, name: 'SSH' });
+  lv.solve(st); settle(st);
+  const dev = st.devices.srv;
+  const C = (o = {}) => ({ ...journalCtx(st, st.devices.srv, { nowMs: deviceTime(st, dev).ms, zone: hostZone(dev), host: () => 'srv', user: 'user', mac: () => '00:11:22:33:44:55', ip: () => '10.10.99.30/24', dhcp: () => false, carrier: () => true, gw: (id) => id === 'eth0' }), tty: false, cols: 120, env: {}, root: false, uid: 1000, hashKey: 7, ...o });
+  const R = (args, o) => journalctlCmd(W(args), C(o));
+  const lb = R('--list-boots'), b1 = R('-b -1 -k'), b0 = R('-b -k -n 1 -r'), boots = bootsOf(st, dev);
+  ok(lb.out.length === 3 && lb.out[0] === 'IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY' && /^ *-1 [0-9a-f]{32} \w{3} \d{4}-\d\d-\d\d \d\d:\d\d:\d\d CST \w{3} /.test(lb.out[1]) && /^ *0 /.test(lb.out[2])
+    && /^Jan 0\d \d\d:\d\d:\d\d srv kernel: Linux version 6\.8\.0-41-generic \(buildd@/.test(b1.out[0]) && b0.out.length === 1 && boots.length === 2 && boots[0].key === 'firstboot' && boots[0].clean,
+  '--list-boots：安裝那次開機（6.8.0-41，apt upgrade 之後 sudo reboot）與現在這次；-b -1 -k 從 Linux version 開始');
+  const ex = R('-n 1 -o export').out, vb = R('-n 1 -o verbose').out, iso = R('-n 1 -o short-iso').out[0];
+  ok(J(ex.slice(0, 6).map((l) => l.split('=')[0])) === J(['__CURSOR', '__REALTIME_TIMESTAMP', '__MONOTONIC_TIMESTAMP', '__SEQNUM', '__SEQNUM_ID', '_BOOT_ID']) && ex.filter((l) => /^_BOOT_ID=/.test(l)).length === 1
+    && ex.indexOf('_SELINUX_CONTEXT') > 0 && ex[ex.indexOf('_SELINUX_CONTEXT') + 2] === 'unconfined' && ex.at(-1) === '' && /^s=[0-9a-f]{32};i=[0-9a-f]+;b=[0-9a-f]{32};m=[0-9a-f]+;t=[0-9a-f]+;x=[0-9a-f]{16}$/.test(ex[0].slice(9))
+    && parseInt(ex[0].match(/;i=([0-9a-f]+);/)[1], 16) === +ex[3].split('=')[1]
+    && /^Mon 2026-01-05 08:48:19\.\d{6} CST \[s=/.test(vb[0]) && vb.includes('    SYSLOG_TIMESTAMP=Jan  5 08:48:19 ') && vb.includes('    _SELINUX_CONTEXT=unconfined') && iso === '2026-01-05T08:48:19+08:00 srv login[829]: LOGIN ON tty1 BY user'
+    && J(R('-o foo').err) === J(["Unknown output format 'foo'."]) && J(R('-x -Z').err) === J(["journalctl: invalid option -- 'Z'"]) && J(R('-S garbage').err) === J(['Failed to parse timestamp: garbage']) && J(R('-p 9').err) === J(['Unknown log level 9']),
+  '-o export 開頭固定六個欄位、cursor 的 i 是十六進位的 __SEQNUM、有換行的值是二進位；-o verbose、short-iso；錯的格式、選項、時間、優先順序');
+  const cur = R('-n 3 -o export').out[0].slice(9), sc = R('-n 1 --show-cursor').out;
+  ok(J(journalctlCmd(['--after-cursor', cur, '-o', 'cat'], C()).out) === J(R('-n 2 -o cat').out) && J(journalctlCmd(['--cursor', cur, '-n', '1', '-o', 'cat'], C()).out) === J(R('-n 3 -o cat').out.slice(0, 1))
+    && journalctlCmd(['--cursor', cur, '-r', '-n', '2', '-o', 'cat'], C()).out[1] === R('-n 4 -o cat').out[0] && /^-- cursor: s=[0-9a-f]{32};i=/.test(sc[1])
+    && J(journalctlCmd(['--cursor', 'garbage'], C()).err) === J(['Failed to seek to cursor: Invalid argument']) && journalctlCmd(['--cursor-file', '/tmp/c'], C()).unsupported === 'cursor-file',
+  '--cursor / --after-cursor 從那一筆開始（-n 從那裡數、-r 往前），--show-cursor 印最後一筆的 cursor；壞掉的 cursor 是 Invalid argument');
+  const rb = R('-b -1 -n 3 --no-hostname'), e2 = R('-b -2'), eu = R('-u ssh'), pe = R('-p err');
+  ok(rb.out.at(-1) === 'Jan 02 04:59:15 systemd-journald[241]: Journal stopped' && e2.code === 1 && J(e2.err) === J(['No journal boot entry found from the specified boot offset (-2).'])
+    && J(eu.out) === J(['-- No entries --']) && pe.out.every((l) => l === '-- No entries --' || /\[\d+\]/.test(l)),
+  '上一次開機結束在 journald 的 Journal stopped；-b -2 找不到；沒有連線進來過的 sshd 沒有紀錄（ssh.socket 還在等第一條連線）');
+  // 一條 SSH：先打錯一次密碼，再登入，sftp bye 結束
+  st.clock += 5;
+  const sip = 168452894, cip = 168430101;
+  sockAccepted(st, 'srv', 22);
+  sockEstab(st, 'srv', { cid: 'jc1', v6: false, l: { ip: sip, port: 22 }, r: { ip: cip, port: 45678 }, server: true, login: 'netadmin' });
+  st.clock += 2; sockAuthFail(st, 'jc1', 'srv');
+  st.clock += 1; sockAuthed(st, 'jc1', 'srv');
+  const ps1 = procTable(st, st.devices.srv), mgr = ps1.list.find((p) => p.cmd === '/usr/lib/systemd/systemd --user' && p.user === 'netadmin');
+  const sshd = ps1.list.find((p) => p.cmd === 'sshd: netadmin@notty');
+  st.clock += 30; sockFin(st, 'jc1', 'pc1');
+  const sl = R('-u ssh -o cat').out, all = R('-S -1min --no-hostname').out.map((l) => l.replace(/^\w{3} \d\d \d\d:\d\d:\d\d /, ''));
+  ok(J(sl.slice(0, 6)) === J(['Starting ssh.service - OpenBSD Secure Shell server...', 'Server listening on 0.0.0.0 port 22.', 'Server listening on :: port 22.', 'Started ssh.service - OpenBSD Secure Shell server.',
+    'pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=10.10.10.21  user=netadmin', 'Failed password for netadmin from 10.10.10.21 port 45678 ssh2'])
+    && sl.includes('Accepted password for netadmin from 10.10.10.21 port 45678 ssh2') && !sl.some((l) => /Received disconnect/.test(l)) && all.includes(`sshd[${sshd && sshd.pid}]: Received disconnect from 10.10.10.21 port 45678:11: disconnected by user`)
+    && all.includes('systemd-logind[577]: New session 2 of user netadmin.') && all.includes('systemd[1]: Created slice user-1001.slice - User Slice of UID 1001.')
+    && all.includes(`(systemd)[${mgr && mgr.pid}]: pam_unix(systemd-user:session): session opened for user netadmin(uid=1001) by netadmin(uid=0)`) && !!sshd && mgr.pid < sshd.pid
+    && all.includes('systemd-logind[577]: Removed session 2.') && !all.some((l) => /Stopping user@1001/.test(l)),
+  'SSH：ssh.socket 叫起 sshd（0.0.0.0 與 :: 兩行）、pam_unix 的 authentication failure 與 Failed password、Accepted、logind 的 session 2、netadmin 自己的 user@1001.service（pid 在 sshd: netadmin@notty 之前）');
+  st.clock += 11;
+  const stop = R('-S -1min -o cat').out, ps2 = procTable(st, st.devices.srv);
+  ok(stop.includes('Stopping user@1001.service - User Manager for UID 1001...') && stop.at(-1) === 'Removed slice user-1001.slice - User Slice of UID 1001.' && !ps2.list.some((p) => p.user === 'netadmin'),
+    '最後一個 session 結束 10 秒之後 user@1001.service 停掉（UserStopDelaySec）：ps 也看不到 netadmin 的 systemd --user 了');
+  // 不存在的帳號：Invalid user、check pass; user unknown；打錯三次之後用戶端放棄
+  sockEstab(st, 'srv', { cid: 'jc2', v6: false, l: { ip: sip, port: 22 }, r: { ip: cip, port: 50000 }, server: true, login: 'bob' });
+  for (let i = 0; i < 3; i++) { st.clock += 3; sockAuthFail(st, 'jc2', 'srv'); }
+  sockFin(st, 'jc2', 'pc1');
+  const bob = R('-t sshd -n 8 -o cat').out;
+  ok(J(bob) === J(['Invalid user bob from 10.10.10.21 port 50000', 'pam_unix(sshd:auth): check pass; user unknown', 'pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=10.10.10.21',
+    'Failed password for invalid user bob from 10.10.10.21 port 50000 ssh2', 'Failed password for invalid user bob from 10.10.10.21 port 50000 ssh2', 'Failed password for invalid user bob from 10.10.10.21 port 50000 ssh2',
+    'Connection closed by invalid user bob 10.10.10.21 port 50000 [preauth]', 'PAM 2 more authentication failures; logname= uid=0 euid=0 tty=ssh ruser= rhost=10.10.10.21']),
+  '不存在的帳號：Invalid user、check pass; user unknown、三次 Failed password for invalid user、Connection closed … [preauth]、PAM 2 more authentication failures');
+  // sudo 與 hostnamed
+  st.clock += 1;
+  jrAdd(st, 'srv', { k: 'sudo', pid: 20001, user: 'user', tty: 'tty1', pwd: '/home/user', cmd: '/usr/bin/hostnamectl set-location Rack 3', args: 'hostnamectl set-location Rack 3' });
+  jrAdd(st, 'srv', { k: 'dbus', unit: 'systemd-hostnamed.service', desc: 'Hostname Service', pid: 20003, until: st.clock + 30 });
+  jrAdd(st, 'srv', { k: 'msg', id: 'systemd-hostnamed', comm: 'systemd-hostnam', exe: '/usr/lib/systemd/systemd-hostnamed', pid: 20003, unit: 'systemd-hostnamed.service', m: "Changed location to 'Rack 3'" });
+  jrAdd(st, 'srv', { k: 'sudo-end', pid: 20001, args: 'hostnamectl set-location Rack 3' });
+  jrAdd(st, 'srv', { k: 'sudo', pid: 20005, user: 'user', tty: 'tty1', pwd: '/home/user', cmd: 'foo', args: 'foo', bad: 'command not found' });
+  const su = R('-n 7 --no-hostname -o cat').out, sj = JSON.parse(R('-n 7 -o json').out[0]), pa = R('-p alert -o cat -n 1').out;
+  ok(J(su) === J(['    user : TTY=tty1 ; PWD=/home/user ; USER=root ; COMMAND=/usr/bin/hostnamectl set-location Rack 3', 'pam_unix(sudo:session): session opened for user root(uid=0) by user(uid=1000)',
+    'Starting systemd-hostnamed.service - Hostname Service...', 'Started systemd-hostnamed.service - Hostname Service.', "Changed location to 'Rack 3'", 'pam_unix(sudo:session): session closed for user root',
+    '    user : command not found ; TTY=tty1 ; PWD=/home/user ; USER=root ; COMMAND=foo']) && J(pa) === J([su[6]])
+    && sj.PRIORITY === '5' && sj._UID === '0' && sj.SYSLOG_FACILITY === '10' && sj._COMM === 'sudo' && sj._SYSTEMD_UNIT === 'session-1.scope' && sj._SYSTEMD_OWNER_UID === '1000' && sj._SYSTEMD_CGROUP === '/user.slice/user-1000.slice/session-1.scope',
+  'sudo：COMMAND 那一行是 notice（找不到指令是 alert）、_UID 0；PAM 的 session 跨過指令自己的紀錄（hostnamed 被 D-Bus 叫起來改 location）');
+  st.clock += 31;
+  ok(R('-u systemd-hostnamed -o cat -n 1').out[0] === 'systemd-hostnamed.service: Deactivated successfully.', 'systemd-hostnamed 閒置 30 秒之後 Deactivated successfully');
+  // --user / --system（SplitMode=uid）、檔案的操作
+  const us = R('--user -o cat'), sy = R('--system -o cat'), ru = R('--user', { root: true, uid: 0 });
+  ok(us.out.length > 5 && us.out.includes('Startup finished in 120ms.') && !us.out.some((l) => /sshd|kernel/.test(l)) && !sy.out.includes('Startup finished in 120ms.') && sy.out.includes('Journal stopped')
+    && J(ru.err) === J(['No journal files were found.']) && J(ru.out) === J(['-- No entries --']) && ru.code === 0,
+  '--user 只有自己的 user-1000.journal（systemd --user 的紀錄）、--system 沒有；root 沒有自己的 journal：No journal files were found.');
+  const du = R('--disk-usage'), vf = R('--verify'), rot = R('--rotate'), rr = R('--rotate', { root: true });
+  ok(J(du.out) === J(['Archived and active journals take up 24.0M in the file system.']) && J(vf.err) === J([`PASS: /var/log/journal/${C().machineId}/system.journal`, `PASS: /var/log/journal/${C().machineId}/user-1000.journal`, `PASS: /var/log/journal/${C().machineId}/user-1001.journal`])
+    && rot.code === 1 && J(rot.err) === J(['Failed to connect to /run/systemd/journal/io.systemd.journal: Permission denied']) && rr.code === 0 && rr.rotate && R('--flush').code === 0 && R('--smart-relinquish-var').code === 0,
+  '--disk-usage、--verify（system、user-1000、netadmin 的 user-1001）；--rotate 要連 journald 的 varlink（只有 root）；--flush 開機時已經搬過了');
+  ((st.dyn.jf ||= {}).srv ||= {}).rot = [st.clock];
+  st.clock += 2;
+  const du2 = R('--disk-usage'), vt = R('--vacuum-time=1s', { root: true }), mid = C().machineId;
+  ok(du2.out[0] === 'Archived and active journals take up 48.0M in the file system.' && vt.deleted.length === 3 && /^Deleted archived journal \/var\/log\/journal\/[0-9a-f]{32}\/system@[0-9a-f]{32}-0000000000000001-[0-9a-f]{16}\.journal \(8\.0M\)\.$/.test(vt.err[0])
+    && vt.err[3] === `Vacuuming done, freed 24.0M of archived journals from /var/log/journal/${mid}.` && vt.err[5] === 'Vacuuming done, freed 0B of archived journals from /run/log/journal.'
+    && R('--vacuum-time=1s').code === 1 && fmtBytes(0) === '0B' && fmtBytes(8 * 1048576) === '8.0M' && fmtBytes(1536) === '1.5K',
+  '--rotate 之後多了封存的 system@<seqnum ID>-<序號>-<時間>.journal；--vacuum-time 只刪封存的（Deleted archived journal …、每個目錄一行 Vacuuming done）');
+  // 終端機：放得下就直接印，不然交給 less；-f 之後新的紀錄
+  const tt = R('', { tty: true, cols: 80 }), p = pagerStart(tt.out, { rows: 20, cols: 80 }), logs = [];
+  pagerPaint(p, logs, true);
+  const first = logs.length, k1 = pagerKey(p, logs, ' '), _k2 = pagerKey(p, logs, 'G'), atEnd = logs.at(-1).t, k3 = pagerKey(p, logs, 'q');
+  ok(tt.pager && !R('').pager && first === 20 && J(k1) === J({}) && /\(END\)/.test(atEnd) && k3.quit && !k3.intr && pagerKey(pagerStart(tt.out, { rows: 20, cols: 80 }), [], 'c', true).intr
+    && pagerStart(['a', 'b'], { rows: 20, cols: 80 }) === null,
+  '輸出到終端機交給 less（LESS=FRSXMK）：一頁 19 行加提示、空白鍵下一頁、G 到最後是 (END)、q 離開、Ctrl+C 也離開（K）；放得下一頁就不分頁（F）');
+  const f0 = R('-f -n 1'), ln0 = f0.out.length;
+  st.clock += 3600;
+  const f1 = journalFollow(C(), f0.follow);
+  ok(f0.follow && ln0 === 1 && f1.out.some((l) => /CRON\[\d+\]: \(root\) CMD \(cd \/ && run-parts --report \/etc\/cron\.hourly\)/.test(l)) && journalFollow(C(), f1.follow).out.length === 0
+    && J(parseJournalArgs(W('-f -r')).err) === J(['Please specify either --reverse or --follow, not both.']),
+  '-f：時間往前走之後只印新的（每小時 17 分 cron.hourly）；同樣的篩選再看一次沒有新的');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

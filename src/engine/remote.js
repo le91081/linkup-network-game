@@ -7,14 +7,14 @@ import { logEvent, iosClock, idleLimit, vtyRows, localUsers } from './ops.js';
 import { isIos } from './ios.js';
 import { isNexus } from './mtu.js';
 import { aaaLogin, aaaExecPriv } from './aaa.js';
-import { parsePub, sameKey, authKeysAdd, hostKey } from './sshkeys.js';
+import { parsePub, sameKey, authKeysAdd, hostKey, fpSha256, keyLabel } from './sshkeys.js';
 import { isScp } from './files.js';
 
 /** aaa new-model：vty 的登入交給方法清單（見 aaa.js） */
 const aaaOn = (d) => isIos(d) && !!(d.aaa && d.aaa.on);
 import { fmtIp } from './ip.js';
 import { fmtIp6 } from './ip6.js';
-import { sockAuthed } from './socks.js';
+import { sockAuthed, sockAuthFail } from './socks.js';
 import { transact6 } from './sim6.js';
 
 const PORT = { ssh: 22, telnet: 23 };
@@ -151,7 +151,7 @@ export function remoteKeyLogin(state, conn, pub) {
   if (!sent.ok) { closeFlow(state, conn.cid, ends(conn)); return { ok: false, closed: true, reason: sent.reason }; }
   if (!keysOf(d, conn).some((e) => sameKey(e, pub))) return { ok: false, closed: false };
   conn.key = true;
-  if (conn.files) { conn.authed = true; conn.priv = 15; sockAuthed(state, conn.cid, d.id); return { ok: true, priv: 15 }; }
+  if (conn.files) { conn.authed = true; conn.priv = 15; sockAuthed(state, conn.cid, d.id, { method: 'publickey', ktype: keyLabel(pub.type), fp: pub.blob ? fpSha256(pub.blob) : null }); return { ok: true, priv: 15 }; }
   // 權限等級：IOS 看本機帳號的 privilege（aaa new-model 的話由 aaa authorization exec 決定），沒有這個本機帳號就是 line vty 的等級
   const who = localUsers(d.mgmt).find((u) => u.user === conn.user);
   conn.priv = !isIos(d) ? 15 : aaaOn(d) ? aaaExecPriv(state, d, conn.user) : who ? who.priv : d.mgmt.vtyPriv ?? 1;
@@ -167,6 +167,7 @@ export function remoteLogin(state, conn, pass) {
   if (conn.files) {
     // 放檔案的伺服器：帳號和 FTP 共用（伺服器的「檔案」分頁）。OpenSSH 的用戶端密碼最多問三次
     if (isScp(d) && (d.ftpUsers || []).some((u) => u.user === conn.user && u.pass === pass)) { conn.authed = true; conn.priv = 15; sockAuthed(state, conn.cid, d.id); return { ok: true, priv: 15 }; }
+    sockAuthFail(state, conn.cid, d.id);
     if (++conn.tries < MAX_TRIES) return { ok: false, closed: false, hint: '' };
     closeFlow(state, conn.cid, ends(conn));
     return { ok: false, closed: true, reason: isScp(d) ? `密碼錯了 ${MAX_TRIES} 次，連線被切斷（帳號和密碼在 ${d.name} 的「檔案」分頁）` : `${d.name} 開著 SSH，但不是放檔案的伺服器（伺服器角色沒有開 SCP / SFTP），沒有可以登入的帳號` };

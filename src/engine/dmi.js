@@ -71,6 +71,8 @@ export function dmiOf(dev) {
   return {
     sysVendor, productName, productVersion, chassisType, pmProfile, biosVendor, biosVersion, biosDate, serial, uuid,
     vendor: lenovo ? 'Lenovo' : sysVendor, model: lenovo ? productVersion : productName, virt: kind === 'vmware' ? 'vmware' : null,
+    // 主機板：Dell 是 6 個字的料號（0 開頭）、VMware 是 440BX，其他的和產品名稱一樣
+    boardName: kind === 'dell' ? '0' + pick(`${dev.model}|board`, 5, '0123456789CDFGHJKMNPRTVWXY') : kind === 'vmware' ? '440BX Desktop Reference Platform' : productName,
   };
 }
 
@@ -96,5 +98,7 @@ export function chassisOf(dmi) {
 /** /etc/machine-id：安裝時產生一次（32 個十六進位字，第 4 版 UUID 的格式） */
 export const machineIdOf = (dev) => v4(`${dev.id}|${dev.model}|${dev.name}|machine-id`);
 /** /proc/sys/kernel/random/boot_id：每次開機核心重新產生（hostnamectl 印成沒有連字號的樣子） */
-export const bootIdOf = (state, dev) => v4(`${dev.id}|boot|${((state && state.dyn && state.dyn.clk && state.dyn.clk[dev.id]) || {}).boot ?? 'install'}`);
+export const bootIdOf = (state, dev) => bootIdAt(dev, ((state && state.dyn && state.dyn.clk && state.dyn.clk[dev.id]) || {}).boot ?? 'install');
+/** 某一次開機的 boot_id（key 是那次開機的 clk.boot；journal 列出以前的每一次開機） */
+export const bootIdAt = (dev, key) => v4(`${dev.id}|boot|${key}`);
 export { dashed as uuidDashed };

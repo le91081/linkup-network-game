@@ -31,6 +31,9 @@ import { loadAvg, loadText, meminfoLines, memInfo, procTable } from '../engine/p
 import { psCmd } from './term-ps.js';
 import { PROCPS_PROGS, procpsRun } from './term-procps.js';
 import { hostnamectlCmd, LSB_RELEASE, lsbRelease } from './term-sysinfo.js';
+import { journalctlCmd, journalCtx, journalFollow } from './term-journal.js';
+import { pagerKey, pagerPaint, pagerStart } from './term-pager.js';
+import { jrAdd, jrEvents } from '../engine/jrlog.js';
 import { bootIdOf, dmiOf, machineIdOf, uuidDashed } from '../engine/dmi.js';
 import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
@@ -39,7 +42,7 @@ import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { iperfReport, IPERF_PORT, IPERF_MAX_TIME } from '../engine/iperf.js';
 import { rttSamples } from '../engine/latency.js';
 import { addrText, gaiText, nextNote, sshFam, sshRemote } from './term-addrs.js';
-import { FILTER_PROGS, PIPE_PROGS, exitOf, logPush, parseSleep, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, runChain, shellWords, splitPipeline } from './term-pipe.js';
+import { FILTER_PROGS, PIPE_PROGS, exitOf, logPush, parseSleep, setExit, pipeAbort, pipeFilter, pipeFlush, pipeNew, pipeOf, pipeTake, runChain, shellWords, splitPipeline } from './term-pipe.js';
 import { arithCmdOf, braceLine, splitTop, parseLoop, loopCtl, isCompound, strayWord, substSpans, varRefs } from './term-loop.js';
 import { testCmd } from './term-test.js';
 import { arithEval, arithExpand, isArithSub, letCmd } from './term-arith.js';
@@ -677,7 +680,7 @@ export function buildTerminal(ctx, body) {
    */
   const kernKey = () => `${app.level ? app.level.id : ''}|${dev.id}`;
   const KHOST = () => { const k = (app.kernHost ||= {})[kernKey()]; return k && k.boot === bootT() ? k.name : ETCHOST() || 'localhost'; };
-  const setKHost = (name) => { (app.kernHost ||= {})[kernKey()] = { name, boot: bootT() }; };
+  const setKHost = (name) => { (app.kernHost ||= {})[kernKey()] = { name, boot: bootT(), at: st().clock || 0 }; };
   // environ：程式看得到的環境變數（export 的，加上這個指令前面的 X=1）
   const pipeEnv = (over) => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a), environ: envOf(bashOf(), pwd(), over) });
   /** cat、grep 讀得到的系統檔 */
@@ -1155,7 +1158,14 @@ export function buildTerminal(ctx, body) {
     print('  ↳ 這個指令會等你輸入（互動的）：這個模擬只把跑完就結束的指令接到管線或檔案，這裡照一般的方式執行', 'hint');
   }
 
+  // sudo 的 PAM session：指令跑完才 session closed（指令自己寫進 journal 的在中間）
+  const sudoOpen = [];
   const run = async (line, chained, bare) => {
+    const n0 = sudoOpen.length;
+    try { return await run0(line, chained, bare); }
+    finally { while (sudoOpen.length > n0) jrAdd(st(), dev.id, { k: 'sudo-end', ...sudoOpen.pop() }); }
+  };
+  const run0 = async (line, chained, bare) => {
     // 前一個指令（ping、卡住的連線）還在跑：真的終端機要先按 Ctrl+C。這裡直接幫忙停掉，再執行新的指令
     if (!chained) jobStop(app, dev.id);
     if (remote()) { remoteInput(line); draw(); return; }
@@ -1219,6 +1229,7 @@ export function buildTerminal(ctx, body) {
       if (!findProg(sudo ? 'sudo' : cmd, { noHash: !!pp && ((pp.rest || []).length > 0 || pp.chain.some((f) => f.collect)), env: cmdEnv, std })) { draw(); return; }
     }
     if (sudo && KHOST() !== HOST) sudoHostWarn();
+    if (sudo) sudoLog(line);
     // touch -d "2025-12-25 10:00"、ls 'my file.txt'：引號裡的空白不切開（bash 先處理引號），~ 換成家目錄；touch、ls 的時間照 TZ；
     // ls 只展開沒有加引號的萬用字元（ls '*.txt' 是找叫做 *.txt 的檔案）
     const homeArgs = () => {
@@ -1494,6 +1505,8 @@ export function buildTerminal(ctx, body) {
     else if (c === 'ss') ssCmd(sudo, line);
     // procps-ng 4.0.4 的 ps、uptime、free、w 與 coreutils 9.4 的 who、users（ui/term-ps.js、ui/term-procps.js）
     else if (c === 'lsb_release' || c === 'hostnamectl') sysinfoCmd(c, sudo, line, envOf(bashOf(), pwd(), cmdEnv));
+    // journalctl（systemd 255：ui/term-journal.js；紀錄是 engine/journal.js 算的）。到終端機的輸出交給 less（ui/term-pager.js）
+    else if (c === 'journalctl') { if ((await journalCmd(sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
     else if (c === 'ps' || PROCPS_PROGS.has(c)) { if ((await procpsCmd(c, sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
     // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat
     else if (isKernLine(c, args)) kernCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
@@ -2799,6 +2812,7 @@ export function buildTerminal(ctx, body) {
     const d = st().devices[dev.id] || dev, sh = d.sysHost || {};
     const hc = { root: sudo, tty, cols: cols(), env, now: deviceTime(st(), d).ms, kern: KHOST(), stat: ETCHOST(), info: sh.info || {}, dmi: dmiOf(d), machineId: machineIdOf(d), bootId: bootIdOf(st(), d), kernel: KERNEL };
     const r = hostnamectlCmd(words, hc);
+    if (r.bus) { const pid = busUnit('systemd-hostnamed.service', 'Hostname Service', '/usr/lib/systemd/systemd-hostnamed'); for (const m of r.logs || []) jrAdd(st(), dev.id, { k: 'msg', id: 'systemd-hostnamed', comm: 'systemd-hostnam', exe: '/usr/lib/systemd/systemd-hostnamed', pid, unit: 'systemd-hostnamed.service', m }); }
     for (const l of r.out) print(l, 'pre stdout');
     for (const l of r.err) print(l, /^Hint: /.test(l) ? 'pre stderr' : 'bad stderr');
     setCode(r.code);
@@ -2821,6 +2835,93 @@ export function buildTerminal(ctx, body) {
       if (r.set.stat !== (sh.stat !== undefined ? sh.stat : HOST) && !app.hostctlTold && (app.hostctlTold = true))
         print(`  ↳ /etc/hostname 與核心的主機名稱都改成 ${r.set.stat || 'localhost'} 了（hostname、uname -n 馬上看得到）；提示字元的 ${PHOST()} 是 bash 登入時讀的，重新開機之後才會變。/etc/hosts 沒有跟著改：127.0.1.1 還是 ${HOST}，之後 sudo 會說 unable to resolve host`, 'hint');
     }
+  }
+  /**
+   * D-Bus 叫起來的服務（systemd-hostnamed、systemd-timedated）：還在跑（上一次用過不到 30 秒）就沿用，不然 systemd 再叫一次（journal 有 Starting / Started，
+   * 閒置 30 秒之後 Deactivated successfully）。回傳它的 pid
+   */
+  function busUnit(unit, desc, exe) {
+    const now = st().clock || 0, b = bootT();
+    const last = [...jrEvents(st(), dev.id)].reverse().find((e) => e.k === 'dbus' && e.unit === unit);
+    if (last && last.boot === (b ?? last.boot) && now <= last.until) { last.until = now + 30; return last.pid; }
+    const pid = allocPid(st(), dev.id, 1);
+    jrAdd(st(), dev.id, { k: 'dbus', unit, desc, exe, pid, until: now + 30 });
+    return pid;
+  }
+  /** sudo 寫進 journal 的那一行：user : TTY=tty1 ; PWD=… ; USER=root ; COMMAND=完整路徑 參數（找不到的指令是 command not found） */
+  function sudoLog(line) {
+    const w = shellWords(line, shVars()), args = w.slice(1);
+    if (!args.length || args[0].startsWith('-')) return;
+    const SECURE = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin';
+    const path = args[0].includes('/') ? args[0] : pathSearch(args[0], SECURE, typeCtx())[0];
+    const pid = allocPid(st(), dev.id, 1);
+    jrAdd(st(), dev.id, { k: 'sudo', pid, user: USER, tty: 'tty1', pwd: pwd(), cmd: [path || args[0], ...args.slice(1)].join(' '), args: args.join(' '), ...(path ? {} : { bad: 'command not found' }) });
+    if (path) sudoOpen.push({ pid, args: args.join(' ') });
+  }
+  /** 給 engine/journal.js 的這台電腦：每一筆的主機名稱、網路卡、時區（ui/term-journal.js 的 journalCtx） */
+  function journalOf2(zone) {
+    const d = st().devices[dev.id] || dev, ifs = d.ifaces || [];
+    const ifOf = (id) => ifs.find((i) => i.id === id) || {};
+    // 核心的主機名稱：那一次開機開機時是 /etc/hostname（還沒改過就是安裝時的名稱），這一次開機之後 hostname / hostnamectl 改過的照改的時間
+    const hostAt = (t, key) => {
+      const s = d.sysHost, k = (app.kernHost || {})[kernKey()];
+      if (key === bootT() && k && k.boot === key && k.at != null && t >= k.at) return k.name;
+      const b = key === 'firstboot' ? -Infinity : key;
+      if (s && s.at != null && s.at <= b) return s.stat || 'localhost';
+      return (s && s.at != null ? s.bootName : null) ?? HOST;
+    };
+    return {
+      nowMs: deviceTime(st(), d).ms, zone, user: USER, host: hostAt,
+      mac: (id) => String((ifOf(id).rt || {}).mac || ifOf(id).mac || '').toLowerCase(),
+      ip: (id) => { const rt = ifOf(id).rt || {}; return rt.ip != null ? `${fmtIp(rt.ip)}/${rt.bits ?? 24}` : null; },
+      dhcp: (id) => ifOf(id).mode === 'dhcp', gw: (id) => (ifOf(id).rt || {}).gw != null, carrier: (id) => (ifOf(id).rt || {}).link !== false,
+      ntp: !(d.clock && d.clock.sync === false),
+    };
+  }
+  /**
+   * journalctl：輸出到終端機的交給 less（LESS=FRSXMK：放得下一頁就直接印完）；-f 照模擬時鐘每秒看一次有沒有新的紀錄，Ctrl+C 結束（journalctl 收到 SIGINT
+   * 之後自己再送一次給自己：130）
+   */
+  async function journalCmd(sudo, line, env) {
+    const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), tty = !piped();
+    const pid = allocPid(st(), dev.id, 1), d = st().devices[dev.id] || dev;
+    const zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(d);
+    const mk = () => ({ ...journalCtx(st(), st().devices[dev.id] || d, journalOf2(zone)), tty, cols: cols(), env, root: sudo, uid: sudo ? 0 : 1000, hashKey: pid });
+    const r = journalctlCmd(words, mk());
+    for (const l of r.err) print(l, r.code || /^Failed|^Bad|^Unknown|^journalctl: |^Please|^--|^Extraneous|^Using/.test(l) ? 'bad stderr' : 'pre stderr');
+    setCode(r.code);
+    if (r.remote) print('  ↳ 這個模擬只有這台主機自己的 journal：-M（容器）、-D / --file（別的目錄或檔案）、--root、--image 都沒有東西可以讀', 'hint');
+    if (r.needRoot === true) print('  ↳ 清掉舊的 journal 檔案要 root：前面加 sudo', 'hint');
+    if (r.unsupported) { print(`  ↳ 這個模擬的 journalctl 沒有做 --${r.unsupported}`, 'hint'); setCode(1); return null; }
+    if (r.needRoot === 'varlink') print('  ↳ 這是請 journald 做的事（連 /run/systemd/journal/io.systemd.journal，只有 root 能連）：前面加 sudo', 'hint');
+    if (r.rotate || r.deleted) {
+      const jf = ((st().dyn.jf ||= {})[dev.id] ||= {});
+      if (r.rotate) (jf.rot ||= []).push(st().clock || 0);
+      if (r.deleted && r.deleted.length) jf.del = [...(jf.del || []), ...r.deleted];
+    }
+    if (r.pager && tty) {
+      const q = await pageOut(r.out, { end: r.end });
+      if (q === 'intr') { setExit(app, dev.id, 130, true); return 'aborted'; }
+      if (!app.pagerTold && q === 'paged') { app.pagerTold = true; print('  ↳ 輸出超過一頁：systemd 交給 less（LESS=FRSXMK）—— 空白鍵下一頁、b 上一頁、g / G 頭尾、/字 搜尋、q 離開。接到管線（| cat、| grep）或加 --no-pager 就不分頁', 'hint'); }
+      return null;
+    }
+    for (const l of r.out) print(l, 'pre stdout');
+    if (!r.follow) return null;
+    if (app.paused && !piped()) print('  ↳ 模擬時間暫停中：按上方的繼續，新的紀錄才會出現', 'hint');
+    let fl = r.follow;
+    for (;;) {
+      if ((await sleepSim(1)).aborted) return 'aborted';
+      const nx = journalFollow(mk(), fl);
+      for (const l of nx.out) print(l, 'pre stdout');
+      fl = nx.follow;
+    }
+  }
+  /** less：一頁放得下（F）就照一般的印（回傳 'fit'）；不然等按 q（'paged'）或 Ctrl+C（'intr'） */
+  function pageOut(lines, o = {}) {
+    const p = pagerStart(lines, { rows: rows(), cols: cols(), end: !!o.end });
+    if (!p) { for (const l of lines) print(l, 'pre stdout'); return Promise.resolve('fit'); }
+    pagerPaint(p, logs, true);
+    return new Promise((done) => { (app.pager ||= {})[dev.id] = { p, done }; draw(); });
   }
   function sudoHostWarn() {
     const h = KHOST(), lo = h.toLowerCase();
@@ -2868,7 +2969,7 @@ export function buildTerminal(ctx, body) {
     if (path.startsWith('/sys/class/dmi/id/')) {
       const d = dmiOf(dev), k = path.slice(18);
       const v = { sys_vendor: d.sysVendor, product_name: d.productName, product_version: d.productVersion, product_family: d.model, bios_vendor: d.biosVendor, bios_version: d.biosVersion, bios_date: d.biosDate,
-        chassis_type: String(d.chassisType), chassis_vendor: d.sysVendor, board_vendor: d.sysVendor, board_name: d.productName, product_serial: d.serial, product_uuid: d.uuid, board_serial: d.serial, chassis_serial: d.serial }[k];
+        chassis_type: String(d.chassisType), chassis_vendor: d.sysVendor, board_vendor: d.virt ? 'Intel Corporation' : d.sysVendor, board_name: d.boardName, product_serial: d.serial, product_uuid: d.uuid, board_serial: d.serial, chassis_serial: d.serial }[k];
       return [pre(v ?? '')];
     }
     if (path.startsWith('/proc/')) return procLines(path).map(pre);
@@ -3539,6 +3640,16 @@ export function buildTerminal(ctx, body) {
   }
 
   input.addEventListener('keydown', (e) => {
+    // less 在跑：每個鍵都是給 less 的（q 離開、空白鍵下一頁、/ 搜尋…；Ctrl+C 因為 LESS 有 K 也是離開）
+    const pg = (app.pager || {})[dev.id];
+    if (pg && !remote()) {
+      if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key) || (e.ctrlKey && e.key.toLowerCase() === 'c' && String(window.getSelection ? window.getSelection() : ''))) return;
+      e.preventDefault();
+      const r = pagerKey(pg.p, logs, e.key, e.ctrlKey);
+      if (r.quit) { delete app.pager[dev.id]; pg.done(r.intr ? 'intr' : 'paged'); }
+      draw();
+      return;
+    }
     // ssh 還在本機問問題（要不要相信主機金鑰、密碼、金鑰的通關密語）：Ctrl+C 是送給本機 ssh 的 SIGINT，它直接結束 ——
     // 還沒登入，什麼都沒送到對方；接在管線裡的話整條管線一起結束（後面的 wc 也不會印 0）
     const r0 = remote();
@@ -3590,6 +3701,7 @@ export function buildTerminal(ctx, body) {
   // 一次貼上好幾行（例如 SSH 進設備之後貼整份設定）：一行一行送出
   input.addEventListener('paste', async (e) => {
     const t = (e.clipboardData && e.clipboardData.getData('text')) || '';
+    if ((app.pager || {})[dev.id]) { e.preventDefault(); return; }
     if (!/\n/.test(t) || (remote() && (remote().stage === 'pass' || remote().stage === 'phrase')) || xfer.secret()) return;
     e.preventDefault();
     const lines = t.replace(/\r/g, '').split('\n');
@@ -3606,13 +3718,14 @@ export function buildTerminal(ctx, body) {
   drawPrompt = () => {
     const r = remote();
     const sec = !!(r && r.sess && r.sess.pending && r.sess.pending.secret);
-    const busy = !r && (!!jobOf(app, dev.id) || loopOn()); // 指令（或迴圈）還在跑：沒有提示字元
+    const paging = !r && !!(app.pager || {})[dev.id]; // less 在跑
+    const busy = !r && (!!jobOf(app, dev.id) || loopOn() || paging); // 指令（或迴圈）還在跑：沒有提示字元
     const x = r ? null : xfer.active(); // scp / sftp / tftp 在等輸入
     promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS()) : r.stage === 'key' ? xfer.keys.hostPrompt(r.ks) : r.stage === 'phrase' ? r.ks.ask : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess ? r.sess.prompt() : ''; // 還在驗證（試金鑰）的時候沒有提示字元
     // 自己的 shell 的提示字元照 Ubuntu 的 PS1 上色
     if (!busy && !x && !r && promptEl.textContent === PS()) { const ps = promptSpans(PS() + ' '); if (ps) promptEl.replaceChildren(...spansOf(ps)); }
     input.type =(r && (r.stage === 'pass' || r.stage === 'phrase' || sec)) || (x && xfer.secret()) ? 'password' : 'text';
-    input.placeholder = busy ? 'Ctrl+C 停止' : r || x ? '' : 'ping 192.168.1.1';
+    input.placeholder = paging ? 'less：空白鍵 / b 翻頁、j / k 一行、/ 搜尋、q 離開' : busy ? 'Ctrl+C 停止' : r || x ? '' : 'ping 192.168.1.1';
   };
   // 沒有在打字的時候，設備那一端也可能因為閒置太久而把連線切掉
   app.refreshers.push(() => {

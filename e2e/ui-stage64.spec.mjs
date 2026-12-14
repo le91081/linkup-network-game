@@ -3389,3 +3389,75 @@ test('lsb_release 與 hostnamectl（systemd 255）：hostnamectl 的表格（直
   await expect(lines.filter({ hasText: /^Files01$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'hostnamectl')).toEqual([]);
 });
+
+test('journalctl（systemd 255）：輸出超過一頁交給 less（空白鍵、G、q）；--list-boots；sftp 打錯一次密碼再登入，sshd、PAM、logind 與 netadmin 自己的 user@1001.service 都記進 journal；sudo 的 COMMAND 與 hostnamed；-f 到 Ctrl+C；--rotate 要 root、--vacuum-time 刪封存的', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143');
+  await page.evaluate(() => {
+    const app = window.linkup, d = app.state.devices.srv;
+    if (!d.services.some((x) => x.port === 22)) d.services.push({ proto: 'tcp', port: 22, name: 'SCP / SFTP 伺服器' });
+    app.paused = true;
+    app.changed();
+  });
+  const lines = page.locator('#panel .term-out .tl'), input = page.locator('#panel .term-input');
+  await pick(page, 'srv', '終端機');
+  // 到終端機：systemd 交給 less（LESS=FRSXMK），最後一行是提示
+  await typeCmd(page, 'clear', 'journalctl');
+  await expect(lines.last()).toHaveText(/^lines 1-\d+$/);
+  await expect(input).toHaveAttribute('placeholder', /less/);
+  await input.press(' ');
+  await expect(lines.last()).toHaveText(/^lines \d+-\d+$/);
+  await input.press('G');
+  await expect(lines.last()).toHaveText(/^lines \d+-(\d+)\/\1 \(END\)$/);
+  // 太長的行切在畫面的寬度（S），不換行
+  await expect(lines.nth(-2)).toHaveText(/^Jan 05 \d\d:\d\d:\d\d srv /);
+  expect(await lines.nth(-2).innerText()).not.toContain('\n');
+  await input.press('q');
+  await expect(out(page)).toContainText('輸出超過一頁');
+  await expect(page.locator('#panel .prompt')).toContainText('user@srv:~$');
+  // 兩次開機：安裝那一次（apt upgrade 之後 sudo reboot）與現在這一次
+  await typeCmd(page, 'clear', 'journalctl --list-boots | cat', 'journalctl -b -1 -k -n 1 -r -o cat | cat', 'journalctl -b -1 -t sudo -o cat | cat');
+  await expect(lines.filter({ hasText: /^IDX BOOT ID +FIRST ENTRY +LAST ENTRY$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ *-1 [0-9a-f]{32} \w{3} \d{4}-\d\d-\d\d \d\d:\d\d:\d\d CST / })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +user : TTY=tty1 ; PWD=\/home\/user ; USER=root ; COMMAND=\/usr\/sbin\/reboot$/ })).toHaveCount(1);
+  // PC 用 sftp 連進來：先打錯一次密碼
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'sftp netadmin@10.10.99.30', 'yes', 'wrongpass', 'Fw#Upgrade2026');
+  await expect(out(page)).toContainText('Connected to 10.10.99.30.');
+  await pick(page, 'srv', '終端機');
+  await typeCmd(page, 'clear', 'journalctl -u ssh -o cat | cat', 'ps -u netadmin -o pid,cmd | cat');
+  await expect(lines.filter({ hasText: /^Server listening on (0\.0\.0\.0|::) port 22\.$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^Failed password for netadmin from 10\.10\.10\.21 port \d+ ssh2$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Accepted password for netadmin from 10\.10\.10\.21 port \d+ ssh2$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +\d+ \/usr\/lib\/systemd\/systemd --user$/ })).toHaveCount(1);
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'bye');
+  await tick(page, 12);
+  await pick(page, 'srv', '終端機');
+  await typeCmd(page, 'clear', 'journalctl -S -1min -o cat | grep -E "session|user@1001"');
+  await expect(lines.filter({ hasText: /^New session 2 of user netadmin\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Started user@1001\.service - User Manager for UID 1001\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Removed session 2\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Stopped user@1001\.service - User Manager for UID 1001\.$/ })).toHaveCount(1);
+  // sudo：COMMAND 那一行、PAM 的 session 包住 hostnamed 自己的紀錄；alert 的是找不到的指令
+  await typeCmd(page, 'clear', 'sudo hostnamectl set-location "Rack 3"', 'sudo nosuchcmd', 'journalctl -n 8 -o cat | cat', 'journalctl -p alert -n 1 -o cat | cat');
+  await expect(lines.filter({ hasText: /^ +user : TTY=tty1 ; PWD=\/home\/user ; USER=root ; COMMAND=\/usr\/bin\/hostnamectl set-location Rack 3$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Changed location to 'Rack 3'$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Started systemd-hostnamed\.service - Hostname Service\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +user : command not found ; TTY=tty1 ; PWD=\/home\/user ; USER=root ; COMMAND=nosuchcmd$/ })).toHaveCount(2);
+  // -f：一直等新的紀錄，Ctrl+C 結束（130）
+  await typeCmd(page, 'clear', 'journalctl -f -n 1');
+  await expect(input).toHaveAttribute('placeholder', 'Ctrl+C 停止');
+  await input.press('Control+c');
+  await typeCmd(page, 'echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^rc=130$/ })).toHaveCount(1);
+  // 檔案：--rotate 要連 journald（只有 root）；封存之後 --vacuum-time 刪掉
+  await typeCmd(page, 'clear', 'journalctl --rotate', 'sudo journalctl --rotate', 'journalctl --disk-usage');
+  await expect(lines.filter({ hasText: /^Failed to connect to \/run\/systemd\/journal\/io\.systemd\.journal: Permission denied$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Archived and active journals take up 48\.0M in the file system\.$/ })).toHaveCount(1);
+  await tick(page, 2);
+  await typeCmd(page, 'clear', 'sudo journalctl --vacuum-time=1s');
+  await expect(lines.filter({ hasText: /^Deleted archived journal \/var\/log\/journal\/[0-9a-f]{32}\/system@[0-9a-f]{32}-0000000000000001-[0-9a-f]{16}\.journal \(8\.0M\)\.$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Vacuuming done, freed 24\.0M of archived journals from \/var\/log\/journal\/[0-9a-f]{32}\.$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'journalctl')).toEqual([]);
+});
