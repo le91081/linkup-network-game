@@ -1205,6 +1205,7 @@ export function forward(state, ctx, startId, pkt) {
           reply: !!pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.retx ? { retx: pkt.retx } : {}), ...(pkt.seq != null ? { seq: pkt.seq } : {}), ...(pkt.ackno != null ? { ackno: pkt.ackno } : {}), ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
           ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu, code: pkt.code, inner: pkt.inner } : {}),
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}), ...(pkt.ftpd ? { ftpd: pkt.ftpd } : {}),
+          ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}),
         }, leak);
       }
     });

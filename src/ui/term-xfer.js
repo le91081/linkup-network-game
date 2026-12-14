@@ -15,6 +15,7 @@ import {
   sshOpen, sshGate, sshList, sshStat, sshRemove, sshMkdir, sshRmdir, sshRename, sshTree, sshGlob, sshXfer, fgScpDone, remoteHome, hostTftp, tftpHangs, tftpSchedule, TFTP_REXMT, TFTP_TIMEOUT,
 } from '../engine/hostxfer.js';
 import { privLines } from '../engine/sshkeys.js';
+import { tdFileOk } from './term-tcpdump.js';
 import { parentOf, baseOf, joinPath, hasGlob } from '../engine/fstree.js';
 import { ftpTool, FTP_HELP } from './term-ftp.js';
 import { ftpGetTool } from './term-ftpget.js';
@@ -1265,6 +1266,31 @@ export function xferTools(env) {
     if (!f) return null;
     return { type: 'f', size: f.size || 0, r: true, w: true, x: false, own: true, ms: fileMs(env.st(), dev(), f.t ?? -1).ms, id: 'f:' + h.key };
   };
+  /**
+   * tcpdump -r / -w 的檔案。Ubuntu 的 AppArmor（usr.bin.tcpdump）只讓它讀寫 .pcap、.pcapng、.cap 結尾的檔案和 /tmp 底下的：其他的是 Permission denied（root 也一樣）。
+   * pcapRead 回傳 { file } 或 { err }；pcapWrite 寫一個 pcap 檔（file：{ size, kind: 'pcap', frames, t0, snap }），回傳錯誤訊息（沒有錯就是空字串）
+   */
+  const pcapPath = (name) => {
+    const h = hp(name);
+    if (!h.ok) return { err: h.why === 'outside' ? 'Permission denied' : 'No such file or directory' };
+    if (!tdFileOk(name, h.dir === TMP || String(h.dir).startsWith(TMP + '/'))) return { err: 'Permission denied' };
+    return { h };
+  };
+  const pcapRead = (name) => {
+    const x = pcapPath(name);
+    if (x.err) return x;
+    if (!x.h.name) return { err: dirThere(x.h.dir) ? 'Is a directory' : 'No such file or directory' };
+    const f = homeFiles(dev())[x.h.key];
+    return f ? { file: f } : { err: 'No such file or directory' };
+  };
+  const pcapWrite = (name, file) => {
+    const x = pcapPath(name);
+    if (x.err) return x.err;
+    if (!x.h.name) return dirThere(x.h.dir) ? 'Is a directory' : 'No such file or directory';
+    homePut(st(), dev(), x.h.key, { md5: '', ...file, kind: 'pcap' });
+    env.commit();
+    return '';
+  };
   /** tee 寫檔案：回傳錯誤訊息（沒有錯就是空字串） */
   const writeText = (name, lines, append) => {
     const h = hp(name);
@@ -1275,7 +1301,7 @@ export function xferTools(env) {
   };
 
   return {
-    isHome, home, names, ftpget, redirOpen, redirWrite, readText, writeText, statTime, statKind, isOutside, outside,
+    isHome, home, names, ftpget, redirOpen, redirWrite, readText, writeText, statTime, statKind, isOutside, outside, pcapRead, pcapWrite,
     /** 現在所在的目錄：提示字元的寫法（~、~/Documents）與相對於家目錄的路徑 */
     where, cwd,
     /** scp / sftp / tftp / ftp：被 Ctrl+C 打斷回傳 false */

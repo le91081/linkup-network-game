@@ -6,14 +6,14 @@
 // ftp:// 在 ui/term-ftpget.js（同一個 wget 指令，選項在這裡一起解析）
 import { fmtIp } from '../engine/ip.js';
 import { fmtIp6 } from '../engine/ip6.js';
-import { CONN_ERR, connErrno, resolveAll, transact } from '../engine/sim.js';
+import { CONN_ERR, closeFlow, connErrno, httpExchange, resolveAll, transact } from '../engine/sim.js';
 import { transact6 } from '../engine/sim6.js';
 import { connHangs, neighHangs } from '../engine/connjob.js';
 import { tlsCheck, certSelf } from '../engine/web.js';
 import { homeFiles, homePut } from '../engine/hostxfer.js';
 import { md5Of } from '../engine/files.js';
 import { plainStamp, SIM_EPOCH } from '../engine/ops.js';
-import { parseUrl, loopServe, loopWhy, serverFor, replyFor, absLocation, ctrSpeaks, headLines } from './term-curl.js';
+import { parseUrl, loopServe, loopWhy, serverFor, replyFor, absLocation, ctrSpeaks, headLines, httpText } from './term-curl.js';
 import { wgetBar, wgetHuman, wgetRate } from './term-ftpget.js';
 
 export const WGET_UA = 'Wget/1.21.4';
@@ -124,6 +124,27 @@ export function wgetName(path) {
   return (seg || 'index.html') + (q < 0 ? '' : path.slice(q));
 }
 
+/**
+ * wget 1.21.4 送出的要求（http.c 的 gethttp）：Referer、User-Agent、Accept、Accept-Encoding: identity（沒有 --compression）、Host（不是預設的埠才帶埠號，IPv6 加中括號）、
+ * Connection: Keep-Alive；--post-data / --body-data 再帶 Content-Type 與 Content-Length；--header 最後加上去，名稱一樣的直接換掉原本那一個（request_set_user_header）。
+ * -U "" 就不送 User-Agent。帳號密碼要等伺服器回 401 才送（這裡的伺服器都不要求），所以一開始沒有 Authorization
+ */
+export function wgetRequest(o, U, method) {
+  const host = U.v6lit ? `[${U.host}]` : U.host, def = U.https ? 443 : 80, H = [];
+  if (o.referer) H.push(['Referer', o.referer]);
+  if (o.ua !== '') H.push(['User-Agent', o.ua != null ? o.ua : WGET_UA]);
+  H.push(['Accept', '*/*'], ['Accept-Encoding', 'identity'], ['Host', host + (U.port !== def ? ':' + U.port : '')], ['Connection', 'Keep-Alive']);
+  const body = o.postData ?? o.bodyData ?? null;
+  if (body != null) H.push(['Content-Type', 'application/x-www-form-urlencoded'], ['Content-Length', String(new TextEncoder().encode(body).length)]);
+  for (const h of o.headers || []) {
+    const m = /^([^:\s]+):\s*(.*)$/.exec(h);
+    if (!m) continue;
+    const i = H.findIndex(([n]) => n.toLowerCase() === m[1].toLowerCase());
+    if (i >= 0) H[i] = [m[1], m[2]]; else H.push([m[1], m[2]]);
+  }
+  return `${method} ${U.path} HTTP/1.1\r\n` + H.map(([n, v]) => `${n}: ${v}`).join('\r\n') + '\r\n\r\n' + (body ?? '');
+}
+
 /** 憑證驗證不過的原因（openssl.c 的 ssl_check_certificate）：curl 的訊息換成 wget 的那一句 */
 export function wgetCertWhy(msg) {
   if (/expired/.test(msg)) return 'Issued certificate has expired.';
@@ -158,12 +179,15 @@ export function wgetHttpTool(env, h) {
     const wr = o.waitretry != null ? +o.waitretry : 10;
     let url = /^[a-z][a-z0-9+.-]*:\/\//i.test(url0) ? url0 : 'http://' + url0;
     let last = null; // 上一個連線（同一台主機、同一個埠：Reusing existing connection）
+    // 明文的 HTTP：連線保持著（Connection: Keep-Alive），要求與回應是真的封包；換到別台主機、或 wget 結束的時候才關（FIN 接在送過的資料後面）
+    const shut = (c) => { if (c) closeFlow(st(), c.cid, { from: dev().id, to: c.to, src: c.src, sport: c.sport, dst: c.dst, dport: c.dport, sent: c.sent, got: c.got }); };
+    try {
     const seen = new Set(); // 查過的名稱（wget 有自己的 DNS 快取：再試、轉址到同一台都不會再印 Resolving）
     for (let hop = 0; ; hop++) {
       const U = parseUrl(url);
       if (U.err) { err(U.err === 1 ? `${url}: Unsupported scheme ‘${U.scheme}’.` : `${url}: Invalid host name.`); env.exit(1); return undefined; }
       const { host, port, https } = U, shownUrl = U.url;
-      let x = null, res = null, ipShown = '', rep = null;
+      let x = null, res = null, ipShown = '', rep = null, conn = null, gone = false;
       for (let n = 1; ; n++) {
         if (n > 1 && (await env.sleep(Math.min(n - 1, wr))).aborted) return false;
         out(n > 1 ? `--${now()}--  (try:${String(n).padStart(2)})  ${shownUrl}` : `--${now()}--  ${shownUrl}`);
@@ -176,12 +200,14 @@ export function wgetHttpTool(env, h) {
         };
         // ── 連線 ──
         const reuse = n === 1 && last && last.host === host && last.port === port && last.https === https;
-        if (reuse) { out(`Reusing existing connection to ${U.v6lit ? `[${host}]` : host}:${port}.`); ({ x, res, ip: ipShown } = last); }
+        if (reuse) { out(`Reusing existing connection to ${U.v6lit ? `[${host}]` : host}:${port}.`); ({ x, res, ip: ipShown, conn } = last); last = null; }
         else {
+          // 要連別台（或上一條已經關了）：之前保持著的那一條先關掉
+          if (last) { shut(last.conn); last = null; }
           const c = await connect(U, { out, err, quiet, nv, title, fam, secs, by, seen, url: shownUrl, n, retryRefused: !!o.retryRefused });
           if (c === false) return false;
           if (c.fail) { if (c.retry && again()) continue; env.exit(c.code || 4); return undefined; }
-          ({ x, res, ip: ipShown } = c);
+          ({ x, res, ip: ipShown, conn } = c);
           // ── TLS ──（交握失敗、憑證驗證不過都不再試）
           if (https) {
             const t = tls(x, res, host, port, o);
@@ -196,6 +222,20 @@ export function wgetHttpTool(env, h) {
         // ── 要求與回應 ──
         const plain443 = !https && port === 443 && x.kind !== 'block' && x.kind !== 'ctr' && x.kind !== 'reset';
         rep = replyFor(x, { host: U.v6lit ? `[${host}]` : host, port, path: U.path, https, method, now: SIM_EPOCH + (st().clock || 0) * 1000, plain443 });
+        if (conn) {
+          // 要求與回應真的送：回應比一個區段大才會卡在 PMTUD 黑洞；回的不是 HTTP 就只有要求，接著關掉
+          const ex = httpExchange(st(), dev().id, { ...conn, at: { sent: conn.sent, got: conn.got }, open: !rep.fail, req: wgetRequest(o, U, method), rsp: rep.fail ? '' : httpText(rep, method) });
+          if (!ex.ok) {
+            closeFlow(st(), conn.cid);
+            out('HTTP request sent, awaiting response... ');
+            print('（卡住不動：wget 等回應最多 900 秒（--read-timeout）。按 Ctrl+C 中斷）', 'warn');
+            print('^C', 'dim');
+            hint((ex.phase === 'data' ? 'TCP 連線有建立起來（SYN、SYN-ACK、ACK 都很小），要求也送出去了，卡住的是伺服器回的、裝滿的資料封包：' : 'TCP 連線有建立起來，送出去的要求卻沒有到：') + ex.reason);
+            env.exit(4); return undefined;
+          }
+          gone = ex.closed; // 伺服器說 Connection: close：下一個要求要重新連
+          conn = gone ? null : { ...conn, sent: ex.sent, got: ex.got };
+        }
         if (rep.fail && !rep.fail.h09) {
           // 連上了、讀不到回應（被重設、對方一個字都沒送就關掉）：這條連線關掉，再試的時候重新連
           const f = rep.fail, msg = f.code === 52 ? 'No data received.' : `Read error (${f.reset ? 'Connection reset by peer' : 'Connection timed out'}) in headers.`;
@@ -212,7 +252,7 @@ export function wgetHttpTool(env, h) {
       if (rep.fail) return http09(rep, U, x, o, k);
       if (o.serverResponse) { status(''); for (const l of headLines(rep).slice(0, -1)) out('  ' + l); }
       else status(`${rep.code} ${rep.reason}`);
-      last = { host, port, https, x, res, ip: ipShown };
+      last = gone ? null : { host, port, https, x, res, ip: ipShown, conn };
       // 轉址：Location 補成完整的網址，跟過去（--max-redirect）；再試的次數每個網址重新算
       if (rep.location && rep.code >= 300 && rep.code < 400) {
         const next = absLocation(rep.location, U);
@@ -222,6 +262,10 @@ export function wgetHttpTool(env, h) {
         continue;
       }
       return finish(rep, U, x, o, k);
+    }
+    } finally {
+      // wget 結束（存好檔、出錯、Ctrl+C）：核心關掉還保持著的連線，用戶端先送 FIN
+      if (last) shut(last.conn);
     }
   }
 
@@ -256,7 +300,9 @@ export function wgetHttpTool(env, h) {
     for (let i = 0; i < r0.addrs.length; i++) {
       const a = r0.addrs[i], v6 = a.v6, shown = v6 ? fmtIp6(a.ip) : fmtIp(a.ip), lastAddr = i === r0.addrs.length - 1;
       const conning = lit ? `Connecting to ${v6 ? `[${shown}]` : shown}:${port}... ` : `Connecting to ${nameShown}|${shown}|:${port}... `;
-      const spec = v6 ? { proto: 'tcp', dport: port } : { proto: 'tcp', dst: a.ip, dport: port, ...(lit ? {} : { host }) };
+      // 明文的 HTTP：連線建立之後先不關（keep），要求與回應之後才送（httpExchange）
+      const cid = U.https ? null : 'c' + (st().dyn.cseq = (st().dyn.cseq || 0) + 1), kp = cid ? { keep: cid } : {};
+      const spec = v6 ? { proto: 'tcp', dport: port, ...kp } : { proto: 'tcp', dst: a.ip, dport: port, ...(lit ? {} : { host }), ...kp };
       let res = v6 ? transact6(st(), d.id, a.ip, spec) : transact(st(), d.id, spec);
       app.showTrace(k.title, [...(i || k.n > 1 ? [] : r0.log), ...res.log], [...(i || k.n > 1 ? [] : r0.hops), ...res.hops], res);
       // connect() 卡住：真的 wget 停在「Connecting to …... 」這一行，有了結果才接著印 connected. / failed: …
@@ -285,7 +331,11 @@ export function wgetHttpTool(env, h) {
         hint('TCP 連線有建立起來（SYN、SYN-ACK、ACK 都很小），卡住的是後面裝滿的資料封包：' + res.reason);
         return { fail: true, code: 4 };
       }
-      if (res.ok) { say('connected.'); return { x: serverFor(st(), res, port, v6 ? 0 : a.ip, host), res, ip: shown }; }
+      if (res.ok) {
+        say('connected.');
+        const conn = cid ? { cid, to: res.responder, src: res.srcIp, sport: res.sport, dst: a.ip, dport: port, clamp: res.clamp, mss6: res.mss6, sent: 0, got: 0 } : null;
+        return { x: serverFor(st(), res, port, v6 ? 0 : a.ip, host), res, ip: shown, conn };
+      }
       const e = connErrno(res, d.id, v6);
       say(`failed: ${CONN_ERR[e] || CONN_ERR.timeout}.`, true);
       if (!v6 && k.n === 1) env.unrHint(res);
@@ -378,7 +428,7 @@ export function wgetHttpTool(env, h) {
     k.out(stdout ? `${tm} (${wgetRate(rate)}) - written to stdout [${got}]` : `${tm} (${wgetRate(rate)}) - ‘${name}’ saved [${got}]`);
     k.out('');
     if (k.nv && !k.quiet) print(`${tm} URL:${k.url} [${got}] -> "${stdout ? '-' : name}" [1]`);
-    if (!stdout) {
+    if (!stdout && !spot.sink) {
       const f = body ? { size: bytes, md5: md5Of(body.join('\n')), kind: 'other', lines: body } : { size: bytes, md5: md5Of(`bin:${bytes}:${U.url}`), kind: 'other' };
       homePut(st(), dev(), spot.key, f);
     }

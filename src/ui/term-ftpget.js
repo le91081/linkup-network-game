@@ -176,6 +176,7 @@ export function ftpGetTool(env, h) {
   };
   /** 本機的檔案：存得下去嗎。回傳 { key, name } 或 null（已經印了原因） */
   const localSpot = (name, tool) => {
+    if (name === '/dev/null') return { sink: true, name }; // 寫進 /dev/null：照樣下載，內容丟掉
     const lp = h.hp(name, h.cwd());
     if (!lp.ok || isBuiltin(lp.key) || !lp.name) {
       bad(tool === 'curl' ? `Warning: Failed to open the file ${name}: ${!lp.ok && lp.why === 'nodir' ? 'No such file or directory' : lp.ok && !lp.name ? 'Is a directory' : 'Permission denied'}` : `${name}: ${!lp.ok && lp.why === 'nodir' ? 'No such file or directory' : lp.ok && !lp.name ? 'Is a directory' : 'Permission denied'}`);
@@ -400,7 +401,7 @@ export function ftpGetTool(env, h) {
     if (toTty) {
       if (list) (xf.rows || []).forEach((l) => print(l, 'pre'));
       else outLines(xf.file);
-    } else if (spot) {
+    } else if (spot && !spot.sink) {
       homePut(st(), dev(), spot.key, xf.file, mt ? fromMdtm(mt) : undefined);
     }
     // 進度表：輸出不是終端機（存成檔案、上傳）才印，-s 不印
@@ -577,14 +578,14 @@ export function ftpGetTool(env, h) {
     if (list) {
       // .listing 存起來（--no-remove-listing 才留著），做成 index.html
       const rows = xf.rows || [], lf = { size: rows.reduce((s, l) => s + l.length + 2, 0), md5: md5Of(rows.join('\r\n')), kind: 'other', lines: rows };
-      if (o.keepList) homePut(st(), dev(), spot.key, lf);
+      if (o.keepList && !spot.sink) homePut(st(), dev(), spot.key, lf);
       else out(`Removed ‘${locf}’.`);
       const html = wgetIndex(u.host, u.dir, rows), idx = uniq('index.html'), ip = h.hp(idx, h.cwd());
       const f = { size: html.join('\n').length + 1, md5: md5Of(html.join('\n')), kind: 'other', lines: html };
       homePut(st(), dev(), ip.key, f);
       out(`Wrote HTML-ized index to ‘${idx}’ [${f.size}].`);
     } else if (!stdout) {
-      homePut(st(), dev(), spot.key, xf.file);
+      if (!spot.sink) homePut(st(), dev(), spot.key, xf.file);
     }
     if (xf.note && !app.ftpPubNoteTold) { app.ftpPubNoteTold = true; hint(xf.note); }
     env.commit();

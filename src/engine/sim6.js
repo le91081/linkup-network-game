@@ -21,7 +21,7 @@ import { portSpecHit, portSpecText } from './aclport.js';
 import { computeOspf6 } from './ospf.js';
 
 import { raBlocked } from './l2sec.js';
-import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO, ephPort } from './sim.js';
+import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO, ephPort, httpConv } from './sim.js';
 import { fmtIp } from './ip.js';
 import { CATALOG } from './model.js';
 import { zoneHas } from './sdwan.js';
@@ -1065,7 +1065,8 @@ export function transact6(state, fromId, dst, spec = {}) {
   // 做完就關掉：FIN, ACK → FIN, ACK → ACK 也是真的封包（擷取、計數器、ACL 的命中次數都算；動畫與追蹤紀錄只留一行）。
   // tseq / tack：相對的序號與確認號 —— 送了多少位元組的資料，對方就確認到哪裡
   if (!ctx.quiet && !spec.keep) {
-    const sent = mss && spec.bulk === 'up' ? mss : 0, got = mss && spec.bulk !== 'up' ? mss : 0, sub = { ...ctx, log: [], hops: [], l3: [] };
+    // 區段帶著時間戳記的選項（12 個位元組）：MSS 1440 的區段裝 1428 個位元組
+    const seg = mss ? mss - 12 : 0, sent = spec.bulk === 'up' ? seg : 0, got = spec.bulk !== 'up' ? seg : 0, sub = { ...ctx, log: [], hops: [], l3: [] };
     const fwd = { src: from, dst, hl: 64, reply: false, ack: true, proto, sport, dport: req.dport };
     const f1 = forward6(state, sub, fromId, { ...fwd, fin: true, tseq: 1 + sent, tack: 1 + got });
     const f2 = f1.ok && f1.dev === a.dev ? forward6(state, sub, a.dev, { src: dst, dst: from, hl: 64 - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ack: true, fin: true, proto, sport: req.dport, dport: sport, tseq: 1 + got, tack: 2 + sent }) : null;
@@ -1131,7 +1132,8 @@ export function flowBulk6(state, fromId, flow, up) {
   }
   const myIf = (lookup6(me, flow.dst, flow.src) || {}).iface || null, peerIf = (lookup6(peer, flow.src, flow.dst) || {}).iface || null;
   const mss = Math.max(1, Math.min(ip6Mtu(state, me, myIf) - 60, ip6Mtu(state, peer, peerIf) - 60, flow.mss6 ?? Infinity));
-  const first = flow.bytes > 0 && flow.bytes < mss ? flow.bytes : mss;
+  // 比一個區段還小的檔案只送一個小區段：資料加上 12 個位元組的時間戳記選項（裝滿的區段實際裝 MSS − 12 個位元組）
+  const first = flow.bytes > 0 && flow.bytes < mss - 12 ? flow.bytes + 12 : mss;
   const d = bulkSend6(state, ctx, up ? { from: fromId, seg: { src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, reply: false, ...mark } } : { from: flow.to, seg: { ...rv, reply: true, ...mark } }, first);
   if (!d.ok) return with6(ctx, { ok: false, reason: d.reason, failDev: d.dev, phase: 'data' });
   if (up) {
@@ -1162,6 +1164,24 @@ export function closeFlow6(state, flow) {
   const b = forward6(state, ctx, flow.to, { ...bk, fin: true, seq: 1 + got, ackno: 2 + sent });
   if (!b.ok || b.dev !== flow.from) return;
   forward6(state, ctx, flow.from, { ...fwd, seq: 2 + sent, ackno: 2 + got });
+}
+
+/** IPv6 的 HTTP 要求與回應（sim/transact.js 的 httpConv）：MSS 是兩端說的比較小的那一個（mss6），封包在路上不能分段、PMTUD 照 Packet Too Big */
+export function httpExchange6(state, fromId, flow) {
+  const ctx = sub6(), me = state.devices[fromId], peer = state.devices[flow.to];
+  const io = {
+    hdr: 40,
+    name: (id) => (state.devices[id] || {}).name || id,
+    send: (dev, pkt) => forward6(state, ctx, dev, pkt),
+    ttl: () => ({ hl: 64 }),
+    mss: () => {
+      const myIf = (lookup6(me, flow.dst, flow.src) || {}).iface || null, peerIf = (lookup6(peer, flow.src, flow.dst) || {}).iface || null;
+      return Math.max(1, Math.min(ip6Mtu(state, me, myIf) - 60, ip6Mtu(state, peer, peerIf) - 60, flow.mss6 ?? Infinity));
+    },
+    bulk: (from, seg, mss) => bulkSend6(state, ctx, { from, seg }, mss),
+    close: (sent, got, peerFirst, rv) => closeFlow6(state, { from: fromId, to: flow.to, src: flow.src, sport: flow.sport, dst: flow.dst, dport: flow.dport, sent, got, peerFirst, back: rv }),
+  };
+  return with6(ctx, httpConv(io, { ...flow, from: fromId }));
 }
 
 /**

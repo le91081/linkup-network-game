@@ -1,7 +1,7 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
-import { transact, resolveName, resolveAll, eaiAgain, hasGlobal6, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
+import { transact, resolveName, resolveAll, eaiAgain, hasGlobal6, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR, httpExchange } from '../engine/sim.js';
 import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingExit, pingOver } from '../engine/pingjob.js';
 import { PING_VERSION, parsePing } from './term-ping.js';
@@ -23,7 +23,8 @@ import { remoteOpen, remoteLogin, remoteSend, remoteAlive, remoteClose, remoteBu
 import { iosSession } from '../engine/ios.js';
 import { fortiSession } from '../engine/fortios.js';
 import { iosRun, IOS_CMDS, consoleFollow } from './cli.js';
-import { counters, onBulk } from '../engine/wire.js';
+import { counters, onBulk, setTap } from '../engine/wire.js';
+import { tcpdumpStart } from './term-tcpdump.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
@@ -56,7 +57,7 @@ import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
 import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
 import { SIM_EPOCH } from '../engine/ops.js';
-import { parseCurl, parseUrl, replyFor, loopServe, loopWhy, serverFor, absLocation, ctrSpeaks, headLines, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS, RETRY_SLEEP_DEFAULT, RETRY_SLEEP_MAX, retryWhy, voutf } from './term-curl.js';
+import { parseCurl, parseUrl, replyFor, loopServe, loopWhy, serverFor, absLocation, ctrSpeaks, headLines, httpText, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS, RETRY_SLEEP_DEFAULT, RETRY_SLEEP_MAX, retryWhy, voutf } from './term-curl.js';
 import { ipMtu, jumboCapable } from '../engine/mtu.js';
 
 // ── 電腦與伺服器都是 Linux（終端機是 bash）──
@@ -1456,6 +1457,7 @@ export function buildTerminal(ctx, body) {
     else if (isKernLine(c, args)) kernCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (isDnsxLine(c, args)) dnsxCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (c === 'ethtool') ethtool(args, sudo);
+    else if (c === 'tcpdump') tcpdumpCmd(sudo, line, envOf(bashOf(), pwd(), cmdEnv), (pipeOf(app, dev.id) || {}).capturing);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
     else if (c === 'dhclient') dhclient(args, sudo, line);
     else if (c === 'update-ca-certificates' || (c === 'cp' && /corp-root-ca|ca-certificates/.test(line)) || (c === 'ls' && /ca-certificates|\/etc\/ssl\/certs/.test(line))) caCmd(c, args, sudo);
@@ -2369,6 +2371,80 @@ export function buildTerminal(ctx, body) {
   /** 燒在網卡上的 MAC（ip link set … address 改的是另外一個） */
   function permMac(i) { return String(ifaceMac(dev, { ...i, hwaddr: null }) || '').toLowerCase(); }
   /** ethtool eth0：速率、雙工、有沒有連線；ethtool -S eth0：網卡的計數器 */
+  /**
+   * tcpdump 4.99.4 / libpcap 1.10.4（ui/term-tcpdump.js）：sudo 才能抓（-D 列網路卡、-r 讀檔案不用）。抓的是經過網路卡的訊框（engine/wire.js 的 tap），
+   * 從真正的位元組解碼，和匯出的 .pcap 是同一份；一邊收一邊印，到 Ctrl+C 或 -c 抓滿為止（ui/jobs.js）
+   */
+  function tcpdumpCmd(sudo, line, e, piped) {
+    const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+    const ctrs = dev.docker ? dev.docker.containers.filter((x) => x.state === 'running') : [];
+    // 網路卡：ifindex 和 ip link 一樣（1 是 lo）。網路線沒接上的是 Up 但不是 Running（NO-CARRIER）
+    const ifs = [{ name: 'lo', idx: 1, up: true, running: true, loop: true, ports: [],
+      note: 'lo 上的流量（連到 127.0.0.1 或這台自己的服務、問 systemd-resolved 的 127.0.0.53）這個模擬沒有記錄：這裡什麼都抓不到' }];
+    let n = 1;
+    for (const i of dev.ifaces) {
+      const up = !!(i.rt || {}).link;
+      ifs.push({ name: i.id, idx: ++n, up: true, running: up, connected: up, wireless: i.bind.t === 'wlan', ports: [i.bind.port, i.id].filter((x) => x != null), iface: i });
+    }
+    if (dev.docker) {
+      const note = '容器之間、容器和這台主機之間的流量（docker0 與 veth 上的）這個模擬沒有記錄：要看進出這台主機的封包，抓 eth0';
+      ifs.push({ name: 'docker0', idx: ++n, up: true, running: ctrs.length > 0, connected: ctrs.length > 0, ports: [], note });
+      for (const x of ctrs) ifs.push({ name: `veth${x.id.slice(1, 8)}`, idx: ++n, up: true, running: true, connected: true, ports: [], note });
+    }
+    // 名稱（沒有 -n 的時候 tcpdump 每個位址都用 gethostbyaddr 反查；nsswitch.conf 是 hosts: files dns）：
+    // /etc/hosts 先；systemd-resolved 自己回答這台的位址（主機名稱）、預設閘道（_gateway）與 127.0.0.53（_localdnsstub）；其他的送 PTR 給 DNS 伺服器（查詢本身也會被抓到）
+    const own4 = new Set([...dev.ifaces.filter((i) => i.rt && i.rt.ip != null).map((i) => fmtIp(i.rt.ip)), ...(dev.docker ? ['172.17.0.1'] : [])]);
+    const gw4 = new Set(dev.ifaces.map((i) => i.rt && i.rt.gw).filter((x) => x != null).map((x) => fmtIp(x)));
+    const own6 = new Set(dev.ifaces.flatMap((i) => (i.rt && i.rt.v6 && i.rt.v6.ll != null ? [fmtIp6(i.rt.v6.ll), ...addrs6(i.rt.v6).map((a) => fmtIp6(a.ip))] : [])));
+    const gw6 = new Set(dev.ifaces.map((i) => i.rt && i.rt.v6 && i.rt.v6.gw).filter((x) => x != null).map((x) => fmtIp6(x)));
+    const ETC4 = { '127.0.0.1': 'localhost', '127.0.1.1': HOST }, ETC6 = { '::1': 'ip6-localhost', 'fe00::': 'ip6-localnet', 'ff00::': 'ip6-mcastprefix', 'ff02::1': 'ip6-allnodes', 'ff02::2': 'ip6-allrouters' };
+    const ptr = (qname) => { const r = dnsQuery(st(), dev.id, qname, 'PTR'); return r.ok && r.records[0] ? String(r.records[0].value).replace(/\.$/, '') : null; };
+    const name4 = (ip) => {
+      if (ETC4[ip]) return ETC4[ip];
+      if (own4.has(ip)) return KHOST();
+      if (gw4.has(ip)) return '_gateway';
+      if (ip === '127.0.0.53') return '_localdnsstub';
+      if (ip === '127.0.0.54') return '_localdnsproxy';
+      const x = parseIp(ip);
+      return x == null ? null : ptr(ptrName(x));
+    };
+    const name6 = (ip) => {
+      const b = parseIp6(ip);
+      if (b == null) return null;
+      const t = fmtIp6(b);
+      if (ETC6[t]) return ETC6[t];
+      if (own6.has(t)) return KHOST();
+      if (gw6.has(t)) return '_gateway';
+      return ptr([...b.toString(16).padStart(32, '0')].reverse().join('.') + '.ip6.arpa');
+    };
+    // 過濾式裡的名稱（pcap_nametoaddrinfo = getaddrinfo）：/etc/hosts 先（這台的名稱是 127.0.1.1），再問 DNS 的 A 與 AAAA
+    const hosts = (nm) => {
+      const low = String(nm).toLowerCase(), etc = [...Object.entries(ETC4).map(([ip, x]) => ({ v6: false, ip, x })), ...Object.entries(ETC6).map(([ip, x]) => ({ v6: true, ip, x }))];
+      const hit = etc.filter((h) => h.x.toLowerCase() === low || (low === 'ip6-loopback' && h.ip === '::1'));
+      if (hit.length) return hit.map(({ v6, ip }) => ({ v6, ip }));
+      const out = [], r4 = resolveName(st(), dev.id, nm);
+      if (r4.ok) out.push({ v6: false, ip: fmtIp(r4.ip) });
+      if (st().v6) { const r6 = resolveName(st(), dev.id, nm, 0, { type: 'AAAA' }); if (r6.ok && r6.ip6 != null) out.push({ v6: true, ip: fmtIp6(r6.ip6) }); }
+      return out;
+    };
+    const mask = (name) => { const x = ifs.find((i) => i.name === name), rt = x && x.iface && x.iface.rt; return rt && rt.ip != null ? maskOf(rt.bits) : null; };
+    const skew = dev.clock && dev.clock.sync === false ? +dev.clock.skew || 0 : 0;
+    const zone = e.TZ != null ? tzEnv(e.TZ) : hostZone(dev);
+    const told = (app.tdTold ||= new Set());
+    const r = tcpdumpStart({
+      argv: words, root: sudo, print, setCode, piped: !!piped, clock: st().clock || 0, skew, ifs, hosts, mask, name4, name6,
+      hint: (k, t) => { if (!told.has(k)) { told.add(k); print(t, 'hint'); } },
+      readText: (p) => readFile(p), readPcap: (p) => xfer.pcapRead(p), pcapWrite: (p, f) => xfer.pcapWrite(p, f),
+      unixOf: (clk, raw) => SIM_EPOCH / 1000 + clk + (raw ? 0 : skew), tzOff: zone.at(SIM_EPOCH + (st().clock || 0) * 1000).off,
+    });
+    if (!r) return;
+    const job = r.job;
+    // -w 的檔案：每一輪看寫進去多少了（stdio 的緩衝區滿了才真的寫）；結束的時候全部寫出去
+    job.save = (file) => { if (file) xfer.pcapWrite(job.w, file); };
+    setTap(st(), dev.id, true);
+    (app.jobs ||= {})[dev.id] = job;
+    if (app.paused) print('  ↳ 模擬時間暫停中：按上方的繼續，網路上才會有封包', 'hint');
+  }
   function ethtool(args, sudo) {
     if (args[0] === '-P' || args[0] === '--show-permaddr') {
       const pi = args[1] && ifOf(args[1]);
@@ -3007,7 +3083,7 @@ export function buildTerminal(ctx, body) {
     if (meterOn && !acc.head) { acc.head = true; if (!ctx0.headOut) meterHead(o.bar).forEach((l) => print(l, 'pre')); ctx0.headOut = true; if (tap) tap.beforeErr = zero; }
     const { host, port, https } = U, isName = parseIp(host) == null && parseIp6(host) == null;
     const shownHost = U.v6lit ? `[${host}]` : host;
-    let x = null, res = null, r = null, w = { waited: 0 };
+    let x = null, res = null, r = null, w = { waited: 0 }, cid = null;
     // ── 連線 ──
     if (/^(localhost|127\.\d+\.\d+\.\d+|::1)$/i.test(host)) {
       // 自己連自己（loopback）：Docker 發佈的埠（docker-proxy 收下）、或這台自己在聽的服務。
@@ -3037,20 +3113,23 @@ export function buildTerminal(ctx, body) {
       res = { ok: true, hops: [] };
     } else {
       let spec;
+      // 明文的 HTTP：連線先不關（keep），要求與回應組好之後才真的送（httpExchange），封包裡就是那些文字。HTTPS 照舊：交握之後一個裝滿的區段（伺服器的憑證那一包）
+      if (!https) cid = 'c' + (st().dyn.cseq = (st().dyn.cseq || 0) + 1);
+      const kp = cid ? { keep: cid } : {};
       if (!isName && parseIp6(host) != null) {
         // 網址裡直接寫 IPv6 位址（http://[2001:db8::10]/）
         const d6 = parseIp6(host);
-        spec = { proto: 'tcp', dport: port };
+        spec = { proto: 'tcp', dport: port, ...kp };
         res = transact6(st(), dev.id, d6, spec);
         r = { ip6: d6 };
         app.showTrace(`${dev.name}> curl ${u0}`, res.log, res.hops, res);
       } else if (isName && st().v6 && !o.v4) {
         // 雙協定：先試 IPv6，連不上就改用 IPv4（Happy Eyeballs）
-        const ds = dualStack(st(), dev.id, host, { proto: 'tcp', dport: port, happy: true });
+        const ds = dualStack(st(), dev.id, host, { proto: 'tcp', dport: port, happy: true, ...kp });
         if (!ds.res) { print(`curl: (6) Could not resolve host: ${host}`, 'bad'); print('  ↳ ' + ds.reason, 'hint'); app.showTrace(`${dev.name}> curl ${u0}`, ds.log, ds.hops, ds); return done(); }
         res = ds.res;
         r = { ip: ds.family === 4 ? ds.ip : null, ip6: ds.family === 6 ? ds.ip6 : null, v4: ds.ip, v6: ds.ip6 };
-        spec = ds.family === 6 ? { proto: 'tcp', dport: port } : { proto: 'tcp', dst: ds.ip, dport: port };
+        spec = ds.family === 6 ? { proto: 'tcp', dport: port, ...kp } : { proto: 'tcp', dst: ds.ip, dport: port, ...kp };
         app.showTrace(`${dev.name}> curl ${u0}`, ds.log, ds.hops, res);
         if (verbose) { print(`* Host ${host}:${port} was resolved.`, 'dim'); print(`* IPv6: ${ds.ip6 != null ? fmtIp6(ds.ip6) : '(none)'}`, 'dim'); print(`* IPv4: ${ds.ip != null ? fmtIp(ds.ip) : '(none)'}`, 'dim'); }
         if (ds.fallback && verbose) { print(`*   Trying [${fmtIp6(ds.ip6)}]:${port}...`, 'dim'); }
@@ -3059,7 +3138,7 @@ export function buildTerminal(ctx, body) {
         r = resolve(host);
         if (!r.ok) { print(`curl: (6) Could not resolve host: ${host}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return done(); }
         if (verbose && isName) { print(`* Host ${host}:${port} was resolved.`, 'dim'); print('* IPv6: (none)', 'dim'); print(`* IPv4: ${fmtIp(r.ip)}`, 'dim'); }
-        spec = { proto: 'tcp', dst: r.ip, dport: port, ...(isName ? { host } : {}) };
+        spec = { proto: 'tcp', dst: r.ip, dport: port, ...(isName ? { host } : {}), ...kp };
         res = transact(st(), dev.id, spec);
         app.showTrace(`${dev.name}> curl ${u0}`, [...r.log, ...res.log], [...r.hops, ...res.hops], res);
       }
@@ -3164,6 +3243,23 @@ export function buildTerminal(ctx, body) {
     if (verbose) { req.forEach((l) => print('> ' + l, 'dim')); print('> ', 'dim'); }
     // ── 回應 ──
     const rep = replyFor(x, { host: shownHost, port, path, https, method, now: ctx0.now(), plain443 });
+    if (cid && res.ok) {
+      // 要求（請求列、標頭、空行、-d 的資料）與回應（狀態列、標頭、空行、本體）都是真的封包：tcpdump -A、封包擷取看得到這些文字。
+      // 回應比一個區段大才會卡在 PMTUD 黑洞（小的網頁過得去）；回的不是 HTTP（資料庫）的話只有要求，接著就關掉
+      const reqText = req.join('\r\n') + '\r\n\r\n' + (data ?? '');
+      const rspText = rep.fail ? '' : httpText(rep, method);
+      const ex = httpExchange(st(), dev.id, { cid, to: res.responder, src: res.srcIp, sport: res.sport, dst: r.ip6 != null ? r.ip6 : r.ip, dport: port, clamp: res.clamp, mss6: res.mss6, req: reqText, rsp: rspText });
+      cid = null;
+      if (!ex.ok) {
+        // 連線建立了、要求也送出去了，但是伺服器回的大封包一直過不來：curl 就這樣等下去（這裡等 30 秒）
+        print('curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received', 'bad');
+        print(`  ↳ ${ex.phase === 'data' ? 'TCP 連線有建立起來（SYN、SYN-ACK、ACK 都很小），要求也送出去了，卡住的是伺服器回的、裝滿的資料封包' : 'TCP 連線有建立起來，送出去的要求卻沒有到'}`, 'hint');
+        print('  ↳ ' + ex.reason, 'hint');
+        app.showTrace(`${dev.name}> curl ${u0}`, ex.log, ex.hops, ex);
+        acc.t += 30;
+        return done();
+      }
+    }
     if (rep.fail) {
       // 連上了、要求也送出去了，可是回來的不是 HTTP（或連線被關掉）
       if (verbose) { print(`* ${rep.fail.v}`, 'dim'); print('* Closing connection', 'dim'); }

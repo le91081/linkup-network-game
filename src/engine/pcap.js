@@ -8,16 +8,55 @@ import { parseIp6 } from './ip6.js';
 const macBytes = (m) => String(m || '00:00:00:00:00:00').split(/[:.-]/).join('').padEnd(12, '0').match(/../g).map((x) => parseInt(x, 16) || 0);
 const u16 = (n) => [(n >>> 8) & 255, n & 255];
 const u32 = (n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+const h32 = (s) => { let x = 2166136261; for (let k = 0; k < s.length; k++) { x ^= s.charCodeAt(k); x = Math.imul(x, 16777619); } return x >>> 0; };
+/** 模擬世界開始的那一刻（engine/ops.js 的 SIM_EPOCH），秒 */
+const EPOCH_S = Date.UTC(2026, 0, 5, 1, 0, 0) / 1000;
+/** 訊框的時間（模擬時鐘的秒數）：擷取下來的有 clk；匯出的舊資料只有 t */
+const clkOf = (f) => f.clk ?? f.t ?? 0;
+/** 一條 TCP 連線（用戶端 > 伺服器），兩個方向的訊框算出同一個 */
+const connKey = (f) => {
+  const a = f.v6 ? f.src6 : f.src, b = f.v6 ? f.dst6 : f.dst;
+  return f.reply ? `${b}.${f.dport}>${a}.${f.sport}` : `${a}.${f.sport}>${b}.${f.dport}`;
+};
+/** SYN：沒有 ACK、RST、FIN，也不是資料 */
+export const isSyn = (f) => !f.ack && !f.rst && !f.fin && !f.data && !f.bulk;
 /**
- * TCP 的序號與確認號：用戶端的起始序號是 1000、伺服器是 S。擷取畫面上的 Seq / Ack 是相對值（1 = 起始序號 + 1），
+ * TCP 的序號與確認號：起始序號照 Linux 的作法是雜湊出來的（每條連線不一樣，兩邊也不一樣）。擷取畫面上的 Seq / Ack 是相對值（1 = 起始序號 + 1），
  * 封包上的 seq / ackno 也是相對值（沒有就是 1：交握剛完成）。對 SYN 回的 RST：序號 0、確認號是對方的序號 + 1
  */
-const tcpNums = (f, S) => {
-  const mine = f.reply ? S : 1000, peer = f.reply ? 1000 : S;
-  if (f.rst && f.seq == null) return [0, 1001];
-  if (!f.ack && !f.rst && !f.data && !f.bulk) return [mine, f.reply ? peer + 1 : 0]; // SYN、SYN-ACK
-  return [mine + (f.seq ?? 1), peer + (f.ackno ?? 1)];
+const tcpNums = (f) => {
+  const k = connKey(f), c = h32(k + '|c'), sv = h32(k + '|s');
+  const mine = f.reply ? sv : c, peer = f.reply ? c : sv;
+  if (f.rst && f.seq == null) return [0, (peer + 1) >>> 0];
+  if (isSyn(f)) return [mine, f.reply ? (peer + 1) >>> 0 : 0]; // SYN、SYN-ACK
+  return [(mine + (f.seq ?? 1)) >>> 0, (peer + (f.ackno ?? 1)) >>> 0];
 };
+/**
+ * Linux 的 TCP 選項：SYN / SYN-ACK 是 mss、sackOK、時間戳記、nop、wscale 7（20 個位元組），之後的區段是 nop、nop、時間戳記（12 個位元組），RST 沒有。
+ * 時間戳記是毫秒，每條連線的兩邊各自加一個雜湊出來的起點（Linux 4.10 起）；ecr 是對方最後送來的那個
+ */
+function tcpOpts(f, mss) {
+  if (f.rst) return [];
+  const k = connKey(f), ms = Math.floor(clkOf(f) * 1000);
+  const val = (h32(k + (f.reply ? '|ts' : '|tc')) + ms) >>> 0, ecr = (h32(k + (f.reply ? '|tc' : '|ts')) + ms) >>> 0;
+  if (isSyn(f)) return [2, 4, ...u16(mss), 4, 2, 8, 10, ...u32(val), ...u32(f.reply ? ecr : 0), 1, 3, 3, 7];
+  return [1, 1, 8, 10, ...u32(val), ...u32(ecr)];
+}
+/** 視窗：Linux 的 SYN 是 64240（IPv6 64800）、SYN-ACK 是 65160（IPv6 64260）；之後乘上 2^7 才是真的大小 */
+export const tcpWin = (f, v6) => (f.rst ? 0 : isSyn(f) ? (v6 ? (f.reply ? 64260 : 64800) : f.reply ? 65160 : 64240) : v6 ? (f.reply ? 502 : 507) : f.reply ? 509 : 502);
+/** TCP 的標頭（不含檢查碼）：資料位移照選項的長度 */
+function tcpHead(f, v6, flags) {
+  const [sq, ak] = tcpNums(f), opt = tcpOpts(f, f.mss || (v6 ? 1440 : 1460));
+  return [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(sq), ...u32(ak), ((20 + opt.length) / 4) << 4, flags, ...u16(tcpWin(f, v6)), 0, 0, 0, 0, ...opt];
+}
+/** iputils 的 ping：資料的前 16 個位元組是送出的時間（struct timeval，little-endian），後面是 0x10、0x11、0x12… */
+function linuxPing(n, at) {
+  const u = Math.round((EPOCH_S + at) * 1e6), sec = Math.floor(u / 1e6), us = u - sec * 1e6;
+  const le = (v, w) => Array.from({ length: w }, (_, k) => (k < 4 ? Math.floor(v / 2 ** (8 * k)) & 255 : 0));
+  // 資料先填 0、1、2…；放得下 struct timeval（16 個位元組）的話前面換成送出的時間（ping -s 8 就只有 00 01 … 07）
+  const ts = n >= 16 ? [...le(sec, 8), ...le(us, 8)] : [];
+  return Array.from({ length: Math.max(0, n) }, (_, k) => (k < ts.length ? ts[k] : k & 255));
+}
 const ip4 = (n) => u32((n ?? 0) >>> 0);
 const ascii = (s) => [...new TextEncoder().encode(String(s))];
 /** 可重現的「亂數」：同一個訊框每次匯出都一樣 */
@@ -87,11 +126,7 @@ function udpPayload(f, want) {
   if (f.hsrp) return hsrpBytes(f.hsrp, f.src);
   if (f.glbp) return glbpBytes(f.glbp, f.smac);
   if (f.rip) return ripBytes(f.rip);
-  if (p(53) && !f.natt) {
-    const q = dnsName(f.qname || 'unknown.example');
-    const id = ((f.sport ^ f.dport) * 97) & 0xffff;
-    return [...u16(id), ...(f.reply ? [0x81, 0x80] : [0x01, 0x00]), ...u16(1), 0, 0, 0, 0, 0, 0, ...q, 0, 1, 0, 1];
-  }
+  if (p(53) && !f.natt) return dnsPayload(f);
   if (p(1812) || p(161) || p(162)) {
     const s = (f.data && f.data.snmp) || {};
     if (p(161) || p(162)) {
@@ -108,6 +143,34 @@ function udpPayload(f, want) {
   return new Array(Math.max(0, want)).fill(0);
 }
 
+const DNS_TYPE = { A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33, ANY: 255 };
+const lc = (n) => String(n || '').toLowerCase().replace(/\.$/, '');
+/**
+ * DNS 的內容：查詢的名稱、種類與回答是 engine/sim/resolve.js 標在訊框上的 f.dns（{ name, qtype, ans, ns, rcode, aa }）；
+ * 沒有標的（舊的擷取）照 qname 當成 A 的查詢。識別碼照兩邊的埠號算，查詢與回應一樣；回應的旗標：QR、RD、RA（權威的再加 AA），名稱和問題一樣的用壓縮指標
+ */
+export function dnsPayload(f) {
+  const q = f.dns, name = q ? q.name : f.qname || 'unknown.example', qtype = DNS_TYPE[q ? q.qtype : 'A'] ?? 1;
+  const id = ((f.sport ^ f.dport) * 97) & 0xffff, qn = dnsName(name);
+  if (!f.reply) return [...u16(id), 0x01, 0x00, ...u16(1), 0, 0, 0, 0, 0, 0, ...qn, ...u16(qtype), 0, 1];
+  const ans = (q && q.ans) || [], ns = (q && q.ns) || [];
+  const fl = 0x8180 | (q && q.aa ? 0x0400 : 0) | ((q && q.rcode) || 0);
+  const out = [...u16(id), ...u16(fl), ...u16(1), ...u16(ans.length), ...u16(ns.length), 0, 0, ...qn, ...u16(qtype), 0, 1];
+  const nm = (n) => (lc(n) === lc(name) ? [0xc0, 0x0c] : dnsName(n));
+  for (const r of [...ans, ...ns]) {
+    const v = r.value;
+    let rd;
+    if (r.type === 'A') rd = String(v).split('.').map((x) => +x & 255);
+    else if (r.type === 'AAAA') rd = ip6Bytes(v);
+    else if (r.type === 'MX') rd = [...u16(+r.pref || 10), ...dnsName(v)];
+    else if (r.type === 'TXT') { const t = ascii(v).slice(0, 255); rd = [t.length, ...t]; }
+    else if (r.type === 'SOA') rd = [...dnsName(v.mname), ...dnsName(v.rname), ...u32(v.serial), ...u32(v.refresh), ...u32(v.retry), ...u32(v.expire), ...u32(v.minimum)];
+    else rd = dnsName(v); // CNAME、PTR、NS
+    out.push(...nm(r.name), ...u16(DNS_TYPE[r.type] ?? 1), 0, 1, ...u32(Math.max(0, Math.floor(+r.ttl || 0))), ...u16(rd.length), ...rd);
+  }
+  return out;
+}
+
 /** DHCP（BOOTP 加上 magic cookie 與 option 53） */
 function dhcpPayload(f) {
   const t = { discover: 1, offer: 2, request: 3, ack: 5 }[f.dhcp.type] || 1, reply = t === 2 || t === 5;
@@ -118,9 +181,27 @@ function dhcpPayload(f) {
   return pad(b, 300);
 }
 
+/**
+ * HTTP 的要求與回應（主機的 curl / wget）：d = { kind: 'http', text, off } —— text 是整個要求或回應（標頭與本體），這個區段裝的是從第 off 個位元組開始的那一段；
+ * 一個回應切成好幾個區段時，每個區段的 text 是同一個字串，這裡才換成位元組（最近用過的留著，不用每個區段重算）
+ */
+let httpLast = { text: null, bytes: [] };
+export function httpBytes(d) {
+  if (httpLast.text !== d.text) httpLast = { text: d.text, bytes: ascii(d.text) };
+  return httpLast.bytes;
+}
+/** 這個區段之後還有同一次寫入的資料：Linux 只在最後一個區段設 PSH */
+const httpMore = (f, room) => !!(f.data && f.data.kind === 'http' && (f.data.off || 0) + room < httpBytes(f.data).length);
+/** 裝滿的資料區段（沒有指定內容）：SSH、TLS 是加密過的（看起來是亂數），其他（FTP-DATA、檔案）是 0 */
+function bulkPayload(f, room) {
+  const p = (n) => f.sport === n || f.dport === n;
+  return p(22) || p(443) || p(10443) ? tcpPayload({ ...f, data: {} }, room).slice(0, Math.max(0, room)) : new Array(Math.max(0, room)).fill(0);
+}
+
 function tcpPayload(f, want) {
   const p = (n) => f.sport === n || f.dport === n, d = f.data;
   if (!d) return new Array(Math.max(0, want)).fill(0);
+  if (d.kind === 'http') { const off = d.off || 0; return httpBytes(d).slice(off, off + Math.max(0, want)); }
   if (d.req != null || d.rsp != null || d.kind === 'ftpdata') return ascii(String(d.req ?? d.rsp ?? d.text ?? '').split('\n').join('\r\n') + '\r\n'); // FTP：一行一行的明文
   if (p(23)) return ascii(d.kind === 'login' ? `${d.user}\r\n${d.pass}\r\n` : d.kind === 'cmd' ? `${d.text}\r\n` : 'Router#\r\n');
   if (p(80)) return ascii(f.reply ? 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n' : `GET / HTTP/1.1\r\nHost: ${f.host || 'www.example.com'}\r\n\r\n`);
@@ -170,12 +251,14 @@ function frameBytes6(f, eth, tag) {
     else l4 = [m.type === 'reply' ? 129 : 128, 0, 0, 0, ...u16(m.id || 1), ...u16(m.seq || 1), ...Array.from({ length: Math.max(0, want - 8) }, (_, k) => (k < 16 ? (k === 0 ? 0x5e : 0) : k & 255))];
   } else if (f.proto === 'tcp') {
     nh = 6; at = 16;
-    // SYN / SYN-ACK 帶選項：MSS（IPv6 的標頭比 IPv4 多 20，1500 的 MTU 是 1440）、SACK permitted、Window scale；之後的 ACK 與資料區段只有 20 個位元組的標頭
-    // 對 SYN 回的 RST：序號 0、確認號是對方的序號 + 1、視窗 0
-    const [sq, ak] = tcpNums(f, 2001);
-    if (f.rst) l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(sq), ...u32(ak), 0x50, 0x14, 0, 0, 0, 0, 0, 0];
-    else if (f.ack) l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(sq), ...u32(ak), 0x50, f.fin ? 0x11 : 0x10, ...u16(64800), 0, 0, 0, 0, ...Array.from({ length: Math.max(0, want - 20) }, (_, k) => 0x61 + (k % 23))];
-    else l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(f.reply ? 2001 : 1000), ...u32(f.reply ? 1001 : 0), 0x80, f.reply ? 0x12 : 0x02, ...u16(64800), 0, 0, 0, 0, 2, 4, ...u16(f.mss || 1440), 4, 2, 1, 3, 3, 7, 1, 1];
+    // Linux 的 TCP（tcpHead）：SYN / SYN-ACK 帶 MSS（IPv6 的標頭比 IPv4 多 20，1500 的 MTU 是 1440）、SACK、時間戳記、Window scale；之後的區段帶時間戳記
+    // 對 SYN 回的 RST：序號 0、確認號是對方的序號 + 1、視窗 0、沒有選項
+    let fl = f.rst ? 0x14 : f.fin ? 0x11 : f.ack || f.data || f.bulk ? (f.data ? 0x18 : 0x10) : f.reply ? 0x12 : 0x02;
+    let head = tcpHead(f, true, fl);
+    const room = Math.max(0, want - head.length);
+    if (fl === 0x18 && httpMore(f, room)) { fl = 0x10; head = tcpHead(f, true, fl); }
+    // 內容和 IPv4 一樣：FTP 的指令與回應、HTTP 的要求與回應、加密的 SSH / TLS
+    l4 = [...head, ...(f.rst || isSyn(f) ? [] : f.data ? tcpPayload(f, room) : f.bulk ? bulkPayload(f, room) : new Array(room).fill(0))];
   } else {
     nh = 17; at = 6;
     const pay = udpPayload(f, Math.max(0, want - 8));
@@ -221,17 +304,22 @@ export function frameBytes(f) {
     const un = f.icmpErr === 'unreach', tx = f.icmpErr === 'timex';
     // Time Exceeded 是 type 11 code 0；Destination Unreachable 是 type 3（需要分段是 code 4，後面帶著下一段的 MTU）
     const type = tx ? 11 : f.icmpErr ? 3 : f.reply ? 0 : 8, code = tx ? 0 : un ? f.code || 0 : f.icmpErr ? 4 : 0;
-    const rest = un || tx ? [0, 0, 0, 0] : f.icmpErr ? [0, 0, ...u16(f.mtu || 1400)] : [...u16(f.reply ? f.dport : f.sport), 0, 1];
+    // Echo：iputils 的 ping 帶著自己的識別碼與序號（icmpId、icmpSeq）；其他的（路由器的 ping）識別碼放在 sport、序號 1
+    const lin = f.icmpSeq != null && !f.icmpErr;
+    const rest = un || tx ? [0, 0, 0, 0] : f.icmpErr ? [0, 0, ...u16(f.mtu || 1400)] : lin ? [...u16(f.icmpId || 1), ...u16(f.icmpSeq)] : [...u16(f.reply ? f.dport : f.sport), 0, 1];
     // 錯誤訊息的內容：原本那個封包的 IP 標頭，加上它後面的 8 個位元組（來源靠這些知道是哪一個連線）
     const quoted = f.icmpErr && f.inner && f.inner.src != null ? quotedPacket(f.inner) : null;
-    const body = [type, code, 0, 0, ...rest, ...(quoted || Array.from({ length: Math.max(0, ipLen - 28) }, (_, k) => 0x61 + (k % 23)))]; // Windows 的 ping：abcdefghijklmnopqrstuvw…
+    const body = [type, code, 0, 0, ...rest, ...(quoted || (lin ? linuxPing(ipLen - 28, f.icmpT ?? clkOf(f)) : Array.from({ length: Math.max(0, ipLen - 28) }, (_, k) => 0x61 + (k % 23))))]; // 其他的 ping：abcdefghijklmnopqrstuvw…
     const c = csum(body); body[2] = c >>> 8; body[3] = c & 255;
     l4 = body;
   } else if (f.proto === 'tcp') {
-    const fl = f.rst ? 0x14 : f.fin ? 0x11 : f.data ? 0x18 : f.ack ? 0x10 : f.reply ? 0x12 : 0x02, [sq, ak] = tcpNums(f, 2000);
-    const pay = f.data ? tcpPayload(f, ipLen - 40) : f.bulk ? new Array(Math.max(0, ipLen - 40)).fill(0) : [];
+    let fl = f.rst ? 0x14 : f.fin ? 0x11 : f.data ? 0x18 : f.ack || f.bulk ? 0x10 : f.reply ? 0x12 : 0x02;
+    let head = tcpHead(f, false, fl);
+    const room = ipLen - 20 - head.length;
+    if (fl === 0x18 && httpMore(f, room)) { fl = 0x10; head = tcpHead(f, false, fl); } // 回應切成好幾個區段：前面的只有 ACK，最後一個才有 PSH
+    const pay = f.data ? tcpPayload(f, room) : f.bulk ? bulkPayload(f, room) : [];
     // 對 SYN 回的 RST：序號 0、確認號是對方的序號 + 1、視窗 0
-    l4 = [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(sq), ...u32(ak), 0x50, fl, ...u16(f.rst ? 0 : 64240), 0, 0, 0, 0, ...pay];
+    l4 = [...head, ...pay];
     const ph = [...ip4(f.src), ...ip4(f.dst), 0, 6, ...u16(l4.length)];
     const c = csum([...ph, ...l4]); l4[16] = c >>> 8; l4[17] = c & 255;
   } else if (f.proto === 'esp') {
@@ -251,7 +339,10 @@ export function frameBytes(f) {
   }
   const opts = f.proto === 'igmp' ? [0x94, 0x04, 0, 0] : []; // IGMP 帶 Router Alert 選項：路上的路由器都要看一眼
   const total = 20 + opts.length + l4.length;
-  const ip = [0x45 + opts.length / 4, ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(((f.sport || 0) * 131 + (f.dport || 0)) & 0xffff), f.df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
+  // 識別碼：每一條流量一個起點，跟著時間往上加；Linux 的 TCP 與 ping 的 Echo request 都設 DF（路徑 MTU 探索）
+  const ipid = (h32(`${f.src}>${f.dst}|${f.sport}|${f.dport}|${f.proto}`) + Math.round(clkOf(f) * 1e4)) & 0xffff;
+  const df = f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr);
+  const ip = [0x45 + opts.length / 4, ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(ipid), df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   return pad([...eth, ...tag, 0x08, 0x00, ...ip, ...l4], 60);
 }
@@ -307,19 +398,54 @@ function l2Control(f, eth, tag) {
   return pad([...eth, ...tag, ...u16(llc.length), ...llc], 60);
 }
 
-/** 整份擷取 → .pcap 的位元組。t0 是擷取開始時的 Unix 時間（秒） */
-export function pcapBytes(frames, t0 = 0) {
-  const out = [0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 1, 0, 0, 0]; // little-endian：magic、2.4、snaplen 65535、Ethernet
+/**
+ * 主機自己送出去的訊框，在本機的 tcpdump 看到（存進 .pcap）的時候：
+ * - 還沒補到 60 個位元組（補 0 是網路卡做的：ARP 的要求是 42 個位元組）
+ * - TCP / UDP 的檢查碼還沒算（checksum offload：核心只填了假標頭的總和，網路卡送出去的時候才算好；tcpdump -v 印 incorrect -> 0x…）
+ */
+export function txBytes(b) {
+  let l3 = 14, et = (b[12] << 8) | b[13];
+  if (et === 0x8100) { l3 = 18; et = (b[16] << 8) | b[17]; }
+  let n = b.length, proto = null, l4 = 0, len = 0, ph = null;
+  if (et === 0x0800 && b.length >= l3 + 20) {
+    const hl = (b[l3] & 15) * 4, tot = (b[l3 + 2] << 8) | b[l3 + 3], frag = ((b[l3 + 6] & 0x1f) << 8) | b[l3 + 7];
+    n = Math.min(n, l3 + tot);
+    if (!frag) { proto = b[l3 + 9]; l4 = l3 + hl; len = tot - hl; ph = [...b.slice(l3 + 12, l3 + 20), 0, proto, len >> 8, len & 255]; }
+  } else if (et === 0x86dd && b.length >= l3 + 40) {
+    const pl = (b[l3 + 4] << 8) | b[l3 + 5];
+    n = Math.min(n, l3 + 40 + pl);
+    proto = b[l3 + 6]; l4 = l3 + 40; len = pl;
+    ph = [...b.slice(l3 + 8, l3 + 40), 0, 0, len >> 8, len & 255, 0, 0, 0, proto];
+  } else if (et === 0x0806) n = Math.min(n, l3 + 28);
+  const out = [...b.slice(0, n)];
+  const at = proto === 6 ? l4 + 16 : proto === 17 ? l4 + 6 : -1;
+  // IPv4 的 UDP 檢查碼是 0 表示沒有算（不用補）
+  if (at > 0 && out.length >= at + 2 && !(proto === 17 && et === 0x0800 && !out[at] && !out[at + 1])) {
+    let s = 0;
+    for (let k = 0; k < ph.length; k += 2) s += (ph[k] << 8) + ph[k + 1];
+    while (s >>> 16) s = (s & 0xffff) + (s >>> 16);
+    out[at] = s >>> 8; out[at + 1] = s & 255;
+  }
+  return out;
+}
+
+/**
+ * 整份擷取 → .pcap 的位元組。t0 是擷取開始時的 Unix 時間（秒）；snap 是檔頭的 snaplen（tcpdump -w 是 262144）。
+ * 訊框的 tx：tcpdump -w 存下來的、這台自己送出去的訊框（txBytes）；cap：-s 截短的長度（記錄裡的原始長度照舊）
+ */
+export function pcapBytes(frames, t0 = 0, snap = 65535) {
   const le32 = (n) => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255];
+  const out = [0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, ...le32(snap), 1, 0, 0, 0]; // little-endian：magic、2.4、snaplen、Ethernet
   // DNS 的回應沒有記查的名稱：用同一組位址與埠號的查詢補上
   const q = new Map();
   for (const f of frames) if (f.qname) q.set(`${f.src}:${f.sport}>${f.dst}:${f.dport}`, f.qname);
   frames = frames.map((f) => (!f.qname && f.reply && q.has(`${f.dst}:${f.dport}>${f.src}:${f.sport}`) ? { ...f, qname: q.get(`${f.dst}:${f.dport}>${f.src}:${f.sport}`) } : f));
   for (const f of frames) {
     let b;
-    try { b = frameBytes(f); } catch { continue; }
-    const t = t0 + (f.t || 0), sec = Math.floor(t), usec = Math.floor((t - sec) * 1e6);
-    out.push(...le32(sec >>> 0), ...le32(usec), ...le32(b.length), ...le32(b.length), ...b);
+    try { b = frameBytes(f); if (f.tx) b = txBytes(b); } catch { continue; }
+    // 先換成整數的微秒（免得 0.0001 變成 99 微秒）
+    const us = Math.round((t0 + (f.t || 0)) * 1e6), sec = Math.floor(us / 1e6), usec = us - sec * 1e6, cl = Math.min(b.length, f.cap || b.length);
+    out.push(...le32(sec >>> 0), ...le32(usec), ...le32(cl), ...le32(b.length), ...b.slice(0, cl));
   }
   return new Uint8Array(out);
 }

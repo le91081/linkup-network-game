@@ -7,7 +7,7 @@ import { dropCode, forward, isLocal, mutedWhy, noRouteReason, pktDesc, portUnrea
 import { debugOf } from '../wire.js';
 import { debugLog } from '../ops.js';
 import { lookupRoute } from './l3.js';
-import { closeFlow6, flowBulk6, flowPush6, flowSend6 } from '../sim6.js';
+import { closeFlow6, flowBulk6, flowPush6, flowSend6, httpExchange6 } from '../sim6.js';
 
 let pktSeq = 0;
 
@@ -186,6 +186,8 @@ function icmpBack(state, ctx, ptb, senderId) {
  * TCP 的資料區段：照 MSS 裝滿、設了 DF。路由器回報「需要分段」就照它說的 MTU 改小再送（PMTUD），最多重試幾次。
  * o = { from: 送資料的設備, seg: 位址與埠 }；回傳 { ok, mss } 或 { ok:false, reason, dev }
  */
+/** TCP 的時間戳記選項（nop, nop, TS val, ecr）：交握之後每個區段都帶，裝資料的空間比 MSS 少這麼多 */
+export const TS_OPT = 12;
 function bulkSend(state, ctx, o, mss) {
   let len = mss + 40;
   for (let k = 0; k < 4; k++) {
@@ -230,7 +232,8 @@ export function flowBulk(state, fromId, flow, up) {
   const peer = state.devices[flow.to];
   const myIf = me.ifaces.find((i) => i.rt && i.rt.ip === flow.src), peerIf = peer.ifaces.find((i) => i.rt && i.rt.ip === rv.src), c = flow.clamp || {};
   const mss = Math.min(ipMtu(state, me, myIf) - 40, ipMtu(state, peer, peerIf) - 40, c.both ?? Infinity, (up ? c.up : c.down) ?? Infinity);
-  const first = flow.bytes > 0 && flow.bytes < mss ? flow.bytes : mss;
+  // 比一個區段還小的檔案只送一個小區段：資料加上 12 個位元組的時間戳記選項（裝滿的區段實際裝 MSS − 12 個位元組）
+  const first = flow.bytes > 0 && flow.bytes < mss - 12 ? flow.bytes + 12 : mss;
   const d = bulkSend(state, ctx, up ? { from: fromId, seg: { src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport, reply: false, ...mark } } : { from: flow.to, seg: { ...rv, reply: true, ...mark } }, first);
   if (!d.ok) return done({ ok: false, reason: d.reason, failDev: d.dev, phase: 'data' });
   if (up) {
@@ -239,6 +242,75 @@ export function flowBulk(state, fromId, flow, up) {
     if (!b.ok || b.dev !== fromId) return done({ ok: false, reason: '回程失敗：' + (b.ok ? `回應被送到 ${state.devices[b.dev].name}` : b.reason), failDev: b.dev, phase: 'reply' });
   }
   return done({ ok: true, mss: first < mss ? mss : d.mss });
+}
+
+/** 一個回應最多送幾個區段（大約 90 KB）：再大的只送前面這些，序號照實際送了多少算 */
+export const HTTP_SEGS = 64;
+/**
+ * 一次 HTTP 的要求與回應（主機的 curl / wget 連 http://），走在 transact（keep）建立好的連線上：
+ *  1. 用戶端送出要求（PSH, ACK，裝的是要求的文字）
+ *  2. 伺服器回的狀態列、標頭與本體照 MSS 切成幾個區段：第一個設了 DF、走 PMTUD（bulkSend）—— 回應比一個區段大才會卡在 PMTUD 黑洞，小的回應過得去；
+ *     後面的區段照路徑 MTU 裝滿，只有最後一個帶 PSH（pcap.js）
+ *  3. 用戶端每收到兩個區段回一個 ACK（最後一個也回）
+ *  4. 結束：回應說 Connection: close 的話伺服器先送 FIN，否則用戶端（curl 用完就關）先送；序號接在雙方送的資料後面
+ * io（IPv4 / IPv6 各自的做法）= { hdr: IP 標頭的長度, name(dev), send(dev, pkt), ttl(dev, src), mss(rv), bulk(from, seg, mss), close(sent, got, peerFirst, rv) }；
+ * flow = { from, to, src, sport, dst, dport, req, rsp, at（這條連線上之前已經送了多少：{ sent, got }，wget 重複用同一條連線）, open（做完先不關） }。
+ * 回傳 { ok, sent, got（到目前為止的總數）, closed } 或 { ok: false, reason, failDev, phase: 'request' | 'data' }。
+ * 回應說 Connection: close 的話，open 也照樣關（伺服器先關）
+ */
+export function httpConv(io, flow) {
+  const enc = new TextEncoder(), rq = enc.encode(flow.req).length, rs = enc.encode(flow.rsp).length;
+  const s0 = (flow.at && flow.at.sent) || 0, g0 = (flow.at && flow.at.got) || 0;
+  const fwd = { src: flow.src, dst: flow.dst, sport: flow.sport, dport: flow.dport };
+  const req = { proto: 'tcp', ...fwd, ...io.ttl(flow.from, flow.src), reply: false, ack: true, seq: 1 + s0, ackno: 1 + g0, data: { kind: 'http', text: flow.req, off: 0 }, len: io.hdr + 20 + TS_OPT + rq };
+  const a = io.send(flow.from, req);
+  if (!a.ok) return { ok: false, reason: a.reason, failDev: a.dev, phase: 'request' };
+  if (a.dev !== flow.to) return { ok: false, reason: `要求被送到 ${io.name(a.dev)}，不是原本連線的那一台`, failDev: a.dev, phase: 'request' };
+  // req 走過去之後就是對方看到的位址與埠（路上的 NAT 會改）
+  const rv = { src: req.dst, dst: req.src, sport: req.dport, dport: req.sport };
+  const ack = (upto) => io.send(flow.from, { proto: 'tcp', ...fwd, ...io.ttl(flow.from, flow.src), reply: false, ack: true, seq: 1 + s0 + rq, ackno: 1 + g0 + upto });
+  let got = 0;
+  if (rs > 0) {
+    const mss = io.mss(rv), first = Math.min(mss, rs + TS_OPT);
+    const d = io.bulk(flow.to, { ...rv, reply: true, seq: 1 + g0, ackno: 1 + s0 + rq, data: { kind: 'http', text: flow.rsp, off: 0 } }, first);
+    if (!d.ok) return { ok: false, reason: d.reason, failDev: d.dev, phase: 'data' };
+    // PMTUD 把第一個區段改小了：之後的區段都照這個大小
+    const per = (d.mss < first ? d.mss : mss) - TS_OPT;
+    got = d.mss - TS_OPT;
+    let n = 1;
+    while (got < rs && n < HTTP_SEGS) {
+      if (n % 2 === 0) ack(got);
+      const k = Math.min(per, rs - got);
+      const f = io.send(flow.to, { proto: 'tcp', ...rv, ...io.ttl(flow.to, rv.src), reply: true, ack: true, df: true, seq: 1 + g0 + got, ackno: 1 + s0 + rq, data: { kind: 'http', text: flow.rsp, off: got }, len: io.hdr + 20 + TS_OPT + k });
+      if (!f.ok || f.dev !== flow.from) return { ok: false, reason: '回應的資料送不過來：' + (f.ok ? `被送到 ${io.name(f.dev)}` : f.reason), failDev: f.dev, phase: 'data' };
+      got += k; n++;
+    }
+    ack(got);
+  }
+  const sent = s0 + rq, all = g0 + got, peerFirst = /\r\nconnection:\s*close\r\n/i.test(flow.rsp.split('\r\n\r\n')[0] + '\r\n');
+  if (!flow.open || peerFirst) io.close(sent, all, peerFirst, rv);
+  return { ok: true, sent, got: all, closed: !flow.open || peerFirst, back: rv };
+}
+
+/** IPv4 的 httpConv：路上的 NAT、防火牆照這條連線（cid）的紀錄放行；flow 另外帶 cid、clamp（建立連線時路上的設備改過的 MSS） */
+export function httpExchange(state, fromId, flow) {
+  if (typeof flow.dst === 'bigint') return httpExchange6(state, fromId, flow);
+  const ctx = { ct: liveSessions(state), log: [], hops: [], l3: [], mid: true, cid: flow.cid };
+  const me = state.devices[fromId], peer = state.devices[flow.to], c = flow.clamp || {};
+  const io = {
+    hdr: 20,
+    name: (id) => (state.devices[id] || {}).name || id,
+    send: (dev, pkt) => forward(state, ctx, dev, pkt),
+    ttl: (dev, src) => ({ ttl: initTtl(state.devices[dev], src) }),
+    mss: (rv) => {
+      const myIf = me.ifaces.find((i) => i.rt && i.rt.ip === flow.src), peerIf = peer.ifaces.find((i) => i.rt && i.rt.ip === rv.src);
+      return Math.min(ipMtu(state, me, myIf) - 40, ipMtu(state, peer, peerIf) - 40, c.both ?? Infinity, c.down ?? Infinity);
+    },
+    bulk: (from, seg, mss) => bulkSend(state, ctx, { from, seg }, mss),
+    close: (sent, got, peerFirst, rv) => closeFlow(state, flow.cid, { from: fromId, to: flow.to, src: flow.src, sport: flow.sport, dst: flow.dst, dport: flow.dport, sent, got, peerFirst, back: rv }),
+  };
+  const r = httpConv(io, { ...flow, from: fromId });
+  return { ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 };
 }
 
 /** 訪客入口：還沒同意的 Wi-Fi 用戶端只能連入口網頁與認證前允許的位址 */
@@ -277,7 +349,7 @@ function transactInner(state, fromId, spec) {
   const sp = icmp ? id : spec.sport ?? ephPort(src, id); // ICMP 沒有埠，這裡放的是識別碼
   // 從網際網路上的用戶端連進來：到業者的閘道之前，已經在骨幹裡走了幾站
   const far = src.kind === 'internet' && !src.ifaces.some((i) => i.rt && i.rt.ip === srcIp) ? ispPath(src, srcIp, spec.dst).hops.length + 1 : 0;
-  const pkt = { proto: spec.proto, src: srcIp, dst: spec.dst, sport: sp, dport: icmp ? 0 : spec.dport, ttl: spec.ttl || initTtl(src, srcIp) - far, reply: false, data: spec.data || null, ...(spec.size ? { len: +spec.size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.host ? { host: spec.host } : {}), ...(spec.qname ? { qname: spec.qname } : {}), ...(spec.attack ? { attack: spec.attack } : {}), ...(spec.mail ? { mail: spec.mail } : {}), ...(spec.flood ? { flood: true } : {}), ...(spec.ecmp ? { ecmp: spec.ecmp } : {}), ...(spec.oif ? { oif: spec.oif } : {}), ...(spec.retx && spec.proto === 'tcp' ? { retx: +spec.retx } : {}) };
+  const pkt = { proto: spec.proto, src: srcIp, dst: spec.dst, sport: sp, dport: icmp ? 0 : spec.dport, ttl: spec.ttl || initTtl(src, srcIp) - far, reply: false, data: spec.data || null, ...(spec.size ? { len: +spec.size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.host ? { host: spec.host } : {}), ...(spec.qname ? { qname: spec.qname } : {}), ...(spec.attack ? { attack: spec.attack } : {}), ...(spec.mail ? { mail: spec.mail } : {}), ...(spec.flood ? { flood: true } : {}), ...(spec.ecmp ? { ecmp: spec.ecmp } : {}), ...(spec.oif ? { oif: spec.oif } : {}), ...(spec.retx && spec.proto === 'tcp' ? { retx: +spec.retx } : {}), ...(icmp && spec.icmpSeq != null ? { icmpId: spec.icmpId, icmpSeq: spec.icmpSeq, icmpT: state.clock || 0 } : {}) };
   if (spec.proto === 'tcp' || spec.proto === 'udp') { ctx.sport = sp; ctx.srcIp = srcIp; }
   ctx.log.push({ dev: fromId, kind: 'tx', text: `${pkt.retx ? `等了 ${SYN_RTO[pkt.retx - 1] || 64} 秒沒有回答，重送` : '送出'} ${pktDesc(pkt)}` });
   const a = forward(state, ctx, fromId, pkt);
@@ -433,7 +505,7 @@ function transactInner(state, fromId, spec) {
   const resp = state.devices[a.dev];
   // 目的地是網際網路上的主機（不是業者的閘道自己）：業者的骨幹裡還有幾站，回應回到業者的閘道時 TTL 已經少了這麼多
   if (resp.kind === 'internet' && !resp.ifaces.some((i) => i.rt && i.rt.ip === rv.src)) ctx.isp = ispPath(resp, rv.src, rv.dst);
-  const rp = { proto: pkt.proto, ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ...(icmp && spec.size ? { len: +spec.size } : {}), ...(spec.retxBack && spec.proto === 'tcp' ? { retx: true } : {}) };
+  const rp = { proto: pkt.proto, ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ...(icmp && spec.size ? { len: +spec.size } : {}), ...(spec.retxBack && spec.proto === 'tcp' ? { retx: true } : {}), ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}) };
   ctx.log.push({ dev: a.dev, kind: 'rx', text: `收到請求，回覆 ${pktDesc(rp)}` });
   const b = forward(state, ctx, a.dev, rp);
   if (b.ok) ctx.rttl = rp.ttl; // 回應到達時剩下的 TTL（ping 顯示的就是這個）
@@ -470,9 +542,10 @@ function transactInner(state, fromId, spec) {
       if (!d.ok) return done({ ok: false, reason: d.reason, failDev: d.dev, phase: 'data', responder: a.dev, mss });
       mss = d.mss;
     }
-    // 測試用的連線做完就關掉：FIN, ACK → FIN, ACK → ACK 也是真的封包（序號接在資料後面：送了多少位元組，對方就確認到哪裡）
+    // 測試用的連線做完就關掉：FIN, ACK → FIN, ACK → ACK 也是真的封包（序號接在資料後面：送了多少位元組，對方就確認到哪裡）。
+    // Linux 的每個區段都帶時間戳記的選項（12 個位元組）：MSS 1460 的區段實際裝的是 1448 個位元組
     if (!spec.keep) {
-      const sent = mss && spec.bulk === 'up' ? mss : 0, got = mss && spec.bulk !== 'up' ? mss : 0;
+      const seg = mss ? mss - TS_OPT : 0, sent = spec.bulk === 'up' ? seg : 0, got = spec.bulk !== 'up' ? seg : 0;
       tcpClose(state, ctx, { from: fromId, to: a.dev, fwd: { src: srcIp, dst: spec.dst, sport: sp, dport: spec.dport, ttl: initTtl(src) }, back: { ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0) }, sent, got });
     }
     // 要保持的連線（SSH）：建立的時候路上的設備把 MSS 改成多少，之後在這條連線上傳檔案（flowBulk）要照這個算

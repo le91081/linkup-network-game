@@ -4,6 +4,8 @@
 import { pingDue, pingEnd, pingExit, pingFlush, pingOver, pingStep } from '../engine/pingjob.js';
 import { connDue, connOver, connStep } from '../engine/connjob.js';
 import { logPush, pipeAbort, pipeFlush, pipeOf, pipeTake, setExit } from './term-pipe.js';
+import { tdBuffer, tdDrain, tdFile, tdStats } from './term-tcpdump.js';
+import { setTap, tapOf } from '../engine/wire.js';
 
 /** ping 的結束狀態（iputils）：一個回應都沒有是 1；-c 與 -w 都給了、期限到了還收不滿 -c 個也是 1；其他是 0 */
 
@@ -41,14 +43,54 @@ function connTick(app, id, job) {
   if (connOver(app.state, job)) connEnd(app, id, job, { res: job.last, waited: job.giveUp, retx: job.sent, timedOut: job.byApp ? 'app' : 'kernel' });
 }
 
+/** tcpdump 結束時的統計（info(1)）：寫到 stderr，所以接管線的時候還是印在終端機上 */
+const tdStatLines = (job) => tdStats(job.got, job.recv, 0).map((t) => ({ t, c: 'pre stderr' }));
+/** tcpdump 停下來：-w 的檔案全部寫出去，不再收封包 */
+const tdClose = (app, id, job) => {
+  if (job.w != null) job.save(tdFile(job, true));
+  if (app.jobs[id] === job) delete app.jobs[id];
+  setTap(app.state, id, false);
+};
+/**
+ * tcpdump：這段時間經過網路卡的訊框解碼印出來（ui/term-tcpdump.js）。-c 抓滿了、後面的程式收夠了（head：下一次寫的時候收到 SIGPIPE，
+ * tcpdump 接住它）就把緩衝區寫出去、印統計，正常結束
+ */
+function tdTick(app, id, job) {
+  if (!tapOf(app.state, id)) setTap(app.state, id, true); // 復原 / 重做換了一份狀態：接著抓
+  const p = pipeOf(app, id), out = (ls) => put(app, id, ls.map((t) => ({ t, c: 'pre stdout' })));
+  // 每個封包印完就寫（終端機、-l 是一行一行的；管線是整塊的）。後面的程式（head）收夠了就結束：tcpdump 要到下一次寫的時候才收到 SIGPIPE
+  const emit = (ls) => {
+    const w = tdBuffer(job, ls, !p, false);
+    if (!w.length) return true;
+    if (job.epipe) return false;
+    out(w);
+    if (p && (pipeFlush(app, id, false) || {}).closed) job.epipe = true;
+    return true;
+  };
+  const r = tdDrain(app.state, id, job, emit);
+  if (job.w != null) job.save(tdFile(job, false));
+  if (!r.done && !r.stopped) return;
+  // 正常結束（-c 抓滿了）：緩衝區裡的寫出去；SIGPIPE 的話寫不出去了
+  if (r.done && !r.stopped && !job.epipe) { const w = tdBuffer(job, [], !p, true); if (w.length) out(w); }
+  tdClose(app, id, job);
+  put(app, id, tdStatLines(job));
+  setExit(app, id, 0);
+  pipeFlush(app, id, true);
+  if (r.stopped && !app.tdPipeTold) { app.tdPipeTold = true; put(app, id, [{ t: '  ↳ 後面的程式收夠了就結束（head -2、grep -m 1）：tcpdump 下一次寫進管線的時候收到 SIGPIPE，接住它、印完統計才結束 —— 所以 captured 比印出來的多', c: 'hint' }]); }
+}
+
 /** 模擬時間前進之後：每個還在跑的 ping 補送該送的封包（送滿了、期限到了就印統計並結束）；卡住的連線重送 SYN */
 export function jobsTick(app) {
   const jobs = app.jobs || {};
-  for (const [id, job] of Object.entries(jobs)) {
+  // tcpdump 最後才處理：同一段時間裡別台的 ping、curl 送出來的封包，這一次就印得出來（不會晚一秒）
+  const order = Object.entries(jobs).sort((a, b) => (a[1].kind === 'tcpdump') - (b[1].kind === 'tcpdump'));
+  for (const [id, job] of order) {
+    if (jobs[id] !== job) continue;
     const d = app.state.devices[id];
     // 電腦不見了、關機了：行程跟著沒了，不會印統計
-    if (!d || !app.termLog[id] || (app.state.down || {})[id]) { delete jobs[id]; pipeAbort(app, id, true); continue; }
+    if (!d || !app.termLog[id] || (app.state.down || {})[id]) { delete jobs[id]; if (job.kind === 'tcpdump') setTap(app.state, id, false); pipeAbort(app, id, true); continue; }
     if (job.kind === 'conn') { connTick(app, id, job); continue; }
+    if (job.kind === 'tcpdump') { tdTick(app, id, job); continue; }
     // 間隔很短（-i 0.05）：一秒要送好幾十個，每一次最多補送兩秒份（至多 200 個）
     const due = pingDue(app.state, job), n = Math.min(due, Math.max(MAX_STEP, Math.min(200, Math.ceil(2 / job.every))));
     if (due > n) job.t0 += (due - n) * job.every;
@@ -77,9 +119,15 @@ export function jobStop(app, id) {
     const lost = pipeAbort(app, id);
     put(app, id, [{ t: '^C' }]);
     if (job.kind === 'conn') connEnd(app, id, job, { aborted: true, res: job.last, retx: job.sent });
+    else if (job.kind === 'tcpdump') {
+      // tcpdump 接住 SIGINT：統計寫到 stderr（終端機），接在回顯的 ^C 後面（補的那個換行寫進了管線）；還在緩衝區裡的輸出，後面的程式已經收不到了
+      tdClose(app, id, job);
+      const L = app.termLog[id] || [], st = tdStatLines(job);
+      if (L.length && L[L.length - 1].t === '^C') { L[L.length - 1] = { ...L[L.length - 1], t: '^C' + st[0].t, c: st[0].c }; put(app, id, st.slice(1)); }
+    }
     else delete app.jobs[id];
     setExit(app, id, 130, true); // 後面的程式被 SIGINT 殺掉：bash 不做指令串後面的
-    if (lost) put(app, id, [{ t: `  ↳ Ctrl+C 中斷的是整條管線：${lost} 要讀到結尾才會輸出，還沒輸出就被中斷了，所以什麼都沒印${job.kind === 'conn' ? '' : '（只要幾個封包的統計，用 ping -c）'}`, c: 'hint' }]);
+    if (lost) put(app, id, [{ t: `  ↳ Ctrl+C 中斷的是整條管線：${lost} 要讀到結尾才會輸出，還沒輸出就被中斷了，所以什麼都沒印${job.kind === 'conn' ? '' : job.kind === 'tcpdump' ? '（只要抓幾個封包，加 -c：sudo tcpdump -c 10 -l -n | grep …）' : '（只要幾個封包的統計，用 ping -c）'}`, c: 'hint' }]);
     return true;
   }
   if (job.kind === 'conn') {
@@ -89,6 +137,14 @@ export function jobStop(app, id) {
     else put(app, id, [{ t: '^C' }, ...(job.onAbort || [])]);
     connEnd(app, id, job, { aborted: true, res: job.last, retx: job.sent });
     setExit(app, id, 130, true);
+    return true;
+  }
+  if (job.kind === 'tcpdump') {
+    // 沒有 -w：tcpdump 先補一個換行（印到一半的那一行，ui 上就是回顯的 ^C 那一行）再印統計；-w 的話統計直接接在 ^C 後面
+    tdClose(app, id, job);
+    const st = tdStatLines(job), rest = tdBuffer(job, [], true, true).map((t) => ({ t, c: 'pre stdout' }));
+    put(app, id, job.w != null ? [{ ...st[0], t: '^C' + st[0].t }, ...st.slice(1)] : [{ t: '^C' }, ...rest, ...st]);
+    setExit(app, id, 0, false, true);
     return true;
   }
   put(app, id, [{ t: '^C' }, ...pingEnd(job)]);

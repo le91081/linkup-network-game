@@ -84,7 +84,7 @@ export function filesTab(ctx, body) {
       h('span', { class: 'mono muted', style: { marginLeft: 'auto' }, text: `${fmtBytes(f.size)} · ${f.kind === 'config' ? '設定檔' : f.kind === 'image' ? '韌體' : f.kind === 'pcap' ? '封包擷取' : f.kind === 'backup' ? 'UCS 備份' : '其他'}${f.t >= 0 ? ` · ${fmtDur(state.clock - f.t)}前` : ''}` }),
       del(() => { delete files[n]; ctx.commit(true); })));
     if (f.kind === 'image') card.append(h('div', { class: 'mono muted', style: { fontSize: '11px', paddingLeft: '4px' }, text: `MD5 ${f.md5}` }));
-    if (f.kind === 'pcap' && (f.frames || []).length) card.append(h('div', { class: 'addrow' }, button(`下載 ${n}（${f.frames.length} 個封包，用 Wireshark 打開）`, { small: true, ic: 'download', onclick: () => saveBinary(n, pcapBytes(f.frames, Math.floor(SIM_EPOCH / 1000) + (f.t0 || 0)), 'application/vnd.tcpdump.pcap', `已下載 ${n}`) })));
+    if (f.kind === 'pcap' && (f.frames || []).length) card.append(h('div', { class: 'addrow' }, button(`下載 ${n}（${f.frames.length} 個封包，用 Wireshark 打開）`, { small: true, ic: 'download', onclick: () => saveBinary(n, pcapBytes(f.frames, Math.floor(SIM_EPOCH / 1000) + (f.t0 || 0), f.snap), 'application/vnd.tcpdump.pcap', `已下載 ${n}`) })));
   }
   body.append(card);
   if (isFtp(dev) || isScp(dev)) {

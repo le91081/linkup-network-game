@@ -221,6 +221,8 @@ export function httpReply(x) {
 
 /** 回應的狀態列與標頭（-i / -I / -v 的「<」）：每一行；最後一行是空的 */
 export const headLines = (r) => [`${r.proto || 'HTTP/1.1'} ${r.code} ${r.reason}`.trim(), ...r.headers.map(([k, v]) => `${k}: ${v}`), ''];
+/** 回應在線路上的樣子（封包裡的文字）：狀態列、標頭、空行（都是 CRLF），再接本體（HEAD 沒有本體） */
+export const httpText = (r, method) => headLines(r).join('\r\n') + '\r\n' + (String(method).toUpperCase() === 'HEAD' ? '' : r.body.map((l) => l + '\n').join(''));
 
 // ───────────────────────── Docker 容器裡的程式 ─────────────────────────
 

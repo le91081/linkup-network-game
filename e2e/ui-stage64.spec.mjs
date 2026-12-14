@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// 家目錄的子目錄（cd、scp -r、sftp / ftp 的目錄指令）、MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP。兩種螢幕大小都跑
+// 家目錄的子目錄（cd、scp -r、sftp / ftp 的目錄指令）、MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP、主機的 tcpdump。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -908,12 +908,12 @@ test('TCP 的結束與重設：連線做完的 FIN, ACK 擷取得到；BIG-IP �
   const filter = page.locator('#panel input[placeholder^="篩選"]');
   await filter.fill('tcp.flags.fin == 1');
   await expect(page.locator('#panel .cap-sum')).toContainText('符合篩選的 2 個');
-  const fin = list.locator('.cap-row', { hasText: /\d+ → 80 \[FIN, ACK\] Seq=1 Ack=1461 Win=64240 Len=0/ }).first();
+  const fin = list.locator('.cap-row', { hasText: /\d+ → 80 \[FIN, ACK\] Seq=1 Ack=1449 Win=64256 Len=0/ }).first();
   await expect(fin).toBeVisible();
-  await expect(list.locator('.cap-row', { hasText: /80 → \d+ \[FIN, ACK\] Seq=1461 Ack=2 Win=64240 Len=0/ }).first()).toBeVisible();
+  await expect(list.locator('.cap-row', { hasText: /80 → \d+ \[FIN, ACK\] Seq=1449 Ack=2 Win=65152 Len=0/ }).first()).toBeVisible();
   await fin.click();
   await expect(det).toContainText('FIN, ACK（這一端沒有資料要送了，結束連線');
-  await expect(det).toContainText('1 / 1461（相對值）');
+  await expect(det).toContainText('1 / 1449（相對值）');
   expect(await scan(page, '#panel', 'PC・封包擷取（FIN）')).toEqual([]);
 
   // BIG-IP：成員全部離線。它先收下連線（三向交握），才發現沒有成員可以接 → RST
@@ -1337,7 +1337,7 @@ test('主機的 ftp：登入（密碼是明文）、被動模式的 ls / get / p
   await expect(list.locator('.cap-row', { hasText: /Response: 229 Entering Extended Passive Mode/ }).first()).toBeVisible();
   await filter.fill('ftp-data');
   await expect(list.locator('.cap-row', { hasText: 'FTP Data: 88 bytes (PASV) (LIST)' }).first()).toBeVisible();
-  await expect(list.locator('.cap-row', { hasText: `FTP Data: 1460 bytes (EPASV) (RETR ${IMG})` })).toHaveCount(1);
+  await expect(list.locator('.cap-row', { hasText: `FTP Data: 1448 bytes (EPASV) (RETR ${IMG})` })).toHaveCount(1);
   await expect(list.locator('.cap-row', { hasText: 'FTP Data: 1338 bytes (EPASV) (STOR ca.crt)' })).toHaveCount(1);
   const act = list.locator('.cap-row', { hasText: 'FTP Data: 88 bytes (EPRT) (LIST)' }).first();
   await act.click();
@@ -1402,7 +1402,7 @@ test('設備的 copy ftp://：debug ip ftp 印出控制連線上的每一句（�
   await expect(list.locator('.cap-row', { hasText: 'Request: PASS Fw#Upgrade2026' }).first()).toBeVisible();
   await expect(list.locator('.cap-row', { hasText: 'Request: PASV' }).first()).toBeVisible();
   await expect(list.locator('.cap-row', { hasText: `Request: SIZE ${NEW}` }).first()).toBeVisible();
-  await expect(list.locator('.cap-row', { hasText: `FTP Data: 1460 bytes (PASV) (RETR ${NEW})` })).toHaveCount(1);
+  await expect(list.locator('.cap-row', { hasText: `FTP Data: 1448 bytes (PASV) (RETR ${NEW})` })).toHaveCount(1);
   await expect(list.locator('.cap-row', { hasText: 'Response: 530 Login incorrect.' }).first()).toBeVisible();
   await expect(list.locator('.cap-row', { hasText: /Request: PORT 10,0,99,1,\d+,\d+/ }).first()).toBeVisible();
   await expect(list.locator('.cap-row', { hasText: /FTP Data: \d+ bytes \(PORT\) \(STOR rt-confg\)/ })).toHaveCount(1);
@@ -3167,4 +3167,76 @@ test('hostname 3.23 與 getent：-I 是網路卡的位址、-i / -f 照 /etc/hos
   await expect(lines.filter({ hasText: /^Unknown database: nosuch$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(2);
   expect(await scan(page, '#panel', 'hostname・getent')).toEqual([]);
+});
+
+test('tcpdump 4.99.4：要 sudo；-D 列網路卡；抓到別台 ping 過來的封包、-c 抓滿就停；沒有 -n 的時候反查名稱的 PTR 查詢也被抓到；-w 存檔、Ctrl+C 的統計接在 ^C 後面、-r 讀回來；網站伺服器上抓得到 curl / wget 的 HTTP 要求與回應', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l71');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  await pick(page, 'pc-a', '終端機');
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'clear', 'tcpdump -i eth0; echo "rc=$?"', 'tcpdump -D | head -3', 'which tcpdump');
+  await expect(lines.filter({ hasText: /^tcpdump: eth0: You don't have permission to perform this capture on that device$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\(socket: Operation not permitted\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^2\.any \(Pseudo-device that captures on all interfaces\) \[Up, Running\]$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\/usr\/bin\/tcpdump$/ })).toHaveCount(1);
+  // PC-B ping 過來：一問一答，-c 4 抓滿就自己結束
+  await typeCmd(page, 'clear', 'sudo tcpdump -n -c 4 icmp');
+  await expect(lines.filter({ hasText: /^listening on eth0, link-type EN10MB \(Ethernet\), snapshot length 262144 bytes$/ })).toHaveCount(1);
+  await pick(page, 'pc-b', '終端機');
+  await typeCmd(page, 'clear', 'ping -c 2 10.0.1.21');
+  await tick(page, 2);
+  await pick(page, 'pc-a', '終端機');
+  await expect(lines.filter({ hasText: /^\d\d:\d\d:\d\d\.\d{6} IP 10\.0\.1\.22 > 10\.0\.1\.21: ICMP echo request, id \d+, seq 1, length 64$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\d\d:\d\d:\d\d\.\d{6} IP 10\.0\.1\.21 > 10\.0\.1\.22: ICMP echo reply, id \d+, seq 2, length 64$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^4 packets captured$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^0 packets dropped by kernel$/ })).toHaveCount(1);
+  // 沒有 -n：PC-B 的位址要反查，tcpdump 自己送給 DNS 伺服器的 PTR 查詢也被抓到；預設閘道是 _gateway
+  await typeCmd(page, 'clear', 'sudo tcpdump -c 8');
+  await pick(page, 'pc-b', '終端機');
+  await typeCmd(page, 'clear', 'ping -c 1 10.0.1.21');
+  await tick(page, 3);
+  await pick(page, 'pc-a', '終端機');
+  await expect(lines.filter({ hasText: / IP pc-a\.\d+ > 10\.0\.2\.53\.domain: \d+\+ PTR\? 22\.1\.0\.10\.in-addr\.arpa\. \(40\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: / IP 10\.0\.2\.53\.domain > pc-a\.\d+: \d+ NXDomain 0\/0\/0 \(40\)$/ }).first()).toBeVisible();
+  await expect(lines.filter({ hasText: /ARP, Request who-has _gateway tell pc-a, length 28$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^8 packets captured$/ })).toHaveCount(1);
+  // -w：檔案、Ctrl+C 的統計直接接在 ^C 後面（-w 不補換行）；-r 讀回來不用 sudo
+  await typeCmd(page, 'clear', 'sudo tcpdump -n -w cap.pcap icmp');
+  await expect(lines.filter({ hasText: /^tcpdump: listening on eth0, link-type EN10MB \(Ethernet\), snapshot length 262144 bytes$/ })).toHaveCount(1);
+  await pick(page, 'pc-b', '終端機');
+  await typeCmd(page, 'clear', 'ping -c 1 10.0.1.21');
+  await tick(page, 2);
+  await pick(page, 'pc-a', '終端機');
+  await page.locator('#panel .term-input').press('Control+c');
+  await expect(lines.filter({ hasText: /^\^C2 packets captured$/ })).toHaveCount(1);
+  await typeCmd(page, 'ls -l cap.pcap', 'tcpdump -r cap.pcap -n -tt', 'tcpdump -r notes.txt; echo "rc=$?"');
+  await expect(lines.filter({ hasText: / 252 Jan  5 \d\d:\d\d cap\.pcap$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^reading from file cap\.pcap, link-type EN10MB \(Ethernet\), snapshot length 262144$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\d{10}\.\d{6} IP 10\.0\.1\.22 > 10\.0\.1\.21: ICMP echo request, id \d+, seq 1, length 64$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^tcpdump: notes\.txt: Permission denied$/ })).toHaveCount(1);
+  // 網站伺服器上抓 HTTP：curl 的要求與 nginx 的回應是真的封包內容（-A 印出文字）；wget 的要求帶 Keep-Alive
+  await pick(page, 'new', '終端機');
+  await typeCmd(page, 'clear', 'sudo tcpdump -n -c 9 -A tcp port 80');
+  await pick(page, 'pc-a', '終端機');
+  await typeCmd(page, 'clear', 'curl -s -o /dev/null http://www.corp.local/');
+  await tick(page, 1);
+  await pick(page, 'new', '終端機');
+  await expect(lines.filter({ hasText: / IP 10\.0\.1\.21\.\d+ > 10\.0\.2\.20\.80: Flags \[P\.\], seq 1:78, ack 1, win 502, options \[nop,nop,TS val \d+ ecr \d+\], length 77: HTTP: GET \/ HTTP\/1\.1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^User-Agent: curl\/8\.5\.0$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: / IP 10\.0\.2\.20\.80 > 10\.0\.1\.21\.\d+: Flags \[P\.\], seq 1:425, ack 78, .* length 424: HTTP: HTTP\/1\.1 200 OK$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Server: nginx\/1\.24\.0 \(Ubuntu\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^9 packets captured$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', "sudo tcpdump -n -c 2 -A 'tcp[tcpflags] & tcp-push != 0'");
+  await pick(page, 'pc-a', '終端機');
+  await typeCmd(page, 'clear', 'wget -q -O /dev/null http://www.corp.local/; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^rc=0$/ })).toHaveCount(1);
+  await tick(page, 1);
+  await pick(page, 'new', '終端機');
+  await expect(lines.filter({ hasText: /length 129: HTTP: GET \/ HTTP\/1\.1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^User-Agent: Wget\/1\.21\.4$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Connection: Keep-Alive$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^2 packets captured$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'tcpdump')).toEqual([]);
 });

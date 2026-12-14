@@ -3,6 +3,7 @@
 //
 // state.dyn.ifc[設備][埠]   介面計數器
 // state.dyn.cap[設備]       主機上的封包擷取（Wireshark）
+// state.dyn.tap[設備]       主機上的 tcpdump（終端機裡的指令一邊收一邊印，ui/jobs.js 每一輪取走）
 // state.dyn.con[設備]       只會出現在命令列畫面上的輸出（FortiGate 的 sniffer、debug flow）
 // state.dyn.dbg[設備]       IOS 開了哪些 debug
 // state.dyn.sniff / dflow   FortiGate 的 sniffer 與 debug flow 設定
@@ -14,6 +15,7 @@ import { epcRecord } from './epc.js';
 import { bpduSilent, udldOn, udldMode, stpTimersCfg, mstOf } from './stpcfg.js';
 import { l3Hellos, igmpCand, mcastMac, HELLO_KEEP } from './hello.js';
 import { raBlocked } from './l2sec.js';
+import { dnsPayload, httpBytes, isSyn, tcpWin } from './pcap.js';
 /** 接終端設備的 PortFast 埠（不是交換器之間跑 STP 的線） */
 const edgePort = (d, pc, pid) => !(d.rt.stp && d.rt.stp.roles[pid]) && (pc.portfast != null ? !!pc.portfast : !!(d.sw.stp && d.sw.stp.portfastDefault) && pc.mode !== 'trunk');
 
@@ -38,10 +40,13 @@ export function frameLen(f) {
   if (f.proto === 'vtp') return 94 + tag;
   if (f.proto === 'dhcp') return 342 + tag;
   if (f.proto === 'icmp') return (f.big ? 114 : 74) + tag;
+  if (f.proto === 'udp' && f.dns && !f.v6 && !f.natt) return 42 + dnsPayload(f).length + tag; // DNS：照查詢的名稱與回答的筆數（engine/sim/resolve.js 標上的）
   if (f.proto === 'udp') return (f.dport === 53 || f.sport === 53 ? 82 : f.dport === 514 ? 150 : 90) + tag;
   if (f.proto === 'esp') return (f.ssl ? 140 : 134) + tag;
-  if (f.proto === 'tcp' && f.data && isFtpText(f.data)) return 66 + ftpText(f.data).length + tag; // FTP 的指令、回應、目錄清單：一行一行的文字
-  if (f.proto === 'tcp') return (f.data ? (f.data.kind === 'out' ? 590 : 110) : f.rst ? 54 : 66) + tag; // RST 沒有選項：IP 20 + TCP 20
+  if (f.proto === 'tcp' && f.data && isFtpText(f.data)) return 66 + ftpText(f.data).length + tag;
+  if (f.proto === 'tcp' && f.data && f.data.kind === 'http') return (f.v6 ? 86 : 66) + Math.max(0, httpBytes(f.data).length - (f.data.off || 0)) + tag; // 沒有指定 len：整個要求放在一個區段 // FTP 的指令、回應、目錄清單：一行一行的文字
+  // Linux 的 TCP：SYN / SYN-ACK 帶 20 個位元組的選項（MSS、SACK、時間戳記、Window scale），之後的區段帶時間戳記（12 個位元組）；RST 沒有選項：IP 20 + TCP 20
+  if (f.proto === 'tcp') return (f.data ? (f.data.kind === 'out' ? 590 : 110) : f.rst ? 54 : !f.ack && !f.fin && !f.bulk ? 74 : 66) + tag;
   return 64 + tag;
 }
 /** FTP 控制連線上的一個指令（req）或回應（rsp），以及資料連線上的目錄清單（kind: 'ftpdata'）：封包裡就是這些文字，每行以 CRLF 結尾 */
@@ -52,6 +57,24 @@ const isMulti = (mac) => mac === BCAST || (parseInt(String(mac || '00').slice(0,
 
 /** 第四層的資料有幾個位元組：訊框的長度扣掉前面 hdr 個位元組的標頭（Ethernet + IP + TCP / UDP），有 802.1Q 標籤再扣 4 */
 const payload = (f, hdr) => Math.max(0, frameLen(f) - (f.tag != null ? 4 : 0) - hdr);
+/** Wireshark 預設當成 HTTP 的 TCP 埠（http.tcp.port） */
+const HTTP_PORTS = [80, 3128, 3132, 5985, 8080, 8088, 11371, 1900, 2869, 2710];
+/** 這個區段之後還有同一個要求 / 回應的資料 */
+const httpMid = (f) => (f.data.off || 0) + payload(f, f.v6 ? 86 : 66) < httpBytes(f.data).length;
+/**
+ * Wireshark 的 Win：SYN / SYN-ACK 是標頭裡的值（還沒開始用 Window scale）；之後的區段乘上 2^7（兩邊都說了 wscale 7）——
+ * Linux 的 IPv4 用戶端 502 × 128 = 64256、伺服器 509 × 128 = 65152（pcap.js 的 tcpWin）
+ */
+const winOf = (f) => (f.rst ? 0 : tcpWin(f, !!f.v6) * (isSyn(f) ? 1 : 128));
+/** HTTP 的 Info：要求與回應的第一行，有本體的話接著媒體類型（不含 charset 這些參數）；回應的前幾個區段是 [TCP segment of a reassembled PDU] */
+function httpInfo(f, name) {
+  const n = payload(f, f.v6 ? 86 : 66), mid = httpMid(f);
+  const seg = `${f.sport} → ${f.dport} ${mid ? '[ACK]' : '[PSH, ACK]'} Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=${winOf(f)} Len=${n}`;
+  if (name !== 'HTTP') return mid && HTTP_PORTS.some((x) => f.sport === x || f.dport === x) ? seg + ' [TCP segment of a reassembled PDU]' : seg;
+  const t = f.data.text, cut = t.indexOf('\r\n\r\n'), head = cut < 0 ? t : t.slice(0, cut), body = cut < 0 ? '' : t.slice(cut + 4);
+  const type = (head.match(/\r\ncontent-type:\s*([^;\r\n]+)/i) || [])[1];
+  return head.split('\r\n')[0] + (body && type ? `  (${type.trim()})` : '');
+}
 
 /** Wireshark 的 Protocol 欄位 */
 export function protoName(f) {
@@ -75,6 +98,7 @@ export function protoName(f) {
   if (f.natt) return 'ESP';
   if (f.proto === 'udp') return p(53) ? 'DNS' : p(123) ? 'NTP' : p(514) ? 'Syslog' : p(500) || p(4500) ? 'ISAKMP' : p(1812) ? 'RADIUS' : p(69) || (f.data && f.data.kind === 'tftp') ? 'TFTP' : p(161) || p(162) ? 'SNMP' : 'UDP';
   if (f.proto === 'tcp' && (f.ftpd || (f.data && f.data.kind === 'ftpdata'))) return 'FTP-DATA'; // FTP 的資料連線（埠是控制連線裡講好的）
+  if (f.proto === 'tcp' && f.data && f.data.kind === 'http') return HTTP_PORTS.some(p) && !httpMid(f) ? 'HTTP' : 'TCP'; // 回應的前幾個區段：Wireshark 等到最後一個才組回 HTTP
   if (f.proto === 'tcp' && f.data) return p(23) ? 'TELNET' : p(22) ? 'SSHv2' : p(21) ? 'FTP' : p(443) || p(10443) ? 'TLSv1.3' : p(80) ? 'HTTP' : 'TCP';
   return f.proto.toUpperCase();
 }
@@ -158,7 +182,9 @@ export function infoOf(f) {
   }
   const name = protoName(f);
   // FTP 的資料連線：Wireshark 會寫是哪一個指令開的（LIST、RETR 檔名…）、用哪一種方式講好的（EPASV / PASV / EPRT / PORT）
-  if (name === 'FTP-DATA') { const m = f.ftpd || f.data; return `FTP Data: ${f.ftpd ? payload(f, f.v6 ? 74 : 54) : ftpText(f.data).length} bytes (${m.via}) (${m.cmd})`; }
+  // 資料區段的 TCP 標頭是 32 個位元組（帶時間戳記）
+  if (name === 'FTP-DATA') { const m = f.ftpd || f.data; return `FTP Data: ${f.ftpd ? payload(f, f.v6 ? 86 : 66) : ftpText(f.data).length} bytes (${m.via}) (${m.cmd})`; }
+  if (f.proto === 'tcp' && f.data && f.data.kind === 'http') return httpInfo(f, name);
   if (f.proto === 'tcp' && f.data) {
     if (name === 'TELNET') {
       const d = f.data;
@@ -169,9 +195,9 @@ export function infoOf(f) {
     if (name === 'FTP' && f.data.rsp != null) return `Response: ${String(f.data.rsp).split('\n')[0]}`;
     return `${f.sport} → ${f.dport} [PSH, ACK] Len=${payload(f, 66)}`;
   }
-  if (f.proto === 'tcp' && f.bulk) return `${f.sport} → ${f.dport} [ACK] Seq=1 Ack=1 Win=64240 Len=${payload(f, f.v6 ? 74 : 54)}${f.df ? '  [DF]' : ''}`;
+  if (f.proto === 'tcp' && f.bulk) return `${f.sport} → ${f.dport} [ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=${winOf(f)} Len=${payload(f, f.v6 ? 86 : 66)}${f.df ? '  [DF]' : ''}`;
   if (f.proto === 'tcp' && f.rst) return `${f.sport} → ${f.dport} [RST, ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=0 Len=0`;
-  if (f.proto === 'tcp') return `${f.retx ? '[TCP Retransmission] ' : ''}${f.sport} → ${f.dport} ${flags(f)} Seq=${f.seq ?? (f.ack ? 1 : 0)}${f.ack || f.reply ? ` Ack=${f.ackno ?? 1}` : ''} Win=64240 Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
+  if (f.proto === 'tcp') return `${f.retx ? '[TCP Retransmission] ' : ''}${f.sport} → ${f.dport} ${flags(f)} Seq=${f.seq ?? (f.ack ? 1 : 0)}${f.ack || f.reply ? ` Ack=${f.ackno ?? 1}` : ''} Win=${winOf(f)} Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
   if (name === 'DNS') return f.reply ? 'Standard query response A' : 'Standard query A';
   if (name === 'TFTP') return f.data && f.data.kind === 'tftp' ? `${f.data.op === 'RRQ' ? 'Read' : 'Write'} Request, File: ${f.data.file}, Transfer type: ${f.data.mode || 'octet'}` : 'Acknowledgement, Block: 1';
   if (name === 'SNMP') return snmpInfo(f);
@@ -270,6 +296,23 @@ const portAt = (state, cableId, devId) => {
 
 // ───────────────────────── 封包擷取 ─────────────────────────
 
+/**
+ * tcpdump（主機的終端機）：和 Wireshark 的擷取分開記，指令一邊收一邊印。frames 是還沒取走的；port 記著是從哪一個埠進出的（-i 選網路卡用）
+ */
+export function setTap(state, devId, on) {
+  const tap = (state.dyn.tap ||= {});
+  if (on) tap[devId] = { on: true, tap: true, t0: state.clock, seq: 0, frames: [] };
+  else delete tap[devId];
+}
+export const tapOf = (state, devId) => ((state.dyn.tap || {})[devId]) || null;
+/** 取走還沒印的（照時間排好） */
+export function tapTake(state, devId) {
+  const t = tapOf(state, devId);
+  if (!t) return [];
+  const out = t.frames.splice(0);
+  return out.sort((a, b) => a.clk - b.clk);
+}
+
 /** 開始 / 停止擷取。開始時清掉上一次的結果 */
 export function setCapture(state, devId, on) {
   const cap = (state.dyn.cap ||= {});
@@ -279,13 +322,17 @@ export function setCapture(state, devId, on) {
 export const captureOf = (state, devId) => ((state.dyn.cap || {})[devId]) || null;
 const MAX_FRAMES = 500;
 
-/** at：這個訊框真正的時間（背景的控制訊框是事後補上去的）；沒有給就是現在 */
-function record(state, devId, f, how, at) {
-  const c = (state.dyn.cap || {})[devId];
-  if (!c || !c.on) return;
+/** at：這個訊框真正的時間（背景的控制訊框是事後補上去的）；沒有給就是現在。port：從這台的哪一個埠進出 */
+function record(state, devId, f, how, at, port) {
+  const c = (state.dyn.cap || {})[devId], tp = (state.dyn.tap || {})[devId];
+  const sinks = [c && c.on ? c : null, tp && tp.on ? tp : null].filter(Boolean);
+  if (!sinks.length) return;
   // 補送的封包（engine/connjob.js：時間一次跳了很多秒，時鐘暫時撥回它該送的那一秒）：照那個時間排回去，同一趟裡的先後照舊
   const rp = state.dyn.replay;
-  if (at == null && rp) { at = Math.max(state.clock + (((c.seq + 1) % 5000) * 0.000213) % 0.95, (rp[devId] || 0) + 0.000213); rp[devId] = at; }
+  if (at == null && rp) { at = Math.max(state.clock + (((sinks[0].seq + 1) % 5000) * 0.000213) % 0.95, (rp[devId] || 0) + 0.000213); rp[devId] = at; }
+  for (const x of sinks) keep(state, x, devId, f, how, at, x === tp ? port : undefined, x === tp ? 5000 : MAX_FRAMES);
+}
+function keep(state, c, devId, f, how, at, port, max) {
   if (at != null && at < c.t0) return;
   // [TCP Retransmission]：和 Wireshark 一樣，要在這一份擷取裡看過同一個 SYN（或 SYN-ACK）才標成重送 —— 擷取是後來才開始的話，第一個看到的不標
   if (f.retx && !c.frames.some((x) => x.proto === 'tcp' && !x.ack && !x.rst && !!x.reply === !!f.reply && x.sport === f.sport && x.dport === f.dport && (f.v6 ? x.src6 === f.src6 && x.dst6 === f.dst6 : !x.v6 && x.src === f.src && x.dst === f.dst))) { f = { ...f }; delete f.retx; }
@@ -294,9 +341,14 @@ function record(state, devId, f, how, at) {
   // 同一秒之內的訊框，時間往後錯開一點點，才排得出先後
   let t = at != null ? Math.max(0, at - c.t0) : state.clock - c.t0 + ((c.seq % 5000) * 0.000213) % 0.95;
   // 現在才送的訊框不會排在已經記下來的前面（背景的訊框帶著一點隨機的延遲，可能剛好落在這一秒的後面）
-  const last = c.frames[c.frames.length - 1];
-  if (at == null && last && last.t >= t) t = last.t + 0.000213;
-  c.frames.push({ ...f, no: c.seq, t, how: how || (own || isMulti(f.dmac) ? '' : 'promisc'), len: frameLen(f) });
+  // （tcpdump 的已經被取走了：記著最後一個的時間）
+  const lastT = c.frames.length ? c.frames[c.frames.length - 1].t : c.tap ? c.lastT : null;
+  if (at == null && lastT != null && lastT >= t) t = lastT + 0.000213;
+  if (c.tap && (c.lastT == null || t > c.lastT)) c.lastT = t;
+  const x = { ...f, no: c.seq, t, clk: c.t0 + t, how: how || (own || isMulti(f.dmac) ? '' : 'promisc'), len: frameLen(f), ...(port != null ? { port } : {}) };
+  c.frames.push(x);
+  // DNS 的答案是查完才知道的（engine/sim/resolve.js）：記下這個訊框，補上答案的時候長度跟著改
+  if (f.dns && f.dns.refs) f.dns.refs.push(x);
   // 事後補上的訊框比已經記下來的早：照時間排回去，編號跟著重排
   const n = c.frames.length;
   if (at != null && n > 1 && c.frames[n - 2].t > t) {
@@ -304,7 +356,11 @@ function record(state, devId, f, how, at) {
     const base = c.seq - n;
     c.frames.forEach((x, k) => { x.no = base + k + 1; });
   }
-  if (c.frames.length > MAX_FRAMES) c.frames.shift();
+  if (c.frames.length > max) c.frames.shift();
+}
+/** DNS 的回答補上之後：記下來的訊框重新算長度 */
+export function dnsSized(q) {
+  for (const x of q.refs || []) x.len = frameLen({ ...x, no: null, len: 0 });
 }
 
 // ───────────────────────── SPAN ─────────────────────────
@@ -376,10 +432,11 @@ export function rspanReach(state, swId, vlan) {
  * h: { cable, wifi, from, fromPort, to, toPort, tag }；leak: Hub 或泛洪時多送出去的副本
  */
 export function onHop(state, h, frame, leak, at) {
-  const f = { ...frame, tag: h.tag ?? null };
+  const q = state.dyn.dnsQ, dns = q && frame.proto === 'udp' && !frame.dns && (frame.sport === 53 || frame.dport === 53);
+  const f = { ...frame, tag: h.tag ?? null, ...(dns ? { dns: q } : {}) };
   if (!h.wifi) countFrame(state, h.from, h.fromPort, h.to, h.toPort, f);
-  record(state, h.from, f, 'out', at);
-  record(state, h.to, f, undefined, at);
+  record(state, h.from, f, 'out', at, h.fromPort);
+  record(state, h.to, f, undefined, at, h.toPort);
   sniff(state, h.from, h.fromPort, 'out', f);
   sniff(state, h.to, h.toPort, 'in', f);
   epcRecord(state, h.from, h.fromPort, 'out', f); // IOS 的 monitor capture
@@ -387,7 +444,7 @@ export function onHop(state, h, frame, leak, at) {
   for (const x of leak || []) {
     const fp = portAt(state, x.cable, x.from), tp = portAt(state, x.cable, x.to);
     countFrame(state, x.from, fp, x.to, tp, f);
-    record(state, x.to, f);
+    record(state, x.to, f, undefined, undefined, tp);
   }
   // 連接埠鏡像：同一個訊框在同一個目的埠只複製一次
   const done = new Set();
@@ -398,7 +455,7 @@ export function onHop(state, h, frame, leak, at) {
       const l = state.rt.links[t.dev + ':' + t.port];
       if (!l) continue;
       countFrame(state, t.dev, t.port, l.dev, l.port, f);
-      record(state, l.dev, f, 'span');
+      record(state, l.dev, f, 'span', undefined, l.port);
     }
   };
   if (!h.wifi) { mirror(h.to, h.toPort, 'rx'); mirror(h.from, h.fromPort, 'tx'); }
@@ -470,14 +527,21 @@ export function background(state, { isBridge, uptime0, explore }) {
   const down = state.down || {}, booting = state.rt.booting || {}, links = state.rt.links;
   const alive = (d) => !down[d.id] && !state.rt.off[d.id] && !(booting[d.id] > 0);
   // 有在擷取的主機：這段時間收到的控制訊框先收集起來，最後照時間排好再放進去（一次跳很久的話只補最近的）
-  const caps = first ? {} : Object.fromEntries(Object.entries(dyn.cap || {}).filter(([, c]) => c && c.on));
+  // Wireshark 與 tcpdump 都算：t0 取早的那一個（各自再照自己的 t0 過濾）
+  const caps = {};
+  if (!first) {
+    for (const id of new Set([...Object.keys(dyn.cap || {}), ...Object.keys(dyn.tap || {})])) {
+      const on = [(dyn.cap || {})[id], (dyn.tap || {})[id]].filter((c) => c && c.on);
+      if (on.length) caps[id] = { t0: Math.min(...on.map((c) => c.t0)), sinks: on };
+    }
+  }
   const queue = [];
-  const capture = (to, f, tk, how) => {
+  const capture = (to, f, tk, how, port) => {
     const c = caps[to];
     if (!c) return;
     for (let k = Math.min(tk.n, Math.max(1, Math.ceil(HELLO_KEEP / tk.every)), 150) - 1; k >= 0; k--) {
       const at = tk.last - k * tk.every;
-      if (at >= c.t0) queue.push({ to, f, at, how });
+      if (at >= c.t0) queue.push({ to, f, at, how, port });
     }
   };
   /** n 個訊框走過一段線路：兩端的計數器，還有線路本身的毛病造成的錯誤 */
@@ -513,7 +577,7 @@ export function background(state, { isBridge, uptime0, explore }) {
       const l = p.id !== inPort && links[id + ':' + p.id];
       if (!l) continue;
       wireOut(id, p.id, l.dev, l.port, f, n);
-      capture(l.dev, f, tk);
+      capture(l.dev, f, tk, undefined, l.port);
       relay(l.dev, l.port, f, tk, n, seen);
     }
   };
@@ -522,7 +586,7 @@ export function background(state, { isBridge, uptime0, explore }) {
     const l = links[d.id + ':' + pid], tk = tick(every, d.id + '|' + key);
     if (!l || tk.n <= 0) return;
     wireOut(d.id, pid, l.dev, l.port, f, tk.n * mult);
-    capture(l.dev, f, tk);
+    capture(l.dev, f, tk, undefined, l.port);
     relay(l.dev, l.port, f, tk, tk.n * mult, new Set([d.id]));
   };
   /** 送到多點傳送位址的 IP 控制封包：泛洪到整個廣播網域 */
@@ -546,7 +610,7 @@ export function background(state, { isBridge, uptime0, explore }) {
             if (gip == null) continue;
             const f = { proto: 'igmp', smac: e.iface.rt.mac, dmac: mcastMac(gip), src: e.iface.rt.ip, dst: gip, ttl: 1, dscp: 48, len: 46, igmp: { type: 'report', ver: 2, group: gip } };
             for (const hop of e.path) if (!hop.wifi && hop.cable) wireOut(hop.to, hop.toPort, hop.from, hop.fromPort, hop.tag != null ? { ...f, tag: hop.tag } : f, tk.n);
-            capture(e.dev, f, tk, 'out');
+            capture(e.dev, f, tk, 'out', e.iface.bind && e.iface.bind.port);
           }
         }
       }
@@ -562,7 +626,7 @@ export function background(state, { isBridge, uptime0, explore }) {
           if (done.has(k) || !m) continue;
           done.add(k);
           countFrame(state, t.dev, t.port, m.dev, m.port, f, h.tk.n, null, true);
-          capture(m.dev, f, h.tk, 'span');
+          capture(m.dev, f, h.tk, 'span', m.port);
         }
       }
       for (const e of dom) {
@@ -570,7 +634,7 @@ export function background(state, { isBridge, uptime0, explore }) {
         // RA Guard：RA 從掛了 host 政策的埠進到交換器就被丟掉，後面的主機收不到
         if (h.ra && e.path.some((x) => { const sw = state.devices[x.to]; return !!(sw && sw.sw && x.toPort && raBlocked(sw, x.toPort)); })) continue;
         const tag = (e.path[e.path.length - 1] || {}).tag;
-        capture(e.dev, tag != null ? { ...h.f, tag } : h.f, h.tk);
+        capture(e.dev, tag != null ? { ...h.f, tag } : h.f, h.tk, undefined, e.iface && e.iface.bind && e.iface.bind.port);
       }
     }
   };
@@ -647,12 +711,13 @@ export function background(state, { isBridge, uptime0, explore }) {
   // 擷取：照時間排好放進去；這一輪稍早記下來的（ping 之類）也跟著一起排，編號照時間重排
   if (queue.length) {
     queue.sort((a, b) => a.at - b.at);
-    for (const q of queue) record(state, q.to, q.f, q.how, q.at);
+    for (const q of queue) record(state, q.to, q.f, q.how, q.at, q.port);
     for (const id of new Set(queue.map((q) => q.to))) {
-      const c = caps[id];
-      c.frames.sort((a, b) => a.t - b.t);
-      const base = c.seq - c.frames.length;
-      c.frames.forEach((f, k) => { f.no = base + k + 1; });
+      for (const c of caps[id].sinks) {
+        c.frames.sort((a, b) => a.t - b.t);
+        const base = c.seq - c.frames.length;
+        c.frames.forEach((f, k) => { f.no = base + k + 1; });
+      }
     }
   }
   // 剛才一次補上的是開機以來三天的量：五分鐘平均速率從現在開始算

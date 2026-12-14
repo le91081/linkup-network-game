@@ -50,7 +50,8 @@ const naFrame = (smac, target, dmac, dst, router) => v6f('icmp6', smac, dmac, ta
  * IPv6 封包的大小（含 40 位元組的標頭）。沒有指定的話：ping 帶 56 位元組的資料；TCP 的 SYN / SYN-ACK 帶著選項（MSS、SACK、Window scale），
  * 之後的 ACK 與 RST 只有標頭；ICMPv6 的錯誤訊息是 8 個位元組的標頭加上原本的封包
  */
-export const len6 = (p) => p.len || (p.err ? 48 + (p.err.orig.len || 104) : p.proto === 'icmp' ? 104 : p.proto === 'tcp' ? (p.ack || p.rst ? 60 + tcpData6(p.data) : 72) : p.sport === 53 || p.dport === 53 ? 88 : 96);
+// Linux 的 TCP：SYN / SYN-ACK 的標頭 40 個位元組（帶 MSS、SACK、時間戳記、Window scale），之後的區段 32 個位元組（時間戳記），RST 20 個位元組
+export const len6 = (p) => p.len || (p.err ? 48 + (p.err.orig.len || 104) : p.proto === 'icmp' ? 104 : p.proto === 'tcp' ? (p.rst ? 60 : p.ack || p.fin || p.data || p.bulk ? 72 + tcpData6(p.data) : 80) : p.sport === 53 || p.dport === 53 ? 88 : 96);
 /**
  * 保持著的連線上一個區段帶的資料有多少位元組（和 IPv4 的 wire.js frameLen 一樣大）：FTP 的指令、回應、目錄清單是一行一行的文字（每行 CRLF），
  * 加密的 SSH 封包是固定的大小（輸出畫面 524、一般 44）

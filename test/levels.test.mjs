@@ -11093,7 +11093,7 @@ console.log('\nIPv6 的鄰居快取（NDP）與 IPv6 封包擷取');
   const n0 = fr().length, t1 = transact6(s, 'pc-a', SRV, { proto: 'tcp', dport: 8443 });
   ok(t1.ok && row(pc, SRV).state === 'REACH' && row(srv, src).state === 'REACH', 'TCP 連線成功：兩端的上層都知道對方還在，STALE 的項目直接回到 REACH');
   const syn = fr()[n0], sa = fr()[n0 + 1];
-  ok(syn && syn.v6 && syn.proto === 'tcp' && syn.dport === 8443 && syn.len === 86 && sa.reply && protoName(syn) === 'TCP' && t1.hops.every((h) => h.proto === 'tcp' && h.port === 8443), '擷取：IPv6 的 TCP SYN / SYN-ACK（86 個位元組），動畫標的是 TCP 不是 ICMPv6');
+  ok(syn && syn.v6 && syn.proto === 'tcp' && syn.dport === 8443 && syn.len === 94 && sa.reply && protoName(syn) === 'TCP' && t1.hops.every((h) => h.proto === 'tcp' && h.port === 8443), '擷取：IPv6 的 TCP SYN / SYN-ACK（94 個位元組：Linux 的 SYN 帶 20 個位元組的選項），動畫標的是 TCP 不是 ICMPv6');
 
   // 引擎內部的檢查（quiet）不動快取
   clearNd(s, pc);
@@ -12052,8 +12052,8 @@ console.log('\nIPv6 的 MTU：路由器不分段、Packet Too Big、來源分段
   const t1 = transact6(s, 'pc2', globalIp6(D.pc1), { proto: 'tcp', dport: 5201 });
   const T = captureOf(s, 'pc1').frames.filter((f) => f.proto === 'tcp').map(infoOf);
   ok(t1.ok && t1.mss === 1340 && /Path MTU Discovery：.* 記下往 .* 的路徑 MTU 是 1400，改送 1400 位元組的區段再試一次/.test(text(t1)) && t1.l3.map((x) => x.dev).join() === 'r2,r1'
-    && T.length === 8 && /\[FIN, ACK\] Seq=1 Ack=1341 Win=64240 Len=0$/.test(T[5]) && /\[FIN, ACK\] Seq=1341 Ack=2 Win=64240 Len=0$/.test(T[6]) && /\[ACK\] Seq=2 Ack=1342 Win=64240 Len=0$/.test(T[7]) && /\[SYN\] Seq=0 Win=64240 Len=0 MSS=1440$/.test(T[0]) && /\[SYN, ACK\] .* MSS=1440$/.test(T[1]) && /\[ACK\] Seq=1 Ack=1 Win=64240 Len=0$/.test(T[2]) && / Len=1440$/.test(T[3]) && / Len=1340$/.test(T[4]),
-  'TCP：SYN / SYN-ACK / ACK 之後送出裝滿的區段（1440）→ R1 回 Packet Too Big → 改成 1340 再送（Path MTU Discovery）；最後是 FIN, ACK → FIN, ACK → ACK');
+    && T.length === 8 && /\[FIN, ACK\] Seq=1 Ack=1329 Win=64896 Len=0$/.test(T[5]) && /\[FIN, ACK\] Seq=1329 Ack=2 Win=64256 Len=0$/.test(T[6]) && /\[ACK\] Seq=2 Ack=1330 Win=64896 Len=0$/.test(T[7]) && /\[SYN\] Seq=0 Win=64800 Len=0 MSS=1440$/.test(T[0]) && /\[SYN, ACK\] .* MSS=1440$/.test(T[1]) && /\[ACK\] Seq=1 Ack=1 Win=64896 Len=0$/.test(T[2]) && / Len=1428$/.test(T[3]) && / Len=1328$/.test(T[4]),
+  'TCP：SYN / SYN-ACK / ACK 之後送出裝滿的區段（1440）→ R1 回 Packet Too Big → 改成 1340 再送（Path MTU Discovery）；最後是 FIN, ACK → FIN, ACK → ACK（區段裝的是 1340 − 12 個位元組的時間戳記選項 = 1328）');
   const tcpB = frameBytes(captureOf(s, 'pc1').frames.filter((f) => f.proto === 'tcp')[4]);
   ok(tcpB.length === 1414 && tcpB[20] === 6 && tcpB[67] === 0x10 && ck6(tcpB, 6, tcpB.slice(54)) === 0xffff, '匯出 pcap：資料區段是 20 個位元組的 TCP 標頭（ACK）加上 1340 個位元組的資料');
   const t2 = transact6(s, 'pc2', globalIp6(D.pc1), { proto: 'tcp', dport: 5201 });
@@ -12313,17 +12313,20 @@ console.log('\nTCP 的結束與重設：FIN, ACK → FIN, ACK → ACK 是真的�
     setCapture(s, 'pc', true);
     const a = transact(s, 'pc', { proto: 'tcp', dst: srv, dport: 80 });
     const cap = tcpOf(s, 'pc'), P = cap[0].sport, info = cap.map(infoOf);
-    ok(a.ok && a.mss === 1460 && cap.length === 7 && info[3] === `80 → ${P} [ACK] Seq=1 Ack=1 Win=64240 Len=1460  [DF]`
-      && info[4] === `${P} → 80 [FIN, ACK] Seq=1 Ack=1461 Win=64240 Len=0` && info[5] === `80 → ${P} [FIN, ACK] Seq=1461 Ack=2 Win=64240 Len=0` && info[6] === `${P} → 80 [ACK] Seq=2 Ack=1462 Win=64240 Len=0`
+    ok(a.ok && a.mss === 1460 && cap.length === 7 && info[3] === `80 → ${P} [ACK] Seq=1 Ack=1 Win=65152 Len=1448  [DF]`
+      && info[4] === `${P} → 80 [FIN, ACK] Seq=1 Ack=1449 Win=64256 Len=0` && info[5] === `80 → ${P} [FIN, ACK] Seq=1449 Ack=2 Win=65152 Len=0` && info[6] === `${P} → 80 [ACK] Seq=2 Ack=1450 Win=64256 Len=0`
       && cap.slice(4).every((f) => frameLen(f) === 66) && cap[5].ttl === 63,
-      '連線做完就關掉：擷取裡多了 FIN, ACK → FIN, ACK → ACK，序號接在 1460 個位元組的資料後面');
+      '連線做完就關掉：擷取裡多了 FIN, ACK → FIN, ACK → ACK，序號接在 1448 個位元組的資料後面（MSS 1460 減掉 12 個位元組的時間戳記選項）');
     ok(!a.hops.some((h) => h.fin) && a.hops.filter((h) => h.proto === 'tcp' && h.ack && !h.bulk).length === 4 && a.log.filter((l) => /^連線結束：FIN, ACK → FIN, ACK → ACK/.test(l.text)).length === 1 && a.log[a.log.length - 1].dev === 'pc',
       '動畫不播這三個封包（交握的 ACK 還是只有一趟），追蹤紀錄最後多一行「連線結束」');
     const B = cap.map(frameBytes), at = 14 + 20, fl = (b) => b[at + 13], sq = (b) => u32(b, at + 4), ak = (b) => u32(b, at + 8);
-    ok(fl(B[0]) === 0x02 && sq(B[0]) === 1000 && ak(B[0]) === 0 && fl(B[1]) === 0x12 && sq(B[1]) === 2000 && ak(B[1]) === 1001 && fl(B[2]) === 0x10 && sq(B[2]) === 1001 && ak(B[2]) === 2001 && sq(B[3]) === 2001 && ak(B[3]) === 1001,
-      'pcap 的序號分方向：SYN 1000 / 0、SYN-ACK 2000 / 1001、ACK 1001 / 2001、伺服器的資料 2001 / 1001');
-    ok(fl(B[4]) === 0x11 && sq(B[4]) === 1001 && ak(B[4]) === 3461 && fl(B[5]) === 0x11 && sq(B[5]) === 3461 && ak(B[5]) === 1002 && fl(B[6]) === 0x10 && sq(B[6]) === 1002 && ak(B[6]) === 3462,
-      'pcap：FIN 的旗標 0x11（FIN + ACK），序號 1001 / 3461、3461 / 1002，最後的 ACK 1002 / 3462');
+    const C = sq(B[0]), S0 = sq(B[1]), add = (x, n) => (x + n) >>> 0;
+    ok(fl(B[0]) === 0x02 && ak(B[0]) === 0 && C !== 1000 && S0 !== C && fl(B[1]) === 0x12 && ak(B[1]) === add(C, 1) && fl(B[2]) === 0x10 && sq(B[2]) === add(C, 1) && ak(B[2]) === add(S0, 1) && sq(B[3]) === add(S0, 1) && ak(B[3]) === add(C, 1)
+      && (B[0][at + 12] >> 4) * 4 === 40 && (B[2][at + 12] >> 4) * 4 === 32 && B[0].length === 74,
+      'pcap 的序號分方向：起始序號照 Linux 是雜湊出來的（兩邊不一樣）；SYN-ACK 確認 SYN + 1、ACK 與伺服器的資料接著算；SYN 的標頭 40 個位元組（帶選項）、之後 32 個（時間戳記）');
+    ok(fl(B[4]) === 0x11 && sq(B[4]) === add(C, 1) && ak(B[4]) === add(S0, 1449) && fl(B[5]) === 0x11 && sq(B[5]) === add(S0, 1449) && ak(B[5]) === add(C, 2) && fl(B[6]) === 0x10 && sq(B[6]) === add(C, 2) && ak(B[6]) === add(S0, 1450)
+      && B[3].length - 14 - 20 - 32 === 1448,
+      'pcap：FIN 的旗標 0x11（FIN + ACK），序號接在資料區段實際裝的 1448 個位元組後面；FIN 自己也佔一個序號');
     const n = (q) => captureOf(s, 'pc').frames.filter(displayFilter(q).fn).length;
     ok(n('tcp.flags.fin == 1') === 2 && n('tcp.flags.fin') === 2 && n('tcp && tcp.flags.fin == 0') === 5 && n('tcp.flags.syn == 1') === 2 && /^FIN, ACK（這一端沒有資料要送了/.test(tcpFlagNote(cap[4])) && tcpFlagNote(cap[6]) === 'ACK',
       '顯示篩選 tcp.flags.fin == 1：兩個方向各一個；細節裡的旗標是 FIN, ACK');
@@ -12333,9 +12336,9 @@ console.log('\nTCP 的結束與重設：FIN, ACK → FIN, ACK → ACK 是真的�
     const up = transact(s, 'pc', { proto: 'tcp', dst: srv, dport: 80, bulk: 'up' }), U = tcpOf(s, 'pc').map(infoOf);
     recap(s, 'pc');
     const nb = transact(s, 'pc', { proto: 'tcp', dst: srv, dport: 80, bulk: false }), N = tcpOf(s, 'pc').map(infoOf);
-    ok(up.ok && / \[FIN, ACK\] Seq=1461 Ack=1 /.test(U[4]) && / \[FIN, ACK\] Seq=1 Ack=1462 /.test(U[5]) && / \[ACK\] Seq=1462 Ack=2 /.test(U[6])
+    ok(up.ok && / \[FIN, ACK\] Seq=1449 Ack=1 /.test(U[4]) && / \[FIN, ACK\] Seq=1 Ack=1450 /.test(U[5]) && / \[ACK\] Seq=1450 Ack=2 /.test(U[6])
       && nb.ok && N.length === 6 && / \[FIN, ACK\] Seq=1 Ack=1 /.test(N[3]) && / \[FIN, ACK\] Seq=1 Ack=2 /.test(N[4]) && / \[ACK\] Seq=2 Ack=2 /.test(N[5]),
-      '用戶端送資料（bulk: up）：FIN 的序號是 1461；不送資料：1 / 1、1 / 2、2 / 2');
+      '用戶端送資料（bulk: up）：FIN 的序號是 1449；不送資料：1 / 1、1 / 2、2 / 2');
     // 不留紀錄的測試（目標的檢查）：不送 FIN、不進擷取
     recap(s, 'pc');
     const q = transact(s, 'pc', { proto: 'tcp', dst: srv, dport: 80, quiet: true });
@@ -12388,9 +12391,10 @@ console.log('\nTCP 的結束與重設：FIN, ACK → FIN, ACK → ACK 是真的�
     const cap = tcpOf(s, 'pc'), P = cap[0].sport, info = cap.map(infoOf), rb = frameBytes(cap[3]);
     ok(!a.ok && a.reset && !a.rst && connErrno(a, 'pc') === 'reset' && a.responder === 'lb' && a.failDev === 'lb' && a.rttl === 254 && /沒有可用的成員，連線被重設/.test(a.reason),
       '成員都離線：結果是 reset（Connection reset by peer），不是 Connection refused');
-    ok(cap.length === 4 && info[1] === `80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && info[2] === `${P} → 80 [ACK] Seq=1 Ack=1 Win=64240 Len=0` && info[3] === `80 → ${P} [RST, ACK] Seq=1 Ack=1 Win=0 Len=0`
-      && rb[14 + 20 + 13] === 0x14 && u32(rb, 14 + 20 + 4) === 2001 && u32(rb, 14 + 20 + 8) === 1001 && /^RST, ACK（連線剛建立就被對方重設/.test(tcpFlagNote(cap[3])),
-      '擷取：SYN → SYN, ACK → ACK → RST, ACK（pcap 的序號 2001、確認號 1001：三向交握已經完成）');
+    ok(cap.length === 4 && info[1] === `80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=65160 Len=0` && info[2] === `${P} → 80 [ACK] Seq=1 Ack=1 Win=64256 Len=0` && info[3] === `80 → ${P} [RST, ACK] Seq=1 Ack=1 Win=0 Len=0`
+      && rb[14 + 20 + 13] === 0x14 && u32(rb, 14 + 20 + 4) === ((u32(frameBytes(cap[1]), 14 + 20 + 4) + 1) >>> 0) && u32(rb, 14 + 20 + 8) === ((u32(frameBytes(cap[0]), 14 + 20 + 4) + 1) >>> 0) && rb.length === 60 && rb[14 + 20 + 12] === 0x50
+      && /^RST, ACK（連線剛建立就被對方重設/.test(tcpFlagNote(cap[3])),
+      '擷取：SYN → SYN, ACK → ACK → RST, ACK（pcap 的序號是 SYN-ACK + 1、確認號是 SYN + 1：三向交握已經完成；RST 沒有選項）');
     const L = a.log.map((l) => l.text), at = (re) => L.findIndex((t) => re.test(t));
     ok(at(/BIG-IP 先收下連線（還沒挑成員），回覆 TCP SYN-ACK/) >= 0 && at(/BIG-IP 先收下連線/) < at(/送出 TCP ACK → 埠 80/) && at(/送出 TCP ACK → 埠 80/) < at(/沒有可用的成員，連線被重設/) && at(/沒有可用的成員，連線被重設/) < at(/三向交握已經完成，BIG-IP 把這條連線重設：回覆 TCP RST/)
       && at(/收到 10\.0\.20\.100 的 RST：連線剛建立就被重設 \(Connection reset by peer\)/) === L.length - 1 && L.filter((t) => /沒有可用的成員/.test(t)).length === 1 && a.hops.some((h) => h.rst && h.reply),
@@ -12409,10 +12413,10 @@ console.log('\nTCP 的結束與重設：FIN, ACK → FIN, ACK → ACK 是真的�
     setCapture(s, 'pc1', true);
     const a = transact6(s, 'pc1', d6, { proto: 'tcp', dport: 5201, bulk: false });
     const cap = tcpOf(s, 'pc1'), info = cap.map(infoOf), b3 = frameBytes(cap[3]), b4 = frameBytes(cap[4]), at = 14 + 40;
-    ok(a.ok && cap.length === 6 && / \[FIN, ACK\] Seq=1 Ack=1 Win=64240 Len=0$/.test(info[3]) && / \[FIN, ACK\] Seq=1 Ack=2 Win=64240 Len=0$/.test(info[4]) && / \[ACK\] Seq=2 Ack=2 Win=64240 Len=0$/.test(info[5])
-      && frameLen(cap[3]) === 74 && b3[at + 13] === 0x11 && u32(b3, at + 4) === 1001 && u32(b3, at + 8) === 2002 && b4[at + 13] === 0x11 && u32(b4, at + 4) === 2002 && u32(b4, at + 8) === 1002
+    ok(a.ok && cap.length === 6 && / \[FIN, ACK\] Seq=1 Ack=1 Win=64896 Len=0$/.test(info[3]) && / \[FIN, ACK\] Seq=1 Ack=2 Win=64256 Len=0$/.test(info[4]) && / \[ACK\] Seq=2 Ack=2 Win=64896 Len=0$/.test(info[5])
+      && frameLen(cap[3]) === 86 && b3[at + 13] === 0x11 && u32(b3, at + 4) === u32(b4, at + 8) - 1 && u32(b4, at + 4) === u32(b3, at + 8) && b4[at + 13] === 0x11 && b3.length === 86
       && !a.hops.some((h) => h.fin) && a.log.some((l) => /^連線結束：FIN, ACK → FIN, ACK → ACK/.test(l.text)),
-      'IPv6：FIN, ACK → FIN, ACK → ACK（74 個位元組，旗標 0x11，序號 1001 / 2002、2002 / 1002）');
+      'IPv6：FIN, ACK → FIN, ACK → ACK（86 個位元組：TCP 標頭帶時間戳記；旗標 0x11，對方的 FIN 確認到自己的 FIN + 1）');
   }
 }
 
@@ -12470,8 +12474,8 @@ console.log('\nSYN 的重送：connect 卡住時照 1、3、7、15、31、63 秒
     ok(n('tcp.analysis.retransmission') === 5 && n('tcp.flags.syn == 1 && tcp.dstport == 3389') === 6 && n('!tcp.analysis.retransmission && tcp') === 1 && /^這個 SYN 是重送的（第 2 次）：前一個送出去之後什麼都沒收到/.test(tcpRetxNote(cap[2])) && tcpRetxNote(cap[0]) === null,
       '顯示篩選 tcp.analysis.retransmission 只留下重送的五個；細節裡說明是第幾次重送');
     const B = cap.map(frameBytes), at = 14 + 20;
-    ok(B[1][at + 13] === 0x02 && u32(B[1], at + 4) === 1000 && u32(B[0], at + 4) === 1000 && B[1].length === B[0].length && B[5][at + 13] === 0x02 && u32(B[5], at + 4) === 1000,
-      'pcap：重送的 SYN 序號和第一個一樣（1000）、旗標 0x02 —— Wireshark 打開來自己會標成重送');
+    ok(B[1][at + 13] === 0x02 && u32(B[1], at + 4) === u32(B[0], at + 4) && B[1].length === B[0].length && B[5][at + 13] === 0x02 && u32(B[5], at + 4) === u32(B[0], at + 4) && u32(B[5], at + 28) !== u32(B[0], at + 28),
+      'pcap：重送的 SYN 序號和第一個一樣、旗標 0x02 —— Wireshark 打開來自己會標成重送；時間戳記（TS val）是重送那一刻的');
     ok(/10 deny tcp any any eq 3389 \(6 matches\)/.test(r1('show access-lists')), 'R1 的 ACL：六個 SYN 都被那一條 deny 擋掉，命中次數是 6');
     advance(s, 94);
     const due6 = connDue(s, job), s6 = drain(s, job);
@@ -12492,7 +12496,7 @@ console.log('\nSYN 的重送：connect 卡住時照 1、3、7、15、31、63 秒
     const s2 = connStep(s, job), info = tcpOf(s, 'pc').map(infoOf), P = a.sport;
     ok(!s1.done && s2.done && s2.res.ok && s2.at === 3 && job.res === s2.res && s2.res.sport === P && s2.res.responder === 'srv',
       '第 1 秒重送的還是被擋；把 ACL 從介面上拿掉之後，第 3 秒重送的 SYN 就連上了');
-    ok(info[1] === `[TCP Retransmission] ${P} → 3389 [SYN] Seq=0 Win=64240 Len=0` && info[2] === info[1] && info[3] === `3389 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && info[4] === `${P} → 3389 [ACK] Seq=1 Ack=1 Win=64240 Len=0`
+    ok(info[1] === `[TCP Retransmission] ${P} → 3389 [SYN] Seq=0 Win=64240 Len=0` && info[2] === info[1] && info[3] === `3389 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=65160 Len=0` && info[4] === `${P} → 3389 [ACK] Seq=1 Ack=1 Win=64256 Len=0`
       && /\[FIN, ACK\]/.test(info[6]) && info.length === 9,
       '擷取：SYN、重送兩次、對方第一次回的 SYN-ACK（不是重送）、ACK，接著是資料與 FIN');
     // 換成被拒絕：伺服器上沒有程式在聽 8081 —— 這種本來就馬上知道；先擋掉、等的時候放行，重送的 SYN 收到 RST
@@ -12527,8 +12531,8 @@ console.log('\nSYN 的重送：connect 卡住時照 1、3、7、15、31、63 秒
     const s1 = connStep(s, job), cap = tcpOf(s, 'srv'), info = cap.map(infoOf);
     ok(a.phase === 'reply' && a.responder === 'srv' && connHangs(a, 'pc') && !s1.done && /回覆 TCP SYN-ACK（來自埠 80，重送）/.test(s1.res.log.map((l) => l.text).join('\n')),
       'SYN-ACK 在 R1 被擋掉：PC 一樣什麼都沒收到、卡住；重送的 SYN 到了伺服器，它再回一次 SYN-ACK');
-    ok(info.length === 4 && info[0] === `${P} → 80 [SYN] Seq=0 Win=64240 Len=0` && info[1] === `80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && info[2] === `[TCP Retransmission] ${P} → 80 [SYN] Seq=0 Win=64240 Len=0`
-      && info[3] === `[TCP Retransmission] 80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && /^這個 SYN-ACK 是重送的/.test(tcpRetxNote(cap[3])) && frameBytes(cap[3])[14 + 20 + 13] === 0x12,
+    ok(info.length === 4 && info[0] === `${P} → 80 [SYN] Seq=0 Win=64240 Len=0` && info[1] === `80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=65160 Len=0` && info[2] === `[TCP Retransmission] ${P} → 80 [SYN] Seq=0 Win=64240 Len=0`
+      && info[3] === `[TCP Retransmission] 80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=65160 Len=0` && /^這個 SYN-ACK 是重送的/.test(tcpRetxNote(cap[3])) && frameBytes(cap[3])[14 + 20 + 13] === 0x12,
       '伺服器的擷取：SYN、SYN-ACK、[TCP Retransmission] SYN、[TCP Retransmission] SYN-ACK');
     // 擷取是後來才開始的：這一份裡第一次看到的那個 SYN / SYN-ACK 不標成重送（Wireshark 也是看這一份擷取裡有沒有出現過）
     setCapture(s, 'srv', false);
@@ -12538,7 +12542,7 @@ console.log('\nSYN 的重送：connect 卡住時照 1、3、7、15、31、63 秒
     advance(s, 4);
     connStep(s, job);
     const late = tcpOf(s, 'srv').map(infoOf);
-    ok(late.length === 4 && late[0] === `${P} → 80 [SYN] Seq=0 Win=64240 Len=0` && late[1] === `80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=64240 Len=0` && /^\[TCP Retransmission\] /.test(late[2]) && /^\[TCP Retransmission\] /.test(late[3]),
+    ok(late.length === 4 && late[0] === `${P} → 80 [SYN] Seq=0 Win=64240 Len=0` && late[1] === `80 → ${P} [SYN, ACK] Seq=0 Ack=1 Win=65160 Len=0` && /^\[TCP Retransmission\] /.test(late[2]) && /^\[TCP Retransmission\] /.test(late[3]),
       '重新開始擷取：第一個看到的 SYN / SYN-ACK 不標，之後的才是 [TCP Retransmission]');
   }
 
@@ -12571,7 +12575,7 @@ console.log('\nSYN 的重送：connect 卡住時照 1、3、7、15、31、63 秒
     advance(s, 2);
     const s2 = connStep(s, job), info = tcpOf(s, 'pc1').map(infoOf), P = a.sport;
     ok(connHangs(a, 'pc1', true) && a.sport === P && !s1.done && /^等了 1 秒沒有回答，重送 TCP SYN → 埠 5201（第 1 次重送）/.test(s1.res.log[0].text) && s2.done && s2.res.ok && s2.at === 3
-      && info[0] === `${P} → 5201 [SYN] Seq=0 Win=64240 Len=0 MSS=1440` && info[1] === `[TCP Retransmission] ${P} → 5201 [SYN] Seq=0 Win=64240 Len=0 MSS=1440` && info[2] === info[1] && / \[SYN, ACK\] /.test(info[3]) && !/Retransmission/.test(info[3]),
+      && info[0] === `${P} → 5201 [SYN] Seq=0 Win=64800 Len=0 MSS=1440` && info[1] === `[TCP Retransmission] ${P} → 5201 [SYN] Seq=0 Win=64800 Len=0 MSS=1440` && info[2] === info[1] && / \[SYN, ACK\] /.test(info[3]) && !/Retransmission/.test(info[3]),
       'IPv6：被 ACL 擋掉又設了 no ipv6 unreachables 一樣卡住；重送的 SYN 標 [TCP Retransmission]，ACL 拿掉之後第 3 秒就連上');
   }
   {
@@ -13071,16 +13075,16 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
       && has(cap, `FTP Request: RETR ${IMG}`) && has(cap, `FTP Request: SIZE ${IMG}`) && has(cap, `FTP Response: 213 ${SIZE}`) && has(cap, `FTP Request: MDTM ${IMG}`) && has(cap, 'FTP Request: QUIT'),
       '擷取看得到每一個指令與回應：USER、PASS（密碼是明文）、SYST、FEAT、SIZE、RETR、MDTM、QUIT');
     const passFrame = frames.find((f) => infoOf(f) === 'Request: PASS Fw#Upgrade2026'), raw = Buffer.from(frameBytes(passFrame)).toString('latin1');
-    ok(raw.endsWith('PASS Fw#Upgrade2026\r\n') && raw.length === 54 + 21, 'pcap 裡那個封包的內容就是 PASS Fw#Upgrade2026\\r\\n（Wireshark 打開直接看得到密碼）');
+    ok(raw.endsWith('PASS Fw#Upgrade2026\r\n') && raw.length === 66 + 21, 'pcap 裡那個封包的內容就是 PASS Fw#Upgrade2026\\r\\n（Wireshark 打開直接看得到密碼；TCP 的標頭帶時間戳記，32 個位元組）');
     // 登入之後的第一個 EPSV（回 229）與第一個被接受的 EPRT（回 200）
     const epsv = cap.findIndex((l, i) => l === 'FTP Request: EPSV' && /^FTP Response: 229 /.test(cap[i + 1])), eprt = cap.findIndex((l, i) => /^FTP Request: EPRT \|1\|10\.10\.10\.21\|\d+\|$/.test(l) && /^FTP Response: 200 EPRT/.test(cap[i + 1]));
     const syn = (from) => cap.findIndex((l, i) => i > from && /\[SYN\] Seq=0/.test(l));
     ok(epsv > 0 && /^TCP \d+ → \d+ \[SYN\]/.test(cap[epsv + 2]) && cap.indexOf('FTP Request: LIST') > syn(epsv) && has(cap, 'FTP-DATA FTP Data: 88 bytes (EPASV) (LIST)')
       && eprt > 0 && cap[eprt + 2] === 'FTP Request: LIST' && /^TCP 20 → \d+ \[SYN\] Seq=0/.test(cap[syn(eprt)]) && has(cap, 'FTP-DATA FTP Data: 88 bytes (EPRT) (LIST)')
-      && cap.some((l) => /^FTP-DATA FTP Data: 1460 bytes \(EPASV\) \(RETR cat9k/.test(l)) && cap.some((l) => /^FTP-DATA FTP Data: 1460 bytes \(PORT\) \(RETR cat9k/.test(l)) && cap.some((l) => /^FTP-DATA FTP Data: 1460 bytes \(EPASV\) \(STOR up\.bin\)$/.test(l)),
+      && cap.some((l) => /^FTP-DATA FTP Data: 1448 bytes \(EPASV\) \(RETR cat9k/.test(l)) && cap.some((l) => /^FTP-DATA FTP Data: 1448 bytes \(PORT\) \(RETR cat9k/.test(l)) && cap.some((l) => /^FTP-DATA FTP Data: 1448 bytes \(EPASV\) \(STOR up\.bin\)$/.test(l)),
       '順序：被動模式是 EPSV → 229 → PC 的 SYN → LIST；主動模式是 EPRT → 200 → LIST → 伺服器從 20 埠來的 SYN；資料連線上的封包是 FTP-DATA');
     const fins = frames.filter((f) => f.dport === 21 || f.sport === 21).map((f) => infoOf(f)).filter((t) => /FIN, ACK/.test(t));
-    ok(fins.length === 2 && fins[0] === `21 → ${c.sport} [FIN, ACK] Seq=${1 + sr + 14} Ack=${1 + cs + 6} Win=64240 Len=0` && fins[1] === `${c.sport} → 21 [FIN, ACK] Seq=${1 + cs + 6} Ack=${2 + sr + 14} Win=64240 Len=0`,
+    ok(fins.length === 2 && fins[0] === `21 → ${c.sport} [FIN, ACK] Seq=${1 + sr + 14} Ack=${1 + cs + 6} Win=65152 Len=0` && fins[1] === `${c.sport} → 21 [FIN, ACK] Seq=${1 + cs + 6} Ack=${2 + sr + 14} Win=64256 Len=0`,
       '控制連線的序號照實際送了多少位元組在走：最後的 FIN 接在 QUIT（6 個位元組）與 221 Goodbye.（14 個位元組）之後，伺服器先關');
     ok(!pc.home || !Object.keys(pc.home).length, '引擎不碰本機的檔案（下載到的檔案由終端機存進家目錄）');
   }
@@ -13261,7 +13265,7 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
     const on = rt('debug ip ftp'), sd = rt('show debugging'), t0 = s.clock;
     const out = rt(`copy ftp://netadmin:Fw#Upgrade2026@10.0.99.30/${NEW} bootflash:`, ''), cap = shown(s, 'srv'), fr = tcpOf(s, 'srv');
     const at = (text) => cap.indexOf(text), seq = ['FTP Response: 220 (vsFTPd 3.0.5)', 'FTP Request: USER netadmin', 'FTP Request: PASS Fw#Upgrade2026', 'FTP Request: TYPE I', 'FTP Request: PASV',
-      `FTP Request: SIZE ${NEW}`, `FTP Request: RETR ${NEW}`, `FTP-DATA FTP Data: 1460 bytes (PASV) (RETR ${NEW})`, 'FTP Response: 226 Transfer complete.', 'FTP Request: QUIT', 'FTP Response: 221 Goodbye.'];
+      `FTP Request: SIZE ${NEW}`, `FTP Request: RETR ${NEW}`, `FTP-DATA FTP Data: 1448 bytes (PASV) (RETR ${NEW})`, 'FTP Response: 226 Transfer complete.', 'FTP Request: QUIT', 'FTP Response: 221 Goodbye.'];
     ok(out.includes(`[OK - ${BYTES} bytes]`) && seq.every((x, k) => at(x) >= 0 && (!k || at(x) > at(seq[k - 1]))) && !cap.some((l) => /EPSV|MDTM|SYST|FEAT/.test(l)),
       'IOS copy ftp://：USER、PASS（明文）、TYPE I、PASV、SIZE、RETR，檔案走另一條資料連線，傳完才是 226 與 QUIT；IOS 不用 EPSV，也不問 SYST / FEAT / MDTM');
     const t150 = fr[cap.findIndex((l) => l.startsWith('FTP Response: 150 '))].t, t226 = fr[at('FTP Response: 226 Transfer complete.')].t, secs = +(/copied in ([\d.]+) secs/.exec(out) || [])[1];
@@ -13316,7 +13320,7 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
     const act2 = r1(`copy ${URL} flash:`, ''), f = s.devices.nat.flash.files['readme.txt'];
     r1('configure terminal', 'ip ftp passive', 'end');
     const pas2 = r1(`copy ${URL} flash:r2.txt`, '');
-    ok(/\[OK - 1523 bytes\]/.test(act2.out) && f && f.size === 1523 && has(shown(s, 'srv'), 'FTP-DATA FTP Data: 1460 bytes (PORT) (RETR readme.txt)') && /\(Timed out\)/.test(pas2.out) && !s.devices.nat.flash.files['r2.txt'],
+    ok(/\[OK - 1523 bytes\]/.test(act2.out) && f && f.size === 1523 && has(shown(s, 'srv'), 'FTP-DATA FTP Data: 1448 bytes (PORT) (RETR readme.txt)') && /\(Timed out\)/.test(pas2.out) && !s.devices.nat.flash.files['r2.txt'],
       '　ACL 再放行從 20 埠來的封包：主動模式通了，檔案進了 flash；被動模式還是不行（伺服器臨時開的埠沒有放行）');
     // 連 TCP 21 都回不來：控制連線的 SYN 重送到 30 秒
     r1('configure terminal', 'ip access-list extended WAN-IN', 'no permit tcp any eq 21 any', 'end');
@@ -13331,7 +13335,7 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
     const bk = fg('execute backup config ftp fg.conf 203.0.113.30 ftpuser Ftp#2026'), cap = shown(s, 'srv'), saved = s.devices.srv.files['fg.conf'];
     const bad = fg('execute backup config ftp fg2.conf 203.0.113.30 ftpuser nope');
     ok(/Send config file to ftp server OK\./.test(bk.out) && saved && saved.kind === 'config' && has(cap, 'FTP Request: PASS Ftp#2026') && has(cap, 'FTP Request: PASV') && has(cap, 'FTP Request: STOR fg.conf')
-      && has(cap, `FTP-DATA FTP Data: ${Math.min(1460, saved.size)} bytes (PASV) (STOR fg.conf)`) && /Return code -3/.test(bad.out) && /帳號或密碼錯誤/.test(bad.out) && !s.devices.srv.files['fg2.conf'] && noListen(s),
+      && has(cap, `FTP-DATA FTP Data: ${Math.min(1448, saved.size)} bytes (PASV) (STOR fg.conf)`) && /Return code -3/.test(bad.out) && /帳號或密碼錯誤/.test(bad.out) && !s.devices.srv.files['fg2.conf'] && noListen(s),
     'FortiGate execute backup config ftp：一樣是 USER / PASS / TYPE I / PASV / STOR 加一條資料連線；密碼錯是 Return code -3');
     captureOf(s, 'srv').frames.length = 0;
     const rs = fg('execute restore config ftp fg.conf 203.0.113.30 ftpuser Ftp#2026', 'y'), cap2 = shown(s, 'srv');
@@ -13366,7 +13370,7 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
     const still = leaf(`copy ${URL} bootflash:`, '');
     const yes = leaf(`copy ${URL} bootflash: vrf management`), cap = shown(s, 'nb'), mine = tcpOf(s, 'nb').filter((f, k) => cap[k].includes(' [SYN] '));
     ok(/ftp: connect: No route to host\n\*\*\*\*\* Transfer of file aborted \*\*\*\*\*/.test(no.out) && /default 的路由表/.test(no.out) && /ftp: connect: No route to host/.test(still.out) && /ip ftp source-interface mgmt0 設的介面不在 default/.test(still.out)
-      && /\*\*\*\*\* Transfer of file Completed Successfully \*\*\*\*\*\nCopy complete, now saving to disk \(please wait\)\.\.\.\nCopy complete\./.test(yes.out) && has(cap, 'FTP-DATA FTP Data: 1460 bytes (PASV) (RETR readme.txt)')
+      && /\*\*\*\*\* Transfer of file Completed Successfully \*\*\*\*\*\nCopy complete, now saving to disk \(please wait\)\.\.\.\nCopy complete\./.test(yes.out) && has(cap, 'FTP-DATA FTP Data: 1448 bytes (PASV) (RETR readme.txt)')
       && mine.length === 2 && mine.every((f) => fmtIp(f.src) === '10.99.0.21') && s.devices.leaf.flash.files['readme.txt'] && noListen(s),
     'Nexus 的管理埠在 VRF management：copy 沒寫 vrf、Enter vrf 直接按 Enter 查的是 default（ftp: connect: No route to host）；ip ftp source-interface mgmt0 不會替 copy 選 VRF；vrf management 之後控制連線與資料連線都從管理埠出去');
   }
@@ -13750,8 +13754,8 @@ console.log('\nIPv6 的 ssh / scp / sftp / ftp / tftp：保持著的 TCP 連線�
     ok(l.ok && put.ok && get.ok && st.devices.srv.files['big.bin'] && get.file && get.file.md5 === 'x', '登入、上傳（scp put）、下載（get）都走同一條 IPv6 的連線');
     R.remoteClose(st, o.conn);
     const f = frames(st, 'pc-b'), ssh = f.filter((x) => W.protoName(x) === 'SSHv2'), bulk = f.filter((x) => x.bulk), fin = f.filter((x) => x.fin), last = f[f.length - 1];
-    ok(ssh.length >= 4 && ssh.every((x) => x.v6 && x.src6 && x.dst6) && /Encrypted packet/.test(W.infoOf(ssh[0])) && W.frameLen(ssh[0]) === 118,
-      '擷取：IPv6 的 SSH 封包認得是 SSHv2（Encrypted packet），長度是 IPv6 標頭 40 + TCP 20 + 加密的內容');
+    ok(ssh.length >= 4 && ssh.every((x) => x.v6 && x.src6 && x.dst6) && /Encrypted packet/.test(W.infoOf(ssh[0])) && W.frameLen(ssh[0]) === 130,
+      '擷取：IPv6 的 SSH 封包認得是 SSHv2（Encrypted packet），長度是 IPv6 標頭 40 + TCP 32（帶時間戳記）+ 加密的內容');
     ok(bulk.length >= 2 && bulk.every((x) => x.v6 && W.frameLen(x) === 1514) && fin.length === 2 && fin.every((x) => x.v6) && last.ack && !last.fin && !last.reply,
       '資料區段是裝滿的（IPv6 的 MSS 1440）；連線結束是真的封包：FIN, ACK → FIN, ACK → ACK（closeFlow6）');
   }
@@ -13792,8 +13796,8 @@ console.log('\nIPv6 的 ssh / scp / sftp / ftp / tftp：保持著的 TCP 連線�
     const f = frames(st, 'pc-b'), names = f.map((x) => `${W.protoName(x)} ${W.infoOf(x)}`);
     const epsv = f.find((x) => W.protoName(x) === 'FTP' && /Request: EPSV/.test(W.infoOf(x)));
     ok(names.some((t) => /^FTP Request: PASS p$/.test(t)) && names.some((t) => /^FTP Request: EPRT \|2\|/.test(t)) && names.some((t) => /^FTP-DATA FTP Data: \d+ bytes \(EPASV\) \(RETR a\.cfg\)$/.test(t)) && names.some((t) => /^FTP-DATA .*\(EPRT\)/.test(t))
-      && epsv && epsv.v6 && W.frameLen(epsv) === 74 + 6,
-      '擷取：IPv6 的 FTP 指令與回應（PASS 是明文）、EPRT |2|、兩種模式的 FTP-DATA 都認得；EPSV 這一個封包 = 74 + 「EPSV」+ CRLF');
+      && epsv && epsv.v6 && W.frameLen(epsv) === 86 + 6,
+      '擷取：IPv6 的 FTP 指令與回應（PASS 是明文）、EPRT |2|、兩種模式的 FTP-DATA 都認得；EPSV 這一個封包 = 86（Ethernet 14 + IPv6 40 + TCP 32）+ 「EPSV」+ CRLF');
   }
   // ── tftp 走 IPv6 ──
   {
@@ -15582,6 +15586,180 @@ console.log('\nhostname 3.23、getent（glibc nss/getent.c）、/etc/passwd、/e
   ok(J(I.hostsLines('pc-1').slice(0, 5)) === J(['127.0.0.1 localhost', '127.0.1.1 pc-1', '', '# The following lines are desirable for IPv6 capable hosts', '::1     ip6-localhost ip6-loopback'])
     && I.groupLines({ user: 'user', docker: true }).slice(-3).join('|') === 'lxd:x:101:user|user:x:1000:|docker:x:988:user' && I.passwdLines({ user: 'user' }).at(-1) === 'user:x:1000:1000:user:/home/user:/bin/bash',
     '/etc/hosts 是 subiquity 的 HOSTS_CONTENT；/etc/group 的成員、/etc/passwd 的密碼欄是 x');
+}
+console.log('\ntcpdump 4.99.4 / libpcap 1.10.4（ui/term-tcpdump.js、ui/term-bpf.js）');
+{
+  const T = await import('../src/ui/term-tcpdump.js'), F = await import('../src/ui/term-bpf.js'), P = await import('../src/engine/pcap.js');
+  const { setTap } = await import('../src/engine/wire.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify, ip = (x) => x.split('.').reduce((a, y) => ((a << 8) | +y) >>> 0, 0);
+  const A = ip('10.0.10.50'), B = ip('10.0.2.20');
+  const base = { smac: 'aa:bb:cc:00:00:01', dmac: 'aa:bb:cc:00:00:02', src: A, dst: B, sport: 45678, dport: 80, ttl: 64 };
+  const rev = { smac: base.dmac, dmac: base.smac, src: B, dst: A, sport: 80, dport: 45678, ttl: 63, reply: true };
+  const frames = [
+    { ...base, proto: 'tcp', len: 74, clk: 100.0001 }, { ...rev, proto: 'tcp', len: 74, clk: 100.0004 }, { ...base, proto: 'tcp', ack: true, len: 66, clk: 100.0005 },
+    { ...base, proto: 'tcp', ack: true, data: { kind: 'x' }, host: 'web.corp.local', len: 110, clk: 100.0006 },
+    { ...base, proto: 'icmp', sport: 1000, icmpId: 4321, icmpSeq: 1, len: 98, clk: 101 },
+    { ...base, proto: 'udp', sport: 53211, dport: 53, len: 80, dns: { name: 'www.corp.local', qtype: 'A' }, clk: 102 },
+    { ...rev, proto: 'udp', sport: 53, dport: 53211, len: 120, dns: { name: 'www.corp.local', qtype: 'A', ans: [{ type: 'CNAME', name: 'www.corp.local', value: 'web.corp.local', ttl: 3600 }, { type: 'A', name: 'web.corp.local', value: '10.0.2.20', ttl: 3600 }], aa: true }, clk: 102.001 },
+    { proto: 'arp', smac: base.smac, dmac: 'ff:ff:ff:ff:ff:ff', arp: { op: 1, sha: base.smac, sip: A, tip: ip('10.0.10.1') }, clk: 103 },
+  ];
+  const show = (argv, fs = frames, ctx = {}) => { const S = T.tdSession(T.tdArgs(argv).o, { tzOff: 8, ...ctx }); return fs.flatMap((x) => T.tdFormat(S, { b: P.frameBytes(x), unix: 1767574800 + x.clk })); };
+  const d0 = show([], frames, { name4: (x) => (x === '10.0.10.50' ? 'pc' : null) });
+  ok(d0[0] === '09:01:40.000100 IP pc.45678 > 10.0.2.20.http: Flags [S], seq 657559565, win 64240, options [mss 1460,sackOK,TS val 953032193 ecr 0,nop,wscale 7], length 0'
+    && d0[1] === '09:01:40.000400 IP 10.0.2.20.http > pc.45678: Flags [S.], seq 389117661, ack 657559566, win 65160, options [mss 1460,sackOK,TS val 684590289 ecr 953032193,nop,wscale 7], length 0'
+    && d0[2] === '09:01:40.000500 IP pc.45678 > 10.0.2.20.http: Flags [.], ack 1, win 502, options [nop,nop,TS val 953032193 ecr 684590289], length 0'
+    && d0[3] === '09:01:40.000600 IP pc.45678 > 10.0.2.20.http: Flags [P.], seq 1:41, ack 1, win 502, options [nop,nop,TS val 953032193 ecr 684590289], length 40: HTTP: GET / HTTP/1.1'
+    && d0[4] === '09:01:41.000000 IP pc > 10.0.2.20: ICMP echo request, id 4321, seq 1, length 64' && d0[5] === '09:01:42.000000 IP pc.53211 > 10.0.2.20.domain: 51502+ A? www.corp.local. (32)'
+    && d0[6] === '09:01:42.001000 IP 10.0.2.20.domain > pc.53211: 51502* 2/0/0 CNAME web.corp.local., A 10.0.2.20 (90)' && d0[7] === '09:01:43.000000 ARP, Request who-has 10.0.10.1 tell pc, length 46',
+    '預設的輸出：當地時間到微秒、名稱（反查得到的）與 /etc/services 的埠名；SYN 的選項照 Linux（mss、sackOK、TS、wscale 7）；序號第一個是絕對的、之後是相對的；HTTP 印第一行；DNS 的回答照 print-domain.c');
+  const v = show(['-nv']);
+  ok(v[0] === '09:01:40.000100 IP (tos 0x0, ttl 64, id 31644, offset 0, flags [DF], proto TCP (6), length 60)' && v[1] === '    10.0.10.50.45678 > 10.0.2.20.80: Flags [S], cksum 0x6bfd (correct), seq 657559565, win 64240, options [mss 1460,sackOK,TS val 953032193 ecr 0,nop,wscale 7], length 0'
+    && J(v.slice(7, 11)) === J(['    10.0.10.50.45678 > 10.0.2.20.80: Flags [P.], cksum 0x4777 (correct), seq 1:41, ack 1, win 502, options [nop,nop,TS val 953032193 ecr 684590289], length 40: HTTP, length: 40', '\tGET / HTTP/1.1', '\tHost: web.corp.local', '\t'])
+    && v.includes('    10.0.2.20.53 > 10.0.10.50.53211: 51502* 2/0/0 www.corp.local. CNAME web.corp.local., web.corp.local. A 10.0.2.20 (90)') && v.at(-1) === '09:01:43.000000 ARP, Ethernet (len 6), IPv4 (len 4), Request who-has 10.0.10.1 tell 10.0.10.50, length 46',
+    '-v：IP 標頭（tos、ttl、id、DF、長度）、檢查碼、HTTP 每一行（-v 的 txtproto_print）、DNS 回答帶名稱、ARP 帶硬體與協定的長度');
+  const x = show(['-nX'], [frames[4]]);
+  ok(J(x.slice(1, 3)) === J(['\t0x0000:  4500 0054 5858 4000 4001 c20b 0a00 0a32  E..TXX@.@......2', '\t0x0010:  0a00 0214 0800 57d4 10e1 0001 750d 5b69  ......W.....u.[i']) && x.at(-1) === '\t0x0050:  3435 3637                                4567',
+    '-X：從 IP 標頭開始，每行 16 個位元組的十六進位與 ASCII；Linux ping 的資料是 16 個位元組的 timeval，再接 0x10、0x11…');
+  const o = P.txBytes(P.frameBytes(frames[0])), ov = T.tdFormat(T.tdSession(T.tdArgs(['-nv']).o), { b: o, unix: 0 });
+  const arpOut = P.txBytes(P.frameBytes(frames[7])), dnsOut = T.tdFormat(T.tdSession(T.tdArgs(['-nvv']).o), { b: P.txBytes(P.frameBytes(frames[5])), unix: 0 });
+  ok(/cksum 0x2074 \(incorrect -> 0x6bfd\)/.test(ov[1]) && arpOut.length === 42 && /\[bad udp cksum 0x207f -> 0xaa7b!\]/.test(dnsOut[1]) && T.tdFormat(T.tdSession(T.tdArgs(['-n']).o), { b: arpOut, unix: 0 })[0].endsWith('length 28'),
+    '自己送出去的訊框（checksum offload）：檢查碼只填了假標頭的總和（-v 是 incorrect -> 正確的值、UDP 是 [bad udp cksum …!]），也還沒補到 60 個位元組（ARP 是 length 28）');
+  const E = (e, ctx = {}) => { try { F.compile(e, { port: T.servPort, hosts: () => [], ...ctx }); return 'ok'; } catch (z) { return z.message; } };
+  const M = (e, ctx = {}) => frames.map((y) => (F.compile(e, { port: T.servPort, ...ctx })(F.parse(P.frameBytes(y))) ? 1 : 0)).join('');
+  ok(M('tcp port 80 and host 10.0.2.20') === '11110000' && M('tcp[tcpflags] & (tcp-syn|tcp-fin) != 0') === '11000000' && M('udp port domain or arp') === '00000111' && M('not tcp and not port 53') === '00001001'
+    && M('icmp[icmptype] == icmp-echo') === '00001000' && M('src net 10.0.10.0/24 and greater 100') === '00010000' && M('ether broadcast') === '00000001' && M('dst port http') === '10110000',
+    '過濾式：and / or / not、tcp[tcpflags] 與 tcp-syn 這些常數、埠的名稱（/etc/services）、src / dst、net、greater、ether broadcast');
+  ok(E('port 99999') === 'illegal port number 99999 > 65535' && E('host') === "can't parse filter expression: syntax error" && E('net 10.0.0.1/8') === 'non-network bits set in "10.0.0.1/8"' && E('tcp host x', { hosts: () => [{ v6: false, ip: '1.2.3.4' }] }) === "'tcp' modifier applied to host"
+    && E('foo') === "unknown host 'foo'" && E('udp portrange 1-x') === "unknown port in range 'x'" && T.tdCompile('icmp and not', {}).err === "tcpdump: can't parse filter expression: syntax error",
+    '過濾式寫錯：libpcap 的訊息（syntax error、illegal port number、non-network bits set、modifier applied to host、unknown host）');
+  const A2 = (a) => { const r = T.tdArgs(a); return r.lines ? r.lines.map((l) => (l.e ? '!' : '') + l.t).concat('rc=' + r.code) : r; };
+  ok(J(A2(['-c', '0'])) === J(['!tcpdump: invalid packet count 0', 'rc=1']) && J(A2(['-s', '-1'])) === J(['!tcpdump: invalid snaplen -1', 'rc=1']) && J(A2(['-Q', 'bad'])) === J(["!tcpdump: unknown capture direction 'bad'", 'rc=1'])
+    && J(A2(['--version'])) === J(['tcpdump version 4.99.4', 'libpcap version 1.10.4 (with TPACKET_V3)', 'OpenSSL 3.0.13 30 Jan 2024', 'rc=0']) && A2(['-h']).length === 12 && A2(['-h'])[3].startsWith('Usage: tcpdump [-AbdDefhHIJKlLnNOpqStuUvxX#]')
+    && A2(['-Y'])[0] === "!tcpdump: invalid option -- 'Y'" && A2(['-Y']).at(-1) === 'rc=1' && A2(['-i'])[0] === "!tcpdump: option requires an argument -- 'i'"
+    && A2(['-nnvvXX', '-c5', 'port', '80']).o.v === 2 && A2(['-nnvvXX', '-c5', 'port', '80']).expr === 'port 80' && A2(['--interface=any']).o.i === 'any',
+    '選項照 getopt：-c / -s 的範圍、-Q 的方向、--version 與 -h 在 stdout（結束狀態 0）、不認得的選項印 usage 到 stderr（1）；-vv、-c5、長選項 --interface=any');
+  // 終端機的指令：權限、-D、-r、-w（引擎裡真的跑一趟）
+  const lv = LEVELS.find((l) => l.id === 'l152'), s = lv.setup(); lv.solve(s); settle(s);
+  let out = []; const files = {};
+  const env = (argv, extra = {}) => ({ argv, root: true, print: (t, c) => out.push((/stderr|bad/.test(c) ? '!' : '') + t), setCode: (n) => out.push('rc=' + n), hint: (k) => out.push('hint:' + k),
+    ifs: [{ name: 'lo', idx: 1, up: true, running: true, loop: true, ports: [] }, { name: 'eth0', idx: 2, up: true, running: true, connected: true, ports: ['eth0', s.devices.pc.ifaces[0].bind.port] }],
+    hosts: () => [], mask: () => 0xffffff00, name4: (z) => (z === '10.0.10.50' ? 'pc' : null), name6: () => null, readText: () => ({ err: 'No such file or directory' }),
+    readPcap: (p) => (files[p] ? { file: files[p] } : { err: 'No such file or directory' }), pcapWrite: (p, y) => { files[p] = y; return ''; }, unixOf: (c) => 1767574800 + c, tzOff: 8, clock: s.clock, ...extra });
+  const run = (argv, extra) => { out = []; const r = T.tcpdumpStart(env(argv, extra)); return { r, out }; };
+  ok(J(run(['-i', 'eth0'], { root: false }).out) === J(["!tcpdump: eth0: You don't have permission to perform this capture on that device", '!(socket: Operation not permitted)', 'rc=1', 'hint:root'])
+    && J(run(['-i', 'eth9']).out) === J(['!tcpdump: eth9: No such device exists', '!(No such device exists)', 'rc=1']) && J(run(['-i', '9']).out) === J(['!tcpdump: Invalid adapter index 9: only 8 interfaces found', 'rc=1'])
+    && J(run(['-D'], { root: false }).out.slice(0, 3)) === J(['1.eth0 [Up, Running, Connected]', '2.any (Pseudo-device that captures on all interfaces) [Up, Running]', '3.lo [Up, Running, Loopback]'])
+    && run(['-D'], { root: false }).out.at(-2) === '8.dbus-session (D-Bus session bus) [none]' && J(run(['-L', '-i', 'any']).out) === J(['Data link types for any (use option -y to set):', '  LINUX_SLL2 (Linux cooked v2)', '  LINUX_SLL (Linux cooked v1)', 'rc=0'])
+    && run(['-i', 'nflog']).out[1] === '!listening on nflog, link-type NFLOG (Linux netfilter log messages), snapshot length 262144 bytes',
+    '一般使用者抓不了（AF_PACKET 要 root）；沒有的網路卡、超過的編號；-D 照 pcap_findalldevs 的順序（any、lo 在後面，nflog 這些虛擬的裝置最後）；-L 列連結層；nflog 照樣開始抓');
+  const a = run(['-c', '3', 'icmp']);
+  setTap(s, 'pc', true);
+  transact(s, 'repo', { proto: 'icmp', dst: parseIp('10.0.10.50'), icmpId: 77, icmpSeq: 1 });
+  transact(s, 'repo', { proto: 'icmp', dst: parseIp('10.0.10.50'), icmpId: 77, icmpSeq: 2 });
+  const dr = T.tdDrain(s, 'pc', a.r.job);
+  ok(J(a.out) === J(['!tcpdump: verbose output suppressed, use -v[v]... for full protocol decode', '!listening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes', 'hint:n']) && dr.done && a.r.job.got === 3 && a.r.job.recv === 3
+    && J(dr.lines) === J(['09:00:00.000639 IP 10.0.30.10 > pc: ICMP echo request, id 77, seq 1, length 40', '09:00:00.000852 IP pc > 10.0.30.10: ICMP echo reply, id 77, seq 1, length 40', '09:00:00.001065 IP 10.0.30.10 > pc: ICMP echo request, id 77, seq 2, length 40'])
+    && J(T.tdStats(3, 3)) === J(['3 packets captured', '3 packets received by filter', '0 packets dropped by kernel']) && T.tdStats(1, 1)[0] === '1 packet captured',
+    'sudo tcpdump -c 3 icmp：開始的兩行在 stderr；經過網路卡的封包照過濾式挑出來，抓滿 -c 個就停（received by filter 不算之後的）；結束的統計');
+  setTap(s, 'pc', false);
+  const w = run(['-n', '-w', 'a.pcap', '-s', '60']);
+  setTap(s, 'pc', true);
+  transact(s, 'repo', { proto: 'icmp', dst: parseIp('10.0.10.50'), icmpId: 77, icmpSeq: 3 });
+  T.tdDrain(s, 'pc', w.r.job);
+  const mid = T.tdFile(w.r.job, false), fin = T.tdFile(w.r.job, true);
+  files['a.pcap'] = fin;
+  const bytes = P.pcapBytes(fin.frames, 1767574800 + fin.t0, fin.snap), rd = run(['-r', 'a.pcap', '-n'], { root: false });
+  ok(w.out[0] === '!tcpdump: listening on eth0, link-type EN10MB (Ethernet), snapshot length 60 bytes' && mid.size === 0 && fin.frames.length === 2 && fin.size === 24 + 2 * (16 + 60) && fin.frames.every((y) => y.cap === 60)
+    && bytes.length === fin.size && J([...bytes.slice(16, 20)]) === J([60, 0, 0, 0]) && J([...bytes.slice(32, 40)]) === J([60, 0, 0, 0, 74, 0, 0, 0]) && !fin.frames[0].tx && fin.frames[1].tx
+    && rd.out[0] === '!reading from file a.pcap, link-type EN10MB (Ethernet), snapshot length 60' && rd.out[1].endsWith('IP 10.0.30.10 > 10.0.10.50: ICMP echo request, id 77, seq 3, length 40') && rd.out.at(-1) === 'rc=0',
+    '-w：沒有「verbose output suppressed」、listening 前面加 tcpdump:；檔案是整塊緩衝的（抓了兩個封包還是 0 個位元組，結束才全部寫出去）；-s 60 截短（檔頭的 snaplen 與每個封包的長度）；-r 讀回來不用 root');
+  files['t.pcap'] = { size: 3, kind: 'other', lines: ['ab'] }; files['u.pcap'] = { size: 30, kind: 'other', lines: ['abc'] };
+  ok(run(['-r', 'a.pcap', 'inbound']).out[0] === '!tcpdump: inbound/outbound not supported on Ethernet when reading savefiles' && run(['-r', 'nope.pcap']).out[0] === '!tcpdump: nope.pcap: No such file or directory'
+    && run(['-r', 't.pcap']).out[0] === '!tcpdump: truncated dump file; tried to read 4 file header bytes, only got 3' && run(['-r', 'u.pcap']).out[0] === '!tcpdump: unknown file format'
+    && T.tdFileOk('a.pcap') && T.tdFileOk('a.PCAPNG') && T.tdFileOk('a.cap') && T.tdFileOk('a.pcap3') && !T.tdFileOk('a.txt') && T.tdFileOk('a', true) && !T.tdFileOk('a.pcap.txt'),
+    '-r 讀不了的：檔案太短、不是 pcap（unknown file format）；AppArmor 只讓 tcpdump 讀寫 .pcap / .pcapng / .cap（-W 的數字結尾）與 /tmp 底下的檔案');
+  const job = { o: { l: false, U: false }, buf: [], bufLen: 0 }, line = 'x'.repeat(99), sizes = [];
+  for (let k = 0; k < 41; k++) sizes.push(T.tdBuffer(job, [line], false, false).length);
+  ok(sizes.slice(0, 40).every((n) => n === 0) && sizes[40] === 40 && job.bufLen === 100 && T.tdBuffer(job, [], false, true).length === 1 && T.tdBuffer({ o: { l: true }, buf: [], bufLen: 0 }, [line], false, false).length === 1,
+    '輸出接到管線：stdio 整塊緩衝，滿 4096 個位元組才寫出去（只寫完整的行，剩下的留著）；-l 一行一行寫；結束的時候全部寫出去');
+}
+console.log('\nHTTP 的要求與回應是真的封包（curl / wget 的明文 HTTP：sim/transact.js 的 httpConv）');
+{
+  const { setCapture, captureOf, infoOf, frameLen } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { httpExchange } = await import('../src/engine/sim.js');
+  const { transact6, globalIp6 } = await import('../src/engine/sim6.js');
+  const T = await import('../src/ui/term-tcpdump.js');
+  const { wgetRequest } = await import('../src/ui/term-wget.js');
+  const { httpText, parseUrl } = await import('../src/ui/term-curl.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify;
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  const tcp = (st, id) => captureOf(st, id).frames.filter((f) => f.proto === 'tcp');
+  const dump = (fs) => { const S = T.tdSession(T.tdArgs(['-n']).o, {}); return fs.map((f) => T.tdFormat(S, { b: frameBytes(f), unix: 0 })[0].replace(/^\S+ /, '')); };
+  const srv = parseIp('10.2.2.80'), req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n';
+  const open = (st, cid) => transact(st, 'pc', { proto: 'tcp', dst: srv, dport: 80, keep: cid });
+  {
+    const s = fresh('l176');
+    setCapture(s, 'pc', true);
+    const a = open(s, 'c9'), rsp = 'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 4001\r\n\r\n' + 'x'.repeat(4000) + '\n';
+    const ex = httpExchange(s, 'pc', { cid: 'c9', to: a.responder, src: a.srcIp, sport: a.sport, dst: srv, dport: 80, clamp: a.clamp, req, rsp });
+    const cap = tcp(s, 'pc'), P = a.sport, info = cap.map(infoOf), td = dump(cap);
+    ok(a.ok && ex.ok && ex.sent === 27 && ex.got === 4082 && ex.closed && cap.length === 12 && J(info.slice(3)) === J(['GET / HTTP/1.1',
+      `80 → ${P} [ACK] Seq=1 Ack=28 Win=65152 Len=1448 [TCP segment of a reassembled PDU]`, `80 → ${P} [ACK] Seq=1449 Ack=28 Win=65152 Len=1448 [TCP segment of a reassembled PDU]`,
+      `${P} → 80 [ACK] Seq=28 Ack=2897 Win=64256 Len=0`, 'HTTP/1.1 200 OK  (text/html)', `${P} → 80 [ACK] Seq=28 Ack=4083 Win=64256 Len=0`,
+      `${P} → 80 [FIN, ACK] Seq=28 Ack=4083 Win=64256 Len=0`, `80 → ${P} [FIN, ACK] Seq=4083 Ack=29 Win=65152 Len=0`, `${P} → 80 [ACK] Seq=29 Ack=4084 Win=64256 Len=0`]),
+    '要求一個區段（PSH）；4082 個位元組的回應切成 1448 + 1448 + 1186（前兩個只有 ACK、Wireshark 標 [TCP segment of a reassembled PDU]，最後一個組回 HTTP/1.1 200 OK (text/html)）；用戶端每兩個區段回一個 ACK；FIN 接在資料後面');
+    ok(/Flags \[P\.\], seq 1:28, ack 1, .*length 27: HTTP: GET \/ HTTP\/1\.1$/.test(td[3]) && /Flags \[\.\], seq 1:1449, ack 28, .*length 1448: HTTP: HTTP\/1\.1 200 OK$/.test(td[4])
+      && /Flags \[\.\], seq 1449:2897, ack 28, .*length 1448: HTTP$/.test(td[5]) && /Flags \[P\.\], seq 2897:4083, ack 28, .*length 1186: HTTP$/.test(td[7]) && /Flags \[F\.\], seq 28, ack 4083,/.test(td[9]),
+    'tcpdump：要求印第一行、回應的第一個區段印狀態列；接下來的區段不是要求也不是回應，只印 HTTP（txtproto_print 一定印協定的名稱）；PSH 只在最後一個');
+  }
+  {
+    const s = fresh('l176');
+    setCapture(s, 'pc', true);
+    const a = open(s, 'c8'), at = { to: a.responder, src: a.srcIp, sport: a.sport, dst: srv, dport: 80 };
+    const one = httpExchange(s, 'pc', { cid: 'c8', ...at, req, rsp: 'HTTP/1.1 301 Moved Permanently\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n', open: true });
+    const two = httpExchange(s, 'pc', { cid: 'c8', ...at, req, rsp: 'HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html></html>\n', open: true, at: { sent: one.sent, got: one.got } });
+    const info = tcp(s, 'pc').map(infoOf), P = a.sport;
+    ok(one.ok && !one.closed && two.ok && two.closed && one.sent === 27 && one.got === 69 && two.sent === 54 && two.got === 69 + 84
+      && J(info.slice(3, 9)) === J(['GET / HTTP/1.1', 'HTTP/1.1 301 Moved Permanently', `${P} → 80 [ACK] Seq=28 Ack=70 Win=64256 Len=0`, 'GET / HTTP/1.1', 'HTTP/1.1 403 Forbidden  (text/html)', `${P} → 80 [ACK] Seq=55 Ack=154 Win=64256 Len=0`])
+      && tcp(s, 'pc')[6].seq === 28 && tcp(s, 'pc')[6].ackno === 70 && J(info.slice(-3)) === J([`80 → ${P} [FIN, ACK] Seq=154 Ack=55 Win=65152 Len=0`,
+        `${P} → 80 [FIN, ACK] Seq=55 Ack=155 Win=64256 Len=0`, `80 → ${P} [ACK] Seq=155 Ack=56 Win=65152 Len=0`]),
+    '同一條連線送第二個要求（wget 的 Reusing existing connection）：序號接著前一次；回應說 Connection: close，伺服器先送 FIN');
+  }
+  {
+    const s = LEVELS.find((l) => l.id === 'l76').setup(); settle(s);
+    const dst = parseIp('10.1.20.10');
+    const go = (n, cid) => { const a = transact(s, 'pc', { proto: 'tcp', dst, dport: 443, keep: cid }); return httpExchange(s, 'pc', { cid, to: a.responder, src: a.srcIp, sport: a.sport, dst, dport: 443, clamp: a.clamp, req, rsp: 'HTTP/1.1 200 OK\r\n\r\n' + 'a'.repeat(n) }); };
+    const small = go(300, 'c1'), big = go(3000, 'c2');
+    ok(small.ok && !big.ok && big.phase === 'data' && /PMTUD 黑洞/.test(big.reason), 'PMTUD 黑洞：比一個區段小的回應過得去，大的（第一個裝滿的區段設了 DF）卡在資料階段');
+  }
+  {
+    const s = fresh('l35'), d6 = globalIp6(s.devices.pc2);
+    setCapture(s, 'pc1', true);
+    const a = transact6(s, 'pc1', d6, { proto: 'tcp', dport: 5201, keep: 'c7' });
+    const e = httpExchange(s, 'pc1', { cid: 'c7', to: a.responder, src: a.srcIp, sport: a.sport, dst: d6, dport: 5201, mss6: a.mss6, req: 'GET / HTTP/1.1\r\nHost: [x]\r\n\r\n', rsp: 'HTTP/1.1 200 OK\r\n\r\n' + 'z'.repeat(2000) });
+    const info = tcp(s, 'pc1').map(infoOf), b = frameBytes(tcp(s, 'pc1')[3]);
+    ok(a.ok && e.ok && e.got === 2019 && info.length === 10 && / \[ACK\] Seq=1 Ack=30 Win=64256 Len=1428$/.test(info[4]) && / \[PSH, ACK\] Seq=1429 Ack=30 Win=64256 Len=591$/.test(info[5])
+      && String.fromCharCode(...b.slice(14 + 40 + 32, 14 + 40 + 32 + 14)) === 'GET / HTTP/1.1',
+    'IPv6：一樣的要求與回應（MSS 1440 的區段裝 1428 個位元組）；封包裡是真的文字（以前的 IPv6 TCP 資料是填充的字母）');
+  }
+  const U = parseUrl('http://www.corp.local:8080/a?b=1');
+  ok(wgetRequest({ headers: [] }, parseUrl('http://www.corp.local/'), 'GET') === 'GET / HTTP/1.1\r\nUser-Agent: Wget/1.21.4\r\nAccept: */*\r\nAccept-Encoding: identity\r\nHost: www.corp.local\r\nConnection: Keep-Alive\r\n\r\n'
+    && wgetRequest({ headers: ['Accept: text/html', 'X-A: 1'], ua: '', postData: 'k=v' }, U, 'POST') === 'POST /a?b=1 HTTP/1.1\r\nAccept: text/html\r\nAccept-Encoding: identity\r\nHost: www.corp.local:8080\r\nConnection: Keep-Alive\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\nX-A: 1\r\n\r\nk=v'
+    && httpText({ code: 200, reason: 'OK', headers: [['Content-Length', '3']], body: ['ab'] }, 'GET') === 'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab\n' && httpText({ code: 200, reason: 'OK', headers: [], body: ['ab'] }, 'HEAD') === 'HTTP/1.1 200 OK\r\n\r\n',
+  'wget 1.21.4 的要求：User-Agent、Accept、Accept-Encoding: identity、Host（不是 80 才帶埠）、Connection: Keep-Alive；--header 名稱一樣的換掉、其他的接在最後；-U "" 不送；回應的文字（HEAD 沒有本體）');
+  const tdTxt = (t, v = 0, port = 80, cut) => {
+    const S = T.tdSession(T.tdArgs(v ? ['-nv'] : ['-n']).o, {});
+    const f = { smac: 'aa:bb:cc:00:00:01', dmac: 'aa:bb:cc:00:00:02', src: srv, dst: srv + 1, sport: 40000, dport: port, ttl: 64, proto: 'tcp', ack: true, data: { kind: 'http', text: t, off: 0 } };
+    const L = T.tdFormat(S, { b: frameBytes({ ...f, no: 1, len: frameLen(f) }), unix: 0, cap: cut }).slice(v ? 1 : 0);
+    return [L[0].replace(/^.*?length \d+/, ''), ...L.slice(1)].join('\n');
+  };
+  ok(tdTxt('PATCH / HTTP/1.1\r\n\r\n') === ': HTTP' && tdTxt('propfind / HTTP/1.1\r\n\r\n') === ': HTTP: propfind / HTTP/1.1' && tdTxt('GET /x HTTP/1.1') === ': HTTP: GET /x HTTP/1.1 [|http]'
+    && tdTxt('GET / HTTP/1.1\r\nA: b\r\n\r\n', 1) === ': HTTP, length: 24\n\tGET / HTTP/1.1\n\tA: b\n\t' && tdTxt('230 Login successful.\r\n', 0, 21) === ': FTP: 230 Login successful.'
+    && tdTxt('anything here\r\n', 0, 21) === ': FTP: anything here' && tdTxt('GET / HTTP/1.1\r\n', 0, 3128) === '' && tdTxt('GET / HTTP/1.1\r\nHost: abc\r\n\r\n', 0, 80, 66 + 20) === ': HTTP: GET / HTTP/1.1' && tdTxt('GET / HTTP/1.1\r\nHost: abc\r\n\r\n', 1, 80, 66 + 20) === ': HTTP, length: 29\n\tGET / HTTP/1.1 [|http]',
+  'tcpdump 的文字協定：httpcmds 有 WebDAV 的方法、沒有 PATCH（只印 HTTP），大小寫不拘；沒有行尾印 [|http]；-v 印每一行；FTP 每個內容都印；只有 80 / 8080 當 HTTP（3128 照一般的 TCP）；-s 截掉的部分不影響第一行，-v 的時候截在一行的中間，那一行不印（print_txt_line 要看到行尾才印），直接接 [|http]');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

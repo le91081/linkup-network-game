@@ -33,7 +33,9 @@ export const PING6_ERR = {
  *   outstanding -O（送下一個之前，上一個還沒有回覆就印 no answer yet for icmp_seq=N；-q 也照印）
  */
 export function pingStart(state, devId, spec) {
-  return { dev: devId, ...spec, size: spec.size ?? 56, every: Math.max(0.002, spec.every || 1), linger: spec.linger ?? 10, t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null, nq: null, pipe: -1, lingerAt: null, replied: {} };
+  // 識別碼：Ubuntu 的 ping 用 ICMP 的 datagram socket，核心配給它一個號碼（像埠號一樣，每一次不一樣）
+  const icmpId = (Math.imul(((state.clock || 0) * 1000) | 0, 2654435761) ^ String(devId).length * 40503) & 0xffff || 1;
+  return { dev: devId, icmpId, ...spec, size: spec.size ?? 56, every: Math.max(0.002, spec.every || 1), linger: spec.linger ?? 10, t0: state.clock || 0, sent: 0, got: 0, errs: 0, rtts: [], why: null, nq: null, pipe: -1, lingerAt: null, replied: {} };
 }
 
 export { NEIGH_FAIL };
@@ -113,7 +115,15 @@ export function pingStep(state, job) {
   // -O：送這一個之前，上一個還沒有收到回覆（錯誤訊息不算回覆）。iputils 在這裡沒有看 -q，所以 -q 也照印
   if (job.outstanding && n > 1 && !job.replied[n - 1]) lines.push({ t: `${job.stamp ? stampOf(state, job, ts) : ''}no answer yet for icmp_seq=${n - 1}` });
   // IPv6：資料前面是 40 位元組的 IPv6 標頭與 8 位元組的 ICMPv6 標頭
-  const res = v6 ? transact6(state, job.dev, job.dst, { seq: n, ...(job.size !== 56 || job.df ? { size: job.size + 48 } : {}), ...(job.df ? { df: true } : {}), ...(job.ttl ? { hl: job.ttl } : {}) }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, ...(job.df ? { df: true } : {}), ...(job.ttl ? { ttl: job.ttl } : {}) });
+  // 一輪補送好幾個（-i 0.2、時間一次跳很多秒）：時鐘暫時撥回這一個該送的那一刻，擷取（Wireshark、tcpdump）裡的時間與封包裡的時間戳記才對
+  const now = state.clock || 0, past = ts < now - 1e-9, keep = state.dyn.replay;
+  if (past) { state.clock = ts; state.dyn.replay = {}; }
+  let res;
+  try {
+    res = v6 ? transact6(state, job.dev, job.dst, { seq: n, ...(job.size !== 56 || job.df ? { size: job.size + 48 } : {}), ...(job.df ? { df: true } : {}), ...(job.ttl ? { hl: job.ttl } : {}) }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, icmpId: job.icmpId, icmpSeq: n & 0xffff, ...(job.df ? { df: true } : {}), ...(job.ttl ? { ttl: job.ttl } : {}) });
+  } finally {
+    if (past) { state.clock = now; if (keep) state.dyn.replay = keep; else delete state.dyn.replay; }
+  }
   const addr = v6 ? fmtIp6(job.dst) : fmtIp(job.dst);
   let mine = null;
   if (!v6) { const out = lookupRoute(d, job.dst); mine = out && out.iface && out.iface.rt ? out.iface.rt.ip : null; }
@@ -151,12 +161,12 @@ export function pingStep(state, job) {
       for (const k of job.nq.seqs) {
         const wait = (ts - sendAt(job, k)) * 1000 + ms;
         job.got++; job.rtts.push(wait); ack(job, k, n); job.replied[k] = true;
-        put(`${job.size + 8} bytes from ${from}: icmp_seq=${k} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length} time=${linuxMs(wait)} ms`, 'ok', ts + ms / 1000);
+        put(`${job.size + 8} bytes from ${from}: icmp_seq=${k} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length}${timed(job, wait)}`, 'ok', ts + ms / 1000);
       }
       job.nq = null;
     }
     job.got++; job.rtts.push(ms); ack(job, n, n); job.replied[n] = true;
-    put(`${job.size + 8} bytes from ${from}: icmp_seq=${n} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length} time=${linuxMs(ms)} ms`, 'ok', ts + ms / 1000);
+    put(`${job.size + 8} bytes from ${from}: icmp_seq=${n} ttl=${v6 ? 64 - res.l3.length : res.rttl ?? 64 - res.l3.length}${timed(job, ms)}`, 'ok', ts + ms / 1000);
   } else if (v6) {
     // 路上的路由器回了 ICMPv6 錯誤（來源是那台路由器）；同一個網段上問不到鄰居的話是自己的核心回報的（來源是自己的位址）
     const u = res.unr;
@@ -188,6 +198,12 @@ export function pingStep(state, job) {
   return { res, lines };
 }
 
+/**
+ * 回覆的時間：資料至少要放得下一個 struct timeval（16 個位元組）才量得出來（iputils 的 timing）——
+ * ping -s 8 的回覆只有「16 bytes from …: icmp_seq=1 ttl=64」，最後也沒有 rtt 那一行
+ */
+const timed = (job, ms) => (job.size >= 16 ? ` time=${linuxMs(ms)} ms` : '');
+
 /** 結束時的統計（Ctrl-C 或送完了） */
 export function pingEnd(job) {
   const { sent, got, errs, rtts } = job, lines = [{ t: '' }];
@@ -197,7 +213,7 @@ export function pingEnd(job) {
   lines.push({ t: `${sent} packets transmitted, ${got} received, ${errs ? `+${errs} errors, ` : ''}${loss}% packet loss, time ${Math.round(Math.max(0, sent - 1) * job.every * 1001) + 2}ms`, c: got === sent ? '' : 'bad' });
   // 第二行：rtt（有收到回覆才有）、pipe（同時在路上的封包超過一個才印），兩個都沒有就是一行空白
   const more = [];
-  if (rtts.length) {
+  if (rtts.length && job.size >= 16) {
     const avg = rtts.reduce((a, b) => a + b, 0) / rtts.length;
     const mdev = Math.sqrt(rtts.reduce((a, b) => a + (b - avg) ** 2, 0) / rtts.length);
     more.push(`rtt min/avg/max/mdev = ${[Math.min(...rtts), avg, Math.max(...rtts), mdev].map((v) => v.toFixed(3)).join('/')} ms`);
