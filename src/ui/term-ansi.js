@@ -129,7 +129,8 @@ export function ttySpans(text, st) {
     const full = s.codePointAt(k), c2 = String.fromCodePoint(full);
     if (c2.length === 2) k++;
     const w = charWidth(full);
-    if (w === 0) { if (col > 0 && row[col - 1]) row[col - 1] = { ...row[col - 1], ch: row[col - 1].ch + c2 }; continue; }
+    // 不佔寬度的（組合字元、VS16 的 U+FE0F）接在前一個字後面；前一個是全形字的話，接在它本身那一格（不是後半格）
+    if (w === 0) { const b = col > 1 && row[col - 1] && row[col - 1].cont ? col - 2 : col - 1; if (b >= 0 && row[b]) row[b] = { ...row[b], ch: row[b].ch + c2 }; continue; }
     put(c2, w);
   }
   const spans = [];

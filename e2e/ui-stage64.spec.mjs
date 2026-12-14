@@ -3338,3 +3338,54 @@ test('ps / uptime / free / w / who（procps-ng 4.0.4、coreutils 9.4）：ps 是
   await expect(lines.filter({ hasText: /^130$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'ps')).toEqual([]);
 });
+
+test('lsb_release 與 hostnamectl（systemd 255）：hostnamectl 的表格（直立式的 PowerEdge 照 DMI 的 chassis type 算 desktop、韌體的日期與年紀）；一般帳號改名稱被 polkit 擋下；sudo hostnamectl hostname 改 /etc/hostname 與核心的名稱，提示字元要重新開機才變，/etc/hosts 沒有跟著改所以 sudo 抱怨；/etc/machine-info、/sys/class/dmi/id', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  await pick(page, 'srv', '終端機');
+  // lsb-release-minimal 只要輸出是終端機就在 stderr 印 No LSB modules（-cs 也印）；接到管線或 $( ) 裡就沒有
+  await typeCmd(page, 'clear', 'lsb_release -a', 'lsb_release -cs', 'echo "[$(lsb_release -cs)]"');
+  await expect(lines.filter({ hasText: /^No LSB modules are available\.$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^\[noble\]$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Description:\s+Ubuntu 24\.04\.1 LTS$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^noble$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'hostnamectl | cat');
+  await expect(lines.filter({ hasText: /^ Static hostname: srv$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +Chassis: desktop 🖥️$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +Machine ID: [0-9a-f]{32}$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +Kernel: Linux 6\.8\.0-45-generic$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +Hardware Model: PowerEdge T150$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +Firmware Age: \d+y( \d+month)?( \d+w)?( \d+d)?$/ })).toHaveCount(1);
+  const mid = (await lines.filter({ hasText: /Machine ID:/ }).innerText()).trim().split(' ').at(-1);
+  await typeCmd(page, 'clear', 'cat /etc/machine-id', 'hostnamectl set-hostname files01');
+  await expect(lines.filter({ hasText: new RegExp(`^${mid}$`) })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Could not set static hostname: Interactive authentication required\.$/ })).toHaveCount(1);
+  await expect(out(page)).toContainText('前面加 sudo');
+  // root 改：/etc/hostname 與核心的名稱馬上換；提示字元的名稱是 bash 登入時讀的
+  await typeCmd(page, 'clear', 'sudo hostnamectl hostname "Files 01"', 'hostname', 'cat /etc/hostname', 'hostnamectl --pretty', 'cat /etc/machine-info');
+  await expect(lines.filter({ hasText: /^Files01$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^Files 01$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^PRETTY_HOSTNAME="Files 01"$/ })).toHaveCount(1);
+  await expect(page.locator('#panel .prompt')).toContainText('user@srv:~$');
+  await typeCmd(page, 'clear', 'echo "h=$HOSTNAME"', 'sudo true');
+  await expect(lines.filter({ hasText: /^h=srv$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^sudo: unable to resolve host Files01: Temporary failure in name resolution$/ })).toHaveCount(1);
+  // 序號只有 root 讀得到
+  await typeCmd(page, 'clear', 'cat /sys/class/dmi/id/product_serial', 'sudo cat /sys/class/dmi/id/product_serial');
+  await expect(lines.filter({ hasText: /^cat: \/sys\/class\/dmi\/id\/product_serial: Permission denied$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^[0-9B-DF-HJ-NP-TV-Z]{7}$/ })).toHaveCount(1);
+  // 重新開機之後：提示字元是新的名稱，boot_id 換了，machine-id 一樣
+  await typeCmd(page, 'clear', 'cat /proc/sys/kernel/random/boot_id');
+  const boot1 = await lines.filter({ hasText: /^[0-9a-f-]{36}$/ }).innerText();
+  await page.evaluate(() => { window.linkup.togglePower('srv'); window.linkup.tick(2); window.linkup.togglePower('srv'); window.linkup.tick(200); });
+  await pick(page, 'srv', '終端機');
+  await expect(page.locator('#panel .prompt')).toContainText('user@Files01:~$');
+  await typeCmd(page, 'clear', 'cat /proc/sys/kernel/random/boot_id /etc/machine-id', 'hostnamectl hostname', 'echo "h=$HOSTNAME"');
+  await expect(lines.filter({ hasText: /^h=Files01$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^[0-9a-f-]{36}$/ })).not.toHaveText(boot1);
+  await expect(lines.filter({ hasText: new RegExp(`^${mid}$`) })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Files01$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'hostnamectl')).toEqual([]);
+});

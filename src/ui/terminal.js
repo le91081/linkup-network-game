@@ -30,6 +30,8 @@ import { allocPid } from '../engine/procs.js';
 import { loadAvg, loadText, meminfoLines, memInfo, procTable } from '../engine/proctab.js';
 import { psCmd } from './term-ps.js';
 import { PROCPS_PROGS, procpsRun } from './term-procps.js';
+import { hostnamectlCmd, LSB_RELEASE, lsbRelease } from './term-sysinfo.js';
+import { bootIdOf, dmiOf, machineIdOf, uuidDashed } from '../engine/dmi.js';
 import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu } from '../engine/sim6.js';
@@ -142,8 +144,15 @@ export function buildTerminal(ctx, body) {
   // 電腦與伺服器都是 Linux：提示字元是「使用者@主機名稱:~$」
   const HOST = dev.git ? 'backup' : dev.name.replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || (dev.ansible ? 'ansible' : dev.id.replace(/[^\w-]+/g, '-').toLowerCase());
   const USER = dev.git || dev.ansible || dev.tf ? 'netops' : dev.docker ? 'admin' : 'user';
+  /** 這一次開機的時間（模擬的時鐘；關卡開始以來沒有重新開機過是 null） */
+  const bootT = () => { const c = (app.state.dyn && app.state.dyn.clk && app.state.dyn.clk[dev.id]) || {}; return c.boot ?? null; };
+  /** /etc/hostname：安裝時寫的是 HOST，hostnamectl 改了記在設備上（dev.sysHost.stat；null 是檔案被刪掉了） */
+  const sysH = () => (((app.state || {}).devices || {})[dev.id] || dev).sysHost;
+  const ETCHOST = () => { const s = sysH(); return s && s.stat !== undefined ? s.stat : HOST; };
+  /** 提示字元的主機名稱：bash 登入時讀的（這一次開機時的 /etc/hostname），之後改了要重新開機才看得到 */
+  const PHOST = () => { const s = sysH(), b = bootT(); if (!s || s.at == null) return HOST; return b != null && b > s.at ? s.stat || 'localhost' : s.bootName ?? HOST; };
   // cd 之後跟著變：user@pc:~/Documents$
-  const PS = () => (dev.git ? 'netops@backup:~/network-configs$' : `${USER}@${HOST}:${xfer.where()}$`);
+  const PS = () => (dev.git ? 'netops@backup:~/network-configs$' : `${USER}@${PHOST()}:${xfer.where()}$`);
   const logs = (app.termLog[dev.id] ||= [{ t: `${dev.name} 終端機 — 輸入 help 查看指令`, c: 'dim' }]);
   const hist = (app.termHist[dev.id] ||= []);
   let hi = hist.length;
@@ -608,7 +617,13 @@ export function buildTerminal(ctx, body) {
 
   /** bash 的變數：$HOME、$USER、$HOSTNAME、$PWD、$SHELL（$? 這類沒有做） */
   /** 這台電腦的 bash 變數（ui/term-env.js）：登入就有的環境變數、HOSTNAME，與 X=1、export 設的 */
-  const bashOf = () => shellOf(app, dev, { user: USER, host: HOST, ...rdmaShell(dev) });
+  // bash 自己的 $HOSTNAME 是登入時 gethostname() 拿到的：改了主機名稱、重新開機再登入之後才是新的（自己指定過的就不動）
+  const bashOf = () => {
+    const sh = shellOf(app, dev, { user: USER, host: HOST, ...rdmaShell(dev) }), now = PHOST();
+    if (sh.loginHost === undefined) sh.loginHost = sh.vars.HOSTNAME;
+    if (sh.loginHost !== now) { if (sh.vars.HOSTNAME === sh.loginHost) sh.vars.HOSTNAME = now; sh.loginHost = now; }
+    return sh;
+  };
   const pwd = () => { const rel = xfer.cwd(); return `/home/${USER}${rel ? '/' + rel : ''}`; };
   /** 指令替換的結果（這一行用到的）：$( … ) 換成 ${__csN}，展開的規則跟變數一樣（引號外面照空白切開、引號裡原樣） */
   const csVars = {};
@@ -653,15 +668,24 @@ export function buildTerminal(ctx, body) {
   });
   /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc 底下這幾個系統檔（/etc/shadow、/etc/gshadow 是 root:shadow 640：一般使用者 Permission denied） */
   const readFile = (name) => (/^\/etc\/g?shadow$/.test(name) ? (asRoot ? { lines: [] } : { err: 'Permission denied' })
+    : ROOT_FILE.test(name) ? (asRoot ? { lines: sysLines(name).map((l) => l.t) } : { err: 'Permission denied' })
     : SYS_FILE.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
   let asRoot = false; // 這個指令是不是 sudo（讀 /etc/shadow 用的）
-  /** 核心的主機名稱：一開始是 /etc/hostname 的，sudo hostname 新名稱 改的是這個（重新整理頁面就像重新開機，回到 /etc/hostname 的） */
+  /**
+   * 核心的主機名稱：開機時 systemd 照 /etc/hostname 設（沒有這個檔是 localhost）；sudo hostname 新名稱、hostnamectl 改的是這個，
+   * 記著是哪一次開機改的，重新開機（或重新整理頁面）就回到 /etc/hostname 的
+   */
   const kernKey = () => `${app.level ? app.level.id : ''}|${dev.id}`;
-  const KHOST = () => ((app.kernHost ||= {})[kernKey()] ?? HOST);
+  const KHOST = () => { const k = (app.kernHost ||= {})[kernKey()]; return k && k.boot === bootT() ? k.name : ETCHOST() || 'localhost'; };
+  const setKHost = (name) => { (app.kernHost ||= {})[kernKey()] = { name, boot: bootT() }; };
   // environ：程式看得到的環境變數（export 的，加上這個指令前面的 X=1）
   const pipeEnv = (over) => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a), environ: envOf(bashOf(), pwd(), over) });
   /** cat、grep 讀得到的系統檔 */
-  const SYS_FILE = /^\/etc\/(resolv\.conf|os-release|hostname|hosts|passwd|group)$|^\/proc\/(uptime|loadavg|meminfo|swaps|sys\/kernel\/pid_max)$/;
+  const SYS_RE = /^\/etc\/(resolv\.conf|os-release|lsb-release|hostname|hosts|passwd|group|machine-id|machine-info)$|^\/proc\/(uptime|loadavg|meminfo|swaps|sys\/kernel\/(pid_max|hostname|random\/boot_id))$|^\/sys\/class\/dmi\/id\/(sys_vendor|product_name|product_version|product_family|bios_vendor|bios_version|bios_date|chassis_type|chassis_vendor|board_vendor|board_name)$/;
+  /** 只有 root 讀得到的（/sys/class/dmi/id 的序號與 UUID 是 0400） */
+  const ROOT_FILE = /^\/sys\/class\/dmi\/id\/(product_serial|product_uuid|board_serial|chassis_serial)$/;
+  // /etc/hostname 被 hostnamectl 刪掉、/etc/machine-info 還沒有建（沒有設過 pretty 名稱、chassis 這些）的時候就是沒有這個檔
+  const SYS_FILE = { test: (p) => SYS_RE.test(p) && !(p === '/etc/hostname' && !ETCHOST()) && !(p === '/etc/machine-info' && !machineInfoLines().length) };
   const KEYBOARD = (w) => (w[0] === 'tr' ? `  ↳ tr 只讀「標準輸入」（不能給檔名）—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：接在管線後面（echo hello | ${w.join(' ')}），或用 < 檔名`
     : `  ↳ ${w[0]} 沒有給檔名：它讀的是「標準輸入」—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：給它檔名，或接在管線後面，例如 ip addr | ${w.join(' ')}`);
 
@@ -1416,7 +1440,7 @@ export function buildTerminal(ctx, body) {
       const kc = (app.kernNis ||= {});
       const ctx = { user: USER, docker: !!dev.docker, root: sudo, dev, host: KHOST(), etcHost: HOST, nis: kc[kernKey()] ?? null, addrs: [...v4s, ...v6s], has4: v4s.length > 0, has6: hasGlobal6(st(), dev),
         dns: dnsQ, ptr: ptrQ, readFile: (p) => { const x = readFile(p); return x.err ? null : x.lines; },
-        setHost: (n) => { app.kernHost[kernKey()] = n; }, setNis: (n) => { kc[kernKey()] = n; } };
+        setHost: (n) => setKHost(n), setNis: (n) => { kc[kernKey()] = n; } };
       const r = c === 'getent' ? getentCmd(words, ctx) : hostnameCmd(c, words, ctx);
       for (const l of r.lines) print(l.t, l.h ? 'hint' : l.e ? 'bad stderr' : 'pre stdout');
       if (traced) app.showTrace(`${dev.name}> ${line}`, logs, hops, traced);
@@ -1469,6 +1493,7 @@ export function buildTerminal(ctx, body) {
     // ss（iproute2 6.1.0：ui/term-ss.js）
     else if (c === 'ss') ssCmd(sudo, line);
     // procps-ng 4.0.4 的 ps、uptime、free、w 與 coreutils 9.4 的 who、users（ui/term-ps.js、ui/term-procps.js）
+    else if (c === 'lsb_release' || c === 'hostnamectl') sysinfoCmd(c, sudo, line, envOf(bashOf(), pwd(), cmdEnv));
     else if (c === 'ps' || PROCPS_PROGS.has(c)) { if ((await procpsCmd(c, sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
     // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat
     else if (isKernLine(c, args)) kernCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
@@ -2750,18 +2775,65 @@ export function buildTerminal(ctx, body) {
    * sudo 一開始會用 getaddrinfo 查自己的主機名稱：sudo hostname 改了名稱、/etc/hosts 又沒有這個名稱，DNS 也查不到的話，
    * 每一次 sudo 都先印這一行（指令還是照樣執行）—— Ubuntu 上改了主機名稱忘了改 /etc/hosts 最常看到的訊息
    */
+  /**
+   * /etc/machine-info（hostnamectl 寫的）：env-file.c 的 write_env_var —— 有空白或 shell 的特殊字元就加雙引號（裡面的 " \\ ` $ 前面加反斜線）
+   */
+  function machineInfoLines() {
+    const info = (sysH() || {}).info || {};
+    // eslint-disable-next-line no-control-regex
+    return Object.entries(info).map(([k, v]) => (/[\s"\\`$*?[\]'()<>|&;!]|[\x00-\x1f\x7f]/.test(v) ? `${k}="${v.replace(/["\\`$]/g, '\\$&')}"` : `${k}=${v}`));
+  }
+  /**
+   * lsb_release 與 hostnamectl（ui/term-sysinfo.js）：hostnamectl 改的 /etc/hostname、/etc/machine-info 記在設備上，核心的主機名稱記到這一次開機為止
+   */
+  function sysinfoCmd(c, sudo, line, env) {
+    const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), tty = !piped();
+    allocPid(st(), dev.id, 1);
+    if (c === 'lsb_release') {
+      const r = lsbRelease(words, { tty });
+      for (const l of r.err) print(l, r.code ? 'bad stderr' : 'pre stderr');
+      for (const l of r.out) print(l, 'pre stdout');
+      setCode(r.code);
+      return;
+    }
+    const d = st().devices[dev.id] || dev, sh = d.sysHost || {};
+    const hc = { root: sudo, tty, cols: cols(), env, now: deviceTime(st(), d).ms, kern: KHOST(), stat: ETCHOST(), info: sh.info || {}, dmi: dmiOf(d), machineId: machineIdOf(d), bootId: bootIdOf(st(), d), kernel: KERNEL };
+    const r = hostnamectlCmd(words, hc);
+    for (const l of r.out) print(l, 'pre stdout');
+    for (const l of r.err) print(l, /^Hint: /.test(l) ? 'pre stderr' : 'bad stderr');
+    setCode(r.code);
+    if (r.cut && !app.hostctlCutTold && (app.hostctlCutTold = true))
+      print(`  ↳ 畫面只有 ${r.cut} 個字寬：systemd 的表格照終端機的寬度把放不下的值從後面截掉（…），真的終端機也一樣。看完整的：hostnamectl | cat`, 'hint');
+    if (r.remote) print('  ↳ 這個模擬的 hostnamectl 沒有 -H（用 SSH 問別台）與 -M（容器）：到那一台的終端機直接執行 hostnamectl', 'hint');
+    if (r.err.some((l) => l.endsWith('Interactive authentication required.')) && !app.polkitTold && (app.polkitTold = true))
+      print('  ↳ 改主機名稱要 root 權限（polkit 的 org.freedesktop.hostname1）：前面加 sudo', 'hint');
+    if (r.set) {
+      const now = st().clock || 0, b = bootT(), next = { ...sh };
+      if (r.set.stat !== ETCHOST()) {
+        // 這一次開機第一次改：記下開機時的名稱（提示字元還是用它）
+        if (!(sh.at != null && (b == null || sh.at > b))) next.bootName = ETCHOST() || 'localhost';
+        next.stat = r.set.stat; next.at = now;
+      }
+      if (Object.keys(r.set.info).length) next.info = r.set.info; else delete next.info;
+      d.sysHost = next;
+      if (r.set.kern !== KHOST()) setKHost(r.set.kern);
+      ctx.commit(false);
+      if (r.set.stat !== (sh.stat !== undefined ? sh.stat : HOST) && !app.hostctlTold && (app.hostctlTold = true))
+        print(`  ↳ /etc/hostname 與核心的主機名稱都改成 ${r.set.stat || 'localhost'} 了（hostname、uname -n 馬上看得到）；提示字元的 ${PHOST()} 是 bash 登入時讀的，重新開機之後才會變。/etc/hosts 沒有跟著改：127.0.1.1 還是 ${HOST}，之後 sudo 會說 unable to resolve host`, 'hint');
+    }
+  }
   function sudoHostWarn() {
     const h = KHOST(), lo = h.toLowerCase();
     if (lo === 'localhost' || hostsLines(HOST).some((l) => !l.startsWith('#') && l.split(/\s+/).slice(1).some((n) => n.toLowerCase() === lo))) return;
     const r = resolveName(st(), dev.id, h, 0, {});
     if (r.ok) return;
     print(`sudo: unable to resolve host ${h}: ${eaiAgain(r) ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad stderr');
-    if (!app.sudoHostTold) { app.sudoHostTold = true; print(`  ↳ /etc/hosts 只有 127.0.1.1 ${HOST}：改了主機名稱要一起改 /etc/hosts（或改回來：sudo hostname ${HOST}）`, 'hint'); }
+    if (!app.sudoHostTold) { app.sudoHostTold = true; print(`  ↳ /etc/hosts 只有 127.0.1.1 ${HOST}：改了主機名稱要一起改 /etc/hosts（或改回來：${ETCHOST() === HOST ? 'sudo hostname' : 'sudo hostnamectl hostname'} ${HOST}）`, 'hint'); }
   }
   /** cat / head / tail 的檔案都是 /etc 底下的這幾個系統檔（head -n 5 的 5 不算檔名） */
   function sysOnly(args) {
     const ps = args.filter((a, k) => !(a.startsWith('-') && a.length > 1) && !/^-n$|^-c$/.test(args[k - 1] || ''));
-    return ps.length > 0 && ps.every((p) => SYS_FILE.test(p) || /^\/etc\/g?shadow$/.test(p));
+    return ps.length > 0 && ps.every((p) => SYS_FILE.test(p) || ROOT_FILE.test(p) || /^\/etc\/g?shadow$/.test(p));
   }
   /**
    * /proc 裡跟 free、uptime、w 同一份數字的檔案（procps 就是讀這幾個）：
@@ -2786,7 +2858,19 @@ export function buildTerminal(ctx, body) {
   /** 這幾個系統檔案的內容（管線裡的 grep 也讀得到） */
   function sysLines(path) {
     const pre = (t) => ({ t, c: 'pre' });
-    if (path === '/etc/hostname') return [pre(HOST)];
+    if (path === '/etc/hostname') return [pre(ETCHOST())];
+    if (path === '/proc/sys/kernel/hostname') return [pre(KHOST())];
+    if (path === '/etc/lsb-release') return LSB_RELEASE.map(pre);
+    // systemd-machine-id-setup 在安裝時寫的；boot_id 每次開機核心重新產生（有連字號的 UUID）
+    if (path === '/etc/machine-id') return [pre(machineIdOf(dev))];
+    if (path === '/proc/sys/kernel/random/boot_id') return [pre(uuidDashed(bootIdOf(st(), dev)))];
+    if (path === '/etc/machine-info') return machineInfoLines().map(pre);
+    if (path.startsWith('/sys/class/dmi/id/')) {
+      const d = dmiOf(dev), k = path.slice(18);
+      const v = { sys_vendor: d.sysVendor, product_name: d.productName, product_version: d.productVersion, product_family: d.model, bios_vendor: d.biosVendor, bios_version: d.biosVersion, bios_date: d.biosDate,
+        chassis_type: String(d.chassisType), chassis_vendor: d.sysVendor, board_vendor: d.sysVendor, board_name: d.productName, product_serial: d.serial, product_uuid: d.uuid, board_serial: d.serial, chassis_serial: d.serial }[k];
+      return [pre(v ?? '')];
+    }
     if (path.startsWith('/proc/')) return procLines(path).map(pre);
     // base-files 13ubuntu10 的 /usr/lib/os-release（/etc/os-release 連到它）
     if (path === '/etc/os-release') return ['PRETTY_NAME="Ubuntu 24.04.1 LTS"', 'NAME="Ubuntu"', 'VERSION_ID="24.04"', 'VERSION="24.04.1 LTS (Noble Numbat)"', 'VERSION_CODENAME=noble', 'ID=ubuntu', 'ID_LIKE=debian',

@@ -15977,5 +15977,55 @@ console.log('\nps / uptime / free / w / who（procps-ng 4.0.4、coreutils 9.4：
     'w：登入的每個 session 一列（PCPU 是 ?：w 自己還沒用到一個 tick）；who 照 utmp（開機、run-level、tty1 的登入；mesg 是 -）、-q、users');
   }
 }
+console.log('\nlsb_release 與 hostnamectl（lsb-release 12.0、systemd 255：ui/term-sysinfo.js、engine/dmi.js）');
+{
+  const { lsbRelease, hostnamectlCmd, hostnameCleanup, hostnameValid, timespanDay } = await import('../src/ui/term-sysinfo.js');
+  const { dmiOf, chassisOf, machineIdOf, bootIdOf } = await import('../src/engine/dmi.js');
+  const { KERNEL } = await import('../src/ui/term-id.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = (x) => JSON.stringify(x);
+  const W = (s) => s.split(' ').filter(Boolean);
+  const la = lsbRelease(W('-a'), { tty: true }), lp = lsbRelease(W('-a'), { tty: false }), cs = lsbRelease(W('-cs'), { tty: true }), bad = lsbRelease(W('-xa --foo'), { tty: true });
+  ok(J(la.out) === J(['Distributor ID:\tUbuntu', 'Description:\tUbuntu 24.04.1 LTS', 'Release:\t24.04', 'Codename:\tnoble']) && J(la.err) === J(['No LSB modules are available.']) && lp.err.length === 0
+    && J(cs.out) === J(['noble']) && J(lsbRelease(W('-sr'), { tty: true }).out) === J(['24.04']) && lsbRelease([], { tty: false }).out.length === 0
+    && bad.code === 2 && J(bad.err) === J(["lsb_release: invalid option -- 'x'", "lsb_release: unrecognized option '--foo'"]) && lsbRelease(W('-h'), {}).out[0] === 'Usage: lsb_release [options]',
+  'lsb_release 照 lsb-release-minimal：ID 改成 Ubuntu、Description 是 PRETTY_NAME；No LSB modules 只在輸出到終端機時印到 stderr；每個錯的選項都印一行、結束狀態 2');
+  const dev = (model, id = 'srv') => ({ id, model, name: id });
+  const ctx = (model, o = {}) => ({ root: false, tty: false, cols: 80, env: { TERM: 'xterm-256color' }, now: Date.UTC(2026, 0, 5, 1), kern: 'srv', stat: 'srv', info: {}, dmi: dmiOf(dev(model)), machineId: machineIdOf(dev(model)), bootId: bootIdOf(null, dev(model)), kernel: KERNEL, ...o });
+  const H = (model, args, o) => hostnamectlCmd(W(args), ctx(model, o));
+  const r650 = H('rack1u', ''), vm = H('vm', ''), t150 = H('tower', '');
+  ok(J(r650.out.slice(0, 3)) === J([' Static hostname: srv', '       Icon name: computer-server', '         Chassis: server 🖳']) && /^      Machine ID: [0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/.test(r650.out[3])
+    && r650.out.includes('Operating System: Ubuntu 24.04.1 LTS') && r650.out.includes('          Kernel: Linux 6.8.0-45-generic') && r650.out.includes('    Architecture: x86-64')
+    && r650.out.includes(' Hardware Vendor: Dell Inc.') && r650.out.includes('  Hardware Model: PowerEdge R650') && r650.out.includes('   Firmware Date: Tue 2024-04-16') && r650.out.at(-1) === '    Firmware Age: 1y 8month 2w 6d'
+    && vm.out.includes('  Virtualization: vmware') && vm.out.includes('         Chassis: vm 🖴') && vm.out.includes('  Hardware Model: VMware20,1') && t150.out.includes('         Chassis: desktop 🖥️')
+    && H('laptop', '').out.includes('  Hardware Model: ThinkPad T14 Gen 3') && H('laptop', '').out.includes(' Hardware Vendor: Lenovo'),
+  'hostnamectl：機架式 (chassis_type 0x17) 照 ACPI 的 PM profile 是 server、VMware 的虛擬機器是 vm、直立式的 PowerEdge (Tower) 是 desktop；Lenovo 的型號是 product_version；韌體的日期與年紀（format_timespan 到天）');
+  const col = H('rack1u', '', { tty: true, cols: 40 }), unset = H('rack1u', '', { stat: null, kern: 'localhost' }), tr = H('rack1u', '', { kern: 'tmp' });
+  // eslint-disable-next-line no-control-regex
+  ok(col.out[0] === '\x1b[0;94m Static hostname:\x1b[0m srv' && col.out.some((l) => /Machine ID:\x1b\[0m [0-9a-f]{21}…$/.test(l)) && col.cut === 40 && /\x1b\]8;;https:\/\/www\.ubuntu\.com\/\x07Ubuntu 24\.04\.1 LTS\x1b\]8;;\x07$/.test(col.out.find((l) => l.includes('Operating System')))
+    && unset.out[0] === '   Static hostname: (unset)' && unset.out[1] === 'Transient hostname: localhost' && tr.out[1] === 'Transient hostname: tmp' && tr.out[0] === '   Static hostname: srv'
+    && H('vm', '', { now: Date.UTC(2026, 0, 5), tty: true, cols: 200 }).out.at(-1).includes('\x1b[0;1;38;5;185m2y 7month'),
+  '欄名靠右、亮藍色（終端機上），值照畫面寬度截掉（…）；Operating System 是 OSC 8 的超連結；沒有 /etc/hostname 是 (unset)、核心的名稱不一樣多一行 Transient hostname；韌體超過兩年是黃色');
+  const st1 = H('rack1u', 'set-hostname web01'), st2 = H('rack1u', 'set-hostname web01', { root: true }), st3 = H('rack1u', 'hostname srv');
+  const pretty = hostnamectlCmd(['hostname', 'My Web_01'], ctx('rack1u', { root: true }));
+  ok(J(st1.err) === J(['Could not set static hostname: Interactive authentication required.']) && st1.code === 1 && !st1.set && st2.code === 0 && J(st2.set) === J({ kern: 'web01', stat: 'web01', info: {} })
+    && J(st3.err) === J(['Could not set transient hostname: Interactive authentication required.'])
+    && J(pretty.set) === J({ kern: 'MyWeb01', stat: 'MyWeb01', info: { PRETTY_HOSTNAME: 'My Web_01' } }),
+  'set-hostname：一般帳號被 polkit 擋下（名稱一樣的 static 不用權限，但暫時名稱一定要問）；root 改 /etc/hostname 與核心的名稱；不合法的名稱當成 pretty、清乾淨的當 static');
+  const tq = H('rack1u', '--transient hostname tmp2', { root: true }), many = H('rack1u', '--static --pretty'), sug = H('rack1u', 'hostnam'), far = H('rack1u', 'xyzzyplugh');
+  ok(J(tq.err) === J(['Hint: static hostname is already set, so the specified transient hostname will not be used.']) && !tq.set && J(H('rack1u', 'hostname').out) === J(['srv'])
+    && J(H('rack1u', '--pretty').out) === J(['']) && J(many.err) === J(['Cannot query more than one name type at a time']) && J(sug.err) === J(["Unknown command verb 'hostnam', did you mean 'hostname'?"])
+    && J(far.err) === J(["Unknown command verb 'xyzzyplugh'."]) && J(H('rack1u', 'set-hostname').err) === J(['Too few arguments.']) && J(H('rack1u', 'status x').err) === J(['Too many arguments.'])
+    && J(H('rack1u', 'chassis nope', { root: true }).err) === J(["Could not set chassis: Invalid chassis 'nope'"]) && J(H('rack1u', 'chassis').out) === J(['server']) && J(H('rack1u', 'icon-name').out) === J(['computer-server'])
+    && J(H('rack1u', '--json=nope').err) === J(['Unknown argument to --json= switch: nope']) && J(H('rack1u', '-x').err) === J(["hostnamectl: invalid option -- 'x'"]),
+  '--transient 而 static 已經有了：Hint、核心的名稱不變；查詢一次只能一種；動詞打錯照開頭或編輯距離建議；chassis 只收那幾種；--json 與選項的錯誤');
+  const js = H('rack1u', '--json=pretty'), jr = H('rack1u', '--json=short', { root: true });
+  ok(js.out[0] === '{' && js.out[1] === '\t"Hostname" : "srv",' && js.out.includes('\t"HardwareSerial" : null,') && js.out.at(-2) === '\t"ProductUUID" : null' && js.out.includes('\t"FirmwareDate" : 1713225600000000,')
+    && /"HardwareSerial":"[0-9B-DF-HJ-NP-TV-Z]{7}"/.test(jr.out[0]) && /"ProductUUID":"4c4c4544[0-9a-f]{24}"/.test(jr.out[0]) && jr.out.length === 1,
+  '--json：hostnamed 的 Describe（pretty 是 tab 縮排與「 : 」），序號與 product UUID 只有 root 拿得到（Dell 的 UUID 開頭是 4c4c4544）');
+  ok(hostnameCleanup('-My..Web_01-') === 'My.Web01' && !hostnameValid('a_b') && !hostnameValid('-a') && !hostnameValid('a.') && hostnameValid('a.b.', true) && hostnameValid('x'.repeat(64)) && !hostnameValid('x'.repeat(65))
+    && timespanDay(86399) === '' && timespanDay(400 * 86400) === '1y 1month 4d' && timespanDay(9 * 86400 + 3600) === '1w 2d' && chassisOf({ chassisType: 0x17, pmProfile: 0 }) === null && machineIdOf(dev('pc')) === machineIdOf(dev('pc')) && bootIdOf({ dyn: { clk: { srv: { boot: 5 } } } }, dev('pc')) !== bootIdOf(null, dev('pc')),
+  'hostname_cleanup 與 hostname_is_valid（LDH、點與連字號的位置、64 個字）；format_timespan 到天；machine-id 固定、boot_id 每次開機不一樣');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
