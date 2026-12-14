@@ -15518,10 +15518,10 @@ console.log('\nuname、id、groups、whoami（coreutils 的 uname.c、id.c、gro
     && I.unameCmd(['-x'], {}).code === 1,
     'uname：沒有選項是 -s；欄位照固定的順序（-s -n -r -v -m -p -i -o）；Ubuntu 的 -p、-i 是 x86_64；getopt_long 的錯誤（不認得、多的參數、--h 有兩個可能、不帶參數的長選項）、結束狀態 1');
   const me = { user: 'user' }, D = (s, c = me) => txt(I.idCmd(s.split(' ').filter(Boolean), c));
-  ok(J(D('')) === J(['uid=1000(user) gid=1000(user) groups=1000(user),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev)'])
-    && J(D('', { user: 'admin', docker: true })) === J([`uid=1000(admin) gid=1000(admin) groups=1000(admin),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),${I.DOCKER_GID}(docker)`])
+  ok(J(D('')) === J(['uid=1000(user) gid=1000(user) groups=1000(user),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),101(lxd)'])
+    && J(D('', { user: 'admin', docker: true })) === J([`uid=1000(admin) gid=1000(admin) groups=1000(admin),4(adm),24(cdrom),27(sudo),30(dip),46(plugdev),101(lxd),${I.DOCKER_GID}(docker)`])
     && J(D('', { user: 'user', root: true })) === J(['uid=0(root) gid=0(root) groups=0(root)'])
-    && J(D('-un')) === J(['user']) && J(D('-u')) === J(['1000']) && J(D('-G')) === J(['1000 4 24 27 30 46']) && J(D('-Gn')) === J(['user adm cdrom sudo dip plugdev']) && J(D('-gn')) === J(['user'])
+    && J(D('-un')) === J(['user']) && J(D('-u')) === J(['1000']) && J(D('-G')) === J(['1000 4 24 27 30 46 101']) && J(D('-Gn')) === J(['user adm cdrom sudo dip plugdev lxd']) && J(D('-gn')) === J(['user'])
     && J(D('root www-data nobody 0')) === J(['uid=0(root) gid=0(root) groups=0(root)', 'uid=33(www-data) gid=33(www-data) groups=33(www-data)', 'uid=65534(nobody) gid=65534(nogroup) groups=65534(nogroup)', 'uid=0(root) gid=0(root) groups=0(root)'])
     && J(D('nosuch root')) === J(['!id: ‘nosuch’: no such user', 'uid=0(root) gid=0(root) groups=0(root)']) && I.idCmd(['nosuch', 'root'], me).code === 1,
     'id：uid=…(名稱) gid=… groups=…（主要群組在前、逗號分開）；Docker 主機的帳號在 docker 群組、sudo 是 root；-u -g -G 與 -n；指定帳號（名稱或 UID）、沒有這個帳號的錯誤、結束狀態 1');
@@ -15530,11 +15530,58 @@ console.log('\nuname、id、groups、whoami（coreutils 的 uname.c、id.c、gro
     && D('--help').includes('Without any OPTION, print some useful set of identified information.') && D('--version').at(-1) === 'Written by Arnold Robbins and David MacKenzie.',
     'id 的選項檢查照 main()：-n / -r 要配 -u -g -G、-u -g -G 只能一個、-z 不能用在預設的格式、Ubuntu 沒有 SELinux 所以 -Z 不行；-a 不理它');
   const G = (s, c = me) => txt(I.groupsCmd(s.split(' ').filter(Boolean), c)), W = (s, c = me) => txt(I.whoamiCmd(s.split(' ').filter(Boolean), c));
-  ok(J(G('')) === J(['user adm cdrom sudo dip plugdev']) && J(G('root user nosuch')) === J(['root : root', 'user : user adm cdrom sudo dip plugdev', '!groups: ‘nosuch’: no such user'])
+  ok(J(G('')) === J(['user adm cdrom sudo dip plugdev lxd']) && J(G('root user nosuch')) === J(['root : root', 'user : user adm cdrom sudo dip plugdev lxd', '!groups: ‘nosuch’: no such user'])
     && I.groupsCmd(['nosuch'], me).code === 1 && J(G('-x')) === J(["!groups: invalid option -- 'x'", "!Try 'groups --help' for more information."])
     && J(W('')) === J(['user']) && J(W('', { user: 'user', root: true })) === J(['root']) && J(W('foo')) === J(['!whoami: extra operand ‘foo’', "!Try 'whoami --help' for more information."])
     && J(W('--he').slice(0, 3)) === J(['Usage: whoami [OPTION]...', 'Print the user name associated with the current effective user ID.', 'Same as id -un.']),
     'groups：沒有名稱是自己的群組、有名稱的前面加「名稱 : 」；whoami：有效的使用者（sudo 是 root）、多的參數是錯誤、--he 是 --help');
+}
+console.log('\nhostname 3.23、getent（glibc nss/getent.c）、/etc/passwd、/etc/group、/etc/hosts');
+{
+  const I = await import('../src/ui/term-id.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify, txt = (r) => r.lines.map((l) => (l.e ? '!' : l.h ? '?' : '') + l.t);
+  const DNS = { 'www.example.com': { 4: '93.184.216.34' }, 'web.corp.local': { 4: '10.0.2.20' }, 'v6only.example.com': { 6: '2001:db8::80' } };
+  let set = null;
+  const base = { user: 'user', host: 'pc-1', etcHost: 'pc-1', root: false, nis: null, addrs: ['10.0.10.50', '172.17.0.1', '2001:db8::50'], has4: true, has6: false,
+    dns: (n, f) => { const r = DNS[n]; if (!r) return { err: 'noname' }; return r[f] ? { ok: true, ip: r[f], canon: n } : { err: 'nodata' }; },
+    ptr: (ip) => (ip === '10.0.10.50' ? 'pc-1.corp.local' : null), readFile: (p) => (p === 'name.txt' ? ['# 註解', '', 'lab-pc', 'x'] : null),
+    setHost: (n) => { set = n; }, setNis: (n) => { set = 'nis:' + n; } };
+  const H = (a, c = base, p = 'hostname') => { const r = I.hostnameCmd(p, a.split(' ').filter(Boolean), c); return [...txt(r), 'rc=' + r.code]; };
+  ok(J(H('')) === J(['pc-1', 'rc=0']) && J(H('-s')) === J(['pc-1', 'rc=0']) && J(H('--fq')) === J(['pc-1', 'rc=0']) && J(H('-d')) === J(['rc=0']) && J(H('-i')) === J(['127.0.1.1', 'rc=0'])
+    && J(H('-I')) === J(['10.0.10.50 172.17.0.1 2001:db8::50 ', 'rc=0']) && J(H('-A')) === J(['pc-1.corp.local ', 'rc=0']) && J(H('-a')) === J(['', 'rc=0']) && J(H('-V')) === J(['hostname 3.23', 'rc=0'])
+    && J(H('-f', { ...base, host: 'lab.corp.local', etcHost: 'pc-1' })) === J(['!hostname: Name or service not known', 'rc=1'])
+    && J(H('-i', { ...base, host: 'localhost' })) === J(['127.0.0.1', 'rc=0']),
+    'hostname：-s / -f / -d / -i 照 /etc/hosts 的 127.0.1.1（getaddrinfo 的正式名稱）、-I 是網路卡上的位址（每個後面一個空白）、-A 反查、-a 沒有別名是空行；/etc/hosts 沒有的名稱問 DNS');
+  ok(J(H('lab-pc')) === J(['!hostname: you must be root to change the host name', 'rc=1']) && J(H('bad_name')) === J(['!hostname: the specified hostname is invalid', 'rc=1'])
+    && J(H('a-.b', { ...base, root: true })) === J(['!hostname: the specified hostname is invalid', 'rc=1']) && (H('lab-pc', { ...base, root: true }), set === 'lab-pc')
+    && (H('-F name.txt', { ...base, root: true }), set === 'lab-pc') && J(H('-F nope')) === J(['!hostname: No such file or directory', 'rc=1'])
+    && J(H('-y')) === J(['!hostname: Local domain name not set', 'rc=1']) && J(H('', base, 'domainname')) === J(['(none)', 'rc=0']) && J(H('', base, 'dnsdomainname')) === J(['rc=0'])
+    && J(H('', base, 'nisdomainname')) === J(['!nisdomainname: Local domain name not set', 'rc=1']) && J(H('corp', base, 'domainname')) === J(['!domainname: you must be root to change the domain name', 'rc=1']),
+    'hostname 新名稱：先檢查名稱（check_name）、一般使用者 you must be root；-F 讀檔案跳過空行與 # 開頭的；dnsdomainname / domainname / nisdomainname 是同一支程式換個名字');
+  const u = H('--a'), x = H('-x'), two = H('a b');
+  ok(u[0] === "!hostname: option '--a' is ambiguous; possibilities: '--all-fqdns' '--alias' '--all-ip-addresses'" && u[1].startsWith('Usage: hostname [-b]') && u.at(-1) === 'rc=255'
+    && x[0] === "!hostname: invalid option -- 'x'" && !x[1].startsWith('!') && x.at(-1) === 'rc=255' && two[0].startsWith('!Usage: hostname') && two.at(-1) === 'rc=255'
+    && H('--help').at(-2) === '   part of the FQDN) in the /etc/hosts file.' && H('--help').at(-1) === 'rc=255' && J(H('-F')[0]) === J("!hostname: option requires an argument -- 'F'"),
+    'hostname 的 usage() 是 exit(-1)：結束狀態 255（--help 也是）；選項錯誤之後的 usage 印在 stdout、多的參數印在 stderr；長選項的縮寫有三種可能');
+  const G = (a, c = base) => { const r = I.getentCmd(a.split(' ').filter(Boolean), c); return [...txt(r), 'rc=' + r.code]; };
+  ok(J(G('passwd root 1000 nosuch')) === J(['root:x:0:0:root:/root:/bin/bash', 'user:x:1000:1000:user:/home/user:/bin/bash', 'rc=2']) && J(G('group sudo 27 lxd')) === J(['sudo:x:27:user', 'sudo:x:27:user', 'lxd:x:101:user', 'rc=0'])
+    && G('passwd').length === 20 && G('passwd')[15] === 'irc:x:39:39:ircd:/run/ircd:/usr/sbin/nologin' && J(G('initgroups user nosuch')) === J(['user                  4 24 27 30 46 101', 'nosuch               ', 'rc=0'])
+    && J(G('shadow root')) === J(['rc=2']) && J(G('shadow')) === J(['rc=0']) && J(G('ethers')) === J(['!Enumeration not supported on ethers', 'rc=3'])
+    && J(G('foo')) === J(['!Unknown database: foo', "Try 'getent --help' or 'getent --usage' for more information.", 'rc=1']) && J(G('')) === J(['!getent: wrong number of arguments', "!Try 'getent --help' or 'getent --usage' for more information.", 'rc=1'])
+    && J(G('-x passwd')) === J(["!getent: invalid option -- 'x'", "!Try 'getent --help' or 'getent --usage' for more information.", 'rc=64']) && J(G('-s pass:dns passwd root')) === J(['rc=2'])
+    && J(G('-s zz:files passwd')) === J(['!getent: Unknown database name', 'rc=1']) && G('--help')[0] === 'Usage: getent [OPTION...] database [key ...]',
+    'getent passwd / group：數字的 key 是 UID / GID、找不到的 key 是 2；initgroups 只有成員的群組；一般使用者讀不到 shadow；不能列出全部的是 3；argp 的選項錯誤是 64；-s 資料庫:服務');
+  ok(J(G('hosts')) === J(['127.0.0.1       localhost', '127.0.1.1       pc-1', '127.0.0.1       ip6-localhost ip6-loopback', 'rc=0'])
+    && J(G('hosts localhost pc-1 ip6-loopback 127.0.0.1 ::1 web.corp.local nope')) === J(['127.0.0.1       localhost', '127.0.1.1       pc-1', '::1             ip6-localhost ip6-loopback',
+      '127.0.0.1       localhost', '::1             ip6-localhost ip6-loopback', '10.0.2.20       web.corp.local', 'rc=2'])
+    && J(G('ahosts www.example.com')) === J(['93.184.216.34   STREAM www.example.com', '93.184.216.34   DGRAM  ', '93.184.216.34   RAW    ', 'rc=0'])
+    && J(G('ahostsv6 web.corp.local').slice(0, 1)) === J(['::ffff:10.0.2.20 STREAM web.corp.local']) && J(G('ahosts v6only.example.com')) === J(['rc=2'])
+    && J(G('-A ahosts v6only.example.com').slice(0, 1)) === J(['2001:db8::80    STREAM v6only.example.com']),
+    'getent hosts：列出全部時 ::1 那一行變成 127.0.0.1、其他 IPv6 的行跳過；名稱先找 IPv6 再找 IPv4（ip6-loopback 是 ::1）；ahosts 每個位址三筆、AI_ADDRCONFIG 沒有 IPv6 就不問 AAAA（-A 關掉）');
+  ok(J(I.hostsLines('pc-1').slice(0, 5)) === J(['127.0.0.1 localhost', '127.0.1.1 pc-1', '', '# The following lines are desirable for IPv6 capable hosts', '::1     ip6-localhost ip6-loopback'])
+    && I.groupLines({ user: 'user', docker: true }).slice(-3).join('|') === 'lxd:x:101:user|user:x:1000:|docker:x:988:user' && I.passwdLines({ user: 'user' }).at(-1) === 'user:x:1000:1000:user:/home/user:/bin/bash',
+    '/etc/hosts 是 subiquity 的 HOSTS_CONTENT；/etc/group 的成員、/etc/passwd 的密碼欄是 x');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

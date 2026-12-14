@@ -1,7 +1,7 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
-import { transact, resolveName, resolveAll, eaiAgain, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
+import { transact, resolveName, resolveAll, eaiAgain, hasGlobal6, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR } from '../engine/sim.js';
 import { traceroute } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingExit, pingOver } from '../engine/pingjob.js';
 import { PING_VERSION, parsePing } from './term-ping.js';
@@ -39,7 +39,7 @@ import { ttySpans, spanStyle, promptSpans } from './term-ansi.js';
 import { IP_HELP, IP_USAGE, ipColorOn, ipColors, ipObject, ipOptions, ipSub, ipUnknownSub, matches } from './term-ip.js';
 import { BASH_BUILTINS, BASH_KEYWORDS, HELP_TOPICS, builtinHelp, commandBuiltin, hashBuiltin, isDiskCmd, isExec, notFoundAdvice, pathSearch, searchForCommand, typeBuiltin, whichCmd } from './term-type.js';
 import { isGpuSrv } from '../engine/power.js';
-import { groupsCmd, idCmd, unameCmd, whoamiCmd } from './term-id.js';
+import { getentCmd, groupLines, groupsCmd, HOSTNAME_PROGS, hostnameCmd, hostsLines, idCmd, passwdLines, unameCmd, whoamiCmd } from './term-id.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
 import { isApiCurl, curlApi, ansibleCmd, fileCmd, netconfCmd, terraformCmd, tfAnswer, tfFileCmd, gitCmd, backupCmd, gitFileCmd, pyCmd } from './term-auto.js';
 import { dockerCmd } from './term-docker.js';
@@ -119,6 +119,7 @@ const HELP = [
   '  seq 1 5 · seq -w 01 10   印一串數字（-s 分隔字元、-f \'node%02g\' 格式）；tr a-z A-Z 換字、tr -d 刪字、tr -s \' \' 壓掉重複（接在管線後面）',
   '  ls -l · ll · la · ls --color=always | less -R   列出檔案（ll 是 Ubuntu 的 .bashrc 設好的別名 ls -alF；alias 看全部的別名、alias x=\'指令\' 自己設、unalias 拿掉；dircolors -p 看顏色的設定）',
   '  uname -a · id · groups · whoami   核心的版本；我是誰、在哪些群組（sudo 群組的才能用 sudo）',
+  '  hostname -I · getent hosts <名稱> · getent passwd   這台的位址；/etc/hosts 與 DNS 查到的；帳號（cat /etc/passwd、/etc/group、/etc/hosts 也可以）',
   '  type ls · which -a ip · command -v ping · hash   指令是什麼（別名、內建、哪個檔案）、在 PATH 的哪裡；hash 看 bash 記住的程式與用了幾次（PATH 一改就清掉）',
   '  sleep <秒>              等一下再做下一個（sleep 3; curl …；1.5、2m 也可以）：照模擬時間數，Ctrl+C 停止',
   '  clear                   清除畫面',
@@ -636,10 +637,17 @@ export function buildTerminal(ctx, body) {
     set: (n, x) => { const v = bashOf().vars; if (v[n] !== x) varTick++; v[n] = x; },
     noArray: () => { if (!app.arrayTold) { app.arrayTold = true; print('  ↳ 這個模擬的 bash 沒有陣列：a[0] 就是 a，其他的元素（a[1]=5）設定了也不會留著', 'hint'); } },
   });
-  /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc/resolv.conf、/etc/hostname、/etc/os-release */
-  const readFile = (name) => (/^\/etc\/(resolv\.conf|os-release|hostname)$/.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
+  /** 管線裡的程式讀檔案：家目錄裡的，還有 /etc 底下這幾個系統檔（/etc/shadow、/etc/gshadow 是 root:shadow 640：一般使用者 Permission denied） */
+  const readFile = (name) => (/^\/etc\/g?shadow$/.test(name) ? (asRoot ? { lines: [] } : { err: 'Permission denied' })
+    : SYS_FILE.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
+  let asRoot = false; // 這個指令是不是 sudo（讀 /etc/shadow 用的）
+  /** 核心的主機名稱：一開始是 /etc/hostname 的，sudo hostname 新名稱 改的是這個（重新整理頁面就像重新開機，回到 /etc/hostname 的） */
+  const kernKey = () => `${app.level ? app.level.id : ''}|${dev.id}`;
+  const KHOST = () => ((app.kernHost ||= {})[kernKey()] ?? HOST);
   // environ：程式看得到的環境變數（export 的，加上這個指令前面的 X=1）
   const pipeEnv = (over) => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a), environ: envOf(bashOf(), pwd(), over) });
+  /** cat、grep 讀得到的系統檔 */
+  const SYS_FILE = /^\/etc\/(resolv\.conf|os-release|hostname|hosts|passwd|group)$/;
   const KEYBOARD = (w) => (w[0] === 'tr' ? `  ↳ tr 只讀「標準輸入」（不能給檔名）—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：接在管線後面（echo hello | ${w.join(' ')}），或用 < 檔名`
     : `  ↳ ${w[0]} 沒有給檔名：它讀的是「標準輸入」—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：給它檔名，或接在管線後面，例如 ip addr | ${w.join(' ')}`);
 
@@ -1037,6 +1045,7 @@ export function buildTerminal(ctx, body) {
       opened.push({ o, e });
     }
     const w0 = shellWords(first.text, vars), prog = (w0[0] === 'sudo' ? w0[1] : w0[0]) || '';
+    asRoot = w0[0] === 'sudo';
     // 中間那一段自己有 > 檔名：它的輸出進了檔案，下一段拿到的是空的
     const tap = (x) => ({ ok: true, name: '', stream: true, files: [], err: [], run: (lines, final) => { if (final && x.at) xfer.redirWrite(x.at, lines.map((l) => l.t), x.to.append, 'other'); return { lines: [], err: [], status: 0, closed: false }; } });
     const quiet = (f) => ({ ...f, err: [], run: (l, fin) => ({ ...f.run(l, fin), err: [] }) });
@@ -1163,6 +1172,7 @@ export function buildTerminal(ctx, body) {
     const parts = line.trim().split(/\s+/);
     const sudo = parts[0] === 'sudo' && parts.length > 1;
     if (sudo) parts.shift();
+    asRoot = sudo;
     const [cmd, ...args] = parts;
     const c = (cmd || '').toLowerCase();
     {
@@ -1170,6 +1180,7 @@ export function buildTerminal(ctx, body) {
       stdOnce = false;
       if (!findProg(sudo ? 'sudo' : cmd, { noHash: !!pp && ((pp.rest || []).length > 0 || pp.chain.some((f) => f.collect)), env: cmdEnv, std })) { draw(); return; }
     }
+    if (sudo && KHOST() !== HOST) sudoHostWarn();
     // touch -d "2025-12-25 10:00"、ls 'my file.txt'：引號裡的空白不切開（bash 先處理引號），~ 換成家目錄；touch、ls 的時間照 TZ；
     // ls 只展開沒有加引號的萬用字元（ls '*.txt' 是找叫做 *.txt 的檔案）
     const homeArgs = () => {
@@ -1372,7 +1383,33 @@ export function buildTerminal(ctx, body) {
       if (r.code === 0 && !app.dateFmtTold && !argv.length) { app.dateFmtTold = true; print('  ↳ 指定格式：date +%F（2026-01-05）、date +%s（從 1970 年起的秒數）、date -Iseconds、date -d yesterday、date -u（UTC）', 'hint'); }
       if (off && r.set == null && r.code === 0 && !r.info && !(app.dateOffTold ||= {})[dev.id] && (app.dateOffTold[dev.id] = true)) print('  ↳ 這台電腦的自動校時是關的（timedatectl 看得到）：時間可能不準，HTTPS 憑證的有效期間也是用這個時間判斷。sudo timedatectl set-ntp true 打開，或到「網路設定」分頁打開自動校時', 'hint');
     }
-    else if (c === 'hostname') print(HOST);
+    else if (HOSTNAME_PROGS.includes(c) || c === 'getent') {
+      // hostname 3.23（dnsdomainname、domainname、nisdomainname、ypdomainname 是同一支程式）與 glibc 的 getent（ui/term-id.js）
+      const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), logs = [], hops = [];
+      let traced = null;
+      // DNS 查詢（nsswitch.conf 的 hosts: files dns）：跟 ping 一樣用本機的快取；IPv6 的關卡才問 AAAA
+      const dnsQ = (n, fam) => {
+        if (fam === 6 && !st().v6) return { err: 'noname' };
+        const r = resolveName(st(), dev.id, n, 0, fam === 6 ? { type: 'AAAA' } : {});
+        logs.push(...r.log); hops.push(...r.hops); traced = r;
+        if (r.ok) return { ok: true, ip: fam === 6 ? fmtIp6(r.ip6) : fmtIp(r.ip), canon: r.canonical || n };
+        return { err: eaiAgain(r) ? 'again' : r.nodata ? 'nodata' : 'noname' };
+      };
+      const ptrQ = (ip) => { const x = parseIp(ip); if (x == null) return null; const r = dnsQuery(st(), dev.id, ptrName(x), 'PTR'); logs.push(...r.log); hops.push(...r.hops); traced = r; return r.ok && r.records[0] ? String(r.records[0].value).replace(/\.$/, '') : null; };
+      // hostname -I：每張網路卡上的位址（getifaddrs 的順序：先是每張網路卡的 IPv4，再是 IPv6；lo 與 IPv6 的 link-local 不算）
+      const v4s = [...dev.ifaces.filter((i) => i.rt && i.rt.ip != null).map((i) => fmtIp(i.rt.ip)), ...(dev.docker ? ['172.17.0.1'] : [])];
+      const v6s = dev.ifaces.flatMap((i) => (i.rt && i.rt.v6 && i.rt.v6.ll != null ? addrs6(i.rt.v6).map((a) => fmtIp6(a.ip)) : []));
+      const kc = (app.kernNis ||= {});
+      const ctx = { user: USER, docker: !!dev.docker, root: sudo, host: KHOST(), etcHost: HOST, nis: kc[kernKey()] ?? null, addrs: [...v4s, ...v6s], has4: v4s.length > 0, has6: hasGlobal6(st(), dev),
+        dns: dnsQ, ptr: ptrQ, readFile: (p) => { const x = readFile(p); return x.err ? null : x.lines; },
+        setHost: (n) => { app.kernHost[kernKey()] = n; }, setNis: (n) => { kc[kernKey()] = n; } };
+      const r = c === 'getent' ? getentCmd(words, ctx) : hostnameCmd(c, words, ctx);
+      for (const l of r.lines) print(l.t, l.h ? 'hint' : l.e ? 'bad stderr' : 'pre stdout');
+      if (traced) app.showTrace(`${dev.name}> ${line}`, logs, hops, traced);
+      if (c === 'hostname' && sudo && r.code === 0 && words.some((w) => !w.startsWith('-')) && !app.hostSetTold && (app.hostSetTold = true))
+        print(`  ↳ 改的是核心的主機名稱（hostname、uname -n 看得到）：提示字元的 ${HOST} 是 bash 啟動時讀的，/etc/hostname 也沒有改，重新開機就回到原來的名稱（要一直用新的名稱：sudo hostnamectl set-hostname）`, 'hint');
+      setCode(r.code);
+    }
     else if (c === 'echo' && !isEnvLine(dev, c, line) && !isEcnSysfs(line)) {
       // bash 內建的 echo（echo.def，ui/term-printf.js）：-n 不換行（下一個輸出或提示字元接在同一行）、-e 照 ansicstr 的跳脫（\t \x41 \0101 \e[31m、\c 之後都不印）；
       // 引號與 $HOME 這類變數由 bash 先處理
@@ -1391,7 +1428,7 @@ export function buildTerminal(ctx, body) {
     else if (c === 'whoami' || c === 'uname' || c === 'id' || c === 'groups') {
       // coreutils 的 uname / id / groups / whoami（ui/term-id.js）：sudo 的話有效的使用者是 root
       const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), ic = { user: USER, docker: !!dev.docker, root: sudo };
-      const r = c === 'uname' ? unameCmd(words, { host: HOST }) : c === 'id' ? idCmd(words, ic) : c === 'groups' ? groupsCmd(words, ic) : whoamiCmd(words, ic);
+      const r = c === 'uname' ? unameCmd(words, { host: KHOST() }) : c === 'id' ? idCmd(words, ic) : c === 'groups' ? groupsCmd(words, ic) : whoamiCmd(words, ic);
       for (const l of r.lines) print(l.t, l.e ? 'bad stderr' : 'pre stdout');
       setCode(r.code);
     }
@@ -1422,7 +1459,11 @@ export function buildTerminal(ctx, body) {
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
     else if (c === 'dhclient') dhclient(args, sudo, line);
     else if (c === 'update-ca-certificates' || (c === 'cp' && /corp-root-ca|ca-certificates/.test(line)) || (c === 'ls' && /ca-certificates|\/etc\/ssl\/certs/.test(line))) caCmd(c, args, sudo);
-    else if (c === 'cat' && /^\/etc\/(resolv\.conf|os-release|hostname)$/.test(args[0] || '')) sysFile(args[0]);
+    else if (c === 'cat' && args.length === 1 && SYS_FILE.test(args[0]) && !/shadow$/.test(args[0])) sysFile(args[0]);
+    else if (['cat', 'head', 'tail', 'less', 'more'].includes(c) && sysOnly(args)) {
+      if (sudo && args.some((a) => /^\/etc\/g?shadow$/.test(a))) print(`  ↳ 這個模擬沒有 /etc/shadow、/etc/gshadow 的內容（真的電腦上 root 看得到每個帳號的密碼雜湊與期限；一般使用者 Permission denied）`, 'hint');
+      filterAlone(line, cmdEnv);
+    }
     else if (c === 'systemctl') {
       // 只有時間同步的服務：systemctl status | start | restart | stop systemd-timesyncd
       const unit = (args[1] || '').replace(/\.service$/, ''), off = !!(dev.clock && dev.clock.sync === false);
@@ -2505,15 +2546,46 @@ export function buildTerminal(ctx, body) {
 
   /** cat /etc/resolv.conf、/etc/os-release、/etc/hostname */
   function sysFile(path) { for (const l of sysLines(path)) print(l.t, l.c); }
+  /**
+   * sudo 一開始會用 getaddrinfo 查自己的主機名稱：sudo hostname 改了名稱、/etc/hosts 又沒有這個名稱，DNS 也查不到的話，
+   * 每一次 sudo 都先印這一行（指令還是照樣執行）—— Ubuntu 上改了主機名稱忘了改 /etc/hosts 最常看到的訊息
+   */
+  function sudoHostWarn() {
+    const h = KHOST(), lo = h.toLowerCase();
+    if (lo === 'localhost' || hostsLines(HOST).some((l) => !l.startsWith('#') && l.split(/\s+/).slice(1).some((n) => n.toLowerCase() === lo))) return;
+    const r = resolveName(st(), dev.id, h, 0, {});
+    if (r.ok) return;
+    print(`sudo: unable to resolve host ${h}: ${eaiAgain(r) ? 'Temporary failure in name resolution' : 'Name or service not known'}`, 'bad stderr');
+    if (!app.sudoHostTold) { app.sudoHostTold = true; print(`  ↳ /etc/hosts 只有 127.0.1.1 ${HOST}：改了主機名稱要一起改 /etc/hosts（或改回來：sudo hostname ${HOST}）`, 'hint'); }
+  }
+  /** cat / head / tail 的檔案都是 /etc 底下的這幾個系統檔（head -n 5 的 5 不算檔名） */
+  function sysOnly(args) {
+    const ps = args.filter((a, k) => !(a.startsWith('-') && a.length > 1) && !/^-n$|^-c$/.test(args[k - 1] || ''));
+    return ps.length > 0 && ps.every((p) => SYS_FILE.test(p) || /^\/etc\/g?shadow$/.test(p));
+  }
   /** 這幾個系統檔案的內容（管線裡的 grep 也讀得到） */
   function sysLines(path) {
     const pre = (t) => ({ t, c: 'pre' });
     if (path === '/etc/hostname') return [pre(HOST)];
-    if (path === '/etc/os-release') return ['PRETTY_NAME="Ubuntu 24.04.1 LTS"', 'NAME="Ubuntu"', 'VERSION_ID="24.04"', 'VERSION="24.04.1 LTS (Noble Numbat)"', 'ID=ubuntu', 'ID_LIKE=debian'].map(pre);
+    // base-files 13ubuntu10 的 /usr/lib/os-release（/etc/os-release 連到它）
+    if (path === '/etc/os-release') return ['PRETTY_NAME="Ubuntu 24.04.1 LTS"', 'NAME="Ubuntu"', 'VERSION_ID="24.04"', 'VERSION="24.04.1 LTS (Noble Numbat)"', 'VERSION_CODENAME=noble', 'ID=ubuntu', 'ID_LIKE=debian',
+      'HOME_URL="https://www.ubuntu.com/"', 'SUPPORT_URL="https://help.ubuntu.com/"', 'BUG_REPORT_URL="https://bugs.launchpad.net/ubuntu/"',
+      'PRIVACY_POLICY_URL="https://www.ubuntu.com/legal/terms-and-policies/privacy-policy"', 'UBUNTU_CODENAME=noble', 'LOGO=ubuntu-logo'].map(pre);
+    // 安裝程式寫的 /etc/hosts；/etc/passwd、/etc/group（ui/term-id.js）
+    if (path === '/etc/hosts') return hostsLines(HOST).map((t) => (t.startsWith('#') ? { t, c: 'dim' } : pre(t)));
+    if (path === '/etc/passwd' || path === '/etc/group') return (path === '/etc/passwd' ? passwdLines : groupLines)({ user: USER, docker: !!dev.docker }).map(pre);
+    // systemd-resolved 的 write_uplink_resolv_conf_contents()：每個上游的 DNS 伺服器一行 nameserver（第 4 個起 resolver 用不到，前面加一行說明）
     const dns = [...new Set(dev.ifaces.flatMap(dnsOf))];
+    const head = ['# This is /run/systemd/resolve/resolv.conf managed by man:systemd-resolved(8).', '# Do not edit.', '#',
+      "# This file might be symlinked as /etc/resolv.conf. If you're looking at", '# /etc/resolv.conf and seeing this text, you have followed the symlink.', '#',
+      '# This is a dynamic resolv.conf file for connecting local clients directly to', '# all known uplink DNS servers. This file lists all configured search domains.', '#',
+      '# Third party programs should typically not access this file directly, but only', '# through the symlink at /etc/resolv.conf. To manage man:resolv.conf(5) in a',
+      '# different way, replace this symlink by a static file or a different symlink.', '#',
+      '# See man:systemd-resolved.service(8) for details about the supported modes of', '# operation for /etc/resolv.conf.', ''];
     return [
-      { t: '# This is /run/systemd/resolve/resolv.conf managed by man:systemd-resolved(8).', c: 'dim' }, { t: '# Do not edit.', c: 'dim' },
-      ...dns.map((d) => pre(`nameserver ${d}`)), pre('search .'),
+      ...head.map((t) => ({ t, c: 'dim' })),
+      ...(dns.length ? dns.flatMap((d, k) => [...(k === 3 ? [{ t: '# Too many DNS servers configured, the following entries may be ignored.', c: 'dim' }] : []), pre(`nameserver ${d}`)]) : [{ t: '# No DNS servers known.', c: 'dim' }]),
+      pre('search .'),
       ...(dns.length ? [] : [{ t: '  ↳ 沒有 nameserver：這台沒有設定 DNS 伺服器', c: 'hint' }]),
     ];
   }

@@ -2874,11 +2874,11 @@ test('/tmp 與 touch（coreutils 9.4）：輸出存進 /tmp、/tmp 是 root 的 
   await expect(lines.filter({ hasText: /^rc=0$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: "touch: cannot touch 'nodir/x': No such file or directory" })).toHaveCount(1);
   // 家目錄、/tmp 以外：一般使用者寫不進系統目錄；讀的說沒有模擬（不是 command not found）
-  await typeCmd(page, 'clear', 'touch /etc/x', 'cp new.txt /etc/', 'rm /etc/hosts', 'cat /etc/passwd; echo "rc=$?"');
+  await typeCmd(page, 'clear', 'touch /etc/x', 'cp new.txt /etc/', 'rm /etc/hosts', 'cat /etc/crontab; echo "rc=$?"');
   await expect(lines.filter({ hasText: "touch: cannot touch '/etc/x': Permission denied" })).toHaveCount(1);
   await expect(lines.filter({ hasText: "cp: cannot create regular file '/etc/new.txt': Permission denied" })).toHaveCount(1);
   await expect(lines.filter({ hasText: "rm: cannot remove '/etc/hosts': Permission denied" })).toHaveCount(1);
-  await expect(lines.filter({ hasText: /\/etc\/passwd 沒有模擬/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /\/etc\/crontab 沒有模擬/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /command not found/ })).toHaveCount(0);
   await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
   await page.evaluate(() => { window.linkup.paused = false; });
@@ -3125,13 +3125,46 @@ test('uname / id / groups / whoami 照 coreutils：uname -a 是 Ubuntu 24.04 的
   await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
   // id：登入的帳號是 1000，在 sudo 群組（所以 sudo 可以用）；sudo id 是 root
   await typeCmd(page, 'clear', 'id', 'sudo id', 'id -Gn', 'groups root', 'id nosuch; echo "rc=$?"', 'whoami; sudo whoami');
-  await expect(lines.filter({ hasText: /^uid=1000\(user\) gid=1000\(user\) groups=1000\(user\),4\(adm\),24\(cdrom\),27\(sudo\),30\(dip\),46\(plugdev\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^uid=1000\(user\) gid=1000\(user\) groups=1000\(user\),4\(adm\),24\(cdrom\),27\(sudo\),30\(dip\),46\(plugdev\),101\(lxd\)$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^uid=0\(root\) gid=0\(root\) groups=0\(root\)$/ })).toHaveCount(1);
-  await expect(lines.filter({ hasText: /^user adm cdrom sudo dip plugdev$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^user adm cdrom sudo dip plugdev lxd$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^root : root$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^id: ‘nosuch’: no such user$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^user$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^root$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'uname・id・groups')).toEqual([]);
+});
+
+test('hostname 3.23 與 getent：-I 是網路卡的位址、-i / -f 照 /etc/hosts；sudo hostname 改名之後 sudo 查不到自己的名稱；/etc/passwd、/etc/group、/etc/shadow', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l152');
+  await pick(page, 'pc', '終端機');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'clear', 'hostname -I', 'hostname -i', 'hostname -f; echo "rc=$?"', 'hostname lab-pc; echo "rc=$?"', 'hostname --help >/dev/null; echo "help=$?"');
+  await expect(lines.filter({ hasText: /^10\.0\.10\.50\s*$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^127\.0\.1\.1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^pc$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^hostname: you must be root to change the host name$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^help=255$/ })).toHaveCount(1);
+  // 改了核心的主機名稱，/etc/hosts 沒有新的名稱、這台又沒有 DNS 伺服器：sudo 每次都先說查不到，hostname -f 也是
+  await typeCmd(page, 'clear', 'sudo hostname lab-pc', 'hostname; uname -n', 'sudo whoami', 'hostname -f; echo "rc=$?"', 'cat /etc/hostname');
+  await expect(lines.filter({ hasText: /^lab-pc$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^sudo: unable to resolve host lab-pc: Temporary failure in name resolution$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^root$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^hostname: Temporary failure in name resolution$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^pc$/ })).toHaveCount(1);
+  // /etc/hosts、getent、/etc/passwd、/etc/group、/etc/shadow
+  await typeCmd(page, 'clear', 'head -n 2 /etc/hosts', 'getent hosts', 'getent passwd user; getent group sudo', 'grep -c user /etc/group', 'cat /etc/shadow; echo "rc=$?"', 'getent nosuch; echo "rc=$?"');
+  await expect(lines.filter({ hasText: /^127\.0\.1\.1 pc$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^127\.0\.0\.1 {7}ip6-localhost ip6-loopback$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^user:x:1000:1000:user:\/home\/user:\/bin\/bash$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^sudo:x:27:user$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^8$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^cat: \/etc\/shadow: Permission denied$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Unknown database: nosuch$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^rc=1$/ })).toHaveCount(2);
+  expect(await scan(page, '#panel', 'hostname・getent')).toEqual([]);
 });

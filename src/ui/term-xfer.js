@@ -511,7 +511,7 @@ export function xferTools(env) {
    */
   function outside(c, args, sudo, o = {}) {
     const ps = pathsOf(c, args), far = farOf(c, args), near = ps.filter((p) => !far.includes(p));
-    const nope = (what) => { hint(`這個模擬的電腦只有家目錄（~）、/tmp，和 /etc/resolv.conf、/etc/hostname、/etc/os-release、/etc/fstab 這幾個系統檔：${what} 沒有模擬（實機上有）`); env.exit(1); };
+    const nope = (what) => { hint(`這個模擬的電腦只有家目錄（~）、/tmp，和 /etc/resolv.conf、/etc/hostname、/etc/hosts、/etc/os-release、/etc/passwd、/etc/group、/etc/fstab 這幾個系統檔：${what} 沒有模擬（實機上有）`); env.exit(1); };
     if (READ_CMDS.has(c)) {
       const keep = args.map((a) => !far.includes(a));
       if (near.length) home(c, args.filter((_, k) => keep[k]), { ...o, globs: o.globs ? o.globs.filter((_, k) => keep[k]) : null });

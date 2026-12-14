@@ -75,7 +75,7 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
   const hit = !opts.nocache && cacheGet(state, dev, name, six ? 'AAAA' : 'A');
   if (hit) {
     log.push({ dev: devId, kind: 'dns', text: `${name} 的 ${six ? 'AAAA' : 'A'} 在 DNS 快取裡：${show(hit)}（還有 ${Math.ceil(hit.exp - state.clock)} 秒才到期，不會向伺服器查詢）` });
-    return { ok: true, ip: hit.ip, ...(six ? { ip6: hit.ip6 } : {}), cached: true, alias: hit.alias, log, hops };
+    return { ok: true, ip: hit.ip, ...(six ? { ip6: hit.ip6 } : {}), cached: true, alias: hit.alias, canonical: hit.canonical || name, log, hops };
   }
   const servers = opts.server != null ? [opts.server] : devDns(dev), servers6 = servers.length ? [] : devDns6(dev);
   if (!servers.length && !servers6.length) {
@@ -180,7 +180,7 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
     return fail(`DNS 伺服器回覆：找不到 ${name} (NXDOMAIN)`, sd.id);
   }
   log.push({ dev: devId, kind: 'dns', text: `${name} ${six ? 'AAAA ' : ''}= ${six ? fmtIp6(ip6) : fmtIp(ip)}（TTL ${ttl} 秒${opts.nocache ? '' : '，記進快取'}）` });
-  if (!opts.nocache) cachePut(state, dev, name, six ? { ip6, ttl, alias, srv: sd.id } : { ip, ttl, alias, srv: sd.id });
+  if (!opts.nocache) cachePut(state, dev, name, six ? { ip6, ttl, alias, canonical, srv: sd.id } : { ip, ttl, alias, canonical, srv: sd.id });
   // 直接問權威伺服器：帶著它自己的簽章（dig +dnssec 印得出 RRSIG）
   if (!sec && isDnsServer(sd)) { const sig = sigOf(state, sd); if (sig) sec = { status: 'auth', sig, ns: fmtIp(server), nsDev: sd.id }; }
   return { ok: true, ip, ...(six ? { ip6 } : {}), ttl, alias, canonical, auth, server: sd.id, serverIp: server, log, hops, ...(sec ? { dnssec: sec } : {}) };

@@ -107,7 +107,7 @@ export function cacheGet(state, dev, name, type = 'A') {
 export function cachePut(state, dev, name, e) {
   if (!state.dyn || !(e.ttl > 0)) return;
   const all = (state.dyn.dnsCache ||= {});
-  (all[dev.id] ||= {})[norm(name) + (e.ip6 != null ? '|AAAA' : '')] = { ip: e.ip ?? null, ...(e.ip6 != null ? { ip6: e.ip6.toString() } : {}), exp: state.clock + e.ttl, alias: e.alias || null, srv: e.srv };
+  (all[dev.id] ||= {})[norm(name) + (e.ip6 != null ? '|AAAA' : '')] = { ip: e.ip ?? null, ...(e.ip6 != null ? { ip6: e.ip6.toString() } : {}), exp: state.clock + e.ttl, alias: e.alias || null, ...(e.canonical ? { canonical: e.canonical } : {}), srv: e.srv };
 }
 export function cacheFlush(state, dev) { if (state.dyn && state.dyn.dnsCache) delete state.dyn.dnsCache[dev.id]; }
 /** resolvectl show-cache 用：[{ name, ip, left, alias }] */
