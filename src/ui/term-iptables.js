@@ -12,7 +12,8 @@ import { BUILTIN, ETC_PROTO, nfWork, nfCommit, tableOf, tableMut, chainOf, nextH
 import { jrAdd } from '../engine/jrlog.js';
 import { fmtIp } from '../engine/ip.js';
 import { parseIp6, fmtIp6 } from '../engine/ip6.js';
-import { IPT_VER, Exit, Out, HOOKS, viewOf, findChain, refsOf, listRules, listSave, saveTable, assertCompat, helpText, ruleLine, targetX, protoToName, FMT_PRINT_RULE, F } from './term-ipt-list.js';
+import { IPT_VER, Exit, Out, HOOKS, viewOf, findChain, refsOf, listRules, listSave, saveTable, assertCompat, helpText, ruleLine, targetX, protoToName, asIpt, FMT_PRINT_RULE, F } from './term-ipt-list.js';
+import { NftParseFail } from './ipt-nft.js';
 
 // ───────────── 程式的名字（xtables-nft-multi 的 multi_subcommands） ─────────────
 const SUBCMDS = ['iptables-xml', 'xml', 'iptables', 'iptables-nft', 'main4', 'save4', 'restore4', 'iptables-save', 'iptables-restore', 'iptables-nft-save', 'iptables-nft-restore',
@@ -539,6 +540,11 @@ function addrStore(a, inv, v6) {
   return `${fmtIp(a.ip)}/${b >= 0 ? b : fmtIp(a.mask)}`;
 }
 
+/** nft 寫的規則還原失敗（ui/ipt-nft.js）：xtables_error(VERSION_PROBLEM, "Parsing nftables rule failed") */
+function nftOk(R, fn) {
+  try { return fn(); } catch (e) { if (e instanceof NftParseFail) R.die(3, 'Parsing nftables rule failed'); throw e; }
+}
+
 // ───────────── 規則（nft_rule_new） ─────────────
 function buildRule(R, cs, A, sa, da, kind) {
   const r = { h: 0 };
@@ -781,7 +787,8 @@ function runCmd(R, cmd) {
       R.fn = cmd.op === 'delete' ? 'rule_delete' : 'rule_check';
       const c = findChain(view(R, tname), cmd.chain);
       if (!c) { R.errno = E.ENOENT; return 0; }
-      const key = ruleKey(r, R.fam), i = c.rules.findIndex((x) => ruleKey(x, R.fam) === key);
+      // nft_rule_find：核心裡的每一條都先還原成 iptables 的樣子再比（nft 寫的也是；還原失敗就是 Parsing nftables rule failed）
+      const key = ruleKey(r, R.fam), i = c.rules.findIndex((x) => ruleKey(nftOk(R, () => asIpt(R.io, x, R.fam)), R.fam) === key);
       if (i < 0) { R.errno = E.ENOENT; return 0; }
       const found = c.rules[i];
       if (cmd.op === 'delete') { obj(R, 'RULE_DELETE', `rule in chain ${cmd.chain}`); c.rules.splice(i, 1); }
@@ -833,7 +840,7 @@ function runCmd(R, cmd) {
       const t = tableOf(R.nf, R.fam, tname), v = viewOf(t, tname);
       const bad = assertCompat(io, t, v, tname, cmd.chain);
       if (bad) R.die(1, bad);
-      const ok = cmd.op === 'list' ? listRules(io, R.nf, R.fam, tname, cmd.chain, cmd.rulenum, cmd.fmt, R.ctx) : listSave(io, R.nf, R.fam, tname, cmd.chain, cmd.rulenum, cmd.counters);
+      const ok = nftOk(R, () => (cmd.op === 'list' ? listRules(io, R.nf, R.fam, tname, cmd.chain, cmd.rulenum, cmd.fmt, R.ctx) : listSave(io, R.nf, R.fam, tname, cmd.chain, cmd.rulenum, cmd.counters)));
       if (!ok) { R.errno = E.ENOENT; return 0; }
       return 1;
     }
@@ -985,9 +992,9 @@ function saveMain(R, argv) {
   if (!R.ctx.root) R.die(4, 'Could not fetch rule set generation id: Permission denied (you must be root)');
   const nf = nfWork(R.ctx.dev), ctime = () => (R.ctx.ctime ? R.ctx.ctime() : 'Thu Jan  1 00:00:00 1970');
   let code = 0;
-  if (!table) { for (const tn of ['mangle', 'security', 'raw', 'filter', 'nat']) if (tableOf(nf, R.fam, tn)) saveTable(R.io, nf, R.fam, tn, withCounters, R.prog, ctime); }
+  if (!table) { for (const tn of ['mangle', 'security', 'raw', 'filter', 'nat']) if (tableOf(nf, R.fam, tn)) nftOk(R, () => saveTable(R.io, nf, R.fam, tn, withCounters, R.prog, ctime)); }
   else if (!BUILTIN[table] && !tableOf(nf, R.fam, table)) { R.io.err(`Table \`${table}' does not exist\n`); code = 1; }
-  else if (BUILTIN[table]) saveTable(R.io, nf, R.fam, table, withCounters, R.prog, ctime);
+  else if (BUILTIN[table]) nftOk(R, () => saveTable(R.io, nf, R.fam, table, withCounters, R.prog, ctime));
   if (file != null) { R.io.end(); const lines = R.io.file; R.io.file = null; R.ctx.writeFile(file, lines); }
   return dump ? 0 : code;
 }

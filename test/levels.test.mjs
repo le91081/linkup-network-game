@@ -16321,5 +16321,160 @@ console.log('\ndmesg（util-linux 2.39.3：ui/term-dmesg.js；核心的訊息是
   ok(pr0 === ':' && J(k1) === J({}) && pr1 === '\x1b[7m(END)\x1b[27m\x1b[0m' && k2.quit && !k2.intr,
   'dmesg -H 的 less（LESS=FRSX）：沒有 M 的提示列是一個冒號、到底是反白的 (END)；沒有 K 的 Ctrl+C 不會離開，q 才會');
 }
+console.log('\nnft（nftables 1.0.9：ui/term-nft.js、nft-parse.js、nft-eval.js、nft-json.js、ui/ipt-nft.js、engine/nftrule.js）');
+{
+  const { nftMain, NFTABLES_CONF } = await import('../src/ui/term-nft.js');
+  const { xtablesRun } = await import('../src/ui/term-iptables.js');
+  const { jdump } = await import('../src/ui/nft-json.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = (x) => JSON.stringify(x);
+  // 一台新的主機：每一組測試自己一台（規則存在 dev.netfilter）
+  const mk = () => {
+    const dev = { id: 'h1', kind: 'host', ifaces: [] }, state = { dyn: {}, devices: { h1: dev }, clock: 0 };
+    const files = { '/etc/nftables.conf': NFTABLES_CONF, '/home/u/inc.nft': ['include "sub.nft"'], '/etc/sub.nft': ['add table ip fromsub'], '/home/u/c.nft': ['add table ip fromc'],
+      '/home/u/b.nft': ['include "c.nft"'], '/home/u/bad.nft': ['table ip t {', '\tchain c {', '\t\ttcp dport $port accept', '\t\tudp dport 53 acept', '\t}', '}'],
+      '/home/u/deep.nft': ['include "/home/u/deep.nft"'] };
+    const ctx = { dev, root: true, fwd: (n) => (n === 'web' ? ['10.0.0.5'] : []), ifIndex: (n) => ({ lo: 1, eth0: 2 }[n] || 0), ifName: (i) => ({ 1: 'lo', 2: 'eth0' }[i] || null),
+      serv: (p) => ({ 22: 'ssh', 80: 'http' }[p] || null), stdin: null,
+      readFile: (p) => (files[p] ? { lines: files[p] } : /^\/(etc|home\/u)?\/?$/.test(p) ? { err: 'Is a directory' } : { err: 'No such file or directory' }) };
+    const N = (argv, o = {}) => {
+      const r = nftMain(Array.isArray(argv) ? argv : ['nft', ...argv.split(' ')], { ...ctx, ...o });
+      return { ...r, out: r.lines.filter((l) => !l.e && !l.h).map((l) => l.t), err: r.lines.filter((l) => l.e).map((l) => l.t), hints: r.lines.filter((l) => l.h).map((l) => l.t) };
+    };
+    const X = (line) => {
+      const r = xtablesRun(line.split(' '), { dev, state, root: true, ctime: () => 'x', rname: () => null, fwd: () => [], readFile: () => ({ err: 'No such file or directory' }), writeFile: () => '', stdin: null });
+      return { code: r.code, out: r.lines.filter((l) => !l.e && !l.h).map((l) => l.t), err: r.lines.filter((l) => l.e).map((l) => l.t) };
+    };
+    return { dev, files, N, X };
+  };
+  {
+    const { N } = mk();
+    const v = N('-v'), V = N('-V'), none = N(['nft']), bad = N('-x'), user = N('list ruleset', { root: false }), D = N('-D x=1 list ruleset'), ij = N('-i -f /etc/nftables.conf');
+    ok(J(v.out) === J(['nftables v1.0.9 (Old Doc Yak #3)']) && J(V.out) === J(['nftables v1.0.9 (Old Doc Yak #3)', '  cli:\t\teditline', '  json:\t\tyes', '  minigmp:\tno', '  libxtables:\tyes'])
+      && J(none.err) === J(['nft: no command specified']) && none.code === 1 && J(bad.err) === J(["nft: invalid option -- 'x'"]) && bad.code === 1
+      && J(user.err) === J(['Operation not permitted (you must be root)', 'netlink: Error: cache initialization failed: Operation not permitted']) && user.code === 1
+      && J(D.err) === J(['Error: -D/--define can only be used with -f/--filename']) && J(ij.err) === J(['Error: -i/--interactive and -f/--file options cannot be combined']),
+    'nft -v / -V（編譯時的選項：editline、json、libxtables）、沒有指令、不認得的選項、一般帳號（cache initialization failed: Operation not permitted）、-D 要配 -f、-i 和 -f 不能一起');
+  }
+  {
+    const { N } = mk();
+    N('add table inet filter');
+    N(['nft', 'add', 'chain', 'inet', 'filter', 'input', '{ type filter hook input priority 0; policy drop; }']);
+    N('add chain inet filter web');
+    const a1 = N('add rule inet filter input ct state established,related accept'), a2 = N('add rule inet filter input iifname lo accept');
+    N('add rule inet filter input tcp dport { 22, 80, 443 } ct state new counter accept');
+    N('add rule inet filter input ip saddr 10.0.0.0/8 tcp dport 8080 jump web');
+    N('insert rule inet filter input position 4 meta l4proto icmp icmp type echo-request limit rate 5/second accept');
+    const L = N('-a list ruleset').out;
+    ok(a1.code === 0 && a1.changed && a2.code === 0 && J(L) === J(['table inet filter { # handle 1', '\tchain input { # handle 1', '\t\ttype filter hook input priority filter; policy drop;',
+      '\t\tct state established,related accept # handle 3', '\t\ticmp type echo-request limit rate 5/second burst 5 packets accept # handle 7', '\t\tiifname "lo" accept # handle 4',
+      '\t\ttcp dport { 22, 80, 443 } ct state new counter packets 0 bytes 0 accept # handle 5', '\t\tip saddr 10.0.0.0/8 tcp dport 8080 jump web # handle 6', '\t}', '',
+      '\tchain web { # handle 2', '\t}', '}']),
+    'add table / chain / rule、insert position 4（插在 handle 4 前面）：-a 印 handle（鏈和規則共用一張表的號碼），priority 0 印成 filter、相依的 meta l4proto 不印、集合照大小排、counter 有數字、limit 一定印 burst');
+    const S = N('-s list chain inet filter input').out, nn = N('-nn list chain inet filter input').out;
+    ok(S.includes('\t\ttcp dport { 22, 80, 443 } ct state new counter accept') && nn.includes('\t\ttype filter hook input priority 0; policy drop;') && nn.includes('\t\tiifname "lo" accept'),
+      '-s 不印計數器的數字；-n 的 priority 是數字');
+    const e1 = N('add rule inet filter nosuch accept'), e2 = N('add rule inet filter input tcp dport 22 acept'), e3 = N('add rule inet filter input jump input');
+    ok(J(e1.err) === J(['Error: Could not process rule: No such file or directory', 'add rule inet filter nosuch accept', '                     ^^^^^^']) && e1.code === 1 && !e1.changed
+      && J(e2.err) === J(['Error: syntax error, unexpected newline', 'add rule inet filter input tcp dport 22 acept', '                                             ^'])
+      && /^Error: Could not process rule: Operation not supported/.test(e3.err[0]),
+    '錯誤：沒有這條鏈（ENOENT 指著鏈的名字）、打錯字（acept 當成一個運算式，後面少東西：unexpected newline）、jump 到 base chain（EOPNOTSUPP）');
+  }
+  {
+    const { N } = mk();
+    const t1 = N('-e add table ip t'), c1 = N(['nft', '-e', 'create', 'chain', 'ip', 't', 'c', '{ type filter hook input priority 0; }']);
+    const r1 = N('-e add rule ip t c tcp dport 22 accept'), r2 = N('-e add rule ip t c tcp dport 80 accept'), r3 = N('-ea insert rule ip t c index 1 tcp dport 443 accept');
+    const rp = N('-e replace rule ip t c handle 2 tcp dport 2222 accept'), dl = N('-e delete table ip t');
+    ok(J(t1.out) === J(['add table ip t']) && J(c1.out) === J(['create chain ip t c { type filter hook input priority filter; policy accept; }']) && J(r1.out) === J(['add rule ip t c tcp dport 22 accept'])
+      && J(r2.out) === J(['add rule ip t c tcp dport 80 accept']) && J(r3.out) === J(['insert rule ip t c handle 2 tcp dport 443 accept # handle 4'])
+      && J(rp.out) === J(['delete rule ip t c handle 2', 'add rule ip t c tcp dport 2222 accept'])
+      && J(dl.out) === J(['delete rule ip t c handle 2', 'delete rule ip t c handle 4', 'delete rule ip t c handle 3', 'delete chain ip t c', 'delete table ip t']),
+    '-e 回顯核心的通知：create 的是 create、插在中間的規則寫出前一條的 handle、replace 是先刪再加、刪表是規則 → 鏈 → 表');
+  }
+  {
+    const { N } = mk();
+    N('add table inet t');
+    N(['nft', 'add', 'chain', 'inet', 't', 'c', '{ type filter hook input priority 0; }']);
+    const e = N('-j -e add rule inet t c ct state established,related accept');
+    N('add rule inet t c tcp flags syn / fin,syn,rst,ack log prefix x level info');
+    N('add rule inet t c tcp flags syn drop');
+    N('add rule inet t c udp dport 1000-2000 reject');
+    N(['nft', 'add', 'rule', 'inet', 't', 'c', 'ip6 saddr { 2001:db8::2, 2001:db8::1 } counter drop']);
+    const j = N('-j list chain inet t c').out[0];
+    ok(e.out[0] === '{"nftables": [{"add": {"rule": {"family": "inet", "table": "t", "chain": "c", "handle": 2, "expr": [{"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": ["established", "related"]}}, {"accept": null}]}}}]}'
+      && j.startsWith('{"nftables": [{"metainfo": {"version": "1.0.9", "release_name": "Old Doc Yak #3", "json_schema_version": 1}}, {"chain": {"family": "inet", "table": "t", "name": "c", "handle": 1, "type": "filter", "hook": "input", "prio": 0, "policy": "accept"}}')
+      && j.includes('{"match": {"op": "==", "left": {"&": [{"payload": {"protocol": "tcp", "field": "flags"}}, ["fin", "syn", "rst", "ack"]]}, "right": "syn"}}, {"log": {"prefix": "x", "level": "info"}}')
+      && j.includes('{"match": {"op": "in", "left": {"payload": {"protocol": "tcp", "field": "flags"}}, "right": "syn"}}, {"drop": null}')
+      && j.includes('{"match": {"op": "==", "left": {"payload": {"protocol": "udp", "field": "dport"}}, "right": {"range": [1000, 2000]}}}, {"reject": {"type": "icmpx", "expr": "port-unreachable"}}')
+      && j.includes('"right": {"set": ["2001:db8::1", "2001:db8::2"]}}}, {"counter": {"packets": 0, "bytes": 0}}, {"drop": null}'),
+    '-j（json.c）：一行的 JSON（", " 和 ": "）、metainfo、鏈的 type / hook / prio；位元遮罩的比對是 in / flagcmp 的 & 陣列、範圍、集合照大小排；inet 表的 reject 是 icmpx；-j -e 整批印一行');
+    ok(jdump({ a: 'x\u001b"\\\n中', b: [1, null, true], c: {} }) === '{"a": "x\\u001B\\"\\\\\\n中", "b": [1, null, true], "c": {}}' && N('-j list sets').out[0] === '{"nftables": [{"metainfo": {"version": "1.0.9", "release_name": "Old Doc Yak #3", "json_schema_version": 1}}]}',
+      'jansson 的字串跳脫（控制字元是大寫的 \\u001B，中文照原樣）；list sets 沒有東西就只有 metainfo');
+  }
+  {
+    const { N } = mk();
+    const f0 = N('-c -f /etc/nftables.conf'), l0 = N('list ruleset'), f1 = N('-f /etc/nftables.conf'), l1 = N('list tables');
+    const inc = N('-f /home/u/inc.nft'), b0 = N('-f /home/u/b.nft'), b1 = N('-I /home/u -f /home/u/b.nft'), deep = N('-f /home/u/deep.nft');
+    const bad = N('-f /home/u/bad.nft'), nofile = N('-f /home/u/none.nft'), dir = N('-f /home/u');
+    const st = N('-f -', { stdin: ['add table ip fromstdin'] }), lt = N('list tables');
+    ok(f0.code === 0 && !f0.changed && J(l0.out) === J([]) && f1.code === 0 && J(l1.out) === J(['table inet filter']) && inc.code === 0
+      && J(b0.err) === J(['/home/u/b.nft:1:1-16: Error: File not found: c.nft', 'include "c.nft"', '^^^^^^^^^^^^^^^^']) && b1.code === 0
+      && deep.err.some((l) => /Include nested too deeply, max 16 levels/.test(l))
+      && J(bad.err) === J(["/home/u/bad.nft:3:14-17: Error: unknown identifier 'port'", '\t\ttcp dport $port accept', '\t\t           ^^^^',
+        '/home/u/bad.nft:4:3-5: Error: syntax error, unexpected udp', '\t\tudp dport 53 acept', '\t\t^^^', "/home/u/bad.nft:5:2-2: Error: syntax error, unexpected '}'", '\t}', '\t^',
+        "/home/u/bad.nft:6:1-1: Error: syntax error, unexpected '}'", '}', '^'])
+      && J(nofile.err) === J(['internal:0:0-0: Error: Could not open file "/home/u/none.nft": No such file or directory', '', '']) && /Not a regular file/.test(dir.err[0])
+      && st.code === 0 && J(lt.out) === J(['table inet filter', 'table ip fromsub', 'table ip fromc', 'table ip fromstdin']),
+    '-f：-c 只檢查不改；/etc/nftables.conf（flush ruleset + inet filter）；include 先找 /etc 再找 -I；巢狀太深；錯了一行從下一行接著解析（後面的 } 也是錯）；-f - 讀標準輸入');
+  }
+  {
+    const { N } = mk();
+    N('add table ip t');
+    N(['nft', 'add', 'chain', 'ip', 't', 'c', '{ type filter hook prerouting priority -100; }']);
+    const dn = N('add rule ip t c dnat to 10.0.0.1'), nat = N(['nft', 'add', 'chain', 'ip', 't', 'n', '{ type nat hook prerouting priority -300; }']);
+    const pr = N(['nft', 'add', 'chain', 'ip', 't', 'x', '{ type filter hook input priority foo; }']), pol = N(['nft', 'add', 'chain', 'ip', 't', 'u', '{ policy drop; }']);
+    ok(dn.code === 1 && /^Error: Could not process rule: Operation not supported/.test(dn.err[0]) && J(nat.err.slice(0, 1)) === J(['Error: Chains of type "nat" must have a priority value above -200'])
+      && pr.err[0] === 'Error: invalid priority expression value in this context.' && /Operation not supported/.test(pol.err[0]),
+    '核心的檢查：filter 鏈裡的 dnat（整張表驗證失敗）、nat 鏈的優先順序要大於 -200、不認得的優先順序名稱、不是 base chain 不能有 policy');
+  }
+  {
+    // reset rules：印出歸零之前的數字，之後是 0
+    const { N, dev } = mk();
+    N('add table ip t');
+    N(['nft', 'add', 'chain', 'ip', 't', 'c', '{ type filter hook input priority 0; }']);
+    N('add rule ip t c counter accept');
+    const { cntSet } = await import('../src/engine/netfilter.js');
+    const s = dev.netfilter.ip.t.chains[0].rules[0].n.find((x) => x.k === 'counter');
+    cntSet({ n: [s] }, 7, 420);
+    const r0 = N('reset rules'), l1 = N('list ruleset');
+    ok(r0.out.includes('\t\tcounter packets 7 bytes 420 accept') && l1.out.includes('\t\tcounter packets 0 bytes 0 accept') && !r0.rules,
+      'reset rules：印的是歸零之前的計數器，之後是 0（不算改了規則）');
+  }
+  {
+    // iptables 和 nft 看到的是同一份規則
+    const { N, X } = mk();
+    X('iptables -A INPUT -p tcp --dport 22 -j ACCEPT');
+    X('iptables -A INPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT');
+    const nl = N('list ruleset');
+    ok(J(nl.out) === J(['table ip filter {', '\tchain INPUT {', '\t\ttype filter hook input priority filter; policy accept;', '\t\ttcp dport 22 counter packets 0 bytes 0 accept',
+      '\t\tct state established counter packets 0 bytes 0 accept', '\t}', '}']) && J(nl.err) === J(['# Warning: table ip filter is managed by iptables-nft, do not touch!']),
+    'nft list 看 iptables 加的規則：原生的運算式照 nft 印、-m conntrack 是 xt 用翻譯印出來，stderr 有 iptables-nft 的警告');
+    N('add chain ip filter u');
+    N('add rule ip filter INPUT iifname eth* ip saddr 10.0.0.0/8 tcp sport != 1000-2000 counter jump u');
+    N('add rule ip filter u udp dport < 1024 meta mark 0x10 drop');
+    const S = X('iptables -S');
+    ok(J(S.out) === J(['-P INPUT ACCEPT', '-P FORWARD ACCEPT', '-P OUTPUT ACCEPT', '-N u', '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT', '-A INPUT -m conntrack --ctstate ESTABLISHED -j ACCEPT',
+      '-A INPUT -s 10.0.0.0/8 -i eth+ -p tcp -m tcp ! --sport 1000:2000 -j u', '-A u -p udp -m udp --dport 0:1023 -m mark --mark 0x10 -j DROP']),
+    'iptables 讀 nft 寫的規則（nft-ruleparse.c）：meta l4proto → -p、eth* → eth+、埠的範圍與 < 1024 → --dport 0:1023、meta mark → -m mark');
+    N('add rule ip filter u ip length 100 drop');
+    const S2 = X('iptables -S u');
+    N('add rule ip filter INPUT ct state new reject');
+    const S3 = X('iptables -S'), L3 = X('iptables -L INPUT');
+    ok(S2.code === 3 && J(S2.err) === J(['Error: unknown payload offset', 'iptables v1.8.10 (nf_tables): Parsing nftables rule failed', 'Perhaps iptables or your kernel needs to be upgraded.'])
+      && S3.code === 1 && J(S3.err) === J(["iptables v1.8.10 (nf_tables): table `filter' is incompatible, use 'nft' tool."])
+      && J(L3.err) === J(["iptables v1.8.10 (nf_tables): chain `INPUT' in table `filter' is incompatible, use 'nft' tool."]),
+    'iptables 還原不了的欄位（ip length）：Error: unknown payload offset + Parsing nftables rule failed；有 ct、reject 這種它不認得的運算式：整張表 incompatible');
+  }
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

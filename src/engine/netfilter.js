@@ -1,10 +1,12 @@
 // 主機（Ubuntu 24.04）核心裡的 netfilter：iptables（1.8.10，nf_tables 後端）、ip6tables、nft、ufw 改的都是這一份規則。
 //
-// dev.netfilter = { ip: { 表名: 表 }, ip6: { 表名: 表 } } —— 只有建立過的表才在（剛開機、什麼都沒設：nft list ruleset 是空的）。
+// dev.netfilter = { ip: { 表名: 表 }, ip6: { 表名: 表 }, inet: { 表名: 表 } } —— 只有建立過的表才在（剛開機、什麼都沒設：nft list ruleset 是空的）。
+//   inet 的表只有 nft 建得出來（IPv4、IPv6 的封包都會經過它的鏈）；iptables 只看 ip / ip6 裡的 filter、nat、mangle、raw、security。
 //   表 = { hs（下一個 handle：nft 的 handle 每張表從 1 數起，鏈與規則共用）, chains: [鏈…]（建立的順序：nft list 照這個順序印） }
 //   內建鏈也是用到才建立（iptables-nft 的 nft_xt_builtin_init：-A / -I / -R / -P 只建它說的那一條，-N 只建表）；
 //   iptables -L / -S 看到其他的內建鏈是「假的」（policy ACCEPT、計數 0，不在核心裡：nft list ruleset 看不到）。
-//   鏈 = { name, h（handle）, hook（內建鏈：INPUT、FORWARD…）, policy（內建鏈才有：'ACCEPT' | 'DROP'）, rules: [規則…] }
+//   鏈 = { name, h（handle）, hook（base chain 掛的點：PREROUTING、INPUT、FORWARD、OUTPUT、POSTROUTING）, policy（base chain 才有：'ACCEPT' | 'DROP'）, rules: [規則…],
+//         nft 建的 base chain 還有 type（filter | nat | route）、prio（優先順序）；iptables 建的照表算（builtinBase）；reg（掛上去的順序：同樣優先順序的後掛的先走） }
 //   規則 = { h,
 //     p（-p：'tcp'、'udp'、'icmp'、'ipv6-icmp'、'47'…；沒有給是 null = all）, pn（! -p）,
 //     s / d（-s / -d：'10.0.0.0/8'、'2001:db8::/32'；字串，存檔用 JSON 不能放 BigInt）, sn / dn,
@@ -12,15 +14,18 @@
 //     f（-f：true；! -f：false；IPv4 才有）,
 //     m: [比對…]（-m 的擴充模組，照下指令的順序：tcp、udp、icmp、icmp6、conntrack、state、multiport、comment、limit、addrtype、recent、iprange、mac、pkttype、ttl、hl、length、mark）,
 //     j（目標：ACCEPT、DROP、REJECT、LOG、RETURN、使用者的鏈；沒有 -j 是 null）, g（-g：goto）, x（目標的選項：REJECT 的 with、LOG 的 prefix / level / flags） }
+//   nft 加的規則是另一種樣子：{ h, n: [statement…], cm }（engine/nftrule.js）
 //
 // 規則是核心記憶體裡的東西：重新開機就不見了（Ubuntu Server 沒有裝 netfilter-persistent）。開機時重新載入的只有：
 //   ufw（/etc/ufw/ufw.conf 的 ENABLED=yes：ufw.service 跑 ufw-init start）、Docker（dockerd 起來就建它自己的鏈）。
 // 所以 dev.netfilter 沒有的時候（從來沒改過、或剛重開機）看的是 bootNf(dev) 算出來的那一份；要改的時候 nfMut（或 nfWork + nfCommit）把它存成 dev.netfilter。
 //
-// 封包經過的點（engine/sim/forward.js、sim6.js、transact.js 呼叫 nfHook）：
-//   進到這台主機（INPUT）：raw PREROUTING → mangle PREROUTING → nat PREROUTING（新連線的第一個封包）→ mangle INPUT → filter INPUT → security INPUT → nat INPUT
-//   這台主機送出（OUTPUT）：raw OUTPUT → mangle OUTPUT → nat OUTPUT → filter OUTPUT → security OUTPUT → mangle POSTROUTING → nat POSTROUTING
-//   轉送（FORWARD，Docker 的容器）：raw PREROUTING → mangle PREROUTING → nat PREROUTING → mangle FORWARD → filter FORWARD → security FORWARD → mangle POSTROUTING → nat POSTROUTING
+// 封包經過的點（engine/sim/forward.js、sim6.js、transact.js 呼叫 nfHook）：每一個 hook 上掛的 base chain（ip / ip6 的表加上 inet 的表）照優先順序從小到大走，
+// iptables 的內建鏈的優先順序是 raw -300、mangle -150、nat -100（PREROUTING、OUTPUT）/ 100（INPUT、POSTROUTING）、filter 0、security 50：
+//   進到這台主機（INPUT）：PREROUTING（raw → mangle → nat：新連線的第一個封包）→ INPUT（mangle → filter → security → nat）
+//   這台主機送出（OUTPUT）：OUTPUT（raw → mangle → nat → filter → security）→ POSTROUTING（mangle → nat）
+//   轉送（FORWARD，Docker 的容器）：PREROUTING → FORWARD（mangle → filter → security）→ POSTROUTING
+// 一條鏈 accept 只是這一條鏈放行，同一個 hook 上的下一條鏈還要再走；drop、reject 就結束了。
 // 連線追蹤（conntrack）：對方回的（reply）、三向交握之後的 ACK 與資料是 ESTABLISHED；ICMP 錯誤訊息是 RELATED；其他是 NEW。
 // 計數器（-v 看到的 pkts / bytes）、limit 的權杖、LOG 的紀錄只算真的送出去的封包（引擎自己在背景試的 QUIET 不算）。
 import { QUIET, ipLen } from './sim/core.js';
@@ -28,8 +33,14 @@ import { parseCidr, parseIp, fmtIp } from './ip.js';
 import { parseCidr6, parseIp6, fmtIp6 } from './ip6.js';
 import { jrAdd } from './jrlog.js';
 import { frameBytes } from './pcap.js';
+import { nftRun, ruleText, ETC_PROTO } from './nftrule.js';
 
+export { ETC_PROTO };
+
+/** iptables 看的兩個家族 */
 export const FAMS = ['ip', 'ip6'];
+/** 核心裡的表所屬的家族（nft list ruleset 照這個順序：nf_tables 的表是一個清單，這裡分開放，印的時候照建立的順序排） */
+export const NFAMS = ['ip', 'ip6', 'inet'];
 /** 每張表的內建鏈（iptables-nft 建立的順序，也是 iptables -L 印的順序） */
 export const BUILTIN = {
   filter: ['INPUT', 'FORWARD', 'OUTPUT'],
@@ -39,12 +50,28 @@ export const BUILTIN = {
   security: ['INPUT', 'FORWARD', 'OUTPUT'],
 };
 export const TABLES = Object.keys(BUILTIN);
+const BPRIO = { raw: -300, mangle: -150, filter: 0, security: 50 };
+/** iptables-nft 建的內建鏈在 nf_tables 裡的樣子（nft.c 的 xtables_ipv4）：類型與優先順序；不是這張表的內建鏈是 null */
+export function builtinBase(tname, hook) {
+  if (!(BUILTIN[tname] || []).includes(hook)) return null;
+  if (tname === 'nat') return { type: 'nat', prio: hook === 'PREROUTING' || hook === 'OUTPUT' ? -100 : 100 };
+  return { type: tname === 'mangle' && hook === 'OUTPUT' ? 'route' : 'filter', prio: BPRIO[tname] };
+}
+/** 鏈掛在哪裡：{ hook, type, prio }；不是 base chain（使用者的鏈）是 null */
+export function baseOf(tname, c) {
+  if (!c || !c.hook) return null;
+  if (c.type) return { hook: c.hook, type: c.type, prio: c.prio || 0 };
+  const b = builtinBase(tname, c.hook);
+  return { hook: c.hook, type: b ? b.type : 'filter', prio: b ? b.prio : 0 };
+}
+/** 掛上去的順序（同樣優先順序的，後掛的先走：nf_hook_entries_grow 插在第一個優先順序 >= 它的前面） */
+export const regNext = (nf) => (nf.rg = (nf.rg || 0) + 1);
 /** 有核心 netfilter 的設備：Linux 主機 */
 export const hasNf = (dev) => !!dev && dev.kind === 'host';
 
 // ───────────── 規則集 ─────────────
 const clone = (x) => JSON.parse(JSON.stringify(x));
-const empty = () => ({ ip: {}, ip6: {} });
+const empty = () => ({ ip: {}, ip6: {}, inet: {} });
 /** 開機時載入的規則（ufw 由它的模組加進來：見 addBootHook；Docker 在下面） */
 const BOOT = [];
 /** 其他模組（ufw）在開機時要加規則：fn(dev, nf)；sig(dev)：這台設備影響開機規則的設定（變了才重新算） */
@@ -72,13 +99,16 @@ export function nfOf(dev) {
 /** 複製一份規則集：計數器、limit 的權杖跟著複製過去（它們記在物件上，不在 JSON 裡） */
 function nfClone(old) {
   const nf = clone(old);
-  for (const fam of FAMS) for (const [tn, t] of Object.entries(old[fam] || {})) t.chains.forEach((c, k) => {
+  for (const fam of NFAMS) nf[fam] ||= {};
+  const cp = (a, b) => { if (CNT.has(a)) CNT.set(b, { ...CNT.get(a) }); if (TOK.has(a)) TOK.set(b, { ...TOK.get(a) }); };
+  for (const fam of NFAMS) for (const [tn, t] of Object.entries(old[fam] || {})) t.chains.forEach((c, k) => {
     const nc = nf[fam][tn].chains[k];
-    if (CNT.has(c)) CNT.set(nc, { ...CNT.get(c) });
+    cp(c, nc);
     c.rules.forEach((r, j) => {
       const nr = nc.rules[j];
-      if (CNT.has(r)) CNT.set(nr, { ...CNT.get(r) });
-      (r.m || []).forEach((m, i) => { if (TOK.has(m)) TOK.set(nr.m[i], { ...TOK.get(m) }); });
+      cp(r, nr);
+      (r.m || []).forEach((m, i) => cp(m, nr.m[i]));
+      (r.n || []).forEach((x, i) => cp(x, nr.n[i]));
     });
   });
   return nf;
@@ -98,14 +128,14 @@ export function nfCommit(dev, nf) { dev.netfilter = nf; }
 /** 重新開機：記憶體裡的規則不見了，回到開機時載入的那一份 */
 export function nfReboot(dev) { delete dev.netfilter; }
 
-/** 新的一張表（還沒有任何鏈） */
-export const newTable = () => ({ hs: 1, chains: [] });
+/** 新的一張表（還沒有任何鏈）：表的 handle 是整個 netns 一個計數器（++nft_net->table_handle），鏈和規則的 handle 是每張表自己的 */
+export const newTable = (nf) => ({ h: nf ? (nf.th = (nf.th || 0) + 1) : 0, hs: 1, chains: [] });
 export const tableOf = (nf, fam, name) => (nf[fam] || {})[name] || null;
 /** 建立這張表的一條內建鏈（已經有就用它）：policy ACCEPT、計數 0（nft_chain_builtin_add）；不是內建鏈回傳 null */
-export function builtinAdd(t, tname, chain) {
+export function builtinAdd(t, tname, chain, nf) {
   if (!(BUILTIN[tname] || []).includes(chain)) return null;
   let c = chainOf(t, chain);
-  if (!c) { c = { name: chain, h: t.hs++, hook: chain, policy: 'ACCEPT', rules: [] }; t.chains.push(c); }
+  if (!c) { c = { name: chain, h: t.hs++, hook: chain, policy: 'ACCEPT', rules: [], ...(nf ? { reg: regNext(nf) } : {}) }; t.chains.push(c); }
   return c;
 }
 /**
@@ -114,9 +144,9 @@ export function builtinAdd(t, tname, chain) {
  */
 export function tableMut(nf, fam, name, chain) {
   const f = (nf[fam] ||= {});
-  const t = (f[name] ||= newTable());
-  if (chain === null) for (const c of BUILTIN[name] || []) builtinAdd(t, name, c);
-  else if (chain !== undefined) builtinAdd(t, name, chain);
+  const t = (f[name] ||= newTable(nf));
+  if (chain === null) for (const c of BUILTIN[name] || []) builtinAdd(t, name, c, nf);
+  else if (chain !== undefined) builtinAdd(t, name, chain, nf);
   return t;
 }
 export const chainOf = (t, name) => (t ? t.chains.find((c) => c.name === name) || null : null);
@@ -125,10 +155,17 @@ export const nextHandle = (t) => t.hs++;
 
 // ───────────── 計數器、limit 的權杖（和 ACL 的命中次數一樣：跟著規則物件，不存檔） ─────────────
 const CNT = new WeakMap(), TOK = new WeakMap();
-/** 規則或內建鏈（policy）的計數：{ p（封包）, b（位元組） } */
-export const cntOf = (x) => CNT.get(x) || { p: 0, b: 0 };
-export function cntSet(x, p, b) { CNT.set(x, { p: +p || 0, b: +b || 0 }); }
-export function cntZero(x) { CNT.delete(x); }
+/** 規則、內建鏈（policy）或 nft 的 counter statement 的計數：{ p（封包）, b（位元組） }；nft 加的規則看它的 counter（沒有 counter 是 0） */
+export function cntOf(x) {
+  if (x && x.vsrc) x = x.vsrc; // iptables 眼裡的 nft 規則（ui/ipt-nft.js）：計數器是原來那一條的
+  if (x && x.n) { const s = x.n.find((y) => y.k === 'counter'); return (s && CNT.get(s)) || { p: 0, b: 0 }; }
+  return CNT.get(x) || { p: 0, b: 0 };
+}
+export function cntSet(x, p, b) {
+  if (x && x.n) { const s = x.n.find((y) => y.k === 'counter'); if (s) CNT.set(s, { p: +p || 0, b: +b || 0 }); return; }
+  CNT.set(x, { p: +p || 0, b: +b || 0 });
+}
+export function cntZero(x) { if (x && x.n) x.n.forEach((y) => CNT.delete(y)); else CNT.delete(x); }
 let QQ = false; // 這一次是引擎在背景試的（QUIET、IPv6 的 ctx.quiet）：結果照算，計數器、權杖、紀錄不動
 function bump(x, len) { if (QQ) return; const c = CNT.get(x); if (c) { c.p++; c.b += len; } else CNT.set(x, { p: 1, b: len }); }
 
@@ -183,8 +220,6 @@ function inNet(ip, s) {
 const ifMatch = (pat, name) => (pat.endsWith('+') ? String(name || '').startsWith(pat.slice(0, -1)) : pat === (name || ''));
 
 // ───────────── 封包的樣子 ─────────────
-/** /etc/protocols（netbase 6.4）：[名稱, 號碼, 別名…]（getprotobyname 名稱與別名都認、大小寫要一樣；getprotobynumber 回傳名稱） */
-export const ETC_PROTO = [['ip', 0, 'IP'], ['hopopt', 0, 'HOPOPT'], ['icmp', 1, 'ICMP'], ['igmp', 2, 'IGMP'], ['ggp', 3, 'GGP'], ['ipencap', 4, 'IP-ENCAP'], ['st', 5, 'ST'], ['tcp', 6, 'TCP'], ['egp', 8, 'EGP'], ['igp', 9, 'IGP'], ['pup', 12, 'PUP'], ['udp', 17, 'UDP'], ['hmp', 20, 'HMP'], ['xns-idp', 22, 'XNS-IDP'], ['rdp', 27, 'RDP'], ['iso-tp4', 29, 'ISO-TP4'], ['dccp', 33, 'DCCP'], ['xtp', 36, 'XTP'], ['ddp', 37, 'DDP'], ['idpr-cmtp', 38, 'IDPR-CMTP'], ['ipv6', 41, 'IPv6'], ['ipv6-route', 43, 'IPv6-Route'], ['ipv6-frag', 44, 'IPv6-Frag'], ['idrp', 45, 'IDRP'], ['rsvp', 46, 'RSVP'], ['gre', 47, 'GRE'], ['esp', 50, 'IPSEC-ESP'], ['ah', 51, 'IPSEC-AH'], ['skip', 57, 'SKIP'], ['ipv6-icmp', 58, 'IPv6-ICMP'], ['ipv6-nonxt', 59, 'IPv6-NoNxt'], ['ipv6-opts', 60, 'IPv6-Opts'], ['rspf', 73, 'RSPF', 'CPHB'], ['vmtp', 81, 'VMTP'], ['eigrp', 88, 'EIGRP'], ['ospf', 89, 'OSPFIGP'], ['ax.25', 93, 'AX.25'], ['ipip', 94, 'IPIP'], ['etherip', 97, 'ETHERIP'], ['encap', 98, 'ENCAP'], ['pim', 103, 'PIM'], ['ipcomp', 108, 'IPCOMP'], ['vrrp', 112, 'VRRP'], ['l2tp', 115, 'L2TP'], ['isis', 124, 'ISIS'], ['sctp', 132, 'SCTP'], ['fc', 133, 'FC'], ['mobility-header', 135, 'Mobility-Header'], ['udplite', 136, 'UDPLite'], ['mpls-in-ip', 137, 'MPLS-in-IP'], ['manet', 138], ['hip', 139, 'HIP'], ['shim6', 140, 'Shim6'], ['wesp', 141, 'WESP'], ['rohc', 142, 'ROHC'], ['ethernet', 143, 'Ethernet']];
 /** 規則上的 -p（名稱）→ 號碼：/etc/protocols 的名稱，加上 libxtables 自己認的（all、icmpv6、mh…） */
 export const PROTO_NUM = { ...Object.fromEntries(ETC_PROTO.map(([n, v]) => [n, v])), all: 0, icmpv6: 58, 'ipv6-mh': 135, mh: 135 };
 const SIM_PROTO = { icmp: 1, igmp: 2, tcp: 6, udp: 17, dhcp: 17, gre: 47, esp: 50, ah: 51, eigrp: 88, ospf: 89, pim: 103, vrrp: 112, ipv6ip: 41 };
@@ -343,12 +378,15 @@ function ruleMatch(state, dev, r, F) {
 }
 
 // ───────────── 走一條鏈 ─────────────
+const NAT_T = new Set(['DNAT', 'REDIRECT', 'SNAT', 'MASQUERADE']);
 /**
- * 從內建鏈 base 開始走（跳到使用者的鏈、RETURN、-g）。回傳 { v: 'ACCEPT' | 'DROP' | 'REJECT' | 'CONT'（nat 表沒有決定）, r（決定的規則）, c（那條鏈）, pol（是內建鏈的預設政策決定的）, x（REJECT / NAT 的選項） }
+ * 從 base chain start 開始走（跳到使用者的鏈、RETURN、-g / goto）。回傳 { v: 'ACCEPT' | 'DROP' | 'REJECT', r（決定的規則）, c（那條鏈）, pol（是 base chain 的預設政策決定的）,
+ * x（REJECT / NAT 的選項）, nat（nat 類型的鏈做了哪一種轉換） }。nat：這條鏈是 nat 類型（只有 nat 類型的鏈 DNAT、SNAT 才算數）
  */
-function runChain(state, dev, t, start, F, hookName, fam, tname) {
+function runChain(state, dev, t, start, F, hookName, fam, nat) {
   const stack = [];
   let c = start, i = 0, depth = 0;
+  const io = { bump: (s) => bump(s, F.len), log: (s) => nftLog(state, dev, s, F), limit: (s) => nftLimit(s, F) };
   for (let guard = 0; guard < 10000; guard++) {
     if (i >= c.rules.length) {
       if (stack.length) { ({ c, i } = stack.pop()); continue; }
@@ -357,55 +395,71 @@ function runChain(state, dev, t, start, F, hookName, fam, tname) {
       return { v: start.policy || 'ACCEPT', c: start, pol: true };
     }
     const r = c.rules[i++];
-    if (!ruleMatch(state, dev, r, F)) continue;
-    bump(r, F.len);
-    const j = r.j;
-    if (!j) continue;
+    let j, g = false, x;
+    if (r.n) {
+      // nft 加的規則：statement 一個一個做（counter、log 在走到的時候才算）
+      const a = nftRun(r, F, io);
+      if (!a) continue;
+      if (a.v === 'NAT') { if (nat) return { v: 'ACCEPT', r, c, nat: a.nat, x: a.x }; continue; }
+      if (a.v === 'JUMP' || a.v === 'GOTO') { j = a.c; g = a.v === 'GOTO'; } else j = a.v;
+      x = a.x;
+    } else {
+      if (!ruleMatch(state, dev, r, F)) continue;
+      bump(r, F.len);
+      j = r.j; g = !!r.g; x = r.x;
+      if (!j) continue;
+      if (j === 'LOG') { logPacket(state, dev, r.x || {}, F, hookName, fam); continue; }
+      if (NAT_T.has(j)) { if (nat) return { v: 'ACCEPT', r, c, nat: j, x: r.x || {} }; continue; }
+      if (j === 'MARK' || j === 'CONNMARK' || j === 'TCPMSS' || j === 'NOTRACK' || j === 'CT' || j === 'NFLOG') continue;
+    }
     if (j === 'ACCEPT' || j === 'DROP') return { v: j, r, c };
     if (j === 'QUEUE') return { v: 'DROP', r, c }; // 送給使用者空間的佇列：沒有程式在收（nfnetlink_queue 沒有人綁），核心丟掉
-    if (j === 'REJECT') return { v: 'REJECT', r, c, x: r.x || {} };
-    if (j === 'LOG') { logPacket(state, dev, r.x || {}, F, hookName, fam); continue; }
+    if (j === 'REJECT') return { v: 'REJECT', r, c, x: x || {} };
     if (j === 'RETURN') {
       if (stack.length) { ({ c, i } = stack.pop()); continue; }
       bump(start, F.len);
       return { v: start.policy || 'ACCEPT', c: start, pol: true };
     }
-    if (tname === 'nat' && (j === 'DNAT' || j === 'REDIRECT' || j === 'SNAT' || j === 'MASQUERADE')) return { v: 'ACCEPT', r, c, nat: j, x: r.x || {} };
-    if (j === 'MARK' || j === 'CONNMARK' || j === 'TCPMSS' || j === 'NOTRACK' || j === 'CT' || j === 'NFLOG') continue;
     const next = chainOf(t, j);
     if (!next) continue;
     if (++depth > 100) return { v: 'DROP', r, c };
-    if (!r.g) stack.push({ c, i });
+    if (!g) stack.push({ c, i });
     c = next; i = 0;
   }
   return { v: 'DROP' };
 }
 
-/**
- * 一張表掛在這個 hook 的每一條內建鏈（base chain）依序走：看的是鏈掛在哪個 hook，不是名字（iptables -E 改了名字還是照樣掛著；
- * nft 也可以在同一個 hook 掛好幾條）。ACCEPT 只是這一條鏈放行，同一個 hook 的下一條鏈還要再走；nat 表第一個做了轉換的就算數
- */
+/** 這張表掛在這個 hook 的 base chain（只有一張表的時候：Docker 的 DNAT 用這個） */
 function runHook(state, dev, t, hook, F, fam, tname) {
   let res = { v: 'ACCEPT' };
   for (const c of t.chains) {
-    if (c.hook !== hook) continue;
-    res = runChain(state, dev, t, c, F, hook, fam, tname);
+    const b = baseOf(tname, c);
+    if (!b || b.hook !== hook) continue;
+    res = runChain(state, dev, t, c, F, hook, fam, b.type === 'nat');
     if (res.v !== 'ACCEPT' || res.nat) return res;
   }
   return res;
 }
 
-/** 封包在這個點依序經過的 (表, 內建鏈) */
-const PATH = {
-  in: [['raw', 'PREROUTING'], ['mangle', 'PREROUTING'], ['nat', 'PREROUTING'], ['mangle', 'INPUT'], ['filter', 'INPUT'], ['security', 'INPUT'], ['nat', 'INPUT']],
-  out: [['raw', 'OUTPUT'], ['mangle', 'OUTPUT'], ['nat', 'OUTPUT'], ['filter', 'OUTPUT'], ['security', 'OUTPUT'], ['mangle', 'POSTROUTING'], ['nat', 'POSTROUTING']],
-  fwd: [['raw', 'PREROUTING'], ['mangle', 'PREROUTING'], ['nat', 'PREROUTING'], ['mangle', 'FORWARD'], ['filter', 'FORWARD'], ['security', 'FORWARD'], ['mangle', 'POSTROUTING'], ['nat', 'POSTROUTING']],
-};
+/** 封包在這個點依序經過的 hook */
+const PATH = { in: ['PREROUTING', 'INPUT'], out: ['OUTPUT', 'POSTROUTING'], fwd: ['PREROUTING', 'FORWARD', 'POSTROUTING'] };
+/**
+ * 掛在這個 hook 上的 base chain（ip 或 ip6 的表、加上 inet 的表）：照優先順序，一樣的後掛的先走。
+ * 回傳 [{ t, tname, tfam（表的家族）, c, type, prio }]；flags dormant 的表不算
+ */
+export function hookChains(nf, fam, hook) {
+  const out = [];
+  for (const tf of [fam, 'inet']) for (const [tname, t] of Object.entries(nf[tf] || {})) {
+    if (t.dormant) continue;
+    for (const c of t.chains) { const b = baseOf(tname, c); if (b && b.hook === hook) out.push({ t, tname, tfam: tf, c, type: b.type, prio: b.prio, reg: c.reg || 0, k: out.length }); }
+  }
+  return out.sort((a, b) => a.prio - b.prio || b.reg - a.reg || a.k - b.k);
+}
 /** 這台主機現在有沒有任何會影響封包的規則（沒有的話不用一個一個看） */
 export function nfActive(dev, fam) {
   if (!hasNf(dev)) return false;
-  const f = nfOf(dev)[fam] || {};
-  return Object.values(f).some((t) => t.chains.some((c) => c.rules.length || c.policy === 'DROP'));
+  const nf = nfOf(dev);
+  return [nf[fam] || {}, nf.inet || {}].some((f) => Object.values(f).some((t) => !t.dormant && t.chains.some((c) => c.rules.length || c.policy === 'DROP')));
 }
 
 /**
@@ -418,7 +472,7 @@ export function nfHook(state, dev, where, pkt, meta = {}) {
   NOW = (state && state.clock) || 0;
   QQ = QUIET || !!meta.quiet;
   const nf = nfOf(dev);
-  let F = factsOf(dev, pkt, meta), path = PATH[where], nat = null, fwd = false;
+  let F = factsOf(dev, pkt, meta), hooks = PATH[where], nat = null, fwd = false;
   // 容器回的封包（Docker 發佈的埠）：連線追蹤記得這條連線被 DNAT 到容器，回應是從 docker0 轉送出去的 —— 走 FORWARD，不是 OUTPUT
   if (where === 'out' && dev.docker && F.ct !== 'NEW' && !pkt.icmpErr) {
     const o = { proto: pkt.proto, src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport };
@@ -426,32 +480,36 @@ export function nfHook(state, dev, where, pkt, meta = {}) {
     const to = d && natTo(d.x.to, F.v6);
     if (to && inDockerNet(to.ip)) {
       F = factsOf(dev, { ...pkt, src: to.ip, sport: to.port ?? pkt.sport }, { ...meta, in: DOCKER_IF, ct: F.ct });
-      path = PATH.fwd; fwd = true;
+      hooks = PATH.fwd; fwd = true;
     }
   }
-  for (let k = 0; k < path.length; k++) {
-    const [tname, base] = path[k], t = tableOf(nf, fam, tname);
-    if (!t) continue;
-    let res;
-    if (tname === 'nat' && F.ct !== 'NEW') {
-      // nat 表只看每條連線的第一個封包；後面的封包照連線追蹤記得的轉換（往容器的照樣轉給容器）
-      if (!(where === 'in' && base === 'PREROUTING' && dev.docker)) continue;
-      res = dnatOf(state, dev, nf, fam, F);
-      if (!res) continue;
-    } else res = runHook(state, dev, t, base, F, fam, tname);
-    if (res.nat && !nat) nat = { j: res.nat, x: res.x, table: tname, chain: base };
-    // DNAT 成容器的位址：路由決定往 docker0 送 —— 接下來是 FORWARD 那一路（filter 的 FORWARD 鏈），不是 INPUT
-    if (where === 'in' && tname === 'nat' && base === 'PREROUTING' && res.nat === 'DNAT' && dev.docker) {
-      const to = natTo(res.x.to, F.v6);
-      if (to && inDockerNet(to.ip)) {
-        F = factsOf(dev, { ...pkt, dst: to.ip, dport: to.port ?? pkt.dport }, { ...meta, out: DOCKER_IF, ct: F.ct });
-        path = [...PATH.fwd.slice(PATH.fwd.findIndex((x) => x[0] === 'mangle' && x[1] === 'FORWARD'))]; k = -1; fwd = true;
-        continue;
+  for (let h = 0; h < hooks.length; h++) {
+    const hook = hooks[h], list = hookChains(nf, fam, hook);
+    let reroute = false;
+    for (const e of list) {
+      const { t, tname, tfam, c } = e;
+      let res;
+      if (e.type === 'nat' && F.ct !== 'NEW') {
+        // nat 類型的鏈只看每條連線的第一個封包；後面的封包照連線追蹤記得的轉換（往容器的照樣轉給容器：Docker 的規則在 iptables 的 nat 表）
+        if (!(where === 'in' && hook === 'PREROUTING' && dev.docker && tname === 'nat' && tfam === fam)) continue;
+        res = dnatOf(state, dev, nf, fam, F);
+        if (!res) continue;
+      } else res = runChain(state, dev, t, c, F, hook, fam, e.type === 'nat');
+      if (res.nat && !nat) nat = { j: res.nat, x: res.x, table: tname, fam: tfam, chain: c.name };
+      // DNAT 成容器的位址：PREROUTING 剩下的鏈看的是轉換之後的位址，之後路由決定往 docker0 送 —— 接下來是 FORWARD 那一路（filter 的 FORWARD 鏈），不是 INPUT
+      if (where === 'in' && hook === 'PREROUTING' && res.nat === 'DNAT' && dev.docker && !reroute) {
+        const to = natTo(res.x.to, F.v6);
+        if (to && inDockerNet(to.ip)) {
+          F = factsOf(dev, { ...pkt, dst: to.ip, dport: to.port ?? pkt.dport }, { ...meta, out: DOCKER_IF, ct: F.ct });
+          reroute = true; fwd = true;
+          continue;
+        }
       }
+      if (res.v === 'ACCEPT') continue;
+      const at = { table: tname, fam: tfam, chain: res.c ? res.c.name : c.name, base: c.name, n: res.r && res.c ? res.c.rules.indexOf(res.r) + 1 : 0, pol: !!res.pol, rule: res.r || null, nft: !!(c.type || tfam === 'inet' || (res.r && res.r.n)) };
+      return { v: res.v, at, x: res.x || {}, fam, F, nat, fwd };
     }
-    if (res.v === 'ACCEPT') continue;
-    const at = { table: tname, chain: res.c ? res.c.name : base, n: res.r && res.c ? res.c.rules.indexOf(res.r) + 1 : 0, pol: !!res.pol, rule: res.r || null };
-    return { v: res.v, at, x: res.x || {}, fam, F, nat, fwd };
+    if (reroute) { hooks = ['FORWARD', 'POSTROUTING']; h = -1; }
   }
   return { v: 'ACCEPT', fam, F, nat, fwd };
 }
@@ -472,15 +530,15 @@ function dockerBase(nf) {
     appR(t, chainAdd(t, ISO1), { j: 'RETURN' }); appR(t, chainAdd(t, ISO2), { j: 'RETURN' });
   }
   // setupIPForwarding：ip_forward 原本是 0，打開它，iptables -P FORWARD DROP（這時才建立 filter 的 FORWARD 鏈）；ip6tables 開著，IPv6 的也是
-  for (const fam of FAMS) builtinAdd(tableOf(nf, fam, 'filter'), 'filter', 'FORWARD').policy = 'DROP';
+  for (const fam of FAMS) builtinAdd(tableOf(nf, fam, 'filter'), 'filter', 'FORWARD', nf).policy = 'DROP';
   // 預設的 bridge 網路（只有 IPv4）：setupIPTablesInternal、ProgramChain、EnsureJumpRule（nat 的內建鏈也是第一次 -I / -A 才建立）
   const nat = tableOf(nf, 'ip', 'nat'), t = tableOf(nf, 'ip', 'filter'), fw = chainOf(t, 'FORWARD');
-  insR(nat, builtinAdd(nat, 'nat', 'POSTROUTING'), { s: DOCKER_NET, o: DOCKER_IF, on: true, j: 'MASQUERADE' });
+  insR(nat, builtinAdd(nat, 'nat', 'POSTROUTING', nf), { s: DOCKER_NET, o: DOCKER_IF, on: true, j: 'MASQUERADE' });
   insR(nat, chainOf(nat, 'DOCKER'), { i: DOCKER_IF, j: 'RETURN' });
   insR(t, fw, { i: DOCKER_IF, o: DOCKER_IF, j: 'ACCEPT' });
   insR(t, fw, { i: DOCKER_IF, o: DOCKER_IF, on: true, j: 'ACCEPT' });
-  appR(nat, builtinAdd(nat, 'nat', 'PREROUTING'), { m: [{ n: 'addrtype', dst: ['LOCAL'] }], j: 'DOCKER' });
-  appR(nat, builtinAdd(nat, 'nat', 'OUTPUT'), { d: '127.0.0.0/8', dn: true, m: [{ n: 'addrtype', dst: ['LOCAL'] }], j: 'DOCKER' });
+  appR(nat, builtinAdd(nat, 'nat', 'PREROUTING', nf), { m: [{ n: 'addrtype', dst: ['LOCAL'] }], j: 'DOCKER' });
+  appR(nat, builtinAdd(nat, 'nat', 'OUTPUT', nf), { d: '127.0.0.0/8', dn: true, m: [{ n: 'addrtype', dst: ['LOCAL'] }], j: 'DOCKER' });
   insR(t, fw, { o: DOCKER_IF, j: 'DOCKER' });
   insR(t, fw, { o: DOCKER_IF, m: [{ n: 'conntrack', st: ['RELATED', 'ESTABLISHED'] }], j: 'ACCEPT' });
   insR(t, fw, { j: ISO1 });
@@ -636,6 +694,21 @@ function logPacket(state, dev, x, F) {
   if (QQ || !state) return;
   jrAdd(state, dev.id, { k: 'kern', m: logText(F, x), p: x.level ?? 4 });
 }
+/** nft 的 log（nft_log.c）：有 group 的是 nfnetlink_log（交給使用者空間的程式，沒有人收就沒了）、level audit 寫進稽核紀錄，其他和 LOG 一樣印到核心的紀錄 */
+function nftLog(state, dev, s, F) {
+  if (s.group != null || s.level === 8) return;
+  logPacket(state, dev, { prefix: s.prefix || '', level: s.level ?? 4, flags: s.flags || 0 }, F);
+}
+/** nft 的 limit（nft_limit.c）：封包的權杖桶裝 burst 個、每 unit/rate 秒補一個；位元組的桶裝 rate + burst 個位元組 */
+function nftLimit(s, F) {
+  const per = s.unit / (s.rate || 1), cap = s.bytes ? s.rate + (s.burst || 0) : s.burst || 5, cost = s.bytes ? F.len || 0 : 1;
+  let b = TOK.get(s);
+  if (!b) b = { tok: cap, t: NOW };
+  const tok = Math.min(cap, b.tok + (NOW - b.t) / (s.bytes ? s.unit / (s.rate || 1) : per));
+  if (tok < cost) { if (!QQ) TOK.set(s, { tok, t: NOW }); return false; }
+  if (!QQ) TOK.set(s, { tok: tok - cost, t: NOW });
+  return true;
+}
 
 // ───────────── 規則寫成 iptables -S 的樣子（遊戲的說明也用這個） ─────────────
 /** 位址寫成存檔的樣子（save_ipv4_addr、save_ipv6_addr）：一定帶著前綴長度（10.0.0.1/32）；遮罩不連續的寫成 /255.0.255.0 */
@@ -724,7 +797,14 @@ export function nfWhy(dev, v) {
   const tool = v.fam === 'ip6' ? 'ip6tables' : 'iptables', a = v.at, act = v.v === 'DROP' ? '丟掉（DROP：送的人什麼都收不到，只能等到逾時）' : `拒絕（REJECT ${v.x.with || (v.fam === 'ip6' ? 'icmp6-port-unreachable' : 'icmp-port-unreachable')}）`;
   const where = a.table === 'filter' ? `${a.chain} 鏈` : `${a.table} 表的 ${a.chain} 鏈`;
   const fwd = v.fwd ? (v.F && v.F.in === DOCKER_IF ? '（容器回的封包是從 docker0 轉送出去的：走 FORWARD，不經過 OUTPUT）' : '（發佈給容器的埠：封包在 nat 表的 PREROUTING 被 DNAT 成容器的位址，接下來走的是 FORWARD 鏈、不是 INPUT —— 所以 INPUT 與 ufw 的規則管不到它，要擋得寫在 DOCKER-USER）') : '';
-  if (a.pol) return `${dev.name} 的 ${tool}：${where}沒有任何一條規則放行這個封包，走到最後是預設政策 ${a.chain === v.at.chain ? (chainPolicy(dev, v.fam, a.table, a.chain) || 'DROP') : 'DROP'}，封包被${act}${fwd}`;
+  if (a.nft) {
+    // nft 的表（或是 nft 加進 iptables 的表的規則）：用 nft list 的寫法說
+    const tw = `table ${a.fam} ${a.table} 的 ${a.chain} 鏈`, nact = v.v === 'DROP' ? '丟掉（drop：送的人什麼都收不到，只能等到逾時）' : `拒絕（reject：送回 ${v.x.with || 'icmp-port-unreachable'}）`;
+    if (a.pol) return `${dev.name} 的 nftables：${tw}沒有任何一條規則放行這個封包，走到最後是鏈的預設政策 policy drop，封包被${nact}${fwd}`;
+    const txt = a.rule && a.rule.n ? ruleText(a.rule, { fam: a.fam }) : ruleSpec(a.chain, a.rule, v.fam);
+    return `${dev.name} 的 nftables：${tw}裡 handle ${a.rule ? a.rule.h : '?'} 的規則（${txt}）把封包${nact}${fwd}`;
+  }
+  if (a.pol) return `${dev.name} 的 ${tool}：${where}沒有任何一條規則放行這個封包，走到最後是預設政策 ${a.chain === v.at.chain ? (chainPolicy(dev, a.fam || v.fam, a.table, a.chain) || 'DROP') : 'DROP'}，封包被${act}${fwd}`;
   return `${dev.name} 的 ${tool}：${where}的第 ${a.n} 條規則（${ruleSpec(a.chain, a.rule, v.fam)}）把封包${act}${fwd}`;
 }
 function chainPolicy(dev, fam, table, chain) {

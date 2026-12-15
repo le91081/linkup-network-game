@@ -24,7 +24,8 @@ import { iosSession } from '../engine/ios.js';
 import { fortiSession } from '../engine/fortios.js';
 import { iosRun, IOS_CMDS, consoleFollow } from './cli.js';
 import { counters, onBulk, setTap } from '../engine/wire.js';
-import { tcpdumpStart } from './term-tcpdump.js';
+import { tcpdumpStart, servName } from './term-tcpdump.js';
+import { nftMain, NFTABLES_CONF } from './term-nft.js';
 import { ssRun } from './term-ss.js';
 import { allocPid } from '../engine/procs.js';
 import { loadAvg, loadText, meminfoLines, memInfo, procTable } from '../engine/proctab.js';
@@ -688,7 +689,7 @@ export function buildTerminal(ctx, body) {
   // environ：程式看得到的環境變數（export 的，加上這個指令前面的 X=1）
   const pipeEnv = (over) => ({ readFile, writeFile: (n, l, a) => xfer.writeText(n, l, a), environ: envOf(bashOf(), pwd(), over) });
   /** cat、grep 讀得到的系統檔 */
-  const SYS_RE = /^\/etc\/(resolv\.conf|os-release|lsb-release|hostname|hosts|passwd|group|machine-id|machine-info)$|^\/proc\/(uptime|loadavg|meminfo|swaps|sys\/kernel\/(pid_max|hostname|random\/boot_id))$|^\/sys\/class\/dmi\/id\/(sys_vendor|product_name|product_version|product_family|bios_vendor|bios_version|bios_date|chassis_type|chassis_vendor|board_vendor|board_name)$/;
+  const SYS_RE = /^\/etc\/(resolv\.conf|os-release|lsb-release|hostname|hosts|passwd|group|machine-id|machine-info|nftables\.conf)$|^\/proc\/(uptime|loadavg|meminfo|swaps|sys\/kernel\/(pid_max|hostname|random\/boot_id))$|^\/sys\/class\/dmi\/id\/(sys_vendor|product_name|product_version|product_family|bios_vendor|bios_version|bios_date|chassis_type|chassis_vendor|board_vendor|board_name)$/;
   /** 只有 root 讀得到的（/sys/class/dmi/id 的序號與 UUID 是 0400） */
   const ROOT_FILE = /^\/sys\/class\/dmi\/id\/(product_serial|product_uuid|board_serial|chassis_serial)$/;
   // /etc/hostname 被 hostnamectl 刪掉、/etc/machine-info 還沒有建（沒有設過 pretty 名稱、chassis 這些）的時候就是沒有這個檔
@@ -1102,12 +1103,13 @@ export function buildTerminal(ctx, body) {
       if (sudo) sudoLog(text);
       return { ok: true, name: base, stream: false, files: [], err: [], run: (lines, final) => {
         if (!final) return { lines: [], err: [], status: 0, closed: false };
-        const r = iptRun(sudo, argv, IPT_STDIN.has(base) ? lines.map((l) => l.t) : null);
+        // nft 只有 -f - / -f /dev/stdin 才讀標準輸入
+        const r = base === 'nft' ? nftRun(sudo, argv, lines.map((l) => l.t)) : iptRun(sudo, argv, IPT_STDIN.has(base) ? lines.map((l) => l.t) : null);
         for (const h of r.hints) if (pRef) pRef.hints.push({ t: h, c: 'hint' });
         return { lines: r.out.map((t) => ({ t, c: 'pre' })), err: r.err, status: r.code, closed: false };
       } };
     };
-    const isIpt = (words) => { const w = words[0] === 'sudo' ? words[1] : words[0]; return IPT_PROGS.has(String(w || '').replace(/^.*\//, '')); };
+    const isIpt = (words) => { const w = words[0] === 'sudo' ? words[1] : words[0], b = String(w || '').replace(/^.*\//, ''); return IPT_PROGS.has(b) || b === 'nft'; };
     if (n > 1 && file(first.out)) chain.push(tap(opened[0].o));
     for (let i = 1; i < n; i++) {
       // 最後一段的輸出直接上畫面（沒有 > 檔名、不是 $( ) 收起來的）：grep --color=auto 會上色
@@ -1147,7 +1149,7 @@ export function buildTerminal(ctx, body) {
     }
     // 指令可能要等一陣子（連線卡住、ftp> 等你輸入）：一邊等一邊看 —— 變成互動的就不接管線；新的說明馬上印出來（不用等指令結束才知道它卡住了）
     p.capturing = true;
-    iptStdin = IPT_STDIN.has(String(prog).replace(/^.*\//, '')) ? first.inLines || null : null;
+    iptStdin = IPT_STDIN.has(String(prog).replace(/^.*\//, '')) || String(prog).replace(/^.*\//, '') === 'nft' ? first.inLines || null : null;
     const job = run(first.text, true, true);
     let settled = false;
     job.then(() => { settled = true; }, () => { settled = true; });
@@ -1524,6 +1526,8 @@ export function buildTerminal(ctx, body) {
     else if (c === 'ss') ssCmd(sudo, line);
     // iptables 1.8.10（nf_tables）的那一家：iptables、ip6tables、iptables-save、iptables-restore …（ui/term-iptables.js）
     else if (IPT_PROGS.has(c.replace(/^.*\//, '')) && (!c.includes('/') || /^(\/usr)?\/sbin\/[^/]+$/.test(c))) iptCmd(sudo, line);
+    // nftables 1.0.9 的 nft（ui/term-nft.js）
+    else if (c === 'nft' || /^(\/usr)?\/sbin\/nft$/.test(c)) nftCmd(sudo, line);
     // procps-ng 4.0.4 的 ps、uptime、free、w 與 coreutils 9.4 的 who、users（ui/term-ps.js、ui/term-procps.js）
     else if (c === 'lsb_release' || c === 'hostnamectl') sysinfoCmd(c, sudo, line, envOf(bashOf(), pwd(), cmdEnv));
     // journalctl（systemd 255：ui/term-journal.js；紀錄是 engine/journal.js 算的）。到終端機的輸出交給 less（ui/term-pager.js）
@@ -2608,6 +2612,41 @@ export function buildTerminal(ctx, body) {
     for (const l of r.hints) print(l, 'hint');
     setCode(r.code);
   }
+  /**
+   * nftables 1.0.9 的 nft（ui/term-nft.js）。words 是 argv；stdin 是管線、< 檔案給的那幾行（-f - 才讀）。回傳 { out, err, hints, code }
+   */
+  function nftRun(sudo, words, stdin) {
+    const { resolve } = hostNames();
+    // 介面的號碼和 ip link 一樣：lo 是 1，接著是網路卡、docker0、veth
+    const ifs = ['lo', ...dev.ifaces.map((i) => i.id)];
+    if (dev.docker) { ifs.push('docker0'); for (const x of dev.docker.containers.filter((y) => y.state === 'running')) ifs.push(`veth${x.id.slice(1, 8)}`); }
+    const DIR = /^\/(etc|usr|usr\/sbin|usr\/bin|usr\/share|tmp|home|var|root|run|proc|sys|dev|opt|srv|mnt|boot|lib)?\/?$/;
+    const r = nftMain(words, {
+      dev, root: sudo,
+      fwd: (nm, v6) => resolve(nm).filter((a) => a.v === (v6 ? 6 : 4)).map((a) => (v6 ? fmtIp6(a.n) : fmtIp(a.n))),
+      readFile: (p) => { const q = normPath(p, pwd()); return DIR.test(q) ? { err: 'Is a directory' } : readFile(q); },
+      stdin, ifIndex: (nm) => ifs.indexOf(nm) + 1, ifName: (n) => ifs[n - 1] || null, serv: (port, proto) => servName(port, proto),
+    });
+    const out = [], err = [], hints = [];
+    for (const l of r.lines) (l.h ? hints : l.e ? err : out).push(l.t);
+    if (r.changed) ctx.commit(true);
+    const told = (app.iptTold ||= {});
+    const once = (k, t) => { if (!told[k]) { told[k] = true; hints.push('  ↳ ' + t); } };
+    if (!sudo && err.some((e) => /you must be root|Operation not permitted/.test(e))) once('nft-root', 'nft 要和核心的 nf_tables 說話（netlink），那要 CAP_NET_ADMIN：一般帳號連列出規則都不行。前面加 sudo');
+    if (err.some((e) => /is managed by iptables-nft/.test(e))) once('nft-xt', '這張表是 iptables（ufw、docker 也是用它）建的：iptables 1.8.10 把規則寫進核心的 nf_tables，nft 看得到，只是 -m conntrack、-j LOG 這些擴充模組在核心裡是「xt」運算式，nft 用 iptables 的翻譯印出來。要改它請用 iptables，nft 改了 iptables 會讀不懂');
+    if (r.rules) once('nft-persist', 'nft 改的規則只在記憶體裡：重新開機就不見了。要開機時自動載入，寫進 /etc/nftables.conf 再 sudo systemctl enable nftables（Ubuntu 24.04 預設沒有啟用這個服務）');
+    return { out, err, hints, code: r.code };
+  }
+  /** 終端機上打的 nft（不在管線右邊的） */
+  function nftCmd(sudo, line) {
+    const words = shellWords(line, shVars()).slice(sudo ? 1 : 0), stdin = iptStdin;
+    iptStdin = null;
+    const r = nftRun(sudo, words, stdin);
+    for (const l of r.out) print(l, 'pre stdout');
+    for (const l of r.err) print(l, 'bad stderr');
+    for (const l of r.hints) print(l, 'hint');
+    setCode(r.code);
+  }
   function tcpdumpCmd(sudo, line, e, piped) {
     const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
     const ctrs = dev.docker ? dev.docker.containers.filter((x) => x.state === 'running') : [];
@@ -3063,6 +3102,7 @@ export function buildTerminal(ctx, body) {
     if (path === '/etc/hostname') return [pre(ETCHOST())];
     if (path === '/proc/sys/kernel/hostname') return [pre(KHOST())];
     if (path === '/etc/lsb-release') return LSB_RELEASE.map(pre);
+    if (path === '/etc/nftables.conf') return NFTABLES_CONF.map(pre);
     // systemd-machine-id-setup 在安裝時寫的；boot_id 每次開機核心重新產生（有連字號的 UUID）
     if (path === '/etc/machine-id') return [pre(machineIdOf(dev))];
     if (path === '/proc/sys/kernel/random/boot_id') return [pre(uuidDashed(bootIdOf(st(), dev)))];

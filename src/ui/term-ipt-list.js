@@ -4,6 +4,7 @@
 // 解析指令、改規則的那一半在 ui/term-iptables.js。
 import { BUILTIN, ETC_PROTO, tableOf, cntOf, protoNum, ruleSpec, netOfStr } from '../engine/netfilter.js';
 import { XT, STD_HELP, helpOf } from './term-xt.js';
+import { iptView, NftParseFail } from './ipt-nft.js';
 import { fmtIp } from '../engine/ip.js';
 import { fmtIp6 } from '../engine/ip6.js';
 
@@ -58,6 +59,15 @@ export function viewOf(t, tname) {
 }
 /** nft_chain_find：內建鏈的格子或使用者的鏈 */
 export const findChain = (v, name) => (Object.prototype.hasOwnProperty.call(v.base, name) ? v.base[name] : null) || v.user.find((c) => c.name === name) || null;
+/**
+ * nft 寫的規則在 iptables 眼裡的樣子（nft_rule_to_iptables_command_state）：還原不了的印 Error: …，丟 NftParseFail（呼叫的人印 Parsing nftables rule failed）
+ */
+export function asIpt(io, r, fam) {
+  if (!r || !r.n) return r;
+  const { r: v, errs } = iptView(r, fam, protoToName);
+  if (errs.length) { for (const e of errs) io.err(`Error: ${e}\n`); throw new NftParseFail(errs); }
+  return v;
+}
 /** 有沒有 iptables 認不得的規則（nft 加的、iptables 寫不出來的東西：r.nx） */
 export const chainIncompat = (c) => !!c && (c.alien || c.rules.some((r) => r.nx));
 /** 快取裡（iptables 看得到）的每一條鏈 */
@@ -76,7 +86,8 @@ export function listChains(v, tname, only) {
 /** 被幾條規則跳過來（-j / -g）：iptables -L 的 (N references) */
 export function refsOf(t, name) {
   let n = 0;
-  for (const c of t ? t.chains : []) for (const r of c.rules) if (r.j === name && !XT[r.j]) n++;
+  // 核心的 chain->use：nft 寫的規則 jump / goto 過來的也算
+  for (const c of t ? t.chains : []) for (const r of c.rules) if (r.n ? r.n.some((x) => x.k === 'v' && x.c === name) : r.j === name && !XT[r.j]) n++;
   return n;
 }
 
@@ -194,8 +205,8 @@ export function listRules(io, nf, fam, tname, chain, rulenum, fmt, ctx) {
       const [a, b] = headerLines(c, fmt, refsOf(t, c.name));
       io.out(a + '\n' + b + '\n');
     }
-    if (rulenum > 0) { const r = c.rules[rulenum - 1]; if (r) io.out(ruleLine(r, fam, rulenum, fmt, ctx) + '\n'); return; }
-    c.rules.forEach((r, i) => io.out(ruleLine(r, fam, i + 1, fmt, ctx) + '\n'));
+    if (rulenum > 0) { const r = c.rules[rulenum - 1]; if (r) io.out(ruleLine(asIpt(io, r, fam), fam, rulenum, fmt, ctx) + '\n'); return; }
+    c.rules.forEach((r, i) => io.out(ruleLine(asIpt(io, r, fam), fam, i + 1, fmt, ctx) + '\n'));
   };
   if (chain) {
     const c = chains.find((x) => x.name === chain);
@@ -217,7 +228,7 @@ export function listSave(io, nf, fam, tname, chain, rulenum, counters) {
   };
   const rules = (c, n) => {
     const list = n > 0 ? (c.rules[n - 1] ? [c.rules[n - 1]] : []) : c.rules;
-    for (const r of list) io.out(ruleSpec(c.name, r, fam, counters ? cntOf(r) : null) + '\n');
+    for (const r of list) io.out(ruleSpec(c.name, asIpt(io, r, fam), fam, counters ? cntOf(r) : null) + '\n');
   };
   if (chain) {
     const c = chains.find((x) => x.name === chain);
@@ -244,7 +255,7 @@ export function saveTable(io, nf, fam, tname, withCounters, prog, ctime) {
   }
   for (const c of chains) for (const r of c.rules) {
     const k = cntOf(r);
-    io.out(`${withCounters ? `[${k.p}:${k.b}] ` : ''}${ruleSpec(c.name, r, fam)}\n`);
+    io.out(`${withCounters ? `[${k.p}:${k.b}] ` : ''}${ruleSpec(c.name, asIpt(io, r, fam), fam)}\n`);
   }
   io.out('COMMIT\n');
   io.out(`# Completed on ${ctime()}\n`);
