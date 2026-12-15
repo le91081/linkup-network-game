@@ -21,13 +21,14 @@ import { portSpecHit, portSpecText } from './aclport.js';
 import { computeOspf6 } from './ospf.js';
 
 import { raBlocked } from './l2sec.js';
-import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO, ephPort, httpConv } from './sim.js';
+import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO, ephPort, httpConv, REJECT_CODE, selfReject } from './sim.js';
 import { fmtIp } from './ip.js';
 import { CATALOG } from './model.js';
 import { zoneHas } from './sdwan.js';
 import { zbfActive, zbfCheck } from './zbf.js';
 import { aclRules } from './policy.js';
 import { sockAccepted, sockEstab, sockTimeWait } from './socks.js';
+import { hasNf, nfHook, nfWhy } from './netfilter.js';
 
 export const mode6 = (dev, i) => i.mode6 || (dev.kind === 'host' ? 'auto' : 'static');
 const owns6 = (i, ip) => !!i.rt.v6 && (i.rt.v6.ll === ip || i.rt.v6.addrs.some((a) => a.ip === ip) || (i.rt.v6.temps || []).some((a) => a.ip === ip));
@@ -593,6 +594,7 @@ function forward6(state, ctx, startId, pkt) {
   };
   if ((state.down || {})[dev.id]) return drop(`${dev.name} 已經關機`);
   const seen = new Map(); // 路由迴圈：這個封包從哪個介面進過哪一台（當時的 Hop Limit）
+  let lastMac = null; // 上一站送出這個訊框的 MAC（Linux 主機的 ip6tables LOG 印的 MAC=）
   for (let n = 0; n < 64; n++) {
     let hlDead = false;
     // 路由迴圈：同一個封包第二次從同一個介面進同一台設備，之後就是一圈一圈重複到 Hop Limit 用完。中間那幾十圈不一站一站走：
@@ -618,6 +620,21 @@ function forward6(state, ctx, startId, pkt) {
       if (inIf && dev.kind === 'router' && !pkt.reply && zbfActive(dev)) {
         const why = zbf6(state, ctx, dev, inIf, null, pkt);
         if (why) return drop(why);
+      }
+      // Linux 主機：封包先過自己的 ip6tables（raw / mangle / nat 的 PREROUTING，再來 filter 的 INPUT）
+      if (inIf && hasNf(dev)) {
+        const v = nfHook(state, dev, 'in', pkt, { in: inIf.id, smac: lastMac, dmac: inIf.rt.mac, len6: len6(pkt), frame: dataFrame6(pkt, lastMac || '00:00:00:00:00:00', inIf.rt.mac), quiet: ctx.quiet });
+        if (v && v.v === 'DROP') return drop(nfWhy(dev, v));
+        if (v && v.v === 'REJECT') {
+          if (pkt.reply || pkt.err || pkt.ack || pkt.fin || pkt.data || pkt.bulk || pkt.rst) return drop(nfWhy(dev, v));
+          const reason = nfWhy(dev, v);
+          ctx.log.push({ dev: dev.id, kind: 'drop', text: reason });
+          return { ok: false, dev: dev.id, reason, inIf, rxIf: inIf, fwRej: v.x.with || 'icmp6-port-unreachable' };
+        }
+        if (v && v.nat && (v.nat.j === 'REDIRECT' || v.nat.j === 'DNAT') && v.nat.x.port != null) {
+          ctx.log.push({ dev: dev.id, kind: 'nat', text: `${dev.name} 的 ip6tables（nat 表 ${v.nat.chain} 鏈的 ${v.nat.j}）：目的埠 ${pkt.dport} 換成 ${v.nat.x.port}` });
+          pkt.dport = v.nat.x.port;
+        }
       }
       return { ok: true, dev: dev.id, rxIf: inIf };
     }
@@ -649,6 +666,15 @@ function forward6(state, ctx, startId, pkt) {
       return drop(`${dev.name} 的 IPv6 路由表裡沒有通往 ${fmtIp6(pkt.dst)} 的路由${bad ? '（' + bad.bad + '）' : ''}`, 'N');
     }
     if (hlDead) return drop('Hop Limit 歸零，封包被丟棄（可能有路由迴圈）', 'T');
+    // Linux 主機自己送出的封包：查完路由之後過自己的 ip6tables（OUTPUT、POSTROUTING）。DROP：送的程式拿到 EPERM；REJECT：核心回 ICMPv6 錯誤（或 RST）給自己
+    if (!inIf && hasNf(dev)) {
+      const v = nfHook(state, dev, 'out', pkt, { out: r.iface ? r.iface.id : '', len6: len6(pkt), quiet: ctx.quiet });
+      if (v && v.v !== 'ACCEPT') {
+        const reason = nfWhy(dev, v);
+        ctx.log.push({ dev: dev.id, kind: 'drop', text: reason });
+        return { ok: false, dev: dev.id, reason, ...(v.v === 'DROP' ? { eperm: true } : { selfRej: v.x.with || 'icmp6-port-unreachable' }) };
+      }
+    }
     // 防火牆的政策：IPv6 要比對政策的 srcaddr6 / dstaddr6（回程封包由連線紀錄放行）
     if (inIf && dev.kind === 'firewall' && !pkt.reply && !pkt.ack) {
       // FTP 的資料連線：session helper 看得懂控制連線上的 EPSV / EPRT，照放行控制連線（TCP 21）的那一條政策開洞；
@@ -738,6 +764,7 @@ function forward6(state, ctx, startId, pkt) {
       const fs = fragments6(dataFrame6(pkt, r.iface.rt.mac, tmac), pkt.frag);
       for (const h of tgt.path) for (const f of fs) onHop(state, h, f, null);
     }
+    lastMac = r.iface.rt.mac;
     dev = state.devices[tgt.dev];
     inIf = tgt.iface;
   }
@@ -787,6 +814,9 @@ export const ERR6 = {
   U: { type: 'unreach', code: 4, name: 'Destination Unreachable（code 4，port unreachable：那個埠沒有程式在聽）' },
   T: { type: 'timex', code: 0, name: 'Time Exceeded（code 0，hop limit exceeded in transit）' },
   P: { type: 'toobig', code: 0, name: 'Packet Too Big（type 2：封包比下一段的 MTU 大，IPv6 的路由器不會分段）' },
+  // ip6tables 的 REJECT 才會送的這兩種
+  PF: { type: 'unreach', code: 5, name: 'Destination Unreachable（code 5，source address failed ingress/egress policy）' },
+  RR: { type: 'unreach', code: 6, name: 'Destination Unreachable（code 6，reject route to destination）' },
 };
 
 // ───────────────────────── 路徑 MTU ─────────────────────────
@@ -850,7 +880,7 @@ function icmpError6(state, ctx, fromId, req, a) {
   if (!e || !fd || a.dev === fromId || !inIf || !inIf.rt || !inIf.rt.v6) return null;
   // Packet Too Big（不回的話大的封包永遠過不去）與 Time Exceeded，每一種會轉送的設備都回；Port Unreachable 是目的地自己回的（防火牆對自己的位址默默丟掉）；
   // 其他的錯誤，防火牆預設不回
-  if (!(fd.kind === 'router' || fd.kind === 'l3switch' || fd.kind === 'internet' || a.code === 'P' || a.code === 'T' || (a.code === 'U' && fd.kind !== 'firewall'))) return null;
+  if (!(fd.kind === 'router' || fd.kind === 'l3switch' || fd.kind === 'internet' || a.code === 'P' || a.code === 'T' || (a.code === 'U' && fd.kind !== 'firewall') || a.rej)) return null;
   // 介面上的 no ipv6 unreachables：不回 Destination Unreachable（type 1 的每一種 code）。Packet Too Big（type 2）與 Time Exceeded（type 3）是別的類型，照樣回 —— IPv6 的 PMTUD 不會因為它變成黑洞
   if (e.type === 'unreach' && inIf.unreach6 === false) {
     ctx.errMuted = `${fd.name} 的 ${inIf.label} 設了 no ipv6 unreachables：不回 ICMPv6 Destination Unreachable，${state.devices[fromId].name} 什麼都收不到，只能等到逾時`;
@@ -958,6 +988,26 @@ export function transact6(state, fromId, dst, spec = {}) {
   const a = forward6(state, ctx, fromId, req);
   // 比自己的 MTU（或記下來的路徑 MTU）大，又不准分段：在本機就送不出去
   if (!a.ok && a.local) return done({ ok: false, reason: a.reason, failDev: fromId, phase: 'request', dfLocal: a.mtu });
+  // 自己的 ip6tables 擋下了要送出去的封包：DROP 是 EPERM；REJECT 是核心回給自己的 ICMPv6 錯誤或 RST
+  if (!a.ok && a.eperm) return done({ ok: false, reason: a.reason, failDev: fromId, phase: 'request', eperm: true });
+  if (!a.ok && a.selfRej) return done(selfReject(a, from, fromId));
+  // 對方的 ip6tables 用 REJECT 拒絕：回 ICMPv6 Destination Unreachable（照 --reject-with）或 TCP RST
+  if (!a.ok && a.fwRej) {
+    const res = { ok: false, reason: a.reason, failDev: a.dev, phase: 'request', responder: a.dev, rxIf: a.rxIf, fwRej: a.fwRej };
+    if (a.fwRej === 'tcp-reset' && proto === 'tcp') {
+      const rst = { src: dst, dst: from, hl: 64, reply: true, rst: true, proto, sport: req.dport, dport: sport };
+      ctx.log.push({ dev: a.dev, kind: 'rx', text: `REJECT --reject-with tcp-reset：${state.devices[a.dev].name} 的核心回覆 ${desc6(rst)}` });
+      const b = forward6(state, ctx, a.dev, rst);
+      if (b.ok && b.dev === fromId) { res.rst = true; res.rhl = rst.hl; }
+      else { res.phase = 'reply'; res.failDev = b.dev; res.rstLost = true; res.reason += `。它回的 RST 沒有回到 ${src.name}：${b.ok ? `被送到 ${state.devices[b.dev].name}` : b.reason}`; }
+      return done(res);
+    }
+    const code = REJECT_CODE[a.fwRej] || 'U';
+    const unr = icmpError6(state, ctx, fromId, req, { dev: a.dev, code, inIf: a.rxIf, srcIp: dst, rej: true });
+    if (unr) { res.unr = unr; if (code === 'U' && proto === 'udp') res.closed = true; }
+    else if (ctx.errLost) res.reason += `；它回的 ICMPv6 錯誤訊息送不回來（${ctx.errLost.reason}）`;
+    return done(res);
+  }
   if (!a.ok) {
     const unr = icmpError6(state, ctx, fromId, req, a);
     let reason = a.reason;

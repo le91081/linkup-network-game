@@ -11,7 +11,7 @@ import { dhcp6Bindings, hits6Of, clearHits6, DHCP6_PREF, DHCP6_VALID, transact6,
 import { acl6Text } from '../engine/ios.js';
 import { vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsOf, clearHits, fmtDur, portfastOn, macRows, clearMac, macAgeOf, sessionRows, clearSessions, saInfo, isTrunk, dtpSpeaker, unreachOf } from '../engine/sim.js';
 import { pingStats, iosMs } from '../engine/latency.js';
-import { traceroute } from '../engine/traceroute.js';
+import { traceroute, unrWhy } from '../engine/traceroute.js';
 import { cdpCfg, lldpCfg, cdpOn, lldpTxOn, lldpRxOn, neighbors, ndCounters, cdpCapText } from '../engine/disc.js';
 import { dscpName, COS_DSCP_DEFAULT, portTrust, egressOf, QLIMIT } from '../engine/qos.js';
 import { ospfArea, ospfPassive, isLoopback, ospfProcs, ospfKeys, ospfAreaCfg, ospfAreaType } from '../engine/ospf.js';
@@ -2261,7 +2261,7 @@ function nxTrace(app, d, line, print) {
     print(vrf === '' && mg ? `（沒寫 vrf 查的是 default 的路由表；往管理網路要寫 traceroute ${ip} vrf management）` : `（${vrfName} 這個路由表沒有往 ${ip} 的路）`, 'hint');
     return;
   }
-  const MARK = { N: '!N', H: '!H', A: '!X' }, ms = (v) => `${Math.max(0.001, v).toFixed(3)} ms`;
+  const MARK = { N: '!N', H: '!H', A: '!X', NP: '!X', HP: '!X', PR: '!P', PF: '!<5>', RR: '!<6>' }, ms = (v) => `${Math.max(0.001, v).toFixed(3)} ms`;
   for (const x of t.rows) {
     let text = String(x.ttl).padStart(2) + ' ', last = null;
     for (const p of x.probes) {
@@ -2321,7 +2321,7 @@ function traceLines(app, d, line, print) {
   // 自己的路由表裡就沒有往那裡的路：一個都送不出去
   if (v6 && !t.reached && res.failDev === d.id && res.failCode === 'N') { print('% No valid route for destination', 'bad'); print('  ↳ ' + res.reason, 'hint'); return; }
   // 每一列：站數、回答的位址，然後每個探測封包一格 —— 時間、*（沒有回答）、或回的是哪一種 Destination Unreachable（!N 沒有路由、!H 找不到主機、!A 被 ACL 擋掉）
-  const MARK = { N: '!N', H: '!H', A: '!A' }, stars = String(' * ').repeat(probes);
+  const MARK = { N: '!N', H: '!H', A: '!A', NP: '!A', HP: '!A', PR: '!P', PF: '!A', RR: '!A' }, stars = String(' * ').repeat(probes);
   const lineOf = (x) => {
     let text = String(x.ttl).padStart(3) + ' ', shown = false;
     for (const p of x.probes) {
@@ -2345,7 +2345,7 @@ function traceLines(app, d, line, print) {
     return;
   }
   if (mark) {
-    print(`  ↳ ${MARK[mark.code]}：${mark.code === 'A' ? '被那一站的 ACL 擋掉（administratively prohibited）' : mark.code === 'N' ? `那一站沒有通往目的地的路由（${v6 ? 'no route to destination' : 'network unreachable'}）` : v6 ? '那一站在自己的網段上問不到這個位址（address unreachable）' : '那一站找不到目的主機（host unreachable）'}${!v6 && last.probes.some((p) => p.from == null) ? '。中間的 * 是那一站限制 ICMP 錯誤訊息的速率' : ''}`, 'hint');
+    print(`  ↳ ${MARK[mark.code]}：${unrWhy(mark.code, v6)}${!v6 && last.probes.some((p) => p.from == null) ? '。中間的 * 是那一站限制 ICMP 錯誤訊息的速率' : ''}`, 'hint');
     print('  ↳ ' + res.reason, 'hint');
     return;
   }

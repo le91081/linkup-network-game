@@ -2,7 +2,7 @@
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
 import { transact, resolveName, resolveAll, eaiAgain, hasGlobal6, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR, httpExchange } from '../engine/sim.js';
-import { traceroute } from '../engine/traceroute.js';
+import { traceroute, unrWhy, ADMIN_UNR } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingExit, pingOver } from '../engine/pingjob.js';
 import { PING_VERSION, parsePing } from './term-ping.js';
 import { snmpAsk, oidOf } from '../engine/snmp.js';
@@ -32,8 +32,10 @@ import { psCmd } from './term-ps.js';
 import { PROCPS_PROGS, procpsRun } from './term-procps.js';
 import { hostnamectlCmd, LSB_RELEASE, lsbRelease } from './term-sysinfo.js';
 import { journalctlCmd, journalCtx, journalFollow } from './term-journal.js';
+import { dmesgRun, dmesgFollow, kmsgOf, kmsgClear } from './term-dmesg.js';
 import { pagerKey, pagerPaint, pagerStart } from './term-pager.js';
 import { jrAdd, jrEvents } from '../engine/jrlog.js';
+import { bootsOf } from '../engine/journal.js';
 import { bootIdOf, dmiOf, machineIdOf, uuidDashed } from '../engine/dmi.js';
 import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
@@ -49,7 +51,8 @@ import { arithEval, arithExpand, isArithSub, letCmd } from './term-arith.js';
 import { echoText, printfCmd } from './term-printf.js';
 import { ttySpans, spanStyle, promptSpans } from './term-ansi.js';
 import { IP_HELP, IP_USAGE, ipColorOn, ipColors, ipObject, ipOptions, ipSub, ipUnknownSub, matches } from './term-ip.js';
-import { BASH_BUILTINS, BASH_KEYWORDS, HELP_TOPICS, builtinHelp, commandBuiltin, hashBuiltin, isDiskCmd, isExec, notFoundAdvice, pathSearch, searchForCommand, typeBuiltin, whichCmd } from './term-type.js';
+import { BASH_BUILTINS, BASH_KEYWORDS, HELP_TOPICS, builtinHelp, commandBuiltin, hashBuiltin, isDiskCmd, isExec, normPath, notFoundAdvice, pathSearch, searchForCommand, typeBuiltin, whichCmd } from './term-type.js';
+import { xtablesRun, IPT_PROGS, IPT_STDIN } from './term-iptables.js';
 import { isGpuSrv } from '../engine/power.js';
 import { accounts, getentCmd, groupLines, groupsCmd, HOSTNAME_PROGS, hostnameCmd, hostsLines, idCmd, KERNEL, passwdLines, unameCmd, whoamiCmd } from './term-id.js';
 import { ndRows, clearNd } from '../engine/ndp.js';
@@ -674,6 +677,7 @@ export function buildTerminal(ctx, body) {
     : ROOT_FILE.test(name) ? (asRoot ? { lines: sysLines(name).map((l) => l.t) } : { err: 'Permission denied' })
     : SYS_FILE.test(name) ? { lines: sysLines(name).filter((l) => l.c !== 'hint').map((l) => l.t) } : xfer.readText(name));
   let asRoot = false; // 這個指令是不是 sudo（讀 /etc/shadow 用的）
+  let iptStdin = null; // sudo iptables-restore < 檔案：bash 打開的那個檔案的內容（iptCmd 拿走）
   /**
    * 核心的主機名稱：開機時 systemd 照 /etc/hostname 設（沒有這個檔是 localhost）；sudo hostname 新名稱、hostnamectl 改的是這個，
    * 記著是哪一次開機改的，重新開機（或重新整理頁面）就回到 /etc/hostname 的
@@ -1091,11 +1095,24 @@ export function buildTerminal(ctx, body) {
     const tap = (x) => ({ ok: true, name: '', stream: true, files: [], err: [], run: (lines, final) => { if (final && x.at) xfer.redirWrite(x.at, lines.map((l) => l.t), x.to.append, 'other'); return { lines: [], err: [], status: 0, closed: false }; } });
     const quiet = (f) => ({ ...f, err: [], run: (l, fin) => ({ ...f.run(l, fin), err: [] }) });
     const chain = [];
+    // 管線右邊的 iptables 那一家（iptables-save | sudo iptables-restore）：左邊的程式結束了才拿到全部的輸入、才執行（sudo 在 bash 啟動管線的時候就開始了）
+    let pRef = null;
+    const iptSink = (words, text) => {
+      const sudo = words[0] === 'sudo', argv = sudo ? words.slice(1) : words, base = String(argv[0] || '').replace(/^.*\//, '');
+      if (sudo) sudoLog(text);
+      return { ok: true, name: base, stream: false, files: [], err: [], run: (lines, final) => {
+        if (!final) return { lines: [], err: [], status: 0, closed: false };
+        const r = iptRun(sudo, argv, IPT_STDIN.has(base) ? lines.map((l) => l.t) : null);
+        for (const h of r.hints) if (pRef) pRef.hints.push({ t: h, c: 'hint' });
+        return { lines: r.out.map((t) => ({ t, c: 'pre' })), err: r.err, status: r.code, closed: false };
+      } };
+    };
+    const isIpt = (words) => { const w = words[0] === 'sudo' ? words[1] : words[0]; return IPT_PROGS.has(String(w || '').replace(/^.*\//, '')); };
     if (n > 1 && file(first.out)) chain.push(tap(opened[0].o));
     for (let i = 1; i < n; i++) {
       // 最後一段的輸出直接上畫面（沒有 > 檔名、不是 $( ) 收起來的）：grep --color=auto 會上色
-      const sa = segAssign(segs[i].text);
-      let f = pipeFilter(shellWords(sa.text, vars), { ...env, environ: { ...env.environ, ...sa.over }, tty: ttyOut && i === n - 1 && !segs[i].out });
+      const sa = segAssign(segs[i].text), sw = shellWords(sa.text, vars);
+      let f = isIpt(sw) ? iptSink(sw, sa.text) : pipeFilter(sw, { ...env, environ: { ...env.environ, ...sa.over }, tty: ttyOut && i === n - 1 && !segs[i].out });
       if (opened[i].e.nul) f = quiet(f);
       else for (const e of f.err) print(e, 'bad');
       chain.push(f);
@@ -1107,6 +1124,7 @@ export function buildTerminal(ctx, body) {
     const out = file(lastSeg.out) && lo.at ? { write: (lines, kind) => xfer.redirWrite(lo.at, lines, lo.to.append, kind || 'other') } : null;
     const err = first.err === 'out' ? 'out' : e0.nul ? 'null' : e0.at ? { write: (lines) => xfer.redirWrite(e0.at, lines, e0.to.append, 'other') } : 'tty';
     const p = pipeNew(app, dev.id, { prog, chain, err, out, outNull: file(lastSeg.out) && !!lo.nul });
+    pRef = p;
     p.outName = file(lastSeg.out) && lo.at ? lastSeg.out.file : '';
     p.rest = segs.slice(1).map((s) => s.text);
     const end = () => { const r = pipeFlush(app, dev.id, true); return r && r.status ? false : undefined; };
@@ -1129,6 +1147,7 @@ export function buildTerminal(ctx, body) {
     }
     // 指令可能要等一陣子（連線卡住、ftp> 等你輸入）：一邊等一邊看 —— 變成互動的就不接管線；新的說明馬上印出來（不用等指令結束才知道它卡住了）
     p.capturing = true;
+    iptStdin = IPT_STDIN.has(String(prog).replace(/^.*\//, '')) ? first.inLines || null : null;
     const job = run(first.text, true, true);
     let settled = false;
     job.then(() => { settled = true; }, () => { settled = true; });
@@ -1503,12 +1522,16 @@ export function buildTerminal(ctx, body) {
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     // ss（iproute2 6.1.0：ui/term-ss.js）
     else if (c === 'ss') ssCmd(sudo, line);
+    // iptables 1.8.10（nf_tables）的那一家：iptables、ip6tables、iptables-save、iptables-restore …（ui/term-iptables.js）
+    else if (IPT_PROGS.has(c.replace(/^.*\//, '')) && (!c.includes('/') || /^(\/usr)?\/sbin\/[^/]+$/.test(c))) iptCmd(sudo, line);
     // procps-ng 4.0.4 的 ps、uptime、free、w 與 coreutils 9.4 的 who、users（ui/term-ps.js、ui/term-procps.js）
     else if (c === 'lsb_release' || c === 'hostnamectl') sysinfoCmd(c, sudo, line, envOf(bashOf(), pwd(), cmdEnv));
     // journalctl（systemd 255：ui/term-journal.js；紀錄是 engine/journal.js 算的）。到終端機的輸出交給 less（ui/term-pager.js）
     else if (c === 'journalctl') { if ((await journalCmd(sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
     else if (c === 'ps' || PROCPS_PROGS.has(c)) { if ((await procpsCmd(c, sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
     // TCP 的連線佇列：sysctl（SYN cookie）、dmesg、nstat
+    // util-linux 2.39.3 的 dmesg（ui/term-dmesg.js）：這次開機核心寫的訊息；-H 交給 less、-w 一直等新的
+    else if (c === 'dmesg' || c === '/usr/bin/dmesg' || c === '/bin/dmesg') { if ((await dmesgCmd(sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
     else if (isKernLine(c, args)) kernCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (isDnsxLine(c, args)) dnsxCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (c === 'ethtool') ethtool(args, sudo);
@@ -2488,6 +2511,15 @@ export function buildTerminal(ctx, body) {
   }
   function ssCmd(sudo, line) {
     const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+    const { name, resolve } = hostNames();
+    const readF = (p) => { const x = readFile(p); return x.err ? { ok: false, why: x.err } : { ok: true, text: (x.lines || []).join('\n') }; };
+    ssAfter(sudo, words, name, resolve, readF, line);
+  }
+  /**
+   * 這台主機的 getnameinfo / getaddrinfo（nsswitch.conf 是 hosts: files dns）：/etc/hosts 先；systemd-resolved 自己回答這台的名稱、_gateway、
+   * _localdnsstub；其他的問 DNS（PTR、A、AAAA）。name({ v, n }) → 名稱或 null；resolve(名稱) → [{ v, n }…]
+   */
+  function hostNames() {
     const ETC4 = { '127.0.0.1': 'localhost', '127.0.1.1': HOST }, ETC6 = { '::1': 'ip6-localhost' };
     const own4 = new Set(dev.ifaces.filter((i) => i.rt && i.rt.ip != null).map((i) => fmtIp(i.rt.ip)));
     const gw4 = new Set(dev.ifaces.map((i) => i.rt && i.rt.gw).filter((x) => x != null).map((x) => fmtIp(x)));
@@ -2518,7 +2550,9 @@ export function buildTerminal(ctx, body) {
       if (st().v6) { const r6 = resolveName(st(), dev.id, nm, 0, { type: 'AAAA' }); if (r6.ok && r6.ip6 != null) out.push({ v: 6, n: r6.ip6 }); }
       return out;
     };
-    const readF = (p) => { const x = readFile(p); return x.err ? { ok: false, why: x.err } : { ok: true, text: (x.lines || []).join('\n') }; };
+    return { name, resolve };
+  }
+  function ssAfter(sudo, words, name, resolve, readF, line) {
     const run = cmdRun(sudo, line), pid = run.pid;
     const width = cols(), r = ssRun(words, { state: st(), dev, user: USER, root: sudo, cols: width, pid, cmd: run, readFile: readF, resolve, name });
     for (const l of r.out) print(l, 'pre stdout');
@@ -2536,6 +2570,43 @@ export function buildTerminal(ctx, body) {
     if (width && width < 100 && !/[mi]/.test(flags) && r.out.length > shown.length + 1) once('narrow', `畫面只有 ${width} 個字寬：ss 輸出到終端機時照畫面的寬度排，一行放不下的欄位就換到下一行（真的終端機也一樣）。把右邊的面板拉寬，或接到管線（ss -tln | cat）就是不管寬度的緊密格式`);
     if (shown.some((s) => s.db === 'tcp' && s.st === 'LISTEN') && synFloodOn(st(), dev).length)
       once('syn', 'LISTEN 的 Recv-Q 是「已經完成三向交握、等程式 accept() 接走」的連線，Send-Q 是它的上限（backlog）。SYN flood 塞的是另一個佇列：半開連線（SYN-RECV），ss -tn 預設不列，要 ss -tn state syn-recv（ss -tn state syn-recv | wc -l 數有幾筆）；nstat 看得到被丟掉或改發 SYN cookie 的次數');
+  }
+  /**
+   * iptables 1.8.10（nf_tables）的那一家：iptables、ip6tables、iptables-save、iptables-restore …（ui/term-iptables.js）。
+   * words 是 argv（argv[0] 是打的那個名字）；stdin 是管線、< 檔案給的那幾行（沒有是 null）。回傳 { out, err, hints, code }
+   */
+  function iptRun(sudo, words, stdin) {
+    const { name, resolve } = hostNames(), env = envOf(bashOf(), pwd(), null), zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(dev);
+    // /etc/iptables 不存在（Ubuntu 沒有裝 iptables-persistent）；其他的照家目錄、/tmp 的規則
+    const noDir = (p) => /^\/etc\/iptables\//.test(normPath(p, pwd()));
+    const r = xtablesRun(words, {
+      dev, state: st(), root: sudo,
+      ctime: () => strftime('%a %b %e %H:%M:%S %Y', deviceTime(st(), dev).ms, zone),
+      rname: (s, v6) => name(v6 ? { v: 6, n: parseIp6(s) } : { v: 4, n: parseIp(s) >>> 0 }),
+      fwd: (nm, v6) => resolve(nm).filter((a) => a.v === (v6 ? 6 : 4)).map((a) => (v6 ? fmtIp6(a.n) : fmtIp(a.n))),
+      readFile: (p) => (noDir(p) ? { err: 'No such file or directory' } : readFile(p)),
+      writeFile: (p, lines) => (noDir(p) ? 'No such file or directory' : xfer.writeText(p, lines, false)),
+      stdin,
+    });
+    const out = [], err = [], hints = [];
+    for (const l of r.lines) (l.h ? hints : l.e ? err : out).push(l.t);
+    if (r.changed) ctx.commit(true);
+    const prog = String(words[0] || '').replace(/^.*\//, ''), told = (app.iptTold ||= {});
+    const once = (k, t) => { if (!told[k]) { told[k] = true; hints.push('  ↳ ' + t); } };
+    if (!sudo && r.code === 4 && err.some((e) => /you must be root/.test(e))) once('root', `${prog} 要和核心的 nf_tables 說話，那要 CAP_NET_ADMIN：一般帳號連讀規則都不行（列出來也一樣）。前面加 sudo`);
+    if (words.slice(1).some((w) => /^\/etc\/iptables\//.test(w)) && err.some((e) => /No such file or directory/.test(e)))
+      once('persist', '/etc/iptables 不存在：Ubuntu 24.04 沒有預設裝 iptables-persistent（netfilter-persistent），開機不會自己載入規則。iptables 改的規則只在記憶體裡，重新開機就不見了；要保存可以先 iptables-save > ~/rules.v4');
+    return { out, err, hints, code: r.code };
+  }
+  /** 終端機上打的 iptables 那一家（不在管線右邊的） */
+  function iptCmd(sudo, line) {
+    const words = shellWords(line, shVars()).slice(sudo ? 1 : 0), stdin = iptStdin;
+    iptStdin = null;
+    const r = iptRun(sudo, words, stdin);
+    for (const l of r.out) print(l, 'pre stdout');
+    for (const l of r.err) print(l, 'bad stderr');
+    for (const l of r.hints) print(l, 'hint');
+    setCode(r.code);
   }
   function tcpdumpCmd(sudo, line, e, piped) {
     const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
@@ -2882,6 +2953,36 @@ export function buildTerminal(ctx, body) {
    * journalctl：輸出到終端機的交給 less（LESS=FRSXMK：放得下一頁就直接印完）；-f 照模擬時鐘每秒看一次有沒有新的紀錄，Ctrl+C 結束（journalctl 收到 SIGINT
    * 之後自己再送一次給自己：130）
    */
+  async function dmesgCmd(sudo, line, env) {
+    const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), tty = !piped();
+    const d = st().devices[dev.id] || dev, zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(d);
+    const mk = () => {
+      const jc = journalCtx(st(), d, journalOf2(zone)), now = deviceTime(st(), d).ms, b = bootsOf(st(), d);
+      return { recs: kmsgOf(st(), d, jc), root: sudo, tty, env, zone, nowMs: now, bootMs: now - ((st().clock || 0) - b[b.length - 1].b) * 1000 };
+    };
+    const r = dmesgRun(words, mk());
+    for (const l of r.err) print(l, 'bad stderr');
+    setCode(r.code);
+    if (r.restricted && !app.dmesgTold) { app.dmesgTold = true; print('  ↳ Ubuntu 的 kernel.dmesg_restrict 是 1：一般帳號不能讀核心的訊息緩衝區（/dev/kmsg）。前面加 sudo；或用 journalctl -k（同樣的訊息，第一個帳號在 adm 群組，讀得到系統的 journal）', 'hint'); }
+    if (r.hint) print('  ↳ ' + r.hint, 'hint');
+    if (r.clear) kmsgClear(st(), d);
+    if (r.pager && tty) {
+      // util-linux 的 pager：沒有設 LESS 的話是 LESS=FRSX（不是 systemd 的 FRSXMK：提示列只有冒號、Ctrl+C 不會離開）
+      const q = await pageOut(r.out, { less: env.LESS != null ? String(env.LESS) : 'FRSX' });
+      if (!app.dmesgPagerTold && q === 'paged') { app.dmesgPagerTold = true; print('  ↳ -H 會交給 less（LESS=FRSX）：空白鍵下一頁、b 上一頁、g / G 頭尾、/字 搜尋、q 離開（沒有 K：Ctrl+C 不會離開）。加 -P（--nopager）就不分頁', 'hint'); }
+      return null;
+    }
+    for (const l of r.out) print(l, 'pre stdout');
+    if (!r.follow) return null;
+    if (app.paused && !piped()) print('  ↳ 模擬時間暫停中：按上方的繼續，新的訊息才會出現', 'hint');
+    let fl = r.follow;
+    for (;;) {
+      if ((await sleepSim(1)).aborted) return 'aborted';
+      const nx = dmesgFollow(mk(), fl);
+      for (const l of nx.out) print(l, 'pre stdout');
+      fl = nx.follow;
+    }
+  }
   async function journalCmd(sudo, line, env) {
     const words = shellWords(line, shVars()).slice(sudo ? 2 : 1), tty = !piped();
     const pid = allocPid(st(), dev.id, 1), d = st().devices[dev.id] || dev;
@@ -2918,7 +3019,7 @@ export function buildTerminal(ctx, body) {
   }
   /** less：一頁放得下（F）就照一般的印（回傳 'fit'）；不然等按 q（'paged'）或 Ctrl+C（'intr'） */
   function pageOut(lines, o = {}) {
-    const p = pagerStart(lines, { rows: rows(), cols: cols(), end: !!o.end });
+    const p = pagerStart(lines, { rows: rows(), cols: cols(), end: !!o.end, ...(o.less ? { less: o.less } : {}) });
     if (!p) { for (const l of lines) print(l, 'pre stdout'); return Promise.resolve('fit'); }
     pagerPaint(p, logs, true);
     return new Promise((done) => { (app.pager ||= {})[dev.id] = { p, done }; draw(); });
@@ -3215,7 +3316,8 @@ export function buildTerminal(ctx, body) {
       print('  ↳ ' + res.reason, 'hint');
       return;
     }
-    const MARK = { N: '!N', H: '!H', A: '!X' };
+    // traceroute 2.1 的記號：code 9 / 10 / 13（prohibited）是 !X、2 是 !P；IPv6 的 1 是 !X，其他沒有名字的照印號碼 !<5>
+    const MARK = { N: '!N', H: '!H', A: '!X', NP: '!X', HP: '!X', PR: '!P', PF: '!<5>', RR: '!<6>' };
     let mark = null, firstIsp = 0, lastIsp = 0, lost = null;
     for (const x of t.rows) {
       const ans = x.probes.filter((p) => p.from != null);
@@ -3249,7 +3351,7 @@ export function buildTerminal(ctx, body) {
     }
     if (mark) {
       const code = MARK[mark.code];
-      print(`  ↳ ${code}：${mark.code === 'A' ? `被那一站的 ACL 擋掉（${v6 ? 'ICMPv6 ' : ''}administratively prohibited）` : mark.code === 'N' ? `那一站沒有通往目的地的路由（${v6 ? 'ICMPv6 no route to destination' : 'network unreachable'}）` : v6 ? '那一站在自己的網段上問不到這個位址（ICMPv6 address unreachable）' : '那一站找不到目的主機（host unreachable）'}`, 'hint');
+      print(`  ↳ ${code}：${unrWhy(mark.code, v6)}`, 'hint');
       print('  ↳ ' + res.reason, 'hint');
     } else if (t.stuck) {
       // 探測封包在同一個地方被默默丟掉：之後每一站都一樣（真的 traceroute 會一站一站等到逾時，一直印到最後一站）
@@ -3258,7 +3360,7 @@ export function buildTerminal(ctx, body) {
       print('  ↳ ' + res.reason, 'hint');
     } else if (last >= max) print(t.looped ? `  ↳ 走了 ${max} 站還沒到：同樣的幾台路由器一再出現，就是路由迴圈 —— 封包在它們之間繞到 TTL 用完` : `  ↳ 走了 ${max} 站還沒到（-m 可以調整最多幾站，預設 30）`, 'hint');
     // 預設的探測封包是 UDP：只放行 ping 的防火牆 / ACL 會把它擋掉
-    if (method === 'udp' && (t.stuck || (mark && mark.code === 'A'))) {
+    if (method === 'udp' && (t.stuck || (mark && ADMIN_UNR.includes(mark.code)))) {
       const icmp = v6 ? transact6(st(), dev.id, dst, { quiet: true }) : transact(st(), dev.id, { proto: 'icmp', dst, quiet: true });
       if (icmp.ok) print(`  ↳ ping 得到 ${a}，traceroute 卻走不完：traceroute 預設送的是 UDP（目的埠 33434 起），路上的防火牆或 ACL 只放行了 ICMP。加 -I 改用 ICMP Echo（traceroute -I ${named ? target : a}），或 sudo traceroute -T -p 443 用 TCP SYN`, 'hint');
     }

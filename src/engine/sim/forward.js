@@ -35,6 +35,7 @@ import { floodedWhy, sessFull, floodSessions, SESSION_MAX, fmtCount } from '../d
 import { ddosDrop } from '../ddos.js';
 import { sgaclCheck } from '../cts.js';
 import { cpWhy } from '../copp.js';
+import { hasNf, nfHook, nfWhy, natTo } from '../netfilter.js';
 
 // ───────────────────────────── 封包轉送 ─────────────────────────────
 
@@ -103,8 +104,14 @@ function aclCheck(list, pkt, rx) {
 }
 
 /** ICMP Destination Unreachable 的 code：0 路由器沒有往那個網段的路由、1 問不到那台主機（ARP 沒有回應）、3 目的地的那個 UDP 埠沒有程式在聽、13 被 ACL 擋掉 */
-export const UNREACH_CODE = { N: 0, H: 1, U: 3, A: 13 };
-export const UNREACH_NAME = { 0: 'network unreachable', 1: 'host unreachable', 3: 'port unreachable', 13: 'administratively prohibited' };
+// PR、NP、HP 只有 Linux 主機的 iptables REJECT 才會送（--reject-with icmp-proto-unreachable / icmp-net-prohibited / icmp-host-prohibited）
+export const UNREACH_CODE = { N: 0, H: 1, PR: 2, U: 3, NP: 9, HP: 10, A: 13 };
+export const UNREACH_NAME = { 0: 'network unreachable', 1: 'host unreachable', 2: 'protocol unreachable', 3: 'port unreachable', 9: 'network administratively prohibited', 10: 'host administratively prohibited', 13: 'administratively prohibited' };
+/** iptables / ip6tables 的 --reject-with → 模擬裡 ICMP 錯誤的代號（IPv4：UNREACH_CODE；IPv6：sim6.js 的 ERR6）；tcp-reset 是回 RST */
+export const REJECT_CODE = {
+  'icmp-net-unreachable': 'N', 'icmp-host-unreachable': 'H', 'icmp-port-unreachable': 'U', 'icmp-proto-unreachable': 'PR', 'icmp-net-prohibited': 'NP', 'icmp-host-prohibited': 'HP', 'icmp-admin-prohibited': 'A',
+  'icmp6-no-route': 'N', 'icmp6-adm-prohibited': 'A', 'icmp6-addr-unreachable': 'H', 'icmp6-port-unreachable': 'U', 'icmp6-policy-fail': 'PF', 'icmp6-reject-route': 'RR',
+};
 
 /** connect() 卡住的時候 Linux 重送 SYN 的間隔（秒）：1、2、4、8、16、32（tcp_syn_retries = 6），最後一次再等 64 秒才放棄 */
 export const SYN_RTO = [1, 2, 4, 8, 16, 32];
@@ -544,6 +551,7 @@ export function forward(state, ctx, startId, pkt) {
   if (state.rt.booting && state.rt.booting[dev.id] > 0) return drop(`${dev.name} 還在開機中（還要 ${Math.ceil(state.rt.booting[dev.id])} 秒）`);
   if (state.rt.off[dev.id]) return drop((state.rt.offWhy || {})[dev.id] || `${dev.name} 沒有電 — 它需要接在有 PoE 供電的連接埠上`);
   const seen = new Map(); // 路由迴圈：這個封包從哪個介面進過哪一台（當時的 TTL）
+  let lastMac = null; // 上一站送出這個訊框的 MAC（Linux 主機的 iptables LOG 印的 MAC=）
   for (let n = 0; n < 64; n++) {
     let established = false, dnat = null, ttlDead = false;
     // 路由迴圈：同一個封包第二次從同一個介面進同一台設備，之後就是一圈一圈重複到 TTL 用完。中間那幾十圈不一站一站走（紀錄與動畫會多到看不完）：
@@ -670,6 +678,26 @@ export function forward(state, ctx, startId, pkt) {
           if (!z.ok) return drop(z.reason);
         }
         T('vf_ip_route_input_common', `find a route: flag=84000000 gw-${fmtIp(pkt.dst)} via root`);
+        // Linux 主機：封包先過自己的 netfilter（iptables / nft / ufw 的規則）—— raw、mangle、nat 的 PREROUTING，再來 filter 的 INPUT
+        if (hasNf(dev)) {
+          const v = nfHook(state, dev, 'in', pkt, { in: inIf.id, smac: lastMac, dmac: inIf.rt.mac });
+          if (v && v.v === 'DROP') return drop(nfWhy(dev, v));
+          // REJECT：核心回 ICMP 錯誤（或 TCP RST）給送來的人 —— 只有新連線的第一個封包才由 transact 接著送回去；回應、ICMP 錯誤訊息被 REJECT 掉，對方看到的和 DROP 一樣
+          if (v && v.v === 'REJECT') {
+            if (pkt.reply || pkt.icmpErr || pkt.ack || pkt.fin || pkt.data || pkt.bulk || pkt.rst) return drop(nfWhy(dev, v));
+            const reason = nfWhy(dev, v);
+            log.push({ dev: dev.id, kind: 'drop', text: reason });
+            return { ok: false, dev: dev.id, reason, fwRej: v.x.with || 'icmp-port-unreachable', vrf: vrfOf(inIf), rxIf: inIf };
+          }
+          // nat 表的 REDIRECT / DNAT 到自己：改的是要交給哪一個埠
+          // （往容器的 DNAT 在下面的 dockerDeliver 交給容器：它照發佈的埠找得到是哪一個）
+          const to = v && v.nat && !v.fwd ? (v.nat.j === 'REDIRECT' ? { port: v.nat.x.port ?? null } : v.nat.j === 'DNAT' ? natTo(v.nat.x.to) : null) : null;
+          if (to && to.port != null && to.port !== pkt.dport) {
+            log.push({ dev: dev.id, kind: 'nat', text: `${dev.name} 的 iptables（nat 表 ${v.nat.chain} 鏈的 ${v.nat.j}）：目的埠 ${pkt.dport} 換成 ${to.port}` });
+            pkt.dport = to.port;
+          }
+          if (v && v.fwd && v.F) log.push({ dev: dev.id, kind: 'nat', text: `${dev.name} 的 iptables（nat 表 DOCKER 鏈的 DNAT）：目的 ${fmtIp(pkt.dst)}:${pkt.dport} 換成容器的 ${fmtIp(v.F.dst)}:${v.F.dport}，從 docker0 轉送過去（走 FORWARD 鏈）` });
+        }
         // 這個服務正被 SYN flood 塞滿：新的連線排不進半開連線的佇列
         const fl = floodedWhy(state, dev, pkt) || cpWhy(state, dev, pkt);
         const r = fl ? { ok: false, dev: dev.id, reason: fl } : deliver(dev, inIf, pkt, state);
@@ -793,6 +821,16 @@ export function forward(state, ctx, startId, pkt) {
     // ACI：同一個 BD 裡橋接到別台 Leaf 的封包不算一站（TTL 不變，見下面包進 iVXLAN 的地方）：TTL 只剩 1 也照樣送得到
     if (ttlDead && route.aci && !pkt.aci) { const s = epgOfIf(inIf), e = route.aci.ep; if (s && e && s.tenant === e.tenant && s.bd === e.bd) ttlDead = false; }
     if (ttlDead) return ttlDrop();
+    // Linux 主機自己送出的封包：查完路由之後過自己的 netfilter（OUTPUT、POSTROUTING）。被 DROP 的話，送出的程式馬上拿到 EPERM（Operation not permitted）；
+    // 被 REJECT 的話，核心回 ICMP 錯誤（或 RST）給自己。線上什麼都看不到（tcpdump 抓不到）
+    if (!inIf && hasNf(dev) && !pkt.outer) {
+      const v = nfHook(state, dev, 'out', pkt, { out: route.iface ? route.iface.id : '' });
+      if (v && v.v !== 'ACCEPT') {
+        const reason = nfWhy(dev, v);
+        log.push({ dev: dev.id, kind: 'drop', text: reason });
+        return { ok: false, dev: dev.id, reason, ...(v.v === 'DROP' ? { eperm: true } : { selfRej: v.x.with || 'icmp-port-unreachable' }) };
+      }
+    }
     if (route.rtbh) {
       const cust = state.devices[route.rtbh];
       return drop(`${dev.name} 把往 ${fmtIp(pkt.dst)} 的封包丟掉了：${cust ? cust.name : '客戶'} 用 BGP 發布了 ${fmtIp(route.net)}/${route.bits}，帶著黑洞的 community 65535:666（RTBH）。往這個位址的流量在業者的網路裡就被丟掉，不會再進客戶的線路 —— 代價是它從外面完全連不到`);
@@ -1233,6 +1271,7 @@ export function forward(state, ctx, startId, pkt) {
       log.push({ dev: giant.to.id, kind: 'drop', text: reason });
       return { ok: false, dev: giant.to.id, reason, l2: true, mtu: giant.lim };
     }
+    lastMac = pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac;
     dev = state.devices[tgt.dev];
     inIf = tgt.iface;
   }

@@ -7,7 +7,7 @@ import { gaiText } from './term-addrs.js';
 import { transact6 } from '../engine/sim6.js';
 import { fmtIp, parseIp } from '../engine/ip.js';
 import { fmtIp6, parseIp6 } from '../engine/ip6.js';
-import { TRACEPATH_PORT, mtrReport, tracepath } from '../engine/traceroute.js';
+import { TRACEPATH_PORT, mtrReport, tracepath, unrWhy, ADMIN_UNR } from '../engine/traceroute.js';
 import { deviceTime } from '../engine/ops.js';
 import { strftime } from './term-date.js';
 
@@ -108,7 +108,9 @@ function tracepathCmd(app, dev, c, args, line, print, env) {
   // -n 只印位址；預設印名稱（查不到反解的就是位址）；-b 兩個都印
   const label = (x) => (numeric ? ip(x.from) + (both ? ` (${name(x)})` : '') : name(x) + (both ? ` (${ip(x.from)})` : ''));
   const tm = (ms) => { const us = Math.max(1, Math.round(ms * 1000)); return `${String(Math.floor(us / 1000)).padStart(3)}.${String(us % 1000).padStart(3, '0')}ms `; };
-  const MARK = { N: '!N', H: '!H', A: '!A' };
+  // tracepath 看的是 errno（核心的 icmp_err_convert / icmpv6_err_convert）：IPv4 的 13（filtered）、10 是 EHOSTUNREACH → !H，9 是 ENETUNREACH → !N，
+  // 2（protocol）是 ENOPROTOOPT → 沒有記號、印 NET ERROR；IPv6 的 1、5、6 是 EACCES → !A
+  const MARK = v6 ? { N: '!N', H: '!H', A: '!A', PF: '!A', RR: '!A' } : { N: '!N', H: '!H', A: '!H', NP: '!N', HP: '!H', PR: '' };
   const lastRow = t.rows[t.rows.length - 1], lastTtl = lastRow ? lastRow.ttl : 0;
   const ispFirst = (t.rows.find((x) => x.isp) || {}).ttl || 0;
   // 每一站那一行：主機、後面的時間與標記；括號裡的設備名稱是遊戲加的註解（真的 tracepath 只有名稱或位址）
@@ -138,6 +140,7 @@ function tracepathCmd(app, dev, c, args, line, print, env) {
       if (x.reached && lastRow !== x) twice = true;
       const c = cells.get(x);
       print(`${n}:  ${host(c.s)}${c.right}`, x.reached ? 'ok' : x.code ? 'bad' : undefined);
+      if (x.code && !MARK[x.code]) print('tracepath: NET ERROR: Protocol not available', 'bad stderr');
     }
   }
   if (t.stuck) {
@@ -167,12 +170,16 @@ function tracepathCmd(app, dev, c, args, line, print, env) {
   if (t.stop) {
     const m = [...t.rows].reverse().find((x) => x.code);
     if (m && m.self) hint(`!H：${a} 和這台電腦在同一個網段，但是問不到它的 MAC（${v6 ? '鄰居探索' : 'ARP'} 等了 3 秒沒有回應），核心自己回報 Host Unreachable`);
-    else hint(`${MARK[t.stop]}：${t.stop === 'A' ? `被那一站的 ACL 擋掉（${v6 ? 'ICMPv6 ' : ''}administratively prohibited）` : t.stop === 'N' ? `那一站沒有通往目的地的路由（${v6 ? 'ICMPv6 no route to destination' : 'network unreachable'}）` : v6 ? '那一站在自己的網段上問不到這個位址（ICMPv6 address unreachable）' : '那一站找不到目的主機（host unreachable）'}`);
+    else {
+      const ERRNO = { '!H': 'EHOSTUNREACH', '!N': 'ENETUNREACH', '!A': 'EACCES' }, mk = MARK[t.stop];
+      // tracepath 不看 ICMP 的種類、只看核心轉成的 errno：被擋掉的（IPv4 的 13、10）和找不到主機一樣是 !H
+      hint(`${mk || 'NET ERROR'}：${unrWhy(t.stop, v6)}${!v6 && t.stop !== 'N' && t.stop !== 'H' ? `—— tracepath 只看核心轉成的 errno：${mk ? `這種 ICMP 是 ${ERRNO[mk]}，所以印 ${mk}（traceroute 會印 ${t.stop === 'PR' ? '!P' : '!X'}）` : 'protocol unreachable 是 ENOPROTOOPT，沒有記號，印成 NET ERROR（traceroute 會印 !P）'}` : ''}`);
+    }
     if (res.reason) hint(res.reason);
   } else if (t.stuck) { if (res.reason) hint(res.reason); }
   else if (t.tooMany) hint(`走了 ${max} 站還沒到（-m 可以調整最多幾站，預設 30）`);
   // tracepath 只會送 UDP：只放行 ping 的防火牆 / ACL 會把它擋掉
-  if (t.stuck || t.stop === 'A') {
+  if (t.stuck || ADMIN_UNR.includes(t.stop)) {
     const icmp = v6 ? transact6(st, dev.id, dst, { quiet: true }) : transact(st, dev.id, { proto: 'icmp', dst, quiet: true });
     if (icmp.ok) hint(`ping 得到 ${a}，tracepath 卻走不完：tracepath 只會送 UDP（目的埠 ${port || TRACEPATH_PORT} 起），路上的防火牆或 ACL 只放行了 ICMP。改用 traceroute -I ${named ? target : a}（ICMP Echo），或 sudo traceroute -T -p 443（TCP SYN）`);
   }
@@ -276,7 +283,7 @@ function mtrCmd(app, dev, args, line, print, env) {
   if (quiet) hint('中間的 ???（Loss 100%）：那一站不回 Time Exceeded。後面的站照樣有回答，就表示封包有過去 —— 只是那一站不回，不是斷在那裡。判斷掉包要看最後一站');
   if (rep.reached) return;
   const m = rep.rows.find((x) => x.code);
-  if (m) hint(`最後一站 ${ip(m.from)} 回的是 Destination Unreachable：${m.code === 'A' ? '被它的 ACL 擋掉' : m.code === 'N' ? '它沒有通往目的地的路由' : '它找不到目的主機'}，所以到這裡為止`);
+  if (m) hint(`最後一站 ${ip(m.from)} 回的是 Destination Unreachable：${unrWhy(m.code, v6, '它')}，所以到這裡為止`);
   else hint(`沒有到 ${a}：最後一列的 ??? 之後就沒有任何回答了（真的 mtr 也只多列這一行）`);
   if (res.reason) hint(res.reason);
   if (rep.looped) hint('同樣的幾台路由器一再出現，就是路由迴圈：封包在它們之間繞到 TTL 用完');

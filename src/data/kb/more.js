@@ -68,7 +68,7 @@ export const MORE = [
     pit: ['DoS 政策掛錯介面（要掛在攻擊進來的那一個），或動作還是預設的 pass：只記錄，沒有丟。', '以為有防火牆就擋得住流量型攻擊：線路在防火牆前面就滿了。', '黑洞開太大：把整個網段帶著黑洞的 community 發布出去，等於自己把全部的服務下線。只發布被打的那個 /32。', '照舊的調校文章把 net.ipv4.tcp_syncookies 設成 0：一波小小的 SYN flood 就讓服務連不上。', '自己的 DNS / NTP 伺服器對全世界開放遞迴查詢：會被拿去當放大攻擊的跳板。', '沒有做來源位址檢查（uRPF、BCP 38）：偽造來源的封包才出得去。', '黑洞路由指到 Null0，卻沒有在 interface Null0 底下設 no ip unreachables：被丟掉的封包要交給 CPU 回 ICMP host unreachable（有速率限制，但封包還是得上 CPU），攻擊流量一大就拖累路由器自己，回出去的 ICMP 也是送給被偽造的來源。'],
     cmd: [{ v: 'FortiGate', c: ['config firewall DoS-policy', ' edit 1', '  set interface "wan1"', '  config anomaly', '   edit "tcp_syn_flood"', '    set status enable', '    set action block', '    set threshold 2000', 'diagnose ips anomaly list'] },
       { v: 'Cisco IOS（請業者黑洞被打的位址：RTBH）', c: ['interface Null0', ' no ip unreachables', 'ip route 192.0.2.10 255.255.255.255 Null0 tag 666', 'route-map RTBH permit 10', ' match tag 666', ' set community 65535:666', 'router bgp 65010', ' redistribute static route-map RTBH', ' neighbor 203.0.113.1 send-community', 'show ip bgp 192.0.2.10'] },
-      { v: 'Linux（SYN cookie）', c: ['sysctl net.ipv4.tcp_syncookies', 'sudo sysctl -w net.ipv4.tcp_syncookies=1', 'dmesg', 'nstat', 'ss -ltn'] }],
+      { v: 'Linux（SYN cookie）', c: ['sysctl net.ipv4.tcp_syncookies', 'sudo sysctl -w net.ipv4.tcp_syncookies=1', 'sudo dmesg', 'nstat', 'ss -ltn'] }],
     see: ['tcp-udp', 'stateful-fw', 'ngfw', 'acl', 'proxy'],
   },
   {

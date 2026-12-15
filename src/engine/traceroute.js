@@ -10,8 +10,28 @@ import { ispRows, rttSamples } from './latency.js';
 
 /** UDP 探測的第一個目的埠（Linux、IOS、FortiOS 都從這裡開始，每送一個加 1） */
 export const TRACE_PORT = 33434;
-/** 路由器回了 Destination Unreachable 的那一站：N 沒有路由、H 問不到主機、A 被 ACL 擋掉（畫面上的記號各家不同：Linux 是 !N !H !X，IOS 是 !N !H !A） */
-export const TRACE_STOP = ['N', 'H', 'A'];
+/**
+ * 路由器回了 Destination Unreachable 的那一站：N 沒有路由、H 問不到主機、A 被 ACL 擋掉（畫面上的記號各家不同：Linux 是 !N !H !X，IOS 是 !N !H !A）；
+ * 主機的 iptables REJECT 還有 NP / HP（net / host prohibited）、PR（protocol unreachable）、IPv6 的 PF（policy fail）與 RR（reject route）
+ */
+export const TRACE_STOP = ['N', 'H', 'A', 'NP', 'HP', 'PR', 'PF', 'RR'];
+/** 被擋掉的那幾種（administratively prohibited）：只放行 ICMP 的防火牆、ACL */
+export const ADMIN_UNR = ['A', 'NP', 'HP', 'PF', 'RR'];
+/** 回的是哪一種 Destination Unreachable（畫面上的說明）；who：那一站 / 它 */
+export function unrWhy(code, v6, who = '那一站') {
+  const v = v6 ? 'ICMPv6 ' : '';
+  switch (code) {
+    case 'N': return `${who}沒有通往目的地的路由（${v6 ? 'ICMPv6 no route to destination' : 'network unreachable'}）`;
+    case 'H': return v6 ? `${who}在自己的網段上問不到這個位址（ICMPv6 address unreachable）` : `${who}找不到目的主機（host unreachable）`;
+    case 'A': return `被${who}的 ACL 或防火牆擋掉（${v}administratively prohibited）`;
+    case 'NP': return `被${who}的防火牆擋掉（network administratively prohibited：iptables 的 REJECT --reject-with icmp-net-prohibited）`;
+    case 'HP': return `被${who}的防火牆擋掉（host administratively prohibited：iptables 的 REJECT --reject-with icmp-host-prohibited）`;
+    case 'PR': return `${who}的防火牆回了 protocol unreachable（iptables 的 REJECT --reject-with icmp-proto-unreachable）`;
+    case 'PF': return `被${who}的防火牆擋掉（ICMPv6 source address failed ingress/egress policy：ip6tables 的 REJECT --reject-with icmp6-policy-fail）`;
+    case 'RR': return `被${who}的防火牆擋掉（ICMPv6 reject route to destination：ip6tables 的 REJECT --reject-with icmp6-reject-route）`;
+  }
+  return `${who}回了 Destination Unreachable`;
+}
 
 /**
  * o：{ dst（IPv4 是數字、IPv6 是 BigInt）, v6, method: 'udp'（預設）| 'icmp' | 'tcp', port, max（預設 30 站）, first（從第幾站開始，預設 1）,

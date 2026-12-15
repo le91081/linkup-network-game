@@ -1,15 +1,15 @@
-// Linux 主機上和 TCP 連線佇列有關的指令：sysctl（net.ipv4.tcp_syncookies…）、dmesg、nstat（ss 在 ui/term-ss.js）
+// Linux 主機上和 TCP 連線佇列有關的指令：sysctl（net.ipv4.tcp_syncookies…）、nstat（ss 在 ui/term-ss.js、dmesg 在 ui/term-dmesg.js）
 // 設定存在 dev.sysctl（見 engine/dos.js 的 sysctlOf）；被 SYN flood 打的狀況從 state.rt.dos 讀。
 import { SYSCTL_KEYS, sysctlOf, synFloodOn } from '../engine/dos.js';
 import { synSchedule } from '../engine/connjob.js';
 import { ip6Mtu } from '../engine/mtu.js';
 
-export const KERN_CMDS = new Set(['sysctl', 'dmesg', 'nstat']);
+export const KERN_CMDS = new Set(['sysctl', 'nstat']);
 export const isKernLine = (c, args) => KERN_CMDS.has(c) || (c === 'cat' && /^\/proc\/sys\/net\/ipv4\/tcp_/.test(args[0] || ''));
 export const KERN_HELP = [
   '  sysctl net.ipv4.tcp_syncookies            SYN cookie 有沒有開（1 = 佇列滿了才用）；sudo sysctl -w net.ipv4.tcp_syncookies=1 打開',
   '  ss -tulnp、ss -tan、ss -s                在聽的埠、連線（ESTAB、TIME-WAIT、SYN-RECV）、統計；sudo 才看得到是哪個程式在聽',
-  '  nstat、dmesg                              SYN 被丟掉或改發 cookie 的計數、核心的警告（Possible SYN flooding）',
+  '  nstat、sudo dmesg                         SYN 被丟掉或改發 cookie 的計數、核心的警告（Possible SYN flooding）',
 ];
 const fmt = (n) => String(Math.round(n));
 
@@ -54,12 +54,6 @@ export function kernCmd(app, dev, c, args, sudo, line, print, commit) {
       if (k === 'net.ipv4.tcp_syncookies') hint(+v > 0 ? 'SYN cookie 開了：半開連線的佇列滿了之後，伺服器不再替每個 SYN 留位置，而是把狀態編進回覆的序號裡，對方真的回 ACK 才建立連線。sysctl -w 只到下次重新開機，要留著得寫進 /etc/sysctl.d/' : 'SYN cookie 關掉了：佇列一滿，新的 SYN 直接被丟掉');
       commit();
     }
-    return true;
-  }
-  if (c === 'dmesg') {
-    if (!floods.length) { print('[    0.000000] Linux version 6.8.0-45-generic (buildd@lcy02-amd64-075) #45-Ubuntu SMP PREEMPT_DYNAMIC', 'dim'); hint('沒有和網路有關的核心警告'); return true; }
-    for (const f of floods) print(`[${(st.clock + 1000).toFixed(6).padStart(12)}] TCP: request_sock_TCP: Possible SYN flooding on port ${f.port}. ${cookies ? 'Sending cookies.' : 'Dropping request.'}  Check SNMP counters.`, cookies ? 'warn' : 'bad');
-    hint(cookies ? '核心發現這個埠的半開連線佇列滿了，改用 SYN cookie 回應：正常的客人照樣連得上' : '核心發現這個埠的半開連線佇列滿了，而且 SYN cookie 是關的：新進來的 SYN 直接被丟掉，客人連不上（sysctl net.ipv4.tcp_syncookies）');
     return true;
   }
   if (c === 'nstat') {

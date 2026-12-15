@@ -1,6 +1,8 @@
 // less 590（Ubuntu 24.04）當 systemd 的分頁程式：journalctl、hostnamectl 之類輸出到終端機時，systemd 用 LESS=FRSXMK 開 less ——
 //   F：一頁放得下就直接印完結束；R：顏色（SGR）原樣送到終端機；S：太長的行截掉不換行（← → 左右捲）；X：不切換到另一個畫面，
 //   結束之後畫面上的字留著；M：長的提示列（lines 1-23/753 3%、(END)）；K：Ctrl+C 直接結束。
+// util-linux（dmesg -H）的 pager 用的是 LESS=FRSX：沒有 M 是短的提示列（從管線讀進來、沒有檔名：只有一個冒號，到底才是 (END)），
+//   沒有 K 的 Ctrl+C 不會結束 less（只是中斷正在做的事）。
 // 終端機是一行一行的紀錄（logs）：往下捲就是在後面接新的行（舊的捲進上面的紀錄，和真的終端機一樣）；往回捲、跳頁時 less 重畫
 // 整個畫面：換掉最後一頁。提示列是最後一行（反白），離開時擦掉。
 import { charWidth } from './term-ls.js';
@@ -38,10 +40,10 @@ const SO = '\x1b[7m', SE = '\x1b[27m\x1b[0m'; // standout（反白）
  * 開始分頁。lines：程式印的每一行；rows：畫面幾行（最後一行是提示列）；cols：幾欄；end：一開始就跳到最後（journalctl -e 給 less 的 +G）。
  * 放得下一頁（F）：回傳 null，照一般的印。否則回傳分頁的狀態（之後的按鍵交給 pagerKey）
  */
-export function pagerStart(lines, { rows = 24, cols = 80, end = false } = {}) {
+export function pagerStart(lines, { rows = 24, cols = 80, end = false, less = 'FRSXMK' } = {}) {
   const page = Math.max(1, rows - 1);
   if (lines.length <= page) return null; // F：一頁放得下（+G 也一樣）
-  const p = { lines, rows, cols, page, top: 0, shift: 0, known: false, num: '', mode: null, buf: '', pat: null, dir: 1, msg: null, onScreen: 0, sizes: lines.map(bytes) };
+  const p = { lines, rows, cols, page, top: 0, shift: 0, known: false, long: less.includes('M'), intrQuit: less.includes('K'), num: '', mode: null, buf: '', pat: null, dir: 1, msg: null, onScreen: 0, sizes: lines.map(bytes) };
   p.total = p.sizes.reduce((a, b) => a + b, 0);
   if (end) { p.top = Math.max(0, lines.length - page); p.known = true; }
   return p;
@@ -53,6 +55,8 @@ export function pagerPrompt(p) {
   if (p.msg) return SO + p.msg + SE;
   const n = p.lines.length, bot = Math.min(n, p.top + p.page);
   if (bot >= n) p.known = true;
+  // 短的提示列：?n?f%f .?m(%T %i of %m) ..?e(END) ?x- Next\: %x..%t —— 管線沒有檔名，算出來是空的時候 less 印一個冒號（不反白）
+  if (!p.long) return bot >= n ? SO + '(END)' + SE : ':';
   let s = `lines ${p.top + 1}-${bot}${p.known ? '/' + n : ''} `;
   if (bot >= n) s += '(END) ';
   else if (p.known) { let b = 0; for (let k = 0; k < bot; k++) b += p.sizes[k]; s += `${Math.floor((b * 100) / p.total)}% `; }
@@ -116,7 +120,7 @@ export function pagerKey(p, logs, key, ctrl = false) {
     return {};
   }
   if (p.msg) { p.msg = null; if (key === 'Enter' || key === ' ') return redraw(); pagerPaint(p, logs, true); }
-  if (ctrl && key === 'c') { pagerQuit(p, logs); return { quit: true, intr: true }; } // K
+  if (ctrl && key === 'c') { if (!p.intrQuit) return {}; pagerQuit(p, logs); return { quit: true, intr: true }; } // K
   if (/^[0-9]$/.test(key) && !ctrl) { p.num += key; return {}; }
   const cnt = p.num ? parseInt(p.num, 10) : null;
   p.num = '';

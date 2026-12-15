@@ -15,6 +15,7 @@
 import { parseIp } from './ip.js';
 import { linkInfo } from './model.js';
 import { ddosRate } from './ddos.js';
+import { jrAdd, jrEvents } from './jrlog.js';
 
 /** 這個模擬認得的異常種類：[FortiOS 的名稱, 中文, 預設門檻（每秒封包數）] */
 export const ANOMALIES = [
@@ -118,7 +119,7 @@ export function computeDos(state, probe) {
 export function floodTrack(state) {
   if (!state.dyn) return;
   const now = state.clock || 0, on = {};
-  for (const e of ((state.rt && state.rt.dos) || { list: [] }).list) if (e.kind === 'syn' && e.reach && !e.stop && e.victim) on[e.victim] = (on[e.victim] || 0) + (e.pps || 0);
+  for (const e of ((state.rt && state.rt.dos) || { list: [] }).list) if (e.kind === 'syn' && e.reach && !e.stop && e.victim) { on[e.victim] = (on[e.victim] || 0) + (e.pps || 0); synWarn(state, e.victim, e.port); }
   if (!Object.keys(on).length && !state.dyn.flood) return;
   const m = (state.dyn.flood ||= {});
   for (const [id, pps] of Object.entries(on)) {
@@ -131,6 +132,19 @@ export function floodTrack(state) {
     if (last && last.b == null && !on[id]) last.b = now;
     if (l.length > 20) l.splice(0, l.length - 20);
   }
+}
+
+/**
+ * 核心的 SYN flood 警告（net/ipv4/tcp_input.c 的 tcp_syn_flood_action）：半開連線的佇列第一次滿的時候印一次 ——
+ * 每個在聽的 socket 只印一次（queue->synflood_warned），後面寫的是那一刻的 tcp_syncookies（Sending cookies / Dropping request），
+ * 之後改 sysctl 也不會再印；tcp_syncookies = 2（一律發 cookie）不印。記進這台的 journal（_TRANSPORT=kernel：dmesg、journalctl -k）
+ */
+function synWarn(state, id, port) {
+  const d = state.devices[id], c = ((state.dyn.clk || {})[id]) || {};
+  if (!d || c.boot == null || jrEvents(state, id).some((x) => x.k === 'kern' && x.syn === port && x.boot === c.boot)) return;
+  const sc = +sysctlOf(d, 'net.ipv4.tcp_syncookies');
+  if (sc === 2) return;
+  jrAdd(state, id, { k: 'kern', syn: port, p: 6, m: `TCP: request_sock_TCP: Possible SYN flooding on port 0.0.0.0:${port}. ${sc ? 'Sending cookies' : 'Dropping request'}.` });
 }
 
 /** 這個封包要交給的服務是不是正在被 SYN flood 塞滿（新的連線排不進去）。回傳原因或 null */

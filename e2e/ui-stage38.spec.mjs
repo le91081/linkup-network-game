@@ -43,15 +43,17 @@ test('6-22：專線被 UDP 洪水灌滿，請業者黑洞被打的位址；API �
   await expect(out(page)).toContainText('整條線被洪水流量灌滿了');
   // API 伺服器：SYN flood，SYN cookie 是關著的
   await pick(page, 'api', '終端機');
-  await typeCmd(page, 'dmesg', 'sysctl net.ipv4.tcp_syncookies', 'nstat');
-  await expect(out(page)).toContainText('Possible SYN flooding on port 443. Dropping request.');
+  await typeCmd(page, 'dmesg');
+  await expect(out(page)).toContainText('dmesg: read kernel buffer failed: Operation not permitted');
+  await typeCmd(page, 'sudo dmesg', 'sysctl net.ipv4.tcp_syncookies', 'nstat');
+  await expect(out(page)).toContainText('TCP: request_sock_TCP: Possible SYN flooding on port 0.0.0.0:443. Dropping request.');
   await expect(out(page)).toContainText('net.ipv4.tcp_syncookies = 0');
   await expect(out(page)).toContainText(/TcpExtListenDrops +450000/);
   await typeCmd(page, 'sysctl -w net.ipv4.tcp_syncookies=1');
   await expect(out(page)).toContainText('permission denied on key "net.ipv4.tcp_syncookies"');
-  await typeCmd(page, 'sudo sysctl -w net.ipv4.tcp_syncookies=1', 'dmesg');
+  await typeCmd(page, 'sudo sysctl -w net.ipv4.tcp_syncookies=1', 'nstat');
   await expect(out(page)).toContainText('net.ipv4.tcp_syncookies = 1');
-  await expect(out(page)).toContainText('Possible SYN flooding on port 443. Sending cookies.');
+  await expect(out(page)).toContainText(/TcpExtSyncookiesSent +450000/);
   expect(await scan(page, '#panel', '主機的終端機（sysctl、dmesg、nstat）')).toEqual([]);
   expect(await runAll(page)).toEqual([false, false, false, true, false, false]);
   // R1：把被打的位址指到 Null0，帶著黑洞的 community 發布給業者

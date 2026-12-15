@@ -58,8 +58,8 @@ export { CAPWAP_JOIN, WALL_MATS, WIFI_SEC, apRange, rfAt, ssidsOf, visibleSsids,
 export { DEFAULT_LEASE, dhcpRelease, dhcpRenew, dhcpTrace, lookupRoute, ospfOn, routeRows, routesTo, setOspf } from './sim/l3.js';
 export { IKE_TIME, P1, P2, ikeVer, pskOf, saInfo } from './sim/tunnels.js';
 export { GRE_OVERHEAD, MODE_TEXT, NHRP_HOLD, isTun, nhrpCache, tunMode, tunOverhead } from './sim/gre.js';
-export { SERVICE_NAMES, SYN_RTO, accessOf, buildWave, clearSessions, forward, ftpAlg, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
-export { CONN_ERR, NEIGH_FAIL, closeFlow, connErrno, connHangs, flowBulk, flowPush, flowSend, httpConv, httpExchange, neighHangs, transact } from './sim/transact.js';
+export { REJECT_CODE, SERVICE_NAMES, SYN_RTO, accessOf, buildWave, clearSessions, forward, ftpAlg, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
+export { CONN_ERR, NEIGH_FAIL, closeFlow, connErrno, connHangs, flowBulk, flowPush, flowSend, httpConv, httpExchange, neighHangs, selfReject, transact } from './sim/transact.js';
 export { dnsQuery, dualStack, eaiAgain, hasGlobal6, resolveAll, resolveName, dnsXferTick, dnsSoa, dnsAxfr } from './sim/resolve.js';
 import { dnsXferTick } from './sim/resolve.js';
 export { evaluate, runObjective } from './sim/objectives.js';

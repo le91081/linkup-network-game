@@ -1,6 +1,6 @@
 # LinkUp 功能規劃
 
-最後更新：2026-12-14
+最後更新：2026-12-15
 
 README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、做到哪裡、還差什麼。每一項功能的行為細節、指令與簡化的地方在 [docs/](docs/)。
 每完成或新增一項功能，請同時更新這裡。
@@ -12,7 +12,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 階段 | 第 19 節的前 63 個階段全部完成，第 64 階段（模擬更接近真的設備）還在一項一項加；第 20、21 節的設計全部做完 |
 | 內容 | 22 章 231 關、知識庫 208 則（12 類）、題庫 297 題、證照對照表 7 種 |
 | 測試 | 引擎測試、ESLint、978 個瀏覽器端測試全部通過 |
-| 還沒做的 | 集中在「還可以做的」：第 64 階段接下來要做的主機指令、遊戲系統暫停的部分（⏸）；不得不簡化的地方在 [docs/limits.md](docs/limits.md) |
+| 還沒做的 | 集中在「還可以做的」：第 64 階段的主機防火牆（進行中，分四步）與之後的 `lsof`、`nmap`，遊戲系統暫停的部分（⏸）；不得不簡化的地方在 [docs/limits.md](docs/limits.md) |
 
 ## 目標與原則
 
@@ -74,7 +74,12 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
-| 主機的終端機（第 64 階段） | 接著照順序：`iptables` / `nft` / `ufw`、`lsof`、`nmap` | 照 Ubuntu 24.04 的版本與原始碼；做完一項就搬到第 4 節的表格、補第 19 節第 64 列 |
+| 主機的防火牆（第 64 階段，進行中）：底層 | 完成，跟 1／4 一起 commit（2026-12-16）：engine/netfilter.js（核心裡的規則：五張表與內建鏈、封包經過 INPUT / OUTPUT / FORWARD 時照規則比對、nat 表的 DNAT、LOG 寫進 journal、計數器、開機時 Docker 建的鏈與規則）、engine 的封包流程（sim、forward、transact、sim6、ping、traceroute）改成經過它；ui/term-xt.js（`-m` 的比對與 `-j` 的目標，共 24 個擴充模組）；ui/term-getopt.js（glibc 的 getopt_long） | 對照的原始碼都核對完了：iptables 1.8.10、Linux 6.8 的 netfilter |
+| 主機的防火牆 1／4：`iptables` / `ip6tables` | ✅ 完成（2026-12-16 commit；完整的測試 978 個都過）：ui/term-iptables.js 的 `-A` `-I` `-D` `-R` `-C` `-F` `-Z` `-N` `-X` `-E` `-P` 與每一種錯誤訊息、`-L`（`-v` `-n` `-x` `--line-numbers`）與 `-S`、`-h` / `-V`、非 root 的錯誤、核心拒絕的規則（寫進 journal）；`iptables-save` 與 `iptables-restore`（`< 檔案` 與管線）；接進終端機與 `sudo`；單元測試。順便重寫 `dmesg`（ui/term-dmesg.js，util-linux 2.39.3：讀這次開機核心寫的紀錄、一般帳號照 dmesg_restrict 被擋、顏色、`-T` `-H` `-x` `-l` `-J` `-w` `-C`），SYN flood 的警告改成核心真正的樣子（每個 socket 只印一次） | 做完先跑完整的測試、commit 一次 |
+| 主機的防火牆 2／4：`nft` | 進行中（2026-12-16 開始）：`nft list ruleset` / `list table` / `list chain`、`add` / `insert` / `delete rule`、`flush`；和 iptables 改的是同一份規則 | nftables 1.0.9 |
+| 主機的防火牆 3／4：`ufw` | `ufw status [verbose \| numbered]`、`enable` / `disable`、`allow` / `deny` / `reject` / `limit`、`delete`、`reset`；開機時照 /etc/ufw 載入 | ufw 0.36.2 |
+| 主機的防火牆 4／4：收尾 | 瀏覽器端測試；docs/features.md 與 docs/limits.md；搬到第 4 節的表格、補第 19 節第 64 列；完整的測試、commit | — |
+| 主機的終端機（第 64 階段）：防火牆之後 | `lsof`、`nmap` | 照 Ubuntu 24.04 的版本與原始碼；做完一項就搬到第 4 節的表格、補第 19 節第 64 列 |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
 ---

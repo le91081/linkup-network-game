@@ -14,7 +14,13 @@ export const PING6_ERR = {
   A: 'Destination unreachable: Administratively prohibited',
   H: 'Destination unreachable: Address unreachable',
   T: 'Time exceeded: Hop limit',
+  // 以下是 ip6tables 的 REJECT 送的（iputils 20240117 ping/ping6_common.c 的 print_icmp）
+  U: 'Destination unreachable: Port unreachable',
+  PF: 'Destination unreachable: Source address failed ingress/egress policy',
+  RR: 'Destination unreachable: Reject route to destination',
 };
+/** IPv4 的 Destination Unreachable（iputils 20240117 ping/ping.c 的 pr_icmph） */
+export const PING_UNR = { N: 'Destination Net Unreachable', H: 'Destination Host Unreachable', PR: 'Destination Protocol Unreachable', U: 'Destination Port Unreachable', NP: 'Destination Net Prohibited', HP: 'Destination Host Prohibited', A: 'Packet filtered' };
 
 /**
  * 開始一個 ping。spec：
@@ -180,7 +186,9 @@ export function pingStep(state, job) {
     if (res.dfLocal) { job.errs++; put(`ping: local error: message too long, mtu=${res.dfLocal}`, 'bad'); }
     else if (res.ptb) { job.errs++; ack(job, n, n); put(`From ${fmtIp(res.ptb.from)} icmp_seq=${n} Frag needed and DF set (mtu = ${res.ptb.mtu})`, 'bad'); }
     // T：TTL 在路上用完（路由迴圈，或 -t 給的 TTL 不夠走到）：那一站回了 Time Exceeded
-    else if (unr) { job.errs++; ack(job, n, n); put(`From ${fmtIp(unr.from)} icmp_seq=${n} ${unr.code === 'T' ? 'Time to live exceeded' : unr.code === 'A' ? 'Packet filtered' : unr.code === 'N' ? 'Destination Net Unreachable' : 'Destination Host Unreachable'}`, 'bad'); }
+    else if (unr) { job.errs++; ack(job, n, n); put(`From ${fmtIp(unr.from)} icmp_seq=${n} ${unr.code === 'T' ? 'Time to live exceeded' : PING_UNR[unr.code] || PING_UNR.H}`, 'bad'); }
+    // 自己的 iptables OUTPUT 把它 DROP 掉：sendmsg() 拿到 EPERM，錯誤佇列裡什麼都沒有（ping4_receive_error_msg 回 -1），iputils 20240117 什麼都不印，只算送出了
+    else if (res.eperm) { /* 不印 */ }
     else if (res.phase !== 'reply' && !res.silent && res.failDev === job.dev && mine != null) { const src = fmtIp(mine); queue((k) => `From ${src} icmp_seq=${k} Destination Host Unreachable`, 'ARP'); }
   }
   // 不通的原因（遊戲加的註解）：第一次不通、或原因換了才說一次，不會每一個封包都重複

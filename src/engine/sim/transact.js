@@ -3,7 +3,8 @@
 import { fmtIp, isPrivate, parseIp } from '../ip.js';
 import { ipMtu } from '../mtu.js';
 import { QUIET, ephPort, hash, initTtl, selMatch, setQuiet } from './core.js';
-import { dropCode, forward, isLocal, mutedWhy, noRouteReason, pktDesc, portUnreachMuted, sessionTtl, SYN_RTO, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
+import { dropCode, forward, isLocal, mutedWhy, noRouteReason, pktDesc, portUnreachMuted, REJECT_CODE, sessionTtl, SYN_RTO, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
+import { hasNf, nfHook, nfWhy } from '../netfilter.js';
 import { debugOf } from '../wire.js';
 import { debugLog } from '../ops.js';
 import { lookupRoute } from './l3.js';
@@ -330,6 +331,9 @@ function transactInner(state, fromId, spec) {
   let srcIp = spec.srcIp;
   if (srcIp == null) {
     if (isLocal(src, spec.dst, spec.vrf || '')) {
+      // 送給自己的封包走 lo：一樣要過 OUTPUT（-o lo）再過 INPUT（-i lo），回應也是
+      const lo = hasNf(src) ? loopNf(state, src, spec, ctx) : null;
+      if (lo) return done(lo);
       ctx.log.push({ dev: fromId, kind: 'ok', text: `${fmtIp(spec.dst)} 就是自己，本機迴路成功` });
       return done({ ok: true, responder: fromId });
     }
@@ -359,6 +363,27 @@ function transactInner(state, fromId, spec) {
   ctx.log.push({ dev: fromId, kind: 'tx', text: `${pkt.retx ? `等了 ${SYN_RTO[pkt.retx - 1] || 64} 秒沒有回答，重送` : '送出'} ${pktDesc(pkt)}` });
   const a = forward(state, ctx, fromId, pkt);
   if (!a.ok && a.local) return done({ ok: false, reason: a.reason, failDev: fromId, phase: 'request', dfLocal: a.mtu });
+  // 自己的 iptables 擋下了要送出去的封包（OUTPUT）：DROP 是送出的程式馬上拿到 EPERM；REJECT 是核心回給自己的 ICMP 錯誤或 RST
+  if (!a.ok && a.eperm) return done({ ok: false, reason: a.reason, failDev: fromId, phase: 'request', eperm: true });
+  if (!a.ok && a.selfRej) return done(selfReject(a, srcIp, fromId));
+  // 對方的 iptables 用 REJECT 拒絕：它的核心回 ICMP Destination Unreachable（照 --reject-with 的種類）或 TCP RST。那也是真的封包，要回得來才知道
+  if (!a.ok && a.fwRej) {
+    const res = { ok: false, reason: a.reason, failDev: a.dev, phase: 'request', responder: a.dev, fwRej: a.fwRej };
+    if (a.fwRej === 'tcp-reset' && pkt.proto === 'tcp') {
+      const who = state.devices[a.dev];
+      const rst = { proto: 'tcp', src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport, ttl: initTtl(who, pkt.dst), reply: true, rst: true };
+      ctx.log.push({ dev: a.dev, kind: 'rx', text: `REJECT --reject-with tcp-reset：${who.name} 的核心回覆 ${pktDesc(rst)}` });
+      const b = forward(state, ctx, a.dev, rst);
+      if (b.ok && b.dev === fromId) { res.rst = true; ctx.rttl = rst.ttl; ctx.log.push({ dev: fromId, kind: 'drop', text: `收到 ${fmtIp(spec.dst)} 的 RST：連線被拒絕 (Connection refused)` }); }
+      else { res.phase = 'reply'; res.failDev = b.dev; res.rstLost = true; res.reason += `。它回的 RST 沒有回到 ${src.name}：${b.ok ? `被送到 ${state.devices[b.dev].name}` : b.reason}`; }
+      return done(res);
+    }
+    const code = REJECT_CODE[a.fwRej] || 'U';
+    const back = icmpBack(state, ctx, { at: a.dev, unreach: code, vrf: a.vrf, srcIp: pkt.dst, pkt: { ...pkt } }, fromId);
+    if (back.ok) { res.unr = { code, from: back.srcIp, dev: a.dev, rttl: back.ttl }; if (code === 'U' && pkt.proto === 'udp') res.closed = true; }
+    else res.reason += `；它回的 ICMP Destination Unreachable 送不回來（${back.reason}）`;
+    return done(res);
+  }
   if (!a.ok && a.ptb) {
     // 路由器回報「需要分段」：ping -f 會直接顯示這個訊息
     const back = icmpBack(state, ctx, a.ptb, fromId);
@@ -580,12 +605,19 @@ function transactInner(state, fromId, spec) {
  */
 export function connErrno(r, fromId, v6 = false) {
   if (!r || r.ok) return null;
+  // 自己的 iptables OUTPUT 把 SYN DROP 掉（r.eperm）：送出去的時候拿到 EPERM，但 tcp_connect() 不理它（只看 ECONNREFUSED），照樣等著重送 SYN，最後是逾時
   if (r.rst) return 'refused';
   if (r.reset || r.l7) return 'reset';
   const u = r.unr, mine = r.failDev === fromId && r.phase === 'request';
   if ((u && u.code === 'N') || (mine && r.failCode === 'N')) return 'netunreach';
   if ((u && u.code === 'H') || (mine && r.failCode === 'H')) return 'hostunreach';
   if (u && u.code === 'A') return v6 ? 'denied' : 'hostunreach';
+  // 以下只有 iptables 的 REJECT 會送（Linux 6.8 net/ipv4/icmp.c 的 icmp_err_convert、net/ipv6/icmp.c 的 tab_unreach；SYN_SENT 收到就失敗）
+  if (u && u.code === 'U') return 'refused';
+  if (u && u.code === 'PR') return 'noproto';
+  if (u && u.code === 'NP') return 'netunreach';
+  if (u && u.code === 'HP') return 'hostunreach';
+  if (u && (u.code === 'PF' || u.code === 'RR')) return 'denied';
   return 'timeout';
 }
 /**
@@ -608,4 +640,34 @@ export function neighHangs(res, fromId) {
   return res.failDev === fromId && res.phase === 'request' && res.failCode === 'H';
 }
 /** errno 的文字（strerror） */
-export const CONN_ERR = { refused: 'Connection refused', netunreach: 'Network is unreachable', hostunreach: 'No route to host', denied: 'Permission denied', reset: 'Connection reset by peer', timeout: 'Connection timed out' };
+export const CONN_ERR = { perm: 'Operation not permitted', noproto: 'Protocol not available', refused: 'Connection refused', netunreach: 'Network is unreachable', hostunreach: 'No route to host', denied: 'Permission denied', reset: 'Connection reset by peer', timeout: 'Connection timed out' };
+
+/** 自己的 OUTPUT 用 REJECT 拒絕：核心把 ICMP 錯誤（或 RST）送回給自己的 socket */
+export function selfReject(a, srcIp, fromId) {
+  const res = { ok: false, reason: a.reason, failDev: fromId, phase: 'request', responder: fromId, selfRej: a.selfRej };
+  if (a.selfRej === 'tcp-reset') return { ...res, rst: true };
+  return { ...res, unr: { code: REJECT_CODE[a.selfRej] || 'U', from: srcIp, dev: fromId, rttl: 64 } };
+}
+/** 送給自己（lo）：要求與回應都過一次 OUTPUT 與 INPUT。回傳 null（都放行）或要回傳的結果 */
+function loopNf(state, dev, spec, ctx) {
+  const ip = spec.srcIp ?? spec.dst;
+  const req = { proto: spec.proto, src: ip, dst: spec.dst, sport: spec.sport ?? 40000, dport: spec.proto === 'icmp' ? 0 : spec.dport, ttl: 64, reply: false };
+  const rep = { ...req, src: req.dst, dst: req.src, sport: req.dport, dport: req.sport, reply: true };
+  for (const [pkt, phase] of [[req, 'request'], [rep, 'reply']]) {
+    const o = nfHook(state, dev, 'out', pkt, { out: 'lo' });
+    if (o && o.v !== 'ACCEPT') {
+      const reason = nfWhy(dev, o);
+      ctx.log.push({ dev: dev.id, kind: 'drop', text: reason });
+      if (phase === 'reply') return { ok: false, reason, failDev: dev.id, phase };
+      return o.v === 'DROP' ? { ok: false, reason, failDev: dev.id, phase, eperm: true } : selfReject({ reason, selfRej: o.x.with || 'icmp-port-unreachable' }, ip, dev.id);
+    }
+    const i = nfHook(state, dev, 'in', pkt, { in: 'lo' });
+    if (i && i.v !== 'ACCEPT') {
+      const reason = nfWhy(dev, i);
+      ctx.log.push({ dev: dev.id, kind: 'drop', text: reason });
+      if (i.v === 'REJECT' && phase === 'request') return selfReject({ reason, selfRej: i.x.with || 'icmp-port-unreachable' }, spec.dst, dev.id);
+      return { ok: false, reason, failDev: dev.id, phase };
+    }
+  }
+  return null;
+}

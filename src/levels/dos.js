@@ -111,7 +111,7 @@ export const LEVELS95 = [
       { t: '黑洞（RTBH）', d: '最快的辦法是請業者把往「被打的那個位址」的流量全部丟掉。做法是用 BGP 告訴它：把那個位址的 /32 指到 Null0（ip route … Null0 tag 666），用 route-map 把帶這個 tag 的靜態路由加上業者約定的 community（65535:666 是 RFC 7999 定的 BLACKHOLE），redistribute static 進 BGP，並且記得 neighbor … send-community。業者收到之後，在它的網路裡就丟掉了。' },
       { t: '黑洞的代價', d: '被打的那個位址從此連不到：等於替攻擊者把那一台打掛，但換來其他所有的服務都活著。所以只黑洞被打的 /32，不要黑洞整個網段。那個位址上的服務如果不能犧牲，就要換到清洗服務或 CDN 後面：流量先到它們那邊（頻寬大得多），洗乾淨的才送回來。' },
       { t: 'SYN cookie', d: '伺服器的作業系統自己就有對付 SYN flood 的機制：半開連線的佇列滿了之後，不再替新的 SYN 留位置，而是把必要的資訊編進 SYN-ACK 的序號裡（cookie）。對方真的回了 ACK，伺服器從 ACK 的號碼把資訊解回來，才建立連線；只送 SYN 的攻擊者什麼都佔不到。Linux 預設是開的（net.ipv4.tcp_syncookies = 1），但常被舊的「效能調校」文章教人關掉。' },
-      { t: '怎麼看出來', d: '路由器上 show interfaces 的 input rate 貼著線路的上限，就是被灌滿了。伺服器上 dmesg 會有 Possible SYN flooding on port 443，後面寫的是 Sending cookies 還是 Dropping request；nstat 的 TcpExtSyncookiesSent 與 TcpExtListenDrops 看得出 SYN 是被回了 cookie 還是丟掉。' },
+      { t: '怎麼看出來', d: '路由器上 show interfaces 的 input rate 貼著線路的上限，就是被灌滿了。伺服器上 sudo dmesg（Ubuntu 不讓一般帳號讀核心的訊息）會有 Possible SYN flooding on port 0.0.0.0:443，後面寫的是佇列第一次滿的那一刻 Sending cookies 還是 Dropping request（每個在聽的 socket 只警告一次）；nstat 的 TcpExtSyncookiesSent 與 TcpExtListenDrops 看得出 SYN 是被回了 cookie 還是丟掉。' },
     ],
     setup() {
       const net = (c) => { const [ip, b] = c.split('/'); return { net: parseIp(ip), bits: +b }; };
@@ -195,7 +195,7 @@ export const LEVELS95 = [
       },
       {
         type: 'ask', id: 'cookie', label: 'API 伺服器把 SYN cookie 打開之後，SYN flood 還在打，它為什麼接得了正常的連線？',
-        tip: 'API 伺服器的終端機：dmesg、nstat。',
+        tip: 'API 伺服器的終端機：sudo dmesg、nstat。',
         options: [
           { v: 'drop', t: '它把來源位址可疑的 SYN 丟掉了', why: 'SYN cookie 不判斷誰可疑：每一個 SYN 都照樣回 SYN-ACK。' },
           { v: 'big', t: '半開連線的佇列變大了，裝得下所有的 SYN', why: '佇列大小沒有變（那是 tcp_max_syn_backlog）。再大的佇列，每秒一萬多個 SYN 也會塞滿。' },
@@ -209,7 +209,7 @@ export const LEVELS95 = [
     hints: [
       'R1 的 CLI：show interfaces GigabitEthernet0/0/0，input rate 貼著 1 Gbps；工具列的流量熱圖也看得到專線是滿的。在 R1 上加 ACL 沒有用（第一題）：要請業者在它那一端丟。',
       'R1：configure terminal → ip route 192.0.2.10 255.255.255.255 Null0 tag 666 → route-map RTBH permit 10 → match tag 666 → set community 65535:666 → exit → router bgp 65010 → redistribute static route-map RTBH → neighbor 203.0.113.1 send-community。show ip bgp 192.0.2.10 的 Community 是 4294902426，就是 65535:666（IOS 預設印成一個十進位的數字，ip bgp-community new-format 之後才是 AA:NN）。幾秒之後專線就空了。',
-      'API 伺服器的終端機：dmesg 有 Possible SYN flooding on port 443. Dropping request；sysctl net.ipv4.tcp_syncookies 是 0。sudo sysctl -w net.ipv4.tcp_syncookies=1，dmesg 變成 Sending cookies，外面就連得上了。',
+      'API 伺服器的終端機：sudo dmesg 有 Possible SYN flooding on port 0.0.0.0:443. Dropping request；sysctl net.ipv4.tcp_syncookies 是 0。sudo sysctl -w net.ipv4.tcp_syncookies=1，nstat 的 TcpExtSyncookiesSent 開始增加，外面就連得上了（核心的警告只在佇列第一次滿的時候印，不會再印一次 Sending cookies）。',
       '只黑洞 192.0.2.10/32。如果把整個 192.0.2.0/24 指到 Null0 再發布出去，API 與辦公室也會跟著從網際網路上消失。',
     ],
     solve(s) {

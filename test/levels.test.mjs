@@ -8343,6 +8343,17 @@ console.log('\n流量型的 DoS：線路被灌滿、業者的黑洞（RTBH）、
   const { iosRun } = await import('../src/ui/cli.js');
   const { kernCmd } = await import('../src/ui/term-kern.js');
   const { ssRun } = await import('../src/ui/term-ss.js');
+  const { dmesgRun, kmsgOf } = await import('../src/ui/term-dmesg.js');
+  const { journalCtx } = await import('../src/ui/term-journal.js');
+  const { bootsOf } = await import('../src/engine/journal.js');
+  const { deviceTime, hostZone } = await import('../src/engine/ops.js');
+  // 終端機上的 dmesg（ui/terminal.js 的 dmesgCmd）：這次開機的核心訊息
+  const dmesgOf = (s, dv, root = true) => {
+    const d = s.devices[dv];
+    const now = deviceTime(s, d).ms, zone = hostZone(d), b = bootsOf(s, d);
+    const r = dmesgRun([], { recs: kmsgOf(s, d, journalCtx(s, d, { nowMs: now, zone })), root, tty: false, env: {}, zone, nowMs: now, bootMs: now - ((s.clock || 0) - b[b.length - 1].b) * 1000 });
+    return [...r.out, ...r.err].join('\n');
+  };
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
   const fresh = () => {
     const lv = LEVELS.find((x) => x.id === 'l205'), s = lv.setup();
@@ -8393,15 +8404,15 @@ console.log('\n流量型的 DoS：線路被灌滿、業者的黑洞（RTBH）、
   {
     // SYN cookie
     const { s, sh, dos, passes } = fresh();
-    const d0 = sh('api', 'dmesg'), n0 = sh('api', 'nstat');
+    const d0 = dmesgOf(s, 'api'), du = dmesgOf(s, 'api', false), n0 = sh('api', 'nstat');
     const deny = sh('api', 'sysctl -w net.ipv4.tcp_syncookies=1'), bad = sh('api', 'sudo sysctl -w net.ipv4.tcp_syncookies=9'), off = passes()[3], noCookie = !dos('syn').cookies;
     const set = sh('api', 'sudo sysctl -w net.ipv4.tcp_syncookies=1');
     settle(s);
-    ok(/Possible SYN flooding on port 443\. Dropping request\./.test(d0) && /TcpExtListenDrops +450000/.test(n0) && /TcpExtSyncookiesSent +0 /.test(n0) && /permission denied on key "net\.ipv4\.tcp_syncookies"/.test(deny) && /Invalid argument/.test(bad) && off === '0' && noCookie,
-      'SYN cookie 關著：dmesg 是 Dropping request、nstat 的 ListenDrops 一直增加；改核心參數要 sudo、值要在範圍內');
-    ok(/^net\.ipv4\.tcp_syncookies = 1$/m.test(set) && s.devices.api.sysctl['net.ipv4.tcp_syncookies'] === 1 && passes()[3] === '1' && dos('syn').cookies === true && /Sending cookies\./.test(sh('api', 'dmesg')) && /TcpExtSyncookiesSent +450000/.test(sh('api', 'nstat'))
+    ok(/\] TCP: request_sock_TCP: Possible SYN flooding on port 0\.0\.0\.0:443\. Dropping request\.$/m.test(d0) && /^\[    0\.000000\] Linux version 6\.8\.0-45-generic/.test(d0) && du === 'dmesg: read kernel buffer failed: Operation not permitted' && /TcpExtListenDrops +450000/.test(n0) && /TcpExtSyncookiesSent +0 /.test(n0) && /permission denied on key "net\.ipv4\.tcp_syncookies"/.test(deny) && /Invalid argument/.test(bad) && off === '0' && noCookie,
+      'SYN cookie 關著：sudo dmesg 有 Dropping request（一般帳號被 dmesg_restrict 擋下）、nstat 的 ListenDrops 一直增加；改核心參數要 sudo、值要在範圍內');
+    ok(/^net\.ipv4\.tcp_syncookies = 1$/m.test(set) && s.devices.api.sysctl['net.ipv4.tcp_syncookies'] === 1 && passes()[3] === '1' && dos('syn').cookies === true && !/Sending cookies/.test(dmesgOf(s, 'api')) && dmesgOf(s, 'api').split('Possible SYN flooding').length === 2 && /TcpExtSyncookiesSent +450000/.test(sh('api', 'nstat'))
       && /TcpExtListenDrops +0 /.test(sh('api', 'nstat')) && /^net\.ipv4\.tcp_syncookies = 1\nnet\.ipv4\.tcp_max_syn_backlog = 4096/.test(sh('api', 'sysctl -a')) && sh('api', 'cat /proc/sys/net/ipv4/tcp_syncookies') === '1',
-      '打開 SYN cookie：SYN flood 還在，新的連線照樣進得來；dmesg 變成 Sending cookies，nstat 的 SyncookiesSent 在增加');
+      '打開 SYN cookie：SYN flood 還在，新的連線照樣進得來；核心的警告每個 socket 只印一次（還是 Dropping request），nstat 的 SyncookiesSent 在增加');
     // ss：nginx 在聽 443（backlog 511），被打的埠的半開連線佇列是滿的（SYN-RECV，ss -tn 預設不列）
     const ss = (a) => ssRun(a.split(' '), { state: s, dev: s.devices.api, user: 'u', root: false, cols: 0, pid: 4321 }).out;
     const syn = ss('-tn state syn-recv'), conn = ss('-tn');
@@ -11760,7 +11771,7 @@ console.log('\nACL 的埠條件（eq 好幾個 / neq / gt / lt / range）、show
   }
 }
 
-console.log('\ntracepath（路徑 MTU、asymm、!N / !H / !A、send failed）、mtr 的報表、ICMP 錯誤回來時剩下的 TTL、ACI 同一個 BD 橋接不算一站');
+console.log('\ntracepath（路徑 MTU、asymm、!N / !H、send failed）、mtr 的報表、ICMP 錯誤回來時剩下的 TTL、ACI 同一個 BD 橋接不算一站');
 {
   const sim = await import('../src/engine/sim.js');
   const { tracepath, mtrReport, traceroute, TRACEPATH_PORT } = await import('../src/engine/traceroute.js');
@@ -11840,10 +11851,10 @@ console.log('\ntracepath（路徑 MTU、asymm、!N / !H / !A、send failed）、
     r1('configure terminal', 'ip access-list extended NOUDP', 'deny udp any any', 'permit ip any any', 'interface GigabitEthernet0/0/0', 'ip access-group NOUDP in', 'end');
     settle(s);
     const a = tracepath(s, 'pc1', { dst });
-    ok(a.stop === 'A' && !a.reached && a.rows[a.rows.length - 1].code === 'A' && a.rows[a.rows.length - 1].dev === 'r1' && sim.transact(s, 'pc1', { proto: 'icmp', dst }).ok, 'R1 的 ACL 擋掉 UDP：那一行是 !A；ping（ICMP）照樣通');
+    ok(a.stop === 'A' && !a.reached && a.rows[a.rows.length - 1].code === 'A' && a.rows[a.rows.length - 1].dev === 'r1' && sim.transact(s, 'pc1', { proto: 'icmp', dst }).ok, 'R1 的 ACL 擋掉 UDP：回的是 administratively prohibited（13）；ping（ICMP）照樣通');
     const out = term(s, 'pc1')('tracepath 10.2.0.50');
-    ok(/^ 1: {2}_gateway {44} {0,2}\d+\.\d{3}ms !A {2}（R1）$/m.test(out.text) && /^ {5}Resume: pmtu 1500 $/m.test(out.text) && /ping 得到 10\.2\.0\.50，tracepath 卻走不完：tracepath 只會送 UDP（目的埠 44444 起）.*traceroute -I 10\.2\.0\.50/.test(out.text),
-      '終端機：!A 那一行、Resume 沒有 hops / back，並提示 tracepath 只會送 UDP、改用 traceroute -I');
+    ok(/^ 1: {2}_gateway {44} {0,2}\d+\.\d{3}ms !H {2}（R1）$/m.test(out.text) && /tracepath 只看核心轉成的 errno：這種 ICMP 是 EHOSTUNREACH，所以印 !H（traceroute 會印 !X）/.test(out.text) && /^ {5}Resume: pmtu 1500 $/m.test(out.text) && /ping 得到 10\.2\.0\.50，tracepath 卻走不完：tracepath 只會送 UDP（目的埠 44444 起）.*traceroute -I 10\.2\.0\.50/.test(out.text),
+      '終端機：IPv4 的 code 13 核心轉成 EHOSTUNREACH，tracepath 印 !H（iputils 的 recverr 只看 errno）、Resume 沒有 hops / back，並提示 tracepath 只會送 UDP、改用 traceroute -I');
     r1('configure terminal', 'interface GigabitEthernet0/0/0', 'no ip access-group NOUDP in', 'end');
     settle(s);
     // 這台電腦自己沒有路由：sendto 就失敗了
@@ -16141,6 +16152,174 @@ console.log('\njournalctl（systemd 255：engine/journal.js 算紀錄、ui/term-
   ok(f0.follow && ln0 === 1 && f1.out.some((l) => /CRON\[\d+\]: \(root\) CMD \(cd \/ && run-parts --report \/etc\/cron\.hourly\)/.test(l)) && journalFollow(C(), f1.follow).out.length === 0
     && J(parseJournalArgs(W('-f -r')).err) === J(['Please specify either --reverse or --follow, not both.']),
   '-f：時間往前走之後只印新的（每小時 17 分 cron.hourly）；同樣的篩選再看一次沒有新的');
+}
+console.log('\niptables 1.8.10（nf_tables：ui/term-iptables.js、ui/term-ipt-list.js、ui/term-xt.js、engine/netfilter.js）');
+{
+  const { xtablesRun } = await import('../src/ui/term-iptables.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = (x) => JSON.stringify(x);
+  const dev = { id: 'h1', kind: 'host', ifaces: [] };
+  const state = { dyn: {}, devices: { h1: dev }, clock: 0 };
+  const files = {};
+  const ctx = { dev, state, root: true, ctime: () => 'Tue Dec 15 10:00:00 2026', rname: () => null, fwd: (n, v6) => (n === 'web' ? (v6 ? ['2001:db8::5'] : ['10.0.0.5', '10.0.0.6']) : []),
+    readFile: (p) => (files[p] ? { lines: files[p] } : { err: 'No such file or directory' }), writeFile: (p, l) => { files[p] = l; return ''; }, stdin: null };
+  const X = (line, o = {}) => { const r = xtablesRun(Array.isArray(line) ? line : line.split(' '), { ...ctx, ...o }); return { ...r, out: r.lines.filter((l) => !l.e && !l.h).map((l) => l.t), err: r.lines.filter((l) => l.e).map((l) => l.t), hints: r.lines.filter((l) => l.h).map((l) => l.t) }; };
+  const nr = X('iptables -L', { root: false }), na = X('iptables -A INPUT -j DROP', { root: false }), l0 = X('iptables -L');
+  ok(nr.code === 4 && J(nr.err) === J(['iptables v1.8.10 (nf_tables): Could not fetch rule set generation id: Permission denied (you must be root)']) && na.code === 4 && !na.changed
+    && J(l0.out) === J(['Chain INPUT (policy ACCEPT)', 'target     prot opt source               destination         ', '', 'Chain FORWARD (policy ACCEPT)', 'target     prot opt source               destination         ', '',
+      'Chain OUTPUT (policy ACCEPT)', 'target     prot opt source               destination         ']) && X('iptables -V').out[0] === 'iptables v1.8.10 (nf_tables)',
+  '一般帳號：連規則集的世代號碼都拿不到（Permission denied (you must be root)，結束狀態 4）；root 的 -L 是三條內建的鏈、policy ACCEPT');
+  const a1 = X('iptables -A INPUT -p tcp --dport 22 -j ACCEPT'), a2 = X('iptables -A INPUT -s web -j DROP');
+  X(['iptables', '-I', 'INPUT', '1', '-i', 'lo', '-m', 'comment', '--comment', 'loopback ok', '-j', 'ACCEPT']);
+  const S = X('iptables -S').out, L = X('iptables -L INPUT -n -v --line-numbers').out;
+  ok(a1.changed && a2.changed && J(S) === J(['-P INPUT ACCEPT', '-P FORWARD ACCEPT', '-P OUTPUT ACCEPT', '-A INPUT -i lo -m comment --comment "loopback ok" -j ACCEPT', '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT',
+    '-A INPUT -s 10.0.0.5/32 -j DROP', '-A INPUT -s 10.0.0.6/32 -j DROP'])
+    && J(L) === J(['Chain INPUT (policy ACCEPT 0 packets, 0 bytes)', 'num   pkts bytes target     prot opt in     out     source               destination         ',
+      '1        0     0 ACCEPT     0    --  lo     *       0.0.0.0/0            0.0.0.0/0            /* loopback ok */', '2        0     0 ACCEPT     6    --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:22',
+      '3        0     0 DROP       0    --  *      *       10.0.0.5             0.0.0.0/0           ', '4        0     0 DROP       0    --  *      *       10.0.0.6             0.0.0.0/0           ']),
+  '-A / -I：-p tcp --dport 自己載入 tcp 的 match（-S 印成 -m tcp）、名稱有兩個位址就是兩條規則、comment 有空白加引號；-L -n -v --line-numbers 的欄位（-n 的協定是數字）');
+  const c1 = X('iptables -C INPUT -p tcp --dport 23 -j ACCEPT'), d9 = X('iptables -D INPUT 9'), ds = X('iptables -D INPUT -s 10.0.0.6/32 -j DROP');
+  const nat = X('iptables -t nat -A PREROUTING -p tcp -j DROP'), dp = X('iptables -A INPUT --dport 80 -j ACCEPT'), rq = X('iptables -A'), nc = X('iptables -A INPUT -j nosuch');
+  ok(c1.code === 1 && J(c1.err) === J(['iptables: Bad rule (does a matching rule exist in that chain?).']) && d9.code === 1 && J(d9.err) === J(['iptables: Index of deletion too big.']) && ds.code === 0 && ds.changed
+    && nat.code === 2 && J(nat.err) === J(['iptables v1.8.10 (nf_tables): ', 'The "nat" table is not intended for filtering, the use of DROP is therefore inhibited.', '', '', "Try `iptables -h' or 'iptables --help' for more information."])
+    && dp.code === 2 && dp.err[0] === 'iptables v1.8.10 (nf_tables): unknown option "--dport"' && J(rq.err) === J(['iptables v1.8.10 (nf_tables): option "-A" requires an argument', "Try `iptables -h' or 'iptables --help' for more information."])
+    && J(nc.err) === J(["iptables v1.8.10 (nf_tables): Chain 'nosuch' does not exist", "Try `iptables -h' or 'iptables --help' for more information."]),
+  '-C 找不到是 Bad rule、-D 編號太大；nat 表不能 DROP、沒有 -p tcp 不認得 --dport、少了參數、跳到不存在的鏈：PARAMETER_PROBLEM（結束狀態 2）');
+  const rj = X('iptables -A INPUT -p icmp -j REJECT --reject-with tcp-reset'), kl = (state.dyn.jr.h1 || []).filter((e) => e.k === 'kern');
+  ok(rj.code === 4 && !rj.changed && J(rj.err) === J(['iptables v1.8.10 (nf_tables):  RULE_APPEND failed (Invalid argument): rule in chain INPUT']) && /sudo dmesg \| tail/.test(rj.hints[0])
+    && J(kl.map((e) => [e.m, e.p])) === J([['ipt_REJECT: TCP_RESET invalid for non-tcp', 6]]) && X('iptables -S INPUT').out.length === 4,
+  '核心拒絕（ipt_REJECT 的 checkentry：tcp-reset 只能用在 TCP）：RULE_APPEND failed (Invalid argument)、結束狀態 4、整批不生效；原因寫進核心的紀錄（dmesg）');
+  X('iptables -P INPUT DROP');
+  const xi = X('iptables -X INPUT'), n1 = X('iptables -N web-in'), n2 = X('iptables -N web-in'), jw = X('iptables -A INPUT -j web-in'), xw = X('iptables -X web-in'), ji = X('iptables -A web-in -j INPUT');
+  ok(xi.code === 1 && J(xi.err) === J(['iptables: Directory not empty.']) && n1.code === 0 && n2.code === 1 && J(n2.err) === J(['iptables: Chain already exists.']) && jw.code === 0
+    && xw.code === 4 && J(xw.err) === J(['iptables v1.8.10 (nf_tables):  CHAIN_DEL failed (Device or resource busy): chain web-in'])
+    && ji.code === 4 && J(ji.err) === J(['iptables v1.8.10 (nf_tables):  RULE_APPEND failed (Operation not supported): rule in chain web-in']),
+  '-X 內建的鏈（policy 不是 ACCEPT）：Directory not empty；-N 重複；-X 還有人跳過來的鏈：核心回 EBUSY；跳到內建的鏈：EOPNOTSUPP');
+  const sv = X('iptables-save').out, sf = X('iptables-save -f /tmp/r.v4');
+  ok(J(sv) === J(['# Generated by iptables-save v1.8.10 (nf_tables) on Tue Dec 15 10:00:00 2026', '*filter', ':INPUT DROP [0:0]', ':FORWARD ACCEPT [0:0]', ':OUTPUT ACCEPT [0:0]', ':web-in - [0:0]',
+    '-A INPUT -i lo -m comment --comment "loopback ok" -j ACCEPT', '-A INPUT -p tcp -m tcp --dport 22 -j ACCEPT', '-A INPUT -s 10.0.0.5/32 -j DROP', '-A INPUT -j web-in', 'COMMIT', '# Completed on Tue Dec 15 10:00:00 2026'])
+    && sf.code === 0 && J(files['/tmp/r.v4']) === J(sv),
+  'iptables-save：表頭與結尾的時間、鏈的 policy 與計數、使用者的鏈是 -；-f 寫到檔案');
+  const r1 = X('iptables-restore', { stdin: ['*filter', ':INPUT ACCEPT [0:0]', '-A INPUT -p tcp --dport 22 -j ACCEPT', '-A INPUT -j bogus', 'COMMIT'] });
+  const r2 = X('iptables-restore', { stdin: ['*filter', ':INPUT ACCEPT [0:0]', '-A INPUT -p tcp --dport 22 -j ACCEPT'] });
+  const same = J(X('iptables-save').out);
+  const r3 = X('iptables-restore', { stdin: ['*filter', ':INPUT ACCEPT [0:0]', ':FORWARD DROP [0:0]', ':OUTPUT ACCEPT [0:0]', '-A INPUT -i lo -j ACCEPT', 'COMMIT'] });
+  const r4 = X('iptables-restore /tmp/r.v4'), after = X('iptables-save').out;
+  ok(r1.code === 2 && J(r1.err) === J(["iptables-restore v1.8.10 (nf_tables): Chain 'bogus' does not exist", 'Error occurred at line: 5', "Try `iptables-restore -h' or 'iptables-restore --help' for more information."])
+    && r2.code === 1 && J(r2.err) === J(['iptables-restore: COMMIT expected at line 4']) && J(sv) === J(JSON.parse(same))
+    && r3.code === 0 && r3.changed && r4.code === 0 && J(after) === J(sv),
+  'iptables-restore：第 5 行跳到不存在的鏈、少了 COMMIT —— 整個檔案都不生效；成功的話整張表換掉（:web-in 沒寫就沒了），再從 iptables-save 的檔案還原回來');
+  const six = X('ip6tables -A INPUT -s web -p ipv6-icmp -j ACCEPT'), s6 = X('ip6tables -S INPUT').out;
+  ok(six.code === 0 && J(s6) === J(['-P INPUT ACCEPT', '-A INPUT -s 2001:db8::5/128 -p ipv6-icmp -j ACCEPT']) && X('ip6tables -V').out[0] === 'ip6tables v1.8.10 (nf_tables)',
+  'ip6tables：名稱只用 AAAA 的位址、/128、ipv6-icmp；IPv4 的規則不受影響');
+}
+
+console.log('\niptables 的規則真的擋封包（engine/netfilter.js 接在 sim 的收送上）：計數器、LOG 寫進核心的紀錄');
+{
+  const { xtablesRun } = await import('../src/ui/term-iptables.js');
+  const { jrEvents } = await import('../src/engine/jrlog.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = LEVELS.find((l) => l.id === 'l143'), s = lv.setup();
+  settle(s);
+  const ctx = { dev: s.devices.srv, state: s, root: true, ctime: () => 'Mon Jan  5 09:00:00 2026', rname: () => null, fwd: () => [], readFile: () => ({ err: 'No such file or directory' }), writeFile: () => '', stdin: null };
+  const X = (line) => { const r = xtablesRun(line.split(' '), ctx); if (r.changed) settle(s); return r.lines.map((l) => l.t); };
+  const srv = parseIp('10.10.99.30'), before = transact(s, 'pc1', { proto: 'icmp', dst: srv });
+  X('iptables -A INPUT -p icmp -j LOG --log-prefix PING-IN:');
+  X('iptables -A INPUT -p icmp -j DROP');
+  const r = transact(s, 'pc1', { proto: 'icmp', dst: srv }), tcp = transact(s, 'pc1', { proto: 'tcp', dst: srv, dport: 21 });
+  const L = X('iptables -L INPUT -v -n'), log = jrEvents(s, 'srv').filter((e) => e.k === 'kern').map((e) => e.m);
+  const cnt = L.slice(2).map((l) => l.trim().split(/\s+/).slice(0, 3));
+  ok(before.ok && !r.ok && r.log.some((l) => /iptables：INPUT 鏈的第 2 條規則（-A INPUT -p icmp -j DROP）/.test(l.text)) && tcp.ok
+    && cnt.length === 2 && cnt[0][2] === 'LOG' && cnt[1][2] === 'DROP' && +cnt[0][0] >= 1 && cnt[0][0] === cnt[1][0] && cnt[0][1] === cnt[1][1]
+    && log.length >= 1 && /^PING-IN:IN=eth0 OUT= MAC=[0-9a-f:]{41} SRC=10\.10\.10\.21 DST=10\.10\.99\.30 LEN=60 TOS=0x00 PREC=0x00 TTL=63 ID=\d+ (DF )?PROTO=ICMP TYPE=8 CODE=0 /.test(log.at(-1)) && cnt[0][1] === '60',
+  '加了 DROP 之後 pc1 ping 不到（說明指出是哪一條規則）、FTP 照樣通；LOG 與 DROP 的計數器一起增加；LOG 那一行的 LEN 是 IP 的總長度（和計數器的 bytes 一樣）');
+  X('iptables -F INPUT');
+  ok(transact(s, 'pc1', { proto: 'icmp', dst: srv }).ok, 'iptables -F 之後又 ping 得到');
+}
+
+console.log('\ndmesg（util-linux 2.39.3：ui/term-dmesg.js；核心的訊息是 engine/journal.js 的 _TRANSPORT=kernel）');
+{
+  const { dmesgRun, dmesgFollow, kmsgOf, kmsgClear } = await import('../src/ui/term-dmesg.js');
+  const { journalCtx } = await import('../src/ui/term-journal.js');
+  const { bootsOf } = await import('../src/engine/journal.js');
+  const { jrAdd } = await import('../src/engine/jrlog.js');
+  const { deviceTime, hostZone } = await import('../src/engine/ops.js');
+  const { settle } = await import('../src/engine/sim.js');
+  const { Getopt } = await import('../src/ui/term-getopt.js');
+  const { pagerStart, pagerKey, pagerPaint } = await import('../src/ui/term-pager.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = (x) => JSON.stringify(x);
+  const lv = LEVELS.find((l) => l.id === 'l205'), s = lv.setup();
+  settle(s);
+  const d = s.devices.api;
+  const C = (o = {}) => { const now = deviceTime(s, d).ms, zone = hostZone(d), b = bootsOf(s, d); return { recs: kmsgOf(s, d, journalCtx(s, d, { nowMs: now, zone })), root: true, tty: false, env: { TERM: 'xterm-256color' }, zone, nowMs: now, bootMs: now - ((s.clock || 0) - b[b.length - 1].b) * 1000, ...o }; };
+  const D = (args, o) => dmesgRun(args ? args.split(' ') : [], C(o));
+  const hasEsc = (t) => t.includes('\x1b');
+  const u = D('', { root: false }), all = D(''), syn = 'TCP: request_sock_TCP: Possible SYN flooding on port 0.0.0.0:443. Dropping request.';
+  ok(u.code === 1 && J(u.err) === J(['dmesg: read kernel buffer failed: Operation not permitted']) && u.restricted && !u.out.length
+    && /^\[    0\.000000\] Linux version 6\.8\.0-45-generic \(buildd@/.test(all.out[0]) && all.out.at(-1) === `[273600.000000] ${syn}` && all.out.every((l) => /^\[[ \d]{5}\d*\.\d{6}\] /.test(l)),
+  '一般帳號被 kernel.dmesg_restrict 擋下（read kernel buffer failed: Operation not permitted）；root：這次開機從 Linux version 開始，最後是 SYN flood 的警告（[%5ld.%06ld]）');
+  const t = D('-t'), x = D('-x'), r = D('-r'), T = D('-T'), H = D('-H'), dd = D('-d'), iso = D('--time-format iso');
+  ok(t.out[0].startsWith('Linux version') && x.out[0].startsWith('kern  :notice: [    0.000000] Linux version') && x.out.at(-1).startsWith('kern  :info  : [273600.000000] TCP:')
+    && r.out[0].startsWith('<5>[    0.000000] Linux version') && /^\[Fri Jan  2 05:00:00 2026\] Linux version/.test(T.out[0]) && T.out.at(-1) === `[Mon Jan  5 09:00:00 2026] ${syn}`
+    && H.out[0].startsWith('[Jan 2 05:00] Linux version') && H.out[1].startsWith('[  +0.000000] Command line:') && H.out.at(-1) === `[Jan 5 09:00] ${syn}` && H.pager
+    && dd.out[0].startsWith('[    0.000000 <    0.000000>] Linux') && dd.out.at(-1).startsWith('[273600.000000 <273595.477600>] TCP:')
+    && iso.out[0].startsWith('2026-01-02T05:00:00,000000+08:00 Linux version') && iso.out.at(-1) === `2026-01-05T09:00:00,000000+08:00 ${syn}`,
+  '時間的格式：-t 沒有、-x 的 facility:level、-r 的 <pri>、-T 的 ctime、-H 的相對時間（分鐘變了印 [Jan 2 05:00]、其他是 +間隔）而且交給 less、-d 的間隔、--time-format iso');
+  const js = JSON.parse(D('-J').out.join('\n')), lw = D('-l err,warn'), lk = D('-k'), lu = D('-u'), lf = D('-f daemon');
+  ok(js.dmesg.length === all.out.length && js.dmesg[0].pri === 5 && js.dmesg[0].time === 0 && /^Linux version/.test(js.dmesg[0].msg) && D('-J').out[0] === '{' && D('-J').out[1] === '   "dmesg": ['
+    && D('-J').out[3] === '         "pri": 5,' && D('-J').out[4] === '         "time":     0.000000,' && D('-J -u').out.length === 0
+    && lk.out.length === all.out.length && lu.out.length === 0 && lf.out.length === 0 && lw.out.every((l) => !/SYN flooding|Linux version/.test(l)),
+  '-J（lib/jsonwrt.c：三個空白的縮排、time 是數字）；-k 只有核心、-u 只有使用者空間（這台沒有）；-l / -f 篩選層級與 facility');
+  const col = D('', { tty: true }), nev = D('-L=never', { tty: true }), alw = D('--color=always'), dumb = D('', { tty: true, env: { TERM: 'dumb' } });
+  ok(col.out.at(-1) === `\x1b[32m[273600.000000] \x1b[0m\x1b[33mTCP: \x1b[0mrequest_sock_TCP: Possible SYN flooding on port 0.0.0.0:443. Dropping request.` && !hasEsc(all.out.join(''))
+    && !hasEsc(nev.out.join('')) && alw.out.at(-1) === col.out.at(-1) && !hasEsc(dumb.out.join('')) && !hasEsc(D('-J', { tty: true }).out.join('')),
+  '顏色：輸出到終端機才有（時間綠色、冒號前面的子系統棕色）；-L=never、TERM=dumb、管線沒有；--color=always 一律有；-J 沒有');
+  jrAdd(s, 'api', { k: 'kern', m: 'xt_test: something happened', p: 4 });
+  const w0 = D('-w'), w0n = w0.out.length;
+  s.clock += 1;
+  jrAdd(s, 'api', { k: 'kern', m: 'nf_conntrack: table full, dropping packet', p: 4 });
+  const w1 = dmesgFollow(C(), w0.follow), wc = D('-W'), w2 = dmesgFollow(C(), w1.follow);
+  ok(w0.follow && w0.out.at(-1).endsWith('xt_test: something happened') && J(w1.out) === J(['[273601.000000] nf_conntrack: table full, dropping packet']) && wc.out.length === 0 && wc.follow && w2.out.length === 0
+    && D('-l warn', { tty: true }).out.at(-1) === '\x1b[32m[273601.000000] \x1b[0m\x1b[33mnf_conntrack: \x1b[0m\x1b[1mtable full, dropping packet\x1b[0m' && w0n === all.out.length + 1,
+  '-w 印完之後等新的（warn 是粗體）；-W 只印之後的；同樣的再看一次沒有新的');
+  const cn = D('-C', { root: false }), cr = D('-C'), cc = D('-c');
+  ok(cn.code === 1 && J(cn.err) === J(['dmesg: clear kernel buffer failed: Operation not permitted']) && cr.clear && !cr.out.length && cc.clear && cc.out.length === all.out.length + 2,
+  '-C 一般帳號：clear kernel buffer failed；-C 只清、-c 印完再清');
+  kmsgClear(s, d);
+  const e0 = D('');
+  s.clock += 1;
+  jrAdd(s, 'api', { k: 'kern', m: 'e1000e: eth1 NIC Link is Up', p: 6 });
+  const e1 = D('');
+  ok(e0.out.length === 0 && J(e1.out) === J(['[273602.000000] e1000e: eth1 NIC Link is Up']) && D('-D', { root: false }).err[0] === 'dmesg: klogctl failed: Operation not permitted',
+  '清掉之後只有新的（journalctl -k 還看得到全部）；-D / -E / -n 改 console 的層級要 root（klogctl failed）');
+  const E = (a) => { const r = D(a); return [r.code, ...r.err]; };
+  const TRY = "Try 'dmesg --help' for more information.";
+  ok(J(E('-q')) === J([1, "dmesg: invalid option -- 'q'", TRY]) && J(E('--co')) === J([1, "dmesg: option '--co' is ambiguous; possibilities: '--color' '--console-level' '--console-off' '--console-on'", TRY])
+    && J(E('--level')) === J([1, "dmesg: option '--level' requires an argument", TRY]) && J(E('--clear=1')) === J([1, "dmesg: option '--clear' doesn't allow an argument", TRY])
+    && J(E('--foo')) === J([1, "dmesg: unrecognized option '--foo'", TRY]) && J(E('x')) === J([1, 'dmesg: bad usage', TRY]) && J(E('-l foo')) === J([1, "dmesg: unknown level 'foo'"])
+    && J(E('-n 9')) === J([1, "dmesg: unknown level '9'"]) && J(E('-L=bad')) === J([1, "dmesg: unsupported color mode: 'bad'"]) && J(E('--time-format=x')) === J([1, 'dmesg: unknown time format: x'])
+    && J(E('-s x')) === J([1, "dmesg: invalid buffer size argument: 'x'"]) && J(E('-s 4294967296')) === J([1, "dmesg: invalid buffer size argument: '4294967296': Numerical result out of range"])
+    && J(E('-C -c')) === J([1, 'dmesg: mutually exclusive arguments: --clear --console-off --console-on --read-clear --console-level --raw']) && J(E('-w -S')) === J([1, 'dmesg: mutually exclusive arguments: --syslog --follow'])
+    && D('--lev=err').code === 0 && D('-V').out[0] === 'dmesg from util-linux 2.39.3' && D('-h').out[1] === 'Usage:' && D('-h').out.at(-1) === 'For more details see dmesg(1).',
+  'getopt_long 的錯誤（invalid option、ambiguous 列出可能的、requires / doesn\'t allow an argument、unrecognized、縮寫）；層級、顏色、時間格式、緩衝區大小；互斥的選項；-V、-h');
+  // glibc 的 getopt：PERMUTE 把不是選項的字移到後面、-- 之後不再是選項；+ 開頭的 REQUIRE_ORDER 遇到第一個不是選項的就停
+  const g = new Getopt(['p', 'a', '-x', 'b', '--', '-y'], 'x'), got = [];
+  for (let c; (c = g.next()) !== -1;) got.push(c);
+  const g2 = new Getopt(['p', '-xA', 'v', 'w'], '+xA:'), got2 = [];
+  for (let c; (c = g2.next()) !== -1;) got2.push([c, g2.optarg]);
+  const g3 = new Getopt(['p', '-A'], 'A:'), g3c = g3.next();
+  ok(J(got) === J([120]) && g.optind === 3 && J(g.argv) === J(['p', '-x', '--', 'a', 'b', '-y']) && J(got2) === J([[120, null], [65, 'v']]) && g2.optind === 3
+    && g3c === 63 && J(g3.errs) === J(["p: option requires an argument -- 'A'"]),
+  'getopt：PERMUTE 重排 argv（-- 也移到前面，optind 指著第一個不是選項的字）、REQUIRE_ORDER、-xA v 是兩個選項加參數');
+  // util-linux 的 pager：LESS=FRSX（不是 systemd 的 FRSXMK）
+  const lines = Array.from({ length: 40 }, (_, k) => `line ${k}`), p = pagerStart(lines, { rows: 20, cols: 80, less: 'FRSX' }), logs = [];
+  pagerPaint(p, logs, true);
+  const pr0 = logs.at(-1).t, k1 = pagerKey(p, logs, 'c', true);
+  pagerKey(p, logs, 'G');
+  const pr1 = logs.at(-1).t, k2 = pagerKey(p, logs, 'q');
+  ok(pr0 === ':' && J(k1) === J({}) && pr1 === '\x1b[7m(END)\x1b[27m\x1b[0m' && k2.quit && !k2.intr,
+  'dmesg -H 的 less（LESS=FRSX）：沒有 M 的提示列是一個冒號、到底是反白的 (END)；沒有 K 的 Ctrl+C 不會離開，q 才會');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

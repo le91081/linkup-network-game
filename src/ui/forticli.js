@@ -6,7 +6,7 @@ import { transact6 } from '../engine/sim6.js';
 import { parseIp6, fmtIp6 } from '../engine/ip6.js';
 import { PING6_ERR } from '../engine/pingjob.js';
 import { pingStats } from '../engine/latency.js';
-import { traceroute } from '../engine/traceroute.js';
+import { traceroute, unrWhy } from '../engine/traceroute.js';
 import { fortiSession } from '../engine/fortios.js';
 import { sniffing, stopSniff } from '../engine/wire.js';
 import { consoleFollow } from './cli.js';
@@ -80,7 +80,7 @@ export function fortiRun(app, devId, sess, line, print) {
       if (v6 && !t.reached && res.failDev === d.id && res.failCode === 'N') { print('connect: Network is unreachable', 'bad'); print('  ↳ ' + res.reason, 'hint'); }
       else {
         print(v6 ? `traceroute to ${a} (${a}) from ${fmtIp6(res.srcIp)}, 30 hops max, 16 byte packets` : `traceroute to ${a} (${a}), 32 hops max, 3 probe packets per hop, 84 byte packets`);
-        const MARK = { N: '!N', H: '!H', A: '!X' }, row = (n, s, cls) => print(`${String(n).padStart(2)}  ${s}`, cls);
+        const MARK = { N: '!N', H: '!H', A: '!X', NP: '!X', HP: '!X', PR: '!P', PF: '!<5>', RR: '!<6>' }, row = (n, s, cls) => print(`${String(n).padStart(2)}  ${s}`, cls);
         let mark = null;
         for (const x of t.rows) {
           // 位址只印一次，後面每個探測封包一格；沒有回答的是 *
@@ -100,7 +100,7 @@ export function fortiRun(app, devId, sess, line, print) {
         if (t.reached) {
           if (last.probes.some((p) => p.from == null)) print('  ↳ 最後一站中間的 *：目的地（Cisco IOS）的 ICMP unreachable 有速率限制（預設 500 毫秒一個），緊接著送的那個探測封包沒有得到回答 —— 不是掉封包', 'hint');
         } else if (mark) {
-          print(`  ↳ ${MARK[mark.code]}：${mark.code === 'A' ? '被那一站的 ACL 擋掉（administratively prohibited）' : mark.code === 'N' ? '那一站沒有通往目的地的路由' : '那一站找不到目的主機'}`, 'hint');
+          print(`  ↳ ${MARK[mark.code]}：${unrWhy(mark.code, false)}`, 'hint');
           print('  ↳ ' + res.reason, 'hint');
         } else if (t.stuck) {
           for (let j = n + 1; j <= Math.min(max, n + 2); j++) row(j, '* * *', 'bad');

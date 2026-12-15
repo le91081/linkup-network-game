@@ -6,6 +6,7 @@
 // state.dyn.syslog[伺服器] = [{ n, t, ip, dev, sev, line }]   Syslog 伺服器收到的訊息
 // state.dyn.ev[設備]    = 上一次看到的狀態，用來比對出「發生了什麼事」
 import { electActive } from './stack.js';
+import { nfReboot } from './netfilter.js';
 import { mgmtSpec } from './mgmtsrc.js';
 import { parseIp, fmtIp } from './ip.js';
 import { transact, macsBehind, closeFlow, poeTable } from './sim.js';
@@ -486,7 +487,9 @@ export const bootTime = (d) => BOOT_TIME[d.model] ?? 30;
 function wipe(state, d) {
   const dyn = state.dyn, c = (dyn.clk[d.id] ||= {});
   // 主機：連線、sshd、發到哪一號 pid、logind 的 session 編號、被洪水打的紀錄都從頭來
-  for (const k of ['arp', 'mac', 'ct', 'log', 'vty', 'login', 'ifc', 'dbg', 'dbgSeen', 'sniff', 'dflow', 'con', 'cap', 'rid', 'nb', 'ndTx', 'socks', 'sshd', 'npid', 'lsess', 'flood']) if (dyn[k]) delete dyn[k][d.id];
+  for (const k of ['arp', 'mac', 'ct', 'log', 'vty', 'login', 'ifc', 'dbg', 'dbgSeen', 'sniff', 'dflow', 'con', 'cap', 'rid', 'nb', 'ndTx', 'socks', 'sshd', 'npid', 'lsess', 'flood', 'recent']) if (dyn[k]) delete dyn[k][d.id];
+  // 主機的 netfilter 規則在核心的記憶體裡：重新開機就沒了，只剩開機時載入的（ufw.service 讀 /etc/ufw 的那一份；沒有 netfilter-persistent）
+  nfReboot(d);
   for (const k of Object.keys(dyn.sa || {})) if (k.startsWith(d.id + '/')) delete dyn.sa[k];
   for (const cb of state.cables) {
     if (cb.a.dev !== d.id && cb.b.dev !== d.id) continue;
