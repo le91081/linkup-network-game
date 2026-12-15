@@ -28,6 +28,8 @@ const TABLE = [
   ['s', W('ethtool dhclient sysctl iw update-ca-certificates showmount nfsstat rndc')],
   // nftables 1.0.9-1build1
   ['s', ['nft']],
+  // ufw 0.36.2-6（/usr/sbin/ufw，Python 3 的程式）
+  ['s', ['ufw']],
   // iptables 1.8.10-3ubuntu2：xtables-nft-multi 與 xtables-legacy-multi 的連結，加上 iptables-apply
   ['s', W('iptables ip6tables iptables-save iptables-restore ip6tables-save ip6tables-restore iptables-nft iptables-nft-save iptables-nft-restore ip6tables-nft ip6tables-nft-save ip6tables-nft-restore iptables-translate ip6tables-translate iptables-restore-translate ip6tables-restore-translate arptables arptables-nft arptables-save arptables-nft-save arptables-restore arptables-nft-restore ebtables ebtables-nft ebtables-save ebtables-nft-save ebtables-restore ebtables-nft-restore ebtables-translate xtables-monitor xtables-nft-multi xtables-legacy-multi iptables-legacy iptables-legacy-save iptables-legacy-restore ip6tables-legacy ip6tables-legacy-save ip6tables-legacy-restore iptables-apply')],
   ['b', ['docker'], 'docker'], ['b', ['git'], 'git'], ['b', ['terraform'], 'tf'], ['b', W('ansible ansible-playbook ansible-galaxy'), 'ansible'],

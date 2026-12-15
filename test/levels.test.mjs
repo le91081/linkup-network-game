@@ -16476,5 +16476,88 @@ console.log('\nnft（nftables 1.0.9：ui/term-nft.js、nft-parse.js、nft-eval.j
     'iptables 還原不了的欄位（ip length）：Error: unknown payload offset + Parsing nftables rule failed；有 ct、reject 這種它不認得的運算式：整張表 incompatible');
   }
 }
+console.log('\nufw 0.36.2（ui/term-ufw.js）：照原始碼的 frontend / backend / ufw-init，規則交給 iptables-restore');
+{
+  const { ufwMain, ufwFile, ufwPortOpen } = await import('../src/ui/term-ufw.js');
+  const { xtablesRun } = await import('../src/ui/term-iptables.js');
+  const { nfReboot } = await import('../src/engine/netfilter.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = (x) => JSON.stringify(x);
+  const lv = LEVELS.find((l) => l.id === 'l205'), s = lv.setup();
+  settle(s);
+  const web = s.devices.web;
+  web.services.push({ proto: 'tcp', port: 22, name: 'SSH' });
+  const listen = () => ({ socks: [{ proto: 'tcp', addr: '0.0.0.0', port: 22, exe: 'sshd' }, { proto: 'tcp', addr: '127.0.0.53', port: 53, exe: 'systemd-resolved' }, { proto: 'tcp', addr: '0.0.0.0', port: 80, exe: 'nginx' },
+    { proto: 'tcp6', addr: '::', port: 22, exe: 'sshd' }, { proto: 'udp', addr: '192.0.2.10', port: 68, exe: 'NetworkManager' }], ifs: [{ name: 'lo', v4: '127.0.0.1', v6: [{ ip: '::1', bits: 128 }] }, { name: 'eth0', v4: '192.0.2.10', v6: [] }] });
+  const U = (line, o = {}) => {
+    const argv = Array.isArray(line) ? line : line.split(' ');
+    const r = ufwMain(argv, { dev: web, state: s, root: true, stdin: null, stamp: () => '20261216_101500', listen, ...o });
+    if (r.changed) settle(s);
+    return { ...r, out: r.lines.filter((l) => !l.e && !l.h).map((l) => l.t), err: r.lines.filter((l) => l.e).map((l) => l.t) };
+  };
+  const X = (line) => xtablesRun(line.split(' '), { dev: web, state: s, root: true, ctime: () => 'x', rname: () => null, fwd: () => [], readFile: () => ({ err: 'No such file or directory' }), writeFile: () => '', stdin: null }).lines.map((l) => l.t);
+  const nr = U('ufw status', { root: false });
+  ok(J(U('ufw status').out) === J(['Status: inactive']) && nr.code === 1 && J(nr.err) === J(['ERROR: You need to be root to run this script'])
+    && J(U('ufw version', { root: false }).out) === J(['ufw 0.36.2', 'Copyright 2008-2023 Canonical Ltd.']),
+  '沒有啟用：Status: inactive；一般帳號 ERROR: You need to be root to run this script（version 不用 root）');
+  const bad = U('ufw allow'), tb = U('ufw --force'), bp = U('ufw allow 99999'), mp = U('ufw allow 22:25');
+  ok(bad.code === 1 && bad.err[0] === 'ERROR: Invalid syntax' && bad.out[1] === 'Usage: ufw COMMAND' && tb.err[1] === 'Traceback (most recent call last):' && tb.err.at(-1) === 'IndexError: list index out of range'
+    && J(bp.err) === J(['ERROR: Bad port']) && J(mp.err) === J(["ERROR: Must specify 'tcp' or 'udp' with multiple ports"]),
+  '文法錯誤：Invalid syntax 加用法；ufw --force 是 Python 的 IndexError（Traceback）；Bad port、多個埠要指定 tcp 或 udp');
+  ok(J(U('ufw app list').out) === J(['Available applications:', '  Nginx Full', '  Nginx HTTP', '  Nginx HTTPS', '  OpenSSH'])
+    && J(U('ufw app info OpenSSH').out) === J(['Profile: OpenSSH', 'Title: Secure shell server, an rshd replacement', 'Description: OpenSSH is a free implementation of the Secure Shell protocol.', '', 'Port:', '  22/tcp']),
+  'app list：這台裝了的 nginx、openssh-server 的設定檔（/etc/ufw/applications.d）；app info 的格式');
+  ok(J(U('ufw allow OpenSSH').out) === J(['Rules updated', 'Rules updated (v6)']) && J(U('ufw enable').out) === J(['Firewall is active and enabled on system startup']),
+  '還沒啟用時加規則是 Rules updated；enable');
+  const S = X('iptables -S');
+  ok(S.length === 101 && S[0] === '-P INPUT DROP' && S[1] === '-P FORWARD DROP' && S[2] === '-P OUTPUT ACCEPT' && S.includes('-A ufw-before-input -m conntrack --ctstate INVALID -j ufw-logging-deny')
+    && S.includes('-A ufw-logging-deny -m conntrack --ctstate INVALID -m limit --limit 3/min --limit-burst 10 -j RETURN') && S.includes('-A ufw-skip-to-policy-input -j DROP')
+    && S.includes('-A ufw-user-input -p tcp -m tcp --dport 22 -m comment --comment "\\\'dapp_OpenSSH\\\'" -j ACCEPT') && S.at(-1) === '-A ufw-user-limit-accept -j ACCEPT',
+  'enable 之後 iptables -S：政策 DROP / DROP / ACCEPT，before.rules、after.rules、記錄的規則都在，OpenSSH 的規則帶著 dapp_ 的註解');
+  ok(J(U('ufw allow 80/tcp').out) === J(['Rule added', 'Rule added (v6)']) && J(U('ufw allow 80/tcp').out) === J(['Skipping adding existing rule', 'Skipping adding existing rule (v6)'])
+    && J(U('ufw limit 22/tcp comment ssh-port').out) === J(['Rule added', 'Rule added (v6)']) && J(U('ufw deny out 25').out) === J(['Rule added', 'Rule added (v6)']),
+  '啟用中加規則：Rule added；一樣的規則 Skipping adding existing rule');
+  const st = U('ufw status verbose').out, num = U('ufw status numbered').out;
+  ok(J(st) === J(['Status: active', 'Logging: on (low)', 'Default: deny (incoming), allow (outgoing), disabled (routed)', 'New profiles: skip', '',
+    'To                         Action      From', '--                         ------      ----',
+    '22/tcp (OpenSSH)           ALLOW IN    Anywhere                  ', '80/tcp                     ALLOW IN    Anywhere                  ', '22/tcp                     LIMIT IN    Anywhere                   # ssh-port',
+    '22/tcp (OpenSSH (v6))      ALLOW IN    Anywhere (v6)             ', '80/tcp (v6)                ALLOW IN    Anywhere (v6)             ', '22/tcp (v6)                LIMIT IN    Anywhere (v6)              # ssh-port', '',
+    '25                         DENY OUT    Anywhere                  ', '25 (v6)                    DENY OUT    Anywhere (v6)             ', ''])
+    && num[4] === '[ 1] OpenSSH                    ALLOW IN    Anywhere                  ' && num[7] === '[ 4] 25                         DENY OUT    Anywhere                   (out)',
+  'status verbose：Logging、Default（沒有 ip_forward 是 disabled (routed)）、進來的在前出去的在後、From 欄補到 26 格、註解；numbered 的 (out)');
+  const ur = ufwFile(web, '/etc/ufw/user.rules').lines;
+  ok(ur.includes('### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 OpenSSH - in') && ur.includes('### tuple ### limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 in comment=7373682d706f7274')
+    && ur.includes('-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --update --seconds 30 --hitcount 6 -j ufw-user-limit') && ufwFile(web, '/etc/ufw/user.rules').mode === 0o640
+    && X('ip6tables -S ufw6-user-input').some((l) => l.includes('--mask ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')),
+  'user.rules：tuple 那一行（註解是十六進位）、limit 展開成 recent 的三條；權限 0640；ip6tables 的 recent 遮罩是 IPv6 的寫法');
+  const ask = U('ufw delete 2');
+  const ans = U('ufw delete 2', { answer: 'y' }), piped = U('ufw delete 1', { stdin: ['n'] });
+  ok(ask.ask && ask.ask.prompt === 'Proceed with operation (y|n)? ' && J(ask.out) === J(['Deleting:', ' allow 80/tcp']) && ask.code === null
+    && J(ans.out) === J(['Proceed with operation (y|n)? y', 'Rule deleted']) && J(piped.out) === J(['Deleting:', ' allow OpenSSH', 'Proceed with operation (y|n)? Aborted']),
+  'delete 編號：先問 Proceed with operation (y|n)?，回答 y 才刪；管線給的 n 是 Aborted（提示沒有換行）');
+  ok(ufwPortOpen(web, 22) === true && ufwPortOpen(web, 8080) === false && ufwPortOpen(web, 25) === false,
+  'ufwPortOpen：22/tcp 放行（OpenSSH、limit），8080 走到 Default 的 deny');
+  const sl = U('ufw show listening').out;
+  ok(J(sl) === J(['tcp:', '  22 * (sshd)', '   [ 1] allow OpenSSH', '   [ 2] limit 22/tcp comment \'ssh-port\'', '', '  80 * (nginx)', 'tcp6:', '  22 * (sshd)', '   [ 4] allow OpenSSH', '   [ 6] limit 22/tcp comment \'ssh-port\'', '', 'udp:', '  68 192.0.2.10 (NetworkManager)', '']),
+  'show listening：127.0.0.53 不列、埠照字串排序；影響它的進來的規則（編號是 v4 接著 v6 的順序，沒有把程式設定檔的合併：IPv6 的 80/tcp 是 5 號）；綁在介面位址上的照位址列');
+  // 封包真的被擋：pc 連 web 的 8080 不通（Default deny），22 通；說明講 ufw
+  const srvIp = parseIp('192.0.2.10');
+  const t80 = transact(s, 'pc', { proto: 'tcp', dst: srvIp, dport: 443 }), t22 = transact(s, 'pc', { proto: 'tcp', dst: srvIp, dport: 22 });
+  ok(!t80.ok && t80.log.some((l) => /ufw 啟用中：沒有放行它的規則.*sudo ufw allow 443\/tcp/.test(l.text)) && t22.ok,
+  '封包：443 沒有放行（說明講 ufw 的 Default: deny (incoming) 與 sudo ufw allow 443/tcp），22 有');
+  nfReboot(web);
+  ok(X('iptables -S ufw-user-input').some((l) => /--dport 22 -m comment/.test(l)) && X('iptables -S INPUT')[0] === '-P INPUT DROP',
+  '重新開機：ufw.service 照 /etc/ufw 的檔案重新載入（ENABLED=yes）');
+  const dry = U('ufw --dry-run allow 443/tcp');
+  ok(dry.out[0] === '*filter' && dry.out.includes('### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 in') && !ufwFile(web, '/etc/ufw/user.rules').lines.some((l) => /443/.test(l)),
+  '--dry-run：印出要寫的 user.rules，檔案不變');
+  const rs = U('ufw reset', { stdin: ['y'] });
+  ok(rs.out[0] === "Resetting all rules to installed defaults. Proceed with operation (y|n)? Backing up 'user.rules' to '/etc/ufw/user.rules.20261216_101500'" && rs.out.length === 7
+    && ufwFile(web, '/etc/ufw/user.rules.20261216_101500').lines.some((l) => /OpenSSH/.test(l)) && !ufwFile(web, '/etc/ufw/user.rules').lines.some((l) => /tuple ### /.test(l))
+    && J(U('ufw status').out) === J(['Status: inactive']) && J(X('iptables -S INPUT')) === J(['-P INPUT ACCEPT', '-A INPUT -j ufw-before-logging-input', '-A INPUT -j ufw-before-input', '-A INPUT -j ufw-after-input', '-A INPUT -j ufw-after-logging-input', '-A INPUT -j ufw-reject-input', '-A INPUT -j ufw-track-input']),
+  'reset：停用（政策回到 ACCEPT，主要的鏈留著）、六個 .rules 備份成「檔名.時間」再換回安裝時的');
+  nfReboot(web);
+  ok(J(X('iptables -S')) === J(['-P INPUT ACCEPT', '-P FORWARD ACCEPT', '-P OUTPUT ACCEPT']), '停用之後重新開機：ufw.service 什麼都不載入');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

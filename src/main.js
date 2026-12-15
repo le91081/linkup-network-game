@@ -137,7 +137,7 @@ const app = {
       undoStack: [], redoStack: [], snap: snapOf(st), cliSess: {}, remote: {}, knownHosts: {}, cwd: {}, conSeen: {}, capUi: {}, lastHops: [], t2: { z: 1, px: 0, py: 0 },
       // 各個畫面的暫存（填到一半的表單、上次佈建或執行的結果、CLI 所在的模式）是這一次作答的，以設備 id 為鍵：
       // 別關也有同名的設備，所以換關卡、重置都清掉
-      secFold: {}, aciUi: {}, ucsUi: {}, sdaUi: {}, isightUi: {}, immMode: {}, dnacUi: {}, apiUi: {}, ansUi: {}, tfUi: {}, tfAsk: {}, pyUi: {},
+      secFold: {}, aciUi: {}, ucsUi: {}, sdaUi: {}, isightUi: {}, immMode: {}, dnacUi: {}, apiUi: {}, ansUi: {}, tfUi: {}, tfAsk: {}, ufwAsk: {}, pyUi: {},
       cloudUi: {}, sdwUi: {}, pbrDraft: {}, certDraft: {}, dial: {}, caDrop: {},
     });
     app.store.last = lv.id;

@@ -26,8 +26,10 @@ import { iosRun, IOS_CMDS, consoleFollow } from './cli.js';
 import { counters, onBulk, setTap } from '../engine/wire.js';
 import { tcpdumpStart, servName } from './term-tcpdump.js';
 import { nftMain, NFTABLES_CONF } from './term-nft.js';
+import { ufwMain, isUfwPath, ufwFile, ufwPortOpen } from './term-ufw.js';
+import { hostSockets } from '../engine/hostsock.js';
 import { ssRun } from './term-ss.js';
-import { allocPid } from '../engine/procs.js';
+import { allocPid, daemonsOf } from '../engine/procs.js';
 import { loadAvg, loadText, meminfoLines, memInfo, procTable } from '../engine/proctab.js';
 import { psCmd } from './term-ps.js';
 import { PROCPS_PROGS, procpsRun } from './term-procps.js';
@@ -691,9 +693,12 @@ export function buildTerminal(ctx, body) {
   /** cat、grep 讀得到的系統檔 */
   const SYS_RE = /^\/etc\/(resolv\.conf|os-release|lsb-release|hostname|hosts|passwd|group|machine-id|machine-info|nftables\.conf)$|^\/proc\/(uptime|loadavg|meminfo|swaps|sys\/kernel\/(pid_max|hostname|random\/boot_id))$|^\/sys\/class\/dmi\/id\/(sys_vendor|product_name|product_version|product_family|bios_vendor|bios_version|bios_date|chassis_type|chassis_vendor|board_vendor|board_name)$/;
   /** 只有 root 讀得到的（/sys/class/dmi/id 的序號與 UUID 是 0400） */
-  const ROOT_FILE = /^\/sys\/class\/dmi\/id\/(product_serial|product_uuid|board_serial|chassis_serial)$/;
+  const ROOT_RE = /^\/sys\/class\/dmi\/id\/(product_serial|product_uuid|board_serial|chassis_serial)$/;
+  // ufw 的檔案（/etc/ufw、/etc/default/ufw、/usr/share/ufw）：*.rules 與 *.init 是 0640（root:root），其他的 0644
+  const ufwF = (p) => (isUfwPath(p) ? ufwFile(dev, p) : null);
+  const ROOT_FILE = { test: (p) => ROOT_RE.test(p) || (!!ufwF(p) && !(ufwF(p).mode & 0o004)) };
   // /etc/hostname 被 hostnamectl 刪掉、/etc/machine-info 還沒有建（沒有設過 pretty 名稱、chassis 這些）的時候就是沒有這個檔
-  const SYS_FILE = { test: (p) => SYS_RE.test(p) && !(p === '/etc/hostname' && !ETCHOST()) && !(p === '/etc/machine-info' && !machineInfoLines().length) };
+  const SYS_FILE = { test: (p) => (SYS_RE.test(p) && !(p === '/etc/hostname' && !ETCHOST()) && !(p === '/etc/machine-info' && !machineInfoLines().length)) || (!!ufwF(p) && !!(ufwF(p).mode & 0o004)) };
   const KEYBOARD = (w) => (w[0] === 'tr' ? `  ↳ tr 只讀「標準輸入」（不能給檔名）—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：接在管線後面（echo hello | ${w.join(' ')}），或用 < 檔名`
     : `  ↳ ${w[0]} 沒有給檔名：它讀的是「標準輸入」—— 真的終端機上會停在那裡等你從鍵盤打字（Ctrl+D 結束）。這個模擬不支援從鍵盤輸入：給它檔名，或接在管線後面，例如 ip addr | ${w.join(' ')}`);
 
@@ -1104,12 +1109,12 @@ export function buildTerminal(ctx, body) {
       return { ok: true, name: base, stream: false, files: [], err: [], run: (lines, final) => {
         if (!final) return { lines: [], err: [], status: 0, closed: false };
         // nft 只有 -f - / -f /dev/stdin 才讀標準輸入
-        const r = base === 'nft' ? nftRun(sudo, argv, lines.map((l) => l.t)) : iptRun(sudo, argv, IPT_STDIN.has(base) ? lines.map((l) => l.t) : null);
+        const r = base === 'nft' ? nftRun(sudo, argv, lines.map((l) => l.t)) : base === 'ufw' ? ufwRun(sudo, argv, lines.map((l) => l.t)) : iptRun(sudo, argv, IPT_STDIN.has(base) ? lines.map((l) => l.t) : null);
         for (const h of r.hints) if (pRef) pRef.hints.push({ t: h, c: 'hint' });
         return { lines: r.out.map((t) => ({ t, c: 'pre' })), err: r.err, status: r.code, closed: false };
       } };
     };
-    const isIpt = (words) => { const w = words[0] === 'sudo' ? words[1] : words[0], b = String(w || '').replace(/^.*\//, ''); return IPT_PROGS.has(b) || b === 'nft'; };
+    const isIpt = (words) => { const w = words[0] === 'sudo' ? words[1] : words[0], b = String(w || '').replace(/^.*\//, ''); return IPT_PROGS.has(b) || b === 'nft' || b === 'ufw'; };
     if (n > 1 && file(first.out)) chain.push(tap(opened[0].o));
     for (let i = 1; i < n; i++) {
       // 最後一段的輸出直接上畫面（沒有 > 檔名、不是 $( ) 收起來的）：grep --color=auto 會上色
@@ -1149,7 +1154,7 @@ export function buildTerminal(ctx, body) {
     }
     // 指令可能要等一陣子（連線卡住、ftp> 等你輸入）：一邊等一邊看 —— 變成互動的就不接管線；新的說明馬上印出來（不用等指令結束才知道它卡住了）
     p.capturing = true;
-    iptStdin = IPT_STDIN.has(String(prog).replace(/^.*\//, '')) || String(prog).replace(/^.*\//, '') === 'nft' ? first.inLines || null : null;
+    iptStdin = IPT_STDIN.has(String(prog).replace(/^.*\//, '')) || ['nft', 'ufw'].includes(String(prog).replace(/^.*\//, '')) ? first.inLines || null : null;
     const job = run(first.text, true, true);
     let settled = false;
     job.then(() => { settled = true; }, () => { settled = true; });
@@ -1169,7 +1174,7 @@ export function buildTerminal(ctx, body) {
     return end();
   }
   /** 會等使用者輸入（ftp>、sftp>、密碼、telnet、terraform 問 yes）：這個模擬不接管線 */
-  const interactive = () => !!(remote() || xfer.active() || (dev.tf && (app.tfAsk || {})[dev.id]));
+  const interactive = () => !!(remote() || xfer.active() || (dev.tf && (app.tfAsk || {})[dev.id]) || (app.ufwAsk || {})[dev.id]);
   /** 不接管線了：已經印的照原樣放回畫面，之後照一般的方式印 */
   function releasePipe(p) {
     p.done = true;
@@ -1194,6 +1199,8 @@ export function buildTerminal(ctx, body) {
     if (xfer.active()) { const r = await xfer.input(line); draw(); if (r === false) return false; return; }
     // terraform apply 在等 yes / no
     if (dev.tf && (app.tfAsk || {})[dev.id]) { tfAnswer(app, dev, line, print); ctx.commit(false); draw(); return; }
+    // ufw 在問 Proceed with operation (y|n)?（delete NUM、reset）：這一行是回答
+    if ((app.ufwAsk || {})[dev.id]) { ufwAnswer(line); draw(); return; }
     if (!chained) {
       print(PS() + ' ' + line, 'cmd');
       pipeAbort(app, dev.id, true);
@@ -1528,6 +1535,8 @@ export function buildTerminal(ctx, body) {
     else if (IPT_PROGS.has(c.replace(/^.*\//, '')) && (!c.includes('/') || /^(\/usr)?\/sbin\/[^/]+$/.test(c))) iptCmd(sudo, line);
     // nftables 1.0.9 的 nft（ui/term-nft.js）
     else if (c === 'nft' || /^(\/usr)?\/sbin\/nft$/.test(c)) nftCmd(sudo, line);
+    // ufw 0.36.2（ui/term-ufw.js）：讀寫 /etc/ufw，規則交給 iptables-restore
+    else if (c === 'ufw' || /^(\/usr)?\/sbin\/ufw$/.test(c)) ufwCmd(sudo, line);
     // procps-ng 4.0.4 的 ps、uptime、free、w 與 coreutils 9.4 的 who、users（ui/term-ps.js、ui/term-procps.js）
     else if (c === 'lsb_release' || c === 'hostnamectl') sysinfoCmd(c, sudo, line, envOf(bashOf(), pwd(), cmdEnv));
     // journalctl（systemd 255：ui/term-journal.js；紀錄是 engine/journal.js 算的）。到終端機的輸出交給 less（ui/term-pager.js）
@@ -2647,6 +2656,81 @@ export function buildTerminal(ctx, body) {
     for (const l of r.hints) print(l, 'hint');
     setCode(r.code);
   }
+  /**
+   * ufw 0.36.2（ui/term-ufw.js）。words 是 argv；stdin 是管線、< 檔案給的那幾行（問 y|n 的時候讀第一行；沒有是 null）；
+   * answer 是在終端機上回答的那一行。回傳 { out, err, hints, code, ask }
+   */
+  function ufwRun(sudo, words, stdin, answer) {
+    const env = envOf(bashOf(), pwd(), null), zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(dev);
+    const was = ufwPortOpen(dev, 22);
+    const r = ufwMain(words, {
+      dev, state: st(), root: sudo, stdin, answer,
+      // ufw reset 的備份檔名：time.strftime('%Y%m%d_%H%M%S')（主機的時區）
+      stamp: () => strftime('%Y%m%d_%H%M%S', deviceTime(st(), dev).ms, zone),
+      listen: ufwListen,
+    });
+    const out = [], err = [], hints = [];
+    for (const l of r.lines) (l.h ? hints : l.e ? err : out).push(l.t);
+    if (r.changed) ctx.commit(true);
+    const told = (app.iptTold ||= {});
+    const once = (k, t) => { if (!told[k]) { told[k] = true; hints.push('  ↳ ' + t); } };
+    const act = words.slice(1).filter((w) => !/^-/.test(w));
+    if (!sudo && err.some((e) => /You need to be root/.test(e))) once('ufw-root', 'ufw 要讀寫 /etc/ufw 底下的規則檔、呼叫 iptables 改核心的規則：要 root。前面加 sudo（ufw version、ufw help 不用）');
+    if (r.code === 0 && !r.ask && !words.includes('--dry-run')) {
+      const now = ufwPortOpen(dev, 22);
+      // 啟用之後（或刪掉規則之後）在聽的 sshd 被擋：別的電腦 ssh 不進來
+      if (now === false && was !== false && daemonsOf(dev).includes('sshd'))
+        once('ufw-ssh', 'ufw 現在擋下連進來的新連線（Default: deny (incoming)），這台的 sshd 在聽 22/tcp，卻沒有放行它的規則 —— 別台電腦已經 ssh 不進來了。真的伺服器上這一步最常把自己鎖在外面（用 ssh 連進去啟用的話，ufw 會先問 Command may disrupt existing ssh connections）。要放行：sudo ufw allow OpenSSH（或 sudo ufw allow 22/tcp）');
+      if (act[0] === 'enable') once('ufw-ipt', 'ufw 自己不碰核心：它照 /etc/ufw 的 before.rules、user.rules、after.rules 用 iptables-restore 建了一整套 ufw-* 的鏈。sudo iptables -S 看得到每一條（ufw allow 的規則在 ufw-user-input），sudo nft list ruleset 看得到同一份');
+      if (dev.docker && ['enable', 'allow', 'deny', 'reject', 'limit'].includes(act[0]))
+        once('ufw-docker', 'Docker 發佈的連接埠（docker run -p）不受 ufw 管：封包在 nat 表的 PREROUTING 就被 DNAT 給容器，走 FORWARD（dockerd 的 DOCKER-USER、DOCKER-FORWARD 這幾條排在 ufw 的前面），不經過 ufw-user-input —— ufw deny 擋不住它。要擋容器的埠，規則加在 DOCKER-USER 鏈');
+    }
+    return { out, err, hints, code: r.code, ask: r.ask };
+  }
+  /** ufw show listening：/proc/net/tcp、udp（與 tcp6、udp6）裡的 socket，與 /proc/net/dev、/proc/net/if_inet6 的位址 */
+  function ufwListen() {
+    const { socks } = hostSockets(st(), dev, { user: USER });
+    const tab = procTable(st(), dev, { user: USER });
+    // /proc/<pid>/exe 的檔名：/proc 照字串排序一個一個看，同一個 socket（systemd 的 ssh.socket 與 sshd 都拿著）後面的蓋掉前面的
+    const exeOf = (users) => {
+      if (!users || !users.length) return '-';
+      const u = users.slice().sort((a, b) => (String(a.pid) < String(b.pid) ? -1 : String(a.pid) > String(b.pid) ? 1 : 0)).pop();
+      const p = tab.list.find((q) => q.pid === u.pid), first = String((p && p.cmd) || '').split(' ')[0];
+      const exe = first.startsWith('/') ? first.replace(/^.*\//, '') : (p ? p.comm : u.comm);
+      return exe === 'python3' ? 'python3.12' : exe === 'init' ? 'systemd' : exe; // 符號連結：python3 → python3.12、/sbin/init → systemd
+    };
+    const list = socks.filter((x) => (x.db === 'tcp' && x.st === 'LISTEN') || x.db === 'udp').sort((a, b) => (a.ord ?? 0) - (b.ord ?? 0))
+      .map((x) => ({ proto: x.db + (x.fam === 'inet6' ? '6' : ''), addr: x.local.text, port: x.local.port, exe: exeOf(x.users) }));
+    const ifs = [{ name: 'lo', v4: '127.0.0.1', v6: [{ ip: '::1', bits: 128 }] }];
+    for (const i of dev.ifaces) {
+      const rt = i.rt || {}, v6 = rt.v6 && rt.v6.ll != null ? rt.v6 : null;
+      ifs.push({ name: i.id, v4: rt.ip != null ? fmtIp(rt.ip) : null, v6: v6 ? [...addrs6(v6).map((a) => ({ ip: fmtIp6(a.ip), bits: a.bits })), { ip: fmtIp6(v6.ll), bits: 64 }] : [] });
+    }
+    if (dev.docker) ifs.push({ name: 'docker0', v4: '172.17.0.1', v6: [] });
+    return { socks: list, ifs };
+  }
+  function ufwShow(r) {
+    for (const l of r.out) print(l, 'pre stdout');
+    for (const l of r.err) print(l, 'bad stderr');
+    for (const l of r.hints) print(l, 'hint');
+  }
+  /** 終端機上打的 ufw（不在管線右邊的）：要問 y|n 的話，下一行輸入是回答 */
+  function ufwCmd(sudo, line) {
+    const words = shellWords(line, shVars()).slice(sudo ? 1 : 0), stdin = iptStdin;
+    iptStdin = null;
+    const r = ufwRun(sudo, words, stdin);
+    ufwShow(r);
+    if (r.ask) { (app.ufwAsk ||= {})[dev.id] = { words, sudo, prompt: r.ask.prompt }; return; }
+    setCode(r.code);
+  }
+  /** 回答 ufw 的問題：同一個指令帶著回答重新跑一次（問題之前的已經印過了） */
+  function ufwAnswer(line) {
+    const q = app.ufwAsk[dev.id];
+    delete app.ufwAsk[dev.id];
+    const r = ufwRun(q.sudo, q.words, null, line);
+    ufwShow(r);
+    setCode(r.code);
+  }
   function tcpdumpCmd(sudo, line, e, piped) {
     const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
     const ctrs = dev.docker ? dev.docker.containers.filter((x) => x.state === 'running') : [];
@@ -3103,6 +3187,7 @@ export function buildTerminal(ctx, body) {
     if (path === '/proc/sys/kernel/hostname') return [pre(KHOST())];
     if (path === '/etc/lsb-release') return LSB_RELEASE.map(pre);
     if (path === '/etc/nftables.conf') return NFTABLES_CONF.map(pre);
+    if (isUfwPath(path)) { const f = ufwFile(dev, path); return f ? f.lines.map(pre) : []; }
     // systemd-machine-id-setup 在安裝時寫的；boot_id 每次開機核心重新產生（有連字號的 UUID）
     if (path === '/etc/machine-id') return [pre(machineIdOf(dev))];
     if (path === '/proc/sys/kernel/random/boot_id') return [pre(uuidDashed(bootIdOf(st(), dev)))];
@@ -3863,7 +3948,7 @@ export function buildTerminal(ctx, body) {
     const paging = !r && !!(app.pager || {})[dev.id]; // less 在跑
     const busy = !r && (!!jobOf(app, dev.id) || loopOn() || paging); // 指令（或迴圈）還在跑：沒有提示字元
     const x = r ? null : xfer.active(); // scp / sftp / tftp 在等輸入
-    promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : PS()) : r.stage === 'key' ? xfer.keys.hostPrompt(r.ks) : r.stage === 'phrase' ? r.ks.ask : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess ? r.sess.prompt() : ''; // 還在驗證（試金鑰）的時候沒有提示字元
+    promptEl.textContent = busy ? '' : x ? xfer.prompt() : !r ? ((app.tfAsk || {})[dev.id] ? '  Enter a value:' : (app.ufwAsk || {})[dev.id] ? app.ufwAsk[dev.id].prompt.trimEnd() : PS()) : r.stage === 'key' ? xfer.keys.hostPrompt(r.ks) : r.stage === 'phrase' ? r.ks.ask : r.stage === 'user' ? 'Username:' : r.stage === 'pass' || sec ? 'Password:' : r.sess ? r.sess.prompt() : ''; // 還在驗證（試金鑰）的時候沒有提示字元
     // 自己的 shell 的提示字元照 Ubuntu 的 PS1 上色
     if (!busy && !x && !r && promptEl.textContent === PS()) { const ps = promptSpans(PS() + ' '); if (ps) promptEl.replaceChildren(...spansOf(ps)); }
     input.type =(r && (r.stage === 'pass' || r.stage === 'phrase' || sec)) || (x && xfer.secret()) ? 'password' : 'text';

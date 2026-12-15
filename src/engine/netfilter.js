@@ -758,7 +758,8 @@ export const MATCH_SAVE = {
   length: (m) => `${m.not ? ' !' : ''} --length ${portSave(m.r)}`,
   mark: (m) => `${m.not ? ' !' : ''} --mark 0x${m.v.toString(16)}${m.mask !== 0xffffffff ? `/0x${m.mask.toString(16)}` : ''}`,
   rt: (m) => (m.type != null ? `${m.not ? ' !' : ''} --rt-type ${m.type}` : ''),
-  recent: (m) => `${m.not ? ' !' : ''} --${m.op === 'set' ? 'set' : m.op === 'check' ? 'rcheck' : m.op}${m.seconds ? ` --seconds ${m.seconds}` : ''}${m.reap ? ' --reap' : ''}${m.hitcount ? ` --hitcount ${m.hitcount}` : ''}${m.rttl ? ' --rttl' : ''} --name ${m.name || 'DEFAULT'} --mask ${m.maskText || '255.255.255.255'} ${m.rdest ? '--rdest' : '--rsource'}`,
+  // libxt_recent 的 recent_save：IPv6 的遮罩照 IPv6 的寫法（預設是 128 個 1）
+  recent: (m, fam) => `${m.not ? ' !' : ''} --${m.op === 'set' ? 'set' : m.op === 'check' ? 'rcheck' : m.op}${m.seconds ? ` --seconds ${m.seconds}` : ''}${m.reap ? ' --reap' : ''}${m.hitcount ? ` --hitcount ${m.hitcount}` : ''}${m.rttl ? ' --rttl' : ''} --name ${m.name || 'DEFAULT'} --mask ${m.maskText || (fam === 'ip6' ? 'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' : '255.255.255.255')} ${m.rdest ? '--rdest' : '--rsource'}`,
 };
 /** 存檔時引號的規則（libxtables 的 xtables_save_string）：只有英數字、_、- 才不加引號；其他加雙引號，裡面的 " \ ' 前面加反斜線 */
 export function quoteSave(v) {
@@ -787,7 +788,7 @@ export function ruleSpec(chain, r, fam, cnt) {
   if (r.o) s += `${inv(r.on)} -o ${r.o}`;
   if (r.p != null) s += `${inv(r.pn)} -p ${r.p}`;
   if (r.f != null) s += `${r.f === false ? ' !' : ''} -f`;
-  for (const m of r.m || []) s += ` -m ${m.n === 'icmp6' ? 'icmp6' : m.n}${(MATCH_SAVE[m.n] || (() => ''))(m)}`;
+  for (const m of r.m || []) s += ` -m ${m.n === 'icmp6' ? 'icmp6' : m.n}${(MATCH_SAVE[m.n] || (() => ''))(m, fam)}`;
   if (cnt) s += ` -c ${cnt.p} ${cnt.b}`;
   if (r.j) s += ` ${r.g ? '-g' : '-j'} ${r.j}${(TARGET_SAVE[r.j] || (() => ''))(r.x || {}, fam)}`;
   return s;
@@ -804,8 +805,23 @@ export function nfWhy(dev, v) {
     const txt = a.rule && a.rule.n ? ruleText(a.rule, { fam: a.fam }) : ruleSpec(a.chain, a.rule, v.fam);
     return `${dev.name} 的 nftables：${tw}裡 handle ${a.rule ? a.rule.h : '?'} 的規則（${txt}）把封包${nact}${fwd}`;
   }
-  if (a.pol) return `${dev.name} 的 ${tool}：${where}沒有任何一條規則放行這個封包，走到最後是預設政策 ${a.chain === v.at.chain ? (chainPolicy(dev, a.fam || v.fam, a.table, a.chain) || 'DROP') : 'DROP'}，封包被${act}${fwd}`;
-  return `${dev.name} 的 ${tool}：${where}的第 ${a.n} 條規則（${ruleSpec(a.chain, a.rule, v.fam)}）把封包${act}${fwd}`;
+  if (a.pol) return `${dev.name} 的 ${tool}：${where}沒有任何一條規則放行這個封包，走到最後是預設政策 ${a.chain === v.at.chain ? (chainPolicy(dev, a.fam || v.fam, a.table, a.chain) || 'DROP') : 'DROP'}，封包被${act}${fwd}${ufwWhy(dev, v)}`;
+  return `${dev.name} 的 ${tool}：${where}的第 ${a.n} 條規則（${ruleSpec(a.chain, a.rule, v.fam)}）把封包${act}${fwd}${ufwWhy(dev, v)}`;
+}
+/** 擋下來的是 ufw 建的那一套鏈：用 ufw 的說法再講一次（Default 的政策、ufw deny 的規則、limit 的 ufw-user-limit） */
+function ufwWhy(dev, v) {
+  const a = v.at, fam = a.fam || v.fam, p = fam === 'ip6' ? 'ufw6' : 'ufw';
+  if (a.table !== 'filter' || !chainOf(tableOf(nfOf(dev), fam, 'filter'), `${p}-user-input`)) return '';
+  const F = v.F || {}, proto = F.pnum === 6 ? 'tcp' : F.pnum === 17 ? 'udp' : null, port = proto && F.dport != null ? `${F.dport}/${proto}` : null;
+  const allow = port ? `sudo ufw allow ${port}` : 'sudo ufw allow …';
+  if (a.chain === `${p}-user-limit`) return `。這是 ufw limit 的規則：同一個來源 30 秒內第 6 次連進來就被拒絕（ufw-user-limit 的 REJECT），過一陣子再連就好`;
+  if (a.chain.startsWith(`${p}-user-`)) return `。這是 ufw 的規則（sudo ufw status numbered 看得到是哪一條，sudo ufw delete 編號 刪掉）`;
+  if (a.chain.startsWith(`${p}-reject-`)) return `。這台的 ufw 啟用中，Default 的政策是 reject：沒有放行它的規則，就由 ${a.chain} 拒絕。要放行：${allow}`;
+  if (a.chain.startsWith(`${p}-skip-to-policy-`)) return `。這是 ufw 的 after${fam === 'ip6' ? '6' : ''}.rules：NetBIOS、DHCP、廣播這幾種常見的封包不記錄，直接照 Default 的政策處理`;
+  if (a.chain.startsWith(`${p}-`)) return `。這條是 ufw 的 ${a.chain.includes('before') ? 'before' : 'after'}${fam === 'ip6' ? '6' : ''}.rules 裡的（ufw 啟用時就載入的固定規則）`;
+  if (a.pol && a.chain === 'INPUT') return `。這台的 ufw 啟用中：沒有放行它的規則（ufw-user-input 裡沒有符合的），走到最後就是 ufw 的 Default: deny (incoming)。要放行：${allow}`;
+  if (a.pol && a.chain === 'FORWARD' && !v.fwd) return '。這台的 ufw 啟用中：轉送的封包要 ufw route allow 的規則（Default 的 routed 是 deny）';
+  return '';
 }
 function chainPolicy(dev, fam, table, chain) {
   const c = chainOf(tableOf(nfOf(dev), fam, table), chain);

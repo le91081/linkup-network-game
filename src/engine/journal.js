@@ -194,6 +194,9 @@ function bootEntries(state, dev, bt, end, o, out) {
   S(sw + 0.04, 'Mounted boot.mount - /boot.', 'boot.mount');
   S(sw + 0.06, 'Mounted boot-efi.mount - /boot/efi.', 'boot-efi.mount');
   S(sw + 0.06, 'Reached target local-fs.target - Local File Systems.', 'local-fs.target');
+  // ufw.service（Type=oneshot、After=local-fs.target、Before=network-pre.target）：/lib/ufw/ufw-init start quiet，沒有啟用就什麼都不做，一樣是 Finished
+  S(sw + 0.065, 'Starting ufw.service - Uncomplicated firewall...', 'ufw.service');
+  S(sw + 0.075, 'Finished ufw.service - Uncomplicated firewall.', 'ufw.service');
   S(sw + 0.08, 'Starting apparmor.service - Load AppArmor profiles...', 'apparmor.service');
   E(sw + 0.1, { id: 'apparmor.systemd', pid: by.udevd.pid + 40 + (hash(dev.id + 'aa') % 30), comm: 'apparmor.system', exe: '/usr/bin/dash', unit: 'apparmor.service', m: 'Restarting AppArmor', tr: 'stdout', f: LOG.daemon });
   E(sw + 0.1, { id: 'apparmor.systemd', pid: by.udevd.pid + 40 + (hash(dev.id + 'aa') % 30), comm: 'apparmor.system', exe: '/usr/bin/dash', unit: 'apparmor.service', m: 'Reloading AppArmor profiles', tr: 'stdout', f: LOG.daemon });
