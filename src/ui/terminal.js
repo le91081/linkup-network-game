@@ -2603,22 +2603,25 @@ export function buildTerminal(ctx, body) {
     });
     const out = [], err = [], hints = [];
     for (const l of r.lines) (l.h ? hints : l.e ? err : out).push(l.t);
-    if (r.changed) ctx.commit(true);
+    if (r.changed) ctx.commit(false); // 不重畫面板：重畫的話這個終端機接下來印的東西要等下一次 draw 才看得到（例如回答 y 之後的 Rule deleted）
     const prog = String(words[0] || '').replace(/^.*\//, ''), told = (app.iptTold ||= {});
     const once = (k, t) => { if (!told[k]) { told[k] = true; hints.push('  ↳ ' + t); } };
     if (!sudo && r.code === 4 && err.some((e) => /you must be root/.test(e))) once('root', `${prog} 要和核心的 nf_tables 說話，那要 CAP_NET_ADMIN：一般帳號連讀規則都不行（列出來也一樣）。前面加 sudo`);
     if (words.slice(1).some((w) => /^\/etc\/iptables\//.test(w)) && err.some((e) => /No such file or directory/.test(e)))
       once('persist', '/etc/iptables 不存在：Ubuntu 24.04 沒有預設裝 iptables-persistent（netfilter-persistent），開機不會自己載入規則。iptables 改的規則只在記憶體裡，重新開機就不見了；要保存可以先 iptables-save > ~/rules.v4');
-    return { out, err, hints, code: r.code };
+    return { out, err, hints, code: r.code, seq: r.lines.filter((l) => !l.h) };
   }
   /** 終端機上打的 iptables 那一家（不在管線右邊的） */
+  /** 直接印在終端機上：stdout 與 stderr 都接著 tty，照程式寫出來的先後（nft 的 # Warning 寫在 stderr、在表格前面），說明放最後 */
+  function showSeq(r) {
+    for (const l of r.seq) print(l.t, l.e ? 'bad stderr' : 'pre stdout');
+    for (const l of r.hints) print(l, 'hint');
+  }
   function iptCmd(sudo, line) {
     const words = shellWords(line, shVars()).slice(sudo ? 1 : 0), stdin = iptStdin;
     iptStdin = null;
     const r = iptRun(sudo, words, stdin);
-    for (const l of r.out) print(l, 'pre stdout');
-    for (const l of r.err) print(l, 'bad stderr');
-    for (const l of r.hints) print(l, 'hint');
+    showSeq(r);
     setCode(r.code);
   }
   /**
@@ -2638,22 +2641,20 @@ export function buildTerminal(ctx, body) {
     });
     const out = [], err = [], hints = [];
     for (const l of r.lines) (l.h ? hints : l.e ? err : out).push(l.t);
-    if (r.changed) ctx.commit(true);
+    if (r.changed) ctx.commit(false); // 不重畫面板：重畫的話這個終端機接下來印的東西要等下一次 draw 才看得到（例如回答 y 之後的 Rule deleted）
     const told = (app.iptTold ||= {});
     const once = (k, t) => { if (!told[k]) { told[k] = true; hints.push('  ↳ ' + t); } };
     if (!sudo && err.some((e) => /you must be root|Operation not permitted/.test(e))) once('nft-root', 'nft 要和核心的 nf_tables 說話（netlink），那要 CAP_NET_ADMIN：一般帳號連列出規則都不行。前面加 sudo');
     if (err.some((e) => /is managed by iptables-nft/.test(e))) once('nft-xt', '這張表是 iptables（ufw、docker 也是用它）建的：iptables 1.8.10 把規則寫進核心的 nf_tables，nft 看得到，只是 -m conntrack、-j LOG 這些擴充模組在核心裡是「xt」運算式，nft 用 iptables 的翻譯印出來。要改它請用 iptables，nft 改了 iptables 會讀不懂');
     if (r.rules) once('nft-persist', 'nft 改的規則只在記憶體裡：重新開機就不見了。要開機時自動載入，寫進 /etc/nftables.conf 再 sudo systemctl enable nftables（Ubuntu 24.04 預設沒有啟用這個服務）');
-    return { out, err, hints, code: r.code };
+    return { out, err, hints, code: r.code, seq: r.lines.filter((l) => !l.h) };
   }
   /** 終端機上打的 nft（不在管線右邊的） */
   function nftCmd(sudo, line) {
     const words = shellWords(line, shVars()).slice(sudo ? 1 : 0), stdin = iptStdin;
     iptStdin = null;
     const r = nftRun(sudo, words, stdin);
-    for (const l of r.out) print(l, 'pre stdout');
-    for (const l of r.err) print(l, 'bad stderr');
-    for (const l of r.hints) print(l, 'hint');
+    showSeq(r);
     setCode(r.code);
   }
   /**
@@ -2671,7 +2672,7 @@ export function buildTerminal(ctx, body) {
     });
     const out = [], err = [], hints = [];
     for (const l of r.lines) (l.h ? hints : l.e ? err : out).push(l.t);
-    if (r.changed) ctx.commit(true);
+    if (r.changed) ctx.commit(false); // 不重畫面板：重畫的話這個終端機接下來印的東西要等下一次 draw 才看得到（例如回答 y 之後的 Rule deleted）
     const told = (app.iptTold ||= {});
     const once = (k, t) => { if (!told[k]) { told[k] = true; hints.push('  ↳ ' + t); } };
     const act = words.slice(1).filter((w) => !/^-/.test(w));
@@ -2685,7 +2686,7 @@ export function buildTerminal(ctx, body) {
       if (dev.docker && ['enable', 'allow', 'deny', 'reject', 'limit'].includes(act[0]))
         once('ufw-docker', 'Docker 發佈的連接埠（docker run -p）不受 ufw 管：封包在 nat 表的 PREROUTING 就被 DNAT 給容器，走 FORWARD（dockerd 的 DOCKER-USER、DOCKER-FORWARD 這幾條排在 ufw 的前面），不經過 ufw-user-input —— ufw deny 擋不住它。要擋容器的埠，規則加在 DOCKER-USER 鏈');
     }
-    return { out, err, hints, code: r.code, ask: r.ask };
+    return { out, err, hints, code: r.code, ask: r.ask, seq: r.lines.filter((l) => !l.h) };
   }
   /** ufw show listening：/proc/net/tcp、udp（與 tcp6、udp6）裡的 socket，與 /proc/net/dev、/proc/net/if_inet6 的位址 */
   function ufwListen() {
@@ -2709,11 +2710,7 @@ export function buildTerminal(ctx, body) {
     if (dev.docker) ifs.push({ name: 'docker0', v4: '172.17.0.1', v6: [] });
     return { socks: list, ifs };
   }
-  function ufwShow(r) {
-    for (const l of r.out) print(l, 'pre stdout');
-    for (const l of r.err) print(l, 'bad stderr');
-    for (const l of r.hints) print(l, 'hint');
-  }
+  function ufwShow(r) { showSeq(r); }
   /** 終端機上打的 ufw（不在管線右邊的）：要問 y|n 的話，下一行輸入是回答 */
   function ufwCmd(sudo, line) {
     const words = shellWords(line, shVars()).slice(sudo ? 1 : 0), stdin = iptStdin;

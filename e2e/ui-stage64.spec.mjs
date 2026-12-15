@@ -3461,3 +3461,123 @@ test('journalctl（systemd 255）：輸出超過一頁交給 less（空白鍵、
   await expect(lines.filter({ hasText: /^Vacuuming done, freed 24\.0M of archived journals from \/var\/log\/journal\/[0-9a-f]{32}\.$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'journalctl')).toEqual([]);
 });
+
+test('iptables 1.8.10（nf_tables）與 dmesg：一般帳號不行；加了 LOG 與 DROP 之後 pc1 ping 不到、計數器在走、核心的紀錄有 PING-IN；iptables-save 存檔再 restore 回來', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  await pick(page, 'srv', '終端機');
+  await typeCmd(page, 'clear', 'iptables -L', 'dmesg | tail -1');
+  await expect(lines.filter({ hasText: /^iptables v1\.8\.10 \(nf_tables\): .*you must be root/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^dmesg: read kernel buffer failed: Operation not permitted$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'sudo iptables -A INPUT -p icmp -j LOG --log-prefix "PING-IN: "', 'sudo iptables -A INPUT -p icmp -j DROP', 'sudo iptables -S INPUT');
+  await expect(lines.filter({ hasText: /^-A INPUT -p icmp -j LOG --log-prefix "PING-IN: "$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^-A INPUT -p icmp -j DROP$/ })).toHaveCount(1);
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'ping -c 1 -W 1 10.10.99.30');
+  await tick(page, 3);
+  await expect(out(page)).toContainText('1 packets transmitted, 0 received, 100% packet loss');
+  await expect(out(page)).toContainText('iptables：INPUT 鏈的第 2 條規則（-A INPUT -p icmp -j DROP）');
+  await pick(page, 'srv', '終端機');
+  await typeCmd(page, 'clear', 'sudo iptables -L INPUT -v -n --line-numbers', 'sudo dmesg | tail -1');
+  await expect(lines.filter({ hasText: /^num +pkts bytes target +prot opt in +out +source +destination/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^2 +1 +84 DROP +1 +-- +\* +\* +0\.0\.0\.0\/0 +0\.0\.0\.0\/0/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\[ *\d+\.\d{6}\] PING-IN: IN=eth0 OUT= MAC=[0-9a-f:]{41} SRC=10\.10\.10\.21 DST=10\.10\.99\.30 LEN=84 / })).toHaveCount(1);
+  // 存檔、清掉、再載入：規則回來（計數器從存檔裡的數字開始）
+  await typeCmd(page, 'clear', 'sudo iptables-save > rules.v4', 'sudo iptables -F', 'sudo iptables -S INPUT', 'sudo iptables-restore < rules.v4', 'sudo iptables -S INPUT');
+  await expect(lines.filter({ hasText: /^-P INPUT ACCEPT$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^-A INPUT -p icmp -j DROP$/ })).toHaveCount(1);
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'ping -c 1 -W 1 10.10.99.30');
+  await tick(page, 3);
+  await expect(out(page)).toContainText('100% packet loss');
+  expect(await scan(page, '#panel', 'iptables')).toEqual([]);
+});
+
+test('nft（nftables 1.0.9）：自己的 inet 表擋 FTP（reject）、-a 印 handle、照 handle 刪掉；錯誤訊息的 ^^^ 指著寫錯的地方；iptables 的規則 nft 也看得到', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l143');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl');
+  await pick(page, 'srv', '終端機');
+  await typeCmd(page, 'clear', 'nft list ruleset');
+  await expect(lines.filter({ hasText: /^Operation not permitted \(you must be root\)$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'sudo nft add table inet t', "sudo nft 'add chain inet t in { type filter hook input priority 0; policy accept; }'", 'sudo nft add rule inet t in tcp dport 21 counter reject',
+    'sudo nft add rule inet t in tcp dport 22 acept', 'sudo nft -a list table inet t');
+  await expect(lines.filter({ hasText: /^Error: syntax error, unexpected newline$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^add rule inet t in tcp dport 22 acept$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +\^$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^table inet t \{ # handle \d+$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\t\ttcp dport 21 counter packets 0 bytes 0 reject # handle \d+$/ })).toHaveCount(1);
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'nc -zv -w 2 10.10.99.30 21');
+  await tick(page, 3);
+  await expect(out(page)).toContainText('Connection refused');
+  await pick(page, 'srv', '終端機');
+  const h = await page.evaluate(() => { const t = window.linkup.state.devices.srv.netfilter.inet.t; return t.chains[0].rules[0].h; });
+  await typeCmd(page, 'clear', 'sudo nft list chain inet t in', `sudo nft delete rule inet t in handle ${h}`, 'sudo iptables -A INPUT -p tcp --dport 69 -j ACCEPT', 'sudo iptables -A INPUT -p icmp -j LOG', 'sudo nft list chain ip filter INPUT');
+  await expect(lines.filter({ hasText: /^\t\ttcp dport 21 counter packets 1 bytes \d+ reject$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\t\ttcp dport 69 counter packets 0 bytes 0 accept$/ })).toHaveCount(1);
+  // -j LOG 在核心裡是 xt 的運算式：nft 先在 stderr 警告（印在表格前面）
+  const warn = lines.filter({ hasText: /^# Warning: table ip filter is managed by iptables-nft, do not touch!$/ });
+  await expect(warn).toHaveCount(1);
+  await expect(warn.locator('xpath=following-sibling::div[1]')).toHaveText('table ip filter {');
+  await expect(lines.filter({ hasText: /^\t\tip protocol icmp counter packets 0 bytes 0 log$/ })).toHaveCount(1);
+  await pick(page, 'pc1', '終端機');
+  await typeCmd(page, 'clear', 'nc -zv -w 2 10.10.99.30 21');
+  await tick(page, 3);
+  await expect(out(page)).toContainText('succeeded!');
+  expect(await scan(page, '#panel', 'nft')).toEqual([]);
+});
+
+test('ufw 0.36.2：要 sudo；enable 之後 pc 連不到 80（說明講 ufw 的 Default: deny 與怎麼放行），allow 80/tcp 就通；delete 編號要回答 y；/etc/ufw 的檔案要 sudo；重新開機照樣載入', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l205', false);
+  await page.evaluate(() => { window.linkup.paused = true; });
+  const lines = page.locator('#panel .term-out .tl'), input = page.locator('#panel .term-input');
+  await pick(page, 'web', '終端機');
+  await typeCmd(page, 'clear', 'ufw status', 'sudo ufw status', 'sudo ufw app list', 'sudo ufw enable', 'sudo ufw status verbose');
+  await expect(lines.filter({ hasText: /^ERROR: You need to be root to run this script$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Status: inactive$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ +Nginx Full$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Firewall is active and enabled on system startup$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Default: deny \(incoming\), allow \(outgoing\), disabled \(routed\)$/ })).toHaveCount(1);
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'clear', "curl -sS -m 3 -o /dev/null -w '%{http_code}\\n' http://192.0.2.10/");
+  await tick(page, 5);
+  await expect(out(page)).toContainText(/curl: \(28\) Connection timed out after 30\d\d milliseconds/);
+  await expect(out(page)).toContainText('這台的 ufw 啟用中：沒有放行它的規則');
+  await expect(out(page)).toContainText('要放行：sudo ufw allow 80/tcp');
+  await pick(page, 'web', '終端機');
+  await typeCmd(page, 'clear', 'sudo ufw allow 80/tcp', 'sudo ufw status numbered');
+  await expect(lines.filter({ hasText: /^Rule added \(v6\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^\[ 1\] 80\/tcp +ALLOW IN +Anywhere +$/ })).toHaveCount(1);
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'clear', "curl -sS -m 3 -o /dev/null -w '%{http_code}\\n' http://192.0.2.10/");
+  await tick(page, 2);
+  await expect(lines.filter({ hasText: /^200$/ })).toHaveCount(1);
+  // ufw 自己下的 iptables 規則；用編號刪要回答 y|n（提示字元換成問題）
+  await pick(page, 'web', '終端機');
+  await typeCmd(page, 'clear', 'sudo iptables -S ufw-user-input', 'cat /etc/ufw/user.rules', 'sudo grep tuple /etc/ufw/user.rules', 'sudo ufw delete 2');
+  await expect(lines.filter({ hasText: /^-A ufw-user-input -p tcp -m tcp --dport 80 -j ACCEPT$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^cat: \/etc\/ufw\/user\.rules: Permission denied$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^### tuple ### allow tcp 80 0\.0\.0\.0\/0 any 0\.0\.0\.0\/0 in$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^ allow 80\/tcp$/ })).toHaveCount(1);
+  await expect(page.locator('#panel .prompt')).toHaveText('Proceed with operation (y|n)?');
+  await input.fill('y');
+  await input.press('Enter');
+  await expect(lines.filter({ hasText: /^Proceed with operation \(y\|n\)\? y$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Rule deleted \(v6\)$/ })).toHaveCount(1);
+  await expect(page.locator('#panel .prompt')).toContainText('user@web:~$');
+  await typeCmd(page, 'clear', 'sudo ufw show listening');
+  await expect(lines.filter({ hasText: /^ +80 \* \(nginx\)$/ })).toHaveCount(2);
+  await expect(lines.filter({ hasText: /^ +\[ 1\] allow 80\/tcp$/ })).toHaveCount(1);
+  // 重新開機：ufw.service 照 /etc/ufw 再載入一次
+  await page.evaluate(() => { const app = window.linkup; app.togglePower('web', true); app.tick(5); app.togglePower('web', true); app.tick(200); });
+  await pick(page, 'web', '終端機');
+  await typeCmd(page, 'clear', 'sudo ufw status', 'sudo journalctl -b -u ufw -o cat | cat');
+  await expect(lines.filter({ hasText: /^80\/tcp +ALLOW +Anywhere +$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^Finished ufw\.service - Uncomplicated firewall\.$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'ufw')).toEqual([]);
+});
