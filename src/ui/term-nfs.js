@@ -1,15 +1,14 @@
-// Linux 主機上和 NFS 有關的指令：mount、umount、df、showmount、nfsstat -m、cat /etc/fstab、dd（寫入測試）
+// Linux 主機上和 NFS 有關的指令：mount、umount、df、nfsstat -m、cat /etc/fstab、dd（寫入測試）。showmount 在 ui/term-rpc.js（真的 MOUNT 協定）
 // 掛載存在 dev.mounts（格式見 engine/ckpt.js）；儲存節點匯出的目錄在它的 dev.exports。
-import { fmtIp, parseIp } from '../engine/ip.js';
+import { fmtIp } from '../engine/ip.js';
 import { transact } from '../engine/sim.js';
 import { NFS_PORT, parseNfsSrc, nfsTarget, mountOf, fmtSecs } from '../engine/ckpt.js';
 
-export const NFS_CMDS = new Set(['mount', 'umount', 'df', 'showmount', 'nfsstat', 'dd']);
+export const NFS_CMDS = new Set(['mount', 'umount', 'df', 'nfsstat', 'dd']);
 /** 這一行是不是歸這裡處理（cat /etc/fstab 也是） */
 export const isNfsLine = (c, args) => NFS_CMDS.has(c) || (c === 'cat' && (args[0] === '/etc/fstab' || args[0] === '/etc/exports'));
 export const NFS_HELP = [
   '  df -h / mount           掛了哪些檔案系統（NFS 的來源、clientaddr 是自己用哪個位址去連）；cat /etc/fstab',
-  '  showmount -e <IP>       那台儲存節點匯出了哪些目錄',
   '  sudo umount /ckpt、sudo mount -t nfs <IP>:/export/ckpt /ckpt   換一個來源掛載',
   '  dd if=/dev/zero of=/ckpt/test bs=1M count=10000 oflag=direct   量寫入的速率',
 ];
@@ -55,15 +54,6 @@ export function nfsCmd(app, dev, c, args, sudo, line, print, commit) {
       print(` Flags:\t${p ? optsOf(r && r.ok ? r.srcIp : null, p.ip) : ''}`, 'pre');
       print('');
     }
-    return true;
-  }
-  if (c === 'showmount') {
-    const ip = parseIp(args.find((a) => !a.startsWith('-')) || '');
-    if (!args.includes('-e') || ip == null) { print('用法：showmount -e <儲存節點的 IP>', 'warn'); return true; }
-    const r = probe(app, dev, ip), srv = r.ok ? st.devices[r.responder] : null;
-    if (!r.ok) { print('clnt_create: RPC: Unable to receive', 'bad'); hint(r.reason || `${fmtIp(ip)} 連不到`); return true; }
-    print(`Export list for ${fmtIp(ip)}:`);
-    for (const e of (srv && srv.exports) || []) print(`${e.path} *`, 'pre');
     return true;
   }
   if (c === 'mount') {

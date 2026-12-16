@@ -10,6 +10,7 @@ import { IPSEC_OVERHEAD, MTU_DEF, WIFI_MTU, icmpTypeMatch, ipMtu, isNexus, l2Mtu
 import { portSpecHit } from '../aclport.js';
 import { agentOn } from '../snmp.js';
 import { daemonsOf } from '../procs.js';
+import { rpcDaemonAt } from '../oncrpc.js';
 import { bgpAccepts } from '../bgp.js';
 import { cloudOwns, cloudStep } from '../cloud.js';
 import { debugLog, longIf } from '../ops.js';
@@ -494,9 +495,8 @@ export function deliver(dev, inIf, pkt, state) {
     if (pkt.dport === 123 && dev.rt.ntpServe) return ok; // 設成 ntp master，或自己已經對好時的設備可以替別人報時
     if ((pkt.dport === 5246 || pkt.dport === 5247) && dev.kind === 'wlc') return ok; // CAPWAP 控制 / 資料
     if (pkt.dport === 4789 && dev.nve) return ok; // VXLAN：有 NVE 介面的設備收外層的 UDP（VNI 對不對、nve1 有沒有開，由 vxlan.js 判斷）
-    // Samba 的 nmbd（NetBIOS 名稱與資料包服務）跟著 smbd、NFS 的 rpcbind 跟著 nfsd：ss 看得到它們在聽，封包也要收得到
+    // Samba 的 nmbd（NetBIOS 名稱與資料包服務）跟著 smbd：ss 看得到它在聽，封包也要收得到（rpcbind 與 NFS 的 RPC 程式在下面）
     if (dev.kind === 'host' && (pkt.dport === 137 || pkt.dport === 138) && daemonsOf(dev).includes('nmbd')) return ok;
-    if (dev.kind === 'host' && pkt.dport === 111 && daemonsOf(dev).includes('rpcbind')) return ok;
     if (pkt.dport === 161 && dev.ups && dev.kind === 'host') return ok; // APC 的網路管理卡：SNMPv1 預設開著（engine/udpsrv.js）
     if (pkt.dport === 161 && dev.mgmt && agentOn(dev)) {
       // FortiGate 每個介面要在 allowaccess 開放 snmp，代理才會回答
@@ -530,6 +530,8 @@ export function deliver(dev, inIf, pkt, state) {
     return ok;
   }
   if (pkt.proto === 'tcp' && state && listening(state, dev, pkt.dport)) return ok; // FTP 的資料連線：這個埠是暫時開的
+  // ONC RPC：rpcbind（111，NFS 的伺服器與用戶端都有），NFS 伺服器的 rpc.mountd、rpc.statd、lockd 開機時拿到的隨機埠（engine/oncrpc.js）
+  if ((pkt.proto === 'tcp' || pkt.proto === 'udp') && dev.kind === 'host' && rpcDaemonAt(dev, pkt.proto, pkt.dport)) return ok;
   if (dev.docker) { const dk = dockerDeliver(dev, pkt); if (dk) return dk.ok ? ok : dk.reset ? { ...no(dk.reason), reset: true } : refuse(dk.reason); }
   if (pkt.proto === 'tcp' && pkt.dport === 5201 && dev.kind === 'host') return ok; // 每台主機都當作有跑 iperf3 -s，可以拿來測速
   if ((dev.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return ok;

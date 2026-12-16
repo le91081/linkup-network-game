@@ -14,6 +14,7 @@ import { vtyMode } from '../engine/remote.js';
 import { certOf } from '../engine/web.js';
 import { hash } from '../engine/sim/core.js';
 import { VERS, hostOf, bindAnswer, pjsipOptions } from '../engine/udpsrv.js';
+import { rpcDaemonAt, rpcTcpSession } from '../engine/oncrpc.js';
 
 // ───────────────────────── 位元組 ─────────────────────────
 const C = String.fromCharCode;
@@ -690,30 +691,13 @@ function oftpdSrv() {
     return '530 Please log in with USER and PASS.\r\n';
   });
 }
-/** Linux 核心的 nfsd（TCP 2049，ONC RPC 加上 record marking）：不是 NFS（100003）/ NFS_ACL（100227）的程式回 PROG_UNAVAIL，版本不對回 PROG_MISMATCH */
-function nfsdSrv() {
-  let buf = '';
-  return {
-    open: () => [],
-    data(b) {
-      buf += b;
-      if (buf.length < 4) return [];
-      const n = ((buf.charCodeAt(0) & 0x7f) << 24 | buf.charCodeAt(1) << 16 | buf.charCodeAt(2) << 8 | buf.charCodeAt(3)) >>> 0;
-      if (n > 0x100000) return [fin(work())];
-      if (buf.length < 4 + n) return [];
-      const m = buf.slice(4, 4 + n);
-      buf = buf.slice(4 + n);
-      if (m.length < 24 || m.slice(4, 8) !== '\0\0\0\0') return [fin(work())];
-      const xid = m.slice(0, 4), prog = (m.charCodeAt(12) << 24 | m.charCodeAt(13) << 16 | m.charCodeAt(14) << 8 | m.charCodeAt(15)) >>> 0;
-      const vers = (m.charCodeAt(16) << 24 | m.charCodeAt(17) << 16 | m.charCodeAt(18) << 8 | m.charCodeAt(19)) >>> 0;
-      let body;
-      if (prog === 100003) body = vers >= 3 && vers <= 4 ? be32(0) : be32(2) + be32(3) + be32(4);
-      else if (prog === 100227) body = vers === 3 ? be32(0) : be32(2) + be32(3) + be32(3);
-      else body = be32(1); // PROG_UNAVAIL
-      const r = xid + be32(1) + be32(0) + be32(0) + be32(0) + body;
-      return [ev(be32((0x80000000 | r.length) >>> 0) + r, work())];
-    },
-  };
+/**
+ * ONC RPC 的程式（TCP，record marking）：rpcbind（111）、rpc.mountd、rpc.statd、核心的 lockd 與 nfsd（2049）。
+ * 怎麼回見 engine/oncrpc.js：nfsd 不是 NFS（100003）/ NFS_ACL（100227）的程式回 PROG_UNAVAIL，版本不對回 PROG_MISMATCH 3–4 / 3–3
+ */
+function rpcSrv(who, x) {
+  const s = rpcTcpSession(who, x);
+  return { open: () => [], data: (b) => s.data(b).map((e) => (e.close ? fin(work()) : ev(e.d, work()))) };
 }
 // ───────────────────────── Cisco IOS ─────────────────────────
 /** IOS 的 Telnet：WILL ECHO、WILL SGA、DO TTYPE、DO NAWS，接著印 User Access Verification 與 Username: / Password:（login local 或 line 的密碼） */
@@ -776,6 +760,8 @@ export function srvAt(state, respId, dst, port, env) {
     if (dk && dk.ok) return ctrModel(dk.ctr, port, { now, ip, seed });
   }
   if (port === 5201 && d.kind === 'host' && !(d.services || []).some((s) => s.proto === 'tcp' && +s.port === 5201)) return plain('iperf3', iperfSrv);
+  const rw = d.kind === 'host' ? rpcDaemonAt(d, 'tcp', port) : null;
+  if (rw) return plain(rw, () => rpcSrv(rw, { dev: d, state, netid: 'tcp', src: env.src || 0, sport: env.sport || 0, nowMs: now() }));
   if (!(d.services || []).some((s) => s.proto === 'tcp' && +s.port === port)) return plain('unknown', silent);
   const k = daemonOf(d, 'tcp', port), host = hostOf(d);
   const domain = (d.mail && d.mail.domain) || '';
@@ -811,7 +797,6 @@ export function srvAt(state, respId, dst, port, env) {
     case 'iperf3': return plain('iperf3', iperfSrv);
     case 'mediamtx': return plain('mediamtx', rtspSrv);
     case 'oftpd': return plain('oftpd', oftpdSrv);
-    case 'nfsd': return plain('nfsd', nfsdSrv);
     case 'p910nd': return plain('p910nd', silent);
     default: return plain(k || 'unknown', silent);
   }

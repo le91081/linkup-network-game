@@ -31,6 +31,7 @@ import { hostSockets } from '../engine/hostsock.js';
 import { ssRun } from './term-ss.js';
 import { lsofRun } from './term-lsof.js';
 import { nmapRun } from './term-nmap.js';
+import { RPC_CMDS, RPC_HELP, rpcInstalled, rpcPkg, rpcinfoRun, showmountRun } from './term-rpc.js';
 import { procFiles, nodeOf, mountsOf } from '../engine/procfd.js';
 import { homeFiles } from '../engine/hostxfer.js';
 import { allocPid, daemonsOf, hostProcs, loginOf } from '../engine/procs.js';
@@ -649,7 +650,8 @@ export function buildTerminal(ctx, body) {
   /** type / which / command / hash 看到的這台電腦（ui/term-type.js）：別名、PATH、hash 表、裝了哪些程式；over 是指令前面的 X=1 */
   const typeCtx = (over) => ({
     alias: bashOf().alias || {}, vars: { ...shVars(), ...(over || {}) }, sh: bashOf(), cwd: pwd(), home: `/home/${USER}`,
-    feat: { docker: !!dev.docker, git: !!dev.git, tf: !!dev.tf, ansible: !!dev.ansible, py: !!dev.py, gpu: isGpuSrv(dev), rdma: rdmaNics(dev).length > 0, fc: hasFc(dev), api: (dev.apps || []).includes('api') || !!dev.ansible },
+    feat: { docker: !!dev.docker, git: !!dev.git, tf: !!dev.tf, ansible: !!dev.ansible, py: !!dev.py, gpu: isGpuSrv(dev), rdma: rdmaNics(dev).length > 0, fc: hasFc(dev), api: (dev.apps || []).includes('api') || !!dev.ansible,
+      rpc: rpcInstalled(dev) },
     exec: (p) => !!dev.git && p === `/home/${USER}/backup.sh`,
   });
   /**
@@ -1301,6 +1303,7 @@ export function buildTerminal(ctx, body) {
       HELP.forEach((x) => print(x, 'dim'));
       if (rdmaNics(dev).length) RDMA_HELP.forEach((x) => print(x, 'dim'));
       if ((dev.mounts || []).length) NFS_HELP.forEach((x) => print(x, 'dim'));
+      if (rpcInstalled(dev)) RPC_HELP.forEach((x) => print(x, 'dim'));
       if ((dev.services || []).some((x) => x.proto === 'tcp')) KERN_HELP.forEach((x) => print(x, 'dim'));
       DNSX_HELP.forEach((x) => print(x, 'dim'));
       XFER_HELP.forEach((x) => print(x, 'dim'));
@@ -1533,7 +1536,20 @@ export function buildTerminal(ctx, body) {
       const h = homeArgs();
       xfer.home(c, h.words, h.o);
     }
-    // NFS：mount、umount、df、showmount、nfsstat、cat /etc/fstab、dd（寫入測試）
+    // rpcinfo（rpcbind 1.2.6）、showmount（nfs-common 2.6.4）：ui/term-rpc.js，真的 ONC RPC 封包。沒裝的主機是 Ubuntu 的 command-not-found
+    else if (RPC_CMDS.has(c.replace(/^(\/usr)?\/s?bin\//, '')) && (!c.includes('/') || (c.endsWith('rpcinfo') ? /^(\/usr)?\/s?bin\/rpcinfo$/ : /^(\/usr)?\/sbin\/showmount$/).test(c))) {
+      const name = c.replace(/^.*\//, '');
+      if (!rpcInstalled(dev)) {
+        if (c.includes('/')) { print(`-bash: ${c}: No such file or directory`, 'bad stderr'); setCode(127); }
+        else {
+          print(`Command '${name}' not found, but can be installed with:`, 'warn');
+          print(`sudo apt install ${rpcPkg(name)}`, 'warn');
+          print(`  ↳ ${name} 在 ${rpcPkg(name)} 套件裡：NFS 的伺服器（nfs-kernel-server）與掛了 NFS 的用戶端才會裝。這台沒有 rpcbind，也沒有 RPC 的程式`, 'hint');
+          setCode(127);
+        }
+      } else if ((await rpcCmd(name, sudo, line)) === 'aborted') return stop();
+    }
+    // NFS：mount、umount、df、nfsstat、cat /etc/fstab、dd（寫入測試）
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     // ss（iproute2 6.1.0：ui/term-ss.js）
     else if (c === 'ss') ssCmd(sudo, line);
@@ -2627,6 +2643,25 @@ export function buildTerminal(ctx, body) {
    * 列的是上游的伺服器）直接問它們，所以 systemd-resolved 自己合成的名稱（_gateway、這台的名稱）查不到；/etc/hosts 裡的位址 nmap 先讀進快取，不問 DNS。
    * 伺服器沒有回應的話，nmap 等 4 + 4 + 5 秒才放棄（--system-dns 才走 getnameinfo）
    */
+  /** rpcinfo、showmount（ui/term-rpc.js）：libtirpc 的用戶端照模擬時鐘等回應（UDP 每 15 秒重送、TCP 連不上等核心放棄） */
+  async function rpcCmd(name, sudo, line) {
+    const words = shellWords(line, shVars()).slice(sudo ? 1 : 0);
+    const run = cmdRun(sudo, line), { resolve } = hostNames();
+    let told = false;
+    const code = await (name === 'showmount' ? showmountRun : rpcinfoRun)(words, {
+      state: st, devId: dev.id, root: sudo, pid: run.pid, host: KHOST(), msNow: () => deviceTime(st(), dev).ms, resolve,
+      sleepUntil: (t) => {
+        const now = st().clock || 0;
+        if (t <= now) return Promise.resolve({});
+        if (app.paused && !told && !piped()) { told = true; print(`  ↳ 模擬時間暫停中：${name} 在等回應（逾時照模擬時鐘算），按上方的繼續才會往下數`, 'hint'); }
+        return sleepSim(t - now);
+      },
+      out: (l) => print(l, 'pre stdout'), err: (l) => print(l, 'bad stderr'), hint: (t) => print('  ↳ ' + t, 'hint'),
+    });
+    if (code === 130) return 'aborted';
+    setCode(code);
+    return null;
+  }
   async function nmapCmd(sudo, line, env) {
     const words = shellWords(line, shVars()).slice(sudo ? 1 : 0);
     cmdRun(sudo, line);

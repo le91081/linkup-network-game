@@ -110,6 +110,8 @@ export function daemonsOf(dev) {
     if (k === 'smbd') add('nmbd');
     if (k === 'nfsd') { add('mountd'); add('statd'); }
   }
+  // NFS 用戶端：nfs-common 相依 rpcbind，rpcbind.socket 開機就在聽 111
+  if ((dev.mounts || []).length) add('rpcbind');
   return out;
 }
 

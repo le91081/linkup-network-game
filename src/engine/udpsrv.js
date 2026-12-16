@@ -16,13 +16,13 @@ import { agentOn, authorize, mibRows } from './snmp.js';
 import { ntpInfo, deviceTime, uptimeOf, SIM_EPOCH, INET_NTP, NTP_POLL } from './ops.js';
 import { serialOf } from './ha.js';
 import { CATALOG } from './model.js';
+import { rpcDaemonAt, rpcAnswer, rpcCall } from './oncrpc.js';
 
 // ───────────────────────── 位元組 ─────────────────────────
 const C = String.fromCharCode;
 const be16 = (n) => C((n >> 8) & 255, n & 255);
 const be32 = (n) => C((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
 const u16 = (s, i) => ((s.charCodeAt(i) << 8) | s.charCodeAt(i + 1)) >>> 0;
-const u32 = (s, i) => ((s.charCodeAt(i) << 24) | (s.charCodeAt(i + 1) << 16) | (s.charCodeAt(i + 2) << 8) | s.charCodeAt(i + 3)) >>> 0;
 const Z = (n) => '\0'.repeat(n);
 const u8 = (s) => new TextEncoder().encode(String(s)).reduce((a, b) => a + C(b), ''); // UTF-8 → latin1 字串
 /** 可以重現的亂數位元組 */
@@ -319,16 +319,16 @@ function nmbdStatus(d, q) {
   const rdata = C(names.length) + names.join('') + Z(46);
   return { d: q.slice(0, 2) + '\x84\0' + '\0\0\0\x01\0\0\0\0' + q.slice(12, 46) + '\0\x21\0\x01' + Z(4) + be16(rdata.length) + rdata };
 }
-/** rpcbind（UDP 111）：程式 100000 的版本 2 – 4；其他程式 PROG_UNAVAIL、版本不對 PROG_MISMATCH、NULL 程序回成功（GETPORT / DUMP 等 (c3) 再補） */
-function rpcbindUdp(q) {
-  if (q.length < 40 || u32(q, 4) !== 0) return { silent: 'rpcbind：不是 RPC 的呼叫，丟掉' };
-  const xid = q.slice(0, 4), acc = (stat, rest = '') => ({ d: xid + be32(1) + be32(0) + be32(0) + be32(0) + be32(stat) + rest });
-  if (u32(q, 8) !== 2) return { d: xid + be32(1) + be32(1) + be32(0) + be32(2) + be32(2) }; // RPC_MISMATCH
-  const prog = u32(q, 12), vers = u32(q, 16), proc = u32(q, 20);
-  if (prog !== 100000) return acc(1); // PROG_UNAVAIL
-  if (vers < 2 || vers > 4) return acc(2, be32(2) + be32(4)); // PROG_MISMATCH：支援 2 到 4
-  if (proc === 0) return acc(0);
-  return { silent: 'rpcbind 的 GETPORT / DUMP 這個模擬還沒做' };
+/** ONC RPC 的程式（rpcbind、rpc.mountd、rpc.statd、lockd）收到 UDP 的呼叫：見 engine/oncrpc.js */
+const RPC_COMM = { rpcbind: 'rpcbind', mountd: 'rpc.mountd', statd: 'rpc.statd', notify: 'rpc.statd', lockd: 'lockd' };
+function rpcUdp(state, d, who, q, e, nowMs) {
+  const r = rpcAnswer(who, q, { dev: d, state, netid: 'udp', src: e.src, sport: e.sport, nowMs });
+  if (r != null) return { d: r };
+  const c = rpcCall(q), name = RPC_COMM[who] || who;
+  if (who === 'notify') return { silent: 'rpc.statd 的這個埠（保留埠）是它送 SM_NOTIFY 給別台用的：只收那些通知的回覆，別的丟掉' };
+  if (!c || c.bad) return { silent: `${name}：不是 ONC RPC 的呼叫（標頭解不開），丟掉` };
+  if (who === 'rpcbind') return { silent: 'rpcbind 的 CALLIT（替別人轉呼叫）：Ubuntu 的 rpcbind 預設沒有開 remote calls（要加 -r），什麼都不回' };
+  return { silent: `${name} 不回這個呼叫` };
 }
 /** tftpd-hpa：每個要求 fork 一個子程序，綁一個新的埠（ip_local_port_range 32768 – 60999）再 connect 回去；RRQ / WRQ 以外的直接結束 */
 function tftpdHpa(d, q, env) {
@@ -535,6 +535,8 @@ export function udpServe(state, devId, dst, port, data, env = {}) {
   }
   // 主機與伺服器
   if (d.ups && port === 161) return { key: 'apc-nmc', ...nmcSnmp(state, d, data) };
+  const rw = rpcDaemonAt(d, 'udp', port);
+  if (rw) return { key: rw === 'notify' ? 'statd' : rw, ...rpcUdp(state, d, rw, data, e, wall) };
   const k = daemonOf(d, 'udp', port), host = hostOf(d);
   switch (k) {
     case 'named': return out('named', bindAnswer(data, VERS.bind, host), 'named 丟掉看不懂的封包（太短，或本身就是回應）');
@@ -558,7 +560,6 @@ export function udpServe(state, devId, dst, port, data, env = {}) {
     case 'nmbd':
       if (port === 138) return { key: 'nmbd', silent: 'nmbd 的 138 埠是 NetBIOS 資料包服務（瀏覽清單的公告）：收到的不是給它的資料包，丟掉 —— 名稱查詢要送 137' };
       return { key: 'nmbd', ...nmbdStatus(d, data) };
-    case 'rpcbind': return { key: 'rpcbind', ...rpcbindUdp(data) };
     case 'asterisk':
       if (port === 5060) return out('asterisk', pjsipOptions(data, srcS, e.sport, VERS.asterisk), 'Asterisk 收到的不是 SIP 的要求，丟掉');
       return { key: 'asterisk', silent: 'Asterisk 的 RTP 埠：沒有在通話中，收到的封包丟掉' };

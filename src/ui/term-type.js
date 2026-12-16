@@ -25,7 +25,9 @@ const TABLE = [
   ['b', W('ping ping6 tracepath tracepath6 traceroute traceroute6 mtr dig nslookup delv host curl wget ssh scp sftp ssh-keygen ssh-copy-id nc netcat ncat telnet ftp tftp')],
   ['b', W('nmcli iperf iperf3 snmpget snmpset snmpwalk systemctl resolvectl systemd-resolve timedatectl certbot')],
   ['bs', ['ip']],
-  ['s', W('ethtool dhclient sysctl iw update-ca-certificates showmount nfsstat rndc')],
+  ['s', W('ethtool dhclient sysctl iw update-ca-certificates nfsstat rndc')],
+  // nfs-common 2.6.4（/usr/sbin/showmount）與 rpcbind 1.2.6（/usr/sbin/rpcinfo，/usr/bin/rpcinfo 是連過去的）：NFS 的伺服器與用戶端才有
+  ['s', ['showmount'], 'rpc'], ['bs', ['rpcinfo'], 'rpc'],
   // nftables 1.0.9-1build1
   ['s', ['nft']],
   // ufw 0.36.2-6（/usr/sbin/ufw，Python 3 的程式）
@@ -55,7 +57,7 @@ export function normPath(p, cwd = '/') {
 }
 
 /**
- * ctx：{ alias（別名）, vars（shell 的變數，PATH 在這裡）, sh（放 hash 表的 shell 狀態）, feat（這台電腦有的：docker、git、tf、ansible、py、gpu、rdma、fc、api）,
+ * ctx：{ alias（別名）, vars（shell 的變數，PATH 在這裡）, sh（放 hash 表的 shell 狀態）, feat（這台電腦有的：docker、git、tf、ansible、py、gpu、rdma、fc、api、rpc）,
  *        cwd（現在的目錄）, home, exec(絕對路徑)（家目錄裡可以執行的檔案，例如 backup.sh） }
  */
 const has = (ctx, n) => { const p = PLACE.get(n); return !!p && (!p.need || !!(ctx.feat || {})[p.need]); };

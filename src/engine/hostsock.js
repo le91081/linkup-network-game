@@ -13,6 +13,7 @@ import { procTable } from './proctab.js';
 import { hostConns } from './socks.js';
 import { daemonOf } from './procs.js';
 import { reservedFds, journalStdio } from './fdprof.js';
+import { rpcSocks } from './oncrpc.js';
 
 const A4 = (n) => ({ a: { v: 4, n: n >>> 0 }, text: fmtIp(n >>> 0) });
 const A6 = (n) => ({ a: { v: 6, n }, text: fmtIp6(n) });
@@ -144,12 +145,17 @@ export function hostSockets(state, dev, o = {}) {
         break;
       }
       case 'nfsd': {
-        // 核心裡的 nfsd：沒有程式（ss -p 沒有 users），kernel_listen(sock, 64)；mountd、statd、lockd 的埠是開機時 rpcbind 給的
+        // 核心裡的 nfsd：沒有程式（ss -p 沒有 users），kernel_listen(sock, 64)
         listen('tcp', 'both', 2049, bl(64), [], { cg: null });
-        const rnd = (t) => 32768 + (hash(`${dev.id}:${t}`) % 28000);
-        if (P.mountd) { for (const db of ['udp', 'tcp']) listen(db, 'both', rnd('mountd'), bl(64), [(j) => own(P.mountd, (db === 'udp' ? 5 : 7) + j)], { cg: cg('nfs-mountd.service') }); }
-        if (P.statd) { for (const db of ['udp', 'tcp']) listen(db, 'both', rnd('statd' + db), bl(64), [(j) => own(P.statd, (db === 'udp' ? 8 : 10) + j)], { cg: cg('rpc-statd.service'), uid: U.statd }); }
-        for (const db of ['udp', 'tcp']) listen(db, 'both', rnd('lockd' + db), bl(64), [], { cg: null });
+        // rpc.mountd、rpc.statd、lockd 每個 netconfig（udp、tcp、udp6、tcp6）各綁一個隨機的埠（見 engine/oncrpc.js）；IPv6 的都設了 v6only（libtirpc 的 __rpc_nconf2fd）
+        const rs = rpcSocks(dev), fam = (n) => (n.endsWith('6') ? 'v6' : 'v4'), db = (n) => n.slice(0, 3);
+        if (rs && P.mountd) rs.mountd.forEach((m, k) => listen(db(m.netid), fam(m.netid), m.port, bl(64), [own(P.mountd, 5 + k)], { cg: cg('nfs-mountd.service') }));
+        if (rs && P.statd) {
+          // 送 SM_NOTIFY 用的保留埠：還是 root 的時候開的
+          listen('udp', 'v4', rs.notify, 0, [own(P.statd, 7)], { cg: cg('rpc-statd.service'), uid: 0 });
+          rs.statd.forEach((m, k) => listen(db(m.netid), fam(m.netid), m.port, bl(64), [own(P.statd, 8 + k)], { cg: cg('rpc-statd.service'), uid: U.statd }));
+        }
+        if (rs) for (const m of rs.lockd) listen(db(m.netid), fam(m.netid), m.port, bl(64), [], { cg: null });
         break;
       }
       case 'mysqld':

@@ -109,6 +109,8 @@ function rawDissect(f) {
   const b = f.data.b, p = (n) => f.sport === n || f.dport === n, srv = !!f.reply;
   const line = (s) => s.split(/\r?\n/)[0];
   const seg = `${f.sport} → ${f.dport} [PSH, ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=${winOf(f)} Len=${b.length}`;
+  const rpc = rpcDissect(f);
+  if (rpc) return rpc;
   if (p(22)) return /^SSH-/.test(b) ? { name: 'SSHv2', info: `${srv ? 'Server' : 'Client'}: Protocol (${line(b)})` } : { name: 'SSHv2', info: `${srv ? 'Server' : 'Client'}: Encrypted packet (len=${b.length})` };
   if (p(21)) return { name: 'FTP', info: `${srv ? 'Response' : 'Request'}: ${line(b)}` };
   if (p(25) || p(587)) return { name: 'SMTP', info: `${srv ? 'S' : 'C'}: ${line(b)}` };
@@ -120,6 +122,98 @@ function rawDissect(f) {
     return { name: 'HTTP', info: line(head) + (body && type ? `  (${type.trim()})` : '') };
   }
   return { name: 'TCP', info: seg };
+}
+
+// ───────────────────────── ONC RPC（Wireshark 4.2 的 packet-rpc.c、packet-portmap.c、packet-mount.c） ─────────────────────────
+// Wireshark 認 RPC 靠啟發式：呼叫是 msg_type 0、RPC 版本 2、程式是它有解析器的；回應要在同一段對話裡看過那個 xid 的呼叫才認得（沒看到呼叫的回應不當成 RPC）。
+// Protocol 欄是程式的簡稱；Info 是「V版本 程序 Call / Reply」，接著 (Reply In n) / (Call In n)，再來是程式自己加的（GETPORT 的程式與協定、回應的 Port:…、MNT 的路徑）
+const RPC_PROG = { 100000: 'Portmap', 100003: 'NFS', 100005: 'MOUNT', 100021: 'NLM', 100024: 'STAT', 100227: 'NFSACL' };
+const MNT1 = ['NULL', 'MNT', 'DUMP', 'UMNT', 'UMNTALL', 'EXPORT', 'EXPORTALL'], NLM1 = ['NULL', 'TEST', 'LOCK', 'CANCEL', 'UNLOCK', 'GRANTED', 'TEST_MSG', 'LOCK_MSG', 'CANCEL_MSG', 'UNLOCK_MSG', 'GRANTED_MSG', 'TEST_RES', 'LOCK_RES', 'CANCEL_RES', 'UNLOCK_RES', 'GRANTED_RES'];
+const NLM3 = Object.assign([...NLM1], { 20: 'SHARE', 21: 'UNSHARE', 22: 'NM_LOCK', 23: 'FREE_ALL' });
+const RPC_PROC = {
+  '100000/2': ['NULL', 'SET', 'UNSET', 'GETPORT', 'DUMP', 'CALLIT'],
+  '100000/3': ['NULL', 'SET', 'UNSET', 'GETADDR', 'DUMP', 'CALLIT', 'GETTIME', 'UADDR2TADDR', 'TADDR2UADDR'],
+  '100000/4': ['NULL', 'SET', 'UNSET', 'GETADDR', 'DUMP', 'BCAST', 'GETTIME', 'UADDR2TADDR', 'TADDR2UADDR', 'GETVERSADDR', 'INDIRECT', 'GETADDRLIST', 'GETSTAT'],
+  '100005/1': MNT1, '100005/2': [...MNT1, 'PATHCONF'], '100005/3': MNT1.slice(0, 6),
+  '100003/3': ['NULL', 'GETATTR', 'SETATTR', 'LOOKUP', 'ACCESS', 'READLINK', 'READ', 'WRITE', 'CREATE', 'MKDIR', 'SYMLINK', 'MKNOD', 'REMOVE', 'RMDIR', 'RENAME', 'LINK', 'READDIR', 'READDIRPLUS', 'FSSTAT', 'FSINFO', 'PATHCONF', 'COMMIT'],
+  '100003/4': ['NULL', 'COMPOUND'],
+  '100021/1': NLM1, '100021/3': NLM3, '100021/4': NLM3,
+  '100024/1': ['NULL', 'STAT', 'MON', 'UNMON', 'UNMON_ALL', 'SIMU_CRASH', 'NOTIFY'],
+  '100227/3': ['NULL', 'GETACL', 'SETACL'],
+};
+const MNT_ERR = { 1: 'ERR_PERM', 2: 'ERR_NOENT', 5: 'ERR_IO', 13: 'ERR_ACCESS', 20: 'ERR_NOTDIR', 22: 'ERR_INVAL', 63: 'ERR_NAMETOOLONG', 10004: 'ERR_NOTSUPP', 10006: 'ERR_SERVERFAULT' };
+const IPPROTO = { 6: 'TCP', 17: 'UDP' };
+/** 訊框裡的 RPC 訊息（TCP 跳過 record marking）：{ m, call } 或 null */
+function rpcMsg(f) {
+  if (!f.data || f.data.kind !== 'raw' || (f.proto !== 'tcp' && f.proto !== 'udp')) return null;
+  let m = f.data.b;
+  if (f.proto === 'tcp') {
+    if (m.length < 4) return null;
+    const n = u32b(m, 0) & 0x7fffffff;
+    if (n + 4 > m.length || n < 12) return null;
+    m = m.slice(4, 4 + n);
+  }
+  if (m.length < 12) return null;
+  const t = u32b(m, 4);
+  if (t === 0) return m.length >= 40 && u32b(m, 8) === 2 && RPC_PROG[u32b(m, 12)] ? { m, call: true } : null;
+  return t === 1 ? { m, call: false } : null;
+}
+// 每一份擷取：xid 與對話 → 呼叫的訊框；訊框 → 配對的另一半（WeakMap：擷取不會被存檔，這些也不用）
+const RPC_SEEN = new WeakMap(), RPC_LINK = new WeakMap();
+const rpcConv = (f, call) => {
+  const a = f.v6 ? f.src6 : f.src, b = f.v6 ? f.dst6 : f.dst;
+  return call ? `${f.proto}|${a}|${f.sport}|${b}|${f.dport}` : `${f.proto}|${b}|${f.dport}|${a}|${f.sport}`;
+};
+function rpcPair(c, x) {
+  const r = rpcMsg(x);
+  if (!r) return;
+  let seen = RPC_SEEN.get(c);
+  if (!seen) RPC_SEEN.set(c, (seen = new Map()));
+  const key = `${u32b(r.m, 0)}|${rpcConv(x, r.call)}`;
+  const first = seen.get(key);
+  if (r.call) {
+    if (first && first !== x) RPC_LINK.set(x, { retx: first });
+    else seen.set(key, x);
+    return;
+  }
+  if (!first) return;
+  RPC_LINK.set(x, { call: first });
+  const l = RPC_LINK.get(first) || {};
+  if (!l.reply) RPC_LINK.set(first, { ...l, reply: x });
+}
+/** Wireshark 怎麼顯示這個 RPC 的訊框：{ name, info } 或 null（不是 RPC，或是沒看到呼叫的回應） */
+function rpcDissect(f) {
+  const r = rpcMsg(f);
+  if (!r) return null;
+  const m = r.m, ln = RPC_LINK.get(f) || {};
+  const call = r.call ? f : ln.call;
+  if (!call) return null;
+  const cm = r.call ? m : rpcMsg(call).m;
+  const prog = u32b(cm, 12), vers = u32b(cm, 16), proc = u32b(cm, 20), pn = RPC_PROG[prog];
+  const procName = (RPC_PROC[`${prog}/${vers}`] || [])[proc] || `proc-${proc}`;
+  const head = `V${vers} ${procName} ${r.call ? 'Call' : 'Reply'}`;
+  // 呼叫的參數從認證、驗證之後開始
+  const credLen = u32b(cm, 28), args = 32 + credLen + ((4 - (credLen % 4)) % 4) + 4, verfLen = u32b(cm, args);
+  const a = args + 4 + verfLen + ((4 - (verfLen % 4)) % 4);
+  let extra = '';
+  if (r.call) {
+    if (prog === 100000 && vers === 2 && proc === 3 && cm.length >= a + 16) {
+      const p2 = u32b(cm, a), v2 = u32b(cm, a + 4), pr = u32b(cm, a + 8);
+      extra = ` ${RPC_PROG[p2] || 'Unknown'}(${p2}) V:${v2} ${IPPROTO[pr] || pr}`;
+    } else if (prog === 100005 && (proc === 1 || proc === 3 || (vers === 2 && proc === 7)) && cm.length >= a + 4) {
+      const n = u32b(cm, a);
+      extra = ` ${cm.slice(a + 4, a + 4 + n)}`;
+    }
+    const pre = ln.retx ? `[RPC retransmission of #${ln.retx.no}]` : '';
+    return { name: pn, info: `${pre}${head}${ln.reply ? ` (Reply In ${ln.reply.no})` : ''}${extra}` };
+  }
+  // 回應：被接受而且成功的才交給程式自己的解析器
+  const vl = u32b(m, 16), st = u32b(m, 8) === 0 ? u32b(m, 20 + vl + ((4 - (vl % 4)) % 4)) : -1, body = 24 + vl + ((4 - (vl % 4)) % 4);
+  if (st === 0) {
+    if (prog === 100000 && vers === 2 && proc === 3 && m.length >= body + 4) { const port = u32b(m, body); extra = port ? ` Port:${port}` : ' PROGRAM_NOT_AVAILABLE'; }
+    else if (prog === 100005 && proc === 1 && m.length >= body + 4) { const s = u32b(m, body); if (s) extra = ` Error:${MNT_ERR[s] || s}`; }
+  }
+  return { name: pn, info: `${head} (Call In ${call.no})${extra}` };
 }
 
 // ───────────────────────── UDP 的真的內容（nmap 的探測與伺服器的回應） ─────────────────────────
@@ -187,7 +281,6 @@ function snmpRawInfo(b) {
 const NTP_MODE = ['reserved', 'symmetric active', 'symmetric passive', 'client', 'server', 'broadcast', 'reserved for NTP control message', 'reserved for private use'];
 const TFTP_OP = { 1: 'Read Request', 2: 'Write Request', 3: 'Data Packet', 4: 'Acknowledgement', 5: 'Error Code', 6: 'Option Acknowledgement' };
 const TFTP_ERR = { 0: 'Not defined', 1: 'File not found', 2: 'Access violation', 3: 'Disk full or allocation exceeded', 4: 'Illegal TFTP Operation', 5: 'Unknown transfer ID', 6: 'File already exists', 7: 'No such user', 8: 'Option negotiation failed' };
-const RPC_ACCEPT = { 0: 'RPC executed successfully', 1: 'remote can\'t support program', 2: 'remote can\'t support version', 3: 'program can\'t support procedure', 4: 'remote can\'t decode params' };
 /** NetBIOS 名稱（第一層編碼：每個位元組拆成兩個 'A' + 半個位元組） */
 function nbName(b, i) {
   const l = b.charCodeAt(i) & 255;
@@ -225,12 +318,8 @@ function udpRaw(f) {
     const nm = nbName(b, 12), t = u16b(b, 12 + 34);
     return { name: 'NBNS', info: `${op === 0 ? 'Name query' : 'Unknown operation'} ${t === 0x21 ? 'NBSTAT' : 'NB'} ${nm}` };
   }
-  if ((p(111) || p(2049)) && b.length >= 24) {
-    const call = u32b(b, 4) === 0;
-    if (call) { const prog = u32b(b, 12), vers = u32b(b, 16), proc = u32b(b, 20); return { name: prog === 100000 ? 'Portmap' : prog === 100003 ? 'NFS' : 'RPC', info: `V${vers} ${proc === 0 ? 'NULL' : 'proc-' + proc} Call` }; }
-    const st = u32b(b, 8) === 0 ? u32b(b, 20) : -1;
-    return { name: 'RPC', info: `Reply${st >= 0 ? ' (' + (RPC_ACCEPT[st] || 'accept_stat ' + st) + ')' : ' (denied)'}` };
-  }
+  const rpc = rpcDissect(f);
+  if (rpc) return rpc;
   if (p(5060) && /^(SIP\/2\.0 \d{3}|[A-Z]+ \S+ SIP\/2\.0)/.test(b)) {
     const line = b.split('\r\n')[0], cseq = (b.match(/\r\nCSeq:\s*\d+\s+(\S+)/i) || [])[1];
     return { name: 'SIP', info: /^SIP\//.test(line) ? `Status: ${line.slice(8)}${cseq ? ' (' + cseq + ')' : ''}` : `Request: ${line.replace(/ SIP\/2\.0$/, '')}` };
@@ -568,6 +657,7 @@ function keep(state, c, devId, f, how, at, port, max) {
   if (c.tap && (c.lastT == null || t > c.lastT)) c.lastT = t;
   const x = { ...f, no: c.seq, t, clk: c.t0 + t, how: how || (own || isMulti(f.dmac) ? '' : 'promisc'), len: frameLen(f), ...(port != null ? { port } : {}) };
   c.frames.push(x);
+  rpcPair(c, x);
   // DNS 的答案是查完才知道的（engine/sim/resolve.js）：記下這個訊框，補上答案的時候長度跟著改
   if (f.dns && f.dns.refs) f.dns.refs.push(x);
   // 事後補上的訊框比已經記下來的早：照時間排回去，編號跟著重排

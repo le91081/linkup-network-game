@@ -7542,10 +7542,19 @@ console.log('\nAI 資料中心：儲存節點、NFS 掛載、checkpoint 的寫�
       && /^10\.10\.0\.50:\/export\/ckpt on \/ckpt type nfs4 \(rw,relatime,vers=4\.2,.*,clientaddr=10\.10\.0\.11,local_lock=none,addr=10\.10\.0\.50\)$/m.test(mnt) && /10\.10\.0\.11 是 eth0 的位址/.test(mnt)
       && /^10\.10\.0\.50:\/export\/ckpt {2}\/ckpt {2}nfs {2}defaults,_netdev {2}0 {2}0$/m.test(sh('gpu1', 'cat /etc/fstab')) && /^\/ckpt from 10\.10\.0\.50:\/export\/ckpt\n Flags:\trw,.*clientaddr=10\.10\.0\.11/.test(sh('gpu1', 'nfsstat -m')),
       'df -h、mount（clientaddr 是自己用哪個位址去連）、cat /etc/fstab、nfsstat -m');
-    ok(/^Export list for 10\.30\.0\.5:\n\/export\/ckpt \*\n\/export\/datasets \*$/.test(sh('gpu1', 'showmount -e 10.30.0.5')) && /clnt_create: RPC: Unable to receive/.test(sh('gpu1', 'showmount -e 10.30.0.99')) && /用法/.test(sh('gpu1', 'showmount'))
+    // showmount（ui/term-rpc.js）：真的問 rpcbind 與 mountd
+    const { showmountRun } = await import('../src/ui/term-rpc.js');
+    const smt = async (line) => {
+      const o = [];
+      const code = await showmountRun(line.split(' '), { state: () => s, devId: 'gpu1', root: false, pid: 4321, host: 'gpu1', msNow: () => Date.UTC(2026, 0, 5) + (s.clock || 0) * 1000,
+        resolve: () => [], sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; }, out: (l) => o.push(l), err: (l) => o.push('E:' + l), hint: () => {} });
+      return o.join('\n') + '\n' + code;
+    };
+    ok((await smt('showmount -e 10.30.0.5')) === 'Export list for 10.30.0.5:\n/export/ckpt     *\n/export/datasets *\n0' && (await smt('showmount -e 10.30.0.99')) === 'E:clnt_create: RPC: Unable to receive\n1'
+      && (await smt('showmount -e 10.30.0.12')) === 'E:clnt_create: RPC: Program not registered\n1' && sh('gpu1', 'showmount -e 10.30.0.5') === null
       && /10485760000 bytes \(10 GB, 9\.8 GiB\) copied, 16\.\d+ s, 641 MB\/s\n.*大約是 5\.1 Gbps：400 GB 的 checkpoint 要 10 分 24 秒/.test(sh('gpu1', 'dd if=/dev/zero of=/ckpt/test bs=1M count=10000 oflag=direct')) && /No such file or directory/.test(sh('gpu1', 'dd if=/dev/zero of=/tmp/x bs=1M count=10'))
       && sh('gpu1', 'ls') === null,
-      'showmount -e 列出匯出的目錄；dd 量到的就是 checkpoint 現在的速率');
+      'showmount -e 列出匯出的目錄（問不到 MAC 是 Unable to receive、GPU 節點沒有 mountd）；dd 量到的就是 checkpoint 現在的速率');
   }
   {
     // 重新掛載：錯誤訊息與成功
@@ -17020,7 +17029,9 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
       && b.out.includes('53/udp  open   domain  ISC BIND 9.18.39-0ubuntu0.24.04.9 (Ubuntu Linux)') && b.out.includes('123/udp closed ntp')
       && c1.includes('DNS Standard query 0x0006 TXT version.bind') && c1.includes('DNS Server status request 0x0000')
       && c1.includes('DNS Standard query response 0x0006 TXT version.bind TXT') && c1.includes('DNS Server status request response 0x0000 Not implemented')
-      && J(captureOf(s1, 'dns').frames.filter((f) => infoOf(f) === 'Destination unreachable (Port unreachable)').map((f) => f.src === parseIp('192.168.10.51'))) === J([true, true, false, false]),
+      // nmap 會打亂埠的順序（53、123 誰先送不一定）：掃描的那台回的 Port Unreachable 各跟在一個 DNS 的回應後面，另外兩個是 DNS 伺服器回的（NTP）
+      && (() => { const fr = captureOf(s1, 'dns').frames, unr = fr.map((f, k) => [f, k]).filter(([f]) => infoOf(f) === 'Destination unreachable (Port unreachable)'), mine = unr.filter(([f]) => f.src === parseIp('192.168.10.51'));
+        return unr.length === 4 && mine.length === 2 && mine.every(([, k]) => /^Standard query response|^Server status request response/.test(infoOf(fr[k - 1]))); })(),
     '-sU 照 payload.cc 送 nmap-service-probes 裡 53 埠的兩個內容（version.bind、Server status）；named 兩個都回，掃描的那台沒有這個 socket 回 Port Unreachable（123 埠的兩個 NTP 內容則是 DNS 伺服器回）；收到的回應先比對（EarlySvcResponse），BIND 不用再送探測');
     const s2 = lvl('l19', true);
     const p2 = await nmap(s2, 'adm', 'sudo -sU -p 161 -n --packet-trace 10.0.99.2');
@@ -17068,6 +17079,121 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
     ok(a.srtt === 160 && a.rttvar === 5000 && a.timeout === 100000 && to.srtt === 160 + (240 >> 3) && to.rttvar === 5000 + ((240 - 5000) >> 2) && to.timeout === 100000
       && (() => { const x = newTo(1000); adjustTo(x, 3000000, P); return x.timeout === 10000000; })(),
     'adjust_timeouts2：第一個樣本 rttvar 至少 5 毫秒、timeout = srtt + 4·rttvar，夾在 --min-rtt-timeout 與 --max-rtt-timeout 之間');
+  }
+}
+console.log('\nrpcinfo（rpcbind 1.2.6）與 showmount（nfs-utils 2.6.4）：ui/term-rpc.js、engine/oncrpc.js，libtirpc 1.3.4 的用戶端送真的 ONC RPC');
+{
+  const { rpcinfoRun, showmountRun, clntSperror, clntSpcreateerror } = await import('../src/ui/term-rpc.js');
+  const { rpcbLists } = await import('../src/engine/oncrpc.js');
+  const { setCapture, captureOf, protoName, infoOf } = await import('../src/engine/wire.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify;
+  const lvl = (id) => { const s = LEVELS.find((l) => l.id === id).setup(); settle(s); return s; };
+  // 一次 rpcinfo / showmount：sudo 開頭是 root；o.names 是 getaddrinfo 查得到的名稱
+  const run = async (s, from, line, o = {}) => {
+    const out = [], err = [], hints = [], words = line.split(' ').filter(Boolean), sudo = words[0] === 'sudo', argv = sudo ? words.slice(1) : words, t0 = s.clock || 0;
+    const code = await (argv[0] === 'showmount' ? showmountRun : rpcinfoRun)(argv, { state: () => s, devId: from, root: sudo, pid: o.pid ?? 4321, host: o.host || from,
+      msNow: () => Date.UTC(2026, 0, 5) + (s.clock || 0) * 1000, resolve: (n) => (o.names && o.names[n] ? [{ v: 4, n: parseIp(o.names[n]) >>> 0 }] : []),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; }, out: (l) => out.push(l), err: (l) => err.push(l), hint: (t) => hints.push(t) });
+    return { code, out, err, hints, secs: (s.clock || 0) - t0 };
+  };
+  const rpcInfos = (s, dev) => captureOf(s, dev).frames.map((f) => `${protoName(f)} ${infoOf(f)}`).filter((x) => /^(Portmap|MOUNT|NFS|STAT|NLM) /.test(x));
+  ok(clntSperror({ stat: 4, errno: 'Connection refused' }, 'rpcinfo') === 'rpcinfo: RPC: Unable to receive; errno = Connection refused'
+    && clntSperror({ stat: 9, low: 1, high: 3 }, 'rpcinfo') === 'rpcinfo: RPC: Program/version mismatch; low version = 1, high version = 3'
+    && clntSperror({ stat: 7, why: 5 }, 'x') === 'x: RPC: Authentication error; why = Client credential too weak' && clntSperror({ stat: 5 }, 'rpc mount export') === 'rpc mount export: RPC: Timed out'
+    && clntSpcreateerror({ stat: 14, sub: { stat: 4, en: 111, errno: 'Connection refused' } }, 'clnt_create') === 'clnt_create: RPC: Port mapper failure - Unable to receive: errno 111 (Connection refused)'
+    && clntSpcreateerror({ stat: 12, errno: 'No route to host' }, 'h') === 'h: RPC: Remote system error - No route to host' && clntSpcreateerror({ stat: 4 }, 'clnt_create') === 'clnt_create: RPC: Unable to receive'
+    && clntSpcreateerror({ stat: 15 }, 'clnt_create') === 'clnt_create: RPC: Program not registered',
+  'clnt_perror.c：clnt_sperror 加 errno / 版本範圍 / why，clnt_spcreateerror 只有 Port mapper failure 與 Remote system error 加原因');
+  {
+    // 本機：走 /run/rpcbind.sock，沒有封包
+    const s = lvl('l200'), a = await run(s, 'stor', 'rpcinfo'), b = await run(s, 'stor', 'rpcinfo -s'), c = await run(s, 'gpu1', 'rpcinfo -p'), d = await run(s, 'gpu1', 'rpcinfo');
+    ok(a.code === 0 && J(a.out.slice(0, 4)) === J(['   program version netid     address                service    owner', '    100000    4    tcp6      ::.0.111               portmapper superuser',
+      '    100000    3    tcp6      ::.0.111               portmapper superuser', '    100000    4    udp6      ::.0.111               portmapper superuser'])
+      && a.out[12] === '    100000    3    local     /run/rpcbind.sock      portmapper superuser' && a.out.length === 47 && a.out.filter((l) => / mountd +superuser$/.test(l)).length === 12
+      && a.out.filter((l) => /^ +100024 +1 +\S+ +\S+ +status +\d+$/.test(l)).length === 4 && a.out.some((l) => l === '    100003    3    tcp       0.0.0.0.8.1            nfs        superuser'),
+    'rpcinfo（不給主機）：rpcbind 自己的 12 筆在最前面（tcp6、udp6、tcp、udp、local），mountd 每個版本四個 netid、statd 的 owner 是它的 uid、nfsd 在 2049（0.0.0.0.8.1）');
+    ok(J(b.out.slice(0, 3)) === J(['   program version(s) netid(s)                         service     owner', '    100000  2,3,4     local,udp,tcp,udp6,tcp6          portmapper  superuser',
+      '    100005  3,2,1     tcp6,udp6,tcp,udp                mountd      superuser']) && b.out.includes('    100003  4,3       tcp,tcp6                         nfs         superuser'),
+    'rpcinfo -s：版本與 netid 都是插在最前面（2,3,4、local,udp,tcp,udp6,tcp6）');
+    ok(J(c.out) === J(['   program vers proto   port  service', '    100000    4   tcp    111  portmapper', '    100000    3   tcp    111  portmapper', '    100000    2   tcp    111  portmapper',
+      '    100000    4   udp    111  portmapper', '    100000    3   udp    111  portmapper', '    100000    2   udp    111  portmapper']) && d.out.length === 13,
+    'NFS 的用戶端（GPU 節點）：nfs-common 帶的 rpcbind 只有自己的登記');
+  }
+  {
+    const s = lvl('l200'), L = rpcbLists(s.devices.stor);
+    setCapture(s, 'gpu1', true);
+    const m3 = L.pml.find((e) => e.prog === 100005 && e.vers === 3 && e.prot === 6).port;
+    const p = await run(s, 'gpu1', 'rpcinfo -p 10.30.0.5'), x = rpcInfos(s, 'gpu1');
+    ok(p.code === 0 && p.out.length === 24 && p.out.includes(`    100005    3   tcp  ${String(m3).padStart(5)}  mountd`) && p.out.includes('    100003    3   tcp   2049  nfs')
+      && J(x) === J(['Portmap V4 GETADDR Call (Reply In 7)', 'Portmap V4 GETADDR Reply (Call In 6)', 'Portmap V2 DUMP Call (Reply In 15)', 'Portmap V2 DUMP Reply (Call In 14)']),
+    'rpcinfo -p 主機：先用 GETADDR（版本 4）問 portmapper 版本 2 在哪，那條 TCP 關掉，再開一條問 DUMP');
+    const sh = await run(s, 'gpu1', 'showmount -e 10.30.0.5');
+    ok(J(sh.out) === J(['Export list for 10.30.0.5:', '/export/ckpt     *', '/export/datasets *']) && J(rpcInfos(s, 'gpu1').slice(4)) === J(['Portmap V4 GETADDR Call (Reply In 23)', 'Portmap V4 GETADDR Reply (Call In 22)', 'MOUNT V3 EXPORT Call (Reply In 31)', 'MOUNT V3 EXPORT Reply (Call In 30)'])
+      && captureOf(s, 'gpu1').frames.some((f) => f.proto === 'tcp' && f.dport === m3 && !f.ack && !f.reply),
+    'showmount -e：GETADDR 問 mountd 版本 3 的 TCP 埠，再連過去問 EXPORT（目錄照最長的那個對齊，%-*s）');
+    const t = await run(s, 'gpu1', 'rpcinfo -t 10.30.0.5 mountd'), u = await run(s, 'gpu1', 'rpcinfo -u 10.30.0.5 nfs 3'), v = await run(s, 'gpu1', 'rpcinfo -u 10.30.0.5 mountd 7');
+    ok(J(t.out) === J(['program 100005 version 1 ready and waiting', 'program 100005 version 2 ready and waiting', 'program 100005 version 3 ready and waiting'])
+      && u.code === 1 && J(u.err) === J(['10.30.0.5: RPC: Program not registered']) && /只登記了 tcp（Ubuntu 24\.04 的 nfsd 預設不開 UDP/.test(u.hints[0])
+      && v.code === 1 && J(v.err) === J(['rpcinfo: RPC: Program/version mismatch; low version = 1, high version = 3']) && J(v.out) === J(['program 100005 version 7 is not available']),
+    'rpcinfo -t / -u：沒給版本先呼叫版本 0 拿到範圍再一個一個 ping；nfsd 沒有登記 UDP；版本不對是 Program/version mismatch');
+    const l = await run(s, 'gpu1', 'rpcinfo -l 10.30.0.5 100005 3'), g = await run(s, 'gpu1', 'rpcinfo -s 10.30.0.5');
+    ok(l.out[0] === '   program vers  tp_family/name/class    address\t\t  service' && l.out[2] === `    100005  3    inet/tcp/cots_ord       10.30.0.5.${m3 >> 8}.${m3 & 255}`.padEnd(66) + 'mountd       '
+      && g.out.length === 7 && g.out[1] === '    100000  2,3,4     local,udp,tcp,udp6,tcp6          portmapper  superuser',
+    'rpcinfo -l：GETADDRLIST 回的位址是伺服器那個介面的（mergeaddr）；rpcinfo -s 主機是 DUMP 版本 3');
+  }
+  {
+    // root：每個 socket 都 bindresvport（600 + pid % 424 起，static 的計數器往後走）
+    const s = lvl('l200');
+    setCapture(s, 'gpu1', true);
+    await run(s, 'gpu1', 'sudo showmount -e 10.30.0.5', { pid: 4321 });
+    await run(s, 'gpu1', 'showmount -e 10.30.0.5');
+    const syn = captureOf(s, 'gpu1').frames.filter((f) => f.proto === 'tcp' && !f.ack && !f.reply && !f.data && !f.fin && !f.rst).map((f) => f.sport);
+    ok(J(syn.slice(0, 2)) === J([681, 682]) && syn[2] >= 32768 && syn[3] >= 32768, 'sudo：保留埠 681、682（600 + 4321 % 424 起）；一般帳號綁不到（EACCES），用臨時埠');
+  }
+  {
+    // 連不上的各種樣子
+    const s = lvl('l200');
+    const a = await run(s, 'gpu1', 'showmount -e 10.10.0.20'), b = await run(s, 'gpu1', 'rpcinfo 10.10.0.20'), c = await run(s, 'gpu1', 'rpcinfo -p 10.10.0.20');
+    ok(J(a.err) === J(['clnt_create: RPC: Unable to receive']) && /TCP 111 被拒絕.*改用 UDP 再試一次.*ICMP Port Unreachable/.test(a.hints[0])
+      && J(b.err) === J(["rpcinfo: can't contact rpcbind: : RPC: Unable to receive; errno = Connection refused"]) && J(c.err) === J(['10.10.0.20: RPC: Remote system error - Connection refused']) && c.code === 1,
+    '沒有 rpcbind 的主機：showmount 的 TCP 被拒、改 UDP 收到 Port Unreachable；rpcinfo 的 DUMP 走到 UDP 才失敗（兩個冒號是 rpcinfo.c 自己的）；-p 是 connect 被拒');
+    const d = await run(s, 'gpu1', 'showmount -e 10.30.0.99'), e = await run(s, 'gpu1', 'showmount -e 10.30.0.12'), f = await run(s, 'gpu1', 'showmount -e nosuch');
+    ok(J(d.err) === J(['clnt_create: RPC: Unable to receive']) && d.secs === 6 && J(e.err) === J(['clnt_create: RPC: Program not registered']) && /GPU-2 不是 NFS 伺服器/.test(e.hints[0])
+      && J(f.err) === J(['clnt_create: RPC: Unknown host']),
+    '問不到 MAC：TCP 與 UDP 各等 3 秒（EHOSTUNREACH）；用戶端只有 rpcbind，問 mountd 是 Program not registered；解析不出來是 Unknown host');
+    setCapture(s, 'gpu1', true);
+    const g = await run(s, 'gpu1', 'showmount -e 172.16.9.9'), x = rpcInfos(s, 'gpu1');
+    ok(J(g.err) === J(['clnt_create: RPC: Timed out']) && g.secs === 187 && x.length === 4 && x[0] === 'Portmap V4 GETADDR Call' && /^Portmap \[RPC retransmission of #\d+\]V4 GETADDR Call$/.test(x[3])
+      && J(captureOf(s, 'gpu1').frames.filter((f) => f.proto === 'udp').map((f) => Math.round(f.t - captureOf(s, 'gpu1').frames[0].t))) === J([127, 142, 157, 172]),
+    '什麼都沒回：TCP 的 SYN 等到 127 秒（ETIMEDOUT），UDP 的 GETADDR 用同一個 xid 每 15 秒重送，60 秒到了是 Timed out');
+  }
+  {
+    // rpcinfo -d：只有 root 或登記的那個帳號；拿掉之後 rpcbind 就找不到它，程式本身還在聽
+    const s = lvl('l200');
+    const a = await run(s, 'stor', 'rpcinfo -d mountd 3'), b = await run(s, 'stor', 'sudo rpcinfo -d mountd 3'), c = await run(s, 'stor', 'rpcinfo -p');
+    const d = await run(s, 'gpu1', 'showmount -e 10.30.0.5');
+    ok(a.code === 1 && J(a.err) === J(['rpcinfo: Could not delete registration for prog mountd version 3']) && b.code === 0 && !b.out.length
+      && !c.out.some((l) => /^ +100005 +3 /.test(l)) && c.out.filter((l) => /^ +100005 /.test(l)).length === 4 && d.code === 0 && d.out.length === 3,
+    'sudo rpcinfo -d mountd 3：版本 3 的登記沒了，showmount 的 GETADDR 拿到版本 2 的埠（任何版本都算），mountd 照樣回 EXPORT');
+    await run(s, 'stor', 'sudo rpcinfo -d mountd 1'); await run(s, 'stor', 'sudo rpcinfo -d mountd 2');
+    const e = await run(s, 'gpu1', 'showmount -e 10.30.0.5');
+    ok(J(e.err) === J(['clnt_create: RPC: Program not registered']), '三個版本都拿掉：Program not registered');
+  }
+  {
+    const s = lvl('l200');
+    const a = await run(s, 'gpu1', 'rpcinfo -x'), b = await run(s, 'gpu1', 'rpcinfo -t 10.30.0.5 foo'), c = await run(s, 'gpu1', 'rpcinfo -t 10.30.0.5 mountd x'), d = await run(s, 'gpu1', 'rpcinfo -p -s');
+    const e = await run(s, 'gpu1', 'rpcinfo -b 100000 2'), f = await run(s, 'gpu1', 'showmount -a -e'), g = await run(s, 'gpu1', 'showmount a b'), h = await run(s, 'gpu1', 'showmount -v');
+    const i = await run(s, 'gpu1', 'showmount --exp --no-h 10.30.0.5'), j = await run(s, 'gpu1', 'showmount -x');
+    ok(a.code === 1 && a.err[0] === "rpcinfo: invalid option -- 'x'" && a.err[1] === 'Usage: rpcinfo [-m | -s] [host]' && a.err.length === 9 && J(b.err) === J(['rpcinfo: foo is unknown service'])
+      && J(c.err) === J(['rpcinfo: x is illegal version number']) && d.err.length === 8 && e.code === 1 && /沒有做 rpcinfo -b/.test(e.hints[0])
+      && J(f.err) === J(['showmount: only one of -a, -d or -e is allowed']) && J(g.err) === J(['showmount: only one hostname is allowed']) && J(h.out) === J(['showmount for 2.6.4'])
+      && J(i.out) === J(['/export/ckpt     *', '/export/datasets *']) && j.code === 1 && J(j.err) === J(["showmount: invalid option -- 'x'", 'Usage: showmount [-adehv]', '       [--all] [--directories] [--exports]', '       [--no-headers] [--help] [--version] [host]']),
+    '選項：getopt 的錯誤、兩個功能是 usage、名稱查 /etc/rpc、版本要是數字；showmount 的 -v、--no-headers、長選項可以縮寫');
+    const k = await run(s, 'stor', 'showmount -e', { host: 'storage', names: { storage: '127.0.1.1' } }), m = await run(s, 'stor', 'showmount', { host: 'storage', names: { storage: '127.0.1.1' } });
+    const n = await run(s, 'gpu1', 'showmount -e', { host: 'gpu1', names: { gpu1: '127.0.1.1' } });
+    ok(J(k.out) === J(['Export list for storage:', '/export/ckpt     *', '/export/datasets *']) && J(m.out) === J(['Hosts on storage:']) && /NFSv4/.test(m.hints[0]) && J(n.err) === J(['clnt_create: RPC: Program not registered']),
+    '不給主機是 gethostname（/etc/hosts 的 127.0.1.1，走 lo）；用戶端用 NFSv4 掛，mountd 的掛載紀錄是空的');
   }
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
