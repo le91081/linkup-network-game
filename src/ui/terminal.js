@@ -29,7 +29,11 @@ import { nftMain, NFTABLES_CONF } from './term-nft.js';
 import { ufwMain, isUfwPath, ufwFile, ufwPortOpen } from './term-ufw.js';
 import { hostSockets } from '../engine/hostsock.js';
 import { ssRun } from './term-ss.js';
-import { allocPid, daemonsOf } from '../engine/procs.js';
+import { lsofRun } from './term-lsof.js';
+import { nmapRun } from './term-nmap.js';
+import { procFiles, nodeOf, mountsOf } from '../engine/procfd.js';
+import { homeFiles } from '../engine/hostxfer.js';
+import { allocPid, daemonsOf, hostProcs, loginOf } from '../engine/procs.js';
 import { loadAvg, loadText, meminfoLines, memInfo, procTable } from '../engine/proctab.js';
 import { psCmd } from './term-ps.js';
 import { PROCPS_PROGS, procpsRun } from './term-procps.js';
@@ -639,7 +643,9 @@ export function buildTerminal(ctx, body) {
   let csSeq = 0, csLast = null;
   /** $RANDOM：每次取值都是新的 0 到 32767（bash 的 15 位元亂數） */
   const rand15 = () => String(Math.floor(Math.random() * 32768));
-  const shVars = () => ({ ...bashOf().vars, ...csVars, PWD: pwd(), '?': (app.lastStatus || {})[dev.id] || 0, RANDOM: rand15() });
+  // $$ 是登入的 bash 的 pid、PPID 是 login 的（agetty exec 成 login，pid 不變）：和 ps、lsof 看到的一樣
+  const shPids = () => { const b = loginOf(st(), dev).bash, lg = hostProcs(dev, { user: USER, sync: !(dev.clock && dev.clock.sync === false), docker: !!dev.docker }).list.find((p) => p.key === 'login'); return { $: b, PPID: lg ? lg.pid : 1 }; };
+  const shVars = () => ({ ...shPids(), ...bashOf().vars, ...csVars, PWD: pwd(), '?': (app.lastStatus || {})[dev.id] || 0, RANDOM: rand15() });
   /** type / which / command / hash 看到的這台電腦（ui/term-type.js）：別名、PATH、hash 表、裝了哪些程式；over 是指令前面的 X=1 */
   const typeCtx = (over) => ({
     alias: bashOf().alias || {}, vars: { ...shVars(), ...(over || {}) }, sh: bashOf(), cwd: pwd(), home: `/home/${USER}`,
@@ -1531,6 +1537,10 @@ export function buildTerminal(ctx, body) {
     else if (isNfsLine(c, args)) nfsCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     // ss（iproute2 6.1.0：ui/term-ss.js）
     else if (c === 'ss') ssCmd(sudo, line);
+    // lsof 4.95.0（ui/term-lsof.js）：每個程式開著的檔案是 engine/procfd.js 組的（程式表與 ps、socket 與 ss 同一份）
+    else if (c === 'lsof' || c === '/usr/bin/lsof' || c === '/bin/lsof') { if ((await lsofCmd(sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
+    // nmap 7.94SVN（ui/term-nmap.js）：真的封包，照 nmap 的掃描引擎在模擬時鐘上送
+    else if (c === 'nmap' || c === '/usr/bin/nmap' || c === '/bin/nmap') { if ((await nmapCmd(sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
     // iptables 1.8.10（nf_tables）的那一家：iptables、ip6tables、iptables-save、iptables-restore …（ui/term-iptables.js）
     else if (IPT_PROGS.has(c.replace(/^.*\//, '')) && (!c.includes('/') || /^(\/usr)?\/sbin\/[^/]+$/.test(c))) iptCmd(sudo, line);
     // nftables 1.0.9 的 nft（ui/term-nft.js）
@@ -2529,6 +2539,138 @@ export function buildTerminal(ctx, body) {
     ssAfter(sudo, words, name, resolve, readF, line);
   }
   /**
+   * lsof：bash fork 出 lsof（管線的話每一段各一個 pid），lsof 再 fork 一個子程式替它做 stat / readlink（只查網路的時候不 fork）。
+   * 名稱（lsof /var/log/syslog、+D 目錄）照模擬裡有的檔案找：家目錄與 /tmp 是模擬的檔案，其他的是有程式開著的那些與常見的目錄
+   */
+  async function lsofCmd(sudo, line, env) {
+    const words = shellWords(line, shVars()).slice(sudo ? 1 : 0);
+    const run = cmdRun(sudo, line), home = `/home/${USER}`, cwd = pwd(), mounts = mountsOf(dev);
+    const acct = accounts({ user: USER, docker: !!dev.docker, dev });
+    const { name, resolve } = hostNames();
+    const zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(dev);
+    let child = null, known = null;
+    const gather = (o = {}) => {
+      if (o.child && child == null) child = allocPid(st(), dev.id, 1);
+      return procFiles(st(), dev, { user: USER, cmd: run, cwd, lsof: run.pid, child: o.child ? child : null, piped: piped() });
+    };
+    // 有程式開著的檔案與它們上面的目錄（名稱、+D 用）
+    const knownPaths = () => {
+      if (known) return known;
+      known = new Set(['/', '/etc', '/tmp', '/home', home, '/usr', '/usr/bin', '/usr/sbin', '/usr/lib', '/var', '/var/log', '/var/lib', '/var/cache', '/dev', '/proc', '/sys', '/run', '/boot', '/opt', '/srv', '/mnt', '/media', '/snap', '/root',
+        '/dev/null', '/dev/zero', '/dev/random', '/dev/urandom', '/dev/tty', '/dev/console', '/dev/ptmx', '/dev/kmsg', '/dev/tty1', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/hostname', '/etc/resolv.conf', '/etc/os-release', '/etc/services', '/etc/fstab']);
+      for (const pr of gather().procs) for (const f of pr.files) if (f.path && f.path.startsWith('/')) for (let p = f.path; p && p !== '/'; p = p.slice(0, p.lastIndexOf('/'))) known.add(p);
+      if (sudo) known.add('/dev/pts/0');
+      return known;
+    };
+    const inHome = (p) => p === home || p.startsWith(home + '/') || p === '/tmp' || p.startsWith('/tmp/');
+    const stat = (p) => {
+      let isDir;
+      if (inHome(p)) {
+        const k = xfer.statKind(p);
+        if (!k) return { ok: false, err: 'No such file or directory' };
+        isDir = k.type === 'd';
+      } else {
+        const ks = knownPaths();
+        if (!ks.has(p)) return { ok: false, err: 'No such file or directory' };
+        isDir = [...ks].some((x) => x.startsWith(p === '/' ? '/' : p + '/') && x !== p) || ['/root', '/opt', '/srv', '/mnt', '/media', '/snap', '/var/cache'].includes(p);
+      }
+      // 一般帳號進不去 /root（700）：stat 底下的東西是 Permission denied
+      if (!sudo && p.startsWith('/root/')) return { ok: false, err: 'Permission denied' };
+      const n = nodeOf(dev, p, mounts);
+      return { ok: true, dir: isDir, dev: n.dev, ino: n.ino, chr: !!n.rdev, rdev: n.rdev };
+    };
+    const list = (dir, deep) => {
+      const pre = dir === '/' ? '/' : dir + '/', out = [];
+      const all = new Set([...knownPaths()].filter((x) => x.startsWith(pre)));
+      for (const k of Object.keys(homeFiles(dev))) { const abs = k.startsWith('/') ? k : `${home}/${k}`; if (abs.startsWith(pre)) all.add(abs); }
+      for (const x of [...all].sort()) if (deep || !x.slice(pre.length).includes('/')) out.push(x);
+      return out;
+    };
+    const ctx = {
+      euid: sudo ? 0 : 1000, user: USER, cwd, mounts, gather, pwName: (u) => acct.name(u), uidOf: (n) => acct.uidOf(n), name, resolve: (h) => resolve(h) || [], stat, list,
+      strftime: (f) => strftime(f, deviceTime(st(), dev).ms, zone),
+    };
+    const r = lsofRun(words, ctx);
+    for (const l of r.err) print(l, 'bad stderr');
+    for (const t of r.hints || []) print('  ↳ ' + t, 'hint');
+    // stdout 與 stderr 照寫出來的順序（沒有 passwd 的 UID 的警告夾在那一行前面）
+    const emit = (ls) => { for (const l of ls) if (typeof l === 'string') print(l, 'pre stdout'); else print(l.err, 'bad stderr'); };
+    emit(r.out);
+    if (!sudo && !r.rep && r.code !== 0 && /(^|\s)-[a-zA-Z]*i/.test(words.slice(1).join(' ')) && !r.out.length && !r.err.length && !app.lsofRootTold) {
+      app.lsofRootTold = true;
+      print('  ↳ 一般帳號的 lsof 只看得到自己的程式開的 socket：root 與其他帳號的（sshd、nginx、systemd-resolved）讀不到 /proc/PID/fd，所以不列出來。全部的要 sudo lsof -i', 'hint');
+    }
+    if (!r.rep) { setCode(r.code); return null; }
+    // -r / +r：印一次、印分隔線、等 t 秒（模擬時鐘）再找一次；+r 是找不到任何檔案就停，c<N> 是 N 次就停
+    const rp = r.rep;
+    let n = r.n, k = 1;
+    if (app.paused && !piped()) print(`  ↳ 模擬時間暫停中：按上方的繼續，lsof 才會每 ${rp.t} 秒再找一次`, 'hint');
+    for (;;) {
+      if (rp.plus && !n) break;
+      print(rp.marker(), 'pre stdout');
+      if ((await sleepSim(rp.t)).aborted) return 'aborted';
+      if (rp.count && k >= rp.count) break;
+      known = null;
+      const nx = r.again();
+      for (const l of nx.err) print(l, 'bad stderr');
+      emit(nx.out);
+      n = nx.n; k += 1;
+    }
+    const f = r.finish();
+    for (const l of f.out) print(l, 'pre stdout');
+    setCode(f.code);
+    return null;
+  }
+  /**
+   * nmap 7.94SVN（ui/term-nmap.js）：探測是真的封包，照 nmap 的掃描引擎在模擬時鐘上一個一個送（時間暫停的時候掃描也停著）。
+   * 名稱解析是 getaddrinfo（/etc/hosts、systemd-resolved）；反查是 nmap 自己的 DNS 用戶端：讀 /etc/resolv.conf（這裡是 systemd-resolved 的 uplink 模式，
+   * 列的是上游的伺服器）直接問它們，所以 systemd-resolved 自己合成的名稱（_gateway、這台的名稱）查不到；/etc/hosts 裡的位址 nmap 先讀進快取，不問 DNS。
+   * 伺服器沒有回應的話，nmap 等 4 + 4 + 5 秒才放棄（--system-dns 才走 getnameinfo）
+   */
+  async function nmapCmd(sudo, line, env) {
+    const words = shellWords(line, shVars()).slice(sudo ? 1 : 0);
+    cmdRun(sudo, line);
+    const { resolve, synth4 } = hostNames();
+    const zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(dev);
+    const ERRNO = { 'No such file or directory': 2, 'Permission denied': 13, 'Is a directory': 21 };
+    if (app.paused && !piped()) print('  ↳ 模擬時間暫停中：nmap 的探測照模擬時鐘送，按上方的繼續才會開始掃描', 'hint');
+    const code = await nmapRun(words, {
+      root: sudo, env, user: USER, state: st, devId: dev.id,
+      out: (l) => print(l, 'pre stdout'), err: (l) => print(l, 'bad stderr'), hint: (t) => print('  ↳ ' + t, 'hint'),
+      msAt: (t) => deviceTime(st(), dev).ms + (t - (st().clock || 0)) * 1000,
+      strftime: (f, ms) => strftime(f, ms, zone),
+      sleepUntil: (t) => { const now = st().clock || 0; return t > now ? sleepSim(t - now) : Promise.resolve({}); },
+      yieldUI: () => new Promise((r) => setTimeout(r, 0)),
+      readFile: (p) => { const r = readFile(normPath(p, pwd())); return r.err ? { errno: `${r.err} (${ERRNO[r.err] || 2})` } : { text: (r.lines || []).join('\n') }; },
+      resolve: (nm) => {
+        const addrs = resolve(nm);
+        if (addrs.length) return { addrs };
+        return { addrs, eai: eaiAgain(resolveName(st(), dev.id, nm)) ? 'Temporary failure in name resolution' : 'Name or service not known' };
+      },
+      // nmap 的 DNS 用戶端：答得出來（或 NXDOMAIN）很快；上游連不到是 systemd-resolved 也問不到，nmap 等到逾時（4、4、5 秒）
+      // nmap 的 DNS 用戶端問一台伺服器（一個 PTR 查詢、一個封包）：{ name, rcode（0、2 SERVFAIL、3 NXDOMAIN）, q（DNS 的內容）, ms } | { refused: true（ICMP 連接埠不通）, ms } | { fail: 'dead' }
+      rdns: (ip, server) => {
+        const r = dnsQuery(st(), dev.id, ptrName(ip >>> 0), 'PTR', 0, server);
+        const ms = r.hops && r.hops.length ? rttSamples(st(), r, 1)[0] : 1;
+        if (r.ok) return { name: r.records[0] ? String(r.records[0].value).replace(/\.$/, '') : null, rcode: 0, q: r.q, ms };
+        if (r.server) return { name: null, rcode: r.servfail ? 2 : 3, q: r.q, ms };
+        return r.connRefused ? { refused: true, ms } : { fail: 'dead' };
+      },
+      // --system-dns：getnameinfo（和其他指令的 -r 一樣，經過 127.0.0.53）；問不到的話 glibc 等 5 秒、再試一次，一共 10 秒
+      sysRdns: (ip) => {
+        const n = ip >>> 0, sy = synth4(n);
+        if (sy) return { name: sy.name, ms: 0.2 };
+        const r = dnsQuery(st(), dev.id, ptrName(n), 'PTR');
+        const ms = r.hops && r.hops.length ? rttSamples(st(), r, 1)[0] : 1;
+        if (r.ok) return { name: r.records[0] ? String(r.records[0].value).replace(/\.$/, '') : null, ms };
+        return r.server || r.connRefused || r.serverIp == null ? { name: null, ms } : { name: null, fail: 'dead', wait: 10 };
+      },
+    });
+    if (code === 130) return 'aborted';
+    setCode(code);
+    return null;
+  }
+  /**
    * 這台主機的 getnameinfo / getaddrinfo（nsswitch.conf 是 hosts: files dns）：/etc/hosts 先；systemd-resolved 自己回答這台的名稱、_gateway、
    * _localdnsstub；其他的問 DNS（PTR、A、AAAA）。name({ v, n }) → 名稱或 null；resolve(名稱) → [{ v, n }…]
    */
@@ -2537,17 +2679,22 @@ export function buildTerminal(ctx, body) {
     const own4 = new Set(dev.ifaces.filter((i) => i.rt && i.rt.ip != null).map((i) => fmtIp(i.rt.ip)));
     const gw4 = new Set(dev.ifaces.map((i) => i.rt && i.rt.gw).filter((x) => x != null).map((x) => fmtIp(x)));
     const ptr = (q) => { const r = dnsQuery(st(), dev.id, q, 'PTR'); return r.ok && r.records[0] ? String(r.records[0].value).replace(/\.$/, '') : null; };
+    // 不必問 DNS 就知道的名稱：/etc/hosts（etc）與 systemd-resolved 自己合成的（這台的名稱、_gateway、_localdnsstub）
+    const synth4 = (n) => {
+      const t = fmtIp(n);
+      if (ETC4[t]) return { name: ETC4[t], etc: true };
+      if (own4.has(t)) return { name: KHOST() };
+      if (gw4.has(t)) return { name: '_gateway' };
+      if (t === '127.0.0.53') return { name: '_localdnsstub' };
+      if (t === '127.0.0.54') return { name: '_localdnsproxy' };
+      return null;
+    };
     // -r：getnameinfo（systemd-resolved 自己回答這台的名稱、_gateway、_localdnsstub；其他的問 DNS 的 PTR）
     const name = (a) => {
       if (a.v === 4) {
-        const t = fmtIp(a.n);
         if (a.n === 0) return null;
-        if (ETC4[t]) return ETC4[t];
-        if (own4.has(t)) return KHOST();
-        if (gw4.has(t)) return '_gateway';
-        if (t === '127.0.0.53') return '_localdnsstub';
-        if (t === '127.0.0.54') return '_localdnsproxy';
-        return ptr(ptrName(a.n));
+        const sy = synth4(a.n);
+        return sy ? sy.name : ptr(ptrName(a.n));
       }
       const t = fmtIp6(a.n);
       if (a.n === 0n) return null;
@@ -2563,7 +2710,7 @@ export function buildTerminal(ctx, body) {
       if (st().v6) { const r6 = resolveName(st(), dev.id, nm, 0, { type: 'AAAA' }); if (r6.ok && r6.ip6 != null) out.push({ v: 6, n: r6.ip6 }); }
       return out;
     };
-    return { name, resolve };
+    return { name, resolve, synth4 };
   }
   function ssAfter(sudo, words, name, resolve, readF, line) {
     const run = cmdRun(sudo, line), pid = run.pid;

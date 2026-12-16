@@ -27,6 +27,7 @@ export const isSyn = (f) => !f.ack && !f.rst && !f.fin && !f.data && !f.bulk;
 const tcpNums = (f) => {
   const k = connKey(f), c = h32(k + '|c'), sv = h32(k + '|s');
   const mine = f.reply ? sv : c, peer = f.reply ? c : sv;
+  if (f.rstOnly) return [(mine + 1) >>> 0, 0];
   if (f.rst && f.seq == null) return [0, (peer + 1) >>> 0];
   if (isSyn(f)) return [mine, f.reply ? (peer + 1) >>> 0 : 0]; // SYN、SYN-ACK
   return [(mine + (f.seq ?? 1)) >>> 0, (peer + (f.ackno ?? 1)) >>> 0];
@@ -46,9 +47,14 @@ function tcpOpts(f, mss) {
 export const tcpWin = (f, v6) => (f.rst ? 0 : isSyn(f) ? (v6 ? (f.reply ? 64260 : 64800) : f.reply ? 65160 : 64240) : v6 ? (f.reply ? 502 : 507) : f.reply ? 509 : 502);
 /** TCP 的標頭（不含檢查碼）：資料位移照選項的長度 */
 function tcpHead(f, v6, flags) {
-  const [sq, ak] = tcpNums(f), opt = tcpOpts(f, f.mss || (v6 ? 1440 : 1460));
-  return [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(sq), ...u32(ak), ((20 + opt.length) / 4) << 4, flags, ...u16(tcpWin(f, v6)), 0, 0, 0, 0, ...opt];
+  const [sq, ak] = tcpNums(f);
+  const raw = f.nm && !f.reply && !f.rstOnly, mss = f.mss || (v6 ? 1440 : 1460);
+  const opt = f.nm && isSyn(f) ? [2, 4, ...u16(mss)] : raw ? [] : tcpOpts(f, mss);
+  const win = raw ? 1024 : f.nm && isSyn(f) ? 64240 : f.rstOnly ? 0 : tcpWin(f, v6);
+  return [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(sq), ...u32(ak), ((20 + opt.length) / 4) << 4, flags, ...u16(win), 0, 0, 0, 0, ...opt];
 }
+/** ICMP timestamp 的時間：UTC 午夜起的毫秒 */
+const msOfDay = (at) => Math.floor(((EPOCH_S + at) * 1000) % 86400000);
 /** iputils 的 ping：資料的前 16 個位元組是送出的時間（struct timeval，little-endian），後面是 0x10、0x11、0x12… */
 function linuxPing(n, at) {
   const u = Math.round((EPOCH_S + at) * 1e6), sec = Math.floor(u / 1e6), us = u - sec * 1e6;
@@ -123,6 +129,12 @@ const ripBytes = (x) => [2, x.ver, 0, 0, ...x.routes.flatMap((r) => [...u16(2), 
 /** UDP 的內容（依埠號） */
 function udpPayload(f, want) {
   const p = (n) => f.sport === n || f.dport === n;
+  // nmap 的 UDP 探測（nmap-payloads）：53 是 version.bind（TXT、CHAOS）的查詢，123 是 NTP 的用戶端要求；其他的填 0
+  if (f.nm && !f.reply) {
+    if (f.dport === 53 && want === 30) return [0, 6, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, ...ascii('version'), 4, ...ascii('bind'), 0, 0, 16, 0, 3];
+    if (f.dport === 123 && want === 48) return [0xe3, 0, 4, 0xfa, 0, 1, 0, 0, 0, 1, ...new Array(38).fill(0)];
+    return new Array(Math.max(0, want)).fill(0);
+  }
   if (f.hsrp) return hsrpBytes(f.hsrp, f.src);
   if (f.glbp) return glbpBytes(f.glbp, f.smac);
   if (f.rip) return ripBytes(f.rip);
@@ -271,8 +283,19 @@ function frameBytes6(f, eth, tag) {
 }
 
 /** ICMP 錯誤訊息裡夾帶的原始封包：IP 標頭（20 個位元組）加上第四層的前 8 個位元組 */
-function quotedPacket(q) {
+function quotedPacket(q, room = 28) {
   const proto = { icmp: 1, tcp: 6, udp: 17 }[q.proto] ?? 17, total = q.len || (q.proto === 'icmp' ? 60 : q.proto === 'tcp' ? 60 : 56);
+  // nmap 的探測整個引用（Linux）：TCP 的標頭（SYN 帶 MSS、視窗 1024）、UDP 的標頭加內容、沒有資料的 Echo
+  if (q.nm && room >= total) {
+    const ip = [0x45, 0, ...u16(total), 0, 0, 0, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
+    const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
+    // 序號和擷取裡那個探測一樣
+    const [sq, ak] = q.proto === 'tcp' ? tcpNums({ proto: 'tcp', src: q.src, dst: q.dst, sport: q.sport, dport: q.dport, reply: false, ack: !!q.ack }) : [0, 0];
+    const l4 = q.proto === 'tcp' ? [...u16(q.sport || 0), ...u16(q.dport || 0), ...u32(sq), ...u32(q.ack ? ak : 0), (q.ack ? 5 : 6) << 4, q.ack ? 0x10 : 0x02, ...u16(1024), 0, 0, 0, 0, ...(q.ack ? [] : [2, 4, 5, 0xb4])]
+      : q.proto === 'udp' ? [...u16(q.sport || 0), ...u16(q.dport || 0), ...u16(total - 20), 0, 0, ...udpPayload({ nm: q.nm, sport: q.sport, dport: q.dport }, total - 28)]
+        : [8, 0, 0, 0, ...u16(q.sport || 0), 0, 0];
+    return [...ip, ...l4];
+  }
   const ip = [0x45, 0, ...u16(total), 0, 0, 0x40, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   let l4;
@@ -303,17 +326,21 @@ export function frameBytes(f) {
   if (f.proto === 'icmp') {
     const un = f.icmpErr === 'unreach', tx = f.icmpErr === 'timex';
     // Time Exceeded 是 type 11 code 0；Destination Unreachable 是 type 3（需要分段是 code 4，後面帶著下一段的 MTU）
-    const type = tx ? 11 : f.icmpErr ? 3 : f.reply ? 0 : 8, code = tx ? 0 : un ? f.code || 0 : f.icmpErr ? 4 : 0;
+    const ts = f.icmp === 'timestamp' && !f.icmpErr, nmEcho = f.nm && !f.icmpErr && !ts;
+    const type = tx ? 11 : f.icmpErr ? 3 : ts ? (f.reply ? 14 : 13) : f.reply ? 0 : 8, code = tx ? 0 : un ? f.code || 0 : f.icmpErr ? 4 : 0;
     // Echo：iputils 的 ping 帶著自己的識別碼與序號（icmpId、icmpSeq）；其他的（路由器的 ping）識別碼放在 sport、序號 1
     const lin = f.icmpSeq != null && !f.icmpErr;
     const rest = un || tx ? [0, 0, 0, 0] : f.icmpErr ? [0, 0, ...u16(f.mtu || 1400)] : lin ? [...u16(f.icmpId || 1), ...u16(f.icmpSeq)] : [...u16(f.reply ? f.dport : f.sport), 0, 1];
     // 錯誤訊息的內容：原本那個封包的 IP 標頭，加上它後面的 8 個位元組（來源靠這些知道是哪一個連線）
-    const quoted = f.icmpErr && f.inner && f.inner.src != null ? quotedPacket(f.inner) : null;
-    const body = [type, code, 0, 0, ...rest, ...(quoted || (lin ? linuxPing(ipLen - 28, f.icmpT ?? clkOf(f)) : Array.from({ length: Math.max(0, ipLen - 28) }, (_, k) => 0x61 + (k % 23))))]; // 其他的 ping：abcdefghijklmnopqrstuvw…
+    const quoted = f.icmpErr && f.inner && f.inner.src != null ? quotedPacket(f.inner, ipLen - 28) : null;
+    // timestamp：識別碼、序號 0，後面是 originate / receive / transmit（nmap 送的三個都是 0，回覆的 receive、transmit 是對方收到時的時間）
+    const tsBody = ts ? [...u32(0), ...u32(f.reply ? msOfDay(clkOf(f)) : 0), ...u32(f.reply ? msOfDay(clkOf(f)) : 0)] : null;
+    const idSeq = ts || nmEcho ? [...u16(f.reply ? f.dport : f.sport), 0, 0] : rest;
+    const body = [type, code, 0, 0, ...idSeq, ...(tsBody || (nmEcho ? [] : quoted || (lin ? linuxPing(ipLen - 28, f.icmpT ?? clkOf(f)) : Array.from({ length: Math.max(0, ipLen - 28) }, (_, k) => 0x61 + (k % 23)))))]; // 其他的 ping：abcdefghijklmnopqrstuvw…
     const c = csum(body); body[2] = c >>> 8; body[3] = c & 255;
     l4 = body;
   } else if (f.proto === 'tcp') {
-    let fl = f.rst ? 0x14 : f.fin ? 0x11 : f.data ? 0x18 : f.ack || f.bulk ? 0x10 : f.reply ? 0x12 : 0x02;
+    let fl = f.rstOnly ? 0x04 : f.rst ? 0x14 : f.fin ? 0x11 : f.data ? 0x18 : f.ack || f.bulk ? 0x10 : f.reply ? 0x12 : 0x02;
     let head = tcpHead(f, false, fl);
     const room = ipLen - 20 - head.length;
     if (fl === 0x18 && httpMore(f, room)) { fl = 0x10; head = tcpHead(f, false, fl); } // 回應切成好幾個區段：前面的只有 ACK，最後一個才有 PSH
@@ -340,8 +367,9 @@ export function frameBytes(f) {
   const opts = f.proto === 'igmp' ? [0x94, 0x04, 0, 0] : []; // IGMP 帶 Router Alert 選項：路上的路由器都要看一眼
   const total = 20 + opts.length + l4.length;
   // 識別碼：每一條流量一個起點，跟著時間往上加；Linux 的 TCP 與 ping 的 Echo request 都設 DF（路徑 MTU 探索）
-  const ipid = (h32(`${f.src}>${f.dst}|${f.sport}|${f.dport}|${f.proto}`) + Math.round(clkOf(f) * 1e4)) & 0xffff;
-  const df = f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr);
+  // ICMP 錯誤訊息：同一刻回好幾個（掃描的時候）也各有各的識別碼
+  const ipid = (h32(`${f.src}>${f.dst}|${f.sport}|${f.dport}|${f.proto}${f.icmpErr && f.inner ? `|${f.inner.sport}|${f.inner.dport}` : ''}`) + Math.round(clkOf(f) * 1e4)) & 0xffff;
+  const df = !(f.nm && !f.reply && !f.rstOnly) && (f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr));
   const ip = [0x45 + opts.length / 4, ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(ipid), df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   return pad([...eth, ...tag, 0x08, 0x00, ...ip, ...l4], 60);

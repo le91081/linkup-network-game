@@ -121,8 +121,8 @@ export function pktDesc(p) {
     p.icmpErr === 'timex' ? 'ICMP Time Exceeded (type 11 code 0，TTL 在轉送途中用完)'
     : p.icmpErr === 'unreach' ? `ICMP Destination Unreachable (type 3 code ${p.code}，${UNREACH_NAME[p.code] || ''})`
     : p.icmpErr ? `ICMP 需要分段 (type 3 code 4，MTU ${p.mtu})`
-    : p.proto === 'icmp' ? (p.reply ? 'ICMP Echo Reply' : 'ICMP Echo Request')
-      : p.proto === 'tcp' ? (p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}${p.retx ? '，重送' : ''}）` : `TCP SYN → 埠 ${p.dport}${p.retx ? `（第 ${p.retx} 次重送）` : ''}`)
+    : p.proto === 'icmp' ? (p.icmp === 'timestamp' ? (p.reply ? 'ICMP Timestamp Reply (type 14)' : 'ICMP Timestamp Request (type 13)') : p.reply ? 'ICMP Echo Reply' : 'ICMP Echo Request')
+      : p.proto === 'tcp' ? (p.rst && p.rstOnly && !p.reply ? `TCP RST → 埠 ${p.dport}` : p.rst && !p.reply ? `TCP RST, ACK → 埠 ${p.dport}` : p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}${p.retx ? '，重送' : ''}）` : `TCP SYN → 埠 ${p.dport}${p.retx ? `（第 ${p.retx} 次重送）` : ''}`)
         : p.proto === 'esp' ? 'ESP 加密封包' : p.proto === 'gre' ? 'GRE 封包' : p.natt ? 'NAT-T（UDP 4500 裡的 ESP）'
           : (p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`);
   return `${what}　${fmtIp(p.src)} → ${fmtIp(p.dst)}`;
@@ -684,7 +684,7 @@ export function forward(state, ctx, startId, pkt) {
           if (v && v.v === 'DROP') return drop(nfWhy(dev, v));
           // REJECT：核心回 ICMP 錯誤（或 TCP RST）給送來的人 —— 只有新連線的第一個封包才由 transact 接著送回去；回應、ICMP 錯誤訊息被 REJECT 掉，對方看到的和 DROP 一樣
           if (v && v.v === 'REJECT') {
-            if (pkt.reply || pkt.icmpErr || pkt.ack || pkt.fin || pkt.data || pkt.bulk || pkt.rst) return drop(nfWhy(dev, v));
+            if (pkt.reply || pkt.icmpErr || (pkt.ack && !pkt.lone) || pkt.fin || pkt.data || pkt.bulk || pkt.rst) return drop(nfWhy(dev, v));
             const reason = nfWhy(dev, v);
             log.push({ dev: dev.id, kind: 'drop', text: reason });
             return { ok: false, dev: dev.id, reason, fwRej: v.x.with || 'icmp-port-unreachable', vrf: vrfOf(inIf), rxIf: inIf };
@@ -733,11 +733,11 @@ export function forward(state, ctx, startId, pkt) {
     }
     // 已經建立的連線，半路上的封包來到防火牆時連線表裡卻沒有它（閒置太久被移除了）：FortiGate 不會把它當成新連線
     if (tr && !established && !pkt.reply && !ctx.mid) T('init_ip_session_common', `allocate a new session-${sessId({ proto: pkt.proto, ...o })}, tun_id=0.0.0.0`);
-    const lostSession = () => (T('ip_session_handler', 'no session matched'), drop(haLostNote(state, dev) || `${dev.name} 的連線表裡已經沒有這條連線：閒置超過 ${sessionTtl(dev, { proto: 'tcp', st: 'est' })} 秒就會被移除。防火牆不會讓半路出現、不是 SYN 的 TCP 封包通過，直接丟棄 (no session matched)`));
+    const lostSession = () => (T('ip_session_handler', 'no session matched'), drop(pkt.lone ? `${dev.name} 的連線表裡沒有這條連線：不是 SYN 開頭的 TCP 封包（只有 ACK），有狀態的防火牆直接丟掉` : haLostNote(state, dev) || `${dev.name} 的連線表裡已經沒有這條連線：閒置超過 ${sessionTtl(dev, { proto: 'tcp', st: 'est' })} 秒就會被移除。防火牆不會讓半路出現、不是 SYN 的 TCP 封包通過，直接丟棄 (no session matched)`));
     if (tun && ttlDead) return ttlDrop();
     if (tun) {
       if (!tun.up) return drop(`VPN 通道「${tun.name}」沒有建立：${tun.why}`);
-      if (inIf && !established && ctx.mid && dev.kind === 'firewall') return lostSession();
+      if (inIf && !established && (ctx.mid || pkt.lone) && dev.kind === 'firewall') return lostSession();
       T('vf_ip_route_input_common', `find a route: flag=04000000 gw-${fmtIp(tun.peerIp)} via ${tun.name}`);
       if (inIf && !established) {
         const relT = !pkt.reply ? relCtl(state, ctx, dev) : null; // FTP 的資料連線：session helper 已經替它開好洞
@@ -822,8 +822,9 @@ export function forward(state, ctx, startId, pkt) {
     if (ttlDead && route.aci && !pkt.aci) { const s = epgOfIf(inIf), e = route.aci.ep; if (s && e && s.tenant === e.tenant && s.bd === e.bd) ttlDead = false; }
     if (ttlDead) return ttlDrop();
     // Linux 主機自己送出的封包：查完路由之後過自己的 netfilter（OUTPUT、POSTROUTING）。被 DROP 的話，送出的程式馬上拿到 EPERM（Operation not permitted）；
-    // 被 REJECT 的話，核心回 ICMP 錯誤（或 RST）給自己。線上什麼都看不到（tcpdump 抓不到）
-    if (!inIf && hasNf(dev) && !pkt.outer) {
+    // 被 REJECT 的話，核心回 ICMP 錯誤（或 RST）給自己。線上什麼都看不到（tcpdump 抓不到）。
+    // 程式自己組好乙太網路訊框、從 packet socket 直接送的（nmap 以 root 在乙太網路上掃描）不經過 IP 層，netfilter 看不到
+    if (!inIf && hasNf(dev) && !pkt.outer && !pkt.arpProbe && !pkt.rawEth) {
       const v = nfHook(state, dev, 'out', pkt, { out: route.iface ? route.iface.id : '' });
       if (v && v.v !== 'ACCEPT') {
         const reason = nfWhy(dev, v);
@@ -943,7 +944,7 @@ export function forward(state, ctx, startId, pkt) {
     if (!inIf) D('packet', `IP: s=${fmtIp(pkt.src)} (local), d=${fmtIp(pkt.dst)} (${longIf(outIf.label)}), len ${ipLen(pkt)}, sending`);
 
 
-    if (inIf && !established && ctx.mid && (dev.kind === 'firewall' || (dev.kind === 'router' && zbfNeeds(dev, inIf, outIf)))) return lostSession();
+    if (inIf && !established && (ctx.mid || pkt.lone) && (dev.kind === 'firewall' || (dev.kind === 'router' && zbfNeeds(dev, inIf, outIf)))) return lostSession();
     T('vf_ip_route_input_common', `find a route: flag=04000000 gw-${fmtIp(nh)} via ${outIf.id}`);
     if (inIf && !established) {
       // 連線表滿了（SYN flood 的半開連線把它塞滿）：經過這台的所有新連線都建立不起來，不只是被打的那台
@@ -1111,7 +1112,7 @@ export function forward(state, ctx, startId, pkt) {
     if (gl && gl.drop) return drop(gl.drop);
     if (gl) tgt = gl.tgt;
     // 快取裡有、還沒過期、而且那個 MAC 現在仍然是這個 IP 的主人，才不用重新詢問
-    const needArp = !(known && state.clock - known.t < arpTtl(dev) && (gl ? known.mac === gl.mac : cands.some((e) => answerMac(e, nh) === known.mac)));
+    const needArp = !!pkt.arpProbe || !(known && state.clock - known.t < arpTtl(dev) && (gl ? known.mac === gl.mac : cands.some((e) => answerMac(e, nh) === known.mac)));
     // ARP suppression（VXLAN EVPN）：要問的主機在別台 VTEP 後面，而進來的這台 VTEP 已經從 BGP 的 Type-2 路由知道它的 MAC 與 IP
     // → 這台直接代答，ARP 不必複製給每一台 VTEP。sup = { vtep, cut（路徑上進 VXLAN 之前有幾段）, via }
     let sup = null;
@@ -1166,6 +1167,7 @@ export function forward(state, ctx, startId, pkt) {
         for (const x of reversed(back)) onHop(state, x, rep, null);
       }
     }
+    if (pkt.arpProbe) return { ok: true, dev: tgt.dev, arp: true, mac: tmac, dup: cands.length > 1 };
     if (cands.length > 1 && !dai && !gl) {
       log.push({ dev: dev.id, kind: 'info', text: `注意：這個網段上有 ${cands.length} 台設備都聲稱自己是 ${fmtIp(nh)}（IP 衝突或 ARP 欺騙），封包被送往最先回應的 ${state.devices[tgt.dev].name}` });
     }
@@ -1244,6 +1246,7 @@ export function forward(state, ctx, startId, pkt) {
           ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu, code: pkt.code, inner: pkt.inner } : {}),
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}), ...(pkt.ftpd ? { ftpd: pkt.ftpd } : {}),
           ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}),
+          ...(pkt.nm ? { nm: pkt.nm } : {}), ...(pkt.rstOnly ? { rstOnly: true } : {}), ...(pkt.lone ? { lone: true } : {}), ...(pkt.icmp ? { icmp: pkt.icmp } : {}),
         }, leak);
       }
     });

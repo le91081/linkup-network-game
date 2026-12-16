@@ -57,6 +57,12 @@ export function pathTimes(state, res, bytes = 74) {
   return out;
 }
 
+/** ARP 一問一答的往返時間（毫秒）：沿著 ARP 回覆走回來的那幾段，來回各一次，加上對方核心回答的時間（nmap 的 ARP ping 用這個算 latency） */
+export function arpRttMs(state, hops) {
+  let ms = 0, n = 0;
+  for (const h of hops || []) if (h.proto === 'arp' && h.reply && (h.cable || h.wifi)) { ms += hopMs(state, h, 60).ms; n++; }
+  return n ? ms * 2 + 0.02 : 0.02;
+}
 const cpuOf = (state, id) => { const d = state.devices[id]; return d ? CPU[d.kind] ?? 0.3 : 0; };
 // 固定的抖動序列：同一個拓撲每次 ping 的結果一樣，但幾個封包之間有一點差異
 const WOB = [0.06, -0.08, 0.11, -0.03, 0.02, -0.05, 0.09, -0.1];

@@ -12,6 +12,7 @@ import { DAEMONS, cpusOf, daemonsOf } from './procs.js';
 import { procTable } from './proctab.js';
 import { hostConns } from './socks.js';
 import { daemonOf } from './procs.js';
+import { reservedFds, journalStdio } from './fdprof.js';
 
 const A4 = (n) => ({ a: { v: 4, n: n >>> 0 }, text: fmtIp(n >>> 0) });
 const A6 = (n) => ({ a: { v: 6, n }, text: fmtIp6(n) });
@@ -266,6 +267,8 @@ export function hostSockets(state, dev, o = {}) {
     }
   }
 
+  allocFds(socks, procs);
+
   // ss -s：/proc/net/sockstat 與 sockstat6 的數字
   const tcpFull = socks.filter((s) => s.db === 'tcp' && s.st !== 'TIME-WAIT' && s.st !== 'SYN-RECV');
   const sum = {
@@ -277,6 +280,17 @@ export function hostSockets(state, dev, o = {}) {
   };
   sum.tcpTotal = sum.tcp4 + sum.tcp6;
   return { socks, sum, procs };
+}
+
+/**
+ * unix 與 netlink 的 socket 的 fd：照開的先後（socks 的順序）發「最小的空號」（核心的 get_unused_fd），
+ * 避開 engine/fdprof.js 寫好的檔案與已經固定的 socket（網路的 socket 號碼是固定的）
+ */
+function allocFds(socks, procs) {
+  const byPid = new Map(procs.list.map((p) => [p.pid, p])), taken = new Map();
+  const T = (pid) => { let t = taken.get(pid); if (!t) { t = new Set([0, 1, 2, ...reservedFds(byPid.get(pid))]); taken.set(pid, t); } return t; };
+  for (const s of socks) for (const u of s.users || []) if (u.fd != null) T(u.pid).add(u.fd);
+  for (const s of socks) for (const u of s.users || []) if (u.fd == null) { const t = T(u.pid); let n = 3; while (t.has(n)) n += 1; t.add(n); u.fd = n; }
 }
 
 const ipNum = (s) => String(s).split('.').reduce((a, x) => ((a << 8) | +x) >>> 0, 0);
@@ -312,8 +326,8 @@ function tcpInfo(e, idle, key) {
 function unixSocks(add, procs, dev, sshd, seed) {
   const P = procs.by, list = [];
   const own = (p, fd) => (p ? [{ comm: p.comm, pid: p.pid, fd, uid: p.uid }] : []);
-  const fdN = {};
-  const fd = (p, start) => { if (!p) return 0; if (fdN[p.pid] == null) fdN[p.pid] = start; return fdN[p.pid]++; };
+  // 號碼最後才發（allocFds）：這裡先留空
+  const fd = () => null;
   const L = (db, name, users, wq = 4096) => list.push({ db, st: 'LISTEN', name, wq, users });
   const sys = (start) => own(P.systemd, fd(P.systemd, start));
   // systemd 自己的與 socket unit（systemd 先聽著，服務起來之後也拿著）
@@ -361,18 +375,25 @@ function unixSocks(add, procs, dev, sshd, seed) {
   D('/run/systemd/inaccessible/sock', [], 'UNCONN');
   if (us) D('/run/user/1000/systemd/notify', usr(14));
   // 已經連上的：每個服務的 stdout 接到 journald（/run/systemd/journal/stdout）、會用 D-Bus 的連到 dbus-daemon
-  const pairs = [];
+  // stdout：systemd 啟動服務時開一條 stream socket 接到 journald，放在服務的 fd 1 與 2（StandardOutput=journal）；
+  // 服務 fork 出來的子程式繼承同一條（同一個 socket，ss -p 列好幾個程式）。自己 daemon() 的（nginx…）早就換成 /dev/null 或紀錄檔了
+  const pairs = [], jsock = new Map(), byPid = new Map(procs.list.map((p) => [p.pid, p]));
   const BUS = ['systemd', 'logind', 'nm', 'polkitd', 'udisksd', 'mm', 'resolved', 'timesyncd', 'uu', 'snapd', 'usystemd'];
   for (const p of procs.list) {
-    if (!p.unit || p.pid === 1 || p.key === 'journald' || p.key.includes(':') || p.key === 'login' || p.key === 'bash' || p.key === 'sdpam') continue;
-    pairs.push({ server: '/run/systemd/journal/stdout', sp: P.journald, sfd: null, cp: p, cfd: null });
+    if (!p.unit || p.pid === 1 || p.key === 'journald' || !journalStdio(p)) continue;
+    const par = jsock.get(p.ppid), pp = byPid.get(p.ppid);
+    const mine = [...own(p, 1), ...own(p, 2)];
+    if (par && pp && pp.unit === p.unit) { par.cu.push(...mine); jsock.set(p.pid, par); continue; }
+    const x = { server: '/run/systemd/journal/stdout', sp: P.journald, cp: p, cu: mine };
+    pairs.push(x);
+    jsock.set(p.pid, x);
   }
   for (const k of BUS) if (P[k]) pairs.push({ server: '/run/dbus/system_bus_socket', sp: P.dbus, cp: P[k] });
   if (P.sshd) pairs.push({ server: '/run/dbus/system_bus_socket', sp: P.dbus, cp: P.sshd });
   const out = [...list.map((s) => ({ ...s }))];
   for (const x of pairs) {
     out.push({ db: 'u_str', st: 'ESTAB', name: x.server, peerSlot: out.length + 1, users: own(x.sp, fd(x.sp, 30)) });
-    out.push({ db: 'u_str', st: 'ESTAB', name: null, peerSlot: out.length - 1, users: own(x.cp, fd(x.cp, x.cp.pid === 1 ? 40 : 3)) });
+    out.push({ db: 'u_str', st: 'ESTAB', name: null, peerSlot: out.length - 1, users: x.cu || own(x.cp, fd(x.cp, 3)) });
   }
   // 照開的先後給 inode，再照核心的雜湊表的順序（看起來沒有規則）列
   const made = out.map((s) => add({ fam: 'unix', ord: 0, ...s, rq: 0, wq: s.wq || 0, mem: { rb: 212992, tb: 212992 } }));
@@ -393,7 +414,7 @@ function netlinkSocks(add, procs, dev, seed) {
   const port = (p) => { if (!p) return null; const n = (seen[p.pid] = (seen[p.pid] || 0) + 1); return n === 1 ? p.pid : -(1000000000 + (hash(`${seed}:${p.pid}:${n}`) % 1100000000)); };
   const NL = { rtnl: 0, tcpdiag: 4, xfrm: 6, selinux: 7, audit: 9, fiblookup: 10, connector: 11, nft: 12, uevent: 15, genl: 16, 'scsi-trans': 18 };
   const rows = [];
-  const S = (proto, p) => { const pid = p === 0 ? 0 : port(p); if (pid == null) return; rows.push({ proto, pid, comm: p && p.comm, users: p ? [{ comm: p.comm, pid: p.pid, fd: 3 + rows.length % 20, uid: p.uid }] : [] }); };
+  const S = (proto, p) => { const pid = p === 0 ? 0 : port(p); if (pid == null) return; rows.push({ proto, pid, comm: p && p.comm, users: p ? [{ comm: p.comm, pid: p.pid, fd: null, uid: p.uid }] : [] }); };
   for (const k of Object.keys(NL)) S(k, 0);
   S('rtnl', P.systemd); S('uevent', P.systemd); S('audit', P.systemd); S('rtnl', P.systemd);
   S('uevent', P.udevd); S('uevent', P.udevd);

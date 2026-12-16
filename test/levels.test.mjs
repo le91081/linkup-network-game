@@ -15860,6 +15860,113 @@ console.log('\nss（iproute2 6.1.0：ui/term-ss.js、engine/hostsock.js、engine
     '離開之後：先關的用戶端留在 TIME-WAIT（60 秒，之後就不見了）、伺服器上沒有了；一般帳號的 -K 被拒絕又照樣列出來（改讀 /proc），root 的這個模擬不關、什麼都不印');
   }
 }
+console.log('\nlsof（lsof 4.95.0：ui/term-lsof.js、engine/procfd.js、engine/fdprof.js、engine/libmap.js）');
+{
+  const { lsofRun } = await import('../src/ui/term-lsof.js');
+  const { procFiles, nodeOf, mountsOf, mapsOf } = await import('../src/engine/procfd.js');
+  const { hostSockets } = await import('../src/engine/hostsock.js');
+  const { accounts } = await import('../src/ui/term-id.js');
+  const { psCmd } = await import('../src/ui/term-ps.js');
+  const { procTable, memInfo } = await import('../src/engine/proctab.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  // 一次 lsof：files 是名稱找得到的檔案（路徑 → 'd' 目錄、'f' 檔案），其他的 stat 是 No such file or directory
+  const lsof = (st, id, line, o = {}) => {
+    const d = st.devices[id], sudo = !!o.root, words = line.split(' ').filter(Boolean), files = o.files || {};
+    const run = { pid0: 9000, segs: ['lsof ' + line], sudo, pid: sudo ? 9002 : 9000 };
+    const A = accounts({ user: 'user', docker: !!d.docker, dev: d }), mounts = mountsOf(d);
+    const ctx = {
+      euid: sudo ? 0 : 1000, user: 'user', cwd: '/home/user', mounts,
+      gather: (g = {}) => procFiles(st, d, { user: 'user', cmd: run, cwd: '/home/user', lsof: run.pid, child: g.child ? run.pid + 1 + (sudo ? 0 : 2) : null }),
+      pwName: (u) => A.name(u), uidOf: (n) => A.uidOf(n), name: (a) => (a.v === 4 && a.n === 0x7f000001 ? 'localhost' : null), resolve: (h) => (h === 'localhost' ? [{ v: 4, n: 0x7f000001 }] : []),
+      stat: (p) => { if (!files[p]) return { ok: false, err: 'No such file or directory' }; const n = nodeOf(d, p, mounts); return { ok: true, dir: files[p] === 'd', dev: n.dev, ino: n.ino, chr: !!n.rdev, rdev: n.rdev }; },
+      list: (dir, deep) => Object.keys(files).filter((p) => p.startsWith(dir + '/') && (deep || !p.slice(dir.length + 1).includes('/'))), strftime: (f) => `[${f}]`,
+    };
+    const r = lsofRun(['lsof', ...words], ctx);
+    return { ...r, text: r.out.filter((x) => typeof x === 'string'), all: r.out.map((x) => (typeof x === 'string' ? x : '!' + x.err)) };
+  };
+  const has = (r, re) => r.text.some((l) => re.test(l));
+  const rows = (r, re) => r.text.filter((l) => re.test(l));
+  const s = fresh('l205');
+  {
+    const v = lsof(s, 'web', '-v'), h = lsof(s, 'web', '-h'), bad = lsof(s, 'web', '-Z'), p22 = lsof(s, 'web', '-i 22'), dd = lsof(s, 'web', '-d 1-1'), q = lsof(s, 'web', '-F ?');
+    ok(v.code === 0 && v.out.length === 0 && v.err[0] === 'lsof version information:' && v.err[6] === '    compiler version: 13.2.0 (Ubuntu 13.2.0-23ubuntu3) ' && /-DLINUXV=68000 -DGLIBCV=239 .*-DLSOF_VSTR="6\.8\.0" -I\/usr\/include\/tirpc -O$/.test(v.err[7])
+      && v.err[8] === '    loader flags: -L./lib -llsof -Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects -Wl,-z,relro -Wl,-z,now -ltirpc -lselinux' && v.err.at(-1) === '    Kernel ID check is disabled.'
+      && h.code === 0 && h.err.length === 36 && h.err[0] === 'lsof 4.95.0' && h.err[17] === '  -Z Z  context [Z]        -- end option scan       ' && h.err.at(-1) === 'Anyone can list all files; /dev warnings disabled; kernel ID check disabled.'
+      && q.code === 0 && q.err[0] === 'lsof:\tID    field description' && q.err.at(-1) === '\t 0    (zero) use NUL field terminator instead of NL',
+    'lsof -v 是 Ubuntu 編譯的那一份（gcc 13.2.0、dpkg-buildflags 的旗標、libtirpc）、-h 的說明（36 行，到 stderr）、-F ? 的欄位表');
+    ok(bad.code === 1 && bad.err[0] === 'lsof: -Z limited to SELinux' && bad.err.at(-1) === "Use the ``-h'' option to get more help information." && bad.err.length === 9
+      && p22.err[0] === 'lsof: unknown protocol name (22) in: -i 22' && dd.err[0] === "lsof: -d FD range's low >= its high: 1-1",
+    '錯誤：Ubuntu 是 AppArmor（-Z 只有 SELinux 才有）、-i 22 要寫成 -i :22、1-1 不是範圍；每個錯誤之後是簡短的用法與 Use the -h option 那一行');
+  }
+  {
+    const all = lsof(s, 'web', '', { root: true });
+    const sd = rows(all, /^systemd +1 /), k2 = rows(all, /^kthreadd +2 /), mem = sd.filter((l) => / mem /.test(l));
+    ok(all.code === 0 && /^COMMAND +PID +TID TASKCMD +USER +FD +TYPE +DEVICE SIZE\/OFF +NODE NAME$/.test(all.text[0])
+      && /^systemd +1 +root +cwd +DIR +252,0 +4096 +2 \/$/.test(sd[0]) && /^systemd +1 +root +txt +REG +252,0 +\d+ +\d+ \/usr\/lib\/systemd\/systemd$/.test(sd[2])
+      && / 2125328 +\d+ \/usr\/lib\/x86_64-linux-gnu\/libc\.so\.6$/.test(mem.find((l) => /libc\.so/.test(l))) && /ld-linux-x86-64\.so\.2$/.test(mem.at(-1))
+      && /libsystemd-core-255\.so$/.test(mem.at(-2)) && sd.some((l) => /^systemd +1 +root +0u +CHR +1,3 +0t0 +5 \/dev\/null$/.test(l)) && sd.some((l) => / 3w +CHR +1,11 +0t0 +13 \/dev\/kmsg$/.test(l))
+      && k2.length === 3 && /^kthreadd +2 +root +txt +unknown +\/proc\/2\/exe$/.test(k2[2]),
+    'sudo lsof：systemd 的 cwd、rtd、txt，函式庫照 /proc/1/maps 的位址順序（最後是 ld-linux，libc 2125328 位元組），stdin 是 /dev/null、3w 是 /dev/kmsg；核心執行緒只有三行（txt 是 /proc/2/exe）');
+    const tl = rows(all, /^NetworkMa +\d+ +\d+ gmain /), pl = lsof(s, 'web', '-p 1', { root: true });
+    ok(tl.length > 5 && /^COMMAND +PID +USER +FD/.test(pl.text[0]) && !has(pl, /TID/),
+      '執行緒（TID、TASKCMD 兩欄）只有沒有選擇條件、或給 -K 的時候才列（每條執行緒把整個程式的檔案再列一次）');
+    const ln = rows(all, /^lsof +9002 /), ch = rows(all, /^lsof +9003 /);
+    const pipeIno = (l) => +l.trim().split(/ +/).at(-2);
+    ok(ln.some((l) => / 3r +DIR +0,22 +0 +1 \/proc$/.test(l)) && ln.some((l) => / 4r +DIR +0,22 +0 +\d+ \/proc\/9002\/fd$/.test(l)) && ch.some((l) => / 7w +FIFO +0,14 +0t0 +\d+ pipe$/.test(l))
+      && pipeIno(ln.find((l) => / 6r +FIFO/.test(l))) === pipeIno(ch.find((l) => / 7w +FIFO/.test(l))) && pipeIno(ln.find((l) => / 5w +FIFO/.test(l))) === pipeIno(ch.find((l) => / 4r +FIFO/.test(l))),
+    'lsof 列出自己：3r 是 /proc、4r 是正在讀的 /proc/PID/fd；fork 出來替它 stat 的子程式和它之間有兩條管線（兩邊的 NODE 一樣）');
+  }
+  {
+    const i = lsof(s, 'web', '-i', { root: true }), n = lsof(s, 'web', '-i -nP', { root: true }), t80 = lsof(s, 'web', '-i TCP:80', { root: true }), li = lsof(s, 'web', '-i -sTCP:LISTEN', { root: true });
+    const hs = hostSockets(s, s.devices.web, { user: 'user' }), lis = hs.socks.find((x) => x.db === 'tcp' && x.st === 'LISTEN' && x.local.port === 80 && x.fam === 'inet');
+    const w = rows(i, /^nginx +\d+ +www-data +5u +IPv4 /);
+    ok(i.code === 0 && /^COMMAND +PID +USER +FD +TYPE DEVICE SIZE\/OFF NODE NAME$/.test(i.text[0]) && w.length === 4 && w.every((l) => l.endsWith(` ${lis.ino}      0t0  TCP *:http (LISTEN)`))
+      && has(i, /^systemd-r +\d+ systemd-resolve +14u +IPv4 +\d+ +0t0 +UDP 127\.0\.0\.53:domain $/) && has(n, / TCP \*:443 \(LISTEN\)$/) && has(n, /UDP 127\.0\.0\.54:53 $/)
+      && rows(t80, /TCP/).length === 10 && !has(li, / UDP /) && has(li, /127\.0\.0\.53:domain \(LISTEN\)/),
+    'sudo lsof -i：nginx 的 master 與四個 worker 拿著同一個 socket（DEVICE 是 ss -e 看到的那個 inode、fd 5），UDP 的 NAME 後面有一個空白；-nP 印數字；-sTCP:LISTEN 連 UDP 都濾掉');
+    const u = lsof(s, 'web', '-i'), p1 = lsof(s, 'web', '-p 1'), t1 = lsof(s, 'web', '-t -p 1'), w1 = lsof(s, 'web', '-w -p 1');
+    ok(u.code === 1 && u.text.length === 0 && u.err.length === 0 && p1.code === 0 && p1.text.length === 5 && p1.text[1] === 'systemd   1 root  cwd   unknown                      /proc/1/cwd (readlink: Permission denied)'
+      && p1.text[4] === 'systemd   1 root NOFD                                /proc/1/fd (opendir: Permission denied)' && t1.code === 0 && t1.text.length === 0 && w1.text.length === 0 && w1.code === 0,
+    '一般帳號：別人的程式讀不到 /proc/PID/fd，-i 什麼都沒有（結束碼 1）；-p 1 是四行 Permission denied（-w、-t 不印）');
+  }
+  {
+    const tc = lsof(s, 'web', '-t -c nginx', { root: true }), ap = lsof(s, 'web', '-a -p 783 -d 0-4', { root: true }), f = lsof(s, 'web', '-F pcfn -a -p 1 -d 0-3', { root: true });
+    const pid = +tc.text[0];
+    const ap2 = lsof(s, 'web', `-a -p ${pid} -d 0-4`, { root: true });
+    ok(tc.text.length === 5 && tc.text.every((x) => /^\d+$/.test(x)) && ap2.text.length === 6 && /^nginx +\d+ root +2w +REG +252,0 +\d+ +\d+ \/var\/log\/nginx\/error\.log$/.test(ap2.text[3])
+      && /^nginx +\d+ root +4w +REG .* \/var\/log\/nginx\/error\.log$/.test(ap2.text[5]) && f.text.join(',') === 'p1,csystemd,f0,n/dev/null,f1,n/dev/null,f2,n/dev/null,f3,n/dev/kmsg' && ap.code !== undefined,
+    '-t 只印 PID；-a 把 -p 與 -d 合起來（nginx 的 stderr 接在 error.log 上，4w 也是）；-F 一個欄位一行');
+    const sl = lsof(s, 'web', '/var/log/syslog', { root: true, files: { '/var/log/syslog': 'f' } }), miss = lsof(s, 'web', '/nope /var/log/syslog', { root: true, files: { '/var/log/syslog': 'f' } });
+    const q = lsof(s, 'web', '-Q /nope', { root: true }), hm = lsof(s, 'web', '/home/user', { root: true, files: { '/home/user': 'd' } });
+    ok(sl.code === 0 && sl.text.length === 2 && /^rsyslogd +\d+ +syslog +7w +REG +252,0 +\d+ +\d+ \/var\/log\/syslog$/.test(sl.text[1]) && miss.code === 1 && miss.err[0] === 'lsof: status error on /nope: No such file or directory'
+      && miss.text.length === 2 && q.code === 0 && q.err.length === 0 && rows(hm, / cwd /).length === hm.text.length - 1 && has(hm, /^bash +\d+ +user +cwd +DIR +252,0 +4096 +\d+ \/home\/user$/),
+    'lsof 檔名：誰開著 /var/log/syslog（rsyslogd 的 7w）、找不到的檔名是 status error（結束碼 1），-Q 不管；目錄（不是掛載點）只找把它當 cwd 的');
+  }
+  {
+    const r = lsof(s, 'web', '-r 2 -t -c nginx', { root: true }), pr = lsof(s, 'web', '+r 1 -c nosuch', { root: true });
+    const a2 = r.again(), fin = r.finish();
+    ok(r.rep && r.rep.t === 2 && r.rep.marker() === '=======' && a2.out.length === 5 && fin.code === 0 && pr.rep.plus && pr.n === 0 && pr.finish().code === 1,
+      '-r 2：每 2 秒再找一次（分隔線是七個 =）；+r 是找不到就停，一次都沒找到的結束碼是 1');
+    const tab = procTable(s, s.devices.web, { user: 'user' }), ps = psCmd(['-o', 'exe=', '-p', String(tab.list.find((p) => p.comm === 'nginx').pid)], { state: s, dev: s.devices.web, tab, mem: memInfo(s, s.devices.web, tab), now: 0, zone: null, env: {}, cols: 0, euid: 0, tty: 'tty1', ttyDev: 1025, acct: accounts({ user: 'user', dev: s.devices.web }), devs: {}, kernel: '6.8.0-45-generic' });
+    ok(ps.out[0] === '/usr/sbin/nginx' && has(lsof(s, 'web', '-a -c nginx -d txt', { root: true }), /txt +REG +252,0 +1314136 +\d+ \/usr\/sbin\/nginx$/),
+      'ps -o exe 與 lsof 的 txt 是同一個檔案（/usr/sbin/nginx，nginx-core 1.24.0 的大小）');
+    const m = mapsOf('/usr/sbin/nginx').map((x) => x.path.split('/').pop());
+    ok(m.join(' ') === 'libc.so.6 libz.so.1.3 libcrypto.so.3 libssl.so.3 libpcre2-8.so.0.11.2 libcrypt.so.1.1.0 ld-linux-x86-64.so.2', 'ld.so 照 DT_NEEDED 廣度優先載入，/proc/PID/maps 的位址順序剛好反過來');
+  }
+  {
+    const k = fresh('l73'), u = lsof(k, 'dk', '-p 1'), r = lsof(k, 'dk', '-c mysqld -a -d cwd,1', { root: true });
+    ok(u.err.length === 12 && /^lsof: WARNING: can't stat\(\) overlay file system \/var\/lib\/docker\/overlay2\/[0-9a-f]{64}\/merged$/.test(u.err[0]) && u.err[1] === '      Output information may be incomplete.'
+      && /^lsof: WARNING: can't stat\(\) nsfs file system \/run\/docker\/netns\/[0-9a-f]{12}$/.test(u.err[2])
+      && r.err.includes('lsof: no pwd entry for UID 999') && r.all.includes('!lsof: no pwd entry for UID 999') && has(r, /^mysqld +\d+ +999 +cwd +DIR +0,5\d +4096 +\d+ \/$/) && has(r, /^mysqld +\d+ +999 +1w +FIFO +0,14 /),
+    'Docker：一般帳號進不去 /var/lib/docker 與 /run/docker（容器的 overlay、netns 是 can\'t stat() 的警告）；容器裡的程式 cwd 在 overlay 上（0,5x）、stdout 是接到 shim 的管線、UID 在主機上沒有帳號（每一行警告兩次）');
+  }
+  {
+    const { shellWords } = await import('../src/ui/term-pipe.js');
+    const w = shellWords("lsof -p $$ ${$} '$$' \"$PPID\"", { $: 8726, PPID: 813 });
+    ok(w.join(' ') === 'lsof -p 8726 8726 $$ 813', 'bash 的 $$（這個 shell 的 pid，lsof -p $$）與 $PPID；單引號裡照字面');
+  }
+}
 console.log('\nps / uptime / free / w / who（procps-ng 4.0.4、coreutils 9.4：ui/term-ps.js、ui/term-procps.js、engine/proctab.js）');
 {
   const { psCmd } = await import('../src/ui/term-ps.js');
@@ -16558,6 +16665,235 @@ console.log('\nufw 0.36.2（ui/term-ufw.js）：照原始碼的 frontend / backe
   'reset：停用（政策回到 ACCEPT，主要的鏈留著）、六個 .rules 備份成「檔名.時間」再換回安裝時的');
   nfReboot(web);
   ok(J(X('iptables -S')) === J(['-P INPUT ACCEPT', '-P FORWARD ACCEPT', '-P OUTPUT ACCEPT']), '停用之後重新開機：ufw.service 什麼都不載入');
+}
+console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmapengine.js）：選項照 parse_options、探測是真的封包、時間照 ultra_scan');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { adjustTo, newTo } = await import('../src/engine/nmapengine.js');
+  const { icmpLimiter } = await import('../src/engine/nmapscan.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { setCapture, captureOf } = await import('../src/engine/wire.js');
+  const { xtablesRun } = await import('../src/ui/term-iptables.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify;
+  const fresh = () => { const s = LEVELS.find((l) => l.id === 'l205').setup(); settle(s); return s; };
+  // 假的 DNS 伺服器（192.0.2.53）答的名稱；/etc/resolv.conf、/etc/hosts 是 Ubuntu 預設的樣子（o.files 可以換掉，null 是沒有這個檔案）
+  const NAMES = { '192.0.2.1': '_gateway', '192.0.2.50': 'pc' };
+  const FILES = { '/etc/resolv.conf': 'nameserver 192.0.2.53\nsearch .\n', '/etc/hosts': '127.0.0.1 localhost\n127.0.1.1 pc\n\n# The following lines are desirable for IPv6 capable hosts\n::1     ip6-localhost ip6-loopback\n' };
+  // 一次 nmap：out 是 stdout、err 是 stderr（照順序），all 是兩個合在一起；時鐘照 sleepUntil 走
+  const nmap = async (s, from, line, o = {}) => {
+    const out = [], err = [], all = [], hints = [];
+    const words = line.split(' ').filter(Boolean), sudo = words[0] === 'sudo';
+    const code = await nmapRun(['nmap', ...(sudo ? words.slice(1) : words)], {
+      root: sudo, env: o.env || {}, user: 'user', state: () => s, devId: from,
+      out: (l) => { out.push(l); all.push(l); }, err: (l) => { err.push(l); all.push('E:' + l); }, hint: (t) => hints.push(t),
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: (f, ms) => { const d = new Date(ms + 8 * 3600000), p = (n) => String(n).padStart(2, '0'); return f.replace('%Y', d.getUTCFullYear()).replace('%m', p(d.getUTCMonth() + 1)).replace('%d', p(d.getUTCDate())).replace('%H', p(d.getUTCHours())).replace('%M', p(d.getUTCMinutes())).replace('%S', p(d.getUTCSeconds())).replace('%Z', 'CST'); },
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = Math.ceil(t); return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => { const v = o.files && p in o.files ? o.files[p] : FILES[p]; return v != null ? { text: v } : { errno: 'No such file or directory (2)' }; },
+      resolve: (nm) => (nm === 'web' ? { addrs: [{ v: 4, n: parseIp('192.0.2.10') }] } : { addrs: [], eai: 'Name or service not known' }),
+      rdns: (ip, server) => { if (o.rdns) return o.rdns(ip, server); const t = [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join('.'); return { name: NAMES[t] || null, rcode: NAMES[t] ? 0 : 3, ms: 2 }; },
+      sysRdns: (ip) => { const t = [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join('.'); return { name: NAMES[t] || null, ms: 2 }; },
+    });
+    return { code, out, err, all, hints };
+  };
+  {
+    const s = fresh();
+    const none = await nmap(s, 'pc', ''), h = await nmap(s, 'pc', '-h'), V = await nmap(s, 'pc', '-V'), bad = await nmap(s, 'pc', '--bogus 192.0.2.10');
+    ok(none.code === 255 && none.out[0] === 'Nmap 7.94SVN ( https://nmap.org )' && none.out.length === 115 && h.code === 0 && J(h.out) === J(none.out)
+      && V.code === 0 && V.out[0] === 'Nmap version 7.94SVN ( https://nmap.org )' && V.out[1] === 'Platform: x86_64-pc-linux-gnu'
+      && bad.code === 255 && J(bad.err) === J(["nmap: unrecognized option '--bogus'", 'See the output of nmap -h for a summary of options.']),
+    '沒有參數印用法、結束碼 255；-h 一樣但結束碼 0；-V；不認得的選項是 glibc getopt 的訊息加「See the output of nmap -h」');
+    const amb = await nmap(s, 'pc', '--max 192.0.2.10'), noarg = await nmap(s, 'pc', '192.0.2.10 -p');
+    ok(amb.code === 255 && amb.err[0] === "nmap: option '--max' is ambiguous; possibilities: '--max-os-tries' '--max-parallelism' '--max-rtt-timeout' '--max-hostgroup' '--max-scan-delay' '--max-retries' '--max-rate'"
+      && noarg.err[0] === "nmap: option requires an argument -- 'p'",
+    '長選項的前綴有歧義：照 long_options 的順序列出可能的；-p 少了參數');
+    const syn = await nmap(s, 'pc', '-sS 192.0.2.10'), port = await nmap(s, 'pc', '-p 70000 192.0.2.10'), T = await nmap(s, 'pc', '-T6 192.0.2.10');
+    ok(syn.code === 1 && J(syn.err) === J(['You requested a scan type which requires root privileges.', 'QUITTING!']) && !syn.out.length
+      && port.code === 1 && /^Starting Nmap 7\.94SVN \( https:\/\/nmap\.org \) at 2026-01-05 09:00 CST$/.test(port.out[0]) && J(port.err) === J(['Ports specified must be between 0 and 65535 inclusive', 'QUITTING!'])
+      && T.code === 1 && /^Unknown timing mode \(-T argument\)\./.test(T.err[0]),
+    'fatal：訊息加 QUITTING!、結束碼 1；一般帳號不能 -sS；埠的錯誤在 Starting 之後才發現（gettoppts 在 apply_delayed_options 裡）');
+    const ex = await nmap(s, 'pc', '--exclude 192.0.2.10/40 192.0.2.10'), ex2 = await nmap(s, 'pc', '--exclude 10.0.0.0/x 192.0.2.10');
+    ok(J(ex.err) === J(['Illegal netmask in "192.0.2.10/40". Must be smaller than address bit length.', '', 'QUITTING!']) && J(ex2.err) === J(['Error parsing netmask in "10.0.0.0/x".', '', 'QUITTING!']),
+    '--exclude 寫錯：nbase 的 log_user 是 fatal，訊息自己帶換行，QUITTING! 前面多一行空白');
+    const sv = await nmap(s, 'pc', '-sV 192.0.2.10'), il = await nmap(s, 'pc', '-iL hosts.txt');
+    ok(sv.code === 1 && !sv.out.length && /-sV/.test(sv.hints[0]) && il.code === 1 && J(il.err) === J(['Failed to open input file hosts.txt for reading: No such file or directory (2)']),
+    '還沒做的選項：在 Starting 之前說明、結束碼 1；-iL 開不了檔是 pfatal（strerror 加 errno，沒有 QUITTING!）');
+    const nig = await nmap(s, 'pc', '-T11 -d -p 80 192.0.2.10'), thc = await nmap(s, 'pc', '--thc');
+    ok(nig.err[0] === 'ok nigel' && nig.out.includes('  rtt-timeouts: init 250, min 50, max 300') && nig.out.includes('  max-retries: 2, host-timeout: 900000')
+      && thc.code === 0 && thc.out[0] === '!!Greets to Van Hauser, Plasmoid, Skyper and the rest of THC!!',
+    '-T11 是 -T5（印 ok nigel）；-d 印 Timing report；--thc');
+  }
+  {
+    const s = fresh();
+    const r = await nmap(s, 'pc', 'sudo 192.0.2.10');
+    ok(r.code === 0 && r.out[0] === 'Starting Nmap 7.94SVN ( https://nmap.org ) at 2026-01-05 09:00 CST' && r.out[1] === 'Nmap scan report for 192.0.2.10'
+      && /^Host is up \(0\.000\d\ds latency\)\.$/.test(r.out[2]) && r.out[3] === 'Not shown: 998 closed tcp ports (reset)'
+      && J(r.out.slice(4, 7)) === J(['PORT    STATE SERVICE', '80/tcp  open  http', '443/tcp open  https']) && r.out[7] === 'MAC Address: 18:DB:F2:5F:9D:41 (Dell)' && r.out[8] === ''
+      && /^Nmap done: 1 IP address \(1 host up\) scanned in 0\.0\d seconds$/.test(r.out[9]) && r.out.length === 10 && !r.err.length,
+    'sudo nmap：ARP ping、SYN 掃描 1000 個埠；Not shown 的原因是 reset；MAC 與廠商（nmap-mac-prefixes）；同一個網段不到 0.1 秒');
+    const u = await nmap(s, 'pc', '192.0.2.10');
+    ok(u.out[3] === 'Not shown: 998 closed tcp ports (conn-refused)' && !u.out.some((l) => /^MAC/.test(l)) && /scanned in 0\.\d\d seconds$/.test(u.out.at(-1)),
+    '一般帳號：connect() 掃描，關著的埠是 conn-refused，看不到 MAC');
+    const v = await nmap(s, 'pc', 'sudo -v -p 22,80,443,8080 --reason 192.0.2.10');
+    ok(J(v.out.slice(1, 4)) === J(['Initiating ARP Ping Scan at 09:00', 'Scanning 192.0.2.10 [1 port]', 'Completed ARP Ping Scan at 09:00, 0.00s elapsed (1 total hosts)'])
+      && v.out.includes('Initiating Parallel DNS resolution of 1 host. at 09:00') && v.out.includes('Scanning 192.0.2.10 [4 ports]') && v.out.includes('Discovered open port 80/tcp on 192.0.2.10')
+      && /^Host is up, received arp-response \(/.test(v.out.find((l) => /^Host is up/.test(l))) && v.out.includes('PORT     STATE  SERVICE    REASON') && v.out.includes('22/tcp   closed ssh        reset ttl 64')
+      && v.out.includes('80/tcp   open   http       syn-ack ttl 64') && v.out.includes('Read data files from: /usr/bin/../share/nmap')
+      && v.out.at(-1) === '           Raw packets sent: 5 (204B) | Rcvd: 5 (196B)',
+    '-v：每個階段的 Initiating / Completed、Discovered；--reason（arp-response、syn-ack ttl 64、reset ttl 64）；Raw packets（ARP 28、SYN 44；回來的 ARP 28、SYN-ACK 44、RST 40 位元組）');
+    const sn = await nmap(s, 'pc', '-sn 192.0.2.0/24');
+    ok(J(sn.out.filter((l) => /^Nmap scan report/.test(l))) === J(['Nmap scan report for _gateway (192.0.2.1)', 'Nmap scan report for 192.0.2.10', 'Nmap scan report for 192.0.2.20', 'Nmap scan report for pc (192.0.2.50)'])
+      && /^Nmap done: 256 IP addresses \(4 hosts up\) scanned in \d\.\d\d seconds$/.test(sn.out.at(-1)),
+    '-sn 整個 /24（一般帳號：connect() 到 80、443）：反查是 systemd-resolved（_gateway、自己的名稱）');
+    const sl = await nmap(s, 'pc', '-sL -n 192.0.2.8/30'), dn = await nmap(s, 'pc', '192.0.2.99');
+    ok(J(sl.out.slice(1, -1)) === J(['Nmap scan report for 192.0.2.8', 'Nmap scan report for 192.0.2.9', 'Nmap scan report for 192.0.2.10', 'Nmap scan report for 192.0.2.11', ]) && /^Nmap done: 4 IP addresses \(0 hosts up\) scanned in 0\.0\d seconds$/.test(sl.out.at(-1))
+      && dn.out[1] === 'Note: Host seems down. If it is really up, but blocking our ping probes, try -Pn' && /^Nmap done: 1 IP address \(0 hosts up\)/.test(dn.out[2]),
+    '-sL 只列出來；沒有回應的主機：Note: Host seems down');
+    const pn = await nmap(s, 'pc', 'sudo -Pn -p 80 192.0.2.99'), nm = await nmap(s, 'pc', '-p 80 web');
+    ok(/^Nmap done: 1 IP address \(0 hosts up\)/.test(pn.out.at(-1)) && nm.out[1] === 'Nmap scan report for web (192.0.2.10)',
+    '-Pn 在同一個網段照樣先 ARP（nmap 的文件：要 --disable-arp-ping），沒有回 ARP 的主機是 down；名稱寫的目標印「名稱 (位址)」');
+  }
+  {
+    // 對方的防火牆：DROP 是 filtered（no-response）、REJECT 照原因、tcp-reset 是 closed
+    const s = fresh();
+    const X = (line) => { const r = xtablesRun(line.split(' '), { dev: s.devices.web, state: s, root: true, ctime: () => 'x', rname: () => null, fwd: () => [], readFile: () => ({ err: 'No such file or directory' }), writeFile: () => '', stdin: null }); if (r.changed) settle(s); };
+    X('iptables -A INPUT -p tcp --dport 22 -j DROP');
+    X('iptables -A INPUT -p tcp --dport 8080 -j REJECT');
+    X('iptables -A INPUT -p tcp --dport 8443 -j REJECT --reject-with tcp-reset');
+    X('iptables -A INPUT -p tcp --dport 3306 -j REJECT --reject-with icmp-admin-prohibited');
+    const r = await nmap(s, 'pc', 'sudo --reason -p 22,80,3306,8080,8443 192.0.2.10'), c = await nmap(s, 'pc', '--reason -p 22,3306,8080,8443 192.0.2.10');
+    ok(r.out.includes('22/tcp   filtered ssh        no-response') && r.out.includes('8080/tcp filtered http-proxy port-unreach ttl 64') && r.out.includes('8443/tcp closed   https-alt  reset ttl 64')
+      && r.out.includes('3306/tcp filtered mysql      admin-prohibited ttl 64')
+      && c.out.includes('22/tcp   filtered ssh        no-response') && c.out.includes('8080/tcp closed   http-proxy conn-refused') && c.out.includes('3306/tcp filtered mysql      host-unreach'),
+    'iptables：DROP 是 filtered（no-response）；REJECT 的 port-unreachable 對 SYN 掃描是 filtered，connect() 拿到 ECONNREFUSED 是 closed；admin-prohibited 讓 connect() 拿到 EHOSTUNREACH');
+    // 自己的 OUTPUT 擋下：乙太網路上 root 的 nmap 用 packet socket，iptables 看不到；--send-ip 走 raw socket，sendto() 拿到 EPERM
+    const X2 = (line) => { const r = xtablesRun(line.split(' '), { dev: s.devices.pc, state: s, root: true, ctime: () => 'x', rname: () => null, fwd: () => [], readFile: () => ({ err: 'No such file or directory' }), writeFile: () => '', stdin: null }); if (r.changed) settle(s); };
+    X2('iptables -A OUTPUT -p tcp --dport 80 -j DROP');
+    const eth = await nmap(s, 'pc', 'sudo -p 80 192.0.2.10'), ip = await nmap(s, 'pc', 'sudo --send-ip -p 80 192.0.2.10'), ct = await nmap(s, 'pc', '-Pn -p 80 192.0.2.10');
+    const k = ip.err.findIndex((l) => /^sendto in send_ip_packet_sd: sendto\(5, packet, 44, 0, 192\.0\.2\.10, 16\) => Operation not permitted$/.test(l));
+    ok(eth.out.includes('80/tcp open  http') && ip.out.includes('80/tcp filtered http') && /^sendto in send_ip_packet_sd: sendto\(5, packet, 40, 0, 192\.0\.2\.10, 16\) => Operation not permitted$/.test(ip.err[0])
+      && /^Offending packet: TCP 192\.0\.2\.50:\d+ > 192\.0\.2\.10:80 A ttl=\d+ id=\d+ iplen=40  seq=\d+ win=1024 $/.test(ip.err[1])
+      && k > 0 && /^Offending packet: TCP 192\.0\.2\.50:\d+ > 192\.0\.2\.10:80 S ttl=\d+ id=\d+ iplen=44  seq=\d+ win=1024 <mss 1460>$/.test(ip.err[k + 1])
+      && ct.err.filter((l) => l === "Strange read error from 192.0.2.10 (1 - 'Operation not permitted')").length === 1 && ct.out.includes('80/tcp filtered http'),
+    '自己的 OUTPUT DROP：預設送乙太網路訊框不受影響（open）；--send-ip 印 Sendto 的錯誤與 Offending packet（先是 -PA80 的 ping，再來是 SYN）；connect() 是 Strange read error（EPERM），埠是預設的 filtered');
+  }
+  {
+    // 擷取：探測與回應照時間排（ARP、SYN、SYN-ACK、自己的核心回 RST）
+    const s = fresh();
+    setCapture(s, 'web', true);
+    await nmap(s, 'pc', 'sudo -p 80,22 192.0.2.10');
+    const fr = captureOf(s, 'web').frames.filter((f) => f.proto === 'arp' || (f.proto === 'tcp' && (f.dport === 80 || f.dport === 22 || f.sport === 80 || f.sport === 22)));
+    const kind = (f) => (f.proto === 'arp' ? 'arp' : `${f.reply ? 'r' : 'q'}${f.rst ? (f.rstOnly ? 'R' : 'RA') : f.ack ? 'A' : f.reply ? 'SA' : 'S'}:${f.reply ? f.sport : f.dport}`);
+    const ks = fr.map(kind), syn = fr.filter((f) => kind(f).startsWith('qS:')), sa = fr.find((f) => kind(f) === 'rSA:80');
+    const inc = fr.every((f, k) => k === 0 || f.t >= fr[k - 1].t), b = syn.length ? frameBytes(syn[0]) : [], sb = sa ? frameBytes(sa) : [];
+    ok(ks[0] === 'arp' && ks[1] === 'arp' && syn.length === 2 && syn[0].sport === syn[1].sport && syn[0].len === 58 && (b[48] << 8 | b[49]) === 1024 && J(b.slice(54, 58)) === J([2, 4, 5, 0xb4])
+      && sa && sa.len === 58 && (sb[48] << 8 | sb[49]) === 64240 && ks.includes('qR:80') && ks.includes('rRA:22') && ks.indexOf('qR:80') > ks.indexOf('rSA:80') && inc && fr.at(-1).t - fr[0].t < 0.05,
+    '擷取（web）：ARP 問答；兩個 SYN 用同一個來源埠、58 個位元組（只帶 MSS）、視窗 1024；80 回 SYN-ACK（也只帶 MSS、視窗 64240），nmap 那邊的核心回 RST；22 回 RST-ACK；時間照先後、都在 50 毫秒以內');
+  }
+  {
+    // ICMP 錯誤的速率限制：Linux 一個目的地每秒一個、最多存 6 個；-sU 因此很慢
+    const s = fresh();
+    const g = icmpLimiter(s, parseIp('192.0.2.50')), web = s.devices.web, gw = s.devices.r1;
+    s.clock = 100;
+    const burst = [1, 2, 3, 4, 5, 6, 7].map(() => g(web) === false);
+    s.clock = 101;
+    const after = g(web) === false, again = g(web) === false;
+    const cg = [g(gw) === false, g(gw) === false];
+    ok(J(burst) === J([true, true, true, true, true, true, false]) && after && !again && cg[0] && !cg[1],
+    'icmpLimiter：Linux 一開始可以連續 6 個，之後每秒一個；IOS 500 毫秒一個、沒有存量');
+    const u = await nmap(s, 'pc', 'sudo -v -sU -p 1-20 192.0.2.10');
+    const t = +/scanned in ([\d.]+) seconds/.exec(u.out.find((l) => /^Nmap done/.test(l)))[1];
+    const ns = u.out.find((l) => /^Not shown/.test(l)) || '', rows = u.out.filter((l) => /^\d+\/udp /.test(l));
+    const closed = +(/(\d+) closed udp ports \(port-unreach\)/.exec(ns) || [0, 0])[1] + rows.filter((l) => / closed /.test(l)).length;
+    ok(t > 5 && t < 60 && closed >= 6 && closed + rows.filter((l) => /open\|filtered/.test(l)).length === 20 && u.out.includes('Increasing send delay for 192.0.2.10 from 0 to 50 due to max_successful_tryno increase to 4'),
+    '-sU 20 個關著的埠：對方的 Port Unreachable 先一口氣 6 個、之後每秒一個；nmap 看到要重送好幾次才有回應，加大送出延遲（-v 印 Increasing send delay），好幾秒才掃完');
+  }
+  {
+    // --packet-trace：SENT / RCVD（libnetutil 的 ippackethdrinfo）、ARP、connect() 的 CONN；反查的 nsock 記錄（NSOCK INFO，印在 stderr）
+    const s = fresh();
+    const r = await nmap(s, 'pc', 'sudo -v --packet-trace -p 22,80 192.0.2.10');
+    const tr = r.out.filter((l) => /^(SENT|RCVD) /.test(l)), tm = tr.map((l) => +l.match(/\((\d+\.\d{4})s\)/)[1]);
+    const ns = r.err.filter((l) => /^NSOCK INFO \[\d+\.\d{3}0s\] /.test(l)).map((l) => l.replace(/^NSOCK INFO \[[\d.]+s\] /, ''));
+    const ini = r.all.indexOf('Initiating Parallel DNS resolution of 1 host. at 09:00');
+    ok(tr[0] === 'SENT (' + tr[0].slice(6, 12) + 's) ARP who-has 192.0.2.10 tell 192.0.2.50' && /^RCVD \(\d\.\d{4}s\) ARP reply 192\.0\.2\.10 is-at 18:DB:F2:5F:9D:41$/.test(tr[1])
+      && tr.some((l) => /^SENT \(\d\.\d{4}s\) TCP 192\.0\.2\.50:\d+ > 192\.0\.2\.10:80 S ttl=\d+ id=\d+ iplen=44  seq=\d+ win=1024 <mss 1460>$/.test(l))
+      && tr.some((l) => /^RCVD \(\d\.\d{4}s\) TCP 192\.0\.2\.10:80 > 192\.0\.2\.50:\d+ SA ttl=64 id=\d+ iplen=44  seq=\d+ win=64240 <mss 1460>$/.test(l))
+      && tr.some((l) => /^RCVD \(\d\.\d{4}s\) TCP 192\.0\.2\.10:22 > 192\.0\.2\.50:\d+ RA ttl=64 id=\d+ iplen=40  seq=0 win=0 $/.test(l))
+      && tr.length === 6 && tm.every((v, k) => k === 0 || v >= tm[k - 1])
+      && J(ns.slice(0, 6)) === J(['nsock_iod_new2(): nsock_iod_new (IOD #1)', 'nsock_connect_udp(): UDP connection requested to 192.0.2.53:53 (IOD #1) EID 8',
+        'nsock_read(): Read request from IOD #1 [192.0.2.53:53] (timeout: -1ms) EID 18', 'nsock_write(): Write request for 41 bytes to IOD #1 EID 27 [192.0.2.53:53]',
+        'nsock_trace_handler_callback(): Callback: CONNECT SUCCESS for EID 8 [192.0.2.53:53]', 'nsock_trace_handler_callback(): Callback: WRITE SUCCESS for EID 27 [192.0.2.53:53]'])
+      && /^nsock_trace_handler_callback\(\): Callback: READ SUCCESS for EID 18 \[192\.0\.2\.53:53\] \(41 bytes\): .{2}\.{11}10\.2\.0\.192\.in-addr\.arpa\.{5}$/.test(ns[6])
+      && J(ns.slice(7)) === J(['nsock_read(): Read request from IOD #1 [192.0.2.53:53] (timeout: -1ms) EID 34', 'nsock_iod_delete(): nsock_iod_delete (IOD #1)', 'nevent_delete(): nevent_delete on event #34 (type READ)'])
+      && ini > r.all.indexOf('E:' + r.err.find((l) => /nsock_read\(\)/.test(l))) && ini < r.all.indexOf('E:' + r.err.find((l) => /nsock_write\(\)/.test(l))),
+    '--packet-trace：ARP、SYN（44 位元組、win 1024、MSS）、SYN-ACK、RST（seq 0、win 0），時間照順序；反查的 nsock：事件編號 (序號 << 3) | 種類，開好 socket 才印 Initiating，回應照 isprint 印出來');
+    const c = await nmap(s, 'pc', '--packet-trace -n -p 22,80 192.0.2.10');
+    const conn = c.out.filter((l) => /^CONN /.test(l)).map((l) => l.replace(/^CONN \(\d+\.\d{4}s\) /, ''));
+    ok(conn.includes('TCP localhost > 192.0.2.10:80 => Operation now in progress') && conn.includes('TCP localhost > 192.0.2.10:80 => Connected')
+      && conn.includes('TCP localhost > 192.0.2.10:22 => Operation now in progress') && conn.includes('TCP localhost > 192.0.2.10:22 => Connection refused')
+      && !c.out.some((l) => /^(SENT|RCVD) /.test(l)) && !c.err.some((l) => /^NSOCK/.test(l)),
+    '一般帳號：connect() 的 CONN（Operation now in progress、Connected、Connection refused）；-n 不反查');
+    const u = await nmap(s, 'pc', 'sudo --packet-trace -n -sU -p 53,1 192.0.2.10');
+    ok(u.out.some((l) => /^SENT \(\d\.\d{4}s\) UDP 192\.0\.2\.50:\d+ > 192\.0\.2\.10:53 ttl=\d+ id=\d+ iplen=58 $/.test(l))
+      && u.out.some((l) => /^SENT \(\d\.\d{4}s\) UDP 192\.0\.2\.50:\d+ > 192\.0\.2\.10:1 ttl=\d+ id=\d+ iplen=28 $/.test(l))
+      && u.out.some((l) => /^RCVD \(\d\.\d{4}s\) ICMP \[192\.0\.2\.10 > 192\.0\.2\.50 Port 53 unreachable \(type=3\/code=3\) \] IP \[ttl=64 id=\d+ iplen=86 \]$/.test(l))
+      && u.out.some((l) => /^RCVD \(\d\.\d{4}s\) ICMP \[192\.0\.2\.10 > 192\.0\.2\.50 Port unreachable \(type=3\/code=3\) \] IP \[ttl=64 id=\d+ iplen=56 \]$/.test(l)),
+    '-sU：53 帶 version.bind 的查詢（58 位元組）；Linux 的 ICMP 引用整個封包，引用到 UDP 標頭之後才印得出埠號');
+    const p = await nmap(s, 'pc', 'sudo --packet-trace -n -sn --send-ip 192.0.2.20');
+    const eq = p.out.map((l) => l.match(/^SENT .* Echo request \(type=8\/code=0\) id=(\d+) seq=0\] IP \[ttl=\d+ id=\d+ iplen=28 \]$/)).find(Boolean);
+    ok(eq && +eq[1] >= 1 && p.out.some((l) => new RegExp(`^RCVD .* Echo reply \\(type=0/code=0\\) id=${eq[1]} seq=0\\] IP \\[ttl=64 id=\\d+ iplen=28 \\]$`).test(l))
+      && p.out.some((l) => /^SENT .* Timestamp request \(type=13\/code=0\) id=\d+ seq=0 orig=0 recv=0 trans=0\] IP \[ttl=\d+ id=\d+ iplen=40 \]$/.test(l))
+      && p.out.some((l) => /^SENT .* TCP 192\.0\.2\.50:\d+ > 192\.0\.2\.20:443 S ttl/.test(l)) && p.out.some((l) => /^SENT .* TCP 192\.0\.2\.50:\d+ > 192\.0\.2\.20:80 A ttl/.test(l)),
+    '--send-ip 的主機探索：Echo（識別碼是亂數、回覆一樣）、SYN 443、ACK 80、Timestamp');
+    const d2 = await nmap(s, 'pc', 'sudo -d2 --packet-trace -n -p 80 192.0.2.10'), d3 = await nmap(s, 'pc', 'sudo -d3 --packet-trace -n -p 80 192.0.2.10');
+    ok(d2.out.some((l) => /^SENT \(\d\.\d{4}s\) TCP \[192\.0\.2\.50:\d+ > 192\.0\.2\.10:80 S seq=\d+ win=1024 csum=0x[0-9A-F]{4} <mss 1460>\] IP \[ttl=\d+ id=\d+ proto=6 csum=0x[0-9a-f]{4} iplen=44 \]$/.test(l))
+      && d3.out.some((l) => /^RCVD \(\d\.\d{4}s\) TCP \[192\.0\.2\.10:80 > 192\.0\.2\.50:\d+ SA seq=\d+ ack=\d+ off=6 res=0 win=64240 csum=0x[0-9A-F]{4} urp=0 <mss 1460>\] IP \[ver=4 ihl=5 tos=0x00 iplen=44 id=\d+ flg=D foff=0 ttl=64 proto=6 csum=0x[0-9a-f]{4}\]$/.test(l)),
+    '-d2 印 MEDIUM_DETAIL（加上檢查碼）、-d3 印 HIGH_DETAIL（每個欄位；Linux 的 SYN-ACK 設 DF）');
+  }
+  {
+    // 反查：照 /etc/resolv.conf（或 --dns-servers）、/etc/hosts 先讀進快取；伺服器拒絕、SERVFAIL、沒有伺服器
+    const s = fresh();
+    const rf = await nmap(s, 'pc', 'sudo -v -d --packet-trace -sn 192.0.2.10', { rdns: () => ({ refused: true, ms: 0.3 }) });
+    const ci = rf.all.indexOf('Completed Parallel DNS resolution of 1 host. at 09:00, 13.00s elapsed');
+    ok(rf.err.filter((l) => /Callback: READ ERROR \[Connection refused \(111\)\] for EID \d+ \[192\.0\.2\.53:53\]$/.test(l)).length === 3
+      && rf.out.filter((l) => l === 'mass_dns: warning: got a READ:ERROR in read_evt_handler()').length === 3
+      && rf.out.includes('mass_rdns: Using DNS server 192.0.2.53') && rf.out.includes('mass_rdns: 13.00s 0/1 [#: 1, OK: 0, NX: 0, DR: 0, SF: 0, TR: 3]')
+      && ci > 0 && rf.all[ci + 1] === 'E:' + rf.err.find((l) => /nsock_iod_delete \(IOD #1\)/.test(l))
+      && rf.out.includes('DNS resolution of 1 IPs took 13.00s. Mode: Async [#: 1, OK: 0, NX: 0, DR: 1, SF: 0, TR: 3, CN: 0]') && rf.out.includes('Nmap scan report for 192.0.2.10'),
+    '伺服器的 53 沒開：nsock 讀到 ECONNREFUSED，nmap 等逾時（4、4、5 秒）重送，三次都不行就放棄；放棄的時候先印 Completed 才關 socket');
+    const sf = await nmap(s, 'pc', 'sudo -d -sn 192.0.2.10', { rdns: () => ({ name: null, rcode: 2, ms: 1 }) });
+    ok(sf.out.some((l) => /^DNS resolution of 1 IPs took 0\.0\ds\. Mode: Async \[#: 1, OK: 0, NX: 0, DR: 1, SF: 3, TR: 3, CN: 0\]$/.test(l)),
+    'SERVFAIL：當作逾時馬上重送（不用等），三次之後放棄');
+    const two = await nmap(s, 'pc', 'sudo -d --packet-trace -sn --dns-servers 192.0.2.53,198.51.100.53 192.0.2.10');
+    ok(two.out.indexOf('mass_rdns: Using DNS server 192.0.2.53') < two.out.indexOf('mass_rdns: Using DNS server 198.51.100.53')
+      && two.err.some((l) => /nsock_connect_udp\(\): UDP connection requested to 198\.51\.100\.53:53 \(IOD #1\) EID 8$/.test(l))
+      && two.err.some((l) => /nsock_connect_udp\(\): UDP connection requested to 192\.0\.2\.53:53 \(IOD #2\) EID 24$/.test(l)),
+    '--dns-servers：add_dns_server 是 push_front，最後一台是 IOD #1、先問它');
+    const no = await nmap(s, 'pc', 'sudo -sn 192.0.2.1,10', { files: { '/etc/resolv.conf': null } });
+    ok(J(no.err) === J(['mass_dns: warning: Unable to open /etc/resolv.conf. Try using --system-dns or specify valid servers with --dns-servers: No such file or directory',
+      'mass_dns: warning: Unable to determine any DNS servers. Reverse DNS is disabled. Try using --system-dns or specify valid servers with --dns-servers'])
+      && no.out.includes('Nmap scan report for 192.0.2.1'),
+    '沒有 /etc/resolv.conf：gh_perror 的警告，接著「Unable to determine any DNS servers」，不反查');
+    const lo = await nmap(s, 'pc', 'sudo -v --packet-trace -sn 127.0.0.1');
+    ok(lo.out.includes('Nmap scan report for localhost (127.0.0.1)') && !lo.err.some((l) => /^NSOCK/.test(l)) && !lo.out.some((l) => /DNS resolution/.test(l)),
+    '/etc/hosts 裡的位址：nmap 自己先讀進快取，不問 DNS（連 nsock 都不開）');
+    const sy = await nmap(s, 'pc', '-v --system-dns -sn 192.0.2.1');
+    ok(sy.out.includes('Initiating System DNS resolution of 1 host. at 09:00') && sy.out.includes('Nmap scan report for _gateway (192.0.2.1)'),
+    '--system-dns：getnameinfo 一個一個問');
+  }
+  {
+    // 逾時的計算（timing.cc 的 adjust_timeouts2）
+    const P = { minRtt: 100, maxRtt: 10000, scanDelay: 0 };
+    const to = newTo(1000);
+    adjustTo(to, 160, P);
+    const a = { ...to };
+    adjustTo(to, 400, P);
+    ok(a.srtt === 160 && a.rttvar === 5000 && a.timeout === 100000 && to.srtt === 160 + (240 >> 3) && to.rttvar === 5000 + ((240 - 5000) >> 2) && to.timeout === 100000
+      && (() => { const x = newTo(1000); adjustTo(x, 3000000, P); return x.timeout === 10000000; })(),
+    'adjust_timeouts2：第一個樣本 rttvar 至少 5 毫秒、timeout = srtt + 4·rttvar，夾在 --min-rtt-timeout 與 --max-rtt-timeout 之間');
+  }
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

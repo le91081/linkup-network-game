@@ -2,7 +2,7 @@
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { fmtIp, isPrivate, parseIp } from '../ip.js';
 import { ipMtu } from '../mtu.js';
-import { QUIET, ephPort, hash, initTtl, selMatch, setQuiet } from './core.js';
+import { QUIET, ephPort, hash, initTtl, osOf, selMatch, setQuiet } from './core.js';
 import { dropCode, forward, isLocal, mutedWhy, noRouteReason, pktDesc, portUnreachMuted, REJECT_CODE, sessionTtl, SYN_RTO, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
 import { hasNf, nfHook, nfWhy } from '../netfilter.js';
 import { debugOf } from '../wire.js';
@@ -177,6 +177,8 @@ function icmpBack(state, ctx, ptb, senderId) {
       : `ICMP: dst (${fmtIp(p.dst)}) ${un === 'A' ? 'administratively prohibited unreachable' : un === 'H' ? 'host unreachable' : un === 'U' ? 'port unreachable' : 'net unreachable'} sent to ${fmtIp(p.src)}`);
   }
   const ic = { proto: 'icmp', icmpErr: tx ? 'timex' : un ? 'unreach' : 'frag', ...(tx ? {} : un ? { code } : { mtu: ptb.mtu }), src: srcIp, dst: p.src, sport: 0, dport: 0, ttl: ptb.ttl ?? initTtl(r), reply: false, len: 56, inner: { proto: p.proto, src: p.src, sport: p.sport, dst: p.dst, dport: p.dport, ttl: p.ttl } };
+  // nmap 的探測（大小是知道的）：Linux 的 icmp_send 引用整個原本的封包（整個錯誤訊息最多 576 個位元組），Cisco 這些只引用 IP 標頭加 8 個位元組
+  if (p.nm && p.len) { ic.inner = { ...ic.inner, len: p.len, nm: p.nm, ...(p.ack ? { ack: true } : {}) }; if (osOf(r) !== 'net') ic.len = Math.min(576, 28 + p.len); }
   const f = forward(state, ctx, r.id, ic);
   if (f.ok && f.dev === senderId) {
     ctx.log.push({ dev: senderId, kind: 'rx', text: tx
@@ -355,10 +357,11 @@ function transactInner(state, fromId, spec) {
   }
   const id = 1000 + (pktSeq++ % 20000);
   const icmp = spec.proto === 'icmp';
-  const sp = icmp ? id : spec.sport ?? ephPort(src, id); // ICMP 沒有埠，這裡放的是識別碼
+  const sp = icmp ? (spec.nm && spec.sport ? spec.sport : id) : spec.sport ?? ephPort(src, id); // ICMP 沒有埠，這裡放的是識別碼（nmap 的探測自己給）
   // 從網際網路上的用戶端連進來：到業者的閘道之前，已經在骨幹裡走了幾站
   const far = src.kind === 'internet' && !src.ifaces.some((i) => i.rt && i.rt.ip === srcIp) ? ispPath(src, srcIp, spec.dst).hops.length + 1 : 0;
-  const pkt = { proto: spec.proto, src: srcIp, dst: spec.dst, sport: sp, dport: icmp ? 0 : spec.dport, ttl: spec.ttl || initTtl(src, srcIp) - far, reply: false, data: spec.data || null, ...(spec.size ? { len: +spec.size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.host ? { host: spec.host } : {}), ...(spec.qname ? { qname: spec.qname } : {}), ...(spec.attack ? { attack: spec.attack } : {}), ...(spec.mail ? { mail: spec.mail } : {}), ...(spec.flood ? { flood: true } : {}), ...(spec.ecmp ? { ecmp: spec.ecmp } : {}), ...(spec.oif ? { oif: spec.oif } : {}), ...(spec.retx && spec.proto === 'tcp' ? { retx: +spec.retx } : {}), ...(icmp && spec.icmpSeq != null ? { icmpId: spec.icmpId, icmpSeq: spec.icmpSeq, icmpT: state.clock || 0 } : {}) };
+  const pkt = { proto: spec.proto, src: srcIp, dst: spec.dst, sport: sp, dport: icmp ? 0 : spec.dport, ttl: spec.ttl || initTtl(src, srcIp) - far, reply: false, data: spec.data || null, ...(spec.size ? { len: +spec.size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.host ? { host: spec.host } : {}), ...(spec.qname ? { qname: spec.qname } : {}), ...(spec.attack ? { attack: spec.attack } : {}), ...(spec.mail ? { mail: spec.mail } : {}), ...(spec.flood ? { flood: true } : {}), ...(spec.ecmp ? { ecmp: spec.ecmp } : {}), ...(spec.oif ? { oif: spec.oif } : {}), ...(spec.retx && spec.proto === 'tcp' ? { retx: +spec.retx } : {}), ...(icmp && spec.icmpSeq != null ? { icmpId: spec.icmpId, icmpSeq: spec.icmpSeq, icmpT: state.clock || 0 } : {}),
+    ...(spec.nm ? { nm: spec.nm } : {}), ...(spec.rawEth ? { rawEth: true } : {}), ...(spec.tcpAck && spec.proto === 'tcp' ? { ack: true, lone: true } : {}), ...(icmp && spec.icmpType ? { icmp: spec.icmpType } : {}) };
   if (spec.proto === 'tcp' || spec.proto === 'udp') { ctx.sport = sp; ctx.srcIp = srcIp; }
   ctx.log.push({ dev: fromId, kind: 'tx', text: `${pkt.retx ? `等了 ${SYN_RTO[pkt.retx - 1] || 64} 秒沒有回答，重送` : '送出'} ${pktDesc(pkt)}` });
   const a = forward(state, ctx, fromId, pkt);
@@ -371,7 +374,7 @@ function transactInner(state, fromId, spec) {
     const res = { ok: false, reason: a.reason, failDev: a.dev, phase: 'request', responder: a.dev, fwRej: a.fwRej };
     if (a.fwRej === 'tcp-reset' && pkt.proto === 'tcp') {
       const who = state.devices[a.dev];
-      const rst = { proto: 'tcp', src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport, ttl: initTtl(who, pkt.dst), reply: true, rst: true };
+      const rst = { proto: 'tcp', src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport, ttl: initTtl(who, pkt.dst), reply: true, rst: true, ...(pkt.lone ? { rstOnly: true } : {}), ...(pkt.nm ? { nm: pkt.nm } : {}) };
       ctx.log.push({ dev: a.dev, kind: 'rx', text: `REJECT --reject-with tcp-reset：${who.name} 的核心回覆 ${pktDesc(rst)}` });
       const b = forward(state, ctx, a.dev, rst);
       if (b.ok && b.dev === fromId) { res.rst = true; ctx.rttl = rst.ttl; ctx.log.push({ dev: fromId, kind: 'drop', text: `收到 ${fmtIp(spec.dst)} 的 RST：連線被拒絕 (Connection refused)` }); }
@@ -394,8 +397,10 @@ function transactInner(state, fromId, spec) {
   }
   // traceroute 的探測封包：spec.probe 是這一站的第幾個（0 起）。IOS 的 ICMP unreachable 有速率限制（ip icmp rate-limit unreachable，預設 500 毫秒一個）：
   // 第一個探測的回答一到，traceroute 馬上送第二個 —— 它就得不到回答（等 3 秒逾時之後送的第三個又有了）：熟悉的「1 msec * 1 msec」。Time Exceeded 不受這個限制
+  // spec.icmpGate（nmap -sU）：送的人自己記著對方的 ICMP 速率限制（Linux 每秒一個、可以累積 6 個；IOS 500 毫秒一個），回傳原因就是這一個不回
   const limited = (id) => {
     const d = state.devices[id];
+    if (spec.icmpGate) { const why = spec.icmpGate(d); if (why) ctx.log.push({ dev: id, kind: 'info', text: why }); return !!why; }
     if (spec.probe !== 1 || !(d.kind === 'router' || d.kind === 'l3switch' || d.kind === 'mswitch')) return false;
     ctx.log.push({ dev: id, kind: 'info', text: `${d.name} 的 ICMP unreachable 有速率限制（500 毫秒一個）：緊接著的這一個不回` });
     return true;
@@ -454,7 +459,7 @@ function transactInner(state, fromId, spec) {
       // RST 是真的封包：對方的核心回 RST, ACK，沿著回程的路走回來 —— 路上的 ACL（established 比對得到）、NAT、防火牆的連線表照樣算。
       // 回得來，用戶端才知道「被拒絕」（Connection refused）；回不來的話它什麼都沒收到，只能一直重送 SYN 到逾時
       const who = state.devices[a.dev];
-      const rst = { proto: 'tcp', src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport, ttl: initTtl(who, pkt.dst) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, rst: true };
+      const rst = { proto: 'tcp', src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.sport, ttl: initTtl(who, pkt.dst) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, rst: true, ...(pkt.lone ? { rstOnly: true } : {}), ...(pkt.nm ? { nm: pkt.nm } : {}) };
       ctx.log.push({ dev: a.dev, kind: 'rx', text: `那個埠不接受連線，回覆 ${pktDesc(rst)}：重設這條連線` });
       const b = forward(state, ctx, a.dev, rst);
       if (b.ok && b.dev === fromId && rst.src === spec.dst) {
@@ -535,7 +540,22 @@ function transactInner(state, fromId, spec) {
   const resp = state.devices[a.dev];
   // 目的地是網際網路上的主機（不是業者的閘道自己）：業者的骨幹裡還有幾站，回應回到業者的閘道時 TTL 已經少了這麼多
   if (resp.kind === 'internet' && !resp.ifaces.some((i) => i.rt && i.rt.ip === rv.src)) ctx.isp = ispPath(resp, rv.src, rv.dst);
-  const rp = { proto: pkt.proto, ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ...(icmp && spec.size ? { len: +spec.size } : {}), ...(spec.retxBack && spec.proto === 'tcp' ? { retx: true } : {}), ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}) };
+  // ACK 探測（nmap 的 -PA、-sA）：對方沒有這條連線，不管那個埠有沒有程式在聽，核心都回 RST（只有 RST，序號是探測的確認號）
+  if (pkt.lone) {
+    const rst = { proto: 'tcp', ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, rst: true, rstOnly: true, ...(pkt.nm ? { nm: pkt.nm } : {}) };
+    ctx.log.push({ dev: a.dev, kind: 'rx', text: `沒有這條連線（只有 ACK 的封包），回覆 ${pktDesc(rst)}` });
+    const b = forward(state, ctx, a.dev, rst);
+    if (b.ok && b.dev === fromId && rst.src === spec.dst) { ctx.rttl = rst.ttl; return done({ ok: false, rst: true, unfiltered: true, responder: a.dev, phase: 'request', reason: `${resp.name} 回了 RST：封包到得了（沒有被過濾）` }); }
+    return done({ ok: false, phase: 'reply', failDev: b.dev, responder: a.dev, rstLost: true, reason: `${resp.name} 回的 RST 沒有回到 ${src.name}：${b.ok ? `被送到 ${state.devices[b.dev].name}` : b.reason}` });
+  }
+  // mute 也可以是函式：(收到的設備, 封包) => 不回的原因（字串）或 false（照樣回）
+  const mute = typeof spec.mute === 'function' ? spec.mute(resp, pkt) : spec.mute;
+  if (mute && spec.proto !== 'tcp') {
+    const why = typeof mute === 'string' ? mute : `${resp.name} 收到了，但是那個程式不回這種內容`;
+    ctx.log.push({ dev: a.dev, kind: 'info', text: why });
+    return done({ ok: false, delivered: true, silentApp: true, responder: a.dev, phase: 'reply', reason: why });
+  }
+  const rp = { proto: pkt.proto, ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ...(icmp && spec.size ? { len: +spec.size } : {}), ...(spec.retxBack && spec.proto === 'tcp' ? { retx: true } : {}), ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}), ...(pkt.nm ? { nm: pkt.nm } : {}), ...(pkt.icmp ? { icmp: pkt.icmp } : {}) };
   ctx.log.push({ dev: a.dev, kind: 'rx', text: `收到請求，回覆 ${pktDesc(rp)}` });
   const b = forward(state, ctx, a.dev, rp);
   if (b.ok) ctx.rttl = rp.ttl; // 回應到達時剩下的 TTL（ping 顯示的就是這個）
@@ -552,6 +572,12 @@ function transactInner(state, fromId, spec) {
     return done({ ok: false, reason, failDev: fromId, phase: 'reply', responder: a.dev });
   }
   const seenSrc = pkt.src;
+  if (spec.proto === 'tcp' && spec.half) {
+    const r = { proto: 'tcp', src: srcIp, dst: spec.dst, sport: sp, dport: spec.dport, ttl: initTtl(src), reply: false, rst: true, rstOnly: true };
+    ctx.log.push({ dev: fromId, kind: 'tx', text: `收到 SYN-ACK：那個埠開著。SYN 是 nmap 自己用 raw socket 送的，${src.name} 的核心不認得這條連線，回 ${pktDesc(r)}（連線沒有建立，對方的程式什麼都不知道）` });
+    forward(state, ctx, fromId, r);
+    return done({ ok: true, half: true, responder: a.dev, srcIp, seenSrc: pkt.src, sport: sp });
+  }
   if (spec.proto === 'tcp') {
     // TCP 要三個封包才算建立連線：SYN → SYN-ACK → ACK
     const ack = { proto: 'tcp', src: srcIp, dst: spec.dst, sport: sp, dport: spec.dport, ttl: initTtl(src), reply: false, ack: true };
@@ -560,6 +586,12 @@ function transactInner(state, fromId, spec) {
     if (!c.ok) return done({ ok: false, reason: '三向交握的最後一步 (ACK) 沒有送達：' + c.reason, failDev: c.dev, phase: 'ack', responder: a.dev });
     ctx.log.push({ dev: c.dev, kind: 'ok', text: 'TCP 連線建立完成（SYN → SYN-ACK → ACK），可以開始傳送資料' });
     if (!QUIET) sockAccepted(state, a.dev, spec.dport);
+    if (spec.abort) {
+      const r = { proto: 'tcp', src: srcIp, dst: spec.dst, sport: sp, dport: spec.dport, ttl: initTtl(src), reply: false, ack: true, rst: true, seq: 1, ackno: 1 };
+      ctx.log.push({ dev: fromId, kind: 'tx', text: `連上了就關掉（SO_LINGER 是 0）：送出 ${pktDesc(r)}，不留 TIME-WAIT` });
+      forward(state, ctx, fromId, r);
+      return done({ ok: true, aborted: true, responder: a.dev, srcIp, seenSrc: pkt.src, sport: sp });
+    }
     // 測試用的連線建立之後就由用戶端關閉 (FIN)：連線表裡的項目進入關閉中的狀態，很快就會被清掉
     // 要保持的連線（SSH / Telnet）不關閉，之後每送一次資料，閒置的計時就重新開始
     // 交握完成之後送一個裝滿的資料區段（設了 DF）：MTU 的問題要到這一步才會出現

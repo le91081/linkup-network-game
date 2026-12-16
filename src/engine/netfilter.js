@@ -228,6 +228,7 @@ const TF = { FIN: 1, SYN: 2, RST: 4, PSH: 8, ACK: 16, URG: 32, ECE: 64, CWR: 128
 export const TCP_FLAGS = TF;
 /** 模擬的 TCP 封包帶了哪些旗標 */
 export function tcpFlags(p) {
+  if (p.rst && p.rstOnly) return TF.RST;
   if (p.rst) return p.reply || p.ack ? TF.RST | TF.ACK : TF.RST;
   if (p.fin) return TF.FIN | TF.ACK;
   if (p.data) return TF.PSH | TF.ACK;
@@ -242,6 +243,7 @@ function icmpOf(p, v6) {
     const n = { 'echo-request': 128, 'echo-reply': 129, ns: 135, na: 136, rs: 133, ra: 134, redirect: 137 }[p.icmp];
     return { t: n ?? (p.reply ? 129 : 128), c: 0 };
   }
+  if (p.icmp === 'timestamp') return { t: p.reply ? 14 : 13, c: 0 };
   if (p.icmpErr === 'timex') return { t: 11, c: 0 };
   if (p.icmpErr === 'unreach') return { t: 3, c: p.code || 0 };
   if (p.icmpErr === 'frag') return { t: 3, c: 4 };
@@ -251,6 +253,7 @@ function icmpOf(p, v6) {
 export function ctOf(p) {
   if (p.icmpErr || p.err) return 'RELATED';
   if (p.reply) return 'ESTABLISHED';
+  if (p.lone) return 'NEW';
   if (p.proto === 'tcp' && (p.ack || p.fin || p.data || p.bulk || p.rst)) return 'ESTABLISHED';
   return 'NEW';
 }

@@ -14,9 +14,9 @@ import { trLines, trParse } from './term-text.js';
 import { GREP_HELP, GREP_VERSION, colorWhen, grepColors, grepLine, sgrWrap } from './term-grep.js';
 import { pcreRegex } from './term-pcre.js';
 
-/** bash 的變數（echo $HOME）：$名稱、${名稱}、$? */
+/** bash 的變數（echo $HOME）：$名稱、${名稱}、$?、$$（這個 shell 的 pid） */
 const expandVar = (s, k, vars) => {
-  const m = s.slice(k + 1).match(/^(?:\{(\w+|\?)\}|(\w+|\?))/);
+  const m = s.slice(k + 1).match(/^(?:\{(\w+|[?$])\}|(\w+|[?$]))/);
   if (!m) return null;
   const name = m[1] || m[2];
   return { v: vars && vars[name] != null ? String(vars[name]) : '', len: m[0].length };

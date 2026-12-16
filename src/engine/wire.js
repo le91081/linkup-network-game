@@ -29,6 +29,8 @@ const PROTO_NO = { icmp: 1, tcp: 6, udp: 17, esp: 50 };
 export function frameLen(f) {
   const tag = f.tag != null ? 4 : 0;
   if (f.no != null && f.len) return f.len; // 擷取下來的訊框（有編號）：len 已經是整個訊框的長度
+  // nmap 的 SYN 只帶 MSS：對方的 SYN-ACK 也只回 MSS（IP 44）
+  if (f.nm && f.proto === 'tcp' && f.reply && !f.ack && !f.rst && !f.fin && !f.data && !f.v6) return 58 + tag;
   if (f.len) return f.len + 14 + tag; // 知道 IP 封包有多大（大的 ping、TCP 的資料區段、ICMP 需要分段）
   if (f.proto === 'arp') return 42 + tag;
   if (f.proto === 'stp') return (f.stp.ver === 3 ? 119 : 60) + tag; // 設定 BPDU 35、RST BPDU 36 個位元組（補到 60）；MST BPDU 另外帶區域的設定
@@ -329,8 +331,44 @@ function record(state, devId, f, how, at, port) {
   if (!sinks.length) return;
   // 補送的封包（engine/connjob.js：時間一次跳了很多秒，時鐘暫時撥回它該送的那一秒）：照那個時間排回去，同一趟裡的先後照舊
   const rp = state.dyn.replay;
+  // nmap 的探測（engine/nmapscan.js）：每一個探測有精確的送出時間 t；往返時間要等探測走完才知道，先記下來，exactDone() 再排到正確的時間
+  if (at == null && rp && rp.exact) {
+    // 回應：探測本身是 ARP 的話是 ARP reply，其他的探測不算路上順便做的 ARP
+    const e = rp.exact, k = (e.k = (e.k || 0) + 1), from = devId === e.from;
+    const back = e.arp ? f.proto === 'arp' && f.arp && f.arp.op === 2 : f.proto !== 'arp' && (f.reply || f.err || f.icmpErr);
+    if (e.phase === 0 && back) e.phase = 1;
+    const ph = e.phase;
+    if (from && ph === 1 && back) e.phase = 2;
+    for (const x of sinks) { const r = keep(state, x, devId, f, how, e.t + k * 1e-6, x === tp ? port : undefined, x === tp ? 5000 : MAX_FRAMES); if (r) (e.recs ||= []).push({ c: x, x: r, ph, from, k }); }
+    return;
+  }
   if (at == null && rp) { at = Math.max(state.clock + (((sinks[0].seq + 1) % 5000) * 0.000213) % 0.95, (rp[devId] || 0) + 0.000213); rp[devId] = at; }
   for (const x of sinks) keep(state, x, devId, f, how, at, x === tp ? port : undefined, x === tp ? 5000 : MAX_FRAMES);
+}
+/**
+ * nmap 的一個探測走完了，往返時間是 rtt 秒：這一趟記下來的訊框排到正確的時間 ——
+ * 送的那台：探測在 t、回應在 t + rtt；路上的設備：去程 t + rtt/4、回程 t + 3rtt/4；收到回應之後（SYN 掃描自己的核心回的 RST）在 t + rtt 之後
+ */
+export function exactDone(e, rtt) {
+  if (!e.recs) return;
+  const touched = new Set();
+  for (const r of e.recs) {
+    const off = r.ph === 0 ? (r.from ? 0 : rtt / 4) : r.ph === 1 ? (r.from ? rtt : (rtt * 3) / 4) : rtt + 0.00001;
+    const at = e.t + off + r.k * 1e-6, c = r.c;
+    r.x.t = Math.max(0, at - c.t0);
+    r.x.clk = at;
+    if (c.tap && (c.lastT == null || r.x.t > c.lastT)) c.lastT = r.x.t;
+    touched.add(c);
+  }
+  for (const c of touched) {
+    const n = c.frames.length;
+    let sorted = true;
+    for (let i = 1; i < n; i++) if (c.frames[i - 1].t > c.frames[i].t) { sorted = false; break; }
+    if (sorted) continue;
+    c.frames.sort((a, b) => a.t - b.t);
+    const base = c.seq - n;
+    c.frames.forEach((x, k) => { x.no = base + k + 1; });
+  }
 }
 function keep(state, c, devId, f, how, at, port, max) {
   if (at != null && at < c.t0) return;
@@ -357,6 +395,7 @@ function keep(state, c, devId, f, how, at, port, max) {
     c.frames.forEach((x, k) => { x.no = base + k + 1; });
   }
   if (c.frames.length > max) c.frames.shift();
+  return x;
 }
 /** DNS 的回答補上之後：記下來的訊框重新算長度 */
 export function dnsSized(q) {

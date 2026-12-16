@@ -322,14 +322,18 @@ export function dnsAxfr(state, devId, zone, server) {
 }
 const serverRecords = (d) => (d.dnsZone && d.dnsZone.records) || (isSecondary(d) ? (d.dnsSecondary.zone || {}).records || [] : []);
 
-/** nslookup -type=mx / 反查 (PTR)：直接問設定的第一台 DNS 伺服器。回傳 { ok, records, server, serverIp, reason, log, hops } */
-export function dnsQuery(state, devId, name, type, depth = 0) {
+/**
+ * nslookup -type=mx / 反查 (PTR)：直接問設定的第一台 DNS 伺服器（srv：指定問哪一台，nmap 的反查）。
+ * 回傳 { ok, records, server, serverIp, reason, log, hops, q（DNS 的內容：擷取裡的訊框照它組位元組） }
+ */
+export function dnsQuery(state, devId, name, type, depth = 0, srv = null) {
   const m = dnsMark(state, name, type);
   let r;
-  try { r = dnsQuery0(state, devId, name, type, depth); } finally { m.done(); }
+  try { r = dnsQuery0(state, devId, name, type, depth, srv); } finally { m.done(); }
   if (r.ok) { m.q.ans = r.records.map((x) => ({ type: x.type || type, name: dnsNorm(String(x.name || name)), value: x.value, ttl: +x.ttl || INET_TTL, ...(x.pref != null ? { pref: x.pref } : {}) })); m.q.aa = !!r.auth; }
   else { m.q.rcode = r.servfail ? 2 : 3; soaAuth(state, m.q, r.server); }
   dnsSized(m.q);
+  r.q = m.q;
   return r;
 }
 /** 網際網路上的反查：公共 DNS 的名稱、224.0.0.x（IANA 的 mcast.net），還有關卡裡網際網路主機的名稱 */
@@ -348,9 +352,9 @@ function inetPtr(sd, name) {
   const v = (own && own[0]) || (host && host.name) || PUBLIC_PTR[ip];
   return v ? [{ name: String(name).replace(/\.$/, ''), type: 'PTR', value: v + '.', ttl: 3600 }] : null;
 }
-function dnsQuery0(state, devId, name, type, depth) {
+function dnsQuery0(state, devId, name, type, depth, srv) {
   const dev = state.devices[devId];
-  const servers = devDns(dev);
+  const servers = srv != null ? [srv] : devDns(dev);
   if (!servers.length) return { ok: false, reason: `${dev.name} 沒有設定 DNS 伺服器`, log: [], hops: [] };
   const r = transact(state, devId, { proto: 'udp', dst: servers[0], dport: 53 });
   if (!r.ok) return { ok: false, reason: `DNS 查詢失敗：${r.reason}`, log: r.log, hops: r.hops, serverIp: servers[0], ...(refusedBy(r) ? { connRefused: true } : {}) };

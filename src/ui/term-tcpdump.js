@@ -359,6 +359,8 @@ function l4sum(b, at, len, proto, src, dst, v6) {
   while (s >>> 16) s = (s & 0xffff) + (s >>> 16);
   return s;
 }
+/** print-icmp.c 的 icmp_tstamp_print：UTC 午夜起的毫秒印成 時:分:秒.毫秒（沒有檢查範圍） */
+const tstamp = (v) => { const ms = v % 1000, t = Math.floor(v / 1000), sec = t % 60, mn = Math.floor(t / 60) % 60, hr = Math.floor(t / 3600); return `${String(hr).padStart(2, '0')}:${String(mn).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(ms).padStart(3, '0')}`; };
 const v6bytes = (s) => { const out = []; const full = s.includes('::') ? (() => { const [a, c] = s.split('::'); const A = a ? a.split(':') : [], C = c ? c.split(':') : []; return [...A, ...new Array(8 - A.length - C.length).fill('0'), ...C]; })() : s.split(':'); for (const w of full) { const n = parseInt(w, 16) || 0; out.push(n >> 8, n & 255); } return out; };
 
 /** TCP（print-tcp.c）：相對序號（看到 SYN-ACK 或第一個帶 ACK 的區段之後）、選項、內容（HTTP / FTP 印第一行） */
@@ -687,7 +689,9 @@ function icmp(S, b, at, len, more) {
     case 11: str = c === 0 ? 'time exceeded in-transit' : c === 1 ? 'ip reassembly time exceeded' : `time exceeded-#${c}`; break;
     case 5: str = `redirect ${ip4At(b, at + 24)} to ${c === 1 ? 'host' : 'net'} ${ip4At(b, at + 4)}`; break;
     case 4: str = 'source quench'; break;
-    case 13: case 14: str = `time stamp ${t === 13 ? 'query' : 'reply'} id ${u16(b, at + 4)} seq ${u16(b, at + 6)}`; break;
+    // print-icmp.c：reply 再印 originate / receive / transmit（UTC 午夜起的毫秒，icmp_tstamp_print）
+    case 13: str = `time stamp query id ${u16(b, at + 4)} seq ${u16(b, at + 6)}`; break;
+    case 14: str = `time stamp reply id ${u16(b, at + 4)} seq ${u16(b, at + 6)}: org ${tstamp(u32(b, at + 8))}, recv ${tstamp(u32(b, at + 12))}, xmit ${tstamp(u32(b, at + 16))}`; break;
     default: str = `type-#${t}`;
   }
   let s = `ICMP ${str}, length ${len}`;

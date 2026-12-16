@@ -6,6 +6,8 @@
 // 資料從 engine/proctab.js 的程式表來；看不到的（別人的程式的 wchan、exe、環境變數、namespace）跟真的一樣印 -。
 import { strftime } from './term-date.js';
 import { HZ } from '../engine/proctab.js';
+// /proc/PID/exe（ps -o exe、lsof 的 txt 同一份）
+import { exeOf } from '../engine/procfd.js';
 
 const OUTBUF = 2 * 64 * 1024; // OUTBUF_SIZE：不是終端機的時候當作這麼寬
 const PAGE_KB = 4;
@@ -663,22 +665,6 @@ const SIGS = {
   daemon: { b: '0000000000000000', i: bits([13]), c: bits([1, 2, 15, 17]) },
 };
 const ZERO16 = '0000000000000000';
-/** 執行檔的路徑：指令的第一個字（-bash 的 - 是登入 shell 的記號） */
-const EXE = { bash: '/usr/bin/bash', ps: '/usr/bin/ps', sudo: '/usr/bin/sudo', grep: '/usr/bin/grep', head: '/usr/bin/head', tail: '/usr/bin/tail', sort: '/usr/bin/sort', wc: '/usr/bin/wc', less: '/usr/bin/less', awk: '/usr/bin/mawk', w: '/usr/bin/w', ssh: '/usr/bin/ssh', ftp: '/usr/bin/tnftp', telnet: '/usr/bin/inetutils-telnet', systemd: '/usr/lib/systemd/systemd', login: '/usr/bin/login', agetty: '/usr/sbin/agetty', 'dbus-daemon': '/usr/bin/dbus-daemon',
-  sshd: '/usr/sbin/sshd', '(sd-pam)': '/usr/lib/systemd/systemd', qmgr: '/usr/lib/postfix/sbin/qmgr', pickup: '/usr/lib/postfix/sbin/pickup', 'smbd-notifyd': '/usr/sbin/smbd', 'smbd-cleanupd': '/usr/sbin/smbd',
-  'unattended-upgr': '/usr/bin/python3.12', who: '/usr/bin/who', users: '/usr/bin/users', uptime: '/usr/bin/uptime', free: '/usr/bin/free', 'docker-proxy': '/usr/bin/docker-proxy' };
-/** /proc/PID/exe 是 readlink 出來的真正的檔案：merged /usr（/sbin → usr/sbin）、/sbin/init 連到 systemd、python3 連到 python3.12 */
-function exeOf(p) {
-  if (p.pid === 1) return '/usr/lib/systemd/systemd';
-  const cmd = String(p.cmd || ''), first = cmd.split(' ')[0];
-  const canon = (x) => x.replace(/^\/(s?bin|lib)\//, '/usr/$1/').replace(/\/python3$/, '/python3.12');
-  if (first.startsWith('/')) return canon(first);
-  if (EXE[p.comm]) return EXE[p.comm];
-  const m = cmd.match(new RegExp(`(/[\\w./-]*/${p.comm.replace(/[^\w-]/g, '')})(?=\\s|$)`));
-  if (m) return canon(m[1]);
-  return p.unit && p.unit.endsWith('.service') && !p.unit.startsWith('user@') ? `/usr/sbin/${p.comm}` : `/usr/bin/${p.comm}`;
-}
-
 /** 一個程式（或一條執行緒）的所有欄位。th：第幾條執行緒（null 是整個程式） */
 function makeRecs(c) {
   const t = c.tab, out = [], ns = { next: 4026532161 };

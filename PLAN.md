@@ -12,7 +12,7 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 | 階段 | 第 19 節的前 63 個階段全部完成，第 64 階段（模擬更接近真的設備）還在一項一項加；第 20、21 節的設計全部做完 |
 | 內容 | 22 章 231 關、知識庫 208 則（12 類）、題庫 297 題、證照對照表 7 種 |
 | 測試 | 引擎測試、ESLint、978 個瀏覽器端測試全部通過 |
-| 還沒做的 | 集中在「還可以做的」：第 64 階段的主機防火牆（進行中，分四步）與之後的 `lsof`、`nmap`，遊戲系統暫停的部分（⏸）；不得不簡化的地方在 [docs/limits.md](docs/limits.md) |
+| 還沒做的 | 集中在「還可以做的」：第 64 階段主機終端機的 `lsof`、`nmap`（進行中，分四步），遊戲系統暫停的部分（⏸）；不得不簡化的地方在 [docs/limits.md](docs/limits.md) |
 
 ## 目標與原則
 
@@ -74,7 +74,10 @@ README 說明怎麼跑、怎麼玩；這份文件說明整體要做到什麼、�
 
 | 領域 | 項目 | 備註 |
 | --- | --- | --- |
-| 主機的終端機（第 64 階段）：防火牆之後 | `lsof`、`nmap` | 照 Ubuntu 24.04 的版本與原始碼；做完一項就搬到第 4 節的表格、補第 19 節第 64 列 |
+| 主機的終端機 1／4：`lsof` | 做完了，commit 了，瀏覽器測試與文件在第 4 步（2026-12-16；每個程式開著的檔案：cwd、txt、照 /proc/PID/maps 順序的函式庫、fd、socket，fd 號碼與 ss 對得起來；bash 補上 `$$`、`$PPID`）：`lsof`、`-i`（`:埠`、`tcp`、`@位址`、`-sTCP:LISTEN`）、`-p` / `-u` / `-c` / `-t` / `-n` / `-P` / `-a`、`+D` 與檔名、`-F`；一般帳號只看得到自己的程式（其他的是 Permission denied） | 照 Ubuntu 24.04 的 lsof 4.95.0-1build3；程式、socket 與檔案用 ps / ss 已經有的那一份 |
+| 主機的終端機 2／4：`nmap` 的主機探索與連接埠掃描 | 做完了，commit 了，瀏覽器測試與文件在第 4 步（2026-12-16）：選項（照 parse_options 全部的長短選項與錯誤訊息）、掃描引擎（ultra_scan 的壅塞視窗、往返時間、重送、送出延遲）、ARP / ICMP / TCP / connect 的主機探索、`-sS` / `-sT` / `-sA` / `-sU`、`--reason`、`--open`、`-v` 的進度；探測是真的封包（tcpdump 抓得到、ufw / iptables 的 DROP 是 filtered、REJECT 照原因；擷取裡的長度、選項、視窗和真的一樣）；引擎的板凳與重送堆疊照 processData；單元測試 | 照 Ubuntu 24.04 的 nmap 7.94（7.94+git20230807）的原始碼與 nmap-services |
+| 主機的終端機 3／4：`nmap` 的 -sV、-O 與輸出 | 進行中（2026-12-16），一項一項做：(a) `--packet-trace`（SENT / RCVD / CONN、ARP、DNS 的 NSOCK）— 做完了（反查改成照 /etc/resolv.conf 直接問上游、/etc/hosts 先進快取，加上 `--dns-servers`）；(b) `-oN` / `-oG` / `-oX` / `-oA`、`--append-output` — 進行中；(c) `-sV`（照主機上真的程式與 Ubuntu 24.04 的版本，等 banner 的時間照 nmap-service-probes）；(d) `-O`；(e) `--traceroute`；(f) `-A` 與 `-sC` 的常用腳本（http-title、ssh-hostkey…）；(g) `--iflist`、`-sN` / `-sF` / `-sX`、`--stats-every` | 同上；份量：(a)(b)(c) 各中等，(d)(e) 小，(f) 中等，(g) 小 |
+| 主機的終端機 4／4：收尾 | 瀏覽器端測試；docs/features.md 與 docs/limits.md；搬到第 4 節的表格、補第 19 節第 64 列；完整的測試、commit | — |
 | 遊戲系統（⏸） | 成就、預算與採購、帳號與雲端存檔、多人、關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | 依使用者的決定暫時不做 |
 
 ---
