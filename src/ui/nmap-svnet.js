@@ -185,7 +185,8 @@ function udpNet(st, devId, io) {
   }
   return {
     connect(iod, t, ssl) {
-      iod.u = { sport: 32768 + Math.floor(Math.random() * 28232), closed: false };
+      // 綁過埠的（NSE 的 socket:bind，rpc.lua 的保留埠）用那個，不然是核心給的暫時埠
+      iod.u = { sport: iod.lport || 32768 + Math.floor(Math.random() * 28232), closed: false };
       return ssl ? dtlsConnect(iod, t + 0.00004) : { at: t + 0.00002, ok: true };
     },
     send(iod, data, t) {
@@ -215,7 +216,7 @@ export function gameNet(st, devId, msAt) {
     const s = st(), svc = iod.svc, cid = newCid(s), own = isOwn(s.devices[devId], svc.host.ip);
     let rtt = 0.0005;
     cur = t;
-    const r = exact(s, devId, t, () => transact(s, devId, { proto: 'tcp', dst: svc.host.ip, dport: svc.port, keep: cid, comm: 'nmap' }), (x) => (rtt = rttOf(s, x, own)));
+    const r = exact(s, devId, t, () => transact(s, devId, { proto: 'tcp', dst: svc.host.ip, dport: svc.port, keep: cid, comm: 'nmap', ...(iod.lport ? { sport: iod.lport } : {}) }), (x) => (rtt = rttOf(s, x, own)));
     if (r.ok) return { ok: true, rtt, w: { cid, to: r.responder, dst: svc.host.ip, dport: svc.port, src: r.srcIp, sport: r.sport, back: r.back, seen: r.seenSrc ?? r.srcIp, cs: 0, sr: 0 } };
     // 負載平衡器（full proxy）先完成交握，後面沒有伺服器才重設
     if (r.reset && r.responder) return { ok: true, rtt, reset: true };

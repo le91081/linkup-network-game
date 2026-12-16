@@ -2288,6 +2288,9 @@ async function scanAll(A) {
     let sp = null;
     const S = {
       net: gameNet(st, devId, ctx.msAt), start: now, intensity: o.versionIntensity, verbose: o.verbose, debugging: o.debugging, hosts,
+      // nmap.is_privileged（--privileged 也算）；真的不是 root 綁不到保留埠（nsock 的 NSOCK ERROR 一定印）
+      privileged: !!o.root, realRoot: !!ctx.root,
+      nsockErr: (t, fn, msg) => err(`NSOCK ERROR [${(Math.floor((t - T0) * 1000 + 1e-6) / 1000).toFixed(4)}s] ${fn}(): ${msg}`),
       // nmap.port_is_excluded：-d 的話每問一次印一次 EXCLUDING
       excluded: (port, proto) => {
         if (!o.servicescan || o.allports) return false;

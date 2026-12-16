@@ -17080,6 +17080,46 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
       && (() => { const x = newTo(1000); adjustTo(x, 3000000, P); return x.timeout === 10000000; })(),
     'adjust_timeouts2：第一個樣本 rttvar 至少 5 毫秒、timeout = srtt + 4·rttvar，夾在 --min-rtt-timeout 與 --max-rtt-timeout 之間');
   }
+  {
+    // NSE 的 rpcinfo 與 rpc-grind（ui/nmap-nse.js：rpc.lua 的 Comm、Helper.RpcInfo，Lua 5.4 的 table 順序）
+    const { luaIntOrder } = await import('../src/ui/nmap-nse.js');
+    const lvl = () => { const s = LEVELS.find((l) => l.id === 'l200').setup(); settle(s); return s; };
+    const infos = (s) => captureOf(s, 'gpu1').frames.map((f) => `${protoName(f)} ${infoOf(f)}`);
+    ok(J(luaIntOrder([100000, 100005, 100024, 100003, 100227, 100021])) === J([100003, 100005, 100021, 100000, 100227, 100024])
+      && J(luaIntOrder([1000, 2000])) === J([1000, 2000]) && J(luaIntOrder([7, 14, 21])) === J([21, 7, 14]),
+    'pairs 走整數鍵的順序：主位置 k % ((節點數-1)|1)，撞到了往前找空的節點，滿了 rehash 成 2 的次方再照節點順序插回去');
+    const s1 = lvl();
+    setCapture(s1, 'gpu1', true);
+    const a = await nmap(s1, 'gpu1', 'sudo -sV -sT -sU -p T:111,2049,U:111,2049 -n -d2 10.30.0.5');
+    const c1 = infos(s1), fr = captureOf(s1, 'gpu1').frames, dump = fr.filter((f) => infoOf(f).startsWith('V4 DUMP Call'));
+    const binds = a.err.map((l) => (l.match(/mksock_bind_addr\(\): Binding to 0\.0\.0\.0:(\d+) \(IOD #\d+\)$/) || [])[1]).filter(Boolean).map(Number);
+    // -d 的埠表多一欄 REASON；DUMP v4 的回應有 2456 個位元組，分成兩個區段：Wireshark 組回來，第一段是 [TCP segment of a reassembled PDU]
+    const rep = fr.filter((f) => infoOf(f).startsWith('V4 DUMP Reply')), seg = fr.filter((f) => / \[TCP segment of a reassembled PDU\]$/.test(infoOf(f)) && f.sport === 111);
+    ok(a.code === 0 && a.out.includes('111/tcp  open   rpcbind syn-ack             2-4 (RPC #100000)') && a.out.includes('2049/tcp open   nfs_acl syn-ack             3 (RPC #100227)')
+      && a.out.includes('111/udp  open   rpcbind udp-response ttl 64 2-4 (RPC #100000)') && a.out.includes('2049/udp closed nfs     port-unreach ttl 64')
+      && dump.length === 1 && dump[0].proto === 'tcp' && dump[0].sport >= 512 && dump[0].sport <= 1023
+      && rep.length === 1 && infoOf(rep[0]) === `V4 DUMP Reply (Call In ${dump[0].no})` && protoName(rep[0]) === 'Portmap' && seg.length === 1 && seg[0].data.b.length === 1448 && seg[0].no < rep[0].no
+      && binds.length === 9 && binds.every((p) => p >= 512 && p <= 1023)
+      && a.out.filter((l) => / spawning new thread \(thread: 0x[0-9a-f]+\)\.$/.test(l)).length === 8
+      && c1.some((x) => /^RSTAT V\d+ proc-0 Call/.test(x)) && c1.some((x) => /^Portmap V\d+ proc-0 Reply \(Call In \d+\)$/.test(x)),
+    'rpcinfo：mutex 鎖著，TCP 的那個從保留埠問一次 DUMP v4，UDP 的用 registry 裡的；Lua table 的順序裡 nfs_acl 在 nfs 後面，2049 標成 nfs_acl 3。rpc-grind 在 111 的兩個埠各開四個工作執行緒（各綁一個保留埠），100000 回 PROG_MISMATCH 2–4');
+    const s2 = lvl();
+    setCapture(s2, 'gpu1', true);
+    const b = await nmap(s2, 'gpu1', '-sV -p 2049 -n 10.30.0.5');
+    // rpc-grind 的 NULL 呼叫（-sV 的 RPCCheck 探測 xid 固定是 0x72fe1d13）
+    const nfs = captureOf(s2, 'gpu1').frames.filter((f) => f.dport === 2049 && f.data && f.data.kind === 'raw' && f.data.b.length === 44 && f.data.b.slice(4, 8) !== '\x72\xfe\x1d\x13');
+    // 每條連線的往返時間不一樣：回應先到的執行緒可能在 nfs 的 PROG_MISMATCH 回來之前又送了下一個（100004 起）
+    const progOf = (f) => (f.data.b.charCodeAt(16) << 8 | f.data.b.charCodeAt(17)) * 65536 + (f.data.b.charCodeAt(18) << 8 | f.data.b.charCodeAt(19));
+    const progs = nfs.map(progOf), byProg = new Map(nfs.map((f) => [progOf(f), f]));
+    ok(b.out.includes('2049/tcp open  nfs     3-4 (RPC #100003)') && nfs.length >= 4 && nfs.length <= 7 && nfs.every((f) => f.sport >= 32768)
+      && [100000, 100001, 100002, 100003].every((p) => progs.filter((x) => x === p).length === 1) && progs.every((p) => p >= 100000 && p <= 100006)
+      && J([100000, 100001, 100002, 100003].map((p) => protoName(byProg.get(p)))) === J(['Portmap', 'RSTAT', 'TCP', 'NFS']),
+    '沒掃 111：rpc-grind 照 nmap-rpc 的順序試（四個執行緒先各拿 100000–100003，100002 Wireshark 沒有解析器），核心的 nfsd 對 nfs 回 PROG_MISMATCH 3–4；一般帳號用暫時的埠');
+    const c = await nmap(lvl(), 'gpu1', 'sudo -sV -p 111,2049,40319,53398,59557,53361,48412 -n 10.30.0.5');
+    ok(['40319/tcp open  mountd   1-3 (RPC #100005)', '48412/tcp open  nlockmgr 1-4 (RPC #100021)', '53361/tcp open  status   1 (RPC #100024)', '53398/tcp open  mountd   1-3 (RPC #100005)',
+      '59557/tcp open  mountd   1-3 (RPC #100005)'].every((l) => c.out.includes(l)),
+    'mountd 每個版本一個埠：DUMP 裡同一個協定留最後一筆的埠（v3 的），另外兩個埠沒被 rpcinfo 改，rpc-grind 再認出是 mountd 1-3');
+  }
 }
 console.log('\nrpcinfo（rpcbind 1.2.6）與 showmount（nfs-utils 2.6.4）：ui/term-rpc.js、engine/oncrpc.js，libtirpc 1.3.4 的用戶端送真的 ONC RPC');
 {

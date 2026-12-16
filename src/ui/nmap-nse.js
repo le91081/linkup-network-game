@@ -3,11 +3,14 @@
 //   每個腳本拿到的是這個埠當時的一份複本（tcopy）；nmap.set_port_version 才會改到真正的結果（下一個 runlevel 與輸出看得到）。
 // 照腳本與 nselib（comm、http、shortport、lpeg-utility、stdnse）的原始碼做了遊戲裡的埠會跑到的：
 //   https-redirect、http-server-header、http-trane-info、hnap-info（先 http.identify_404）、vmware-version、skypev2-version、jdwp-version、fingerprint-strings，
-//   UDP 的 snmp-info（SNMPv3 的 engine ID）與 tftp-version（pcap 收 tftpd 從另一個埠回的封包）。
-//   其他腳本的 portrule 對不到遊戲裡的埠（ike-version、rpcinfo / rpc-grind 與 mqtt-subscribe 還沒做）。
+//   UDP 的 snmp-info（SNMPv3 的 engine ID）與 tftp-version（pcap 收 tftpd 從另一個埠回的封包），
+//   ONC RPC 的 rpcinfo（rpc.lua 的 Helper.RpcInfo：DUMP v4 → v3 → v2，結果記在 registry，用 Lua table 的順序把版本寫到其他埠）
+//   與 rpc-grind（四個工作執行緒照 nmap-rpc 的順序送 NULL 呼叫，PROG_MISMATCH 的就是這個程式）。
+//   其他腳本的 portrule 對不到遊戲裡的埠（ike-version 與 mqtt-subscribe 還沒做）。
 // 網路一樣走 net（ui/nmap-svnet.js）：connect / send / close，伺服器的回應由 net.io 排進來。
 
 import { fmtIp } from '../engine/ip.js';
+import { be32, u32 } from '../engine/oncrpc.js';
 
 export const NSE_SCRIPTS_DIR = '/usr/bin/../share/nmap/scripts/';
 /** script.db 裡 categories 有 version 的（照檔案裡的順序） */
@@ -229,6 +232,97 @@ function tftpParse(buf, rport, A) {
   return ret;
 }
 
+// ───────────────────────── ONC RPC（nselib/rpc.lua） ─────────────────────────
+/**
+ * nmap-rpc（rpc-grind 一行一行照順序試）：檔案最前面的 25 筆是 100000–100024 連號的，遊戲裡的 RPC 程式都在這裡面（nfs_acl 只有 rpcinfo 要名稱）；
+ * 名稱（Util.ProgNumberToName）只帶遊戲裡的 RPC 程式用得到的
+ */
+const NMAP_RPC_HEAD = Array.from({ length: 25 }, (_, i) => 100000 + i);
+const NMAP_RPC_NAME = { 100000: 'rpcbind', 100003: 'nfs', 100005: 'mountd', 100021: 'nlockmgr', 100024: 'status', 100227: 'nfs_acl' };
+/** Portmap.AcceptMsg / RejectMsg */
+const RPC_ACCEPT_MSG = ['RPC executed successfully.', "remote hasn't exported program.", "remote can't support version.", "program can't support procedure.", "procedure can't decode params.", 'errors like memory allocation failure.'];
+const RPC_REJECT_MSG = ['RPC version number != 2.', "remote can't authenticate caller."];
+/** Comm:EncodePacket（CreateHeader 的 AUTH_NULL；TCP 前面加記錄標記，只有一段） */
+const rpcPacket = (proto, xid, prog, vers, proc) => {
+  const b = be32(xid) + be32(0) + be32(2) + be32(prog) + be32(vers) + be32(proc) + be32(0) + be32(0) + be32(0) + be32(0);
+  return proto === 'udp' ? b : be32(0x80000000 + b.length) + b;
+};
+/**
+ * Lua 5.4（Ubuntu 的 nmap 用系統的 liblua5.4）的 table 用 pairs 走整數鍵的順序（ltable.c）：RPC 的程式號碼離 1 太遠，都放在雜湊的部分；
+ * 主位置是 k % ((節點數 - 1) | 1)（hashint）。撞到了從 lastfree 往前找空的節點（getfreepos）：原來那個在自己的主位置就留著、新的放到空的接在鏈上，
+ * 不在自己主位置的那個搬到空的、新的拿主位置；找不到空的就 rehash（節點數是放得下全部的 2 的次方，舊的照節點的順序重新插入）。
+ * pairs（luaH_next）照節點的順序走。keys 是第一次插入的順序
+ */
+export function luaIntOrder(keys) {
+  let size = 0, nodes = [], lastfree = 0;
+  const mp = (k) => (size ? k % ((size - 1) | 1) : 0);
+  const insert = (k) => {
+    let m = mp(k);
+    if (size === 0 || nodes[m].key != null) {
+      let f = -1;
+      while (size && lastfree > 0) { lastfree--; if (nodes[lastfree].key == null) { f = lastfree; break; } }
+      if (f < 0) { // rehash：totaluse 是現有的加這一個（luaO_ceillog2 取 2 的次方）
+        const old = nodes, n = old.filter((x) => x.key != null).length + 1;
+        size = 1; while (size < n) size *= 2;
+        nodes = Array.from({ length: size }, () => ({ key: null, next: 0 }));
+        lastfree = size;
+        for (const o of old) if (o.key != null) insert(o.key);
+        insert(k);
+        return;
+      }
+      const other = mp(nodes[m].key);
+      if (other !== m) { // 撞到的不在自己的主位置：搬到空的節點，接好鏈
+        let prev = other;
+        while (prev + nodes[prev].next !== m) prev += nodes[prev].next;
+        nodes[prev].next = f - prev;
+        nodes[f] = { key: nodes[m].key, next: nodes[m].next };
+        if (nodes[m].next !== 0) { nodes[f].next += m - f; nodes[m].next = 0; }
+        nodes[m].key = null;
+      } else {
+        if (nodes[m].next !== 0) nodes[f].next = m + nodes[m].next - f;
+        nodes[m].next = f - m;
+        m = f;
+      }
+    }
+    nodes[m].key = k;
+  };
+  for (const k of keys) insert(k);
+  return nodes.filter((x) => x.key != null).map((x) => x.key);
+}
+/** rpcinfo 那一行（"%-7d %-10s %5d/%-4s  %s"） */
+const rpcHeader = (d) => {
+  // Comm:DecodeHeader：被拒絕的只有 denied_state；驗證器的長度照原始碼減 8 才跳過（AUTH_NULL 是 0：不跳）
+  if (d.length < 12) return null;
+  const h = { xid: u32(d, 0), type: u32(d, 4), state: u32(d, 8), denied: null, accept: null };
+  if (h.state === 1) { h.denied = u32(d, 12); return h; }
+  const vl = u32(d, 16), a = u32(d, 20 + Math.max(0, vl - 8));
+  h.accept = a < 0 ? null : a;
+  return h;
+};
+/**
+ * rpc-grind 的 rpcGrinder（一個工作執行緒）：自己一條連線（有 root 綁保留埠），xid 是 math.random(123456789) 每送一次加 1，
+ * 版本是 math.random(12345, 123456789)（幾乎不可能支援：對的程式回 PROG_MISMATCH 與最低、最高版本）；程式號碼照 nmap-rpc 的順序跟其他執行緒輪流拿
+ */
+function* rpcGrinder(W, next, result) {
+  let xid = W.random(123456789);
+  const version = W.random(12345, 123456789);
+  const c = yield* W.rpcConnect();
+  if (!c.ok) { W.debug(1, `Connect(): ${c.err}`); return; }
+  for (let number; (number = next()) != null;) {
+    if (result.found) break;
+    xid += 1;
+    if (!W.send(c.k, rpcPacket(W.proto, xid, number, version, 0))) { W.debug(1, 'SendPacket(): Socket closed'); return; }
+    const r = yield* W.rpcRecv(c.k);
+    if (!r.ok) { W.debug(1, `ReceivePacket(): ${r.err}`); return; }
+    const h = rpcHeader(r.data);
+    if (!h) continue;
+    if (h.xid !== xid) W.debug(1, 'XID mismatch.');
+    if (h.accept === 2) result.found = { number, low: u32(r.data, r.data.length - 8), high: u32(r.data, r.data.length - 4) };
+    else if (h.accept !== 1) W.debug(1, `returned ${h.accept ?? 'nil'} accept state for ${number} program number.`);
+  }
+}
+const rpcRow = (prog, vers, port, proto) => `${String(prog).padEnd(7)} ${vers.join(',').padEnd(10)} ${String(port).padStart(5)}/${proto.padEnd(4)}  ${NMAP_RPC_NAME[prog] || ''}`;
+
 // ───────────────────────── 腳本 ─────────────────────────
 // rule(H, P, S) → 要不要跑；action(A, H, P) 是產生器（yield* A 的網路函式），回傳 { tab?, str? } 或 undefined（沒有輸出）
 const SCRIPTS = {
@@ -345,6 +439,56 @@ const SCRIPTS = {
       if (m) { P.ver.name = 'jdwp'; P.ver.product = m[1]; P.ver.version = m[3]; A.setVersion('hardmatched'); }
       else if (x.data.startsWith('JDWP-Handshake\0') && x.data.indexOf('\x80', 15) >= 0) { P.ver.name = 'jdwp'; P.ver.product = 'unknown'; A.setVersion('hardmatched'); }
       return undefined;
+    },
+  },
+  'rpc-grind': {
+    // 被排除的埠不做；已經認出是別的（不是 rpcbind、也不是查表猜的）也不做
+    rule: (H, P, S) => !S.excluded(P.number, P.protocol) && !(P.ver.name != null && P.ver.dtype !== 'table' && P.ver.name !== 'rpcbind') && S.intensity >= 7,
+    *action(A, H, P) {
+      if (!(yield* A.isRpc())) { A.debug(1, `Target port ${P.number} is not a RPC port.`); return undefined; }
+      // rpc-grind.threads 預設 4 個工作執行緒，共用一個 nmap-rpc 的 iterator；找到了其他的就不再送
+      const result = { found: null };
+      let line = 0;
+      const next = () => (line < NMAP_RPC_HEAD.length ? NMAP_RPC_HEAD[line++] : null);
+      for (let i = 0; i < 4; i++) A.newThread((W) => rpcGrinder(W, next, result));
+      yield { op: 'join' };
+      const f = result.found;
+      if (!f) { A.debug(1, "Couldn't determine the target RPC service. Running a service not in nmap-rpc ?"); return undefined; }
+      P.ver.name = NMAP_RPC_NAME[f.number] ?? null;
+      P.ver.extrainfo = `RPC #${f.number}`;
+      P.ver.version = f.high !== f.low ? `${f.low}-${f.high}` : String(f.high);
+      A.setVersion('hardmatched');
+      return undefined;
+    },
+  },
+  rpcinfo: {
+    // shortport.portnumber(111, {"tcp", "udp"})：open 或 open|filtered；版本偵測的強度至少 7
+    rule: (H, P, S) => S.intensity >= 7 && P.number === 111 && (P.protocol === 'tcp' || P.protocol === 'udp') && okState(P),
+    *action(A, H, P) {
+      const r = yield* A.rpcInfo();
+      if (!r.ok) return undefined; // stdnse.format_output(false, 字串)：沒有輸出
+      const T = r.table, rows = [], xml = new Map();
+      for (const prog of luaIntOrder([...T.keys()])) {
+        const v = T.get(prog);
+        xml.set(String(prog), v);
+        for (const proto of A.pairs([...v.keys()])) {
+          const e = v.get(proto);
+          if ((proto === 'tcp' || proto === 'udp') && e.port != null) {
+            // nmap.get_port_state：有掃到、open 或 open|filtered；還不知道是什麼、查表猜的、或 111 是 rpcbind（一定是）就改
+            const np = A.portState(e.port, proto);
+            if (np && okState(np) && (np.ver.name == null || np.ver.dtype === 'table' || P.ver.name === 'rpcbind')) {
+              np.ver.name = NMAP_RPC_NAME[prog] ?? null;
+              np.ver.extrainfo = `RPC #${prog}`;
+              np.ver.version = e.version.length > 1 ? `${e.version[0]}-${e.version[e.version.length - 1]}` : String(e.version[0]);
+              A.setPortVersion(np, 'softmatched');
+            }
+          }
+          if (e.port != null) rows.push(rpcRow(prog, e.version, e.port, proto));
+        }
+      }
+      rows.sort();
+      if (rows.length) rows.unshift('program version    port/proto  service');
+      return rows.length ? { tab: xml, str: fmtTable(rows) } : { tab: xml };
     },
   },
   'skypev2-version': {
@@ -508,12 +652,20 @@ export function* nseScan(S) {
   };
   function opConnect(th, k, ssl, tmoMs) {
     const proto = k.port.protocol === 'udp' ? 'udp' : 'tcp';
-    k.iod = { id: ++iodSeq, svc: { host: k.host.h, ip: k.host.ip, port: k.port.number, proto }, sock: k };
+    k.iod = { id: ++iodSeq, svc: { host: k.host.h, ip: k.host.ip, port: k.port.number, proto }, sock: k, lport: k.lport || 0 };
     L('nsock_iod_new2', `nsock_iod_new (IOD #${k.iod.id})`);
     const ce = eid(ssl ? 1 : 0);
     if (ssl) L('nsock_connect_ssl', proto === 'udp' ? `DTLS connection requested to ${peer(k)}/udp (IOD #${k.iod.id}) EID ${ce}` : `SSL connection requested to ${peer(k)}/tcp (IOD #${k.iod.id}) EID ${ce}`);
     else if (proto === 'udp') L('nsock_connect_udp', `UDP connection requested to ${peer(k)} (IOD #${k.iod.id}) EID ${ce}`);
     else L('nsock_connect_tcp', `TCP connection requested to ${peer(k)} (IOD #${k.iod.id}) EID ${ce}`);
+    // socket:bind 之後 nsock 建 socket 的時候才 bind（SO_REUSEADDR）；不是真的 root 綁不到保留埠：記一個錯誤，照樣用暫時的埠連
+    if (k.lport) {
+      L('mksock_bind_addr', `Binding to 0.0.0.0:${k.lport} (IOD #${k.iod.id})`);
+      if (!S.realRoot && k.lport < 1024) {
+        if (S.nsockErr) S.nsockErr(now, 'mksock_bind_addr', `Bind to 0.0.0.0:${k.lport} failed (IOD #${k.iod.id}): Permission denied (13)`);
+        k.iod.lport = 0;
+      }
+    }
     const r = S.net.connect(k.iod, now, ssl, tmoMs / 1000);
     const late = !r.ok && r.status === 'TIMEOUT' ? true : r.at > now + tmoMs / 1000 + 1e-9;
     at(late ? now + tmoMs / 1000 : r.at, () => {
@@ -556,9 +708,37 @@ export function* nseScan(S) {
     if (th.closed) return;
     th.closed = true;
     threads.delete(th);
+    for (const n of [...(th.locks || [])]) unlock(th, n); // mutex 的 close handler
+    if (th.worker) {
+      const p = th.parent;
+      if (--p.kids === 0 && p.joining) { p.joining = false; at(now, () => resume(p, undefined)); }
+    } else {
+      // 腳本沒有關掉的 socket（rpc-grind 的連線）：Lua 的垃圾回收收掉的時候才關
+      for (const k of th.socks || []) if (!k.dead) close(k);
+    }
     if (--th.host.live === 0 && S.hostDone) S.hostDone(th.host, now);
     // progress("printStatsIfNecessary")：還沒結束的執行緒占多少
     if (S.progress) S.progress(1 - threads.size / total, now);
+  }
+  // nmap.mutex：拿得到馬上拿；拿不到的排隊，放開的時候交給排第一個的（nse_restore）
+  const mutexes = new Map();
+  const tryLock = (th, name) => {
+    const m = mutexes.get(name) || mutexes.set(name, { owner: null, q: [] }).get(name);
+    if (m.owner && m.owner !== th) return false;
+    m.owner = th; (th.locks ||= new Set()).add(name);
+    return true;
+  };
+  function unlock(th, name) {
+    const m = mutexes.get(name);
+    if (!m || m.owner !== th) return;
+    th.locks.delete(name);
+    m.owner = null;
+    for (let w; (w = m.q.shift());) {
+      if (w.closed) continue;
+      m.owner = w; (w.locks ||= new Set()).add(name);
+      at(now, () => resume(w, undefined));
+      break;
+    }
   }
   // Thread:resume：第一次跑先跑 portrule，對得上才印 Starting、開始跑 action
   function resume(th, val) {
@@ -577,11 +757,13 @@ export function* nseScan(S) {
       r = th.gen.next(val);
     } catch (e) {
       if (S.debugging > 0) S.out(now, `NSE: ${(S.debugging > 1 ? th.info : th.id) + against(th)} threw an error!\n${String(e && e.stack || e)}\n`);
-      else th.port.scripts.push({ id: th.id, str: 'ERROR: Script execution failed (use -d to debug)' });
+      else if (!th.worker) th.port.scripts.push({ id: th.id, str: 'ERROR: Script execution failed (use -d to debug)' });
       closeThread(th);
       return;
     }
     if (r.done) {
+      // 工作執行緒（stdnse.new_thread）：沒有輸出，-d2 也不印 Finished（action_started 沒設）
+      if (th.worker) { closeThread(th); return; }
       const res = r.value;
       if (res && (res.tab != null || res.str != null)) th.port.scripts.push({ id: th.id, ...res });
       thD(th, 'Finished %THREAD_AGAINST.');
@@ -592,6 +774,9 @@ export function* nseScan(S) {
     if (op.op === 'connect') opConnect(th, op.sock, op.ssl, op.tmo);
     else if (op.op === 'recv') opRecv(th, op.sock, op.min);
     else if (op.op === 'pcap') opPcap(th, op.pk, op.tmo);
+    else if (op.op === 'lock') { const m = mutexes.get(op.name); m.q.push(th); }
+    // condvar "wait" 等到工作執行緒都結束
+    else if (op.op === 'join') { if (!th.kids) at(now, () => resume(th, undefined)); else th.joining = true; }
   }
   // nmap.set_port_version：把腳本那份複本寫回真正的結果（setServiceProbeResults）
   function setVersion(P, ver, state) {
@@ -767,8 +952,137 @@ export function* nseScan(S) {
       A.debug(1, `Unexpected response returned for 404 check: ${statusStr(d)}`);
       return keep([true, d.status]);
     }
+    // ── rpc.lua ──
+    const rpcTmo = () => Math.min(10000, Math.max(1000, H.toSec * (10000 + 6000) / 7)); // stdnse.get_timeout(host, 10000)
+    const owner = th.worker ? th.parent : th;
+    // Comm:Connect：socket 的逾時是 get_timeout(host, 10000)；有 root（nmap.is_privileged）先 bind 一個 math.random(512, 1023) 的保留埠，
+    // 連不上換一個再試（最多 10 次；連上或逾時就停）
+    function* rpcConnect(prog = 'rpcbind') {
+      const tmo = rpcTmo();
+      let r = null, k = null;
+      for (let i = 0; i < (S.privileged ? 10 : 1); i++) {
+        k = newSock(H, P);
+        if (S.privileged) k.lport = 512 + Math.floor(rnd() * 512);
+        r = yield { op: 'connect', sock: k, ssl: false, tmo };
+        if (r.ok || r.err === 'TIMEOUT') break;
+      }
+      if (!r.ok) return { ok: false, err: `${prog} connect error: ${r.err === 'TIMEOUT' ? 'TIMEOUT' : STRERR[r.err] || r.err}` };
+      k.tmo = tmo;
+      (owner.socks ||= []).push(k);
+      return { ok: true, k };
+    }
+    // Comm:ReceivePacket：UDP 收一個資料包（receive_bytes(1)）；TCP 照記錄標記一段一段收，收到最後一段（最多 400 段）
+    function* rpcRecv(k) {
+      const more = function* () { const x = yield { op: 'recv', sock: k }; return x.ok ? x.data : null; };
+      if (P.protocol === 'udp') { const x = yield { op: 'recv', sock: k }; return x.ok ? { ok: true, data: x.data } : { ok: false, err: x.err === 'TIMEOUT' ? 'TIMEOUT' : STRERR[x.err] || x.err }; }
+      const fail = { ok: false, err: 'Comm.ReceivePacket: failed to call GetAdditionalBytes' };
+      let buf = '', out = '';
+      for (let n = 0; n < 400; n++) {
+        while (buf.length < 4) { const d = yield* more(); if (d == null) return fail; buf += d; }
+        const mark = u32(buf, 0), len = mark & 0x7fffffff;
+        while (buf.length < 4 + len) { const d = yield* more(); if (d == null) return fail; buf += d; }
+        out += buf.slice(4, 4 + len); buf = buf.slice(4 + len);
+        if (mark >= 0x80000000) return { ok: true, data: out + buf };
+      }
+      return { ok: false, err: 'Aborted after too many retries' };
+    }
+    // Portmap:Dump：DUMP（程序 4）；v3 / v4 是 rpcb 的清單（netid、uaddr、owner），v2 是 pmap 的（協定號碼、埠）
+    function* rpcDump(k, vers) {
+      const xid = 1 + Math.floor(rnd() * 1234567890);
+      if (!send(k, rpcPacket(P.protocol, xid, 100000, vers, 4))) return { ok: false, err: 'Portmap.Dump: Failed to send data' };
+      const r = yield* rpcRecv(k);
+      if (!r.ok) return { ok: false, err: 'Portmap.Dump: Failed to read data from socket' };
+      const d = r.data, h = rpcHeader(d);
+      if (!h) return { ok: false, err: 'Portmap.Dump: Failed to decode RPC header' };
+      if (h.type !== 1) return { ok: false, err: 'Portmap.Dump: Packet was not a reply' };
+      if (h.state !== 0) return { ok: false, err: RPC_REJECT_MSG[h.denied] ? `Portmap.Dump: RPC call failed: ${RPC_REJECT_MSG[h.denied]}` : `Portmap.Dump: RPC call failed: code ${h.state}` };
+      if (h.accept !== 0) return { ok: false, err: RPC_ACCEPT_MSG[h.accept] ? `Portmap.Dump: RPC accepted state: ${RPC_ACCEPT_MSG[h.accept]}` : `Portmap.Dump: RPC accepted state code ${h.accept}` };
+      // program_table[程式][協定] = { port（同一個協定最後一筆的）, addr, owner, version（排好的） }
+      const T = new Map();
+      let p = 24;
+      const str = () => { const n = u32(d, p); const s = d.slice(p + 4, p + 4 + n); p += 4 + n + ((4 - (n % 4)) % 4); return s; };
+      for (;;) {
+        if (p + 4 > d.length) return { ok: false, err: 'Portmap.Dump: Failed to call GetAdditionalBytes' };
+        const follows = u32(d, p); p += 4;
+        if (follows === 0) break;
+        const prog = u32(d, p), v = u32(d, p + 4);
+        p += 8;
+        let proto, port = null, addr = null, own = null;
+        if (vers > 2) {
+          proto = str().replace(/\0[\s\S]*$/, ''); addr = str(); own = str();
+          if (/^[tu][cd]p6?$/.test(proto)) {
+            const m = /^([\s\S]*?)\.(\d+)\.(\d+)$/.exec(addr);
+            if (m) { addr = m[1]; port = Number(m[2]) * 256 + Number(m[3]); }
+          }
+        } else {
+          const pr = u32(d, p); port = u32(d, p + 4); p += 8;
+          proto = pr === 6 ? 'tcp' : pr === 17 ? 'udp' : pr;
+        }
+        if (!T.has(prog)) T.set(prog, new Map());
+        const byProto = T.get(prog);
+        if (!byProto.has(proto)) byProto.set(proto, { port: null, addr: null, owner: null, version: [] });
+        const e = byProto.get(proto);
+        e.port = port; e.addr = addr; e.owner = own;
+        e.version.push(v); e.version.sort((a, b) => a - b);
+      }
+      H.registry.portmapper = T;
+      return { ok: true, table: T };
+    }
+    // Helper.RpcInfo：mutex("rpc") 鎖著問；這台已經問到的（registry 裡不是空的）直接用。DUMP 用 v4、v3、v2 依序試，同一個埠（這個執行緒的）
+    function* rpcInfo() {
+      if (!tryLock(th, 'rpc')) yield { op: 'lock', name: 'rpc' };
+      const reg = H.registry;
+      if (reg.portmapper && reg.portmapper.size) { unlock(th, 'rpc'); return { ok: true, table: reg.portmapper }; }
+      reg.portmapper ||= new Map();
+      let res = null;
+      for (let v = 4; v >= 2; v--) {
+        const c = yield* rpcConnect();
+        if (!c.ok) { unlock(th, 'rpc'); A.debug(4, `rpc.Helper.RpcInfo: ${c.err}`); return c; }
+        res = yield* rpcDump(c.k, v);
+        close(c.k);
+        if (res.ok) break;
+        A.debug(4, `rpc.Helper.RpcInfo: ${res.err}`);
+      }
+      unlock(th, 'rpc');
+      return res;
+    }
+    // rpc-grind 的 isRPC：-sV 已經認成 rpcbind 就是；不然送一個 rpcbind v2 的 NULL 呼叫，收到東西就把埠設成 open，xid 對、是回應才算
+    function* isRpc() {
+      if (P.ver.name === 'rpcbind') return true;
+      const c = yield* rpcConnect();
+      if (!c.ok) { A.debug(1, c.err); return false; }
+      const xid = 1 + Math.floor(rnd() * 1234567890);
+      if (!send(c.k, rpcPacket(P.protocol, xid, 100000, 2, 0))) { A.debug(1, 'SendPacket(): Socket closed'); return false; }
+      const r = yield* rpcRecv(c.k);
+      if (!r.ok) { A.debug(1, "isRPC didn't receive response."); return false; }
+      A.setPortState('open');
+      if (u32(r.data, 0) === xid && u32(r.data, 4) === 1) return true;
+      A.debug(1, 'RPC checking function response data is not RPC.');
+      return false;
+    }
     const A = {
       tryssl, exchange, close, identify404, httpGet, udpListen, verbose: S.verbose,
+      rpcConnect, rpcRecv, rpcInfo, isRpc, proto: P.protocol,
+      send: (k, d) => send(k, d),
+      // math.random(m) / math.random(m, n)
+      random: (a, b) => (b == null ? 1 + Math.floor(rnd() * a) : a + Math.floor(rnd() * (b - a + 1))),
+      // nmap.get_port_state：這台主機掃過的埠（沒掃到是 null）；version 是一份複本，nmap.set_port_version 才寫回去
+      portState: (number, protocol) => {
+        const real = H.ports.find((x) => x.number === number && x.protocol === protocol);
+        if (!real) return null;
+        const sd = real.sd;
+        return { real, number, protocol, state: real.state, ver: { name: sd.name, dtype: sd.method, conf: sd.conf, tunnel: sd.tunnel, product: sd.product, version: sd.version, extrainfo: sd.extrainfo,
+          hostname: sd.hostname, ostype: sd.ostype, devicetype: sd.devicetype, cpe: [...(sd.cpe || [])], fp: sd.fp } };
+      },
+      setPortVersion: (np, state) => setVersion(np.real, np.ver, state),
+      // stdnse.new_thread：工作執行緒（同一個腳本、主機、埠）；-d2 印 spawning
+      newThread: (fn) => {
+        const hx = hex(), w = { id: th.id, host: H, port: P, info: `${th.id} W:${hx}`, gen: null, closed: false, worker: true, parent: owner };
+        if (S.debugging >= 2) S.out(now, `NSE: ${owner.info} spawning new thread (thread: 0x${hx}).`);
+        w.gen = fn(api(w));
+        threads.add(w); total++; H.live = (H.live || 0) + 1; owner.kids = (owner.kids || 0) + 1;
+        at(now, () => resume(w, undefined));
+      },
       // rand.random_string、pairs 走的順序、nmap.set_port_state
       randomString: (n, set) => Array.from({ length: n }, () => set[Math.floor(rnd() * set.length)]).join(''),
       pairs: order,
@@ -799,7 +1113,7 @@ export function* nseScan(S) {
       for (const real of H.ports) {
         for (const id of ids.filter((x) => rl[x] === level && SCRIPTS[x])) {
           const sd = real.sd;
-          const ver = { name: sd.name, conf: sd.conf, tunnel: sd.tunnel, product: sd.product, version: sd.version, extrainfo: sd.extrainfo, hostname: sd.hostname,
+          const ver = { name: sd.name, dtype: sd.method, conf: sd.conf, tunnel: sd.tunnel, product: sd.product, version: sd.version, extrainfo: sd.extrainfo, hostname: sd.hostname,
             ostype: sd.ostype, devicetype: sd.devicetype, cpe: [...(sd.cpe || [])], fp: sd.fp };
           const P = { number: real.number, protocol: real.protocol, state: real.state, ver, real, scripts: real.scripts };
           list.push({ id, host: H, port: P, info: `${id} M:${hex()}`, gen: null, closed: false });

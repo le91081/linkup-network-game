@@ -8,7 +8,7 @@
 //   錯誤訊息照 clnt_perror.c（clnt_sperror、clnt_spcreateerror）。
 // rpcinfo 不帶主機的那幾種（rpcinfo、rpcinfo -p、rpcinfo -s、rpcinfo -d）走 rpcbind 的 unix socket（/run/rpcbind.sock），沒有封包。
 import { fmtIp, parseIp } from '../engine/ip.js';
-import { transact, flowSend, closeFlow, connErrno, connHangs, neighHangs, NEIGH_FAIL } from '../engine/sim.js';
+import { transact, flowSend, flowPush, closeFlow, connErrno, connHangs, neighHangs, NEIGH_FAIL } from '../engine/sim.js';
 import { connStart, connStep, connOver } from '../engine/connjob.js';
 import { udpServe } from '../engine/udpsrv.js';
 import { hasRpcbind, rpcDaemonAt, rpcAnswer, rpcCallBytes, rpcReply, rpcbLists, rpcbUnset, rpcByName, rpcByNumber, recMark, xstr, be32, u32, xdrReader, authSys, uaddrOf, rpcSocks, PROG } from '../engine/oncrpc.js';
@@ -148,7 +148,9 @@ function tcpClose(p, c) {
   if (c.local) return;
   closeFlow(p.st, c.cid, { from: p.from, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport, back: c.back, sent: c.cs, got: c.sr });
 }
-/** clnt_vc_call：送一個 record，等回應（secs 秒的時限） */
+/** 一個 TCP 區段最多裝多少（MSS 1460 減掉時間戳記選項的 12 個位元組） */
+const SEG = 1448;
+/** clnt_vc_call：送一個 record，等回應（secs 秒的時限）；回應比一個區段大的話分好幾段送來，用戶端每段回一個 ACK */
 async function tcpCall(p, c, msg, secs) {
   const st = p.st, b = recMark(msg), xid = u32(msg, 0);
   if (c.local) {
@@ -157,6 +159,7 @@ async function tcpCall(p, c, msg, secs) {
     await sleepFor(p, secs);
     return { stat: S.TIMEDOUT };
   }
+  let rest = '';
   const r = flowSend(st, p.from, {
     cid: c.cid, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport, data: { kind: 'raw', b },
     echo: (d) => {
@@ -164,14 +167,26 @@ async function tcpCall(p, c, msg, secs) {
       const who = srv && srv.kind === 'host' ? rpcDaemonAt(srv, 'tcp', sp) : null;
       if (!who || !d || d.kind !== 'raw' || d.b.length < 4) return null;
       const rsp = rpcAnswer(who, d.b.slice(4), { dev: srv, state: st, netid: 'tcp', src: c.back ? c.back.dst : c.src, sport: c.back ? c.back.dport : c.sport, nowMs: p.io.msNow() });
-      return rsp == null ? null : { kind: 'raw', b: recMark(rsp) };
+      if (rsp == null) return null;
+      const all = recMark(rsp);
+      rest = all.slice(SEG);
+      return { kind: 'raw', b: all.slice(0, SEG) };
     },
     tcp: { seq: 1 + c.cs, ackno: 1 + c.sr }, rtcp: { seq: 1 + c.sr, ackno: 1 + c.cs + b.length },
   });
   c.cs += b.length;
-  const got = r.ok && r.got && r.got.kind === 'raw' ? r.got.b : null;
+  let got = r.ok && r.got && r.got.kind === 'raw' ? r.got.b : null;
   if (got) {
     c.sr += got.length;
+    for (let i = 0; i < rest.length; i += SEG) {
+      const d = rest.slice(i, i + SEG);
+      const q = flowPush(st, { cid: c.cid, from: p.from, to: c.to, src: c.src, sport: c.sport, dst: c.ip, dport: c.dport, back: c.back, data: { kind: 'raw', b: d },
+        tcp: { seq: 1 + c.sr, ackno: 1 + c.cs }, atcp: { seq: 1 + c.cs, ackno: 1 + c.sr + d.length } });
+      if (!q.ok) { got = null; break; }
+      c.sr += d.length; got += d;
+    }
+  }
+  if (got) {
     const rr = rpcReply(got.slice(4));
     if (rr && rr.xid === xid) return { ...statOf(rr), rep: rr, b: got.slice(4) };
   }

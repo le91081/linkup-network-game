@@ -109,6 +109,8 @@ function rawDissect(f) {
   const b = f.data.b, p = (n) => f.sport === n || f.dport === n, srv = !!f.reply;
   const line = (s) => s.split(/\r?\n/)[0];
   const seg = `${f.sport} → ${f.dport} [PSH, ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=${winOf(f)} Len=${b.length}`;
+  // 一個 RPC 記錄跨好幾個區段（rpc_desegment）：前面幾段還沒組完
+  if (RPC_MID.has(f)) return { name: 'TCP', info: seg + ' [TCP segment of a reassembled PDU]' };
   const rpc = rpcDissect(f);
   if (rpc) return rpc;
   if (p(22)) return /^SSH-/.test(b) ? { name: 'SSHv2', info: `${srv ? 'Server' : 'Client'}: Protocol (${line(b)})` } : { name: 'SSHv2', info: `${srv ? 'Server' : 'Client'}: Encrypted packet (len=${b.length})` };
@@ -127,7 +129,9 @@ function rawDissect(f) {
 // ───────────────────────── ONC RPC（Wireshark 4.2 的 packet-rpc.c、packet-portmap.c、packet-mount.c） ─────────────────────────
 // Wireshark 認 RPC 靠啟發式：呼叫是 msg_type 0、RPC 版本 2、程式是它有解析器的；回應要在同一段對話裡看過那個 xid 的呼叫才認得（沒看到呼叫的回應不當成 RPC）。
 // Protocol 欄是程式的簡稱；Info 是「V版本 程序 Call / Reply」，接著 (Reply In n) / (Call In n)，再來是程式自己加的（GETPORT 的程式與協定、回應的 Port:…、MNT 的路徑）
-const RPC_PROG = { 100000: 'Portmap', 100003: 'NFS', 100005: 'MOUNT', 100021: 'NLM', 100024: 'STAT', 100227: 'NFSACL' };
+// 有 rpc_init_prog 的程式（nmap 的 rpc-grind 照號碼一個一個試：沒有解析器的那些呼叫與回應就只是 TCP / UDP）
+const RPC_PROG = { 100000: 'Portmap', 100001: 'RSTAT', 100003: 'NFS', 100004: 'YPSERV', 100005: 'MOUNT', 100007: 'YPBIND', 100008: 'RWALL', 100009: 'YPPASSWD', 100011: 'RQUOTA',
+  100012: 'SPRAY', 100020: 'KLM', 100021: 'NLM', 100024: 'STAT', 100026: 'BOOTPARAMS', 100069: 'YPXFR', 100227: 'NFSACL', 200048: 'STAT-CB' };
 const MNT1 = ['NULL', 'MNT', 'DUMP', 'UMNT', 'UMNTALL', 'EXPORT', 'EXPORTALL'], NLM1 = ['NULL', 'TEST', 'LOCK', 'CANCEL', 'UNLOCK', 'GRANTED', 'TEST_MSG', 'LOCK_MSG', 'CANCEL_MSG', 'UNLOCK_MSG', 'GRANTED_MSG', 'TEST_RES', 'LOCK_RES', 'CANCEL_RES', 'UNLOCK_RES', 'GRANTED_RES'];
 const NLM3 = Object.assign([...NLM1], { 20: 'SHARE', 21: 'UNSHARE', 22: 'NM_LOCK', 23: 'FREE_ALL' });
 const RPC_PROC = {
@@ -146,7 +150,7 @@ const IPPROTO = { 6: 'TCP', 17: 'UDP' };
 /** 訊框裡的 RPC 訊息（TCP 跳過 record marking）：{ m, call } 或 null */
 function rpcMsg(f) {
   if (!f.data || f.data.kind !== 'raw' || (f.proto !== 'tcp' && f.proto !== 'udp')) return null;
-  let m = f.data.b;
+  let m = RPC_WHOLE.get(f) ?? f.data.b;
   if (f.proto === 'tcp') {
     if (m.length < 4) return null;
     const n = u32b(m, 0) & 0x7fffffff;
@@ -160,11 +164,32 @@ function rpcMsg(f) {
 }
 // 每一份擷取：xid 與對話 → 呼叫的訊框；訊框 → 配對的另一半（WeakMap：擷取不會被存檔，這些也不用）
 const RPC_SEEN = new WeakMap(), RPC_LINK = new WeakMap();
+// TCP 上跨好幾個區段的 RPC 記錄（大的 DUMP 回應）：Wireshark 照記錄標記的長度把區段組回來（rpc_desegment 預設開著），
+// 前面幾段是 [TCP segment of a reassembled PDU]，最後一段解析整個訊息。RPC_WHOLE：最後一段 → 組回來的位元組；RPC_PEND：每一份擷取、每個方向還在等的
+const RPC_WHOLE = new WeakMap(), RPC_MID = new WeakSet(), RPC_PEND = new WeakMap();
+function rpcReasm(c, x) {
+  if (x.proto !== 'tcp' || !x.data || x.data.kind !== 'raw') return;
+  let pend = RPC_PEND.get(c);
+  if (!pend) RPC_PEND.set(c, (pend = new Map()));
+  const key = `${x.v6 ? x.src6 : x.src}|${x.sport}|${x.v6 ? x.dst6 : x.dst}|${x.dport}`, b = x.data.b, p = pend.get(key);
+  if (p) {
+    p.buf += b; p.frames.push(x);
+    if (p.buf.length >= p.need) { pend.delete(key); for (const f of p.frames.slice(0, -1)) RPC_MID.add(f); RPC_WHOLE.set(x, p.buf.slice(0, p.need)); }
+    return;
+  }
+  if (b.length < 16 || (u32b(b, 0) & 0x7fffffff) + 4 <= b.length) return;
+  // 第一段看起來像 RPC 才等後面的：呼叫要是它認得的程式，回應要看過那個 xid 的呼叫
+  const t = u32b(b, 8), seen = RPC_SEEN.get(c);
+  const looks = t === 0 ? b.length >= 20 && u32b(b, 12) === 2 && !!RPC_PROG[u32b(b, 16)] : t === 1 && !!seen && seen.has(`${u32b(b, 4)}|${rpcConv(x, false)}`);
+  if (looks) pend.set(key, { need: (u32b(b, 0) & 0x7fffffff) + 4, buf: b, frames: [x] });
+}
 const rpcConv = (f, call) => {
   const a = f.v6 ? f.src6 : f.src, b = f.v6 ? f.dst6 : f.dst;
   return call ? `${f.proto}|${a}|${f.sport}|${b}|${f.dport}` : `${f.proto}|${b}|${f.dport}|${a}|${f.sport}`;
 };
 function rpcPair(c, x) {
+  rpcReasm(c, x);
+  if (RPC_MID.has(x)) return;
   const r = rpcMsg(x);
   if (!r) return;
   let seen = RPC_SEEN.get(c);
