@@ -13,6 +13,7 @@ import { phoneTick } from './voice.js';
 import { prepTimeRanges } from './timerange.js';
 import { prepCloud } from './cloud.js';
 import { recompute6, ndBlocked, pmtuMaintain } from './sim6.js';
+import { pmtu4Maintain } from './pmtu4.js';
 import { ndMaintain } from './ndp.js';
 import { setCdpCheck } from './qos.js';
 import { slaTick, trackTick } from './track.js';
@@ -158,6 +159,7 @@ export function recompute(state) {
     background(state, { isBridge: isBridgePort, uptime0: UPTIME0, explore: l2Explore });
     if (state.v6) ndMaintain(state, ndBlocked); // IPv6 的鄰居快取：RA 帶來的路由器、DELAY 到期的確認、過期的項目
     if (state.v6) pmtuMaintain(state); // 收到 Packet Too Big 記下來的路徑 MTU：10 分鐘過期
+    pmtu4Maintain(state); // IPv4 的「需要分段」記下來的（Linux 主機）：一樣 10 分鐘
     // DoS：攻擊流量打不打得到、有沒有被 DoS 政策丟掉（要等路由與政策都算好）
     if ((state.attacks || []).length) {
       state.rt.dos = computeDos(state, (from, spec) => transact(state, from, spec));

@@ -378,7 +378,8 @@ export function frameBytes(f) {
   // nmap 的探測：同一個探測的幾個 UDP 內容用同一個 IP ID（sendIPScanProbe）；ICMP 錯誤與 UDP 伺服器的回應：Linux 每送一個加一（__ip_select_ident），
   // 幾微秒之內連著送的也不一樣 —— 照微秒算
   const ipid = f.nm && f.nm.ipid != null && !f.reply && !f.icmpErr ? f.nm.ipid : f.ipid != null ? f.ipid : (h32(`${f.src}>${f.dst}|${f.sport}|${f.dport}|${f.proto}${f.icmpErr && f.inner ? `|${f.inner.sport}|${f.inner.dport}` : ''}`) + Math.round(clkOf(f) * (f.icmpErr || (f.proto === 'udp' && f.data && f.data.kind === 'raw') ? 1e6 : 1e4))) & 0xffff;
-  const df = !(f.nm && !f.reply && !f.rstOnly) && (f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr));
+  // df === false：Linux 主機的 socket 決定不設（路徑 MTU 比封包小、ping -M dont）
+  const df = !(f.nm && !f.reply && !f.rstOnly) && (f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr && f.df !== false));
   const ip = [0x45 + opts.length / 4, ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(ipid), df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   return pad([...eth, ...tag, 0x08, 0x00, ...ip, ...l4], 60);

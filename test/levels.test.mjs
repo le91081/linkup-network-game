@@ -2413,8 +2413,11 @@ console.log('\nMTU：分段、DF、PMTUD 黑洞、Jumbo Frame、ip tcp adjust-ms
   ok(up.ok && up.mss === 1387 && up.log.some((l) => /Path MTU Discovery：改送 1427/.test(l.text)), '上傳：Branch-RT 回報「需要分段」(MTU 1427)，分公司 PC 改送小一點的區段');
   const dn = sim.transact(s, 'pc', { proto: 'tcp', dst: IP('10.1.20.10'), dport: 445 });
   ok(!dn.ok && dn.phase === 'data' && /PMTUD 黑洞/.test(dn.reason) && /HQ-Core 的 Vlan20/.test(dn.reason), '下載：HQ-FW 的「需要分段」被 HQ-Core 的 ACL 擋掉 → PMTUD 黑洞');
+  const pg0 = sim.transact(s, 'pc', { proto: 'icmp', dst: IP('10.1.20.10'), size: 1500, df: true });
+  ok(!pg0.ok && pg0.dfLocal === 1427 && !pg0.ptb, '上傳時收到的「需要分段」讓 PC 的核心記下往 10.1.20.10 的路徑 MTU 1427：ping -M do -s 1472 在本機就送不出去（local error: message too long, mtu=1427）');
+  (await import('../src/engine/pmtu4.js')).clearPmtu4(s, s.devices.pc);
   const pg = sim.transact(s, 'pc', { proto: 'icmp', dst: IP('10.1.20.10'), size: 1500, df: true });
-  ok(!pg.ok && pg.ptb && pg.ptb.mtu === 1427 && pg.ptb.dev === 'br', 'ping -f -l 1472：Branch-RT 回報通道裡只放得下 1427');
+  ok(!pg.ok && pg.ptb && pg.ptb.mtu === 1427 && pg.ptb.dev === 'br', 'ip route flush cache 之後再 ping -M do -s 1472：Branch-RT 回報通道裡只放得下 1427');
   ok(/MMMMM/.test(br('ping 10.1.20.10 source gi0/0/1 size 1500 df-bit')), '路由器的 ping … source gi0/0/1 size 1500 df-bit：MMMMM（could not fragment）');
   const s2 = cloneState(s); settle(s2);
   cli(s2, 'br')('configure terminal', 'interface gi0/0/1', 'ip tcp adjust-mss 1360', 'end');
@@ -17289,7 +17292,7 @@ console.log('\nIPv4 分段：線路上的每一片、Wireshark 的重組、pcap 
     const s = LEVELS.find((l) => l.id === 'l76').setup(); settle(s);
     cli(s, 'br')('configure terminal', 'interface gi0/0/0', 'ip mtu 1200', 'end');
     setCapture(s, 'pc', true); setCapture(s, 'br', true);
-    const r = transact(s, 'pc', { proto: 'icmp', dst: IP('203.0.113.18'), size: 1400, icmpId: 5, icmpSeq: 1 });
+    const r = transact(s, 'pc', { proto: 'icmp', dst: IP('203.0.113.18'), size: 1400, icmpId: 5, icmpSeq: 1, pmtu: 'dont' });
     const a = captureOf(s, 'pc').frames.filter((f) => f.proto === 'icmp'), b = captureOf(s, 'br').frames.filter((f) => f.proto === 'icmp'), id = hdr(a[0]).id;
     ok(r.log.some((l) => /^分段：1400 位元組的封包超過 Gi0\/0\/0 的 MTU 1200，切成 2 片送出/.test(l.text)) && a.length === 1 && a[0].len === 1414 && J(b.map((f) => f.len)) === J([1414, 1210, 238])
       && b.every((f) => hdr(f).id === id) && J(b.slice(1).map((f) => hdr(f).ttl)) === J([63, 63]) && protoName(b[1]) === 'IPv4' && protoName(b[2]) === 'ICMP',
@@ -17305,6 +17308,77 @@ console.log('\nIPv4 分段：線路上的每一片、Wireshark 的重組、pcap 
       && ids.every((x, k) => x === ((ids[0] + k) & 0xffff)),
     'IPsec 先分段再加密：3000 位元組的 ping 在 PC 切成三片，Branch-RT 照通道的 1427 把兩個 1500 的再各切一次，五片各自加密成五個 ESP（識別碼一個加一）');
   }
+}
+console.log('\nLinux 的 IPv4 路徑 MTU：ping 與 UDP 預設 IP_PMTUDISC_WANT、核心記下的例外、-M do / dont');
+{
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { setCapture, captureOf } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { pmtu4Rows } = await import('../src/engine/pmtu4.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify, IP = (x) => parseIp(x);
+  const setup = (mtu) => {
+    const s = LEVELS.find((l) => l.id === 'l76').setup(); settle(s);
+    const S = iosSession(() => s.devices.br, () => s);
+    for (const l of ['configure terminal', 'interface gi0/0/0', `ip mtu ${mtu}`, 'end']) iosRun({ state: s, showTrace() {} }, 'br', S, l, () => {});
+    settle(s); setCapture(s, 'pc', true); setCapture(s, 'br', true);
+    return s;
+  };
+  const P = (s, k, size, extra = {}) => transact(s, 'pc', { proto: 'icmp', dst: IP('203.0.113.17'), size, icmpId: 5, icmpSeq: k, ...extra });
+  const reqs = (s, dev) => captureOf(s, dev).frames.filter((f) => f.proto === 'icmp' && !f.reply && !f.icmpErr);
+  const df = (f) => !!(frameBytes(f)[20] & 0x40);
+  const rows = (s) => pmtu4Rows(s, s.devices.pc).map((r) => [fmtIpT(r.dst), r.mtu, r.lock, r.left]);
+  {
+    const s = setup(1200);
+    const a = P(s, 1, 1400), r1 = rows(s), b = P(s, 2, 1400), c = P(s, 3, 1400, { df: true }), d = P(s, 4, 1100), fr = reqs(s, 'pc');
+    ok(!a.ok && a.ptb && a.ptb.mtu === 1200 && a.log.some((l) => /分公司 PC 的核心記下往 203\.0\.113\.17 的路徑 MTU 是 1200，600 秒後過期/.test(l.text)) && J(r1) === J([['203.0.113.17', 1200, false, 600]])
+      && b.ok && b.log.some((l) => /^分段：1400 位元組的封包超過往 203\.0\.113\.17 的路徑 MTU 1200/.test(l.text)) && !c.ok && c.dfLocal === 1200 && d.ok
+      && J(fr.map((f) => f.len)) === J([1414, 1210, 238, 1114]) && J(fr.map(df)) === J([true, false, false, true]),
+    'want：第一個 1400 的 ping 放得下網卡所以設 DF，Branch-RT 回「需要分段 (mtu 1200)」，核心記下 1200；第二個自己先切成兩片（不設 DF）；-M do 在本機就是 message too long；放得下的 1100 照樣設 DF');
+    advance(s, 599);
+    const left = rows(s);
+    advance(s, 1);
+    const e = P(s, 5, 1400);
+    ok(J(left) === J([['203.0.113.17', 1200, false, 1]]) && !e.ok && e.ptb && e.ptb.mtu === 1200, '路徑 MTU 600 秒後過期（ip_rt_mtu_expires）：過期之後的第一個又設 DF、又被回一次「需要分段」');
+  }
+  {
+    const s = setup(500);
+    const a = P(s, 1, 600), r1 = rows(s), b = P(s, 2, 600), atPc = reqs(s, 'pc').slice(1), atBr = reqs(s, 'br').filter((f) => f.src === IP('203.0.113.18') || f.ttl === 63);
+    ok(!a.ok && a.ptb.mtu === 500 && J(r1) === J([['203.0.113.17', 552, true, 600]]) && b.ok && J(atPc.map((f) => f.len)) === J([562, 86]) && atPc.every((f) => !df(f)),
+      '比 552（ip_rt_min_pmtu）還小的「需要分段」：照 552 記而且鎖住，之後不設 DF —— PC 切成 548 + 72，Branch-RT 再把 548 那一片切成兩片，ping 才通');
+    ok(atBr.length >= 3 && atBr.filter((f) => f.ttl === 63).every((f) => !df(f)), '路由器轉送的那幾片沒有 DF，TTL 少 1');
+  }
+  {
+    const s = setup(1200);
+    const a = P(s, 1, 1400, { pmtu: 'dont' }), fr = reqs(s, 'pc'), out = reqs(s, 'br').filter((f) => f.ttl === 63);
+    ok(a.ok && J(fr.map((f) => f.len)) === J([1414]) && !df(fr[0]) && J(out.map((f) => f.len)) === J([1210, 238]) && !rows(s).length,
+      'ping -M dont：不設 DF，路由器自己切（核心沒有收到「需要分段」，什麼都沒記）');
+  }
+}
+{
+  // UDP 的回應：Linux 伺服器的 socket 也是 WANT —— 回應放得下就設 DF，路上放不下時「需要分段」回給伺服器，它記下來、下一次的回應先切好；DNS 伺服器不設 DF
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { pmtu4Rows } = await import('../src/engine/pmtu4.js');
+  const s = LEVELS.find((l) => l.id === 'l75').setup(); settle(s);
+  const S = iosSession(() => s.devices.rt, () => s);
+  for (const l of ['configure terminal', 'interface gi0/0/0', 'ip mtu 1200', 'end']) iosRun({ state: s, showTrace() {} }, 'rt', S, l, () => {});
+  (s.devices.nas.services ||= []).push({ proto: 'udp', port: 5001 }, { proto: 'udp', port: 53 });
+  settle(s);
+  const q = (port) => transact(s, 'pc', { proto: 'udp', dst: parseIp('10.0.50.20'), dport: port, size: 100, serve: () => ({ d: 'x'.repeat(1300) }) });
+  const a = q(5001), rows = pmtu4Rows(s, s.devices.nas).map((r) => [fmtIpT(r.dst), r.mtu]), b = q(5001), c = q(53);
+  const ok = !a.ok && a.phase === 'reply' && a.replyPmtu === 1200 && /NAS 收到「需要分段」，記下往 10\.0\.10\.50 的路徑 MTU 是 1200/.test(a.reason)
+    && JSON.stringify(rows) === JSON.stringify([['10.0.10.50', 1200]])
+    && b.ok && b.log.some((l) => l.dev === 'nas' && /^分段：1328 位元組的封包超過往 10\.0\.10\.50 的路徑 MTU 1200/.test(l.text))
+    && c.ok && c.log.some((l) => l.dev === 'rt' && /^分段：1328 位元組的封包超過 Gi0\/0\/0 的 MTU 1200/.test(l.text));
+  if (ok) console.log('  ✔ UDP 的回應照 WANT：1328 位元組的回應設了 DF，R1 往 PC 那一段只有 1200 → 「需要分段」回給 NAS，這一次的回應掉了；NAS 記下 1200，下一次自己先切；DNS 的回應不設 DF，由 R1 切');
+  else fail('UDP 回應的路徑 MTU：' + JSON.stringify({ a: [a.ok, a.phase, a.replyPmtu, a.reason], rows, b: b.ok, c: c.ok }));
+  // 關卡目標的檢查（上傳的 TCP 會碰到 Branch-RT 的「需要分段」）：不記路徑 MTU —— 不然修好之後還要等 10 分鐘目標才會過
+  const L = LEVELS.find((l) => l.id === 'l76'), t = L.setup(); settle(t);
+  const ev = evaluate(t, L.objectives);
+  if (ev.filter((r) => r.log.some((l) => /需要分段/.test(l.text))).length >= 2 && !Object.keys(t.dyn.pmtu4 || {}).length) console.log('  ✔ 關卡目標的檢查不會留下路徑 MTU 的快取（照收斂之後的樣子判斷）');
+  else fail('關卡目標的檢查留下了路徑 MTU 的快取：' + JSON.stringify(t.dyn.pmtu4));
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

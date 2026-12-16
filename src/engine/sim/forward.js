@@ -1072,7 +1072,8 @@ export function forward(state, ctx, startId, pkt) {
     // 可能被切開的封包（沒有 DF、比 576 大；TCP 自己照 MSS 切）：識別碼在來源就決定好，路上的路由器再切也是同一個，每一段線路上看到的都一樣
     if (!inIf && pkt.ipid == null && !pkt.df && pkt.proto !== 'tcp' && ipLen(pkt) > 576) pkt.ipid = ip4Ident(state, pkt);
     {
-      const m = ipMtu(state, dev, outIf), len = ipLen(pkt);
+      // 來源照記下來的路徑 MTU 先切（engine/pmtu4.js：比出口介面的 MTU 小）
+      const ifm = ipMtu(state, dev, outIf), viaPmtu = !inIf && pkt.fragMtu && pkt.fragMtu < ifm, m = viaPmtu ? pkt.fragMtu : ifm, len = ipLen(pkt);
       if (len > m) {
         if (pkt.df && !inIf && pkt.bulk) {
           pkt.len = m; // 自己送的 TCP 資料：作業系統知道自己的介面 MTU，一開始就送小一點
@@ -1086,6 +1087,7 @@ export function forward(state, ctx, startId, pkt) {
         } else {
           const again = !!pkt.frag4, n = fragment4(state, pkt, m);
           log.push({ dev: dev.id, kind: 'info', text: again ? `分段：已經切過的封包（最大的一片 ${len} 位元組）超過 ${outIf.label} 的 MTU ${m}，太大的那幾片再各自切開，一共 ${n} 片送出（到了目的地再組回來）`
+            : viaPmtu ? `分段：${len} 位元組的封包超過往 ${fmtIp(pkt.dst)} 的路徑 MTU ${m}（之前收到「需要分段」記下的，ip route get 看得到），自己先切成 ${n} 片送出（到了目的地再組回來）`
             : `分段：${len} 位元組的封包超過 ${outIf.label} 的 MTU ${m}，切成 ${n} 片送出（到了目的地再組回來）` });
         }
       }
@@ -1281,7 +1283,7 @@ export function forward(state, ctx, startId, pkt) {
         for (const one of many) onHop(state, h, {
           proto: pkt.proto, smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, ttl: pkt.ttl,
           reply: !!pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.retx ? { retx: pkt.retx } : {}), ...(pkt.seq != null ? { seq: pkt.seq } : {}), ...(pkt.ackno != null ? { ackno: pkt.ackno } : {}), ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
-          ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu, code: pkt.code, inner: pkt.inner } : {}),
+          ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : pkt.df === false ? { df: false } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu, code: pkt.code, inner: pkt.inner } : {}),
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}), ...(pkt.ftpd ? { ftpd: pkt.ftpd } : {}),
           ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}),
           ...(pkt.nm ? { nm: pkt.nm } : {}), ...(pkt.rstOnly ? { rstOnly: true } : {}), ...(pkt.lone ? { lone: true } : {}), ...(pkt.icmp ? { icmp: pkt.icmp } : {}),

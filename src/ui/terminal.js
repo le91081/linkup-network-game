@@ -12,6 +12,7 @@ import { linkInfo, portSpeed } from '../engine/model.js';
 import { FEC_HOST, fecApplies, fecOper } from '../engine/fec.js';
 import { lookupRoute } from '../engine/sim.js';
 import { redirectRows, redirectRoute, clearRedirects } from '../engine/redirect.js';
+import { pmtu4Rows, clearPmtu4 } from '../engine/pmtu4.js';
 import { cacheRows, cacheFlush, ptrName } from '../engine/dns.js';
 import { deviceTime, hostZone } from '../engine/ops.js';
 import { dateCmd, strftime } from './term-date.js';
@@ -2133,15 +2134,17 @@ export function buildTerminal(ctx, body) {
         if (ip == null) { fail(`Error: ${only4 ? 'inet' : 'any valid'} prefix is expected rather than "${a[0]}".`, 1); return; }
         const rd = redirectRoute(st(), dev, ip), r = rd || lookupRoute(dev, ip);
         if (!r) { fail('RTNETLINK answers: Network is unreachable', 2); return; }
-        const e = rd && redirectRows(st(), dev).find((x) => x.dst === ip);
+        const e = rd && redirectRows(st(), dev).find((x) => x.dst === ip), pm = pmtu4Rows(st(), dev).find((x) => x.dst === ip);
         print(famC(false, fmtIp(ip) + ' ') + (r.via != null ? 'via ' + famC(false, fmtIp(r.via) + ' ') : '') + 'dev ' + C.ifname(r.iface.id + ' ') + 'src ' + famC(false, fmtIp(r.iface.rt.ip) + ' ') + 'uid 1000 ', 'pre');
-        print(`    cache ${e ? `<redirected> expires ${e.left}sec ` : ''}`, 'pre');
+        // 路由例外（fib_nh_exception）：Redirect 與「需要分段」記在同一筆，expires 是最後更新的那一個的；鎖住的 MTU 印 mtu lock
+        print(`    cache ${e ? '<redirected> ' : ''}${e || pm ? `expires ${pm ? pm.left : e.left}sec ` : ''}${pm ? `mtu ${pm.lock ? 'lock ' : ''}${pm.mtu} ` : ''}`, 'pre');
+        if (pm) print(`  ↳ mtu ${pm.mtu}：路上的路由器回過 ICMP「需要分段」，核心記下往這個位址的封包最大只能 ${pm.mtu} 位元組${pm.lock ? '（比 552 小，照 552 記而且鎖住：不再設 DF）' : ''}，${Math.ceil(pm.left / 60)} 分鐘後過期；ping 與 UDP 比它大的會先切好（sudo ip route flush cache 清掉）`, 'hint');
         if (e) print(`  ↳ ${st().devices[e.by] ? st().devices[e.by].name : '路由器'} 用 ICMP Redirect 告訴這台「往 ${fmtIp(ip)} 直接找 ${fmtIp(e.gw)} 比較近」，大約 ${Math.ceil(e.left / 60)} 分鐘後過期（sudo ip route flush cache 清掉）`, 'hint');
         return;
       }
       if (sub === 'flush') {
         if (!sudo) { fail('Failed to send flush request: Operation not permitted', 1); return; }
-        if (rest[0] === 'cache') { clearRedirects(st(), dev); return; }
+        if (rest[0] === 'cache') { clearRedirects(st(), dev); clearPmtu4(st(), dev); return; }
         print('這個模擬不用 ip route flush 清掉路由表（清掉之後這台就連不出去了）：sudo ip route flush cache 只清掉 ICMP Redirect 記下的例外', 'warn');
         setCode(1);
         return;
@@ -2170,11 +2173,15 @@ export function buildTerminal(ctx, body) {
       if (f.dev && f.dev !== 'lo' && !(f.dev === 'docker0' && dev.docker) && !ifOf(f.dev)) { fail(`Cannot find device "${f.dev}"`, 1); return; }
       if (f.cache) {
         if (only6) return;
-        for (const e of redirectRows(st(), dev)) {
-          const r = redirectRoute(st(), dev, e.dst);
+        // 路由例外：ICMP Redirect 與「需要分段」記下的（同一個目的地合成一筆）
+        const rds = redirectRows(st(), dev), pms = pmtu4Rows(st(), dev);
+        for (const dst of [...new Set([...rds.map((x) => x.dst), ...pms.map((x) => x.dst)])].sort((a, b) => a - b)) {
+          const e = rds.find((x) => x.dst === dst), pm = pms.find((x) => x.dst === dst);
+          const r = e ? redirectRoute(st(), dev, dst) : lookupRoute(dev, dst);
           if (!r || (f.dev && r.iface.id !== f.dev)) continue;
-          print(famC(false, fmtIp(e.dst) + ' ') + 'via ' + famC(false, fmtIp(e.gw) + ' ') + (f.dev ? '' : 'dev ' + C.ifname(r.iface.id + ' ')), 'pre');
-          print(`    cache <redirected> expires ${e.left}sec `, 'pre');
+          const via = e ? e.gw : r.via;
+          print(famC(false, fmtIp(dst) + ' ') + (via != null ? 'via ' + famC(false, fmtIp(via) + ' ') : '') + (f.dev ? '' : 'dev ' + C.ifname(r.iface.id + ' ')), 'pre');
+          print(`    cache ${e ? '<redirected> ' : ''}expires ${pm ? pm.left : e.left}sec ${pm ? `mtu ${pm.lock ? 'lock ' : ''}${pm.mtu} ` : ''}`, 'pre');
         }
         return;
       }
@@ -3701,7 +3708,7 @@ export function buildTerminal(ctx, body) {
       if (ttl === 0 && spec.fam === 4) { print('ping: cannot set unicast time-to-live: Invalid argument', 'bad'); setCode(2); return; }
       if (!sudo && ivMs < 2) { print('ping: cannot flood, minimal interval for user must be >= 2 ms, use -i 0.002 (or higher)', 'bad'); setCode(2); if (!app.floodTold) { app.floodTold = true; print('  ↳ 一般使用者最快 2 ms 送一個（-i 0.002）；更快或 -f（flood）要 sudo', 'hint'); } return; }
       if (o.flood && !app.pingFloodTold) { app.pingFloodTold = true; print('  ↳ -f（flood）的輸出（送一個印一個 .、收到回覆就擦掉）沒有模擬：照一般的 ping 送，最快 2 ms 一個', 'hint'); }
-      const job = pingStart(st(), dev.id, { ...spec, size: dataLen, df, count, every, limit, quiet, linger: o.linger, numeric: o.numeric, stamp: !!o.timestamps, outstanding: !!o.outstanding, ...(ttl ? { ttl } : {}) });
+      const job = pingStart(st(), dev.id, { ...spec, size: dataLen, df, ...(o.pmtu ? { pmtu: o.pmtu } : {}), count, every, limit, quiet, linger: o.linger, numeric: o.numeric, stamp: !!o.timestamps, outstanding: !!o.outstanding, ...(ttl ? { ttl } : {}) });
       const first = pingStep(st(), job);
       app.showTrace(`${dev.name}> ${line}`, [...pre.log, ...first.res.log], [...pre.hops, ...first.res.hops], first.res);
       if (note) print(note, 'hint');

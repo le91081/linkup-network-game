@@ -52,7 +52,8 @@ export function traceroute(state, fromId, o) {
   const send = (ttl, k) => {
     const dport = method === 'udp' ? (o.port || TRACE_PORT) + seq : method === 'tcp' ? o.port || 80 : 0;
     seq++;
-    const common = { proto: method, ...(method !== 'icmp' ? { dport } : {}), size: bytes, bulk: false, ...(o.spaced ? {} : { probe: k }) };
+    // Linux 的 traceroute 預設 IP_PMTUDISC_DONT（-F 才設 DF）
+    const common = { proto: method, ...(method !== 'icmp' ? { dport } : {}), size: bytes, bulk: false, pmtu: 'dont', ...(o.spaced ? {} : { probe: k }) };
     return v6 ? transact6(state, fromId, o.dst, { ...common, hl: ttl, seq, ...(o.src != null ? { src: o.src } : {}) })
       : transact(state, fromId, { ...common, dst: o.dst, ttl, ...(o.src != null ? { srcIp: o.src } : {}), ...(o.vrf ? { vrf: o.vrf } : {}) });
   };
@@ -144,7 +145,8 @@ export function tracepath(state, fromId, o) {
   const addr = (a) => (v6 ? fmtIp6(a) : fmtIp(a));
   const send = (ttl) => {
     // 目的埠：送出去了才換下一個（本機就被拒絕的那一次不算），64 個一輪
-    const common = { proto: 'udp', dport: base + (seq % 64), size: pmtu, df: true, bulk: false };
+    // tracepath：IP_PMTUDISC_PROBE —— 設 DF、不看核心記下來的路徑 MTU（每一站自己量）
+    const common = { proto: 'udp', dport: base + (seq % 64), size: pmtu, df: true, pmtu: 'probe', bulk: false };
     return v6 ? transact6(state, fromId, o.dst, { ...common, hl: ttl, pmtuProbe: true }) : transact(state, fromId, { ...common, dst: o.dst, ttl });
   };
   // 追蹤紀錄與動畫：每一站、每一種大小的第一個探測封包（業者骨幹裡的那幾站走的是同一段線路，只留一行）

@@ -8,6 +8,7 @@ import { hasNf, nfHook, nfWhy } from '../netfilter.js';
 import { debugOf } from '../wire.js';
 import { debugLog } from '../ops.js';
 import { lookupRoute } from './l3.js';
+import { pmtu4Learn, pmtu4Plan } from '../pmtu4.js';
 import { closeFlow6, flowBulk6, flowPush6, flowSend6, httpExchange6 } from '../sim6.js';
 import { sockAccepted, sockEstab, sockFin, sockTimeWait } from '../socks.js';
 
@@ -211,6 +212,7 @@ function bulkSend(state, ctx, o, mss) {
     if (f.ok) return { ok: true, mss: len - 40 };
     if (f.ptb) {
       const back = icmpBack(state, ctx, f.ptb, o.from);
+      if (back.ok && !ctx.nopm) pmtu4Learn(state, state.devices[o.from], o.seg.dst, f.ptb.mtu, len);
       if (back.ok && f.ptb.mtu < len) { len = f.ptb.mtu; ctx.log.push({ dev: o.from, kind: 'info', text: `Path MTU Discovery：改送 ${len} 位元組的區段再試一次` }); continue; }
       const who = state.devices[f.ptb.at].name, me = state.devices[o.from].name;
       return { ok: false, dev: back.failDev || f.dev, reason: `PMTUD 黑洞：TCP 連線建立得起來，但 ${len} 位元組的資料區段到了 ${who} 就過不去（下一段的 MTU 只有 ${f.ptb.mtu}，封包又設了 DF）。${back.muted ? back.reason : `${who} 回報的 ICMP「需要分段」送不回 ${me}：${back.reason}`}。${me} 不知道要改小，一直重送一樣大的封包` };
@@ -369,6 +371,23 @@ function transactInner(state, fromId, spec) {
   const pkt = { proto: spec.proto, src: srcIp, dst: spec.dst, sport: sp, dport: icmp ? 0 : spec.dport, ttl: spec.ttl || initTtl(src, srcIp) - far, reply: false, data: spec.data || null, ...(spec.size ? { len: +spec.size } : {}), ...(spec.df ? { df: true } : {}), ...(spec.host ? { host: spec.host } : {}), ...(spec.qname ? { qname: spec.qname } : {}), ...(spec.attack ? { attack: spec.attack } : {}), ...(spec.mail ? { mail: spec.mail } : {}), ...(spec.flood ? { flood: true } : {}), ...(spec.ecmp ? { ecmp: spec.ecmp } : {}), ...(spec.oif ? { oif: spec.oif } : {}), ...(spec.retx && spec.proto === 'tcp' ? { retx: +spec.retx } : {}), ...(icmp && spec.icmpSeq != null ? { icmpId: spec.icmpId, icmpSeq: spec.icmpSeq, icmpT: state.clock || 0 } : {}),
     ...(spec.nm ? { nm: spec.nm } : {}), ...(spec.rawEth ? { rawEth: true } : {}), ...(spec.tcpAck && spec.proto === 'tcp' ? { ack: true, lone: true } : {}), ...(icmp && spec.icmpType ? { icmp: spec.icmpType } : {}) };
   if (spec.proto === 'tcp' || spec.proto === 'udp') { ctx.sport = sp; ctx.srcIp = srcIp; }
+  // Linux 主機的 ping 與 UDP：socket 的 IP_MTU_DISCOVER（預設 want，ping -M do / dont / probe）決定設不設 DF、要不要照記下來的路徑 MTU 先切（engine/pmtu4.js）
+  // 關卡目標的檢查（spec.obj）與引擎內部的控制流量（quiet）：不記、也不看路徑 MTU —— 照「已經收斂」的樣子判斷（路由器替它切），不會因為檢查留下快取
+  const nopm = ctx.nopm = !!spec.obj || QUIET;
+  const sockMode = !nopm && src.kind === 'host' && !spec.nm && !spec.rawEth && ((icmp && !spec.icmpType) || spec.proto === 'udp') ? spec.pmtu || (spec.df ? 'do' : 'want') : null;
+  let curMtu = null;
+  if (sockMode) {
+    const rt = lookupRoute(src, spec.dst, undefined, spec.vrf || ''), im = rt && rt.iface ? ipMtu(state, src, rt.iface) : 1500;
+    const plan = pmtu4Plan(state, src, spec.dst, ipLen(pkt), im, sockMode);
+    curMtu = Math.min(im, plan.tooBig || plan.fragMtu || im);
+    if (plan.tooBig && plan.tooBig < im) {
+      const reason = `往 ${fmtIp(spec.dst)} 的路徑 MTU 是 ${plan.tooBig}（之前收到「需要分段」記下的）：${ipLen(pkt)} 位元組的封包又設了 DF（ping -M do），在本機就送不出去（EMSGSIZE）`;
+      ctx.log.push({ dev: fromId, kind: 'drop', text: reason });
+      return done({ ok: false, reason, failDev: fromId, phase: 'request', dfLocal: plan.tooBig });
+    }
+    pkt.df = !!plan.df; // false：socket 決定不設 DF（擷取裡的 Echo request 也就沒有 DF）
+    if (plan.fragMtu) pkt.fragMtu = plan.fragMtu;
+  }
   ctx.log.push({ dev: fromId, kind: 'tx', text: `${pkt.retx ? `等了 ${SYN_RTO[pkt.retx - 1] || 64} 秒沒有回答，重送` : '送出'} ${pktDesc(pkt)}` });
   const a = forward(state, ctx, fromId, pkt);
   if (!a.ok && a.local) return done({ ok: false, reason: a.reason, failDev: fromId, phase: 'request', dfLocal: a.mtu });
@@ -396,6 +415,9 @@ function transactInner(state, fromId, spec) {
   if (!a.ok && a.ptb) {
     // 路由器回報「需要分段」：ping -f 會直接顯示這個訊息
     const back = icmpBack(state, ctx, a.ptb, fromId);
+    // Linux 的核心收到之後替那個目的地記一筆路徑 MTU（不管是哪一種 socket 送的）
+    const learned = back.ok && !nopm ? pmtu4Learn(state, src, spec.dst, a.ptb.mtu, curMtu ?? ipLen(pkt)) : null;
+    if (learned) ctx.log.push({ dev: fromId, kind: 'info', text: `${src.name} 的核心記下往 ${fmtIp(spec.dst)} 的路徑 MTU 是 ${learned.mtu}${learned.lock ? '（比 552 小：照 552 記，而且鎖住 —— 之後不再設 DF）' : ''}，600 秒後過期（ip route get ${fmtIp(spec.dst)} 看得到）：之後比它大的封包${sockMode === 'do' ? '在本機就送不出去' : '先照它切好再送'}` });
     const who = state.devices[a.ptb.at].name;
     if (back.ok) return done({ ok: false, reason: `${who} 回報 ICMP「需要分段，但設定了 DF」：往下一段的 MTU 只有 ${a.ptb.mtu}`, failDev: a.dev, phase: 'request', ptb: { mtu: a.ptb.mtu, from: back.srcIp, dev: a.ptb.at, rttl: back.ttl } });
     if (back.muted) return done({ ok: false, reason: a.reason.includes('ip unreachables') ? a.reason : `${a.reason}。${back.reason}`, failDev: a.dev, phase: 'request' });
@@ -569,8 +591,25 @@ function transactInner(state, fromId, spec) {
   }
   const rp = { proto: pkt.proto, ...rv, ...(served ? { sport: served.sport ?? rv.sport, len: 28 + served.d.length, data: { kind: 'raw', b: served.d, ...(served.dis ? { dis: served.dis } : {}) } } : {}), ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ...(icmp && spec.size ? { len: +spec.size } : {}), ...(spec.retxBack && spec.proto === 'tcp' ? { retx: true } : {}), ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}), ...(pkt.nm ? { nm: pkt.nm } : {}), ...(pkt.icmp ? { icmp: pkt.icmp } : {}) };
   ctx.log.push({ dev: a.dev, kind: 'rx', text: `收到請求，回覆 ${pktDesc(rp)}` });
+  // 回應的那一台是 Linux 主機：UDP 的 socket 是 want（放得下就設 DF），核心回的 Echo reply 是 dont（不設 DF，但照記下來的路徑 MTU 切）
+  let rpMtu = null;
+  if (!ctx.nopm && resp && resp.kind === 'host' && (rp.proto === 'udp' || (rp.proto === 'icmp' && !rp.icmpErr))) {
+    const rt = lookupRoute(resp, rp.dst), im = rt && rt.iface ? ipMtu(state, resp, rt.iface) : 1500;
+    // DNS 伺服器（BIND、dnsmasq）的 UDP socket 設 IP_PMTUDISC_OMIT / DONT：回應不設 DF
+    const plan = pmtu4Plan(state, resp, rp.dst, ipLen(rp), im, rp.proto !== 'udp' ? 'dont' : rp.sport === 53 ? 'omit' : 'want');
+    rpMtu = Math.min(im, plan.fragMtu || im);
+    if (plan.df) rp.df = true;
+    if (plan.fragMtu) rp.fragMtu = plan.fragMtu;
+  }
   const b = forward(state, ctx, a.dev, rp);
   if (b.ok) ctx.rttl = rp.ttl; // 回應到達時剩下的 TTL（ping 顯示的就是這個）
+  if (!b.ok && b.ptb && rp.df) {
+    // 回應設了 DF、路上放不下：「需要分段」回給回應的那一台，它記下路徑 MTU；這一次的回應就這樣掉了，用戶端要等逾時重送
+    const back = icmpBack(state, ctx, b.ptb, a.dev);
+    const learned = back.ok ? pmtu4Learn(state, resp, rp.dst, b.ptb.mtu, rpMtu ?? ipLen(rp)) : null;
+    const why = `回程失敗：${b.reason}${learned ? `。${resp.name} 收到「需要分段」，記下往 ${fmtIp(rp.dst)} 的路徑 MTU 是 ${learned.mtu}：下一次的回應會先切好` : ''}`;
+    return done({ ok: false, reason: why, failDev: b.dev, phase: 'reply', responder: a.dev, ...(learned ? { replyPmtu: learned.mtu } : {}) });
+  }
   if (!b.ok) return done({ ok: false, reason: '回程失敗：' + b.reason, failDev: b.dev, phase: 'reply', responder: a.dev });
   if (b.dev !== fromId) {
     const reason = `回應被送到 ${state.devices[b.dev].name}，而不是 ${src.name}（IP 位址衝突？）`;

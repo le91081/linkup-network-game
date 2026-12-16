@@ -3581,3 +3581,33 @@ test('ufw 0.36.2：要 sudo；enable 之後 pc 連不到 80（說明講 ufw 的 
   await expect(lines.filter({ hasText: /^Finished ufw\.service - Uncomplicated firewall\.$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'ufw')).toEqual([]);
 });
+
+test('IPv4 的分段與路徑 MTU：Branch-RT 往外只有 1200，PC 第一個 ping 收到 Frag needed、核心記下 1200（ip route get 印 cache expires … mtu 1200），之後自己切成兩片；Wireshark 把兩片拼回來', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l76', false);
+  await pick(page, 'br', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'interface gi0/0/0', 'ip mtu 1200', 'end');
+  await pick(page, 'pc', '封包擷取');
+  await page.locator('#panel button', { hasText: '開始擷取' }).click();
+  await pick(page, 'pc', '終端機');
+  await typeCmd(page, 'ping -c 2 -s 1372 203.0.113.17');
+  await tick(page, 3);
+  await expect(out(page)).toContainText('From 10.2.0.1 icmp_seq=1 Frag needed and DF set (mtu = 1200)');
+  await expect(out(page)).toContainText('1380 bytes from 203.0.113.17: icmp_seq=2 ttl=254');
+  await typeCmd(page, 'ip route get 203.0.113.17', 'ping -c 1 -M do -s 1372 203.0.113.17');
+  const tl = out(page).locator('.tl');
+  await expect(tl.filter({ hasText: /^203\.0\.113\.17 via 10\.2\.0\.1 dev eth0 src 10\.2\.0\.50 uid 1000\s*$/ })).toHaveCount(1);
+  await expect(tl.filter({ hasText: /cache expires 5\d\dsec mtu 1200/ })).toHaveCount(1);
+  await expect(out(page)).toContainText('ping: local error: message too long, mtu=1200');
+  await typeCmd(page, 'sudo ip route flush cache', 'ip route show cache', 'ip route get 203.0.113.17');
+  await expect(tl.filter({ hasText: /^203\.0\.113\.17 via 10\.2\.0\.1 dev eth0 src 10\.2\.0\.50 uid 1000\s*$/ })).toHaveCount(2);
+  await expect(tl.filter({ hasText: /cache expires/ })).toHaveCount(1); // flush 之後 show cache 什麼都沒有，ip route get 只剩 cache
+  await pick(page, 'pc', '封包擷取');
+  const rows = page.locator('#panel .cap-row');
+  const frag = rows.filter({ hasText: /Fragmented IP protocol \(proto=ICMP 1, off=0, ID=[0-9a-f]{4}\) \[Reassembled in #\d+\]/ });
+  await expect(frag).toHaveCount(1);
+  await expect(rows.filter({ hasText: /Destination unreachable \(Fragmentation needed\)/ })).toHaveCount(1);
+  await frag.first().click();
+  await expect(page.locator('#panel .cap-layer').filter({ hasText: '[Reassembled IPv4 in frame]' })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'IPv4 分段')).toEqual([]);
+});

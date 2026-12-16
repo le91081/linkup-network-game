@@ -126,7 +126,7 @@ export function pingStep(state, job) {
   if (past) { state.clock = ts; state.dyn.replay = {}; }
   let res;
   try {
-    res = v6 ? transact6(state, job.dev, job.dst, { seq: n, ...(job.size !== 56 || job.df ? { size: job.size + 48 } : {}), ...(job.df ? { df: true } : {}), ...(job.ttl ? { hl: job.ttl } : {}) }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, icmpId: job.icmpId, icmpSeq: n & 0xffff, ...(job.df ? { df: true } : {}), ...(job.ttl ? { ttl: job.ttl } : {}) });
+    res = v6 ? transact6(state, job.dev, job.dst, { seq: n, ...(job.size !== 56 || job.df ? { size: job.size + 48 } : {}), ...(job.df ? { df: true } : {}), ...(job.ttl ? { hl: job.ttl } : {}) }) : transact(state, job.dev, { proto: 'icmp', dst: job.dst, size: job.size + 28, icmpId: job.icmpId, icmpSeq: n & 0xffff, ...(job.df ? { df: true } : {}), ...(job.pmtu && job.pmtu !== 'do' ? { pmtu: job.pmtu } : {}), ...(job.ttl ? { ttl: job.ttl } : {}) });
   } finally {
     if (past) { state.clock = now; if (keep) state.dyn.replay = keep; else delete state.dyn.replay; }
   }
