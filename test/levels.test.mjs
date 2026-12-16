@@ -16726,8 +16726,8 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
     const ex = await nmap(s, 'pc', '--exclude 192.0.2.10/40 192.0.2.10'), ex2 = await nmap(s, 'pc', '--exclude 10.0.0.0/x 192.0.2.10');
     ok(J(ex.err) === J(['Illegal netmask in "192.0.2.10/40". Must be smaller than address bit length.', '', 'QUITTING!']) && J(ex2.err) === J(['Error parsing netmask in "10.0.0.0/x".', '', 'QUITTING!']),
     '--exclude 寫錯：nbase 的 log_user 是 fatal，訊息自己帶換行，QUITTING! 前面多一行空白');
-    const sv = await nmap(s, 'pc', '-sV 192.0.2.10'), il = await nmap(s, 'pc', '-iL hosts.txt');
-    ok(sv.code === 1 && !sv.out.length && /-sV/.test(sv.hints[0]) && il.code === 1 && J(il.err) === J(['Failed to open input file hosts.txt for reading: No such file or directory (2)']),
+    const sv = await nmap(s, 'pc', 'sudo -sV -sU 192.0.2.10'), il = await nmap(s, 'pc', '-iL hosts.txt');
+    ok(sv.code === 1 && !sv.out.length && /-sU 的版本偵測/.test(sv.hints[0]) && il.code === 1 && J(il.err) === J(['Failed to open input file hosts.txt for reading: No such file or directory (2)']),
     '還沒做的選項：在 Starting 之前說明、結束碼 1；-iL 開不了檔是 pfatal（strerror 加 errno，沒有 QUITTING!）');
     const nig = await nmap(s, 'pc', '-T11 -d -p 80 192.0.2.10'), thc = await nmap(s, 'pc', '--thc');
     ok(nig.err[0] === 'ok nigel' && nig.out.includes('  rtt-timeouts: init 250, min 50, max 300') && nig.out.includes('  max-retries: 2, host-timeout: 900000')
@@ -16957,6 +16957,56 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
     const d = await nmap(s, 'pc', '-d -p 80 192.0.2.10'), fi = d.out.findIndex((l) => /^Final times for host: srtt: \d+ rttvar: \d+ {2}to: \d+$/.test(l));
     ok(fi > 0 && /^80\/tcp open {2}http +syn-ack$/.test(d.out[fi - 1]) && d.out[fi + 1] === '',
     '-d：每台主機最後印 Final times for host（printtimes）');
+  }
+  {
+    // -sV：service_scan.cc 照 nmap-service-probes 一個一個送探測（ports／sslports、rarity 與強度、逾時、fallback）；比對是 PCRE2；之後 NSE 跑 version 類的腳本
+    const s = fresh();
+    const v = await nmap(s, 'pc', 'sudo -sV 192.0.2.10'), pi = v.out.indexOf('PORT    STATE SERVICE  VERSION');
+    ok(v.code === 0 && pi > 0 && J(v.out.slice(pi, pi + 3)) === J(['PORT    STATE SERVICE  VERSION', '80/tcp  open  http     nginx 1.24.0 (Ubuntu)', '443/tcp open  ssl/http nginx 1.24.0 (Ubuntu)'])
+      && /^MAC Address: /.test(v.out[pi + 3]) && v.out[pi + 4] === 'Service Info: OS: Linux; CPE: cpe:/o:linux:linux_kernel' && v.out[pi + 5] === ''
+      && v.out[pi + 6] === 'Service detection performed. Please report any incorrect results at https://nmap.org/submit/ .'
+      && /^Nmap done: 1 IP address \(1 host up\) scanned in 12\.\d\d seconds$/.test(v.out[pi + 7]) && !v.out.some((l) => /^\|/.test(l)) && !v.err.length,
+    '-sV：VERSION 欄是產品、版本、括號裡的 extrainfo；443 先等 NULL 探測 6 秒、再包一層 TLS 重來一次（ssl/http），一共約 12 秒；Service Info 收 ostype 與 cpe:/o；只有 -sV 不印腳本的輸出');
+    const vv = await nmap(s, 'pc', 'sudo -sV -v 192.0.2.10'), o2 = vv.out, at = (re) => o2.findIndex((l) => re.test(l));
+    const si = at(/^Initiating Service scan at 09:00$/), ni = at(/^NSE: Script scanning /);
+    ok(o2[1] === 'NSE: Loaded 46 scripts for scanning.' && si > at(/^Completed SYN Stealth Scan/) && o2[si + 1] === 'Scanning 2 services on 192.0.2.10'
+      && /^Completed Service scan at 09:00, 12\.0\ds elapsed \(2 services on 1 host\)$/.test(o2[si + 2]) && ni === si + 3
+      && J(o2.slice(ni, ni + 5).map((l) => l.replace(/0\.0\ds elapsed$/, 'Xs elapsed'))) === J(['NSE: Script scanning 192.0.2.10.', 'Initiating NSE at 09:00', 'Completed NSE at 09:00, Xs elapsed', 'Initiating NSE at 09:00', 'Completed NSE at 09:00, Xs elapsed'])
+      && o2.includes('Read data files from: /usr/bin/../share/nmap'),
+    '-v：open_nse 載入 46 個 version 類的腳本；Service scan 的 Initiating／Scanning N services on／Completed；NSE 分兩個 runlevel（https-redirect 排在 http-server-header 前面）');
+    const g = await nmap(s, 'pc', 'sudo -sV -p 80,443 -oG - 192.0.2.10'), x = await nmap(s, 'pc', 'sudo -sV -v -p 80,443 -oX - 192.0.2.10'), xs = x.out.join('\n');
+    ok(g.out.includes('Host: 192.0.2.10 ()\tPorts: 80/open/tcp//http//nginx 1.24.0 (Ubuntu)/, 443/open/tcp//ssl|http//nginx 1.24.0 (Ubuntu)/')
+      && xs.includes('<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="http" product="nginx" version="1.24.0" extrainfo="Ubuntu" ostype="Linux" method="probed" conf="10"><cpe>cpe:/a:igor_sysoev:nginx:1.24.0</cpe><cpe>cpe:/o:linux:linux_kernel</cpe></service></port>')
+      && xs.includes('<service name="http" product="nginx" version="1.24.0" extrainfo="Ubuntu" ostype="Linux" tunnel="ssl" method="probed" conf="10">')
+      && /<taskbegin task="Service scan" time="\d+"\/>\n<taskend task="Service scan" time="\d+" extrainfo="2 services on 1 host"\/>\n<taskbegin task="NSE" time="\d+"\/>\n<taskend task="NSE" time="\d+"\/>\n<taskbegin task="NSE" time="\d+"\/>\n<taskend task="NSE" time="\d+"\/>/.test(xs),
+    '-oG：/版本/ 那一欄（「/」換成「|」，所以是 ssl|http）；-oX：<service> 的 product、version、extrainfo、ostype、tunnel、method、conf 與 <cpe>；-v 的 taskbegin／taskend');
+    const s2 = LEVELS.find((l) => l.id === 'l196').setup(); settle(s2);
+    const pg = await nmap(s2, 'web1', 'sudo -sV -p 5432 10.1.2.11'), fi = pg.out.indexOf('1 service unrecognized despite returning data. If you know the service/version, please submit the following fingerprint at https://nmap.org/cgi-bin/submit.cgi?new-service :');
+    const fpl = pg.out.slice(fi + 1, pg.out.findIndex((l, k) => k > fi && l.endsWith('");')) + 1);
+    ok(pg.out.includes('5432/tcp open  postgresql PostgreSQL DB 9.6.0 or later') && fi > 0 && fpl.length === 4 && fpl.slice(1).every((l) => l.startsWith('SF:')) && fpl.slice(0, 3).every((l) => l.length === 74)
+      && /^SF-Port5432-TCP:V=7\.94SVN%I=7%D=1\/5%Time=[0-9A-F]{8}%P=x86_64-pc-linux-gnu%r\(SMBProgNeg,8C,"E\\0\\0\\0\\x8bSFATAL\\0VFATAL\\0C0A000\\0Munsupported\\x20frontend\\x20protocol\\x2065363\\.19778:\\x20server\\x20supports\\x203\\.0\\x20to\\x203\\.0\\0Fpostmaster\\.c\\0L2186\\0RProcessStartupPacket\\0\\0"\);$/.test(fpl.map((l, k) => (k ? l.slice(3) : l)).join('')),
+    'soft match（PostgreSQL 回 SMBProgNeg 的錯誤）：沒有 hard match 就印「unrecognized despite returning data」與指紋（每行 74 個字、SF: 開頭、%r(探測,長度,"內容")）');
+    const vt = await nmap(s2, 'web1', 'sudo -sV --version-trace -p 5432 10.1.2.11');
+    ok(vt.out.includes('NSE: Using Lua 5.4.') && vt.out.includes('Service scan sending probe NULL to 10.1.2.11:5432 (tcp)') && vt.out.includes('Service scan sending probe SMBProgNeg to 10.1.2.11:5432 (tcp)')
+      && vt.out.includes('Service scan soft match (Probe SMBProgNeg matched with SMBProgNeg line 14135): 10.1.2.11:5432 is postgresql.  Version: |PostgreSQL DB|9.6.0 or later||')
+      && vt.err.some((l) => /^NSOCK INFO \[6\.\d{4}s\] nsock_trace_handler_callback\(\): Callback: READ TIMEOUT for EID \d+ \[10\.1\.2\.11:5432\]$/.test(l))
+      && vt.out.includes('NSE: Starting fingerprint-strings against 10.1.2.11:5432.') && vt.out.includes('NSE: Finished fingerprint-strings against 10.1.2.11:5432.'),
+    '--version-trace（也加一級 -d）：送出的每個探測、NSOCK 的連線與讀取（NULL 探測等滿 6 秒）、配到的是哪一行規則；NSE 腳本的 Starting／Finished');
+    const s3 = LEVELS.find((l) => l.id === 'l02').setup(); settle(s3);
+    const jd = await nmap(s3, 'pc-1', 'sudo -sV -d -p 9100 192.168.1.200'), al = await nmap(s3, 'pc-1', 'sudo -sV -v --allports -p 9100 192.168.1.200');
+    ok(jd.out.includes('EXCLUDING 9100/tcp') && jd.out.includes('9100/tcp open  jetdirect? syn-ack ttl 64') && !jd.out.some((l) => /^Scanning 1 service/.test(l))
+      && al.out.includes('Overriding exclude ports option! Some undesirable ports may be version scanned!') && al.out.includes('Scanning 1 service on 192.168.1.200') && al.out.includes('9100/tcp open  jetdirect?'),
+    'Exclude T:9100-9107：印表機的埠不送探測（送了會印出一堆紙），結果是表上的名字加「?」；--allports 照送');
+    const ec = await nmap(s, 'pc', 'sudo -sV -vv -p 80 93.184.216.34');
+    const lim = ec.err.filter((l) => l.startsWith(String.raw`Warning: Hit PCRE_ERROR_MATCHLIMIT when probing for service http with the regex '^HTTP/1\.0 404 Not Found\r\n(?:[^<]+|<(?!/head>))*?<style>\nbody \{ background-color: #`));
+    ok(lim.length === 2 && ec.out.some((l) => /^80\/tcp open {2}http {4}syn-ack ttl 5\d ECAcc \([a-z]{3}\/[0-9A-F]{4}\)$/.test(l)),
+    'PCRE2 的 match limit（100000 步）：(?:[^<]+|<(?!/head>))*? 這種會指數回溯的規則停下來當成沒配到，-vv 印 Warning；沒有規則認得的網站由 http-server-header 把 Server 填進產品');
+    const { pcre, LIMIT } = await import('../src/engine/pcre.js');
+    const pm = (src, fl, t) => { const r = pcre(src, fl).exec(t); return r === LIMIT ? 'LIMIT' : r && [...r]; };
+    ok(J(pm(String.raw`^SSH-([\d.]+)-OpenSSH_([\w._-]+)[ -]{1,2}Ubuntu[-_]([^\r\n]+)\r?\n`, '', 'SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.13\r\n')) === J(['SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.13\r\n', '2.0', '9.6p1', '3ubuntu13.13'])
+      && J(pm(String.raw`^server: (\w+)`, 'i', 'SERVER: abc')) === J(['SERVER: abc', 'abc']) && pm('^a.b', '', 'a\nb') === null && J(pm('^a.b', 's', 'a\nb')) === J(['a\nb'])
+      && pm('(?:a+)+b', '', 'a'.repeat(30) + 'cb') === 'LIMIT' && pm('(?:a+)+b', '', 'a'.repeat(40)) === null,
+    'PCRE2：m|…|s 的 . 也配換行、i 不分大小寫；(?:a+)+b 後面有 b 時指數回溯撞到 match limit，沒有 b 的話 req_cu 先檢查就不比了');
   }
   {
     // 逾時的計算（timing.cc 的 adjust_timeouts2）

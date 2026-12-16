@@ -71,6 +71,14 @@ export function sockAuthFail(state, cid, devId) {
   e.fails = (e.fails || 0) + 1;
   jrAdd(state, devId, { k: 'ssh-bad', pid: e.pid, user: e.login, ip: String(e.r.ip), v6: !!e.v6, port: e.r.port, n: e.fails, t0: e.t0 });
 }
+/**
+ * 在一條連線伺服器那一端的紀錄上記一點東西。nmap -sV 連 sshd 用的：kex = { closed: true }（用戶端還沒送自己的版本字串就關了）
+ * 或 { bad: 第一行 }（送來的不是 SSH- 開頭），連線結束時 sshd 寫進 journal 的是 kex_exchange_identification 的錯誤
+ */
+export function sockMark(state, cid, fields) {
+  if (QUIET || !cid || !state.dyn || !state.dyn.socks) return;
+  for (const list of Object.values(state.dyn.socks)) for (const e of list) if (e.cid === cid && e.server && e.st === 'ESTAB') Object.assign(e, fields);
+}
 /** 直接記一筆 TIME-WAIT（測試用的連線在 transact 裡就關掉了：用戶端先送 FIN） */
 export function sockTimeWait(state, devId, e) {
   if (!state.dyn || !isHost(state.devices[devId])) return;
@@ -88,7 +96,7 @@ export function sockFin(state, cid, active) {
       // 伺服器那端的 sshd：登入過的是 Disconnected from user，還沒登入的是 Connection closed … [preauth]
       if (e.server && e.l && +e.l.port === 22 && e.pid) {
         const base = { pid: e.pid, apid: e.apid, sess: e.sess, user: e.login, ip: String(e.r.ip), v6: !!e.v6, port: e.r.port };
-        jrAdd(state, id, e.auth != null ? { k: 'ssh-end', ...base, lost: active == null } : { k: 'ssh-drop', ...base, fails: e.fails || 0, lost: active == null, byServer: active === id });
+        jrAdd(state, id, e.auth != null ? { k: 'ssh-end', ...base, lost: active == null } : { k: 'ssh-drop', ...base, fails: e.fails || 0, lost: active == null, byServer: active === id, ...(e.kex ? { kex: e.kex } : {}) });
         // 那個帳號的 user@UID.service：最後一個 session 結束 10 秒之後停（連線斷了沒有 FIN：sshd 要等 TCP keepalive 兩個多小時才發現）
         const m = e.auth != null && (((state.dyn.umgr || {})[id]) || {})[e.login];
         if (m && m.n > 0 && (m.n -= 1) <= 0) m.until = (state.clock || 0) + (active == null ? 7875 : 0) + 10;

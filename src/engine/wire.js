@@ -45,6 +45,7 @@ export function frameLen(f) {
   if (f.proto === 'udp' && f.dns && !f.v6 && !f.natt) return 42 + dnsPayload(f).length + tag; // DNS：照查詢的名稱與回答的筆數（engine/sim/resolve.js 標上的）
   if (f.proto === 'udp') return (f.dport === 53 || f.sport === 53 ? 82 : f.dport === 514 ? 150 : 90) + tag;
   if (f.proto === 'esp') return (f.ssl ? 140 : 134) + tag;
+  if (f.proto === 'tcp' && f.data && f.data.kind === 'raw') return (f.v6 ? 86 : 66) + f.data.b.length + tag; // 照實際的位元組（nmap -sV 的探測與伺服器的回應）
   if (f.proto === 'tcp' && f.data && isFtpText(f.data)) return 66 + ftpText(f.data).length + tag;
   if (f.proto === 'tcp' && f.data && f.data.kind === 'http') return (f.v6 ? 86 : 66) + Math.max(0, httpBytes(f.data).length - (f.data.off || 0)) + tag; // 沒有指定 len：整個要求放在一個區段 // FTP 的指令、回應、目錄清單：一行一行的文字
   // Linux 的 TCP：SYN / SYN-ACK 帶 20 個位元組的選項（MSS、SACK、時間戳記、Window scale），之後的區段帶時間戳記（12 個位元組）；RST 沒有選項：IP 20 + TCP 20
@@ -78,6 +79,49 @@ function httpInfo(f, name) {
   return head.split('\r\n')[0] + (body && type ? `  (${type.trim()})` : '');
 }
 
+/**
+ * 照實際位元組的 TCP 資料（data.kind 'raw'，b 是一個位元組一個字元的字串）：Wireshark 用埠決定交給哪個解析器，
+ * 解析器認得的寫出它的 Info（SSH 的版本字串、FTP / SMTP 的指令與回應、HTTP 的第一行、TLS 的紀錄），認不得的就是一般的 TCP 區段
+ */
+const TLS_PORTS = [443, 465, 636, 853, 993, 995, 8883, 10443];
+const TLS_HS = { 1: 'Client Hello', 2: 'Server Hello', 4: 'New Session Ticket', 8: 'Encrypted Extensions', 11: 'Certificate', 12: 'Server Key Exchange', 13: 'Certificate Request', 14: 'Server Hello Done', 15: 'Certificate Verify', 16: 'Client Key Exchange', 20: 'Finished' };
+const TLS_VER = { 0x0300: 'SSLv3', 0x0301: 'TLSv1', 0x0302: 'TLSv1.1', 0x0303: 'TLSv1.2' };
+const TLS_ALERT = { 0: 'Close Notify', 10: 'Unexpected Message', 20: 'Bad Record MAC', 40: 'Handshake Failure', 42: 'Bad Certificate', 47: 'Illegal Parameter', 50: 'Decode Error', 51: 'Decrypt Error', 70: 'Protocol Version', 71: 'Insufficient Security', 80: 'Internal Error', 86: 'Inappropriate Fallback', 90: 'User Canceled', 109: 'Missing Extension', 112: 'Unrecognized Name' };
+const HTTP_START = /^(?:GET|POST|HEAD|OPTIONS|PUT|DELETE|TRACE|CONNECT|PATCH) \S+ HTTP\/\d\.\d\r?\n|^HTTP\/\d\.\d \d{3}/;
+function tlsRecords(b, tls13) {
+  const out = [];
+  let i = 0, ver = null;
+  while (i + 5 <= b.length) {
+    const t = b.charCodeAt(i), v = (b.charCodeAt(i + 1) << 8) | b.charCodeAt(i + 2), n = (b.charCodeAt(i + 3) << 8) | b.charCodeAt(i + 4);
+    if (t < 20 || t > 23 || b.charCodeAt(i + 1) !== 3) return null;
+    ver = ver ?? v;
+    const body = b.slice(i + 5, i + 5 + n);
+    if (t === 20) out.push('Change Cipher Spec');
+    else if (t === 21) out.push(n === 2 ? `Alert (Level: ${body.charCodeAt(0) === 2 ? 'Fatal' : 'Warning'}, Description: ${TLS_ALERT[body.charCodeAt(1)] || 'Unknown (' + body.charCodeAt(1) + ')'})` : 'Encrypted Alert');
+    else if (t === 22) out.push(TLS_HS[body.charCodeAt(0)] || 'Encrypted Handshake Message');
+    else out.push('Application Data');
+    i += 5 + n;
+  }
+  if (!out.length) return null;
+  return { name: tls13 ? 'TLSv1.3' : TLS_VER[ver] || 'TLS', info: out.join(', ') };
+}
+function rawDissect(f) {
+  const b = f.data.b, p = (n) => f.sport === n || f.dport === n, srv = !!f.reply;
+  const line = (s) => s.split(/\r?\n/)[0];
+  const seg = `${f.sport} → ${f.dport} [PSH, ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=${winOf(f)} Len=${b.length}`;
+  if (p(22)) return /^SSH-/.test(b) ? { name: 'SSHv2', info: `${srv ? 'Server' : 'Client'}: Protocol (${line(b)})` } : { name: 'SSHv2', info: `${srv ? 'Server' : 'Client'}: Encrypted packet (len=${b.length})` };
+  if (p(21)) return { name: 'FTP', info: `${srv ? 'Response' : 'Request'}: ${line(b)}` };
+  if (p(25) || p(587)) return { name: 'SMTP', info: `${srv ? 'S' : 'C'}: ${line(b)}` };
+  if (p(23)) return { name: 'TELNET', info: 'Telnet Data ...' };
+  if (TLS_PORTS.some(p)) return tlsRecords(b, f.data.tls13) || { name: 'TLS', info: 'Ignored Unknown Record' };
+  if (HTTP_PORTS.some(p) && HTTP_START.test(b)) {
+    const cut = b.indexOf('\r\n\r\n'), head = cut < 0 ? b : b.slice(0, cut), body = cut < 0 ? '' : b.slice(cut + 4);
+    const type = (head.match(/\r\ncontent-type:\s*([^;\r\n]+)/i) || [])[1];
+    return { name: 'HTTP', info: line(head) + (body && type ? `  (${type.trim()})` : '') };
+  }
+  return { name: 'TCP', info: seg };
+}
+
 /** Wireshark 的 Protocol 欄位 */
 export function protoName(f) {
   const p = (n) => f.sport === n || f.dport === n;
@@ -101,6 +145,7 @@ export function protoName(f) {
   if (f.proto === 'udp') return p(53) ? 'DNS' : p(123) ? 'NTP' : p(514) ? 'Syslog' : p(500) || p(4500) ? 'ISAKMP' : p(1812) ? 'RADIUS' : p(69) || (f.data && f.data.kind === 'tftp') ? 'TFTP' : p(161) || p(162) ? 'SNMP' : 'UDP';
   if (f.proto === 'tcp' && (f.ftpd || (f.data && f.data.kind === 'ftpdata'))) return 'FTP-DATA'; // FTP 的資料連線（埠是控制連線裡講好的）
   if (f.proto === 'tcp' && f.data && f.data.kind === 'http') return HTTP_PORTS.some(p) && !httpMid(f) ? 'HTTP' : 'TCP'; // 回應的前幾個區段：Wireshark 等到最後一個才組回 HTTP
+  if (f.proto === 'tcp' && f.data && f.data.kind === 'raw') return rawDissect(f).name;
   if (f.proto === 'tcp' && f.data) return p(23) ? 'TELNET' : p(22) ? 'SSHv2' : p(21) ? 'FTP' : p(443) || p(10443) ? 'TLSv1.3' : p(80) ? 'HTTP' : 'TCP';
   return f.proto.toUpperCase();
 }
@@ -187,6 +232,7 @@ export function infoOf(f) {
   // 資料區段的 TCP 標頭是 32 個位元組（帶時間戳記）
   if (name === 'FTP-DATA') { const m = f.ftpd || f.data; return `FTP Data: ${f.ftpd ? payload(f, f.v6 ? 86 : 66) : ftpText(f.data).length} bytes (${m.via}) (${m.cmd})`; }
   if (f.proto === 'tcp' && f.data && f.data.kind === 'http') return httpInfo(f, name);
+  if (f.proto === 'tcp' && f.data && f.data.kind === 'raw') return rawDissect(f).info;
   if (f.proto === 'tcp' && f.data) {
     if (name === 'TELNET') {
       const d = f.data;

@@ -12,6 +12,14 @@ import { osOf } from '../engine/sim/core.js';
 import { ultraScan, newTo, basePorts } from '../engine/nmapengine.js';
 import { hdrInfo, ipBytes, arpInfo, LOW, MEDIUM, HIGH } from '../engine/nmaptrace.js';
 import { dnsPayload } from '../engine/pcap.js';
+import { svDb, serviceScan, deduction, fullVersion, serviceName, fpForXml, serviceInfo, PS as SVPS } from './nmap-sv.js';
+import { NSP } from '../engine/nmapprobes.js';
+import { gameNet } from './nmap-svnet.js';
+import { nseScan, VERSION_SCRIPTS, NSE_SCRIPTS_DIR } from './nmap-nse.js';
+
+// nmap-service-probes（engine/nmapprobes.js）：第一次 -sV 的時候才編譯規則
+let SVDB = null;
+const svDbOf = () => SVDB || (SVDB = svDb(NSP));
 
 export const NMAP_VERSION = '7.94SVN';
 const NMAP_URL = 'https://nmap.org';
@@ -505,7 +513,7 @@ function newOpts(root) {
     noresolve: false, alwaysResolve: false, resolveAll: false, unique: false, systemDns: false, openOnly: false, defeatRst: false, defeatIcmp: false, ignoreRst: false,
     implicitArp: true, sendpref: '', magicPort: null, ttl: -1, fragscan: 0, numdecoys: 0, spoofsource: false, device: '', appendOutput: false, scanflags: -1,
     level: 3, minRtt: 100, maxRtt: 10000, initialRtt: 1000, maxRetries: 10, hostTimeout: 0, scanDelay: 0, maxTcpDelay: 1000, maxUdpDelay: 1000, maxSctpDelay: 1000,
-    minPar: 0, maxPar: 0, minRate: 0, maxRate: 0, minHostGroup: 1, maxHostGroup: 100000, versionIntensity: 7,
+    minPar: 0, maxPar: 0, minRate: 0, maxRate: 0, minHostGroup: 1, maxHostGroup: 100000, versionIntensity: 7, versionTrace: false, allports: false,
     input: null, unsup: [], files: {},
   };
 }
@@ -731,7 +739,7 @@ function parseOptions(argv, io) {
           o.scanflags = f; unsup('--scanflags（自訂 TCP 旗標）'); break;
         }
         case 'iflist': dl.iflist = true; break;
-        case 'nogcc': case 'release-memory': case 'log-errors': case 'deprecated-xml-osclass': case 'adler32': case 'noninteractive': case 'allports': case 'osscan-limit': case 'osscan-guess': case 'fuzzy': break;
+        case 'nogcc': case 'release-memory': case 'log-errors': case 'deprecated-xml-osclass': case 'adler32': case 'noninteractive': case 'osscan-limit': case 'osscan-guess': case 'fuzzy': break;
         case 'stylesheet': o.xsl = arg; break;
         case 'no-stylesheet': o.xsl = null; break;
         case 'webxml': o.xsl = 'https://svn.nmap.org/nmap/docs/nmap.xsl'; break;
@@ -751,6 +759,7 @@ function parseOptions(argv, io) {
         case 'versiondb': unsup('--versiondb（另外的 nmap-service-probes）'); break;
         case 'append-output': o.appendOutput = true; break;
         case 'spoof-mac': dl.spoofmac = arg; dl.raw = true; unsup('--spoof-mac'); break;
+        case 'allports': o.allports = true; break;
         case 'version-intensity': o.versionIntensity = atoi(arg); if (o.versionIntensity < 0 || o.versionIntensity > 9) fatal('version-intensity must be between 0 and 9'); break;
         case 'version-light': o.versionIntensity = 2; break;
         case 'version-all': o.versionIntensity = 9; break;
@@ -772,7 +781,7 @@ function parseOptions(argv, io) {
         case 'proxies': case 'proxy': unsup('--proxies（透過 proxy 連線）'); break;
         case 'discovery-ignore-rst': o.ignoreRst = true; break;
         case 'packet-trace': o.packetTrace = true; break;
-        case 'version-trace': o.debugging++; break;
+        case 'version-trace': o.versionTrace = true; o.debugging++; break;
         case 'data': {
           dl.raw = true;
           if (o.payload) fatal("Can't use the --data option(s) multiple times, or together.");
@@ -1212,6 +1221,8 @@ export async function nmapRun(argv, ctx) {
     validateScanLists(o, err);
     validateOptions(o, err, out);
     if (o.verbose > 1) o.reason = true;
+    // NmapOps::packetTrace()：-d3 以上也算 --packet-trace
+    if (o.debugging >= 3) o.packetTrace = true;
     // 這個模擬還沒有做的（真的 nmap 會照做；這裡在印 Starting 之前就說明，結束碼 1）
     if (o.af === 6) o.unsup.push('-6（IPv6 掃描）');
     if (o.finscan || o.nullscan || o.xmasscan || o.windowscan || o.maimonscan) o.unsup.push('-sF / -sN / -sX / -sW / -sM');
@@ -1219,7 +1230,7 @@ export async function nmapRun(argv, ctx) {
     if (o.idlescan) o.unsup.push('-sI（idle 掃描）');
     if (o.sctpinit || o.sctpcookie) o.unsup.push('-sY / -sZ（SCTP）');
     if (o.bouncescan) o.unsup.push('-b（FTP bounce）');
-    if (o.servicescan) o.unsup.push('-sV（版本偵測）');
+    if (o.servicescan && o.udpscan) o.unsup.push('-sU 的版本偵測（-sV 對 UDP 的埠）');
     if (o.osscan) o.unsup.push('-O（作業系統偵測）');
     if (o.script) o.unsup.push('-sC / --script（NSE 腳本）');
     if (o.traceroute) o.unsup.push('--traceroute');
@@ -1405,6 +1416,84 @@ async function scanAll(A) {
   const reasonStr = (r) => (r ? `${r.id}${r.from != null ? ` from ${ipStr(r.from)}` : ''}${r.ttl ? ` ttl ${r.ttl}` : ''}` : 'no-response');
   const nameIP = (h) => (h.typed ? `${h.typed} (${h.ipS})` : h.rdns ? `${h.rdns} (${h.ipS})` : h.ipS);
 
+  // ScanProgressMeter（timing.cc）：-v 才有。螢幕的 Initiating / Timing: About / Completed，XML 的 taskbegin / taskprogress / taskend
+  const secOf = (t) => Math.trunc(ctx.msAt(t) / 1000);
+  // Target 的 StartTime() / EndTime()：時鐘從來沒走過（這台主機沒有掃任何埠）是 0
+  const hostSec = (t) => (t == null ? 0 : secOf(t));
+  const taskXml = (tag, name, t, extra) => { X.open(tag); X.attr('task', name); X.attr('time', secOf(t)); if (extra != null) X.attr('extrainfo', extra); X.closeEmpty(); X.nl(); };
+  const spm = (name, start) => {
+    if (o.verbose) { out(`Initiating ${name} at ${hm(start)}`); taskXml('taskbegin', name, start); }
+    let lastPrint = null, lastTest = start, lastEst = null;
+    const sec = (v) => Math.floor(ctx.msAt(v) / 1000);
+    return {
+      // printStatsIfNecessary：開始 30 秒後、最多每 30 秒一次；剩下不到 30 秒、估計沒什麼變就不印
+      maybe(t, frac) {
+        if (!o.verbose) return;
+        const may = lastPrint == null ? sec(t) - sec(start) > 30 : sec(t) - sec(lastTest) >= 3 && sec(t) - sec(lastPrint) >= 30;
+        if (!may) return;
+        lastTest = t;
+        const pd = typeof frac === 'function' ? frac() : frac;
+        if (!(pd > 0.003)) return;
+        const used2 = sec(t) - sec(start), left = used2 / pd - used2;
+        const chg = lastEst ? Math.abs((lastEst.at - lastEst.printed) - left) : 0;
+        const changed = lastEst == null || t > lastEst.at || o.debugging || (chg > 15 && chg > 0.05 * (lastEst.at - start));
+        if (left < 30 || !changed) return;
+        lastPrint = t;
+        const pct = (pd * 100).toFixed(2);
+        if (pd < 0.01) {
+          out(`${name} Timing: About ${pct}% done`);
+          X.empty('taskprogress', [['task', name], ['time', secOf(t)], ['percent', pct]]); X.nl();
+          return;
+        }
+        const tl = left + 0.5, etc = ctx.msAt(t) + Math.trunc(tl) * 1000;
+        lastEst = { at: t + Math.trunc(tl), printed: t };
+        out(`${name} Timing: About ${pct}% done; ETC: ${ctx.strftime('%H:%M', etc)} (${Math.floor(tl / 3600)}:${String(Math.floor((tl / 60) % 60)).padStart(2, '0')}:${String(Math.floor(tl % 60)).padStart(2, '0')} remaining)`);
+        X.empty('taskprogress', [['task', name], ['time', secOf(t)], ['percent', pct], ['remaining', Math.round(tl)], ['etc', secOf(t) + Math.trunc(tl)]]); X.nl();
+      },
+      end(t, info) {
+        if (!o.verbose) return;
+        out(`Completed ${name} at ${hm(t)}, ${(t - start).toFixed(2)}s elapsed${info != null ? ` (${info})` : ''}`);
+        taskXml('taskend', name, t, info);
+      },
+    };
+  };
+  // nsock 的紀錄（NSOCK INFO，stderr）：時間從程式啟動算
+  const nsockLine = (t, fn, msg) => err(`NSOCK INFO [${(Math.floor((t - T0) * 1000 + 1e-6) / 1000).toFixed(4)}s] ${fn}(): ${msg}`);
+  // 服務偵測與 NSE 的產生器：照它給的時間睡（模擬時鐘），醒來再處理那一刻的事件
+  const sleepTo = async (t) => { if (t > (st().clock || 0)) { const w = await ctx.sleepUntil(t); if (w && w.aborted) throw new Aborted(); } };
+  const drive = async (gen) => {
+    await sleepTo(now);
+    for (let n = 0; ; n++) {
+      const x = gen.next();
+      if (x.done) return x.value;
+      await sleepTo(x.value);
+      if (n % 300 === 299) await ctx.yieldUI();
+    }
+  };
+  // --host-timeout（Target.cc）：主機的時鐘只有真的在掃它的時候走 —— ultra_scan 送出第一個新探測（主機探索不算）、服務偵測開始送它的探測、
+  // NSE 的執行緒要跑的時候開始，那一段結束（removeCompletedHosts、handleHostIfDone、最後一個執行緒 close）停下來；用掉的毫秒累計起來比。
+  // 第一次開始是 StartTime、最後一次停下是 EndTime（-vv 的 Scanned at、XML 的 starttime / endtime）
+  const msUsed = (h, t) => (h.toUsed || 0) + (h.toRun ? Math.floor((t - h.toStart) * 1000 + 1e-6) : 0);
+  const timedOutAt = (h, t) => {
+    if (!h.timedOutScan && o.hostTimeout && msUsed(h, t) > o.hostTimeout) h.timedOutScan = true;
+    return !!h.timedOutScan;
+  };
+  const clk = {
+    start(h, t) { if (h.toRun || timedOutAt(h, t)) return; h.toRun = true; h.toStart = t; if (h.t0 == null) h.t0 = t; },
+    stop(h, t) { if (!h.toRun) return; h.toUsed = msUsed(h, t); h.toRun = false; h.t1 = t; },
+    timedOut: timedOutAt,
+    deadline: (h) => (o.hostTimeout && h.toRun ? h.toStart + (o.hostTimeout + 1 - (h.toUsed || 0)) / 1000 : Infinity),
+  };
+
+  // open_nse：-sV 載入 script.db 裡 version 類的腳本（Lua 5.4、nselib 與 46 個腳本要一點時間）
+  if (o.servicescan) {
+    if (o.debugging >= 1) out('NSE: Using Lua 5.4.');
+    if (o.debugging >= 2) for (const id of VERSION_SCRIPTS) out(`NSE: Script ${id}.nse was selected by category.`);
+    if (o.verbose >= 1 || o.debugging > 0) out(`NSE: Loaded ${VERSION_SCRIPTS.length} scripts for scanning.`);
+    if (o.debugging >= 2) for (const id of VERSION_SCRIPTS) out(`NSE: Loaded '${NSE_SCRIPTS_DIR}${id}.nse'.`);
+    now += 0.15 + Math.random() * 0.05;
+  }
+
   // ── 目標（HostGroupState / TargetGroup） ──
   const specs = o.input ? hostTokens(o.input.stdin ? ctx.stdin || '' : o.input.text) : rest;
   let si = 0, cur = null;
@@ -1554,12 +1643,10 @@ async function scanAll(A) {
   const runScan = async (kind, hosts, probesOf, onReply, onFinish, extra = {}) => {
     const name = SCAN_NAME[kind], start = now;
     const nprobes = hosts.length ? probesOf(hosts[0]).length : 0;
-    if (o.verbose) {
-      out(`Initiating ${name} at ${hm(start)}`);
-      out(`Scanning ${hosts.length === 1 ? nameIP(hosts[0]) : `${hosts.length} hosts`} [${nprobes} port${nprobes === 1 ? '' : 's'}${hosts.length > 1 ? '/host' : ''}]`);
-    }
+    const sp = spm(name, start);
+    if (o.verbose) out(`Scanning ${hosts.length === 1 ? nameIP(hosts[0]) : `${hosts.length} hosts`} [${nprobes} port${nprobes === 1 ? '' : 's'}${hosts.length > 1 ? '/host' : ''}]`);
     const base = nextBase();
-    let sends = 0, timedOutHosts = 0, lastPrint = null, lastTest = start, lastEst = null;
+    let sends = 0, timedOutHosts = 0;
     const U = {
       kind: kind === 'arp' ? 'arp' : kind === 'ping' ? 'ping' : kind === 'udp' ? 'udp' : kind === 'connect' ? 'connect' : 'tcp',
       hosts, P: extra.P || P, start, cost: kind === 'connect' || (kind === 'ping' && !o.root) ? 0.00008 : 0.00003, initialMs: extra.initialMs, gto: extra.gto,
@@ -1570,7 +1657,7 @@ async function scanAll(A) {
       pingOk: extra.pingOk, pingScore: extra.pingScore,
       finish: (h, pending, t) => { if (h.timedOutScan) timedOutHosts++; onFinish(h, pending, t); },
       log: (t, text, isPlain) => (isPlain ? plain(text) : out(text)),
-      verbose: o.verbose, ipStr: (h) => h.ipS, hostTimeout: o.hostTimeout,
+      verbose: o.verbose, ipStr: (h) => h.ipS, clock: clk,
     };
     const gen = ultraScan(U);
     let res;
@@ -1578,37 +1665,13 @@ async function scanAll(A) {
       const x = gen.next();
       if (x.done) { res = x.value; break; }
       const t = x.value;
-      if (o.verbose && U.frac) {
-        // ScanProgressMeter：開始 30 秒後、最多每 30 秒一次
-        const sec = (v) => Math.floor(ctx.msAt(v) / 1000);
-        const may = lastPrint == null ? sec(t) - sec(start) > 30 : sec(t) - sec(lastTest) >= 3 && sec(t) - sec(lastPrint) >= 30;
-        if (may) {
-          lastTest = t;
-          const pd = U.frac();
-          if (pd > 0.003) {
-            const used2 = sec(t) - sec(start), left = used2 / pd - used2;
-            const chg = lastEst ? Math.abs((lastEst.at - lastEst.printed) - left) : 0;
-            const changed = lastEst == null || t > lastEst.at || o.debugging || (chg > 15 && chg > 0.05 * (lastEst.at - start));
-            if (left >= 30 && changed) {
-              lastPrint = t;
-              if (pd < 0.01) out(`${name} Timing: About ${(pd * 100).toFixed(2)}% done`);
-              else {
-                const tl = left + 0.5, etc = ctx.msAt(t) + Math.trunc(tl) * 1000;
-                lastEst = { at: t + Math.trunc(tl), printed: t };
-                out(`${name} Timing: About ${(pd * 100).toFixed(2)}% done; ETC: ${ctx.strftime('%H:%M', etc)} (${Math.floor(tl / 3600)}:${String(Math.floor((tl / 60) % 60)).padStart(2, '0')}:${String(Math.floor(tl % 60)).padStart(2, '0')} remaining)`);
-              }
-            }
-          }
-        }
-      }
+      if (U.frac) sp.maybe(t, U.frac);
       if (t > (st().clock || 0)) { const w = await ctx.sleepUntil(t); if (w && w.aborted) throw new Aborted(); }
       if (sends > 1500) { sends = 0; await ctx.yieldUI(); }
     }
     now = Math.max(now, res.end);
-    if (o.verbose) {
-      const info = kind === 'arp' || kind === 'ping' ? `${hosts.length} total hosts` : `${hosts.length * nprobes} total ports`;
-      out(`Completed ${name} at ${hm(now)}, ${(now - start).toFixed(2)}s elapsed (${info}${timedOutHosts ? `, ${timedOutHosts} host${timedOutHosts === 1 ? '' : 's'} timed out` : ''})`);
-    }
+    const info = kind === 'arp' || kind === 'ping' ? `${hosts.length} total hosts` : `${hosts.length * nprobes} total ports`;
+    sp.end(now, `${info}${timedOutHosts ? `, ${timedOutHosts} host${timedOutHosts === 1 ? '' : 's'} timed out` : ''}`);
   };
 
   // ── 主機探索 ──
@@ -1711,7 +1774,7 @@ async function scanAll(A) {
       sv.rE = ev(2); L('nsock_read', `Read request from IOD #${sv.iod} [${sv.adr}] (timeout: -1ms) EID ${sv.rE}`);
     }
     const name = `Parallel DNS resolution of ${ask.length} host${ask.length === 1 ? '' : 's'}.`;
-    if (o.verbose) O(`Initiating ${name} at ${hm(start)}`);
+    if (o.verbose) { O(`Initiating ${name} at ${hm(start)}`); lines.push([t, null, () => taskXml('taskbegin', name, start)]); }
     const reqs = ask.map((h) => ({ h, tries: 0, tried: 0 }));
     const close = () => { closed = true; for (const sv of S) { L('nsock_iod_delete', `nsock_iod_delete (IOD #${sv.iod})`); L('nevent_delete', `nevent_delete on event #${sv.rE} (type READ)`); } };
     const doWrites = () => {
@@ -1793,7 +1856,7 @@ async function scanAll(A) {
         if (sv.busy && sv.busy.done <= t + 1e-9) onWrite(sv);
       }
     }
-    if (o.verbose) O(`Completed ${name} at ${hm(t)}, ${(t - start).toFixed(2)}s elapsed`);
+    if (o.verbose) { O(`Completed ${name} at ${hm(t)}, ${(t - start).toFixed(2)}s elapsed`); const te = t; lines.push([t, null, () => taskXml('taskend', name, te)]); }
     if (!closed) close();
     if (o.debugging || o.verbose >= 3) O(`DNS resolution of ${ask.length} IPs took ${(t - start).toFixed(2)}s. Mode: Async [#: ${SRV.length}, OK: ${stat.ok}, NX: ${stat.nx}, DR: ${stat.dr}, SF: ${stat.sf}, TR: ${stat.tr}, CN: 0]`);
     for (const [tt, text, f] of lines) {
@@ -1806,7 +1869,7 @@ async function scanAll(A) {
   const systemRdns = async (want) => {
     if (!want.length) return;
     const name = `System DNS resolution of ${want.length} host${want.length === 1 ? '' : 's'}.`, start = now;
-    if (o.verbose) out(`Initiating ${name} at ${hm(start)}`);
+    if (o.verbose) { out(`Initiating ${name} at ${hm(start)}`); taskXml('taskbegin', name, start); }
     let ok = 0;
     for (const h of want) {
       const r = withClock(st(), now, () => ctx.sysRdns(h.ip));
@@ -1814,7 +1877,7 @@ async function scanAll(A) {
       if (r.name) { h.rdns = r.name; ok++; }
     }
     if (now > (st().clock || 0)) { const w = await ctx.sleepUntil(now); if (w && w.aborted) throw new Aborted(); }
-    if (o.verbose) out(`Completed ${name} at ${hm(now)}, ${(now - start).toFixed(2)}s elapsed`);
+    if (o.verbose) { out(`Completed ${name} at ${hm(now)}, ${(now - start).toFixed(2)}s elapsed`); taskXml('taskend', name, now); }
     if (o.debugging || o.verbose >= 3) out(`DNS resolution of ${want.length} IPs took ${(now - start).toFixed(2)}s. Mode: System [OK: ${ok}, ??: ${want.length - ok}]`);
   };
   const rdnsBatch = async (batch) => {
@@ -1918,7 +1981,7 @@ async function scanAll(A) {
     if (o.noportscan || !all.length) return;
     X.start('ports');
     mach(`Host: ${h.ipS} (${hostName(h)})`);
-    if (o.verbose > 1 || o.debugging) plain(`Scanned at ${ctx.strftime('%Y-%m-%d %H:%M:%S %Z', ctx.msAt(h.t0))} for ${Math.trunc(ctx.msAt(h.t1) / 1000) - Math.trunc(ctx.msAt(h.t0) / 1000)}s`);
+    if ((o.verbose > 1 || o.debugging) && h.t0 != null) plain(`Scanned at ${ctx.strftime('%Y-%m-%d %H:%M:%S %Z', ctx.msAt(h.t0))} for ${Math.trunc(ctx.msAt(h.t1) / 1000) - Math.trunc(ctx.msAt(h.t0) / 1000)}s`);
     const count = {};
     for (const p of all) count[p.state] = (count[p.state] || 0) + 1;
     const max = 25 * ((o.verbose + 1) + 20 * o.debugging);
@@ -1961,27 +2024,45 @@ async function scanAll(A) {
     plain(line);
     if (!shown.length) { X.end(); X.nl(); LG.flush(); return; }
     used.add('nmap-services');
-    const rows = [['PORT', 'STATE', 'SERVICE', ...(o.reason ? ['REASON'] : [])]];
+    // PORT STATE SERVICE [REASON] [VERSION]
+    const rows = [['PORT', 'STATE', 'SERVICE', ...(o.reason ? ['REASON'] : []), ...(o.servicescan ? ['VERSION'] : [])]];
     const order = { tcp: 0, udp: 1, sctp: 2 };
+    const fps = [];
     mach('\tPorts: ');
     shown.sort((a, b) => order[a.proto] - order[b.proto] || a.port - b.port).forEach((p, i) => {
-      const name = svcName(p.proto, p.port), known = name !== 'unknown';
-      rows.push([`${p.port}/${p.proto}`, p.state, name, ...(o.reason ? [reasonStr(p.reason)] : [])]);
-      // -oG：服務名稱裡的 / 換成 |；nmap-services 裡沒有的埠，名稱是空的
-      mach(`${i ? ', ' : ''}${p.port}/${p.state}/${p.proto}//${known ? name.replace(/\//g, '|') : ''}///`);
+      const sd = sdOf(p);
+      // 認不出來、卻有回應的服務：指紋留著印在表格後面（最多 9 個）
+      if (sd.fp && fps.length <= 8) fps.push(sd.fp);
+      const name = serviceName(sd, p.state === 'open', o.servicescan, null), ver = fullVersion(sd);
+      rows.push([`${p.port}/${p.proto}`, p.state, name, ...(o.reason ? [reasonStr(p.reason)] : []), ...(o.servicescan ? [ver] : [])]);
+      // -oG：服務名稱與版本裡的 / 換成 |；沒有名稱（nmap-services 裡沒有、也沒偵測到）的是空的
+      const has = !!(sd.name || sd.fp || sd.tunnel !== 'none');
+      mach(`${i ? ', ' : ''}${p.port}/${p.state}/${p.proto}//${has ? name.replace(/\//g, '|') : ''}//${ver.replace(/\//g, '|')}/`);
       X.open('port'); X.attr('protocol', p.proto); X.attr('portid', p.port); X.closeStart();
       X.open('state'); X.attr('state', p.state); X.attr('reason', p.reason ? p.reason.id : 'no-response'); X.attr('reason_ttl', (p.reason && p.reason.ttl) || 0);
       if (p.reason && p.reason.from != null) X.attr('reason_ip', ipStr(p.reason.from));
       X.closeEmpty();
-      if (known) X.empty('service', [['name', name], ['method', 'table'], ['conf', 3]]);
+      if (has) xmlService(sd);
       X.end(); X.nl();
     });
     if (states.length === 1 && count[states[0]] > 0) mach(`\tIgnored State: ${states[0]} (${count[states[0]]})`);
     X.end(); X.nl();
     if (o.defeatRst && TCPScan(o) && count.filtered > 0) plain('Some closed ports may be reported as filtered due to --defeat-rst-ratelimit');
-    const w = rows[0].map((_, c) => Math.max(...rows.map((r) => r[c].length)));
-    LG.lw(LOG_PLAIN, rows.map((r) => r.map((cell, c) => (c < r.length - 1 ? cell + ' '.repeat(w[c] - cell.length + 1) : cell)).join('') + '\n').join(''));
+    LG.lw(LOG_PLAIN, printableTable(rows));
+    if (fps.length) {
+      const n = fps.length;
+      plain(`${n} service${n > 1 ? 's' : ''} unrecognized despite returning data. If you know the service/version, please submit the following fingerprint${n > 1 ? 's' : ''} at https://nmap.org/cgi-bin/submit.cgi?new-service :`);
+      for (const f of fps) { if (n > 1) plain('==============NEXT SERVICE FINGERPRINT (SUBMIT INDIVIDUALLY)=============='); plain(f); }
+    }
     LG.flush();
+  };
+  // printserviceinfooutput：開著的埠偵測到的主機名稱、作業系統、設備、CPE
+  const svcInfoOut = (h) => {
+    if (!o.servicescan) return;
+    const order = { tcp: 0, udp: 1, sctp: 2 };
+    const sds = [...h.ports.values()].filter((p) => p.state === 'open').sort((a, b) => order[a.proto] - order[b.proto] || a.port - b.port).map(sdOf);
+    const line = serviceInfo(sds, hostName(h));
+    if (line) plain(line);
   };
 
   // ── 連接埠掃描 ──
@@ -2004,7 +2085,6 @@ async function scanAll(A) {
     const probes = list.map((p) => ({ k: kind, port: p, connect: kind === 'connect' }));
     const proto = kind === 'udp' ? 'udp' : 'tcp', noRespOpen = kind === 'udp';
     const deflt = kind === 'udp' ? (o.defeatIcmp ? 'closed|filtered' : 'open|filtered') : 'filtered';
-    for (const h of group) { if (h.t0 == null) h.t0 = now; }
     if (kind === 'udp') used.add('nmap-payloads');
     await runScan(kind, group, () => probes, (h, pr, r, t) => {
       const ttl = kind === 'connect' ? 0 : r.ttl || 0, from = r.from != null && r.from >>> 0 !== h.ip ? r.from >>> 0 : null;
@@ -2035,11 +2115,123 @@ async function scanAll(A) {
       return 'final';
     }, (h, pend, t) => {
       for (const pr of pend) if (!h.ports.has(proto + '/' + pr.port)) h.ports.set(proto + '/' + pr.port, { proto, port: pr.port, state: deflt, reason: { id: 'no-response' } });
-      h.t1 = t;
     }, {
       pingOk: (pr, r) => !!r && !r.eperm,
       pingScore: (pr, r) => (r.got === 'synack' || r.got === 'rst' ? 2 : r.got === 'udp' ? 3 : 1),
     });
+  };
+
+  // ── 服務偵測（service_scan.cc）──
+  // nmap-services 的名稱（沒有是 null）；getServiceDeductions：沒有偵測結果的埠就用它（信心 3）
+  const tableName = (port, proto) => { const n = svcName(proto, port); return n === 'unknown' ? null : n; };
+  const sdOf = (p) => p.sd || { name: tableName(p.port, p.proto), conf: 3, method: 'table', tunnel: 'none', product: null, version: null, extrainfo: null, hostname: null, ostype: null, devicetype: null, cpe: [], fp: null };
+  // print_xml_service
+  const xmlService = (sd) => {
+    X.open('service'); X.attr('name', sd.name || 'unknown');
+    for (const k of ['product', 'version', 'extrainfo', 'hostname', 'ostype', 'devicetype']) if (sd[k]) X.attr(k, sd[k]);
+    if (sd.fp) X.attr('servicefp', fpForXml(sd.fp));
+    if (sd.tunnel === 'ssl') X.attr('tunnel', 'ssl');
+    X.attr('method', sd.method); X.attr('conf', sd.conf);
+    if (!sd.cpe.length) { X.closeEmpty(); return; }
+    X.closeStart();
+    for (const c of sd.cpe) { X.start('cpe'); X.raw(xmlEsc(c)); X.end(); }
+    X.end();
+  };
+  let probesRead = false;
+  const versionScan = async (group) => {
+    const db = svDbOf();
+    // AllProbes::service_scan_init：第一次讀 nmap-service-probes、編譯所有的規則
+    if (!probesRead) { probesRead = true; used.add('nmap-service-probes'); now += 0.09 + Math.random() * 0.03; }
+    await sleepTo(now);
+    const start = now, sp = spm('Service scan', start);
+    const order = { tcp: 0, udp: 1, sctp: 2 };
+    // ServiceGroup：每台主機開著的埠（TCP、UDP 由小到大），再來是 open|filtered 的；逾時的主機不做
+    let preTimedOut = 0;
+    const svcs = [];
+    for (const h of group) {
+      if (timedOutAt(h, now)) { preTimedOut++; continue; }
+      const ps = [...h.ports.values()].sort((a, b) => order[a.proto] - order[b.proto] || a.port - b.port);
+      for (const s of ['open', 'open|filtered']) for (const p of ps) if (p.state === s) svcs.push({ host: h, ip: h.ipS, port: p.port, proto: p.proto, p });
+    }
+    // Exclude T:9100-9107（印表機收到什麼都會印出來）；--allports 才掃。排除的埠最後和沒做一樣（processResults 用的是一開始的狀態）
+    let run = svcs;
+    if (o.allports) { if (o.debugging || o.verbose) plain('Overriding exclude ports option! Some undesirable ports may be version scanned!'); }
+    else {
+      run = [];
+      for (const s of svcs) {
+        if (!db.excluded(s.port, s.proto)) { run.push(s); continue; }
+        if (o.debugging) plain(`EXCLUDING ${s.port}/${s.proto}`);
+        s.p.sd = deduction({ ...s, state: SVPS.INITIAL, matched: null, tunnel: 'none', P: {}, fp: '' }, { intensity: o.versionIntensity }, tableName);
+      }
+    }
+    if (!run.length) return;
+    if (o.verbose) out(`Scanning ${run.length} ${run.length === 1 ? 'service' : 'services'} on ${group.length === 1 ? nameIP(group[0]) : `${group.length} hosts`}`);
+    // 同時幾個：-T3 是 20、-T4 30、-T5 40，其他 1；再照 --min-parallelism / --max-parallelism
+    const desired = o.level === 3 ? 20 : o.level === 4 ? 30 : o.level >= 5 ? 40 : 1;
+    const minP = o.minPar, maxP = Math.max(minP, o.maxPar ? o.maxPar : 100);
+    const left = new Map();
+    for (const s of run) left.set(s.host, (left.get(s.host) || 0) + 1);
+    const S = {
+      db, svcs: run, start: now, intensity: o.versionIntensity, par: Math.max(minP, Math.min(maxP, desired)),
+      versionTrace: o.versionTrace || o.packetTrace, debugging: o.debugging, verbose: o.verbose,
+      net: gameNet(st, devId, ctx.msAt),
+      plain: (t, s) => plain(s), err: (t, s) => error(s), out: (t, s) => out(s),
+      adjust() {},
+      progress: (pd, t) => sp.maybe(t, pd),
+      // handleHostIfDone：這台主機的服務都做完了，時鐘停下來
+      done: (svc, t) => { const n = left.get(svc.host) - 1; left.set(svc.host, n); if (n === 0) clk.stop(svc.host, t); },
+      timedOut: (h, t) => timedOutAt(h, t),
+      started: (h, t) => clk.start(h, t),
+      epoch: (t) => ctx.msAt(t) / 1000,
+      monthDay: (t) => ctx.strftime('%m %d', ctx.msAt(t)).split(' ').map(Number).join('/'),
+      nsock: o.versionTrace || o.packetTrace || o.debugging >= 2 ? nsockLine : null,
+    };
+    const r = await drive(serviceScan(S));
+    now = Math.max(now, r.end);
+    const nTo = preTimedOut + [...left.keys()].filter((h) => h.timedOutScan).length;
+    sp.end(now, nTo ? `${nTo} ${nTo === 1 ? 'host' : 'hosts'} timed out` : `${svcs.length} ${svcs.length === 1 ? 'service' : 'services'} on ${group.length} ${group.length === 1 ? 'host' : 'hosts'}`);
+    // processResults
+    for (const s of run) s.p.sd = deduction(s, S, tableName);
+  };
+  // ── NSE 的 SCRIPT_SCAN（ui/nmap-nse.js）：-sV 的 version 腳本 ──
+  const scriptScan = async (group) => {
+    const order = { tcp: 0, udp: 1, sctp: 2 };
+    const hosts = [];
+    for (const h of group) {
+      if (timedOutAt(h, now)) continue;
+      const ps = [...h.ports.values()].sort((a, b) => order[a.proto] - order[b.proto] || a.port - b.port), ports = [];
+      for (const s of ['open', 'open|filtered', 'unfiltered']) {
+        for (const p of ps) {
+          if (p.state !== s) continue;
+          p.sd = sdOf(p); p.scripts = p.scripts || [];
+          ports.push({ number: p.port, protocol: p.proto, state: p.state, sd: p.sd, scripts: p.scripts });
+        }
+      }
+      hosts.push({ h, ip: h.ipS, targetname: h.typed || '', name: h.rdns || '', toSec: h.to.timeout / 1e6, registry: {}, ports, live: 0 });
+    }
+    let sp = null;
+    const S = {
+      net: gameNet(st, devId, ctx.msAt), start: now, intensity: o.versionIntensity, verbose: o.verbose, debugging: o.debugging, hosts,
+      // nmap.port_is_excluded：-d 的話每問一次印一次 EXCLUDING
+      excluded: (port, proto) => {
+        if (!o.servicescan || o.allports) return false;
+        const ex = svDbOf().excluded(port, proto);
+        if (ex && o.debugging) plain(`EXCLUDING ${port}/${proto}`);
+        return ex;
+      },
+      out: (t, s) => out(s),
+      begin: (t) => { sp = spm('NSE', t); },
+      progress: (pd, t) => sp.maybe(t, pd),
+      finish: (t) => sp.end(t, null),
+      epoch: (t) => ctx.msAt(t) / 1000,
+      // NSE 的 nsock：--script-trace（--packet-trace 也算）或 -d2 以上
+      nsock: o.packetTrace || o.debugging >= 2 ? nsockLine : null,
+      timedOut: (H, t) => timedOutAt(H.h, t),
+      hostStart: (H, t) => clk.start(H.h, t),
+      hostDone: (H, t) => clk.stop(H.h, t),
+    };
+    const r = await drive(nseScan(S));
+    now = Math.max(now, r.end);
   };
 
   // ── 主迴圈（nmap_main） ──
@@ -2069,18 +2261,18 @@ async function scanAll(A) {
       group.push(h);
     }
     if (!group.length) break;
-    for (const h of group) h.t0 = now;
     if (!o.noportscan) {
       if (o.synscan) await portScan('syn', group);
       if (o.ackscan) await portScan('ack', group);
       if (o.udpscan) await portScan('udp', group);
       if (o.connectscan) await portScan('connect', group);
+      if (o.servicescan) await versionScan(group);
     }
-    const secOf = (t) => Math.trunc(ctx.msAt(t) / 1000);
+    // -sV 也會跑 NSE 的 version 腳本（o.scriptversion）
+    if (o.servicescan) await scriptScan(group);
     for (const h of group) {
-      if (h.t1 == null) h.t1 = now;
       if (h.timedOutScan) {
-        X.open('host'); X.attr('starttime', secOf(h.t0)); X.attr('endtime', secOf(h.t1)); X.attr('timedout', 'true'); X.closeStart();
+        X.open('host'); X.attr('starttime', hostSec(h.t0)); X.attr('endtime', hostSec(h.t1)); X.attr('timedout', 'true'); X.closeStart();
         hostHeader(h); printTimes(h);
         X.end(); X.nl();
         plain(`Skipping host ${nameIP(h)} due to host timeout`);
@@ -2088,10 +2280,11 @@ async function scanAll(A) {
         continue;
       }
       if (o.openOnly && ![...h.ports.values()].some((p) => p.state === 'open')) continue;
-      X.open('host'); X.attr('starttime', secOf(h.t0)); X.attr('endtime', secOf(h.t1)); X.closeStart();
+      X.open('host'); X.attr('starttime', hostSec(h.t0)); X.attr('endtime', hostSec(h.t1)); X.closeStart();
       hostHeader(h);
       portOutput(h);
       macInfo(h);
+      svcInfoOut(h);
       printTimes(h);
       LG.lw(LOG_PLAIN | LOG_MACHINE, '\n');
       X.end(); X.nl();
@@ -2107,7 +2300,12 @@ async function scanAll(A) {
   else if (!files.length && o.debugging) plain('No data files read.');
   if (!anyTarget || ipsScanned === 0) error('WARNING: No targets were specified, so 0 hosts scanned.');
   else if (ipsScanned === 1 && hostsUp === 0 && !o.listscan && o.pingtype !== PG.NONE) out('Note: Host seems down. If it is really up, but blocking our ping probes, try -Pn');
-  else if (hostsUp && o.udpscan && o.defeatIcmp) plain('WARNING: Some ports marked closed|filtered may actually be open. For more accurate results, do not use --defeat-icmp-ratelimit .');
+  else if (hostsUp) {
+    if (o.osscan && o.servicescan) plain('OS and Service detection performed. Please report any incorrect results at https://nmap.org/submit/ .');
+    else if (o.osscan) plain('OS detection performed. Please report any incorrect results at https://nmap.org/submit/ .');
+    else if (o.servicescan) plain('Service detection performed. Please report any incorrect results at https://nmap.org/submit/ .');
+    else if (o.udpscan && o.defeatIcmp) plain('WARNING: Some ports marked closed|filtered may actually be open. For more accurate results, do not use --defeat-icmp-ratelimit .');
+  }
   const secs = now - T0, sk = (l) => LG.lw(LOG_STDOUT | LOG_SKID, l + '\n');
   const summary = `${ipsScanned} IP address${ipsScanned === 1 ? '' : 'es'} (${hostsUp} host${hostsUp === 1 ? '' : 's'} up) scanned in ${secs.toFixed(2)} seconds`;
   sk(`Nmap done: ${summary}`);
@@ -2119,7 +2317,29 @@ async function scanAll(A) {
   if (now > (st().clock || 0)) await ctx.sleepUntil(now);
   return 0;
 }
-/** UDP 探測帶的內容長度（nmap-payloads；沒有的埠是空的） */
+/**
+ * NmapOutputTable::printableTable：每一欄的寬度是那一欄最長的（整行的不算），格子之間一個空白；
+ * 空的格子不算，一行裡最後一個有東西的格子後面不補空白；整行的（{ full }）原樣印
+ */
+function printableTable(rows) {
+  const ncol = Math.max(...rows.filter(Array.isArray).map((r) => r.length));
+  const w = new Array(ncol).fill(0);
+  for (const r of rows) if (Array.isArray(r)) r.forEach((c, i) => { if (c && c.length > w[i]) w[i] = c.length; });
+  let s = '';
+  for (const r of rows) {
+    if (!Array.isArray(r)) { if (r.full) s += r.full + '\n'; continue; }
+    const items = r.filter(Boolean).length;
+    if (!items) continue;
+    let valid = 0;
+    for (let c = 0; c < ncol; c++) {
+      const cell = r[c] || '';
+      if (cell) { s += cell; valid++; }
+      if (valid < items) s += ' '.repeat(w[c] - cell.length + 1);
+    }
+    s += '\n';
+  }
+  return s;
+}
 /** 時鐘暫時撥到 t（DNS 查詢之類的，擷取裡是那一刻） */
 function withClock(state, t, fn) {
   const now = state.clock || 0;

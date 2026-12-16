@@ -214,6 +214,7 @@ function tcpPayload(f, want) {
   const p = (n) => f.sport === n || f.dport === n, d = f.data;
   if (!d) return new Array(Math.max(0, want)).fill(0);
   if (d.kind === 'http') { const off = d.off || 0; return httpBytes(d).slice(off, off + Math.max(0, want)); }
+  if (d.kind === 'raw') return Array.from(d.b, (c) => c.charCodeAt(0) & 255);
   if (d.req != null || d.rsp != null || d.kind === 'ftpdata') return ascii(String(d.req ?? d.rsp ?? d.text ?? '').split('\n').join('\r\n') + '\r\n'); // FTP：一行一行的明文
   if (p(23)) return ascii(d.kind === 'login' ? `${d.user}\r\n${d.pass}\r\n` : d.kind === 'cmd' ? `${d.text}\r\n` : 'Router#\r\n');
   if (p(80)) return ascii(f.reply ? 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n' : `GET / HTTP/1.1\r\nHost: ${f.host || 'www.example.com'}\r\n\r\n`);

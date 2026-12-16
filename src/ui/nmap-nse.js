@@ -1,0 +1,670 @@
+// NSE（Nmap Scripting Engine）在 -sV 的時候：nmap 載入 script.db 裡 version 類的 46 個腳本，服務偵測之後對這一組主機跑（nse_main.lua 的 SCRIPT_SCAN）。
+//   有相依的腳本排到後面的 runlevel（http-server-header 等 https-redirect、rpc-grind 等 rpcinfo），每個 runlevel 一個「NSE」進度（Initiating / Completed NSE）。
+//   每個腳本拿到的是這個埠當時的一份複本（tcopy）；nmap.set_port_version 才會改到真正的結果（下一個 runlevel 與輸出看得到）。
+// 照腳本與 nselib（comm、http、shortport、lpeg-utility、stdnse）的原始碼做了遊戲裡的埠會跑到的：
+//   https-redirect、http-server-header、http-trane-info、hnap-info（先 http.identify_404）、vmware-version、skypev2-version、jdwp-version、fingerprint-strings。
+//   其他腳本的 portrule 對不到遊戲裡的 TCP 埠（UDP 的在 (c2)、rpcinfo / rpc-grind 與 mqtt-subscribe 在 (c3)）。
+// 網路一樣走 net（ui/nmap-svnet.js）：connect / send / close，伺服器的回應由 net.io 排進來。
+
+export const NSE_SCRIPTS_DIR = '/usr/bin/../share/nmap/scripts/';
+/** script.db 裡 categories 有 version 的（照檔案裡的順序） */
+export const VERSION_SCRIPTS = ['allseeingeye-info', 'amqp-info', 'bacnet-info', 'cccam-version', 'db2-das-info', 'docker-version', 'drda-info', 'enip-info', 'fingerprint-strings',
+  'fox-info', 'freelancer-info', 'hnap-info', 'http-server-header', 'http-trane-info', 'https-redirect', 'iax2-version', 'ike-version', 'jdwp-version', 'maxdb-info',
+  'mcafee-epo-agent', 'mqtt-subscribe', 'murmur-version', 'ndmp-version', 'netbus-version', 'omron-info', 'openlookup-info', 'oracle-tns-version', 'ovs-agent-version',
+  'pptp-version', 'quake1-info', 'quake3-info', 'rfc868-time', 'rpc-grind', 'rpcinfo', 's7-info', 'skypev2-version', 'snmp-info', 'stun-version', 'teamspeak2-version',
+  'tftp-version', 'ubiquiti-discovery', 'ventrilo-info', 'vmware-version', 'wdb-version', 'weblogic-t3-info', 'xmpp-info'];
+/** dependencies：選到的腳本裡有它相依的，runlevel 就是那個加 1 */
+const DEPS = { 'http-server-header': ['https-redirect'], 'rpc-grind': ['rpcinfo'] };
+export function runlevels(ids) {
+  const rl = {};
+  const of = (id) => rl[id] || (rl[id] = 1 + Math.max(0, ...(DEPS[id] || []).filter((d) => ids.includes(d)).map(of)));
+  ids.forEach(of);
+  return rl;
+}
+export const NSE_UA = 'Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)';
+
+// ───────────────────────── shortport ─────────────────────────
+const HTTP_PORTS = [80, 443, 631, 7080, 8080, 8443, 8088, 5800, 3872, 8180, 8000];
+const HTTP_SVCS = ['http', 'https', 'ipp', 'http-alt', 'https-alt', 'vnc-http', 'oem-agent', 'soap', 'http-proxy', 'caldav', 'carddav', 'webdav'];
+const SSL_PORTS = [261, 271, 324, 443, 465, 563, 585, 636, 853, 989, 990, 992, 993, 994, 995, 2221, 2252, 2376, 3269, 3389, 4433, 4911, 5061, 5986, 6679, 6697, 8443, 9001, 8883];
+const SSL_SVCS = ['ftps', 'ftps-data', 'ftps-control', 'https', 'https-alt', 'imaps', 'ircs', 'ldapssl', 'ms-wbt-server', 'pop3s', 'sip-tls', 'smtps', 'telnets', 'tor-orport'];
+const okState = (P) => P.state === 'open' || P.state === 'open|filtered';
+/** shortport.http：port_or_service(LIKELY_HTTP_PORTS, LIKELY_HTTP_SERVICES)，TCP、open 或 open|filtered */
+const shortHttp = (P) => P.protocol === 'tcp' && okState(P) && (HTTP_PORTS.includes(P.number) || HTTP_SVCS.includes(P.ver.name));
+/** shortport.ssl（沒有 host 的時候：不自己去探） */
+const shortSsl = (P) => P.ver.tunnel === 'ssl' || ((P.protocol === 'tcp' || P.protocol === 'sctp') && okState(P) && (SSL_PORTS.includes(P.number) || SSL_SVCS.includes(P.ver.name)));
+
+// ───────────────────────── lpeg-utility ─────────────────────────
+const flat = (fp) => fp.split('\nSF:').join('');
+/** escaped_quote：s[i] 是 " 的話，取出到下一個沒跳脫的 " 為止（\\ 與 \" 變成一個字，其他的 \x 原樣留著） */
+function quoted(s, i) {
+  if (s[i] !== '"') return null;
+  let out = '';
+  for (let j = i + 1; j < s.length; j++) {
+    const c = s[j];
+    if (c === '"') return { text: out, end: j + 1 };
+    if (c === '\\') {
+      const n = s[j + 1];
+      if (n === '\\' || n === '"') { out += n; j++; continue; }
+      if (n == null) return null;
+      out += c + n; j++; continue;
+    }
+    out += c;
+  }
+  return null;
+}
+/** unescape：\t \r \n \0、\xHH，其他的 \ 拿掉 */
+function unesc(q) {
+  let out = '';
+  for (let i = 0; i < q.length; i++) {
+    const c = q[i];
+    if (c !== '\\' || i + 1 >= q.length) { out += c; continue; }
+    const n = q[++i];
+    if (n === 't') out += '\t';
+    else if (n === 'r') out += '\r';
+    else if (n === 'n') out += '\n';
+    else if (n === '0') out += '\0';
+    else if (n === 'x') { let h = ''; while (h.length < 2 && /[0-9a-fA-F]/.test(q[i + 1] || '')) h += q[++i]; out += String.fromCharCode(parseInt(h || '0', 16)); }
+    else out += n;
+  }
+  return out;
+}
+/** get_response：指紋裡某一個探測收到的回應（沒有是 null） */
+export function fpResponse(fp, probe) {
+  const s = flat(fp);
+  const m = new RegExp(probe.replace(/[^\w]/g, '\\$&') + ',[0-9A-Fa-f]+,').exec(s);
+  if (!m) return null;
+  const q = quoted(s, m.index + m[0].length);
+  return q ? unesc(q.text) : null;
+}
+/** parse_fp：指紋裡每一個 %r(探測,長度,"回應") */
+export function parseFp(fp) {
+  const s = flat(fp), out = new Map();
+  let i = s.indexOf('%r(');
+  if (i < 0) return out;
+  i += 3;
+  for (;;) {
+    const c1 = s.indexOf(',', i);
+    if (c1 <= i) break;
+    let j = c1 + 1;
+    const h0 = j;
+    while (j < s.length && /[0-9A-F]/.test(s[j])) j++;
+    if (j === h0 || s[j] !== ',') break;
+    const q = quoted(s, j + 1);
+    if (!q) break;
+    out.set(s.slice(i, c1), unesc(q.text));
+    if (!s.startsWith(')%r(', q.end)) break;
+    i = q.end + 4;
+  }
+  return out;
+}
+/**
+ * fingerprint-strings 的 strings()：連續至少 n 個「可以印的字元或一串空白（算一個，換成一個空白）」留下來，
+ * 其他的（不到 n 個的可以印的字元接著控制字元）換成「\n    」；從頭比對到比不下去為止，一個都比不到是 null
+ */
+export function fpStrings(blob, n) {
+  const pr = (x) => x >= 0x21 && x <= 0x7e, sp = (c) => c === ' ' || c === '\t';
+  let pos = 0, out = '', any = false;
+  for (;;) {
+    let p = pos, units = 0, s = '';
+    while (p < blob.length) {
+      const c = blob[p];
+      if (pr(c.charCodeAt(0))) { s += c; p++; units++; } else if (sp(c)) { while (p < blob.length && sp(blob[p])) p++; s += ' '; units++; } else break;
+    }
+    if (units >= n) { out += s; pos = p; any = true; continue; }
+    p = pos;
+    let k = 0;
+    for (;;) {
+      let q = p, m = 0;
+      while (m < n - 1 && q < blob.length && pr(blob.charCodeAt(q))) { q++; m++; }
+      let r = q;
+      while (r < blob.length && !pr(blob.charCodeAt(r))) r++;
+      if (r === q) break;
+      p = r; k++;
+    }
+    if (!k) break;
+    out += '\n    '; pos = p; any = true;
+  }
+  return any ? out : null;
+}
+
+// ───────────────────────── 輸出的格式 ─────────────────────────
+/** format_table：表格（陣列或 Map）縮排成多行 */
+export function fmtTable(v, ind = '  ') {
+  if (v == null || typeof v !== 'object') return String(v);
+  let s = '';
+  if (Array.isArray(v)) for (const x of v) s += '\n' + ind + fmtTable(x, ind + '  ');
+  else for (const [k, x] of v) s += '\n' + ind + k + ': ' + fmtTable(x, ind + '  ');
+  return s;
+}
+/** 腳本的輸出字串（ScriptResult::get_output_str）：有字串用字串，不然把表格排出來 */
+export const scriptStr = (r) => (r.str != null ? r.str : r.tab != null ? fmtTable(r.tab) : '');
+/** escape_for_screen：\t、\n 與可以印的留著，其他的寫成 \xHH */
+const screenEsc = (s) => [...s].map((c) => { const x = c.charCodeAt(0); return c === '\t' || c === '\n' || (x >= 0x20 && x <= 0x7e) ? c : '\\x' + x.toString(16).toUpperCase().padStart(2, '0'); }).join('');
+/** formatScriptOutput：「| 」開頭，最後一行「|_」，第一行接腳本名稱 */
+export function scriptLines(r) {
+  const s = screenEsc(scriptStr(r));
+  if (!s) return null;
+  const lines = s.split('\n');
+  return lines.map((l, i) => (i < lines.length - 1 ? '| ' : '|_') + (i === 0 ? r.id + ': ' : '') + l).join('\n');
+}
+/** protect_xml：\t \r \n 與可以印的留著，其他的寫成 \xHH */
+export const protectXml = (s) => [...s].map((c) => { const x = c.charCodeAt(0); return c === '\t' || c === '\r' || c === '\n' || (x >= 0x20 && x <= 0x7e) ? c : '\\x' + x.toString(16).toUpperCase().padStart(2, '0'); }).join('');
+
+// ───────────────────────── 其他 ─────────────────────────
+const ERRNO = { ECONNREFUSED: 111, ECONNRESET: 104, EHOSTUNREACH: 113, ENETUNREACH: 101, ETIMEDOUT: 110, EPIPE: 32, EIO: 5 };
+const STRERR = { ECONNREFUSED: 'Connection refused', ECONNRESET: 'Connection reset by peer', EHOSTUNREACH: 'No route to host', ENETUNREACH: 'Network is unreachable', ETIMEDOUT: 'Connection timed out', EPIPE: 'Broken pipe', EIO: 'Input/output error' };
+const errStr = (e) => (e && e !== 'TIMEOUT' ? `[${STRERR[e] || e} (${ERRNO[e] || 0})] ` : '');
+const isPrint = (c) => { const x = c.charCodeAt(0); return x >= 0x20 && x <= 0x7e; };
+const shown = (d) => (d.length < 80 ? ': ' + [...d].map((c) => (isPrint(c) ? c : '.')).join('') : '');
+/** stdnse.get_hostname */
+const hostnameOf = (H) => H.targetname || (H.name !== '' && H.name) || H.ip;
+/** url.parse 夠用的部分 */
+function parseUrl(s) {
+  const m = /^([a-zA-Z][\w+.-]*):\/\/(?:[^@/]*@)?(\[[^\]]*\]|[^/:?#]*)(?::(\d+))?([^?#]*)?(?:\?([^#]*))?/.exec(s);
+  if (m) return { scheme: m[1].toLowerCase(), host: m[2].toLowerCase(), port: m[3] ? Number(m[3]) : null, path: m[4] || null, query: m[5] ?? null };
+  const r = /^([^?#]*)(?:\?([^#]*))?/.exec(s);
+  return { scheme: null, host: null, port: null, path: r[1] || null, query: r[2] ?? null };
+}
+/** url.absolute 的簡單版：相對路徑接在原來路徑的目錄後面 */
+const absPath = (base, p) => (p.startsWith('/') ? p : base.replace(/[^/]*$/, '') + p);
+/** clean_404：拿掉時間、日期、路徑（比較兩個「找不到」的頁面一不一樣） */
+const clean404 = (b) => (b == null ? b : b.replace(/\d?\d:\d\d:\d\d/g, '').replace(/\d\d:\d\d/g, '').replace(/AM/g, '').replace(/am/g, '').replace(/PM/g, '').replace(/pm/g, '')
+  .replace(/\d{8}/g, '').replace(/\d{4}-\d\d-\d\d/g, '').replace(/\d{4}\/\d\d\/\d\d/g, '').replace(/\d\d-\d\d-\d{4}/g, '').replace(/\d\d\/\d\d\/\d{4}/g, '')
+  .replace(/\d{6}/g, '').replace(/\d\d-\d\d-\d\d/g, '').replace(/\d\d\/\d\d\/\d\d/g, '').replace(/\/[^ ]+/g, '').replace(/[a-zA-Z]:\\[^ ]+/g, ''));
+const VMWARE_SOAP = '<soap:Envelope xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header><operationID>00000001-00000001</operationID></soap:Header><soap:Body><RetrieveServiceContent xmlns="urn:internalvim25"><_this xsi:type="ManagedObjectReference" type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent></soap:Body></soap:Envelope>';
+const HNAP_EL = { Type: 'Type', DeviceName: 'Device', VendorName: 'Vendor', ModelDescription: 'Description', ModelName: 'Model', FirmwareVersion: 'Firmware', PresentationURL: 'Presentation URL', string: 'SOAPACTIONS', SubDeviceURLs: 'Sub Device URLs' };
+
+// ───────────────────────── 腳本 ─────────────────────────
+// rule(H, P, S) → 要不要跑；action(A, H, P) 是產生器（yield* A 的網路函式），回傳 { tab?, str? } 或 undefined（沒有輸出）
+const SCRIPTS = {
+  'fingerprint-strings': {
+    rule: (H, P) => !!P.ver.fp,
+    // eslint-disable-next-line require-yield
+    *action(A, H, P) {
+      const responses = parseFp(P.ver.fp);
+      const probes = [...responses.keys()].sort();
+      if (!probes.length) return undefined;
+      const invert = new Map();
+      for (const p of probes) {
+        let plain = fpStrings(responses.get(p), 4);
+        if (plain == null) continue;
+        plain = plain.replace(/^[\n ]*/, '\n    ').replace(/[\n ]+$/, '');
+        if (plain === '') continue;
+        if (invert.has(plain)) invert.get(plain).push(p); else invert.set(plain, [p]);
+      }
+      if (!invert.size) return undefined;
+      const lookup = new Map();
+      for (const [plain, list] of invert) lookup.set(list.join(', '), plain);
+      return { tab: new Map([...lookup.keys()].sort().map((l) => [l, lookup.get(l)])) };
+    },
+  },
+  'hnap-info': {
+    rule: (H, P, S) => shortHttp(P) && S.intensity >= 7,
+    *action(A, H, P) {
+      const [ok404, res404] = yield* A.identify404();
+      if (ok404 && res404 === 200) { A.debug(1, `Exiting due to ambiguous response from web server on ${H.ip}:${P.number}. All URIs return status 200.`); return undefined; }
+      const r = yield* A.httpGet('/HNAP1');
+      if (r.status !== 200) return undefined;
+      const out = new Map();
+      for (const m of String(r.body || '').matchAll(/<(?:\w+:)?(\w+)[^>]*>\s*([^<]*?)\s*</g)) {
+        const name = HNAP_EL[m[1]];
+        if (!name || m[2] === '') continue;
+        if (name === 'SOAPACTIONS' || name === 'Sub Device URLs' || name === 'Type') { if (!out.has(name)) out.set(name, []); out.get(name).push(m[2]); } else out.set(name, m[2]);
+      }
+      if (!out.size) return undefined;
+      P.ver.name = 'hnap'; P.ver.conf = 10;
+      P.ver.product = out.get('Description') ?? null; P.ver.version = out.get('Model') ?? null;
+      P.ver.devicetype = out.has('Type') ? out.get('Type')[0] : null;
+      if (out.has('Vendor') && out.has('Model')) P.ver.cpe.push(`cpe:/h:${out.get('Vendor').toLowerCase()}:${out.get('Model').toLowerCase()}`);
+      A.setVersion('hardmatched');
+      return { tab: out };
+    },
+  },
+  'http-server-header': {
+    rule: (H, P, S) => shortHttp(P) && S.intensity >= 7,
+    *action(A, H, P) {
+      const responses = [];
+      if (P.ver.fp) for (const p of ['GetRequest', 'GenericLines', 'HTTPOptions', 'FourOhFourRequest', 'NULL', 'RTSPRequest', 'Help', 'SIPOptions']) { const r = fpResponse(P.ver.fp, p); if (r != null) responses.push(r); }
+      if (!responses.length) {
+        const c = yield* A.tryssl('GET / HTTP/1.0\r\n\r\n');
+        if (!c.sd) return undefined;
+        A.close(c.sd);
+        responses.push(c.response);
+      }
+      // IIS 有沒有 Host 標頭回的 Server 不一樣：再送一個有 Host 的
+      const c2 = yield* A.tryssl(`GET / HTTP/1.1\r\nHost: ${hostnameOf(H)}\r\n\r\n`);
+      if (c2.sd) { A.close(c2.sd); responses.push(c2.response); }
+      const headers = new Set();
+      for (const r of responses) {
+        if (!/^HTTP\/1[\s\S][01] \d\d\d/.test(r)) continue;
+        const m = /\n[Ss][Ee][Rr][Vv][Ee][Rr]:[ \t]*([\s\S]*?)\r?\n/.exec(r);
+        let srv = m ? m[1] : null;
+        if (P.ver.product == null && (P.ver.conf || 0) <= 3) { P.ver.product = srv; A.setVersion('softmatched'); } // port.version.service = "http" 改的不是 name
+        else if (P.ver.product === srv) srv = null;
+        if (srv != null) headers.add(srv);
+      }
+      const out = [...headers].sort();
+      if (!out.length) return undefined;
+      return { tab: out, str: (out.length > 1 ? '\n  ' : '') + out.map((s) => (s === '' ? '<empty>' : s)).sort().join('\n  ') };
+    },
+  },
+  'http-trane-info': {
+    rule: (H, P, S) => shortHttp(P) && S.intensity >= 7,
+    *action(A) {
+      const r = yield* A.httpGet('/evox/about');
+      if (!(r.statusLine && /200/.test(r.statusLine))) return undefined;
+      if (!/serverName" val=([^<]*)\/>/.test(r.body || '')) { A.debug(1, 'Problem with XML parsing of /evox/about'); return { str: 'Problem with XML parsing of /evox/about' }; }
+      return undefined; // 真的 Trane Tracer SC 才有：遊戲裡沒有
+    },
+  },
+  'https-redirect': {
+    rule: (H, P, S) => P.ver.tunnel !== 'ssl' && shortHttp(P) && S.intensity >= 7,
+    *action(A, H, P) {
+      const responses = [];
+      if (P.ver.fp) for (const p of ['GetRequest', 'HTTPOptions', 'FourOhFourRequest', 'NULL']) { const r = fpResponse(P.ver.fp, p); if (r != null) responses.push(r); }
+      if (!responses.length) {
+        const c = yield* A.tryssl('GET / HTTP/1.0\r\n\r\n');
+        if (!c.sd) return undefined;
+        A.close(c.sd);
+        if (c.best === 'ssl') { P.ver.tunnel = 'ssl'; A.setVersion('softmatched'); return undefined; }
+        responses.push(c.response);
+      }
+      for (const r of responses) {
+        if (!/^HTTP\/1[\s\S][01] 3\d\d/.test(r)) continue;
+        const m = /\n[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[ \t]*([\s\S]*?)\r?\n/.exec(r);
+        if (!m) continue;
+        const u = parseUrl(m[1]);
+        const same = !u.host || [H.ip, H.targetname, H.name].some((x) => x && x.toLowerCase() === u.host);
+        if (u.scheme === 'https' && (u.port || 443) === P.number && same) { P.ver.tunnel = 'ssl'; A.setVersion('softmatched'); return undefined; }
+      }
+      return undefined;
+    },
+  },
+  'jdwp-version': {
+    rule: (H, P, S) => P.ver.name === 'tcpwrapped' && P.protocol === 'tcp' && P.state === 'open' && !S.excluded(P.number, P.protocol) && S.intensity >= 7,
+    *action(A, H, P) {
+      const x = yield* A.exchange('JDWP-Handshake\0\0\0\x0b\0\0\0\x01\0\x01\x01', 18);
+      if (!x.ok) return undefined;
+      // eslint-disable-next-line no-control-regex
+      const m = /^JDWP-Handshake\0\0[\s\S]{2}\0\0\0\x01\x80\0\0\0\0[\s\S]{2}([^\0\n]*)\n([^\0]*)\0\0[\s\S]{2}\0\0[\s\S]{2}\0\0[\s\S]{2}([0-9._]+)\0\0[\s\S]{2}([^\0]*)/.exec(x.data);
+      if (m) { P.ver.name = 'jdwp'; P.ver.product = m[1]; P.ver.version = m[3]; A.setVersion('hardmatched'); }
+      else if (x.data.startsWith('JDWP-Handshake\0') && x.data.indexOf('\x80', 15) >= 0) { P.ver.name = 'jdwp'; P.ver.product = 'unknown'; A.setVersion('hardmatched'); }
+      return undefined;
+    },
+  },
+  'skypev2-version': {
+    rule: (H, P, S) => (P.number === 80 || P.number === 443 || !P.ver.name || P.ver.name === 'unknown') && P.protocol === 'tcp' && P.state === 'open' && P.ver.conf < 10
+      && !S.excluded(P.number, P.protocol) && S.intensity >= 7,
+    *action(A, H, P) {
+      let result = null, rand = null;
+      if (P.ver.fp) {
+        result = fpResponse(P.ver.fp, 'GetRequest');
+        for (const p of ['HTTPOptions', 'RTSPRequest']) { rand = fpResponse(P.ver.fp, p); if (rand != null) break; }
+      }
+      if (result == null) { const x = yield* A.exchange('GET / HTTP/1.0\r\n\r\n', 26); if (!x.ok) return undefined; result = x.data; }
+      if (result !== 'HTTP/1.0 404 Not Found\r\n\r\n') return undefined;
+      if (rand == null) { const x = yield* A.exchange('random data\r\n\r\n', 15); if (!x.ok) return undefined; rand = x.data; }
+      if (/[^\t\n\v\f\r !-~][\s\S]*[^\t\n\v\f\r !-~][\s\S]*[^\t\n\v\f\r !-~]/.test(rand)) { P.ver.name = 'skype2'; P.ver.product = 'Skype'; A.setVersion('hardmatched'); }
+      return undefined;
+    },
+  },
+  'vmware-version': {
+    rule: (H, P, S) => S.intensity >= 7 && !S.excluded(P.number, P.protocol) && shortHttp(P),
+    *action(A) {
+      const r = yield* A.httpPost('/sdk', VMWARE_SOAP);
+      if (r.status !== 200) { A.debug(1, "Couldn't download file: /sdk"); return undefined; }
+      if (!/<name>([^<]*)<\/name>/.test(r.body || '')) { A.debug(1, 'Problem with XML parsing.'); return undefined; }
+      return undefined; // 真的 VMware ESXi / vCenter 才有：遊戲裡沒有
+    },
+  },
+};
+/** 這個模擬照著做的腳本（其他的 portrule 對不到遊戲裡的 TCP 埠） */
+export const IMPLEMENTED = Object.keys(SCRIPTS);
+export { SCRIPTS as NSE_SCRIPTS };
+
+// ───────────────────────── 執行（nse_main.lua 的 run） ─────────────────────────
+/**
+ * 跑 NSE 的 SCRIPT_SCAN：產生器，yield 下一個事件的時間，結束時回傳 { end }。
+ * S = {
+ *   net（同 nmap-sv 的；net.io 會被換成這裡的）, start（秒）, intensity, verbose, debugging, excluded(port, proto),
+ *   hosts: [{ h（net 用的主機）, ip, targetname, name（反查到的名稱，沒有是 ''）, toSec（逾時，秒）, registry: {},
+ *            ports: [{ number, protocol, state, sd（服務偵測的結果，會被改）, scripts: []（腳本的結果放這裡：{ id, tab?, str? }） }] }],
+ *   out(t, 文字)（LOG_STDOUT）, begin(t)（Initiating NSE）、finish(t)（Completed NSE）、epoch(t)（秒）、nsock(t, 函式, 訊息)（NSOCK 的紀錄；沒有就不記）、random()、
+ *   timedOut(H, t)（--host-timeout 到了沒）、hostStart(H, t)（執行緒要跑了：主機的時鐘在走）、hostDone(H, t)（這台主機的執行緒都結束了）
+ * }
+ */
+export function* nseScan(S) {
+  let now = S.start;
+  const Q = [];
+  let qs = 0, iodSeq = 0, evSerial = 1;
+  const at = (t, fn) => { Q.push({ t: Math.max(t, now), s: qs++, fn }); };
+  const rnd = S.random || Math.random;
+  const trace = S.nsock || null;
+  const L = (fn, msg) => { if (trace) trace(now, fn, msg); };
+  const CB = 'nsock_trace_handler_callback';
+  const eid = (type) => (evSerial++ << 3) | type;
+  const peer = (k) => `${k.host.ip}:${k.port.number}`;
+  // Lua 的 table 用 pairs 走的順序跟字串的雜湊有關（Lua 5.4 每次執行的種子不一樣）：這一次執行固定一個順序
+  const rank = {};
+  const order = (names) => names.map((n) => [n, rank[n] ?? (rank[n] = rnd())]).sort((a, b) => a[1] - b[1]).map((x) => x[0]);
+
+  // ── 網路（nse_nsock.cc） ──
+  const check = (k) => {
+    const w = k.wait;
+    if (!w) return;
+    if (k.buf.length >= w.min || (k.buf.length && (k.eof || k.err))) {
+      const d = k.buf;
+      k.buf = ''; k.wait = null;
+      L(CB, `Callback: READ SUCCESS for EID ${w.eid} [${peer(k)}] ${k.eof ? '[EOF]' : ''}(${d.length} bytes)${shown(d)}`);
+      resume(w.th, { ok: true, data: d });
+    } else if (k.eof) { k.wait = null; L(CB, `Callback: READ EOF for EID ${w.eid} [${peer(k)}]`); resume(w.th, { ok: false, err: 'EOF' }); }
+    else if (k.err) { k.wait = null; L(CB, `Callback: READ ERROR ${errStr(k.err)}for EID ${w.eid} [${peer(k)}]`); resume(w.th, { ok: false, err: k.err }); }
+  };
+  S.net.io = {
+    at,
+    push(iod, ev) {
+      const k = iod.sock;
+      if (!k || k.dead) return;
+      if (ev.d != null) k.buf += ev.d; else if (ev.eof) k.eof = true; else if (ev.err) k.err = ev.err;
+      check(k);
+    },
+  };
+  const newSock = (H, P) => ({ host: H, port: P, iod: null, buf: '', eof: false, err: null, dead: false, wait: null, tmo: 0 });
+  // close()：還有沒讀的資料就是 RST
+  const close = (k) => {
+    if (!k.iod || k.dead) return;
+    k.dead = true;
+    L('nsock_iod_delete', `nsock_iod_delete (IOD #${k.iod.id})`);
+    if (k.wait) { L('nevent_delete', `nevent_delete on event #${k.wait.eid} (type READ)`); k.wait = null; }
+    S.net.close(k.iod, now, k.buf.length > 0);
+  };
+  const send = (k, data) => {
+    if (k.dead) return false;
+    const e = eid(3);
+    L('nsock_write', `Write request for ${data.length} bytes to IOD #${k.iod.id} EID ${e} [${peer(k)}]`);
+    S.net.send(k.iod, data, now);
+    at(now, () => { if (!k.dead) L(CB, `Callback: WRITE SUCCESS for EID ${e} [${peer(k)}]`); });
+    return true;
+  };
+  function opConnect(th, k, ssl, tmoMs) {
+    k.iod = { id: ++iodSeq, svc: { host: k.host.h, ip: k.host.ip, port: k.port.number, proto: 'tcp' }, sock: k };
+    L('nsock_iod_new2', `nsock_iod_new (IOD #${k.iod.id})`);
+    const ce = eid(ssl ? 1 : 0);
+    if (ssl) L('nsock_connect_ssl', `SSL connection requested to ${peer(k)}/tcp (IOD #${k.iod.id}) EID ${ce}`);
+    else L('nsock_connect_tcp', `TCP connection requested to ${peer(k)} (IOD #${k.iod.id}) EID ${ce}`);
+    const r = S.net.connect(k.iod, now, ssl, tmoMs / 1000);
+    const late = !r.ok && r.status === 'TIMEOUT' ? true : r.at > now + tmoMs / 1000 + 1e-9;
+    at(late ? now + tmoMs / 1000 : r.at, () => {
+      const what = ssl ? 'SSL-CONNECT' : 'CONNECT';
+      if (late || !r.ok) {
+        L(CB, `Callback: ${what} ${late ? 'TIMEOUT' : r.status} ${late ? '' : errStr(r.errno)}for EID ${ce} [${peer(k)}]`);
+        close(k);
+        resume(th, { ok: false, err: late ? 'TIMEOUT' : r.errno || r.status });
+      } else {
+        L(CB, `Callback: ${what} SUCCESS for EID ${ce} [${peer(k)}]`);
+        resume(th, { ok: true });
+      }
+    });
+  }
+  function opRecv(th, k, min) {
+    if (k.dead) { at(now, () => resume(th, { ok: false, err: 'EOF' })); return; }
+    const w = (k.wait = { th, min: min || 1, eid: eid(2) });
+    L('nsock_read', `Read request from IOD #${k.iod.id} [${peer(k)}] (timeout: ${Math.round(k.tmo)}ms) EID ${w.eid}`);
+    at(now + k.tmo / 1000, () => { if (k.wait !== w) return; k.wait = null; L(CB, `Callback: READ TIMEOUT for EID ${w.eid} [${peer(k)}]`); resume(th, { ok: false, err: 'TIMEOUT' }); });
+    at(now, () => check(k));
+  }
+
+  // ── 腳本的執行緒（Thread） ──
+  const threads = new Set();
+  let total = 1;
+  const against = (th) => ` against ${th.host.targetname ? `${th.host.targetname} (${th.host.ip}:${th.port.number})` : `${th.host.ip}:${th.port.number}`}`;
+  const thD = (th, text) => { if (S.debugging >= 1) S.out(now, `NSE: ${text.replace('%THREAD_AGAINST', (S.debugging > 1 ? th.info : th.id) + against(th))}`); };
+  // Thread:close：這台主機的執行緒都結束了，計時停下來（主機的結束時間）
+  function closeThread(th) {
+    if (th.closed) return;
+    th.closed = true;
+    threads.delete(th);
+    if (--th.host.live === 0 && S.hostDone) S.hostDone(th.host, now);
+    // progress("printStatsIfNecessary")：還沒結束的執行緒占多少
+    if (S.progress) S.progress(1 - threads.size / total, now);
+  }
+  // Thread:resume：第一次跑先跑 portrule，對得上才印 Starting、開始跑 action
+  function resume(th, val) {
+    if (th.closed) return;
+    // 主機逾時了（--host-timeout）：這個執行緒不跑了
+    if (S.timedOut && S.timedOut(th.host, now)) { thD(th, '%THREAD_AGAINST timed out'); closeThread(th); return; }
+    // Thread:start_time_out_clock：每次 resume 之前（已經在走就不管）
+    if (S.hostStart) S.hostStart(th.host, now);
+    let r;
+    try {
+      if (!th.gen) {
+        if (!SCRIPTS[th.id].rule(th.host, th.port, S)) { closeThread(th); return; }
+        thD(th, 'Starting %THREAD_AGAINST.');
+        th.gen = SCRIPTS[th.id].action(api(th), th.host, th.port);
+      }
+      r = th.gen.next(val);
+    } catch (e) {
+      if (S.debugging > 0) S.out(now, `NSE: ${(S.debugging > 1 ? th.info : th.id) + against(th)} threw an error!\n${String(e && e.stack || e)}\n`);
+      else th.port.scripts.push({ id: th.id, str: 'ERROR: Script execution failed (use -d to debug)' });
+      closeThread(th);
+      return;
+    }
+    if (r.done) {
+      const res = r.value;
+      if (res && (res.tab != null || res.str != null)) th.port.scripts.push({ id: th.id, ...res });
+      thD(th, 'Finished %THREAD_AGAINST.');
+      closeThread(th);
+      return;
+    }
+    const op = r.value;
+    if (op.op === 'connect') opConnect(th, op.sock, op.ssl, op.tmo);
+    else if (op.op === 'recv') opRecv(th, op.sock, op.min);
+  }
+  // nmap.set_port_version：把腳本那份複本寫回真正的結果（setServiceProbeResults）
+  function setVersion(P, ver, state) {
+    const hard = state === 'hardmatched', soft = state === 'softmatched', wrapped = state === 'tcpwrapped';
+    const sd = P.sd;
+    sd.conf = hard || soft ? 10 : wrapped ? 8 : 3;
+    sd.method = hard || soft || wrapped ? 'probed' : 'table';
+    sd.name = ver.name || (wrapped ? 'tcpwrapped' : sd.name);
+    sd.tunnel = ver.tunnel || 'none';
+    const cut = (s, n) => (s == null ? null : [...String(s).slice(0, n)].map((c) => (isPrint(c) ? c : '.')).join(''));
+    sd.product = cut(ver.product, 80); sd.version = cut(ver.version, 80); sd.extrainfo = cut(ver.extrainfo, 256);
+    sd.hostname = cut(ver.hostname, 80); sd.ostype = cut(ver.ostype, 32); sd.devicetype = cut(ver.devicetype, 32);
+    sd.cpe = (ver.cpe || []).map((c) => cut(c, 80));
+    sd.fp = hard ? null : ver.fp || null;
+  }
+  // comm.lua / http.lua：這一個執行緒用的
+  function api(th) {
+    const H = th.host, P = th.port;
+    const connectTmo = () => Math.min(8000, Math.max(1000, H.toSec * (8000 + 6000) / 7)); // stdnse.get_timeout(host)
+    const reqTmo = () => 6000 + connectTmo();
+    function* opencon(data, proto) {
+      const k = newSock(H, P);
+      const r = yield { op: 'connect', sock: k, ssl: proto === 'ssl', tmo: connectTmo() };
+      if (!r.ok) return { sd: null };
+      k.tmo = reqTmo();
+      if (data) {
+        send(k, data);
+        const x = yield { op: 'recv', sock: k };
+        if (!x.ok) { close(k); return { sd: null }; }
+        return { sd: k, response: x.data };
+      }
+      return { sd: k, response: null };
+    }
+    // comm.bestoption：已經知道是 SSL、或很確定不是（信心 > 6）、或常見的 SSL 埠
+    const best = () => (P.ver.tunnel === 'ssl' ? ['ssl', 'tcp'] : P.ver.conf > 6 ? ['tcp', 'ssl'] : shortSsl(P) ? ['ssl', 'tcp'] : ['tcp', 'ssl']);
+    function* tryssl(data) {
+      const [o1, o2] = best();
+      let c = yield* opencon(data, o1), b = o1;
+      if (!c.sd) { c = yield* opencon(data, o2); b = o2; }
+      return { sd: c.sd, response: c.response, best: c.sd ? b : 'none' };
+    }
+    function* exchange(data, bytes) {
+      const k = newSock(H, P);
+      const r = yield { op: 'connect', sock: k, ssl: false, tmo: connectTmo() };
+      if (!r.ok) return { ok: false };
+      k.tmo = reqTmo();
+      send(k, data);
+      const x = yield { op: 'recv', sock: k, min: bytes };
+      close(k);
+      return x.ok ? { ok: true, data: x.data } : { ok: false };
+    }
+    // http.lua 的 get_host_field：80 與 443 用預設的配法就只寫名稱，不然加上埠號
+    const hostField = () => {
+      const name = hostnameOf(H), scheme = { 80: 'http', 443: 'https' }[P.number];
+      if (scheme) { const ssl = shortSsl(P); if ((ssl && scheme === 'https') || (!ssl && scheme === 'http')) return name; }
+      return `${name}:${P.number}`;
+    };
+    // build_request：標頭用 pairs 走，順序是雜湊的順序
+    const build = (method, path, body) => {
+      const hdr = { Connection: 'close', Host: hostField(), 'User-Agent': NSE_UA };
+      if (body != null || method === 'POST') hdr['Content-Length'] = String((body || '').length);
+      return `${method} ${path} HTTP/1.1\r\n` + order(Object.keys(hdr)).map((n) => `${n}: ${hdr[n]}`).join('\r\n') + '\r\n\r\n' + (body || '');
+    };
+    // next_response：狀態列、標頭，內容照 Content-Length、chunked、或讀到對方關掉
+    function* readResponse(k, first, method) {
+      let buf = first || '';
+      const more = function* () { const x = yield { op: 'recv', sock: k }; if (!x.ok) return false; buf += x.data; return true; };
+      let he = -1, sep = 0;
+      for (;;) {
+        const a = buf.indexOf('\r\n\r\n'), b = buf.indexOf('\n\n');
+        if (a >= 0 && (b < 0 || a <= b)) { he = a; sep = 4; break; }
+        if (b >= 0) { he = b; sep = 2; break; }
+        if (!(yield* more())) return { status: null, statusLine: null, header: {}, body: null };
+      }
+      const lines = buf.slice(0, he).split(/\r?\n/);
+      const statusLine = lines[0], sm = /^HTTP\/\d\.\d\s+(\d\d\d)/.exec(statusLine);
+      if (!sm) return { status: null, statusLine: null, header: {}, body: null };
+      const header = {};
+      for (const l of lines.slice(1)) { const m = /^([^:]+):\s*(.*)$/.exec(l); if (m) { const n = m[1].toLowerCase(); header[n] = header[n] != null ? `${header[n]}, ${m[2]}` : m[2]; } }
+      const status = Number(sm[1]);
+      let body = buf.slice(he + sep);
+      if (method === 'HEAD' || (status >= 100 && status < 200) || status === 204 || status === 304) return { status, statusLine: statusLine + '\r\n', header, body: '' };
+      if (/chunked/i.test(header['transfer-encoding'] || '')) {
+        while (!/(?:^|\n)0\r?\n\r?\n/.test(body) && (yield* more())) body = buf.slice(he + sep);
+        let out = '', i = 0;
+        for (;;) {
+          const e = body.indexOf('\n', i);
+          if (e < 0) break;
+          const n = parseInt(body.slice(i, e), 16);
+          if (!(n > 0)) break;
+          out += body.slice(e + 1, e + 1 + n); i = e + 1 + n + 2;
+        }
+        return { status, statusLine: statusLine + '\r\n', header, body: out };
+      }
+      if (header['content-length'] != null) {
+        const n = Number(header['content-length']);
+        while (body.length < n) { if (!(yield* more())) return { status: null, statusLine: null, header: {}, body: null }; body = buf.slice(he + sep); }
+        return { status, statusLine: statusLine + '\r\n', header, body: body.slice(0, n) };
+      }
+      while (yield* more()) body = buf.slice(he + sep);
+      return { status, statusLine: statusLine + '\r\n', header, body: buf.slice(he + sep) };
+    }
+    function* request(method, path, body) {
+      const c = yield* tryssl(build(method, path, body));
+      if (!c.sd) return { status: null, statusLine: null, header: {}, body: null };
+      const r = yield* readResponse(c.sd, c.response, method);
+      close(c.sd);
+      return r;
+    }
+    // http.get：同一台、同一個埠的轉址跟著走（最多 5 次）
+    function* httpGet(path, o = {}) {
+      let p = path;
+      for (let n = 0; ; n++) {
+        const r = yield* request('GET', p);
+        if (o.noRedirect || n >= 5 || !/^30[12378]$/.test(String(r.status)) || !r.header.location) return r;
+        const u = parseUrl(r.header.location);
+        const host = u.host || hostnameOf(H);
+        if (host !== hostnameOf(H).toLowerCase() && host !== H.ip) return r;
+        if ((u.port || { http: 80, https: 443 }[u.scheme] || P.number) !== P.number) return r;
+        if (u.scheme && !u.port && u.scheme !== P.ver.name) return r;
+        const np = absPath(p, u.path || '/') + (u.query != null ? `?${u.query}` : '');
+        if (np === '/' && host === (H.targetname || H.ip)) return r;
+        p = np;
+      }
+    }
+    const statusStr = (d) => (d.statusLine == null ? (d.status != null ? String(d.status) : '<unknown status>') : d.statusLine.slice(d.statusLine.indexOf(' ') + 1).replace(/\r?\n/g, ''));
+    // http.identify_404：找不到的網址回什麼（結果記在 host.registry，同一台同一個埠只問一次）
+    function* identify404() {
+      const reg = (H.registry.http404 ||= new Map());
+      if (reg.has(P.number)) return reg.get(P.number);
+      const keep = (v) => { reg.set(P.number, v); return v; };
+      const ts = Math.floor(S.epoch(now));
+      const d = yield* httpGet(`/nmaplowercheck${ts}`, { noRedirect: true });
+      if (d.status === 404) { A.debug(1, 'HTTP: Host returns proper 404 result.'); return keep([true, 404]); }
+      if (d.status === 200) {
+        A.debug(1, 'HTTP: Host returns 200 instead of 404.');
+        if (!d.body) { A.debug(1, "HTTP: The 200 response didn't contain a body."); return keep([true, 200]); }
+        const d2 = yield* httpGet(`/NmapUpperCheck${ts}`), d3 = yield* httpGet(`/Nmap/folder/check${ts}`);
+        if (d2.status !== 200) { A.debug(1, `HTTP: HTTP 404 status changed for second request (became ${d2.status ?? -1}).`); return keep([false, `HTTP 404 status changed for second request (became ${d2.status ?? -1}).`]); }
+        if (d3.status !== 200) { A.debug(1, `HTTP: HTTP 404 status changed for third request (became ${d3.status ?? -1}).`); return keep([false, `HTTP 404 status changed for third request (became ${d3.status ?? -1}).`]); }
+        const c1 = clean404(d.body);
+        if (c1 !== clean404(d2.body)) {
+          A.debug(1, 'HTTP: Two known 404 pages returned valid and different pages; unable to identify valid response.');
+          A.debug(1, "HTTP: If you investigate the server and it's possible to clean up the pages, please post to nmap-dev mailing list.");
+          return keep([false, 'Two known 404 pages returned valid and different pages; unable to identify valid response.']);
+        }
+        if (c1 !== clean404(d3.body)) {
+          A.debug(1, 'HTTP: Two known 404 pages returned valid and different pages; unable to identify valid response (happened when checking a folder).');
+          A.debug(1, "HTTP: If you investigate the server and it's possible to clean up the pages, please post to nmap-dev mailing list.");
+          return keep([false, 'Two known 404 pages returned valid and different pages; unable to identify valid response (happened when checking a folder).']);
+        }
+        return keep([true, 200, c1]);
+      }
+      if ([301, 302, 400, 401, 403, 499, 501, 503].includes(d.status)) { A.debug(1, `HTTP: Host returns ${statusStr(d)} instead of 404 File Not Found.`); return keep([true, d.status]); }
+      A.debug(1, `Unexpected response returned for 404 check: ${statusStr(d)}`);
+      return keep([true, d.status]);
+    }
+    const A = {
+      tryssl, exchange, close, identify404, httpGet,
+      httpPost: (path, body) => request('POST', path, body),
+      setVersion: (state) => setVersion(P.real, P.ver, state),
+      // stdnse.debug：[腳本 IP:埠] 訊息（-d2 以上用執行緒的名稱）
+      debug: (lv, msg) => { if (S.debugging >= lv) S.out(now, `NSE: [${S.debugging >= 2 ? th.info : th.id} ${H.ip}:${P.number}] ${msg}`); },
+    };
+    return A;
+  }
+
+  // ── 每個 runlevel ──
+  const ids = VERSION_SCRIPTS;
+  const rl = runlevels(ids), nrl = Math.max(...Object.values(rl));
+  const hosts = S.hosts;
+  if (hosts.length > 1) { if (S.verbose >= 1 || S.debugging > 0) S.out(now, `NSE: Script scanning ${hosts.length} hosts.`); }
+  else if (hosts.length === 1 && (S.verbose >= 1 || S.debugging > 0)) S.out(now, `NSE: Script scanning ${hosts[0].ip}.`);
+  // tostring(coroutine)：「thread: 0x55…」（堆積上的位址）
+  const hex = () => '55' + Array.from({ length: 10 }, () => Math.floor(rnd() * 16).toString(16)).join('');
+  for (let level = 1; level <= nrl; level++) {
+    if (S.verbose >= 2 || S.debugging > 0) S.out(now, `NSE: Starting runlevel ${level} (of ${nrl}) scan.`);
+    S.begin(now);
+    now += 0.0004; // 建立執行緒（Lua）
+    // 每台主機、每個埠（open、open|filtered、unfiltered）、這個 runlevel 的每個腳本一個執行緒；埠的資料是建立的時候複製的一份（tcopy）
+    const list = [];
+    for (const H of hosts) {
+      for (const real of H.ports) {
+        for (const id of ids.filter((x) => rl[x] === level && SCRIPTS[x])) {
+          const sd = real.sd;
+          const ver = { name: sd.name, conf: sd.conf, tunnel: sd.tunnel, product: sd.product, version: sd.version, extrainfo: sd.extrainfo, hostname: sd.hostname,
+            ostype: sd.ostype, devicetype: sd.devicetype, cpe: [...(sd.cpe || [])], fp: sd.fp };
+          const P = { number: real.number, protocol: real.protocol, state: real.state, ver, real, scripts: real.scripts };
+          list.push({ id, host: H, port: P, info: `${id} M:${hex()}`, gen: null, closed: false });
+        }
+      }
+    }
+    total = Math.max(1, list.length);
+    for (const th of list) { threads.add(th); th.host.live = (th.host.live || 0) + 1; }
+    for (const th of list) at(now, () => resume(th, undefined));
+    // 這個 runlevel 的執行緒都結束了就換下一個（還在排隊的逾時不用等）
+    while (Q.length && threads.size) {
+      let k = 0;
+      for (let i = 1; i < Q.length; i++) if (Q[i].t < Q[k].t || (Q[i].t === Q[k].t && Q[i].s < Q[k].s)) k = i;
+      const e = Q.splice(k, 1)[0];
+      if (e.t > now) { now = e.t; yield now; }
+      e.fn();
+    }
+    now += 0.0002 + list.length * 0.00005;
+    S.finish(now);
+  }
+  return { end: now };
+}

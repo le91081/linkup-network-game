@@ -59,7 +59,8 @@ function ack(x, perf, scale) {
  *   reply(h, pr, resp, t, tryno) → 'up' | 'down' | 'final' | 'unknown'（當作沒收到：路由器回的 unreachable）| undefined；
  *     後面加 -nt 是不拿來計時（time exceeded 的 'down-nt'、connect() 直接失敗的 'final-nt'）,
  *   pingOk(pr, resp) → 這個回應可以當計時用的 ping 嗎, pingScore(pr, resp) → 分數, finish(h, pending)（主機結束：還沒有結果的探測）,
- *   rcvd(h, pr, resp, t)（收到一個回應的時候，--packet-trace 用）, log(t, text)（-v 的「Increasing send delay…」）, verbose, ipStr(h), hostTimeout（毫秒）, gto（整組的 timeout_info，ping 一批一批地沿用）
+ *   rcvd(h, pr, resp, t)（收到一個回應的時候，--packet-trace 用）, log(t, text)（-v 的「Increasing send delay…」）, verbose, ipStr(h), gto（整組的 timeout_info，ping 一批一批地沿用）,
+ *   clock（--host-timeout 的主機時鐘：start(h, t)、stop(h, t)、timedOut(h, t)、deadline(h) → 會逾時的時刻；主機探索不算時間）
  * }。跑的時候 U.frac() 是完成的比例（ScanProgressMeter 用）。回傳 { end }
  */
 export function* ultraScan(U) {
@@ -119,6 +120,8 @@ export function* ultraScan(U) {
     const pending = hs.list.filter((pr) => !hs.decided.has(pr));
     hs.out = [];
     hs.t1 = t;
+    // removeCompletedHosts：時鐘在走的話停下來（主機的結束時間）
+    if (U.clock) U.clock.stop(hs.h, t);
     U.finish(hs.h, pending, t);
   };
   const sendProbe = (hs, pr, tryno, isPing = false) => {
@@ -224,7 +227,7 @@ export function* ultraScan(U) {
       }
       hs.out = keep;
       // 主機逾時（--host-timeout）
-      if (!ping && U.hostTimeout && t - hs.t0 >= U.hostTimeout / 1000) { hs.h.timedOutScan = true; finishHost(hs); }
+      if (!ping && U.clock && U.clock.timedOut(hs.h, t)) finishHost(hs);
     }
     // 3) 結束了的主機
     for (const hs of H) if (!hs.done && completed(hs)) finishHost(hs);
@@ -274,6 +277,8 @@ export function* ultraScan(U) {
       for (const hs of H) {
         if (!groupOk()) break;
         if (!fresh(hs) || !hostOk(hs)) continue;
+        // ultrascan_host_timeout_init：第一個新的探測送出去的時候開始計時（主機探索不算）
+        if (!ping && U.clock) U.clock.start(hs.h, t);
         sendProbe(hs, hs.list[hs.next++], 0);
         any = true;
       }
@@ -293,7 +298,7 @@ export function* ultraScan(U) {
       if (P.maxRate && g.noEarlier > t) tn = Math.min(tn, g.noEarlier);
       if (P.minRate) tn = Math.min(tn, Math.max(g.noLater, t + 0.00002));
       if (!ping && hs.h.pingprobe) tn = Math.min(tn, Math.max(hs.lastRcvd, hs.lastPing) + pingTime + 0.001);
-      if (U.hostTimeout && !ping) tn = Math.min(tn, hs.t0 + U.hostTimeout / 1000);
+      if (U.clock && !ping) tn = Math.min(tn, U.clock.deadline(hs.h));
     }
     if (!isFinite(tn)) tn = t + 0.01;
     // 一輪送滿 50 個：先收一下回應（pcap 的等待）再接著送

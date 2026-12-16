@@ -620,6 +620,19 @@ function evEntries(dev, bt, ev, E, S, K, o, tab, us) {
     }
     case 'ssh-drop': {
       if (ev.lost) break;
+      // 還在交換版本字串（kex_exchange_identification）：這時候只有 accept 之後 fork 出來的那一個 sshd（sshd: [accepted]），還沒有 privsep 的子程式，所以沒有 [preauth]。
+      // error() 前面加「error: 」（LOG_ERR），sshpkt_fatal 的 logdie 是 INFO
+      if (ev.kex) {
+        const KX = (m, dm, p) => E(mono + dm, { id: 'sshd', pid: ev.pid, comm: 'sshd', exe: '/usr/sbin/sshd', cmd: 'sshd: [accepted]', unit: 'ssh.service', uid: 0, f: LOG.auth, p, m });
+        if (ev.kex.bad != null) {
+          KX(`error: kex_exchange_identification: client sent invalid protocol identifier "${ev.kex.bad.slice(0, 256)}"`, 0, 3);
+          KX(`banner exchange: Connection from ${ip} port ${ev.port}: invalid format`, 0.00002, 6);
+        } else {
+          KX('error: kex_exchange_identification: Connection closed by remote host', 0, 3);
+          KX(`Connection closed by ${ip} port ${ev.port}`, 0.00002, 6);
+        }
+        break;
+      }
       const ok = known(ev.user);
       if (!ev.fails) { SD(ev.pid, `Connection closed by ${ip} port ${ev.port} [preauth]`); break; }
       SD(ev.pid, `Connection closed by ${ok ? 'authenticating' : 'invalid'} user ${ev.user} ${ip} port ${ev.port} [preauth]`);
