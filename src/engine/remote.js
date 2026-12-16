@@ -8,7 +8,7 @@ import { isIos } from './ios.js';
 import { isNexus } from './mtu.js';
 import { aaaLogin, aaaExecPriv } from './aaa.js';
 import { parsePub, sameKey, authKeysAdd, hostKey, fpSha256, keyLabel } from './sshkeys.js';
-import { isScp } from './files.js';
+import { isScp, iosSshVer } from './files.js';
 
 /** aaa new-model：vty 的登入交給方法清單（見 aaa.js） */
 const aaaOn = (d) => isIos(d) && !!(d.aaa && d.aaa.on);
@@ -38,7 +38,7 @@ export function genKey(state, d, bits) {
   const had = m.sshKey;
   // 每次產生的金鑰都不一樣：指紋跟著換，連過的用戶端會發現「主機金鑰變了」
   m.sshKey = { bits, gen: ((had && had.gen) || 0) * 31 + ((state.dyn.keySeq = (state.dyn.keySeq || 0) + 1) * 7919) % 100000 + 1 };
-  if (bits >= 768) logEvent(state, d, 5, 'SSH-5-ENABLED', `SSH ${m.sshVer === 2 ? '2.0' : '1.99'} has been enabled`);
+  if (bits >= 768) logEvent(state, d, 5, 'SSH-5-ENABLED', `SSH ${iosSshVer(d)} has been enabled`);
   return null;
 }
 

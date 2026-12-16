@@ -12,7 +12,7 @@ import { cdpCfg, lldpCfg, portNd, setPortNd, speaksCdp, clearNeighbors, CDP_TIME
 import { parseDscp, dscpName, COS_DSCP_DEFAULT } from './qos.js';
 import { clearOspfProcess, clearOspfAll, ospfProc, ospfKeys, ospfProcs } from './ospf.js';
 import { parseComm } from './bgp.js';
-import { transfer as transferFile, configFile, ensureFlash, flashFree, flashPath, fsName, IMAGES, PLATFORM, PLATFORM_NAME, fmtBytes, pkgFiles, pkgConfFile, pkgNames, buildOf, installedImgs } from './files.js';
+import { transfer as transferFile, configFile, ensureFlash, flashFree, flashPath, fsName, IMAGES, PLATFORM, PLATFORM_NAME, fmtBytes, pkgFiles, pkgConfFile, pkgNames, buildOf, installedImgs, iosSshVer } from './files.js';
 import { recompute, ospfOn, ikeVer, isTun, tunMode, transact } from './sim.js';
 import { parseMethods, METHOD_TEXT, aaaAuthorize, aaaAccount } from './aaa.js';
 import { tpOf, urlTarget, caCert, validityError, issue, certHex, hexCert } from './pki.js';
@@ -3442,7 +3442,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
         S.pending = null;
         if (!/^y/i.test(ans)) return { out: o2, changed: false };
         m.sshKey = null;
-        logEvent(getState(), d, 5, 'SSH-5-DISABLED', `SSH ${m.sshVer === 2 ? '2.0' : '1.99'} has been disabled`);
+        logEvent(getState(), d, 5, 'SSH-5-DISABLED', `SSH ${iosSshVer(d)} has been disabled`);
         return { out: o2, changed: true };
       } };
       return { out: o, changed: false };

@@ -127,8 +127,12 @@ export const pubLine = (k) => `${k.type} ${k.blob}${k.comment ? ' ' + k.comment 
 
 /** 主機金鑰的指紋（設備、伺服器自己的那一把：只有指紋，沒有內容）：由種子決定，寫法和 SHA256 的指紋一樣 */
 export const fpFromSeed = (seed) => 'SHA256:' + pick('host/' + seed, 43, B64);
+/** 設備的主機金鑰（hostKeyBlob 做出來的那一把，ssh 連線時給的）：SHA256 指紋就是 hostKey(d)，這裡記下 blob → 指紋 */
+const HOST_FP = new Map();
 /** SHA256 的指紋（ssh-keygen -l 預設印的那一種） */
-export const fpSha256 = (blob) => 'SHA256:' + pick('sha256/' + blob, 43, B64);
+export const fpSha256 = (blob) => HOST_FP.get(blob) || 'SHA256:' + pick('sha256/' + blob, 43, B64);
+/** SHA-1 的摘要（20 個位元組，十六進位）：nmap 的 ssh-hostkey 算 bubble babble 用的 */
+export const fpSha1Hex = (blob) => pick('sha1/' + blob, 40, HEX);
 /** MD5 的指紋，32 個十六進位字（大寫、沒有冒號）—— Cisco IOS 的 key-hash 存的就是這個 */
 export const fpMd5Hex = (blob) => pick('md5/' + blob, 32, HEX).toUpperCase();
 /** ssh-keygen -l -E md5 印的寫法：MD5:xx:xx:… */
@@ -245,3 +249,16 @@ export const hostKey = (d) => {
   const g = d.mgmt && d.mgmt.sshKey ? d.mgmt.sshKey.gen : 0;
   return fpFromSeed(d.id + '/' + g);
 };
+/** ssh 連線時設備給的是哪一把：Linux 的伺服器 ED25519（OpenSSH 9.6 的用戶端最先選它），網路設備 RSA（engine/remote.js、ui/term-sshkey.js 的寫法） */
+export const hostKeyType = (d) => (d.kind === 'host' || d.kind === 'server' || d.kind === 'internet' ? 'ssh-ed25519' : 'ssh-rsa');
+/**
+ * 設備的一把主機金鑰（OpenSSH 的 /etc/ssh/ssh_host_*_key、IOS 的 crypto key generate rsa、FortiOS 開機產生的）：
+ * { type, bits, blob（base64）, raw（blob 的位元組，字串） }。重新產生過金鑰（mgmt.sshKey.gen）就不一樣；
+ * ssh 連線時給的那一把（hostKeyType）的 SHA256 指紋就是 hostKey(d)
+ */
+export function hostKeyBlob(d, type, bits) {
+  const g = d.mgmt && d.mgmt.sshKey ? d.mgmt.sshKey.gen : 0;
+  const blob = makeBlob(type, bits, `hostkey/${d.id}/${g}/${type}/${bits}`);
+  if (type === hostKeyType(d)) HOST_FP.set(blob, hostKey(d));
+  return { type, bits, blob, raw: atob(blob) };
+}

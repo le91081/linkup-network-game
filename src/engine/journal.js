@@ -622,9 +622,15 @@ function evEntries(dev, bt, ev, E, S, K, o, tab, us) {
       if (ev.lost) break;
       // 還在交換版本字串（kex_exchange_identification）：這時候只有 accept 之後 fork 出來的那一個 sshd（sshd: [accepted]），還沒有 privsep 的子程式，所以沒有 [preauth]。
       // error() 前面加「error: 」（LOG_ERR），sshpkt_fatal 的 logdie 是 INFO
+      // 交換版本字串之後、演算法協商失敗（kex_choose_conf）：preauth 的子程式寫的，sshpkt_fatal 的 logdie（INFO）
+      if (ev.kex && ev.kex.fail) { SD(ev.pid, `Unable to negotiate with ${ip} port ${ev.port}: ${ev.kex.fail.err}. Their offer: ${ev.kex.fail.offer} [preauth]`); break; }
       if (ev.kex) {
         const KX = (m, dm, p) => E(mono + dm, { id: 'sshd', pid: ev.pid, comm: 'sshd', exe: '/usr/sbin/sshd', cmd: 'sshd: [accepted]', unit: 'ssh.service', uid: 0, f: LOG.auth, p, m });
-        if (ev.kex.bad != null) {
+        if (ev.kex.ver != null) {
+          // 主版本對不上（SSH-1.5 的用戶端）：error() 之後 sshpkt_fatal("banner exchange") 的預設分支，ssh_err 是 could not read protocol version
+          KX(`error: Protocol major versions differ: 2 vs. ${ev.kex.ver}`, 0, 3);
+          KX(`banner exchange: Connection from ${ip} port ${ev.port}: could not read protocol version`, 0.00002, 6);
+        } else if (ev.kex.bad != null) {
           KX(`error: kex_exchange_identification: client sent invalid protocol identifier "${ev.kex.bad.slice(0, 256)}"`, 0, 3);
           KX(`banner exchange: Connection from ${ip} port ${ev.port}: invalid format`, 0.00002, 6);
         } else {

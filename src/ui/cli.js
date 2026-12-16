@@ -25,9 +25,10 @@ import { iosClock, deviceTime, ntpInfo, ntpNums, logRows, clearLog, syslogStats,
 import { quietLeft } from '../engine/remote.js';
 import { counters, clearCounters, clearedAt, spanDest, rspanReach, debugOf, setDebug, consoleRows } from '../engine/wire.js';
 import { DEBUG_KINDS } from '../engine/debug.js';
-import { ensureFlash, IMAGES, PLATFORM, fsName, flashUsed, buildOf, installedImgs, imgTag } from '../engine/files.js';
+import { ensureFlash, IMAGES, PLATFORM, fsName, flashUsed, buildOf, installedImgs, imgTag, xe1710, iosSshVer } from '../engine/files.js';
 import { hostKey, vtyMode, sshMethods } from '../engine/remote.js';
 import { pubLine } from '../engine/sshkeys.js';
+import { iosSshProf } from './ssh-wire.js';
 import { snmpStats } from '../engine/snmp.js';
 import { portByName } from '../engine/ios.js';
 import { isHopCmd, hopStart, hopInput } from './ioshop.js';
@@ -162,9 +163,12 @@ const SHOW = {
   },
   'show ip ssh': (st, d) => {
     const m = d.mgmt || {}, k = m.sshKey;
-    if (!k || k.bits < 768) return [`SSH Disabled - version ${m.sshVer === 2 ? '2.0' : '1.99'}`, '%Please create RSA keys to enable SSH (and of atleast 768 bits for SSH v2).',
+    if (!k || k.bits < 768) return [`SSH Disabled - version ${iosSshVer(d)}`, '%Please create RSA keys to enable SSH (and of atleast 768 bits for SSH v2).',
       ...(!m.domain ? ['（還沒有設定 ip domain name：產生金鑰之前要先有網域名稱）'] : []), ...(/^(Router|Switch)$/i.test(host(d)) ? ['（主機名稱還是原廠的預設值：產生金鑰之前要先改掉）'] : [])];
-    return [`SSH Enabled - version ${m.sshVer === 2 ? '2.0' : '1.99'}`, `Authentication methods:${sshMethods(d).join(',')}`, 'Authentication Publickey Algorithms:x509v3-ssh-rsa,ssh-rsa', 'Hostkey Algorithms:x509v3-ssh-rsa,ssh-rsa',
+    // 演算法的清單和 SSH 伺服器的 KEXINIT 是同一份（ui/ssh-wire.js；nmap 的 ssh2-enum-algos 看到的）
+    const P = iosSshProf(PLATFORM[d.model], xe1710((d.fw || {}).ver));
+    return [`SSH Enabled - version ${iosSshVer(d)}`, `Authentication methods:${sshMethods(d).join(',')}`, `Authentication Publickey Algorithms:${P.hk}`, `Hostkey Algorithms:${P.hk}`,
+      `Encryption Algorithms:${P.enc}`, `MAC Algorithms:${P.mac}`, `KEX Algorithms:${P.kex}`,
       `Authentication timeout: ${m.sshTimeout || 120} secs; Authentication retries: ${m.sshRetries || 3}`, 'Minimum expected Diffie Hellman key size : 2048 bits',
       `IOS Keys in SECSH format(ssh-rsa, base64 encoded): ${host(d)}.${m.domain}`, `（RSA 金鑰 ${k.bits} 位元，指紋 ${hostKey(d)}；line vty 的登入方式：${{ local: 'login local（本機帳號）', line: 'login（只問線路密碼，SSH 不能用）', none: 'no login（不驗證）' }[vtyMode(d)]}）`];
   },

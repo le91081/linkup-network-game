@@ -16,6 +16,9 @@ import { certOf } from '../engine/web.js';
 import { hash } from '../engine/sim/core.js';
 import { VERS, hostOf, bindAnswer, pjsipOptions } from '../engine/udpsrv.js';
 import { rpcDaemonAt, rpcTcpSession } from '../engine/oncrpc.js';
+import { hostKeyBlob } from '../engine/sshkeys.js';
+import { PLATFORM, xe1710, iosSshVer } from '../engine/files.js';
+import { SSH_PROFILES, sshBinary, ssh1PublicKey, iosSshProf } from './ssh-wire.js';
 
 // ───────────────────────── 位元組 ─────────────────────────
 const C = String.fromCharCode;
@@ -68,22 +71,56 @@ function lineSrv(greet, line, o = {}) {
 const silent = () => ({ open: () => [], data: () => [] });
 
 // ───────────────────────── SSH ─────────────────────────
-/** OpenSSH（kex.c 的 kex_exchange_identification）：先送自己的版本字串；對方送來的第一行不是 SSH- 開頭就回「Invalid SSH identification string.」關掉 */
+/**
+ * SSH 伺服器（OpenSSH kex.c 的 kex_exchange_identification）：先送自己的版本字串；對方的第一行不是 SSH- 開頭（或解不出版本）回
+ * 「Invalid SSH identification string.」關掉；主版本對不上（SSH-1.5，1.99 算 2）OpenSSH 回「Protocol major versions differ.」關掉 ——
+ * IOS 沒有 ip ssh version 2 的話是 1.99，SSH-1.5 的用戶端照 SSH 1 走（送 SSH_SMSG_PUBLIC_KEY）。之後是二進位的封包（ui/ssh-wire.js）。
+ * o = { greetDt, badLine, verMsg（主版本不對回的那一行，沒有就直接關）, prof, keys, v1（SSH 1 用的 RSA 金鑰）, seed }；
+ * kexEv 給 journal（engine/journal.js）：{ ver }（主版本不對）、{ fail }（演算法協商失敗）
+ */
 function sshSrv(ident, o = {}) {
-  let buf = '', done = false;
-  return {
-    open: () => [ev(ident + '\r\n', o.greetDt ?? work(0.006))],
-    data(b) {
+  let buf = '', done = false, bin = null, ready = 0, busy = 0;
+  // 先送自己的版本字串才讀對方的（用戶端一連上就先送的也一樣），一件做完才做下一件（先送自己的 KEXINIT 才處理對方的）：
+  // 在那之前到的資料，處理的時間往後延
+  const later = (evs, t = 0) => {
+    if (!evs.length) return evs;
+    const start = Math.max(t, ready, busy);
+    evs[0] = { ...evs[0], dt: (evs[0].dt || 0) + (start - t) };
+    busy = t + evs.reduce((a, e) => a + (e.dt || 0), 0);
+    return evs;
+  };
+  const sess = {
+    kexEv: null,
+    open: (t) => { const dt = o.greetDt ?? work(0.006); ready = (t || 0) + dt; return [ev(ident + '\r\n', dt)]; },
+    data(b, t) { return later(sess.step(b), t); },
+    step(b) {
+      if (bin) { const r = bin.feed(b); if (bin.fail) sess.kexEv = { fail: bin.fail }; return r; }
       if (done) return [];
       buf += b;
       const k = buf.indexOf('\n');
       if (k < 0) return buf.length > 255 ? (done = true, [ev('Invalid SSH identification string.\r\n', work()), fin()]) : [];
       done = true;
-      if (/^SSH-/.test(buf)) return [ev(noiseBytes('kexinit' + ident, 1080), work(0.0004))]; // SSH_MSG_KEXINIT（這裡用不到內容）
-      return [ev(o.badLine || 'Invalid SSH identification string.\r\n', work()), fin()];
+      const line = buf.slice(0, k), m = /^SSH-(\d+)\.(\d+)-/.exec(line);
+      if (!m) return [ev(o.badLine || 'Invalid SSH identification string.\r\n', work()), fin()];
+      const major = +m[1], minor = +m[2];
+      if (!(major === 2 || (major === 1 && minor === 99))) {
+        if (major === 1 && o.v1) return [ev(ssh1PublicKey(o.v1.raw, o.v1.bits, o.seed), work(0.0015))];
+        sess.kexEv = { ver: major };
+        return o.verMsg ? [ev(o.verMsg, work()), fin()] : [fin(work())];
+      }
+      if (!o.prof) return [ev(noiseBytes('kexinit' + ident, 1080), work(0.0004))];
+      bin = sshBinary(o.prof, o.keys, o.seed || ident);
+      const out = [ev(bin.kexinit(), work(0.0004))], rest = buf.slice(k + 1);
+      if (rest) { out.push(...bin.feed(rest)); if (bin.fail) sess.kexEv = { fail: bin.fail }; }
+      return out;
     },
   };
+  return sess;
 }
+/** 設備的主機金鑰（照這種伺服器預設有的那幾把） */
+const sshKeys = (d, prof, list) => (list || prof.keys).map(([type, bits]) => hostKeyBlob(d, type, bits));
+/** OpenSSH 9.6（Ubuntu 24.04 的 sshd）*/
+const opensshSrv = (d, ident, seed, o = {}) => sshSrv(ident, { prof: SSH_PROFILES.openssh, keys: sshKeys(d, SSH_PROFILES.openssh), verMsg: 'Protocol major versions differ.\r\n', seed, ...o });
 
 // ───────────────────────── FTP ─────────────────────────
 const VSFTPD_HELP = '214-The following commands are recognized.\r\n ABOR ACCT ALLO APPE CDUP CWD  DELE EPRT EPSV FEAT HELP LIST MDTM MKD\r\n MODE NLST NOOP OPTS PASS PASV PORT PWD  QUIT REIN REST RETR RMD  RNFR\r\n RNTO SITE SIZE SMNT STAT STOR STOU STRU SYST TYPE USER XCUP XCWD XMKD\r\n XPWD XRMD\r\n214 Help OK.\r\n';
@@ -796,12 +833,17 @@ export function srvAt(state, respId, dst, port, env) {
     if (port === 25 && h.mail) return plain('postfix', () => postfixSrv(h.name && /\./.test(h.name) ? h.name : `mx.${h.mail.domain}`));
     if (port === 5201) return plain('iperf3', iperfSrv);
     if (port === 21 && h.ftp) return plain('vsftpd', vsftpdSrv);
-    if (port === 22) return plain('sshd', () => sshSrv('SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.13'));
+    if (port === 22) return plain('sshd', () => opensshSrv({ id: `${d.id}/${ip}`, kind: 'internet' }, 'SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.13', seed + '/' + now()));
     return plain('unknown', silent);
   }
   // Cisco IOS / IOS-XE 的管理服務（NETCONF 的 830 是同一個 SSH 伺服器）
   if (d.mgmt && iosLike(d) && [22, 23, 80, 443, 830].includes(port)) {
-    if (port === 22 || port === 830) return plain('ios-ssh', () => sshSrv('SSH-2.0-Cisco-1.25', { badLine: 'Protocol mismatch.\n' }));
+    if (port === 22 || port === 830) {
+      // ip ssh version 2 沒設是 1.99（SSH 1 與 2 都收；IOS XE 17.10 以後只有 2.0）；NETCONF（RFC 6242）一定是 SSH 2；主機金鑰是 crypto key generate rsa 的那一把
+      const m = d.mgmt, bits = (m.sshKey && m.sshKey.bits) || 2048, rsa = hostKeyBlob(d, 'ssh-rsa', bits);
+      const prof = iosSshProf(PLATFORM[d.model], xe1710((d.fw || {}).ver)), v2 = port === 830 || iosSshVer(d) === '2.0';
+      return plain('ios-ssh', () => sshSrv(`SSH-${v2 ? '2.0' : '1.99'}-Cisco-1.25`, { badLine: 'Protocol mismatch.\n', verMsg: 'Protocol mismatch.\n', prof, keys: [rsa], v1: v2 ? null : { raw: rsa.raw, bits }, seed: seed + '/' + now() }));
+    }
     if (port === 23) return plain('ios-telnet', () => iosTelnet(d));
     if (port === 80) return plain('ios-http', () => iosHttp({ now }));
     return tls('ios-http', { lib: 'cisco', certLen: certLen(certOf(d, ip)), min: 0x0301, tickets: 0 }, () => iosHttp({ now }));
@@ -810,14 +852,14 @@ export function srvAt(state, respId, dst, port, env) {
   if (d.kind === 'firewall' && CATALOG[d.model].vendor === 'Fortinet') {
     const boot = now() - ((state.clock || 0) + 86400 * 3) * 1000;
     const vpn = d.vpnServer && d.vpnServer.on && port === (+d.vpnServer.port || 10443);
-    if (port === 22) return plain('fortissh', () => sshSrv(`SSH-2.0-${fortiSshId(seed + '/' + now())}`));
+    if (port === 22) return plain('fortissh', () => sshSrv(`SSH-2.0-${fortiSshId(seed + '/' + now())}`, { prof: SSH_PROFILES.fortios, keys: sshKeys(d, SSH_PROFILES.fortios), seed: seed + '/' + now() }));
     if (port === 23) return plain('fortitelnet', () => fortiTelnet(d));
     if (port === 80) return plain('fortihttp', () => fortiHttp({ now, ip, boot, seed }));
     if (port === 443 || vpn) return tls('fortihttp', { lib: 'openssl', certLen: certLen(null), min: 0x0303 }, () => fortiHttp({ now, ip, boot, seed, https: true, vpn: vpn && port !== 443 }));
   }
   // MikroTik RouterOS 7：ssh、telnet、www、www-ssl（/ip service）
   if (d.ros) {
-    if (port === 22) return plain('rossh', () => sshSrv('SSH-2.0-ROSSSH'));
+    if (port === 22) return plain('rossh', () => sshSrv('SSH-2.0-ROSSSH', { prof: SSH_PROFILES.ros, keys: sshKeys(d, SSH_PROFILES.ros), seed: seed + '/' + now() }));
     if (port === 23) return plain('rostelnet', rosTelnet);
     if (port === 80) return plain('roshttp', () => rosHttp({ now }));
     if (port === 443) return tls('roshttp', { lib: 'openssl', certLen: certLen(null), min: 0x0303 }, () => rosHttp({ now }));
@@ -836,7 +878,7 @@ export function srvAt(state, respId, dst, port, env) {
   const k = daemonOf(d, 'tcp', port), host = hostOf(d);
   const domain = (d.mail && d.mail.domain) || '';
   switch (k) {
-    case 'sshd': return plain('sshd', () => sshSrv(`SSH-2.0-${VERS.ssh}`, { greetDt: sshFirst(state, d) }));
+    case 'sshd': return plain('sshd', () => opensshSrv(d, `SSH-2.0-${VERS.ssh}`, seed + '/' + now(), { greetDt: sshFirst(state, d) }));
     case 'vsftpd': return plain('vsftpd', vsftpdSrv);
     case 'telnetd': return plain('telnetd', telnetdSrv);
     case 'master': {

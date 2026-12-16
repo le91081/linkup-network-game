@@ -79,6 +79,20 @@ export function sockMark(state, cid, fields) {
   if (QUIET || !cid || !state.dyn || !state.dyn.socks) return;
   for (const list of Object.values(state.dyn.socks)) for (const e of list) if (e.cid === cid && e.server && e.st === 'ESTAB') Object.assign(e, fields);
 }
+/**
+ * sshd 自己先斷線（版本字串不對、演算法協商失敗）：log 是 sshd 結束的那一刻寫的，不是對方之後才關掉的時候。
+ * 先記 journal，連線之後關掉的時候（sockFin）就不再記一次
+ */
+export function sockSshDie(state, cid, kex) {
+  if (QUIET || !cid || !state.dyn || !state.dyn.socks) return;
+  for (const [id, list] of Object.entries(state.dyn.socks)) {
+    for (const e of list) {
+      if (e.cid !== cid || !e.server || e.st !== 'ESTAB' || !e.l || +e.l.port !== 22 || !e.pid || e.logged) continue;
+      e.kex = kex; e.logged = true;
+      jrAdd(state, id, { k: 'ssh-drop', pid: e.pid, apid: e.apid, sess: e.sess, user: e.login, ip: String(e.r.ip), v6: !!e.v6, port: e.r.port, fails: 0, lost: false, byServer: true, kex });
+    }
+  }
+}
 /** 直接記一筆 TIME-WAIT（測試用的連線在 transact 裡就關掉了：用戶端先送 FIN） */
 export function sockTimeWait(state, devId, e) {
   if (!state.dyn || !isHost(state.devices[devId])) return;
@@ -94,7 +108,7 @@ export function sockFin(state, cid, active) {
       const e = list[k];
       if (e.cid !== cid || e.st !== 'ESTAB') continue;
       // 伺服器那端的 sshd：登入過的是 Disconnected from user，還沒登入的是 Connection closed … [preauth]
-      if (e.server && e.l && +e.l.port === 22 && e.pid) {
+      if (e.server && e.l && +e.l.port === 22 && e.pid && !e.logged) {
         const base = { pid: e.pid, apid: e.apid, sess: e.sess, user: e.login, ip: String(e.r.ip), v6: !!e.v6, port: e.r.port };
         jrAdd(state, id, e.auth != null ? { k: 'ssh-end', ...base, lost: active == null } : { k: 'ssh-drop', ...base, fails: e.fails || 0, lost: active == null, byServer: active === id, ...(e.kex ? { kex: e.kex } : {}) });
         // 那個帳號的 user@UID.service：最後一個 session 結束 10 秒之後停（連線斷了沒有 FIN：sshd 要等 TCP keepalive 兩個多小時才發現）

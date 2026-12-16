@@ -17417,8 +17417,8 @@ console.log('\nnmap -sV 認得各家設備的管理服務：FortiGate（FortiSSH
   const vpn = await run('l21', 'nb', '-Pn -sV -p 10443 203.0.113.18');
   ok(has(vpn, /^10443\/tcp open  ssl\/http Fortinet security device httpd$/), 'SSL-VPN 的 10443：TLS 裡面是同一個 FortiOS 的網頁伺服器');
   const wlc = await run('l98', 'pc1', '-sV -p 22,23,80,443 10.10.10.5'), nc = await run('l111', 'auto', '-sV -p 830 10.20.0.1');
-  ok(has(wlc, /^22\/tcp  open  ssh      Cisco SSH 1\.25 \(protocol 2\.0\)$/) && has(wlc, /^23\/tcp  open  telnet   Cisco router telnetd$/) && has(wlc, /^443\/tcp open  ssl\/http Cisco IOS http config$/)
-    && has(nc, /^830\/tcp open  ssh     Cisco SSH 1\.25 \(protocol 2\.0\)$/), 'C9800（IOS-XE 17）與 NETCONF 的 830：同一個 Cisco SSH 伺服器');
+  ok(has(wlc, /^22\/tcp  open  ssh      Cisco SSH 1\.25 \(protocol 1\.99\)$/) && has(wlc, /^23\/tcp  open  telnet   Cisco router telnetd$/) && has(wlc, /^443\/tcp open  ssl\/http Cisco IOS http config$/)
+    && has(nc, /^830\/tcp open  ssh     Cisco SSH 1\.25 \(protocol 2\.0\)$/), 'C9800（IOS-XE 17.9，沒設 ip ssh version 2 是 1.99）與 NETCONF 的 830（RFC 6242，一定是 SSH 2）：同一個 Cisco SSH 伺服器');
   // FortiOS 的 SSH 識別字串：每一條連線都不一樣；nmap 的 FortiSSH 規則只認得一部分，其他的只印 protocol 2.0
   const L = LEVELS.find((l) => l.id === 'l09'), s = L.setup(); L.solve(s);
   const rules = NSP.probes.find((p) => p.name === 'NULL').matches.filter((m) => m.svc === 'ssh').map((m) => ({ m, rx: pcre(m.re, m.flags) }));
@@ -17814,6 +17814,100 @@ console.log('\nnmap -sC / --script：nse_main.lua 的腳本選擇、--script-arg
   ok(f.includes("NSE: Loading script-args from file `args.txt'") && f.join('\n').includes('NSE: Arguments parsed: a=1,\nb=2,,\n,x="y,z"\nNSE: {\n\t[1] = "",\n\t[2] = "",\n') && f.includes('NSE: Script rpcinfo.nse was selected by name and forced to run.')
     && f.includes('NSE: Loaded 1 scripts for scanning.') && f.includes("NSE: Loaded '/usr/bin/../share/nmap/scripts/rpcinfo.nse'.") && has(f, /^NSE: Starting rpcinfo M:55[0-9a-f]{10} against 10\.30\.0\.5:111\.$/),
     '-d：script-args 的來源（檔案在前、命令列在後，用逗號接）；-d2：selected by、Loaded 路徑、執行緒的名稱');
+}
+console.log('\nnmap 的 SSH 腳本：ssh-hostkey、sshv1、ssh2-enum-algos（各家設備真的 KEXINIT、金鑰交換與主機金鑰；sshd 的 log）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { hostKey } = await import('../src/engine/sshkeys.js');
+  const { journalOf } = await import('../src/engine/journal.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const run = async (lv, from, line, pre) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s);
+    settle(s);
+    if (pre) pre(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    out.code = code; out.s = s;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const block = (out, id) => { const i = out.findIndex((l) => l.startsWith('| ' + id + ':') || l.startsWith('|_' + id + ':')); if (i < 0) return []; const r = [out[i]]; if (out[i].startsWith('|_')) return r; for (let k = i + 1; k < out.length && out[k].startsWith('|'); k++) { r.push(out[k]); if (out[k].startsWith('|_')) break; } return r; };
+  const MD5 = '(?:[0-9a-f]{2}:){15}[0-9a-f]{2}';
+
+  // ── Ubuntu 24.04（OpenSSH 9.6p1） ──
+  const u = await run('l123', 'pc1', '-sV -sC -p 22 192.168.20.10'), hk = block(u, 'ssh-hostkey');
+  ok(u.code === 0 && hk.length === 3 && new RegExp(`^\\|   256 ${MD5} \\(ECDSA\\)$`).test(hk[1]) && new RegExp(`^\\|_  256 ${MD5} \\(ED25519\\)$`).test(hk[2]) && !has(u, /sshv1/) && !has(u, /\(RSA\)/),
+    'ssh-hostkey（-sC）：Ubuntu 24.04 只列 ECDSA 與 ED25519 —— OpenSSH 9.6 的清單裡沒有 ssh-rsa（只有 rsa-sha2-*），ssh2.lua 用 find(key_type, 1, true) 找不到；不支援 SSH 1 所以沒有 sshv1');
+  const J1 = journalOf(u.s, u.s.devices.web, {}).filter((e) => e.id === 'sshd').map((e) => ({ t: e.t, m: e.m }));
+  const neg = (t) => J1.find((e) => new RegExp(`^Unable to negotiate with 192\\.168\\.10\\.21 port \\d+: no matching host key type found\\. Their offer: ${t} \\[preauth\\]$`).test(e.m));
+  ok(neg('ssh-dss') && neg('ssh-rsa') && neg('ecdsa-sha2-nistp384') && neg('ecdsa-sha2-nistp521') && !neg('ssh-ed25519')
+    && J1.filter((e) => e.m === 'error: Protocol major versions differ: 2 vs. 1').length === 2 && J1.some((e) => /^banner exchange: Connection from 192\.168\.10\.21 port \d+: could not read protocol version$/.test(e.m))
+    && J1.filter((e) => /^Connection closed by 192\.168\.10\.21 port \d+ \[preauth\]$/.test(e.m)).length === 2 && J1.every((e, i) => !i || e.t >= J1[i - 1].t),
+    '目標的 sshd log：每一種伺服器沒有的主機金鑰都是 Unable to negotiate … Their offer: <那一種> [preauth]（sshd 自己斷線的那一刻寫的）、SSH-1.5（sshv1 與 ssh1.fetch_host_key 各一次）是 Protocol major versions differ、拿到金鑰的兩條是 Connection closed [preauth]');
+  const sh = await run('l123', 'pc1', '-p 22 --script ssh-hostkey --script-args ssh_hostkey=sha256 192.168.20.10'), sb = block(sh, 'ssh-hostkey');
+  ok(sb.length === 3 && sb[2] === `|_  256 ${hostKey(sh.s.devices.web)} (ED25519)`,
+    'ssh_hostkey=sha256：ED25519 的 SHA256 指紋和第一次用 ssh 連過去看到的一樣（known_hosts 裡記的那一把）');
+  const al = await run('l123', 'pc1', '-p 22 --script ssh-hostkey --script-args ssh_hostkey=all -vv 192.168.20.10'), ab = block(al, 'ssh-hostkey');
+  const ei = ab.findIndex((l) => / \(ED25519\)$/.test(l) && /^\|   256 /.test(l));
+  ok(ei > 0 && /^\| 256 SHA256:[A-Za-z0-9+/]{43} \(ED25519\)$/.test(ab[ei + 1]) && /^\| 256 x[a-z]{4}(-[a-z]{5}){9}-[a-z]{4}x \(ED25519\)$/.test(ab[ei + 2]) && ab[ei + 3] === '| '
+    && ab[ei + 4] === '| +--[ED25519  256]----+' && ab.slice(ei + 5, ei + 14).every((l) => /^\| \|[ .o+=*BOX@%&#/^SE]{17}\|$/.test(l)) && ab[ei + 14] === '| +-----------------+' && ab[ei + 15] === '| '
+    && /^\|_ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/.test(ab[ei + 16]) && ab.some((l) => /^\| ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABB/.test(l)),
+    'ssh_hostkey=all：MD5、SHA256、bubblebabble、visual（前後各一個空行）、完整的公鑰；第二行開始不縮排（__tostring 的字串原樣）');
+  ok(ab.filter((l) => /^\| \|.*E.*\|$/.test(l)).length >= 1 && ab.filter((l) => /^\| \|.*S.*\|$/.test(l)).length >= 1, 'visual：起點 S、終點 E（OpenSSH 的 drunken bishop）');
+  const ea = await run('l123', 'pc1', '-p 22 --script ssh2-enum-algos -oX - 192.168.20.10'), x = ea.join('\n');
+  const kx = x.match(/<table key="kex_algorithms">\n([\s\S]*?)<\/table>/);
+  ok(kx && (kx[1].match(/<elem>/g) || []).length === 12 && kx[1].startsWith('<elem>sntrup761x25519-sha512@openssh.com</elem>') && kx[1].includes('<elem>kex-strict-s-v00@openssh.com</elem>')
+    && x.includes('<table key="server_host_key_algorithms">\n<elem>rsa-sha2-512</elem>\n<elem>rsa-sha2-256</elem>\n<elem>ecdsa-sha2-nistp256</elem>\n<elem>ssh-ed25519</elem>\n</table>')
+    && x.includes('<table key="compression_algorithms">\n<elem>none</elem>\n<elem>zlib@openssh.com</elem>\n</table>') && x.includes('  kex_algorithms: (12)&#xa;      sntrup761x25519-sha512@openssh.com'),
+    'ssh2-enum-algos：OpenSSH 9.6 的 KEXINIT（kex 12 個含 ext-info-s、kex-strict-s-v00；主機金鑰 4 個；MAC 10 個）；用名字選的腳本 verbosity 加一，所以列出全部；-oX 是每一欄一個 table');
+  const ev = await run('l123', 'pc1', '-p 22 --script default,ssh2-enum-algos -v 192.168.20.10'), eb = block(ev, 'ssh2-enum-algos');
+  ok(eb.length > 6 && eb[1] === '|   kex_algorithms: (12)', '-v：ssh2-enum-algos 也列出全部');
+
+  // ── Cisco：2960-CX（IOS 15.2(7)E）、ISR 4331（IOS XE） ──
+  const c = await run('l19', 'adm', '-p 22 --script ssh-hostkey,sshv1,ssh2-enum-algos -oX - 10.0.99.2'), cx = c.join('\n');
+  ok(cx.includes('<script id="sshv1" output="Server supports SSHv1"/>') && /<script id="ssh-hostkey" output="&#xa;  2048 (?:[0-9a-f]{2}:){15}[0-9a-f]{2} \(RSA1\)&#xa;  2048 (?:[0-9a-f]{2}:){15}[0-9a-f]{2} \(RSA\)"><table>/.test(cx)
+    && cx.includes('<table key="kex_algorithms">\n<elem>diffie-hellman-group-exchange-sha1</elem>\n<elem>diffie-hellman-group14-sha1</elem>\n</table>') && cx.includes('<elem>x509v3-ssh-rsa</elem>') && cx.includes('<elem key="type">rsa1</elem>'),
+    '2960-CX：SSH 1.99 所以 sshv1 說還支援 SSHv1、ssh-hostkey 有 RSA1；IOS 15.2 的 kex 只有 group-exchange-sha1 與 group14-sha1；sshv1 回傳 true 所以 XML 只有 output');
+  const cs = await run('l19', 'adm', '-p 22 --script ssh-hostkey --script-args ssh_hostkey=sha256 10.0.99.2'), cb = block(cs, 'ssh-hostkey');
+  ok(cb[2] === `|_  2048 ${hostKey(cs.s.devices.sw)} (RSA)` && /^\|   2048 SHA256:[A-Za-z0-9+/]{43} \(RSA1\)$/.test(cb[1]) && cb[1] !== cb[2].replace('|_ ', '| ').replace('(RSA)', '(RSA1)'),
+    'IOS 的 RSA 主機金鑰：SHA256 和 ssh 看到的一樣；RSA1 是同一把金鑰但指紋算的是 n‖e，所以不一樣');
+  const cli = (st, id, line) => { const S = iosSession(() => st.devices[id], () => st), o = []; iosRun({ state: st, showTrace() {}, refreshLive() {} }, id, S, line, (y) => o.push(y)); return o.join('\n'); };
+  const sw = cli(cs.s, 'sw', 'show ip ssh'), rt = await run('l75', 'pc', '-p 22 --script ssh2-enum-algos 10.0.10.1'), rs = cli(rt.s, 'rt', 'show ip ssh');
+  ok(/^Hostkey Algorithms:x509v3-ssh-rsa,ssh-rsa$/m.test(sw) && /^KEX Algorithms:diffie-hellman-group-exchange-sha1,diffie-hellman-group14-sha1$/m.test(sw) && /^Encryption Algorithms:aes128-ctr,aes192-ctr,aes256-ctr$/m.test(sw)
+    && /^Hostkey Algorithms:rsa-sha2-512,rsa-sha2-256,ssh-rsa$/m.test(rs) && /^MAC Algorithms:hmac-sha2-256-etm@openssh\.com,hmac-sha2-512-etm@openssh\.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1$/m.test(rs)
+    && has(block(rt, 'ssh2-enum-algos'), /^\|       curve25519-sha256$/) && rs.indexOf('KEX Algorithms:') > rs.indexOf('MAC Algorithms:') && rs.indexOf('MAC Algorithms:') < rs.indexOf('Authentication timeout'),
+    'show ip ssh 列出 Encryption／MAC／KEX Algorithms，和 nmap 的 ssh2-enum-algos 看到的是同一份（IOS 15.2 與 IOS XE 17 不一樣）');
+  const dp = await run('l75', 'pc', '-p 22 -n --script ssh-hostkey 10.0.10.1 10.0.50.1'), pi = dp.indexOf('Post-scan script results:');
+  ok(pi > 0 && dp[pi + 1] === '| ssh-hostkey: Possible duplicate hosts' && dp.slice(pi + 2, pi + 8).filter((l) => new RegExp(`^\\| Key 2048 ${MD5} \\(RSA1?\\) used by:$`).test(l)).length === 2
+    && dp.slice(pi + 2, pi + 8).filter((l) => l === '|   10.0.10.1').length === 2 && dp.slice(pi + 2, pi + 8).includes('|_  10.0.50.1'),
+    'ssh-hostkey 的 postrule：同一台路由器的兩個位址用同一把金鑰 → Post-scan 的 Possible duplicate hosts（位址照 IP 排）');
+
+  const x17 = await run('l26', 'pc-a', '-sV -p 22 --script ssh2-enum-algos,sshv1 10.0.99.1', (st) => { st.devices.core.fw = { ...(st.devices.core.fw || {}), ver: '17.12.4' }; });
+  const x9 = await run('l26', 'pc-a', '-sV -p 22 --script ssh2-enum-algos,sshv1 10.0.99.1'), xs = cli(x17.s, 'core', 'show ip ssh');
+  ok(has(x17, /^22\/tcp open  ssh     Cisco SSH 1\.25 \(protocol 2\.0\)$/) && !has(x17, /sshv1/) && !has(x17, /diffie-hellman-group14-sha1$/) && !has(x17, /^\|       hmac-sha1$/) && has(x17, /^\|   kex_algorithms: \(7\)$/)
+    && /^SSH Enabled - version 2\.0$/m.test(xs) && !/hmac-sha1\b/.test(xs.split('\n').find((l) => l.startsWith('MAC Algorithms:')))
+    && has(x9, /\(protocol 1\.99\)$/) && has(x9, /^\|_sshv1: Server supports SSHv1$/) && has(x9, /^\|       diffie-hellman-group14-sha1$/),
+    'IOS XE 17.10 以後：SSH 1.99 拿掉了（banner 是 2.0、sshv1 沒有結果、show ip ssh 是 version 2.0），預設的演算法也少了 group14-sha1 與 hmac-sha1；17.9 照舊');
+
+  // ── FortiGate（FortiOS 7.4 的預設：MAC 只有 SHA-2） ──
+  const f = await run('l09', 'pc-1', '-p 22 -d2 --script ssh-hostkey,ssh2-enum-algos 192.168.1.1');
+  ok(!has(f, /^\| ssh-hostkey/) && has(f, /Hostkey type 'ssh-dss' not supported by server\.$/) && has(f, /^\|   encryption_algorithms: \(2\)$/) && has(f, /^\|       aes256-gcm@openssh\.com$/) && has(f, /^\|       ecdsa-sha2-nistp521$/),
+    'FortiGate：nmap 的 KEXINIT 只有 hmac-md5／sha1／ripemd160，FortiOS 7.4 預設只收 SHA-2 → 協商失敗，ssh-hostkey 什麼都拿不到；ssh2-enum-algos 只看伺服器的 KEXINIT，照樣列得出來');
+  const kh = await run('l123', 'pc1', '-p 22 --script ssh-hostkey --script-args ssh-hostkey.known-hosts 192.168.20.10');
+  ok(has(kh, /^H:.*known-hosts/) && block(kh, 'ssh-hostkey').length === 3, 'ssh-hostkey.known-hosts（和 known_hosts 檔比對）還沒有做：照樣印指紋，最後提示一行');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

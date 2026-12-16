@@ -14,6 +14,8 @@ import { fmtIp } from '../engine/ip.js';
 import { be32, u32 } from '../engine/oncrpc.js';
 import { NSE_DB } from './nse-db.js';
 import { NSE_SCRIPTS_DIR, runlevelsOf, argValue } from './nse-select.js';
+import { nmapKexinit, sshPacket, parseKexinit, getU32 as sshU32, mpint as sshMpint } from './ssh-wire.js';
+import { fpMd5Hex, fpSha256, fpSha1Hex } from '../engine/sshkeys.js';
 
 export { NSE_SCRIPTS_DIR };
 /** script.db 裡 categories 有 version 的（照檔案裡的順序；-sV 一定會載入） */
@@ -130,8 +132,13 @@ export function fpStrings(blob, n) {
 }
 
 // ───────────────────────── 輸出的格式 ─────────────────────────
+/** 有 __tostring 的 Lua table：format_table 直接用 str（不再縮排），XML 照 tab（欄位）輸出 */
+export class Tostr {
+  constructor(tab, str) { this.tab = tab; this.str = str; }
+}
 /** format_table：表格（陣列或 Map）縮排成多行 */
 export function fmtTable(v, ind = '  ') {
+  if (v instanceof Tostr) return v.str;
   if (v == null || typeof v !== 'object') return String(v);
   let s = '';
   if (Array.isArray(v)) for (const x of v) s += '\n' + ind + fmtTable(x, ind + '  ');
@@ -413,6 +420,126 @@ const rpcRow = (prog, vers, port, proto) => `${String(prog).padEnd(7)} ${vers.jo
 
 // ───────────────────────── 腳本 ─────────────────────────
 // rule(H, P, S) → 要不要跑；action(A, H, P) 是產生器（yield* A 的網路函式），回傳 { tab?, str? } 或 undefined（沒有輸出）
+// ───────────────────────── SSH（nselib/ssh1.lua、ssh2.lua） ─────────────────────────
+/** shortport.ssh：22、2222、55554、22222、2382、830 或服務是 ssh / netconf-ssh */
+const SSH_PORTS = [22, 2222, 55554, 22222, 2382, 830];
+const shortSsh = (H, P) => P.protocol === 'tcp' && okState(P) && (SSH_PORTS.includes(P.number) || ['ssh', 'netconf-ssh'].includes(P.ver.name));
+/** ssh2.lua 的 check_packet_length（整個封包），ssh1.lua 的（SSH 1：padding 湊到 8 的倍數） */
+const ssh2Len = (b) => (b.length < 4 ? null : sshU32(b, 0) + 4 > b.length ? null : sshU32(b, 0) + 4);
+const ssh1Len = (b) => { if (b.length < 4) return null; const n = sshU32(b, 0), t = 4 + n + 8 - (n % 8); return t > b.length ? null : t; };
+/** transport.payload：長度對不上是 null */
+const sshPayload = (pk) => { const len = sshU32(pk, 0), pad = pk.charCodeAt(4); return len !== pk.length - 4 ? null : pk.slice(5, 5 + len - pad - 1); };
+const hexOf = (s) => [...s].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+const bnTobin = (s) => s.replace(/^\0+/, '');
+const bnDec = (s) => (bnTobin(s) ? BigInt('0x' + hexOf(bnTobin(s))).toString() : '0');
+const bnBits = (s) => { const b = bnTobin(s); return b ? (b.length - 1) * 8 + b.charCodeAt(0).toString(2).length : 0; };
+/** 主機金鑰的摘要：MD5（16 個位元組）、SHA256（base64，去掉 =）、SHA-1（20 個位元組）—— engine/sshkeys.js 的同一套，和 ssh、ssh-keygen 看到的一樣 */
+const keyMd5 = (raw) => fpMd5Hex(btoa(raw)).toLowerCase();
+const keySha256 = (raw) => fpSha256(btoa(raw)).slice(7);
+/** ssh1.fetch_host_key：送 SSH-1.5 的版本字串，收 SSH_SMSG_PUBLIC_KEY 的主機金鑰（只有 SSH 1 的伺服器會給） */
+function* sshFetch1(A) {
+  const k = yield* A.sock();
+  if (!k) return null;
+  let r = yield* A.recvLines(k, 1);
+  if (!r.ok) { A.close(k); return null; }
+  A.send(k, 'SSH-1.5-Nmap-SSH1-Hostkey\r\n');
+  r = yield* A.recvBuf(k, ssh1Len);
+  A.close(k);
+  if (!r.ok) return null;
+  const d = r.data, len = sshU32(d, 0), pad = 8 - (len % 8);
+  if (pad + len + 4 !== d.length) return null;
+  let q = 4 + pad;
+  if (d.charCodeAt(q) !== 2) return null;
+  q += 1 + 8 + 4;
+  const mp = () => { const bits = (d.charCodeAt(q) << 8) | d.charCodeAt(q + 1), v = d.slice(q + 2, q + 2 + Math.ceil(bits / 8)); q += 2 + Math.ceil(bits / 8); return v; };
+  mp(); mp();
+  const bits = sshU32(d, q); q += 4;
+  const e = mp(), n = mp(), fp = bnTobin(n) + bnTobin(e);
+  return { type: 'rsa1', alg: 'RSA1', bits, fp, key: `${bnDec(e)} ${bnDec(n)}`, full: `${bits} ${bnDec(e)} ${bnDec(n)}` };
+}
+const NMAP_HOSTKEY_KEX = 'diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group14-sha256,diffie-hellman-group16-sha512,diffie-hellman-group-exchange-sha1,diffie-hellman-group-exchange-sha256';
+/**
+ * ssh2.fetch_host_key：只提出這一種主機金鑰的 KEXINIT；伺服器的清單裡沒有就算了（socket 沒關，等垃圾回收）。
+ * 金鑰交換照伺服器的清單挑 group1 → group14 → group16 → group-exchange（ssh2.lua 看的是伺服器的清單，不是協商的結果）
+ */
+function* sshFetch2(A, keyType) {
+  const k = yield* A.sock();
+  if (!k) return null;
+  let r = yield* A.recvLines(k, 1);
+  if (!r.ok) { A.close(k); return null; }
+  A.send(k, 'SSH-2.0-Nmap-SSH2-Hostkey\r\n');
+  A.send(k, nmapKexinit({ hk: keyType, kex: NMAP_HOSTKEY_KEX }, A.rbytes));
+  r = yield* A.recvBuf(k, ssh2Len);
+  if (!r.ok) { A.close(k); return null; }
+  const ki = parseKexinit(sshPayload(r.data)) || {};
+  if (!String(ki.server_host_key_algorithms ?? 'nil').includes(keyType)) { A.debug(2, `Hostkey type '${keyType}' not supported by server.`); A.keep(k); return null; }
+  const kex = String(ki.kex_algorithms);
+  let size = 0, gex = false;
+  if (kex.includes('diffie-hellman-group1-')) size = 128;
+  else if (kex.includes('diffie-hellman-group14-')) size = 256;
+  else if (kex.includes('diffie-hellman-group16-')) size = 512;
+  else if (kex.includes('diffie-hellman-group-exchange-')) {
+    // SSH_MSG_KEX_DH_GEX_REQUEST：min 1024、n 1024、max 8192
+    A.send(k, sshPacket(String.fromCharCode(34) + '\0\0\x04\0' + '\0\0\x04\0' + '\0\0\x20\0', A.rbytes(8)));
+    r = yield* A.recvBuf(k, ssh2Len);
+    if (!r.ok) { A.close(k); return null; }
+    const g = sshPayload(r.data);
+    if (!g || g.charCodeAt(0) !== 31) { A.close(k); return null; }
+    size = sshU32(g, 1); gex = true;
+  } else { A.debug(2, 'No shared KEX methods supported by server'); A.keep(k); return null; }
+  // e = g^x mod p（x 是 q 位元的亂數）
+  const e = String.fromCharCode(A.random(254)) + A.rbytes(size - 1);
+  A.send(k, sshPacket(String.fromCharCode(gex ? 32 : 30) + sshMpint(e), A.rbytes(8)));
+  r = yield* A.recvBuf(k, ssh2Len);
+  if (!r.ok) { A.close(k); return null; }
+  const rep = sshPayload(r.data) || '';
+  if (rep.charCodeAt(0) !== (gex ? 33 : 31)) { A.close(k); return null; }
+  const klen = sshU32(rep, 1), raw = rep.slice(5, 5 + klen);
+  const field = (n) => { let q = 0, v = ''; for (let i = 0; i <= n; i++) { const l = sshU32(raw, q); v = raw.slice(q + 4, q + 4 + l); q += 4 + l; } return v; };
+  let alg = null, bits = null;
+  if (keyType === 'ssh-dss') { alg = 'DSA'; bits = bnBits(field(1)); }
+  else if (keyType === 'ssh-rsa') { alg = 'RSA'; bits = bnBits(field(2)); }
+  else if (/^ecdsa-sha2-nistp/.test(keyType)) { alg = 'ECDSA'; bits = keyType.slice(-3); }
+  else if (keyType === 'ssh-ed25519') { alg = 'ED25519'; bits = '256'; }
+  A.close(k);
+  return { type: keyType, alg, bits, fp: raw, key: btoa(raw), full: `${keyType} ${btoa(raw)}` };
+}
+/** ssh1.fingerprint_hex / fingerprint_base64 / fingerprint_bubblebabble / fingerprint_visual */
+const fpHex = (key) => `${key.bits} ${keyMd5(key.fp).match(/../g).join(':')} (${key.alg})`;
+const fpB64 = (key) => `${key.bits} SHA256:${keySha256(key.fp)} (${key.alg})`;
+function fpBubble(key) {
+  const fp = fpSha1Hex(btoa(key.fp)).match(/../g).map((h) => parseInt(h, 16)), V = 'aeiouy', K = 'bcdfghklmnprstvzx';
+  let s = 'x', seed = 1;
+  for (let i = 0; i < fp.length + 2; i += 2) {
+    if (i < fp.length - 1 || (fp.length / 2) % 2 !== 0) {
+      const a = fp[i];
+      s += V[(((a >> 6) & 3) + seed) % 6] + K[(a >> 2) & 15] + V[((a & 3) + Math.floor(seed / 6)) % 6];
+      if (i < fp.length - 1) { const b = fp[i + 1]; s += K[(b >> 4) & 15] + '-' + K[b & 15]; seed = (seed * 5 + a * 7 + b) % 36; }
+    } else s += V[seed % 6] + K[16] + V[Math.floor(seed / 6)];
+  }
+  return `${key.bits} ${s}x (${key.alg})`;
+}
+function fpVisual(key) {
+  const fp = keyMd5(key.fp).match(/../g).map((h) => parseInt(h, 16)), X = 17, Y = 9, ch = ' .o+=*BOX@%&#/^SE';
+  const f = Array.from({ length: X }, () => new Array(Y).fill(0));
+  let x = 8, y = 4;
+  f[x][y] = ch.length - 2;
+  for (let input of fp) {
+    for (let j = 0; j < 4; j++) {
+      x += input & 1 ? 1 : -1; y += input & 2 ? 1 : -1;
+      x = Math.min(Math.max(x, 0), X - 1); y = Math.min(Math.max(y, 0), Y - 1);
+      if (f[x][y] < ch.length - 3) f[x][y]++;
+      input >>= 2;
+    }
+  }
+  f[x][y] = ch.length - 1;
+  let s = `\n+--[${String(key.alg).padStart(4)} ${String(key.bits).padStart(4)}]----+\n`;
+  for (let j = 0; j < Y; j++) { s += '|'; for (let i = 0; i < X; i++) s += ch[f[i][j]]; s += '|\n'; }
+  return s + '+-----------------+\n';
+}
+/** ipOps.compare_ip(a, "lt", b) */
+const ipNum = (s) => s.split('.').reduce((a, b) => a * 256 + +b, 0);
+
 const SCRIPTS = {
   // address-info：IPv6 位址裡藏的資訊（EUI-64 的 MAC、6to4、Teredo…）；IPv4 的 do_ipv4 是空的（intentionally empty）
   'address-info': {
@@ -431,6 +558,106 @@ const SCRIPTS = {
     hostrule: () => false,
     // eslint-disable-next-line require-yield
     *action() { return undefined; },
+  },
+  // ssh-hostkey：SSH 1 一次、SSH 2 每一種主機金鑰各一次（ssh-dss、ssh-rsa、ECDSA 三種、ED25519），每次一條新的連線；
+  // 結果記在 nmap.registry.sshhostkey，postrule 找出用同一把金鑰的主機（同一台設備的好幾個位址）
+  'ssh-hostkey': {
+    rule: (H, P) => shortSsh(H, P),
+    postrule: (H, P, S) => !!(S.registry && S.registry.sshhostkey),
+    *action(A, H, P) {
+      if (A.type === 'postrule') {
+        const hostkeys = new Map(), revmap = new Map();
+        for (const ip of A.pairs(Object.keys(A.registry.sshhostkey))) {
+          for (const key of A.registry.sshhostkey[ip]) {
+            const fp = fpHex(key);
+            if (!hostkeys.has(fp)) { hostkeys.set(fp, []); revmap.set(fp, { fingerprint: keyMd5(key.fp).match(/../g).join(':'), type: key.type, bits: key.bits }); }
+            if (!hostkeys.get(fp).includes(ip)) hostkeys.get(fp).push(ip);
+          }
+        }
+        const out = [], tab = [];
+        for (const fp of A.pairs([...hostkeys.keys()])) {
+          const hosts = hostkeys.get(fp);
+          if (hosts.length < 2) continue;
+          hosts.sort((a, b) => ipNum(a) - ipNum(b));
+          out.push([`Key ${fp} used by:`, ...hosts].join('\n  '));
+          tab.push({ key: revmap.get(fp), hosts: [...hosts] });
+        }
+        return out.length ? { tab, str: 'Possible duplicate hosts\n' + out.join('\n') } : undefined;
+      }
+      // 沒有 -sV（或 -sV 不覺得是 ssh）：先 comm.opencon 看第一行是不是 SSH 開頭（這條連線也沒關）
+      if ((P.ver.conf || 0) < 8 || P.ver.name !== 'ssh') {
+        const k = yield* A.sock(Math.min(8000, Math.max(1000, H.toSec * (8000 + 6000) / 7)));
+        let banner = 'Failed to connect';
+        if (k) { k.tmo = 6000 + Math.min(8000, Math.max(1000, H.toSec * (8000 + 6000) / 7)); const x = yield { op: 'recv', sock: k }; banner = x.ok ? x.data : 'receive failed'; if (x.ok) A.keep(k); else A.close(k); }
+        if (!/^SSH/.test(banner)) { A.debug(1, 'Service does not appear to be SSH: quitting.'); return undefined; }
+      }
+      const fmt = String(A.rawArg('ssh_hostkey') ?? 'md5'), BITS = { md5: 1, hex: 1, sha256: 2, bubble: 4, visual: 8, full: 16, all: 0xffff };
+      let mask = 0;
+      for (const w of fmt.match(/[A-Za-z0-9]+/g) || []) mask |= BITS[w] || 0;
+      const keys = [];
+      const k1 = yield* sshFetch1(A);
+      if (k1) keys.push(k1);
+      for (const t of ['ssh-dss', 'ssh-rsa', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-ed25519']) { const k = yield* sshFetch2(A, t); if (k) keys.push(k); }
+      if (!keys.length) return undefined;
+      const reg = (A.registry.sshhostkey ||= {});
+      const tab = [];
+      for (const key of keys) {
+        (reg[H.ip] ||= []).push(key);
+        const lines = [];
+        if (mask & 1) lines.push(fpHex(key));
+        if (mask & 2) lines.push(fpB64(key));
+        if (mask & 4) lines.push(fpBubble(key));
+        if (mask & 8) lines.push(fpVisual(key));
+        if (A.verbose > 1 || mask & 16) lines.push(key.full);
+        tab.push(new Tostr({ fingerprint: keyMd5(key.fp), type: key.type, bits: key.bits, key: key.key }, lines.join('\n')));
+      }
+      if (A.arg('known-hosts') != null) A.hint('ssh-hostkey 的 known-hosts 參數（和 known_hosts 檔比對）還沒有做');
+      return { tab };
+    },
+  },
+  // sshv1：送 SSH-1.5 的版本字串，回來的是 SSH 1 的封包（padding 是 0、型別 2）就是還接受 SSH 1
+  sshv1: {
+    rule: (H, P) => shortSsh(H, P),
+    *action(A) {
+      const k = yield* A.sock();
+      if (!k) return undefined;
+      let r = yield* A.recvLines(k, 1);
+      if (!r.ok || !/^SSH-[\s\S]+\n$/.test(r.data)) { A.close(k); return undefined; }
+      A.send(k, 'SSH-1.5-NmapNSE_1.0\n');
+      r = yield* A.recvBytes(k, 13);
+      // eslint-disable-next-line no-control-regex
+      if (!r.ok || !/^[\s\S]{4}\0+\x02/.test(r.data)) { A.close(k); return undefined; }
+      A.close(k);
+      return { str: 'Server supports SSHv1' };
+    },
+  },
+  // ssh2-enum-algos：送預設的 KEXINIT（diffie-hellman-group1-sha1、ssh-dss…），只看伺服器的 KEXINIT；兩個方向一樣的合成一欄
+  'ssh2-enum-algos': {
+    rule: (H, P) => shortSsh(H, P),
+    *action(A) {
+      const k = yield* A.sock();
+      if (!k) return undefined;
+      A.send(k, 'SSH-2.0-Nmap_SSH2_Enum_Algos\r\n');
+      let r = yield* A.recvBuf(k, (b) => { const i = b.indexOf('\n'); return i < 0 ? null : i + 1; });
+      if (!r.ok) { A.close(k); return undefined; }
+      A.send(k, nmapKexinit({}, A.rbytes));
+      r = yield* A.recvBuf(k, ssh2Len);
+      A.close(k);
+      if (!r.ok) return undefined;
+      const p = parseKexinit(sshPayload(r.data));
+      if (!p) return undefined;
+      const lists = ['kex_algorithms', 'server_host_key_algorithms'];
+      for (const t of ['encryption_algorithms', 'mac_algorithms', 'compression_algorithms']) {
+        const c2s = p[t + '_client_to_server'], s2c = p[t + '_server_to_client'];
+        if (c2s === s2c) { p[t] = c2s; lists.push(t); } else lists.push(t + '_client_to_server', t + '_server_to_client');
+      }
+      const out = new Map();
+      for (const l of lists) {
+        const a = p[l].length ? p[l].split(',') : [];
+        out.set(l, new Tostr(a, A.verbose > 0 ? `(${a.length})\n      ${a.join('\n      ')}` : `(${a.length})`));
+      }
+      return { tab: out };
+    },
   },
   'fingerprint-strings': {
     rule: (H, P) => !!P.ver.fp,
@@ -757,7 +984,6 @@ const starttls = (P) => P.protocol !== 'udp' && P.ver.tunnel !== 'ssl' && (START
 const sslProbe = (H, P, S) => shortSsl(P) || ((P.protocol === 'tcp' || P.protocol === 'sctp') && (P.ver.conf || 0) <= 3 && !S.excluded(P.number, P.protocol));
 /** hadoop 那幾個：自己的埠或服務，或「像 HTTP 的服務卻不在常見的 HTTP 埠」 */
 const httpOdd = (port, svc) => (H, P) => pos([port], [svc])(H, P) || (P.protocol === 'tcp' && OF.includes(P.state) && HTTP_SVCS.includes(P.ver.name) && !HTTP_PORTS.includes(P.number));
-const SSH = pos([22, 2222, 55554, 22222, 2382, 830], ['ssh', 'netconf-ssh']);
 const SNMP = pos([161], ['snmp'], ['udp']);
 const HTTP = (H, P) => shortHttp(P);
 const MISSING_PORT = {
@@ -798,7 +1024,7 @@ const MISSING_PORT = {
   'snmp-hh3c-logins': SNMP, 'snmp-interfaces': SNMP, 'snmp-netstat': SNMP, 'snmp-processes': SNMP, 'snmp-sysdescr': SNMP,
   'snmp-win32-services': SNMP, 'snmp-win32-shares': SNMP, 'snmp-win32-software': SNMP, 'snmp-win32-users': SNMP,
   'socks-auth-info': pos([1080, 9050], ['socks', 'socks5', 'tor-socks']), 'socks-open-proxy': pos([1080, 9050], ['socks', 'socks4', 'socks5', 'tor-socks']),
-  'ssh-hostkey': SSH, sshv1: SSH,
+
   'ssl-cert': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'ssl-date': (H, P, S) => sslProbe(H, P, S) || starttls(P), sslv2: (H, P, S) => sslProbe(H, P, S) || starttls(P),
   'tls-alpn': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'tls-nextprotoneg': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'ssl-known-key': sslProbe,
   'telnet-ntlm-info': pos([23], ['telnet']), 'ubiquiti-discovery': pos([10001], ['ubiquiti-discovery'], ['udp']), 'upnp-info': pnum([1900], ['udp']),
@@ -1386,6 +1612,44 @@ export function* nseScan(S) {
       debug: (lv, msg) => { if (S.debugging >= lv) S.out(now, `NSE: [${S.debugging >= 2 ? th.info : th.id}${H ? ' ' + H.ip + (P ? ':' + P.number : '') : ''}] ${msg}`); },
       // stdnse.get_script_args（--script-args）
       arg: (name) => argValue(S.args, name.includes('.') ? name : `${th.id}.${name}`),
+      // nmap.registry.args 的一個鍵（不是 get_script_args）
+      rawArg: (name) => (S.args ? S.args.keys.get(name) : undefined),
+      // nmap.registry（整次執行共用：Pre-scanning、每一組主機、Post-scanning）
+      registry: (S.registry ||= {}), type: th.type, rbytes: (n) => Array.from({ length: n }, () => String.fromCharCode(Math.floor(rnd() * 256))).join(''),
+      // nmap.new_socket() 與 connect（預設 30 秒）：失敗是 null
+      *sock(tmo = 30000) {
+        const k = newSock(H, P);
+        k.tmo = tmo;
+        const r = yield { op: 'connect', sock: k, ssl: false, tmo };
+        return r.ok ? k : null;
+      },
+      // socket:receive_lines(n)：讀到有 n 個換行（回傳讀到的全部）
+      *recvLines(k, n = 1) {
+        let d = '';
+        for (;;) {
+          const x = yield { op: 'recv', sock: k };
+          if (!x.ok) return d ? { ok: true, data: d } : { ok: false, err: x.err };
+          d += x.data;
+          if ((d.match(/\n/g) || []).length >= n) return { ok: true, data: d };
+        }
+      },
+      // socket:receive_bytes(n)
+      *recvBytes(k, n) { const x = yield { op: 'recv', sock: k, min: n }; return x; },
+      // socket:receive_buf(函式, true)：函式說到哪裡結束；後面多的留在這個 socket 的緩衝區
+      *recvBuf(k, fn) {
+        k.rest ||= '';
+        for (;;) {
+          const e = fn(k.rest);
+          if (e != null) { const d = k.rest.slice(0, e); k.rest = k.rest.slice(e); return { ok: true, data: d }; }
+          const x = yield { op: 'recv', sock: k };
+          if (!x.ok) return { ok: false, err: x.err };
+          k.rest += x.data;
+        }
+      },
+      // 腳本沒有關掉的 socket：Lua 的垃圾回收收掉的時候才關（這裡是執行緒結束的時候）
+      keep: (k) => { if (k) (owner.socks ||= []).push(k); },
+      // 遊戲裡還沒做的參數：終端機最後印一行提示
+      hint: (t) => (S.hints ||= new Set()).add(t),
     };
     return A;
   }

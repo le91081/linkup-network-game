@@ -17,6 +17,10 @@ export const isCiscoOs = (d) => !d.locked && CATALOG[d.model] && CATALOG[d.model
 // ───────────────────────── 映像檔 ─────────────────────────
 
 export const PLATFORM = { c2960: 'c2960cx', c2960p: 'c2960cx', isr4321: 'isr4300', isr4331: 'isr4300', c9300: 'cat9k', c9300u: 'cat9k', n93180: 'n9k', n9332: 'n9k', n9364: 'n9k', n9332d: 'n9k', fg60f: 'FGT_60F', fg100f: 'FGT_100F' };
+/** IOS XE 17.10 起不再支援 SSH 1.99（只剩 2.0）：fw.ver 是 17.10 以後的版本 */
+export const xe1710 = (ver) => { const m = /^(\d+)\.(\d+)/.exec(String(ver || '')); return !!m && (+m[1] > 17 || (+m[1] === 17 && +m[2] >= 10)); };
+/** Cisco 的 SSH 版本：ip ssh version 2 沒設是 1.99（SSH 1 與 2 都收）；2960-CX 是 IOS 15.2，IOS XE 17.10 以後一定是 2.0 */
+export const iosSshVer = (d) => ((d.mgmt || {}).sshVer === 2 || (PLATFORM[d.model] !== 'c2960cx' && xe1710((d.fw || {}).ver)) ? '2.0' : '1.99');
 export const PLATFORM_NAME = { c2960cx: 'Catalyst 2960-CX', isr4300: 'ISR 4300', isr4400: 'ISR 4400', cat9k: 'Catalyst 9300', n9k: 'Nexus 9000', FGT_60F: 'FortiGate 60F', FGT_100F: 'FortiGate 100F' };
 
 function hex(s, n) {

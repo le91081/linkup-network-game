@@ -9,7 +9,7 @@ import { udpServe, dtlsRecords, dtlsClientHello, dtlsClientFlight } from '../eng
 import { rttSamples } from '../engine/latency.js';
 import { exactDone } from '../engine/wire.js';
 import { isOwn, srcFor, icmpLimiter } from '../engine/nmapscan.js';
-import { sockMark } from '../engine/socks.js';
+import { sockMark, sockSshDie } from '../engine/socks.js';
 import { srvAt, tlsShake, tlsWrap, TLS_CLOSE } from './nmap-srv.js';
 
 /** 一個 TCP 區段最多裝多少（MSS 1460 減掉時間戳記選項的 12 個位元組） */
@@ -36,6 +36,7 @@ export function makeNet(connect, wire, modelFor) {
           if (e.close === 'rst') { c.reset = true; io().push(c.iod, { err: 'ECONNRESET' }); return; }
           if (c.tls) wire.push(c, TLS_CLOSE(`${c.seed}:z`), T); // SSL_shutdown：先送 close_notify
           c.peerFin = T;
+          if (wire.fin) wire.fin(c, T);
           io().push(c.iod, { eof: true });
         });
       }
@@ -251,11 +252,18 @@ export function gameNet(st, devId, msAt) {
         w.sr += d.length;
       }
     },
+    // 伺服器先關（送 FIN）的那一刻：sshd 是自己結束的（主版本不對、協商失敗），log 在這時候寫
+    fin(c, T) {
+      const s = st(), w = c.w;
+      if (!w || c.key !== 'sshd' || !c.sess || !c.sess.kexEv) return;
+      exact(s, devId, T - c.rtt, () => sockSshDie(s, w.cid, c.sess.kexEv), c.rtt);
+    },
     close(c, t, { peerFin, rst }) {
       const s = st(), w = c.w;
       if (!w) return;
       // sshd（Ubuntu 24.04 的 OpenSSH 9.6）：用戶端還沒送自己的版本字串就關了，或送來的第一行不是 SSH- 開頭（engine/journal.js）
-      if (c.key === 'sshd') sockMark(s, w.cid, { kex: !c.sent ? { closed: true } : /^SSH-/.test(c.sent) ? null : { bad: c.sent.split(/\r?\n/)[0] } });
+      // 主版本不對、演算法協商失敗（ui/ssh-wire.js）也是
+      if (c.key === 'sshd') sockMark(s, w.cid, { kex: c.sess && c.sess.kexEv ? c.sess.kexEv : !c.sent ? { closed: true } : /^SSH-/.test(c.sent) ? null : { bad: c.sent.split(/\r?\n/)[0] } });
       const ends = { from: devId, to: w.to, src: w.src, sport: w.sport, dst: w.dst, dport: w.dport, sent: w.cs, got: w.sr };
       if (rst) { exact(s, devId, t, () => closeFlow(s, w.cid), c.rtt); return; }
       if (peerFin != null) exact(s, devId, peerFin - c.rtt, () => closeFlow(s, w.cid, { ...ends, peerFirst: true, back: w.back }), c.rtt);

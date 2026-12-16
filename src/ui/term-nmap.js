@@ -18,7 +18,7 @@ import { dnsPayload } from '../engine/pcap.js';
 import { svDb, serviceScan, deduction, fullVersion, serviceName, fpForXml, serviceInfo, PS as SVPS } from './nmap-sv.js';
 import { NSP } from '../engine/nmapprobes.js';
 import { gameNet } from './nmap-svnet.js';
-import { nseScan, unknownScripts, scriptStr, scriptLines, protectXml } from './nmap-nse.js';
+import { nseScan, unknownScripts, scriptStr, scriptLines, protectXml, Tostr } from './nmap-nse.js';
 import { chooseScripts, parseArgs, prettyArgs } from './nse-select.js';
 
 // nmap-service-probes（engine/nmapprobes.js）：第一次 -sV 的時候才編譯規則
@@ -2334,7 +2334,8 @@ async function scanAll(A) {
     for (const s of run) s.p.sd = deduction(s, S, tableName);
   };
   // ── NSE（ui/nmap-nse.js）：SCRIPT_PRE_SCAN、每組主機的 SCRIPT_SCAN、SCRIPT_POST_SCAN ──
-  const nseMissing = [];
+  // nmap.registry 整次執行共用；腳本的參數還沒做的提示
+  const nseMissing = [], nseRegistry = {}, nseHints = new Set();
   const scriptScan = async (group, phase = 'scan') => {
     const order = { tcp: 0, udp: 1, sctp: 2 };
     const hosts = [];
@@ -2354,7 +2355,7 @@ async function scanAll(A) {
     let sp = null;
     const S = {
       net: gameNet(st, devId, ctx.msAt), start: now, intensity: o.versionIntensity, verbose: o.verbose, debugging: o.debugging, hosts, phase,
-      scripts: nse.scripts, args: nse.args,
+      scripts: nse.scripts, args: nse.args, registry: nseRegistry,
       // nmap.is_privileged（--privileged 也算）；真的不是 root 綁不到保留埠（nsock 的 NSOCK ERROR 一定印）
       privileged: !!o.root, realRoot: !!ctx.root,
       nsockErr: (t, fn, msg) => err(`NSOCK ERROR [${(Math.floor((t - T0) * 1000 + 1e-6) / 1000).toFixed(4)}s] ${fn}(): ${msg}`),
@@ -2380,6 +2381,7 @@ async function scanAll(A) {
     const r = await drive(nseScan(S));
     now = Math.max(now, r.end);
     if (S.missing) nseMissing.push(...S.missing);
+    if (S.hints) for (const h of S.hints) nseHints.add(h);
     return S.results || [];
   };
   // ScriptResult::write_xml：<script id output>，有表格的話裡面是 <table key> / <elem key>（format_xml）。
@@ -2397,7 +2399,8 @@ async function scanAll(A) {
       X.end(); X.nl();
     };
     const fmt = (v) => {
-      if (v == null || typeof v !== 'object') X.raw(xmlEsc(protectXml(String(v))));
+      if (v instanceof Tostr) fmt(v.tab);
+      else if (v == null || typeof v !== 'object') X.raw(xmlEsc(protectXml(String(v))));
       else if (Array.isArray(v)) v.forEach((x) => elem(x));
       else if (v instanceof Map) for (const [k, x] of v) elem(x, k);
       else for (const k of luaOrder(Object.keys(v).filter((k) => v[k] != null))) elem(v[k], k);
@@ -2660,6 +2663,7 @@ async function scanAll(A) {
     for (const m of nseMissing) { if (!by.has(m.id)) by.set(m.id, []); const w = m.ip ? m.ip + (m.port ? ':' + m.port : '') : ''; if (w && !by.get(m.id).includes(w)) by.get(m.id).push(w); }
     ctx.hint(`這個模擬的 nmap 還沒有做這些 NSE 腳本，對得上的主機或埠沒有跑：${[...by].map(([id, w]) => (w.length ? `${id}（${w.slice(0, 3).join('、')}${w.length > 3 ? '…' : ''}）` : id)).join('、')}`);
   }
+  for (const h of nseHints) ctx.hint(h);
   if (now > (st().clock || 0)) await ctx.sleepUntil(now);
   return 0;
 }
