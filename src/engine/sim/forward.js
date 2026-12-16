@@ -857,7 +857,7 @@ export function forward(state, ctx, startId, pkt) {
     if (ttlDead) return ttlDrop();
     // Linux 主機自己送出的封包：查完路由之後過自己的 netfilter（OUTPUT、POSTROUTING）。被 DROP 的話，送出的程式馬上拿到 EPERM（Operation not permitted）；
     // 被 REJECT 的話，核心回 ICMP 錯誤（或 RST）給自己。線上什麼都看不到（tcpdump 抓不到）。
-    // 程式自己組好乙太網路訊框、從 packet socket 直接送的（nmap 以 root 在乙太網路上掃描）不經過 IP 層，netfilter 看不到
+    // 程式自己組好乙太網路訊框、從 packet socket 直接送的（nmap --send-eth、ARP ping）不經過 IP 層，netfilter 看不到
     if (!inIf && hasNf(dev) && !pkt.outer && !pkt.arpProbe && !pkt.rawEth) {
       const v = nfHook(state, dev, 'out', pkt, { out: route.iface ? route.iface.id : '' });
       if (v && v.v !== 'ACCEPT') {
@@ -1289,7 +1289,7 @@ export function forward(state, ctx, startId, pkt) {
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}), ...(pkt.ftpd ? { ftpd: pkt.ftpd } : {}),
           ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}),
           ...(pkt.nm ? { nm: pkt.nm } : {}), ...(pkt.rstOnly ? { rstOnly: true } : {}), ...(pkt.lone ? { lone: true } : {}), ...(pkt.icmp ? { icmp: pkt.icmp } : {}),
-          ...(pkt.ipid != null ? { ipid: pkt.ipid } : {}), ...(pkt.th ? { th: pkt.th } : {}), ...(pkt.ih ? { ih: pkt.ih } : {}), ...(pkt.uq ? { uq: pkt.uq } : {}), ...(one || {}),
+          ...(pkt.ipid != null ? { ipid: pkt.ipid } : {}), ...(pkt.tos != null ? { tos: pkt.tos } : {}), ...(pkt.th ? { th: pkt.th } : {}), ...(pkt.ih ? { ih: pkt.ih } : {}), ...(pkt.uq ? { uq: pkt.uq } : {}), ...(one || {}),
         }, leak);
       }
     });

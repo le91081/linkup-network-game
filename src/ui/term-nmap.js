@@ -9,8 +9,10 @@ import { parseIp6, fmtIp6 as fmtAddr6 } from '../engine/ip6.js';
 import { lookupRoute } from '../engine/sim.js';
 import { nmapProbe, osProbe, isOwn, srcFor, icmpLimiter, udpPayloads } from '../engine/nmapscan.js';
 import { loadOsDb, osScan, osOutput, probeFrame as osProbeFrame, replyFrame as osReplyFrame } from './nmap-os.js';
+import { routeState, traceRemote, traceDirect, traceOutput, ispHopMs } from './nmap-route.js';
+import { TH, kernelIpid } from '../engine/osstack.js';
 import { osOf } from '../engine/sim/core.js';
-import { ultraScan, newTo, basePorts } from '../engine/nmapengine.js';
+import { ultraScan, newTo, basePorts, adjustTo } from '../engine/nmapengine.js';
 import { hdrInfo, ipBytes, arpInfo, LOW, MEDIUM, HIGH } from '../engine/nmaptrace.js';
 import { dnsPayload } from '../engine/pcap.js';
 import { svDb, serviceScan, deduction, fullVersion, serviceName, fpForXml, serviceInfo, PS as SVPS } from './nmap-sv.js';
@@ -1235,7 +1237,6 @@ export async function nmapRun(argv, ctx) {
     if (o.sctpinit || o.sctpcookie) o.unsup.push('-sY / -sZ（SCTP）');
     if (o.bouncescan) o.unsup.push('-b（FTP bounce）');
     if (o.script) o.unsup.push('-sC / --script（NSE 腳本）');
-    if (o.traceroute) o.unsup.push('--traceroute');
     if (dl.decoys) o.unsup.push('-D（誘餌）');
     if (o.spoofsource) o.unsup.push('-S（假的來源位址）');
     if (o.fragscan) o.unsup.push('-f / --mtu（切成小片段）');
@@ -1557,7 +1558,7 @@ async function scanAll(A) {
     if (isOwn(d, h.ip)) { h.loop = true; h.ifname = 'lo'; h.src = (h.ip >>> 24) === 127 ? h.ip : h.ip; h.direct = true; return true; }
     const r = lookupRoute(d, h.ip);
     if (!r || r.null0 || !r.iface || !r.iface.rt || r.iface.rt.ip == null) { error(`setup_target: failed to determine route to ${nameIP(h)}`); return false; }
-    h.ifname = r.iface.id; h.src = r.iface.rt.ip >>> 0; h.direct = r.via == null; h.eth = !!r.iface.rt.mac;
+    h.ifname = r.iface.id; h.src = r.iface.rt.ip >>> 0; h.direct = r.via == null; h.eth = !!r.iface.rt.mac; h.srcMac = r.iface.rt.mac || null;
     return true;
   };
   const sameGroup = (a, b) => !(o.root && RawScan(o)) || (a.ifname === b.ifname && a.src === b.src && !!a.direct === !!b.direct && a.ip !== b.ip);
@@ -1636,8 +1637,9 @@ async function scanAll(A) {
     if (kind === 'syn' || kind === 'ack' || kind === 'udp') o2.sport = o.magicPort != null ? o.magicPort : base + tryno;
     // ICMP 的識別碼：每個探測一個亂數（1–65535，有些主機不回識別碼是 0 的 Echo）；序號 0
     if (kind === 'echo' || kind === 'timestamp') o2.sport = 1 + Math.floor(Math.random() * 65535);
-    // 乙太網路上 root 的 nmap 用 packet socket 送組好的訊框（--send-ip 或 lo 才走 raw IP socket，會過自己的 iptables OUTPUT）
-    if (raw && h.eth && !h.loop && o.sendpref !== 'ip') o2.rawEth = true;
+    // Linux 上的 nmap 預設用 raw IP socket 送（NmapOps::ValidateOptions：不是 Windows 就是 PACKET_SEND_IP_WEAK），會過自己的 iptables OUTPUT；
+    // --send-eth 才從 packet socket 送組好的乙太網路訊框（ARP ping 一定是訊框）
+    if (raw && h.eth && !h.loop && o.sendpref === 'eth') o2.rawEth = true;
     if (kind === 'udp') {
       // sendIPScanProbe：這個埠在 nmap-service-probes 裡有幾個 UDP 內容就送幾個（同一個來源埠、同一個 IP ID；沒有指定 --ttl 的話 TTL 每個封包各自隨機），沒有的送一個空的。
       // 回應照到達的順序：第一個（UDP 或 ICMP 錯誤）決定這個埠，其他的之後才讀到（不再比對）
@@ -1682,6 +1684,17 @@ async function scanAll(A) {
   };
 
   // ── 一個掃描階段（ultra_scan） ──
+  // begin_sniffer（scan_engine_raw.cc）的 BPF：ARP 看回覆裡的目標 MAC（有的系統把回覆送到廣播位址）；其他的是送給自己的 ICMP，加上掃描用的協定 ——
+  // 20 台以內列出每一台的位址（doIndividual）
+  const pcapFilter = (kind, hosts, probes) => {
+    if (kind === 'arp') { const m = String(hosts[0].srcMac || '').replace(/[^0-9a-f]/gi, '').toUpperCase().padStart(12, '0'); return `arp and arp[18:4] = 0x${m.slice(0, 8)} and arp[22:2] = 0x${m.slice(8, 12)}`; }
+    const ind = hosts.length <= 20, tcp = kind === 'syn' || kind === 'ack' || (kind === 'ping' && probes.some((p) => p.k === 'syn' || p.k === 'ack')), udp = kind === 'udp' || (kind === 'ping' && probes.some((p) => p.k === 'udp'));
+    let f = `dst host ${fmtIp(hosts[0].src >>> 0)} and (icmp or icmp6`, first = false;
+    if (ind) { f += ' or ('; first = true; }
+    for (const [on, nm] of [[tcp, 'tcp'], [udp, 'udp']]) { if (!on) continue; f += !first ? ' or ' : ind ? '(' : ''; f += nm; first = false; }
+    if (ind) { if (!first) f += ') and ('; f += hosts.map((h) => `src host ${h.ipS}`).join(' or '); if (!first) f += ')'; f += ')'; }
+    return f + ')';
+  };
   const runScan = async (kind, hosts, probesOf, onReply, onFinish, extra = {}) => {
     const name = SCAN_NAME[kind], start = now;
     const nprobes = hosts.length ? probesOf(hosts[0]).length : 0;
@@ -1689,6 +1702,8 @@ async function scanAll(A) {
     // UltraScanInfo 建好之後（Initiating … 已經印了）：raw 的 UDP 掃描先載入 UDP 的內容（init_payloads）
     if (extra.init) extra.init();
     if (o.verbose) out(`Scanning ${hosts.length === 1 ? nameIP(hosts[0]) : `${hosts.length} hosts`} [${nprobes} port${nprobes === 1 ? '' : 's'}${hosts.length > 1 ? '/host' : ''}]`);
+    // begin_sniffer：raw 的掃描（connect() 不用）開 pcap，-d 印過濾條件
+    if (o.debugging && hosts.length && kind !== 'connect' && !(kind === 'ping' && !o.root)) plain(`Packet capture filter (device ${hosts[0].ifname}): ${pcapFilter(kind, hosts, probesOf(hosts[0]))}`);
     const base = nextBase();
     let sends = 0, timedOutHosts = 0;
     const U = {
@@ -2349,9 +2364,10 @@ async function scanAll(A) {
       verbose: o.verbose, debugging: o.debugging, magic: osMagic, magicSet: o.magicPort != null, version: NMAP_VERSION, platform: 'x86_64-pc-linux-gnu',
       out, plain, err, noxlt: (s) => LG.lw(LOG_NORMAL | LOG_SKID | LOG_NOXLT | LOG_STDOUT, s), epoch: (t) => ctx.msAt(t) / 1000, when: osWhen,
       timedOut: (hs, t) => timedOutAt(hs.h, t), clockStart: (hs, t) => clk.start(hs.h, t), clockStop: (hs, t) => clk.stop(hs.h, t),
+      sniffer: `Packet capture filter (device ${group[0].ifname}): dst host ${fmtIp(group[0].src >>> 0)} and (icmp or ${hosts.length <= 20 ? `(tcp and (${hosts.map((x) => `src host ${x.ipS}`).join(' or ')})))` : 'tcp)'}`,
       send: (hs, q, t) => {
         const d = dev(), h = hs.h, fr = osProbeFrame(q, hs.src, hs.ip), len = fr.len - 14;
-        const r = osProbe(st(), devId, hs.ip, q, { t, user: ctx.user, ...(q.proto === 'udp' ? { icmpGate: icmpLimiter(st(), srcFor(d, hs.ip)) } : {}), ...(h.eth && !h.loop && o.sendpref !== 'ip' ? { rawEth: true } : {}) });
+        const r = osProbe(st(), devId, hs.ip, q, { t, user: ctx.user, ...(q.proto === 'udp' ? { icmpGate: icmpLimiter(st(), srcFor(d, hs.ip)) } : {}), ...(h.eth && !h.loop && o.sendpref === 'eth' ? { rawEth: true } : {}) });
         if (r.got === 'eperm') {
           if (++sendErrors <= 10 || o.debugging > 1) {
             err(`sendto in send_ip_packet_sd: sendto(5, packet, ${len}, 0, ${hs.ipS}, 16) => Operation not permitted`);
@@ -2372,6 +2388,84 @@ async function scanAll(A) {
     now = Math.max(now, r.end);
     for (const hs of r.hosts) hs.h.os = hs;
   };
+  // ── --traceroute（ui/nmap-route.js）：lo 不做、直接連著的不送封包，其他的一起追；hop cache 整個執行期間共用 ──
+  const RG = routeState();
+  const rnd8 = () => Math.floor(Math.random() * 256), rnd16 = () => Math.floor(Math.random() * 65536), rnd32 = () => Math.floor(Math.random() * 4294967296) >>> 0;
+  const traceGroup = async (group) => {
+    const remote = [];
+    for (const h of group) { if (h.loop) continue; if (h.direct) traceDirect(h); else remote.push(h); }
+    if (!remote.length) return;
+    const src = remote[0].src >>> 0;
+    let sp = null;
+    const sendFail = (h, fr) => {
+      if (++sendErrors <= 10 || o.debugging > 1) {
+        err(`sendto in send_ip_packet_sd: sendto(5, packet, ${fr.len - 14}, 0, ${h.ipS}, 16) => Operation not permitted`);
+        err(`Offending packet: ${hdrInfo(ipBytes(fr), LOW)}`);
+        if (sendErrors === 10 && o.debugging < 2) err('Omitting future Sendto error messages now that 10 have been shown.  Use -d2 if you really want to see them.');
+      }
+      return null;
+    };
+    const E = {
+      G: RG, start: now, scanDelay: (o.scanDelay || 0) / 1000, maxRetries: o.maxRetries, debugging: o.debugging, dev: remote[0].ifname, srcS: fmtIp(src), rand16: rnd16,
+      hosts: remote.map((h) => ({ h, ip: h.ip >>> 0, ipS: h.ipS, distance: h.os && h.os.F ? h.os.F.distance : -1, pingprobe: h.pingprobe ? h.pingprobe.pr : null })),
+      stdout: (s) => LG.lw(LOG_STDOUT, s), begin: (t) => { sp = spm('Traceroute', t); }, end: (t) => sp.end(t),
+      adjust: (T, sent, rcvd) => adjustTo(T.h.to, (rcvd - sent) * 1e6, P),
+      // 送一個探測（Probe::send）：TCP、UDP 的來源埠是 token ^ global_id；ICMP 的識別碼是 global_id、序號是 token、IP ID 交給核心填
+      send: (T, p, t) => {
+        const h = T.h, ps = p.ps, sport = (p.token ^ p.gid) & 0xffff, d = dev(), eth = h.eth && o.sendpref === 'eth' ? { rawEth: true } : {};
+        let fr, r, back = null;
+        if (ps.type === 'udp' || (ps.type === 'icmp' && ps.icmpType === 13)) {
+          const udp = ps.type === 'udp', pay = udp ? (udpPayloads(ps.dport)[0] || { q: '' }).q : ''; // get_udp_payload(dport, …, 0)
+          const ipid = udp ? rnd16() : withClock(st(), t, () => kernelIpid(st(), d, h.ip >>> 0, 1)), tos = udp ? rnd8() : 0;
+          fr = udp ? { proto: 'udp', src, dst: h.ip, sport, dport: ps.dport, ttl: p.ttl, reply: false, nm: { ...NMF, ipid }, ipid, tos, data: { kind: 'raw', b: pay }, len: 14 + 28 + pay.length, clk: t }
+            : { proto: 'icmp', icmp: 'timestamp', src, dst: h.ip, sport: p.gid, dport: 0, ttl: p.ttl, reply: false, nm: { ...NMF, ipid: 0 }, ipid: 0, len: 14 + 40, clk: t };
+          r = nmapProbe(st(), devId, udp ? 'udp' : 'timestamp', h.ip, { port: ps.dport, sport: udp ? sport : p.gid, ttl: p.ttl, payload: pay, ...(udp ? { ipid, tos, icmpGate: icmpLimiter(st(), src) } : { ipid }), t, user: ctx.user, ...eth });
+          if (r.got === 'eperm') return sendFail(h, fr);
+          if (r.stray && r.stray.src >>> 0 === h.ip >>> 0) r = { got: 'udp', ttl: r.stray.ttl, rtt: r.strayRtt, data: r.stray.d, rsport: r.stray.sport, res: r.res };
+          const base = { dst: src, ttl: r.ttl || 64, nm: NMF, clk: t };
+          if (r.got === 'udp') back = { type: 'udp', from: h.ip >>> 0, frame: { ...base, proto: 'udp', src: h.ip, sport: r.rsport ?? ps.dport, dport: sport, reply: true, len: 14 + 28 + (r.data || '').length, data: { kind: 'raw', b: r.data || '' } } };
+          else if (r.got === 'tsreply') back = { type: 'tsreply', from: h.ip >>> 0, frame: { ...base, proto: 'icmp', icmp: 'timestamp', src: h.ip, sport: 0, dport: p.gid, reply: true, len: 54 } };
+          else if (r.got === 'unreach' || r.got === 'timex') {
+            const from = r.from != null ? r.from >>> 0 : h.ip >>> 0;
+            back = { type: r.got, from, frame: { ...base, proto: 'icmp', icmpErr: r.got, code: r.got === 'timex' ? 0 : r.code || 0, src: from, sport: 0, dport: 0, reply: false,
+              len: (quoteAll(h, r) ? Math.min(576, fr.len - 14 + 28) : 56) + 14, inner: { ...fr, ttl: r.got === 'timex' ? 1 : fr.ttl, len: fr.len - 14 } } };
+          }
+        } else {
+          let q;
+          if (ps.type === 'tcp') {
+            const syn = ps.flags & TH.SYN;
+            q = { proto: 'tcp', sport, dport: ps.dport, ttl: p.ttl, ipid: rnd16(), tos: rnd8(), th: { seq: rnd32(), ack: !syn && ps.flags & TH.ACK ? rnd32() : 0, flags: ps.flags, win: rnd16(), urp: 0, x2: 0, opts: syn ? [2, 4, 5, 0xb4] : [] } };
+            fr = { ...osProbeFrame(q, src, h.ip), tos: q.tos, clk: t };
+          } else {
+            q = { proto: 'icmp', ttl: p.ttl, ipid: withClock(st(), t, () => kernelIpid(st(), d, h.ip >>> 0, 1)), ih: { code: 0, id: p.gid, seq: p.token, dlen: 0, tos: 0 } };
+            fr = { ...osProbeFrame(q, src, h.ip), ipid: 0, nm: { ...NMF, ipid: 0 }, clk: t };
+          }
+          r = osProbe(st(), devId, h.ip, q, { t, user: ctx.user, ...eth });
+          if (r.got === 'eperm') return sendFail(h, fr);
+          const rf = r.got ? osReplyFrame(q, r, src, h.ip, quoteAll(h, r)) : null;
+          if (rf) back = { type: r.got === 'icmperr' ? (r.type === 11 ? 'timex' : 'unreach') : r.got === 'unreach' ? 'unreach' : r.got, from: r.got === 'tcp' || r.got === 'echo' ? h.ip >>> 0 : (r.from ?? h.ip) >>> 0, frame: { ...rf, clk: t } };
+        }
+        sentPk++; sentB += fr.len - 14;
+        if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(fr), DET)}`);
+        if (!back) return null;
+        const ms = ispHopMs(r.rtt || 0.05, r.res);
+        return { ...back, ttl: back.frame.ttl, at: t + Math.max(0.00002, ms / 1000) };
+      },
+      rcvd: (T, x, t) => { rcvdPk++; rcvdB += x.frame.len - 14; if (o.packetTrace) tro(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes({ ...x.frame, clk: t }), DET)}`); },
+    };
+    const r = await drive(traceRemote(E));
+    now = Math.max(now, r.end);
+    // resolve_hops：每一站（連目標自己）一起反查；問得到的才放進快取，所以目標問不到的話又問一次
+    let names = null;
+    if (!o.noresolve && r.addrs.length) {
+      const ask = r.addrs.map((ip) => ({ ip, ipS: fmtIp(ip), flags: 'up' }));
+      await rdnsBatch(ask);
+      names = new Map(ask.filter((x) => x.rdns).map((x) => [x.ip, x.rdns]));
+    }
+    r.finish(names);
+    for (const h of remote) if (h.os && h.traceDist) h.os.tdist = h.traceDist;
+  };
+  const traceOut = (h) => traceOutput(h, { plain: (s) => LG.lw(LOG_PLAIN, s), X, debugging: o.debugging });
   const osOut = (h) => osOutput(h.os, {
     plain: (s) => LG.lw(LOG_PLAIN, s), mach, out: (s) => LG.lw(LOG_NORMAL | LOG_SKID | LOG_NOXLT | LOG_STDOUT, s), X, verbose: o.verbose, debugging: o.debugging, guess: o.osscanGuess,
     nowEpoch: Math.floor(ctx.msAt(now) / 1000), ctime: (sec) => ctx.strftime('%a %b %e %H:%M:%S %Y', sec * 1000), when: osWhen(now),
@@ -2413,6 +2507,7 @@ async function scanAll(A) {
       if (o.servicescan) await versionScan(group);
     }
     if (o.osscan) await osScanGroup(group);
+    if (o.traceroute) await traceGroup(group);
     // -sV 也會跑 NSE 的 version 腳本（o.scriptversion）
     if (o.servicescan) await scriptScan(group);
     for (const h of group) {
@@ -2431,6 +2526,7 @@ async function scanAll(A) {
       macInfo(h);
       if (h.os) osOut(h);
       svcInfoOut(h);
+      if (o.traceroute) traceOut(h);
       printTimes(h);
       LG.lw(LOG_PLAIN | LOG_MACHINE, '\n');
       X.end(); X.nl();

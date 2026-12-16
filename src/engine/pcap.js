@@ -308,7 +308,7 @@ function nmapPacket(q) {
   } else l4 = q.ih ? ihBytes(false, q.ih) : [8, 0, 0, 0, ...u16(q.sport || 0), 0, 0];
   l4Sum(l4, proto, q.src, q.dst);
   const id = q.ipid ?? (q.nm && q.nm.ipid) ?? 0;
-  const ip = [0x45, q.ih ? q.ih.tos || 0 : 0, ...u16(20 + l4.length), ...u16(id), q.df ? 0x40 : 0, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
+  const ip = [0x45, q.tos != null ? q.tos & 255 : q.ih ? q.ih.tos || 0 : 0, ...u16(20 + l4.length), ...u16(id), q.df ? 0x40 : 0, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   return [...ip, ...l4];
 }
@@ -423,7 +423,7 @@ export function frameBytes(f) {
   // df === false：Linux 主機的 socket 決定不設（路徑 MTU 比封包小、ping -M dont）
   // nmap -O 的探測與回應（th / ih / uq）：DF 照給的
   const df = f.th || f.ih || f.uq ? !!f.df : !(f.nm && !f.reply && !f.rstOnly) && (f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr && f.df !== false));
-  const ip = [0x45 + opts.length / 4, f.ih && !f.icmpErr ? f.ih.tos || 0 : ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(ipid), df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
+  const ip = [0x45 + opts.length / 4, f.tos != null && !f.icmpErr ? f.tos & 255 : f.ih && !f.icmpErr ? f.ih.tos || 0 : ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(ipid), df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   return pad([...eth, ...tag, 0x08, 0x00, ...ip, ...l4], 60);
 }

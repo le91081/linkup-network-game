@@ -111,7 +111,7 @@ export function osProbe(state, fromId, dst, q, o = {}) {
 function osProbeAt(state, fromId, dst, q, o) {
   const dev = state.devices[fromId], own = isOwn(dev, dst);
   const NMI = q.ipid != null && q.proto === 'udp' ? { ...NM, ipid: q.ipid } : NM;
-  const spec = q.proto === 'tcp' ? { proto: 'tcp', dst, dport: q.dport, sport: q.sport, ttl: q.ttl, nm: NMI, size: 40 + q.th.opts.length, th: q.th, ...(q.df ? { df: true } : {}), ipid: q.ipid }
+  const spec = q.proto === 'tcp' ? { proto: 'tcp', dst, dport: q.dport, sport: q.sport, ttl: q.ttl, nm: NMI, size: 40 + q.th.opts.length, th: q.th, ...(q.df ? { df: true } : {}), ipid: q.ipid, ...(q.tos != null ? { tos: q.tos } : {}) }
     : q.proto === 'icmp' ? { proto: 'icmp', dst, sport: q.ih.id, ttl: q.ttl, nm: NMI, size: 28 + (q.ih.dlen || 0), ih: q.ih, ...(q.df ? { df: true } : {}), ipid: q.ipid }
       : { proto: 'udp', dst, dport: q.dport, sport: q.sport, ttl: q.ttl, nm: NMI, size: 28 + q.payload.length, data: { kind: 'raw', b: q.payload }, u1: true, rawUdp: true,
         mute: (d) => `${d.name} 的 ${q.dport} 埠有程式在聽，它收到 300 個 'C' 不知道是什麼，不回` };
@@ -148,8 +148,8 @@ function osProbeAt(state, fromId, dst, q, o) {
 /**
  * 送一個探測。kind：'syn' | 'connect' | 'ack' | 'udp' | 'echo' | 'timestamp' | 'arp'。
  * o = { port, sport, ttl, user（掃自己時看 socket）, icmpGate（對方的 ICMP 速率限制：(設備) => 不回的原因 | false）, t（送出的時間，模擬時鐘的秒，可以有小數）,
- *   payload（UDP 的內容）, ipid（IP 標頭的識別碼：同一個探測的幾個 UDP 內容用同一個）,
- *   rawEth（從 packet socket 送乙太網路訊框：自己的 iptables OUTPUT 看不到） }
+ *   payload（UDP 的內容）, ipid（IP 標頭的識別碼：同一個探測的幾個 UDP 內容用同一個）, tos（IP 標頭的 TOS）,
+ *   rawEth（--send-eth：從 packet socket 送乙太網路訊框，自己的 iptables OUTPUT 看不到；預設是 raw IP socket，會經過 OUTPUT） }
  * 回傳 { got, code, from, by（回 ICMP 錯誤的設備）, ttl, rtt（毫秒）, mac, data（UDP 回應的內容）, stray（從別的埠回來、nmap 不當作回答的 UDP：{ src, sport, ttl, d }）, res }：
  *   got 是 'synack' | 'rst' | 'unreach' | 'timex' | 'udp' | 'echo' | 'tsreply' | 'arp' | 'eperm' | null（沒有回應）
  * 有 o.t：時鐘暫時撥到那一刻送（連線表、計數照那個時間），擷取裡的訊框排在 t 與 t + 往返時間
@@ -186,6 +186,7 @@ function probe(state, fromId, kind, dst, o) {
   else spec = { proto: 'icmp', dst, nm: NM, ttl: o.ttl, ...(o.sport ? { sport: o.sport } : {}), size: kind === 'timestamp' ? 40 : 28, ...(kind === 'timestamp' ? { icmpType: 'timestamp' } : {}) };
   if (o.icmpGate) spec.icmpGate = o.icmpGate;
   if (o.rawEth && kind !== 'connect') spec.rawEth = true;
+  if (o.tos != null && kind !== 'connect') spec.tos = o.tos; // IP 標頭的 TOS（nmap --traceroute 的探測每次亂數）
   const r = transact(state, fromId, spec);
   // 往返時間只算探測本身與它的回應（SYN 掃描之後自己回的 RST、connect 的 ACK 不算）：去程是第一個回應之前的那幾段
   const rtt = () => { if (own) return 0.05 + Math.random() * 0.06; const k = (r.hops || []).findIndex((h) => !h.wave && h.proto !== 'arp' && (h.reply || h.err)); return rttSamples(state, { ...r, hops: k < 0 ? r.hops : r.hops.slice(0, k) }, 1)[0]; };

@@ -18,8 +18,9 @@ const u32 = (v) => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255
 // ───────────── 各家的回答（nmap 的寫法：沒有範圍、沒有「或」，是一台設備真的回的那一組） ─────────────
 // SEQ 的 TI / CI / II 是 IP ID 的產生方式（Z 都是 0、I 遞增、RD 亂數、RI 亂數的正增量、BI 位元組順序反了的遞增），SS=S 而且 TI 與 II 一樣是 TCP 與 ICMP 共用一個計數器
 //   （NX-OS 的 TI=I、II=RI 是兩個計數器：nmap 的 SS 只看 ICMP 的第一個值比不比 TCP 的最後一個小，所以 S 或 O 看當時兩個計數器誰大，nmap-os-db 裡的 Nexus 兩種都有）；
-// isn 是初始序號（rand：每條連線一個雜湊、esxi：時間為主加一點擾動、偶數；{ lo, hi, p }：每一條新連線往上加 [lo, hi) 之間的亂數，p 的機率不加 ——
-//   範圍照那一筆紀錄的 SP（增量的標準差）與 ISR（平均每秒增加多少）挑，nmap 每 100 毫秒一個 SYN 量出來大多落在範圍內），ts 是時間戳記的頻率與起點（boot：開機起算、rand：每一對位址一個亂數）。
+// isn 是初始序號（rand：Linux 的 secure_tcp_seq，四元組的雜湊加上時間 —— nmap 每一輪用同一組埠，所以每一輪量到的 SP 都一樣；esxi：時間為主加一點擾動、偶數；
+//   { lo, hi, p }：每一條新連線往上加 [lo, hi) 之間的亂數，p 的機率不加（0 到 2³¹ 就等於每條連線完全亂數）——
+//   範圍照那一筆紀錄的 SP（增量的標準差）與 ISR（平均每秒增加多少）挑，nmap 每 100 毫秒一個 SYN 量出來大多落在範圍內，落在外面的話下一輪重新量），ts 是時間戳記的頻率與起點（boot：開機起算、rand：每一對位址一個亂數）。
 const G30 = 2 ** 30;
 const FIXED = {
   // Cisco IOS 15.2 - 15.5（nmap-os-db；II 取 Cisco IOS 15 那一筆）：MSS 回 min(對方的, 自己的)、沒有給就 536，選項後面補 EOL，都不設 DF
@@ -68,7 +69,7 @@ const FIXED = {
   },
   // HP LaserJet Pro（M476dw 那一筆）：視窗跟著對方的 MSS 變
   hp: {
-    isn: 'rand', ts: { hz: 1000, off: 'boot' }, ref: 'HP LaserJet M476dw printer',
+    isn: { lo: 0, hi: 2 * G30 }, ts: { hz: 1000, off: 'boot' }, ref: 'HP LaserJet M476dw printer',
     t: 'SEQ(TI=I%CI=I%II=I%SS=S)OPS(O1=M5B4NW0NNSNNT11%O2=M578NW0NNSNNT11%O3=M280NW0NNT11%O4=M5B4NW0NNSNNT11%O5=M218NW0NNSNNT11%O6=M109NNSNNT11)WIN(W1=21F0%W2=2088%W3=2258%W4=21F0%W5=20C0%W6=209D)'
       + 'ECN(R=Y%DF=Y%W=2238%O=M5B4NW0NNS%CC=N%Q=)T1(R=Y%DF=Y%S=O%A=S+%F=AS%RD=0%Q=)T2(R=N)T3(R=N)T4(R=Y%DF=N%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)T5(R=Y%DF=N%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)'
       + 'T6(R=Y%DF=N%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)T7(R=N)U1(R=Y%DF=N%IPL=38%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)IE(R=Y%DFI=N%CD=S)',
@@ -82,7 +83,7 @@ const FIXED = {
   },
   // NetApp（Data ONTAP 8 那一筆）：關著的埠回的 RST 照抄探測的視窗（echoWin）；SYN 帶 FIN 回 RST
   ontap: {
-    isn: 'rand', ts: { hz: 1000, off: 'boot' }, ref: 'NetApp Data ONTAP 8', echoWin: true,
+    isn: { lo: 0, hi: 2 * G30 }, ts: { hz: 1000, off: 'boot' }, ref: 'NetApp Data ONTAP 8', echoWin: true,
     t: 'SEQ(TI=RD%CI=RD%II=BI)OPS(O1=M5B4NNSNW7NNT11%O2=M5B4NNSNW7NNT11%O3=M5B4NW7NNT11%O4=M5B4NNSNW7NNT11%O5=M5B4NNSNW7NNT11%O6=M5B4NNSNNT11)WIN(W1=832C%W2=8340%W3=8200%W4=8000%W5=81D0%W6=805C)'
       + 'ECN(R=Y%DF=Y%W=832C%O=M5B4NNSNW7%CC=N%Q=)T1(R=Y%DF=Y%S=O%A=S+%F=AS%RD=0%Q=)T2(R=N)T3(R=Y%DF=N%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)T4(R=Y%DF=N%W=0%S=A%A=Z%F=R%O=%RD=0%Q=)'
       + 'T5(R=Y%DF=Y%W=7A69%S=Z%A=S+%F=AR%O=%RD=0%Q=)T6(R=Y%DF=Y%W=8000%S=A%A=Z%F=R%O=%RD=0%Q=)T7(R=Y%DF=Y%W=FFFF%S=Z%A=S+%F=AR%O=%RD=0%Q=)'
@@ -90,7 +91,7 @@ const FIXED = {
   },
   // F5 BIG-IP（TMOS 11.6 那一筆）：沒有連線的 ACK 回 RST, ACK（確認號照抄序號）
   bigip: {
-    isn: 'rand', ts: { hz: 1000, off: 'boot' }, ref: 'F5 BIG-IP Local Traffic Manager load balancer (TMOS 11.6)',
+    isn: { lo: 0, hi: 2 * G30 }, ts: { hz: 1000, off: 'boot' }, ref: 'F5 BIG-IP Local Traffic Manager load balancer (TMOS 11.6)',
     t: 'SEQ(TI=RD%CI=RI%II=RD)OPS(O1=M5B4NNT11SLL%O2=M5B4NNT11SLL%O3=M5B4NNT11%O4=M5B4NNT11SLL%O5=M5B4NNT11SLL%O6=M5B4NNT11SLL)WIN(W1=111C%W2=1068%W3=780%W4=648%W5=648%W6=31B)'
       + 'ECN(R=Y%DF=Y%W=111C%O=M5B4SLL%CC=N%Q=)T1(R=Y%DF=Y%S=O%A=S+%F=AS%RD=0%Q=)T2(R=N)T3(R=N)T4(R=Y%DF=Y%W=0%S=A%A=S%F=AR%O=%RD=0%Q=)T5(R=Y%DF=Y%W=0%S=Z%A=S+%F=AR%O=%RD=0%Q=)'
       + 'T6(R=Y%DF=Y%W=0%S=A%A=S%F=AR%O=%RD=0%Q=)T7(R=N)U1(R=Y%DF=Y%IPL=38%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G)IE(R=Y%DFI=Y%CD=S)',
@@ -199,6 +200,9 @@ function ipidNext(state, dev, cls, key, shared, hz = 1000) {
   b[slot] = (b[slot] + 1) & 0xffff;
   return b[slot];
 }
+
+/** Linux 的 raw socket 送 IP_HDRINCL、識別碼是 0 的封包：raw_send_hdrinc 讓核心填（ip_select_ident：照目的地、來源、協定的那個計數器） */
+export const kernelIpid = (state, dev, dst, proto) => ipidNext(state, dev, 'Ld', `${dst}|${proto}`, false, 1000);
 
 // ───────────── TCP 選項 ─────────────
 /** nmap 寫法的選項字串 → 位元組（M 是 MSS、W 視窗縮放、S SACK permitted、T 時間戳記（兩個數字是 val / ecr 是不是 0）、N NOP、L EOL） */

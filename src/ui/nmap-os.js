@@ -44,11 +44,15 @@ export async function loadOsDb() {
   if (!RAW) RAW = await import('../engine/osdb.js');
   return osDb();
 }
-/** 解析 engine/osdb.js（照 nmap-os-db 的順序；每一筆的 numprints 是它所有屬性的分數加起來） */
+/** 載入過的 engine/osdb.js */
 export function osDb() {
   if (DB) return DB;
   if (!RAW) throw new Error('nmap-os-db 還沒載入（先 await loadOsDb()）');
-  const { OS_POINTS, OS_PRINTS } = RAW, mp = {};
+  return (DB = buildOsDb(RAW));
+}
+/** 解析 { OS_POINTS, OS_PRINTS }（engine/osdb.js 的格式；照 nmap-os-db 的順序，每一筆的 numprints 是它所有屬性的分數加起來） */
+export function buildOsDb({ OS_POINTS, OS_PRINTS }) {
+  const mp = {};
   for (const m of OS_POINTS.matchAll(/([A-Z0-9]+)\(([^)]*)\)/g)) { const A = ATTRS[m[1]], v = new Array(A.length).fill(0); for (const kv of m[2].split('%')) { const i = kv.indexOf('='); v[A.indexOf(kv.slice(0, i))] = Number(kv.slice(i + 1)); } mp[m[1]] = v; }
   const prints = OS_PRINTS.map(([line, name, cls, t]) => {
     const tests = testsOf(t);
@@ -56,8 +60,7 @@ export function osDb() {
     for (const [id, v] of Object.entries(tests)) v.forEach((x, i) => { if (x != null) numprints += mp[id][i]; });
     return { line, name, cls: cls.map(([vendor, family, gen, type, cpe]) => ({ vendor, family, gen: gen || null, type, cpe: cpe || [] })), tests, numprints };
   });
-  DB = { mp, prints };
-  return DB;
+  return { mp, prints };
 }
 
 // ───────────── 比對（osscan.cc 的 expr_match、AVal_match、compare_fingerprints、match_fingerprint） ─────────────
@@ -551,6 +554,8 @@ export function* osScan(E) {
     freshRound(hs);
     all.push(hs);
   }
+  // begin_sniffer：開 pcap（-d 印過濾條件）
+  if (all.length && E.debugging && E.sniffer) E.plain(E.sniffer);
   let inc = [...all], nextI = 0;
   const numInitial = inc.length, startT = now;
   const nextHost = () => { const h = inc[nextI % inc.length]; nextI = (nextI + 1) % inc.length; return h; };
@@ -841,7 +846,9 @@ export function* osScan(E) {
   return { end: now, hosts: all };
 }
 
-const fpInfo = (hs, E) => ({ FPs: hs.F.FPs.filter(Boolean), ip: hs.ip, distance: hs.F.distance, dmethod: hs.F.dmethod, mac: hs.mac ? hs.mac.toUpperCase().replace(/[^0-9A-F]/g, '') : null, ot: hs.F.ot, ct: hs.F.ct, cu: hs.F.cu, version: E.version, platform: E.platform });
+// 目標的距離（currenths->distance）：--traceroute 碰到目標的話是它量到的（DIST_METHOD_TRACEROUTE，traceroute.cc 的 transfer_hops）；
+// 判斷能不能提交（OmitSubmissionFP）看的是 OS 偵測自己記的（FPR->distance）
+const fpInfo = (hs, E) => ({ FPs: hs.F.FPs.filter(Boolean), ip: hs.ip, distance: hs.tdist ?? hs.F.distance, dmethod: hs.tdist != null ? 'T' : hs.F.dmethod, mac: hs.mac ? hs.mac.toUpperCase().replace(/[^0-9A-F]/g, '') : null, ot: hs.F.ot, ct: hs.F.ct, cu: hs.F.cu, version: E.version, platform: E.platform });
 
 /** FingerPrintResults::OmitSubmissionFP：為什麼這個指紋不適合提交（null 是可以） */
 export function omitReason(F, E) {
@@ -927,9 +934,10 @@ export function osOutput(hs, O) {
     if (O.verbose) O.plain(`Uptime guess: ${(up / 86400).toFixed(3)} days (since ${tm})\n`);
     X.empty('uptime', [['seconds', up.toFixed(0)], ['lastboot', tm]]); X.nl();
   }
-  if (F.distance !== -1) {
-    O.plain(`Network Distance: ${F.distance} hop${F.distance === 1 ? '' : 's'}\n`);
-    X.empty('distance', [['value', F.distance]]); X.nl();
+  const dist = hs.tdist ?? F.distance;
+  if (dist !== -1) {
+    O.plain(`Network Distance: ${dist} hop${dist === 1 ? '' : 's'}\n`);
+    X.empty('distance', [['value', dist]]); X.nl();
   }
   if (seq.responses > 3) {
     X.empty('tcpsequence', [['index', seq.index], ['difficulty', seqDifficulty(seq.index)], ['values', seq.seqs.slice(0, seq.responses).map(hex).join(',')]]); X.nl();

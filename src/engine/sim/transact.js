@@ -188,7 +188,7 @@ function icmpBack(state, ctx, ptb, senderId) {
     ic.inner = { ...ic.inner, ipid: p.ipid, len: F ? (atDst ? F.total : 20 + F.pieces[0].n) : ipLen(p), ...(F ? { whole: F.total, ...(atDst ? {} : { mf: F.pieces.length > 1 }) } : {}) };
   }
   // nmap 的探測（大小是知道的）：Linux 的 icmp_send 引用整個原本的封包（整個錯誤訊息最多 576 個位元組），Cisco 這些只引用 IP 標頭加 8 個位元組
-  if (p.nm && p.len) { ic.inner = { ...ic.inner, len: p.len, nm: p.nm, ...(p.ack ? { ack: true } : {}), ...(p.data && p.data.kind === 'raw' ? { data: p.data } : {}), ...(p.th ? { th: p.th } : {}), ...(p.ih ? { ih: p.ih } : {}), ...(p.df ? { df: true } : {}), ...(p.ipid != null ? { ipid: p.ipid } : {}) }; if (osOf(r) !== 'net') ic.len = Math.min(576, 28 + p.len); }
+  if (p.nm && p.len) { ic.inner = { ...ic.inner, len: p.len, nm: p.nm, ...(p.ack ? { ack: true } : {}), ...(p.data && p.data.kind === 'raw' ? { data: p.data } : {}), ...(p.th ? { th: p.th } : {}), ...(p.ih ? { ih: p.ih } : {}), ...(p.df ? { df: true } : {}), ...(p.ipid != null ? { ipid: p.ipid } : {}), ...(p.tos != null ? { tos: p.tos } : {}) }; if (osOf(r) !== 'net') ic.len = Math.min(576, 28 + p.len); }
   // nmap -O 的 U1（送到關著的 UDP 埠）：Port Unreachable 引用多少、引用的欄位有沒有被改過、DF 與 IP ID，照回的那一台的堆疊（engine/osstack.js）
   if (p.u1 && un === 'U') {
     const u = osUnreach(state, r, { src: p.src, dst: p.dst, len: p.len });
@@ -381,7 +381,7 @@ function transactInner(state, fromId, spec) {
     // nmap -O 的探測：TCP 標頭照給的組（th：序號、確認號、旗標、視窗、緊急指標、保留位元、選項）—— 沒有 SYN 的不屬於任何連線（lone），有 ACK 的 ACL 的 established 比對得到；
     // ICMP Echo 照給的 code、識別碼、序號、資料長度與 TOS（ih）；U1 是送到關著的 UDP 埠的那一個（u1）
     ...(spec.th ? { th: spec.th, ...(spec.th.flags & TH.SYN ? {} : { lone: true }), ...(spec.th.flags & TH.ACK ? { ack: true } : {}) } : {}), ...(spec.ih ? { ih: spec.ih } : {}), ...(spec.u1 ? { u1: true } : {}),
-    ...(spec.ipid != null ? { ipid: spec.ipid } : {}) };
+    ...(spec.ipid != null ? { ipid: spec.ipid } : {}), ...(spec.tos != null ? { tos: spec.tos } : {}) };
   if (spec.proto === 'tcp' || spec.proto === 'udp') { ctx.sport = sp; ctx.srcIp = srcIp; }
   // Linux 主機的 ping 與 UDP：socket 的 IP_MTU_DISCOVER（預設 want，ping -M do / dont / probe）決定設不設 DF、要不要照記下來的路徑 MTU 先切（engine/pmtu4.js）
   // 關卡目標的檢查（spec.obj）與引擎內部的控制流量（quiet）：不記、也不看路徑 MTU —— 照「已經收斂」的樣子判斷（路由器替它切），不會因為檢查留下快取

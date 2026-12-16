@@ -16789,16 +16789,17 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
       && r.out.includes('3306/tcp filtered mysql      admin-prohibited ttl 64')
       && c.out.includes('22/tcp   filtered ssh        no-response') && c.out.includes('8080/tcp closed   http-proxy conn-refused') && c.out.includes('3306/tcp filtered mysql      host-unreach'),
     'iptables：DROP 是 filtered（no-response）；REJECT 的 port-unreachable 對 SYN 掃描是 filtered，connect() 拿到 ECONNREFUSED 是 closed；admin-prohibited 讓 connect() 拿到 EHOSTUNREACH');
-    // 自己的 OUTPUT 擋下：乙太網路上 root 的 nmap 用 packet socket，iptables 看不到；--send-ip 走 raw socket，sendto() 拿到 EPERM
+    // 自己的 OUTPUT 擋下：Linux 上的 nmap 預設用 raw IP socket，sendto() 拿到 EPERM；--send-eth 從 packet socket 送訊框，iptables 看不到
     const X2 = (line) => { const r = xtablesRun(line.split(' '), { dev: s.devices.pc, state: s, root: true, ctime: () => 'x', rname: () => null, fwd: () => [], readFile: () => ({ err: 'No such file or directory' }), writeFile: () => '', stdin: null }); if (r.changed) settle(s); };
     X2('iptables -A OUTPUT -p tcp --dport 80 -j DROP');
-    const eth = await nmap(s, 'pc', 'sudo -p 80 192.0.2.10'), ip = await nmap(s, 'pc', 'sudo --send-ip -p 80 192.0.2.10'), ct = await nmap(s, 'pc', '-Pn -p 80 192.0.2.10');
+    const eth = await nmap(s, 'pc', 'sudo --send-eth -p 80 192.0.2.10'), df = await nmap(s, 'pc', 'sudo -p 80 192.0.2.10'), ip = await nmap(s, 'pc', 'sudo --send-ip -p 80 192.0.2.10'), ct = await nmap(s, 'pc', '-Pn -p 80 192.0.2.10');
     const k = ip.err.findIndex((l) => /^sendto in send_ip_packet_sd: sendto\(5, packet, 44, 0, 192\.0\.2\.10, 16\) => Operation not permitted$/.test(l));
-    ok(eth.out.includes('80/tcp open  http') && ip.out.includes('80/tcp filtered http') && /^sendto in send_ip_packet_sd: sendto\(5, packet, 40, 0, 192\.0\.2\.10, 16\) => Operation not permitted$/.test(ip.err[0])
+    ok(eth.out.includes('80/tcp open  http') && df.out.includes('80/tcp filtered http') && /^sendto in send_ip_packet_sd: sendto\(5, packet, 44, 0, 192\.0\.2\.10, 16\) => Operation not permitted$/.test(df.err[0])
+      && ip.out.includes('80/tcp filtered http') && /^sendto in send_ip_packet_sd: sendto\(5, packet, 40, 0, 192\.0\.2\.10, 16\) => Operation not permitted$/.test(ip.err[0])
       && /^Offending packet: TCP 192\.0\.2\.50:\d+ > 192\.0\.2\.10:80 A ttl=\d+ id=\d+ iplen=40  seq=\d+ win=1024 $/.test(ip.err[1])
       && k > 0 && /^Offending packet: TCP 192\.0\.2\.50:\d+ > 192\.0\.2\.10:80 S ttl=\d+ id=\d+ iplen=44  seq=\d+ win=1024 <mss 1460>$/.test(ip.err[k + 1])
       && ct.err.filter((l) => l === "Strange read error from 192.0.2.10 (1 - 'Operation not permitted')").length === 1 && ct.out.includes('80/tcp filtered http'),
-    '自己的 OUTPUT DROP：預設送乙太網路訊框不受影響（open）；--send-ip 印 Sendto 的錯誤與 Offending packet（先是 -PA80 的 ping，再來是 SYN）；connect() 是 Strange read error（EPERM），埠是預設的 filtered');
+    '自己的 OUTPUT DROP：預設的 raw IP socket 拿到 EPERM（主機探索是 ARP，不受影響；SYN 印 Sendto 的錯誤，埠是 filtered）；--send-eth 送乙太網路訊框不受影響（open）；--send-ip 連主機探索也走 IP（先是 -PA80 的 ping，再來是 SYN）；connect() 是 Strange read error（EPERM），埠是預設的 filtered');
   }
   {
     // 擷取：探測與回應照時間排（ARP、SYN、SYN-ACK、自己的核心回 RST）
@@ -17595,6 +17596,124 @@ console.log('\nnmap -O：osscan2.cc 的 16 個探測、nmap-os-db 的比對（Ma
   const u = [];
   await nmapRun(['nmap', '-O', '10.1.0.10'], { root: false, env: {}, user: 'user', state: () => LEVELS.find((l) => l.id === 'l20').setup(), devId: 'hq-pc', out: (l) => u.push(l), err: (l) => u.push(l), hint: () => {}, msAt: (t) => t * 1000, strftime: () => '', sleepUntil: async () => ({}), yieldUI: async () => {}, readFile: () => ({ errno: 'x' }), resolve: () => ({ addrs: [] }), rdns: () => ({}), sysRdns: () => ({}), writeFile: () => '' });
   ok(u.some((l) => /TCP\/IP fingerprinting \(for OS scan\) requires root privileges\./.test(l)), '沒有 root：TCP/IP fingerprinting (for OS scan) requires root privileges.');
+}
+console.log('\nnmap --traceroute：traceroute.cc 的探測（pingprobe、token ^ global_id）、hop cache、printtraceroute 的輸出');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const run = async (lv, from, line, after) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s);
+    settle(s);
+    if (after) after(s);
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'user', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: () => {},
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: (f) => (f === '%m %d' ? '01 05' : f === '%a %b %e %H:%M:%S %Y' ? 'Mon Jan  5 09:00:00 2026' : f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'No such file or directory (2)' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    out.s = s;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const lineOf = (out, re) => out.find((l) => re.test(l)) || '';
+  const block = (out) => { const i = out.findIndex((l) => /^TRACEROUTE/.test(l)); if (i < 0) return []; const r = []; for (let k = i; k < out.length && out[k] !== ''; k++) r.push(out[k]); return r; };
+
+  // 網際網路上的主機：OS 偵測沒有給距離，從 TTL 10 往下送；骨幹的第 4 站不回（試三次都逾時）
+  const a = await run('l20', 'hq-pc', '--traceroute -p 80 -v 8.8.8.8');
+  const ta = block(a);
+  ok(ta[0] === 'TRACEROUTE (using port 80/tcp)' && ta[1] === 'HOP RTT     ADDRESS', '標題：用的是主機探索裡最好的 ping 探測（ACK 打 80 埠收到 RST）；表格的欄位 HOP RTT ADDRESS');
+  ok(/^1 {3}\d+\.\d\d ms 10\.1\.0\.1$/.test(ta[2]) && /^2 {3}\d+\.\d\d ms 203\.0\.113\.17$/.test(ta[3]) && ta[5] === '4   ...' && /^7 {3}\d+\.\d\d ms 8\.8\.8\.8$/.test(ta[8]) && ta.length === 9,
+    '每一站一行（%.2f ms）；不回的那一站是 ...；碰到目標就停（第 7 站）');
+  const ms = ta.slice(2).filter((l) => / ms /.test(l)).map((l) => parseFloat(l.split(/\s+/)[1]));
+  ok(ms.slice(1).every((v, i) => i === 0 || v > ms[i]), `骨幹裡的那幾站時間照距離增加（${ms.join(' / ')}）`);
+  ok(has(a, /^Initiating Traceroute at 09:00$/) && has(a, /^Completed Traceroute at 09:00, 3\.\d\ds elapsed$/), '-v：Initiating / Completed Traceroute（逾時的那一站等了 3 個 1 秒）');
+  const ia = a.indexOf(lineOf(a, /^80\/tcp/)), ib = a.indexOf(ta[0]), ic = a.indexOf(lineOf(a, /^Read data files/));
+  ok(ia > 0 && ib > ia && ic > ib && a[ib - 1] === '', '輸出的位置：連接埠之後（前面空一行）、Read data files 之前');
+  const pk = +(lineOf(a, /Raw packets sent:/).match(/sent: (\d+)/) || [])[1];
+  ok(pk === 17, `Raw packets sent 算進 traceroute 的 10 + 2 個（重送）探測：${pk}`);
+
+  // -d2 --packet-trace：探測照 traceroute.cc 組（來源埠 token ^ global_id、MSS 1460、TTL 從 10 往下）
+  const b = await run('l20', 'hq-pc', '--traceroute -p 80 -d2 --packet-trace -n 8.8.8.8');
+  ok(has(b, /^Packet capture filter \(device eth\d\): \(ip or ip6\) and dst host 10\.1\.0\.50$/), '-d：開 pcap 的過濾條件 (ip or ip6) and dst host 自己');
+  const lowTtl = (l) => +(l.match(/ttl=(\d+)/) || [])[1] <= 30; // 埠掃描的探測 TTL 是 37 以上
+  const sent = b.filter((l) => /^SENT .* > 8\.8\.8\.8:80 S /.test(l) && /<mss 1460>/.test(l) && lowTtl(l));
+  const ttls = sent.map((l) => +l.match(/ttl=(\d+)/)[1]), sports = sent.map((l) => +l.match(/:(\d+) > 8\.8\.8\.8/)[1]);
+  ok(ttls.slice(0, 10).join(',') === '10,9,8,7,6,5,4,3,2,1' && ttls.slice(10).join(',') === '4,4', `一次送 10 個：TTL 10 到 1；TTL 4 逾時重送兩次（${ttls.join(',')}）`);
+  ok(new Set(sports.slice(0, 10).map((p) => p ^ sports[0])).size === 10 && sports[10] === sports[6] && sports[11] === sports[6], '來源埠是 token ^ global_id：每個探測不一樣，重送的那個和原本的一樣');
+  ok(has(b, /^Set hop 8\.8\.8\.8 TTL 1 to 10\.1\.0\.1 RTT \d+\.\d\d ms$/) && has(b, /^Set hop 8\.8\.8\.8 TTL 7 to 8\.8\.8\.8 RTT/) && b.filter((l) => l === 'Traceroute probe to 8.8.8.8 TTL 4 timed out').length === 3,
+    '-d2：Set hop … 與 Traceroute probe to … timed out（三次）');
+  ok(has(b, /^RCVD .* ICMP \[10\.1\.0\.1 > 10\.1\.0\.50 TTL=0 during transit \(type=11\/code=0\) \]/) && has(b, /^RCVD .* TCP \[8\.8\.8\.8:80 > 10\.1\.0\.50:\d+ RA /), 'RCVD：路由器的 Time Exceeded、目標的 RST');
+
+  // 同一組的幾台：第 1 站在 hop cache 裡，後面那幾台接到第一台的路徑；-O 量到的距離 2：從 TTL 2 往下
+  const c = await run('l152', 'pc', '--traceroute -O -p 22,80 10.0.20.11-12');
+  const c1 = c.indexOf('Nmap scan report for 10.0.20.12'), t1 = block(c), t2 = block(c.slice(c1));
+  ok(t1[0] === 'TRACEROUTE (using port 22/tcp)' && /^1 {3}\d+\.\d\d ms 10\.0\.10\.1$/.test(t1[2]) && /^2 {3}\d+\.\d\d ms 10\.0\.20\.11$/.test(t1[3]), '第一台：兩站');
+  ok(t2[2] === '-   Hop 1 is the same as for 10.0.20.11' && /^2 {3}\d+\.\d\d ms 10\.0\.20\.12$/.test(t2[3]), '第二台：Hop 1 is the same as for 10.0.20.11（hop cache）');
+  ok(c.filter((l) => l === 'Network Distance: 2 hops').length === 2, 'Network Distance 是 traceroute 量到的');
+  const cx = await run('l152', 'pc', '--traceroute -O -p 22,80 -vv -d -oX - 10.0.20.11-12');
+  ok(has(cx, /^<trace port="22" proto="tcp">$/) && has(cx, /^<hop ttl="1" ipaddr="10\.0\.10\.1" rtt="\d+\.\d\d"\/>$/) && has(cx, /^<hop ttl="2" ipaddr="10\.0\.20\.12" rtt="\d+\.\d\d"\/>$/) && cx.filter((l) => l === '</trace>').length === 2,
+    '-oX：<trace port proto>、每一站一個 <hop>（共用的那一站也列出來）');
+  ok(cx.some((l) => /%DS=2%DC=T%/.test(l)), '指紋的 SCAN：DC=T（距離是 traceroute 量的）');
+  const cd = await run('l152', 'pc', '--traceroute -p 22 -d2 -n 10.0.20.11-12');
+  ok(has(cd, /^Traceroute cache hit 10\.0\.10\.1 TTL 1 while tracing 10\.0\.20\.12 TTL 1$/) && has(cd, /^Merging traces below TTL 1 for 10\.0\.20\.11 and 10\.0\.20\.12$/), '-d2：Traceroute cache hit、Merging traces below TTL 1');
+  const cdb = block(cd.slice(cd.indexOf('Nmap scan report for 10.0.20.12')));
+  ok(/^1 {3}\d+\.\d\d ms 10\.0\.10\.1$/.test(cdb[2]), '-d：不合併共用的站，每一站都列');
+  ok(has(cd, /^Packet capture filter \(device eth\d\): dst host 10\.0\.10\.50 and \(icmp or icmp6 or \(\(tcp\) and \(src host 10\.0\.20\.11 or src host 10\.0\.20\.12\)\)\)$/),
+    '-d：埠掃描的 pcap 過濾條件（20 台以內列出每一台）');
+
+  // 下一組：hop cache 與起始的 TTL（上一組最遠的站數）沿用
+  const g = await run('l152', 'pc', '--traceroute -p 22 --max-hostgroup 1 --packet-trace -n 10.0.20.11-12');
+  const g2 = g.slice(g.findIndex((l) => /^SENT .* > 10\.0\.20\.12:22 S .*<mss 1460>/.test(l) && lowTtl(l)));
+  ok(+(g2[0].match(/ttl=(\d+)/) || [])[1] === 2, '第二組從 TTL 2 開始送（上一組量到兩站）');
+  ok(block(g.slice(g.indexOf('Nmap scan report for 10.0.20.12')))[2] === '-   Hop 1 is the same as for 10.0.20.11', 'hop cache 跨組沿用');
+
+  // 直接連著的：不送封包（RTT 是主機探索量到的）；自己：不做
+  const d = await run('l152', 'pc', '--traceroute -p 22 10.0.10.1 10.0.10.50');
+  const td = block(d);
+  ok(td[0] === 'TRACEROUTE' && /^1 {3}\d+\.\d\d ms 10\.0\.10\.1$/.test(td[2]) && td.length === 3, '同一個網段：TRACEROUTE（沒有探測），一站就是它');
+  ok(block(d.slice(d.indexOf('Nmap scan report for 10.0.10.50'))).length === 0, '掃自己（走 lo）：沒有 TRACEROUTE');
+
+  // UDP：照 nmap-payloads 的第一個內容；Linux 的 ICMP 速率限制讓幾個探測沒有回答、一秒後重送
+  const u = await run('l152', 'pc', '--traceroute -sU -p 53 -Pn -n --packet-trace 10.0.20.11');
+  ok(block(u)[0] === 'TRACEROUTE (using port 53/udp)' && /^2 {3}\d+\.\d\d ms 10\.0\.20\.11$/.test(block(u)[3]), 'UDP：TRACEROUTE (using port 53/udp)');
+  const us = u.filter((l) => /^SENT .* UDP 10\.0\.10\.50:\d+ > 10\.0\.20\.11:53 ttl=\d+ /.test(l));
+  ok(us.length > 10 && us.slice(-10).every((l) => / iplen=58 $/.test(l)), 'UDP 的探測帶 DNS 的內容（iplen 58），被速率限制的那幾個重送');
+
+  // ICMP：識別碼是 global_id、序號是 token（從 0 起），封包裡的 IP ID 是 0（核心填）
+  const e = await run('l152', 'pc', '--traceroute -sn -PE -n --packet-trace 10.0.20.12');
+  const ie = e.filter((l) => /^SENT .* Echo request .*\[ttl=\d+ id=0 iplen=28 \]$/.test(l));
+  ok(block(e)[0] === 'TRACEROUTE (using proto 1/icmp)' && ie.length >= 2 && ie.every((l, k) => l.includes(` seq=${k}]`)) && new Set(ie.map((l) => l.match(/ id=(\d+) seq/)[1])).size === 1,
+    'ICMP：TRACEROUTE (using proto 1/icmp)；Echo 的識別碼都一樣（global_id）、序號 0、1、…；IP ID 0');
+
+  // 擷取裡的探測：ICMP 的 IP ID 是核心照目的地的計數器填的（一個加一），TCP 的 TOS 每個亂數
+  const wire = await import('../src/engine/wire.js'), { frameBytes } = await import('../src/engine/pcap.js');
+  const ipOf = (f) => frameBytes(f).slice(14);
+  const ec = await run('l152', 'pc', '--traceroute -sn -PE -n 10.0.20.12', (s) => wire.setCapture(s, 'pc', true));
+  const ids = wire.captureOf(ec.s, 'pc').frames.filter((f) => f.proto === 'icmp' && !f.reply && !f.icmpErr && f.ttl <= 10).map((f) => { const b = ipOf(f); return (b[4] << 8) | b[5]; });
+  ok(ids.length === 10 && ids.every((v, k) => k === 0 || v === ((ids[k - 1] + 1) & 0xffff)) && ids[0] !== 0, `線路上的 ICMP 探測：IP ID 是核心填的（${ids[0]} 起一個加一）`);
+  const tc = await run('l152', 'pc', '--traceroute -p 22 -n 10.0.20.12', (s) => wire.setCapture(s, 'pc', true));
+  const tos = wire.captureOf(tc.s, 'pc').frames.filter((f) => f.proto === 'tcp' && !f.reply && f.ttl <= 10 && f.th).map((f) => ipOf(f)[1]);
+  ok(tos.length >= 10 && new Set(tos).size > 5, `線路上的 TCP 探測：TOS 每個亂數（${tos.slice(0, 4).map((v) => '0x' + v.toString(16)).join(' ')} …）`);
+
+  // 沒有回應的目標：往上數到 30，逾時的合成一行
+  const f = await run('l20', 'hq-pc', '--traceroute -Pn -p 443 -n -v 198.51.100.34');
+  const tf = block(f);
+  ok(tf[0] === 'TRACEROUTE (using proto 1/icmp)' && tf[tf.length - 1] === '3   ... 30', '沒有回應過的主機用 ICMP Echo；第 3 到 30 站都逾時：3   ... 30');
+  ok(/^Completed Traceroute at 09:00, (8|9)\.\d\ds elapsed$/.test(lineOf(f, /^Completed Traceroute/)) && +(lineOf(f, /Raw packets sent:/).match(/sent: (\d+)/) || [])[1] === 88,
+    '28 站各試三次、同時最多 10 個：大約 9 秒；Raw packets sent 88');
+
+  // 其他階段的 pcap 過濾條件（-d）
+  const h = await run('l152', 'pc', '-d -n -PR -sn 10.0.10.1');
+  ok(has(h, /^Packet capture filter \(device eth\d\): arp and arp\[18:4\] = 0x[0-9A-F]{8} and arp\[22:2\] = 0x[0-9A-F]{4}$/), 'ARP ping：看回覆裡的目標 MAC');
+  const co = await run('l152', 'pc', '-O -p 22,80 -d -n 10.0.20.11');
+  ok(has(co, /^Packet capture filter \(device eth\d\): dst host 10\.0\.10\.50 and \(icmp or \(tcp and \(src host 10\.0\.20\.11\)\)\)$/), 'OS 偵測：dst host 自己 and (icmp or (tcp and (src host …)))');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
