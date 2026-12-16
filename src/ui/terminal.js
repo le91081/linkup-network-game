@@ -2665,6 +2665,8 @@ export function buildTerminal(ctx, body) {
         if (r.ok) return { name: r.records[0] ? String(r.records[0].value).replace(/\.$/, '') : null, ms };
         return r.server || r.connRefused || r.serverIp == null ? { name: null, ms } : { name: null, fail: 'dead', wait: 10 };
       },
+      // -oN / -oG / -oS / -oX：照家目錄、/tmp 的規則寫（附加或清空）；回傳錯誤訊息
+      writeFile: (p, lines, append) => xfer.writeText(p, lines, append),
     });
     if (code === 130) return 'aborted';
     setCode(code);

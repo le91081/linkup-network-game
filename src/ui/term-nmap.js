@@ -731,7 +731,10 @@ function parseOptions(argv, io) {
           o.scanflags = f; unsup('--scanflags（自訂 TCP 旗標）'); break;
         }
         case 'iflist': dl.iflist = true; break;
-        case 'nogcc': case 'release-memory': case 'log-errors': case 'deprecated-xml-osclass': case 'adler32': case 'noninteractive': case 'allports': case 'osscan-limit': case 'osscan-guess': case 'fuzzy': case 'stylesheet': case 'no-stylesheet': case 'webxml': break;
+        case 'nogcc': case 'release-memory': case 'log-errors': case 'deprecated-xml-osclass': case 'adler32': case 'noninteractive': case 'allports': case 'osscan-limit': case 'osscan-guess': case 'fuzzy': break;
+        case 'stylesheet': o.xsl = arg; break;
+        case 'no-stylesheet': o.xsl = null; break;
+        case 'webxml': o.xsl = 'https://svn.nmap.org/nmap/docs/nmap.xsl'; break;
         case 'min-parallelism':
           o.minPar = atoi(arg);
           if (o.minPar < 1) fatal('Argument to --min-parallelism must be at least 1!');
@@ -1036,20 +1039,146 @@ function randomPortCheat(a) {
   return a;
 }
 
+// ── output.cc 的 log_write：LOG_NORMAL（-oN）、LOG_MACHINE（-oG）、LOG_SKID（-oS）、LOG_XML（-oX）與 LOG_STDOUT；LOG_PLAIN 是一般的輸出 ──
+const LOG_NORMAL = 1, LOG_MACHINE = 2, LOG_SKID = 4, LOG_XML = 8, LOG_STDOUT = 1024, LOG_PLAIN = LOG_NORMAL | LOG_SKID | LOG_STDOUT;
+const LOG_KEYS = ['normal', 'machine', 'skid', 'xml'], LOG_TYPES = ['normal', 'machine', '$Cr!pT |<!dd!3', 'XML'];
+const ERRNO_OF = { 'No such file or directory': 2, 'Permission denied': 13, 'Is a directory': 21 };
+/** skid_output：每個字元一半的機會換成 4 3 !|1 0 $ z s，沒換的英文字母三分之一的機會換大小寫 */
+function skidify(s) {
+  const a = [...s], r8 = () => Math.floor(Math.random() * 256);
+  for (let i = 0; i < a.length; i++) {
+    if ((r8() & 1) === 0) {
+      switch (a[i]) {
+        case 'A': a[i] = '4'; break;
+        case 'e': case 'E': a[i] = '3'; break;
+        case 'i': case 'I': a[i] = '!|1'[r8() % 3]; break;
+        case 'o': case 'O': a[i] = '0'; break;
+        case 's': case 'S': a[i] = i + 1 < a.length && !/[A-Za-z0-9]/.test(a[i + 1]) ? 'z' : '$'; break;
+        case 'z': a[i] = 's'; break;
+        case 'Z': a[i] = 'S'; break;
+      }
+    } else if (a[i] >= 'A' && a[i] <= 'Z' && r8() % 3 === 0) a[i] = a[i].toLowerCase();
+    else if (a[i] >= 'a' && a[i] <= 'z' && r8() % 3 === 0) a[i] = a[i].toUpperCase();
+  }
+  return a.join('');
+}
+/** xml.cc 的 escape：< > & " ' 換成實體、註解裡的 -- 換成 -&#45;、控制字元與 ASCII 以外的位元組寫成 &#x..; */
+const UTF8 = new TextEncoder();
+function xmlEsc(s) {
+  let r = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i], n = s.charCodeAt(i);
+    if (c === '<') r += '&lt;';
+    else if (c === '>') r += '&gt;';
+    else if (c === '&') r += '&amp;';
+    else if (c === '"') r += '&quot;';
+    else if (c === "'") r += '&apos;';
+    else if (c === '-' && i > 0 && s[i - 1] === '-') r += '&#45;';
+    else if (n < 0x20) r += `&#x${n.toString(16)};`;
+    else if (n > 0x7f) { const cp = s.codePointAt(i); if (cp > 0xffff) i++; for (const b of UTF8.encode(String.fromCodePoint(cp))) r += `&#x${b.toString(16)};`; }
+    else r += c;
+  }
+  return r;
+}
+/** join_quoted：有空白的參數加上雙引號（" 與 \ 前面加 \） */
+const joinQuoted = (argv) => argv.map((a) => { const q = String(a).replace(/["\\]/g, '\\$&'); return /[ \t\n\v\f\r]/.test(a) ? `"${q}"` : q; }).join(' ');
+/** output_rangelist_given_ports：排好的埠號，連續的寫成 a-b */
+function rangeList(ports) {
+  const p = [...ports].sort((a, b) => a - b), r = [];
+  for (let i = 0; i < p.length;) {
+    let j = i;
+    while (j + 1 < p.length && p[j + 1] === p[j] + 1) j++;
+    r.push(i === j ? String(p[i]) : `${p[i]}-${p[j]}`);
+    i = j + 1;
+  }
+  return r.join(',');
+}
+/**
+ * 每次執行一份：stdout（逐行給 ctx.out）、四個記錄檔（-oN / -oG / -oS / -oX；檔名是 - 的那個改寫到 stdout，原本的 stdout 丟掉）、XML 的標籤堆疊。
+ * 寫進檔案的先放著，log_flush_all 的時候才寫出去（Ctrl+C 的話，還沒 flush 的就沒了）
+ */
+function makeLog(ctx) {
+  const L = { quiet: false, files: [null, null, null, null], so: '', stack: [], tagOpen: false, rootWritten: false };
+  const stdout = (text) => { L.so += text; let k; while ((k = L.so.indexOf('\n')) >= 0) { ctx.out(L.so.slice(0, k)); L.so = L.so.slice(k + 1); } };
+  const lw = (mask, text) => {
+    if (!text) return;
+    if (mask & LOG_STDOUT && !L.quiet) stdout(text);
+    for (let i = 0; i < 4; i++) {
+      const f = L.files[i];
+      if (!(mask & (1 << i)) || !f) continue;
+      const t = i === 2 ? skidify(text) : text;
+      if (f.std) { stdout(t); continue; }
+      f.cur += t;
+      let k;
+      while ((k = f.cur.indexOf('\n')) >= 0) { f.pend.push(f.cur.slice(0, k)); f.cur = f.cur.slice(k + 1); }
+    }
+  };
+  const flush = () => { for (const f of L.files) if (f && !f.std && f.pend.length) { ctx.writeFile(f.path, f.pend, true); f.pend = []; } };
+  // log_open：照 normal、machine、skid、XML 的順序打開（--append-output 是附加，不然清空）；打不開是 pfatal
+  const open = (files, append) => {
+    for (let i = 0; i < 4; i++) {
+      const path = files[LOG_KEYS[i]];
+      if (path == null) continue;
+      if (path === '-') { L.files[i] = { std: true }; L.quiet = true; continue; }
+      const e = ctx.writeFile(path, [], !!append);
+      if (e) throw new Fatal(`Failed to open ${LOG_TYPES[i]} output file ${path} for writing: ${e} (${ERRNO_OF[e] ?? 2})`, true);
+      L.files[i] = { path, cur: '', pend: [] };
+    }
+  };
+  // 結束：寫完還沒寫的（最後一行沒有換行的也寫）
+  const close = () => {
+    for (const f of L.files) if (f && !f.std && f.cur) { f.pend.push(f.cur); f.cur = ''; }
+    flush();
+    if (L.so) { ctx.out(L.so); L.so = ''; }
+  };
+  const xw = (s) => lw(LOG_XML, s);
+  const x = {
+    doc: (root) => { xw('<?xml version="1.0" encoding="UTF-8"?>\n'); xw(`<!DOCTYPE ${root}>\n`); },
+    pi: (name, attrs) => { xw(`<?${name}`); for (const [k, v] of attrs) xw(` ${k}="${xmlEsc(String(v))}"`); xw('?>'); },
+    comment: (text) => { xw('<!--'); xw(xmlEsc(text)); xw('-->'); },
+    open: (name) => { xw(`<${name}`); L.stack.push(name); L.tagOpen = true; L.rootWritten = true; },
+    attr: (k, v) => xw(` ${k}="${xmlEsc(String(v))}"`),
+    raw: (s) => xw(s),
+    closeStart: () => { xw('>'); L.tagOpen = false; },
+    closeEmpty: () => { L.stack.pop(); xw('/>'); L.tagOpen = false; },
+    start: (name) => { x.open(name); x.closeStart(); },
+    end: () => xw(`</${L.stack.pop()}>`),
+    nl: () => xw('\n'),
+    empty: (name, attrs) => { x.open(name); for (const [k, v] of attrs) x.attr(k, v); x.closeEmpty(); },
+    depth: () => L.stack.length,
+  };
+  return { L, lw, flush, open, close, x, hasXml: () => !!L.files[3] };
+}
+
 /**
  * 執行 nmap。ctx = {
  *   root, env, user, state() → 模擬狀態, devId, out(行), err(行), hint(文字),
  *   msAt(模擬秒) → 這台主機的時鐘（毫秒）, strftime(格式, 毫秒), ctime(毫秒),
  *   sleepUntil(模擬秒) → Promise<{ aborted }>, yieldUI() → Promise, readFile(路徑) → { text } | { errno },
- *   stdin（管線進來的文字）, resolve(名稱) → { addrs: [{ v, n }], eai }, rdns(位址) → { name, fail（'nx' | 'dead' | null）, ms }
+ *   stdin（管線進來的文字）, resolve(名稱) → { addrs: [{ v, n }], eai }, rdns(位址, DNS 伺服器) → { name, rcode, q, ms } | { refused } | { fail: 'dead' },
+ *   sysRdns(位址) → { name, ms } | { fail: 'dead', wait }（--system-dns）, writeFile(路徑, 行, 附加) → 錯誤訊息（沒有錯是空字串）
  * }。回傳結束碼
  */
 export async function nmapRun(argv, ctx) {
   const st = ctx.state;
-  let quiet = false;
-  const out = (l) => { if (!quiet) ctx.out(l); };
+  const LG = makeLog(ctx);
+  const out = (l) => LG.lw(LOG_STDOUT, l + '\n');
   const err = (m) => String(m).split('\n').forEach((l) => ctx.err(l));
+  // nmap 的 error()：stderr，也寫進 -oN 的檔案
+  const error = (m) => { err(m); LG.lw(LOG_NORMAL, m + '\n'); };
   const T0 = st().clock || 0;
+  // 掃了幾個、幾個是開著的、現在的時間（fatal 的時候 XML 的 runstats 要用）
+  const stats = { scanned: 0, up: 0, now: T0 };
+  // print_xml_finished_open 與 print_xml_hosts：<runstats><finished …/><hosts …/></runstats>
+  const runstats = (exit, msg) => {
+    const X = LG.x, sec = Math.floor(ctx.msAt(stats.now) / 1000), ts = ctx.strftime('%a %b %e %H:%M:%S %Y', sec * 1000), el = (stats.now - T0).toFixed(2);
+    X.start('runstats');
+    X.open('finished'); X.attr('time', sec); X.attr('timestr', ts);
+    X.attr('summary', `Nmap done at ${ts}; ${stats.scanned} IP address${stats.scanned === 1 ? '' : 'es'} (${stats.up} host${stats.up === 1 ? '' : 's'} up) scanned in ${el} seconds`);
+    X.attr('elapsed', el); X.attr('exit', exit); if (msg != null) X.attr('errormsg', msg); X.closeEmpty();
+    X.empty('hosts', [['up', stats.up], ['down', stats.scanned - stats.up], ['total', stats.scanned]]);
+    X.nl(); X.end(); X.nl();
+  };
   const tmOf = (ms) => { const [y, mon, d, H, M, S] = ctx.strftime('%Y %m %d %H %M %S', ms).split(' ').map(Number); return { y, mon, d, H, M, S }; };
   const hm = (t) => ctx.strftime('%H:%M', ctx.msAt(t));
   const used = new Set();
@@ -1059,7 +1188,7 @@ export async function nmapRun(argv, ctx) {
     if (ctx.env && ctx.env.NMAP_PRIVILEGED != null) root = true;
     else if (ctx.env && ctx.env.NMAP_UNPRIVILEGED != null) root = false;
     const { o, dl, rest } = parseOptions(argv, { root, out, err, tm: tmOf(ctx.msAt(T0)), readInput: ctx.readFile });
-    quiet = o.stdoutNull;
+    LG.L.quiet = o.stdoutNull;
 
     // ── apply_delayed_options ──
     o.af = dl.af || 4;
@@ -1094,7 +1223,6 @@ export async function nmapRun(argv, ctx) {
     if (o.osscan) o.unsup.push('-O（作業系統偵測）');
     if (o.script) o.unsup.push('-sC / --script（NSE 腳本）');
     if (o.traceroute) o.unsup.push('--traceroute');
-    if (Object.keys(o.files).length) o.unsup.push('-oN / -oG / -oX / -oS / -oA（輸出到檔案）');
     if (dl.decoys) o.unsup.push('-D（誘餌）');
     if (o.spoofsource) o.unsup.push('-S（假的來源位址）');
     if (o.fragscan) o.unsup.push('-f / --mtu（切成小片段）');
@@ -1103,12 +1231,14 @@ export async function nmapRun(argv, ctx) {
     if (o.forcedPriv && !ctx.root) o.unsup.push('一般帳號加 --privileged（開不了 raw socket）');
     if (o.input && o.input.stdin) o.unsup.push('-iL -（從標準輸入讀目標）');
     if (o.unsup.length) { ctx.hint(`這個模擬的 nmap 還沒有做：${o.unsup.join('、')}`); return 1; }
-    const startMs = ctx.msAt(T0);
-    out(`Starting Nmap ${NMAP_VERSION} ( ${NMAP_URL} ) at ${ctx.strftime('%Y-%m-%d %H:%M %Z', startMs)}`);
+    // 打開 -oN / -oG / -oS / -oX 的檔案（apply_delayed_options 的最後）
+    LG.open(o.files, o.appendOutput);
+    const startMs = ctx.msAt(T0), sk = (l) => LG.lw(LOG_STDOUT | LOG_SKID, l + '\n');
+    sk(`Starting Nmap ${NMAP_VERSION} ( ${NMAP_URL} ) at ${ctx.strftime('%Y-%m-%d %H:%M %Z', startMs)}`);
     if (o.verbose) {
       const tm = tmOf(startMs);
-      if (tm.mon === 9 && tm.d === 1) { const n = tm.y - 1997, a = n % 100; out(`Happy ${n}${a >= 11 && a <= 13 ? 'th' : a % 10 === 1 ? 'st' : a % 10 === 2 ? 'nd' : a % 10 === 3 ? 'rd' : 'th'} Birthday to Nmap, may it live to be ${tm.y - 1900 + 3}!`); }
-      else if (tm.mon === 12 && tm.d === 25) out('Nmap wishes you a merry Christmas! Specify -sX for Xmas Scan (https://nmap.org/book/man-port-scanning-techniques.html).');
+      if (tm.mon === 9 && tm.d === 1) { const n = tm.y - 1997, a = n % 100; sk(`Happy ${n}${a >= 11 && a <= 13 ? 'th' : a % 10 === 1 ? 'st' : a % 10 === 2 ? 'nd' : a % 10 === 3 ? 'rd' : 'th'} Birthday to Nmap, may it live to be ${tm.y - 1900 + 3}!`); }
+      else if (tm.mon === 12 && tm.d === 25) sk('Nmap wishes you a merry Christmas! Specify -sX for Xmas Scan (https://nmap.org/book/man-port-scanning-techniques.html).');
     }
     if (o.traceroute && !o.root) fatal('Traceroute has to be run as root');
     if (o.traceroute && o.idlescan) fatal('Traceroute does not support idle scan');
@@ -1121,10 +1251,10 @@ export async function nmapRun(argv, ctx) {
         const pl = o.portlist;
         for (let i = 0; i + 1 < pl.length; i++) {
           if (pl[i + 1] !== ':') continue;
-          if (pl[i] === 'T' && !TCPScan(o)) err('WARNING: Your ports include "T:" but you haven\'t specified any TCP scan type.');
-          if (pl[i] === 'U' && !UDPScan(o)) err('WARNING: Your ports include "U:" but you haven\'t specified UDP scan with -sU.');
-          if (pl[i] === 'S' && !SCTPScan(o)) err('WARNING: Your ports include "S:" but you haven\'t specified any SCTP scan type.');
-          if (pl[i] === 'P' && !o.ipprotscan) err('WARNING: Your ports include "P:" but you haven\'t specified IP Protocol scan with -sO.');
+          if (pl[i] === 'T' && !TCPScan(o)) error('WARNING: Your ports include "T:" but you haven\'t specified any TCP scan type.');
+          if (pl[i] === 'U' && !UDPScan(o)) error('WARNING: Your ports include "U:" but you haven\'t specified UDP scan with -sU.');
+          if (pl[i] === 'S' && !SCTPScan(o)) error('WARNING: Your ports include "S:" but you haven\'t specified any SCTP scan type.');
+          if (pl[i] === 'P' && !o.ipprotscan) error('WARNING: Your ports include "P:" but you haven\'t specified IP Protocol scan with -sO.');
         }
       }
       const r = gettoppts(o, err, used);
@@ -1136,12 +1266,12 @@ export async function nmapRun(argv, ctx) {
     }
     ports.ping = o.ping;
     removepts(o.excludePorts, ports, getpts);
-    if (TCPScan(o) && !ports.tcp.length) err('WARNING: a TCP scan type was requested, but no tcp ports were specified.  Skipping this scan type.');
-    if (SCTPScan(o) && !ports.sctp.length) err('WARNING: a SCTP scan type was requested, but no sctp ports were specified.  Skipping this scan type.');
-    if (UDPScan(o) && !ports.udp.length) err('WARNING: UDP scan was requested, but no udp ports were specified.  Skipping this scan type.');
-    if (o.ipprotscan && !ports.prot.length) err('WARNING: protocol scan was requested, but no protocols were specified to be scanned.  Skipping this scan type.');
-    if ((o.pingtype & PG.TCP) && o.ping.syn.length + o.ping.ack.length === 0) err('WARNING: a TCP ping scan was requested, but after excluding requested TCP ports, none remain. Skipping this scan type.');
-    if ((o.pingtype & PG.UDP) && !o.ping.udp.length) err('WARNING: a UDP ping scan was requested, but after excluding requested UDP ports, none remain. Skipping this scan type.');
+    if (TCPScan(o) && !ports.tcp.length) error('WARNING: a TCP scan type was requested, but no tcp ports were specified.  Skipping this scan type.');
+    if (SCTPScan(o) && !ports.sctp.length) error('WARNING: a SCTP scan type was requested, but no sctp ports were specified.  Skipping this scan type.');
+    if (UDPScan(o) && !ports.udp.length) error('WARNING: UDP scan was requested, but no udp ports were specified.  Skipping this scan type.');
+    if (o.ipprotscan && !ports.prot.length) error('WARNING: protocol scan was requested, but no protocols were specified to be scanned.  Skipping this scan type.');
+    if ((o.pingtype & PG.TCP) && o.ping.syn.length + o.ping.ack.length === 0) error('WARNING: a TCP ping scan was requested, but after excluding requested TCP ports, none remain. Skipping this scan type.');
+    if ((o.pingtype & PG.UDP) && !o.ping.udp.length) error('WARNING: a UDP ping scan was requested, but after excluding requested UDP ports, none remain. Skipping this scan type.');
     const dev0 = st().devices[ctx.devId];
     if (o.device && !dev0.ifaces.some((i) => i.id === o.device && i.rt && i.rt.ip != null) && o.device !== 'lo') fatal(`I cannot figure out what source address to use for device ${o.device}, does it even exist?`);
     let excludeText = null;
@@ -1150,29 +1280,69 @@ export async function nmapRun(argv, ctx) {
       if (r.errno) throw new Fatal(`Failed to open exclude file ${dl.excludeFile} for reading: ${r.errno}`, true);
       excludeText = r.text;
     }
-    if (dl.raw && (!o.root || o.connectscan)) err(`You have specified some options that require raw socket access.\nThese options will not be honored ${o.root ? 'for TCP Connect scan' : 'without the necessary privileges'}.`);
+    if (dl.raw && (!o.root || o.connectscan)) error(`You have specified some options that require raw socket access.\nThese options will not be honored ${o.root ? 'for TCP Connect scan' : 'without the necessary privileges'}.`);
 
 
+    // XML 的開頭（xml-stylesheet、註解、nmaprun、每一種掃描的 scaninfo、verbose、debugging），-oN / -oG 的第一行；-v 的話 -oG 再寫掃了哪些埠
+    {
+      const X = LG.x, sec = Math.floor(ctx.msAt(T0) / 1000), mytime = ctx.strftime('%a %b %e %H:%M:%S %Y', sec * 1000), args = joinQuoted(argv);
+      X.doc('nmaprun');
+      if (o.xsl !== null) { X.pi('xml-stylesheet', [['href', o.xsl ?? 'file:///usr/bin/../share/nmap/nmap.xsl'], ['type', 'text/xsl']]); X.nl(); }
+      X.comment(` Nmap ${NMAP_VERSION} scan initiated ${mytime} as: ${args} `); X.nl();
+      X.open('nmaprun');
+      for (const [k, v] of [['scanner', 'nmap'], ['args', args], ['start', sec], ['startstr', mytime], ['version', NMAP_VERSION], ['xmloutputversion', '1.05']]) X.attr(k, v);
+      X.closeStart(); X.nl();
+      const info = (type, proto, list) => { X.open('scaninfo'); X.attr('type', type); X.attr('protocol', proto); X.attr('numservices', list.length); X.raw(` services="${rangeList(list)}"`); X.closeEmpty(); X.nl(); };
+      if (o.synscan) info('syn', 'tcp', ports.tcp);
+      if (o.ackscan) info('ack', 'tcp', ports.tcp);
+      if (o.connectscan) info('connect', 'tcp', ports.tcp);
+      if (o.udpscan) info('udp', 'udp', ports.udp);
+      LG.flush();
+      X.empty('verbose', [['level', o.verbose]]); X.nl();
+      X.empty('debugging', [['level', o.debugging]]); X.nl();
+      LG.lw(LOG_NORMAL | LOG_MACHINE, '# ');
+      LG.lw(LOG_NORMAL | LOG_MACHINE, `Nmap ${NMAP_VERSION} scan initiated ${mytime} as: ${args}`);
+      LG.lw(LOG_NORMAL | LOG_MACHINE, '\n');
+      if (o.verbose) {
+        LG.lw(LOG_MACHINE, `# Ports scanned: TCP(${ports.tcp.length};${rangeList(ports.tcp)}) UDP(${ports.udp.length};${rangeList(ports.udp)}) SCTP(${ports.sctp.length};${rangeList(ports.sctp)}) PROTOCOLS(${ports.prot.length};${rangeList(ports.prot)})\n`);
+        LG.flush();
+      }
+    }
     if (o.debugging > 1) out(`The max # of sockets we are using is: ${o.maxPar}`);
     if (o.debugging) {
-      out('--------------- Timing report ---------------');
-      out(`  hostgroups: min ${o.minHostGroup}, max ${o.maxHostGroup}`);
-      out(`  rtt-timeouts: init ${o.initialRtt}, min ${o.minRtt}, max ${o.maxRtt}`);
-      out(`  max-scan-delay: TCP ${o.maxTcpDelay}, UDP ${o.maxUdpDelay}, SCTP ${o.maxSctpDelay}`);
-      out(`  parallelism: min ${o.minPar}, max ${o.maxPar}`);
-      out(`  max-retries: ${o.maxRetries}, host-timeout: ${o.hostTimeout}`);
-      out(`  min-rate: ${fmtG(o.minRate)}, max-rate: ${fmtG(o.maxRate)}`);
-      out('---------------------------------------------');
+      const plain = (l) => LG.lw(LOG_PLAIN, l + '\n');
+      plain('--------------- Timing report ---------------');
+      plain(`  hostgroups: min ${o.minHostGroup}, max ${o.maxHostGroup}`);
+      plain(`  rtt-timeouts: init ${o.initialRtt}, min ${o.minRtt}, max ${o.maxRtt}`);
+      plain(`  max-scan-delay: TCP ${o.maxTcpDelay}, UDP ${o.maxUdpDelay}, SCTP ${o.maxSctpDelay}`);
+      plain(`  parallelism: min ${o.minPar}, max ${o.maxPar}`);
+      plain(`  max-retries: ${o.maxRetries}, host-timeout: ${o.hostTimeout}`);
+      plain(`  min-rate: ${fmtG(o.minRate)}, max-rate: ${fmtG(o.maxRate)}`);
+      plain('---------------------------------------------');
     }
     if (o.randomizePorts) {
       if (ports.tcp.length) randomPortCheat(shortfry(ports.tcp));
       if (ports.udp.length) shortfry(ports.udp);
     }
-    return await scanAll({ o, ports, rest, excludeText, dl, ctx, out, err, T0, hm, used });
+    const code = await scanAll({ o, ports, rest, excludeText, dl, ctx, out, err, error, LG, stats, runstats, T0, hm, used });
+    LG.close();
+    return code;
   } catch (e) {
-    if (e instanceof Fatal) { err(e.msg); if (!e.p) ctx.err('QUITTING!'); return 1; }
-    if (e instanceof Exit) return e.code;
-    if (e instanceof Aborted) return 130;
+    if (e instanceof Fatal) {
+      // fatal / pfatal：stderr 與 -oN；XML 關掉打開的標籤，補上 exit="error" 的 runstats（還沒寫過 nmaprun 的話只有 <nmaprun>）
+      err(e.msg); if (!e.p) ctx.err('QUITTING!');
+      LG.lw(LOG_NORMAL, e.msg + (e.p ? '\n' : '\nQUITTING!\n'));
+      const X = LG.x;
+      if (LG.L.tagOpen) X.closeStart();
+      if (!LG.L.rootWritten) X.start('nmaprun');
+      while (X.depth() > 1) { X.end(); X.nl(); }
+      if (X.depth() === 1) { runstats('error', e.msg); X.end(); X.nl(); }
+      LG.close();
+      return 1;
+    }
+    if (e instanceof Exit) { LG.close(); return e.code; }
+    // Ctrl+C：nmap 被訊號結束，還沒 flush 的就沒寫進檔案
+    if (e instanceof Aborted) { if (LG.L.so) ctx.out(LG.L.so); return 130; }
     throw e;
   }
 }
@@ -1220,13 +1390,17 @@ function loadExclude(o, ctx, spec, text) {
 
 /** 掃描：目標一批一批（ping 一批 4096 個），連接埠掃描再分成小組 */
 async function scanAll(A) {
-  const { o, ports, rest, ctx, out, err, T0, hm, used } = A;
+  const { o, ports, rest, ctx, out, err, error, LG, stats, runstats, T0, hm, used } = A;
+  // LOG_PLAIN（螢幕與 -oN / -oS）、LOG_MACHINE（-oG）、--packet-trace 的行（螢幕與 -oN）、XML
+  const plain = (l) => LG.lw(LOG_PLAIN, l + '\n'), mach = (t) => LG.lw(LOG_MACHINE, t), tro = (l) => LG.lw(LOG_STDOUT | LOG_NORMAL, l + '\n'), X = LG.x;
   const st = ctx.state, devId = ctx.devId, dev = () => st().devices[devId];
   const excluded = loadExclude(o, ctx, A.dl.excludeSpec, A.excludeText);
   const nextBase = basePorts();
   // 這次執行的虛擬時間（秒）：「scanned in」從程式啟動算（NmapOps 是全域物件，建構的時候就記下時間），讀 nmap-services 也要一點時間
   let now = T0 + 0.004 + Math.random() * 0.002 + (used.has('nmap-services') ? 0.006 : 0), macRead = false;
   let sentPk = 0, sentB = 0, rcvdPk = 0, rcvdB = 0, ipsScanned = 0, hostsUp = 0, anyTarget = false;
+  // fatal 的時候 XML 的 runstats 用的是當時的數字
+  Object.defineProperties(stats, { scanned: { get: () => ipsScanned }, up: { get: () => hostsUp }, now: { get: () => now } });
   const P = { level: o.level, minRtt: o.minRtt, maxRtt: o.maxRtt, initialRtt: o.initialRtt, maxRetries: o.maxRetries, scanDelay: o.scanDelay, maxTcpDelay: o.maxTcpDelay, maxUdpDelay: o.maxUdpDelay, maxSctpDelay: o.maxSctpDelay, minPar: o.minPar, maxPar: o.maxPar, minRate: o.minRate, maxRate: o.maxRate };
   const reasonStr = (r) => (r ? `${r.id}${r.from != null ? ` from ${ipStr(r.from)}` : ''}${r.ttl ? ` ttl ${r.ttl}` : ''}` : 'no-response');
   const nameIP = (h) => (h.typed ? `${h.typed} (${h.ipS})` : h.rdns ? `${h.rdns} (${h.ipS})` : h.ipS);
@@ -1246,10 +1420,10 @@ async function scanAll(A) {
       // 名稱：問 DNS（/etc/hosts、systemd-resolved）
       const r = withClock(st(), now, () => ctx.resolve(t.name));
       const v4 = r.addrs.filter((a) => a.v === 4);
-      if (!r.addrs.length) { err(`Failed to resolve "${t.name}".`); if (t.name === '-') err("Bare '-': did you put a space between '--'?"); continue; }
-      if (!v4.length) { err(`Warning: Hostname ${t.name} resolves, but not to any IPv4 address. Try scanning with -6`); err(`Failed to resolve "${t.name}".`); continue; }
+      if (!r.addrs.length) { error(`Failed to resolve "${t.name}".`); if (t.name === '-') error("Bare '-': did you put a space between '--'?"); continue; }
+      if (!v4.length) { error(`Warning: Hostname ${t.name} resolves, but not to any IPv4 address. Try scanning with -6`); error(`Failed to resolve "${t.name}".`); continue; }
       const fmtA = (a) => (a.v === 4 ? ipStr(a.n) : fmtAddr6(a.n));
-      if (o.verbose > 1 && r.addrs.length > 1) err(`Warning: Hostname ${t.name} resolves to ${r.addrs.length} IPs. Using ${fmtA(v4[0])}.`);
+      if (o.verbose > 1 && r.addrs.length > 1) error(`Warning: Hostname ${t.name} resolves to ${r.addrs.length} IPs. Using ${fmtA(v4[0])}.`);
       const targets = o.resolveAll ? v4 : [v4[0]];
       const others = r.addrs.filter((a) => !targets.includes(a)).map(fmtA);
       const mine = new Set(targets.map((a) => a.n >>> 0));
@@ -1289,7 +1463,7 @@ async function scanAll(A) {
     const d = dev();
     if (isOwn(d, h.ip)) { h.loop = true; h.ifname = 'lo'; h.src = (h.ip >>> 24) === 127 ? h.ip : h.ip; h.direct = true; return true; }
     const r = lookupRoute(d, h.ip);
-    if (!r || r.null0 || !r.iface || !r.iface.rt || r.iface.rt.ip == null) { err(`setup_target: failed to determine route to ${nameIP(h)}`); return false; }
+    if (!r || r.null0 || !r.iface || !r.iface.rt || r.iface.rt.ip == null) { error(`setup_target: failed to determine route to ${nameIP(h)}`); return false; }
     h.ifname = r.iface.id; h.src = r.iface.rt.ip >>> 0; h.direct = r.via == null; h.eth = !!r.iface.rt.mac;
     return true;
   };
@@ -1298,7 +1472,7 @@ async function scanAll(A) {
   // ── --packet-trace：PacketTrace::trace、traceArp、traceConnect（時間從程式啟動算；-d2 以上印得更詳細） ──
   const DET = o.debugging >= 3 ? HIGH : o.debugging === 2 ? MEDIUM : LOW;
   const tsec = (t) => (t - T0).toFixed(4);
-  const traceConn = (t, h, port, msg) => { if (o.packetTrace) out(`CONN (${tsec(t)}s) TCP localhost > ${h.ipS}:${port} => ${msg}`); };
+  const traceConn = (t, h, port, msg) => { if (o.packetTrace) tro(`CONN (${tsec(t)}s) TCP localhost > ${h.ipS}:${port} => ${msg}`); };
   // 送出去的探測（和 tcpdump、pcap 匯出的是同一個封包；訊框的 len 是整個乙太網路訊框，IP 封包加 14）
   const sentFrame = (h, pr, o2, r, len, t) => {
     const k = pr.k, icmp = k === 'echo' || k === 'timestamp';
@@ -1328,9 +1502,9 @@ async function scanAll(A) {
     if (!r || r.eperm) return;
     if (pr.k === 'connect') { const e = connectErrno(r); if (e !== null) traceConn(t, h, pr.port, e === 0 ? 'Connected' : STRERR[e] || e); return; }
     if (!o.packetTrace) return;
-    if (pr.k === 'arp') { if (r.got === 'arp') out(`RCVD (${tsec(t)}s) ARP ${arpInfo(false, h.ipS, null, r.mac)}`); return; }
+    if (pr.k === 'arp') { if (r.got === 'arp') tro(`RCVD (${tsec(t)}s) ARP ${arpInfo(false, h.ipS, null, r.mac)}`); return; }
     const fr = replyFrame(h, pr, r, t);
-    if (fr) out(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes(fr), DET)}`);
+    if (fr) tro(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes(fr), DET)}`);
   };
 
   // ── 送一個探測（engine/nmapscan.js），記下封包數 ──
@@ -1364,7 +1538,7 @@ async function scanAll(A) {
     if (kind === 'connect') traceConn(t, h, pr.port, 'Operation now in progress');
     else {
       sentPk++; sentB += len;
-      if (o.packetTrace) out(kind === 'arp' ? `SENT (${tsec(t)}s) ARP ${arpInfo(true, h.ipS, ipStr(srcFor(d, h.ip)))}` : `SENT (${tsec(t)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, o2, r, len, t)), DET)}`);
+      if (o.packetTrace) tro(kind === 'arp' ? `SENT (${tsec(t)}s) ARP ${arpInfo(true, h.ipS, ipStr(srcFor(d, h.ip)))}` : `SENT (${tsec(t)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, o2, r, len, t)), DET)}`);
     }
     if (!r.got) return null;
     if (kind !== 'connect') {
@@ -1395,7 +1569,7 @@ async function scanAll(A) {
       rcvd: traceRcvd,
       pingOk: extra.pingOk, pingScore: extra.pingScore,
       finish: (h, pending, t) => { if (h.timedOutScan) timedOutHosts++; onFinish(h, pending, t); },
-      log: (t, text, plain) => out(text),
+      log: (t, text, isPlain) => (isPlain ? plain(text) : out(text)),
       verbose: o.verbose, ipStr: (h) => h.ipS, hostTimeout: o.hostTimeout,
     };
     const gen = ultraScan(U);
@@ -1438,13 +1612,21 @@ async function scanAll(A) {
   };
 
   // ── 主機探索 ──
-  const markUp = (h, reason) => { h.flags = 'up'; h.reason = reason; };
+  // ultrascan_host_pspec_update：要掃連接埠的時候（-sn 以外），主機探索一發現主機開著就先寫一個 <hosthint>。
+  // ARP 回應的原因與 MAC 位址在這之前就記下了；IP 層的 ping 與 connect() 是之後才記，所以這時候寫的還是原來的原因（通常是 unknown-response）、也還沒有 MAC
+  const markUp = (h, reason, arp) => {
+    const was = h.flags;
+    if (arp) h.reason = reason;
+    h.flags = 'up';
+    if (was !== 'up' && !o.noportscan) { X.start('hosthint'); xmlHostInfo(h, 'up', arp, true); X.end(); X.nl(); LG.flush(); }
+    h.reason = reason;
+  };
   const arpPing = async (batch) => {
     for (const h of batch) h.to.timeout = Math.max(o.minRtt, Math.min(o.initialRtt, 200)) * 1000;
     await runScan('arp', batch, () => [{ k: 'arp' }], (h, pr, r) => {
       if (r.got !== 'arp') return 'final';
-      markUp(h, { id: 'arp-response' });
       h.mac = r.mac;
+      markUp(h, { id: 'arp-response' }, true);
       return 'up';
     }, (h) => { if (h.flags !== 'up') { h.flags = 'down'; h.reason = { id: 'no-response' }; } }, { P: { ...P, initialRtt: Math.max(o.minRtt, Math.min(o.initialRtt, 200)) } });
   };
@@ -1466,7 +1648,7 @@ async function scanAll(A) {
         if (e === null) return 'unknown';
         if (e === 0) { markUp(h, { id: 'syn-ack' }); return 'up'; }
         const c = CONNECT_RESULT[e];
-        if (c.strange) { err(`Strange read error from ${h.ipS} (${c.strange})`); return 'final-nt'; }
+        if (c.strange) { error(`Strange read error from ${h.ipS} (${c.strange})`); return 'final-nt'; }
         if (e === 'ECONNREFUSED' && o.ignoreRst) return 'final-nt';
         if (c.host === 'up') { markUp(h, { id: c.reason }); return 'up'; }
         h.flags = 'down'; h.reason = { id: c.reason }; return 'down';
@@ -1503,7 +1685,7 @@ async function scanAll(A) {
         if (f.errno) err(`mass_dns: warning: Unable to open /etc/resolv.conf. Try using --system-dns or specify valid servers with --dns-servers: ${String(f.errno).replace(/ \(\d+\)$/, '')}`);
         else for (const raw of f.text.split('\n')) { const m = raw.replace(/[#\r].*$/, '').replace(/^[ \t]+/, '').match(/^nameserver\s*(\S{1,46})/); if (m) add(m[1]); }
       }
-      if (!servs.length) err('mass_dns: warning: Unable to determine any DNS servers. Reverse DNS is disabled. Try using --system-dns or specify valid servers with --dns-servers');
+      if (!servs.length) error('mass_dns: warning: Unable to determine any DNS servers. Reverse DNS is disabled. Try using --system-dns or specify valid servers with --dns-servers');
       const hf = ctx.readFile('/etc/hosts');
       if (!hf.errno) for (const raw of hf.text.split('\n')) { const m = raw.replace(/#.*$/, '').match(/^\s*(\S{1,45})\s+(\S{1,255})/); const ip = m && parseIp(m[1]); if (ip != null && !cache.has(ip >>> 0)) cache.set(ip >>> 0, m[2]); }
     }
@@ -1681,27 +1863,62 @@ async function scanAll(A) {
   };
 
   // ── 輸出（output.cc） ──
-  const hostHeader = (h) => {
-    if (h.flags === 'up' || o.listscan) out(`Nmap scan report for ${nameIP(h)}`);
-    else if (h.flags === 'down' && (o.verbose || o.alwaysResolve)) { out(`Nmap scan report for ${nameIP(h)} [host down${o.reason ? `, received ${h.reason ? h.reason.id : 'no-response'}` : ''}]`); return; }
-    else return;
-    if (o.listscan) return;
-    const lat = h.to && h.to.srtt !== -1 ? ` (${sigDigits(h.to.srtt / 1e6, 2)}s latency)` : '';
-    out(`Host is up${o.reason && h.reason ? `, received ${h.reason.id}${h.reason.ttl ? ` ttl ${h.reason.ttl}` : ''}` : ''}${lat}.`);
-    if (h.others && h.others.length) out(`Other addresses for ${h.typed} (not scanned): ${h.others.join(' ')}`);
-    if (h.typed && h.rdns && h.rdns.toLowerCase() !== h.typed.toLowerCase()) out(`rDNS record for ${h.ipS}: ${h.rdns}`);
-  };
-  const macInfo = (h) => {
-    if (!h.mac || h.loop) return;
+  // MAC 位址與廠商（第一次要印出來的時候讀 nmap-mac-prefixes，算一點時間；主機探索時的 hosthint 不算）
+  const macOf = (h, hint) => {
+    if (!h.mac || h.loop) return null;
     const m = h.mac.toUpperCase().replace(/[^0-9A-F]/g, '');
     used.add('nmap-mac-prefixes');
-    if (!macRead) { macRead = true; now += 0.008; } // 第一次要印廠商：讀 nmap-mac-prefixes
-    out(`MAC Address: ${m.match(/../g).join(':')} (${MAC_VENDOR.get(m.slice(0, 6)) || 'Unknown'})`);
+    if (!macRead && !hint) { macRead = true; now += 0.008; }
+    return { text: m.match(/../g).join(':'), vendor: MAC_VENDOR.get(m.slice(0, 6)) || null };
+  };
+  const hostName = (h) => h.rdns || '';
+  // write_xml_initial_hostinfo：<status>、<address>（有 MAC 的話再一個）、<hostnames>（有名字或主機開著）
+  const xmlHostInfo = (h, status, withMac = true, hint = false) => {
+    const r = h.reason;
+    X.open('status'); X.attr('state', status); X.attr('reason', r ? r.id : 'unknown-response'); X.attr('reason_ttl', (r && r.ttl) || 0); X.closeEmpty(); X.nl();
+    X.empty('address', [['addr', h.ipS], ['addrtype', 'ipv4']]); X.nl();
+    const mac = withMac ? macOf(h, hint) : null;
+    if (mac) { X.open('address'); X.attr('addr', mac.text); X.attr('addrtype', 'mac'); if (mac.vendor) X.attr('vendor', mac.vendor); X.closeEmpty(); X.nl(); }
+    if (h.typed || hostName(h) || status === 'up') {
+      X.start('hostnames'); X.nl();
+      if (h.typed) { X.empty('hostname', [['name', h.typed], ['type', 'user']]); X.nl(); }
+      if (hostName(h)) { X.empty('hostname', [['name', hostName(h)], ['type', 'PTR']]); X.nl(); }
+      X.end(); X.nl();
+    }
+    LG.flush();
+  };
+  // write_host_header 與 write_host_status
+  const hostHeader = (h) => {
+    const up = h.flags === 'up';
+    if (up || o.listscan) plain(`Nmap scan report for ${nameIP(h)}`);
+    else if (h.flags === 'down' && (o.verbose || o.alwaysResolve)) plain(`Nmap scan report for ${nameIP(h)} [host down${o.reason ? `, received ${h.reason ? h.reason.id : 'no-response'}` : ''}]`);
+    if (o.listscan) { mach(`Host: ${h.ipS} (${hostName(h)})\tStatus: Unknown\n`); xmlHostInfo(h, 'unknown'); }
+    else {
+      xmlHostInfo(h, up ? 'up' : 'down');
+      if (up) {
+        const lat = h.to && h.to.srtt !== -1 ? ` (${sigDigits(h.to.srtt / 1e6, 2)}s latency)` : '';
+        plain(`Host is up${o.reason ? `, received ${h.reason ? h.reason.id : 'unknown-response'}` : ''}${o.reason && h.reason && h.reason.ttl ? ` ttl ${h.reason.ttl}` : ''}${lat}.`);
+        mach(`Host: ${h.ipS} (${hostName(h)})\tStatus: Up\n`);
+      } else if (h.flags === 'down') mach(`Host: ${h.ipS} (${hostName(h)})\tStatus: Down\n`);
+    }
+    if (h.typed && h.others && h.others.length) plain(`Other addresses for ${h.typed} (not scanned): ${h.others.join(' ')}`);
+    if (h.typed && h.rdns && h.rdns !== h.typed) plain(`rDNS record for ${h.ipS}: ${h.rdns}`);
+  };
+  const macInfo = (h) => { const m = macOf(h); if (m) plain(`MAC Address: ${m.text} (${m.vendor || 'Unknown'})`); };
+  // printtimes：-d 的「Final times for host」（只在螢幕上）與 XML 的 <times>
+  const printTimes = (h) => {
+    const to = h.to;
+    if (!to || (to.srtt === -1 && to.rttvar === -1)) return;
+    const [a, b, c] = [to.srtt, to.rttvar, to.timeout].map(Math.trunc);
+    if (o.debugging) out(`Final times for host: srtt: ${a} rttvar: ${b}  to: ${c}`);
+    X.empty('times', [['srtt', a], ['rttvar', b], ['to', c]]); X.nl();
   };
   const portOutput = (h) => {
     const all = [...h.ports.values()];
-    if (!all.length) return;
-    if (o.verbose > 1 || o.debugging) out(`Scanned at ${ctx.strftime('%Y-%m-%d %H:%M:%S %Z', ctx.msAt(h.t0))} for ${Math.trunc(ctx.msAt(h.t1) / 1000) - Math.trunc(ctx.msAt(h.t0) / 1000)}s`);
+    if (o.noportscan || !all.length) return;
+    X.start('ports');
+    mach(`Host: ${h.ipS} (${hostName(h)})`);
+    if (o.verbose > 1 || o.debugging) plain(`Scanned at ${ctx.strftime('%Y-%m-%d %H:%M:%S %Z', ctx.msAt(h.t0))} for ${Math.trunc(ctx.msAt(h.t1) / 1000) - Math.trunc(ctx.msAt(h.t0) / 1000)}s`);
     const count = {};
     for (const p of all) count[p.state] = (count[p.state] || 0) + 1;
     const max = 25 * ((o.verbose + 1) + 20 * o.debugging);
@@ -1714,31 +1931,57 @@ async function scanAll(A) {
     };
     const states = Object.keys(count).filter(ignored).sort((a, b) => count[b] - count[a] || ST[a] - ST[b]);
     const shown = all.filter((p) => !states.includes(p.state));
-    if (states.length) {
-      if (!shown.length) out(`All ${all.length} scanned ports on ${nameIP(h)} are in ignored states.`);
-      const parts = [];
-      for (const s of states) {
-        // 每一種（原因、協定）一段，多的在前；一樣多的時候後面建的在前（portreasons.cc 的合併排序）
-        const groups = [];
-        for (const p of all.filter((x) => x.state === s).sort((a, b) => a.port - b.port)) {
-          const rid = p.reason ? p.reason.id : 'no-response';
-          let g = groups.find((x) => x.rid === rid && x.proto === p.proto);
-          if (!g) groups.push((g = { rid, proto: p.proto, n: 0 }));
-          g.n++;
+    let line = '';
+    states.forEach((s, si) => {
+      X.open('extraports'); X.attr('state', s); X.attr('count', count[s]); X.closeStart(); X.nl();
+      if (si === 0) {
+        if (!shown.length) {
+          plain(`All ${all.length} scanned ports on ${nameIP(h)} are in ignored states.`);
+          // -oG 只寫得下一種被略過的狀態
+          mach('\tPorts: ');
+          if (states.length === 1) mach(`\tIgnored State: ${s} (${count[s]})`);
         }
-        const sorted = groups.map((g, i) => ({ ...g, i })).sort((a, b) => b.n - a.n || b.i - a.i);
-        for (const g of sorted) parts.push(`${g.n} ${s} ${g.proto} port${count[s] === 1 ? '' : 's'} (${g.rid})`);
+        line += 'Not shown: ';
+      } else line += ', ';
+      // 每一種（原因、協定）一段，多的在前；一樣多的時候後面建的在前（portreasons.cc 的合併排序）
+      const groups = [];
+      for (const p of all.filter((x) => x.state === s).sort((a, b) => a.port - b.port)) {
+        const rid = p.reason ? p.reason.id : 'no-response';
+        let g = groups.find((x) => x.rid === rid && x.proto === p.proto);
+        if (!g) groups.push((g = { rid, proto: p.proto, n: 0, ports: [] }));
+        g.n++; g.ports.push(p.port);
       }
-      out(`Not shown: ${parts.join(', ')}`);
-    } else out('');
-    if (!shown.length) return;
+      const sorted = groups.map((g, i) => ({ ...g, i })).sort((a, b) => b.n - a.n || b.i - a.i);
+      sorted.forEach((g, gi) => {
+        X.open('extrareasons'); X.attr('reason', g.rid); X.attr('count', g.n); X.attr('proto', g.proto); X.raw(` ports="${rangeList(g.ports)}"`); X.closeEmpty(); X.nl();
+        line += `${gi ? ', ' : ''}${g.n} ${s} ${g.proto} port${count[s] === 1 ? '' : 's'} (${g.rid})`;
+      });
+      X.end(); X.nl();
+    });
+    plain(line);
+    if (!shown.length) { X.end(); X.nl(); LG.flush(); return; }
     used.add('nmap-services');
-    if (o.defeatRst && shown.some((p) => p.state === 'filtered')) out('Some closed ports may be reported as filtered due to --defeat-rst-ratelimit');
     const rows = [['PORT', 'STATE', 'SERVICE', ...(o.reason ? ['REASON'] : [])]];
     const order = { tcp: 0, udp: 1, sctp: 2 };
-    for (const p of shown.sort((a, b) => order[a.proto] - order[b.proto] || a.port - b.port)) rows.push([`${p.port}/${p.proto}`, p.state, svcName(p.proto, p.port), ...(o.reason ? [reasonStr(p.reason)] : [])]);
+    mach('\tPorts: ');
+    shown.sort((a, b) => order[a.proto] - order[b.proto] || a.port - b.port).forEach((p, i) => {
+      const name = svcName(p.proto, p.port), known = name !== 'unknown';
+      rows.push([`${p.port}/${p.proto}`, p.state, name, ...(o.reason ? [reasonStr(p.reason)] : [])]);
+      // -oG：服務名稱裡的 / 換成 |；nmap-services 裡沒有的埠，名稱是空的
+      mach(`${i ? ', ' : ''}${p.port}/${p.state}/${p.proto}//${known ? name.replace(/\//g, '|') : ''}///`);
+      X.open('port'); X.attr('protocol', p.proto); X.attr('portid', p.port); X.closeStart();
+      X.open('state'); X.attr('state', p.state); X.attr('reason', p.reason ? p.reason.id : 'no-response'); X.attr('reason_ttl', (p.reason && p.reason.ttl) || 0);
+      if (p.reason && p.reason.from != null) X.attr('reason_ip', ipStr(p.reason.from));
+      X.closeEmpty();
+      if (known) X.empty('service', [['name', name], ['method', 'table'], ['conf', 3]]);
+      X.end(); X.nl();
+    });
+    if (states.length === 1 && count[states[0]] > 0) mach(`\tIgnored State: ${states[0]} (${count[states[0]]})`);
+    X.end(); X.nl();
+    if (o.defeatRst && TCPScan(o) && count.filtered > 0) plain('Some closed ports may be reported as filtered due to --defeat-rst-ratelimit');
     const w = rows[0].map((_, c) => Math.max(...rows.map((r) => r[c].length)));
-    for (const r of rows) out(r.map((cell, c) => (c < r.length - 1 ? cell + ' '.repeat(w[c] - cell.length + 1) : cell)).join(''));
+    LG.lw(LOG_PLAIN, rows.map((r) => r.map((cell, c) => (c < r.length - 1 ? cell + ' '.repeat(w[c] - cell.length + 1) : cell)).join('') + '\n').join(''));
+    LG.flush();
   };
 
   // ── 連接埠掃描 ──
@@ -1772,7 +2015,7 @@ async function scanAll(A) {
         if (e === 0) { state = 'open'; reason = { id: 'syn-ack' }; } else {
           const c = CONNECT_RESULT[e];
           // 探測直接丟掉（destroyOutstandingProbe）：不重送，埠沒有更新，報告裡是預設的狀態
-          if (c.strange) { err(`Strange read error from ${h.ipS} (${c.strange})`); if (!h.ports.has(proto + '/' + pr.port)) h.ports.set(proto + '/' + pr.port, { proto, port: pr.port, state: deflt, reason: { id: 'no-response' } }); return 'final-nt'; }
+          if (c.strange) { error(`Strange read error from ${h.ipS} (${c.strange})`); if (!h.ports.has(proto + '/' + pr.port)) h.ports.set(proto + '/' + pr.port, { proto, port: pr.port, state: deflt, reason: { id: 'no-response' } }); return 'final-nt'; }
           state = c.state; reason = { id: c.reason };
         }
       } else if (r.got === 'synack') { if (kind !== 'syn') return 'final'; state = 'open'; reason = { id: 'syn-ack', ttl }; }
@@ -1782,7 +2025,7 @@ async function scanAll(A) {
         const c = r.code;
         if (c === 3 && kind === 'udp' && from == null) state = 'closed';
         else if (UNREACH_REASON[c]) state = 'filtered';
-        else { err(`Unexpected ICMP type/code 3/${c} unreachable packet:`); return 'unknown'; }
+        else { error(`Unexpected ICMP type/code 3/${c} unreachable packet:`); return 'unknown'; }
         reason = { id: UNREACH_REASON[c] || 'dest-unreach', ttl, ...(from != null ? { from } : {}) };
       } else if (r.got === 'timex') { state = 'filtered'; reason = { id: 'time-exceeded', ttl, ...(from != null ? { from } : {}) }; }
       else return 'unknown';
@@ -1817,11 +2060,11 @@ async function scanAll(A) {
       if (!h) break;
       if (h.flags === 'up' && !o.listscan) hostsUp++;
       if ((o.noportscan && !o.traceroute && !o.script) || o.listscan) {
-        if (h.flags === 'up' || o.listscan || (o.verbose && !o.openOnly)) { hostHeader(h); if (h.flags === 'up') macInfo(h); }
+        if (h.flags === 'up' || o.listscan || (o.verbose && !o.openOnly)) { X.start('host'); hostHeader(h); if (h.flags === 'up') macInfo(h); printTimes(h); X.end(); X.nl(); LG.flush(); }
         ipsScanned++;
         continue;
       }
-      if (h.flags !== 'up') { if (o.verbose && !o.openOnly) hostHeader(h); ipsScanned++; continue; }
+      if (h.flags !== 'up') { if (o.verbose && !o.openOnly) { X.start('host'); hostHeader(h); X.end(); X.nl(); } ipsScanned++; continue; }
       if (group.length && !sameGroup(group[0], h)) { pending = h; hostsUp--; break; }
       group.push(h);
     }
@@ -1833,29 +2076,46 @@ async function scanAll(A) {
       if (o.udpscan) await portScan('udp', group);
       if (o.connectscan) await portScan('connect', group);
     }
+    const secOf = (t) => Math.trunc(ctx.msAt(t) / 1000);
     for (const h of group) {
       if (h.t1 == null) h.t1 = now;
-      if (h.timedOutScan) { out(`Skipping host ${nameIP(h)} due to host timeout`); continue; }
+      if (h.timedOutScan) {
+        X.open('host'); X.attr('starttime', secOf(h.t0)); X.attr('endtime', secOf(h.t1)); X.attr('timedout', 'true'); X.closeStart();
+        hostHeader(h); printTimes(h);
+        X.end(); X.nl();
+        plain(`Skipping host ${nameIP(h)} due to host timeout`);
+        mach(`Host: ${h.ipS} (${hostName(h)})\tStatus: Timeout\n`);
+        continue;
+      }
       if (o.openOnly && ![...h.ports.values()].some((p) => p.state === 'open')) continue;
+      X.open('host'); X.attr('starttime', secOf(h.t0)); X.attr('endtime', secOf(h.t1)); X.closeStart();
       hostHeader(h);
       portOutput(h);
       macInfo(h);
-      out('');
+      printTimes(h);
+      LG.lw(LOG_PLAIN | LOG_MACHINE, '\n');
+      X.end(); X.nl();
     }
+    LG.flush();
     ipsScanned += group.length;
   }
 
   // ── printdatafilepaths、printfinaloutput ──
   const files = [...used].filter((f) => f !== 'nmap-payloads').sort();
-  if (files.length && o.verbose && !o.debugging) out('Read data files from: /usr/bin/../share/nmap');
-  else if (files.length && o.debugging) out(`Read from /usr/bin/../share/nmap: ${files.join(' ')}.`);
-  else if (!files.length && o.debugging) out('No data files read.');
-  if (!anyTarget || ipsScanned === 0) err('WARNING: No targets were specified, so 0 hosts scanned.');
+  if (files.length && o.verbose && !o.debugging) plain('Read data files from: /usr/bin/../share/nmap');
+  else if (files.length && o.debugging) plain(`Read from /usr/bin/../share/nmap: ${files.join(' ')}.`);
+  else if (!files.length && o.debugging) plain('No data files read.');
+  if (!anyTarget || ipsScanned === 0) error('WARNING: No targets were specified, so 0 hosts scanned.');
   else if (ipsScanned === 1 && hostsUp === 0 && !o.listscan && o.pingtype !== PG.NONE) out('Note: Host seems down. If it is really up, but blocking our ping probes, try -Pn');
-  else if (hostsUp && o.udpscan && o.defeatIcmp) out('WARNING: Some ports marked closed|filtered may actually be open. For more accurate results, do not use --defeat-icmp-ratelimit .');
-  const secs = now - T0;
-  out(`Nmap done: ${ipsScanned} IP address${ipsScanned === 1 ? '' : 'es'} (${hostsUp} host${hostsUp === 1 ? '' : 's'} up) scanned in ${secs.toFixed(2)} seconds`);
-  if (o.verbose && o.root && RawScan(o) && !o.connectscan) out(`           Raw packets sent: ${sentPk} (${fmtBytes(sentB)}) | Rcvd: ${rcvdPk} (${fmtBytes(rcvdB)})`);
+  else if (hostsUp && o.udpscan && o.defeatIcmp) plain('WARNING: Some ports marked closed|filtered may actually be open. For more accurate results, do not use --defeat-icmp-ratelimit .');
+  const secs = now - T0, sk = (l) => LG.lw(LOG_STDOUT | LOG_SKID, l + '\n');
+  const summary = `${ipsScanned} IP address${ipsScanned === 1 ? '' : 'es'} (${hostsUp} host${hostsUp === 1 ? '' : 's'} up) scanned in ${secs.toFixed(2)} seconds`;
+  sk(`Nmap done: ${summary}`);
+  if (o.verbose && o.root && RawScan(o) && !o.connectscan) sk(`           Raw packets sent: ${sentPk} (${fmtBytes(sentB)}) | Rcvd: ${rcvdPk} (${fmtBytes(rcvdB)})`);
+  runstats('success');
+  LG.lw(LOG_NORMAL | LOG_MACHINE, `# Nmap done at ${ctx.strftime('%a %b %e %H:%M:%S %Y', ctx.msAt(now))} -- ${summary}\n`);
+  X.end(); X.nl();
+  LG.flush();
   if (now > (st().clock || 0)) await ctx.sleepUntil(now);
   return 0;
 }

@@ -16682,21 +16682,30 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
   const FILES = { '/etc/resolv.conf': 'nameserver 192.0.2.53\nsearch .\n', '/etc/hosts': '127.0.0.1 localhost\n127.0.1.1 pc\n\n# The following lines are desirable for IPv6 capable hosts\n::1     ip6-localhost ip6-loopback\n' };
   // 一次 nmap：out 是 stdout、err 是 stderr（照順序），all 是兩個合在一起；時鐘照 sleepUntil 走
   const nmap = async (s, from, line, o = {}) => {
-    const out = [], err = [], all = [], hints = [];
+    const out = [], err = [], all = [], hints = [], written = o.written || {}, writes = [];
     const words = line.split(' ').filter(Boolean), sudo = words[0] === 'sudo';
     const code = await nmapRun(['nmap', ...(sudo ? words.slice(1) : words)], {
       root: sudo, env: o.env || {}, user: 'user', state: () => s, devId: from,
       out: (l) => { out.push(l); all.push(l); }, err: (l) => { err.push(l); all.push('E:' + l); }, hint: (t) => hints.push(t),
       msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
-      strftime: (f, ms) => { const d = new Date(ms + 8 * 3600000), p = (n) => String(n).padStart(2, '0'); return f.replace('%Y', d.getUTCFullYear()).replace('%m', p(d.getUTCMonth() + 1)).replace('%d', p(d.getUTCDate())).replace('%H', p(d.getUTCHours())).replace('%M', p(d.getUTCMinutes())).replace('%S', p(d.getUTCSeconds())).replace('%Z', 'CST'); },
+      strftime: (f, ms) => { const d = new Date(ms + 8 * 3600000), p = (n) => String(n).padStart(2, '0'); return f.replace('%Y', d.getUTCFullYear()).replace('%m', p(d.getUTCMonth() + 1)).replace('%d', p(d.getUTCDate())).replace('%H', p(d.getUTCHours())).replace('%M', p(d.getUTCMinutes())).replace('%S', p(d.getUTCSeconds())).replace('%Z', 'CST')
+        .replace('%a', 'SunMonTueWedThuFriSat'.substr(d.getUTCDay() * 3, 3)).replace('%b', 'JanFebMarAprMayJunJulAugSepOctNovDec'.substr(d.getUTCMonth() * 3, 3)).replace('%e', String(d.getUTCDate()).padStart(2, ' ')); },
       sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = Math.ceil(t); return {}; },
       yieldUI: async () => {},
       readFile: (p) => { const v = o.files && p in o.files ? o.files[p] : FILES[p]; return v != null ? { text: v } : { errno: 'No such file or directory (2)' }; },
       resolve: (nm) => (nm === 'web' ? { addrs: [{ v: 4, n: parseIp('192.0.2.10') }] } : { addrs: [], eai: 'Name or service not known' }),
       rdns: (ip, server) => { if (o.rdns) return o.rdns(ip, server); const t = [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join('.'); return { name: NAMES[t] || null, rcode: NAMES[t] ? 0 : 3, ms: 2 }; },
       sysRdns: (ip) => { const t = [ip >>> 24, (ip >>> 16) & 255, (ip >>> 8) & 255, ip & 255].join('.'); return { name: NAMES[t] || null, ms: 2 }; },
+      // 寫檔案：家目錄與 /tmp 以外的是 Permission denied；o.written 是之前寫過的（--append-output 用），每次寫一批記在 writes
+      writeFile: (p, lines, append) => {
+        if (!/^(\/tmp\/|\/home\/user\/|[^/])/.test(p)) return 'Permission denied';
+        if (/^\/tmp\/nope\//.test(p)) return 'No such file or directory';
+        if (!append || !(p in written)) written[p] = append && written[p] ? written[p] : [];
+        written[p].push(...lines); writes.push(p);
+        return '';
+      },
     });
-    return { code, out, err, all, hints };
+    return { code, out, err, all, hints, files: written, writes };
   };
   {
     const s = fresh();
@@ -16882,6 +16891,72 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
     const sy = await nmap(s, 'pc', '-v --system-dns -sn 192.0.2.1');
     ok(sy.out.includes('Initiating System DNS resolution of 1 host. at 09:00') && sy.out.includes('Nmap scan report for _gateway (192.0.2.1)'),
     '--system-dns：getnameinfo 一個一個問');
+  }
+  {
+    // -oN / -oG / -oX / -oS / -oA（output.cc 的 log_write 分到各個檔案；xml.cc 寫 XML）
+    const s = fresh();
+    const A = await nmap(s, 'pc', 'sudo -v -oA scan 192.0.2.10 192.0.2.99');
+    const N = A.files['scan.nmap'] || [], G = A.files['scan.gnmap'] || [], X = A.files['scan.xml'] || [];
+    const head = '# Nmap 7.94SVN scan initiated Mon Jan  5 09:00:00 2026 as: nmap -v -oA scan 192.0.2.10 192.0.2.99';
+    const done = /^# Nmap done at Mon Jan {2}5 09:00:0\d 2026 -- 2 IP addresses \(1 host up\) scanned in \d+\.\d\d seconds$/;
+    ok(A.code === 0 && N[0] === head && done.test(N[N.length - 1])
+      && J(N.slice(1, -1)) === J(A.out.filter((l) => !/^(Starting Nmap|Initiating|Scanning|Completed|Discovered|Nmap done:|  +Raw packets)/.test(l)))
+      && N.includes('Nmap scan report for 192.0.2.99 [host down]') && N.includes('80/tcp  open  http') && N.includes('Read data files from: /usr/bin/../share/nmap')
+      && !N.some((l) => /^(Starting|Initiating|Nmap done:)/.test(l)),
+    '-oN：第一行「# Nmap … scan initiated <ctime> as: <參數>」、最後一行「# Nmap done at」；中間是 LOG_PLAIN 的行（Starting、Initiating、Nmap done: 這些只在螢幕上）');
+    ok(G[0] === head && /^# Ports scanned: TCP\(1000;1,3-4,6-7,9,13,17,19-26,.*,65389\) UDP\(0;\) SCTP\(0;\) PROTOCOLS\(0;\)$/.test(G[1])
+      && J(G.slice(2, -1)) === J(['Host: 192.0.2.99 ()\tStatus: Down', 'Host: 192.0.2.10 ()\tStatus: Up', 'Host: 192.0.2.10 ()\tPorts: 80/open/tcp//http///, 443/open/tcp//https///\tIgnored State: closed (998)'])
+      && done.test(G[G.length - 1]),
+    '-oG：-v 的話寫掃了哪些埠；每台主機一行 Status、一行 Ports（port/state/proto//service//version/）與 Ignored State');
+    const xs = X.join('\n');
+    ok(J(X.slice(0, 4)) === J(['<?xml version="1.0" encoding="UTF-8"?>', '<!DOCTYPE nmaprun>', '<?xml-stylesheet href="file:///usr/bin/../share/nmap/nmap.xsl" type="text/xsl"?>', '<!-- Nmap 7.94SVN scan initiated Mon Jan  5 09:00:00 2026 as: nmap -v -oA scan 192.0.2.10 192.0.2.99 -->'])
+      && /^<nmaprun scanner="nmap" args="nmap -v -oA scan 192\.0\.2\.10 192\.0\.2\.99" start="\d+" startstr="Mon Jan {2}5 09:00:00 2026" version="7\.94SVN" xmloutputversion="1\.05">$/.test(X[4])
+      && /^<scaninfo type="syn" protocol="tcp" numservices="1000" services="1,3-4,6-7,9,13,.*,65389"\/>$/.test(X[5]) && X[6] === '<verbose level="1"/>' && X[7] === '<debugging level="0"/>'
+      && /<hosthint><status state="up" reason="arp-response" reason_ttl="0"\/>\n<address addr="192\.0\.2\.10" addrtype="ipv4"\/>\n<address addr="[0-9A-F:]{17}" addrtype="mac" vendor="[^"]+"\/>\n<hostnames>\n<\/hostnames>\n<\/hosthint>/.test(xs)
+      && xs.includes('<host><status state="down" reason="no-response" reason_ttl="0"/>\n<address addr="192.0.2.99" addrtype="ipv4"/>\n</host>')
+      && /<host starttime="\d+" endtime="\d+"><status state="up" reason="arp-response" reason_ttl="0"\/>/.test(xs)
+      && /<ports><extraports state="closed" count="998">\n<extrareasons reason="reset" count="998" proto="tcp" ports="1,3-4,6-7,9,13,[^"]*"\/>\n<\/extraports>\n/.test(xs)
+      && xs.includes('<port protocol="tcp" portid="80"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="http" method="table" conf="3"/></port>\n<port protocol="tcp" portid="443">')
+      && /<\/ports>\n<times srtt="\d+" rttvar="\d+" to="\d+"\/>\n<\/host>\n<runstats><finished time="\d+" timestr="Mon Jan {2}5 09:00:0\d 2026" summary="Nmap done at Mon Jan {2}5 09:00:0\d 2026; 2 IP addresses \(1 host up\) scanned in \d+\.\d\d seconds" elapsed="\d+\.\d\d" exit="success"\/><hosts up="1" down="1" total="2"\/>\n<\/runstats>\n<\/nmaprun>$/.test(xs)
+      && (xs.match(/<host[ >]/g) || []).length === (xs.match(/<\/host>/g) || []).length,
+    '-oX：xml-stylesheet、註解、nmaprun、scaninfo；主機探索時的 hosthint（ARP 已經記下原因與 MAC）；host、ports、extraports／extrareasons、port、times、runstats');
+    const x = await nmap(s, 'pc', '-oX - -sn 192.0.2.10'), ns = await nmap(s, 'pc', '-oX - --no-stylesheet -sn 192.0.2.10');
+    const sty = await nmap(s, 'pc', '-oX - --stylesheet http://intra/n.xsl -sn 192.0.2.10'), web = await nmap(s, 'pc', '-oX - --webxml -sn 192.0.2.10');
+    ok(x.code === 0 && x.out[0] === '<?xml version="1.0" encoding="UTF-8"?>' && !x.out.some((l) => /^(Starting|Nmap done)/.test(l)) && x.out[x.out.length - 1] === '</nmaprun>'
+      && x.out.includes('<host><status state="up" reason="syn-ack" reason_ttl="0"/>') && !x.out.some((l) => /hosthint/.test(l)) && x.out.some((l) => /^<times /.test(l))
+      && !ns.out.some((l) => /xml-stylesheet/.test(l)) && /^<!-- Nmap 7\.94SVN scan initiated Mon Jan {2}5 09:00:\d\d 2026 as: nmap -oX - -&#45;no-stylesheet -sn 192\.0\.2\.10 -->$/.test(ns.out[2])
+      && sty.out[2] === '<?xml-stylesheet href="http://intra/n.xsl" type="text/xsl"?>' && web.out[2] === '<?xml-stylesheet href="https://svn.nmap.org/nmap/docs/nmap.xsl" type="text/xsl"?>',
+    '-oX -：XML 改寫到螢幕，原本的輸出丟掉；-sn 沒有 hosthint；註解裡的 -- 寫成 -&#45;；--no-stylesheet、--stylesheet、--webxml');
+    const ap = await nmap(s, 'pc', '-oN scan.txt --append-output -p 80 192.0.2.10', { written: { 'scan.txt': ['old line'] } });
+    const cl = await nmap(s, 'pc', '-oN scan.txt -p 80 192.0.2.10', { written: { 'scan.txt': ['old line'] } });
+    ok(ap.files['scan.txt'][0] === 'old line' && /^# Nmap 7\.94SVN scan initiated/.test(ap.files['scan.txt'][1]) && /^# Nmap 7\.94SVN scan initiated/.test(cl.files['scan.txt'][0]) && !cl.files['scan.txt'].includes('old line'),
+    '--append-output 接在後面；沒有的話清空重寫');
+    const pf = await nmap(s, 'pc', '-oN /tmp/a -oX /etc/x.xml 192.0.2.10'), pg = await nmap(s, 'pc', '-oG /tmp/nope/x 192.0.2.10');
+    ok(pf.code === 1 && J(pf.err) === J(['Failed to open XML output file /etc/x.xml for writing: Permission denied (13)']) && !pf.out.length && J(pf.files['/tmp/a']) === J(pf.err)
+      && J(pg.err) === J(['Failed to open machine output file /tmp/nope/x for writing: No such file or directory (2)']),
+    '打不開檔案：pfatal（「訊息: strerror (errno)」，沒有 QUITTING!）；先打開的 -oN 也寫進去；在 Starting 之前');
+    const fe = await nmap(s, 'pc', '-oN /tmp/f -oX - -e eth9 192.0.2.10');
+    ok(fe.code === 1 && J(fe.err) === J(['I cannot figure out what source address to use for device eth9, does it even exist?', 'QUITTING!'])
+      && /^<nmaprun><runstats><finished time="\d+" timestr="Mon Jan {2}5 09:00:\d\d 2026" summary="Nmap done at Mon Jan {2}5 09:00:\d\d 2026; 0 IP addresses \(0 hosts up\) scanned in 0\.0\d seconds" elapsed="0\.0\d" exit="error" errormsg="I cannot figure out what source address to use for device eth9, does it even exist\?"\/><hosts up="0" down="0" total="0"\/>$/.test(fe.out[0])
+      && J(fe.out.slice(1)) === J(['</runstats>', '</nmaprun>']) && J(fe.files['/tmp/f']) === J(['I cannot figure out what source address to use for device eth9, does it even exist?', 'QUITTING!']),
+    'fatal：stderr 與 -oN 都有；XML 還沒寫開頭的話只有 <nmaprun>，接著 exit="error" 的 runstats');
+    const sk = await nmap(s, 'pc', '-oS /tmp/k -p 80 192.0.2.10'), K = sk.files['/tmp/k'];
+    const norm = (l) => l.toLowerCase().replace(/4/g, 'a').replace(/3/g, 'e').replace(/0/g, 'o').replace(/[!|1]/g, 'i').replace(/[$z]/g, 's');
+    ok(K.length === sk.out.length && K.every((l, i) => norm(l) === norm(sk.out[i])) && K.join('') !== sk.out.join(''),
+    '-oS：和螢幕一樣的內容，字母隨機換成 4 3 !|1 0 $ z、大小寫亂換');
+    const pt = await nmap(s, 'pc', 'sudo --packet-trace -oN /tmp/t -p 80 192.0.2.10'), T = pt.files['/tmp/t'];
+    ok(T.some((l) => /^SENT \(\d+\.\d{4}s\) TCP /.test(l)) && T.some((l) => /^RCVD \(\d+\.\d{4}s\) TCP /.test(l)) && !T.some((l) => /^NSOCK/.test(l)) && pt.err.some((l) => /^NSOCK/.test(l)),
+    '--packet-trace：SENT／RCVD 也寫進 -oN（NSOCK 只在 stderr）');
+    const L = await nmap(s, 'pc', '-sL -oG - 192.0.2.1'), LX = await nmap(s, 'pc', '-sL -oX - 192.0.2.1');
+    ok(L.out.includes('Host: 192.0.2.1 (_gateway)\tStatus: Unknown') && LX.out.includes('<host><status state="unknown" reason="user-set" reason_ttl="0"/>') && LX.out.includes('<hostname name="_gateway" type="PTR"/>'),
+    '-sL：-oG 的 Status: Unknown，XML 是 unknown／user-set');
+    const to = await nmap(s, 'pc', 'sudo --host-timeout 20ms -oG /tmp/g -p- 192.0.2.10');
+    ok(to.out.includes('Skipping host 192.0.2.10 due to host timeout') && to.out[to.out.indexOf('Skipping host 192.0.2.10 due to host timeout') - 1].startsWith('Host is up')
+      && J(to.files['/tmp/g'].slice(1, -1)) === J(['Host: 192.0.2.10 ()\tStatus: Up', 'Host: 192.0.2.10 ()\tStatus: Timeout']),
+    '--host-timeout：先印主機的標頭，再「Skipping host」；-oG 是 Status: Timeout');
+    const d = await nmap(s, 'pc', '-d -p 80 192.0.2.10'), fi = d.out.findIndex((l) => /^Final times for host: srtt: \d+ rttvar: \d+ {2}to: \d+$/.test(l));
+    ok(fi > 0 && /^80\/tcp open {2}http +syn-ack$/.test(d.out[fi - 1]) && d.out[fi + 1] === '',
+    '-d：每台主機最後印 Final times for host（printtimes）');
   }
   {
     // 逾時的計算（timing.cc 的 adjust_timeouts2）
