@@ -3,7 +3,7 @@
 import { isEdge, tlocsOf } from '../csdwan.js';
 import { rlocOf, sdaArpProxy, sdaArpWhy, sdaSgt, nmrPrefix } from '../sda.js';
 import { aciArpProxy, aciArpWhy, aciZoning, aciDenyLog, fabricPath, epgOfIf } from '../aci.js';
-import { BCAST, countGiant, debugOf, flowTraceStart, onHop } from '../wire.js';
+import { BCAST, countGiant, debugOf, flowTraceStart, onHop, thFlags } from '../wire.js';
 import { sdwanPick, zoneHas, isMember, ZONE } from '../sdwan.js';
 import { CATALOG } from '../model.js';
 import { IPSEC_OVERHEAD, MTU_DEF, WIFI_MTU, icmpTypeMatch, ipMtu, isNexus, l2Mtu, mssClampOf, rxMtu } from '../mtu.js';
@@ -124,6 +124,7 @@ export function pktDesc(p) {
     : p.icmpErr === 'unreach' ? `ICMP Destination Unreachable (type 3 code ${p.code}，${UNREACH_NAME[p.code] || ''})`
     : p.icmpErr ? `ICMP 需要分段 (type 3 code 4，MTU ${p.mtu})`
     : p.proto === 'icmp' ? (p.icmp === 'timestamp' ? (p.reply ? 'ICMP Timestamp Reply (type 14)' : 'ICMP Timestamp Request (type 13)') : p.reply ? 'ICMP Echo Reply' : 'ICMP Echo Request')
+      : p.proto === 'tcp' && p.th ? `TCP [${thFlags(p.th)}]${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}`
       : p.proto === 'tcp' ? (p.rst && p.rstOnly && !p.reply ? `TCP RST → 埠 ${p.dport}` : p.rst && !p.reply ? `TCP RST, ACK → 埠 ${p.dport}` : p.rst ? `TCP RST（來自埠 ${p.sport}）` : p.fin ? `TCP FIN, ACK${p.reply ? `（來自埠 ${p.sport}）` : ` → 埠 ${p.dport}`}` : p.bulk ? `TCP 資料 ${p.len} 位元組${p.df ? '（DF）' : ''}` : p.ack ? `TCP ACK → 埠 ${p.dport}` : p.reply ? `TCP SYN-ACK（來自埠 ${p.sport}${p.retx ? '，重送' : ''}）` : `TCP SYN → 埠 ${p.dport}${p.retx ? `（第 ${p.retx} 次重送）` : ''}`)
         : p.proto === 'esp' ? 'ESP 加密封包' : p.proto === 'gre' ? 'GRE 封包' : p.natt ? 'NAT-T（UDP 4500 裡的 ESP）'
           : (p.reply ? `UDP 回應（來自埠 ${p.sport}）` : `UDP → 埠 ${p.dport}`);
@@ -538,7 +539,8 @@ export function deliver(dev, inIf, pkt, state) {
   // 家用路由器 / 光纖數據機：從網際網路連進來、又沒有對應的連接埠轉發，到這裡就被擋下
   if (fromWan && dev.kind === 'homerouter') return no(`${dev.name} 沒有 ${PROTO} ${pkt.dport} 的連接埠轉發：從網際網路連進來的連線到了它這裡就被擋下${dev.ont ? '，轉不到後面的路由器（兩層 NAT：後面那台設的連接埠轉發根本收不到）' : ''}`);
   // closed：到了目的地，那個埠沒有程式在聽 —— TCP 是對方回 RST，UDP 是對方回 ICMP Port Unreachable（traceroute 靠它知道到了）。防火牆對自己的位址默默丟掉
-  return (dev.kind === 'firewall' ? no : refuse)(`${dev.name} 沒有在 ${PROTO}/${pkt.dport} 提供服務（連線被拒絕）`);
+  if (dev.kind === 'firewall') return no(`${dev.name} 沒有在 ${PROTO}/${pkt.dport} 提供服務：打給防火牆自己、又沒有開的埠，它默默丟掉（不回 ${pkt.proto === 'udp' ? 'ICMP Port Unreachable' : 'RST'}）`);
+  return refuse(`${dev.name} 沒有在 ${PROTO}/${pkt.dport} 提供服務（連線被拒絕）`);
 }
 
 /** MAC 位址寫成 Cisco 的 xxxx.xxxx.xxxx */
@@ -763,7 +765,7 @@ export function forward(state, ctx, startId, pkt) {
     }
     // 已經建立的連線，半路上的封包來到防火牆時連線表裡卻沒有它（閒置太久被移除了）：FortiGate 不會把它當成新連線
     if (tr && !established && !pkt.reply && !ctx.mid) T('init_ip_session_common', `allocate a new session-${sessId({ proto: pkt.proto, ...o })}, tun_id=0.0.0.0`);
-    const lostSession = () => (T('ip_session_handler', 'no session matched'), drop(pkt.lone ? `${dev.name} 的連線表裡沒有這條連線：不是 SYN 開頭的 TCP 封包（只有 ACK），有狀態的防火牆直接丟掉` : haLostNote(state, dev) || `${dev.name} 的連線表裡已經沒有這條連線：閒置超過 ${sessionTtl(dev, { proto: 'tcp', st: 'est' })} 秒就會被移除。防火牆不會讓半路出現、不是 SYN 的 TCP 封包通過，直接丟棄 (no session matched)`));
+    const lostSession = () => (T('ip_session_handler', 'no session matched'), drop(pkt.lone ? `${dev.name} 的連線表裡沒有這條連線：不是 SYN 開頭的 TCP 封包（${pkt.th ? thFlags(pkt.th) : '只有 ACK'}），有狀態的防火牆直接丟掉` : haLostNote(state, dev) || `${dev.name} 的連線表裡已經沒有這條連線：閒置超過 ${sessionTtl(dev, { proto: 'tcp', st: 'est' })} 秒就會被移除。防火牆不會讓半路出現、不是 SYN 的 TCP 封包通過，直接丟棄 (no session matched)`));
     if (tun && ttlDead) return ttlDrop();
     if (tun) {
       if (!tun.up) return drop(`VPN 通道「${tun.name}」沒有建立：${tun.why}`);
@@ -1287,7 +1289,7 @@ export function forward(state, ctx, startId, pkt) {
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}), ...(pkt.ftpd ? { ftpd: pkt.ftpd } : {}),
           ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}),
           ...(pkt.nm ? { nm: pkt.nm } : {}), ...(pkt.rstOnly ? { rstOnly: true } : {}), ...(pkt.lone ? { lone: true } : {}), ...(pkt.icmp ? { icmp: pkt.icmp } : {}),
-          ...(pkt.ipid != null ? { ipid: pkt.ipid } : {}), ...(one || {}),
+          ...(pkt.ipid != null ? { ipid: pkt.ipid } : {}), ...(pkt.th ? { th: pkt.th } : {}), ...(pkt.ih ? { ih: pkt.ih } : {}), ...(pkt.uq ? { uq: pkt.uq } : {}), ...(one || {}),
         }, leak);
       }
     });

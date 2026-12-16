@@ -3,6 +3,7 @@
 import { fmtIp, netOf, parseCidr, parseIp } from '../ip.js';
 import { logEvent } from '../ops.js';
 import { OUI, ONE_OUI, ouiKey } from '../oui.js';
+import { stackOf } from '../osstack.js';
 
 /** 介面屬於哪一個 VRF（'' 是全域的路由表） */
 export const vrfOf = (i) => (i && i.vrf) || '';
@@ -69,11 +70,16 @@ export const osOf = (dev) => (dev && dev.kind !== 'host' && TTL255.has(dev.model
 /**
  * 送出的封包一開始的 TTL：Linux 與多數設備 64、Cisco / FortiGate / BIG-IP 255（Windows 是 128，遊戲裡沒有）。
  * 所以從 ping 回來的 TTL 可以回推「對方大概是什麼系統、中間隔了幾台路由器」（62 = Linux、隔兩台；253 = Cisco、隔兩台）。
- * ip：回應的是哪個位址 — 網際網路那一台，自己的介面是業者的路由器 (255)，上面的主機是伺服器 (64)
+ * ip：回應的是哪個位址 — 網際網路那一台，自己的介面是業者的路由器 (255)，上面的主機是伺服器 (64)。
+ * kind：'tcp'、'udp'、'echo'（Echo / Timestamp Reply）、'err'（ICMP 錯誤訊息）—— 有些設備的 TCP / UDP 與 ICMP 不是同一套程式送的（nmap-os-db 裡實機量到的）：
+ *   Nexus（NX-OS）與 FortiGate 的 TCP、UDP 是 64，ICMP 是 255；HP 印表機與 APC 的網路管理卡 TCP 64、ICMP 255；
+ *   Juniper（JUNOS）只有 ICMP 錯誤訊息是 255；NetApp（ONTAP）只有 Echo Reply 是 255
  */
-export function initTtl(dev, ip) {
+const SPLIT_TTL = { nxos: { tcp: 64, udp: 64 }, fortios: { tcp: 64, udp: 64 }, hp: { echo: 255, err: 255 }, apc: { echo: 255, err: 255 }, junos: { err: 255 }, ontap: { echo: 255 } };
+export function initTtl(dev, ip, kind) {
   if (dev && dev.kind === 'internet') return ip == null || dev.ifaces.some((i) => i.rt && i.rt.ip === ip) ? 255 : 64;
-  return osOf(dev) === 'net' ? 255 : 64;
+  const base = osOf(dev) === 'net' ? 255 : 64, s = kind && dev ? SPLIT_TTL[stackOf(dev, ip)] : null;
+  return (s && s[kind]) || base;
 }
 /** 用戶端的來源埠（暫時埠）：Linux 的範圍是 32768–60999（Windows 是 49152–65535）。n 是封包的流水號，換算成看起來不連續的埠 */
 export const ephPort = (dev, n) => 32768 + ((n * 7919) % 28232);

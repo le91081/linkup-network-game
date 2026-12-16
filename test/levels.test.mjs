@@ -16738,8 +16738,8 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
     const ex = await nmap(s, 'pc', '--exclude 192.0.2.10/40 192.0.2.10'), ex2 = await nmap(s, 'pc', '--exclude 10.0.0.0/x 192.0.2.10');
     ok(J(ex.err) === J(['Illegal netmask in "192.0.2.10/40". Must be smaller than address bit length.', '', 'QUITTING!']) && J(ex2.err) === J(['Error parsing netmask in "10.0.0.0/x".', '', 'QUITTING!']),
     '--exclude 寫錯：nbase 的 log_user 是 fatal，訊息自己帶換行，QUITTING! 前面多一行空白');
-    const sv = await nmap(s, 'pc', 'sudo -sV -O 192.0.2.10'), il = await nmap(s, 'pc', '-iL hosts.txt');
-    ok(sv.code === 1 && !sv.out.length && /-O（作業系統偵測）/.test(sv.hints[0]) && il.code === 1 && J(il.err) === J(['Failed to open input file hosts.txt for reading: No such file or directory (2)']),
+    const sv = await nmap(s, 'pc', 'sudo -sV -sO 192.0.2.10'), il = await nmap(s, 'pc', '-iL hosts.txt');
+    ok(sv.code === 1 && !sv.out.length && /-sO（IP protocol 掃描）/.test(sv.hints[0]) && il.code === 1 && J(il.err) === J(['Failed to open input file hosts.txt for reading: No such file or directory (2)']),
     '還沒做的選項：在 Starting 之前說明、結束碼 1；-iL 開不了檔是 pfatal（strerror 加 errno，沒有 QUITTING!）');
     const nig = await nmap(s, 'pc', '-T11 -d -p 80 192.0.2.10'), thc = await nmap(s, 'pc', '--thc');
     ok(nig.err[0] === 'ok nigel' && nig.out.includes('  rtt-timeouts: init 250, min 50, max 300') && nig.out.includes('  max-retries: 2, host-timeout: 900000')
@@ -17460,7 +17460,7 @@ console.log('\nnmap 的 ike-version：ike.lua 的四個要求（4.8 KB，切成 
   // l20：分公司的 PC 經過分公司 FortiGate 的 NAT，來源剛好是總部設定的 VPN 對端；過關的提案是 AES256 / SHA256 / DH 14，nmap 提的都不接受
   const a = await run('l20', 'br-pc', '-Pn -sU -sV -p 500 -d 203.0.113.18', null, true);
   const fails = ['Aggressive mode (dh 2) failed', 'Aggressive mode (dh 1) failed', 'Aggressive mode (dh 2, no id) failed', 'Main mode failed', 'Version detection not possible'];
-  ok(fails.every((t) => has(a.out, new RegExp('^NSE: \\[ike-version 203\\.0\\.113\\.18:500\\] ' + t.replace(/[()]/g, '\\$&') + '$'))) && has(a.out, /^500\/udp open  isakmp\? udp-response ttl 253$/),
+  ok(fails.every((t) => has(a.out, new RegExp('^NSE: \\[ike-version 203\\.0\\.113\\.18:500\\] ' + t.replace(/[()]/g, '\\$&') + '$'))) && has(a.out, /^500\/udp open  isakmp\? udp-response ttl 62$/),
     'FortiGate 對 nmap 的提案（DES…AES、MD5 / SHA1、DH 1 / 2 / 5）都回 NO-PROPOSAL-CHOSEN：四個要求都失敗');
   const fr = a.frames.map((f) => [W.protoName(f), W.infoOf(f), W.frameLen(f), f.sport]);
   const frag = fr.filter((x) => x[0] === 'IPv4' && /^Fragmented IP protocol \(proto=UDP 17, off=(0|1480|2960),/.test(x[1]));
@@ -17471,7 +17471,7 @@ console.log('\nnmap 的 ike-version：ike.lua 的四個要求（4.8 KB，切成 
   // 提案改成預設的 AES128 / SHA1 / DH 2：FortiGate 從 nmap 的轉換裡挑到一個，回第二個訊息（DPD、FORTIGATE、FRAGMENTATION）
   const b = await run('l20', 'br-pc', '-Pn -sU -sV -p 500 -d2 203.0.113.18', (s) => { for (const id of ['hq', 'br']) Object.assign(s.devices[id].vpns[0], weak); });
   ok(has(b.out, /\] IKE: Found IKE Header: VID - 8299031757a36082c6a621de00000000$/) && has(b.out, /\] IKE: Fingerprint: 8299031757a36082c6a621de00000000 matches Fortinet FortiGate v5$/)
-    && has(b.out, /\] IKE: Attribute: afcad71368a1f1c96b8696fc77570100 matches Dead Peer Detection v1\.0$/) && has(b.out, /^500\/udp open  isakmp  udp-response ttl 253 Fortinet FortiGate v5$/)
+    && has(b.out, /\] IKE: Attribute: afcad71368a1f1c96b8696fc77570100 matches Dead Peer Detection v1\.0$/) && has(b.out, /^500\/udp open  isakmp  udp-response ttl 62 Fortinet FortiGate v5$/)
     && has(b.out, /^Service Info: OS: Fortigate v5; Device: Network Security Appliance; CPE: cpe:\/h:fortinet:fortigate$/) && !has(b.out, /^\|/) && !has(b.out, /^SF-Port500/),
   'FortiGate 接受的提案在裡面：Main Mode 成功，VERSION 是 Fortinet FortiGate v5（腳本的表格只有 --script 才印）');
   // IOS（l76 的分公司 ISR）：第二個訊息只有 SA，ike.lua 的 lookup(nil) 回空表，腳本在 ipairs(info.attribs) 出錯
@@ -17483,6 +17483,118 @@ console.log('\nnmap 的 ike-version：ike.lua 的四個要求（4.8 KB，切成 
   const L = LEVELS.find((l) => l.id === 'l20'), s = L.setup(); L.solve(s); settle(s);
   const r = udpServe(s, 'hq', 0, 500, '\0'.repeat(8) + '\0'.repeat(8) + '\x01\x10\x02\0' + '\0'.repeat(8), { src: 0xc0000201, sport: 500 });
   ok(r.silent && /只理設定好的 VPN 對端/.test(r.silent), '陌生的來源：IKE 直接丟掉、不回');
+}
+console.log('\nnmap -O：osscan2.cc 的 16 個探測、nmap-os-db 的比對（MatchPoints、expr_match）、printosscanoutput 的輸出');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const OS = await import('../src/ui/nmap-os.js');
+  const { initTtl } = await import('../src/engine/sim.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const run = async (lv, from, line, patch) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s);
+    if (patch) patch(s);
+    settle(s);
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'user', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: () => {},
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: (f) => (f === '%m %d' ? '01 05' : f === '%a %b %e %H:%M:%S %Y' ? 'Mon Jan  5 09:00:00 2026' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'No such file or directory (2)' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const lineOf = (out, re) => out.find((l) => re.test(l)) || '';
+
+  // expr_match 照 C 的寫法：不是最後一段的字串只比那一段的長度（前綴）；數值的值遇到後面有 '-' 的運算式，那一段只當範圍看（不會退回字串比對）
+  ok(OS.exprMatch('108', 'FB-109') && !OS.exprMatch('10A', 'FB-109') && OS.exprMatch('41', '>40') && !OS.exprMatch('40', '>40') && OS.exprMatch('3F', '<40'),
+    '範圍 FB-109、>40、<40：十六進位的數值比較');
+  ok(OS.exprMatch('M5B4ST11NW7', 'M5B4ST11|M578') && !OS.exprMatch('M5B4ST11NW7', 'M578|M5B4ST11') && OS.exprMatch('', '') && OS.exprMatch('', 'M5B4|'),
+    '字串：不是最後一段的用 strncmp（M5B4ST11 也符合 M5B4ST11NW7），最後一段要一模一樣；空的 O= 只符合空的');
+  ok(!OS.exprMatch('A', 'A|3-7') && OS.exprMatch('5', 'A|3-7') && OS.exprMatch('Z', 'Z|3-7'),
+    'A 是十六進位的數值：後面有 \'-\'，A 那一段被當成範圍、不成立，也不再當字串比；Z 不是數值，照字串比');
+
+  // Ubuntu 24.04（6.8）的伺服器：Linux 4.15 - 5.8（nmap-os-db 第 67250 行）
+  const a = await run('l20', 'hq-pc', '-O -v -p 22,80,443 10.1.0.10');
+  ok(has(a, /^Initiating OS detection \(try #1\) against 10\.1\.0\.10$/) && !has(a, /Retrying OS detection/),
+    '-v：Initiating OS detection (try #1)；第一次就完全符合，不再試');
+  ok(has(a, /^Device type: general purpose$/) && has(a, /^Running: Linux 4\.X\|5\.X$/) && has(a, /^OS CPE: cpe:\/o:linux:linux_kernel:4 cpe:\/o:linux:linux_kernel:5$/) && has(a, /^OS details: Linux 4\.15 - 5\.8$/),
+    'Device type、Running（家族加世代，用 | 連起來）、OS CPE、OS details');
+  ok(has(a, /^Uptime guess: \d+\.\d{3} days \(since .+\)$/) && has(a, /^Network Distance: 1 hop$/) && has(a, /^TCP Sequence Prediction: Difficulty=\d+ \(Good luck!\)$/) && has(a, /^IP ID Sequence Generation: All zeros$/),
+    'Uptime guess（時間戳記 1000 Hz，Linux 每一對位址一個亂數起點，所以猜的開機時間不準）、Network Distance、序號難以預測、IP ID 都是 0（有 DF 的封包）');
+  const ia = a.indexOf(lineOf(a, /^MAC Address:/)), ib = a.indexOf(lineOf(a, /^Device type:/)), ic = a.indexOf(lineOf(a, /^OS detection performed\./));
+  ok(ia >= 0 && ib > ia && ic > ib && has(a, /^Read data files from: \/usr\/bin\/\.\.\/share\/nmap$/), '輸出的順序：連接埠、MAC Address、OS 偵測、…、OS detection performed');
+  const pk = +(lineOf(a, /Raw packets sent:/).match(/sent: (\d+)/) || [])[1];
+  ok(pk >= 20, `Raw packets sent 算進 OS 偵測的探測（${pk} 個）`);
+
+  // -vv：指紋（SCAN 那一行與 13 個測試），T2 / T3 沒有回應，Linux 的 U1 整個引用、IP 長度 0x164
+  const b = await run('l20', 'hq-pc', '-O -vv -p 22,80,443 10.1.0.10');
+  const fp = b.filter((l) => l.startsWith('OS:')).map((l) => l.slice(3)).join('');
+  ok(b.filter((l) => l.startsWith('OS:')).every((l) => l.length <= 75) && /^SCAN\(V=7\.94SVN%E=4%D=1\/5%OT=80%CT=22%CU=\d+%PV=Y%DS=1%DC=D%G=Y%M=14FEB5%TM=[0-9A-F]+%P=x86_64-pc-linux-gnu\)/.test(fp),
+    '-vv 印出指紋：每行 OS: 加 72 個字；SCAN 有開著與關著的埠、U1 用的 UDP 埠、私有位址、距離 1（MAC 知道是直接相連）、MAC 的前三個位元組');
+  ok(/OPS\(O1=M5B4ST11NW7%O2=M5B4ST11NW7%O3=M5B4NNT11NW7%O4=M5B4ST11NW7%O5=M5B4ST11NW7%O6=M5B4ST11\)WIN\(W1=FE88%W2=FE88%W3=FE88%W4=FE88%W5=FE88%W6=FE88\)/.test(fp)
+    && /ECN\(R=Y%DF=Y%T=40%W=FAF0%O=M5B4NNSNW7%CC=Y%Q=\)T1\(R=Y%DF=Y%T=40%S=O%A=S\+%F=AS%RD=0%Q=\)T2\(R=N\)T3\(R=N\)/.test(fp)
+    && /U1\(R=Y%DF=N%T=40%IPL=164%UN=0%RIPL=G%RID=G%RIPCK=G%RUCK=G%RUD=G\)IE\(R=Y%DFI=N%T=40%CD=S\)/.test(fp),
+    '6.8 核心的回答：SYN-ACK 的選項與視窗（65160）、ECN 回 ECE、沒有旗標的 T2 與 SYN+FIN 的 T3 不回、U1 的 ICMP 引用整個封包、ping 照抄 code');
+
+  // -oX / -oG
+  const x = (await run('l20', 'hq-pc', '-O -p 22,80,443 -oX - 10.1.0.10')).join('\n');
+  ok(/<os><portused state="open" proto="tcp" portid="80"\/>\n<portused state="closed" proto="tcp" portid="22"\/>\n<portused state="closed" proto="udp" portid="\d+"\/>\n<osmatch name="Linux 4\.15 - 5\.8" accuracy="100" line="67250">\n<osclass type="general purpose" vendor="Linux" osfamily="Linux" osgen="4\.X" accuracy="100"><cpe>cpe:\/o:linux:linux_kernel:4<\/cpe><\/osclass>\n/.test(x)
+    && /<\/osmatch>\n<\/os>\n<uptime seconds="\d+" lastboot="[^"]+"\/>\n<distance value="1"\/>\n<tcpsequence index="\d+" difficulty="Good luck!" values="[0-9A-F,]+"\/>\n<ipidsequence class="All zeros" values="0,0,0,0,0,0"\/>\n<tcptssequence class="1000HZ" values="[0-9A-F,]+"\/>/.test(x),
+    '-oX：portused、osmatch（line 是 nmap-os-db 的行號）、osclass 與 cpe、uptime、distance、tcpsequence、ipidsequence、tcptssequence');
+  const g = (await run('l20', 'hq-pc', '-O -p 22,80,443 -oG - 10.1.0.10')).find((l) => /\tPorts: /.test(l)) || '';
+  ok(/\tOS: Linux 4\.15 - 5\.8\tSeq Index: \d+\tIP ID Seq: All zeros$/.test(g), '-oG：OS、Seq Index、IP ID Seq');
+
+  // -d2 --packet-trace：探測的種類、ECN 的 SYN 帶 ECE + CWR、U1 的 IP ID 0x1042（4162）、Port Unreachable 回 356 個位元組
+  const d = await run('l20', 'hq-pc', '-O -d2 --packet-trace -p 22,80,443 10.1.0.10');
+  ok(['OFP_TSEQ, subid: 0', 'OFP_TSEQ, subid: 5', 'OFP_TICMP, subid: 1', 'OFP_TUDP, subid: 0', 'OFP_TECN, subid: 0', 'OFP_T1_7, subid: 1', 'OFP_T1_7, subid: 6'].every((t) => has(d, new RegExp(`^Send probe \\(type: ${t}\\) to 10\\.1\\.0\\.10$`)))
+    && !has(d, /OFP_TOPS/) && has(d, /^Got a valid response for probe \(type: OFP_TUDP subid: 0\) from 10\.1\.0\.10$/),
+    '-d2：Send probe / Got a valid response（SEQ 的回應已經有選項與視窗，不用再送 TOPS；T1 也用 SEQ 的第一個回應）');
+  ok(has(d, /^SENT \([\d.]+s\) TCP \[10\.1\.0\.50:\d+ > 10\.1\.0\.10:80 SEC seq=\d+ win=3 csum=0x[0-9A-F]+ <wscale 10,nop,mss 1460,sackOK,nop,nop>\] IP \[ttl=\d+ id=\d+ proto=6 csum=0x[0-9a-f]+ iplen=52 \]$/)
+    && has(d, /^SENT \([\d.]+s\) UDP \[10\.1\.0\.50:\d+ > 10\.1\.0\.10:\d+ csum=0x[0-9A-F]+\] IP \[ttl=\d+ id=4162 proto=17 csum=0x[0-9a-f]+ iplen=328 \]$/)
+    && has(d, /^RCVD \([\d.]+s\) ICMP \[10\.1\.0\.10 > 10\.1\.0\.50 Port \d+ unreachable \(type=3\/code=3\) \] IP \[ttl=64 id=\d+ proto=1 csum=0x[0-9a-f]+ iplen=356 \]$/),
+    '--packet-trace：ECN 探測（SYN、ECE、CWR，視窗 3）、U1（300 個 C，IP ID 0x1042）、Linux 的 Port Unreachable 引用整個封包');
+  const sends = d.filter((l) => /^Send probe \(type: OFP_T1_7, subid: 1\)/.test(l)).length;
+  ok(sends === 4 && has(d, /^OS detection timingRatio\(\) == \([\d.]+ - [\d.]+\) \* 1000 \/ 500 == 1\.0\d\d$/),
+    `沒有回應的 T2 送四次（第一次加三次重送：${sends}）；timingRatio：六個 SEQ 間隔 100 毫秒`);
+
+  // Cisco IOS（ISR 4331）：TTL 255、MSS 回 min(對方, 自己)、選項後面補 EOL
+  const c = await run('l75', 'pc', '-O -p 22,23,80,443,7 10.0.10.1');
+  ok(has(c, /^OS details: (.*, )?Cisco IOS 15\.2 - 15\.5(, .*)?$/) && has(c, /^Running: .*Cisco IOS .*15\.X/), `Cisco IOS 15.2 - 15.5（${lineOf(c, /^OS details|^Aggressive/)}）`);
+  // HP 印表機：TCP 的 TTL 64、ICMP 255
+  const h = await run('l92', 'bpc', '-O -p 443,631,9100,7 10.2.0.30');
+  ok(has(h, /^Device type: printer$/) && has(h, /^OS details: HP LaserJet M476dw printer$/), 'HP 印表機：OS details: HP LaserJet M476dw printer');
+  const L92 = LEVELS.find((l) => l.id === 'l92'), s92 = L92.setup();
+  const prn = s92.devices.prn, ip = prn.ifaces.find((i) => i.rt && i.rt.ip != null).rt.ip;
+  ok(initTtl(prn, ip, 'tcp') === 64 && initTtl(prn, ip, 'echo') === 255 && initTtl(prn, ip, 'err') === 255 && initTtl(prn, ip) === 64, 'HP 印表機的 TCP 是 64、Echo Reply 與 ICMP 錯誤是 255（nmap-os-db 量到的）');
+  // FortiGate：沒有關著的埠（自己沒有開的埠一律丟掉）—— 不可靠的警告、最多試兩次
+  const f = await run('l125', 'srv1', '-O -v -p 22,80,443 10.0.0.1');
+  ok(has(f, /^Warning: OSScan results may be unreliable because we could not find at least 1 open and 1 closed port$/) && has(f, /Fortinet FortiGate 100D firewall/) && !has(f, /OS detection \(try #3\)/),
+    `FortiGate：找不到關著的埠 → 警告、最多試兩次；${lineOf(f, /^OS details|^Aggressive/)}`);
+  ok(has(f, /^22\/tcp +open +ssh$/) && initTtl((LEVELS.find((l) => l.id === 'l125').setup()).devices.fg, null, 'tcp') === 64,
+    'FortiGate 的 TCP（SYN-ACK）TTL 64、ping 的回應 255');
+  // 沒有開著的埠：只剩 T5–T7、U1、IE，符合的太多
+  const n = await run('l150', 'nb', '-O -F 192.168.10.21');
+  ok(has(n, /^Too many fingerprints match this host to give specific OS details$/) && !has(n, /^Device type/) && !has(n, /^Warning: OSScan/),
+    '沒有開著的埠：Too many fingerprints match this host…（符合的太多時，不可靠的警告也不印）');
+  const nl = await run('l150', 'nb', '-O -v --osscan-limit -F 192.168.10.21');
+  ok(has(nl, /^Skipping OS Scan against 192\.168\.10\.21 due to absence of open \(or perhaps closed\) ports$/) && !has(nl, /^Too many fingerprints/) && !has(nl, /OS detection \(try/),
+    '--osscan-limit：沒有開著的埠就不做 OS 偵測');
+  // 掃自己（lo）：距離 0、MSS 65495（FFD7）
+  const lo = await run('l20', 'erp', '-O -vv -p 22,80,443 127.0.0.1');
+  const lfp = lo.filter((l) => l.startsWith('OS:')).map((l) => l.slice(3)).join('');
+  ok(has(lo, /^80\/tcp +open +http +syn-ack ttl 64$/) && has(lo, /^OS details: Linux 2\.6\.32$/) && has(lo, /^Network Distance: 0 hops$/) && /%PV=N%DS=0%DC=L%G=Y%TM=/.test(lfp) && /O1=MFFD7ST11NW7/.test(lfp) && /W1=FFCB/.test(lfp),
+    '掃 127.0.0.1：連接埠照自己的 socket、距離 0（DC=L）、lo 的 MSS 65495、視窗 65483 —— 比對到的是 Linux 2.6.32（nmap-os-db 裡從 lo 量到的那一筆，真的 nmap 掃自己也是這樣）');
+  // 非 root
+  const u = [];
+  await nmapRun(['nmap', '-O', '10.1.0.10'], { root: false, env: {}, user: 'user', state: () => LEVELS.find((l) => l.id === 'l20').setup(), devId: 'hq-pc', out: (l) => u.push(l), err: (l) => u.push(l), hint: () => {}, msAt: (t) => t * 1000, strftime: () => '', sleepUntil: async () => ({}), yieldUI: async () => {}, readFile: () => ({ errno: 'x' }), resolve: () => ({ addrs: [] }), rdns: () => ({}), sysRdns: () => ({}), writeFile: () => '' });
+  ok(u.some((l) => /TCP\/IP fingerprinting \(for OS scan\) requires root privileges\./.test(l)), '沒有 root：TCP/IP fingerprinting (for OS scan) requires root privileges.');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

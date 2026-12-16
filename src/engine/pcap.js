@@ -279,19 +279,59 @@ function frameBytes6(f, eth, tag) {
   return [...eth, ...tag, 0x86, 0xdd, 0x60, 0, 0, 0, ...u16(l4.length), nh, f.hl ?? 64, ...src, ...dst, ...l4];
 }
 
-/** ICMP 錯誤訊息裡夾帶的原始封包：IP 標頭（20 個位元組）加上第四層的前 8 個位元組 */
-function quotedPacket(q, room = 28) {
-  const proto = { icmp: 1, tcp: 6, udp: 17 }[q.proto] ?? 17, total = q.len || (q.proto === 'icmp' ? 60 : q.proto === 'tcp' ? 60 : 56);
-  // nmap 的探測整個引用（Linux）：TCP 的標頭（SYN 帶 MSS、視窗 1024）、UDP 的標頭加內容、沒有資料的 Echo
-  if (q.nm && room >= total) {
-    const ip = [0x45, 0, ...u16(total), ...u16(q.nm.ipid ?? 0), 0, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
-    const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
+/** TCP 標頭照給的欄位組（nmap -O 的探測與回應，engine/osstack.js）：資料位移照選項的長度，保留位元放在第 12 個位元組的低 4 位 */
+const thBytes = (f, t) => [...u16(f.sport || 0), ...u16(f.dport || 0), ...u32(t.seq >>> 0), ...u32(t.ack >>> 0), (((20 + t.opts.length) / 4) << 4) | ((t.x2 || 0) & 15), t.flags & 255, ...u16(t.win), 0, 0, ...u16(t.urp || 0), ...t.opts];
+/** ICMP Echo 照給的 code、識別碼、序號，資料是 dlen 個 0（nmap 的 IE 探測；回覆照抄） */
+const ihBytes = (reply, h) => [reply ? 0 : 8, h.code || 0, 0, 0, ...u16(h.id || 0), ...u16(h.seq || 0), ...new Array(h.dlen || 0).fill(0)];
+/** 第四層的檢查碼（TCP / UDP 含虛擬標頭；ICMP 不含） */
+function l4Sum(l4, proto, src, dst) {
+  const c = proto === 1 ? csum(l4) : csum([...ip4(src), ...ip4(dst), 0, proto, ...u16(l4.length), ...l4]);
+  const at = proto === 6 ? 16 : proto === 17 ? 6 : 2, v = proto === 17 && c === 0 ? 0xffff : c;
+  l4[at] = v >>> 8; l4[at + 1] = v & 255;
+  return l4;
+}
+/**
+ * nmap 的探測原本的樣子（IP 標頭加第四層，檢查碼都是對的；TTL 是它到那一台時剩下的）：
+ * TCP 有 th 的照給的組、沒有的是 -sS / -sA 的（SYN 帶 MSS、視窗 1024）；UDP 是標頭加內容；ICMP 是 Echo（有 ih 的照給的組）
+ */
+function nmapPacket(q) {
+  const proto = { icmp: 1, tcp: 6, udp: 17 }[q.proto] ?? 17;
+  let l4;
+  if (q.proto === 'tcp' && q.th) l4 = thBytes(q, q.th);
+  else if (q.proto === 'tcp') {
     // 序號和擷取裡那個探測一樣
-    const [sq, ak] = q.proto === 'tcp' ? tcpNums({ proto: 'tcp', src: q.src, dst: q.dst, sport: q.sport, dport: q.dport, reply: false, ack: !!q.ack }) : [0, 0];
-    const l4 = q.proto === 'tcp' ? [...u16(q.sport || 0), ...u16(q.dport || 0), ...u32(sq), ...u32(q.ack ? ak : 0), (q.ack ? 5 : 6) << 4, q.ack ? 0x10 : 0x02, ...u16(1024), 0, 0, 0, 0, ...(q.ack ? [] : [2, 4, 5, 0xb4])]
-      : q.proto === 'udp' ? [...u16(q.sport || 0), ...u16(q.dport || 0), ...u16(total - 20), 0, 0, ...udpPayload({ nm: q.nm, sport: q.sport, dport: q.dport, data: q.data }, total - 28)]
-        : [8, 0, 0, 0, ...u16(q.sport || 0), 0, 0];
-    return [...ip, ...l4];
+    const [sq, ak] = tcpNums({ proto: 'tcp', src: q.src, dst: q.dst, sport: q.sport, dport: q.dport, reply: false, ack: !!q.ack });
+    l4 = [...u16(q.sport || 0), ...u16(q.dport || 0), ...u32(sq), ...u32(q.ack ? ak : 0), (q.ack ? 5 : 6) << 4, q.ack ? 0x10 : 0x02, ...u16(1024), 0, 0, 0, 0, ...(q.ack ? [] : [2, 4, 5, 0xb4])];
+  } else if (q.proto === 'udp') {
+    const pay = udpPayload({ nm: q.nm, sport: q.sport, dport: q.dport, data: q.data }, Math.max(0, (q.len || 28) - 28));
+    l4 = [...u16(q.sport || 0), ...u16(q.dport || 0), ...u16(8 + pay.length), 0, 0, ...pay];
+  } else l4 = q.ih ? ihBytes(false, q.ih) : [8, 0, 0, 0, ...u16(q.sport || 0), 0, 0];
+  l4Sum(l4, proto, q.src, q.dst);
+  const id = q.ipid ?? (q.nm && q.nm.ipid) ?? 0;
+  const ip = [0x45, q.ih ? q.ih.tos || 0 : 0, ...u16(20 + l4.length), ...u16(id), q.df ? 0x40 : 0, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
+  const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
+  return [...ip, ...l4];
+}
+
+/**
+ * ICMP 錯誤訊息裡夾帶的原始封包：IP 標頭（20 個位元組）加上第四層的前 8 個位元組。
+ * nmap 的探測：Linux 整個引用（整個錯誤訊息最多 576 個位元組），網路設備只引用前 28 個位元組；
+ * uq（nmap -O 的 U1）：有些堆疊改了引用的欄位 —— IP 檢查碼清成 0 或算錯（RIPCK Z / I）、UDP 檢查碼清成 0（RUCK）、長度與識別碼（RIPL / RID）、內容（RUD）
+ */
+function quotedPacket(q, room = 28, uq = null) {
+  const proto = { icmp: 1, tcp: 6, udp: 17 }[q.proto] ?? 17, total = q.len || (q.proto === 'icmp' ? 60 : q.proto === 'tcp' ? 60 : 56);
+  if (q.nm || q.th || q.ih) {
+    const whole = nmapPacket(q), out = whole.slice(0, Math.max(28, Math.min(room, whole.length)));
+    if (uq) {
+      if (uq.ripl && uq.ripl !== 'G') { const v = parseInt(uq.ripl, 16); out[2] = (v >>> 8) & 255; out[3] = v & 255; }
+      if (uq.rid && uq.rid !== 'G') { const v = parseInt(uq.rid, 16); out[4] = (v >>> 8) & 255; out[5] = v & 255; }
+      out[10] = 0; out[11] = 0;
+      const c = uq.ripck === 'Z' ? 0 : uq.ripck === 'I' ? (csum(out.slice(0, 20)) + 0x1234) & 0xffff || 1 : csum(out.slice(0, 20));
+      out[10] = c >>> 8; out[11] = c & 255;
+      if (proto === 17 && uq.ruck && uq.ruck !== 'G') { const v = parseInt(uq.ruck, 16) || 0; out[26] = (v >>> 8) & 255; out[27] = v & 255; }
+      if (uq.rud === 'I' && out.length > 28) out[28] ^= 0xff;
+    }
+    return out;
   }
   // 沒有 DF 的封包（來源給了識別碼，可能被切開）：照它的識別碼，第一片還有 MF；其他的是 DF、識別碼 0（Linux 沒有連線的 DF 封包）
   const ip = [0x45, 0, ...u16(total), ...u16(q.ipid ?? 0), q.ipid != null ? (q.mf ? 0x20 : 0) : 0x40, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
@@ -339,13 +379,15 @@ export function frameBytes(f) {
     const lin = f.icmpSeq != null && !f.icmpErr;
     const rest = un || tx ? [0, 0, 0, 0] : f.icmpErr ? [0, 0, ...u16(f.mtu || 1400)] : lin ? [...u16(f.icmpId || 1), ...u16(f.icmpSeq)] : [...u16(f.reply ? f.dport : f.sport), 0, 1];
     // 錯誤訊息的內容：原本那個封包的 IP 標頭，加上它後面的 8 個位元組（來源靠這些知道是哪一個連線）
-    const quoted = f.icmpErr && f.inner && f.inner.src != null ? quotedPacket(f.inner, ipLen - 28) : null;
+    const quoted = f.icmpErr && f.inner && f.inner.src != null ? quotedPacket(f.inner, f.uq ? f.uq.ipl - 28 : ipLen - 28, f.uq) : null;
     // timestamp：識別碼、序號 0，後面是 originate / receive / transmit（nmap 送的三個都是 0，回覆的 receive、transmit 是對方收到時的時間）
     const tsBody = ts ? [...u32(0), ...u32(f.reply ? msOfDay(clkOf(f)) : 0), ...u32(f.reply ? msOfDay(clkOf(f)) : 0)] : null;
-    const idSeq = ts || nmEcho ? [...u16(f.reply ? f.dport : f.sport), 0, 0] : rest;
-    const body = [type, code, 0, 0, ...idSeq, ...(tsBody || (nmEcho ? [] : quoted || (lin ? linuxPing(ipLen - 28, f.icmpT ?? clkOf(f)) : Array.from({ length: Math.max(0, ipLen - 28) }, (_, k) => 0x61 + (k % 23)))))]; // 其他的 ping：abcdefghijklmnopqrstuvw…
+    const idSeq = ts || nmEcho ? [...u16(f.reply ? f.dport : f.sport), 0, 0] : f.uq ? u32(f.uq.un || 0) : rest;
+    const body = f.ih && !f.icmpErr ? ihBytes(f.reply, f.ih) : [type, code, 0, 0, ...idSeq, ...(tsBody || (nmEcho ? [] : quoted || (lin ? linuxPing(ipLen - 28, f.icmpT ?? clkOf(f)) : Array.from({ length: Math.max(0, ipLen - 28) }, (_, k) => 0x61 + (k % 23)))))]; // 其他的 ping：abcdefghijklmnopqrstuvw…
     const c = csum(body); body[2] = c >>> 8; body[3] = c & 255;
     l4 = body;
+  } else if (f.proto === 'tcp' && f.th) {
+    l4 = l4Sum(thBytes(f, f.th), 6, f.src, f.dst);
   } else if (f.proto === 'tcp') {
     let fl = f.rstOnly ? 0x04 : f.rst ? 0x14 : f.fin ? 0x11 : f.data ? 0x18 : f.ack || f.bulk ? 0x10 : f.reply ? 0x12 : 0x02;
     let head = tcpHead(f, false, fl);
@@ -379,8 +421,9 @@ export function frameBytes(f) {
   // 幾微秒之內連著送的也不一樣 —— 照微秒算
   const ipid = f.nm && f.nm.ipid != null && !f.reply && !f.icmpErr ? f.nm.ipid : f.ipid != null ? f.ipid : (h32(`${f.src}>${f.dst}|${f.sport}|${f.dport}|${f.proto}${f.icmpErr && f.inner ? `|${f.inner.sport}|${f.inner.dport}` : ''}`) + Math.round(clkOf(f) * (f.icmpErr || (f.proto === 'udp' && f.data && f.data.kind === 'raw') ? 1e6 : 1e4))) & 0xffff;
   // df === false：Linux 主機的 socket 決定不設（路徑 MTU 比封包小、ping -M dont）
-  const df = !(f.nm && !f.reply && !f.rstOnly) && (f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr && f.df !== false));
-  const ip = [0x45 + opts.length / 4, ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(ipid), df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
+  // nmap -O 的探測與回應（th / ih / uq）：DF 照給的
+  const df = f.th || f.ih || f.uq ? !!f.df : !(f.nm && !f.reply && !f.rstOnly) && (f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr && f.df !== false));
+  const ip = [0x45 + opts.length / 4, f.ih && !f.icmpErr ? f.ih.tos || 0 : ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(ipid), df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   return pad([...eth, ...tag, 0x08, 0x00, ...ip, ...l4], 60);
 }

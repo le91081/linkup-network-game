@@ -7,7 +7,8 @@ import { TOP_TCP, TOP_UDP, SVC_COUNT, SVC_NAME, MAC_VENDOR, inServices } from '.
 import { parseIp, fmtIp } from '../engine/ip.js';
 import { parseIp6, fmtIp6 as fmtAddr6 } from '../engine/ip6.js';
 import { lookupRoute } from '../engine/sim.js';
-import { nmapProbe, isOwn, srcFor, icmpLimiter, udpPayloads } from '../engine/nmapscan.js';
+import { nmapProbe, osProbe, isOwn, srcFor, icmpLimiter, udpPayloads } from '../engine/nmapscan.js';
+import { loadOsDb, osScan, osOutput, probeFrame as osProbeFrame, replyFrame as osReplyFrame } from './nmap-os.js';
 import { osOf } from '../engine/sim/core.js';
 import { ultraScan, newTo, basePorts } from '../engine/nmapengine.js';
 import { hdrInfo, ipBytes, arpInfo, LOW, MEDIUM, HIGH } from '../engine/nmaptrace.js';
@@ -514,7 +515,7 @@ function newOpts(root) {
     implicitArp: true, sendpref: '', magicPort: null, ttl: -1, fragscan: 0, numdecoys: 0, spoofsource: false, device: '', appendOutput: false, scanflags: -1,
     level: 3, minRtt: 100, maxRtt: 10000, initialRtt: 1000, maxRetries: 10, hostTimeout: 0, scanDelay: 0, maxTcpDelay: 1000, maxUdpDelay: 1000, maxSctpDelay: 1000,
     minPar: 0, maxPar: 0, minRate: 0, maxRate: 0, minHostGroup: 1, maxHostGroup: 100000, versionIntensity: 7, versionTrace: false, allports: false,
-    input: null, unsup: [], files: {},
+    input: null, unsup: [], files: {}, maxOsTries: 5, osscanLimit: false, osscanGuess: false,
   };
 }
 // NmapOps 的 setter：最大、最小、一開始的逾時互相牽動
@@ -691,7 +692,7 @@ function parseOptions(argv, io) {
         case 'script-args': case 'script-args-file': case 'script-trace': case 'script-updatedb': break;
         case 'script-help': unsup('--script-help（NSE 腳本）'); break;
         case 'script-timeout': { const d = tval2secs(arg); if (d < 0 || d > 2147483647) fatal('Bogus --script-timeout argument specified'); dl.scriptTimeout = d; break; }
-        case 'max-os-tries': l = atoi(arg); if (l < 1 || l > 50) fatal('Bogus --max-os-tries argument specified, must be between 1 and 50 (inclusive)'); break;
+        case 'max-os-tries': l = atoi(arg); if (l < 1 || l > 50) fatal('Bogus --max-os-tries argument specified, must be between 1 and 50 (inclusive)'); o.maxOsTries = l; break;
         case 'max-rtt-timeout':
           l = tval2msecs(arg);
           if (l < 5) fatal('Bogus --max-rtt-timeout argument specified, must be at least 5ms');
@@ -739,7 +740,9 @@ function parseOptions(argv, io) {
           o.scanflags = f; unsup('--scanflags（自訂 TCP 旗標）'); break;
         }
         case 'iflist': dl.iflist = true; break;
-        case 'nogcc': case 'release-memory': case 'log-errors': case 'deprecated-xml-osclass': case 'adler32': case 'noninteractive': case 'osscan-limit': case 'osscan-guess': case 'fuzzy': break;
+        case 'osscan-limit': o.osscanLimit = true; break;
+        case 'osscan-guess': case 'fuzzy': o.osscanGuess = true; break;
+        case 'nogcc': case 'release-memory': case 'log-errors': case 'deprecated-xml-osclass': case 'adler32': case 'noninteractive': break;
         case 'stylesheet': o.xsl = arg; break;
         case 'no-stylesheet': o.xsl = null; break;
         case 'webxml': o.xsl = 'https://svn.nmap.org/nmap/docs/nmap.xsl'; break;
@@ -1049,7 +1052,8 @@ function randomPortCheat(a) {
 }
 
 // ── output.cc 的 log_write：LOG_NORMAL（-oN）、LOG_MACHINE（-oG）、LOG_SKID（-oS）、LOG_XML（-oX）與 LOG_STDOUT；LOG_PLAIN 是一般的輸出 ──
-const LOG_NORMAL = 1, LOG_MACHINE = 2, LOG_SKID = 4, LOG_XML = 8, LOG_STDOUT = 1024, LOG_PLAIN = LOG_NORMAL | LOG_SKID | LOG_STDOUT;
+// LOG_NOXLT（LOG_SKID_NOXLT）：-oS 照原樣寫，不換成 s|<ipT k!dd!3 的寫法（指紋）
+const LOG_NORMAL = 1, LOG_MACHINE = 2, LOG_SKID = 4, LOG_XML = 8, LOG_STDOUT = 1024, LOG_NOXLT = 2048, LOG_PLAIN = LOG_NORMAL | LOG_SKID | LOG_STDOUT;
 const LOG_KEYS = ['normal', 'machine', 'skid', 'xml'], LOG_TYPES = ['normal', 'machine', '$Cr!pT |<!dd!3', 'XML'];
 const ERRNO_OF = { 'No such file or directory': 2, 'Permission denied': 13, 'Is a directory': 21 };
 /** skid_output：每個字元一半的機會換成 4 3 !|1 0 $ z s，沒換的英文字母三分之一的機會換大小寫 */
@@ -1115,7 +1119,7 @@ function makeLog(ctx) {
     for (let i = 0; i < 4; i++) {
       const f = L.files[i];
       if (!(mask & (1 << i)) || !f) continue;
-      const t = i === 2 ? skidify(text) : text;
+      const t = i === 2 && !(mask & LOG_NOXLT) ? skidify(text) : text;
       if (f.std) { stdout(t); continue; }
       f.cur += t;
       let k;
@@ -1230,7 +1234,6 @@ export async function nmapRun(argv, ctx) {
     if (o.idlescan) o.unsup.push('-sI（idle 掃描）');
     if (o.sctpinit || o.sctpcookie) o.unsup.push('-sY / -sZ（SCTP）');
     if (o.bouncescan) o.unsup.push('-b（FTP bounce）');
-    if (o.osscan) o.unsup.push('-O（作業系統偵測）');
     if (o.script) o.unsup.push('-sC / --script（NSE 腳本）');
     if (o.traceroute) o.unsup.push('--traceroute');
     if (dl.decoys) o.unsup.push('-D（誘餌）');
@@ -1407,7 +1410,9 @@ async function scanAll(A) {
   const excluded = loadExclude(o, ctx, A.dl.excludeSpec, A.excludeText);
   const nextBase = basePorts();
   // 這次執行的虛擬時間（秒）：「scanned in」從程式啟動算（NmapOps 是全域物件，建構的時候就記下時間），讀 nmap-services 也要一點時間
-  let now = T0 + 0.004 + Math.random() * 0.002 + (used.has('nmap-services') ? 0.006 : 0), macRead = false;
+  // -O：nmap_main 一開始就讀 nmap-os-db（五千多筆，要幾十毫秒）
+  if (o.osscan) { await loadOsDb(); used.add('nmap-os-db'); }
+  let now = T0 + 0.004 + Math.random() * 0.002 + (used.has('nmap-services') ? 0.006 : 0) + (o.osscan ? 0.045 + Math.random() * 0.02 : 0), macRead = false;
   let sentPk = 0, sentB = 0, rcvdPk = 0, rcvdB = 0, ipsScanned = 0, hostsUp = 0, anyTarget = false;
   // fatal 的時候 XML 的 runstats 用的是當時的數字
   Object.defineProperties(stats, { scanned: { get: () => ipsScanned }, up: { get: () => hostsUp }, now: { get: () => now } });
@@ -2313,6 +2318,66 @@ async function scanAll(A) {
     now = Math.max(now, r.end);
   };
 
+  // ── OS 偵測（OSScan::os_scan；src/ui/nmap-os.js） ──
+  // initScanStats：開著的 TCP 埠找第一個（-sV 認出是 tcpwrapped 的跳過）；關著的找第一個 closed、沒有的話 unfiltered、再沒有就隨便挑一個 30000–44780；UDP 一樣。
+  // SCAN 那一行的 OT / CT / CU 只記「從掃描結果找到的」（隨便挑的不算；U1 有回應的話那個 UDP 埠才算）
+  const osMagic = o.magicPort != null ? o.magicPort : 33000 + Math.floor(Math.random() * 31000);
+  const osWhen = (t) => { const [mon, d] = ctx.strftime('%m %d', ctx.msAt(t)).split(' ').map(Number); return { md: `${mon}/${d}`, tm: Math.floor(ctx.msAt(t) / 1000) }; };
+  const osScanGroup = async (group) => {
+    const sorted = (h, proto, state) => [...h.ports.values()].filter((p) => p.proto === proto && p.state === state).map((p) => p.port).sort((a, b) => a - b);
+    const first = (list) => (!list.length ? -1 : list[0] === 0 && list.length > 1 ? list[1] : list[0]);
+    const wrapped = (h, port) => { const p = h.ports.get('tcp/' + port); return !!(p && p.sd && p.sd.name === 'tcpwrapped'); };
+    const hosts = group.filter((h) => !h.timedOutScan).map((h) => {
+      const open = sorted(h, 'tcp', 'open'), closed = sorted(h, 'tcp', 'closed'), unf = sorted(h, 'tcp', 'unfiltered'), cu = sorted(h, 'udp', 'closed'), uu = sorted(h, 'udp', 'unfiltered');
+      let ot = first(open);
+      if (o.servicescan && ot > 0 && wrapped(h, ot)) {
+        if (o.debugging) LG.lw(LOG_STDOUT, `First choice open TCP port ${ot} is tcpwrapped. `);
+        for (const p of open.slice(open.indexOf(ot) + 1)) { ot = p; if (!wrapped(h, p)) break; }
+        if (o.debugging) LG.lw(LOG_STDOUT, wrapped(h, ot) ? `All open TCP ports are found to be tcpwrapped. Using ${ot} for OS detection, but results might not be accurate.\n` : `Using non-tcpwrapped port ${ot} for OS detection.\n`);
+      }
+      const ct = first(closed), cuf = first(cu);
+      return {
+        h, key: h.ipS, ip: h.ip >>> 0, ipS: h.ipS, name: nameIP(h), src: srcFor(dev(), h.ip), to: h.to, local: !!h.loop, mac: h.mac && !h.loop ? h.mac : null,
+        open: ot, closed: ct !== -1 ? ct : first(unf) !== -1 ? first(unf) : 30000 + Math.floor(Math.random() * 14781),
+        closedUdp: cuf !== -1 ? cuf : first(uu) !== -1 ? first(uu) : 30000 + Math.floor(Math.random() * 14781),
+        ot, ct, cu: cuf, unrel: !open.length || (!closed.length && !unf.length),
+      };
+    });
+    if (!hosts.length) return;
+    const E = {
+      hosts, start: now, P, initialRtt: o.initialRtt, scanDelay: o.scanDelay, level: o.level, udpscan: !!o.udpscan, maxTries: o.maxOsTries, ttl: o.ttl, osscanLimit: o.osscanLimit,
+      verbose: o.verbose, debugging: o.debugging, magic: osMagic, magicSet: o.magicPort != null, version: NMAP_VERSION, platform: 'x86_64-pc-linux-gnu',
+      out, plain, err, noxlt: (s) => LG.lw(LOG_NORMAL | LOG_SKID | LOG_NOXLT | LOG_STDOUT, s), epoch: (t) => ctx.msAt(t) / 1000, when: osWhen,
+      timedOut: (hs, t) => timedOutAt(hs.h, t), clockStart: (hs, t) => clk.start(hs.h, t), clockStop: (hs, t) => clk.stop(hs.h, t),
+      send: (hs, q, t) => {
+        const d = dev(), h = hs.h, fr = osProbeFrame(q, hs.src, hs.ip), len = fr.len - 14;
+        const r = osProbe(st(), devId, hs.ip, q, { t, user: ctx.user, ...(q.proto === 'udp' ? { icmpGate: icmpLimiter(st(), srcFor(d, hs.ip)) } : {}), ...(h.eth && !h.loop && o.sendpref !== 'ip' ? { rawEth: true } : {}) });
+        if (r.got === 'eperm') {
+          if (++sendErrors <= 10 || o.debugging > 1) {
+            err(`sendto in send_ip_packet_sd: sendto(5, packet, ${len}, 0, ${hs.ipS}, 16) => Operation not permitted`);
+            err(`Offending packet: ${hdrInfo(ipBytes(fr), LOW)}`);
+            if (sendErrors === 10 && o.debugging < 2) err('Omitting future Sendto error messages now that 10 have been shown.  Use -d2 if you really want to see them.');
+          }
+          return null;
+        }
+        sentPk++; sentB += len;
+        if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(fr), DET)}`);
+        if (!r.got) return null;
+        const rf = osReplyFrame(q, r, hs.src, hs.ip, quoteAll(h, r));
+        return rf ? { at: t + Math.max(0.00002, (r.rtt || 0.05) / 1000), frame: rf } : null;
+      },
+      rcvd: (hs, frame, t) => { rcvdPk++; rcvdB += frame.len - 14; if (o.packetTrace) tro(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes(frame), DET)}`); },
+    };
+    const r = await drive(osScan(E));
+    now = Math.max(now, r.end);
+    for (const hs of r.hosts) hs.h.os = hs;
+  };
+  const osOut = (h) => osOutput(h.os, {
+    plain: (s) => LG.lw(LOG_PLAIN, s), mach, out: (s) => LG.lw(LOG_NORMAL | LOG_SKID | LOG_NOXLT | LOG_STDOUT, s), X, verbose: o.verbose, debugging: o.debugging, guess: o.osscanGuess,
+    nowEpoch: Math.floor(ctx.msAt(now) / 1000), ctime: (sec) => ctx.strftime('%a %b %e %H:%M:%S %Y', sec * 1000), when: osWhen(now),
+    version: NMAP_VERSION, platform: 'x86_64-pc-linux-gnu', scanDelay: o.scanDelay, level: o.level, udpscan: !!o.udpscan,
+  });
+
   // ── 主迴圈（nmap_main） ──
   const ideal = (scanned) => {
     let g = 16;
@@ -2347,6 +2412,7 @@ async function scanAll(A) {
       if (o.connectscan) await portScan('connect', group);
       if (o.servicescan) await versionScan(group);
     }
+    if (o.osscan) await osScanGroup(group);
     // -sV 也會跑 NSE 的 version 腳本（o.scriptversion）
     if (o.servicescan) await scriptScan(group);
     for (const h of group) {
@@ -2363,6 +2429,7 @@ async function scanAll(A) {
       hostHeader(h);
       portOutput(h);
       macInfo(h);
+      if (h.os) osOut(h);
       svcInfoOut(h);
       printTimes(h);
       LG.lw(LOG_PLAIN | LOG_MACHINE, '\n');

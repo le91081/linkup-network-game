@@ -29,6 +29,7 @@ const PROTO_NO = { icmp: 1, tcp: 6, udp: 17, esp: 50 };
 export function frameLen(f) {
   const tag = f.tag != null ? 4 : 0;
   if (f.no != null && f.len) return f.len; // 擷取下來的訊框（有編號）：len 已經是整個訊框的長度
+  if (f.th && f.proto === 'tcp') return 54 + f.th.opts.length + tag; // nmap -O 的探測與回應：TCP 標頭照給的組（選項多長就多長）
   // nmap 的 SYN 只帶 MSS：對方的 SYN-ACK 也只回 MSS（IP 44）
   if (f.nm && f.proto === 'tcp' && f.reply && !f.ack && !f.rst && !f.fin && !f.data && !f.v6) return 58 + tag;
   if (f.len) return f.len + 14 + tag; // 知道 IP 封包有多大（大的 ping、TCP 的資料區段、ICMP 需要分段）
@@ -450,12 +451,44 @@ export const ICMP_UNREACH = { 0: 'Network unreachable', 1: 'Host unreachable', 3
 /** ICMPv6 Destination Unreachable 的 code（Wireshark 的寫法） */
 export const ICMP6_UNREACH = { 0: 'no route to destination', 1: 'Administratively prohibited', 3: 'Address unreachable', 4: 'Port unreachable' };
 /** 封包細節裡 TCP 旗標那一行（含說明）。RST 有 seq：三向交握已經完成才被重設的；沒有：SYN 直接被拒絕 */
-export const tcpFlagNote = (f) => (f.rst ? (f.seq != null ? 'RST, ACK（連線剛建立就被對方重設：三向交握已經完成，用戶端看到的是 Connection reset by peer）' : 'RST, ACK（那個埠不接受連線：對方的核心直接重設，用戶端看到的是 Connection refused）')
+export const tcpFlagNote = (f) => (f.th ? `${thFlags(f.th)}（nmap -O 的${f.reply ? '探測換來的回應：這台設備的 TCP/IP 堆疊怎麼回這種封包，是 nmap 猜作業系統的依據' : '探測：故意組出各種旗標、選項與視窗，看對方的堆疊怎麼回'}）`
+  : f.rst ? (f.seq != null ? 'RST, ACK（連線剛建立就被對方重設：三向交握已經完成，用戶端看到的是 Connection reset by peer）' : 'RST, ACK（那個埠不接受連線：對方的核心直接重設，用戶端看到的是 Connection refused）')
   : f.fin ? 'FIN, ACK（這一端沒有資料要送了，結束連線：對方也回一個 FIN, ACK，最後再一個 ACK）' : f.data ? 'PSH, ACK' : f.ack ? 'ACK' : f.reply ? 'SYN, ACK' : 'SYN');
 /** 重送的 SYN / SYN-ACK（Wireshark 的 [TCP Retransmission]）：細節裡的說明 */
 export const tcpRetxNote = (f) => (!f.retx ? null : f.reply
   ? '這個 SYN-ACK 是重送的：伺服器又收到同一個 SYN，表示它上一個 SYN-ACK 沒有送到用戶端，再回一次（序號和上一個一樣）'
   : `這個 SYN 是重送的${typeof f.retx === 'number' ? `（第 ${f.retx} 次）` : ''}：前一個送出去之後什麼都沒收到。Linux 等 1、2、4、8、16、32 秒各重送一次（序號和第一個一樣），最後再等 64 秒才放棄（Connection timed out）`);
+/** Wireshark 的 TCP 旗標（tcp_flags_to_str）：FIN、SYN、RST、PSH、ACK、URG、ECE、CWR 的順序，保留位元有設的話加 Reserved，什麼都沒有是 <None> */
+export function thFlags(t) {
+  const n = ['FIN', 'SYN', 'RST', 'PSH', 'ACK', 'URG', 'ECE', 'CWR'].filter((_, i) => t.flags & (1 << i));
+  if ((t.x2 || 0) & 1) n.push('AE');
+  if ((t.x2 || 0) & 14) n.push('Reserved');
+  return n.length ? n.join(', ') : '<None>';
+}
+/** Wireshark 的 Info 欄位裡的 TCP 選項：照封包裡的順序 MSS=、SACK_PERM、TSval= TSecr=、WS=（乘數） */
+export function thOptInfo(b) {
+  const o = [];
+  for (let i = 0; i < b.length;) {
+    const k = b[i];
+    if (k === 0) break;
+    if (k === 1) { i++; continue; }
+    const n = Math.max(2, b[i + 1] || 2);
+    if (k === 2) o.push(`MSS=${(b[i + 2] << 8) | b[i + 3]}`);
+    else if (k === 3) o.push(`WS=${2 ** Math.min(14, b[i + 2])}`);
+    else if (k === 4) o.push('SACK_PERM');
+    else if (k === 8) o.push(`TSval=${(((b[i + 2] << 24) | (b[i + 3] << 16) | (b[i + 4] << 8) | b[i + 5]) >>> 0)} TSecr=${(((b[i + 6] << 24) | (b[i + 7] << 16) | (b[i + 8] << 8) | b[i + 9]) >>> 0)}`);
+    i += n;
+  }
+  return o.map((x) => ' ' + x).join('');
+}
+/**
+ * nmap -O 的探測與回應的 Info：序號是相對的（SYN 是 0；這個方向第一個不是 SYN 的封包是 1），確認號是相對於對方那個方向的起點（還不知道的話是原始值，th.rel 帶著）；
+ * 有 URG 才印 Urg=
+ */
+function thInfo(f) {
+  const t = f.th, syn = t.flags & 2, rel = t.rel || {};
+  return `${f.sport} → ${f.dport} [${thFlags(t)}] Seq=${rel.s ?? (syn ? 0 : 1)}${t.flags & 16 ? ` Ack=${rel.a ?? t.ack >>> 0}` : ''} Win=${t.win}${t.flags & 32 ? ` Urg=${t.urp || 0}` : ''} Len=0${thOptInfo(t.opts)}`;
+}
 const flags = (f) => (f.proto !== 'tcp' ? '' : f.rst ? '[RST, ACK]' : f.fin ? '[FIN, ACK]' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
 const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK' };
 
@@ -502,8 +535,8 @@ export function infoOf(f) {
   if (f.proto === 'icmp' && f.icmpErr === 'unreach') return `Destination unreachable (${ICMP_UNREACH[f.code] || 'code ' + f.code})`;
   if (f.proto === 'icmp' && f.icmpErr) return `Destination unreachable (Fragmentation needed)  next-hop MTU=${f.mtu}`;
   if (f.proto === 'icmp') {
-    // iputils 的 ping 帶著自己的識別碼與序號；seq 照 Wireshark 印成「大端/小端」兩種讀法
-    const id = f.icmpSeq != null ? f.icmpId || 1 : f.reply ? f.dport : f.sport, sq = f.icmpSeq ?? 1;
+    // iputils 的 ping 帶著自己的識別碼與序號；seq 照 Wireshark 印成「大端/小端」兩種讀法（nmap -O 的 Echo 照它給的 ih）
+    const id = f.ih ? f.ih.id : f.icmpSeq != null ? f.icmpId || 1 : f.reply ? f.dport : f.sport, sq = f.ih ? f.ih.seq : f.icmpSeq ?? 1;
     return `Echo (ping) ${f.reply ? 'reply  ' : 'request'}  id=0x${(id & 0xffff).toString(16).padStart(4, '0')}, seq=${sq & 0xffff}/${((sq & 255) << 8) | ((sq >> 8) & 255)}, ttl=${f.ttl}`;
   }
   if (f.proto === 'esp') return f.ssl ? 'Application Data（SSL-VPN 的加密內容）' : `ESP (SPI=0x${(f.spi || 0).toString(16).padStart(8, '0')})`;
@@ -536,6 +569,7 @@ export function infoOf(f) {
     return `${f.sport} → ${f.dport} [PSH, ACK] Len=${payload(f, 66)}`;
   }
   if (f.proto === 'tcp' && f.bulk) return `${f.sport} → ${f.dport} [ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=${winOf(f)} Len=${payload(f, f.v6 ? 86 : 66)}${f.df ? '  [DF]' : ''}`;
+  if (f.proto === 'tcp' && f.th) return thInfo(f);
   if (f.proto === 'tcp' && f.rst) return `${f.sport} → ${f.dport} [RST, ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=0 Len=0`;
   if (f.proto === 'tcp') return `${f.retx ? '[TCP Retransmission] ' : ''}${f.sport} → ${f.dport} ${flags(f)} Seq=${f.seq ?? (f.ack ? 1 : 0)}${f.ack || f.reply ? ` Ack=${f.ackno ?? 1}` : ''} Win=${winOf(f)} Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
   if (name === 'DNS') return f.reply ? 'Standard query response A' : 'Standard query A';
@@ -1158,11 +1192,11 @@ export function bpf(text) {
 
 /** TCP 的旗標（擷取到的訊框）：SYN 與 SYN-ACK 有 SYN；除了第一個 SYN 以外都有 ACK；對 SYN 回的 RST 是 RST + ACK；帶資料的是 PSH + ACK */
 const TCP_FLAG = {
-  syn: (f) => !f.rst && !f.ack && !f.data && !f.bulk,
-  fin: (f) => !!f.fin,
-  ack: (f) => !!(f.rst || f.ack || f.reply || f.data || f.bulk),
-  reset: (f) => !!f.rst,
-  push: (f) => !!f.data,
+  syn: (f) => (f.th ? !!(f.th.flags & 2) : !f.rst && !f.ack && !f.data && !f.bulk),
+  fin: (f) => (f.th ? !!(f.th.flags & 1) : !!f.fin),
+  ack: (f) => (f.th ? !!(f.th.flags & 16) : !!(f.rst || f.ack || f.reply || f.data || f.bulk)),
+  reset: (f) => (f.th ? !!(f.th.flags & 4) : !!f.rst),
+  push: (f) => (f.th ? !!(f.th.flags & 8) : !!f.data),
 };
 
 /** Wireshark 的顯示篩選：ip.addr == x、ip.src、ip.dst、tcp.port == n、udp.port（.dstport / .srcport）、tcp.flags.reset == 1、ip.ttl、icmp.type、協定名稱，用 && || ! 組合 */

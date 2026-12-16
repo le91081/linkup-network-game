@@ -13,6 +13,7 @@ import { udpServe } from './udpsrv.js';
 import { NSP } from './nmapprobes.js';
 import { osOf } from './sim/core.js';
 import { exactDone } from './wire.js';
+import { osEcho, osTcp, osUnreach, stackOf } from './osstack.js';
 
 /** nmap 的探測在封包上的記號（擷取裡畫成 nmap 送的樣子） */
 const NM = { tool: 'nmap' };
@@ -87,6 +88,62 @@ export function icmpLimiter(state, srcIp) {
 }
 
 const letterCode = (c) => (typeof c === 'number' ? c : UNREACH_CODE[c] ?? 3);
+
+/**
+ * nmap -O（osscan2.cc）的一個探測。q 是組好的封包：
+ *   { proto: 'tcp', dport, sport, ttl, df, ipid, th: { seq, ack, flags, win, urp, x2, opts } }
+ *   { proto: 'icmp', ttl, df, ipid, ih: { code, id, seq, dlen, tos } }
+ *   { proto: 'udp', dport, sport, ttl, ipid（0x1042）, payload（300 個 'C'） }
+ * o = { t（送出的時間）, open（掃自己的時候：那個 TCP 埠有沒有程式在聽）, icmpGate, rawEth }。
+ * 回傳 { got, rtt（毫秒）, ttl, os（收到的回應：df、id、ttl，TCP 的 th、Echo 的 ih、Port Unreachable 的 ipl 與 uq）, from, code, res }：
+ *   got 是 'tcp' | 'echo' | 'unreach'（Port Unreachable：U1 的回答）| 'icmperr'（路上的設備回的其他 ICMP 錯誤）| 'eperm' | null
+ */
+export function osProbe(state, fromId, dst, q, o = {}) {
+  if (o.t == null) return osProbeAt(state, fromId, dst, q, o);
+  const now = state.clock || 0, keep = state.dyn.replay, e = { from: fromId, t: o.t, phase: 0 };
+  state.clock = o.t;
+  state.dyn.replay = { exact: e };
+  let r;
+  try { r = osProbeAt(state, fromId, dst, q, o); } finally { state.clock = now; if (keep) state.dyn.replay = keep; else delete state.dyn.replay; }
+  exactDone(e, (r.rtt ?? r.quietRtt ?? 0) / 1000);
+  return r;
+}
+function osProbeAt(state, fromId, dst, q, o) {
+  const dev = state.devices[fromId], own = isOwn(dev, dst);
+  const NMI = q.ipid != null && q.proto === 'udp' ? { ...NM, ipid: q.ipid } : NM;
+  const spec = q.proto === 'tcp' ? { proto: 'tcp', dst, dport: q.dport, sport: q.sport, ttl: q.ttl, nm: NMI, size: 40 + q.th.opts.length, th: q.th, ...(q.df ? { df: true } : {}), ipid: q.ipid }
+    : q.proto === 'icmp' ? { proto: 'icmp', dst, sport: q.ih.id, ttl: q.ttl, nm: NMI, size: 28 + (q.ih.dlen || 0), ih: q.ih, ...(q.df ? { df: true } : {}), ipid: q.ipid }
+      : { proto: 'udp', dst, dport: q.dport, sport: q.sport, ttl: q.ttl, nm: NMI, size: 28 + q.payload.length, data: { kind: 'raw', b: q.payload }, u1: true, rawUdp: true,
+        mute: (d) => `${d.name} 的 ${q.dport} 埠有程式在聽，它收到 300 個 'C' 不知道是什麼，不回` };
+  if (o.icmpGate && q.proto === 'udp') spec.icmpGate = o.icmpGate;
+  if (o.rawEth) spec.rawEth = true;
+  const r = transact(state, fromId, spec);
+  const rtt = () => { if (own) return 0.05 + Math.random() * 0.06; const k = (r.hops || []).findIndex((h) => !h.wave && h.proto !== 'arp' && (h.reply || h.err)); return rttSamples(state, { ...r, hops: k < 0 ? r.hops : r.hops.slice(0, k) }, 1)[0]; };
+  if (r.eperm) return { got: 'eperm', res: r };
+  // 掃自己：封包走 lo（iptables 的規則照算），回答照自己的堆疊（lo 的 MTU 65536：MSS 65495）
+  if (own && r.ok) {
+    const at = (dst >>> 24) === 127 ? dst : dst, st = stackOf(dev, at), mine = { src: at, dst: at }, ports = selfPorts(state, dev, at, o.user);
+    if (o.open == null) o = { ...o, open: q.proto === 'tcp' ? ports.tcp.has(q.dport) : q.proto === 'udp' ? ports.udp.has(q.dport) : true };
+    if (q.proto === 'tcp') {
+      const a = osTcp(state, dev, { ...mine, sport: q.sport, dport: q.dport, ...q.th, open: !!o.open, mtu: 65536 }, st);
+      return a ? { got: 'tcp', ttl: 64, rtt: rtt(), os: { df: a.df, id: a.id, ttl: 64, th: a.tcp }, res: r } : { got: null, quietRtt: rtt(), res: r };
+    }
+    if (q.proto === 'icmp') {
+      const a = osEcho(state, dev, { ...mine, code: q.ih.code, df: !!q.df, tos: q.ih.tos }, st);
+      return a ? { got: 'echo', ttl: 64, rtt: rtt(), os: { df: a.df, id: a.id, ttl: 64, ih: { ...q.ih, code: a.code } }, res: r } : { got: null, quietRtt: rtt(), res: r };
+    }
+    if (o.open) return { got: null, quietRtt: rtt(), res: r };
+    const u = osUnreach(state, dev, { ...mine, len: 28 + q.payload.length }, st);
+    return { got: 'unreach', code: 3, from: at, ttl: 64, rtt: rtt(), os: { df: u.df, id: u.id, ttl: 64, ipl: u.ipl, uq: u, qttl: q.ttl }, res: r };
+  }
+  if (r.os) return { got: q.proto === 'icmp' ? 'echo' : 'tcp', ttl: r.os.ttl, rtt: rtt(), os: r.os, res: r };
+  if (r.unr) {
+    const code = r.unr.code === 'T' ? 0 : letterCode(r.unr.code);
+    if (r.unr.os) return { got: 'unreach', code, from: r.unr.from, by: r.unr.dev, ttl: r.unr.rttl, rtt: rtt(), os: r.unr.os, res: r };
+    return { got: 'icmperr', type: r.unr.code === 'T' ? 11 : 3, code, from: r.unr.from, by: r.unr.dev, ttl: r.unr.rttl, rtt: rtt(), res: r };
+  }
+  return { got: null, quietRtt: rtt(), res: r };
+}
 
 /**
  * 送一個探測。kind：'syn' | 'connect' | 'ack' | 'udp' | 'echo' | 'timestamp' | 'arp'。

@@ -3,7 +3,7 @@ import { h, button, icon, ownKeys } from './dom.js';
 import { note, cardHead, field, sel } from './form.js';
 import { fmtIp } from '../engine/ip.js';
 import { isBridgePort } from '../engine/sim.js';
-import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, ICMP6_UNREACH, ICMP_UNREACH, BCAST, tcpFlagNote, tcpRetxNote, frag4Mid, frag4Set } from '../engine/wire.js';
+import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, ICMP6_UNREACH, ICMP_UNREACH, BCAST, tcpFlagNote, tcpRetxNote, thOptInfo, frag4Mid, frag4Set } from '../engine/wire.js';
 import { pcapBytes } from '../engine/pcap.js';
 import { SIM_EPOCH } from '../engine/ops.js';
 import { saveBinary } from './save.js';
@@ -293,7 +293,13 @@ function layers(f) {
     const id = f.icmpSeq != null ? f.icmpId || 1 : f.reply ? f.dport : f.sport, sq = f.icmpSeq ?? 1;
     out.push(L('ICMP', [['Type', f.reply ? '0 (Echo reply)' : '8 (Echo request)'], ['Identifier', `0x${(id & 0xffff).toString(16).padStart(4, '0')}`], ['Sequence Number', `${sq} (0x${(sq & 0xffff).toString(16).padStart(4, '0')})`]]));
   }
-  if (f.proto === 'tcp') out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', tcpFlagNote(f)], f.retx && ['[TCP Retransmission]', tcpRetxNote(f)], f.seq != null && ['Sequence / Acknowledgment', `${f.seq} / ${f.ackno}（相對值）`], f.rst && ['Window', '0']]));
+  if (f.proto === 'tcp' && f.th) {
+    // nmap -O 的探測與回應：標頭的每一個欄位都是組出來的（engine/osstack.js）
+    const t = f.th, opt = thOptInfo(t.opts).trim();
+    out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', tcpFlagNote(f)], ['Sequence / Acknowledgment', `${t.seq >>> 0} / ${t.ack >>> 0}（原始值）`], ['Window', String(t.win)],
+      (t.urp || t.flags & 32) && ['Urgent pointer', `${t.urp || 0}${t.flags & 32 ? '' : '（沒有設 URG 旗標，照理應該是 0：nmap 的 ECN 探測故意填的）'}`], t.x2 && ['保留位元', `0x${t.x2.toString(16)}（照理應該是 0）`],
+      ['Options', opt ? `${opt.split(' ').join('、')}（${t.opts.length} 個位元組）` : '沒有']]));
+  } else if (f.proto === 'tcp') out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', tcpFlagNote(f)], f.retx && ['[TCP Retransmission]', tcpRetxNote(f)], f.seq != null && ['Sequence / Acknowledgment', `${f.seq} / ${f.ackno}（相對值）`], f.rst && ['Window', '0']]));
   if (f.proto === 'udp' || f.proto === 'dhcp') out.push(L('User Datagram Protocol', [['埠', `${f.sport} → ${f.dport}`]]));
   const hello = helloLayers(f, L);
   if (hello) return [...out, ...hello];

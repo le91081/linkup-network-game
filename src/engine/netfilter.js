@@ -228,6 +228,7 @@ const TF = { FIN: 1, SYN: 2, RST: 4, PSH: 8, ACK: 16, URG: 32, ECE: 64, CWR: 128
 export const TCP_FLAGS = TF;
 /** 模擬的 TCP 封包帶了哪些旗標 */
 export function tcpFlags(p) {
+  if (p.th) return p.th.flags & 255; // nmap -O 的探測與回應：標頭照給的組
   if (p.rst && p.rstOnly) return TF.RST;
   if (p.rst) return p.reply || p.ack ? TF.RST | TF.ACK : TF.RST;
   if (p.fin) return TF.FIN | TF.ACK;
@@ -244,14 +245,18 @@ function icmpOf(p, v6) {
     return { t: n ?? (p.reply ? 129 : 128), c: 0 };
   }
   if (p.icmp === 'timestamp') return { t: p.reply ? 14 : 13, c: 0 };
+  if (p.ih && !p.icmpErr) return { t: p.reply ? 0 : 8, c: p.ih.code || 0 };
   if (p.icmpErr === 'timex') return { t: 11, c: 0 };
   if (p.icmpErr === 'unreach') return { t: 3, c: p.code || 0 };
   if (p.icmpErr === 'frag') return { t: 3, c: 4 };
   return { t: p.reply ? 0 : 8, c: 0 };
 }
 /** 連線追蹤看到的狀態 */
+// nf_conntrack_proto_tcp.c 的 tcp_valid_flags：去掉 ECE、CWR、PSH 之後只有這幾種組合是合法的，其他的（沒有旗標、SYN 加 FIN、只有 FIN…）是 INVALID
+const TCP_VALID = new Set([TF.SYN, TF.SYN | TF.URG, TF.SYN | TF.ACK, TF.RST, TF.RST | TF.ACK, TF.FIN | TF.ACK, TF.FIN | TF.ACK | TF.URG, TF.ACK, TF.ACK | TF.URG]);
 export function ctOf(p) {
   if (p.icmpErr || p.err) return 'RELATED';
+  if (p.th && p.proto === 'tcp' && !TCP_VALID.has(p.th.flags & ~(TF.ECE | TF.CWR | TF.PSH) & 63)) return 'INVALID';
   if (p.reply) return 'ESTABLISHED';
   if (p.lone) return 'NEW';
   if (p.proto === 'tcp' && (p.ack || p.fin || p.data || p.bulk || p.rst)) return 'ESTABLISHED';
