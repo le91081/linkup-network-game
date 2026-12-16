@@ -1,7 +1,7 @@
 // nmap 7.94SVN（Ubuntu 24.04 的 nmap 7.94+git20230807.3be01efb1+dfsg-3build2）的 nmap-service-probes —— 工具產生的，不要手改。
 // 原檔是 Nmap Public Source License（https://nmap.org/npsl/）。探測全部都在：名稱、送出去的位元組（q）、rarity、ports、sslports、
 // totalwaitms（wait）、tcpwrappedms（wrap）、fallback，以及每個探測所有 match 認得的服務（services，soft match 之後決定下一個探測用）；
-// match / softmatch 原本 11917 條，這裡只留遊戲裡的伺服器真的會比對到的 25 條，加上會撞到 match limit 的 2 條
+// match / softmatch 原本 11917 條，這裡只留遊戲裡的伺服器真的會比對到的 37 條，加上會撞到 match limit 的 2 條
 // （line 是原檔的行號；re 是原檔 m|…| 中間的字，用 engine/pcre.js 比對）
 const R = (s) => s.split(',').filter(Boolean).map((x) => { const [a, b] = x.split('-').map(Number); return [a, b == null ? a : b]; });
 const P = (proto, name, q, o, services, matches) => ({ proto, name, q, rarity: o.r ?? 5, ports: R(o.ports || ''), sslports: R(o.ssl || ''), wait: o.w ?? 5000, wrap: o.wrap ?? 2000, fallback: o.fb || null, noPayload: !!o.np, services: services.split(' ').filter(Boolean), matches });
@@ -36,9 +36,13 @@ export const NSP = { exclude: 'T:9100-9107', probes: [
     M('rpcbind', '^\\x80\\0\\0.\\x72\\xfe\\x1d\\x13\\0\\0\\0\\x01\\0\\0\\0\\0\\0\\0\\0[\\x00-\\x03\\x06]', '', 12287),
   ]),
   P('UDP', 'RPCCheck', 'r\xfe\x1d\x13\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01\x86\xa0\x00\x01\x97|\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00', { r: 1, ports: '17,88,111,407,500,517,518,1419,2427,4045,10000,10080,12203,27960,32750-32810,38978', wrap: 3000 }, 'amanda bittorrent-udp-tracker bittorrent-utp brio dnastar slp-srvreg radius rpcbind kerberos-sec talk chargen isakmp jetadmin lantronix-config mp-automation nameserver ppp qotd mohaa mohaa-gamespy ericssontimestep rtp sauerbraten sentinel-lm ssdp timbuktu utorrent-udp webmin quake3 apple-sasl nat-pmp xdmcp dtls', [
+    M('rpcbind', '^\\x72\\xFE\\x1D\\x13\\0\\0\\0\\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\x02', '', 12366),
   ]),
   P('UDP', 'DNSVersionBindReq', '\x00\x06\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07version\x04bind\x00\x00\x10\x00\x03', { r: 1, ports: '53,1967,2967,26198', wrap: 3000 }, 'domain dcc isakmp kerberos-sec symantec-av tunnel-test unreal cisco-sla-responder statd dtls chargen', [
     M('domain', '\\x07version\\x04bind\\0\\0\\x10\\0\\x03\\xc0\\x0c\\0\\x10\\0\\x03.{7}(\\d[-\\w.+]*?)-[Uu]buntu', 's', 12463, { p: 'ISC BIND', v: '$1', i: 'Ubuntu Linux', o: 'Linux', cpe: ['cpe:/a:isc:bind:$1', 'cpe:/o:linux:linux_kernel'] }),
+    M('domain', '\\x07version\\x04bind\\0\\0\\x10\\0\\x03\\xc0\\x0c\\0\\x10\\0\\x03.{7}dnsmasq-([-\\w. +]+)$', 's', 12485, { p: 'dnsmasq', v: '$1', cpe: ['cpe:/a:thekelleys:dnsmasq:$1'] }),
+    M('domain', '^(?:..)?\\0\\x06\\x81\\x85\\0\\x01\\0\\0\\0\\0\\0\\0\\x07version\\x04bind\\0\\0\\x10\\0\\x03', '', 12566, { p: 'Unbound', cpe: ['cpe:/a:nlnetlabs:unbound'] }),
+    M('domain', '^(?:..)?\\0\\x06\\x81\\x84\\0\\x01\\0\\0\\0\\0\\0\\0\\x07version\\x04bind\\0\\0\\x10\\0\\x03', '', 12568, { p: 'Cloudflare public DNS' }),
   ]),
   P('TCP', 'DNSVersionBindReqTCP', '\x00\x1e\x00\x06\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07version\x04bind\x00\x00\x10\x00\x03', { r: 3, ports: '53,135,512-514,543,544,628,1029,13783,2068,2105,2967,5000,5323,5520,5530,5555,5556,6543,7000,7008', ssl: '853', wrap: 3000, fb: 'DNSVersionBindReq' }, 'ccnet clementine-remote exec domaintime goldengate http iscsi ixia login klogin kshell ssc-agent apcupsd kvm minecraft modbus pafserver utrmcd vnetd progress sdlog freeciv imaze-game msrpc mc-nmf ormi arkeia qcheck qmqp sip sybase-adaptive telecom-misc warcraft upnp xtunnels ssl', [
   ]),
@@ -47,6 +51,7 @@ export const NSP = { exclude: 'T:9100-9107', probes: [
   P('TCP', 'DNSStatusRequestTCP', '\x00\x0c\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00', { r: 7, ports: '53,513,514,6050,41523', ssl: '853', wrap: 3000, fb: 'DNSStatusRequest' }, 'arcserve login minecraft shell wow', [
   ]),
   P('UDP', 'NBTStat', '\x80\xf0\x00\x10\x00\x01\x00\x00\x00\x00\x00\x00 CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00\x00!\x00\x01', { r: 4, ports: '137', wrap: 3000 }, 'domain netbios-ns ntp osu-nms', [
+    M('netbios-ns', '^\\x80\\xf0\\x84\\0\\0\\0\\0\\x01\\0\\0\\0\\0 CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\0\\0!\\0\\x01\\0\\0\\0\\0...([\\w\\-]{1,15})[\\s]{0,14}\\0\\x04\\0.*?([\\w\\-]{1,15})[\\s]{0,14}\\x1e\\x84\\0\\0\\0\\0\\0\\0\\0', 's', 12896, { p: 'Samba nmbd netbios-ns', i: 'workgroup: $2', h: '$1', cpe: ['cpe:/a:samba:samba'] }),
   ]),
   P('UDP', 'Help', 'help\r\n\r\n', { r: 3, ports: '7,13,37,42', wrap: 3000 }, 'chargen echo daytime drweb time nameserver valve-steam', [
   ]),
@@ -88,6 +93,8 @@ export const NSP = { exclude: 'T:9100-9107', probes: [
     M('sip-proxy', '^SIP/2\\.0 (?:[^\\r\\n]*\\r\\n(?!\\r\\n))*?Server: Asterisk PBX ([\\w._+~-]+)\\r\\n', 's', 14681, { p: 'Asterisk PBX', v: '$1', d: 'PBX', cpe: ['cpe:/a:digium:asterisk:$1'] }),
   ]),
   P('UDP', 'SIPOptions', 'OPTIONS sip:nm SIP/2.0\r\nVia: SIP/2.0/UDP nm;branch=foo;rport\r\nFrom: <sip:nm@nm>;tag=root\r\nTo: <sip:nm2@nm2>\r\nCall-ID: 50000\r\nCSeq: 42 OPTIONS\r\nMax-Forwards: 70\r\nContent-Length: 0\r\nContact: <sip:nm@nm>\r\nAccept: application/sdp\r\n\r\n', { ports: '5060', w: 7500, wrap: 3000 }, 'quic sip sip-proxy ws-discovery', [
+    M('sip-proxy', '^SIP/2\\.0 (?:[^\\r\\n]*\\r\\n(?!\\r\\n))*?Server: Asterisk PBX ([\\w._+~-]+)\\r\\n', 's', 14746, { p: 'Asterisk PBX', v: '$1', d: 'PBX', cpe: ['cpe:/a:digium:asterisk:$1'] }),
+    M('sip', '^SIP/2\\.0 ([-\\w\\s.]+)\\r\\n', '', 14764, { s: 1, i: 'SIP end point; Status: $1' }),
   ]),
   P('TCP', 'LANDesk-RC', 'TNMP\x04\x00\x00\x00TNME\x00\x00\x04\x00', { r: 6, ports: '1761-1763,2701,5709', wrap: 3000 }, 'landesk-rc spice', [
   ]),
@@ -107,6 +114,8 @@ export const NSP = { exclude: 'T:9100-9107', probes: [
   P('UDP', 'Sqlping', '\x02', { r: 6, ports: '1434,19131-19133', wrap: 3000, np: 1 }, 'ms-sql-m minecraft-pe', [
   ]),
   P('UDP', 'NTPRequest', '\xe3\x00\x04\xfa\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc5O#Kq\xb1R\xf3', { ports: '123,5353,9100', wrap: 3000 }, 'ca-mq echo ntp nameserver mdns hbn3 sip', [
+    M('ntp', '^[\\x24\\x64\\xa4]\\x01..............................................$', 's', 15005, { p: 'NTP', v: 'v4', i: 'primary server' }),
+    M('ntp', '^[\\x24\\x64\\xa4][\\x02-\\x0f]..............................................$', 's', 15006, { p: 'NTP', v: 'v4', i: 'secondary server' }),
   ]),
   P('TCP', 'NessusTPv12', '< NTP/1.2 >\n', { r: 9, ports: '1241', ssl: '1241', wrap: 3000 }, 'nessus', [
   ]),
@@ -115,8 +124,10 @@ export const NSP = { exclude: 'T:9100-9107', probes: [
   P('TCP', 'NessusTPv10', '< NTP/1.0 >\n', { r: 8, ports: '1241', ssl: '1241', wrap: 3000 }, 'http-proxy nessus zabbix', [
   ]),
   P('UDP', 'SNMPv1public', '0\x82\x00/\x02\x01\x00\x04\x06public\xa0\x82\x00 \x02\x04L3\xa7V\x02\x01\x00\x02\x01\x000\x82\x00\x100\x82\x00\x0c\x06\x08+\x06\x01\x02\x01\x01\x05\x00\x05\x00', { r: 4, ports: '161,260,3401', wrap: 3000 }, 'bittorrent-udp-tracker snmp echo', [
+    M('snmp', '^0.*\\x02\\x01\\0\\x04\\x06public\\xa2.*\\x06\\x08\\+\\x06\\x01\\x02\\x01\\x01\\x05\\0\\x04[^\\0]([^\\0]+)', 's', 15075, { p: 'SNMPv1 server', i: 'public', h: '$1' }),
   ]),
   P('UDP', 'SNMPv3GetRequest', '0:\x02\x01\x030\x0f\x02\x02Ji\x02\x03\x00\xff\xe3\x04\x01\x04\x02\x01\x03\x04\x100\x0e\x04\x00\x02\x01\x00\x02\x01\x00\x04\x00\x04\x00\x04\x000\x12\x04\x00\x04\x00\xa0\x0c\x02\x027\xf0\x02\x01\x00\x02\x01\x000\x00', { r: 4, ports: '161,260,3401', wrap: 3000 }, 'echo H.323-gatekeeper-discovery snmp', [
+    M('snmp', '^..\\x02\\x01\\x030.\\x02\\x02Ji\\x02.{3,4}\\x04\\x01.\\x02\\x01\\x03\\x04.{5,6}\\0\\x00\\x09', 's', 15098, { p: 'Cisco SNMP service' }),
   ]),
   P('TCP', 'WMSRequest', '\x01\x00\x00\xfd\xce\xfa\x0b\xb0\xa0\x00\x00\x00MMS\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x12\x00\x00\x00\x01\x00\x03\x00\xf0\xf0\xf0\xf0\x0b\x00\x04\x00\x1c\x00\x03\x00N\x00S\x00P\x00l\x00a\x00y\x00e\x00r\x00/\x009\x00.\x000\x00.\x000\x00.\x002\x009\x008\x000\x00;\x00 \x00{\x000\x000\x000\x000\x00A\x00A\x000\x000\x00-\x000\x00A\x000\x000\x00-\x000\x000\x00a\x000\x00-\x00A\x00A\x000\x00A\x00-\x000\x000\x000\x000\x00A\x000\x00A\x00A\x000\x00A\x00A\x000\x00}\x00\x00\x00\xe0m\xdf_', { r: 6, ports: '1549,1755,5001,9090', wrap: 3000 }, 'afp dec-notes hl7-mlp jsonrpc shivahose slingbox slmp warcraft wms', [
   ]),
@@ -296,6 +307,7 @@ export const NSP = { exclude: 'T:9100-9107', probes: [
   P('UDP', 'coap-request', '@\x01\x01\xce\xbb.well-known\x04core', { r: 9, ports: '5683', ssl: '5684', wrap: 3000 }, 'coap', [
   ]),
   P('UDP', 'DTLSSessionReq', '\x16\xfe\xff\x00\x00\x00\x00\x00\x00\x00\x00\x006\x01\x00\x00*\x00\x00\x00\x00\x00\x00\x00*\xfe\xfd\x00\x00\x00\x00|w@\x1e\x8a\xc8"\xa0\xa0\x18\xff\x93\x08\xca\xac\nd/\xc9"d\xbc\x08\xa8\x16\x89\x190\x00\x00\x00\x02\x00/\x01\x00', { r: 2, ports: '443,853,3391,4433,4740,5349,5684,5868,6514,6636,8232,10161,10162,12346,12446,12546,12646,12746,12846,12946,13046', wrap: 3000 }, 'dtls', [
+    M('dtls', '^\\x16\\xfe\\xff\\0\\0\\0\\0\\0\\0\\0\\0..\\x03...\\0\\0\\0\\0\\0...\\xfe\\xff.', '', 16470),
   ]),
   P('TCP', 'iperf3', '0000000000000000000000000000000000000\x00\x00\x00\x00', { r: 9, ports: '5201', wrap: 3000 }, 'iperf3', [
     M('iperf3', '^\\t$', '', 16485),

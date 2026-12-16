@@ -16672,7 +16672,7 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
   const { adjustTo, newTo } = await import('../src/engine/nmapengine.js');
   const { icmpLimiter } = await import('../src/engine/nmapscan.js');
   const { frameBytes } = await import('../src/engine/pcap.js');
-  const { setCapture, captureOf } = await import('../src/engine/wire.js');
+  const { setCapture, captureOf, protoName, infoOf } = await import('../src/engine/wire.js');
   const { xtablesRun } = await import('../src/ui/term-iptables.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
   const J = JSON.stringify;
@@ -16726,8 +16726,8 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
     const ex = await nmap(s, 'pc', '--exclude 192.0.2.10/40 192.0.2.10'), ex2 = await nmap(s, 'pc', '--exclude 10.0.0.0/x 192.0.2.10');
     ok(J(ex.err) === J(['Illegal netmask in "192.0.2.10/40". Must be smaller than address bit length.', '', 'QUITTING!']) && J(ex2.err) === J(['Error parsing netmask in "10.0.0.0/x".', '', 'QUITTING!']),
     '--exclude 寫錯：nbase 的 log_user 是 fatal，訊息自己帶換行，QUITTING! 前面多一行空白');
-    const sv = await nmap(s, 'pc', 'sudo -sV -sU 192.0.2.10'), il = await nmap(s, 'pc', '-iL hosts.txt');
-    ok(sv.code === 1 && !sv.out.length && /-sU 的版本偵測/.test(sv.hints[0]) && il.code === 1 && J(il.err) === J(['Failed to open input file hosts.txt for reading: No such file or directory (2)']),
+    const sv = await nmap(s, 'pc', 'sudo -sV -O 192.0.2.10'), il = await nmap(s, 'pc', '-iL hosts.txt');
+    ok(sv.code === 1 && !sv.out.length && /-O（作業系統偵測）/.test(sv.hints[0]) && il.code === 1 && J(il.err) === J(['Failed to open input file hosts.txt for reading: No such file or directory (2)']),
     '還沒做的選項：在 Starting 之前說明、結束碼 1；-iL 開不了檔是 pfatal（strerror 加 errno，沒有 QUITTING!）');
     const nig = await nmap(s, 'pc', '-T11 -d -p 80 192.0.2.10'), thc = await nmap(s, 'pc', '--thc');
     ok(nig.err[0] === 'ok nigel' && nig.out.includes('  rtt-timeouts: init 250, min 50, max 300') && nig.out.includes('  max-retries: 2, host-timeout: 900000')
@@ -17007,6 +17007,56 @@ console.log('\nnmap 7.94SVN（ui/term-nmap.js、engine/nmapscan.js、engine/nmap
       && J(pm(String.raw`^server: (\w+)`, 'i', 'SERVER: abc')) === J(['SERVER: abc', 'abc']) && pm('^a.b', '', 'a\nb') === null && J(pm('^a.b', 's', 'a\nb')) === J(['a\nb'])
       && pm('(?:a+)+b', '', 'a'.repeat(30) + 'cb') === 'LIMIT' && pm('(?:a+)+b', '', 'a'.repeat(40)) === null,
     'PCRE2：m|…|s 的 . 也配換行、i 不分大小寫；(?:a+)+b 後面有 b 時指數回溯撞到 match limit，沒有 b 的話 req_cu 先檢查就不比了');
+  }
+  {
+    // -sU / -sV 的 UDP：engine/udpsrv.js 的伺服器回真的位元組；nmap-sv.js 的 nsock UDP 與 DTLS；nmap-nse.js 的 snmp-info、tftp-version
+    const lvl = (id, solve) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); if (solve) L.solve(s); settle(s); return s; };
+    const infos = (s, id) => captureOf(s, id).frames.map((f) => `${protoName(f)} ${infoOf(f)}`);
+    const s1 = lvl('l132');
+    setCapture(s1, 'dns', true);
+    const b = await nmap(s1, 'pc1', 'sudo -sU -sV -p 53,123 -n --version-trace 192.168.10.5');
+    const c1 = infos(s1, 'dns');
+    ok(b.code === 0 && b.out.includes('Service scan hard match (Probe port scan matched with udp payload line 12463): 192.168.10.5:53 is domain.  Version: |ISC BIND|9.18.39-0ubuntu0.24.04.9|Ubuntu Linux|')
+      && b.out.includes('53/udp  open   domain  ISC BIND 9.18.39-0ubuntu0.24.04.9 (Ubuntu Linux)') && b.out.includes('123/udp closed ntp')
+      && c1.includes('DNS Standard query 0x0006 TXT version.bind') && c1.includes('DNS Server status request 0x0000')
+      && c1.includes('DNS Standard query response 0x0006 TXT version.bind TXT') && c1.includes('DNS Server status request response 0x0000 Not implemented')
+      && J(captureOf(s1, 'dns').frames.filter((f) => infoOf(f) === 'Destination unreachable (Port unreachable)').map((f) => f.src === parseIp('192.168.10.51'))) === J([true, true, false, false]),
+    '-sU 照 payload.cc 送 nmap-service-probes 裡 53 埠的兩個內容（version.bind、Server status）；named 兩個都回，掃描的那台沒有這個 socket 回 Port Unreachable（123 埠的兩個 NTP 內容則是 DNS 伺服器回）；收到的回應先比對（EarlySvcResponse），BIND 不用再送探測');
+    const s2 = lvl('l19', true);
+    const p2 = await nmap(s2, 'adm', 'sudo -sU -p 161 -n --packet-trace 10.0.99.2');
+    const sent = p2.out.filter((l) => /^SENT .* UDP 10\.0\.99\.10:\d+ > 10\.0\.99\.2:161 /.test(l)).map((l) => l.match(/ttl=(\d+) id=(\d+) iplen=(\d+)/));
+    ok(sent.length === 2 && sent[0][2] === sent[1][2] && sent[0][3] === '79' && sent[1][3] === '88' && p2.out.some((l) => /^RCVD .* UDP 10\.0\.99\.2:161 > 10\.0\.99\.10:\d+ ttl=255 id=\d+ iplen=130 $/.test(l)),
+    'sendIPScanProbe：同一個埠的內容（SNMPv1public、SNMPv3GetRequest）一起送，IP ID 相同、TTL 各自亂數；只開 SNMPv3 的交換器只回 v3 的 Report');
+    const v2 = await nmap(s2, 'adm', 'sudo -sU -sV -p 123,161 -n 10.0.99.2 10.0.99.20');
+    ok(v2.out.includes('123/udp open  ntp     NTP v4 (secondary server)') && v2.out.includes('161/udp open  snmp    Cisco SNMP service; ciscoSystems SNMPv3 server')
+      && v2.out.includes('123/udp open   ntp     NTP v4 (secondary server)') && v2.out.includes('161/udp closed snmp'),
+    'IOS 與 chrony 的 NTP 回應配到 secondary server；Cisco 的 SNMPv3 Report 配到 Cisco SNMP service，snmp-info 再從 engine ID 讀出 ciscoSystems 加進產品');
+    const s3 = lvl('l41');
+    setCapture(s3, 'srv', true);
+    const t3 = await nmap(s3, 'adm', 'sudo -sU -sV -p 69 -n --reason --packet-trace 10.0.99.30');
+    const c3 = infos(s3, 'srv');
+    ok(t3.out.includes('69/udp open  tftp    script-set Netkit tftpd or atftpd') && t3.out.some((l) => /^Completed Service scan at 09:0\d, 1\d\d\.\d\ds elapsed \(1 service on 1 host\)$/.test(l) || /^Nmap done: .* scanned in 1\d\d\.\d\d seconds$/.test(l))
+      && t3.err.some((l) => /nsock_pcap_open\(\): PCAP requested on device '\S+' with berkeley filter 'udp and dst host 10\.0\.99\.10 and dst port \d+' \(promisc=0 snaplen=256 to_ms=200\)/.test(l))
+      && t3.err.some((l) => /Callback: READ-PCAP SUCCESS for EID \d+ $/.test(l))
+      && c3.some((x) => /^TFTP Read Request, File: [A-Za-z0-9_]{8}\.[A-Za-z]{3}, Transfer type: octet$/.test(x)) && c3.includes('TFTP Error Code, Code: File not found, Message: File not found'),
+    'tftpd-hpa 從新開的埠回（TID）：connect 過的 socket 收不到，-sV 的探測都等到逾時（open|filtered）；tftp-version 用 pcap 收到 File not found，指紋是 Netkit，把埠改成 open（script-set）');
+    const s4 = lvl('l227');
+    setCapture(s4, 'val', true);
+    const d4 = await nmap(s4, 'mgr', 'sudo -sU -sV -p 12346 -n --version-trace 100.64.10.10');
+    const c4 = infos(s4, 'val');
+    ok(d4.out.includes('Service scan hard match (Probe port scan matched with udp payload line 16470): 100.64.10.10:12346 is dtls.  Version: ||||')
+      && d4.err.some((l) => /nsock_connect_ssl\(\): DTLS connection requested to 100\.64\.10\.10:12346\/udp \(IOD #1\) EID \d+$/.test(l))
+      && d4.err.some((l) => /handle_connect_result\(\): EID \d+ error:0A000410:SSL routines::sslv3 alert handshake failure$/.test(l))
+      && d4.err.some((l) => /Callback: SSL-CONNECT ERROR \[Input\/output error \(5\)\] for EID \d+ \[100\.64\.10\.10:12346\]$/.test(l))
+      && d4.out.includes('12346/udp open  ssl/unknown')
+      && J(c4.filter((x) => /^DTLS/.test(x)).slice(-6)) === J(['DTLSv1.0 Client Hello', 'DTLSv1.0 Hello Verify Request', 'DTLSv1.0 Client Hello',
+        'DTLSv1.2 Server Hello, Certificate, Server Key Exchange, Certificate Request, Server Hello Done', 'DTLSv1.2 Certificate, Client Key Exchange, Change Cipher Spec, Encrypted Handshake Message',
+        'DTLSv1.2 Alert (Level: Fatal, Description: Handshake Failure)']),
+    'SD-WAN 控制器：DTLSSessionReq 的 HelloVerifyRequest 配到 dtls，改走 DTLS 再探；OpenSSL 帶 cookie 重送 ClientHello，控制器要用戶端憑證，空的 Certificate 換來 handshake_failure');
+    const r5 = await nmap(lvl('l41'), 'adm', 'sudo -sU -sV -p 60-75 --max-retries 0 -n --version-trace 10.0.99.30');
+    const of5 = r5.out.filter((l) => /^(6\d|7[0-5])\/udp open\|filtered unknown$/.test(l)).map((l) => l.split('/')[0]);
+    ok(of5.length > 0 && of5.some((p) => r5.err.some((l) => l.endsWith(`Callback: READ ERROR [Connection refused (111)] for EID ${(l.match(/EID (\d+)/) || [])[1]} [10.0.99.30:${p}]`))),
+    'ICMP 的速率限制讓關著的埠成了 open|filtered：-sV 的 UDP socket 讀到 Port Unreachable（ECONNREFUSED）就換下一個探測，狀態不變');
   }
   {
     // 逾時的計算（timing.cc 的 adjust_timeouts2）

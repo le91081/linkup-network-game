@@ -230,7 +230,8 @@ function fpAdd(svc, probeName, resp, S) {
  *   db, svcs: [{ host, ip（字串）, port, proto }], start（開始的時間，秒）, intensity, par（同時幾個）, versionTrace, debugging,
  *   net: { connect(iod, t, ssl) → { at, ok, status, errno }, send(iod, data, t), close(iod, t, rst) }（net.io 會被設成 { at, push }：伺服器的回應排進來）,
  *   plain(t, 文字)（LOG_PLAIN）、err(t, 文字)（stderr）、out(t, 文字)（stdout）、adjust(svc, t)（UDP 的 open|filtered 收到回應變成 open）、
- *   progress(已完成的比例, t)、done(svc, t)（一個服務做完了）、timedOut(host, t)、started(host, t)（開始送這台主機的探測：主機的時鐘開始走）、epoch(t)（秒）、monthDay(t)（「12/16」）, hook（產生器記下比對到的規則）
+ *   progress(已完成的比例, t)、done(svc, t)（一個服務做完了）、timedOut(host, t)、started(host, t)（開始送這台主機的探測：主機的時鐘開始走）、epoch(t)（秒）、monthDay(t)（「12/16」）, hook（產生器記下比對到的規則）,
+ *   early(host) → [[埠, 內容], …]（-sU 收到的 UDP 回應，照收到的順序：EarlySvcResponse）
  * }
  * svcs 的每一項跑完會多出：state、tunnel、matched、P（產品…）、fp（指紋）
  */
@@ -258,6 +259,25 @@ export function* serviceScan(S) {
   const shown = (d) => (d.length < 80 ? ': ' + [...d].map((c) => (isPrint(c) ? c : '.')).join('') : '');
 
   for (const svc of S.svcs) Object.assign(svc, { state: PS.INITIAL, tunnel: 'none', idx: -1, soft: false, matched: null, P: {}, resp: '', fp: '', exec: now, wrap: true, iod: null });
+  // ServiceGroup 的最後：連接埠掃描收到的 UDP 回應先拿去比對（payload_service_match）—— 同一個埠的內容是一起送的，不知道是哪一個引出來的，
+  // 所以照 nmap-service-probes 的順序，每一個內容的探測（與它的 fallback）都比比看；hard match 的這個埠就不用再送探測了
+  function earlyMatches() {
+    if (!S.early) return;
+    const hosts = [];
+    for (const svc of S.svcs) if (!hosts.includes(svc.host)) hosts.push(svc.host);
+    for (const h of hosts) {
+      for (const [port, d] of S.early(h) || []) {
+        let md = null;
+        for (const p of db.probes) {
+          if (p.proto !== 'UDP' || p.noPayload || !inRanges(p.ports, port)) continue;
+          for (const f of p.fb) { md = (S.match || testMatch)(f, d, warn, S.hook, 0, limWarn); if (md) break; }
+          if (md) break;
+        }
+        const svc = md && S.svcs.find((x) => x.host === h && x.proto === 'udp' && x.port === port);
+        if (svc && processMatch(md, svc, 'port scan', 'udp payload') && !scanThroughTunnel(svc)) end(svc, PS.HARD, null);
+      }
+    }
+  }
 
   // ── ServiceNFO ──
   function nextProbe(svc, newresp) {
@@ -357,10 +377,11 @@ export function* serviceScan(S) {
     if (!initial) probe = nextProbe(svc, true);
     if (!probe) { end(svc, svc.soft ? PS.SOFT : PS.NOMATCH, null); return; }
     const io = (svc.iod = newIod(svc)), ssl = svc.tunnel === 'ssl', ce = eid(ssl ? 1 : 0);
-    if (ssl) L('nsock_connect_ssl', `SSL connection requested to ${svc.ip}:${svc.port}/${svc.proto} (IOD #${io.id}) EID ${ce}`);
+    if (ssl) L('nsock_connect_ssl', svc.proto === 'udp' ? `DTLS connection requested to ${svc.ip}:${svc.port}/udp (IOD #${io.id}) EID ${ce}` : `SSL connection requested to ${svc.ip}:${svc.port}/${svc.proto} (IOD #${io.id}) EID ${ce}`);
+    else if (svc.proto === 'udp') L('nsock_connect_udp', `UDP connection requested to ${svc.ip}:${svc.port} (IOD #${io.id}) EID ${ce}`);
     else L('nsock_connect_tcp', `TCP connection requested to ${svc.ip}:${svc.port} (IOD #${io.id}) EID ${ce}`);
     const r = S.net.connect(io, now, ssl);
-    at(r.at, () => { if (io.dead) return; L(CB, `Callback: ${ssl ? 'SSL-CONNECT' : 'CONNECT'} ${r.ok ? 'SUCCESS' : r.status} ${r.ok ? '' : errStr(r.errno)}for EID ${ce} [${peer(io)}]`); onConnect(io, r); });
+    at(r.at, () => { if (io.dead) return; if (r.sslErr) L('handle_connect_result', `EID ${ce} ${r.sslErr}`); L(CB, `Callback: ${ssl ? 'SSL-CONNECT' : 'CONNECT'} ${r.ok ? 'SUCCESS' : r.status} ${r.ok ? '' : errStr(r.errno)}for EID ${ce} [${peer(io)}]`); onConnect(io, r); });
   }
   function onConnect(iod, r) {
     if (iod.dead) return;
@@ -456,6 +477,7 @@ export function* serviceScan(S) {
     }
   }
 
+  earlyMatches();
   launch();
   // 服務都做完了，nsock_loop 就結束（還在排隊的逾時不用等）
   while (Q.length && (remaining.length || inprog.length)) {

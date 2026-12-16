@@ -122,6 +122,141 @@ function rawDissect(f) {
   return { name: 'TCP', info: seg };
 }
 
+// ───────────────────────── UDP 的真的內容（nmap 的探測與伺服器的回應） ─────────────────────────
+
+const u16b = (b, i) => ((b.charCodeAt(i) & 255) << 8) | (b.charCodeAt(i + 1) & 255);
+const u32b = (b, i) => ((u16b(b, i) << 16) | u16b(b, i + 2)) >>> 0;
+/** DNS 的名稱（處理壓縮指標）：[名稱, 下一個位置] */
+function dnsNameAt(b, i) {
+  const parts = [];
+  let end = -1, n = 0;
+  while (i < b.length && n++ < 64) {
+    const l = b.charCodeAt(i) & 255;
+    if (!l) { i++; break; }
+    if ((l & 0xc0) === 0xc0) { if (end < 0) end = i + 2; i = u16b(b, i) & 0x3fff; continue; }
+    parts.push(b.slice(i + 1, i + 1 + l));
+    i += 1 + l;
+  }
+  return [parts.join('.') || '<Root>', end < 0 ? i : end];
+}
+const DNS_OP = { 0: 'Standard query', 1: 'Inverse query', 2: 'Server status request', 4: 'Zone change notification', 5: 'Dynamic update' };
+const DNS_RC = { 1: 'Format error', 2: 'Server failure', 3: 'No such name', 4: 'Not implemented', 5: 'Refused' };
+const DNS_T = { 1: 'A', 2: 'NS', 5: 'CNAME', 6: 'SOA', 12: 'PTR', 15: 'MX', 16: 'TXT', 28: 'AAAA', 33: 'SRV', 255: 'ANY' };
+/** packet-dns.c 的 Info：運算碼、response、識別碼、錯誤，再來是問題與回答（種類 名稱 / 種類 資料） */
+function dnsInfo(b) {
+  if (b.length < 12) return null;
+  const id = u16b(b, 0), fl = u16b(b, 2), qd = u16b(b, 4), an = u16b(b, 6), qr = fl & 0x8000, op = (fl >> 11) & 15, rc = fl & 15;
+  let s = `${DNS_OP[op] || `Unknown operation (${op})`}${qr ? ' response' : ''} 0x${id.toString(16).padStart(4, '0')}${qr && rc ? ' ' + (DNS_RC[rc] || `Unknown error (${rc})`) : ''}`;
+  let i = 12;
+  for (let k = 0; k < qd && i < b.length; k++) { const [nm, j] = dnsNameAt(b, i); s += ` ${DNS_T[u16b(b, j)] || 'Unknown (' + u16b(b, j) + ')'} ${nm}`; i = j + 4; }
+  for (let k = 0; k < an && i < b.length; k++) {
+    const [, j] = dnsNameAt(b, i), t = u16b(b, j), len = u16b(b, j + 8), at = j + 10;
+    s += ` ${DNS_T[t] || 'Unknown'}${t === 1 && len === 4 ? ' ' + [0, 1, 2, 3].map((x) => b.charCodeAt(at + x) & 255).join('.') : t === 2 || t === 5 || t === 12 ? ' ' + dnsNameAt(b, at)[0] : ''}`;
+    i = at + len;
+  }
+  return s;
+}
+/** SNMP：BER 走一遍，拿 PDU 的種類與每一個變數的 OID */
+const SNMP_PDU = { 0xa0: 'get-request', 0xa1: 'get-next-request', 0xa2: 'get-response', 0xa3: 'set-request', 0xa4: 'trap', 0xa5: 'getBulkRequest', 0xa6: 'informRequest', 0xa7: 'snmpV2-trap', 0xa8: 'report' };
+function berAt(b, i) {
+  const tag = b.charCodeAt(i) & 255;
+  let len = b.charCodeAt(i + 1) & 255, h = 2;
+  if (len & 0x80) { const n = len & 0x7f; len = 0; for (let k = 0; k < n; k++) len = len * 256 + (b.charCodeAt(i + 2 + k) & 255); h += n; }
+  return { tag, s: i + h, e: i + h + len };
+}
+const berKids = (b, x) => { const out = []; for (let i = x.s; i < x.e && i < b.length;) { const c = berAt(b, i); out.push(c); i = c.e; } return out; };
+function oidStr(b, x) {
+  const v = []; let n = 0;
+  for (let i = x.s; i < x.e; i++) { const c = b.charCodeAt(i) & 255; n = n * 128 + (c & 0x7f); if (!(c & 0x80)) { v.push(n); n = 0; } }
+  if (!v.length) return '';
+  const f = v[0] < 80 ? Math.floor(v[0] / 40) : 2;
+  return [f, v[0] - 40 * f, ...v.slice(1)].join('.');
+}
+function snmpRawInfo(b) {
+  try {
+    const top = berAt(b, 0);
+    if (top.tag !== 0x30) return null;
+    const k = berKids(b, top), ver = k[0] && b.charCodeAt(k[0].s) & 255;
+    let pdu;
+    if (ver === 3) { const sp = k[3]; if (!sp) return null; const sc = sp.tag === 0x30 ? berKids(b, sp) : []; pdu = sc[2]; if (!pdu) return 'encryptedPDU: privKey Unknown'; } else pdu = k[2];
+    if (!pdu) return null;
+    const vbl = berKids(b, pdu)[3], oids = vbl ? berKids(b, vbl).map((vb) => oidStr(b, berKids(b, vb)[0])) : [];
+    return [SNMP_PDU[pdu.tag] || `Unknown PDU (${pdu.tag})`, ...oids].join(' ');
+  } catch { return null; }
+}
+const NTP_MODE = ['reserved', 'symmetric active', 'symmetric passive', 'client', 'server', 'broadcast', 'reserved for NTP control message', 'reserved for private use'];
+const TFTP_OP = { 1: 'Read Request', 2: 'Write Request', 3: 'Data Packet', 4: 'Acknowledgement', 5: 'Error Code', 6: 'Option Acknowledgement' };
+const TFTP_ERR = { 0: 'Not defined', 1: 'File not found', 2: 'Access violation', 3: 'Disk full or allocation exceeded', 4: 'Illegal TFTP Operation', 5: 'Unknown transfer ID', 6: 'File already exists', 7: 'No such user', 8: 'Option negotiation failed' };
+const RPC_ACCEPT = { 0: 'RPC executed successfully', 1: 'remote can\'t support program', 2: 'remote can\'t support version', 3: 'program can\'t support procedure', 4: 'remote can\'t decode params' };
+/** NetBIOS 名稱（第一層編碼：每個位元組拆成兩個 'A' + 半個位元組） */
+function nbName(b, i) {
+  const l = b.charCodeAt(i) & 255;
+  if (l !== 32) return '';
+  let s = '';
+  for (let k = 0; k < 16; k++) s += String.fromCharCode((((b.charCodeAt(i + 1 + k * 2) - 65) & 15) << 4) | ((b.charCodeAt(i + 2 + k * 2) - 65) & 15));
+  const show = (c) => { const x = c.charCodeAt(0); return x >= 0x21 && x <= 0x7e ? c : `<${x.toString(16).padStart(2, '0')}>`; };
+  const base = s.slice(0, 15).replace(/ +$/, ''), suf = s.charCodeAt(15);
+  return base === '*' + '\0'.repeat(14) || s[0] === '*' ? '*' + [...s.slice(1)].map(show).join('') : `${[...base].map(show).join('')}<${suf.toString(16).padStart(2, '0')}>`;
+}
+/**
+ * 帶著真的內容的 UDP 訊框（data.kind === 'raw'）：Wireshark 的 Protocol 與 Info。認得的照埠號（與 dis：從 RRQ 記得的 TFTP 對話）解，
+ * 解不出來或沒有內容的是 UDP（Len=…）
+ */
+const DTLS_HS = { 1: 'Client Hello', 2: 'Server Hello', 3: 'Hello Verify Request', 11: 'Certificate', 12: 'Server Key Exchange', 13: 'Certificate Request', 14: 'Server Hello Done', 15: 'Certificate Verify', 16: 'Client Key Exchange', 20: 'Finished' };
+const DTLS_ALERT = { 0: 'Close Notify', 10: 'Unexpected Message', 20: 'Bad Record MAC', 40: 'Handshake Failure', 42: 'Bad Certificate', 46: 'Certificate Unknown', 47: 'Illegal Parameter', 48: 'Unknown CA', 50: 'Decode Error', 51: 'Decrypt Error', 70: 'Protocol Version', 80: 'Internal Error' };
+// Wireshark 的 format_text：看不到的字元印成 C 的跳脫（\a \b \f \n \r \t \v，其他是三位數的八進位），0x80 以上是替代字元
+const WS_ESC = { 7: '\\a', 8: '\\b', 9: '\\t', 10: '\\n', 11: '\\v', 12: '\\f', 13: '\\r', 92: '\\\\' };
+const wsText = (t) => [...t].map((c) => { const x = c.charCodeAt(0) & 255; return x >= 0x80 ? '\uFFFD' : WS_ESC[x] || (x < 0x20 || x === 0x7f ? '\\' + x.toString(8).padStart(3, '0') : c); }).join('');
+function udpRaw(f) {
+  const b = f.data.b, p = (n) => f.sport === n || f.dport === n, plain = { name: 'UDP', info: `${f.sport} → ${f.dport} Len=${b.length}` };
+  if (!b.length) return plain;
+  if (p(53) || p(5353)) { const i = dnsInfo(b); return i ? { name: p(5353) ? 'MDNS' : 'DNS', info: i } : plain; }
+  if (p(123) && b.length >= 48) { const x = b.charCodeAt(0) & 255; return { name: 'NTP', info: `NTP Version ${(x >> 3) & 7}, ${NTP_MODE[x & 7]}` }; }
+  if (p(161) || p(162)) { const i = snmpRawInfo(b); return i ? { name: 'SNMP', info: i } : plain; }
+  if (p(69) || f.data.dis === 'TFTP') {
+    const op = u16b(b, 0), z = b.indexOf('\0', 2);
+    if (op === 1 || op === 2) { const z2 = z < 0 ? -1 : b.indexOf('\0', z + 1); return { name: 'TFTP', info: `${TFTP_OP[op]}, File: ${wsText(b.slice(2, z < 0 ? b.length : z))}, Transfer type: ${z < 0 ? '' : wsText(b.slice(z + 1, z2 < 0 ? b.length : z2))}` }; }
+    if (op === 5) { const c = u16b(b, 2); return { name: 'TFTP', info: `Error Code, Code: ${TFTP_ERR[c] || 'Unknown (' + c + ')'}, Message: ${wsText(b.slice(4, b.indexOf('\0', 4) < 0 ? b.length : b.indexOf('\0', 4)))}` }; }
+    return { name: 'TFTP', info: TFTP_OP[op] || `Unknown (0x${op.toString(16).padStart(4, '0')})` };
+  }
+  if (p(137) && b.length >= 12) {
+    const fl = u16b(b, 2), qr = fl & 0x8000, op = (fl >> 11) & 15;
+    if (qr) { const nm = u16b(b, 6) ? nbName(b, 12) : ''; return { name: 'NBNS', info: `${op === 0 ? 'Name query' : 'Unknown operation'} response${(fl & 15) ? ', ' + (DNS_RC[fl & 15] || 'error') : ''} ${u16b(b, 12 + 34) === 0x21 ? 'NBSTAT' : 'NB'} ${nm}`.trimEnd() }; }
+    const nm = nbName(b, 12), t = u16b(b, 12 + 34);
+    return { name: 'NBNS', info: `${op === 0 ? 'Name query' : 'Unknown operation'} ${t === 0x21 ? 'NBSTAT' : 'NB'} ${nm}` };
+  }
+  if ((p(111) || p(2049)) && b.length >= 24) {
+    const call = u32b(b, 4) === 0;
+    if (call) { const prog = u32b(b, 12), vers = u32b(b, 16), proc = u32b(b, 20); return { name: prog === 100000 ? 'Portmap' : prog === 100003 ? 'NFS' : 'RPC', info: `V${vers} ${proc === 0 ? 'NULL' : 'proc-' + proc} Call` }; }
+    const st = u32b(b, 8) === 0 ? u32b(b, 20) : -1;
+    return { name: 'RPC', info: `Reply${st >= 0 ? ' (' + (RPC_ACCEPT[st] || 'accept_stat ' + st) + ')' : ' (denied)'}` };
+  }
+  if (p(5060) && /^(SIP\/2\.0 \d{3}|[A-Z]+ \S+ SIP\/2\.0)/.test(b)) {
+    const line = b.split('\r\n')[0], cseq = (b.match(/\r\nCSeq:\s*\d+\s+(\S+)/i) || [])[1];
+    return { name: 'SIP', info: /^SIP\//.test(line) ? `Status: ${line.slice(8)}${cseq ? ' (' + cseq + ')' : ''}` : `Request: ${line.replace(/ SIP\/2\.0$/, '')}` };
+  }
+  if ((b.charCodeAt(0) & 255) >= 20 && (b.charCodeAt(0) & 255) <= 23 && (b.charCodeAt(1) & 255) === 0xfe && b.length >= 13) {
+    // Wireshark 的 DTLS：一個資料包裡的每一筆紀錄都列出來（交握訊息的名稱；epoch 不是 0 的是加密過的）
+    const parts = [];
+    let q = 0, v = 0xff;
+    while (q + 13 <= b.length) {
+      const type = b.charCodeAt(q) & 255, ep = u16b(b, q + 3), len = u16b(b, q + 11), body = b.slice(q + 13, q + 13 + len);
+      v = Math.min(v, b.charCodeAt(q + 2) & 255);
+      if (type === 20) parts.push('Change Cipher Spec');
+      else if (type === 21) parts.push(ep ? 'Encrypted Alert' : `Alert (Level: ${body.charCodeAt(0) === 2 ? 'Fatal' : 'Warning'}, Description: ${DTLS_ALERT[body.charCodeAt(1) & 255] || 'Unknown (' + (body.charCodeAt(1) & 255) + ')'})`);
+      else if (type === 23) parts.push('Application Data');
+      else parts.push(ep ? 'Encrypted Handshake Message' : DTLS_HS[body.charCodeAt(0) & 255] || `Unknown Handshake Message (${body.charCodeAt(0) & 255})`);
+      q += 13 + len;
+    }
+    return { name: v === 0xfd ? 'DTLSv1.2' : 'DTLSv1.0', info: parts.join(', ') };
+  }
+  if ((p(500) || p(4500)) && b.length >= 28) {
+    const ex = b.charCodeAt(18) & 255;
+    return { name: 'ISAKMP', info: { 2: 'Identity Protection (Main Mode)', 4: 'Aggressive', 5: 'Informational', 32: 'Quick Mode', 34: 'IKE_SA_INIT', 35: 'IKE_AUTH', 37: 'INFORMATIONAL' }[ex] || `Unknown (${ex})` };
+  }
+  return plain;
+}
+
 /** Wireshark 的 Protocol 欄位 */
 export function protoName(f) {
   const p = (n) => f.sport === n || f.dport === n;
@@ -142,6 +277,7 @@ export function protoName(f) {
   if (f.proto === 'esp') return f.ssl ? 'TLSv1.3' : 'ESP';
   if (f.proto === 'gre') return 'GRE';
   if (f.natt) return 'ESP';
+  if (f.proto === 'udp' && f.data && f.data.kind === 'raw') return udpRaw(f).name;
   if (f.proto === 'udp') return p(53) ? 'DNS' : p(123) ? 'NTP' : p(514) ? 'Syslog' : p(500) || p(4500) ? 'ISAKMP' : p(1812) ? 'RADIUS' : p(69) || (f.data && f.data.kind === 'tftp') ? 'TFTP' : p(161) || p(162) ? 'SNMP' : 'UDP';
   if (f.proto === 'tcp' && (f.ftpd || (f.data && f.data.kind === 'ftpdata'))) return 'FTP-DATA'; // FTP 的資料連線（埠是控制連線裡講好的）
   if (f.proto === 'tcp' && f.data && f.data.kind === 'http') return HTTP_PORTS.some(p) && !httpMid(f) ? 'HTTP' : 'TCP'; // 回應的前幾個區段：Wireshark 等到最後一個才組回 HTTP
@@ -227,6 +363,7 @@ export function infoOf(f) {
     const what = q.proto === 'icmp' ? `ICMP Echo (ping) ${q.reply ? 'reply' : 'request'}` : q.proto ? `${q.proto.toUpperCase()} ${q.sport} → ${q.dport}` : 'IP';
     return `GRE${f.gre && f.gre.key != null ? ` (key ${f.gre.key})` : ''}  裡面：${q.src != null ? fmtIp(q.src) : '?'} → ${q.dst != null ? fmtIp(q.dst) : '?'}  ${what}`;
   }
+  if (f.proto === 'udp' && f.data && f.data.kind === 'raw') return udpRaw(f).info;
   const name = protoName(f);
   // FTP 的資料連線：Wireshark 會寫是哪一個指令開的（LIST、RETR 檔名…）、用哪一種方式講好的（EPASV / PASV / EPRT / PORT）
   // 資料區段的 TCP 標頭是 32 個位元組（帶時間戳記）

@@ -3,15 +3,14 @@
 //   SYN 掃描（-sS）：nmap 用 raw socket 送 SYN（視窗 1024、只有 MSS、TTL 37–59 隨機），收到 SYN-ACK 是自己的核心回 RST（連線沒有建立）
 //   connect 掃描（-sT）：一般的 connect()，連上了就用 SO_LINGER 0 關掉（RST, ACK）
 //   ACK 探測（-PA、-sA）：沒有連線的 ACK，對方不管埠開不開都回 RST
-//   UDP（-sU）：nmap 有那個埠的協定內容（nmap-service-probes）才可能有回應；其他的埠送空的 UDP，程式通常不理
+//   UDP（-sU）：送 nmap-service-probes 裡那個埠的協定內容（沒有就是空的 UDP）；對方的程式真的看內容決定回不回、回什麼（engine/udpsrv.js）
 //   ICMP Echo（-PE）、Timestamp（-PP）；同一個網段用 ARP（-PR，不過 iptables）
 import { forward, transact, lookupRoute } from './sim.js';
 import { UNREACH_CODE } from './sim/forward.js';
 import { rttSamples, arpRttMs } from './latency.js';
 import { hostSockets } from './hostsock.js';
-import { daemonsOf } from './procs.js';
-import { agentOn, authorize } from './snmp.js';
-import { UDP_PAYLOAD, udpPayLen } from './nmapsvc.js';
+import { udpServe } from './udpsrv.js';
+import { NSP } from './nmapprobes.js';
 import { osOf } from './sim/core.js';
 import { exactDone } from './wire.js';
 
@@ -52,25 +51,19 @@ export function selfPorts(state, dev, ip, user) {
 }
 
 /**
- * 收到 nmap 的 UDP 探測，那個程式回不回：回傳 false（回答）或不回的原因。
- * nmap 只對 nmap-service-probes 裡有內容的埠送那個協定的要求（DNS 的 version.bind、NTP、SNMP 的 public 與 SNMPv3 的探索…），其他的埠送空的 UDP
+ * payload.cc 的 init_payloads：nmap-service-probes 裡每一個 UDP 探測（no-payload 的 Sqlping 除外）照檔案的順序放進它的每一個 ports。
+ * -sU 對一個埠把這些內容全部送出去（同一個來源埠）；沒有的埠送空的 UDP
  */
-export function udpSilent(state, d, port, src) {
-  const name = d.name;
-  if (!UDP_PAYLOAD.has(port)) return `nmap 對 UDP ${port} 送的是空的內容，${name} 上的程式收到看不懂的封包，不回`;
-  switch (port) {
-    case 53: case 67: case 69: case 123: case 137: case 500: case 520: case 1900: case 5060: case 5353: return false;
-    case 161: {
-      // nmap 送兩個：SNMPv1 community public 的 GetRequest，與 SNMPv3 的探索（net-snmp 的 snmpd 一定回 REPORT）
-      if (d.kind === 'host' && daemonsOf(d).includes('snmpd')) return false;
-      if (!agentOn(d)) return `${name} 的 SNMP 代理沒有開`;
-      if (d.mgmt.snmp === 'v3') return false;
-      const why = authorize(state, d, { ver: 'v1', community: 'public' }, src);
-      return why || false;
+let PAYLOADS = null;
+export function udpPayloads(port) {
+  if (!PAYLOADS) {
+    PAYLOADS = new Map();
+    for (const p of NSP.probes) {
+      if (p.proto !== 'UDP' || p.noPayload) continue;
+      for (const [lo, hi] of p.ports) for (let x = lo; x <= hi; x++) { if (!PAYLOADS.has(x)) PAYLOADS.set(x, []); PAYLOADS.get(x).push(p); }
     }
-    case 1812: return `${name} 的 RADIUS 伺服器不認得這個用戶端（不在 clients 清單裡、shared secret 也對不上），直接丟掉`;
-    default: return `nmap 對 UDP ${port} 送的探測內容，${name} 上的程式不回`;
   }
+  return PAYLOADS.get(port) || [];
 }
 
 /**
@@ -98,8 +91,10 @@ const letterCode = (c) => (typeof c === 'number' ? c : UNREACH_CODE[c] ?? 3);
 /**
  * 送一個探測。kind：'syn' | 'connect' | 'ack' | 'udp' | 'echo' | 'timestamp' | 'arp'。
  * o = { port, sport, ttl, user（掃自己時看 socket）, icmpGate（對方的 ICMP 速率限制：(設備) => 不回的原因 | false）, t（送出的時間，模擬時鐘的秒，可以有小數）,
+ *   payload（UDP 的內容）, ipid（IP 標頭的識別碼：同一個探測的幾個 UDP 內容用同一個）,
  *   rawEth（從 packet socket 送乙太網路訊框：自己的 iptables OUTPUT 看不到） }
- * 回傳 { got, code, from, by（回 ICMP 錯誤的設備）, ttl, rtt（毫秒）, mac, res }：got 是 'synack' | 'rst' | 'unreach' | 'timex' | 'udp' | 'echo' | 'tsreply' | 'arp' | 'eperm' | null（沒有回應）
+ * 回傳 { got, code, from, by（回 ICMP 錯誤的設備）, ttl, rtt（毫秒）, mac, data（UDP 回應的內容）, stray（從別的埠回來、nmap 不當作回答的 UDP：{ src, sport, ttl, d }）, res }：
+ *   got 是 'synack' | 'rst' | 'unreach' | 'timex' | 'udp' | 'echo' | 'tsreply' | 'arp' | 'eperm' | null（沒有回應）
  * 有 o.t：時鐘暫時撥到那一刻送（連線表、計數照那個時間），擷取裡的訊框排在 t 與 t + 往返時間
  */
 export function nmapProbe(state, fromId, kind, dst, o = {}) {
@@ -109,7 +104,8 @@ export function nmapProbe(state, fromId, kind, dst, o = {}) {
   state.dyn.replay = { exact: e };
   let r;
   try { r = probe(state, fromId, kind, dst, o); } finally { state.clock = now; if (keep) state.dyn.replay = keep; else delete state.dyn.replay; }
-  exactDone(e, (r.rtt || 0) / 1000);
+  // 沒有回應的探測：路上的設備（與丟掉它的那一台）收到的時間照這條路的往返時間排（不然會排在有回應的探測前面）
+  exactDone(e, (r.rtt ?? r.strayRtt ?? r.quietRtt ?? 0) / 1000);
   return r;
 }
 function probe(state, fromId, kind, dst, o) {
@@ -121,10 +117,15 @@ function probe(state, fromId, kind, dst, o) {
   }
   const own = isOwn(dev, dst);
   let spec;
-  // size 是 IP 封包的大小：SYN 帶 MSS 選項 44、ACK 40、UDP 28 加上 nmap-payloads 的內容、Echo 28（沒有資料）、Timestamp 40
+  // size 是 IP 封包的大小：SYN 帶 MSS 選項 44、ACK 40、UDP 28 加上內容、Echo 28（沒有資料）、Timestamp 40
   if (kind === 'syn' || kind === 'ack') spec = { proto: 'tcp', dst, dport: o.port, sport: o.sport, ttl: o.ttl, nm: NM, size: kind === 'syn' ? 44 : 40, ...(kind === 'syn' ? { half: true } : { tcpAck: true }) };
   else if (kind === 'connect') spec = { proto: 'tcp', dst, dport: o.port, abort: true, bulk: false };
-  else if (kind === 'udp') spec = { proto: 'udp', dst, dport: o.port, sport: o.sport, ttl: o.ttl, nm: NM, size: 28 + udpPayLen(o.port), mute: (d) => udpSilent(state, d, o.port, srcFor(dev, dst)) };
+  else if (kind === 'udp') {
+    // 對方的程式看內容決定回不回（serve）；nmap 是用 raw socket 送的，自己的核心收到回應找不到 socket，回 ICMP Port Unreachable（也有速率限制）
+    const pay = o.payload || '';
+    spec = { proto: 'udp', dst, dport: o.port, sport: o.sport, ttl: o.ttl, nm: o.ipid != null ? { ...NM, ipid: o.ipid } : NM, size: 28 + pay.length, data: { kind: 'raw', b: pay },
+      serve: (d, p) => udpServe(state, d.id, p.dst, p.dport, pay, { src: p.src, sport: p.sport }), rawUdp: true, backGate: (me, rp) => icmpLimiter(state, rp.src)(me) };
+  }
   else spec = { proto: 'icmp', dst, nm: NM, ttl: o.ttl, ...(o.sport ? { sport: o.sport } : {}), size: kind === 'timestamp' ? 40 : 28, ...(kind === 'timestamp' ? { icmpType: 'timestamp' } : {}) };
   if (o.icmpGate) spec.icmpGate = o.icmpGate;
   if (o.rawEth && kind !== 'connect') spec.rawEth = true;
@@ -135,15 +136,22 @@ function probe(state, fromId, kind, dst, o) {
   if (own && r.ok) {
     if (kind === 'echo' || kind === 'timestamp') return { got: kind === 'echo' ? 'echo' : 'tsreply', ttl: 64, rtt: rtt(), res: r };
     const ports = selfPorts(state, dev, dst, o.user);
-    if (kind === 'udp') return ports.udp.has(o.port) ? (udpSilent(state, dev, o.port, dst) ? { got: null, res: r } : { got: 'udp', ttl: 64, rtt: rtt(), res: r }) : { got: 'unreach', code: 3, from: dst, ttl: 64, rtt: rtt(), res: r };
+    if (kind === 'udp') {
+      if (!ports.udp.has(o.port)) return { got: 'unreach', code: 3, from: dst, ttl: 64, rtt: rtt(), res: r };
+      const sv = udpServe(state, fromId, dst, o.port, o.payload || '', { src: dst, sport: o.sport });
+      if (sv.silent) return { got: null, res: r };
+      if (sv.sport != null && sv.sport !== o.port) return { got: null, stray: { src: dst, sport: sv.sport, ttl: 64, d: sv.d }, strayRtt: rtt(), res: r };
+      return { got: 'udp', ttl: 64, rtt: rtt(), data: sv.d, res: r };
+    }
     if (kind === 'ack') return { got: 'rst', ttl: 64, rtt: rtt(), res: r };
     return ports.tcp.has(o.port) ? { got: 'synack', ttl: 64, rtt: rtt(), res: r } : { got: 'rst', ttl: 64, rtt: rtt(), res: r };
   }
-  if (r.ok) return { got: kind === 'udp' ? 'udp' : kind === 'echo' ? 'echo' : kind === 'timestamp' ? 'tsreply' : 'synack', ttl: r.rttl, rtt: rtt(), res: r };
+  if (r.ok) return { got: kind === 'udp' ? 'udp' : kind === 'echo' ? 'echo' : kind === 'timestamp' ? 'tsreply' : 'synack', ttl: r.rttl, rtt: rtt(), ...(kind === 'udp' ? { data: r.data ?? '' } : {}), res: r };
   // 負載平衡器（full proxy）先完成交握才重設：connect() 是成功的
   if (kind === 'connect' && r.reset && r.responder) return { got: 'synack', ttl: r.rttl, rtt: rtt(), res: r };
   if (r.rst) return { got: 'rst', ttl: r.rttl ?? 64, rtt: rtt(), res: r };
   if (r.unr) return { got: r.unr.code === 'T' ? 'timex' : 'unreach', code: r.unr.code === 'T' ? 0 : letterCode(r.unr.code), from: r.unr.from, by: r.unr.dev, ttl: r.unr.rttl, rtt: rtt(), res: r };
   if (r.eperm) return { got: 'eperm', res: r };
-  return { got: null, res: r };
+  if (r.stray) return { got: null, stray: r.stray, strayRtt: rtt(), res: r };
+  return { got: null, quietRtt: rtt(), res: r };
 }

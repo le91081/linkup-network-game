@@ -129,12 +129,8 @@ const ripBytes = (x) => [2, x.ver, 0, 0, ...x.routes.flatMap((r) => [...u16(2), 
 /** UDP 的內容（依埠號） */
 function udpPayload(f, want) {
   const p = (n) => f.sport === n || f.dport === n;
-  // nmap 的 UDP 探測（nmap-payloads）：53 是 version.bind（TXT、CHAOS）的查詢，123 是 NTP 的用戶端要求；其他的填 0
-  if (f.nm && !f.reply) {
-    if (f.dport === 53 && want === 30) return [0, 6, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, ...ascii('version'), 4, ...ascii('bind'), 0, 0, 16, 0, 3];
-    if (f.dport === 123 && want === 48) return [0xe3, 0, 4, 0xfa, 0, 1, 0, 0, 0, 1, ...new Array(38).fill(0)];
-    return new Array(Math.max(0, want)).fill(0);
-  }
+  // 真的位元組（nmap 的 UDP 探測與伺服器的回應，engine/udpsrv.js）
+  if (f.data && f.data.kind === 'raw') return Array.from(f.data.b, (c) => c.charCodeAt(0) & 255);
   if (f.hsrp) return hsrpBytes(f.hsrp, f.src);
   if (f.glbp) return glbpBytes(f.glbp, f.smac);
   if (f.rip) return ripBytes(f.rip);
@@ -288,12 +284,12 @@ function quotedPacket(q, room = 28) {
   const proto = { icmp: 1, tcp: 6, udp: 17 }[q.proto] ?? 17, total = q.len || (q.proto === 'icmp' ? 60 : q.proto === 'tcp' ? 60 : 56);
   // nmap 的探測整個引用（Linux）：TCP 的標頭（SYN 帶 MSS、視窗 1024）、UDP 的標頭加內容、沒有資料的 Echo
   if (q.nm && room >= total) {
-    const ip = [0x45, 0, ...u16(total), 0, 0, 0, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
+    const ip = [0x45, 0, ...u16(total), ...u16(q.nm.ipid ?? 0), 0, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
     const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
     // 序號和擷取裡那個探測一樣
     const [sq, ak] = q.proto === 'tcp' ? tcpNums({ proto: 'tcp', src: q.src, dst: q.dst, sport: q.sport, dport: q.dport, reply: false, ack: !!q.ack }) : [0, 0];
     const l4 = q.proto === 'tcp' ? [...u16(q.sport || 0), ...u16(q.dport || 0), ...u32(sq), ...u32(q.ack ? ak : 0), (q.ack ? 5 : 6) << 4, q.ack ? 0x10 : 0x02, ...u16(1024), 0, 0, 0, 0, ...(q.ack ? [] : [2, 4, 5, 0xb4])]
-      : q.proto === 'udp' ? [...u16(q.sport || 0), ...u16(q.dport || 0), ...u16(total - 20), 0, 0, ...udpPayload({ nm: q.nm, sport: q.sport, dport: q.dport }, total - 28)]
+      : q.proto === 'udp' ? [...u16(q.sport || 0), ...u16(q.dport || 0), ...u16(total - 20), 0, 0, ...udpPayload({ nm: q.nm, sport: q.sport, dport: q.dport, data: q.data }, total - 28)]
         : [8, 0, 0, 0, ...u16(q.sport || 0), 0, 0];
     return [...ip, ...l4];
   }
@@ -369,7 +365,9 @@ export function frameBytes(f) {
   const total = 20 + opts.length + l4.length;
   // 識別碼：每一條流量一個起點，跟著時間往上加；Linux 的 TCP 與 ping 的 Echo request 都設 DF（路徑 MTU 探索）
   // ICMP 錯誤訊息：同一刻回好幾個（掃描的時候）也各有各的識別碼
-  const ipid = (h32(`${f.src}>${f.dst}|${f.sport}|${f.dport}|${f.proto}${f.icmpErr && f.inner ? `|${f.inner.sport}|${f.inner.dport}` : ''}`) + Math.round(clkOf(f) * 1e4)) & 0xffff;
+  // nmap 的探測：同一個探測的幾個 UDP 內容用同一個 IP ID（sendIPScanProbe）；ICMP 錯誤與 UDP 伺服器的回應：Linux 每送一個加一（__ip_select_ident），
+  // 幾微秒之內連著送的也不一樣 —— 照微秒算
+  const ipid = f.nm && f.nm.ipid != null && !f.reply && !f.icmpErr ? f.nm.ipid : (h32(`${f.src}>${f.dst}|${f.sport}|${f.dport}|${f.proto}${f.icmpErr && f.inner ? `|${f.inner.sport}|${f.inner.dport}` : ''}`) + Math.round(clkOf(f) * (f.icmpErr || (f.proto === 'udp' && f.data && f.data.kind === 'raw') ? 1e6 : 1e4))) & 0xffff;
   const df = !(f.nm && !f.reply && !f.rstOnly) && (f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr));
   const ip = [0x45 + opts.length / 4, ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(ipid), df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;

@@ -94,7 +94,7 @@ export const DAEMONS = {
 /** 協定與埠 → 程式（網站看 dev.web.server 是 nginx 還是 Apache） */
 export function daemonOf(dev, proto, port) {
   const web = /apache/i.test(String((dev.web || {}).server || '')) ? 'apache2' : 'nginx';
-  if (proto === 'udp') return { 53: 'named', 67: null, 69: 'intftpd', 123: 'chronyd', 137: 'nmbd', 161: 'snmpd', 162: 'snmptrapd', 514: 'rsyslogd', 1812: 'freeradius', 1813: 'freeradius', 2055: 'nfcapd', 5060: 'asterisk', 12346: 'vdaemon', 16384: 'asterisk', 47808: 'python3' }[port] ?? 'python3';
+  if (proto === 'udp') return { 53: 'named', 67: null, 69: 'intftpd', 111: 'rpcbind', 123: 'chronyd', 137: 'nmbd', 138: 'nmbd', 161: 'snmpd', 162: 'snmptrapd', 514: 'rsyslogd', 1812: 'freeradius', 1813: 'freeradius', 2055: 'nfcapd', 5060: 'asterisk', 12346: 'vdaemon', 16384: 'asterisk', 47808: 'python3' }[port] ?? 'python3';
   return { 21: 'vsftpd', 22: 'sshd', 23: 'telnetd', 25: 'master', 53: 'named', 80: web, 389: 'slapd', 443: web, 445: 'smbd', 139: 'smbd', 465: 'master', 502: 'python3', 514: 'oftpd', 554: 'mediamtx', 587: 'master', 631: 'cupsd',
     636: 'slapd', 873: 'rsync', 2049: 'nfsd', 3306: 'mysqld', 3389: 'xrdp', 5001: 'nginx', 5060: 'asterisk', 5201: 'iperf3', 5432: 'postgres', 8080: 'java', 8443: web, 8883: 'mosquitto', 9100: 'p910nd', 57500: 'telegraf' }[port] ?? 'python3';
 }

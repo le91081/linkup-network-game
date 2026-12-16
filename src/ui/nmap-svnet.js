@@ -4,9 +4,11 @@
 //     擷取、ACL 與防火牆的計數、路上的連線表、對方的 ss 與 journal 都照算，時間照 nmap 送出的那一刻排（wire.js 的 exactDone）
 //   offNet(...)：產生器用的 —— 不走網路，直接叫伺服器模型（固定的往返時間）
 import { transact, flowSend, flowPush, closeFlow, connErrno } from '../engine/sim.js';
+import { UNREACH_CODE } from '../engine/sim/forward.js';
+import { udpServe, dtlsRecords, dtlsClientHello, dtlsClientFlight } from '../engine/udpsrv.js';
 import { rttSamples } from '../engine/latency.js';
 import { exactDone } from '../engine/wire.js';
-import { isOwn } from '../engine/nmapscan.js';
+import { isOwn, srcFor, icmpLimiter } from '../engine/nmapscan.js';
 import { sockMark } from '../engine/socks.js';
 import { srvAt, tlsShake, tlsWrap, TLS_CLOSE } from './nmap-srv.js';
 
@@ -65,10 +67,14 @@ export function makeNet(connect, wire, modelFor) {
       io().at(t1, () => { if (!c.closed) wire.send(c, hs.ch, t1); });
       const openEv = c.sess.open(accept) || [];
       serve(c, openEv, accept);
-      let errAt = firstAt(c, openEv, accept);
-      if (errAt == null) { const dataEv = c.sess.data(hs.ch, tr) || []; serve(c, dataEv, tr); errAt = firstAt(c, dataEv, tr); }
+      let errAt = firstAt(c, openEv, accept), evs = openEv;
+      if (errAt == null) { const dataEv = c.sess.data(hs.ch, tr) || []; serve(c, dataEv, tr); errAt = firstAt(c, dataEv, tr); evs = dataEv; }
       if (errAt == null) return { at: t + (tmo ?? 8), ok: false, status: 'TIMEOUT' };
-      return { at: Math.max(errAt, t1 + rtt) + 0.0004, ok: false, status: 'ERROR', errno: 'EIO' };
+      // OpenSSL 的錯誤（nsock 在 handle_connect_result 印出來）：回來的不是 TLS 紀錄 → wrong version number；
+      // 先關掉 → unexpected eof while reading；被重設是 SSL_ERROR_SYSCALL，錯誤佇列是空的
+      const e = evs.find((x) => (x.d != null && x.d !== '') || x.close);
+      const sslErr = e.d != null && e.d !== '' ? SSL_ERR.version : e.close === 'rst' ? SSL_ERR.none : SSL_ERR.eof;
+      return { at: Math.max(errAt, t1 + rtt) + 0.0004, ok: false, status: 'ERROR', errno: 'EIO', sslErr };
     }
     // nsock_connect_ssl：TCP 連上之後 OpenSSL 的 TLS 1.3 交握（ClientHello → 伺服器的整批 → ChangeCipherSpec + Finished），之後伺服器送兩張 NewSessionTicket
     const hs = tlsShake(m.tls, c.seed);
@@ -118,6 +124,85 @@ function rttOf(state, r, own) {
   if (own) return (0.05 + Math.random() * 0.06) / 1000;
   const k = (r.hops || []).findIndex((h) => !h.wave && h.proto !== 'arp' && (h.reply || h.err));
   return rttSamples(state, { ...r, hops: k < 0 ? r.hops : r.hops.slice(0, k) }, 1)[0] / 1000;
+}
+
+/** OpenSSL 3.0 的 ERR_error_string（收到的警告：SSL_AD_REASON_OFFSET 1000 加上警告的代碼） */
+export const SSL_ERR = {
+  version: 'error:0A00010B:SSL routines::wrong version number', eof: 'error:0A000126:SSL routines::unexpected eof while reading', none: 'error:00000000:lib(0)::reason(0)',
+  alert: (desc) => `error:${(0x0a000000 + 1000 + desc).toString(16).toUpperCase().padStart(8, '0')}:SSL routines::${{ 10: 'sslv3 alert unexpected message', 40: 'sslv3 alert handshake failure', 42: 'sslv3 alert bad certificate', 46: 'sslv3 alert certificate unknown', 48: 'tlsv1 alert unknown ca', 70: 'tlsv1 alert protocol version', 80: 'tlsv1 alert internal error' }[desc] || 'reason(' + (1000 + desc) + ')'}`,
+};
+/**
+ * connect() 過的 UDP socket 收到 ICMP 錯誤：Linux 只把「硬」錯誤交給程式（__udp4_lib_err 的 icmp_err_convert 裡 fatal 的那幾種），
+ * 下一次讀的時候讀到這個錯誤；Network / Host Unreachable、Time Exceeded 這些不算，程式什麼都不知道
+ */
+const UDP_ERR = { 2: 'ENOPROTOOPT', 3: 'ECONNREFUSED', 6: 'ENETUNREACH', 7: 'EHOSTDOWN', 8: 'ENONET', 9: 'ENETUNREACH', 10: 'EHOSTUNREACH', 13: 'EHOSTUNREACH', 14: 'EHOSTUNREACH', 15: 'EHOSTUNREACH' };
+/**
+ * nsock 的 UDP（nsock_connect_udp）：connect() 只是在核心裡記下對方（選一個暫時的來源埠），不送封包，馬上成功。
+ * 每一次 write 是一個真的 UDP 封包（transact：對方的程式看內容決定回不回，engine/udpsrv.js）；回應從對方的那個埠回來才收得到，
+ * 從別的埠回來的（tftpd 的子程序）核心不交給這個 socket、回 ICMP Port Unreachable
+ */
+function udpNet(st, devId, io) {
+  // 一個資料包送出去：{ r（transact 的結果）, rtt（秒）, err（connect 過的 socket 讀得到的 ICMP 錯誤） }
+  function xmit(iod, data, t) {
+    const s = st(), u = iod.u, svc = iod.svc, me = s.devices[devId], own = isOwn(me, svc.host.ip);
+    let rtt = 0.0005;
+    const r = exact(s, devId, t, () => transact(s, devId, { proto: 'udp', dst: svc.host.ip, dport: svc.port, sport: u.sport, size: 28 + data.length, data: { kind: 'raw', b: data }, comm: 'nmap',
+      serve: (d, p) => udpServe(s, d.id, p.dst, p.dport, data, { src: p.src, sport: p.sport }), icmpGate: icmpLimiter(s, srcFor(me, svc.host.ip)),
+      backGate: (dev, rp) => icmpLimiter(s, rp.src)(dev) }), (x) => (rtt = rttOf(s, x, own)));
+    const code = !r.ok && r.unr ? (typeof r.unr.code === 'number' ? r.unr.code : UNREACH_CODE[r.unr.code]) : null;
+    return { r, rtt, err: code != null ? UDP_ERR[code] || null : null };
+  }
+  /**
+   * nsock_connect_ssl 走 UDP：OpenSSL 的 DTLS 交握。一批送出去沒有回應就整批重送，計時器從 1 秒開始加倍（dtls1_double_timeout）；
+   * nsock 的 SSL 連線逾時是 8 秒（DEFAULT_CONNECT_SSL_TIMEOUT）。伺服器要憑證、nmap 沒有：對方回致命的警告，SSL_connect 失敗
+   */
+  function dtlsConnect(iod, t0) {
+    const svc = iod.svc, seed = `${svc.ip}:${svc.port}#${iod.id}`;
+    let flight = dtlsClientHello(seed), at = t0, wait = 1;
+    for (let n = 0; n < 12; n++) {
+      const { r, rtt, err } = xmit(iod, flight, at);
+      if (err) return { at: at + rtt + 0.00005, ok: false, status: 'ERROR', errno: 'EIO', sslErr: SSL_ERR.none };
+      const recs = r.ok ? dtlsRecords(r.data) : null;
+      if (!recs) {
+        if (at + wait - t0 >= 8) return { at: t0 + 8, ok: false, status: 'TIMEOUT' };
+        at += wait; wait *= 2;
+        continue;
+      }
+      const first = recs[0], hs = first.type === 0x16 && first.epoch === 0 ? first.body.charCodeAt(0) : -1;
+      if (first.type === 0x15) return { at: at + rtt + 0.00005, ok: false, status: 'ERROR', errno: 'EIO', sslErr: SSL_ERR.alert(first.body.charCodeAt(1) & 255) };
+      if (hs === 3) { // HelloVerifyRequest：帶著 cookie 再送一次 ClientHello
+        const b = first.body, cookie = b.slice(15, 15 + (b.charCodeAt(14) & 255));
+        flight = dtlsClientHello(seed, cookie); at += rtt + 0.00003; wait = 1;
+        continue;
+      }
+      if (hs === 2) { // ServerHello…ServerHelloDone：驗伺服器的簽章、算 ECDHE，送出第二批（這個 nmap 沒有用戶端憑證）
+        flight = dtlsClientFlight(seed); at += rtt + 0.0009 + 0.0003; wait = 1;
+        continue;
+      }
+      return { at: at + rtt + 0.00005, ok: false, status: 'ERROR', errno: 'EIO', sslErr: SSL_ERR.alert(10) };
+    }
+    return { at: at + 0.00005, ok: false, status: 'ERROR', errno: 'EIO', sslErr: SSL_ERR.none };
+  }
+  return {
+    connect(iod, t, ssl) {
+      iod.u = { sport: 32768 + Math.floor(Math.random() * 28232), closed: false };
+      return ssl ? dtlsConnect(iod, t + 0.00004) : { at: t + 0.00002, ok: true };
+    },
+    send(iod, data, t) {
+      const u = iod.u;
+      if (!u || u.closed) return;
+      const { r, rtt, err } = xmit(iod, data, t), T = t + rtt;
+      if (r.ok) io().at(T, () => { if (!u.closed) io().push(iod, { d: r.data }); });
+      else if (err) io().at(T, () => { if (!u.closed) io().push(iod, { err }); });
+      // 同一台主機上開著的 pcap（NSE 的 pcap_open）：送到這個埠的 UDP 都收得到，連 socket 收不到的（從別的埠回來的）也是
+      if (iod.pcap) {
+        if (r.ok) iod.pcap(T, r.data, iod.svc.port, iod.svc.host.ip);
+        else if (r.stray) iod.pcap(T, r.stray.d, r.stray.sport, r.stray.src >>> 0);
+      }
+    },
+    close(iod) { if (iod.u) iod.u.closed = true; },
+    local: (iod) => (iod.u ? iod.u.sport : 0),
+  };
 }
 
 /**
@@ -178,12 +263,14 @@ export function gameNet(st, devId, msAt) {
   };
   const net = makeNet(connect, wire, (iod, cn) => {
     const svc = iod.svc;
-    return srvAt(st(), cn.w.to, svc.host.ip, svc.port, { now: () => msAt(cur), src: cn.w.seen });
+    return srvAt(st(), cn.w.to, svc.host.ip, svc.port, { now: () => msAt(cur), src: cn.w.seen, sport: cn.w.back ? cn.w.back.dport : cn.w.sport });
   });
   // 伺服器模型處理資料的那一刻（HTTP 的 Date）
-  const send = net.send, conn = net.connect;
-  net.send = (iod, data, t) => { cur = t; return send(iod, data, t); };
-  net.connect = (iod, t, ssl, tmo) => { cur = t; return conn(iod, t, ssl, tmo); };
+  const send = net.send, conn = net.connect, close = net.close, udp = udpNet(st, devId, () => net.io);
+  net.send = (iod, data, t) => { cur = t; return iod.svc.proto === 'udp' ? udp.send(iod, data, t) : send(iod, data, t); };
+  net.connect = (iod, t, ssl, tmo) => { cur = t; return iod.svc.proto === 'udp' ? udp.connect(iod, t, ssl) : conn(iod, t, ssl, tmo); };
+  net.close = (iod, t, rst) => (iod.svc.proto === 'udp' ? udp.close(iod, t) : close(iod, t, rst));
+  net.local = (iod) => (iod.svc.proto === 'udp' ? udp.local(iod) : 0);
   return net;
 }
 
@@ -195,5 +282,20 @@ export function offNet(model, rtt = 0.0008) {
     return { ok: true, rtt, w: null, m, reset: m && m.reset };
   };
   const wire = { send: () => true, push: () => {}, close: () => {} };
-  return makeNet(connect, wire, (iod, cn) => cn.m);
+  const net = makeNet(connect, wire, (iod, cn) => cn.m);
+  // UDP：model(svc) 是「收到的內容 → 回應（字串）或 null（不回）」；DTLS 的交握一律失敗（要用戶端憑證）
+  const send = net.send, conn = net.connect, close = net.close;
+  net.connect = (iod, t, ssl, tmo) => {
+    if (iod.svc.proto !== 'udp') return conn(iod, t, ssl, tmo);
+    if (ssl) return { at: t + 3 * rtt, ok: false, status: 'ERROR', errno: 'EIO' };
+    iod.u = { closed: false };
+    return { at: t + 0.00002, ok: true };
+  };
+  net.send = (iod, data, t) => {
+    if (iod.svc.proto !== 'udp') return send(iod, data, t);
+    const f = model(iod.svc), r = f && iod.u && !iod.u.closed ? f(data) : null;
+    if (r != null) net.io.at(t + rtt, () => { if (!iod.u.closed) net.io.push(iod, { d: r }); });
+  };
+  net.close = (iod, t, rst) => (iod.svc.proto !== 'udp' ? close(iod, t, rst) : iod.u && (iod.u.closed = true));
+  return net;
 }

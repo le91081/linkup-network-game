@@ -192,7 +192,7 @@ export function* ultraScan(U) {
       // 計時用的 ping：分數較高的回應換上去
       if (U.pingOk && U.pingOk(o.pr, o.resp)) {
         const sc = U.pingScore(o.pr, o.resp);
-        if (!hs.h.pingprobe || sc > hs.h.pingprobe.score) hs.h.pingprobe = { pr: o.pr, score: sc };
+        if (!hs.h.pingprobe || sc > hs.h.pingprobe.score) { hs.h.pingprobe = { pr: o.pr, score: sc }; if (U.pingChanged) U.pingChanged(hs.h, o.pr); }
       }
       if (o.ping) { hs.out = hs.out.filter((x) => x !== o); t = tt; continue; }
       if (r === 'final' || r === 'up' || r === 'down') { if (!hs.decided.has(o.pr)) hs.finished++; hs.decided.add(o.pr); }

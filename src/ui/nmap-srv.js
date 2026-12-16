@@ -13,6 +13,7 @@ import { isIos } from '../engine/ios.js';
 import { vtyMode } from '../engine/remote.js';
 import { certOf } from '../engine/web.js';
 import { hash } from '../engine/sim/core.js';
+import { VERS, hostOf, bindAnswer, pjsipOptions } from '../engine/udpsrv.js';
 
 // ───────────────────────── 位元組 ─────────────────────────
 const C = String.fromCharCode;
@@ -33,10 +34,8 @@ const fin = (dt = 0.0002) => ({ dt, close: 'fin' });
 const work = (base = 0.0003) => base * (0.8 + Math.random() * 0.6);
 
 // ───────────────────────── 版本（Ubuntu 24.04 noble 的套件） ─────────────────────────
-export const VERS = {
-  ssh: 'OpenSSH_9.6p1 Ubuntu-3ubuntu13.13', vsftpd: '3.0.5', nginx: '1.24.0', apache: '2.4.58', bind: '9.18.39-0ubuntu0.24.04.9-Ubuntu',
-  mysql: '8.0.46-0ubuntu0.24.04.6', samba: '4.19.5-Ubuntu', cups: '2.4', asterisk: '20.6.0~dfsg+~cs6.13.40431414-2build5', rsync: 31,
-};
+// VERS（各套件的版本）與 hostOf 和 UDP 的伺服器模型共用（engine/udpsrv.js）
+export { VERS };
 
 // ───────────────────────── 一行一行的文字協定（FTP、SMTP、rsync…） ─────────────────────────
 /** greet：連上就送的；line(那一行) → 回應（字串、{ d, close }、或 null 不回） */
@@ -595,8 +594,8 @@ function xrdpSrv() {
 }
 
 // ───────────────────────── 其他 ─────────────────────────
-/** BIND 9.18（TCP 53）：version.bind CH TXT 照實回答；其他查詢這裡只回 REFUSED */
-function bindSrv(ver) {
+/** named（BIND 9.18）走 TCP：每個訊息前面兩個位元組的長度；回答和 UDP 一樣（engine/udpsrv.js 的 bindAnswer）。看不懂的訊息就關掉連線 */
+function bindSrv(ver, host) {
   let buf = '';
   return {
     open: () => [],
@@ -608,23 +607,9 @@ function bindSrv(ver) {
         if (buf.length < 2 + n) break;
         const q = buf.slice(2, 2 + n);
         buf = buf.slice(2 + n);
-        if (q.length < 12) return [...out, fin(work())];
-        const id = q.slice(0, 2), opcode = (q.charCodeAt(2) >> 3) & 15;
-        let qd = 12;
-        while (qd < q.length && q.charCodeAt(qd)) qd += 1 + q.charCodeAt(qd);
-        const question = q.slice(12, qd + 5);
-        if (opcode !== 0) { const r = id + C(0x80 | (opcode << 3), 0x04) + '\0\0\0\0\0\0\0\0'; out.push(ev(be16(r.length) + r, work())); continue; } // NOTIMP
-        const name = question.slice(0, -4).toLowerCase(), qtype = question.slice(-4, -2), qclass = question.slice(-2);
-        if (name === '\x07version\x04bind\0' && qtype === '\0\x10' && qclass === '\0\x03') {
-          const txt = C(ver.length) + ver;
-          const an = '\xc0\x0c' + '\0\x10\0\x03' + '\0\0\0\0' + be16(txt.length) + txt;
-          const auth = '\xc0\x0c' + '\0\x02\0\x03' + '\0\0\0\0' + be16(2) + '\xc0\x0c';
-          const r = id + C(0x84 | (q.charCodeAt(2) & 1), 0x00) + '\0\x01\0\x01\0\x01\0\0' + question + an + auth;
-          out.push(ev(be16(r.length) + r, work()));
-        } else {
-          const r = id + C(0x80 | (q.charCodeAt(2) & 1), 0x05) + '\0\x01\0\0\0\0\0\0' + question;
-          out.push(ev(be16(r.length) + r, work()));
-        }
+        const r = q.length < 12 ? null : bindAnswer(q, ver, host);
+        if (r == null) return [...out, fin(work())];
+        out.push(ev(be16(r.length) + r, work()));
       }
       return out;
     },
@@ -640,7 +625,7 @@ function iperfSrv() {
   return { open: () => [], data(b) { if (done) return []; n += b.length; if (n < 37) return []; done = true; return [ev('\t', work())]; } };
 }
 /** Asterisk 20（chan_pjsip 的 TCP 5060）：SIP 的 OPTIONS 回 200 OK；不是 SIP 的內容不理 */
-function asteriskSrv(ver, src) {
+function asteriskSrv(ver, src, sport) {
   let buf = '';
   return {
     open: () => [],
@@ -648,15 +633,11 @@ function asteriskSrv(ver, src) {
       buf += b;
       const end = buf.indexOf('\r\n\r\n');
       if (end < 0) return [];
-      const req = buf.slice(0, end);
+      const req = buf.slice(0, end + 4);
       buf = buf.slice(end + 4);
-      const m = req.match(/^([A-Z]+) (\S+) SIP\/2\.0/);
-      if (!m) return [];
-      const h = (k) => ((req.match(new RegExp(`^${k}:\\s*(.*)$`, 'im')) || [])[1] || '');
-      const r = ['SIP/2.0 200 OK', `Via: ${h('Via')};received=${src}`, `Call-ID: ${h('Call-ID')}`, `From: ${h('From')}`, `To: ${h('To')};tag=${noiseBytes(h('Call-ID'), 8, 0x61, 0x7a)}`, `CSeq: ${h('CSeq')}`,
-        'Accept: application/sdp, application/dialog-info+xml, application/simple-message-summary, application/xpidf+xml, application/cpim-pidf+xml, application/pidf+xml, application/pidf+xml, application/dialog-info+xml, application/simple-message-summary, message/sipfrag;version=2.0',
-        'Allow: OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, MESSAGE, REFER', 'Supported: 100rel, timer, replaces, norefersub, histinfo', 'Accept-Encoding: text/plain', 'Accept-Language: en', `Server: Asterisk PBX ${ver}`, 'Content-Length:  0', '', ''];
-      return [ev(r.join('\r\n'), work(0.0008))];
+      // 回答和 UDP 一樣（engine/udpsrv.js 的 pjsipOptions：PJSIP 的 Via 參數順序、UUID 的 To tag）
+      const r = pjsipOptions(req, src, sport, ver);
+      return r == null ? [] : [ev(r, work(0.0008))];
     },
   };
 }
@@ -753,11 +734,6 @@ function iosHttp(o) {
 }
 
 // ───────────────────────── 哪一個程式在聽 ─────────────────────────
-/** 主機名稱（Postfix 的 myhostname、Apache 的 ServerName 沒設的時候） */
-function hostOf(d) {
-  const s = d.sysHost && d.sysHost.stat;
-  return s || (d.git ? 'backup' : d.name.replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || d.id.replace(/[^\w-]+/g, '-').toLowerCase());
-}
 const webX = (d) => { const w = d.web || {}; return { kind: 'web', server: w.server, title: w.title || d.name, name: d.name, status: w.status, redirect: w.redirect, hsts: !!w.cert }; };
 /** 自簽或安裝的憑證在線路上大約多大（DER：主旨、簽發者、SAN、2048 位元的 RSA 公鑰與簽章） */
 const certLen = (c) => (c ? 760 + String(c.cn || '').length * 2 + (c.san || []).join('').length + String(c.issuer || '').length + (c.issuer && c.issuer !== 'self' ? 1100 : 0) : 900);
@@ -812,7 +788,7 @@ export function srvAt(state, respId, dst, port, env) {
       if (port === 465) return tls('postfix', { lib: 'openssl', certLen: 900 }, () => postfixSrv(fq));
       return plain('postfix', () => postfixSrv(fq));
     }
-    case 'named': return plain('named', () => bindSrv(VERS.bind));
+    case 'named': return plain('named', () => bindSrv(VERS.bind, host));
     case 'nginx': case 'apache2': {
       const soft = serverSoft(webX(d)).name, ap = k === 'apache2';
       const mk = (https) => () => (ap ? apacheSrv(webX(d), soft, { now, port, https, hostName: host }) : nginxSrv(webX(d), soft, { now, port, https, ip }));
@@ -830,7 +806,7 @@ export function srvAt(state, respId, dst, port, env) {
     case 'rsync': return plain('rsync', rsyncSrv);
     case 'cupsd': return plain('cupsd', () => cupsSrv({ now }));
     case 'java': return plain('tomcat', () => tomcatSrv({ now }));
-    case 'asterisk': return plain('asterisk', () => asteriskSrv(VERS.asterisk, env.src != null ? fmtIp(env.src) : ip));
+    case 'asterisk': return plain('asterisk', () => asteriskSrv(VERS.asterisk, env.src != null ? fmtIp(env.src) : ip, env.sport || 0));
     case 'mosquitto': return port === 8883 ? tls('mosquitto', { lib: 'openssl', certLen: 900 }, mqttSrv) : plain('mosquitto', mqttSrv);
     case 'iperf3': return plain('iperf3', iperfSrv);
     case 'mediamtx': return plain('mediamtx', rtspSrv);

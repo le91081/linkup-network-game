@@ -2,9 +2,12 @@
 //   有相依的腳本排到後面的 runlevel（http-server-header 等 https-redirect、rpc-grind 等 rpcinfo），每個 runlevel 一個「NSE」進度（Initiating / Completed NSE）。
 //   每個腳本拿到的是這個埠當時的一份複本（tcopy）；nmap.set_port_version 才會改到真正的結果（下一個 runlevel 與輸出看得到）。
 // 照腳本與 nselib（comm、http、shortport、lpeg-utility、stdnse）的原始碼做了遊戲裡的埠會跑到的：
-//   https-redirect、http-server-header、http-trane-info、hnap-info（先 http.identify_404）、vmware-version、skypev2-version、jdwp-version、fingerprint-strings。
-//   其他腳本的 portrule 對不到遊戲裡的 TCP 埠（UDP 的在 (c2)、rpcinfo / rpc-grind 與 mqtt-subscribe 在 (c3)）。
+//   https-redirect、http-server-header、http-trane-info、hnap-info（先 http.identify_404）、vmware-version、skypev2-version、jdwp-version、fingerprint-strings，
+//   UDP 的 snmp-info（SNMPv3 的 engine ID）與 tftp-version（pcap 收 tftpd 從另一個埠回的封包）。
+//   其他腳本的 portrule 對不到遊戲裡的埠（ike-version、rpcinfo / rpc-grind 與 mqtt-subscribe 還沒做）。
 // 網路一樣走 net（ui/nmap-svnet.js）：connect / send / close，伺服器的回應由 net.io 排進來。
+
+import { fmtIp } from '../engine/ip.js';
 
 export const NSE_SCRIPTS_DIR = '/usr/bin/../share/nmap/scripts/';
 /** script.db 裡 categories 有 version 的（照檔案裡的順序） */
@@ -29,6 +32,9 @@ const HTTP_SVCS = ['http', 'https', 'ipp', 'http-alt', 'https-alt', 'vnc-http', 
 const SSL_PORTS = [261, 271, 324, 443, 465, 563, 585, 636, 853, 989, 990, 992, 993, 994, 995, 2221, 2252, 2376, 3269, 3389, 4433, 4911, 5061, 5986, 6679, 6697, 8443, 9001, 8883];
 const SSL_SVCS = ['ftps', 'ftps-data', 'ftps-control', 'https', 'https-alt', 'imaps', 'ircs', 'ldapssl', 'ms-wbt-server', 'pop3s', 'sip-tls', 'smtps', 'telnets', 'tor-orport'];
 const okState = (P) => P.state === 'open' || P.state === 'open|filtered';
+/** shortport.version_port_or_service(ports, services, protos)：埠號或服務名稱對得上、open 或 open|filtered、沒有被 Exclude、強度至少 7 */
+const versionPort = (P, S, ports, svcs, protos) => protos.includes(P.protocol) && okState(P) && (ports.includes(P.number) || svcs.includes(P.ver.name))
+  && !S.excluded(P.number, P.protocol) && S.intensity >= 7;
 /** shortport.http：port_or_service(LIKELY_HTTP_PORTS, LIKELY_HTTP_SERVICES)，TCP、open 或 open|filtered */
 const shortHttp = (P) => P.protocol === 'tcp' && okState(P) && (HTTP_PORTS.includes(P.number) || HTTP_SVCS.includes(P.ver.name));
 /** shortport.ssl（沒有 host 的時候：不自己去探） */
@@ -175,6 +181,54 @@ const clean404 = (b) => (b == null ? b : b.replace(/\d?\d:\d\d:\d\d/g, '').repla
 const VMWARE_SOAP = '<soap:Envelope xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header><operationID>00000001-00000001</operationID></soap:Header><soap:Body><RetrieveServiceContent xmlns="urn:internalvim25"><_this xsi:type="ManagedObjectReference" type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent></soap:Body></soap:Envelope>';
 const HNAP_EL = { Type: 'Type', DeviceName: 'Device', VendorName: 'Vendor', ModelDescription: 'Description', ModelName: 'Model', FirmwareVersion: 'Firmware', PresentationURL: 'Presentation URL', string: 'SOAPACTIONS', SubDeviceURLs: 'Sub Device URLs' };
 
+/** snmp-info 送的（取自 nmap-service-probes 的 SNMPv3GetRequest） */
+const SNMPV3_GET = '\x30\x3a\x02\x01\x03\x30\x0f\x02\x02\x4a\x69\x02\x03\0\xff\xe3\x04\x01\x04\x02\x01\x03\x04\x10\x30\x0e\x04\0\x02\x01\0\x02\x01\0\x04\0\x04\0\x04\0\x30\x12\x04\0\x04\0\xa0\x0c\x02\x02\x37\xf0\x02\x01\0\x02\x01\0\x30\0';
+/** nselib/data/enterprise_numbers.txt 裡遊戲用得到的幾家 */
+const ENTERPRISE = { 9: 'ciscoSystems', 318: 'American Power Conversion Corp.', 2636: 'Juniper Networks, Inc.', 8072: 'net-snmp', 12356: 'Fortinet, Inc.' };
+/** snmp.decode（asn1.lua）：SEQUENCE 是陣列、INTEGER 是數字、OCTET STRING 是字串；其他的照原樣（內容的字串） */
+function snmpDecode(buf) {
+  const dec = (b, p) => {
+    if (p + 2 > b.length) return null;
+    const tag = b.charCodeAt(p) & 255;
+    let len = b.charCodeAt(p + 1) & 255, q = p + 2;
+    if (len & 0x80) { const n = len & 0x7f; len = 0; for (let i = 0; i < n; i++) len = len * 256 + (b.charCodeAt(q + i) & 255); q += n; }
+    if (q + len > b.length) return null;
+    const body = b.slice(q, q + len);
+    let v = body;
+    if (tag === 0x02 || tag === 0x41 || tag === 0x42 || tag === 0x43) {
+      v = 0;
+      for (let i = 0; i < body.length; i++) v = v * 256 + (body.charCodeAt(i) & 255);
+      if (tag === 0x02 && body.length && body.charCodeAt(0) & 0x80) v -= 2 ** (8 * body.length);
+    } else if (tag === 0x30 || (tag & 0xe0) === 0xa0) {
+      v = [];
+      for (let k = 0; k < body.length;) { const r = dec(body, k); if (!r) break; v.push(r.v); k = r.end; }
+    }
+    return { v, end: q + len };
+  };
+  const r = dec(buf, 0);
+  return r && Array.isArray(r.v) ? r.v : null;
+}
+/** datetime.format_time：1d02h03m04s，前面是 0 的單位不印 */
+function formatTime(sec) {
+  const s = sec % 60, m = Math.floor(sec / 60) % 60, h = Math.floor(sec / 3600) % 24, d = Math.floor(sec / 86400);
+  const t = `${d}d${String(h).padStart(2, '0')}h${String(m).padStart(2, '0')}m${String(s).padStart(2, '0')}s`;
+  const k = t.search(/[1-9]/);
+  return k < 0 ? '0s' : t.slice(k);
+}
+/** nselib/data/tftp-fingerprints.lua 裡遊戲的 tftpd 會對到的（tftpd-hpa 是從 netkit 改的，找不到檔案的訊息一樣） */
+const TFTP_FP = { 5: [{ errcode: 1, errmsg: 'File not found.', product: { p: 'Enistic zone controller tftpd' } }, { errcode: 1, errmsg: 'File not found', product: { p: 'Netkit tftpd or atftpd', cpe: ['cpe:/a:netkit:netkit', 'cpe:/a:lefebvre:atftpd'] } }] };
+/** tftp-version 的 parse：至少 4 個位元組；ERROR 的訊息到 0 為止 */
+function tftpParse(buf, rport, A) {
+  if (buf.length < 4) { A.debug(1, `Packet was ${buf.length} bytes, but TFTP packets are a minimum of 4 bytes.`); return null; }
+  const op = ((buf.charCodeAt(0) & 255) << 8) | (buf.charCodeAt(1) & 255), num = ((buf.charCodeAt(2) & 255) << 8) | (buf.charCodeAt(3) & 255);
+  const ret = new Map([['opcode', op], ['errcode', num], ['length', buf.length], ['rport', rport]]);
+  if (op === 3) { if (num !== 1) A.debug(1, `DATA packet should have a block number of 1, not ${num}.`); if (buf.length > 516) A.debug(1, `DATA packet should be 0 to 512 bytes, but is ${buf.length} bytes.`); else ret.set('errmsg', buf.slice(4)); }
+  else if (op === 5 || op === 4) { const z = buf.indexOf('\0', 4); ret.set('errmsg', buf.slice(4, z < 0 ? buf.length : z)); if (z !== buf.length - 1) A.debug(1, 'ERROR packet does not end with a zero byte.'); }
+  else if (op === 1 || op === 2) { const z = buf.indexOf('\0', 2); ret.set('errmsg', buf.slice(2, z < 0 ? buf.length : z)); }
+  else { A.debug(1, `Unexpected opcode ${op} received.`); return null; }
+  return ret;
+}
+
 // ───────────────────────── 腳本 ─────────────────────────
 // rule(H, P, S) → 要不要跑；action(A, H, P) 是產生器（yield* A 的網路函式），回傳 { tab?, str? } 或 undefined（沒有輸出）
 const SCRIPTS = {
@@ -309,6 +363,71 @@ const SCRIPTS = {
       return undefined;
     },
   },
+  'snmp-info': {
+    rule: (H, P, S) => versionPort(P, S, [161], ['snmp'], ['udp']),
+    *action(A, H, P) {
+      // 服務偵測已經送過（有指紋）就拿指紋裡 SNMPv3GetRequest 的回應，不然自己送（comm.exchange）
+      let response = P.ver.fp ? fpResponse(P.ver.fp, 'SNMPv3GetRequest') : null;
+      if (response == null) {
+        const x = yield* A.exchange(SNMPV3_GET, 1);
+        if (!x.ok) { A.debug(1, `Couldn't get a response: ${x.err || 'TIMEOUT'}`); return undefined; }
+        response = x.data;
+      }
+      const msg = snmpDecode(response);
+      if (!msg || msg[0] !== 3 || !Array.isArray(msg[1]) || msg[1][0] !== 0x4a69) { A.debug(1, 'Service is not SNMPv3, or packet structure not recognized'); return undefined; }
+      if (msg[1][3] !== 3) { A.debug(1, 'SNMP service not using User-based Security Model'); return undefined; }
+      const usm = snmpDecode(msg[2]);
+      if (!usm || typeof usm[0] !== 'string' || usm[0].length < 5) return undefined;
+      const id = usm[0], ent = ((id.charCodeAt(0) << 24) | (id.charCodeAt(1) << 16) | (id.charCodeAt(2) << 8) | id.charCodeAt(3)) >>> 0;
+      const hex = (s, sep) => Array.from(s, (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join(sep || '');
+      const out = new Map();
+      if (ent > 0x80000000) {
+        out.set('enterprise', ENTERPRISE[ent - 0x80000000]);
+        const fmt = id.charCodeAt(4), data = id.slice(5);
+        if (fmt === 1) { out.set('engineIDFormat', 'ipv4'); out.set('engineIDData', Array.from(data.slice(0, 4), (c) => c.charCodeAt(0)).join('.')); }
+        else if (fmt === 3) { out.set('engineIDFormat', 'mac'); out.set('engineIDData', hex(data.slice(0, 6), ':')); }
+        else if (fmt === 4) { out.set('engineIDFormat', 'text'); out.set('engineIDData', data); }
+        else if (fmt === 5) { out.set('engineIDFormat', 'octets'); out.set('engineIDData', hex(data)); }
+        else { out.set('engineIDFormat', 'unknown'); out.set('engineIDData', hex(data)); }
+      } else {
+        out.set('enterprise', ENTERPRISE[ent] ?? String(ent)); out.set('engineIDFormat', 'unknown'); out.set('engineIDData', hex(id.slice(4)));
+      }
+      out.set('snmpEngineBoots', String(usm[1])); out.set('snmpEngineTime', formatTime(usm[2]));
+      P.ver.name = 'snmp';
+      P.ver.product = P.ver.product && P.ver.product !== 'SNMPv3 server' ? `${P.ver.product}; ${out.get('enterprise')} SNMPv3 server` : `${out.get('enterprise')} SNMPv3 server`;
+      A.setVersion('hardmatched');
+      return { tab: out };
+    },
+  },
+  'tftp-version': {
+    rule: (H, P, S) => versionPort(P, S, [69], ['tftp'], ['udp']),
+    *action(A, H, P) {
+      // 隨便取一個 8.3 的檔名送 RRQ；回應從 tftpd 新開的埠回來（TID），connect 過的 socket 收不到，所以用 pcap 收（有 root 的時候）
+      const path = A.randomString(8, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_') + '.' + A.randomString(3, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz');
+      const got = yield* A.udpListen('\0\x01' + path + '\0octet\0');
+      if (!got) { A.debug(1, 'Failed to receive response from server'); return undefined; }
+      if (got.rhost !== H.ip) { A.debug(1, `UDP response came from unexpected host: ${got.rhost} (expected ${H.ip})`); return undefined; }
+      const pkt = tftpParse(got.d, got.rport, A);
+      if (!pkt) return undefined;
+      A.setPortState('open');
+      P.ver.name = 'tftp';
+      const sw = (TFTP_FP[pkt.get('opcode')] || []).find((f) => f.errcode === pkt.get('errcode') && f.errmsg === pkt.get('errmsg') && !(f.rport && f.rport !== got.rport));
+      if (!sw) {
+        A.setVersion('hardmatched');
+        return { tab: new Map([['If you know the name or version of the software running on this port, please submit it to dev@nmap.org along with the following information', pkt]]) };
+      }
+      let emit = A.verbose > 0;
+      for (const [k, s] of [['product', 'p'], ['version', 'v'], ['extrainfo', 'i'], ['hostname', 'h'], ['ostype', 'o'], ['devicetype', 'd']]) {
+        if (!P.ver[k]) P.ver[k] = sw.product[s] ?? null;
+        else if (sw.product[s] && P.ver[k] !== sw.product[s]) emit = true;
+      }
+      for (const c of sw.product.cpe || []) if (!P.ver.cpe.includes(c)) P.ver.cpe.push(c);
+      A.setVersion('hardmatched');
+      // 回傳的是指紋檔裡那個 Lua 表格：pairs 走的順序
+      if (emit) return { tab: new Map(A.pairs(Object.keys(sw.product)).map((k) => [k, sw.product[k]])) };
+      return undefined;
+    },
+  },
   'vmware-version': {
     rule: (H, P, S) => S.intensity >= 7 && !S.excluded(P.number, P.protocol) && shortHttp(P),
     *action(A) {
@@ -388,10 +507,12 @@ export function* nseScan(S) {
     return true;
   };
   function opConnect(th, k, ssl, tmoMs) {
-    k.iod = { id: ++iodSeq, svc: { host: k.host.h, ip: k.host.ip, port: k.port.number, proto: 'tcp' }, sock: k };
+    const proto = k.port.protocol === 'udp' ? 'udp' : 'tcp';
+    k.iod = { id: ++iodSeq, svc: { host: k.host.h, ip: k.host.ip, port: k.port.number, proto }, sock: k };
     L('nsock_iod_new2', `nsock_iod_new (IOD #${k.iod.id})`);
     const ce = eid(ssl ? 1 : 0);
-    if (ssl) L('nsock_connect_ssl', `SSL connection requested to ${peer(k)}/tcp (IOD #${k.iod.id}) EID ${ce}`);
+    if (ssl) L('nsock_connect_ssl', proto === 'udp' ? `DTLS connection requested to ${peer(k)}/udp (IOD #${k.iod.id}) EID ${ce}` : `SSL connection requested to ${peer(k)}/tcp (IOD #${k.iod.id}) EID ${ce}`);
+    else if (proto === 'udp') L('nsock_connect_udp', `UDP connection requested to ${peer(k)} (IOD #${k.iod.id}) EID ${ce}`);
     else L('nsock_connect_tcp', `TCP connection requested to ${peer(k)} (IOD #${k.iod.id}) EID ${ce}`);
     const r = S.net.connect(k.iod, now, ssl, tmoMs / 1000);
     const late = !r.ok && r.status === 'TIMEOUT' ? true : r.at > now + tmoMs / 1000 + 1e-9;
@@ -413,6 +534,16 @@ export function* nseScan(S) {
     L('nsock_read', `Read request from IOD #${k.iod.id} [${peer(k)}] (timeout: ${Math.round(k.tmo)}ms) EID ${w.eid}`);
     at(now + k.tmo / 1000, () => { if (k.wait !== w) return; k.wait = null; L(CB, `Callback: READ TIMEOUT for EID ${w.eid} [${peer(k)}]`); resume(th, { ok: false, err: 'TIMEOUT' }); });
     at(now, () => check(k));
+  }
+
+  // pcap_receive：等第一個符合過濾條件的封包，或 to（毫秒）到了
+  function opPcap(th, pk, tmoMs) {
+    const w = (pk.wait = { th, eid: eid(5) });
+    L('nsock_pcap_read_packet', `Pcap read request from IOD #${pk.id}  EID ${w.eid}`);
+    const fire = (val) => { if (pk.wait !== w) return; pk.wait = null; L(CB, `Callback: READ-PCAP ${val ? 'SUCCESS' : 'TIMEOUT'} for EID ${w.eid} `); resume(th, val); };
+    pk.deliver = (val) => fire(val);
+    if (pk.got.length) at(now, () => fire(pk.got.shift()));
+    at(now + tmoMs / 1000, () => fire(null));
   }
 
   // ── 腳本的執行緒（Thread） ──
@@ -460,6 +591,7 @@ export function* nseScan(S) {
     const op = r.value;
     if (op.op === 'connect') opConnect(th, op.sock, op.ssl, op.tmo);
     else if (op.op === 'recv') opRecv(th, op.sock, op.min);
+    else if (op.op === 'pcap') opPcap(th, op.pk, op.tmo);
   }
   // nmap.set_port_version：把腳本那份複本寫回真正的結果（setServiceProbeResults）
   function setVersion(P, ver, state) {
@@ -504,12 +636,30 @@ export function* nseScan(S) {
     function* exchange(data, bytes) {
       const k = newSock(H, P);
       const r = yield { op: 'connect', sock: k, ssl: false, tmo: connectTmo() };
-      if (!r.ok) return { ok: false };
+      if (!r.ok) return { ok: false, err: r.err };
       k.tmo = reqTmo();
       send(k, data);
       const x = yield { op: 'recv', sock: k, min: bytes };
       close(k);
-      return x.ok ? { ok: true, data: x.data } : { ok: false };
+      return x.ok ? { ok: true, data: x.data } : { ok: false, err: x.err };
+    }
+    // UDP socket connect、送出、關掉，再用 pcap 收送到本機這個埠的封包（過濾條件 udp and dst host 本機 and dst port 本機的埠）
+    function* udpListen(data) {
+      const k = newSock(H, P);
+      const r = yield { op: 'connect', sock: k, ssl: false, tmo: connectTmo() };
+      if (!r.ok) return null;
+      const lport = S.net.local ? S.net.local(k.iod) : 0;
+      const pk = { id: ++iodSeq, got: [], wait: null, deliver: null };
+      k.iod.pcap = (T, d, rport, rhost) => at(T, () => { const v = { d, rport, rhost: typeof rhost === 'number' ? fmtIp(rhost >>> 0) : rhost }; if (pk.deliver && pk.wait) pk.deliver(v); else pk.got.push(v); });
+      send(k, data);
+      close(k);
+      L('nsock_iod_new2', `nsock_iod_new (IOD #${pk.id})`);
+      L('nsock_pcap_open', `PCAP requested on device '${H.iface || 'eth0'}' with berkeley filter 'udp and dst host ${H.src} and dst port ${lport}' (promisc=0 snaplen=256 to_ms=200) (IOD #${pk.id})`);
+      L('nsock_pcap_open', `PCAP created successfully on device '${H.iface || 'eth0'}' (pcap_desc=${4 + pk.id} bsd_hack=0 to_valid=1 l3_offset=14) (IOD #${pk.id})`);
+      const v = yield { op: 'pcap', pk, tmo: connectTmo() };
+      L('nsock_iod_delete', `nsock_iod_delete (IOD #${pk.id})`);
+      if (!v) A.debug(1, 'Failed to get a response: TIMEOUT');
+      return v;
     }
     // http.lua 的 get_host_field：80 與 443 用預設的配法就只寫名稱，不然加上埠號
     const hostField = () => {
@@ -618,7 +768,11 @@ export function* nseScan(S) {
       return keep([true, d.status]);
     }
     const A = {
-      tryssl, exchange, close, identify404, httpGet,
+      tryssl, exchange, close, identify404, httpGet, udpListen, verbose: S.verbose,
+      // rand.random_string、pairs 走的順序、nmap.set_port_state
+      randomString: (n, set) => Array.from({ length: n }, () => set[Math.floor(rnd() * set.length)]).join(''),
+      pairs: order,
+      setPortState: (st) => { if (P.real.state !== st) { P.real.state = st; if (P.real.setState) P.real.setState(st); } P.state = st; },
       httpPost: (path, body) => request('POST', path, body),
       setVersion: (state) => setVersion(P.real, P.ver, state),
       // stdnse.debug：[腳本 IP:埠] 訊息（-d2 以上用執行緒的名稱）

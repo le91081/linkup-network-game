@@ -178,7 +178,7 @@ function icmpBack(state, ctx, ptb, senderId) {
   }
   const ic = { proto: 'icmp', icmpErr: tx ? 'timex' : un ? 'unreach' : 'frag', ...(tx ? {} : un ? { code } : { mtu: ptb.mtu }), src: srcIp, dst: p.src, sport: 0, dport: 0, ttl: ptb.ttl ?? initTtl(r), reply: false, len: 56, inner: { proto: p.proto, src: p.src, sport: p.sport, dst: p.dst, dport: p.dport, ttl: p.ttl } };
   // nmap 的探測（大小是知道的）：Linux 的 icmp_send 引用整個原本的封包（整個錯誤訊息最多 576 個位元組），Cisco 這些只引用 IP 標頭加 8 個位元組
-  if (p.nm && p.len) { ic.inner = { ...ic.inner, len: p.len, nm: p.nm, ...(p.ack ? { ack: true } : {}) }; if (osOf(r) !== 'net') ic.len = Math.min(576, 28 + p.len); }
+  if (p.nm && p.len) { ic.inner = { ...ic.inner, len: p.len, nm: p.nm, ...(p.ack ? { ack: true } : {}), ...(p.data && p.data.kind === 'raw' ? { data: p.data } : {}) }; if (osOf(r) !== 'net') ic.len = Math.min(576, 28 + p.len); }
   const f = forward(state, ctx, r.id, ic);
   if (f.ok && f.dev === senderId) {
     ctx.log.push({ dev: senderId, kind: 'rx', text: tx
@@ -555,7 +555,13 @@ function transactInner(state, fromId, spec) {
     ctx.log.push({ dev: a.dev, kind: 'info', text: why });
     return done({ ok: false, delivered: true, silentApp: true, responder: a.dev, phase: 'reply', reason: why });
   }
-  const rp = { proto: pkt.proto, ...rv, ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ...(icmp && spec.size ? { len: +spec.size } : {}), ...(spec.retxBack && spec.proto === 'tcp' ? { retx: true } : {}), ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}), ...(pkt.nm ? { nm: pkt.nm } : {}), ...(pkt.icmp ? { icmp: pkt.icmp } : {}) };
+  // UDP 伺服器真的回的內容（spec.serve(收到的設備, 封包)，engine/udpsrv.js）：{ silent: 原因 } 不回；{ d } 從同一個埠回；{ d, sport } 從另一個埠回（tftpd 的子程序）
+  const served = spec.serve && spec.proto === 'udp' ? spec.serve(resp, pkt) : null;
+  if (served && served.silent) {
+    ctx.log.push({ dev: a.dev, kind: 'info', text: served.silent });
+    return done({ ok: false, delivered: true, silentApp: true, responder: a.dev, phase: 'reply', reason: served.silent });
+  }
+  const rp = { proto: pkt.proto, ...rv, ...(served ? { sport: served.sport ?? rv.sport, len: 28 + served.d.length, data: { kind: 'raw', b: served.d, ...(served.dis ? { dis: served.dis } : {}) } } : {}), ttl: initTtl(resp, rv.src) - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: true, ...(icmp && spec.size ? { len: +spec.size } : {}), ...(spec.retxBack && spec.proto === 'tcp' ? { retx: true } : {}), ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}), ...(pkt.nm ? { nm: pkt.nm } : {}), ...(pkt.icmp ? { icmp: pkt.icmp } : {}) };
   ctx.log.push({ dev: a.dev, kind: 'rx', text: `收到請求，回覆 ${pktDesc(rp)}` });
   const b = forward(state, ctx, a.dev, rp);
   if (b.ok) ctx.rttl = rp.ttl; // 回應到達時剩下的 TTL（ping 顯示的就是這個）
@@ -564,6 +570,26 @@ function transactInner(state, fromId, spec) {
     const reason = `回應被送到 ${state.devices[b.dev].name}，而不是 ${src.name}（IP 位址衝突？）`;
     ctx.log.push({ dev: b.dev, kind: 'drop', text: reason });
     return done({ ok: false, reason, failDev: b.dev, phase: 'reply', responder: a.dev });
+  }
+  if (served) {
+    const match = rp.src === spec.dst && rp.sport === spec.dport;
+    // 用戶端的核心收到這個 UDP：nmap 是用 raw socket 送的（沒有 socket 綁著那個來源埠，spec.rawUdp），或回應不是從剛才送去的那個位址與埠來的
+    // （連線過的 UDP socket 只收那一個對象的）—— 核心找不到 socket，回 ICMP Port Unreachable（一樣有速率限制，spec.backGate）
+    if (spec.rawUdp || !match) {
+      const why = spec.backGate ? spec.backGate(state.devices[fromId], rp) : false;
+      if (why) ctx.log.push({ dev: fromId, kind: 'info', text: why });
+      else {
+        ctx.log.push({ dev: fromId, kind: 'info', text: `${src.name} 的核心收到 ${pktDesc(rp)}：${rp.dport} 埠沒有 socket 在收${spec.rawUdp && match ? '（nmap 是用 raw socket 送的，收回應靠的是擷取）' : ''}` });
+        icmpBack(state, ctx, { at: fromId, unreach: 'U', pkt: { ...rp } }, a.dev);
+      }
+    }
+    if (!match) {
+      const reason = `回應來自 ${fmtIp(rp.src)}:${rp.sport}，不是剛才送去的 ${fmtIp(spec.dst)}:${spec.dport}：${src.name} 不把它當成這個要求的回答`;
+      ctx.log.push({ dev: fromId, kind: 'drop', text: reason });
+      return done({ ok: false, delivered: true, silentApp: true, stray: { src: rp.src, sport: rp.sport, ttl: rp.ttl, d: served.d }, responder: a.dev, phase: 'reply', reason });
+    }
+    ctx.log.push({ dev: fromId, kind: 'ok', text: `收到回應（${served.d.length} 個位元組）` });
+    return done({ ok: true, responder: a.dev, srcIp, seenSrc: pkt.src, data: served.d });
   }
   // 回應的來源要是剛才連的那個位址：NAT 只轉了一個方向（例如同一個網段的 hairpin 沒有換來源），用戶端收到不認得的回應就丟掉（TCP 回 RST）
   if (rp.src !== spec.dst) {

@@ -9,6 +9,7 @@ import { CATALOG } from '../model.js';
 import { IPSEC_OVERHEAD, MTU_DEF, WIFI_MTU, icmpTypeMatch, ipMtu, isNexus, l2Mtu, mssClampOf, rxMtu } from '../mtu.js';
 import { portSpecHit } from '../aclport.js';
 import { agentOn } from '../snmp.js';
+import { daemonsOf } from '../procs.js';
 import { bgpAccepts } from '../bgp.js';
 import { cloudOwns, cloudStep } from '../cloud.js';
 import { debugLog, longIf } from '../ops.js';
@@ -437,7 +438,7 @@ function ftpFix(dev, pkt, from, to, log) {
   log.push({ dev: dev.id, kind: 'nat', text: `FTP 的 ALG：${dev.name} 看得懂 FTP，把${d.req != null ? '指令' : '回應'}內容裡寫的位址 ${a} 也改成 ${b}（只改 IP 標頭的話，對方會照內容裡那個位址去連）` });
 }
 
-function deliver(dev, inIf, pkt, state) {
+export function deliver(dev, inIf, pkt, state) {
   const ok = { ok: true, dev: dev.id };
   const no = (reason) => ({ ok: false, dev: dev.id, reason });
   // 那個埠沒有程式在聽（或程式不接受這個來源）：TCP 回 RST、UDP 回 ICMP Port Unreachable —— 送的人馬上就知道，不用等到逾時
@@ -493,6 +494,10 @@ function deliver(dev, inIf, pkt, state) {
     if (pkt.dport === 123 && dev.rt.ntpServe) return ok; // 設成 ntp master，或自己已經對好時的設備可以替別人報時
     if ((pkt.dport === 5246 || pkt.dport === 5247) && dev.kind === 'wlc') return ok; // CAPWAP 控制 / 資料
     if (pkt.dport === 4789 && dev.nve) return ok; // VXLAN：有 NVE 介面的設備收外層的 UDP（VNI 對不對、nve1 有沒有開，由 vxlan.js 判斷）
+    // Samba 的 nmbd（NetBIOS 名稱與資料包服務）跟著 smbd、NFS 的 rpcbind 跟著 nfsd：ss 看得到它們在聽，封包也要收得到
+    if (dev.kind === 'host' && (pkt.dport === 137 || pkt.dport === 138) && daemonsOf(dev).includes('nmbd')) return ok;
+    if (dev.kind === 'host' && pkt.dport === 111 && daemonsOf(dev).includes('rpcbind')) return ok;
+    if (pkt.dport === 161 && dev.ups && dev.kind === 'host') return ok; // APC 的網路管理卡：SNMPv1 預設開著（engine/udpsrv.js）
     if (pkt.dport === 161 && dev.mgmt && agentOn(dev)) {
       // FortiGate 每個介面要在 allowaccess 開放 snmp，代理才會回答
       if (dev.kind === 'firewall' && inIf && !accessOf(dev, inIf).includes('snmp')) return no(`${dev.name} 的 ${inIf.label} 介面沒有開放 SNMP（allowaccess 裡沒有 snmp）`);
