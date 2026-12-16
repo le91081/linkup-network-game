@@ -544,6 +544,29 @@ export function deliver(dev, inIf, pkt, state) {
 /** MAC 位址寫成 Cisco 的 xxxx.xxxx.xxxx */
 const dotted = (mac) => String(mac || '').replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
 
+/**
+ * IPv4 的識別碼（ip_select_ident）：同一個封包切出來的每一片都一樣，目的地靠「來源、目的、協定、識別碼」拼回來。
+ * 路上的路由器再切的時候不改它，所以在來源就要決定好（見下面送出去之前那一段）
+ */
+const ip4Ident = (state, pkt) => ((hash(`${pkt.src}>${pkt.dst}|${pkt.proto}|${pkt.sport}|${pkt.dport}|${ipLen(pkt)}`) + Math.round(state.clock * 1e4)) & 0xffff) || 1;
+/**
+ * 把一個 IPv4 封包切成好幾片（ip_fragment / IOS 的分段）：每一片都是 20 個位元組的 IP 標頭加上一段資料，除了最後一片，資料都是 8 的倍數
+ * （Fragment Offset 的單位是 8 個位元組）。已經切過的封包（路上 MTU 更小的地方）每一片再各自切，MF 照原本那一片的。
+ * pkt.frag4 = { id, total: 原本整個封包的大小, pieces: [{ off, n, more }] }；pkt.len 改成最大的那一片，後面的 MTU 比對照它
+ */
+function fragment4(state, pkt, mtu) {
+  const per = Math.floor((mtu - 20) / 8) * 8, F = pkt.frag4, total = F ? F.total : ipLen(pkt);
+  const pieces = [];
+  for (const q of F ? F.pieces : [{ off: 0, n: total - 20, more: false }]) {
+    if (20 + q.n <= mtu) { pieces.push(q); continue; }
+    for (let o = 0; o < q.n; o += per) { const n = Math.min(per, q.n - o); pieces.push({ off: q.off + o, n, more: o + n < q.n || q.more }); }
+  }
+  pkt.ipid ??= ip4Ident(state, pkt);
+  pkt.frag4 = { id: pkt.ipid, total, pieces };
+  pkt.len = 20 + Math.max(...pieces.map((q) => q.n));
+  return pieces.length;
+}
+
 export function forward(state, ctx, startId, pkt) {
   const { log, hops } = ctx;
   let dev = state.devices[startId];
@@ -770,9 +793,9 @@ export function forward(state, ctx, startId, pkt) {
             if (!inIf) return { ok: false, dev: dev.id, local: true, mtu: tm, reason };
             return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: tm, vrf: vrfOf(inIf), pkt: { ...pkt }, ...(unreachMuted(dev, inIf) ? { muted: inIf } : {}) } };
           }
-          const n = Math.ceil((ipLen(pkt) - 20) / (tm - 20));
-          log.push({ dev: dev.id, kind: 'info', text: `加密前先分段：${ipLen(pkt)} 位元組加上 IPsec 的標頭會超過 MTU ${wm}，先切成 ${n} 片（每片最多 ${tm}）再分別加密` });
-          pkt.len = tm;
+          const len0 = ipLen(pkt), again = !!pkt.frag4, n = fragment4(state, pkt, tm);
+          log.push({ dev: dev.id, kind: 'info', text: again ? `加密前先分段：進來的已經是切過的封包，最大的一片 ${len0} 位元組加上 IPsec 的標頭會超過 MTU ${wm}，太大的那幾片再各自切開（每片最多 ${tm}），一共 ${n} 片，再分別加密`
+            : `加密前先分段：${len0} 位元組加上 IPsec 的標頭會超過 MTU ${wm}，先切成 ${n} 片（每片最多 ${tm}）再分別加密` });
         }
         espLen = ipLen(pkt) + IPSEC_OVERHEAD;
       }
@@ -781,7 +804,9 @@ export function forward(state, ctx, startId, pkt) {
       T('ipsec_output_finish', `send to ${fmtIp(tun.peerIp)} via intf-${tun.cfg && tun.cfg.wan ? tun.cfg.wan : 'wan1'}`);
       log.push({ dev: dev.id, kind: 'vpn', text: `加密：整個封包包進 ${ssl ? 'TLS（SSL-VPN 的 TCP 連線）' : 'ESP'}，外層位址 ${fmtIp(tun.localIp)} → ${fmtIp(tun.peerIp)}` });
       if (tun.natT) log.push({ dev: dev.id, kind: 'vpn', text: `NAT-T：中間有 NAT，ESP 再包進 UDP 4500（${fmtIp(tun.localIp)}:4500 → ${fmtIp(tun.peerIp)}:4500）才穿得過 PAT` });
-      const r = forward(state, ctx, dev.id, { ...(tun.natT ? { proto: 'udp', sport: 4500, dport: 4500, natt: true } : { proto: 'esp', sport: 0, dport: 0 }), src: tun.localIp, dst: tun.peerIp, ttl: 64, reply: pkt.reply, ssl, spi: hash(dev.id + '/' + tun.name), ...(espLen ? { len: espLen + (tun.natT ? 8 : 0) } : {}) });
+      const r = forward(state, ctx, dev.id, { ...(tun.natT ? { proto: 'udp', sport: 4500, dport: 4500, natt: true } : { proto: 'esp', sport: 0, dport: 0 }), src: tun.localIp, dst: tun.peerIp, ttl: 64, reply: pkt.reply, ssl, spi: hash(dev.id + '/' + tun.name), ...(espLen ? { len: espLen + (tun.natT ? 8 : 0) } : {}),
+        // 切開的封包每一片各自加密：WAN 上是好幾個 ESP
+        ...(espLen && pkt.frag4 ? { burst: pkt.frag4.pieces.map((q) => 20 + q.n + IPSEC_OVERHEAD + (tun.natT ? 8 : 0)) } : {}) });
       if (!r.ok) {
         if (!tun.stale) return r;
         return drop(`VPN 通道「${tun.name}」在 ${dev.name} 上看起來還是 Up（SA 還沒過期），封包照樣加密送了出去，但對端已經失聯：${tun.stale.why}。${dev.name} 還要 ${fmtDur(tun.stale.until - state.clock)} 才會發現${tun.stale.dpd ? '（DPD 探測中）' : '（沒有設定 keepalive，只能等 SA 到期）'}`);
@@ -1044,6 +1069,8 @@ export function forward(state, ctx, startId, pkt) {
     }
     // TCP 的 SYN / SYN-ACK 經過時記下 MSS 的上限（ip tcp adjust-mss、家用路由器自動調整）
     if (pkt.proto === 'tcp' && !pkt.ack && !pkt.bulk) ctx.mssClamp = Math.min(ctx.mssClamp ?? Infinity, mssClampOf(state, dev, inIf, outIf));
+    // 可能被切開的封包（沒有 DF、比 576 大；TCP 自己照 MSS 切）：識別碼在來源就決定好，路上的路由器再切也是同一個，每一段線路上看到的都一樣
+    if (!inIf && pkt.ipid == null && !pkt.df && pkt.proto !== 'tcp' && ipLen(pkt) > 576) pkt.ipid = ip4Ident(state, pkt);
     {
       const m = ipMtu(state, dev, outIf), len = ipLen(pkt);
       if (len > m) {
@@ -1057,9 +1084,9 @@ export function forward(state, ctx, startId, pkt) {
           // ICMP 回給「封包進來時」的來源：這一台自己剛做過 NAT 的話，要用轉換之前的位址（不然會回給自己的對外位址，送的人永遠收不到）
           return { ok: false, dev: dev.id, reason, ptb: { at: dev.id, mtu: m, vrf: vrfOf(inIf), pkt: { ...pkt, ...o }, ...(unreachMuted(dev, inIf) ? { muted: inIf } : {}) } };
         } else {
-          const n = Math.ceil((len - 20) / (m - 20));
-          log.push({ dev: dev.id, kind: 'info', text: `分段：${len} 位元組的封包超過 ${outIf.label} 的 MTU ${m}，切成 ${n} 片送出（到了目的地再組回來）` });
-          pkt.len = m;
+          const again = !!pkt.frag4, n = fragment4(state, pkt, m);
+          log.push({ dev: dev.id, kind: 'info', text: again ? `分段：已經切過的封包（最大的一片 ${len} 位元組）超過 ${outIf.label} 的 MTU ${m}，太大的那幾片再各自切開，一共 ${n} 片送出（到了目的地再組回來）`
+            : `分段：${len} 位元組的封包超過 ${outIf.label} 的 MTU ${m}，切成 ${n} 片送出（到了目的地再組回來）` });
         }
       }
     }
@@ -1072,7 +1099,8 @@ export function forward(state, ctx, startId, pkt) {
         const T = dev.rt.tunnels.find((t) => t.tif === outIf.id);
         if (!T || !T.up) return drop(`${dev.name} 的 ${outIf.label} 沒有 IPsec SA：${T ? T.why : '找不到 tunnel protection 的設定'}`);
         log.push({ dev: dev.id, kind: 'vpn', text: `加密（VTI）：路由指向 ${outIf.label}，整個封包包進 ESP，外層位址 ${fmtIp(T.localIp)} → ${fmtIp(T.peerIp)}` });
-        const r = forward(state, ctx, dev.id, { ...(T.natT ? { proto: 'udp', sport: 4500, dport: 4500, natt: true } : { proto: 'esp', sport: 0, dport: 0 }), src: T.localIp, dst: T.peerIp, ttl: 64, reply: pkt.reply, outer: true, spi: hash(dev.id + '/' + T.name), len: ipLen(pkt) + IPSEC_OVERHEAD + (T.natT ? 8 : 0) });
+        const r = forward(state, ctx, dev.id, { ...(T.natT ? { proto: 'udp', sport: 4500, dport: 4500, natt: true } : { proto: 'esp', sport: 0, dport: 0 }), src: T.localIp, dst: T.peerIp, ttl: 64, reply: pkt.reply, outer: true, spi: hash(dev.id + '/' + T.name), len: ipLen(pkt) + IPSEC_OVERHEAD + (T.natT ? 8 : 0),
+          ...(pkt.frag4 ? { burst: pkt.frag4.pieces.map((q) => 20 + q.n + IPSEC_OVERHEAD + (T.natT ? 8 : 0)) } : {}) });
         if (!r.ok) return r;
         if (!r.tun) return drop(`${state.devices[r.dev].name} 收到了 ESP 封包，但沒有對應的 IPsec SA`);
         if (!QUIET) { const a = state.dyn.sa[dev.id + '/' + T.name], b = state.dyn.sa[r.dev + '/' + r.tun.name]; if (a) a.tx++; if (b) b.rx++; }
@@ -1086,7 +1114,7 @@ export function forward(state, ctx, startId, pkt) {
       const src = outIf.rt.tun.src, key = outIf.tun.key != null && outIf.tun.key !== '' ? +outIf.tun.key : null;
       log.push({ dev: dev.id, kind: 'vpn', text: `GRE 封裝：從 ${outIf.label} 送出，外面再包一層 ${fmtIp(src)} → ${fmtIp(g.nbma)}（IP 協定 47${key != null ? `，key ${key}` : ''}）${g.viaHub ? '，先送給 hub' : ''}。GRE 本身不加密，裡面的封包沿路都看得到` });
       const r = forward(state, ctx, dev.id, {
-        proto: 'gre', src, dst: g.nbma, sport: 0, dport: 0, ttl: 255, reply: pkt.reply, outer: true, greKey: key, len: ipLen(pkt) + GRE_OVERHEAD,
+        proto: 'gre', src, dst: g.nbma, sport: 0, dport: 0, ttl: 255, reply: pkt.reply, outer: true, greKey: key, len: ipLen(pkt) + GRE_OVERHEAD, ...(pkt.frag4 ? { burst: pkt.frag4.pieces.map((q) => 20 + q.n + GRE_OVERHEAD) } : {}),
         gre: { key, inner: { proto: pkt.proto, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply, ttl: pkt.ttl } },
       });
       if (!r.ok) return r;
@@ -1247,13 +1275,17 @@ export function forward(state, ctx, startId, pkt) {
       }
       hops.push({ ...h, reply: pkt.reply, proto: pkt.proto, ssl: !!pkt.ssl, leak, ...(pkt.natt ? { natt: true } : {}), ...(pkt.proto === 'tcp' || pkt.proto === 'udp' ? { port: pkt.reply ? pkt.sport : pkt.dport } : {}), ...(pkt.ack ? { ack: true } : {}), ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { err: pkt.icmpErr } : {}) });
       if (!QUIET) {
-        onHop(state, h, {
+        // 切開的封包：線路上是好幾個訊框，每一片各自計數、被擷取；IPsec 先分段再加密的，外層的 ESP 也是好幾個
+        const many = pkt.frag4 ? pkt.frag4.pieces.map((q) => ({ len: 20 + q.n, frag4: { id: pkt.frag4.id, total: pkt.frag4.total, off: q.off, n: q.n, more: q.more } }))
+          : pkt.burst ? pkt.burst.map((len, k) => ({ len, ...(pkt.ipid != null ? { ipid: (pkt.ipid + k) & 0xffff } : {}) })) : [null]; // 好幾個封包：識別碼一個加一
+        for (const one of many) onHop(state, h, {
           proto: pkt.proto, smac: pkt.aciBr && dev.aciNode ? pkt.aciBr : outIf.rt.mac, dmac: tmac, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, ttl: pkt.ttl,
           reply: !!pkt.reply, ack: !!pkt.ack, ...(pkt.rst ? { rst: true } : {}), ...(pkt.fin ? { fin: true } : {}), ...(pkt.retx ? { retx: pkt.retx } : {}), ...(pkt.seq != null ? { seq: pkt.seq } : {}), ...(pkt.ackno != null ? { ackno: pkt.ackno } : {}), ssl: !!pkt.ssl, data: pkt.data || null, spi: pkt.spi, ...(pkt.gre ? { gre: pkt.gre } : {}), ...(pkt.natt ? { natt: true } : {}),
           ...(pkt.len ? { len: pkt.len } : {}), ...(pkt.df ? { df: true } : {}), ...(pkt.bulk ? { bulk: true } : {}), ...(pkt.icmpErr ? { icmpErr: pkt.icmpErr, mtu: pkt.mtu, code: pkt.code, inner: pkt.inner } : {}),
           ...(pkt.qname ? { qname: pkt.qname } : {}), ...(pkt.host ? { host: pkt.host } : {}), ...(pkt.ftpd ? { ftpd: pkt.ftpd } : {}),
           ...(pkt.icmpSeq != null ? { icmpId: pkt.icmpId, icmpSeq: pkt.icmpSeq, icmpT: pkt.icmpT } : {}),
           ...(pkt.nm ? { nm: pkt.nm } : {}), ...(pkt.rstOnly ? { rstOnly: true } : {}), ...(pkt.lone ? { lone: true } : {}), ...(pkt.icmp ? { icmp: pkt.icmp } : {}),
+          ...(pkt.ipid != null ? { ipid: pkt.ipid } : {}), ...(one || {}),
         }, leak);
       }
     });

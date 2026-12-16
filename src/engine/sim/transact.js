@@ -2,7 +2,7 @@
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { fmtIp, isPrivate, parseIp } from '../ip.js';
 import { ipMtu } from '../mtu.js';
-import { QUIET, ephPort, hash, initTtl, osOf, selMatch, setQuiet } from './core.js';
+import { QUIET, ephPort, hash, initTtl, ipLen, osOf, selMatch, setQuiet } from './core.js';
 import { dropCode, forward, isLocal, mutedWhy, noRouteReason, pktDesc, portUnreachMuted, REJECT_CODE, sessionTtl, SYN_RTO, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
 import { hasNf, nfHook, nfWhy } from '../netfilter.js';
 import { debugOf } from '../wire.js';
@@ -177,6 +177,12 @@ function icmpBack(state, ctx, ptb, senderId) {
       : `ICMP: dst (${fmtIp(p.dst)}) ${un === 'A' ? 'administratively prohibited unreachable' : un === 'H' ? 'host unreachable' : un === 'U' ? 'port unreachable' : 'net unreachable'} sent to ${fmtIp(p.src)}`);
   }
   const ic = { proto: 'icmp', icmpErr: tx ? 'timex' : un ? 'unreach' : 'frag', ...(tx ? {} : un ? { code } : { mtu: ptb.mtu }), src: srcIp, dst: p.src, sport: 0, dport: 0, ttl: ptb.ttl ?? initTtl(r), reply: false, len: 56, inner: { proto: p.proto, src: p.src, sport: p.sport, dst: p.dst, dport: p.dport, ttl: p.ttl } };
+  // 可能被切開的封包（來源給了識別碼，沒有 DF）：引用的 IP 標頭照原本的識別碼與長度。目的地回的（埠不通）是拼回來之後的整個封包；
+  // 路上的路由器回的（TTL、沒有路由）是第一片（只有第一片會回 ICMP 錯誤），它的 MF 還在
+  if (p.ipid != null && !p.nm) {
+    const atDst = un && (code === 3 || code === 2), F = p.frag4;
+    ic.inner = { ...ic.inner, ipid: p.ipid, len: F ? (atDst ? F.total : 20 + F.pieces[0].n) : ipLen(p), ...(F ? { whole: F.total, ...(atDst ? {} : { mf: F.pieces.length > 1 }) } : {}) };
+  }
   // nmap 的探測（大小是知道的）：Linux 的 icmp_send 引用整個原本的封包（整個錯誤訊息最多 576 個位元組），Cisco 這些只引用 IP 標頭加 8 個位元組
   if (p.nm && p.len) { ic.inner = { ...ic.inner, len: p.len, nm: p.nm, ...(p.ack ? { ack: true } : {}), ...(p.data && p.data.kind === 'raw' ? { data: p.data } : {}) }; if (osOf(r) !== 'net') ic.len = Math.min(576, 28 + p.len); }
   const f = forward(state, ctx, r.id, ic);

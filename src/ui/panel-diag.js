@@ -3,7 +3,7 @@ import { h, button, icon, ownKeys } from './dom.js';
 import { note, cardHead, field, sel } from './form.js';
 import { fmtIp } from '../engine/ip.js';
 import { isBridgePort } from '../engine/sim.js';
-import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, ICMP6_UNREACH, ICMP_UNREACH, BCAST, tcpFlagNote, tcpRetxNote } from '../engine/wire.js';
+import { counters, clearCounters, setCapture, captureOf, protoName, infoOf, displayFilter, addrPair, IP_PROTO, ICMP6_TYPE, ICMP6_UNREACH, ICMP_UNREACH, BCAST, tcpFlagNote, tcpRetxNote, frag4Mid, frag4Set } from '../engine/wire.js';
 import { pcapBytes } from '../engine/pcap.js';
 import { SIM_EPOCH } from '../engine/ops.js';
 import { saveBinary } from './save.js';
@@ -256,8 +256,27 @@ function layers(f) {
   if (l2) return [...out, ...l2];
   const pn = IP_PROTO[f.proto], mc = f.dst != null && f.dst !== 0xffffffff && (f.dst >>> 28) === 14;
   out.push(L('Internet Protocol Version 4', [['來源', fmtIp(f.src)], ['目的', f.dst === 0xffffffff ? '255.255.255.255（廣播）' : mc ? `${fmtIp(f.dst)}（多點傳送）` : fmtIp(f.dst)],
-    f.len > 14 && ['Total Length', String(f.len - 14 - (f.tag != null ? 4 : 0))], f.df && ['Flags', "0x2, Don't fragment（不可分段：比路上某一段的 MTU 大就被丟掉，那台路由器回 ICMP「需要分段」）"],
+    f.len > 14 && ['Total Length', String(f.len - 14 - (f.tag != null ? 4 : 0))],
+    f.frag4 && ['Identification', `0x${f.frag4.id.toString(16).padStart(4, '0')} (${f.frag4.id})（同一個封包切出來的每一片都一樣）`],
+    f.frag4 && ['Flags', f.frag4.more ? '0x1, More fragments（後面還有）' : '0x0（這是最後一片）'],
+    f.frag4 && ['Fragment Offset', `${f.frag4.off}（這一片的資料是原本封包 IP 標頭後面的第 ${f.frag4.off} 到 ${f.frag4.off + f.frag4.n - 1} 個位元組）`],
+    !f.frag4 && f.df && ['Flags', "0x2, Don't fragment（不可分段：比路上某一段的 MTU 大就被丟掉，那台路由器回 ICMP「需要分段」）"],
     f.ttl != null && ['TTL', mc && f.ttl <= 2 ? `${f.ttl}（不會被路由器轉送出這個網段）` : String(f.ttl)], ['Protocol', `${pn} (${IP_PROTO_NAME[pn] || f.proto.toUpperCase()})`]]));
+  if (f.frag4) {
+    // 切開的封包：拼完之前的那幾片只有 IP 標頭與一段資料；補齊的那一片列出每一片在哪裡（reassemble.c 的 show_fragment_tree），接著解析整個封包
+    const q = f.frag4, d = frag4Set(f);
+    if (frag4Mid(f)) {
+      out.push(L('Data', [['內容', `${q.n} 個位元組（原本封包的第 ${q.off} 到 ${q.off + q.n - 1} 個位元組）`],
+        d ? ['[Reassembled IPv4 in frame]', String(d.last.no)] : ['重組', '這一份擷取裡沒有收齊每一片，拼不回來：每一片都只能顯示成片段'],
+        ['說明', `原本的封包有 ${q.total} 個位元組，比線路的 MTU 大，被切成好幾片。第四層的標頭（埠號、ICMP 的類型）只在第一片裡，後面幾片只有 IP 標頭；目的地收齊之後照識別碼與位移拼回來，少了任何一片整個封包就丟掉（等 30 秒逾時）`]]));
+      return out;
+    }
+    if (d) {
+      const fs = [...d.frames].sort((a, b) => a.frag4.off - b.frag4.off);
+      out.push(L(`[${fs.length} IPv4 Fragments (${q.total - 20} bytes): ${fs.map((x) => `#${x.no}(${x.frag4.n})`).join(', ')}]`,
+        [...fs.map((x) => ['Frame', `${x.no}, payload: ${x.frag4.off}-${x.frag4.off + x.frag4.n - 1} (${x.frag4.n} bytes)`]), ['[Reassembled IPv4 length]', String(q.total - 20)]]));
+    }
+  }
   if (f.proto === 'icmp' && f.icmpErr) {
     // 路由器回給來源的錯誤訊息
     const q = f.inner || {}, un = f.icmpErr === 'unreach', tx = f.icmpErr === 'timex';
@@ -270,7 +289,10 @@ function layers(f) {
     out.push(L('ICMP', [['Type', tx ? '11 (Time-to-live exceeded)' : '3 (Destination unreachable)'], ['Code', tx ? '0 (Time to live exceeded in transit)' : `${un ? f.code : 4} (${ICMP_UNREACH[un ? f.code : 4] || '?'})`], !un && !tx && ['MTU of next hop', String(f.mtu)],
       q.src != null && ['原本的封包', `${fmtIp(q.src)} → ${fmtIp(q.dst)}，${q.proto === 'icmp' ? 'ICMP Echo request' : `${String(q.proto || '').toUpperCase()} ${q.sport} → ${q.dport}`}${tx ? `，TTL ${q.ttl ?? 1}` : ''}`],
       ['說明', why + '。錯誤訊息裡帶著原本那個封包的 IP 標頭和後面 8 個位元組，來源靠它知道是哪一個連線出了問題']], 'warn'));
-  } else if (f.proto === 'icmp') out.push(L('ICMP', [['Type', f.reply ? '0 (Echo reply)' : '8 (Echo request)'], ['Identifier', '0x' + (f.reply ? f.dport : f.sport).toString(16)]]));
+  } else if (f.proto === 'icmp') {
+    const id = f.icmpSeq != null ? f.icmpId || 1 : f.reply ? f.dport : f.sport, sq = f.icmpSeq ?? 1;
+    out.push(L('ICMP', [['Type', f.reply ? '0 (Echo reply)' : '8 (Echo request)'], ['Identifier', `0x${(id & 0xffff).toString(16).padStart(4, '0')}`], ['Sequence Number', `${sq} (0x${(sq & 0xffff).toString(16).padStart(4, '0')})`]]));
+  }
   if (f.proto === 'tcp') out.push(L('Transmission Control Protocol', [['埠', `${f.sport} → ${f.dport}`], ['Flags', tcpFlagNote(f)], f.retx && ['[TCP Retransmission]', tcpRetxNote(f)], f.seq != null && ['Sequence / Acknowledgment', `${f.seq} / ${f.ackno}（相對值）`], f.rst && ['Window', '0']]));
   if (f.proto === 'udp' || f.proto === 'dhcp') out.push(L('User Datagram Protocol', [['埠', `${f.sport} → ${f.dport}`]]));
   const hello = helloLayers(f, L);

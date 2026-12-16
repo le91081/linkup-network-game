@@ -293,7 +293,8 @@ function quotedPacket(q, room = 28) {
         : [8, 0, 0, 0, ...u16(q.sport || 0), 0, 0];
     return [...ip, ...l4];
   }
-  const ip = [0x45, 0, ...u16(total), 0, 0, 0x40, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
+  // 沒有 DF 的封包（來源給了識別碼，可能被切開）：照它的識別碼，第一片還有 MF；其他的是 DF、識別碼 0（Linux 沒有連線的 DF 封包）
+  const ip = [0x45, 0, ...u16(total), ...u16(q.ipid ?? 0), q.ipid != null ? (q.mf ? 0x20 : 0) : 0x40, 0, q.ttl ?? 64, proto, 0, 0, ...ip4(q.src), ...ip4(q.dst)];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
   let l4;
   if (q.proto === 'icmp') {
@@ -302,7 +303,7 @@ function quotedPacket(q, room = 28) {
     const e = csum(echo);
     l4 = [8, 0, e >>> 8, e & 255, ...u16(q.sport || 0), 0, 1];
   } else if (q.proto === 'tcp') l4 = [...u16(q.sport || 0), ...u16(q.dport || 0), ...u32(1000)];
-  else l4 = [...u16(q.sport || 0), ...u16(q.dport || 0), ...u16(total - 20), 0, 0];
+  else l4 = [...u16(q.sport || 0), ...u16(q.dport || 0), ...u16((q.whole || total) - 20), 0, 0]; // UDP 的長度是整個資料包的（引用的是第一片也一樣）
   return [...ip, ...l4];
 }
 
@@ -316,6 +317,15 @@ export function frameBytes(f) {
     return pad([...eth, ...tag, 0x08, 0x06, 0, 1, 0x08, 0x00, 6, 4, ...u16(a.op), ...macBytes(a.sha), ...ip4(a.sip), ...macBytes(a.op === 1 ? '00:00:00:00:00:00' : a.tha || f.dmac), ...ip4(a.tip)], 60);
   }
   if (['stp', 'cdp', 'lldp', 'dtp', 'lacp', 'udld', 'vtp'].includes(f.proto)) return l2Control(f, eth, tag);
+  // IPv4：切開的封包，先照整個封包算出 IP 標頭後面的內容（UDP / ICMP 的檢查碼是整個算的），再取出這一片；
+  // 識別碼每一片都一樣，除了最後一片都有 MF，Fragment Offset 的單位是 8 個位元組，切開的不設 DF
+  if (f.frag4) {
+    const q = f.frag4, whole = frameBytes({ ...f, frag4: null, ipid: q.id, len: q.total + 14 + tag.length }), l3 = 14 + tag.length;
+    const part = whole.slice(l3 + 20 + q.off, l3 + 20 + q.off + q.n);
+    const ip = [0x45, whole[l3 + 1], ...u16(20 + part.length), ...u16(q.id), (q.more ? 0x20 : 0) | ((q.off >> 11) & 0x1f), (q.off >> 3) & 255, f.ttl || 64, whole[l3 + 9], 0, 0, ...ip4(f.src), ...ip4(f.dst)];
+    const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
+    return pad([...eth, ...tag, 0x08, 0x00, ...ip, ...part], 60);
+  }
   // IPv4
   const proto = { icmp: 1, igmp: 2, tcp: 6, udp: 17, dhcp: 17, esp: 50, gre: 47, eigrp: 88, ospf: 89, pim: 103, vrrp: 112 }[f.proto] ?? 17;
   const ipLen = Math.max(28, (f.len || 74) - 14 - tag.length); // 擷取到的訊框：len 是整個 Ethernet 訊框的長度
@@ -367,7 +377,7 @@ export function frameBytes(f) {
   // ICMP 錯誤訊息：同一刻回好幾個（掃描的時候）也各有各的識別碼
   // nmap 的探測：同一個探測的幾個 UDP 內容用同一個 IP ID（sendIPScanProbe）；ICMP 錯誤與 UDP 伺服器的回應：Linux 每送一個加一（__ip_select_ident），
   // 幾微秒之內連著送的也不一樣 —— 照微秒算
-  const ipid = f.nm && f.nm.ipid != null && !f.reply && !f.icmpErr ? f.nm.ipid : (h32(`${f.src}>${f.dst}|${f.sport}|${f.dport}|${f.proto}${f.icmpErr && f.inner ? `|${f.inner.sport}|${f.inner.dport}` : ''}`) + Math.round(clkOf(f) * (f.icmpErr || (f.proto === 'udp' && f.data && f.data.kind === 'raw') ? 1e6 : 1e4))) & 0xffff;
+  const ipid = f.nm && f.nm.ipid != null && !f.reply && !f.icmpErr ? f.nm.ipid : f.ipid != null ? f.ipid : (h32(`${f.src}>${f.dst}|${f.sport}|${f.dport}|${f.proto}${f.icmpErr && f.inner ? `|${f.inner.sport}|${f.inner.dport}` : ''}`) + Math.round(clkOf(f) * (f.icmpErr || (f.proto === 'udp' && f.data && f.data.kind === 'raw') ? 1e6 : 1e4))) & 0xffff;
   const df = !(f.nm && !f.reply && !f.rstOnly) && (f.df || f.proto === 'tcp' || (f.proto === 'icmp' && f.icmpSeq != null && !f.reply && !f.icmpErr));
   const ip = [0x45 + opts.length / 4, ((f.dscp || 0) << 2) & 255, ...u16(total), ...u16(ipid), df ? 0x40 : 0, 0, f.ttl || 64, proto, 0, 0, ...ip4(f.src), ...ip4(f.dst), ...opts];
   const c = csum(ip); ip[10] = c >>> 8; ip[11] = c & 255;
@@ -437,7 +447,8 @@ export function txBytes(b) {
   if (et === 0x0800 && b.length >= l3 + 20) {
     const hl = (b[l3] & 15) * 4, tot = (b[l3 + 2] << 8) | b[l3 + 3], frag = ((b[l3 + 6] & 0x1f) << 8) | b[l3 + 7];
     n = Math.min(n, l3 + tot);
-    if (!frag) { proto = b[l3 + 9]; l4 = l3 + hl; len = tot - hl; ph = [...b.slice(l3 + 12, l3 + 20), 0, proto, len >> 8, len & 255]; }
+    // 切開的封包（MF 或位移不是 0）：核心自己把整個資料包的檢查碼算好才切（offload 不能用），不用補
+    if (!frag && !(b[l3 + 6] & 0x20)) { proto = b[l3 + 9]; l4 = l3 + hl; len = tot - hl; ph = [...b.slice(l3 + 12, l3 + 20), 0, proto, len >> 8, len & 255]; }
   } else if (et === 0x86dd && b.length >= l3 + 40) {
     const pl = (b[l3 + 4] << 8) | b[l3 + 5];
     n = Math.min(n, l3 + 40 + pl);

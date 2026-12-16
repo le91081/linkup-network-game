@@ -59,7 +59,8 @@ export const ftpText = (d) => String(d.req ?? d.rsp ?? d.text ?? '').split('\n')
 const isMulti = (mac) => mac === BCAST || (parseInt(String(mac || '00').slice(0, 2), 16) & 1) === 1;
 
 /** 第四層的資料有幾個位元組：訊框的長度扣掉前面 hdr 個位元組的標頭（Ethernet + IP + TCP / UDP），有 802.1Q 標籤再扣 4 */
-const payload = (f, hdr) => Math.max(0, frameLen(f) - (f.tag != null ? 4 : 0) - hdr);
+// 組回來的 IPv4 封包（最後到的那一片）：上層看到的是整個封包
+const payload = (f, hdr) => Math.max(0, (f.frag4 && !frag4Mid(f) ? f.frag4.total + 14 + (f.tag != null ? 4 : 0) : frameLen(f)) - (f.tag != null ? 4 : 0) - hdr);
 /** Wireshark 預設當成 HTTP 的 TCP 埠（http.tcp.port） */
 const HTTP_PORTS = [80, 3128, 3132, 5985, 8080, 8088, 11371, 1900, 2869, 2710];
 /** 這個區段之後還有同一個要求 / 回應的資料 */
@@ -162,6 +163,34 @@ function rpcMsg(f) {
   if (t === 0) return m.length >= 40 && u32b(m, 8) === 2 && RPC_PROG[u32b(m, 12)] ? { m, call: true } : null;
   return t === 1 ? { m, call: false } : null;
 }
+// ───────────────────────── IPv4 分段的重組（packet-ip.c 的 ip_defragment，預設開著） ─────────────────────────
+// 每一份擷取：還沒拼完的（來源、目的、協定、識別碼 → 已經收到的那幾片）；每一片 → 拼完的那一組 { frames, last: 最後補齊的那一片 }
+const IP4_PEND = new WeakMap(), IP4_DONE = new WeakMap();
+function ip4Reasm(c, x) {
+  if (!x.frag4 || x.v6) return;
+  let pend = IP4_PEND.get(c);
+  if (!pend) IP4_PEND.set(c, (pend = new Map()));
+  const q = x.frag4, key = `${x.src}|${x.dst}|${x.proto}|${q.id}|${x.tag ?? ''}`;
+  let g = pend.get(key);
+  if (!g) pend.set(key, (g = []));
+  g.push(x);
+  // 從位移 0 一直到最後一片（MF 是 0）的結尾都有了，才拼得回來；少了一片的話每一片都只顯示成片段
+  const tail = g.find((f) => !f.frag4.more);
+  if (!tail) return;
+  let at = 0;
+  for (const [a, b] of g.map((f) => [f.frag4.off, f.frag4.off + f.frag4.n]).sort((u, v) => u[0] - v[0])) { if (a > at) return; at = Math.max(at, b); }
+  if (at < tail.frag4.off + tail.frag4.n) return;
+  pend.delete(key);
+  const done = { frames: g, last: x };
+  for (const f of g) IP4_DONE.set(f, done);
+}
+/** 切開的 IPv4 封包裡，不是「拼完的那一片」的：Wireshark 只顯示成 Fragmented IP protocol，不解析上層（擷取以外的訊框：後面還有的就是） */
+export const frag4Mid = (f) => !!f.frag4 && (f.no != null ? (IP4_DONE.get(f) || {}).last !== f : f.frag4.more);
+/** 拼回來的那一組（細節裡的 [2 IPv4 Fragments (…)]、前面幾片的 Reassembled in） */
+export const frag4Set = (f) => (f.frag4 ? IP4_DONE.get(f) || null : null);
+/** ipproto.c 的名稱 */
+const IPPROTO_STR = { 1: 'ICMP', 2: 'IGMP', 6: 'TCP', 17: 'UDP', 47: 'Generic Routing Encapsulation', 50: 'Encap Security Payload', 88: 'EIGRP', 89: 'OSPF IGP', 103: 'PIM', 112: 'VRRP' };
+
 // 每一份擷取：xid 與對話 → 呼叫的訊框；訊框 → 配對的另一半（WeakMap：擷取不會被存檔，這些也不用）
 const RPC_SEEN = new WeakMap(), RPC_LINK = new WeakMap();
 // TCP 上跨好幾個區段的 RPC 記錄（大的 DUMP 回應）：Wireshark 照記錄標記的長度把區段組回來（rpc_desegment 預設開著），
@@ -188,6 +217,8 @@ const rpcConv = (f, call) => {
   return call ? `${f.proto}|${a}|${f.sport}|${b}|${f.dport}` : `${f.proto}|${b}|${f.dport}|${a}|${f.sport}`;
 };
 function rpcPair(c, x) {
+  ip4Reasm(c, x);
+  if (frag4Mid(x)) return;
   rpcReasm(c, x);
   if (RPC_MID.has(x)) return;
   const r = rpcMsg(x);
@@ -375,6 +406,7 @@ function udpRaw(f) {
 export function protoName(f) {
   const p = (n) => f.sport === n || f.dport === n;
   if (f.frag6 && f.frag6.more) return 'IPv6'; // 還沒拼回來的那幾片：只看得到 IPv6 的 Fragment 標頭
+  if (frag4Mid(f)) return 'IPv4';
   if (f.proto === 'arp') return 'ARP';
   if (f.proto === 'stp') return 'STP';
   if (f.proto === 'cdp') return 'CDP';
@@ -448,6 +480,11 @@ export function infoOf(f) {
   if (f.glbp) return `G: ${f.glbp.grp}, Hello, IPv4${f.glbp.fwd ? ', Request/Response?' : ''}`;
   if (f.rip) return 'Response';
   if (f.proto === 'dhcp') return `DHCP ${DHCP_TYPE[f.dhcp.type]}  - Transaction ID 0x${f.dhcp.xid}`;
+  // 切開的 IPv4 封包：拼完之前的那幾片（packet-ip.c：識別碼是 %04x），拼得回來的話指出在哪一個訊框
+  if (frag4Mid(f)) {
+    const pn = IP_PROTO[f.proto] ?? 17, d = frag4Set(f);
+    return `Fragmented IP protocol (proto=${IPPROTO_STR[pn] || 'Unknown'} ${pn}, off=${f.frag4.off}, ID=${f.frag4.id.toString(16).padStart(4, '0')})${d ? ` [Reassembled in #${d.last.no}]` : ''}`;
+  }
   // 來源切開的 IPv6 封包：前面幾片只有 Fragment 標頭（nxt 是裡面的協定），最後一片到了才拼得回來
   if (f.frag6 && f.frag6.more) return `IPv6 fragment (off=${f.frag6.off} more=y ident=0x${f.frag6.id.toString(16).padStart(8, '0')} nxt=${IP_PROTO[f.proto] ?? 59})`;
   if (f.proto === 'icmp6') {
@@ -464,7 +501,11 @@ export function infoOf(f) {
   if (f.proto === 'icmp' && f.icmpErr === 'timex') return 'Time-to-live exceeded (Time to live exceeded in transit)';
   if (f.proto === 'icmp' && f.icmpErr === 'unreach') return `Destination unreachable (${ICMP_UNREACH[f.code] || 'code ' + f.code})`;
   if (f.proto === 'icmp' && f.icmpErr) return `Destination unreachable (Fragmentation needed)  next-hop MTU=${f.mtu}`;
-  if (f.proto === 'icmp') return `Echo (ping) ${f.reply ? 'reply  ' : 'request'}  id=0x${(f.reply ? f.dport : f.sport).toString(16).padStart(4, '0')}, seq=1/256, ttl=${f.ttl}`;
+  if (f.proto === 'icmp') {
+    // iputils 的 ping 帶著自己的識別碼與序號；seq 照 Wireshark 印成「大端/小端」兩種讀法
+    const id = f.icmpSeq != null ? f.icmpId || 1 : f.reply ? f.dport : f.sport, sq = f.icmpSeq ?? 1;
+    return `Echo (ping) ${f.reply ? 'reply  ' : 'request'}  id=0x${(id & 0xffff).toString(16).padStart(4, '0')}, seq=${sq & 0xffff}/${((sq & 255) << 8) | ((sq >> 8) & 255)}, ttl=${f.ttl}`;
+  }
   if (f.proto === 'esp') return f.ssl ? 'Application Data（SSL-VPN 的加密內容）' : `ESP (SPI=0x${(f.spi || 0).toString(16).padStart(8, '0')})`;
   if (f.natt) return `UDP 4500 → 4500  ESP (SPI=0x${(f.spi || 0).toString(16).padStart(8, '0')})（NAT-T：ESP 包在 UDP 裡）`;
   if (f.vx3) {
@@ -1133,7 +1174,7 @@ export function displayFilter(text) {
     t = t.trim();
     if (t.startsWith('!')) { not = true; t = t.slice(1).trim(); } else if (t.startsWith('not ')) { not = true; t = t.slice(4).trim(); }
     const wrap = (fn) => (not ? (f) => !fn(f) : fn);
-    const m = t.match(/^([a-z0-9.]+)\s*==\s*([\w.:/]+)$/);
+    const m = t.match(/^([a-z0-9._]+)\s*==\s*([\w.:/]+)$/);
     if (m) {
       const [, k, v] = m, ip = parseIp(v), cidr = parseCidr(v);
       const ips = (f) => (f.proto === 'arp' ? [f.arp.sip, f.arp.tip] : [f.src, f.dst]);
@@ -1141,9 +1182,13 @@ export function displayFilter(text) {
       if (k === 'ip.addr' && (ip != null || cidr)) return wrap((f) => ips(f).some(inNet));
       if (k === 'ip.src' && (ip != null || cidr)) return wrap((f) => inNet(ips(f)[0]));
       if (k === 'ip.dst' && (ip != null || cidr)) return wrap((f) => inNet(ips(f)[1]));
-      if ((k === 'tcp.port' || k === 'udp.port') && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && (f.sport === +v || f.dport === +v));
+      // 切開的 IPv4 封包，拼完之前的那幾片沒有第四層：tcp / udp / icmp 的欄位都比不到
+      if ((k === 'tcp.port' || k === 'udp.port') && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && !frag4Mid(f) && (f.sport === +v || f.dport === +v));
+      // ip.flags.mf == 1（後面還有）、ip.frag_offset == 1480：切開的封包
+      if (k === 'ip.flags.mf' && /^[01]$/.test(v)) return wrap((f) => !isL2Frame(f) && !f.v6 && !!(f.frag4 && f.frag4.more) === (v === '1'));
+      if (k === 'ip.frag_offset' && /^\d+$/.test(v)) return wrap((f) => !isL2Frame(f) && !f.v6 && (f.frag4 ? f.frag4.off : 0) === +v);
       // tcp.dstport / tcp.srcport / udp.dstport / udp.srcport；ip.ttl == 1、ipv6.hlim == 1（traceroute 的探測封包）
-      if (/^(tcp|udp)\.(dst|src)port$/.test(k) && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && (k.includes('dst') ? f.dport : f.sport) === +v);
+      if (/^(tcp|udp)\.(dst|src)port$/.test(k) && /^\d+$/.test(v)) return wrap((f) => f.proto === k.slice(0, 3) && !frag4Mid(f) && (k.includes('dst') ? f.dport : f.sport) === +v);
       // tcp.flags.syn / ack / reset / push / fin == 1（或 0）：只看 SYN、只看被拒絕的連線（RST）、只看連線的結束（FIN）…
       if (/^tcp\.flags\.(syn|ack|reset|push|fin)$/.test(k) && /^[01]$/.test(v)) { const bit = TCP_FLAG[k.slice(10)]; return wrap((f) => f.proto === 'tcp' && bit(f) === (v === '1')); }
       if (k === 'ip.ttl' && /^\d+$/.test(v)) return wrap((f) => !isL2Frame(f) && !f.v6 && f.ttl === +v);
@@ -1153,7 +1198,7 @@ export function displayFilter(text) {
       if (k === 'ipv6.src' && ip6) return wrap((f) => !!f.v6 && f.src6 === ip6);
       if (k === 'ipv6.dst' && ip6) return wrap((f) => !!f.v6 && f.dst6 === ip6);
       // icmp.type == 3（Destination unreachable）、11（Time-to-live exceeded）、8（Echo request）、0（Echo reply）
-      if (k === 'icmp.type' && /^\d+$/.test(v)) return wrap((f) => f.proto === 'icmp' && !f.v6 && (f.icmpErr === 'timex' ? 11 : f.icmpErr ? 3 : f.reply ? 0 : 8) === +v);
+      if (k === 'icmp.type' && /^\d+$/.test(v)) return wrap((f) => f.proto === 'icmp' && !f.v6 && !frag4Mid(f) && (f.icmpErr === 'timex' ? 11 : f.icmpErr ? 3 : f.reply ? 0 : 8) === +v);
       // icmpv6.type == 1（Destination Unreachable）、135（Neighbor Solicitation）…
       if (k === 'icmpv6.type' && /^\d+$/.test(v)) return wrap((f) => f.proto === 'icmp6' && !!f.icmp6 && ICMP6_TYPE[f.icmp6.type] === +v);
       if (k === 'eth.addr') return wrap((f) => f.smac === v || f.dmac === v);
@@ -1169,8 +1214,10 @@ export function displayFilter(text) {
     if (t === 'ip') return wrap((f) => !isL2Frame(f) && !f.v6);
     if (t === 'ipv6') return wrap((f) => !!f.v6);
     if (t === 'ipv6.fraghdr') return wrap((f) => !!f.frag6); // 來源切開的 IPv6 封包（帶著 Fragment 標頭）
+    if (t === 'ip.flags.mf') return wrap((f) => !f.v6 && !!(f.frag4 && f.frag4.more));
+    if (t === 'ip.fragments') return wrap((f) => !f.v6 && !!f.frag4 && !frag4Mid(f) && !!frag4Set(f)); // 拼回來的那一片（細節裡有 IPv4 Fragments）
     if (t === 'icmpv6') return wrap((f) => f.proto === 'icmp6');
-    if (Object.hasOwn(names, t)) return wrap((f) => (names[t] ? protoName(f) === names[t] : f.proto === t));
+    if (Object.hasOwn(names, t)) return wrap((f) => (names[t] ? protoName(f) === names[t] : f.proto === t && !frag4Mid(f)));
     return null;
   };
   const groups = [];
@@ -1229,8 +1276,10 @@ function sniff(state, devId, pid, dir, f) {
       : f.proto === 'icmp' && f.icmpErr === 'unreach' && f.code === 3 ? `icmp: ${q.dst != null ? fmtIp(q.dst) : ''} udp port ${q.dport} unreachable`
       : f.proto === 'icmp' && f.icmpErr === 'unreach' ? `icmp: ${f.code === 0 ? 'net' : 'host'} ${q.dst != null ? fmtIp(q.dst) : ''} unreachable${f.code === 13 ? ' - admin prohibited filter' : ''}`
       : f.proto === 'icmp' && f.icmpErr ? `icmp: ${q.dst != null ? fmtIp(q.dst) : ''} unreachable - need to frag (mtu ${f.mtu})`
-      : f.proto === 'icmp' ? `icmp: echo ${f.reply ? 'reply' : 'request'}` : f.proto === 'tcp' ? (f.rst ? 'rst 1 ack 1' : f.fin ? 'fin 1 ack 1' : f.data ? 'psh 1 ack 1' : f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : f.proto === 'udp' ? `udp ${frameLen(f) - 42}` : f.proto;
-    body = `${ep(f.src, f.sport)} -> ${ep(f.dst, f.dport)}: ${what}`;
+      : f.proto === 'icmp' ? `icmp: echo ${f.reply ? 'reply' : 'request'}` : f.proto === 'tcp' ? (f.rst ? 'rst 1 ack 1' : f.fin ? 'fin 1 ack 1' : f.data ? 'psh 1 ack 1' : f.ack ? 'ack 1' : f.reply ? 'syn 1 ack 1' : 'syn 1') : f.proto === 'udp' ? `udp ${f.frag4 ? f.frag4.total - 28 : frameLen(f) - 42}` : f.proto;
+    // 切開的封包（sniffer 不重組）：第一片照常印上層，後面接著 (frag 識別碼:長度@位移+)；後面幾片沒有埠號，只有位址與 frag
+    const fr = f.frag4 ? `(frag ${f.frag4.id}:${f.frag4.n}@${f.frag4.off}${f.frag4.more ? '+' : ''})` : '';
+    body = f.frag4 && f.frag4.off ? `${fmtIp(f.src)} -> ${fmtIp(f.dst)}: ${fr}` : `${ep(f.src, f.sport)} -> ${ep(f.dst, f.dport)}: ${what}${fr ? ' ' + fr : ''}`;
   }
   consoleLine(state, devId, s.level >= 4 ? `${t} ${name} ${dir} ${body}` : `${t} ${body}`);
   if (s.left <= 0) stopSniff(state, devId, true);

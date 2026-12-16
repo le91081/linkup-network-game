@@ -17236,5 +17236,75 @@ console.log('\nrpcinfo（rpcbind 1.2.6）與 showmount（nfs-utils 2.6.4）：ui
     '不給主機是 gethostname（/etc/hosts 的 127.0.1.1，走 lo）；用戶端用 NFSv4 掛，mountd 的掛載紀錄是空的');
   }
 }
+console.log('\nIPv4 分段：線路上的每一片、Wireshark 的重組、pcap 與 tcpdump、ICMP 錯誤引用的標頭');
+{
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { setCapture, captureOf, protoName, infoOf, displayFilter } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { tdArgs, tdSession, tdFormat } = await import('../src/ui/term-tcpdump.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify, IP = (x) => parseIp(x);
+  const cli = (s, id) => { const S = iosSession(() => s.devices[id], () => s); return (...lines) => { const out = []; for (const l of lines) { const r = iosRun({ state: s, showTrace() {} }, id, S, l, (x) => out.push(x)); if (r.changed) settle(s); } return out.join('\n'); }; };
+  const csum = (a) => { let x = 0; for (let k = 0; k < a.length; k += 2) x += (a[k] << 8) + (a[k + 1] || 0); while (x >>> 16) x = (x & 0xffff) + (x >>> 16); return x; };
+  const td = (frames, ...flags) => { const a = tdArgs(flags), S = tdSession(a.o || a, {}); return frames.flatMap((f) => tdFormat(S, { b: frameBytes(f), unix: 1767600000 + f.t })).map((l) => (typeof l === 'string' ? l : l.t)).map((l) => l.replace(/^\d\d:\d\d:\d\d\.\d{6} /, '')); };
+  const hdr = (f) => { const b = frameBytes(f); return { id: (b[18] << 8) | b[19], mf: !!(b[20] & 0x20), df: !!(b[20] & 0x40), off: (((b[20] & 0x1f) << 8) | b[21]) * 8, ttl: b[22], ok: csum(b.slice(14, 34)) === 0xffff, b }; };
+  const filt = (fr, t) => fr.filter(displayFilter(t).fn).map((f) => f.no);
+  {
+    // 沒有 DF 的 4000 位元組 ping：PC 自己切成三片；路由器回的 Echo reply 一樣切開
+    const s = LEVELS.find((l) => l.id === 'l75').setup(); settle(s);
+    setCapture(s, 'pc', true);
+    const r = transact(s, 'pc', { proto: 'icmp', dst: IP('10.0.50.1'), size: 4000, icmpId: 77, icmpSeq: 1 });
+    const fr = captureOf(s, 'pc').frames.filter((f) => f.proto === 'icmp'), h = fr.map(hdr);
+    const id = fr[0].frag4.id, hx = id.toString(16).padStart(4, '0');
+    ok(r.ok && fr.length === 6 && J(fr.map((f) => f.len)) === J([1514, 1514, 1054, 1514, 1514, 1054]) && J(fr.map(protoName)) === J(['IPv4', 'IPv4', 'ICMP', 'IPv4', 'IPv4', 'ICMP'])
+      && infoOf(fr[0]) === `Fragmented IP protocol (proto=ICMP 1, off=0, ID=${hx}) [Reassembled in #${fr[2].no}]` && infoOf(fr[1]) === `Fragmented IP protocol (proto=ICMP 1, off=1480, ID=${hx}) [Reassembled in #${fr[2].no}]`
+      && infoOf(fr[2]) === 'Echo (ping) request  id=0x004d, seq=1/256, ttl=64' && /^Echo \(ping\) reply {4}id=0x004d, seq=1\/256, ttl=255$/.test(infoOf(fr[5])) && fr[3].frag4.id !== id,
+    'Wireshark：前兩片是 IPv4 的 Fragmented IP protocol（識別碼 %04x、指出在哪一個訊框拼回來），第三片拼回 Echo request；IOS 回的 Echo reply 也切成三片');
+    const pay = []; for (const x of h.slice(0, 3)) for (let k = 34; k < x.b.length && k - 34 < ((x.b[16] << 8 | x.b[17]) - 20); k++) pay[x.off + k - 34] = x.b[k];
+    ok(h.slice(0, 3).every((x) => x.id === id && x.ok && !x.df) && J(h.slice(0, 3).map((x) => [x.off, x.mf])) === J([[0, true], [1480, true], [2960, false]]) && pay.length === 3980 && csum(pay) === 0xffff,
+      'pcap 的位元組：每一片同一個識別碼、不設 DF、位移 0 / 1480 / 2960、只有最後一片沒有 MF，IP 檢查碼都對；三片接起來的 ICMP 檢查碼也對');
+    const n = td(fr.slice(0, 3), '-n'), v = td(fr.slice(0, 3), '-n', '-v'), w = td(fr.slice(0, 3));
+    ok(J(n) === J(['IP 10.0.10.50 > 10.0.50.1: ICMP echo request, id 77, seq 1, length 1480', 'IP 10.0.10.50 > 10.0.50.1: ip-proto-1', 'IP 10.0.10.50 > 10.0.50.1: ip-proto-1'])
+      && w[1] === 'IP 10.0.10.50 > 10.0.50.1: icmp' && v[2] === `IP (tos 0x0, ttl 64, id ${id}, offset 1480, flags [+], proto ICMP (1), length 1500)`
+      && v[4] === `IP (tos 0x0, ttl 64, id ${id}, offset 2960, flags [none], proto ICMP (1), length 1040)`,
+    'tcpdump（print-ip.c 不重組）：第一片照常印 ICMP（length 是這一片的），後面幾片只有位址與協定（-n 是 ip-proto-1）；-v 印 offset 與 flags [+]');
+    ok(J(filt(fr, 'icmp')) === J([fr[2].no, fr[5].no]) && filt(fr, 'ip.flags.mf == 1').length === 4 && J(filt(fr, 'ip.frag_offset == 2960')) === J([fr[2].no, fr[5].no]) && filt(fr, 'icmp.type == 8').length === 1,
+      '顯示篩選：拼完之前的那幾片沒有 ICMP 那一層，icmp 只比到拼回來的那兩個；ip.flags.mf、ip.frag_offset 看得到每一片');
+  }
+  {
+    // UDP 3000 位元組到沒有人聽的埠：目的地拼回來之後回 Port Unreachable，引用的是整個資料包的標頭
+    const s = LEVELS.find((l) => l.id === 'l75').setup(); settle(s);
+    setCapture(s, 'pc', true);
+    transact(s, 'pc', { proto: 'udp', dst: IP('10.0.50.20'), dport: 9, size: 3000 });
+    const fr = captureOf(s, 'pc').frames.filter((f) => f.proto === 'udp' || f.proto === 'icmp'), id = fr[0].frag4.id;
+    const v = td(fr, '-n', '-v');
+    ok(fr.length === 4 && J(fr.map((f) => f.len)) === J([1514, 1514, 54, 70]) && frameBytes(fr[2]).length === 60 && /^Fragmented IP protocol \(proto=UDP 17, off=0, ID=[0-9a-f]{4}\)/.test(infoOf(fr[0])) && /^\d+ → 9 Len=2972$/.test(infoOf(fr[2]))
+      && /^IP 10\.0\.10\.50\.\d+ > 10\.0\.50\.20\.9: UDP, length 2972$/.test(td(fr.slice(0, 1), '-n')[0]) && J(filt(fr, 'udp.port == 9')) === J([fr[2].no])
+      && v.includes(`\tIP (tos 0x0, ttl 63, id ${id}, offset 0, flags [none], proto UDP (17), length 3000)`),
+    'UDP：最後一片只有 20 個位元組的資料（54 個位元組的訊框，網路卡送出去才補到 60），拼回來是 Len=2972；Port Unreachable 引用的 IP 標頭是拼回來的整個資料包（同一個識別碼、長度 3000、沒有 DF）');
+  }
+  {
+    // 路上的路由器再切：Branch-RT 往外的 ip mtu 1200，PC 送 1400 位元組（沒有 DF）
+    const s = LEVELS.find((l) => l.id === 'l76').setup(); settle(s);
+    cli(s, 'br')('configure terminal', 'interface gi0/0/0', 'ip mtu 1200', 'end');
+    setCapture(s, 'pc', true); setCapture(s, 'br', true);
+    const r = transact(s, 'pc', { proto: 'icmp', dst: IP('203.0.113.18'), size: 1400, icmpId: 5, icmpSeq: 1 });
+    const a = captureOf(s, 'pc').frames.filter((f) => f.proto === 'icmp'), b = captureOf(s, 'br').frames.filter((f) => f.proto === 'icmp'), id = hdr(a[0]).id;
+    ok(r.log.some((l) => /^分段：1400 位元組的封包超過 Gi0\/0\/0 的 MTU 1200，切成 2 片送出/.test(l.text)) && a.length === 1 && a[0].len === 1414 && J(b.map((f) => f.len)) === J([1414, 1210, 238])
+      && b.every((f) => hdr(f).id === id) && J(b.slice(1).map((f) => hdr(f).ttl)) === J([63, 63]) && protoName(b[1]) === 'IPv4' && protoName(b[2]) === 'ICMP',
+    '路由器轉送時再切：識別碼是來源給的（PC 那一段看到的同一個），每一片的 TTL 都少 1；1380 位元組的資料切成 1176（8 的倍數）與 204');
+  }
+  {
+    // IPsec 加密前先分段：已經切過的那幾片太大的再切，每一片各自加密，WAN 上是好幾個 ESP
+    const s = LEVELS.find((l) => l.id === 'l76').setup(); settle(s);
+    setCapture(s, 'br', true);
+    const r = transact(s, 'pc', { proto: 'icmp', dst: IP('10.1.20.10'), size: 3000, icmpId: 5, icmpSeq: 1 });
+    const e = captureOf(s, 'br').frames.filter((f) => f.proto === 'esp' && f.src === IP('198.51.100.34')), ids = e.map((f) => hdr(f).id);
+    ok(r.log.some((l) => /^加密前先分段：進來的已經是切過的封包，最大的一片 1500 位元組.*一共 5 片/.test(l.text)) && J(e.map((f) => f.len)) === J([1507, 187, 1507, 187, 127])
+      && ids.every((x, k) => x === ((ids[0] + k) & 0xffff)),
+    'IPsec 先分段再加密：3000 位元組的 ping 在 PC 切成三片，Branch-RT 照通道的 1427 把兩個 1500 的再各切一次，五片各自加密成五個 ESP（識別碼一個加一）');
+  }
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
