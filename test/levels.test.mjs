@@ -17715,5 +17715,105 @@ console.log('\nnmap --traceroute：traceroute.cc 的探測（pingprobe、token ^
   const co = await run('l152', 'pc', '-O -p 22,80 -d -n 10.0.20.11');
   ok(has(co, /^Packet capture filter \(device eth\d\): dst host 10\.0\.10\.50 and \(icmp or \(tcp and \(src host 10\.0\.20\.11\)\)\)$/), 'OS 偵測：dst host 自己 and (icmp or (tcp and (src host …)))');
 }
+console.log('\nnmap -sC / --script：nse_main.lua 的腳本選擇、--script-args、Pre-scanning / Post-scanning、腳本的輸出與 --script-trace');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { chooseScripts, parseArgs, prettyArgs, argValue, runlevelsOf } = await import('../src/ui/nse-select.js');
+  const { unknownScripts, hexify } = await import('../src/ui/nmap-nse.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const J = JSON.stringify;
+  const run = async (lv, from, line, o = {}) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s);
+    settle(s);
+    const out = [], files = {};
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: o.user ? false : true, env: {}, user: o.user ? 'user' : 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: (f) => (f === '%m %d' ? '01 05' : f === '%a %b %e %H:%M:%S %Y' ? 'Mon Jan  5 09:00:00 2026' : f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : o.files && o.files[p] != null ? { text: o.files[p] } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: (p, lines) => { files[p] = (files[p] || []).concat(lines); return ''; },
+    });
+    out.code = code; out.files = files;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+
+  // ── 選擇（get_chosen_scripts） ──
+  const ids = (r, o) => chooseScripts(r, o).scripts.map((x) => x.id);
+  const dA = ids([], { dflt: true, version: true });
+  ok(ids([], { dflt: true }).length === 126 && dA.length === 156 && ids([], { version: true }).length === 46 && ids(['all']).length === 605,
+    'script.db：-sC 是 default 的 126 個、-A（-sC 加 -sV）156 個、-sV 只有 version 的 46 個，all 是全部 605 個');
+  const rl = runlevelsOf(dA);
+  ok(Math.max(...Object.values(rl)) === 3 && rl['clock-skew'] === 3 && rl['ssl-cert'] === 2 && rl['http-server-header'] === 2 && rl['http-title'] === 1,
+    'runlevel 照 dependencies：-A 有三層（clock-skew 等 ssl-date，ssl-date 等 ssl-cert…）');
+  const c1 = chooseScripts(['+ssh-hostkey', 'DEFAULT']);
+  const sh = c1.scripts.find((x) => x.id === 'ssh-hostkey'), ht = c1.scripts.find((x) => x.id === 'http-title');
+  ok(c1.scripts.length === 126 && sh.selection === 'name' && sh.forced && sh.named && ht.selection === 'category' && !ht.forced && c1.debug.includes('Script ssh-hostkey.nse was selected by name and forced to run.'),
+    '一個腳本照 script.db 的順序，第一條對得上的規則決定怎麼選到的：+ssh-hostkey 是 name 而且強迫執行；分類不分大小寫');
+  ok(J(ids(['default and safe'])) === J(ids(['default'])) && ids(['(default or vuln) and not http-*']).length === 157 && ids(['http-*']).length === 134 && ids(['not intrusive']).length === 392,
+    'and / or / not、括號、萬用字元（http-* 是名稱）；分類只認這個腳本自己有的，其他的字當成名稱比對');
+  ok(chooseScripts(['ssh-hostkey.nse']).scripts[0].selection === 'name' && chooseScripts(['/usr/share/nmap/scripts/http-title.nse']).scripts[0].selection === 'file path'
+    && chooseScripts(['foo']).error.msg === "'foo' did not match a category, filename, or directory" && chooseScripts(['foo']).error.line === 829
+    && chooseScripts(['/usr/share/nmap/scripts']).error.msg === "directory '/usr/share/nmap/scripts' found, but will not match without '/'",
+    '名稱可以加 .nse、也可以給完整的路徑（file path）；對不上的是 nse_main.lua:829 的錯誤，目錄要加 /');
+  ok(unknownScripts(dA).length === 0 && unknownScripts(ids(['vuln'])).length > 90,
+    'default 與 version 的每一個腳本，遊戲裡不是做了就是照原始碼寫了規則（對得上才會提示）；vuln 類的大部分沒有');
+
+  // ── --script-args ──
+  const a = parseArgs('user=foo,pass=",{}=bar",whois={whodb=nofollow+ripe},xmpp-info.server_name=localhost,vulns.showall');
+  ok(a.keys.get('user') === 'foo' && a.keys.get('pass') === ',{}=bar' && a.keys.get('whois').keys.get('whodb') === 'nofollow+ripe' && J(a.list) === J(['vulns.showall'])
+    && argValue(a, 'http-title.user') === 'foo' && argValue(a, 'vulns.showall') === 1 && argValue(a, 'ssh.showall') === undefined && argValue(a, 'xmpp-info.server_name') === 'localhost',
+    'lpeg 的文法：引號裡的逗號與大括號、巢狀的 table、單獨的旗標；get_script_args 先找「腳本.參數」再找短名稱，旗標是 1');
+  ok(parseArgs('a={b') === null && parseArgs('a=1}junk').keys.get('a') === '1' && parseArgs(' a = b c , d ').keys.get('a') === 'b c'
+    && prettyArgs(parseArgs('x,a=1')) === '{\n\t[1] = "x",\n\t["a"] = "1",\n}',
+    '剖析不了是 null；只比對開頭（後面多的不管）；沒引號的字串去掉頭尾的空白；-d2 的 pretty_printer');
+
+  // ── 執行 ──
+  const b = await run('l200', 'gpu1', '-sC -v -p 22,111 -n 10.30.0.5');
+  const i111 = b.findIndex((l) => /^111\/tcp/.test(l));
+  ok(b.includes('NSE: Loaded 126 scripts for scanning.') && b.includes('NSE: Script Pre-scanning.') && b.includes('NSE: Script scanning 10.30.0.5.') && b.includes('NSE: Script Post-scanning.')
+    && b.filter((l) => /^Initiating NSE at /.test(l)).length === 6,
+    '-sC -v：Loaded 126 scripts、Pre-scanning（兩個 runlevel 各一組 Initiating / Completed NSE）、Script scanning、Post-scanning');
+  ok(b[i111 + 1] === '| rpcinfo: ' && b[i111 + 2] === '|   program version    port/proto  service' && /^\|_ {2}100227 {2}3 /.test(b.slice(i111).find((l) => /^\|_/.test(l)) || ''),
+    '埠的下面接腳本的輸出：「| rpcinfo: 」、每一行「| 」、最後一行「|_」');
+  ok(b.some((l) => /^H:.*ms-sql-info（10\.30\.0\.5）/.test(l)) && b.code === 0, '遊戲裡還沒做、規則卻對得上的腳本（mssql 的 hostrule 每台都要先做 Discover）：最後提示，沒有假裝跑過');
+  const c = await run('l200', 'gpu1', '-sV -p 111 -n 10.30.0.5');
+  ok(c.includes('111/tcp open  rpcbind 2-4 (RPC #100000)') && !has(c, /rpcinfo/), '只有 -sV：version 腳本照跑（補上版本），結果不印（printportoutput 只有 o.script 才印）');
+  const x = await run('l200', 'gpu1', '-sC -p 111 -n -oX - 10.30.0.5');
+  const xml = x.join('\n');
+  ok(/<script id="rpcinfo" output="&#xa;  program version {4}port\/proto  service&#xa;  100000/.test(xml) && /<table key="100003">\n<table key="tcp6?">\n/.test(xml) && /<elem key="port">2049<\/elem>/.test(xml) && /<table key="version">\n<elem>3<\/elem>\n<elem>4<\/elem>\n<\/table>/.test(xml),
+    '-oX：<script id output>（換行寫成 &#xa;），結構化的結果是 <table key> / <elem key>');
+
+  // --script-trace：NSE: TCP 本機:埠 > 對方:埠 | CONNECT、資料（大多不能印的寫成十六進位）、SEND、CLOSE
+  const t = await run('l200', 'gpu1', '--script rpcinfo --script-trace -p 111 -n 10.30.0.5');
+  const tr = t.filter((l) => /^NSE: (TCP|UDP) /.test(l));
+  ok(/^NSE: TCP 10\.30\.0\.\d+:\d+ > 10\.30\.0\.5:111 \| CONNECT$/.test(tr[0]) && /^NSE: TCP .* > 10\.30\.0\.5:111 \| 00000000: 80 00 00 28 /.test(tr[1]) && / \| SEND$/.test(tr[2]) && / < 10\.30\.0\.5:111 \| 00000000: 80 00 /.test(tr[3]) && / \| CLOSE$/.test(tr[tr.length - 1]),
+    '--script-trace：連線、送出的資料（十六進位）、SEND、收到的資料、CLOSE（本機的埠是 rpc.lua 綁的保留埠）');
+  ok(hexify('USER anonymous\r\n') === '00000000: 55 53 45 52 20 61 6e 6f 6e 79 6d 6f 75 73 0d 0a USER anonymous  \n' && hexify('abcdefghijklmnopqrstuvwxyz\x01') === 'abcdefghijklmnopqrstuvwxyz  \\1',
+    'hexify：95% 以上可以印才照原樣（\\r\\n 不算可以印），不然 16 個位元組一行');
+
+  // ── 錯誤 ──
+  const e1 = await run('l200', 'gpu1', '--script foo -p 111 10.30.0.5');
+  ok(J(e1.filter((l) => l.startsWith('E:'))) === J(['E:NSE: failed to initialize the script engine:', "E:/usr/bin/../share/nmap/nse_main.lua:829: 'foo' did not match a category, filename, or directory",
+    'E:stack traceback:', "E:\t[C]: in function 'error'", "E:\t/usr/bin/../share/nmap/nse_main.lua:829: in local 'get_chosen_scripts'", 'E:\t/usr/bin/../share/nmap/nse_main.lua:1364: in main chunk', 'E:\t[C]: in ?', 'E:', 'E:QUITTING!']) && e1.code === 1,
+    '對不上的規則：NSE: failed to initialize the script engine、Lua 的錯誤與 traceback、QUITTING!');
+  const e2 = await run('l200', 'gpu1', '--script rpcinfo --script-args a={b -p 111 10.30.0.5');
+  ok(e2.includes('NSE: args = a={b') && e2.includes('E:/usr/bin/../share/nmap/nse_main.lua:1294: arguments did not parse!') && e2.code === 1, '--script-args 剖析不了：先印 args = …，再丟 arguments did not parse!');
+  const e3 = await run('l200', 'gpu1', '--script-updatedb', { user: true }), e4 = await run('l200', 'gpu1', '--script-updatedb');
+  ok(e3.includes('NSE: Updating rule database.') && e3.includes('E:/usr/bin/../share/nmap/nse_main.lua:1359: Could not save script.db: /usr/bin/../share/nmap/scripts/script.db: Permission denied')
+    && e4.includes('NSE: Script Database updated successfully.') && !has(e4, /No targets were specified/) && e4.code === 0,
+    '--script-updatedb：一般帳號寫不進 script.db；root 成功，而且不印 No targets were specified');
+  const e5 = await run('l200', 'gpu1', '--script vuln 10.30.0.5');
+  ok(e5.code === 1 && has(e5, /^H:這個模擬的 nmap 還沒有做：NSE 腳本 .* 等 \d+ 個/) && !has(e5, /^Starting Nmap/), '選到遊戲裡沒有的腳本（vuln 類）：Starting 之前就說明，結束碼 1');
+  const f = await run('l200', 'gpu1', '--script +rpcinfo --script-args-file args.txt --script-args x="y,z" -d2 -p 111 -n 10.30.0.5', { files: { 'args.txt': 'a=1,\nb=2,,\n' } });
+  ok(f.includes("NSE: Loading script-args from file `args.txt'") && f.join('\n').includes('NSE: Arguments parsed: a=1,\nb=2,,\n,x="y,z"\nNSE: {\n\t[1] = "",\n\t[2] = "",\n') && f.includes('NSE: Script rpcinfo.nse was selected by name and forced to run.')
+    && f.includes('NSE: Loaded 1 scripts for scanning.') && f.includes("NSE: Loaded '/usr/bin/../share/nmap/scripts/rpcinfo.nse'.") && has(f, /^NSE: Starting rpcinfo M:55[0-9a-f]{10} against 10\.30\.0\.5:111\.$/),
+    '-d：script-args 的來源（檔案在前、命令列在後，用逗號接）；-d2：selected by、Loaded 路徑、執行緒的名稱');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

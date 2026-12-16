@@ -12,22 +12,13 @@
 
 import { fmtIp } from '../engine/ip.js';
 import { be32, u32 } from '../engine/oncrpc.js';
+import { NSE_DB } from './nse-db.js';
+import { NSE_SCRIPTS_DIR, runlevelsOf, argValue } from './nse-select.js';
 
-export const NSE_SCRIPTS_DIR = '/usr/bin/../share/nmap/scripts/';
-/** script.db 裡 categories 有 version 的（照檔案裡的順序） */
-export const VERSION_SCRIPTS = ['allseeingeye-info', 'amqp-info', 'bacnet-info', 'cccam-version', 'db2-das-info', 'docker-version', 'drda-info', 'enip-info', 'fingerprint-strings',
-  'fox-info', 'freelancer-info', 'hnap-info', 'http-server-header', 'http-trane-info', 'https-redirect', 'iax2-version', 'ike-version', 'jdwp-version', 'maxdb-info',
-  'mcafee-epo-agent', 'mqtt-subscribe', 'murmur-version', 'ndmp-version', 'netbus-version', 'omron-info', 'openlookup-info', 'oracle-tns-version', 'ovs-agent-version',
-  'pptp-version', 'quake1-info', 'quake3-info', 'rfc868-time', 'rpc-grind', 'rpcinfo', 's7-info', 'skypev2-version', 'snmp-info', 'stun-version', 'teamspeak2-version',
-  'tftp-version', 'ubiquiti-discovery', 'ventrilo-info', 'vmware-version', 'wdb-version', 'weblogic-t3-info', 'xmpp-info'];
-/** dependencies：選到的腳本裡有它相依的，runlevel 就是那個加 1 */
-const DEPS = { 'http-server-header': ['https-redirect'], 'rpc-grind': ['rpcinfo'] };
-export function runlevels(ids) {
-  const rl = {};
-  const of = (id) => rl[id] || (rl[id] = 1 + Math.max(0, ...(DEPS[id] || []).filter((d) => ids.includes(d)).map(of)));
-  ids.forEach(of);
-  return rl;
-}
+export { NSE_SCRIPTS_DIR };
+/** script.db 裡 categories 有 version 的（照檔案裡的順序；-sV 一定會載入） */
+export const VERSION_SCRIPTS = NSE_DB.filter((e) => e.cats.includes('version')).map((e) => e.name);
+export const runlevels = runlevelsOf;
 export const NSE_UA = 'Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)';
 
 // ───────────────────────── shortport ─────────────────────────
@@ -167,6 +158,24 @@ const STRERR = { ECONNREFUSED: 'Connection refused', ECONNRESET: 'Connection res
 const errStr = (e) => (e && e !== 'TIMEOUT' ? `[${STRERR[e] || e} (${ERRNO[e] || 0})] ` : '');
 const isPrint = (c) => { const x = c.charCodeAt(0); return x >= 0x20 && x <= 0x7e; };
 const shown = (d) => (d.length < 80 ? ': ' + [...d].map((c) => (isPrint(c) ? c : '.')).join('') : '');
+/**
+ * nse_nsock.cc 的 hexify：95% 以上可以印就照原樣（不能印也不是空白的寫成 setw(3) 的「  \」加十進位），
+ * 不然 16 個位元組一行：位移、十六進位、可以看的字元（每行後面換行）
+ */
+export function hexify(s) {
+  const n = s.length;
+  let pr = 0;
+  for (const c of s) if (isPrint(c)) pr++;
+  if (pr / n >= 0.95) return [...s].map((c) => (isPrint(c) || /[\t\n\v\f\r ]/.test(c) ? c : '  \\' + c.charCodeAt(0))).join('');
+  let out = '';
+  for (let i = 0; i < n; i += 16) {
+    out += i.toString(16).padStart(8, '0') + ': ';
+    for (let j = i; j < i + 16; j++) out += j < n ? s.charCodeAt(j).toString(16).padStart(2, '0') + ' ' : '   ';
+    for (let j = i; j < i + 16 && j < n; j++) { const x = s.charCodeAt(j); out += x >= 0x21 && x <= 0x7e ? s[j] : ' '; }
+    out += '\n';
+  }
+  return out;
+}
 /** stdnse.get_hostname */
 const hostnameOf = (H) => H.targetname || (H.name !== '' && H.name) || H.ip;
 /** url.parse 夠用的部分 */
@@ -405,6 +414,24 @@ const rpcRow = (prog, vers, port, proto) => `${String(prog).padEnd(7)} ${vers.jo
 // ───────────────────────── 腳本 ─────────────────────────
 // rule(H, P, S) → 要不要跑；action(A, H, P) 是產生器（yield* A 的網路函式），回傳 { tab?, str? } 或 undefined（沒有輸出）
 const SCRIPTS = {
+  // address-info：IPv6 位址裡藏的資訊（EUI-64 的 MAC、6to4、Teredo…）；IPv4 的 do_ipv4 是空的（intentionally empty）
+  'address-info': {
+    hostrule: () => true,
+    // eslint-disable-next-line require-yield
+    *action() { return undefined; },
+  },
+  // creds-summary：其他腳本（暴力破解之類）記下來的帳號密碼；遊戲裡選得到的腳本都不會記，postrule 是 false
+  'creds-summary': {
+    postrule: () => false,
+    // eslint-disable-next-line require-yield
+    *action() { return undefined; },
+  },
+  // ipv6-node-info：要 root、而且是 IPv6 的目標（#host.bin_ip == 16）
+  'ipv6-node-info': {
+    hostrule: () => false,
+    // eslint-disable-next-line require-yield
+    *action() { return undefined; },
+  },
   'fingerprint-strings': {
     rule: (H, P) => !!P.ver.fp,
     // eslint-disable-next-line require-yield
@@ -706,6 +733,105 @@ const SCRIPTS = {
   },
 };
 /** 這個模擬照著做的腳本（其他的 portrule 對不到遊戲裡的 TCP 埠） */
+/** 執行緒的種類 → SCRIPTS 裡規則的名稱（portrule 寫成 rule） */
+const RULE_FN = { portrule: 'rule', hostrule: 'hostrule', prerule: 'prerule', postrule: 'postrule' };
+/**
+ * 選到了、但遊戲裡沒有做的腳本：照原始碼的 portrule / hostrule 寫成判斷式。遊戲裡的服務對不到才可以只載入不跑；
+ * 對得上（有人加了新的服務）就記在 S.missing，終端機印提示，不假裝跑過。
+ */
+// shortport：port_or_service(埠, 服務, 協定 = tcp, 狀態 = open / open|filtered)、portnumber、version_port_or_service（沒有被 Exclude、強度至少 7）
+const OF = ['open', 'open|filtered'];
+const pos = (ports, svcs, protos = ['tcp'], st = OF) => (H, P) => protos.includes(P.protocol) && st.includes(P.state) && (ports.includes(P.number) || svcs.includes(P.ver.name));
+const pnum = (ports, protos = ['tcp'], st = OF) => pos(ports, [], protos, st);
+const vpos = (ports, svcs, protos = ['tcp'], st = OF) => (H, P, S) => pos(ports, svcs, protos, st)(H, P) && !S.excluded(P.number, P.protocol) && S.intensity >= 7;
+const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+/** nmap.get_port_state(host, { number, protocol })：沒掃過是 null */
+const pstate = (H, number, protocol) => { const p = H.ports.find((x) => x.number === number && x.protocol === protocol); return p ? p.state : null; };
+/** smb.get_port：445 開著、或 139 開著而 137/udp 沒掃或 open / open|filtered */
+const smbPort = (H) => (pstate(H, 445, 'tcp') === 'open' ? 445 : pstate(H, 139, 'tcp') === 'open' && [null, 'open', 'open|filtered'].includes(pstate(H, 137, 'udp')) ? 139 : null);
+/** sslcert 的 STARTTLS 表（SPECIALIZED_PREPARE_TLS 與 WITHOUT_RECONNECT 的鍵一樣，多一個包起來的 ms-sql-s） */
+const STARTTLS_SVCS = ['ftp', 'nntp', 'imap', 'ldap', 'lmtp', 'pop3', 'postgresql', 'smtp', 'mysql', 'xmpp', 'vnc', 'ms-sql-s'];
+const STARTTLS_PORTS = [21, 119, 143, 389, 110, 5432, 25, 587, 3306, 5222, 5269, 5900];
+const starttls = (P) => P.protocol !== 'udp' && P.ver.tunnel !== 'ssl' && (STARTTLS_SVCS.includes(P.ver.name) || STARTTLS_PORTS.includes(P.number));
+/** shortport.ssl 有 host 的時候：沒有 -sV（信心 ≤ 3）又沒被 Exclude 的埠會自己送 TLSSessionReq / SSLSessionReq 去探 */
+const sslProbe = (H, P, S) => shortSsl(P) || ((P.protocol === 'tcp' || P.protocol === 'sctp') && (P.ver.conf || 0) <= 3 && !S.excluded(P.number, P.protocol));
+/** hadoop 那幾個：自己的埠或服務，或「像 HTTP 的服務卻不在常見的 HTTP 埠」 */
+const httpOdd = (port, svc) => (H, P) => pos([port], [svc])(H, P) || (P.protocol === 'tcp' && OF.includes(P.state) && HTTP_SVCS.includes(P.ver.name) && !HTTP_PORTS.includes(P.number));
+const SSH = pos([22, 2222, 55554, 22222, 2382, 830], ['ssh', 'netconf-ssh']);
+const SNMP = pos([161], ['snmp'], ['udp']);
+const HTTP = (H, P) => shortHttp(P);
+const MISSING_PORT = {
+  'afp-serverinfo': pos([548], ['afp']), 'ajp-auth': pos([8009], ['ajp13']), 'ajp-methods': pos([8009], ['ajp13']), 'amqp-info': vpos([5672], ['amqp'], ['tcp'], ['open']),
+  'auth-owners': (H, P) => pstate(H, 113, 'tcp') === 'open' && P.protocol === 'tcp' && P.state === 'open',
+  'backorifice-info': pos([31337], ['BackOrifice'], ['udp']), 'bitcoinrpc-info': pnum([8332]), 'cassandra-info': pos([9160], ['cassandra']),
+  'dicom-ping': pos([104, 2345, 2761, 2762, 4242, 11112], ['dicom'], ['tcp'], ['open']),
+  // dns-nsid：TCP 的只有在 UDP 那個沒開的時候才跑
+  'dns-nsid': (H, P) => pos([53], ['domain'], ['tcp', 'udp'])(H, P) && !(P.protocol === 'tcp' && /^open/.test(pstate(H, P.number, 'udp') || '')),
+  'dns-recursion': pnum([53], ['udp']), 'dns-service-discovery': pnum([5353], ['udp']), 'epmd-info': pos([4369], ['epmd']), finger: pos([79], ['finger']),
+  'flume-master-info': httpOdd(35871, 'flume-master'), 'freelancer-info': vpos([2302], ['freelancer'], ['udp']),
+  'ftp-anon': pos([21, 990], ['ftp', 'ftps']), 'ftp-bounce': pos([21, 990], ['ftp', 'ftps']), 'ftp-syst': pos([21, 990], ['ftp', 'ftps']),
+  'ganglia-info': pos([8649, 8651], ['ganglia']), 'giop-info': pos([2809, 1050, 1049], ['giop'], ['tcp'], ['open']), 'gopher-ls': pos([70], ['gopher']),
+  'hadoop-datanode-info': httpOdd(50075, 'hadoop-datanode'), 'hadoop-jobtracker-info': httpOdd(50030, 'hadoop-jobtracker'), 'hadoop-namenode-info': httpOdd(50070, 'hadoop-namenode'),
+  'hadoop-secondary-namenode-info': httpOdd(50090, 'hadoop-secondary-namenode'), 'hadoop-tasktracker-info': httpOdd(50060, 'hadoop-tasktracker'),
+  'hbase-master-info': httpOdd(60010, 'hbase-master'), 'hbase-region-info': httpOdd(60030, 'hbase-region'), 'hddtemp-info': pos([7634], ['hddtemp']),
+  'http-auth': HTTP, 'http-cookie-flags': HTTP, 'http-cors': HTTP, 'http-favicon': HTTP, 'http-generator': HTTP, 'http-git': HTTP, 'http-ls': HTTP, 'http-methods': HTTP,
+  'http-ntlm-info': HTTP, 'http-robots.txt': HTTP, 'http-svn-enum': HTTP, 'http-svn-info': HTTP, 'http-title': HTTP, 'xmlrpc-methods': HTTP,
+  'http-cisco-anyconnect': (H, P, S) => sslProbe(H, P, S) && shortHttp(P), 'http-webdav-scan': HTTP,
+  'ip-https-discover': (H, P, S) => shortHttp(P) && sslProbe(H, P, S), 'sstp-discover': (H, P, S) => shortHttp(P) && sslProbe(H, P, S),
+  'http-open-proxy': pos([8123, 3128, 8000, 8080], ['polipo', 'squid-http', 'http-proxy']),
+  'imap-capabilities': pos([143, 993], ['imap', 'imaps']), 'imap-ntlm-info': pos([143, 993], ['imap', 'imaps']),
+  'irc-info': pos([6667, 6666, 6664, 6665, 6668, 6669, 6679, 6697, 7000, 8067], ['irc', 'ircs', 'ircs-u', 'ircd', 'irc-serv']),
+  'iscsi-info': pnum([3260]),
+  'jdwp-info': (H, P, S) => P.ver.name === 'tcpwrapped' && P.protocol === 'tcp' && P.state === 'open' && !S.excluded(P.number, P.protocol),
+  'knx-gateway-info': pos([3671], ['efcp'], ['udp']), 'maxdb-info': vpos([7210], ['maxdb']), 'mongodb-databases': pos([27017], ['mongodb', 'mongod']), 'mongodb-info': pos([27017], ['mongodb', 'mongod']),
+  // mssql.Helper.GetTargetInstances：規則裡就先做 Helper.Discover（問 1434/udp 的 SSRP、SMB 的具名管道）
+  'ms-sql-ntlm-info': () => true,
+  'mysql-info': (H, P) => (P.number === 3306 || P.ver.name === 'mysql') && P.protocol === 'tcp' && P.state === 'open' && !/[Uu]nauthorized|[Tt]oo many connection/.test(P.ver.extrainfo || ''),
+  'nat-pmp-info': pos([5351], ['nat-pmp'], ['udp']), 'nbns-interfaces': pnum([137], ['udp']), 'ncp-serverinfo': pos([524], ['ncp']), 'netbus-info': pos([12345], ['netbus']),
+  'nntp-ntlm-info': pos([119, 433, 563], ['nntp', 'snews']), 'ntp-info': pos([123], ['ntp'], ['udp', 'tcp']), 'openflow-info': vpos([6633, 6653], ['openflow']), 'openlookup-info': vpos([5850], ['openlookup']),
+  'pop3-capabilities': pos([110, 995], ['pop3', 'pop3s']), 'pop3-ntlm-info': pos([110, 995], ['pop3', 'pop3s']),
+  'quake1-info': (H, P, S) => OF.includes(P.state) && P.protocol === 'udp' && ((P.number >= 26000 && P.number <= 26004) || P.ver.name === 'quake') && S.intensity >= 7,
+  'quake3-info': vpos(range(27960, 27970), ['quake3'], ['udp']), 'quake3-master-getservers': pos([20110, 20510, 27950, 30710], ['quake3-master'], ['udp']),
+  'rdp-ntlm-info': pos([3389], ['ms-wbt-server']), 'rmi-dumpregistry': pos([1098, 1099, 1090, 8901, 8902, 8903], ['java-rmi', 'rmiregistry']),
+  'rtsp-methods': pos([554], ['rtsp'], ['tcp'], ['open']), servicetags: pnum([6481], ['udp']), 'sip-methods': pos([5060], ['sip'], ['tcp', 'udp']),
+  'smtp-commands': pos([25, 465, 587], ['smtp', 'smtps', 'submission']), 'smtp-ntlm-info': pos([25, 465, 587], ['smtp', 'smtps', 'submission']),
+  'snmp-hh3c-logins': SNMP, 'snmp-interfaces': SNMP, 'snmp-netstat': SNMP, 'snmp-processes': SNMP, 'snmp-sysdescr': SNMP,
+  'snmp-win32-services': SNMP, 'snmp-win32-shares': SNMP, 'snmp-win32-software': SNMP, 'snmp-win32-users': SNMP,
+  'socks-auth-info': pos([1080, 9050], ['socks', 'socks5', 'tor-socks']), 'socks-open-proxy': pos([1080, 9050], ['socks', 'socks4', 'socks5', 'tor-socks']),
+  'ssh-hostkey': SSH, sshv1: SSH,
+  'ssl-cert': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'ssl-date': (H, P, S) => sslProbe(H, P, S) || starttls(P), sslv2: (H, P, S) => sslProbe(H, P, S) || starttls(P),
+  'tls-alpn': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'tls-nextprotoneg': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'ssl-known-key': sslProbe,
+  'telnet-ntlm-info': pos([23], ['telnet']), 'ubiquiti-discovery': pos([10001], ['ubiquiti-discovery'], ['udp']), 'upnp-info': pnum([1900], ['udp']),
+  'uptime-agent-info': pos([9998], ['uptime-agent']), 'ventrilo-info': vpos([3784], ['ventrilo'], ['tcp', 'udp']), 'vnc-info': pos([5900, 5901, 5902], ['vnc'], ['tcp'], ['open']),
+  'wdb-version': vpos([17185], ['wdbrpc'], ['udp']), 'wsdd-discover': pnum([3702], ['udp']),
+  'weblogic-t3-info': (H, P, S) => ((P.ver.conf || 0) > 3 && P.ver.product != null ? /WebLogic/.test(P.ver.product) && S.intensity >= 7 : vpos([7001, 7002, 7003], ['http'])(H, P, S)),
+  // x11-access：6000–6009 或 X11 開頭的服務，-sV 沒有認出產品（認出了就是 -sV 已經試過）
+  'x11-access': (H, P) => ((P.number >= 6000 && P.number <= 6009) || /^X11/.test(P.ver.name || '')) && P.ver.product == null,
+  'xmpp-info': vpos([5222, 5269], ['jabber', 'xmpp-client', 'xmpp-server']),
+  // version 類（-sV 一定會載入）
+  'allseeingeye-info': vpos([1258, 2126, 3123, 12444, 13200, 23196, 26000, 27138, 27244, 27777, 28138], ['allseeingeye'], ['udp']),
+  'bacnet-info': vpos([47808], ['bacnet'], ['udp', 'tcp']), 'cccam-version': vpos([10000, 10001, 12000, 12001, 16000, 16001], ['cccam']),
+  'db2-das-info': vpos([523], [], ['tcp', 'udp']), 'docker-version': vpos([2375, 2376], ['docker', 'docker-s']), 'drda-info': vpos([50000, 60000, 9090, 1526, 1527], ['drda', 'ibm-db2']),
+  'enip-info': vpos([44818], ['EtherNet-IP-2', 'EtherNet/IP-2'], ['tcp', 'udp']), 'fox-info': vpos([1911, 4911], ['niagara-fox']), 'iax2-version': vpos([4569], [], ['udp']),
+  'mcafee-epo-agent': (H, P, S) => (P.ver.product != null ? /[eE][pP]olicy Orch|[eE]PO [aA]gent/.test(P.ver.product) && S.intensity >= 7 : P.number === 8081 && P.protocol === 'tcp' && S.intensity >= 7),
+  'mqtt-subscribe': vpos([1883, 8883], ['mqtt', 'secure-mqtt']), 'murmur-version': vpos([64738], ['murmur'], ['tcp', 'udp']), 'ndmp-version': vpos([10000], ['ndmp']),
+  'netbus-version': vpos([], ['netbus']), 'omron-info': vpos([9600], ['fins'], ['tcp', 'udp']),
+  'oracle-tns-version': (H, P, S) => !P.ver.version && vpos([1521, 1522, 1523], ['oracle-tns'])(H, P, S),
+  'ovs-agent-version': vpos([8899], []), 'pptp-version': vpos([1723], []), 'rfc868-time': vpos([37], ['time'], ['tcp', 'udp']), 's7-info': vpos([102], ['iso-tsap']),
+  'stun-version': vpos([3478], ['stun'], ['udp']), 'teamspeak2-version': vpos([8767], ['teamspeak2'], ['udp']),
+};
+const MISSING_HOST = {
+  // mssql.Helper.GetTargetInstances：hostrule 每台主機都先做一次 Discover
+  'ms-sql-info': () => true,
+  nbstat: (H) => ['open'].includes(pstate(H, 135, 'tcp')) || pstate(H, 139, 'tcp') === 'open' || pstate(H, 445, 'tcp') === 'open' || OF.includes(pstate(H, 137, 'udp')),
+  'p2p-conficker': (H) => smbPort(H) != null, 'smb-os-discovery': (H) => smbPort(H) != null, 'smb-security-mode': (H) => smbPort(H) != null,
+  'smb2-security-mode': (H) => smbPort(H) != null, 'smb2-time': (H) => smbPort(H) != null,
+  'clock-skew': (H) => (H.registry.datetime_skew || []).length > 0,
+};
+/** prerule：snmp-interfaces 有給 snmp-interfaces.host（或 host）才跑 */
+const MISSING_PRE = { 'snmp-interfaces': (S) => argValue(S.args, 'snmp-interfaces.host') !== undefined || argValue(S.args, 'host') !== undefined };
+/** 選到的腳本裡，遊戲裡沒有、也沒有寫規則的（不能只載入不跑）：nmap 指令要先說明 */
+export const unknownScripts = (ids) => ids.filter((id) => !SCRIPTS[id] && !MISSING_PORT[id] && !MISSING_HOST[id] && !MISSING_PRE[id]);
 export const IMPLEMENTED = Object.keys(SCRIPTS);
 export { SCRIPTS as NSE_SCRIPTS };
 
@@ -731,6 +857,12 @@ export function* nseScan(S) {
   const CB = 'nsock_trace_handler_callback';
   const eid = (type) => (evSerial++ << 3) | type;
   const peer = (k) => `${k.host.ip}:${k.port.number}`;
+  // nse_nsock.cc 的 trace：NSE: TCP 本機位址:埠 > 對方:埠 | 動作或資料（--script-trace，--packet-trace 也算）
+  const strace = (k, msg, dir) => {
+    if (!S.scriptTrace || !k.iod) return;
+    const lp = S.net.local ? S.net.local(k.iod) : 0;
+    S.out(now, `NSE: ${k.iod.svc.proto === 'udp' ? 'UDP' : 'TCP'} ${k.host.src || '0.0.0.0'}:${lp} ${dir} ${peer(k)} | ${msg}`);
+  };
   // Lua 的 table 用 pairs 走的順序跟字串的雜湊有關（Lua 5.4 每次執行的種子不一樣）：這一次執行固定一個順序
   const rank = {};
   const order = (names) => names.map((n) => [n, rank[n] ?? (rank[n] = rnd())]).sort((a, b) => a[1] - b[1]).map((x) => x[0]);
@@ -743,6 +875,7 @@ export function* nseScan(S) {
       const d = k.buf;
       k.buf = ''; k.wait = null;
       L(CB, `Callback: READ SUCCESS for EID ${w.eid} [${peer(k)}] ${k.eof ? '[EOF]' : ''}(${d.length} bytes)${shown(d)}`);
+      strace(k, hexify(d), '<');
       resume(w.th, { ok: true, data: d });
     } else if (k.eof) { k.wait = null; L(CB, `Callback: READ EOF for EID ${w.eid} [${peer(k)}]`); resume(w.th, { ok: false, err: 'EOF' }); }
     else if (k.err) { k.wait = null; L(CB, `Callback: READ ERROR ${errStr(k.err)}for EID ${w.eid} [${peer(k)}]`); resume(w.th, { ok: false, err: k.err }); }
@@ -760,6 +893,7 @@ export function* nseScan(S) {
   // close()：還有沒讀的資料就是 RST
   const close = (k) => {
     if (!k.iod || k.dead) return;
+    if (k.up) strace(k, 'CLOSE', '>');
     k.dead = true;
     L('nsock_iod_delete', `nsock_iod_delete (IOD #${k.iod.id})`);
     if (k.wait) { L('nevent_delete', `nevent_delete on event #${k.wait.eid} (type READ)`); k.wait = null; }
@@ -769,8 +903,9 @@ export function* nseScan(S) {
     if (k.dead) return false;
     const e = eid(3);
     L('nsock_write', `Write request for ${data.length} bytes to IOD #${k.iod.id} EID ${e} [${peer(k)}]`);
+    strace(k, hexify(data), '>');
     S.net.send(k.iod, data, now);
-    at(now, () => { if (!k.dead) L(CB, `Callback: WRITE SUCCESS for EID ${e} [${peer(k)}]`); });
+    at(now, () => { if (!k.dead) { L(CB, `Callback: WRITE SUCCESS for EID ${e} [${peer(k)}]`); strace(k, 'SEND', '>'); } });
     return true;
   };
   function opConnect(th, k, ssl, tmoMs) {
@@ -795,10 +930,13 @@ export function* nseScan(S) {
       const what = ssl ? 'SSL-CONNECT' : 'CONNECT';
       if (late || !r.ok) {
         L(CB, `Callback: ${what} ${late ? 'TIMEOUT' : r.status} ${late ? '' : errStr(r.errno)}for EID ${ce} [${peer(k)}]`);
+        strace(k, 'CONNECT', '>');
         close(k);
         resume(th, { ok: false, err: late ? 'TIMEOUT' : r.errno || r.status });
       } else {
         L(CB, `Callback: ${what} SUCCESS for EID ${ce} [${peer(k)}]`);
+        k.up = true;
+        strace(k, 'CONNECT', '>');
         resume(th, { ok: true });
       }
     });
@@ -824,8 +962,20 @@ export function* nseScan(S) {
   // ── 腳本的執行緒（Thread） ──
   const threads = new Set();
   let total = 1;
-  const against = (th) => ` against ${th.host.targetname ? `${th.host.targetname} (${th.host.ip}:${th.port.number})` : `${th.host.ip}:${th.port.number}`}`;
+  // against_name：主機與埠（hostrule 沒有埠，prerule / postrule 什麼都沒有）
+  const against = (th) => {
+    const H = th.host, P = th.port, ipport = H ? (P ? `${H.ip}:${P.number}` : H.ip) : null;
+    const name = H && H.targetname;
+    return name && ipport ? ` against ${name} (${ipport})` : name ? ` against ${name}` : ipport ? ` against ${ipport}` : '';
+  };
   const thD = (th, text) => { if (S.debugging >= 1) S.out(now, `NSE: ${text.replace('%THREAD_AGAINST', (S.debugging > 1 ? th.info : th.id) + against(th))}`); };
+  // Thread:set_output：portrule 的放在埠上、hostrule 的放在主機上（Host script results）、prerule / postrule 的另外收（Pre-scan / Post-scan script results）
+  const setOutput = (th, res) => {
+    const r = { id: th.id, ...res };
+    if (th.type === 'portrule') th.port.scripts.push(r);
+    else if (th.type === 'hostrule') th.host.scripts.push(r);
+    else (S.results ||= []).push(r);
+  };
   // Thread:close：這台主機的執行緒都結束了，計時停下來（主機的結束時間）
   function closeThread(th) {
     if (th.closed) return;
@@ -839,7 +989,7 @@ export function* nseScan(S) {
       // 腳本沒有關掉的 socket（rpc-grind 的連線）：Lua 的垃圾回收收掉的時候才關
       for (const k of th.socks || []) if (!k.dead) close(k);
     }
-    if (--th.host.live === 0 && S.hostDone) S.hostDone(th.host, now);
+    if (th.host && --th.host.live === 0 && S.hostDone) S.hostDone(th.host, now);
     // progress("printStatsIfNecessary")：還沒結束的執行緒占多少
     if (S.progress) S.progress(1 - threads.size / total, now);
   }
@@ -867,20 +1017,21 @@ export function* nseScan(S) {
   function resume(th, val) {
     if (th.closed) return;
     // 主機逾時了（--host-timeout）：這個執行緒不跑了
-    if (S.timedOut && S.timedOut(th.host, now)) { thD(th, '%THREAD_AGAINST timed out'); closeThread(th); return; }
+    if (th.host && S.timedOut && S.timedOut(th.host, now)) { thD(th, '%THREAD_AGAINST timed out'); closeThread(th); return; }
     // Thread:start_time_out_clock：每次 resume 之前（已經在走就不管）
-    if (S.hostStart) S.hostStart(th.host, now);
+    if (th.host && S.hostStart) S.hostStart(th.host, now);
     let r;
     try {
       if (!th.gen) {
-        if (!SCRIPTS[th.id].rule(th.host, th.port, S)) { closeThread(th); return; }
+        // forced（+腳本）：不管規則的結果都跑（腳本要有這一種規則才會有執行緒）
+        if (!(th.sc && th.sc.forced) && !SCRIPTS[th.id][RULE_FN[th.type]](th.host, th.port, S)) { closeThread(th); return; }
         thD(th, 'Starting %THREAD_AGAINST.');
         th.gen = SCRIPTS[th.id].action(api(th), th.host, th.port);
       }
       r = th.gen.next(val);
     } catch (e) {
       if (S.debugging > 0) S.out(now, `NSE: ${(S.debugging > 1 ? th.info : th.id) + against(th)} threw an error!\n${String(e && e.stack || e)}\n`);
-      else if (!th.worker) th.port.scripts.push({ id: th.id, str: 'ERROR: Script execution failed (use -d to debug)' });
+      else if (!th.worker) setOutput(th, { str: 'ERROR: Script execution failed (use -d to debug)' });
       closeThread(th);
       return;
     }
@@ -888,7 +1039,7 @@ export function* nseScan(S) {
       // 工作執行緒（stdnse.new_thread）：沒有輸出，-d2 也不印 Finished（action_started 沒設）
       if (th.worker) { closeThread(th); return; }
       const res = r.value;
-      if (res && (res.tab != null || res.str != null)) th.port.scripts.push({ id: th.id, ...res });
+      if (res && (res.tab != null || res.str != null)) setOutput(th, res);
       thD(th, 'Finished %THREAD_AGAINST.');
       closeThread(th);
       return;
@@ -1202,8 +1353,9 @@ export function* nseScan(S) {
       return res;
     }
     const A = {
-      tryssl, exchange, close, identify404, httpGet, udpListen, ikeSend, verbose: S.verbose,
-      rpcConnect, rpcRecv, rpcInfo, isRpc, proto: P.protocol,
+      // nmap.verbosity()：用名稱選到的腳本多 1
+      tryssl, exchange, close, identify404, httpGet, udpListen, ikeSend, verbose: S.verbose + ((owner.sc && owner.sc.named) ? 1 : 0), debugging: S.debugging,
+      rpcConnect, rpcRecv, rpcInfo, isRpc, proto: P ? P.protocol : null,
       send: (k, d) => send(k, d),
       // math.random(m) / math.random(m, n)
       random: (a, b) => (b == null ? 1 + Math.floor(rnd() * a) : a + Math.floor(rnd() * (b - a + 1))),
@@ -1231,38 +1383,61 @@ export function* nseScan(S) {
       httpPost: (path, body) => request('POST', path, body),
       setVersion: (state) => setVersion(P.real, P.ver, state),
       // stdnse.debug：[腳本 IP:埠] 訊息（-d2 以上用執行緒的名稱）
-      debug: (lv, msg) => { if (S.debugging >= lv) S.out(now, `NSE: [${S.debugging >= 2 ? th.info : th.id} ${H.ip}:${P.number}] ${msg}`); },
+      debug: (lv, msg) => { if (S.debugging >= lv) S.out(now, `NSE: [${S.debugging >= 2 ? th.info : th.id}${H ? ' ' + H.ip + (P ? ':' + P.number : '') : ''}] ${msg}`); },
+      // stdnse.get_script_args（--script-args）
+      arg: (name) => argValue(S.args, name.includes('.') ? name : `${th.id}.${name}`),
     };
     return A;
   }
 
-  // ── 每個 runlevel ──
-  const ids = VERSION_SCRIPTS;
-  const rl = runlevels(ids), nrl = Math.max(...Object.values(rl));
-  const hosts = S.hosts;
-  if (hosts.length > 1) { if (S.verbose >= 1 || S.debugging > 0) S.out(now, `NSE: Script scanning ${hosts.length} hosts.`); }
-  else if (hosts.length === 1 && (S.verbose >= 1 || S.debugging > 0)) S.out(now, `NSE: Script scanning ${hosts[0].ip}.`);
+  // ── 每個 runlevel（nse_main.lua 的 main：Pre-scanning、Script scanning、Post-scanning） ──
+  const chosen = S.scripts || VERSION_SCRIPTS.map((id) => ({ id, forced: false, named: false }));
+  const phase = S.phase || 'scan';
+  const rl = runlevelsOf(chosen.map((x) => x.id)), nrl = chosen.length ? Math.max(...Object.values(rl)) : 0;
+  const hosts = S.hosts || [];
+  const vb = S.verbose >= 1 || S.debugging > 0;
+  if (phase === 'pre') { if (vb) S.out(now, 'NSE: Script Pre-scanning.'); }
+  else if (phase === 'post') { if (vb) S.out(now, 'NSE: Script Post-scanning.'); }
+  else if (hosts.length > 1) { if (vb) S.out(now, `NSE: Script scanning ${hosts.length} hosts.`); }
+  else if (hosts.length === 1 && vb) S.out(now, `NSE: Script scanning ${hosts[0].ip}.`);
   // tostring(coroutine)：「thread: 0x55…」（堆積上的位址）
   const hex = () => '55' + Array.from({ length: 10 }, () => Math.floor(rnd() * 16).toString(16)).join('');
   for (let level = 1; level <= nrl; level++) {
     if (S.verbose >= 2 || S.debugging > 0) S.out(now, `NSE: Starting runlevel ${level} (of ${nrl}) scan.`);
     S.begin(now);
     now += 0.0004; // 建立執行緒（Lua）
-    // 每台主機、每個埠（open、open|filtered、unfiltered）、這個 runlevel 的每個腳本一個執行緒；埠的資料是建立的時候複製的一份（tcopy）
+    // Script:new_thread：這一種規則的函式腳本有才建；SCAN 是每台主機先 hostrule、再每個埠（open、open|filtered、unfiltered）的 portrule；埠的資料是建立的時候複製的一份（tcopy）
+    const lv = chosen.filter((x) => rl[x.id] === level);
     const list = [];
-    for (const H of hosts) {
-      for (const real of H.ports) {
-        for (const id of ids.filter((x) => rl[x] === level && SCRIPTS[x])) {
-          const sd = real.sd;
-          const ver = { name: sd.name, dtype: sd.method, conf: sd.conf, tunnel: sd.tunnel, product: sd.product, version: sd.version, extrainfo: sd.extrainfo, hostname: sd.hostname,
-            ostype: sd.ostype, devicetype: sd.devicetype, cpe: [...(sd.cpe || [])], fp: sd.fp };
-          const P = { number: real.number, protocol: real.protocol, state: real.state, ver, real, scripts: real.scripts };
-          list.push({ id, host: H, port: P, info: `${id} M:${hex()}`, gen: null, closed: false });
+    const mk = (sc, type, H, P) => ({ id: sc.id, sc, type, host: H || null, port: P || null, info: `${sc.id} M:${hex()}`, gen: null, closed: false });
+    if (phase !== 'scan') {
+      const fn = phase === 'pre' ? 'prerule' : 'postrule';
+      for (const sc of lv) {
+        if (SCRIPTS[sc.id] && SCRIPTS[sc.id][fn]) list.push(mk(sc, fn));
+        else if (!SCRIPTS[sc.id] && fn === 'prerule' && MISSING_PRE[sc.id] && MISSING_PRE[sc.id](S)) (S.missing ||= []).push({ id: sc.id });
+      }
+    } else {
+      for (const H of hosts) {
+        H.scripts ||= [];
+        for (const sc of lv) {
+          if (SCRIPTS[sc.id] && SCRIPTS[sc.id].hostrule) list.push(mk(sc, 'hostrule', H));
+          else if (!SCRIPTS[sc.id] && MISSING_HOST[sc.id] && MISSING_HOST[sc.id](H, S)) (S.missing ||= []).push({ id: sc.id, ip: H.ip });
+        }
+        for (const real of H.ports) {
+          for (const sc of lv) {
+            const sd = real.sd;
+            const ver = { name: sd.name, dtype: sd.method, conf: sd.conf, tunnel: sd.tunnel, product: sd.product, version: sd.version, extrainfo: sd.extrainfo, hostname: sd.hostname,
+              ostype: sd.ostype, devicetype: sd.devicetype, cpe: [...(sd.cpe || [])], fp: sd.fp };
+            const P = { number: real.number, protocol: real.protocol, state: real.state, ver, real, scripts: real.scripts };
+            if (SCRIPTS[sc.id] && SCRIPTS[sc.id].rule) list.push(mk(sc, 'portrule', H, P));
+            // 遊戲裡沒有做的腳本：規則對得上就記下來（印提示，不假裝跑過）
+            else if (!SCRIPTS[sc.id] && MISSING_PORT[sc.id] && MISSING_PORT[sc.id](H, P, S)) (S.missing ||= []).push({ id: sc.id, ip: H.ip, port: `${P.number}/${P.protocol}` });
+          }
         }
       }
     }
     total = Math.max(1, list.length);
-    for (const th of list) { threads.add(th); th.host.live = (th.host.live || 0) + 1; }
+    for (const th of list) { threads.add(th); if (th.host) th.host.live = (th.host.live || 0) + 1; }
     for (const th of list) at(now, () => resume(th, undefined));
     // 這個 runlevel 的執行緒都結束了就換下一個（還在排隊的逾時不用等）
     while (Q.length && threads.size) {

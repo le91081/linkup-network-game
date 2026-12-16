@@ -18,7 +18,8 @@ import { dnsPayload } from '../engine/pcap.js';
 import { svDb, serviceScan, deduction, fullVersion, serviceName, fpForXml, serviceInfo, PS as SVPS } from './nmap-sv.js';
 import { NSP } from '../engine/nmapprobes.js';
 import { gameNet } from './nmap-svnet.js';
-import { nseScan, VERSION_SCRIPTS, NSE_SCRIPTS_DIR } from './nmap-nse.js';
+import { nseScan, unknownScripts, scriptStr, scriptLines, protectXml } from './nmap-nse.js';
+import { chooseScripts, parseArgs, prettyArgs } from './nse-select.js';
 
 // nmap-service-probes（engine/nmapprobes.js）：第一次 -sV 的時候才編譯規則
 let SVDB = null;
@@ -690,8 +691,12 @@ function parseOptions(argv, io) {
     if (x.c === 0) {
       let l;
       switch (name) {
-        case 'script': o.script = true; o.scriptArg = arg; break;
-        case 'script-args': case 'script-args-file': case 'script-trace': case 'script-updatedb': break;
+        // NmapOps::chooseScripts：逗號切開，--script 給幾次都接在一起
+        case 'script': o.script = true; (o.scriptRules ||= []).push(...arg.split(',')); break;
+        case 'script-args': o.scriptArgs = arg; break;
+        case 'script-args-file': o.scriptArgsFile = arg; break;
+        case 'script-trace': o.scriptTrace = true; break;
+        case 'script-updatedb': o.scriptUpdatedb = true; break;
         case 'script-help': unsup('--script-help（NSE 腳本）'); break;
         case 'script-timeout': { const d = tval2secs(arg); if (d < 0 || d > 2147483647) fatal('Bogus --script-timeout argument specified'); dl.scriptTimeout = d; break; }
         case 'max-os-tries': l = atoi(arg); if (l < 1 || l > 50) fatal('Bogus --max-os-tries argument specified, must be between 1 and 50 (inclusive)'); o.maxOsTries = l; break;
@@ -1236,7 +1241,12 @@ export async function nmapRun(argv, ctx) {
     if (o.idlescan) o.unsup.push('-sI（idle 掃描）');
     if (o.sctpinit || o.sctpcookie) o.unsup.push('-sY / -sZ（SCTP）');
     if (o.bouncescan) o.unsup.push('-b（FTP bounce）');
-    if (o.script) o.unsup.push('-sC / --script（NSE 腳本）');
+    // 選到的腳本裡，遊戲裡沒有、也判斷不了會不會對到服務的（--script 指名、vuln、brute、discovery 類的大部分）
+    if (o.script || o.servicescan) {
+      const ch = chooseScripts(o.scriptRules || [], { dflt: o.script, version: o.servicescan });
+      const u = ch.error ? [] : unknownScripts(ch.scripts.map((x) => x.id));
+      if (u.length) o.unsup.push(`NSE 腳本 ${u.slice(0, 6).join('、')}${u.length > 6 ? ` 等 ${u.length} 個` : ''}（default、version 類的都有）`);
+    }
     if (dl.decoys) o.unsup.push('-D（誘餌）');
     if (o.spoofsource) o.unsup.push('-S（假的來源位址）');
     if (o.fragscan) o.unsup.push('-f / --mtu（切成小片段）');
@@ -1490,13 +1500,46 @@ async function scanAll(A) {
     deadline: (h) => (o.hostTimeout && h.toRun ? h.toStart + (o.hostTimeout + 1 - (h.toUsed || 0)) / 1000 : Infinity),
   };
 
-  // open_nse：-sV 載入 script.db 裡 version 類的腳本（Lua 5.4、nselib 與 46 個腳本要一點時間）
-  if (o.servicescan) {
+  // open_nse（nse_main.lua 的主程式）：-sV 是 o.scriptversion（規則多一條 version）；-sC、--script、-A 是 o.script（沒給規則就是 default）；
+  // --script-updatedb 重新產生 script.db。錯誤是 fatal：Lua 的錯誤訊息與 traceback，最後 QUITTING!
+  let nse = null;
+  if (o.servicescan || o.script || o.scriptUpdatedb) {
+    const MAIN = '/usr/bin/../share/nmap/nse_main.lua';
+    const luaFail = (msg, frames) => fatal(`NSE: failed to initialize the script engine:\n${msg}\nstack traceback:\n${[...frames, '[C]: in ?'].map((f) => '\t' + f).join('\n')}\n`);
     if (o.debugging >= 1) out('NSE: Using Lua 5.4.');
-    if (o.debugging >= 2) for (const id of VERSION_SCRIPTS) out(`NSE: Script ${id}.nse was selected by category.`);
-    if (o.verbose >= 1 || o.debugging > 0) out(`NSE: Loaded ${VERSION_SCRIPTS.length} scripts for scanning.`);
-    if (o.debugging >= 2) for (const id of VERSION_SCRIPTS) out(`NSE: Loaded '${NSE_SCRIPTS_DIR}${id}.nse'.`);
-    now += 0.15 + Math.random() * 0.05;
+    // nmap.registry.args：--script-args-file 的內容（去掉結尾的逗號）與 --script-args 用逗號接起來
+    const parts = [];
+    if (o.scriptArgsFile != null) {
+      const f = ctx.readFile(o.scriptArgsFile);
+      if (f.text == null) luaFail(`${f.errno === 'EISDIR' ? o.scriptArgsFile : 'nil'} is not a file`, ["[C]: in function 'assert'", `${MAIN}:1251: in main chunk`]);
+      if (o.debugging >= 1) out(`NSE: Loading script-args from file \`${o.scriptArgsFile}'`);
+      parts.push(f.text.replace(/,*$/, ''));
+    }
+    if (o.scriptArgs != null) { if (o.debugging >= 1) out(`NSE: Arguments from CLI: ${o.scriptArgs}`); parts.push(o.scriptArgs); }
+    if (A.dl.scriptTimeout > 0 && o.debugging >= 1) out(`NSE: Set script-timeout as: ${A.dl.scriptTimeout} seconds`);
+    let args = null;
+    const joined = parts.join(',');
+    if (joined.length) {
+      if (o.debugging >= 1) out(`NSE: Arguments parsed: ${joined}`);
+      args = parseArgs(joined);
+      if (!args) { out(`NSE: args = ${joined}`); luaFail(`${MAIN}:1294: arguments did not parse!`, ["[C]: in function 'error'", `${MAIN}:1294: in main chunk`]); }
+      if (o.debugging >= 2) { const rank = {}; out('NSE: ' + prettyArgs(args, (ks) => [...ks].sort((a, b) => (rank[a] ??= Math.random()) - (rank[b] ??= Math.random())))); }
+    }
+    // script.db：重新產生要讀每一個腳本（root 才寫得進 /usr/share/nmap/scripts）
+    if (o.scriptUpdatedb) {
+      out('NSE: Updating rule database.');
+      now += 1.6 + Math.random() * 0.4;
+      if (!ctx.root) luaFail(`${MAIN}:1359: Could not save script.db: /usr/bin/../share/nmap/scripts/script.db: Permission denied`, ["[C]: in function 'error'", `${MAIN}:1359: in main chunk`]);
+      out('NSE: Script Database updated successfully.');
+    }
+    const ch = chooseScripts(o.scriptRules || [], { dflt: o.script, version: o.servicescan });
+    if (o.debugging >= 2) for (const l of ch.debug) out('NSE: ' + l);
+    if (ch.error) luaFail(`${MAIN}:${ch.error.line}: ${ch.error.msg}`, ["[C]: in function 'error'", `${MAIN}:${ch.error.line}: in local 'get_chosen_scripts'`, `${MAIN}:1364: in main chunk`]);
+    if (o.verbose >= 1 || o.debugging > 0) out(`NSE: Loaded ${ch.scripts.length} scripts for scanning.`);
+    if (o.debugging >= 2) for (const x of ch.scripts) out(`NSE: Loaded '${x.filename}'.`);
+    // Lua 5.4、nselib 與每個腳本編譯一次
+    now += 0.1 + ch.scripts.length * 0.0025 + Math.random() * 0.05;
+    nse = { scripts: ch.scripts, args };
   }
 
   // ── 目標（HostGroupState / TargetGroup） ──
@@ -2108,6 +2151,8 @@ async function scanAll(A) {
       if (p.reason && p.reason.from != null) X.attr('reason_ip', ipStr(p.reason.from));
       X.closeEmpty();
       if (has) xmlService(sd);
+      // 這個埠的腳本結果（-sC / --script 才印；-sV 的 version 腳本只拿來補版本）
+      if (o.script) for (const r of p.scripts || []) { xmlScript(r); const l = scriptLines(r); if (l != null) rows.push({ full: l }); }
       X.end(); X.nl();
     });
     if (states.length === 1 && count[states[0]] > 0) mach(`\tIgnored State: ${states[0]} (${count[states[0]]})`);
@@ -2288,8 +2333,9 @@ async function scanAll(A) {
     // processResults
     for (const s of run) s.p.sd = deduction(s, S, tableName);
   };
-  // ── NSE 的 SCRIPT_SCAN（ui/nmap-nse.js）：-sV 的 version 腳本 ──
-  const scriptScan = async (group) => {
+  // ── NSE（ui/nmap-nse.js）：SCRIPT_PRE_SCAN、每組主機的 SCRIPT_SCAN、SCRIPT_POST_SCAN ──
+  const nseMissing = [];
+  const scriptScan = async (group, phase = 'scan') => {
     const order = { tcp: 0, udp: 1, sctp: 2 };
     const hosts = [];
     for (const h of group) {
@@ -2303,11 +2349,12 @@ async function scanAll(A) {
           ports.push({ number: p.port, protocol: p.proto, state: p.state, sd: p.sd, scripts: p.scripts, setState: (s2) => { p.state = s2; p.reason = { id: 'script-set' }; } });
         }
       }
-      hosts.push({ h, ip: h.ipS, targetname: h.typed || '', name: h.rdns || '', toSec: h.to.timeout / 1e6, registry: {}, ports, live: 0, iface: h.ifname, src: fmtIp(h.src >>> 0) });
+      hosts.push({ h, ip: h.ipS, targetname: h.typed || '', name: h.rdns || '', toSec: h.to.timeout / 1e6, registry: {}, ports, live: 0, iface: h.ifname, src: fmtIp(h.src >>> 0), scripts: (h.hostScripts ||= []) });
     }
     let sp = null;
     const S = {
-      net: gameNet(st, devId, ctx.msAt), start: now, intensity: o.versionIntensity, verbose: o.verbose, debugging: o.debugging, hosts,
+      net: gameNet(st, devId, ctx.msAt), start: now, intensity: o.versionIntensity, verbose: o.verbose, debugging: o.debugging, hosts, phase,
+      scripts: nse.scripts, args: nse.args,
       // nmap.is_privileged（--privileged 也算）；真的不是 root 綁不到保留埠（nsock 的 NSOCK ERROR 一定印）
       privileged: !!o.root, realRoot: !!ctx.root,
       nsockErr: (t, fn, msg) => err(`NSOCK ERROR [${(Math.floor((t - T0) * 1000 + 1e-6) / 1000).toFixed(4)}s] ${fn}(): ${msg}`),
@@ -2323,14 +2370,57 @@ async function scanAll(A) {
       progress: (pd, t) => sp.maybe(t, pd),
       finish: (t) => sp.end(t, null),
       epoch: (t) => ctx.msAt(t) / 1000,
-      // NSE 的 nsock：--script-trace（--packet-trace 也算）或 -d2 以上
+      // NSE 的 nsock：--packet-trace 或 -d2 以上；腳本的 socket（NSE: TCP … | …）：--script-trace 或 --packet-trace
       nsock: o.packetTrace || o.debugging >= 2 ? nsockLine : null,
+      scriptTrace: !!(o.packetTrace || o.scriptTrace),
       timedOut: (H, t) => timedOutAt(H.h, t),
       hostStart: (H, t) => clk.start(H.h, t),
       hostDone: (H, t) => clk.stop(H.h, t),
     };
     const r = await drive(nseScan(S));
     now = Math.max(now, r.end);
+    if (S.missing) nseMissing.push(...S.missing);
+    return S.results || [];
+  };
+  // ScriptResult::write_xml：<script id output>，有表格的話裡面是 <table key> / <elem key>（format_xml）。
+  // stdnse.output_table（Map）照放進去的順序；一般的 Lua table（物件）照 pairs 的雜湊順序（這次執行固定一個）
+  const luaRank = {}, luaOrder = (ks) => [...ks].sort((a, b) => (luaRank[a] ??= Math.random()) - (luaRank[b] ??= Math.random()));
+  const xmlScript = (r) => {
+    X.open('script'); X.attr('id', r.id); X.attr('output', protectXml(scriptStr(r)));
+    if (r.tab == null) { X.closeEmpty(); return; }
+    X.closeStart();
+    const elem = (v, k) => {
+      const tbl = v != null && typeof v === 'object';
+      X.open(tbl ? 'table' : 'elem'); if (k != null) X.attr('key', protectXml(String(k))); X.closeStart();
+      if (tbl) X.nl();
+      fmt(v);
+      X.end(); X.nl();
+    };
+    const fmt = (v) => {
+      if (v == null || typeof v !== 'object') X.raw(xmlEsc(protectXml(String(v))));
+      else if (Array.isArray(v)) v.forEach((x) => elem(x));
+      else if (v instanceof Map) for (const [k, x] of v) elem(x, k);
+      else for (const k of luaOrder(Object.keys(v).filter((k) => v[k] != null))) elem(v[k], k);
+    };
+    fmt(r.tab);
+    X.end();
+  };
+  // printscriptresults：Pre-scan / Post-scan script results（XML 是 <prescript> / <postscript>）
+  const scriptResultsOut = (list, kind) => {
+    if (!list.length) return;
+    X.start(kind === 'pre' ? 'prescript' : 'postscript');
+    plain(kind === 'pre' ? 'Pre-scan script results:' : 'Post-scan script results:');
+    for (const r of list) { xmlScript(r); const l = scriptLines(r); if (l != null) plain(l); }
+    X.end();
+  };
+  // printhostscriptresults：hostrule 腳本的結果
+  const hostScriptOut = (h) => {
+    const list = h.hostScripts || [];
+    if (!list.length) return;
+    X.start('hostscript');
+    plain('\nHost script results:');
+    for (const r of list) { xmlScript(r); const l = scriptLines(r); if (l != null) plain(l); }
+    X.end();
   };
 
   // ── OS 偵測（OSScan::os_scan；src/ui/nmap-os.js） ──
@@ -2472,6 +2562,9 @@ async function scanAll(A) {
     version: NMAP_VERSION, platform: 'x86_64-pc-linux-gnu', scanDelay: o.scanDelay, level: o.level, udpscan: !!o.udpscan,
   });
 
+  // ── NSE 的 Pre-scanning（-sC / --script） ──
+  if (o.script) scriptResultsOut(await scriptScan([], 'pre'), 'pre');
+
   // ── 主迴圈（nmap_main） ──
   const ideal = (scanned) => {
     let g = 16;
@@ -2508,8 +2601,8 @@ async function scanAll(A) {
     }
     if (o.osscan) await osScanGroup(group);
     if (o.traceroute) await traceGroup(group);
-    // -sV 也會跑 NSE 的 version 腳本（o.scriptversion）
-    if (o.servicescan) await scriptScan(group);
+    // -sC / --script，或 -sV 的 version 腳本（o.scriptversion）
+    if (o.servicescan || o.script) await scriptScan(group);
     for (const h of group) {
       if (h.timedOutScan) {
         X.open('host'); X.attr('starttime', hostSec(h.t0)); X.attr('endtime', hostSec(h.t1)); X.attr('timedout', 'true'); X.closeStart();
@@ -2526,6 +2619,7 @@ async function scanAll(A) {
       macInfo(h);
       if (h.os) osOut(h);
       svcInfoOut(h);
+      if (o.script) hostScriptOut(h);
       if (o.traceroute) traceOut(h);
       printTimes(h);
       LG.lw(LOG_PLAIN | LOG_MACHINE, '\n');
@@ -2535,12 +2629,16 @@ async function scanAll(A) {
     ipsScanned += group.length;
   }
 
+  // ── NSE 的 Post-scanning ──
+  if (o.script) scriptResultsOut(await scriptScan([], 'post'), 'post');
+
   // ── printdatafilepaths、printfinaloutput ──
   const files = [...used].sort();
   if (files.length && o.verbose && !o.debugging) plain('Read data files from: /usr/bin/../share/nmap');
   else if (files.length && o.debugging) plain(`Read from /usr/bin/../share/nmap: ${files.join(' ')}.`);
   else if (!files.length && o.debugging) plain('No data files read.');
-  if (!anyTarget || ipsScanned === 0) error('WARNING: No targets were specified, so 0 hosts scanned.');
+  // printfinaloutput：--script-updatedb 的話不警告
+  if ((!anyTarget || ipsScanned === 0) && !o.scriptUpdatedb) error('WARNING: No targets were specified, so 0 hosts scanned.');
   else if (ipsScanned === 1 && hostsUp === 0 && !o.listscan && o.pingtype !== PG.NONE) out('Note: Host seems down. If it is really up, but blocking our ping probes, try -Pn');
   else if (hostsUp) {
     if (o.osscan && o.servicescan) plain('OS and Service detection performed. Please report any incorrect results at https://nmap.org/submit/ .');
@@ -2556,6 +2654,12 @@ async function scanAll(A) {
   LG.lw(LOG_NORMAL | LOG_MACHINE, `# Nmap done at ${ctx.strftime('%a %b %e %H:%M:%S %Y', ctx.msAt(now))} -- ${summary}\n`);
   X.end(); X.nl();
   LG.flush();
+  // 選到了、遊戲裡卻還沒有做的腳本，對到了某台主機或某個埠：沒有假裝跑過，說明一下
+  if (nseMissing.length) {
+    const by = new Map();
+    for (const m of nseMissing) { if (!by.has(m.id)) by.set(m.id, []); const w = m.ip ? m.ip + (m.port ? ':' + m.port : '') : ''; if (w && !by.get(m.id).includes(w)) by.get(m.id).push(w); }
+    ctx.hint(`這個模擬的 nmap 還沒有做這些 NSE 腳本，對得上的主機或埠沒有跑：${[...by].map(([id, w]) => (w.length ? `${id}（${w.slice(0, 3).join('、')}${w.length > 3 ? '…' : ''}）` : id)).join('、')}`);
+  }
   if (now > (st().clock || 0)) await ctx.sleepUntil(now);
   return 0;
 }

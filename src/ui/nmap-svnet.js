@@ -271,7 +271,8 @@ export function gameNet(st, devId, msAt) {
   net.send = (iod, data, t) => { cur = t; return iod.svc.proto === 'udp' ? udp.send(iod, data, t) : send(iod, data, t); };
   net.connect = (iod, t, ssl, tmo) => { cur = t; return iod.svc.proto === 'udp' ? udp.connect(iod, t, ssl) : conn(iod, t, ssl, tmo); };
   net.close = (iod, t, rst) => (iod.svc.proto === 'udp' ? udp.close(iod, t) : close(iod, t, rst));
-  net.local = (iod) => (iod.svc.proto === 'udp' ? udp.local(iod) : 0);
+  // 本機的埠：UDP 是 socket 綁的，TCP 是連線的來源埠（NAT 之前的）
+  net.local = (iod) => (iod.svc.proto === 'udp' ? udp.local(iod) : iod.c && iod.c.w ? iod.c.w.sport : 0);
   return net;
 }
 
