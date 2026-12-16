@@ -17380,5 +17380,54 @@ console.log('\nLinux 的 IPv4 路徑 MTU：ping 與 UDP 預設 IP_PMTUDISC_WANT�
   if (ev.filter((r) => r.log.some((l) => /需要分段/.test(l.text))).length >= 2 && !Object.keys(t.dyn.pmtu4 || {}).length) console.log('  ✔ 關卡目標的檢查不會留下路徑 MTU 的快取（照收斂之後的樣子判斷）');
   else fail('關卡目標的檢查留下了路徑 MTU 的快取：' + JSON.stringify(t.dyn.pmtu4));
 }
+console.log('\nnmap -sV 認得各家設備的管理服務：FortiGate（FortiSSH、遮掉的 Server 標頭）、MikroTik RouterOS 7、IOS-XE（C9800、業者的路由器、NETCONF）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { srvAt } = await import('../src/ui/nmap-srv.js');
+  const { NSP } = await import('../src/engine/nmapprobes.js');
+  const { pcre } = await import('../src/engine/pcre.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const run = async (lv, from, line) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s);
+    const out = [];
+    const words = line.split(' ').filter(Boolean);
+    await nmapRun(['nmap', ...words], {
+      root: true, env: {}, user: 'user', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: () => {},
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: () => '2026-01-05 09:00 CST',
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'No such file or directory (2)' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const mt = await run('l169', 'pos', '-sV -p 22,23,80,443 203.0.113.77');
+  ok(has(mt, /^22\/tcp  open  ssh      MikroTik RouterOS sshd \(protocol 2\.0\)$/) && has(mt, /^23\/tcp  open  telnet$/) && has(mt, /^80\/tcp  open  http     MikroTik router config httpd$/)
+    && has(mt, /^443\/tcp open  ssl\/http MikroTik router config httpd$/) && has(mt, /^SF:.*MikroTik\\x20v7\\\.16\\x20\\\(stable\\\)\\r\\nLogi/) && has(mt, /^Service Info: OSs: Linux, RouterOS; Device: router; CPE: cpe:\/o:mikrotik:routeros$/),
+  'MikroTik hEX：SSH 是 ROSSSH、WebFig 的標題配到 nmap 的規則；Telnet 只認得出 telnet（版本那一行與 Login: 在指紋裡）');
+  const fg = await run('l09', 'pc-1', '-sV -p 22,23,80 192.168.1.1');
+  ok(has(fg, /^22\/tcp open  ssh +(FortiSSH )?\(protocol 2\.0\)$/) && has(fg, /^23\/tcp open  telnet$/) && has(fg, /^80\/tcp open  http +Fortinet security device httpd$/) && has(fg, /^SF:.*Firewall\\x20login:\\x20/),
+    `FortiGate 的管理服務：SSH 的識別字串是亂數（${(fg.find((l) => /^22\//.test(l)) || '').replace(/ +/g, ' ')}）、HTTP 轉到 HTTPS，Server 標頭遮成 xxxxxxxx-xxxxx`);
+  const vpn = await run('l21', 'nb', '-Pn -sV -p 10443 203.0.113.18');
+  ok(has(vpn, /^10443\/tcp open  ssl\/http Fortinet security device httpd$/), 'SSL-VPN 的 10443：TLS 裡面是同一個 FortiOS 的網頁伺服器');
+  const wlc = await run('l98', 'pc1', '-sV -p 22,23,80,443 10.10.10.5'), nc = await run('l111', 'auto', '-sV -p 830 10.20.0.1');
+  ok(has(wlc, /^22\/tcp  open  ssh      Cisco SSH 1\.25 \(protocol 2\.0\)$/) && has(wlc, /^23\/tcp  open  telnet   Cisco router telnetd$/) && has(wlc, /^443\/tcp open  ssl\/http Cisco IOS http config$/)
+    && has(nc, /^830\/tcp open  ssh     Cisco SSH 1\.25 \(protocol 2\.0\)$/), 'C9800（IOS-XE 17）與 NETCONF 的 830：同一個 Cisco SSH 伺服器');
+  // FortiOS 的 SSH 識別字串：每一條連線都不一樣；nmap 的 FortiSSH 規則只認得一部分，其他的只印 protocol 2.0
+  const L = LEVELS.find((l) => l.id === 'l09'), s = L.setup(); L.solve(s);
+  const rules = NSP.probes.find((p) => p.name === 'NULL').matches.filter((m) => m.svc === 'ssh').map((m) => ({ m, rx: pcre(m.re, m.flags) }));
+  const ids = [], kinds = new Set();
+  for (let k = 0; k < 400; k++) {
+    const b = srvAt(s, 'fw', parseIp('192.168.1.1'), 22, { now: () => 1e12 + k * 37 }).app().open()[0].d;
+    ids.push(b); const hit = rules.find((r) => r.rx.exec(b)); kinds.add(hit ? (hit.m.soft ? 'soft' : hit.m.p) : 'none');
+  }
+  ok(ids.every((b) => /^SSH-2\.0-[A-Za-z0-9][A-Za-z0-9_-]{4,12}[A-Za-z0-9]\r\n$/.test(b)) && new Set(ids).size > 390 && kinds.has('FortiSSH') && kinds.has('soft') && kinds.size === 2,
+    'FortiOS 的 SSH 識別字串：6–14 個英文字母、數字（中間可能有 _ -），每次不一樣；nmap 有的認成 FortiSSH、有的只認得是 SSH');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

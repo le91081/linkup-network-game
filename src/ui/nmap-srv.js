@@ -10,6 +10,7 @@ import { daemonOf } from '../engine/procs.js';
 import { dockerDeliver, imageBase } from '../engine/docker.js';
 import { httpReply, containerReply, serverSoft, httpDate } from './term-curl.js';
 import { isIos } from '../engine/ios.js';
+import { CATALOG } from '../engine/model.js';
 import { vtyMode } from '../engine/remote.js';
 import { certOf } from '../engine/web.js';
 import { hash } from '../engine/sim/core.js';
@@ -717,6 +718,59 @@ function iosHttp(o) {
   }, () => `HTTP/1.1 400 Bad Request${CRLF}Date: ${httpDate(o.now())}${CRLF}Server: cisco-IOS${CRLF}Accept-Ranges: none${CRLF}${CRLF}400 Bad Request${CRLF}`);
 }
 
+/**
+ * 跑 IOS / IOS-XE 的設備：可以設定的 IOS 路由器與交換器、業者鎖住的 Cisco 路由器（一樣是 IOS-XE，只是玩家進不去）、C9800（IOS-XE 17）。
+ * UCS 的 FI（UCS Manager）與 ACI 的交換器不是
+ */
+const iosLike = (d) => isIos(d) || (CATALOG[d.model].vendor === 'Cisco' && !CATALOG[d.model].ucsfi && !CATALOG[d.model].aci && (d.kind === 'wlc' || (d.locked && ['router', 'mswitch', 'l3switch'].includes(d.kind))));
+
+// ───────────────────────── FortiGate（FortiOS 7） ─────────────────────────
+/**
+ * FortiOS 的 SSH 伺服器不是 OpenSSH：識別字串是一串亂數（英文字母、數字，7.4 起也有 _ 與 -），每一條連線都不一樣 ——
+ * nmap 的 FortiSSH 規則（nmap-service-probes 3766、3768）只認得 5–15 個字、大小寫與數字交錯的那一些
+ */
+const FGT_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+function fortiSshId(seed) {
+  const n = 6 + (hash('len' + seed) % 9), raw = noiseBytes('fssh' + seed, n, 0, 63);
+  let s = '';
+  for (let i = 0; i < n; i++) { const k = raw.charCodeAt(i); s += FGT_ALPHA[(i === 0 || i === n - 1) && k >= 62 ? k - 10 : k]; } // 頭尾不是 _ -
+  return s;
+}
+/** FortiOS 的管理網頁與 SSL-VPN：Server 標頭照 http-obfuscate 的預設遮成 xxxxxxxx-xxxxx；HTTP 的管理頁面轉到 HTTPS（admin-https-redirect） */
+const FGT_SERVER = 'xxxxxxxx-xxxxx';
+function fortiHttp(o) {
+  const hdr = (status, extra) => head(status, [['Date', httpDate(o.now())], ['Server', FGT_SERVER], ...extra]);
+  return httpSrv((q) => {
+    if (!o.https) return { text: hdr('HTTP/1.1 301 Moved Permanently', [['Location', `https://${o.ip}/`], ['Content-Length', '0'], ['Connection', 'close']]), close: true };
+    const to = o.vpn ? '/remote/login' : '/login', body = `<html><script type="text/javascript">\nif (window!=top) top.location=window.location;top.location="${to}";\n</script></html>\n`;
+    if (q.method !== 'GET' && q.method !== 'HEAD') return { text: hdr('HTTP/1.1 405 Method Not Allowed', [['Content-Length', '0'], ['Connection', 'close']]), close: true };
+    return { text: hdr('HTTP/1.1 200 OK', [['Last-Modified', httpDate(o.boot)], ['ETag', `"${(hash(to + o.seed) >>> 0).toString(16).slice(0, 3)}_${body.length.toString(16)}_${(o.boot / 1000 >>> 0).toString(16)}"`], ['Accept-Ranges', 'bytes'], ['Content-Length', String(body.length)], ['Content-Type', 'text/html']]) + (q.method === 'HEAD' ? '' : body) };
+  }, () => hdr('HTTP/1.1 400 Bad Request', [['Content-Length', '0'], ['Connection', 'close']]));
+}
+/**
+ * FortiOS 的 Telnet（管理介面要在 allowaccess 開 telnet）：協商（WILL ECHO、WILL SGA、DO NAWS）與「主機名稱 login: 」一起送 ——
+ * 協商的位元組沒有找到來源（見 docs/limits.md）；nmap 只認得出是 telnet（soft match），會印指紋
+ */
+function fortiTelnet(d) {
+  return { open: () => [ev(`\xff\xfb\x01\xff\xfb\x03\xff\xfd\x1f\r\n${d.name.replace(/\s+/g, '-')} login: `, work(0.003))], data: () => [] };
+}
+
+// ───────────────────────── MikroTik RouterOS 7 ─────────────────────────
+const ROS_VER = '7.16';
+/** RouterOS 的 Telnet：問終端機的種類與視窗大小，先印一行有 MikroTik 的版本，再問 Login:（Nessus 30213 的判斷：banner 裡有 MikroTik、等 ogin:） */
+function rosTelnet() {
+  return { open: () => [ev('\xff\xfd\x18\xff\xfd\x1f', work(0.002)), ev(`MikroTik v${ROS_VER} (stable)\r\nLogin: `, 0.004)], data: () => [] };
+}
+/** RouterOS 的 www 服務（WebFig）：HTTP/1.0、每個要求回完就關 */
+function rosHttp(o) {
+  const page = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">\n<html>\n<head>\n<title>RouterOS router configuration page</title>\n<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />\n<link rel="stylesheet" type="text/css" href="/webfig/main.css" />\n<script type="text/javascript" src="/webfig/engine.js"></script>\n</head>\n<body onload="startup()">\n<noscript>JavaScript is required to use WebFig.</noscript>\n</body>\n</html>\n`;
+  const hdr = (status, len) => head(status, [['Connection', 'close'], ['Content-Length', String(len)], ['Content-Type', 'text/html'], ['Date', httpDate(o.now())], ['Expires', '0']]);
+  return httpSrv((q) => {
+    if (q.uri !== '/' && q.uri !== '/index.html') { const b = '<html><head><title>Error 404: Not Found</title></head><body><h1>Error 404: Not Found</h1></body></html>\n'; return { text: hdr('HTTP/1.0 404 Not Found', b.length) + b, close: true }; }
+    return { text: hdr('HTTP/1.0 200 OK', page.length) + (q.method === 'HEAD' ? '' : page), close: true };
+  }, () => { const b = '<html><head><title>Error 400: Bad Request</title></head><body><h1>Error 400: Bad Request</h1></body></html>\n'; return hdr('HTTP/1.0 400 Bad Request', b.length) + b; });
+}
+
 // ───────────────────────── 哪一個程式在聽 ─────────────────────────
 const webX = (d) => { const w = d.web || {}; return { kind: 'web', server: w.server, title: w.title || d.name, name: d.name, status: w.status, redirect: w.redirect, hsts: !!w.cert }; };
 /** 自簽或安裝的憑證在線路上大約多大（DER：主旨、簽發者、SAN、2048 位元的 RSA 公鑰與簽章） */
@@ -745,14 +799,30 @@ export function srvAt(state, respId, dst, port, env) {
     if (port === 22) return plain('sshd', () => sshSrv('SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.13'));
     return plain('unknown', silent);
   }
-  // Cisco IOS 的管理服務
-  if (d.mgmt && isIos(d) && [22, 23, 80, 443].includes(port)) {
-    if (port === 22) return plain('ios-ssh', () => sshSrv('SSH-2.0-Cisco-1.25', { badLine: 'Protocol mismatch.\n' }));
+  // Cisco IOS / IOS-XE 的管理服務（NETCONF 的 830 是同一個 SSH 伺服器）
+  if (d.mgmt && iosLike(d) && [22, 23, 80, 443, 830].includes(port)) {
+    if (port === 22 || port === 830) return plain('ios-ssh', () => sshSrv('SSH-2.0-Cisco-1.25', { badLine: 'Protocol mismatch.\n' }));
     if (port === 23) return plain('ios-telnet', () => iosTelnet(d));
     if (port === 80) return plain('ios-http', () => iosHttp({ now }));
     return tls('ios-http', { lib: 'cisco', certLen: certLen(certOf(d, ip)), min: 0x0301, tickets: 0 }, () => iosHttp({ now }));
   }
-  if (d.mgmt && d.kind !== 'host' && d.kind !== 'server') return plain('device', silent); // 其他廠牌的設備：(c3) 再補
+  // FortiGate：管理服務（SSH、Telnet、HTTP、HTTPS）與 SSL-VPN 的埠
+  if (d.kind === 'firewall' && CATALOG[d.model].vendor === 'Fortinet') {
+    const boot = now() - ((state.clock || 0) + 86400 * 3) * 1000;
+    const vpn = d.vpnServer && d.vpnServer.on && port === (+d.vpnServer.port || 10443);
+    if (port === 22) return plain('fortissh', () => sshSrv(`SSH-2.0-${fortiSshId(seed + '/' + now())}`));
+    if (port === 23) return plain('fortitelnet', () => fortiTelnet(d));
+    if (port === 80) return plain('fortihttp', () => fortiHttp({ now, ip, boot, seed }));
+    if (port === 443 || vpn) return tls('fortihttp', { lib: 'openssl', certLen: certLen(null), min: 0x0303 }, () => fortiHttp({ now, ip, boot, seed, https: true, vpn: vpn && port !== 443 }));
+  }
+  // MikroTik RouterOS 7：ssh、telnet、www、www-ssl（/ip service）
+  if (d.ros) {
+    if (port === 22) return plain('rossh', () => sshSrv('SSH-2.0-ROSSSH'));
+    if (port === 23) return plain('rostelnet', rosTelnet);
+    if (port === 80) return plain('roshttp', () => rosHttp({ now }));
+    if (port === 443) return tls('roshttp', { lib: 'openssl', certLen: certLen(null), min: 0x0303 }, () => rosHttp({ now }));
+  }
+  if (d.mgmt && d.kind !== 'host' && d.kind !== 'server') return plain('device', silent); // Juniper、EdgeRouter、NX-OS（ACI、UCS）：找不到可靠的 banner，見 docs/limits.md
   // 暫時在聽的埠（FTP 被動模式的資料連線）：程式不說話
   // Docker 發佈給容器的埠
   if (d.docker) {
