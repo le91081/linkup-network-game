@@ -17,6 +17,7 @@ import { ntpInfo, deviceTime, uptimeOf, SIM_EPOCH, INET_NTP, NTP_POLL } from './
 import { serialOf } from './ha.js';
 import { CATALOG } from './model.js';
 import { rpcDaemonAt, rpcAnswer, rpcCall } from './oncrpc.js';
+import { ikeV1Props } from './sim/tunnels.js';
 
 // ───────────────────────── 位元組 ─────────────────────────
 const C = String.fromCharCode;
@@ -473,14 +474,59 @@ function sbcOptions(b, src, sport) {
 }
 
 // ───────────────────────── 哪一個程式在聽 ─────────────────────────
-/** IKE（UDP 500 / 4500）：只理設定好的對端；陌生的來源直接丟掉。對端送來的提案（nmap 的 DES / MD5 這類）不接受：回 NO-PROPOSAL-CHOSEN */
+/** ISAKMP 封包的 SA 酬載：第一個提案與它的每個轉換 { num, a（屬性：類型 → 數值）, raw（整個轉換酬載） }；解不開是 null */
+function ikeSaOf(q) {
+  if (q.charCodeAt(16) !== 1 || q.length < 28 + 4) return null;
+  const sa = q.slice(28, 28 + u16(q, 30));
+  if (sa.length < 20) return null;
+  const pLen = u16(sa, 14), prop = sa.slice(12, 12 + pLen), spi = prop.charCodeAt(6), n = prop.charCodeAt(7);
+  if (prop.length < 8 || prop.charCodeAt(5) !== 1) return null;
+  const trs = [];
+  for (let o = 8 + spi, k = 0; k < n && o + 8 <= prop.length; k++) {
+    const len = u16(prop, o + 2), raw = prop.slice(o, o + len), a = {};
+    if (len < 8 || raw.length < len) return null;
+    for (let i = 8; i + 4 <= len;) {
+      const t = u16(raw, i);
+      if (t & 0x8000) { a[t & 0x7fff] = u16(raw, i + 2); i += 4; } else { const l = u16(raw, i + 2); a[t] = raw.slice(i + 4, i + 4 + l); i += 4 + l; }
+    }
+    trs.push({ num: raw.charCodeAt(4), a, raw });
+    o += len;
+  }
+  return { propNum: prop.charCodeAt(4), trs };
+}
+// 屬性的數值（RFC 2409 附錄 A）：加密 1、雜湊 2、驗證 3（1 是預先共用金鑰）、DH 群組 4、金鑰長度 14
+const IKE_ENC = { aes128: [7, 128], aes192: [7, 192], aes256: [7, 256], '3des': [5, null], des: [1, null] };
+const IKE_HASH = { md5: 1, sha1: 2, sha256: 4, sha384: 5, sha512: 6 };
+const ikeOk = (p, a) => { const e = IKE_ENC[p.enc] || []; return a[1] === e[0] && (a[14] ?? null) === e[1] && a[2] === IKE_HASH[p.hash] && a[3] === 1 && a[4] === +p.dh; };
+// FortiOS 回 Main Mode 第二個訊息帶的 Vendor ID（DPD、FORTIGATE、FRAGMENTATION 兩種）；對方有送 NAT-T 的才會再回選好的 RFC 3947
+const FGT_VIDS = ['afcad71368a1f1c96b8696fc77570100', '8299031757a36082c6a621de00000000', '4048b7d56ebce88525e7de7f00d6c2d3', '4048b7d56ebce88525e7de7f00d6c2d3c0000000'];
+const hexBytes = (h) => h.match(/../g).map((x) => C(parseInt(x, 16))).join('');
+/**
+ * IKE（UDP 500 / 4500）：只理設定好的對端；陌生的來源直接丟掉。
+ * IKEv1 的 Main Mode（第一個訊息）：從對方的轉換裡挑一個這台接受的（IOS 照 isakmp policy 的順序一個一個比對方的轉換；
+ * FortiGate 照對方的轉換順序比自己的提案），挑到了回第二個訊息：SA 只留挑中的那個轉換，FortiGate 後面接 Vendor ID，
+ * IOS 的 Vendor ID（Unity、DPD、XAUTH）要到第四個訊息才送。都不接受、或其他的交換（Aggressive Mode 等）回 NO-PROPOSAL-CHOSEN
+ */
 function ike(d, q, env) {
-  const peer = (d.vpns || []).some((v) => parseIp(String(v.peer || '')) === env.src);
-  if (!peer) return { silent: `${d.name} 的 IKE 只理設定好的 VPN 對端，${fmtIp(env.src)} 不是：直接丟掉，不回` };
+  const v = (d.vpns || []).find((x) => parseIp(String(x.peer || '')) === env.src);
+  if (!v) return { silent: `${d.name} 的 IKE 只理設定好的 VPN 對端，${fmtIp(env.src)} 不是：直接丟掉，不回` };
   if (q.length < 28 || (q.charCodeAt(17) & 0xf0) !== 0x10) return { silent: `${d.name} 收到的不是 IKEv1 的封包，丟掉` };
   const notify = '\0\0' + be16(12) + be32(1) + '\x01\0' + be16(14);
-  const body = q.slice(0, 8) + Z(8) + '\x0b\x10\x05\0' + Z(4) + be32(28 + notify.length) + notify;
-  return { d: body };
+  const no = { d: q.slice(0, 8) + Z(8) + '\x0b\x10\x05\0' + Z(4) + be32(28 + notify.length) + notify };
+  const vendor = (CATALOG[d.model] || {}).vendor, props = ikeV1Props(d, v);
+  if (q.charCodeAt(18) !== 2 || !props || (vendor !== 'Fortinet' && vendor !== 'Cisco')) return no;
+  const sa = ikeSaOf(q);
+  if (!sa) return no;
+  let pick = null;
+  if (vendor === 'Cisco') { for (const p of props) { pick = sa.trs.find((t) => ikeOk(p, t.a)); if (pick) break; } }
+  else pick = sa.trs.find((t) => props.some((p) => ikeOk(p, t.a)));
+  if (!pick) return no;
+  const vids = vendor === 'Fortinet' ? FGT_VIDS.map(hexBytes) : [];
+  const tr = '\0' + pick.raw.slice(1);
+  const prop = '\0\0' + be16(8 + tr.length) + C(sa.propNum, 1, 0, 1) + tr;
+  let body = C(vids.length ? 13 : 0, 0) + be16(12 + prop.length) + be32(1) + be32(1) + prop;
+  vids.forEach((x, i) => { body += C(i < vids.length - 1 ? 13 : 0, 0) + be16(4 + x.length) + x; });
+  return { d: q.slice(0, 8) + noise('ikeR/' + d.id + '/' + q.slice(0, 8), 8) + '\x01\x10\x02\0' + Z(4) + be32(28 + body.length) + body };
 }
 
 const DNS_NAME = { '8.8.8.8': 'google', '8.8.4.4': 'google', '1.1.1.1': 'cloudflare', '1.0.0.1': 'cloudflare' };

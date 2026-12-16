@@ -17429,5 +17429,60 @@ console.log('\nnmap -sV 認得各家設備的管理服務：FortiGate（FortiSSH
   ok(ids.every((b) => /^SSH-2\.0-[A-Za-z0-9][A-Za-z0-9_-]{4,12}[A-Za-z0-9]\r\n$/.test(b)) && new Set(ids).size > 390 && kinds.has('FortiSSH') && kinds.has('soft') && kinds.size === 2,
     'FortiOS 的 SSH 識別字串：6–14 個英文字母、數字（中間可能有 _ -），每次不一樣；nmap 有的認成 FortiSSH、有的只認得是 SSH');
 }
+console.log('\nnmap 的 ike-version：ike.lua 的四個要求（4.8 KB，切成 IPv4 分段）、FortiGate 回 Main Mode 的第二個訊息與 Vendor ID、IOS 沒有 Vendor ID');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { udpServe } = await import('../src/engine/udpsrv.js');
+  const W = await import('../src/engine/wire.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const weak = { enc: 'aes128', hash: 'sha1', dh: '2' };
+  const run = async (lv, from, line, patch, cap) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s);
+    if (patch) patch(s);
+    settle(s);
+    if (cap) W.setCapture(s, from, true);
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'user', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: () => {},
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: () => '2026-01-05 09:00 CST',
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'No such file or directory (2)' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    return { out, s, frames: cap ? W.captureOf(s, from).frames : [] };
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  // l20：分公司的 PC 經過分公司 FortiGate 的 NAT，來源剛好是總部設定的 VPN 對端；過關的提案是 AES256 / SHA256 / DH 14，nmap 提的都不接受
+  const a = await run('l20', 'br-pc', '-Pn -sU -sV -p 500 -d 203.0.113.18', null, true);
+  const fails = ['Aggressive mode (dh 2) failed', 'Aggressive mode (dh 1) failed', 'Aggressive mode (dh 2, no id) failed', 'Main mode failed', 'Version detection not possible'];
+  ok(fails.every((t) => has(a.out, new RegExp('^NSE: \\[ike-version 203\\.0\\.113\\.18:500\\] ' + t.replace(/[()]/g, '\\$&') + '$'))) && has(a.out, /^500\/udp open  isakmp\? udp-response ttl 253$/),
+    'FortiGate 對 nmap 的提案（DES…AES、MD5 / SHA1、DH 1 / 2 / 5）都回 NO-PROPOSAL-CHOSEN：四個要求都失敗');
+  const fr = a.frames.map((f) => [W.protoName(f), W.infoOf(f), W.frameLen(f), f.sport]);
+  const frag = fr.filter((x) => x[0] === 'IPv4' && /^Fragmented IP protocol \(proto=UDP 17, off=(0|1480|2960),/.test(x[1]));
+  const isk = fr.filter((x) => x[0] === 'ISAKMP' && x[3] === 500 && x[1] !== 'Informational');
+  ok(frag.length === 12 && frag.every((x) => x[2] === 1514) && isk.map((x) => x[1] + ' ' + x[2]).join(',') === 'Aggressive 430,Aggressive 398,Aggressive 422,Identity Protection (Main Mode) 258',
+    `擷取：每個要求 120 個轉換、超過 MTU，核心從 500 埠送出、自己切成四片（${frag.length} 片 1514 位元組的加上最後一片 ${isk.map((x) => x[2]).join(' / ')}）`);
+  ok(a.frames.filter((f) => W.protoName(f) === 'ISAKMP' && f.dport === 500 && W.infoOf(f) === 'Informational').length >= 4, '總部回的 Informational（NO-PROPOSAL-CHOSEN）擷取看得到');
+  // 提案改成預設的 AES128 / SHA1 / DH 2：FortiGate 從 nmap 的轉換裡挑到一個，回第二個訊息（DPD、FORTIGATE、FRAGMENTATION）
+  const b = await run('l20', 'br-pc', '-Pn -sU -sV -p 500 -d2 203.0.113.18', (s) => { for (const id of ['hq', 'br']) Object.assign(s.devices[id].vpns[0], weak); });
+  ok(has(b.out, /\] IKE: Found IKE Header: VID - 8299031757a36082c6a621de00000000$/) && has(b.out, /\] IKE: Fingerprint: 8299031757a36082c6a621de00000000 matches Fortinet FortiGate v5$/)
+    && has(b.out, /\] IKE: Attribute: afcad71368a1f1c96b8696fc77570100 matches Dead Peer Detection v1\.0$/) && has(b.out, /^500\/udp open  isakmp  udp-response ttl 253 Fortinet FortiGate v5$/)
+    && has(b.out, /^Service Info: OS: Fortigate v5; Device: Network Security Appliance; CPE: cpe:\/h:fortinet:fortigate$/) && !has(b.out, /^\|/) && !has(b.out, /^SF-Port500/),
+  'FortiGate 接受的提案在裡面：Main Mode 成功，VERSION 是 Fortinet FortiGate v5（腳本的表格只有 --script 才印）');
+  // IOS（l76 的分公司 ISR）：第二個訊息只有 SA，ike.lua 的 lookup(nil) 回空表，腳本在 ipairs(info.attribs) 出錯
+  const c = await run('l76', 'hq-pc', '-Pn -sU -sV -p 500 -d 198.51.100.34', (s) => { const r = s.devices.br; Object.assign(r.vpns[0], weak); Object.assign(r.isakmp[0], weak); Object.assign(s.devices.hq.vpns[0], weak); });
+  const i = c.out.indexOf('NSE: ike-version against 198.51.100.34:500 threw an error!');
+  ok(i >= 0 && c.out.slice(i + 1, i + 6).join('\n') === "attempt to index a nil value\nstack traceback:\n\t[C]: in for iterator 'for iterator'\n\t/usr/bin/../share/nmap/scripts/ike-version.nse:147: in function </usr/bin/../share/nmap/scripts/ike-version.nse:117>\n\t(...tail calls...)"
+    && has(c.out, /^500\/udp open  isakmp\? udp-response/), 'IOS 回了 Main Mode 但沒有 Vendor ID：nmap 自己的腳本出錯（-d 印 Lua 的 traceback）');
+  // 不是設定好的對端：直接丟掉
+  const L = LEVELS.find((l) => l.id === 'l20'), s = L.setup(); L.solve(s); settle(s);
+  const r = udpServe(s, 'hq', 0, 500, '\0'.repeat(8) + '\0'.repeat(8) + '\x01\x10\x02\0' + '\0'.repeat(8), { src: 0xc0000201, sport: 500 });
+  ok(r.silent && /只理設定好的 VPN 對端/.test(r.silent), '陌生的來源：IKE 直接丟掉、不回');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

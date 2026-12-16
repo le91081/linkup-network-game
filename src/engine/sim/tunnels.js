@@ -60,6 +60,17 @@ const p1set = (d, t) => {
   const dhs = t.dhs && t.dhs.length ? t.dhs : [t.dh || '2'];
   return props.flatMap(([e, h]) => dhs.map((g) => `${e.toUpperCase()} / ${h.toUpperCase()} / DH ${g}`));
 };
+/**
+ * IKEv1 的第一階段願意接受的組合（照優先順序）：IOS 是 crypto isakmp policy（號碼小的先），其他是通道上的提案 × DH 群組。
+ * IKEv2 的通道回傳 null。驗證方式這個模擬只有預先共用金鑰
+ */
+export const ikeV1Props = (d, t) => {
+  if (ikeVer(d, t) !== 1) return null;
+  if (d.isakmp && d.isakmp.length) return [...d.isakmp].sort((a, b) => a.n - b.n).map((p) => ({ enc: p.enc || 'aes128', hash: p.hash || 'sha1', dh: String(p.dh || '2') }));
+  const props = t.props && t.props.length ? t.props.map((x) => x.split('-')) : [[t.enc || 'aes128', t.hash || 'sha1']];
+  const dhs = t.dhs && t.dhs.length ? t.dhs : [t.dh || '2'];
+  return props.flatMap(([enc, hash]) => dhs.map((dh) => ({ enc, hash, dh: String(dh) })));
+};
 const p2set = (t) => {
   const props = t.props2 && t.props2.length ? t.props2.map((x) => x.split('-')) : [[t.enc2 || t.enc || 'aes128', t.hash2 || t.hash || 'sha1']];
   const pfs = t.pfsList && t.pfsList.length ? t.pfsList : [t.pfs || ''];

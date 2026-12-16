@@ -6,7 +6,8 @@
 //   UDP 的 snmp-info（SNMPv3 的 engine ID）與 tftp-version（pcap 收 tftpd 從另一個埠回的封包），
 //   ONC RPC 的 rpcinfo（rpc.lua 的 Helper.RpcInfo：DUMP v4 → v3 → v2，結果記在 registry，用 Lua table 的順序把版本寫到其他埠）
 //   與 rpc-grind（四個工作執行緒照 nmap-rpc 的順序送 NULL 呼叫，PROG_MISMATCH 的就是這個程式）。
-//   其他腳本的 portrule 對不到遊戲裡的埠（ike-version 與 mqtt-subscribe 還沒做）。
+//   ike-version（ike.lua：Aggressive Mode 三種、Main Mode 一種，回來的不是 Informational 才查 Vendor ID）。
+//   其他腳本的 portrule 對不到遊戲裡的埠（mqtt-subscribe 還沒做）。
 // 網路一樣走 net（ui/nmap-svnet.js）：connect / send / close，伺服器的回應由 net.io 排進來。
 
 import { fmtIp } from '../engine/ip.js';
@@ -183,6 +184,84 @@ const clean404 = (b) => (b == null ? b : b.replace(/\d?\d:\d\d:\d\d/g, '').repla
   .replace(/\d{6}/g, '').replace(/\d\d-\d\d-\d\d/g, '').replace(/\d\d\/\d\d\/\d\d/g, '').replace(/\/[^ ]+/g, '').replace(/[a-zA-Z]:\\[^ ]+/g, ''));
 const VMWARE_SOAP = '<soap:Envelope xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header><operationID>00000001-00000001</operationID></soap:Header><soap:Body><RetrieveServiceContent xmlns="urn:internalvim25"><_this xsi:type="ManagedObjectReference" type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent></soap:Body></soap:Envelope>';
 const HNAP_EL = { Type: 'Type', DeviceName: 'Device', VendorName: 'Vendor', ModelDescription: 'Description', ModelName: 'Model', FirmwareVersion: 'Firmware', PresentationURL: 'Presentation URL', string: 'SOAPACTIONS', SubDeviceURLs: 'Sub Device URLs' };
+
+// ── ike.lua ──
+const IKE_ENC = { des: [0x80010001], '3des': [0x80010005], 'aes/128': [0x80010007, 0x800e0080], 'aes/192': [0x80010007, 0x800e00c0], 'aes/256': [0x80010007, 0x800e0100] };
+const IKE_AUTH = { psk: 0x80030001, rsa: 0x80030003, Hybrid: 0x8003fadd, XAUTH: 0x8003fde9 };
+const IKE_HASH = { md5: 0x80020001, sha1: 0x80020002 };
+const IKE_GROUP = { 768: 0x80040001, 1024: 0x80040002, 1536: 0x80040005 };
+const be16s = (n) => String.fromCharCode((n >> 8) & 255, n & 255);
+const be32s = (n) => String.fromCharCode((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
+const BYTES = Array.from({ length: 256 }, (_, i) => String.fromCharCode(i)).join('');
+/** ike.request：ISAKMP 標頭、SA（一個提案、所有的轉換）、Aggressive mode 再加上 KE、Nonce、ID（USER_FQDN） */
+function ikeRequest(A, port, mode, ts, dh, id) {
+  let tr = '';
+  ts.forEach((t, i) => {
+    const e = IKE_ENC[t.enc], last = i === ts.length - 1;
+    const x = String.fromCharCode(last ? 0 : 3, 0) + be16s(e.length > 1 ? 0x28 : 0x24) + String.fromCharCode(i + 1, 1, 0, 0)
+      + be32s(e[0]) + be32s(IKE_HASH[t.hash]) + be32s(IKE_AUTH[t.auth]) + be32s(IKE_GROUP[t.group]) + (e.length > 1 ? be32s(e[1]) : '')
+      + be32s(0x800b0001) + be32s(0x000c0004) + be32s(0x00007080);
+    tr += x;
+  });
+  let ag = '';
+  if (mode === 'Aggressive') {
+    const kl = dh === 1 ? 96 : dh === 2 ? 128 : 192;
+    ag = '\x0a\0' + be16s(kl + 4) + A.randomString(kl, BYTES) + '\x05\0' + be16s(24) + A.randomString(20, BYTES)
+      + '\0\0' + be16s(id.length + 8) + String.fromCharCode(3, 17) + be16s(port) + id;
+  }
+  const l = 48 + tr.length + ag.length;
+  return A.randomString(8, BYTES) + '\0'.repeat(8) + String.fromCharCode(1, 0x10, mode === 'Main' ? 2 : 4, 0) + be32s(0) + be32s(l)
+    + String.fromCharCode(mode === 'Aggressive' ? 4 : 0, 0) + be16s(20 + tr.length) + be32s(1) + be32s(1)
+    + String.fromCharCode(0, 0) + be16s(8 + tr.length) + String.fromCharCode(1, 1, 0, ts.length) + tr + ag;
+}
+
+/** ike-version 在 action 的 for 迴圈出錯時，nse_main 用 debug.traceback 印的（-d） */
+const IKE_NIL_TRACE = "attempt to index a nil value\nstack traceback:\n\t[C]: in for iterator 'for iterator'\n"
+  + '\t/usr/bin/../share/nmap/scripts/ike-version.nse:147: in function </usr/bin/../share/nmap/scripts/ike-version.nse:117>\n\t(...tail calls...)';
+/**
+ * nselib/data/ike-fingerprints.lua（Simplified BSD；Jesper Kueckelhahn、Roy Hills）裡遊戲的設備回得出來、對得上的幾列，照檔案的順序。
+ * vendor 類的對上了只記第一個；attribute 類的對上了換下一個 Vendor ID；vid_ordering 類（Cisco 的順序）遊戲裡沒有對得上的
+ */
+const IKE_FP = [
+  { category: 'vendor', vendor: 'Fortinet FortiGate', version: 'v5', ostype: 'Fortigate v5', devicetype: 'Network Security Appliance', cpe: 'cpe:/h:fortinet:fortigate', fp: /^8299031757a36082c6a621de..../ },
+  { category: 'attribute', text: 'IKE FRAGMENTATION', fp: /^4048b7d56ebce88525e7de7f00d6c2d3/ },
+  { category: 'attribute', text: 'Dead Peer Detection v1.0', fp: /^afcad71368a1f1c96b8696fc77570100/ },
+];
+const IKE_PAYLOAD = { 0: 'None', 1: 'SA', 3: 'Transform', 4: 'Key Exchange', 5: 'ID', 8: 'Hash', 10: 'Nonce', 13: 'VID' };
+/** ike.lua 的 response：交換的類型不是 Informational 就算成功；extract_payloads 沿著 next payload 走（-d2 印每個酬載），VID 查指紋 */
+function ikeResponse(A, pkt) {
+  if (pkt.length <= 19) return { success: false };
+  const mode = { 2: 'Main', 4: 'Aggressive', 5: 'Informational' }[pkt.charCodeAt(18)];
+  if (mode === 'Informational') return { success: false };
+  const hdrs = {};
+  if (pkt.length >= 29) {
+    let txt = IKE_PAYLOAD[pkt.charCodeAt(16)], i = 28;
+    while (txt && txt !== 'None' && i < pkt.length) {
+      const np = pkt.charCodeAt(i), len = (pkt.charCodeAt(i + 2) << 8) | pkt.charCodeAt(i + 3);
+      const hex = Array.from(pkt.slice(i + 4, i + len), (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+      A.debug(2, txt === 'VID' ? `IKE: Found IKE Header: ${txt} - ${hex}` : `IKE: Found IKE Header: ${txt}`);
+      (hdrs[txt] ||= []).push(hex);
+      i += len; txt = IKE_PAYLOAD[np];
+    }
+  }
+  return { success: true, mode, info: ikeLookup(A, hdrs.VID) };
+}
+/** ike.lua 的 lookup：沒有 Vendor ID 回傳空的表；每個 Vendor ID 走過整個指紋檔，最後看 Vendor ID 的順序 */
+function ikeLookup(A, vids) {
+  if (!vids) return {};
+  A.debug(1, 'ike: Loading fingerprints: /usr/bin/../share/nmap/nselib/data/ike-fingerprints.lua');
+  const info = { vendor: null, attribs: [] };
+  for (const v of vids) {
+    for (const r of IKE_FP) {
+      if (!r.fp.test(v)) continue;
+      if (r.category === 'vendor') {
+        A.debug(2, `IKE: Fingerprint: ${v} matches ${(r.vendor ? r.vendor + ' ' : '') + (r.version || '')}`);
+        if (!info.vendor) info.vendor = r;
+      } else { info.attribs.push(r); A.debug(2, `IKE: Attribute: ${v} matches ${r.text}`); break; }
+    }
+  }
+  return info;
+}
 
 /** snmp-info 送的（取自 nmap-service-probes 的 SNMPv3GetRequest） */
 const SNMPV3_GET = '\x30\x3a\x02\x01\x03\x30\x0f\x02\x02\x4a\x69\x02\x03\0\xff\xe3\x04\x01\x04\x02\x01\x03\x04\x10\x30\x0e\x04\0\x02\x01\0\x02\x01\0\x04\0\x04\0\x04\0\x30\x12\x04\0\x04\0\xa0\x0c\x02\x02\x37\xf0\x02\x01\0\x02\x01\0\x30\0';
@@ -505,6 +584,50 @@ const SCRIPTS = {
       if (rand == null) { const x = yield* A.exchange('random data\r\n\r\n', 15); if (!x.ok) return undefined; rand = x.data; }
       if (/[^\t\n\v\f\r !-~][\s\S]*[^\t\n\v\f\r !-~][\s\S]*[^\t\n\v\f\r !-~]/.test(rand)) { P.ver.name = 'skype2'; P.ver.product = 'Skype'; A.setVersion('hardmatched'); }
       return undefined;
+    },
+  },
+  'ike-version': {
+    rule: (H, P, S) => versionPort(P, S, [500], ['isakmp'], ['udp']),
+    *action(A, H, P) {
+      // get_version：Aggressive mode（DH 2、ID vpngroup）、Aggressive（DH 1）、Aggressive（DH 2、沒有 ID，有些 Check Point 只回這個）、Main mode；有回 Informational 以外的才算
+      const t = [];
+      for (const auth of ['psk', 'rsa', 'Hybrid', 'XAUTH']) for (const enc of ['des', '3des', 'aes/128', 'aes/192', 'aes/256']) for (const hash of ['md5', 'sha1']) for (const group of ['768', '1024', '1536']) t.push({ auth, enc, hash, group });
+      const tries = [['Aggressive', 2, 'vpngroup', 'Aggressive mode (dh 2) failed'], ['Aggressive', 1, 'vpngroup', 'Aggressive mode (dh 1) failed'], ['Aggressive', 2, '', 'Aggressive mode (dh 2, no id) failed'], ['Main', 0, '', 'Main mode failed']];
+      let v = null;
+      for (const [mode, dh, id, failed] of tries) {
+        A.debug(1, `Sending ${mode} mode packet ...`);
+        const r = yield* A.ikeSend(ikeRequest(A, P.number, mode, t, dh, id));
+        if (r.success) { v = r; break; }
+        A.debug(1, failed);
+      }
+      if (!v) { A.debug(1, 'Version detection not possible'); return undefined; }
+      const info = v.info;
+      A.setPortState('open');
+      const out = new Map();
+      let setv = false;
+      if (info.vendor) {
+        setv = true;
+        if (info.vendor.vendor) { out.set('vendor_id', info.vendor.vendor); P.ver.product = info.vendor.vendor; }
+        if (info.vendor.version) { P.ver.version = info.vendor.version; out.set('vendor_id', `${out.get('vendor_id') || ''} ${info.vendor.version}`); }
+        P.ver.ostype = info.vendor.ostype || null; P.ver.devicetype = info.vendor.devicetype || null;
+        if (info.vendor.cpe) P.ver.cpe.push(info.vendor.cpe);
+      }
+      // 回應裡沒有 Vendor ID：lookup(nil) 回傳空的表，info.attribs 是 nil，ipairs 的迭代器在 C 裡索引 nil（Lua 5.4 的錯誤訊息沒有位置）
+      if (!info.attribs) throw Object.assign(new Error('attempt to index a nil value'), { stack: IKE_NIL_TRACE });
+      const attribs = [];
+      for (const a of info.attribs) {
+        attribs.push(a.text);
+        if (a.ostype || a.devicetype || a.cpe) {
+          setv = true;
+          P.ver.ostype = P.ver.ostype || a.ostype || null; P.ver.devicetype = P.ver.devicetype || a.devicetype || null;
+          if (a.cpe) P.ver.cpe.push(a.cpe);
+        }
+      }
+      // 腳本讀的是 info.unmatched_ids，lookup 放的是 unknown_ids：永遠是 nil，不會出現在輸出裡
+      if (attribs.length) out.set('attributes', attribs);
+      if (setv) A.setVersion('hardmatched');
+      A.debug(1, `Version: ${P.ver.product ?? 'nil'}`);
+      return { tab: out };
     },
   },
   'snmp-info': {
@@ -1060,8 +1183,26 @@ export function* nseScan(S) {
       A.debug(1, 'RPC checking function response data is not RPC.');
       return false;
     }
+    // ike.send_request：mutex("ike_port_500") 鎖著；socket 的逾時 1000 ms、bind 本機的 500（要真的 root）、connect、送、receive_bytes(1)
+    // 回來的不是 Informational（NO-PROPOSAL-CHOSEN 這類）才算成功
+    function* ikeSend(packet) {
+      if (!tryLock(th, 'ike_port_500')) yield { op: 'lock', name: 'ike_port_500' };
+      const k = newSock(H, P);
+      k.lport = P.number;
+      const r = yield { op: 'connect', sock: k, ssl: false, tmo: 1000 };
+      let res = { success: false };
+      if (r.ok) {
+        k.tmo = 1000;
+        send(k, packet);
+        const x = yield { op: 'recv', sock: k };
+        close(k);
+        if (x.ok) res = ikeResponse(A, x.data);
+      }
+      unlock(th, 'ike_port_500');
+      return res;
+    }
     const A = {
-      tryssl, exchange, close, identify404, httpGet, udpListen, verbose: S.verbose,
+      tryssl, exchange, close, identify404, httpGet, udpListen, ikeSend, verbose: S.verbose,
       rpcConnect, rpcRecv, rpcInfo, isRpc, proto: P.protocol,
       send: (k, d) => send(k, d),
       // math.random(m) / math.random(m, n)
