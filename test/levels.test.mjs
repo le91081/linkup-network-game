@@ -17550,7 +17550,8 @@ console.log('\nnmap -O：osscan2.cc 的 16 個探測、nmap-os-db 的比對（Ma
     && /<\/osmatch>\n<\/os>\n<uptime seconds="\d+" lastboot="[^"]+"\/>\n<distance value="1"\/>\n<tcpsequence index="\d+" difficulty="Good luck!" values="[0-9A-F,]+"\/>\n<ipidsequence class="All zeros" values="0,0,0,0,0,0"\/>\n<tcptssequence class="1000HZ" values="[0-9A-F,]+"\/>/.test(x),
     '-oX：portused、osmatch（line 是 nmap-os-db 的行號）、osclass 與 cpe、uptime、distance、tcpsequence、ipidsequence、tcptssequence');
   const g = (await run('l20', 'hq-pc', '-O -p 22,80,443 -oG - 10.1.0.10')).find((l) => /\tPorts: /.test(l)) || '';
-  ok(/\tOS: Linux 4\.15 - 5\.8\tSeq Index: \d+\tIP ID Seq: All zeros$/.test(g), '-oG：OS、Seq Index、IP ID Seq');
+  // ISN 是亂數：SP、ISR 偶爾也落在「Linux 5.0 - 5.5」的範圍裡，兩個都 100% 就用 | 接起來（和真的一樣）
+  ok(/\tOS: Linux 4\.15 - 5\.8(?:\|Linux [^\t|]+)*\tSeq Index: \d+\tIP ID Seq: All zeros$/.test(g), '-oG：OS（同分的用 | 接起來）、Seq Index、IP ID Seq');
 
   // -d2 --packet-trace：探測的種類、ECN 的 SYN 帶 ECE + CWR、U1 的 IP ID 0x1042（4162）、Port Unreachable 回 356 個位元組
   const d = await run('l20', 'hq-pc', '-O -d2 --packet-trace -p 22,80,443 10.1.0.10');
@@ -17908,6 +17909,98 @@ console.log('\nnmap 的 SSH 腳本：ssh-hostkey、sshv1、ssh2-enum-algos（各
     'FortiGate：nmap 的 KEXINIT 只有 hmac-md5／sha1／ripemd160，FortiOS 7.4 預設只收 SHA-2 → 協商失敗，ssh-hostkey 什麼都拿不到；ssh2-enum-algos 只看伺服器的 KEXINIT，照樣列得出來');
   const kh = await run('l123', 'pc1', '-p 22 --script ssh-hostkey --script-args ssh-hostkey.known-hosts 192.168.20.10');
   ok(has(kh, /^H:.*known-hosts/) && block(kh, 'ssh-hostkey').length === 3, 'ssh-hostkey.known-hosts（和 known_hosts 檔比對）還沒有做：照樣印指紋，最後提示一行');
+}
+console.log('\nnmap 的 HTTP 腳本：http.lua 的快取與轉址、http-title、http-methods、http-robots.txt、http-auth、http-open-proxy、http-cisco-anyconnect 等（要求都真的送到伺服器）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { journalOf } = await import('../src/engine/journal.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const run = async (lv, from, line, pre) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s);
+    settle(s);
+    if (pre) pre(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    out.code = code; out.s = s;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const block = (out, id) => { const i = out.findIndex((l) => l.startsWith('| ' + id + ':') || l.startsWith('|_' + id + ':')); if (i < 0) return []; const r = [out[i]]; if (out[i].startsWith('|_')) return r; for (let k = i + 1; k < out.length && out[k].startsWith('|'); k++) { r.push(out[k]); if (out[k].startsWith('|_')) break; } return r; };
+
+  // ── nginx（Ubuntu 24.04）：標題是 UTF-8 的位元組（escape_for_screen 印成 \xHH）、-v 才列 Supported Methods ──
+  const n = await run('l123', 'pc1', '-sV -sC -v -p 443 192.168.20.10');
+  ok(has(n, /^\|_http-title: DMZ (?:\\x[0-9A-F]{2}){3,}$/) && block(n, 'http-methods').join('\n') === '| http-methods: \n|_  Supported Methods: GET HEAD' && !has(n, /http-robots|http-favicon|http-auth|http-generator|http-git|http-cors|http-webdav|xmlrpc|http-cookie|http-ls|http-ntlm|http-svn/),
+    'nginx：http-title 的中文標題照位元組印成 \\xHH；http-methods（-v）：OPTIONS 是 405、亂編的方法也是 405，一個一個試出 GET HEAD（POST 對靜態檔案是 405）；其他預設的 HTTP 腳本真的問過但沒有東西可報');
+  const nd = await run('l123', 'pc1', '-sC -d -p 443 192.168.20.10');
+  ok(block(nd, 'http-cisco-anyconnect').join('\n') === '| http-cisco-anyconnect: \n|_  ERROR: Not a Cisco ASA or unsupported version' && has(nd, /^NSE: \[http-methods 192\.168\.20\.10:443\] Response Code to Random Method is 405$/)
+    && has(nd, /^NSE: \[http-favicon 192\.168\.20\.10:443\] No favicon found\.$/),
+    'http-cisco-anyconnect（-d 才印）：HEAD / 是 200、POST 的 config-auth 被 nginx 回 405 → ERROR: Not a Cisco ASA or unsupported version；-d 印 http-methods 與 http-favicon 的除錯訊息');
+
+  // ── CUPS 2.4.7：robots.txt 一筆、PUT 是有風險的方法 ──
+  const c = await run('l02', 'pc-1', '-sC -v -p 631 192.168.1.200');
+  ok(block(c, 'http-robots.txt').join('\n') === '| http-robots.txt: 1 disallowed entry \n|_/' && has(c, /^\|_http-title: Home - CUPS 2\.4\.7$/)
+    && block(c, 'http-methods').join('\n') === '| http-methods: \n|   Supported Methods: GET HEAD OPTIONS POST PUT\n|_  Potentially risky methods: PUT' && !has(c, /http-favicon/),
+    'CUPS：http-robots.txt「1 disallowed entry 」（entry 後面有一個空白）與「/」；http-methods 照 Allow 標頭列出、PUT 是有風險的；首頁的圖示是相對路徑、埠算成 80（不是 631）所以改問 /favicon.ico（404）');
+
+  // ── Cisco IOS 的 ip http server：401 Basic ──
+  const i = await run('l75', 'pc', '-sC -p 80 -oX - 10.0.10.1');
+  const ix = i.join('\n');
+  ok(ix.includes('<script id="http-auth" output="&#xa;HTTP/1.1 401 Unauthorized&#xd;&#xa;  Basic realm=level_15_access&#xa;"><table>\n<elem key="scheme">Basic</elem>\n<table key="params">\n<elem key="realm">level_15_access</elem>\n</table>\n</table>\n</script>')
+    && ix.includes('<script id="http-title" output="Site doesn&apos;t have a title."></script>') && !ix.includes('http-methods'),
+    'IOS 的 HTTP 伺服器（XML）：http-auth 的標題是狀態列（.* 貪婪，\\r 留著 → &#xd;）、challenge 解成 scheme 與 params；http-title 沒有 Content-Type；所有方法都是 401（跟亂編的一樣）所以 http-methods 不報');
+  const i2 = await run('l75', 'pc', '-sC -p 80 10.0.10.1');
+  ok(block(i2, 'http-auth').join('\n') === '| http-auth: \n| HTTP/1.1 401 Unauthorized\\x0D\n|_  Basic realm=level_15_access', '螢幕上：「HTTP/1.1 401 Unauthorized\\x0D」（escape_for_screen 把 \\r 印成 \\x0D）');
+
+  // ── FortiGate：HTTP 轉到 HTTPS（不同的埠，不跟過去） ──
+  const f = await run('l09', 'pc-1', '-sC -p 80 192.168.1.1');
+  ok(has(f, /^\|_http-title: Did not follow redirect to https:\/\/192\.168\.1\.1\/$/), 'FortiGate 的 80：301 到 https://192.168.1.1/ —— redirect_ok 的埠不一樣（443），location 還是記下來 → Did not follow redirect to …');
+
+  // ── Grafana（容器）：/ 轉到 /login（同一台、同一個埠，跟過去）、robots.txt ──
+  const g = await run('l73', 'pc', '-p 3000 --script +http-title,+http-robots.txt 10.0.50.20');
+  ok(block(g, 'http-title').join('\n') === '| http-title: Grafana\n|_Requested resource was /login' && block(g, 'http-robots.txt').join('\n') === '| http-robots.txt: 1 disallowed entry \n|_/',
+    'Grafana：302 到 /login 跟過去（/login 是 chunked 送的）→ 標題 Grafana 與 Requested resource was /login；public/robots.txt 是 Disallow: /');
+
+  // ── nginx 容器的 8080：http-open-proxy ──
+  const p = await run('l73', 'pc', '-sC -p 8080 10.0.50.20');
+  ok(has(p, /^\|_http-open-proxy: Proxy might be redirecting requests$/) && has(p, /^\|_http-title: Welcome to nginx!$/),
+    'http-open-proxy（8080）：「GET http://www.google.com」nginx 也回首頁（200），Google、Wikipedia、Computer History 三個的內容都一樣 → Proxy might be redirecting requests');
+
+  // ── Tomcat：OPTIONS 有 Allow ──
+  const t = await run('l151', 'web', '-sC -v -p 8080 10.0.20.20');
+  ok(has(t, /^\|_http-title: Apache Tomcat$/) && block(t, 'http-methods').join('\n') === '| http-methods: \n|_  Supported Methods: GET HEAD POST OPTIONS',
+    'Tomcat 10（Ubuntu 的 tomcat10）：標題 Apache Tomcat；Allow: GET, HEAD, POST, OPTIONS；ROOT 只有 index.html，沒有 favicon');
+
+  // ── http.lua 的快取：同一個路徑只真的問一次 ──
+  const k = await run('l02', 'pc-1', '-p 631 --script http-title,http-ntlm-info,http-generator,http-favicon --script-trace 192.168.1.200');
+  ok(k.filter((l) => / > 192\.168\.1\.200:631 \| 00000000: 47 45 54 20 2f 20 48 54/.test(l)).length === 1 && k.filter((l) => /\| CONNECT$/.test(l)).length === 2,
+    'http.get 的快取（整次執行共用、同一個鍵一次只有一個執行緒在問）：http-title、http-ntlm-info、http-generator、http-favicon 的「GET /」只送一次（NTLM 的 Authorization 標頭也就沒送出去），再加 /favicon.ico 一共兩條連線');
+
+  // ── shortport.ssl 在規則裡真的去探：sshd 記下來 ──
+  const s2 = await run('l123', 'pc1', '-sC -p 22 192.168.20.10');
+  const JS = journalOf(s2.s, s2.s.devices.web, {}).filter((e) => e.id === 'sshd').map((e) => e.m);
+  ok(JS.some((m) => m.startsWith('error: kex_exchange_identification: client sent invalid protocol identifier "\x16\x03\x00\x00i')) && JS.some((m) => /^banner exchange: Connection from 192\.168\.10\.21 port \d+: invalid format$/.test(m)) && !has(s2, /http-cisco-anyconnect/),
+    'http-cisco-anyconnect 的規則（shortport.ssl）：沒做 -sV 的埠在規則裡送 ClientHello 去探；sshd 回自己的版本字串（不是 TLS）→ 不是 SSL，腳本不跑；sshd 的 log 記下 invalid protocol identifier');
+
+  // ── hadoop／hbase／flume：問自己的頁面（-d 印 HTTP GET 與狀態列）；jdwp-info：先睡 5 秒再交握 ──
+  const hd = await run('l02', 'pc-1', '-d -p 631 --script +hadoop-namenode-info,+hadoop-jobtracker-info,+flume-master-info,+hbase-master-info 192.168.1.200');
+  ok(['flume-master-info/flumemaster.jsp', 'hadoop-jobtracker-info/jobtracker.jsp', 'hadoop-namenode-info/dfshealth.jsp', 'hbase-master-info/master.jsp'].every((x) => { const [id, p] = x.split('/'); return has(hd, new RegExp('^NSE: \\[' + id + ' 192\\.168\\.1\\.200:631\\] HTTP GET 192\\.168\\.1\\.200:631/' + p.replace('.', '\\.') + '$')) && has(hd, new RegExp('^NSE: \\[' + id + ' 192\\.168\\.1\\.200:631\\] Status HTTP/1\\.1 404 Not Found')); })
+    && !has(hd, /machines\.jsp|dfsnodelist|masterenv/) && !has(hd, /^\|/),
+    'hadoop-namenode-info、hadoop-jobtracker-info、flume-master-info、hbase-master-info：各自問自己的頁面，404 就停（不會再問 machines.jsp、dfsnodelist.jsp、masterenv.jsp）');
+  const jd = await run('l02', 'pc-1', '-d -p 631 --script +jdwp-info 192.168.1.200');
+  const secs = Number((jd.find((l) => /^Nmap done/.test(l)) || '').replace(/^.* in ([\d.]+) seconds$/, '$1'));
+  ok(has(jd, /^NSE: \[jdwp-info 192\.168\.1\.200:631\] error, TIMEOUT$/) && secs >= 15 && secs < 17,
+    'jdwp-info：stdnse.sleep(5) 之後送 JDWP-Handshake，CUPS 不回（等一整行）→ 10 秒後 TIMEOUT；整次掃描多了 15 秒');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

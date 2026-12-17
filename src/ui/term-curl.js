@@ -280,6 +280,11 @@ export function containerReply(x) {
       const body = ['{"message":"Unauthorized","messageId":"auth.unauthorized","statusCode":401,"traceID":""}'];
       return done(401, 'Unauthorized', [['Cache-Control', 'no-store'], ['Content-Type', 'application/json'], ...GO_SEC, date, len(body)], body);
     }
+    // public/robots.txt（http_server.go 的 mapStatic）：不用登入
+    if (path === '/robots.txt') {
+      const body = ['User-agent: *', 'Disallow: /'];
+      return done(200, 'OK', [['Accept-Ranges', 'bytes'], ['Cache-Control', 'public, max-age=3600'], len(body), ['Content-Type', 'text/plain; charset=utf-8'], ['Last-Modified', 'Thu, 05 Dec 2024 09:12:44 GMT'], ...GO_SEC, date], body);
+    }
     if (path === '/login') {
       const body = ['<!DOCTYPE html>', '<html lang="en-US">', '  <head>', '    <meta charset="utf-8" />', '    <title>Grafana</title>', '    <base href="/" />', '  </head>', '  <body class="theme-dark app-grafana">', '    <div id="reactRoot"></div>', '  </body>', '</html>'];
       return done(200, 'OK', [['Cache-Control', 'no-store'], ['Content-Type', 'text/html; charset=UTF-8'], ...GO_SEC, date, ['Transfer-Encoding', 'chunked']], body);

@@ -16,6 +16,7 @@ import { NSE_DB } from './nse-db.js';
 import { NSE_SCRIPTS_DIR, runlevelsOf, argValue } from './nse-select.js';
 import { nmapKexinit, sshPacket, parseKexinit, getU32 as sshU32, mpint as sshMpint } from './ssh-wire.js';
 import { fpMd5Hex, fpSha256, fpSha1Hex } from '../engine/sshkeys.js';
+import { md5Of } from '../engine/files.js';
 
 export { NSE_SCRIPTS_DIR };
 /** script.db 裡 categories 有 version 的（照檔案裡的順序；-sV 一定會載入） */
@@ -154,6 +155,7 @@ export function scriptLines(r) {
   const s = screenEsc(scriptStr(r));
   if (!s) return null;
   const lines = s.split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
   return lines.map((l, i) => (i < lines.length - 1 ? '| ' : '|_') + (i === 0 ? r.id + ': ' : '') + l).join('\n');
 }
 /** protect_xml：\t \r \n 與可以印的留著，其他的寫成 \xHH */
@@ -191,6 +193,39 @@ function parseUrl(s) {
   if (m) return { scheme: m[1].toLowerCase(), host: m[2].toLowerCase(), port: m[3] ? Number(m[3]) : null, path: m[4] || null, query: m[5] ?? null };
   const r = /^([^?#]*)(?:\?([^#]*))?/.exec(s);
   return { scheme: null, host: null, port: null, path: r[1] || null, query: r[2] ?? null };
+}
+/** url.parse：fragment、scheme、//authority（userinfo@host:port）、?query、;params，剩下的是 path（可能是空字串） */
+function urlParse(str) {
+  const o = { scheme: null, host: null, port: null, userinfo: null, query: null, params: null, path: '' };
+  let s = String(str);
+  s = s.replace(/#([\s\S]*)$/, () => '');
+  s = s.replace(/^([A-Za-z0-9][A-Za-z0-9.+-]*):/, (m, x) => { o.scheme = x.toLowerCase(); return ''; });
+  let auth = null;
+  s = s.replace(/^\/\/([^/]*)/, (m, x) => { auth = x; return ''; });
+  s = s.replace(/\?([\s\S]*)/, (m, x) => { o.query = x; return ''; });
+  s = s.replace(/;([\s\S]*)/, (m, x) => { o.params = x; return ''; });
+  o.path = s;
+  if (auth != null) {
+    auth = auth.replace(/^([^@]*)@/, (m, x) => { o.userinfo = x; return ''; });
+    auth = auth.replace(/:(\d+)$/, (m, x) => { o.port = Number(x); return ''; });
+    if (auth !== '') o.host = auth;
+  }
+  return o;
+}
+/** url.get_default_port */
+const DEF_PORT = { http: 80, https: 443 };
+/** url.escape：英文字母、數字與 _ . ~ - 以外的寫成 %xx */
+const urlEscape = (s) => s.replace(/[^A-Za-z0-9_.~-]/g, (c) => '%' + c.charCodeAt(0).toString(16).padStart(2, '0'));
+/** http.lua 的 parse_set_cookie：NAME=VALUE，後面的屬性名稱轉小寫，沒有值的（Secure、HttpOnly）是 true */
+function parseSetCookie(v) {
+  const parts = v.split(';'), m = /^\s*([^=]+?)\s*=\s*(.*?)\s*$/.exec(parts[0] || '');
+  if (!m) return null;
+  const c = { name: m[1], value: m[2] };
+  for (const p of parts.slice(1)) {
+    const x = /^\s*([^=]+?)\s*(?:=\s*(.*?)\s*)?$/.exec(p);
+    if (x && x[1]) c[x[1].toLowerCase()] = x[2] ?? true;
+  }
+  return c;
 }
 /** url.absolute 的簡單版：相對路徑接在原來路徑的目錄後面 */
 const absPath = (base, p) => (p.startsWith('/') ? p : base.replace(/[^/]*$/, '') + p);
@@ -540,6 +575,208 @@ function fpVisual(key) {
 /** ipOps.compare_ip(a, "lt", b) */
 const ipNum = (s) => s.split('.').reduce((a, b) => a * 256 + +b, 0);
 
+// ───────────────────────── http 腳本共用 ─────────────────────────
+/** tonumber：不是數字是 null */
+const tonum = (v) => (v == null || typeof v === 'object' || String(v).trim() === '' || isNaN(Number(v)) ? null : Number(v));
+/** stdnse.format_output 的內層：name 是標題，字串一行一行縮兩格（照「([^\r\n]-)\n」切，\r 前面的字會掉），子表格再縮兩格 */
+function fmtOutSub(dbg, ok, data, indent) {
+  if (!data.length) return '';
+  let out = indent ? '' : '\n', prefix = '';
+  if (!ok) { if (dbg < 1) return null; prefix = 'ERROR: '; }
+  const ind = '  '.repeat((indent || []).length);
+  if (data.name != null) out += data.warning != null && dbg > 0 ? `${ind}${prefix}${data.name} (WARNING: ${data.warning})\n` : `${ind}${prefix}${data.name}\n`;
+  else if (data.warning != null && dbg > 0) out += `${ind}${prefix}(WARNING: ${data.warning})\n`;
+  data.forEach((v, i) => {
+    if (v != null && typeof v === 'object') out += fmtOutSub(dbg, ok, v, [...(indent || []), i === data.length - 1]) ?? '';
+    else if (typeof v === 'string') { const s = v.endsWith('\n') ? v : v + '\n'; for (const m of s.matchAll(/([^\r\n]*?)\n/g)) out += `${ind}  ${prefix}${m[1]}\n`; }
+  });
+  return out;
+}
+/** stdnse.format_output(status, data)：status 是 false 的只有 -d 才印（每行前面加 ERROR:） */
+export function formatOutput(dbg, ok, data) {
+  const d = typeof data === 'string' ? [data] : data;
+  if (!(typeof data === 'string' ? data.length : d.length)) return null;
+  const r = fmtOutSub(dbg, ok, d, null);
+  return r == null || r === '' || r === '\n' ? null : r;
+}
+/** tab.dump：每一欄補空白到那一欄最寬（每一列最後一格不補），格子之間兩個空白，每列一個換行 */
+function tabDump(rows) {
+  const w = [];
+  for (const r of rows) r.forEach((c, x) => { if (c != null && (w[x] == null || c.length > w[x])) w[x] = c.length; });
+  return rows.map((r) => r.map((c, x) => { const e = c ?? ''; return x < r.length - 1 ? e + ' '.repeat(w[x] - e.length) : e; }).join('  ') + '\n').join('');
+}
+/** http.parse_www_authenticate（RFC 2617 的 challenge 清單）：不合格式是 null */
+// eslint-disable-next-line no-control-regex
+const AUTH_TOKEN = /[^\x00-\x1f()<>@,;:\\"/?={} \t[\]\x7f-\xff]+/y;
+function authChallenges(s) {
+  const skip = (p) => { while (p < s.length && (s[p] === ' ' || s[p] === '\t')) p++; return p; };
+  const token = (p) => { p = skip(p); AUTH_TOKEN.lastIndex = p; const m = AUTH_TOKEN.exec(s); return m ? [p + m[0].length, m[0]] : null; };
+  const quoted = (p) => {
+    if (s[p] !== '"') return null;
+    p = skip(p + 1);
+    let out = '';
+    while (p < s.length && s[p] !== '"') {
+      let c = s[p];
+      if (c === '\\') { if (p < s.length - 1) { p++; c = s[p]; } else return null; }
+      out += c; p++;
+    }
+    return p >= s.length ? null : [p + 1, out];
+  };
+  const one = (p) => {
+    const t = token(p);
+    if (!t) return null;
+    const scheme = t[1], params = {};
+    let q = skip(t[0]);
+    while (q < s.length - 1) {
+      const n = token(q);
+      if (!n) return [skip(q + 1), { scheme, params: null }];
+      let tp = skip(n[0]);
+      if (s[tp] !== '=') break;
+      tp = skip(tp + 1);
+      const v = s[tp] === '"' ? quoted(tp) : token(tp);
+      if (!v || Object.prototype.hasOwnProperty.call(params, n[1])) return null;
+      params[n[1]] = v[1];
+      q = skip(v[0]);
+      if (s[q] === ',') { q = skip(q + 1); if (q >= s.length) return null; }
+    }
+    return [q, { scheme, params }];
+  };
+  const out = [];
+  for (let p = 0; p < s.length;) { const r = one(p); if (!r) return null; out.push(r[1]); p = r[0]; }
+  return out;
+}
+/** http-favicon 的 parseIcon：每個 <link …> 讀屬性（rel 與 href 是整個函式共用的，上一個 link 的值會留著），rel 裡有 icon 這個字就用它的 href */
+function parseIcon(body) {
+  const LINK = /<\s*[Ll][Ii][Nn][Kk]\s/g, ATTR = /\s*([A-Za-z0-9]+)\s*=\s*(["'])([\s\S]*?)\2/y;
+  let i = 0, rel = null, href = null;
+  for (;;) {
+    LINK.lastIndex = i;
+    const m = LINK.exec(body);
+    if (!m) return null;
+    i = m.index + m[0].length;
+    for (let j = i; ;) {
+      ATTR.lastIndex = j;
+      const a = ATTR.exec(body);
+      if (!a) break;
+      j = ATTR.lastIndex;
+      const n = a[1].toLowerCase();
+      if (n === 'rel') rel = a[3]; else if (n === 'href') href = a[3];
+    }
+    for (const w of (rel || '').split(/\s+/)) if (w.toLowerCase() === 'icon') return href;
+  }
+}
+/** http-favicon 的 parse_url_relative：相對的路徑接在 favicon.root 的目錄後面；埠是 scheme 的預設埠（不是現在這個埠） */
+function iconRel(u, host, root) {
+  const p = urlParse(u), scheme = p.scheme || 'http';
+  if (scheme !== 'http' && scheme !== 'https') return null;
+  let abs = p.path || '';
+  if (!abs.startsWith('/')) abs = (/^(.*)\//.exec(root) || [null, ''])[1] + '/' + abs;
+  return { host: p.host || host, port: p.port || DEF_PORT[scheme], path: abs };
+}
+/** nselib/data/favicon-db 裡對得到遊戲裡這幾種伺服器的幾筆（遊戲裡的伺服器現在都沒有放圖示，查不到就是 Unknown） */
+const FAVICON_DB = { '4644F2D45601037B8423D45E13194C93': 'Apache Tomcat', E462005902F81094AB3DE44E4381DE19: 'Fortinet', FF2C8612B75B5F9A6175E016FE4AA609: 'Apache on Linux' };
+/** Lua 的樣式（使用者給的 proxy.pattern）轉成正規表示式 */
+function luaRe(p) {
+  const C = { a: 'A-Za-z', d: '0-9', l: 'a-z', u: 'A-Z', s: '\\s', w: 'A-Za-z0-9', x: '0-9A-Fa-f', p: '!-\\/:-@\\[-`{-~', c: '\\x00-\\x1f\\x7f' };
+  const esc = (n) => (/[A-Za-z0-9]/.test(n) ? n : '\\' + n);
+  let out = '';
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === '%') { const n = p[++i] ?? ''; out += C[n] ? `[${C[n]}]` : C[n.toLowerCase()] ? `[^${C[n.toLowerCase()]}]` : esc(n); }
+    else if (c === '[') {
+      let j = i + 1, set = '[';
+      if (p[j] === '^') { set += '^'; j++; }
+      for (; j < p.length && (p[j] !== ']' || j === i + 1); j++) set += p[j] === '%' ? (C[p[++j]] ?? esc(p[j])) : p[j] === '\\' ? '\\\\' : p[j];
+      out += set + ']'; i = j;
+    } else if (c === '-') out += '*?';
+    else if (c === '.') out += '[\\s\\S]';
+    else if ('{}|\\/'.includes(c)) out += '\\' + c;
+    else out += c;
+  }
+  try { return new RegExp(out); } catch { return /$^/; }
+}
+/** slaxml 的 parseSAX（stripWhitespace）：每段文字交給最近一個還沒關掉的元素（名稱不含前置詞） */
+function saxTexts(body, cb) {
+  let cur = null;
+  for (const m of String(body).matchAll(/<(\/?)([A-Za-z_][\w.:-]*)[^>]*?(\/?)>|<[!?][^>]*>|([^<]+)/g)) {
+    if (m[4] != null) { const t = m[4].trim(); if (t && cur) cb(cur, t); continue; }
+    if (m[2] == null) continue;
+    const name = m[2].replace(/^[^:]*:/, '');
+    if (m[1] || m[3]) { if (m[1]) cb.close?.(name); cur = null; }
+    else { cur = name; cb.start?.(name); }
+  }
+}
+/** smbauth.get_host_info_from_security_blob：NTLM 的 CHALLENGE 訊息（目標名稱、AV 配對、版本） */
+function ntlmInfo(d) {
+  const u16 = (o) => (d.charCodeAt(o) | (d.charCodeAt(o + 1) << 8)) >>> 0, u32 = (o) => (u16(o) + u16(o + 2) * 65536);
+  const utf16 = (s) => { let o = ''; for (let i = 0; i + 1 < s.length; i += 2) o += String.fromCharCode(s.charCodeAt(i) | (s.charCodeAt(i + 1) << 8)); return o; };
+  const r = {};
+  if (d.length < 32) return r;
+  const flags = u32(20);
+  r.target_realm = utf16(d.substr(u32(16), u16(12)));
+  if (d.length >= 48) {
+    const io = u32(44), end = io + u16(40);
+    for (let p = io; p + 4 <= end;) {
+      const t = u16(p), l = u16(p + 2), v = d.substr(p + 4, l);
+      p += 4 + l;
+      if (t === 0) break;
+      if (t === 1) r.netbios_computer_name = utf16(v);
+      else if (t === 2) r.netbios_domain_name = utf16(v);
+      else if (t === 3) r.fqdn = utf16(v);
+      else if (t === 4) r.dns_domain_name = utf16(v);
+      else if (t === 5) r.dns_forest_name = utf16(v);
+      else if (t === 7 && l === 8) r.timestamp = (v.charCodeAt(0) | (v.charCodeAt(1) << 8) | (v.charCodeAt(2) << 16)) + v.charCodeAt(3) * 2 ** 24 + ((v.charCodeAt(4) | (v.charCodeAt(5) << 8) | (v.charCodeAt(6) << 16)) + v.charCodeAt(7) * 2 ** 24) * 2 ** 32;
+    }
+  }
+  if (flags & 0x02000000 && d.length >= 56) { r.os_major_version = d.charCodeAt(48); r.os_minor_version = d.charCodeAt(49); r.os_build = u16(50); }
+  return r;
+}
+/** http-ntlm-info 送的 NEGOTIATE（smbauth.get_security_blob，旗標 Unicode、OEM、Request Target、NTLM、Always Sign、NTLM2 Key、128、56） */
+const NTLM_NEGOTIATE = btoa('NTLMSSP\0' + String.fromCharCode(1, 0, 0, 0, 0x07, 0x82, 0x08, 0xa0) + '\0'.repeat(16));
+/** hadoop 那幾個腳本：-d 印「HTTP GET 主機:埠路徑」與狀態列（狀態列本身帶著換行） */
+function* hadoopGet(A, H, P, uri, none = 'No Response') {
+  A.debug(1, `HTTP GET ${H.targetname || H.ip}:${P.number}${uri}`);
+  const r = yield* A.http.get(uri);
+  A.debug(1, `Status ${r.statusLine ?? none}`);
+  return r;
+}
+const hadoopOk = (r) => r.statusLine != null && /200\s+OK/.test(r.statusLine) && r.body != null;
+/** body:gsub("%%", "%%%%")：除錯印出來的內容每個 % 都變兩個 */
+const pct = (b) => String(b).replace(/%/g, '%%');
+/** shortport.ssl 自己去探的兩個 ClientHello（TLS 1.2 與 SSLv3 的格式） */
+const SSL_RULE_PROBES = [
+  '\x16\x03\x00\x00\x69\x01\x00\x00\x65\x03\x03U\x1c\xa7\xe4random1random2random3random4\x00\x00\x0c\x00/\x00\x0a\x00\x13\x009\x00\x04\x00\xff\x01\x00\x00\x30\x00\x0d\x00,\x00*\x00'
+    + '\x01\x00\x03\x00\x02\x06\x01\x06\x03\x06\x02\x02\x01\x02\x03\x02\x02\x03\x01\x03\x03\x03\x02\x04\x01\x04\x03\x04\x02\x01\x01\x01\x03\x01\x02\x05\x01\x05\x03\x05\x02',
+  '\x16\x03\x00\x00S\x01\x00\x00O\x03\x00?G\xd7\xf7\xba,\xee\xea\xb2`~\xf3\x00\xfd\x82{\xb9\xd5\x96\xc8w\x9b\xe6\xc4\xdb<=\xdbo\xef\x10n\x00\x00(\x00\x16\x00\x13'
+    + '\x00\x0a\x00f\x00\x05\x00\x04\x00e\x00d\x00c\x00b\x00a\x00`\x00\x15\x00\x12\x00\x09\x00\x14\x00\x11\x00\x08\x00\x06\x00\x03\x01\x00',
+];
+/**
+ * shortport.ssl(host, port)：已知是 SSL、或常見的 SSL 埠／服務就是；不然 -sV 沒有認出來（信心 ≤ 3）的話，在規則裡真的連上去送 ClientHello
+ * （結果記在 host.registry.ssl，同一台主機的腳本共用；用 mutex 一次只探一個）
+ */
+function* sslRule(A, H, P, S) {
+  if (shortSsl(P)) return true;
+  if (!H) return false;
+  if ((P.ver.conf ?? 0) > 3 || !H.registry || S.excluded(P.number, P.protocol)) return false;
+  const reg = (H.registry.ssl ||= {}), key = `${P.number}${P.protocol}`, mu = `shortport.ssl ${H.ip}`;
+  yield* A.lock(mu);
+  let v = reg[key];
+  if (v === undefined) {
+    for (const probe of SSL_RULE_PROBES) {
+      const x = yield* A.exchange(probe);
+      if (x.ok && x.data) {
+        // eslint-disable-next-line no-control-regex
+        if (/^\x16\x03[\x00-\x03][\s\S]{2}\x02[\s\S]{3}\x03[\x00-\x03]/.test(x.data) || /^\x15\x03[\x00-\x03]\x00\x02\x02[F\x28]/.test(x.data)) { v = true; break; }
+        // eslint-disable-next-line no-control-regex
+        if (!/^[\x16\x15]\x03/.test(x.data)) { v = false; break; }
+      }
+    }
+    reg[key] = v || false;
+  }
+  A.unlock(mu);
+  return v;
+}
+
 const SCRIPTS = {
   // address-info：IPv6 位址裡藏的資訊（EUI-64 的 MAC、6to4、Teredo…）；IPv4 的 do_ipv4 是空的（intentionally empty）
   'address-info': {
@@ -700,6 +937,782 @@ const SCRIPTS = {
       if (out.has('Vendor') && out.has('Model')) P.ver.cpe.push(`cpe:/h:${out.get('Vendor').toLowerCase()}:${out.get('Model').toLowerCase()}`);
       A.setVersion('hardmatched');
       return { tab: out };
+    },
+  },
+  // ───── http 的預設腳本（每個要求都真的送到伺服器；http.get 有整次執行共用的快取） ─────
+  'http-title': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      const r = yield* A.http.get(A.arg('url') ?? '/');
+      let redirect = null;
+      if (r.location) {
+        redirect = r.location[r.location.length - 1];
+        if (/30\d/.test(String(r.status))) return { tab: new Map([['redirect_url', redirect]]), str: `Did not follow redirect to ${redirect}` };
+      }
+      if (r.body == null) return undefined;
+      const m = /<[Tt][Ii][Tt][Ll][Ee][^>]*>([^<]*)<\/[Tt][Ii][Tt][Ll][Ee]>/.exec(r.body), title = m ? m[1] : null;
+      let shown;
+      if (title != null && title !== '') { shown = title.replace(/[\n\r\t]/g, ''); if (shown.length > 65) shown = shown.slice(0, 62) + '...'; }
+      else shown = "Site doesn't have a title" + (r.header['content-type'] ? ` (${r.header['content-type']}).` : '.');
+      const tab = new Map();
+      if (title != null) tab.set('title', title);
+      if (redirect != null) tab.set('redirect_url', redirect);
+      return { tab, str: shown + (redirect != null ? `\nRequested resource was ${redirect}` : '') };
+    },
+  },
+  'http-methods': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      const SAFE = ['GET', 'HEAD', 'POST', 'OPTIONS'], UNSAFE = ['DELETE', 'PUT', 'CONNECT', 'TRACE'];
+      const path = A.arg('url-path') ?? '/', retest = A.arg('retest') ?? false, testAll = A.arg('test-all') ?? false;
+      let r = yield* A.http.generic('OPTIONS', path), optLine = null;
+      if (r.status == null) A.debug(1, `OPTIONS ${path} failed.`);
+      else {
+        optLine = r.statusLine;
+        A.debug(1, `HTTP Status for OPTIONS is ${r.status}`);
+        if (!(r.header.allow || r.header.public)) A.debug(1, `No Allow or Public header in OPTIONS response (status code ${r.status})`);
+      }
+      // merge_headers：Allow 與 Public 照「,%s*」切開，去掉重複的
+      const methods = [], seen = new Set();
+      for (const n of ['allow', 'public']) if (r.header[n] != null) for (const v of r.header[n].split(/,\s*/)) { if (!seen.has(v)) methods.push(v); seen.add(v); }
+      const toTest = SAFE.filter((m) => !methods.includes(m));
+      if (testAll) toTest.push(...UNSAFE.filter((m) => !methods.includes(m)));
+      const rnd = yield* A.http.generic(A.randomString(4, 'abcdefghijklmnopqrstuvwxyz').toUpperCase(), path);
+      if (rnd.status != null) A.debug(1, `Response Code to Random Method is ${rnd.status}`); else A.debug(1, `Random Method ${path} failed.`);
+      // check_allowed：405、501 不算；4xx、5xx 跟亂編的方法一樣的也不算
+      const lines = {};
+      for (const m of toTest) {
+        r = yield* A.http.generic(m, path);
+        if (r.status == null || r.status === 405 || r.status === 501 || (r.status >= 400 && r.status < 600 && r.status === rnd.status)) continue;
+        A.debug(2, `Method ${m} not in OPTIONS found to exist. STATUS ${r.status}`);
+        methods.push(m); lines[m] = r.statusLine;
+      }
+      const out = new Map();
+      if (A.verbose > 0 && methods.length) out.set('Supported Methods', new Tostr([...methods], methods.join(' ')));
+      const risky = methods.filter((m) => !SAFE.includes(m));
+      if (risky.length) out.set('Potentially risky methods', new Tostr(risky, risky.join(' ')));
+      if (path !== '/') out.set('Path tested', path);
+      if (retest) {
+        const sl = new Map();
+        for (const m of methods) {
+          let s;
+          if (m === 'OPTIONS') s = optLine;
+          else if (toTest.includes(m)) s = lines[m];
+          else { const x = yield* A.http.generic(m, path); s = x.status == null ? 'Error getting response' : x.statusLine; }
+          sl.set(m, String(s).replace(/\r|\n/g, ''));
+        }
+        out.set('Status Lines', sl);
+      }
+      return out.size ? { tab: out } : undefined;
+    },
+  },
+  'http-robots.txt': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      const r = yield* A.http.get('/robots.txt');
+      if (r.status !== 200) return undefined;
+      const v = A.verbose + A.debugging * 2, out = [];
+      // buildOutput：重複的（或只差第一個字）不要；一行湊到 50 個字就在下一個前面換行（last_len 是這個執行緒的區域變數）
+      let last = 0;
+      const add = (w) => {
+        if (!w.length) return;
+        for (const x of out) if (w === x || w === x.slice(1)) return;
+        if (last === 0 || last + w.length <= 50) { last += w.length; out.push(w); } else { last = 0; out.push('\n' + w); }
+      };
+      for (const line of String(r.body).split(/[\r\n]+/)) for (const m of line.matchAll(/[Dd]isallow:\s*(.*)/g)) add(m[1].replace(/\s*#.*/, ''));
+      const n = out.length;
+      if (n === 0) return undefined;
+      let detail = v > 1 && v < 5 ? 40 : v >= 5 ? n : 15;
+      if (detail > n) detail = n;
+      return { str: `${n} disallowed ${n === 1 ? 'entry ' : 'entries '}${detail === 0 || detail === n ? '\n' : `(${detail} shown)\n`}${out.slice(0, detail).join(' ')}` };
+    },
+  },
+  'http-favicon': {
+    rule: (H, P) => shortHttp(P),
+    *action(A, H, P) {
+      const root = A.arg('favicon.root') ?? '', uri = A.arg('favicon.uri');
+      let ans = null;
+      if (uri != null) { ans = yield* A.http.get(root + '/' + uri); A.debug(4, `Using URI ${uri}`); }
+      else {
+        const idx = yield* A.http.get(root + '/');
+        if (idx.status === 200 || idx.status === 503) {
+          const icon = parseIcon(idx.body || '');
+          if (icon) {
+            A.debug(1, `Got icon URL ${icon}.`);
+            const u = iconRel(icon, hostnameOf(H), root);
+            if (u && (u.host === H.ip || u.host === H.targetname || u.host === (H.name !== '' && H.name)) && u.port === P.number) ans = yield* A.http.get(u.path, {}, u.host);
+          }
+        }
+        if (!ans || ans.status !== 200) { ans = yield* A.http.get(root + '/favicon.ico'); A.debug(4, 'Using default URI.'); }
+      }
+      if (!ans || ans.status !== 200) { A.debug(1, 'No favicon found.'); return undefined; }
+      const sum = md5Of(ans.body).toUpperCase();
+      if (FAVICON_DB[sum]) return { str: FAVICON_DB[sum] };
+      return A.verbose > 0 ? { str: `Unknown favicon MD5: ${sum}` } : undefined;
+    },
+  },
+  'http-auth': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      const r = yield* A.http.get(A.arg('path') ?? '/', { bypass_cache: true });
+      if (r.status !== 401) return undefined;
+      // 狀態列用「^(.*)\r?\n$」取：.* 是貪婪的，\r 留在標題裡（螢幕上印成 \x0D）
+      const res = [];
+      res.name = (/^([\s\S]*)\r?\n$/.exec(r.statusLine) || [])[1];
+      const wa = r.header['www-authenticate'];
+      if (wa == null) { res.push(`Server returned status ${r.status} but no WWW-Authenticate header.`); return { str: formatOutput(A.debugging, true, res) }; }
+      const ch = authChallenges(wa);
+      if (!ch) { res.push(`Server returned status ${r.status} but the WWW-Authenticate header could not be parsed.`, `WWW-Authenticate: ${wa}`); return { str: formatOutput(A.debugging, true, res) }; }
+      const tab = [];
+      for (const c of ch) {
+        let line = c.scheme;
+        const keys = c.params ? A.pairs(Object.keys(c.params)) : [];
+        for (const k of keys) line += ` ${k}=${c.params[k]}`;
+        res.push(line);
+        tab.push(new Map(A.pairs(['scheme', ...(c.params ? ['params'] : [])]).map((k) => [k, k === 'scheme' ? c.scheme : new Map(keys.map((x) => [x, c.params[x]]))])));
+      }
+      return { tab, str: formatOutput(A.debugging, true, res) };
+    },
+  },
+  'http-generator': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      const path = A.arg('http-generator.path') ?? '/', red = tonum(A.arg('http-generator.redirects')) ?? 3;
+      const r = yield* A.http.get(path, { redirect_ok: red });
+      const m = r && r.body != null ? /<meta name=["']?generator["']? content=["']([^"']*)["'] ?\/?>/i.exec(r.body) : null;
+      return m ? { str: m[1] } : undefined;
+    },
+  },
+  'http-git': {
+    rule: (H, P) => shortHttp(P),
+    *action(A, H, P) {
+      const ra = A.arg('http-git.root');
+      const roots = Array.isArray(ra) ? ra : ra == null ? ['/'] : typeof ra === 'object' ? [] : [String(ra)];
+      let out = null;
+      const FP = [[/\.scala_dependencies/, 'Scala application'], [/npm-debug\.log/, 'node.js application'], [/joomla\.xml/, 'Joomla! site'], [/jboss\/server/, 'JBoss Java web application'],
+        [/wp-\*\.php/, 'WordPress site'], [/app\/config\/database\.php/, 'CakePHP web application'], [/sites\/default\/settings\.php/, 'Drupal site'], [/local_settings\.py/, 'Django web application'],
+        [/\/\.bundle/, 'Ruby on Rails web application'], [/\.py[dco]/, 'Python application'], [/\.jsp/, 'JSP web application'], [/\.bundle/, 'Ruby application'], [/\.class/, 'Java application'], [/\.php/, 'PHP application']];
+      for (let root of roots) {
+        root = String(root);
+        if (!root.endsWith('/')) root += '/';
+        if (!root.startsWith('/')) root = '/' + root;
+        const head = yield* A.http.get(root + '.git/HEAD');
+        if (!(head.status === 200 && (/^ref: /.test(head.body) || /^[0-9A-Fa-f]{40}/.test(head.body)))) continue;
+        out ||= new Map();
+        const repo = ['.gitignore', '.git/COMMIT_EDITMSG', '.git/config', '.git/description', '.git/info/exclude'];
+        const got = yield* A.http.pipeline(repo.map((n) => ({ path: root + n })));
+        const rep = {};
+        repo.forEach((n, i) => { rep[n] = got[i]; });
+        const ok = (n) => rep[n].status === 200;
+        const loc = new Map(), names = A.pairs(repo);
+        out.set(`${H.ip}:${P.number}${root}.git/`, loc);
+        loc.set('files-found', new Map(names.map((n) => [n, ok(n)])));
+        for (const n of names) if (ok(n)) for (const pat of ['bug', 'key', 'passw', 'pw', 'user', 'secret', 'uid']) if (String(rep[n].body).includes(pat)) {
+          if (!loc.has('interesting-matches')) loc.set('interesting-matches', new Map());
+          const im = loc.get('interesting-matches');
+          if (!im.has(n)) im.set(n, []);
+          im.get(n).push(pat);
+        }
+        if (ok('.git/COMMIT_EDITMSG')) loc.set('last-commit-message', rep['.git/COMMIT_EDITMSG'].body);
+        if (ok('.git/description')) loc.set('repository-description', rep['.git/description'].body);
+        if (ok('.git/config')) { const rm = [...String(rep['.git/config'].body).matchAll(/\n\s*url\s*=\s*(\S*\/\S*)/g)].map((m) => m[1]); if (rm.length) loc.set('remotes', rm); }
+        for (const f of ['.gitignore', '.git/info/exclude']) if (ok(f)) for (const [re, name] of FP) if (re.test(rep[f].body)) {
+          if (!loc.has('project-type')) loc.set('project-type', new Map());
+          const pt = loc.get('project-type');
+          if (!pt.has(f)) pt.set(f, []);
+          pt.get(f).push(name);
+        }
+      }
+      if (!out) return undefined;
+      // eslint-disable-next-line no-control-regex
+      const summarize = (s) => { s = s == null || s === '' ? '<unknown>' : String(s); const n = s.length; s = s.slice(0, 60).replace(/[\x00-\x1f\x7f]/g, ' '); return n > 60 ? s + '...' : s; };
+      const normal = [];
+      for (const [location, info] of out) {
+        const nw = [];
+        nw.name = location;
+        let tried = 0, okc = 0;
+        for (const v of info.get('files-found').values()) { tried++; if (v) okc++; }
+        nw.push(tried - okc <= 2 ? 'Git repository found!' : `Potential Git repository found (found ${okc + 1}/${tried + 1} expected files)`);
+        for (const [n, ms] of info.get('interesting-matches') || []) nw.push(`${n} matched patterns '${ms.join("' '")}'`);
+        if (info.has('repository-description')) nw.push('Repository description: ' + summarize(info.get('repository-description')));
+        if (info.has('last-commit-message')) nw.push('Last commit message: ' + summarize(info.get('last-commit-message')));
+        if (info.has('remotes')) { const rm = [...info.get('remotes')]; rm.name = 'Remotes:'; nw.push(formatOutput(A.debugging, true, rm).replace(/^\n/, '')); }
+        for (const [n, types] of info.get('project-type') || []) nw.push(`Project type: ${types[0]} (guessed from ${n})`);
+        normal.push(nw);
+      }
+      return { tab: out, str: formatOutput(A.debugging, true, normal) };
+    },
+  },
+  'http-cookie-flags': {
+    rule: (H, P) => shortHttp(P),
+    *action(A, H, P) {
+      const SESS = [/^PHPSESSID$/, /^CFID$/, /^CFTOKEN$/, /^VOXSQSESS$/, /^CAKEPHP$/, /^FedAuth$/, /^ASPXAUTH$/, /^session$/, /[Ss][Ee][Ss][Ss][Ii][Oo][Nn][^A-Za-z]*[Ii][Dd]/];
+      const spPath = A.arg('path'), spCookie = A.arg('cookie');
+      const isSess = spCookie == null ? (n) => SESS.some((re) => re.test(n)) : (n) => n === spCookie;
+      const paths = [];
+      if (spPath == null) {
+        A.debug(2, 'path script-arg is nil; checking / and anything from http-enum');
+        paths.push('/', ...((((A.registry[H.ip] || {}).www || {})[P.number] || {}).all_pages || []));
+      } else { if (A.verbose >= 1) A.debug(0, `path script-arg is ${spPath}; checking only that path`); paths.push(spPath); }
+      const all = new Map();
+      for (const path of paths) {
+        A.debug(1, `start check of ${path}`);
+        const r = yield* A.http.get(path);
+        if (r.status == null) { A.debug(1, `Error retrieving ${path}: ${r.statusLine}`); continue; }
+        const pi = new Map();
+        for (const c of r.cookies) {
+          A.debug(2, `  cookie: ${c.name}`);
+          const iss = [];
+          if (isSess(c.name)) {
+            A.debug(2, '    IS a session cookie');
+            // port.service：-sV 認成 ssl/http 的服務名稱還是 http，只有沒做 -sV 的 443（https）才會檢查 secure
+            if (P.ver.name === 'https' && !c.secure) { A.debug(2, '    * no secure flag and https'); iss.push('secure flag not set and HTTPS in use'); }
+            if (!c.httponly) { A.debug(2, '    * no httponly'); iss.push('httponly flag not set'); }
+          }
+          if (iss.length) pi.set(c.name, iss);
+        }
+        A.debug(1, `end check of ${path} : ${pi.size} issues found`);
+        if (pi.size) all.set(path, pi);
+      }
+      return all.size ? { tab: all } : undefined;
+    },
+  },
+  'http-cors': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      const origin = A.rawArg('http-cors.origin') ?? 'example.com', allowed = [];
+      for (const m of ['HEAD', 'GET', 'POST', 'PUT', 'DELETE', 'TRACE', 'OPTIONS', 'CONNECT', 'PATCH']) {
+        const r = yield* A.http.generic('OPTIONS', '/', { header: { Origin: origin, 'Access-Control-Request-Method': m } });
+        const ao = r.header['access-control-allow-origin'], am = r.header['access-control-allow-methods'];
+        // origin_ok(aorigins, response)：拿去比的是整個回應（不是 Origin），所以只有「*」算數
+        if (ao === '*' && am != null && am.split(' ').join('').split(',').includes(m)) allowed.push(m);
+      }
+      return allowed.length ? { str: allowed.join(' ') } : undefined;
+    },
+  },
+  'http-webdav-scan': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      const path = A.arg('path') ?? '/', out = new Map(), put = (m, k, v) => { if (v != null) m.set(k, v); };
+      let enabled = false;
+      let r = yield* A.http.generic('OPTIONS', path);
+      if (r.status === 200) {
+        const info = new Map();
+        put(info, 'Server Type', r.header.server); put(info, 'Allowed Methods', r.header.allow); put(info, 'Public Options', r.header.public);
+        info.set('WebDAV', false); put(info, 'Server Date', r.header.date);
+        // X-MSDAVEXT：腳本用大寫去查（標頭名稱都轉成小寫了），永遠查不到
+        if (r.header.dav && r.header.dav.includes('1')) { info.set('WebDAV', true); info.set('WebDAV type', /apache/.test(r.header.dav) ? 'Apache DAV' : 'Unknown'); }
+        if (info.get('WebDAV')) { enabled = true; A.debug(1, 'Target has WebDAV enabled.'); for (const k of A.pairs([...info.keys()])) if (k !== 'WebDAV') out.set(k, info.get(k)); }
+        else A.debug(1, "Target isn't reporting WebDAV");
+      }
+      r = yield* A.http.generic('PROPFIND', path, { header: { Depth: 1, 'Content-Length': 0 } });
+      if (r.status === 207) {
+        const dav = new Map(), body = String(r.body);
+        dav.set('WebDAV', body.includes('<D:status>HTTP/1.1 200 OK</D:status>'));
+        put(dav, 'Server Type', r.header.server); put(dav, 'Server Date', r.header.date);
+        const ips = new Set();
+        for (const re of [/(?<![0-9])192\.168\.\d+\.\d+/g, /(?<![0-9])10\.\d+\.\d+\.\d+/g, /(?<![0-9])172\.1[6-9]\.\d+\.\d+/g, /(?<![0-9])172\.2\d\.\d+\.\d+/g, /(?<![0-9])172\.3[01]\.\d+\.\d+/g]) {
+          for (const m of body.matchAll(re)) if (m[0].split('.').every((o) => Number(o) <= 255)) ips.add(m[0]);
+        }
+        if (ips.size) dav.set('Exposed Internal IPs', A.pairs([...ips]));
+        dav.set('Directory Listing', [...body.matchAll(/<.*?[hH][rR][eE][fF][^>]*?>(.*?)<\/.*?[hH][rR][eE][fF]>/gs)].map((m) => m[1]));
+        if (dav.get('WebDAV')) {
+          for (const k of A.pairs([...dav.keys()])) if (!out.has(k) && k !== 'WebDAV') out.set(k, dav.get(k));
+          if (!enabled) A.debug(1, 'Target has WebDAV enabled.');
+        }
+      }
+      return out.size ? { tab: out } : undefined;
+    },
+  },
+  'xmlrpc-methods': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      const url = A.arg('url') ?? '/', o = { header: { 'Content-Type': 'application/x-www-form-urlencoded' } };
+      const r = yield* A.http.post(url, o, '<methodCall> <methodName>system.listMethods</methodName> <params></params> </methodCall>');
+      if (!(r && r.status != null && r.body != null)) { A.debug(1, 'HTTP POST failed'); return undefined; }
+      if (r.status === 200 && r.body.includes('<value><string>system.listMethods</string></value>')) {
+        const list = [];
+        saxTexts(r.body, (name, t) => { if (name === 'string') list.push(t); });
+        const out = new Map([['Supported Methods', list]]);
+        if (A.verbose > 1 && list.includes('system.methodHelp')) {
+          const help = new Map();
+          for (const m of list) {
+            const x = yield* A.http.post(url, o, `<methodCall> <methodName>system.methodHelp</methodName> <params> <param><value> <string>${m}</string> </value></param> </params> </methodCall>`);
+            let d = null;
+            if (x && x.status === 200) saxTexts(x.body, (name, t) => { if (name === 'string') d = t.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&'); });
+            help.set(m, d ?? 'Empty system.methodHelp output.');
+          }
+          // set_80_columns：每個方法一段，說明的字湊到 78 個字以內換行
+          let s = '';
+          for (const m of A.pairs([...help.keys()])) {
+            s += `    ${m}:\n\n`;
+            let line = [], ll = 0;
+            for (const w of help.get(m).split(/\s+/).filter(Boolean)) { if (w.length + ll + 1 < 78) { line.push(w); ll += w.length + 1; } else { s += line.join(' ') + '\n'; ll = w.length + 1; line = [w]; } }
+            s += line.join(' ') + '\n\n';
+          }
+          out.set('Supported Methods', new Tostr(help, '\n' + s));
+        }
+        return { tab: out };
+      }
+      if (r.body.includes('<name>faultCode</name>')) return { tab: new Map([['error', "XMLRPC instance doesn't support introspection."]]), str: "XMLRPC instance doesn't support introspection." };
+      return undefined;
+    },
+  },
+  'http-ls': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      // ls.lua 的設定：http-ls.maxdepth（1）、maxfiles（10）、empty（false）
+      const cfg = (n, def) => { const v = A.arg(n); if (v == null) return def; if (typeof def === 'number') return tonum(v) ?? def; return !/^(false|0|no)$/i.test(String(v)); };
+      const url = A.arg('url') ?? '/', maxfiles = cfg('maxfiles', 10), rows = [['SIZE', 'TIME', 'FILENAME']], info = [];
+      const PATS = [/<[Aa] [Hh][Rr][Ee][Ff]="([^"]+)">[^<]+<\/[Aa]> *<\/[Tt][Dd]><[Tt][Dd][^>]*> *([0-9]+-[A-Za-z0-9]+-[0-9]+ [0-9]+:[0-9]+) *<\/[Tt][Dd]><[Tt][Dd][^>]*> *([^<]*?) *<\/[Tt][Dd]>/g,
+        /<[Aa] [Hh][Rr][Ee][Ff]="([^"]+)">[^<]+<\/[Aa]> *([0-9]+-[A-Za-z0-9]+-[0-9]+ [0-9]+:[0-9]+) *([^ \r\n]+)/g];
+      const add = (f) => { rows.push(f); return maxfiles === 0 || maxfiles > rows.length - 1; };
+      function* list(u, depth, base) {
+        const r = yield* A.http.get(u);
+        if (r.location || r.body == null) return true;
+        if (!/<[Tt][Ii][Tt][Ll][Ee][^>]*> *[Ii][Nn][Dd][Ee][Xx] +[Oo][Ff]/.test(r.body)) return true;
+        for (const re of PATS) for (const m of r.body.matchAll(re)) {
+          let f = m[1];
+          const size = m[3], dir = f.endsWith('/') || size === '' || size === '-';
+          if (!add([size, m[2], base + f])) return false;
+          if (dir) {
+            if (!f.endsWith('/')) f += '/';
+            const c = depth > 0 ? yield* list(u + f, depth - 1, base + f) : depth < 0 ? yield* list(u + f, -1, base + f) : true;
+            if (!c) return false;
+          }
+        }
+        return true;
+      }
+      if (!(yield* list(url, cfg('maxdepth', 1), ''))) { const t = `maxfiles limit reached (${maxfiles})`; A.debug(1, `info [${url}]: ${t}`); info.push(t); }
+      if (rows.length === 1 && !info.length && !cfg('empty', false)) return undefined;
+      const text = [`Volume ${url}`, ...info.map((l) => `  ${l}`), ...(rows.length > 1 ? [tabDump(rows)] : []), ''].join('\n');
+      const vol = new Map([['volume', url]]);
+      if (info.length) vol.set('info', info);
+      if (rows.length > 1) vol.set('files', rows.slice(1).map((r) => new Map([['size', r[0]], ['time', r[1]], ['filename', r[2]]])));
+      return { tab: new Map([['volumes', [vol]], ['total', new Map([['files', String(rows.length - 1)], ['bytes', '0']])]]), str: text };
+    },
+  },
+  'http-ntlm-info': {
+    rule: (H, P) => shortHttp(P),
+    *action(A, H) {
+      // http.get 有快取：同一個路徑別的腳本問過了，就拿快取的回應（帶 NTLM 的這個要求根本沒送出去）
+      const r = yield* A.http.get(A.arg('root') ?? '/', { header: { Authorization: 'NTLM ' + NTLM_NEGOTIATE } });
+      const m = /NTLM ([a-zA-Z0-9/+=]*)/.exec(r.header['www-authenticate'] || '');
+      if (!m) return undefined;
+      let blob = '';
+      try { blob = atob(m[1]); } catch { blob = ''; }
+      const d = ntlmInfo(blob), out = new Map();
+      // datetime.record_skew（遊戲裡沒有用 NTLM 的網站伺服器，時間差沒有記）
+      out.set('Target_Name', d.target_realm);
+      if (d.netbios_domain_name) out.set('NetBIOS_Domain_Name', d.netbios_domain_name);
+      if (d.netbios_computer_name) out.set('NetBIOS_Computer_Name', d.netbios_computer_name);
+      if (d.dns_domain_name) out.set('DNS_Domain_Name', d.dns_domain_name);
+      if (d.fqdn) out.set('DNS_Computer_Name', d.fqdn);
+      if (d.dns_forest_name) out.set('DNS_Tree_Name', d.dns_forest_name);
+      if (d.os_major_version != null) out.set('Product_Version', `${d.os_major_version}.${d.os_minor_version}.${d.os_build}`);
+      return { tab: out };
+    },
+  },
+  'http-svn-info': {
+    rule: (H, P) => shortHttp(P),
+    *action(A, H, P) {
+      const EL = { 'repository-uuid': 'Repository UUID', 'version-name': 'Last Changed Rev', 'creator-displayname': 'Last Changed Author', getlastmodified: 'Last Changed Date',
+        'baseline-relative-path': 'Relative URL', href: 'Repository Root', getcontentlength: 'file' };
+      const url = A.arg('url') ?? '/', o = { header: { Depth: 0 } };
+      let r = yield* A.http.generic('PROPFIND', url, o);
+      if (r.status !== 207) return undefined;
+      const got = {};
+      saxTexts(r.body, (name, t) => { if (EL[name]) got[EL[name]] = t; });
+      if (!Object.keys(got).length) return undefined;
+      const out = new Map(), svc = P.ver.name;
+      const tail = (/\/([^/]*)$/.exec(url) || [])[1];
+      out.set('Path', tail != null && tail.length > 0 ? tail : (/\/([^/]*)\/$/.exec(url) || [])[1] ?? '.');
+      if (got.file != null && tail != null) out.set('Name', tail);
+      if (H.targetname) out.set('URL', svc + '://' + H.targetname + url);
+      out.set('Relative URL', got['Relative URL'] != null ? '^/' + got['Relative URL'] : '^/');
+      const rr = String(got['Repository Root'] ?? '').replace(/\/!svn[\s\S]*/, '');
+      got['Repository Root'] = rr.length > 0 ? rr : '/';
+      if (H.targetname == null) throw new Error("attempt to concatenate a nil value (field 'targetname')");
+      out.set('Repository Root', svc + '://' + H.targetname + got['Repository Root']);
+      if (got['Repository UUID'] != null) out.set('Repository UUID', got['Repository UUID']);
+      if (url !== got['Repository Root']) {
+        const tmp = {};
+        r = yield* A.http.generic('PROPFIND', got['Repository Root'], o);
+        if (r.status === 207) { saxTexts(r.body, (name, t) => { if (EL[name]) tmp[EL[name]] = t; }); if (tmp['Last Changed Rev'] != null) out.set('Revision', tmp['Last Changed Rev']); }
+      } else if (got['Last Changed Rev'] != null) out.set('Revision', got['Last Changed Rev']);
+      out.set('Node Kind', got.file == null ? 'directory' : 'file');
+      for (const k of ['Last Changed Author', 'Last Changed Rev', 'Last Changed Date']) if (got[k] != null) out.set(k, got[k]);
+      return { tab: out };
+    },
+  },
+  'http-svn-enum': {
+    rule: (H, P) => shortHttp(P),
+    *action(A) {
+      const count = tonum(A.arg('count')) ?? 1000, url = A.arg('url') ?? '/';
+      let r = yield* A.http.generic('PROPFIND', url, { header: { Depth: 0 } });
+      if (r.status !== 207) return undefined;
+      let rev = null;
+      saxTexts(r.body, (name, t) => { if (name === 'version-name') rev = tonum(t); });
+      if (rev == null) return undefined;
+      const start = rev > count ? rev - count : 1;
+      r = yield* A.http.generic('REPORT', url, { header: { Depth: 1 }, content: `<?xml version="1.0"?> <S:log-report xmlns:S="svn:"> <S:start-revision>${start}</S:start-revision> <S:discover-changed-paths/> </S:log-report>` });
+      if (r.status !== 200) return undefined;
+      const EL = { 'creator-displayname': 'author', 'version-name': 'version', date: 'date' }, users = new Map();
+      let tmp = {};
+      const cb = (name, t) => {
+        if (!EL[name]) return;
+        tmp[EL[name]] = name === 'date' ? t.slice(0, 10) : t;
+        if (tmp.date && tmp.version && tmp.author) { const u = users.get(tmp.author); users.set(tmp.author, [u ? u[0] + 1 : 1, tmp.version, tmp.date]); }
+      };
+      cb.close = (name) => { if (name === 'log-item') tmp = {}; };
+      saxTexts(r.body, cb);
+      if (!users.size) return undefined;
+      const rows = [[], ['Author', 'Count', 'Revision', 'Date'], ...A.pairs([...users.keys()]).map((a) => [a, ...users.get(a).map(String)])];
+      return { str: tabDump(rows) };
+    },
+  },
+  'http-open-proxy': {
+    rule: (H, P) => pos([8123, 3128, 8000, 8080], ['polipo', 'squid-http', 'http-proxy'])(H, P),
+    *action(A) {
+      // proxy.lua：自己開 socket（逾時 10 秒），送一個要求、收一次就關
+      function* test(req, pattern) {
+        const k = yield* A.sock(10000);
+        if (!k) return [false, null, null];
+        A.send(k, req);
+        const x = yield { op: 'recv', sock: k };
+        A.close(k);
+        if (!x.ok) return [false, null, null];
+        const res = x.data, headPart = /\r?\n\r?\n/.test(res) ? /^([\s\S]*?)\r?\n\r?\n/.exec(res)[1] : res;
+        const code = /^http\/\d\.\d\s*200/.test(headPart.toLowerCase()) || /^http\/\d\.\d\s*30[12]/.test(headPart.toLowerCase());
+        if (pattern) return [code && res.split('\n').some((l) => luaRe(pattern.toLowerCase()).test(l.toLowerCase())), res, code];
+        return [code, res, null];
+      }
+      function* get(url, host, pat) { A.debug(1, `GET Request: GET ${url} HTTP/1.0\r\nHost: ${host}\r\n\r\n`); return yield* test(`GET ${url} HTTP/1.0\r\nHost: ${host}\r\n\r\n`, pat); }
+      function* head(url, host, pat) { A.debug(1, `HEAD Request: HEAD ${url} HTTP/1.0\r\nHost: ${host}\r\n\r\n`); return yield* test(`HEAD ${url} HTTP/1.0\r\nHost: ${host}\r\n\r\n`, pat); }
+      function* conn(host) { A.debug(1, `CONNECT Request: CONNECT ${host}:80 HTTP/1.0\r\n\r\n`); return (yield* test(`CONNECT ${host}:80 HTTP/1.0\r\n\r\n`, false))[0]; }
+      const testUrl = A.rawArg('proxy.url') ?? false;
+      let pattern = A.rawArg('proxy.pattern') ?? false;
+      if (pattern) pattern = '.*' + pattern + '.*';
+      if (testUrl) {
+        const u = /^http:\/\/.*/.test(testUrl) ? testUrl : 'http://' + testUrl;
+        if (u !== testUrl) A.debug(1, 'URL missing scheme. URL concatenated to http://');
+        const hn = urlParse(u).host, res = [];
+        if ((yield* get(u, hn, pattern))[0]) res.push('GET');
+        if ((yield* head(u, hn, pattern))[0]) res.push('HEAD');
+        if (yield* conn(hn)) res.push('CONNECTION');
+        return res.length ? { str: 'Potentially OPEN proxy.\nMethods supported: ' + res.join(' ') } : undefined;
+      }
+      // default_test：先試 Google（Server: gws），狀態碼對但內容不對再試 Wikipedia、Computer History Museum
+      const res = [];
+      let ok = false, cok = false;
+      const g1 = yield* get('http://www.google.com', 'www.google.com', '^server: gws'), h1 = yield* head('http://www.google.com', 'www.google.com', '^server: gws'), c1 = yield* conn('www.google.com');
+      if (g1[0]) { ok = true; res.push('GET'); }
+      if (h1[0]) { ok = true; res.push('HEAD'); }
+      if (c1) { cok = true; res.push('CONNECTION'); }
+      if (ok) return { str: 'Potentially OPEN proxy.\nMethods supported: ' + res.join(' ') };
+      if (!(g1[2] || h1[2] || c1)) return undefined;
+      A.debug(1, 'Test 1 - Google Web Server\nReceived valid status codes, but pattern does not match');
+      const g2 = yield* get('http://www.wikipedia.org', 'www.wikipedia.org', 'wikimedia'), h2 = yield* head('http://www.wikipedia.org', 'www.wikipedia.org', 'wikimedia'), c2 = yield* conn('www.wikipedia.org');
+      if (g2[0]) { ok = true; res.push('GET'); }
+      if (h2[0]) { ok = true; res.push('HEAD'); }
+      if (c2) { if (!cok) res.push('CONNECTION'); cok = true; }
+      if (ok) return { str: 'Potentially OPEN proxy.\nMethods supported: ' + res.join(' ') };
+      if (!(g2[2] || h2[2] || c2)) return undefined;
+      A.debug(1, 'Test 2 - Wikipedia.org\nReceived valid status codes, but pattern does not match');
+      const g3 = yield* get('http://www.computerhistory.org', 'www.computerhistory.org', 'museum'), c3 = yield* conn('www.computerhistory.org');
+      if (g3[0]) { ok = true; res.push('GET'); }
+      if (c3) { if (!cok) res.push('CONNECTION'); cok = true; }
+      if (ok) return { str: 'Potentially OPEN proxy.\nMethods supported:' + res.join(' ') };
+      if (!g3[2]) A.debug(1, 'Test 3 - Computer History\nReceived valid status codes, but pattern does not match');
+      const body = (s) => (s && /\r?\n\r?\n/.test(s) ? /^[\s\S]*?\r?\n\r?\n([\s\S]*)$/.exec(s)[1] : null);
+      const same = (a, b) => body(a) != null && body(b) != null && body(a) === body(b);
+      if (same(g1[1], g2[1]) && same(g2[1], g3[1])) return { str: 'Proxy might be redirecting requests' };
+      if (cok) return { str: 'Potentially OPEN proxy.\nMethods supported:' + res.join(' ') };
+      return undefined;
+    },
+  },
+  'http-cisco-anyconnect': {
+    // shortport.ssl（必要的話在規則裡真的去探）而且 shortport.http
+    *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) && shortHttp(P); },
+    *action(A, H, P) {
+      const ver = A.arg('anyconnect.version') ?? '3.1.05160', grp = A.arg('anyconnect.group') ?? 'VPN', ua = A.arg('anyconnect.ua') ?? `AnyConnect Darwin_i386 ${ver}`;
+      // args_mac 是模組層級的：同一次執行只產生一次
+      const mac = A.arg('anyconnect.mac') ?? (A.mod.anyconnectMac ||= A.rbytes(6).split('').map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join(':'));
+      const data = `<?xml version="1.0" encoding="UTF-8"?>\n<config-auth client="vpn" type="init" aggregate-auth-version="2">\n<version who="vpn">${ver}</version>\n`
+        + `<device-id device-type="MacBookAir4,1" platform-version="10.9.2" unique-id="${A.randomString(128, '0123456789ABCDEF')}">mac-intel</device-id>\n<mac-address-list>\n<mac-address>${mac}</mac-address></mac-address-list>\n`
+        + `<group-select>${grp}</group-select>\n<group-access>https://${H.ip}:${P.number}</group-access>\n</config-auth>`;
+      const o = { header: { 'User-Agent': ua, Accept: '*/*', 'Accept-Encoding': 'identity', 'X-Transcend-Version': 1, 'X-Aggregate-Auth': 1, 'X-AnyConnect-Platform': 'mac-intel' }, no_cache: true,
+        redirect_ok: () => { let c = 5; return () => { if (c === 0) return false; c--; return true; }; } };
+      let path = '/', hn = hostnameOf(H), err = null, attr = {};
+      let r = yield* A.http.head(path, o);
+      if (r.status !== 200) err = 'Failed to connect to SSL VPN server';
+      else if (r.location) { const u = urlParse(r.location[r.location.length - 1]); if (u.host) hn = u.host; path = u.path; }
+      if (!err) {
+        r = yield* A.http.post(path, o, data, hn);
+        if (r.status !== 200 || r.body == null) err = 'Not a Cisco ASA or unsupported version';
+        else {
+          const body = r.body.replace(/\r?\n/g, '');
+          for (const tag of ['version', 'tunnel-group', 'group-alias', 'config-hash', 'host-scan-ticket', 'host-scan-token', 'host-scan-base-uri', 'host-scan-wait-uri', 'banner']) {
+            const m = new RegExp(`<${tag}[\\s\\S]*?>([\\s\\S]*)</${tag}>`).exec(body);
+            if (m) attr[tag] = m[1];
+          }
+          if (attr.version == null) err = 'Not a Cisco ASA or unsupported version'; else attr.host = hn;
+        }
+      }
+      if (err) { const s = formatOutput(A.debugging, false, err); return s == null ? undefined : { str: s }; }
+      const tags = ['version', 'tunnel-group', 'group-alias', 'config-hash', 'host-scan-ticket', 'host-scan-token', 'host-scan-base-uri', 'host-scan-wait-uri', 'host'];
+      if (A.verbose > 2) tags[tags.length - 1] = 'banner';
+      return { tab: new Map(tags.filter((t) => attr[t] != null).map((t) => [t, attr[t]])) };
+    },
+  },
+  // ───── Hadoop、HBase、Flume 的網頁介面（自己的埠，或 HTTP 的服務開在不常見的埠上都會去問） ─────
+  'hadoop-datanode-info': {
+    rule: (H, P) => httpOdd(50075, 'hadoop-datanode')(H, P),
+    *action(A, H, P) {
+      const r = yield* hadoopGet(A, H, P, '/browseDirectory.jsp'), out = new Map();
+      if (hadoopOk(r)) {
+        const m = /([^\]["]+)">Log/.exec(pct(r.body));
+        if (m) { P.ver.name = 'hadoop-datanode'; P.ver.product = 'Apache Hadoop'; A.setVersion('hardmatched'); A.debug(1, `Logs ${m[1]}`); out.set('Logs', m[1]); }
+      }
+      return out.size ? { tab: out } : undefined;
+    },
+  },
+  'hadoop-tasktracker-info': {
+    rule: (H, P) => httpOdd(50060, 'hadoop-tasktracker')(H, P),
+    *action(A, H, P) {
+      const r = yield* hadoopGet(A, H, P, '/tasktracker.jsp'), out = new Map();
+      if (!hadoopOk(r)) return undefined;
+      const body = pct(r.body);
+      A.debug(2, `Body ${body}\n`);
+      const v = /Version:<\/b>\s*([^\][<]+)/.exec(r.body);
+      if (v) {
+        const no = (/([^\][,]+)/.exec(v[1]) || [])[1], hash = (/[^\][,]+\s+([A-Za-z0-9]+)/.exec(v[1]) || [])[1];
+        A.debug(1, `Version ${no} (${hash})`);
+        out.set('Version', `${no} (${hash})`); P.ver.version = v[1];
+      }
+      const c = /Compiled:<\/b>\s*([^\][<]+)/.exec(r.body);
+      if (c) { const s = c[1].replace(/\s+/g, ' '); A.debug(1, `Compiled ${s}`); out.set('Compiled', s); }
+      const l = /([^\]["]+)">Log/.exec(body);
+      if (l) { A.debug(1, `Logs ${l[1]}`); out.set('Logs', l[1]); }
+      if (!out.size) return undefined;
+      P.ver.name = 'hadoop-tasktracker'; P.ver.product = 'Apache Hadoop'; A.setVersion('hardmatched');
+      return { tab: out };
+    },
+  },
+  'hadoop-secondary-namenode-info': {
+    rule: (H, P) => httpOdd(50090, 'hadoop-secondary-namenode')(H, P),
+    *action(A, H, P) {
+      // 這個腳本的「沒有回應」拼錯了（No Resposne）
+      const r = yield* hadoopGet(A, H, P, '/status.jsp', 'No Resposne'), out = new Map();
+      if (!hadoopOk(r)) return undefined;
+      const body = pct(r.body), stats = [...body.matchAll(/\n[A-Za-z0-9\s]+:\s+[^\][\n]+/g)].map((m) => (/:\s+([^\][\n]+)/.exec(m[0]) || [])[1]);
+      A.debug(2, `Body ${body}\n`);
+      if (stats.length === 5) {
+        A.debug(1, `namenode ${stats[0]}`); A.debug(1, `Start ${stats[1]}`); A.debug(1, `Last Checkpoint ${stats[2]}`); A.debug(1, `Checkpoint Period ${stats[3]}`); A.debug(1, `Checkpoint Size ${stats[4]}`);
+        out.set('Start', stats[1]);
+      }
+      const v = /Version:\s*<\/td><td>([^\][\n]+)/.exec(body);
+      if (v) { A.debug(1, `Version ${v[1]}`); out.set('Version', v[1]); P.ver.version = v[1]; }
+      const c = /Compiled:\s*<\/td><td>([^\][\n]+)/.exec(body);
+      if (c) { A.debug(1, `Compiled ${c[1]}`); out.set('Compiled', c[1]); }
+      const l = /([^\]["]+)">Logs/.exec(body);
+      if (l) { A.debug(1, `Logs ${l[1]}`); out.set('Logs', l[1]); }
+      if (stats.length === 5) { out.set('Namenode', stats[0]); out.set('Last Checkpoint', stats[2]); out.set('Checkpoint Period', stats[3]); out.set('Checkpoint', stats[4]); }
+      if (!out.size) return undefined;
+      P.ver.name = 'hadoop-secondary-namenode'; P.ver.product = 'Apache Hadoop'; A.setVersion('hardmatched');
+      return { tab: out };
+    },
+  },
+  'hadoop-jobtracker-info': {
+    rule: (H, P) => httpOdd(50030, 'hadoop-jobtracker')(H, P),
+    *action(A, H, P) {
+      const r = yield* hadoopGet(A, H, P, '/jobtracker.jsp'), out = new Map();
+      if (!hadoopOk(r)) return undefined;
+      A.debug(2, `Body ${r.body}\n`);
+      const one = (re, name, f = (s) => s) => { const m = re.exec(r.body); if (m) { const v = f(m[1]); A.debug(1, `${name} ${v}`); out.set(name, v); } };
+      one(/State:<\/b>\s*([^\][<]+)/, 'State');
+      one(/Started:<\/b>\s*([^\][<]+)/, 'Started');
+      const v = /Version:<\/b>\s*([^\][<]+)/.exec(r.body);
+      if (v) {
+        const no = (/([^\][,]+)/.exec(v[1]) || [])[1], hash = (/[^\][,]+\s+([A-Za-z0-9]+)/.exec(v[1]) || [])[1];
+        A.debug(1, `Version ${no} (${hash})`); out.set('Version', `${no} (${hash})`); P.ver.version = no;
+      }
+      one(/Compiled:<\/b>\s*([^\][<]+)/, 'Compiled', (s) => s.replace(/\s+/g, ' '));
+      one(/Identifier:<\/b>\s*([^\][<]+)/, 'Identifier');
+      if (/([A-Za-z0-9/]+)">Log</.test(r.body)) {
+        // 第二個樣式的 [%w/-_:%%]：「/-_」是一段範圍（/ 到 _）
+        const lf = (/([A-Za-z0-9/-_:%]+)">Log</.exec(r.body) || [])[1];
+        A.debug(1, `Log Files ${lf}`); out.set('Log Files', lf);
+      }
+      // get_tasktrackers：/jobtracker.jsp 是 200 就一定會問
+      const t = yield* hadoopGet(A, H, P, '/machines.jsp?type=active'), trackers = [];
+      if (hadoopOk(t)) {
+        A.debug(2, `Body ${t.body}\n`);
+        for (const line of t.body.split(/\n+/).filter(Boolean)) {
+          A.debug(3, `Line ${line}\n`);
+          if (/href="[A-Za-z0-9]+:\/\/([A-Za-z0-9.:]+)\/">tracker/.test(line)) { const tt = (/href=".*\/\/([A-Za-z0-9.:]+)\/">tracker/.exec(line) || [])[1]; A.debug(1, `taskstracker ${tt}`); trackers.push(tt); }
+        }
+      }
+      if (trackers.length) out.set('Tasktrackers', trackers);
+      if (A.arg('hadoop-jobtracker-info.userinfo')) {
+        const u = yield* hadoopGet(A, H, P, '/jobhistory.jsp?pageno=-1&search='), hist = [];
+        if (hadoopOk(u)) {
+          const body = pct(u.body);
+          A.debug(2, `Body ${body}\n`);
+          for (const line of body.split(/\n+/).filter(Boolean)) {
+            A.debug(3, `Line ${line}\n`);
+            if (/job_[\d_]+/.test(line)) { const user = (/<td>([^\][<>]+)<\/td><\/tr>/.exec(line) || [])[1], jt = (/<\/td><td>([^\][<]+)/.exec(line) || [])[1]; A.debug(1, `User: ${user} (${jt})`); hist.push(`User: ${user} (${jt})`); }
+          }
+        }
+        if (hist.length) out.set('Userhistory', hist);
+      }
+      if (!out.size) return undefined;
+      P.ver.name = 'hadoop-jobtracker'; P.ver.product = 'Apache Hadoop'; A.setVersion('hardmatched');
+      return { tab: out };
+    },
+  },
+  'hadoop-namenode-info': {
+    rule: (H, P) => httpOdd(50070, 'hadoop-namenode')(H, P),
+    *action(A, H, P) {
+      const r = yield* hadoopGet(A, H, P, '/dfshealth.jsp'), out = new Map();
+      if (!hadoopOk(r)) return undefined;
+      const body = pct(r.body);
+      A.debug(2, `Body ${body}\n`);
+      const one = (re, name) => { const m = re.exec(body); if (m) { A.debug(1, `${name} ${m[1]}`); out.set(name, m[1]); } return m; };
+      one(/Started:\s*<td>([^\][<]+)/, 'Started');
+      const v = one(/Version:\s*<td>([^\][<]+)/, 'Version');
+      if (v) P.ver.version = v[1];
+      one(/Compiled:\s*<td>([^\][<]+)/, 'Compiled');
+      one(/Upgrades:\s*<td>([^\][<]+)/, 'Upgrades');
+      const fs = /([^\]["]+)">Browse/.exec(body);
+      if (fs) { A.debug(1, `Filesystem ${fs[1]}`); out.set('Filesystem', fs[1]); }
+      const lg = /([^\]["]+)">Namenode/.exec(body);
+      if (lg) { A.debug(1, `Logs ${lg[1]}`); out.set('Logs', lg[1]); }
+      const cap = [...body.matchAll(/[\d.]+\s[KMGTP]B/g)].map((m) => m[0]);
+      if (cap.length >= 6) {
+        A.debug(1, `Total ${cap[2]}`); A.debug(1, `Used DFS (NonDFS) ${cap[3]} (${cap[4]})`); A.debug(1, `Remaining ${cap[5]}`);
+        const st = tabDump([['', '', 'Total', 'Used (DFS)', 'Used (Non DFS)', 'Remaining'], ['', '', cap[2], cap[3], cap[4], cap[5]]]);
+        out.set('Storage', new Tostr(new Map(A.pairs(['Total', 'Used (DFS)', 'Used (Non DFS)', 'Remaining']).map((k) => [k, { Total: cap[2], 'Used (DFS)': cap[3], 'Used (Non DFS)': cap[4], Remaining: cap[5] }[k]])), '\n' + st));
+      }
+      for (const [what, key] of [['LIVE', 'Datanodes (Live)'], ['DEAD', 'Datanodes (Dead)']]) {
+        const x = yield* hadoopGet(A, H, P, '/dfsnodelist.jsp?whatNodes=' + what), nodes = [];
+        if (hadoopOk(x)) {
+          const b = pct(x.body);
+          A.debug(2, `Body ${b}\n`);
+          // [%w%.:-_]：「:-_」是一段範圍
+          for (const m of b.matchAll(/[A-Za-z0-9.:-_]+\/browseDirectory\.jsp/g)) { const dn = m[0].split('/browseDirectory.jsp').join(''); A.debug(1, `Datanode ${dn}`); nodes.push(dn); }
+        }
+        if (nodes.length) out.set(key, nodes);
+      }
+      if (!out.size) return undefined;
+      P.ver.name = 'hadoop-namenode'; P.ver.product = 'Apache Hadoop'; A.setVersion('hardmatched');
+      return { tab: out };
+    },
+  },
+  'hbase-master-info': {
+    rule: (H, P) => httpOdd(60010, 'hbase-master')(H, P),
+    *action(A, H, P) {
+      const r = yield* hadoopGet(A, H, P, '/master.jsp'), out = new Map(), rs = [];
+      if (!hadoopOk(r)) return undefined;
+      const body = pct(r.body);
+      A.debug(2, `Body ${body}\n`);
+      const one = (re, dbg, name) => { const m = re.exec(body); if (m) { const v = m[1].replace(/\s+/g, ' '); A.debug(1, `${dbg} ${v}`); out.set(name, v); return v; } return null; };
+      const v = one(/HBase\s+Version<\/td><td>([^\][<]+)/, 'Hbase  Version', 'Hbase Version');
+      if (v != null) P.ver.version = v;
+      one(/HBase\s+Compiled<\/td><td>([^\][<]+)/, 'Hbase Compiled', 'Hbase Compiled');
+      one(/Directory<\/td><td>([^\][<]+)/, 'HBase RootDirectory', 'HBase Root Directory');
+      one(/Hadoop\s+Version<\/td><td>([^\][<]+)/, 'Hadoop Version', 'Hadoop Version');
+      one(/Hadoop\s+Compiled<\/td><td>([^\][<]+)/, 'Hadoop Compiled', 'Hadoop Compiled');
+      one(/average<\/td><td>([^\][<]+)/, 'Average Load', 'Average Load');
+      one(/Quorum<\/td><td>([^\][<]+)/, 'Zookeeper Quorum', 'Zookeeper Quorum');
+      for (const line of body.split(/\n+/).filter(Boolean)) {
+        A.debug(3, `Line ${line}\n`);
+        if (line.includes('maxHeap')) { const s = (/">([^\][<]+)<\/a>/.exec(line) || [])[1]; A.debug(1, `Region Server ${s}`); rs.push(s); }
+      }
+      if (rs.length) out.set('Region Servers', rs);
+      if (!out.size) return undefined;
+      P.ver.name = 'hbase-master'; P.ver.product = 'Apache Hadoop Hbase'; A.setVersion('hardmatched');
+      return { tab: out };
+    },
+  },
+  'hbase-region-info': {
+    rule: (H, P) => httpOdd(60030, 'hbase-region')(H, P),
+    *action(A, H, P) {
+      const r = yield* hadoopGet(A, H, P, '/rs-status'), out = new Map();
+      if (!hadoopOk(r)) return undefined;
+      const body = pct(r.body);
+      A.debug(2, `Body ${body}\n`);
+      const one = (re, dbg, name) => { const m = re.exec(body); if (m) { const v = m[1].replace(/\s+/g, ' '); A.debug(1, `${dbg} ${v}`); out.set(name, v); return v; } return null; };
+      const v = one(/HBase\s+Version<\/td><td>([^\][<]+)/, 'Hbase  Version', 'Hbase Version');
+      if (v != null) P.ver.version = v;
+      one(/HBase\s+Compiled<\/td><td>([^\][<]+)/, 'Hbase Compiled', 'Hbase Compiled');
+      one(/Metrics<\/td><td>([^\][<]+)/, 'Metrics', 'Metrics');
+      one(/Quorum<\/td><td>([^\][<]+)/, 'Zookeeper Quorum', 'Zookeeper Quorum');
+      if (!out.size) return undefined;
+      P.ver.name = 'hbase-region'; P.ver.product = 'Apache Hadoop Hbase'; A.setVersion('hardmatched');
+      return { tab: out };
+    },
+  },
+  'flume-master-info': {
+    rule: (H, P) => httpOdd(35871, 'flume-master')(H, P),
+    *action(A, H, P) {
+      const ENV = ['java.runtime', 'java.version', 'java.vm.name', 'java.vm.vendor', 'java.vm.version', 'os', 'user.name', 'user.country', 'user.language,user.timezone'];
+      const CONF = ['dfs.datanode.address', 'dfs.datanode.http.address', 'dfs.datanode.https.address', 'dfs.datanode.ipc.address', 'dfs.http.address', 'dfs.https.address', 'dfs.secondary.http.address',
+        'flume.collector.dfs.dir', 'flume.collector.event.host', 'flume.master.servers', 'fs.default.name', 'mapred.job.tracker', 'mapred.job.tracker.http.address', 'mapred.task.tracker.http.address', 'mapred.task.tracker.report.address'];
+      const r = yield* hadoopGet(A, H, P, '/flumemaster.jsp'), out = new Map();
+      if (!hadoopOk(r)) return undefined;
+      const body = pct(r.body);
+      A.debug(2, `Body ${body}\n`);
+      const v = /Version:\s*<\/b>([^\][,]+)/.exec(body);
+      if (v) { A.debug(1, `Version ${v[1]}`); out.set('Version', v[1]); P.ver.version = v[1]; }
+      const c = /Compiled:\s*<\/b>([^\][<]+)/.exec(body);
+      if (c) { A.debug(1, `Compiled ${c[1]}`); out.set('Compiled', c[1]); }
+      const id = /ServerID:\s*([^\][<]+)/.exec(body);
+      if (id) { A.debug(1, `ServerID ${id[1]}`); out.set('ServerID', id[1]); }
+      const nodes = [], zks = [], hms = [];
+      // [%w%.-_:]：「.-_」是一段範圍
+      for (const m of body.matchAll(/<tr><td>([A-Za-z0-9.-_:]+)<\/td><td>([A-Za-z0-9.]+)<\/td><td>([A-Za-z0-9.]+)<\/td>/g)) { A.debug(2, `${m[2]} (${m[1]}) ${m[3]}`); if (!nodes.includes(m[3])) nodes.push(m[3]); }
+      if (nodes.length) out.set('Flume nodes', nodes);
+      for (const m of body.matchAll(/Dhbase\.zookeeper\.quorum=([^\]["]+)/g)) if (!zks.includes(m[1])) zks.push(m[1]);
+      if (zks.length) out.set('Zookeeper Master', zks);
+      for (const m of body.matchAll(/Dhbase\.rootdir=([^\]["]+)/g)) if (!hms.includes(m[1])) hms.push(m[1]);
+      if (hms.length) out.set('Hbase Masters', hms);
+      // parse_page：-vv 以上全部列，不然只列有興趣的
+      function* page(uri, keys) {
+        const x = yield* A.http.get(uri), res = new Map();
+        A.debug(1, `Status ${x.statusLine ?? 'No Response'}`);
+        if (hadoopOk(x)) for (const m of pct(x.body).matchAll(/<tr><th>([^\][<]+)<\/th>\s*<td><div\sclass=[^\][>]+>([^\][<]+)/g)) {
+          const val = m[2].replace(/^\s*([\s\S]*?)\s*$/, '$1');
+          A.debug(1, `${m[1]}=${val} `);
+          if (A.verbose > 1 || keys.some((k) => m[1].startsWith(k))) res.set(m[1], val);
+        }
+        return res;
+      }
+      const env = yield* page('/masterenv.jsp', ENV);
+      if (env.size) out.set('Environment', env);
+      const conf = yield* page('/masterstaticconfig.jsp', CONF);
+      if (conf.size) out.set('Config', conf);
+      if (!out.size) return undefined;
+      P.ver.name = 'flume-master'; P.ver.product = 'Apache Flume'; A.setVersion('hardmatched');
+      return { tab: out };
+    },
+  },
+  'jdwp-info': {
+    rule: (H, P, S) => P.ver.name === 'tcpwrapped' && P.protocol === 'tcp' && P.state === 'open' && !S.excluded(P.number, P.protocol),
+    *action(A) {
+      // stdnse.sleep(5)：等對方從 connect() 掃描恢復
+      yield { op: 'sleep', sec: 5 };
+      const { sock: k, err } = yield* A.connect(10000);
+      if (!k) { A.debug(2, `JDWP could not connect: ${err}`); A.debug(1, `error, ${err}`); return undefined; }
+      A.send(k, 'JDWP-Handshake');
+      const x = yield { op: 'recv', sock: k };
+      if (!x.ok) { A.debug(2, `JDWP could not receive handshake: ${x.err}`); A.debug(1, `error, ${x.err}`); A.keep(k); return undefined; }
+      if (x.data !== 'JDWP-Handshake') { A.debug(1, 'error, JDWP handshake unsuccessful.'); A.keep(k); return undefined; }
+      A.debug(1, 'JDWP handshake successful.');
+      A.keep(k);
+      // 之後要把 JDWPSystemInfo.class 注入到對方的 JVM 執行：遊戲裡沒有開著 JDWP 的 JVM
+      A.hint('jdwp-info：JDWP 交握成功之後注入類別、執行 run() 這一段遊戲裡沒有做（遊戲裡沒有開著 JDWP 的 Java 程式）');
+      return undefined;
     },
   },
   'http-server-header': {
@@ -962,6 +1975,8 @@ const SCRIPTS = {
 /** 這個模擬照著做的腳本（其他的 portrule 對不到遊戲裡的 TCP 埠） */
 /** 執行緒的種類 → SCRIPTS 裡規則的名稱（portrule 寫成 rule） */
 const RULE_FN = { portrule: 'rule', hostrule: 'hostrule', prerule: 'prerule', postrule: 'postrule' };
+/** generator 規則回傳 false：沒有輸出、不印 Finished */
+const NO_RULE = Symbol('no-rule');
 /**
  * 選到了、但遊戲裡沒有做的腳本：照原始碼的 portrule / hostrule 寫成判斷式。遊戲裡的服務對不到才可以只載入不跑；
  * 對得上（有人加了新的服務）就記在 S.missing，終端機印提示，不假裝跑過。
@@ -985,7 +2000,6 @@ const sslProbe = (H, P, S) => shortSsl(P) || ((P.protocol === 'tcp' || P.protoco
 /** hadoop 那幾個：自己的埠或服務，或「像 HTTP 的服務卻不在常見的 HTTP 埠」 */
 const httpOdd = (port, svc) => (H, P) => pos([port], [svc])(H, P) || (P.protocol === 'tcp' && OF.includes(P.state) && HTTP_SVCS.includes(P.ver.name) && !HTTP_PORTS.includes(P.number));
 const SNMP = pos([161], ['snmp'], ['udp']);
-const HTTP = (H, P) => shortHttp(P);
 const MISSING_PORT = {
   'afp-serverinfo': pos([548], ['afp']), 'ajp-auth': pos([8009], ['ajp13']), 'ajp-methods': pos([8009], ['ajp13']), 'amqp-info': vpos([5672], ['amqp'], ['tcp'], ['open']),
   'auth-owners': (H, P) => pstate(H, 113, 'tcp') === 'open' && P.protocol === 'tcp' && P.state === 'open',
@@ -994,21 +2008,14 @@ const MISSING_PORT = {
   // dns-nsid：TCP 的只有在 UDP 那個沒開的時候才跑
   'dns-nsid': (H, P) => pos([53], ['domain'], ['tcp', 'udp'])(H, P) && !(P.protocol === 'tcp' && /^open/.test(pstate(H, P.number, 'udp') || '')),
   'dns-recursion': pnum([53], ['udp']), 'dns-service-discovery': pnum([5353], ['udp']), 'epmd-info': pos([4369], ['epmd']), finger: pos([79], ['finger']),
-  'flume-master-info': httpOdd(35871, 'flume-master'), 'freelancer-info': vpos([2302], ['freelancer'], ['udp']),
+  'freelancer-info': vpos([2302], ['freelancer'], ['udp']),
   'ftp-anon': pos([21, 990], ['ftp', 'ftps']), 'ftp-bounce': pos([21, 990], ['ftp', 'ftps']), 'ftp-syst': pos([21, 990], ['ftp', 'ftps']),
   'ganglia-info': pos([8649, 8651], ['ganglia']), 'giop-info': pos([2809, 1050, 1049], ['giop'], ['tcp'], ['open']), 'gopher-ls': pos([70], ['gopher']),
-  'hadoop-datanode-info': httpOdd(50075, 'hadoop-datanode'), 'hadoop-jobtracker-info': httpOdd(50030, 'hadoop-jobtracker'), 'hadoop-namenode-info': httpOdd(50070, 'hadoop-namenode'),
-  'hadoop-secondary-namenode-info': httpOdd(50090, 'hadoop-secondary-namenode'), 'hadoop-tasktracker-info': httpOdd(50060, 'hadoop-tasktracker'),
-  'hbase-master-info': httpOdd(60010, 'hbase-master'), 'hbase-region-info': httpOdd(60030, 'hbase-region'), 'hddtemp-info': pos([7634], ['hddtemp']),
-  'http-auth': HTTP, 'http-cookie-flags': HTTP, 'http-cors': HTTP, 'http-favicon': HTTP, 'http-generator': HTTP, 'http-git': HTTP, 'http-ls': HTTP, 'http-methods': HTTP,
-  'http-ntlm-info': HTTP, 'http-robots.txt': HTTP, 'http-svn-enum': HTTP, 'http-svn-info': HTTP, 'http-title': HTTP, 'xmlrpc-methods': HTTP,
-  'http-cisco-anyconnect': (H, P, S) => sslProbe(H, P, S) && shortHttp(P), 'http-webdav-scan': HTTP,
+  'hddtemp-info': pos([7634], ['hddtemp']),
   'ip-https-discover': (H, P, S) => shortHttp(P) && sslProbe(H, P, S), 'sstp-discover': (H, P, S) => shortHttp(P) && sslProbe(H, P, S),
-  'http-open-proxy': pos([8123, 3128, 8000, 8080], ['polipo', 'squid-http', 'http-proxy']),
   'imap-capabilities': pos([143, 993], ['imap', 'imaps']), 'imap-ntlm-info': pos([143, 993], ['imap', 'imaps']),
   'irc-info': pos([6667, 6666, 6664, 6665, 6668, 6669, 6679, 6697, 7000, 8067], ['irc', 'ircs', 'ircs-u', 'ircd', 'irc-serv']),
   'iscsi-info': pnum([3260]),
-  'jdwp-info': (H, P, S) => P.ver.name === 'tcpwrapped' && P.protocol === 'tcp' && P.state === 'open' && !S.excluded(P.number, P.protocol),
   'knx-gateway-info': pos([3671], ['efcp'], ['udp']), 'maxdb-info': vpos([7210], ['maxdb']), 'mongodb-databases': pos([27017], ['mongodb', 'mongod']), 'mongodb-info': pos([27017], ['mongodb', 'mongod']),
   // mssql.Helper.GetTargetInstances：規則裡就先做 Helper.Discover（問 1434/udp 的 SSRP、SMB 的具名管道）
   'ms-sql-ntlm-info': () => true,
@@ -1250,9 +2257,16 @@ export function* nseScan(S) {
     try {
       if (!th.gen) {
         // forced（+腳本）：不管規則的結果都跑（腳本要有這一種規則才會有執行緒）
-        if (!(th.sc && th.sc.forced) && !SCRIPTS[th.id][RULE_FN[th.type]](th.host, th.port, S)) { closeThread(th); return; }
-        thD(th, 'Starting %THREAD_AGAINST.');
-        th.gen = SCRIPTS[th.id].action(api(th), th.host, th.port);
+        const rf = SCRIPTS[th.id][RULE_FN[th.type]], forced = th.sc && th.sc.forced;
+        if (!forced && rf.constructor && rf.constructor.name === 'GeneratorFunction') {
+          // 規則裡也會連線（shortport.ssl 自己去探）：規則在協程裡跑，對得上才印 Starting、開始跑 action
+          const A0 = api(th);
+          th.gen = (function* () { if (!(yield* rf(A0, th.host, th.port, S))) return NO_RULE; thD(th, 'Starting %THREAD_AGAINST.'); return yield* SCRIPTS[th.id].action(A0, th.host, th.port); })();
+        } else {
+          if (!forced && !rf(th.host, th.port, S)) { closeThread(th); return; }
+          thD(th, 'Starting %THREAD_AGAINST.');
+          th.gen = SCRIPTS[th.id].action(api(th), th.host, th.port);
+        }
       }
       r = th.gen.next(val);
     } catch (e) {
@@ -1262,6 +2276,7 @@ export function* nseScan(S) {
       return;
     }
     if (r.done) {
+      if (r.value === NO_RULE) { closeThread(th); return; }
       // 工作執行緒（stdnse.new_thread）：沒有輸出，-d2 也不印 Finished（action_started 沒設）
       if (th.worker) { closeThread(th); return; }
       const res = r.value;
@@ -1275,6 +2290,8 @@ export function* nseScan(S) {
     else if (op.op === 'recv') opRecv(th, op.sock, op.min);
     else if (op.op === 'pcap') opPcap(th, op.pk, op.tmo);
     else if (op.op === 'lock') { const m = mutexes.get(op.name); m.q.push(th); }
+    // stdnse.sleep
+    else if (op.op === 'sleep') at(now + op.sec, () => resume(th, undefined));
     // condvar "wait" 等到工作執行緒都結束
     else if (op.op === 'join') { if (!th.kids) at(now, () => resume(th, undefined)); else th.joining = true; }
   }
@@ -1346,37 +2363,59 @@ export function* nseScan(S) {
       if (!v) A.debug(1, 'Failed to get a response: TIMEOUT');
       return v;
     }
-    // http.lua 的 get_host_field：80 與 443 用預設的配法就只寫名稱，不然加上埠號
-    const hostField = () => {
-      const name = hostnameOf(H), scheme = { 80: 'http', 443: 'https' }[P.number];
-      if (scheme) { const ssl = shortSsl(P); if ((ssl && scheme === 'https') || (!ssl && scheme === 'http')) return name; }
-      return `${name}:${P.number}`;
+    // ── http.lua ──
+    // 整個 http 模組共用的腳本參數：http.useragent、http.host
+    const UA = () => { const v = argValue(S.args, 'http.useragent'); return typeof v === 'string' ? v : NSE_UA; };
+    // get_host_field：轉址之後有 scheme 就看是不是那個 scheme 的預設埠；沒有的話 80 與 443 用預設的配法（shortport.ssl 對得上）就只寫名稱，不然加上埠號
+    const hostField = (hn, number, scheme) => {
+      const hh = argValue(S.args, 'http.host');
+      if (typeof hh === 'string') return hh;
+      if (scheme) return number === DEF_PORT[scheme] ? hn : `${hn}:${number}`;
+      const sc = { 80: 'http', 443: 'https' }[number];
+      if (sc) { const ssl = shortSsl(P); if ((ssl && sc === 'https') || (!ssl && sc === 'http')) return hn; }
+      return `${hn}:${number}`;
     };
-    // build_request：標頭用 pairs 走，順序是雜湊的順序
-    const build = (method, path, body) => {
-      const hdr = { Connection: 'close', Host: hostField(), 'User-Agent': NSE_UA };
-      if (body != null || method === 'POST') hdr['Content-Length'] = String((body || '').length);
-      return `${method} ${path} HTTP/1.1\r\n` + order(Object.keys(hdr)).map((n) => `${n}: ${hdr[n]}`).join('\r\n') + '\r\n\r\n' + (body || '');
+    // build_request：Connection、Host、User-Agent，Basic 的 auth、content（表格就照 x-www-form-urlencoded 編）與 Content-Length，
+    // 再用 table_augment 把 options.header 蓋上去；標頭用 pairs 走，順序是雜湊的順序（同一次執行固定）
+    const build = (method, path, o, hn, number) => {
+      const hdr = { Connection: 'close', Host: hostField(hn, number, o.scheme), 'User-Agent': UA() };
+      if (o.auth && !o.auth.digest && !o.auth.ntlm) hdr.Authorization = 'Basic ' + btoa(`${o.auth.username}:${o.auth.password}`);
+      let body = null;
+      if (o.content != null && typeof o.content === 'object') {
+        body = order(Object.keys(o.content)).map((k) => `${urlEscape(k)}=${urlEscape(String(o.content[k]))}`).join('&');
+        hdr['Content-Type'] = 'application/x-www-form-urlencoded';
+      } else if (o.content != null) body = String(o.content);
+      else if (method === 'POST') body = '';
+      if (body != null) hdr['Content-Length'] = String(body.length);
+      for (const [k, v] of Object.entries(o.header || {})) hdr[k] = String(v);
+      return `${method} ${path} HTTP/1.1\r\n` + order(Object.keys(hdr)).map((n) => `${n}: ${hdr[n]}`).join('\r\n') + '\r\n\r\n' + (body ?? '');
     };
-    // next_response：狀態列、標頭，內容照 Content-Length、chunked、或讀到對方關掉
+    // next_response：狀態列、標頭（名稱轉小寫，重複的用「, 」接起來；Set-Cookie 另外解成 cookies），內容照 Content-Length、chunked、或讀到對方關掉
     function* readResponse(k, first, method) {
       let buf = first || '';
+      const fail = (why) => ({ status: null, statusLine: why, header: {}, rawheader: [], cookies: [], body: null });
       const more = function* () { const x = yield { op: 'recv', sock: k }; if (!x.ok) return false; buf += x.data; return true; };
       let he = -1, sep = 0;
       for (;;) {
         const a = buf.indexOf('\r\n\r\n'), b = buf.indexOf('\n\n');
         if (a >= 0 && (b < 0 || a <= b)) { he = a; sep = 4; break; }
         if (b >= 0) { he = b; sep = 2; break; }
-        if (!(yield* more())) return { status: null, statusLine: null, header: {}, body: null };
+        if (!(yield* more())) return fail('Error in next_response function; EOF');
       }
       const lines = buf.slice(0, he).split(/\r?\n/);
-      const statusLine = lines[0], sm = /^HTTP\/\d\.\d\s+(\d\d\d)/.exec(statusLine);
-      if (!sm) return { status: null, statusLine: null, header: {}, body: null };
-      const header = {};
-      for (const l of lines.slice(1)) { const m = /^([^:]+):\s*(.*)$/.exec(l); if (m) { const n = m[1].toLowerCase(); header[n] = header[n] != null ? `${header[n]}, ${m[2]}` : m[2]; } }
-      const status = Number(sm[1]);
+      const statusLine = lines[0], rawStatus = buf.slice(0, buf.indexOf('\n') + 1), sm = /^HTTP\/(\d+\.\d+) +(\d+)(?=[ \r\n]|$)/.exec(statusLine);
+      if (!sm) return fail(`Error in next_response function; Error parsing status-line "${statusLine}".`);
+      const header = {}, cookies = [];
+      for (const l of lines.slice(1)) {
+        const m = /^([^:\s]+):\s*(.*)$/.exec(l);
+        if (!m) continue;
+        const n = m[1].toLowerCase(), v = m[2].replace(/[ \t]+/g, ' ').trim();
+        header[n] = header[n] != null ? `${header[n]}, ${v}` : v;
+        if (n === 'set-cookie') { const c = parseSetCookie(v); if (c) cookies.push(c); }
+      }
+      const status = Number(sm[2]), r = { status, version: sm[1], statusLine: rawStatus, header, rawheader: lines.slice(1), cookies, body: '' };
       let body = buf.slice(he + sep);
-      if (method === 'HEAD' || (status >= 100 && status < 200) || status === 204 || status === 304) return { status, statusLine: statusLine + '\r\n', header, body: '' };
+      if (method === 'HEAD' || (status >= 100 && status < 200) || status === 204 || status === 304) return r;
       if (/chunked/i.test(header['transfer-encoding'] || '')) {
         while (!/(?:^|\n)0\r?\n\r?\n/.test(body) && (yield* more())) body = buf.slice(he + sep);
         let out = '', i = 0;
@@ -1387,38 +2426,107 @@ export function* nseScan(S) {
           if (!(n > 0)) break;
           out += body.slice(e + 1, e + 1 + n); i = e + 1 + n + 2;
         }
-        return { status, statusLine: statusLine + '\r\n', header, body: out };
+        r.body = out;
+        return r;
       }
       if (header['content-length'] != null) {
         const n = Number(header['content-length']);
-        while (body.length < n) { if (!(yield* more())) return { status: null, statusLine: null, header: {}, body: null }; body = buf.slice(he + sep); }
-        return { status, statusLine: statusLine + '\r\n', header, body: body.slice(0, n) };
+        while (body.length < n) { if (!(yield* more())) return fail('Error in next_response function; EOF'); body = buf.slice(he + sep); }
+        r.body = body.slice(0, n);
+        return r;
       }
       while (yield* more()) body = buf.slice(he + sep);
-      return { status, statusLine: statusLine + '\r\n', header, body: buf.slice(he + sep) };
-    }
-    function* request(method, path, body) {
-      const c = yield* tryssl(build(method, path, body));
-      if (!c.sd) return { status: null, statusLine: null, header: {}, body: null };
-      const r = yield* readResponse(c.sd, c.response, method);
-      close(c.sd);
+      r.body = buf.slice(he + sep);
       return r;
     }
-    // http.get：同一台、同一個埠的轉址跟著走（最多 5 次）
-    function* httpGet(path, o = {}) {
-      let p = path;
-      for (let n = 0; ; n++) {
-        const r = yield* request('GET', p);
-        if (o.noRedirect || n >= 5 || !/^30[12378]$/.test(String(r.status)) || !r.header.location) return r;
-        const u = parseUrl(r.header.location);
-        const host = u.host || hostnameOf(H);
-        if (host !== hostnameOf(H).toLowerCase() && host !== H.ip) return r;
-        if ((u.port || { http: 80, https: 443 }[u.scheme] || P.number) !== P.number) return r;
-        if (u.scheme && !u.port && u.scheme !== P.ver.name) return r;
-        const np = absPath(p, u.path || '/') + (u.query != null ? `?${u.query}` : '');
-        if (np === '/' && host === (H.targetname || H.ip)) return r;
-        p = np;
+    const httpErr = (why) => { A.debug(2, `HTTP response error: ${why}`); return { status: null, statusLine: why, header: {}, rawheader: [], cookies: [], body: null }; };
+    // request / do_connect：轉址到 http 或 https 之後用 opencon 指定協定，不然 comm.tryssl（照 bestoption 先試一種、不行換另一種）
+    function* generic(method, path, o = {}, hn = hostnameOf(H)) {
+      if (P.protocol !== 'tcp') { A.debug(1, `http.request() supports the TCP protocol only, your request to ${H.ip} cannot be completed.`); return httpErr('Unsupported protocol.'); }
+      const data = build(method, path, o, hn, P.number);
+      let c, ssl;
+      if (o.scheme === 'https' || o.scheme === 'http') { c = yield* opencon(data, o.scheme === 'https' ? 'ssl' : 'tcp'); ssl = o.scheme === 'https'; }
+      else { c = yield* tryssl(data); ssl = c.best === 'ssl'; }
+      if (!c.sd) { A.debug(1, 'http.request socket error: Failed to connect'); return httpErr('Error creating socket.'); }
+      const r = yield* readResponse(c.sd, c.response, method);
+      close(c.sd);
+      if (r.status == null) return httpErr(r.statusLine);
+      r.ssl = ssl;
+      return r;
+    }
+    // 快取（lookup_cache / insert_cache）：鍵是「主機名稱:埠:路徑」，整次執行、所有腳本共用；同一個鍵同時只有一個執行緒在問（nmap.mutex），
+    // 其他的等它問完拿複本。方法不一樣、bypass_cache 就重新問；沒有狀態碼、206、401 不存
+    const cache = (S.httpCache ||= new Map());
+    function* lookupCache(method, hn, number, path, o) {
+      const key = `${hn}:${number}:${path}`, mu = `http-cache ${key}`;
+      if (!tryLock(th, mu)) yield { op: 'lock', name: mu };
+      const rec = cache.get(key), st = { key, mu, method, noCache: !!o.no_cache, noBody: !!o.no_cache_body, old: rec };
+      if (o.bypass_cache || !rec || rec.method !== method) return { resp: null, st };
+      unlock(th, mu);
+      return { resp: structuredClone(rec.result), st: null };
+    }
+    const cacheable = (r) => r.status != null && r.status !== 206 && r.status !== 401 && !r.truncated;
+    function insertCache(st, r) {
+      if (!r || st.noCache || !cacheable(r)) { if (st.old) cache.set(st.key, st.old); else cache.delete(st.key); }
+      else { const result = structuredClone(r); if (st.noBody) result.body = ''; cache.set(st.key, { result, method: st.method }); }
+      unlock(th, st.mu);
+    }
+    // redirect_ok 的五條規則：網址裡沒有帳號密碼、同一台（用 IP 掃的要一模一樣，不然同一個網域）、同一個埠、scheme 和服務對得上、真的換了地方；最多 5 次
+    const domainOf = (h) => { const m = /\..+\..+/.exec(String(h)); return (m ? m[0] : String(h)).toLowerCase(); };
+    const redirectOk = (opt) => {
+      if (opt === false) return () => false;
+      if (typeof opt === 'function') return opt();
+      let counter = typeof opt === 'number' ? opt : 5;
+      return (u) => {
+        if (counter === 0) return false;
+        counter -= 1;
+        if (u.userinfo != null) return false;
+        const hn = hostnameOf(H);
+        if (hn === H.ip ? u.host !== hn : domainOf(hn) !== domainOf(u.host)) return false;
+        const up = u.port ?? DEF_PORT[u.scheme];
+        if (up != null && up !== P.number) return false;
+        if (u.scheme && u.port == null && u.scheme !== P.ver.name) return false;
+        if (u.path == null) return false;
+        if (u.path === '/' && u.host === (H.targetname || H.ip)) return false;
+        return true;
+      };
+    };
+    // parse_redirect：30[01237] 而且有 Location；相對的網址補上主機名稱，埠照 scheme 的預設、不然是這個埠；路徑照「原來要求的路徑」換成絕對的
+    const parseRedirect = (path, r) => {
+      if (!/^30[01237]$/.test(String(r.status)) || !r.header.location) return null;
+      const u = urlParse(r.header.location);
+      if (u.host == null) u.host = hostnameOf(H);
+      u.port = u.port ?? DEF_PORT[u.scheme] ?? P.number;
+      u.path = absPath(path, u.path);
+      if (u.query != null) u.path += `?${u.query}`;
+      return u;
+    };
+    // http.get：先查快取、沒有才真的問；轉址每一次都記到 location（不管有沒有跟過去），跟過去的時候 options.scheme 換成新網址的
+    function* fetch(method, path, o = {}, host = null) {
+      const ok = redirectOk(o.redirect_ok);
+      let r, loc = null, hn = host ?? hostnameOf(H), p = path;
+      for (;;) {
+        const c = yield* lookupCache(method, hn, P.number, p, o);
+        r = c.resp;
+        if (!r) { r = yield* generic(method, p, o, hn); insertCache(c.st, r); }
+        const u = parseRedirect(path, r);
+        if (!u) break;
+        o.scheme = u.scheme || o.scheme;
+        (loc ||= []).push(r.header.location);
+        if (!ok(u)) break;
+        hn = u.host; p = u.path;
       }
+      r.location = loc;
+      return r;
+    }
+    // http.post(host, port, path, options, ignored, postdata)：不查快取
+    const get = (path, o, host) => fetch('GET', path, o, host), head = (path, o, host) => fetch('HEAD', path, o, host);
+    const post = (path, o, data, host) => generic('POST', path, { ...(o || {}), content: data }, host ?? hostnameOf(H));
+    // http.pipeline_go：一個一個問（真的是同一條 keep-alive 連線一次送好幾個）
+    function* pipeline(reqs) {
+      const out = [];
+      for (const q of reqs) out.push(yield* generic(q.method || 'GET', q.path, q.options || {}));
+      return out;
     }
     const statusStr = (d) => (d.statusLine == null ? (d.status != null ? String(d.status) : '<unknown status>') : d.statusLine.slice(d.statusLine.indexOf(' ') + 1).replace(/\r?\n/g, ''));
     // http.identify_404：找不到的網址回什麼（結果記在 host.registry，同一台同一個埠只問一次）
@@ -1427,12 +2535,12 @@ export function* nseScan(S) {
       if (reg.has(P.number)) return reg.get(P.number);
       const keep = (v) => { reg.set(P.number, v); return v; };
       const ts = Math.floor(S.epoch(now));
-      const d = yield* httpGet(`/nmaplowercheck${ts}`, { noRedirect: true });
+      const d = yield* get(`/nmaplowercheck${ts}`, (S.http404opts ||= { redirect_ok: false }));
       if (d.status === 404) { A.debug(1, 'HTTP: Host returns proper 404 result.'); return keep([true, 404]); }
       if (d.status === 200) {
         A.debug(1, 'HTTP: Host returns 200 instead of 404.');
         if (!d.body) { A.debug(1, "HTTP: The 200 response didn't contain a body."); return keep([true, 200]); }
-        const d2 = yield* httpGet(`/NmapUpperCheck${ts}`), d3 = yield* httpGet(`/Nmap/folder/check${ts}`);
+        const d2 = yield* get(`/NmapUpperCheck${ts}`), d3 = yield* get(`/Nmap/folder/check${ts}`);
         if (d2.status !== 200) { A.debug(1, `HTTP: HTTP 404 status changed for second request (became ${d2.status ?? -1}).`); return keep([false, `HTTP 404 status changed for second request (became ${d2.status ?? -1}).`]); }
         if (d3.status !== 200) { A.debug(1, `HTTP: HTTP 404 status changed for third request (became ${d3.status ?? -1}).`); return keep([false, `HTTP 404 status changed for third request (became ${d3.status ?? -1}).`]); }
         const c1 = clean404(d.body);
@@ -1580,7 +2688,7 @@ export function* nseScan(S) {
     }
     const A = {
       // nmap.verbosity()：用名稱選到的腳本多 1
-      tryssl, exchange, close, identify404, httpGet, udpListen, ikeSend, verbose: S.verbose + ((owner.sc && owner.sc.named) ? 1 : 0), debugging: S.debugging,
+      tryssl, exchange, close, identify404, httpGet: get, http: { get, head, generic, post, pipeline, parseRedirect }, udpListen, ikeSend, verbose: S.verbose + ((owner.sc && owner.sc.named) ? 1 : 0), debugging: S.debugging,
       rpcConnect, rpcRecv, rpcInfo, isRpc, proto: P ? P.protocol : null,
       send: (k, d) => send(k, d),
       // math.random(m) / math.random(m, n)
@@ -1606,7 +2714,7 @@ export function* nseScan(S) {
       randomString: (n, set) => Array.from({ length: n }, () => set[Math.floor(rnd() * set.length)]).join(''),
       pairs: order,
       setPortState: (st) => { if (P.real.state !== st) { P.real.state = st; if (P.real.setState) P.real.setState(st); } P.state = st; },
-      httpPost: (path, body) => request('POST', path, body),
+      httpPost: (path, body, o) => post(path, o, body),
       setVersion: (state) => setVersion(P.real, P.ver, state),
       // stdnse.debug：[腳本 IP:埠] 訊息（-d2 以上用執行緒的名稱）
       debug: (lv, msg) => { if (S.debugging >= lv) S.out(now, `NSE: [${S.debugging >= 2 ? th.info : th.id}${H ? ' ' + H.ip + (P ? ':' + P.number : '') : ''}] ${msg}`); },
@@ -1616,6 +2724,13 @@ export function* nseScan(S) {
       rawArg: (name) => (S.args ? S.args.keys.get(name) : undefined),
       // nmap.registry（整次執行共用：Pre-scanning、每一組主機、Post-scanning）
       registry: (S.registry ||= {}), type: th.type, rbytes: (n) => Array.from({ length: n }, () => String.fromCharCode(Math.floor(rnd() * 256))).join(''),
+      // socket:connect 失敗的時候要錯誤訊息（TIMEOUT、Connection refused…）
+      *connect(tmo = 30000) {
+        const k = newSock(H, P);
+        k.tmo = tmo;
+        const r = yield { op: 'connect', sock: k, ssl: false, tmo };
+        return r.ok ? { sock: k, err: null } : { sock: null, err: r.err === 'TIMEOUT' ? 'TIMEOUT' : STRERR[r.err] || r.err };
+      },
       // nmap.new_socket() 與 connect（預設 30 秒）：失敗是 null
       *sock(tmo = 30000) {
         const k = newSock(H, P);
@@ -1650,6 +2765,11 @@ export function* nseScan(S) {
       keep: (k) => { if (k) (owner.socks ||= []).push(k); },
       // 遊戲裡還沒做的參數：終端機最後印一行提示
       hint: (t) => (S.hints ||= new Set()).add(t),
+      // nmap.mutex(物件) "lock" / "done"
+      *lock(name) { if (!tryLock(th, name)) yield { op: 'lock', name }; },
+      unlock: (name) => unlock(th, name),
+      // 函式庫模組層級的變數（同一次執行共用）
+      mod: (S.mods ||= {}),
     };
     return A;
   }

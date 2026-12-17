@@ -2335,7 +2335,8 @@ async function scanAll(A) {
   };
   // ── NSE（ui/nmap-nse.js）：SCRIPT_PRE_SCAN、每組主機的 SCRIPT_SCAN、SCRIPT_POST_SCAN ──
   // nmap.registry 整次執行共用；腳本的參數還沒做的提示
-  const nseMissing = [], nseRegistry = {}, nseHints = new Set();
+  // http.lua 的快取與 identify_404 的 options（模組層級的表格，整次執行共用）
+  const nseMissing = [], nseRegistry = {}, nseHints = new Set(), nseHttpCache = new Map(), nseHttp404 = { redirect_ok: false };
   const scriptScan = async (group, phase = 'scan') => {
     const order = { tcp: 0, udp: 1, sctp: 2 };
     const hosts = [];
@@ -2355,7 +2356,7 @@ async function scanAll(A) {
     let sp = null;
     const S = {
       net: gameNet(st, devId, ctx.msAt), start: now, intensity: o.versionIntensity, verbose: o.verbose, debugging: o.debugging, hosts, phase,
-      scripts: nse.scripts, args: nse.args, registry: nseRegistry,
+      scripts: nse.scripts, args: nse.args, registry: nseRegistry, httpCache: nseHttpCache, http404opts: nseHttp404,
       // nmap.is_privileged（--privileged 也算）；真的不是 root 綁不到保留埠（nsock 的 NSOCK ERROR 一定印）
       privileged: !!o.root, realRoot: !!ctx.root,
       nsockErr: (t, fn, msg) => err(`NSOCK ERROR [${(Math.floor((t - T0) * 1000 + 1e-6) / 1000).toFixed(4)}s] ${fn}(): ${msg}`),

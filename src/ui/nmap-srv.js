@@ -334,6 +334,11 @@ function cupsSrv(o) {
   return httpSrv((q) => {
     const v = q.ver === '1.0' ? '1.0' : '1.1';
     if (q.method === 'OPTIONS') return { text: head(`HTTP/${v} 200 OK`, [['Connection', v === '1.0' ? 'close' : 'Keep-Alive'], ['Content-Length', '0'], ['Allow', 'GET, HEAD, OPTIONS, POST, PUT'], ['Date', httpDate(now())], ['Server', 'CUPS/2.4 IPP/2.1'], ['X-Frame-Options', 'DENY'], ['Content-Security-Policy', "frame-ancestors 'none'"]]), close: v === '1.0' };
+    // doc-root 的 robots.txt（不要讓搜尋引擎收錄）
+    if (q.uri === '/robots.txt') {
+      const txt = '#\n# This file tells search engines not to index your CUPS server.\n#\n\nUser-agent: *\nDisallow: /\n';
+      return { text: head(`HTTP/${v} 200 OK`, [['Connection', v === '1.0' ? 'close' : 'Keep-Alive'], ['Content-Language', 'en_US'], ['Content-Length', String(txt.length)], ['Content-Type', 'text/plain'], ['Date', httpDate(now())], ['Accept-Encoding', 'gzip, deflate, identity'], ['Last-Modified', httpDate(now() - 86400000 * 200)], ['Server', 'CUPS/2.4 IPP/2.1'], ['X-Frame-Options', 'DENY'], ['Content-Security-Policy', "frame-ancestors 'none'"]]) + (q.method === 'HEAD' ? '' : txt), close: v === '1.0' };
+    }
     const ok = q.uri === '/' || q.uri === '/index.html';
     const body = ok ? home : '<!DOCTYPE HTML>\n<html>\n  <head>\n    <title>Not Found - CUPS v2.4.7</title>\n  </head>\n  <body>\n    <h1>Not Found</h1>\n  </body>\n</html>\n';
     return { text: head(`HTTP/${v} ${ok ? '200 OK' : '404 Not Found'}`, [['Connection', v === '1.0' ? 'close' : 'Keep-Alive'], ['Content-Language', 'en_US'], ['Content-Length', String(body.length)], ['Content-Type', 'text/html; charset=utf-8'], ['Date', httpDate(now())], ['Accept-Encoding', 'gzip, deflate, identity'], ['Server', 'CUPS/2.4 IPP/2.1'], ['X-Frame-Options', 'DENY'], ['Content-Security-Policy', "frame-ancestors 'none'"]]) + (q.method === 'HEAD' ? '' : body), close: v === '1.0' };
@@ -344,8 +349,12 @@ function goHttpSrv(reply, o = {}) {
   return httpSrv((q) => {
     const r = reply(q);
     const v = q.ver === '1.0' ? 'HTTP/1.0' : 'HTTP/1.1';
-    const body = u8(r.body.map((l) => l + '\n').join(''));
-    const hs = r.headers.map(([k, v2]) => [k, k === 'Content-Length' ? String(body.length) : v2]);
+    let body = u8(r.body.map((l) => l + '\n').join(''));
+    // 沒有 Content-Length 的回應（樣板產生的頁面）：HTTP/1.1 用 chunked 送，HTTP/1.0 不能 chunked，送完就關
+    const chunked = r.headers.some(([k, v2]) => k === 'Transfer-Encoding' && v2 === 'chunked');
+    const hs = r.headers.filter(([k]) => !(chunked && q.ver !== '1.1' && k === 'Transfer-Encoding')).map(([k, v2]) => [k, k === 'Content-Length' ? String(body.length) : v2]);
+    if (chunked && q.ver === '1.1' && body.length) body = `${body.length.toString(16)}\r\n${body}\r\n0\r\n\r\n`;
+    else if (chunked && q.ver === '1.1') body = '0\r\n\r\n';
     if (q.ver === '1.0' && !hs.some(([k]) => k === 'Connection')) hs.push(['Connection', 'close']);
     return { text: head(`${v} ${r.code} ${r.reason}`, hs) + (q.method === 'HEAD' ? '' : body), close: q.ver !== '1.1' };
   }, () => `HTTP/1.1 400 Bad Request${CRLF}Content-Type: text/plain; charset=utf-8${CRLF}Connection: close${CRLF}${CRLF}400 Bad Request`, o);
