@@ -10,17 +10,17 @@ npm install
 npm run dev      # http://localhost:5173
 npm test         # 引擎測試：每一關的參考解法、負面案例、題庫與知識庫的資料
 npm run lint     # ESLint
-npm run test:e2e # Playwright：在真的瀏覽器裡操作一輪（約 11 分鐘，用電腦上已安裝的 Chrome）
+npm run test:e2e # Playwright：在真的瀏覽器裡操作一輪（約 14 分鐘，用電腦上已安裝的 Chrome）
 npm run build    # 輸出到 dist/
 ```
 
-視窗寬度要 1024 以上。進度存在瀏覽器裡，網址加上 `?profile=名稱` 是另一份進度。
+視窗寬度至少要 900 像素（版面以 1024×768 以上為準）。進度存在瀏覽器裡，網址加上 `?profile=名稱` 是另一份進度。
 
 ## 怎麼玩
 
 - 每一關是一個還沒完成、或被改壞的網路：在設備之間拖曳接線，點設備打開設定頁面（圖形介面，或和真實設備同樣語法的命令列），再按「執行測試」。
 - 測試沒過會說出卡在哪一台設備、哪一層、為什麼；下方的封包追蹤一站一站列出封包走到哪裡、在哪裡被丟掉。
-- 每一關有學習筆記、三個提示（看一個少一顆星）與參考解法；Ctrl + Z / Y 復原與重做，按 ? 看快捷鍵。
+- 每一關有學習筆記、二到六個提示（大多是三個；看一個少一顆星）與參考解法；Ctrl + Z / Y 復原與重做，按 ? 看快捷鍵。
 - 模擬有時鐘：STP 的收斂、OSPF 的 Dead timer、DHCP 的租約、VPN 的協商都要等，可以加速。
 
 ## 內容
@@ -43,7 +43,7 @@ npm run build    # 輸出到 dist/
 | 12 語音與 QoS | 5 | IP 電話、語音 VLAN、LLQ 與整形、PoE 預算、網路攝影機 |
 | 13 進階路由 | 15 | OSPF 多區域與 stub / NSSA、網路類型（point-to-multipoint）、eBGP 與 iBGP、重分配、政策路由、VRF、EIGRP（stub、named mode、stuck in active）、RIP、PIM |
 | 14 無線控制器與無線環境 | 7 | CAPWAP、牆面衰減、漫遊、控制器備援、FlexConnect、Wi-Fi 7 |
-| 15 網路自動化 | 7 | RESTCONF、Ansible、Catalyst Center、NETCONF、範本、用 Git 管理設定、Python |
+| 15 網路自動化 | 8 | RESTCONF、Ansible、Catalyst Center、NETCONF、範本、用 Git 管理設定、Python、SD-Access |
 | 16 雲端網路 | 5 | VPC、安全群組與網路 ACL、負載平衡器、peering 與 Transit Gateway、Terraform |
 | 17 虛擬化 | 6 | vSwitch、VRF、Docker、NIC teaming、vMotion |
 | 18 封包實驗室 | 5 | 觀察題：封裝、MAC 學習、廣播網域、TCP 交握、NAT |
@@ -54,7 +54,7 @@ npm run build    # 輸出到 dist/
 
 ## 學習工具
 
-- **知識庫**（K 鍵）：208 則觀念與技術的說明，分 12 類；關卡文字裡的名詞可以直接點開，每一關列出會用到的觀念。
+- **知識庫**（K 鍵）：210 則觀念與技術的說明，分 12 類；關卡文字裡的名詞可以直接點開，每一關列出會用到的觀念。
 - **題庫**：297 題觀念題加上隨機的子網路計算題；答錯的進錯題本，照間隔重複排程。
 - **證照地圖**：CCNA、Network+、Security+、CCNP ENCOR / ENARSI、CCIE Enterprise Infrastructure、CCNP Data Center (DCCOR) 的條目對應到關卡，看得到進度與缺口。
 - **學習路線**：九條依目的排好順序的路線（新手入門、CCNA 重點、故障排除實戰、資料中心與雲端…）。
@@ -63,7 +63,7 @@ npm run build    # 輸出到 dist/
 
 ## 模擬的設備
 
-Cisco IOS / IOS XE（Catalyst、ISR）、NX-OS（Nexus）、FortiGate、Juniper Junos、Aruba AOS-CX、MikroTik RouterOS、無線控制器與基地台、F5 BIG-IP、Linux 主機與伺服器、ESXi 與 Docker、雲端的 VPC、GPU 伺服器。
+Cisco IOS / IOS XE（Catalyst、ISR）、NX-OS（Nexus）、MDS（Fibre Channel）、UCS 與 Intersight、ACI、Cisco SD-WAN、Nexus Dashboard、FortiGate、Juniper Junos、Aruba AOS-CX、MikroTik RouterOS、無線控制器與基地台、F5 BIG-IP、Linux 主機與伺服器、ESXi 與 Docker、雲端的 VPC、GPU 伺服器。
 行為、預設值、計時器、錯誤訊息與指令語法以真實設備為準；不得不簡化的地方列在 [docs/limits.md](docs/limits.md)。
 
 ## 文件

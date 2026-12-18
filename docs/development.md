@@ -20,6 +20,8 @@
 安裝套件時可以設 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`。測試會先建置一份（`vite build --mode e2e` → `dist-e2e/`，附 source map、不註冊 service worker），再開一個 4519 埠的伺服器提供它（Windows 把 4519 保留起來的時候會是 `EACCES: permission denied`，用 `PW_PORT=<別的埠>` 換一個；`PW_DEV=1` 改用開發伺服器直接測原始碼；`PW_WORKERS=4` 指定平行數，預設是邏輯核心數的一半、最多 8 個；失敗的測試會自動重跑一次並錄下 trace，重跑才過的一樣算失敗），
 和平常玩的 5173 是不同的來源，所以不會動到你的遊戲進度。
 
+`e2e/` 底下現在有 53 個檔、990 個測試，主要的幾個：
+
 - `e2e/levels.spec.mjs`：每一關都打開、每台設備的每個分頁都畫一次，執行目標、套用參考解法、再執行到跳出過關視窗；
   畫面上不能出現 `undefined`、`NaN`、`[object Object]`，面板不能擠出水平捲軸，頁面不能有例外。1024×768 再檢查一次版面。
 - `e2e/ui.spec.mjs`：用滑鼠點場景上的設備、切分頁、在 Cisco CLI 和主機終端機打指令、上方的每個按鈕、復原與重做。
@@ -38,8 +40,8 @@
 
 推上 GitHub 之後：
 
-- `.github/workflows/ci.yml`：每次 push 與 pull request 先跑引擎測試與兩種建置，再跑 Playwright（GitHub 的 ubuntu-latest 已經裝好 Google Chrome，設定不用改）；失敗時把 `e2e/.results/` 上傳成附件。
-- `.github/workflows/pages.yml`：main 分支用相對路徑建置（`vite build --base=./`）並發佈到 GitHub Pages，放在 `https://<帳號>.github.io/<儲存庫>/` 底下也找得到檔案。第一次使用要在儲存庫的 Settings → Pages 把 Source 設成「GitHub Actions」。
+- `.github/workflows/ci.yml`：每次 push 與 pull request 先跑 ESLint、引擎測試與兩種建置，再跑 Playwright（GitHub 的 ubuntu-latest 已經裝好 Google Chrome，設定不用改）；失敗時把 `e2e/.results/` 上傳成附件。
+- `.github/workflows/pages.yml`：main 分支先跑引擎測試，再用相對路徑建置（`vite build --base=./`）並發佈到 GitHub Pages，放在 `https://<帳號>.github.io/<儲存庫>/` 底下也找得到檔案。第一次使用要在儲存庫的 Settings → Pages 把 Source 設成「GitHub Actions」。
 
 ## 存檔格式
 
@@ -81,7 +83,7 @@ src/engine/   模擬引擎（不依賴瀏覽器，可直接用 Node 測試）
   pki.js          IOS 的 PKI：trustpoint、CA 的根憑證與核發、用設備自己的時鐘驗證憑證
   sim.js          對外的入口：重新計算 (recompute)、模擬時鐘（advance / settle / pendingOf），並匯出 sim/ 底下各模組公開的函式。
   script.js       關卡劇本的排程事件（幾秒後線路斷掉、修好、背景流量開始或停止）
-                  其他程式一律 import sim.js，不直接 import sim/ 裡面的檔案
+                  大部分的程式 import sim.js；也有將近 50 個檔直接 import sim/ 底下的模組（多半是 core.js 的小工具）
   sim/core.js       共用的小工具：VRF、MAC、雜湊、時間格式、連線紀錄與命中次數
   sim/phys.js       供電與連線、err-disabled、DTP、語音 VLAN、LACP、STP 與連接埠的 STP 計時
   sim/l2.js         VLAN 與 Trunk 的標籤、廣播網域的探索、MAC 位址表、ARP 快取
@@ -95,6 +97,7 @@ src/engine/   模擬引擎（不依賴瀏覽器，可直接用 Node 測試）
   sim/resolve.js    名稱解析（DNS 查詢、用戶端快取、CNAME）
   sim/objectives.js 任務目標的檢查
   sim/bandwidth.js  每段線路的速率、背景流量的分配、傳輸速率 (throughput)
+  sim/mcast.js      多點傳送：第二層的 IGMP snooping 與跨網段的 PIM
   dnac.js         Catalyst Center：Token、設備清單（SNMP / SSH 輪詢）、Assurance 的問題清單
   restconf.js     RESTCONF：YANG 路徑、HTTP 方法與狀態碼、JSON / XML
   yaml.js         YAML 解析（PyYAML 風格的錯誤訊息）
@@ -135,7 +138,7 @@ src/engine/   模擬引擎（不依賴瀏覽器，可直接用 Node 測試）
   web.js          網站與 HTTPS 憑證：信任的 CA、有效期間（用戶端的時鐘）、SAN 與萬用字元
   dns.js          DNS 伺服器的記錄、TTL 與用戶端快取
   sim6.js         IPv6：SLAAC 與 DHCPv6（RA 的 M / O / A 旗標、relay、binding）、鄰居探索、靜態路由與 OSPFv3、IPv6 ACL、ICMPv6 / TCP / UDP
-src/levels/   關卡定義：設備、初始設定、任務目標、提示、參考解法（index.js 把全部的關卡接起來，引擎測試用它；瀏覽器用 catalog.js 與產生出來的 manifest.js，打開一關才載入它所在的檔案；basics.js 是第 1 – 4 章最早的十二關，trouble.js 是故障排除章，maint.js 是維運章，voip.js 是語音與 QoS 章，routing.js 是進階路由章，ipv6.js 是 IPv6 章的補充，vpn2.js 是多站台 VPN，wireless.js 是無線控制器章，auto.js 是自動化章，cloud.js 是雲端章，virtual.js 是虛擬化章（vSwitch、VRF、容器），team.js 是 ESXi 的 NIC teaming，lb.js 是負載平衡器，stack.js 是交換器堆疊，mesh.js 是 Wi-Fi mesh，vpc.js 是 Nexus 的 vPC，tls.js 是 HTTPS 憑證，mtu.js 是 Jumbo Frame 與 PMTUD，redist.js 是路由重分配與政策路由，routing2.js 是 OSPF 的 stub / NSSA、iBGP、VRF 裡的 OSPF 與路由洩漏，tunnels.js 是 GRE、GRE over IPsec、VTI、DMVPN 與 NAT-T，ipv6b.js 是 AAAA 與雙協定、IPv6 經過 VPN，ha.js 是 BFD 與 GLBP，ops2.js 是 NetFlow 與 police，l2sec.js 是第二層的攻擊與防護（MAC flooding、雙重標籤、Storm Control、Private VLAN、RA Guard），resil.js / audit.js / trouble2.js 是各章的補充關卡，labs.js 是第 18 章封包實驗室（觀察題），dnsfwd.js 是 DNS 轉送器，expert.js 是第 19 章進階實作，expert2.js 是第 20 章的多工單情境，dcfabric.js 是第 21 與 22 章的資料中心與 GPU 叢集）
+src/levels/   關卡定義：設備、初始設定、任務目標、提示、參考解法（index.js 把全部的關卡接起來，引擎測試用它；瀏覽器用 catalog.js 與產生出來的 manifest.js，打開一關才載入它所在的檔案；basics.js 是第 1 – 4 章最早的十二關，advanced.js 是第 5 – 8 章最早的那幾關，more.js 是一對一 NAT、光纖與距離、ARP 欺騙這些補充關卡，trouble.js 是故障排除章，maint.js 是維運章，voip.js 是語音與 QoS 章，routing.js 是進階路由章，ipv6.js 是 IPv6 章的補充，vpn2.js 是多站台 VPN，wireless.js 是無線控制器章，auto.js 是自動化章的前六關，cloud.js 是雲端章，virtual.js 是虛擬化章（vSwitch、VRF、容器），team.js 是 ESXi 的 NIC teaming，lb.js 是負載平衡器，stack.js 是交換器堆疊，mesh.js 是 Wi-Fi mesh，vpc.js 是 Nexus 的 vPC，tls.js 是 HTTPS 憑證，mtu.js 是 Jumbo Frame 與 PMTUD，redist.js 是路由重分配與政策路由，routing2.js 是 OSPF 的 stub / NSSA、iBGP、VRF 裡的 OSPF 與路由洩漏，tunnels.js 是 GRE、GRE over IPsec、VTI、DMVPN 與 NAT-T，ipv6b.js 是 AAAA 與雙協定、IPv6 經過 VPN，ha.js 是 BFD 與 GLBP，ops2.js 是 NetFlow 與 police，l2sec.js 是第二層的攻擊與防護（MAC flooding、雙重標籤、Storm Control、Private VLAN、RA Guard），resil.js / audit.js / trouble2.js 是各章的補充關卡，labs.js 是第 18 章封包實驗室（觀察題），dnsfwd.js 是 DNS 轉送器，expert.js 是第 19 章進階實作，expert2.js 是第 20 章的多工單情境，dcfabric.js 是第 21 章的前六關與第 22 章的前八關（資料中心與 GPU 叢集）；其他一兩關的檔案（sdwan.js、ucsimm.js、fgha.js…）檔名就是主題，每個檔的第一行註解寫著它是什麼）
 src/data/     題庫、證照對照表、學習路線 (paths.js) 與知識庫（data/kb：每一類一個檔案，more.js、extra.js 是跨分類的補充，enrich.js / enrich2.js 是替早期的文章補上的內容，deep-*.js 是「深入了解」，context.js 是名詞連結的上下文規則，match.js 是名詞連結、觀念清單與搜尋）
 src/scene/    three.js 場景、設備模型、網路線、無線涵蓋範圍與封包動畫
 src/ui/       設定面板、終端機、CLI、任務面板、測驗、模擬考、故障演練、評分、自由模式與關卡編輯器、對話框；levels-menu.js 是關卡選單（章節導覽、搜尋、學習路線），devicons.js 是 2D 拓撲圖與 3D 標籤共用的設備圖示，topo2d.js 是 2D 拓撲圖

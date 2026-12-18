@@ -68,13 +68,13 @@
 | --- | --- | --- |
 | Cisco CCNA 200-301 v1.1 | 53 條中的 52 條 | 5.2（安全計畫的要素：題庫有三題、知識庫有文章，沒有關卡） |
 | CompTIA Network+ N10-009 | 25 條全部有對應 | — |
-| CompTIA Security+ SY0-701 | 只列出與網路相關的 12 條（加上 1.4 密碼學與 PKI），全部有對應 | — |
+| CompTIA Security+ SY0-701 | 只列出與網路相關的 12 條（含 1.4 密碼學與 PKI），全部有對應 | — |
 | Cisco CCNP ENCOR 350-401 v1.2 | 42 條全部有對應 | — |
 | Cisco CCNP ENARSI 300-410 v1.1 | 25 條全部有對應 | — |
 | Cisco CCIE Enterprise Infrastructure v1.1（實作） | 整理到第二層的 23 條全部有對應 | — |
-| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 32 條 | 3.3 儲存交換器的軟體更新；4.1.b NX-OS 的 scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.2、5.3 運算與儲存的 AAA 與 RBAC（知識庫有文章，沒有關卡） |
+| Cisco CCNP Data Center Core 350-601 v1.2 | 38 條中的 32 條 | 3.3 儲存交換器的軟體更新；4.1.b NX-OS 的 scheduler；4.1.c Bash 與 guest shell；4.1.e 設備上的 Python；5.2、5.3 運算與儲存的 AAA 與 RBAC（沒有關卡，知識庫也還沒有直接的文章） |
 
-還沒有關卡的條目，知識庫都有文章；CCNA 的安全計畫是觀念題，題庫裡有對應的題目。
+除了 DCCOR 上面那幾條，還沒有關卡的條目知識庫都有文章；CCNA 的安全計畫是觀念題，題庫裡有對應的題目。
 條目編號依公開的考試大綱，標題是中文摘要。
 CCNP 的兩張依 Cisco 公布的考試大綱（ENCOR v1.2、ENARSI v1.1）；CCIE 是八小時的實作考試，條目只整理到第二層，各單元的比重與細項以 Cisco 公布的文件為準。第 19 到 22 章的關卡主要對應到這三張。DCCOR 依 Cisco 公布的 v1.2 大綱，網路、自動化與 AI 網路的條目由第 4、21、22 章與其他章節的關卡涵蓋；第 21、22 章同時對應到 CCNP / CCIE Enterprise 與 DCCOR 的條目；UCS Manager 的刀鋒在 4-12、Intersight 與 X / C 系列在 4-13、韌體升級與備份在 4-14、ACI 在 21-10。關卡練得到觀念與設定，實作考試的規模、時間壓力與設計題要另外準備。
 題庫（297 題觀念題加上隨機產生的子網路計算題）是自行編寫的練習題，不是實際試題。

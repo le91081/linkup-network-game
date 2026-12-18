@@ -11,7 +11,7 @@
 | --- | --- |
 | 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，下一步是 (f4b) TLS 的交握 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4a) 的腳本）見 [docs/history.md](docs/history.md) |
-| 等你決定 | STARTTLS（見下面的表） |
+| 等你決定 | STARTTLS；對照文件時查到的四項（遊戲裡的文字與程式的註解，見下面的表） |
 | 暫時不做 | 遊戲系統的五項（⏸） |
 
 ## 目標與原則
@@ -42,6 +42,15 @@
 | ⏸ | 暫時不做（依你的決定，之後再評估） |
 
 ## 還要做的
+
+### 對照文件時查到的（要改到遊戲裡的文字或程式，等你決定）
+
+| 項目 | 狀態 | 要做的 | 份量 |
+| --- | --- | --- | --- |
+| 證照地圖的 DCCOR 說明 | ❓ | `src/data/certs.js` 裡 DCCOR 的說明（證照地圖上看得到）還寫著 UCS、Fibre Channel、ACI 與 Nexus Dashboard 沒有設備模型；這幾種都已經有了（第 4、21 章），要不要照現在的關卡改寫 | 小 |
+| 打 `netstat` 的提示 | ❓ | 主機打 `netstat` 時提示改用 `ip -s link`（網卡的計數器）；現在 `ss` 已經做好了，Ubuntu 上取代 `netstat` 的是 `ss`，要不要改成提示 `ss`（例如 `ss -tuln`）、`ip -s link` 留給 `netstat -i` | 小 |
+| 沒有 RA 時的 DHCPv6 | ❓ | 沒有收到 RA 的主機現在還是會送 DHCPv6 的 Solicit（`sim6.js`，是 Windows 的作法）；主機是 Ubuntu，要不要先查 NetworkManager 在沒有 RA 時怎麼做、照它改（會改到現有的行為與可能的關卡） | 中等 |
+| 過時的程式註解 | ❓ | `playwright.config.mjs` 寫「563 個測試」（現在 990 個）、`e2e/ui-mtu.spec.mjs` 開頭寫 Windows 的 `ping -f -l`（測的是 `ping -M do -s`）、`src/engine/nxevpn.js` 開頭寫 L3VNI、Type-5、ESI 沒做（已經在 nxl3vni.js 與 ESI 的檔案做了）；只改註解，要不要順手改 | 小 |
 
 ### 第 64 階段：主機的終端機
 
