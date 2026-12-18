@@ -20,6 +20,9 @@ const ERRNO_OF = { refused: 'ECONNREFUSED', netunreach: 'ENETUNREACH', hostunrea
  * net 的共同部分。connect(iod, t) → { ok, rtt, at, status, errno, reset, w }（TCP 層：w 是線路上的這條連線），
  * wire = { send(c, 位元組, t) → 送到了沒, push(c, 位元組, 到達的時間), close(c, t, { peerFin, rst }) }，modelFor(iod, 連線) → srvAt 的結果
  */
+/** nsock_iod_set_hostname：-sV 是目標用名稱指定的才帶（TargetName），NSE 是 host.targetname；明文連線沒有 SNI */
+const sniOf = (iod) => (!iod.ssl ? null : iod.svc.sni !== undefined ? iod.svc.sni : (iod.svc.host && iod.svc.host.typed) || null);
+
 export function makeNet(connect, wire, modelFor) {
   const net = { io: null };
   const io = () => net.io;
@@ -54,6 +57,7 @@ export function makeNet(connect, wire, modelFor) {
     const rtt = cn.rtt, c = (iod.c = { iod, w: cn.w, rtt, closed: false, peerFin: null, tls: null, key: 'none', seed: `${iod.svc.ip}:${iod.svc.port}#${iod.id}`, ns: 0, sent: '' });
     // 連上了馬上被重設（負載平衡器那種 full proxy 後面沒有伺服器、Docker 的 docker-proxy 連不到容器）
     if (cn.reset) { c.reset = true; io().at(t + rtt + 0.0002, () => { if (!c.closed) io().push(iod, { err: 'ECONNRESET' }); }); return { at: t + rtt, ok: true }; }
+    iod.ssl = !!ssl; // SSL 連線才有 SNI
     const m = modelFor(iod, cn);
     if (!m) return { at: t + rtt, ok: true };
     c.key = m.key;
@@ -63,7 +67,7 @@ export function makeNet(connect, wire, modelFor) {
       // 對方根本不講 TLS：ClientHello 送過去，回來的不是 ServerHello（先講話的服務一連上就送歡迎訊息、HTTP 回 400…）—— SSL_connect 失敗；
       // 什麼都不回的服務就一直等到逾時（nsock 的 SSL 連線逾時）
       c.sess = m.raw();
-      const hs = tlsShake({ certLen: 900 }, c.seed);
+      const hs = tlsShake({ certLen: 900, sni: sniOf(iod) }, c.seed);
       const t1 = t + rtt + 0.00004, tr = t1 + rtt / 2;
       io().at(t1, () => { if (!c.closed) wire.send(c, hs.ch, t1); });
       const openEv = c.sess.open(accept) || [];
@@ -272,7 +276,7 @@ export function gameNet(st, devId, msAt) {
   };
   const net = makeNet(connect, wire, (iod, cn) => {
     const svc = iod.svc;
-    return srvAt(st(), cn.w.to, svc.host.ip, svc.port, { now: () => msAt(cur), src: cn.w.seen, sport: cn.w.back ? cn.w.back.dport : cn.w.sport });
+    return srvAt(st(), cn.w.to, svc.host.ip, svc.port, { now: () => msAt(cur), src: cn.w.seen, sport: cn.w.back ? cn.w.back.dport : cn.w.sport, sni: sniOf(iod) });
   });
   // 伺服器模型處理資料的那一刻（HTTP 的 Date）
   const send = net.send, conn = net.connect, close = net.close, udp = udpNet(st, devId, () => net.io);

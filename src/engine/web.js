@@ -69,6 +69,8 @@ export function certOf(server, host) {
 }
 const idNum = (id) => { let h = 2166136261; for (const c of 'sn:' + id) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); } return h >>> 0; };
 const httpsListens = (d) => (d.services || []).some((s) => s.proto === 'tcp' && (+s.port === 443 || +s.port === 8443 || (d.web && +d.web.httpsPort === +s.port)));
+/** Portainer 第一次啟動時自己產生的自簽憑證（Go 的 crypto/x509）：O=Portainer.io、CN=localhost，一年 */
+export const portainerCert = () => ({ cn: 'localhost', dn: [['O', 'Portainer.io'], ['CN', 'localhost']], san: ['localhost'], issuer: 'self', from: SIM_EPOCH - 40 * DAY, to: SIM_EPOCH + 325 * DAY, profile: 'go' });
 /** Ubuntu 的 ssl-cert-snakeoil.pem：make-ssl-cert 在裝套件的時候產生，CN 與 SAN 是 hostname -f，10 年 */
 export function snakeoilCert(d) {
   const h = hostOf(d), from = SIM_EPOCH - 400 * DAY;

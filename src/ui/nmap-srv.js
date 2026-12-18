@@ -12,7 +12,9 @@ import { httpReply, containerReply, serverSoft, httpDate } from './term-curl.js'
 import { isIos } from '../engine/ios.js';
 import { CATALOG } from '../engine/model.js';
 import { vtyMode } from '../engine/remote.js';
-import { certOf } from '../engine/web.js';
+import { certOf, snakeoilCert, portainerCert } from '../engine/web.js';
+import { certChain, certInfo } from '../engine/x509.js';
+import { zoneRecords } from '../engine/dns.js';
 import { hash } from '../engine/sim/core.js';
 import { VERS, hostOf, bindAnswer, pjsipOptions } from '../engine/udpsrv.js';
 import { rpcDaemonAt, rpcTcpSession } from '../engine/oncrpc.js';
@@ -407,8 +409,10 @@ function tlsRaw(t, plain) {
       const ver = Math.min(best, 0x0303);
       const shb = be16(ver) + noiseBytes('sh' + t.seed, 32) + C(32) + noiseBytes('sid' + t.seed, 32) + '\0\x2f' + '\0' + '\0\x05\xff\x01\0\x01\0';
       const sh = C(2) + be24(shb.length) + shb;
-      const cert = noiseBytes('cert' + t.seed, t.certLen || 900);
-      const recs = rec(0x16, ver, sh) + rec(0x16, ver, C(11) + be24(cert.length + 6) + be24(cert.length + 3) + be24(cert.length) + cert) + rec(0x16, ver, C(14, 0, 0, 0));
+      // Certificate：伺服器的憑證鏈（每張前面 3 個位元組的長度）
+      const chain = t.chain && t.chain.length ? t.chain : [noiseBytes('cert' + t.seed, t.certLen || 900)];
+      const list = chain.map((d) => be24(d.length) + d).join('');
+      const recs = rec(0x16, ver, sh) + rec(0x16, ver, C(11) + be24(list.length + 3) + be24(list.length) + list) + rec(0x16, ver, C(14, 0, 0, 0));
       return [ev(recs, work(0.0012))];
     },
   };
@@ -440,10 +444,16 @@ function helloVersions(hs) {
  * 伺服器之後再送兩張 NewSessionTicket（OpenSSL 的預設）
  */
 export function tlsShake(t, seed) {
-  const ch = rec(0x16, 0x0301, C(1) + be24(0x1fb - 4) + noiseBytes('ch' + seed, 0x1fb - 4));
-  const cert = (t.certLen || 900) + 120;
+  // 有 SNI 的話 ClientHello 多一個 server_name 延伸欄位：類型 2 + 長度 2 + 清單長度 2 + 名稱類型 1 + 名稱長度 2 + 名稱
+  const chLen = 0x1fb - 4 + (t.sni ? 9 + t.sni.length : 0);
+  const ch = rec(0x16, 0x0301, C(1) + be24(chLen) + noiseBytes('ch' + seed, chLen));
+  // TLS 1.3 的 Certificate：標頭 4 + context 1 + 清單長度 3 + 每張（長度 3 + DER + 延伸欄位的長度 2）
+  const cert = t.chain && t.chain.length ? 4 + 1 + 3 + t.chain.reduce((a, d) => a + 3 + d.length + 2, 0) : (t.certLen || 900) + 120;
+  // CertificateVerify：標頭 4 + 演算法 2 + 長度 2 + 簽章（RSA 是金鑰的位元組數，ECDSA 的 DER 大約 71）
+  const pk = t.chain && t.chain.length && certInfo(t.chain[0]) ? certInfo(t.chain[0]).pubkey : null;
+  const cv = 4 + 2 + 2 + (pk ? (pk.type === 'ec' ? 71 : pk.bits / 8) : 256);
   const sf = rec(0x16, 0x0303, C(2) + be24(118) + noiseBytes('sh' + seed, 118)) + rec(0x14, 0x0303, C(1))
-    + rec(0x17, 0x0303, noiseBytes('ee' + seed, 27 + 17)) + rec(0x17, 0x0303, noiseBytes('ct' + seed, cert + 17)) + rec(0x17, 0x0303, noiseBytes('cv' + seed, 264 + 17)) + rec(0x17, 0x0303, noiseBytes('fn' + seed, 52 + 17));
+    + rec(0x17, 0x0303, noiseBytes('ee' + seed, 27 + 17)) + rec(0x17, 0x0303, noiseBytes('ct' + seed, cert + 17)) + rec(0x17, 0x0303, noiseBytes('cv' + seed, cv + 17)) + rec(0x17, 0x0303, noiseBytes('fn' + seed, 52 + 17));
   const cf = rec(0x14, 0x0303, C(1)) + rec(0x17, 0x0303, noiseBytes('cf' + seed, 52 + 17));
   const tk = t.tickets === 0 ? '' : rec(0x17, 0x0303, noiseBytes('t1' + seed, 233)) + rec(0x17, 0x0303, noiseBytes('t2' + seed, 233));
   return { ch, sf, cf, tk };
@@ -819,8 +829,11 @@ function rosHttp(o) {
 
 // ───────────────────────── 哪一個程式在聽 ─────────────────────────
 const webX = (d) => { const w = d.web || {}; return { kind: 'web', server: w.server, title: w.title || d.name, name: d.name, status: w.status, redirect: w.redirect, hsts: !!w.cert }; };
-/** 自簽或安裝的憑證在線路上大約多大（DER：主旨、簽發者、SAN、2048 位元的 RSA 公鑰與簽章） */
-const certLen = (c) => (c ? 760 + String(c.cn || '').length * 2 + (c.san || []).join('').length + String(c.issuer || '').length + (c.issuer && c.issuer !== 'self' ? 1100 : 0) : 900);
+/** 沒有 SNI 的時候伺服器出示的那張憑證的名稱：關卡的 DNS 裡第一個指到這個位址的名稱，沒有就是主機名稱 */
+function certName(state, d, ip) {
+  for (const x of Object.values(state.devices)) for (const r of zoneRecords(x)) if (String(r.type || 'A').toUpperCase() === 'A' && r.value === ip) return String(r.name).replace(/\.$/, '');
+  return d ? hostOf(d) : ip;
+}
 
 /**
  * 連到 respId（transact 的 responder）的 dst:port，回答的是哪一個程式。env = { now()（毫秒）, src（nmap 這台的位址，對方看到的） }。
@@ -832,13 +845,17 @@ export function srvAt(state, respId, dst, port, env) {
   const now = env.now, ip = fmtIp(dst);
   const seed = `${respId}/${port}`;
   const plain = (key, app) => ({ key, app, raw: app });
-  const tls = (key, t, app, plainApp) => ({ key, tls: { seed, ...t }, app, raw: () => tlsRaw({ seed, ...t }, plainApp || app) });
+  const sni = env.sni || null;
+  // 伺服器送出去的憑證鏈（真的 DER）；certLen 是整條鏈的大小
+  const withCert = (t, cert, send) => { const chain = certChain(cert, send); return { ...t, chain, sni, certLen: chain.reduce((a, x) => a + x.length, 0) || t.certLen }; };
+  const tls = (key, t, app, plainApp) => ({ key, tls: { seed, sni, ...t }, app, raw: () => tlsRaw({ seed, sni, ...t }, plainApp || app) });
   // 網際網路上的主機
   if (d.kind === 'internet') {
     const h = (d.inet.hosts || []).find((x) => parseIp(x.ip) === dst) || {};
     const x = { kind: 'internet', title: h.name || ip, name: h.name || ip };
     if (port === 80) return plain('edge', () => edgeSrv(x, { now, ip, port }));
-    if (port === 443) return tls('edge', { lib: 'openssl', certLen: certLen(certOf(d, ip)), min: 0x0303 }, () => edgeSrv(x, { now, ip, port, https: true }));
+    // 名稱（h.name）是給人看的；沒有 SNI 的話是 DNS 裡指到這個位址的名稱，沒有就是 IP 的憑證（公開 CA 也簽 IP，例如 1.1.1.1）
+    if (port === 443) return tls('edge', withCert({ lib: 'openssl', min: 0x0303 }, certOf(d, sni || certName(state, null, ip))), () => edgeSrv(x, { now, ip, port, https: true }));
     if (port === 25 && h.mail) return plain('postfix', () => postfixSrv(h.name && /\./.test(h.name) ? h.name : `mx.${h.mail.domain}`));
     if (port === 5201) return plain('iperf3', iperfSrv);
     if (port === 21 && h.ftp) return plain('vsftpd', vsftpdSrv);
@@ -855,7 +872,7 @@ export function srvAt(state, respId, dst, port, env) {
     }
     if (port === 23) return plain('ios-telnet', () => iosTelnet(d));
     if (port === 80) return plain('ios-http', () => iosHttp({ now }));
-    return tls('ios-http', { lib: 'cisco', certLen: certLen(certOf(d, ip)), min: 0x0301, tickets: 0 }, () => iosHttp({ now }));
+    return tls('ios-http', withCert({ lib: 'cisco', min: 0x0301, tickets: 0 }, certOf(d, ip)), () => iosHttp({ now }));
   }
   // FortiGate：管理服務（SSH、Telnet、HTTP、HTTPS）與 SSL-VPN 的埠
   if (d.kind === 'firewall' && CATALOG[d.model].vendor === 'Fortinet') {
@@ -864,21 +881,21 @@ export function srvAt(state, respId, dst, port, env) {
     if (port === 22) return plain('fortissh', () => sshSrv(`SSH-2.0-${fortiSshId(seed + '/' + now())}`, { prof: SSH_PROFILES.fortios, keys: sshKeys(d, SSH_PROFILES.fortios), seed: seed + '/' + now() }));
     if (port === 23) return plain('fortitelnet', () => fortiTelnet(d));
     if (port === 80) return plain('fortihttp', () => fortiHttp({ now, ip, boot, seed }));
-    if (port === 443 || vpn) return tls('fortihttp', { lib: 'openssl', certLen: certLen(null), min: 0x0303 }, () => fortiHttp({ now, ip, boot, seed, https: true, vpn: vpn && port !== 443 }));
+    if (port === 443 || vpn) return tls('fortihttp', withCert({ lib: 'openssl', min: 0x0303 }, certOf(d, ip)), () => fortiHttp({ now, ip, boot, seed, https: true, vpn: vpn && port !== 443 }));
   }
   // MikroTik RouterOS 7：ssh、telnet、www、www-ssl（/ip service）
   if (d.ros) {
     if (port === 22) return plain('rossh', () => sshSrv('SSH-2.0-ROSSSH', { prof: SSH_PROFILES.ros, keys: sshKeys(d, SSH_PROFILES.ros), seed: seed + '/' + now() }));
     if (port === 23) return plain('rostelnet', rosTelnet);
     if (port === 80) return plain('roshttp', () => rosHttp({ now }));
-    if (port === 443) return tls('roshttp', { lib: 'openssl', certLen: certLen(null), min: 0x0303 }, () => rosHttp({ now }));
+    if (port === 443) return tls('roshttp', withCert({ lib: 'openssl', min: 0x0303 }, certOf(d, ip)), () => rosHttp({ now }));
   }
   if (d.mgmt && d.kind !== 'host' && d.kind !== 'server') return plain('device', silent); // Juniper、EdgeRouter、NX-OS（ACI、UCS）：找不到可靠的 banner，見 docs/limits.md
   // 暫時在聽的埠（FTP 被動模式的資料連線）：程式不說話
   // Docker 發佈給容器的埠
   if (d.docker) {
     const dk = dockerDeliver(d, { proto: 'tcp', dport: port, src: env.src || 0 });
-    if (dk && dk.ok) return ctrModel(dk.ctr, port, { now, ip, seed });
+    if (dk && dk.ok) return ctrModel(dk.ctr, port, { now, ip, seed, sni });
   }
   if (port === 5201 && d.kind === 'host' && !(d.services || []).some((s) => s.proto === 'tcp' && +s.port === 5201)) return plain('iperf3', iperfSrv);
   const rw = d.kind === 'host' ? rpcDaemonAt(d, 'tcp', port) : null;
@@ -892,7 +909,7 @@ export function srvAt(state, respId, dst, port, env) {
     case 'telnetd': return plain('telnetd', telnetdSrv);
     case 'master': {
       const fq = host.includes('.') ? host : domain ? `${host}.${domain}` : host;
-      if (port === 465) return tls('postfix', { lib: 'openssl', certLen: 900 }, () => postfixSrv(fq));
+      if (port === 465) return tls('postfix', withCert({ lib: 'openssl' }, snakeoilCert(d)), () => postfixSrv(fq));
       return plain('postfix', () => postfixSrv(fq));
     }
     case 'named': return plain('named', () => bindSrv(VERS.bind, host));
@@ -901,11 +918,12 @@ export function srvAt(state, respId, dst, port, env) {
       const mk = (https) => () => (ap ? apacheSrv(webX(d), soft, { now, port, https, hostName: host }) : nginxSrv(webX(d), soft, { now, port, https, ip }));
       const httpsPort = port === 443 || port === 8443 || (d.web && d.web.httpsPort === port);
       if (!httpsPort) return plain(k, mk(false));
-      const cert = certLen(d.web && d.web.cert);
+      // 安裝的憑證；沒有網站設定的主機當作裝好了公開 CA 的憑證：有 SNI 就是那個名稱，沒有就是預設的那張（DNS 裡指到它的名稱）
+      const cert = certOf(d, sni || certName(state, d, ip));
       const plainApp = ap ? mk(false) : () => nginxSrv(webX(d), soft, { now, port, ip, plainTls: true });
-      return tls(k, { lib: 'openssl', certLen: cert, plain: ap ? null : 'nginx' }, mk(true), plainApp);
+      return tls(k, withCert({ lib: 'openssl', plain: ap ? null : 'nginx' }, cert, !!(d.web && d.web.chain)), mk(true), plainApp);
     }
-    case 'slapd': return port === 636 ? tls('slapd', { lib: 'gnutls', certLen: 900, tickets: 0 }, slapdSrv) : plain('slapd', slapdSrv);
+    case 'slapd': return port === 636 ? tls('slapd', withCert({ lib: 'gnutls', tickets: 0 }, snakeoilCert(d)), slapdSrv) : plain('slapd', slapdSrv);
     case 'smbd': return plain('smbd', smbSrv);
     case 'mysqld': return plain('mysqld', () => mysqlSrv(VERS.mysql, seed));
     case 'postgres': return plain('postgres', () => pgSrv(16, 'postmaster.c', 2186));
@@ -914,7 +932,7 @@ export function srvAt(state, respId, dst, port, env) {
     case 'cupsd': return plain('cupsd', () => cupsSrv({ now }));
     case 'java': return plain('tomcat', () => tomcatSrv({ now }));
     case 'asterisk': return plain('asterisk', () => asteriskSrv(VERS.asterisk, env.src != null ? fmtIp(env.src) : ip, env.sport || 0));
-    case 'mosquitto': return port === 8883 ? tls('mosquitto', { lib: 'openssl', certLen: 900 }, mqttSrv) : plain('mosquitto', mqttSrv);
+    case 'mosquitto': return port === 8883 ? tls('mosquitto', withCert({ lib: 'openssl' }, snakeoilCert(d)), mqttSrv) : plain('mosquitto', mqttSrv);
     case 'iperf3': return plain('iperf3', iperfSrv);
     case 'mediamtx': return plain('mediamtx', rtspSrv);
     case 'oftpd': return plain('oftpd', oftpdSrv);
@@ -935,7 +953,10 @@ function ctrModel(ctr, port, o) {
   if (b === 'nginx') return plain('ctr-nginx', () => nginxSrv(null, 'nginx/1.27.3', { now, port, ip: o.ip, reply: (q) => containerReply({ image: ctr.image, host: q.host || o.ip, port, path: q.path, https: false, method: q.method, now: now() }) }));
   if (b === 'httpd') return plain('ctr-httpd', () => apacheSrv(null, 'Apache/2.4.62 (Unix)', { now, port, hostName: ctr.ip, reply: (q) => containerReply({ image: ctr.image, host: q.host || o.ip, port, path: q.path, https: false, method: q.method, now: now() }) }));
   if (b === 'grafana/grafana') return plain('ctr-grafana', () => goHttpSrv((q) => containerReply({ image: ctr.image, host: q.host || o.ip, port, path: q.uri, https: false, method: q.method, now: now() })));
-  if (b === 'portainer/portainer-ce') return { key: 'ctr-portainer', tls: { seed: o.seed, lib: 'go', certLen: 820, tickets: 1 }, app: () => goHttpSrv((q) => containerReply({ image: ctr.image, host: q.host || o.ip, port, path: q.uri, https: true, method: q.method, now: now() })), raw: () => tlsRaw({ seed: o.seed, lib: 'go', certLen: 820 }, null) };
+  if (b === 'portainer/portainer-ce') {
+    const chain = certChain(portainerCert()), t = { seed: o.seed, lib: 'go', chain, sni: o.sni || null, certLen: chain[0].length };
+    return { key: 'ctr-portainer', tls: { ...t, tickets: 1 }, app: () => goHttpSrv((q) => containerReply({ image: ctr.image, host: q.host || o.ip, port, path: q.uri, https: true, method: q.method, now: now() })), raw: () => tlsRaw(t, null) };
+  }
   if (b === 'mysql') return plain('ctr-mysql', () => mysqlSrv(/^\d+\.\d+\.\d+$/.test(tag) ? tag : /^8\.0/.test(tag) ? '8.0.40' : /^8/.test(tag) ? '8.4.3' : '9.1.0', o.seed));
   if (b === 'postgres') return plain('ctr-postgres', () => pgSrv(17, 'backend_startup.c', 425));
   if (b === 'redis') return plain('ctr-redis', redisSrv);

@@ -17,6 +17,8 @@ import { NSE_SCRIPTS_DIR, runlevelsOf, argValue } from './nse-select.js';
 import { nmapKexinit, sshPacket, parseKexinit, getU32 as sshU32, mpint as sshMpint } from './ssh-wire.js';
 import { fpMd5Hex, fpSha256, fpSha1Hex } from '../engine/sshkeys.js';
 import { md5Of } from '../engine/files.js';
+import { certInfo } from '../engine/x509.js';
+import { toHex } from '../engine/hash.js';
 
 export { NSE_SCRIPTS_DIR };
 /** script.db 裡 categories 有 version 的（照檔案裡的順序；-sV 一定會載入） */
@@ -777,6 +779,153 @@ function* sslRule(A, H, P, S) {
   return v;
 }
 
+// ───────────────────────── sslcert / tls（憑證） ─────────────────────────
+const TLS_CT = [20, 21, 22, 23, 24, 25, 26], TLS_VER = [0x0300, 0x0301, 0x0302, 0x0303, 0x0304];
+const u16 = (s, i) => (s.charCodeAt(i) << 8) | s.charCodeAt(i + 1);
+const u24 = (s, i) => (s.charCodeAt(i) << 16) | (s.charCodeAt(i + 1) << 8) | s.charCodeAt(i + 2);
+const p16 = (n) => String.fromCharCode((n >> 8) & 255, n & 255);
+const p24 = (n) => String.fromCharCode((n >> 16) & 255, (n >> 8) & 255, n & 255);
+const p32 = (n) => String.fromCharCode((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
+/** tls.lua 的 DEFAULT_SIGALGS（TLSv1.2 的 signature_algorithms：雜湊 × 簽章，md5/sha1/sha224 只配 rsa） */
+const TLS12_SIGALGS = [[1, 1], [2, 1], [3, 1], [4, 1], [4, 2], [4, 3], [4, 7], [4, 8], [6, 1], [6, 2], [6, 3], [6, 7], [6, 8]].map(([h, s]) => String.fromCharCode(h, s)).join('');
+/**
+ * tls.client_hello({ protocol = "TLSv1.2" })：版本 0x0303、os.time() 加 28 個亂數、空的 session ID、DEFAULT_TLS12_CIPHERS 五個
+ * （AES128-SHA、3DES、DHE-DSS-3DES、DHE-RSA-AES256、RC4-MD5）、只有 NULL 壓縮、一個 signature_algorithms；紀錄層是 TLSv1.0
+ */
+function tlsHello12(A, unix) {
+  const ext = p16(0x000d) + p16(TLS12_SIGALGS.length + 2) + p16(TLS12_SIGALGS.length) + TLS12_SIGALGS;
+  const body = '\x03\x03' + p32(unix) + A.rbytes(28) + '\x00' + p16(10) + '\x00\x2f\x00\x0a\x00\x13\x00\x39\x00\x04' + '\x01\x00' + p16(ext.length) + ext;
+  const hs = '\x01' + p24(body.length) + body;
+  return '\x16\x03\x01' + p16(hs.length) + hs;
+}
+/** tls.lua 的 parse_messages（只拆遊戲用得到的：handshake 的 type 與內容、alert 的 level） */
+function tlsMessages(type, b) {
+  const out = [];
+  let i = 0;
+  if (type === 22) {
+    while (b.length - i >= 4) {
+      const len = u24(b, i + 1);
+      if (b.length - i - 4 < len) break;
+      out.push({ type: b.charCodeAt(i), data: b.slice(i + 4, i + 4 + len) });
+      i += 4 + len;
+    }
+  } else if (type === 21) {
+    while (b.length - i >= 2) { out.push({ level: b.charCodeAt(i), desc: b.charCodeAt(i + 1) }); i += 2; }
+  } else i = b.length;
+  return { out, i };
+}
+/** tls.record_read(buffer, i, fragment)：Lua 是「#buffer - i < 5」（i 從 1 起算），所以要 6 個位元組才讀標頭 */
+function tlsRecordRead(A, buf, i, frag) {
+  if (buf.length - (i + 1) < 5) return { i, rec: null, more: true };
+  const typ = buf.charCodeAt(i), proto = u16(buf, i + 1), len = u16(buf, i + 3), j = i + 5;
+  if (!TLS_CT.includes(typ)) { A.debug(1, `Unknown TLS ContentType: ${typ}`); return { i: j, rec: null, more: false }; }
+  if (!TLS_VER.includes(proto)) { A.debug(1, `Unknown TLS Protocol: 0x${proto.toString(16).padStart(4, '0')}`); return { i: j, rec: null, more: false }; }
+  if (buf.length < j + len) return { i, rec: null, more: true };
+  const mb = (frag || '') + buf.slice(j, j + len + 1); // buffer:sub(j, j + rlength)：多拿了一個位元組
+  const m = tlsMessages(typ, mb);
+  return { i: j + len, rec: { type: typ, body: m.out, fragment: m.i < mb.length - 1 ? mb.slice(m.i) : null }, more: true };
+}
+/** tls.record_buffer：先湊滿 5 個位元組的標頭，認得內容類型與版本才照長度讀完整個紀錄（receive_bytes） */
+function* tlsRecordBuffer(A, k, buf, i) {
+  const atLeast = function* (n) {
+    let got = '';
+    while (got.length < n) {
+      const x = yield* A.recvBytes(k, n - got.length);
+      if (!x.ok) return { ok: false, err: x.err, rem: got };
+      got += x.data;
+    }
+    return { ok: true, data: got };
+  };
+  let count = buf.length - i;
+  if (count < 5) {
+    const r = yield* atLeast(5 - count);
+    if (!r.ok) return { ok: false, buf: buf + r.rem, err: r.err };
+    buf += r.data; count += r.data.length;
+  }
+  if (!TLS_VER.includes(u16(buf, i + 1)) || !TLS_CT.includes(buf.charCodeAt(i))) return { ok: false, buf, err: 'Unknown TLS protocol version or content type' };
+  const len = u16(buf, i + 3);
+  if (count < 5 + len) {
+    const r = yield* atLeast(5 + len - count);
+    if (!r.ok) return { ok: false, buf, err: r.err };
+    buf += r.data;
+  }
+  return { ok: true, buf };
+}
+/** sslcert 的 handshake_cert：自己送 TLSv1.2 的 ClientHello，收到 ServerHelloDone 或致命的 alert 為止，拿 Certificate 的第一張 */
+function* handshakeCert(A, k, unix) {
+  A.send(k, tlsHello12(A, unix));
+  let buf = '', i = 0, frag = null;
+  const hs = [];
+  let sawHs = false;
+  for (let done = false; !done;) {
+    let r = tlsRecordRead(A, buf, i, frag);
+    if (!r.rec) {
+      if (!r.more) { A.debug(1, 'no record: no more'); break; }
+      const b = yield* tlsRecordBuffer(A, k, buf, i);
+      if (!b.ok) { A.debug(1, `no record: ${b.err}`); break; }
+      buf = b.buf;
+      r = tlsRecordRead(A, buf, i, frag);
+      if (!r.rec) { A.debug(1, 'no record: done'); break; }
+    }
+    i = r.i; frag = r.rec.fragment;
+    for (const m of r.rec.body) {
+      done = (r.rec.type === 21 && m.level === 2) || (r.rec.type === 22 && m.type === 14);
+      if (r.rec.type === 22) hs.push(m);
+    }
+    if (r.rec.type === 22) sawHs = true;
+  }
+  if (!sawHs) return { ok: false, err: 'Server did not handshake' };
+  const cm = hs.find((m) => m.type === 11);
+  const certs = [];
+  if (cm) for (let j = 3; j + 3 <= cm.data.length;) { const n = u24(cm.data, j); certs.push(cm.data.slice(j + 3, j + 3 + n)); j += 3 + n; }
+  if (!certs.length) return { ok: false, err: 'Server sent no certificate' };
+  const cert = certInfo(certs[0]);
+  // 遊戲裡的伺服器送的都是真的 DER，解不開只會是對方送了別的東西（d2i_X509 失敗）
+  return cert ? { ok: true, cert } : { ok: false, err: 'Unable to parse cert: Error parsing cert: error:0680007B:asn1 encoding routines::header too long' };
+}
+/** sslcert.getCertificate：先看 host.registry["ssl-cert"]，再依序試 STARTTLS、nsock 的 SSL 連線、自己交握（sslcert-cache-mutex 是整次執行共用的一把鎖） */
+function* getCertificate(A, H, P) {
+  const mu = 'sslcert-cache-mutex';
+  yield* A.lock(mu);
+  const reg = H.registry['ssl-cert'];
+  if (reg && reg[P.number]) { A.debug(2, 'sslcert: Returning cached SSL certificate'); A.unlock(mu); return { ok: true, cert: reg[P.number] }; }
+  // 要先 STARTTLS（或 TDS 包起來）的埠：遊戲裡還沒做
+  if (P.ver.tunnel !== 'ssl' && (P.ver.name === 'ms-sql-s' || STARTTLS_SVCS.includes(P.ver.name) || STARTTLS_PORTS.includes(P.number))) {
+    A.hint(`sslcert：要先 STARTTLS 才拿得到憑證的埠（${P.number}/${P.protocol}${P.ver.name ? ' ' + P.ver.name : ''}）還沒有做，ssl-cert 這類腳本在這個埠沒有結果`);
+    A.unlock(mu);
+    return { ok: false, skip: true };
+  }
+  let cert = null;
+  const s = yield* A.sslConnect();
+  if (!s.sock) A.debug(1, `SSL connect error: ${s.err}`);
+  else { cert = A.peerCert(s.sock); A.close(s.sock); }
+  if (!cert) {
+    const c = yield* A.connectStatus();
+    if (!c.sock) A.debug(1, `Connect error: ${c.err}`);
+    else { const h = yield* handshakeCert(A, c.sock, Math.floor(A.unixNow())); if (h.ok) cert = h.cert; else A.debug(1, h.err); A.close(c.sock); }
+  }
+  if (!cert) { A.unlock(mu); return { ok: false, err: 'No certificate found' }; }
+  (H.registry['ssl-cert'] ||= {})[P.number] = cert;
+  A.unlock(mu);
+  return { ok: true, cert };
+}
+/** tls.servername：--script-args tls.servername 優先，不然是 host.targetname */
+const tlsServername = (A, H) => A.arg('tls.servername') ?? (H.targetname || null);
+/** ssl-cert 的 stringify_name：commonName、organizationName、stateOrProvinceName、countryName 照這個順序；-vv 再照 pairs 的順序加其他欄位 */
+const SSL_NAME_FIELDS = ['commonName', 'organizationName', 'stateOrProvinceName', 'countryName'];
+function sslName(A, pairs, vb) {
+  const t = {};
+  for (const [k, v] of pairs) t[k] = v; // 同一個欄位有好幾個：後面的蓋掉前面的（lua_settable）
+  const f = SSL_NAME_FIELDS.filter((k) => t[k] != null).map((k) => `${k}=${t[k]}`);
+  if (vb > 1) for (const k of A.pairs(Object.keys(t))) if (!SSL_NAME_FIELDS.includes(k)) f.push(`${k}=${t[k]}`);
+  return f.join('/');
+}
+/** outlib.sorted_by_key：照鍵排好 */
+const sortedName = (pairs) => { const t = {}; for (const [k, v] of pairs) t[k] = v; return new Map(Object.keys(t).sort().map((k) => [k, t[k]])); };
+/** datetime.format_timestamp(表)：ASN1_TIME 解出來的年月日時分秒（UTC），沒有時區 */
+const asnStamp = (ms) => new Date(Math.floor(ms / 1000) * 1000).toISOString().slice(0, 19);
+const hexGroups = (s) => toHex(s).match(/.{1,4}/g).join(' ');
+
 const SCRIPTS = {
   // address-info：IPv6 位址裡藏的資訊（EUI-64 的 MAC、6to4、Teredo…）；IPv4 的 do_ipv4 是空的（intentionally empty）
   'address-info': {
@@ -795,6 +944,50 @@ const SCRIPTS = {
     hostrule: () => false,
     // eslint-disable-next-line require-yield
     *action() { return undefined; },
+  },
+  // ssl-cert：sslcert.getCertificate 拿到的憑證；有 -v（用名稱選的腳本本來就 +1）加簽發者、公鑰、簽章演算法、MD5 / SHA-1，-vv 再加其他欄位與 PEM
+  'ssl-cert': {
+    *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) || starttls(P); },
+    *action(A, H, P) {
+      H.targetname = tlsServername(A, H);
+      const r = yield* getCertificate(A, H, P);
+      if (!r.ok) { if (!r.skip) A.debug(1, `getCertificate error: ${r.err || 'unknown'}`); return undefined; }
+      const c = r.cert, vb = A.verbose;
+      const tab = new Map([['subject', sortedName(c.subject)], ['issuer', sortedName(c.issuer)]]);
+      tab.set('pubkey', new Map(c.pubkey.type === 'rsa' ? [['type', 'rsa'], ['bits', c.pubkey.bits], ['modulus', c.pubkey.modulus], ['exponent', c.pubkey.exponent]]
+        : [['type', c.pubkey.type], ['bits', c.pubkey.bits], ['ecdhparams', { curve_params: new Map([['ec_curve_type', 'namedcurve'], ['curve', c.pubkey.ecdhparams.curve_params.curve]]) }]]));
+      if (c.extensions.length) tab.set('extensions', c.extensions.map((e) => new Map([['name', e.name], ['value', e.value], ...(e.critical ? [['critical', true]] : [])])));
+      tab.set('sig_algo', c.sig_algorithm);
+      tab.set('validity', new Map([['notBefore', asnStamp(c.validity.notBefore)], ['notAfter', asnStamp(c.validity.notAfter)]]));
+      tab.set('md5', toHex(c.md5)); tab.set('sha1', toHex(c.sha1)); tab.set('pem', c.pem);
+      const lines = [`Subject: ${sslName(A, c.subject, vb)}`];
+      const san = c.extensions.find((e) => e.name === 'X509v3 Subject Alternative Name');
+      if (san) lines.push(`Subject Alternative Name: ${san.value}`);
+      if (vb > 0) lines.push(`Issuer: ${sslName(A, c.issuer, vb)}`, `Public Key type: ${c.pubkey.type}`, `Public Key bits: ${c.pubkey.bits}`, `Signature Algorithm: ${c.sig_algorithm}`);
+      lines.push(`Not valid before: ${asnStamp(c.validity.notBefore)}`, `Not valid after:  ${asnStamp(c.validity.notAfter)}`);
+      if (vb > 0) lines.push(`MD5:   ${hexGroups(c.md5)}`, `SHA-1: ${hexGroups(c.sha1)}`);
+      if (vb > 1) lines.push(c.pem);
+      return { tab, str: lines.join('\n') };
+    },
+  },
+  // ssl-known-key：憑證的 SHA-1 在 nselib/data/ssl-fingerprints（各家設備出廠共用的金鑰）裡就報出來
+  'ssl-known-key': {
+    *rule(A, H, P, S) { return yield* sslRule(A, H, P, S); },
+    *action(A, H, P) {
+      H.targetname = tlsServername(A, H);
+      if (A.arg('ssl-known-key.fingerprintfile') != null) { A.hint('ssl-known-key 的 fingerprintfile 參數（用自己的指紋檔）還沒有做'); return undefined; }
+      // get_fingerprints：第一次讀檔、存在 nmap.registry.ssl_fingerprints（之後的執行緒用快取）
+      if (A.registry.ssl_fingerprints) A.debug(2, 'Using cached SSL fingerprints.');
+      else {
+        A.debug(2, `Loading SSL fingerprints from ${NSE_SCRIPTS_DIR.replace(/scripts\/$/, '')}nselib/data/ssl-fingerprints.`);
+        if (A.debugging >= 4) A.hint('ssl-known-key：遊戲沒有帶 nmap 的指紋資料庫（ssl-fingerprints），-d4 逐筆載入的「Starting new section」「Added key」不會印；遊戲裡的憑證也都不在那個資料庫裡');
+        A.registry.ssl_fingerprints = true;
+      }
+      const r = yield* getCertificate(A, H, P);
+      if (!r.ok) { if (!r.skip) A.debug(1, `sslcert.getCertificate error: ${r.err}`); return undefined; }
+      A.debug(2, `${hexGroups(r.cert.sha1)} was not in the database.`);
+      return undefined;
+    },
   },
   // ssh-hostkey：SSH 1 一次、SSH 2 每一種主機金鑰各一次（ssh-dss、ssh-rsa、ECDSA 三種、ED25519），每次一條新的連線；
   // 結果記在 nmap.registry.sshhostkey，postrule 找出用同一把金鑰的主機（同一台設備的好幾個位址）
@@ -2032,8 +2225,8 @@ const MISSING_PORT = {
   'snmp-win32-services': SNMP, 'snmp-win32-shares': SNMP, 'snmp-win32-software': SNMP, 'snmp-win32-users': SNMP,
   'socks-auth-info': pos([1080, 9050], ['socks', 'socks5', 'tor-socks']), 'socks-open-proxy': pos([1080, 9050], ['socks', 'socks4', 'socks5', 'tor-socks']),
 
-  'ssl-cert': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'ssl-date': (H, P, S) => sslProbe(H, P, S) || starttls(P), sslv2: (H, P, S) => sslProbe(H, P, S) || starttls(P),
-  'tls-alpn': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'tls-nextprotoneg': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'ssl-known-key': sslProbe,
+  'ssl-date': (H, P, S) => sslProbe(H, P, S) || starttls(P), sslv2: (H, P, S) => sslProbe(H, P, S) || starttls(P),
+  'tls-alpn': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'tls-nextprotoneg': (H, P, S) => sslProbe(H, P, S) || starttls(P),
   'telnet-ntlm-info': pos([23], ['telnet']), 'ubiquiti-discovery': pos([10001], ['ubiquiti-discovery'], ['udp']), 'upnp-info': pnum([1900], ['udp']),
   'uptime-agent-info': pos([9998], ['uptime-agent']), 'ventrilo-info': vpos([3784], ['ventrilo'], ['tcp', 'udp']), 'vnc-info': pos([5900, 5901, 5902], ['vnc'], ['tcp'], ['open']),
   'wdb-version': vpos([17185], ['wdbrpc'], ['udp']), 'wsdd-discover': pnum([3702], ['udp']),
@@ -2143,7 +2336,8 @@ export function* nseScan(S) {
   };
   function opConnect(th, k, ssl, tmoMs) {
     const proto = k.port.protocol === 'udp' ? 'udp' : 'tcp';
-    k.iod = { id: ++iodSeq, svc: { host: k.host.h, ip: k.host.ip, port: k.port.number, proto }, sock: k, lport: k.lport || 0 };
+    // SNI：nse_nsock.cc 用 host.targetname（ssl-cert 這類會先換成 tls.servername）
+    k.iod = { id: ++iodSeq, svc: { host: k.host.h, ip: k.host.ip, port: k.port.number, proto, sni: k.host.targetname || null }, sock: k, lport: k.lport || 0 };
     L('nsock_iod_new2', `nsock_iod_new (IOD #${k.iod.id})`);
     const ce = eid(ssl ? 1 : 0);
     if (ssl) L('nsock_connect_ssl', proto === 'udp' ? `DTLS connection requested to ${peer(k)}/udp (IOD #${k.iod.id}) EID ${ce}` : `SSL connection requested to ${peer(k)}/tcp (IOD #${k.iod.id}) EID ${ce}`);
@@ -2731,6 +2925,24 @@ export function* nseScan(S) {
         const r = yield { op: 'connect', sock: k, ssl: false, tmo };
         return r.ok ? { sock: k, err: null } : { sock: null, err: r.err === 'TIMEOUT' ? 'TIMEOUT' : STRERR[r.err] || r.err };
       },
+      // socket:connect(host, port, "ssl")：nsock 的 SSL 連線；失敗的時候 NSE 回的是 nsock 的狀態（ERROR、TIMEOUT）
+      *sslConnect(tmo = 30000) {
+        const k = newSock(H, P);
+        k.tmo = tmo;
+        const r = yield { op: 'connect', sock: k, ssl: true, tmo };
+        return r.ok ? { sock: k, err: null } : { sock: null, err: r.err === 'TIMEOUT' ? 'TIMEOUT' : 'ERROR' };
+      },
+      // 一般的 socket:connect，錯誤照 nse_nsock.cc 的 status()（nse_status2str）
+      *connectStatus(tmo = 30000) {
+        const k = newSock(H, P);
+        k.tmo = tmo;
+        const r = yield { op: 'connect', sock: k, ssl: false, tmo };
+        return r.ok ? { sock: k, err: null } : { sock: null, err: r.err === 'TIMEOUT' ? 'TIMEOUT' : 'ERROR' };
+      },
+      // socket:get_ssl_certificate()：OpenSSL 收到的對方憑證鏈的第一張（nse_ssl_cert.cc 解出來的）
+      peerCert: (k) => { const t = k && k.iod && k.iod.c && k.iod.c.tls; return t && t.chain && t.chain[0] ? certInfo(t.chain[0]) : null; },
+      // os.time()
+      unixNow: () => S.epoch(now),
       // nmap.new_socket() 與 connect（預設 30 秒）：失敗是 null
       *sock(tmo = 30000) {
         const k = newSock(H, P);

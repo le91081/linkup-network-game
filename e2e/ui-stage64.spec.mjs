@@ -3620,3 +3620,12 @@ test('HTTPS 憑證：FortiGate 的 Fortinet_GUI_Server 的 SAN 是介面的 IP�
   await expect(out(page)).toContainText('*  subjectAltName: host "192.168.1.1" matched cert\'s IP address!');
   await expect(out(page)).toContainText('*  subject: CN=FortiGate');
 });
+
+test('curl -v 的 subject / issuer 照憑證裡的 DN（公開 CA 的根憑證是 C=US; O=DigiCert Inc; OU=www.digicert.com; CN=…）', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l147');
+  await pick(page, 'amy', '終端機');
+  await typeCmd(page, 'curl -sv -o /dev/null https://www.example.com');
+  await expect(out(page)).toContainText('*  subject: CN=www.example.com');
+  await expect(out(page)).toContainText('*  issuer: C=US; O=DigiCert Inc; OU=www.digicert.com; CN=DigiCert Global Root G2');
+});

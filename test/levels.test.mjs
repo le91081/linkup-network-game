@@ -18100,5 +18100,106 @@ console.log('\n設備的 HTTPS 憑證（certOf）：FortiGate 的 Fortinet_GUI_S
   ok(it.code === 60 && /self-signed certificate/.test(it.msg) && /出廠都是自簽憑證/.test(it.why),
     'curl 連 IOS 的管理網頁照樣是出廠的自簽憑證（說明不變）');
 }
+console.log('\nnmap 的 ssl-cert / ssl-known-key：伺服器送真的憑證鏈、sslcert.getCertificate 的快取與順序、SNI、curl -v 的 DN');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { X509Certificate, createHash } = await import('node:crypto');
+  const { srvAt, tlsShake } = await import('../src/ui/nmap-srv.js');
+  const web = await import('../src/engine/web.js');
+  const { certDer } = await import('../src/engine/x509.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const EX = ((93 << 24) | (184 << 16) | (216 << 8) | 34) >>> 0;
+  const run = async (lv, from, line, pre) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s);
+    settle(s);
+    if (pre) pre(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: (n) => (n === 'www.example.com' ? { addrs: [{ v: 4, n: EX }] } : { addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    out.code = code; out.s = s;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const block = (out, id) => { const i = out.findIndex((l) => l.startsWith('| ' + id + ':') || l.startsWith('|_' + id + ':')); if (i < 0) return []; const r = [out[i]]; if (out[i].startsWith('|_')) return r; for (let k = i + 1; k < out.length; k++) { r.push(out[k]); if (out[k].startsWith('|_')) break; } return r; };
+  const pemOf = (b) => b.slice(b.findIndex((l) => /BEGIN CERTIFICATE/.test(l))).map((l) => l.replace(/^\|_? ?/, '')).join('\n') + '\n';
+  const groups = (h) => h.match(/.{4}/g).join(' ');
+  const stamp = (d) => new Date(d).toISOString().slice(0, 19);
+
+  // ── nginx 沒有網站設定（當作公開 CA 的憑證）：-vv 印出來的 PEM 用 OpenSSL 讀得回來，每一行都對得上 ──
+  const v = await run('l123', 'pc1', '--script ssl-cert -vv -p 443 192.168.20.10');
+  const b = block(v, 'ssl-cert'), x = new X509Certificate(pemOf(b)), der = x.raw;
+  ok(b[0] === '| ssl-cert: Subject: commonName=dmz' && b[1] === '| Subject Alternative Name: DNS:dmz' && x.subject === 'CN=dmz' && x.subjectAltName === 'DNS:dmz'
+    && /^\| Issuer: commonName=DigiCert Global Root G2\/organizationName=DigiCert Inc\/countryName=US\/organizationalUnitName=www\.digicert\.com$/.test(b[2])
+    && b.includes('| Public Key type: rsa') && b.includes('| Public Key bits: 2048') && b.includes('| Signature Algorithm: sha256WithRSAEncryption')
+    && b.includes(`| Not valid before: ${stamp(x.validFrom)}`) && b.includes(`| Not valid after:  ${stamp(x.validTo)}`)
+    && b.includes(`| MD5:   ${groups(createHash('md5').update(der).digest('hex'))}`) && b.includes(`| SHA-1: ${groups(createHash('sha1').update(der).digest('hex'))}`)
+    && b[b.length - 1] === '|_-----END CERTIFICATE-----',
+    'ssl-cert -vv（用名稱選的腳本 verbosity 再 +1）：Subject、SAN、Issuer（其他欄位照 pairs 的順序接在後面）、公鑰、簽章、日期（format_timestamp 的 T）、MD5 / SHA-1（4 個一組），PEM 用 OpenSSL 讀得回來');
+  const c = await run('l123', 'pc1', '-sC -p 443 192.168.20.10');
+  ok(block(c, 'ssl-cert').join('\n') === `| ssl-cert: Subject: commonName=dmz\n| Subject Alternative Name: DNS:dmz\n| Not valid before: ${stamp(x.validFrom)}\n|_Not valid after:  ${stamp(x.validTo)}`,
+    '-sC（沒有 -v）：只有 Subject、SAN 和兩個日期');
+
+  // ── -oX 的表：subject / issuer 照鍵排、pubkey 的 modulus 和憑證裡的一樣、extensions 照順序（critical 才有那一格） ──
+  const xm = (await run('l123', 'pc1', '--script ssl-cert -p 443 -oX - 192.168.20.10')).join('\n');
+  const jwk = x.publicKey.export({ format: 'jwk' }), mod = Buffer.from(jwk.n, 'base64url').toString('hex').toUpperCase().replace(/^0+/, '');
+  ok(xm.includes('<table key="issuer">\n<elem key="commonName">DigiCert Global Root G2</elem>\n<elem key="countryName">US</elem>\n<elem key="organizationName">DigiCert Inc</elem>\n<elem key="organizationalUnitName">www.digicert.com</elem>\n</table>')
+    && xm.includes(`<table key="pubkey">\n<elem key="type">rsa</elem>\n<elem key="bits">2048</elem>\n<elem key="modulus">${mod}</elem>\n<elem key="exponent">65537</elem>\n</table>`)
+    && xm.includes('<table>\n<elem key="name">X509v3 Key Usage</elem>\n<elem key="value">Digital Signature, Key Encipherment</elem>\n<elem key="critical">true</elem>\n</table>')
+    && xm.includes('<table>\n<elem key="name">X509v3 Extended Key Usage</elem>\n<elem key="value">TLS Web Server Authentication, TLS Web Client Authentication</elem>\n</table>')
+    && xm.includes(`<elem key="sig_algo">sha256WithRSAEncryption</elem>\n<table key="validity">\n<elem key="notBefore">${stamp(x.validFrom)}</elem>`)
+    && xm.includes(`<elem key="sha1">${createHash('sha1').update(der).digest('hex')}</elem>\n<elem key="pem">-&#45;&#45;&#45;&#45;BEGIN CERTIFICATE-&#45;&#45;&#45;&#45;&#xa;MII`),
+    '-oX：subject / issuer 照鍵排好（outlib.sorted_by_key）、modulus 是 bn2hex（大寫、沒有前導 0）、extensions 每個一張表、critical 才有、md5 / sha1 是連續的十六進位、pem 整張（xml.cc 把 -- 寫成 -&#45;、換行寫成 &#xa;）');
+
+  // ── 每種伺服器自己的憑證：slapd 636（snakeoil）、FortiGate、RouterOS、IOS XE ──
+  const sl = block(await run('l146', 'erp', '--script ssl-cert -p 636 10.1.0.5'), 'ssl-cert');
+  ok(sl[0] === '| ssl-cert: Subject: commonName=ad' && sl[1] === '| Subject Alternative Name: DNS:ad' && sl[2] === '| Issuer: commonName=ad',
+    'slapd 的 636：Ubuntu 的 snakeoil（CN 與 SAN 是主機名稱、自己簽的）');
+  const fg = block(await run('l147', 'amy', '--script ssl-cert -p 443 192.168.1.1'), 'ssl-cert');
+  ok(fg[1] === '| Subject Alternative Name: IP Address:203.0.113.18, IP Address:172.16.1.1, IP Address:192.168.1.1' && fg[2] === '| Issuer: commonName=Fortinet_CA_SSL',
+    'FortiGate：Fortinet_GUI_Server 的 SAN 是所有介面的 IP，Fortinet_CA_SSL 簽的');
+  const ro = block(await run('l169', 'pos', '--script ssl-cert -p 443 192.168.88.1'), 'ssl-cert');
+  ok(ro[0] === '| ssl-cert: Subject: commonName=hEX' && ro[1] === '| Issuer: commonName=hEX' && !ro.some((l) => /Alternative/.test(l)), 'RouterOS：自己做的憑證（CN 是設備名稱、沒有 SAN）');
+  const io = block(await run('l75', 'pc', '--script ssl-cert -p 443 10.0.10.1'), 'ssl-cert');
+  ok(/^\| ssl-cert: Subject: commonName=IOS-Self-Signed-Certificate-\d+$/.test(io[0]) && io[1] === io[0].replace('| ssl-cert: Subject:', '| Issuer:') && io.includes('| Public Key bits: 2048'),
+    'IOS XE：TP-self-signed 的 IOS-Self-Signed-Certificate-N（自己簽、2048 位元）');
+
+  // ── SNI：用名稱掃描帶 SNI、用 IP 掃描是預設的那張；tls.servername 換掉 SNI ──
+  const byName = block(await run('l04', 'pc-1', '--script ssl-cert -p 443 www.example.com'), 'ssl-cert');
+  const byIp = block(await run('l04', 'pc-1', '--script ssl-cert -p 443 93.184.216.34'), 'ssl-cert');
+  const bySn = block(await run('l04', 'pc-1', '--script ssl-cert --script-args tls.servername=shop.example.com -p 443 93.184.216.34'), 'ssl-cert');
+  ok(byName[0] === '| ssl-cert: Subject: commonName=www.example.com' && byIp[0] === '| ssl-cert: Subject: commonName=93.184.216.34' && byIp[1] === '| Subject Alternative Name: IP Address:93.184.216.34'
+    && bySn[0] === '| ssl-cert: Subject: commonName=shop.example.com',
+    'SNI：用名稱掃描（nsock_iod_set_hostname）是那個名稱的憑證；用 IP 掃描沒有 SNI、DNS 裡也沒有名稱 → IP 的憑證；--script-args tls.servername 換掉 host.targetname');
+  const s0 = srvAt(LEVELS.find((l) => l.id === 'l04').setup(), 'inet', EX, 443, { now: () => 0, sni: 'www.example.com' });
+  const len = s0.tls.chain.reduce((a, d) => a + d.length, 0), hs = tlsShake(s0.tls, 'x'), hs0 = tlsShake({ ...s0.tls, sni: null }, 'x');
+  ok(s0.tls.certLen === len && hs.ch.length - hs0.ch.length === 9 + 'www.example.com'.length,
+    'nsock 的交握大小照真的算：certLen 是整條憑證鏈的 DER，有 SNI 的 ClientHello 多一個 server_name 延伸欄位（9 + 名稱長度）');
+
+  // ── 快取與 mutex：ssl-cert、ssl-known-key 同一個埠只拿一次；指紋資料庫第一次載入 ──
+  const k = await run('l146', 'erp', '--script ssl-cert,ssl-known-key -d2 -p 636 10.1.0.5');
+  const fp = groups(createHash('sha1').update(Buffer.from(certDer(web.snakeoilCert(k.s.devices.dc)), 'latin1')).digest('hex'));
+  ok(has(k, /^NSE: \[ssl-known-key M:[0-9a-f]+ 10\.1\.0\.5:636\] Loading SSL fingerprints from \/usr\/bin\/\.\.\/share\/nmap\/nselib\/data\/ssl-fingerprints\.$/)
+    && k.filter((l) => /sslcert: Returning cached SSL certificate/.test(l)).length === 1 && has(k, new RegExp(`\\] ${fp} was not in the database\\.$`)) && !has(k, /ssl-known-key: Found/),
+    'sslcert-cache-mutex：先拿到的那個連線去拿，另一個用 host.registry["ssl-cert"] 的快取；ssl-known-key 算真的 SHA-1 去比，不在資料庫裡（-d2 才印）');
+  const st = await run('l146', 'erp', '--script ssl-cert -p 389 10.1.0.5');
+  ok(!block(st, 'ssl-cert').length && has(st, /^H:sslcert：要先 STARTTLS 才拿得到憑證的埠（389\/tcp ldap）還沒有做/), 'LDAP 的 389 要先 STARTTLS：沒有結果，提示還沒做');
+
+  // ── nsock 的 SSL 連線失敗 → 自己送 TLSv1.2 的 ClientHello（handshake_cert） ──
+  const rd = await run('l57', 'nb', '--script ssl-cert -d -p 3389 10.10.40.10');
+  const i1 = rd.findIndex((l) => /\[ssl-cert 10\.10\.40\.10:3389\] SSL connect error: ERROR$/.test(l)), i2 = rd.findIndex((l) => /\[ssl-cert 10\.10\.40\.10:3389\] no record: /.test(l));
+  ok(i1 >= 0 && i2 > i1 && has(rd, /\[ssl-cert 10\.10\.40\.10:3389\] Server did not handshake$/) && has(rd, /\[ssl-cert 10\.10\.40\.10:3389\] getCertificate error: No certificate found$/) && !block(rd, 'ssl-cert').length,
+    'RDP 的 3389（shortport 的 SSL 埠，但不是直接講 TLS）：nsock 的 SSL 連線 ERROR → 自己交握也沒有 TLS 紀錄 → No certificate found（-d 才印）');
+
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

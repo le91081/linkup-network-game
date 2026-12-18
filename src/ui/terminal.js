@@ -78,7 +78,8 @@ import { sshAuthOpts } from './term-sshkey.js';
 import { fcHostCmd, FC_HOST_HELP, hasFc } from '../engine/fc.js';
 import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
-import { tlsCheck, fmtDate, certSelf, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft } from '../engine/web.js';
+import { tlsCheck, fmtDate, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft, portainerCert } from '../engine/web.js';
+import { dnLine, subjectDn, issuerDn } from '../engine/x509.js';
 import { SIM_EPOCH } from '../engine/ops.js';
 import { parseCurl, parseUrl, replyFor, loopServe, loopWhy, serverFor, absLocation, ctrSpeaks, headLines, httpText, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS, RETRY_SLEEP_DEFAULT, RETRY_SLEEP_MAX, retryWhy, voutf } from './term-curl.js';
 import { ipMtu, jumboCapable } from '../engine/mtu.js';
@@ -3939,7 +3940,7 @@ export function buildTerminal(ctx, body) {
         print('  ↳ Portainer 第一次啟動時自己產生的憑證（自己簽的）：瀏覽器也會警告。測試用 -k 略過，正式的做法是換成公司 CA 簽的憑證', 'hint');
         return done({ remote_ip: remoteIp, remote_port: port });
       }
-      if (verbose) ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):', '* SSL connection using TLSv1.3 / TLS_AES_128_GCM_SHA256 / X25519 / RSASSA-PSS', '* ALPN: server accepted h2', '* Server certificate:', '*  subject: O=Portainer.io; CN=localhost', `*  start date: ${asn1Date(ctx0.now() - 86400000 * 40)}`, `*  expire date: ${asn1Date(ctx0.now() + 86400000 * 325)}`, '*  issuer: O=Portainer.io; CN=localhost', '*  SSL certificate verify result: self-signed certificate (18), continuing anyway.'].forEach((l) => print(l, 'dim'));
+      if (verbose) ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):', '* SSL connection using TLSv1.3 / TLS_AES_128_GCM_SHA256 / X25519 / RSASSA-PSS', '* ALPN: server accepted h2', '* Server certificate:', `*  subject: ${dnLine(subjectDn(portainerCert()))}`, `*  start date: ${asn1Date(portainerCert().from)}`, `*  expire date: ${asn1Date(portainerCert().to)}`, `*  issuer: ${dnLine(issuerDn(portainerCert()))}`, '*  SSL certificate verify result: self-signed certificate (18), continuing anyway.'].forEach((l) => print(l, 'dim'));
       acc.t += 0.004;
     }
     if (https && x.kind !== 'docker' && x.kind !== 'ctr' && x.kind !== 'reset' && x.srv !== undefined) {
@@ -3952,7 +3953,7 @@ export function buildTerminal(ctx, body) {
         if (verbose && /no alternative/.test(t.msg) && t.cert) {
           // 憑證鏈本身沒問題、交握完成了，curl 才比對名稱：先印出憑證的內容，比對不到就關掉連線
           ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):',
-            '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS', '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: CN=${t.cert.cn}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
+            '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS', '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
             `*  subjectAltName does not match ${host}`, `* ${t.msg}`, '* Closing connection'].forEach((l) => print(l, 'dim'));
         } else if (verbose) {
           // 憑證鏈驗證失敗（過期、不認得的 CA、自簽）：OpenSSL 在交握中途就送出 alert
@@ -3966,9 +3967,9 @@ export function buildTerminal(ctx, body) {
       if (verbose && t.cert) {
         const X509 = /expired/.test(t.msg || '') ? 'certificate has expired (10)' : /self-signed certificate in/.test(t.msg || '') ? 'self-signed certificate in certificate chain (19)' : /self-signed/.test(t.msg || '') ? 'self-signed certificate (18)' : /revoked/.test(t.msg || '') ? 'certificate revoked (23)' : 'unable to get local issuer certificate (20)';
         ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):',
-          '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS', '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: CN=${t.cert.cn}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
+          '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS', '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
           // curl 的 ossl_verifyhost：名稱比對到印出 SAN 裡那個名稱，IP 比對到（SAN 的 iPAddress）印「matched cert's IP address!」
-          ...((t.cert.san || [t.cert.cn]).some((n) => n.toLowerCase() === host) ? [/^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? `*  subjectAltName: host "${host}" matched cert's IP address!` : `*  subjectAltName: host "${host}" matched cert's "${host}"`] : []), `*  issuer: CN=${certSelf(t.cert) ? t.cert.cn : t.cert.issuer}`,
+          ...((t.cert.san || [t.cert.cn]).some((n) => n.toLowerCase() === host) ? [/^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? `*  subjectAltName: host "${host}" matched cert's IP address!` : `*  subjectAltName: host "${host}" matched cert's "${host}"`] : []), `*  issuer: ${dnLine(issuerDn(t.cert))}`,
           t.ok ? '*  SSL certificate verify ok.' : `*  SSL certificate verify result: ${X509}, continuing anyway.`].forEach((l) => print(l, 'dim'));
       }
       if (!t.ok) print(`（-k：略過憑證檢查。真正的問題還在：${t.why}）`, 'hint');
