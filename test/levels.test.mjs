@@ -2358,7 +2358,9 @@ console.log('\nHTTPS 憑證：信任、有效期間（用戶端的時鐘）、SA
   srv.web.cert = web.issueCert(s, { cn: 'intranet.corp.local', issuer: 'intranet.corp.local' });
   ok(/self-signed certificate/.test(web.tlsCheck(s, D.pc1, srv, 'intranet.corp.local').msg), '自簽憑證：self-signed certificate');
   delete srv.web.cert;
-  ok(web.tlsCheck(s, D.pc1, srv, 'intranet.corp.local').code === 35, '網站有在聽 443 但沒有憑證：TLS 交握失敗（curl 35）');
+  const so = web.tlsCheck(s, D.pc1, srv, 'intranet.corp.local');
+  ok(!so.ok && so.code === 60 && /self-signed certificate/.test(so.msg) && so.cert.profile === 'snakeoil' && so.cert.cn === 'web-portal' && so.cert.san.join() === 'web-portal' && so.cert.to - so.cert.from === 3650 * DAY,
+    '網站有在聽 443 但沒有安裝憑證：出示 Ubuntu 的 snakeoil（CN 與 SAN 是 hostname、10 年、自簽）→ curl 60 self-signed certificate');
   ok(/self-signed/.test(web.tlsCheck(s, D.pc1, D.rt, '10.0.2.1').msg), '路由器的 HTTPS 管理網頁出廠就是自簽憑證');
   ok(web.tlsCheck(s, D.byod, { kind: 'internet', name: 'ISP' }, 'www.example.com').ok, '網際網路上的網站：公開 CA，每台都信任');
   lv.solve(s); settle(s);
@@ -17956,7 +17958,9 @@ console.log('\nnmap 的 HTTP 腳本：http.lua 的快取與轉址、http-title�
   // ── Cisco IOS 的 ip http server：401 Basic ──
   const i = await run('l75', 'pc', '-sC -p 80 -oX - 10.0.10.1');
   const ix = i.join('\n');
-  ok(ix.includes('<script id="http-auth" output="&#xa;HTTP/1.1 401 Unauthorized&#xd;&#xa;  Basic realm=level_15_access&#xa;"><table>\n<elem key="scheme">Basic</elem>\n<table key="params">\n<elem key="realm">level_15_access</elem>\n</table>\n</table>\n</script>')
+  // challenge 的表是 Lua 的雜湊表：scheme 與 params 誰先印每次執行不一定（和真的一樣）
+  const authHead = '<script id="http-auth" output="&#xa;HTTP/1.1 401 Unauthorized&#xd;&#xa;  Basic realm=level_15_access&#xa;"><table>\n', scheme = '<elem key="scheme">Basic</elem>\n', params = '<table key="params">\n<elem key="realm">level_15_access</elem>\n</table>\n';
+  ok((ix.includes(authHead + scheme + params + '</table>\n</script>') || ix.includes(authHead + params + scheme + '</table>\n</script>'))
     && ix.includes('<script id="http-title" output="Site doesn&apos;t have a title."></script>') && !ix.includes('http-methods'),
     'IOS 的 HTTP 伺服器（XML）：http-auth 的標題是狀態列（.* 貪婪，\\r 留著 → &#xd;）、challenge 解成 scheme 與 params；http-title 沒有 Content-Type；所有方法都是 401（跟亂編的一樣）所以 http-methods 不報');
   const i2 = await run('l75', 'pc', '-sC -p 80 10.0.10.1');
@@ -18057,6 +18061,44 @@ console.log('\nX.509 憑證與雜湊（engine/x509.js、engine/hash.js）：真�
     && ei.sig_algorithm === 'ecdsa-with-SHA256' && ei.pubkey.bits === 256 && ei.pubkey.ecdhparams.curve_params.curve === 'prime256v1',
     'EC 公鑰：x 照種子挑、y 用平方根算，點在 P-256 曲線上（OpenSSL 才讀得出來）；簽章是 ecdsa-with-SHA256');
   ok(certDer(le) === certDer({ ...le }) && certDer(le) !== certDer({ ...le, to: le.to + 1000 }), '同樣的憑證每次編出來的位元組都一樣（指紋固定），內容一改就不同');
+}
+console.log('\n設備的 HTTPS 憑證（certOf）：FortiGate 的 Fortinet_GUI_Server、RouterOS 自己做的、IOS 的 TP-self-signed');
+{
+  const web = await import('../src/engine/web.js');
+  const { certDer } = await import('../src/engine/x509.js');
+  const { X509Certificate } = await import('node:crypto');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const X = (c) => new X509Certificate(Buffer.from(certDer(c), 'latin1'));
+  const fresh = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  const DAY = 86400000;
+
+  // ── FortiGate：SAN 是所有有位址的介面 ──
+  const f = fresh('l147'), fc = web.certOf(f.devices.fw, '192.168.1.1');
+  ok(fc.cn === 'FortiGate' && fc.issuer === 'Fortinet_CA_SSL' && fc.profile === 'forti' && fc.san.join() === '203.0.113.18,172.16.1.1,192.168.1.1'
+    && X(fc).subjectAltName === 'IP Address:203.0.113.18, IP Address:172.16.1.1, IP Address:192.168.1.1' && X(fc).issuer === 'CN=Fortinet_CA_SSL',
+    'FortiGate（FortiOS 7.2.1 之後的 Fortinet_GUI_Server）：Fortinet_CA_SSL 簽的、SAN 是 wan1、dmz、internal 三個介面的 IP（DER 裡是 iPAddress）');
+  const trustFc = { ...f.devices.amy, trust: ['Fortinet_CA_SSL'] };
+  ok(web.tlsCheck(f, trustFc, f.devices.fw, '192.168.1.1').ok && /unable to get local issuer/.test(web.tlsCheck(f, f.devices.amy, f.devices.fw, '192.168.1.1').msg),
+    '信任了 Fortinet_CA_SSL 的電腦用 IP 連管理網頁：名稱對得上（IP 在 SAN 裡）；沒信任的照樣 unable to get local issuer certificate');
+
+  // ── RouterOS：自己做的憑證，不是 IOS 的名稱 ──
+  const r = fresh('l169'), rc = web.certOf(r.devices.mt, '203.0.113.77');
+  ok(rc.cn === r.devices.mt.name && rc.issuer === 'self' && rc.profile === 'ros' && rc.to - rc.from === 365 * DAY && !/IOS/.test(rc.cn) && !rc.factory
+    && /self-signed/.test(web.tlsCheck(r, Object.values(r.devices).find((d) => d.kind === 'host') || r.devices.mt, r.devices.mt, '203.0.113.77').msg),
+    'RouterOS 的 www-ssl：/certificate add common-name=（設備名稱）再 sign 的自簽憑證，365 天；curl 說 self-signed（不是出廠憑證）');
+
+  // ── IOS：每台的編號不同；2960（IOS 15）1024 / SHA-1，IOS XE 2048 / SHA-256 ──
+  const s8 = fresh('l08'), sw = web.certOf(s8.devices.sw, '10.0.0.2'), rt = web.certOf(s8.devices.rt, '10.0.0.1');
+  ok(/^IOS-Self-Signed-Certificate-\d{1,10}$/.test(sw.cn) && /^IOS-Self-Signed-Certificate-\d{1,10}$/.test(rt.cn) && sw.cn !== rt.cn && s8.devices.sw.id.length === s8.devices.rt.id.length
+    && web.certOf(s8.devices.sw, 'x').cn === sw.cn,
+    'IOS 的 TP-self-signed-N：N 跟著設備（以前 id 一樣長的 sw 和 rt 會同號），同一台每次都一樣');
+  const xs = X(sw), xr = X(rt);
+  ok(xs.publicKey.asymmetricKeyDetails.modulusLength === 1024 && sw.sig === 'sha1WithRSAEncryption' && xr.publicKey.asymmetricKeyDetails.modulusLength === 2048 && rt.sig === 'sha256WithRSAEncryption'
+    && xs.serialNumber === '01' && xs.subject === xs.issuer && xs.ca && !xs.subjectAltName,
+    '2960（IOS 15.2）：RSA 1024、sha1WithRSAEncryption；ISR 4321（IOS XE）：RSA 2048、sha256WithRSAEncryption；序號 01、自簽、CA:TRUE、沒有 SAN');
+  const it = web.tlsCheck(s8, Object.values(s8.devices).find((d) => d.kind === 'host'), s8.devices.rt, '10.0.0.1');
+  ok(it.code === 60 && /self-signed certificate/.test(it.msg) && /出廠都是自簽憑證/.test(it.why),
+    'curl 連 IOS 的管理網頁照樣是出廠的自簽憑證（說明不變）');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

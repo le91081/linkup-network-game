@@ -3967,7 +3967,8 @@ export function buildTerminal(ctx, body) {
         const X509 = /expired/.test(t.msg || '') ? 'certificate has expired (10)' : /self-signed certificate in/.test(t.msg || '') ? 'self-signed certificate in certificate chain (19)' : /self-signed/.test(t.msg || '') ? 'self-signed certificate (18)' : /revoked/.test(t.msg || '') ? 'certificate revoked (23)' : 'unable to get local issuer certificate (20)';
         ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):',
           '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS', '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: CN=${t.cert.cn}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
-          ...((t.cert.san || [t.cert.cn]).some((n) => n.toLowerCase() === host) ? [`*  subjectAltName: host "${host}" matched cert's "${host}"`] : []), `*  issuer: CN=${certSelf(t.cert) ? t.cert.cn : t.cert.issuer}`,
+          // curl 的 ossl_verifyhost：名稱比對到印出 SAN 裡那個名稱，IP 比對到（SAN 的 iPAddress）印「matched cert's IP address!」
+          ...((t.cert.san || [t.cert.cn]).some((n) => n.toLowerCase() === host) ? [/^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? `*  subjectAltName: host "${host}" matched cert's IP address!` : `*  subjectAltName: host "${host}" matched cert's "${host}"`] : []), `*  issuer: CN=${certSelf(t.cert) ? t.cert.cn : t.cert.issuer}`,
           t.ok ? '*  SSL certificate verify ok.' : `*  SSL certificate verify result: ${X509}, continuing anyway.`].forEach((l) => print(l, 'dim'));
       }
       if (!t.ok) print(`（-k：略過憑證檢查。真正的問題還在：${t.why}）`, 'hint');

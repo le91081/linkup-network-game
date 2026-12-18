@@ -4,8 +4,10 @@
 //   issuer 是簽發的 CA；和 cn 一樣（或 'self'）就是自簽憑證
 // 用戶端：d.trust = [信任的 CA]（加入公司網域的電腦會自動裝好公司的根憑證），公開的 CA 每台都信任
 // 驗證的順序和瀏覽器、curl 一樣：誰簽的（信不信任）→ 有效期間（用「用戶端自己的時鐘」判斷）→ 名稱對不對
-import { parseIp } from './ip.js';
+import { parseIp, fmtIp } from './ip.js';
 import { deviceTime, SIM_EPOCH } from './ops.js';
+import { hostOf } from './udpsrv.js';
+import { PLATFORM } from './files.js';
 
 export const PUBLIC_CAS = ['DigiCert Global Root G2', 'ISRG Root X1', 'GlobalSign Root R3'];
 export const CORP_CA = 'Corp Root CA';
@@ -46,14 +48,31 @@ const PUBLIC_CERT = (host) => ({ cn: host, san: [host], issuer: PUBLIC_CAS[0], f
  */
 export function certOf(server, host) {
   if (server.kind === 'internet') return PUBLIC_CERT(host);
-  if (server.web) return server.web.cert || null;
+  // 有開 HTTPS 的埠卻沒有安裝憑證：Ubuntu 的 snakeoil（ssl-cert 套件裝好就有，nginx 的 snippets/snakeoil.conf 用的就是它）
+  if (server.web) return server.web.cert || (httpsListens(server) ? snakeoilCert(server) : null);
   if (server.kind !== 'host') {
     const vendor = server.vendor || '';
-    if (server.kind === 'firewall') return { cn: 'FortiGate', san: ['FortiGate'], issuer: 'Fortinet_CA_SSL', from: SIM_EPOCH - 400 * DAY, to: SIM_EPOCH + 3000 * DAY, factory: true };
-    const cn = server.kind === 'hypervisor' ? (server.name || 'localhost.localdomain') : `IOS-Self-Signed-Certificate-${(server.id.length * 2654435761 >>> 0) % 1e10}`;
-    return { cn, san: [cn], issuer: 'self', from: SIM_EPOCH - 400 * DAY, to: SIM_EPOCH + 3000 * DAY, factory: true, vendor };
+    // FortiOS 7.2.1 之後管理網頁預設的 Fortinet_GUI_Server：裝置自己的 Fortinet_CA_SSL 簽的，SAN 是所有介面的 IP
+    if (server.kind === 'firewall') {
+      const ips = (server.ifaces || []).filter((i) => i.rt && i.rt.ip != null).map((i) => fmtIp(i.rt.ip));
+      return { cn: 'FortiGate', san: ips.length ? ips : ['FortiGate'], issuer: 'Fortinet_CA_SSL', from: SIM_EPOCH - 400 * DAY, to: SIM_EPOCH + 3000 * DAY, factory: true, profile: 'forti' };
+    }
+    // RouterOS 的 www-ssl 一定要先自己做一張（/certificate add common-name=… 再 sign，預設 365 天、RSA 2048）
+    if (server.ros) return { cn: server.name, san: [], issuer: 'self', from: SIM_EPOCH - 200 * DAY, to: SIM_EPOCH + 165 * DAY, vendor: 'MikroTik', profile: 'ros' };
+    if (server.kind === 'hypervisor') { const cn = server.name || 'localhost.localdomain'; return { cn, san: [cn], issuer: 'self', from: SIM_EPOCH - 400 * DAY, to: SIM_EPOCH + 3000 * DAY, factory: true, vendor }; }
+    // IOS 的 ip http secure-server 自己產生的 TP-self-signed-N（N 跟著設備的序號）：IOS 15 的 2960 是 1024 位元、SHA-1，IOS XE 是 2048、SHA-256
+    const n = idNum(server.id), classic = PLATFORM[server.model] === 'c2960cx';
+    const cn = `IOS-Self-Signed-Certificate-${n}`;
+    return { cn, san: [cn], issuer: 'self', from: SIM_EPOCH - 400 * DAY, to: SIM_EPOCH + 3000 * DAY, factory: true, vendor, profile: 'ios', serial: '01', key: { type: 'rsa', bits: classic ? 1024 : 2048 }, sig: classic ? 'sha1WithRSAEncryption' : 'sha256WithRSAEncryption' };
   }
   return { ...PUBLIC_CERT(host), assumed: true };
+}
+const idNum = (id) => { let h = 2166136261; for (const c of 'sn:' + id) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); } return h >>> 0; };
+const httpsListens = (d) => (d.services || []).some((s) => s.proto === 'tcp' && (+s.port === 443 || +s.port === 8443 || (d.web && +d.web.httpsPort === +s.port)));
+/** Ubuntu 的 ssl-cert-snakeoil.pem：make-ssl-cert 在裝套件的時候產生，CN 與 SAN 是 hostname -f，10 年 */
+export function snakeoilCert(d) {
+  const h = hostOf(d), from = SIM_EPOCH - 400 * DAY;
+  return { cn: h, san: [h], issuer: 'self', from, to: from + 3650 * DAY, profile: 'snakeoil', keySeed: d.id };
 }
 
 export function tlsCheck(state, client, server, host, deepBy, opts = {}) {

@@ -3611,3 +3611,12 @@ test('IPv4 的分段與路徑 MTU：Branch-RT 往外只有 1200，PC 第一個 p
   await expect(page.locator('#panel .cap-layer').filter({ hasText: '[Reassembled IPv4 in frame]' })).toHaveCount(1);
   expect(await scan(page, '#panel', 'IPv4 分段')).toEqual([]);
 });
+
+test('HTTPS 憑證：FortiGate 的 Fortinet_GUI_Server 的 SAN 是介面的 IP（curl -v 印 matched cert\'s IP address!）', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l147');
+  await pick(page, 'amy', '終端機');
+  await typeCmd(page, 'curl -kv https://192.168.1.1');
+  await expect(out(page)).toContainText('*  subjectAltName: host "192.168.1.1" matched cert\'s IP address!');
+  await expect(out(page)).toContainText('*  subject: CN=FortiGate');
+});
