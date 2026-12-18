@@ -1,6 +1,6 @@
 # 指令參考
 
-[← README](../README.md)　｜　功能做到哪裡、還可以做什麼：[PLAN.md](../PLAN.md)
+[← README](../README.md)　｜　做好的功能：[功能總表](status.md)　｜　還要做的：[PLAN.md](../PLAN.md)
 
 各種設備的命令列支援哪些指令。行為的細節在 [features.md](features.md)。
 

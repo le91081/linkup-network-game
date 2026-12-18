@@ -1,6 +1,6 @@
 # 開發
 
-[← README](../README.md)　｜　功能做到哪裡、還可以做什麼：[PLAN.md](../PLAN.md)
+[← README](../README.md)　｜　做好的功能：[功能總表](status.md)　｜　還要做的：[PLAN.md](../PLAN.md)
 
 測試、建置與發佈的細節，以及程式的結構。常用的指令在 README。
 
@@ -146,3 +146,4 @@ e2e/          Playwright 瀏覽器端測試（用已安裝的 Chrome）
 
 新增關卡：在 `src/levels/` 的 `LEVELS` 加一筆，寫好 `setup()`、`objectives` 與 `solve()`（觀察題的 `solve()` 要把答案填進 `s.answers`），
 在 `src/data/certs.js` 補上對應的考試條目，執行 `npm run levels:manifest` 重新產生關卡清單，再跑 `npm test`。
+補進既有章節的關卡要排在那一章的最後（`src/levels/index.js` 最後才放進清單），前面的關卡編號才不會變。

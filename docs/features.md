@@ -1,6 +1,6 @@
 # 功能細節
 
-[← README](../README.md)　｜　功能做到哪裡、還可以做什麼：[PLAN.md](../PLAN.md)
+[← README](../README.md)　｜　做好的功能：[功能總表](status.md)　｜　還要做的：[PLAN.md](../PLAN.md)
 
 每一項功能在遊戲裡怎麼運作：操作方式、設備的行為、計時與數字。支援的指令在 [cli.md](cli.md)，和真實設備不一樣的地方在 [limits.md](limits.md)。
 

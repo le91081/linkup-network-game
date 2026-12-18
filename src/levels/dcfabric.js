@@ -1,4 +1,4 @@
-// 第二十一章：大型資料中心；第二十二章：AI 資料中心（GPU 叢集）。設計見 PLAN.md 第 20 節。
+// 第二十一章：大型資料中心；第二十二章：AI 資料中心（GPU 叢集）。設計見 docs/design.md 第 1 節。
 // 交換器是 Nexus（NX-OS 的語法），設定全部用 CLI 打進去，和玩家在 CLI 分頁看到的 running-config 一致。
 import { CATALOG, cloneState, linkInfo, makeDevice as D, makeState, peerOf, portSpeed } from '../engine/model.js';
 import { fecAdmin, fecOper } from '../engine/fec.js';

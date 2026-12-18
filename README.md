@@ -70,10 +70,13 @@ Cisco IOS / IOS XE（Catalyst、ISR）、NX-OS（Nexus）、FortiGate、Juniper 
 
 | 文件 | 內容 |
 | --- | --- |
-| [PLAN.md](PLAN.md) | 每一項功能做到哪裡、還可以做什麼、實作紀錄 |
+| [PLAN.md](PLAN.md) | 還要做的：正在做的、排好要做的、等決定的、暫時不做的 |
+| [docs/status.md](docs/status.md) | 功能總表：每一項功能做了什麼、在哪幾關練得到 |
+| [docs/history.md](docs/history.md) | 實作紀錄：每個階段做了什麼、為什麼做 |
+| [docs/design.md](docs/design.md) | 大型資料中心、AI 資料中心、SD-Access、ACI、Intersight 的設計與查證過的語法 |
 | [docs/features.md](docs/features.md) | 功能細節：操作方式、設備的行為、計時與數字 |
 | [docs/cli.md](docs/cli.md) | 各種設備支援的指令 |
-| [docs/levels.md](docs/levels.md) | 每一章在教什麼、證照的對照 |
+| [docs/levels.md](docs/levels.md) | 每一章在教什麼、每一關的清單、證照的對照 |
 | [docs/limits.md](docs/limits.md) | 模擬的範圍與簡化 |
 | [docs/development.md](docs/development.md) | 瀏覽器端測試、發佈（Artifact、GitHub Pages）、存檔格式、程式結構 |
 
