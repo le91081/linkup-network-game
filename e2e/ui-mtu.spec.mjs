@@ -1,4 +1,4 @@
-// MTU：Jumbo Frame 與 PMTUD 黑洞（終端機的 ping -f -l、CLI、MTU 的設定卡片），兩種螢幕大小都跑
+// MTU：Jumbo Frame 與 PMTUD 黑洞（終端機的 ping -M do -s、CLI、MTU 的設定卡片），兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id) {

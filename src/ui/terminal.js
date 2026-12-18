@@ -98,8 +98,8 @@ const WIN_CMD = {
   ver: 'uname -a 或 cat /etc/os-release',
   dir: 'ls',
 };
-// net-tools（ifconfig、arp、netstat、route）新的發行版預設沒有裝，已經由 iproute2 的 ip 指令取代
-const NET_TOOLS = { ifconfig: 'ip addr', arp: 'ip neigh（清掉：sudo ip neigh flush all）', netstat: 'ip -s link（網卡的計數器）', route: 'ip route', iwconfig: 'iw dev wlan0 link' };
+// net-tools（ifconfig、arp、netstat、route）新的發行版預設沒有裝，已經由 iproute2 的 ip 與 ss 取代
+const NET_TOOLS = { ifconfig: 'ip addr', arp: 'ip neigh（清掉：sudo ip neigh flush all）', netstat: 'ss（連線與監聽的埠：ss -tuln、ss -tan；網卡的計數器是 ip -s link）', route: 'ip route', iwconfig: 'iw dev wlan0 link' };
 /** date 的格式：Mon Jan  5 09:00:12 CST 2026 */
 /** date 預設的樣子（Mon Jan  5 09:00:01 CST 2026）：t 是 deviceTime，時區是這台電腦的 */
 const linuxDate = (t) => strftime('%a %b %e %H:%M:%S %Z %Y', t.ms, t.tz);

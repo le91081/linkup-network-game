@@ -36,8 +36,9 @@
 //   neighbor.evpn = { sendComm: 'extended' | 'both' | 'standard', rmIn, rmOut, allowAs, noPeerAsCheck, rrClient }
 //   neighbor.v4 === false    這個鄰居只有 l2vpn evpn，不交換 IPv4 的路由（overlay 專用的鄰居）
 //   d.nve.hostBgp、member 的 ir: 'bgp'、arpSup（在 nxvxlan.js）
-// 沒有做的：rewrite-evpn-rt-asn、L3VNI（member vni … associate-vrf）與 Type-5、多重歸屬 (ESI)、route-target 的 4-byte AS 寫法、
+// 沒有做的：rewrite-evpn-rt-asn、route-target 的 4-byte AS 寫法、
 //          ND suppression、advertise-pip；feature fabric forwarding 可以打（照文件 Nexus 9000 不需要）。
+// L3VNI（member vni … associate-vrf）與 Type-5 在 nxl3vni.js，多重歸屬 (ESI) 在 vpc.js。
 import { isNexus } from './mtu.js';
 
 export const NXEV_PROMPT = { nxes: '(config-if-es)#', evpn: '(config-evpn)#', evpnvni: '(config-evpn-evi)#', nxbgpevpn: '(config-router-af)#', nxbgpnbrevpn: '(config-router-neighbor-af)#' };

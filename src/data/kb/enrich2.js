@@ -61,7 +61,7 @@ export const ENRICH_B = {
   },
   dhcpv6: {
     body: ['三種做法：SLAAC 加上無狀態的 DHCPv6（位址自己組，DNS 等設定問伺服器，RA 的 O 旗標）；有狀態的 DHCPv6（位址由伺服器發並記錄，M 旗標）；以及給路由器用的 Prefix Delegation。用戶端用多點傳送 ff02::1:2 找伺服器（UDP 546 / 547），用 DUID 而不是 MAC 識別自己。跨網段一樣需要轉送（ipv6 dhcp relay destination）。', 'Prefix Delegation 的典型情境：電信業者給家用或分公司的路由器一段 /56，路由器把它切成 256 個 /64，每個內部的 VLAN 用一個，再各自送 RA 給用戶端。前綴是業者決定的，換了業者就會變。'],
-    pit: ['只架了 DHCPv6 卻沒有 RA：用戶端拿到位址，但沒有閘道。', '以為每種設備都會用 DHCPv6 拿位址：Android 只用 SLAAC。', '保留位址綁的是 MAC：DHCPv6 認的是 DUID，重灌之後會變。', '把業者給的前綴寫死在介面上：業者一換前綴就全斷，要用一般前綴。'],
+    pit: ['只架了 DHCPv6 卻沒有 RA：Linux 的 NetworkManager 等不到 RA 根本不會去問 DHCPv6；Windows 會自己試、拿到位址，但沒有閘道。', '以為每種設備都會用 DHCPv6 拿位址：Android 只用 SLAAC。', '保留位址綁的是 MAC：DHCPv6 認的是 DUID，重灌之後會變。', '把業者給的前綴寫死在介面上：業者一換前綴就全斷，要用一般前綴。'],
     cmd: [{ v: 'Cisco IOS', c: ['interface GigabitEthernet0/0/0', ' ipv6 address autoconfig default', ' ipv6 dhcp client pd ISP-PREFIX', 'interface GigabitEthernet0/0/1', ' ipv6 address ISP-PREFIX ::10:0:0:0:1/64', 'show ipv6 dhcp interface', 'show ipv6 general-prefix'] }],
     see: ['slaac', 'ipv6-addr', 'dhcp', 'dhcp-relay', 'ipv6-fhs'],
   },

@@ -12,7 +12,7 @@ export const LEVELS8 = [
   // ════════════════════════ 9-3 DHCPv6 ════════════════════════
   {
     id: 'l51', chapter: 9, title: '位址從哪裡來？', subtitle: 'RA 的 M / O / A 旗標、Stateless 與 Stateful DHCPv6', tags: ['DHCPv6', 'Router Advertisement', 'SLAAC'],
-    brief: '辦公室的電腦用 SLAAC 自動產生 IPv6 位址，但沒有人告訴它們 DNS 伺服器在哪裡。實驗室為了稽核，要求每台電腦的位址都由 DHCPv6 發放、查得到紀錄，不准自己用 SLAAC 產生；前任管理員以為「有 DHCPv6 就夠了」，把實驗室介面的 RA 關掉了，結果實驗室的電腦有位址卻連不出去。',
+    brief: '辦公室的電腦用 SLAAC 自動產生 IPv6 位址，但沒有人告訴它們 DNS 伺服器在哪裡。實驗室為了稽核，要求每台電腦的位址都由 DHCPv6 發放、查得到紀錄，不准自己用 SLAAC 產生；前任管理員以為「有 DHCPv6 就夠了」，把實驗室介面的 RA 關掉了，結果實驗室的電腦只剩 link-local 位址，連不出去。',
     given: [
       ['辦公室（Gi0/0/0）', '2001:db8:10::/64，位址用 SLAAC，DNS 要從 DHCPv6 拿（stateless）'],
       ['實驗室（Gi0/0/1）', '2001:db8:20::/64，位址只能由 DHCPv6 發（stateful），已經有位址池 LAB'],
@@ -22,7 +22,7 @@ export const LEVELS8 = [
     learn: [
       { t: 'RA 的三個旗標', d: '路由器在 Router Advertisement 裡告訴主機怎麼設定：前綴的 A 旗標 = 可以用 SLAAC 自己產生位址；M 旗標 = 位址去問 DHCPv6（stateful）；O 旗標 = 位址自己產生，但 DNS 這些「其他設定」去問 DHCPv6（stateless）。' },
       { t: 'DHCPv6 不給預設閘道', d: '和 DHCPv4 最大的不同：DHCPv6 沒有「預設閘道」這個選項。主機的閘道永遠來自 RA（路由器的 link-local 位址）。所以就算全部改用 DHCPv6，RA 也不能關。' },
-      { t: '收不到 RA 時', d: '有些用戶端（Windows，或設成只用 DHCPv6 的 Linux）還是會自己試 stateful DHCPv6。如果網段上剛好有 DHCPv6 伺服器，就會拿到一個 /128 的位址 — 看起來設定好了，其實沒有閘道，出不了這個網段。' },
+      { t: '收不到 RA 時', d: 'Ubuntu 的 NetworkManager（ipv6.method auto）要看到 RA 的 M 或 O 旗標才會去問 DHCPv6：收不到 RA 就不問，只剩 link-local 位址（要 ipv6.method dhcp 才會不等 RA 直接問）。Windows 不一樣，收不到 RA 還是會自己試 stateful DHCPv6，網段上剛好有 DHCPv6 伺服器的話會拿到一個 /128 的位址 — 看起來設定好了，其實沒有閘道，出不了這個網段。' },
       { t: 'IOS 的寫法', d: 'ipv6 dhcp pool 建位址池（address prefix 給 stateful、dns-server、domain-name）；介面上 ipv6 dhcp server <位址池>，再用 ipv6 nd managed-config-flag / other-config-flag 設定旗標，ipv6 nd prefix default no-autoconfig 關掉 A 旗標。' },
     ],
     setup: () => {
@@ -68,7 +68,7 @@ export const LEVELS8 = [
         type: 'check', label: '實驗室電腦：位址只來自 DHCPv6（沒有自己用 SLAAC 產生的位址），而且有預設閘道',
         test(s) {
           const d = dev(s, 'lab'), v = d.ifaces[0].rt.v6;
-          if (!v.addrs.some((a) => a.src === 'dhcp6')) return `實驗室電腦沒有 DHCPv6 位址${v.dhcp && !v.dhcp.ok ? '：' + v.dhcp.why : v.ra && !v.ra.M ? '（RA 沒有設 M 旗標）' : ''}`;
+          if (!v.addrs.some((a) => a.src === 'dhcp6')) return `實驗室電腦沒有 DHCPv6 位址${v.dhcp && !v.dhcp.ok ? '：' + v.dhcp.why : !v.ra ? '：沒有收到 Router Advertisement（NetworkManager 要看到 RA 的 M 旗標才會去問 DHCPv6）' : !v.ra.M ? '（RA 沒有設 M 旗標）' : ''}`;
           if (v.addrs.some((a) => a.src === 'slaac')) return '實驗室電腦還自己用 SLAAC 產生了位址（稽核查不到）：要把 RA 前綴的 A 旗標關掉';
           if (v.gw == null) return '實驗室電腦沒有預設閘道：DHCPv6 不提供閘道，閘道只能從 RA 學到，而實驗室介面的 RA 被關掉了';
           return true;
@@ -86,7 +86,7 @@ export const LEVELS8 = [
     ],
     hints: [
       'R1 →「介面」最下方新增 DHCPv6 位址池 OFFICE：位址前綴留空（stateless 不發位址），DNS 2001:db8:f::53，網域 corp.example。Gi0/0/0 的 DHCPv6 選「這台當伺服器」、位址池 OFFICE，並打開 O 旗標。',
-      '實驗室 Gi0/0/1：把「發送 Router Advertisement」打開（主機的閘道只能從 RA 學到），打開 M 旗標，關掉 A 旗標。',
+      '實驗室 Gi0/0/1：把「發送 Router Advertisement」打開（主機的閘道只能從 RA 學到，也要看到 RA 的 M 旗標才會去問 DHCPv6），打開 M 旗標，關掉 A 旗標。',
       'CLI：ipv6 dhcp pool OFFICE → dns-server 2001:db8:f::53、domain-name corp.example；interface gi0/0/0 → ipv6 dhcp server OFFICE、ipv6 nd other-config-flag；interface gi0/0/1 → no ipv6 nd ra suppress、ipv6 nd managed-config-flag、ipv6 nd prefix default no-autoconfig。',
     ],
     solve(s) {

@@ -337,7 +337,7 @@ export const CERTS = [
   },
   {
     id: 'dccor', short: 'DCCOR', name: 'Cisco CCNP Data Center Core', code: '350-601 v1.2',
-    note: 'CCNP Data Center 的核心考試，通過後也取得 CCIE Data Center 實作考試的資格。條目依 Cisco 公布的 v1.2 大綱。運算（UCS、Intersight）、Fibre Channel、ACI 與 Nexus Dashboard 這些遊戲裡還沒有設備模型，對應的條目是空的；網路、自動化與 AI 網路的部分由第 4、21、22 章與其他章節的關卡涵蓋。',
+    note: 'CCNP Data Center 的核心考試，通過後也取得 CCIE Data Center 實作考試的資格。條目依 Cisco 公布的 v1.2 大綱。網路由第 4、21、22 章與其他章節的關卡涵蓋（ACI 與 Nexus Dashboard 在第 21 章）；運算（UCS、Intersight）與 Fibre Channel 在第 4 章；自動化與 AI 網路在第 15、21、22 章。還沒有關卡的是儲存交換器的軟體更新、NX-OS 的 scheduler、Bash 與 guest shell、設備上的 Python，以及運算與儲存的 AAA 與 RBAC。',
     domains: [
       {
         name: '1.0 網路 · 25%', items: [

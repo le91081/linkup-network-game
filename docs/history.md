@@ -78,6 +78,7 @@
 
 - PLAN.md 只留還沒做的事；做好的功能搬到 [status.md](status.md)（功能總表）、階段紀錄與第 64 階段做好的步驟搬到這裡、設計搬到 [design.md](design.md)、每一關的清單與證照表搬到 [levels.md](levels.md)。
 - README 與 docs/ 每一篇對照現在的程式：數字（知識庫 210 則、深入了解 83 則、故障演練 23 種、瀏覽器端測試 990 個、貼回設定驗證 490 台 Cisco 與 32 台 FortiGate、兩百八十多個 `show` 指令、每關的提示與學習卡）、設備型錄與伺服器角色、線材與收發器、快捷鍵；[limits.md](limits.md) 裡寫成「沒有」但已經做了的（萬用字元、`$((…))`、會讀的環境變數、`ls` 的 TZ、`less`、系統檔、`type` / `which`、`df`、IPv6 的 `ssh-copy-id` / `iperf3`、wget、nmap 的真封包、TIME-WAIT、ICMP 的 code、PMTUD、FortiGate 的政策路由與 HA、PDU、EIGRP 的 route-map）；[cli.md](cli.md) 的 MPLS 骨幹、FortiGate 的 HA / SD-WAN / LDAP / 安全設定檔，放錯標題底下的段落搬回去。只改文件，遊戲的行為不動。
+- 對照時查到、你決定先改的四項（2026-12-19）：證照地圖上 DCCOR 的說明照現在的關卡改寫（UCS、Intersight、Fibre Channel、ACI、Nexus Dashboard 都有關卡了，只列還沒有關卡的六條）；主機打 `netstat` 改成提示 `ss`；照 NetworkManager 的原始碼（`ipv6.method auto` 只在 RA 帶 M 或 O 旗標時才啟動 DHCPv6），收不到 RA 的主機不再自己試 DHCPv6、只剩 link-local，第 9 章「位址從哪裡來？」的說明、學習卡、提示與失敗原因跟著改；三個檔案過時的註解。
 
 ## 第 64 階段：主機的 lsof 與 nmap（還在做）
 

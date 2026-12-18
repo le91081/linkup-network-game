@@ -328,12 +328,11 @@ export function recompute6(state, logEvent = () => {}, computeEigrp6 = () => {},
   for (const d of devs) {
     for (const i of d.ifaces) {
       const v = i.rt.v6;
-      // Windows 收不到任何 RA 時，還是會自己試 stateful DHCPv6：可能拿到位址，但不會有預設閘道
-      const noRa = !v.ra && mode6(d, i) === 'auto' && v.ll != null && d.kind === 'host';
-      if (!noRa && (!v.ra || !(v.ra.M || v.ra.O))) continue;
+      // 主機是 Ubuntu 的 NetworkManager（ipv6.method auto）：DHCPv6 照 RA 的旗標啟動（nm-device.c 的 _dev_ipdhcp6_set_dhcp_level），
+      // 收不到 RA 就不問 DHCPv6、只剩 link-local（Windows 才會收不到 RA 還自己試 stateful DHCPv6）
+      if (!v.ra || !(v.ra.M || v.ra.O)) continue;
       const f = dhcp6Find(state, d, i);
-      if (noRa && (!f || f.why)) continue;
-      const stateful = noRa || v.ra.M;
+      const stateful = v.ra.M;
       if (!f || f.why) {
         v.dhcp = { stateful, ok: false, why: f ? f.why : `RA 的 ${stateful ? 'M' : 'O'} 旗標要求使用 DHCPv6，但這個網段上沒有 DHCPv6 伺服器，也沒有設定轉送 (ipv6 dhcp relay)` };
         if (stateful && !v.addrs.length) v.note = '沒有全域位址：' + v.dhcp.why;
@@ -352,7 +351,6 @@ export function recompute6(state, logEvent = () => {}, computeEigrp6 = () => {},
       const host = BigInt(fnv(duid + '|' + f.name)) << 32n | BigInt(fnv(f.name + '|' + duid));
       const ip = net6(pc.ip, pc.bits) | (host & ((1n << BigInt(128 - pc.bits)) - 1n));
       v.addrs.push({ ip, bits: 128, src: 'dhcp6' });
-      if (noRa) v.note = '沒有收到 Router Advertisement：位址是 DHCPv6 給的，但 DHCPv6 不提供預設閘道（閘道只能從 RA 學到），所以出不了這個網段';
       const tbl = (leases[f.server.id] ||= {});
       const old = tbl[duid];
       tbl[duid] = { addr: fmtIp6(ip), pool: f.name, iaid: iaidOf(i), client: fmtIp6(v.ll), iface: f.relay ? null : f.siface.label, since: old && old.addr === fmtIp6(ip) ? old.since : state.clock };

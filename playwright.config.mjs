@@ -3,7 +3,7 @@
 // （Windows 的 Hyper-V 會保留一些埠段，而且重開機之後可能換：netsh interface ipv4 show excludedportrange protocol=tcp 看得到。
 //  4519 剛好被保留的時候（EACCES: permission denied），用 PW_PORT=<別的埠> 換一個）
 //
-// 速度（563 個測試，8 核心 16 執行緒的電腦上量的）：
+// 速度（當時 563 個測試，8 核心 16 執行緒的電腦上量的；現在 990 個測試約 14 分鐘）：
 // - 測的是打包好的版本（vite build --mode e2e → dist-e2e/，再用 vite preview 提供）：每開一頁只抓 6 個檔案。
 //   開發伺服器沒有打包，每頁要抓 280 多個原始檔，而且它是單一執行緒：平行數開再多也是它在塞車
 //   （3 個和 8 個平行跑一樣久）。想直接測原始碼（不建置、改了馬上測）：PW_DEV=1 npx playwright test。
