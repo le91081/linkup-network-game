@@ -18230,9 +18230,10 @@ console.log('\nNSE 的 socket 錯誤：connect / receive 失敗回 nsock 的狀�
   // BIG-IP 的 virtual server 沒有可用的成員：三向交握完成後馬上重設；+ssl-cert 強迫跑，自己交握收的時候被重設
   const off = (s) => { for (const m of s.devices.lb.ltm.pools[0].members) m.state = 'offline'; settle(s); };
   const r = await run('l152', 'pc', '-sT --script +ssl-cert -d2 -p 80 10.0.20.100', off);
-  ok(has(r, /^NSE: \[ssl-cert M:[0-9a-f]+ 10\.0\.20\.100:80\] no record: ERROR$/) && !r.some((l) => /^NSE: \[/.test(l) && /Connection reset|ECONNRESET/.test(l))
-    && has(r, /Callback: READ ERROR \[Connection reset by peer \(104\)\]/),
-    '被重設的連線：腳本收到的是 ERROR（nse_nsock.cc 的 status() 用 nse_status2str），nsock 的除錯行照樣印 [Connection reset by peer (104)]');
+  const iS = r.findIndex((l) => /^NSE: \[ssl-cert M:[0-9a-f]+ 10\.0\.20\.100:80\] SSL connect error: ERROR$/.test(l)), iR = r.findIndex((l) => /^NSE: \[ssl-cert M:[0-9a-f]+ 10\.0\.20\.100:80\] no record: ERROR$/.test(l));
+  ok(iS >= 0 && iR > iS && !r.some((l) => /^NSE: \[/.test(l) && /Connection reset|ECONNRESET/.test(l))
+    && has(r, /Callback: READ ERROR \[Connection reset by peer \(104\)\]/) && has(r, /Callback: SSL-CONNECT ERROR \[Input\/output error \(5\)\]/),
+    '被重設的連線：SSL 連線在交握時被重設 → SSL-CONNECT ERROR（EIO）、腳本印 SSL connect error: ERROR；自己交握收的時候也是 ERROR（nse_nsock.cc 的 status() 用 nse_status2str），nsock 的除錯行照樣印 errno');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

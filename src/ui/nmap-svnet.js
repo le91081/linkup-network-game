@@ -56,7 +56,14 @@ export function makeNet(connect, wire, modelFor) {
     if (!cn.ok) return { at: cn.at, ok: false, status: cn.status, errno: cn.errno };
     const rtt = cn.rtt, c = (iod.c = { iod, w: cn.w, rtt, closed: false, peerFin: null, tls: null, key: 'none', seed: `${iod.svc.ip}:${iod.svc.port}#${iod.id}`, ns: 0, sent: '' });
     // 連上了馬上被重設（負載平衡器那種 full proxy 後面沒有伺服器、Docker 的 docker-proxy 連不到容器）
-    if (cn.reset) { c.reset = true; io().at(t + rtt + 0.0002, () => { if (!c.closed) io().push(iod, { err: 'ECONNRESET' }); }); return { at: t + rtt, ok: true }; }
+    if (cn.reset) {
+      c.reset = true;
+      const rstAt = t + rtt + 0.0002;
+      // SSL 連線：TCP 連上、ClientHello 送出去就被重設 → SSL_connect 是 SSL_ERROR_SYSCALL（錯誤佇列是空的），nsock 當作 EIO 失敗
+      if (ssl) return { at: rstAt + 0.0004, ok: false, status: 'ERROR', errno: 'EIO', sslErr: SSL_ERR.none };
+      io().at(rstAt, () => { if (!c.closed) io().push(iod, { err: 'ECONNRESET' }); });
+      return { at: t + rtt, ok: true };
+    }
     iod.ssl = !!ssl; // SSL 連線才有 SNI
     const m = modelFor(iod, cn);
     if (!m) return { at: t + rtt, ok: true };
