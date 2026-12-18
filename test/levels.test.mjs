@@ -18002,5 +18002,61 @@ console.log('\nnmap 的 HTTP 腳本：http.lua 的快取與轉址、http-title�
   ok(has(jd, /^NSE: \[jdwp-info 192\.168\.1\.200:631\] error, TIMEOUT$/) && secs >= 15 && secs < 17,
     'jdwp-info：stdnse.sleep(5) 之後送 JDWP-Handshake，CUPS 不回（等一整行）→ 10 秒後 TIMEOUT；整次掃描多了 15 秒');
 }
+console.log('\nX.509 憑證與雜湊（engine/x509.js、engine/hash.js）：真的 DER 與真的 MD5 / SHA-1，用 Node 內建的 OpenSSL 讀回來比對');
+{
+  const { md5, sha1, toHex } = await import('../src/engine/hash.js');
+  const { certDer, certChain, certInfo, dnLine, subjectDn, issuerDn } = await import('../src/engine/x509.js');
+  const { X509Certificate, createHash } = await import('node:crypto');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const bin = (s) => Buffer.from(s, 'latin1');
+  const X = (der) => new X509Certificate(bin(der));
+  const D = 86400000, E = Date.UTC(2026, 0, 5, 1);
+
+  // ── 雜湊：標準的測試向量，加上各種長度（補位的邊界 55、56、64）和 Node 的結果一樣 ──
+  let same = true;
+  for (const n of [0, 1, 55, 56, 63, 64, 65, 119, 120, 1000]) {
+    let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode((i * 37 + n) & 255);
+    if (toHex(md5(s)) !== createHash('md5').update(bin(s)).digest('hex') || toHex(sha1(s)) !== createHash('sha1').update(bin(s)).digest('hex')) same = false;
+  }
+  ok(toHex(md5('')) === 'd41d8cd98f00b204e9800998ecf8427e' && toHex(md5('abc')) === '900150983cd24fb0d6963f7d28e17f72'
+    && toHex(sha1('abc')) === 'a9993e364706816aba3e25717850c26c9cd0d89d' && toHex(sha1('')) === 'da39a3ee5e6b4b0d3255bfef95601890afd80709' && same,
+    'MD5（RFC 1321）與 SHA-1（FIPS 180-4）：標準測試向量都對；0 到 1000 個位元組（含補位的邊界）和 Node 的 crypto 算的一樣');
+
+  // ── 中繼 CA 簽的憑證與憑證鏈 ──
+  const le = { cn: 'shop.example.com', san: ['shop.example.com', 'www.shop.example.com'], issuer: "Let's Encrypt R11", from: E - 92 * D, to: E - 2 * D };
+  const [leaf, mid] = certChain(le, true).map(X);
+  const li = certInfo(certDer(le));
+  ok(leaf.subject === 'CN=shop.example.com' && leaf.issuer === "C=US\nO=Let's Encrypt\nCN=R11" && leaf.subjectAltName === 'DNS:shop.example.com, DNS:www.shop.example.com'
+    && leaf.validFrom === 'Oct  5 01:00:00 2025 GMT' && leaf.validTo === 'Jan  3 01:00:00 2026 GMT' && leaf.publicKey.asymmetricKeyDetails.modulusLength === 2048 && !leaf.ca
+    && mid.subject === "C=US\nO=Let's Encrypt\nCN=R11" && mid.issuer === 'C=US\nO=Internet Security Research Group\nCN=ISRG Root X1' && mid.ca && leaf.checkIssued(mid)
+    && leaf.infoAccess === 'CA Issuers - URI:http://r11.i.lencr.org/',
+    "Let's Encrypt R11 簽的憑證：OpenSSL 讀得出主旨、簽發者、SAN、效期（UTCTime）、RSA 2048；附上的中繼憑證是 R11（ISRG Root X1 簽的、CA:TRUE），授權金鑰識別碼對得上（checkIssued）");
+  ok(leaf.fingerprint.replace(/:/g, '').toLowerCase() === toHex(li.sha1) && toHex(li.md5) === createHash('md5').update(bin(li.der)).digest('hex')
+    && new X509Certificate(li.pem).raw.equals(bin(li.der)) && /^-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]{64}\n)*[A-Za-z0-9+/=]{1,64}\n-----END CERTIFICATE-----\n$/.test(li.pem),
+    '指紋是真的：SHA-1 和 OpenSSL 算的一樣、MD5 是對 DER 算的；PEM 每行 64 個字，讀回來的位元組和 DER 一樣');
+  ok(li.extensions.map((e) => `${e.name}=${e.value}${e.critical ? '!' : ''}`).join('|') === ['X509v3 Key Usage=Digital Signature, Key Encipherment!', 'X509v3 Extended Key Usage=TLS Web Server Authentication, TLS Web Client Authentication',
+    'X509v3 Basic Constraints=CA:FALSE!', `X509v3 Subject Key Identifier=${li.extensions[3].value}`, `X509v3 Authority Key Identifier=${li.extensions[4].value}`, 'Authority Information Access=CA Issuers - URI:http://r11.i.lencr.org/',
+    'X509v3 Subject Alternative Name=DNS:shop.example.com, DNS:www.shop.example.com'].join('|') && /^([0-9A-F]{2}:){19}[0-9A-F]{2}$/.test(li.extensions[3].value)
+    && li.sig_algorithm === 'sha256WithRSAEncryption' && li.pubkey.type === 'rsa' && li.pubkey.bits === 2048 && li.pubkey.exponent === '65537' && /^[89A-F][0-9A-F]{511}$/.test(li.pubkey.modulus),
+    '延伸欄位照 OpenSSL 3.0 的印法（金鑰識別碼不加 keyid:、critical 的標起來）；公鑰 2048 位元、指數 65537、簽章 sha256WithRSAEncryption');
+  ok(dnLine(issuerDn(le)) === "C=US; O=Let's Encrypt; CN=R11" && dnLine(subjectDn(le)) === 'CN=shop.example.com' && certChain(le, false).length === 1,
+    '名稱的單行格式（curl -v 的 subject / issuer 用的「; 」）；沒有安裝完整憑證鏈只送自己那一張');
+
+  // ── 自簽：IOS 的樣式（序號 01、1024 位元、SHA-1）、2050 年以後的效期 ──
+  const ios = { cn: 'IOS-Self-Signed-Certificate-1234567890', issuer: 'self', from: E - 400 * D, to: Date.UTC(2051, 0, 1), profile: 'ios', serial: '01', key: { type: 'rsa', bits: 1024 }, sig: 'sha1WithRSAEncryption' };
+  const ix = X(certDer(ios)), ii = certInfo(certDer(ios));
+  ok(ix.subject === ix.issuer && ix.serialNumber === '01' && ix.publicKey.asymmetricKeyDetails.modulusLength === 1024 && ix.ca && ix.checkIssued(ix)
+    && ix.validTo === 'Jan  1 00:00:00 2051 GMT' && ii.sig_algorithm === 'sha1WithRSAEncryption' && ii.extensions.map((e) => e.name).join('|') === 'X509v3 Basic Constraints|X509v3 Authority Key Identifier|X509v3 Subject Key Identifier'
+    && ii.extensions[1].value === ii.extensions[2].value,
+    'IOS 樣式的自簽憑證：主旨等於簽發者、序號 01、RSA 1024、sha1WithRSAEncryption、CA:TRUE 與兩個一樣的金鑰識別碼；2050 年以後的日期用 GeneralizedTime');
+
+  // ── EC 公鑰：點真的在 P-256 上（OpenSSL 讀公鑰會檢查） ──
+  const ec = { cn: 'localhost', dn: [['O', 'Portainer.io'], ['CN', 'localhost']], san: ['localhost'], issuer: 'self', from: E - 40 * D, to: E + 325 * D, profile: 'go', key: { type: 'ec' } };
+  const ex = X(certDer(ec)), ei = certInfo(certDer(ec));
+  ok(ex.publicKey.asymmetricKeyType === 'ec' && ex.publicKey.asymmetricKeyDetails.namedCurve === 'prime256v1' && ex.subject === 'O=Portainer.io\nCN=localhost'
+    && ei.sig_algorithm === 'ecdsa-with-SHA256' && ei.pubkey.bits === 256 && ei.pubkey.ecdhparams.curve_params.curve === 'prime256v1',
+    'EC 公鑰：x 照種子挑、y 用平方根算，點在 P-256 曲線上（OpenSSL 才讀得出來）；簽章是 ecdsa-with-SHA256');
+  ok(certDer(le) === certDer({ ...le }) && certDer(le) !== certDer({ ...le, to: le.to + 1000 }), '同樣的憑證每次編出來的位元組都一樣（指紋固定），內容一改就不同');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
