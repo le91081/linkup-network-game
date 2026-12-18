@@ -900,7 +900,7 @@ function* getCertificate(A, H, P) {
   if (!s.sock) A.debug(1, `SSL connect error: ${s.err}`);
   else { cert = A.peerCert(s.sock); A.close(s.sock); }
   if (!cert) {
-    const c = yield* A.connectStatus();
+    const c = yield* A.connect();
     if (!c.sock) A.debug(1, `Connect error: ${c.err}`);
     else { const h = yield* handshakeCert(A, c.sock, Math.floor(A.unixNow())); if (h.ok) cert = h.cert; else A.debug(1, h.err); A.close(c.sock); }
   }
@@ -2304,7 +2304,7 @@ export function* nseScan(S) {
       strace(k, hexify(d), '<');
       resume(w.th, { ok: true, data: d });
     } else if (k.eof) { k.wait = null; L(CB, `Callback: READ EOF for EID ${w.eid} [${peer(k)}]`); resume(w.th, { ok: false, err: 'EOF' }); }
-    else if (k.err) { k.wait = null; L(CB, `Callback: READ ERROR ${errStr(k.err)}for EID ${w.eid} [${peer(k)}]`); resume(w.th, { ok: false, err: k.err }); }
+    else if (k.err) { k.wait = null; L(CB, `Callback: READ ERROR ${errStr(k.err)}for EID ${w.eid} [${peer(k)}]`); resume(w.th, { ok: false, err: 'ERROR' }); }
   };
   S.net.io = {
     at,
@@ -2359,7 +2359,8 @@ export function* nseScan(S) {
         L(CB, `Callback: ${what} ${late ? 'TIMEOUT' : r.status} ${late ? '' : errStr(r.errno)}for EID ${ce} [${peer(k)}]`);
         strace(k, 'CONNECT', '>');
         close(k);
-        resume(th, { ok: false, err: late ? 'TIMEOUT' : r.errno || r.status });
+        // 腳本拿到的是 nse_nsock.cc 的 status()：nse_status2str（ERROR、TIMEOUT），不是 errno 的說明
+        resume(th, { ok: false, err: late ? 'TIMEOUT' : 'ERROR' });
       } else {
         L(CB, `Callback: ${what} SUCCESS for EID ${ce} [${peer(k)}]`);
         k.up = true;
@@ -2768,7 +2769,7 @@ export function* nseScan(S) {
         r = yield { op: 'connect', sock: k, ssl: false, tmo };
         if (r.ok || r.err === 'TIMEOUT') break;
       }
-      if (!r.ok) return { ok: false, err: `${prog} connect error: ${r.err === 'TIMEOUT' ? 'TIMEOUT' : STRERR[r.err] || r.err}` };
+      if (!r.ok) return { ok: false, err: `${prog} connect error: ${r.err}` };
       k.tmo = tmo;
       (owner.socks ||= []).push(k);
       return { ok: true, k };
@@ -2776,7 +2777,7 @@ export function* nseScan(S) {
     // Comm:ReceivePacket：UDP 收一個資料包（receive_bytes(1)）；TCP 照記錄標記一段一段收，收到最後一段（最多 400 段）
     function* rpcRecv(k) {
       const more = function* () { const x = yield { op: 'recv', sock: k }; return x.ok ? x.data : null; };
-      if (P.protocol === 'udp') { const x = yield { op: 'recv', sock: k }; return x.ok ? { ok: true, data: x.data } : { ok: false, err: x.err === 'TIMEOUT' ? 'TIMEOUT' : STRERR[x.err] || x.err }; }
+      if (P.protocol === 'udp') { const x = yield { op: 'recv', sock: k }; return x.ok ? { ok: true, data: x.data } : { ok: false, err: x.err }; }
       const fail = { ok: false, err: 'Comm.ReceivePacket: failed to call GetAdditionalBytes' };
       let buf = '', out = '';
       for (let n = 0; n < 400; n++) {
@@ -2918,26 +2919,19 @@ export function* nseScan(S) {
       rawArg: (name) => (S.args ? S.args.keys.get(name) : undefined),
       // nmap.registry（整次執行共用：Pre-scanning、每一組主機、Post-scanning）
       registry: (S.registry ||= {}), type: th.type, rbytes: (n) => Array.from({ length: n }, () => String.fromCharCode(Math.floor(rnd() * 256))).join(''),
-      // socket:connect 失敗的時候要錯誤訊息（TIMEOUT、Connection refused…）
+      // socket:connect 失敗的時候要錯誤訊息（nsock 的狀態：ERROR、TIMEOUT）
       *connect(tmo = 30000) {
         const k = newSock(H, P);
         k.tmo = tmo;
         const r = yield { op: 'connect', sock: k, ssl: false, tmo };
-        return r.ok ? { sock: k, err: null } : { sock: null, err: r.err === 'TIMEOUT' ? 'TIMEOUT' : STRERR[r.err] || r.err };
+        return r.ok ? { sock: k, err: null } : { sock: null, err: r.err };
       },
       // socket:connect(host, port, "ssl")：nsock 的 SSL 連線；失敗的時候 NSE 回的是 nsock 的狀態（ERROR、TIMEOUT）
       *sslConnect(tmo = 30000) {
         const k = newSock(H, P);
         k.tmo = tmo;
         const r = yield { op: 'connect', sock: k, ssl: true, tmo };
-        return r.ok ? { sock: k, err: null } : { sock: null, err: r.err === 'TIMEOUT' ? 'TIMEOUT' : 'ERROR' };
-      },
-      // 一般的 socket:connect，錯誤照 nse_nsock.cc 的 status()（nse_status2str）
-      *connectStatus(tmo = 30000) {
-        const k = newSock(H, P);
-        k.tmo = tmo;
-        const r = yield { op: 'connect', sock: k, ssl: false, tmo };
-        return r.ok ? { sock: k, err: null } : { sock: null, err: r.err === 'TIMEOUT' ? 'TIMEOUT' : 'ERROR' };
+        return r.ok ? { sock: k, err: null } : { sock: null, err: r.err };
       },
       // socket:get_ssl_certificate()：OpenSSL 收到的對方憑證鏈的第一張（nse_ssl_cert.cc 解出來的）
       peerCert: (k) => { const t = k && k.iod && k.iod.c && k.iod.c.tls; return t && t.chain && t.chain[0] ? certInfo(t.chain[0]) : null; },

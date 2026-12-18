@@ -18201,5 +18201,38 @@ console.log('\nnmap 的 ssl-cert / ssl-known-key：伺服器送真的憑證鏈�
     'RDP 的 3389（shortport 的 SSL 埠，但不是直接講 TLS）：nsock 的 SSL 連線 ERROR → 自己交握也沒有 TLS 紀錄 → No certificate found（-d 才印）');
 
 }
+console.log('\nNSE 的 socket 錯誤：connect / receive 失敗回 nsock 的狀態（ERROR、TIMEOUT、EOF），nsock 自己的除錯行照印 errno');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const EX = ((93 << 24) | (184 << 16) | (216 << 8) | 34) >>> 0;
+  const run = async (lv, from, line, pre) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s);
+    settle(s);
+    if (pre) pre(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: (n) => (n === 'www.example.com' ? { addrs: [{ v: 4, n: EX }] } : { addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    out.code = code; out.s = s;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  // BIG-IP 的 virtual server 沒有可用的成員：三向交握完成後馬上重設；+ssl-cert 強迫跑，自己交握收的時候被重設
+  const off = (s) => { for (const m of s.devices.lb.ltm.pools[0].members) m.state = 'offline'; settle(s); };
+  const r = await run('l152', 'pc', '-sT --script +ssl-cert -d2 -p 80 10.0.20.100', off);
+  ok(has(r, /^NSE: \[ssl-cert M:[0-9a-f]+ 10\.0\.20\.100:80\] no record: ERROR$/) && !r.some((l) => /^NSE: \[/.test(l) && /Connection reset|ECONNRESET/.test(l))
+    && has(r, /Callback: READ ERROR \[Connection reset by peer \(104\)\]/),
+    '被重設的連線：腳本收到的是 ERROR（nse_nsock.cc 的 status() 用 nse_status2str），nsock 的除錯行照樣印 [Connection reset by peer (104)]');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
