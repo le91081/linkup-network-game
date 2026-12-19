@@ -2402,7 +2402,7 @@ async function scanAll(A) {
     const fmt = (v) => {
       if (v instanceof Tostr) fmt(v.tab);
       else if (v == null || typeof v !== 'object') X.raw(xmlEsc(protectXml(String(v))));
-      else if (Array.isArray(v)) v.forEach((x) => elem(x));
+      else if (Array.isArray(v)) { v.forEach((x) => elem(x)); for (const k of luaOrder(Object.keys(v).filter((k) => !/^\d+$/.test(k) && v[k] != null))) elem(v[k], k); }
       else if (v instanceof Map) for (const [k, x] of v) elem(x, k);
       else for (const k of luaOrder(Object.keys(v).filter((k) => v[k] != null))) elem(v[k], k);
     };

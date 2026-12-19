@@ -1,7 +1,7 @@
 // nmap 7.94SVN（Ubuntu 24.04 的 nmap 7.94+git20230807.3be01efb1+dfsg-3build2）的 nmap-service-probes —— 工具產生的，不要手改。
 // 原檔是 Nmap Public Source License（https://nmap.org/npsl/）。探測全部都在：名稱、送出去的位元組（q）、rarity、ports、sslports、
 // totalwaitms（wait）、tcpwrappedms（wrap）、fallback，以及每個探測所有 match 認得的服務（services，soft match 之後決定下一個探測用）；
-// match / softmatch 原本 11917 條，這裡只留遊戲裡的伺服器真的會比對到的 44 條，加上會撞到 match limit 的 2 條
+// match / softmatch 原本 11917 條，這裡只留遊戲裡的伺服器真的會比對到的 45 條，加上會撞到 match limit 的 2 條
 // （line 是原檔的行號；re 是原檔 m|…| 中間的字，用 engine/pcre.js 比對）
 const R = (s) => s.split(',').filter(Boolean).map((x) => { const [a, b] = x.split('-').map(Number); return [a, b == null ? a : b]; });
 const P = (proto, name, q, o, services, matches) => ({ proto, name, q, rarity: o.r ?? 5, ports: R(o.ports || ''), sslports: R(o.ssl || ''), wait: o.w ?? 5000, wrap: o.wrap ?? 2000, fallback: o.fb || null, noPayload: !!o.np, services: services.split(' ').filter(Boolean), matches });
@@ -72,6 +72,7 @@ export const NSP = { exclude: 'T:9100-9107', probes: [
   P('TCP', 'TerminalServerCookie', '\x03\x00\x00*%\xe0\x00\x00\x00\x00\x00Cookie: mstshash=nmap\r\n\x01\x00\x08\x00\x03\x00\x00\x00', { r: 7, ports: '3388,3389', wrap: 3000, fb: 'TerminalServer' }, 'ms-wbt-server', [
   ]),
   P('TCP', 'TLSSessionReq', '\x16\x03\x00\x00i\x01\x00\x00e\x03\x03U\x1c\xa7\xe4random1random2random3random4\x00\x00\x0c\x00/\x00\n\x00\x13\x009\x00\x04\x00\xff\x01\x00\x000\x00\r\x00,\x00*\x00\x01\x00\x03\x00\x02\x06\x01\x06\x03\x06\x02\x02\x01\x02\x03\x02\x02\x03\x01\x03\x03\x03\x02\x04\x01\x04\x03\x04\x02\x01\x01\x01\x03\x01\x02\x05\x01\x05\x03\x05\x02', { r: 1, ports: '443,444,465,636,989,990,992,993,994,995,1241,1311,2252,3388,3389,4433,4444,5061,6679,6697,8443,8883,9001', wrap: 3000, fb: 'GetRequest' }, 'ssl autonomic-mrad iperf3', [
+    M('ssl', '^\\x16\\x03[\\0-\\x04]..\\x02\\0\\0.\\x03[\\0-\\x03]', 's', 13656),
   ]),
   P('TCP', 'SSLv23SessionReq', '\x80\x9e\x01\x03\x01\x00u\x00\x00\x00 \x00\x00f\x00\x00e\x00\x00d\x00\x00c\x00\x00b\x00\x00:\x00\x009\x00\x008\x00\x005\x00\x004\x00\x003\x00\x002\x00\x00/\x00\x00\x1b\x00\x00\x1a\x00\x00\x19\x00\x00\x18\x00\x00\x17\x00\x00\x16\x00\x00\x15\x00\x00\x14\x00\x00\x13\x00\x00\x12\x00\x00\x11\x00\x00\n\x00\x00\t\x00\x00\x08\x00\x00\x06\x00\x00\x05\x00\x00\x04\x00\x00\x03\x07\x00\xc0\x06\x00@\x04\x00\x80\x03\x00\x80\x02\x00\x80\x01\x00\x80\x00\x00\x02\x00\x00\x01\xe4i<+\xf6\xd6\x9b\xbb\xd3\x81\x9f\xbf\x15\xc1@\xa5o\x14,M \xc4\xc7\xe0\xb6\xb0\xb2\x1f\xf9)\xe8\x98', { r: 8, ports: '443,444,465,548,636,989,990,992,993,994,995,1241,1311,2000,4433,4444,5550,7210,7272,8009,8194,8443,9001', wrap: 3000, fb: 'GetRequest' }, 'ssl iperf3 misys-loaniq', [
   ]),

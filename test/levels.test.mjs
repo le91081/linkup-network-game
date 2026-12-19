@@ -18346,5 +18346,165 @@ console.log('\ndhcpcd 10.0.6（ui/term-dhcpcd.js）：Ubuntu 24.04 沒有 dhclie
   s.clock = now + 13;
   ok(!before && seen(), 'journal：背景的 dhcpcd 排在 12 秒之後的那一行，時間還沒到看不到，到了才有');
 }
+console.log('\nnmap 的 tls.lua（ui/nmap-nse.js）：client_hello 的選項與自動加上的延伸欄位、handshake_parse.server_hello');
+{
+  const N = await import('../src/ui/nmap-nse.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const A = { rbytes: (n) => 'R'.repeat(n) };
+  const hex = (s) => [...s].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+  const T = 1767574800;
+  const d = N.tlsClientHello(A, {}, T), ex = hex(d.slice(5 + 4 + 2 + 32 + 1));
+  ok(hex(d.slice(0, 11)) === '160301007e0100007a0303' && ex.startsWith('0010130113021303002f000a00130039000401000041')
+    && ex.includes('002b0009080303030203040300') && ex.includes('000d001a0018040106010403060308040806080708080809080b02010203') && ex.endsWith('003300020000000a000c000a001700180019001d0100'),
+  '預設（TLSv1.3）：紀錄層 TLSv1.0、legacy_version 0x0303；TLS 1.3 的三個加 TLS 1.2 的五個加密套件；supported_versions（1.2、1.1、1.3、SSLv3）、SignatureScheme、空的 key_share、elliptic_curves（含 x25519 與 ffdhe2048）');
+  const t12 = N.tlsClientHello(A, { protocol: 'TLSv1.2' }, T);
+  ok(t12.length === 92 && hex(t12).includes('000a002f000a001300390004') && !hex(t12).includes('002b') && hex(t12).endsWith('000d001c001a0101020103010401040204030407040806010602060306070608'),
+    'TLSv1.2：只有五個 TLS 1.2 的加密套件與 signature_algorithms（雜湊 × 簽章），沒有 supported_versions 與 key_share');
+  const al = N.tlsClientHello(A, { protocol: 'TLSv1.2', extensions: [['application_layer_protocol_negotiation', N.TLS_EXT_HELPERS.application_layer_protocol_negotiation(['h2', 'http/1.1'])]] }, T);
+  const np = N.tlsClientHello(A, { protocol: 'TLSv1.2', extensions: [['next_protocol_negotiation', '']] }, T);
+  ok(hex(al).includes('0010000e000c02683208687474702f312e31000d') && hex(np).includes('33740000000d'), '腳本給的延伸欄位排在 signature_algorithms 前面：ALPN 是長度加一串 s1；NPN 是空的');
+  const s3 = N.tlsClientHello(A, { protocol: 'SSLv3' }, T);
+  ok(hex(s3.slice(0, 3)) === '160300' && hex(s3.slice(9, 11)) === '0300' && hex(s3).endsWith('0100'), 'SSLv3：紀錄層也是 SSLv3，沒有延伸欄位');
+  const hrr = '\x03\x03\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c\x00\x13\x01\x00\x00\x0c\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x02\x00\x1d';
+  const h = N.tlsServerHello(hrr, 'TLSv1.2');
+  ok(h.helloretry && h.protocol === 'TLSv1.3' && h.time === 3475090804 && h.cipher === 'TLS_AKE_WITH_AES_128_GCM_SHA256' && h.extensions.key_share === '\x00\x1d',
+    'HelloRetryRequest：亂數是 SHA-256("HelloRetryRequest")，所以「時間」永遠是 3475090804（2080 年）；supported_versions 0x0304 改成 TLSv1.3');
+  const sh = '\x03\x03' + '\x69\x5b\x00\x10' + 'x'.repeat(28) + '\x20' + 's'.repeat(32) + '\x00\x2f\x00' + '\x00\x14\x00\x10\x00\x0b\x00\x09\x08http/1.1\xff\x01\x00\x01\x00';
+  const g = N.tlsServerHello(sh, 'TLSv1.2');
+  ok(g.protocol === 'TLSv1.2' && !g.helloretry && g.time === 0x695b0010 && g.session_id.length === 32 && g.cipher === 'TLS_RSA_WITH_AES_128_CBC_SHA'
+    && g.extensions.application_layer_protocol_negotiation === '\x00\x09\x08http/1.1' && g.extensions.renegotiation_info === '\x00',
+  'TLS 1.2 的 ServerHello：時間、32 個位元組的 session ID、加密套件的名字、延伸欄位用名字當鍵');
+}
+console.log('\nTLS 伺服器（ui/nmap-srv.js）：各家程式照自己的設定挑版本、加密套件、群組與 ALPN；ssl-date、tls-alpn、tls-nextprotoneg、sslv2');
+{
+  const { srvAt, tlsServerFlight } = await import('../src/ui/nmap-srv.js');
+  const N = await import('../src/ui/nmap-nse.js');
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { parseIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const A0 = { rbytes: (n) => 'R'.repeat(n) };
+  const hex = (s) => [...s].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+  const T = 1767574800;
+  const h12 = (extensions, o = {}) => N.tlsClientHello(A0, { protocol: 'TLSv1.2', extensions, ...o }, T);
+  const h13 = N.tlsClientHello(A0, {}, T);
+  const alpn = (l) => [['application_layer_protocol_negotiation', N.TLS_EXT_HELPERS.application_layer_protocol_negotiation(l)]];
+  // 一台伺服器還沒交握時收到 ClientHello 送回來的位元組（每個事件一次寫）
+  const lvState = {};
+  const stateOf = (lv) => { if (!lvState[lv]) { const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s); lvState[lv] = s; } return lvState[lv]; };
+  const devAt = (s, ip) => Object.values(s.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp(ip)));
+  const raw = (lv, ip, port, hello) => {
+    const s = stateOf(lv), d = devAt(s, ip);
+    const m = srvAt(s, d.id, parseIp(ip), port, { now: () => Date.UTC(2026, 0, 5, 1) + (s.clock || 0) * 1000 });
+    const c = m.raw(); c.open();
+    return c.data(hello);
+  };
+  const cat = (evs) => evs.map((e) => e.d || '').join('');
+  const flight = (prog, lib, hello, chain) => tlsServerFlight({ seed: 'u', prog, lib, chain }, hello.slice(5), (hello.charCodeAt(9) << 8) | hello.charCodeAt(10));
+  // 第一個紀錄的 ServerHello（tls.lua 拆的）
+  const sh = (b) => N.tlsServerHello(b.slice(9, 9 + ((b.charCodeAt(6) << 16) | (b.charCodeAt(7) << 8) | b.charCodeAt(8))), 'TLSv1.2');
+  const recs = (b) => { const out = []; for (let i = 0; i + 5 <= b.length;) { const n = (b.charCodeAt(i + 3) << 8) | b.charCodeAt(i + 4); out.push({ type: b.charCodeAt(i), ver: (b.charCodeAt(i + 1) << 8) | b.charCodeAt(i + 2), body: b.slice(i + 5, i + 5 + n) }); i += 5 + n; } return out; };
+  const HRR = 'cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c';
+
+  // ── nginx（l123 的 dmz）：TLS 1.2 的 hello ──
+  const n1 = cat(raw('l123', '192.168.20.10', 443, h12())), n2 = cat(raw('l123', '192.168.20.10', 443, h12()));
+  const s1 = sh(n1), r1 = recs(n1);
+  ok(hex(n1.slice(0, 9)) === '160303004a02000046' && s1.protocol === 'TLSv1.2' && s1.cipher === 'TLS_RSA_WITH_AES_128_CBC_SHA' && s1.session_id.length === 32 && s1.extensions === undefined
+    && s1.random.slice(-8) === 'DOWNGRD\x01' && sh(n2).random !== s1.random && r1.length === 3 && r1[1].body.charCodeAt(0) === 11 && hex(n1.slice(-9)) === '16030300040e000000',
+  'nginx 加 OpenSSL 3.0：沒有 DH 參數挑 AES128-SHA；用戶端沒送的延伸欄位都不回（連長度都沒有）；亂數每次不一樣、最後是 DOWNGRD；三個紀錄：ServerHello、Certificate、ServerHelloDone');
+  const nr = sh(cat(raw('l123', '192.168.20.10', 443, h12(undefined, { ciphers: [0x002f, 0x00ff] }))));
+  ok(nr.extensions && nr.extensions.renegotiation_info === '\0', '用戶端送了 SCSV（TLSSessionReq 就有）才回 renegotiation_info');
+  const nh = raw('l123', '192.168.20.10', 443, h13);
+  ok(nh.length === 1 && hex(nh[0].d) === `160303003802000034 0303 ${HRR} 00 1302 00 000c 002b00020304 00330002001d 140303000101`.replace(/ /g, ''),
+    'TLS 1.3 的 hello（key_share 是空的）：HelloRetryRequest 挑 TLS_AES_256_GCM_SHA384（Ubuntu 的 nginx.conf 是伺服器優先）與 x25519，同一次寫接著 ChangeCipherSpec');
+  const na = sh(cat(raw('l123', '192.168.20.10', 443, h12(alpn(['h2', 'http/1.0', 'http/1.1'])))));
+  ok(na.extensions.application_layer_protocol_negotiation === '\x00\x09\x08http/1.1' && hex(cat(raw('l123', '192.168.20.10', 443, h12(alpn(['h2', 'spdy/3']))))) === '15030300020278',
+    'ALPN 照 nginx 自己的順序（http/1.1、http/1.0、http/0.9）；一個都對不到回 no_application_protocol（120）');
+  ok(sh(cat(raw('l123', '192.168.20.10', 443, h12([['next_protocol_negotiation', '']])))).extensions === undefined, 'nginx 1.24 沒有 NPN：用戶端的 NPN 不理');
+
+  // ── 其他用 OpenSSL 的程式 ──
+  const chain = (() => { const s = stateOf('l123'), d = devAt(s, '192.168.20.10'); return srvAt(s, d.id, parseIp('192.168.20.10'), 443, { now: () => 0 }).tls.chain; })();
+  const ap = sh(cat(flight('apache2', 'openssl', h12(alpn(['h2'])), chain))), aph = cat(flight('apache2', 'openssl', h13, chain));
+  ok(ap.cipher === 'TLS_RSA_WITH_AES_128_CBC_SHA' && ap.extensions.application_layer_protocol_negotiation === '\x00\x09\x08http/1.1' && hex(aph).includes('00130100000c'),
+    'Apache：ALPN 對不到也回 http/1.1；SSLHonorCipherOrder 沒開，TLS 1.3 照用戶端的順序挑 TLS_AES_128_GCM_SHA256');
+  const mq = cat(raw('l59', '10.0.40.10', 8883, h12())), mr = recs(mq), ske = mr[2] && mr[2].body;
+  ok(sh(mq).cipher === 'TLS_DHE_RSA_WITH_AES_256_CBC_SHA' && ske.charCodeAt(0) === 12 && hex(ske.slice(4, 6)) === '0100' && hex(ske.slice(6, 14)) === 'ffffffffffffffff' && hex(ske.slice(6 + 8, 6 + 12)) === 'c90fdaa2'
+    && hex(ske.slice(6 + 256, 6 + 259)) === '000102' && hex(ske.slice(6 + 259 + 258, 6 + 259 + 260)) === '0401' && mr.length === 4,
+  'Mosquitto：伺服器優先加 @STRENGTH、DH 參數自動，挑 DHE-RSA-AES256-SHA；ServerKeyExchange 是 RFC 3526 的 2048 位元質數、g = 2、簽章 rsa_pkcs1_sha256');
+  ok(hex(cat(raw('l59', '10.0.40.10', 8883, h13))).includes('00130200000c'), 'Mosquitto 的 TLS 1.3 也是伺服器優先：TLS_AES_256_GCM_SHA384');
+  const pf = sh(cat(flight('postfix', 'openssl', h12(), chain)));
+  ok(pf.cipher === 'TLS_RSA_WITH_AES_128_CBC_SHA' && hex(cat(flight('postfix', 'openssl', h13, chain))).includes('00130100000c002b00020304003300020'), 'Postfix：用戶端優先（tls_preempt_cipherlist = no）');
+
+  // ── slapd（GnuTLS 3.8.3）──
+  const ord = new Set();
+  for (let i = 0; i < 40; i++) {
+    const e = raw('l146', '10.1.0.5', 636, h13);
+    if (e.length === 2 && hex(e[1].d) === '140303000101') ord.add(hex(e[0].d).slice(-24));
+  }
+  ok(ord.size === 2 && ord.has('002b00020304003300020017') && ord.has('003300020017002b00020304'),
+    'slapd：HelloRetryRequest 挑 P-256（用戶端清單裡第一個 GnuTLS 認得的）；延伸欄位的順序每次打亂；HRR 與 ChangeCipherSpec 是兩次寫');
+  const sl = sh(cat(raw('l146', '10.1.0.5', 636, h12())));
+  const sv3 = raw('l146', '10.1.0.5', 636, N.tlsClientHello(A0, { protocol: 'SSLv3' }, T));
+  ok(sl.cipher === 'TLS_RSA_WITH_AES_128_CBC_SHA' && sl.session_id.length === 32 && sl.random.slice(-8) === 'DOWNGRD\x01' && sv3.length === 1 && sv3[0].close === 'fin' && !sv3[0].d,
+    'slapd 的 TLS 1.2：AES128-SHA、32 個位元組的 session ID；版本不對 slapd 不送 alert 直接關');
+
+  // ── Portainer（Go 1.23）──
+  const go12 = hex(cat(flight('portainer', 'go', h12(), chain))), go13 = hex(cat(flight('portainer', 'go', h13, chain)));
+  const goA = hex(cat(flight('portainer', 'go', h12(alpn(['h2'])), chain)));
+  ok(go12 === '15030300020228' && go13 === '15030300020228' && goA === '15030300020278',
+    'Portainer：自己的加密套件清單裡沒有 tls.lua 送的那五個，回 handshake_failure；Go 照用戶端 supported_versions 的順序挑（tls.lua 把 TLS 1.2 排第一），所以 TLS 1.3 的 hello 也一樣；ALPN 先檢查，沒有 http/1.1 回 120');
+
+  // ── 網路設備 ──
+  ok(hex(cat(raw('l09', '203.0.113.18', 443, h12()))) === '15030300020228' && hex(cat(raw('l09', '203.0.113.18', 443, h13))).includes('00130200000c002b00020304003300020'),
+    'FortiGate 的管理網頁：TLS 1.2 沒有 SHA-1 的套件，回 handshake_failure；TLS 1.3 伺服器優先挑 TLS_AES_256_GCM_SHA384 與 x25519');
+  ok(hex(cat(raw('l08', '192.168.10.1', 443, h12()))) === '15030300020228' && hex(cat(raw('l08', '192.168.10.1', 443, h13))).includes('00130100000c002b00020304003300020017'),
+    'IOS XE 的網頁（nginx）：預設的套件只剩 SHA-2 與 AEAD，TLS 1.2 的 hello 對不到；ECDHE 只有 secp256r1，HRR 挑 P-256');
+  const ios = sh(cat(raw('l33', '192.168.10.2', 443, h13)));
+  ok(ios.protocol === 'TLSv1.2' && ios.cipher === 'TLS_RSA_WITH_AES_128_CBC_SHA' && new Date(ios.time * 1000).getUTCFullYear() === 1993 && ios.random.slice(-8) !== 'DOWNGRD\x01',
+    'IOS 15.2 的 2960-CX：沒有 TLS 1.3（不看 supported_versions），照用戶端的順序挑；亂數的前 4 個位元組是交換器自己的時鐘（沒對時是 1993 年）');
+  const ros = sh(cat(raw('l169', '203.0.113.77', 443, h13)));
+  ok(ros.protocol === 'TLSv1.2' && ros.cipher === 'TLS_RSA_WITH_AES_128_CBC_SHA' && !ros.extensions, 'RouterOS 7.16 的 www-ssl：沒有 TLS 1.3，TLS 1.2 的 ServerHello');
+
+  // ── 腳本 ──
+  const run = async (lv, from, line) => {
+    const s = stateOf(lv);
+    const out = [], files = {};
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: (p, lines) => { files[p] = (files[p] || []).concat(lines); return ''; },
+    });
+    out.code = code; out.files = files;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const four = '--script ssl-date,tls-alpn,tls-nextprotoneg,sslv2';
+  const o1 = await run('l123', 'pc1', `${four} -d -p 443 192.168.20.10 -oX /tmp/t.xml`);
+  const i = o1.indexOf('| tls-alpn: '), xml = (o1.files['/tmp/t.xml'] || []).join('\n');
+  ok(i > 0 && o1[i + 1] === '|   http/1.1' && o1[i + 2] === '|   http/1.0' && o1[i + 3] === '|_  http/0.9' && o1.includes('|_ssl-date: TLS randomness does not represent time')
+    && !has(o1, /tls-nextprotoneg:|sslv2:/) && has(o1, /\[tls-nextprotoneg 192\.168\.20\.10:443\] Server does not support TLS NPN extension\.$/) && has(o1, /\[tls-alpn 192\.168\.20\.10:443\] None of 28 protocols chosen$/)
+    && /<script id="tls-alpn" output="&#xa;  http\/1\.1&#xa;  http\/1\.0&#xa;  http\/0\.9"><elem>http\/1\.1<\/elem>\n<elem>http\/1\.0<\/elem>\n<elem>http\/0\.9<\/elem>\n<\/script>/.test(xml)
+    && /<script id="ssl-date" output="TLS randomness does not represent time"><\/script>/.test(xml),
+  'nginx：tls-alpn 每次拿掉選到的再問，問到 no_application_protocol 為止；ssl-date 拿到的是 HRR 的固定亂數；NPN 與 SSLv2 沒有輸出；-oX');
+  const o2 = await run('l33', 'pc-1', '--script ssl-date -d2 -Pn -p 443 192.168.10.2 -oX /tmp/d.xml');
+  const sd = o2.find((l) => l.startsWith('|_ssl-date: ')) || '', x2 = (o2.files['/tmp/d.xml'] || []).join('\n');
+  ok(/^\|_ssl-date: 1993-03-0\dT\d\d:\d\d:\d\d\+00:00; -32y30\dd\d\dh\d\dm\d\ds from scanner time\.$/.test(sd) && has(o2, /TLS sample verdict: stagnant$/) && has(o2, /TLS sample verdict: accepted$/)
+    && has(o2, /record_skew: -10\d{8}\.\d+$/) && /<elem key="date">1993-03-0\dT\d\d:\d\d:\d\d\+00:00<\/elem>\n<elem key="delta">-10\d{8}\.0<\/elem>/.test(x2),
+  'ssl-date：沒對時的 2960-CX 是 1993 年；第一次差太多再取樣，沒變（stagnant）等 1.1 秒再一次才算數；時差記給 clock-skew；-oX 的 delta 是 Lua 的浮點數');
+  const o3 = await run('l09', 'pc-1', `${four} -d -p 443 203.0.113.18`);
+  ok(!has(o3, /tls-alpn:|tls-nextprotoneg:|sslv2:/) && has(o3, /\[tls-alpn 203\.0\.113\.18:443\] Server response was not server_hello$/) && o3.includes('|_ssl-date: TLS randomness does not represent time'),
+    'FortiGate：TLS 1.2 的 hello 換來 alert，tls-alpn 與 tls-nextprotoneg 沒有輸出');
+  const o4 = await run('l146', 'erp', '-sV --version-trace -Pn -p 636 10.1.0.5');
+  ok(o4.includes('636/tcp open  ssl/ldap OpenLDAP 2.2.X - 2.3.X') && has(o4, /hard match \(Probe TLSSessionReq matched with TLSSessionReq line 13656\): 10\.1\.0\.5:636 is ssl\./),
+    '-sV 對 slapd：SSLSessionReq（SSLv3）沒有回應，TLSSessionReq 才拿到 ServerHello，之後在 SSL 裡認出 OpenLDAP');
+  ok(N.fmtTable(Object.assign(['SSLv2 supported'], { ciphers: ['SSL2_DES_192_EDE3_CBC_WITH_MD5', 'SSL2_RC4_128_WITH_MD5'] }))
+    === '\n  SSLv2 supported\n  ciphers: \n    SSL2_DES_192_EDE3_CBC_WITH_MD5\n    SSL2_RC4_128_WITH_MD5', 'sslv2 的輸出（陣列加上字串鍵的 Lua table）：先排陣列的元素、再排字串鍵');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

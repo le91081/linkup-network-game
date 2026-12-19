@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，下一步是 (f4b) TLS 的交握 |
-| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4a) 的腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 沒有 DHCP 時的 169.254、歸還之後 NetworkManager 不會再要位址、dhcpcd 第二次執行先試舊租約、自由模式的關卡名稱偶爾沒存到、STARTTLS（見下面的表） |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，下一步是 (f4c) 其他的 TLS 腳本 |
+| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4b) 的腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
+| 等你決定 | 沒有 DHCP 時的 169.254、歸還之後 NetworkManager 不會再要位址、dhcpcd 第二次執行先試舊租約、自由模式的關卡名稱偶爾沒存到、dhcpcd 的瀏覽器端測試偶爾失敗、STARTTLS（見下面的表） |
 | 暫時不做 | 遊戲系統的五項（⏸） |
 
 ## 目標與原則
@@ -53,6 +53,7 @@
 | 歸還之後 NetworkManager 不會再要位址 | ❓ | 做 dhcpcd 時查到的（以前的 `dhclient -r` 就這樣）：`sudo dhcpcd -k` 歸還之後，`sudo nmcli connection up eth0`、拔掉再接上網路線、重新開機都不會讓這台再要位址（網卡上記著「已經歸還」，只有再跑一次 dhcpcd 才清掉）；真的 NetworkManager 重新啟用連線或開機時會自己再要。要不要改成這三種情況也會再要 | 小 |
 | dhcpcd 第二次執行先試舊租約 | ❓ | 做 dhcpcd 時查到的：真的 dhcpcd 把租約存在 `/var/lib/dhcpcd/eth0.lease`，下次執行（重新開機之後也一樣）先用舊租約 INIT-REBOOT：印 `rebinding lease of …`，沒有 `soliciting` 與 `offered`；模擬現在每次都從 DISCOVER 開始（寫在 limits.md）。要不要做 | 小 |
 | 自由模式的關卡名稱偶爾沒存到 | ❓ | 做 dhcpcd 時查到的：完整的瀏覽器端測試（2026-12-19）裡，自由模式那一個測試（e2e/modes.spec.mjs，填了關卡名稱按 Tab）有一次重跑才過：名稱沒存到，一直顯示「還不能做成關卡」；單獨重跑 6 次都過。猜是任務面板剛好重新繪製，把正在打字的輸入框換掉了（還沒查證；如果是，真的玩家打到一半也會被清掉）。要不要查、要不要修 | 小 |
+| dhcpcd 的瀏覽器端測試偶爾失敗 | ❓ | 做 (f4b) 時查到的：完整的瀏覽器端測試（2026-12-19）裡，dhcpcd 那一個測試（e2e/ui-stage64.spec.mjs）第一次失敗、重試才過。原因是測試打 `sudo dhcpcd eth0` 之前沒有暫停模擬：模擬時鐘照真實時間在走，機器忙的時候，檢查「還沒拿到租約」之前位址已經拿到了。遊戲本身沒有問題。要改的話，在那一步之前先暫停（`window.linkup.paused = true`，別的測試也是這樣寫），之後一樣用 tick 推時間；只改測試 | 小 |
 
 ### 第 64 階段：主機的終端機
 
@@ -60,7 +61,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f4b) TLS 的交握 | ⬜ 下一步 | 照 tls.lua 的 ClientHello，各家（OpenSSL、Go、GnuTLS、Cisco、FortiOS、RouterOS）挑版本、加密套件與延伸欄位（ALPN、NPN、TLS 1.3）；ssl-date、tls-alpn、tls-nextprotoneg、sslv2 | 中等 |
 | (f4c) 其他的 TLS 腳本 | ⬜ | ip-https-discover、sstp-discover（伺服器怎麼處理那個超大的 Content-Length）；所有 TLS 腳本的規則都用真的 shortport.ssl（沒有 -sV 時對每個開著的埠試 TLS） | 小 |
 | STARTTLS | ❓ | 25 / 587 這類要先 STARTTLS 的埠，ssl-cert 對到的時候現在只提示一行「還沒做」；要不要照 sslcert.lua 的 STARTTLS（SMTP、IMAP、POP3、LDAP、FTP…）做，之後再問你 | — |
 | (f5) 其他服務的腳本 | ⬜ | ftp-anon / ftp-syst、smtp-commands、mysql-info、dns-nsid / dns-recursion、ntp-info、rtsp-methods、sip-methods、snmp-sysdescr 等（`rpcinfo` 已經在 (c3a3) 做好） | 中等 |

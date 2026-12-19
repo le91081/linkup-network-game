@@ -139,12 +139,15 @@ export function fpStrings(blob, n) {
 export class Tostr {
   constructor(tab, str) { this.tab = tab; this.str = str; }
 }
-/** format_table：表格（陣列或 Map）縮排成多行 */
+/** format_table：表格（陣列或 Map）縮排成多行；陣列上另外掛的字串鍵（Lua table 同時有兩種鍵）排在陣列的元素後面 */
 export function fmtTable(v, ind = '  ') {
   if (v instanceof Tostr) return v.str;
   if (v == null || typeof v !== 'object') return String(v);
   let s = '';
-  if (Array.isArray(v)) for (const x of v) s += '\n' + ind + fmtTable(x, ind + '  ');
+  if (Array.isArray(v)) {
+    for (const x of v) s += '\n' + ind + fmtTable(x, ind + '  ');
+    for (const k of Object.keys(v)) if (!/^\d+$/.test(k) && v[k] != null) s += '\n' + ind + k + ': ' + fmtTable(v[k], ind + '  ');
+  }
   else for (const [k, x] of v) s += '\n' + ind + k + ': ' + fmtTable(x, ind + '  ');
   return s;
 }
@@ -786,27 +789,127 @@ const u24 = (s, i) => (s.charCodeAt(i) << 16) | (s.charCodeAt(i + 1) << 8) | s.c
 const p16 = (n) => String.fromCharCode((n >> 8) & 255, n & 255);
 const p24 = (n) => String.fromCharCode((n >> 16) & 255, (n >> 8) & 255, n & 255);
 const p32 = (n) => String.fromCharCode((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
+/** tls.lua 的 PROTOCOLS */
+export const TLS_PROTOCOLS = { SSLv3: 0x0300, 'TLSv1.0': 0x0301, 'TLSv1.1': 0x0302, 'TLSv1.2': 0x0303, 'TLSv1.3': 0x0304 };
+/** tls.lua 的 EXTENSIONS（ServerHello 拆延伸欄位時 find_key 用；13 有兩個名字，pairs 先碰到的是 signature_algorithms） */
+const TLS_EXTENSIONS = {
+  server_name: 0, max_fragment_length: 1, client_certificate_url: 2, trusted_ca_keys: 3, truncated_hmac: 4, status_request: 5, user_mapping: 6, client_authz: 7,
+  server_authz: 8, cert_type: 9, elliptic_curves: 10, ec_point_formats: 11, srp: 12, signature_algorithms: 13, use_srtp: 14, heartbeat: 15,
+  application_layer_protocol_negotiation: 16, status_request_v2: 17, signed_certificate_timestamp: 18, client_certificate_type: 19, server_certificate_type: 20,
+  padding: 21, encrypt_then_mac: 22, extended_master_secret: 23, token_binding: 24, cached_info: 25, tls_lts: 26, compress_certificate: 27, record_size_limit: 28,
+  pwd_protect: 29, pwd_clear: 30, password_salt: 31, ticket_pinning: 32, tls_cert_with_extern_psk: 33, delegated_credentials: 34, TLMSP: 35, TLMSP_proxying: 36,
+  TLMSP_delegate: 37, supported_ekt_ciphers: 38, 'SessionTicket TLS': 39, pre_shared_key: 41, early_data: 42, supported_versions: 43, cookie: 44,
+  psk_key_exchange_modes: 45, certificate_authorities: 47, oid_filters: 48, post_handshake_auth: 49, signature_algorithms_cert: 50, key_share: 51,
+  transparency_info: 52, 'connection_id-deprecated': 53, connection_id: 54, external_id_hash: 55, external_session_id: 56, quic_transport_parameters: 57,
+  ticket_request: 58, dnssec_chain: 59, next_protocol_negotiation: 13172, renegotiation_info: 65281,
+};
+const TLS_EXT_NAME = new Map(Object.entries(TLS_EXTENSIONS).reverse().map(([k, v]) => [v, k]));
+/** tls.lua 的 CIPHERS 裡遊戲用得到的（tls.lua 預設的 ClientHello 只送這幾個，伺服器只會從裡面挑） */
+const TLS_CIPHERS = {
+  TLS_RSA_WITH_RC4_128_MD5: 0x0004, TLS_RSA_WITH_3DES_EDE_CBC_SHA: 0x000a, TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA: 0x0013, TLS_RSA_WITH_AES_128_CBC_SHA: 0x002f,
+  TLS_DHE_RSA_WITH_AES_256_CBC_SHA: 0x0039, TLS_AKE_WITH_AES_128_GCM_SHA256: 0x1301, TLS_AKE_WITH_AES_256_GCM_SHA384: 0x1302, TLS_AKE_WITH_CHACHA20_POLY1305_SHA256: 0x1303,
+};
+const TLS_COMPRESSORS = { NULL: 0, DEFLATE: 1, LZS: 64 };
+const TLS_CIPHER_NAME = new Map(Object.entries(TLS_CIPHERS).map(([k, v]) => [v, k]));
+const DEFAULT_TLS12_CIPHERS = ['TLS_RSA_WITH_AES_128_CBC_SHA', 'TLS_RSA_WITH_3DES_EDE_CBC_SHA', 'TLS_DHE_DSS_WITH_3DES_EDE_CBC_SHA', 'TLS_DHE_RSA_WITH_AES_256_CBC_SHA', 'TLS_RSA_WITH_RC4_128_MD5'];
+const DEFAULT_TLS13_CIPHERS = ['TLS_AKE_WITH_AES_128_GCM_SHA256', 'TLS_AKE_WITH_AES_256_GCM_SHA384', 'TLS_AKE_WITH_CHACHA20_POLY1305_SHA256'];
+/** DEFAULT_ELLIPTIC_CURVES：secp256r1、secp384r1、secp521r1、ecdh_x25519、ffdhe2048 */
+const DEFAULT_CURVES = [23, 24, 25, 29, 0x0100];
 /** tls.lua 的 DEFAULT_SIGALGS（TLSv1.2 的 signature_algorithms：雜湊 × 簽章，md5/sha1/sha224 只配 rsa） */
 const TLS12_SIGALGS = [[1, 1], [2, 1], [3, 1], [4, 1], [4, 2], [4, 3], [4, 7], [4, 8], [6, 1], [6, 2], [6, 3], [6, 7], [6, 8]].map(([h, s]) => String.fromCharCode(h, s)).join('');
+/** DEFAULT_SIGSCHEMES（TLSv1.3 的 SignatureScheme） */
+const TLS13_SIGSCHEMES = [0x0401, 0x0601, 0x0403, 0x0603, 0x0804, 0x0806, 0x0807, 0x0808, 0x0809, 0x080b, 0x0201, 0x0203].map(p16).join('');
+const s1 = (s) => String.fromCharCode(s.length) + s;
+const s2 = (s) => p16(s.length) + s;
+/** tls.EXTENSION_HELPERS 裡腳本用得到的 */
+export const TLS_EXT_HELPERS = {
+  application_layer_protocol_negotiation: (protos) => s2(protos.map(s1).join('')),
+  next_protocol_negotiation: (s) => String(s),
+  server_name: (name) => s2('\0' + s2(name)),
+};
 /**
- * tls.client_hello({ protocol = "TLSv1.2" })：版本 0x0303、os.time() 加 28 個亂數、空的 session ID、DEFAULT_TLS12_CIPHERS 五個
- * （AES128-SHA、3DES、DHE-DSS-3DES、DHE-RSA-AES256、RC4-MD5）、只有 NULL 壓縮、一個 signature_algorithms；紀錄層是 TLSv1.0
+ * tls.client_hello(t)：t = { protocol（預設 TLSv1.3）, record_protocol, ciphers, compressors, session_id, extensions: [[名稱或編號, 資料], …] }
+ * （Lua 是表格，pairs 的順序；腳本裡只有一個鍵，所以照陣列的順序就一樣）。
+ * 版本是 legacy_version（TLS 1.3 也寫 0x0303）、os.time() 加 28 個亂數；TLS 1.2 以上自動加 signature_algorithms，TLS 1.3 再加
+ * supported_versions（TLSv1.2、TLSv1.1、TLSv1.3、SSLv3 這個順序）、空的 key_share、elliptic_curves；紀錄層是 TLSv1.0（SSLv3 的就是 SSLv3）
  */
-function tlsHello12(A, unix) {
-  const ext = p16(0x000d) + p16(TLS12_SIGALGS.length + 2) + p16(TLS12_SIGALGS.length) + TLS12_SIGALGS;
-  const body = '\x03\x03' + p32(unix) + A.rbytes(28) + '\x00' + p16(10) + '\x00\x2f\x00\x0a\x00\x13\x00\x39\x00\x04' + '\x01\x00' + p16(ext.length) + ext;
-  const hs = '\x01' + p24(body.length) + body;
-  return '\x16\x03\x01' + p16(hs.length) + hs;
+export function tlsClientHello(A, t = {}, unix) {
+  const protocol = t.protocol || 'TLSv1.3', pv = TLS_PROTOCOLS[protocol];
+  const recProto = t.record_protocol;
+  let b = p16(Math.min(pv, 0x0303)) + p32(unix) + A.rbytes(28) + s1(t.session_id || '');
+  const list = t.ciphers || (recProto === 'TLSv1.3' ? DEFAULT_TLS13_CIPHERS : pv < 0x0304 ? DEFAULT_TLS12_CIPHERS : [...DEFAULT_TLS13_CIPHERS, ...DEFAULT_TLS12_CIPHERS]);
+  b += s2(list.map((c) => (typeof c === 'number' ? c : TLS_CIPHERS[c])).filter((c) => c != null && c >= 0 && c <= 0xffff).map(p16).join(''));
+  b += s1([...(t.compressors || []).filter((c) => c !== 'NULL').map((c) => String.fromCharCode(TLS_COMPRESSORS[c])), '\0'].join('')); // NULL 一定放最後
+  if (pv && protocol !== 'SSLv3') {
+    let ext = '', needVer = pv >= 0x0304, needKey = needVer, needCurves = needVer, needSig = pv >= 0x0303;
+    for (const [name, data] of t.extensions || []) {
+      if (typeof name === 'number') ext += p16(name);
+      else {
+        if (name === 'signature_algorithms' || name === 'signature_algorithms_13') needSig = false;
+        else if (name === 'supported_versions') needVer = false;
+        else if (name === 'key_share') needKey = false;
+        else if (name === 'elliptic_curves') needCurves = false;
+        ext += p16(TLS_EXTENSIONS[name] ?? (name === 'signature_algorithms_13' ? 13 : 0));
+      }
+      ext += s2(data);
+    }
+    if (needVer) ext += p16(43) + s2(s1([0x0303, 0x0302, 0x0304, 0x0300].map(p16).join('')));
+    if (needSig) ext += p16(13) + s2(s2(pv >= 0x0304 ? TLS13_SIGSCHEMES : TLS12_SIGALGS));
+    if (needKey) ext += p16(51) + s2('\0\0');
+    if (needCurves) ext += p16(10) + s2(s2(DEFAULT_CURVES.map(p16).join('')));
+    if (ext.length) b += s2(ext);
+  }
+  const hs = '\x01' + p24(b.length) + b;
+  const rp = !recProto ? (t.protocol === 'SSLv3' ? 0x0300 : 0x0301) : recProto === 'TLSv1.3' ? 0x0303 : TLS_PROTOCOLS[recProto];
+  return '\x16' + p16(rp) + s2(hs);
 }
-/** tls.lua 的 parse_messages（只拆遊戲用得到的：handshake 的 type 與內容、alert 的 level） */
-function tlsMessages(type, b) {
+/** tls.client_hello({ protocol = "TLSv1.2" })：sslcert 自己交握、tls-alpn 與 tls-nextprotoneg 用的 */
+const tlsHello12 = (A, unix, extensions) => tlsClientHello(A, { protocol: 'TLSv1.2', extensions }, unix);
+const TLS_HRR = '\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c';
+const protoName = (v) => Object.keys(TLS_PROTOCOLS).find((k) => TLS_PROTOCOLS[k] === v) ?? null;
+/**
+ * handshake_parse.server_hello：版本、時間（亂數的前 4 個位元組）、28 個亂數、session ID、加密套件、壓縮，TLS 才有的延伸欄位（名字 → 內容，
+ * 迴圈照原始碼：num_exts 其實是延伸欄位的總長度，一直讀到訊息結尾）；亂數是 HelloRetryRequest 的那一個就是 helloretry，
+ * supported_versions 是 0x0304 的 TLSv1.2 改成 TLSv1.3
+ */
+export function tlsServerHello(d, recProto) {
+  const b = { type: 'server_hello' };
+  const pv = u16(d, 0);
+  b.time = ((d.charCodeAt(2) << 24) | (d.charCodeAt(3) << 16) | (d.charCodeAt(4) << 8) | d.charCodeAt(5)) >>> 0;
+  b.random = d.slice(6, 34);
+  const sl = d.charCodeAt(34);
+  b.session_id = d.slice(35, 35 + sl);
+  let j = 35 + sl;
+  const cipher = u16(d, j), comp = d.charCodeAt(j + 2);
+  j += 3;
+  if (j < d.length && recProto !== 'SSLv3') {
+    b.extensions = {};
+    j += 2;
+    while (j < d.length) {
+      const code = u16(d, j), len = u16(d, j + 2);
+      b.extensions[TLS_EXT_NAME.get(code) ?? code] = d.slice(j + 4, j + 4 + len);
+      j += 4 + len;
+    }
+  }
+  b.protocol = protoName(pv);
+  b.cipher = TLS_CIPHER_NAME.get(cipher) ?? null;
+  b.cipherCode = cipher;
+  b.compressor = Object.keys(TLS_COMPRESSORS).find((k) => TLS_COMPRESSORS[k] === comp) ?? null;
+  if (b.protocol === 'TLSv1.2' && d.slice(2, 34) === TLS_HRR) b.helloretry = true;
+  if (b.protocol === 'TLSv1.2' && b.extensions && b.extensions.supported_versions === '\x03\x04') b.protocol = 'TLSv1.3';
+  return b;
+}
+/** tls.lua 的 parse_messages（handshake 的 type 與內容，server_hello 再拆開；alert 的 level 與 description） */
+function tlsMessages(type, b, recProto) {
   const out = [];
   let i = 0;
   if (type === 22) {
     while (b.length - i >= 4) {
       const len = u24(b, i + 1);
       if (b.length - i - 4 < len) break;
-      out.push({ type: b.charCodeAt(i), data: b.slice(i + 4, i + 4 + len) });
+      const m = { type: b.charCodeAt(i), data: b.slice(i + 4, i + 4 + len) };
+      if (m.type === 2) m.sh = tlsServerHello(m.data, recProto);
+      out.push(m);
       i += 4 + len;
     }
   } else if (type === 21) {
@@ -822,7 +925,7 @@ function tlsRecordRead(A, buf, i, frag) {
   if (!TLS_VER.includes(proto)) { A.debug(1, `Unknown TLS Protocol: 0x${proto.toString(16).padStart(4, '0')}`); return { i: j, rec: null, more: false }; }
   if (buf.length < j + len) return { i, rec: null, more: true };
   const mb = (frag || '') + buf.slice(j, j + len + 1); // buffer:sub(j, j + rlength)：多拿了一個位元組
-  const m = tlsMessages(typ, mb);
+  const m = tlsMessages(typ, mb, protoName(proto));
   return { i: j + len, rec: { type: typ, body: m.out, fragment: m.i < mb.length - 1 ? mb.slice(m.i) : null }, more: true };
 }
 /** tls.record_buffer：先湊滿 5 個位元組的標頭，認得內容類型與版本才照長度讀完整個紀錄（receive_bytes） */
@@ -2165,6 +2268,251 @@ const SCRIPTS = {
     },
   },
 };
+// ───────────── ssl-date、tls-alpn、tls-nextprotoneg、sslv2：自己送 ClientHello、只讀第一個紀錄 ─────────────
+/** Lua 5.4 的 tostring(浮點數)：%.14g，看起來像整數的後面加 .0 */
+function luaFloat(x) {
+  if (Number.isNaN(x)) return 'nan';
+  if (!Number.isFinite(x)) return x > 0 ? 'inf' : '-inf';
+  if (x === 0) return Object.is(x, -0) ? '-0.0' : '0.0';
+  const [m, ex] = x.toExponential(13).split('e'), E = Number(ex);
+  let s;
+  if (E < -4 || E >= 14) s = m.replace(/\.?0+$/, '') + 'e' + (E < 0 ? '-' : '+') + String(Math.abs(E)).padStart(2, '0');
+  else s = x.toFixed(13 - E).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  return /^-?\d+$/.test(s) ? s + '.0' : s;
+}
+/** 要先 STARTTLS（sslcert.getPrepareTLSWithoutReconnect）的埠：遊戲裡還沒做 */
+function noStarttls(A, P) {
+  if (!starttls(P)) return false;
+  A.hint(`sslcert：要先 STARTTLS 的埠（${P.number}/${P.protocol}${P.ver.name ? ' ' + P.ver.name : ''}）還沒有做，ssl-date、tls-alpn、tls-nextprotoneg、sslv2 在這個埠沒有結果`);
+  return true;
+}
+/**
+ * tls-alpn 與 tls-nextprotoneg 的 client_hello：new_socket 預設 30 秒連線，連上之後 set_timeout(5000)；送 TLSv1.2 的 ClientHello、
+ * tls.record_buffer 讀第一個紀錄。失敗回 null
+ */
+function* helloFirstRecord(A, extensions) {
+  const { sock: k, err } = yield* A.connect();
+  if (!k) { A.debug(1, `Connection to server failed: ${err}`); return null; }
+  k.tmo = 5000;
+  A.send(k, tlsHello12(A, Math.floor(A.unixNow()), extensions));
+  const b = yield* tlsRecordBuffer(A, k, '', 0);
+  if (!b.ok) { A.debug(1, `Couldn't receive: ${b.err}`); A.close(k); return null; }
+  A.keep(k); // 成功的時候腳本沒有關（垃圾回收才關）
+  return b.buf;
+}
+/** record_read 拿到的第一個紀錄是 handshake、第一個訊息是 server_hello 才回 ServerHello（不然印「Server response was not server_hello」） */
+function firstServerHello(A, buf) {
+  const r = tlsRecordRead(A, buf, 0, null);
+  if (!r.rec) { A.debug(1, 'Unknown response from server'); return null; }
+  // record.body[1] 是 nil 的時候 Lua 會出錯；遊戲裡的伺服器 ServerHello 一定整個放在第一個紀錄裡，碰不到
+  if (r.rec.type === 22 && r.rec.body[0] && r.rec.body[0].type === 2) return r.rec.body[0].sh;
+  A.debug(1, 'Server response was not server_hello');
+  return null;
+}
+/** tls-alpn 一開始問的 31 個（照腳本裡的順序） */
+const ALPN_PROTOS = ['http/0.9', 'http/1.0', 'http/1.1', 'spdy/1', 'spdy/2', 'spdy/3', 'stun.turn', 'stun.nat-discovery', 'h2', 'h2c', 'webrtc', 'c-webrtc', 'ftp', 'imap',
+  'pop3', 'managesieve', 'coap', 'xmpp-client', 'xmpp-server', 'acme-tls/1', 'mqtt', 'dot', 'ntske/1', 'sunrpc', 'h3', 'smb', 'irc', 'nntp', 'nnsp', 'doq', 'grpc-exp'];
+/** sslv2.lua 的 SSL_CIPHERS（3 個位元組的代碼 → 名稱）；SSL_CIPHER_CODES 是反過來的 */
+const SSL2_CIPHERS = [['\x01\x00\x80', 'SSL2_RC4_128_WITH_MD5'], ['\x02\x00\x80', 'SSL2_RC4_128_EXPORT40_WITH_MD5'], ['\x03\x00\x80', 'SSL2_RC2_128_CBC_WITH_MD5'],
+  ['\x04\x00\x80', 'SSL2_RC2_128_CBC_EXPORT40_WITH_MD5'], ['\x05\x00\x80', 'SSL2_IDEA_128_CBC_WITH_MD5'], ['\x06\x00\x40', 'SSL2_DES_64_CBC_WITH_MD5'],
+  ['\x07\x00\xc0', 'SSL2_DES_192_EDE3_CBC_WITH_MD5'], ['\x00\x00\x00', 'SSL2_NULL_WITH_MD5'], ['\x08\x00\x80', 'SSL2_RC4_64_WITH_MD5']];
+const SSL2_CODE = new Map(SSL2_CIPHERS.map(([c, n]) => [n, c])), SSL2_NAME = new Map(SSL2_CIPHERS);
+/** sslv2.lua 的 read_header：最高位元是 1 是 2 個位元組的標頭（長度 15 位元），不然是 3 個位元組（長度 14 位元加一個 padding 長度） */
+function ssl2Header(buf, i) {
+  if (buf.length - i < 2) return { i, h: null };
+  const len = u16(buf, i);
+  if (len & 0x8000) return { i: i + 2, h: { record_length: len & 0x7fff, padding_length: 0 } };
+  if (buf.length - i - 2 < 1) return { i, h: null };
+  return { i: i + 3, h: { record_length: len & 0x3fff, is_escape: !!(len & 0x4000), padding_length: buf.charCodeAt(i + 2) } };
+}
+/**
+ * sslv2.test_sslv2：逾時 get_timeout(host, 10000, 5000)；SSLv2 的 CLIENT-HELLO（版本 2、tableaux.keys(SSL_CIPHER_CODES) 的順序、16 個位元組的 challenge），
+ * record_buffer 照 SSLv2 的標頭讀一個紀錄；SERVER-HELLO 才回加密套件（伺服器沒給的是空陣列）
+ */
+function* testSslv2(A, H) {
+  const tmo = H.toSec == null ? 10000 : Math.min(10000, Math.max(5000, H.toSec * (10000 + 6000) / 7));
+  const { sock: k, err } = yield* A.connect(tmo);
+  if (!k) { A.debug(1, `Can't connect: ${err}`); return null; }
+  const codes = A.pairs(SSL2_CIPHERS.map(([, n]) => n)).map((n) => SSL2_CODE.get(n)).join('');
+  const challenge = A.rbytes(16); // rand.random_string(16)：0 – 255 的位元組
+  const hello = '\x01\x00\x02' + p16(codes.length) + p16(0) + p16(challenge.length) + codes + challenge;
+  A.send(k, p16(hello.length | 0x8000) + hello);
+  let buf = '';
+  const more = function* (n) {
+    let got = '';
+    while (got.length < n) { const x = yield* A.recvBytes(k, n - got.length); if (!x.ok) return false; got += x.data; }
+    buf += got;
+    return true;
+  };
+  let ok = buf.length >= 2 || (yield* more(2));
+  let hd = ok ? ssl2Header(buf, 0) : null;
+  if (ok && !hd.h) ok = false;
+  if (ok && buf.length - hd.i < hd.h.record_length) ok = yield* more(hd.h.record_length - (buf.length - hd.i));
+  A.close(k);
+  if (!ok) return null;
+  // record_read：紀錄不夠長是 nil；SERVER-HELLO（4）才拆加密套件
+  hd = ssl2Header(buf, 0);
+  if (!hd.h || buf.length - hd.i < hd.h.record_length || buf.charCodeAt(hd.i) !== 4) return null;
+  let j = hd.i + 1;
+  const certLen = u16(buf, j + 4), ciphersLen = u16(buf, j + 6);
+  j += 10 + certLen;
+  const out = [];
+  for (const end = j + ciphersLen; j < end; j += 3) { const c = buf.slice(j, j + 3); out.push(SSL2_NAME.get(c) ?? '0x' + toHex(c)); }
+  return out;
+}
+/** datetime.format_time(秒)：「1d02h03m04s」去掉前面的 0；全是 0 是「0s」 */
+function fmtDuration(d) {
+  const sign = d < 0 ? '-' : '';
+  let n = Math.abs(d);
+  const sec = n % 60; n = Math.floor(n / 60);
+  const min = n % 60; n = Math.floor(n / 60);
+  const hr = n % 24; n = Math.floor(n / 24);
+  const s = `${n.toFixed(0)}d${String(hr).padStart(2, '0')}h${String(min).padStart(2, '0')}m${String(Math.round(sec)).padStart(2, '0')}s`;
+  const m = s.match(/[1-9].*/);
+  return sign + (m ? m[0] : '0s');
+}
+/** datetime.format_difftime(os.date("!*t", t2), os.date("!*t", t1))：差一年以上先算整年（「1y…」），符號在最前面 */
+function fmtDifftime(t2, t1) {
+  let d = t2 - t1, sign = '';
+  if (d > 0) sign = '+';
+  else if (d < 0) { sign = '-'; [t2, t1] = [t1, t2]; d = -d; }
+  const a = new Date(t2 * 1000), b = new Date(t1 * 1000);
+  let yeardiff = 0;
+  if (a.getUTCFullYear() > b.getUTCFullYear()) {
+    const shift = (y) => Date.UTC(y, b.getUTCMonth(), b.getUTCDate(), b.getUTCHours(), b.getUTCMinutes(), b.getUTCSeconds()) / 1000;
+    let y = a.getUTCFullYear();
+    d = t2 - shift(y);
+    if (d < 0) { y -= 1; d = t2 - shift(y); }
+    yeardiff = y - b.getUTCFullYear();
+  }
+  const s = fmtDuration(d);
+  return sign + (yeardiff ? `${yeardiff}y` : '') + s;
+}
+/** datetime.format_timestamp(秒, 0)：UTC 的 2026-12-19T10:00:00+00:00 */
+const fmtStamp = (t) => new Date(Math.floor(t) * 1000).toISOString().slice(0, 19) + '+00:00';
+/**
+ * ssl-date 的 get_time_sample：預設的 client_hello（TLSv1.3、空的 key_share），set_timeout(5000) 再連；收完就關。
+ * 伺服器的時間是 ServerHello 亂數的前 4 個位元組；掃描機的時間是收到之後的 os.time()
+ */
+function* sslDateSample(A) {
+  const { sock: k, err } = yield* A.connect(5000);
+  if (!k) { A.debug(1, `Can't connect: ${err}`); return null; }
+  A.send(k, tlsClientHello(A, {}, Math.floor(A.unixNow())));
+  const b = yield* tlsRecordBuffer(A, k, '', 0);
+  if (!b.ok) A.debug(1, `Couldn't receive: ${b.err}`);
+  A.close(k);
+  const stm = Math.floor(A.unixNow());
+  if (!b.ok) return null;
+  const r = tlsRecordRead(A, b.buf, 0, null);
+  if (!r.rec) { A.debug(1, 'Unknown response from server'); return null; }
+  const sh = r.rec.type === 22 ? r.rec.body.find((m) => m.type === 2) : null;
+  if (!sh) { A.debug(1, 'Server response was not server_hello'); return null; }
+  const ttm = sh.sh.time;
+  A.debug(2, `TLS sample: ${fmtStamp(ttm)}`);
+  return { target: ttm, scanner: stm, delta: ttm - stm };
+}
+const TLS_HELLO_SCRIPTS = {
+  // ssl-date：時間差超過 90 分鐘再取一次樣，看伺服器的「時間」有沒有跟著走（往回走或差超過 5 秒是 rejected；沒動是 stagnant，等 1.1 秒再一次）
+  'ssl-date': {
+    *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) || starttls(P); },
+    *action(A, H, P) {
+      if (noStarttls(A, P)) return undefined;
+      let tm = yield* sslDateSample(A);
+      if (!tm) { const s = formatOutput(A.debugging, false, 'Unable to obtain data from the target'); return s == null ? undefined : { str: s }; }
+      if (Math.abs(tm.delta) > 90 * 60) {
+        const ref = tm;
+        const test = function* () {
+          const t = yield* sslDateSample(A);
+          if (!t) return { status: null, t };
+          const tchange = t.target - ref.target, schange = t.scanner - ref.scanner;
+          const status = tchange < 0 || Math.abs(tchange - schange) > 5 ? 'rejected' : tchange === 0 ? 'stagnant' : 'accepted';
+          A.debug(2, `TLS sample verdict: ${status}`);
+          return { status, t };
+        };
+        let v = yield* test();
+        if (v.status === 'stagnant') { yield { op: 'sleep', sec: 1.1 }; v = yield* test(); }
+        if (!v.status) return undefined;
+        if (v.status !== 'accepted') return { tab: new Map(), str: 'TLS randomness does not represent time' };
+        tm = v.t;
+      }
+      // datetime.record_skew：減掉一半的 srtt
+      const srtt = H.h && H.h.to && H.h.to.srtt > 0 ? H.h.to.srtt / 1e6 : 0;
+      const adjusted = (Math.floor(tm.target) - Math.floor(tm.scanner)) - srtt / 2;
+      (H.registry.datetime_skew ||= []).push(adjusted);
+      A.debug(2, `record_skew: ${luaFloat(adjusted)}`);
+      const date = fmtStamp(tm.target);
+      return { tab: new Map([['date', date], ['delta', luaFloat(tm.delta)]]), str: `${date}; ${fmtDifftime(tm.target, tm.scanner)} from scanner time.` };
+    },
+  },
+  // tls-alpn：每次把伺服器挑的那個拿掉再問，問到伺服器不挑為止
+  'tls-alpn': {
+    *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) || starttls(P); },
+    *action(A, H, P) {
+      if (noStarttls(A, P)) return undefined;
+      const protos = [...ALPN_PROTOS], chosen = [], unique = new Set();
+      while (protos.length) {
+        const buf = yield* helloFirstRecord(A, [['application_layer_protocol_negotiation', TLS_EXT_HELPERS.application_layer_protocol_negotiation(protos)]]);
+        if (buf == null) { A.debug(1, `Client hello failed with ${protos.length} protocols`); break; }
+        // check_alpn
+        let result = null;
+        const sh = firstServerHello(A, buf);
+        if (sh) {
+          const ad = sh.extensions ? sh.extensions.application_layer_protocol_negotiation : undefined;
+          if (ad == null) A.debug(1, 'Server did not return TLS ALPN extension.');
+          else {
+            const list = ad.slice(2, 2 + u16(ad, 0)), got = [];
+            for (let i = 0; i < list.length;) { if (i > 0) A.debug(1, 'Server sent multiple protocols but RFC only permits 1'); const n = list.charCodeAt(i); got.push(list.slice(i + 1, i + 1 + n)); i += 1 + n; }
+            if (got.length) result = got;
+            else A.debug(1, 'Server supports TLS ALPN extension, but no protocols were offered.');
+          }
+        }
+        if (!result) { A.debug(1, `None of ${protos.length} protocols chosen`); break; }
+        let stop = false;
+        result.forEach((p, i) => {
+          if (stop) return;
+          if (i > 0) { A.vlog(1, `Server violates RFC: sent additional protocol ${p}`); return; }
+          if (!unique.has(p)) chosen.push(p);
+          unique.add(p);
+          const at = protos.indexOf(p);
+          if (at < 0) { A.debug(1, `Chosen ALPN protocol ${p} was not offered`); stop = true; return; }
+          protos.splice(at, 1);
+        });
+        if (stop) break;
+      }
+      return chosen.length ? { tab: chosen } : undefined;
+    },
+  },
+  // tls-nextprotoneg：送空的 NPN，伺服器回它支援的協定清單
+  'tls-nextprotoneg': {
+    *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) || starttls(P); },
+    *action(A, H, P) {
+      if (noStarttls(A, P)) return undefined;
+      const buf = yield* helloFirstRecord(A, [['next_protocol_negotiation', '']]);
+      if (buf == null) return undefined;
+      const sh = firstServerHello(A, buf);
+      if (!sh) return undefined;
+      const nd = sh.extensions ? sh.extensions.next_protocol_negotiation : undefined;
+      if (nd == null) { A.debug(1, 'Server does not support TLS NPN extension.'); return undefined; }
+      const out = [];
+      for (let i = 0; i < nd.length;) { const n = nd.charCodeAt(i); out.push(nd.slice(i + 1, i + 1 + n)); i += 1 + n; }
+      if (out.length) return { tab: out };
+      A.debug(1, 'Server supports TLS NPN extension, but no protocols were offered.');
+      return { str: '<empty>' };
+    },
+  },
+  // sslv2：伺服器回 SERVER-HELLO 才有輸出（記在 host.registry.sslv2）
+  sslv2: {
+    *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) || starttls(P); },
+    *action(A, H, P) {
+      if (noStarttls(A, P)) return undefined;
+      const ciphers = yield* testSslv2(A, H);
+      if (!ciphers) return undefined;
+      (H.registry.sslv2 ||= {})[`${P.number}${P.protocol}`] = ciphers;
+      return { tab: Object.assign(['SSLv2 supported'], { ciphers: ciphers.length ? ciphers : 'none' }) };
+    },
+  },
+};
+Object.assign(SCRIPTS, TLS_HELLO_SCRIPTS);
 /** 這個模擬照著做的腳本（其他的 portrule 對不到遊戲裡的 TCP 埠） */
 /** 執行緒的種類 → SCRIPTS 裡規則的名稱（portrule 寫成 rule） */
 const RULE_FN = { portrule: 'rule', hostrule: 'hostrule', prerule: 'prerule', postrule: 'postrule' };
@@ -2225,8 +2573,6 @@ const MISSING_PORT = {
   'snmp-win32-services': SNMP, 'snmp-win32-shares': SNMP, 'snmp-win32-software': SNMP, 'snmp-win32-users': SNMP,
   'socks-auth-info': pos([1080, 9050], ['socks', 'socks5', 'tor-socks']), 'socks-open-proxy': pos([1080, 9050], ['socks', 'socks4', 'socks5', 'tor-socks']),
 
-  'ssl-date': (H, P, S) => sslProbe(H, P, S) || starttls(P), sslv2: (H, P, S) => sslProbe(H, P, S) || starttls(P),
-  'tls-alpn': (H, P, S) => sslProbe(H, P, S) || starttls(P), 'tls-nextprotoneg': (H, P, S) => sslProbe(H, P, S) || starttls(P),
   'telnet-ntlm-info': pos([23], ['telnet']), 'ubiquiti-discovery': pos([10001], ['ubiquiti-discovery'], ['udp']), 'upnp-info': pnum([1900], ['udp']),
   'uptime-agent-info': pos([9998], ['uptime-agent']), 'ventrilo-info': vpos([3784], ['ventrilo'], ['tcp', 'udp']), 'vnc-info': pos([5900, 5901, 5902], ['vnc'], ['tcp'], ['open']),
   'wdb-version': vpos([17185], ['wdbrpc'], ['udp']), 'wsdd-discover': pnum([3702], ['udp']),
@@ -2913,6 +3259,8 @@ export function* nseScan(S) {
       setVersion: (state) => setVersion(P.real, P.ver, state),
       // stdnse.debug：[腳本 IP:埠] 訊息（-d2 以上用執行緒的名稱）
       debug: (lv, msg) => { if (S.debugging >= lv) S.out(now, `NSE: [${S.debugging >= 2 ? th.info : th.id}${H ? ' ' + H.ip + (P ? ':' + P.number : '') : ''}] ${msg}`); },
+      // stdnse.verbose：[腳本名稱]，-vv 以上再加 IP:埠
+      vlog: (lv, msg) => { const v = S.verbose + ((owner.sc && owner.sc.named) ? 1 : 0); if (v >= lv) S.out(now, `NSE: [${th.id}${v >= 2 && H ? ' ' + H.ip + (P ? ':' + P.number : '') : ''}] ${msg}`); },
       // stdnse.get_script_args（--script-args）
       arg: (name) => argValue(S.args, name.includes('.') ? name : `${th.id}.${name}`),
       // nmap.registry.args 的一個鍵（不是 get_script_args）
