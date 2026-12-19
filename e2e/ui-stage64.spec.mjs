@@ -3640,7 +3640,9 @@ test('dhcpcd 10.0.6：Ubuntu 24.04 沒有 dhclient；sudo dhcpcd 照模擬時間
   await expect(out(page)).toContainText('sudo apt install isc-dhcp-client');
   await typeCmd(page, 'clear', 'dhcpcd eth0');
   await expect(out(page)).toContainText('main: pidfile_lock: /run/dhcpcd/eth0.pid: No such file or directory');
-  // 一行一行照時間印：DHCP 的租約、路由；RA 還沒來就已經有 IPv4 位址，回到提示字元
+  // 一行一行照時間印：DHCP 的租約、路由；RA 還沒來就已經有 IPv4 位址，回到提示字元。
+  // 模擬時鐘只照 tick 走：真的時間跑得慢的機器上，dhcpcd 可能在檢查「還沒拿到租約」之前就拿到位址了
+  await page.evaluate(() => { window.linkup.paused = true; });
   await typeCmd(page, 'clear', 'sudo dhcpcd eth0');
   await expect(out(page)).toContainText('dhcpcd-10.0.6 starting');
   await expect(out(page)).toContainText('eth0: IAID ');
@@ -3663,6 +3665,7 @@ test('dhcpcd 10.0.6：Ubuntu 24.04 沒有 dhclient；sudo dhcpcd 照模擬時間
   await typeCmd(page, 'clear', 'dhcpcd -k eth0');
   await expect(out(page)).toContainText('kill: Operation not permitted');
   await typeCmd(page, 'clear', 'sudo dhcpcd -k eth0');
+  for (let k = 0; k < 8; k++) await tick(page, 0.25);
   await expect(out(page)).toContainText(/sending signal ALRM to pid \d+/);
   await expect(out(page)).toContainText(/waiting for pid \d+ to exit/);
   await typeCmd(page, 'clear', 'ip -4 -br addr show eth0', 'sudo dhcpcd -x eth0');
@@ -3673,6 +3676,7 @@ test('dhcpcd 10.0.6：Ubuntu 24.04 沒有 dhclient；sudo dhcpcd 照模擬時間
   for (let k = 0; k < 6; k++) await tick(page, 0.25);
   await expect(out(page)).toContainText('eth0: probing address 192.168.50.100/24');
   await page.locator('#panel .term-input').press('Control+c');
+  for (let k = 0; k < 4; k++) await tick(page, 0.25);
   await expect(out(page)).toContainText('received SIGINT, stopping');
   await expect(out(page)).toContainText('eth0: removing interface');
   await expect(out(page)).toContainText('dhcpcd exited');
