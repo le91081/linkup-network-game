@@ -3629,3 +3629,76 @@ test('curl -v 的 subject / issuer 照憑證裡的 DN（公開 CA 的根憑證�
   await expect(out(page)).toContainText('*  subject: CN=www.example.com');
   await expect(out(page)).toContainText('*  issuer: C=US; O=DigiCert Inc; OU=www.digicert.com; CN=DigiCert Global Root G2');
 });
+
+test('dhcpcd 10.0.6：Ubuntu 24.04 沒有 dhclient；sudo dhcpcd 照模擬時間印要位址的過程，拿到位址回到提示字元，-U 看租約、-k 歸還、Ctrl+C 停掉', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  // 沒有裝 isc-dhcp-client：command-not-found 的建議
+  await typeCmd(page, 'dhclient -v eth0');
+  await expect(out(page)).toContainText("Command 'dhclient' not found, but can be installed with:");
+  await expect(out(page)).toContainText('sudo apt install isc-dhcp-client');
+  await typeCmd(page, 'clear', 'dhcpcd eth0');
+  await expect(out(page)).toContainText('main: pidfile_lock: /run/dhcpcd/eth0.pid: No such file or directory');
+  // 一行一行照時間印：DHCP 的租約、路由；RA 還沒來就已經有 IPv4 位址，回到提示字元
+  await typeCmd(page, 'clear', 'sudo dhcpcd eth0');
+  await expect(out(page)).toContainText('dhcpcd-10.0.6 starting');
+  await expect(out(page)).toContainText('eth0: IAID ');
+  await expect(out(page)).not.toContainText('eth0: leased');
+  for (let k = 0; k < 8; k++) await tick(page, 0.25);
+  await expect(out(page)).toContainText('eth0: offered 192.168.50.100 from 192.168.50.1');
+  await expect(out(page)).toContainText('eth0: leased 192.168.50.100 for 86400 seconds');
+  await expect(out(page)).toContainText('eth0: adding default route via 192.168.50.1');
+  await expect(out(page)).toContainText('dhcpcd 留在背景');
+  await typeCmd(page, 'clear', 'echo $?', 'dhcpcd -U eth0');
+  await expect(out(page)).toContainText('reason=BOUND');
+  await expect(out(page)).toContainText('ip_address=192.168.50.100');
+  await expect(out(page)).toContainText('dhcp_lease_time=86400');
+  // RS 四次都沒有回應（這一關沒有 IPv6）：之後的訊息只在 journal
+  await tick(page, 15);
+  await typeCmd(page, 'clear', 'journalctl -t dhcpcd --no-pager');
+  await expect(out(page)).toContainText('eth0: no IPv6 Routers available');
+  await expect(out(page)).toContainText('control command: dhcpcd -U eth0');
+  // -k：送 SIGALRM 給在背景的那一個（要 root），它歸還租約之後結束
+  await typeCmd(page, 'clear', 'dhcpcd -k eth0');
+  await expect(out(page)).toContainText('kill: Operation not permitted');
+  await typeCmd(page, 'clear', 'sudo dhcpcd -k eth0');
+  await expect(out(page)).toContainText(/sending signal ALRM to pid \d+/);
+  await expect(out(page)).toContainText(/waiting for pid \d+ to exit/);
+  await typeCmd(page, 'clear', 'ip -4 -br addr show eth0', 'sudo dhcpcd -x eth0');
+  await expect(out(page)).not.toContainText('192.168.50.100');
+  await expect(out(page)).toContainText('dhcpcd is not running');
+  // 新的位址要先做 ARP 探測；Ctrl+C：dhcpcd 接住 SIGINT，停掉網卡才結束
+  await typeCmd(page, 'clear', 'sudo dhcpcd -4 eth0');
+  for (let k = 0; k < 6; k++) await tick(page, 0.25);
+  await expect(out(page)).toContainText('eth0: probing address 192.168.50.100/24');
+  await page.locator('#panel .term-input').press('Control+c');
+  await expect(out(page)).toContainText('received SIGINT, stopping');
+  await expect(out(page)).toContainText('eth0: removing interface');
+  await expect(out(page)).toContainText('dhcpcd exited');
+  // 接住 SIGINT、自己結束的：結束狀態 1（不是被訊號殺掉的 130）。clear 會把 $? 變成 0，所以直接 echo
+  await typeCmd(page, 'echo $?');
+  await expect(page.locator('#panel .term-out > *').filter({ hasText: /^1$/ })).toHaveCount(1);
+});
+
+test('dhcpcd：只有 IPv6 的網路（RA 的 A 旗標）照樣拿到 SLAAC 位址回到提示字元；-t 5 拿不到位址 timed out', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l51');
+  await pick(page, 'pc1', '終端機');
+  // RS 之前等 0 – 1 秒，路由器 0.5 秒之內回 RA
+  await typeCmd(page, 'sudo dhcpcd eth0');
+  for (let k = 0; k < 8; k++) await tick(page, 0.25);
+  await expect(out(page)).toContainText(/eth0: Router Advertisement from fe80::/);
+  await expect(out(page)).toContainText(/eth0: adding address 2001:db8:10:0:[0-9a-f:]+\/64/);
+  await expect(out(page)).toContainText(/eth0: adding default route via fe80::/);
+  await expect(out(page)).toContainText('dhcpcd 留在背景');
+  // 已經在跑：新的 dhcpcd 只是把指令送過去
+  await typeCmd(page, 'clear', 'sudo dhcpcd eth0');
+  await expect(out(page)).toContainText('sending commands to dhcpcd process');
+  await typeCmd(page, 'clear', 'sudo dhcpcd -x eth0', 'sudo dhcpcd -4 -t 5 eth0');
+  await expect(out(page)).toContainText(/sending signal TERM to pid \d+/);
+  for (let k = 0; k < 24; k++) await tick(page, 0.25);
+  await expect(out(page)).toContainText('timed out');
+  await typeCmd(page, 'echo $?');
+  await expect(page.locator('#panel .term-out > *').filter({ hasText: /^1$/ })).toHaveCount(1);
+});

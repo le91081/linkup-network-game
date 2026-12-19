@@ -80,6 +80,17 @@
 - README 與 docs/ 每一篇對照現在的程式：數字（知識庫 210 則、深入了解 83 則、故障演練 23 種、瀏覽器端測試 990 個、貼回設定驗證 490 台 Cisco 與 32 台 FortiGate、兩百八十多個 `show` 指令、每關的提示與學習卡）、設備型錄與伺服器角色、線材與收發器、快捷鍵；[limits.md](limits.md) 裡寫成「沒有」但已經做了的（萬用字元、`$((…))`、會讀的環境變數、`ls` 的 TZ、`less`、系統檔、`type` / `which`、`df`、IPv6 的 `ssh-copy-id` / `iperf3`、wget、nmap 的真封包、TIME-WAIT、ICMP 的 code、PMTUD、FortiGate 的政策路由與 HA、PDU、EIGRP 的 route-map）；[cli.md](cli.md) 的 MPLS 骨幹、FortiGate 的 HA / SD-WAN / LDAP / 安全設定檔，放錯標題底下的段落搬回去。只改文件，遊戲的行為不動。
 - 對照時查到、你決定先改的四項（2026-12-19）：證照地圖上 DCCOR 的說明照現在的關卡改寫（UCS、Intersight、Fibre Channel、ACI、Nexus Dashboard 都有關卡了，只列還沒有關卡的六條）；主機打 `netstat` 改成提示 `ss`；照 NetworkManager 的原始碼（`ipv6.method auto` 只在 RA 帶 M 或 O 旗標時才啟動 DHCPv6），收不到 RA 的主機不再自己試 DHCPv6、只剩 link-local，第 9 章「位址從哪裡來？」的說明、學習卡、提示與失敗原因跟著改；三個檔案過時的註解。
 
+## 主機的 DHCP 用戶端改成 dhcpcd（2026-12-19）
+
+照 Ubuntu 24.04：Desktop 的套件清單沒有 isc-dhcp-client（在 universe，ISC 2022 年停止維護），預設裝的是 dhcpcd-base 10.0.6。照你的決定（「照 Ubuntu 24.04」那一個選項）改成：
+
+- (h1) `dhclient` 沒有裝：照 command-not-found 建議 `sudo apt install isc-dhcp-client`（`sudo dhclient` 是 `sudo: dhclient: command not found`），說明改用 `sudo dhcpcd -n eth0` 或 `nmcli connection up`；`ipconfig /renew` 的提示、`help`、`type` / `which`、知識庫與路由器 `debug ip dhcp server packet` 的說明都改成 dhcpcd
+- (h2) 選項與控制（ui/term-dhcpcd.js）：if-options.c 的短選項與長選項，getopt_long 的錯誤訊息照 glibc（只寫開頭的長選項、ambiguous）、usage 與 `--version` 照原始碼；pidfile（`/run/dhcpcd/eth0.pid`、`-4` 是 `eth0-4.pid`、manager 是 `/run/dhcpcd/pid`）與控制 socket：已經在跑時 `sending commands to dhcpcd process`，`-n` / `-N` / `-k` / `-x` 送 HUP / USR1 / ALRM / TERM（`sending signal … to pid …`、`waiting for pid … to exit`），沒有 root 是 `kill: Operation not permitted`，沒在跑是 `dhcpcd is not running`；沒有 root 啟動時 mkdir / pidfile_lock 的錯誤；`-P` 印 pidfile 的位置；`-U` 照 script.c 的 script_dump 印租約的變數（照選項的編號，沒有選項 28 時自己算 broadcast_address）
+- (h3) 要位址的過程照模擬時間一行一行印，訊息也寫進 journal（`journalctl -t dhcpcd`，背景的 dhcpcd 之後才寫的到了那一刻才看得到）：DUID-LLT、IAID；DHCP 的 0 – 1 秒延遲、`offered … from …`、ARP 探測（網卡上已經有那個位址時照 dhcp_arp_address 不探測）、`leased … for … seconds`、路由；DHCP 沒有回應 5 秒之後 IPv4LL；RS 每 4 秒一次、四次之後 `no IPv6 Routers available`；RA、SLAAC 的位址與路由，M / O 旗標的 DHCPv6（ADV、REPLY6、renew / rebind / expire、refresh）；拿到第一個能用的位址就回到提示字元（WAITIP，`--waitip=4/6`），`-t` 秒數到了 `timed out`；沒接線 `waiting for carrier`；Ctrl+C 時 dhcpcd 接住 SIGINT，停掉網卡才結束（`$?` 是 1）；`-k` 只歸還指定的網卡（engine 的 dhcpRelease 多一個參數）
+- (h4) 單元測試、瀏覽器端測試；features.md、status.md、cli.md 與 limits.md（和 NetworkManager 共用同一份租約、沒有模擬的部分）
+- 做的時候順手修正：nmap `-O` 的單元測試大約 5% 的時候失敗（ISN 是亂數，有時只符合 Linux 5.0 - 5.5、兩個都符合、或五次都沒有完全符合，真的 nmap 也會這樣），這一段測試改用固定的亂數種子，每次跑的結果都一樣；遊戲的行為沒變
+- 做的時候查到、寫進 PLAN 等你決定的三項：歸還之後 NetworkManager 不會再要位址（`nmcli connection up`、重新接線、重新開機都一樣）；dhcpcd 第二次執行先試存起來的舊租約；完整的瀏覽器端測試裡自由模式的那一個有一次重跑才過（關卡名稱沒存到）
+
 ## 第 64 階段：主機的 lsof 與 nmap（還在做）
 
 做好的步驟寫在這裡（編號和 PLAN 一樣）；還沒做的 (f4b) – (g) 與收尾在 [PLAN.md](../PLAN.md)。每一步都有單元測試；瀏覽器端測試、[features.md](features.md) 與 [limits.md](limits.md) 的說明留到收尾一起補。

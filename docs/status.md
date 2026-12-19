@@ -9,7 +9,7 @@
 | 項目 | 現況 |
 | --- | --- |
 | 內容 | 22 章 231 關、知識庫 210 則（12 類）、題庫 297 題、證照對照表 7 種 |
-| 測試 | 引擎測試、ESLint、990 個瀏覽器端測試全部通過 |
+| 測試 | 引擎測試、ESLint、994 個瀏覽器端測試全部通過 |
 
 ## 這份文件的寫法
 
@@ -118,7 +118,7 @@
 | --- | --- | --- |
 | DHCP 伺服器 | 位址池、排除位址、閘道、DNS、保留位址（依 MAC） | 1-3、8-4 |
 | DHCP 四步驟與 Relay | Discover → Offer → Request → Ack 的動畫，經由 Relay 會顯示轉送 | 1-3、8-4 |
-| DHCP 租約 | 租約長度、過半續約、`sudo dhclient -r` / `sudo dhclient -v`、到期、伺服器失聯時沿用舊租約 | 1-3、10-1 |
+| DHCP 租約 | 租約長度、過半續約、`sudo dhcpcd -k eth0` / `sudo dhcpcd -n eth0`（Ubuntu 24.04 沒有 `dhclient`）、到期、伺服器失聯時沿用舊租約 | 1-3、10-1 |
 | 衝突偵測 | 伺服器發放前先 ping；IP 位址衝突會標示出來 | 10-1 |
 | APIPA | 拿不到租約時退回 169.254.x.x | 1-3 |
 | DNS 查詢 | 自己架的 DNS 伺服器（A / CNAME / MX / PTR、每筆的 TTL）、用戶端依 TTL 快取（`resolvectl show-cache` / `flush-caches`）、`nslookup` 直接問伺服器不看快取、`-type=mx` 與反查、家用路由器的 DNS 代理；AAAA、轉送器、遞迴查詢 | 3-7、9-7、10-8 |
@@ -314,7 +314,7 @@
 | 設定可以整份貼回 | 測試對 490 台 Cisco 設備、32 台 FortiGate 逐一驗證（每一關解答裡的每一台） | — |
 | running / startup-config | `write memory`、`reload`、未存檔的提示、斷電後回到上一次存檔 | 11-1 |
 | FortiOS CLI | `config` / `edit` / `set` / `next` / `end`、`show`、`get`、`diagnose`、`execute ping` | — |
-| 主機終端機 | Linux 的 bash：`ip addr / route / neigh / -s link / maddr`、`ethtool`、`nmcli`、`dhclient`、`ping`、`traceroute`、`nslookup` / `dig` / `host`、`resolvectl`、`curl`、`nc`、`timedatectl`、`update-ca-certificates`、`iperf3`；Windows 的指令會提示 Linux 上對應的寫法；`ping` 一秒一個、一直送到 Ctrl+C（`-c`、`-i`、`-w`），每個封包用當下的網路真的走一次、最後印統計；`snmpget` / `snmpwalk` / `snmpset`；`sudo ip link set dev eth0 address <MAC>`、`ethtool -P`；`traceroute` 送真的探測封包（預設 UDP、`-I` ICMP Echo、`sudo traceroute -T -p <埠>` TCP SYN，`-n` / `-q` / `-m` / `-f`），`ping -t <TTL>` | 11-16 |
+| 主機終端機 | Linux 的 bash：`ip addr / route / neigh / -s link / maddr`、`ethtool`、`nmcli`、`dhcpcd`（照 10.0.6 的原始碼：選項與錯誤、pidfile 與控制 socket、DHCP、IPv4LL、RA、DHCPv6 的過程與時間、`-U`）、`ping`、`traceroute`、`nslookup` / `dig` / `host`、`resolvectl`、`curl`、`nc`、`timedatectl`、`update-ca-certificates`、`iperf3`；Windows 的指令會提示 Linux 上對應的寫法；`ping` 一秒一個、一直送到 Ctrl+C（`-c`、`-i`、`-w`），每個封包用當下的網路真的走一次、最後印統計；`snmpget` / `snmpwalk` / `snmpset`；`sudo ip link set dev eth0 address <MAC>`、`ethtool -P`；`traceroute` 送真的探測封包（預設 UDP、`-I` ICMP Echo、`sudo traceroute -T -p <埠>` TCP SYN，`-n` / `-q` / `-m` / `-f`），`ping -t <TTL>` | 11-16 |
 | 封包追蹤 | 每一段的 MAC、IP、TTL、埠號、TCP 旗標都可以打開看 | 18-1 |
 | 封包擷取 | 主機上的 Wireshark：顯示篩選、逐層標頭；FortiGate 的 `diagnose sniffer packet`；匯出 .pcap（真正的封包位元組與檢查碼，用 Wireshark 打得開）；IOS XE 的 Embedded Packet Capture（`monitor capture <名稱> interface … both \| in \| out`、`match any \| ipv4 [protocol] <來源> <目的>`、`start` / `stop`、`show monitor capture [<名稱>] [buffer brief \| detailed]`、`export flash:<檔名>.pcap` 再 `copy` 到 TFTP 伺服器，伺服器的檔案分頁可以下載）；背景的控制訊框也擷取得到（同一個 VLAN 的 OSPF / EIGRP / RIP / HSRP / VRRP / GLBP / PIM 的 Hello 與 IGMP，線上的 LACP、UDLD、VTP，依模式的設定 BPDU / RST BPDU / MST BPDU），依時間排序，匯出的位元組帶著驗證與計時器的欄位；IPv6 的封包（ICMPv6 Echo、NS / NA、定期的 Router Advertisement、TCP / UDP），篩選 `ipv6`、`icmpv6`、`ipv6.addr`，追蹤紀錄的「封包檢視」也有 IPv6 的標頭；來源分段的 IPv6 封包是好幾片（Fragment 標頭，`ipv6.fraghdr`，pcap 可以重組）、Packet Too Big（`icmpv6.type == 2`）、TCP 的 MSS 與資料區段；traceroute 的探測封包與每一站回的 Time Exceeded、目的地回的 Port Unreachable（`icmp.type == 11`、`ip.ttl == 1`、`udp.dstport == 33434`、`ipv6.hlim == 1`）；TCP 的旗標（`tcp.flags.reset == 1`、`tcp.flags.syn == 1`、`tcp.flags.fin == 1`…），連線結束的 FIN 也擷取得到 | 6-9、19-7 |
 | FortiGate 的 debug flow | `diagnose debug flow`：收到封包、找路由、符合哪一條政策、SNAT / DNAT、進 VPN、沒有符合的連線 | — |
@@ -418,7 +418,7 @@
 | --- | --- | --- |
 | 引擎測試 | 關卡重播、負面案例、故障情境、CLI 來回驗證、時鐘、頻寬、資料檢查 | — |
 | 建置 | `vite build` | — |
-| 瀏覽器端測試 | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 990 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 990 個約 14 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
+| 瀏覽器端測試 | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 994 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 994 個約 15 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
 | 靜態檢查 | ESLint 9（`npm run lint`）：`eslint.config.js` 用 recommended 的規則，瀏覽器、Node、Service Worker 各自的全域變數；沒用到的參數不算（面板函式的介面一致），中文的全形空白與比對命令列輸出的多個空白是故意的。第一次跑抓到的真正問題：Linux 終端機的 `sudo ip link set … mtu` 與 `sudo ip route flush cache` 用到另一個函式裡的 `sudo`（一執行就 ReferenceError）、`show cdp neighbors` 定義了兩次（前面那個舊的從來沒有用到）、return 之後到不了的程式、六十幾個沒用到的 import 與變數，都已經修好 | — |
 | 模組拆分 | `sim.js` 原本 3200 行，依層級拆成 `engine/sim/` 底下的模組（拆開時 12 個：core、phys、l2、wifi、l3、tunnels、auth、forward、transact、resolve、objectives、bandwidth；後來多了 gre、mcast，現在 14 個）；`sim.js` 只留重新計算與模擬時鐘（現在約 370 行），拆開時匯出和之前一模一樣的 71 個公開名稱，其他程式不用改 | — |
 | 打包體積 | 分成 three.js、引擎、題庫與知識庫、介面幾個檔案，nmap 的 OS 資料庫用到 `-O` 才載入，關卡一章一個分塊（見「延遲載入」）；改關卡時不用重新下載 three.js 與引擎 | — |

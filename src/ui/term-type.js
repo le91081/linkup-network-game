@@ -25,7 +25,7 @@ const TABLE = [
   ['b', W('ping ping6 tracepath tracepath6 traceroute traceroute6 mtr dig nslookup delv host curl wget ssh scp sftp ssh-keygen ssh-copy-id nc netcat ncat telnet ftp tftp')],
   ['b', W('nmcli iperf iperf3 snmpget snmpset snmpwalk systemctl resolvectl systemd-resolve timedatectl certbot')],
   ['bs', ['ip']],
-  ['s', W('ethtool dhclient sysctl iw update-ca-certificates nfsstat rndc')],
+  ['s', W('ethtool dhcpcd sysctl iw update-ca-certificates nfsstat rndc')],
   // nfs-common 2.6.4（/usr/sbin/showmount）與 rpcbind 1.2.6（/usr/sbin/rpcinfo，/usr/bin/rpcinfo 是連過去的）：NFS 的伺服器與用戶端才有
   ['s', ['showmount'], 'rpc'], ['bs', ['rpcinfo'], 'rpc'],
   // nftables 1.0.9-1build1

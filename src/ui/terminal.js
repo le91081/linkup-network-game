@@ -1,7 +1,7 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
-import { fmtIp, parseIp, maskOf, parseMask, sameNet } from '../engine/ip.js';
-import { transact, resolveName, resolveAll, eaiAgain, hasGlobal6, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR, httpExchange } from '../engine/sim.js';
+import { fmtIp, parseIp, maskOf, parseMask, sameNet, netOf } from '../engine/ip.js';
+import { transact, resolveName, resolveAll, eaiAgain, hasGlobal6, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, leaseLen, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR, httpExchange } from '../engine/sim.js';
 import { traceroute, unrWhy, ADMIN_UNR } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingExit, pingOver } from '../engine/pingjob.js';
 import { PING_VERSION, parsePing } from './term-ping.js';
@@ -35,7 +35,8 @@ import { nmapRun } from './term-nmap.js';
 import { RPC_CMDS, RPC_HELP, rpcInstalled, rpcPkg, rpcinfoRun, showmountRun } from './term-rpc.js';
 import { procFiles, nodeOf, mountsOf } from '../engine/procfd.js';
 import { homeFiles } from '../engine/hostxfer.js';
-import { allocPid, daemonsOf, hostProcs, loginOf } from '../engine/procs.js';
+import { allocPid, bootOf, daemonsOf, hostProcs, loginOf } from '../engine/procs.js';
+import { DHCPCD_USAGE, DHCPCD_VERSION, dhcpcdParse, dhcpcdPlan, dhcpcdWhen, dhcpcdDump, duidLlt, keyOf, pidPath, v6Facts } from './term-dhcpcd.js';
 import { loadAvg, loadText, meminfoLines, memInfo, procTable } from '../engine/proctab.js';
 import { psCmd } from './term-ps.js';
 import { PROCPS_PROGS, procpsRun } from './term-procps.js';
@@ -48,7 +49,7 @@ import { bootsOf } from '../engine/journal.js';
 import { bootIdOf, dmiOf, machineIdOf, uuidDashed } from '../engine/dmi.js';
 import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
-import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu } from '../engine/sim6.js';
+import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu, DHCP6_PREF, DHCP6_VALID } from '../engine/sim6.js';
 import { parseIp6, fmtIp6, net6 } from '../engine/ip6.js';
 import { iperfReport, IPERF_PORT, IPERF_MAX_TIME } from '../engine/iperf.js';
 import { rttSamples } from '../engine/latency.js';
@@ -87,7 +88,7 @@ import { ipMtu, jumboCapable } from '../engine/mtu.js';
 // ── 電腦與伺服器都是 Linux（終端機是 bash）──
 // Windows 的指令打進來：照 bash 的說法「command not found」，再告訴使用者 Linux 上對應的是什麼
 const WIN_CMD = {
-  ipconfig: 'ip addr 看位址與 MAC、ip route 看閘道、resolvectl status 看 DNS，或 nmcli device show 一次看完（/renew → sudo dhclient -v eth0；/displaydns → resolvectl show-cache；/flushdns → resolvectl flush-caches）',
+  ipconfig: 'ip addr 看位址與 MAC、ip route 看閘道、resolvectl status 看 DNS，或 nmcli device show 一次看完（/renew → sudo dhcpcd -n eth0；/release → sudo dhcpcd -k eth0；/displaydns → resolvectl show-cache；/flushdns → resolvectl flush-caches）',
   tracert: 'traceroute <IP 或網域>',
   pathping: 'mtr -r <IP 或網域>（traceroute 加 ping，每一站的掉包率與時間）',
   netsh: 'ip link（MTU）、ip route get <位址>（實際走哪一條）、ip maddr（加入的群播群組）',
@@ -115,7 +116,7 @@ const HELP = [
   '  ethtool eth0            速率、雙工、有沒有連線（ethtool -S eth0 看錯誤的計數器）',
   '  nmcli device show       每張網卡的位址、閘道、DNS、DHCP 伺服器與租約一次看完',
   '  nmcli connection show [eth0]   連線設定；sudo nmcli connection modify eth0 ipv4.method manual ipv4.addresses <IP/長度> ipv4.gateway <閘道> → sudo nmcli connection up eth0',
-  '  sudo dhclient -v eth0   重新向 DHCP 伺服器要一次 IP（看得到 DORA 四個步驟）；sudo dhclient -r eth0 歸還；加 -6 是 DHCPv6',
+  '  sudo dhcpcd -n eth0     重新向 DHCP 伺服器要一次位址（dhcpcd 10.0.6：soliciting → offered → leased，IPv6 的 RA 與 DHCPv6 也一起）；-k 歸還、-x 停掉、-4 / -6 只做一種、dhcpcd -U eth0 看租約',
   '  ping <IP 或網域>        測試連線（會在場景中播放封包動畫）。一秒送一個，一直送到按 Ctrl+C；-c 次數、-i 間隔、-w 幾秒後結束、-4 / -6',
   '  ping -M do -s 1472 <IP> 送 1472 位元組的資料、設 DF 不可分段：找出路徑上的 MTU（1472 + 28 = 1500；Jumbo Frame 是 8972）',
   '  traceroute <IP 或網域>  顯示封包經過的每一台路由器',
@@ -320,11 +321,13 @@ export function buildTerminal(ctx, body) {
     draw(); // 指令還在跑：提示字元收起來，輸入框提示 Ctrl+C
     return waiting;
   };
-  /** 照模擬時鐘等 secs 秒（coreutils 的 sleep、wget 再試之前的等待）：時間暫停的時候不會往下數，inf 一直等；Ctrl+C 中斷回傳 { aborted: true } */
-  const sleepSim = (secs) => {
+  /** 照模擬時鐘等 secs 秒（coreutils 的 sleep、wget 再試之前的等待）：時間暫停的時候不會往下數，inf 一直等；Ctrl+C 中斷回傳 { aborted: true }。onAbort：接在 ^C 後面印的 [{ t, c }]；abortExit：自己接住 SIGINT 的程式結束的狀態 */
+  const sleepSim = (secs, onAbort, abortExit) => {
     if (!(secs > 0)) return Promise.resolve({});
     return new Promise((done) => {
       const job = connStart(st(), dev.id, { at: [], giveUp: secs, first: {}, hangs: () => true, run: () => ({}) });
+      if (onAbort) job.onAbort = onAbort;
+      if (abortExit != null) job.abortExit = abortExit;
       job.finish = (w) => { dev = st().devices[dev.id] || dev; done({ aborted: !!w.aborted }); };
       (app.jobs ||= {})[dev.id] = job;
       draw(); // 指令還在跑：提示字元收起來，輸入框提示 Ctrl+C
@@ -1578,7 +1581,14 @@ export function buildTerminal(ctx, body) {
     else if (c === 'ethtool') ethtool(args, sudo);
     else if (c === 'tcpdump') tcpdumpCmd(sudo, line, envOf(bashOf(), pwd(), cmdEnv), (pipeOf(app, dev.id) || {}).capturing);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
-    else if (c === 'dhclient') dhclient(args, sudo, line);
+    else if (c === 'dhcpcd' || c === '/usr/sbin/dhcpcd' || c === '/sbin/dhcpcd') { if ((await dhcpcdCmd(sudo, line)) === 'aborted') return stop(); }
+    else if (c === 'dhclient') {
+      // Ubuntu 24.04 沒有裝 ISC 的 dhclient（isc-dhcp-client 在 universe，ISC 2022 年停止維護）；預設裝的 DHCP 用戶端是 dhcpcd-base 10.0.6。
+      // sudo 不會跑 command-not-found，只說找不到
+      if (sudo) { print('sudo: dhclient: command not found', 'bad stderr'); setCode(1); }
+      else { print("Command 'dhclient' not found, but can be installed with:", 'warn'); print('sudo apt install isc-dhcp-client', 'warn'); setCode(127); }
+      print('  ↳ Ubuntu 24.04 預設沒有裝 ISC 的 dhclient（已經停止維護），裝的是 dhcpcd：重新要位址用 sudo dhcpcd -n eth0（-k 歸還），或 sudo nmcli connection up eth0', 'hint');
+    }
     else if (c === 'update-ca-certificates' || (c === 'cp' && /corp-root-ca|ca-certificates/.test(line)) || (c === 'ls' && /ca-certificates|\/etc\/ssl\/certs/.test(line))) caCmd(c, args, sudo);
     else if (c === 'cat' && args.length === 1 && SYS_FILE.test(args[0]) && !/shadow$/.test(args[0])) sysFile(args[0]);
     else if (['cat', 'head', 'tail', 'less', 'more'].includes(c) && sysOnly(args)) {
@@ -3094,47 +3104,203 @@ export function buildTerminal(ctx, body) {
     } else print('用法：resolvectl status | query <網域> | show-cache | flush-caches', 'warn');
   }
 
-  /** dhclient：向 DHCP 伺服器要位址（-v 看得到 DORA）、-r 歸還、-6 是 DHCPv6 */
-  function dhclient(args, sudo, line) {
-    const rel = args.includes('-r'), six = args.includes('-6'), verbose = args.some((a) => /^-[a-z0-9]*v/.test(a));
-    const name = args.find((a) => !a.startsWith('-')), i = name ? ifOf(name) : dev.ifaces.find((x) => x.mode === 'dhcp') || dev.ifaces[0];
-    if (!i) { print(`Cannot find device "${name || ''}"`, 'bad'); return; }
-    if (!sudo) { needRoot('向 DHCP 要位址會改網卡的設定，'); return; }
-    if (six) {
-      // DHCPv6 沒有 DORA：stateful 是 Solicit / Advertise / Request / Reply，stateless 只有 Information-Request / Reply
-      const tr = dhcp6Trace(st(), dev.id);
-      app.showTrace(`${dev.name}> ${line}`, tr.log, tr.hops, { ok: tr.ok, reason: tr.reason, failDev: dev.id });
-      if (verbose && tr.ok) { print(`XMT: Solicit on ${i.id}, interval 1010ms.`, 'pre'); print(`RCV: Reply message on ${i.id}.`, 'ok'); }
-      if (!tr.ok) { print('No DHCPv6 servers responded.', 'bad'); print('  ↳ ' + tr.reason, 'hint'); }
+  /**
+   * dhcpcd 10.0.6（ui/term-dhcpcd.js）：Ubuntu 24.04 手動向 DHCP、RA、DHCPv6 要位址的程式。
+   * 先照 pidfile 送訊號（-n / -N / -k / -x），再找控制 socket，都沒有才自己開始（root 才行）；
+   * 要到第一個能用的位址才回到提示字元，之後背景的 manager 寫的只進 journal（state.dyn.dhcpcd[設備] 記著還在跑的）
+   */
+  async function dhcpcdCmd(sudo, line) {
+    const words = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+    const out = (l) => print(l, 'pre stdout');
+    const say = (m, p = 6) => print(m, p <= 3 ? 'bad stderr' : p === 4 ? 'warn stderr' : 'pre stderr');
+    // --help / --version 只看第一個參數（main 的最前面）
+    if (words[0] === '--help') { DHCPCD_USAGE.forEach(out); setCode(0); return; }
+    if (words[0] === '--version') { DHCPCD_VERSION.forEach(out); setCode(0); return; }
+    const r = dhcpcdParse(words), o = r.o;
+    if (r.err || r.bad) { if (r.err) print(r.err, 'bad stderr'); else say(r.bad, 3); DHCPCD_USAGE.forEach(out); setCode(1); return; }
+    const t0 = st().clock || 0;
+    // 每次都從 st() 拿（存檔、復原之後狀態的物件會換掉）
+    const B = () => ((st().dyn.dhcpcd ||= {})[dev.id] ||= {});
+    // /run 是 tmpfs：重新開機之後沒有在跑的 dhcpcd，/run/dhcpcd 也不見了（/var/lib/dhcpcd 的 DUID 還在）
+    const boot = bootOf(st(), dev.id);
+    if (B().boot !== boot) Object.assign(B(), { boot, run: false, d: {} });
+    const R = () => B().d, key = keyOf(o, r.ifs), manager = r.ifs.length !== 1;
+    if (o.pidfile) { out(pidPath(key)); setCode(0); return; }
+    if (o.test) { print('  ↳ 模擬沒有做 -T（測試模式：要一次位址、把變數交給 hook，不改網卡）', 'hint'); setCode(1); return; }
+    const J = (pid, m, p = 6, t) => jrAdd(st(), dev.id, { k: 'msg', id: 'dhcpcd', pid, comm: 'dhcpcd', exe: '/usr/sbin/dhcpcd', unit: 'session-1.scope', p, tr: 'syslog', m, ...(t != null ? { t } : {}) });
+    const nameOf = (i) => i.id;
+    const v4Of = (i) => {
+      const rt = i.rt || {}, L = st().dyn.lease[dev.id + '/' + i.id];
+      return rt.src === 'dhcp' ? { ip: rt.ip, bits: rt.bits, gw: rt.gw, dns: rt.dns || [], srv: dhcpServerIp(rt) ?? rt.gw ?? 0, len: L && L.key ? leaseLen(st(), L.key) : Math.max(1, Math.round((rt.exp || 0) - (st().clock || 0))) } : null;
+    };
+    // 已經排進 journal、還沒發生的那幾行（dhcpcd 結束了就不會發生）
+    const dropLater = (pid) => { const L = jrEvents(st(), dev.id), now = st().clock || 0; for (let k = L.length - 1; k >= 0; k--) if (L[k].k === 'msg' && L[k].id === 'dhcpcd' && L[k].pid === pid && L[k].t > now) L.splice(k, 1); };
+    /** 停掉某幾張網卡（stop_interface：removing interface；-k 再加上歸還租約、刪掉 dhcpcd 加的路由）。回傳還剩幾張 */
+    const drop = (rec, names, release) => {
+      let t = (st().clock || 0) + 0.001;
+      const rel = [];
+      for (const n of names) {
+        J(rec.pid, `${n}: removing interface`, 6, t);
+        const l = rec.lease[n], ll = rec.ll[n];
+        if (release && l) {
+          J(rec.pid, `${n}: releasing lease of ${fmtIp(l.ip)}`, 6, t);
+          J(rec.pid, `${n}: deleting route to ${fmtIp(netOf(l.ip, l.bits))}/${l.bits}`, 6, t);
+          if (l.gw != null && !rec.nogw) J(rec.pid, `${n}: deleting default route via ${fmtIp(l.gw)}`, 6, t);
+          rel.push(n);
+        }
+        if (release && ll != null) { J(rec.pid, `${n}: deleting route to 169.254.0.0/16`, 6, t); if (!rec.nogw) J(rec.pid, `${n}: deleting default route`, 6, t); }
+        t += 0.001;
+        rec.ifs = rec.ifs.filter((x) => x !== n);
+        delete rec.lease[n]; delete rec.ll[n];
+      }
+      if (rel.length) { dhcpRelease(st(), dev.id, rel); ctx.commit(false); dev = st().devices[dev.id] || dev; }
+      return rec.ifs.length;
+    };
+    const exitRec = (k, rec, t) => { J(rec.pid, 'dhcpcd exited', 6, t ?? (st().clock || 0) + 0.004); delete R()[k]; };
+    /** 重新要一次（-n：INIT-REBOOT 的 rebinding lease of；-N：續約，訊息都是 debug） */
+    const again = (rec, names, how) => {
+      dhcpRenew(st(), dev.id); ctx.commit(false); dev = st().devices[dev.id] || dev;
+      const t = (st().clock || 0) + 0.001;
+      for (const n of names) {
+        const i = ifOf(n), old = rec.lease[n];
+        if (!i || !old) continue;
+        if (how === 'HUP') J(rec.pid, `${n}: rebinding lease of ${fmtIp(old.ip)}`, 6, t);
+        const v = v4Of(i);
+        if (!v) continue;
+        if (how === 'HUP' || v.ip !== old.ip) J(rec.pid, `${n}: leased ${fmtIp(v.ip)} for ${v.len} seconds`, 6, t + 0.011);
+        rec.lease[n] = { ...v, reason: how === 'HUP' ? 'REBOOT' : 'RENEW' };
+      }
+    };
+
+    // ── 1. 照 pidfile 送訊號：kill 失敗（一般帳號送給 root 的程式）是 kill: Operation not permitted ──
+    if (o.sig && R()[key]) {
+      const rec = R()[key];
+      if (!o.quiet) say(`sending signal ${o.sig} to pid ${rec.pid}`);
+      if (!sudo) { say('kill: Operation not permitted', 3); print('  ↳ 送訊號給 root 跑的 dhcpcd 要 root 權限：前面加 sudo', 'hint'); setCode(1); return; }
+      const t = (st().clock || 0) + 0.001;
+      if (o.sig === 'HUP') { J(rec.pid, 'received SIGHUP, rebinding', 6, t); again(rec, rec.ifs, 'HUP'); setCode(0); return; }
+      if (o.sig === 'USR1') { J(rec.pid, 'received SIGUSR1, renewing', 6, t); again(rec, rec.ifs, 'USR1'); setCode(0); return; }
+      dropLater(rec.pid);
+      J(rec.pid, o.sig === 'ALRM' ? 'received SIGALRM, releasing' : 'received SIGTERM, stopping', 6, t);
+      drop(rec, [...rec.ifs], o.sig === 'ALRM');
+      exitRec(key, rec);
+      // 每 100 毫秒看一次 pidfile 還在不在
+      if (!o.quiet) say(`waiting for pid ${rec.pid} to exit`);
+      if ((await sleepSim(0.1)).aborted) return 'aborted';
+      setCode(0);
       return;
     }
-    const mac = String((i.rt && i.rt.mac) || '').toLowerCase();
-    const head = () => { print('Internet Systems Consortium DHCP Client 4.4.3-P1', 'pre'); print(`Listening on LPF/${i.id}/${mac}`, 'pre'); print(`Sending on   LPF/${i.id}/${mac}`, 'pre'); print('Sending on   Socket/fallback', 'pre'); };
-    if (rel) {
-      const old = i.rt && i.rt.src === 'dhcp' ? i.rt.ip : null, srv = dhcpServerIp(i.rt);
-      dhcpRelease(st(), dev.id);
-      ctx.commit(false);
-      if (verbose) { head(); if (old != null) print(`DHCPRELEASE of ${fmtIp(old)} on ${i.id} to ${srv != null ? fmtIp(srv) : '255.255.255.255'} port 67`, 'pre'); }
+
+    // ── 2. 控制 socket：先試這張網卡（含 -4 / -6）、再試不分 IPv4 / IPv6 的、最後試 manager 的；-U 用 0666 的 unpriv socket ──
+    const socks = manager ? [''] : [key, r.ifs[0], ''];
+    const ck = socks.find((k) => R()[k]);
+    if (ck != null && (sudo || o.dump)) {
+      const rec = R()[ck];
+      J(rec.pid, `control command: ${['dhcpcd', ...words].join(' ')}`);
+      if (o.dump) {
+        const names = r.ifs.length ? r.ifs : rec.ifs;
+        for (const n of names) { const l = rec.lease[n]; if (l && !o.v6only) dhcpcdDump({ ...l, iface: n }).forEach(out); }
+        if (rec.v6dhcp && !o.v4only) print('  ↳ DHCPv6 的租約（protocol=dhcp6 那一段）沒有模擬', 'hint');
+        setCode(0);
+        return;
+      }
+      if (!o.quiet) say('sending commands to dhcpcd process');
+      const names = (r.ifs.length ? r.ifs : [...rec.ifs]).filter((n) => rec.ifs.includes(n));
+      // 只管一張網卡的 dhcpcd 停掉那張就結束了（stop_interface 的 eloop_exit）；manager 繼續管別張
+      if (o.sig === 'ALRM' || o.sig === 'TERM') { if (ck) dropLater(rec.pid); drop(rec, names, o.sig === 'ALRM'); if (ck) exitRec(ck, rec); }
+      else if (o.sig === 'HUP' || o.sig === 'USR1') again(rec, names, o.sig);
+      setCode(0);
       return;
     }
-    dhcpRenew(st(), dev.id);
-    ctx.commit(false);
-    const tr = dhcpTrace(st(), dev.id);
-    app.showTrace(`${dev.name}> ${line}`, tr.log, tr.hops, { ok: tr.ok, reason: tr.reason, failDev: dev.id });
-    const rt = i.rt || {}, ip = rt.ip != null ? fmtIp(rt.ip) : '', srv = dhcpServerIp(rt);
-    if (verbose) { head(); print(`DHCPDISCOVER on ${i.id} to 255.255.255.255 port 67 interval 3`, 'pre'); }
-    if (tr.ok && rt.src === 'dhcp') {
-      if (!verbose) return;
-      const from = srv != null ? fmtIp(srv) : '?';
-      print(`DHCPOFFER of ${ip} from ${from}`, 'pre');
-      print(`DHCPREQUEST for ${ip} on ${i.id} to 255.255.255.255 port 67`, 'pre');
-      print(`DHCPACK of ${ip} from ${from}`, 'pre');
-      print(`bound to ${ip} -- renewal in ${Math.max(1, Math.round((rt.exp - st().clock) / 2))} seconds.`, 'ok');
-    } else {
-      print('No DHCPOFFERS received.', 'bad');
-      print('No working leases in persistent database - sleeping.', 'bad');
-      print('  ↳ ' + (tr.reason || rt.note || 'DHCP 伺服器沒有回應'), 'hint');
+    // 打不開：一般帳號連 0660 的 socket 是 EACCES（看最後一次試的那個），根本沒有是 ENOENT
+    const eacces = !sudo && !o.dump && !!R()[socks[socks.length - 1]];
+    if (eacces) say('main: control_open: Permission denied', 3);
+    if (o.dump || o.sig === 'ALRM' || o.sig === 'TERM') {
+      if (!eacces) say('dhcpcd is not running', 3);
+      if (!eacces && !o.dump) print('  ↳ 沒有在跑的 dhcpcd 可以停：Ubuntu 的網卡平常是 NetworkManager 管的（nmcli device disconnect / connect）', 'hint');
+      setCode(1);
+      return;
     }
+    if (eacces) { print('  ↳ dhcpcd 要用 root 執行：前面加 sudo', 'hint'); setCode(1); return; }
+
+    // ── 3. 自己開始：一般帳號建不了 /run/dhcpcd，也寫不了 pidfile ──
+    if (!sudo) {
+      if (!B().run) say('main: mkdir: /run/dhcpcd: Permission denied', 3);
+      say(`main: pidfile_lock: ${pidPath(key)}: ${B().run ? 'Permission denied' : 'No such file or directory'}`, 3);
+      print('  ↳ dhcpcd 會改網卡的位址與路由，要用 root 執行：前面加 sudo', 'hint');
+      setCode(1);
+      return;
+    }
+    const all = dev.ifaces.filter((i) => i.rt && i.rt.mac);
+    const named = r.ifs.map((n) => ({ n, i: ifOf(n) }));
+    const ifs = manager && !r.ifs.length ? all : named.filter((x) => x.i).map((x) => x.i);
+    const auto4 = (i) => i.mode === 'dhcp' || !i.rt || i.rt.ip == null;
+    const fixed = ifs.filter((i) => !o.v6only && !auto4(i));
+    if (fixed.length && !manager) {
+      print(`  ↳ ${fixed.map(nameOf).join('、')} 是手動設定的位址（NetworkManager 的 ipv4.method manual）：模擬不讓 dhcpcd 在上面另外要一個位址。要改成自動取得：sudo nmcli connection modify ${nameOf(fixed[0])} ipv4.method auto → sudo nmcli connection up ${nameOf(fixed[0])}`, 'hint');
+      setCode(1);
+      return;
+    }
+    if (r.unsup.length) print(`  ↳ 模擬沒有做這些選項：${r.unsup.join(' ')}（照樣接受，沒有作用）`, 'hint');
+    if (o.debug) print('  ↳ -d 的除錯訊息（sending DISCOVER、ARP probing…）沒有模擬，只印 INFO 以上的', 'hint');
+    // 引擎：IPv4 重新要一次（和 NetworkManager 共用同一份租約）；場景裡播 DHCP / DHCPv6 的封包
+    const go4 = ifs.filter((i) => !o.v6only && auto4(i));
+    const had = new Map(go4.map((i) => [i.id, i.rt && i.rt.src === 'dhcp' ? i.rt.ip : null]));
+    if (go4.length) { dhcpRenew(st(), dev.id); ctx.commit(false); dev = st().devices[dev.id] || dev; }
+    const live = ifs.map((i) => ifOf(i.id) || i);
+    const tr4 = go4.length ? dhcpTrace(st(), dev.id) : null;
+    const tr6 = !o.v4only && live.some((i) => i.rt.v6 && i.rt.v6.ra && (i.rt.v6.ra.M || i.rt.v6.ra.O)) ? dhcp6Trace(st(), dev.id) : null;
+    if (tr4 || tr6) app.showTrace(`${dev.name}> ${line}`, [...(tr4 ? tr4.log : []), ...(tr6 ? tr6.log : [])], tr4 ? tr4.hops : [], { ok: (tr4 || tr6).ok, reason: (tr4 || tr6).reason, failDev: dev.id });
+    if (!B().duid) {
+      const first = live.find((i) => i.rt.link) || live[0];
+      B().duid = duidLlt(Math.floor(SIM_EPOCH / 1000 + t0) - 946684800, first && first.rt.mac);
+    }
+    const facts = live.map((i) => {
+      const v = go4.some((x) => x.id === i.id) ? v4Of(i) : null;
+      return {
+        id: nameOf(i), mac: i.rt.mac, link: !!(i.rt.link && i.rt.active), duid: B().duid,
+        v4: go4.some((x) => x.id === i.id) ? (v ? { ok: true, ...v, had: had.get(i.id) } : { ok: false, ll: i.rt.src === 'apipa' ? i.rt.ip : null }) : null,
+        v6: o.v4only ? null : v6Facts(i, DHCP6_PREF, DHCP6_VALID),
+      };
+    });
+    const plan = dhcpcdPlan({ ifaces: facts, o, seed: `${dev.id}|${Math.round(t0 * 10)}` });
+    for (const x of named) if (!x.i) plan.ev.push({ t: 0.005, m: `${x.n}: interface not found`, p: 3, mgr: true });
+    plan.ev.sort((a, b) => a.t - b.t);
+    const pid = allocPid(st(), dev.id, 7), mpid = pid + 2; // launcher → 第一個子行程（setsid）→ manager，後面是 privsep 的幾個 proxy
+    B().run = true;
+    if (!ifs.length) {
+      // 寫的網卡都不存在：manager 印完 interface not found 就結束
+      for (const e of plan.ev.filter((x) => x.t <= 0.005)) { J(e.mgr ? mpid : pid, e.m, e.p, t0 + e.t); if (!(o.quiet && e.p >= 6)) say(e.m, e.p); }
+      setCode(1);
+      return;
+    }
+    const when = dhcpcdWhen(plan.ev, o, manager, facts.some((f) => f.link));
+    let shown = 0;
+    const stopLines = ['received SIGINT, stopping', ...facts.map((f) => `${f.id}: removing interface`), 'dhcpcd exited'];
+    const onAbort = o.quiet ? [] : stopLines.map((t) => ({ t, c: 'pre stderr' }));
+    const abort = () => { const t = st().clock || 0; stopLines.forEach((m, k) => J(mpid, m, 6, t + 0.001 * (k + 1))); return 'aborted'; };
+    for (const e of plan.ev) {
+      if (e.t > when.at) break;
+      if (e.t - shown >= 0.05) { if ((await sleepSim(e.t - shown, onAbort, 1)).aborted) return abort(); shown = e.t; }
+      J(e.mgr ? mpid : pid, e.m, e.p, t0 + e.t);
+      if (!(o.quiet && e.p >= 6) && !(o.bg && e.mgr)) say(e.m, e.p);
+    }
+    if (when.at === Infinity) { await sleepSim(Infinity, onAbort, 1); return abort(); }
+    if (when.at > shown) { if ((await sleepSim(when.at - shown, onAbort, 1)).aborted) return abort(); }
+    const tEnd = t0 + when.at;
+    const rest = plan.ev.filter((e) => e.t > when.at);
+    const finish = (lines, code) => { lines.forEach(([m, p], k) => { J(mpid, m, p, tEnd + 0.001 * (k + 1)); if (!(o.quiet && p >= 6)) say(m, p); }); setCode(code); };
+    if (when.why === 'timeout' && !manager) { finish([['timed out', 3], ['dhcpcd exited', 6]], 1); return; }
+    if (when.why === 'ip' && o.oneshot) { finish([['exiting due to oneshot', 6], ['dhcpcd exited', 6]], 0); return; }
+    if (when.why === 'timeout') finish([['timed out', 3]], 0);
+    else if (when.why === 'carrier') finish([['no interfaces have a carrier', 4]], 0);
+    else setCode(0);
+    // 背景的 manager：之後的事寫進 journal（到了那一刻才看得到）
+    for (const e of rest) J(e.mgr ? mpid : pid, e.m, e.p, t0 + e.t);
+    const lease = {}, ll = {};
+    for (const f of facts) { if (f.v4 && f.v4.ok) lease[f.id] = { ip: f.v4.ip, bits: f.v4.bits, gw: f.v4.gw, dns: f.v4.dns, srv: f.v4.srv, len: f.v4.len, reason: 'BOUND' }; else if (f.v4 && f.v4.ll != null && !o.noll) ll[f.id] = f.v4.ll; }
+    R()[key] = { pid: mpid, ifs: facts.map((f) => f.id), since: t0, lease, ll, nogw: !!o.nogw, v6dhcp: facts.some((f) => f.v6 && f.v6.dhcp && f.v6.dhcp.stateful && f.v6.dhcp.ok) };
+    if (when.why === 'ip' && !o.quiet && !o.bg && !app.dhcpcdTold) { app.dhcpcdTold = true; print('  ↳ 拿到第一個能用的位址就回到提示字元了：dhcpcd 留在背景，之後的訊息在 journalctl -t dhcpcd 看得到（停掉：sudo dhcpcd -x）', 'hint'); }
   }
 
   /** 根憑證（Ubuntu / Debian）：.crt 檔放進 /usr/local/share/ca-certificates/，再 update-ca-certificates 才會加進系統信任的清單 */

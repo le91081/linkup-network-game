@@ -136,7 +136,9 @@ export function jobStop(app, id) {
     if (k >= 0) { L[k] = { ...L[k], t: job.tail + '^C' }; put(app, id, job.onAbort || []); }
     else put(app, id, [{ t: '^C' }, ...(job.onAbort || [])]);
     connEnd(app, id, job, { aborted: true, res: job.last, retx: job.sent });
-    setExit(app, id, 130, true);
+    // 程式自己接住 SIGINT、正常結束的（abortExit，例如 dhcpcd 是 1）：不是被訊號殺掉的，bash 照樣做指令串後面的
+    if (job.abortExit != null) setExit(app, id, job.abortExit);
+    else setExit(app, id, 130, true);
     return true;
   }
   if (job.kind === 'tcpdump') {

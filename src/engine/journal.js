@@ -373,7 +373,8 @@ function bootEntries(state, dev, bt, end, o, out) {
   const clamp = (fn) => (mono, ...a) => { const m = Math.max(mono, us.floor); us.floor = m; return fn(m, ...a); };
   const Ec = clamp(E), Sc = clamp(S), Kc = clamp(K);
   for (const ev of jrEvents(state, dev.id)) {
-    if (ev.boot !== bt.key) continue;
+    // 排在之後才發生的（背景的 dhcpcd 之後才寫的）：到了那一刻才算
+    if (ev.boot !== bt.key || ev.t > end + 1e-9) continue;
     // 這一件事當下就寫的那幾行（差幾毫秒）算已經寫進去了 —— 時間暫停的時候好幾件事擠在同一刻，往後推的那一點也算
     if (bt.end == null) lim.end = Math.max(end, bt.b + Math.max(ev.t - bt.b, us.floor) + 0.5);
     evEntries(dev, bt, ev, Ec, Sc, Kc, o, tab, us);

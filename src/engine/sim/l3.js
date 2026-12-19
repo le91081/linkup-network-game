@@ -57,18 +57,18 @@ function rememberLease(state, d, i, key, exp) {
   state.dyn.lease[d.id + '/' + i.id] = { ip: i.rt.ip, bits: i.rt.bits, gw: i.rt.gw, dns: i.rt.dns, tftp: i.rt.tftp || [], wlc: i.rt.wlc || [], server: i.rt.server, relay: i.rt.relay || null, key, exp };
   i.rt.exp = exp;
 }
-/** dhclient -r：歸還位址，之後要再跑一次 dhclient 才會再去要 */
-export function dhcpRelease(state, devId) {
+/** dhcpcd -k：歸還位址，之後要再跑一次 dhcpcd 才會再去要（only：只歸還這幾張網卡） */
+export function dhcpRelease(state, devId, only) {
   const d = state.devices[devId];
   for (const i of d.ifaces) {
-    if (i.mode !== 'dhcp') continue;
+    if (i.mode !== 'dhcp' || (only && !only.includes(i.id))) continue;
     const ck = d.id + '/' + i.id, L = state.dyn.lease[ck];
     if (L && L.key) { if (state.leases[L.key]) delete state.leases[L.key][ck]; if (state.dyn.hold[L.key]) delete state.dyn.hold[L.key][ck]; }
     delete state.dyn.lease[ck];
     i.released = true;
   }
 }
-/** dhclient：馬上向伺服器續約（或重新要一個位址） */
+/** dhcpcd：馬上向伺服器續約（或重新要一個位址） */
 export function dhcpRenew(state, devId) {
   const d = state.devices[devId];
   for (const i of d.ifaces) {
@@ -587,7 +587,7 @@ export function routesAll(state) {
     if (Object.keys(now).length) since[d.id] = now; else delete since[d.id];
   }
 }
-/** DHCP 的四個步驟 (DORA)：依目前的租約重建過程，給動畫與終端機的 dhclient 用 */
+/** DHCP 的四個步驟 (DORA)：依目前的租約重建過程，給動畫與終端機的 dhcpcd 用 */
 export function dhcpTrace(state, devId) {
   const d = state.devices[devId];
   const log = [], hops = [];

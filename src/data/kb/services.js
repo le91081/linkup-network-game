@@ -10,7 +10,7 @@ export const SERVICES = [
     ],
     fig: { type: 'ladder', a: '電腦（還沒有 IP）', b: 'DHCP 伺服器', msgs: [{ from: 'a', t: 'DISCOVER（廣播）：有沒有 DHCP 伺服器？' }, { from: 'b', t: 'OFFER：給你 192.168.1.101，閘道 .1、DNS 8.8.8.8' }, { from: 'a', t: 'REQUEST（廣播）：我要這個位址' }, { from: 'b', t: 'ACK：確定，租期一天' }] },
     pit: ['位址池用完：新來的設備拿不到位址（show ip dhcp pool 看使用量，或縮短租期）。', '網段上有兩台 DHCP 伺服器（例如有人接了家用路由器）：電腦拿到錯的閘道，用 DHCP Snooping 擋。', '位址池忘了設閘道（default-router）：同網段通，其他網段都不通。'],
-    cmd: [{ v: 'Cisco IOS', c: ['ip dhcp excluded-address 192.168.1.1 192.168.1.20', 'ip dhcp pool LAN', ' network 192.168.1.0 255.255.255.0', ' default-router 192.168.1.1', ' dns-server 8.8.8.8', 'show ip dhcp binding'] }, { v: 'Linux', c: ['sudo dhclient -r eth0', 'sudo dhclient -v eth0'] }],
+    cmd: [{ v: 'Cisco IOS', c: ['ip dhcp excluded-address 192.168.1.1 192.168.1.20', 'ip dhcp pool LAN', ' network 192.168.1.0 255.255.255.0', ' default-router 192.168.1.1', ' dns-server 8.8.8.8', 'show ip dhcp binding'] }, { v: 'Linux', c: ['sudo dhcpcd -n eth0', 'dhcpcd -U eth0', 'sudo dhcpcd -k eth0'] }],
     see: ['dhcp-relay', 'apipa', 'dhcp-snooping'],
   },
   {

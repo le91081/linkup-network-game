@@ -17494,12 +17494,17 @@ console.log('\nnmap -O：osscan2.cc 的 16 個探測、nmap-os-db 的比對（Ma
   const OS = await import('../src/ui/nmap-os.js');
   const { initTtl } = await import('../src/engine/sim.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  // 初始序號、來源埠、等待的時間都是亂數（和真的一樣）：大約 5% 的時候 SEQ 落在別的指紋的範圍（只符合 Linux 5.0 - 5.5、兩個都符合、
+  // 或五次都沒有完全符合的），真的 nmap 也會這樣。測試用固定的亂數種子（mulberry32），每一次跑的結果都一樣
+  let seedN = 0x5eed;
+  const seeded = (a) => () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
   const run = async (lv, from, line, patch) => {
     const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s);
     if (patch) patch(s);
     settle(s);
-    const out = [];
-    await nmapRun(['nmap', ...line.split(' ')], {
+    const out = [], rnd = Math.random;
+    Math.random = seeded(seedN++);
+    try { await nmapRun(['nmap', ...line.split(' ')], {
       root: true, env: {}, user: 'user', state: () => s, devId: from,
       out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: () => {},
       msAt: (t) => Date.UTC(2026, 0, 5, 1, 0, 0) + t * 1000,
@@ -17510,7 +17515,7 @@ console.log('\nnmap -O：osscan2.cc 的 16 個探測、nmap-os-db 的比對（Ma
       resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
       rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
       writeFile: () => '',
-    });
+    }); } finally { Math.random = rnd; }
     return out;
   };
   const has = (out, re) => out.some((l) => re.test(l));
@@ -18235,6 +18240,111 @@ console.log('\nNSE 的 socket 錯誤：connect / receive 失敗回 nsock 的狀�
   ok(iS >= 0 && iR > iS && !r.some((l) => /^NSE: \[/.test(l) && /Connection reset|ECONNRESET/.test(l))
     && has(r, /Callback: READ ERROR \[Connection reset by peer \(104\)\]/) && has(r, /Callback: SSL-CONNECT ERROR \[Input\/output error \(5\)\]/),
     '被重設的連線：SSL 連線在交握時被重設 → SSL-CONNECT ERROR（EIO）、腳本印 SSL connect error: ERROR；自己交握收的時候也是 ERROR（nse_nsock.cc 的 status() 用 nse_status2str），nsock 的除錯行照樣印 errno');
+}
+console.log('\ndhcpcd 10.0.6（ui/term-dhcpcd.js）：Ubuntu 24.04 沒有 dhclient；選項照 getopt_long、過程照 dhcp.c / ipv4ll.c / ipv6nd.c / dhcp6.c、-U 照 script.c');
+{
+  const D = await import('../src/ui/term-dhcpcd.js');
+  const { dhcpRelease, dhcpRenew } = await import('../src/engine/sim.js');
+  const { DHCP6_PREF, DHCP6_VALID } = await import('../src/engine/sim6.js');
+  const { journalOf } = await import('../src/engine/journal.js');
+  const { jrAdd } = await import('../src/engine/jrlog.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const P = D.dhcpcdParse;
+  // ── 選項 ──
+  ok(P(['-Y']).err === "dhcpcd: invalid option -- 'Y'" && P(['-t']).err === "dhcpcd: option requires an argument -- 't'"
+    && P(['--bogus']).err === "dhcpcd: unrecognized option '--bogus'" && P(['--release=1']).err === "dhcpcd: option '--release' doesn't allow an argument"
+    && P(['--timeout']).err === "dhcpcd: option '--timeout' requires an argument",
+  'getopt_long 的錯誤訊息照 glibc：invalid option、option requires an argument、unrecognized option、doesn\'t allow an argument、requires an argument');
+  const amb = P(['--re']).err;
+  ok(/^dhcpcd: option '--re' is ambiguous; possibilities: '--reconfigure' '--release' '--rebind'/.test(amb) && P(['--rel', 'eth0']).o.sig === 'ALRM' && P(['--rebi']).o.sig === 'HUP',
+    '長選項可以只寫開頭（--rel 是 --release），對到好幾個是 ambiguous 並列出可能的');
+  const p1 = P(['eth0', '-4', '-t', '10', '-y3']);
+  ok(p1.ifs.join() === 'eth0' && p1.o.v4only && p1.o.t === 10 && p1.o.reboot === 3 && !p1.unsup.length, 'GNU 的排列：網卡寫在選項前面也可以；-y3 這種黏在一起的參數');
+  ok(P(['-t', 'x']).bad === 'failed to convert timeout x' && P(['--waitip=6', 'eth0']).o.wait === 6 && P(['-w']).o.wait === 1 && P(['-A']).o.noll,
+    '-t 不是數字：failed to convert timeout；--waitip 可以指定 4 / 6；-A（noarp）連 IPv4LL 一起關掉');
+  const p2 = P(['-h', 'pc1', '-l', '600', 'eth0']);
+  ok(p2.ifs.join() === 'eth0' && p2.unsup.join(' ') === '-h -l', '有參數的選項照樣吃掉參數；模擬沒有做的列出來（-h hostname、-l leasetime）');
+  ok(D.DHCPCD_USAGE.length === 20 && D.DHCPCD_USAGE[0] === 'usage: dhcpcd\t[-146ABbDdEGgHJKLMNPpqTV]' && D.DHCPCD_USAGE[10].startsWith(' [--inform6]\t\t[-t, --timeout seconds]')
+    && D.DHCPCD_USAGE[19] === '       dhcpcd\t-x, --exit [interface]' && D.DHCPCD_VERSION[0] === 'dhcpcd 10.0.6',
+  'usage() 照原始碼（[--inform6] 接在換行後面、前面一個空白）；--version 是 dhcpcd 10.0.6');
+  ok(D.keyOf({}, ['eth0']) === 'eth0' && D.keyOf({ v4only: true }, ['eth0']) === 'eth0-4' && D.keyOf({}, []) === '' && D.keyOf({}, ['eth0', 'wlan0']) === ''
+    && D.pidPath('eth0-6') === '/run/dhcpcd/eth0-6.pid' && D.pidPath('') === '/run/dhcpcd/pid',
+  'pidfile：只寫一張網卡是 /run/dhcpcd/eth0.pid（-4 是 eth0-4.pid），沒寫或寫好幾張是 manager 的 /run/dhcpcd/pid');
+  ok(D.duidLlt(0x32a9f880, 'F8:BC:12:5B:F2:C1') === '00:01:00:01:32:a9:f8:80:f8:bc:12:5b:f2:c1' && D.iaidOf('F8:BC:12:5B:F2:C1') === '12:5b:f2:c1',
+    'DUID-LLT：00:01（LLT）、00:01（乙太網路）、2000 年起算的秒數、MAC；IAID 是 MAC 的最後 4 個位元組');
+
+  // ── IPv4：照 l04 的 PC-1（DHCP 伺服器在路由器上） ──
+  const L4 = LEVELS.find((l) => l.id === 'l04'), s = L4.setup(); L4.solve(s); settle(s);
+  const i = s.devices['pc-1'].ifaces[0];
+  const v4 = (had) => ({ ok: true, ip: i.rt.ip, bits: i.rt.bits, gw: i.rt.gw, dns: i.rt.dns, srv: i.rt.gw, len: 86400, had });
+  const plan = (v4f, v6, o = {}) => D.dhcpcdPlan({ o: { t: 30, reboot: 5, ...o }, seed: 'x', ifaces: [{ id: 'eth0', mac: i.rt.mac, link: true, duid: 'd', v4: v4f, v6 }] }).ev;
+  const at = (ev, re) => { const e = ev.find((x) => re.test(x.m)); return e ? e.t : -1; };
+  const ip = (n) => [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
+  const e1 = plan(v4(i.rt.ip), null, { v4only: true });
+  ok(e1[0].m === 'dhcpcd-10.0.6 starting' && e1[1].m === 'dev: loaded udev' && e1[2].m === 'DUID d' && e1[3].m === 'eth0: IAID ' + D.iaidOf(i.rt.mac)
+    && at(e1, /soliciting a DHCP lease$/) < at(e1, /^eth0: offered /) && at(e1, /^eth0: offered /) < at(e1, /^eth0: leased /)
+    && e1.some((x) => x.m === `eth0: offered ${ip(i.rt.ip)} from ${ip(i.rt.gw)}`) && e1.some((x) => x.m === `eth0: leased ${ip(i.rt.ip)} for 86400 seconds`)
+    && e1.some((x) => x.m === `eth0: adding route to ${ip(i.rt.ip & 0xffffff00)}/24`) && e1.some((x) => x.m === `eth0: adding default route via ${ip(i.rt.gw)}`),
+  '開始：starting（launcher）→ dev: loaded udev → DUID → IAID；soliciting → offered … from 伺服器 → leased … for 86400 seconds → 網段與預設路由');
+  ok(!e1.some((x) => /probing address/.test(x.m)) && at(e1, /leased/) < 1.1, '網卡上已經有這個位址（NetworkManager 放的）：沒辦法做 ARP 偵測，ACK 一到就 bind，不印 probing address');
+  const e2 = plan(v4(null), null, { v4only: true }), dt = at(e2, /leased/) - at(e2, /probing address/);
+  ok(e2.some((x) => x.m === `eth0: probing address ${ip(i.rt.ip)}/24`) && dt >= 4 && dt < 7, '新的位址：probing address（RFC 5227 的 ARP 探測，4 – 7 秒）之後才 leased');
+  ok(!plan(v4(null), null, { v4only: true, noarp: true }).some((x) => /probing/.test(x.m)) && !plan(v4(i.rt.ip), null, { v4only: true, nogw: true }).some((x) => /default route/.test(x.m)),
+    '-A 不做 ARP 探測；-G 不加預設路由');
+  const e3 = plan({ ok: false, ll: 0xa9fe0a0b }, null, { v4only: true });
+  const tLL = at(e3, /probing for an IPv4LL address/) - at(e3, /soliciting a DHCP lease/), tU = at(e3, /using IPv4LL address 169\.254\.10\.11$/) - at(e3, /probing for an IPv4LL/);
+  ok(Math.abs(tLL - 5) < 1e-6 && tU >= 4 && tU < 7 && e3.some((x) => x.m === 'eth0: adding route to 169.254.0.0/16') && e3.some((x) => x.m === 'eth0: adding default route'),
+    'DHCP 沒有回應：5 秒（ifo->reboot）之後 IPv4LL，探測過才 using IPv4LL address；預設路由沒有閘道（adding default route）');
+  ok(Math.abs(at(plan({ ok: false, ll: 0xa9fe0a0b }, null, { v4only: true, reboot: 2 }), /probing for an IPv4LL/) - at(e3, /soliciting a DHCP/) - 2) < 1e-6 && !plan({ ok: false, ll: 0xa9fe0a0b }, null, { noll: true, v4only: true }).some((x) => /IPv4LL/.test(x.m)),
+    '-y 改 IPv4LL 之前等的秒數；-L 不做 IPv4LL');
+  const w3 = D.dhcpcdWhen(plan({ ok: false, ll: null }, null, { v4only: true }), { t: 30, v4only: true }, false, true);
+  ok(w3.why === 'timeout' && w3.at === 30 && D.dhcpcdWhen(e1, { t: 30, bg: true }, false, true).at === 0 && D.dhcpcdWhen(e1, { t: 30, nobg: true }, false, true).at === Infinity
+    && D.dhcpcdWhen([], { t: 30 }, true, false).why === 'carrier',
+  '回到提示字元：拿到位址（WAITIP）；都沒有是 -t 的 30 秒 timed out；-b 馬上、-B 不回來；manager 沒有一張網卡接著線是 no interfaces have a carrier');
+  const down = D.dhcpcdPlan({ o: { t: 30, reboot: 5 }, seed: 'x', ifaces: [{ id: 'eth0', mac: i.rt.mac, link: false, duid: 'd', v4: v4(null), v6: { ra: null } }] }).ev;
+  ok(down.map((x) => x.m).join('|') === 'dhcpcd-10.0.6 starting|dev: loaded udev|eth0: waiting for carrier', '沒接線：只有 waiting for carrier（DUID、IAID 是 dhcpcd_startinterface 印的，還沒走到）');
+
+  // ── IPv6：照 l51 的 PC-1（RA 只有 A 旗標） ──
+  const L6 = LEVELS.find((l) => l.id === 'l51'), s6 = L6.setup(); L6.solve(s6); settle(s6);
+  const j = s6.devices.pc1.ifaces[0], f6 = D.v6Facts(j, DHCP6_PREF, DHCP6_VALID);
+  const e6 = plan({ ok: false, ll: null }, f6);
+  const ra = at(e6, /Router Advertisement from fe80::/), rs = at(e6, /soliciting an IPv6 router/);
+  ok(f6 && f6.ra && ra - rs > 0 && ra - rs < 0.55 && e6.some((x) => x.m === `eth0: adding address ${f6.slaac[0]}` && x.ready6) && e6.some((x) => x.m === `eth0: adding default route via ${f6.routers[0]}`)
+    && e6.some((x) => /^eth0: adding route to 2001:db8:[0-9a-f:]+::\/64$/.test(x.m)),
+  'IPv6：soliciting an IPv6 router → 路由器 0.5 秒之內回 RA → adding address（SLAAC，/64）、前綴與 fe80:: 的預設路由');
+  const w6 = D.dhcpcdWhen(e6, { t: 30 }, false, true);
+  ok(w6.why === 'ip' && w6.at === at(e6, /^eth0: adding address 2001:/) && w6.at > ra && D.dhcpcdWhen(e6, { t: 30, wait: 4 }, false, true).why === 'timeout',
+    'WAITIP：IPv4 或 IPv6 有一個能用的位址（加上網卡的那一刻，不是收到 RA 的時候）就回來；--waitip=4 只等 IPv4');
+  const noRa = plan(v4(i.rt.ip), { ra: null });
+  ok(noRa.some((x) => x.m === 'eth0: no IPv6 Routers available' && x.p === 4 && Math.abs(x.t - at(noRa, /soliciting an IPv6 router/) - 12) < 1e-6),
+    '收不到 RA：每 4 秒一次 RS，第四次之後 no IPv6 Routers available（警告）');
+  const st6 = { stateful: true, ok: true, from: 'fe80::1', addr: '2001:db8:1::abcd', t1: Math.floor(DHCP6_PREF / 2), t2: Math.floor(DHCP6_PREF * 0.8), valid: DHCP6_VALID };
+  const e7 = plan(null, { ...f6, dhcp: st6 }).map((x) => x.m.replace(/^eth0: /, '')), k7 = e7.indexOf('soliciting a DHCPv6 lease');
+  ok(k7 > 0 && e7.slice(k7).join('|') === `soliciting a DHCPv6 lease|ADV 2001:db8:1::abcd from fe80::1|REPLY6 received from fe80::1|adding address 2001:db8:1::abcd/128|renew in ${st6.t1}, rebind in ${st6.t2}, expire in ${DHCP6_VALID} seconds`,
+    'RA 有 M 旗標：soliciting a DHCPv6 lease → ADV → REPLY6 received → adding address …/128 → renew in（T1 = 0.5 × preferred）、rebind in（0.8 ×）、expire in');
+  const e8 = plan(null, { ...f6, dhcp: { ...st6, stateful: false } }).map((x) => x.m.replace(/^eth0: /, ''));
+  ok(e8.slice(e8.indexOf('requesting DHCPv6 information')).join('|') === 'requesting DHCPv6 information|REPLY6 received from fe80::1|refresh in 86400 seconds', '只有 O 旗標：requesting DHCPv6 information → REPLY6 → refresh in 86400 seconds');
+
+  // ── -U：script_dump ──
+  const dump = D.dhcpcdDump({ iface: 'eth0', reason: 'BOUND', ip: i.rt.ip, bits: 24, gw: i.rt.gw, dns: [i.rt.gw], srv: i.rt.gw, len: 86400 });
+  ok(dump.slice(0, 7).map((l) => l.split('=')[0]).join() === 'reason,interface,protocol,ip_address,subnet_cidr,broadcast_address,network_number'
+    && dump.includes('subnet_mask=255.255.255.0') && dump.includes(`routers=${ip(i.rt.gw)}`) && dump.includes('dhcp_lease_time=86400') && dump.includes('dhcp_message_type=5') && dump.at(-1) === 'dhcp_rebinding_time=75600',
+  '-U：reason / interface / protocol=dhcp，接著 ip_address、subnet_cidr、broadcast_address、network_number，再照選項的編號（subnet_mask、routers…dhcp_rebinding_time）');
+
+  // ── 引擎：-k 只歸還 dhcpcd 管的網卡；journal 裡排在之後的到了那一刻才看得到 ──
+  dhcpRelease(s, 'pc-1', ['eth9']);
+  settle(s);
+  ok(s.devices['pc-1'].ifaces[0].rt.src === 'dhcp', 'dhcpRelease 只歸還指定的網卡（dhcpcd -k eth9 不會動到 eth0）');
+  dhcpRelease(s, 'pc-1', ['eth0']); settle(s);
+  const gone = s.devices['pc-1'].ifaces[0].rt.src !== 'dhcp';
+  dhcpRenew(s, 'pc-1'); settle(s);
+  ok(gone && s.devices['pc-1'].ifaces[0].rt.src === 'dhcp', '歸還之後沒有位址，再要一次（dhcpcd -n）又拿到');
+  const now = s.clock || 0, d = s.devices['pc-1'];
+  jrAdd(s, 'pc-1', { k: 'msg', id: 'dhcpcd', pid: 4321, comm: 'dhcpcd', exe: '/usr/sbin/dhcpcd', p: 4, tr: 'syslog', m: 'eth0: no IPv6 Routers available', t: now + 12 });
+  const seen = () => journalOf(s, d, {}).some((e) => e.m === 'eth0: no IPv6 Routers available');
+  const before = seen();
+  s.clock = now + 13;
+  ok(!before && seen(), 'journal：背景的 dhcpcd 排在 12 秒之後的那一行，時間還沒到看不到，到了才有');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

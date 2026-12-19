@@ -1,6 +1,6 @@
 # LinkUp 規劃
 
-最後更新：2026-12-18
+最後更新：2026-12-19
 
 這份文件只寫還要做的事：正在做的、排好要做的、等你決定的、暫時不做的。做好的功能在 [docs/status.md](docs/status.md)（功能總表），每個階段做了什麼在 [docs/history.md](docs/history.md)（實作紀錄），行為細節、指令與簡化的地方在 [docs/](docs/) 的其他文件。
 開始做一項、做完一步、加新的項目時，都先更新這裡。
@@ -10,8 +10,8 @@
 | 項目 | 現況 |
 | --- | --- |
 | 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，下一步是 (f4b) TLS 的交握 |
-| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4a) 的腳本）見 [docs/history.md](docs/history.md) |
-| 等你決定 | STARTTLS、手動的 `dhclient -6`（見下面的表） |
+| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4a) 的腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
+| 等你決定 | 沒有 DHCP 時的 169.254、歸還之後 NetworkManager 不會再要位址、dhcpcd 第二次執行先試舊租約、自由模式的關卡名稱偶爾沒存到、STARTTLS（見下面的表） |
 | 暫時不做 | 遊戲系統的五項（⏸） |
 
 ## 目標與原則
@@ -43,11 +43,16 @@
 
 ## 還要做的
 
-### 主機的 DHCPv6
+### 主機的 DHCP 用戶端
+
+改成 dhcpcd 10.0.6 的 (h1) – (h4) 做好了（[docs/history.md](docs/history.md)）；下面是做的時候查到、要改到現有行為的，等你決定。
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| 手動的 `dhclient -6` | ❓ | 做「沒有 RA 時的 DHCPv6」時查到的：主機的 `sudo dhclient -6 eth0` 收不到 RA 時印 `No DHCPv6 servers responded.`、說「不知道要不要用 DHCPv6」；真的 ISC dhclient -6 不看 RA，直接送 Solicit，網段上有 DHCPv6 伺服器就拿得到 /128 的位址（還是沒有閘道）。要不要照真的改 | 小 |
+| 沒有 DHCP 時的 169.254 | ❓ | 做 dhcpcd 時查到的：DHCP 失敗的主機現在自己用 169.254（APIPA，Windows 的作法，`sim.js`）；Ubuntu 的 NetworkManager（`ipv4.method auto`）預設不設 IPv4LL（要先查證）。要不要照它改（會改到現有的行為與關卡的說明） | 中等 |
+| 歸還之後 NetworkManager 不會再要位址 | ❓ | 做 dhcpcd 時查到的（以前的 `dhclient -r` 就這樣）：`sudo dhcpcd -k` 歸還之後，`sudo nmcli connection up eth0`、拔掉再接上網路線、重新開機都不會讓這台再要位址（網卡上記著「已經歸還」，只有再跑一次 dhcpcd 才清掉）；真的 NetworkManager 重新啟用連線或開機時會自己再要。要不要改成這三種情況也會再要 | 小 |
+| dhcpcd 第二次執行先試舊租約 | ❓ | 做 dhcpcd 時查到的：真的 dhcpcd 把租約存在 `/var/lib/dhcpcd/eth0.lease`，下次執行（重新開機之後也一樣）先用舊租約 INIT-REBOOT：印 `rebinding lease of …`，沒有 `soliciting` 與 `offered`；模擬現在每次都從 DISCOVER 開始（寫在 limits.md）。要不要做 | 小 |
+| 自由模式的關卡名稱偶爾沒存到 | ❓ | 做 dhcpcd 時查到的：完整的瀏覽器端測試（2026-12-19）裡，自由模式那一個測試（e2e/modes.spec.mjs，填了關卡名稱按 Tab）有一次重跑才過：名稱沒存到，一直顯示「還不能做成關卡」；單獨重跑 6 次都過。猜是任務面板剛好重新繪製，把正在打字的輸入框換掉了（還沒查證；如果是，真的玩家打到一半也會被清掉）。要不要查、要不要修 | 小 |
 
 ### 第 64 階段：主機的終端機
 
