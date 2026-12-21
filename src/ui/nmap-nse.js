@@ -3439,6 +3439,158 @@ const SMTP_SCRIPTS = {
 };
 Object.assign(SCRIPTS, SMTP_SCRIPTS);
 
+// ───────────────────────── dns.lua ─────────────────────────
+const DNS_TYPES = { A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33, OPT: 41, ANY: 255 };
+// string.unpack 讀過頭（Lua 的錯誤）
+const luaShort = () => new Error("bad argument #2 to 'unpack' (data string too short)");
+const dU16 = (d, p) => { if (p < 0 || p + 2 > d.length) throw luaShort(); return (d.charCodeAt(p) << 8) | d.charCodeAt(p + 1); };
+/** decStr：標籤與壓縮指標（最多追 10 層）；標籤比剩下的資料長的話名稱是 nil。位置從 0 算 */
+function dnsDecStr(d, pos, limit = 10) {
+  if (pos < 0) throw new Error('assertion failed!');
+  if (limit < 0) return [pos, null];
+  const parts = [];
+  if (pos >= d.length) throw luaShort();
+  let len = d.charCodeAt(pos++);
+  while (len !== 0) {
+    if (len < 64) {
+      if (d.length - pos < len) return [pos, null];
+      parts.push(d.slice(pos, pos + len));
+      pos += len;
+      if (pos >= d.length) throw luaShort();
+      len = d.charCodeAt(pos++);
+    } else {
+      const ptr = dU16(d, pos - 1);
+      pos += 1;
+      const [, part] = dnsDecStr(d, ptr - 0xc000, limit - 1);
+      if (part == null) return [pos, null];
+      parts.push(part);
+      len = 0;
+    }
+  }
+  return [pos, parts.join('.')];
+}
+/** decodeRR：名稱、類型、類別、TTL、資料；TXT、OPT、A、NS / CNAME / PTR 再照類型解（decoder 表） */
+function dnsRRs(d, count, pos) {
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const r = {};
+    [pos, r.dname] = dnsDecStr(d, pos);
+    r.dtype = dU16(d, pos); r.class = dU16(d, pos + 2); r.ttl = dU16(d, pos + 4) * 65536 + dU16(d, pos + 6);
+    const n = dU16(d, pos + 8);
+    pos += 10;
+    if (pos + n > d.length) throw luaShort();
+    r.data = d.slice(pos, pos + n);
+    pos += n;
+    if (r.dtype === 16) {
+      if (n > 0) r.TXT = { text: [] };
+      for (let np = pos - n; np < pos;) { const l = d.charCodeAt(np); if (np + 1 + l > d.length) throw luaShort(); r.TXT.text.push(d.slice(np + 1, np + 1 + l)); np += 1 + l; }
+    } else if (r.dtype === 41) {
+      // decoder[types.OPT]：從 TTL 的位置讀 >BBI2s2（延伸的 RCODE、版本、旗標、資料）
+      const np = pos - n - 6;
+      r.OPT = { bufsize: r.class, rcode: d.charCodeAt(np), version: d.charCodeAt(np + 1), zflags: dU16(d, np + 2), data: r.data };
+    } else if (r.dtype === 1) {
+      if (n >= 4) r.ip = [0, 1, 2, 3].map((k) => d.charCodeAt(pos - n + k)).join('.');
+    } else if (r.dtype === 2 || r.dtype === 5 || r.dtype === 12) {
+      [, r.domain] = dnsDecStr(d, pos - n);
+    }
+    out.push(r);
+  }
+  return [pos, out];
+}
+/** dns.decode：標頭的旗標、問題、answer、authority、additional（QR 加 OC2 的是 UPDATE 的回應，只解標頭） */
+function dnsDecode(d) {
+  if (d.length < 12) throw luaShort();
+  const fl = dU16(d, 2), bit = (m) => (fl & m) !== 0;
+  const pkt = { id: dU16(d, 0), flags: { QR: bit(0x8000), OC1: bit(0x4000), OC2: bit(0x2000), OC3: bit(0x1000), OC4: bit(0x800), AA: bit(0x400), TC: bit(0x200), RD: bit(0x100), RA: bit(0x80), RC1: bit(8), RC2: bit(4), RC3: bit(2), RC4: bit(1) } };
+  if ((fl & 0xf000) === 0xa000) return pkt;
+  const cq = dU16(d, 4), ca = dU16(d, 6), cn = dU16(d, 8), cd = dU16(d, 10);
+  let pos = 12;
+  pkt.questions = [];
+  for (let i = 0; i < cq; i++) { const q = {}; [pos, q.dname] = dnsDecStr(d, pos); q.dtype = dU16(d, pos); q.class = dU16(d, pos + 2); pos += 4; pkt.questions.push(q); }
+  [pos, pkt.answers] = dnsRRs(d, ca, pos);
+  [pos, pkt.auth] = dnsRRs(d, cn, pos);
+  [pos, pkt.add] = dnsRRs(d, cd, pos);
+  return pkt;
+}
+const luaNilLen = (f) => new Error(`attempt to get length of a nil value (field '${f}')`);
+/** gotAnswer：有答案（問 A 的要有一個 A，CNAME 不算）；沒有答案的 NXDOMAIN 也算 */
+function dnsGotAnswer(pkt) {
+  if (!pkt.answers) throw luaNilLen('answers');
+  if (pkt.answers.length > 0) {
+    if (!pkt.questions[0]) return true;
+    if (pkt.questions[0].dtype === 1) return pkt.answers.some((v) => v.dtype === 1);
+    return true;
+  }
+  return pkt.flags.RC3 && pkt.flags.RC4;
+}
+/**
+ * getAuthDns：authority 是空的、answer 第一筆是 CNAME 就去問 CNAME；authority 是 NS 的話是轉介（遊戲裡的伺服器不會回，
+ * 要另外問別台，這裡不做：回 false，見 docs/limits.md）。authority 是空的、answer 又不是 CNAME：rPkt.auth[1].dtype 索引 nil（Lua 的錯誤）
+ */
+function dnsAuthDns(pkt) {
+  if (pkt.auth.length === 0) {
+    if (pkt.answers.length === 0) return false;
+    if (pkt.answers[0].dtype === 5) return { cname: pkt.answers[0].domain };
+  }
+  if (!pkt.auth[0]) throw new Error("attempt to index a nil value (field '?')");
+  return false;
+}
+/** rr_filter（dns-nsid）：第一筆有那種解碼、資料不是空的：OPT 只認一個選項（長度要剛好）、TXT 拿第一個字串 */
+function dnsRRFilter(rrs, label) {
+  for (const rec of rrs) {
+    if (rec[label] && rec.data.length > 0) {
+      if (rec.dtype === 41) {
+        if (rec.data.length < 4) return { status: false, val: 'Failed to decode NSID' };
+        const len = dU16(rec.data, 2);
+        if (len !== rec.data.length - 4) return { status: false, val: 'Failed to decode NSID' };
+        return { status: true, val: rec.data.slice(4, 4 + len) };
+      }
+      const l = rec.data.charCodeAt(0);
+      if (1 + l > rec.data.length) throw luaShort();
+      return { status: true, val: rec.data.slice(1, 1 + l) };
+    }
+  }
+  return { status: null };
+}
+const DNS_SCRIPTS = {
+  'dns-nsid': {
+    // 53 / domain，TCP 或 UDP；TCP 只在 UDP 的 53 沒掃、或不是 open / open|filtered 的時候
+    rule: (H, P) => pos([53], ['domain'], ['tcp', 'udp'])(H, P) && !(P.protocol === 'tcp' && /^open/.test(pstate(H, P.number, 'udp') || '')),
+    *action(A, H, P) {
+      const out = new Map();
+      let flag = false;
+      const base = { host: H.ip, port: P.number, proto: P.protocol, dtype: 'TXT', class: 3 };
+      // dig +nsid CH TXT id.server：retPkt，additional 的 OPT 裡的 NSID、answer 的 TXT
+      const r1 = yield* A.dnsQuery('id.server', { ...base, retAll: true, retPkt: true, nsid: true, dnssec: true });
+      if (r1.ok) {
+        const ns = dnsRRFilter(r1.pkt.add, 'OPT');
+        if (ns.status) { flag = true; out.set('NSID', new Tostr(new Map([['raw', ns.val], ['hex', hexOf(ns.val)]]), `${ns.val} (${hexOf(ns.val)})`)); }
+        const id = dnsRRFilter(r1.pkt.answers, 'TXT');
+        if (id.status) { flag = true; out.set('id.server', id.val); }
+      }
+      // dig CH TXT version.bind：findNiceAnswer 拿第一筆 TXT 的資料（去掉第一個長度位元組）
+      const r2 = yield* A.dnsQuery('version.bind', base);
+      if (r2.ok) { flag = true; out.set('bind.version', r2.val); }
+      return flag ? { tab: out } : undefined;
+    },
+  },
+  'dns-recursion': {
+    rule: (H, P) => pnum([53], ['udp'])(H, P),
+    *action(A, H, P) {
+      // ID 0xdead、RD、www.wikipedia.org 的 A（comm.exchange 走 UDP）；有回應就把埠改成 open
+      const x = yield* A.exchange('\xde\xad\x01\0\0\x01\0\0\0\0\0\0\x03www\x09wikipedia\x03org\0\0\x01\0\x01');
+      if (!x.ok) return undefined;
+      A.setPortState('open');
+      const r = x.data;
+      if (r.length < 4) throw new Error('attempt to perform bitwise operation on a nil value');
+      // QR 有設；第四個位元組 RA 有設、RCODE 的 4 與 1 這兩個位元沒設（NOERROR 與 SERVFAIL 都算，AA 不看）
+      if ((r.charCodeAt(2) & 0x80) === 0x80 && (r.charCodeAt(3) & 0x85) === 0x80) return { str: 'Recursion appears to be enabled' };
+      return undefined;
+    },
+  },
+};
+Object.assign(SCRIPTS, DNS_SCRIPTS);
+
 // ───────────────────────── Microsoft 的 HTTPS 服務（ip-https-discover、sstp-discover） ─────────────────────────
 /** oops.lua 的 Oops 物件變成字串：-d 印整串（最上面的先），只有 -v 印最上面那一個，不然是空的 */
 const oopsStr = (A, chain) => (A.debugging > 0 ? `The script encountered an error:\n- ${chain.join(':\n- ')}` : A.verbose > 0 ? `The script encountered an error: ${chain[0]}` : '');
@@ -3511,8 +3663,7 @@ const MISSING_PORT = {
   'backorifice-info': pos([31337], ['BackOrifice'], ['udp']), 'bitcoinrpc-info': pnum([8332]), 'cassandra-info': pos([9160], ['cassandra']),
   'dicom-ping': pos([104, 2345, 2761, 2762, 4242, 11112], ['dicom'], ['tcp'], ['open']),
   // dns-nsid：TCP 的只有在 UDP 那個沒開的時候才跑
-  'dns-nsid': (H, P) => pos([53], ['domain'], ['tcp', 'udp'])(H, P) && !(P.protocol === 'tcp' && /^open/.test(pstate(H, P.number, 'udp') || '')),
-  'dns-recursion': pnum([53], ['udp']), 'dns-service-discovery': pnum([5353], ['udp']), 'epmd-info': pos([4369], ['epmd']), finger: pos([79], ['finger']),
+  'dns-service-discovery': pnum([5353], ['udp']), 'epmd-info': pos([4369], ['epmd']), finger: pos([79], ['finger']),
   'freelancer-info': vpos([2302], ['freelancer'], ['udp']),
   'ftp-bounce': pos([21, 990], ['ftp', 'ftps']),
   'ganglia-info': pos([8649, 8651], ['ganglia']), 'giop-info': pos([2809, 1050, 1049], ['giop'], ['tcp'], ['open']), 'gopher-ls': pos([70], ['gopher']),
@@ -3899,6 +4050,64 @@ export function* nseScan(S) {
       if (!v) A.debug(1, 'Failed to get a response: TIMEOUT');
       return v;
     }
+    // ── dns.lua ──
+    // dns.query：newPacket 的 ID 是 1、設 RD；nsid 加 OPT（大小 4096、dnssec 的話 DO、一個空的 NSID 選項），只有 dnssec 的話 OPT 只有 DO。
+    // UDP 送 sendCount（2）次、每次等 timeout（get_default_timeout：-T0 10 秒、-T1 7 秒、-T2 5 秒，其他 4 秒）；
+    // TCP 前面加兩個位元組的長度（'\0' 與 string.char(#data)），一直收到出錯（逾時或對方關掉）為止
+    function* dnsQuery(dname, o = {}) {
+      const dtype = (typeof o.dtype === 'string' ? DNS_TYPES[o.dtype] : o.dtype) || 1;
+      if (o.tries == null) o.tries = 10;
+      const cnt = o.sendCount ?? 2, tmo = typeof o.timeout === 'number' ? o.timeout : ({ 0: 10000, 1: 7000, 2: 5000 }[S.timing ?? 3] ?? 4000);
+      const port = +(o.port ?? 53), proto = o.proto || 'udp';
+      const fq = String(dname || '').split('.').filter(Boolean).map((p) => String.fromCharCode(p.length) + p).join('') + '\0';
+      const add = o.nsid ? '\0' + be16s(41) + be16s(4096) + be32s(o.dnssec ? 0x8000 : 0) + be16s(4) + be16s(3) + be16s(0) : o.dnssec ? '\0' + be16s(41) + be16s(4096) + be32s(0x8000) + be16s(0) : '';
+      const data = be16s(o.id ?? 1) + be16s(o.flags ?? (o.norecurse ? 0 : 0x0100)) + be16s(1) + be16s(0) + be16s(0) + be16s(add ? 1 : 0) + fq + be16s(dtype) + be16s(o.class || 1) + add;
+      let resp = null;
+      const k = newSock(H, { number: port, protocol: proto === 'udp' ? 'udp' : 'tcp' });
+      const r = yield { op: 'connect', sock: k, ssl: false, tmo };
+      if (proto === 'udp') {
+        if (r.ok) {
+          k.tmo = tmo;
+          for (let i = 0; i < cnt && resp == null; i++) { send(k, data); const x = yield { op: 'recv', sock: k }; if (x.ok) resp = x.data; }
+          close(k);
+        }
+      } else {
+        if (data.length > 255) throw new Error("bad argument #1 to 'char' (value out of range)");
+        let buf = '', got = false;
+        if (r.ok) {
+          k.tmo = tmo;
+          send(k, '\0' + String.fromCharCode(data.length) + data);
+          for (;;) { const x = yield { op: 'recv', sock: k, min: 1 }; if (!x.ok) break; got = true; buf += x.data; }
+          close(k);
+        }
+        if (got) resp = buf.slice(2);
+      }
+      const nm = dname ? ': ' + dname : '.';
+      if (resp == null) { A.debug(1, `dns.query() got zero responses attempting to resolve query${nm}`); return { ok: false, err: 'No Answers' }; }
+      // processResponse
+      const pkt = dnsDecode(resp);
+      if (dnsGotAnswer(pkt)) {
+        if (o.retPkt) return { ok: true, pkt };
+        // findNiceAnswer：腳本只問 TXT（answerFetcher[types.TXT]）
+        if (pkt.answers.length > 0) {
+          if (dtype !== 16) throw new Error('dns.findNiceAnswer: only TXT is modelled');
+          if (!o.retAll) return { ok: true, val: pkt.answers[0].data.slice(1) };
+          const all = [];
+          for (const v of pkt.answers) if (v.TXT && v.TXT.text) all.push(...v.TXT.text);
+          if (!all.length) { A.debug(1, 'dns.answerFetcher found no records of the required type: TXT'); return { ok: false, err: 'No Answers' }; }
+          return { ok: true, val: all };
+        }
+        if (pkt.flags.RC3 && pkt.flags.RC4) return { ok: false, err: 'No Such Name' };
+        A.debug(1, 'dns.findNiceAnswer() found zero answers in a response, but got an unexpected flags.replycode');
+        return { ok: false, err: 'No Answers' };
+      }
+      if (!o.noauth) {
+        const next = dnsAuthDns(pkt);
+        if (next && next.cname) { o.tries -= 1; return yield* dnsQuery(next.cname, o); }
+      } else if (o.retPkt) return { ok: true, pkt };
+      A.debug(1, `dns.query() failed to resolve the requested query${nm}`);
+      return { ok: false, err: 'No Answers' };
+    }
     // ── http.lua ──
     // 整個 http 模組共用的腳本參數：http.useragent、http.host
     const UA = () => { const v = argValue(S.args, 'http.useragent'); return typeof v === 'string' ? v : NSE_UA; };
@@ -4224,7 +4433,7 @@ export function* nseScan(S) {
     }
     const A = {
       // nmap.verbosity()：用名稱選到的腳本多 1
-      tryssl, exchange, identify404, httpGet: get,
+      tryssl, exchange, dnsQuery, identify404, httpGet: get,
       // comm.opencon(host, port, data, opts)：opts.proto、timeout、recv_before、lines、bytes
       opencon: (data, o = {}) => opencon(data, o.proto, o),
       // socket:close；sslcert 的 WrappedSocket（TDS 包起來的）照它自己的 wrap_close

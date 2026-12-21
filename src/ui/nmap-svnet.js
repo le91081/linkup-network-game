@@ -221,7 +221,7 @@ function udpNet(st, devId, io) {
     const s = st(), u = iod.u, svc = iod.svc, me = s.devices[devId], own = isOwn(me, svc.host.ip);
     let rtt = 0.0005;
     const r = exact(s, devId, t, () => transact(s, devId, { proto: 'udp', dst: svc.host.ip, dport: svc.port, sport: u.sport, size: 28 + data.length, data: { kind: 'raw', b: data }, comm: 'nmap',
-      serve: (d, p) => udpServe(s, d.id, p.dst, p.dport, data, { src: p.src, sport: p.sport }), icmpGate: icmpLimiter(s, srcFor(me, svc.host.ip)),
+      serve: (d, p) => udpServe(s, d.id, p.dst, p.dport, data, { src: p.src, sport: p.sport, from: devId }), icmpGate: icmpLimiter(s, srcFor(me, svc.host.ip)),
       backGate: (dev, rp) => icmpLimiter(s, rp.src)(dev) }), (x) => (rtt = rttOf(s, x, own)));
     const code = !r.ok && r.unr ? (typeof r.unr.code === 'number' ? r.unr.code : UNREACH_CODE[r.unr.code]) : null;
     return { r, rtt, err: code != null ? UDP_ERR[code] || null : null };
@@ -345,7 +345,7 @@ export function gameNet(st, devId, msAt) {
   };
   const net = makeNet(connect, wire, (iod, cn) => {
     const svc = iod.svc;
-    return srvAt(st(), cn.w.to, svc.host.ip, svc.port, { now: () => msAt(cur), src: cn.w.seen, sport: cn.w.back ? cn.w.back.dport : cn.w.sport, local: cn.w.back ? cn.w.back.src : null, sni: sniOf(iod) });
+    return srvAt(st(), cn.w.to, svc.host.ip, svc.port, { now: () => msAt(cur), from: devId, src: cn.w.seen, sport: cn.w.back ? cn.w.back.dport : cn.w.sport, local: cn.w.back ? cn.w.back.src : null, sni: sniOf(iod) });
   });
   // 伺服器模型處理資料的那一刻（HTTP 的 Date）
   const send = net.send, conn = net.connect, close = net.close, recon = net.reconnect, udp = udpNet(st, devId, () => net.io);

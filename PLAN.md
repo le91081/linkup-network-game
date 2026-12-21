@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5d) dns-nsid、dns-recursion；之後是 (f5e) – (f5h)、(f6)、(g)、收尾，再改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5e) ntp-info；之後是 (f5f) – (f5h)、(f6)、(g)、收尾，再改 169.254 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的九項（第 64 階段的表最後九列，❓） |
+| 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的十項（第 64 階段的表最後十列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -57,7 +57,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f5d) dns-nsid、dns-recursion | ⬜ | named（BIND 9.18）、dnsmasq、網際網路上的 DNS：EDNS 的 NSID、id.server 與 version.bind（CHAOS）；有沒有遞迴 | 小到中等 |
 | (f5e) ntp-info | ⬜ | chronyd、IOS 的 ntp master、網際網路上的 NTP：mode 3 的時間查詢與 mode 6 的 READVAR（各家答不答、回哪些變數）；也記到 clock-skew 用的 datetime_skew | 中等 |
 | (f5f) rtsp-methods | ⬜ | mediamtx（gortsplib）：OPTIONS 回的 Public | 小 |
 | (f5g) sip-methods | ⬜ | Asterisk（PJSIP）與網際網路的 SBC：OPTIONS 回的 Allow | 小 |
@@ -74,6 +73,7 @@
 | FortiSandbox 的 514 回的是 FTP 的歡迎訊息 | ❓ | 做 (f5) 時查到的：l214 的 FortiSandbox 在 514 埠（OFTP，FortiGate 送檔案來分析）的模型是開源的 oftpd（只給 anonymous 的 FTP 伺服器）的歡迎訊息 `220 Service ready for new user.`，`-sV` 認成 ftp、ftp-anon 與 ftp-syst 也會跑。Fortinet 的 OFTP 程式也叫 oftpd，但協定是自己的、走 TLS，看起來是把兩個搞混了。建議先查證真的 FortiSandbox 的 514 回什麼再改 | 小到中等 |
 | 終端機的 ftp 連的 vsftpd 有三處跟原始碼不一樣 | ❓ | 做 (f5a1)、(f5a2) 時查到的（engine/hostftp.js，主機的 ftp 用戶端連的 vsftpd）：一、登入之後 FEAT 列了 ` UTF8`；Debian / Ubuntu 的 0007-utf8 修補讓 UTF8 只有在 utf8_filesystem=YES 時才列，Ubuntu 預設的設定沒有開，真的 FEAT 是 EPRT、EPSV、MDTM、PASV、REST STREAM、SIZE、TVFS。二、EPSV 的回應是 `229 Entering Extended Passive Mode (\|\|\|埠\|).`，postlogin.c 寫的是 `(\|\|\|埠\|)` 後面沒有句點（PASV 的 227 才有）。三、被動模式的埠在 1024–65535 之間挑，tunables.c 的 pasv_min_port 預設是 5001，真的是 5001–65535。tnftp 不印這些，只有封包擷取與 ftp -d 看得到。建議三個都照原始碼改（nmap 的模型已經是照原始碼的） | 小 |
 | (f5) 的「等」還有哪些 | ❓ | 做 (f5) 時查到的：除了上面列的，default 類裡還有這些腳本在遊戲裡的伺服器對得上、現在選到了只印「還沒有做」的提示：ftp-bounce（21）、smtp-ntlm-info（25、465、587）、telnet-ntlm-info（23）、rdp-ntlm-info（xrdp 的 3389）、snmp-interfaces / snmp-netstat / snmp-processes / snmp-win32-services / snmp-win32-shares / snmp-win32-software / snmp-win32-users / snmp-hh3c-logins（161/udp）、nbns-interfaces（nmbd 的 137/udp）。要不要一起做（`nmap -sC` 就會跑到）？ | 中等 |
+| 網際網路的 DNS 沒有 www.wikipedia.org | ❓ | 做 (f5d) 時查到的：dns-recursion 問的是 www.wikipedia.org 的 A，遊戲的網際網路只認得少數幾個名稱（www.example.com 這些），公共 DNS 與轉送的伺服器都回 NXDOMAIN，腳本就不會說「Recursion appears to be enabled」（真的 8.8.8.8、會遞迴的公司 DNS 都會說）。建議：網際網路的 DNS 加上 www.wikipedia.org（CNAME dyna.wikimedia.org 與台灣拿到的 A 位址，做的時候再查證）；這也會讓終端機的 `dig`、`ping www.wikipedia.org` 查得到 | 小 |
 
 ### 關卡
 

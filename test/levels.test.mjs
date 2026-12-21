@@ -19113,5 +19113,115 @@ console.log('\nmysql-info（ui/nmap-nse.js 的 mysql.receiveGreeting 與 mysql-i
     '伺服器先送錯誤封包（0xff、1130 Host … is not allowed）：-d 印 MySQL error，輸出只有 -vv 以上才有（MySQL Error）；-sV 的 extrainfo 是 unauthorized 的埠 mysql-info 不跑');
   srvReset();
 }
+console.log('\nDNS 的腳本（ui/nmap-nse.js 的 dns.lua、dns-nsid、dns-recursion；engine/udpsrv.js：BIND 9.18 的 _bind view、dnsmasq 2.80 / 2.89、公共 DNS 的 EDNS、IN 類別照遊戲的解析回答）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { VERS, bindAnswer, udpServe } = await import('../src/engine/udpsrv.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const IP = (await import('../src/engine/ip.js')).parseIp;
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const state = (lv, solve = true) => { const L = LEVELS.find((l) => l.id === lv), s = L.setup(); if (solve) L.solve(s); settle(s); return s; };
+  const run = async (lv, from, line, solve = true) => {
+    const s = state(lv, solve), out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const block = (out, id) => { const i = out.findIndex((l) => l === `| ${id}: ` || l.startsWith(`|_${id}: `)), r = []; for (let j = i; i >= 0 && j < out.length && out[j].startsWith('|'); j++) r.push(out[j]); return r; };
+  // --script-trace 的回應：第一行的十六進位（標頭的旗標在第 3、4 個位元組）
+  const replies = (out, peer) => out.filter((l) => l.includes(`< ${peer}:53 | 00000000: `)).map((l) => l.split('00000000: ')[1].slice(0, 47).split(' ').map((x) => parseInt(x, 16)));
+  const Z = (n) => '\0'.repeat(n);
+
+  // BIND 9.18（l178 公司的 DNS 伺服器，設了轉送）
+  const a = await run('l178', 'pc-1', '-sU -Pn -p 53 --script dns-nsid,dns-recursion -d --script-trace 192.168.1.53'), ra = replies(a, '192.168.1.53');
+  const b = block(a, 'dns-nsid');
+  ok(b.length === 2 && b[1] === `|_  bind.version: ${VERS.bind}` && has(a, /^NSE: \[dns-nsid 192\.168\.1\.53:53\] dns\.query\(\) failed to resolve the requested query: id\.server$/)
+    && !has(a, /dns-recursion:|Recursion appears/) && has(a, /^53\/udp open  domain/),
+    'BIND 9.18：id.server 沒有資料（server-id 預設 none，NODATA，-d 印 failed to resolve），NSID 不回；只輸出 bind.version');
+  ok(ra.length === 3 && ra.some((h) => h[0] === 0xde && h[1] === 0xad && h[2] === 0x81 && h[3] === 0x83) && ra.some((h) => h[0] === 0 && h[1] === 1 && h[2] === 0x85 && h[3] === 0 && h[9] === 1 && h[11] === 1),
+    'dns-recursion：www.wikipedia.org 轉送給上游，遊戲的網際網路沒有這個名稱（NXDOMAIN）：RA 有設、RCODE 是 3，腳本不說有遞迴；id.server 的回答 AA、authority 一筆、additional 是 OPT');
+  // _bind view 的位元組
+  const head = '\0\x01', q = (flags, name, type, opt = '') => head + flags + '\0\x01\0\0\0\0' + (opt ? '\0\x01' : '\0\0') + name.split('.').map((x) => String.fromCharCode(x.length) + x).join('') + '\0' + '\0' + String.fromCharCode(type) + '\0\x03' + opt;
+  const EDNS = '\0\0\x29\x10\0\0\0\x80\0\0\x04\0\x03\0\0'; // 4096、DO、空的 NSID（dns.lua 的 addNSID）
+  const SOA = '\xc0\x0c\0\x06\0\x03\0\x01\x51\x80\0\x23\xc0\x0c\x0ahostmaster\xc0\x0c' + Z(4) + '\0\0\x70\x80\0\0\x1c\x20\0\x09\x3a\x80\0\x01\x51\x80';
+  const r1 = bindAnswer(q('\x01\0', 'id.server', 16, EDNS), VERS.bind, 'ns1');
+  ok(r1 === head + '\x85\0\0\x01\0\0\0\x01\0\x01\x02id\x06server\0\0\x10\0\x03' + SOA + '\0\0\x29\x04\xd0\0\0\x80\0\0\0',
+    'id.server：NOERROR、AA、沒有答案，authority 是內建區域的 SOA（id.server. hostmaster.id.server. 0 28800 7200 604800 86400，TTL 86400）；OPT 的 UDP 大小 1232、DO 照抄、沒有 NSID');
+  const r2 = bindAnswer(q('\x01\0', 'version.bind', 16), VERS.bind, 'ns1'), r3 = bindAnswer(q('\0\0', 'version.bind', 16), VERS.bind, 'ns1');
+  const txt = '\xc0\x0c\0\x10\0\x03' + Z(4) + '\0' + String.fromCharCode(VERS.bind.length + 1) + String.fromCharCode(VERS.bind.length) + VERS.bind;
+  ok(r2 === head + '\x85\0\0\x01\0\x01\0\0\0\0\x07version\x04bind\0\0\x10\0\x03' + txt && r3 === head + '\x84\0\0\x01\0\x01\0\x01\0\0\x07version\x04bind\0\0\x10\0\x03' + txt + '\xc0\x0c\0\x02\0\x03' + Z(4) + '\0\x02\xc0\x0c',
+    'version.bind：TTL 0 的 TXT；minimal-responses 預設 no-auth-recursive：RD 的查詢不放 authority 的 NS，沒有 RD 的才放');
+  const r4 = bindAnswer(q('\x01\0', 'x.version.bind', 16), VERS.bind, 'ns1'), r5 = bindAnswer(q('\x01\0', 'authors.bind', 16), VERS.bind, 'ns1');
+  const r6 = bindAnswer(q('\x01\0', 'hostname.bind', 6), VERS.bind, 'ns1');
+  ok(r4.charCodeAt(2) === 0x85 && r4.charCodeAt(3) === 3 && r4.includes('\x0ahostmaster\xc0\x0e') && r5.charCodeAt(3) === 5 && r5.length === 12 + 18
+    && r6.charCodeAt(3) === 0 && r6.slice(6, 8) === '\0\x01' && r6.includes('\x0ahostmaster\xc0\x0c'),
+    '區域底下的名稱是 NXDOMAIN（authority 的 SOA 指回區域的名稱）；不是內建區域的 CH 名稱 REFUSED；問 SOA 的話 SOA 在 answer');
+
+  // dnsmasq：家用路由器的 2.89 回 NOTIMP，光纖數據機的 2.80 轉給上游
+  const h = await run('l04', 'pc-1', '-sU -Pn -p 53 --script dns-nsid,dns-recursion -d --script-trace 192.168.50.1'), rh = replies(h, '192.168.50.1');
+  ok(block(h, 'dns-nsid').join('\n') === '| dns-nsid: \n|_  bind.version: dnsmasq-2.89' && rh.some((x) => x[1] === 1 && x[2] === 0x81 && x[3] === 0x84) && rh.some((x) => x[0] === 0xde && x[3] === 0x83),
+    'dnsmasq 2.89：id.server（*.server 的 CHAOS）自己回 NOTIMP、不設 AA；www.wikipedia.org 轉給上游，RA 有設');
+  const o = await run('l156', 'pc', '-sU -Pn -p 53 --script dns-nsid -d --script-trace 192.168.1.1', false), ro = replies(o, '192.168.1.1');
+  ok(block(o, 'dns-nsid').join('\n') === '| dns-nsid: \n|_  bind.version: dnsmasq-2.80' && ro.some((x) => x[1] === 1 && x[2] === 0x81 && x[3] === 0x85),
+    'dnsmasq 2.80（光纖數據機）：answer_request 沒有 NOTIMP 那一段，id.server 轉給上游，上游回的 REFUSED 照轉');
+
+  // 公共 DNS
+  const c = await run('l04', 'pc-1', '-sU -Pn -p 53 --script dns-nsid 1.1.1.1'), g = await run('l04', 'pc-1', '-sU -Pn -p 53 --script dns-nsid,dns-recursion 8.8.8.8');
+  ok(block(c, 'dns-nsid').join('\n') === '| dns-nsid: \n|_  id.server: TPE' && !has(g, /dns-nsid|dns-recursion/) && has(g, /^53\/udp open  domain/),
+    'Cloudflare 的 id.server 回資料中心的機場代碼；Google 的 CHAOS 是 REFUSED，兩個查詢都失敗、沒有輸出；dns-recursion 收到回應就把埠改成 open');
+  const s4 = state('l04'), inet = Object.values(s4.devices).find((d) => d.kind === 'internet');
+  const qg = q('\x01\0', 'id.server', 16, EDNS), gg = udpServe(s4, inet.id, IP('8.8.8.8'), 53, qg, { src: IP('203.0.113.25'), sport: 5353 }).d, cc = udpServe(s4, inet.id, IP('1.1.1.1'), 53, qg, { src: IP('203.0.113.25'), sport: 5353 }).d;
+  ok(gg.endsWith('\0\0\x29\x02\0\0\0\x80\0\0\x0d\0\x03\0\x09gpdns-tpe') && gg.charCodeAt(3) === 0x85 && cc.endsWith('\0\0\x29\x04\xd0\0\0\x80\0\0\0') && cc.includes('\x03TPE'),
+    'EDNS：Google 回 UDP 大小 512、要 NSID 的話帶 gpdns-tpe；Cloudflare 1232、沒有 NSID');
+
+  // TCP：BIND 回答之後連線不關，dns.lua 一直收到逾時（get_default_timeout，-T3 是 4 秒）
+  const t = await run('l74', 'pc1', '-sS -Pn -p 53 --script dns-nsid -d 10.0.2.53');
+  ok(block(t, 'dns-nsid').join('\n') === `| dns-nsid: \n|_  bind.version: ${VERS.bind}` && has(t, /^Completed NSE at 09:00, 8\.00s elapsed$/),
+    'TCP 的 dns-nsid（UDP 的 53 沒掃）：前面加長度送出，named 回完不關連線，兩個查詢各等 4 秒');
+
+  // 離線的伺服器：NSID、dns-recursion 的旗標、沒有回應
+  const offRun = (srv, id, o = {}) => {
+    const out = [];
+    const P = { number: 53, protocol: 'udp', state: 'open|filtered', ver: { name: 'domain', conf: 3, tunnel: 'none', cpe: [] }, sd: { name: 'domain', method: 'table', conf: 3, tunnel: 'none', cpe: [] }, scripts: [] };
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: '', toSec: 1, registry: {}, ports: [P] };
+    const S = { net: offNet(() => srv), start: 0, intensity: 7, verbose: 0, debugging: o.d ?? 1, excluded: () => false, hosts: [H], timing: o.T ?? 3,
+      out: (tt, l) => out.push(...l.split('\n').map((x) => `${tt.toFixed(2)} ${x}`)), begin() {}, finish() {}, epoch: (tt) => NOW / 1000 + tt,
+      nsock: () => {}, random: Math.random, scripts: [{ id, forced: false, named: true }] };
+    const it = nseScan(S);
+    while (!it.next().done);
+    return { out, P };
+  };
+  const flags = (f1, f2) => (d) => d.slice(0, 2) + String.fromCharCode(f1, f2) + d.slice(4, 6) + '\0\0\0\0\0\0' + d.slice(12);
+  const rec = [flags(0x81, 0x80), flags(0x81, 0x82), flags(0x85, 0x80), flags(0x81, 0x83), flags(0x81, 0x05), flags(0x81, 0x00)].map((f) => offRun(f, 'dns-recursion'));
+  ok(rec.map((r) => (r.P.scripts.length ? r.P.scripts[0].str : '-')).join('|') === 'Recursion appears to be enabled|Recursion appears to be enabled|Recursion appears to be enabled|-|-|-'
+    && rec.every((r) => r.P.state === 'open'),
+    'dns-recursion：QR 有設，第四個位元組 RA 有設、RCODE 的 4 與 1 這兩個位元沒設才算（NOERROR、SERVFAIL 算，AA 不看；NXDOMAIN、REFUSED、沒有 RA 的不算）；有回應的埠都改成 open');
+  const nsidSrv = (opt) => (d) => {
+    const ch = d.includes('\x02id\x06server');
+    const body = ch ? '\xc0\x0c\0\x10\0\x03\0\0\0\0\0\x05\x04ns-a' : '\xc0\x0c\0\x10\0\x03\0\0\0\0\0\x02\x01x';
+    return d.slice(0, 2) + '\x81\x80\0\x01\0\x01\0\0' + (ch ? '\0\x01' : '\0\0') + d.slice(12, d.indexOf('\0', 12) + 5) + body + (ch ? '\0\0\x29\x04\xd0\0\0\x80\0\0' + String.fromCharCode(opt.length) + opt : '');
+  };
+  const n1 = offRun(nsidSrv('\0\x03\0\x03abc'), 'dns-nsid'), n2 = offRun(nsidSrv('\0\x03\0\x03abc\0\x0a\0\x08' + Z(8)), 'dns-nsid'), t1 = n1.P.scripts[0];
+  ok(t1 && t1.tab.get('NSID').str === 'abc (616263)' && t1.tab.get('NSID').tab.get('hex') === '616263' && t1.tab.get('id.server') === 'ns-a' && t1.tab.get('bind.version') === 'x' && [...t1.tab.keys()].join() === 'NSID,id.server,bind.version'
+    && n2.P.scripts[0] && !n2.P.scripts[0].tab.has('NSID') && n2.P.scripts[0].tab.get('id.server') === 'ns-a',
+    'rr_filter：OPT 裡只有一個 NSID 選項才解得出來（raw 與 hex，__tostring 是「raw (hex)」）；多一個 COOKIE 長度就對不上，NSID 不輸出');
+  const z = offRun(() => null, 'dns-nsid'), z0 = offRun(() => null, 'dns-nsid', { T: 0 });
+  const zl = z.out.filter((l) => /dns\.query\(\) got zero responses/.test(l));
+  ok(zl.length === 2 && zl[0].startsWith('8.00 ') && / resolve query: id\.server$/.test(zl[0]) && zl[1].startsWith('16.00 ') && / resolve query: version\.bind$/.test(zl[1]) && !z.P.scripts.length
+    && z0.out.some((l) => l.startsWith('20.00 ') && / resolve query: id\.server$/.test(l)),
+    '沒有回應：每個查詢送兩次、每次等 get_default_timeout（-T3 4 秒、-T0 10 秒），-d 印 got zero responses');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

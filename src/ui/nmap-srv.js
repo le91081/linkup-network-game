@@ -17,7 +17,7 @@ import { certChain, certInfo, certDer } from '../engine/x509.js';
 import { zoneRecords } from '../engine/dns.js';
 import { hash } from '../engine/sim/core.js';
 import { deviceTime, SIM_EPOCH } from '../engine/ops.js';
-import { VERS, hostOf, bindAnswer, pjsipOptions } from '../engine/udpsrv.js';
+import { VERS, hostOf, bindAnswer, dnsLookup, pjsipOptions } from '../engine/udpsrv.js';
 import { rpcDaemonAt, rpcTcpSession } from '../engine/oncrpc.js';
 import { hostKeyBlob } from '../engine/sshkeys.js';
 import { PLATFORM, xe1710, iosSshVer } from '../engine/files.js';
@@ -1165,7 +1165,7 @@ function xrdpSrv() {
 
 // ───────────────────────── 其他 ─────────────────────────
 /** named（BIND 9.18）走 TCP：每個訊息前面兩個位元組的長度；回答和 UDP 一樣（engine/udpsrv.js 的 bindAnswer）。看不懂的訊息就關掉連線 */
-function bindSrv(ver, host) {
+function bindSrv(ver, host, ctx) {
   let buf = '';
   return {
     open: () => [],
@@ -1177,7 +1177,7 @@ function bindSrv(ver, host) {
         if (buf.length < 2 + n) break;
         const q = buf.slice(2, 2 + n);
         buf = buf.slice(2 + n);
-        const r = q.length < 12 ? null : bindAnswer(q, ver, host);
+        const r = q.length < 12 ? null : bindAnswer(q, ver, host, ctx);
         if (r == null) return [...out, fin(work())];
         out.push(ev(be16(r.length) + r, work()));
       }
@@ -1432,7 +1432,7 @@ export function srvAt(state, respId, dst, port, env) {
       if (port === 465) return tls('postfix', t, () => postfixSrv(fq));
       return plain('postfix', () => postfixSrv(fq, { tls: stls(t) }));
     }
-    case 'named': return plain('named', () => bindSrv(VERS.bind, host));
+    case 'named': return plain('named', () => bindSrv(VERS.bind, host, { lookup: dnsLookup(state, d, dst, env.from, !!d.dnsForward) }));
     case 'nginx': case 'apache2': {
       const soft = serverSoft(webX(d)).name, ap = k === 'apache2';
       const mk = (https) => () => (ap ? apacheSrv(webX(d), soft, { now, port, https, hostName: host }) : nginxSrv(webX(d), soft, { now, port, https, ip }));

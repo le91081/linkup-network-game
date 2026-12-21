@@ -2359,6 +2359,8 @@ async function scanAll(A) {
       scripts: nse.scripts, args: nse.args, registry: nseRegistry, httpCache: nseHttpCache, http404opts: nseHttp404,
       // nmap.is_privileged（--privileged 也算）；真的不是 root 綁不到保留埠（nsock 的 NSOCK ERROR 一定印）
       privileged: !!o.root, realRoot: !!ctx.root,
+      // nmap.timing_level()（-T；預設 3）
+      timing: o.level ?? 3,
       nsockErr: (t, fn, msg) => err(`NSOCK ERROR [${(Math.floor((t - T0) * 1000 + 1e-6) / 1000).toFixed(4)}s] ${fn}(): ${msg}`),
       // nmap.port_is_excluded：-d 的話每問一次印一次 EXCLUDING
       excluded: (port, proto) => {

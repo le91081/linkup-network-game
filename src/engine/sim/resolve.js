@@ -66,7 +66,7 @@ function dnsAnswer(state, q, r, six) {
   dnsSized(q);
 }
 
-/** 名稱解析：回傳 { ok, ip, reason, failDev, log, hops }。opts.server：直接問這台（dig @伺服器）；opts.cd：不做 DNSSEC 驗證（dig +cd） */
+/** 名稱解析：回傳 { ok, ip, reason, failDev, log, hops }。opts.server：直接問這台（dig @伺服器）；opts.cd：不做 DNSSEC 驗證（dig +cd）；opts.at：查詢已經在這台伺服器上了（回傳多一個 wire） */
 export function resolveName(state, devId, name, depth = 0, opts = {}) {
   const six = opts.type === 'AAAA';
   if (!six && parseIp(name) != null) return resolveName0(state, devId, name, depth, opts);
@@ -74,6 +74,7 @@ export function resolveName(state, devId, name, depth = 0, opts = {}) {
   let r;
   try { r = resolveName0(state, devId, name, depth, opts); } finally { m.done(); }
   dnsAnswer(state, m.q, r, six);
+  if (opts.at != null) r.wire = m.q; // 線路上的回答（RCODE、記錄、AA）：engine/udpsrv.js 照它組位元組
   return r;
 }
 function resolveName0(state, devId, name, depth = 0, opts = {}) {
@@ -133,7 +134,8 @@ function resolveName0(state, devId, name, depth = 0, opts = {}) {
   }
   const server = servers[0] ?? servers6[0], v6t = !servers.length;
   log.push({ dev: devId, kind: 'dns', text: `向 DNS 伺服器 ${v6t ? fmtIp6(server) : fmtIp(server)} 查詢 ${name}${six ? ' 的 AAAA（IPv6 位址）' : ''}${v6t ? '（用 IPv6 查詢）' : ''}` });
-  const r = v6t ? transact6(state, devId, server, { proto: 'udp', dport: 53 }) : transact(state, devId, { proto: 'udp', dst: server, dport: 53, qname: name });
+  // opts.at：查詢已經送到這台了（nmap 的腳本自己組的 DNS 封包，engine/udpsrv.js 的 dnsLookup），不再走一次用戶端到伺服器的路
+  const r = opts.at != null ? { ok: true, log: [], hops: [], responder: opts.at } : v6t ? transact6(state, devId, server, { proto: 'udp', dport: 53 }) : transact(state, devId, { proto: 'udp', dst: server, dport: 53, qname: name });
   log.push(...r.log); hops.push(...r.hops);
   if (!r.ok) return { ok: false, reason: `DNS 查詢失敗：${r.reason}`, failDev: r.failDev, log, hops, ...(refusedBy(r) ? { connRefused: true, serverIp: server } : {}) };
   const sd = state.devices[r.responder];

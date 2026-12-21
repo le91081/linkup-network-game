@@ -11,6 +11,8 @@
 //   { silent, key }     不回，silent 是原因
 import { hash, macOf, ifaceMac } from './sim/core.js';
 import { fmtIp, parseIp } from './ip.js';
+import { parseIp6 } from './ip6.js';
+import { resolveName, transact } from './sim.js';
 import { daemonOf } from './procs.js';
 import { agentOn, authorize, mibRows } from './snmp.js';
 import { ntpInfo, deviceTime, uptimeOf, SIM_EPOCH, INET_NTP, NTP_POLL } from './ops.js';
@@ -48,66 +50,206 @@ export function hostOf(d) {
 }
 
 // ───────────────────────── DNS ─────────────────────────
-const VERSION_BIND = '\x07version\x04bind\0';
-/** DNS 標頭與第一個問題；太短是 null */
+/** 名稱（標籤格式）→ 文字（小寫的照原樣，沒有最後的點） */
+const labelTxt = (l) => { const p = []; for (let i = 0; i < l.length && l.charCodeAt(i); i += 1 + l.charCodeAt(i)) p.push(l.slice(i + 1, i + 1 + l.charCodeAt(i))); return p.join('.'); };
+/** 跳過一個名稱（標籤或壓縮指標），回傳後面的位置；壞掉的是 -1 */
+function skipName(q, i) {
+  while (i < q.length) {
+    const n = q.charCodeAt(i);
+    if (n === 0) return i + 1;
+    if (n >= 0xc0) return i + 2 <= q.length ? i + 2 : -1;
+    if (n >= 64) return -1;
+    i += 1 + n;
+  }
+  return -1;
+}
+/** DNS 標頭、第一個問題與 additional 裡的 OPT（EDNS0：UDP 大小、版本、DO、選項）；太短是 null */
 function dnsHead(q) {
   if (q.length < 12) return null;
   const f1 = q.charCodeAt(2), f2 = q.charCodeAt(3);
-  const h = { id: q.slice(0, 2), qr: f1 >> 7, op: (f1 >> 3) & 15, rd: f1 & 1, cd: f2 & 0x10, qd: u16(q, 4) };
+  const h = { id: q.slice(0, 2), qr: f1 >> 7, op: (f1 >> 3) & 15, rd: f1 & 1, cd: f2 & 0x10, qd: u16(q, 4), an: u16(q, 6), ns: u16(q, 8), ar: u16(q, 10), edns: null };
   if (h.qd) {
     let i = 12;
     while (i < q.length && q.charCodeAt(i) && q.charCodeAt(i) < 64) i += 1 + q.charCodeAt(i);
     if (i + 5 > q.length) return { ...h, bad: true };
     Object.assign(h, { question: q.slice(12, i + 5), qname: q.slice(12, i + 1).toLowerCase(), qtype: u16(q, i + 1), qclass: u16(q, i + 3) });
+    // 查詢的 answer、authority 是空的；additional 裡找 OPT（TTL 的四個位元組是延伸的 RCODE、版本、旗標，DO 是旗標的最高位元）
+    let p = i + 5;
+    if (h.qd === 1 && !h.an && !h.ns) {
+      for (let k = 0; k < h.ar; k++) {
+        p = skipName(q, p);
+        if (p < 0 || p + 10 > q.length) break;
+        const len = u16(q, p + 8), rd = q.slice(p + 10, p + 10 + len);
+        if (u16(q, p) === 41 && !h.edns) {
+          const opts = [];
+          for (let j = 0; j + 4 <= rd.length; j += 4 + u16(rd, j + 2)) opts.push({ code: u16(rd, j), data: rd.slice(j + 4, j + 4 + u16(rd, j + 2)) });
+          h.edns = { size: u16(q, p + 2), ver: q.charCodeAt(p + 5), do: !!(q.charCodeAt(p + 6) & 0x80), opts };
+        }
+        p += 10 + len;
+      }
+    }
   }
   return h;
 }
-const txtRR = (ttl, s) => { const t = C(s.length) + s; return '\xc0\x0c\0\x10\0\x03' + be32(ttl) + be16(t.length) + t; };
+/** 回應裡的 OPT（EDNS0 版本 0）：UDP 大小、DO 照抄查詢的、選項 */
+const optRR = (size, h, opts = '') => '\0\0\x29' + be16(size) + '\0\0' + C(h.edns.do ? 0x80 : 0, 0) + be16(opts.length) + opts;
+/** 寫一個名稱：後綴之前寫過的就用壓縮指標；dict 記著每個後綴（小寫）的位置 */
+function putName(name, dict, off) {
+  const labels = String(name).replace(/\.$/, '').split('.').filter(Boolean);
+  let out = '';
+  for (let k = 0; k < labels.length; k++) {
+    const suf = labels.slice(k).join('.').toLowerCase();
+    if (dict.has(suf)) return out + be16(0xc000 | dict.get(suf));
+    if (off + out.length < 0x4000) dict.set(suf, off + out.length);
+    const l = u8(labels[k]);
+    out += C(l.length) + l;
+  }
+  return out + '\0';
+}
+/**
+ * 組出一個回應：問題照抄，rrs = [{ sec: 'an' | 'ns', name, type, cls, ttl, rd: (dict, 位置) => RDATA }]（answer 的排在前面）；
+ * 名稱照 RFC 1035 的方式壓縮（問題的名稱從第 12 個位元組開始）
+ */
+function dnsReply(h, f1, f2, rrs, opt) {
+  const dict = new Map(), qn = labelTxt(h.qname).split('.').filter(Boolean);
+  for (let k = 0, o = 12; k < qn.length; o += 1 + qn[k].length, k++) dict.set(qn.slice(k).join('.'), o);
+  let body = '', off = 12 + h.question.length;
+  const cnt = { an: 0, ns: 0 };
+  for (const r of rrs) {
+    const nm = putName(r.name, dict, off);
+    const rd = r.rd(dict, off + nm.length + 10);
+    body += nm + be16(r.type) + be16(r.cls ?? 1) + be32(r.ttl >>> 0) + be16(rd.length) + rd;
+    off += nm.length + 10 + rd.length;
+    cnt[r.sec] += 1;
+  }
+  return h.id + C(f1, f2) + '\0\x01' + be16(cnt.an) + be16(cnt.ns) + be16(opt ? 1 : 0) + h.question + body + opt;
+}
+const txtRd = (s) => () => { const t = u8(s); return C(t.length) + t; };
+/** 只有標頭與問題的回應（REFUSED、NOTIMP 這種）；查詢有 EDNS 的話帶著 OPT */
+const bare = (h, f1, f2, opt) => h.id + C(f1, f2) + '\0\x01' + Z(4) + be16(opt ? 1 : 0) + h.question + opt;
 
 /**
- * BIND 9.18：CH 類別的查詢由內建的 _bind view 回答（recursion no：不帶 RA）。
- * version.bind 照實回答版本（TTL 0，authority 是 version.bind 的 NS）；hostname.bind 是主機名稱；其他 CH 的名稱 REFUSED。
- * 不認得的 opcode（STATUS）又沒有問題：判斷不出類別，NOTIMP（dns_message_reply 只留 RD 與 CD）。回傳 null 是丟掉（太短、或本身是回應）
+ * IN 類別的回答：r = { rcode, aa, ra, ans: [{ type, name, value, ttl }], ns: [SOA] }（engine/sim/resolve.js 記給封包擷取的那一份）
  */
-export function bindAnswer(q, ver, host) {
+function inReply(h, r, opt) {
+  const T = { A: 1, NS: 2, CNAME: 5, SOA: 6, AAAA: 28 };
+  const rd = (x) => (x.type === 'A' ? () => be32(parseIp(x.value) >>> 0)
+    : x.type === 'AAAA' ? () => { const v = parseIp6(x.value) ?? 0n; let s = ''; for (let k = 15; k >= 0; k--) s += C(Number((v >> BigInt(k * 8)) & 255n)); return s; }
+      : x.type === 'SOA' ? (dict, off) => { const v = x.value, m = putName(v.mname, dict, off), n = putName(v.rname, dict, off + m.length); return m + n + be32(v.serial >>> 0) + be32(v.refresh ?? 3600) + be32(v.retry ?? 600) + be32(v.expire ?? 604800) + be32(v.minimum ?? 3600); }
+        : (dict, off) => putName(x.value, dict, off));
+  const rrs = [...r.ans.map((x) => ({ sec: 'an', name: x.name, type: T[x.type], ttl: x.ttl, rd: rd(x) })), ...r.ns.map((x) => ({ sec: 'ns', name: x.name, type: T[x.type], ttl: x.ttl, rd: rd(x) }))];
+  return dnsReply(h, 0x80 | (r.aa ? 4 : 0) | h.rd, (r.ra ? 0x80 : 0) | h.cd | r.rcode, rrs, opt);
+}
+/**
+ * IN 類別的 A / AAAA：照遊戲的名稱解析在這台伺服器上查（engine/sim/resolve.js 的 resolveName，opts.at：查詢已經送到這台了，
+ * 不再走一次用戶端到伺服器的路）。其他類型回傳 null（照以前的回答，見 docs/limits.md）。ra：這台替用戶端遞迴查詢
+ */
+export const dnsLookup = (state, d, dst, from, ra) => (name, qtype) => {
+  if (qtype !== 1 && qtype !== 28) return null;
+  const r = resolveName(state, from || d.id, name, 0, { server: dst, at: d.id, nocache: true, ...(qtype === 28 ? { type: 'AAAA' } : {}) });
+  const w = r.wire;
+  return w ? { rcode: w.rcode, aa: w.aa, ra, ans: w.ans || [], ns: w.ns || [] } : null;
+};
+
+/** BIND 9.18 預設的 _bind view（chaos、recursion no）裡內建的區域（config.c 的 defaultconf；authors.bind 沒有做，見 docs/limits.md） */
+const BIND_ZONES = ['version.bind', 'hostname.bind', 'id.server'];
+/**
+ * _bind view 的回答（builtin.c）：version.bind 是版本、hostname.bind 是主機名稱（TTL 0）；id.server 是 server-id，預設 none：沒有資料（NODATA）。
+ * 區域的 SOA 是 dns_sdb_putsoa(@, hostmaster, 0)：TTL 86400、refresh 28800、retry 7200、expire 604800、minimum 86400；NS 是 @（TTL 0）。
+ * minimal-responses 預設 no-auth-recursive：RD 的查詢不放 authority 的 NS，查不到的時候照樣放 SOA。區域底下的名稱是 NXDOMAIN
+ */
+function bindChaos(h, zone, name, txt, opt) {
+  const soa = (sec) => ({ sec, name: zone, cls: 3, type: 6, ttl: 86400,
+    rd: (dict, off) => { const m = putName(zone, dict, off), r = putName('hostmaster.' + zone, dict, off + m.length); return m + r + be32(0) + be32(28800) + be32(7200) + be32(604800) + be32(86400); } });
+  const ns = (sec) => ({ sec, name: zone, cls: 3, type: 2, ttl: 0, rd: (dict, off) => putName(zone, dict, off) });
+  const auth = h.rd ? [] : [ns('ns')];
+  const aa = (rrs, rc = 0) => dnsReply(h, 0x84 | h.rd, h.cd | rc, rrs, opt);
+  if (name !== zone) return aa([soa('ns')], 3);
+  if ((h.qtype === 16 || h.qtype === 255) && txt != null) return aa([{ sec: 'an', name: zone, cls: 3, type: 16, ttl: 0, rd: txtRd(txt) }, ...auth]);
+  if (h.qtype === 6) return aa([soa('an'), ...auth]);
+  if (h.qtype === 2) return aa([ns('an')]);
+  return aa([soa('ns')]);
+}
+/**
+ * BIND 9.18：CH 類別的查詢由內建的 _bind view 回答（recursion no：不帶 RA）；其他 CH 的名稱 REFUSED。
+ * IN 類別有 ctx 的話照遊戲的解析回答（AA 是自己區域裡的；RA 是這台會遞迴：有設轉送的）；查詢有 EDNS 就回 OPT（edns-udp-size 1232，DO 照抄；
+ * server-id 是 none，NSID 不回）。不認得的 opcode（STATUS）又沒有問題：判斷不出類別，NOTIMP（dns_message_reply 只留 RD 與 CD）。回傳 null 是丟掉（太短、或本身是回應）
+ */
+export function bindAnswer(q, ver, host, ctx = null) {
   const h = dnsHead(q);
   if (!h || h.qr || h.bad) return null;
   const keep = (rc) => C(0x80 | (h.op << 3) | h.rd, h.cd | rc);
   if (!h.qd) return h.id + keep(h.op === 0 ? 1 : 4) + Z(8); // QUERY 沒有問題是 FORMERR、STATUS 這類沒實作的 opcode 是 NOTIMP
   if (h.op !== 0) return h.id + keep(4) + '\0\x01' + Z(6) + h.question;
-  if (h.qclass === 3 && (h.qtype === 16 || h.qtype === 255)) {
-    const txt = h.qname === VERSION_BIND ? ver : h.qname === '\x08hostname\x04bind\0' ? host : null;
-    if (txt != null) {
-      const auth = '\xc0\x0c\0\x02\0\x03' + Z(4) + be16(2) + '\xc0\x0c';
-      return h.id + C(0x84 | h.rd, h.cd) + '\0\x01\0\x01\0\x01\0\0' + h.question + txtRR(0, txt) + auth;
-    }
+  const opt = h.edns ? optRR(1232, h) : '', name = labelTxt(h.qname);
+  if (h.qclass === 3) {
+    const zone = BIND_ZONES.find((z) => name === z || name.endsWith('.' + z));
+    if (zone) return bindChaos(h, zone, name, zone === 'version.bind' ? ver : zone === 'hostname.bind' ? host : null, opt);
+  } else if (h.qclass === 1 && ctx) {
+    const r = ctx.lookup(name, h.qtype);
+    if (r) return inReply(h, r, opt);
   }
-  return h.id + C(0x80 | h.rd, h.cd | 5) + '\0\x01' + Z(6) + h.question; // REFUSED
+  return bare(h, 0x80 | h.rd, h.cd | 5, opt); // REFUSED
 }
 
+/** dnsmasq 從哪一版起不轉送 *.bind、*.server 的 CHAOS 查詢、自己回 NOTIMP（2.80 的 answer_request 沒有這一段，2.89 有） */
+const CHAOS_NOTIMP = new Set(['2.89']);
 /**
  * dnsmasq：CHAOS 的 version.bind 是內建的 TXT 紀錄（dnsmasq-版本，TTL 0）。answer_request 最後清掉 AA / TC、設 QR 與 RA，
- * 自己回答的（不是轉給上游的）再設 AA。不是 QUERY 的 opcode 轉給上游，上游回 NOTIMP
+ * 自己回答的（不是轉給上游的）再設 AA；*.bind、*.server 其他的名稱 2.89 回 NOTIMP（不設 AA），2.80 轉給上游（ctx.forward，回的照轉）。
+ * IN 類別都轉給上游（ctx.lookup）。自己回答的查詢有 EDNS 就加 OPT（add_pseudoheader：edns_pktsz 預設 4096，DO 照抄）。
+ * 不是 QUERY 的 opcode 轉給上游，上游回 NOTIMP
  */
-function dnsmasqAnswer(q, ver) {
+function dnsmasqAnswer(q, ver, ctx = null) {
   const h = dnsHead(q);
   if (!h || h.qr || h.bad) return null;
   if (h.op !== 0 || !h.qd) return h.id + C(0x80 | (h.op << 3) | h.rd, 0x80 | 4) + Z(8);
-  if (h.qclass === 3 && (h.qtype === 16 || h.qtype === 255) && h.qname === VERSION_BIND) {
-    return h.id + C(0x84 | h.rd, 0x80 | h.cd) + '\0\x01\0\x01\0\0\0\0' + h.question + txtRR(0, 'dnsmasq-' + ver);
+  const opt = h.edns ? optRR(4096, h) : '', name = labelTxt(h.qname);
+  if (h.qclass === 3 && (h.qtype === 16 || h.qtype === 255) && name === 'version.bind') {
+    return dnsReply(h, 0x84 | h.rd, 0x80 | h.cd, [{ sec: 'an', name, cls: 3, type: 16, ttl: 0, rd: txtRd('dnsmasq-' + ver) }], opt);
+  }
+  if (h.qclass === 3 && /(^|\.)(bind|server)$/.test(name)) {
+    if (CHAOS_NOTIMP.has(ver)) return bare(h, 0x80 | h.rd, 0x80 | h.cd | 4, opt);
+    return ctx && ctx.forward ? ctx.forward(q) : null;
+  }
+  if (h.qclass === 1 && ctx) {
+    const r = ctx.lookup(name, h.qtype);
+    if (r) return inReply(h, r, opt);
   }
   return h.id + C(0x80 | h.rd, 0x80 | 5) + '\0\x01' + Z(6) + h.question;
 }
+/** dnsmasq 把查詢原封不動轉給自己的上游（介面上拿到的第一台 DNS 伺服器），上游回的照轉；問不到就沒有回答 */
+function dnsUpstream(state, d, q) {
+  const i = d.ifaces.find((x) => x.rt.dns && x.rt.dns.length && x.rt.link), up = i ? i.rt.dns[0] : null;
+  if (up == null) return null;
+  const t = transact(state, d.id, { proto: 'udp', dst: up, dport: 53, quiet: true });
+  if (!t.ok || !t.responder) return null;
+  const r = udpServe(state, t.responder, up, 53, q, { src: i.rt.ip, sport: 53, from: d.id });
+  return r && r.d ? r.d : null;
+}
 
 /**
- * 公共 DNS 的遞迴伺服器：CHAOS 類別不回版本。Cloudflare（1.1.1.1）回 NOTIMP（nmap-service-probes 有這一條）；
- * Google 與 HiNet 沒有公開的資料，這裡當作 REFUSED（docs/limits.md）。這裡只處理探測：真的查詢在 engine/sim/resolve.js
+ * 公共 DNS 的遞迴伺服器：查詢有 EDNS 就回 OPT；Google 的 UDP 大小 512、要 NSID 的話回 gpdns-機場代碼（Google 的說明文件寫的格式）；
+ * Cloudflare 1232、CHAOS 只回 id.server（資料中心的機場代碼），其他的 NOTIMP（nmap-service-probes 有 version.bind 的這一條）；
+ * Google 與 HiNet 的 CHAOS 沒有公開的資料，這裡當作 REFUSED（docs/limits.md）。IN 類別照遊戲的解析（ctx.lookup），都帶 RA
  */
-function resolverAnswer(q, cloudflare) {
+const PUBDNS = { google: { size: 512, nsid: 'gpdns-tpe' }, cloudflare: { size: 1232, id: 'TPE' } };
+function resolverAnswer(q, who, ctx = null) {
   const h = dnsHead(q);
   if (!h || h.qr || h.bad) return null;
   if (h.op !== 0 || !h.qd) return h.id + C(0x80 | (h.op << 3) | h.rd, 0x80 | 4) + Z(8);
-  return h.id + C(0x80 | h.rd, 0x80 | (h.qclass === 3 && cloudflare ? 4 : 5)) + '\0\x01' + Z(6) + h.question;
+  const p = PUBDNS[who] || { size: 1232 }, name = labelTxt(h.qname);
+  const nsid = h.edns && p.nsid && h.edns.opts.some((o) => o.code === 3) ? be16(3) + be16(p.nsid.length) + p.nsid : '';
+  const opt = h.edns ? optRR(p.size, h, nsid) : '';
+  if (h.qclass === 3) {
+    if (p.id && name === 'id.server' && (h.qtype === 16 || h.qtype === 255)) return dnsReply(h, 0x80 | h.rd, 0x80 | h.cd, [{ sec: 'an', name, cls: 3, type: 16, ttl: 0, rd: txtRd(p.id) }], opt);
+    return bare(h, 0x80 | h.rd, 0x80 | h.cd | (who === 'cloudflare' ? 4 : 5), opt);
+  }
+  if (h.qclass === 1 && ctx) {
+    const r = ctx.lookup(name, h.qtype);
+    if (r) return inReply(h, r, opt);
+  }
+  return bare(h, 0x80 | h.rd, 0x80 | h.cd | 5, opt);
 }
 
 // ───────────────────────── NTP ─────────────────────────
@@ -535,13 +677,13 @@ const DNS_NAME = { '8.8.8.8': 'google', '8.8.4.4': 'google', '1.1.1.1': 'cloudfl
 export function udpServe(state, devId, dst, port, data, env = {}) {
   const d = state.devices[devId];
   if (!d) return { silent: '沒有這台設備' };
-  const src = env.src != null ? env.src >>> 0 : 0, srcS = fmtIp(src), e = { src, sport: env.sport || 0 };
+  const src = env.src != null ? env.src >>> 0 : 0, srcS = fmtIp(src), e = { src, sport: env.sport || 0, from: env.from || null };
   const wall = SIM_EPOCH + (state.clock || 0) * 1000;
   const out = (key, r, why) => (r == null ? { key, silent: why } : typeof r === 'string' ? { key, d: r } : { key, ...r });
   // 網際網路上的主機
   if (d.kind === 'internet') {
     const ip = fmtIp(dst), h = (d.inet.hosts || []).find((x) => parseIp(x.ip) === dst) || {};
-    if (port === 53) return out('resolver', resolverAnswer(data, DNS_NAME[ip] === 'cloudflare'), `${h.name || ip} 看不懂這個封包（不是 DNS 的查詢），丟掉`);
+    if (port === 53) return out('resolver', resolverAnswer(data, DNS_NAME[ip], { lookup: dnsLookup(state, d, dst, e.from, true) }), `${h.name || ip} 看不懂這個封包（不是 DNS 的查詢），丟掉`);
     if (port === 123 && ip === INET_NTP) {
       return out('gntp', ntpAnswer(data, { li: 0, stratum: 1, refid: 'GOOG', prec: -20, rdelay: 0, rdisp: (10 + jit('gd' + state.clock, 40)) / 65536, refMs: wall - 1000 * (1 + jit('gr' + Math.floor(state.clock), 14)), nowMs: wall }),
         'time.google.com 只回答 client 模式（mode 3）的要求，其他的丟掉');
@@ -570,7 +712,7 @@ export function udpServe(state, devId, dst, port, data, env = {}) {
       const x = { li: 0, stratum: n.stratum, refid, prec: -10, rdelay: n.synced ? (2 + jit('rd/' + d.id, 40)) / 1000 : 0, rdisp: (n.synced ? 20 : 10) / 1000 + jit('rp/' + d.id, 30) / 1000, refMs: t - 1000 * (n.synced ? n.when || 0 : 16), nowMs: t, poll: Math.max(4, data.charCodeAt(2) || 0) };
       return out('ios-ntp', ntpAnswer(data, x), `${d.name} 的 NTP 只回答 client 模式的要求：陌生的 symmetric active（mode 1）不建立關聯，丟掉`);
     }
-    if (port === 53 && d.dnsProxy) return out('dnsmasq', dnsmasqAnswer(data, DNSMASQ[d.ont ? 'ont' : 'homerouter']), `${d.name} 的 dnsmasq 看不懂這個封包（不是 DNS 的查詢），丟掉`);
+    if (port === 53 && d.dnsProxy) return out('dnsmasq', dnsmasqAnswer(data, DNSMASQ[d.ont ? 'ont' : 'homerouter'], { lookup: dnsLookup(state, d, dst, e.from, true), forward: (raw) => dnsUpstream(state, d, raw) }), `${d.name} 的 dnsmasq 看不懂這個封包（不是 DNS 的查詢），丟掉`);
     if (port === 67) return { key: 'dhcpd', silent: `${d.name} 的 DHCP 伺服器對 DHCPINFORM 回的 DHCPACK 送到 ciaddr 的 68 埠：nmap 的探測把 ciaddr 填成 255.255.255.255，回答變成區網的廣播，不會回到 nmap 送出的那個埠` };
     if (port === 500 || port === 4500) return { key: 'ike', ...ike(d, data, e) };
     if (port === 1812 || port === 1813) return { key: 'radius', silent: `${d.name} 的 RADIUS 伺服器：要求沒有正確的 Message-Authenticator（不知道 shared secret），直接丟掉` };
@@ -585,7 +727,7 @@ export function udpServe(state, devId, dst, port, data, env = {}) {
   if (rw) return { key: rw === 'notify' ? 'statd' : rw, ...rpcUdp(state, d, rw, data, e, wall) };
   const k = daemonOf(d, 'udp', port), host = hostOf(d);
   switch (k) {
-    case 'named': return out('named', bindAnswer(data, VERS.bind, host), 'named 丟掉看不懂的封包（太短，或本身就是回應）');
+    case 'named': return out('named', bindAnswer(data, VERS.bind, host, { lookup: dnsLookup(state, d, dst, e.from, !!d.dnsForward) }), 'named 丟掉看不懂的封包（太短，或本身就是回應）');
     case 'chronyd': {
       // chronyd 4.5：向 time.google.com 對時（stratum 2）；client 回 server、陌生的 symmetric active 回 passive；poll 照抄對方的
       const x = { li: 0, stratum: 2, refid: ip4(INET_NTP), prec: -25, rdelay: (8 + jit('cd/' + d.id, 30)) / 1000, rdisp: (200 + jit('cp' + Math.floor((state.clock || 0) / NTP_POLL), 600)) / 1e6,
