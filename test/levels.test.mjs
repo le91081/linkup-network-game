@@ -19034,5 +19034,84 @@ console.log('\nFTP 與 SMTP 的腳本（ui/nmap-nse.js 的 ftp-anon、ftp-syst�
   const sp = await run('l147', 'amy', '-Pn -p 25 --script smtp-commands 198.51.100.25');
   ok(sp[idx(sp, /^25\/tcp +open/) + 1] === '|_smtp-commands: mx.partner.com, PIPELINING, SIZE 10240000, VRFY, ETRN, STARTTLS, ENHANCEDSTATUSCODES, 8BITMIME, DSN, SMTPUTF8, CHUNKING', '網際網路上的郵件主機（mx.partner.com，一樣是 Postfix）：smtp-commands 列的是它自己的名稱');
 }
+console.log('\nmysql-info（ui/nmap-nse.js 的 mysql.receiveGreeting 與 mysql-info；ui/nmap-srv.js 的 MySQL：salt 照 generate_user_salt）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { srvAt, srvReset, VERS } = await import('../src/ui/nmap-srv.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const IP = (await import('../src/engine/ip.js')).parseIp;
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const run = async (lv, from, line, solve = true) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); if (solve) L.solve(s); settle(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: (p, lines, append) => { out.file = (append ? out.file || '' : '') + lines.join('\n'); return ''; },
+    });
+    out.code = code; out.s = s;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const idx = (out, re, from = 0) => out.findIndex((l, i) => i >= from && re.test(l));
+  const CAPS = ['LongPassword', 'FoundRows', 'LongColumnFlag', 'ConnectWithDatabase', 'DontAllowDatabaseTableColumn', 'SupportsCompression', 'ODBCClient', 'SupportsLoadDataLocal',
+    'IgnoreSpaceBeforeParenthesis', 'Speaks41ProtocolNew', 'InteractiveClient', 'SwitchToSSLAfterHandshake', 'IgnoreSigpipes', 'SupportsTransactions', 'Speaks41ProtocolOld', 'Support41Auth'];
+  const EXT = ['SupportsMultipleStatments', 'SupportsMultipleResults', 'SupportsAuthPlugins'];
+  // escape_for_screen 之前的位元組（\xHH 換回來）
+  const unesc = (s) => s.replace(/\\x([0-9A-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  const block = (out) => { const i = idx(out, /^\| mysql-info: $/), r = []; for (let j = i; i >= 0 && j < out.length && out[j].startsWith('|'); j++) r.push(out[j]); return r; };
+
+  srvReset();
+  const u = await run('l11', 'web-1', '-Pn -p 3306 --script mysql-info 10.10.200.11'), b = block(u);
+  const capLine = (b.find((l) => l.startsWith('|   Some Capabilities: ')) || '').slice('|   Some Capabilities: '.length).split(', ');
+  const salt = unesc((b.find((l) => l.startsWith('|   Salt: ')) || '').slice('|   Salt: '.length));
+  ok(b.length === 9 && b[1] === '|   Protocol: 10' && b[2] === `|   Version: ${VERS.mysql}` && b[3] === '|   Thread ID: 9' && b[4] === '|   Capabilities flags: 65535'
+    && capLine.length === 19 && [...capLine.slice(0, 16)].sort().join() === [...CAPS].sort().join() && [...capLine.slice(16)].sort().join() === [...EXT].sort().join()
+    && b[6] === '|   Status: Autocommit' && b[7].startsWith('|   Salt: ') && b[8] === '|_  Auth Plugin Name: caching_sha2_password',
+    'Ubuntu 的 mysqld 8.0：Protocol 10、版本、Thread ID、能力旗標 65535；Some Capabilities 是 16 個加上延伸的 3 個（各自照 pairs 的順序）；Autocommit；caching_sha2_password');
+  ok(salt.length === 20 && [...salt].every((c) => c.charCodeAt(0) >= 1 && c.charCodeAt(0) <= 0x7f && c !== '$') && /\\x[0-9A-F]{2}/.test(b[7]),
+    'Salt：20 個位元組，都在 0x01–0x7f、沒有 $（generate_user_salt），控制字元 nmap 印成 \\xHH（escape_for_screen）');
+  // 伺服器那邊：salt 的兩段接起來就是 nmap 收到的
+  srvReset();
+  const s11 = u.s, raw = srvAt(s11, Object.values(s11.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === IP('10.10.200.11'))).id, IP('10.10.200.11'), 3306, { now: () => NOW }).raw();
+  const g = raw.open()[0].d, z = g.indexOf('\0', 5), s1 = g.slice(z + 5, z + 13), s2 = g.slice(z + 32, z + 44);
+  ok(g.charCodeAt(4) === 10 && g.slice(5, z) === VERS.mysql && s1 + s2 === salt && g.charCodeAt(z + 44) === 0 && g.slice(z + 14, z + 16) === '\xff\xff' && g.slice(z + 19, z + 21) === '\xff\xdf' && g.charCodeAt(z + 21) === 21,
+    'Handshake v10 的 salt 分兩段（8 + 12，後面一個 0）；能力旗標 0xffff / 0xdfff、auth-plugin-data 的長度 21（SCRAMBLE_LENGTH + 1）');
+  const c9 = await run('l73', 'pc', '-Pn -p 3306 --script mysql-info 10.0.50.20', false), b9 = block(c9);
+  ok(b9[2] === '|   Version: 9.1.0' && b9[1] === '|   Protocol: 10' && b9.at(-1) === '|_  Auth Plugin Name: caching_sha2_password', '容器的 mysql（9.1.0）：一樣的欄位，版本是容器的');
+  const x = await run('l11', 'web-1', '-Pn -p 3306 --script mysql-info -oX out.xml 10.10.200.11'), xml = x.file || '';
+  ok(/<script id="mysql-info" output="&#xa;  Protocol: 10&#xa;  Version: /.test(xml) && /<elem key="Protocol">10<\/elem>/.test(xml) && /<elem key="Thread ID">\d+<\/elem>/.test(xml)
+    && /<table key="Some Capabilities">\n(?:<elem>\w+<\/elem>\n){19}<\/table>/.test(xml) && /<elem key="Auth Plugin Name">caching_sha2_password<\/elem>/.test(xml),
+    '-oX：每個欄位是 elem，Some Capabilities 是 19 個 elem 的 table（有 __tostring 的表格在 XML 照欄位輸出）');
+
+  // 錯誤封包（Host … is not allowed）：-vv 以上才輸出；-sV 說 unauthorized 的不跑
+  const offRun = (sess, o = {}) => {
+    const out = [];
+    const P = { number: 3306, protocol: 'tcp', state: 'open', sd: { name: 'mysql', method: 'probed', conf: 10, tunnel: 'none', cpe: [], ...(o.extra ? { extrainfo: o.extra } : {}) }, scripts: [] };
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: '', toSec: 1, registry: {}, ports: [P] };
+    const S = { net: offNet(() => ({ key: 'test', raw: sess })), start: 0, intensity: 7, verbose: o.v ?? 0, debugging: o.d ?? 0, excluded: () => false, hosts: [H],
+      out: (t, l) => out.push(...l.split('\n')), begin() {}, finish() {}, epoch: (t) => NOW / 1000 + t,
+      nsock: () => {}, random: Math.random, scripts: [{ id: 'mysql-info', forced: false, named: true }] };
+    const it = nseScan(S);
+    while (!it.next().done);
+    return { out, P };
+  };
+  const msg = "Host '192.0.2.1' is not allowed to connect to this MySQL server", pkt = '\xff\x6a\x04' + msg;
+  const errSrv = () => ({ open: () => [{ dt: 0.0005, d: String.fromCharCode(pkt.length) + '\0\0\0' + pkt }, { dt: 0.0001, close: 'fin' }], data: () => [] });
+  const e0 = offRun(errSrv, { d: 1 }), e2 = offRun(errSrv, { v: 2 }), eu = offRun(errSrv, { extra: 'unauthorized' });
+  ok(!e0.P.scripts.length && has(e0.out, new RegExp(`\\] MySQL error: ${msg.replace(/\./g, '\\.')}$`)) && e2.P.scripts.length === 1 && e2.P.scripts[0].tab && e2.P.scripts[0].tab.get('MySQL Error') === msg
+    && !eu.P.scripts.length && !has(eu.out, /mysql-info/),
+    '伺服器先送錯誤封包（0xff、1130 Host … is not allowed）：-d 印 MySQL error，輸出只有 -vv 以上才有（MySQL Error）；-sV 的 extrainfo 是 unauthorized 的埠 mysql-info 不跑');
+  srvReset();
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

@@ -950,7 +950,8 @@ function mysqlSrv(ver, seed, o = {}) {
   const n = (mysqlConns.get(seed) || 0) + 1;
   mysqlConns.set(seed, n);
   const id = 8 + n;
-  const salt = noiseBytes('salt' + seed + id, 20, 0x21, 0x7e);
+  // generate_user_salt（crypt_genhash_impl.cc）：亂數的每個位元組 & 0x7f，0 變 1、$ 變 %（要是合法的 UTF-8）
+  const salt = noiseBytes('salt' + seed + id, 20, 0, 0x7f).replace(/[\0$]/g, (c) => (c === '\0' ? '\x01' : '%'));
   const p = C(10) + ver + '\0' + le32(id) + salt.slice(0, 8) + '\0' + '\xff\xff' + C(0xff) + '\x02\0' + '\xff\xdf' + C(21) + '\0'.repeat(10) + salt.slice(8) + '\0' + 'caching_sha2_password\0';
   let buf = '', done = false, want = 1;
   const g = o.tls ? tlsGate(o.tls) : null;

@@ -165,6 +165,9 @@
     - MySQL：SSL request 之後交握；mysqld 自己產生的 CA 與伺服器憑證（CN 帶版本、序號 1 與 2、十年、只有 basicConstraints，憑證鏈帶著 CA；容器從第一次啟動算）；8.0、8.4、9.x 各自的加密套件，群組只有 P-256 / P-384 / P-521，DH 固定 ffdhe2048（9.x 自動），一定要求用戶端憑證
     - PostgreSQL 16：SSLRequest 回 S 再交握（snakeoil、TLS 1.2 起、伺服器的順序、只有 secp256r1、RFC 3526 的 DH、沒有 ticket 與 session cache），交握之後再送 SSLRequest 是不支援的協定；Docker 的映像檔回 N
     - nsock 的交握：伺服器的群組沒有 X25519 先 HelloRetryRequest（多一趟來回），要求用戶端憑證的多一個 CertificateRequest、用戶端回空的 Certificate；TLS 1.2 的整批也有 CertificateRequest
+  - (f5c) mysql-info（2026-12-21）：照 mysql.lua 的 receiveGreeting 與腳本的原始碼：Protocol、Version、Thread ID、Capabilities flags、Some Capabilities（mysql.lua 的兩個表格用 pairs 走，每次執行的順序不一樣，延伸的三個排在後面）、Status（2 是 Autocommit）、Salt、Auth Plugin Name；-oX 的 Some Capabilities 是 table
+    - 伺服器的 salt 照 generate_user_salt（crypt_genhash_impl.cc）：20 個位元組，每個 & 0x7f、0 變 1、$ 變 %，有控制字元（nmap 印成 \xHH）；以前的模型只用可以印的字元
+    - 錯誤封包（Host … is not allowed）照原始碼：-d 印 MySQL error，-vv 以上才輸出 MySQL Error；-sV 的 extrainfo 有 unauthorized、too many connection 的埠不跑（遊戲裡的 MySQL 沒有帳號的模型，不會送這個封包）
   - (f5a1)、(f5a2)、(f5b) ftp-anon、ftp-syst、smtp-commands（2026-12-21）：照 ftp.lua、smtp.lua 與腳本的原始碼，拿掉「還沒做」的提示；nmap 的 vsftpd 模型照 3.0.5 的原始碼（prelogin.c、postlogin.c、privops.c、features.c、tunables.c、standalone.c）重寫
     - 登入前只認 USER、PASS、QUIT、FEAT、OPTS：SYST、STAT、HELP、AUTH TLS（ssl_enable=NO）這些都是 `530 Please login with USER and PASS.`，錯第 11 次只回 `500 Too many errors.` 就關；GET 這類 HTTP 的指令 500 關掉；空行不回；PASS 失敗等 1 秒才回 530 Login incorrect.，第 3 次回完就關；帳號照伺服器「檔案」分頁的 FTP 帳號（跟終端機的 ftp 一樣）
     - 區網的 Ubuntu（anonymous_enable=NO）：ftp-anon、ftp-syst 都登不進去，沒有輸出；網際網路上的 ftp.example.org（anonymous_enable=YES、local_enable=NO）：anonymous 登入 230，別的帳號 USER 就是 530 This FTP server is anonymous only.

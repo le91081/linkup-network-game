@@ -1174,7 +1174,10 @@ const LDAP_STARTTLS = '\x30\x1d\x02\x01\x01\x77\x18\x80\x16' + '1.3.6.1.4.1.1466
 // ── mysql.lua ──
 /** SSL request（HandshakeResponse 的前 32 個位元組，序號 1）：CLIENT_SSL 與 sslcert 選的旗標、最大封包 16 MiB、latin1_swedish_ci */
 const MYSQL_SSLREQ = '\x20\0\0\x01' + '\x85\xae\0\0' + '\0\0\0\x01' + '\x08' + '\0'.repeat(23);
-/** mysql.receiveGreeting：4 個位元組的標頭（長度只看最低的位元組），收不到是 nmap.new_try 的例外（先關 socket、印 receiveGreeting(): failed） */
+/**
+ * mysql.receiveGreeting：4 個位元組的標頭（長度只看最低的位元組），收不到是 nmap.new_try 的例外（先關 socket、印 receiveGreeting(): failed）。
+ * 回傳 { ok, proto, version, threadid, salt, caps, charset, status, ext, plugin }（v10 以外 caps 是 null），錯誤封包是 { ok: false, err }
+ */
 function* mysqlGreeting(A, k) {
   const fail = (err) => { A.close(k); A.debug(1, 'receiveGreeting(): failed'); return A.tryFail(err); };
   let x = yield* A.recvBytes(k, 4);
@@ -1188,24 +1191,35 @@ function* mysqlGreeting(A, k) {
   if (proto === 0xff) { unpackAt(data, p, 2, W); return { ok: false, err: data.slice(p + 2) }; }
   const z = data.indexOf('\0', p);
   if (z < 0) throw luaErr(W, "bad argument #2 to 'unpack' (unfinished string for format 'z')");
-  p = z + 1; unpackAt(data, p, 4, W); p += 4;
+  const version = data.slice(p, z);
+  p = z + 1; unpackAt(data, p, 4, W);
+  const threadid = (data.charCodeAt(p) | (data.charCodeAt(p + 1) << 8) | (data.charCodeAt(p + 2) << 16) | (data.charCodeAt(p + 3) << 24)) >>> 0;
+  p += 4;
+  const info = { ok: true, proto, version, threadid, caps: null };
   if (proto !== 10) {
     if (proto === 9) { if (data.indexOf('\0', p) < 0) throw luaErr(W, "bad argument #2 to 'unpack' (unfinished string for format 'z')"); }
     else A.debug(2, `Unknown MySQL protocol version: ${proto}`);
-    return { ok: true, caps: null };
+    return info;
   }
   unpackAt(data, p, 11, W);
-  const caps = data.charCodeAt(p + 9) | (data.charCodeAt(p + 10) << 8);
+  info.salt = data.slice(p, p + 8);
+  const caps = (info.caps = data.charCodeAt(p + 9) | (data.charCodeAt(p + 10) << 8));
   p += 11;
   if (p + 1 < data.length) {
     unpackAt(data, p, 16, W);
-    const ext = data.charCodeAt(p + 3) | (data.charCodeAt(p + 4) << 8), apl = data.charCodeAt(p + 5);
+    info.charset = data.charCodeAt(p); info.status = data.charCodeAt(p + 1) | (data.charCodeAt(p + 2) << 8);
+    const ext = (info.ext = data.charCodeAt(p + 3) | (data.charCodeAt(p + 4) << 8)), apl = data.charCodeAt(p + 5);
     if (data.slice(p + 6, p + 16) !== '\0'.repeat(10)) A.debug(2, 'reserved bytes are not nulls');
     p += 16;
-    if (caps & 0x8000) { const n = Math.max(13, apl - 8) - 1; unpackAt(data, p, n + 1, W); p += n + 1; }
-    if (ext & 0x08 && data.indexOf('\0', p) < 0) throw luaErr(W, "bad argument #2 to 'unpack' (unfinished string for format 'z')");
+    // 後半的 salt：max(13, 長度 - 8) - 1 個位元組，後面跳過一個（結尾的 0）
+    if (caps & 0x8000) { const n = Math.max(13, apl - 8) - 1; unpackAt(data, p, n + 1, W); info.salt += data.slice(p, p + n); p += n + 1; }
+    if (ext & 0x08) {
+      const e = data.indexOf('\0', p);
+      if (e < 0) throw luaErr(W, "bad argument #2 to 'unpack' (unfinished string for format 'z')");
+      info.plugin = data.slice(p, e);
+    }
   }
-  return { ok: true, caps };
+  return info;
 }
 
 // ── vnc.lua ──
@@ -3284,6 +3298,11 @@ function* ftpOpen(A, o) {
   return c;
 }
 const FTP_RULE = (H, P) => pos([21, 990], ['ftp', 'ftps'])(H, P);
+/** mysql.lua 的 Capabilities 與 ExtCapabilities（mysql-info 的 bitset 用 pairs 走） */
+const MYSQL_CAPS = { LongPassword: 0x1, FoundRows: 0x2, LongColumnFlag: 0x4, ConnectWithDatabase: 0x8, DontAllowDatabaseTableColumn: 0x10, SupportsCompression: 0x20, ODBCClient: 0x40,
+  SupportsLoadDataLocal: 0x80, IgnoreSpaceBeforeParenthesis: 0x100, Speaks41ProtocolNew: 0x200, InteractiveClient: 0x400, SwitchToSSLAfterHandshake: 0x800, IgnoreSigpipes: 0x1000,
+  SupportsTransactions: 0x2000, Speaks41ProtocolOld: 0x4000, Support41Auth: 0x8000 };
+const MYSQL_EXTCAPS = { SupportsMultipleStatments: 0x1, SupportsMultipleResults: 0x2, SupportsAuthPlugins: 0x8 };
 const FTP_SCRIPTS = {
   // ftp-anon：用 anonymous / IEUser@ 登入；成功再 PASV、LIST 列目錄（預設最多 20 行，-v 不限）
   'ftp-anon': {
@@ -3354,6 +3373,33 @@ const FTP_SCRIPTS = {
   },
 };
 Object.assign(SCRIPTS, FTP_SCRIPTS);
+
+// ───────────────────────── MySQL（mysql-info） ─────────────────────────
+Object.assign(SCRIPTS, {
+  // mysql-info：連上就收到的 Handshake（receiveGreeting）；-sV 的 extrainfo 說不給連（unauthorized、too many connections）就不跑
+  'mysql-info': {
+    rule: (H, P) => (P.number === 3306 || P.ver.name === 'mysql') && P.protocol === 'tcp' && P.state === 'open' && !/[Uu]nauthorized|[Tt]oo many connection/.test(P.ver.extrainfo || ''),
+    *action(A, H, P) {
+      const c = yield* A.connect();
+      if (!c.sock) { A.debug(1, `error connecting: ${c.err}`); return undefined; }
+      A.keep(c.sock); // 沒有關：垃圾回收才關
+      const g = yield* mysqlGreeting(A, c.sock);
+      // 錯誤封包（Host '…' is not allowed to connect…）：-vv 以上才輸出
+      if (!g.ok) { A.debug(1, `MySQL error: ${g.err}`); return A.verbose > 1 ? { tab: new Map([['MySQL Error', g.err]]) } : undefined; }
+      const out = new Map([['Protocol', g.proto], ['Version', g.version], ['Thread ID', g.threadid]]);
+      if (g.proto === 10) {
+        out.set('Capabilities flags', g.caps);
+        const caps = A.pairs(Object.keys(MYSQL_CAPS)).filter((k) => g.caps & MYSQL_CAPS[k]);
+        if (g.ext != null) caps.push(...A.pairs(Object.keys(MYSQL_EXTCAPS)).filter((k) => g.ext & MYSQL_EXTCAPS[k]));
+        if (caps.length) out.set('Some Capabilities', new Tostr(caps, caps.join(', ')));
+        if (g.status != null) out.set('Status', g.status === 2 ? 'Autocommit' : g.status);
+        out.set('Salt', g.salt);
+        if (g.plugin != null) out.set('Auth Plugin Name', g.plugin);
+      }
+      return { tab: out };
+    },
+  },
+});
 
 // ───────────────────────── SMTP（smtp-commands） ─────────────────────────
 /** Lua 的 %s（空白、\t、\n、\v、\f、\r） */
@@ -3477,7 +3523,6 @@ const MISSING_PORT = {
   'knx-gateway-info': pos([3671], ['efcp'], ['udp']), 'maxdb-info': vpos([7210], ['maxdb']), 'mongodb-databases': pos([27017], ['mongodb', 'mongod']), 'mongodb-info': pos([27017], ['mongodb', 'mongod']),
   // mssql.Helper.GetTargetInstances：規則裡就先做 Helper.Discover（問 1434/udp 的 SSRP、SMB 的具名管道）
   'ms-sql-ntlm-info': () => true,
-  'mysql-info': (H, P) => (P.number === 3306 || P.ver.name === 'mysql') && P.protocol === 'tcp' && P.state === 'open' && !/[Uu]nauthorized|[Tt]oo many connection/.test(P.ver.extrainfo || ''),
   'nat-pmp-info': pos([5351], ['nat-pmp'], ['udp']), 'nbns-interfaces': pnum([137], ['udp']), 'ncp-serverinfo': pos([524], ['ncp']), 'netbus-info': pos([12345], ['netbus']),
   'nntp-ntlm-info': pos([119, 433, 563], ['nntp', 'snews']), 'ntp-info': pos([123], ['ntp'], ['udp', 'tcp']), 'openflow-info': vpos([6633, 6653], ['openflow']), 'openlookup-info': vpos([5850], ['openlookup']),
   'pop3-capabilities': pos([110, 995], ['pop3', 'pop3s']), 'pop3-ntlm-info': pos([110, 995], ['pop3', 'pop3s']),

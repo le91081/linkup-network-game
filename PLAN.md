@@ -9,7 +9,7 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5c) mysql-info；之後是 (f5d) – (f5h)、(f6)、(g)、收尾，再改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5d) dns-nsid、dns-recursion；之後是 (f5e) – (f5h)、(f6)、(g)、收尾，再改 169.254 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
 | 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的九項（第 64 階段的表最後九列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
@@ -57,7 +57,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f5c) mysql-info | ⬜ | mysqld 8.0.46 與容器的 8.0、8.4、9.x：Protocol、Version、Thread ID、Capabilities flags、Some Capabilities、Status、Salt、Auth Plugin Name；連不上的（Host is not allowed）照原始碼 | 小 |
 | (f5d) dns-nsid、dns-recursion | ⬜ | named（BIND 9.18）、dnsmasq、網際網路上的 DNS：EDNS 的 NSID、id.server 與 version.bind（CHAOS）；有沒有遞迴 | 小到中等 |
 | (f5e) ntp-info | ⬜ | chronyd、IOS 的 ntp master、網際網路上的 NTP：mode 3 的時間查詢與 mode 6 的 READVAR（各家答不答、回哪些變數）；也記到 clock-skew 用的 datetime_skew | 中等 |
 | (f5f) rtsp-methods | ⬜ | mediamtx（gortsplib）：OPTIONS 回的 Public | 小 |
