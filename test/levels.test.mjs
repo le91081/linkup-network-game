@@ -19791,5 +19791,63 @@ console.log('\nclock-skew（ui/nmap-nse.js：formulas.mean_stddev、formulas.med
     && ['<elem key="count">1</elem>', '<elem key="mean">-0.0</elem>', '<elem key="stddev">0</elem>', '<elem key="median">-0.0</elem>'].every((e) => el.includes(e)) && el.length === 111,
     '遊戲裡的 -sC：兩台 Samba 的時間差都是 0（減掉一半的 srtt），主機底下不印，Post-scan 把兩台列在 0s 底下；-vv 才印「0s」；clock-skew 依賴 smb2-time，在第 2 個 runlevel；XML 是一般的 Lua table（順序照 pairs）');
 }
+console.log('\nnmap --iflist（ui/nmap-iflist.js：output.cc 的 print_iflist；libdnet 的 intf_loop、route_loop，netutil.cc 的 routecmp）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line, o = {}) => {
+    const out = [], files = {};
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: o.root ?? true, env: {}, user: o.root === false ? 'user' : 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: () => ({ errno: 'ENOENT' }),
+      writeFile: (p, l, app) => { files[p] = (app ? files[p] || [] : []).concat(l); return ''; },
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return { out, code, files };
+  };
+  const s35 = lv('l35'), a = await run(s35, 'pc1', '--iflist');
+  const txt = a.out.join('\n');
+  ok(a.code === 0 && txt === [
+    'Starting Nmap 7.94SVN ( https://nmap.org ) at 2026-01-05 09:00 CST',
+    '************************INTERFACES************************',
+    'DEV  (SHORT) IP/MASK                             TYPE     UP MTU   MAC',
+    'lo   (lo)    127.0.0.1/8                         loopback up 65536',
+    'lo   (lo)    ::1/128                             loopback up 65536',
+    'eth0 (eth0)  10.1.0.50/24                        ethernet up 1500  F8:B1:56:75:3E:41',
+    'eth0 (eth0)  2001:db8:1:0:7c2:aa72:c062:1ceb/64  ethernet up 1500  F8:B1:56:75:3E:41',
+    'eth0 (eth0)  fe80::22c5:4340:941c:fe65/64        ethernet up 1500  F8:B1:56:75:3E:41',
+    'eth0 (eth0)  2001:db8:1:0:cc40:be74:1b57:c753/64 ethernet up 1500  F8:B1:56:75:3E:41',
+    '',
+    '**************************ROUTES**************************',
+    'DST/MASK                             DEV  METRIC GATEWAY',
+    '10.1.0.0/24                          eth0 0',
+    '0.0.0.0/0                            eth0 0      10.1.0.1',
+    '::1/128                              lo   0',
+    '2001:db8:1:0:7c2:aa72:c062:1ceb/128  eth0 0',
+    '2001:db8:1:0:cc40:be74:1b57:c753/128 eth0 0',
+    'fe80::22c5:4340:941c:fe65/128        eth0 0',
+    '::1/128                              lo   256',
+    '2001:db8:1::/64                      eth0 100',
+    'fe80::/64                            eth0 1024',
+    'ff00::/8                             eth0 256',
+    '::/0                                 eth0 100    fe80::223:ebff:fee4:a41',
+    '',
+  ].join('\n'),
+    'IPv6 的主機：一個位址一行（IPv6 照 /proc/net/if_inet6 的雜湊順序），路由先 IPv4 再 IPv6、前綴長的在前、metric 小的在前；local 表的 /128 與 ff00::/8 也在；欄寬照 NmapOutputTable，最後一格後面不補空白；印完就結束（沒有 Nmap done，結束碼 0）');
+  const s73 = lv('l73'), b = await run(s73, 'dk', '--iflist -oN /tmp/if.txt'), c = await run(s73, 'dk', '--iflist -oX -'), u = await run(s73, 'dk', '--iflist', { root: false });
+  const bt = b.out.join('\n');
+  ok(b.code === 0 && /\neth1 +\(eth1\) +\(none\)\/0 +ethernet up 1500  F8:BC:12:14:2F:82\n/.test(bt) && /\ndocker0 +\(docker0\) +172\.17\.0\.1\/16 +ethernet up 1500  02:42:5E:9A:1C:07\n/.test(bt)
+    && b.out.filter((l) => /^veth[0-9a-f]{7} +\(veth[0-9a-f]{7}\) +\(none\)\/0 +ethernet up 1500  [0-9A-F:]{17}$/.test(l)).length === 3 && /\n172\.17\.0\.0\/16 +docker0 0\n/.test(bt)
+    && (b.files['/tmp/if.txt'] || []).join('\n') === bt.split('\n').slice(1).join('\n') && c.code === 0 && c.out.length === 0 && u.code === 0 && u.out.join('\n') === bt,
+    'docker 的主機：沒有 IPv4 的網路卡是 (none)/0，docker0 與每個容器的 veth；-oN 也寫進去（Starting 那一行沒有）；-oX - 什麼都沒有；不用 root 也可以');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

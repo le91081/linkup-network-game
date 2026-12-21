@@ -10,6 +10,7 @@ import { lookupRoute } from '../engine/sim.js';
 import { nmapProbe, osProbe, isOwn, srcFor, icmpLimiter, udpPayloads } from '../engine/nmapscan.js';
 import { loadOsDb, osScan, osOutput, probeFrame as osProbeFrame, replyFrame as osReplyFrame } from './nmap-os.js';
 import { routeState, traceRemote, traceDirect, traceOutput, ispHopMs } from './nmap-route.js';
+import { iflistTables } from './nmap-iflist.js';
 import { TH, kernelIpid } from '../engine/osstack.js';
 import { osOf } from '../engine/sim/core.js';
 import { ultraScan, newTo, basePorts, adjustTo } from '../engine/nmapengine.js';
@@ -1251,7 +1252,6 @@ export async function nmapRun(argv, ctx) {
     if (o.spoofsource) o.unsup.push('-S（假的來源位址）');
     if (o.fragscan) o.unsup.push('-f / --mtu（切成小片段）');
     if (o.pingtype & PG.ICMP_MASK) o.unsup.push('-PM（ICMP Address Mask ping）');
-    if (dl.iflist) o.unsup.push('--iflist');
     if (o.forcedPriv && !ctx.root) o.unsup.push('一般帳號加 --privileged（開不了 raw socket）');
     if (o.input && o.input.stdin) o.unsup.push('-iL -（從標準輸入讀目標）');
     if (o.unsup.length) { ctx.hint(`這個模擬的 nmap 還沒有做：${o.unsup.join('、')}`); return 1; }
@@ -1305,7 +1305,17 @@ export async function nmapRun(argv, ctx) {
       excludeText = r.text;
     }
     if (dl.raw && (!o.root || o.connectscan)) error(`You have specified some options that require raw socket access.\nThese options will not be honored ${o.root ? 'for TCP Connect scan' : 'without the necessary privileges'}.`);
-
+    // --iflist（nmap_main：apply_delayed_options 之後、--route-dst 之後）：介面與路由的兩個表格（LOG_PLAIN，-oN 也有），印完就 exit(0)，沒有 Nmap done
+    if (dl.iflist) {
+      const { irows, rrows } = iflistTables(st(), dev0);
+      LG.lw(LOG_PLAIN, '************************INTERFACES************************\n');
+      LG.lw(LOG_PLAIN, printableTable(irows) + '\n');
+      LG.flush();
+      LG.lw(LOG_PLAIN, '**************************ROUTES**************************\n');
+      LG.lw(LOG_PLAIN, printableTable(rrows) + '\n');
+      LG.flush();
+      throw new Exit(0);
+    }
 
     // XML 的開頭（xml-stylesheet、註解、nmaprun、每一種掃描的 scaninfo、verbose、debugging），-oN / -oG 的第一行；-v 的話 -oG 再寫掃了哪些埠
     {
