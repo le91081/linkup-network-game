@@ -19292,5 +19292,122 @@ console.log('\nntp-info（ui/nmap-nse.js：mode 3 的時間要求、mode 6 的 R
   const z = offRun(() => null);
   ok(!z.P.scripts.length && z.P.state === 'open|filtered' && z.out.length === 0, '兩個要求都沒有回應：沒有輸出，埠還是 open|filtered');
 }
+console.log('\nrtsp-methods（ui/nmap-nse.js 的 rtsp.lua：Client 的 exch（收不到重連再送，最多三次）、Response:new；MediaMTX 的 gortsplib 回的 Public）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const run = async (lv, from, line) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s);
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const PUB = 'DESCRIBE, ANNOUNCE, SETUP, PLAY, RECORD, PAUSE, GET_PARAMETER, TEARDOWN';
+
+  const a = await run('l184', 'hqpc', '-Pn -p 554 --script rtsp-methods 10.22.0.30');
+  const x = await run('l184', 'hqpc', '-Pn -p 554 --script rtsp-methods -oX - 10.22.0.30'), xs = x.join('\n');
+  ok(has(a, new RegExp(`^\\|_rtsp-methods: ${PUB}$`)) && xs.includes(`<script id="rtsp-methods" output="${PUB}"><elem>DESCRIBE</elem>\n<elem>ANNOUNCE</elem>`) && xs.includes('<elem>TEARDOWN</elem>\n</script>'),
+    'NVR（MediaMTX）：OPTIONS * 回 200，Public 照 gortsplib 的順序（MediaMTX 沒有 OnSetParameter，所以沒有 SET_PARAMETER）；-oX 是逗號切開的每一個方法');
+  const b = await run('l184', 'hqpc', '-Pn -p 554 -sV --script rtsp-methods --script-args rtsp-methods.path=rtsp://10.22.0.30/cam1 10.22.0.30');
+  ok(has(b, new RegExp(`^\\|_rtsp-methods: ${PUB}$`)) && has(b, /^\|     RTSP\/1\.0 400 Bad Request$/),
+    'rtsp-methods.path 換成 rtsp:// 的網址也一樣；-sV 的 RTSPRequest 探測沒有 CSeq，gortsplib 回 400');
+
+  // 離線的伺服器：收不到、錯誤的回應
+  const offRun = (sess, o = {}) => {
+    const out = [];
+    const P = { number: 554, protocol: 'tcp', state: 'open', ver: { name: 'rtsp', conf: 3, tunnel: 'none', cpe: [] }, sd: { name: 'rtsp', method: 'table', conf: 3, tunnel: 'none', cpe: [] }, scripts: [] };
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: '', toSec: 1, registry: {}, ports: [P] };
+    const S = { net: offNet(() => ({ key: 'test', raw: sess })), start: 0, intensity: 7, verbose: 0, debugging: o.d ?? 0, excluded: () => false, hosts: [H],
+      out: (t, l) => out.push(...l.split('\n').map((y) => `${t.toFixed(2)} ${y}`)), begin() {}, finish() {}, epoch: (t) => NOW / 1000 + t,
+      nsock: () => {}, random: Math.random, scripts: [{ id: 'rtsp-methods', forced: false, named: true }] };
+    const it = nseScan(S);
+    while (!it.next().done);
+    return { out, P };
+  };
+  let conns = 0, reqs = [];
+  const quiet = () => { conns++; return { open: () => [], data: (d) => { reqs.push(d); return []; } }; };
+  const q = offRun(quiet, { d: 2 });
+  ok(!q.P.scripts.length && conns === 4 && reqs.length === 3 && reqs.every((r) => r === 'OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n')
+    && has(q.out, /^30\.\d\d NSE: \[rtsp-methods M:[0-9a-f]+ 192\.0\.2\.10:554\] Failed to receive response from server \(TIMEOUT\)$/),
+    '不回的伺服器：每次等 10 秒，收不到就關掉、重連再送（CSeq 還是 1），三次之後放棄（連了四次），-d2 印 Failed to receive response from server (TIMEOUT)');
+  const reply = (r) => () => ({ open: () => [], data: () => [{ dt: 0.0003, d: r }] });
+  const nf = offRun(reply('RTSP/1.0 404 Not Found\r\nCSeq: 1\r\nServer: gortsplib\r\n\r\n'), { d: 1 }), nf0 = offRun(reply('RTSP/1.0 404 Not Found\r\nCSeq: 1\r\n\r\n'));
+  const one = offRun(reply('RTSP/1.0 200 OK'), { d: 1 }), bad = offRun(reply('RTSP/1.0 200 OK\r\nCSeq 1\r\n\r\n'), { d: 1 });
+  ok(has(nf.out, /^0\.\d\d NSE: rtsp-methods against 192\.0\.2\.10:554 threw an error!$/) && has(nf.out, /^0\.\d\d \/usr\/bin\/\.\.\/share\/nmap\/nselib\/stringaux\.lua:58: bad argument #1 to 'find' \(string expected, got nil\)$/)
+    && nf0.P.scripts.length === 1 && nf0.P.scripts[0].str === 'ERROR: Script execution failed (use -d to debug)'
+    && has(one.out, /scripts\/rtsp-methods\.nse:55: attempt to index a nil value \(field 'headers'\)$/) && has(bad.out, /nselib\/rtsp\.lua:116: table index is nil$/),
+    '回應沒有 Public（不管狀態碼）：strsplit 拿到 nil 出錯；只有一行的回應沒有 headers、不是「名稱: 值」的標頭也出錯（-d 印錯誤，不然是 Script execution failed）');
+}
+console.log('\nsip-methods（ui/nmap-nse.js 的 sip.lua：Session、Request 的 __tostring、Response:getHeader；Asterisk 的 Allow、SBC 沒有 Allow）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const run = async (lv, from, line) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s);
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const ALLOW = 'OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, MESSAGE, REFER';
+
+  // --script-trace 看送出去的要求（十六進位的右半邊拼回來）
+  const u = await run('l95', 'bpc', '-sU -Pn -p 5060 --script sip-methods --script-trace 10.1.0.20');
+  const hex = u.join('\n').split('\n').filter((l) => /^(NSE: UDP \S+ > 10\.1\.0\.20:5060 \| )?[0-9a-f]{8}: /.test(l)).map((l) => l.replace(/^NSE: UDP \S+ > \S+ \| /, ''));
+  const sent = hex.map((l) => l.slice(10, 58).trim().split(' ').map((h) => String.fromCharCode(parseInt(h, 16))).join('')).join('');
+  const m = sent.match(/^OPTIONS sip:10\.1\.0\.20 SIP\/2\.0\r\nVia: SIP\/2\.0\/UDP 10\.2\.0\.50:(\d+);rport;branch=z9hG4bK[A-Za-z0-9_]{25}\r\nMax-Forwards: 70\r\nFrom: "Nmap NSE" <sip:user@10\.1\.0\.20>;tag=[A-Za-z0-9_]{20}\r\nTo: "Nmap NSE" <sip:user@10\.1\.0\.20>\r\nCall-ID: [A-Za-z0-9_]{60}\r\nCSeq: 1234 OPTIONS\r\nUser-Agent: Nmap NSE\r\nContact: "Nmap NSE" <sip:user@10\.2\.0\.50:(\d+)>\r\nExpires: 300\r\nAllow: PRACK, INVITE ,ACK, BYE, CANCEL, UPDATE, SUBSCRIBE,NOTIFY, REFER, MESSAGE, OPTIONS\r\nAccept: application\/sdp\r\nContent-Length: {2}0\r\n\r\n$/);
+  ok(m && m[1] === m[2] && +m[1] > 1024 && has(u, new RegExp(`^\\|_sip-methods: ${ALLOW}$`)),
+    'UDP：要求照 sip.lua 的 Request:__tostring（Via 與 Contact 是本機的位址與埠，branch、tag、Call-ID 是亂數），Asterisk（PJSIP）回 200 OK，印 Allow');
+  const t = await run('l95', 'bpc', '-Pn -p 5060 --script sip-methods -oX - 10.1.0.20'), ts = t.join('\n');
+  ok(ts.includes(`<script id="sip-methods" output="${ALLOW}"><elem>OPTIONS</elem>\n<elem>REGISTER</elem>`) && ts.includes('<elem>REFER</elem>\n</script>'), 'TCP 也一樣（Via 是 SIP/2.0/TCP）；-oX 是逗號切開的每一個方法');
+  const sbc = await run('l117', 'pc-v', '-sU -Pn -p 5060 --script sip-methods 198.51.100.60');
+  ok(has(sbc, /^5060\/udp open  sip$/) && !has(sbc, /sip-methods/), '雲端總機業者的 SBC：回 200 OK 但沒有 Allow，沒有輸出');
+
+  // 離線的伺服器：401（沒有 Allow）、不回
+  const offRun = (srv) => {
+    const out = [];
+    const P = { number: 5060, protocol: 'udp', state: 'open|filtered', ver: { name: 'sip', conf: 3, tunnel: 'none', cpe: [] }, sd: { name: 'sip', method: 'table', conf: 3, tunnel: 'none', cpe: [] }, scripts: [] };
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: '', toSec: 1, registry: {}, ports: [P] };
+    const S = { net: offNet(() => srv), start: 0, intensity: 7, verbose: 0, debugging: 1, excluded: () => false, hosts: [H], timing: 3,
+      out: (tt, l) => out.push(...l.split('\n').map((y) => `${tt.toFixed(2)} ${y}`)), begin() {}, finish() {}, epoch: (tt) => NOW / 1000 + tt,
+      nsock: () => {}, random: Math.random, scripts: [{ id: 'sip-methods', forced: false, named: true }] };
+    const it = nseScan(S);
+    while (!it.next().done);
+    return { out, P };
+  };
+  const chal = offRun((q) => `SIP/2.0 401 Unauthorized\r\n${q.split('\r\n').filter((l) => /^(Via|From|To|Call-ID|CSeq):/.test(l)).join('\r\n')}\r\nWWW-Authenticate: Digest realm="asterisk",nonce="1767574800/0123456789abcdef0123456789abcdef",opaque="0123456789abcdef",algorithm=MD5,qop="auth"\r\nServer: Asterisk PBX 20.6.0\r\nContent-Length:  0\r\n\r\n`);
+  const low = offRun(() => 'SIP/2.0 200 OK\r\nCSeq: 1234 OPTIONS\r\nallow:INVITE\r\nALLOW: INVITE,ACK,  BYE\r\nAllow: OPTIONS\r\n\r\n');
+  const none = offRun(() => null);
+  ok(!chal.P.scripts.length && chal.P.state === 'open' && low.P.scripts[0] && low.P.scripts[0].str === 'INVITE,ACK,  BYE' && low.P.scripts[0].tab.join('|') === 'INVITE|ACK|BYE'
+    && !none.P.scripts.length && none.P.state === 'open|filtered' && has(none.out, /^5\.\d\d NSE: Finished sip-methods against 192\.0\.2\.10:5060\.$/),
+    '有回應就把埠改成 open；401 沒有 Allow 就沒有輸出；標頭名稱不分大小寫、要有「: 」，取第一個；不回的等 5 秒，埠還是 open|filtered');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

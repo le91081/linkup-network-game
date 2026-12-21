@@ -989,6 +989,8 @@ function* handshakeCert(A, k, unix) {
 // ───────────────────────── sslcert.lua 的 StartTLS ─────────────────────────
 /** Lua 執行時的錯誤（遊戲裡的伺服器走不到這些地方）：訊息照 Lua 5.4，traceback 只有第一行 */
 const luaErr = (where, msg) => Object.assign(new Error(msg), { stack: `/usr/bin/../share/nmap/nselib/${where}: ${msg}\nstack traceback:\n\t[C]: in ?` });
+/** 腳本自己那一行出的錯（scripts/檔名:行號） */
+const scriptErr = (where, msg) => Object.assign(new Error(msg), { stack: `/usr/bin/../share/nmap/scripts/${where}: ${msg}\nstack traceback:\n\t[C]: in ?` });
 /** Lua 的 %s：nil 是「nil」 */
 /** 幾個位元組、4 個位元組的大端數字 */
 const chr = (...b) => String.fromCharCode(...b);
@@ -3637,7 +3639,7 @@ const NTP_SCRIPTS = {
       const t = yield* A.exchange(treq, undefined, { timeout: 5000 });
       if (t.ok) {
         const recv = Math.floor(A.unixNow()), b = t.data;
-        if (b.length < 40) throw new Error("bad argument #2 to 'unpack' (data string too short)");
+        if (b.length < 40) throw scriptErr('ntp-info.nse:106', "bad argument #2 to 'unpack' (data string too short)");
         const u32 = (i) => ((b.charCodeAt(i) << 24) >>> 0) + (b.charCodeAt(i + 1) << 16) + (b.charCodeAt(i + 2) << 8) + b.charCodeAt(i + 3);
         // receive timestamp；小數的部分除以 0x10000000（原始碼就是這樣：多出 0 到 16 秒）
         const ts = u32(32) - 2208988800 + u32(36) / 0x10000000;
@@ -3651,9 +3653,8 @@ const NTP_SCRIPTS = {
       const r = yield* A.exchange('\x16\x02\0\x01' + '\0'.repeat(8), undefined, { timeout: 5000 });
       if (r.ok) {
         const b = r.data;
-        if (b.length < 12) throw new Error("bad argument #2 to 'unpack' (data string too short)");
-        const n = (b.charCodeAt(10) << 8) | b.charCodeAt(11);
-        if (b.length < 12 + n) throw new Error("bad argument #2 to 'unpack' (data string too short)");
+        const n = b.length < 12 ? 0 : (b.charCodeAt(10) << 8) | b.charCodeAt(11);
+        if (b.length < 12 + n || b.length < 12) throw scriptErr('ntp-info.nse:125', "bad argument #2 to 'unpack' (data string too short)");
         for (const [k, v] of ntpKv(b.slice(12, 12 + n))) out.set(k, v);
       }
       if (!out.size) return undefined;
@@ -3671,6 +3672,103 @@ const NTP_SCRIPTS = {
   },
 };
 Object.assign(SCRIPTS, NTP_SCRIPTS);
+
+// ───────────────────────── rtsp.lua（rtsp-methods） ─────────────────────────
+/**
+ * rtsp.Response:new：第一行的狀態碼（^RTSP/1.0 (%d*) ），之後用 \r\n 切開，一行一個「名稱: 值」，空行結束；
+ * 只有一行的沒有 headers（之後拿 headers 會出錯），對不上「(.-): (.*)$」的那一行 Lua 拿 nil 當鍵也會出錯
+ */
+function rtspResponse(data) {
+  const st = /^RTSP\/1\.0 (\d*) /.exec(data);
+  const tmp = data.split('\r\n');
+  let headers = null;
+  if (tmp.length > 1) {
+    headers = new Map();
+    for (let i = 1; i < tmp.length; i++) {
+      if (!tmp[i].length) break;
+      const m = /^([\s\S]*?): ([\s\S]*)$/.exec(tmp[i]);
+      if (!m) throw luaErr('rtsp.lua:116', 'table index is nil');
+      headers.set(m[1], m[2]);
+    }
+  }
+  return { status: st && st[1] !== '' ? +st[1] : null, headers };
+}
+const RTSP_SCRIPTS = {
+  'rtsp-methods': {
+    rule: (H, P) => pos([554], ['rtsp'], ['tcp'], ['open'])(H, P),
+    *action(A, H, P) {
+      const path = A.arg('rtsp-methods.path') ?? '*';
+      // rtsp.Client：socket 的逾時 10 秒；收不到就關掉重連、再送一次，最多三次
+      const open = function* () {
+        const c = yield* A.connect(10000);
+        if (!c.sock) A.debug(2, `Failed to connect to the server: ${H.ip}`);
+        return c.sock;
+      };
+      let k = yield* open();
+      if (!k) { A.debug(2, 'ERROR: Failed to connect to RTSP server'); return undefined; }
+      // Request 的 __tostring：方法、URL、RTSP/1.0，CSeq 從 1 開始；Client 沒有別的標頭
+      const req = `OPTIONS ${path} RTSP/1.0\r\nCSeq: 1\r\n\r\n`;
+      let retries = 3, got = null, err = null;
+      do {
+        A.send(k, req);
+        const x = yield* A.receive(k);
+        if (x.ok) { got = x.data; break; }
+        err = x.err;
+        A.close(k);
+        k = yield* open();
+        if (!k) { A.debug(2, `Failed to reconnect socket to server (Failed to connect to the server: ${H.ip})`); return undefined; }
+        retries -= 1;
+      } while (retries !== 0);
+      A.close(k);
+      if (got == null) { A.debug(2, `Failed to receive response from server (${err})`); return undefined; }
+      const res = rtspResponse(got);
+      if (!res.headers) throw scriptErr('rtsp-methods.nse:55', "attempt to index a nil value (field 'headers')");
+      const opts = res.headers.get('Public');
+      // stringaux.strsplit(",%s*", opts)：沒有 Public 的回應（狀態碼不管）在 string.find 出錯
+      if (opts == null) throw luaErr('stringaux.lua:58', "bad argument #1 to 'find' (string expected, got nil)");
+      return { tab: opts.split(/,[\t\n\v\f\r ]*/), str: opts };
+    },
+  },
+};
+Object.assign(SCRIPTS, RTSP_SCRIPTS);
+
+// ───────────────────────── sip.lua（sip-methods） ─────────────────────────
+const SIP_RAND = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_';
+/** sip.Response:getHeader：用 \r\n 切開的每一行（第一行也算）比「(.-): (.*)$」，名稱不分大小寫，第一個對上的 */
+function sipHeader(data, name) {
+  for (const line of data.split('\r\n')) {
+    const m = /^([\s\S]*?): ([\s\S]*)$/.exec(line);
+    if (m && m[1].toLowerCase() === name.toLowerCase()) return m[2];
+  }
+  return null;
+}
+const SIP_SCRIPTS = {
+  'sip-methods': {
+    rule: (H, P) => pos([5060], ['sip'], ['tcp', 'udp'])(H, P),
+    *action(A, H, P) {
+      // sip.Session:new：socket 的逾時 5 秒；CSeq 1234、Expires 300
+      const c = yield* A.connect(5000);
+      if (!c.sock) { const s = formatOutput(A.debugging, false, 'Failed to connect to the SIP server.'); return s == null ? undefined : { str: s }; }
+      const k = c.sock, lhost = H.src, lport = A.localPort(k), rhost = H.ip;
+      // Request:new 先抽 Call-ID（60 個字），__tostring 再抽 branch（25）與 From 的 tag（20）
+      const cid = A.randomString(60, SIP_RAND), branch = 'z9hG4bK' + A.randomString(25, SIP_RAND), tag = A.randomString(20, SIP_RAND);
+      const req = [`OPTIONS sip:${rhost} SIP/2.0`, `Via: SIP/2.0/${P.protocol.toUpperCase()} ${lhost}:${lport};rport;branch=${branch}`, 'Max-Forwards: 70',
+        `From: "Nmap NSE" <sip:user@${rhost}>;tag=${tag}`, `To: "Nmap NSE" <sip:user@${rhost}>`, `Call-ID: ${cid}`, 'CSeq: 1234 OPTIONS', 'User-Agent: Nmap NSE',
+        `Contact: "Nmap NSE" <sip:user@${lhost}:${lport}>`, 'Expires: 300', 'Allow: PRACK, INVITE ,ACK, BYE, CANCEL, UPDATE, SUBSCRIBE,NOTIFY, REFER, MESSAGE, OPTIONS',
+        'Accept: application/sdp', 'Content-Length:  0', '', ''].join('\r\n');
+      A.send(k, req);
+      // Connection:recv 是 socket:receive()：收不到（5 秒）就沒有輸出；socket 沒有關（垃圾回收才關）
+      const x = yield* A.receive(k);
+      A.keep(k);
+      if (!x.ok) return undefined;
+      A.setPortState('open');
+      const allow = sipHeader(x.data, 'allow');
+      if (allow == null) return undefined;
+      return { tab: allow.split(/,[\t\n\v\f\r ]*/), str: allow };
+    },
+  },
+};
+Object.assign(SCRIPTS, SIP_SCRIPTS);
 
 // ───────────────────────── Microsoft 的 HTTPS 服務（ip-https-discover、sstp-discover） ─────────────────────────
 /** oops.lua 的 Oops 物件變成字串：-d 印整串（最上面的先），只有 -v 印最上面那一個，不然是空的 */
@@ -3761,7 +3859,7 @@ const MISSING_PORT = {
   'quake1-info': (H, P, S) => OF.includes(P.state) && P.protocol === 'udp' && ((P.number >= 26000 && P.number <= 26004) || P.ver.name === 'quake') && S.intensity >= 7,
   'quake3-info': vpos(range(27960, 27970), ['quake3'], ['udp']), 'quake3-master-getservers': pos([20110, 20510, 27950, 30710], ['quake3-master'], ['udp']),
   'rdp-ntlm-info': pos([3389], ['ms-wbt-server']), 'rmi-dumpregistry': pos([1098, 1099, 1090, 8901, 8902, 8903], ['java-rmi', 'rmiregistry']),
-  'rtsp-methods': pos([554], ['rtsp'], ['tcp'], ['open']), servicetags: pnum([6481], ['udp']), 'sip-methods': pos([5060], ['sip'], ['tcp', 'udp']),
+  servicetags: pnum([6481], ['udp']),
   'smtp-ntlm-info': pos([25, 465, 587], ['smtp', 'smtps', 'submission']),
   'snmp-hh3c-logins': SNMP, 'snmp-interfaces': SNMP, 'snmp-netstat': SNMP, 'snmp-processes': SNMP, 'snmp-sysdescr': SNMP,
   'snmp-win32-services': SNMP, 'snmp-win32-shares': SNMP, 'snmp-win32-software': SNMP, 'snmp-win32-users': SNMP,
@@ -4583,6 +4681,8 @@ export function* nseScan(S) {
       peerCert: (k) => { const t = k && k.iod && k.iod.c && k.iod.c.tls; return t && t.chain && t.chain[0] ? certInfo(t.chain[0]) : null; },
       // os.time()
       unixNow: () => S.epoch(now),
+      // socket:get_info() 的本機埠
+      localPort: (k) => (S.net.local && k.iod ? S.net.local(k.iod) : 0),
       // nmap.new_socket() 連到同一台主機的另一個 TCP 埠（ftp.pasv 的資料連線）：失敗回 nsock 的狀態
       *sockTo(port, tmo = 30000) {
         const k = newSock(H, { number: port, protocol: 'tcp' });

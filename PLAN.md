@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5f) rtsp-methods；之後是 (f5g)、(f5h)、(f6)、(g)、收尾，再改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5h) snmp-sysdescr；之後是 (f6)、(g)、收尾，再改 169.254 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的十項（第 64 階段的表最後十列，❓） |
+| 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的十一項（第 64 階段的表最後十一列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -57,8 +57,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f5f) rtsp-methods | ⬜ | mediamtx（gortsplib）：OPTIONS 回的 Public | 小 |
-| (f5g) sip-methods | ⬜ | Asterisk（PJSIP）與網際網路的 SBC：OPTIONS 回的 Allow | 小 |
 | (f5h) snmp-sysdescr | ⬜ | IOS、net-snmp 的 snmpd、APC 的網路卡：用 public 社群問 sysDescr 與 sysUpTime；社群不對沒有回應 | 小 |
 | (f6) 主機腳本 | ⬜ | smb2-security-mode、smb2-time、smb-os-discovery、nbstat、clock-skew | 小到中等 |
 | (g) 其他選項 | ⬜ | `--iflist`、`-sN` / `-sF` / `-sX`、`--stats-every` | 小 |
@@ -73,6 +71,7 @@
 | 終端機的 ftp 連的 vsftpd 有三處跟原始碼不一樣 | ❓ | 做 (f5a1)、(f5a2) 時查到的（engine/hostftp.js，主機的 ftp 用戶端連的 vsftpd）：一、登入之後 FEAT 列了 ` UTF8`；Debian / Ubuntu 的 0007-utf8 修補讓 UTF8 只有在 utf8_filesystem=YES 時才列，Ubuntu 預設的設定沒有開，真的 FEAT 是 EPRT、EPSV、MDTM、PASV、REST STREAM、SIZE、TVFS。二、EPSV 的回應是 `229 Entering Extended Passive Mode (\|\|\|埠\|).`，postlogin.c 寫的是 `(\|\|\|埠\|)` 後面沒有句點（PASV 的 227 才有）。三、被動模式的埠在 1024–65535 之間挑，tunables.c 的 pasv_min_port 預設是 5001，真的是 5001–65535。tnftp 不印這些，只有封包擷取與 ftp -d 看得到。建議三個都照原始碼改（nmap 的模型已經是照原始碼的） | 小 |
 | (f5) 的「等」還有哪些 | ❓ | 做 (f5) 時查到的：除了上面列的，default 類裡還有這些腳本在遊戲裡的伺服器對得上、現在選到了只印「還沒有做」的提示：ftp-bounce（21）、smtp-ntlm-info（25、465、587）、telnet-ntlm-info（23）、rdp-ntlm-info（xrdp 的 3389）、snmp-interfaces / snmp-netstat / snmp-processes / snmp-win32-services / snmp-win32-shares / snmp-win32-software / snmp-win32-users / snmp-hh3c-logins（161/udp）、nbns-interfaces（nmbd 的 137/udp）。要不要一起做（`nmap -sC` 就會跑到）？ | 中等 |
 | 網際網路的 DNS 沒有 www.wikipedia.org | ❓ | 做 (f5d) 時查到的：dns-recursion 問的是 www.wikipedia.org 的 A，遊戲的網際網路只認得少數幾個名稱（www.example.com 這些），公共 DNS 與轉送的伺服器都回 NXDOMAIN，腳本就不會說「Recursion appears to be enabled」（真的 8.8.8.8、會遞迴的公司 DNS 都會說）。建議：網際網路的 DNS 加上 www.wikipedia.org（CNAME dyna.wikimedia.org 與台灣拿到的 A 位址，做的時候再查證）；這也會讓終端機的 `dig`、`ping www.wikipedia.org` 查得到 | 小 |
+| Asterisk 回陌生來源的 OPTIONS 是 401 | ❓ | 做 (f5g) 時查到的（Asterisk 20 的 res_pjsip 原始碼）：認不出是哪個 endpoint 的要求（來源 IP 沒有 identify、From 的使用者不是 endpoint 的名稱，nmap 的 -sV 探測與 sip-methods 都是）交給 artificial endpoint，一律要驗證，回 `401 Unauthorized`（`WWW-Authenticate: Digest realm="asterisk",nonce="<時間>/<md5>",opaque="<16 個十六進位>",algorithm=MD5,qop="auth"`，沒有 Allow），不是遊戲現在回的 200 OK；200 OK 的 Accept-Encoding 也該是 `identity`（遊戲是 `text/plain`）。建議照真的改（engine/udpsrv.js 的 pjsipOptions，UDP 與 TCP 共用）：401 有沒有帶 `Server: Asterisk PBX <版本>`、nmap-service-probes 對它的那一行，做的時候再查證。改了以後 sip-methods 只會把埠改成 open、沒有輸出；-sV 的 SIPOptions 探測看到的回應也跟著換 | 小 |
 
 ### 關卡
 
