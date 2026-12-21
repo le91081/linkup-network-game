@@ -18819,5 +18819,69 @@ console.log('\nSTARTTLS 的伺服器（ui/nmap-srv.js、ui/nmap-svnet.js）：�
   pgc.open();
   ok(cat(pgc.data(PGSSL)) === 'N' && pgc.starttls() === null, 'Docker 的 postgres 映像檔（ssl 預設 off）：SSLRequest 回 N');
 }
+console.log('\n用 STARTTLS 的腳本（ui/nmap-nse.js）：ssl-date、tls-alpn、tls-nextprotoneg、sslv2 在要先 STARTTLS 的埠上先 STARTTLS（sslcert.getPrepareTLSWithoutReconnect，有 registry 的檢查）再送自己的 ClientHello');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const run = async (lv, from, line) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: (p, lines, append) => { out.file = (append ? out.file || '' : '') + lines.join('\n'); return ''; },
+    });
+    out.code = code;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const idx = (out, re, from = 0) => out.findIndex((l, i) => i >= from && re.test(l));
+  const SCRIPTS = '--script ssl-date,tls-alpn,tls-nextprotoneg,sslv2';
+
+  // Postfix：EHLO、STARTTLS 之後送 tls.lua 的 ClientHello；TLS 1.3 的伺服器對空的 key_share 回 HelloRetryRequest（亂數是固定的），ssl-date 照原始碼判斷不是時間
+  const mx = await run('l147', 'amy', SCRIPTS + ' -d -p 25,587 172.16.1.25');
+  const p25 = idx(mx, /^25\/tcp +open/), p587 = idx(mx, /^587\/tcp +open/);
+  ok(mx[p25 + 1] === '|_ssl-date: TLS randomness does not represent time' && mx[p587 + 1] === '|_ssl-date: TLS randomness does not represent time'
+    && has(mx, /^NSE: \[tls-alpn 172\.16\.1\.25:25\] Server did not return TLS ALPN extension\.$/) && has(mx, /^NSE: \[tls-alpn 172\.16\.1\.25:587\] None of 31 protocols chosen$/)
+    && has(mx, /^NSE: \[tls-nextprotoneg 172\.16\.1\.25:25\] Server does not support TLS NPN extension\.$/) && !has(mx, /^H:sslcert|Connection to server failed|Can't connect/),
+  'Postfix 的 25 與 587：先 STARTTLS 再送 ClientHello；ssl-date 拿到的是 HelloRetryRequest（不代表時間），Postfix 沒有 ALPN 與 NPN，sslv2 被關掉沒有結果；不再提示還沒做');
+  const tr = await run('l147', 'amy', '--script ssl-date --script-trace -p 25 172.16.1.25');
+  // STARTTLS\r\n 與 220 那一行可以印的字不到 95%，印成十六進位
+  const iS = idx(tr, /> 172\.16\.1\.25:25 \| 00000000: 53 54 41 52 54 54 4c 53 0d 0a {19}STARTTLS {2}$/), iR = idx(tr, /< 172\.16\.1\.25:25 \| 00000000: 32 32 30 20 32 2e 30 2e 30 20 52 65 61 64 79 20 220 2\.0\.0 Ready $/, iS);
+  const iH = idx(tr, /> 172\.16\.1\.25:25 \| 00000000: 16 03 01 /, iR), iY = idx(tr, /< 172\.16\.1\.25:25 \| 00000000: 16 03 03 00 38 02 00 00 34 03 03 cf 21 ad 74 e5 /, iH);
+  ok(iS >= 0 && iR > iS && iH > iR && iY > iH && !has(tr, /SSL RECONNECT/), 'ssl-date 的 --script-trace：STARTTLS、220 之後明文送 ClientHello（不是 reconnect_ssl），收到 HelloRetryRequest');
+  // MySQL 與 PostgreSQL 也一樣
+  const my = await run('l11', 'web-1', SCRIPTS + ' -p 3306 10.10.200.11'), pg = await run('l196', 'app1', SCRIPTS + ' -p 5432 10.1.2.11');
+  ok(my[idx(my, /^3306\/tcp +open/) + 1] === '|_ssl-date: TLS randomness does not represent time' && pg[idx(pg, /^5432\/tcp +open/) + 1] === '|_ssl-date: TLS randomness does not represent time',
+    'MySQL 的 SSL request、PostgreSQL 的 SSLRequest 之後一樣送 ClientHello');
+  // slapd：StartTLS 成功之後送 SSLv2 的 ClientHello，GnuTLS 不回 alert 直接關
+  const ld = await run('l146', 'erp', '--script sslv2 -d --script-trace -p 389 10.1.0.5');
+  const iX = idx(ld, /< 10\.1\.0\.5:389 \| 00000000: 30 0c 02 01 01 78 07 0a 01 00 04 00 04 00 /), i2 = idx(ld, /> 10\.1\.0\.5:389 \| 00000000: 80 34 01 00 02 00 1b 00 00 00 10 /, iX);
+  ok(iX >= 0 && i2 > iX && !has(ld, /^\| sslv2:|^\|_sslv2:/), 'sslv2 對 389：StartTLS 成功之後送 SSLv2 的 CLIENT-HELLO，slapd（GnuTLS）直接關，沒有結果');
+
+  // vsftpd：AUTH TLS 回 530。第一個拿到鎖的（ssl-date，失敗不印東西）記成失敗，之後的腳本照 registry 直接失敗（Previous STARTTLS attempt failed）
+  const fp = await run('l143', 'pc1', SCRIPTS + ' -d -p 21 10.10.99.30');
+  const pr = (s) => fp.filter((l) => new RegExp('^NSE: \\[' + s + ' 10\\.10\\.99\\.30:21\\] ').test(l));
+  const p21 = idx(fp, /^21\/tcp +open/);
+  const prev = ['sslv2', 'tls-alpn', 'tls-nextprotoneg'].filter((s) => pr(s).some((l) => /Previous STARTTLS attempt failed$/.test(l)));
+  ok(prev.length === 3 && pr('sslv2').every((l) => /\] Can't connect using STARTTLS: /.test(l)) && pr('tls-alpn').some((l) => /\] Client hello failed with 31 protocols$/.test(l))
+    && pr('tls-nextprotoneg').every((l) => /\] Connection to server failed: /.test(l)) && !pr('ssl-date').length
+    && fp[p21 + 1] === '| ssl-date: ' && fp[p21 + 2] === '|_  ERROR: Unable to obtain data from the target',
+  'vsftpd 的 AUTH TLS 回 530：ssl-date 先拿到鎖、試了失敗（不印，-d 時輸出 ERROR），其他的等鎖、照 host.registry 印 Previous STARTTLS attempt failed');
+  const fq = await run('l143', 'pc1', SCRIPTS + ' -p 21 10.10.99.30');
+  ok(!has(fq, /ssl-date|tls-alpn|sslv2|nextprotoneg/) && !has(fq, /^H:sslcert/), '沒有 -d：失敗的腳本都沒有輸出');
+
+  // -oX：ssl-date 回的是空的表加上字串
+  const xm = await run('l147', 'amy', '--script ssl-date -p 25 -oX /tmp/x.xml 172.16.1.25');
+  ok(/<script id="ssl-date" output="TLS randomness does not represent time"><\/script><\/port>/.test(xm.file || ''), '-oX：<script id="ssl-date" output="TLS randomness does not represent time">，沒有 elem');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

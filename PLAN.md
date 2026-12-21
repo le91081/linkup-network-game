@@ -9,8 +9,8 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f4d3) 用 STARTTLS 的腳本；之後是 (f5)、(f6)、(g)、收尾，再改 169.254 |
-| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d1)、(f4d2) STARTTLS 的用戶端與伺服器）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5) 其他服務的腳本；之後是 (f6)、(g)、收尾，再改 169.254 |
+| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
 | 等你決定 | 做 (f4d1)、(f4d2) 時查到的六項（第 64 階段的表最後六列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
@@ -57,8 +57,7 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f4d3) 用 STARTTLS 的腳本 | 🔨 | ssl-cert、ssl-date、tls-alpn、tls-nextprotoneg 在這些埠上照真的跑（sslv2 照原始碼）；-d 的除錯行與 -oX；單元測試（包括 host.registry 記著失敗過的埠：`Previous STARTTLS attempt failed`） | 小到中等 |
-| (f5) 其他服務的腳本 | ⬜ | ftp-anon / ftp-syst、smtp-commands、mysql-info、dns-nsid / dns-recursion、ntp-info、rtsp-methods、sip-methods、snmp-sysdescr 等（`rpcinfo` 已經在 (c3a3) 做好） | 中等 |
+| (f5) 其他服務的腳本 | 🔨 | ftp-anon / ftp-syst、smtp-commands、mysql-info、dns-nsid / dns-recursion、ntp-info、rtsp-methods、sip-methods、snmp-sysdescr 等（`rpcinfo` 已經在 (c3a3) 做好） | 中等 |
 | (f6) 主機腳本 | ⬜ | smb2-security-mode、smb2-time、smb-os-discovery、nbstat、clock-skew | 小到中等 |
 | (g) 其他選項 | ⬜ | `--iflist`、`-sN` / `-sF` / `-sX`、`--stats-every` | 小 |
 | 收尾 | ⬜ | `lsof` 與 `nmap` 的瀏覽器端測試；docs/features.md 與 docs/limits.md 的說明；docs/status.md 第 4 節的表格加上這兩項、docs/history.md 第 64 列補上；完整的測試、commit | 中等 |

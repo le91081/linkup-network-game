@@ -2933,19 +2933,22 @@ function luaFloat(x) {
   else s = x.toFixed(13 - E).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
   return /^-?\d+$/.test(s) ? s + '.0' : s;
 }
-/** 要先 STARTTLS（sslcert.getPrepareTLSWithoutReconnect）的埠：遊戲裡還沒做 */
-function noStarttls(A, P) {
-  if (!starttls(P)) return false;
-  A.hint(`sslcert：要先 STARTTLS 的埠（${P.number}/${P.protocol}${P.ver.name ? ' ' + P.ver.name : ''}）還沒有做，ssl-date、tls-alpn、tls-nextprotoneg、sslv2 在這個埠沒有結果`);
-  return true;
-}
 /**
- * tls-alpn 與 tls-nextprotoneg 的 client_hello：new_socket 預設 30 秒連線，連上之後 set_timeout(5000)；送 TLSv1.2 的 ClientHello、
- * tls.record_buffer 讀第一個紀錄。失敗回 null
+ * tls-alpn 與 tls-nextprotoneg 的 client_hello：要先 STARTTLS 的埠（sslcert.getPrepareTLSWithoutReconnect）先 STARTTLS，
+ * 不然 new_socket 預設 30 秒連線；之後 set_timeout(5000)，送 TLSv1.2 的 ClientHello、tls.record_buffer 讀第一個紀錄。失敗回 null
  */
-function* helloFirstRecord(A, extensions) {
-  const { sock: k, err } = yield* A.connect();
-  if (!k) { A.debug(1, `Connection to server failed: ${err}`); return null; }
+function* helloFirstRecord(A, H, P, extensions) {
+  const sp = prepareTlsNr(P);
+  let k;
+  if (sp) {
+    const r = yield* sp(A, H, P);
+    if (!r.ok) { A.debug(1, `Connection to server failed: ${luaS(r.err)}`); return null; }
+    k = r.sock;
+  } else {
+    const c = yield* A.connect();
+    if (!c.sock) { A.debug(1, `Connection to server failed: ${c.err}`); return null; }
+    k = c.sock;
+  }
   k.tmo = 5000;
   A.send(k, tlsHello12(A, Math.floor(A.unixNow()), extensions));
   const b = yield* tlsRecordBuffer(A, k, '', 0);
@@ -2982,10 +2985,21 @@ function ssl2Header(buf, i) {
  * sslv2.test_sslv2：逾時 get_timeout(host, 10000, 5000)；SSLv2 的 CLIENT-HELLO（版本 2、tableaux.keys(SSL_CIPHER_CODES) 的順序、16 個位元組的 challenge），
  * record_buffer 照 SSLv2 的標頭讀一個紀錄；SERVER-HELLO 才回加密套件（伺服器沒給的是空陣列）
  */
-function* testSslv2(A, H) {
+function* testSslv2(A, H, P) {
   const tmo = H.toSec == null ? 10000 : Math.min(10000, Math.max(5000, H.toSec * (10000 + 6000) / 7));
-  const { sock: k, err } = yield* A.connect(tmo);
-  if (!k) { A.debug(1, `Can't connect: ${err}`); return null; }
+  // 要先 STARTTLS 的埠先 STARTTLS（失敗印「Can't connect using STARTTLS」），之後一樣 set_timeout
+  const sp = prepareTlsNr(P);
+  let k;
+  if (sp) {
+    const r = yield* sp(A, H, P);
+    if (!r.ok) { A.debug(1, `Can't connect using STARTTLS: ${luaS(r.err)}`); return null; }
+    k = r.sock;
+    k.tmo = tmo;
+  } else {
+    const c = yield* A.connect(tmo);
+    if (!c.sock) { A.debug(1, `Can't connect: ${c.err}`); return null; }
+    k = c.sock;
+  }
   const codes = A.pairs(SSL2_CIPHERS.map(([, n]) => n)).map((n) => SSL2_CODE.get(n)).join('');
   const challenge = A.rbytes(16); // rand.random_string(16)：0 – 255 的位元組
   const hello = '\x01\x00\x02' + p16(codes.length) + p16(0) + p16(challenge.length) + codes + challenge;
@@ -3045,11 +3059,21 @@ function fmtDifftime(t2, t1) {
 const fmtStamp = (t) => new Date(Math.floor(t) * 1000).toISOString().slice(0, 19) + '+00:00';
 /**
  * ssl-date 的 get_time_sample：預設的 client_hello（TLSv1.3、空的 key_share），set_timeout(5000) 再連；收完就關。
+ * 要先 STARTTLS 的埠先 STARTTLS（失敗不印東西；socket 的逾時是 STARTTLS 留下來的，沒有再設）。
  * 伺服器的時間是 ServerHello 亂數的前 4 個位元組；掃描機的時間是收到之後的 os.time()
  */
-function* sslDateSample(A) {
-  const { sock: k, err } = yield* A.connect(5000);
-  if (!k) { A.debug(1, `Can't connect: ${err}`); return null; }
+function* sslDateSample(A, H, P) {
+  const sp = prepareTlsNr(P);
+  let k;
+  if (sp) {
+    const r = yield* sp(A, H, P);
+    if (!r.ok) return null;
+    k = r.sock;
+  } else {
+    const c = yield* A.connect(5000);
+    if (!c.sock) { A.debug(1, `Can't connect: ${c.err}`); return null; }
+    k = c.sock;
+  }
   A.send(k, tlsClientHello(A, {}, Math.floor(A.unixNow())));
   const b = yield* tlsRecordBuffer(A, k, '', 0);
   if (!b.ok) A.debug(1, `Couldn't receive: ${b.err}`);
@@ -3069,13 +3093,12 @@ const TLS_HELLO_SCRIPTS = {
   'ssl-date': {
     *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) || starttls(P); },
     *action(A, H, P) {
-      if (noStarttls(A, P)) return undefined;
-      let tm = yield* sslDateSample(A);
+      let tm = yield* sslDateSample(A, H, P);
       if (!tm) { const s = formatOutput(A.debugging, false, 'Unable to obtain data from the target'); return s == null ? undefined : { str: s }; }
       if (Math.abs(tm.delta) > 90 * 60) {
         const ref = tm;
         const test = function* () {
-          const t = yield* sslDateSample(A);
+          const t = yield* sslDateSample(A, H, P);
           if (!t) return { status: null, t };
           const tchange = t.target - ref.target, schange = t.scanner - ref.scanner;
           const status = tchange < 0 || Math.abs(tchange - schange) > 5 ? 'rejected' : tchange === 0 ? 'stagnant' : 'accepted';
@@ -3101,10 +3124,9 @@ const TLS_HELLO_SCRIPTS = {
   'tls-alpn': {
     *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) || starttls(P); },
     *action(A, H, P) {
-      if (noStarttls(A, P)) return undefined;
       const protos = [...ALPN_PROTOS], chosen = [], unique = new Set();
       while (protos.length) {
-        const buf = yield* helloFirstRecord(A, [['application_layer_protocol_negotiation', TLS_EXT_HELPERS.application_layer_protocol_negotiation(protos)]]);
+        const buf = yield* helloFirstRecord(A, H, P, [['application_layer_protocol_negotiation', TLS_EXT_HELPERS.application_layer_protocol_negotiation(protos)]]);
         if (buf == null) { A.debug(1, `Client hello failed with ${protos.length} protocols`); break; }
         // check_alpn
         let result = null;
@@ -3139,8 +3161,7 @@ const TLS_HELLO_SCRIPTS = {
   'tls-nextprotoneg': {
     *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) || starttls(P); },
     *action(A, H, P) {
-      if (noStarttls(A, P)) return undefined;
-      const buf = yield* helloFirstRecord(A, [['next_protocol_negotiation', '']]);
+      const buf = yield* helloFirstRecord(A, H, P, [['next_protocol_negotiation', '']]);
       if (buf == null) return undefined;
       const sh = firstServerHello(A, buf);
       if (!sh) return undefined;
@@ -3157,8 +3178,7 @@ const TLS_HELLO_SCRIPTS = {
   sslv2: {
     *rule(A, H, P, S) { return (yield* sslRule(A, H, P, S)) || starttls(P); },
     *action(A, H, P) {
-      if (noStarttls(A, P)) return undefined;
-      const ciphers = yield* testSslv2(A, H);
+      const ciphers = yield* testSslv2(A, H, P);
       if (!ciphers) return undefined;
       (H.registry.sslv2 ||= {})[`${P.number}${P.protocol}`] = ciphers;
       return { tab: Object.assign(['SSLv2 supported'], { ciphers: ciphers.length ? ciphers : 'none' }) };
