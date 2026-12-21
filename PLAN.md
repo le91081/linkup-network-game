@@ -9,7 +9,7 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f6a) smb2-security-mode、smb2-time；之後是 (f6b) – (f6d)、(g)、收尾，再改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f6b) smb-os-discovery；之後是 (f6c)、(f6d)、(g)、收尾，再改 169.254 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
 | 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的十三項（第 64 階段的表最後十三列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
@@ -57,7 +57,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f6a) smb2-security-mode、smb2-time | 🔨 | smb.lua 的 get_port、start（445；139 要先送 NetBIOS 的 Session Request）、stop；smb2.lua 的 negotiate_v2。Samba 4.19 的 smbd 回 SMB2 NEGOTIATE（照 smb2_negprot.c：SecurityMode 只有 signing enabled、方言照伺服器的順序挑（3.1.1）、ServerGuid 是小寫的 NetBIOS 名稱、ServerStartTime 是 0、SPNEGO 的安全性緩衝區、3.1.1 的 negotiate contexts），現在的模型只回 SMB1 的 Negotiate；smb2-time 的時間差記到 datetime_skew | 中等 |
 | (f6b) smb-os-discovery | ⬜ | SMB1 的 Negotiate：Samba（server min protocol SMB2_02）回 DialectIndex 0xFFFF 再斷線（模型已經有），腳本照 smb.lua 處理失敗 | 小 |
 | (f6c) nbstat | ⬜ | NetBIOS 的 NBSTAT 查詢（UDP 137，nmbd 已經會回）：名稱、MAC、使用者 | 小 |
 | (f6d) clock-skew | ⬜ | 用其他腳本記下的 datetime_skew：每台的平均、標準差、中位數，多台的 postrule | 小 |

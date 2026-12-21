@@ -19488,5 +19488,116 @@ console.log('\nsnmp-sysdescr（ui/nmap-nse.js 的 snmp.lua：buildGetRequest、H
     && has(nul.out, /scripts\/snmp-sysdescr\.nse:65: attempt to concatenate a boolean value \(local 'result'\)$/),
     'v2c 的 noSuchObject（0x80）asn1 沒有解碼器：-d 印 no decoder for etype: 80，沒有輸出；第二次沒有回應只印 sysDescr；v1 的 NULL 是 false，接字串出錯');
 }
+console.log('\nsmb2-security-mode、smb2-time（ui/nmap-nse.js 的 smb.lua、smb2.lua 的 negotiate_v2、netbios.lua 的 do_nbstat；ui/nmap-srv.js 的 Samba 4.19 smb2_negprot）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const { srvAt } = await import('../src/ui/nmap-srv.js');
+  const { udpServe } = await import('../src/engine/udpsrv.js');
+  const { parseIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line) => {
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const count = (out, re) => out.filter((l) => re.test(l)).length;
+  const C = String.fromCharCode, le16 = (n) => C(n & 255, (n >> 8) & 255), le32 = (n) => C(n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255);
+  const u16 = (s, i) => (s.charCodeAt(i) & 255) | ((s.charCodeAt(i + 1) & 255) << 8), u32 = (s, i) => (u16(s, i) + u16(s, i + 2) * 65536) >>> 0;
+  const hex = (s) => [...s].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+
+  const s17 = lv('l17');
+  const a = await run(s17, 'pc-1', '-Pn -p445 --script smb2-security-mode,smb2-time 192.168.1.10');
+  const as = (await run(s17, 'pc-1', '-Pn -p445 --script smb2-security-mode,smb2-time -oX - 192.168.1.10')).join('\n');
+  const tm = a.indexOf('| smb2-time: '), sm = a.indexOf('| smb2-security-mode: ');
+  ok(a.includes('Host script results:') && tm > 0 && a[tm + 1] === '|   date: 2026-01-05T01:00:00' && a[tm + 2] === '|_  start_date: N/A'
+    && sm > 0 && a[sm + 1] === '|   3:1:1: ' && a[sm + 2] === '|_    Message signing enabled but not required'
+    && as.includes('<script id="smb2-time" output="&#xa;  date: 2026-01-05T01:00:00&#xa;  start_date: N/A"><elem key="date">2026-01-05T01:00:00</elem>\n<elem key="start_date">N/A</elem>\n</script>')
+    && as.includes('<script id="smb2-security-mode" output="&#xa;  3:1:1: &#xa;    Message signing enabled but not required"><table key="3:1:1">\n<elem>Message signing enabled but not required</elem>\n</table>\n</script>'),
+    'l17 的檔案伺服器（Samba）：談成 3.1.1，只有 signing enabled；SystemTime 是現在、ServerStartTime 是 0（N/A）；-oX 是方言的表與 date / start_date 兩個欄位');
+  const b = await run(s17, 'pc-1', '-Pn -n -p445 -d2 --script smb2-security-mode,smb2-time --script-args smbuser=admin 192.168.1.10');
+  ok(count(b, /\] SMB: Resolved netbios name from cache$/) === 1 && count(b, /\] SMB2_COM_NEGOTIATE returned status '0'$/) === 2 && count(b, /\] SMB: Starting SMB session for {2}\(192\.168\.1\.10\)$/) === 2
+    && count(b, /\] SMB: Either smbpass, smbpassword, or smbhash have to be passed as script arguments to use an account$/) === 1
+    && has(b, /\[smb2-time M:[0-9a-f]+ 192\.168\.1\.10\] SMB2: Date: 2026-01-05T01:00:00 \(1767574800\) Start date:N\/A \(0\)$/) && count(b, /\] SMB: Closing socket$/) === 1,
+    '-d2：NetBIOS 名稱在 mutex 裡問一次，另一個腳本用 host.registry 的；有 smbuser 沒有密碼，smbauth.init_account 只印一次；smb2-time 沒有呼叫 smb.stop');
+
+  // 離線的主機：smbd 與 nmbd 的模型直接接上，看兩邊的位元組
+  const FS = parseIp('192.168.1.10');
+  s17.devices.fs.services.push({ proto: 'tcp', port: 139, name: 'NetBIOS' });
+  const nmbd = (q) => udpServe(s17, 'fs', FS, 137, q, { src: parseIp('192.168.1.21'), sport: 40000 }).d || null;
+  const rec = (m, log) => ({ ...m, raw: () => { const x = m.raw(); return { open: x.open, data: (d) => { log.push(['c', d]); const r = x.data(d); for (const e of r) if (e.d) log.push(['s', e.d]); return r; } }; } });
+  const samba = (log) => (port) => rec(srvAt(s17, 'fs', FS, port, { now: () => NOW }), log);
+  const off = (o = {}) => {
+    const out = [];
+    const ports = (o.ports || [445]).map((n) => ({ number: n, protocol: 'tcp', state: 'open', ver: { name: 'microsoft-ds', conf: 3, tunnel: 'none', cpe: [] }, sd: { name: 'microsoft-ds', method: 'table', conf: 3, tunnel: 'none', cpe: [] }, scripts: [] }));
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: o.name || '', toSec: 1, registry: {}, ports };
+    const S = { net: offNet((svc) => (svc.proto === 'udp' ? (svc.port === 137 && o.nb !== false ? nmbd : null) : o.tcp ? o.tcp(svc.port) : null)), start: 0, intensity: 7, verbose: o.v ?? 0, debugging: o.d ?? 0,
+      excluded: () => false, hosts: [H], timing: 3, out: (t, l) => out.push(...l.split('\n').map((y) => `${t.toFixed(2)} ${y}`)), begin() {}, finish() {}, epoch: (t) => NOW / 1000 + t,
+      nsock: () => {}, random: Math.random, scripts: (o.ids || ['smb2-security-mode', 'smb2-time']).map((id) => ({ id, forced: false, named: true })) };
+    const it = nseScan(S);
+    while (!it.next().done);
+    const res = (id) => H.scripts.find((r) => r.id === id);
+    return { out, H, sec: res('smb2-security-mode'), time: res('smb2-time') };
+  };
+  const BLOB = '604806062b0601050502a03e303ca00e300c060a2b06010401823702020aa32a3028a0261b246e6f745f646566696e65645f696e5f5246433431373840706c656173655f69676e6f7265';
+  const l445 = [], x = off({ tcp: samba(l445), ids: ['smb2-time'] });
+  const req = l445[0][1], r = l445[1][1], bd = r.slice(68);
+  const nt = BigInt(u32(bd, 40)) + (BigInt(u32(bd, 44)) << 32n);
+  ok(l445.length === 2 && req.slice(0, 4) === '\0\0\0\xb4' && req.length === 184 && u16(req, 4 + 64 + 2) === 5 && r.slice(0, 4) === '\0\0\0\xfe' && r.slice(4, 8) === '\xfeSMB' && u32(r, 12) === 0 && u16(r, 18) === 1 && u32(r, 20) === 1 && r.slice(52, 68) === '1234567890123456'
+    && u16(bd, 0) === 0x41 && u16(bd, 2) === 1 && u16(bd, 4) === 0x0311 && u16(bd, 6) === 1 && bd.slice(8, 24) === 'fs' + '\0'.repeat(14) && u32(bd, 24) === 7
+    && u32(bd, 28) === 8388608 && u32(bd, 32) === 8388608 && u32(bd, 36) === 8388608 && nt === BigInt(NOW) * 10000n + 116444736000000000n && u32(bd, 48) === 0 && u32(bd, 52) === 0
+    && u16(bd, 56) === 0x80 && u16(bd, 58) === 74 && u32(bd, 60) === 0xd0 && hex(r.slice(4 + 0x80, 4 + 0x80 + 74)) === BLOB && r.slice(4 + 202, 4 + 208) === '\0'.repeat(6)
+    && hex(r.slice(4 + 0xd0, 4 + 0xd0 + 14)) === '010026000000000001002000' + '0100' && r.length === 4 + 254
+    && x.time && x.time.tab.get('date') === '2026-01-05T01:00:00' && JSON.stringify(x.H.registry.datetime_skew) === '[0]',
+    'Samba 的 NEGOTIATE 回應：Credits 1、Flags 加上 SERVER_TO_REDIR、照抄簽章；ServerGuid 是小寫的 NetBIOS 名稱補 0，DFS | LEASING | LARGE_MTU，三個上限 8 MiB；SPNEGO 只有 NTLMSSP（74 個位元組），PREAUTH 的 context 在 0xd0；時間差記到 datetime_skew');
+  const l139 = [], y = off({ ports: [139], name: 'files.example.com', d: 1, tcp: samba(l139) });
+  const sessReq = l139.find((e) => e[0] === 'c')[1], neg139 = l139.filter((e) => e[0] === 's').map((e) => e[1]);
+  const enc = (n) => ' ' + [...n.padEnd(16, ' ')].map((c) => C((c.charCodeAt(0) >> 4) + 0x41, (c.charCodeAt(0) & 15) + 0x41)).join('');
+  ok(sessReq === '\x81\0\0\x44' + enc('FS') + '\0' + enc('NMAP') + '\0' && neg139.filter((d) => d === '\x82\0\0\0').length === 2
+    && neg139.filter((d) => d.length > 4).every((d) => u32(d, 68 + 24) === 3 && u32(d, 68 + 28) === 65536) && y.sec && y.sec.tab.get('3:1:1')[0] === 'Message signing enabled but not required'
+    && count(y.out, /\] SMB: Trying to start NetBIOS session with name = 'FS'$/) === 2 && !has(y.out, /SMBSERVER/),
+    '只有 139：先送 NetBIOS 的 Session Request（nbstat 問到的 FS、呼叫端 NMAP，第一層編碼），Positive Session Response 之後才 NEGOTIATE；NBT 上沒有 LARGE_MTU、上限 64 KiB');
+  const z = off({ nb: false, d: 3, tcp: samba([]) });
+  const fins = z.out.filter((l) => / NSE: Finished smb2-/.test(l)).map((l) => parseFloat(l));
+  ok(count(z.out, / Performing nbstat on host '192\.0\.2\.10'$/) === 2 && !has(z.out, /Resolved netbios name from cache/) && fins.length === 2 && Math.min(...fins) >= 1 && Math.max(...fins) >= 2
+    && z.sec && z.time && z.H.registry.netbios_name === undefined,
+    'udp/137 不回：do_nbstat 等 1 秒（mutex 鎖著，第二個腳本再問一次、再等 1 秒），名稱沒有記下來，SMB2 照樣談');
+  const closer = () => ({ key: 't', raw: () => ({ open: () => [], data: () => [{ dt: 0.0003, close: 'fin' }] }) });
+  const e0 = off({ tcp: closer, d: 1 }), e1 = off({ tcp: closer, v: 1 });
+  ok(!e0.sec && has(e0.out, /\[smb2-security-mode 192\.0\.2\.10\] No SMB2\/SMB3 dialects were accepted\.$/) && e0.time.str === 'Protocol negotiation failed (SMB2)' && e1.sec && e1.sec.str === "Couldn't establish a SMBv2 connection.",
+    '收到 NEGOTIATE 就斷線的伺服器：smb2-security-mode 沒有輸出（-v 以上印 Couldn\'t establish a SMBv2 connection.），smb2-time 印 Protocol negotiation failed (SMB2)');
+  const nsup = () => ({ key: 't', raw: () => ({ open: () => [], data: () => { const p = '\xfeSMB' + le16(64) + le16(0) + le32(0xc00000bb) + '\0'.repeat(52) + le16(9) + '\0'.repeat(7); return [{ dt: 0.0003, d: '\0\0\0' + C(p.length) + p }]; } }) });
+  const e2 = off({ tcp: nsup, d: 2, ids: ['smb2-security-mode'] });
+  ok(!e2.sec && has(e2.out, /\] SMB2_COM_NEGOTIATE returned status '3221225659'$/) && has(e2.out, /\] SMB2_COM_NEGOTIATE command failed: Dialect not supported\.$/),
+    'NT_STATUS_NOT_SUPPORTED：-d2 印 status（十進位）與 Dialect not supported');
+  const e3 = off({ tcp: () => null, d: 1 }), e4 = off({ tcp: () => null });
+  ok(e3.sec && e3.sec.str === 'SMB: Failed to connect to host: ERROR' && !e3.time && has(e3.out, /NSE: smb2-time against 192\.0\.2\.10 threw an error!$/)
+    && has(e3.out, / \/usr\/bin\/\.\.\/share\/nmap\/nselib\/smb2\.lua:155: attempt to index a nil value \(field 'socket'\)$/) && e4.time && e4.time.str === 'ERROR: Script execution failed (use -d to debug)',
+    '445 連不上：smb2-security-mode 回 smb.start 的錯誤訊息；smb2-time 不看 smb.start 的結果，拿錯誤訊息（字串）去 negotiate，在 smb2.lua:155 出錯');
+
+  // smbd 的方言、錯誤（遊戲裡的 nmap 只會送五個方言，這裡直接送）
+  const app = () => srvAt(s17, 'fs', FS, 445, { now: () => NOW }).raw();
+  const neg = (ds, o = {}) => { const p = '\xfeSMB' + le16(64) + '\0'.repeat(58) + le16(36) + le16(ds.length) + le16(1) + le16(0) + le32(o.caps || 0) + 'G'.repeat(16) + le32(0) + le32(0) + ds.map(le16).join(''); return '\0\0' + C(p.length >> 8, p.length & 255) + p; };
+  const ask = (ds, o) => app().data(neg(ds, o))[0].d;
+  const v202 = ask([0x0202]), v302 = ask([0x0202, 0x0302], { caps: 0x48 }), none = ask([0x0201]), noctx = ask([0x0311]), zero = app().data(neg([]))[0].d;
+  ok(u16(v202, 72) === 0x0202 && u16(v202, 74) === 0 && u32(v202, 92) === 1 && u32(v202, 96) === 65536 && u32(v202, 128) === 0
+    && u16(v302, 72) === 0x0302 && u32(v302, 92) === 0x4f
+    && u32(none, 12) === 0xc00000bb && none.length === 4 + 64 + 9 && u16(none, 68) === 9 && u32(noctx, 12) === 0xc000000d && u32(zero, 12) === 0xc000000d,
+    'smbd：方言照伺服器的順序挑（只有 2.0.2 就是 2.0.2：沒有 LEASING、LARGE_MTU，沒有 context）；MULTI_CHANNEL、ENCRYPTION 要用戶端也有；對不上是 NOT_SUPPORTED，3.1.1 沒有 PREAUTH 或沒有方言是 INVALID_PARAMETER');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

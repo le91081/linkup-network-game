@@ -1032,12 +1032,74 @@ function redisSrv() {
 }
 
 // ───────────────────────── Samba、LDAP、RDP ─────────────────────────
+const le64 = (v) => { let s = ''; v = BigInt(v); for (let i = 0; i < 8; i++) { s += C(Number(v & 255n)); v >>= 8n; } return s; };
 /**
- * Samba smbd 4.19（server min protocol = SMB2_02）：NetBIOS 的工作階段訊息；SMB1 的 Negotiate 裡沒有 SMB2 的方言 →
- * 回 DialectIndex 0xFFFF（沒有可以用的方言）就斷線（reply_negprot 的 exit_server_cleanly）。其他看不懂的封包直接斷線。139 埠的 Session Request 回 Positive Session Response
+ * Samba 4.19 的 SMB2 NEGOTIATE（smb2_negprot.c 的 smbd_smb2_request_process_negprot，預設的 smb.conf、standalone server）：
+ *   方言照伺服器的順序（3.1.1、3.0.2、3.0、2.1、2.0.2）挑第一個用戶端也有的；SecurityMode 只有 signing enabled（signing_mandatory 是 AD DC 才有）；
+ *   ServerGuid 是 negprot_spnego 的前 16 個位元組：小寫的 NetBIOS 名稱補 0；Capabilities：DFS（host msdfs）、LEASING（2.1 以上，smb2 leases、oplocks）、
+ *   LARGE_MTU（2.1 以上而且不是 139 埠的 NBT；MULTI_CHANNEL、ENCRYPTION 要用戶端的 Capabilities 也有）；三個上限是 smb2 max read / write / trans 的 8 MiB
+ *   （沒有 LARGE_MTU 是 64 KiB）；SystemTime 是收到要求的時間，ServerStartTime 一定是 0；
+ *   安全性緩衝區是 gensec 的 SPNEGO NegTokenInit（沒有 Kerberos：只有 NTLMSSP，mechListMIC 的位置放 not_defined_in_RFC4178@please_ignore，從 0x80 開始）；
+ *   3.1.1 的 negotiate context：PREAUTH_INTEGRITY（SHA-512、32 位元組的亂數 salt），補到 8 的倍數之後接在緩衝區後面。
+ * 回應的 SMB2 標頭照抄要求的 CreditCharge、MessageId、PID、TreeId、SessionId、Signature，Flags 加上 SERVER_TO_REDIR，給 1 個 credit
  */
-function smbSrv() {
-  let buf = '', done = false;
+function smb2Negprot(pkt, o) {
+  const u16 = (s, i) => (s.charCodeAt(i) & 255) | ((s.charCodeAt(i + 1) & 255) << 8);
+  const u32 = (s, i) => (u16(s, i) + u16(s, i + 2) * 65536) >>> 0;
+  const ber = (tag, body) => C(tag) + (body.length < 128 ? C(body.length) : body.length < 256 ? '\x81' + C(body.length) : '\x82' + be16(body.length)) + body;
+  const hdr = (status) => '\xfeSMB' + le16(64) + pkt.slice(6, 8) + le32(status) + '\0\0' + le16(Math.max(1, u16(pkt, 6))) + le32((u32(pkt, 16) | 1) >>> 0) + le32(0) + pkt.slice(24, 64);
+  // smbd_smb2_request_error：錯誤的本體是 StructureSize 9、ErrorContextCount 0、ByteCount 0 再一個位元組
+  const error = (status) => hdr(status) + le16(9) + '\0\0' + le32(0) + '\0';
+  const body = pkt.slice(64);
+  if (body.length < 36 || u16(body, 0) !== 36) return error(0xc000000d);
+  const count = u16(body, 2), caps = u32(body, 8);
+  if (!count || body.length < 36 + count * 2) return error(0xc000000d);
+  const offered = Array.from({ length: count }, (_, i) => u16(body, 36 + i * 2));
+  const dialect = [0x0311, 0x0302, 0x0300, 0x0210, 0x0202].find((x) => offered.includes(x));
+  if (dialect == null) return error(0xc00000bb); // NT_STATUS_NOT_SUPPORTED
+  let preauth = null, cipher = false;
+  if (dialect === 0x0311) {
+    // smb2_negotiate_context_parse：NegotiateContextOffset 從標頭算，每個 context 補到 8 的倍數
+    let p = u32(body, 28);
+    const n = u16(body, 32);
+    for (let i = 0; i < n; i++) {
+      if (p + 8 > pkt.length) return error(0xc000000d);
+      const type = u16(pkt, p), dl = u16(pkt, p + 2);
+      if (p + 8 + dl > pkt.length) return error(0xc000000d);
+      if (type === 1 && !preauth) preauth = pkt.slice(p + 8, p + 8 + dl);
+      if (type === 2) cipher = true;
+      p += 8 + dl + ((8 - (dl % 8)) % 8);
+    }
+    if (!preauth || preauth.length < 4) return error(0xc000000d);
+    const hc = u16(preauth, 0), sl = u16(preauth, 2);
+    if (!hc || preauth.length < 4 + hc * 2 + sl) return error(0xc000000d);
+    if (!Array.from({ length: hc }, (_, i) => u16(preauth, 4 + i * 2)).includes(1)) return error(0xc05d0000); // NO_PREAUTH_INTEGRITY_HASH_OVERLAP
+  }
+  const nbt = o.port === 139, big = dialect >= 0x0210 && !nbt;
+  const capsOut = 0x1 | (dialect >= 0x0210 ? 0x2 : 0) | (big ? 0x4 : 0) | (dialect >= 0x0300 && caps & 0x8 ? 0x8 : 0) | (dialect >= 0x0300 && caps & 0x40 && !cipher ? 0x40 : 0);
+  const max = big ? 8388608 : 65536;
+  const blob = ber(0x60, ber(6, '\x2b\x06\x01\x05\x05\x02') + ber(0xa0, ber(0x30, ber(0xa0, ber(0x30, ber(6, '\x2b\x06\x01\x04\x01\x82\x37\x02\x02\x0a')))
+    + ber(0xa3, ber(0x30, ber(0xa0, ber(0x1b, 'not_defined_in_RFC4178@please_ignore')))))));
+  const guid = String(o.name || '').toLowerCase().slice(0, 15).padEnd(16, '\0');
+  const nt = BigInt(Math.floor(o.nowMs * 1000)) * 10n + 116444736000000000n;
+  let ctx = '', ctxOff = 0;
+  if (dialect === 0x0311) {
+    const end = 0x80 + blob.length;
+    ctxOff = end + ((8 - (end % 8)) % 8);
+    const data = le16(1) + le16(32) + le16(1) + noiseBytes(o.seed + '/salt', 32);
+    ctx = '\0'.repeat(ctxOff - end) + le16(1) + le16(data.length) + le32(0) + data;
+  }
+  const fixed = le16(0x41) + le16(1) + le16(dialect) + le16(dialect === 0x0311 ? 1 : 0) + guid + le32(capsOut) + le32(max) + le32(max) + le32(max)
+    + le64(nt) + le64(0) + le16(0x80) + le16(blob.length) + le32(ctxOff);
+  return hdr(0) + fixed + blob + ctx;
+}
+/**
+ * Samba smbd 4.19（server min protocol = SMB2_02）：NetBIOS 的工作階段訊息。第一個封包是 SMB2 的 NEGOTIATE → smb2Negprot（連線不關）；
+ * SMB1 的 Negotiate 裡沒有 SMB2 的方言 → 回 DialectIndex 0xFFFF（沒有可以用的方言）就斷線（reply_negprot 的 exit_server_cleanly）。
+ * 其他看不懂的封包直接斷線。139 埠的 Session Request 回 Positive Session Response
+ */
+function smbSrv(o = {}) {
+  let buf = '', done = false, neg = false;
   return {
     open: () => [],
     data(b) {
@@ -1050,6 +1112,14 @@ function smbSrv() {
       if (type !== 0) { done = true; return [fin(work())]; }
       if (len > 0x1ffff || buf.length < 4 + len) return len > 0x1ffff ? (done = true, [fin(work())]) : [];
       const pkt = buf.slice(4, 4 + len);
+      // SMB2：第一個 NEGOTIATE 回應之後，這個模擬不再處理別的要求（SESSION_SETUP 之後的部分沒有做）
+      if (pkt.slice(0, 4) === '\xfeSMB') {
+        buf = buf.slice(4 + len);
+        if (neg || pkt.length < 64 || pkt.charCodeAt(12) !== 0 || pkt.charCodeAt(13) !== 0) return [];
+        neg = true;
+        const r = smb2Negprot(pkt, { ...o, nowMs: o.now ? o.now() : 0 });
+        return [ev('\0' + be24(r.length) + r, work(0.0006))];
+      }
       done = true;
       if (pkt.slice(0, 4) === '\xffSMB' && pkt.charCodeAt(4) === 0x72) {
         // 回應：SMB 標頭（旗標 0x88、Flags2 0xc001），照抄 PID（PIDLow）與 MID；WordCount 1、DialectIndex 0xffff、ByteCount 0
@@ -1449,7 +1519,7 @@ export function srvAt(state, respId, dst, port, env) {
       const tlsOk = (d.services || []).some((s) => s.proto === 'tcp' && +s.port === 636);
       return port === 636 ? tls('slapd', t, () => slapdSrv({ tls: stls(t), on: true })) : plain('slapd', () => slapdSrv(tlsOk ? { tls: stls(t) } : {}));
     }
-    case 'smbd': return plain('smbd', smbSrv);
+    case 'smbd': return plain('smbd', () => smbSrv({ port, now, name: host.split('.')[0].toUpperCase(), seed: seed + '/' + now() }));
     case 'mysqld': { const t = mysqlTls(VERS.mysql, mysqlCerts(VERS.mysql, d.id), sni); return plain('mysqld', () => mysqlSrv(VERS.mysql, seed, { tls: stls(t) })); }
     case 'postgres': { const t = withCert({ lib: 'openssl', prog: 'postgres', tickets: 0 }, snakeoilCert(d)); return plain('postgres', () => pgSrv(16, 'postmaster.c', 2186, { tls: stls(t) })); }
     case 'xrdp': return plain('xrdp', xrdpSrv);

@@ -3915,6 +3915,268 @@ const SNMP_SCRIPTS = {
 };
 Object.assign(SCRIPTS, SNMP_SCRIPTS);
 
+// ───────────────────────── SMB（netbios.lua、smb.lua、smbauth.lua、smb2.lua） ─────────────────────────
+const smbLe16 = (n) => chr(n & 255, (n >> 8) & 255);
+const smbLe32 = (n) => chr(n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255);
+const smbU16 = (s, i) => (s.charCodeAt(i) & 255) | ((s.charCodeAt(i + 1) & 255) << 8);
+const smbU32 = (s, i) => (smbU16(s, i) + smbU16(s, i + 2) * 65536) >>> 0;
+const smbU64 = (s, i) => BigInt(smbU32(s, i)) + (BigInt(smbU32(s, i + 4)) << 32n);
+const nbU16 = (s, i) => ((s.charCodeAt(i) & 255) << 8) | (s.charCodeAt(i + 1) & 255);
+/** netbios.name_encode：補到 16 個字元（"*" 補 0，其他補空白）、string.upper（只有 a – z），每個位元組拆成兩個字母（加 0x41），前面一個位元組的長度 32 */
+function nbEncode(A, name) {
+  A.debug(3, `Encoding name '${name}'`);
+  let n = name.length >= 16 ? name.slice(0, 16) : name + (name === '*' ? '\0' : ' ').repeat(16 - name.length);
+  n = n.replace(/[a-z]/g, (c) => c.toUpperCase());
+  const enc = ' ' + [...n].map((c) => chr(((c.charCodeAt(0) & 0xf0) >> 4) + 0x41, (c.charCodeAt(0) & 0x0f) + 0x41)).join('');
+  A.debug(3, `=> '${enc}'`);
+  return enc;
+}
+/**
+ * netbios.do_nbstat(IP 字串)：結果記在 nmap.registry.netbios[IP]（記過了直接用）。NBSTAT 查詢（交易代號 0x1337、名稱 "*"）送到 UDP 137，
+ * 等 1 秒（set_timeout(1000)、receive_bytes(1)）；逾時的 socket 沒有關。回應的交易代號、答案數、旗標、名稱、類別、種類都要對
+ */
+function* nbStat(A, ip) {
+  const enc = nbEncode(A, '*');
+  A.debug(3, `Performing nbstat on host '${ip}'`);
+  const nbr = (A.registry.netbios ||= {}), reg = (nbr[ip] ||= {});
+  if (reg.nbstat_names) { A.debug(3, ' |_ [using cached value]'); return { ok: true, names: reg.nbstat_names }; }
+  const q = be16s(0x1337) + be16s(0) + be16s(1) + be16s(0) + be16s(0) + be16s(0) + enc + '\0' + be16s(0x21) + be16s(1);
+  const c = yield* A.sockTo(137, 30000, 'udp');
+  if (!c.sock) return { ok: false, err: c.err };
+  const k = c.sock;
+  A.send(k, q);
+  A.setTimeout(k, 1000);
+  const x = yield* A.recvBytes(k, 1);
+  if (!x.ok) { A.keep(k); return { ok: false, err: x.err }; }
+  A.close(k);
+  const r = x.data;
+  const need = (p, n, line) => { if (p + n > r.length) throw luaErr(`netbios.lua:${line}`, "bad argument #2 to 'unpack' (data string too short)"); };
+  need(0, 12, 356);
+  const fl = nbU16(r, 2);
+  if (nbU16(r, 0) !== 0x1337) return { ok: false, err: `Invalid transaction ID returned: 0x${nbU16(r, 0).toString(16).padStart(4, '0')}` };
+  if (nbU16(r, 6) !== 1) return { ok: false, err: 'Server returned an invalid number of answers' };
+  if (!(fl & 0x8000)) return { ok: false, err: "Server's flags didn't indicate a response" };
+  if (fl & 7) return { ok: false, err: `Server returned a NetBIOS error: 0x${(fl & 7).toString(16).padStart(2, '0')}` };
+  const z = r.indexOf('\0', 12);
+  if (z < 0) throw luaErr('netbios.lua:373', "bad argument #2 to 'unpack' (unfinished string for format 'z')");
+  let p = z + 1;
+  need(p, 8, 373);
+  const rrName = r.slice(12, z), type = nbU16(r, p), cls = nbU16(r, p + 2);
+  p += 8;
+  if (rrName !== enc) return { ok: false, err: 'Server returned incorrect name' };
+  if (cls !== 1) return { ok: false, err: 'Server returned incorrect class' };
+  if (type !== 0x21) return { ok: false, err: 'Server returned incorrect query type' };
+  need(p, 3, 386);
+  let rrlen = nbU16(r, p);
+  const count = r.charCodeAt(p + 2) & 255, names = [];
+  p += 3;
+  for (let i = 0; i < count; i++) {
+    need(p, 18, 394);
+    names.push({ name: r.slice(p, p + 15).replace(/ *$/, ''), suffix: r.charCodeAt(p + 15) & 255, flags: nbU16(r, p + 16) });
+    p += 18;
+    rrlen -= 18;
+  }
+  if (rrlen > 0) rrlen -= 1;
+  if (rrlen < 0) throw luaErr('netbios.lua:409', "invalid format option '-'");
+  need(p, rrlen, 409);
+  reg.nbstat_names = names;
+  reg.nbstat_statistics = r.slice(p, p + rrlen);
+  return { ok: true, names };
+}
+/** netbios.get_server_name：第一個類型 0x20（檔案伺服器）的名稱；沒有的話還是成功、名稱是 nil */
+function* nbServerName(A, ip) {
+  const r = yield* nbStat(A, ip);
+  if (!r.ok) return r;
+  const n = r.names.find((x) => x.suffix === 0x20);
+  return { ok: true, name: n ? n.name : undefined };
+}
+/** smbauth.init_account：這台主機第一次才做；有 smbuser 卻沒有密碼或雜湊，-d 印一行 */
+function smbInitAccount(A, H) {
+  if (H.registry.smbaccounts) return;
+  H.registry.smbaccounts = [];
+  const user = A.rawArg('smbusername') ?? A.rawArg('smbuser');
+  if (user == null) return;
+  if ((A.rawArg('smbpassword') ?? A.rawArg('smbpass')) == null && A.rawArg('smbhash') == null) A.debug(1, 'SMB: Either smbpass, smbpassword, or smbhash have to be passed as script arguments to use an account');
+}
+/**
+ * smb.start_netbios（139 埠）：要先送 NetBIOS 的 Session Request。名稱照順序試：udp/137 問到的伺服器名稱、*SMBSERVER、DNS 名稱的每一段（大寫）；
+ * 每個名稱連一次（逾時 10 秒），回 0x82（Positive Session Response）才算
+ */
+function* smbStartNetbios(A, H, port) {
+  const names = [];
+  const r = yield* nbServerName(A, H.ip);
+  if (r.ok && r.name != null) names.push(r.name);
+  names.push('*SMBSERVER');
+  if (H.name) { const parts = H.name.split('.'); for (let i = 1; i <= parts.length; i++) names.push(parts.slice(0, i).join('.').replace(/[a-z]/g, (c) => c.toUpperCase())); }
+  for (const name of names) {
+    A.debug(1, `SMB: Trying to start NetBIOS session with name = '${name}'`);
+    const req = chr(0x81, 0) + be16s(0x44) + nbEncode(A, name) + '\0' + nbEncode(A, 'NMAP') + '\0';
+    A.debug(3, `SMB: Connecting to ${H.ip}`);
+    const c = yield* A.sockTo(port, 10000);
+    if (!c.sock) return { ok: false, err: `SMB: Failed to connect: ${c.err}` };
+    A.debug(3, `SMB: Sending NetBIOS session request with name ${name}`);
+    A.send(c.sock, req);
+    A.debug(3, 'SMB: Receiving NetBIOS session response');
+    const x = yield* A.recvBuf(c.sock, (b) => (b.length >= 4 ? 4 : null));
+    if (!x.ok) { A.close(c.sock); return { ok: false, err: `SMB: Failed to close socket: ${x.err}` }; }
+    if ((x.data.charCodeAt(0) & 255) === 0x82) { A.debug(3, `SMB: Successfully established NetBIOS session with server name ${name}`); return { ok: true, sock: c.sock }; }
+    A.debug(1, 'SMB: Session request failed, trying next name');
+    A.close(c.sock);
+  }
+  A.debug(1, 'SMB: None of the NetBIOS names worked!');
+  return { ok: false, err: "SMB: Couldn't find a NetBIOS name that works for the server. Sorry!" };
+}
+/**
+ * smb.start：pid 是 math.random(32766) + 1；NetBIOS 名稱在「Netbios lookup mutex」裡問（這台主機問到過就用 host.registry 的）；
+ * 445 直接連（smb.lua 的 TIMEOUT 10 秒），139 走 start_netbios。失敗的時候 err 是給腳本的訊息
+ */
+function* smbStart(A, H) {
+  const port = smbPort(H);
+  const st = { uid: 0, tid: 0, mid: 1, pid: A.random(32766) + 1, ip: H.ip, sock: null, start_time: 0 };
+  yield* A.lock('Netbios lookup mutex');
+  if (H.registry.netbios_name == null) {
+    const r = yield* nbServerName(A, H.ip);
+    if (r.ok && r.name != null) { H.registry.netbios_name = r.name; st.name = r.name; }
+  } else {
+    A.debug(2, 'SMB: Resolved netbios name from cache');
+    st.name = H.registry.netbios_name;
+  }
+  A.unlock('Netbios lookup mutex');
+  A.debug(2, `SMB: Starting SMB session for ${H.name} (${H.ip})`);
+  smbInitAccount(A, H);
+  st.port = port;
+  if (port !== 139) {
+    const c = yield* A.sockTo(port, 10000);
+    if (!c.sock) return { ok: false, err: `SMB: Failed to connect to host: ${c.err}` };
+    st.sock = c.sock;
+    return { ok: true, st };
+  }
+  const n = yield* smbStartNetbios(A, H, port);
+  if (!n.ok) return n;
+  st.sock = n.sock;
+  return { ok: true, st };
+}
+/** smb.stop：沒有 tree / session，只關 socket */
+function smbStop(A, st) {
+  A.debug(2, 'SMB: Closing socket');
+  if (st.sock) A.close(st.sock);
+}
+const SMB2_DIALECT_NAMES = { 0x0202: '2:0:2', 0x0210: '2:1:0', 0x0300: '3:0:0', 0x0302: '3:0:2', 0x0311: '3:1:1' };
+/**
+ * smb2.negotiate_v2：五個方言（2.0.2 – 3.1.1），SecurityMode 是 signing enabled、Capabilities 0、ClientGuid 與簽章都是「1234567890123456」。
+ * 3.1.1 的兩個 negotiate context：ENCRYPTION（AES-128-GCM、AES-128-CCM），PREAUTH 的資料前面多接了上一個 context 的資料（原始碼就是這樣），
+ * salt 是 16 個 0 位元組加上 I16 的 1。smb2_read 先收 4 個位元組的長度再收那麼多；收不到的時候錯誤訊息被當成標頭，變成「invalid SMBv2 packet」
+ */
+function* smb2Negotiate(A, st) {
+  const hdr = '\xfeSMB' + smbLe16(64) + smbLe16(0) + smbLe32(0) + smbLe16(0) + smbLe16(0) + smbLe32(0) + smbLe32(0) + '\0'.repeat(8) + smbLe32(0) + smbLe32(0) + '\0'.repeat(8) + '1234567890123456';
+  const dialects = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311];
+  let data = smbLe16(36) + smbLe16(dialects.length) + smbLe16(1) + smbLe16(0) + smbLe32(0) + '1234567890123456';
+  let total = hdr.length + data.length + dialects.length * 2;
+  const pad = '\0'.repeat((8 - (total % 8)) % 8);
+  total += pad.length;
+  data += smbLe32(total + 8) + smbLe16(2) + smbLe16(0);
+  for (const d of dialects) data += smbLe16(d);
+  data += pad;
+  let ctx = smbLe16(2) + smbLe16(2) + smbLe16(1);
+  data += smbLe16(2) + smbLe16(ctx.length) + smbLe32(0) + ctx;
+  total = hdr.length + data.length;
+  data += '\0'.repeat((8 - (total % 8)) % 8);
+  ctx += smbLe16(1) + smbLe16(0x20) + smbLe16(1) + '\0'.repeat(16) + '\x01' + '\0'.repeat(15);
+  data += smbLe16(1) + smbLe16(ctx.length) + smbLe32(0) + ctx;
+  // smb2_send：>s4 包起來，送失敗最多試 5 次
+  const out = be32s(hdr.length + data.length) + hdr + data;
+  let attempts = 5, sent;
+  do {
+    attempts--;
+    A.debug(3, `SMB: Sending SMB packet (len: ${out.length}, attempts remaining: ${attempts})`);
+    if (!st.sock) throw luaErr('smb2.lua:155', "attempt to index a nil value (field 'socket')");
+    sent = A.send(st.sock, out);
+  } while (!sent && attempts !== 0);
+  if (attempts === 0) A.debug(1, 'SMB: Sending packet failed after 5 tries! Giving up.');
+  if (!sent) return { ok: false, err: 'ERROR' };
+  // smb2_read
+  A.debug(3, 'SMB2: Receiving SMB2 packet');
+  A.setTimeout(st.sock, 10000);
+  let header, body;
+  const x = yield* A.recvBuf(st.sock, (b) => (b.length >= 4 ? 4 : null));
+  if (!x.ok) header = `SMB2: Failed to receive bytes: ${x.err}`;
+  else {
+    const len = be32u(x.data, 0) & 0xffffff;
+    const y = yield* A.recvBuf(st.sock, (b) => (b.length >= len ? len : null));
+    if (!y.ok) header = `SMB2: Failed to receive bytes after 5 attempts: ${y.err}`;
+    else {
+      const result = x.data + y.data;
+      if (5 + 64 > result.length) {
+        A.debug(2, `SMB2: SMB2 packet too small. Size needed to be at least '69' but we got '${result.length}' bytes`);
+        header = 'SMB2: ERROR: Header packet too small.';
+      } else {
+        header = result.slice(4, 68);
+        body = result.slice(68);
+        A.debug(3, `SMB2: smb2_read() received ${result.length} bytes`);
+      }
+    }
+  }
+  if (header.length < 12) throw luaErr('smb2.lua:341', "bad argument #2 to 'unpack' (data string too short)");
+  if (header.slice(0, 4) !== '\xfeSMB' || smbU16(header, 4) !== 64) return { ok: false, err: 'SMB: Server returned an invalid SMBv2 packet' };
+  const status = smbU32(header, 8);
+  A.debug(2, `SMB2_COM_NEGOTIATE returned status '${status}'`);
+  if (status !== 0) { A.debug(2, 'SMB2_COM_NEGOTIATE command failed: Dialect not supported.'); return { ok: false, err: 'SMB2: Dialect is not supported. Exiting.' }; }
+  if (body.length < 56) return { ok: false, err: 'SMB2: ERROR: Server returned less data than it was supposed to (one or more fields are missing)' };
+  st.security_mode = smbU16(body, 2);
+  st.dialect = smbU16(body, 4);
+  if (smbU16(body, 0) !== 65) return { ok: false, err: 'Server returned an unknown structure size in SMB2 NEGOTIATE response' };
+  // FILETIME（1601 年起的 100 奈秒）換成 Unix 時間
+  const t = smbU64(body, 40), s0 = smbU64(body, 48);
+  st.time = Number(t / 10000000n) - 11644473600;
+  st.date = new Date(st.time * 1000).toISOString().slice(0, 19);
+  if (s0 !== 0n) { st.start_time = Number(s0 / 10000000n) - 11644473600; st.start_date = new Date(st.start_time * 1000).toISOString().slice(0, 19); }
+  else st.start_date = 'N/A';
+  return { ok: true, dialect: st.dialect };
+}
+const SMB_SCRIPTS = {
+  // smb2-security-mode：簽章的設定是整台伺服器的，只看談成的第一個方言
+  'smb2-security-mode': {
+    hostrule: (H) => smbPort(H) != null,
+    *action(A, H) {
+      const s = yield* smbStart(A, H);
+      if (!s.ok) return { str: s.err };
+      const st = s.st, out = new Map();
+      const r = yield* smb2Negotiate(A, st);
+      if (r.ok) {
+        const en = (st.security_mode & 1) === 1, req = (st.security_mode & 2) === 2;
+        const msg = en && req ? 'Message signing enabled and required' : en ? 'Message signing enabled but not required' : !req ? 'Message signing is disabled and not required!' : 'Message signing is disabled!';
+        const name = SMB2_DIALECT_NAMES[r.dialect];
+        if (name == null) throw luaErr('stdnse.lua:960', 'index is nil');
+        out.set(name, [msg]);
+      }
+      smbStop(A, st);
+      if (out.size) return { tab: out };
+      A.debug(1, 'No SMB2/SMB3 dialects were accepted.');
+      if (A.verbose > 1) return { str: "Couldn't establish a SMBv2 connection." };
+      return undefined;
+    },
+  },
+  // smb2-time：NEGOTIATE 回應的 SystemTime 與 ServerStartTime（0 是 N/A）；時間差記到 datetime_skew。smb.start 失敗了照樣 negotiate，也不呼叫 smb.stop
+  'smb2-time': {
+    hostrule: (H) => smbPort(H) != null,
+    *action(A, H) {
+      const s = yield* smbStart(A, H);
+      const st = s.ok ? s.st : { sock: null, start_time: 0 };
+      const r = yield* smb2Negotiate(A, st);
+      if (st.sock) A.keep(st.sock);
+      if (!r.ok) { A.debug(2, 'Negotiation failed'); return { str: 'Protocol negotiation failed (SMB2)' }; }
+      // datetime.record_skew：減掉一半的 srtt
+      const srtt = H.h && H.h.to && H.h.to.srtt > 0 ? H.h.to.srtt / 1e6 : 0;
+      const adjusted = (st.time - Math.floor(A.unixNow())) - srtt / 2;
+      (H.registry.datetime_skew ||= []).push(adjusted);
+      A.debug(2, `record_skew: ${luaFloat(adjusted)}`);
+      A.debug(2, `SMB2: Date: ${st.date} (${st.time}) Start date:${st.start_date} (${st.start_time})`);
+      return { tab: new Map([['date', st.date], ['start_date', st.start_date]]) };
+    },
+  },
+};
+Object.assign(SCRIPTS, SMB_SCRIPTS);
+
 // ───────────────────────── Microsoft 的 HTTPS 服務（ip-https-discover、sstp-discover） ─────────────────────────
 /** oops.lua 的 Oops 物件變成字串：-d 印整串（最上面的先），只有 -v 印最上面那一個，不然是空的 */
 const oopsStr = (A, chain) => (A.debugging > 0 ? `The script encountered an error:\n- ${chain.join(':\n- ')}` : A.verbose > 0 ? `The script encountered an error: ${chain[0]}` : '');
@@ -4034,7 +4296,6 @@ const MISSING_HOST = {
   'ms-sql-info': () => true,
   nbstat: (H) => ['open'].includes(pstate(H, 135, 'tcp')) || pstate(H, 139, 'tcp') === 'open' || pstate(H, 445, 'tcp') === 'open' || OF.includes(pstate(H, 137, 'udp')),
   'p2p-conficker': (H) => smbPort(H) != null, 'smb-os-discovery': (H) => smbPort(H) != null, 'smb-security-mode': (H) => smbPort(H) != null,
-  'smb2-security-mode': (H) => smbPort(H) != null, 'smb2-time': (H) => smbPort(H) != null,
   'clock-skew': (H) => (H.registry.datetime_skew || []).length > 0,
 };
 /** prerule：snmp-interfaces 有給 snmp-interfaces.host（或 host）才跑 */
@@ -4828,9 +5089,9 @@ export function* nseScan(S) {
       unixNow: () => S.epoch(now),
       // socket:get_info() 的本機埠
       localPort: (k) => (S.net.local && k.iod ? S.net.local(k.iod) : 0),
-      // nmap.new_socket() 連到同一台主機的另一個 TCP 埠（ftp.pasv 的資料連線）：失敗回 nsock 的狀態
-      *sockTo(port, tmo = 30000) {
-        const k = newSock(H, { number: port, protocol: 'tcp' });
+      // nmap.new_socket() 連到同一台主機的另一個埠（ftp.pasv 的資料連線、smb.lua 的 445 / 139、netbios.lua 的 udp/137）：失敗回 nsock 的狀態
+      *sockTo(port, tmo = 30000, proto = 'tcp') {
+        const k = newSock(H, { number: port, protocol: proto });
         k.tmo = tmo;
         const r = yield { op: 'connect', sock: k, ssl: false, tmo };
         return r.ok ? { sock: k, err: null } : { sock: null, err: r.err };
