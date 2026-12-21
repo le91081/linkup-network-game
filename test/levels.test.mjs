@@ -18198,7 +18198,7 @@ console.log('\nnmap 的 ssl-cert / ssl-known-key：伺服器送真的憑證鏈�
     && k.filter((l) => /sslcert: Returning cached SSL certificate/.test(l)).length === 1 && has(k, new RegExp(`\\] ${fp} was not in the database\\.$`)) && !has(k, /ssl-known-key: Found/),
     'sslcert-cache-mutex：先拿到的那個連線去拿，另一個用 host.registry["ssl-cert"] 的快取；ssl-known-key 算真的 SHA-1 去比，不在資料庫裡（-d2 才印）');
   const st = await run('l146', 'erp', '--script ssl-cert -p 389 10.1.0.5');
-  ok(!block(st, 'ssl-cert').length && has(st, /^H:sslcert：要先 STARTTLS 才拿得到憑證的埠（389\/tcp ldap）還沒有做/), 'LDAP 的 389 要先 STARTTLS：沒有結果，提示還沒做');
+  ok(!block(st, 'ssl-cert').length && !has(st, /^H:sslcert/), 'LDAP 的 389 要先 STARTTLS：slapd 沒有答應就沒有結果，也不再提示');
 
   // ── nsock 的 SSL 連線失敗 → 自己送 TLSv1.2 的 ClientHello（handshake_cert） ──
   const rd = await run('l57', 'nb', '--script ssl-cert -d -p 3389 10.10.40.10');
@@ -18562,6 +18562,118 @@ console.log('\nip-https-discover 與 sstp-discover（ui/nmap-nse.js）：comm.tr
   const at = t3.findIndex((l) => /\[sstp-discover 10\.0\.20\.100:80\] Problem establishing connection: The script encountered an error:$/.test(l));
   ok(!has(t2, /sstp-discover 10\.0\.20\.100/) && at >= 0 && t3.slice(at + 1, at + 5).join('|') === '- ssl failed:|- Failed to connect:|- Could not connect:|- ERROR',
     '連上就被重設的服務：規則裡的 shortport.ssl 探不到 TLS 就不跑；強迫跑的時候 -d 印 oops 的錯誤堆疊（最後試的 SSL 那一次）');
+}
+console.log('\nsslcert 的 StartTLS（ui/nmap-nse.js）與 reconnect_ssl（ui/nmap-svnet.js）：ftp、smtp、ldap、mysql、postgres 照 sslcert.lua 送，失敗照原始碼的訊息');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const { srvAt } = await import('../src/ui/nmap-srv.js');
+  const { parseIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const run = async (lv, from, line) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    out.code = code;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const idx = (out, re, from = 0) => out.findIndex((l, i) => i >= from && re.test(l));
+  // 十六進位的 trace 一行一個元素：相鄰的兩行
+  const two = (out, a, b, from = 0) => out.findIndex((l, i) => i >= from && a.test(l) && b.test(out[i + 1] || ''));
+
+  // ── 遊戲裡的伺服器：送出去的位元組 ──
+  const ftp = await run('l143', 'pc1', '--script ssl-cert -d --script-trace -p 21 10.10.99.30');
+  const iA = idx(ftp, /> 10\.10\.99\.30:21 \| 00000000: 41 55 54 48 20 54 4c 53 0d 0a {19}AUTH TLS {2}$/), iN = two(ftp, /< 10\.10\.99\.30:21 \| 00000000: 35 33 30 20 50 6c 65 61 73 65 20 6c 6f 67 69 6e 530 Please login$/, /^00000010: 20 77 69 74 68 20 55 53 45 52 20 61 6e 64 20 50  with USER and P$/, Math.max(iA, 0)),
+    iQ = idx(ftp, /> 10\.10\.99\.30:21 \| 00000000: 51 55 49 54 0d 0a {31}QUIT {2}$/), iE = idx(ftp, /\[ssl-cert 10\.10\.99\.30:21\] Specialized function error: Failed to connect to server: FTP AUTH TLS error: Please login with USER and PASS\.$/);
+  ok(iA >= 0 && iN > iA && iQ > iN && iE > iQ && idx(ftp, /\[ssl-cert 10\.10\.99\.30:21\] SSL connect error: ERROR$/) > iE,
+    'vsftpd（ssl_enable = NO）：ftp.connect 收歡迎訊息，AUTH TLS 回 530（可以印的字元不到 95%，--script-trace 印十六進位），送 QUIT 關掉；getCertificate 接著試 nsock 的 SSL 連線');
+  const sm = await run('l147', 'amy', '--script ssl-cert --script-args smtp.domain=example.org -d --script-trace -p 25 172.16.1.25');
+  const sm0 = await run('l147', 'amy', '--script ssl-cert --script-trace -p 25 172.16.1.25');
+  ok(has(sm, /> 172\.16\.1\.25:25 \| 00000000: 45 48 4c 4f 20 65 78 61 6d 70 6c 65 2e 6f 72 67 EHLO example\.org$/) && has(sm, /> 172\.16\.1\.25:25 \| 00000000: 53 54 41 52 54 54 4c 53 0d 0a {19}STARTTLS {2}$/)
+    && has(sm0, /> 172\.16\.1\.25:25 \| 00000000: 45 48 4c 4f 20 6e 6d 61 70 2e 73 63 61 6e 6d 65 EHLO nmap\.scanme$/),
+  'SMTP：smtp.get_domain（smtp.domain 參數，不然 targetname、反查的名稱，都沒有是 nmap.scanme.org）的 EHLO，再 STARTTLS');
+  const ld = await run('l146', 'erp', '--script ssl-cert --script-trace -p 389 10.1.0.5');
+  ok(two(ld, /> 10\.1\.0\.5:389 \| 00000000: 30 1d 02 01 01 77 18 80 16 31 2e 33 2e 36 2e 31 /, /^00000010: 2e 34 2e 31 2e 31 34 36 36 2e 32 30 30 33 37 {4}\.4\.1\.1466\.20037$/) >= 0,
+    'LDAP：ExtendedRequest（messageID 1、[APPLICATION 23]、requestName 1.3.6.1.4.1.1466.20037），31 個位元組');
+  const my = await run('l11', 'web-1', '--script ssl-cert -d2 --script-trace -p 3306 10.10.200.11');
+  ok(has(my, /> 10\.10\.200\.11:3306 \| 00000000: 20 00 00 01 85 ae 00 00 00 00 00 01 08 00 00 00 /) && has(my, /nsock_reconnect_ssl\(\): SSL reconnection requested \(IOD #2\) EID \d+$/)
+    && has(my, /> 10\.10\.200\.11:3306 \| SSL RECONNECT$/),
+  'MySQL：收歡迎訊息（有 CLIENT_SSL），送 32 個位元組的 SSL request（序號 1），接著 reconnect_ssl（nsock 的 SSL reconnection requested、--script-trace 的 SSL RECONNECT）');
+  const pg = await run('l196', 'app1', '--script ssl-cert --script-trace -p 5432 10.1.2.11');
+  ok(has(pg, /> 10\.1\.2\.11:5432 \| 00000000: 00 00 00 08 04 d2 16 2f {25}/) && has(pg, /< 10\.1\.2\.11:5432 \| S$/), 'PostgreSQL：SSLRequest（長度 8、80877103），回 S 才 reconnect_ssl');
+
+  // ── 自己做的伺服器（offNet）：遊戲裡的伺服器走不到的路 ──
+  const L123 = LEVELS.find((l) => l.id === 'l123'), s123 = L123.setup(); L123.solve(s123); settle(s123);
+  const ngx = Object.values(s123.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp('192.168.20.10')));
+  const prof = srvAt(s123, ngx.id, parseIp('192.168.20.10'), 443, { now: () => NOW }).tls;
+  const off = (sess, port, o = {}) => {
+    const out = [];
+    const P = { number: port, protocol: 'tcp', state: 'open', sd: { name: o.svc || null, method: 'table', conf: 3, tunnel: 'none', cpe: [] }, scripts: [] };
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: '', toSec: 1, registry: o.registry || {}, ports: [P] };
+    const S = { net: offNet(() => ({ key: 'test', raw: sess })), start: 0, intensity: 7, verbose: 0, debugging: o.d ?? 1, excluded: () => false, hosts: [H],
+      out: (t, l) => out.push(...l.split('\n').map((x) => `${t.toFixed(4)} ${x}`)), begin() {}, finish() {}, epoch: (t) => NOW / 1000 + t,
+      nsock: (t, fn, m) => out.push(`${t.toFixed(4)} NSOCK ${fn}(): ${m}`), random: Math.random, scripts: [{ id: 'ssl-cert', forced: true, named: true }], scriptTrace: true };
+    const g = nseScan(S);
+    while (!g.next().done);
+    return { out, P };
+  };
+  const lines = (greet, f) => () => {
+    let buf = '';
+    return {
+      open: () => (greet ? [{ dt: 0.0005, d: greet }] : []),
+      data(b) { buf += b; const r = []; let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i).replace(/\r$/, ''); buf = buf.slice(i + 1); const x = f(l); if (x != null) r.push(typeof x === 'string' ? { dt: 0.0003, d: x } : x); } return r; },
+    };
+  };
+  const t1 = off(() => ({ open: () => [], data: () => [] }), 3306);
+  t1.out = t1.out.filter((l) => !/ NSOCK /.test(l));
+  const at1 = idx(t1.out, /\[ssl-cert 192\.0\.2\.10:3306\] receiveGreeting\(\): failed$/), fin1 = idx(t1.out, /NSE: Finished ssl-cert against 192\.0\.2\.10:3306\. Reason: TIMEOUT$/);
+  ok(at1 >= 0 && fin1 === at1 + 1 && / $/.test(t1.out[fin1 + 1]) && !has(t1.out, /SSL connect error|getCertificate error/) && !t1.P.scripts.length && /^8\.0\d{3} /.test(t1.out[at1]),
+    'mysql.receiveGreeting 收不到（等到 opencon 的逾時，6 秒加連線的逾時）：nmap.new_try 的例外，關掉 socket、印 receiveGreeting(): failed，-d 印 Finished … Reason: TIMEOUT 加一行空白，腳本就此結束');
+  const SSLREQ = '\0\0\0\x08\x04\xd2\x16\x2f';
+  const t2 = off(() => ({ open: () => [], data: (b) => (b === SSLREQ ? [{ dt: 0.0002, d: 'S' }, { dt: 0.0001, d: 'Xjunk123' }] : []) }), 5432, { d: 2 });
+  const r2 = idx(t2.out, /NSOCK handle_connect_result\(\): EID \d+ error:0A00010B:SSL routines::wrong version number$/);
+  ok(r2 >= 0 && /Callback: SSL-CONNECT ERROR \[Input\/output error \(5\)\] for EID \d+ \[192\.0\.2\.10:5432\]$/.test(t2.out[r2 + 1]) && has(t2.out, /\| SSL RECONNECT$/)
+    && has(t2.out, /\] Could not establish SSL session after STARTTLS command\.$/) && has(t2.out, /\] Specialized function error: Failed to connect to server$/),
+  'reconnect_ssl 讀到的不是 TLS（SSLRequest 的 S 後面還有別的資料在路上）：OpenSSL 的 wrong version number，nsock 的 SSL-CONNECT ERROR，tls_reconnect 關掉 socket');
+  const t3 = off(() => ({ open: () => [], data: (b) => (b === SSLREQ ? [{ dt: 0.0002, d: 'S' }] : []) }), 5432, { d: 2 });
+  const q3 = idx(t3.out, /NSOCK nsock_reconnect_ssl\(\): SSL reconnection requested/), c3 = idx(t3.out, /Callback: SSL-CONNECT TIMEOUT for EID \d+ \[192\.0\.2\.10:5432\]$/);
+  ok(q3 >= 0 && c3 > q3 && Math.abs(parseFloat(t3.out[c3]) - parseFloat(t3.out[q3]) - 8) < 0.001, 'reconnect_ssl 什麼都沒收到：等到這個 socket 的逾時（opencon 設的 6 秒加連線的 2 秒）');
+  const t4 = off(() => { let up = false; return { open: () => [], data: (b) => (b === SSLREQ ? (up = true, [{ dt: 0.0002, d: 'S' }]) : []), starttls: () => (up ? prof : null) }; }, 5432, { d: 2 });
+  ok(has(t4.out, /Callback: SSL-CONNECT SUCCESS for EID \d+ \[192\.0\.2\.10:5432\]$/) && t4.P.scripts.length === 1 && /^Subject: commonName=/.test(t4.P.scripts[0].str) && !has(t4.out, /SSL connect error/),
+    'STARTTLS 之後伺服器等著交握：reconnect_ssl 成功，socket:get_ssl_certificate 拿到憑證，ssl-cert 照樣輸出');
+  const t5 = off(lines('220-Welcome\r\n220 ready\r\n', (l) => (l === 'AUTH TLS' ? '500 nope\r\n' : null)), 21);
+  const t6 = off(lines('hello there\r\n', () => null), 21);
+  ok(has(t5.out, /\] Specialized function error: Failed to connect to server: FTP AUTH TLS error: nope$/) && has(t6.out, /\] Specialized function error: Failed to connect to server: FTP protocol error: Unparseable response: "hello there"$/),
+    'ftp.read_reply：多行的歡迎訊息（220- … 220 …）、AUTH TLS 回的不是 234；認不得的歡迎訊息是 Unparseable response（%q）');
+  const t7 = off(lines('220 mx ESMTP\r\n', (l) => (/^EHLO/.test(l) ? '502 5.5.2 Error: command not recognized\r\n' : null)), 25, { d: 3 });
+  const e7 = idx(t7.out, /\] SMTP: check_smtp_reply failed: EHLO 502 5\.5\.2 Error: command not recognized\r$/);
+  ok(e7 >= 0 && has(t7.out, /\] SMTP: sending 'QUIT'\.$/) && has(t7.out, /\] EHLO with errors or timeout\. {2}Enable --script-trace to see what is happening\.$/)
+    && has(t7.out, /\] Specialized function error: Failed to connect to server: Failed to connect to SMTP server: SMTP: EHLO 502 5\.5\.2 Error: command not recognized\r$/) && / $/.test(t7.out[e7 + 1]),
+  'smtp.ehlo 回的不是 250：-d3 印 check_smtp_reply failed，送 QUIT 關掉，錯誤訊息帶著伺服器回的那一行（連換行）');
+  const t8 = off(lines('220 mx ESMTP\r\n', (l) => (/^EHLO/.test(l) ? '250-mx\r\n250 STARTTLS\r\n' : null)), 25, { d: 3 });
+  const e8 = idx(t8.out, /NSE: ssl-cert M:[0-9a-f]+ against 192\.0\.2\.10:25 threw an error!$/);
+  ok(has(t8.out, /\] SMTP STARTTLS: failed to receive data: connection timeout\.$/) && has(t8.out, /\] STARTTLS failed or unavailable\./) && e8 >= 0 && / socket must be connected$/.test(t8.out[e8 + 1]),
+    'STARTTLS 沒有回應：smtp.query 關掉 socket，smtp.quit 再送 QUIT 就是 socket must be connected（真的 nmap 的錯誤，腳本中斷）');
+  const vs = lines('220 (vsFTPd 3.0.5)\r\n', (l) => (l === 'AUTH TLS' ? '530 Please login with USER and PASS.\r\n' : l === 'QUIT' ? '221 Goodbye.\r\n' : null));
+  const reg9 = { starttls: { '21/tcp': true } }, reg10 = {};
+  const t9 = off(vs, 21, { registry: reg9 });
+  off(vs, 21, { registry: reg10 });
+  ok(has(t9.out, /:21 \| 00000000: 41 55 54 48 20 54 4c 53/) && !has(t9.out, /Previous STARTTLS attempt failed/) && reg9.starttls['21/tcp'] === true && reg10.starttls['21/tcp'] === false,
+    'host.registry.starttls：getCertificate 用的是沒有包 registry 檢查的那一份（照樣送 AUTH TLS）；第一次的結果記下來就不改（記著成功的，這次失敗也不改），沒記過的記成失敗');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

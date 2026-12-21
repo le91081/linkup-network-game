@@ -986,22 +986,675 @@ function* handshakeCert(A, k, unix) {
   // 遊戲裡的伺服器送的都是真的 DER，解不開只會是對方送了別的東西（d2i_X509 失敗）
   return cert ? { ok: true, cert } : { ok: false, err: 'Unable to parse cert: Error parsing cert: error:0680007B:asn1 encoding routines::header too long' };
 }
-/** sslcert.getCertificate：先看 host.registry["ssl-cert"]，再依序試 STARTTLS、nsock 的 SSL 連線、自己交握（sslcert-cache-mutex 是整次執行共用的一把鎖） */
+// ───────────────────────── sslcert.lua 的 StartTLS ─────────────────────────
+/** Lua 執行時的錯誤（遊戲裡的伺服器走不到這些地方）：訊息照 Lua 5.4，traceback 只有第一行 */
+const luaErr = (where, msg) => Object.assign(new Error(msg), { stack: `/usr/bin/../share/nmap/nselib/${where}: ${msg}\nstack traceback:\n\t[C]: in ?` });
+/** Lua 的 %s：nil 是「nil」 */
+/** 幾個位元組、4 個位元組的大端數字 */
+const chr = (...b) => String.fromCharCode(...b);
+const be32u = (s, i) => ((s.charCodeAt(i) << 24) >>> 0) + u24(s, i + 1);
+const luaS = (v) => (v == null ? 'nil' : v === false ? 'false' : String(v));
+/** string.format("%q")（Lua 5.4）：雙引號、反斜線、換行前面加反斜線，其他控制字元寫成 \十進位（後面是數字的話補到三位） */
+// eslint-disable-next-line no-control-regex
+const luaQ = (s) => '"' + s.replace(/[\0-\x1f\x7f"\\]/g, (c, i) => {
+  if (c === '"' || c === '\\' || c === '\n') return '\\' + c;
+  const n = c.charCodeAt(0);
+  return /\d/.test(s[i + 1] || '') ? '\\' + String(n).padStart(3, '0') : '\\' + n;
+}) + '"';
+/** socket:send 對已經關掉的 socket：NSOCK_UDATA_ENSURE_OPEN 的 luaL_error（C 函式，沒有位置） */
+function sendOpen(A, k, d) {
+  if (k.dead) throw Object.assign(new Error('socket must be connected'), { stack: "socket must be connected\nstack traceback:\n\t[C]: in method 'send'" });
+  A.send(k, d);
+}
+
+/** stdnse.make_buffer(socket, "\r?\n")：每次回一行（不含換行）；收不到的時候先把剩下的回出去，下一次才回錯誤 */
+function lineBuffer(A, k) {
+  let point = 0, left = '', buffer = null, done = false, msg = null;
+  return function* next() {
+    for (;;) {
+      if (done) return { line: null, err: msg };
+      if (buffer == null) {
+        const x = yield* A.receive(k);
+        if (!x.ok) {
+          if (left.length) { done = true; msg = x.err; return { line: left }; }
+          return { line: false, err: x.err };
+        }
+        buffer = left + x.data;
+        continue;
+      }
+      const m = /\r?\n/.exec(buffer.slice(point));
+      if (m) { const ret = buffer.slice(point, point + m.index); point += m.index + m[0].length; return { line: ret }; }
+      left = buffer.slice(point); point = 0; buffer = null;
+    }
+  };
+}
+const noLine = (r) => r.line == null || r.line === false;
+
+// ── ftp.lua ──
+/** ftp.read_reply：一則回應（「123 文字」，或「123-」開頭的多行，到「123 文字」為止） */
+function* ftpReadReply(next) {
+  const r = yield* next();
+  if (noLine(r)) return { code: r.line, msg: r.err };
+  let m = /^(\d\d\d) ([\s\S]*)$/.exec(r.line);
+  if (m) return { code: +m[1], msg: m[2] };
+  m = /^(\d\d\d)-([\s\S]*)$/.exec(r.line);
+  if (!m) return { code: null, msg: `Unparseable response: ${luaQ(r.line)}` };
+  let message = m[2];
+  for (;;) {
+    const x = yield* next();
+    if (noLine(x)) return { code: x.line, msg: x.err };
+    const t = /^\d\d\d ([\s\S]*)$/.exec(x.line);
+    if (t) { message += '\n' + t[1]; break; }
+    message += '\n' + x.line;
+  }
+  return { code: +m[1], msg: message };
+}
+/**
+ * ftp.connect：comm.tryssl 先收歡迎訊息（recv_before），第一則回應先從收到的那一段一行一行拿（剩不到兩個位元組就改用 socket 的緩衝區，最後一個位元組丟掉）。
+ * 連不上：ERROR_MESSAGES[early_resp]，tryssl 失敗的時候沒有 early_resp，一律 unspecified error
+ */
+function* ftpConnect(A) {
+  const c = yield* A.tryssl('', { recvBefore: true });
+  if (!c.sd) return { sock: null, code: 'unspecified error' };
+  const next = lineBuffer(A, c.sd), ret = c.early;
+  let pos = 0, usebuf = false;
+  const first = function* () {
+    if (usebuf) return yield* next();
+    const m = /\r?\n/.exec(ret.slice(pos));
+    if (!m) {
+      usebuf = true;
+      const chunk = yield* next();
+      if (noLine(chunk)) throw luaErr('ftp.lua:54', `attempt to concatenate a ${chunk.line === false ? 'boolean' : 'nil'} value (local 'chunk')`);
+      return { line: ret.slice(pos) + chunk.line };
+    }
+    const old = pos, i = pos + m.index;
+    pos = i + m[0].length;
+    if (pos >= ret.length - 1) usebuf = true;
+    return { line: ret.slice(old, i) };
+  };
+  const r = yield* ftpReadReply(first);
+  return { sock: c.sd, code: r.code, msg: r.msg, next };
+}
+
+// ── smtp.lua ──
+/** SMTP_CMD 的 success（sslcert 用到的兩個指令） */
+const SMTP_OK = { EHLO: [250], STARTTLS: [220] };
+const SMTP_ERR = { EOF: 'connection closed', TIMEOUT: 'connection timeout', ERROR: 'failed to receive data' };
+/** smtp.get_domain：smtp.domain 參數，不然 host.targetname、host.name，都沒有是 nmap.scanme.org */
+const smtpDomain = (A, H) => { const a = A.arg('smtp.domain'); return a != null && a !== false ? String(a) : H.targetname || H.name || 'nmap.scanme.org'; };
+/** smtp.query：送一行、receive_lines；失敗的時候關掉 socket */
+function* smtpQuery(A, k, cmd, data, lines) {
+  if (data != null) cmd = `${cmd} ${data}`;
+  sendOpen(A, k, `${cmd}\r\n`);
+  const x = yield* A.recvLines(k, lines || 1);
+  if (!x.ok) {
+    A.close(k);
+    const m = SMTP_ERR[x.err] || 'unspecified error';
+    A.debug(3, `SMTP ${cmd}: failed to receive data: ${m}.`);
+    return { ok: false, err: `SMTP ${cmd}: failed to receive data: ${m}` };
+  }
+  return { ok: true, data: x.data };
+}
+/** smtp.check_reply：開頭的數字在 SMTP_CMD[指令].success 裡 */
+function smtpCheck(A, cmd, reply) {
+  const m = /^(\d+)\s*/.exec(reply);
+  if (m) {
+    cmd = cmd.toUpperCase();
+    if (SMTP_OK[cmd]) { if (SMTP_OK[cmd].includes(+m[1])) return { ok: true, data: reply }; }
+    else { A.debug(3, `SMTP: check_smtp_reply failed: ${cmd} not supported`); return { ok: false, err: `SMTP: ${cmd} ${reply}` }; }
+  }
+  A.debug(3, `SMTP: check_smtp_reply failed: ${cmd} ${reply}`);
+  return { ok: false, err: `SMTP: ${cmd} ${reply}` };
+}
+/** smtp.quit：送 QUIT 就關（socket 已經關了的話 send 出錯） */
+function smtpQuit(A, k) { A.debug(3, "SMTP: sending 'QUIT'."); sendOpen(A, k, 'QUIT\r\n'); A.close(k); }
+/** smtp.connect（ssl = false）：comm.opencon 先收一行歡迎訊息；失敗的時候 ERROR_MESSAGES[early_resp] 對不上，一律 unspecified error */
+function* smtpConnect(A) {
+  const c = yield* A.opencon(null, { lines: 1, recvBefore: true });
+  return c.sd ? { sock: c.sd, banner: c.early } : { sock: null, err: 'unspecified error' };
+}
+/** lmtp 與 smtp 的 STARTTLS：hello 是 EHLO 或 LHLO */
+function* smtpStarttls(A, H, P, lmtp) {
+  const name = lmtp ? 'LMTP' : 'SMTP';
+  const c = yield* smtpConnect(A);
+  if (!c.sock) return { ok: false, err: `Failed to connect to ${name} server: ${c.err}` };
+  const k = c.sock;
+  if (lmtp) {
+    let q = yield* smtpQuery(A, k, 'LHLO', smtpDomain(A, H));
+    if (!q.ok) { A.debug(1, 'LHLO with errors or timeout.  Enable --script-trace to see what is happening.'); return { ok: false, err: `Failed to LHLO: ${q.err}` }; }
+    q = smtpCheck(A, 'EHLO', q.data);
+    if (!q.ok) { A.keep(k); return { ok: false, err: `Received LHLO error: ${q.err}` }; }
+  } else {
+    // smtp.ehlo：回的不是 250 就送 QUIT 關掉
+    let q = yield* smtpQuery(A, k, 'EHLO', smtpDomain(A, H));
+    if (q.ok) { q = smtpCheck(A, 'EHLO', q.data); if (!q.ok) smtpQuit(A, k); }
+    if (!q.ok) { A.debug(1, 'EHLO with errors or timeout.  Enable --script-trace to see what is happening.'); return { ok: false, err: `Failed to connect to SMTP server: ${q.err}` }; }
+  }
+  let q = yield* smtpQuery(A, k, 'STARTTLS');
+  if (q.ok) q = smtpCheck(A, 'STARTTLS', q.data);
+  if (!q.ok) {
+    stlsSupported(A, H, P, false);
+    A.debug(1, 'STARTTLS failed or unavailable.  Enable --script-trace to see what is happening.');
+    smtpQuit(A, k);
+    return { ok: false, err: `Failed to connect to SMTP server: ${q.err}` };
+  }
+  stlsSupported(A, H, P, true);
+  return { ok: true, sock: k };
+}
+
+// ── asn1.lua / ldap.lua ──
+/** string.unpack 讀過頭（Lua 的錯誤） */
+const unpackAt = (s, i, n, where) => { if (i + n > s.length) throw luaErr(where, "bad argument #2 to 'unpack' (data string too short)"); return s.slice(i, i + n); };
+/** ASN1Decoder.decodeLength：第一個位元組大於 128 就是後面幾個位元組的長度 */
+function berLength(s, i, where) {
+  let n = unpackAt(s, i++, 1, where).charCodeAt(0);
+  if (n > 128) { let v = 0; for (let j = n - 128; j > 0; j--) v = v * 256 + unpackAt(s, i++, 1, where).charCodeAt(0); n = v; }
+  return [n, i];
+}
+/** ldap.decode：INTEGER（0x02）與 ENUMERATED（0x0A）是有號的大端數字（超過 16 個位元組不解），其他的這裡用不到 */
+function ldapDecode(A, s, i, where) {
+  const t = unpackAt(s, i++, 1, where).charCodeAt(0);
+  const [len, p] = berLength(s, i, where);
+  if (t !== 0x02 && t !== 0x0a) {
+    if ([0x01, 0x04, 0x05, 0x06, 0x30, 0x8a].includes(t)) return [null, p + len];
+    if (t !== 0x31) A.debug(1, `no decoder for etype: ${t.toString(16).padStart(2, '0')}`);
+    return [null, p];
+  }
+  if (len > 16) { A.debug(2, `asn1: Unable to decode ${len}-byte integer at ${p + 1}`); return [null, p]; }
+  if (len < 1) throw luaErr(where, "bad argument #1 to 'unpack' (integral size (0) out of limits [1,16])");
+  const b = unpackAt(s, p, len, where);
+  let v = 0n;
+  for (const ch of b) v = v * 256n + BigInt(ch.charCodeAt(0));
+  if (b.charCodeAt(0) & 0x80) v -= 1n << BigInt(8 * len);
+  return [Number(v), p + len];
+}
+/** StartTLS 的 ExtendedRequest（RFC 2830）：SEQUENCE { messageID 1, [APPLICATION 23] { [0] "1.3.6.1.4.1.1466.20037" } } */
+const LDAP_STARTTLS = '\x30\x1d\x02\x01\x01\x77\x18\x80\x16' + '1.3.6.1.4.1.1466.20037';
+
+// ── mysql.lua ──
+/** SSL request（HandshakeResponse 的前 32 個位元組，序號 1）：CLIENT_SSL 與 sslcert 選的旗標、最大封包 16 MiB、latin1_swedish_ci */
+const MYSQL_SSLREQ = '\x20\0\0\x01' + '\x85\xae\0\0' + '\0\0\0\x01' + '\x08' + '\0'.repeat(23);
+/** mysql.receiveGreeting：4 個位元組的標頭（長度只看最低的位元組），收不到是 nmap.new_try 的例外（先關 socket、印 receiveGreeting(): failed） */
+function* mysqlGreeting(A, k) {
+  const fail = (err) => { A.close(k); A.debug(1, 'receiveGreeting(): failed'); return A.tryFail(err); };
+  let x = yield* A.recvBytes(k, 4);
+  if (!x.ok) throw fail(x.err);
+  let data = x.data;
+  const len = data.charCodeAt(0);
+  if (data.length - 4 < len) { x = yield* A.recvBytes(k, len - data.length + 4); if (!x.ok) throw fail(x.err); data += x.data; }
+  const W = 'mysql.lua:160';
+  let p = 4;
+  const proto = unpackAt(data, p++, 1, W).charCodeAt(0);
+  if (proto === 0xff) { unpackAt(data, p, 2, W); return { ok: false, err: data.slice(p + 2) }; }
+  const z = data.indexOf('\0', p);
+  if (z < 0) throw luaErr(W, "bad argument #2 to 'unpack' (unfinished string for format 'z')");
+  p = z + 1; unpackAt(data, p, 4, W); p += 4;
+  if (proto !== 10) {
+    if (proto === 9) { if (data.indexOf('\0', p) < 0) throw luaErr(W, "bad argument #2 to 'unpack' (unfinished string for format 'z')"); }
+    else A.debug(2, `Unknown MySQL protocol version: ${proto}`);
+    return { ok: true, caps: null };
+  }
+  unpackAt(data, p, 11, W);
+  const caps = data.charCodeAt(p + 9) | (data.charCodeAt(p + 10) << 8);
+  p += 11;
+  if (p + 1 < data.length) {
+    unpackAt(data, p, 16, W);
+    const ext = data.charCodeAt(p + 3) | (data.charCodeAt(p + 4) << 8), apl = data.charCodeAt(p + 5);
+    if (data.slice(p + 6, p + 16) !== '\0'.repeat(10)) A.debug(2, 'reserved bytes are not nulls');
+    p += 16;
+    if (caps & 0x8000) { const n = Math.max(13, apl - 8) - 1; unpackAt(data, p, n + 1, W); p += n + 1; }
+    if (ext & 0x08 && data.indexOf('\0', p) < 0) throw luaErr(W, "bad argument #2 to 'unpack' (unfinished string for format 'z')");
+  }
+  return { ok: true, caps };
+}
+
+// ── vnc.lua ──
+const VNC_VERSIONS = { 'RFB 003.003': '3.3', 'RFB 003.007': '3.7', 'RFB 003.008': '3.8', 'RFB 003.889': '3.889' };
+/** match.numbytes(n) / match.pattern_limit(樣式, n)：receive_buf 的結束位置 */
+const numBytes = (n) => (b) => (b.length >= n ? n : null);
+const patLimit = (re, n) => (b) => { const m = re.exec(b); return m ? m.index + m[0].length : b.length >= n ? n : null; };
+/** vnc.lua 的 process_error：4 個位元組的長度加錯誤訊息 */
+function* vncError(A, k) {
+  let x = yield* A.recvBuf(k, numBytes(4));
+  if (!x.ok) return { ok: false, err: 'VNC:handshake failed to retrieve error message' };
+  const n = be32u(x.data, 0);
+  x = yield* A.recvBuf(k, numBytes(n));
+  if (!x.ok) return { ok: false, err: 'VNC:handshake failed to retrieve error message' };
+  return { ok: false, err: x.data };
+}
+/** VNC:handshake：讀版本（16 個位元組內要有換行）、回自己的版本，3.3 收 4 個位元組的安全類型，其他收清單 */
+function* vncHandshake(A, k) {
+  let x = yield* A.recvBuf(k, patLimit(/[\r\n]+/, 16));
+  const data0 = x.ok ? x.data : x.err;
+  if (!x.ok || !/^RFB \d\d\d\.\d\d\d[\r\n]/.test(data0)) { A.debug(1, `ERROR: Not a VNC port. Banner: ${data0}`); return { ok: false, err: 'Not a VNC port.' }; }
+  const data = data0.slice(0, 11);
+  let cli = data;
+  if (!VNC_VERSIONS[data]) {
+    A.debug(1, `ERROR: VNC:handshake unsupported version (${data})`);
+    for (const v of ['RFB 003.003', 'RFB 003.007', 'RFB 003.008', 'RFB 003.889']) { if (v >= data) break; cli = v; }
+  }
+  const cv = VNC_VERSIONS[cli || 'RFB 003.889'];
+  A.send(k, `${cli || 'RFB 003.889'}\n`);
+  const types = [];
+  if (cv === '3.3') {
+    x = yield* A.recvBuf(k, numBytes(4));
+    if (!x.ok) return { ok: false, err: 'VNC:handshake failed to receive security data' };
+    types.push(be32u(x.data, 0));
+    if (types[0] === 0) return yield* vncError(A, k);
+  } else {
+    x = yield* A.recvBuf(k, numBytes(1));
+    if (!x.ok) { A.debug(1, 'ERROR: VNC:handshake failed to receive security data'); return { ok: false, err: 'ERROR: VNC:handshake failed to receive security data' }; }
+    const n = x.data.charCodeAt(0);
+    if (n === 0) return yield* vncError(A, k);
+    x = yield* A.recvBuf(k, numBytes(n));
+    if (!x.ok) { A.debug(1, 'ERROR: VNC:handshake failed to receive security data'); return { ok: false, err: 'ERROR: VNC:handshake failed to receive security data' }; }
+    for (let i = 0; i < n; i++) types.push(x.data.charCodeAt(i));
+  }
+  return { ok: true, types };
+}
+/** VNC:handshake_vencrypt：版本 0.2、子類型清單（每個 4 個位元組） */
+function* vncVencrypt(A, k) {
+  let x = yield* A.recvBuf(k, numBytes(2));
+  const b = x.ok ? x.data : x.err;
+  const maj = b.charCodeAt(0), min = b.charCodeAt(1);
+  if (maj !== 0 || min !== 2) return { ok: false, err: `Unknown VeNCrypt version: ${maj}.${min}` };
+  A.send(k, '\0\x02');
+  x = yield* A.recvBuf(k, numBytes(1));
+  if ((x.ok ? x.data : x.err).charCodeAt(0) !== 0) return { ok: false, err: `Server refused VeNCrypt version ${maj}.${min}` };
+  x = yield* A.recvBuf(k, numBytes(1));
+  const n = (x.ok ? x.data : x.err).charCodeAt(0);
+  if (n === 0) return { ok: false, err: 'No VeNCrypt auth subtypes received' };
+  x = yield* A.recvBuf(k, numBytes(n * 4));
+  const d = x.ok ? x.data : x.err, types = [];
+  for (let i = 0; i < n; i++) types.push(be32u(unpackAt(d, i * 4, 4, 'vnc.lua:595'), 0));
+  return { ok: true, types };
+}
+/** VeNCrypt 的子類型（vnc.lua 的編號）：有憑證的 X509VNC、X509SASL、X509NONE、X509PLAIN 先，再來是匿名 DH 的 TLSVNC、TLSSASL、TLSNONE、TLSPLAIN（PLAIN 不用 TLS） */
+const VENCRYPT_ORDER = [261, 263, 260, 262, 258, 264, 257, 259];
+
+// ── xmpp.lua ──
+/** XML.parse_tag：第一個標籤的名稱、屬性（單引號與雙引號）、是不是結束標籤 */
+function xmlTag(s) {
+  const m = /([^<]*)<(\/?)([?:\w-]+)/.exec(s);
+  if (!m) return null;
+  const attrs = {};
+  for (const a of s.matchAll(/\s([\w:]+)='([^']+)'/g)) attrs[a[1]] = a[2];
+  for (const a of s.matchAll(/\s([\w:]+)="([^"]+)"/g)) attrs[a[1]] = a[2];
+  return { name: m[3], attrs, start: m[2] === '', contents: m[1], finish: m[2] !== '' || s.slice(-2) === '/>' };
+}
+
+// ── mssql.lua ──
+/** PreLoginPacket:ToBytes（要加密、版本 9.00.1399.00、沒有 instance 名稱），TDSStream:Send 加上 8 個位元組的標頭（第 1 個封包） */
+const TDS_PRELOGIN = '\x12\x01\x00\x29\x00\x00\x01\x00' + '\x00\x00\x15\x00\x06' + '\x01\x00\x1b\x00\x01' + '\x02\x00\x1c\x00\x01' + '\x03\x00\x1d\x00\x04' + '\xff'
+  + '\x09\x00\x05\x77\x00\x00' + '\x01' + '\x00' + '\x00\x00\x00\x00';
+/** TDSStream:Receive：讀 TDS 封包（型態要是 0x04 Response），照 EndOfMessage 接起來；封包的序號存起來（之後送的接著加） */
+function* tdsReceive(A, k, name) {
+  let combined = '', rb = '', pid = 0;
+  for (let more = true; more;) {
+    let x = { ok: true, data: '' };
+    if (rb.length < 8) { x = yield* A.recvBytes(k, 8 - rb.length); rb += x.ok ? x.data : x.err; }
+    if (!x.ok) return { ok: false, err: x.err };
+    if (rb.length < 8) { A.debug(2, `MSSQL: Receiving (${name}): packet is invalid length`); return { ok: false, err: 'Server returned invalid packet' }; }
+    const type = rb.charCodeAt(0), st = rb.charCodeAt(1), len = (rb.charCodeAt(2) << 8) | rb.charCodeAt(3);
+    pid = rb.charCodeAt(6);
+    if (type !== 4) { A.debug(2, `MSSQL: Receiving (${name}): Expected type 0x4 (response), but received type 0x${type.toString(16)}`); return { ok: false, err: 'Server returned invalid packet' }; }
+    while (len - rb.length > 0) { x = yield* A.receive(k); if (!x.ok) return { ok: false, err: x.err }; rb += x.data; }
+    const pd = rb.slice(8, len);
+    combined += pd;
+    rb = rb.slice(len);
+    if (len !== pd.length + 8) { A.debug(2, `MSSQL: Receiving (${name}): Header reports length ${len}, actual length is ${pd.length}`); return { ok: false, err: 'Server returned invalid packet' }; }
+    more = (st & 1) !== 1;
+  }
+  return { ok: true, data: combined, pid };
+}
+/** PreLoginPacket.FromBytes：選項表（型態、位置、長度）到 0xFF；回 Encryption 的值（之後 sslcert 自己再找一次） */
+function tdsPrelogin(A, b) {
+  const LEN = { 0: 6, 1: 1, 2: -1, 3: 0, 4: 1 };
+  for (let p = 0; ;) {
+    if (p >= b.length) { A.debug(2, 'MSSQL: Could not extract optionType.'); return false; }
+    const t = b.charCodeAt(p++);
+    if (t === 0xff) return true;
+    let want = LEN[t];
+    if (want == null) { A.debug(2, `MSSQL: Unrecognized pre-login option type: ${t}`); want = -1; }
+    if (p + 4 > b.length) { A.debug(2, 'MSSQL: Could not unpack optionPos and optionLength.'); return false; }
+    const at = (b.charCodeAt(p) << 8) | b.charCodeAt(p + 1), len = (b.charCodeAt(p + 2) << 8) | b.charCodeAt(p + 3);
+    p += 4;
+    if (len !== want && want !== -1) { A.debug(2, 'MSSQL: Option data is incorrect size in pre-login response. '); A.debug(2, `MSSQL:   (optionType: ${t}) (optionLength: ${len})`); return false; }
+    if (b.slice(at, at + len).length !== len) { A.debug(2, 'MSSQL: Could not read sufficient bytes from version data.'); return false; }
+  }
+}
+
+// ── registry 與 mutex ──
+/** host.registry.starttls：「埠/協定」STARTTLS 成功過（true）、失敗過（false）；nmap.mutex(這個表) 一個表一把鎖 */
+let stlsSeq = 0;
+const STLS_MU = Symbol('mutex');
+const stlsReg = (H) => (H.registry.starttls ||= {});
+const stlsMu = (reg) => (reg[STLS_MU] ||= `starttls#${++stlsSeq}`);
+const stlsKey = (P) => `${P.number}/${P.protocol}`;
+/** starttls_supported：記下來（記過了就不改），放開 mutex（沒拿著的話 pcall 把錯誤吞掉） */
+function stlsSupported(A, H, P, state) {
+  const reg = stlsReg(H), key = stlsKey(P);
+  if (reg[key] != null) return;
+  A.unlock(stlsMu(reg));
+  reg[key] = state;
+}
+/** check_starttls_failed：先鎖上；別人試過了就放開、回是不是失敗過；還不知道就一直鎖著，讓同一個埠的其他腳本等這一個試完 */
+function* stlsFailed(A, H, P) {
+  const reg = stlsReg(H), key = stlsKey(P), mu = stlsMu(reg);
+  yield* A.lock(mu);
+  if (reg[key] != null) { A.unlock(mu); return !reg[key]; }
+  return null;
+}
+/** wrap_special_with_reg_check：之前 STARTTLS 失敗過就不再試；做完放開 mutex */
+const stlsChecked = (special) => special && function* (A, H, P) {
+  if (yield* stlsFailed(A, H, P)) return { ok: false, err: 'Previous STARTTLS attempt failed' };
+  const r = yield* special(A, H, P);
+  A.unlock(stlsMu(stlsReg(H)));
+  return r;
+};
+/** tls_reconnect：STARTTLS 成功之後 socket:reconnect_ssl */
+const tlsReconnect = (name) => function* (A, H, P) {
+  const r = yield* STARTTLS[name](A, H, P);
+  if (!r.ok) return { ok: false, err: `Failed to connect to server: ${r.err == null ? 'unknown error' : r.err}` };
+  const x = yield* A.reconnectSsl(r.sock);
+  if (!x.ok) { A.debug(1, 'Could not establish SSL session after STARTTLS command.'); A.close(r.sock); return { ok: false, err: 'Failed to connect to server' }; }
+  return { ok: true, sock: r.sock };
+};
+/** 一行一行的協定（IMAP、POP3、NNTP）：comm.opencon 先收一行 */
+function* lineStarttls(A, name) {
+  const c = yield* A.opencon('', { lines: 1, recvBefore: true });
+  return c.sd ? { sock: c.sd, banner: c.early } : { sock: null, err: `Failed to connect to ${name} server: ${oopsStr(A, c.err)}` };
+}
+const lineOf = (x) => (x.ok ? x.data : x.err);
+
+/** sslcert.lua 的 StartTLS 表（*_prepare_tls_without_reconnect）：成功回 { ok, sock }（socket 準備好收 TLS 的交握），失敗回 { ok: false, err } */
+const STARTTLS = {
+  *ftp(A, H, P) {
+    const c = yield* ftpConnect(A);
+    if (!c.sock) return { ok: false, err: `Failed to connect to FTP server: ${c.code}` };
+    if (c.code !== 220) { A.keep(c.sock); return { ok: false, err: `FTP protocol error: ${c.code != null && c.code !== false ? c.code : luaS(c.msg)}` }; }
+    // ftp.starttls：AUTH TLS，回 234 才算
+    sendOpen(A, c.sock, 'AUTH TLS\r\n');
+    const r = yield* ftpReadReply(c.next);
+    if (r.code !== 234) {
+      stlsSupported(A, H, P, false);
+      // ftp.close：送 QUIT 就關
+      sendOpen(A, c.sock, 'QUIT\r\n'); A.close(c.sock);
+      return { ok: false, err: `FTP AUTH TLS error: ${luaS(r.msg)}` };
+    }
+    stlsSupported(A, H, P, true);
+    return { ok: true, sock: c.sock };
+  },
+  *imap(A, H, P) {
+    const c = yield* lineStarttls(A, 'IMAP');
+    if (!c.sock) return { ok: false, err: c.err };
+    const k = c.sock;
+    A.keep(k);
+    if (!/^\* OK/.test(c.banner)) return { ok: false, err: 'IMAP protocol mismatch' };
+    sendOpen(A, k, 'A001 CAPABILITY\r\n');
+    let res = lineOf(yield* A.recvLines(k, 1));
+    if (!/STARTTLS/.test(res)) { stlsSupported(A, H, P, false); A.debug(1, "Server doesn't support STARTTLS"); return { ok: false, err: 'Failed to connect to IMAP server' }; }
+    sendOpen(A, k, 'A002 STARTTLS\r\n');
+    res = lineOf(yield* A.recvLines(k, 1));
+    if (!/^A002 OK/.test(res)) { stlsSupported(A, H, P, false); A.debug(1, `Error: ${res}`); return { ok: false, err: 'Failed to connect to IMAP server' }; }
+    stlsSupported(A, H, P, true);
+    return { ok: true, sock: k };
+  },
+  *ldap(A, H, P) {
+    // nmap.new_socket()、connect(host, port, "tcp")：預設的 30 秒
+    const s = yield* A.connect();
+    if (!s.sock) return { ok: false, err: 'Failed to connect to LDAP server' };
+    const k = s.sock;
+    A.keep(k);
+    sendOpen(A, k, LDAP_STARTTLS);
+    const x = yield* A.receive(k);
+    if (!x.ok) return { ok: false, err: 'STARTTLS failed' };
+    const r = x.data, W = 'sslcert.lua:322';
+    let [, p] = berLength(r, 1, W);
+    [, p] = ldapDecode(A, r, p, W);
+    const op = unpackAt(r, p++, 1, W).charCodeAt(0);
+    // asn1.intToBER：先看 Application（0x40），再看 ContextSpecific、Private
+    const cls = op & 0x40 ? 0x40 : op & 0x80 ? 0x80 : 0, num = op - cls - (op & 0x20);
+    if (num !== 24) { stlsSupported(A, H, P, false); A.debug(1, `STARTTLS failed (got wrong op number: ${num})`); return { ok: false, err: 'STARTTLS failed' }; }
+    [, p] = berLength(r, p, W);
+    const [code] = ldapDecode(A, r, p, W);
+    if (code !== 0) { stlsSupported(A, H, P, false); A.debug(1, `STARTTLS failed (LDAP error code is: ${code == null ? 'not a number' : code})`); return { ok: false, err: 'STARTTLS failed' }; }
+    stlsSupported(A, H, P, true);
+    return { ok: true, sock: k };
+  },
+  *lmtp(A, H, P) { return yield* smtpStarttls(A, H, P, true); },
+  *mysql(A, H, P) {
+    const c = yield* A.opencon(null);
+    if (!c.sd) return { ok: false, err: `Failed to connect to MySQL server: ${oopsStr(A, c.err)}` };
+    A.keep(c.sd);
+    const g = yield* mysqlGreeting(A, c.sd);
+    if (!g.ok) return { ok: false, err: `MySQL handshake error: ${g.err}` };
+    if (g.caps == null) throw luaErr('sslcert.lua:408', "attempt to perform bitwise operation on a nil value (field 'capabilities')");
+    if (!(g.caps & 0x800)) return { ok: false, err: 'MySQL server does not support SSL' };
+    A.send(c.sd, MYSQL_SSLREQ);
+    return { ok: true, sock: c.sd };
+  },
+  *nntp(A, H, P) {
+    const c = yield* lineStarttls(A, 'NNTP');
+    if (!c.sock) return { ok: false, err: c.err };
+    const k = c.sock;
+    A.keep(k);
+    if (!/^200/.test(c.banner)) return { ok: false, err: 'NNTP protocol mismatch' };
+    sendOpen(A, k, 'STARTTLS\r\n');
+    const res = lineOf(yield* A.recvLines(k, 1));
+    if (!/^382 /.test(res)) { stlsSupported(A, H, P, false); A.debug(1, `Error: ${res}`); sendOpen(A, k, 'QUIT\r\n'); A.close(k); return { ok: false, err: 'NNTP server does not support STARTTLS' }; }
+    stlsSupported(A, H, P, true);
+    return { ok: true, sock: k };
+  },
+  *pop3(A, H, P) {
+    const c = yield* lineStarttls(A, 'POP3');
+    if (!c.sock) return { ok: false, err: c.err };
+    const k = c.sock;
+    A.keep(k);
+    if (!/^\+OK/.test(c.banner)) return { ok: false, err: 'POP3 protocol mismatch' };
+    sendOpen(A, k, 'STLS\r\n');
+    const res = lineOf(yield* A.recvLines(k, 1));
+    if (!/^\+OK/.test(res)) { stlsSupported(A, H, P, false); A.debug(1, `Error: ${res}`); sendOpen(A, k, 'QUIT\r\n'); return { ok: false, err: 'Failed to connect to POP3 server' }; }
+    stlsSupported(A, H, P, true);
+    return { ok: true, sock: k };
+  },
+  *postgres(A, H, P) {
+    // SSLRequest：長度 8、80877103
+    const c = yield* A.opencon('\0\0\0\x08\x04\xd2\x16\x2f');
+    if (!c.sd) return { ok: false, err: `Failed to connect to Postgres server: ${oopsStr(A, c.err)}` };
+    A.keep(c.sd);
+    if (/^[SY]/.test(c.response)) { stlsSupported(A, H, P, true); return { ok: true, sock: c.sd }; }
+    if (/^N/.test(c.response)) { stlsSupported(A, H, P, false); return { ok: false, err: 'Postgres server does not support SSL' }; }
+    return { ok: false, err: 'Unknown response from Postgres server' };
+  },
+  *smtp(A, H, P) { return yield* smtpStarttls(A, H, P, false); },
+  *tds(A, H, P) {
+    // TDSStream:Connect：5 秒連線，之後用 mssql.timeout（預設 30 秒）
+    const s = yield* A.connect(5000);
+    if (!s.sock) { A.debug(2, `MSSQL: Socket connection failed on ${H.ip}:${P.number}`); return { ok: false, err: 'Socket connection failed' }; }
+    const k = s.sock, name = `${H.ip}:${P.number}`;
+    A.keep(k);
+    A.setTimeout(k, 30000);
+    A.send(k, TDS_PRELOGIN);
+    const x = yield* tdsReceive(A, k, name);
+    if (!x.ok) return { ok: false, err: x.err };
+    if (!tdsPrelogin(A, x.data)) return { ok: false, err: 'Invalid pre-login response' };
+    const b = x.data;
+    let enc = null;
+    for (let p = 0; ;) {
+      const t = unpackAt(b, p, 1, 'sslcert.lua:563').charCodeAt(0);
+      if (t === 0xff) break;
+      unpackAt(b, p + 1, 4, 'sslcert.lua:563');
+      const at = (b.charCodeAt(p + 1) << 8) | b.charCodeAt(p + 2);
+      p += 5;
+      if (t === 1) { enc = unpackAt(b, at, 1, 'sslcert.lua:566').charCodeAt(0); break; }
+    }
+    if (enc == null) { stlsSupported(A, H, P, false); return { ok: false, err: 'no encryption option found' }; }
+    if (enc === 0) { stlsSupported(A, H, P, false); return { ok: false, err: 'Server refused encryption' }; }
+    if (enc === 3) { stlsSupported(A, H, P, false); return { ok: false, err: 'Server does not support encryption' }; }
+    stlsSupported(A, H, P, true);
+    // WrappedSocket：送的包成 PRELOGIN 的 TDS 封包（序號接著加），收的拆掉 TDS 的標頭（型態 0x12）
+    let pid = x.pid;
+    const wrap = {
+      close: () => A.close(k),
+      send: (d) => { pid = (pid + 1) & 255; A.send(k, chr(0x12, 1, ((d.length + 8) >> 8) & 255, (d.length + 8) & 255, 0, 0, pid, 0) + d); return true; },
+      *receive() {
+        let combined = '', rb = '';
+        for (let more = true; more;) {
+          if (rb.length < 8) { const y = yield* A.recvBytes(k, 8 - rb.length); if (!y.ok) return y; rb += y.data; }
+          if (rb.length < 8) return { ok: false, err: 'Server returned short packet' };
+          const st = rb.charCodeAt(1), len = (rb.charCodeAt(2) << 8) | rb.charCodeAt(3);
+          if (len > rb.length) { const y = yield* A.recvBytes(k, len - rb.length); if (!y.ok) return y; rb += y.data; }
+          combined += rb.slice(8, len);
+          rb = rb.slice(len);
+          more = (st & 1) !== 1;
+        }
+        return { ok: true, data: combined };
+      },
+    };
+    return { ok: true, sock: { wrap } };
+  },
+  *vnc(A, H, P) {
+    // VNC:new 的 socket：5 秒
+    const s = yield* A.connect(5000);
+    if (!s.sock) return { ok: false, err: `Failed to connect to VNC server: ${s.err}` };
+    const k = s.sock;
+    A.keep(k);
+    const h = yield* vncHandshake(A, k);
+    if (!h.ok) return { ok: false, err: `Failed VNC handshake: ${h.err}` };
+    if (h.types.includes(19)) {
+      const v = yield* vncVencrypt(A, k);
+      if (!v.ok) return { ok: false, err: `Failed VeNCrypt handshake: ${v.err}` };
+      const best = VENCRYPT_ORDER.find((t) => v.types.includes(t));
+      if (best == null) { stlsSupported(A, H, P, false); return { ok: false, err: 'No TLS VeNCrypt auth subtype received' }; }
+      A.send(k, chr(best >>> 24, (best >> 16) & 255, (best >> 8) & 255, best & 255));
+      const x = yield* A.recvBuf(k, numBytes(1));
+      if (!x.ok || x.data.charCodeAt(0) !== 1) { stlsSupported(A, H, P, false); return { ok: false, err: 'VeNCrypt auth subtype refused' }; }
+      stlsSupported(A, H, P, true);
+      return { ok: true, sock: k };
+    }
+    if (h.types.includes(18)) { A.send(k, '\x12'); stlsSupported(A, H, P, true); return { ok: true, sock: k }; }
+    stlsSupported(A, H, P, false);
+    return { ok: false, err: 'No TLS auth types supported' };
+  },
+  *xmpp(A, H, P) {
+    const start = `<?xml version='1.0' ?>\r\n<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client' to='${H.name || ''}' version='1.0'>\r\n`;
+    // set_timeout(5000) 之後才 connect：連線也是 5 秒
+    const s = yield* A.connect(5000);
+    if (!s.sock) { A.debug(1, `Can't send: ${s.err}`); return { ok: false, err: 'Failed to connect to XMPP server' }; }
+    const k = s.sock;
+    A.send(k, start);
+    let x = yield* A.receive(k);
+    // 印的是上一次 send 的 err（成功的 send 沒有第二個回傳值）
+    if (!x.ok) { A.debug(1, "Couldn't receive: nil"); A.close(k); return { ok: false, err: 'Failed to connect to XMPP server' }; }
+    A.send(k, "<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>\r\n");
+    x = yield* A.receive(k);
+    if (!x.ok) { A.debug(1, "Couldn't receive: nil"); A.close(k); return { ok: false, err: 'Failed to connect to XMPP server' }; }
+    if (x.data.includes('proceed')) { stlsSupported(A, H, P, true); return { ok: true, sock: k }; }
+    x = yield* A.receive(k);
+    if (!x.ok) { A.debug(1, "Couldn't receive: nil"); A.close(k); return { ok: false, err: 'Failed to connect to XMPP server' }; }
+    if (x.data.includes('proceed')) { stlsSupported(A, H, P, true); return { ok: true, sock: k }; }
+    A.keep(k);
+    stlsSupported(A, H, P, false);
+    return { ok: false, err: 'Failed to connect to XMPP server' };
+  },
+};
+/** xmpp_prepare_tls（要 reconnect 的那一份）：xmpp.XMPP 的 connect（starttls 選項），收到 proceed 就 reconnect_ssl、再 connect 一次 */
+function* xmppTls(A, H, P) {
+  const server = H.targetname || H.name || H.ip;
+  const s = yield* A.connect(10000);
+  if (!s.sock) return { ok: null };
+  const k = s.sock;
+  A.keep(k);
+  let starttls = true;
+  // XMPP:send：先用 1 毫秒的逾時把等著的資料（到 \0 為止）讀掉，再送
+  const xsend = function* (d) {
+    A.setTimeout(k, 1);
+    for (;;) { const y = yield* A.recvBuf(k, (b) => { const i = b.indexOf('\0'); return i < 0 ? null : i + 1; }); if (!y.ok) break; }
+    A.setTimeout(k, 10000);
+    A.send(k, d);
+  };
+  const tag = function* () {
+    for (;;) {
+      const y = yield* A.recvBuf(k, patLimit(/>/, 2048));
+      if (!y.ok) return null;
+      const t = xmlTag(y.data);
+      if (!t) throw luaErr('xmpp.lua:180', "attempt to index a nil value (local 'result')");
+      return t;
+    }
+  };
+  const connect = function* () {
+    yield* xsend(`<?xml version='1.0' ?><stream:stream to='${server}' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>`);
+    let version = null, start = null;
+    for (;;) {
+      let t = yield* tag();
+      if (!t) return { ok: false, err: 'ERROR: Failed to connect to server' };
+      if (t.name === 'stream:stream') version = t.attrs.version ?? null;
+      else if (t.name === 'starttls' && t.start) {
+        t = yield* tag();
+        if (!t) return { ok: false, err: 'ERROR: Failed to connect to server' };
+        start = t.name !== 'starttls' ? t.name : 'optional';
+      }
+      if (t.name === 'stream:features' && t.finish) break;
+    }
+    if (version !== '1.0') return { ok: false, err: 'ERROR: Only version 1.0 is supported' };
+    if (start === 'required' || starttls) {
+      yield* xsend("<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>");
+      const t = yield* tag();
+      if (!t) return { ok: false, err: 'ERROR: Failed to receive from server' };
+      if (t.name === 'proceed') { yield* A.reconnectSsl(k); starttls = false; return yield* connect(); }
+    }
+    return { ok: true };
+  };
+  const r = yield* connect();
+  if (!r.ok) return { ok: false, err: 'Failed to connected' };
+  stlsSupported(A, H, P, true);
+  return { ok: true, sock: k };
+}
+/** SPECIALIZED_PREPARE_TLS（服務名稱或埠號；有 OpenSSL，getCertificate 用這一份）、WITHOUT_RECONNECT 與 TDS 包起來的 */
+const stlsTable = (fn) => ({ ftp: fn('ftp'), 21: fn('ftp'), nntp: fn('nntp'), 119: fn('nntp'), imap: fn('imap'), 143: fn('imap'), ldap: fn('ldap'), 389: fn('ldap'), lmtp: fn('lmtp'), pop3: fn('pop3'), 110: fn('pop3'),
+  postgresql: fn('postgres'), 5432: fn('postgres'), smtp: fn('smtp'), 25: fn('smtp'), 587: fn('smtp'), mysql: fn('mysql'), 3306: fn('mysql'), xmpp: fn('xmpp'), 5222: fn('xmpp'), 5269: fn('xmpp'), vnc: fn('vnc'), 5900: fn('vnc') });
+// eslint-disable-next-line require-yield
+const PREPARE_TLS = { ...stlsTable((n) => (n === 'xmpp' ? xmppTls : tlsReconnect(n))), 'ms-sql-s': function* () { return { ok: false, err: 'Full SSL connection over TDS not supported' }; } };
+const PREPARE_TLS_NR = stlsTable((n) => STARTTLS[n]);
+const WRAPPED_TLS_NR = { 'ms-sql-s': STARTTLS.tds };
+const pick = (t, P) => (Object.hasOwn(t, P.ver.name) ? t[P.ver.name] : null) || (Object.hasOwn(t, P.number) ? t[P.number] : null);
+/** sslcert.getPrepareTLSWithoutReconnect：要先 STARTTLS 的埠（UDP、已經知道是 SSL 的不用），先看 registry 有沒有失敗過 */
+function prepareTlsNr(P) {
+  if (P.protocol === 'udp' || P.ver.tunnel === 'ssl') return null;
+  return stlsChecked(pick(PREPARE_TLS_NR, P) || pick(WRAPPED_TLS_NR, P)) || null;
+}
+/** sslcert.isPortSupported：STARTTLS 之後 reconnect_ssl 的那一份 */
+function portSupported(P) {
+  if (P.protocol === 'udp' || P.ver.tunnel === 'ssl') return null;
+  return stlsChecked(pick(PREPARE_TLS, P)) || null;
+}
+/**
+ * sslcert.getCertificate：先看 host.registry["ssl-cert"]；不知道是 SSL 的埠先試 TDS 包起來的（ms-sql-s）、再試 STARTTLS 之後 reconnect_ssl，
+ * 再來是 nsock 的 SSL 連線、自己交握（sslcert-cache-mutex 是整次執行共用的一把鎖）
+ */
 function* getCertificate(A, H, P) {
   const mu = 'sslcert-cache-mutex';
   yield* A.lock(mu);
   const reg = H.registry['ssl-cert'];
   if (reg && reg[P.number]) { A.debug(2, 'sslcert: Returning cached SSL certificate'); A.unlock(mu); return { ok: true, cert: reg[P.number] }; }
-  // 要先 STARTTLS（或 TDS 包起來）的埠：遊戲裡還沒做
-  if (P.ver.tunnel !== 'ssl' && (P.ver.name === 'ms-sql-s' || STARTTLS_SVCS.includes(P.ver.name) || STARTTLS_PORTS.includes(P.number))) {
-    A.hint(`sslcert：要先 STARTTLS 才拿得到憑證的埠（${P.number}/${P.protocol}${P.ver.name ? ' ' + P.ver.name : ''}）還沒有做，ssl-cert 這類腳本在這個埠沒有結果`);
-    A.unlock(mu);
-    return { ok: false, skip: true };
-  }
   let cert = null;
-  const s = yield* A.sslConnect();
-  if (!s.sock) A.debug(1, `SSL connect error: ${s.err}`);
-  else { cert = A.peerCert(s.sock); A.close(s.sock); }
+  const wrapper = pick(WRAPPED_TLS_NR, P), special = pick(PREPARE_TLS, P);
+  if (wrapper && P.ver.tunnel !== 'ssl') {
+    const w = yield* wrapper(A, H, P);
+    if (!w.ok) A.debug(1, `Wrapper function error: ${luaS(w.err)}`);
+    else { const h = yield* handshakeCert(A, w.sock, Math.floor(A.unixNow())); if (h.ok) cert = h.cert; A.close(w.sock); }
+  }
+  if (!cert && special && P.ver.tunnel !== 'ssl') {
+    const s = yield* special(A, H, P);
+    if (!s.ok) A.debug(1, `Specialized function error: ${luaS(s.err)}`);
+    else { cert = A.peerCert(s.sock); A.close(s.sock); }
+  }
+  if (!cert) {
+    const s = yield* A.sslConnect();
+    if (!s.sock) A.debug(1, `SSL connect error: ${s.err}`);
+    else { cert = A.peerCert(s.sock); A.close(s.sock); }
+  }
   if (!cert) {
     const c = yield* A.connect();
     if (!c.sock) A.debug(1, `Connect error: ${c.err}`);
@@ -2559,6 +3212,8 @@ Object.assign(SCRIPTS, MS_HTTPS_SCRIPTS);
 const RULE_FN = { portrule: 'rule', hostrule: 'hostrule', prerule: 'prerule', postrule: 'postrule' };
 /** generator 規則回傳 false：沒有輸出、不印 Finished */
 const NO_RULE = Symbol('no-rule');
+/** nmap.new_try 的例外（error({errtype = "nmap.new_try", message = …})）：nse_main 當作腳本結束，-d 印 Finished … Reason，沒有輸出 */
+class NseTry extends Error {}
 /**
  * 選到了、但遊戲裡沒有做的腳本：照原始碼的 portrule / hostrule 寫成判斷式。遊戲裡的服務對不到才可以只載入不跑；
  * 對得上（有人加了新的服務）就記在 S.missing，終端機印提示，不假裝跑過。
@@ -2573,10 +3228,8 @@ const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
 const pstate = (H, number, protocol) => { const p = H.ports.find((x) => x.number === number && x.protocol === protocol); return p ? p.state : null; };
 /** smb.get_port：445 開著、或 139 開著而 137/udp 沒掃或 open / open|filtered */
 const smbPort = (H) => (pstate(H, 445, 'tcp') === 'open' ? 445 : pstate(H, 139, 'tcp') === 'open' && [null, 'open', 'open|filtered'].includes(pstate(H, 137, 'udp')) ? 139 : null);
-/** sslcert 的 STARTTLS 表（SPECIALIZED_PREPARE_TLS 與 WITHOUT_RECONNECT 的鍵一樣，多一個包起來的 ms-sql-s） */
-const STARTTLS_SVCS = ['ftp', 'nntp', 'imap', 'ldap', 'lmtp', 'pop3', 'postgresql', 'smtp', 'mysql', 'xmpp', 'vnc', 'ms-sql-s'];
-const STARTTLS_PORTS = [21, 119, 143, 389, 110, 5432, 25, 587, 3306, 5222, 5269, 5900];
-const starttls = (P) => P.protocol !== 'udp' && P.ver.tunnel !== 'ssl' && (STARTTLS_SVCS.includes(P.ver.name) || STARTTLS_PORTS.includes(P.number));
+/** 規則裡的 sslcert.isPortSupported(port) or sslcert.getPrepareTLSWithoutReconnect(port)：這個埠有 STARTTLS 的函式（只看有沒有，還沒連） */
+const starttls = (P) => !!(portSupported(P) || prepareTlsNr(P));
 /** hadoop 那幾個：自己的埠或服務，或「像 HTTP 的服務卻不在常見的 HTTP 埠」 */
 const httpOdd = (port, svc) => (H, P) => pos([port], [svc])(H, P) || (P.protocol === 'tcp' && OF.includes(P.state) && HTTP_SVCS.includes(P.ver.name) && !HTTP_PORTS.includes(P.number));
 const SNMP = pos([161], ['snmp'], ['udp']);
@@ -2753,6 +3406,21 @@ export function* nseScan(S) {
       }
     });
   }
+  // socket:reconnect_ssl（nse_nsock.cc 的 l_reconnect_ssl → nsock_reconnect_ssl）：在連好的 TCP 上做 SSL 的交握，逾時是這個 socket 的逾時；
+  // 事件的種類是 SSL-CONNECT，--script-trace 印 SSL RECONNECT。失敗的時候 socket 不會關（腳本自己關）
+  function opReconnect(th, k) {
+    const e = eid(1);
+    L('nsock_reconnect_ssl', `SSL reconnection requested (IOD #${k.iod.id}) EID ${e}`);
+    const r = S.net.reconnect(k.iod, now, k.tmo / 1000);
+    const late = !r.ok && r.status === 'TIMEOUT' ? true : r.at > now + k.tmo / 1000 + 1e-9;
+    at(late ? now + k.tmo / 1000 : r.at, () => {
+      if (!late && r.sslErr) L('handle_connect_result', `EID ${e} ${r.sslErr}`);
+      L(CB, `Callback: SSL-CONNECT ${late ? 'TIMEOUT' : r.ok ? 'SUCCESS' : r.status} ${late || r.ok ? '' : errStr(r.errno)}for EID ${e} [${peer(k)}]`);
+      strace(k, 'SSL RECONNECT', '>');
+      if (!late && r.consumed) k.buf = k.buf.slice(r.consumed);
+      resume(th, late || !r.ok ? { ok: false, err: late ? 'TIMEOUT' : 'ERROR' } : { ok: true });
+    });
+  }
   function opRecv(th, k, min) {
     if (k.dead) { at(now, () => resume(th, { ok: false, err: 'EOF' })); return; }
     const w = (k.wait = { th, min: min || 1, eid: eid(2) });
@@ -2849,6 +3517,8 @@ export function* nseScan(S) {
       }
       r = th.gen.next(val);
     } catch (e) {
+      // nmap.new_try 的例外：腳本就此結束（Thread:resume 的 errtype 那一段）
+      if (e instanceof NseTry) { thD(th, `Finished %THREAD_AGAINST. Reason: ${e.message}\n`); closeThread(th); return; }
       if (S.debugging > 0) S.out(now, `NSE: ${(S.debugging > 1 ? th.info : th.id) + against(th)} threw an error!\n${String(e && e.stack || e)}\n`);
       else if (!th.worker) setOutput(th, { str: 'ERROR: Script execution failed (use -d to debug)' });
       closeThread(th);
@@ -2866,6 +3536,7 @@ export function* nseScan(S) {
     }
     const op = r.value;
     if (op.op === 'connect') opConnect(th, op.sock, op.ssl, op.tmo);
+    else if (op.op === 'reconnect') opReconnect(th, op.sock);
     else if (op.op === 'recv') opRecv(th, op.sock, op.min);
     else if (op.op === 'pcap') opPcap(th, op.pk, op.tmo);
     else if (op.op === 'lock') { const m = mutexes.get(op.name); m.q.push(th); }
@@ -2901,21 +3572,32 @@ export function* nseScan(S) {
       const r = yield { op: 'connect', sock: k, ssl: proto === 'ssl', tmo: ct };
       if (!r.ok) return { sd: null, err: ['Failed to connect', 'Could not connect', r.err] };
       k.tmo = (o.timeout ?? 6000) + ct;
+      // opts.recv_before：連上先收一次（opts.lines 用 receive_lines、opts.bytes 用 receive_bytes），early_resp；
+      // 失敗了還是照樣送 data、再收一次（status 被後面的蓋掉）
+      let ok = true, early = null, response = null, err = null;
+      if (o.recvBefore) {
+        const x = o.lines ? yield* A.recvLines(k, o.lines) : yield { op: 'recv', sock: k, min: o.bytes || 1 };
+        ok = x.ok;
+        if (x.ok) early = x.data; else early = err = ['read failed', o.lines ? 'receive_lines failed' : o.bytes ? 'receive_bytes failed' : 'receive failed', x.err];
+      }
       if (data) {
         send(k, data);
         const x = yield { op: 'recv', sock: k };
-        if (!x.ok) { close(k); return { sd: null, err: ['receive failed', x.err] }; }
-        return { sd: k, response: x.data };
-      }
-      return { sd: k, response: null };
+        ok = x.ok;
+        if (x.ok) { response = x.data; err = null; } else response = err = ['receive failed', x.err];
+      } else response = early;
+      if (!ok) { close(k); return { sd: null, response, early, err }; }
+      return { sd: k, response, early };
     }
     // comm.bestoption：已經知道是 SSL、或很確定不是（信心 > 6）、或常見的 SSL 埠
     const best = () => (P.ver.tunnel === 'ssl' ? ['ssl', 'tcp'] : P.ver.conf > 6 ? ['tcp', 'ssl'] : shortSsl(P) ? ['ssl', 'tcp'] : ['tcp', 'ssl']);
     function* tryssl(data, o = {}) {
+      if (data == null && !o.recvBefore) A.debug(1, 'Using comm.tryssl without either first data payload or opts.recv_before.\nImpossible to test the connection for the correct protocol!');
       const [o1, o2] = best();
       let c = yield* opencon(data, o1, o), b = o1;
       if (!c.sd) { c = yield* opencon(data, o2, o); b = o2; }
-      return { sd: c.sd, response: c.response, best: c.sd ? b : 'none', err: c.sd ? null : [`${b} failed`, ...c.err] };
+      // 失敗的時候 oops.raise 只回兩個值：early_resp 沒有了
+      return { sd: c.sd, response: c.response, best: c.sd ? b : 'none', early: c.sd ? c.early : null, err: c.sd ? null : [`${b} failed`, ...c.err] };
     }
     function* exchange(data, bytes) {
       const k = newSock(H, P);
@@ -3270,9 +3952,21 @@ export function* nseScan(S) {
     }
     const A = {
       // nmap.verbosity()：用名稱選到的腳本多 1
-      tryssl, exchange, close, identify404, httpGet: get, http: { get, head, generic, post, pipeline, parseRedirect }, udpListen, ikeSend, verbose: S.verbose + ((owner.sc && owner.sc.named) ? 1 : 0), debugging: S.debugging,
+      tryssl, exchange, identify404, httpGet: get,
+      // comm.opencon(host, port, data, opts)：opts.proto、timeout、recv_before、lines、bytes
+      opencon: (data, o = {}) => opencon(data, o.proto, o),
+      // socket:close；sslcert 的 WrappedSocket（TDS 包起來的）照它自己的 wrap_close
+      close: (k) => (k && k.wrap ? k.wrap.close() : close(k)), http: { get, head, generic, post, pipeline, parseRedirect }, udpListen, ikeSend, verbose: S.verbose + ((owner.sc && owner.sc.named) ? 1 : 0), debugging: S.debugging,
       rpcConnect, rpcRecv, rpcInfo, isRpc, proto: P ? P.protocol : null,
-      send: (k, d) => send(k, d),
+      send: (k, d) => (k.wrap ? k.wrap.send(d) : send(k, d)),
+      // socket:receive()：收一次（有多少拿多少）
+      *receive(k) { return k.wrap ? yield* k.wrap.receive() : yield { op: 'recv', sock: k }; },
+      // socket:reconnect_ssl()
+      *reconnectSsl(k) { return yield { op: 'reconnect', sock: k }; },
+      // socket:set_timeout(毫秒)
+      setTimeout: (k, ms) => { k.tmo = ms; },
+      // nmap.new_try 的例外
+      tryFail: (msg) => new NseTry(msg),
       // math.random(m) / math.random(m, n)
       random: (a, b) => (b == null ? 1 + Math.floor(rnd() * a) : a + Math.floor(rnd() * (b - a + 1))),
       // nmap.get_port_state：這台主機掃過的埠（沒掃到是 null）；version 是一份複本，nmap.set_port_version 才寫回去
@@ -3344,7 +4038,12 @@ export function* nseScan(S) {
         }
       },
       // socket:receive_bytes(n)
-      *recvBytes(k, n) { const x = yield { op: 'recv', sock: k, min: n }; return x; },
+      *recvBytes(k, n) {
+        // WrappedSocket.receive_bytes：一直 receive 到夠了
+        if (k.wrap) { let d = ''; while (d.length < n) { const x = yield* k.wrap.receive(); if (!x.ok) return x; d += x.data; } return { ok: true, data: d }; }
+        const x = yield { op: 'recv', sock: k, min: n };
+        return x;
+      },
       // socket:receive_buf(函式, true)：函式說到哪裡結束；後面多的留在這個 socket 的緩衝區
       *recvBuf(k, fn) {
         k.rest ||= '';

@@ -32,6 +32,8 @@ export function makeNet(connect, wire, modelFor) {
     for (const e of evs || []) {
       t += e.dt || 0;
       const T = t + c.rtt / 2;
+      // 排好的回應（reconnect_ssl 要知道還在路上的資料與關掉）
+      if ((e.d != null && e.d !== '') || e.close) (c.sched ||= []).push({ T, data: e.d != null && e.d !== '', close: e.close || null });
       if (e.d != null && e.d !== '') io().at(T, () => { if (c.closed) return; wire.push(c, c.tls ? tlsWrap(e.d, `${c.seed}:s${c.ns++}`) : e.d, T); io().push(c.iod, { d: e.d }); });
       if (e.close) {
         io().at(T, () => {
@@ -100,6 +102,47 @@ export function makeNet(connect, wire, modelFor) {
     c.tls = m.tls;
     c.sess = m.app();
     serve(c, c.sess.open(t2 + rtt / 2), t2 + rtt / 2);
+    return { at: t2, ok: true };
+  };
+  /**
+   * nsock_reconnect_ssl（socket:reconnect_ssl，STARTTLS 之後）：在連好的 TCP 上做 OpenSSL 的交握。伺服器在等交握（伺服器模型的 starttls() 回它的 TLS 設定）
+   * 就跟 SSL 連線的交握一樣；不在等的話 ClientHello 只是一般的資料，回來的不是 ServerHello、先關掉或被重設就失敗，什麼都沒回就等到逾時。
+   * consumed：失敗的時候 OpenSSL 從 socket 讀走了幾個位元組（一個紀錄的標頭，5 個），剩下的還在核心的緩衝區裡（關掉的時候是 RST）
+   */
+  net.reconnect = (iod, t, tmo) => {
+    const c = iod.c;
+    if (!c || c.closed) return { at: t, ok: false, status: 'ERROR', errno: 'EBADF', sslErr: SSL_ERR.none };
+    const rtt = c.rtt, t1 = t + 0.00004;
+    // 已經被重設：送 ClientHello 失敗（EPIPE / ECONNRESET），SSL_ERROR_SYSCALL；對方先關了：讀到 EOF
+    if (c.reset) return { at: t1, ok: false, status: 'ERROR', errno: 'EIO', sslErr: SSL_ERR.none };
+    iod.ssl = true; // 有 SNI 了
+    const up = c.sess && c.sess.starttls ? c.sess.starttls() : null;
+    if (c.peerFin != null) {
+      const ch = tlsShake({ certLen: 900, sni: sniOf(iod) }, `${c.seed}:r`).ch;
+      io().at(t1, () => { if (!c.closed) wire.send(c, ch, t1); });
+      return { at: t1 + rtt + 0.0004, ok: false, status: 'ERROR', errno: 'EIO', sslErr: SSL_ERR.eof };
+    }
+    if (!up) {
+      // OpenSSL 讀到的第一個東西：socket 裡還沒讀的資料、之前的回應還在路上的、ClientHello 引起的回應
+      const hs = tlsShake({ certLen: 900, sni: sniOf(iod) }, `${c.seed}:r`), tr = t1 + rtt / 2;
+      io().at(t1, () => { if (!c.closed) wire.send(c, hs.ch, t1); });
+      const evs = (c.sess && c.sess.data(hs.ch, tr)) || [];
+      const was = (c.sched || []).filter((x) => x.T > t);
+      serve(c, evs, tr);
+      const unread = iod.sock && iod.sock.buf ? iod.sock.buf.length : 0;
+      const fresh = firstAt(c, evs, tr), e = evs.find((x) => (x.d != null && x.d !== '') || x.close);
+      const cand = [...(unread ? [{ T: t1, data: true }] : []), ...was, ...(fresh != null ? [{ T: fresh, data: e.d != null && e.d !== '', close: e.close || null }] : [])].sort((a, b) => a.T - b.T);
+      if (!cand.length) return { at: t + (tmo ?? 8), ok: false, status: 'TIMEOUT' };
+      const f = cand[0];
+      return { at: Math.max(f.T, t1 + rtt) + 0.0004, ok: false, status: 'ERROR', errno: 'EIO', sslErr: f.data ? SSL_ERR.version : f.close === 'rst' ? SSL_ERR.none : SSL_ERR.eof, consumed: f.data ? 5 : 0 };
+    }
+    const tl = { ...up, sni: sniOf(iod) }, hs = tlsShake(tl, `${c.seed}:r`);
+    const tSF = t1 + rtt + 0.0008 + (tl.certLen || 900) / 2e6, t2 = tSF + 0.00025;
+    io().at(t1, () => { if (!c.closed) wire.send(c, hs.ch, t1); });
+    io().at(tSF, () => { if (!c.closed) wire.push(c, hs.sf, tSF); });
+    io().at(t2, () => { if (!c.closed) wire.send(c, hs.cf, t2); });
+    if (hs.tk) io().at(t2 + rtt + 0.0001, () => { if (!c.closed) wire.push(c, hs.tk, t2 + rtt + 0.0001); });
+    c.tls = tl;
     return { at: t2, ok: true };
   };
   net.send = (iod, data, t) => {
@@ -286,8 +329,9 @@ export function gameNet(st, devId, msAt) {
     return srvAt(st(), cn.w.to, svc.host.ip, svc.port, { now: () => msAt(cur), src: cn.w.seen, sport: cn.w.back ? cn.w.back.dport : cn.w.sport, sni: sniOf(iod) });
   });
   // 伺服器模型處理資料的那一刻（HTTP 的 Date）
-  const send = net.send, conn = net.connect, close = net.close, udp = udpNet(st, devId, () => net.io);
+  const send = net.send, conn = net.connect, close = net.close, recon = net.reconnect, udp = udpNet(st, devId, () => net.io);
   net.send = (iod, data, t) => { cur = t; return iod.svc.proto === 'udp' ? udp.send(iod, data, t) : send(iod, data, t); };
+  net.reconnect = (iod, t, tmo) => { cur = t; return recon(iod, t, tmo); };
   net.connect = (iod, t, ssl, tmo) => { cur = t; return iod.svc.proto === 'udp' ? udp.connect(iod, t, ssl) : conn(iod, t, ssl, tmo); };
   net.close = (iod, t, rst) => (iod.svc.proto === 'udp' ? udp.close(iod, t) : close(iod, t, rst));
   // 本機的埠：UDP 是 socket 綁的，TCP 是連線的來源埠（NAT 之前的）
