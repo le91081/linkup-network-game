@@ -209,9 +209,14 @@ function parseReq(buf, strictNginx) {
   return { method: m[1], uri: m[2], ver: `${v[1]}.${v[2]}`, headers, host: headers.host || '', rest: s.slice(end).replace(/^\r?\n\r?\n/, '') };
 }
 
+/** Content-Length 讀得懂嗎：nginx 的 ngx_atoof、Apache 的 ap_parse_strict_length、Go 的 strconv.ParseUint(…, 10, 63) 都一樣：只有數字、不超過 2^63 - 1 */
+const MAX_OFF_T = BigInt('9223372036854775807');
+const goodLength = (v) => /^\d+$/.test(v) && BigInt(v) <= MAX_OFF_T;
 /**
  * HTTP 伺服器。answer(req) → 回應的文字（狀態列、標頭、本體），close：回完就關（HTTP/1.0、Connection: close、錯誤）。
- * bad(req) → 不合法的要求怎麼回（nginx 是 400 加關掉；Apache 也是 400）
+ * bad(req) → 不合法的要求怎麼回（nginx 是 400 加關掉；Apache 也是 400）。
+ * o.badLength(req)：讀完標頭就檢查 Content-Length，讀不懂（例如 nmap 的 ip-https-discover、sstp-discover 送的 2^64 - 1）回什麼、然後關掉
+ * （nginx 的 ngx_http_process_request_header、Apache 的 ap_read_request、Go 的 readTransfer；沒有給的程式不檢查）
  */
 function httpSrv(answer, bad, o = {}) {
   let buf = '', closed = false;
@@ -225,6 +230,8 @@ function httpSrv(answer, bad, o = {}) {
         const q = parseReq(buf, o.nginx);
         if (q.need) break;
         if (q.bad) { closed = true; const r = bad(q); return r ? [ev(r, work()), fin()] : [fin()]; }
+        const cl = q.headers['content-length'];
+        if (o.badLength && cl != null && !goodLength(cl)) { closed = true; out.push(ev(o.badLength(q), work()), fin()); break; }
         const r = answer(q);
         out.push(ev(r.text, r.dt ?? work(0.0004)));
         if (r.close || q.ver !== '1.1' || /close/i.test(q.headers.connection || '')) { closed = true; out.push(fin()); break; }
@@ -262,7 +269,7 @@ function nginxSrv(x, soft, o = {}) {
     const at = hs.findIndex(([k]) => k === 'ETag');
     hs.splice(at < 0 ? hs.length : at, 0, ['Connection', keep ? 'keep-alive' : 'close']);
     return { text: head('HTTP/1.1 200 OK', hs) + (q.method === 'HEAD' ? '' : body) };
-  }, (q) => err(q.long ? 414 : 400).text, { nginx: true });
+  }, (q) => err(q.long ? 414 : 400).text, { nginx: true, badLength: (q) => err(400, q).text });
 }
 /** Apache httpd 2.4（Ubuntu 的 2.4.58，或官方映像的 2.4.62 (Unix)） */
 function apacheSrv(x, soft, o = {}) {
@@ -293,7 +300,7 @@ function apacheSrv(x, soft, o = {}) {
     }
     const hs = [['Date', httpDate(now())], ['Server', soft], ['Last-Modified', httpDate(now() - 86400000 * 30)], ['ETag', `"${body.length.toString(16)}-60b8f1a2c3d40"`], ['Accept-Ranges', 'bytes'], ['Content-Length', String(body.length)], ['Vary', 'Accept-Encoding'], ...tail(keep), ['Content-Type', 'text/html']];
     return { text: head('HTTP/1.1 200 OK', hs) + (q.method === 'HEAD' ? '' : body), close: !keep };
-  }, () => err(400, null, o.port).text);
+  }, () => err(400, null, o.port).text, { badLength: (q) => err(400, q, o.port).text });
 }
 /** 網際網路上的網站（範例網站的 CDN 節點：Server: ECAcc） */
 function edgeSrv(x, o) {
@@ -347,6 +354,8 @@ function cupsSrv(o) {
     return { text: head(`HTTP/${v} ${ok ? '200 OK' : '404 Not Found'}`, [['Connection', v === '1.0' ? 'close' : 'Keep-Alive'], ['Content-Language', 'en_US'], ['Content-Length', String(body.length)], ['Content-Type', 'text/html; charset=utf-8'], ['Date', httpDate(now())], ['Accept-Encoding', 'gzip, deflate, identity'], ['Server', 'CUPS/2.4 IPP/2.1'], ['X-Frame-Options', 'DENY'], ['Content-Security-Policy', "frame-ancestors 'none'"]]) + (q.method === 'HEAD' ? '' : body), close: v === '1.0' };
   }, () => `HTTP/1.0 400 Bad Request${CRLF}Connection: close${CRLF}Content-Length: 0${CRLF}Date: ${httpDate(now())}${CRLF}Server: CUPS/2.4 IPP/2.1${CRLF}${CRLF}`);
 }
+/** Go 的 conn.serve 讀要求失敗（不是 statusError 的那些，例如讀不懂的 Content-Length）：直接寫這幾個位元組，沒有 Date 與 Content-Length */
+const goBad = () => `HTTP/1.1 400 Bad Request${CRLF}Content-Type: text/plain; charset=utf-8${CRLF}Connection: close${CRLF}${CRLF}400 Bad Request`;
 /** Go 的 net/http（Grafana、Portainer 等容器）：HTTP/1.0 的要求回 HTTP/1.0；不合法的要求「400 Bad Request」加上原因 */
 function goHttpSrv(reply, o = {}) {
   return httpSrv((q) => {
@@ -360,7 +369,7 @@ function goHttpSrv(reply, o = {}) {
     else if (chunked && q.ver === '1.1') body = '0\r\n\r\n';
     if (q.ver === '1.0' && !hs.some(([k]) => k === 'Connection')) hs.push(['Connection', 'close']);
     return { text: head(`${v} ${r.code} ${r.reason}`, hs) + (q.method === 'HEAD' ? '' : body), close: q.ver !== '1.1' };
-  }, () => `HTTP/1.1 400 Bad Request${CRLF}Content-Type: text/plain; charset=utf-8${CRLF}Connection: close${CRLF}${CRLF}400 Bad Request`, o);
+  }, goBad, { ...o, badLength: goBad });
 }
 
 // ───────────────────────── TLS ─────────────────────────
@@ -707,6 +716,8 @@ export const TLS_CLOSE = (seed) => rec(0x17, 0x0303, noiseBytes('cn' + seed, 19)
 const mysqlConns = new Map();
 /** 把伺服器那邊累積的狀態（MySQL 的連線編號）清掉：測試與產生探測資料庫的工具用，讓每次跑出來的位元組一樣 */
 export function srvReset() { mysqlConns.clear(); }
+/** 單元測試直接拿幾個 HTTP 伺服器來用（關卡裡不一定有用 Apache 或 Go 的 HTTPS 伺服器） */
+export const HTTP_MODELS = { nginxSrv, apacheSrv, goHttpSrv };
 /** MySQL 8.0：連上就送 Handshake v10（版本、連線編號、20 個位元組的 salt、caching_sha2_password）；收到不是 HandshakeResponse 的東西回錯誤關掉 */
 function mysqlSrv(ver, seed) {
   const n = (mysqlConns.get(seed) || 0) + 1;

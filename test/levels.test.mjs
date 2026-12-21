@@ -18506,5 +18506,62 @@ console.log('\nTLS 伺服器（ui/nmap-srv.js）：各家程式照自己的設�
   ok(N.fmtTable(Object.assign(['SSLv2 supported'], { ciphers: ['SSL2_DES_192_EDE3_CBC_WITH_MD5', 'SSL2_RC4_128_WITH_MD5'] }))
     === '\n  SSLv2 supported\n  ciphers: \n    SSL2_DES_192_EDE3_CBC_WITH_MD5\n    SSL2_RC4_128_WITH_MD5', 'sslv2 的輸出（陣列加上字串鍵的 Lua table）：先排陣列的元素、再排字串鍵');
 }
+console.log('\nip-https-discover 與 sstp-discover（ui/nmap-nse.js）：comm.tryssl 送 Content-Length 2^64 - 1 的要求；nginx、Apache、Go 讀完標頭就回 400 關掉');
+{
+  const { HTTP_MODELS } = await import('../src/ui/nmap-srv.js');
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const A = 'POST /IPHTTPS HTTP/1.1\r\nHost: www.example.com\r\nContent-Length: 18446744073709551615\r\n\r\n';
+  const B = 'SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: 192.0.2.10\r\nSSTPCORRELATIONID: {5a433238-8781-11e3-b2e4-4e6d617021}\r\nContent-Length: 18446744073709551615\r\n\r\n';
+  const talk = (srv, q) => { srv.open(); return srv.data(q); };
+  const ngx = (q) => talk(HTTP_MODELS.nginxSrv(null, 'nginx/1.24.0 (Ubuntu)', { now: () => NOW, port: 443, https: true, ip: '192.0.2.10' }), q);
+  const ap = (q) => talk(HTTP_MODELS.apacheSrv(null, 'Apache/2.4.58 (Ubuntu)', { now: () => NOW, port: 443, https: true, hostName: '127.0.1.1' }), q);
+  const go = (q) => talk(HTTP_MODELS.goHttpSrv(() => ({ code: 200, reason: 'OK', headers: [], body: [] })), q);
+  const NGX400 = 'HTTP/1.1 400 Bad Request\r\nServer: nginx/1.24.0 (Ubuntu)\r\nDate: Mon, 05 Jan 2026 01:00:00 GMT\r\nContent-Type: text/html\r\nContent-Length: 166\r\nConnection: close\r\n\r\n'
+    + '<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.24.0 (Ubuntu)</center>\r\n</body>\r\n</html>\r\n';
+  const AP400 = 'HTTP/1.1 400 Bad Request\r\nDate: Mon, 05 Jan 2026 01:00:00 GMT\r\nServer: Apache/2.4.58 (Ubuntu)\r\nContent-Length: 302\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n'
+    + '<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head>\n<title>400 Bad Request</title>\n</head><body>\n<h1>Bad Request</h1>\n<p>Your browser sent a request that this server could not understand.<br />\n</p>\n<hr>\n<address>Apache/2.4.58 (Ubuntu) Server at 127.0.1.1 Port 443</address>\n</body></html>\n';
+  const GO400 = 'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request';
+  const only = (evs, text) => evs.length === 2 && evs[0].d === text && evs[1].close === 'fin';
+  ok(only(ngx(A), NGX400) && only(ngx(B), NGX400), 'nginx 1.24：ngx_atoof 溢位，ngx_http_process_request_header 回 400（166 個位元組的錯誤頁、Connection: close）就關；不認得的方法 SSTP_DUPLEX_POST 輪不到檢查');
+  ok(only(ap(A), AP400) && only(ap(B), AP400), 'Apache 2.4.58：ap_read_request 讀完標頭就用 ap_parse_strict_length 檢查，回 400；簽名的主機是虛擬主機自己的名稱（Host 標頭還沒套用），埠 443');
+  ok(only(go(A), GO400) && only(go(B), GO400), 'Go 的 net/http：readTransfer 的 ParseUint(…, 63) 失敗，conn.serve 直接寫 103 個位元組的 400，沒有 Date 與 Content-Length');
+  const okLen = ngx('POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9223372036854775807\r\n\r\n');
+  ok(okLen[0].d.startsWith('HTTP/1.1 405 Not Allowed') && ngx('POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9223372036854775808\r\n\r\n')[0].d === NGX400 && ngx('POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n')[0].d === NGX400,
+    '讀得懂的上限是 2^63 - 1（照平常處理：靜態網站的 POST 是 405）；再大一點、負號都是 400');
+
+  const run = async (lv, from, line, mod) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s);
+    if (mod) mod(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    out.code = code;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const t1 = await run('l123', 'pc1', '--script ip-https-discover,sstp-discover --script-trace -p 443 192.168.20.10');
+  ok(has(t1, /\| 00000000: 50 4f 53 54 20 2f 49 50 48 54 54 50 53 20 48 54 POST \/IPHTTPS HT$/) && has(t1, /\| 00000000: 53 53 54 50 5f 44 55 50 4c 45 58 5f 50 4f 53 54 SSTP_DUPLEX_POST$/)
+    && t1.filter((l) => /< 192\.168\.20\.10:443 \| 00000000: 48 54 54 50 2f 31 2e 31 20 34 30 30 20 42 61 64 HTTP\/1\.1 400 Bad$/.test(l)).length === 2 && !has(t1, /^\|_?.*(ip-https-discover|sstp-discover)/),
+  'nginx 的 443：shortport.http 與 shortport.ssl 都對得上，兩個腳本都送了要求、都拿到 400，沒有輸出（只有 Windows 的 http.sys 會回 200）');
+  // BIG-IP 的 virtual server 沒有可用的成員：連上就被重設。80 不是 SSL 的埠，規則探過之後不跑；+ 強迫跑：comm.tryssl 先 TCP（收的時候被重設）再 SSL（交握失敗）
+  const off = (s) => { for (const m of s.devices.lb.ltm.pools[0].members) m.state = 'offline'; settle(s); };
+  const t2 = await run('l152', 'pc', '-sT --script sstp-discover -d -p 80 10.0.20.100', off);
+  const t3 = await run('l152', 'pc', '-sT --script +sstp-discover -d -p 80 10.0.20.100', off);
+  const at = t3.findIndex((l) => /\[sstp-discover 10\.0\.20\.100:80\] Problem establishing connection: The script encountered an error:$/.test(l));
+  ok(!has(t2, /sstp-discover 10\.0\.20\.100/) && at >= 0 && t3.slice(at + 1, at + 5).join('|') === '- ssl failed:|- Failed to connect:|- Could not connect:|- ERROR',
+    '連上就被重設的服務：規則裡的 shortport.ssl 探不到 TLS 就不跑；強迫跑的時候 -d 印 oops 的錯誤堆疊（最後試的 SSL 那一次）');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

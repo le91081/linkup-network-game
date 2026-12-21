@@ -1,6 +1,6 @@
 # LinkUp 規劃
 
-最後更新：2026-12-19
+最後更新：2026-12-21
 
 這份文件只寫還要做的事：正在做的、排好要做的、等你決定的、暫時不做的。做好的功能在 [docs/status.md](docs/status.md)（功能總表），每個階段做了什麼在 [docs/history.md](docs/history.md)（實作紀錄），行為細節、指令與簡化的地方在 [docs/](docs/) 的其他文件。
 開始做一項、做完一步、加新的項目時，都先更新這裡。
@@ -9,10 +9,10 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，下一步是 (f4c) 其他的 TLS 腳本 |
-| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4b) 的腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 沒有 DHCP 時的 169.254、歸還之後 NetworkManager 不會再要位址、dhcpcd 第二次執行先試舊租約、自由模式的關卡名稱偶爾沒存到、STARTTLS（見下面的表） |
-| 暫時不做 | 遊戲系統的五項（⏸） |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f4d1) STARTTLS 的用戶端；之後是 (f4d2)、(f4d3)、(f5)、(f6)、(g)、收尾，再改 169.254 |
+| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
+| 等你決定 | — |
+| 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
 
@@ -45,14 +45,11 @@
 
 ### 主機的 DHCP 用戶端
 
-改成 dhcpcd 10.0.6 的 (h1) – (h4) 做好了（[docs/history.md](docs/history.md)）；下面是做的時候查到、要改到現有行為的，等你決定。
+改成 dhcpcd 10.0.6 的 (h1) – (h4) 做好了（[docs/history.md](docs/history.md)）；下面是做的時候查到、你決定要改的。
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| 沒有 DHCP 時的 169.254 | ❓ | 做 dhcpcd 時查到的：DHCP 失敗的主機現在自己用 169.254（APIPA，Windows 的作法，`sim.js`）；Ubuntu 的 NetworkManager（`ipv4.method auto`）預設不設 IPv4LL（要先查證）。要不要照它改（會改到現有的行為與關卡的說明） | 中等 |
-| 歸還之後 NetworkManager 不會再要位址 | ❓ | 做 dhcpcd 時查到的（以前的 `dhclient -r` 就這樣）：`sudo dhcpcd -k` 歸還之後，`sudo nmcli connection up eth0`、拔掉再接上網路線、重新開機都不會讓這台再要位址（網卡上記著「已經歸還」，只有再跑一次 dhcpcd 才清掉）；真的 NetworkManager 重新啟用連線或開機時會自己再要。要不要改成這三種情況也會再要 | 小 |
-| dhcpcd 第二次執行先試舊租約 | ❓ | 做 dhcpcd 時查到的：真的 dhcpcd 把租約存在 `/var/lib/dhcpcd/eth0.lease`，下次執行（重新開機之後也一樣）先用舊租約 INIT-REBOOT：印 `rebinding lease of …`，沒有 `soliciting` 與 `offered`；模擬現在每次都從 DISCOVER 開始（寫在 limits.md）。要不要做 | 小 |
-| 自由模式的關卡名稱偶爾沒存到 | ❓ | 做 dhcpcd 時查到的：完整的瀏覽器端測試（2026-12-19）裡，自由模式那一個測試（e2e/modes.spec.mjs，填了關卡名稱按 Tab）有一次重跑才過：名稱沒存到，一直顯示「還不能做成關卡」；單獨重跑 6 次都過。猜是任務面板剛好重新繪製，把正在打字的輸入框換掉了（還沒查證；如果是，真的玩家打到一半也會被清掉）。要不要查、要不要修 | 小 |
+| 沒有 DHCP 時的 169.254 | ⬜ | 你決定照 Ubuntu 改（2026-12-21）：DHCP 失敗的主機現在自己用 169.254（APIPA，Windows 的作法，`sim.js`）。先查證 Ubuntu 24.04 的 NetworkManager（`ipv4.method auto`、`ipv4.link-local` 的預設）DHCP 失敗時網卡上有沒有 169.254；如果沒有，主機就不再自己設 169.254（手動跑 dhcpcd 照樣會用 IPv4LL），關卡的說明、提示、題庫與知識庫裡講到的地方跟著改；單元測試、瀏覽器端測試 | 中等 |
 
 ### 第 64 階段：主機的終端機
 
@@ -60,8 +57,9 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f4c) 其他的 TLS 腳本 | ⬜ | ip-https-discover、sstp-discover（伺服器怎麼處理那個超大的 Content-Length）；所有 TLS 腳本的規則都用真的 shortport.ssl（沒有 -sV 時對每個開著的埠試 TLS） | 小 |
-| STARTTLS | ❓ | 25 / 587 這類要先 STARTTLS 的埠，ssl-cert 對到的時候現在只提示一行「還沒做」；要不要照 sslcert.lua 的 STARTTLS（SMTP、IMAP、POP3、LDAP、FTP…）做，之後再問你 | — |
+| (f4d1) STARTTLS 的用戶端 | 🔨 | 你決定照 sslcert.lua 做（2026-12-21）：StartTLS 的 ftp、smtp、ldap、mysql、postgres（遊戲裡有的服務），以及 imap、pop3、nntp、xmpp、vnc、lmtp、tds 照原始碼送（遊戲裡沒有這些伺服器，連不上或回的不對就照原始碼失敗）；reconnect 的包裝、host.registry 記下 STARTTLS 失敗的埠；拿掉現在的「還沒做」提示 | 中等 |
+| (f4d2) STARTTLS 的伺服器 | ⬜ | Postfix（Ubuntu 的 main.cf：smtpd_tls_security_level = may、snakeoil 憑證，EHLO 列出 STARTTLS、`220 2.0.0 Ready to start TLS`）、vsftpd（ssl_enable = NO：AUTH TLS 回 `530 Please login with USER and PASS.`）、slapd（StartTLS 的 extended operation；有沒有設 TLS 照 636 有沒有開）、MySQL 8（自動產生的 CA 與伺服器憑證，SSL request 之後交握）、PostgreSQL（Ubuntu 的套件 ssl = on 用 snakeoil，Docker 的映像檔回 N）；各家照原始碼與預設設定，查不到的寫進 limits.md | 中等 |
+| (f4d3) 用 STARTTLS 的腳本 | ⬜ | ssl-cert、ssl-date、tls-alpn、tls-nextprotoneg 在這些埠上照真的跑（sslv2 照原始碼）；-d 的除錯行與 -oX；單元測試 | 小到中等 |
 | (f5) 其他服務的腳本 | ⬜ | ftp-anon / ftp-syst、smtp-commands、mysql-info、dns-nsid / dns-recursion、ntp-info、rtsp-methods、sip-methods、snmp-sysdescr 等（`rpcinfo` 已經在 (c3a3) 做好） | 中等 |
 | (f6) 主機腳本 | ⬜ | smb2-security-mode、smb2-time、smb-os-discovery、nbstat、clock-skew | 小到中等 |
 | (g) 其他選項 | ⬜ | `--iflist`、`-sN` / `-sF` / `-sX`、`--stats-every` | 小 |
@@ -76,5 +74,8 @@
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
 | 遊戲系統 | ⏸ | 成就；預算與採購（依需求挑設備，有成本限制）；帳號與雲端存檔；多人（協作，或紅隊藍隊對抗）；關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | — |
+| 歸還之後 NetworkManager 不會再要位址 | ⏸ | 做 dhcpcd 時查到的（以前的 `dhclient -r` 就這樣）：`sudo dhcpcd -k` 歸還之後，`sudo nmcli connection up eth0`、拔掉再接上網路線、重新開機都不會讓這台再要位址（網卡上記著「已經歸還」，只有再跑一次 dhcpcd 才清掉）；真的 NetworkManager 重新啟用連線或開機時會自己再要。你決定先不做（2026-12-21） | 小 |
+| dhcpcd 第二次執行先試舊租約 | ⏸ | 做 dhcpcd 時查到的：真的 dhcpcd 把租約存在 `/var/lib/dhcpcd/eth0.lease`，下次執行（重新開機之後也一樣）先用舊租約 INIT-REBOOT：印 `rebinding lease of …`，沒有 `soliciting` 與 `offered`；模擬現在每次都從 DISCOVER 開始（寫在 limits.md）。你決定先不做（2026-12-21） | 小 |
+| 自由模式的關卡名稱偶爾沒存到 | ⏸ | 做 dhcpcd 時查到的：完整的瀏覽器端測試（2026-12-19）裡，自由模式那一個測試（e2e/modes.spec.mjs，填了關卡名稱按 Tab）有一次重跑才過：名稱沒存到，一直顯示「還不能做成關卡」；單獨重跑 6 次都過。猜是任務面板剛好重新繪製，把正在打字的輸入框換掉了（還沒查證；如果是，真的玩家打到一半也會被清掉）。你決定先不做（2026-12-21） | 小 |
 
 範圍的調整（2026-11-22）：遊戲系統還沒做完的項目暫時不做；手機與平板、多語系、無障礙、淺色主題不在規劃內。

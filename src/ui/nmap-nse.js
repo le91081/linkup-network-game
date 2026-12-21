@@ -2513,6 +2513,47 @@ const TLS_HELLO_SCRIPTS = {
   },
 };
 Object.assign(SCRIPTS, TLS_HELLO_SCRIPTS);
+
+// ───────────────────────── Microsoft 的 HTTPS 服務（ip-https-discover、sstp-discover） ─────────────────────────
+/** oops.lua 的 Oops 物件變成字串：-d 印整串（最上面的先），只有 -v 印最上面那一個，不然是空的 */
+const oopsStr = (A, chain) => (A.debugging > 0 ? `The script encountered an error:\n- ${chain.join(':\n- ')}` : A.verbose > 0 ? `The script encountered an error: ${chain[0]}` : '');
+// 兩個腳本送的要求：Content-Length 是 2^64 - 1（伺服器不會真的等這麼多），只看回應的第一段
+const IPHTTPS_REQ = (t) => `POST /IPHTTPS HTTP/1.1\r\nHost: ${t}\r\nContent-Length: 18446744073709551615\r\n\r\n`;
+const SSTP_REQ = (t) => `SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\nHost: ${t}\r\nSSTPCORRELATIONID: {5a433238-8781-11e3-b2e4-4e6d617021}\r\nContent-Length: 18446744073709551615\r\n\r\n`;
+const MS_HTTPS_SCRIPTS = {
+  // ip-https-discover：DirectAccess 的 IP-HTTPS。Host 用 host.targetname，沒有的話用憑證的 commonName（sslcert.getCertificate），拿不到憑證用反查的名稱；
+  // 回 200 而且後面有 HTTPAPI/2.0（Windows 的 http.sys）才算。遊戲裡沒有 Windows 的伺服器，一定沒有輸出
+  'ip-https-discover': {
+    *rule(A, H, P, S) { return shortHttp(P) && (yield* sslRule(A, H, P, S)); },
+    *action(A, H, P) {
+      let target = H.targetname;
+      if (!target) {
+        const r = yield* getCertificate(A, H, P);
+        if (!r.ok) target = H.name;
+        else { target = undefined; for (const [k, v] of r.cert.subject) if (k === 'commonName') target = v; }
+      }
+      if (!target) return undefined;
+      const c = yield* A.tryssl(IPHTTPS_REQ(target), { lines: 4 });
+      if (!c.sd) { A.debug(1, `Problem establishing connection: ${oopsStr(A, c.err)}`); return undefined; }
+      A.close(c.sd);
+      // Lua 的 'HTTP/1.1 200%s.+HTTPAPI/2.0'：. 什麼字元都對得上（包括換行）
+      if (/HTTP.1.1 200\s[\s\S]+HTTPAPI.2.0/.test(c.response || '')) return { tab: true, str: 'IP-HTTPS is supported. This indicates that this host supports Microsoft DirectAccess.' };
+      return undefined;
+    },
+  },
+  // sstp-discover：Windows RRAS 的 SSTP VPN。Host 是 host.targetname 或 IP；comm.tryssl 的逾時 3 秒（連線 3 秒、等回應 3 + 3 秒）
+  'sstp-discover': {
+    *rule(A, H, P, S) { return shortHttp(P) && (yield* sslRule(A, H, P, S)); },
+    *action(A, H, P) {
+      const c = yield* A.tryssl(SSTP_REQ(H.targetname || H.ip), { timeout: 3000, lines: 4 });
+      if (!c.sd) { A.debug(1, `Problem establishing connection: ${oopsStr(A, c.err)}`); return undefined; }
+      A.close(c.sd);
+      if (/HTTP.1.1 200/.test(c.response || '')) return { tab: true, str: 'SSTP is supported.' };
+      return undefined;
+    },
+  },
+};
+Object.assign(SCRIPTS, MS_HTTPS_SCRIPTS);
 /** 這個模擬照著做的腳本（其他的 portrule 對不到遊戲裡的 TCP 埠） */
 /** 執行緒的種類 → SCRIPTS 裡規則的名稱（portrule 寫成 rule） */
 const RULE_FN = { portrule: 'rule', hostrule: 'hostrule', prerule: 'prerule', postrule: 'postrule' };
@@ -2536,8 +2577,6 @@ const smbPort = (H) => (pstate(H, 445, 'tcp') === 'open' ? 445 : pstate(H, 139, 
 const STARTTLS_SVCS = ['ftp', 'nntp', 'imap', 'ldap', 'lmtp', 'pop3', 'postgresql', 'smtp', 'mysql', 'xmpp', 'vnc', 'ms-sql-s'];
 const STARTTLS_PORTS = [21, 119, 143, 389, 110, 5432, 25, 587, 3306, 5222, 5269, 5900];
 const starttls = (P) => P.protocol !== 'udp' && P.ver.tunnel !== 'ssl' && (STARTTLS_SVCS.includes(P.ver.name) || STARTTLS_PORTS.includes(P.number));
-/** shortport.ssl 有 host 的時候：沒有 -sV（信心 ≤ 3）又沒被 Exclude 的埠會自己送 TLSSessionReq / SSLSessionReq 去探 */
-const sslProbe = (H, P, S) => shortSsl(P) || ((P.protocol === 'tcp' || P.protocol === 'sctp') && (P.ver.conf || 0) <= 3 && !S.excluded(P.number, P.protocol));
 /** hadoop 那幾個：自己的埠或服務，或「像 HTTP 的服務卻不在常見的 HTTP 埠」 */
 const httpOdd = (port, svc) => (H, P) => pos([port], [svc])(H, P) || (P.protocol === 'tcp' && OF.includes(P.state) && HTTP_SVCS.includes(P.ver.name) && !HTTP_PORTS.includes(P.number));
 const SNMP = pos([161], ['snmp'], ['udp']);
@@ -2553,7 +2592,6 @@ const MISSING_PORT = {
   'ftp-anon': pos([21, 990], ['ftp', 'ftps']), 'ftp-bounce': pos([21, 990], ['ftp', 'ftps']), 'ftp-syst': pos([21, 990], ['ftp', 'ftps']),
   'ganglia-info': pos([8649, 8651], ['ganglia']), 'giop-info': pos([2809, 1050, 1049], ['giop'], ['tcp'], ['open']), 'gopher-ls': pos([70], ['gopher']),
   'hddtemp-info': pos([7634], ['hddtemp']),
-  'ip-https-discover': (H, P, S) => shortHttp(P) && sslProbe(H, P, S), 'sstp-discover': (H, P, S) => shortHttp(P) && sslProbe(H, P, S),
   'imap-capabilities': pos([143, 993], ['imap', 'imaps']), 'imap-ntlm-info': pos([143, 993], ['imap', 'imaps']),
   'irc-info': pos([6667, 6666, 6664, 6665, 6668, 6669, 6679, 6697, 7000, 8067], ['irc', 'ircs', 'ircs-u', 'ircd', 'irc-serv']),
   'iscsi-info': pnum([3260]),
@@ -2855,26 +2893,29 @@ export function* nseScan(S) {
     const H = th.host, P = th.port;
     const connectTmo = () => Math.min(8000, Math.max(1000, H.toSec * (8000 + 6000) / 7)); // stdnse.get_timeout(host)
     const reqTmo = () => 6000 + connectTmo();
-    function* opencon(data, proto) {
+    // comm.opencon：逾時照 get_timeouts（opts.timeout，不然 stdnse.get_timeout；等回應再加 6 秒或 opts.timeout）；有資料就送出、收一次
+    // （opts.lines / bytes 只用在 recv_before）。失敗的時候 err 是 oops 的錯誤堆疊（最上面的在前）
+    function* opencon(data, proto, o = {}) {
       const k = newSock(H, P);
-      const r = yield { op: 'connect', sock: k, ssl: proto === 'ssl', tmo: connectTmo() };
-      if (!r.ok) return { sd: null };
-      k.tmo = reqTmo();
+      const ct = o.timeout ?? connectTmo();
+      const r = yield { op: 'connect', sock: k, ssl: proto === 'ssl', tmo: ct };
+      if (!r.ok) return { sd: null, err: ['Failed to connect', 'Could not connect', r.err] };
+      k.tmo = (o.timeout ?? 6000) + ct;
       if (data) {
         send(k, data);
         const x = yield { op: 'recv', sock: k };
-        if (!x.ok) { close(k); return { sd: null }; }
+        if (!x.ok) { close(k); return { sd: null, err: ['receive failed', x.err] }; }
         return { sd: k, response: x.data };
       }
       return { sd: k, response: null };
     }
     // comm.bestoption：已經知道是 SSL、或很確定不是（信心 > 6）、或常見的 SSL 埠
     const best = () => (P.ver.tunnel === 'ssl' ? ['ssl', 'tcp'] : P.ver.conf > 6 ? ['tcp', 'ssl'] : shortSsl(P) ? ['ssl', 'tcp'] : ['tcp', 'ssl']);
-    function* tryssl(data) {
+    function* tryssl(data, o = {}) {
       const [o1, o2] = best();
-      let c = yield* opencon(data, o1), b = o1;
-      if (!c.sd) { c = yield* opencon(data, o2); b = o2; }
-      return { sd: c.sd, response: c.response, best: c.sd ? b : 'none' };
+      let c = yield* opencon(data, o1, o), b = o1;
+      if (!c.sd) { c = yield* opencon(data, o2, o); b = o2; }
+      return { sd: c.sd, response: c.response, best: c.sd ? b : 'none', err: c.sd ? null : [`${b} failed`, ...c.err] };
     }
     function* exchange(data, bytes) {
       const k = newSock(H, P);
