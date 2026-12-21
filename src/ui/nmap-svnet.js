@@ -32,6 +32,8 @@ export function makeNet(connect, wire, modelFor) {
     for (const e of evs || []) {
       t += e.dt || 0;
       const T = t + c.rtt / 2;
+      // when：到了那一刻伺服器才決定送不送（vsftpd 等資料連線，等到逾時才回 425）
+      if (e.when) { const tw = t; io().at(T, () => { if (!c.closed && e.when(tw)) { wire.push(c, c.tls ? tlsWrap(e.d, `${c.seed}:s${c.ns++}`) : e.d, T); io().push(c.iod, { d: e.d }); } }); continue; }
       // 排好的回應（reconnect_ssl 要知道還在路上的資料與關掉）
       if ((e.d != null && e.d !== '') || e.close) (c.sched ||= []).push({ T, data: e.d != null && e.d !== '', close: e.close || null });
       if (e.d != null && e.d !== '') io().at(T, () => { if (c.closed) return; wire.push(c, c.tls ? tlsWrap(e.d, `${c.seed}:s${c.ns++}`) : e.d, T); io().push(c.iod, { d: e.d }); });
@@ -71,7 +73,13 @@ export function makeNet(connect, wire, modelFor) {
     if (!m) return { at: t + rtt, ok: true };
     c.key = m.key;
     const accept = t + rtt + rtt / 2; // 第三個封包（ACK）到了對方，accept() 才回來
-    if (!ssl) { c.sess = m.raw(); serve(c, c.sess.open(accept), accept); return { at: t + rtt, ok: true }; }
+    if (!ssl) {
+      c.sess = m.raw();
+      // 伺服器自己在別的時候送的（FTP 的資料連線：控制連線收到 LIST 才送目錄）
+      if (c.sess.attach) c.sess.attach((evs, t0) => serve(c, evs, t0));
+      serve(c, c.sess.open(accept), accept);
+      return { at: t + rtt, ok: true };
+    }
     if (!m.tls) {
       // 對方根本不講 TLS：ClientHello 送過去，回來的不是 ServerHello（先講話的服務一連上就送歡迎訊息、HTTP 回 400…）—— SSL_connect 失敗；
       // 什麼都不回的服務就一直等到逾時（nsock 的 SSL 連線逾時）
@@ -166,6 +174,8 @@ export function makeNet(connect, wire, modelFor) {
     const c = iod.c;
     if (!c || c.closed) return;
     c.closed = true;
+    // 伺服器那邊知道連線關了的那一刻（vsftpd 的連線數）
+    if (c.sess && c.sess.end) c.sess.end(t + c.rtt / 2);
     if (c.reset) return;
     if (c.tls && c.peerFin == null) wire.send(c, TLS_CLOSE(`${c.seed}:y`), t);
     wire.close(c, t, { peerFin: c.peerFin, rst });
@@ -335,7 +345,7 @@ export function gameNet(st, devId, msAt) {
   };
   const net = makeNet(connect, wire, (iod, cn) => {
     const svc = iod.svc;
-    return srvAt(st(), cn.w.to, svc.host.ip, svc.port, { now: () => msAt(cur), src: cn.w.seen, sport: cn.w.back ? cn.w.back.dport : cn.w.sport, sni: sniOf(iod) });
+    return srvAt(st(), cn.w.to, svc.host.ip, svc.port, { now: () => msAt(cur), src: cn.w.seen, sport: cn.w.back ? cn.w.back.dport : cn.w.sport, local: cn.w.back ? cn.w.back.src : null, sni: sniOf(iod) });
   });
   // 伺服器模型處理資料的那一刻（HTTP 的 Date）
   const send = net.send, conn = net.connect, close = net.close, recon = net.reconnect, udp = udpNet(st, devId, () => net.io);

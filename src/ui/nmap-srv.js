@@ -21,6 +21,7 @@ import { VERS, hostOf, bindAnswer, pjsipOptions } from '../engine/udpsrv.js';
 import { rpcDaemonAt, rpcTcpSession } from '../engine/oncrpc.js';
 import { hostKeyBlob } from '../engine/sshkeys.js';
 import { PLATFORM, xe1710, iosSshVer } from '../engine/files.js';
+import { ftpServerAt, listenAdd, listenDrop } from '../engine/hostftp.js';
 import { SSH_PROFILES, sshBinary, ssh1PublicKey, iosSshProf } from './ssh-wire.js';
 
 // ───────────────────────── 位元組 ─────────────────────────
@@ -46,27 +47,30 @@ const work = (base = 0.0003) => base * (0.8 + Math.random() * 0.6);
 export { VERS };
 
 // ───────────────────────── 一行一行的文字協定（FTP、SMTP、rsync…） ─────────────────────────
-/** greet：連上就送的；line(那一行) → 回應（字串、{ d, close }、或 null 不回） */
+/** greet：連上就送的；line(那一行, 伺服器處理到這一行的時間) → 回應（字串、{ d, dt, close }、事件的陣列，或 null 不回） */
 function lineSrv(greet, line, o = {}) {
   let buf = '';
   return {
     open: () => (greet == null ? [] : [ev(greet, o.greetDt ?? work(0.0008))]),
-    data(b) {
+    data(b, t = 0) {
       buf += b;
       const out = [];
+      const at = () => t + out.reduce((a, e) => a + (e.dt || 0), 0);
       let k;
       while ((k = buf.indexOf('\n')) >= 0) {
         const l = buf.slice(0, k).replace(/\r$/, '');
         buf = buf.slice(k + 1);
-        const r = line(l);
+        const r = line(l, at());
         if (r == null) continue;
+        // 好幾個事件（vsftpd 的 LIST：150，資料送完才 226）
+        if (Array.isArray(r)) { out.push(...r); continue; }
         const x = typeof r === 'string' ? { d: r } : r;
         out.push(ev(x.d, x.dt ?? work(), x.close));
         // close：關掉；stop：之後的不是明文了（答應了 STARTTLS，同一次收到的明文丟掉）
         if (x.close || x.stop) { buf = ''; break; }
       }
       // 一行太長還沒有換行：照程式的上限處理（vsftpd 4096、Postfix line_length_limit 2048）
-      if (o.max && buf.length > o.max) { buf = ''; const r = line(null); if (r) out.push(ev(r.d, work(), r.close)); }
+      if (o.max && buf.length > o.max) { buf = ''; const r = line(null, at()); if (r) out.push(ev(r.d, work(), r.close)); }
       return out;
     },
   };
@@ -128,18 +132,159 @@ const opensshSrv = (d, ident, seed, o = {}) => sshSrv(ident, { prof: SSH_PROFILE
 
 // ───────────────────────── FTP ─────────────────────────
 const VSFTPD_HELP = '214-The following commands are recognized.\r\n ABOR ACCT ALLO APPE CDUP CWD  DELE EPRT EPSV FEAT HELP LIST MDTM MKD\r\n MODE NLST NOOP OPTS PASS PASV PORT PWD  QUIT REIN REST RETR RMD  RNFR\r\n RNTO SITE SIZE SMNT STAT STOR STOU STRU SYST TYPE USER XCUP XCWD XMKD\r\n XPWD XRMD\r\n214 Help OK.\r\n';
-/** vsftpd 3.0.5：還沒登入只認 USER、PASS、QUIT、HELP、FEAT…，其他的回 530 */
-function vsftpdSrv() {
-  return lineSrv(`220 (vsFTPd ${VERS.vsftpd})\r\n`, (l) => {
-    if (l == null) return { d: '500 Input line too long.\r\n', close: 'fin' };
-    const cmd = l.trim().split(/\s+/)[0].toUpperCase();
-    if (cmd === 'HELP') return VSFTPD_HELP;
-    if (cmd === 'QUIT') return { d: '221 Goodbye.\r\n', close: 'fin' };
-    if (cmd === 'USER') return '331 Please specify the password.\r\n';
-    if (cmd === 'FEAT') return '211-Features:\r\n EPRT\r\n EPSV\r\n MDTM\r\n PASV\r\n REST STREAM\r\n SIZE\r\n TVFS\r\n211 End\r\n';
-    if (cmd === 'SYST') return '215 UNIX Type: L8\r\n';
-    return '530 Please login with USER and PASS.\r\n';
-  }, { max: 4096 });
+/** vsftpd 的回應（ftpcmdio.c：代碼、空白、內容、CRLF） */
+const ftpRsp = (code, text) => `${code} ${text}\r\n`;
+/** FEAT（features.c）：ssl_enable=NO、utf8_filesystem 沒設、PASV 與 PORT 都開著 */
+const VSFTPD_FEAT = '211-Features:\r\n EPRT\r\n EPSV\r\n MDTM\r\n PASV\r\n REST STREAM\r\n SIZE\r\n TVFS\r\n211 End\r\n';
+// 每一個遊戲狀態自己的（測試與產生器一次開好幾個狀態）：
+/** 被動模式開著的埠：`設備/埠` → 那條控制連線（資料連線連進來的時候找它，srvAt） */
+let ftpPasvPorts = new WeakMap();
+/** 每一台 vsftpd 的連線（standalone 模式的子行程）：`設備/位址` → [{ start, end }]，STAT 的 client count 用 */
+let ftpKids = new WeakMap();
+const perState = (wm, state) => { let m = wm.get(state); if (!m) wm.set(state, (m = new Map())); return m; };
+/**
+ * vsftpd 3.0.5（Ubuntu 24.04）。登入前（prelogin.c 的 parse_username_password）只認 USER、PASS、QUIT、FEAT、OPTS：
+ *   空行不回；GET / POST / HEAD / OPTIONS / CONNECT 回 500 關掉；其他的（SYST、STAT、HELP、AUTH… ssl_enable=NO）都是 530 Please login，
+ *   算一次錯，第 11 次只回 500 Too many errors. 就關掉；PASS 失敗先等 delay_failed_login（1 秒）才回 530 Login incorrect.，第 3 次回完就關（max_login_fails）。
+ * 帳號照 engine/hostftp.js 的規則（ftpServerAt）：公開的伺服器（local_enable=NO）只收 anonymous / ftp，別的帳號 USER 就回 530；
+ * 區網的 Ubuntu（anonymous_enable=NO）anonymous 也只是一個本機的帳號。
+ * 登入之後（postlogin.c）：SYST、STAT、PASV / EPSV、LIST、TYPE、PWD、NOOP、HELP、FEAT、OPTS、QUIT；其他的回 500 Unknown command.（見 docs/limits.md）。
+ * 被動模式（privops.c 的 vsf_privop_pasv_listen）：在 5001–65535（pasv_min_port 的預設 5001）之間挑一個埠，資料連線只收控制連線那個位址連來的（pasv_promiscuous=NO）。
+ * o = { state, devId, ip（連的位址）, env（srvAt 的：src 是對方看到的用戶端位址、local 是伺服器自己這端的位址）, seed }
+ */
+function vsftpdSrv(o = {}) {
+  const srv = o.state ? ftpServerAt(o.state, o.devId, o.ip) : { pub: false, anon: () => false, login: () => false, list: () => [] };
+  const env = o.env || {}, key = `${o.devId}/${o.ip}`, st = o.state || {}, ports = perState(ftpPasvPorts, st), kidsOf = perState(ftpKids, st);
+  // listen_ipv6=YES（Ubuntu 的預設）：IPv4 的用戶端在 IPv6 的 socket 上，inet_ntop 印成 ::ffff:a.b.c.d（STAT）；PASV 寫的是對應到的 IPv4 位址
+  const remote = typeof env.src === 'number' ? `::ffff:${fmtIp(env.src)}` : String(env.src ?? '');
+  const local = env.local ?? o.ip;
+  let user = '', anon = false, who = null, fails = 0, errs = 0, ascii = true, pasv = null, wait = null, kids = 0, me = null, push = null, npv = 0;
+  const base = lineSrv(`220 (vsFTPd ${VERS.vsftpd})\r\n`, (l, t) => step(l, t), { max: 4096 });
+  // 被動模式的埠關掉（資料連線接起來了、又送了一次 PASV、連線結束）
+  const unpasv = () => {
+    if (!pasv) return;
+    if (o.state) listenDrop(o.state, o.devId, pasv.port);
+    if (ports.get(`${o.devId}/${pasv.port}`) === pasv) ports.delete(`${o.devId}/${pasv.port}`);
+    pasv = null;
+  };
+  // 這個行程結束（關掉控制連線）
+  const bye = (t) => { if (me && me.end == null) me.end = t; unpasv(); wait = null; };
+  // LIST：資料連線接起來（accept）就先回 150，目錄送完、資料連線關掉才回 226。dc 是資料連線，t 是開始處理的時間；回傳控制連線上的回應
+  const transfer = (dc, path, t) => {
+    unpasv();
+    // 連來的不是控制連線的那個位址：vsf_ftpdataio_get_pasv_fd 直接關掉
+    if (dc.src !== env.src) { dc.push([fin(work())], t); return [ev(ftpRsp(425, 'Security: Bad IP connecting.'), work())]; }
+    const rows = srv.list(who, path), w1 = work(), w2 = work(0.0004), w3 = 0.0002;
+    const body = rows && rows.length ? rows.map((x) => x + '\r\n').join('') : '';
+    dc.push(body ? [ev(body, w1 + w2), fin(w3)] : [fin(w1 + w2 + w3)], t);
+    // 打不開的目錄（anonymous 的 /upload 只能寫）：一樣 150，什麼都不送，226 說沒開成
+    return [ev(ftpRsp(150, 'Here comes the directory listing.'), w1), ev(ftpRsp(226, rows ? 'Directory send OK.' : 'Transfer done (but failed to open directory).'), w2 + w3 + work())];
+  };
+  // 資料連線連進來（srvAt 的被動模式埠）：LIST 已經在等的話現在開始送
+  const api = {
+    ip: o.ip,
+    up(dc, t) {
+      if (!pasv || pasv.dc) return; // 第二條連線：vsftpd 只 accept 一條，其他的放在 backlog 裡
+      pasv.dc = dc;
+      if (wait && !wait.done) { wait.done = true; const w = wait; wait = null; if (push) push(transfer(dc, w.path, t), t); }
+    },
+  };
+  function step(l, t) {
+    if (l == null) { bye(t); return { d: ftpRsp(500, 'Input line too long.'), close: 'fin' }; }
+    const sp = l.indexOf(' '), cmd = (sp < 0 ? l : l.slice(0, sp)).toUpperCase(), arg = sp < 0 ? '' : l.slice(sp + 1);
+    if (cmd === 'QUIT') { bye(t); return { d: ftpRsp(221, 'Goodbye.'), close: 'fin' }; }
+    if (cmd === 'FEAT') return VSFTPD_FEAT;
+    if (cmd === 'OPTS') return arg.toUpperCase() === 'UTF8 ON' ? ftpRsp(200, 'Always in UTF8 mode.') : ftpRsp(501, 'Option not understood.');
+    if (!who) {
+      if (cmd === 'USER') {
+        const isAnon = srv.anon(arg);
+        // local_enable=NO：不是 anonymous 的帳號 USER 就拒絕（不算錯、不關）
+        if (srv.pub && !isAnon) { user = ''; return ftpRsp(530, 'This FTP server is anonymous only.'); }
+        user = arg; anon = srv.pub && isAnon;
+        return ftpRsp(331, 'Please specify the password.');
+      }
+      if (cmd === 'PASS') {
+        if (!user) return ftpRsp(503, 'Login with USER first.');
+        // anonymous 的 user_str 換成 ftp_username（ftp）：STAT 的 Logged in as
+        if (anon || srv.login(user, arg)) { who = { anon, user: anon ? 'ftp' : user }; return ftpRsp(230, 'Login successful.'); }
+        user = ''; anon = false;
+        const dt = 1 + work();
+        if (++fails >= 3) { bye(t + dt); return { d: ftpRsp(530, 'Login incorrect.'), dt, close: 'fin' }; }
+        return { d: ftpRsp(530, 'Login incorrect.'), dt };
+      }
+      if (cmd === '' && arg === '') return null;
+      if (['GET', 'POST', 'HEAD', 'OPTIONS', 'CONNECT'].includes(cmd)) { bye(t); return { d: ftpRsp(500, 'HTTP protocol commands not allowed.'), close: 'fin' }; }
+      if (++errs > 10) { bye(t); return { d: ftpRsp(500, 'Too many errors.'), close: 'fin' }; }
+      return ftpRsp(530, 'Please login with USER and PASS.');
+    }
+    switch (cmd) {
+      case 'USER': return ftpRsp(530, "Can't change to another user.");
+      case 'PASS': return ftpRsp(230, 'Already logged in.');
+      case 'SYST': return ftpRsp(215, 'UNIX Type: L8');
+      case 'NOOP': return ftpRsp(200, 'NOOP ok.');
+      case 'HELP': return VSFTPD_HELP;
+      case 'PWD': case 'XPWD': return ftpRsp(257, `"${who.anon ? '/' : `/home/${who.user}`}" is the current directory`);
+      case 'TYPE': {
+        const a = arg.toUpperCase();
+        if (a === 'I' || a === 'L8' || a === 'L 8') { ascii = false; return ftpRsp(200, 'Switching to Binary mode.'); }
+        if (a === 'A' || a === 'A N') { ascii = true; return ftpRsp(200, 'Switching to ASCII mode.'); }
+        return ftpRsp(500, 'Unrecognised TYPE command.');
+      }
+      case 'STAT': return ['211-FTP server status:', `     Connected to ${remote}`, `     Logged in as ${who.user}`, `     TYPE: ${ascii ? 'ASCII' : 'BINARY'}`,
+        '     No session bandwidth limit', '     Session timeout in seconds is 300', '     Control connection is plain text', '     Data connections will be plain text',
+        ...(kids > 0 ? [`     At session startup, client count was ${kids}`] : []), `     vsFTPd ${VERS.vsftpd} - secure, fast, stable`, '211 End of status', ''].join('\r\n');
+      case 'PASV': case 'EPSV': {
+        const epsv = cmd === 'EPSV';
+        if (epsv && arg) {
+          if (arg.toUpperCase() === 'ALL') return ftpRsp(200, 'EPSV ALL ok.');
+          const n = parseInt(arg, 10);
+          if (!(n >= 1 && n <= 2)) return ftpRsp(522, 'Bad network protocol.');
+        }
+        unpasv();
+        // 兩個隨機的位元組縮放到 5001–65535
+        const r16 = hash(`${o.seed}/pasv/${++npv}`) & 0xffff, port = Math.floor(5001 + (r16 / 65536) * (65535 - 5001 + 1));
+        pasv = { port, dc: null, api };
+        ports.set(`${o.devId}/${port}`, pasv);
+        if (o.state) listenAdd(o.state, o.devId, port, 300, t);
+        if (epsv) return ftpRsp(229, `Entering Extended Passive Mode (|||${port}|)`);
+        const a4 = typeof local === 'number' ? fmtIp(local).split('.').join(',') : '0,0,0,0';
+        return ftpRsp(227, `Entering Passive Mode (${a4},${port >> 8},${port & 255}).`);
+      }
+      case 'LIST': {
+        if (!pasv) return ftpRsp(425, 'Use PORT or PASV first.');
+        // ls 的選項（-la）後面才是路徑
+        const path = arg.startsWith('-') ? arg.replace(/^-\S*\s*/, '') : arg;
+        if (pasv.dc) return transfer(pasv.dc, path, t);
+        // 資料連線還沒連來：等 accept_timeout（60 秒），等不到回 425
+        const w = (wait = { path, done: false });
+        return [{ dt: 60, d: ftpRsp(425, 'Failed to establish connection.'), when: () => { if (w.done) return false; w.done = true; if (wait === w) wait = null; unpasv(); return true; } }];
+      }
+      default: return ftpRsp(500, 'Unknown command.');
+    }
+  }
+  return {
+    ...base,
+    attach(p) { push = p; },
+    open(t) {
+      // standalone.c：accept 之後子行程的數目（含這一個）
+      const list = (kidsOf.get(key) || []).filter((k) => (k.end ?? k.start + 300) > t);
+      kids = list.length + 1;
+      me = { start: t, end: null };
+      list.push(me);
+      kidsOf.set(key, list);
+      return base.open(t);
+    },
+    end(t) { bye(t); },
+  };
+}
+/** 被動模式的資料連線（vsftpd 那一端）：連上的時候告訴控制連線；之後只送目錄（控制連線收到 LIST 的時候） */
+function ftpDataSrv(pv, env) {
+  const dc = { src: env.src, push: () => {} };
+  return {
+    attach(p) { dc.push = p; },
+    open(t) { pv.api.up(dc, t); return []; },
+    data: () => [],
+  };
 }
 
 // ───────────────────────── SMTP ─────────────────────────
@@ -788,7 +933,7 @@ export const TLS_CLOSE = (seed) => rec(0x17, 0x0303, noiseBytes('cn' + seed, 19)
 // 每一台 mysqld 自己的連線編號（thread id）：開機後背景執行緒先用掉前幾個，之後每一條連線加 1
 const mysqlConns = new Map();
 /** 把伺服器那邊累積的狀態（MySQL 的連線編號）清掉：測試與產生探測資料庫的工具用，讓每次跑出來的位元組一樣 */
-export function srvReset() { mysqlConns.clear(); }
+export function srvReset() { mysqlConns.clear(); ftpPasvPorts = new WeakMap(); ftpKids = new WeakMap(); }
 /** 單元測試直接拿幾個 HTTP 伺服器來用（關卡裡不一定有用 Apache 或 Go 的 HTTPS 伺服器） */
 export const HTTP_MODELS = { nginxSrv, apacheSrv, goHttpSrv };
 /** mysqld 的 TLS：版本挑設定，憑證鏈是自己產生的伺服器憑證加上 CA（OpenSSL 用 ca.pem 自動補上憑證鏈） */
@@ -1211,6 +1356,9 @@ export function srvAt(state, respId, dst, port, env) {
   const now = env.now, ip = fmtIp(dst);
   const seed = `${respId}/${port}`;
   const plain = (key, app) => ({ key, app, raw: app });
+  // FTP 被動模式開著的埠（vsftpd 的資料連線）
+  const pv = perState(ftpPasvPorts, state).get(`${respId}/${port}`);
+  if (pv && pv.api.ip === dst) return plain('vsftpd-data', () => ftpDataSrv(pv, env));
   const sni = env.sni || null;
   // 伺服器送出去的憑證鏈（真的 DER）；certLen 是整條鏈的大小
   const withCert = (t, cert, send) => { const chain = certChain(cert, send); return { ...t, chain, sni, certLen: chain.reduce((a, x) => a + x.length, 0) || t.certLen }; };
@@ -1228,7 +1376,7 @@ export function srvAt(state, respId, dst, port, env) {
     if (port === 443) return tls('edge', withCert({ lib: 'openssl', prog: 'edge' }, certOf(d, sni || certName(state, null, ip))), () => edgeSrv(x, { now, ip, port, https: true }));
     if (port === 25 && h.mail) return plain('postfix', () => postfixSrv(h.name && /\./.test(h.name) ? h.name : `mx.${h.mail.domain}`));
     if (port === 5201) return plain('iperf3', iperfSrv);
-    if (port === 21 && h.ftp) return plain('vsftpd', vsftpdSrv);
+    if (port === 21 && h.ftp) return plain('vsftpd', () => vsftpdSrv({ state, devId: respId, ip: dst, env, seed: seed + '/' + now() }));
     if (port === 22) return plain('sshd', () => opensshSrv({ id: `${d.id}/${ip}`, kind: 'internet' }, 'SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.13', seed + '/' + now()));
     return plain('unknown', silent);
   }
@@ -1275,7 +1423,7 @@ export function srvAt(state, respId, dst, port, env) {
   const domain = (d.mail && d.mail.domain) || '';
   switch (k) {
     case 'sshd': return plain('sshd', () => opensshSrv(d, `SSH-2.0-${VERS.ssh}`, seed + '/' + now(), { greetDt: sshFirst(state, d) }));
-    case 'vsftpd': return plain('vsftpd', vsftpdSrv);
+    case 'vsftpd': return plain('vsftpd', () => vsftpdSrv({ state, devId: respId, ip: dst, env, seed: seed + '/' + now() }));
     case 'telnetd': return plain('telnetd', telnetdSrv);
     case 'master': {
       const fq = host.includes('.') ? host : domain ? `${host}.${domain}` : host;

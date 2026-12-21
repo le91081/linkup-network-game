@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5) 其他服務的腳本；之後是 (f6)、(g)、收尾，再改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5c) mysql-info；之後是 (f5d) – (f5h)、(f6)、(g)、收尾，再改 169.254 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (f4d1)、(f4d2) 時查到的六項（第 64 階段的表最後六列，❓） |
+| 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的九項（第 64 階段的表最後九列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -57,7 +57,12 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f5) 其他服務的腳本 | 🔨 | ftp-anon / ftp-syst、smtp-commands、mysql-info、dns-nsid / dns-recursion、ntp-info、rtsp-methods、sip-methods、snmp-sysdescr 等（`rpcinfo` 已經在 (c3a3) 做好） | 中等 |
+| (f5c) mysql-info | ⬜ | mysqld 8.0.46 與容器的 8.0、8.4、9.x：Protocol、Version、Thread ID、Capabilities flags、Some Capabilities、Status、Salt、Auth Plugin Name；連不上的（Host is not allowed）照原始碼 | 小 |
+| (f5d) dns-nsid、dns-recursion | ⬜ | named（BIND 9.18）、dnsmasq、網際網路上的 DNS：EDNS 的 NSID、id.server 與 version.bind（CHAOS）；有沒有遞迴 | 小到中等 |
+| (f5e) ntp-info | ⬜ | chronyd、IOS 的 ntp master、網際網路上的 NTP：mode 3 的時間查詢與 mode 6 的 READVAR（各家答不答、回哪些變數）；也記到 clock-skew 用的 datetime_skew | 中等 |
+| (f5f) rtsp-methods | ⬜ | mediamtx（gortsplib）：OPTIONS 回的 Public | 小 |
+| (f5g) sip-methods | ⬜ | Asterisk（PJSIP）與網際網路的 SBC：OPTIONS 回的 Allow | 小 |
+| (f5h) snmp-sysdescr | ⬜ | IOS、net-snmp 的 snmpd、APC 的網路卡：用 public 社群問 sysDescr 與 sysUpTime；社群不對沒有回應 | 小 |
 | (f6) 主機腳本 | ⬜ | smb2-security-mode、smb2-time、smb-os-discovery、nbstat、clock-skew | 小到中等 |
 | (g) 其他選項 | ⬜ | `--iflist`、`-sN` / `-sF` / `-sX`、`--stats-every` | 小 |
 | 收尾 | ⬜ | `lsof` 與 `nmap` 的瀏覽器端測試；docs/features.md 與 docs/limits.md 的說明；docs/status.md 第 4 節的表格加上這兩項、docs/history.md 第 64 列補上；完整的測試、commit | 中等 |
@@ -67,6 +72,9 @@
 | 網際網路上的郵件伺服器的 STARTTLS | ❓ | 做 (f4d2) 時查到的：網際網路上的郵件主機的 EHLO 也列了 STARTTLS，但遊戲沒有給它們憑證，STARTTLS 現在回 `502 5.5.2 Error: command not recognized`。建議跟網際網路上的網站一樣給公開 CA 簽的憑證（名稱是 MX 的名稱），TLS 照 Postfix 的設定 | 小 |
 | IOS XE 的網頁沒有 X25519 | ❓ | 做 (f4d2) 時查到的：遊戲裡 IOS XE 網頁的 TLS 群組只有 secp256r1；nmap（OpenSSL 3.0）只送 X25519 的 key_share，真的會多一趟 HelloRetryRequest，遊戲的 nsock 交握現在沒有。要不要照 (f4d2a) 的作法一起改 | 小 |
 | Postfix 的 TLS 1.3 只送一張 NewSessionTicket | ❓ | 做 (f4d2) 時查到的：Postfix 的 tls_server.c 呼叫 `SSL_CTX_set_num_tickets(ctx, 1)`，TLS 1.3 交握之後只送一張 NewSessionTicket；遊戲的 465 與 STARTTLS 之後現在都送兩張（OpenSSL 的預設）。要不要照真的改 | 小 |
+| FortiSandbox 的 514 回的是 FTP 的歡迎訊息 | ❓ | 做 (f5) 時查到的：l214 的 FortiSandbox 在 514 埠（OFTP，FortiGate 送檔案來分析）的模型是開源的 oftpd（只給 anonymous 的 FTP 伺服器）的歡迎訊息 `220 Service ready for new user.`，`-sV` 認成 ftp、ftp-anon 與 ftp-syst 也會跑。Fortinet 的 OFTP 程式也叫 oftpd，但協定是自己的、走 TLS，看起來是把兩個搞混了。建議先查證真的 FortiSandbox 的 514 回什麼再改 | 小到中等 |
+| 終端機的 ftp 連的 vsftpd 有三處跟原始碼不一樣 | ❓ | 做 (f5a1)、(f5a2) 時查到的（engine/hostftp.js，主機的 ftp 用戶端連的 vsftpd）：一、登入之後 FEAT 列了 ` UTF8`；Debian / Ubuntu 的 0007-utf8 修補讓 UTF8 只有在 utf8_filesystem=YES 時才列，Ubuntu 預設的設定沒有開，真的 FEAT 是 EPRT、EPSV、MDTM、PASV、REST STREAM、SIZE、TVFS。二、EPSV 的回應是 `229 Entering Extended Passive Mode (\|\|\|埠\|).`，postlogin.c 寫的是 `(\|\|\|埠\|)` 後面沒有句點（PASV 的 227 才有）。三、被動模式的埠在 1024–65535 之間挑，tunables.c 的 pasv_min_port 預設是 5001，真的是 5001–65535。tnftp 不印這些，只有封包擷取與 ftp -d 看得到。建議三個都照原始碼改（nmap 的模型已經是照原始碼的） | 小 |
+| (f5) 的「等」還有哪些 | ❓ | 做 (f5) 時查到的：除了上面列的，default 類裡還有這些腳本在遊戲裡的伺服器對得上、現在選到了只印「還沒有做」的提示：ftp-bounce（21）、smtp-ntlm-info（25、465、587）、telnet-ntlm-info（23）、rdp-ntlm-info（xrdp 的 3389）、snmp-interfaces / snmp-netstat / snmp-processes / snmp-win32-services / snmp-win32-shares / snmp-win32-software / snmp-win32-users / snmp-hh3c-logins（161/udp）、nbns-interfaces（nmbd 的 137/udp）。要不要一起做（`nmap -sC` 就會跑到）？ | 中等 |
 
 ### 關卡
 

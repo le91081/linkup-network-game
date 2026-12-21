@@ -1053,8 +1053,8 @@ function* ftpReadReply(next) {
  * ftp.connect：comm.tryssl 先收歡迎訊息（recv_before），第一則回應先從收到的那一段一行一行拿（剩不到兩個位元組就改用 socket 的緩衝區，最後一個位元組丟掉）。
  * 連不上：ERROR_MESSAGES[early_resp]，tryssl 失敗的時候沒有 early_resp，一律 unspecified error
  */
-function* ftpConnect(A) {
-  const c = yield* A.tryssl('', { recvBefore: true });
+function* ftpConnect(A, o = {}) {
+  const c = yield* A.tryssl('', { ...o, recvBefore: true });
   if (!c.sd) return { sock: null, code: 'unspecified error' };
   const next = lineBuffer(A, c.sd), ret = c.early;
   let pos = 0, usebuf = false;
@@ -1077,8 +1077,8 @@ function* ftpConnect(A) {
 }
 
 // ── smtp.lua ──
-/** SMTP_CMD 的 success（sslcert 用到的兩個指令） */
-const SMTP_OK = { EHLO: [250], STARTTLS: [220] };
+/** SMTP_CMD 的 success（sslcert 與 smtp-commands 用到的指令） */
+const SMTP_OK = { EHLO: [250], STARTTLS: [220], HELP: [211, 214] };
 const SMTP_ERR = { EOF: 'connection closed', TIMEOUT: 'connection timeout', ERROR: 'failed to receive data' };
 /** smtp.get_domain：smtp.domain 參數，不然 host.targetname、host.name，都沒有是 nmap.scanme.org */
 const smtpDomain = (A, H) => { const a = A.arg('smtp.domain'); return a != null && a !== false ? String(a) : H.targetname || H.name || 'nmap.scanme.org'; };
@@ -3187,6 +3187,212 @@ const TLS_HELLO_SCRIPTS = {
 };
 Object.assign(SCRIPTS, TLS_HELLO_SCRIPTS);
 
+// ───────────────────────── FTP（ftp-anon、ftp-syst） ─────────────────────────
+/** ftp.lua 的 is_ssl：pcall(socket.get_ssl_certificate) 不出錯（不是 SSL 的 socket 是 luaL_argerror「not a SSL socket」） */
+const sslOn = (k) => !!(k && k.iod && k.iod.c && k.iod.c.tls);
+/** ftp.lua 的 should_try_ssl：4xx、5xx 的訊息提到 SSL、TLS 或 secur */
+const ftpWantsSsl = (code, msg) => typeof code === 'number' && code >= 400 && /[Ss][Ss][Ll]|[Tt][Ll][Ss]|[Ss][Ee][Cc][Uu][Rr]/.test(msg || '');
+/** ftp.lua 的 reconnect_ssl：AUTH TLS 回 234 才 reconnect_ssl */
+function* ftpReconnectSsl(A, k, next) {
+  sendOpen(A, k, 'AUTH TLS\r\n');
+  const r = yield* ftpReadReply(next);
+  if (r.code !== 234) return false;
+  return (yield* A.reconnectSsl(k)).ok;
+}
+/**
+ * ftp.auth：USER；331 再 PASS。回應要 SSL、這條連線還不是 SSL 的，AUTH TLS、reconnect_ssl 之後從 USER 重來（失敗三個值都是 nil）。
+ * 332（要 ACCT）：原始碼寫成 socket:send("ACCT %s\r\n"):format(…)，送出去之後拿 send 回的 true 去 :format，Lua 出錯。回 { ok, code, msg }
+ */
+function* ftpAuth(A, k, next, user, pass) {
+  let already = sslOn(k);
+  for (;;) {
+    sendOpen(A, k, `USER ${user}\r\n`);
+    let r = yield* ftpReadReply(next);
+    if (r.code === 331) { sendOpen(A, k, `PASS ${pass}\r\n`); r = yield* ftpReadReply(next); }
+    else if (!already && ftpWantsSsl(r.code, r.msg)) {
+      if (!(yield* ftpReconnectSsl(A, k, next))) return { ok: null, code: null, msg: null };
+      already = true;
+      continue;
+    }
+    if (r.code === 332) { sendOpen(A, k, 'ACCT %s\r\n'); throw luaErr('ftp.lua:201', 'attempt to index a boolean value'); }
+    if (typeof r.code === 'number' && r.code >= 200 && r.code < 300) return { ok: true, code: r.code, msg: r.msg };
+    if (!already && ftpWantsSsl(r.code, r.msg)) {
+      if (!(yield* ftpReconnectSsl(A, k, next))) return { ok: null, code: null, msg: null };
+      already = true;
+      continue;
+    }
+    return { ok: null, code: r.code, msg: r.msg };
+  }
+}
+/** ftp.close：送 QUIT 就關（不等回應） */
+function ftpClose(A, k) { sendOpen(A, k, 'QUIT\r\n'); A.close(k); }
+/** ipOps.compare_ip(a, "eq", b)（IPv4：一段一段當數字比） */
+const ip4Eq = (a, b) => { const x = a.split('.').map(Number), y = String(b).split('.').map(Number); return x.length === 4 && y.length === 4 && x.every((v, i) => v === y[i]); };
+/**
+ * ftp.pasv：目標是 IPv6 的先送 EPSV（不是 229、或解不出「(|||埠|)」就改 PASV），IPv4 送 PASV；227 裡的位址要是目標本身或 0.0.0.0。
+ * 接著用 nmap.new_socket() 連到那個埠（預設的逾時 30 秒）。回傳 { sock } 或 { sock: null, err }
+ */
+function* ftpPasv(A, H, k, next) {
+  let epsv = String(H.ip).includes(':');
+  for (;;) {
+    sendOpen(A, k, epsv ? 'EPSV\r\n' : 'PASV\r\n');
+    const r = yield* ftpReadReply(next);
+    let port;
+    if (epsv) {
+      if (typeof r.code !== 'number') return { sock: null, err: `EPSV failed: socket ${luaS(r.msg)}` };
+      if (r.code !== 229) { A.debug(2, `Falling back to PASV. EPSV: ${r.code} ${r.msg}`); epsv = false; continue; }
+      const m = /\(([\s\S])\1\1(\d+)\1\)/.exec(r.msg);
+      if (!m) { A.debug(2, `Can't parse EPSV response: ${r.msg}`); epsv = false; continue; }
+      port = +m[2];
+    } else {
+      if (typeof r.code !== 'number' || r.code >= 300) return { sock: null, err: `PASV failed: ${typeof r.code === 'number' ? r.code : 'socket'} ${luaS(r.msg)}` };
+      const m = /\((\d+,\d+,\d+,\d+),(\d+),(\d+)\)/.exec(r.msg);
+      if (!m) return { sock: null, err: `Can't parse PASV response: ${luaQ(r.msg)}` };
+      const ip = m[1].split(',').join('.');
+      if (!(ip4Eq(ip, H.ip) || ip4Eq(ip, '0.0.0.0'))) return { sock: null, err: `PASV IP ${ip} is not the same as ${H.ip}` };
+      port = +m[2] * 256 + +m[3];
+    }
+    const c = yield* A.sockTo(port);
+    return c.sock ? { sock: c.sock } : { sock: null, err: c.err };
+  }
+}
+/** match.pattern_limit("\r?\n", 2048)：找到換行回 Lua 的 [頭, 尾]（從 1 算、含尾），2048 個位元組內都沒有就切在第 2048 個 */
+const lineLimit = (buf) => { const m = /\r?\n/.exec(buf); return m ? [m.index + 1, m.index + m[0].length] : buf.length >= 2048 ? [2048, 2048] : null; };
+/**
+ * ftp-anon 的 list：PASV 連上資料連線，控制連線送 LIST（回應不讀），資料連線一行一行收到 EOF（空行也停），最多 max 行。
+ * 資料連線沒有關（垃圾回收才關）。回傳 { ok, listing } 或 { ok: false, err }
+ */
+function* ftpList(A, H, k, next, max) {
+  const p = yield* ftpPasv(A, H, k, next);
+  if (!p.sock) return { ok: false, err: p.err };
+  A.keep(p.sock);
+  sendOpen(A, k, 'LIST\r\n');
+  const listing = [];
+  while (max == null || listing.length < max) {
+    const x = yield* A.recvBuf(p.sock, lineLimit, false);
+    if ((!x.ok && x.err === 'EOF') || (x.ok && x.data === '')) break;
+    if (!x.ok) return { ok: false, err: x.err };
+    listing.push(x.data);
+  }
+  return { ok: true, listing };
+}
+/** ftp.connect 之後歡迎訊息的檢查（ftp-anon、ftp-syst 一樣）：連不上或不是 220 印除錯行；這時候 socket 沒有關（垃圾回收才關） */
+function* ftpOpen(A, o) {
+  const c = yield* ftpConnect(A, o);
+  if (!c.sock) { A.debug(1, `Couldn't connect: ${c.code}`); return null; }
+  if (typeof c.code === 'number' && c.code !== 220) { A.debug(1, `banner code ${c.code} ${luaQ(c.msg)}.`); A.keep(c.sock); return null; }
+  return c;
+}
+const FTP_RULE = (H, P) => pos([21, 990], ['ftp', 'ftps'])(H, P);
+const FTP_SCRIPTS = {
+  // ftp-anon：用 anonymous / IEUser@ 登入；成功再 PASV、LIST 列目錄（預設最多 20 行，-v 不限）
+  'ftp-anon': {
+    rule: (H, P) => FTP_RULE(H, P),
+    *action(A, H, P) {
+      let max = A.arg('ftp-anon.maxlist');
+      if (max == null) max = A.verbose === 0 ? 20 : null;
+      else {
+        max = tonum(max);
+        if (max == null) throw Object.assign(new Error('attempt to compare nil with number'), { stack: '/usr/bin/../share/nmap/scripts/ftp-anon.nse:89: attempt to compare nil with number\nstack traceback:\n\t[C]: in ?' });
+        if (max < 0) max = null;
+      }
+      const c = yield* ftpOpen(A, { requestTimeout: 8000 });
+      if (!c) return undefined;
+      const a = yield* ftpAuth(A, c.sock, c.next, 'anonymous', 'IEUser@');
+      if (!a.ok) {
+        A.keep(c.sock);
+        // 421（服務不能用）與 530（沒有登入）是常見的，不印
+        if (typeof a.code !== 'number') A.debug(1, `got socket error ${a.msg == null ? 'nil' : luaQ(a.msg)}.`);
+        else if (a.code !== 421 && a.code !== 530) { const s = `got code ${a.code} ${luaQ(a.msg)}.`; A.debug(1, s); return { str: s }; }
+        return undefined;
+      }
+      const result = [`Anonymous FTP login allowed (FTP code ${a.code})`];
+      if (max == null || max > 0) {
+        const l = yield* ftpList(A, H, c.sock, c.next, max);
+        ftpClose(A, c.sock);
+        if (!l.ok) result.push(`Can't get directory listing: ${luaS(l.err)}`);
+        else {
+          // 看權限的第 9 個字（其他人可以寫）：只是猜的
+          for (const item of l.listing) result.push(/^[d-][\s\S]{7}w/.test(item) ? item + ' [NSE: writeable]' : item);
+          if (max != null && l.listing.length === max) result.push(`Only ${l.listing.length} shown. Use --script-args ftp-anon.maxlist=-1 to see all.`);
+        }
+      } else A.keep(c.sock);
+      return { str: result.join('\n') };
+    },
+  },
+  // ftp-syst：SYST（要登入的先用 anonymous 試一次）與 STAT
+  'ftp-syst': {
+    rule: (H, P) => FTP_RULE(H, P),
+    *action(A, H, P) {
+      const c = yield* ftpOpen(A);
+      if (!c) return undefined;
+      const k = c.sock, next = c.next;
+      let authDone = false, syst = null;
+      do {
+        sendOpen(A, k, 'SYST\r\n');
+        const r = yield* ftpReadReply(next);
+        if (typeof r.code !== 'number') { A.debug(1, `SYST error: ${luaS(r.msg)}`); break; }
+        if (r.code === 215) { const s = r.msg.replace(/^UNIX Type: L8 */, ''); if (s !== '') syst = s; break; }
+        if (r.code < 300) { syst = `${r.code} ${r.msg}`; break; }
+        // 503（連上了還不接受 SYST）、521（要安全的登入）、x3x（跟登入有關的）：還沒試過就登入一次
+        if (!authDone && (r.code === 503 || r.code === 521 || Math.floor((r.code % 100) / 10) === 3)) {
+          const a = yield* ftpAuth(A, k, next, 'anonymous', 'IEUser@');
+          if (a.ok) authDone = true;
+        } else { A.debug(1, `SYST error: ${r.code} ${r.msg}`); break; }
+      } while (authDone);
+      sendOpen(A, k, 'STAT\r\n');
+      const out = new Map();
+      if (syst != null) out.set('SYST', syst);
+      const r = yield* ftpReadReply(next);
+      if (typeof r.code === 'number') {
+        if (r.code === 211) out.set('STAT', '\n' + r.msg);
+        else if (r.code < 300) out.set('STAT', `${r.code}\n${r.msg}`);
+      }
+      ftpClose(A, k);
+      return out.size ? { tab: out } : undefined;
+    },
+  },
+};
+Object.assign(SCRIPTS, FTP_SCRIPTS);
+
+// ───────────────────────── SMTP（smtp-commands） ─────────────────────────
+/** Lua 的 %s（空白、\t、\n、\v、\f、\r） */
+const LWS = '[\\t\\n\\v\\f\\r ]';
+/**
+ * smtp-commands 整理回應：拿掉 \r、頭尾的空白，每一行開頭的「250-」「250 」（照 %f[^\0\n]，字串開頭或 \n、\0 之後；後面連著的空白一起拿掉），
+ * EHLO 的換行換成「, 」，連續的空白變一個
+ */
+function smtpTidy(s, code, comma) {
+  let t = s.replace(/\r/g, '').replace(new RegExp(`^${LWS}*([\\s\\S]*?)${LWS}*$`), '$1').replace(new RegExp(`(?<=^|[\\0\\n])${code}[-\\t\\n\\v\\f\\r ]+`, 'g'), '');
+  if (comma) t = t.replace(/\n/g, ', ');
+  return t.replace(new RegExp(`${LWS}+`, 'g'), ' ');
+}
+const SMTP_SCRIPTS = {
+  // smtp-commands：EHLO 列的與 HELP 回的；EHLO 失敗的時候輸出就是錯誤訊息
+  'smtp-commands': {
+    rule: (H, P) => pos([25, 465, 587], ['smtp', 'smtps', 'submission'])(H, P),
+    *action(A, H, P) {
+      const a = A.arg('smtp-commands.domain');
+      const domain = a != null && a !== false ? String(a) : smtpDomain(A, H);
+      // smtp.connect（opts.ssl）：comm.tryssl，逾時 10 秒，連上先收一次
+      const c = yield* A.tryssl('', { timeout: 10000, recvBefore: true });
+      if (!c.sd) return { str: `Couldn't establish connection on port ${P.number}` };
+      const k = c.sd;
+      // smtp.ehlo：回的不是 250 就送 QUIT 關掉
+      let q = yield* smtpQuery(A, k, 'EHLO', domain);
+      if (q.ok) { q = smtpCheck(A, 'EHLO', q.data); if (!q.ok) smtpQuit(A, k); }
+      if (!q.ok) return { str: q.err };
+      const result = [smtpTidy(q.data, '250', true)];
+      // smtp.help：回的不是 211、214 一樣送 QUIT 關掉，結果只有 EHLO 那一段
+      let h = yield* smtpQuery(A, k, 'HELP');
+      if (h.ok) { h = smtpCheck(A, 'HELP', h.data); if (!h.ok) smtpQuit(A, k); }
+      if (h.ok) { result.push(smtpTidy(h.data, '214', false)); smtpQuit(A, k); }
+      return { str: result.join('\n ') };
+    },
+  },
+};
+Object.assign(SCRIPTS, SMTP_SCRIPTS);
+
 // ───────────────────────── Microsoft 的 HTTPS 服務（ip-https-discover、sstp-discover） ─────────────────────────
 /** oops.lua 的 Oops 物件變成字串：-d 印整串（最上面的先），只有 -v 印最上面那一個，不然是空的 */
 const oopsStr = (A, chain) => (A.debugging > 0 ? `The script encountered an error:\n- ${chain.join(':\n- ')}` : A.verbose > 0 ? `The script encountered an error: ${chain[0]}` : '');
@@ -3262,7 +3468,7 @@ const MISSING_PORT = {
   'dns-nsid': (H, P) => pos([53], ['domain'], ['tcp', 'udp'])(H, P) && !(P.protocol === 'tcp' && /^open/.test(pstate(H, P.number, 'udp') || '')),
   'dns-recursion': pnum([53], ['udp']), 'dns-service-discovery': pnum([5353], ['udp']), 'epmd-info': pos([4369], ['epmd']), finger: pos([79], ['finger']),
   'freelancer-info': vpos([2302], ['freelancer'], ['udp']),
-  'ftp-anon': pos([21, 990], ['ftp', 'ftps']), 'ftp-bounce': pos([21, 990], ['ftp', 'ftps']), 'ftp-syst': pos([21, 990], ['ftp', 'ftps']),
+  'ftp-bounce': pos([21, 990], ['ftp', 'ftps']),
   'ganglia-info': pos([8649, 8651], ['ganglia']), 'giop-info': pos([2809, 1050, 1049], ['giop'], ['tcp'], ['open']), 'gopher-ls': pos([70], ['gopher']),
   'hddtemp-info': pos([7634], ['hddtemp']),
   'imap-capabilities': pos([143, 993], ['imap', 'imaps']), 'imap-ntlm-info': pos([143, 993], ['imap', 'imaps']),
@@ -3279,7 +3485,7 @@ const MISSING_PORT = {
   'quake3-info': vpos(range(27960, 27970), ['quake3'], ['udp']), 'quake3-master-getservers': pos([20110, 20510, 27950, 30710], ['quake3-master'], ['udp']),
   'rdp-ntlm-info': pos([3389], ['ms-wbt-server']), 'rmi-dumpregistry': pos([1098, 1099, 1090, 8901, 8902, 8903], ['java-rmi', 'rmiregistry']),
   'rtsp-methods': pos([554], ['rtsp'], ['tcp'], ['open']), servicetags: pnum([6481], ['udp']), 'sip-methods': pos([5060], ['sip'], ['tcp', 'udp']),
-  'smtp-commands': pos([25, 465, 587], ['smtp', 'smtps', 'submission']), 'smtp-ntlm-info': pos([25, 465, 587], ['smtp', 'smtps', 'submission']),
+  'smtp-ntlm-info': pos([25, 465, 587], ['smtp', 'smtps', 'submission']),
   'snmp-hh3c-logins': SNMP, 'snmp-interfaces': SNMP, 'snmp-netstat': SNMP, 'snmp-processes': SNMP, 'snmp-sysdescr': SNMP,
   'snmp-win32-services': SNMP, 'snmp-win32-shares': SNMP, 'snmp-win32-software': SNMP, 'snmp-win32-users': SNMP,
   'socks-auth-info': pos([1080, 9050], ['socks', 'socks5', 'tor-socks']), 'socks-open-proxy': pos([1080, 9050], ['socks', 'socks4', 'socks5', 'tor-socks']),
@@ -3584,14 +3790,15 @@ export function* nseScan(S) {
     const H = th.host, P = th.port;
     const connectTmo = () => Math.min(8000, Math.max(1000, H.toSec * (8000 + 6000) / 7)); // stdnse.get_timeout(host)
     const reqTmo = () => 6000 + connectTmo();
-    // comm.opencon：逾時照 get_timeouts（opts.timeout，不然 stdnse.get_timeout；等回應再加 6 秒或 opts.timeout）；有資料就送出、收一次
+    // comm.opencon：逾時照 get_timeouts（連線是 opts.connect_timeout 或 opts.timeout，不然 stdnse.get_timeout；等回應是 opts.request_timeout、
+    // opts.timeout 或 6 秒，再加上連線的逾時）；有資料就送出、收一次
     // （opts.lines / bytes 只用在 recv_before）。失敗的時候 err 是 oops 的錯誤堆疊（最上面的在前）
     function* opencon(data, proto, o = {}) {
       const k = newSock(H, P);
-      const ct = o.timeout ?? connectTmo();
+      const ct = o.connectTimeout ?? o.timeout ?? connectTmo();
       const r = yield { op: 'connect', sock: k, ssl: proto === 'ssl', tmo: ct };
       if (!r.ok) return { sd: null, err: ['Failed to connect', 'Could not connect', r.err] };
-      k.tmo = (o.timeout ?? 6000) + ct;
+      k.tmo = (o.requestTimeout ?? o.timeout ?? 6000) + ct;
       // opts.recv_before：連上先收一次（opts.lines 用 receive_lines、opts.bytes 用 receive_bytes），early_resp；
       // 失敗了還是照樣送 data、再收一次（status 被後面的蓋掉）
       let ok = true, early = null, response = null, err = null;
@@ -4040,6 +4247,13 @@ export function* nseScan(S) {
       peerCert: (k) => { const t = k && k.iod && k.iod.c && k.iod.c.tls; return t && t.chain && t.chain[0] ? certInfo(t.chain[0]) : null; },
       // os.time()
       unixNow: () => S.epoch(now),
+      // nmap.new_socket() 連到同一台主機的另一個 TCP 埠（ftp.pasv 的資料連線）：失敗回 nsock 的狀態
+      *sockTo(port, tmo = 30000) {
+        const k = newSock(H, { number: port, protocol: 'tcp' });
+        k.tmo = tmo;
+        const r = yield { op: 'connect', sock: k, ssl: false, tmo };
+        return r.ok ? { sock: k, err: null } : { sock: null, err: r.err };
+      },
       // nmap.new_socket() 與 connect（預設 30 秒）：失敗是 null
       *sock(tmo = 30000) {
         const k = newSock(H, P);
@@ -4064,11 +4278,13 @@ export function* nseScan(S) {
         const x = yield { op: 'recv', sock: k, min: n };
         return x;
       },
-      // socket:receive_buf(函式, true)：函式說到哪裡結束；後面多的留在這個 socket 的緩衝區
-      *recvBuf(k, fn) {
+      // socket:receive_buf(函式, keep)：函式說到哪裡結束（數字：結束的位置，含分隔；[頭, 尾]：Lua 的 find 回的，keep 是 false 就不含分隔）；
+      // 後面多的留在這個 socket 的緩衝區
+      *recvBuf(k, fn, keep = true) {
         k.rest ||= '';
         for (;;) {
           const e = fn(k.rest);
+          if (Array.isArray(e)) { const d = keep ? k.rest.slice(0, e[1]) : k.rest.slice(0, e[0] - 1); k.rest = k.rest.slice(e[1]); return { ok: true, data: d }; }
           if (e != null) { const d = k.rest.slice(0, e); k.rest = k.rest.slice(e); return { ok: true, data: d }; }
           const x = yield { op: 'recv', sock: k };
           if (!x.ok) return { ok: false, err: x.err };

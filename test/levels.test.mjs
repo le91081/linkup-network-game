@@ -18883,5 +18883,156 @@ console.log('\n用 STARTTLS 的腳本（ui/nmap-nse.js）：ssl-date、tls-alpn�
   const xm = await run('l147', 'amy', '--script ssl-date -p 25 -oX /tmp/x.xml 172.16.1.25');
   ok(/<script id="ssl-date" output="TLS randomness does not represent time"><\/script><\/port>/.test(xm.file || ''), '-oX：<script id="ssl-date" output="TLS randomness does not represent time">，沒有 elem');
 }
+console.log('\nFTP 與 SMTP 的腳本（ui/nmap-nse.js 的 ftp-anon、ftp-syst、smtp-commands；ui/nmap-srv.js 的 vsftpd 3.0.5：登入前、anonymous 登入之後、被動模式的資料連線）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { srvAt, srvReset } = await import('../src/ui/nmap-srv.js');
+  const { PUB_FTP } = await import('../src/engine/pubftp.js');
+  const IP = (await import('../src/engine/ip.js')).parseIp;
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const run = async (lv, from, line) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: (p, lines, append) => { out.file = (append ? out.file || '' : '') + lines.join('\n'); return ''; },
+    });
+    out.code = code; out.s = s;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const idx = (out, re, from = 0) => out.findIndex((l, i) => i >= from && re.test(l));
+  const after = (out, re) => { const i = idx(out, re), r = []; for (let j = i + 1; i >= 0 && j < out.length && out[j].startsWith('|'); j++) r.push(out[j]); return r; };
+  const PUB = PUB_FTP.ip;
+  const LISTING = ['| -rw-r--r--    1 ftp      ftp           587 Mar 18  2025 README', '| drwxr-xr-x    3 ftp      ftp          4096 Nov 02  2024 pub', '|_drwx-wx-wx    2 ftp      ftp          4096 Jun 20  2023 upload [NSE: writeable]'];
+  const STAT = (n) => ['| ftp-syst: ', '|   STAT: ', '| FTP server status:', '|      Connected to ::ffff:203.0.113.25', '|      Logged in as ftp', '|      TYPE: ASCII', '|      No session bandwidth limit',
+    '|      Session timeout in seconds is 300', '|      Control connection is plain text', '|      Data connections will be plain text', `|      At session startup, client count was ${n}`, '|      vsFTPd 3.0.5 - secure, fast, stable', '|_End of status'];
+
+  // 公開的 FTP 伺服器（anonymous_enable=YES）：兩個腳本一起跑
+  const both = await run('l04', 'pc-1', `-Pn -p 21 --script ftp-anon,ftp-syst ${PUB}`);
+  const iA = idx(both, /^\| ftp-anon: /), iS = idx(both, /^\| ftp-syst: $/);
+  ok(both[iA] === '| ftp-anon: Anonymous FTP login allowed (FTP code 230)' && both.slice(iA + 1, iA + 4).join('\n') === LISTING.join('\n') && iS >= 0 && both.slice(iS, iS + 13).join('\n') === STAT(2).join('\n') && !has(both, /^H:ftp/),
+    'ftp.example.org：ftp-anon 用 anonymous 登入成功（230），PASV 之後列出 / 的三項（hide_ids：擁有者是 ftp，/upload 是 drwx-wx-wx 標成 writeable）；ftp-syst 的 SYST 是 UNIX Type: L8（拿掉之後是空的，不印），STAT 是 vsftpd 的狀態（::ffff: 的位址、Logged in as ftp、兩個腳本同時連著所以 client count 是 2）');
+  const one = await run('l04', 'pc-1', `-Pn -p 21 --script ftp-syst ${PUB}`);
+  ok(has(one, /^\|      At session startup, client count was 1$/) && !has(one, /client count was 2/), 'ftp-syst 自己一個連：client count was 1（standalone.c 在 accept 的時候算，含這一條）');
+  const m2 = await run('l04', 'pc-1', `-Pn -p 21 --script ftp-anon --script-args ftp-anon.maxlist=2 ${PUB}`), m0 = await run('l04', 'pc-1', `-Pn -p 21 --script ftp-anon --script-args ftp-anon.maxlist=0 ${PUB}`);
+  const mx = await run('l04', 'pc-1', `-Pn -p 21 --script ftp-anon --script-args ftp-anon.maxlist=abc ${PUB}`);
+  ok(after(m2, /^\| ftp-anon: /).join('\n') === [LISTING[0], LISTING[1], '|_Only 2 shown. Use --script-args ftp-anon.maxlist=-1 to see all.'].join('\n')
+    && has(m0, /^\|_ftp-anon: Anonymous FTP login allowed \(FTP code 230\)$/) && has(mx, /^\|_ftp-anon: ERROR: Script execution failed \(use -d to debug\)$/),
+    'ftp-anon.maxlist：2 只列兩行再加「Only 2 shown」；0 不列目錄；不是數字的話原始碼拿 nil 去比大小，腳本出錯');
+  // 被動模式的資料連線：227 寫的是伺服器自己的位址，埠在 5001–65535；nmap 另外開一條 TCP 連過去，LIST 之後收到目錄
+  const tr = await run('l04', 'pc-1', `-Pn -p 21 --script ftp-anon --script-trace ${PUB}`);
+  const i227 = idx(tr, /< 93\.184\.215\.21:21 \| 227 Entering Passive Mode \(93,184,215,21,\d+,\d+\)\.\r?$/), m227 = i227 >= 0 && /\((?:\d+,){4}(\d+),(\d+)\)/.exec(tr[i227]), dport = m227 ? +m227[1] * 256 + +m227[2] : 0;
+  const iC = idx(tr, new RegExp(`> 93\\.184\\.215\\.21:${dport} \\| CONNECT$`), i227), iL = idx(tr, /> 93\.184\.215\.21:21 \| 00000000: 4c 49 53 54 0d 0a/, iC), iD = idx(tr, new RegExp(`< 93\\.184\\.215\\.21:${dport} \\| -rw-r--r-- `), iL);
+  const inetId = Object.values(tr.s.devices).find((d) => d.kind === 'internet').id;
+  ok(dport >= 5001 && dport <= 65535 && iC > i227 && iL > iC && iD > iL && !has(tr, /EPSV/) && !((tr.s.dyn.listen || {})[inetId] || []).some((x) => x.port === dport),
+    'ftp.pasv：IPv4 送 PASV，227 的位址是目標本身，埠在 5001–65535（pasv_min_port 的預設）；先連資料連線再送 LIST，目錄從資料連線來；結束之後伺服器不再聽那個埠');
+
+  // 區網的 Ubuntu（anonymous_enable=NO）：anonymous 只是一個不存在的本機帳號
+  const lan = await run('l143', 'pc1', '-Pn -p 21 --script ftp-anon,ftp-syst --script-trace 10.10.99.30');
+  const T = (re, from = 0) => idx(lan, re, from), P = ((/TCP [\d.]+:(\d+) > 10\.10\.99\.30:21 \| 00000000: 53 59 53 54 0d 0a/.exec(lan.find((l) => / > 10\.10\.99\.30:21 \| 00000000: 53 59 53 54 0d 0a/.test(l)) || '') || [])[1]) || 'x';
+  const s1 = T(new RegExp(`${P} > 10\\.10\\.99\\.30:21 \\| 00000000: 53 59 53 54 0d 0a`)), s2 = T(new RegExp(`${P} < 10\\.10\\.99\\.30:21 \\| 00000000: 35 33 30 20 50 6c 65 61 73 65`), s1);
+  const s3 = T(new RegExp(`${P} > 10\\.10\\.99\\.30:21 \\| 00000000: 55 53 45 52 20 61 6e 6f 6e`), s2), s4 = T(new RegExp(`${P} < 10\\.10\\.99\\.30:21 \\| 00000000: 33 33 31 20`), s3);
+  const s5 = T(new RegExp(`${P} < 10\\.10\\.99\\.30:21 \\| 00000000: 35 33 30 20 4c 6f 67 69 6e 20 69 6e 63 6f 72 72`), s4), s6 = T(new RegExp(`${P} > 10\\.10\\.99\\.30:21 \\| 00000000: 53 54 41 54 0d 0a`), s5);
+  const s7 = T(new RegExp(`${P} < 10\\.10\\.99\\.30:21 \\| 00000000: 35 33 30 20 50 6c 65 61 73 65`), s6), s8 = T(new RegExp(`${P} > 10\\.10\\.99\\.30:21 \\| 00000000: 51 55 49 54 0d 0a`), s7);
+  ok([s1, s2, s3, s4, s5, s6, s7, s8].every((x, i, a) => x >= 0 && (i === 0 || x > a[i - 1])) && !has(lan, /^\| ?ftp-|^\|_ftp-/) && +((/scanned in (\d+\.\d+) seconds/.exec(lan.find((l) => /^Nmap done/.test(l)) || '') || [])[1] || 0) >= 1,
+    'Ubuntu 的 vsftpd：ftp-syst 的 SYST 回 530（登入前不認），用 anonymous 登入一次 → 331 → 等 1 秒才 530 Login incorrect.，STAT 也是 530，QUIT；ftp-anon 拿到 530 不印；兩個腳本都沒有輸出');
+
+  // 伺服器模型直接說話（srvAt）
+  srvReset();
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const s143 = lv('l143'), s04 = lv('l04'), inet04 = Object.values(s04.devices).find((d) => d.kind === 'internet').id;
+  const env = (src) => ({ now: () => NOW, src: IP(src), local: null });
+  const talk = (sess) => {
+    let t = 0;
+    const greet = (sess.open(0) || []).map((e) => e.d).join('');
+    const say = (line) => { t += 2; const evs = sess.data(line + '\r\n', t) || []; return { text: evs.map((e) => e.d || '').join(''), close: evs.some((e) => e.close), dt: evs.reduce((a, e) => a + (e.dt || 0), 0), evs }; };
+    return { greet, say };
+  };
+  const lanSrv = () => talk(srvAt(s143, 'srv', IP('10.10.99.30'), 21, env('10.10.10.21')).raw());
+  const a = lanSrv();
+  const r = ['SYST', 'HELP', 'STAT', 'AUTH TLS', 'PASV', '', 'FEAT', 'OPTS UTF8 ON', 'OPTS MLST type;', 'PASS x'].map((l) => a.say(l));
+  ok(a.greet === '220 (vsFTPd 3.0.5)\r\n' && r.slice(0, 5).every((x) => x.text === '530 Please login with USER and PASS.\r\n' && !x.close) && r[5].text === '' && !r[5].evs.length
+    && r[6].text === '211-Features:\r\n EPRT\r\n EPSV\r\n MDTM\r\n PASV\r\n REST STREAM\r\n SIZE\r\n TVFS\r\n211 End\r\n' && r[7].text === '200 Always in UTF8 mode.\r\n' && r[8].text === '501 Option not understood.\r\n'
+    && r[9].text === '503 Login with USER first.\r\n',
+    '登入前：SYST、HELP、STAT、AUTH TLS（ssl_enable=NO）、PASV 都是 530；空行不回；FEAT 沒有 UTF8；OPTS UTF8 ON 是 200、別的 501；還沒 USER 就 PASS 是 503');
+  const e10 = [], b = lanSrv();
+  for (let i = 0; i < 11; i++) e10.push(b.say('NOOP'));
+  ok(e10.slice(0, 10).every((x) => x.text === '530 Please login with USER and PASS.\r\n' && !x.close) && e10[10].text === '500 Too many errors.\r\n' && e10[10].close,
+    '登入前錯了 10 次都還是 530，第 11 次只回 500 Too many errors. 就關掉（prelogin_errors > 10）');
+  const h = lanSrv(), g = h.say('GET / HTTP/1.0'), w = lanSrv(), w1 = w.say('USER anonymous'), w2 = w.say('PASS IEUser@'), w3 = w.say('USER anonymous'), w4 = w.say('PASS a'), w5 = w.say('USER anonymous'), w6 = w.say('PASS b');
+  ok(g.text === '500 HTTP protocol commands not allowed.\r\n' && g.close && w1.text === '331 Please specify the password.\r\n' && w2.text === '530 Login incorrect.\r\n' && w2.dt >= 1 && !w2.close
+    && w4.text === '530 Login incorrect.\r\n' && !w4.close && w6.text === '530 Login incorrect.\r\n' && w6.close && w6.dt >= 1 && w3.text === w1.text && w5.text === w1.text,
+    'GET 這類 HTTP 的指令：500 HTTP protocol commands not allowed. 關掉；anonymous 當本機的帳號，331 之後等 1 秒才 530 Login incorrect.，第 3 次回完就關（max_login_fails=3）');
+  const acct = (s143.devices.srv.ftpUsers || [])[0], lg = lanSrv();
+  const l1 = acct ? lg.say(`USER ${acct.user}`) : null, l2 = acct ? lg.say(`PASS ${acct.pass}`) : null, l3 = acct ? lg.say('PWD') : null;
+  ok(!acct || (l1.text === '331 Please specify the password.\r\n' && l2.text === '230 Login successful.\r\n' && l2.dt < 1 && l3.text === `257 "/home/${acct.user}" is the current directory\r\n`),
+    '伺服器「檔案」分頁的 FTP 帳號登得進去（230，不等），PWD 是 /home/<帳號>');
+  // 公開的伺服器：只收 anonymous；登入之後的指令
+  const pub = () => talk(srvAt(s04, inet04, IP(PUB), 21, env('203.0.113.25')).raw());
+  const p = pub(), q = ['USER bob', 'PASS x', 'USER FTP', 'PASS me@', 'SYST', 'PWD', 'TYPE I', 'TYPE X', 'NOOP', 'LIST', 'EPSV 3', 'EPSV ALL', 'XYZZY', 'USER anonymous', 'PASS again', 'HELP'].map((l) => p.say(l));
+  ok(q[0].text === '530 This FTP server is anonymous only.\r\n' && !q[0].close && q[1].text === '503 Login with USER first.\r\n' && q[2].text === '331 Please specify the password.\r\n' && q[3].text === '230 Login successful.\r\n'
+    && q[4].text === '215 UNIX Type: L8\r\n' && q[5].text === '257 "/" is the current directory\r\n' && q[6].text === '200 Switching to Binary mode.\r\n' && q[7].text === '500 Unrecognised TYPE command.\r\n'
+    && q[8].text === '200 NOOP ok.\r\n' && q[9].text === '425 Use PORT or PASV first.\r\n' && q[10].text === '522 Bad network protocol.\r\n' && q[11].text === '200 EPSV ALL ok.\r\n' && q[12].text === '500 Unknown command.\r\n'
+    && q[13].text === "530 Can't change to another user.\r\n" && q[14].text === '230 Already logged in.\r\n' && q[15].text.startsWith('214-The following commands are recognized.\r\n') && q[15].text.endsWith('214 Help OK.\r\n'),
+    '公開的伺服器：別的帳號 USER 就 530（不關、帳號清掉，PASS 是 503）；FTP（大小寫都可以）登入 230；登入之後 SYST、PWD（chroot 的 /）、TYPE、NOOP、沒 PASV 的 LIST 是 425、EPSV 的參數、不認得的 500、HELP');
+  // 被動模式：EPSV 沒有句點；資料連線先連上，LIST 才送目錄（150 → 資料 → 關 → 226）
+  const ps = srvAt(s04, inet04, IP(PUB), 21, env('203.0.113.25')).raw(), pt = talk(ps);
+  let pushed = [];
+  ps.attach((evs) => { pushed = pushed.concat(evs); });
+  pt.say('USER anonymous'); pt.say('PASS x');
+  const ep = pt.say('EPSV'), port = +((/\(\|\|\|(\d+)\|\)\r\n$/.exec(ep.text) || [])[1] || 0);
+  const listening = () => ((s04.dyn.listen || {})[inet04] || []).some((x) => x.port === port);
+  const was = listening(), dm = srvAt(s04, inet04, IP(PUB), port, env('203.0.113.25')), ds = dm && dm.raw();
+  let data = [];
+  if (ds) { ds.attach((evs) => { data = data.concat(evs); }); ds.open(5); }
+  const li = pt.say('LIST');
+  ok(/^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)\r\n$/.test(ep.text) && port >= 5001 && was && dm && dm.key === 'vsftpd-data'
+    && li.evs.length === 2 && li.evs[0].d === '150 Here comes the directory listing.\r\n' && li.evs[1].d === '226 Directory send OK.\r\n'
+    && data.length === 2 && data[0].d === LISTING.map((l) => l.replace(/^\|[_ ]/, '').replace(' [NSE: writeable]', '') + '\r\n').join('') && data[1].close === 'fin' && !listening(),
+    'EPSV：229 (|||埠|)（後面沒有句點），伺服器開始聽那個埠；資料連線連上之後 LIST：控制連線 150、226，資料連線送三行（CRLF）就關；用掉的埠不再聽');
+  // LIST 的時候資料連線還沒來：等 60 秒；在那之前連來就照樣送（150、226 從控制連線推出去）
+  const ws = srvAt(s04, inet04, IP(PUB), 21, env('203.0.113.25')).raw(), wt = talk(ws);
+  let wpush = [];
+  ws.attach((evs) => { wpush = wpush.concat(evs); });
+  wt.say('USER anonymous'); wt.say('PASS x');
+  const wp = wt.say('PASV'), wport = (() => { const m = /,(\d+),(\d+)\)\.\r\n$/.exec(wp.text); return m ? +m[1] * 256 + +m[2] : 0; })();
+  const wl = wt.say('LIST'), timeout = wl.evs[0];
+  const wd = srvAt(s04, inet04, IP(PUB), wport, env('203.0.113.25')).raw();
+  wd.attach(() => {}); wd.open(30);
+  ok(/^227 Entering Passive Mode \(93,184,215,21,\d+,\d+\)\.\r\n$/.test(wp.text) && wl.evs.length === 1 && timeout.dt === 60 && timeout.d === '425 Failed to establish connection.\r\n' && typeof timeout.when === 'function'
+    && wpush.map((e) => e.d).join('') === '150 Here comes the directory listing.\r\n226 Directory send OK.\r\n' && timeout.when() === false,
+    'PASV（227 寫伺服器自己的位址，後面有句點）；LIST 的時候資料連線還沒連來：排一個 60 秒後的 425，資料連線在那之前連上就照樣送、425 不送了');
+  // 資料連線不是從控制連線那個位址來的：Security: Bad IP connecting.
+  const bs = srvAt(s04, inet04, IP(PUB), 21, env('203.0.113.25')).raw(), bt = talk(bs);
+  bs.attach(() => {});
+  bt.say('USER anonymous'); bt.say('PASS x');
+  const bp = +((/\(\|\|\|(\d+)\|\)/.exec(bt.say('EPSV').text) || [])[1] || 0), bd = srvAt(s04, inet04, IP(PUB), bp, env('198.51.100.7')).raw();
+  let bdata = [];
+  bd.attach((evs) => { bdata = bdata.concat(evs); }); bd.open(5);
+  const bl = bt.say('LIST');
+  ok(bl.text === '425 Security: Bad IP connecting.\r\n' && bdata.length === 1 && bdata[0].close === 'fin', '資料連線從別的位址連來（pasv_promiscuous=NO）：425 Security: Bad IP connecting.，那條連線直接關掉');
+  srvReset();
+
+  // smtp-commands：Postfix 的 EHLO 整理成一行；HELP 是 502（Postfix 不認得），只有 EHLO 那一段
+  const sm = await run('l147', 'amy', '-Pn -d3 -p 25,587 --script smtp-commands 172.16.1.25');
+  const LINE = '|_smtp-commands: mx.corp.com.tw, PIPELINING, SIZE 10240000, VRFY, ETRN, STARTTLS, ENHANCEDSTATUSCODES, 8BITMIME, DSN, SMTPUTF8, CHUNKING';
+  ok(sm[idx(sm, /^25\/tcp +open/) + 1] === LINE && sm[idx(sm, /^587\/tcp +open/) + 1] === LINE && has(sm, /^NSE: \[smtp-commands M:[0-9a-f]+ 172\.16\.1\.25:25\] SMTP: check_smtp_reply failed: HELP 502 5\.5\.2 Error: command not recognized\r?$/)
+    && has(sm, /^NSE: \[smtp-commands M:[0-9a-f]+ 172\.16\.1\.25:25\] SMTP: sending 'QUIT'\.$/) && !has(sm, /^H:smtp/),
+    'smtp-commands：EHLO 的回應拿掉 250-、換行變「, 」；HELP 回 502 不是 211 / 214，送 QUIT，結果只有 EHLO 那一段');
+  const sd = await run('l147', 'amy', '-Pn -p 25 --script smtp-commands --script-args smtp-commands.domain=probe.example --script-trace 172.16.1.25');
+  ok(has(sd, /> 172\.16\.1\.25:25 \| 00000000: 45 48 4c 4f 20 70 72 6f 62 65 2e 65 78 61 6d 70 EHLO probe.examp/), 'smtp-commands.domain：EHLO 送的是參數給的名稱');
+  const sp = await run('l147', 'amy', '-Pn -p 25 --script smtp-commands 198.51.100.25');
+  ok(sp[idx(sp, /^25\/tcp +open/) + 1] === '|_smtp-commands: mx.partner.com, PIPELINING, SIZE 10240000, VRFY, ETRN, STARTTLS, ENHANCEDSTATUSCODES, 8BITMIME, DSN, SMTPUTF8, CHUNKING', '網際網路上的郵件主機（mx.partner.com，一樣是 Postfix）：smtp-commands 列的是它自己的名稱');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

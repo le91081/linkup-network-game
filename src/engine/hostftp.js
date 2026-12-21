@@ -63,12 +63,13 @@ const ANON = /^(anonymous|ftp)$/i;
 
 // ───────────────────────── 暫時在聽的埠 ─────────────────────────
 
-function listenAdd(state, devId, port, secs) {
-  const now = state.clock || 0, all = (state.dyn.listen ||= {});
+/** 暫時開一個埠 secs 秒（now：從什麼時候算，預設是模擬時鐘；nmap 的 vsftpd 模型給它自己的時間） */
+export function listenAdd(state, devId, port, secs, now = state.clock || 0) {
+  const all = (state.dyn.listen ||= {});
   all[devId] = (all[devId] || []).filter((x) => x.until > now && x.port !== port);
   all[devId].push({ port, until: now + secs });
 }
-function listenDrop(state, devId, port) {
+export function listenDrop(state, devId, port) {
   const all = state.dyn.listen;
   if (!all || !all[devId]) return;
   all[devId] = all[devId].filter((x) => x.port !== port);
@@ -187,6 +188,20 @@ export function ftpPass(state, conn, pass) {
   if (++conn.fails >= FTP_MAX_FAILS) { closeFlow(state, conn.cid, { ...ends(conn), peerFirst: true, back: conn.back }); conn.dead = 'closed'; }
   return { ok: false, lines: [rsp], res: s.res, delay: 1, ...(conn.dead ? { closed: true } : {}),
     reason: srv.files && isFtp(srv) ? `${ANON.test(who) ? `${srv.name} 的 vsftpd 沒有開放 anonymous 登入（Ubuntu 的預設 anonymous_enable=NO）：${who} 在這裡只是一個不存在的帳號，要用 ${srv.name} 的「檔案」分頁裡的 FTP 帳號` : `${srv.name} 沒有 ${who} 這個 FTP 帳號，或密碼不對（帳號和密碼在 ${srv.name} 的「檔案」分頁）`}${conn.dead ? `；失敗 ${FTP_MAX_FAILS} 次，伺服器把連線關了` : ''}` : `${srv.name} 的 TCP 21 有開，但它不是放檔案的伺服器，沒有可以登入的帳號` };
+}
+/**
+ * nmap 的 vsftpd 模型（ui/nmap-srv.js）用：連到 devId 的 ip 的那台 FTP 伺服器，規則跟 ftpUser / ftpPass / LIST 一樣。
+ * { pub（公開的伺服器：local_enable=NO、anonymous_enable=YES）, anon(帳號)（anonymous 或 ftp）, login(帳號, 密碼), list(who, 路徑) → LIST 的每一行，列不出來的目錄是 null }
+ * who = { anon, user }：登入的是誰（anonymous 在 /，本機的帳號在 /home/<帳號>）
+ */
+export function ftpServerAt(state, devId, ip) {
+  const srv = srvOf(state, { to: devId, ip });
+  return {
+    pub: isPub(srv),
+    anon: (u) => ANON.test(u),
+    login: (u, p) => isFtp(srv) && !!srv.files && (srv.ftpUsers || []).some((x) => x.user === u && x.pass === p),
+    list: (who, path) => { const r = listRows(state, { to: devId, ip, anon: !!who.anon, user: who.user || '', cwd: '' }, path, false, false); return r && r.map((x) => x.line); },
+  };
 }
 /** 登入之後 tnftp 自己問的兩件事：SYST（是 UNIX 就改用 binary）與 FEAT（伺服器會哪些擴充指令；不印出來） */
 export function ftpPost(state, conn) {
