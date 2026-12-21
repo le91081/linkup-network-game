@@ -19599,5 +19599,135 @@ console.log('\nsmb2-security-mode、smb2-time（ui/nmap-nse.js 的 smb.lua、smb
     && u32(none, 12) === 0xc00000bb && none.length === 4 + 64 + 9 && u16(none, 68) === 9 && u32(noctx, 12) === 0xc000000d && u32(zero, 12) === 0xc000000d,
     'smbd：方言照伺服器的順序挑（只有 2.0.2 就是 2.0.2：沒有 LEASING、LARGE_MTU，沒有 context）；MULTI_CHANNEL、ENCRYPTION 要用戶端也有；對不上是 NOT_SUPPORTED，3.1.1 沒有 PREAUTH 或沒有方言是 INVALID_PARAMETER');
 }
+console.log('\nsmb-os-discovery（ui/nmap-nse.js 的 smb.lua：get_os 的 start_ex、negotiate_v1、smb_send、smb_read；Samba 4.19 沒有 SMB1）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line) => {
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const C = String.fromCharCode, le16 = (n) => C(n & 255, (n >> 8) & 255);
+  const hexOf = (out) => out.join('\n');
+  const ERR9 = 'SMB: ERROR: Server returned less data than it was supposed to (one or more fields are missing); aborting [9]';
+
+  const s17 = lv('l17');
+  const a = await run(s17, 'pc-1', '-Pn -p445 --script smb-os-discovery 192.168.1.10');
+  const b = await run(s17, 'pc-1', '-Pn -n -p445 -d --script smb-os-discovery --script-trace 192.168.1.10');
+  const c = await run(s17, 'pc-1', '-Pn -n -p445 --script smb-os-discovery --script-args smbsign=disable --script-trace 192.168.1.10');
+  const i = b.indexOf('| smb-os-discovery: ');
+  ok(!has(a, /smb-os-discovery|Host script results/) && i > 0 && b[i + 1] === `|_  ERROR: Could not negotiate a connection:${ERR9}`
+    && has(b, new RegExp(`\\[smb-os-discovery 192\\.168\\.1\\.10\\] Couldn't negotiate a SMBv1 connection:${ERR9.replace(/[()[\]]/g, '\\$&')}$`))
+    && hexOf(b).includes('00000000: 00 00 00 31 ff 53 4d 42 72 00 00 00 00 18 45 60') && hexOf(b).includes('00000020: 00 00 01 00 00 0e 00 02 4e 54 20 4c 4d 20 30 2e')
+    && hexOf(b).includes('00000000: 00 00 00 25 ff 53 4d 42 72 00 00 00 00 88 01 c0') && hexOf(c).includes('00000000: 00 00 00 31 ff 53 4d 42 72 00 00 00 00 18 41 60'),
+    'Samba 4.19（server min protocol SMB2_02）：SMB1 的 NEGOTIATE（只有 NT LM 0.12、flags2 0x6045，smbsign=disable 是 0x6041）回 DialectIndex 0xFFFF，參數只有 2 個位元組 → aborting [9]；format_output(false, …) 只有 -d 才印');
+
+  const off = (tcp, o = {}) => {
+    const out = [];
+    const P = { number: 445, protocol: 'tcp', state: 'open', ver: { name: 'microsoft-ds', conf: 3, tunnel: 'none', cpe: [] }, sd: { name: 'microsoft-ds', method: 'table', conf: 3, tunnel: 'none', cpe: [] }, scripts: [] };
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: '', toSec: 1, registry: {}, ports: [P] };
+    const S = { net: offNet((svc) => (svc.proto === 'udp' ? null : tcp)), start: 0, intensity: 7, verbose: 0, debugging: o.d ?? 0,
+      excluded: () => false, hosts: [H], timing: 3, out: (t, l) => out.push(...l.split('\n').map((y) => `${t.toFixed(2)} ${y}`)), begin() {}, finish() {}, epoch: (t) => NOW / 1000 + t,
+      nsock: () => {}, random: Math.random, scripts: [{ id: 'smb-os-discovery', forced: false, named: true }] };
+    const it = nseScan(S);
+    while (!it.next().done);
+    return { out, r: H.scripts.find((x) => x.id === 'smb-os-discovery'), hints: [...(S.hints || [])] };
+  };
+  const reply = (pkt) => ({ key: 't', raw: () => ({ open: () => [], data: () => [{ dt: 0.0003, d: '\0\0' + C(pkt.length >> 8, pkt.length & 255) + pkt }] }) });
+  const hdr = (sig) => sig + 'r' + '\0'.repeat(4) + '\x88' + le16(0xc001) + '\0'.repeat(20);
+  const words = (n, first) => C(n) + first + '\0'.repeat(n * 2 - first.length) + le16(0);
+  const refused = off(null, { d: 1 }), quiet = off(null);
+  const v2 = off(reply(hdr('\xfeSMB') + words(1, '\xff\xff')), { d: 1 }), other = off(reply(hdr('\xffSMB') + words(17, '\x05\0')), { d: 2 }), nt = off(reply(hdr('\xffSMB') + words(17, '\0\0')));
+  ok(refused.r && refused.r.str === '\n  ERROR: SMB: Failed to connect to host: ERROR\n' && !quiet.r
+    && v2.r.str === "\n  ERROR: Could not negotiate a connection:SMB: Server returned a SMBv2 packet, don't know how to handle\n"
+    && other.r.str === '\n  ERROR: Could not negotiate a connection:Server negotiated an unknown protocol (#5) -- aborting\n' && has(other.out, /\] Server negotiated an unknown protocol \(#5\) -- aborting$/)
+    && !nt.r && nt.hints.some((h) => /SESSION_SETUP/.test(h)),
+    '連不上、回 SMB2 的封包、回不認得的方言：都只有 -d 才看得到錯誤；真的談成 NT LM 0.12（遊戲裡沒有這種伺服器）之後的 SESSION_SETUP 沒有做，只印提示');
+}
+console.log('\nnbstat（ui/nmap-nse.js 的 netbios.lua：do_nbstat、get_server_name、get_workstation_name、get_user_name、flags_to_string；Samba 的 nmbd 回的 Node Status）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line) => {
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const C = String.fromCharCode;
+  const LINE = 'NetBIOS name: FS, NetBIOS user: <unknown>, NetBIOS MAC: <unknown> (unknown)';
+
+  const s17 = lv('l17');
+  const a = await run(s17, 'pc-1', '-Pn -n -p445 -sC 192.168.1.10'), x = (await run(s17, 'pc-1', '-Pn -n -p445 --script nbstat -oX - 192.168.1.10')).join('\n');
+  const h = a.indexOf('Host script results:');
+  // smb2-time 與 smb2-security-mode 同時做完，誰先印要看 ScriptResults 的指標排在哪（兩種都有可能）
+  const rest = a.slice(h + 2, h + 8).join('\n'), T2 = '| smb2-time: \n|   date: 2026-01-05T01:00:00\n|_  start_date: N/A', SM = '| smb2-security-mode: \n|   3:1:1: \n|_    Message signing enabled but not required';
+  ok(h > 0 && a[h + 1] === `|_nbstat: ${LINE}` && (rest === T2 + '\n' + SM || rest === SM + '\n' + T2)
+    && !has(a, /smb-os-discovery/) && x.includes('<script id="nbstat" output="NetBIOS name: FS, NetBIOS user: &lt;unknown&gt;, NetBIOS MAC: &lt;unknown&gt; (unknown)&#xa;Names:&#xa;  FS&lt;00&gt;               Flags: &lt;unique&gt;&lt;active&gt;&#xa;')
+    && x.includes('WORKGROUP&lt;1e&gt;        Flags: &lt;group&gt;&lt;active&gt;"/></hostscript>'),
+    '-sC 掃 Samba：nbstat 一行（nmbd 沒有放 MAC，統計資料都是 0）、smb2-time、smb2-security-mode；smb-os-discovery 談不成 SMB1，沒有輸出；nbstat 回的是字串，-oX 沒有欄位（用名稱選的腳本 verbosity 多 1，所以有 Names）');
+  const b = await run(s17, 'pc-1', '-Pn -n -p445 -vv -d3 --script nbstat 192.168.1.10');
+  const i = b.indexOf(`| nbstat: ${LINE}`);
+  ok(i > 0 && b.slice(i + 1, i + 13).join('\n') === ['| Names:', '|   FS<00>               Flags: <unique><active>', '|   FS<03>               Flags: <unique><active>', '|   FS<20>               Flags: <unique><active>',
+    '|   \\x01\\x02__MSBROWSE__\\x02<01>  Flags: <group><active>', '|   WORKGROUP<00>        Flags: <group><active>', '|   WORKGROUP<1d>        Flags: <unique><active>', '|   WORKGROUP<1e>        Flags: <group><active>',
+    '| Statistics:', '|   ' + Array(17).fill('00').join(':'), '|   ' + Array(17).fill('00').join(':'), '|_  ' + Array(14).fill('00').join(':')].join('\n')
+    && b.filter((l) => / \|_ \[using cached value\]$/.test(l)).length === 3 && b.filter((l) => /\] Performing nbstat on host '192\.168\.1\.10'$/.test(l)).length === 4,
+    '-v 加上名稱（補到 17 個字元、旗標），-vv 再加上統計資料（每行 17 個位元組，tohex 一律用冒號）；do_nbstat 叫四次，後面三次用快取');
+
+  // 離線的主機：udp/137 的回應自己組
+  const off = (udp, o = {}) => {
+    const out = [];
+    const P = { number: 445, protocol: 'tcp', state: 'open', ver: { name: 'microsoft-ds', conf: 3, tunnel: 'none', cpe: [] }, sd: { name: 'microsoft-ds', method: 'table', conf: 3, tunnel: 'none', cpe: [] }, scripts: [] };
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: '', toSec: 1, registry: {}, ports: [P] };
+    const S = { net: offNet((svc) => (svc.proto === 'udp' ? udp : null)), start: 0, intensity: 7, verbose: o.v ?? 0, debugging: o.d ?? 0,
+      excluded: () => false, hosts: [H], timing: 3, out: (t, l) => out.push(...l.split('\n').map((y) => `${t.toFixed(2)} ${y}`)), begin() {}, finish() {}, epoch: (t) => NOW / 1000 + t,
+      nsock: () => {}, random: Math.random, scripts: [{ id: 'nbstat', forced: false, named: true }] };
+    const it = nseScan(S);
+    while (!it.next().done);
+    return { out, H, r: H.scripts.find((y) => y.id === 'nbstat') };
+  };
+  const rep = (ents, stats, o = {}) => (q) => {
+    const rd = C(ents.length) + ents.map(([n, t, f]) => n.padEnd(15, ' ') + C(t) + C(f >> 8, f & 255)).join('') + stats;
+    return (o.id || q.slice(0, 2)) + '\x84\0\0\0\0\x01\0\0\0\0' + q.slice(12, 46) + '\0\x21\0\x01\0\0\0\0' + C(rd.length >> 8, rd.length & 255) + rd;
+  };
+  const win = off(rep([['WIN10', 0x00, 0x0400], ['WORKGROUP', 0x00, 0x8400], ['WIN10', 0x20, 0x0400], ['WIN10', 0x03, 0x0400], ['ALICE', 0x03, 0x0600]], '\x00\x11\x32\xaa\xbb\xcc' + '\0'.repeat(40)));
+  const ws = off(rep([['NAS', 0x00, 0x0400], ['NAS', 0x03, 0x0400]], '\0'.repeat(46))), bad = off(rep([['X', 0x20, 0x0400]], '', { id: '\x13\x38' }), { d: 1 });
+  const quiet = off(null, { d: 1 }), fin = quiet.out.filter((l) => / NSE: Finished nbstat /.test(l)).map((l) => parseFloat(l));
+  const first = (r) => r.str.split('\n')[0];
+  ok(first(win.r) === 'NetBIOS name: WIN10, NetBIOS user: ALICE, NetBIOS MAC: 00:11:32:aa:bb:cc (Synology Incorporated)' && win.H.registry.nbstat.mac === '00:11:32:aa:bb:cc'
+    && win.r.str.endsWith('\n  ALICE<03>            Flags: <unique><active><permanent>') && first(ws.r) === 'NetBIOS name: NAS, NetBIOS user: NAS, NetBIOS MAC: <unknown> (unknown)' && ws.H.registry.nbstat.mac === '00:00:00:00:00:00'
+    && bad.r.str === '\n  ERROR: Invalid transaction ID returned: 0x1338\n' && quiet.r.str === '\n  ERROR: TIMEOUT\n' && fin.length === 1 && fin[0] >= 4,
+    '使用者是類型 0x03、名稱跟伺服器不一樣的（沒有 0x20 的時候伺服器名稱是 nil，所以 0x03 的自己的名稱也算）；沒有 0x20 用 0x00 的工作站名稱；MAC 照 nmap-mac-prefixes 查廠商；交易代號不對、udp/137 不回（四次都要等 1 秒）只有 -d 才印錯誤');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

@@ -19,6 +19,7 @@ import { fpMd5Hex, fpSha256, fpSha1Hex } from '../engine/sshkeys.js';
 import { md5Of } from '../engine/files.js';
 import { certInfo } from '../engine/x509.js';
 import { toHex } from '../engine/hash.js';
+import { MAC_VENDOR } from '../engine/nmapsvc.js';
 
 export { NSE_SCRIPTS_DIR };
 /** script.db 裡 categories 有 version 的（照檔案裡的順序；-sV 一定會載入） */
@@ -3932,14 +3933,23 @@ function nbEncode(A, name) {
   return enc;
 }
 /**
- * netbios.do_nbstat(IP 字串)：結果記在 nmap.registry.netbios[IP]（記過了直接用）。NBSTAT 查詢（交易代號 0x1337、名稱 "*"）送到 UDP 137，
+ * netbios.do_nbstat：給 IP 字串的（smb.lua）結果記在 nmap.registry.netbios[IP]；給主機的（nbstat）記在 host.registry.netbios，
+ * 那時候 nmap.registry 已經有這個 IP 的表就直接拿來用（同一個表）。記過了直接用。NBSTAT 查詢（交易代號 0x1337、名稱 "*"）送到 UDP 137，
  * 等 1 秒（set_timeout(1000)、receive_bytes(1)）；逾時的 socket 沒有關。回應的交易代號、答案數、旗標、名稱、類別、種類都要對
  */
-function* nbStat(A, ip) {
+function* nbStat(A, who) {
   const enc = nbEncode(A, '*');
-  A.debug(3, `Performing nbstat on host '${ip}'`);
-  const nbr = (A.registry.netbios ||= {}), reg = (nbr[ip] ||= {});
-  if (reg.nbstat_names) { A.debug(3, ' |_ [using cached value]'); return { ok: true, names: reg.nbstat_names }; }
+  let reg;
+  if (typeof who === 'string') {
+    A.debug(3, `Performing nbstat on host '${who}'`);
+    const nbr = (A.registry.netbios ||= {});
+    reg = (nbr[who] ||= {});
+  } else {
+    A.debug(3, `Performing nbstat on host '${who.ip}'`);
+    if (who.registry.netbios == null && A.registry.netbios && A.registry.netbios[who.ip]) who.registry.netbios = A.registry.netbios[who.ip];
+    reg = (who.registry.netbios ||= {});
+  }
+  if (reg.nbstat_names) { A.debug(3, ' |_ [using cached value]'); return { ok: true, names: reg.nbstat_names, stats: reg.nbstat_statistics }; }
   const q = be16s(0x1337) + be16s(0) + be16s(1) + be16s(0) + be16s(0) + be16s(0) + enc + '\0' + be16s(0x21) + be16s(1);
   const c = yield* A.sockTo(137, 30000, 'udp');
   if (!c.sock) return { ok: false, err: c.err };
@@ -3981,7 +3991,7 @@ function* nbStat(A, ip) {
   need(p, rrlen, 409);
   reg.nbstat_names = names;
   reg.nbstat_statistics = r.slice(p, p + rrlen);
-  return { ok: true, names };
+  return { ok: true, names, stats: reg.nbstat_statistics };
 }
 /** netbios.get_server_name：第一個類型 0x20（檔案伺服器）的名稱；沒有的話還是成功、名稱是 nil */
 function* nbServerName(A, ip) {
@@ -4032,7 +4042,7 @@ function* smbStartNetbios(A, H, port) {
  */
 function* smbStart(A, H) {
   const port = smbPort(H);
-  const st = { uid: 0, tid: 0, mid: 1, pid: A.random(32766) + 1, ip: H.ip, sock: null, start_time: 0 };
+  const st = { uid: 0, tid: 0, mid: 1, pid: A.random(32766) + 1, ip: H.ip, sequence: -1, extended_security: A.rawArg('smbbasic') == null, sock: null, start_time: 0 };
   yield* A.lock('Netbios lookup mutex');
   if (H.registry.netbios_name == null) {
     const r = yield* nbServerName(A, H.ip);
@@ -4133,7 +4143,126 @@ function* smb2Negotiate(A, st) {
   else st.start_date = 'N/A';
   return { ok: true, dialect: st.dialect };
 }
+/**
+ * smb.smb_encode_header（SMB1）：旗標 0x18（CANONICAL、CASELESS），flags2 是 32BIT_STATUS、EXECUTE_ONLY_READS、IS_LONG_NAME、KNOWS_LONG_NAMES，
+ * smbsign 不是 disable 再加 SECURITY_SIGNATURE，extended_security 再加 EXTENDED_SECURITY；pid_high、簽章都是 0
+ */
+function smb1Header(A, st, cmd) {
+  let f2 = 0x4000 | 0x2000 | 0x0040 | 0x0001;
+  if (A.rawArg('smbsign') !== 'disable') f2 |= 0x0004;
+  if (st.extended_security) f2 |= 0x0800;
+  return '\xffSMB' + chr(cmd) + smbLe32(0) + chr(0x18) + smbLe16(f2) + smbLe16(0) + '\0'.repeat(8) + smbLe16(0) + smbLe16(st.tid) + smbLe16(st.pid) + smbLe16(st.uid) + smbLe16(st.mid);
+}
+/** smb.smb_send：WordCount、參數、ByteCount、資料；message_sign 沒有 mac_key 不簽（sequence 照樣加一） */
+function smb1Send(A, st, header, params, data) {
+  const body = header + chr(params.length / 2) + params + smbLe16(data.length) + data;
+  st.sequence++;
+  A.debug(3, 'SMB: Not signing message (missing mac_key)');
+  const out = be32s(body.length) + body;
+  A.debug(3, `SMB: Sending SMB packet (len: ${out.length})`);
+  const ok = A.send(st.sock, out);
+  if (!ok) A.debug(1, 'SMB: Sending packet failed.');
+  return ok;
+}
+/** smb.smb_read：先收 4 個位元組的長度再收那麼多；message_check_signature 沒有 mac_key 不檢查；標頭 32 個位元組、WordCount、參數、ByteCount、資料 */
+function* smb1Read(A, st) {
+  A.debug(3, 'SMB: Receiving SMB packet');
+  A.setTimeout(st.sock, 10000);
+  const x = yield* A.recvBuf(st.sock, (b) => (b.length >= 4 ? 4 : null));
+  if (!x.ok) return { ok: false, err: `SMB: Failed to receive bytes: ${x.err}` };
+  const len = be32u(x.data, 0) & 0xffffff;
+  const y = yield* A.recvBuf(st.sock, (b) => (b.length >= len ? len : null));
+  if (!y.ok) return { ok: false, err: `SMB: Failed to receive bytes: ${y.err}` };
+  const r = x.data + y.data, length = len + 4;
+  st.sequence++;
+  A.debug(3, 'SMB: Not signing message (missing mac_key)');
+  if (r.length - 4 < 33) return { ok: false, err: 'SMB: ERROR: Server returned less data than needed for header' };
+  const header = r.slice(4, 36), plen = r.charCodeAt(36) & 255;
+  let p = 37;
+  if (length - p < plen * 2) return { ok: false, err: 'SMB: ERROR: parameter_length greater than response length' };
+  const params = r.slice(p, p + plen * 2);
+  p += plen * 2;
+  if (p + 2 > r.length) throw luaErr('smb.lua:893', "bad argument #2 to 'unpack' (data string too short)");
+  const dlen = smbU16(r, p);
+  p += 2;
+  if (length - p < dlen) return { ok: false, err: 'SMB: ERROR: data_length greater than response length' };
+  A.debug(3, `SMB: Received ${r.length} bytes`);
+  return { ok: true, header, params, data: r.slice(p, p + dlen) };
+}
+/**
+ * smb.negotiate_v1：只送「NT LM 0.12」一個方言。回應的參數不夠 23 個位元組（Samba 4.19 沒有 SMB1，回 WordCount 1 的 DialectIndex 0xFFFF）
+ * 就是「aborting [9]」，這一步在看方言之前
+ */
+function* smb1Negotiate(A, st) {
+  const header = smb1Header(A, st, 0x72), data = '\x02NT LM 0.12\0\x02\0';
+  A.debug(2, 'SMB: Sending SMB_COM_NEGOTIATE');
+  if (!smb1Send(A, st, header, '', data)) return { ok: false, err: 'ERROR' };
+  const r = yield* smb1Read(A, st);
+  if (!r.ok) return r;
+  if (r.header.length < 32) return { ok: false, err: 'SMB: ERROR: Server returned less data than it was supposed to (one or more fields are missing); aborting [8]' };
+  if (r.header.slice(0, 4) === '\xfeSMB') return { ok: false, err: "SMB: Server returned a SMBv2 packet, don't know how to handle" };
+  if (!(smbU16(r.header, 10) & 0x0800)) st.extended_security = false;
+  if (r.params.length < 23) return { ok: false, err: 'SMB: ERROR: Server returned less data than it was supposed to (one or more fields are missing); aborting [9]' };
+  st.dialect = smbU16(r.params, 0);
+  if (st.dialect !== 0) {
+    A.debug(2, `Server negotiated an unknown protocol (#${st.dialect}) -- aborting`);
+    return { ok: false, err: `Server negotiated an unknown protocol (#${st.dialect}) -- aborting` };
+  }
+  // 遊戲裡沒有開 SMB1 的伺服器：談成之後的 SESSION_SETUP（start_session）這個模擬沒有做
+  return { ok: false, smb1: true };
+}
 const SMB_SCRIPTS = {
+  // nbstat：do_nbstat 叫四次（原始碼就是這樣，後面三次用快取）；名稱、使用者（類型 0x03、不是伺服器名稱的）、統計資料前 6 個位元組的 MAC（全是 0 就是 <unknown>）。
+  // 回的是 tostring 過的字串（沒有結構化的輸出）：-v 加上名稱，-vv 再加上統計資料（每行從 i 取到 i+16，17 個位元組）
+  'nbstat': {
+    hostrule: (H) => pstate(H, 135, 'tcp') === 'open' || pstate(H, 139, 'tcp') === 'open' || pstate(H, 445, 'tcp') === 'open' || ['open', 'open|filtered'].includes(pstate(H, 137, 'udp')),
+    *action(A, H) {
+      let r;
+      for (let i = 0; i < 4; i++) r = yield* nbStat(A, H);
+      if (!r.ok) { const str = formatOutput(A.debugging, false, String(r.err)); return str == null ? undefined : { str }; }
+      const names = r.names, stats = r.stats;
+      const pick = (f) => { const n = names.find(f); return n ? n.name : undefined; };
+      const server = pick((x) => x.suffix === 0x20), ws = pick((x) => x.suffix === 0x00 && !(x.flags & 0x8000)), user = pick((x) => x.suffix === 0x03 && x.name !== server);
+      let mac = { address: '<unknown>', manuf: 'unknown' };
+      if (stats.length >= 6) {
+        mac = { address: [...stats.slice(0, 6)].map((c) => (c.charCodeAt(0) & 255).toString(16).padStart(2, '0')).join(':'), manuf: MAC_VENDOR.get(toHex(stats.slice(0, 3)).toUpperCase()) || 'unknown' };
+        H.registry.nbstat = { server_name: server, workstation_name: ws, mac: mac.address };
+        if (mac.address === '00:00:00:00:00:00') mac = { address: '<unknown>', manuf: 'unknown' };
+      }
+      // netbios.flags_to_string
+      const flags = (f) => (f & 0x8000 ? '<group>' : '<unique>') + (f & 0x1000 ? '<deregister>' : '') + (f & 0x0800 ? '<conflict>' : '') + (f & 0x0400 ? '<active>' : '') + (f & 0x0200 ? '<permanent>' : '');
+      const ret = [`NetBIOS name: ${server ?? ws ?? 'nil'}, NetBIOS user: ${user ?? '<unknown>'}, NetBIOS MAC: ${mac.address} (${mac.manuf})`];
+      if (A.verbose >= 1) {
+        ret.push('Names:\n  ' + names.map((n) => `${n.name}<${n.suffix.toString(16).padStart(2, '0')}>${' '.repeat(Math.max(0, 17 - n.name.length))}Flags: ${flags(n.flags)}`).join('\n  '));
+        if (A.verbose >= 2) {
+          const lines = [];
+          for (let i = 0; i < stats.length; i += 16) lines.push([...stats.slice(i, i + 17)].map((c) => (c.charCodeAt(0) & 255).toString(16).padStart(2, '0')).join(':'));
+          ret.push('Statistics:\n  ' + lines.join('\n  '));
+        }
+      }
+      return { str: ret.join('\n') };
+    },
+  },
+  // smb-os-discovery：smb.get_os 的 start_ex（關掉 extended security、SMB1 的 negotiate 與 session）；失敗的時候 stdnse.format_output(false, …)，只有 -d 才印
+  'smb-os-discovery': {
+    hostrule: (H) => smbPort(H) != null,
+    *action(A, H) {
+      const s = yield* smbStart(A, H);
+      let err;
+      if (!s.ok) err = s.err;
+      else {
+        const st = s.st;
+        st.extended_security = false;
+        const r = yield* smb1Negotiate(A, st);
+        if (r.smb1) { A.hint('smb-os-discovery：這台伺服器開著 SMB1，SMB1 談成之後的 SESSION_SETUP 這個模擬沒有做'); smbStop(A, st); return undefined; }
+        A.debug(1, `Couldn't negotiate a SMBv1 connection:${r.err}`);
+        err = `Could not negotiate a connection:${r.err}`;
+        smbStop(A, st);
+      }
+      const str = formatOutput(A.debugging, false, err);
+      return str == null ? undefined : { str };
+    },
+  },
   // smb2-security-mode：簽章的設定是整台伺服器的，只看談成的第一個方言
   'smb2-security-mode': {
     hostrule: (H) => smbPort(H) != null,
@@ -4294,8 +4423,7 @@ const MISSING_PORT = {
 const MISSING_HOST = {
   // mssql.Helper.GetTargetInstances：hostrule 每台主機都先做一次 Discover
   'ms-sql-info': () => true,
-  nbstat: (H) => ['open'].includes(pstate(H, 135, 'tcp')) || pstate(H, 139, 'tcp') === 'open' || pstate(H, 445, 'tcp') === 'open' || OF.includes(pstate(H, 137, 'udp')),
-  'p2p-conficker': (H) => smbPort(H) != null, 'smb-os-discovery': (H) => smbPort(H) != null, 'smb-security-mode': (H) => smbPort(H) != null,
+  'p2p-conficker': (H) => smbPort(H) != null, 'smb-security-mode': (H) => smbPort(H) != null,
   'clock-skew': (H) => (H.registry.datetime_skew || []).length > 0,
 };
 /** prerule：snmp-interfaces 有給 snmp-interfaces.host（或 host）才跑 */
