@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (g3) `--stats-every`；之後是收尾，再改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (g3b) `--stats-every` 之後的階段；之後是收尾，再改 169.254 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (f4d1)、(f4d2)、(f5)、(g2) 時查到的十四項（第 64 階段的表最後十四列，❓） |
+| 等你決定 | 做 (f4d1)、(f4d2)、(f5)、(g2)、(g3) 時查到的十六項（第 64 階段的表最後十六列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -57,7 +57,7 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (g3) `--stats-every` | 🔨 | 照 nmap 的 printStatusMessage：每隔一段時間印 Stats 與目前這個階段的 Timing: About … done | 小 |
+| (g3b) `--stats-every`：之後的階段 | 🔨 | 服務偵測、NSE（-v 的 Active NSE Script Threads、-d 每個腳本幾個執行緒）、--traceroute（每台主機送過幾個 TTL）、DNS 反查的 Timing；OS 偵測照 nmap 不檢查 | 中等 |
 | 收尾 | ⬜ | `lsof` 與 `nmap` 的瀏覽器端測試；docs/features.md 與 docs/limits.md 的說明；docs/status.md 第 4 節的表格加上這兩項、docs/history.md 第 64 列補上；完整的測試、commit | 中等 |
 | NSE 的 SSL 連線失敗時少一行 | ❓ | 做 (f4d1) 時查到的：SSL 交握失敗時，nsock 的 handle_connect_result 會印 OpenSSL 的錯誤（例如 `EID 57 error:0A00010B:SSL routines::wrong version number`，`-d2` 或 `--packet-trace` 看得到）。遊戲的 `-sV` 有印，NSE 的 `socket:connect(…, "ssl")` 沒有印（這次新做的 `reconnect_ssl` 有印）。要不要補上 | 小 |
 | sslcert 自己交握失敗時多一行 | ❓ | 做 (f4d1) 時查到的：getCertificate 的最後一步（自己送 ClientHello）失敗時，遊戲多印一行 handshake_cert 的錯誤（`-d` 的 `Server did not handshake`）；sslcert.lua 沒有印這一行（handshake_cert 自己的 `no record: …` 照樣要印）。要不要拿掉 | 小 |
@@ -73,6 +73,8 @@
 | IOS 的 sysDescr 只有一行 | ❓ | 做 (f5h) 時查到的：遊戲裡 IOS / IOS XE 的 sysDescr（engine/disc.js 的 versionOf，CDP 的軟體版本也是這一串）只有一行（例如 `Cisco IOS XE Software, Version 17.9.5a`）；真的是 show version 開頭那四行，用 \r\n 接起來（`Cisco IOS Software [Cupertino], ... Version 17.9.5a, RELEASE SOFTWARE (fc1)`、`Technical Support: http://www.cisco.com/techsupport`、`Copyright (c) 1986-2024 by Cisco Systems, Inc.`、`Compiled ...`）。建議照真的改：snmpget、snmp-sysdescr、show cdp neighbors detail 的 Version 都會跟著變；每個型號的字串做的時候再查證 | 小 |
 | ssl-date 的測試偶爾失敗 | ❓ | 做 (f5g) 時遇到的：整套 npm test 有一次「ssl-date：沒對時的 2960-CX 是 1993 年…」失敗，再跑一次就過，單獨跑那一段也都過。建議查出是哪裡的亂數或時間讓兩次取樣的結果不一樣，把測試改成不靠運氣（不改遊戲的行為） | 小 |
 | nmap 重送與計時 ping 的來源埠 | ❓ | 做 (g2) 時查到的（7.94 的 scan_engine_raw.cc）：sport_encode 是 base_port 加上 tryno_t 的 opaque（最低位是「這是計時用的 ping」、上面 7 位是第幾次重送或 ping 的序號；序號從 2 開始、到 127 繞回 0），所以第 n 次重送的來源埠是 base + 2n、計時用的 ping 是 base + 2×序號 + 1，TCP 的序號（seq32_encode）也從同一個值算。遊戲的 -sS / -sA / -sU 現在是 base + n，計時用的 ping 跟第一次送的一樣。-sF / -sN / -sX 照真的做；建議 -sS / -sA / -sU 也改成一樣（-sS 的序號也改成 seq32_encode） | 小 |
+| nmap -d 少印的兩種掃描統計 | ❓ | 做 (g3) 時查到的（scan_engine.cc）：-d 的時候每一次 ultra_scan（ARP、Ping、各種連接埠掃描）結束都印一行 `Overall sending rates: … packets / s, … bytes / s.`；-d3 的時候每一圈印 `**TIMING STATS**` 與整組的 cwnd、ssthresh、逾時（-d4 每台主機一行）。遊戲現在都沒有印；(g3a) 已經有 RateMeter，前者只要再印一行 | 小 |
+| nmap 執行中按鍵 | ❓ | 做 (g3) 時查到的（nmap_tty.cc 的 keyWasPressed）：nmap 跑的時候按 v / V、d / D 調整詳細與除錯的等級，p / P 開關 --packet-trace，? 印說明，其他鍵印一次 Stats 與目前階段的 Timing（跟 --stats-every 同一段程式）。遊戲的終端機在 nmap 跑的時候按的鍵現在不會送給 nmap（只有 Ctrl+C 會停掉它） | 中等 |
 
 ### 關卡
 

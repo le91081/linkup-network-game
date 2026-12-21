@@ -510,7 +510,7 @@ const K = { yolo: 'yoloscan', leeroy: 'LEEROY JENKINS!!!', nigel: 'ok nigel' };
 /** NmapOps 的預設值（NmapOps::Initialize） */
 function newOpts(root) {
   return {
-    root, verbose: 0, debugging: 0, reason: false, af: 0, stdoutNull: false,
+    root, verbose: 0, debugging: 0, reason: false, af: 0, stdoutNull: false, statsInterval: 0, noninteractive: false,
     listscan: false, noportscan: false, synscan: 0, connectscan: 0, ackscan: 0, udpscan: 0, finscan: 0, nullscan: 0, xmasscan: 0, windowscan: 0, maimonscan: 0,
     ipprotscan: 0, idlescan: 0, sctpinit: 0, sctpcookie: 0, bouncescan: 0, servicescan: false, osscan: false, script: false, traceroute: false,
     pingtype: 0, ping: { syn: [], ack: [], udp: [], sctp: [], proto: [] },
@@ -750,7 +750,8 @@ function parseOptions(argv, io) {
         case 'iflist': dl.iflist = true; break;
         case 'osscan-limit': o.osscanLimit = true; break;
         case 'osscan-guess': case 'fuzzy': o.osscanGuess = true; break;
-        case 'nogcc': case 'release-memory': case 'log-errors': case 'deprecated-xml-osclass': case 'adler32': case 'noninteractive': break;
+        case 'nogcc': case 'release-memory': case 'log-errors': case 'deprecated-xml-osclass': case 'adler32': break;
+        case 'noninteractive': o.noninteractive = true; break;
         case 'stylesheet': o.xsl = arg; break;
         case 'no-stylesheet': o.xsl = null; break;
         case 'webxml': o.xsl = 'https://svn.nmap.org/nmap/docs/nmap.xsl'; break;
@@ -851,7 +852,8 @@ function parseOptions(argv, io) {
           if (name === 'min-rate') o.minRate = Math.fround(v); else o.maxRate = Math.fround(v);
           break;
         }
-        case 'stats-every': { const d = tval2secs(arg); if (d < 0 || d > 2147483647) fatal('Bogus --stats-every argument specified'); unsup('--stats-every'); break; }
+        // LONG_MAX（x86_64 的 Linux 是 2^63 − 1，跟 double 比的時候是 2^63）
+        case 'stats-every': { const d = tval2secs(arg); if (d < 0 || d > 2 ** 63) fatal('Bogus --stats-every argument specified'); o.statsInterval = d; break; }
         case 'disable-arp-ping': o.implicitArp = false; break;
         case 'route-dst': unsup('--route-dst'); break;
         case 'resume': fatal('Cannot use --resume with other options. Usage: nmap --resume <filename>'); break;
@@ -1471,6 +1473,10 @@ async function scanAll(A) {
         const chg = lastEst ? Math.abs((lastEst.at - lastEst.printed) - left) : 0;
         const changed = lastEst == null || t > lastEst.at || o.debugging || (chg > 15 && chg > 0.05 * (lastEst.at - start));
         if (left < 30 || !changed) return;
+        this.print(t, pd);
+      },
+      // printStats：不管 -v，印這一刻的比例與估計（少於 1% 不估計）
+      print(t, pd) {
         lastPrint = t;
         const pct = (pd * 100).toFixed(2);
         if (pd < 0.01) {
@@ -1478,7 +1484,7 @@ async function scanAll(A) {
           X.empty('taskprogress', [['task', name], ['time', secOf(t)], ['percent', pct]]); X.nl();
           return;
         }
-        const tl = left + 0.5, etc = ctx.msAt(t) + Math.trunc(tl) * 1000;
+        const used2 = sec(t) - sec(start), tl = used2 / pd - used2 + 0.5, etc = ctx.msAt(t) + Math.trunc(tl) * 1000;
         lastEst = { at: t + Math.trunc(tl), printed: t };
         out(`${name} Timing: About ${pct}% done; ETC: ${ctx.strftime('%H:%M', etc)} (${Math.floor(tl / 3600)}:${String(Math.floor((tl / 60) % 60)).padStart(2, '0')}:${String(Math.floor(tl % 60)).padStart(2, '0')} remaining)`);
         X.empty('taskprogress', [['task', name], ['time', secOf(t)], ['percent', pct], ['remaining', Math.round(tl)], ['etc', secOf(t) + Math.trunc(tl)]]); X.nl();
@@ -1490,6 +1496,39 @@ async function scanAll(A) {
       },
     };
   };
+  // ── --stats-every（nmap_tty.cc 的 keyWasPressed）：從程式開始算，每隔一段時間印一次 Stats（output.cc 的 printStatusMessage），呼叫的地方接著印這個階段的 Timing。
+  // 時間過了下一次還在過去（中間沒有檢查，例如 OS 偵測）的話改成現在加半秒。--noninteractive 就不檢查 ——
+  // o.numhosts_scanned（做完的）、numhosts_up、numhosts_scanning（這一組有幾台）、current_scantype（scantype2str）
+  let statsAt = null, scanning = 0, curType = 'Unknown Scan Type';
+  const keyWasPressed = (t) => {
+    if (o.noninteractive || !o.statsInterval) return false;
+    if (statsAt == null) statsAt = T0 + o.statsInterval;
+    if (!(t > statsAt)) return false;
+    statsAt += o.statsInterval;
+    if (t > statsAt) statsAt = t + 0.5;
+    const s = Math.trunc(t - T0 + 1e-9);
+    out(`Stats: ${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')} elapsed; ${ipsScanned} hosts completed (${hostsUp} up), ${scanning} undergoing ${curType}`);
+    return true;
+  };
+  // RateMeter（timing.cc）：「現在」的速率是最近 5 秒的移動平均（開始不到 5 秒的話從開始算）；update 是加上這一筆，0 就是把速率降到現在
+  const rateMeter = (start, hist = 5) => {
+    let last = null, cur = 0, total = 0;
+    const update = (amount, t) => {
+      total += amount;
+      if (last == null) last = start;
+      let diff = t - last;
+      if (diff < -hist) return;
+      if (diff < 0) { t = last; diff = 0; }
+      const interval = t > start + hist ? Math.max(hist, diff) : t - start;
+      if (interval === 0) return; // 開始的那一刻記的：算不出速率
+      cur = ((interval - diff) * cur + amount) / interval;
+      last = t;
+    };
+    return { update, current: (t, upd = true) => { if (upd) update(0, t); return cur; }, total: () => total };
+  };
+  // probeSent：送之前就記（sendto 失敗的也算）
+  let meter = null;
+  const noteSent = (len, t) => { if (meter) { meter.p.update(1, t); meter.b.update(len, t); } };
   // nsock 的紀錄（NSOCK INFO，stderr）：時間從程式啟動算
   const nsockLine = (t, fn, msg) => err(`NSOCK INFO [${(Math.floor((t - T0) * 1000 + 1e-6) / 1000).toFixed(4)}s] ${fn}(): ${msg}`);
   // 服務偵測與 NSE 的產生器：照它給的時間睡（模擬時鐘），醒來再處理那一刻的事件
@@ -1713,6 +1752,7 @@ async function scanAll(A) {
       (pays.length ? pays : [null]).forEach((p, i) => {
         const ti = t + i * 0.000004, oi = { ...o2, t: ti, payload: p ? p.q : '', ipid, ...(i && o.ttl === -1 ? { ttl: 37 + Math.floor(Math.random() * 23) } : {}) };
         const r = nmapProbe(st(), devId, 'udp', h.ip, oi), len = PKT.udp + oi.payload.length;
+        noteSent(len, ti);
         if (r.got === 'eperm') { sendFail(h, pr, oi, r, len, ti); return; }
         sent++; sentPk++; sentB += len;
         if (o.packetTrace) tro(`SENT (${tsec(ti)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, oi, r, len, ti)), DET)}`);
@@ -1735,6 +1775,7 @@ async function scanAll(A) {
         th: { seq: (((op << 16) + op) ^ sc.seqmask) >>> 0, ack: 0, flags: FLAG_SCAN[kind], win: 1024, urp: 0, x2: 0, opts: [] } };
       o2.q = q; o2.sport = q.sport;
       const r0 = osProbe(st(), devId, h.ip, q, { t, user: ctx.user, ...(o2.rawEth ? { rawEth: true } : {}) });
+      noteSent(40, t);
       if (r0.got === 'eperm') { sendFail(h, pr, o2, r0, 40, t); return null; }
       sentPk++; sentB += 40;
       if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, o2, r0, 40, t)), DET)}`);
@@ -1754,6 +1795,7 @@ async function scanAll(A) {
     }
     let r = nmapProbe(st(), devId, kind, h.ip, o2);
     const len = PKT[kind] || 40;
+    noteSent(kind === 'connect' ? 0 : kind === 'arp' ? 42 : len, t); // connect() 不記位元組；ARP 是整個訊框
     // connect()：同一個網段沒有人回 ARP，核心大約 3 秒後讓 connect() 失敗（EHOSTUNREACH）
     if (kind === 'connect' && !r.got && r.res && r.res.failDev === devId && r.res.failCode === 'H') r = { got: 'unreach', code: 1, from: srcFor(d, h.ip), rtt: 3000 + Math.random() * 20, local: true, res: r.res };
     if (r.got === 'eperm') {
@@ -1788,6 +1830,9 @@ async function scanAll(A) {
   const runScan = async (kind, hosts, probesOf, onReply, onFinish, extra = {}) => {
     const name = SCAN_NAME[kind], start = now;
     const nprobes = hosts.length ? probesOf(hosts[0]).length : 0;
+    // UltraScanInfo::Init：current_scantype、send_rate_meter（每送一個探測記一筆：IP 封包的大小，ARP 是整個乙太網路訊框，connect() 是 0）
+    curType = name;
+    meter = { p: rateMeter(start), b: rateMeter(start) };
     const sp = spm(name, start);
     // UltraScanInfo 建好之後（Initiating … 已經印了）：raw 的 UDP 掃描先載入 UDP 的內容（init_payloads）
     if (extra.init) extra.init();
@@ -1816,6 +1861,11 @@ async function scanAll(A) {
       if (x.done) { res = x.value; break; }
       const t = x.value;
       if (U.frac) sp.maybe(t, U.frac);
+      // keyWasPressed：printStats，-d 再印 log_current_rates（封包的速率不先降到現在，位元組的會：getCurrentByteRate 用預設的 update）
+      if (keyWasPressed(t)) {
+        sp.print(t, U.frac ? U.frac() : 0);
+        if (o.debugging) out(`Current sending rates: ${meter.p.current(t, false).toFixed(2)} packets / s${meter.b.total() > 0 ? `, ${meter.b.current(t).toFixed(2)} bytes / s` : ''}.`);
+      }
       if (t > (st().clock || 0)) { const w = await ctx.sleepUntil(t); if (w && w.aborted) throw new Aborted(); }
       if (sends > 1500) { sends = 0; await ctx.yieldUI(); }
     }
@@ -2318,6 +2368,7 @@ async function scanAll(A) {
     X.end();
   };
   const versionScan = async (group) => {
+    curType = 'Service Scan';
     const db = svDbOf();
     // AllProbes::service_scan_init：第一次讀 nmap-service-probes、編譯所有的規則
     readProbes();
@@ -2385,6 +2436,7 @@ async function scanAll(A) {
   // http.lua 的快取與 identify_404 的 options（模組層級的表格，整次執行共用）
   const nseMissing = [], nseRegistry = {}, nseHints = new Set(), nseHttpCache = new Map(), nseHttp404 = { redirect_ok: false };
   const scriptScan = async (group, phase = 'scan') => {
+    curType = phase === 'pre' ? 'Script Pre-Scan' : phase === 'post' ? 'Script Post-Scan' : 'Script Scan';
     const order = { tcp: 0, udp: 1, sctp: 2 };
     const hosts = [];
     for (const h of group) {
@@ -2551,7 +2603,7 @@ async function scanAll(A) {
     const E = {
       G: RG, start: now, scanDelay: (o.scanDelay || 0) / 1000, maxRetries: o.maxRetries, debugging: o.debugging, dev: remote[0].ifname, srcS: fmtIp(src), rand16: rnd16,
       hosts: remote.map((h) => ({ h, ip: h.ip >>> 0, ipS: h.ipS, distance: h.os && h.os.F ? h.os.F.distance : -1, pingprobe: h.pingprobe ? h.pingprobe.pr : null })),
-      stdout: (s) => LG.lw(LOG_STDOUT, s), begin: (t) => { sp = spm('Traceroute', t); }, end: (t) => sp.end(t),
+      stdout: (s) => LG.lw(LOG_STDOUT, s), begin: (t) => { sp = spm('Traceroute', t); curType = 'Traceroute'; }, end: (t) => sp.end(t),
       adjust: (T, sent, rcvd) => adjustTo(T.h.to, (rcvd - sent) * 1e6, P),
       // 送一個探測（Probe::send）：TCP、UDP 的來源埠是 token ^ global_id；ICMP 的識別碼是 global_id、序號是 token、IP ID 交給核心填
       send: (T, p, t) => {
@@ -2632,6 +2684,7 @@ async function scanAll(A) {
     const group = [];
     const want = ideal(ipsScanned);
     while (group.length < want) {
+      curType = 'Host Discovery';
       const h = await nexthost();
       if (!h) break;
       if (h.flags === 'up' && !o.listscan) hostsUp++;
@@ -2645,6 +2698,7 @@ async function scanAll(A) {
       group.push(h);
     }
     if (!group.length) break;
+    scanning = group.length;
     if (!o.noportscan) {
       if (o.synscan) await portScan('syn', group);
       if (o.ackscan) await portScan('ack', group);
@@ -2683,6 +2737,7 @@ async function scanAll(A) {
     }
     LG.flush();
     ipsScanned += group.length;
+    scanning = 0;
   }
 
   // ── NSE 的 Post-scanning ──

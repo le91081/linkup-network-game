@@ -19944,5 +19944,61 @@ console.log('\nnmap -sF / -sN / -sX（ui/term-nmap.js：scan_engine.cc 的 nores
     && w.out.includes('H:這個模擬的 nmap 還沒有做：-sW / -sM'),
   '和 -sS 一起是兩種 TCP 掃描（QUITTING!）；不是 root 不能做；-sW、-sM 還沒有做');
 }
+console.log('\nnmap --stats-every（ui/term-nmap.js：nmap_tty.cc 的 keyWasPressed、output.cc 的 printStatusMessage、timing.cc 的 ScanProgressMeter::printStats 與 RateMeter）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line) => {
+    const out = [], files = {};
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f, ms) => (f === '%H:%M' ? new Date(ms + 8 * 3600e3).toISOString().slice(11, 16) : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: () => ({ errno: 'ENOENT' }),
+      writeFile: (p, l, app) => { files[p] = (app ? files[p] || [] : []).concat(l); return ''; },
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return { out, code, files };
+  };
+  const STATS = /^Stats: (\d+):(\d\d):(\d\d) elapsed; (\d+) hosts completed \((\d+) up\), (\d+) undergoing (.+)$/;
+  const secs = (m) => +m[1] * 3600 + +m[2] * 60 + +m[3];
+
+  // ── 連接埠掃描：每 10 秒一次，接著是這個階段的 Timing 與 -d 的 Current sending rates ──
+  const a = await run(lv('l20'), 'hq-pc', '--stats-every 10s -sU -p 1-200 -d -oN /tmp/u.nmap 10.1.0.10');
+  const k = a.out.map((l, i) => [STATS.exec(l), i]).filter(([m]) => m);
+  const tim = k.map(([, i]) => /^UDP Scan Timing: About (\d+\.\d\d)% done; ETC: 09:0\d \(0:0\d:\d\d remaining\)$/.exec(a.out[i + 1]));
+  const rate = k.map(([, i]) => /^Current sending rates: \d+\.\d\d packets \/ s, \d+\.\d\d bytes \/ s\.$/.test(a.out[i + 2]));
+  ok(a.code === 0 && k.length >= 5 && k.every(([m], j) => secs(m) === 10 * (j + 1) && m[4] === '0' && m[5] === '1' && m[6] === '1' && m[7] === 'UDP Scan')
+    && tim.every(Boolean) && tim.every((m, j) => j === 0 || +m[1] > +tim[j - 1][1]) && rate.every(Boolean)
+    && !(a.files['/tmp/u.nmap'] || []).join('\n').includes('Stats:'),
+  '-sU：從程式開始每 10 秒一行 Stats（0 hosts completed (1 up), 1 undergoing UDP Scan），接著是 UDP Scan Timing: About …% done; ETC（比例越來越大），-d 再印 Current sending rates；只印在螢幕上（-oN 沒有）');
+
+  const x = await run(lv('l20'), 'hq-pc', '--stats-every 20s -sU -p 1-200 -oX - 10.1.0.10');
+  const tp = x.out.filter((l) => l.startsWith('<taskprogress '));
+  ok(tp.length >= 3 && tp.every((l, j) => new RegExp(`^<taskprogress task="UDP Scan" time="${Math.floor(NOW / 1000) + 20 * (j + 1)}" percent="\\d+\\.\\d\\d" remaining="\\d+" etc="\\d+"/>$`).test(l))
+    && !x.out.some((l) => l.startsWith('Stats:') || l.startsWith('Current sending')),
+  'XML（-oX -）：每次一個 taskprogress（time 是那一刻、remaining、etc）；沒有 -d 不印速率');
+
+  const n = await run(lv('l20'), 'hq-pc', '--stats-every 10s --noninteractive -sU -p 1-200 10.1.0.10');
+  const sn = await run(lv('l20'), 'hq-pc', '--stats-every 1s -sn -PE 10.1.0.0/24');
+  const ks = sn.out.map((l) => STATS.exec(l)).filter(Boolean);
+  ok(!n.out.some((l) => l.startsWith('Stats:') || l.includes('Timing: About')) && ks.length >= 3
+    && ks.every((m, j) => secs(m) === j + 1 && m[4] === '0' && m[5] === '0' && m[6] === '0' && m[7] === 'ARP Ping Scan')
+    && sn.out.some((l) => /^ARP Ping Scan Timing: About \d+\.\d\d% done/.test(l)),
+  '--noninteractive 就不印；主機探索的時候還沒有主機回來（0 hosts completed (0 up), 0 undergoing ARP Ping Scan）');
+
+  const g = await run(lv('l20'), 'hq-pc', '--stats-every 15s --max-hostgroup 1 -sU -p 1-120 10.1.0.1 10.1.0.10');
+  const kg = g.out.map((l) => STATS.exec(l)).filter(Boolean);
+  const bad = await run(lv('l20'), 'hq-pc', '--stats-every abc 10.1.0.10'), neg = await run(lv('l20'), 'hq-pc', '--stats-every -1 10.1.0.10');
+  ok(kg.length >= 3 && kg.every((m) => m[4] === '1' && m[5] === '2' && m[6] === '1')
+    && [bad, neg].every((r) => r.out.join('\n') === 'E:Bogus --stats-every argument specified\nE:QUITTING!'),
+  '一次一台（--max-hostgroup 1）：第二台的時候是 1 hosts completed (2 up), 1 undergoing；不是時間的值是 Bogus --stats-every argument specified');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
