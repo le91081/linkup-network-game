@@ -3770,6 +3770,151 @@ const SIP_SCRIPTS = {
 };
 Object.assign(SCRIPTS, SIP_SCRIPTS);
 
+// ───────────────────────── snmp.lua（snmp-sysdescr） ─────────────────────────
+/** asn1.ASN1Encoder.encodeLength 與 encodeInt（這裡只用到非負的整數：最高的位元組大於 127 前面補 0） */
+const asnLen = (n) => { if (n < 128) return chr(n); let s = ''; while (n > 0) { s = chr(n & 255) + s; n = Math.floor(n / 256); } return chr(0x80 + s.length) + s; };
+const asnInt = (v) => { if (v === 0) return '\0'; let s = '', lsb = 0; while (v > 0) { lsb = v % 256; s = chr(lsb) + s; v = Math.floor(v / 256); } return lsb > 127 ? '\0' + s : s; };
+const asnTlv = (t, v) => chr(t) + asnLen(v.length) + v;
+/** snmp.encode(buildPacket(buildGetRequest({reqId}, oid), 版本, community))：varbind 的值是 false，snmp 的 boolean 編碼器把它編成 NULL */
+function snmpGetPacket(ver, community, reqId, oid) {
+  const p = (String(oid).match(/\d+/g) || []).map(Number), comp = (n) => { let s = chr(n % 128); while (n >= 128) { n = Math.floor(n / 128); s = chr((n % 128) + 0x80) + s; } return s; };
+  const o = chr(p[0] * 40 + p[1]) + p.slice(2).map(comp).join('');
+  const pdu = asnTlv(0xa0, asnTlv(2, asnInt(reqId)) + asnTlv(2, '\0') + asnTlv(2, '\0') + asnTlv(0x30, asnTlv(0x30, asnTlv(6, o) + '\x05\0')));
+  return asnTlv(0x30, asnTlv(2, asnInt(ver)) + asnTlv(4, community) + pdu);
+}
+/**
+ * snmp.decode（asn1.ASN1Decoder 加上 SNMP 的標籤）解出來的 Lua 值：INTEGER、Counter、Gauge、TimeTicks、Counter64 都是有號整數（>i 長度），
+ * OCTET STRING 與 Opaque 是字串，NULL 是 false，OID 是 { oid }，IpAddress 是 { ip }，SEQUENCE 與 PDU 是陣列（Response 的 PDU 帶 tag 0xa2）；
+ * 沒有解碼器的標籤（v2c 的 noSuchObject 這些）是 nil，-d 印 no decoder for etype，位置只跳過標籤與長度。
+ * 長度的第一個位元組大於 128 才是長格式（剛好 0x80 當成 128）；SEQUENCE 裡位置 < 長度（從 1 算）才繼續解
+ */
+function snmpLuaDecode(A, buf) {
+  const need = (str, pos, n, line) => {
+    if (pos > str.length) throw luaErr(`asn1.lua:${line}`, "bad argument #3 to 'unpack' (initial position out of string)");
+    if (pos + n > str.length) throw luaErr(`asn1.lua:${line}`, "bad argument #2 to 'unpack' (data string too short)");
+  };
+  const byte = (str, i) => str.charCodeAt(i) & 255;
+  const decLen = (str, pos) => {
+    need(str, pos, 1, 153);
+    let e = byte(str, pos++);
+    if (e > 128) { const n = e - 128; e = 0; for (let i = 0; i < n; i++) { need(str, pos, 1, 160); e = e * 256 + byte(str, pos++); } }
+    return [e, pos];
+  };
+  const dec = (str, pos) => {
+    need(str, pos, 1, 133);
+    const t = byte(str, pos), [len, p] = decLen(str, pos + 1);
+    if (t === 0x01) return [p < str.length ? byte(str, p) !== 0 : true, p + 1];
+    if ([0x02, 0x41, 0x42, 0x43, 0x46, 0x47].includes(t)) {
+      if (len > 16) { A.debug(2, `asn1: Unable to decode ${len}-byte integer at ${p + 1}`); return [undefined, p]; }
+      if (len === 0) throw luaErr('asn1.lua:249', 'integral size (0) out of limits [1,16]');
+      need(str, p, len, 249);
+      let v = 0;
+      for (let i = 0; i < len; i++) v = v * 256 + byte(str, p + i);
+      if (byte(str, p) & 0x80) v -= 2 ** (8 * len);
+      return [v, p + len];
+    }
+    if (t === 0x04 || t === 0x44) { need(str, p, len, 73); return [str.slice(p, p + len), p + len]; }
+    if (t === 0x05) return [false, p];
+    if (t === 0x06 || t === 0x45) {
+      const end = p + len, oid = [];
+      let q = p;
+      if (q < end) { need(str, q, 1, 221); const o = byte(str, q++); oid.push(Math.floor((o - (o % 40)) / 40), o % 40); }
+      while (q < end) { let n = 0, o; do { need(str, q, 1, 199); o = byte(str, q++); n = n * 128 + (o & 0x7f); } while (o >= 128); oid.push(n); }
+      return [{ oid }, q];
+    }
+    if (t === 0x40) { if (p + 4 > str.length) throw luaErr('snmp.lua:97', "bad argument #2 to 'unpack' (data string too short)"); return [{ ip: [0, 1, 2, 3].map((i) => byte(str, p + i)) }, p + 4]; }
+    if (t === 0x30 || (t >= 0xa0 && t <= 0xa8)) {
+      need(str, p, len, 179);
+      const sub = str.slice(p, p + len), seq = [];
+      for (let sp = 0; sp + 1 < len;) { const [v, np] = dec(sub, sp); if (v !== undefined) seq.push(v); sp = np; }
+      if (t === 0xa2) seq.tag = 0xa2;
+      return [seq, p + len];
+    }
+    A.debug(1, `no decoder for etype: ${t.toString(16).padStart(2, '0')}`);
+    return [undefined, p];
+  };
+  return dec(buf, 0)[0];
+}
+/** snmp.fetchResponseValues：Response 的 PDU（最外層或第三個欄位）的每個 varbind 的值（IpAddress 變成 a.b.c.d）；不是的話是空的 */
+function snmpFetch(A, buf) {
+  const r = snmpLuaDecode(A, buf);
+  if (!Array.isArray(r)) return [];
+  const vb = r.tag === 0xa2 ? r[3] : Array.isArray(r[2]) && r[2].tag === 0xa2 ? r[2][3] : undefined;
+  if (!Array.isArray(vb)) return [];
+  return vb.map((v) => {
+    if (typeof v === 'number' || typeof v === 'boolean') throw luaErr('snmp.lua:427', `attempt to index a ${typeof v} value (local 'v')`);
+    let val = Array.isArray(v) ? v[1] : undefined;
+    if (val && typeof val === 'object' && val.ip) val = val.ip.join('.');
+    return { val };
+  });
+}
+/**
+ * snmp.Helper:new 的 community：creds 的 PARAM（--script-args creds.<服務>，後面接 creds.global，逗號切開的第一筆；
+ * 有冒號的是「帳號:密碼」），密碼不是空的（也不是 <empty>）用密碼、不然用帳號；都沒有是 public（遊戲裡沒有腳本會記 VALID 的帳號）
+ */
+function snmpCommunity(A, P) {
+  const svc = P.ver && P.ver.name, sv = svc ? A.arg('creds.' + svc) : undefined, g = A.arg('creds.global');
+  let params = sv != null ? String(sv) : null;
+  if (g != null) params = params != null ? params + ',' + String(g) : String(g);
+  if (params == null) return 'public';
+  const cred = params.split(',')[0], i = cred.indexOf(':');
+  const user = i < 0 ? cred : cred.slice(0, i), pass = i < 0 ? null : cred.slice(i + 1);
+  return pass != null && pass !== '<empty>' && pass !== '' ? pass : user;
+}
+/** snmp.version（v1、v2c 或 0、1）：其他的值當成 v1 */
+function snmpVersion(A) {
+  const v = A.arg('snmp.version');
+  if (v == null) return 0;
+  if (v === 'v1' || v === 'v2c') return v === 'v1' ? 0 : 1;
+  const n = typeof v === 'string' && v.trim() === '' ? NaN : Number(v);
+  return n === 0 || n === 1 ? n : 0;
+}
+/** datetime.format_time(數值, 100)：秒是 %02.2f（不補 0），前面是 0 的單位拿掉（從第一個 1 – 9 開始，所以 0.50s 變成 50s） */
+function fmtTicks(iv) {
+  let sign = '';
+  if (iv < 0) { sign = '-'; iv = Math.abs(iv); }
+  const sec = (iv % 6000) / 100;
+  iv = Math.floor(iv / 6000);
+  const min = iv % 60;
+  iv = Math.floor(iv / 60);
+  const hr = iv % 24;
+  iv = Math.floor(iv / 24);
+  const s = `${iv.toFixed(0)}d${String(hr).padStart(2, '0')}h${String(min).padStart(2, '0')}m${sec.toFixed(2).padStart(2, '0')}s`;
+  const m = /[1-9][\s\S]*/.exec(s);
+  return sign + (m ? m[0] : '0.00s');
+}
+const luaType = (v) => (v === undefined || v === null ? 'nil' : typeof v === 'object' ? 'table' : typeof v);
+const SNMP_SCRIPTS = {
+  'snmp-sysdescr': {
+    rule: (H, P) => pos([161], ['snmp'], ['udp'], ['open', 'open|filtered'])(H, P),
+    *action(A, H, P) {
+      // snmp.Helper：逾時 5 秒；兩次 get 的 request-id 都是 28428，同一個 socket（沒有關）
+      const community = snmpCommunity(A, P), ver = snmpVersion(A);
+      const c = yield* A.connect(5000);
+      if (!c.sock) return undefined;
+      const k = c.sock;
+      A.keep(k);
+      const get = function* (oid) {
+        A.send(k, snmpGetPacket(ver, community, 28428, oid));
+        const x = yield* A.recvBytes(k, 1);
+        return x.ok ? snmpFetch(A, x.data) : null;
+      };
+      let r = yield* get('1.3.6.1.2.1.1.1.0');
+      if (!r) return undefined;
+      A.setPortState('open');
+      const result = r[0] ? r[0].val : undefined;
+      r = yield* get('1.3.6.1.2.1.1.3.0');
+      if (!r) return typeof result === 'string' ? { str: result } : undefined;
+      const up = r[0] ? r[0].val : undefined;
+      if (up === undefined || up === false) return undefined;
+      if (typeof up !== 'number') throw luaErr('datetime.lua:174', `attempt to compare ${luaType(up)} with number`);
+      if (typeof result !== 'string' && typeof result !== 'number') throw scriptErr('snmp-sysdescr.nse:65', `attempt to concatenate a ${luaType(result)} value (local 'result')`);
+      return { str: `${result}\n  System uptime: ${fmtTicks(up)} (${up} timeticks)` };
+    },
+  },
+};
+Object.assign(SCRIPTS, SNMP_SCRIPTS);
+
 // ───────────────────────── Microsoft 的 HTTPS 服務（ip-https-discover、sstp-discover） ─────────────────────────
 /** oops.lua 的 Oops 物件變成字串：-d 印整串（最上面的先），只有 -v 印最上面那一個，不然是空的 */
 const oopsStr = (A, chain) => (A.debugging > 0 ? `The script encountered an error:\n- ${chain.join(':\n- ')}` : A.verbose > 0 ? `The script encountered an error: ${chain[0]}` : '');
@@ -3861,7 +4006,7 @@ const MISSING_PORT = {
   'rdp-ntlm-info': pos([3389], ['ms-wbt-server']), 'rmi-dumpregistry': pos([1098, 1099, 1090, 8901, 8902, 8903], ['java-rmi', 'rmiregistry']),
   servicetags: pnum([6481], ['udp']),
   'smtp-ntlm-info': pos([25, 465, 587], ['smtp', 'smtps', 'submission']),
-  'snmp-hh3c-logins': SNMP, 'snmp-interfaces': SNMP, 'snmp-netstat': SNMP, 'snmp-processes': SNMP, 'snmp-sysdescr': SNMP,
+  'snmp-hh3c-logins': SNMP, 'snmp-interfaces': SNMP, 'snmp-netstat': SNMP, 'snmp-processes': SNMP,
   'snmp-win32-services': SNMP, 'snmp-win32-shares': SNMP, 'snmp-win32-software': SNMP, 'snmp-win32-users': SNMP,
   'socks-auth-info': pos([1080, 9050], ['socks', 'socks5', 'tor-socks']), 'socks-open-proxy': pos([1080, 9050], ['socks', 'socks4', 'socks5', 'tor-socks']),
 

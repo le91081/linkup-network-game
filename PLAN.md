@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5h) snmp-sysdescr；之後是 (f6)、(g)、收尾，再改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f6a) smb2-security-mode、smb2-time；之後是 (f6b) – (f6d)、(g)、收尾，再改 169.254 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的十一項（第 64 階段的表最後十一列，❓） |
+| 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的十三項（第 64 階段的表最後十三列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -57,8 +57,10 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f5h) snmp-sysdescr | ⬜ | IOS、net-snmp 的 snmpd、APC 的網路卡：用 public 社群問 sysDescr 與 sysUpTime；社群不對沒有回應 | 小 |
-| (f6) 主機腳本 | ⬜ | smb2-security-mode、smb2-time、smb-os-discovery、nbstat、clock-skew | 小到中等 |
+| (f6a) smb2-security-mode、smb2-time | 🔨 | smb.lua 的 get_port、start（445；139 要先送 NetBIOS 的 Session Request）、stop；smb2.lua 的 negotiate_v2。Samba 4.19 的 smbd 回 SMB2 NEGOTIATE（照 smb2_negprot.c：SecurityMode 只有 signing enabled、方言照伺服器的順序挑（3.1.1）、ServerGuid 是小寫的 NetBIOS 名稱、ServerStartTime 是 0、SPNEGO 的安全性緩衝區、3.1.1 的 negotiate contexts），現在的模型只回 SMB1 的 Negotiate；smb2-time 的時間差記到 datetime_skew | 中等 |
+| (f6b) smb-os-discovery | ⬜ | SMB1 的 Negotiate：Samba（server min protocol SMB2_02）回 DialectIndex 0xFFFF 再斷線（模型已經有），腳本照 smb.lua 處理失敗 | 小 |
+| (f6c) nbstat | ⬜ | NetBIOS 的 NBSTAT 查詢（UDP 137，nmbd 已經會回）：名稱、MAC、使用者 | 小 |
+| (f6d) clock-skew | ⬜ | 用其他腳本記下的 datetime_skew：每台的平均、標準差、中位數，多台的 postrule | 小 |
 | (g) 其他選項 | ⬜ | `--iflist`、`-sN` / `-sF` / `-sX`、`--stats-every` | 小 |
 | 收尾 | ⬜ | `lsof` 與 `nmap` 的瀏覽器端測試；docs/features.md 與 docs/limits.md 的說明；docs/status.md 第 4 節的表格加上這兩項、docs/history.md 第 64 列補上；完整的測試、commit | 中等 |
 | NSE 的 SSL 連線失敗時少一行 | ❓ | 做 (f4d1) 時查到的：SSL 交握失敗時，nsock 的 handle_connect_result 會印 OpenSSL 的錯誤（例如 `EID 57 error:0A00010B:SSL routines::wrong version number`，`-d2` 或 `--packet-trace` 看得到）。遊戲的 `-sV` 有印，NSE 的 `socket:connect(…, "ssl")` 沒有印（這次新做的 `reconnect_ssl` 有印）。要不要補上 | 小 |
@@ -72,6 +74,8 @@
 | (f5) 的「等」還有哪些 | ❓ | 做 (f5) 時查到的：除了上面列的，default 類裡還有這些腳本在遊戲裡的伺服器對得上、現在選到了只印「還沒有做」的提示：ftp-bounce（21）、smtp-ntlm-info（25、465、587）、telnet-ntlm-info（23）、rdp-ntlm-info（xrdp 的 3389）、snmp-interfaces / snmp-netstat / snmp-processes / snmp-win32-services / snmp-win32-shares / snmp-win32-software / snmp-win32-users / snmp-hh3c-logins（161/udp）、nbns-interfaces（nmbd 的 137/udp）。要不要一起做（`nmap -sC` 就會跑到）？ | 中等 |
 | 網際網路的 DNS 沒有 www.wikipedia.org | ❓ | 做 (f5d) 時查到的：dns-recursion 問的是 www.wikipedia.org 的 A，遊戲的網際網路只認得少數幾個名稱（www.example.com 這些），公共 DNS 與轉送的伺服器都回 NXDOMAIN，腳本就不會說「Recursion appears to be enabled」（真的 8.8.8.8、會遞迴的公司 DNS 都會說）。建議：網際網路的 DNS 加上 www.wikipedia.org（CNAME dyna.wikimedia.org 與台灣拿到的 A 位址，做的時候再查證）；這也會讓終端機的 `dig`、`ping www.wikipedia.org` 查得到 | 小 |
 | Asterisk 回陌生來源的 OPTIONS 是 401 | ❓ | 做 (f5g) 時查到的（Asterisk 20 的 res_pjsip 原始碼）：認不出是哪個 endpoint 的要求（來源 IP 沒有 identify、From 的使用者不是 endpoint 的名稱，nmap 的 -sV 探測與 sip-methods 都是）交給 artificial endpoint，一律要驗證，回 `401 Unauthorized`（`WWW-Authenticate: Digest realm="asterisk",nonce="<時間>/<md5>",opaque="<16 個十六進位>",algorithm=MD5,qop="auth"`，沒有 Allow），不是遊戲現在回的 200 OK；200 OK 的 Accept-Encoding 也該是 `identity`（遊戲是 `text/plain`）。建議照真的改（engine/udpsrv.js 的 pjsipOptions，UDP 與 TCP 共用）：401 有沒有帶 `Server: Asterisk PBX <版本>`、nmap-service-probes 對它的那一行，做的時候再查證。改了以後 sip-methods 只會把埠改成 open、沒有輸出；-sV 的 SIPOptions 探測看到的回應也跟著換 | 小 |
+| IOS 的 sysDescr 只有一行 | ❓ | 做 (f5h) 時查到的：遊戲裡 IOS / IOS XE 的 sysDescr（engine/disc.js 的 versionOf，CDP 的軟體版本也是這一串）只有一行（例如 `Cisco IOS XE Software, Version 17.9.5a`）；真的是 show version 開頭那四行，用 \r\n 接起來（`Cisco IOS Software [Cupertino], ... Version 17.9.5a, RELEASE SOFTWARE (fc1)`、`Technical Support: http://www.cisco.com/techsupport`、`Copyright (c) 1986-2024 by Cisco Systems, Inc.`、`Compiled ...`）。建議照真的改：snmpget、snmp-sysdescr、show cdp neighbors detail 的 Version 都會跟著變；每個型號的字串做的時候再查證 | 小 |
+| ssl-date 的測試偶爾失敗 | ❓ | 做 (f5g) 時遇到的：整套 npm test 有一次「ssl-date：沒對時的 2960-CX 是 1993 年…」失敗，再跑一次就過，單獨跑那一段也都過。建議查出是哪裡的亂數或時間讓兩次取樣的結果不一樣，把測試改成不靠運氣（不改遊戲的行為） | 小 |
 
 ### 關卡
 

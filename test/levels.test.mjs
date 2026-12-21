@@ -19409,5 +19409,84 @@ console.log('\nsip-methods（ui/nmap-nse.js 的 sip.lua：Session、Request 的 
     && !none.P.scripts.length && none.P.state === 'open|filtered' && has(none.out, /^5\.\d\d NSE: Finished sip-methods against 192\.0\.2\.10:5060\.$/),
     '有回應就把埠改成 open；401 沒有 Allow 就沒有輸出；標頭名稱不分大小寫、要有「: 」，取第一個；不回的等 5 秒，埠還是 open|filtered');
 }
+console.log('\nsnmp-sysdescr（ui/nmap-nse.js 的 snmp.lua：buildGetRequest、Helper、snmp.decode、fetchResponseValues；datetime.format_time 的 timeticks）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const { udpServe } = await import('../src/engine/udpsrv.js');
+  const { parseIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line) => {
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const hexOf = (out) => out.join('\n').split('\n').filter((l) => /^(NSE: UDP \S+ > \S+ \| )?[0-9a-f]{8}: /.test(l)).map((l) => l.replace(/^NSE: UDP \S+ > \S+ \| /, '').slice(10, 58).trim()).join(' ');
+
+  const s65 = lv('l65');
+  const a = await run(s65, 'pc-m', '-sU -p 161 -Pn --script snmp-sysdescr --script-trace 10.0.30.1');
+  const i = a.indexOf('| snmp-sysdescr: Cisco IOS XE Software, Version 17.9.5a');
+  ok(i > 0 && /^\|_ {2}System uptime: \dd\d\dh\d\dm\d{1,2}\.\d\ds \(\d+ timeticks\)$/.test(a[i + 1])
+    && hexOf(a).startsWith('30 27 02 01 00 04 06 70 75 62 6c 69 63 a0 1a 02 02 6f 0c 02 01 00 02 01 00 30 0e 30 0c 06 08 2b 06 01 02 01 01 01 00 05 00 ')
+    && hexOf(a).includes(' 30 27 02 01 00 04 06 70 75 62 6c 69 63 a0 1a 02 02 6f 0c 02 01 00 02 01 00 30 0e 30 0c 06 08 2b 06 01 02 01 01 03 00 05 00'),
+    'IOS（snmp-server community public）：v1 的 GetRequest，request-id 都是 28428，varbind 的值是 NULL；先問 sysDescr、再問 sysUpTime，印成 datetime.format_time 的樣子');
+  const b = await run(s65, 'pc-m', '-sU -p 161 -Pn --script snmp-sysdescr --script-args creds.snmp=:private 10.0.30.1');
+  const c = await run(s65, 'pc-m', '-sU -p 161 -Pn --script snmp-sysdescr --script-args snmp.version=v2c,creds.global=public --script-trace 10.0.30.1');
+  ok(!has(b, /snmp-sysdescr/) && has(b, /scanned in 5\.\d\d seconds$/) && has(c, /^\| snmp-sysdescr: Cisco IOS XE/) && hexOf(c).startsWith('30 27 02 01 01 04 06 70 75 62 6c 69 63'),
+    'community 從 creds 來（creds.snmp=:private 用密碼的部分）：不對的 IOS 不回，等 5 秒沒有輸出；snmp.version=v2c 的版本欄位是 1');
+  const s19 = lv('l19');
+  const d = await run(s19, 'adm', '-sU -p 161 -Pn --script snmp-sysdescr 10.0.99.2');
+  ok(has(d, /^161\/udp open {2}snmp$/) && !has(d, /snmp-sysdescr/), '只開 SNMPv3 的 IOS：v1 的要求不理（-sU 的 v3 探測有回 Report，所以埠是 open），沒有輸出');
+
+  // 沒有關卡用得到的：主機上的 net-snmp、APC 的網路管理卡，直接叫 udpServe
+  const s157 = lv('l157');
+  s157.devices.srv1.services.push({ proto: 'udp', port: 161, name: 'SNMP' });
+  const off = (srv, o = {}) => {
+    const out = [];
+    const P = { number: 161, protocol: 'udp', state: 'open|filtered', ver: { name: 'snmp', conf: 3, tunnel: 'none', cpe: [] }, sd: { name: 'snmp', method: 'table', conf: 3, tunnel: 'none', cpe: [] }, scripts: [] };
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: '', toSec: 1, registry: {}, ports: [P] };
+    const S = { net: offNet(() => srv), start: 0, intensity: 7, verbose: 0, debugging: o.d ?? 0, excluded: () => false, hosts: [H], timing: 3,
+      out: (t, l) => out.push(...l.split('\n').map((y) => `${t.toFixed(2)} ${y}`)), begin() {}, finish() {}, epoch: (t) => NOW / 1000 + t,
+      nsock: () => {}, random: Math.random, scripts: [{ id: 'snmp-sysdescr', forced: false, named: true }] };
+    const it = nseScan(S);
+    while (!it.next().done);
+    return { out, P, str: P.scripts[0] && P.scripts[0].str };
+  };
+  const at = (dev, ip) => (q) => udpServe(s157, dev, parseIp(ip), 161, q, { src: parseIp('10.0.0.11'), sport: 40000 }).d || null;
+  const ns = off(at('srv1', '10.0.0.11')), apc = off(at('ups', '10.0.0.50'));
+  ok(/^Linux \S+ 6\.8\.0-45-generic #45-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug 30 12:02:04 UTC 2024 x86_64\n {2}System uptime: \S+ \(\d+ timeticks\)$/.test(ns.str || '') && ns.P.state === 'open'
+    && /^APC Web\/SNMP Management Card \(MB:v4\.1\.0 PF:v6\.9\.6 [^\n]+\n {2}System uptime: /.test(apc.str || ''),
+    'net-snmp（Ubuntu 的 rocommunity public，看得到 system 群組）與 APC 的網路管理卡也一樣；有回應就把埠改成 open');
+
+  // 離線的伺服器：datetime.format_time 與 snmp.decode 的細節
+  const C = String.fromCharCode, L = (v) => C(v.length) + v, T = (t, v) => C(t) + L(v);
+  const resp = (val, t2) => (q) => {
+    const up = q.includes('\x2b\x06\x01\x02\x01\x01\x03\x00');
+    const v = up ? t2 : val;
+    return v == null ? null : T(0x30, T(2, '\0') + T(4, 'public') + T(0xa2, T(2, 'o\x0c') + T(2, '\0') + T(2, '\0') + T(0x30, T(0x30, T(6, up ? '\x2b\x06\x01\x02\x01\x01\x03\x00' : '\x2b\x06\x01\x02\x01\x01\x01\x00') + v))));
+  };
+  const tick = (n) => off(resp(T(4, 'box'), T(0x43, n))).str;
+  ok(tick('\x32') === 'box\n  System uptime: 50s (50 timeticks)' && tick('\x02\x00') === 'box\n  System uptime: 5.12s (512 timeticks)' && tick('\0') === 'box\n  System uptime: 0.00s (0 timeticks)'
+    && tick('\x00\x83\xd6\x00') === 'box\n  System uptime: 1d00h00m0.00s (8640000 timeticks)' && tick('\xff') === 'box\n  System uptime: -1s (-1 timeticks)',
+    'format_time(ticks, 100)：秒是 %02.2f，前面是 0 的單位拿掉（從第一個 1 – 9 開始：0.50s 變成 50s、0.01s 變成 1s）；TimeTicks 照有號整數解（ff 是 -1）');
+  const nosuch = off(resp('\x80\0', '\x80\0'), { d: 1 }), only = off(resp(T(4, 'box'), null)), nul = off(resp('\x05\0', T(0x43, '\x01')), { d: 1 });
+  ok(!nosuch.str && has(nosuch.out, /\[snmp-sysdescr 192\.0\.2\.10:161\] no decoder for etype: 80$/) && nosuch.P.state === 'open' && only.str === 'box'
+    && has(nul.out, /scripts\/snmp-sysdescr\.nse:65: attempt to concatenate a boolean value \(local 'result'\)$/),
+    'v2c 的 noSuchObject（0x80）asn1 沒有解碼器：-d 印 no decoder for etype: 80，沒有輸出；第二次沒有回應只印 sysDescr；v1 的 NULL 是 false，接字串出錯');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
