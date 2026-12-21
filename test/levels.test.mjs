@@ -18198,7 +18198,7 @@ console.log('\nnmap 的 ssl-cert / ssl-known-key：伺服器送真的憑證鏈�
     && k.filter((l) => /sslcert: Returning cached SSL certificate/.test(l)).length === 1 && has(k, new RegExp(`\\] ${fp} was not in the database\\.$`)) && !has(k, /ssl-known-key: Found/),
     'sslcert-cache-mutex：先拿到的那個連線去拿，另一個用 host.registry["ssl-cert"] 的快取；ssl-known-key 算真的 SHA-1 去比，不在資料庫裡（-d2 才印）');
   const st = await run('l146', 'erp', '--script ssl-cert -p 389 10.1.0.5');
-  ok(!block(st, 'ssl-cert').length && !has(st, /^H:sslcert/), 'LDAP 的 389 要先 STARTTLS：slapd 沒有答應就沒有結果，也不再提示');
+  ok(has(st, /^\| ssl-cert: Subject: commonName=ad$/) && !has(st, /^H:sslcert/), 'LDAP 的 389 要先 STARTTLS：slapd 答應了就拿得到憑證，不再提示還沒做');
 
   // ── nsock 的 SSL 連線失敗 → 自己送 TLSv1.2 的 ClientHello（handshake_cert） ──
   const rd = await run('l57', 'nb', '--script ssl-cert -d -p 3389 10.10.40.10');
@@ -18674,6 +18674,150 @@ console.log('\nsslcert 的 StartTLS（ui/nmap-nse.js）與 reconnect_ssl（ui/nm
   off(vs, 21, { registry: reg10 });
   ok(has(t9.out, /:21 \| 00000000: 41 55 54 48 20 54 4c 53/) && !has(t9.out, /Previous STARTTLS attempt failed/) && reg9.starttls['21/tcp'] === true && reg10.starttls['21/tcp'] === false,
     'host.registry.starttls：getCertificate 用的是沒有包 registry 檢查的那一份（照樣送 AUTH TLS）；第一次的結果記下來就不改（記著成功的，這次失敗也不改），沒記過的記成失敗');
+}
+console.log('\nSTARTTLS 的伺服器（ui/nmap-srv.js、ui/nmap-svnet.js）：答應了之後等交握（nsock 的 reconnect_ssl，或腳本自己送的 ClientHello）；各家照原始碼與 Ubuntu 的預設');
+{
+  const { srvAt } = await import('../src/ui/nmap-srv.js');
+  const N = await import('../src/ui/nmap-nse.js');
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { parseIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const A0 = { rbytes: (n) => 'R'.repeat(n) }, T = 1767574800;
+  const h12 = (o = {}) => N.tlsClientHello(A0, { protocol: 'TLSv1.2', ...o }, T);
+  const lvState = {};
+  const stateOf = (lv) => { if (!lvState[lv]) { const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s); lvState[lv] = s; } return lvState[lv]; };
+  const devAt = (s, ip) => Object.values(s.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp(ip)));
+  const cat = (evs) => (evs || []).map((e) => e.d || '').join('');
+  const sess = (lv, ip, port) => { const s = stateOf(lv), d = devAt(s, ip); const c = srvAt(s, d.id, parseIp(ip), port, { now: () => NOW }).raw(); return { c, open: cat(c.open()) }; };
+  const say = (c, b) => cat(c.data(b));
+  const run = async (lv, from, line) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s);
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      writeFile: () => '',
+    });
+    out.code = code;
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const block = (out, id) => { const i = out.findIndex((l) => l.startsWith(`| ${id}: `) || l === `| ${id}: ` || l.startsWith(`|_${id}: `)); if (i < 0) return []; const r = [out[i]]; for (let k = i + 1; k < out.length && /^\|/.test(out[k]); k++) r.push(out[k]); return r; };
+
+  // ── Postfix（l147 的 mx）──
+  const EHLO = '250-mx.corp.com.tw\r\n250-PIPELINING\r\n250-SIZE 10240000\r\n250-VRFY\r\n250-ETRN\r\n250-STARTTLS\r\n250-ENHANCEDSTATUSCODES\r\n250-8BITMIME\r\n250-DSN\r\n250-SMTPUTF8\r\n250 CHUNKING\r\n';
+  const p = sess('l147', '172.16.1.25', 25);
+  const e1 = say(p.c, 'EHLO a.example\r\n'), st = say(p.c, 'STARTTLS\r\nNOOP\r\n');
+  const prof = p.c.starttls(), again = p.c.starttls();
+  const e2 = say(p.c, 'EHLO a.example\r\n'), s2 = say(p.c, 'STARTTLS\r\n'), s3 = say(p.c, 'STARTTLS now\r\n');
+  ok(p.open === '220 mx.corp.com.tw ESMTP Postfix (Ubuntu)\r\n' && e1 === EHLO && st === '220 2.0.0 Ready to start TLS\r\n' && prof && prof.prog === 'postfix' && prof.chain.length === 1 && again === null
+    && e2 === EHLO.replace('250-STARTTLS\r\n', '') && s2 === '554 5.5.1 Error: TLS already active\r\n' && s3 === '501 5.5.4 Syntax: STARTTLS\r\n',
+  'Postfix（main.cf.tls 的 smtpd_tls_security_level = may）：STARTTLS 回 220，同一次收到的明文（NOOP）丟掉；交握之後 EHLO 不再列 STARTTLS，再 STARTTLS 是 554，有參數先檢查是 501');
+  const q = sess('l147', '172.16.1.25', 587);
+  say(q.c, 'EHLO a.example\r\n');
+  const q1 = say(q.c, 'STARTTLS x\r\n'), q2 = say(q.c, 'STARTTLS\r\n'), fl = say(q.c, h12());
+  const shLen = (fl.charCodeAt(3) << 8) | fl.charCodeAt(4);
+  ok(q1 === '501 5.5.4 Syntax: STARTTLS\r\n' && q2 === '220 2.0.0 Ready to start TLS\r\n' && fl.slice(0, 3) === '\x16\x03\x03' && fl.charCodeAt(5) === 2 && fl.charCodeAt(5 + shLen) === 0x16 && fl.charCodeAt(5 + shLen + 5) === 11 && q.c.starttls() === null,
+    '587 也一樣；答應了之後腳本自己送 ClientHello（tls.lua）：照 Postfix 的 TLS 回 ServerHello、Certificate…，之後就不是在等 nsock 交握');
+  const r = sess('l147', '172.16.1.25', 25);
+  say(r.c, 'STARTTLS\r\n');
+  const pl = r.c.data('QUIT\r\n');
+  ok(pl.length === 1 && pl[0].close === 'fin' && !pl[0].d, 'Postfix 答應了 STARTTLS 之後送的是明文：SSL_accept 讀到的不是 TLS 紀錄，不回任何東西直接關');
+  const n1 = await run('l147', 'amy', '--script ssl-cert -d2 --script-trace -p 25,587 172.16.1.25');
+  const certs = n1.filter((l) => /^\| ssl-cert: Subject: commonName=mx$/.test(l)).length;
+  ok(certs === 2 && n1.filter((l) => /> 172\.16\.1\.25:(25|587) \| SSL RECONNECT$/.test(l)).length === 2 && n1.filter((l) => /Callback: SSL-CONNECT SUCCESS for EID \d+ \[172\.16\.1\.25:(25|587)\]$/.test(l)).length === 2
+    && !has(n1, /Specialized function error|SSL connect error/) && block(n1, 'ssl-cert').some((l) => /^\| Issuer: commonName=mx$/.test(l)),
+  'ssl-cert 對 25 與 587：EHLO、STARTTLS 之後 reconnect_ssl 成功，拿到 snakeoil 的自簽憑證');
+
+  // ── slapd（l146 的 dc：開著 636，有設 TLS）──
+  const { tlsShake } = await import('../src/ui/nmap-srv.js');
+  const { certInfo } = await import('../src/engine/x509.js');
+  const { addContainer, parsePublish } = await import('../src/engine/docker.js');
+  const { SIM_EPOCH } = await import('../src/engine/ops.js');
+  const chr = (n) => String.fromCharCode(n);
+  const OID = '1.3.6.1.4.1.1466.20037';
+  const ext = (id, oid = OID, val = null) => {
+    const nm = '\x80' + chr(oid.length) + oid, v = val != null ? '\x81' + chr(val.length) + val : '';
+    const body = '\x02\x01' + chr(id) + '\x77' + chr(nm.length + v.length) + nm + v;
+    return '\x30' + chr(body.length) + body;
+  };
+  const xres = (id, code, text) => { const r = '\x0a\x01' + chr(code) + '\x04\x00\x04' + chr(text.length) + text, b = '\x02\x01' + chr(id) + '\x78' + chr(r.length) + r; return '\x30' + chr(b.length) + b; };
+  const recs = (b) => { const out = []; for (let i = 0; i + 5 <= b.length;) { const n = (b.charCodeAt(i + 3) << 8) | b.charCodeAt(i + 4); out.push({ type: b.charCodeAt(i), body: b.slice(i + 5, i + 5 + n) }); i += 5 + n; } return out; };
+  const l1 = sess('l146', '10.1.0.5', 389);
+  const x1 = say(l1.c, ext(1)), lp = l1.c.starttls(), x2 = say(l1.c, ext(2));
+  const x3 = say(sess('l146', '10.1.0.5', 389).c, ext(1, OID, 'x'));
+  const l4 = sess('l146', '10.1.0.5', 389), x4 = say(l4.c, ext(1) + h12());
+  ok(x1 === xres(1, 0, '') && x1.length === 14 && lp && lp.prog === 'slapd' && lp.lib === 'gnutls' && x2 === xres(2, 1, 'TLS already started') && x3 === xres(1, 2, 'no request data expected')
+    && x4.startsWith(xres(1, 0, '') + '\x16\x03\x03') && x4.charCodeAt(14 + 5) === 2 && l4.c.starttls() === null,
+  'slapd 的 StartTLS（starttls.c）：成功是 14 個位元組（沒有 responseName），再用 GnuTLS 交握；交握之後再要是 operationsError TLS already started，帶 requestValue 是 protocolError；同一次收到的 ClientHello 直接交握');
+  const s636 = stateOf('l146'), dc = devAt(s636, '10.1.0.5');
+  const ldaps = srvAt(s636, dc.id, parseIp('10.1.0.5'), 636, { now: () => NOW }).app();
+  const sNo = (() => { const L = LEVELS.find((x) => x.id === 'l146'), s = L.setup(); L.solve(s); settle(s); s.devices[dc.id].services = s.devices[dc.id].services.filter((x) => +x.port !== 636); return s; })();
+  const plainLdap = srvAt(sNo, dc.id, parseIp('10.1.0.5'), 389, { now: () => NOW }).raw();
+  const x5 = cat(plainLdap.data(ext(1)));
+  ok(cat(ldaps.data(ext(1))) === xres(1, 1, 'TLS already started') && x5 === xres(1, 2, 'unsupported extended operation') && x5.length === 44 && plainLdap.starttls() === null,
+    'slapd：636（本來就是 TLS）上再 StartTLS 是 TLS already started；沒有設 TLS 的（Ubuntu 的預設，沒開 636）沒有載入 StartTLS，回 protocolError unsupported extended operation（44 個位元組）');
+  const n2 = await run('l146', 'erp', '--script ssl-cert -p 389,636 10.1.0.5');
+  const sha = n2.filter((l) => /^\|_?SHA-1: |^\| SHA-1: /.test(l));
+  ok(n2.filter((l) => /^\| ssl-cert: Subject: commonName=ad$/.test(l)).length === 2 && sha.length === 2 && sha[0] === sha[1], 'ssl-cert：389 先 StartTLS，拿到和 636 同一張 snakeoil 憑證');
+
+  // ── MySQL（l11 的 db-1：Ubuntu 的 8.0.46）──
+  const SSLREQ = '\x20\0\0\x01\x85\xae\0\0\0\0\0\x01\x08' + '\0'.repeat(23);
+  const m1 = sess('l11', '10.10.200.11', 3306);
+  const y1 = say(m1.c, SSLREQ), mp = m1.c.starttls();
+  const inf = mp ? mp.chain.map(certInfo) : [];
+  const cn = (i, k) => (inf[i][k].find(([a]) => a === 'commonName') || [])[1];
+  ok(y1 === '' && mp && mp.prog === 'mysql80' && inf.length === 2 && cn(0, 'subject') === 'MySQL_Server_8.0.46_Auto_Generated_Server_Certificate' && cn(0, 'issuer') === 'MySQL_Server_8.0.46_Auto_Generated_CA_Certificate'
+    && cn(1, 'subject') === cn(1, 'issuer') && JSON.stringify(inf[0].extensions) === '[{"name":"X509v3 Basic Constraints","value":"CA:FALSE","critical":true}]' && inf[1].extensions[0].value === 'CA:TRUE'
+    && inf[0].pubkey.bits === 2048 && inf[0].validity.notAfter - inf[0].validity.notBefore === 3650 * 86400000 && inf[0].sig_algorithm === 'sha256WithRSAEncryption',
+  'MySQL 8.0：SSL request（能力旗標有 CLIENT_SSL）不回東西直接交握；mysqld 自己產生的伺服器憑證與 CA（CN 帶著 8.0.46、只有 critical 的 basicConstraints、十年、RSA 2048），憑證鏈帶著 CA');
+  const m2 = sess('l11', '10.10.200.11', 3306);
+  say(m2.c, SSLREQ);
+  const r2 = recs(say(m2.c, h12({ ciphers: [0x009e] })));
+  const ske = r2.find((r) => r.body.charCodeAt(0) === 12), crq = r2.find((r) => r.body.charCodeAt(0) === 13);
+  const pHex = ske ? [...ske.body.slice(6, 6 + 16)].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('') : '';
+  ok(ske && ((ske.body.charCodeAt(4) << 8) | ske.body.charCodeAt(5)) === 256 && pHex === 'ffffffffffffffffadf85458a2bb4a9a' && crq && crq.body.slice(4, 8) === '\x03\x01\x02\x40' && r2[r2.length - 1].body.charCodeAt(0) === 14
+    && r2.find((r) => r.body.charCodeAt(0) === 11).body.length > 4 + 3 + 3 + inf[0].der.length,
+  'MySQL 8.0 的 TLS 1.2：DHE 用固定的 ffdhe2048（RFC 7919），一定有 CertificateRequest（rsa_sign、dss_sign、ecdsa_sign），Certificate 裡有兩張');
+  const hs = tlsShake(mp, 'x'), hr = recs(hs.hrr), c2 = recs(hs.ch2), sr = recs(hs.sf), cr = recs(hs.cf);
+  ok(hr.length === 2 && hr[0].type === 0x16 && hr[0].body.length === 88 && hr[1].type === 0x14 && c2[0].type === 0x14 && c2[1].body.length - recs(hs.ch)[0].body.length === 33
+    && sr[0].body.length === 4 + 151 && sr[1].type === 0x17 && sr.length === 6 && cr.length === 2 && cr[0].body.length === 8 + 17 && hs.tk.length > 0,
+  'nsock 與 MySQL 的 TLS 1.3：伺服器沒有 X25519，先 HelloRetryRequest（要 secp256r1）+ ChangeCipherSpec，用戶端 ChangeCipherSpec + 第二個 ClientHello；伺服器多一個 CertificateRequest，用戶端回空的 Certificate；有 NewSessionTicket');
+  const n3 = await run('l11', 'web-1', '--script ssl-cert -p 3306 10.10.200.11');
+  ok(has(n3, /^\| ssl-cert: Subject: commonName=MySQL_Server_8\.0\.46_Auto_Generated_Server_Certificate$/) && has(n3, /^\| Issuer: commonName=MySQL_Server_8\.0\.46_Auto_Generated_CA_Certificate$/), 'ssl-cert 對 3306：mysql 的 StartTLS 之後拿到 mysqld 自己產生的憑證');
+  const s73 = (() => { const L = LEVELS.find((x) => x.id === 'l73'); const s = L.setup(); settle(s); return s; })();
+  const k73 = srvAt(s73, 'dk', parseIp('10.0.50.20'), 3306, { now: () => NOW }).raw();
+  k73.open(); k73.data(SSLREQ);
+  const kp = k73.starttls(), ki = kp ? certInfo(kp.chain[0]) : null;
+  ok(kp && kp.prog === 'mysql9' && ki.subject[0][1] === 'MySQL_Server_9.1.0_Auto_Generated_Server_Certificate' && ki.validity.notBefore === SIM_EPOCH - 3 * 86400000,
+    'l73 的 mysql 容器（mysql:latest，9.1.0）：容器第一次啟動時產生的憑證（從那時候算），TLS 照 9.x 的設定');
+
+  // ── PostgreSQL（l196 的 db：Ubuntu 的 16）──
+  const PGSSL = '\0\0\0\x08\x04\xd2\x16\x2f';
+  const g1 = sess('l196', '10.1.2.11', 5432);
+  const z1 = say(g1.c, PGSSL), gp = g1.c.starttls(), z2 = g1.c.data(PGSSL);
+  ok(z1 === 'S' && gp && gp.prog === 'postgres' && certInfo(gp.chain[0]).subject[0][1] === 'db' && /^E[\s\S]{4}SFATAL\0VFATAL\0C0A000\0Munsupported frontend protocol 1234\.5679: server supports 3\.0 to 3\.0\0/.test(cat(z2)) && z2[z2.length - 1].close === 'fin',
+    'PostgreSQL 16：SSLRequest 回 S 再交握（snakeoil）；交握之後再送 SSLRequest 是不支援的協定（FATAL 0A000）');
+  const g2 = sess('l196', '10.1.2.11', 5432);
+  say(g2.c, PGSSL);
+  const r3 = recs(say(g2.c, h12({ ciphers: [0xc02f, 0xc030] }))), sh3 = r3[0].body;
+  const ske3 = r3.find((r) => r.body.charCodeAt(0) === 12);
+  ok(sh3.charCodeAt(4 + 2 + 32) === 0 && ((sh3.charCodeAt(4 + 2 + 32 + 1) << 8) | sh3.charCodeAt(4 + 2 + 32 + 2)) === 0xc030 && ske3 && ske3.body.slice(4, 7) === '\x03\x00\x17' && !r3.some((r) => r.body.charCodeAt(0) === 13),
+    'PostgreSQL 的 TLS 1.2：session cache 關掉（ServerHello 的 session ID 是空的）、照伺服器的順序挑（ECDHE-RSA-AES256-GCM-SHA384）、ECDHE 只有 secp256r1、不要求用戶端憑證');
+  const hs3 = tlsShake(gp, 'y');
+  ok(hs3.hrr && hs3.tk === '' && recs(hs3.cf).length === 1, 'nsock 與 PostgreSQL 的 TLS 1.3：HelloRetryRequest（只有 secp256r1）、不送 NewSessionTicket（SSL_CTX_set_num_tickets 0）');
+  const s73b = (() => { const L = LEVELS.find((x) => x.id === 'l73'); const s = L.setup(); settle(s); addContainer(s, s.devices.dk, { name: 'pg', image: 'postgres:17', publish: [parsePublish('5432:5432')] }); return s; })();
+  const pgc = srvAt(s73b, 'dk', parseIp('10.0.50.20'), 5432, { now: () => NOW }).raw();
+  pgc.open();
+  ok(cat(pgc.data(PGSSL)) === 'N' && pgc.starttls() === null, 'Docker 的 postgres 映像檔（ssl 預設 off）：SSLRequest 回 N');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

@@ -163,6 +163,9 @@ function extensions(c, me, authId) {
     case 'forti': return [bc(false, false), ku([0, 2]), eku('serverAuth'), aki(authId), ski(me), ...san];
     // RouterOS 的 /certificate add … sign：預設的 key-usage
     case 'ros': return [bc(true, true), ku([0, 2, 3, 5, 6]), eku('serverAuth', 'clientAuth'), ski(me), ...san];
+    // mysqld 自己產生的（X509_gen）：只有 basicConstraints
+    case 'mysql-ca': return [bc(true, true)];
+    case 'mysql': return [bc(false, true)];
     // Go 的 crypto/x509 自己產生的（Portainer）
     case 'go': return [ku([0, 2, 5]), eku('serverAuth'), bc(true, true), ski(me), ...san];
     default: {

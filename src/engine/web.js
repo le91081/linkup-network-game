@@ -71,6 +71,18 @@ const idNum = (id) => { let h = 2166136261; for (const c of 'sn:' + id) { h ^= c
 const httpsListens = (d) => (d.services || []).some((s) => s.proto === 'tcp' && (+s.port === 443 || +s.port === 8443 || (d.web && +d.web.httpsPort === +s.port)));
 /** Portainer 第一次啟動時自己產生的自簽憑證（Go 的 crypto/x509）：O=Portainer.io、CN=localhost，一年 */
 export const portainerCert = () => ({ cn: 'localhost', dn: [['O', 'Portainer.io'], ['CN', 'localhost']], san: ['localhost'], issuer: 'self', from: SIM_EPOCH - 40 * DAY, to: SIM_EPOCH + 325 * DAY, profile: 'go' });
+/**
+ * mysqld 第一次啟動時自己產生的憑證（sql_authentication.cc 的 auto_generate_certs、X509_gen）：datadir 裡的 ca.pem 與 server-cert.pem。
+ * CN 是 MySQL_Server_<MYSQL_SERVER_VERSION>_Auto_Generated_CA_Certificate / …_Server_Certificate（版本不含套件的尾巴；超過 64 個字就不放版本），
+ * CA 自簽、序號 1，伺服器的序號 2、CA 簽的；從產生的時候起 10 年，RSA 2048、SHA-256，延伸欄位只有 critical 的 basicConstraints
+ */
+export function mysqlCerts(ver, keySeed, from = SIM_EPOCH - 400 * DAY) {
+  const v = String(ver).replace(/-.*/, '');
+  const name = (k) => { const n = `MySQL_Server_${v}_Auto_Generated_${k}_Certificate`; return n.length > 64 ? `MySQL_Server_Auto_Generated_${k}_Certificate` : n; };
+  const to = from + 3650 * DAY;
+  const ca = { cn: name('CA'), san: [], issuer: 'self', from, to, serial: '01', profile: 'mysql-ca', keySeed: keySeed + ':ca' };
+  return { ca, server: { cn: name('Server'), san: [], issuer: ca.cn, from, to, serial: '02', profile: 'mysql', keySeed } };
+}
 /** Ubuntu 的 ssl-cert-snakeoil.pem：make-ssl-cert 在裝套件的時候產生，CN 與 SAN 是 hostname -f，10 年 */
 export function snakeoilCert(d) {
   const h = hostOf(d), from = SIM_EPOCH - 400 * DAY;

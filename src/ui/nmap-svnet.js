@@ -90,15 +90,8 @@ export function makeNet(connect, wire, modelFor) {
       const sslErr = e.d != null && e.d !== '' ? SSL_ERR.version : e.close === 'rst' ? SSL_ERR.none : SSL_ERR.eof;
       return { at: Math.max(errAt, t1 + rtt) + 0.0004, ok: false, status: 'ERROR', errno: 'EIO', sslErr };
     }
-    // nsock_connect_ssl：TCP 連上之後 OpenSSL 的 TLS 1.3 交握（ClientHello → 伺服器的整批 → ChangeCipherSpec + Finished），之後伺服器送兩張 NewSessionTicket
-    const hs = tlsShake(m.tls, c.seed);
-    const t1 = t + rtt + 0.00004;
-    const tSF = t1 + rtt + 0.0008 + (m.tls.certLen || 900) / 2e6; // 伺服器簽章（RSA 2048）要一點時間
-    const t2 = tSF + 0.00025;
-    io().at(t1, () => { if (!c.closed) wire.send(c, hs.ch, t1); });
-    io().at(tSF, () => { if (!c.closed) wire.push(c, hs.sf, tSF); });
-    io().at(t2, () => { if (!c.closed) wire.send(c, hs.cf, t2); });
-    if (hs.tk) io().at(t2 + rtt + 0.0001, () => { if (!c.closed) wire.push(c, hs.tk, t2 + rtt + 0.0001); });
+    // nsock_connect_ssl：TCP 連上之後 OpenSSL 的 TLS 1.3 交握，之後伺服器送兩張 NewSessionTicket
+    const t2 = shake(c, tlsShake(m.tls, c.seed), m.tls, t + rtt + 0.00004);
     c.tls = m.tls;
     c.sess = m.app();
     serve(c, c.sess.open(t2 + rtt / 2), t2 + rtt / 2);
@@ -136,14 +129,30 @@ export function makeNet(connect, wire, modelFor) {
       const f = cand[0];
       return { at: Math.max(f.T, t1 + rtt) + 0.0004, ok: false, status: 'ERROR', errno: 'EIO', sslErr: f.data ? SSL_ERR.version : f.close === 'rst' ? SSL_ERR.none : SSL_ERR.eof, consumed: f.data ? 5 : 0 };
     }
-    const tl = { ...up, sni: sniOf(iod) }, hs = tlsShake(tl, `${c.seed}:r`);
-    const tSF = t1 + rtt + 0.0008 + (tl.certLen || 900) / 2e6, t2 = tSF + 0.00025;
+    const tl = { ...up, sni: sniOf(iod) };
+    const t2 = shake(c, tlsShake(tl, `${c.seed}:r`), tl, t1);
+    c.tls = tl;
+    return { at: t2, ok: true };
+  };
+  /**
+   * OpenSSL 的 TLS 1.3 交握在線路上（t1 送 ClientHello）：伺服器在 HelloRetryRequest 的話先一趟（HelloRetryRequest + ChangeCipherSpec →
+   * ChangeCipherSpec + 第二個 ClientHello），再來是伺服器的整批（簽章要一點時間）→ 用戶端的 Finished，之後伺服器送 NewSessionTicket。回傳用戶端交握完的時間
+   */
+  const shake = (c, hs, tl, t1) => {
+    const rtt = c.rtt;
     io().at(t1, () => { if (!c.closed) wire.send(c, hs.ch, t1); });
+    let tc = t1;
+    if (hs.hrr) {
+      const tH = t1 + rtt + 0.0003;
+      tc = tH + 0.0002;
+      io().at(tH, () => { if (!c.closed) wire.push(c, hs.hrr, tH); });
+      io().at(tc, () => { if (!c.closed) wire.send(c, hs.ch2, tc); });
+    }
+    const tSF = tc + rtt + 0.0008 + (tl.certLen || 900) / 2e6, t2 = tSF + 0.00025;
     io().at(tSF, () => { if (!c.closed) wire.push(c, hs.sf, tSF); });
     io().at(t2, () => { if (!c.closed) wire.send(c, hs.cf, t2); });
     if (hs.tk) io().at(t2 + rtt + 0.0001, () => { if (!c.closed) wire.push(c, hs.tk, t2 + rtt + 0.0001); });
-    c.tls = tl;
-    return { at: t2, ok: true };
+    return t2;
   };
   net.send = (iod, data, t) => {
     const c = iod.c;

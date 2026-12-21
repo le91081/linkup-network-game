@@ -12,8 +12,8 @@ import { httpReply, containerReply, serverSoft, httpDate } from './term-curl.js'
 import { isIos } from '../engine/ios.js';
 import { CATALOG } from '../engine/model.js';
 import { vtyMode } from '../engine/remote.js';
-import { certOf, snakeoilCert, portainerCert } from '../engine/web.js';
-import { certChain, certInfo } from '../engine/x509.js';
+import { certOf, snakeoilCert, portainerCert, mysqlCerts } from '../engine/web.js';
+import { certChain, certInfo, certDer } from '../engine/x509.js';
 import { zoneRecords } from '../engine/dns.js';
 import { hash } from '../engine/sim/core.js';
 import { deviceTime, SIM_EPOCH } from '../engine/ops.js';
@@ -62,7 +62,8 @@ function lineSrv(greet, line, o = {}) {
         if (r == null) continue;
         const x = typeof r === 'string' ? { d: r } : r;
         out.push(ev(x.d, x.dt ?? work(), x.close));
-        if (x.close) { buf = ''; break; }
+        // close：關掉；stop：之後的不是明文了（答應了 STARTTLS，同一次收到的明文丟掉）
+        if (x.close || x.stop) { buf = ''; break; }
       }
       // 一行太長還沒有換行：照程式的上限處理（vsftpd 4096、Postfix line_length_limit 2048）
       if (o.max && buf.length > o.max) { buf = ''; const r = line(null); if (r) out.push(ev(r.d, work(), r.close)); }
@@ -142,16 +143,27 @@ function vsftpdSrv() {
 }
 
 // ───────────────────────── SMTP ─────────────────────────
-/** Postfix smtpd 3.8：220 <myhostname> ESMTP Postfix (Ubuntu)；不認得的指令 502，HELO / EHLO、QUIT 照常 */
-function postfixSrv(host) {
+/**
+ * Postfix smtpd 3.8：220 <myhostname> ESMTP Postfix (Ubuntu)；不認得的指令 502，HELO / EHLO、QUIT 照常。
+ * o.tls：TLS 的設定（Ubuntu 的 postinst 有 snakeoil 就加上 main.cf.tls：smtpd_tls_security_level = may）—— STARTTLS（smtpd.c 的 starttls_cmd）：
+ * 有參數 501、已經是 TLS 554，不然回 220 再交握（同一次收到的明文丟掉）；交握之後 EHLO 不再列 STARTTLS
+ */
+function postfixSrv(host, o = {}) {
   let bad = 0;
-  return lineSrv(`220 ${host} ESMTP Postfix (Ubuntu)\r\n`, (l) => {
+  const g = o.tls ? tlsGate(o.tls) : null;
+  const base = lineSrv(`220 ${host} ESMTP Postfix (Ubuntu)\r\n`, (l) => {
     if (l == null) return { d: '500 5.5.0 Error: line too long\r\n' };
     const w = l.trim().split(/\s+/), cmd = (w[0] || '').toUpperCase();
     if (!cmd) return '500 5.5.2 Error: bad syntax\r\n';
     if (cmd === 'QUIT') return { d: '221 2.0.0 Bye\r\n', close: 'fin' };
     if (cmd === 'HELO') return w[1] ? `250 ${host}\r\n` : '501 Syntax: HELO hostname\r\n';
-    if (cmd === 'EHLO') return w[1] ? `250-${host}\r\n250-PIPELINING\r\n250-SIZE 10240000\r\n250-VRFY\r\n250-ETRN\r\n250-STARTTLS\r\n250-ENHANCEDSTATUSCODES\r\n250-8BITMIME\r\n250-DSN\r\n250-SMTPUTF8\r\n250 CHUNKING\r\n` : '501 Syntax: EHLO hostname\r\n';
+    if (cmd === 'STARTTLS' && g) {
+      if (w.length > 1) { bad++; return '501 5.5.4 Syntax: STARTTLS\r\n'; }
+      if (g.on) { bad++; return '554 5.5.1 Error: TLS already active\r\n'; }
+      g.pend();
+      return { d: '220 2.0.0 Ready to start TLS\r\n', stop: true };
+    }
+    if (cmd === 'EHLO') return w[1] ? `250-${host}\r\n250-PIPELINING\r\n250-SIZE 10240000\r\n250-VRFY\r\n250-ETRN\r\n${g && g.on ? '' : '250-STARTTLS\r\n'}250-ENHANCEDSTATUSCODES\r\n250-8BITMIME\r\n250-DSN\r\n250-SMTPUTF8\r\n250 CHUNKING\r\n` : '501 Syntax: EHLO hostname\r\n';
     if (cmd === 'HELP') return '502 5.5.2 Error: command not recognized\r\n';
     // 看起來像 HTTP 的要求（GET / POST / CONNECT 開頭）：Postfix 當成攻擊，記一筆就關掉（smtpd_forbidden_commands）
     if (/^(CONNECT|GET|POST)$/.test(cmd) || /^[A-Za-z-]+:$/.test(w[0] || '')) return { d: '421 4.7.0 ' + host + ' Error: I can break rules, too. Goodbye.\r\n', close: 'fin' };
@@ -159,6 +171,8 @@ function postfixSrv(host) {
     if (++bad >= 20) return { d: '421 4.7.0 ' + host + ' Error: too many errors\r\n', close: 'fin' };
     return '502 5.5.2 Error: command not recognized\r\n';
   }, { max: 2048 });
+  if (!g) return base;
+  return { open: base.open, data: (b) => (g.waiting ? g.feed(b) : base.data(b)), starttls: () => g.starttls() };
 }
 
 // ───────────────────────── HTTP ─────────────────────────
@@ -420,6 +434,22 @@ function tlsRaw(t, plain) {
     },
   };
 }
+/**
+ * 答應了 STARTTLS、在等交握的伺服器（Postfix 的 220、slapd 的 StartTLS、MySQL 的 SSL request、PostgreSQL 的 S）。prof()：這個程式的 TLS 設定
+ *   pend()：答應了；之後收到的是 TLS —— 腳本自己送的 ClientHello（tls.lua）照這個程式的 TLS 回（tlsRaw），交握不成就關
+ *   starttls()：nsock 的 reconnect_ssl 要交握了：回 TLS 設定（nmap-svnet.js 照它模擬整個交握），之後收到的是解密過的明文；不在等交握回 null
+ *   on：交握完了（on = true：本來就是 TLS 的埠，例如 636）；waiting：在等交握（收到的東西交給 feed）
+ */
+function tlsGate(prof, on = false) {
+  let st = on ? 'tls' : 'plain', raw = null;
+  return {
+    get on() { return st === 'tls'; },
+    get waiting() { return st === 'pending' || st === 'raw'; },
+    pend() { st = 'pending'; },
+    feed(b) { st = 'raw'; raw ||= tlsRaw(prof(), null); return raw.data(b); },
+    starttls() { if (st !== 'pending') return null; st = 'tls'; return prof(); },
+  };
+}
 const be24 = (n) => C((n >> 16) & 255, (n >> 8) & 255, n & 255);
 const rec = (type, ver, body) => C(type) + be16(ver) + be16(body.length) + body;
 const alert = (ver, desc) => rec(0x15, ver, C(2, desc));
@@ -498,6 +528,12 @@ const MODP2048 = [
   'EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F', '83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B',
   'E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA0510', '15728E5A8AACAA68FFFFFFFFFFFFFFFF',
 ].join('').match(/../g).map((h) => C(parseInt(h, 16))).join('');
+/** RFC 7919 的 ffdhe2048（MySQL 8 的 dh_ecdh_config.h 固定用它），產生元是 2 */
+const FFDHE2048 = [
+  'FFFFFFFFFFFFFFFFADF85458A2BB4A9AAFDC5620273D3CF1D8B9C583CE2D3695A9E13641146433FBCC939DCE249B3EF9', '7D2FE363630C75D8F681B202AEC4617AD3DF1ED5D5FD65612433F51F5F066ED0856365553DED1AF3B557135E7F57C935',
+  '984F0C70E0E68B77E2A689DAF3EFE8721DF158A136ADE73530ACCA4F483A797ABC0AB182B324FB61D108A94BB2C8E3FB', 'B96ADAB760D7F4681D4F42A3DE394DF4AE56EDE76372BB190B07A7C8EE0A6D709E02FCE1CDF7E2ECC03404CD28342F61',
+  '9172FE9CE98583FF8E4F1232EEF28183C3FE3B1B4C6FAD733BB5FCBC2EC22005C58EF1837D1683B2C6F34A26C1B2EFFA', '886B423861285C97FFFFFFFFFFFFFFFF',
+].join('').match(/../g).map((h) => C(parseInt(h, 16))).join('');
 /** OpenSSL 3.0 的 TLS 1.3 加密套件（OSSL_default_ciphersuites）：AES-256-GCM、CHACHA20、AES-128-GCM */
 const OSSL_TLS13 = [0x1302, 0x1303, 0x1301];
 const TLS_HRR_RANDOM = '\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c';
@@ -508,6 +544,7 @@ const TLS_HRR_RANDOM = '\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65
  *   tls13 / ciphers：TLS 1.3 / 1.2 的加密套件（伺服器的順序）；prefer：伺服器優先；dhe：有 DH 參數；groups：群組（伺服器的順序）
  *   alpn：{ list（伺服器的順序）, miss：'alert'（no_application_protocol）、'http/1.1'（還是回 http/1.1）、'ignore'（不回） }；沒有是程式沒有設 ALPN
  *   sid：TLS 1.2 的 session ID 長度；tickets：有開 session ticket；time：亂數的前 4 個位元組是伺服器的時間；quiet：交握失敗不送 alert 直接關
+ *   dh：固定的 DH 質數（沒有就照憑證的強度自動挑）；certReq：一定要求用戶端憑證（CertificateRequest）
  */
 const TLS_LIB = {
   openssl: { vers: [0x0303, 0x0304], tls13: OSSL_TLS13, ciphers: OSSL_ORDER, groups: OSSL_GROUPS, sid: 32, tickets: true },
@@ -531,7 +568,8 @@ const TLS_PROGS = {
   fortigui: { lib: 'openssl', prefer: true, ciphers: [0x003d, 0xc030, 0xc028, 0x003c, 0xc02f, 0xc027] },
   fortivpn: { lib: 'openssl', prefer: true, ciphers: [0xc030, 0xc02f, 0xcca8] },
   // IOS XE 17.9 的網頁（nginx 加 Cisco 的 OpenSSL；ip http secure-ciphersuite 的預設只剩 SHA-2 與 AEAD；ECDHE 只有 secp256r1）
-  iosxe: { lib: 'openssl', dhe: true, groups: [23], tls13: [0x1301, 0x1302, 0x1303],
+  // （群組沒有 X25519，nsock 的交握真的會多一趟 HelloRetryRequest；要不要照真的改是 PLAN 的 ❓，先關著）
+  iosxe: { lib: 'openssl', dhe: true, groups: [23], tls13: [0x1301, 0x1302, 0x1303], hrrOff: true,
     ciphers: [0x003c, 0x003d, 0x009c, 0x009d, 0x0067, 0x006b, 0x009e, 0x009f, 0xc027, 0xc028, 0xc02f, 0xc030, 0xc02b, 0xc02c], alpn: { list: ['http/1.1'], miss: 'alert' } },
   // IOS 15.2(7)E（2960-CX）：TLS 1.0 – 1.2、照用戶端的順序；預設的套件與亂數裡有沒有時間查不到
   ios: { lib: 'cisco', dhe: true, groups: [23], ciphers: [0x002f, 0x0035, 0x0033, 0xc014, 0xc013], time: true },
@@ -539,6 +577,18 @@ const TLS_PROGS = {
   ros: { lib: 'ros', groups: [23], ciphers: [0x002f, 0x0035, 0x000a, 0xc013, 0xc014, 0xc02f, 0xc030], time: true },
   // slapd（OpenLDAP 2.6.7 加 GnuTLS 3.8.3 的 NORMAL；沒有 TLSDHParamFile 就沒有 DHE；slapd 不送 alert；延伸欄位的順序每次打亂）
   slapd: { lib: 'gnutls', tickets: false, quiet: true },
+  // MySQL 8.0（viosslfactories.cc：tls_version 是 TLSv1.2,TLSv1.3，沒有伺服器優先；dh_ecdh_config.h：群組只有 P-256、P-384、P-521，DH 固定 ffdhe2048；
+  // SSL_VERIFY_PEER 一定送 CertificateRequest；session cache 與 ticket 開著）。加密套件是 8.0 的清單裡 OpenSSL 3 還有的
+  mysql80: { lib: 'openssl', groups: [23, 24, 25], dhe: true, dh: FFDHE2048, certReq: true,
+    ciphers: [0xc02b, 0xc02c, 0xc02f, 0xc023, 0xc027, 0xc030, 0xc024, 0xc028, 0x009e, 0x0067, 0x006b, 0x009f, 0xc013, 0xc009, 0xc014, 0xc00a, 0x0033, 0x0039, 0x009c, 0x009d, 0x003c, 0x003d, 0x0035, 0x002f] },
+  // MySQL 8.4（tls_ciphers.h 的 default_tls12_ciphers、default_tls13_ciphers；群組與 DH 跟 8.0 一樣）；9.x 的 DH 改成自動挑
+  mysql84: { lib: 'openssl', groups: [23, 24, 25], dhe: true, dh: FFDHE2048, certReq: true, tls13: [0x1301, 0x1302, 0x1303, 0x1304],
+    ciphers: [0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca9, 0xcca8, 0xc0ad, 0xc0ac, 0x009e, 0x009f, 0xc09f, 0xc09e, 0xccaa] },
+  mysql9: { lib: 'openssl', groups: [23, 24, 25], dhe: true, certReq: true, tls13: [0x1301, 0x1302, 0x1303, 0x1304],
+    ciphers: [0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca9, 0xcca8, 0xc0ad, 0xc0ac, 0x009e, 0x009f, 0xc09f, 0xc09e, 0xccaa] },
+  // PostgreSQL 16（be-secure-openssl.c 與 guc_tables.c 的預設：TLS 1.2 起；ssl_ciphers HIGH:MEDIUM:+3DES:!aNULL、ssl_prefer_server_ciphers on；
+  // ssl_ecdh_curve prime256v1 用 SSL_CTX_set_tmp_ecdh，群組就只剩它；DH 是 libpq-be.h 的 FILE_DH2048（RFC 3526）；SSL_OP_NO_TICKET、session cache 關掉、不送 NewSessionTicket）
+  postgres: { lib: 'openssl', prefer: true, groups: [23], dhe: true, dh: MODP2048, tickets: false, sid: 0 },
   // Portainer（Go 1.23 的 crypto/tls：MinVersion TLS 1.2、自己的加密套件清單（ECDHE 與 TLS_RSA 的 GCM，沒有 TLS_RSA 的 CBC 與 DHE）；net/http 關掉 HTTP/2，ALPN 只有 http/1.1）
   portainer: { lib: 'go', ciphers: [0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0x009c, 0x009d, 0xc009, 0xc00a, 0xc013, 0xc014], alpn: { list: ['http/1.1'], miss: 'alert' } },
 };
@@ -616,7 +666,7 @@ export function tlsServerFlight(t, hs, cv) {
     // 對得上的 key_share：ServerHello、ChangeCipherSpec，之後的都加密了（長度照 nsock 那邊的模型）
     const e = exts([sv, tlsExt(0x33, be16(share) + be16(GROUP_KEY[share] || 32) + rndBytes(GROUP_KEY[share] || 32))]);
     const b = '\x03\x03' + rndBytes(32) + C(ch.sid.length) + ch.sid + be16(cs) + '\0' + be16(e.length) + e;
-    const rest = tlsShake(t, t.seed + ':' + Math.random()).sf.slice(5 + 4 + 118);
+    const rest = tlsShake(t, t.seed + ':' + Math.random(), { hrr: false }).sf.slice(5 + 4 + 118);
     return [ev(rec(0x16, 0x0303, C(2) + be24(b.length) + b) + rest, work(0.0012))];
   }
   // ── TLS 1.2 以前 ──
@@ -665,8 +715,8 @@ export function tlsServerFlight(t, hs, cv) {
     let params;
     if (S[0] === 'dhe') {
       const sec = key.bits >= 7680 ? 192 : key.bits >= 4096 ? 152 : key.bits >= 3072 ? 128 : 112; // OpenSSL 的 ssl_get_auto_dh：照憑證的安全強度
-      const plen = { 112: 256, 128: 384, 152: 512, 192: 1024 }[sec];
-      const p = plen === 256 ? MODP2048 : '\xff\xff\xff\xff\xff\xff\xff\xff' + noiseBytes('modp' + plen, plen - 16) + '\xff\xff\xff\xff\xff\xff\xff\xff';
+      const plen = P.dh ? P.dh.length : { 112: 256, 128: 384, 152: 512, 192: 1024 }[sec];
+      const p = P.dh || plen === 256 ? P.dh || MODP2048 : '\xff\xff\xff\xff\xff\xff\xff\xff' + noiseBytes('modp' + plen, plen - 16) + '\xff\xff\xff\xff\xff\xff\xff\xff';
       params = be16(p.length) + p + be16(1) + '\x02' + be16(plen) + C(1 + Math.floor(Math.random() * 254)) + rndBytes(plen - 1);
     } else {
       const n = GROUP_KEY[ecGroup] || 65;
@@ -680,28 +730,51 @@ export function tlsServerFlight(t, hs, cv) {
     const ske = params + (v >= 0x0303 ? be16(sa) : '') + be16(sig.length) + sig;
     out += rec(0x16, v, C(12) + be24(ske.length) + ske);
   }
+  if (P.certReq) {
+    // CertificateRequest（OpenSSL 的 tls_construct_certificate_request）：憑證的種類 rsa_sign、dss_sign、ecdsa_sign，TLS 1.2 的簽章演算法，CA 的清單是空的
+    const sa = OSSL_SIGALGS.map(be16).join('');
+    const cr = C(3, 1, 2, 64) + (v >= 0x0303 ? be16(sa.length) + sa : '') + be16(0);
+    out += rec(0x16, v, C(13) + be24(cr.length) + cr);
+  }
   out += rec(0x16, v, C(14, 0, 0, 0));
   return [ev(out, work(S[0] === 'rsa' ? 0.0012 : 0.0025))];
 }
 /**
  * nmap（nsock 的 SSL 連線，OpenSSL 3.0）與伺服器的 TLS 交握：各段在線路上的大小（內容是加密過的，看起來是亂數）。
- * TLS 1.3：ClientHello → ServerHello + ChangeCipherSpec + 加密的（EncryptedExtensions、Certificate、CertificateVerify、Finished）→ ChangeCipherSpec + Finished；
- * 伺服器之後再送兩張 NewSessionTicket（OpenSSL 的預設）
+ * TLS 1.3：ClientHello → ServerHello + ChangeCipherSpec + 加密的（EncryptedExtensions、（CertificateRequest、）Certificate、CertificateVerify、Finished）→
+ * ChangeCipherSpec +（空的 Certificate +）Finished；伺服器之後再送兩張 NewSessionTicket（OpenSSL 的預設）。
+ * 伺服器的群組沒有 X25519（OpenSSL 的用戶端只送 X25519 的 key_share）：先回 HelloRetryRequest + ChangeCipherSpec（hrr），
+ * 用戶端再送 ChangeCipherSpec + 第二個 ClientHello（ch2，key_share 換成伺服器要的群組），之後的 ServerHello 後面就沒有 ChangeCipherSpec。
+ * o.hrr = false：不管群組（腳本自己送 ClientHello 的時候，用它的後半段）
  */
-export function tlsShake(t, seed) {
+export function tlsShake(t, seed, o = {}) {
+  const P = t.prog ? tlsProf(t) : null;
+  // HelloRetryRequest 挑的群組：OpenSSL 用戶端預設的 supported_groups 裡伺服器也有的（伺服器優先的照伺服器的順序）
+  const hrrG = o.hrr === false || !P || P.hrrOff || P.vers[1] < 0x0304 || !P.groups || P.groups.includes(29) ? null
+    : P.prefer ? P.groups.find((g) => OSSL_GROUPS.includes(g)) : OSSL_GROUPS.find((g) => P.groups.includes(g));
+  const share = hrrG != null ? GROUP_KEY[hrrG] || 65 : 32;
+  const certReq = !!(P && P.certReq);
   // 有 SNI 的話 ClientHello 多一個 server_name 延伸欄位：類型 2 + 長度 2 + 清單長度 2 + 名稱類型 1 + 名稱長度 2 + 名稱
   const chLen = 0x1fb - 4 + (t.sni ? 9 + t.sni.length : 0);
   const ch = rec(0x16, 0x0301, C(1) + be24(chLen) + noiseBytes('ch' + seed, chLen));
+  // HelloRetryRequest：版本 2 + 亂數 32 + session ID（1 + 32）+ 套件 2 + 壓縮 1 + 延伸欄位（2 + supported_versions 6 + key_share 的群組 6）
+  const hrr = hrrG == null ? null : rec(0x16, 0x0303, C(2) + be24(84) + noiseBytes('hr' + seed, 84)) + rec(0x14, 0x0303, C(1));
+  const ch2 = hrrG == null ? null : rec(0x14, 0x0303, C(1)) + rec(0x16, 0x0303, C(1) + be24(chLen + share - 32) + noiseBytes('c2' + seed, chLen + share - 32));
   // TLS 1.3 的 Certificate：標頭 4 + context 1 + 清單長度 3 + 每張（長度 3 + DER + 延伸欄位的長度 2）
   const cert = t.chain && t.chain.length ? 4 + 1 + 3 + t.chain.reduce((a, d) => a + 3 + d.length + 2, 0) : (t.certLen || 900) + 120;
   // CertificateVerify：標頭 4 + 演算法 2 + 長度 2 + 簽章（RSA 是金鑰的位元組數，ECDSA 的 DER 大約 71）
   const pk = t.chain && t.chain.length && certInfo(t.chain[0]) ? certInfo(t.chain[0]).pubkey : null;
   const cv = 4 + 2 + 2 + (pk ? (pk.type === 'ec' ? 71 : pk.bits / 8) : 256);
-  const sf = rec(0x16, 0x0303, C(2) + be24(118) + noiseBytes('sh' + seed, 118)) + rec(0x14, 0x0303, C(1))
-    + rec(0x17, 0x0303, noiseBytes('ee' + seed, 27 + 17)) + rec(0x17, 0x0303, noiseBytes('ct' + seed, cert + 17)) + rec(0x17, 0x0303, noiseBytes('cv' + seed, cv + 17)) + rec(0x17, 0x0303, noiseBytes('fn' + seed, 52 + 17));
-  const cf = rec(0x14, 0x0303, C(1)) + rec(0x17, 0x0303, noiseBytes('cf' + seed, 52 + 17));
+  // CertificateRequest：標頭 4 + context 1 + 延伸欄位的長度 2 + signature_algorithms（4 + 2 + 每個演算法 2）
+  const cr = certReq ? rec(0x17, 0x0303, noiseBytes('cr' + seed, 4 + 1 + 2 + 4 + 2 + OSSL_SIGALGS.length * 2 + 17)) : '';
+  // ServerHello：版本 2 + 亂數 32 + session ID 33 + 套件 2 + 壓縮 1 + 延伸欄位（2 + supported_versions 6 + key_share 8 + 金鑰）
+  const sh = 86 + share;
+  const sf = rec(0x16, 0x0303, C(2) + be24(sh) + noiseBytes('sh' + seed, sh)) + (hrr ? '' : rec(0x14, 0x0303, C(1)))
+    + rec(0x17, 0x0303, noiseBytes('ee' + seed, 27 + 17)) + cr + rec(0x17, 0x0303, noiseBytes('ct' + seed, cert + 17)) + rec(0x17, 0x0303, noiseBytes('cv' + seed, cv + 17)) + rec(0x17, 0x0303, noiseBytes('fn' + seed, 52 + 17));
+  // 用戶端：ChangeCipherSpec（HelloRetryRequest 之後已經送過了）、沒有憑證就回空的 Certificate（標頭 4 + context 1 + 清單長度 3）、Finished
+  const cf = (hrr ? '' : rec(0x14, 0x0303, C(1))) + (certReq ? rec(0x17, 0x0303, noiseBytes('cc' + seed, 8 + 17)) : '') + rec(0x17, 0x0303, noiseBytes('cf' + seed, 52 + 17));
   const tk = t.tickets === 0 ? '' : rec(0x17, 0x0303, noiseBytes('t1' + seed, 233)) + rec(0x17, 0x0303, noiseBytes('t2' + seed, 233));
-  return { ch, sf, cf, tk };
+  return { ch, sf, cf, tk, hrr, ch2 };
 }
 /** TLS 1.3 的應用資料在線路上：每一筆紀錄是 5 個位元組的標頭＋內容＋1（內容的種類）＋16（AEAD 的標籤） */
 export function tlsWrap(data, seed) {
@@ -718,37 +791,59 @@ const mysqlConns = new Map();
 export function srvReset() { mysqlConns.clear(); }
 /** 單元測試直接拿幾個 HTTP 伺服器來用（關卡裡不一定有用 Apache 或 Go 的 HTTPS 伺服器） */
 export const HTTP_MODELS = { nginxSrv, apacheSrv, goHttpSrv };
-/** MySQL 8.0：連上就送 Handshake v10（版本、連線編號、20 個位元組的 salt、caching_sha2_password）；收到不是 HandshakeResponse 的東西回錯誤關掉 */
-function mysqlSrv(ver, seed) {
+/** mysqld 的 TLS：版本挑設定，憑證鏈是自己產生的伺服器憑證加上 CA（OpenSSL 用 ca.pem 自動補上憑證鏈） */
+const mysqlProg = (ver) => (/^8\.0\./.test(ver) ? 'mysql80' : /^8\./.test(ver) ? 'mysql84' : 'mysql9');
+function mysqlTls(ver, certs, sni) {
+  const chain = [certDer(certs.server), certDer(certs.ca)];
+  return { lib: 'openssl', prog: mysqlProg(ver), chain, sni, certLen: chain.reduce((a, x) => a + x.length, 0) };
+}
+/**
+ * MySQL 8.0：連上就送 Handshake v10（版本、連線編號、20 個位元組的 salt、caching_sha2_password）；收到不是 HandshakeResponse 的東西回錯誤關掉。
+ * o.tls：SSL request（32 個位元組、能力旗標有 CLIENT_SSL）之後 SSL_accept（parse_client_handshake_packet），之後的封包在 TLS 裡、序號從 2 起
+ */
+function mysqlSrv(ver, seed, o = {}) {
   const n = (mysqlConns.get(seed) || 0) + 1;
   mysqlConns.set(seed, n);
   const id = 8 + n;
   const salt = noiseBytes('salt' + seed + id, 20, 0x21, 0x7e);
   const p = C(10) + ver + '\0' + le32(id) + salt.slice(0, 8) + '\0' + '\xff\xff' + C(0xff) + '\x02\0' + '\xff\xdf' + C(21) + '\0'.repeat(10) + salt.slice(8) + '\0' + 'caching_sha2_password\0';
-  let buf = '', done = false;
+  let buf = '', done = false, want = 1;
+  const g = o.tls ? tlsGate(o.tls) : null;
   return {
     open: () => [ev(le16(p.length) + '\0' + '\0' + p, work(0.0009))],
+    starttls: () => (g ? g.starttls() : null),
     data(b) {
+      if (g && g.waiting) return g.feed(b);
       if (done) return [];
       buf += b;
       if (buf.length < 4) return [];
+      const seq = buf.charCodeAt(3), len = buf.charCodeAt(0) | (buf.charCodeAt(1) << 8) | (buf.charCodeAt(2) << 16);
+      if (g && !g.on && seq === 1 && len >= 32 && buf.length >= 4 + len && (buf.charCodeAt(5) & 0x08)) {
+        const rest = buf.slice(4 + len);
+        buf = ''; want = 2; g.pend();
+        return rest ? g.feed(rest) : [];
+      }
       done = true;
-      // 序號不是 1：Got packets out of order（ER_NET_PACKETS_OUT_OF_ORDER 1156）；序號對、內容太短：Bad handshake（1043）
-      const seq = buf.charCodeAt(3);
-      const msg = seq !== 1 ? '\xff' + le16(1156) + '#08S01Got packets out of order' : '\xff' + le16(1043) + '#08S01Bad handshake';
-      return [ev(le16(msg.length) + '\0' + C(seq !== 1 ? 1 : 2) + msg, work()), fin()];
+      // 序號不對：Got packets out of order（ER_NET_PACKETS_OUT_OF_ORDER 1156）；序號對、內容太短：Bad handshake（1043）
+      const msg = seq !== want ? '\xff' + le16(1156) + '#08S01Got packets out of order' : '\xff' + le16(1043) + '#08S01Bad handshake';
+      return [ev(le16(msg.length) + '\0' + C(seq !== want ? want : want + 1) + msg, work()), fin()];
     },
   };
 }
 /**
  * PostgreSQL（postmaster.c 的 ProcessStartupPacket）：先讀 4 個位元組的長度，不合理（< 8 或 > 10000）就直接關（記一筆 invalid length of startup packet）；
- * 協定版本不是 3：回 FATAL 的 ErrorResponse（0A000 unsupported frontend protocol）再關；SSLRequest 回 'S'（Ubuntu 預設 ssl = on）
+ * 協定版本不是 3：回 FATAL 的 ErrorResponse（0A000 unsupported frontend protocol）再關。
+ * SSLRequest：o.tls（Ubuntu 的 pg_createcluster 設了 ssl = on、snakeoil）回 'S' 再交握（之後的封包在 TLS 裡，交握之後再送 SSLRequest 就是不支援的協定）；
+ * 沒有（Docker 的映像檔，ssl 預設 off）回 'N'
  */
-function pgSrv(major, file, line) {
+function pgSrv(major, file, line, o = {}) {
   let buf = '', done = false;
+  const g = o.tls ? tlsGate(o.tls) : null;
   return {
     open: () => [],
+    starttls: () => (g ? g.starttls() : null),
     data(b) {
+      if (g && g.waiting) return g.feed(b);
       if (done) return [];
       buf += b;
       if (buf.length < 4) return [];
@@ -757,7 +852,13 @@ function pgSrv(major, file, line) {
       if (buf.length < len) return [];
       done = true;
       const ma = (buf.charCodeAt(4) << 8) | buf.charCodeAt(5), mi = (buf.charCodeAt(6) << 8) | buf.charCodeAt(7);
-      if (ma === 1234 && mi === 5679) { done = false; buf = buf.slice(len); return [ev('S', work())]; }
+      if (ma === 1234 && mi === 5679 && !(g && g.on)) {
+        done = false; buf = buf.slice(len);
+        if (!g) return [ev('N', work())];
+        g.pend();
+        const rest = buf; buf = '';
+        return [ev('S', work()), ...(rest ? g.feed(rest) : [])];
+      }
       if (ma === 1234 && mi === 5680) { done = false; buf = buf.slice(len); return [ev('N', work())]; }
       if (ma === 1234 && mi === 5678) return [fin(work())];
       if (ma === 3) return [ev(pgErr('FATAL', '28000', 'no PostgreSQL user name specified in startup packet', file, line + 74, 'ProcessStartupPacket'), work()), fin()];
@@ -831,11 +932,15 @@ const ber = (tag, body) => C(tag) + (body.length < 128 ? C(body.length) : body.l
  *   LDAPv2 的 bind → protocolError「historical protocol version requested, use LDAPv3 instead」（連線不關）
  *   不是 LDAPMessage（第一個位元組不是 0x30）→ 收完那一段就斷線
  */
-function slapdSrv() {
+function slapdSrv(o = {}) {
   let buf = '';
+  // StartTLS（starttls.c）：TLS 設好了才有（main.c 的 LDAP_OPT_X_TLS_NEWCTX 成功才 load_extop）
+  const g = o.tls ? tlsGate(o.tls, !!o.on) : null;
   return {
     open: () => [],
+    starttls: () => (g ? g.starttls() : null),
     data(b) {
+      if (g && g.waiting) return g.feed(b);
       buf += b;
       const out = [];
       while (buf.length >= 2) {
@@ -850,6 +955,8 @@ function slapdSrv() {
         const r = ldapOp(pdu.slice(1 + L[1]));
         if (!r) return [...out, fin(work())];
         out.push(...r.map((d, k) => ev(d, work(0.0004) + k * 0.00005)));
+        // StartTLS 答應了：connection_read 下一次讀就是 TLS 的 accept（已經收到的也算）
+        if (g && g.waiting) { const rest = buf; buf = ''; if (rest) out.push(...g.feed(rest)); return out; }
       }
       return out;
     },
@@ -870,6 +977,18 @@ function slapdSrv() {
       return [msg(ber(0x64, ber(4, '') + attrs)), msg(ber(0x65, ber(0x0a, '\0') + ber(4, '') + ber(4, '')))];
     }
     if (op === 0x42) return null; // unbind
+    if (op === 0x77) { // ExtendedRequest（extended.c 的 do_extended、fe_extended）：requestName [0]、requestValue [1]
+      const L = berLen(rest, 1), inner = rest.slice(1 + L[1], 1 + L[1] + L[0]);
+      if (inner.charCodeAt(0) !== 0x80) return null; // 解不開：send_ldap_discon（decoding error）
+      const L2 = berLen(inner, 1), oid = inner.slice(1 + L2[1], 1 + L2[1] + L2[0]), after = inner.slice(1 + L2[1] + L2[0]);
+      // ExtendedResponse：沒有 responseName、responseValue（starttls_extop 沒設 sr_rspoid）
+      const xr = (code, text) => [msg(ber(0x78, ber(0x0a, C(code)) + ber(4, '') + ber(4, text)))];
+      if (oid !== '1.3.6.1.4.1.1466.20037' || !g) return xr(2, 'unsupported extended operation');
+      if (after.length) return xr(2, 'no request data expected');
+      if (g.on) return xr(1, 'TLS already started');
+      g.pend();
+      return xr(0, '');
+    }
     return [msg(ber(0x65 + 0, ber(0x0a, '\x02') + ber(4, '') + ber(4, 'unknown operation')))];
   }
 }
@@ -1098,6 +1217,8 @@ export function srvAt(state, respId, dst, port, env) {
   // clock()：這台設備自己的時鐘（毫秒；沒對時的 IOS 交換器從 1993 年算起），亂數裡放時間的 TLS 實作用
   const clock = () => deviceTime(state, d).ms + (now() - SIM_EPOCH - (state.clock || 0) * 1000);
   const tls = (key, t, app, plainApp) => ({ key, tls: { seed, sni, ...t }, app, raw: () => tlsRaw({ seed, sni, now, clock, ...t }, plainApp || app) });
+  // STARTTLS 之後的 TLS 設定（伺服器模型的 tlsGate 用）
+  const stls = (t) => () => ({ seed, sni, now, clock, ...t });
   // 網際網路上的主機
   if (d.kind === 'internet') {
     const h = (d.inet.hosts || []).find((x) => parseIp(x.ip) === dst) || {};
@@ -1158,8 +1279,9 @@ export function srvAt(state, respId, dst, port, env) {
     case 'telnetd': return plain('telnetd', telnetdSrv);
     case 'master': {
       const fq = host.includes('.') ? host : domain ? `${host}.${domain}` : host;
-      if (port === 465) return tls('postfix', withCert({ lib: 'openssl', prog: 'postfix' }, snakeoilCert(d)), () => postfixSrv(fq));
-      return plain('postfix', () => postfixSrv(fq));
+      const t = withCert({ lib: 'openssl', prog: 'postfix' }, snakeoilCert(d));
+      if (port === 465) return tls('postfix', t, () => postfixSrv(fq));
+      return plain('postfix', () => postfixSrv(fq, { tls: stls(t) }));
     }
     case 'named': return plain('named', () => bindSrv(VERS.bind, host));
     case 'nginx': case 'apache2': {
@@ -1172,10 +1294,15 @@ export function srvAt(state, respId, dst, port, env) {
       const plainApp = ap ? mk(false) : () => nginxSrv(webX(d), soft, { now, port, ip, plainTls: true });
       return tls(k, withCert({ lib: 'openssl', prog: k, plain: ap ? null : 'nginx' }, cert, !!(d.web && d.web.chain)), mk(true), plainApp);
     }
-    case 'slapd': return port === 636 ? tls('slapd', withCert({ lib: 'gnutls', prog: 'slapd', tickets: 0 }, snakeoilCert(d)), slapdSrv) : plain('slapd', slapdSrv);
+    case 'slapd': {
+      // 開著 636 的有設 TLS（同一份 snakeoil）：389 的 StartTLS 也用它；沒有設的（Ubuntu 的預設）沒有 StartTLS
+      const t = withCert({ lib: 'gnutls', prog: 'slapd', tickets: 0 }, snakeoilCert(d));
+      const tlsOk = (d.services || []).some((s) => s.proto === 'tcp' && +s.port === 636);
+      return port === 636 ? tls('slapd', t, () => slapdSrv({ tls: stls(t), on: true })) : plain('slapd', () => slapdSrv(tlsOk ? { tls: stls(t) } : {}));
+    }
     case 'smbd': return plain('smbd', smbSrv);
-    case 'mysqld': return plain('mysqld', () => mysqlSrv(VERS.mysql, seed));
-    case 'postgres': return plain('postgres', () => pgSrv(16, 'postmaster.c', 2186));
+    case 'mysqld': { const t = mysqlTls(VERS.mysql, mysqlCerts(VERS.mysql, d.id), sni); return plain('mysqld', () => mysqlSrv(VERS.mysql, seed, { tls: stls(t) })); }
+    case 'postgres': { const t = withCert({ lib: 'openssl', prog: 'postgres', tickets: 0 }, snakeoilCert(d)); return plain('postgres', () => pgSrv(16, 'postmaster.c', 2186, { tls: stls(t) })); }
     case 'xrdp': return plain('xrdp', xrdpSrv);
     case 'rsync': return plain('rsync', rsyncSrv);
     case 'cupsd': return plain('cupsd', () => cupsSrv({ now }));
@@ -1206,7 +1333,12 @@ function ctrModel(ctr, port, o) {
     const chain = certChain(portainerCert()), t = { seed: o.seed, lib: 'go', prog: 'portainer', now: o.now, chain, sni: o.sni || null, certLen: chain[0].length };
     return { key: 'ctr-portainer', tls: { ...t, tickets: 1 }, app: () => goHttpSrv((q) => containerReply({ image: ctr.image, host: q.host || o.ip, port, path: q.uri, https: true, method: q.method, now: now() })), raw: () => tlsRaw(t, null) };
   }
-  if (b === 'mysql') return plain('ctr-mysql', () => mysqlSrv(/^\d+\.\d+\.\d+$/.test(tag) ? tag : /^8\.0/.test(tag) ? '8.0.40' : /^8/.test(tag) ? '8.4.3' : '9.1.0', o.seed));
+  if (b === 'mysql') {
+    // 容器第一次啟動時（docker-entrypoint.sh 的 mysqld --initialize-insecure）自己產生憑證
+    const ver = /^\d+\.\d+\.\d+$/.test(tag) ? tag : /^8\.0/.test(tag) ? '8.0.40' : /^8/.test(tag) ? '8.4.3' : '9.1.0';
+    const t = mysqlTls(ver, mysqlCerts(ver, 'ctr:' + ctr.id, SIM_EPOCH + (ctr.created || 0) * 1000), o.sni || null);
+    return plain('ctr-mysql', () => mysqlSrv(ver, o.seed, { tls: () => ({ seed: o.seed, now: o.now, ...t }) }));
+  }
   if (b === 'postgres') return plain('ctr-postgres', () => pgSrv(17, 'backend_startup.c', 425));
   if (b === 'redis') return plain('ctr-redis', redisSrv);
   return plain('ctr', silent);

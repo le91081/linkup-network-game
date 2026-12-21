@@ -159,3 +159,9 @@
     - 連線用 comm.opencon（逾時、recv_before 與 lines / bytes）；NSE 的 socket:reconnect_ssl（nsock 的 SSL reconnection requested、`--script-trace` 的 SSL RECONNECT，讀到的不是 TLS 是 OpenSSL 的 wrong version number）；nmap.new_try 的例外照 nse_main 結束執行緒（`-d` 的 Finished … Reason）
     - host.registry.starttls 記下每個埠第一次的結果與 mutex；getCertificate 照順序試 TDS 包起來的、STARTTLS 之後 reconnect_ssl、nsock 的 SSL 連線、自己交握；拿掉 ssl-cert 在這些埠上的「還沒做」提示
     - 遊戲裡的伺服器還不會答應 STARTTLS（Postfix 回 502、vsftpd 回 530、slapd 不認得、MySQL 回錯誤、PostgreSQL 回 S 卻不交握），ssl-cert 照原始碼失敗，伺服器的部分是 (f4d2)
+  - (f4d2) STARTTLS 的伺服器（2026-12-21）：伺服器答應了之後等交握，nsock 的 reconnect_ssl 照這個程式的 TLS 設定交握（之後的資料是加密的），腳本自己送的 ClientHello 照各家的 TLS 回，送明文就關
+    - Postfix 的 25 與 587（main.cf.tls）：`220 2.0.0 Ready to start TLS`、有參數 501、同一次收到的明文丟掉；交握之後 EHLO 不列 STARTTLS，再 STARTTLS 是 554。vsftpd 照預設（ssl_enable = NO）本來就回 530
+    - slapd：開著 636 的有設 TLS，389 的 StartTLS 成功（14 個位元組）再用 GnuTLS 交握；交握之後或 636 上再要是 `TLS already started`，帶 requestValue 是 `no request data expected`；沒有設 TLS 的回 `unsupported extended operation`
+    - MySQL：SSL request 之後交握；mysqld 自己產生的 CA 與伺服器憑證（CN 帶版本、序號 1 與 2、十年、只有 basicConstraints，憑證鏈帶著 CA；容器從第一次啟動算）；8.0、8.4、9.x 各自的加密套件，群組只有 P-256 / P-384 / P-521，DH 固定 ffdhe2048（9.x 自動），一定要求用戶端憑證
+    - PostgreSQL 16：SSLRequest 回 S 再交握（snakeoil、TLS 1.2 起、伺服器的順序、只有 secp256r1、RFC 3526 的 DH、沒有 ticket 與 session cache），交握之後再送 SSLRequest 是不支援的協定；Docker 的映像檔回 N
+    - nsock 的交握：伺服器的群組沒有 X25519 先 HelloRetryRequest（多一趟來回），要求用戶端憑證的多一個 CertificateRequest、用戶端回空的 Certificate；TLS 1.2 的整批也有 CertificateRequest

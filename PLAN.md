@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f4d2) STARTTLS 的伺服器；之後是 (f4d3)、(f5)、(f6)、(g)、收尾，再改 169.254 |
-| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d1) STARTTLS 的用戶端）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (f4d1) 時查到的三項（第 64 階段的表最後三列，❓） |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f4d3) 用 STARTTLS 的腳本；之後是 (f5)、(f6)、(g)、收尾，再改 169.254 |
+| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d1)、(f4d2) STARTTLS 的用戶端與伺服器）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
+| 等你決定 | 做 (f4d1)、(f4d2) 時查到的六項（第 64 階段的表最後六列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -57,8 +57,7 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f4d2) STARTTLS 的伺服器 | 🔨 | Postfix（Ubuntu 的 main.cf：smtpd_tls_security_level = may、snakeoil 憑證，EHLO 列出 STARTTLS、`220 2.0.0 Ready to start TLS`）、vsftpd（ssl_enable = NO：AUTH TLS 回 `530 Please login with USER and PASS.`）、slapd（StartTLS 的 extended operation；有沒有設 TLS 照 636 有沒有開）、MySQL 8（自動產生的 CA 與伺服器憑證，SSL request 之後交握）、PostgreSQL（Ubuntu 的套件 ssl = on 用 snakeoil，Docker 的映像檔回 N）；各家照原始碼與預設設定，查不到的寫進 limits.md | 中等 |
-| (f4d3) 用 STARTTLS 的腳本 | ⬜ | ssl-cert、ssl-date、tls-alpn、tls-nextprotoneg 在這些埠上照真的跑（sslv2 照原始碼）；-d 的除錯行與 -oX；單元測試（包括 host.registry 記著失敗過的埠：`Previous STARTTLS attempt failed`） | 小到中等 |
+| (f4d3) 用 STARTTLS 的腳本 | 🔨 | ssl-cert、ssl-date、tls-alpn、tls-nextprotoneg 在這些埠上照真的跑（sslv2 照原始碼）；-d 的除錯行與 -oX；單元測試（包括 host.registry 記著失敗過的埠：`Previous STARTTLS attempt failed`） | 小到中等 |
 | (f5) 其他服務的腳本 | ⬜ | ftp-anon / ftp-syst、smtp-commands、mysql-info、dns-nsid / dns-recursion、ntp-info、rtsp-methods、sip-methods、snmp-sysdescr 等（`rpcinfo` 已經在 (c3a3) 做好） | 中等 |
 | (f6) 主機腳本 | ⬜ | smb2-security-mode、smb2-time、smb-os-discovery、nbstat、clock-skew | 小到中等 |
 | (g) 其他選項 | ⬜ | `--iflist`、`-sN` / `-sF` / `-sX`、`--stats-every` | 小 |
@@ -66,6 +65,9 @@
 | NSE 的 SSL 連線失敗時少一行 | ❓ | 做 (f4d1) 時查到的：SSL 交握失敗時，nsock 的 handle_connect_result 會印 OpenSSL 的錯誤（例如 `EID 57 error:0A00010B:SSL routines::wrong version number`，`-d2` 或 `--packet-trace` 看得到）。遊戲的 `-sV` 有印，NSE 的 `socket:connect(…, "ssl")` 沒有印（這次新做的 `reconnect_ssl` 有印）。要不要補上 | 小 |
 | sslcert 自己交握失敗時多一行 | ❓ | 做 (f4d1) 時查到的：getCertificate 的最後一步（自己送 ClientHello）失敗時，遊戲多印一行 handshake_cert 的錯誤（`-d` 的 `Server did not handshake`）；sslcert.lua 沒有印這一行（handshake_cert 自己的 `no record: …` 照樣要印）。要不要拿掉 | 小 |
 | 先打招呼的伺服器先回答了 | ❓ | 做 (f4d1) 時查到的：Postfix、vsftpd 這類一連上就送歡迎訊息的伺服器（nmap-srv.js 的 lineSrv），用戶端一連上就送資料的話（`shortport.ssl` 的探測就是這樣），回應（Postfix 的 `502`）比 `220` 早到；真的程式是送完歡迎訊息才讀指令。要不要改成歡迎訊息送出去之前收到的資料等送完再處理 | 小 |
+| 網際網路上的郵件伺服器的 STARTTLS | ❓ | 做 (f4d2) 時查到的：網際網路上的郵件主機的 EHLO 也列了 STARTTLS，但遊戲沒有給它們憑證，STARTTLS 現在回 `502 5.5.2 Error: command not recognized`。建議跟網際網路上的網站一樣給公開 CA 簽的憑證（名稱是 MX 的名稱），TLS 照 Postfix 的設定 | 小 |
+| IOS XE 的網頁沒有 X25519 | ❓ | 做 (f4d2) 時查到的：遊戲裡 IOS XE 網頁的 TLS 群組只有 secp256r1；nmap（OpenSSL 3.0）只送 X25519 的 key_share，真的會多一趟 HelloRetryRequest，遊戲的 nsock 交握現在沒有。要不要照 (f4d2a) 的作法一起改 | 小 |
+| Postfix 的 TLS 1.3 只送一張 NewSessionTicket | ❓ | 做 (f4d2) 時查到的：Postfix 的 tls_server.c 呼叫 `SSL_CTX_set_num_tickets(ctx, 1)`，TLS 1.3 交握之後只送一張 NewSessionTicket；遊戲的 465 與 STARTTLS 之後現在都送兩張（OpenSSL 的預設）。要不要照真的改 | 小 |
 
 ### 關卡
 
