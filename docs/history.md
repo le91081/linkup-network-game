@@ -165,6 +165,8 @@
     - MySQL：SSL request 之後交握；mysqld 自己產生的 CA 與伺服器憑證（CN 帶版本、序號 1 與 2、十年、只有 basicConstraints，憑證鏈帶著 CA；容器從第一次啟動算）；8.0、8.4、9.x 各自的加密套件，群組只有 P-256 / P-384 / P-521，DH 固定 ffdhe2048（9.x 自動），一定要求用戶端憑證
     - PostgreSQL 16：SSLRequest 回 S 再交握（snakeoil、TLS 1.2 起、伺服器的順序、只有 secp256r1、RFC 3526 的 DH、沒有 ticket 與 session cache），交握之後再送 SSLRequest 是不支援的協定；Docker 的映像檔回 N
     - nsock 的交握：伺服器的群組沒有 X25519 先 HelloRetryRequest（多一趟來回），要求用戶端憑證的多一個 CertificateRequest、用戶端回空的 Certificate；TLS 1.2 的整批也有 CertificateRequest
+  - (f5e) ntp-info（2026-12-21）：照腳本的原始碼：NTPv2 mode 3 的時間要求（receive timestamp 的小數照原始碼除以 0x10000000，會多 0 到 16 秒）、mode 6 的 READVAR（只看第一個片段，kvmatch 解 key=value）；comm.exchange 的逾時 5 秒（收的時候 5 + 5 秒）；datetime.record_skew 記到 host.registry（clock-skew 用）；#output > 0 才輸出，把埠改成 open，version 是 ntpd 的、有 system 的改服務資訊（hardmatched）；verbosity 0（-sC 選到的）只印 version、processor、system、refid、stratum
+    - chronyd 4.5（ntp_core.c：mode 6、7 直接丟掉，回答的版本照抄要求的）、time.google.com（Google 的說明文件：不回 mode 6、7）都只回 mode 3：輸出只有 receive time stamp，-sC 的時候只剩一行空的
   - (f5d) dns-nsid、dns-recursion（2026-12-21）：照 dns.lua 的 query（ID 1、RD；NSID 的 OPT 是 4096 加 DO；UDP 送兩次、每次等 get_default_timeout，-T3 是 4 秒；TCP 前面加長度、一直收到逾時）、processResponse（gotAnswer、getAuthDns、findNiceAnswer）與兩個腳本的原始碼
     - BIND 9.18 的 _bind view（builtin.c、config.c）：version.bind、hostname.bind、id.server 是內建的區域；id.server 的 server-id 預設 none：NODATA、authority 是 SOA（id.server. hostmaster.id.server. 0 28800 7200 604800 86400，TTL 86400），dns-nsid 只輸出 bind.version；minimal-responses 預設 no-auth-recursive：RD 的查詢不放 authority 的 NS（-sV 的 DNSVersionBindReq 也一樣）；查詢有 EDNS 就回 OPT（1232、DO 照抄）
     - dnsmasq：2.89（家用路由器）的 *.bind、*.server CHAOS 查詢自己回 NOTIMP；2.80（光纖數據機）沒有這一段，轉給上游、回的照轉；自己回答的加 OPT（4096）

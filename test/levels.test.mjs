@@ -19223,5 +19223,74 @@ console.log('\nDNS 的腳本（ui/nmap-nse.js 的 dns.lua、dns-nsid、dns-recur
     && z0.out.some((l) => l.startsWith('20.00 ') && / resolve query: id\.server$/.test(l)),
     '沒有回應：每個查詢送兩次、每次等 get_default_timeout（-T3 4 秒、-T0 10 秒），-d 印 got zero responses');
 }
+console.log('\nntp-info（ui/nmap-nse.js：mode 3 的時間要求、mode 6 的 READVAR、kvmatch、datetime.record_skew；chronyd、IOS、time.google.com 都不回 mode 6）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const run = async (lv, from, line) => {
+    const L = LEVELS.find((l) => l.id === lv), s = L.setup(); L.solve(s); settle(s);
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+  const block = (out) => { const i = out.findIndex((l) => l === '| ntp-info: '), r = []; for (let j = i; i >= 0 && j < out.length && out[j].startsWith('|'); j++) r.push(out[j]); return r; };
+  const STAMP = /^\|_  receive time stamp: 2026-01-05T01:00:\d\d$/;
+
+  const a = await run('l99', 'it', '-sU -Pn -p 123 --script ntp-info -d2 10.10.0.5'), b = block(a);
+  ok(b.length === 2 && STAMP.test(b[1]) && has(a, /^NSE: \[ntp-info M:[0-9a-f]+ 10\.10\.0\.5:123\] record_skew: -?\d/) && has(a, /^NSE: \[ntp-info M:[0-9a-f]+ 10\.10\.0\.5:123\] Test len: 1$/)
+    && has(a, /^Completed NSE at 09:00, 10\.00s elapsed$/) && has(a, /^123\/udp open  ntp/),
+    'chronyd：mode 3 回時間（receive time stamp），mode 6 的 READVAR 丟掉不回，等滿 comm.exchange 的 5 + 5 秒；記下 datetime_skew，埠改成 open');
+  const c = await run('l99', 'it', '-sU -sC -Pn -p 123 10.10.0.5');
+  ok(block(c).join('\n') === '| ntp-info: \n|_  ', '-sC（類別選到的，verbosity 0）：__tostring 只印 version、processor、system、refid、stratum，chronyd 一個都沒有，輸出只剩空的一行');
+  const d = await run('l99', 'it', '-sU -Pn -p 123 --script ntp-info 10.10.0.1'), g = await run('l04', 'pc-1', '-sU -Pn -p 123 --script ntp-info 216.239.35.0');
+  ok(block(d).length === 2 && STAMP.test(block(d)[1]) && block(g).length === 2 && STAMP.test(block(g)[1]),
+    'IOS（設了 ntp master、或已經對好時的）與 time.google.com 一樣只回 mode 3（Google 的說明文件：不回 mode 6、mode 7）');
+
+  // 離線的 ntpd：mode 6 的回應、kvmatch、小數的除法
+  const C = String.fromCharCode, be32 = (n) => C((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
+  const SEC = Math.floor(NOW / 1000) + 2208988800;
+  const VARS = 'version="ntpd 4.2.8p15@1.3728-o Wed Sep 23 11:46:38 UTC 2020 (1)", processor="x86_64",\r\nsystem="Linux/6.8.0-31-generic", leap=0, stratum=2, precision=-24,\r\nrootdelay=1.024, refid=203.0.113.5, q="a\\"b\\\\c\\n", r="open, s=1';
+  const ntpd = (vars, frac = 0x80000000) => (q) => {
+    if (q.charCodeAt(0) === 0xd3) return '\x1c\x02\x04\xe8' + '\0'.repeat(8) + 'GOOG' + '\0'.repeat(16) + be32(SEC) + be32(frac) + be32(SEC) + be32(frac);
+    if (q.charCodeAt(0) === 0x16 && vars != null) { const pad = '\0'.repeat((4 - (vars.length % 4)) % 4); return '\x16\x82\0\x01\x06\x18\0\0\0\0' + C(vars.length >> 8, vars.length & 255) + vars + pad; }
+    return null;
+  };
+  const offRun = (srv, o = {}) => {
+    const out = [];
+    const P = { number: 123, protocol: 'udp', state: 'open|filtered', ver: { name: 'ntp', conf: 3, tunnel: 'none', cpe: [] }, sd: { name: 'ntp', method: 'table', conf: 3, tunnel: 'none', cpe: [] }, scripts: [] };
+    const H = { h: {}, ip: '192.0.2.10', src: '192.0.2.1', targetname: null, name: '', toSec: 1, registry: {}, ports: [P] };
+    const S = { net: offNet(() => srv), start: 0, intensity: 7, verbose: 0, debugging: 0, excluded: () => false, hosts: [H], timing: 3,
+      out: (tt, l) => out.push(...l.split('\n').map((x) => `${tt.toFixed(2)} ${x}`)), begin() {}, finish() {}, epoch: (tt) => NOW / 1000 + tt,
+      nsock: () => {}, random: Math.random, scripts: [{ id: 'ntp-info', forced: false, named: !!o.named }] };
+    const it = nseScan(S);
+    while (!it.next().done);
+    return { out, P, H };
+  };
+  const n0 = offRun(ntpd(VARS)), n1 = offRun(ntpd(VARS), { named: true }), r0 = n0.P.scripts[0], r1 = n1.P.scripts[0];
+  ok(r0 && r0.str === '\n  version: ntpd 4.2.8p15@1.3728-o Wed Sep 23 11:46:38 UTC 2020 (1)\n  processor: x86_64\n  system: Linux/6.8.0-31-generic\n  refid: 203.0.113.5\n  stratum: 2'
+    && n0.P.sd.version === 'v4.2.8p15@1.3728-o' && n0.P.sd.ostype === 'Linux/6.8.0-31-generic' && n0.P.sd.method === 'probed' && n0.P.sd.conf === 10,
+    'ntpd 的 READVAR：verbosity 0 只印五個欄位（照 DEFAULT_FIELDS 的順序）；version 是 ntpd 的話 VERSION 欄變成 v4.2.8p15…、system 放進 ostype（hardmatched）');
+  const keys = r1 && [...r1.tab.keys()].join();
+  ok(r1 && !r1.str && keys === 'receive time stamp,version,processor,system,leap,stratum,precision,rootdelay,refid,q,r,s' && r1.tab.get('q') === 'a"b\\c\\n' && r1.tab.get('r') === '"open' && r1.tab.get('s') === '1',
+    'kvmatch：key=value 用逗號分開、前面的空白與換行跳過；雙引號裡的 \\" 與 \\\\ 還原、其他的反斜線留著；沒有收尾的引號就到下一個逗號為止');
+  ok(r1 && r1.tab.get('receive time stamp') === new Date((Math.floor(NOW / 1000) + 8) * 1000).toISOString().slice(0, 19) && n1.H.registry.datetime_skew && n1.H.registry.datetime_skew.length === 1,
+    'receive timestamp 的小數除以 0x10000000（原始碼的寫法）：半秒變成多 8 秒；時間差記到 host.registry.datetime_skew（clock-skew 用）');
+  const z = offRun(() => null);
+  ok(!z.P.scripts.length && z.P.state === 'open|filtered' && z.out.length === 0, '兩個要求都沒有回應：沒有輸出，埠還是 open|filtered');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

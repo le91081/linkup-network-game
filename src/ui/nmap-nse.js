@@ -3591,6 +3591,87 @@ const DNS_SCRIPTS = {
 };
 Object.assign(SCRIPTS, DNS_SCRIPTS);
 
+// ───────────────────────── ntp-info ─────────────────────────
+/**
+ * kvmatch（LPeg）：空白、key（英數字與 _-.）、可有可無的 =、值（雙引號括起來的，\\ 與 \" 還原；不然到下一個逗號為止）、可有可無的逗號；
+ * 對不上就停（kvmatch^0）。回傳 [key, value]…（同一個 key 後面的蓋掉前面的）
+ */
+function ntpKv(data) {
+  const out = [], sp = /[ \t\n\v\f\r]/, kc = /[A-Za-z0-9_.-]/;
+  let i = 0;
+  for (;;) {
+    let j = i;
+    while (j < data.length && sp.test(data[j])) j++;
+    let k = j;
+    while (k < data.length && kc.test(data[k])) k++;
+    if (k === j) break;
+    const key = data.slice(j, k);
+    if (data[k] === '=') k++;
+    let val = null, e = k;
+    if (data[k] === '"') {
+      let m = k + 1, s = '';
+      while (m < data.length && data[m] !== '"') {
+        if (data[m] !== '\\') { s += data[m]; m += 1; continue; }
+        const n = data[m + 1];
+        if (n === undefined) break;
+        s += n === '\\' || n === '"' ? n : '\\' + n;
+        m += 2;
+      }
+      if (data[m] === '"') { val = s; e = m + 1; }
+    }
+    if (val == null) { e = k; while (e < data.length && data[e] !== ',') e++; val = data.slice(k, e); }
+    if (data[e] === ',') e++;
+    out.push([key, val]);
+    i = e;
+  }
+  return out;
+}
+const NTP_DEFAULT_FIELDS = ['version', 'processor', 'system', 'refid', 'stratum'];
+const NTP_SCRIPTS = {
+  'ntp-info': {
+    rule: (H, P) => pos([123], ['ntp'], ['udp', 'tcp'])(H, P),
+    *action(A, H, P) {
+      const out = new Map();
+      // NTPv2 mode 3（client）的時間要求，transmit timestamp 是 ff ff ff ff ff ff ff 00；comm.exchange 的逾時 5 秒（連線 5 秒、收 5 + 5 秒）
+      const treq = '\xd3\0\x04\xfa\0\x01\0\0\0\x01' + '\0'.repeat(30) + '\xff'.repeat(7) + '\0';
+      const t = yield* A.exchange(treq, undefined, { timeout: 5000 });
+      if (t.ok) {
+        const recv = Math.floor(A.unixNow()), b = t.data;
+        if (b.length < 40) throw new Error("bad argument #2 to 'unpack' (data string too short)");
+        const u32 = (i) => ((b.charCodeAt(i) << 24) >>> 0) + (b.charCodeAt(i + 1) << 16) + (b.charCodeAt(i + 2) << 8) + b.charCodeAt(i + 3);
+        // receive timestamp；小數的部分除以 0x10000000（原始碼就是這樣：多出 0 到 16 秒）
+        const ts = u32(32) - 2208988800 + u32(36) / 0x10000000;
+        const srtt = H.h && H.h.to && H.h.to.srtt > 0 ? H.h.to.srtt / 1e6 : 0;
+        const adjusted = (Math.floor(ts) - recv) - srtt / 2;
+        (H.registry.datetime_skew ||= []).push(adjusted);
+        A.debug(2, `record_skew: ${luaFloat(adjusted)}`);
+        out.set('receive time stamp', new Date(Math.floor(ts) * 1000).toISOString().slice(0, 19));
+      }
+      // NTPv2 mode 6（control）的 READVAR（opcode 2）：只看第一個片段，第 11、12 個位元組是資料的長度
+      const r = yield* A.exchange('\x16\x02\0\x01' + '\0'.repeat(8), undefined, { timeout: 5000 });
+      if (r.ok) {
+        const b = r.data;
+        if (b.length < 12) throw new Error("bad argument #2 to 'unpack' (data string too short)");
+        const n = (b.charCodeAt(10) << 8) | b.charCodeAt(11);
+        if (b.length < 12 + n) throw new Error("bad argument #2 to 'unpack' (data string too short)");
+        for (const [k, v] of ntpKv(b.slice(12, 12 + n))) out.set(k, v);
+      }
+      if (!out.size) return undefined;
+      A.debug(1, `Test len: ${out.size}`);
+      A.setPortState('open');
+      if (out.has('version')) {
+        const m = /^ntpd ([^ ]+)/.exec(out.get('version'));
+        if (m) { P.ver.version = 'v' + m[1]; A.setVersion('hardmatched'); }
+      }
+      if (out.has('system')) { P.ver.ostype = out.get('system'); A.setVersion('hardmatched'); }
+      // 沒有 -v：__tostring 只印這五個欄位（receive time stamp 不在裡面）
+      if (A.verbose < 1) return { tab: out, str: '\n  ' + NTP_DEFAULT_FIELDS.filter((k) => out.has(k)).map((k) => `${k}: ${out.get(k)}`).join('\n  ') };
+      return { tab: out };
+    },
+  },
+};
+Object.assign(SCRIPTS, NTP_SCRIPTS);
+
 // ───────────────────────── Microsoft 的 HTTPS 服務（ip-https-discover、sstp-discover） ─────────────────────────
 /** oops.lua 的 Oops 物件變成字串：-d 印整串（最上面的先），只有 -v 印最上面那一個，不然是空的 */
 const oopsStr = (A, chain) => (A.debugging > 0 ? `The script encountered an error:\n- ${chain.join(':\n- ')}` : A.verbose > 0 ? `The script encountered an error: ${chain[0]}` : '');
@@ -3675,7 +3756,7 @@ const MISSING_PORT = {
   // mssql.Helper.GetTargetInstances：規則裡就先做 Helper.Discover（問 1434/udp 的 SSRP、SMB 的具名管道）
   'ms-sql-ntlm-info': () => true,
   'nat-pmp-info': pos([5351], ['nat-pmp'], ['udp']), 'nbns-interfaces': pnum([137], ['udp']), 'ncp-serverinfo': pos([524], ['ncp']), 'netbus-info': pos([12345], ['netbus']),
-  'nntp-ntlm-info': pos([119, 433, 563], ['nntp', 'snews']), 'ntp-info': pos([123], ['ntp'], ['udp', 'tcp']), 'openflow-info': vpos([6633, 6653], ['openflow']), 'openlookup-info': vpos([5850], ['openlookup']),
+  'nntp-ntlm-info': pos([119, 433, 563], ['nntp', 'snews']), 'openflow-info': vpos([6633, 6653], ['openflow']), 'openlookup-info': vpos([5850], ['openlookup']),
   'pop3-capabilities': pos([110, 995], ['pop3', 'pop3s']), 'pop3-ntlm-info': pos([110, 995], ['pop3', 'pop3s']),
   'quake1-info': (H, P, S) => OF.includes(P.state) && P.protocol === 'udp' && ((P.number >= 26000 && P.number <= 26004) || P.ver.name === 'quake') && S.intensity >= 7,
   'quake3-info': vpos(range(27960, 27970), ['quake3'], ['udp']), 'quake3-master-getservers': pos([20110, 20510, 27950, 30710], ['quake3-master'], ['udp']),
@@ -3985,7 +4066,6 @@ export function* nseScan(S) {
   function api(th) {
     const H = th.host, P = th.port;
     const connectTmo = () => Math.min(8000, Math.max(1000, H.toSec * (8000 + 6000) / 7)); // stdnse.get_timeout(host)
-    const reqTmo = () => 6000 + connectTmo();
     // comm.opencon：逾時照 get_timeouts（連線是 opts.connect_timeout 或 opts.timeout，不然 stdnse.get_timeout；等回應是 opts.request_timeout、
     // opts.timeout 或 6 秒，再加上連線的逾時）；有資料就送出、收一次
     // （opts.lines / bytes 只用在 recv_before）。失敗的時候 err 是 oops 的錯誤堆疊（最上面的在前）
@@ -4022,11 +4102,13 @@ export function* nseScan(S) {
       // 失敗的時候 oops.raise 只回兩個值：early_resp 沒有了
       return { sd: c.sd, response: c.response, best: c.sd ? b : 'none', early: c.sd ? c.early : null, err: c.sd ? null : [`${b} failed`, ...c.err] };
     }
-    function* exchange(data, bytes) {
+    // comm.exchange：opts.timeout 的話連線等 timeout、收等 timeout 再加連線的 timeout（get_timeouts）
+    function* exchange(data, bytes, o = {}) {
       const k = newSock(H, P);
-      const r = yield { op: 'connect', sock: k, ssl: false, tmo: connectTmo() };
+      const ct = o.timeout ?? connectTmo();
+      const r = yield { op: 'connect', sock: k, ssl: false, tmo: ct };
       if (!r.ok) return { ok: false, err: r.err };
-      k.tmo = reqTmo();
+      k.tmo = (o.timeout ?? 6000) + ct;
       send(k, data);
       const x = yield { op: 'recv', sock: k, min: bytes };
       close(k);

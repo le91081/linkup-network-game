@@ -9,7 +9,7 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5e) ntp-info；之後是 (f5f) – (f5h)、(f6)、(g)、收尾，再改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (f5f) rtsp-methods；之後是 (f5g)、(f5h)、(f6)、(g)、收尾，再改 169.254 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
 | 等你決定 | 做 (f4d1)、(f4d2)、(f5) 時查到的十項（第 64 階段的表最後十列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
@@ -57,7 +57,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (f5e) ntp-info | ⬜ | chronyd、IOS 的 ntp master、網際網路上的 NTP：mode 3 的時間查詢與 mode 6 的 READVAR（各家答不答、回哪些變數）；也記到 clock-skew 用的 datetime_skew | 中等 |
 | (f5f) rtsp-methods | ⬜ | mediamtx（gortsplib）：OPTIONS 回的 Public | 小 |
 | (f5g) sip-methods | ⬜ | Asterisk（PJSIP）與網際網路的 SBC：OPTIONS 回的 Allow | 小 |
 | (f5h) snmp-sysdescr | ⬜ | IOS、net-snmp 的 snmpd、APC 的網路卡：用 public 社群問 sysDescr 與 sysUpTime；社群不對沒有回應 | 小 |
