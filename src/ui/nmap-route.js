@@ -196,6 +196,8 @@ export function* traceRemote(E) {
       if (next === H) next = after(H);
       active = active.filter((x) => x !== H);
     }
+    // keyWasPressed：completion_fraction 是每台主機送過幾個 TTL（做完的算 1）的平均
+    if (E.tick) E.tick(t, hosts.reduce((s, H) => s + (finished(H) ? 1 : H.sent.filter(Boolean).length / H.sent.length), 0) / hosts.length);
   }
   E.end(t);
   // resolve_hops 要問的：所有站的位址（不重複），照 sockaddr_storage_cmp 排

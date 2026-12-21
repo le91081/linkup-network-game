@@ -421,6 +421,7 @@ export function* serviceScan(S) {
   }
   function onRead(iod, ev) {
     const svc = iod.svc, probe = currentProbe(svc);
+    if (S.key) S.key(now, finished.length / (remaining.length + inprog.length + finished.length)); // servicescan_read_handler 一開始
     if (S.timedOut(svc.host, now)) { svc.wrap = false; end(svc, PS.INCOMPLETE, iod); }
     else if (ev.status === 'SUCCESS') {
       svc.wrap = false;
@@ -459,6 +460,8 @@ export function* serviceScan(S) {
     let k = inprog.indexOf(svc);
     if (k >= 0) inprog.splice(k, 1); else if ((k = remaining.indexOf(svc)) >= 0) remaining.splice(k, 1);
     finished.push(svc);
+    // considerPrintingStats：先看要不要印（--stats-every），再看要不要照 -v 的規則印
+    if (S.key) S.key(now, finished.length / (remaining.length + inprog.length + finished.length));
     S.progress(finished.length / (remaining.length + inprog.length + finished.length), now);
     if (S.done) S.done(svc, now);
     if (iod) delIod(iod);

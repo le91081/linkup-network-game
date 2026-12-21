@@ -9,7 +9,7 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做 (g3b) `--stats-every` 之後的階段；之後是收尾，再改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做收尾（瀏覽器端測試、文件）；之後改 169.254 |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
 | 等你決定 | 做 (f4d1)、(f4d2)、(f5)、(g2)、(g3) 時查到的十六項（第 64 階段的表最後十六列，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
@@ -57,8 +57,7 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (g3b) `--stats-every`：之後的階段 | 🔨 | 服務偵測、NSE（-v 的 Active NSE Script Threads、-d 每個腳本幾個執行緒）、--traceroute（每台主機送過幾個 TTL）、DNS 反查的 Timing；OS 偵測照 nmap 不檢查 | 中等 |
-| 收尾 | ⬜ | `lsof` 與 `nmap` 的瀏覽器端測試；docs/features.md 與 docs/limits.md 的說明；docs/status.md 第 4 節的表格加上這兩項、docs/history.md 第 64 列補上；完整的測試、commit | 中等 |
+| 收尾 | 🔨 | `lsof` 與 `nmap` 的瀏覽器端測試；docs/features.md 與 docs/limits.md 的說明；docs/status.md 第 4 節的表格加上這兩項、docs/history.md 第 64 列補上；完整的測試、commit | 中等 |
 | NSE 的 SSL 連線失敗時少一行 | ❓ | 做 (f4d1) 時查到的：SSL 交握失敗時，nsock 的 handle_connect_result 會印 OpenSSL 的錯誤（例如 `EID 57 error:0A00010B:SSL routines::wrong version number`，`-d2` 或 `--packet-trace` 看得到）。遊戲的 `-sV` 有印，NSE 的 `socket:connect(…, "ssl")` 沒有印（這次新做的 `reconnect_ssl` 有印）。要不要補上 | 小 |
 | sslcert 自己交握失敗時多一行 | ❓ | 做 (f4d1) 時查到的：getCertificate 的最後一步（自己送 ClientHello）失敗時，遊戲多印一行 handshake_cert 的錯誤（`-d` 的 `Server did not handshake`）；sslcert.lua 沒有印這一行（handshake_cert 自己的 `no record: …` 照樣要印）。要不要拿掉 | 小 |
 | 先打招呼的伺服器先回答了 | ❓ | 做 (f4d1) 時查到的：Postfix、vsftpd 這類一連上就送歡迎訊息的伺服器（nmap-srv.js 的 lineSrv），用戶端一連上就送資料的話（`shortport.ssl` 的探測就是這樣），回應（Postfix 的 `502`）比 `220` 早到；真的程式是送完歡迎訊息才讀指令。要不要改成歡迎訊息送出去之前收到的資料等送完再處理 | 小 |

@@ -1451,6 +1451,19 @@ async function scanAll(A) {
   const reasonStr = (r) => (r ? `${r.id}${r.from != null ? ` from ${ipStr(r.from)}` : ''}${r.ttl ? ` ttl ${r.ttl}` : ''}` : 'no-response');
   const nameIP = (h) => (h.typed ? `${h.typed} (${h.ipS})` : h.rdns ? `${h.rdns} (${h.ipS})` : h.ipS);
 
+  // ScanProgressMeter::printStats：put(文字)、xml(taskprogress 的屬性)；少於 1% 不估計（回傳 null），其他的回傳估計的結束時間（last_est）
+  const statsLine = (name, start, t, pd, put, xml) => {
+    const sec = (v) => Math.floor(ctx.msAt(v) / 1000), pct = (pd * 100).toFixed(2);
+    if (pd < 0.01) {
+      put(`${name} Timing: About ${pct}% done`);
+      xml([['task', name], ['time', secOf(t)], ['percent', pct]]);
+      return null;
+    }
+    const used2 = sec(t) - sec(start), tl = used2 / pd - used2 + 0.5, etc = ctx.msAt(t) + Math.trunc(tl) * 1000;
+    put(`${name} Timing: About ${pct}% done; ETC: ${ctx.strftime('%H:%M', etc)} (${Math.floor(tl / 3600)}:${String(Math.floor((tl / 60) % 60)).padStart(2, '0')}:${String(Math.floor(tl % 60)).padStart(2, '0')} remaining)`);
+    xml([['task', name], ['time', secOf(t)], ['percent', pct], ['remaining', Math.round(tl)], ['etc', secOf(t) + Math.trunc(tl)]]);
+    return { at: t + Math.trunc(tl), printed: t };
+  };
   // ScanProgressMeter（timing.cc）：-v 才有。螢幕的 Initiating / Timing: About / Completed，XML 的 taskbegin / taskprogress / taskend
   const secOf = (t) => Math.trunc(ctx.msAt(t) / 1000);
   // Target 的 StartTime() / EndTime()：時鐘從來沒走過（這台主機沒有掃任何埠）是 0
@@ -1478,16 +1491,8 @@ async function scanAll(A) {
       // printStats：不管 -v，印這一刻的比例與估計（少於 1% 不估計）
       print(t, pd) {
         lastPrint = t;
-        const pct = (pd * 100).toFixed(2);
-        if (pd < 0.01) {
-          out(`${name} Timing: About ${pct}% done`);
-          X.empty('taskprogress', [['task', name], ['time', secOf(t)], ['percent', pct]]); X.nl();
-          return;
-        }
-        const used2 = sec(t) - sec(start), tl = used2 / pd - used2 + 0.5, etc = ctx.msAt(t) + Math.trunc(tl) * 1000;
-        lastEst = { at: t + Math.trunc(tl), printed: t };
-        out(`${name} Timing: About ${pct}% done; ETC: ${ctx.strftime('%H:%M', etc)} (${Math.floor(tl / 3600)}:${String(Math.floor((tl / 60) % 60)).padStart(2, '0')}:${String(Math.floor(tl % 60)).padStart(2, '0')} remaining)`);
-        X.empty('taskprogress', [['task', name], ['time', secOf(t)], ['percent', pct], ['remaining', Math.round(tl)], ['etc', secOf(t) + Math.trunc(tl)]]); X.nl();
+        const e = statsLine(name, start, t, pd, out, (a) => { X.empty('taskprogress', a); X.nl(); });
+        if (e) lastEst = e;
       },
       end(t, info) {
         if (!o.verbose) return;
@@ -1500,14 +1505,15 @@ async function scanAll(A) {
   // 時間過了下一次還在過去（中間沒有檢查，例如 OS 偵測）的話改成現在加半秒。--noninteractive 就不檢查 ——
   // o.numhosts_scanned（做完的）、numhosts_up、numhosts_scanning（這一組有幾台）、current_scantype（scantype2str）
   let statsAt = null, scanning = 0, curType = 'Unknown Scan Type';
-  const keyWasPressed = (t) => {
+  const statsDue = (t) => !o.noninteractive && !!o.statsInterval && t > (statsAt ?? T0 + o.statsInterval);
+  const keyWasPressed = (t, put = out) => {
     if (o.noninteractive || !o.statsInterval) return false;
     if (statsAt == null) statsAt = T0 + o.statsInterval;
     if (!(t > statsAt)) return false;
     statsAt += o.statsInterval;
     if (t > statsAt) statsAt = t + 0.5;
     const s = Math.trunc(t - T0 + 1e-9);
-    out(`Stats: ${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')} elapsed; ${ipsScanned} hosts completed (${hostsUp} up), ${scanning} undergoing ${curType}`);
+    put(`Stats: ${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')} elapsed; ${ipsScanned} hosts completed (${hostsUp} up), ${scanning} undergoing ${curType}`);
     return true;
   };
   // RateMeter（timing.cc）：「現在」的速率是最近 5 秒的移動平均（開始不到 5 秒的話從開始算）；update 是加上這一筆，0 就是把速率降到現在
@@ -1997,6 +2003,8 @@ async function scanAll(A) {
         sv.busy = { q, e, done: t + 0.00002 };
       }
     };
+    // deal_with_timedout_reads 一開始先看要不要印進度（做完的：OK、NX、丟掉的）
+    const keyAt = () => { if (keyWasPressed(t, O)) { const te = t; statsLine(name, start, t, (stat.ok + stat.nx + stat.dr) / ask.length, O, (a) => lines.push([te, null, () => { X.empty('taskprogress', a); X.nl(); }])); } };
     // deal_with_timedout_reads
     const expire = () => {
       for (const sv of S) {
@@ -2031,7 +2039,7 @@ async function scanAll(A) {
       if (total >= 1) { sv.rE = ev(2); L('nsock_read', `Read request from IOD #${sv.iod} [${sv.adr}] (timeout: -1ms) EID ${sv.rE}`); }
       const fin = () => { sv.cap += 2; clamp(sv); sv.inProc.splice(sv.inProc.indexOf(q), 1); sv.wire--; total--; };
       if (r.rcode === 3) { fin(); after(); if (o.debugging >= 4) O(`mass_rdns: NXDOMAIN <id = ${q.id}>`); summary(); stat.nx++; }
-      else if (r.rcode === 2) { q.timeoutAt = t; expire(); after(); if (o.debugging >= 4) O(`mass_rdns: SERVFAIL <id = ${q.id}>`); stat.sf++; }
+      else if (r.rcode === 2) { q.timeoutAt = t; keyAt(); expire(); after(); if (o.debugging >= 4) O(`mass_rdns: SERVFAIL <id = ${q.id}>`); stat.sf++; }
       else if (r.name) { fin(); q.h.rdns = r.name; D.cache.set(q.h.ip >>> 0, r.name); after(); if (o.debugging >= 4) O(`mass_rdns: OK MATCHED <${q.h.ipS}> to <${r.name}>`); summary(); stat.ok++; }
       else { q.arr = null; if (o.debugging >= 4) O('mass_rdns: Unable to process the response'); }
     };
@@ -2045,13 +2053,24 @@ async function scanAll(A) {
       sv.inProc.unshift(q);
       doWrites();
     };
+    // nmap_mass_rdns_core 的每一圈：deal_with_timedout_reads（先看要不要印進度），nsock_loop 跑滿它回傳的時間才回來 ——
+    // 遊戲照事件走（逾時就在那一刻處理），進度只照那幾個時刻看
+    let iterAt = null;
+    const iterate = () => {
+      keyAt();
+      let mt = 500;
+      for (const sv of S) for (const q of sv.inProc) { const tp = Math.trunc((q.timeoutAt - t) * 1000 + 1e-6); if (tp > 0 && tp < mt) mt = tp; }
+      iterAt = t + mt / 1000;
+    };
     while (total > 0 && !closed) {
+      if (iterAt == null) iterate();
       expire();
       doWrites();
       if (total <= 0) break;
       let tn = Infinity;
       for (const sv of S) { if (sv.busy) tn = Math.min(tn, sv.busy.done); for (const q of sv.inProc) tn = Math.min(tn, q.arr ?? Infinity, q.timeoutAt); }
       if (!isFinite(tn)) break;
+      while (iterAt <= tn + 1e-9) { t = Math.max(t, iterAt); iterate(); }
       t = Math.max(t, tn);
       for (const sv of S) {
         if (!sv.conn) { sv.conn = true; L(CB, `Callback: CONNECT SUCCESS for EID ${sv.cE} [${sv.adr}]`); }
@@ -2071,12 +2090,19 @@ async function scanAll(A) {
     now = Math.max(now, t);
   };
   // --system-dns：一個一個用 getnameinfo 問（glibc 的解析器：一台伺服器沒回應的話 5 秒、試兩次）
-  const systemRdns = async (want) => {
+  const systemRdns = async (want, batch = want) => {
     if (!want.length) return;
     const name = `System DNS resolution of ${want.length} host${want.length === 1 ? '' : 's'}.`, start = now;
     if (o.verbose) { out(`Initiating ${name} at ${hm(start)}`); taskXml('taskbegin', name, start); }
     let ok = 0;
-    for (const h of want) {
+    const asked = new Set(want);
+    for (const [i, h] of batch.entries()) {
+      if (statsDue(now)) {
+        if (now > (st().clock || 0)) { const w = await ctx.sleepUntil(now); if (w && w.aborted) throw new Aborted(); }
+        keyWasPressed(now);
+        statsLine(name, start, now, i / want.length, out, (a) => { X.empty('taskprogress', a); X.nl(); });
+      }
+      if (!asked.has(h)) continue;
       const r = withClock(st(), now, () => ctx.sysRdns(h.ip));
       now += r.fail === 'dead' ? r.wait || 10 : Math.max(0.0001, (r.ms || 1) / 1000);
       if (r.name) { h.rdns = r.name; ok++; }
@@ -2089,7 +2115,7 @@ async function scanAll(A) {
     if (o.noresolve) return;
     const D = dnsInit();
     const want = batch.filter((h) => h.flags === 'up' || o.alwaysResolve || o.listscan);
-    if (o.systemDns) return systemRdns(want);
+    if (o.systemDns) return systemRdns(want, batch);
     const ask = [];
     for (const h of want) { if (D.cache.has(h.ip >>> 0)) h.rdns = D.cache.get(h.ip >>> 0); else ask.push(h); }
     if (!ask.length) return;
@@ -2416,6 +2442,7 @@ async function scanAll(A) {
       },
       early: (h) => [...(h.early || new Map())],
       progress: (pd, t) => sp.maybe(t, pd),
+      key: (t, pd) => { if (keyWasPressed(t)) sp.print(t, pd); },
       // handleHostIfDone：這台主機的服務都做完了，時鐘停下來
       done: (svc, t) => { const n = left.get(svc.host) - 1; left.set(svc.host, n); if (n === 0) clk.stop(svc.host, t); },
       timedOut: (h, t) => timedOutAt(h, t),
@@ -2471,6 +2498,16 @@ async function scanAll(A) {
       out: (t, s) => out(s),
       begin: (t) => { sp = spm('NSE', t); },
       progress: (pd, t) => sp.maybe(t, pd),
+      // cnse.key_was_pressed：-v（或 -d）印幾個執行緒、幾個在等，接著是 NSE 的 Timing（還沒結束的占 total 多少；total 也算工作執行緒）；
+      // 剛好 -d1 的話再印每個腳本幾個在跑、幾個在等（pairs 的順序；超過 5 個腳本就不印）
+      keyDue: (t) => statsDue(t),
+      key: (t, counts) => {
+        if (!keyWasPressed(t)) return;
+        const { nr, nw, total, names } = counts();
+        if (o.verbose >= 1 || o.debugging > 0) out(`NSE: Active NSE Script Threads: ${nr + nw} (${nw} waiting)`);
+        sp.print(t, 1 - (nr + nw) / total);
+        if (o.debugging === 1 && names.size <= 5) for (const n of luaOrder(names.keys())) out(`NSE: Script ${n}: ${names.get(n)[0]} threads running, ${names.get(n)[1]} threads waiting`);
+      },
       finish: (t) => sp.end(t, null),
       epoch: (t) => ctx.msAt(t) / 1000,
       // NSE 的 nsock：--packet-trace 或 -d2 以上；腳本的 socket（NSE: TCP … | …）：--script-trace 或 --packet-trace
@@ -2604,6 +2641,7 @@ async function scanAll(A) {
       G: RG, start: now, scanDelay: (o.scanDelay || 0) / 1000, maxRetries: o.maxRetries, debugging: o.debugging, dev: remote[0].ifname, srcS: fmtIp(src), rand16: rnd16,
       hosts: remote.map((h) => ({ h, ip: h.ip >>> 0, ipS: h.ipS, distance: h.os && h.os.F ? h.os.F.distance : -1, pingprobe: h.pingprobe ? h.pingprobe.pr : null })),
       stdout: (s) => LG.lw(LOG_STDOUT, s), begin: (t) => { sp = spm('Traceroute', t); curType = 'Traceroute'; }, end: (t) => sp.end(t),
+      tick: (t, f) => { if (keyWasPressed(t)) sp.print(t, f); },
       adjust: (T, sent, rcvd) => adjustTo(T.h.to, (rcvd - sent) * 1e6, P),
       // 送一個探測（Probe::send）：TCP、UDP 的來源埠是 token ^ global_id；ICMP 的識別碼是 global_id、序號是 token、IP ID 交給核心填
       send: (T, p, t) => {

@@ -4671,6 +4671,16 @@ export function* nseScan(S) {
   // ── 腳本的執行緒（Thread） ──
   const threads = new Set();
   let total = 1;
+  // --stats-every：nse_main.lua 的主迴圈每一圈先看要不要印（cnse.key_was_pressed），再跑 running 裡的執行緒，然後 loop(50)（nsock 跑滿 50 毫秒）。
+  // 遊戲的執行緒在回呼的那一刻就跑；每 50 毫秒算一圈：上一圈之後醒過來的（新開的、被回呼叫醒的）是 running，其他的是 waiting
+  const woke = new Set();
+  const keyCounts = () => {
+    const names = new Map(), add = (th, k) => { const c = names.get(th.id) || [0, 0]; c[k]++; names.set(th.id, c); };
+    let nw = 0;
+    for (const th of woke) add(th, 0);
+    for (const th of threads) if (!woke.has(th)) { nw++; add(th, 1); }
+    return { nr: woke.size, nw, total, names };
+  };
   // against_name：主機與埠（hostrule 沒有埠，prerule / postrule 什麼都沒有）
   const against = (th) => {
     const H = th.host, P = th.port, ipport = H ? (P ? `${H.ip}:${P.number}` : H.ip) : null;
@@ -4725,6 +4735,7 @@ export function* nseScan(S) {
   // Thread:resume：第一次跑先跑 portrule，對得上才印 Starting、開始跑 action
   function resume(th, val) {
     if (th.closed) return;
+    woke.add(th);
     // 主機逾時了（--host-timeout）：這個執行緒不跑了
     if (th.host && S.timedOut && S.timedOut(th.host, now)) { thD(th, '%THREAD_AGAINST timed out'); closeThread(th); return; }
     // Thread:start_time_out_clock：每次 resume 之前（已經在走就不管）
@@ -5417,12 +5428,21 @@ export function* nseScan(S) {
     total = Math.max(1, list.length);
     for (const th of list) { threads.add(th); if (th.host) th.host.live = (th.host.live || 0) + 1; }
     for (const th of list) at(now, () => resume(th, undefined));
+    woke.clear();
+    let lap = now;
     // 這個 runlevel 的執行緒都結束了就換下一個（還在排隊的逾時不用等）
     while (Q.length && threads.size) {
       let k = 0;
       for (let i = 1; i < Q.length; i++) if (Q[i].t < Q[k].t || (Q[i].t === Q[k].t && Q[i].s < Q[k].s)) k = i;
       const e = Q.splice(k, 1)[0];
-      if (e.t > now) { now = e.t; yield now; }
+      if (e.t > now) {
+        // 到下一個事件之前經過的每一圈
+        if (S.keyDue) for (; lap < e.t - 1e-9; lap += 0.05) {
+          if (S.keyDue(lap)) { now = lap; yield now; S.key(lap, keyCounts); }
+          woke.clear();
+        }
+        now = e.t; yield now;
+      }
       e.fn();
     }
     now += 0.0002 + list.length * 0.00005;

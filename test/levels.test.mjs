@@ -20000,5 +20000,71 @@ console.log('\nnmap --stats-every（ui/term-nmap.js：nmap_tty.cc 的 keyWasPres
     && [bad, neg].every((r) => r.out.join('\n') === 'E:Bogus --stats-every argument specified\nE:QUITTING!'),
   '一次一台（--max-hostgroup 1）：第二台的時候是 1 hosts completed (2 up), 1 undergoing；不是時間的值是 Bogus --stats-every argument specified');
 }
+console.log('\nnmap --stats-every 之後的階段（ui/term-nmap.js、nmap-sv.js、nmap-nse.js、nmap-route.js：service_scan.cc 的 considerPrintingStats、nse_main.lua 的主迴圈、traceroute.cc 的 completion_fraction、nmap_dns.cc）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line, more = {}) => {
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f, ms) => (f === '%H:%M' ? new Date(ms + 8 * 3600e3).toISOString().slice(11, 16) : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      ...more,
+    });
+    return { out, code };
+  };
+  const STATS = /^Stats: (\d+):(\d\d):(\d\d) elapsed; (\d+) hosts completed \((\d+) up\), (\d+) undergoing (.+)$/;
+  const secs = (m) => +m[1] * 3600 + +m[2] * 60 + +m[3];
+  const after = (out, type) => out.map((l, i) => [STATS.exec(l), i]).filter(([m]) => m && m[7] === type).map(([m, i]) => ({ m, i }));
+
+  // ── 服務偵測：end_svcprobe 與讀到資料（或逾時）的時候才看 ──
+  const v = await run(lv('l20'), 'hq-pc', '--stats-every 2s -sV -p 1-1000 10.1.0.10');
+  const sv = after(v.out, 'Service Scan');
+  ok(v.code === 0 && sv.length >= 1 && sv.every(({ m, i }) => m[4] === '0' && m[5] === '1' && m[6] === '1' && /^Service scan Timing: About \d+\.\d\d% done/.test(v.out[i + 1])),
+  '-sV：服務偵測的時候是 undergoing Service Scan，接著是 Service scan Timing: About …% done（做完的服務占幾成）');
+
+  // ── NSE：主迴圈每一圈（50 毫秒）看一次 ──
+  const n1 = await run(lv('l20'), 'hq-pc', '--stats-every 1s -sC -p 22,80,443,445 -d 10.1.0.10');
+  const ns = after(n1.out, 'Script Scan');
+  const nse1 = ns.length && ns.every(({ i }) => {
+    const a = /^NSE: Active NSE Script Threads: (\d+) \((\d+) waiting\)$/.exec(n1.out[i + 1]);
+    if (!a || !/^NSE Timing: About \d+\.\d\d% done/.test(n1.out[i + 2])) return false;
+    let k = i + 3, run0 = 0, wait0 = 0;
+    for (let m; (m = /^NSE: Script ([a-z0-9-]+): (\d+) threads running, (\d+) threads waiting$/.exec(n1.out[k] || '')); k++) { run0 += +m[2]; wait0 += +m[3]; }
+    return k > i + 3 && run0 + wait0 === +a[1] && wait0 === +a[2];
+  });
+  const n0 = await run(lv('l20'), 'hq-pc', '--stats-every 1s -sC -p 22,80,443,445 10.1.0.10');
+  const ns0 = after(n0.out, 'Script Scan');
+  ok(nse1 && ns0.length && ns0.every(({ i }) => /^NSE Timing: About \d+\.\d\d% done/.test(n0.out[i + 1])) && !n0.out.some((l) => l.startsWith('NSE: Active') || / threads running, /.test(l)),
+  'NSE：undergoing Script Scan；-d 印 Active NSE Script Threads（幾個在等）、NSE Timing、每個腳本幾個在跑幾個在等（加起來對得上）；沒有 -v、-d 只印 Stats 與 NSE Timing');
+
+  // ── traceroute ──
+  const tr = await run(lv('l20'), 'hq-pc', '--stats-every 100ms --traceroute -Pn -p 80 203.0.113.17 198.51.100.34 10.2.0.50');
+  const tt = after(tr.out, 'Traceroute');
+  ok(tr.code === 0 && tt.length >= 2 && tt.every(({ m, i }) => m[6] === '3' && /^Traceroute Timing: About \d+\.\d\d% done/.test(tr.out[i + 1])) && tr.out.includes('TRACEROUTE (using port 80/tcp)'),
+  '--traceroute：undergoing Traceroute，接著是 Traceroute Timing（每台主機送過幾個 TTL 的平均）');
+
+  // ── DNS 反查：mass_dns 每一圈（最多 500 毫秒）看一次；--system-dns 每問一台之前看一次 ──
+  const slow = { rdns: (ip) => ((ip & 255) % 3 === 0 ? { fail: true } : { name: null, rcode: 3, ms: 2 }) };
+  const d = await run(lv('l20'), 'hq-pc', '--stats-every 1s -sL -v --dns-servers 192.0.2.53 10.1.0.0/29', slow);
+  const dd = after(d.out, 'Host Discovery');
+  ok(dd.length >= 10 && dd.every(({ m, i }, j) => secs(m) === j + 1 && d.out[i + 1].startsWith('Parallel DNS resolution of 8 hosts. Timing: About 62.50% done; ETC: ')) && d.out.some((l) => /^Completed Parallel DNS resolution of 8 hosts\. at 09:00, 13\.\d\ds elapsed$/.test(l)),
+  '-sL：DNS 伺服器沒回應的時候每秒一次，undergoing Host Discovery，Parallel DNS resolution of 8 hosts. Timing（做完的 5 台占 62.50%）');
+  const sys = { sysRdns: (ip) => ((ip & 255) % 3 === 0 ? { fail: 'dead', wait: 10 } : { name: 'h' + (ip & 255), ms: 3 }) };
+  const y = await run(lv('l20'), 'hq-pc', '--stats-every 3s -sn -R --system-dns 10.1.0.0/29', sys);
+  const yy = after(y.out, 'ARP Ping Scan');
+  ok(yy.length === 3 && yy.map(({ i }) => /About (\d+\.\d\d)% done/.exec(y.out[i + 1])?.[1]).join() === '12.50,50.00,87.50'
+    && yy.every(({ i }) => y.out[i + 1].startsWith('System DNS resolution of 8 hosts. Timing: ')),
+  '--system-dns：一台一台問，問之前看（第幾台 ÷ 8：12.50、50.00、87.50）；還在主機探索裡，所以是 undergoing ARP Ping Scan');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
