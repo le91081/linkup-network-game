@@ -1038,7 +1038,12 @@ const ptrQ = (ip) => `${ip & 255}.${(ip >>> 8) & 255}.${(ip >>> 16) & 255}.${ip 
 /** DNS::Factory::buildReverseRequest 的大小：標頭 12、名稱、種類與類別 4（沒有 EDNS）；回應的位元組照 engine/pcap.js（和擷取到的一樣） */
 const dnsQueryLen = (ip) => 12 + dnsName(ptrQ(ip)).length + 4;
 const POP_PORTS = [80, 23, 443, 21, 22, 25, 3389, 110, 445, 139, 143, 53, 135, 3306, 8080, 1723, 111, 995, 993, 5900, 1025, 587, 8888, 199, 1720, 113, 554, 256];
-const SCAN_NAME = { arp: 'ARP Ping Scan', ping: 'Ping Scan', syn: 'SYN Stealth Scan', connect: 'Connect Scan', udp: 'UDP Scan', ack: 'ACK Scan' };
+const SCAN_NAME = { arp: 'ARP Ping Scan', ping: 'Ping Scan', syn: 'SYN Stealth Scan', connect: 'Connect Scan', udp: 'UDP Scan', ack: 'ACK Scan', fin: 'FIN Scan', null: 'NULL Scan', xmas: 'XMAS Scan' };
+// -sF / -sN / -sX 的旗標（ultra_scan 的 pspec：FIN、沒有旗標、FIN + PSH + URG）。探測沒有選項、視窗 1024（build_tcp 的預設），IP 封包 40 個位元組
+const FLAG_SCAN = { fin: TH.FIN, null: 0, xmas: TH.FIN | TH.PSH | TH.URG };
+const TCP_FL = { syn: TH.SYN, ack: TH.ACK, ...FLAG_SCAN };
+/** probespec2ascii 的旗標：S F R P A U E C 的順序，沒有旗標是 (none) */
+const flagStr = (f) => (f ? [[TH.SYN, 'S'], [TH.FIN, 'F'], [TH.RST, 'R'], [TH.PSH, 'P'], [TH.ACK, 'A'], [TH.URG, 'U'], [TH.ECE, 'E'], [TH.CWR, 'C']].filter(([b]) => f & b).map(([, c]) => c).join('') : '(none)');
 // 探測與回應的 IP 封包大小（Raw packets sent / Rcvd）：SYN 有 MSS 選項 44、ACK 40、Echo 28、Timestamp 40、ARP 28、UDP 28 + 內容
 const PKT = { syn: 44, ack: 40, echo: 28, timestamp: 40, arp: 28, udp: 28, rst: 40, synack: 44, unreach: 56, tsreply: 40, timex: 56 };
 
@@ -1237,7 +1242,7 @@ export async function nmapRun(argv, ctx) {
     if (o.debugging >= 3) o.packetTrace = true;
     // 這個模擬還沒有做的（真的 nmap 會照做；這裡在印 Starting 之前就說明，結束碼 1）
     if (o.af === 6) o.unsup.push('-6（IPv6 掃描）');
-    if (o.finscan || o.nullscan || o.xmasscan || o.windowscan || o.maimonscan) o.unsup.push('-sF / -sN / -sX / -sW / -sM');
+    if (o.windowscan || o.maimonscan) o.unsup.push('-sW / -sM');
     if (o.ipprotscan) o.unsup.push('-sO（IP protocol 掃描）');
     if (o.idlescan) o.unsup.push('-sI（idle 掃描）');
     if (o.sctpinit || o.sctpcookie) o.unsup.push('-sY / -sZ（SCTP）');
@@ -1330,6 +1335,9 @@ export async function nmapRun(argv, ctx) {
       if (o.synscan) info('syn', 'tcp', ports.tcp);
       if (o.ackscan) info('ack', 'tcp', ports.tcp);
       if (o.connectscan) info('connect', 'tcp', ports.tcp);
+      if (o.nullscan) info('null', 'tcp', ports.tcp);
+      if (o.xmasscan) info('xmas', 'tcp', ports.tcp);
+      if (o.finscan) info('fin', 'tcp', ports.tcp);
       if (o.udpscan) info('udp', 'udp', ports.udp);
       LG.flush();
       X.empty('verbose', [['level', o.verbose]]); X.nl();
@@ -1622,6 +1630,7 @@ async function scanAll(A) {
   const traceConn = (t, h, port, msg) => { if (o.packetTrace) tro(`CONN (${tsec(t)}s) TCP localhost > ${h.ipS}:${port} => ${msg}`); };
   // 送出去的探測（和 tcpdump、pcap 匯出的是同一個封包；訊框的 len 是整個乙太網路訊框，IP 封包加 14）
   const sentFrame = (h, pr, o2, r, len, t) => {
+    if (o2.q) return { ...osProbeFrame(o2.q, srcFor(dev(), h.ip), h.ip), clk: t }; // -sF / -sN / -sX：照組好的 TCP 標頭
     const k = pr.k, icmp = k === 'echo' || k === 'timestamp';
     return { proto: k === 'udp' ? 'udp' : icmp ? 'icmp' : 'tcp', src: srcFor(dev(), h.ip), dst: h.ip, sport: o2.sport || 0, dport: icmp ? 0 : pr.port,
       ttl: o2.ttl, reply: false, nm: o2.ipid != null ? { ...NMF, ipid: o2.ipid } : NMF, len: len + 14, clk: t, ...(k === 'ack' ? { ack: true, lone: true } : {}), ...(k === 'timestamp' ? { icmp: 'timestamp' } : {}),
@@ -1630,6 +1639,7 @@ async function scanAll(A) {
   // 收到的回應（ICMP 錯誤引用原本的探測：Linux 整個、網路設備 IP 標頭加 8 個位元組）
   const quoteAll = (h, r) => { const by = r.by != null ? st().devices[r.by] : null; return by ? osOf(by) !== 'net' : isOwn(dev(), h.ip) || r.from == null || r.from >>> 0 === h.ip; };
   const replyFrame = (h, pr, r, t) => {
+    if (r.osq) { const f = osReplyFrame(r.osq, r.osr, srcFor(dev(), h.ip), h.ip, quoteAll(h, r)); return f ? { ...f, clk: t } : null; }
     const x = r.tr;
     if (!x) return null;
     const base = { dst: x.src, ttl: r.ttl || 64, nm: NMF, clk: t };
@@ -1659,6 +1669,7 @@ async function scanAll(A) {
       const x = strays.shift();
       rcvdPk++; rcvdB += x.bytes;
       if (o.packetTrace) { const fr = replyFrame(x.h, x.pr, x.r, x.at); if (fr) tro(`RCVD (${tsec(x.at)}s) ${hdrInfo(ipBytes(fr), DET)}`); }
+      if (x.odd != null && o.debugging) error(`Received scan response with unexpected TCP flags: ${x.odd}`);
     }
   };
   const traceRcvd = (h, pr, r, t) => {
@@ -1681,7 +1692,7 @@ async function scanAll(A) {
       if (sendErrors === 10 && o.debugging < 2) err('Omitting future Sendto error messages now that 10 have been shown.  Use -d2 if you really want to see them.');
     }
   };
-  const probeOnce = (h, pr, tryno, t, base) => {
+  const probeOnce = (h, pr, tryno, t, base, isPing = false, sc = null) => {
     flushStrays(t);
     const d = dev();
     const kind = pr.k, raw = kind !== 'connect' && kind !== 'arp';
@@ -1715,6 +1726,32 @@ async function scanAll(A) {
       rcvdPk++; rcvdB += rcvdLen(h, got[0].r, got[0].r.tr.len);
       return { ...got[0].r, rtt: got[0].at - t };
     }
+    if (FLAG_SCAN[kind] != null) {
+      // sendIPScanProbe：tryno_t 的 opaque 是最低位「計時用的 ping」加上 7 位的序號（第幾次重送；ping 是 nextPingSeq，每台主機從 2 開始、到 127 繞回 0）。
+      // 來源埠是 base_port 加上它（sport_encode），序號是 seq32_encode（它鏡射到上下兩半再 XOR 這次掃描的 seqmask），沒有 ACK 也沒有選項
+      let op = (tryno << 1) & 255;
+      if (isPing) { const n = ((sc.pseq.get(h) ?? 1) + 1) % 0x80; sc.pseq.set(h, n); op = (n << 1) | 1; }
+      const q = { proto: 'tcp', sport: o.magicPort != null ? o.magicPort : (base + op) & 0xffff, dport: pr.port, ttl: o2.ttl, ipid: Math.floor(Math.random() * 65536),
+        th: { seq: (((op << 16) + op) ^ sc.seqmask) >>> 0, ack: 0, flags: FLAG_SCAN[kind], win: 1024, urp: 0, x2: 0, opts: [] } };
+      o2.q = q; o2.sport = q.sport;
+      const r0 = osProbe(st(), devId, h.ip, q, { t, user: ctx.user, ...(o2.rawEth ? { rawEth: true } : {}) });
+      if (r0.got === 'eperm') { sendFail(h, pr, o2, r0, 40, t); return null; }
+      sentPk++; sentB += 40;
+      if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, o2, r0, 40, t)), DET)}`);
+      if (!r0.got) return null;
+      const by = { osq: q, osr: r0, from: r0.from, by: r0.by }, fr = replyFrame(h, pr, by, t);
+      if (!fr) return null;
+      const at = t + Math.max(0.00002, (r0.rtt || 0.05) / 1000), bytes = fr.len - 14;
+      if (r0.got === 'tcp' && !(r0.os.th.flags & TH.RST)) {
+        // get_pcap_result：SYN-ACK 只對得上 SYN 的探測（tcp_probe_match）；其他不是 RST 的回應對上了也不算（-d：unexpected TCP flags）。封包還是讀到了（RCVD、Rcvd）
+        const f = r0.os.th.flags;
+        strays.push({ at, h, pr, r: by, bytes, ...((f & (TH.SYN | TH.ACK)) === (TH.SYN | TH.ACK) ? {} : { odd: f }) });
+        return null;
+      }
+      rcvdPk++; rcvdB += bytes;
+      if (r0.got === 'tcp') return { ...by, got: 'rst', ttl: r0.ttl, rtt: at - t };
+      return { ...by, got: (r0.type ?? 3) === 11 ? 'timex' : 'unreach', code: r0.code || 0, ttl: r0.ttl, rtt: at - t };
+    }
     let r = nmapProbe(st(), devId, kind, h.ip, o2);
     const len = PKT[kind] || 40;
     // connect()：同一個網段沒有人回 ARP，核心大約 3 秒後讓 connect() 失敗（EHOSTUNREACH）
@@ -1741,7 +1778,7 @@ async function scanAll(A) {
   // 20 台以內列出每一台的位址（doIndividual）
   const pcapFilter = (kind, hosts, probes) => {
     if (kind === 'arp') { const m = String(hosts[0].srcMac || '').replace(/[^0-9a-f]/gi, '').toUpperCase().padStart(12, '0'); return `arp and arp[18:4] = 0x${m.slice(0, 8)} and arp[22:2] = 0x${m.slice(8, 12)}`; }
-    const ind = hosts.length <= 20, tcp = kind === 'syn' || kind === 'ack' || (kind === 'ping' && probes.some((p) => p.k === 'syn' || p.k === 'ack')), udp = kind === 'udp' || (kind === 'ping' && probes.some((p) => p.k === 'udp'));
+    const ind = hosts.length <= 20, tcp = kind === 'syn' || kind === 'ack' || FLAG_SCAN[kind] != null || (kind === 'ping' && probes.some((p) => p.k === 'syn' || p.k === 'ack')), udp = kind === 'udp' || (kind === 'ping' && probes.some((p) => p.k === 'udp'));
     let f = `dst host ${fmtIp(hosts[0].src >>> 0)} and (icmp or icmp6`, first = false;
     if (ind) { f += ' or ('; first = true; }
     for (const [on, nm] of [[tcp, 'tcp'], [udp, 'udp']]) { if (!on) continue; f += !first ? ' or ' : ind ? '(' : ''; f += nm; first = false; }
@@ -1757,13 +1794,13 @@ async function scanAll(A) {
     if (o.verbose) out(`Scanning ${hosts.length === 1 ? nameIP(hosts[0]) : `${hosts.length} hosts`} [${nprobes} port${nprobes === 1 ? '' : 's'}${hosts.length > 1 ? '/host' : ''}]`);
     // begin_sniffer：raw 的掃描（connect() 不用）開 pcap，-d 印過濾條件
     if (o.debugging && hosts.length && kind !== 'connect' && !(kind === 'ping' && !o.root)) plain(`Packet capture filter (device ${hosts[0].ifname}): ${pcapFilter(kind, hosts, probesOf(hosts[0]))}`);
-    const base = nextBase();
+    const base = nextBase(), sc = { seqmask: Math.floor(Math.random() * 2 ** 32) >>> 0, pseq: new Map() };
     let sends = 0, timedOutHosts = 0;
     const U = {
       kind: kind === 'arp' ? 'arp' : kind === 'ping' ? 'ping' : kind === 'udp' ? 'udp' : kind === 'connect' ? 'connect' : 'tcp',
       hosts, P: extra.P || P, start: now, cost: kind === 'connect' || (kind === 'ping' && !o.root) ? 0.00008 : 0.00003, initialMs: extra.initialMs, gto: extra.gto,
       probes: probesOf,
-      send: (h, pr, tryno, t) => { sends++; return probeOnce(h, pr, tryno, t, base); },
+      send: (h, pr, tryno, t, isPing) => { sends++; return probeOnce(h, pr, tryno, t, base, isPing, sc); },
       reply: (h, pr, resp, t, tryno) => onReply(h, pr, resp, t, tryno),
       rcvd: traceRcvd,
       pingOk: extra.pingOk, pingScore: extra.pingScore,
@@ -2207,7 +2244,7 @@ async function scanAll(A) {
   const pingScoreOf = (pr, r) => {
     const unk = !r, st2 = unk ? 'unknown' : r.got === 'unreach' || r.got === 'timex' ? 'filtered' : r.got === 'synack' ? 'open' : 'closed';
     switch (pr.k) {
-      case 'syn': case 'ack': return st2 === 'filtered' ? 20 : pr.k === 'syn' && (st2 === 'open' || st2 === 'unknown') ? 30 : [25, 113, 135, 139, 445].includes(pr.port) ? 50 : 60;
+      case 'syn': case 'ack': case 'fin': case 'null': case 'xmas': return st2 === 'filtered' ? 20 : pr.k === 'syn' && (st2 === 'open' || st2 === 'unknown') ? 30 : [25, 113, 135, 139, 445].includes(pr.port) ? 50 : 60;
       case 'udp': { const n = 20 - udpPayloads(pr.port).length; return n === 19 ? 20 : n; }
       case 'echo': case 'timestamp': return 50;
       case 'arp': return 40;
@@ -2216,14 +2253,14 @@ async function scanAll(A) {
     }
   };
   // probespec2ascii（-d2 的 Changing ping technique）
-  const specAscii = (pr) => (pr.k === 'syn' || pr.k === 'ack' ? `tcp to port ${pr.port}; flags: ${pr.k === 'syn' ? 'S' : 'A'}` : pr.k === 'udp' ? `udp to port ${pr.port}` : pr.k === 'echo' ? 'icmp type 8 code 0'
+  const specAscii = (pr) => (TCP_FL[pr.k] != null ? `tcp to port ${pr.port}; flags: ${flagStr(TCP_FL[pr.k])}` : pr.k === 'udp' ? `udp to port ${pr.port}` : pr.k === 'echo' ? 'icmp type 8 code 0'
     : pr.k === 'timestamp' ? 'icmp type 13 code 0' : pr.k === 'arp' ? 'ARP' : `connect to port ${pr.port}`);
   const portScan = async (kind, group) => {
     const list = kind === 'udp' ? ports.udp : ports.tcp;
     if (!list.length) return;
     const probes = list.map((p) => ({ k: kind, port: p, connect: kind === 'connect' }));
-    const proto = kind === 'udp' ? 'udp' : 'tcp', noRespOpen = kind === 'udp';
-    const deflt = kind === 'udp' ? (o.defeatIcmp ? 'closed|filtered' : 'open|filtered') : 'filtered';
+    const proto = kind === 'udp' ? 'udp' : 'tcp', noRespOpen = kind === 'udp' || FLAG_SCAN[kind] != null;
+    const deflt = kind === 'udp' ? (o.defeatIcmp ? 'closed|filtered' : 'open|filtered') : FLAG_SCAN[kind] != null ? 'open|filtered' : 'filtered';
     await runScan(kind, group, () => probes, (h, pr, r, t) => {
       const ttl = kind === 'connect' ? 0 : r.ttl || 0, from = r.from != null && r.from >>> 0 !== h.ip ? r.from >>> 0 : null;
       let state, reason;
@@ -2611,6 +2648,9 @@ async function scanAll(A) {
     if (!o.noportscan) {
       if (o.synscan) await portScan('syn', group);
       if (o.ackscan) await portScan('ack', group);
+      if (o.finscan) await portScan('fin', group);
+      if (o.xmasscan) await portScan('xmas', group);
+      if (o.nullscan) await portScan('null', group);
       if (o.udpscan) await portScan('udp', group);
       if (o.connectscan) await portScan('connect', group);
       if (o.servicescan) await versionScan(group);

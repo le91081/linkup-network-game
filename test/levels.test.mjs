@@ -19849,5 +19849,100 @@ console.log('\nnmap --iflist（ui/nmap-iflist.js：output.cc 的 print_iflist；
     && (b.files['/tmp/if.txt'] || []).join('\n') === bt.split('\n').slice(1).join('\n') && c.code === 0 && c.out.length === 0 && u.code === 0 && u.out.join('\n') === bt,
     'docker 的主機：沒有 IPv4 的網路卡是 (none)/0，docker0 與每個容器的 veth；-oN 也寫進去（Starting 那一行沒有）；-oX - 什麼都沒有；不用 root 也可以');
 }
+console.log('\nnmap -sF / -sN / -sX（ui/term-nmap.js：scan_engine.cc 的 noresp_open_scan、scan_engine_raw.cc 的 sendIPScanProbe 與 get_pcap_result；engine/osstack.js、engine/netfilter.js）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { xtablesRun } = await import('../src/ui/term-iptables.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line, o = {}) => {
+    const out = [], files = {};
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: o.root ?? true, env: {}, user: o.root === false ? 'user' : 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: () => ({ errno: 'ENOENT' }),
+      writeFile: (p, l, app) => { files[p] = (app ? files[p] || [] : []).concat(l); return ''; },
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return { out, code, files };
+  };
+  // 主機上的 iptables（ui/term-iptables.js）
+  const ipt = (s, id, lines) => {
+    const files = {};
+    for (const c of lines) {
+      const r = xtablesRun(c.split(' '), { dev: s.devices[id], state: s, root: true, ctime: () => 'Tue Dec 15 10:00:00 2026', rname: () => null, fwd: () => [],
+        readFile: (p) => (files[p] ? { lines: files[p] } : { err: 'No such file or directory' }), writeFile: (p, l) => { files[p] = l; return ''; }, stdin: null });
+      if (r.code) throw new Error(c + ' → ' + r.code);
+    }
+    settle(s);
+  };
+  const pl = (out) => { const k = out.findIndex((l) => l.startsWith('PORT ')); const r = []; for (let j = k; j >= 0 && j < out.length; j++) { if (j > k && !/^\d+\/(tcp|udp)/.test(out[j])) break; r.push(out[j]); } return r; };
+
+  // ── -sF：Linux 關著的埠回 RST、開著的不回；探測的樣子；重送 ──
+  const s20 = lv('l20');
+  const f = await run(s20, 'hq-pc', '-sF -p 22,80 --reason --packet-trace 10.1.0.10');
+  const sent = f.out.map((l) => /^SENT \([\d.]+s\) TCP 10\.1\.0\.50:(\d+) > 10\.1\.0\.10:(\d+) F ttl=\d+ id=\d+ iplen=40 {2}seq=(\d+) win=1024 $/.exec(l)).filter(Boolean);
+  const p80 = sent.filter((m) => m[2] === '80');
+  ok(f.code === 0 && JSON.stringify(pl(f.out)) === JSON.stringify([
+    'PORT   STATE         SERVICE REASON',
+    '22/tcp closed        ssh     reset ttl 64',
+    '80/tcp open|filtered http    no-response',
+  ]) && sent.length === 3 && f.out.filter((l) => /^SENT \(.*TCP/.test(l)).length === 3 && p80.length === 2
+    && +p80[1][1] === +p80[0][1] + 2 && ((+p80[1][3] ^ +p80[0][3]) >>> 0) === 0x20002 && sent[0][3] === sent[1][3]
+    && f.out.some((l) => new RegExp(`^RCVD \\([\\d.]+s\\) TCP 10\\.1\\.0\\.10:22 > 10\\.1\\.0\\.50:${p80[0][1]} RA ttl=64 id=0 iplen=40 {2}seq=0 win=0 $`).test(l)),
+  '-sF：關著的 22 回 RST（closed、reset ttl 64），開著的 80 不回（open|filtered、no-response）；探測只有 FIN、視窗 1024、40 個位元組、沒有選項，重送的那一次來源埠加 2、序號差 0x20002（seq32_encode）');
+
+  const n = await run(s20, 'hq-pc', '-sN -p 22 -d3 -n 10.1.0.10'), x = await run(s20, 'hq-pc', '-sX -p 22 -d3 -n 10.1.0.10');
+  const tr = (r, fl) => {
+    const a = r.out.map((l) => new RegExp(`^SENT \\([\\d.]+s\\) TCP \\[10\\.1\\.0\\.50:\\d+ > 10\\.1\\.0\\.10:22 ${fl} seq=(\\d+) ack=0 off=5 res=0 win=1024 csum=0x[0-9A-F]{4} urp=0\\]`).exec(l)).find(Boolean);
+    const b = r.out.map((l) => /^RCVD \([\d.]+s\) TCP \[10\.1\.0\.10:22 > 10\.1\.0\.50:\d+ RA seq=0 ack=(\d+) off=5 res=0 win=0 /.exec(l)).find(Boolean);
+    return a && b ? +b[1] - +a[1] : null;
+  };
+  ok(tr(n, '') === 0 && tr(x, 'FPU') === 1 && n.out.includes('Initiating NULL Scan at 09:00') && x.out.includes('Initiating XMAS Scan at 09:00')
+    && n.out.some((l) => /^Completed NULL Scan at 09:00, [\d.]+s elapsed \(1 total ports\)$/.test(l)),
+  '-sN 沒有旗標、-sX 是 FIN + PSH + URG（緊急指標還是 0）；Linux 回 RST, ACK，確認號是序號（NULL）或加一（FIN 佔一個序號）；Initiating NULL Scan / XMAS Scan');
+
+  const xm = await run(s20, 'hq-pc', '-sX -sU -p T:22,80,U:53 -oX - 10.1.0.10');
+  ok(xm.out.filter((l) => l.startsWith('<scaninfo')).join('\n') === '<scaninfo type="xmas" protocol="tcp" numservices="2" services="22,80"/>\n<scaninfo type="udp" protocol="udp" numservices="1" services="53"/>'
+    && xm.out.some((l) => l.includes('<port protocol="tcp" portid="80"><state state="open|filtered" reason="no-response" reason_ttl="0"/>')),
+  'XML：scaninfo 的 type 是 xmas（順序照 output_xml_scaninfo_records：… connect、null、xmas、fin、udp）；open|filtered 的原因是 no-response');
+
+  // ── 路上的防火牆與各家設備 ──
+  const fg = await run(s20, 'br-pc', '-sN -Pn -p 22,80,443 10.1.0.10');
+  const s141 = lv('l141'), io = await run(s141, 'pc', '-sN -p 22,8443 --reason 10.0.10.1');
+  ok(JSON.stringify(pl(fg.out)) === JSON.stringify(['PORT    STATE         SERVICE', '22/tcp  open|filtered ssh', '80/tcp  open|filtered http', '443/tcp open|filtered https'])
+    && JSON.stringify(pl(io.out)) === JSON.stringify(['PORT     STATE         SERVICE   REASON', '22/tcp   open|filtered ssh       no-response', '8443/tcp closed        https-alt reset ttl 255']),
+  '防火牆：分公司經過兩台 FortiGate，沒有連線的 NULL 被丟掉（全部 open|filtered，連關著的 22 也是）；IOS 路由器：開著的 22 不回、關著的 8443 回 RST（ttl 255）');
+
+  const sA = lv('l20');
+  ipt(sA, 'erp', ['iptables -A INPUT -m conntrack --ctstate INVALID -j DROP']);
+  const inv = await run(sA, 'hq-pc', '-sF -p 22,80 10.1.0.10');
+  const sB = lv('l20');
+  ipt(sB, 'erp', ['iptables -A INPUT -p tcp --dport 22 -j REJECT --reject-with tcp-reset', 'iptables -A INPUT -p tcp --dport 80 -j REJECT']);
+  const rej = await run(sB, 'hq-pc', '-sN -p 22,80,443 --reason 10.1.0.10');
+  ok(JSON.stringify(pl(inv.out)) === JSON.stringify(['PORT   STATE         SERVICE', '22/tcp open|filtered ssh', '80/tcp open|filtered http'])
+    && JSON.stringify(pl(rej.out)) === JSON.stringify(['PORT    STATE         SERVICE REASON', '22/tcp  closed        ssh     reset ttl 64', '80/tcp  filtered      http    port-unreach ttl 64', '443/tcp open|filtered https   no-response']),
+  'iptables：--ctstate INVALID 丟掉（FIN 沒有連線是 INVALID）就全部 open|filtered；REJECT --reject-with tcp-reset 是 closed、預設的 REJECT（Port Unreachable）是 filtered');
+
+  // ── 之後的階段：-sV、--traceroute ──
+  const sv = await run(lv('l20'), 'hq-pc', '-sF -sV -v --reason -p 22,80 10.1.0.10');
+  const s141b = lv('l141'), rt = await run(s141b, 'pc', '-sF -p 22,443 --traceroute -d2 93.184.216.34');
+  ok(sv.out.includes('Discovered open|filtered port 80/tcp on 10.1.0.10 is actually open') && sv.out.some((l) => /^80\/tcp open +http +tcp-response +nginx 1\.24\.0 \(Ubuntu\)$/.test(l))
+    && rt.out.includes('Changing ping technique for 93.184.216.34 to tcp to port 22; flags: F') && rt.out.includes('TRACEROUTE (using port 22/tcp)')
+    && rt.out.some((l) => /^8 +[\d.]+ ms 93\.184\.216\.34$/.test(l)),
+  '-sV 連得上就把 open|filtered 改成 open（tcp-response）；計時用的 ping 換成 FIN 探測（-d2：flags: F），--traceroute 也用它（using port 22/tcp）');
+
+  const two = await run(s20, 'hq-pc', '-sF -sS 10.1.0.10'), nr = await run(s20, 'hq-pc', '-sX 10.1.0.10', { root: false }), w = await run(s20, 'hq-pc', '-sW 10.1.0.10');
+  ok(two.out.includes('E:You specified more than one type of TCP scan.  Please choose only one of -sA, -b, -sT, -sF, -sI, -sM, -sN, -sS, -sW, and -sX')
+    && nr.out.includes('E:You requested a scan type which requires root privileges.') && nr.out.includes('E:QUITTING!')
+    && w.out.includes('H:這個模擬的 nmap 還沒有做：-sW / -sM'),
+  '和 -sS 一起是兩種 TCP 掃描（QUITTING!）；不是 root 不能做；-sW、-sM 還沒有做');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

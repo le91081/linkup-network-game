@@ -29,7 +29,8 @@ const ttlGuess = (t) => (t <= 32 ? 32 : t <= 64 ? 64 : t <= 128 ? 128 : 255);
 /** HostState::get_probe：pingprobe（{ k, port }）→ 探測的種類；connect()、ARP、沒有回應過的都是 ICMP Echo */
 export function probeSpec(pp) {
   const k = pp && pp.k;
-  if (k === 'syn' || k === 'ack') return { type: 'tcp', flags: k === 'syn' ? TH.SYN : TH.ACK, dport: pp.port };
+  const fl = typeof k === 'string' ? { syn: TH.SYN, ack: TH.ACK, fin: TH.FIN, null: 0, xmas: TH.FIN | TH.PSH | TH.URG }[k] : undefined; // 沒有 ping 探測（pp 是 null）不能當成 'null' 這個鍵
+  if (fl != null) return { type: 'tcp', flags: fl, dport: pp.port };
   if (k === 'udp') return { type: 'udp', dport: pp.port };
   if (k === 'timestamp') return { type: 'icmp', icmpType: 13 };
   return { type: 'icmp', icmpType: 8 };
