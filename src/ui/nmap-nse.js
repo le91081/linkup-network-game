@@ -4306,6 +4306,101 @@ const SMB_SCRIPTS = {
 };
 Object.assign(SCRIPTS, SMB_SCRIPTS);
 
+// ───────────────────────── clock-skew ─────────────────────────
+/**
+ * Lua 5.4 的 #t：空表照順序放進這些鍵（ltable.c：雜湊部分滿了才 rehash，computesizes 算陣列部分多大，luaH_getn 找邊界）。
+ * 鍵不是從 1 連下去的時候答案要看表格的內部長相，clock-skew 的 #groups 就是這樣
+ */
+function luaLen(keys) {
+  let asize = 0, hsize = 0;
+  const arr = new Set(), hash = new Set();
+  const inArr = (k) => Number.isInteger(k) && k >= 1 && k <= asize;
+  for (const k of keys) {
+    if (arr.has(k) || hash.has(k)) continue;
+    if (inArr(k)) { arr.add(k); continue; }
+    if (hash.size < hsize) { hash.add(k); continue; }
+    // rehash：所有的鍵（加上新的）重新分
+    const all = [...arr, ...hash, k], ints = all.filter((x) => Number.isInteger(x) && x >= 1 && x <= 2 ** 31);
+    let opt = 0, na = 0;
+    for (let two = 1; ints.length > Math.floor(two / 2); two *= 2) {
+      const a = ints.filter((x) => x <= two).length;
+      if (a > Math.floor(two / 2)) { opt = two; na = a; }
+    }
+    asize = opt; arr.clear(); hash.clear();
+    for (const x of all) (inArr(x) ? arr : hash).add(x);
+    const hn = all.length - na;
+    hsize = hn ? 2 ** Math.ceil(Math.log2(hn)) : 0;
+  }
+  const has = (k) => arr.has(k) || hash.has(k);
+  if (asize > 0 && !arr.has(asize)) {
+    if (asize >= 2 && arr.has(asize - 1)) return asize - 1;
+    let i = 0, j = asize;
+    while (j - i > 1) { const m = Math.floor((i + j) / 2); if (!arr.has(m)) j = m; else i = m; }
+    return i;
+  }
+  if (!has(asize + 1)) return asize;
+  // hash_search
+  let i, j = asize || 1;
+  do { i = j; j *= 2; } while (has(j));
+  while (j - i > 1) { const m = Math.floor((i + j) / 2); if (!has(m)) j = m; else i = m; }
+  return i;
+}
+/** math.modf 的整數部分（浮點數：往 0 取整，-0.3 是 -0.0） */
+const modfInt = (x) => (x < 0 ? Math.ceil(x) : Math.floor(x));
+const CLOCK_SCRIPTS = {
+  // clock-skew：其他腳本 record_skew 記在 host.registry.datetime_skew 的時間差（都是浮點數）：formulas.mean_stddev 的平均與標準差（只有一筆標準差是整數 0）、
+  // formulas.median（quickselect 取第 ceil(n/2) 小的），都用 math.modf 取整數部分；平均與標準差都是 0、verbosity 又沒有大於 1 就不輸出。
+  // 結果一律記在 nmap.registry.clock_skews；postrule 把中位數相差小於兩台 rttvar 的平均的主機分一組，用平均當鍵
+  'clock-skew': {
+    hostrule: (H) => (H.registry.datetime_skew || []).length > 0,
+    postrule: (H, P, S) => !!(S.registry && S.registry.clock_skews && S.registry.clock_skews.length),
+    // eslint-disable-next-line require-yield
+    *action(A, H) {
+      if (A.type === 'postrule') {
+        const skews = A.registry.clock_skews, cnt = skews.length, groups = new Map(), keys = [];
+        for (let i = 0; i < cnt; i++) {
+          const cur = skews[i];
+          if (cur.grouped) continue;
+          cur.grouped = true;
+          const group = [cur.ip], key = cur.mean === 0 ? 0 : cur.mean; // -0.0 當鍵也是整數 0
+          groups.set(key, group); keys.push(key);
+          for (let j = i + 1; j < cnt; j++) {
+            const chk = skews[j];
+            if (!chk.grouped && Math.abs(chk.median - cur.median) < (chk.variance + cur.variance) / 2) { chk.grouped = true; group.push(chk.ip); }
+          }
+        }
+        // #groups 是 Lua 的邊界：鍵（平均的秒數）剛好是 1、2… 才會大於 1，所以「Majority」很少出現
+        const len = luaLen(keys), out = new Map();
+        for (const [mean, group] of groups) {
+          if (len > 1 && group.length > Math.floor(cnt / 2)) out.set(fmtDuration(mean), 'Majority of systems scanned');
+          else if (group.length > 1) out.set(fmtDuration(mean), group);
+        }
+        if (!out.size) return undefined;
+        // outlib.sorted_by_key：照鍵的字串排
+        return { tab: new Map([...out.keys()].sort().map((k) => [k, out.get(k)])) };
+      }
+      const sk = H.registry.datetime_skew || [], n = sk.length;
+      if (n < 1) return undefined;
+      let mean = sk[0], sd = 0;
+      if (n > 1) {
+        let m = sk[0], s = 0;
+        for (let i = 1; i < n; i++) { const mp = m; m += (sk[i] - m) / (i + 1); s += (sk[i] - mp) * (sk[i] - m); }
+        mean = m; sd = Math.sqrt(s / (n - 1));
+      }
+      const median = [...sk].sort((a, b) => a - b)[Math.ceil(n / 2) - 1];
+      const mT = modfInt(mean), sT = modfInt(sd), dT = modfInt(median);
+      // record_stats：stdnse.get_hostname 跟 IP 不一樣的話寫成「IP (名稱)」；variance 是 host.times.rttvar（秒）乘 2
+      const name = H.targetname || (H.name !== '' && H.name) || H.ip, rttvar = H.h && H.h.to && H.h.to.rttvar != null ? H.h.to.rttvar : -1;
+      (A.registry.clock_skews ||= []).push({ ip: name === H.ip ? H.ip : `${H.ip} (${name})`, mean: mT, stddev: sT, median: dT, variance: (rttvar / 1e6) * 2 });
+      if (mT === 0 && sT === 0 && A.verbose <= 1) return undefined;
+      // 一般的 Lua table（XML 照 pairs 的順序）；浮點數 tostring 是「-0.0」這樣，只有一筆的標準差是整數 0
+      const tab = { count: String(n), mean: luaFloat(mT), stddev: n === 1 ? '0' : luaFloat(sT), median: luaFloat(dT) };
+      return { tab, str: n === 1 ? fmtDuration(mT) : `mean: ${fmtDuration(mT)}, deviation: ${fmtDuration(sT)}, median: ${fmtDuration(dT)}` };
+    },
+  },
+};
+Object.assign(SCRIPTS, CLOCK_SCRIPTS);
+
 // ───────────────────────── Microsoft 的 HTTPS 服務（ip-https-discover、sstp-discover） ─────────────────────────
 /** oops.lua 的 Oops 物件變成字串：-d 印整串（最上面的先），只有 -v 印最上面那一個，不然是空的 */
 const oopsStr = (A, chain) => (A.debugging > 0 ? `The script encountered an error:\n- ${chain.join(':\n- ')}` : A.verbose > 0 ? `The script encountered an error: ${chain[0]}` : '');
@@ -4424,7 +4519,6 @@ const MISSING_HOST = {
   // mssql.Helper.GetTargetInstances：hostrule 每台主機都先做一次 Discover
   'ms-sql-info': () => true,
   'p2p-conficker': (H) => smbPort(H) != null, 'smb-security-mode': (H) => smbPort(H) != null,
-  'clock-skew': (H) => (H.registry.datetime_skew || []).length > 0,
 };
 /** prerule：snmp-interfaces 有給 snmp-interfaces.host（或 host）才跑 */
 const MISSING_PRE = { 'snmp-interfaces': (S) => argValue(S.args, 'snmp-interfaces.host') !== undefined || argValue(S.args, 'host') !== undefined };

@@ -19729,5 +19729,67 @@ console.log('\nnbstat（ui/nmap-nse.js 的 netbios.lua：do_nbstat、get_server_
     && bad.r.str === '\n  ERROR: Invalid transaction ID returned: 0x1338\n' && quiet.r.str === '\n  ERROR: TIMEOUT\n' && fin.length === 1 && fin[0] >= 4,
     '使用者是類型 0x03、名稱跟伺服器不一樣的（沒有 0x20 的時候伺服器名稱是 nil，所以 0x03 的自己的名稱也算）；沒有 0x20 用 0x00 的工作站名稱；MAC 照 nmap-mac-prefixes 查廠商；交易代號不對、udp/137 不回（四次都要等 1 秒）只有 -d 才印錯誤');
 }
+console.log('\nclock-skew（ui/nmap-nse.js：formulas.mean_stddev、formulas.median、datetime.format_time、nmap.registry.clock_skews 的 postrule；Lua 5.4 的 #groups）');
+{
+  const { nseScan } = await import('../src/ui/nmap-nse.js');
+  const { offNet } = await import('../src/ui/nmap-svnet.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  // 離線：datetime_skew 先放好（像其他腳本 record_skew 過），跑 clock-skew 的 hostrule，再跑 Post-scanning
+  const off = (hosts, o = {}) => {
+    const Hs = hosts.map(([ip, skews, extra = {}]) => ({ h: { to: { srtt: 2000, rttvar: o.rttvar ?? 3750, timeout: 100000 } }, ip, src: '192.0.2.1', targetname: null, name: '', toSec: 1,
+      registry: { datetime_skew: skews }, ports: [], ...extra }));
+    const S = { net: offNet(() => null), start: 0, intensity: 7, verbose: o.v ?? 0, debugging: 0, excluded: () => false, hosts: Hs, timing: 3, out: () => {}, begin() {}, finish() {},
+      epoch: (t) => NOW / 1000 + t, nsock: () => {}, random: Math.random, scripts: [{ id: 'clock-skew', forced: false, named: !!o.named }] };
+    let it = nseScan(S);
+    while (!it.next().done);
+    const reg = S.registry;
+    S.phase = 'post'; S.hosts = []; S.results = [];
+    it = nseScan(S);
+    while (!it.next().done);
+    return { reg, r: Hs.map((H) => (H.scripts || []).find((x) => x.id === 'clock-skew')), post: (S.results || []).find((x) => x.id === 'clock-skew') };
+  };
+  const one = off([['192.0.2.10', [-34560000 - 0.001]]]), three = off([['192.0.2.10', [10.2, 12.7, 11.9]]]);
+  const z = off([['192.0.2.10', [-0.001]]], { named: true }), zv = off([['192.0.2.10', [-0.001]]], { named: true, v: 1 });
+  ok(one.r[0].str === '-400d00h00m00s' && JSON.stringify(one.r[0].tab) === '{"count":"1","mean":"-34560000.0","stddev":"0","median":"-34560000.0"}'
+    && three.r[0].str === 'mean: 11s, deviation: 1s, median: 11s' && JSON.stringify(three.r[0].tab) === '{"count":"3","mean":"11.0","stddev":"1.0","median":"11.0"}'
+    && !z.r[0] && z.reg.clock_skews.length === 1 && zv.r[0].str === '0s' && zv.r[0].tab.mean === '-0.0' && zv.r[0].tab.median === '-0.0',
+    '一筆的話只印平均（format_time：-400d00h00m00s）；三筆印平均、標準差、中位數（都用 math.modf 取整數）；都是 0 要 verbosity 大於 1 才印（-0.0），沒印照樣記到 nmap.registry.clock_skews');
+  const g = off([['192.0.2.10', [-0.001]], ['192.0.2.11', [-0.0012], { targetname: 'b.example' }], ['192.0.2.12', [5.3]], ['192.0.2.13', [-0.0009]]]);
+  const m = off([['192.0.2.10', [1.2]], ['192.0.2.11', [1.3]], ['192.0.2.12', [1.25]], ['192.0.2.13', [2.5]]], { rttvar: 100000 });
+  const m0 = off([['192.0.2.10', [0.2]], ['192.0.2.11', [0.3]], ['192.0.2.12', [0.25]], ['192.0.2.13', [5.5]]], { rttvar: 100000 });
+  ok(g.post && g.post.tab instanceof Map && JSON.stringify([...g.post.tab]) === '[["0s",["192.0.2.10","192.0.2.11 (b.example)","192.0.2.13"]]]'
+    && m.post && JSON.stringify([...m.post.tab]) === '[["1s","Majority of systems scanned"]]' && JSON.stringify([...m0.post.tab]) === '[["0s",["192.0.2.10","192.0.2.11","192.0.2.12"]]]',
+    'postrule：中位數相差不到兩台 rttvar 的平均就同一組，只有一台的組不印；#groups（Lua 的邊界）在平均是 1 秒、2 秒的時候才大於 1，才會印「Majority of systems scanned」，0 秒、5 秒的時候是 0');
+
+  // 遊戲裡：l43 的兩台 Samba（smb2-time 記下時間差）
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line) => {
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : p === '/etc/hosts' ? { text: '127.0.0.1 localhost\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const s43 = lv('l43');
+  const a = await run(s43, 'dpc', '-Pn -n -p445 -sC 10.0.50.20 10.0.50.40'), p = a.indexOf('Post-scan script results:');
+  const x = (await run(s43, 'dpc', '-Pn -n -p445 --script smb2-time,clock-skew -oX - 10.0.50.20 10.0.50.40')).join('');
+  const v = await run(s43, 'dpc', '-Pn -n -p445 -vv --script smb2-time,clock-skew 10.0.50.20'), vx = (await run(s43, 'dpc', '-Pn -n -p445 -vv --script smb2-time,clock-skew -oX - 10.0.50.20')).join('');
+  const el = (vx.match(/<script id="clock-skew" output="0s">(.*?)<\/script>/) || [])[1] || '';
+  ok(p > 0 && a.slice(p + 1, p + 5).join('\n') === '| clock-skew: \n|   0s: \n|     10.0.50.20\n|_    10.0.50.40' && a.filter((l) => /clock-skew/.test(l)).length === 1
+    && x.includes('<postscript><script id="clock-skew" output="&#xa;  0s: &#xa;    10.0.50.20&#xa;    10.0.50.40"><table key="0s"><elem>10.0.50.20</elem><elem>10.0.50.40</elem></table></script></postscript>')
+    && v.includes('|_clock-skew: 0s') && v.includes('NSE: Starting runlevel 2 (of 2) scan.')
+    && ['<elem key="count">1</elem>', '<elem key="mean">-0.0</elem>', '<elem key="stddev">0</elem>', '<elem key="median">-0.0</elem>'].every((e) => el.includes(e)) && el.length === 111,
+    '遊戲裡的 -sC：兩台 Samba 的時間差都是 0（減掉一半的 srtt），主機底下不印，Post-scan 把兩台列在 0s 底下；-vv 才印「0s」；clock-skew 依賴 smb2-time，在第 2 個 runlevel；XML 是一般的 Lua table（順序照 pairs）');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
