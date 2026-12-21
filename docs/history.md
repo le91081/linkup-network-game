@@ -5,7 +5,7 @@
 
 每個階段做了什麼、為了什麼做的。當初依「對真實度的幫助」與「相依關係」排列，前面的做完後面才做得起來。「關卡」欄是那個階段新增的關卡；「功能總表第 N 節」指 [status.md](status.md) 的各節，「設計紀錄」是 [design.md](design.md)。
 
-第 1 – 63 階段做完了。第 64 階段還在做：表格那一列是之前做好的部分，主機終端機的 `lsof` 與 `nmap` 做好的寫在表格下面，還沒做的在 [PLAN.md](../PLAN.md)。
+第 1 – 63 階段做完了。第 64 階段還在做：表格那一列是做好的部分，主機終端機的 `lsof` 與 `nmap` 做的步驟寫在表格下面；還沒做的（沒有 DHCP 時的 169.254）與等你決定的在 [PLAN.md](../PLAN.md)。
 
 | 階段 | 內容 | 關卡 | 理由 |
 | --- | --- | --- | --- |
@@ -72,7 +72,7 @@
 | 61 | UCS 的維運：Full state 與 All configuration 備份（Password Encryption Key、SCP、失敗的 End Point Timed Out）、Auto Install（subordinate 自己重開、primary 在 Pending Activities 確認、primary 換手）、vNIC 的 fabric failover（另一台 FI 的上行要帶得到同樣的 VLAN）、主機韌體套件與維護政策、升級期間監看服務設定檔的位址；FI 的 mgmt0、本機開機 | 4-14 | 「還可以做的」資料中心的 UCS 韌體與備份；DCCOR 2.4、2.5 |
 | 62 | 依章節延遲載入：關卡清單（`npm run levels:manifest` 產生，選單、搜尋、學習路線、證照地圖、知識庫、故障演練都只看它）、一章一個分塊、打開時才載入（載入中、失敗時說明要重新整理）、背景一次一章載入其他章節；第 1 – 4 章最早的十二關搬到 basics.js | — | 「還可以做的」工程品質的依章節延遲載入 |
 | 63 | 版面 2.0 與逐關巡檢：兩側面板的寬度跟著視窗、可以拖曳；任務面板的小節收合、目標圓點、兩欄、收成窄邊；設定面板加寬（直排選單）；欄位寬度跟著內容（`ui/fit.js`）、表格放不下才改成帶標籤的格子；擠在一起的設備標籤分兩級縮小、小螢幕的鏡頭對焦；每一關每台設備每個分頁在 1440、1024、1920、加寬、最窄、任務面板兩欄六種情況量過，修掉截斷、重疊與超出面板的地方，修完再量一輪（1440、1920 預設寬度與最窄的面板都是 0 項；1024 從 93 項降到 15 項，剩下的是場景只剩三百多像素時同一排的設備標籤互相碰到）；關卡清單、測驗、證照、機櫃、平面圖、故障演練、模擬考、參考解法的視窗在兩種螢幕也逐一看過；面板圖不用往右捲；選取設備時線上的埠名不再蓋住設備名稱（1440：2900 個埠名裡有遮擋的從 1751 個降到 29 個；1024：2508 → 375 個）；加寬時正在設定的設備留在畫面裡；SD-Access 的 map-cache 列出 dynamic-EID、Catalyst Center 佈建與範本部署之後存進 startup-config | — | 設定與任務說明擠在窄面板裡，困難的關卡讀起來吃力；「還可以做的」SD-Access 的細節 |
-| 64 | 模擬更接近真的設備（沒有新關卡，每一項都有單元測試）：主機的 ping 一直送到 Ctrl+C、`snmpget` / `snmpwalk` / `snmpset`、SFTP；SLAAC 的穩定隱私識別碼與暫時位址；NTP 的多台伺服器、金鑰驗證與時鐘漂移；PoE 的 802.3bt、UPOE 的模式與降級供電；`line con 0` 的登入與逾時、BREAK 進 ROMMON 的密碼復原；時間型 ACL 的 `absolute`，圖形介面可以編輯 established、reflect / evaluate 與 time-range；FortiGate 介面的 MTU 與 tcp-mss、政策的 tcp-mss、政策路由；封包擷取看得到背景的控制訊框（依時間排序、匯出成真的位元組）；FHRP 的驗證與計時器；MAC 位址表真的決定訊框送到哪裡（靜態項目指錯埠、冒用 MAC、MAC flapping）；傳統的 PVST+（listening / learning、max age、根橋的計時器、UplinkFast、BackboneFast、依模式的 BPDU）；IPv6 的鄰居快取（NS / NA、REACHABLE / STALE / DELAY）與擷取得到 IPv6 的封包（含定期的 RA）；ICMPv6 的 Destination Unreachable 與 IOS / FortiGate 的 IPv6 ping、traceroute；IPv4 的 Destination Unreachable 也是真的封包；IPv6 的 Packet Too Big、來源分段與路徑 MTU；traceroute 是真的探測封包（Time Exceeded、Port Unreachable，UDP / ICMP / TCP 三種探測，路由迴圈時 TTL 真的減到 0），`dig` 打到沒開的埠是 connection refused；ACL 的埠條件（`eq` 好幾個埠 / `neq` / `gt` / `lt` / `range`）與 `show access-lists <名稱>`、`clear access-list counters`，IPv6 ACL 的 ICMP 類型，IPv6 的 traceroute 也有業者骨幹那幾站；主機終端機的指令照 Ubuntu 24.04 的原始碼（`ip`、`grep`、`type`、`uname` / `id`、`hostname` / `getent`、`tcpdump`、`ss`、`ps` / `uptime` / `free` / `w` / `who`、`lsb_release` / `hostnamectl`、`journalctl`），主機的防火牆（核心的 netfilter：封包真的經過 iptables 的鏈；`iptables` / `ip6tables` / `iptables-save` / `iptables-restore`、`nft`、`ufw` 改的是同一份規則，`dmesg` 看得到 LOG），curl / wget 的 HTTP 要求與回應是真的封包 | — | 很多行為原本是「一次算好、馬上完成」，和真的設備上看到的過程、訊息、封包對不起來；使用者要求能做的都盡量做到最真實 |
+| 64 | 模擬更接近真的設備（沒有新關卡，每一項都有單元測試）：主機的 ping 一直送到 Ctrl+C、`snmpget` / `snmpwalk` / `snmpset`、SFTP；SLAAC 的穩定隱私識別碼與暫時位址；NTP 的多台伺服器、金鑰驗證與時鐘漂移；PoE 的 802.3bt、UPOE 的模式與降級供電；`line con 0` 的登入與逾時、BREAK 進 ROMMON 的密碼復原；時間型 ACL 的 `absolute`，圖形介面可以編輯 established、reflect / evaluate 與 time-range；FortiGate 介面的 MTU 與 tcp-mss、政策的 tcp-mss、政策路由；封包擷取看得到背景的控制訊框（依時間排序、匯出成真的位元組）；FHRP 的驗證與計時器；MAC 位址表真的決定訊框送到哪裡（靜態項目指錯埠、冒用 MAC、MAC flapping）；傳統的 PVST+（listening / learning、max age、根橋的計時器、UplinkFast、BackboneFast、依模式的 BPDU）；IPv6 的鄰居快取（NS / NA、REACHABLE / STALE / DELAY）與擷取得到 IPv6 的封包（含定期的 RA）；ICMPv6 的 Destination Unreachable 與 IOS / FortiGate 的 IPv6 ping、traceroute；IPv4 的 Destination Unreachable 也是真的封包；IPv6 的 Packet Too Big、來源分段與路徑 MTU；traceroute 是真的探測封包（Time Exceeded、Port Unreachable，UDP / ICMP / TCP 三種探測，路由迴圈時 TTL 真的減到 0），`dig` 打到沒開的埠是 connection refused；ACL 的埠條件（`eq` 好幾個埠 / `neq` / `gt` / `lt` / `range`）與 `show access-lists <名稱>`、`clear access-list counters`，IPv6 ACL 的 ICMP 類型，IPv6 的 traceroute 也有業者骨幹那幾站；主機終端機的指令照 Ubuntu 24.04 的原始碼（`ip`、`grep`、`type`、`uname` / `id`、`hostname` / `getent`、`tcpdump`、`ss`、`ps` / `uptime` / `free` / `w` / `who`、`lsb_release` / `hostnamectl`、`journalctl`、`lsof`），主機的 `nmap`（主機探索、各種連接埠掃描、`-sV`、`-O`、`--traceroute`、68 個 NSE 腳本，探測都是真的封包），主機的防火牆（核心的 netfilter：封包真的經過 iptables 的鏈；`iptables` / `ip6tables` / `iptables-save` / `iptables-restore`、`nft`、`ufw` 改的是同一份規則，`dmesg` 看得到 LOG），curl / wget 的 HTTP 要求與回應是真的封包 | — | 很多行為原本是「一次算好、馬上完成」，和真的設備上看到的過程、訊息、封包對不起來；使用者要求能做的都盡量做到最真實 |
 
 ## 文件整理（2026-12-18）
 
@@ -92,9 +92,9 @@
 - 做的時候查到、寫進 PLAN 等你決定的三項：歸還之後 NetworkManager 不會再要位址（`nmcli connection up`、重新接線、重新開機都一樣）；dhcpcd 第二次執行先試存起來的舊租約；完整的瀏覽器端測試裡自由模式的那一個有一次重跑才過（關卡名稱沒存到）
 - 之後修正（2026-12-19，你同意的）：dhcpcd 的瀏覽器端測試偶爾失敗，因為它沒有暫停模擬，真的時間跑得慢的機器上，檢查「還沒拿到租約」之前位址已經拿到了；改成打 `sudo dhcpcd eth0` 之前先暫停、之後全部用 tick 推時間，只改測試
 
-## 第 64 階段：主機的 lsof 與 nmap（還在做）
+## 第 64 階段：主機的 lsof 與 nmap
 
-做好的步驟寫在這裡（編號和 PLAN 一樣）；還沒做的 (f4b) – (g) 與收尾在 [PLAN.md](../PLAN.md)。每一步都有單元測試；瀏覽器端測試、[features.md](features.md) 與 [limits.md](limits.md) 的說明留到收尾一起補。
+做好的步驟寫在這裡（編號和 PLAN 一樣），每一步都有單元測試。收尾（2026-12-22）補上瀏覽器端測試（e2e/ui-stage64.spec.mjs 的 lsof 與 nmap，兩種螢幕大小）、[features.md](features.md) 與 [limits.md](limits.md) 的說明、[status.md](status.md) 第 4 節的兩列。做的時候查到、等你決定的在 [PLAN.md](../PLAN.md)。
 
 ### `lsof`（2026-12-16）
 

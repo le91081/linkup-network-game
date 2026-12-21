@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// 家目錄的子目錄（cd、scp -r、sftp / ftp 的目錄指令）、MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP、主機的 tcpdump 與 ss。兩種螢幕大小都跑
+// 家目錄的子目錄（cd、scp -r、sftp / ftp 的目錄指令）、MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP、主機的 tcpdump、ss、lsof 與 nmap。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -3705,4 +3705,85 @@ test('dhcpcd：只有 IPv6 的網路（RA 的 A 旗標）照樣拿到 SLAAC 位�
   await expect(out(page)).toContainText('timed out');
   await typeCmd(page, 'echo $?');
   await expect(page.locator('#panel .term-out > *').filter({ hasText: /^1$/ })).toHaveCount(1);
+});
+
+test('lsof 4.95.0：一般帳號的 -i 什麼都沒有（結束碼 1，說明要 sudo）、-p 1 是 Permission denied；sudo 之後 nginx 的五個程式拿著同一個 socket、-t -c 只印 PID、-a 的條件全部要對、誰開著 /var/log/syslog', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l205');
+  await pick(page, 'web', '終端機');
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'lsof -i', 'echo $?');
+  await expect(out(page)).toContainText('一般帳號的 lsof 只看得到自己的程式開的 socket');
+  await expect(page.locator('#panel .term-out > *').filter({ hasText: /^1$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'lsof -p 1');
+  await expect(lines.filter({ hasText: /^systemd +1 root +cwd +unknown +\/proc\/1\/cwd \(readlink: Permission denied\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^systemd +1 root NOFD +\/proc\/1\/fd \(opendir: Permission denied\)$/ })).toHaveCount(1);
+  // master（root）與四個 worker（www-data）：fd 5 是同一個 socket（DEVICE 一樣）
+  await typeCmd(page, 'clear', 'sudo lsof -i -sTCP:LISTEN');
+  await expect(lines.filter({ hasText: /^COMMAND +PID +USER +FD +TYPE DEVICE SIZE\/OFF NODE NAME$/ })).toHaveCount(1);
+  const http = lines.filter({ hasText: /^nginx +\d+ +(root|www-data) +5u +IPv4 +\d+ +0t0 +TCP \*:http \(LISTEN\)$/ });
+  await expect(http).toHaveCount(5);
+  expect(new Set(await http.evaluateAll((es) => es.map((e) => e.textContent.trim().split(/\s+/)[5]))).size).toBe(1);
+  await expect(lines.filter({ hasText: /^nginx +\d+ +www-data +8u +IPv6 +\d+ +0t0 +TCP \*:https \(LISTEN\)$/ })).toHaveCount(4);
+  await typeCmd(page, 'clear', 'sudo lsof -t -c nginx');
+  await expect(lines.filter({ hasText: /^\d+$/ })).toHaveCount(5);
+  // -a：條件全部要對（nginx、root、fd 0 – 4），只剩 master 的 stdin、stdout 與紀錄檔
+  await typeCmd(page, 'clear', 'sudo lsof -a -c nginx -u root -d 0-4');
+  await expect(lines.filter({ hasText: /^nginx +\d+ root +0u +CHR +1,3 +0t0 +5 \/dev\/null$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^nginx +\d+ root +3w +REG +252,0 +\d+ +\d+ \/var\/log\/nginx\/access\.log$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^nginx / })).toHaveCount(5);
+  await typeCmd(page, 'clear', 'sudo lsof /var/log/syslog');
+  await expect(lines.filter({ hasText: /^rsyslogd +\d+ +syslog +7w +REG +252,0 +\d+ +\d+ \/var\/log\/syslog$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'lsof')).toEqual([]);
+});
+
+// 模擬時鐘只照 tick 走：一次 0.25 秒，直到終端機印出 text
+async function tickUntil(page, text, max = 400) {
+  for (let k = 0; k < max; k++) {
+    if (await out(page).evaluate((e, t) => e.textContent.includes(t), text)) return;
+    await tick(page, 0.25);
+  }
+}
+
+test('nmap 7.94：一般帳號是 connect() 掃描（conn-refused）；sudo -sV 認得出 nginx、MAC 位址的廠商；-sn 掃整個網段、-oN 存檔；--stats-every 照模擬時間印進度；Ctrl+C 停掉是 130', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l20');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  await pick(page, 'hq-pc', '終端機');
+  const lines = page.locator('#panel .term-out .tl');
+  await typeCmd(page, 'nmap 10.1.0.10');
+  await expect(out(page)).toContainText('模擬時間暫停中：nmap 的探測照模擬時鐘送');
+  await tickUntil(page, 'Nmap done');
+  await expect(lines.filter({ hasText: /^Starting Nmap 7\.94SVN \( https:\/\/nmap\.org \) at 2026-\d\d-\d\d \d\d:\d\d CST$/ })).toHaveCount(1);
+  await expect(out(page)).toContainText('Not shown: 998 closed tcp ports (conn-refused)');
+  await expect(lines.filter({ hasText: /^80\/tcp +open +http$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^MAC Address: / })).toHaveCount(0);
+  await expect(lines.filter({ hasText: /^Nmap done: 1 IP address \(1 host up\) scanned in \d+\.\d\d seconds$/ })).toHaveCount(1);
+  // root：SYN 掃描、服務偵測（nginx 的版本）、同一個網段的 MAC 位址與廠商
+  await typeCmd(page, 'clear', 'sudo nmap -sV -p 22,80,443 10.1.0.10');
+  await tickUntil(page, 'Nmap done');
+  await expect(lines.filter({ hasText: /^PORT +STATE +SERVICE +VERSION$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^22\/tcp +closed +ssh$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^80\/tcp +open +http +nginx 1\.24\.0 \(Ubuntu\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^443\/tcp +open +ssl\/http +nginx 1\.24\.0 \(Ubuntu\)$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^MAC Address: [0-9A-F:]{17} \(Dell\)$/ })).toHaveCount(1);
+  await expect(out(page)).toContainText('Service detection performed. Please report any incorrect results at https://nmap.org/submit/ .');
+  // -sn：整個 /24 用 ARP 問；-oN 存的檔案有開頭與結尾的註解
+  await typeCmd(page, 'clear', 'sudo nmap -sn -oN sweep.txt 10.1.0.0/24');
+  await tickUntil(page, 'Nmap done');
+  await expect(lines.filter({ hasText: /^Nmap done: 256 IP addresses \(3 hosts up\) scanned in \d+\.\d\d seconds$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^MAC Address: [0-9A-F:]{17} \(Fortinet\)$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'cat sweep.txt');
+  await expect(lines.filter({ hasText: /^# Nmap 7\.94SVN scan initiated .* as: nmap -sn -oN sweep\.txt 10\.1\.0\.0\/24$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^# Nmap done at .* -- 256 IP addresses \(3 hosts up\) scanned in \d+\.\d\d seconds$/ })).toHaveCount(1);
+  // --stats-every：UDP 掃描很慢（Linux 每秒只回一個 Port Unreachable），每 5 秒印一次進度；Ctrl+C 停掉
+  await typeCmd(page, 'clear', 'sudo nmap --stats-every 5s -sU -p 1-500 10.1.0.10');
+  await tickUntil(page, 'UDP Scan Timing');
+  await expect(lines.filter({ hasText: /^Stats: 0:00:0[5-9] elapsed; 0 hosts completed \(1 up\), 1 undergoing UDP Scan$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^UDP Scan Timing: About \d+\.\d\d% done; ETC: \d\d:\d\d \(\d:\d\d:\d\d remaining\)$/ })).toHaveCount(1);
+  await page.locator('#panel .term-input').press('Control+c');
+  for (let k = 0; k < 4; k++) await tick(page, 0.25);
+  await typeCmd(page, 'echo $?');
+  await expect(page.locator('#panel .term-out > *').filter({ hasText: /^130$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'nmap')).toEqual([]);
 });

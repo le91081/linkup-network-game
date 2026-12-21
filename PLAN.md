@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）的主機終端機：`nmap` 的腳本，正在做收尾（瀏覽器端測試、文件）；之後改 169.254 |
+| 正在做 | 第 64 階段（模擬更接近真的設備）：沒有 DHCP 時的 169.254 照 Ubuntu 改（下面的 (i1) – (i4)） |
 | 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (f4d1)、(f4d2)、(f5)、(g2)、(g3) 時查到的十六項（第 64 階段的表最後十六列，❓） |
+| 等你決定 | 做 (f4d1)、(f4d2)、(f5)、(g2)、(g3) 與收尾時查到的十七項（第 64 階段的表，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -49,7 +49,11 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| 沒有 DHCP 時的 169.254 | ⬜ | 你決定照 Ubuntu 改（2026-12-21）：DHCP 失敗的主機現在自己用 169.254（APIPA，Windows 的作法，`sim.js`）。先查證 Ubuntu 24.04 的 NetworkManager（`ipv4.method auto`、`ipv4.link-local` 的預設）DHCP 失敗時網卡上有沒有 169.254；如果沒有，主機就不再自己設 169.254（手動跑 dhcpcd 照樣會用 IPv4LL），關卡的說明、提示、題庫與知識庫裡講到的地方跟著改；單元測試、瀏覽器端測試 | 中等 |
+| 沒有 DHCP 時的 169.254 | 🔨 | 你決定照 Ubuntu 改（2026-12-21）：DHCP 失敗的主機現在自己用 169.254（APIPA，Windows 的作法，`sim.js`）。查證（2026-12-22）：Ubuntu 24.04 的 NetworkManager 1.46.0，nm-device.c 的 _prop_get_ipv4_link_local：`ipv4.link-local` 預設是 default，沒有全域設定就當 auto，auto 只有 `ipv4.method` 是 link-local 才打開；DHCP（method auto）要不到位址時網卡上沒有 169.254（Ubuntu Server 的 netplan 預設 link-local 也只有 IPv6）。所以照下面四步改 | 中等 |
+| (i1) 引擎 | ⬜ | DHCP 失敗的網卡不再自己設 169.254：沒有 IPv4 位址，原因照樣記著；用到 APIPA 的地方跟著改（轉送失敗的說明、場景的顏色與標籤、設定頁、匯出的文件、Catalyst Center 的統計、挑主要介面） | 中等 |
+| (i2) 終端機 | ⬜ | `ip addr`、`ip route`（沒有 169.254.0.0/16）、`nmcli` 與提示照沒有位址改；手動跑 `dhcpcd` 照樣用 IPv4LL（dhcpcd 預設會） | 小 |
+| (i3) 內容 | ⬜ | 1-3 的新觀念卡、知識庫的 APIPA（Windows、macOS 會；Ubuntu 的 NetworkManager 預設不會）與其他講到 169.254 的地方、題庫、證照對照表的文字 | 小 |
+| (i4) 測試與文件 | ⬜ | 單元測試、瀏覽器端測試（照新的行為改舊的）、features / limits / status / history、完整的測試、commit | 中等 |
 
 ### 第 64 階段：主機的終端機
 
@@ -57,7 +61,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| 收尾 | 🔨 | `lsof` 與 `nmap` 的瀏覽器端測試；docs/features.md 與 docs/limits.md 的說明；docs/status.md 第 4 節的表格加上這兩項、docs/history.md 第 64 列補上；完整的測試、commit | 中等 |
 | NSE 的 SSL 連線失敗時少一行 | ❓ | 做 (f4d1) 時查到的：SSL 交握失敗時，nsock 的 handle_connect_result 會印 OpenSSL 的錯誤（例如 `EID 57 error:0A00010B:SSL routines::wrong version number`，`-d2` 或 `--packet-trace` 看得到）。遊戲的 `-sV` 有印，NSE 的 `socket:connect(…, "ssl")` 沒有印（這次新做的 `reconnect_ssl` 有印）。要不要補上 | 小 |
 | sslcert 自己交握失敗時多一行 | ❓ | 做 (f4d1) 時查到的：getCertificate 的最後一步（自己送 ClientHello）失敗時，遊戲多印一行 handshake_cert 的錯誤（`-d` 的 `Server did not handshake`）；sslcert.lua 沒有印這一行（handshake_cert 自己的 `no record: …` 照樣要印）。要不要拿掉 | 小 |
 | 先打招呼的伺服器先回答了 | ❓ | 做 (f4d1) 時查到的：Postfix、vsftpd 這類一連上就送歡迎訊息的伺服器（nmap-srv.js 的 lineSrv），用戶端一連上就送資料的話（`shortport.ssl` 的探測就是這樣），回應（Postfix 的 `502`）比 `220` 早到；真的程式是送完歡迎訊息才讀指令。要不要改成歡迎訊息送出去之前收到的資料等送完再處理 | 小 |
@@ -74,6 +77,7 @@
 | nmap 重送與計時 ping 的來源埠 | ❓ | 做 (g2) 時查到的（7.94 的 scan_engine_raw.cc）：sport_encode 是 base_port 加上 tryno_t 的 opaque（最低位是「這是計時用的 ping」、上面 7 位是第幾次重送或 ping 的序號；序號從 2 開始、到 127 繞回 0），所以第 n 次重送的來源埠是 base + 2n、計時用的 ping 是 base + 2×序號 + 1，TCP 的序號（seq32_encode）也從同一個值算。遊戲的 -sS / -sA / -sU 現在是 base + n，計時用的 ping 跟第一次送的一樣。-sF / -sN / -sX 照真的做；建議 -sS / -sA / -sU 也改成一樣（-sS 的序號也改成 seq32_encode） | 小 |
 | nmap -d 少印的兩種掃描統計 | ❓ | 做 (g3) 時查到的（scan_engine.cc）：-d 的時候每一次 ultra_scan（ARP、Ping、各種連接埠掃描）結束都印一行 `Overall sending rates: … packets / s, … bytes / s.`；-d3 的時候每一圈印 `**TIMING STATS**` 與整組的 cwnd、ssthresh、逾時（-d4 每台主機一行）。遊戲現在都沒有印；(g3a) 已經有 RateMeter，前者只要再印一行 | 小 |
 | nmap 執行中按鍵 | ❓ | 做 (g3) 時查到的（nmap_tty.cc 的 keyWasPressed）：nmap 跑的時候按 v / V、d / D 調整詳細與除錯的等級，p / P 開關 --packet-trace，? 印說明，其他鍵印一次 Stats 與目前階段的 Timing（跟 --stats-every 同一段程式）。遊戲的終端機在 nmap 跑的時候按的鍵現在不會送給 nmap（只有 Ctrl+C 會停掉它） | 中等 |
+| nmap -6 的預設主機探索 | ❓ | 做收尾時查到的（nmap.cc 的 validate_scan_lists）：root 沒指定 -P 的時候，IPv6 的預設探測是 DEFAULT_IPV6_PING_TYPES（沒有 ICMP Timestamp）。遊戲不管 -6 都用 IPv4 的那一組，所以 `sudo nmap -6 ::1` 先印 `ICMP Timestamp and Address Mask pings are only valid for IPv4.` 結束（真的 nmap 不會有這一行；遊戲應該印「還沒有做 -6」的提示）。要不要改：預設照 -6 挑那一組 | 很小 |
 
 ### 關卡
 
