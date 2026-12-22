@@ -1,6 +1,6 @@
 # LinkUp 規劃
 
-最後更新：2026-12-22
+最後更新：2026-12-23
 
 這份文件只寫還要做的事：正在做的、排好要做的、等你決定的、暫時不做的。做好的功能在 [docs/status.md](docs/status.md)（功能總表），每個階段做了什麼在 [docs/history.md](docs/history.md)（實作紀錄），行為細節、指令與簡化的地方在 [docs/](docs/) 的其他文件。
 開始做一項、做完一步、加新的項目時，都先更新這裡。
@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 66 階段：第 65 階段查到的 18 項（下面的 (k1) – (k19)） |
-| 做好的 | 第 1 – 65 階段（第 65 階段是第 64 階段查到的 18 項，最後做的是 NetworkManager 要不到位址時的重試）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做第 66 階段時查到的（下面的表，❓） |
+| 正在做 | —（第 66 階段做完了，下面的 26 項等你決定） |
+| 做好的 | 第 1 – 66 階段（第 66 階段是第 65 階段查到的 18 項，最後做的是 `nmcli connection up` 等連好才回來）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
+| 等你決定 | 做第 66 階段時查到的 26 項（下面的表，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -43,9 +43,9 @@
 
 ## 還要做的
 
-### 第 66 階段：第 65 階段查到的 18 項
+### 等你決定：做第 66 階段時查到的 26 項
 
-做第 65 階段（2026-12-22 做完，見 [docs/history.md](docs/history.md)）時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。照下面的順序做，每一步都附單元測試；瀏覽器端測試與文件在最後的收尾一起做。「做 (jN) 時查到的」的 (jN) 是第 65 階段的步驟編號。
+做第 66 階段（第 65 階段查到的 18 項，2026-12-23 做完，見 [docs/history.md](docs/history.md)）時查到、和真的不一樣的地方。每一列都還沒做，等你決定要不要做、怎麼做；「做 (kN) 時查到的」的 (kN) 是第 66 階段的步驟編號。
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
@@ -75,7 +75,6 @@
 | journal 的 NetworkManager 欄位 | ❓ | 做 (k18) 時查到的：logging.backend 是 journal 的時候，NetworkManager 的每一筆紀錄帶 NM_DEVICE、NM_CONNECTION 這些欄位（nmcli 啟用失敗的 Hint 就是叫你 `journalctl -xe NM_CONNECTION=<UUID> + NM_DEVICE=eth0`）；遊戲的 journal 沒有這些欄位，照 Hint 打會是 `-- No entries --`。要不要補上（欄位名稱與哪些訊息帶哪些欄位要查證 nm-logging.c）？ | 小 |
 | Wi-Fi 的 `nmcli connection up` | ❓ | 做 (k18) 時查到的：Wi-Fi 的連線找不到基地台、密碼錯的時候，真的 `nmcli connection up` 會等到失敗，原因是 `The Wi-Fi network could not be found`、`Secrets were required, but not provided` 這些（等多久、確切的字要查證）；遊戲的 Wi-Fi 網卡沒有連上的時候照舊馬上印成功。要不要照真的做？ | 小 |
 | nmcli 的 D-Bus active path 編號 | ❓ | 做 (k18) 時查到的：每一次啟用（開機、每一次自動重試、每一次 `nmcli connection up`）NetworkManager 都產生新的 ActiveConnection 物件，編號一直加（`/org/freedesktop/NetworkManager/ActiveConnection/7` 這種）；遊戲一律是 2 加上網卡的順序。要不要照啟用的次數算？ | 小 |
-| (k19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡
 
@@ -86,7 +85,7 @@
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
 | 遊戲系統 | ⏸ | 成就；預算與採購（依需求挑設備，有成本限制）；帳號與雲端存檔；多人（協作，或紅隊藍隊對抗）；關卡編輯器補齊（學習卡、已知資訊、設定檢查目標） | — |
-| 歸還之後 NetworkManager 不會再要位址 | ⏸ | 做 dhcpcd 時查到的（以前的 `dhclient -r` 就這樣）：`sudo dhcpcd -k` 歸還之後，`sudo nmcli connection up eth0`、拔掉再接上網路線、重新開機都不會讓這台再要位址（網卡上記著「已經歸還」，只有再跑一次 dhcpcd 才清掉）；真的 NetworkManager 重新啟用連線或開機時會自己再要。你決定先不做（2026-12-21） | 小 |
+| 歸還之後 NetworkManager 不會再要位址 | ⏸ | 做 dhcpcd 時查到的（以前的 `dhclient -r` 就這樣）：`sudo dhcpcd -k` 歸還之後，`sudo nmcli connection up netplan-eth0`、拔掉再接上網路線、重新開機都不會讓這台再要位址（網卡上記著「已經歸還」，只有再跑一次 dhcpcd 才清掉）；真的 NetworkManager 重新啟用連線或開機時會自己再要。你決定先不做（2026-12-21） | 小 |
 | dhcpcd 第二次執行先試舊租約 | ⏸ | 做 dhcpcd 時查到的：真的 dhcpcd 把租約存在 `/var/lib/dhcpcd/eth0.lease`，下次執行（重新開機之後也一樣）先用舊租約 INIT-REBOOT：印 `rebinding lease of …`，沒有 `soliciting` 與 `offered`；模擬現在每次都從 DISCOVER 開始（寫在 limits.md）。你決定先不做（2026-12-21） | 小 |
 | 自由模式的關卡名稱偶爾沒存到 | ⏸ | 做 dhcpcd 時查到的：完整的瀏覽器端測試（2026-12-19）裡，自由模式那一個測試（e2e/modes.spec.mjs，填了關卡名稱按 Tab）有一次重跑才過：名稱沒存到，一直顯示「還不能做成關卡」；單獨重跑 6 次都過。猜是任務面板剛好重新繪製，把正在打字的輸入框換掉了（還沒查證；如果是，真的玩家打到一半也會被清掉）。你決定先不做（2026-12-21） | 小 |
 

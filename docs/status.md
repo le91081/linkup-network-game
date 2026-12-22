@@ -9,7 +9,7 @@
 | 項目 | 現況 |
 | --- | --- |
 | 內容 | 22 章 231 關、知識庫 210 則（12 類）、題庫 297 題、證照對照表 7 種 |
-| 測試 | 引擎測試、ESLint、1004 個瀏覽器端測試全部通過 |
+| 測試 | 引擎測試、ESLint、1016 個瀏覽器端測試全部通過 |
 
 ## 這份文件的寫法
 
@@ -24,10 +24,10 @@
 
 | 領域 | 項目 |
 | --- | --- |
-| 1. 實體層與接線 | 15 |
+| 1. 實體層與接線 | 16 |
 | 2. 第二層：交換 | 17 |
 | 3. 第三層：路由 | 22 |
-| 4. IP 服務 | 71 |
+| 4. IP 服務 | 75 |
 | 5. 網路安全 | 22 |
 | 6. VPN 與廣域網路 | 14 |
 | 7. 無線網路 | 12 |
@@ -40,7 +40,7 @@
 | 14. 遊戲系統 | 20 |
 | 15. 介面與體驗 | 18 |
 | 16. 工程品質 | 9 |
-| **合計** | **300** |
+| **合計** | **305** |
 
 ## 1. 實體層與接線
 
@@ -121,15 +121,15 @@
 | DHCP 租約 | 租約長度、過半續約、`sudo dhcpcd -k eth0` / `sudo dhcpcd -n eth0`（Ubuntu 24.04 沒有 `dhclient`）、到期、伺服器失聯時沿用舊租約 | 1-3、10-1 |
 | 衝突偵測 | 伺服器發放前先 ping；IP 位址衝突會標示出來 | 10-1 |
 | APIPA 與 IPv4LL | 拿不到租約時沒有 IPv4 位址（照 Ubuntu 24.04 的 NetworkManager，場景寫「要不到 IP」）；手動跑的 `dhcpcd` 才用 169.254.x.x | 1-3 |
-| NetworkManager 的重試 | 照 1.46：每次等 45 秒、四次都失敗之後封鎖 300 秒，DHCP 修好之後等下一次送 DISCOVER；`nmcli` 的狀態（70 / 30 / 只有 IPv6 時 100）與 journal 的每一次失敗跟著時間；`sudo nmcli connection up` 馬上重試 | 1-3、8-4 |
-| DNS 查詢 | 自己架的 DNS 伺服器（A / CNAME / MX / PTR、每筆的 TTL）、用戶端依 TTL 快取（`resolvectl show-cache` / `flush-caches`）、`nslookup` 直接問伺服器不看快取、`-type=mx` 與反查、家用路由器的 DNS 代理；AAAA、轉送器、遞迴查詢 | 3-7、9-7、10-8 |
+| NetworkManager 的重試 | 照 1.46：每次等 45 秒、四次都失敗之後封鎖 300 秒，DHCP 修好之後等下一次送 DISCOVER；`nmcli` 的狀態（70 / 30 / 只有 IPv6 時 100）與 journal 的每一次失敗跟著時間；`sudo nmcli connection up` 馬上重試，等到這一次有結果才回來（拿到位址印成功，這一次的 DHCP 逾時是 `Connection activation failed` 與 Hint，Ctrl+C 是 130）；連線名稱照 netplan（`netplan-eth0`、`netplan-wlan0-<SSID>`，UUID 跟 journal 一樣），裝置照 nmcli 的順序（沒有連線的排在 `lo` 後面） | 1-3、8-4 |
+| DNS 查詢 | 自己架的 DNS 伺服器（A / CNAME / MX / PTR、每筆的 TTL）、用戶端依 TTL 快取（`resolvectl show-cache` / `flush-caches`）、`nslookup` 直接問伺服器不看快取、`-type=mx` 與反查、家用路由器的 DNS 代理；AAAA、轉送器、遞迴查詢；`dig` 照 BIND 9.18：OPT PSEUDOSECTION（Google 512、Cloudflare 1232、HiNet 與 BIND 帶 COOKIE、dnsmasq 照上游）、查不到時 AUTHORITY 是區域的 SOA（量過的根、TLD 與網域，BIND 的空區域）、MSG SIZE | 3-7、9-7、10-8 |
 | DNS 的次要伺服器與 DNSSEC | 主要 / 次要伺服器：SOA（serial、refresh、retry、expire）、次要伺服器照 refresh 用 UDP 53 問 serial、比較大才用 TCP 53 做 AXFR（改了記錄沒加 serial 就永遠是舊的），allow-transfer 比對主要伺服器看到的來源（NAT 之後），NOTIFY，retry，超過 expire 回 SERVFAIL；公共 resolver 遞迴查詢委派出去的區域（問不到或驗證失敗換下一台權威伺服器）；DNSSEC：簽章的有效期間、自動重新簽章、KSK 與父網域 DS 的對應，會驗證的 resolver（Google、Cloudflare）bogus 就回 SERVFAIL 加 EDE，不驗證的照常回答；`dig @伺服器`、`soa`、`axfr`、`dnskey`、`+dnssec`（RRSIG、ad）、`+cd`、`delv`；BIND 的 `rndc zonestatus \| refresh \| retransfer \| notify \| sign \| signing -list`；DNS 分頁的 SOA、區域轉送、DNSSEC 與次要伺服器的卡片 | 11-18、6-23 |
 | NAT | PAT、一對一靜態 NAT、連接埠轉發、用 ACL 指定範圍、NAT 例外；可以查看轉換表 | 1-4、2-1、18-5 |
 | NAT 進階 | 轉換表的閒置逾時（依協定不同，可以用 `ip nat translation` 調整）；位址池（`ip nat pool`、`ip nat inside source list … pool … [overload]`、一對一的動態 NAT 借光了就丟封包、閒置到 `ip nat translation timeout` 才釋放、`show ip nat statistics` 的 allocated / misses、規則還有轉換在用時不能改）；NAT hairpin：傳統的 inside / outside NAT 只轉換從 outside 進來的封包，內部連公用位址會失敗（用 split DNS 解決），沒有 outside 介面時靜態 NAT 不生效；NVI：介面上 `ip nat enable`、`ip nat source static`、`ip nat source list … interface … overload`，不分 inside / outside，進出 NVI 介面的都轉換，所以 hairpin 也通（伺服器看到的來源是路由器的公用位址）、`show ip nat nvi translations`；FortiGate 的 VIP：`set extintf`（只轉換從那個介面進來的，any 才處理內部連公用位址的 hairpin），伺服器和用戶端在同一個介面時 internal → internal 的政策要開 NAT（來源換成防火牆的位址）；用戶端收到「不是剛才連的那個位址」的回應會丟掉（只轉了一個方向的 hairpin 因此失敗） | 3-3、3-4、3-5 |
 | PPPoE | 帳號密碼驗證與撥接（家用路由器、圖形介面）；IOS 的 Dialer 介面：實體介面的 `pppoe enable group global`、`pppoe-client dial-pool-number`，Dialer 的 `ip address negotiated`、`encapsulation ppp`、`dialer pool`、`ppp chap hostname / password`（或 `ppp pap sent-username`）、`mtu 1492`、`ip nat outside`、`ip tcp adjust-mss`，`ip nat inside source list … interface Dialer1 overload`、`ip route 0.0.0.0 0.0.0.0 Dialer1`，`show ip interface brief` 的位址在 Dialer（IPCP） | 1-4、1-5、2-5 |
 | NTP | 每台設備有自己的時鐘；每 64 秒輪詢，IOS 約四分鐘後才採信；`ntp master`、`clock set`、`clock timezone`；伺服器失聯八次輪詢後失去同步；`service timestamps log \| debug`（datetime / msec / localtime / show-timezone / year、uptime，預設和 IOS 15 一樣用 UTC）；好幾台伺服器（`prefer`、過半數一致才採信、falseticker）、金鑰驗證（`ntp authenticate`、`ntp authentication-key`、`ntp trusted-key`、`ntp server … key`，FortiGate 的 `ntpserver` 也可以）、沒對時的時鐘會漂移 | 6-18、11-8 |
 | Syslog | 設備記下介面、OSPF、VRRP、VPN、err-disabled 等事件，用 UDP 514 送到伺服器；`logging trap` 設定門檻；伺服器有收件畫面 | 6-4、11-5、11-8 |
-| SNMP | v2c community（RO / RW、綁標準 ACL）、v3 的 group / user（SHA + AES）、Trap（linkUp / linkDown / coldStart / authenticationFailure）；網管伺服器每 60 秒輪詢、依計數器差值算使用率；FortiGate 的 sysinfo / community / hosts / user 與 allowaccess snmp；主機的 `snmpget`、`snmpwalk`、`snmpset`（system、介面表、IP-MIB 的 ipAddrTable，IOS 的 tcpConnTable 與 udpTable；RW 的 community 可以改 sysName、把介面關掉） | 11-4、11-7 |
+| SNMP | v2c community（RO / RW、綁標準 ACL）、v3 的 group / user（SHA + AES）、Trap（linkUp / linkDown / coldStart / authenticationFailure）；網管伺服器每 60 秒輪詢、依計數器差值算使用率；FortiGate 的 sysinfo / community / hosts / user 與 allowaccess snmp；主機的 `snmpget`、`snmpwalk`、`snmpset`（system、介面表、IP-MIB 的 ipAddrTable，IOS 的 tcpConnTable 與 udpTable；RW 的 community 可以改 sysName、把介面關掉）；介面表有 VLAN、Port-channel、Null0 這些虛擬介面，ifIndex 照各廠商的編法；IOS 的 ipForwarding、ipDefaultTTL、ipNetToMediaTable；sysDescr 照實機（IOS 的四行、NX-OS、IOS XE） | 11-4、11-7 |
 | TFTP / FTP / SCP | TFTP（UDP 69，512 位元組區塊，速度看來回時間）與 FTP（帳號密碼、明文）：設定備份與還原、映像檔下載、伺服器的檔案分頁；SCP（`copy … scp://帳號@伺服器/檔名`，走 SSH TCP 22，密碼另外問、內容加密，伺服器的「SCP / SFTP 伺服器」角色，帳號和 FTP 共用） | 11-1、11-2 |
 | 主機的 scp / sftp / tftp | 主機終端機的檔案傳輸用戶端（照 Ubuntu 24.04：OpenSSH 9.6、tftp-hpa 5.2）與家目錄（`ls -l`、`cat`、`md5sum`、`cp`、`mv`、`rm`、`dd`）。`scp` / `sftp` 整段走同一條 SSH 連線（三向交握、主機金鑰、密碼、資料、FIN 都是真的封包；SYN 沒有回答就停著重送）：OpenSSH 的進度列，速率取線路 / SSH 加解密 / flash 寫入裡最慢的，PMTUD 黑洞時卡在 `- stalled -`；對象是檔案伺服器（SCP / SFTP 角色）、Cisco IOS（`ip scp server enable`、「管理」分頁的開關；只會舊協定，要 `scp -O`，否則 `subsystem request failed`；`running-config` / `startup-config` / `flash:`；權限等級 15）、NX-OS（`feature scp-server` / `feature sftp-server`）、FortiGate（`set admin-scp enable`、「管理」分頁的開關；沒開是 `501-Permission Denied`，只會舊協定；`sys_config` 下載設定、`fgt-restore-config` 還原後重新開機、`fgt-image` 上傳韌體）。`sftp` 的互動模式（`ls`、`get`、`put`、`rm`、`pwd`…）。`tftp`（`-c get \| put` 或互動的 `tftp>`）：成功不印東西、`Error code 1: File not found`、不看 ICMP，每 5 秒重送要求、第 25 秒 `Transfer timed out.`，等的時候修好就接上；Ctrl+C 中斷 | 11-1、11-2、11-13 |
 | 主機的 ftp 與設備的 FTP 用戶端 | 主機終端機的 `ftp`（照 Ubuntu 24.04 的 tnftp，對面是 vsftpd）：控制連線（TCP 21）是一條真的連線，每個指令與回應都是擷取得到的明文封包（`PASS` 看得到密碼），閒置 300 秒 `421 Timeout.`；每次列目錄 / 傳檔案另外開資料連線 —— 被動（`EPSV` / `PASV`，`passive auto` 不通就退回主動）或主動（`EPRT` / `PORT`，伺服器從 20 埠連回來，連不上 60 秒後 425），擷取裡是 `FTP-DATA`；`ls`、`get`、`put`、`delete`、`rename`、`size`、`status`…可以縮寫，tnftp 的進度列。路上的設備：無狀態 ACL 只放行 21 埠時登入成功卻傳不了；FortiGate 的 session helper、ZBF 的 `match protocol ftp` 自動開洞；NAT 的 FTP ALG 改寫 `PORT` / `227` 裡的位址（家用路由器可以關：`500 Illegal PORT command.`）；PMTUD 黑洞卡在 `- stalled -`。IOS / NX-OS 的 `copy ftp://` 與 FortiGate 的 `execute backup \| restore … ftp` 改走同一套封包（`USER`、`PASS`、`TYPE I`、`PASV`、`SIZE`、`RETR` / `STOR`、`QUIT`）：`[no] ip ftp passive`、`debug ip ftp`，資料連線被擋是 `(Timed out)`（SYN 重送與放棄的時間擷取得到） | 11-1、11-2、11-13 |
@@ -141,6 +141,7 @@
 | ZBF 管 IPv6 | 同一套 zone、zone-pair、policy-map 管 IPv6（轉送與給路由器自己的 self zone）：沒有 zone-pair 不通、class-default 丟掉；`match protocol` 兩種都比對、`match access-group` 只比對 `ipv6 access-list`（只有 IPv4 的 ACL 時提示）；inspect 的 IPv6 連線表（state.dyn.zbf6，照 parameter-map 的預設值計時，過期後的封包被丟掉），相關的 ICMPv6 錯誤跟著放行；pass 的回程比對不到 match protocol 時提示；`show policy-map type inspect zone-pair sessions` 印 IPv6 的連線與 SIS_OPENING / SIS_CLOSING，協定欄印比對到的協定（IPv4 也是） | 6-14 |
 | FortiGate 連到別台 | `execute ssh <帳號>@<IP> [<埠>]`、`execute ssh6`、`execute telnet <IP> [<埠>]`（sess.hop，和 IOS / NX-OS 共用 ui/ioshop.js）：不問主機金鑰（Warning: Permanently added）、OpenSSH 的密碼與錯誤訊息、ssh 只走 IPv4 / ssh6 只走 IPv6、telnet 沒有 Escape 那一行、telnet 到自己被拒絕、`Failed to connect to specified unit.`；`execute ssh-options \| ssh6-options \| telnet-options interface \| source \| view-settings \| reset`（不是自己的位址：bind 失敗）；FortiGate 的 CLI 分頁在問密碼時隱藏輸入、封包追蹤的標題用原本的指令；fortiSession 的 hop / pending / depth | 7-6 |
 | 公開的 FTP 伺服器 | 網際網路上的 ftp.example.org（engine/pubftp.js，inet.hosts 裡的一筆，hostftp.js 的 srvOf 找到它）：anonymous_enable=YES、local_enable=NO（530 This FTP server is anonymous only.）、chroot、hide_ids、dirmessage（250-）、只能下載（550 Permission denied.）、/upload 只能寫（226 Transfer done (but failed to open directory).、O_EXCL、一小時清掉）；`ftp -a`、`preserve`（抓回來的檔案保留伺服器上的時間）、vsftpd 與 GNU ls 半年以前寫年份；IPv6 的 AAAA；被動模式的資料連線連得到網際網路上的主機；IOS copy 沒寫帳號是 anonymous、預設檔名是網址最後那一段 | 1-4 |
+| Wikipedia | 網際網路上的 Wikimedia eqsin（engine/wmf-web.js）：80 是 HAProxy（GET / HEAD 轉到 https、其他方法 403、看不懂的要求 400），443 是 ATS 與 MediaWiki，出示 Let's Encrypt E8 簽的 `*.wikipedia.org`（ECDSA P-256、41 個 SAN）；反查是 text-lb.eqsin.wikimedia.org | — |
 | ftp 直接抓檔 | tnftp 的 auto-fetch（照 fetch.c）：`ftp ftp://[帳號[:密碼]@]主機/路徑[;type=a\|i]` 與 `ftp [帳號@]主機:路徑`；每個網址重新連線、沒寫帳號用 anonymous（anonymous@）、只寫帳號問 Password:、TYPE I、一段一段 CWD（// 是空的 CWD、%2F 是 /，主機:路徑 整段一次）、get、221 回到 shell；網址最後是 / 停在 ftp>；一個失敗就停；-o 只給第一個、-o - 與 get 檔案 - 印在螢幕上；Unknown port、Invalid IPv6 address、Invalid URL、;type=d 不支援 | 1-4 |
 | curl / wget 的 ftp:// | ui/term-ftpget.js，伺服器是同一套（hostftp.js）。curl 8.5.0：anonymous / ftp@example.com、PWD 記下 entry path、multicwd（singlecwd / nocwd）、EPSV 再 PASV、TYPE I、SIZE、RETR（列目錄 TYPE A + LIST，-l 是 NLST；-T 是 STOR）；沒有 -o / -O 印在螢幕上、二進位檔先警告；-O / -o 存檔、-R 用 MDTM 的時間；進度表照 lib/progress.c（max5data、--:--:--）；-v 的 > / < 與 * 那幾行；錯誤 (6) (7) (9) (25) (26) (67) (78)。wget 1.21.4：anonymous / -wget@、--日期--、=> ‘檔名’、Resolving、Connecting to …\|IP\|:21... connected.、Logging in as … Logged in!、==> SYST / PWD / TYPE I / CWD (1) 絕對路徑 / SIZE / PASV（IPv6 是 EPSV）/ RETR、Length (1.0M) (unauthoritative)、進度列、saved [N]；-O、-O -（written to stdout）、-q（連錯誤都不印）、--user / --password；同名存成 .1；目錄是 .listing → Removed → index.html；No such directory / No such file / Login incorrect | 1-4 |
 | 名稱有好幾個位址 | engine/sim/resolve.js 的 resolveAll（getaddrinfo 的 AF_UNSPEC：A 與 AAAA、RFC 6724 的順序、-4 / -6、nodata / EAI_AGAIN）與 ui/term-addrs.js；ftp（Trying [v6]:21 ...、Can't connect to … 之後換下一個）、wget（Resolving 列出所有位址、每個失敗的 failed: …）、curl ftp://（Happy Eyeballs 200 毫秒）、ssh / scp / sftp（-v 的 debug1: Connecting to / connect to address / Connection established.，錯誤寫名稱）、telnet（telnet: connect to address …）、tftp（只用第一個）、nc -zv（每個失敗的位址一行 nc: connect to <名稱> (<位址>) port … failed、-4 / -6）；curl -u 帳號 先問 Enter host password for user（ui/term-xfer.js 的 ask：密碼欄、Ctrl+C 結束）；名稱查不到分 Name or service not known / No address associated with hostname / Temporary failure in name resolution | 9-9 |

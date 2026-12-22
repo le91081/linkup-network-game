@@ -1,4 +1,4 @@
-// 第 66 階段：第 65 階段查到的 18 項。nmcli 的裝置順序（devices.c 的 compare_devices）
+// 第 66 階段：第 65 階段查到的 18 項。nmcli 的裝置順序、netplan 的連線名稱、connection up 等連好；dig 的 OPT 與 AUTHORITY、Wikipedia、2960-CX 的 show version 與 SNMP
 import { test, expect, boot, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -22,11 +22,11 @@ async function typeCmd(page, ...cmds) {
 }
 const out = (page) => page.locator('#panel .term-out');
 const tick = (page, n) => page.evaluate((n) => window.linkup.tick(n), n);
-/** 一直讓模擬時間往前走，直到畫面上出現 re（每次 step 秒，最多 max 秒）；回傳走了幾秒 */
+/** 一直讓模擬時間往前走，直到畫面上有一行符合 re（每次 step 秒，最多 max 秒；打的指令那一行也算，所以 re 要錨定）；回傳走了幾秒 */
 async function tickUntil(page, re, step = 0.25, max = 120) {
   let t = 0;
   for (; t < max; t += step) {
-    if (await out(page).evaluate((e, s) => new RegExp(s).test(e.textContent), re.source)) return t;
+    if (await out(page).evaluate((e, s) => [...e.children].some((c) => new RegExp(s).test(c.textContent)), re.source)) return t;
     await tick(page, step);
   }
   return t;
@@ -119,8 +119,8 @@ test('nmcli connection up 等這一次啟用有結果才回來：DHCP 逾時 45 
   await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0; echo "exit=$?"');
   await tick(page, 44);
   await expect(out(page)).not.toContainText('Error:');
-  await expect(out(page)).not.toContainText('exit=');
-  await tickUntil(page, /exit=/);
+  expect((await lines(page)).some((l) => /^exit=/.test(l))).toBe(false);
+  await tickUntil(page, /^exit=\d+$/);
   const ls = await lines(page);
   expect(ls).toContain('Error: Connection activation failed: IP configuration could not be reserved (no available address, timeout, etc.)');
   expect(ls.some((l) => /^Hint: use 'journalctl -xe NM_CONNECTION=[0-9a-f-]{36} \+ NM_DEVICE=eth0' to get more details\.$/.test(l))).toBe(true);
@@ -135,14 +135,14 @@ test('nmcli connection up 等這一次啟用有結果才回來：DHCP 逾時 45 
   await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0; echo "exit=$?"');
   await tick(page, 2);
   await page.evaluate(() => { const app = window.linkup; app.level.solve(app.state); app.changed(); });
-  expect(await tickUntil(page, /exit=/)).toBeLessThan(40);
+  expect(await tickUntil(page, /^exit=\d+$/)).toBeLessThan(40);
   await expect(out(page)).toContainText('Connection successfully activated (D-Bus active path: /org/freedesktop/NetworkManager/ActiveConnection/');
   await expect(out(page)).toContainText('exit=0');
   // DHCP 本來就拿得到：DORA 那一秒之後
   await open(page, 'l04');
   await pick(page, 'pc-1', '終端機');
   await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0; echo "exit=$?"');
-  const t = await tickUntil(page, /exit=0/, 0.1);
+  const t = await tickUntil(page, /^exit=0$/, 0.1);
   expect(t).toBeGreaterThan(0.9);
   expect(t).toBeLessThan(1.6);
   await typeCmd(page, 'clear', 'nmcli connection up netplan-eth0; echo "exit=$?"');
@@ -157,4 +157,85 @@ test('nmcli connection up 等這一次啟用有結果才回來：DHCP 逾時 45 
   await expect(out(page)).toContainText('Error: Connection activation failed: No suitable device found for this connection (device eth0 not available because device has no carrier).');
   await expect(out(page)).toContainText('exit=4');
   await expect(out(page)).not.toContainText('Hint:');
+});
+
+test('dig 的 OPT、AUTHORITY 與 MSG SIZE：Google 512、HiNet 帶 COOKIE，查不到的時候 AUTHORITY 是區域的 SOA，WHEN 是 Jan 05', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l20');
+  await pick(page, 'hq-pc', '終端機');
+  await typeCmd(page, 'clear', 'dig www.example.com');
+  let ls = await lines(page);
+  const h = ls.indexOf(';; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1');
+  expect(h).toBeGreaterThan(0);
+  // 標頭後面空一行才是 OPT PSEUDOSECTION，接著不空行就是 QUESTION
+  expect(ls[h + 1].trim()).toBe('');
+  expect(ls.slice(h + 2, h + 5)).toEqual([';; OPT PSEUDOSECTION:', '; EDNS: version: 0, flags:; udp: 512', ';; QUESTION SECTION:']);
+  expect(ls.some((l) => /^;; WHEN: \w{3} Jan 05 \d\d:\d\d:\d\d CST 2026$/.test(l))).toBe(true);
+  expect(ls).toContain(';; MSG SIZE  rcvd: 60');
+  // 名稱不存在：AUTHORITY 是根的 SOA（「.」）
+  await typeCmd(page, 'clear', 'dig nosuch-k15.invalid');
+  ls = await lines(page);
+  expect(ls).toContain(';; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1');
+  expect(ls).toContain(';; AUTHORITY SECTION:');
+  expect(ls.some((l) => /^\.\t+86400\tIN\tSOA\ta\.root-servers\.net\. nstld\.verisign-grs\.com\. \d{10} 1800 900 604800 86400$/.test(l))).toBe(true);
+  // HiNet：udp 1232 加上伺服器的 COOKIE；查不到的網域是那個區域的 SOA，最多快取 3600 秒
+  await typeCmd(page, 'clear', 'dig @168.95.1.1 nosuch.example.com');
+  ls = await lines(page);
+  expect(ls).toContain('; EDNS: version: 0, flags:; udp: 1232');
+  expect(ls.some((l) => /^; COOKIE: [0-9a-f]{16}01000000[0-9a-f]{24} \(good\)$/.test(l))).toBe(true);
+  expect(ls.some((l) => /^example\.com\.\t+1800\tIN\tSOA\telliott\.ns\.cloudflare\.com\. dns\.cloudflare\.com\. \d+ 10000 2400 604800 1800$/.test(l))).toBe(true);
+  // dig soa 問公共 DNS：真的區域回它的 SOA
+  await typeCmd(page, 'clear', 'dig @1.1.1.1 example.com soa');
+  await expect(out(page)).toContainText('status: NOERROR');
+  await expect(out(page)).toContainText('elliott.ns.cloudflare.com. dns.cloudflare.com.');
+  await expect(out(page)).not.toContainText('undefined');
+});
+
+test('Wikipedia：80 是 HAProxy 轉到 https，443 是 ATS；反查是 text-lb.eqsin.wikimedia.org', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l20');
+  await pick(page, 'hq-pc', '終端機');
+  await typeCmd(page, 'clear', 'curl -sI http://www.wikipedia.org');
+  await tickUntil(page, /^server: HAProxy$/, 0.1, 20);
+  let ls = await lines(page);
+  expect(ls).toContain('HTTP/1.1 301 Moved Permanently');
+  expect(ls).toContain('location: https://www.wikipedia.org/');
+  await typeCmd(page, 'clear', 'curl -sI https://www.wikipedia.org');
+  await tickUntil(page, /^server: ATS\//, 0.1, 20);
+  ls = await lines(page);
+  expect(ls).toContain('HTTP/1.1 200 OK');
+  expect(ls.some((l) => /^server: ATS\/9\.2\.\d+$/.test(l))).toBe(true);
+  await typeCmd(page, 'clear', 'dig +short www.wikipedia.org');
+  ls = await lines(page);
+  const ip = ls.find((l) => /^\d+\.\d+\.\d+\.\d+$/.test(l));
+  expect(ls).toContain('dyna.wikimedia.org.');
+  await typeCmd(page, 'clear', `dig -x ${ip} +short`);
+  await expect(out(page)).toContainText('text-lb.eqsin.wikimedia.org.');
+});
+
+test('Catalyst 2960-CX：show version 的開頭是 sysDescr 那四行與真的映像檔名；SNMP 的 ifIndex 照 Cisco 的編法、IP-MIB 的 ipForwarding', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l43', false);
+  await pick(page, 'core', 'CLI');
+  await typeCmd(page, 'show version');
+  let ls = await lines(page);
+  const v = ls.findIndex((l) => l.startsWith('Cisco IOS Software, C2960CX Software (C2960CX-UNIVERSALK9-M), Version 15.2(7)E'));
+  expect(v).toBeGreaterThan(-1);
+  expect(ls[v + 1]).toBe('Technical Support: http://www.cisco.com/techsupport');
+  expect(ls[v + 2]).toMatch(/^Copyright \(c\) 1986-20\d\d by Cisco Systems, Inc\.$/);
+  expect(ls[v + 3]).toMatch(/^Compiled \w{3} \d\d-\w{3}-\d\d \d\d:\d\d by mcpre$/);
+  expect(ls.some((l) => /^System image file is "flash:c2960cx-universalk9-mz\.152-7\.E\d+\.bin"$/.test(l))).toBe(true);
+  // 打開 SNMP v2c，從網管伺服器問
+  await page.evaluate(() => { const app = window.linkup; Object.assign(app.state.devices.core.mgmt, { snmp: 'v2c', community: 'public' }); app.changed(); app.settleNow(); });
+  await pick(page, 'nms', '終端機');
+  await typeCmd(page, 'clear', 'snmpwalk -v2c -c public 10.0.50.2 ifDescr');
+  await tickUntil(page, /= STRING: Null0$/, 0.1, 20);
+  ls = await lines(page);
+  expect(ls).toContain('IF-MIB::ifDescr.1 = STRING: Vlan1');
+  expect(ls).toContain('IF-MIB::ifDescr.10101 = STRING: GigabitEthernet0/1');
+  expect(ls).toContain('IF-MIB::ifDescr.10501 = STRING: Null0');
+  await typeCmd(page, 'clear', 'snmpget -v2c -c public 10.0.50.2 ipForwarding.0 ipDefaultTTL.0 ipReasmTimeout.0');
+  await tickUntil(page, /^IP-MIB::ipReasmTimeout\.0 = /, 0.1, 20);
+  ls = await lines(page);
+  expect(ls.slice(-3)).toEqual(['IP-MIB::ipForwarding.0 = INTEGER: notForwarding(2)', 'IP-MIB::ipDefaultTTL.0 = INTEGER: 255', 'IP-MIB::ipReasmTimeout.0 = INTEGER: 30']);
 });
