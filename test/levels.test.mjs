@@ -20711,8 +20711,21 @@ console.log('\n還沒做的 default 腳本（第 65 階段：ui/nmap-nse.js 的 
     'smtp-ntlm-info：EHLO、STARTTLS、交握、再 EHLO，AUTH NTLM 被 Postfix 回 503 5.5.1 Error: authentication not enabled（沒開 SASL），那一行 base64 的 NEGOTIATE 是 500（不認得的指令）；不是 334 → 沒有輸出（也不再提示還沒有做）');
   const sayM = talk(srvAt(s147, 'mx', IP('172.16.1.25'), 25, env('192.168.1.21')).raw());
   const m1 = ['EHLO amy', 'AUTH NTLM', ...Array(18).fill('AUTH PLAIN'), 'FOO'].map(sayM);
-  ok(m1[1] === '503 5.5.1 Error: authentication not enabled\r\n' && m1.slice(2, 20).every((x) => x === m1[1]) && m1[20] === '421 4.7.0 mx.corp.com.tw Error: too many errors\r\n',
-    '　Postfix 的 AUTH（smtpd_sasl_auth_cmd 回 -1）算一次錯：19 次 AUTH 之後再一個不認得的指令就到了 smtpd_hard_error_limit（20）');
+  ok(m1[1] === '503 5.5.1 Error: authentication not enabled\r\n' && m1.slice(2, 20).every((x) => x === m1[1]) && m1[20] === '500 5.5.2 Error: command not recognized\r\n421 4.7.0 mx.corp.com.tw Error: too many errors\r\n',
+    '　Postfix 的 AUTH（smtpd_sasl_auth_cmd 回 -1）算一次錯：19 次 AUTH 之後再一個不認得的指令就到了 smtpd_hard_error_limit（20）—— 它照常回 500，接著 421');
+  // ── 第 66 階段 (k7)：smtpd_proto 讀下一行之前檢查錯誤次數；smtpd_chat.c 的 vsmtpd_chat_reply 錯了 10 次以上每個回應先睡 1 秒 ──
+  const rawM = () => { const c = srvAt(s147, 'mx', IP('172.16.1.25'), 25, env('192.168.1.21')).raw(); c.open(0); let t = 0; return (l) => { t += 5; return c.data(l + '\r\n', t) || []; }; };
+  const k1 = rawM(), ka = ['HELO', 'EHLO', '', ...Array(16).fill('AUTH PLAIN'), 'HELO'].map(k1);
+  const txt = (e) => e.map((x) => x.d || '').join('');
+  ok(txt(ka[0]) === '501 Syntax: HELO hostname\r\n' && txt(ka[1]) === '501 Syntax: EHLO hostname\r\n' && txt(ka[2]) === '500 5.5.2 Error: bad syntax\r\n'
+    && txt(ka[19]) === '501 Syntax: HELO hostname\r\n421 4.7.0 mx.corp.com.tw Error: too many errors\r\n' && ka[19][1].close === 'fin',
+    '　HELO / EHLO 沒有名稱的 501、空的一行（bad syntax）也算錯：第 20 個錯（HELO）照常回 501，接著馬上 421 關掉（不等下一行）');
+  ok(ka.slice(0, 10).every((e) => e[0].dt < 0.01) && ka.slice(10, 19).every((e) => e[0].dt >= 1 && e[0].dt < 1.01) && ka[19][0].dt >= 1 && ka[19][1].dt >= 1,
+    '　錯了 10 次（smtpd_soft_error_limit）之後，每個回應先等 1 秒（smtpd_error_sleep_time）；第 20 個錯的回應與 421 各等 1 秒');
+  const k2 = rawM(), kb = [...Array(10).fill('FOO'), 'EHLO amy', 'GET /'].map(k2);
+  ok(kb[10][0].dt >= 1 && /^250-/.test(txt(kb[10])) && txt(kb[11]) === '221 2.7.0 Error: I can break rules, too. Goodbye.\r\n' && kb[11][0].dt >= 1,
+    '　等 1 秒的不只是錯誤：之後的 EHLO、非 SMTP 指令的 221 也一樣');
+
   // ── 第 66 階段 (k6)：Postfix 3.8.6 的 smtpd_proto 對非 SMTP 的指令 ──
   const pfx = () => talk(srvAt(s147, 'mx', IP('172.16.1.25'), 25, env('192.168.1.21')).raw());
   const BYE = '221 2.7.0 Error: I can break rules, too. Goodbye.\r\n';

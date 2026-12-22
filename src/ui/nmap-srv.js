@@ -321,7 +321,8 @@ function ftpDataSrv(pv, env) {
  * regexp:{{/^[^A-Z]/ Bogus}}：第一個字元不是英文字母）回 221 2.7.0 就關（不算錯），其他的回 500 5.5.2 command not recognized（3.8 從 502 改成 500）。
  * o.tls：TLS 的設定（Ubuntu 的 postinst 有 snakeoil 就加上 main.cf.tls：smtpd_tls_security_level = may）—— STARTTLS（smtpd.c 的 starttls_cmd）：
  * 有參數 501、已經是 TLS 554，不然回 220 再交握（同一次收到的明文丟掉）；交握之後 EHLO 不再列 STARTTLS。
- * AUTH：Ubuntu 預設沒有開 SASL（smtpd_sasl_auth_enable = no），smtpd_sasl_auth_cmd 回 503 5.5.1 Error: authentication not enabled，算一次錯
+ * AUTH：Ubuntu 預設沒有開 SASL（smtpd_sasl_auth_enable = no），smtpd_sasl_auth_cmd 回 503 5.5.1 Error: authentication not enabled，算一次錯；每一個錯都算（HELO / EHLO 沒有名稱、bad syntax、不認得的…），
+ * 第 20 次錯的回應之後馬上 421，錯了 10 次以上每個回應先等 1 秒
  */
 /** is_header.c 的 is_header_buf：一個以上不是控制字元的 ASCII（空白與 Tab 之後不能再有字），接著 `:` */
 const isHeader = (s) => /^[\x21-\x39\x3b-\x7e]+[ \t]*:/.test(s || '');
@@ -330,28 +331,35 @@ const utf8ok = (s) => { try { new TextDecoder('utf-8', { fatal: true }).decode(U
 function postfixSrv(host, o = {}) {
   let bad = 0;
   const g = o.tls ? tlsGate(o.tls) : null;
+  // smtpd_chat.c 的 vsmtpd_chat_reply：錯了 10 次（smtpd_soft_error_limit）以上，每一個回應（421、221 也是）先睡 1 秒（smtpd_error_sleep_time）才送
+  const say = (d, more = {}) => ({ d, dt: (bad >= 10 ? 1 : 0) + work(), ...more });
+  // 指令回 -1（或 bad syntax、bad UTF-8、不認得）：回完再算一次錯。smtpd_proto 讀下一行之前檢查 smtpd_hard_error_limit（20）——
+  // 第 20 次錯的那個指令照常回它的錯誤，接著馬上送 421 關掉（不等用戶端再送）
+  const err = (d) => {
+    const r = [say(d)];
+    if (++bad >= 20) r.push({ d: `421 4.7.0 ${host} Error: too many errors\r\n`, dt: 1 + work(0.00005), close: 'fin' });
+    return r;
+  };
   const base = lineSrv(`220 ${host} ESMTP Postfix (Ubuntu)\r\n`, (l) => {
     if (l == null) return { d: '500 5.5.0 Error: line too long\r\n' };
-    if (!utf8ok(l)) return '500 5.5.2 Error: bad UTF-8 syntax\r\n';
+    if (!utf8ok(l)) return err('500 5.5.2 Error: bad UTF-8 syntax\r\n');
     const w = l.trim().split(/\s+/), cmd = (w[0] || '').toUpperCase();
-    if (!cmd) return '500 5.5.2 Error: bad syntax\r\n';
-    if (cmd === 'QUIT') return { d: '221 2.0.0 Bye\r\n', close: 'fin' };
-    if (cmd === 'HELO') return w[1] ? `250 ${host}\r\n` : '501 Syntax: HELO hostname\r\n';
+    if (!cmd) return err('500 5.5.2 Error: bad syntax\r\n');
+    if (cmd === 'QUIT') return say('221 2.0.0 Bye\r\n', { close: 'fin' });
+    if (cmd === 'HELO') return w[1] ? say(`250 ${host}\r\n`) : err('501 Syntax: HELO hostname\r\n');
     if (cmd === 'STARTTLS' && g) {
-      if (w.length > 1) { bad++; return '501 5.5.4 Syntax: STARTTLS\r\n'; }
-      if (g.on) { bad++; return '554 5.5.1 Error: TLS already active\r\n'; }
+      if (w.length > 1) return err('501 5.5.4 Syntax: STARTTLS\r\n');
+      if (g.on) return err('554 5.5.1 Error: TLS already active\r\n');
       g.pend();
-      return { d: '220 2.0.0 Ready to start TLS\r\n', stop: true };
+      return say('220 2.0.0 Ready to start TLS\r\n', { stop: true });
     }
-    if (cmd === 'EHLO') return w[1] ? `250-${host}\r\n250-PIPELINING\r\n250-SIZE 10240000\r\n250-VRFY\r\n250-ETRN\r\n${g && g.on ? '' : '250-STARTTLS\r\n'}250-ENHANCEDSTATUSCODES\r\n250-8BITMIME\r\n250-DSN\r\n250-SMTPUTF8\r\n250 CHUNKING\r\n` : '501 Syntax: EHLO hostname\r\n';
+    if (cmd === 'EHLO') return w[1] ? say(`250-${host}\r\n250-PIPELINING\r\n250-SIZE 10240000\r\n250-VRFY\r\n250-ETRN\r\n${g && g.on ? '' : '250-STARTTLS\r\n'}250-ENHANCEDSTATUSCODES\r\n250-8BITMIME\r\n250-DSN\r\n250-SMTPUTF8\r\n250 CHUNKING\r\n`) : err('501 Syntax: EHLO hostname\r\n');
     // 沒開 TLS（smtpd_use_tls = no）：starttls_cmd 回 502 5.5.1
-    if (cmd === 'STARTTLS') { bad++; return '502 5.5.1 Error: command not implemented\r\n'; }
-    if (cmd === 'AUTH') { bad++; return '503 5.5.1 Error: authentication not enabled\r\n'; }
+    if (cmd === 'STARTTLS') return err('502 5.5.1 Error: command not implemented\r\n');
+    if (cmd === 'AUTH') return err('503 5.5.1 Error: authentication not enabled\r\n');
     // 不認得的指令：像標頭（is_header）或在 smtpd_forbidden_commands 裡的，Postfix 當成攻擊（記一筆 warning：non-SMTP command）就關掉，不算錯
-    if (isHeader(w[0]) || /^(CONNECT|GET|POST)$/.test(cmd) || /^[^A-Za-z]/.test(w[0])) return { d: '221 2.7.0 Error: I can break rules, too. Goodbye.\r\n', close: 'fin' };
-    // 錯太多次（smtpd_hard_error_limit 20）就關掉
-    if (++bad >= 20) return { d: '421 4.7.0 ' + host + ' Error: too many errors\r\n', close: 'fin' };
-    return '500 5.5.2 Error: command not recognized\r\n';
+    if (isHeader(w[0]) || /^(CONNECT|GET|POST)$/.test(cmd) || /^[^A-Za-z]/.test(w[0])) return say('221 2.7.0 Error: I can break rules, too. Goodbye.\r\n', { close: 'fin' });
+    return err('500 5.5.2 Error: command not recognized\r\n');
   }, { max: 2048 });
   if (!g) return base;
   return { open: base.open, data: (b, t) => (g.waiting ? g.feed(b) : base.data(b, t)), starttls: () => g.starttls() };
