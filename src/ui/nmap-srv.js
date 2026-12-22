@@ -246,6 +246,8 @@ function vsftpdSrv(o = {}) {
         ...(kids > 0 ? [`     At session startup, client count was ${kids}`] : []), `     vsFTPd ${VERS.vsftpd} - secure, fast, stable`, '211 End of status', ''].join('\r\n');
       case 'PASV': case 'EPSV': {
         const epsv = cmd === 'EPSV';
+        // postlogin.c：PASV 的分支有 !p_sess->epsv_all，EPSV ALL 之後走到最後的 550 Permission denied.（EPSV 照常）
+        if (!epsv && epsvAll) return ftpRsp(550, 'Permission denied.');
         if (epsv && arg) {
           if (arg.toUpperCase() === 'ALL') { epsvAll = true; return ftpRsp(200, 'EPSV ALL ok.'); }
           const n = parseInt(arg, 10);

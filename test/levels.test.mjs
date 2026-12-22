@@ -20693,6 +20693,12 @@ console.log('\n還沒做的 default 腳本（第 65 階段：ui/nmap-nse.js 的 
   say2(`USER ${acct.user}`); say2(`PASS ${acct.pass}`);
   const e = ['EPSV ALL', 'PORT 10,0,99,10,4,1'].map(say2);
   ok(e[0] === '200 EPSV ALL ok.\r\n' && e[1] === '550 Permission denied.\r\n', '　EPSV ALL 之後 PORT 是 550 Permission denied.（epsv_all）');
+  // 第 66 階段 (k5)：PASV 的分支也有 !p_sess->epsv_all；EPSV 照常（ALL 的大小寫不分，str_upper）
+  const say3 = talk(srvAt(s41, 'srv', IP('10.0.99.30'), 21, env('10.0.99.10')).raw());
+  say3(`USER ${acct.user}`); say3(`PASS ${acct.pass}`);
+  const p0 = say3('PASV'), e3 = ['EPSV all', 'PASV', 'EPSV', 'EPSV 1'].map(say3);
+  ok(/^227 Entering Passive Mode \(/.test(p0) && e3[0] === '200 EPSV ALL ok.\r\n' && e3[1] === '550 Permission denied.\r\n' && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)/.test(e3[2]) && /^229 /.test(e3[3]),
+    '　EPSV ALL 之後 PASV 也是 550 Permission denied.；EPSV、EPSV 1 照常給埠');
   // ── (j17b) smtp-ntlm-info、telnet-ntlm-info、rdp-ntlm-info ──
   srvReset();
   const s147 = lv('l147');

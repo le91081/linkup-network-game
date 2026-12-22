@@ -234,6 +234,7 @@
 
 做第 65 階段時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
 
+- (k5) vsftpd 在 EPSV ALL 之後的 PASV（2026-12-22）：照 vsftpd 3.0 的 postlogin.c，PASV 的分支跟 PORT 一樣有 `!p_sess->epsv_all`，EPSV ALL 之後走到最後的 `550 Permission denied.`；EPSV（不帶參數、`EPSV 1`）照常給埠。nmap 的 vsftpd 模型原本照樣回 227
 - (k4) Go 的 TLS 1.3 只送一張 NewSessionTicket（2026-12-22）：照 Go 1.22 / 1.23 的 crypto/tls（handshake_server_tls13.go 的 sendSessionTickets、shouldSendSessionTickets，ticket.go 的 encryptTicket 與 SessionState.Bytes）：一次交握只送一張，用戶端的 psk_key_exchange_modes 要有 psk_dhe_ke（nsock 的 OpenSSL 有；tls.lua 自己組的 ClientHello 沒有，就一張都不送）；沒有要求用戶端憑證的話先算好用戶端的 Finished、跟伺服器的第一批一起送（Finished 後面，不等用戶端的 Finished）；票是 IV 16 + SessionState 57 + HMAC 32，lifetime 604800、nonce 是空的，訊息 122 個位元組。遊戲裡的 Portainer 原本照 OpenSSL 的預設在用戶端的 Finished 之後送兩張
 - (k3) MySQL 送完歡迎封包才讀（2026-12-22）：跟 (j7) 的 lineSrv 一樣，MySQL 的模型（nmap-srv.js 的 mysqlSrv）送完 Handshake v10 才讀用戶端的封包：在那之前到的（`shortport.ssl` 一連上就送的 ClientHello）在核心的緩衝區裡等，Got packets out of order 比 Handshake 晚到；ssl-cert 對 3306 先收到的是 Handshake，接著走 MySQL 的 STARTTLS
 - (k2) nmap -d3 的 pcap stats（2026-12-22）：照 scan_engine.cc 的 ultra_scan 最後與 tcpip.cc 的 pcap_print_stats：`-d3` 的時候每個有開 pcap 的掃描階段（ARP ping、raw 的主機探索與埠掃描；connect() 與一般帳號的 ping 沒有）在 Overall sending rates 後面印 `pcap stats: N packets received by filter, 0 dropped by kernel.`（LOG_PLAIN，`-oN` 也有）；N 從 begin_sniffer 開 pcap 那一刻算到這一階段結束，各階段加起來就是 Raw packets 的 Rcvd

@@ -11,7 +11,7 @@
 | --- | --- |
 | 正在做 | 第 66 階段：第 65 階段查到的 18 項（下面的 (k1) – (k19)） |
 | 做好的 | 第 1 – 65 階段（第 65 階段是第 64 階段查到的 18 項，最後做的是 NetworkManager 要不到位址時的重試）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
-| 等你決定 | — |
+| 等你決定 | 做第 66 階段時查到的（下面的表，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k5) vsftpd 在 EPSV ALL 之後的 PASV | ⬜ | 做 (j17a) 時查到的（vsftpd 的 postlogin.c）：EPSV ALL 之後 PASV 與 PORT 都走到最後的 550 Permission denied.（條件有 !p_sess->epsv_all）。(j17a) 照這個做了 PORT；nmap 的 vsftpd 模型（ui/nmap-srv.js）的 PASV 在 EPSV ALL 之後還是照樣給埠。nmap 的 vsftpd 模型的 PASV 在 EPSV ALL 之後也回 `550 Permission denied.`（終端機 ftp 連的 vsftpd 一起確認） | 小 |
 | (k6) Postfix 對非 SMTP 指令的回應 | ⬜ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：收到像 HTTP 標頭的行或 smtpd_forbidden_commands 裡的指令（CONNECT、GET、POST）回 `221 2.7.0 Error: I can break rules, too. Goodbye.` 就關掉，不算錯誤次數；遊戲的 Postfix 模型回的是 `421 4.7.0 <主機名稱> Error: I can break rules, too. Goodbye.`。照原始碼改（221、不算錯誤次數） | 小 |
 | (k7) Postfix 錯太多次的時機 | ⬜ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：錯誤次數在讀下一個指令之前檢查，第 20 次錯的那個指令照常回它的錯誤（502、503、501…），接著馬上送 `421 4.7.0 <主機名稱> Error: too many errors` 關掉；遊戲的 Postfix 模型只在不認得的指令檢查，第 20 次的回應直接換成 421（STARTTLS 的 501 / 554、AUTH 的 503 有算次數，但不會在那一次就送 421）。照原始碼改：每一種錯誤都算次數，讀下一個指令之前檢查 | 小 |
 | (k8) FortiSandbox 的 MAC 位址 | ⬜ | 做 (j15) 時查到的：l214 的 FortiSandbox 的 MAC 是本地管理的 `02:…`，nmap 印 `(Unknown)`；真的 FortiSandbox 1000F 的網路卡是 Fortinet 的 OUI（FortiGate 在遊戲裡是）。照 FortiGate 那樣給 Fortinet 的 OUI（查證 1000F 用的是哪一個） | 小 |
@@ -63,6 +62,7 @@
 | (k16) `nmcli device` 的排列順序 | ⬜ | 做 (j18) 時想到的（還要查證 nmcli 的 devices.c）：nmcli 的裝置清單好像是照狀態排（connected 在前面），網卡要不到位址的時候 `lo` 應該排在 `eth0` 前面；遊戲一律網卡在前、`lo` 最後。查證 nmcli 的原始碼之後照真的排（查到遊戲已經對了就只記下來） | 小 |
 | (k17) nmcli 的連線名稱 | ⬜ | 做 (j18) 時查到的：Ubuntu 24.04 用 netplan 設定的網卡，NetworkManager 的連線叫 `netplan-eth0`（journal 裡已經是這個名稱），遊戲的 `nmcli connection show`、`nmcli device` 的 CONNECTION 與 `nmcli connection up` 用的是 `eth0`。連線名稱改成 `netplan-eth0`（`eth0` 照樣認得、說明提醒）；UUID 跟 journal 用同一個 | 小 |
 | (k18) `nmcli connection up` 等連好才回來 | ⬜ | 做 (j18) 時查到的：真的 `nmcli connection up` 會等到這一次啟用完成（預設 `--wait` 90 秒）才印 `Connection successfully activated`；DHCP 要不到的話逾時之後印 `Error: Connection activation failed: …` 的錯誤（確切的字與結束狀態要查證）。遊戲一律馬上印成功。先查證錯誤訊息與結束狀態，再照真的等（模擬時鐘），Ctrl+C 中斷 | 中等 |
+| vsftpd 的 P@SW 與 EPRT | ❓ | 做 (k5) 時查到的（vsftpd 3.0 的 postlogin.c）：`P@SW` 是 PASV 的別名（同一個分支，EPSV ALL 之後不在 550 的清單裡，回 `500 Unknown command.`）；EPRT 走 handle_eprt（不看 epsv_all，成功是 `200 EPRT command successful. Consider using EPSV.`）。nmap 的 vsftpd 模型兩個都回 `500 Unknown command.`。建議：照原始碼補上（EPRT 的檢查照 handle_eprt 查證） | 小 |
 | (k19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡
