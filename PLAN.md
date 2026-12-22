@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k8) FortiSandbox 的 MAC 位址 | ⬜ | 做 (j15) 時查到的：l214 的 FortiSandbox 的 MAC 是本地管理的 `02:…`，nmap 印 `(Unknown)`；真的 FortiSandbox 1000F 的網路卡是 Fortinet 的 OUI（FortiGate 在遊戲裡是）。照 FortiGate 那樣給 Fortinet 的 OUI（查證 1000F 用的是哪一個） | 小 |
 | (k9) Asterisk 的 endpoint | ⬜ | 做 (j12) 時查到的：遊戲裡的 Asterisk 沒有 pjsip.conf 的 endpoint（identify、帳號），所以每個來源都回 401；認得的來源才回的 200 OK 現在用不到（它的 To tag 查到的是 Via 的 branch，程式裡還是 UUID，沒有改）。先查 Asterisk 的 res_pjsip（identify、auth、registrar）再做：關卡設定 endpoint，認得的來源回 200 OK（To tag 照真的），電話註冊、帶帳號密碼的 sip-methods / svwar 之類 | 中等 |
 | (k10) show version 的開頭與映像名稱 | ⬜ | 做 (j11) 時查到的：show version 開頭沒有 Copyright 與 Compiled 兩行；2960-CX 的軟體名稱寫成 `C2960c405ex-UNIVERSALK9-M`、fc 都是 fc2（真的是 `C2960CX-UNIVERSALK9-M`，E8 是 fc1、E10 是 fc3；c2960c405 是 2960-C 的映像，2960-CX 的映像檔是 `c2960cx-universalk9-mz.152-7.E10.bin`）；Catalyst 9300 寫成 `X86_64_LINUX_IOSD-UNIVERSALK9-M`（真的是 `CAT9K_IOSXE`）。照 (j11) 查到的改 show version（Copyright 與 Compiled 兩行、軟體名稱、fc 號碼）；映像檔名也改，關卡與測試裡的檔名跟著改 | 小 |
 | (k11) Nexus 與 SD-WAN Edge 的 sysDescr | ⬜ | 做 (j11) 時查到的：Nexus 9000 的 sysDescr 與 CDP 的版本還是一行的 `Cisco Nexus Operating System (NX-OS) Software, Version …`，Catalyst 8300（SD-WAN）是 `Cisco IOS XE Software, Version 17.09.05a`，都沒有查證過。查真的字串再改（sysDescr 與 CDP 的版本） | 小 |

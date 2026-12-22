@@ -46,7 +46,7 @@ const BY_MODEL = {
   hub4: 'netgear', sw5: 'tplink', sw8: 'tplink', homerouter: 'asus', ap: 'ubiquiti', ap6e: 'ubiquiti', ape7: 'ubiquiti', ont: 'zte',
   hex: 'mikrotik', erx: 'ubiquiti', isr4321: 'cisco', isr4331: 'cisco', c2960: 'cisco', c2960p: 'cisco', c9300: 'cisco', c9300u: 'cisco',
   n93180: 'cisco', n9332: 'cisco', n93180aci: 'cisco', n9332aci: 'cisco', apic: 'cisco', n9364: 'cisco', n9332d: 'cisco', c9800: 'cisco', c9120: 'cisco', cx6100: 'aruba', ex2300: 'juniper',
-  fg60f: 'fortinet', fg100f: 'fortinet', metroe: 'juniper', metroelan: 'juniper', internet: 'juniper', tgw: 'aws', vpc: 'aws',
+  fg60f: 'fortinet', fg100f: 'fortinet', fsa1000f: 'fortinet', metroe: 'juniper', metroelan: 'juniper', internet: 'juniper', tgw: 'aws', vpc: 'aws',
 };
 
 // 會跑 STP 的交換器：同一家的都用同一組廠商碼（同一批採購的交換器本來就常常是同一組），

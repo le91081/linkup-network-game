@@ -20523,6 +20523,9 @@ console.log('\nFortiSandbox 的 514 是 TLS 的 OFTP（第 65 階段：ui/nmap-s
   ok(a.includes('514/tcp open  ssl/shell?') && sn && a.includes('| Issuer: commonName=fortinet-subca2001/organizationName=Fortinet/stateOrProvinceName=California/countryName=US')
     && !a.some((l) => /ftp|oftpd/i.test(l)),
   `-sV：NULL 探測沒有東西、SSL 交握成功，裡面的 OFTP 不回 nmap 的探測，認不出是什麼（ssl/shell?）；憑證是 Fortinet 的 CA2（fortinet-subca2001）簽的，CN 是序號 ${sn ? sn[1] : ''}；ftp-anon、ftp-syst 不再跑`);
+  // 第 66 階段 (k8)：FortiSandbox 1000F 的網路卡跟 FortiGate 一樣是 Fortinet 登記的廠商碼（原本是本地管理的 02:…，nmap 印 Unknown）
+  const sn1 = await run('-sn -n 192.168.1.50'), macL = sn1.find((l) => /^MAC Address: /.test(l)) || '';
+  ok(/^MAC Address: (00:09:0F|70:4C:A5|90:6C:AC|08:5B:0E|E8:1C:BA)(:[0-9A-F]{2}){3} \(Fortinet\)$/.test(macL), `　FortiSandbox 的 MAC 是 Fortinet 的廠商碼：${macL}`);
 }
 console.log('\nnmap 執行中按鍵（第 65 階段：ui/term-nmap.js 的 keyWasPressed 與 tty_init、ui/term-tty.js 的 tty 輸入佇列）');
 {
