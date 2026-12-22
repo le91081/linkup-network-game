@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k12) SNMP 的介面表加上虛擬介面 | ⬜ | 做 (j17d) 時查到的（Catalyst 9300、IOS XE 16.6.2 的 snmpwalk）：真的 IOS 的 ifTable 有 SVI（Vlan1、Vlan228…）、Loopback、Null0 等，ipAddrTable 裡的位址常常就在 SVI 上（那台交換器只有 Vlan228 一列）；遊戲的代理的 ifTable 只有實體埠，所以 SVI、Loopback、子介面、Tunnel、Port-channel 的位址都不在 ipAddrTable 裡（snmp-interfaces 也看不到）。把虛擬介面加進 ifTable（ifIndex 照各廠商的編法、ifType 照 IANA：propVirtual 53、softwareLoopback 24、tunnel 131、ieee8023adLag 161、l2vlan 135…），它們的位址進 ipAddrTable，snmp-interfaces 也看得到 | 中等 |
 | (k13) SNMP 的 IP-MIB 其他物件 | ⬜ | 做 (j17d) 時查到的（同一份 snmpwalk）：ip 群組除了 ipAddrTable 還有 ipForwarding（那台交換器是 2，沒開路由）、ipDefaultTTL（255）、ipReasmTimeout（30）與 ipRouteTable / ipNetToMediaTable 等；遊戲的代理只有 ipAddrTable，`snmpwalk ip` 只看得到這張表。照各廠商補上（值先查證） | 中等 |
 | (k14) Wikipedia 的網頁與反查 | ⬜ | 做 (j14) 時查到的：網際網路上加了 Wikimedia 新加坡 eqsin 的 103.102.166.224（ping 得到），但它現在 80 / 443 都沒有開（連線被拒），反查也查不到；真的是開著的網站（憑證、HTTP 的回應要再查證），反查應該是 text-lb.eqsin.wikimedia.org（還沒查證）。查證之後補上：80 / 443 開著（憑證與 HTTP 的回應照真的）、反查 | 小 |
 | (k15) `dig` 的輸出補齊 | ⬜ | 做 (j19) 在瀏覽器上試 `dig www.wikipedia.org` 時查到的（BIND 9.18 的 dig.c）：真的 dig 最後一行一定是 `;; MSG SIZE  rcvd: <位元組>`，遊戲沒有；flags 那一行寫 `ADDITIONAL: 1`（EDNS 的 OPT），但沒有印 `;; OPT PSEUDOSECTION:` 與 `; EDNS: version: 0, flags:; udp: …`；NXDOMAIN 沒有 AUTHORITY 的 SOA；`;; WHEN:` 的日期照 ctime 寫成 `Jan  5`，9.18 是 strftime 的 `%d`（`Jan 05`，要查證）。照 9.18 補齊（訊息大小照遊戲組的封包算） | 小 |
@@ -62,6 +61,7 @@
 | NX-OS 的 show version 開頭 | ❓ | 做 (k10) 時查到的：遊戲的 Nexus 的 show version 是 `Cisco Nexus Operating System (NX-OS) Software`、`  NXOS: version …`、`  NXOS image file is: …` 再接 IOS 的 `Technical Support:` 那一行；真的 NX-OS 開頭是 `TAC support: http://www.cisco.com/tac`、Copyright（2002 起）與授權的說明，接著 Software 區塊（BIOS、NXOS 的版本、映像檔、編譯時間）、Hardware 區塊。建議：查真的 10.3 的輸出再照著改 | 小 |
 | Cisco 的 sysObjectID | ❓ | 做 (k11) 時查到的：遊戲裡所有 Cisco 設備的 sysObjectID 都是 `enterprises.9.1`；真的每個機型不一樣（LibreNMS 收的：Catalyst 8300-1N1S 是 `9.1.2989`、Nexus 93180YC-FX3 是 `9.12.3.1.3.2193`、93240YC-FX2 是 `9.12.3.1.3.2010`），nmap 與網管軟體靠它認機型。建議：照 CISCO-PRODUCTS-MIB 給每個型號查證過的值 | 小 |
 | Catalyst 9800 的 sysDescr | ❓ | 做 (k11) 時查到的：C9800（無線控制器）的 CDP 版本跟 Catalyst 8300 原本一樣是一行的 `Cisco IOS XE Software, Version 17.09.05a`，SNMP 的 sysDescr 更只是型號代號 `c9800`（它不算 IOS 的設備，走一般主機那一條）；真的兩個都是 IOS XE 的四行（軟體名稱是 C9800 的映像）。建議：查實機的 sysDescr（LibreNMS 有 iosxe_c9800 的資料）再改 sysDescr 與 CDP | 小 |
+| NX-OS 與 FortiGate 的 ifName / ifDescr | ❓ | 做 (k12) 時查到的：Nexus 的實體埠在 ifName 也是 `Ethernet1/1`（跟 ifDescr 一樣；遊戲的 ifName 是 `Eth1/1`）；FortiGate 的是 `wan1`、`internal1` 這種介面名稱（遊戲用面板上的 `WAN1`、`1`）。建議：照實機改 | 小 |
 | (k19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡

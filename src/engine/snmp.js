@@ -14,6 +14,8 @@ import { uptimeOf, longIf, vtyRows, ntpServers } from './ops.js';
 import { mgmtSpec } from './mgmtsrc.js';
 import { isIos } from './ios.js';
 import { sysDescrOf } from './disc.js';
+import { PLATFORM } from './files.js';
+import { tunOverhead } from './sim/gre.js';
 
 export const POLL = 60; // 網管伺服器每 60 秒輪詢一次
 const HIST = 30;
@@ -166,6 +168,106 @@ const portShut = (d, pid) => !!(d.sw && d.sw.ports[pid] && d.sw.ports[pid].shut)
 /** 介面的 description 存在哪裡：交換埠的設定，或綁在這個埠上的第三層介面 */
 const descHost = (d, pid) => (d.sw && d.sw.ports[pid]) || d.ifaces.find((i) => i.bind.t === 'port' && i.bind.port === pid) || null;
 
+const IFTYPE = { 1: 'other', 6: 'ethernetCsmacd', 23: 'ppp', 24: 'softwareLoopback', 53: 'propVirtual', 131: 'tunnel', 135: 'l2vlan', 161: 'ieee8023adLag', 209: 'bridge' };
+const ADMIN = { 1: 'up(1)', 2: 'down(2)', 3: 'testing(3)' }, OPER = { 1: 'up(1)', 2: 'down(2)', 3: 'testing(3)', 4: 'unknown(4)' };
+/** 這台設備的代理用哪一種 ifIndex 的編法（null：其他廠商，實體埠照順序 1、2、3…） */
+function ifScheme(d) {
+  if (d.kind === 'firewall') return 'fortios';
+  if (!isIos(d)) return null;
+  if (d.model === 'c8300') return 'xer';
+  return { c2960cx: 'classic', cat9k: 'xesw', isr4300: 'xer', n9k: 'nxos' }[PLATFORM[d.model]] || null;
+}
+/**
+ * ifTable 的每一列：實體埠與虛擬介面（第 66 階段 (k12)，照 LibreNMS 收的實機 snmpwalk）。
+ * ifIndex：傳統 IOS（2960-CX）VLAN 介面 = VLAN 號碼、Port-channel N = 5000 + N、Gi0/x = 10100 + x、Null0 = 10501；
+ * IOS XE 照開機建立的順序連號（Catalyst 9300：Gi0/0、前面板的埠、StackPort、Null0、unrouted VLAN、Vlan1；ISR / Catalyst 8300：實體埠、VoIP-Null0、Null0），之後是設定建立的；
+ * NX-OS 是編碼過的（mgmt0 0x5000000、Ethernet 0x1A000000、Vlan 0x9010000、loopback 0x14000000、port-channel 0x16000000、nve 0x49000000）；FortiOS 連號。
+ * 設定建立的介面遊戲沒有記先後，照設定裡的順序；虛擬介面的位元組計數器是 0
+ */
+function ifEntries(state, d, w) {
+  const sch = ifScheme(d), nx = sch === 'nxos', out = [], MAXB = 4294967295;
+  const zero = { in: 0, out: 0, inErr: 0, outErr: 0 };
+  const phys = (p) => {
+    const x = w.ifs[p.id], l3 = d.ifaces.filter((i) => i.bind.t === 'port' && i.bind.port === p.id), i = l3[0], pc = d.sw && d.sw.ports[p.id], sp = x.speed || portSpeed(d, p);
+    return { descr: longIf(p.label), name: p.label, type: 6, mtu: (i && +i.mtu) || 1500, bps: sp * 1e6, hs: sp, mac: i ? ifaceMac(d, i) : macOf(d.id, p.id, d.model),
+      adm: portShut(d, p.id) ? 2 : 1, oper: x.up ? 1 : 2, in: x.in, out: x.out, inErr: x.inErr, outErr: x.outErr, l3, shutObjs: [pc, i].filter(Boolean), descObj: descHost(d, p.id) };
+  };
+  if (!sch) { d.ports.forEach((p, k) => out.push({ idx: k + 1, ...phys(p) })); return out; }
+  // 設備自己就有的（沒有對應的設定）：Null0、VoIP-Null0、unrouted VLAN、StackPort、FortiGate 的 ssl.root……
+  const fixed = (descr, name, type, o = {}) => ({ descr, name, type, mtu: 1500, bps: 0, hs: 0, mac: '', adm: 1, oper: 1, ...zero, l3: [], shutObjs: [], descObj: null, ...o });
+  const null0 = (name) => fixed(name, name === 'Null0' ? 'Nu0' : 'Vo0', 1, { bps: 1e10, hs: 10000 });
+  const kbit = (k) => ({ bps: k * 1000, hs: Math.round(k / 1000) });
+  // 設定出來的介面（遊戲的 d.ifaces）：頻寬照 show interfaces 的 BW（Loopback 8000000、SVI 1000000、Tunnel 100、Dialer 56 kbit/s），bandwidth 指令優先
+  const virt = (i) => {
+    const t = i.bind.t, n = i.bind.n, rt = i.rt || {}, bw = +i.bandwidth > 0 ? +i.bandwidth : 0;
+    const st = { adm: i.shut ? 2 : 1, oper: rt.link && !i.shut ? 1 : 2, ...zero, l3: [i], shutObjs: [i], descObj: i };
+    if (t === 'svi') return { descr: 'Vlan' + i.bind.vlan, name: (nx ? 'Vlan' : 'Vl') + i.bind.vlan, type: 53, mtu: +i.mtu || 1500, ...kbit(bw || 1000000), mac: ifaceMac(d, i), ...st };
+    if (t === 'loop') return { descr: (nx ? 'loopback' : 'Loopback') + n, name: (nx ? 'loopback' : 'Lo') + n, type: 24, mtu: nx ? 1500 : 1514, ...kbit(bw || 8000000), mac: '', ...st };
+    if (t === 'sub') {
+      const p = d.ports.find((x) => x.id === i.bind.port), sp = (p && (w.ifs[p.id].speed || portSpeed(d, p))) || 0;
+      return { descr: longIf(i.label), name: i.label, type: 135, mtu: +i.mtu || 1500, ...(bw ? kbit(bw) : { bps: sp * 1e6, hs: sp }), mac: ifaceMac(d, i), ...st };
+    }
+    // Tunnel 的 MTU 跟 show interfaces 一樣（cli-tun.js 的 tunnelDetail）
+    if (t === 'gre') return { descr: 'Tunnel' + n, name: 'Tu' + n, type: 131, mtu: ((rt.tun || {}).mtu || 1476) + tunOverhead(i) + 16416, ...kbit(bw || 100), mac: '', ...st };
+    if (t === 'dialer') return { descr: 'Dialer' + n, name: 'Di' + n, type: 23, mtu: +i.mtu || 1500, ...kbit(bw || 56), mac: '', ...st };
+    if (t === 'bridge' && sch === 'fortios') return { descr: i.id, name: i.id, type: 209, mtu: +i.mtu || 1500, bps: 1e9, hs: 1000, mac: ifaceMac(d, i), ...st };
+    return null;
+  };
+  // Port-channel：成員埠在 channel-group N 裡就有；速率是 up 的成員加起來，MAC 是第一個成員的；ifAdminStatus 改的是全部成員（interface port-channel 的設定套用到成員）
+  const lags = d.sw ? [...new Set(d.ports.map((p) => +(d.sw.ports[p.id] || {}).lag).filter((n) => n > 0))].sort((a, b) => a - b) : [];
+  const po = (n) => {
+    const mem = d.ports.filter((p) => +((d.sw.ports[p.id] || {}).lag) === n), up = mem.filter((p) => w.ifs[p.id].up), sp = up.reduce((s, p) => s + (w.ifs[p.id].speed || portSpeed(d, p)), 0);
+    return { descr: (nx ? 'port-channel' : 'Port-channel') + n, name: (nx ? 'port-channel' : 'Po') + n, type: nx ? 161 : 53, mtu: 1500, bps: sp * 1e6, hs: sp, mac: macOf(d.id, mem[0].id, d.model),
+      adm: mem.every((p) => portShut(d, p.id)) ? 2 : 1, oper: up.length ? 1 : 2, ...zero, l3: [], shutObjs: mem.map((p) => d.sw.ports[p.id]).filter(Boolean), descObj: null };
+  };
+  const own = d.ifaces.filter((i) => i.bind.t !== 'port').map((i) => [i, virt(i)]).filter((x) => x[1]);
+  let k = 0;
+  const seq = (e) => out.push({ idx: ++k, ...e });
+  if (sch === 'classic') {
+    d.ports.forEach((p, j) => { const m = p.label.match(/^(Gi|Fa)(\d+)\/(?:(\d+)\/)?(\d+)$/); out.push({ idx: m ? (m[1] === 'Fa' ? 10000 : 10100) + (m[3] != null ? (+m[2] - 1) * 500 : 0) + +m[4] : 10101 + j, ...phys(p) }); });
+    for (const [i, e] of own) if (i.bind.t === 'svi') out.push({ idx: i.bind.vlan, ...e });
+    for (const n of lags) out.push({ idx: 5000 + n, ...po(n) });
+    out.push({ idx: 10501, ...null0('Null0') });
+  } else if (sch === 'nxos') {
+    d.ports.forEach((p, j) => { const m = p.label.match(/^Eth(\d+)\/(\d+)$/); out.push({ idx: p.label === 'mgmt0' ? 83886080 : m ? 436207616 + (+m[1] - 1) * 524288 + (+m[2] - 1) * 512 : 436207616 + j * 512, ...phys(p) }); });
+    for (const [i, e] of own) {
+      if (i.bind.t === 'svi') out.push({ idx: 151060480 + i.bind.vlan, ...e });
+      else if (i.bind.t === 'loop') out.push({ idx: 335544320 + i.bind.n, ...e });
+    }
+    for (const n of lags) out.push({ idx: 369098752 + n - 1, ...po(n) });
+    if (d.nve) out.push({ idx: 1224736769, ...fixed('nve1', 'nve1', 135, { mtu: 9216, adm: d.nve.shut ? 2 : 1, oper: (d.rt.nve || {}).up ? 1 : 2, shutObjs: [d.nve] }) });
+  } else if (sch === 'xesw') {
+    // IOS XE 17 的 Catalyst 9400 / 9500（LibreNMS）：管理埠、前面板、Null0、unrouted VLAN、Vlan1；9300 可以堆疊，前面板之後有 StackPort（16.6 的 9300 也是）；單機沒有接堆疊線，StackPort 是 down（推的）
+    const mg = d.ports.find((p) => p.label === 'Gi0/0');
+    if (mg) seq(phys(mg));
+    for (const p of d.ports) if (p !== mg) seq(phys(p));
+    seq(fixed('StackPort1', 'StackPort1', 53, { mtu: 0, bps: MAXB, hs: 480000, oper: 2 }));
+    for (const s of ['StackSub-St1-1', 'StackSub-St1-2']) seq(fixed(s, s, 53, { mtu: undefined, bps: MAXB, hs: 240000, adm: 2, oper: 2 }));
+    seq(null0('Null0'));
+    const dflt = [1, 1002, 1004, 1005, 1003];
+    for (const v of dflt) seq(fixed('unrouted VLAN ' + v, 'VLAN-' + v, 135));
+    const v1 = own.find(([i]) => i.bind.t === 'svi' && i.bind.vlan === 1);
+    if (v1) seq(v1[1]);
+    for (const n of lags) seq(po(n));
+    for (const x of own) if (x !== v1) seq(x[1]);
+    for (const v of ((d.sw && d.sw.vlans) || []).map((x) => +x.id).filter((v) => !dflt.includes(v)).sort((a, b) => a - b)) seq(fixed('unrouted VLAN ' + v, 'VLAN-' + v, 135));
+  } else if (sch === 'xer') {
+    for (const p of d.ports) seq(phys(p));
+    seq(null0('VoIP-Null0'));
+    seq(null0('Null0'));
+    for (const [, e] of own) seq(e);
+  } else {
+    // FortiOS：實體埠之後是 ssl.root、hard-switch、naf.root、l2t.root，再來是 IPsec 通道（FortiGate 60F 的 snmpwalk；樣本少，順序有一部分是推的）
+    for (const p of d.ports) seq(phys(p));
+    seq(fixed('ssl.root', 'ssl.root', 131));
+    for (const [i, e] of own) if (i.bind.t === 'bridge') seq(e);
+    seq(fixed('naf.root', 'naf.root', 131));
+    seq(fixed('l2t.root', 'l2t.root', 131));
+    for (const t of d.vpns || []) seq(fixed(t.name, t.name, 131, { bps: 1e9, hs: 1000, oper: t.rt && t.rt.up ? 1 : 2 }));
+  }
+  return out.sort((a, b) => a.idx - b.idx);
+}
+
 /** 這台設備的代理看得到的每一個物件，照 OID 排好：[{ oid, name, type, val, set }]（set：可以寫的物件，傳回錯誤訊息或 null） */
 export function mibRows(state, d) {
   const w = walk(state, d), m = d.mgmt, rows = [];
@@ -180,35 +282,35 @@ export function mibRows(state, d) {
   add(SYS + '.5.0', 'SNMPv2-MIB::sysName.0', 'STRING', w.sys.name, (t, v) => { if (t !== 's') return 'wrongType'; if (!v) return 'wrongValue'; d.name = v; return null; });
   add(SYS + '.6.0', 'SNMPv2-MIB::sysLocation.0', 'STRING', w.sys.location, str(m, 'location'));
   add(SYS + '.7.0', 'SNMPv2-MIB::sysServices.0', 'INTEGER', d.kind === 'switch' || d.kind === 'mswitch' ? '6' : '78');
-  add(IFN + '.0', 'IF-MIB::ifNumber.0', 'INTEGER', String(d.ports.length));
-  const col = (base, mib, n, name, type, of, setter) => d.ports.forEach((p, k) => add(`${base}.${n}.${k + 1}`, `${mib}::${name}.${k + 1}`, type, String(of(p, w.ifs[p.id], k + 1)), setter && ((t, v) => setter(p, t, v))));
-  const shut = (p) => portShut(d, p.id), l3 = (p) => d.ifaces.find((i) => i.bind.t === 'port' && i.bind.port === p.id);
-  const mac = (p) => { const i = l3(p), a = i ? ifaceMac(d, i) : macOf(d.id, p.id, d.model); return String(a || '').split(':').map((h) => h.replace(/^0/, '')).join(':'); };
-  col(IFT, 'IF-MIB', 1, 'ifIndex', 'INTEGER', (p, x, k) => k);
-  col(IFT, 'IF-MIB', 2, 'ifDescr', 'STRING', (p) => longIf(p.label));
-  col(IFT, 'IF-MIB', 3, 'ifType', 'INTEGER', () => 'ethernetCsmacd(6)');
-  col(IFT, 'IF-MIB', 4, 'ifMtu', 'INTEGER', (p) => { const i = l3(p); return (i && +i.mtu) || 1500; });
-  col(IFT, 'IF-MIB', 5, 'ifSpeed', 'Gauge32', (p, x) => Math.min(4294967295, (x.speed || portSpeed(d, p)) * 1e6));
-  col(IFT, 'IF-MIB', 6, 'ifPhysAddress', 'STRING', mac);
-  col(IFT, 'IF-MIB', 7, 'ifAdminStatus', 'INTEGER', (p) => (shut(p) ? 'down(2)' : 'up(1)'), (p, t, v) => {
+  const IF = ifEntries(state, d, w);
+  add(IFN + '.0', 'IF-MIB::ifNumber.0', 'INTEGER', String(IF.length));
+  // 一欄一欄加：值是 undefined 的那一列沒有這個物件（例如 StackSub 沒有 ifMtu）
+  const col = (base, n, name, type, of, setter) => { for (const e of IF) { const v = of(e); if (v !== undefined) add(`${base}.${n}.${e.idx}`, `IF-MIB::${name}.${e.idx}`, type, String(v), setter && ((t, x) => setter(e, t, x))); } };
+  const hexMac = (a) => String(a || '').split(':').map((h) => h.replace(/^0/, '')).join(':');
+  col(IFT, 1, 'ifIndex', 'INTEGER', (e) => e.idx);
+  col(IFT, 2, 'ifDescr', 'STRING', (e) => e.descr);
+  col(IFT, 3, 'ifType', 'INTEGER', (e) => `${IFTYPE[e.type]}(${e.type})`);
+  col(IFT, 4, 'ifMtu', 'INTEGER', (e) => e.mtu);
+  col(IFT, 5, 'ifSpeed', 'Gauge32', (e) => Math.min(4294967295, e.bps));
+  col(IFT, 6, 'ifPhysAddress', 'STRING', (e) => hexMac(e.mac));
+  col(IFT, 7, 'ifAdminStatus', 'INTEGER', (e) => ADMIN[e.adm], (e, t, v) => {
     if (t !== 'i') return 'wrongType';
     if (v !== '1' && v !== '2') return 'wrongValue';
-    const pc = d.sw && d.sw.ports[p.id], i = l3(p);
-    if (!pc && !i) return 'inconsistentValue';
-    for (const o of [pc, i]) if (o) { if (v === '2') o.shut = true; else delete o.shut; }
+    if (!e.shutObjs.length) return 'inconsistentValue';
+    for (const o of e.shutObjs) { if (v === '2') o.shut = true; else delete o.shut; }
     return null;
   });
-  col(IFT, 'IF-MIB', 8, 'ifOperStatus', 'INTEGER', (p, x) => (x.up ? 'up(1)' : 'down(2)'));
-  col(IFT, 'IF-MIB', 10, 'ifInOctets', 'Counter32', (p, x) => x.in % 4294967296);
-  col(IFT, 'IF-MIB', 14, 'ifInErrors', 'Counter32', (p, x) => x.inErr);
-  col(IFT, 'IF-MIB', 16, 'ifOutOctets', 'Counter32', (p, x) => x.out % 4294967296);
-  col(IFT, 'IF-MIB', 20, 'ifOutErrors', 'Counter32', (p, x) => x.outErr);
-  col(IFX, 'IF-MIB', 1, 'ifName', 'STRING', (p) => p.label);
-  col(IFX, 'IF-MIB', 6, 'ifHCInOctets', 'Counter64', (p, x) => x.in);
-  col(IFX, 'IF-MIB', 10, 'ifHCOutOctets', 'Counter64', (p, x) => x.out);
-  col(IFX, 'IF-MIB', 15, 'ifHighSpeed', 'Gauge32', (p, x) => x.speed || portSpeed(d, p));
-  col(IFX, 'IF-MIB', 18, 'ifAlias', 'STRING', (p) => (descHost(d, p.id) || {}).desc || '', (p, t, v) => { const o = descHost(d, p.id); if (t !== 's') return 'wrongType'; if (!o) return 'inconsistentValue'; if (v) o.desc = v; else delete o.desc; return null; });
-  // IP-MIB 的 ipAddrTable（RFC 1213）：在 ifTable 裡的介面（綁在實體埠上的）有 IPv4 位址的，索引是位址。管理上關掉的介面位址還在（設定的那個）。
+  col(IFT, 8, 'ifOperStatus', 'INTEGER', (e) => OPER[e.oper]);
+  col(IFT, 10, 'ifInOctets', 'Counter32', (e) => e.in % 4294967296);
+  col(IFT, 14, 'ifInErrors', 'Counter32', (e) => e.inErr);
+  col(IFT, 16, 'ifOutOctets', 'Counter32', (e) => e.out % 4294967296);
+  col(IFT, 20, 'ifOutErrors', 'Counter32', (e) => e.outErr);
+  col(IFX, 1, 'ifName', 'STRING', (e) => e.name);
+  col(IFX, 6, 'ifHCInOctets', 'Counter64', (e) => e.in);
+  col(IFX, 10, 'ifHCOutOctets', 'Counter64', (e) => e.out);
+  col(IFX, 15, 'ifHighSpeed', 'Gauge32', (e) => e.hs);
+  col(IFX, 18, 'ifAlias', 'STRING', (e) => (e.descObj || {}).desc || '', (e, t, v) => { const o = e.descObj; if (t !== 's') return 'wrongType'; if (!o) return 'inconsistentValue'; if (v) o.desc = v; else delete o.desc; return null; });
+  // IP-MIB 的 ipAddrTable（RFC 1213）：ifTable 裡的介面（實體埠上的與 SVI、Loopback、子介面、Tunnel 這些虛擬介面）有 IPv4 位址的，索引是位址。管理上關掉的介面位址還在（設定的那個）。
   // ipAdEntBcastAddr 都是 1；ipAdEntReasmMaxSize：IOS / IOS XE 是 18024（Catalyst 9300 的 snmpwalk），FortiOS 是 65535（Fortinet 的文件）。
   // NX-OS 只列預設 VRF 的（mgmt0 在 management VRF 裡，代理沒有列）
   const nx = isNexus(d), reasm = d.kind === 'firewall' ? 65535 : 18024, IPA = '1.3.6.1.2.1.4.20.1';
@@ -217,18 +319,18 @@ export function mibRows(state, d) {
     if (i.shut && i.mode === 'static') { const ip = parseIp(i.ip), bits = parseMask(i.mask); if (ip != null && bits != null) return { ip: ip >>> 0, bits }; }
     return null;
   };
-  d.ports.forEach((p, k) => {
-    for (const i of d.ifaces.filter((x) => x.bind && x.bind.t === 'port' && x.bind.port === p.id)) {
+  for (const e of IF) {
+    for (const i of e.l3) {
       const a = v4(i);
       if (!a || (nx && i.vrf && i.vrf !== 'default')) continue;
       const ip = fmtIp(a.ip);
       add(`${IPA}.1.${ip}`, `IP-MIB::ipAdEntAddr.${ip}`, 'IpAddress', ip);
-      add(`${IPA}.2.${ip}`, `IP-MIB::ipAdEntIfIndex.${ip}`, 'INTEGER', String(k + 1));
+      add(`${IPA}.2.${ip}`, `IP-MIB::ipAdEntIfIndex.${ip}`, 'INTEGER', String(e.idx));
       add(`${IPA}.3.${ip}`, `IP-MIB::ipAdEntNetMask.${ip}`, 'IpAddress', fmtIp(maskOf(a.bits) >>> 0));
       add(`${IPA}.4.${ip}`, `IP-MIB::ipAdEntBcastAddr.${ip}`, 'INTEGER', '1');
       add(`${IPA}.5.${ip}`, `IP-MIB::ipAdEntReasmMaxSize.${ip}`, 'INTEGER', String(reasm));
     }
-  });
+  }
   // TCP-MIB 的 tcpConnTable 與 UDP-MIB 的 udpTable（RFC 1213 的舊表，只有 IPv4）：IOS / IOS XE 才有（NX-OS 與 FortiOS 列什麼沒有查到）。
   // 照 Catalyst 9300（IOS XE 16.6.2）的 snmpwalk：tcpConnTable 沒有在聽的埠（listen），只有建立好的連線（遊戲裡是 vty 的 SSH / Telnet）；
   // udpTable 的本機位址是設備自己的位址、不是 0.0.0.0（那台只有一個位址；多個位址的時候用哪個沒有查到，遊戲用第一個有位址的介面）。

@@ -4022,7 +4022,7 @@ function* snmpWalk(A, P, base, more = []) {
   return { ...first, walk };
 }
 /** snmp-interfaces 的 iana_types 裡，網路設備常見的幾種（遊戲的代理現在只回 6；腳本的表有兩百多種，其他的沒有放，查不到是 Unknown） */
-const IANA_IF = { 1: 'other', 6: 'ethernetCsmacd', 24: 'softwareLoopback', 53: 'propVirtual', 71: 'ieee80211', 131: 'tunnel', 135: 'l2vlan', 136: 'l3ipvlan', 161: 'ieee8023adLag', 166: 'mpls', 209: 'bridge' };
+const IANA_IF = { 1: 'other', 6: 'ethernetCsmacd', 23: 'ppp', 24: 'softwareLoopback', 53: 'propVirtual', 71: 'ieee80211', 131: 'tunnel', 135: 'l2vlan', 136: 'l3ipvlan', 161: 'ieee8023adLag', 166: 'mpls', 209: 'bridge' };
 /** Lua 的 string.format('%.f') 與 '%.2f'：C 的 printf 照二進位的真正的值四捨五入，剛好一半的進到偶數（2.5 → 2）；JavaScript 的 toFixed 剛好一半的進位，只有這種要自己處理 */
 const cFix = (v, n) => {
   if (typeof v !== 'number') throw luaErr('snmp-interfaces.nse', `bad argument #2 to 'format' (number expected, got ${luaType(v)})`);

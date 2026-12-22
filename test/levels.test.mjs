@@ -9859,8 +9859,9 @@ console.log('\nSNMP 的 MIB 查詢');
   else console.log('  ✔ snmpwalk system → ' + sys[7]);
   if (timeticks(273600) !== '(27360000) 3 days, 4:00:00.00' || timeticks(83.45) !== '(8345) 0:01:23.45') fail('Timeticks 的寫法：' + timeticks(273600) + ' / ' + timeticks(83.45));
   if (oidOf('IF-MIB::ifDescr.2') !== '1.3.6.1.2.1.2.2.1.2.2' || oidOf('.1.3.6.1.2.1.1.5.0') !== oidOf('sysName.0') || oidOf('noSuchThing.0') !== null) fail('OID 的名稱對照');
-  const got = ask('get', 'public', ['ifDescr.1', 'ifDescr.99', '.1.3.6.1.4.1.9.2.1.58.0']).lines;
-  if (got[0] !== 'IF-MIB::ifDescr.1 = STRING: GigabitEthernet0/1' || got[1] !== 'IF-MIB::ifDescr.99 = No Such Instance currently exists at this OID' || got[2] !== 'SNMPv2-SMI::enterprises.9.2.1.58.0 = No Such Object available on this agent at this OID') fail('snmpget：' + got.join(' | '));
+  // 2960-CX 的 ifIndex：Gi0/1 是 10101（第 66 階段 (k12)）
+  const got = ask('get', 'public', ['ifDescr.10101', 'ifDescr.99', '.1.3.6.1.4.1.9.2.1.58.0']).lines;
+  if (got[0] !== 'IF-MIB::ifDescr.10101 = STRING: GigabitEthernet0/1' || got[1] !== 'IF-MIB::ifDescr.99 = No Such Instance currently exists at this OID' || got[2] !== 'SNMPv2-SMI::enterprises.9.2.1.58.0 = No Such Object available on this agent at this OID') fail('snmpget：' + got.join(' | '));
   else console.log('  ✔ snmpget：沒有的實例 / 沒有的物件各有各的說法');
   const wrong = ask('walk', 'guess', ['system']);
   if (wrong.ok || wrong.lines[0] !== 'Timeout: No Response from 10.0.50.2') fail('community 不對應該只是逾時：' + wrong.lines.join(' | '));
@@ -9871,10 +9872,10 @@ console.log('\nSNMP 的 MIB 查詢');
   sw.mgmt.snmpRw = true;
   if (ask('set', 'public', [], [['sysUpTime.0', 'i', '5']]).lines[1] !== 'Reason: notWritable (That object does not support modification)') fail('唯讀的物件應該是 notWritable');
   // 一次寫兩個，其中一個的值不合法：兩個都不生效
-  const half = ask('set', 'public', [], [['ifAlias.2', 's', 'uplink'], ['ifAdminStatus.2', 'i', '7']]);
+  const half = ask('set', 'public', [], [['ifAlias.10102', 's', 'uplink'], ['ifAdminStatus.10102', 'i', '7']]);
   if (half.ok || !/^Reason: wrongValue/.test(half.lines[1]) || sw.sw.ports['Gi0/2'].desc) fail('SET 有一個不合法時整個請求都不該生效：' + half.lines.join(' | '));
-  const done = ask('set', 'public', [], [['ifAlias.2', 's', 'uplink'], ['ifAdminStatus.2', 'i', '2']]);
-  if (!done.ok || !done.changed || done.lines[1] !== 'IF-MIB::ifAdminStatus.2 = INTEGER: down(2)' || !sw.sw.ports['Gi0/2'].shut || sw.sw.ports['Gi0/2'].desc !== 'uplink') fail('RW 的 community 應該能把介面關掉：' + done.lines.join(' | '));
+  const done = ask('set', 'public', [], [['ifAlias.10102', 's', 'uplink'], ['ifAdminStatus.10102', 'i', '2']]);
+  if (!done.ok || !done.changed || done.lines[1] !== 'IF-MIB::ifAdminStatus.10102 = INTEGER: down(2)' || !sw.sw.ports['Gi0/2'].shut || sw.sw.ports['Gi0/2'].desc !== 'uplink') fail('RW 的 community 應該能把介面關掉：' + done.lines.join(' | '));
   else console.log('  ✔ RW 的 community：' + done.lines[1]);
   recompute(s);
   if (s.rt.links['core:Gi0/2']) fail('ifAdminStatus 設成 down 之後那個埠應該沒有燈號');
@@ -20832,18 +20833,20 @@ console.log('\n還沒做的 default 腳本（第 65 階段：ui/nmap-nse.js 的 
   const ifs = (out) => { const a = out.findIndex((l) => /^[|] snmp-interfaces: $/.test(l)); if (a < 0) return null; const r = []; for (let i = a + 1; i < out.length && /^[|]/.test(out[i]); i++) { r.push(out[i]); if (/^[|]_/.test(out[i])) break; } return r; };
   const i1 = ifs(await run(s41, 'adm', '-sU -Pn -n -p 161 -sC 10.0.99.1'));
   const MACRE = '[0-9a-f]{2}(?::[0-9a-f]{2}){5} \\(Cisco Systems\\)';
-  ok(i1 && i1.length === 10 && i1[0] === '|   GigabitEthernet0/0/0' && i1[1] === '|     IP address: 203.0.113.2  Netmask: 255.255.255.252' && new RegExp('^[|]     MAC address: ' + MACRE + '$').test(i1[2])
+  // ISR 4321 的介面表：兩個實體埠之後是 VoIP-Null0 與 Null0（第 66 階段 (k12)；ifSpeed 4294967295 → 4 Gbps）
+  ok(i1 && i1.length === 16 && i1[0] === '|   GigabitEthernet0/0/0' && i1[1] === '|     IP address: 203.0.113.2  Netmask: 255.255.255.252' && new RegExp('^[|]     MAC address: ' + MACRE + '$').test(i1[2])
     && i1[3] === '|     Type: ethernetCsmacd  Speed: 1 Gbps' && /^[|]     Traffic stats: \d+\.\d\d [KMG]b sent, \d+\.\d\d [KMG]b received$/.test(i1[4])
-    && i1[5] === '|   GigabitEthernet0/0/1' && i1[6] === '|     IP address: 10.0.99.1  Netmask: 255.255.255.0' && !i1.some((l) => /Status:/.test(l)) && /^[|]_    Traffic stats: /.test(i1[i1.length - 1]),
+    && i1[5] === '|   GigabitEthernet0/0/1' && i1[6] === '|     IP address: 10.0.99.1  Netmask: 255.255.255.0' && !i1.some((l) => /Status:/.test(l))
+    && i1[10] === '|   VoIP-Null0' && i1[11] === '|     Type: other  Speed: 4 Gbps' && i1[13] === '|   Null0' && i1[15] === '|_    Traffic stats: 0.00 Kb sent, 0.00 Kb received',
     'snmp-interfaces（-sC，verbosity 0）：ifDescr、ipAddrTable 的位址與遮罩、ifPhysAddress 加上廠商、ifType 的名稱、ifSpeed、ifOutOctets / ifInOctets；不印 Status');
   const i2 = ifs(await run(s41, 'adm', '-sU -Pn -n -p 161 --script snmp-interfaces 10.0.99.1'));
-  ok(i2 && i2.length === 12 && i2.filter((l) => l === '|     Status: up').length === 2,
+  ok(i2 && i2.length === 20 && i2.filter((l) => l === '|     Status: up').length === 4,
     '　用名字指定（--script snmp-interfaces）：verbosity 多 1 → 每個介面多一行 Status');
   const sess = iosSession(() => s41.devices.rt, () => s41);
   for (const l of ['configure terminal', 'interface GigabitEthernet0/0/0', 'shutdown', 'end']) sess.exec(l);
   settle(s41);
   const i3 = ifs(await run(s41, 'adm', '-sU -Pn -n -p 161 -sC 10.0.99.1')), i4 = ifs(await run(s41, 'adm', '-sU -Pn -n -p 161 --script snmp-interfaces 10.0.99.1'));
-  ok(i3 && i3[0] === '|   GigabitEthernet0/0/1' && i3.length === 5 && i4 && i4.length === 12 && i4[1] === '|     IP address: 203.0.113.2  Netmask: 255.255.255.252' && i4[4] === '|     Status: down',
+  ok(i3 && i3[0] === '|   GigabitEthernet0/0/1' && i3.length === 11 && i4 && i4.length === 20 && i4[1] === '|     IP address: 203.0.113.2  Netmask: 255.255.255.252' && i4[4] === '|     Status: down',
     '　介面關掉（shutdown）：-sC 只列開著的；指名的時候還在，Status: down，ipAddrTable 裡還是設定的位址');
   for (const l of ['configure terminal', 'interface GigabitEthernet0/0/0', 'no shutdown', 'end']) sess.exec(l);
   settle(s41);
@@ -20853,7 +20856,7 @@ console.log('\n還沒做的 default 腳本（第 65 階段：ui/nmap-nse.js 的 
     && ipw[6] === 'IP-MIB::ipAdEntBcastAddr.10.0.99.1 = INTEGER: 1' && ipw[9] === 'IP-MIB::ipAdEntReasmMaxSize.203.0.113.2 = INTEGER: 18024',
     'snmpwalk ip：ipAddrTable 以位址為索引，一欄走完再下一欄；IOS 的 ipAdEntBcastAddr 是 1、ipAdEntReasmMaxSize 是 18024');
   const m2 = walk('mib-2'), a = m2.findIndex((l) => /^IP-MIB::/.test(l));
-  ok(a > 0 && /^IF-MIB::ifOutErrors\.2 = /.test(m2[a - 1]) && /^UDP-MIB::udpLocalAddress\./.test(m2[a + 10]) && /^IF-MIB::ifName\.1 = /.test(m2[a + 14]),
+  ok(a > 0 && /^IF-MIB::ifOutErrors\.4 = /.test(m2[a - 1]) && /^UDP-MIB::udpLocalAddress\./.test(m2[a + 10]) && /^IF-MIB::ifName\.1 = /.test(m2[a + 14]),
     '　snmpwalk mib-2：照 OID 排，ipAddrTable（4.20）在 ifTable 之後、udpTable（7.5）與 ifXTable 之前');
   // ── (j17e) snmp-netstat：TCP-MIB 的 tcpConnTable 與 UDP-MIB 的 udpTable ──
   srvReset();
@@ -21149,6 +21152,65 @@ console.log('\nAsterisk 的 endpoint（第 66 階段 (k9)：engine/udpsrv.js 的
   ok(/^SIP\/2\.0 401 /.test(ch) && /^SIP\/2\.0 200 OK\r\n/.test(fin) && hdr(fin, 'Contact').join() === 'Contact: <sip:2002@10.2.0.60:5060;transport=tcp>;expires=3599'
     && pjsipCfg(s, s.devices.pbx).reg['2002'].length === 1,
   'TCP 5060 也一樣：l95 的電話系統認得 2002，帳號密碼對了註冊成功（Contact 的 ;transport=tcp 在 <> 裡），結果記在主機上（state.pjsipReg）');
+}
+// ── 第 66 階段 (k12)：SNMP 的介面表有虛擬介面，ifIndex 照各廠商的編法（LibreNMS 收的實機 snmpwalk） ──
+console.log('\nSNMP 的虛擬介面（第 66 階段 (k12)：ifIndex 照各廠商的編法，SVI、Loopback、Tunnel、Port-channel 的位址進 ipAddrTable）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { mibRows } = await import('../src/engine/snmp.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const at = (id) => { const s = LEVELS.find((l) => l.id === id).setup(); recompute(s); return s; };
+  const tab = (s, dev) => { const R = mibRows(s, s.devices[dev]); const v = (oid) => (R.find((r) => r.oid === oid) || {}).val; return { R, v, ift: (n, k) => v(`1.3.6.1.2.1.2.2.1.${n}.${k}`), ifx: (n, k) => v(`1.3.6.1.2.1.31.1.1.1.${n}.${k}`), idx: R.filter((r) => r.oid.startsWith('1.3.6.1.2.1.2.2.1.1.')).map((r) => +r.val), ipIf: (ip) => v('1.3.6.1.2.1.4.20.1.2.' + ip) }; };
+
+  // 2960-CX（傳統 IOS）：VLAN 介面 = VLAN 號碼、Port-channel N = 5000 + N、Gi0/x = 10100 + x、Null0 = 10501
+  const s155 = at('l155'), a = tab(s155, 'acc1');
+  ok(a.idx.join(',') === [1, 5001, ...Array.from({ length: 12 }, (_, k) => 10101 + k), 10501].join(',') && a.v('1.3.6.1.2.1.2.1.0') === '15'
+    && a.ift(2, 1) === 'Vlan1' && a.ifx(1, 1) === 'Vl1' && a.ift(3, 1) === 'propVirtual(53)' && a.ift(2, 10101) === 'GigabitEthernet0/1' && a.ift(2, 5001) === 'Port-channel1' && a.ift(3, 5001) === 'propVirtual(53)'
+    && a.ift(2, 10501) === 'Null0' && a.ifx(1, 10501) === 'Nu0' && a.ift(3, 10501) === 'other(1)' && a.ift(5, 10501) === '4294967295' && a.ifx(15, 10501) === '10000' && a.ift(6, 10501) === '',
+  '2960-CX：ifIndex 是 Vlan1 = 1、Port-channel1 = 5001、Gi0/1 – 12 = 10101 – 10112、Null0 = 10501（ifType other、10 Gbps、沒有 MAC）；ifNumber 15');
+  ok(a.ifx(15, 5001) === '2000' && a.ift(8, 5001) === 'up(1)', '　Port-channel 的速率是 up 的成員加起來（兩條 1 Gbps → ifHighSpeed 2000）');
+
+  // Catalyst 9300（IOS XE 17）：照開機建立的順序連號
+  const s116 = at('l116'), c = tab(s116, 'core');
+  ok(c.ift(2, 1) === 'GigabitEthernet0/0' && c.ift(2, 2) === 'GigabitEthernet1/0/1' && c.ift(2, 29) === 'TenGigabitEthernet1/1/4' && c.ift(2, 30) === 'StackPort1' && c.ift(4, 30) === '0' && c.ift(8, 30) === 'down(2)'
+    && c.ift(2, 31) === 'StackSub-St1-1' && c.ift(4, 31) === undefined && c.ift(7, 31) === 'down(2)' && c.ift(2, 33) === 'Null0'
+    && [34, 35, 36, 37, 38].map((k) => c.ift(2, k)).join(',') === 'unrouted VLAN 1,unrouted VLAN 1002,unrouted VLAN 1004,unrouted VLAN 1005,unrouted VLAN 1003' && c.ifx(1, 34) === 'VLAN-1' && c.ift(3, 34) === 'l2vlan(135)' && c.ift(5, 34) === '0',
+  'Catalyst 9300：Gi0/0 = 1、前面板 2 – 29、StackPort1（MTU 0）與 StackSub-St1-1 / -2（沒有 ifMtu）、Null0、unrouted VLAN 1 / 1002 / 1004 / 1005 / 1003（l2vlan、速率 0）');
+  ok(c.ift(2, 39) === 'Vlan98' && c.ifx(1, 39) === 'Vl98' && c.ift(5, 39) === '1000000000' && c.ipIf('10.1.98.1') === '39' && c.ipIf('10.1.99.1') === '40' && c.ift(2, 41) === 'unrouted VLAN 98',
+    '　設定建立的 SVI 接在後面（Vlan98 = 39、Vlan99 = 40，1 Gbps），它們的位址進 ipAddrTable（ipAdEntIfIndex 是 39、40）；其他 VLAN 的 unrouted VLAN 再往後');
+
+  // ISR 4331：實體埠、VoIP-Null0、Null0，再來是設定建立的；Tunnel 的 MTU 跟 show interfaces 一樣，頻寬 100 kbit/s
+  const s95 = at('l95'), r = tab(s95, 'hq');
+  ok(r.ift(2, 4) === 'VoIP-Null0' && r.ifx(1, 4) === 'Vo0' && r.ift(2, 5) === 'Null0' && r.ift(2, 6) === 'Tunnel0' && r.ifx(1, 6) === 'Tu0' && r.ift(3, 6) === 'tunnel(131)' && r.ift(4, 6) === '17916' && r.ift(5, 6) === '100000' && r.ifx(15, 6) === '0' && r.ipIf('10.255.0.1') === '6',
+    'ISR 4331：Gi0/0/0 – 2 = 1 – 3、VoIP-Null0 = 4、Null0 = 5、Tunnel0 = 6（ifType tunnel、MTU 17916、ifSpeed 100000），Tunnel0 的位址進 ipAddrTable');
+  const ios = (st, id, lines) => { const S = iosSession(() => st.devices[id], () => st); for (const l of ['enable', ...lines]) S.exec(l); recomputeNow(st); };
+  const lo = s95.devices.hq; ios(s95, 'hq', ['configure terminal', 'interface loopback 0', 'ip address 10.9.9.9 255.255.255.255', 'end']);
+  const r2 = tab(s95, 'hq');
+  ok(r2.ift(2, 7) === 'Loopback0' && r2.ifx(1, 7) === 'Lo0' && r2.ift(3, 7) === 'softwareLoopback(24)' && r2.ift(4, 7) === '1514' && r2.ifx(15, 7) === '8000' && r2.ipIf('10.9.9.9') === '7' && lo.ifaces.some((i) => i.bind.t === 'loop'),
+    '　新建的 Loopback0 接在最後（= 7，softwareLoopback、MTU 1514、8 Gbps），位址進 ipAddrTable');
+
+  // NX-OS：編碼過的 ifIndex
+  const s202 = at('l202'), n = tab(s202, 'l1');
+  ok(n.ift(2, 436207616) === 'Ethernet1/1' && n.ift(2, 436208128) === 'Ethernet1/2' && n.ift(2, 83886080) === 'mgmt0' && n.ift(2, 335544320) === 'loopback0' && n.ifx(1, 335544320) === 'loopback0' && n.ift(4, 335544320) === '1500'
+    && n.ift(2, 1224736769) === 'nve1' && n.ift(3, 1224736769) === 'l2vlan(135)' && n.ift(4, 1224736769) === '9216' && n.ipIf('10.255.1.1') === '335544320',
+  'Nexus：mgmt0 = 83886080、Ethernet1/x = 436207616 + (x − 1) × 512、loopback0 = 335544320（MTU 1500）、nve1 = 1224736769（l2vlan、MTU 9216）；loopback0 的位址進 ipAddrTable');
+  const p = tab(at('l155'), 'n1');
+  ok(p.ift(2, 369098752) === 'port-channel1' && p.ift(3, 369098752) === 'ieee8023adLag(161)' && p.ift(2, 369098771) === 'port-channel20', '　port-channel N = 369098752 + N − 1（ieee8023adLag）');
+
+  // FortiGate：實體埠之後是 ssl.root、internal（hard-switch）、naf.root、l2t.root、IPsec 通道
+  const f = tab(at('l20'), 'hq');
+  ok([9, 10, 11, 12, 13].map((k) => f.ift(2, k)).join(',') === 'ssl.root,internal,naf.root,l2t.root,Branch' && f.ift(3, 10) === 'bridge(209)' && f.ift(3, 9) === 'tunnel(131)' && f.ift(3, 13) === 'tunnel(131)' && f.ipIf('10.1.0.1') === '10',
+    'FortiGate 60F：實體埠 1 – 8，接著 ssl.root、internal（bridge）、naf.root、l2t.root、IPsec 通道 Branch；internal 的位址（以前不在）進 ipAddrTable');
+
+  // snmpset：設定出來的虛擬介面也關得掉、改得到 description；設備自己的（Null0）不行
+  const { snmpAsk, oidOf } = await import('../src/engine/snmp.js');
+  const sw = s116.devices.core, ip = sw.ifaces.find((i) => i.rt.ip != null).rt.ip;
+  Object.assign(sw.mgmt, { snmp: 'v2c', community: 'public', snmpRw: true }); recompute(s116);
+  const ask = (sets) => snmpAsk(s116, 'ops', { op: 'set', ip, ver: 'v2c', community: 'public', oids: [], sets: sets.map(([o, t, v]) => [oidOf(o), t, v]) });
+  const set1 = ask([['ifAlias.40', 's', 'users'], ['ifAdminStatus.40', 'i', '2']]), v99 = sw.ifaces.find((i) => i.bind.t === 'svi' && i.bind.vlan === 99);
+  const set2 = ask([['ifAdminStatus.33', 'i', '2']]);
+  ok(set1.ok && v99.shut === true && v99.desc === 'users' && !set2.ok && /inconsistentValue/.test(set2.lines.join(' ')),
+    'snmpset：ifAdminStatus.40 = 2 把 Vlan99 關掉、ifAlias.40 改它的 description；Null0（設備自己的）回 inconsistentValue');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
