@@ -74,6 +74,7 @@ import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, ncclEnv, 
 import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
 import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
 import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js';
+import { digOpt, printOpt, printAuthority, printStats, digSize } from './dig-out.js';
 import { IW_HELP, iwCmd } from './term-iw.js';
 import { PATH_CMDS, PATH_HELP, pathCmd } from './term-path.js';
 import { XFER_CMDS, XFER_HELP, xferTools } from './term-xfer.js';
@@ -3706,10 +3707,14 @@ export function buildTerminal(ctx, body) {
     if (dead) { if (cfg) print(`;; communications error to ${cfg}#53: ${how}`, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + why, 'hint'); return; }
     // CNAME 的 TTL：名稱解析給了它自己的（dnsChain.ttls）就用它的，不然跟位址一樣
     const answers = [...(alias ? [{ name: target, type: 'CNAME', value: alias + '.', ttl: (r.dnsChain && r.dnsChain.ttls && r.dnsChain.ttls[0]) ?? recs[0].ttl }] : []), ...recs];
+    // 線路上的回答（engine/sim/resolve.js 標的）：AA、查不到的時候 Authority 的 SOA、算 MSG SIZE；伺服器回的 OPT（engine/dnsneg.js）
+    const w = r.wire || r.q || { name: qname, ans: answers.map((x) => ({ ...x, value: String(x.value).replace(/^\d+ /, '') })) }, ns = w.ns || [];
+    const o = digOpt(st(), dev, r.edns, { seed: qname });
     print(';; Got answer:', 'dim');
     print(`;; ->>HEADER<<- opcode: QUERY, status: ${r.ok ? 'NOERROR' : 'NXDOMAIN'}, id: ${10000 + (Math.floor(st().clock * 7) % 50000)}`, r.ok ? 'dim' : 'bad');
-    print(`;; flags: qr${r.auth ? ' aa' : ''} rd ra; QUERY: 1, ANSWER: ${answers.length}, AUTHORITY: 0, ADDITIONAL: 1`, 'dim');
+    print(`;; flags: qr${(r.wire || r.q ? w.aa : r.auth) ? ' aa' : ''} rd ra; QUERY: 1, ANSWER: ${answers.length}, AUTHORITY: ${ns.length}, ADDITIONAL: ${o ? 1 : 0}`, 'dim');
     print('');
+    printOpt(print, o);
     print(';; QUESTION SECTION:', 'dim');
     print(`;${qname}.\t\tIN\t${type}`, 'pre');
     if (answers.length) {
@@ -3717,10 +3722,8 @@ export function buildTerminal(ctx, body) {
       print(';; ANSWER SECTION:', 'dim');
       for (const x of answers) print(`${x.name}.\t${x.ttl}\tIN\t${x.type}\t${x.value}`, 'ok');
     }
-    print('');
-    print(`;; Query time: ${r.ok && r.auth ? 1 : 12} msec`, 'dim');
-    print(`;; SERVER: ${srv}#53(${srv}) (UDP)`, 'dim');
-    print(`;; WHEN: ${linuxDate(deviceTime(st(), dev))}`, 'dim');
+    printAuthority(print, ns);
+    printStats(print, st(), dev, { ms: r.ok && r.auth ? 1 : 12, server: srv, size: digSize(w, o) });
     if (!r.ok) print('  ↳ ' + r.reason, 'hint');
     else print(`  ↳ 第二欄是 TTL（秒）：用戶端會把答案記在快取裡這麼久。${r.auth ? 'flags 裡的 aa 代表這台伺服器就是這個網域的權威伺服器' : '沒有 aa：這台伺服器是幫你去問別人再轉述的（遞迴查詢）'}`, 'hint');
   }

@@ -5,6 +5,9 @@ import { fmtIp6 } from '../engine/ip6.js';
 import { resolveName, dnsSoa, dnsAxfr, dnsXferTick, recompute } from '../engine/sim.js';
 import { isDnsServer, isSecondary, zoneOrigin, zoneSerial, sigOf, secExpired, SIG_LIFE } from '../engine/dns.js';
 import { plainStamp } from '../engine/ops.js';
+import { resolverOf, resolverEdns, resolverNeg, realSoa, BIND_EDNS } from '../engine/dnsneg.js';
+import { SIM_EPOCH } from '../engine/ops.js';
+import { digOpt, printOpt, printAuthority, printStats, digSize } from './dig-out.js';
 
 const TYPES = ['a', 'aaaa', 'soa', 'axfr', 'dnskey', 'ns', 'mx', 'ptr', 'txt', 'cname', 'any'];
 export const DNSX_HELP = [
@@ -55,7 +58,10 @@ export function dnsxCmd(app, dev, c, args, sudo, line, print, commit) {
   }
   const cd = flags.includes('+cd'), dnssec = flags.includes('+dnssec') || c === 'delv';
   const head = () => { print(''); print(`; <<>> DiG 9.18.28-0ubuntu0.24.04.1-Ubuntu <<>> ${args.join(' ')}`, 'dim'); print(';; global options: +cmd', 'dim'); };
-  const tail = (r) => { print(''); print(`;; Query time: ${r && r.auth ? 1 : 24} msec`, 'dim'); print(`;; SERVER: ${srvTxt || (r && r.serverIp != null ? fmtIp(r.serverIp) : '?')}#53(${srvTxt || (r && r.serverIp != null ? fmtIp(r.serverIp) : '?')}) (${type === 'axfr' ? 'TCP' : 'UDP'})`, 'dim'); };
+  // 最後的統計（ui/dig-out.js）：size 是整個回答的位元組數，AXFR 印 XFR size
+  const tail = (r, size, xfr = null) => printStats(print, st, dev, { ms: r && r.auth ? 1 : 24, server: srvTxt || (r && r.serverIp != null ? fmtIp(r.serverIp) : '?'), proto: type === 'axfr' ? 'TCP' : 'UDP', size, xfr });
+  // 伺服器回的 OPT：問的是公共 DNS 就照它，其他是 BIND
+  const ednsAt = (ip) => (resolverOf(ip) ? resolverEdns(resolverOf(ip)) : BIND_EDNS);
   const id = 10000 + (Math.floor((st.clock || 0) * 7 + name.length * 131) % 50000);
 
   if (type === 'axfr') {
@@ -70,28 +76,42 @@ export function dnsxCmd(app, dev, c, args, sudo, line, print, commit) {
     for (const x of r.records) print(`${x.name}.\t\t${x.ttl ?? 3600}\tIN\t${x.type}\t${x.type === 'MX' ? `${x.pref ?? 10} ${x.value}.` : x.type === 'A' || x.type === 'AAAA' ? x.value : x.value + '.'}`, 'ok');
     if (r.sig) print(`${o}.\t\t3600\tIN\tDNSKEY\t257 3 ${r.sig.alg} ${b64(r.sig.ksk)}`, 'ok');
     print(soaLine, 'ok');
-    tail({ auth: true, serverIp: server });
-    print(`;; XFR size: ${r.records.length + 2 + (r.sig ? 1 : 0)} records (messages 1, bytes ${180 + r.records.length * 48})`, 'dim');
+    // 整個區域放在一個訊息裡：SOA、記錄、（DNSKEY）、SOA，加上 OPT（xfrout.c：查詢有 EDNS 就加，BIND 帶 COOKIE）
+    const soaRec = { type: 'SOA', name: o, ttl: 3600, value: { mname: `ns1.${o}`, rname: `hostmaster.${o}`, serial: r.serial, ...r.soa } };
+    const xq = { name, ans: [soaRec, ...r.records.map((x) => ({ type: x.type, name: x.name, value: x.value, pref: x.pref, ttl: x.ttl ?? 3600 })), soaRec] };
+    tail({ auth: true, serverIp: server }, null, { records: r.records.length + 2 + (r.sig ? 1 : 0), messages: 1, bytes: digSize(xq, digOpt(st, dev, BIND_EDNS, { seed: name }), r.sig ? [o.length + 2 + 10 + 4 + 33] : []) });
     hint(`serial ${r.serial}：次要伺服器就是用 serial 判斷要不要重新拿 — 改了記錄沒有把 serial 加一，次要伺服器永遠是舊的`);
     return true;
   }
   if (type === 'soa' || type === 'dnskey') {
-    const r = dnsSoa(st, dev.id, name, server != null ? { server } : {});
+    let r = dnsSoa(st, dev.id, name, server != null ? { server } : {});
     app.showTrace(`${dev.name}> ${line}`, r.log || [], r.hops || [], r);
     head();
+    const so = r.dead ? null : digOpt(st, dev, ednsAt(r.serverIp), { seed: name });
+    // 公共 DNS 沒有關卡裡的這個區域：量過的真的區域照真的回它的 SOA；名稱存在（遊戲的網際網路查得到）但不是區域是 NODATA；都不是就 NXDOMAIN。後兩種 Authority 是量過的區域的 SOA
+    const ms = SIM_EPOCH + (st.clock || 0) * 1000, real = r.nx && type === 'soa' ? realSoa(name, ms) : null;
+    if (real) r = { ok: true, auth: false, origin: real.name, serial: real.value.serial, soa: real.value, real, serverIp: r.serverIp, log: r.log, hops: r.hops };
+    const nodata = r.nx && resolveName(st, dev.id, name, 0, { nocache: true, ...(server != null ? { server } : {}) }).ok;
+    const sns = r.nx ? [resolverNeg(resolverOf(r.serverIp), name, ms)].filter(Boolean) : [];
     if (!r.ok && r.dead) { print(`;; communications error to ${srvTxt || (r.serverIp != null ? fmtIp(r.serverIp) : '?')}#53: ${r.connRefused ? 'connection refused' : 'timed out'}`, 'bad'); hint(r.reason + (r.connRefused ? '（對方回了 ICMP Port Unreachable：馬上就知道那個埠沒有程式在聽，不用等到逾時）' : '')); return true; }
     print(';; Got answer:', 'dim');
-    print(`;; ->>HEADER<<- opcode: QUERY, status: ${r.ok ? 'NOERROR' : r.servfail ? 'SERVFAIL' : r.refused ? 'REFUSED' : 'NXDOMAIN'}, id: ${id}`, r.ok ? 'dim' : 'bad');
-    print(`;; flags: qr${r.ok && r.auth ? ' aa' : ''} rd${r.auth ? '' : ' ra'}; QUERY: 1, ANSWER: ${r.ok ? 1 : 0}, AUTHORITY: 0, ADDITIONAL: 1`, 'dim');
-    print(''); print(';; QUESTION SECTION:', 'dim'); print(`;${name}.\t\t\tIN\t${type.toUpperCase()}`, 'pre');
+    print(`;; ->>HEADER<<- opcode: QUERY, status: ${r.ok || nodata ? 'NOERROR' : r.servfail ? 'SERVFAIL' : r.refused ? 'REFUSED' : 'NXDOMAIN'}, id: ${id}`, r.ok || nodata ? 'dim' : 'bad');
+    const nAns = r.ok ? (type === 'soa' ? 1 : r.sig ? 2 : 0) : 0;
+    print(`;; flags: qr${r.ok && r.auth ? ' aa' : ''} rd${r.auth ? '' : ' ra'}; QUERY: 1, ANSWER: ${nAns}, AUTHORITY: ${sns.length}, ADDITIONAL: ${so ? 1 : 0}`, 'dim');
+    print(''); printOpt(print, so); print(';; QUESTION SECTION:', 'dim'); print(`;${name}.\t\t\tIN\t${type.toUpperCase()}`, 'pre');
     if (r.ok) {
       print(''); print(';; ANSWER SECTION:', 'dim');
-      if (type === 'soa') print(`${r.origin}.\t\t3600\tIN\tSOA\tns1.${r.origin}. hostmaster.${r.origin}. ${r.serial} ${r.soa.refresh} ${r.soa.retry} ${r.soa.expire} ${r.soa.minimum}`, 'ok');
+      if (type === 'soa') print(r.real ? `${r.origin}.\t\t${r.real.ttl}\tIN\tSOA\t${r.soa.mname}. ${r.soa.rname}. ${r.serial} ${r.soa.refresh} ${r.soa.retry} ${r.soa.expire} ${r.soa.minimum}`
+        : `${r.origin}.\t\t3600\tIN\tSOA\tns1.${r.origin}. hostmaster.${r.origin}. ${r.serial} ${r.soa.refresh} ${r.soa.retry} ${r.soa.expire} ${r.soa.minimum}`, 'ok');
       else if (r.sig) { print(`${r.origin}.\t\t3600\tIN\tDNSKEY\t257 3 ${r.sig.alg} ${b64(r.sig.ksk)} ; KSK; key id = ${r.sig.ksk}`, 'ok'); print(`${r.origin}.\t\t3600\tIN\tDNSKEY\t256 3 ${r.sig.alg} ${b64(r.sig.zsk)} ; ZSK; key id = ${r.sig.zsk}`, 'ok'); }
       else print('（這個區域沒有簽章：沒有 DNSKEY）', 'hint');
     }
-    tail(r);
-    if (!r.ok) hint(r.reason);
+    printAuthority(print, sns, '\t\t');
+    // 回答的位元組數：SOA 一筆，DNSKEY 是 KSK 與 ZSK 兩筆（旗標、協定、演算法 4 個位元組加上 33 個位元組的公鑰）
+    const sq = { name, ans: r.ok && type === 'soa' ? [r.real || { type: 'SOA', name: r.origin, ttl: 3600, value: { mname: `ns1.${r.origin}`, rname: `hostmaster.${r.origin}`, serial: r.serial, ...r.soa } }] : [], ns: sns };
+    tail(r, digSize(sq, so, r.ok && type === 'dnskey' && r.sig ? [2 + 10 + 4 + 33, 2 + 10 + 4 + 33] : []));
+    if (nodata) hint(`${name} 這個名稱存在，但不是一個區域（沒有自己的 SOA）：NOERROR、沒有答案（NODATA），Authority 是它所在的區域的 SOA`);
+    else if (!r.ok) hint(r.reason);
     else if (type === 'soa') hint(`SOA 的數字依序是 serial ${r.serial}、refresh ${r.soa.refresh}、retry ${r.soa.retry}、expire ${r.soa.expire}、minimum ${r.soa.minimum}（秒）。主要和次要伺服器的 serial 一樣，資料才是一樣的`);
     return true;
   }
@@ -122,15 +142,19 @@ export function dnsxCmd(app, dev, c, args, sudo, line, print, commit) {
   const ans = ok ? [{ t: six ? 'AAAA' : 'A', v: six ? fmtIp6(r.ip6) : fmtIp(r.ip) }] : [];
   print(';; Got answer:', 'dim');
   print(`;; ->>HEADER<<- opcode: QUERY, status: ${status}, id: ${id}`, ok ? 'dim' : 'bad');
-  print(`;; flags: qr${r.auth ? ' aa' : ''} rd${r.auth ? '' : ' ra'}${ad ? ' ad' : ''}${cd ? ' cd' : ''}; QUERY: 1, ANSWER: ${ans.length + (ok && dnssec && sig ? 1 : 0)}, AUTHORITY: 0, ADDITIONAL: 1`, 'dim');
-  if (!ok && r.ede) { print(''); print(';; OPT PSEUDOSECTION:', 'dim'); print(`; EDNS: version: 0, flags:${dnssec ? ' do' : ''}; udp: 1232`, 'dim'); print(`; EDE: ${r.ede} (${r.edeText})`, 'bad'); }
-  print(''); print(';; QUESTION SECTION:', 'dim'); print(`;${name}.\t\t\tIN\t${six ? 'AAAA' : 'A'}`, 'pre');
+  // 線路上的回答：AA、查不到的時候 Authority 的 SOA；OPT 照回答的伺服器（DO 照抄、驗證失敗的 EDE）
+  const w = r.wire || { name, ans: [] }, ns = w.ns || [], aa = r.wire ? !!w.aa : !!r.auth;
+  const o = digOpt(st, dev, r.edns, { seed: name, dnssec, ede: !ok && r.ede ? { code: r.ede, text: r.edeText } : null });
+  print(`;; flags: qr${aa ? ' aa' : ''} rd${aa ? '' : ' ra'}${ad ? ' ad' : ''}${cd ? ' cd' : ''}; QUERY: 1, ANSWER: ${ans.length + (ok && dnssec && sig ? 1 : 0)}, AUTHORITY: ${ns.length}, ADDITIONAL: ${o ? 1 : 0}`, 'dim');
+  print(''); printOpt(print, o); print(';; QUESTION SECTION:', 'dim'); print(`;${name}.\t\t\tIN\t${six ? 'AAAA' : 'A'}`, 'pre');
   if (ok) {
     print(''); print(';; ANSWER SECTION:', 'dim');
     for (const x of ans) print(`${name}.\t\t${r.ttl}\tIN\t${x.t}\t${x.v}`, 'ok');
     if (dnssec && sig) print(`${name}.\t\t${r.ttl}\tIN\tRRSIG\t${six ? 'AAAA' : 'A'} ${sig.alg} ${name.split('.').length} ${r.ttl} ${sigTime(st, dev, sig.until)} ${sigTime(st, dev, sig.until - SIG_LIFE)} ${sig.zsk} ${zoneOf(st, sec)}. ${b64(sig.zsk + name.length)}`, (st.clock || 0) > sig.until ? 'warn' : 'ok');
   }
-  tail(r);
+  printAuthority(print, ns, '\t\t');
+  // RRSIG 不在線路上的回答裡：名稱壓縮 2、固定 10、資料 18 + 簽署者的名稱（不壓縮）+ 33 個位元組的簽章
+  tail(r, digSize(w, o, ok && dnssec && sig ? [2 + 10 + 18 + zoneOf(st, sec).length + 2 + 33] : []));
   if (!ok) hint(r.dnssecWhy ? `${r.dnssecWhy}。加 +cd（不驗證）再查一次：答案拿得到的話，就是 DNSSEC 驗證失敗，不是名稱不存在` : r.reason);
   else if (dnssec && sig) hint(`RRSIG 的兩個時間是簽章的到期與生效 (${sigTime(st, dev, sig.until)} / ${sigTime(st, dev, sig.until - SIG_LIFE)})。${ad ? 'flags 有 ad：resolver 驗證過整條信任鏈' : sec.status === 'auth' ? '直接問權威伺服器不會有 ad：它只負責回答，驗證是 resolver 的事' : cd ? '+cd 叫 resolver 不要驗證' : '這個 resolver 不做 DNSSEC 驗證（沒有 ad）'}`);
   else if (dnssec) hint('沒有 RRSIG：這個區域沒有簽章');

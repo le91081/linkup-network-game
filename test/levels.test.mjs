@@ -21317,5 +21317,69 @@ console.log('\nWikipedia 的網頁與反查（第 66 階段 (k14)：engine/ops.j
     && ei.extensions[1].value === 'TLS Web Client Authentication, TLS Web Server Authentication' && leaf.checkIssued(e8),
   '中繼 E8（letsencrypt.org 的那一張）：ISRG Root X2 簽的、P-384、pathlen:0、EKU 用戶端在前；網站憑證的簽發者對得上它');
 }
+console.log('\ndig 的 OPT、AUTHORITY 與 MSG SIZE（第 66 階段 (k15)：engine/dnsneg.js、engine/sim/resolve.js、ui/dig-out.js、ui/term-dns.js）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { dnsMsgSize, resolverNeg, REAL_ZONES } = await import('../src/engine/dnsneg.js');
+  const { dnsPayload } = await import('../src/engine/pcap.js');
+  const { dnsxCmd } = await import('../src/ui/term-dns.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); if (L.solve) L.solve(s); settle(s); return s; };
+  const sh = (s, dev, line) => { const out = []; const [c, ...args] = line.split(/\s+/); dnsxCmd({ state: s, showTrace() {} }, s.devices[dev], c, args, false, line, (l) => out.push(l), () => settle(s)); return out; };
+  const A = (s, dev, n, o = {}) => sim.resolveName(s, dev, n, 0, { nocache: true, ...o });
+  const size = (r) => dnsMsgSize(r.wire || r.q, r.edns);
+  const s20 = lv('l20'), CF = parseIp('1.1.1.1'), HN = parseIp('168.95.1.1');
+  // ── Google（hq-pc 的 DNS 是 8.8.8.8）──
+  const g1 = A(s20, 'hq-pc', 'www.example.com'), g2 = A(s20, 'hq-pc', 'nosuch-k15.invalid'), g3 = A(s20, 'hq-pc', 'www.nosuch-k15.com'), g4 = A(s20, 'hq-pc', 'nosuch.example.com');
+  ok(g1.edns.udp === 512 && !g1.edns.cookie && size(g1) === 60 && g2.neg.name === '' && g2.neg.ttl === 86400 && g2.neg.value.mname === 'a.root-servers.net' && size(g2) === 122
+    && g3.neg.name === 'com' && g3.neg.ttl === 900 && g4.neg.name === 'example.com' && g4.neg.value.mname === 'elliott.ns.cloudflare.com' && g4.neg.ttl === 1800 && !g4.negAa,
+  'Google：OPT 的 udp 512、不回 COOKIE；NXDOMAIN 的 Authority 是名稱所在、量過的區域的 SOA（TLD 不存在是根，TTL 是 min(SOA 的 TTL, minimum)），不是 aa');
+  const fake = A(s20, 'hq-pc', 'nosuch.news.example');
+  ok(fake.neg.name === '' && Object.keys(REAL_ZONES).length > 40, '遊戲裡虛構的 .example 網域沒有自己的區域：真的 .example 這個 TLD 不存在，是根的 SOA');
+  const p1 = sim.dnsQuery(s20, 'hq-pc', '1.1.168.192.in-addr.arpa', 'PTR'), p2 = sim.dnsQuery(s20, 'hq-pc', '18.113.0.203.in-addr.arpa', 'PTR'), p3 = sim.dnsQuery(s20, 'hq-pc', '8.8.8.8.in-addr.arpa', 'PTR');
+  ok(!p1.neg && size(p1) === 53 && p2.neg.name === '203.in-addr.arpa' && p2.neg.value.rname === 'read-txt-record-of-zone-first-dns-admin.apnic.net' && size(p2) === 142 && p3.ok && size(p3) === 73,
+    '反查：私有位址 Google 不帶 SOA（53 個位元組，跟真的一樣）、文件用的 203.0.113.0/24 帶 APNIC 的 203.in-addr.arpa（142）、8.8.8.8 的 dns.google 是 73');
+  // ── Cloudflare 與 HiNet ──
+  const c1 = A(s20, 'hq-pc', 'www.example.com', { server: CF }), c2 = sim.dnsQuery(s20, 'hq-pc', '18.113.0.203.in-addr.arpa', 'PTR', 0, CF);
+  const h1 = A(s20, 'hq-pc', 'nosuch-k15.invalid', { server: HN }), h2 = sim.dnsQuery(s20, 'hq-pc', '1.1.168.192.in-addr.arpa', 'PTR', 0, HN);
+  ok(c1.edns.udp === 1232 && !c1.edns.cookie && !c2.neg && h1.edns.udp === 1232 && h1.edns.cookie && h1.neg.ttl === 3600 && h2.neg.name === '168.192.in-addr.arpa' && h2.neg.value.mname === 'localhost' && h2.neg.value.rname === '' && h2.neg.ttl === 86400,
+    'Cloudflare：1232、文件用位址的反查也不帶 SOA；HiNet：1232 + COOKIE、否定回答最多快取 3600 秒、私有位址的反查是它的空區域（localhost. .）');
+  // ── 跟真的量到的位元組數比：名稱壓縮（SOA 的 mname / rname 也壓）──
+  const soa = (n) => resolverNeg('google', n, Date.UTC(2026, 0, 5, 1));
+  ok(dnsMsgSize({ name: 'nosuch-k15-test.example.com', ns: [soa('nosuch-k15-test.example.com')] }, { udp: 512 }) === 118
+    && dnsMsgSize({ name: 'nosuch-k15-test.invalid', ns: [soa('nosuch-k15-test.invalid')] }, { udp: 512 }) === 127
+    && dnsMsgSize({ name: 'www.example.com', ans: [{ type: 'A', name: 'www.example.com', value: '104.20.23.154' }, { type: 'A', name: 'www.example.com', value: '172.66.147.243' }] }, { udp: 1232, cookie: true }) === 104,
+  '訊息大小跟 2026-12-23 真的問到的一樣：Google 的 NXDOMAIN 118、127，HiNet 帶 COOKIE 的兩筆 A 是 104');
+  // ── 家用路由器的 dnsmasq：轉送的照上游（HiNet），自己快取的是 4096 ──
+  const s04 = lv('l04'), d1 = A(s04, 'pc-1', 'www.example.com'), d2 = A(s04, 'pc-1', 'www.example.com'), d3 = A(s04, 'pc-1', 'nosuch.invalid');
+  ok(d1.edns.udp === 1232 && d1.edns.cookie && d2.edns.udp === 4096 && !d2.edns.cookie && d3.neg.ttl === 3600 && d3.edns.cookie,
+    'dnsmasq：轉送的回答照上游的 OPT（HiNet 的 COOKIE 也照轉），快取裡有的自己回答：udp 4096、沒有 COOKIE；否定回答也是上游的');
+  // ── 關卡的 BIND ──
+  const s178 = lv('l178'), b1 = A(s178, 'pc-1', 'nosuch.invalid'), b2 = sim.dnsQuery(s178, 'pc-1', '1.1.168.192.in-addr.arpa', 'PTR'), b3 = sim.dnsQuery(s178, 'pc-1', '5.0.0.224.in-addr.arpa', 'PTR');
+  ok(b1.edns.udp === 1232 && b1.edns.cookie && b1.neg.name === '' && b1.neg.ttl === 10800 && b2.negAa && b2.neg.name === '168.192.IN-ADDR.ARPA' && b2.neg.value.mname === '168.192.IN-ADDR.ARPA' && b2.neg.value.serial === 0 && b2.neg.ttl === 86400
+    && b2.q.aa && b2.q.ns.length === 1 && b3.ok && b3.records[0].value === 'ospf-all.mcast.net',
+  'BIND（轉送器）：1232 + COOKIE；轉送來的否定回答最多快取 10800 秒（max-ncache-ttl）；私有位址的反查由內建的空區域回答（aa、名稱是大寫的 IN-ADDR.ARPA），224.0.0.5 照樣轉送');
+  const s211 = lv('l211'), z1 = A(s211, 'adm', 'nosuch.corp.example', { server: parseIp('198.51.100.53') }), z2 = A(s211, 'adm', 'nosuch.corp.example');
+  ok(z1.negAa && z1.wire.aa && z1.neg.name === 'corp.example' && z1.neg.ttl === 300 && !z2.negAa && !z2.wire.aa && z2.neg.name === 'corp.example',
+    '權威伺服器自己的區域：aa、SOA 的 TTL 是 minimum；公共 DNS 轉述同一個否定回答不是 aa');
+  // ── 擷取裡的回答也帶 SOA ──
+  const pkt = dnsPayload({ dns: g2.wire, reply: true, sport: 40000, dport: 53 });
+  ok(pkt.length === 122 - 11 && pkt[8] === 0 && pkt[9] === 1, '線路上的 NXDOMAIN（engine/pcap.js 組的位元組）也有 Authority 的 SOA（擷取裡還沒有 OPT：見 PLAN）');
+  // ── dig 印出來的樣子 ──
+  const o1 = sh(s211, 'adm', 'dig @198.51.100.53 nosuch.corp.example');
+  const at = (re) => o1.findIndex((l) => re.test(l));
+  ok(o1[at(/^;; flags:/)] === ';; flags: qr aa rd; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1' && o1[at(/^;; flags:/) + 1] === '' && o1[at(/^;; OPT PSEUDOSECTION:$/) + 1] === '; EDNS: version: 0, flags:; udp: 1232'
+    && /^; COOKIE: [0-9a-f]{16}01000000[0-9a-f]{8}[0-9a-f]{16} \(good\)$/.test(o1[at(/^; COOKIE/)]) && o1[at(/^; COOKIE/) + 1] === ';; QUESTION SECTION:'
+    && o1[at(/^;; AUTHORITY SECTION:$/) + 1] === 'corp.example.\t\t300\tIN\tSOA\tns1.corp.example. hostmaster.corp.example. 2026120201 3600 600 604800 300'
+    && o1[at(/^;; WHEN:/)] === ';; WHEN: Mon Jan 05 09:00:00 CST 2026' && o1[at(/^;; MSG SIZE/)] === ';; MSG SIZE  rcvd: 127' && o1[at(/^;; MSG SIZE/) + 1] === '',
+  'dig 9.18：標頭後空一行印 OPT PSEUDOSECTION（EDNS、COOKIE 的用戶端 8 + 伺服器 16 個位元組、(good)），不空行就接 QUESTION；AUTHORITY 的 SOA；WHEN 是 %d（Jan 05）；最後 MSG SIZE 再空一行');
+  const o2 = sh(s20, 'hq-pc', 'dig @8.8.8.8 nosuch.invalid'), o3 = sh(s20, 'hq-pc', 'dig @1.1.1.1 example.com soa'), o4 = sh(s20, 'hq-pc', 'dig @8.8.8.8 www.example.com soa');
+  ok(o2.includes('.\t\t86400\tIN\tSOA\ta.root-servers.net. nstld.verisign-grs.com. 2026010301 1800 900 604800 86400') && !o2.some((l) => /COOKIE/.test(l)) && o2.includes('; EDNS: version: 0, flags:; udp: 512')
+    && o3.some((l) => /status: NOERROR/.test(l)) && o3.includes('example.com.\t\t1800\tIN\tSOA\telliott.ns.cloudflare.com. dns.cloudflare.com. 2422151317 10000 2400 604800 1800')
+    && o4.some((l) => /status: NOERROR/.test(l)) && o4.some((l) => /ANSWER: 0, AUTHORITY: 1/.test(l)),
+  '根的 SOA 印成「.」、Google 沒有 COOKIE；dig soa 問公共 DNS：量過的區域回它的 SOA（原本是 NXDOMAIN），名稱存在但不是區域是 NODATA');
+  const ax = sh(s211, 'ns2', 'dig axfr corp.example @203.0.113.53');
+  ok(ax.some((l) => /^;; XFR size: \d+ records \(messages 1, bytes \d+\)$/.test(l)) && ax.some((l) => /^;; WHEN: Mon Jan 05 /.test(l)) && !ax.some((l) => /MSG SIZE/.test(l)), 'AXFR：印 XFR size（位元組照整個區域的訊息算，加上 OPT），不印 MSG SIZE');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
