@@ -1933,11 +1933,36 @@ export function buildTerminal(ctx, body) {
     const prof = (i) => (i.nm ||= { method: i.mode === 'dhcp' ? 'auto' : 'manual', addresses: i.ip && i.mask ? `${i.ip}/${maskLen(i.mask)}` : '', gateway: i.gateway || '', dns: i.dns || '' });
     const [obj = '', verb = '', ...rest] = argv;
     const isObj = (x, full) => x && full.startsWith(x);
+    // 每張網卡在 nmcli 眼裡的樣子：狀態、有沒有連線 (active connection)
+    const nmDev = (i) => {
+      const nv = i.rt.link ? nmView(st, d, i) : null;
+      const state = !i.rt.link ? 'unavailable' : nv ? nv.text : i.rt.ip != null && i.rt.src !== 'apipa' ? 'connected' : 'connecting (getting IP configuration)';
+      return { i, nv, state, code: { unavailable: 20, disconnected: 30, connected: 100 }[state] ?? 70, ac: !!i.rt.link && (!nv || nv.active) };
+    };
+    // nmcli 1.46 的 nmc_get_devices_sorted（devices.c 的 compare_devices 與 connections.c 的 nmc_active_connection_cmp）：
+    // 先比連線 —— 沒有連線的排最後；有的照連線的狀態：自己啟用的 activated 9 > activating 8 > 外部的（lo）activated 4；
+    // 一樣的再比持有 IPv4 預設路由的、IPv6 預設路由的、位址多的。再比裝置的狀態（數字大的在前）、類型的字、介面名稱
+    const nmSorted = () => {
+      const xs = nics.map(nmDev), metric = (x) => (x.i.bind.t === 'wlan' ? 600 : 100);
+      const best = (ok) => xs.filter(ok).sort((a, b) => metric(a) - metric(b))[0];
+      const d4 = best((x) => x.ac && x.state === 'connected' && x.i.rt.ip != null && x.i.rt.src !== 'apipa' && x.i.rt.gw != null);
+      const d6 = best((x) => x.ac && x.state === 'connected' && x.i.rt.v6 && x.i.rt.v6.gw != null);
+      for (const x of xs) {
+        const v6 = x.i.rt.v6;
+        x.type = x.i.bind.t === 'wlan' ? 'wifi' : 'ethernet'; x.name = x.i.id;
+        x.ord = !x.ac ? -10 : x.state === 'connected' ? 9 : 8;
+        x.def4 = x === d4; x.def6 = x === d6;
+        x.addrs = (x.i.rt.ip != null && x.i.rt.src !== 'apipa' ? 1 : 0) + (v6 && v6.ll != null ? addrs6(v6).length + 1 : 0);
+      }
+      xs.push({ lo: true, name: 'lo', type: 'loopback', state: 'connected (externally)', code: 100, ac: true, ord: 4, def4: false, def6: false, addrs: 2 });
+      const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+      return xs.sort((a, b) => b.ord - a.ord || (a.ord === -10 ? 0 : (b.def4 - a.def4) || (b.def6 - a.def6) || (b.addrs - a.addrs)) || b.code - a.code || cmpStr(a.type, b.type) || cmpStr(a.name, b.name));
+    };
     if (isObj(obj, 'device') && verb && isObj(verb, 'show')) {
       const one = rest[0] && conOf(rest[0]);
       if (rest[0] && !one) { print(`Error: Device '${rest[0]}' not found.`, 'bad'); return; }
       const kv = (k, v) => print(`${(k + ':').padEnd(40)}${v}`, 'pre');
-      (one ? [one] : nics).forEach((i, n) => {
+      (one ? [one] : nmSorted().filter((x) => !x.lo).map((x) => x.i)).forEach((i, n) => {
         const rt = i.rt || {}, v6 = rt.v6 && rt.v6.ll != null ? rt.v6 : null, up = !!rt.link, nv = up ? nmView(st, d, i) : null;
         if (n) print('');
         kv('GENERAL.DEVICE', i.id);
@@ -1970,15 +1995,10 @@ export function buildTerminal(ctx, body) {
       return;
     }
     if (isObj(obj, 'device')) {
-      const rows = nics.map((i) => {
-        const nv = i.rt.link ? nmView(st, d, i) : null;
-        const state = !i.rt.link ? 'unavailable' : nv ? nv.text : i.rt.ip != null && i.rt.src !== 'apipa' ? 'connected' : 'connecting (getting IP configuration)';
-        return [i.id, i.bind.t === 'wlan' ? 'wifi' : 'ethernet', state, i.rt.link && (!nv || nv.active) ? i.id : '--'];
-      });
-      rows.push(['lo', 'loopback', 'connected (externally)', 'lo']);
+      const sorted = nmSorted(), rows = sorted.map((x) => [x.name, x.type, x.state, x.ac ? x.name : '--']);
       const all = [['DEVICE', 'TYPE', 'STATE', 'CONNECTION'], ...rows], w = [0, 1, 2].map((k) => Math.max(...all.map((r) => r[k].length)) + 2);
       for (const r of all) print(r.slice(0, 3).map((x, k) => x.padEnd(w[k])).join('') + r[3], 'pre');
-      for (const i of nics) { const nv = i.rt.link ? nmView(st, d, i) : null; if (nv) nmTell(i, nv); }
+      for (const x of sorted) if (x.nv) nmTell(x.i, x.nv);
       return;
     }
     if (!isObj(obj, 'connection')) { print('用法：nmcli device status | nmcli device show [介面] | nmcli connection show [名稱] | sudo nmcli connection modify <名稱> ipv4.method manual ipv4.addresses <IP/長度> ipv4.gateway <閘道> ipv4.dns <DNS> | sudo nmcli connection up <名稱>', 'warn'); return; }
