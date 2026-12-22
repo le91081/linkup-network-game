@@ -8,8 +8,10 @@
 import { transact, ifaceMac, macOf } from './sim.js';
 import { counters } from './wire.js';
 import { linkInfo, portSpeed } from './model.js';
-import { parseIp, parseCidr, netOf, fmtIp } from './ip.js';
-import { uptimeOf, longIf } from './ops.js';
+import { parseIp, parseCidr, netOf, fmtIp, parseMask, maskOf } from './ip.js';
+import { isNexus } from './mtu.js';
+import { uptimeOf, longIf, vtyRows, ntpServers } from './ops.js';
+import { mgmtSpec } from './mgmtsrc.js';
 import { isIos } from './ios.js';
 import { versionOf } from './disc.js';
 
@@ -206,6 +208,63 @@ export function mibRows(state, d) {
   col(IFX, 'IF-MIB', 10, 'ifHCOutOctets', 'Counter64', (p, x) => x.out);
   col(IFX, 'IF-MIB', 15, 'ifHighSpeed', 'Gauge32', (p, x) => x.speed || portSpeed(d, p));
   col(IFX, 'IF-MIB', 18, 'ifAlias', 'STRING', (p) => (descHost(d, p.id) || {}).desc || '', (p, t, v) => { const o = descHost(d, p.id); if (t !== 's') return 'wrongType'; if (!o) return 'inconsistentValue'; if (v) o.desc = v; else delete o.desc; return null; });
+  // IP-MIB 的 ipAddrTable（RFC 1213）：在 ifTable 裡的介面（綁在實體埠上的）有 IPv4 位址的，索引是位址。管理上關掉的介面位址還在（設定的那個）。
+  // ipAdEntBcastAddr 都是 1；ipAdEntReasmMaxSize：IOS / IOS XE 是 18024（Catalyst 9300 的 snmpwalk），FortiOS 是 65535（Fortinet 的文件）。
+  // NX-OS 只列預設 VRF 的（mgmt0 在 management VRF 裡，代理沒有列）
+  const nx = isNexus(d), reasm = d.kind === 'firewall' ? 65535 : 18024, IPA = '1.3.6.1.2.1.4.20.1';
+  const v4 = (i) => {
+    if (i.rt && i.rt.ip != null) return { ip: i.rt.ip >>> 0, bits: i.rt.bits };
+    if (i.shut && i.mode === 'static') { const ip = parseIp(i.ip), bits = parseMask(i.mask); if (ip != null && bits != null) return { ip: ip >>> 0, bits }; }
+    return null;
+  };
+  d.ports.forEach((p, k) => {
+    for (const i of d.ifaces.filter((x) => x.bind && x.bind.t === 'port' && x.bind.port === p.id)) {
+      const a = v4(i);
+      if (!a || (nx && i.vrf && i.vrf !== 'default')) continue;
+      const ip = fmtIp(a.ip);
+      add(`${IPA}.1.${ip}`, `IP-MIB::ipAdEntAddr.${ip}`, 'IpAddress', ip);
+      add(`${IPA}.2.${ip}`, `IP-MIB::ipAdEntIfIndex.${ip}`, 'INTEGER', String(k + 1));
+      add(`${IPA}.3.${ip}`, `IP-MIB::ipAdEntNetMask.${ip}`, 'IpAddress', fmtIp(maskOf(a.bits) >>> 0));
+      add(`${IPA}.4.${ip}`, `IP-MIB::ipAdEntBcastAddr.${ip}`, 'INTEGER', '1');
+      add(`${IPA}.5.${ip}`, `IP-MIB::ipAdEntReasmMaxSize.${ip}`, 'INTEGER', String(reasm));
+    }
+  });
+  // TCP-MIB 的 tcpConnTable 與 UDP-MIB 的 udpTable（RFC 1213 的舊表，只有 IPv4）：IOS / IOS XE 才有（NX-OS 與 FortiOS 列什麼沒有查到）。
+  // 照 Catalyst 9300（IOS XE 16.6.2）的 snmpwalk：tcpConnTable 沒有在聽的埠（listen），只有建立好的連線（遊戲裡是 vty 的 SSH / Telnet）；
+  // udpTable 的本機位址是設備自己的位址、不是 0.0.0.0（那台只有一個位址；多個位址的時候用哪個沒有查到，遊戲用第一個有位址的介面）。
+  // 代理開著就有 161、162，有 NTP 的設定有 123，RADIUS 用戶端的來源埠 1645 / 1646，logging host 一個暫時的埠（49152 以上），其他照遊戲裡開著的服務
+  if (isIos(d) && !nx) {
+    const TC = '1.3.6.1.2.1.6.13.1', UT = '1.3.6.1.2.1.7.5.1';
+    for (const v of vtyRows(state, d)) {
+      const c = v.tcp;
+      if (!c || typeof c.src !== 'number' || typeof c.dst !== 'number') continue;
+      const l = fmtIp(c.src >>> 0), r = fmtIp(c.dst >>> 0), k = `${l}.${c.sport}.${r}.${c.dport}`;
+      add(`${TC}.1.${k}`, `TCP-MIB::tcpConnState.${k}`, 'INTEGER', 'established(5)');
+      add(`${TC}.2.${k}`, `TCP-MIB::tcpConnLocalAddress.${k}`, 'IpAddress', l);
+      add(`${TC}.3.${k}`, `TCP-MIB::tcpConnLocalPort.${k}`, 'INTEGER', String(c.sport));
+      add(`${TC}.4.${k}`, `TCP-MIB::tcpConnRemAddress.${k}`, 'IpAddress', r);
+      add(`${TC}.5.${k}`, `TCP-MIB::tcpConnRemPort.${k}`, 'INTEGER', String(c.dport));
+    }
+    const own = d.ifaces.find((i) => i.rt && i.rt.ip != null);
+    if (own) {
+      const m = d.mgmt || {}, L = own.rt.ip >>> 0, socks = new Map();
+      const sock = (a, p) => socks.set(`${fmtIp(a >>> 0)}.${p}`, [fmtIp(a >>> 0), p]);
+      sock(L, 161); sock(L, 162);
+      if (ntpServers(d).length || +m.ntpMaster > 0) sock(L, 123);
+      if (d.dhcpScopes) sock(L, 67);
+      if (d.radius && d.radius.ip) { sock(L, 1645); sock(L, 1646); }
+      if (d.radiusServer) { sock(L, 1812); sock(L, 1813); }
+      if (d.vpns && (d.vpns.length || d.ifaces.some((x) => x.tun && x.tun.prot))) { sock(L, 500); sock(L, 4500); }
+      if (m.syslog && parseIp(m.syslog) != null) {
+        const s = mgmtSpec(d, 'syslog').srcIp, h = [...`${d.id}/syslog/${m.syslog}`].reduce((a, ch) => Math.imul(a ^ ch.charCodeAt(0), 16777619) >>> 0, 2166136261);
+        sock(s != null ? s : L, 49152 + (h % 16384));
+      }
+      for (const [k, [ip, p]] of socks) {
+        add(`${UT}.1.${k}`, `UDP-MIB::udpLocalAddress.${k}`, 'IpAddress', ip);
+        add(`${UT}.2.${k}`, `UDP-MIB::udpLocalPort.${k}`, 'INTEGER', String(p));
+      }
+    }
+  }
   return rows.sort((a, b) => cmpOid(a.oid, b.oid));
 }
 
@@ -216,6 +275,11 @@ const NAMES = {
   ifIndex: IFT + '.1', ifDescr: IFT + '.2', ifType: IFT + '.3', ifMtu: IFT + '.4', ifSpeed: IFT + '.5', ifPhysAddress: IFT + '.6', ifAdminStatus: IFT + '.7', ifOperStatus: IFT + '.8',
   ifInOctets: IFT + '.10', ifInErrors: IFT + '.14', ifOutOctets: IFT + '.16', ifOutErrors: IFT + '.20',
   ifName: IFX + '.1', ifHCInOctets: IFX + '.6', ifHCOutOctets: IFX + '.10', ifHighSpeed: IFX + '.15', ifAlias: IFX + '.18',
+  ip: '1.3.6.1.2.1.4', ipAddrTable: '1.3.6.1.2.1.4.20', ipAddrEntry: '1.3.6.1.2.1.4.20.1', ipAdEntAddr: '1.3.6.1.2.1.4.20.1.1', ipAdEntIfIndex: '1.3.6.1.2.1.4.20.1.2',
+  ipAdEntNetMask: '1.3.6.1.2.1.4.20.1.3', ipAdEntBcastAddr: '1.3.6.1.2.1.4.20.1.4', ipAdEntReasmMaxSize: '1.3.6.1.2.1.4.20.1.5',
+  tcp: '1.3.6.1.2.1.6', tcpConnTable: '1.3.6.1.2.1.6.13', tcpConnEntry: '1.3.6.1.2.1.6.13.1', tcpConnState: '1.3.6.1.2.1.6.13.1.1', tcpConnLocalAddress: '1.3.6.1.2.1.6.13.1.2',
+  tcpConnLocalPort: '1.3.6.1.2.1.6.13.1.3', tcpConnRemAddress: '1.3.6.1.2.1.6.13.1.4', tcpConnRemPort: '1.3.6.1.2.1.6.13.1.5',
+  udp: '1.3.6.1.2.1.7', udpTable: '1.3.6.1.2.1.7.5', udpEntry: '1.3.6.1.2.1.7.5.1', udpLocalAddress: '1.3.6.1.2.1.7.5.1.1', udpLocalPort: '1.3.6.1.2.1.7.5.1.2',
 };
 /** 使用者打的 OID（名稱或數字）→ 數字的 OID；認不得回傳 null */
 export function oidOf(text) {
@@ -228,11 +292,11 @@ export function oidOf(text) {
 const nameOf = (oid) => {
   let best = null;
   for (const [n, o] of Object.entries(NAMES)) if ((oid === o || oid.startsWith(o + '.')) && (!best || o.length > best[1].length)) best = [n, o];
-  if (!best || ['system', 'interfaces', 'ifTable', 'ifEntry', 'ifXTable', 'ifXEntry', 'mib-2'].includes(best[0])) {
+  if (!best || ['system', 'interfaces', 'ifTable', 'ifEntry', 'ifXTable', 'ifXEntry', 'mib-2', 'ip', 'ipAddrTable', 'ipAddrEntry', 'tcp', 'tcpConnTable', 'tcpConnEntry', 'udp', 'udpTable', 'udpEntry'].includes(best[0])) {
     for (const [root, name] of [['1.3.6.1.2.1', 'SNMPv2-SMI::mib-2'], ['1.3.6.1.4.1', 'SNMPv2-SMI::enterprises'], ['1', 'iso']]) if (oid === root || oid.startsWith(root + '.')) return name + oid.slice(root.length);
     return '.' + oid;
   }
-  return `${best[0].startsWith('sys') ? 'SNMPv2-MIB' : 'IF-MIB'}::${best[0]}${oid.slice(best[1].length)}`;
+  return `${best[0].startsWith('sys') ? 'SNMPv2-MIB' : best[0].startsWith('ipAd') ? 'IP-MIB' : best[0].startsWith('tcp') ? 'TCP-MIB' : best[0].startsWith('udp') ? 'UDP-MIB' : 'IF-MIB'}::${best[0]}${oid.slice(best[1].length)}`;
 };
 
 /**

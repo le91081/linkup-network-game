@@ -350,6 +350,7 @@ function rowVal(r) {
   const num = () => { const m = String(r.val).match(/\((\d+)\)|-?\d+/); return m ? +(m[1] ?? m[0]) : 0; };
   switch (r.type) {
     case 'STRING': return /ifPhysAddress/.test(r.name) ? ber(4, String(r.val).split(':').filter(Boolean).map((x) => C(parseInt(x, 16) & 255)).join('')) : ber(4, u8(r.val));
+    case 'IpAddress': return ber(0x40, String(r.val).split('.').map((x) => C(+x & 255)).join(''));
     case 'OID': return oidEnc(String(r.val).replace(/^SNMPv2-SMI::enterprises\./, '1.3.6.1.4.1.'));
     case 'Timeticks': return berUint(0x43, num());
     case 'Counter32': return berUint(0x41, num());
@@ -450,18 +451,39 @@ function nbDecode(s) {
  * Samba 的 nmbd 回 Node Status（process_node_status_request）：自己的名稱放最前面（status_compare），其他照名稱排；
  * 每個名稱 15 個字元補空白、1 個位元組的類型、2 個位元組的旗標（B 節點、ACTIVE；群組名稱多一個 G）。後面的統計資料都是 0（Samba 沒有 MAC）
  */
-function nmbdStatus(d, q) {
+function nmbdStatus(d, q, src) {
   if (q.length < 50) return { silent: 'nmbd：封包太短，不是 NetBIOS 名稱服務的要求' };
   const flags = u16(q, 2);
   if (flags & 0x8000 || (flags >> 11) & 15 || u16(q, 4) !== 1 || q.charCodeAt(12) !== 32) return { silent: 'nmbd：不是名稱查詢，不回' };
   const qtype = u16(q, 46), name = nbDecode(q.slice(13, 45));
   const nb = hostOf(d).split('.')[0].toUpperCase().slice(0, 15), wg = 'WORKGROUP';
-  if (qtype !== 0x21) return { silent: 'nmbd：nmap 問的不是 Node Status' };
+  if (qtype === 0x20) return nmbdQuery(src, d, q, flags, q.slice(12, 46), nb, wg);
+  if (qtype !== 0x21) return { silent: 'nmbd：問的不是名稱查詢（NB）或 Node Status，不回' };
   if (name[0] !== '*' && name.slice(0, 15).trim() !== nb) return { silent: `nmbd：問的名稱「${name.slice(0, 15).trim()}」不是這台的，不回` };
   const ent = (n, t, grp) => n.padEnd(15, ' ') + C(t) + (grp ? '\x84\0' : '\x04\0');
   const names = [ent(nb, 0x00), ent(nb, 0x03), ent(nb, 0x20), ent('\x01\x02__MSBROWSE__\x02', 0x01, true), ent(wg, 0x00, true), ent(wg, 0x1d), ent(wg, 0x1e, true)];
   const rdata = C(names.length) + names.join('') + Z(46);
   return { d: q.slice(0, 2) + '\x84\0' + '\0\0\0\x01\0\0\0\0' + q.slice(12, 46) + '\0\x21\0\x01' + Z(4) + be16(rdata.length) + rdata };
+}
+/**
+ * Samba 的 nmbd 回 NB 的名稱查詢（nmbd_incomingrequests.c 的 process_name_query_request；不是 WINS 伺服器）：單播的查詢查 unicast_subnet，
+ * 那裡有自己的名稱 <00>、<03>、<20>（unique）與工作群組 <00>、<1e>（group），永久的（insert_permanent_name_into_unicast），每個廣播子網路一個 IP
+ * （照子網路的順序：介面的順序，docker0 這種橋接也算；lo 不算）。回答之前 sort_query_replies 把跟查詢者的位址開頭相同的位元多的排前面（qsort，一樣多的照原來的順序）。找到：TTL 是 max ttl（259200 秒），RDATA 每個 IP 6 個位元組（nb_flags & 0xE0：B 節點的 unique 是 00 00、group 是 80 00）。
+ * reply_netbios_packet：交易代號照抄、QR、AA、RD、RA 都設（RD、RA 不看要求）、QDCOUNT 0、ANCOUNT 1，答案的名稱照抄問題的。
+ * 找不到：RD 設著（nmap 的 dns.query 都設）不回；RD 沒設回 NAM_ERR（rcode 3、RR 的種類是 NULL、TTL 0、沒有資料）
+ */
+function nmbdQuery(src, d, q, flags, qname, nb, wg) {
+  const name = nbDecode(qname.slice(1, 33)), base = name.slice(0, 15).replace(/ +$/, ''), sfx = name.charCodeAt(15);
+  const mine = [[nb, 0x00, 0], [nb, 0x03, 0], [nb, 0x20, 0], [wg, 0x00, 0x80], [wg, 0x1e, 0x80]].find(([n, t]) => n === base && t === sfx);
+  const end = 13 + 32 + 1, hdr = (rc) => q.slice(0, 2) + be16(0x8580 | rc) + '\0\0\0\x01\0\0\0\0';
+  if (!mine) {
+    if (flags & 0x0100) return { silent: `nmbd：問的名稱「${base}<${sfx.toString(16).padStart(2, '0')}>」不是這台的，RD 設著就不回（不是 WINS 伺服器）` };
+    return { d: hdr(3) + q.slice(12, end) + '\0\x0a\0\x01' + Z(4) + '\0\0' };
+  }
+  const same = (ip) => { const x = (ip ^ src) >>> 0; return x ? Math.clz32(x) : 32; }; // matching_len_bits
+  const ips = [...(d.ifaces || []).filter((i) => i.rt && i.rt.ip != null).map((i) => i.rt.ip >>> 0), ...(d.docker ? [0xac110001] : [])].sort((a, b) => same(b) - same(a));
+  const rdata = ips.map((ip) => C(mine[2]) + '\0' + be32(ip)).join('');
+  return { d: hdr(0) + q.slice(12, end) + '\0\x20\0\x01' + be32(259200) + be16(rdata.length) + rdata };
 }
 /** ONC RPC 的程式（rpcbind、rpc.mountd、rpc.statd、lockd）收到 UDP 的呼叫：見 engine/oncrpc.js */
 const RPC_COMM = { rpcbind: 'rpcbind', mountd: 'rpc.mountd', statd: 'rpc.statd', notify: 'rpc.statd', lockd: 'lockd' };
@@ -770,7 +792,7 @@ export function udpServe(state, devId, dst, port, data, env = {}) {
     case 'intftpd': return { key: 'in.tftpd', ...tftpdHpa(d, data, e) };
     case 'nmbd':
       if (port === 138) return { key: 'nmbd', silent: 'nmbd 的 138 埠是 NetBIOS 資料包服務（瀏覽清單的公告）：收到的不是給它的資料包，丟掉 —— 名稱查詢要送 137' };
-      return { key: 'nmbd', ...nmbdStatus(d, data) };
+      return { key: 'nmbd', ...nmbdStatus(d, data, src) };
     case 'asterisk':
       if (port === 5060) return out('asterisk', pjsipOptions(data, srcS, e.sport, VERS.asterisk, { ms: deviceTime(state, d).ms, host: d.id }), 'Asterisk 收到的不是 SIP 的要求（或是 ACK，不用回），丟掉');
       return { key: 'asterisk', silent: 'Asterisk 的 RTP 埠：沒有在通話中，收到的封包丟掉' };

@@ -737,8 +737,22 @@ function ntlmInfo(d) {
   if (flags & 0x02000000 && d.length >= 56) { r.os_major_version = d.charCodeAt(48); r.os_minor_version = d.charCodeAt(49); r.os_build = u16(50); }
   return r;
 }
-/** http-ntlm-info 送的 NEGOTIATE（smbauth.get_security_blob，旗標 Unicode、OEM、Request Target、NTLM、Always Sign、NTLM2 Key、128、56） */
-const NTLM_NEGOTIATE = btoa('NTLMSSP\0' + String.fromCharCode(1, 0, 0, 0, 0x07, 0x82, 0x08, 0xa0) + '\0'.repeat(16));
+/** smbauth.get_security_blob 只帶旗標的 NEGOTIATE（Unicode、OEM、Request Target、NTLM、Always Sign、NTLM2 Key、128、56；網域與工作站是空的） */
+const NTLM_NEG_RAW = 'NTLMSSP\0' + String.fromCharCode(1, 0, 0, 0, 0x07, 0x82, 0x08, 0xa0) + '\0'.repeat(16);
+/** http-ntlm-info、smtp-ntlm-info 送的（base64） */
+const NTLM_NEGOTIATE = btoa(NTLM_NEG_RAW);
+/** smtp-、telnet-、rdp-ntlm-info 的輸出：CHALLENGE 裡的名稱（空的不印）與版本 */
+function ntlmTable(d) {
+  const out = new Map();
+  if (d.target_realm != null) out.set('Target_Name', d.target_realm);
+  if (d.netbios_domain_name) out.set('NetBIOS_Domain_Name', d.netbios_domain_name);
+  if (d.netbios_computer_name) out.set('NetBIOS_Computer_Name', d.netbios_computer_name);
+  if (d.dns_domain_name) out.set('DNS_Domain_Name', d.dns_domain_name);
+  if (d.fqdn) out.set('DNS_Computer_Name', d.fqdn);
+  if (d.dns_forest_name) out.set('DNS_Tree_Name', d.dns_forest_name);
+  if (d.os_major_version != null) out.set('Product_Version', `${d.os_major_version}.${d.os_minor_version}.${d.os_build}`);
+  return out;
+}
 /** hadoop 那幾個腳本：-d 印「HTTP GET 主機:埠路徑」與狀態列（狀態列本身帶著換行） */
 function* hadoopGet(A, H, P, uri, none = 'No Response') {
   A.debug(1, `HTTP GET ${H.targetname || H.ip}:${P.number}${uri}`);
@@ -3374,6 +3388,43 @@ const FTP_SCRIPTS = {
       return out.size ? { tab: out } : undefined;
     },
   },
+  // ftp-bounce：登入（預設 anonymous / IEUser@）之後 PORT 到 checkhost（預設 scanme.nmap.org）的 20560 埠，再試 80 埠；伺服器都答應（2xx）才算能 bounce
+  'ftp-bounce': {
+    rule: (H, P) => FTP_RULE(H, P),
+    *action(A, H, P) {
+      const sarg = (n, d) => { const v = A.arg(n); return v != null && v !== false ? String(v) : d; };
+      const user = sarg('ftp-bounce.username', 'anonymous'), pass = sarg('ftp-bounce.password', 'IEUser@');
+      const c = yield* ftpConnect(A, { requestTimeout: 10000 });
+      if (!c.sock) return undefined;
+      if (typeof c.code !== 'number') throw scriptErr('ftp-bounce.nse:61', `attempt to compare ${luaType(c.code)} with number`);
+      if (c.code < 200 || c.code > 299) { A.close(c.sock); return undefined; }
+      const k = c.sock, next = c.next;
+      A.setTimeout(k, 5000);
+      const a = yield* ftpAuth(A, k, next, user, pass);
+      if (!a.ok) { A.debug(1, `Authentication rejected: ${a.code ?? 'socket'} ${luaS(a.msg)}`); ftpClose(A, k); return undefined; }
+      // get_portfmt：nmap.registry["ftp-bounce"] 記住每個 checkhost 的位址（整次執行共用）
+      const arghost = sarg('ftp-bounce.checkhost', 'scanme.nmap.org'), reg = (A.registry['ftp-bounce'] ||= {});
+      let addr = reg[arghost];
+      if (!addr) {
+        const addrs = A.resolve(arghost, 'inet');
+        if (!addrs || addrs.length < 1) { A.vlog(1, `Couldn't resolve ${arghost}, scanning 10.0.0.1 instead.`); addr = '10.0.0.1'; }
+        else addr = addrs[0];
+        reg[arghost] = addr;
+      }
+      const portCmd = (p) => `PORT ${addr.split('.').join(',')},${p}\r\n`;
+      // 256 × 80 + 80 = 20560
+      sendOpen(A, k, portCmd('80,80'));
+      let r = yield* ftpReadReply(next);
+      if (typeof r.code !== 'number') { A.debug(1, `Error after PORT: ${luaS(r.msg)}`); A.keep(k); return undefined; }
+      if (r.code < 200 || r.code > 299) { A.vlog(1, `PORT response: ${r.code} ${r.msg}`); ftpClose(A, k); return undefined; }
+      sendOpen(A, k, portCmd('0,80'));
+      r = yield* ftpReadReply(next);
+      if (typeof r.code !== 'number') { A.debug(1, `Error after PORT: ${luaS(r.msg)}`); A.keep(k); return undefined; }
+      if (r.code < 200 || r.code > 299) { A.vlog(1, `PORT (low port) response: ${r.code} ${r.msg}`); ftpClose(A, k); return { str: 'server forbids bouncing to low ports <1025' }; }
+      ftpClose(A, k);
+      return { str: 'bounce working!' };
+    },
+  },
 };
 Object.assign(SCRIPTS, FTP_SCRIPTS);
 
@@ -3437,6 +3488,90 @@ const SMTP_SCRIPTS = {
       if (h.ok) { h = smtpCheck(A, 'HELP', h.data); if (!h.ok) smtpQuit(A, k); }
       if (h.ok) { result.push(smtpTidy(h.data, '214', false)); smtpQuit(A, k); }
       return { str: result.join('\n ') };
+    },
+  },
+  // smtp-ntlm-info：EHLO；不是 SSL 的埠先 STARTTLS 再 EHLO（STARTTLS 不行就重連一次）；AUTH NTLM，再送 NEGOTIATE（base64）；回 334 加上 CHALLENGE 才有輸出
+  'smtp-ntlm-info': {
+    rule: (H, P) => pos([25, 465, 587], ['smtp', 'smtps', 'submission'])(H, P),
+    *action(A, H, P, S) {
+      const a = A.arg('smtp-ntlm-info.domain');
+      const domain = a != null && a !== false ? String(a) : smtpDomain(A, H);
+      // do_connect：smtp.connect（ssl = true：comm.tryssl，連上先收一次）、smtp.ehlo（不是 250 就 QUIT 關掉）
+      const connect = function* () {
+        const c = yield* A.tryssl('', { recvBefore: true });
+        if (!c.sd) return null;
+        let q = yield* smtpQuery(A, c.sd, 'EHLO', domain);
+        if (q.ok) { q = smtpCheck(A, 'EHLO', q.data); if (!q.ok) smtpQuit(A, c.sd); }
+        return q.ok ? c.sd : null;
+      };
+      let k = yield* connect();
+      if (!k) return undefined;
+      if (!(yield* sslRule(A, H, P, S))) {
+        // smtp.starttls：回的不是 220 就 QUIT 關掉，reconnect_ssl 失敗就關；成功再 EHLO 一次（結果不看）
+        let q = yield* smtpQuery(A, k, 'STARTTLS'), up = false;
+        if (q.ok) { q = smtpCheck(A, 'STARTTLS', q.data); if (!q.ok) smtpQuit(A, k); else { up = (yield* A.reconnectSsl(k)).ok; if (!up) A.close(k); } }
+        if (up) { let e = yield* smtpQuery(A, k, 'EHLO', domain); if (e.ok) { e = smtpCheck(A, 'EHLO', e.data); if (!e.ok) smtpQuit(A, k); } }
+        else k = yield* connect();
+      }
+      if (!k) throw scriptErr('smtp-ntlm-info.nse:118', "attempt to index a nil value (local 'socket')");
+      // 關掉的 socket：send、receive 都只回錯誤（不送東西），收到的不會是 334
+      if (k.dead) return undefined;
+      A.send(k, 'AUTH NTLM\r\n');
+      yield* A.receive(k);
+      A.send(k, NTLM_NEGOTIATE + '\r\n');
+      const x = yield* A.receive(k);
+      A.close(k);
+      const m = /^334 ([\s\S]*)/.exec(x.ok ? x.data : luaS(x.err));
+      if (!m) return undefined;
+      let blob = '';
+      try { blob = atob(m[1].replace(/[^A-Za-z0-9+/=]/g, '')); } catch { blob = ''; }
+      if (!blob.startsWith('NTLMSSP')) return undefined;
+      const d = ntlmInfo(blob);
+      if (d.timestamp && d.timestamp > 0) A.debug(1, `timestamp is ${d.timestamp}`);
+      return { tab: ntlmTable(d) };
+    },
+  },
+  // telnet-ntlm-info：連上先收一次（伺服器的選項協商），送 MS-TNAP 的 IAC SB AUTHENTICATION IS NTLM NEGOTIATE IAC SE，再收一次；裡面有 NTLMSSP 才有輸出
+  'telnet-ntlm-info': {
+    rule: (H, P) => pos([23], ['telnet'])(H, P),
+    *action(A) {
+      const tnap = String.fromCharCode(0xff, 0xfa, 0x25, 0x00, 0x0f, 0x00, 0x00) + smbLe32(NTLM_NEG_RAW.length) + smbLe32(2) + NTLM_NEG_RAW + String.fromCharCode(0xff, 0xf0);
+      const c = yield* A.opencon(tnap, { recvBefore: true });
+      if (!c.sd) return undefined;
+      A.close(c.sd);
+      const m = /(NTLMSSP[\s\S]*)\xff\xf0/.exec(c.response || '');
+      if (!m) return undefined;
+      return { tab: ntlmTable(ntlmInfo(m[1])) };
+    },
+  },
+  // rdp-ntlm-info：X.224 Connection Request 要 TLS 與 CredSSP，Connection Confirm 之後 reconnect_ssl，送 TSRequest 包著的 NEGOTIATE；回的裡面有 NTLMSSP 才有輸出
+  'rdp-ntlm-info': {
+    rule: (H, P) => pos([3389], ['ms-wbt-server'])(H, P),
+    *action(A) {
+      const hx = (s) => s.split(/\s+/).filter(Boolean).map((h) => String.fromCharCode(parseInt(h, 16))).join('');
+      // rdp.Comm:connect：逾時 5 秒
+      const c = yield* A.connect(5000);
+      if (!c.sock) return undefined;
+      const k = c.sock;
+      // ConnectionRequest（PROTOCOL_SSL | PROTOCOL_HYBRID | PROTOCOL_HYBRID_EX）：TPKT、X.224 CR（參照與類別都是 0）、Cookie: mstshash=nmap、RDP_NEG_REQ
+      const cr = '\0\0\0\0\0' + 'Cookie: mstshash=nmap\r\n' + String.fromCharCode(1, 0, 8, 0) + smbLe32(1 | 2 | 8), itut = String.fromCharCode(cr.length + 1, 0xe0) + cr;
+      A.send(k, String.fromCharCode(3, 0) + p16(itut.length + 4) + itut);
+      // comm:exch：收一次（失敗的時候拿到的是錯誤訊息）；不到 5 個位元組是 Packet too short；第 6 個位元組 0xD0 是 Connection Confirm、0xF0 是 MCS 的回應
+      const x = yield* A.receive(k), data = x.ok ? x.data : luaS(x.err);
+      if (data.length < 5) { A.close(k); return undefined; }
+      const code = data.length >= 6 ? data.charCodeAt(5) : null;
+      if (code === 0xd0) A.debug(2, 'RDP: Received ConnectionConfirm response');
+      else if (code !== 0xf0) { if (code != null) A.debug(1, `comm:exch - Unknown itut_code: ${code}`); A.close(k); return undefined; }
+      if (!(yield* A.reconnectSsl(k)).ok) { A.close(k); A.debug(1, 'Unable to establish a TLS connection which is required to negotiation CredSSP.'); return undefined; }
+      A.debug(1, 'Sending NTLM NEGOTIATE..');
+      // TSRequest（CredSSP）裡的 negoTokens：NEGOTIATE 的旗標 0xe20882b7、版本 10.0.17763、NTLMSSP_REVISION_W2K3
+      A.send(k, hx('30 37 A0 03 02 01 60 A1 30 30 2E 30 2C A0 2A 04 28') + 'NTLMSSP\0' + hx('01 00 00 00 B7 82 08 E2 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0A 00 63 45 00 00 00 0F'));
+      const r = yield* A.receive(k), resp = r.ok ? r.data : luaS(r.err), at = resp.indexOf('NTLMSSP');
+      // 沒有 NTLMSSP：socket 沒有關（垃圾回收才關）
+      if (at < 0) { A.keep(k); return undefined; }
+      const d = ntlmInfo(resp.slice(at)), out = ntlmTable(d);
+      if (d.timestamp && d.timestamp > 0) out.set('System_Time', fmtStamp(Math.floor(d.timestamp / 1e7) - 11644473600));
+      return { tab: out };
     },
   },
 };
@@ -3771,16 +3906,17 @@ const SIP_SCRIPTS = {
 };
 Object.assign(SCRIPTS, SIP_SCRIPTS);
 
-// ───────────────────────── snmp.lua（snmp-sysdescr） ─────────────────────────
+// ───────────────────────── snmp.lua（snmp-sysdescr、Helper:walk 的那幾個） ─────────────────────────
 /** asn1.ASN1Encoder.encodeLength 與 encodeInt（這裡只用到非負的整數：最高的位元組大於 127 前面補 0） */
 const asnLen = (n) => { if (n < 128) return chr(n); let s = ''; while (n > 0) { s = chr(n & 255) + s; n = Math.floor(n / 256); } return chr(0x80 + s.length) + s; };
 const asnInt = (v) => { if (v === 0) return '\0'; let s = '', lsb = 0; while (v > 0) { lsb = v % 256; s = chr(lsb) + s; v = Math.floor(v / 256); } return lsb > 127 ? '\0' + s : s; };
 const asnTlv = (t, v) => chr(t) + asnLen(v.length) + v;
-/** snmp.encode(buildPacket(buildGetRequest({reqId}, oid), 版本, community))：varbind 的值是 false，snmp 的 boolean 編碼器把它編成 NULL */
-function snmpGetPacket(ver, community, reqId, oid) {
+/** snmp.encode(buildPacket(buildGetRequest / buildGetNextRequest({reqId}, oid), 版本, community))：varbind 的值是 false，snmp 的 boolean 編碼器把它編成 NULL */
+const snmpGetPacket = (ver, community, reqId, oid) => snmpPacket(0xa0, ver, community, reqId, oid);
+function snmpPacket(tag, ver, community, reqId, oid) {
   const p = (String(oid).match(/\d+/g) || []).map(Number), comp = (n) => { let s = chr(n % 128); while (n >= 128) { n = Math.floor(n / 128); s = chr((n % 128) + 0x80) + s; } return s; };
   const o = chr(p[0] * 40 + p[1]) + p.slice(2).map(comp).join('');
-  const pdu = asnTlv(0xa0, asnTlv(2, asnInt(reqId)) + asnTlv(2, '\0') + asnTlv(2, '\0') + asnTlv(0x30, asnTlv(0x30, asnTlv(6, o) + '\x05\0')));
+  const pdu = asnTlv(tag, asnTlv(2, asnInt(reqId)) + asnTlv(2, '\0') + asnTlv(2, '\0') + asnTlv(0x30, asnTlv(0x30, asnTlv(6, o) + '\x05\0')));
   return asnTlv(0x30, asnTlv(2, asnInt(ver)) + asnTlv(4, community) + pdu);
 }
 /**
@@ -3836,7 +3972,7 @@ function snmpLuaDecode(A, buf) {
   };
   return dec(buf, 0)[0];
 }
-/** snmp.fetchResponseValues：Response 的 PDU（最外層或第三個欄位）的每個 varbind 的值（IpAddress 變成 a.b.c.d）；不是的話是空的 */
+/** snmp.fetchResponseValues：Response 的 PDU（最外層或第三個欄位）的每個 varbind 的值（IpAddress 變成 a.b.c.d）與 OID（oid2str：不是表的是 invalid oid）；不是的話是空的 */
 function snmpFetch(A, buf) {
   const r = snmpLuaDecode(A, buf);
   if (!Array.isArray(r)) return [];
@@ -3846,9 +3982,62 @@ function snmpFetch(A, buf) {
     if (typeof v === 'number' || typeof v === 'boolean') throw luaErr('snmp.lua:427', `attempt to index a ${typeof v} value (local 'v')`);
     let val = Array.isArray(v) ? v[1] : undefined;
     if (val && typeof val === 'object' && val.ip) val = val.ip.join('.');
-    return { val };
+    const o = Array.isArray(v) ? v[0] : undefined;
+    const oid = o && typeof o === 'object' ? (o.oid || o.ip || o).join('.') : 'invalid oid';
+    return { val, oid };
   });
 }
+/**
+ * snmp.Helper:new(host, port)＋connect()＋walk(base_oid)：逾時 5 秒；GetNext 一路走，同一次 walk 的 options 是同一個表 —— request-id 是第一個 GetNext 的 nmap.clock_ms() % 65000，之後都一樣
+ * （再 walk 一次是新的 options、新的 request-id；socket 是同一個）。
+ * 回來的第一個 varbind 沒有值（v1 的 noSuchName 回的是 NULL、v2c 的 endOfMibView 沒有解碼器）、OID 對不上 base_oid（Lua 的樣式：. 是任何字元、不必從頭）
+ * 或等於 base_oid 就停。第一次收不到：status 是 false；之後收不到只是停下來。socket 沒有關（垃圾回收才關）
+ */
+function* snmpWalk(A, P, base, more = []) {
+  const community = snmpCommunity(A, P), ver = snmpVersion(A);
+  const c = yield* A.connect(5000);
+  const k = c.sock;
+  if (k) A.keep(k);
+  const walk = function* (b) {
+    const tbl = [], reqId = Math.ceil(A.unixNow() * 1000) % 65000;
+    const getnext = function* (oid) {
+      if (!k) return { ok: false };
+      A.send(k, snmpPacket(0xa1, ver, community, reqId, oid));
+      const x = yield* A.recvBytes(k, 1);
+      return x.ok ? { ok: true, r: snmpFetch(A, x.data) } : { ok: false };
+    };
+    const re = new RegExp(b);
+    let g = yield* getnext(b);
+    const status = g.ok;
+    while (g.ok && g.r[0] && g.r[0].val !== undefined && g.r[0].val !== null && g.r[0].val !== false) {
+      const oid = g.r[0].oid;
+      if (!re.test(oid) || b === oid) break;
+      tbl.push({ oid, value: g.r[0].val });
+      g = yield* getnext(oid);
+    }
+    return { status, tbl };
+  };
+  const first = yield* walk(base);
+  if (!more.length) return first;
+  return { ...first, walk };
+}
+/** snmp-interfaces 的 iana_types 裡，網路設備常見的幾種（遊戲的代理現在只回 6；腳本的表有兩百多種，其他的沒有放，查不到是 Unknown） */
+const IANA_IF = { 1: 'other', 6: 'ethernetCsmacd', 24: 'softwareLoopback', 53: 'propVirtual', 71: 'ieee80211', 131: 'tunnel', 135: 'l2vlan', 136: 'l3ipvlan', 161: 'ieee8023adLag', 166: 'mpls', 209: 'bridge' };
+/** Lua 的 string.format('%.f') 與 '%.2f'：C 的 printf 照二進位的真正的值四捨五入，剛好一半的進到偶數（2.5 → 2）；JavaScript 的 toFixed 剛好一半的進位，只有這種要自己處理 */
+const cFix = (v, n) => {
+  if (typeof v !== 'number') throw luaErr('snmp-interfaces.nse', `bad argument #2 to 'format' (number expected, got ${luaType(v)})`);
+  const s = Math.abs(v).toFixed(100), dot = s.indexOf('.');
+  if (!/^50*$/.test(s.slice(dot + 1 + n))) return v.toFixed(n);
+  const cut = s.slice(0, n ? dot + 1 + n : dot);
+  return +cut.slice(-1) % 2 === 0 ? (v < 0 ? '-' : '') + cut : v.toFixed(n);
+};
+/** snmp-* 的 get_value_from_table：第一個 OID 一樣的值 */
+const snmpValueOf = (tbl, oid) => { const v = tbl.find((x) => x.oid === oid); return v ? v.value : undefined; };
+/** Lua 的 table.sort（字串、數字各自比；混在一起是錯誤） */
+const luaSort = (arr, where) => arr.sort((a, b) => {
+  if (typeof a !== typeof b || (typeof a !== 'string' && typeof a !== 'number')) throw luaErr(where, `attempt to compare ${luaType(a)} with ${luaType(b)}`);
+  return a < b ? -1 : a > b ? 1 : 0;
+});
 /**
  * snmp.Helper:new 的 community：creds 的 PARAM（--script-args creds.<服務>，後面接 creds.global，逗號切開的第一筆；
  * 有冒號的是「帳號:密碼」），密碼不是空的（也不是 <empty>）用密碼、不然用帳號；都沒有是 public（遊戲裡沒有腳本會記 VALID 的帳號）
@@ -3911,6 +4100,208 @@ const SNMP_SCRIPTS = {
       if (typeof up !== 'number') throw luaErr('datetime.lua:174', `attempt to compare ${luaType(up)} with number`);
       if (typeof result !== 'string' && typeof result !== 'number') throw scriptErr('snmp-sysdescr.nse:65', `attempt to concatenate a ${luaType(result)} value (local 'result')`);
       return { str: `${result}\n  System uptime: ${fmtTicks(up)} (${up} timeticks)` };
+    },
+  },
+  // snmp-interfaces：walk IF-MIB 的 ifEntry 與 IP-MIB 的 ipAddrTable，照 build_results 印每個介面；詳細等級 0（-sC）只印 up 的、不印 Status
+  'snmp-interfaces': {
+    rule: (H, P) => pos([161], ['snmp'], ['udp'], ['open', 'open|filtered'])(H, P),
+    *action(A, H, P) {
+      const w = yield* snmpWalk(A, P, '1.3.6.1.2.1.2.2.1', ['ip']);
+      if (!w.status || !w.tbl.length) return undefined;
+      A.debug(1, `SNMP walk of IF-MIB returned ${w.tbl.length} lines`);
+      const tbl = w.tbl, val = (oid) => snmpValueOf(tbl, oid), len = (v) => (typeof v === 'string' ? v.length : typeof v === 'number' ? String(v).length : null);
+      const ifIdx = /^1.3.6.1.2.1.2.2.1.1\./, col = (oid, c) => oid.replace(ifIdx, '1.3.6.1.2.1.2.2.1.' + c + '.');
+      const list = [], ifs = new Map();
+      // process_interfaces
+      for (const v of tbl) {
+        if (!ifIdx.test(v.oid)) continue;
+        const it = { index: val(v.oid) };
+        let x = val(col(v.oid, 2));
+        if (x !== undefined && x !== false && len(x) > 0) it.descr = x;
+        x = val(col(v.oid, 3));
+        if (x !== undefined && x !== false) it.type = IANA_IF[x] || 'Unknown';
+        x = val(col(v.oid, 5));
+        if (x !== undefined && x !== false) it.speed = x >= 1e9 ? `${cFix(x / 1e9, 0)} Gbps` : x >= 1e6 ? `${cFix(x / 1e6, 0)} Mbps` : `${cFix(x / 1e3, 0)} Kbps`;
+        x = val(col(v.oid, 6));
+        if (x !== undefined && x !== false && len(x) > 0) {
+          const m = String(x);
+          it.phys = m.length !== 6 ? 'Unknown' : `${[...m].map((c) => (c.charCodeAt(0) & 255).toString(16).padStart(2, '0')).join(':')} (${MAC_VENDOR.get(toHex(m.slice(0, 3)).toUpperCase()) || 'Unknown'})`;
+        }
+        x = val(col(v.oid, 8));
+        if (x === 1) it.status = 'up'; else if (x === 2) it.status = 'down';
+        const traffic = (n) => (n >= 1e9 ? `${cFix(n / 1e9, 2)} Gb` : n >= 1e6 ? `${cFix(n / 1e6, 2)} Mb` : `${cFix(n / 1e3, 2)} Kb`);
+        x = val(col(v.oid, 10));
+        if (x !== undefined && x !== false) it.received = traffic(x);
+        x = val(col(v.oid, 16));
+        if (x !== undefined && x !== false) it.sent = traffic(x);
+        ifs.set(it.index, it);
+        list.push(it.index);
+      }
+      // process_ips：status 是 false 也照樣跑（拿到的是空的表）
+      const ip = yield* w.walk('1.3.6.1.2.1.4.20');
+      if (!ip.status || ip.tbl.length) {
+        const ipIdx = /^1.3.6.1.2.1.4.20.1.2./;
+        for (const v of ip.tbl) {
+          if (!ipIdx.test(v.oid)) continue;
+          const index = snmpValueOf(ip.tbl, v.oid);
+          if (index === undefined || index === false) continue;
+          const it = ifs.get(index);
+          if (!it) { A.debug(1, `Unknown interface index ${luaS(index)}`); continue; }
+          const a = snmpValueOf(ip.tbl, v.oid.replace(ipIdx, '1.3.6.1.2.1.4.20.1.1.'));
+          if (a !== undefined && a !== false) it.ip = a;
+          const m = snmpValueOf(ip.tbl, v.oid.replace(ipIdx, '1.3.6.1.2.1.4.20.1.3.'));
+          if (m !== undefined && m !== false) it.mask = m;
+        }
+      }
+      // build_results
+      const out = [];
+      for (const index of list) {
+        const it = ifs.get(index), item = [];
+        item.name = it.descr != null ? it.descr : `Interface ${index}`;
+        if (it.ip != null && it.mask != null) item.push(`IP address: ${it.ip}  Netmask: ${it.mask}`);
+        if (it.phys != null) item.push(`MAC address: ${it.phys}`);
+        if (it.type != null && it.speed != null) item.push(`Type: ${it.type}  Speed: ${it.speed}`);
+        if (A.verbose > 0 && it.status != null) item.push(`Status: ${it.status}`);
+        if (it.sent != null && it.received != null) item.push(`Traffic stats: ${it.sent} sent, ${it.received} received`);
+        if (A.verbose > 0 || it.status === 'up') out.push(item);
+      }
+      const str = formatOutput(A.debugging, true, out);
+      A.setPortState('open');
+      return str == null ? undefined : { str };
+    },
+  },
+  // snmp-netstat：walk tcpConnState 與 udpLocalAddress，兩個都有東西才印；OID 後面的數字拆成本機與對方的位址、埠（UDP 沒有對方：*:*）
+  'snmp-netstat': {
+    rule: (H, P) => pos([161], ['snmp'], ['udp'], ['open', 'open|filtered'])(H, P),
+    *action(A, H, P) {
+      const TCP = '1.3.6.1.2.1.6.13.1.1', UDP = '1.3.6.1.2.1.7.5.1.1';
+      const w = yield* snmpWalk(A, P, TCP, [UDP]);
+      if (!w.status) return undefined;
+      const u = yield* w.walk(UDP);
+      if (!u.status) return undefined;
+      if (!w.tbl.length || !u.tbl.length) return undefined;
+      // process_answer：Lua 的樣式（base_oid 裡的點是任何字元，正規表示式的點也是）
+      const answer = (tbl, base) => tbl.map((v) => {
+        const g = (re) => { const x = new RegExp('^' + base + re).exec(v.oid); return x ? x.slice(1).join('.') : null; };
+        const D = '\\.\\d+', N = '\\.(\\d+)';
+        const lip = g(N + N + N + N) ?? '', lport = g(D.repeat(4) + N), fip = g(D.repeat(5) + N + N + N + N) ?? '*:*', fport = g(D.repeat(9) + N);
+        return { left: lport != null ? lip + ':' + lport : lip, right: fport != null ? fip + ':' + fport : fip };
+      });
+      // format_output：string.format('%-4s %s', prefix, string.format('%-20s %s', left, right))
+      const fmt = (tbl, prefix) => tbl.map((v) => prefix.padEnd(4) + ' ' + v.left.padEnd(20) + ' ' + v.right);
+      const out = [...fmt(answer(w.tbl, TCP), 'TCP'), ...fmt(answer(u.tbl, UDP), 'UDP')];
+      A.setPortState('open');
+      const str = formatOutput(A.debugging, true, out);
+      return str == null ? undefined : { str };
+    },
+  },
+  // snmp-win32-services：LanManager MIB 的 svSvcName（只有 Windows 的 SNMP 服務有），值照字母排
+  'snmp-win32-services': {
+    rule: (H, P) => pos([161], ['snmp'], ['udp'], ['open', 'open|filtered'])(H, P),
+    *action(A, H, P) {
+      const w = yield* snmpWalk(A, P, '1.3.6.1.4.1.77.1.2.3.1.1');
+      if (!w.status || !w.tbl.length) return undefined;
+      const out = luaSort(w.tbl.map((v) => v.value), 'snmp-win32-services.nse:59');
+      A.setPortState('open');
+      return { tab: out };
+    },
+  },
+  // snmp-win32-shares：LanManager MIB 的 svShareName 與 svSharePath
+  'snmp-win32-shares': {
+    rule: (H, P) => pos([161], ['snmp'], ['udp'], ['open', 'open|filtered'])(H, P),
+    *action(A, H, P) {
+      const w = yield* snmpWalk(A, P, '1.3.6.1.4.1.77.1.2.27');
+      if (!w.status || !w.tbl.length) return undefined;
+      const name = '1.3.6.1.4.1.77.1.2.27.1.1', path = '1.3.6.1.4.1.77.1.2.27.1.2', out = new Map();
+      for (const v of w.tbl) {
+        if (!new RegExp('^' + name).test(v.oid)) continue;
+        const p = snmpValueOf(w.tbl, v.oid.replace(new RegExp('^' + name), path));
+        if (p === undefined) out.delete(String(v.value)); else out.set(String(v.value), p);
+      }
+      A.setPortState('open');
+      return { tab: out };
+    },
+  },
+  // snmp-win32-software：HOST-RESOURCES-MIB 的 hrSWInstalledName 與 hrSWInstalledDate（DateAndTime 的前 7 個位元組），照名稱排
+  'snmp-win32-software': {
+    rule: (H, P) => pos([161], ['snmp'], ['udp'], ['open', 'open|filtered'])(H, P),
+    *action(A, H, P) {
+      const w = yield* snmpWalk(A, P, '1.3.6.1.2.1.25.6.3.1');
+      if (!w.status || !w.tbl.length) return undefined;
+      const nm = '^1.3.6.1.2.1.25.6.3.1.2', dt = '1.3.6.1.2.1.25.6.3.1.5', items = [];
+      for (const v of w.tbl) {
+        if (!new RegExp(nm).test(v.oid)) continue;
+        const d = snmpValueOf(w.tbl, v.oid.replace(new RegExp(nm), dt));
+        if (typeof d !== 'string') throw luaErr('snmp-win32-software.nse:70', `bad argument #2 to 'unpack' (string expected, got ${luaType(d)})`);
+        if (d.length < 7) throw luaErr('snmp-win32-software.nse:70', "bad argument #2 to 'unpack' (data string too short)");
+        const b = (i) => d.charCodeAt(i) & 255, two = (n) => String(n).padStart(2, '0');
+        const date = `${(b(0) << 8) | b(1)}-${two(b(2))}-${two(b(3))}T${two(b(4))}:${two(b(5))}:${two(b(6))}`;
+        items.push({ name: v.value, date });
+      }
+      items.sort((a, b) => { if (typeof a.name !== typeof b.name) throw luaErr('snmp-win32-software.nse:84', `attempt to compare ${luaType(a.name)} with ${luaType(b.name)}`); return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
+      A.setPortState('open');
+      return { tab: items.map((x) => new Tostr(new Map([['name', x.name], ['install_date', x.date]]), `${x.name}; ${x.date}`)) };
+    },
+  },
+  // snmp-win32-users：LanManager MIB 的 svUserName，照字母排
+  'snmp-win32-users': {
+    rule: (H, P) => pos([161], ['snmp'], ['udp'], ['open', 'open|filtered'])(H, P),
+    *action(A, H, P) {
+      const w = yield* snmpWalk(A, P, '1.3.6.1.4.1.77.1.2.25');
+      if (!w.status) return undefined;
+      const out = luaSort(w.tbl.map((v) => v.value), 'snmp-win32-users.nse:58');
+      if (!out.length) return undefined;
+      A.setPortState('open');
+      return { tab: out };
+    },
+  },
+  // snmp-hh3c-logins：先走 H3C 舊的（2011.10.2.12.1.1.1），沒有再走 HH3C 新的（25506.2.12.1.1.1）；同一個 socket、同一個 request-id
+  'snmp-hh3c-logins': {
+    rule: (H, P) => pos([161], ['snmp'], ['udp'], ['open', 'open|filtered'])(H, P),
+    *action(A, H, P) {
+      let w = yield* snmpWalk(A, P, '1.3.6.1.4.1.2011.10.2.12.1.1.1', ['new']);
+      let tbl = w.tbl;
+      if (!w.status || !tbl.length) {
+        const n = yield* w.walk('1.3.6.1.4.1.25506.2.12.1.1.1');
+        if (!n.status || !n.tbl.length) return undefined;
+        tbl = n.tbl;
+      }
+      A.setPortState('open');
+      const oN = '^1.3.6.1.4.1.2011.10.2.12.1.1.1.1', oP = '1.3.6.1.4.1.2011.10.2.12.1.1.1.2', oL = '1.3.6.1.4.1.2011.10.2.12.1.1.1.4';
+      const nN = '^1.3.6.1.4.1.25506.2.12.1.1.1.1', nP = '1.3.6.1.4.1.25506.2.12.1.1.1.2';
+      const users = [];
+      for (const v of tbl) {
+        if (!new RegExp(oN).test(v.oid)) continue;
+        let pw = snmpValueOf(tbl, v.oid.replace(new RegExp(oN), oP));
+        if (pw === undefined || (typeof pw === 'string' && !pw.length)) pw = snmpValueOf(tbl, v.oid.replace(new RegExp(nN), nP));
+        // 原始碼的 level：新的 OID 算出來了，查的還是舊的那個
+        const level = snmpValueOf(tbl, v.oid.replace(new RegExp(oN), oL));
+        const u = new Map([['username', v.value]]);
+        if (pw !== undefined) u.set('password', pw);
+        if (level !== undefined) u.set('level', level);
+        users.push(u);
+      }
+      return { tab: new Map([['users', users]]) };
+    },
+  },
+  // snmp-processes：HOST-RESOURCES-MIB 的 hrSWRunTable，每個 PID 一個表（Name、Path、Params）
+  'snmp-processes': {
+    rule: (H, P) => pos([161], ['snmp'], ['udp'], ['open', 'open|filtered'])(H, P),
+    *action(A, H, P) {
+      const w = yield* snmpWalk(A, P, '1.3.6.1.2.1.25.4.2');
+      if (!w.status || !w.tbl.length) return undefined;
+      const pid = '^1.3.6.1.2.1.25.4.2.1.1', out = new Map();
+      const at = (v, col) => snmpValueOf(w.tbl, v.oid.replace(new RegExp(pid), '1.3.6.1.2.1.25.4.2.1.' + col));
+      for (const v of w.tbl) {
+        if (!new RegExp(pid).test(v.oid)) continue;
+        const item = new Map(), name = at(v, 2), path = at(v, 4), params = at(v, 5);
+        if (name !== undefined && name !== false) item.set('Name', name);
+        if (path !== undefined && path !== false && String(path).length > 0) item.set('Path', path);
+        if (params !== undefined && params !== false && String(params).length > 0) item.set('Params', params);
+        out.set(String(v.value), item);
+      }
+      A.setPortState('open');
+      return { tab: out };
     },
   },
 };
@@ -4214,6 +4605,22 @@ function* smb1Negotiate(A, st) {
 const SMB_SCRIPTS = {
   // nbstat：do_nbstat 叫四次（原始碼就是這樣，後面三次用快取）；名稱、使用者（類型 0x03、不是伺服器名稱的）、統計資料前 6 個位元組的 MAC（全是 0 就是 <unknown>）。
   // 回的是 tostring 過的字串（沒有結構化的輸出）：-v 加上名稱，-vv 再加上統計資料（每行從 i 取到 i+16，17 個位元組）
+  // nbns-interfaces：netbios.get_server_name（Node Status 裡第一個類型 0x20 的名稱），再用 netbios.nbquery 問這個名稱（dns.query 送到 UDP 137，NB、RD 設著），RDATA 每 6 個位元組一個 IP
+  'nbns-interfaces': {
+    rule: (H, P) => !String(H.ip).includes(':') && pnum([137], ['udp'])(H, P),
+    *action(A, H) {
+      const st = yield* nbStat(A, H);
+      const nm = st.ok ? st.names.find((n) => n.suffix === 0x20) : null;
+      if (!nm) return A.debugging > 0 ? { str: formatOutput(A.debugging, false, 'Failed to get NetBIOS server name of the target') } : undefined;
+      const r = yield* A.dnsQuery(nbEncode(A, nm.name).slice(1), { port: 137, retPkt: true, dtype: 0x20, id: A.random(0xffff) });
+      if (!r.ok) return A.debugging > 0 ? { str: formatOutput(A.debugging, false, 'Failed to get remote network interfaces') } : undefined;
+      const a = r.pkt.answers[0];
+      if (!a) throw luaErr('netbios.lua:452', "attempt to index a nil value (field '?')");
+      const ips = [];
+      for (let i = 0; i < a.data.length; i += 6) ips.push([...a.data.slice(i + 2, i + 6)].map((c) => c.charCodeAt(0) & 255).join('.'));
+      return { tab: new Map([['hostname', nm.name], ['interfaces', ips]]) };
+    },
+  },
   'nbstat': {
     hostrule: (H) => pstate(H, 135, 'tcp') === 'open' || pstate(H, 139, 'tcp') === 'open' || pstate(H, 445, 'tcp') === 'open' || ['open', 'open|filtered'].includes(pstate(H, 137, 'udp')),
     *action(A, H) {
@@ -4466,7 +4873,6 @@ const smbPort = (H) => (pstate(H, 445, 'tcp') === 'open' ? 445 : pstate(H, 139, 
 const starttls = (P) => !!(portSupported(P) || prepareTlsNr(P));
 /** hadoop 那幾個：自己的埠或服務，或「像 HTTP 的服務卻不在常見的 HTTP 埠」 */
 const httpOdd = (port, svc) => (H, P) => pos([port], [svc])(H, P) || (P.protocol === 'tcp' && OF.includes(P.state) && HTTP_SVCS.includes(P.ver.name) && !HTTP_PORTS.includes(P.number));
-const SNMP = pos([161], ['snmp'], ['udp']);
 const MISSING_PORT = {
   'afp-serverinfo': pos([548], ['afp']), 'ajp-auth': pos([8009], ['ajp13']), 'ajp-methods': pos([8009], ['ajp13']), 'amqp-info': vpos([5672], ['amqp'], ['tcp'], ['open']),
   'auth-owners': (H, P) => pstate(H, 113, 'tcp') === 'open' && P.protocol === 'tcp' && P.state === 'open',
@@ -4475,7 +4881,6 @@ const MISSING_PORT = {
   // dns-nsid：TCP 的只有在 UDP 那個沒開的時候才跑
   'dns-service-discovery': pnum([5353], ['udp']), 'epmd-info': pos([4369], ['epmd']), finger: pos([79], ['finger']),
   'freelancer-info': vpos([2302], ['freelancer'], ['udp']),
-  'ftp-bounce': pos([21, 990], ['ftp', 'ftps']),
   'ganglia-info': pos([8649, 8651], ['ganglia']), 'giop-info': pos([2809, 1050, 1049], ['giop'], ['tcp'], ['open']), 'gopher-ls': pos([70], ['gopher']),
   'hddtemp-info': pos([7634], ['hddtemp']),
   'imap-capabilities': pos([143, 993], ['imap', 'imaps']), 'imap-ntlm-info': pos([143, 993], ['imap', 'imaps']),
@@ -4484,19 +4889,16 @@ const MISSING_PORT = {
   'knx-gateway-info': pos([3671], ['efcp'], ['udp']), 'maxdb-info': vpos([7210], ['maxdb']), 'mongodb-databases': pos([27017], ['mongodb', 'mongod']), 'mongodb-info': pos([27017], ['mongodb', 'mongod']),
   // mssql.Helper.GetTargetInstances：規則裡就先做 Helper.Discover（問 1434/udp 的 SSRP、SMB 的具名管道）
   'ms-sql-ntlm-info': () => true,
-  'nat-pmp-info': pos([5351], ['nat-pmp'], ['udp']), 'nbns-interfaces': pnum([137], ['udp']), 'ncp-serverinfo': pos([524], ['ncp']), 'netbus-info': pos([12345], ['netbus']),
+  'nat-pmp-info': pos([5351], ['nat-pmp'], ['udp']), 'ncp-serverinfo': pos([524], ['ncp']), 'netbus-info': pos([12345], ['netbus']),
   'nntp-ntlm-info': pos([119, 433, 563], ['nntp', 'snews']), 'openflow-info': vpos([6633, 6653], ['openflow']), 'openlookup-info': vpos([5850], ['openlookup']),
   'pop3-capabilities': pos([110, 995], ['pop3', 'pop3s']), 'pop3-ntlm-info': pos([110, 995], ['pop3', 'pop3s']),
   'quake1-info': (H, P, S) => OF.includes(P.state) && P.protocol === 'udp' && ((P.number >= 26000 && P.number <= 26004) || P.ver.name === 'quake') && S.intensity >= 7,
   'quake3-info': vpos(range(27960, 27970), ['quake3'], ['udp']), 'quake3-master-getservers': pos([20110, 20510, 27950, 30710], ['quake3-master'], ['udp']),
-  'rdp-ntlm-info': pos([3389], ['ms-wbt-server']), 'rmi-dumpregistry': pos([1098, 1099, 1090, 8901, 8902, 8903], ['java-rmi', 'rmiregistry']),
+  'rmi-dumpregistry': pos([1098, 1099, 1090, 8901, 8902, 8903], ['java-rmi', 'rmiregistry']),
   servicetags: pnum([6481], ['udp']),
-  'smtp-ntlm-info': pos([25, 465, 587], ['smtp', 'smtps', 'submission']),
-  'snmp-hh3c-logins': SNMP, 'snmp-interfaces': SNMP, 'snmp-netstat': SNMP, 'snmp-processes': SNMP,
-  'snmp-win32-services': SNMP, 'snmp-win32-shares': SNMP, 'snmp-win32-software': SNMP, 'snmp-win32-users': SNMP,
   'socks-auth-info': pos([1080, 9050], ['socks', 'socks5', 'tor-socks']), 'socks-open-proxy': pos([1080, 9050], ['socks', 'socks4', 'socks5', 'tor-socks']),
 
-  'telnet-ntlm-info': pos([23], ['telnet']), 'ubiquiti-discovery': pos([10001], ['ubiquiti-discovery'], ['udp']), 'upnp-info': pnum([1900], ['udp']),
+  'ubiquiti-discovery': pos([10001], ['ubiquiti-discovery'], ['udp']), 'upnp-info': pnum([1900], ['udp']),
   'uptime-agent-info': pos([9998], ['uptime-agent']), 'ventrilo-info': vpos([3784], ['ventrilo'], ['tcp', 'udp']), 'vnc-info': pos([5900, 5901, 5902], ['vnc'], ['tcp'], ['open']),
   'wdb-version': vpos([17185], ['wdbrpc'], ['udp']), 'wsdd-discover': pnum([3702], ['udp']),
   'weblogic-t3-info': (H, P, S) => ((P.ver.conf || 0) > 3 && P.ver.product != null ? /WebLogic/.test(P.ver.product) && S.intensity >= 7 : vpos([7001, 7002, 7003], ['http'])(H, P, S)),
@@ -4748,11 +5150,11 @@ export function* nseScan(S) {
         if (!forced && rf.constructor && rf.constructor.name === 'GeneratorFunction') {
           // 規則裡也會連線（shortport.ssl 自己去探）：規則在協程裡跑，對得上才印 Starting、開始跑 action
           const A0 = api(th);
-          th.gen = (function* () { if (!(yield* rf(A0, th.host, th.port, S))) return NO_RULE; thD(th, 'Starting %THREAD_AGAINST.'); return yield* SCRIPTS[th.id].action(A0, th.host, th.port); })();
+          th.gen = (function* () { if (!(yield* rf(A0, th.host, th.port, S))) return NO_RULE; thD(th, 'Starting %THREAD_AGAINST.'); return yield* SCRIPTS[th.id].action(A0, th.host, th.port, S); })();
         } else {
           if (!forced && !rf(th.host, th.port, S)) { closeThread(th); return; }
           thD(th, 'Starting %THREAD_AGAINST.');
-          th.gen = SCRIPTS[th.id].action(api(th), th.host, th.port);
+          th.gen = SCRIPTS[th.id].action(api(th), th.host, th.port, S);
         }
       }
       r = th.gen.next(val);
@@ -5300,6 +5702,8 @@ export function* nseScan(S) {
       arg: (name) => argValue(S.args, name.includes('.') ? name : `${th.id}.${name}`),
       // nmap.registry.args 的一個鍵（不是 get_script_args）
       rawArg: (name) => (S.args ? S.args.keys.get(name) : undefined),
+      // nmap.resolve(名稱, "inet" | "inet6" | "unspec")：resolve_all（getaddrinfo，問系統的 DNS）；回位址的字串陣列，問不到回 null
+      resolve: (name, fam = 'unspec') => (S.resolve ? S.resolve(now, name, fam) : null),
       // nmap.registry（整次執行共用：Pre-scanning、每一組主機、Post-scanning）
       registry: (S.registry ||= {}), type: th.type, rbytes: (n) => Array.from({ length: n }, () => String.fromCharCode(Math.floor(rnd() * 256))).join(''),
       // socket:connect 失敗的時候要錯誤訊息（nsock 的狀態：ERROR、TIMEOUT）

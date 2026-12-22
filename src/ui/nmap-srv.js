@@ -157,7 +157,9 @@ const perState = (wm, state) => { let m = wm.get(state); if (!m) wm.set(state, (
  *   算一次錯，第 11 次只回 500 Too many errors. 就關掉；PASS 失敗先等 delay_failed_login（1 秒）才回 530 Login incorrect.，第 3 次回完就關（max_login_fails）。
  * 帳號照 engine/hostftp.js 的規則（ftpServerAt）：公開的伺服器（local_enable=NO）只收 anonymous / ftp，別的帳號 USER 就回 530；
  * 區網的 Ubuntu（anonymous_enable=NO）anonymous 也只是一個本機的帳號。
- * 登入之後（postlogin.c）：SYST、STAT、PASV / EPSV、LIST、TYPE、PWD、NOOP、HELP、FEAT、OPTS、QUIT；其他的回 500 Unknown command.（見 docs/limits.md）。
+ * 登入之後（postlogin.c）：SYST、STAT、PASV / EPSV、PORT、LIST、TYPE、PWD、NOOP、HELP、FEAT、OPTS、QUIT；其他的回 500 Unknown command.（見 docs/limits.md）。
+ * PORT（handle_port）：先清掉被動與主動模式；六個用逗號分開的數字（ipaddrparse.c：atoi，0–255），port_promiscuous=NO（預設）的話位址要是控制連線的對方、
+ *   埠不能小於 1024（IPPORT_RESERVED），不然 500 Illegal PORT command.；EPSV ALL 之後是 550 Permission denied.。答應之後的主動模式資料連線沒有做：LIST 當成連不上（見 docs/limits.md）。
  * 被動模式（privops.c 的 vsf_privop_pasv_listen）：在 5001–65535（pasv_min_port 的預設 5001）之間挑一個埠，資料連線只收控制連線那個位址連來的（pasv_promiscuous=NO）。
  * o = { state, devId, ip（連的位址）, env（srvAt 的：src 是對方看到的用戶端位址、local 是伺服器自己這端的位址）, seed }
  */
@@ -167,7 +169,7 @@ function vsftpdSrv(o = {}) {
   // listen_ipv6=YES（Ubuntu 的預設）：IPv4 的用戶端在 IPv6 的 socket 上，inet_ntop 印成 ::ffff:a.b.c.d（STAT）；PASV 寫的是對應到的 IPv4 位址
   const remote = typeof env.src === 'number' ? `::ffff:${fmtIp(env.src)}` : String(env.src ?? '');
   const local = env.local ?? o.ip;
-  let user = '', anon = false, who = null, fails = 0, errs = 0, ascii = true, pasv = null, wait = null, kids = 0, me = null, push = null, npv = 0;
+  let user = '', anon = false, who = null, fails = 0, errs = 0, ascii = true, pasv = null, wait = null, kids = 0, me = null, push = null, npv = 0, actv = null, epsvAll = false;
   const base = lineSrv(`220 (vsFTPd ${VERS.vsftpd})\r\n`, (l, t) => step(l, t), { max: 4096 });
   // 被動模式的埠關掉（資料連線接起來了、又送了一次 PASV、連線結束）
   const unpasv = () => {
@@ -245,11 +247,11 @@ function vsftpdSrv(o = {}) {
       case 'PASV': case 'EPSV': {
         const epsv = cmd === 'EPSV';
         if (epsv && arg) {
-          if (arg.toUpperCase() === 'ALL') return ftpRsp(200, 'EPSV ALL ok.');
+          if (arg.toUpperCase() === 'ALL') { epsvAll = true; return ftpRsp(200, 'EPSV ALL ok.'); }
           const n = parseInt(arg, 10);
           if (!(n >= 1 && n <= 2)) return ftpRsp(522, 'Bad network protocol.');
         }
-        unpasv();
+        unpasv(); actv = null;
         // 兩個隨機的位元組縮放到 5001–65535
         const r16 = hash(`${o.seed}/pasv/${++npv}`) & 0xffff, port = Math.floor(5001 + (r16 / 65536) * (65535 - 5001 + 1));
         pasv = { port, dc: null, api };
@@ -259,8 +261,22 @@ function vsftpdSrv(o = {}) {
         const a4 = typeof local === 'number' ? fmtIp(local).split('.').join(',') : '0,0,0,0';
         return ftpRsp(227, `Entering Passive Mode (${a4},${port >> 8},${port & 255}).`);
       }
+      case 'PORT': {
+        if (epsvAll) return ftpRsp(550, 'Permission denied.');
+        unpasv(); actv = null;
+        // vsf_sysutil_parse_uchar_string_sep：照逗號切成六段（少一段、多一段都不行），每一段是 atoi（前面的空白、正負號；不是數字的部分是 0）
+        const f = arg.split(','), atoi = (x) => { const m = /^[ \t\n\v\f\r]*([+-]?\d+)/.exec(x); return m ? parseInt(m[1], 10) : 0; };
+        const v = f.length === 6 ? f.map(atoi) : null;
+        if (!v || v.some((n) => n < 0 || n > 255)) return ftpRsp(500, 'Illegal PORT command.');
+        const ip = ((v[0] << 24) | (v[1] << 16) | (v[2] << 8) | v[3]) >>> 0, p = (v[4] << 8) | v[5];
+        // vsf_sysutil_sockaddr_addr_equal（IPv4-mapped 的比對 IPv4 的部分）、vsf_sysutil_is_port_reserved
+        if (typeof env.src !== 'number' || ip !== env.src >>> 0 || p < 1024) return ftpRsp(500, 'Illegal PORT command.');
+        actv = { ip, port: p };
+        return ftpRsp(200, 'PORT command successful. Consider using PASV.');
+      }
       case 'LIST': {
-        if (!pasv) return ftpRsp(425, 'Use PORT or PASV first.');
+        // 主動模式（PORT 答應了）：vsftpd 從 20 埠連過去，這個模擬當成連不上（vsf_ftpdataio_get_port_fd 失敗）
+        if (!pasv) return actv ? ftpRsp(425, 'Failed to establish connection.') : ftpRsp(425, 'Use PORT or PASV first.');
         // ls 的選項（-la）後面才是路徑
         const path = arg.startsWith('-') ? arg.replace(/^-\S*\s*/, '') : arg;
         if (pasv.dc) return transfer(pasv.dc, path, t);
@@ -300,7 +316,8 @@ function ftpDataSrv(pv, env) {
 /**
  * Postfix smtpd 3.8：220 <myhostname> ESMTP Postfix (Ubuntu)；不認得的指令 502，HELO / EHLO、QUIT 照常。
  * o.tls：TLS 的設定（Ubuntu 的 postinst 有 snakeoil 就加上 main.cf.tls：smtpd_tls_security_level = may）—— STARTTLS（smtpd.c 的 starttls_cmd）：
- * 有參數 501、已經是 TLS 554，不然回 220 再交握（同一次收到的明文丟掉）；交握之後 EHLO 不再列 STARTTLS
+ * 有參數 501、已經是 TLS 554，不然回 220 再交握（同一次收到的明文丟掉）；交握之後 EHLO 不再列 STARTTLS。
+ * AUTH：Ubuntu 預設沒有開 SASL（smtpd_sasl_auth_enable = no），smtpd_sasl_auth_cmd 回 503 5.5.1 Error: authentication not enabled，算一次錯
  */
 function postfixSrv(host, o = {}) {
   let bad = 0;
@@ -319,6 +336,7 @@ function postfixSrv(host, o = {}) {
     }
     if (cmd === 'EHLO') return w[1] ? `250-${host}\r\n250-PIPELINING\r\n250-SIZE 10240000\r\n250-VRFY\r\n250-ETRN\r\n${g && g.on ? '' : '250-STARTTLS\r\n'}250-ENHANCEDSTATUSCODES\r\n250-8BITMIME\r\n250-DSN\r\n250-SMTPUTF8\r\n250 CHUNKING\r\n` : '501 Syntax: EHLO hostname\r\n';
     if (cmd === 'HELP') return '502 5.5.2 Error: command not recognized\r\n';
+    if (cmd === 'AUTH') { bad++; return '503 5.5.1 Error: authentication not enabled\r\n'; }
     // 看起來像 HTTP 的要求（GET / POST / CONNECT 開頭）：Postfix 當成攻擊，記一筆就關掉（smtpd_forbidden_commands）
     if (/^(CONNECT|GET|POST)$/.test(cmd) || /^[A-Za-z-]+:$/.test(w[0] || '')) return { d: '421 4.7.0 ' + host + ' Error: I can break rules, too. Goodbye.\r\n', close: 'fin' };
     // 錯太多次（smtpd_hard_error_limit 20）就關掉
@@ -1219,12 +1237,28 @@ function slapdSrv(o = {}) {
     return [msg(ber(0x65 + 0, ber(0x0a, '\x02') + ber(4, '') + ber(4, 'unknown operation')))];
   }
 }
-/** xrdp 0.9.24（xrdp_iso.c）：X.224 Connection Request → Connection Confirm（SRC-REF 0x1234）；用戶端要了 TLS 而且有憑證就選 TLS。TPKT 的版本不是 3 就斷線 */
-function xrdpSrv() {
-  let buf = '', done = false;
-  return {
+/**
+ * xrdp 0.9.24（xrdp_iso.c）：X.224 Connection Request → Connection Confirm（SRC-REF 0x1234）；用戶端要了 TLS 而且有憑證就選 TLS。TPKT 的版本不是 3 就斷線。
+ * o.tls：TLS 的設定（Ubuntu 的 /etc/xrdp/cert.pem 是 snakeoil 的連結，xrdp.ini 的 ssl_protocols=TLSv1.2, TLSv1.3）—— 選了 TLS 就等用戶端交握；
+ * 交握之後收到的第一個 PDU（libxrdp_get_pdu_bytes：第一個位元組是 3 是 TPKT 的長度，不然是 fast-path 的長度）不是 TPKT：xrdp_iso_recv_msg 回錯、斷線
+ */
+function xrdpSrv(o = {}) {
+  let buf = '', done = false, tbuf = '';
+  const g = o.tls ? tlsGate(o.tls) : null;
+  const base = {
     open: () => [],
     data(b) {
+      if (g && g.on) {
+        if (tbuf === null) return [];
+        tbuf += b;
+        if (tbuf.length < 4) return [];
+        const b1 = tbuf.charCodeAt(1), need = tbuf.charCodeAt(0) === 3 ? (tbuf.charCodeAt(2) << 8) | tbuf.charCodeAt(3) : b1 & 0x80 ? ((b1 & 0x7f) << 8) | tbuf.charCodeAt(2) : b1;
+        if (tbuf.length < need) return [];
+        const bad = tbuf.charCodeAt(0) !== 3;
+        tbuf = null;
+        // TPKT（MCS Connect Initial）之後的 RDP 交握沒有做：不回
+        return bad ? [fin(work())] : [];
+      }
       if (done) return [];
       buf += b;
       if (buf.length < 4) return [];
@@ -1239,9 +1273,12 @@ function xrdpSrv() {
       const req = neg ? tail.charCodeAt(4) | (tail.charCodeAt(5) << 8) : 0;
       const nd = neg ? '\x02\x01\x08\0' + le32(req & 1 ? 1 : 0) : '';
       const cc = C(6 + nd.length) + '\xd0' + '\0\0' + '\x12\x34' + '\0' + nd;
+      if (neg && req & 1 && g) g.pend();
       return [ev('\x03\0' + be16(4 + cc.length) + cc, work(0.0007))];
     },
   };
+  if (!g) return base;
+  return { open: base.open, data: (b, t) => (g.waiting ? g.feed(b) : base.data(b, t)), starttls: () => g.starttls() };
 }
 
 // ───────────────────────── 其他 ─────────────────────────
@@ -1537,7 +1574,7 @@ export function srvAt(state, respId, dst, port, env) {
     case 'smbd': return plain('smbd', () => smbSrv({ port, now, name: host.split('.')[0].toUpperCase(), seed: seed + '/' + now() }));
     case 'mysqld': { const t = mysqlTls(VERS.mysql, mysqlCerts(VERS.mysql, d.id), sni); return plain('mysqld', () => mysqlSrv(VERS.mysql, seed, { tls: stls(t) })); }
     case 'postgres': { const t = withCert({ lib: 'openssl', prog: 'postgres', tickets: 0 }, snakeoilCert(d)); return plain('postgres', () => pgSrv(16, 'postmaster.c', 2186, { tls: stls(t) })); }
-    case 'xrdp': return plain('xrdp', xrdpSrv);
+    case 'xrdp': { const t = withCert({ lib: 'openssl', prog: 'xrdp', min: 0x0303 }, snakeoilCert(d)); return plain('xrdp', () => xrdpSrv({ tls: stls(t) })); }
     case 'rsync': return plain('rsync', rsyncSrv);
     case 'cupsd': return plain('cupsd', () => cupsSrv({ now }));
     case 'java': return plain('tomcat', () => tomcatSrv({ now }));

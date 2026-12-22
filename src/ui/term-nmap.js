@@ -2591,6 +2591,13 @@ async function scanAll(A) {
       },
       finish: (t) => sp.end(t, null),
       epoch: (t) => ctx.msAt(t) / 1000,
+      // nmap.resolve：resolve_all 用 getaddrinfo（系統的 DNS，和目標的名稱一樣）；inet 只要 IPv4、inet6 只要 IPv6
+      resolve: (t, name, fam) => {
+        const ip = parseIp(String(name));
+        const addrs = ip != null ? [{ v: 4, n: ip >>> 0 }] : (withClock(st(), t, () => ctx.resolve(String(name))).addrs || []);
+        const list = addrs.filter((a) => fam === 'unspec' || (fam === 'inet') === (a.v === 4)).map((a) => (a.v === 4 ? fmtIp(a.n >>> 0) : fmtAddr6(a.n)));
+        return list.length ? list : null;
+      },
       // NSE 的 nsock：每一圈 nsock_loop 都重設紀錄等級（nmap_adjust_loglevel(o.scriptTrace())），-d2 以上或 --script-trace / --packet-trace；
       // 腳本的 socket（NSE: TCP … | …）：--script-trace 或 --packet-trace
       get nsock() { return o.debugging >= 2 || o.packetTrace || o.scriptTrace ? nsockLine : null; },

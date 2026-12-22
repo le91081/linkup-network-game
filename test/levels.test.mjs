@@ -20604,5 +20604,217 @@ console.log('\nnmap 執行中按鍵（第 65 階段：ui/term-nmap.js 的 keyWas
   ok(ra.line === 'ip r' && q8.map((k) => k.key).join('') === 'ls' && rb.line === 'ping 10.0.0.1' && rb.hi === 0 && q9.length === 1,
     'bash 讀剩下的：Backspace 刪一個，Enter 執行那一行（後面的留給下一個讀的人）；方向鍵上是上一個指令，Tab、Esc 沒有作用');
 }
+console.log('\n還沒做的 default 腳本（第 65 階段：ui/nmap-nse.js 的 ftp-bounce、*-ntlm-info、snmp.lua 的 walk、snmp-interfaces、snmp-netstat、nbns-interfaces…，engine/snmp.js 的 ipAddrTable、tcpConnTable、udpTable，ui/nmap-srv.js 的 vsftpd PORT、Postfix 的 AUTH、xrdp 的 TLS，engine/udpsrv.js 的 nmbd 名稱查詢）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { srvAt, srvReset } = await import('../src/ui/nmap-srv.js');
+  const IP = (await import('../src/engine/ip.js')).parseIp;
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  // names：系統的 DNS 認得的名稱（nmap.resolve 與目標的名稱用的 getaddrinfo）
+  const run = async (s, dev, line, names = {}) => {
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: dev, out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (x) => NOW + x * 1000, strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (x) => { if (x > (s.clock || 0)) s.clock = x; return {}; }, yieldUI: async () => {}, readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+      resolve: (n) => (names[n] ? { addrs: [{ v: 4, n: IP(names[n]) >>> 0 }] } : { addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const has = (out, re) => out.some((l) => re.test(l));
+
+  // ── (j17a) ftp-bounce ──
+  srvReset();
+  const s41 = lv('l41'), acct = s41.devices.srv.ftpUsers[0], creds = `ftp-bounce.username=${acct.user},ftp-bounce.password=${acct.pass}`;
+  const b1 = await run(s41, 'adm', '-Pn -n -p 21 --script ftp-bounce -d 10.0.99.30');
+  ok(has(b1, /^NSE: \[ftp-bounce 10\.0\.99\.30:21\] Authentication rejected: 530 Login incorrect\.$/) && !has(b1, /ftp-bounce:/) && !has(b1, /^H:.*ftp-bounce/),
+    'ftp-bounce：Ubuntu 的 vsftpd（anonymous_enable=NO）用 anonymous / IEUser@ 登不進去，-d 印 Authentication rejected: 530 Login incorrect.，沒有輸出（也不再提示還沒有做）');
+  const b2 = await run(s41, 'adm', `-Pn -n -p 21 --script ftp-bounce -v --script-args ${creds} 10.0.99.30`);
+  ok(has(b2, /^NSE: \[ftp-bounce 10\.0\.99\.30:21\] Couldn't resolve scanme\.nmap\.org, scanning 10\.0\.0\.1 instead\.$/) && has(b2, /^NSE: \[ftp-bounce 10\.0\.99\.30:21\] PORT response: 500 Illegal PORT command\.$/) && !has(b2, /ftp-bounce:/),
+    '　有帳號（--script-args ftp-bounce.username / password）：系統的 DNS 問不到 scanme.nmap.org，-v 印 Couldn\'t resolve 改用 10.0.0.1（--script 指名的腳本詳細等級多 1，訊息帶 IP:埠）；PORT 到別的位址是 500 Illegal PORT command.（port_promiscuous=NO），沒有輸出');
+  const b3 = await run(s41, 'adm', `-Pn -n -p 21 --script ftp-bounce -vv --script-args ${creds},ftp-bounce.checkhost=10.0.99.10 10.0.99.30`);
+  ok(has(b3, /^NSE: \[ftp-bounce 10\.0\.99\.30:21\] PORT \(low port\) response: 500 Illegal PORT command\.$/) && b3.includes('|_ftp-bounce: server forbids bouncing to low ports <1025'),
+    '　checkhost 是自己（控制連線的那個位址）：PORT 到 20560 埠答應了，PORT 到 80 埠（小於 1024）被拒絕 → server forbids bouncing to low ports <1025');
+  const b4 = await run(s41, 'adm', `-Pn -n -p 21 --script ftp-bounce -d --script-trace --script-args ${creds} 10.0.99.30`, { 'scanme.nmap.org': '45.33.32.156' });
+  ok(has(b4, /^NSE: TCP 10\.0\.99\.10:\d+ > 10\.0\.99\.30:21 \| 00000000: 50 4f 52 54 20 34 35 2c 33 33 2c 33 32 2c 31 35 PORT 45,33,32,15$/) && !has(b4, /Couldn't resolve/) && has(b4, /PORT response: 500 Illegal PORT command\./),
+    '　系統的 DNS 問得到 scanme.nmap.org（nmap.resolve 的 inet）：PORT 寫的就是那個位址（--script-trace 的第一行：PORT 45,33,32,15…）');
+
+  // vsftpd 的 PORT（postlogin.c 的 handle_port）
+  srvReset();
+  const env = (src) => ({ now: () => NOW, src: IP(src), local: null });
+  const talk = (sess) => {
+    let t = 0;
+    sess.open(0);
+    return (line) => { t += 2; return (sess.data(line + '\r\n', t) || []).map((e) => e.d || '').join(''); };
+  };
+  const say = talk(srvAt(s41, 'srv', IP('10.0.99.30'), 21, env('10.0.99.10')).raw());
+  const pre = say('PORT 10,0,99,10,4,1');
+  say(`USER ${acct.user}`); say(`PASS ${acct.pass}`);
+  const r = ['PORT 10,0,99,10,4,1', 'PORT 10,0,99,10,3,255', 'PORT 10,0,99,11,80,80', 'PORT 10,0,99,10,80', 'PORT 10,0,99,10,80,80,1', 'PORT 10,0,99,10,256,1', 'PORT  10,0,99,10,+4,1x', 'PORT 10,0,99,10,4,1', 'LIST'].map(say);
+  ok(pre === '530 Please login with USER and PASS.\r\n' && r[0] === '200 PORT command successful. Consider using PASV.\r\n' && r.slice(1, 6).every((x) => x === '500 Illegal PORT command.\r\n')
+    && r[6] === '200 PORT command successful. Consider using PASV.\r\n' && r[8] === '425 Failed to establish connection.\r\n',
+    'vsftpd 的 PORT：登入前 530；控制連線的位址、1024 以上的埠是 200；1023、別的位址、少一段多一段、超過 255 都是 500 Illegal PORT command.；每段是 atoi（前面的空白、+、後面的字母不算）；答應之後 LIST 連不上 425');
+  const say2 = talk(srvAt(s41, 'srv', IP('10.0.99.30'), 21, env('10.0.99.10')).raw());
+  say2(`USER ${acct.user}`); say2(`PASS ${acct.pass}`);
+  const e = ['EPSV ALL', 'PORT 10,0,99,10,4,1'].map(say2);
+  ok(e[0] === '200 EPSV ALL ok.\r\n' && e[1] === '550 Permission denied.\r\n', '　EPSV ALL 之後 PORT 是 550 Permission denied.（epsv_all）');
+  // ── (j17b) smtp-ntlm-info、telnet-ntlm-info、rdp-ntlm-info ──
+  srvReset();
+  const s147 = lv('l147');
+  const n1 = await run(s147, 'amy', '-Pn -n -p 25 --script smtp-ntlm-info -d --script-trace 172.16.1.25');
+  const at = (re) => n1.findIndex((l) => re.test(l));
+  const iStls = at(/^NSE: TCP 192\.168\.1\.21:\d+ > 172\.16\.1\.25:25 \| 00000000: 53 54 41 52 54 54 4c 53 0d 0a +STARTTLS/), iRe = at(/^NSE: TCP 192\.168\.1\.21:\d+ > 172\.16\.1\.25:25 \| SSL RECONNECT$/);
+  const iAuth = at(/^NSE: TCP 192\.168\.1\.21:\d+ > 172\.16\.1\.25:25 \| 00000000: 41 55 54 48 20 4e 54 4c 4d 0d 0a +AUTH NTLM/), i503 = at(/^NSE: TCP 192\.168\.1\.21:\d+ < 172\.16\.1\.25:25 \| 503 5\.5\.1 Error: authentication not enabled\r?$/);
+  const iBlob = at(/^NSE: TCP 192\.168\.1\.21:\d+ > 172\.16\.1\.25:25 \| TlRMTVNTUAABAAAAB4IIoAAAAAAAAAAAAAAAAAAAAAA=\r?$/), i502 = at(/^NSE: TCP 192\.168\.1\.21:\d+ < 172\.16\.1\.25:25 \| 502 5\.5\.2 Error: command not recognized\r?$/);
+  ok(iStls > 0 && iStls < iRe && iRe < iAuth && iAuth < i503 && i503 < iBlob && iBlob < i502 && !has(n1, /smtp-ntlm-info:/) && !has(n1, /^H:.*smtp-ntlm-info/),
+    'smtp-ntlm-info：EHLO、STARTTLS、交握、再 EHLO，AUTH NTLM 被 Postfix 回 503 5.5.1 Error: authentication not enabled（沒開 SASL），那一行 base64 的 NEGOTIATE 是 502；不是 334 → 沒有輸出（也不再提示還沒有做）');
+  const sayM = talk(srvAt(s147, 'mx', IP('172.16.1.25'), 25, env('192.168.1.21')).raw());
+  const m1 = ['EHLO amy', 'AUTH NTLM', ...Array(18).fill('AUTH PLAIN'), 'FOO'].map(sayM);
+  ok(m1[1] === '503 5.5.1 Error: authentication not enabled\r\n' && m1.slice(2, 20).every((x) => x === m1[1]) && m1[20] === '421 4.7.0 mx.corp.com.tw Error: too many errors\r\n',
+    '　Postfix 的 AUTH（smtpd_sasl_auth_cmd 回 -1）算一次錯：19 次 AUTH 之後再一個不認得的指令就到了 smtpd_hard_error_limit（20）');
+
+  const L41 = LEVELS.find((l) => l.id === 'l41'), sx = L41.setup();
+  L41.solve(sx);
+  sx.devices.srv.services.push({ proto: 'tcp', port: 23 }, { proto: 'tcp', port: 3389 });
+  settle(sx);
+  const t1 = await run(sx, 'adm', '-Pn -n -p 23 --script telnet-ntlm-info -d --script-trace 10.0.99.30');
+  ok(has(t1, /^NSE: TCP 10\.0\.99\.10:\d+ < 10\.0\.99\.30:23 \| 00000000: ff fb 25 ff fb 26 ff fd 18 ff fd 20 ff fd 23 ff /)
+    && has(t1, /^NSE: TCP 10\.0\.99\.10:\d+ > 10\.0\.99\.30:23 \| 00000000: ff fa 25 00 0f 00 00 20 00 00 00 02 00 00 00 4e /) && has(t1, /^NSE: TCP 10\.0\.99\.10:\d+ > 10\.0\.99\.30:23 \| CLOSE$/)
+    && !has(t1, /telnet-ntlm-info:/) && !has(t1, /^H:.*telnet-ntlm-info/),
+    'telnet-ntlm-info：先收 telnetd 的選項協商，再送 MS-TNAP 的 IAC SB AUTHENTICATION IS NTLM（長度 32、命令 2、NEGOTIATE）IAC SE；inetutils 的 auth_is 找不到 NTLM 這一型、不回 → 收不到就關，沒有輸出');
+  const r1 = await run(sx, 'adm', '-Pn -n -p 3389 --script rdp-ntlm-info -d2 --script-trace 10.0.99.30');
+  const ri = (re) => r1.findIndex((l) => re.test(l));
+  const rCr = ri(/^NSE: TCP 10\.0\.99\.10:\d+ > 10\.0\.99\.30:3389 \| 00000000: 03 00 00 2a 25 e0 00 00 00 00 00 43 6f 6f 6b 69 /), rCc = ri(/^NSE: TCP 10\.0\.99\.10:\d+ < 10\.0\.99\.30:3389 \| 00000000: 03 00 00 13 0e d0 00 00 12 34 00 02 01 08 00 01 /);
+  const rDbg = ri(/^NSE: \[rdp-ntlm-info M:[0-9a-f]+ 10\.0\.99\.30:3389\] RDP: Received ConnectionConfirm response$/), rTls = ri(/^NSE: TCP 10\.0\.99\.10:\d+ > 10\.0\.99\.30:3389 \| SSL RECONNECT$/);
+  const rNeg = ri(/^NSE: \[rdp-ntlm-info M:[0-9a-f]+ 10\.0\.99\.30:3389\] Sending NTLM NEGOTIATE\.\.$/), rTs = ri(/^NSE: TCP 10\.0\.99\.10:\d+ > 10\.0\.99\.30:3389 \| 00000000: 30 37 a0 03 02 01 60 a1 30 30 2e 30 2c a0 2a 04 /);
+  ok(rCr > 0 && rCr < rCc && rCc < rDbg && rDbg < rTls && rTls < rNeg && rNeg < rTs && has(r1, /SSL-CONNECT SUCCESS for EID \d+ \[10\.0\.99\.30:3389\]/) && has(r1, /READ EOF for EID \d+ \[10\.0\.99\.30:3389\]/)
+    && !has(r1, /rdp-ntlm-info:/) && !has(r1, /^H:.*rdp-ntlm-info/),
+    'rdp-ntlm-info：X.224 Connection Request 要 TLS 與 CredSSP，xrdp 選了 TLS（Connection Confirm 的 RDP_NEG_RSP 是 1）就等交握；交握之後的 TSRequest 不是 TPKT（xrdp_iso_recv_msg 的版本不是 3）→ 斷線，沒有 NTLMSSP、沒有輸出');
+  const r2 = await run(lv('l121'), 'pc1', '-Pn -n -p 3389 --script rdp-ntlm-info -d 198.51.100.20');
+  ok(has(r2, /^NSE: \[rdp-ntlm-info 198\.51\.100\.20:3389\] comm:exch - Unknown itut_code: 85$/) && !has(r2, /rdp-ntlm-info:/),
+    '　不說話的 3389（rdp.Comm 的逾時 5 秒）：comm:exch 拿到的是錯誤訊息 TIMEOUT，第 6 個字 U 當成 X.224 的代碼 → -d 印 Unknown itut_code: 85');
+  // ── (j17c) snmp.lua 的 Helper:walk：snmp-win32-*、snmp-hh3c-logins、snmp-processes ──
+  srvReset();
+  // --script-trace 的十六進位傾印 → 位元組（第一行帶著方向與位址，後面幾行只有位移）
+  const dumps = (out, re) => {
+    const r = [], row = /(?:^|\| )[0-9a-f]{8}: ((?:[0-9a-f]{2} ){1,16})/;
+    for (let i = 0; i < out.length; i++) {
+      if (!re.test(out[i])) continue;
+      let hex = row.exec(out[i])[1];
+      for (let j = i + 1; j < out.length && /^[0-9a-f]{8}: /.test(out[j]); j++) hex += row.exec(out[j])[1];
+      r.push(hex.trim().split(/\s+/).map((h) => String.fromCharCode(parseInt(h, 16))).join(''));
+    }
+    return r;
+  };
+  // SNMP 訊息的 PDU：tag、request-id、error-status、error-index、第一個 varbind 的 OID
+  const pduOf = (b) => {
+    const tlv = (s, i) => { let n = s.charCodeAt(i + 1), p = i + 2; if (n & 0x80) { const k = n & 0x7f; n = 0; for (let j = 0; j < k; j++) n = n * 256 + s.charCodeAt(p++); } return { t: s.charCodeAt(i), v: s.slice(p, p + n), end: p + n }; };
+    const int = (v) => [...v].reduce((a, c) => a * 256 + c.charCodeAt(0), 0);
+    const m = tlv(b, 0).v, ver = tlv(m, 0), com = tlv(m, ver.end), pdu = tlv(m, com.end);
+    const id = tlv(pdu.v, 0), es = tlv(pdu.v, id.end), ei = tlv(pdu.v, es.end), vbl = tlv(pdu.v, ei.end), vb = tlv(vbl.v, 0), o = tlv(vb.v, 0);
+    const ob = [...o.v].map((c) => c.charCodeAt(0)), oid = [Math.floor(ob[0] / 40), ob[0] % 40];
+    for (let i = 1, n = 0; i < ob.length; i++) { n = n * 128 + (ob[i] & 0x7f); if (!(ob[i] & 0x80)) { oid.push(n); n = 0; } }
+    return { tag: pdu.t, id: int(id.v), err: int(es.v), idx: int(ei.v), oid: oid.join('.'), vt: tlv(vb.v, o.end).t };
+  };
+  const WALKS = { 'snmp-win32-services': '1.3.6.1.4.1.77.1.2.3.1.1', 'snmp-win32-shares': '1.3.6.1.4.1.77.1.2.27', 'snmp-win32-software': '1.3.6.1.2.1.25.6.3.1', 'snmp-win32-users': '1.3.6.1.4.1.77.1.2.25', 'snmp-processes': '1.3.6.1.2.1.25.4.2' };
+  const ids = [...Object.keys(WALKS), 'snmp-hh3c-logins'];
+  const w1 = await run(s41, 'adm', `-sU -Pn -n -p 161 --script ${ids.join(',')} -d --script-trace 10.0.99.1`);
+  const sent = dumps(w1, /^NSE: UDP 10\.0\.99\.10:\d+ > 10\.0\.99\.1:161 \| 00000000: /).map(pduOf), got = dumps(w1, /^NSE: UDP 10\.0\.99\.10:\d+ < 10\.0\.99\.1:161 \| 00000000: /).map(pduOf);
+  const oids = sent.map((p) => p.oid).sort();
+  ok(sent.length === 7 && sent.every((p) => p.tag === 0xa1 && p.vt === 5) && JSON.stringify(oids) === JSON.stringify([...Object.values(WALKS), '1.3.6.1.4.1.2011.10.2.12.1.1.1', '1.3.6.1.4.1.25506.2.12.1.1.1'].sort())
+    && ids.every((id) => has(w1, new RegExp('^NSE: Finished ' + id + ' against 10\\.0\\.99\\.1:161\\.$'))) && !ids.some((id) => has(w1, new RegExp('^[|]_?' + id + ':'))) && !ids.some((id) => has(w1, new RegExp('^H:.*' + id))),
+    'Helper:walk 的六個腳本：每個 walk 一個 GetNext（PDU 0xa1，值是 NULL），snmp-hh3c-logins 舊的 H3C 與新的 HH3C 各走一次；IOS 的代理沒有這些表 → 第一個回答就走出去，都沒有輸出（也不再提示還沒有做）');
+  const mib2 = got.filter((p) => p.oid === '1.3.6.1.2.1.31.1.1.1.1.1'), lan = got.filter((p) => p.err === 2 && p.idx === 1);
+  ok(got.length === 7 && mib2.length === 2 && mib2.every((p) => p.tag === 0xa2 && p.err === 0) && lan.length === 5 && lan.every((p) => p.vt === 5 && sent.some((q) => q.oid === p.oid && q.id === p.id)),
+    '　v1 的 GetNext：mib-2 底下的 hrSWRun、hrSWInstalled 之後是 ifXTable（ifName.1，OID 對不上 base_oid 就停）；enterprises 的 LanManager、H3C 之後什麼都沒有 → noSuchName（error-status 2、error-index 1，varbind 是問的那個 OID）');
+  const one = sent.filter((p) => !/^1.3.6.1.4.1.(2011|25506)/.test(p.oid)).map((p) => p.id);
+  ok(one.length === 5 && new Set(one).size === 1 && one[0] < 65000 && one[0] !== 28428,
+    '　request-id 是 walk 第一個 GetNext 的時候的 nmap.clock_ms() % 65000（同一個時刻的都一樣）');
+  const w2 = await run(s41, 'adm', '-sU -Pn -n -p 161 --script snmp-hh3c-logins,snmp-win32-users -d --script-args snmp.version=v2c 10.0.99.1');
+  ok(w2.filter((l) => /^NSE: \[snmp-hh3c-logins 10\.0\.99\.1:161\] no decoder for etype: 82$/.test(l)).length === 2 && w2.filter((l) => /^NSE: \[snmp-win32-users 10\.0\.99\.1:161\] no decoder for etype: 82$/.test(l)).length === 1
+    && !has(w2, /^[|]_?snmp-/),
+    '　snmp.version=v2c：走出去的是 endOfMibView（0x82，asn1 沒有解碼器，-d 印 no decoder for etype: 82，值是 nil）；snmp-hh3c-logins 兩次');
+  const w3 = await run(s41, 'adm', '-sU -Pn -n -p 161 --script snmp-processes -d --script-args creds.snmp=:private 10.0.99.1');
+  ok(has(w3, /^Completed NSE at 09:00, 5\.\d\ds elapsed$/) && has(w3, /^NSE: Finished snmp-processes against 10\.0\.99\.1:161\.$/) && !has(w3, /^[|]_?snmp-processes/),
+    '　community 不對（creds.snmp=:private）：代理不回，Helper 的逾時 5 秒之後 walk 是 false → 沒有輸出');
+  // ── (j17d) snmp-interfaces：IF-MIB 的 ifEntry 與 IP-MIB 的 ipAddrTable ──
+  srvReset();
+  const { snmpAsk, oidOf } = await import('../src/engine/snmp.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const ifs = (out) => { const a = out.findIndex((l) => /^[|] snmp-interfaces: $/.test(l)); if (a < 0) return null; const r = []; for (let i = a + 1; i < out.length && /^[|]/.test(out[i]); i++) { r.push(out[i]); if (/^[|]_/.test(out[i])) break; } return r; };
+  const i1 = ifs(await run(s41, 'adm', '-sU -Pn -n -p 161 -sC 10.0.99.1'));
+  const MACRE = '[0-9a-f]{2}(?::[0-9a-f]{2}){5} \\(Cisco Systems\\)';
+  ok(i1 && i1.length === 10 && i1[0] === '|   GigabitEthernet0/0/0' && i1[1] === '|     IP address: 203.0.113.2  Netmask: 255.255.255.252' && new RegExp('^[|]     MAC address: ' + MACRE + '$').test(i1[2])
+    && i1[3] === '|     Type: ethernetCsmacd  Speed: 1 Gbps' && /^[|]     Traffic stats: \d+\.\d\d [KMG]b sent, \d+\.\d\d [KMG]b received$/.test(i1[4])
+    && i1[5] === '|   GigabitEthernet0/0/1' && i1[6] === '|     IP address: 10.0.99.1  Netmask: 255.255.255.0' && !i1.some((l) => /Status:/.test(l)) && /^[|]_    Traffic stats: /.test(i1[i1.length - 1]),
+    'snmp-interfaces（-sC，verbosity 0）：ifDescr、ipAddrTable 的位址與遮罩、ifPhysAddress 加上廠商、ifType 的名稱、ifSpeed、ifOutOctets / ifInOctets；不印 Status');
+  const i2 = ifs(await run(s41, 'adm', '-sU -Pn -n -p 161 --script snmp-interfaces 10.0.99.1'));
+  ok(i2 && i2.length === 12 && i2.filter((l) => l === '|     Status: up').length === 2,
+    '　用名字指定（--script snmp-interfaces）：verbosity 多 1 → 每個介面多一行 Status');
+  const sess = iosSession(() => s41.devices.rt, () => s41);
+  for (const l of ['configure terminal', 'interface GigabitEthernet0/0/0', 'shutdown', 'end']) sess.exec(l);
+  settle(s41);
+  const i3 = ifs(await run(s41, 'adm', '-sU -Pn -n -p 161 -sC 10.0.99.1')), i4 = ifs(await run(s41, 'adm', '-sU -Pn -n -p 161 --script snmp-interfaces 10.0.99.1'));
+  ok(i3 && i3[0] === '|   GigabitEthernet0/0/1' && i3.length === 5 && i4 && i4.length === 12 && i4[1] === '|     IP address: 203.0.113.2  Netmask: 255.255.255.252' && i4[4] === '|     Status: down',
+    '　介面關掉（shutdown）：-sC 只列開著的；指名的時候還在，Status: down，ipAddrTable 裡還是設定的位址');
+  for (const l of ['configure terminal', 'interface GigabitEthernet0/0/0', 'no shutdown', 'end']) sess.exec(l);
+  settle(s41);
+  const walk = (o) => snmpAsk(s41, 'adm', { op: 'walk', ip: IP('10.0.99.1'), ver: 'v2c', community: s41.devices.rt.mgmt.community, oids: [oidOf(o)], sets: [] }).lines;
+  const ipw = walk('ip');
+  ok(ipw.length === 10 && ipw[0] === 'IP-MIB::ipAdEntAddr.10.0.99.1 = IpAddress: 10.0.99.1' && ipw[3] === 'IP-MIB::ipAdEntIfIndex.203.0.113.2 = INTEGER: 1' && ipw[4] === 'IP-MIB::ipAdEntNetMask.10.0.99.1 = IpAddress: 255.255.255.0'
+    && ipw[6] === 'IP-MIB::ipAdEntBcastAddr.10.0.99.1 = INTEGER: 1' && ipw[9] === 'IP-MIB::ipAdEntReasmMaxSize.203.0.113.2 = INTEGER: 18024',
+    'snmpwalk ip：ipAddrTable 以位址為索引，一欄走完再下一欄；IOS 的 ipAdEntBcastAddr 是 1、ipAdEntReasmMaxSize 是 18024');
+  const m2 = walk('mib-2'), a = m2.findIndex((l) => /^IP-MIB::/.test(l));
+  ok(a > 0 && /^IF-MIB::ifOutErrors\.2 = /.test(m2[a - 1]) && /^UDP-MIB::udpLocalAddress\./.test(m2[a + 10]) && /^IF-MIB::ifName\.1 = /.test(m2[a + 14]),
+    '　snmpwalk mib-2：照 OID 排，ipAddrTable（4.20）在 ifTable 之後、udpTable（7.5）與 ifXTable 之前');
+  // ── (j17e) snmp-netstat：TCP-MIB 的 tcpConnTable 與 UDP-MIB 的 udpTable ──
+  srvReset();
+  const rem = await import('../src/engine/remote.js');
+  const nst = (out) => { const a = out.findIndex((l) => /^[|] snmp-netstat: $/.test(l)); if (a < 0) return null; const r = []; for (let i = a + 1; i < out.length && /^[|]/.test(out[i]); i++) { r.push(out[i]); if (/^[|]_/.test(out[i])) break; } return r; };
+  const ns0 = await run(s41, 'adm', '-sU -Pn -n -p 161 --script snmp-netstat -d 10.0.99.1');
+  ok(nst(ns0) === null && has(ns0, /^NSE: Finished snmp-netstat against 10\.0\.99\.1:161\.$/) && walk('udp').length === 4 && /^SNMPv2-SMI::mib-2\.6 = No Such Object/.test(walk('tcp')[0]),
+    'snmp-netstat：IOS 的 tcpConnTable 沒有在聽的埠（Catalyst 9300 的 snmpwalk），沒有連線的時候是空的 → 兩個表不是都有東西，沒有輸出');
+  const sso = rem.remoteOpen(s41, 'adm', 'ssh', IP('10.0.99.1'), 'admin'), tto = rem.remoteOpen(s41, 'adm', 'telnet', IP('203.0.113.2'), 'admin');
+  rem.remoteLogin(s41, sso.conn, 'admin'); rem.remoteLogin(s41, tto.conn, 'admin');
+  const ssp = sso.conn.back.dport, ttp = tto.conn.back.dport;
+  const ns1 = nst(await run(s41, 'adm', '-sU -Pn -n -p 161 --script snmp-netstat 10.0.99.1'));
+  const L = (p, l, r) => p.padEnd(4) + ' ' + l.padEnd(20) + ' ' + r;
+  ok(ns1 && ns1.length === 4 && ns1[0] === '|   ' + L('TCP', '10.0.99.1:22', '10.0.99.10:' + ssp) && ns1[1] === '|   ' + L('TCP', '203.0.113.2:23', '10.0.99.10:' + ttp)
+    && ns1[2] === '|   ' + L('UDP', '203.0.113.2:161', '*:*') && ns1[3] === '|_  ' + L('UDP', '203.0.113.2:162', '*:*'),
+    '　有 SSH 與 Telnet 的 vty 連線：TCP 一條連線一行（本機的位址:埠、對方的），UDP 是代理的 161、162（對方是 *:*）；%-4s 與 %-20s 照 string.format 補空白');
+  const nsw = walk('tcp');
+  ok(nsw.length === 10 && nsw[0] === `TCP-MIB::tcpConnState.10.0.99.1.22.10.0.99.10.${ssp} = INTEGER: established(5)` && nsw[4] === `TCP-MIB::tcpConnLocalPort.10.0.99.1.22.10.0.99.10.${ssp} = INTEGER: 22`
+    && nsw[7] === `TCP-MIB::tcpConnRemAddress.203.0.113.2.23.10.0.99.10.${ttp} = IpAddress: 10.0.99.10` && walk('udp')[0] === 'UDP-MIB::udpLocalAddress.203.0.113.2.161 = IpAddress: 203.0.113.2',
+    'snmpwalk tcp / udp：tcpConnTable 以「本機位址.埠.對方位址.埠」為索引，udpTable 以「本機位址.埠」；udpLocalAddress 是第一個有位址的介面的（不是 0.0.0.0）');
+  const rtd = s41.devices.rt;
+  Object.assign(rtd.mgmt, { ntp: '203.0.113.1', syslog: '10.0.99.30' });
+  const nsu = walk('udp').filter((l) => /udpLocalPort/.test(l)).map((l) => +l.split(': ')[1]);
+  delete rtd.mgmt.ntp; delete rtd.mgmt.syslog;
+  ok(nsu.length === 4 && nsu[0] === 123 && nsu[1] === 161 && nsu[2] === 162 && nsu[3] >= 49152 && nsu[3] < 65536,
+    '　有 ntp server 就有 123，logging host 多一個 49152 以上的暫時埠（照埠號排）');
+  rem.remoteClose(s41, sso.conn); rem.remoteClose(s41, tto.conn);
+  ok(walk('tcp').length === 1, '　登出之後 tcpConnTable 又是空的');
+
+  // ── (j17f) nbns-interfaces：Node Status 取伺服器的名稱，再問這個名稱的 NB ──
+  srvReset();
+  const s17 = lv('l17');
+  const nb1 = await run(s17, 'pc-1', '-sU -Pn -n -p 137 --script nbns-interfaces -d --script-trace 192.168.1.10');
+  const ns = dumps(nb1, /^NSE: UDP 192\.168\.1\.21:\d+ > 192\.168\.1\.10:137 \| 00000000: /), nr = dumps(nb1, /^NSE: UDP 192\.168\.1\.21:\d+ < 192\.168\.1\.10:137 \| 00000000: /);
+  const u16 = (b, i) => b.charCodeAt(i) * 256 + b.charCodeAt(i + 1);
+  ok(ns.length === 2 && nr.length === 2 && u16(ns[0], 0) === 0x1337 && u16(ns[0], 46) === 0x21 && u16(ns[1], 2) === 0x0100 && u16(ns[1], 46) === 0x20 && ns[1].slice(12, 46) === ' EGFDCACACACACACACACACACACACACACA\0'
+    && u16(nr[1], 0) === u16(ns[1], 0) && u16(nr[1], 2) === 0x8580 && u16(nr[1], 4) === 0 && u16(nr[1], 6) === 1 && nr[1].slice(12, 46) === ns[1].slice(12, 46) && u16(nr[1], 46) === 0x20
+    && u16(nr[1], 50) * 65536 + u16(nr[1], 52) === 259200 && u16(nr[1], 54) === 6 && nr[1].slice(56) === '\0\0\xc0\xa8\x01\x0a',
+    'nbns-interfaces：先問 Node Status（交易代號 0x1337），再用 dns.query 問「FS<20>」的 NB（RD 設著）；nmbd 回的交易代號照抄、QR AA RD RA 都設、QDCOUNT 0、答案的名稱照抄、TTL 259200、每個 IP 6 個位元組');
+  ok(has(nb1, /^[|] nbns-interfaces: $/) && has(nb1, /^[|]   hostname: FS$/) && has(nb1, /^[|]   interfaces: $/) && has(nb1, /^[|]_    192\.168\.1\.10$/),
+    '　輸出：hostname 與 interfaces（RDATA 每 6 個位元組的後 4 個）');
+  s17.devices.fs.docker = { containers: [] };
+  const nb2 = await run(s17, 'pc-1', '-sU -Pn -n -p 137 --script nbns-interfaces 192.168.1.10');
+  delete s17.devices.fs.docker;
+  ok(has(nb2, /^[|]     192\.168\.1\.10$/) && has(nb2, /^[|]_    172\.17\.0\.1$/),
+    '　主機上有 docker0（172.17.0.1/16）：nmbd 每個廣播子網路一個位址；sort_query_replies 把跟查詢者（192.168.1.21）開頭相同的位元多的排前面');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

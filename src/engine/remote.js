@@ -59,7 +59,7 @@ export function quietLeft(state, d) {
 function grant(state, d, conn) {
   const m = d.mgmt, now = state.clock, at = isIos(d) ? iosClock(state, d) : '';
   conn.authed = true;
-  ((state.dyn.vty ||= {})[d.id] ||= []).push({ cid: conn.cid, user: conn.user || '(line)', ip: conn.seen, proto: conn.proto, t0: now, last: now });
+  ((state.dyn.vty ||= {})[d.id] ||= []).push({ cid: conn.cid, user: conn.user || '(line)', ip: conn.seen, proto: conn.proto, t0: now, last: now, ...(conn.back ? { tcp: { ...conn.back } } : {}) });
   if (m.loginLog && m.loginLog.ok) logEvent(state, d, 5, 'SEC_LOGIN-5-LOGIN_SUCCESS', `Login Success [user: ${conn.user}] [Source: ${conn.seen}] [localport: ${conn.dport}] at ${at}`);
   logEvent(state, d, 6, '', '', `logid="0100032001" type="event" subtype="system" level="information" vd="root" logdesc="Admin login successful" user="${conn.user}" ui="${ui(conn)}" method="${conn.proto}" srcip=${conn.seen} action="login" status="success" reason="none" msg="Administrator ${conn.user} logged in successfully from ${ui(conn)}"`);
 }
@@ -104,6 +104,7 @@ export function remoteOpen(state, fromId, proto, ip, user, extra, opt) {
   if (!res.ok) return { ok: false, res, reason: res.reason };
   const d = state.devices[res.responder];
   const conn = { cid, from: fromId, to: d.id, proto, ip, user: user || '', src: res.srcIp, sport: res.sport, dport, seen: v6 ? fmtIp6(res.srcIp) : fmtIp(res.seenSrc ?? res.srcIp), tries: 0, authed: false,
+    ...(res.back && !v6 ? { back: res.back } : {}), // 設備看到的這條 IPv4 連線（本機的位址與埠、對方的；中間有 NAT 的話是轉換後的），SNMP 的 tcpConnTable 用
     ...(res.clamp ? { clamp: res.clamp } : {}), ...(v6 ? { v6: true, mss6: res.mss6 } : {}) };
   if (opt && opt.files && !d.mgmt && (d.kind === 'host' || d.kind === 'server')) { conn.files = true; return { ok: true, res, conn, kind: 'files', key: hostKey(d), auth: 'local' }; }
   const kind = isIos(d) ? 'ios' : d.kind === 'firewall' ? 'forti' : null;

@@ -11,7 +11,7 @@
 | --- | --- |
 | 正在做 | 第 65 階段：第 64 階段查到的 18 項（下面的 (j1) – (j19)） |
 | 做好的 | 第 1 – 64 階段（第 64 階段最後做的是主機的 `lsof`、`nmap` 與沒有 DHCP 時的 169.254）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (j4)、(j7)、(j9)、(j10)、(j11)、(j12)、(j14)、(j15) 時查到的九項（第 65 階段的表，❓） |
+| 等你決定 | 做 (j4)、(j7)、(j9)、(j10)、(j11)、(j12)、(j14)、(j15)、(j17) 時查到的十四項（第 65 階段的表，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -58,7 +58,11 @@
 | Nexus 與 SD-WAN Edge 的 sysDescr | ❓ | 做 (j11) 時查到的：Nexus 9000 的 sysDescr 與 CDP 的版本還是一行的 `Cisco Nexus Operating System (NX-OS) Software, Version …`，Catalyst 8300（SD-WAN）是 `Cisco IOS XE Software, Version 17.09.05a`，都沒有查證過。要不要查真的字串再改 | 小 |
 | Asterisk 沒有 endpoint | ❓ | 做 (j12) 時查到的：遊戲裡的 Asterisk 沒有 pjsip.conf 的 endpoint（identify、帳號），所以每個來源都回 401；認得的來源才回的 200 OK 現在用不到（它的 To tag 查到的是 Via 的 branch，程式裡還是 UUID，沒有改）。要不要讓關卡設定 endpoint（電話註冊、帶帳號密碼的 sip-methods / svwar 之類） | 中等 |
 | FortiSandbox 的 MAC 位址 | ❓ | 做 (j15) 時查到的：l214 的 FortiSandbox 的 MAC 是本地管理的 `02:…`，nmap 印 `(Unknown)`；真的 FortiSandbox 1000F 的網路卡是 Fortinet 的 OUI（FortiGate 在遊戲裡是）。要不要照 FortiGate 那樣給 Fortinet 的位址 | 小 |
-| (j17) 還沒做的 default 腳本 | ⬜ | 做 (f5) 時查到的：除了上面列的，default 類裡還有這些腳本在遊戲裡的伺服器對得上、現在選到了只印「還沒有做」的提示：ftp-bounce（21）、smtp-ntlm-info（25、465、587）、telnet-ntlm-info（23）、rdp-ntlm-info（xrdp 的 3389）、snmp-interfaces / snmp-netstat / snmp-processes / snmp-win32-services / snmp-win32-shares / snmp-win32-software / snmp-win32-users / snmp-hh3c-logins（161/udp）、nbns-interfaces（nmbd 的 137/udp）。照腳本的原始碼做（`nmap -sC` 就會跑到），做的時候再拆成幾步 | 中等 |
+| vsftpd 在 EPSV ALL 之後的 PASV | ❓ | 做 (j17a) 時查到的（vsftpd 的 postlogin.c）：EPSV ALL 之後 PASV 與 PORT 都走到最後的 550 Permission denied.（條件有 !p_sess->epsv_all）。(j17a) 照這個做了 PORT；nmap 的 vsftpd 模型（ui/nmap-srv.js）的 PASV 在 EPSV ALL 之後還是照樣給埠。要不要一起改 | 小 |
+| Postfix 對非 SMTP 指令的回應 | ❓ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：收到像 HTTP 標頭的行或 smtpd_forbidden_commands 裡的指令（CONNECT、GET、POST）回 `221 2.7.0 Error: I can break rules, too. Goodbye.` 就關掉，不算錯誤次數；遊戲的 Postfix 模型回的是 `421 4.7.0 <主機名稱> Error: I can break rules, too. Goodbye.`。要不要照原始碼改 | 小 |
+| Postfix 錯太多次的時機 | ❓ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：錯誤次數在讀下一個指令之前檢查，第 20 次錯的那個指令照常回它的錯誤（502、503、501…），接著馬上送 `421 4.7.0 <主機名稱> Error: too many errors` 關掉；遊戲的 Postfix 模型只在不認得的指令檢查，第 20 次的回應直接換成 421（STARTTLS 的 501 / 554、AUTH 的 503 有算次數，但不會在那一次就送 421）。要不要照原始碼改 | 小 |
+| SNMP 的介面表沒有虛擬介面 | ❓ | 做 (j17d) 時查到的（Catalyst 9300、IOS XE 16.6.2 的 snmpwalk）：真的 IOS 的 ifTable 有 SVI（Vlan1、Vlan228…）、Loopback、Null0 等，ipAddrTable 裡的位址常常就在 SVI 上（那台交換器只有 Vlan228 一列）；遊戲的代理的 ifTable 只有實體埠，所以 SVI、Loopback、子介面、Tunnel、Port-channel 的位址都不在 ipAddrTable 裡（snmp-interfaces 也看不到）。要不要把虛擬介面加進 ifTable（ifIndex 接在實體埠後面、ifType 照 IANA：propVirtual 53、softwareLoopback 24、tunnel 131、ieee8023adLag 161、l2vlan 135…） | 中等 |
+| SNMP 的 IP-MIB 其他物件 | ❓ | 做 (j17d) 時查到的（同一份 snmpwalk）：ip 群組除了 ipAddrTable 還有 ipForwarding（那台交換器是 2，沒開路由）、ipDefaultTTL（255）、ipReasmTimeout（30）與 ipRouteTable / ipNetToMediaTable 等；遊戲的代理只有 ipAddrTable，`snmpwalk ip` 只看得到這張表。要不要照各廠商補上（值要再查） | 中等 |
 | (j18) DHCP 失敗時 NetworkManager 的狀態 | ⬜ | 改 169.254 時查到的（NetworkManager 1.46 的說明文件）：DHCP 要不到位址時，遊戲的 `nmcli` 一直是 `70 (connecting (getting IP configuration))`。真的會等 `ipv4.dhcp-timeout`（預設 45 秒）逾時；`ipv4.may-fail` 預設 yes，IPv6 拿到位址的話照樣是 connected，IPv6 也沒有的話這次連線失敗、回到 `30 (disconnected)` 再自動重試（`autoconnect-retries` 預設 4 次，用完之後過一段時間才再試）。照這樣做：`nmcli` 的狀態與 journal 的訊息跟著時間變，DHCP 修好之後要等到下一次重試才拿到位址 | 中等 |
 | (j19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、limits、status、history）、完整的測試、commit | 中等 |
 
