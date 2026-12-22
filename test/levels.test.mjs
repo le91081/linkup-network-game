@@ -19985,9 +19985,10 @@ console.log('\nnmap --stats-every（ui/term-nmap.js：nmap_tty.cc 的 keyWasPres
   const tim = k.map(([, i]) => /^UDP Scan Timing: About (\d+\.\d\d)% done; ETC: 09:0\d \(0:0\d:\d\d remaining\)$/.exec(a.out[i + 1]));
   const rate = k.map(([, i]) => /^Current sending rates: \d+\.\d\d packets \/ s, \d+\.\d\d bytes \/ s\.$/.test(a.out[i + 2]));
   ok(a.code === 0 && k.length >= 5 && k.every(([m], j) => secs(m) === 10 * (j + 1) && m[4] === '0' && m[5] === '1' && m[6] === '1' && m[7] === 'UDP Scan')
-    && tim.every(Boolean) && tim.every((m, j) => j === 0 || +m[1] > +tim[j - 1][1]) && rate.every(Boolean)
+    // getCompletionFraction 最多 0.9999：最後在等 UDP 重送的時候真的 nmap 也會連印兩行 99.99%
+    && tim.every(Boolean) && tim.every((m, j) => j === 0 || +m[1] > +tim[j - 1][1] || (m[1] === '99.99' && tim[j - 1][1] === '99.99')) && rate.every(Boolean)
     && !(a.files['/tmp/u.nmap'] || []).join('\n').includes('Stats:'),
-  '-sU：從程式開始每 10 秒一行 Stats（0 hosts completed (1 up), 1 undergoing UDP Scan），接著是 UDP Scan Timing: About …% done; ETC（比例越來越大），-d 再印 Current sending rates；只印在螢幕上（-oN 沒有）');
+  '-sU：從程式開始每 10 秒一行 Stats（0 hosts completed (1 up), 1 undergoing UDP Scan），接著是 UDP Scan Timing: About …% done; ETC（比例越來越大，最後等重送的時候可能連兩行 99.99%），-d 再印 Current sending rates；只印在螢幕上（-oN 沒有）');
 
   const x = await run(lv('l20'), 'hq-pc', '--stats-every 20s -sU -p 1-200 -oX - 10.1.0.10');
   const tp = x.out.filter((l) => l.startsWith('<taskprogress '));

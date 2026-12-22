@@ -229,3 +229,9 @@
 - (j3) nmap 重送與計時 ping 的來源埠（2026-12-22）：照 scan_engine_raw.cc 的 sendIPScanProbe，-sS / -sA / -sU 和 -sF / -sN / -sX 一樣用 tryno_t 的 opaque（最低位是計時用的 ping，上面 7 位是第幾次重送或 ping 的序號）：來源埠是 base_port 加上它（sport_encode），重送一次加 2；TCP 的序號是 seq32_encode（-sA 有 ACK 旗標，放在確認號、序號是 0）。編好的值跟著探測的 `nm` 走（engine/nmapscan.js、pcap.js 的 tcpNums），所以 `--packet-trace`、擷取到的封包、對方回的 SYN-ACK / RST（確認號是序號 + 1，-sA 的 RST 序號是那個確認號）與 ICMP 錯誤引用的標頭都對得上
 - (j2) nmap -6 的預設主機探索（2026-12-22）：照 nmap.cc 的 validate_scan_lists，root 沒指定 -P 時 -6 用 DEFAULT_IPV6_PING_TYPES（沒有 ICMP Timestamp），`sudo nmap -6 ::1` 不再先印 Timestamp 的錯誤結束（會說還沒有做 -6）；`-PB` 照樣是 IPv4 的那一組，配 -6 就結束
 - (j1) ssl-date 的測試偶爾失敗（2026-12-22）：伺服器的處理時間與延遲是亂數（和真的一樣），ssl-date 兩次取樣偶爾剛好跨過整秒，伺服器的時間就不是 stagnant。TLS 伺服器那一段測試改用固定的亂數種子（mulberry32），每次跑的結果都一樣；遊戲的行為不變
+
+## 第 66 階段：第 65 階段查到的 18 項
+
+做第 65 階段時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
+
+- (k1) nmap --stats-every 的 -sU 測試偶爾失敗（2026-12-22）：nmap 的 getCompletionFraction 最多 0.9999，掃描最後在等 UDP 重送的時候真的也會連印兩行 99.99%；遊戲照這樣印，測試卻要求每一行都比前一行大。測試改成「變大，或兩行都是 99.99%」，16 個亂數種子都過（原本的條件有 4 個不過）；遊戲的行為不變
