@@ -1696,10 +1696,10 @@ test('IPv6 的 ssh / scp / sftp / ftp / tftp：scp 與 sftp 的位址要中括�
   await expect(out(page)).toContainText('Connected to 2001:db8:a::10.');
   await typeCmd(page, 'ls -l', 'bye');
   await expect(out(page)).toContainText(/-rw-r--r-- +1 u +u +1200 .* a[.]cfg/);
-  // ftp：IPv6 上是 EPSV（vsftpd 的回應後面有句點）與 EPRT |2|；epsv6 off 改送 LPSV / LPRT，vsftpd 不認得
+  // ftp：IPv6 上是 EPSV（vsftpd 的回應「(|||埠|)」後面沒有句點）與 EPRT |2|；epsv6 off 改送 LPSV / LPRT，vsftpd 不認得
   await typeCmd(page, 'clear', 'ftp 2001:db8:a::10', 'u', 'p', 'ls');
   await expect(out(page)).toContainText('230 Login successful.');
-  await expect(out(page)).toContainText(/229 Entering Extended Passive Mode \([|]{3}\d+[|]\)[.]/);
+  await expect(out(page)).toContainText(/229 Entering Extended Passive Mode \([|]{3}\d+[|]\)(?![.])/);
   await expect(out(page)).toContainText('226 Directory send OK.');
   await typeCmd(page, 'passive off', 'get a.cfg');
   await expect(out(page)).toContainText('200 EPRT command successful. Consider using EPSV.');

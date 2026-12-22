@@ -210,6 +210,8 @@
 
 做 `nmap`、dhcpcd 與改 169.254 時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
 
+- (j14) 網際網路的 DNS 沒有 www.wikipedia.org（2026-12-22）：照 Wikimedia 的 operations/dns，網際網路的 DNS 加上 `www.wikipedia.org. 86400 IN CNAME dyna.wikimedia.org.`；dyna 是依地區回答的（TTL 180 秒），台灣排第一的是新加坡的 eqsin：`103.102.166.224`（有 IPv6 的網際網路也有 AAAA `2001:df2:e500:ed1a::1`）。網際網路的 DNS 多了有 CNAME、每筆紀錄自己的 TTL 的名稱（inet.rr），dig 的 CNAME 用它自己的 TTL；`dns-recursion` 對公共 DNS、會遞迴的公司 DNS 都說 Recursion appears to be enabled，`dig`、`ping www.wikipedia.org` 也查得到
+- (j13) 終端機的 ftp 連的 vsftpd 有三處跟原始碼不一樣（2026-12-22）：主機的 ftp 連的 vsftpd 照原始碼：FEAT 沒有 UTF8（Debian 的 0007-utf8 修補，Ubuntu 預設沒開 utf8_filesystem）、EPSV 的 229 是 `(|||埠|)` 後面沒有句點、被動模式的埠在 5001–65535（pasv_min_port 的預設），和 nmap 那邊的模型一樣
 - (j10) IOS XE 的網頁沒有 X25519（2026-12-22）：IOS XE 網頁的 TLS 群組只有 secp256r1，nmap（OpenSSL 3.0）的 nsock 只送 X25519 的 key_share，交握先收到 HelloRetryRequest + ChangeCipherSpec，再送第二個 ClientHello（P-256 的金鑰），多一趟來回 —— 和 MySQL、PostgreSQL 一樣
 - (j9) Postfix 的 TLS 1.3 只送一張 NewSessionTicket（2026-12-22）：Postfix 的 tls_server.c 呼叫 SSL_CTX_set_num_tickets(ctx, 1)，465 與 STARTTLS 之後的 TLS 1.3 交握，伺服器只送一張（伺服器設定新的 `nst` 欄位；其他照 OpenSSL 的預設兩張）
 - (j8) 網際網路上的郵件伺服器的 STARTTLS（2026-12-22）：網際網路上的郵件主機跟網站一樣有公開 CA 簽的憑證（名稱是 MX 的名稱），STARTTLS 回 `220 2.0.0 Ready to start TLS`、照 Postfix 的 TLS 設定交握，不再是 `502 5.5.2 Error: command not recognized`；`--script ssl-cert -p 25` 拿得到憑證

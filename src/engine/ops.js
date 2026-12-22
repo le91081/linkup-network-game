@@ -51,6 +51,23 @@ const drift = (d) => ((hashStr(d.id + '/rtc') % 361) - 180) * 1000;
 export const ppmOf = (d) => (drift(d) < 0 ? -1 : 1) * (5 + (hashStr(d.id + '/ppm') % 46));
 const skew = (d, secs, k = 1) => secs * ppmOf(d) * 1e-3 * k; // 秒 × ppm × 10⁻⁶ × 1000 毫秒
 
+/**
+ * www.wikipedia.org（Wikimedia 的 operations/dns）：templates/wikipedia.org 的「www 1D IN CNAME dyna.wikimedia.org.」；
+ * dyna.wikimedia.org 是 gdnsd 依地區回答的（DYNA geoip!text-addrs，TTL 180 秒），geo-maps 裡台灣排第一的是新加坡的 eqsin，
+ * geo-resources 的 text-addrs：eqsin 是 103.102.166.224 與 2001:df2:e500:ed1a::1
+ */
+export const INET_WIKI = { ip: '103.102.166.224', ip6: '2001:df2:e500:ed1a::1' };
+/** 網際網路上要有 www.wikipedia.org（舊存檔裡沒有，這裡補上）：inet.rr 是有 CNAME、各自有 TTL 的名稱；有 IPv6 的網際網路（inet.dns6）也給 AAAA */
+export function ensureInetWiki(d) {
+  if (!d.inet || d.inet.transit) return;
+  let h = d.inet.hosts.find((x) => x.ip === INET_WIKI.ip);
+  if (!h) d.inet.hosts.push((h = { ip: INET_WIKI.ip, name: 'Wikimedia（新加坡 eqsin）', services: [] }));
+  const rr = (d.inet.rr ||= {});
+  if (!rr['www.wikipedia.org']) rr['www.wikipedia.org'] = { cname: 'dyna.wikimedia.org', ttl: 86400 };
+  if (!rr['dyna.wikimedia.org']) rr['dyna.wikimedia.org'] = { a: INET_WIKI.ip, ttl: 180 };
+  if (d.inet.dns6 && !h.ip6) { h.ip6 = INET_WIKI.ip6; rr['dyna.wikimedia.org'].aaaa = INET_WIKI.ip6; }
+}
+
 /** 網際網路上要有一台公用的 NTP 伺服器（舊存檔裡沒有，這裡補上） */
 export function ensureInetNtp(d) {
   if (!d.inet || d.inet.transit) return; // 只是轉送流量的 ISP 自己不提供這些服務
@@ -549,7 +566,7 @@ export function opsBefore(state) {
       }
       else booting[d.id] = c.up - now;
     }
-    if (d.kind === 'internet') { ensureInetNtp(d); ensureInetFtp(d); }
+    if (d.kind === 'internet') { ensureInetNtp(d); ensureInetFtp(d); ensureInetWiki(d); }
   }
   // 用 PoE 供電的設備（IP 電話、基地台）：交換器開始供電之後才開機。交換器重新開機，它們也跟著斷電重開
   const tbl = poeTable(state, (id) => !!down[id] || booting[id] > 0);

@@ -38,7 +38,8 @@ export const FTP_SERVER = 'vsFTPd 3.0.5';
 export const FTP_IDLE = 300, FTP_WAIT = 60, FTP_MAX_FAILS = 3;
 /** 主動模式下伺服器連回用戶端沒有回答：它的核心在第 1、3、7、15、31 秒重送 SYN，vsftpd 等到第 60 秒放棄（425） */
 export const FTP_ACTIVE_RETX = [1, 3, 7, 15, 31];
-const FEAT = ['211-Features:', ' EPRT', ' EPSV', ' MDTM', ' PASV', ' REST STREAM', ' SIZE', ' TVFS', ' UTF8', '211 End'].join('\n');
+// vsftpd 的 FEAT：Debian / Ubuntu 的 0007-utf8 修補讓 UTF8 只有 utf8_filesystem=YES 才列，Ubuntu 預設的設定沒有開
+const FEAT = ['211-Features:', ' EPRT', ' EPSV', ' MDTM', ' PASV', ' REST STREAM', ' SIZE', ' TVFS', '211 End'].join('\n');
 const NOLOGIN = '530 Please login with USER and PASS.';
 
 const newCid = (state) => 'c' + (state.dyn.cseq = (state.dyn.cseq || 0) + 1);
@@ -383,7 +384,7 @@ export function ftpPrep(state, conn, o) {
 }
 
 /**
- * 被動模式：請伺服器開一個埠（EPSV；epsv = false 是舊的 PASV）。伺服器（vsftpd 沒有設 pasv_min_port / pasv_max_port）在 1024–65535 之間隨便挑一個。
+ * 被動模式：請伺服器開一個埠（EPSV；epsv = false 是舊的 PASV）。伺服器（vsftpd 沒有設 pasv_min_port / pasv_max_port）在 5001–65535 之間隨便挑一個（tunables.c 的 pasv_min_port 預設 5001）。
  * EPSV 的回應只有埠，用戶端連的是控制連線的那個位址；PASV 的回應裡寫著伺服器自己的位址 —— 伺服器在 NAT 後面的話那是它內部的位址，
  * 路上做位址轉換的設備看得懂 FTP（ALG）才會改成對外的（priv：沒有改，用戶端會連去一個到不了的位址）。
  * 回傳 { ok, lines, ip, port, via } 或 { ok: false, lines }（還沒登入）
@@ -394,11 +395,11 @@ export function ftpPasv(state, conn, epsv = true) {
   const verb = epsv ? 'EPSV' : conn.v6 ? 'LPSV' : 'PASV';
   if (!conn.authed) { const s = say(state, conn, verb, NOLOGIN); return s.ok ? { ok: false, lines: [NOLOGIN], noauth: true } : gone(conn, s); }
   if (verb === 'LPSV') { const s = say(state, conn, verb, UNKNOWN); return s.ok ? { ok: false, lines: [UNKNOWN], unknown: true } : gone(conn, s); }
-  const seq = (state.dyn.pseq = (state.dyn.pseq || 0) + 1), port = 1024 + ((seq * 40503 + (conn.sport || 0) * 31) % 64512);
+  const seq = (state.dyn.pseq = (state.dyn.pseq || 0) + 1), port = 5001 + ((seq * 40503 + (conn.sport || 0) * 31) % (65535 - 5001 + 1));
   listenAdd(state, conn.to, port, FTP_IDLE);
   // 227 裡伺服器寫的是它自己的位址（控制連線在它那一端的位址）；用戶端照「收到的」內容去連 —— 路上的 ALG 改過就是改過的那個
-  // vsftpd 的原文：EPSV 是「(|||埠|).」（括號後面有句點）；控制連線是 IPv6 的話 PASV 寫不出自己的位址，寫 0,0,0,0
-  const s = say(state, conn, verb, epsv ? `229 Entering Extended Passive Mode (|||${port}|).` : `227 Entering Passive Mode (${conn.v6 ? '0,0,0,0' : commas(conn.back.src)},${port >> 8},${port & 255}).`);
+  // vsftpd 的原文（postlogin.c 的 handle_pasv）：EPSV 是「(|||埠|)」，後面沒有句點（PASV 的 227 才有「).」）；控制連線是 IPv6 的話 PASV 寫不出自己的位址，寫 0,0,0,0
+  const s = say(state, conn, verb, epsv ? `229 Entering Extended Passive Mode (|||${port}|)` : `227 Entering Passive Mode (${conn.v6 ? '0,0,0,0' : commas(conn.back.src)},${port >> 8},${port & 255}).`);
   if (!s.ok) { listenDrop(state, conn.to, port); return gone(conn, s); }
   let ip = conn.ip;
   if (!epsv) { const h = s.rsp.slice(s.rsp.indexOf('(') + 1, s.rsp.indexOf(')')).split(','); ip = parseIp(h.slice(0, 4).join('.')) ?? conn.ip; }

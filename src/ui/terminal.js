@@ -3664,7 +3664,8 @@ export function buildTerminal(ctx, body) {
     print(`; <<>> DiG 9.18.28-0ubuntu0.24.04.1-Ubuntu <<>> ${args.join(' ')}`, 'dim');
     print(';; global options: +cmd', 'dim');
     if (dead) { if (cfg) print(`;; communications error to ${cfg}#53: ${how}`, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + why, 'hint'); return; }
-    const answers = [...(alias ? [{ name: target, type: 'CNAME', value: alias + '.', ttl: recs[0].ttl }] : []), ...recs];
+    // CNAME 的 TTL：名稱解析給了它自己的（dnsChain.ttls）就用它的，不然跟位址一樣
+    const answers = [...(alias ? [{ name: target, type: 'CNAME', value: alias + '.', ttl: (r.dnsChain && r.dnsChain.ttls && r.dnsChain.ttls[0]) ?? recs[0].ttl }] : []), ...recs];
     print(';; Got answer:', 'dim');
     print(`;; ->>HEADER<<- opcode: QUERY, status: ${r.ok ? 'NOERROR' : 'NXDOMAIN'}, id: ${10000 + (Math.floor(st().clock * 7) % 50000)}`, r.ok ? 'dim' : 'bad');
     print(`;; flags: qr${r.auth ? ' aa' : ''} rd ra; QUERY: 1, ANSWER: ${answers.length}, AUTHORITY: 0, ADDITIONAL: 1`, 'dim');

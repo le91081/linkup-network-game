@@ -22,6 +22,20 @@ function devDns6(dev) {
   return [];
 }
 
+/**
+ * 網際網路上有完整紀錄的名稱（inet.rr = { 名稱: { cname, a, aaaa, ttl } }）：沿著 CNAME 走到最後。
+ * 回傳 { chain（別名，依序）, ttls（每一筆 CNAME 的 TTL）, final, a, aaaa, ttl（最後那個名稱的 TTL）}；不是這種名稱回傳 null
+ */
+function inetRr(sd, name) {
+  const rr = (sd.inet && sd.inet.rr) || {};
+  let n = dnsNorm(String(name));
+  if (!rr[n]) return null;
+  const chain = [], ttls = [];
+  for (let k = 0; rr[n] && rr[n].cname && k < 8; k++) { chain.push(n); ttls.push(rr[n].ttl ?? INET_TTL); n = dnsNorm(rr[n].cname); }
+  const x = rr[n] || {};
+  return { chain, ttls, final: n, a: x.a ?? sd.inet.dns[n] ?? null, aaaa: x.aaaa ?? (sd.inet.dns6 || {})[n] ?? null, ttl: x.ttl ?? INET_TTL };
+}
+
 const fnv = (s) => { let h = 0x811c9dc5; for (let n = 0; n < s.length; n++) { h ^= s.charCodeAt(n); h = Math.imul(h, 0x01000193) >>> 0; } return h >>> 0; };
 /** 網際網路上委派出去的區域（公司自己架權威伺服器的網域）：inet.zones = { 區域: { ns: [IP…], ds: { tag } | null } } */
 function delegationOf(inet, name) {
@@ -56,7 +70,8 @@ function dnsAnswer(state, q, r, six) {
   if (r.ok && !r.cached && !r.doh) {
     const ttl = Math.max(0, Math.round(r.ttl ?? INET_TTL)), c = r.dnsChain || { chain: [], final: r.canonical || q.name };
     const seq = [...c.chain, c.final || q.name].map((x) => dnsNorm(String(x)));
-    q.ans = seq.slice(0, -1).map((n, k) => ({ type: 'CNAME', name: n, value: seq[k + 1], ttl }));
+    // CNAME 有自己的 TTL 的話用它的（dnsChain.ttls），不然跟位址一樣
+    q.ans = seq.slice(0, -1).map((n, k) => ({ type: 'CNAME', name: n, value: seq[k + 1], ttl: c.ttls && c.ttls[k] != null ? c.ttls[k] : ttl }));
     q.ans.push({ type: six ? 'AAAA' : 'A', name: seq[seq.length - 1], value: six ? fmtIp6(r.ip6) : fmtIp(r.ip), ttl });
     q.aa = !!r.auth;
   } else if (!r.ok) {
@@ -172,6 +187,13 @@ function resolveName0(state, devId, name, depth = 0, opts = {}) {
     dnsChain = { chain: a.chain, final: a.final };
   } else if (isSecondary(sd) && secExpired(state, sd)) {
     return servfail(`${sd.name} 回 SERVFAIL：它是 ${zoneOrigin(sd)} 的次要伺服器，超過 expire（${Math.round((sd.dnsSecondary.zone ? +sd.dnsSecondary.zone.expire || 604800 : 604800) / 86400)} 天）都沒有從主要伺服器轉送成功，資料不再有效`);
+  } else if (sd.kind === 'internet' && inetRr(sd, name)) {
+    // 有 CNAME 的名稱：回答裡先是別名（各自的 TTL），最後是位址
+    const w = inetRr(sd, name);
+    if (six) ip6 = parseIp6(w.aaaa || ''); else ip = parseIp(w.a || '');
+    nodata = six && w.a != null && w.aaaa == null;
+    ttl = w.ttl; canonical = w.final;
+    if (w.chain.length) { alias = w.chain[0]; dnsChain = { chain: w.chain, final: w.final, ttls: w.ttls }; log.push({ dev: sd.id, kind: 'dns', text: `${w.chain.join(' → ')} 是 ${w.final} 的別名 (CNAME)` }); }
   } else if (sd.kind === 'internet') { if (six) ip6 = parseIp6((sd.inet.dns6 || {})[name] || ''); else ip = parseIp(sd.inet.dns[name] || ''); nodata = six && !!sd.inet.dns[name]; }
   else if (sd.dnsProxy) {
     log.push({ dev: sd.id, kind: 'dns', text: `${sd.name} 代為向上游 DNS 查詢` });

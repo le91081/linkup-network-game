@@ -13069,7 +13069,7 @@ console.log('\n主機的 ftp 用戶端：控制連線與資料連線（被動 / 
 
     // 被動模式（預設）：EPSV → 用戶端連過去 → LIST → 150 → 資料 → 226
     const ls = run(s, c, 'LIST', '');
-    ok(ls.ok && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)\.$/.test(ls.pv.lines[0]) && ls.pv.port >= 1024 && ls.pv.ip === parseIp('10.10.99.30') && ls.data.init === 'pc1' && ls.data.via === 'EPASV'
+    ok(ls.ok && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)$/.test(ls.pv.lines[0]) && ls.pv.port >= 5001 && ls.pv.ip === parseIp('10.10.99.30') && ls.data.init === 'pc1' && ls.data.via === 'EPASV'
       && ls.x.lines.join() === '150 Here comes the directory listing.' && ls.x.rows.length === 1 && /^-rw-r--r-- {4}1 1000 {5}1000 {5}1249050624 [A-Z][a-z]{2} \d\d \d\d:\d\d cat9k_iosxe\.17\.12\.04\.SPA\.bin$/.test(ls.x.rows[0]) && ls.fin.lines.join() === '226 Directory send OK.' && noListen(s),
       'ls（被動模式）：229 Entering Extended Passive Mode (|||埠|)，資料連線是 PC 連過去；清單是 vsftpd 的格式（擁有者是數字）；傳完那個埠就收掉');
     const get = run(s, c, 'RETR', IMG);
@@ -13815,7 +13815,7 @@ console.log('\nIPv6 的 ssh / scp / sftp / ftp / tftp：保持著的 TCP 連線�
     F.ftpPrep(st, c, op);
     const pv = F.ftpPasv(st, c, true), dc = F.ftpPasvConnect(st, c, pv), cm = F.ftpCommand(st, c, op, { data: dc.data });
     const xf = F.ftpTransfer(st, c, dc.data, op, cm), fin = F.ftpFinish(st, c, dc.data, op, xf);
-    ok(o.ok && c.v6 && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)\.$/.test(pv.lines[0]) && pv.ip === SRV && dc.ok && xf.ok && fin.lines[0] === '226 Transfer complete.',
+    ok(o.ok && c.v6 && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)$/.test(pv.lines[0]) && pv.ip === SRV && dc.ok && xf.ok && fin.lines[0] === '226 Transfer complete.',
       'ftp 連 IPv6：EPSV 的回應照 vsftpd 的原文（括號後面有句點），資料連線連到控制連線的那個位址，下載完 226');
     F.ftpPrep(st, c, op);
     const pt = F.ftpPort(st, c, true), cm2 = F.ftpCommand(st, c, op, {}), ac = F.ftpActiveConnect(st, c, pt);
@@ -19153,10 +19153,10 @@ console.log('\nDNS 的腳本（ui/nmap-nse.js 的 dns.lua、dns-nsid、dns-recur
   const a = await run('l178', 'pc-1', '-sU -Pn -p 53 --script dns-nsid,dns-recursion -d --script-trace 192.168.1.53'), ra = replies(a, '192.168.1.53');
   const b = block(a, 'dns-nsid');
   ok(b.length === 2 && b[1] === `|_  bind.version: ${VERS.bind}` && has(a, /^NSE: \[dns-nsid 192\.168\.1\.53:53\] dns\.query\(\) failed to resolve the requested query: id\.server$/)
-    && !has(a, /dns-recursion:|Recursion appears/) && has(a, /^53\/udp open  domain/),
+    && has(a, /^\|_dns-recursion: Recursion appears to be enabled$/) && has(a, /^53\/udp open  domain/),
     'BIND 9.18：id.server 沒有資料（server-id 預設 none，NODATA，-d 印 failed to resolve），NSID 不回；只輸出 bind.version');
-  ok(ra.length === 3 && ra.some((h) => h[0] === 0xde && h[1] === 0xad && h[2] === 0x81 && h[3] === 0x83) && ra.some((h) => h[0] === 0 && h[1] === 1 && h[2] === 0x85 && h[3] === 0 && h[9] === 1 && h[11] === 1),
-    'dns-recursion：www.wikipedia.org 轉送給上游，遊戲的網際網路沒有這個名稱（NXDOMAIN）：RA 有設、RCODE 是 3，腳本不說有遞迴；id.server 的回答 AA、authority 一筆、additional 是 OPT');
+  ok(ra.length === 3 && ra.some((h) => h[0] === 0xde && h[1] === 0xad && h[2] === 0x81 && h[3] === 0x80 && h[7] === 2) && ra.some((h) => h[0] === 0 && h[1] === 1 && h[2] === 0x85 && h[3] === 0 && h[9] === 1 && h[11] === 1),
+    'dns-recursion：www.wikipedia.org 轉送給上游查到了（CNAME dyna.wikimedia.org 與 A，answer 兩筆）：RA 有設、RCODE 是 0，腳本說 Recursion appears to be enabled；id.server 的回答 AA、authority 一筆、additional 是 OPT');
   // _bind view 的位元組
   const head = '\0\x01', q = (flags, name, type, opt = '') => head + flags + '\0\x01\0\0\0\0' + (opt ? '\0\x01' : '\0\0') + name.split('.').map((x) => String.fromCharCode(x.length) + x).join('') + '\0' + '\0' + String.fromCharCode(type) + '\0\x03' + opt;
   const EDNS = '\0\0\x29\x10\0\0\0\x80\0\0\x04\0\x03\0\0'; // 4096、DO、空的 NSID（dns.lua 的 addNSID）
@@ -19176,16 +19176,16 @@ console.log('\nDNS 的腳本（ui/nmap-nse.js 的 dns.lua、dns-nsid、dns-recur
 
   // dnsmasq：家用路由器的 2.89 回 NOTIMP，光纖數據機的 2.80 轉給上游
   const h = await run('l04', 'pc-1', '-sU -Pn -p 53 --script dns-nsid,dns-recursion -d --script-trace 192.168.50.1'), rh = replies(h, '192.168.50.1');
-  ok(block(h, 'dns-nsid').join('\n') === '| dns-nsid: \n|_  bind.version: dnsmasq-2.89' && rh.some((x) => x[1] === 1 && x[2] === 0x81 && x[3] === 0x84) && rh.some((x) => x[0] === 0xde && x[3] === 0x83),
-    'dnsmasq 2.89：id.server（*.server 的 CHAOS）自己回 NOTIMP、不設 AA；www.wikipedia.org 轉給上游，RA 有設');
+  ok(block(h, 'dns-nsid').join('\n') === '| dns-nsid: \n|_  bind.version: dnsmasq-2.89' && rh.some((x) => x[1] === 1 && x[2] === 0x81 && x[3] === 0x84) && rh.some((x) => x[0] === 0xde && x[3] === 0x80) && has(h, /^\|_dns-recursion: Recursion appears to be enabled$/),
+    'dnsmasq 2.89：id.server（*.server 的 CHAOS）自己回 NOTIMP、不設 AA；www.wikipedia.org 轉給上游，RA 有設、查得到');
   const o = await run('l156', 'pc', '-sU -Pn -p 53 --script dns-nsid -d --script-trace 192.168.1.1', false), ro = replies(o, '192.168.1.1');
   ok(block(o, 'dns-nsid').join('\n') === '| dns-nsid: \n|_  bind.version: dnsmasq-2.80' && ro.some((x) => x[1] === 1 && x[2] === 0x81 && x[3] === 0x85),
     'dnsmasq 2.80（光纖數據機）：answer_request 沒有 NOTIMP 那一段，id.server 轉給上游，上游回的 REFUSED 照轉');
 
   // 公共 DNS
   const c = await run('l04', 'pc-1', '-sU -Pn -p 53 --script dns-nsid 1.1.1.1'), g = await run('l04', 'pc-1', '-sU -Pn -p 53 --script dns-nsid,dns-recursion 8.8.8.8');
-  ok(block(c, 'dns-nsid').join('\n') === '| dns-nsid: \n|_  id.server: TPE' && !has(g, /dns-nsid|dns-recursion/) && has(g, /^53\/udp open  domain/),
-    'Cloudflare 的 id.server 回資料中心的機場代碼；Google 的 CHAOS 是 REFUSED，兩個查詢都失敗、沒有輸出；dns-recursion 收到回應就把埠改成 open');
+  ok(block(c, 'dns-nsid').join('\n') === '| dns-nsid: \n|_  id.server: TPE' && !has(g, /dns-nsid/) && has(g, /^\|_dns-recursion: Recursion appears to be enabled$/) && has(g, /^53\/udp open  domain/),
+    'Cloudflare 的 id.server 回資料中心的機場代碼；Google 的 CHAOS 是 REFUSED，兩個查詢都失敗、沒有輸出；dns-recursion 問 www.wikipedia.org 查得到，說有遞迴');
   const s4 = state('l04'), inet = Object.values(s4.devices).find((d) => d.kind === 'internet');
   const qg = q('\x01\0', 'id.server', 16, EDNS), gg = udpServe(s4, inet.id, IP('8.8.8.8'), 53, qg, { src: IP('203.0.113.25'), sport: 5353 }).d, cc = udpServe(s4, inet.id, IP('1.1.1.1'), 53, qg, { src: IP('203.0.113.25'), sport: 5353 }).d;
   ok(gg.endsWith('\0\0\x29\x02\0\0\0\x80\0\0\x0d\0\x03\0\x09gpdns-tpe') && gg.charCodeAt(3) === 0x85 && cc.endsWith('\0\0\x29\x04\xd0\0\0\x80\0\0\0') && cc.includes('\x03TPE'),
@@ -20348,6 +20348,59 @@ console.log('\nIOS XE 的網頁沒有 X25519（第 65 階段：nsock 的交握�
   ok(sr[0].type === 0x16 && sr[1].type === 0x17 && hs.tk === '', '之後的 ServerHello 後面沒有 ChangeCipherSpec；IOS XE 的網頁不送 NewSessionTicket（照舊）');
   const fg = at(lv('l09'), '203.0.113.18', 443).tls;
   ok(!tlsShake(fg, 'x').hrr, 'FortiGate 的管理網頁有 X25519：沒有 HelloRetryRequest');
+}
+console.log('\n主機的 ftp 連的 vsftpd 照原始碼（第 65 階段：engine/hostftp.js 的 FEAT、EPSV 與被動模式的埠）');
+{
+  const F = await import('../src/engine/hostftp.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const level = (id) => { const lv = LEVELS.find((l) => l.id === id), st = lv.setup(); lv.solve(st); settle(st); return st; };
+  const s = level('l143'), o = F.ftpOpen(s, 'pc1', parseIp('10.10.99.30')), c = o.conn;
+  F.ftpUser(s, c, 'netadmin'); F.ftpPass(s, c, 'Fw#Upgrade2026'); F.ftpPost(s, c);
+  const feat = F.ftpSimple(s, c, 'FEAT');
+  ok(feat.ok && feat.lines[0] === ['211-Features:', ' EPRT', ' EPSV', ' MDTM', ' PASV', ' REST STREAM', ' SIZE', ' TVFS', '211 End'].join('\n'),
+    'FEAT：EPRT、EPSV、MDTM、PASV、REST STREAM、SIZE、TVFS —— 沒有 UTF8（Debian 的 0007-utf8 修補：utf8_filesystem=YES 才列，Ubuntu 預設沒有開）');
+  const ports = [];
+  let fmt = true;
+  for (let k = 0; k < 40; k++) {
+    const pv = F.ftpPasv(s, c, true);
+    fmt = fmt && /^229 Entering Extended Passive Mode \(\|\|\|\d+\|\)$/.test(pv.lines[0]) && pv.lines[0].includes(`(|||${pv.port}|)`);
+    ports.push(pv.port);
+    F.ftpPasvDrop(s, c, pv);
+  }
+  ok(fmt, 'EPSV 的回應是「229 Entering Extended Passive Mode (|||埠|)」，後面沒有句點（postlogin.c；PASV 的 227 才有「).」）');
+  const pv4 = F.ftpPasv(s, c, false);
+  ok(/^227 Entering Passive Mode \(\d+,\d+,\d+,\d+,\d+,\d+\)\.$/.test(pv4.lines[0]), 'PASV 的 227 照樣是「).」結尾');
+  F.ftpPasvDrop(s, c, pv4);
+  ok(ports.every((p) => p >= 5001 && p <= 65535) && new Set(ports).size > 30, '被動模式的埠在 5001–65535 之間（tunables.c 的 pasv_min_port 預設 5001），每次不一樣');
+}
+console.log('\n網際網路的 DNS 有 www.wikipedia.org（第 65 階段：engine/ops.js 的 ensureInetWiki、engine/sim/resolve.js 的 inet.rr）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { resolveName, transact } = await import('../src/engine/sim.js');
+  const { fmtIp6 } = await import('../src/engine/ip6.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const s = lv('l20');
+  const r = resolveName(s, 'hq-pc', 'www.wikipedia.org', 0, { nocache: true });
+  ok(r.ok && r.ip === parseIp('103.102.166.224') && r.ttl === 180 && r.alias === 'www.wikipedia.org' && r.canonical === 'dyna.wikimedia.org' && r.dnsChain.ttls[0] === 86400,
+    'www.wikipedia.org 是 dyna.wikimedia.org 的別名（CNAME，TTL 1 天）；dyna 在台灣拿到新加坡 eqsin 的 103.102.166.224（TTL 180 秒）');
+  const w = resolveName(s, 'hq-pc', 'www.wikipedia.org', 0, { nocache: true, server: parseIp('8.8.8.8'), at: 'inet' }).wire;
+  ok(w.rcode === 0 && w.ans.length === 2 && w.ans[0].type === 'CNAME' && w.ans[0].name === 'www.wikipedia.org' && w.ans[0].value === 'dyna.wikimedia.org' && w.ans[0].ttl === 86400
+    && w.ans[1].type === 'A' && w.ans[1].name === 'dyna.wikimedia.org' && w.ans[1].value === '103.102.166.224' && w.ans[1].ttl === 180,
+  '線路上的回答：answer 兩筆，CNAME 與 A 各自的 TTL（operations/dns 的 1D 與 DYNA 的 180）');
+  ok(transact(s, 'hq-pc', { proto: 'icmp', dst: parseIp('103.102.166.224') }).ok, 'ping 那個位址：網際網路上有這台（Wikimedia 的新加坡資料中心）');
+  ok(resolveName(s, 'hq-pc', 'www.wikipedia.org', 0, { nocache: true, type: 'AAAA' }).nodata, '網際網路沒有 IPv6 的關卡：跟其他名稱一樣沒有 AAAA（名稱存在）');
+  const v6 = lv('l118'), a6 = resolveName(v6, 'pc1', 'www.wikipedia.org', 0, { nocache: true, type: 'AAAA' });
+  ok(a6.ok && fmtIp6(a6.ip6) === '2001:df2:e500:ed1a::1', '網際網路有 IPv6 的關卡：AAAA 是 eqsin 的 2001:df2:e500:ed1a::1');
+  const out = [];
+  await nmapRun(['nmap', ...'-sU -Pn -n -p 53 --script dns-recursion 8.8.8.8'.split(' ')], {
+    root: true, env: {}, user: 'root', state: () => s, devId: 'hq-pc', out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+    msAt: (t) => NOW + t * 1000, strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+    sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; }, yieldUI: async () => {}, readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+    resolve: () => ({ addrs: [], eai: 'Name or service not known' }), rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+  });
+  ok(out.includes('|_dns-recursion: Recursion appears to be enabled'), 'dns-recursion 對 8.8.8.8：問 www.wikipedia.org 查得到（RA、NOERROR），說 Recursion appears to be enabled');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
