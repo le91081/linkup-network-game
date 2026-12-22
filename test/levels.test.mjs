@@ -20473,6 +20473,16 @@ console.log('\nIOS 的 sysDescr 是 show version 開頭的四行（第 65 階段
   '　IOS XE（Catalyst 9300、ISR 4331）：先一行 Cisco IOS XE Software, Version，接著同樣的四行（9300 是 CAT9K_IOSXE，不是 X86_64_LINUX_IOSD；fc 照映像，不是一律 fc3）');
   const { IMAGES } = await import('../src/engine/files.js');
   ok(IMAGES['c2960cx-universalk9-mz.152-7.E8.bin'] && IMAGES['c2960cx-universalk9-mz.152-7.E10.bin'] && !Object.keys(IMAGES).some((k) => /c2960c405ex/.test(k)), '　原廠映像的清單：2960-CX 的 E8、E10 都是 c2960cx-universalk9-mz');
+  // ── 第 66 階段 (k11)：Nexus 9000 的 sysDescr 是 NX-OS 自己的一行（CDP 不一樣）；Catalyst 8300 是 c8000be 的四行 ──
+  const { sysDescrOf } = await import('../src/engine/disc.js');
+  const { makeDevice } = await import('../src/engine/model.js');
+  const nx = makeDevice('n93180', 'nx'), nxd = sysDescrOf(nx), c8 = makeDevice('c8300', 'c8');
+  ok(nxd === 'Cisco NX-OS(tm) Nexus9000 C93180YC-FX, Software (NXOS 64-bit), Version 10.3(4a), RELEASE SOFTWARE Copyright (c) 2002-2023 by Cisco Systems, Inc. Compiled 11/2/2023 12:00:00'
+    && versionOf(nx) === 'Cisco Nexus Operating System (NX-OS) Software, Version 10.3(4a)' && /^Cisco NX-OS\(tm\) Nexus9000 C9364C-GX, Software \(NXOS 64-bit\), /.test(sysDescrOf(makeDevice('n9364', 'x'))),
+  '　Nexus 9000：sysDescr 是「Cisco NX-OS(tm) Nexus9000 <機型>, Software (NXOS 64-bit), Version …, RELEASE SOFTWARE Copyright … Compiled …」一行；CDP 的版本照樣是 Cisco Nexus Operating System (NX-OS) Software, Version 10.3(4a)');
+  const c8d = sysDescrOf(c8).split('\r\n');
+  ok(c8d.length === 4 && c8d[0] === 'Cisco IOS Software [Cupertino], c8000be Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version 17.9.5a, RELEASE SOFTWARE (fc1)' && c8d[3] === 'Compiled Mon 12-Feb-24 12:05 by mcpre' && versionOf(c8) === sysDescrOf(c8),
+    '　Catalyst 8300（SD-WAN Edge）：跟 ISR 一樣是四行，平台是 c8000be（不再是一行的「Cisco IOS XE Software, Version 17.09.05a」）；CDP 也是這四行');
 }
 console.log('\nAsterisk 回陌生來源的 SIP 要求是 401（第 65 階段：engine/udpsrv.js 的 pjsipOptions，res_pjsip 的 artificial endpoint）');
 {

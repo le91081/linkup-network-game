@@ -12,7 +12,7 @@
 // state.dyn.ndCnt[設備]    = { cdpOut, cdpIn, lldpOut, lldpIn }                       show cdp / lldp traffic
 import { CATALOG, linkInfo } from './model.js';
 import { fmtIp } from './ip.js';
-import { factoryVer, iosBanner, iosHead, isCiscoOs, PLATFORM } from './files.js';
+import { factoryVer, iosBanner, iosHead, isCiscoOs, nxosSysDescr, PLATFORM } from './files.js';
 
 const isPhone = (d) => !!(CATALOG[d.model] || {}).phone;
 
@@ -85,9 +85,18 @@ export function versionOf(d) {
   if (isPhone(d)) return CATALOG[d.model].vendor === 'Cisco' ? 'sip88xx.14-2-1-0101-27' : 'Yealink SIP-T54W 96.86.0.70';
   if (PLATFORM[d.model] === 'n9k') return `Cisco Nexus Operating System (NX-OS) Software, Version ${v || '10.3(4a)'}`;
   if (PLATFORM[d.model] === 'c2960cx') return iosHead('c2960cx', v || '15.2(7)E10').join('\r\n');
+  // Catalyst 8300（SD-WAN 的 controller mode 一樣是 universalk9 的映像）：跟 ISR 一樣是 show version 開頭那四行，平台是 c8000be
+  if (d.model === 'c8300') return iosBanner('c8000be', '17.9.5a').join('\r\n');
   if (ciscoAp(d)) return 'Cisco AP Software, (ap1g7), C9120, RELEASE SOFTWARE, Version 17.9.5.47';
   if (d.kind === 'ap') return 'UniFi U6-Lite 6.6.77';
   return `Cisco IOS XE Software, Version ${v || '17.09.05a'}`;
+}
+/**
+ * SNMP 的 sysDescr：IOS / IOS XE 跟 CDP 一樣是 show version 開頭那四行；Nexus 9000 是 NX-OS 自己的一行（files.js 的 nxosSysDescr），跟 CDP 的「Cisco Nexus Operating System (NX-OS) Software, Version …」不一樣
+ */
+export function sysDescrOf(d) {
+  if (PLATFORM[d.model] === 'n9k') return nxosSysDescr('C' + CATALOG[d.model].title.replace(/^Cisco Nexus /, '').split(/[\s（]/)[0], (d.fw && d.fw.ver) || factoryVer('n9k'));
+  return versionOf(d);
 }
 /** 通告裡的管理位址：交換器是管理用的 SVI，其他設備用送出的那個介面，沒有就用第一個有 IP 的介面 */
 function mgmtAddr(d, pid) {

@@ -13,7 +13,7 @@ import { isNexus } from './mtu.js';
 import { uptimeOf, longIf, vtyRows, ntpServers } from './ops.js';
 import { mgmtSpec } from './mgmtsrc.js';
 import { isIos } from './ios.js';
-import { versionOf } from './disc.js';
+import { sysDescrOf } from './disc.js';
 
 export const POLL = 60; // 網管伺服器每 60 秒輪詢一次
 const HIST = 30;
@@ -172,8 +172,8 @@ export function mibRows(state, d) {
   const add = (oid, name, type, val, set) => rows.push({ oid, name, type, val, ...(set ? { set } : {}) });
   const str = (obj, key) => (t, v) => { if (t !== 's') return 'wrongType'; if (v) obj[key] = v; else delete obj[key]; return null; };
   const ent = isIos(d) ? '9.1' : d.kind === 'firewall' ? '12356.101.1' : '8072.3.2.10';
-  // IOS 的 sysDescr：show version 開頭那四行（\r\n 接起來），DisplayString 最多 255 個位元組，超過的截掉（ISR 的 17.9.5a 截在「by m」）
-  add(SYS + '.1.0', 'SNMPv2-MIB::sysDescr.0', 'STRING', isIos(d) ? versionOf(d).slice(0, 255) : w.sys.descr);
+  // IOS 的 sysDescr：show version 開頭那四行（\r\n 接起來），NX-OS 是一行（disc.js 的 sysDescrOf）；DisplayString 最多 255 個位元組，超過的截掉（ISR 的 17.9.5a 截在「by m」）
+  add(SYS + '.1.0', 'SNMPv2-MIB::sysDescr.0', 'STRING', isIos(d) ? sysDescrOf(d).slice(0, 255) : w.sys.descr);
   add(SYS + '.2.0', 'SNMPv2-MIB::sysObjectID.0', 'OID', 'SNMPv2-SMI::enterprises.' + ent);
   add(SYS + '.3.0', 'DISMAN-EVENT-MIB::sysUpTimeInstance', 'Timeticks', timeticks(w.sys.uptime));
   add(SYS + '.4.0', 'SNMPv2-MIB::sysContact.0', 'STRING', w.sys.contact, str(m, 'contact'));

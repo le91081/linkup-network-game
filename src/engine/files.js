@@ -66,7 +66,24 @@ const IOS_BUILD = {
   'isr4300 16.12.4': ['fc5', 2020, 'Thu 09-Jul-20 21:44'], 'isr4300 17.3.4a': ['fc3', 2021, 'Tue 20-Jul-21 05:06'],
   'isr4300 17.6.5': ['fc2', 2023, 'Wed 25-Jan-23 16:08'], 'isr4300 17.9.5a': ['fc1', 2024, 'Mon 12-Feb-24 12:05'], 'isr4400 17.9.5a': ['fc1', 2024, 'Mon 12-Feb-24 12:05'],
   'cat9k 17.6.5': ['fc2', 2023, 'Wed 25-Jan-23 16:15'], 'cat9k 17.9.5': ['fc1', 2024, 'Tue 30-Jan-24 15:48'], 'cat9k 17.12.4': ['fc3', 2024, 'Tue 23-Jul-24 09:40'],
+  // Catalyst 8300（c8000be）的 17.9.5a 找不到實機的輸出：fc、年份與時間用同一版 ISR 4300 的（軟體名稱的寫法照 LibreNMS 收的 c8000be 17.9.8、17.12.3）
+  'c8000be 17.9.5a': ['fc1', 2024, 'Mon 12-Feb-24 12:05'],
 };
+/**
+ * NX-OS 每一版的 [版權的最後一年, 編譯的時間]：SNMP 的 sysDescr 最後的 Compiled（show version 的 NXOS compile time 前半段）。
+ * 10.3(4a) 找不到實機的輸出：年份照發行的 2023，時間用 Cisco 的發行說明上的發行日（2023-11-02）加上 NX-OS 常見的 12:00:00
+ */
+const NXOS_BUILD = { '10.3(4a)': [2023, '11/2/2023 12:00:00'] };
+/**
+ * Nexus 9000 的 SNMP sysDescr：一行（LibreNMS 收的 10.2(2)、10.5(2)：「Cisco NX-OS(tm) Nexus9000 C93240YC-FX2, Software (NXOS 64-bit), Version 10.2(2), RELEASE SOFTWARE
+ * Copyright (c) 2002-2021 by Cisco Systems, Inc. Compiled 12/14/2021 23:00:00」）；CDP 的版本是另一種寫法（disc.js 的 versionOf）。chassis：C93180YC-FX 這種（型號去掉 N9K-）
+ */
+export function nxosSysDescr(chassis, ver) {
+  const b = NXOS_BUILD[ver];
+  return `Cisco NX-OS(tm) Nexus9000 ${chassis}, Software (NXOS 64-bit), Version ${ver}, RELEASE SOFTWARE${b ? ` Copyright (c) 2002-${b[0]} by Cisco Systems, Inc. Compiled ${b[1]}` : ''}`;
+}
+/** IOS XE 各平台的軟體名稱（Cisco IOS Software [代號], 這一段, Version …） */
+const XE_SW = { cat9k: 'Catalyst L3 Switch Software (CAT9K_IOSXE)', isr4300: 'ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M)', c8000be: 'c8000be Software (X86_64_LINUX_IOSD-UNIVERSALK9-M)' };
 /** IOS XE 每一版的代號（Cisco IOS Software [代號]） */
 const XE_TRAIN = { '16.12': 'Gibraltar', '17.3': 'Amsterdam', '17.6': 'Bengaluru', '17.9': 'Cupertino', '17.12': 'Dublin' };
 /**
@@ -78,7 +95,7 @@ export function iosBanner(p, ver) {
   if (!b) return null;
   const [fc, year, at] = b;
   const sw = p === 'c2960cx' ? 'Cisco IOS Software, C2960CX Software (C2960CX-UNIVERSALK9-M)'
-    : `Cisco IOS Software [${XE_TRAIN[String(ver).split('.').slice(0, 2).join('.')]}], ${p === 'cat9k' ? 'Catalyst L3 Switch Software (CAT9K_IOSXE)' : 'ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M)'}`;
+    : `Cisco IOS Software [${XE_TRAIN[String(ver).split('.').slice(0, 2).join('.')]}], ${XE_SW[p] || XE_SW.isr4300}`;
   return [`${sw}, Version ${ver}, RELEASE SOFTWARE (${fc})`, 'Technical Support: http://www.cisco.com/techsupport', `Copyright (c) 1986-${year} by Cisco Systems, Inc.`, `Compiled ${at} by mcpre`];
 }
 /** iosBanner；沒有這個映像的編譯資訊（不知道 fc 與編譯時間）的話，只有軟體名稱那一行與 Technical Support */
@@ -86,7 +103,7 @@ export function iosHead(p, ver) {
   const b = iosBanner(p, ver);
   if (b) return b;
   const sw = p === 'c2960cx' ? 'Cisco IOS Software, C2960CX Software (C2960CX-UNIVERSALK9-M)'
-    : `Cisco IOS Software [${XE_TRAIN[String(ver).split('.').slice(0, 2).join('.')] || 'Cupertino'}], ${p === 'cat9k' ? 'Catalyst L3 Switch Software (CAT9K_IOSXE)' : 'ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M)'}`;
+    : `Cisco IOS Software [${XE_TRAIN[String(ver).split('.').slice(0, 2).join('.')] || 'Cupertino'}], ${XE_SW[p] || XE_SW.isr4300}`;
   return [`${sw}, Version ${ver}, RELEASE SOFTWARE`, 'Technical Support: http://www.cisco.com/techsupport'];
 }
 /** 沒有 d.fw 的設備（還沒用到 flash）：出廠的版本 */
