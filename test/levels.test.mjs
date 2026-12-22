@@ -19034,12 +19034,12 @@ console.log('\nFTP 與 SMTP 的腳本（ui/nmap-nse.js 的 ftp-anon、ftp-syst�
   ok(bl.text === '425 Security: Bad IP connecting.\r\n' && bdata.length === 1 && bdata[0].close === 'fin', '資料連線從別的位址連來（pasv_promiscuous=NO）：425 Security: Bad IP connecting.，那條連線直接關掉');
   srvReset();
 
-  // smtp-commands：Postfix 的 EHLO 整理成一行；HELP 是 502（Postfix 不認得），只有 EHLO 那一段
+  // smtp-commands：Postfix 的 EHLO 整理成一行；HELP 是 500（Postfix 不認得；3.8 從 502 改成 500），只有 EHLO 那一段
   const sm = await run('l147', 'amy', '-Pn -d3 -p 25,587 --script smtp-commands 172.16.1.25');
   const LINE = '|_smtp-commands: mx.corp.com.tw, PIPELINING, SIZE 10240000, VRFY, ETRN, STARTTLS, ENHANCEDSTATUSCODES, 8BITMIME, DSN, SMTPUTF8, CHUNKING';
-  ok(sm[idx(sm, /^25\/tcp +open/) + 1] === LINE && sm[idx(sm, /^587\/tcp +open/) + 1] === LINE && has(sm, /^NSE: \[smtp-commands M:[0-9a-f]+ 172\.16\.1\.25:25\] SMTP: check_smtp_reply failed: HELP 502 5\.5\.2 Error: command not recognized\r?$/)
+  ok(sm[idx(sm, /^25\/tcp +open/) + 1] === LINE && sm[idx(sm, /^587\/tcp +open/) + 1] === LINE && has(sm, /^NSE: \[smtp-commands M:[0-9a-f]+ 172\.16\.1\.25:25\] SMTP: check_smtp_reply failed: HELP 500 5\.5\.2 Error: command not recognized\r?$/)
     && has(sm, /^NSE: \[smtp-commands M:[0-9a-f]+ 172\.16\.1\.25:25\] SMTP: sending 'QUIT'\.$/) && !has(sm, /^H:smtp/),
-    'smtp-commands：EHLO 的回應拿掉 250-、換行變「, 」；HELP 回 502 不是 211 / 214，送 QUIT，結果只有 EHLO 那一段');
+    'smtp-commands：EHLO 的回應拿掉 250-、換行變「, 」；HELP 回 500 不是 211 / 214，送 QUIT，結果只有 EHLO 那一段');
   const sd = await run('l147', 'amy', '-Pn -p 25 --script smtp-commands --script-args smtp-commands.domain=probe.example --script-trace 172.16.1.25');
   ok(has(sd, /> 172\.16\.1\.25:25 \| 00000000: 45 48 4c 4f 20 70 72 6f 62 65 2e 65 78 61 6d 70 EHLO probe.examp/), 'smtp-commands.domain：EHLO 送的是參數給的名稱');
   const sp = await run('l147', 'amy', '-Pn -p 25 --script smtp-commands 198.51.100.25');
@@ -20287,10 +20287,10 @@ console.log('\n先打招呼的伺服器（第 65 階段：ui/nmap-srv.js 的 lin
   const s147 = lv('l147');
   const pf = srvAt(s147, Object.values(s147.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp('172.16.1.25'))).id, parseIp('172.16.1.25'), 25, { now: () => NOW }).raw();
   const g0 = pf.open(10)[0], early = pf.data('HELP\r\n', 10.0001)[0];
-  ok(/^220 /.test(g0.d) && /^502 /.test(early.d) && 10.0001 + early.dt > 10 + g0.dt,
-    'Postfix：一連上就送的指令在核心的緩衝區裡等，送完 220 才讀，回應（502）比 220 晚');
+  ok(/^220 /.test(g0.d) && /^500 /.test(early.d) && 10.0001 + early.dt > 10 + g0.dt,
+    'Postfix：一連上就送的指令在核心的緩衝區裡等，送完 220 才讀，回應（500）比 220 晚');
   const late = pf.data('HELP\r\n', 10 + g0.dt + 0.01)[0];
-  ok(/^502 /.test(late.d) && late.dt < 0.001, '220 送出去之後才到的：照常馬上處理');
+  ok(/^500 /.test(late.d) && late.dt < 0.001, '220 送出去之後才到的：照常馬上處理');
   const s143 = lv('l143');
   const vs = srvAt(s143, Object.values(s143.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp('10.10.99.30'))).id, parseIp('10.10.99.30'), 21, { now: () => NOW, src: parseIp('10.10.10.21') }).raw();
   const v0 = vs.open(5)[0], ve = vs.data('SYST\r\n', 5.00001)[0];
@@ -20706,13 +20706,24 @@ console.log('\n還沒做的 default 腳本（第 65 階段：ui/nmap-nse.js 的 
   const at = (re) => n1.findIndex((l) => re.test(l));
   const iStls = at(/^NSE: TCP 192\.168\.1\.21:\d+ > 172\.16\.1\.25:25 \| 00000000: 53 54 41 52 54 54 4c 53 0d 0a +STARTTLS/), iRe = at(/^NSE: TCP 192\.168\.1\.21:\d+ > 172\.16\.1\.25:25 \| SSL RECONNECT$/);
   const iAuth = at(/^NSE: TCP 192\.168\.1\.21:\d+ > 172\.16\.1\.25:25 \| 00000000: 41 55 54 48 20 4e 54 4c 4d 0d 0a +AUTH NTLM/), i503 = at(/^NSE: TCP 192\.168\.1\.21:\d+ < 172\.16\.1\.25:25 \| 503 5\.5\.1 Error: authentication not enabled\r?$/);
-  const iBlob = at(/^NSE: TCP 192\.168\.1\.21:\d+ > 172\.16\.1\.25:25 \| TlRMTVNTUAABAAAAB4IIoAAAAAAAAAAAAAAAAAAAAAA=\r?$/), i502 = at(/^NSE: TCP 192\.168\.1\.21:\d+ < 172\.16\.1\.25:25 \| 502 5\.5\.2 Error: command not recognized\r?$/);
+  const iBlob = at(/^NSE: TCP 192\.168\.1\.21:\d+ > 172\.16\.1\.25:25 \| TlRMTVNTUAABAAAAB4IIoAAAAAAAAAAAAAAAAAAAAAA=\r?$/), i502 = at(/^NSE: TCP 192\.168\.1\.21:\d+ < 172\.16\.1\.25:25 \| 500 5\.5\.2 Error: command not recognized\r?$/);
   ok(iStls > 0 && iStls < iRe && iRe < iAuth && iAuth < i503 && i503 < iBlob && iBlob < i502 && !has(n1, /smtp-ntlm-info:/) && !has(n1, /^H:.*smtp-ntlm-info/),
-    'smtp-ntlm-info：EHLO、STARTTLS、交握、再 EHLO，AUTH NTLM 被 Postfix 回 503 5.5.1 Error: authentication not enabled（沒開 SASL），那一行 base64 的 NEGOTIATE 是 502；不是 334 → 沒有輸出（也不再提示還沒有做）');
+    'smtp-ntlm-info：EHLO、STARTTLS、交握、再 EHLO，AUTH NTLM 被 Postfix 回 503 5.5.1 Error: authentication not enabled（沒開 SASL），那一行 base64 的 NEGOTIATE 是 500（不認得的指令）；不是 334 → 沒有輸出（也不再提示還沒有做）');
   const sayM = talk(srvAt(s147, 'mx', IP('172.16.1.25'), 25, env('192.168.1.21')).raw());
   const m1 = ['EHLO amy', 'AUTH NTLM', ...Array(18).fill('AUTH PLAIN'), 'FOO'].map(sayM);
   ok(m1[1] === '503 5.5.1 Error: authentication not enabled\r\n' && m1.slice(2, 20).every((x) => x === m1[1]) && m1[20] === '421 4.7.0 mx.corp.com.tw Error: too many errors\r\n',
     '　Postfix 的 AUTH（smtpd_sasl_auth_cmd 回 -1）算一次錯：19 次 AUTH 之後再一個不認得的指令就到了 smtpd_hard_error_limit（20）');
+  // ── 第 66 階段 (k6)：Postfix 3.8.6 的 smtpd_proto 對非 SMTP 的指令 ──
+  const pfx = () => talk(srvAt(s147, 'mx', IP('172.16.1.25'), 25, env('192.168.1.21')).raw());
+  const BYE = '221 2.7.0 Error: I can break rules, too. Goodbye.\r\n';
+  const f1 = ['GET / HTTP/1.1', 'get /', 'CONNECT x:443 HTTP/1.1', 'Host: example.com', 'User-Agent:curl', 'X-a.b_c/1:', '123 abc', '/etc'].map((l) => pfx()(l));
+  ok(f1.every((x) => x === BYE), '　GET、小寫的 get、CONNECT、像標頭的（Host:、User-Agent:curl、X-a.b_c/1:）、第一個字元不是英文字母的（regexp:{{/^[^A-Z]/ Bogus}}）：221 2.7.0 Error: I can break rules, too. Goodbye.（沒有主機名稱）');
+  const f2 = pfx(), f2a = ['EHLO amy', 'HELP', 'Host : x', 'FOO bar:'].map(f2);
+  ok(/^250-/.test(f2a[0]) && f2a.slice(1).every((x) => x === '500 5.5.2 Error: command not recognized\r\n'), '　HELP、`Host : x`（第一個字沒有冒號）、`FOO bar:`：500 5.5.2 Error: command not recognized（3.8 從 502 改成 500）');
+  const f3 = pfx(), f3a = ['EHLO \xe4\xb8', 'EHLO \xe4\xb8\xad', '\x16\x03\x01'].map(f3);
+  ok(f3a[0] === '500 5.5.2 Error: bad UTF-8 syntax\r\n' && /^250-/.test(f3a[1]) && f3a[2] === BYE, '　不是合法的 UTF-8 先回 500 5.5.2 Error: bad UTF-8 syntax（合法的中文照常）；控制字元開頭的是 Bogus');
+  const f4 = pfx(), f4a = [...Array(19).fill('FOO'), 'GET /'].map(f4);
+  ok(f4a[19] === BYE, '　221 不算錯誤次數：19 次錯之後的 GET 還是 221（不是 421）');
 
   const L41 = LEVELS.find((l) => l.id === 'l41'), sx = L41.setup();
   L41.solve(sx);

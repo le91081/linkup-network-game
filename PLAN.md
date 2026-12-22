@@ -49,8 +49,7 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k6) Postfix 對非 SMTP 指令的回應 | ⬜ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：收到像 HTTP 標頭的行或 smtpd_forbidden_commands 裡的指令（CONNECT、GET、POST）回 `221 2.7.0 Error: I can break rules, too. Goodbye.` 就關掉，不算錯誤次數；遊戲的 Postfix 模型回的是 `421 4.7.0 <主機名稱> Error: I can break rules, too. Goodbye.`。照原始碼改（221、不算錯誤次數） | 小 |
-| (k7) Postfix 錯太多次的時機 | ⬜ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：錯誤次數在讀下一個指令之前檢查，第 20 次錯的那個指令照常回它的錯誤（502、503、501…），接著馬上送 `421 4.7.0 <主機名稱> Error: too many errors` 關掉；遊戲的 Postfix 模型只在不認得的指令檢查，第 20 次的回應直接換成 421（STARTTLS 的 501 / 554、AUTH 的 503 有算次數，但不會在那一次就送 421）。照原始碼改：每一種錯誤都算次數，讀下一個指令之前檢查 | 小 |
+| (k7) Postfix 錯太多次的時機 | ⬜ | 照同一份原始碼（smtpd.c 的 smtpd_proto、smtpd_chat.c 的 vsmtpd_chat_reply）：每一個回 -1 的指令與 bad syntax、bad UTF-8、不認得的指令都算一次錯（HELO / EHLO 沒有名稱的 501 現在沒算）；錯誤次數在讀下一行之前檢查，第 20 次（smtpd_hard_error_limit）錯的那個指令照常回它的錯誤，接著馬上送 `421 4.7.0 <主機名稱> Error: too many errors` 關掉；錯了 10 次（smtpd_soft_error_limit）以上，每一個回應（包括 421 與 221）先等 1 秒（smtpd_error_sleep_time）才送 | 小 |
 | (k8) FortiSandbox 的 MAC 位址 | ⬜ | 做 (j15) 時查到的：l214 的 FortiSandbox 的 MAC 是本地管理的 `02:…`，nmap 印 `(Unknown)`；真的 FortiSandbox 1000F 的網路卡是 Fortinet 的 OUI（FortiGate 在遊戲裡是）。照 FortiGate 那樣給 Fortinet 的 OUI（查證 1000F 用的是哪一個） | 小 |
 | (k9) Asterisk 的 endpoint | ⬜ | 做 (j12) 時查到的：遊戲裡的 Asterisk 沒有 pjsip.conf 的 endpoint（identify、帳號），所以每個來源都回 401；認得的來源才回的 200 OK 現在用不到（它的 To tag 查到的是 Via 的 branch，程式裡還是 UUID，沒有改）。先查 Asterisk 的 res_pjsip（identify、auth、registrar）再做：關卡設定 endpoint，認得的來源回 200 OK（To tag 照真的），電話註冊、帶帳號密碼的 sip-methods / svwar 之類 | 中等 |
 | (k10) show version 的開頭與映像名稱 | ⬜ | 做 (j11) 時查到的：show version 開頭沒有 Copyright 與 Compiled 兩行；2960-CX 的軟體名稱寫成 `C2960c405ex-UNIVERSALK9-M`、fc 都是 fc2（真的是 `C2960CX-UNIVERSALK9-M`，E8 是 fc1、E10 是 fc3；c2960c405 是 2960-C 的映像，2960-CX 的映像檔是 `c2960cx-universalk9-mz.152-7.E10.bin`）；Catalyst 9300 寫成 `X86_64_LINUX_IOSD-UNIVERSALK9-M`（真的是 `CAT9K_IOSXE`）。照 (j11) 查到的改 show version（Copyright 與 Compiled 兩行、軟體名稱、fc 號碼）；映像檔名也改，關卡與測試裡的檔名跟著改 | 小 |
@@ -63,6 +62,7 @@
 | (k17) nmcli 的連線名稱 | ⬜ | 做 (j18) 時查到的：Ubuntu 24.04 用 netplan 設定的網卡，NetworkManager 的連線叫 `netplan-eth0`（journal 裡已經是這個名稱），遊戲的 `nmcli connection show`、`nmcli device` 的 CONNECTION 與 `nmcli connection up` 用的是 `eth0`。連線名稱改成 `netplan-eth0`（`eth0` 照樣認得、說明提醒）；UUID 跟 journal 用同一個 | 小 |
 | (k18) `nmcli connection up` 等連好才回來 | ⬜ | 做 (j18) 時查到的：真的 `nmcli connection up` 會等到這一次啟用完成（預設 `--wait` 90 秒）才印 `Connection successfully activated`；DHCP 要不到的話逾時之後印 `Error: Connection activation failed: …` 的錯誤（確切的字與結束狀態要查證）。遊戲一律馬上印成功。先查證錯誤訊息與結束狀態，再照真的等（模擬時鐘），Ctrl+C 中斷 | 中等 |
 | vsftpd 的 P@SW 與 EPRT | ❓ | 做 (k5) 時查到的（vsftpd 3.0 的 postlogin.c）：`P@SW` 是 PASV 的別名（同一個分支，EPSV ALL 之後不在 550 的清單裡，回 `500 Unknown command.`）；EPRT 走 handle_eprt（不看 epsv_all，成功是 `200 EPRT command successful. Consider using EPSV.`）。nmap 的 vsftpd 模型兩個都回 `500 Unknown command.`。建議：照原始碼補上（EPRT 的檢查照 handle_eprt 查證） | 小 |
+| Postfix 一行太長 | ❓ | 做 (k6) 時查到的（Postfix 3.8.6 的 smtpd_chat.c 的 smtpd_chat_query_limit）：超過 line_length_limit 的一行不回錯誤、不算次數，前面的部分照一般的指令處理、後面的丟掉（記一筆 warning：request longer than）；遊戲的 Postfix 模型回 `500 5.5.0 Error: line too long`。建議：照原始碼改（smtp_get 的 SKIP 與 limit 的值再查證） | 小 |
 | (k19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡

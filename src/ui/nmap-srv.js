@@ -70,8 +70,8 @@ function lineSrv(greet, line, o = {}) {
         buf = buf.slice(k + 1);
         const r = line(l, at());
         if (r == null) continue;
-        // 好幾個事件（vsftpd 的 LIST：150，資料送完才 226）
-        if (Array.isArray(r)) { out.push(...r); continue; }
+        // 好幾個事件（vsftpd 的 LIST：150，資料送完才 226；Postfix 第 20 次錯的回應接著 421）：有關掉的，後面的不處理
+        if (Array.isArray(r)) { out.push(...r); if (r.some((e) => e.close || e.stop)) { buf = ''; break; } continue; }
         const x = typeof r === 'string' ? { d: r } : r;
         out.push(ev(x.d, x.dt ?? work(), x.close));
         // close：關掉；stop：之後的不是明文了（答應了 STARTTLS，同一次收到的明文丟掉）
@@ -316,16 +316,23 @@ function ftpDataSrv(pv, env) {
 
 // ───────────────────────── SMTP ─────────────────────────
 /**
- * Postfix smtpd 3.8：220 <myhostname> ESMTP Postfix (Ubuntu)；不認得的指令 502，HELO / EHLO、QUIT 照常。
+ * Postfix smtpd 3.8：220 <myhostname> ESMTP Postfix (Ubuntu)；HELO / EHLO、QUIT 照常。smtpd_proto 對一行的順序：不是合法的 UTF-8（smtputf8_enable = yes）回
+ * 500 bad UTF-8 syntax；切不出字回 500 bad syntax；不認得的指令：像標頭（is_header）或在 smtpd_forbidden_commands（CONNECT GET POST，加上
+ * regexp:{{/^[^A-Z]/ Bogus}}：第一個字元不是英文字母）回 221 2.7.0 就關（不算錯），其他的回 500 5.5.2 command not recognized（3.8 從 502 改成 500）。
  * o.tls：TLS 的設定（Ubuntu 的 postinst 有 snakeoil 就加上 main.cf.tls：smtpd_tls_security_level = may）—— STARTTLS（smtpd.c 的 starttls_cmd）：
  * 有參數 501、已經是 TLS 554，不然回 220 再交握（同一次收到的明文丟掉）；交握之後 EHLO 不再列 STARTTLS。
  * AUTH：Ubuntu 預設沒有開 SASL（smtpd_sasl_auth_enable = no），smtpd_sasl_auth_cmd 回 503 5.5.1 Error: authentication not enabled，算一次錯
  */
+/** is_header.c 的 is_header_buf：一個以上不是控制字元的 ASCII（空白與 Tab 之後不能再有字），接著 `:` */
+const isHeader = (s) => /^[\x21-\x39\x3b-\x7e]+[ \t]*:/.test(s || '');
+/** valid_utf8_string：照 RFC 3629 的 UTF-8（行裡的位元組是 latin1 字串） */
+const utf8ok = (s) => { try { new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(s, (c) => c.charCodeAt(0) & 255)); return true; } catch { return false; } };
 function postfixSrv(host, o = {}) {
   let bad = 0;
   const g = o.tls ? tlsGate(o.tls) : null;
   const base = lineSrv(`220 ${host} ESMTP Postfix (Ubuntu)\r\n`, (l) => {
     if (l == null) return { d: '500 5.5.0 Error: line too long\r\n' };
+    if (!utf8ok(l)) return '500 5.5.2 Error: bad UTF-8 syntax\r\n';
     const w = l.trim().split(/\s+/), cmd = (w[0] || '').toUpperCase();
     if (!cmd) return '500 5.5.2 Error: bad syntax\r\n';
     if (cmd === 'QUIT') return { d: '221 2.0.0 Bye\r\n', close: 'fin' };
@@ -337,13 +344,14 @@ function postfixSrv(host, o = {}) {
       return { d: '220 2.0.0 Ready to start TLS\r\n', stop: true };
     }
     if (cmd === 'EHLO') return w[1] ? `250-${host}\r\n250-PIPELINING\r\n250-SIZE 10240000\r\n250-VRFY\r\n250-ETRN\r\n${g && g.on ? '' : '250-STARTTLS\r\n'}250-ENHANCEDSTATUSCODES\r\n250-8BITMIME\r\n250-DSN\r\n250-SMTPUTF8\r\n250 CHUNKING\r\n` : '501 Syntax: EHLO hostname\r\n';
-    if (cmd === 'HELP') return '502 5.5.2 Error: command not recognized\r\n';
+    // 沒開 TLS（smtpd_use_tls = no）：starttls_cmd 回 502 5.5.1
+    if (cmd === 'STARTTLS') { bad++; return '502 5.5.1 Error: command not implemented\r\n'; }
     if (cmd === 'AUTH') { bad++; return '503 5.5.1 Error: authentication not enabled\r\n'; }
-    // 看起來像 HTTP 的要求（GET / POST / CONNECT 開頭）：Postfix 當成攻擊，記一筆就關掉（smtpd_forbidden_commands）
-    if (/^(CONNECT|GET|POST)$/.test(cmd) || /^[A-Za-z-]+:$/.test(w[0] || '')) return { d: '421 4.7.0 ' + host + ' Error: I can break rules, too. Goodbye.\r\n', close: 'fin' };
+    // 不認得的指令：像標頭（is_header）或在 smtpd_forbidden_commands 裡的，Postfix 當成攻擊（記一筆 warning：non-SMTP command）就關掉，不算錯
+    if (isHeader(w[0]) || /^(CONNECT|GET|POST)$/.test(cmd) || /^[^A-Za-z]/.test(w[0])) return { d: '221 2.7.0 Error: I can break rules, too. Goodbye.\r\n', close: 'fin' };
     // 錯太多次（smtpd_hard_error_limit 20）就關掉
     if (++bad >= 20) return { d: '421 4.7.0 ' + host + ' Error: too many errors\r\n', close: 'fin' };
-    return '502 5.5.2 Error: command not recognized\r\n';
+    return '500 5.5.2 Error: command not recognized\r\n';
   }, { max: 2048 });
   if (!g) return base;
   return { open: base.open, data: (b, t) => (g.waiting ? g.feed(b) : base.data(b, t)), starttls: () => g.starttls() };
