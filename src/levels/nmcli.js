@@ -11,8 +11,8 @@ export const LEVELS82 = [
     brief: `新的網站伺服器 web-01（Rocky Linux）裝好之後一直用 DHCP，每次重開機位址都可能換。DNS 裡登記的是 ${IP}，所以使用者常常連不到。請用 nmcli 把 web-01 改成固定 IP：${IP}/24，閘道 10.0.20.1。`,
     given: [['web-01', `目前 DHCP · 要改成 ${IP}/24 · 閘道 10.0.20.1 · DNS 10.0.20.53`], ['使用者', '10.0.10.0/24 · PC 10.0.10.50'], ['登入', 'web-01 的終端機（admin，可以 sudo）']],
     learn: [
-      { t: 'NetworkManager 與 nmcli', d: 'RHEL / Rocky / Ubuntu Server 大多用 NetworkManager 管網路。nmcli device status 看網卡，nmcli connection show eth0 看設定檔。ip addr 加的位址重開機就不見了，要長久的設定用 nmcli。' },
-      { t: 'modify 之後要 up', d: 'sudo nmcli connection modify eth0 ipv4.method manual ipv4.addresses 10.0.20.15/24 ipv4.gateway 10.0.20.1 ipv4.dns 10.0.20.53 只改了設定檔；sudo nmcli connection up eth0（或重開機）才會套用到網卡。' },
+      { t: 'NetworkManager 與 nmcli', d: 'RHEL / Rocky / Ubuntu Server 大多用 NetworkManager 管網路。nmcli device status 看網卡，nmcli connection show 列出連線設定檔：Ubuntu 用 netplan 設定的網卡，連線叫 netplan-eth0（nmcli connection show netplan-eth0 看內容）。ip addr 加的位址重開機就不見了，要長久的設定用 nmcli。' },
+      { t: 'modify 之後要 up', d: 'sudo nmcli connection modify netplan-eth0 ipv4.method manual ipv4.addresses 10.0.20.15/24 ipv4.gateway 10.0.20.1 ipv4.dns 10.0.20.53 只改了設定檔；sudo nmcli connection up netplan-eth0（或重開機）才會套用到網卡。' },
       { t: '/長度一定要寫', d: 'ipv4.addresses 只寫 10.0.20.15 不寫 /24，NetworkManager 會當成 /32：網段裡只有自己，閘道 10.0.20.1 不在同一個網段，出不去也回不來。' },
     ],
     setup() {
@@ -44,9 +44,9 @@ export const LEVELS82 = [
       },
     ],
     hints: [
-      'web-01 的終端機：nmcli connection show eth0 看 ipv4.method（auto 就是 DHCP）。',
-      `sudo nmcli connection modify eth0 ipv4.method manual ipv4.addresses ${IP}/24 ipv4.gateway 10.0.20.1 ipv4.dns 10.0.20.53（/24 一定要寫，不然是 /32）。`,
-      'sudo nmcli connection up eth0：設定檔才會套用到網卡。ip addr 確認位址。',
+      'web-01 的終端機：nmcli connection show 找到連線的名稱（netplan-eth0），nmcli connection show netplan-eth0 看 ipv4.method（auto 就是 DHCP）。',
+      `sudo nmcli connection modify netplan-eth0 ipv4.method manual ipv4.addresses ${IP}/24 ipv4.gateway 10.0.20.1 ipv4.dns 10.0.20.53（/24 一定要寫，不然是 /32）。`,
+      'sudo nmcli connection up netplan-eth0：設定檔才會套用到網卡。ip addr 確認位址。',
     ],
     solve(s) { Object.assign(dev(s, 'web').ifaces[0], { mode: 'static', ip: IP, mask: '255.255.255.0', gateway: '10.0.20.1', dns: '10.0.20.53' }); },
     recap: ['nmcli connection modify 只改設定檔，nmcli connection up 才套用；長久的設定用 nmcli，不用 ip addr。', 'ipv4.addresses 一定要寫 /長度，不然是 /32，閘道會不在同一個網段。'],

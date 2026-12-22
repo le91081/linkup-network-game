@@ -110,10 +110,10 @@ test('nmcli：沒寫 /長度是 /32，modify 之後要 up', async ({ page }) => 
   await open(page, 'l162');
   await clickDevice(page, 'web');
   await tab(page, '終端機');
-  await typeCmd(page, 'sudo nmcli connection modify eth0 ipv4.method manual ipv4.addresses 10.0.20.15/24 ipv4.gateway 10.0.20.1');
+  await typeCmd(page, 'sudo nmcli connection modify netplan-eth0 ipv4.method manual ipv4.addresses 10.0.20.15/24 ipv4.gateway 10.0.20.1');
   const out = page.locator('#panel .term-out');
-  await expect(out).toContainText('要 sudo nmcli connection up eth0 才會套用到網卡');
-  await typeCmd(page, 'sudo nmcli connection up eth0');
+  await expect(out).toContainText('要 sudo nmcli connection up netplan-eth0 才會套用到網卡');
+  await typeCmd(page, 'sudo nmcli connection up netplan-eth0');
   await expect(out).toContainText('Connection successfully activated');
   expect((await runAll(page)).every(Boolean)).toBe(true);
 });

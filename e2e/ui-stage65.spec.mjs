@@ -97,10 +97,10 @@ test('NetworkManager 要不到位址：nmcli 的狀態跟著時間（封鎖 30�
   await expect(L.filter({ hasText: /^eth0 {4}ethernet {2}disconnected {12}--$/ })).toHaveCount(1);
   await expect(L.filter({ hasText: /^lo {6}loopback {2}connected \(externally\) {2}lo$/ })).toHaveCount(1);
   await typeCmd(page, 'clear', 'nmcli connection show | cat');
-  await expect(L.filter({ hasText: /^eth0 .* ethernet {2}--$/ })).toHaveCount(1);
+  await expect(L.filter({ hasText: /^netplan-eth0 .* ethernet {2}--$/ })).toHaveCount(1);
   // 馬上重試：重新啟用一次，這一輪的第 1 次
-  await typeCmd(page, 'clear', 'sudo nmcli connection up eth0', 'nmcli device | cat');
-  await expect(L.filter({ hasText: /^eth0 {4}ethernet {2}connecting \(getting IP configuration\) {2}eth0$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0', 'nmcli device | cat');
+  await expect(L.filter({ hasText: /^eth0 {4}ethernet {2}connecting \(getting IP configuration\) {2}netplan-eth0$/ })).toHaveCount(1);
   await expect(out(page)).toContainText('這是這一輪的第 1 次');
   // 設好 DHCP Relay：還要等下一個 DISCOVER
   await page.evaluate(() => { const app = window.linkup; app.level.solve(app.state); app.changed(); });

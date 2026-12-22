@@ -118,7 +118,7 @@ const HELP = [
   '  sudo ip link set dev eth0 address <MAC>   改網卡用的 MAC 位址（ethtool -P eth0 看燒在網卡上的那一個）',
   '  ethtool eth0            速率、雙工、有沒有連線（ethtool -S eth0 看錯誤的計數器）',
   '  nmcli device show       每張網卡的位址、閘道、DNS、DHCP 伺服器與租約一次看完',
-  '  nmcli connection show [eth0]   連線設定；sudo nmcli connection modify eth0 ipv4.method manual ipv4.addresses <IP/長度> ipv4.gateway <閘道> → sudo nmcli connection up eth0',
+  '  nmcli connection show [netplan-eth0]   連線設定；sudo nmcli connection modify netplan-eth0 ipv4.method manual ipv4.addresses <IP/長度> ipv4.gateway <閘道> → sudo nmcli connection up netplan-eth0',
   '  sudo dhcpcd -n eth0     重新向 DHCP 伺服器要一次位址（dhcpcd 10.0.6：soliciting → offered → leased，IPv6 的 RA 與 DHCPv6 也一起）；-k 歸還、-x 停掉、-4 / -6 只做一種、dhcpcd -U eth0 看租約',
   '  ping <IP 或網域>        測試連線（會在場景中播放封包動畫）。一秒送一個，一直送到按 Ctrl+C；-c 次數、-i 間隔、-w 幾秒後結束、-4 / -6',
   '  ping -M do -s 1472 <IP> 送 1472 位元組的資料、設 DF 不可分段：找出路徑上的 MTU（1472 + 28 = 1500；Jumbo Frame 是 8972）',
@@ -157,6 +157,14 @@ const HELP = [
 // nc -v 連上的時候印的服務名稱（/etc/services）：查不到的埠印 *
 const SVC_NAME = { 20: 'ftp-data', 21: 'ftp', 22: 'ssh', 23: 'telnet', 25: 'smtp', 53: 'domain', 80: 'http', 88: 'kerberos', 110: 'pop3', 111: 'sunrpc', 143: 'imap2', 179: 'bgp', 389: 'ldap', 443: 'https', 445: 'microsoft-ds',
   465: 'submissions', 514: 'shell', 587: 'submission', 636: 'ldaps', 873: 'rsync', 993: 'imaps', 995: 'pop3s', 1433: 'ms-sql-s', 2049: 'nfs', 3306: 'mysql', 3389: 'ms-wbt-server', 5432: 'postgresql', 8080: 'http-alt' };
+
+/** netplan 產生的 NetworkManager 連線名稱（netplan 1.0 的 src/nm.c：沒有另外取名的叫 netplan-<網卡>，Wi-Fi 每個基地台一個 netplan-<網卡>-<SSID>；沒有設 SSID 的 Wi-Fi 沒有連線） */
+export const nmConName = (i) => (i.bind && i.bind.t === 'wlan' ? (i.wifi && i.wifi.ssid ? `netplan-${i.id}-${i.wifi.ssid}` : null) : `netplan-${i.id}`);
+/** 連線的 UUID：eth 網卡跟 journal（engine/journal.js）的 NetworkManager 開機紀錄用同一個算法，其他的照網卡名稱（Wi-Fi 再加上 SSID）算 */
+export function nmConUuid(d, i) {
+  const k = d.ifaces.filter((x) => /^eth\d+$/.test(x.id)).indexOf(i);
+  return uuidDashed(machineIdOf({ id: d.id + (k >= 0 ? '#nm' + k : '#nm-' + i.id + (i.bind && i.bind.t === 'wlan' ? '-' + i.wifi.ssid : '')), model: '', name: '' }));
+}
 
 export function buildTerminal(ctx, body) {
   const { app } = ctx;
@@ -1614,7 +1622,7 @@ export function buildTerminal(ctx, body) {
       // sudo 不會跑 command-not-found，只說找不到
       if (sudo) { print('sudo: dhclient: command not found', 'bad stderr'); setCode(1); }
       else { print("Command 'dhclient' not found, but can be installed with:", 'warn'); print('sudo apt install isc-dhcp-client', 'warn'); setCode(127); }
-      print('  ↳ Ubuntu 24.04 預設沒有裝 ISC 的 dhclient（已經停止維護），裝的是 dhcpcd：重新要位址用 sudo dhcpcd -n eth0（-k 歸還），或 sudo nmcli connection up eth0', 'hint');
+      print('  ↳ Ubuntu 24.04 預設沒有裝 ISC 的 dhclient（已經停止維護），裝的是 dhcpcd：重新要位址用 sudo dhcpcd -n eth0（-k 歸還），或 sudo nmcli connection up netplan-eth0', 'hint');
     }
     else if (c === 'update-ca-certificates' || (c === 'cp' && /corp-root-ca|ca-certificates/.test(line)) || (c === 'ls' && /ca-certificates|\/etc\/ssl\/certs/.test(line))) caCmd(c, args, sudo);
     else if (c === 'cat' && args.length === 1 && SYS_FILE.test(args[0]) && !/shadow$/.test(args[0])) sysFile(args[0]);
@@ -1924,12 +1932,16 @@ export function buildTerminal(ctx, body) {
     const nmTell = (i, nv) => {
       const left = (t) => fmtDur(Math.max(1, Math.round(t - app.state.clock)));
       if (nv.kind === 'try') print(`  ↳ ${i.id}：NetworkManager 在等 DHCP（每次最多 45 秒，這是這一輪的第 ${nv.tries} 次，四次都失敗會暫停自動連線 5 分鐘）`, 'hint');
-      else if (nv.kind === 'block') print(`  ↳ ${i.id}：四次都要不到位址，NetworkManager 暫停自動連線，再 ${left(nv.until)}後才重試（馬上重試：sudo nmcli connection up ${i.id}）`, 'hint');
+      else if (nv.kind === 'block') print(`  ↳ ${i.id}：四次都要不到位址，NetworkManager 暫停自動連線，再 ${left(nv.until)}後才重試（馬上重試：sudo nmcli connection up ${nmConName(i) || i.id}）`, 'hint');
       else if (nv.kind === 'v6') print(`  ↳ ${i.id}：IPv6 有位址，連線照樣是 connected（ipv4.may-fail 預設 yes）；DHCPv4 還在背景每隔一段時間送 DISCOVER`, 'hint');
     };
     const st = app.state, d = st.devices[dev.id];
     const nics = d.ifaces.filter((i) => i.bind.t === 'port' || i.bind.t === 'wlan');
-    const conOf = (name) => nics.find((i) => i.label === name || i.id === name);
+    // 有連線設定檔的網卡（沒有設 SSID 的 Wi-Fi 沒有）；打網卡名稱也認得（PLAN 定的：真的 nmcli 只認連線名稱、UUID）
+    const cons = nics.filter((i) => nmConName(i));
+    const conOf = (name) => cons.find((i) => nmConName(i) === name || nmConUuid(d, i) === name) || cons.find((i) => i.label === name || i.id === name);
+    // 真的 nmcli 找不到：connection show 是 `Error: <名稱> - no such connection profile.`，modify / up 是 get_connection 的 `Error: unknown connection '<名稱>'.`（結束狀態 10）
+    const byIf = (name, i, show) => { if (i && nmConName(i) !== name && nmConUuid(d, i) !== name) print(`  ↳ ${i.id} 的連線叫 ${nmConName(i)}（netplan 產生的）：真的 nmcli 要打連線的名稱，打 ${name} 是 ${show ? `Error: ${name} - no such connection profile.` : `Error: unknown connection '${name}'.`}；模擬照樣認得`, 'hint'); };
     const prof = (i) => (i.nm ||= { method: i.mode === 'dhcp' ? 'auto' : 'manual', addresses: i.ip && i.mask ? `${i.ip}/${maskLen(i.mask)}` : '', gateway: i.gateway || '', dns: i.dns || '' });
     const [obj = '', verb = '', ...rest] = argv;
     const isObj = (x, full) => x && full.startsWith(x);
@@ -1970,7 +1982,7 @@ export function buildTerminal(ctx, body) {
         kv('GENERAL.HWADDR', String(rt.mac || '').toUpperCase());
         kv('GENERAL.MTU', String(ipMtu(st, d, i)));
         kv('GENERAL.STATE', !up ? '20 (unavailable)' : nv ? `${nv.code} (${nv.text})` : rt.ip != null && rt.src !== 'apipa' ? '100 (connected)' : '70 (connecting (getting IP configuration))');
-        kv('GENERAL.CONNECTION', up && (!nv || nv.active) ? i.id : '--');
+        kv('GENERAL.CONNECTION', up && (!nv || nv.active) && nmConName(i) ? nmConName(i) : '--');
         if (i.bind.t !== 'wlan') kv('WIRED-PROPERTIES.CARRIER', up ? 'on' : 'off');
         if (rt.ip != null) kv('IP4.ADDRESS[1]', `${fmtIp(rt.ip)}/${rt.bits}`);
         kv('IP4.GATEWAY', rt.gw != null ? fmtIp(rt.gw) : '--');
@@ -1995,7 +2007,7 @@ export function buildTerminal(ctx, body) {
       return;
     }
     if (isObj(obj, 'device')) {
-      const sorted = nmSorted(), rows = sorted.map((x) => [x.name, x.type, x.state, x.ac ? x.name : '--']);
+      const sorted = nmSorted(), rows = sorted.map((x) => [x.name, x.type, x.state, x.ac ? (x.lo ? 'lo' : nmConName(x.i) || '--') : '--']);
       const all = [['DEVICE', 'TYPE', 'STATE', 'CONNECTION'], ...rows], w = [0, 1, 2].map((k) => Math.max(...all.map((r) => r[k].length)) + 2);
       for (const r of all) print(r.slice(0, 3).map((x, k) => x.padEnd(w[k])).join('') + r[3], 'pre');
       for (const x of sorted) if (x.nv) nmTell(x.i, x.nv);
@@ -2006,25 +2018,29 @@ export function buildTerminal(ctx, body) {
       const i = rest[0] && conOf(rest[0]);
       if (rest[0] && !i) { print(`Error: ${rest[0]} - no such connection profile.`, 'bad'); return; }
       if (!i) {
-        print('NAME  UUID                                  TYPE      DEVICE', 'pre');
-        for (const x of nics) { const nv = x.rt.link ? nmView(st, d, x) : null; print(`${x.id.padEnd(6)}${('5fb06bd0-0bb0-7ffb-45f1-' + (x.rt.mac || '000000000000').replace(/:/g, '')).slice(0, 36).padEnd(38)}${(x.bind.t === 'wlan' ? 'wifi' : 'ethernet').padEnd(10)}${x.rt.link && (!nv || nv.active) ? x.id : '--'}`, 'pre'); }
+        // nmcli 照內容算欄寬：最長的名稱加兩格
+        const w = Math.max(4, ...cons.map((x) => nmConName(x).length)) + 2;
+        print(`${'NAME'.padEnd(w)}UUID                                  TYPE      DEVICE`, 'pre');
+        for (const x of cons) { const nv = x.rt.link ? nmView(st, d, x) : null; print(`${nmConName(x).padEnd(w)}${nmConUuid(d, x).padEnd(38)}${(x.bind.t === 'wlan' ? 'wifi' : 'ethernet').padEnd(10)}${x.rt.link && (!nv || nv.active) ? x.id : '--'}`, 'pre'); }
         return;
       }
       const p = prof(i);
-      print(`connection.id:                          ${i.id}`, 'pre');
+      print(`connection.id:                          ${nmConName(i)}`, 'pre');
+      print(`connection.uuid:                        ${nmConUuid(d, i)}`, 'pre');
       print(`ipv4.method:                            ${p.method}`, 'pre');
       print(`ipv4.addresses:                         ${p.addresses || '--'}`, 'pre');
       print(`ipv4.gateway:                           ${p.gateway || '--'}`, 'pre');
       print(`ipv4.dns:                               ${p.dns || '--'}`, 'pre');
       if (i.rt.ip != null) { print(`IP4.ADDRESS[1]:                         ${fmtIp(i.rt.ip)}/${i.rt.bits}`, 'pre'); print(`IP4.GATEWAY:                            ${i.rt.gw != null ? fmtIp(i.rt.gw) : '--'}`, 'pre'); }
       const pend = (p.method === 'manual') !== (i.mode === 'static') || (p.method === 'manual' && (p.addresses !== `${i.ip}/${maskLen(i.mask)}` || (p.gateway || '') !== (i.gateway || '')));
-      if (pend) print('  ↳ 設定檔改過，還沒套用到網卡：sudo nmcli connection up ' + i.id, 'hint');
+      if (pend) print('  ↳ 設定檔改過，還沒套用到網卡：sudo nmcli connection up ' + nmConName(i), 'hint');
+      byIf(rest[0], i, true);
       return;
     }
     if (isObj(verb, 'modify')) {
       const i = conOf(rest[0] || '');
       if (!i) { print(`Error: unknown connection '${rest[0] || ''}'.`, 'bad'); return; }
-      if (!su) { print('Error: Failed to modify connection \'' + i.id + '\': Insufficient privileges', 'bad'); print('  ↳ 改網路設定要 root 權限：前面加 sudo', 'hint'); return; }
+      if (!su) { print('Error: Failed to modify connection \'' + nmConName(i) + '\': Insufficient privileges', 'bad'); print('  ↳ 改網路設定要 root 權限：前面加 sudo', 'hint'); return; }
       const p = { ...prof(i) }, kv = rest.slice(1);
       if (!kv.length || kv.length % 2) { print('Error: <setting>.<property> argument is missing.', 'bad'); return; }
       for (let k = 0; k < kv.length; k += 2) {
@@ -2035,10 +2051,11 @@ export function buildTerminal(ctx, body) {
         else if (key === 'ipv4.dns') p.dns = v;
         else { print(`Error: invalid or not allowed setting '${key}'.`, 'bad'); return; }
       }
-      if (p.method === 'manual' && !p.addresses) { print(`Error: Failed to modify connection '${i.id}': ipv4.addresses: this property cannot be empty for 'method=manual'`, 'bad'); return; }
+      if (p.method === 'manual' && !p.addresses) { print(`Error: Failed to modify connection '${nmConName(i)}': ipv4.addresses: this property cannot be empty for 'method=manual'`, 'bad'); return; }
       i.nm = p;
       if (/\/32$/.test(p.addresses) && !kv.some((x) => /\/\d+$/.test(x))) print('  ↳ ipv4.addresses 沒寫 /長度，NetworkManager 當成 /32（只有自己一個位址，閘道會不在同一個網段）', 'hint');
-      print('  ↳ 只改了連線設定檔：要 sudo nmcli connection up ' + i.id + ' 才會套用到網卡', 'hint');
+      print('  ↳ 只改了連線設定檔：要 sudo nmcli connection up ' + nmConName(i) + ' 才會套用到網卡', 'hint');
+      byIf(rest[0], i);
       ctx.commit(false);
       return;
     }
@@ -2051,6 +2068,7 @@ export function buildTerminal(ctx, body) {
       else { const [ip, len] = p.addresses.split('/'); Object.assign(i, { mode: 'static', ip, mask: fmtIp(maskOf(+len)), gateway: p.gateway || '', dns: p.dns || '' }); }
       ctx.commit(false);
       print('Connection successfully activated (D-Bus active path: /org/freedesktop/NetworkManager/ActiveConnection/' + (2 + nics.indexOf(i)) + ')', 'ok');
+      byIf(rest[0], i);
       return;
     }
     print(`Error: argument '${verb}' not understood. Try passing --help instead.`, 'bad');
@@ -3300,7 +3318,7 @@ export function buildTerminal(ctx, body) {
     const auto4 = (i) => i.mode === 'dhcp' || !i.rt || i.rt.ip == null;
     const fixed = ifs.filter((i) => !o.v6only && !auto4(i));
     if (fixed.length && !manager) {
-      print(`  ↳ ${fixed.map(nameOf).join('、')} 是手動設定的位址（NetworkManager 的 ipv4.method manual）：模擬不讓 dhcpcd 在上面另外要一個位址。要改成自動取得：sudo nmcli connection modify ${nameOf(fixed[0])} ipv4.method auto → sudo nmcli connection up ${nameOf(fixed[0])}`, 'hint');
+      print(`  ↳ ${fixed.map(nameOf).join('、')} 是手動設定的位址（NetworkManager 的 ipv4.method manual）：模擬不讓 dhcpcd 在上面另外要一個位址。要改成自動取得：sudo nmcli connection modify ${nmConName(fixed[0]) || nameOf(fixed[0])} ipv4.method auto → sudo nmcli connection up ${nmConName(fixed[0]) || nameOf(fixed[0])}`, 'hint');
       setCode(1);
       return;
     }
