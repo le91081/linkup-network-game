@@ -283,6 +283,18 @@ export function* ultraScan(U) {
         any = true;
       }
     }
+    // printAnyStats（-d3）：每一圈送完新的探測、等回應之前。incompleteHosts 照位址排（HssPredicate）
+    if (U.anyStats) {
+      const inc = H.filter((hs) => !hs.done);
+      U.anyStats(t, {
+        incomplete: inc.length, initial: H.length, active: g.active, cwnd: g.cwnd, ssthresh: g.ssthresh, to: gto,
+        hosts: inc.slice().sort((a, b) => (a.h.ip >>> 0) - (b.h.ip >>> 0)).map((hs) => ({
+          h: hs.h, active: hs.active, fresh: hs.list.length - hs.next, retry: hs.retry.length, out: hs.out.length,
+          waiting: hs.out.filter((o) => o.timedout && !o.retx && !o.ping).length, bench: hs.bench.length,
+          cwnd: hs.cwnd, ssthresh: hs.ssthresh, delay: hs.delay, timeout: Math.round(toOf(hs) * 1e6), srtt: hs.h.to.srtt, rttvar: hs.h.to.rttvar,
+        })),
+      });
+    }
     // 5) 下一件事的時間
     let tn = Infinity;
     for (const hs of H) {

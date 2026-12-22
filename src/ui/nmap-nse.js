@@ -1675,7 +1675,7 @@ function* getCertificate(A, H, P) {
   if (!cert) {
     const c = yield* A.connect();
     if (!c.sock) A.debug(1, `Connect error: ${c.err}`);
-    else { const h = yield* handshakeCert(A, c.sock, Math.floor(A.unixNow())); if (h.ok) cert = h.cert; else A.debug(1, h.err); A.close(c.sock); }
+    else { const h = yield* handshakeCert(A, c.sock, Math.floor(A.unixNow())); if (h.ok) cert = h.cert; A.close(c.sock); }
   }
   if (!cert) { A.unlock(mu); return { ok: false, err: 'No certificate found' }; }
   (H.registry['ssl-cert'] ||= {})[P.number] = cert;
@@ -4622,6 +4622,7 @@ export function* nseScan(S) {
     at(late ? now + tmoMs / 1000 : r.at, () => {
       const what = ssl ? 'SSL-CONNECT' : 'CONNECT';
       if (late || !r.ok) {
+        if (!late && r.sslErr) L('handle_connect_result', `EID ${ce} ${r.sslErr}`);
         L(CB, `Callback: ${what} ${late ? 'TIMEOUT' : r.status} ${late ? '' : errStr(r.errno)}for EID ${ce} [${peer(k)}]`);
         strace(k, 'CONNECT', '>');
         close(k);

@@ -1532,8 +1532,12 @@ async function scanAll(A) {
       cur = ((interval - diff) * cur + amount) / interval;
       last = t;
     };
-    return { update, current: (t, upd = true) => { if (upd) update(0, t); return cur; }, total: () => total };
+    // getOverallRate：從開始算的平均（elapsedTime 是 0 的時候是 0）
+    return { update, current: (t, upd = true) => { if (upd) update(0, t); return cur; }, total: () => total, overall: (t) => (t - start > 0 ? total / (t - start) : 0) };
   };
+  // UltraScanInfo::log_current_rates、log_overall_rates：位元組的那一段只有送過位元組才印（connect() 算 0）
+  const curRates = (t, upd = true) => `Current sending rates: ${meter.p.current(t, upd).toFixed(2)} packets / s${meter.b.total() > 0 ? `, ${meter.b.current(t).toFixed(2)} bytes / s` : ''}.`;
+  const allRates = (t) => `Overall sending rates: ${meter.p.overall(t).toFixed(2)} packets / s${meter.b.total() > 0 ? `, ${meter.b.overall(t).toFixed(2)} bytes / s` : ''}.`;
   // probeSent：送之前就記（sendto 失敗的也算）
   let meter = null;
   const noteSent = (len, t) => { if (meter) { meter.p.update(1, t); meter.b.update(len, t); } };
@@ -1863,6 +1867,14 @@ async function scanAll(A) {
       rcvd: traceRcvd,
       pingOk: extra.pingOk, pingScore: extra.pingScore,
       pingChanged: (h, pr) => { if (o.debugging > 1) plain(`Changing ping technique for ${h.ipS} to ${specAscii(pr)}`); },
+      // printAnyStats：-d3 每一圈印整組（Groupstats），-d4 再印每台還沒完成的主機；接著是現在與整體的送出速率（LOG_PLAIN）
+      anyStats: o.debugging > 2 ? (t, x) => {
+        plain(`**TIMING STATS** (${(t - T0).toFixed(4)}s): IP, probes active/freshportsleft/retry_stack/outstanding/retranwait/onbench, cwnd/ssthresh/delay, timeout/srtt/rttvar/`);
+        plain(`   Groupstats (${x.incomplete}/${x.initial} incomplete): ${x.active}/*/*/*/*/* ${x.cwnd.toFixed(2)}/${Math.trunc(x.ssthresh)}/* ${Math.trunc(x.to.timeout)}/${Math.trunc(x.to.srtt)}/${Math.trunc(x.to.rttvar)}`);
+        if (o.debugging > 3) for (const y of x.hosts) plain(`   ${y.h.ipS}: ${y.active}/${y.fresh}/${y.retry}/${y.out}/${y.waiting}/${y.bench} ${y.cwnd.toFixed(2)}/${Math.trunc(y.ssthresh)}/${y.delay} ${y.timeout}/${Math.trunc(y.srtt)}/${Math.trunc(y.rttvar)}`);
+        plain(curRates(t));
+        plain(allRates(t));
+      } : null,
       finish: (h, pending, t) => { if (h.timedOutScan) timedOutHosts++; onFinish(h, pending, t); },
       log: (t, text, isPlain) => (isPlain ? plain(text) : out(text)),
       verbose: o.verbose, ipStr: (h) => h.ipS, clock: clk,
@@ -1877,7 +1889,7 @@ async function scanAll(A) {
       // keyWasPressed：printStats，-d 再印 log_current_rates（封包的速率不先降到現在，位元組的會：getCurrentByteRate 用預設的 update）
       if (keyWasPressed(t)) {
         sp.print(t, U.frac ? U.frac() : 0);
-        if (o.debugging) out(`Current sending rates: ${meter.p.current(t, false).toFixed(2)} packets / s${meter.b.total() > 0 ? `, ${meter.b.current(t).toFixed(2)} bytes / s` : ''}.`);
+        if (o.debugging) out(curRates(t, false));
       }
       if (t > (st().clock || 0)) { const w = await ctx.sleepUntil(t); if (w && w.aborted) throw new Aborted(); }
       if (sends > 1500) { sends = 0; await ctx.yieldUI(); }
@@ -1887,6 +1899,7 @@ async function scanAll(A) {
     now = Math.max(now, res.end);
     const info = kind === 'arp' || kind === 'ping' ? `${hosts.length} total hosts` : `${hosts.length * nprobes} total ports`;
     sp.end(now, `${info}${timedOutHosts ? `, ${timedOutHosts} host${timedOutHosts === 1 ? '' : 's'} timed out` : ''}`);
+    if (o.debugging) out(allRates(res.end));
   };
 
   // ── 主機探索 ──

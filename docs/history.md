@@ -210,6 +210,9 @@
 
 做 `nmap`、dhcpcd 與改 169.254 時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
 
+- (j6) sslcert 自己交握失敗時多一行（2026-12-22）：getCertificate 的最後一步（連上之後自己送 TLSv1.2 的 ClientHello）失敗時，照 sslcert.lua 只把 status 當成失敗，不印 handshake_cert 的錯誤（`Server did not handshake`）；handshake_cert 自己的 `no record: …` 照樣印
+- (j5) NSE 的 SSL 連線失敗時少一行（2026-12-22）：`socket:connect(…, "ssl")` 失敗時，nsock 的 handle_connect_result 先印 OpenSSL 的錯誤（`EID 73 error:0A00010B:SSL routines::wrong version number`，`-d2` 或 `--packet-trace`），接著才是 SSL-CONNECT ERROR 的 callback —— 和 `-sV`、`reconnect_ssl` 一樣
+- (j4) nmap -d 少印的兩種掃描統計（2026-12-22）：照 scan_engine.cc，`-d` 在每個掃描階段的 Completed 後面印 `Overall sending rates: … packets / s, … bytes / s.`（log_overall_rates，connect() 掃描沒有位元組只印封包）；`-d3` 每一圈印 printAnyStats：`**TIMING STATS**`、整組的 Groupstats（在途、壅塞視窗 / ssthresh、逾時 / srtt / rttvar）、現在與整體的送出速率，`-d4` 再加每台還沒完成的主機一行
 - (j3) nmap 重送與計時 ping 的來源埠（2026-12-22）：照 scan_engine_raw.cc 的 sendIPScanProbe，-sS / -sA / -sU 和 -sF / -sN / -sX 一樣用 tryno_t 的 opaque（最低位是計時用的 ping，上面 7 位是第幾次重送或 ping 的序號）：來源埠是 base_port 加上它（sport_encode），重送一次加 2；TCP 的序號是 seq32_encode（-sA 有 ACK 旗標，放在確認號、序號是 0）。編好的值跟著探測的 `nm` 走（engine/nmapscan.js、pcap.js 的 tcpNums），所以 `--packet-trace`、擷取到的封包、對方回的 SYN-ACK / RST（確認號是序號 + 1，-sA 的 RST 序號是那個確認號）與 ICMP 錯誤引用的標頭都對得上
 - (j2) nmap -6 的預設主機探索（2026-12-22）：照 nmap.cc 的 validate_scan_lists，root 沒指定 -P 時 -6 用 DEFAULT_IPV6_PING_TYPES（沒有 ICMP Timestamp），`sudo nmap -6 ::1` 不再先印 Timestamp 的錯誤結束（會說還沒有做 -6）；`-PB` 照樣是 IPv4 的那一組，配 -6 就結束
 - (j1) ssl-date 的測試偶爾失敗（2026-12-22）：伺服器的處理時間與延遲是亂數（和真的一樣），ssl-date 兩次取樣偶爾剛好跨過整秒，伺服器的時間就不是 stagnant。TLS 伺服器那一段測試改用固定的亂數種子（mulberry32），每次跑的結果都一樣；遊戲的行為不變

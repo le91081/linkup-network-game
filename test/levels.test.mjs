@@ -18203,8 +18203,8 @@ console.log('\nnmap 的 ssl-cert / ssl-known-key：伺服器送真的憑證鏈�
   // ── nsock 的 SSL 連線失敗 → 自己送 TLSv1.2 的 ClientHello（handshake_cert） ──
   const rd = await run('l57', 'nb', '--script ssl-cert -d -p 3389 10.10.40.10');
   const i1 = rd.findIndex((l) => /\[ssl-cert 10\.10\.40\.10:3389\] SSL connect error: ERROR$/.test(l)), i2 = rd.findIndex((l) => /\[ssl-cert 10\.10\.40\.10:3389\] no record: /.test(l));
-  ok(i1 >= 0 && i2 > i1 && has(rd, /\[ssl-cert 10\.10\.40\.10:3389\] Server did not handshake$/) && has(rd, /\[ssl-cert 10\.10\.40\.10:3389\] getCertificate error: No certificate found$/) && !block(rd, 'ssl-cert').length,
-    'RDP 的 3389（shortport 的 SSL 埠，但不是直接講 TLS）：nsock 的 SSL 連線 ERROR → 自己交握也沒有 TLS 紀錄 → No certificate found（-d 才印）');
+  ok(i1 >= 0 && i2 > i1 && !has(rd, /Server did not handshake/) && has(rd, /\[ssl-cert 10\.10\.40\.10:3389\] getCertificate error: No certificate found$/) && !block(rd, 'ssl-cert').length,
+    'RDP 的 3389（shortport 的 SSL 埠，但不是直接講 TLS）：nsock 的 SSL 連線 ERROR → 自己交握也沒有 TLS 紀錄（handshake_cert 的 no record；失敗的原因 sslcert.lua 不印）→ No certificate found（-d 才印）');
 
 }
 console.log('\nNSE 的 socket 錯誤：connect / receive 失敗回 nsock 的狀態（ERROR、TIMEOUT、EOF），nsock 自己的除錯行照印 errno');
@@ -20161,6 +20161,84 @@ console.log('\nnmap 照原始碼補的細節（第 65 階段：nmap.cc 的 valid
   const s4 = (await run(lv('l20'), 'hq-pc', '-sU -Pn -n -p 9999 --packet-trace 10.1.0.1')).out;
   const u = s4.map((l) => /^SENT \(\S+s\) UDP \S+:(\d+) > \S+:9999 /.exec(l)).filter(Boolean).map((m) => +m[1]);
   ok(u.length >= 2 && u[1] === u[0] + 2, '-sU 重送：來源埠一樣是 base + 2 × 第幾次');
+}
+console.log('\nnmap -d 的掃描統計（第 65 階段：scan_engine.cc 的 log_overall_rates 與 printAnyStats）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line, more = {}) => {
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      ...more,
+    });
+    return { out, code };
+  };
+
+  // ── (j4) -d 的 log_overall_rates、-d3 的 printAnyStats ──
+  const d1 = (await run(lv('l20'), 'hq-pc', '-sS -Pn -n -p 22,80 -d 10.1.0.10')).out;
+  const OV = /^Overall sending rates: \d+\.\d\d packets \/ s, \d+\.\d\d bytes \/ s\.$/;
+  const ci = d1.map((l, i) => (/^Completed .* Scan at /.test(l) ? i : -1)).filter((i) => i >= 0);
+  ok(ci.length === 2 && ci.every((i) => OV.test(d1[i + 1])) && d1.filter((l) => OV.test(l)).length === 2 && !d1.some((l) => /TIMING STATS|Groupstats/.test(l)),
+    '-d：每個掃描階段的 Completed 後面一行 Overall sending rates（封包與位元組，從開始算的平均）；-d 不印 TIMING STATS');
+  const d2 = (await run(lv('l20'), 'hq-pc', '-sT -Pn -n -p 22 -d 10.1.0.10', {})).out;
+  ok(d2.some((l) => /^Overall sending rates: \d+\.\d\d packets \/ s\.$/.test(l)), '-sT：connect() 沒有送位元組（記 0），只印封包的速率');
+  const d3 = (await run(lv('l20'), 'hq-pc', '-sS -n -p 22,9999 -d3 10.1.0.1')).out;
+  const ts = d3.map((l, i) => (/^\*\*TIMING STATS\*\* \(\d+\.\d{4}s\): IP, probes active\/freshportsleft\/retry_stack\/outstanding\/retranwait\/onbench, cwnd\/ssthresh\/delay, timeout\/srtt\/rttvar\/$/.test(l) ? i : -1)).filter((i) => i >= 0);
+  ok(ts.length >= 3 && ts.every((i) => /^ {3}Groupstats \(\d+\/1 incomplete\): \d+\/\*\/\*\/\*\/\*\/\* \d+\.\d\d\/\d+\/\* \d+\/-?\d+\/-?\d+$/.test(d3[i + 1])
+    && /^Current sending rates: /.test(d3[i + 2]) && OV.test(d3[i + 3])),
+  '-d3：每一圈印 **TIMING STATS**、整組的 Groupstats、現在與整體的送出速率（printAnyStats，LOG_PLAIN）');
+  ok(d3.includes('   Groupstats (1/1 incomplete): 1/*/*/*/*/* 10.00/75/* 200000/-1/-1'),
+    'ARP 掃描的第一圈：整組的壅塞視窗 10、ssthresh 75，逾時是 INITIAL_ARP_RTT_TIMEOUT（200 ms）、還沒有樣本（-1）');
+  const d4 = (await run(lv('l20'), 'hq-pc', '-sS -n -p 22,9999 -d4 10.1.0.1')).out;
+  const hl = d4.filter((l) => /^ {3}10\.1\.0\.1: \d+\/\d+\/\d+\/\d+\/\d+\/\d+ \d+\.\d\d\/\d+\/\d+ \d+\/-?\d+\/-?\d+$/.test(l));
+  ok(!d3.some((l) => /^ {3}10\.1\.0\.1: /.test(l)) && hl.length >= 3 && hl.some((l) => / \d+\/\d+\/\d+\/\d+\/1\/\d+ /.test(l)),
+    '-d4：每台還沒完成的主機一行（在途 / 新的埠 / 重送堆 / 送出去的 / 等重送 / 板凳、視窗 / ssthresh / 延遲、逾時 / srtt / rttvar），9999 被丟掉的時候看得到等重送的那一個');
+}
+console.log('\nNSE 的 SSL 錯誤訊息（第 65 階段：nsock 的 handle_connect_result、sslcert.lua 的 getCertificate）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line, more = {}) => {
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      ...more,
+    });
+    return { out, code };
+  };
+
+  // ── (j5) socket:connect(…, "ssl") 失敗：nsock 先印 OpenSSL 的錯誤；(j6) getCertificate 最後一步 handshake_cert 失敗不印它的錯誤 ──
+  const f = (await run(lv('l143'), 'pc1', '--script ssl-cert -d2 -Pn -n -p 21 10.10.99.30')).out;
+  const e = f.findIndex((l) => /^E:NSOCK INFO \[\d+\.\d{4}s\] handle_connect_result\(\): EID \d+ error:0A00010B:SSL routines::wrong version number$/.test(l));
+  const eid = e >= 0 ? / EID (\d+) /.exec(f[e])[1] : null;
+  ok(e >= 0 && f[e + 1].endsWith(`Callback: SSL-CONNECT ERROR [Input/output error (5)] for EID ${eid} [10.10.99.30:21]`) && f.some((l) => /\] SSL connect error: ERROR$/.test(l)),
+    'socket:connect(…, "ssl") 連到明文的 vsftpd（先送 220）：-d2 的 nsock 先印 OpenSSL 的 wrong version number，接著才是 SSL-CONNECT ERROR 的 callback');
+  const so = f.filter((l) => !l.startsWith('E:')), nr = so.findIndex((l) => /\] no record: Unknown TLS protocol version or content type$/.test(l));
+  ok(nr >= 0 && !f.some((l) => /Server did not handshake/.test(l)) && /\] getCertificate error: No certificate found$/.test(so[nr + 1]),
+    'getCertificate 最後一步自己交握：handshake_cert 照樣印 no record，失敗的原因（Server did not handshake）sslcert.lua 不印');
+  const f1 = (await run(lv('l143'), 'pc1', '--script ssl-cert -d -Pn -n -p 21 10.10.99.30')).out;
+  ok(!f1.some((l) => /handle_connect_result/.test(l)), '-d 不印 nsock 的紀錄（handle_connect_result 也沒有）');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
