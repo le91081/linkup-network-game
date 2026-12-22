@@ -25,7 +25,10 @@ export const isSyn = (f) => !f.ack && !f.rst && !f.fin && !f.data && !f.bulk;
  * 封包上的 seq / ackno 也是相對值（沒有就是 1：交握剛完成）。對 SYN 回的 RST：序號 0、確認號是對方的序號 + 1
  */
 const tcpNums = (f) => {
-  const k = connKey(f), c = h32(k + '|c'), sv = h32(k + '|s');
+  // nmap 的 -sA：探測的序號 0、確認號是 seq32_encode（nm.aack）；對方回的 RST 的序號就是那個確認號
+  if (f.nm && f.nm.aack != null) return f.reply ? [f.rstOnly ? f.nm.aack >>> 0 : 0, 0] : [0, f.nm.aack >>> 0];
+  // nmap 的 -sS：SYN 的序號是 seq32_encode（nm.cisn），SYN-ACK 與 RST 的確認號照它加 1
+  const k = connKey(f), c = f.nm && f.nm.cisn != null ? f.nm.cisn >>> 0 : h32(k + '|c'), sv = h32(k + '|s');
   const mine = f.reply ? sv : c, peer = f.reply ? c : sv;
   if (f.rstOnly) return [(mine + 1) >>> 0, 0];
   if (f.rst && f.seq == null) return [0, (peer + 1) >>> 0];

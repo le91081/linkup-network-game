@@ -175,7 +175,7 @@ function probe(state, fromId, kind, dst, o) {
   const own = isOwn(dev, dst);
   let spec;
   // size 是 IP 封包的大小：SYN 帶 MSS 選項 44、ACK 40、UDP 28 加上內容、Echo 28（沒有資料）、Timestamp 40
-  if (kind === 'syn' || kind === 'ack') spec = { proto: 'tcp', dst, dport: o.port, sport: o.sport, ttl: o.ttl, nm: NM, size: kind === 'syn' ? 44 : 40, ...(kind === 'syn' ? { half: true } : { tcpAck: true }) };
+  if (kind === 'syn' || kind === 'ack') spec = { proto: 'tcp', dst, dport: o.port, sport: o.sport, ttl: o.ttl, nm: o.nmx ? { ...NM, ...o.nmx } : NM, size: kind === 'syn' ? 44 : 40, ...(kind === 'syn' ? { half: true } : { tcpAck: true }) };
   else if (kind === 'connect') spec = { proto: 'tcp', dst, dport: o.port, abort: true, bulk: false };
   else if (kind === 'udp') {
     // 對方的程式看內容決定回不回（serve）；nmap 是用 raw socket 送的，自己的核心收到回應找不到 socket，回 ICMP Port Unreachable（也有速率限制）

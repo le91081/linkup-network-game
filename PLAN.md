@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 沒有：第 64 階段做完了，等你決定下面 ❓ 的項目 |
+| 正在做 | 第 65 階段：第 64 階段查到的 18 項（下面的 (j1) – (j19)） |
 | 做好的 | 第 1 – 64 階段（第 64 階段最後做的是主機的 `lsof`、`nmap` 與沒有 DHCP 時的 169.254）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 `nmap` 時查到的十七項（第 64 階段的表）、改 169.254 時查到的一項（主機的 DHCP 用戶端的表），都是 ❓ |
+| 等你決定 | 做 (j4) 時查到的一項（第 65 階段的表，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -43,37 +43,29 @@
 
 ## 還要做的
 
-### 主機的 DHCP 用戶端
+### 第 65 階段：第 64 階段查到的 18 項
 
-改成 dhcpcd 10.0.6 的 (h1) – (h4) 與沒有 DHCP 時的 169.254 做好了（[docs/history.md](docs/history.md)）；下面是做的時候查到、等你決定的。
-
-| 項目 | 狀態 | 要做的 | 份量 |
-| --- | --- | --- | --- |
-| DHCP 失敗時 NetworkManager 的狀態 | ❓ | 改 169.254 時查到的（NetworkManager 1.46 的說明文件）：DHCP 要不到位址時，遊戲的 `nmcli` 一直是 `70 (connecting (getting IP configuration))`。真的會等 `ipv4.dhcp-timeout`（預設 45 秒）逾時；`ipv4.may-fail` 預設 yes，IPv6 拿到位址的話照樣是 connected，IPv6 也沒有的話這次連線失敗、回到 `30 (disconnected)` 再自動重試（`autoconnect-retries` 預設 4 次，用完之後過一段時間才再試）。要不要照這樣做：`nmcli` 的狀態與 journal 的訊息跟著時間變，DHCP 修好之後要等到下一次重試才拿到位址 | 中等 |
-
-### 第 64 階段：主機的終端機
-
-`nmap` 照 Ubuntu 24.04 的 nmap 7.94（7.94+git20230807）的原始碼。照下面的順序做，每一步都附單元測試；瀏覽器端測試與文件在最後的收尾一起做。
+做 `nmap`、dhcpcd 與改 169.254 時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。照下面的順序做，每一步都附單元測試；瀏覽器端測試與文件在最後的收尾一起做。
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| NSE 的 SSL 連線失敗時少一行 | ❓ | 做 (f4d1) 時查到的：SSL 交握失敗時，nsock 的 handle_connect_result 會印 OpenSSL 的錯誤（例如 `EID 57 error:0A00010B:SSL routines::wrong version number`，`-d2` 或 `--packet-trace` 看得到）。遊戲的 `-sV` 有印，NSE 的 `socket:connect(…, "ssl")` 沒有印（這次新做的 `reconnect_ssl` 有印）。要不要補上 | 小 |
-| sslcert 自己交握失敗時多一行 | ❓ | 做 (f4d1) 時查到的：getCertificate 的最後一步（自己送 ClientHello）失敗時，遊戲多印一行 handshake_cert 的錯誤（`-d` 的 `Server did not handshake`）；sslcert.lua 沒有印這一行（handshake_cert 自己的 `no record: …` 照樣要印）。要不要拿掉 | 小 |
-| 先打招呼的伺服器先回答了 | ❓ | 做 (f4d1) 時查到的：Postfix、vsftpd 這類一連上就送歡迎訊息的伺服器（nmap-srv.js 的 lineSrv），用戶端一連上就送資料的話（`shortport.ssl` 的探測就是這樣），回應（Postfix 的 `502`）比 `220` 早到；真的程式是送完歡迎訊息才讀指令。要不要改成歡迎訊息送出去之前收到的資料等送完再處理 | 小 |
-| 網際網路上的郵件伺服器的 STARTTLS | ❓ | 做 (f4d2) 時查到的：網際網路上的郵件主機的 EHLO 也列了 STARTTLS，但遊戲沒有給它們憑證，STARTTLS 現在回 `502 5.5.2 Error: command not recognized`。建議跟網際網路上的網站一樣給公開 CA 簽的憑證（名稱是 MX 的名稱），TLS 照 Postfix 的設定 | 小 |
-| IOS XE 的網頁沒有 X25519 | ❓ | 做 (f4d2) 時查到的：遊戲裡 IOS XE 網頁的 TLS 群組只有 secp256r1；nmap（OpenSSL 3.0）只送 X25519 的 key_share，真的會多一趟 HelloRetryRequest，遊戲的 nsock 交握現在沒有。要不要照 (f4d2a) 的作法一起改 | 小 |
-| Postfix 的 TLS 1.3 只送一張 NewSessionTicket | ❓ | 做 (f4d2) 時查到的：Postfix 的 tls_server.c 呼叫 `SSL_CTX_set_num_tickets(ctx, 1)`，TLS 1.3 交握之後只送一張 NewSessionTicket；遊戲的 465 與 STARTTLS 之後現在都送兩張（OpenSSL 的預設）。要不要照真的改 | 小 |
-| FortiSandbox 的 514 回的是 FTP 的歡迎訊息 | ❓ | 做 (f5) 時查到的：l214 的 FortiSandbox 在 514 埠（OFTP，FortiGate 送檔案來分析）的模型是開源的 oftpd（只給 anonymous 的 FTP 伺服器）的歡迎訊息 `220 Service ready for new user.`，`-sV` 認成 ftp、ftp-anon 與 ftp-syst 也會跑。Fortinet 的 OFTP 程式也叫 oftpd，但協定是自己的、走 TLS，看起來是把兩個搞混了。建議先查證真的 FortiSandbox 的 514 回什麼再改 | 小到中等 |
-| 終端機的 ftp 連的 vsftpd 有三處跟原始碼不一樣 | ❓ | 做 (f5a1)、(f5a2) 時查到的（engine/hostftp.js，主機的 ftp 用戶端連的 vsftpd）：一、登入之後 FEAT 列了 ` UTF8`；Debian / Ubuntu 的 0007-utf8 修補讓 UTF8 只有在 utf8_filesystem=YES 時才列，Ubuntu 預設的設定沒有開，真的 FEAT 是 EPRT、EPSV、MDTM、PASV、REST STREAM、SIZE、TVFS。二、EPSV 的回應是 `229 Entering Extended Passive Mode (\|\|\|埠\|).`，postlogin.c 寫的是 `(\|\|\|埠\|)` 後面沒有句點（PASV 的 227 才有）。三、被動模式的埠在 1024–65535 之間挑，tunables.c 的 pasv_min_port 預設是 5001，真的是 5001–65535。tnftp 不印這些，只有封包擷取與 ftp -d 看得到。建議三個都照原始碼改（nmap 的模型已經是照原始碼的） | 小 |
-| (f5) 的「等」還有哪些 | ❓ | 做 (f5) 時查到的：除了上面列的，default 類裡還有這些腳本在遊戲裡的伺服器對得上、現在選到了只印「還沒有做」的提示：ftp-bounce（21）、smtp-ntlm-info（25、465、587）、telnet-ntlm-info（23）、rdp-ntlm-info（xrdp 的 3389）、snmp-interfaces / snmp-netstat / snmp-processes / snmp-win32-services / snmp-win32-shares / snmp-win32-software / snmp-win32-users / snmp-hh3c-logins（161/udp）、nbns-interfaces（nmbd 的 137/udp）。要不要一起做（`nmap -sC` 就會跑到）？ | 中等 |
-| 網際網路的 DNS 沒有 www.wikipedia.org | ❓ | 做 (f5d) 時查到的：dns-recursion 問的是 www.wikipedia.org 的 A，遊戲的網際網路只認得少數幾個名稱（www.example.com 這些），公共 DNS 與轉送的伺服器都回 NXDOMAIN，腳本就不會說「Recursion appears to be enabled」（真的 8.8.8.8、會遞迴的公司 DNS 都會說）。建議：網際網路的 DNS 加上 www.wikipedia.org（CNAME dyna.wikimedia.org 與台灣拿到的 A 位址，做的時候再查證）；這也會讓終端機的 `dig`、`ping www.wikipedia.org` 查得到 | 小 |
-| Asterisk 回陌生來源的 OPTIONS 是 401 | ❓ | 做 (f5g) 時查到的（Asterisk 20 的 res_pjsip 原始碼）：認不出是哪個 endpoint 的要求（來源 IP 沒有 identify、From 的使用者不是 endpoint 的名稱，nmap 的 -sV 探測與 sip-methods 都是）交給 artificial endpoint，一律要驗證，回 `401 Unauthorized`（`WWW-Authenticate: Digest realm="asterisk",nonce="<時間>/<md5>",opaque="<16 個十六進位>",algorithm=MD5,qop="auth"`，沒有 Allow），不是遊戲現在回的 200 OK；200 OK 的 Accept-Encoding 也該是 `identity`（遊戲是 `text/plain`）。建議照真的改（engine/udpsrv.js 的 pjsipOptions，UDP 與 TCP 共用）：401 有沒有帶 `Server: Asterisk PBX <版本>`、nmap-service-probes 對它的那一行，做的時候再查證。改了以後 sip-methods 只會把埠改成 open、沒有輸出；-sV 的 SIPOptions 探測看到的回應也跟著換 | 小 |
-| IOS 的 sysDescr 只有一行 | ❓ | 做 (f5h) 時查到的：遊戲裡 IOS / IOS XE 的 sysDescr（engine/disc.js 的 versionOf，CDP 的軟體版本也是這一串）只有一行（例如 `Cisco IOS XE Software, Version 17.9.5a`）；真的是 show version 開頭那四行，用 \r\n 接起來（`Cisco IOS Software [Cupertino], ... Version 17.9.5a, RELEASE SOFTWARE (fc1)`、`Technical Support: http://www.cisco.com/techsupport`、`Copyright (c) 1986-2024 by Cisco Systems, Inc.`、`Compiled ...`）。建議照真的改：snmpget、snmp-sysdescr、show cdp neighbors detail 的 Version 都會跟著變；每個型號的字串做的時候再查證 | 小 |
-| ssl-date 的測試偶爾失敗 | ❓ | 做 (f5g) 時遇到的：整套 npm test 有一次「ssl-date：沒對時的 2960-CX 是 1993 年…」失敗，再跑一次就過，單獨跑那一段也都過。建議查出是哪裡的亂數或時間讓兩次取樣的結果不一樣，把測試改成不靠運氣（不改遊戲的行為） | 小 |
-| nmap 重送與計時 ping 的來源埠 | ❓ | 做 (g2) 時查到的（7.94 的 scan_engine_raw.cc）：sport_encode 是 base_port 加上 tryno_t 的 opaque（最低位是「這是計時用的 ping」、上面 7 位是第幾次重送或 ping 的序號；序號從 2 開始、到 127 繞回 0），所以第 n 次重送的來源埠是 base + 2n、計時用的 ping 是 base + 2×序號 + 1，TCP 的序號（seq32_encode）也從同一個值算。遊戲的 -sS / -sA / -sU 現在是 base + n，計時用的 ping 跟第一次送的一樣。-sF / -sN / -sX 照真的做；建議 -sS / -sA / -sU 也改成一樣（-sS 的序號也改成 seq32_encode） | 小 |
-| nmap -d 少印的兩種掃描統計 | ❓ | 做 (g3) 時查到的（scan_engine.cc）：-d 的時候每一次 ultra_scan（ARP、Ping、各種連接埠掃描）結束都印一行 `Overall sending rates: … packets / s, … bytes / s.`；-d3 的時候每一圈印 `**TIMING STATS**` 與整組的 cwnd、ssthresh、逾時（-d4 每台主機一行）。遊戲現在都沒有印；(g3a) 已經有 RateMeter，前者只要再印一行 | 小 |
-| nmap 執行中按鍵 | ❓ | 做 (g3) 時查到的（nmap_tty.cc 的 keyWasPressed）：nmap 跑的時候按 v / V、d / D 調整詳細與除錯的等級，p / P 開關 --packet-trace，? 印說明，其他鍵印一次 Stats 與目前階段的 Timing（跟 --stats-every 同一段程式）。遊戲的終端機在 nmap 跑的時候按的鍵現在不會送給 nmap（只有 Ctrl+C 會停掉它） | 中等 |
-| nmap -6 的預設主機探索 | ❓ | 做收尾時查到的（nmap.cc 的 validate_scan_lists）：root 沒指定 -P 的時候，IPv6 的預設探測是 DEFAULT_IPV6_PING_TYPES（沒有 ICMP Timestamp）。遊戲不管 -6 都用 IPv4 的那一組，所以 `sudo nmap -6 ::1` 先印 `ICMP Timestamp and Address Mask pings are only valid for IPv4.` 結束（真的 nmap 不會有這一行；遊戲應該印「還沒有做 -6」的提示）。要不要改：預設照 -6 挑那一組 | 很小 |
+| (j4) nmap -d 少印的兩種掃描統計 | 🔨 | 做 (g3) 時查到的（scan_engine.cc）：-d 的時候每一次 ultra_scan（ARP、Ping、各種連接埠掃描）結束都印一行 `Overall sending rates: … packets / s, … bytes / s.`；-d3 的時候每一圈印 `**TIMING STATS**` 與整組的 cwnd、ssthresh、逾時（-d4 每台主機一行）。遊戲現在都沒有印，兩種都照原始碼印；(g3a) 已經有 RateMeter，前者只要再印一行 | 小 |
+| nmap -d3 的 pcap stats | ❓ | 做 (j4) 時查到的（scan_engine.cc 的 ultra_scan 最後）：-d3 的時候 raw 的掃描（有開 pcap 的）結束時還會印 `pcap stats: N packets received by filter, 0 dropped by kernel.`（libnetutil 的 pcap_print_stats，N 是過濾條件收到的封包數）。遊戲現在沒有印。要不要照原始碼補上 | 很小 |
+| (j5) NSE 的 SSL 連線失敗時少一行 | ⬜ | 做 (f4d1) 時查到的：SSL 交握失敗時，nsock 的 handle_connect_result 會印 OpenSSL 的錯誤（例如 `EID 57 error:0A00010B:SSL routines::wrong version number`，`-d2` 或 `--packet-trace` 看得到）。遊戲的 `-sV` 有印，NSE 的 `socket:connect(…, "ssl")` 沒有印（這次新做的 `reconnect_ssl` 有印）。補上 | 小 |
+| (j6) sslcert 自己交握失敗時多一行 | ⬜ | 做 (f4d1) 時查到的：getCertificate 的最後一步（自己送 ClientHello）失敗時，遊戲多印一行 handshake_cert 的錯誤（`-d` 的 `Server did not handshake`）；sslcert.lua 沒有印這一行（handshake_cert 自己的 `no record: …` 照樣要印）。拿掉 | 小 |
+| (j7) 先打招呼的伺服器先回答了 | ⬜ | 做 (f4d1) 時查到的：Postfix、vsftpd 這類一連上就送歡迎訊息的伺服器（nmap-srv.js 的 lineSrv），用戶端一連上就送資料的話（`shortport.ssl` 的探測就是這樣），回應（Postfix 的 `502`）比 `220` 早到；真的程式是送完歡迎訊息才讀指令。改成歡迎訊息送出去之前收到的資料等送完再處理 | 小 |
+| (j8) 網際網路上的郵件伺服器的 STARTTLS | ⬜ | 做 (f4d2) 時查到的：網際網路上的郵件主機的 EHLO 也列了 STARTTLS，但遊戲沒有給它們憑證，STARTTLS 現在回 `502 5.5.2 Error: command not recognized`。跟網際網路上的網站一樣給公開 CA 簽的憑證（名稱是 MX 的名稱），TLS 照 Postfix 的設定 | 小 |
+| (j9) Postfix 的 TLS 1.3 只送一張 NewSessionTicket | ⬜ | 做 (f4d2) 時查到的：Postfix 的 tls_server.c 呼叫 `SSL_CTX_set_num_tickets(ctx, 1)`，TLS 1.3 交握之後只送一張 NewSessionTicket；遊戲的 465 與 STARTTLS 之後現在都送兩張（OpenSSL 的預設）。照真的改 | 小 |
+| (j10) IOS XE 的網頁沒有 X25519 | ⬜ | 做 (f4d2) 時查到的：遊戲裡 IOS XE 網頁的 TLS 群組只有 secp256r1；nmap（OpenSSL 3.0）只送 X25519 的 key_share，真的會多一趟 HelloRetryRequest，遊戲的 nsock 交握現在沒有。照 (f4d2a) 的作法改 | 小 |
+| (j11) IOS 的 sysDescr 只有一行 | ⬜ | 做 (f5h) 時查到的：遊戲裡 IOS / IOS XE 的 sysDescr（engine/disc.js 的 versionOf，CDP 的軟體版本也是這一串）只有一行（例如 `Cisco IOS XE Software, Version 17.9.5a`）；真的是 show version 開頭那四行，用 \r\n 接起來（`Cisco IOS Software [Cupertino], ... Version 17.9.5a, RELEASE SOFTWARE (fc1)`、`Technical Support: http://www.cisco.com/techsupport`、`Copyright (c) 1986-2024 by Cisco Systems, Inc.`、`Compiled ...`）。照真的改：snmpget、snmp-sysdescr、show cdp neighbors detail 的 Version 都會跟著變；每個型號的字串做的時候再查證 | 小 |
+| (j12) Asterisk 回陌生來源的 OPTIONS 是 401 | ⬜ | 做 (f5g) 時查到的（Asterisk 20 的 res_pjsip 原始碼）：認不出是哪個 endpoint 的要求（來源 IP 沒有 identify、From 的使用者不是 endpoint 的名稱，nmap 的 -sV 探測與 sip-methods 都是）交給 artificial endpoint，一律要驗證，回 `401 Unauthorized`（`WWW-Authenticate: Digest realm="asterisk",nonce="<時間>/<md5>",opaque="<16 個十六進位>",algorithm=MD5,qop="auth"`，沒有 Allow），不是遊戲現在回的 200 OK；200 OK 的 Accept-Encoding 也該是 `identity`（遊戲是 `text/plain`）。照真的改（engine/udpsrv.js 的 pjsipOptions，UDP 與 TCP 共用）：401 有沒有帶 `Server: Asterisk PBX <版本>`、nmap-service-probes 對它的那一行，做的時候再查證。改了以後 sip-methods 只會把埠改成 open、沒有輸出；-sV 的 SIPOptions 探測看到的回應也跟著換 | 小 |
+| (j13) 終端機的 ftp 連的 vsftpd 有三處跟原始碼不一樣 | ⬜ | 做 (f5a1)、(f5a2) 時查到的（engine/hostftp.js，主機的 ftp 用戶端連的 vsftpd）：一、登入之後 FEAT 列了 ` UTF8`；Debian / Ubuntu 的 0007-utf8 修補讓 UTF8 只有在 utf8_filesystem=YES 時才列，Ubuntu 預設的設定沒有開，真的 FEAT 是 EPRT、EPSV、MDTM、PASV、REST STREAM、SIZE、TVFS。二、EPSV 的回應是 `229 Entering Extended Passive Mode (\|\|\|埠\|).`，postlogin.c 寫的是 `(\|\|\|埠\|)` 後面沒有句點（PASV 的 227 才有）。三、被動模式的埠在 1024–65535 之間挑，tunables.c 的 pasv_min_port 預設是 5001，真的是 5001–65535。tnftp 不印這些，只有封包擷取與 ftp -d 看得到。三個都照原始碼改（nmap 的模型已經是照原始碼的） | 小 |
+| (j14) 網際網路的 DNS 沒有 www.wikipedia.org | ⬜ | 做 (f5d) 時查到的：dns-recursion 問的是 www.wikipedia.org 的 A，遊戲的網際網路只認得少數幾個名稱（www.example.com 這些），公共 DNS 與轉送的伺服器都回 NXDOMAIN，腳本就不會說「Recursion appears to be enabled」（真的 8.8.8.8、會遞迴的公司 DNS 都會說）。網際網路的 DNS 加上 www.wikipedia.org（CNAME dyna.wikimedia.org 與台灣拿到的 A 位址，做的時候再查證）；這也會讓終端機的 `dig`、`ping www.wikipedia.org` 查得到 | 小 |
+| (j15) FortiSandbox 的 514 回的是 FTP 的歡迎訊息 | ⬜ | 做 (f5) 時查到的：l214 的 FortiSandbox 在 514 埠（OFTP，FortiGate 送檔案來分析）的模型是開源的 oftpd（只給 anonymous 的 FTP 伺服器）的歡迎訊息 `220 Service ready for new user.`，`-sV` 認成 ftp、ftp-anon 與 ftp-syst 也會跑。Fortinet 的 OFTP 程式也叫 oftpd，但協定是自己的、走 TLS，看起來是把兩個搞混了。先查證真的 FortiSandbox 的 514 回什麼再改 | 小到中等 |
+| (j16) nmap 執行中按鍵 | ⬜ | 做 (g3) 時查到的（nmap_tty.cc 的 keyWasPressed）：nmap 跑的時候按 v / V、d / D 調整詳細與除錯的等級，p / P 開關 --packet-trace，? 印說明，其他鍵印一次 Stats 與目前階段的 Timing（跟 --stats-every 同一段程式）。遊戲的終端機在 nmap 跑的時候按的鍵現在不會送給 nmap（只有 Ctrl+C 會停掉它）；照原始碼做 | 中等 |
+| (j17) 還沒做的 default 腳本 | ⬜ | 做 (f5) 時查到的：除了上面列的，default 類裡還有這些腳本在遊戲裡的伺服器對得上、現在選到了只印「還沒有做」的提示：ftp-bounce（21）、smtp-ntlm-info（25、465、587）、telnet-ntlm-info（23）、rdp-ntlm-info（xrdp 的 3389）、snmp-interfaces / snmp-netstat / snmp-processes / snmp-win32-services / snmp-win32-shares / snmp-win32-software / snmp-win32-users / snmp-hh3c-logins（161/udp）、nbns-interfaces（nmbd 的 137/udp）。照腳本的原始碼做（`nmap -sC` 就會跑到），做的時候再拆成幾步 | 中等 |
+| (j18) DHCP 失敗時 NetworkManager 的狀態 | ⬜ | 改 169.254 時查到的（NetworkManager 1.46 的說明文件）：DHCP 要不到位址時，遊戲的 `nmcli` 一直是 `70 (connecting (getting IP configuration))`。真的會等 `ipv4.dhcp-timeout`（預設 45 秒）逾時；`ipv4.may-fail` 預設 yes，IPv6 拿到位址的話照樣是 connected，IPv6 也沒有的話這次連線失敗、回到 `30 (disconnected)` 再自動重試（`autoconnect-retries` 預設 4 次，用完之後過一段時間才再試）。照這樣做：`nmcli` 的狀態與 journal 的訊息跟著時間變，DHCP 修好之後要等到下一次重試才拿到位址 | 中等 |
+| (j19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡
 

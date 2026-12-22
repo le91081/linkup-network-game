@@ -205,3 +205,11 @@
 - (i3) 內容：1-3 的新觀念卡（Windows、macOS 會自己編；這裡的 Ubuntu 不會）、知識庫的 APIPA（Linux 看是誰在要位址）、私有位址的表格、DHCP 的租約、PortFast、題庫的 169.254 題目（改成問 Windows 的電腦）；證照對照表只寫主題，不用改
 - (i4) 單元測試：舊的三個（租約到期、路由器開機中、WLC 的 Local 模式）改成沒有位址；新的一段「沒有 DHCP 時的 169.254」：沒有位址與原因、dhcpcd 照時間放上 169.254、兩台 IPv4LL 互通但出不去、停掉就拿掉、`-1` 留著到重新開機、DHCP 回來換成 DHCP 的位址。瀏覽器端測試（l26 的業務 PC：場景的標籤、`ip addr`、`nmcli`、`sudo dhcpcd -4` 的 IPv4LL、`-k`）；features、limits、status
 - 做的時候查到、寫進 PLAN 等你決定的一項：DHCP 失敗時 NetworkManager 的狀態（45 秒逾時、連線失敗、自動重試）
+
+## 第 65 階段：第 64 階段查到的 18 項
+
+做 `nmap`、dhcpcd 與改 169.254 時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
+
+- (j3) nmap 重送與計時 ping 的來源埠（2026-12-22）：照 scan_engine_raw.cc 的 sendIPScanProbe，-sS / -sA / -sU 和 -sF / -sN / -sX 一樣用 tryno_t 的 opaque（最低位是計時用的 ping，上面 7 位是第幾次重送或 ping 的序號）：來源埠是 base_port 加上它（sport_encode），重送一次加 2；TCP 的序號是 seq32_encode（-sA 有 ACK 旗標，放在確認號、序號是 0）。編好的值跟著探測的 `nm` 走（engine/nmapscan.js、pcap.js 的 tcpNums），所以 `--packet-trace`、擷取到的封包、對方回的 SYN-ACK / RST（確認號是序號 + 1，-sA 的 RST 序號是那個確認號）與 ICMP 錯誤引用的標頭都對得上
+- (j2) nmap -6 的預設主機探索（2026-12-22）：照 nmap.cc 的 validate_scan_lists，root 沒指定 -P 時 -6 用 DEFAULT_IPV6_PING_TYPES（沒有 ICMP Timestamp），`sudo nmap -6 ::1` 不再先印 Timestamp 的錯誤結束（會說還沒有做 -6）；`-PB` 照樣是 IPv4 的那一組，配 -6 就結束
+- (j1) ssl-date 的測試偶爾失敗（2026-12-22）：伺服器的處理時間與延遲是亂數（和真的一樣），ssl-date 兩次取樣偶爾剛好跨過整秒，伺服器的時間就不是 stagnant。TLS 伺服器那一段測試改用固定的亂數種子（mulberry32），每次跑的結果都一樣；遊戲的行為不變

@@ -502,7 +502,9 @@ const count4 = (oct) => oct.reduce((n, x) => n * x.size, 1);
 // 選項（nmap.cc 的 parse_options）
 
 const PG = { NONE: 1, ICMP_PING: 2, ICMP_MASK: 4, ICMP_TS: 8, TCP: 16, ACK: 32, SYN: 64, CONNECT: 256, UDP: 512, PROTO: 2048, SCTP: 4096 };
+// nmap.h 的 DEFAULT_IPV4_PING_TYPES 與 DEFAULT_IPV6_PING_TYPES（IPv6 沒有 ICMP Timestamp）
 const DEFAULT_PING = PG.ICMP_PING | PG.TCP | PG.ACK | PG.SYN | PG.ICMP_TS;
+const DEFAULT_PING6 = PG.ICMP_PING | PG.TCP | PG.ACK | PG.SYN;
 const MAX_PAYLOAD_ALLOWED = 65535 - 60 - 40;
 // parse_options 裡的 k[]（小端序的整數拼成的字串）：長選項 yoloscan、它印的字、-T11 印的字
 const K = { yolo: 'yoloscan', leeroy: 'LEEROY JENKINS!!!', nigel: 'ok nigel' };
@@ -905,10 +907,10 @@ function parseOptions(argv, io) {
   return { o, dl, rest: g.rest };
 }
 
-/** validate_scan_lists：預設的主機探索方式；一般帳號的 TCP ping 變成 connect() */
+/** validate_scan_lists：預設的主機探索方式（root 照位址家族挑，-6 沒有 ICMP Timestamp）；一般帳號的 TCP ping 變成 connect() */
 function validateScanLists(o, err) {
   if (o.pingtype === 0) {
-    if (o.root) { o.pingtype = DEFAULT_PING; o.ping.ack = [80]; o.ping.syn = [443]; } else { o.pingtype = PG.TCP; o.ping.syn = [80, 443]; }
+    if (o.root) { o.pingtype = o.af === 6 ? DEFAULT_PING6 : DEFAULT_PING; o.ping.ack = [80]; o.ping.syn = [443]; } else { o.pingtype = PG.TCP; o.ping.syn = [80, 443]; }
   }
   if ((o.pingtype & PG.TCP) && !o.root) {
     if (o.ping.ack.length) { o.ping.syn = [...new Set([...o.ping.syn, ...o.ping.ack])].sort((a, b) => a - b); o.ping.ack = []; }
@@ -1678,7 +1680,7 @@ async function scanAll(A) {
     if (o2.q) return { ...osProbeFrame(o2.q, srcFor(dev(), h.ip), h.ip), clk: t }; // -sF / -sN / -sX：照組好的 TCP 標頭
     const k = pr.k, icmp = k === 'echo' || k === 'timestamp';
     return { proto: k === 'udp' ? 'udp' : icmp ? 'icmp' : 'tcp', src: srcFor(dev(), h.ip), dst: h.ip, sport: o2.sport || 0, dport: icmp ? 0 : pr.port,
-      ttl: o2.ttl, reply: false, nm: o2.ipid != null ? { ...NMF, ipid: o2.ipid } : NMF, len: len + 14, clk: t, ...(k === 'ack' ? { ack: true, lone: true } : {}), ...(k === 'timestamp' ? { icmp: 'timestamp' } : {}),
+      ttl: o2.ttl, reply: false, nm: o2.ipid != null || o2.nmx ? { ...NMF, ...(o2.ipid != null ? { ipid: o2.ipid } : {}), ...o2.nmx } : NMF, len: len + 14, clk: t, ...(k === 'ack' ? { ack: true, lone: true } : {}), ...(k === 'timestamp' ? { icmp: 'timestamp' } : {}),
       ...(k === 'udp' ? { data: { kind: 'raw', b: o2.payload || '' } } : {}) };
   };
   // 收到的回應（ICMP 錯誤引用原本的探測：Linux 整個、網路設備 IP 標頭加 8 個位元組）
@@ -1687,7 +1689,7 @@ async function scanAll(A) {
     if (r.osq) { const f = osReplyFrame(r.osq, r.osr, srcFor(dev(), h.ip), h.ip, quoteAll(h, r)); return f ? { ...f, clk: t } : null; }
     const x = r.tr;
     if (!x) return null;
-    const base = { dst: x.src, ttl: r.ttl || 64, nm: NMF, clk: t };
+    const base = { dst: x.src, ttl: r.ttl || 64, nm: x.nmx ? { ...NMF, ...x.nmx } : NMF, clk: t };
     const tcp = { ...base, proto: 'tcp', src: h.ip, sport: x.dport, dport: x.sport, reply: true };
     switch (r.got) {
       case 'synack': return tcp;
@@ -1698,7 +1700,7 @@ async function scanAll(A) {
       case 'udp': return { ...base, proto: 'udp', src: r.rfrom != null ? r.rfrom >>> 0 : h.ip, sport: r.rsport ?? x.dport, dport: x.sport, reply: true, len: 28 + (r.data || '').length + 14, data: { kind: 'raw', b: r.data || '' } };
       case 'unreach': case 'timex':
         return { ...base, proto: 'icmp', icmpErr: r.got, code: r.got === 'timex' ? 0 : r.code || 0, src: r.from != null ? r.from >>> 0 : h.ip, sport: 0, dport: 0, reply: false,
-          len: (quoteAll(h, r) ? Math.min(576, 28 + x.len) : 56) + 14, inner: { proto: x.proto, src: x.src, dst: h.ip, sport: x.sport, dport: x.dport, ttl: x.ttl, len: x.len, nm: x.ipid != null ? { ...NMF, ipid: x.ipid } : NMF, ...(pr.k === 'ack' ? { ack: true } : {}), ...(x.data ? { data: x.data } : {}) } };
+          len: (quoteAll(h, r) ? Math.min(576, 28 + x.len) : 56) + 14, inner: { proto: x.proto, src: x.src, dst: h.ip, sport: x.sport, dport: x.dport, ttl: x.ttl, len: x.len, nm: x.nmx ? { ...NMF, ...x.nmx } : x.ipid != null ? { ...NMF, ipid: x.ipid } : NMF, ...(pr.k === 'ack' ? { ack: true } : {}), ...(x.data ? { data: x.data } : {}) } };
       default: return null;
     }
   };
@@ -1743,7 +1745,15 @@ async function scanAll(A) {
     const kind = pr.k, raw = kind !== 'connect' && kind !== 'arp';
     const o2 = { port: pr.port, t, user: ctx.user };
     if (raw) o2.ttl = o.ttl !== -1 ? o.ttl : 37 + Math.floor(Math.random() * 23);
-    if (kind === 'syn' || kind === 'ack' || kind === 'udp') o2.sport = o.magicPort != null ? o.magicPort : base + tryno;
+    // sendIPScanProbe：tryno_t 的 opaque 是最低位「計時用的 ping」加上 7 位的序號（第幾次重送；ping 是 nextPingSeq，每台主機從 2 開始、到 127 繞回 0）。
+    // TCP 與 UDP 的來源埠是 base_port 加上它（sport_encode）；TCP 的序號是 seq32_encode（鏡射到上下兩半再 XOR 這次掃描的 seqmask），探測有 ACK 旗標的放在確認號
+    let op = (tryno << 1) & 255;
+    const enc = sc && (kind === 'syn' || kind === 'ack' || kind === 'udp' || FLAG_SCAN[kind] != null);
+    if (enc && isPing) { const n = ((sc.pseq.get(h) ?? 1) + 1) % 0x80; sc.pseq.set(h, n); op = (n << 1) | 1; }
+    const seq32 = enc ? (((op << 16) + op) ^ sc.seqmask) >>> 0 : 0;
+    if (kind === 'syn' || kind === 'ack' || kind === 'udp') o2.sport = o.magicPort != null ? o.magicPort : enc ? (base + op) & 0xffff : base + tryno;
+    if (enc && kind === 'syn') o2.nmx = { cisn: seq32 };
+    if (enc && kind === 'ack') o2.nmx = { aack: seq32 };
     // ICMP 的識別碼：每個探測一個亂數（1–65535，有些主機不回識別碼是 0 的 Echo）；序號 0
     if (kind === 'echo' || kind === 'timestamp') o2.sport = 1 + Math.floor(Math.random() * 65535);
     // Linux 上的 nmap 預設用 raw IP socket 送（NmapOps::ValidateOptions：不是 Windows 就是 PACKET_SEND_IP_WEAK），會過自己的 iptables OUTPUT；
@@ -1773,12 +1783,9 @@ async function scanAll(A) {
       return { ...got[0].r, rtt: got[0].at - t };
     }
     if (FLAG_SCAN[kind] != null) {
-      // sendIPScanProbe：tryno_t 的 opaque 是最低位「計時用的 ping」加上 7 位的序號（第幾次重送；ping 是 nextPingSeq，每台主機從 2 開始、到 127 繞回 0）。
-      // 來源埠是 base_port 加上它（sport_encode），序號是 seq32_encode（它鏡射到上下兩半再 XOR 這次掃描的 seqmask），沒有 ACK 也沒有選項
-      let op = (tryno << 1) & 255;
-      if (isPing) { const n = ((sc.pseq.get(h) ?? 1) + 1) % 0x80; sc.pseq.set(h, n); op = (n << 1) | 1; }
+      // -sF / -sN / -sX：照上面的 opaque 組好整個 TCP 標頭（沒有 ACK 也沒有選項），回應照對方的 TCP 堆疊
       const q = { proto: 'tcp', sport: o.magicPort != null ? o.magicPort : (base + op) & 0xffff, dport: pr.port, ttl: o2.ttl, ipid: Math.floor(Math.random() * 65536),
-        th: { seq: (((op << 16) + op) ^ sc.seqmask) >>> 0, ack: 0, flags: FLAG_SCAN[kind], win: 1024, urp: 0, x2: 0, opts: [] } };
+        th: { seq: seq32, ack: 0, flags: FLAG_SCAN[kind], win: 1024, urp: 0, x2: 0, opts: [] } };
       o2.q = q; o2.sport = q.sport;
       const r0 = osProbe(st(), devId, h.ip, q, { t, user: ctx.user, ...(o2.rawEth ? { rawEth: true } : {}) });
       noteSent(40, t);
@@ -1817,7 +1824,7 @@ async function scanAll(A) {
     }
     if (!r.got) return null;
     if (kind !== 'connect') { rcvdPk++; rcvdB += rcvdLen(h, r, len); }
-    const tr = kind === 'connect' || kind === 'arp' ? null : (({ proto, src, sport, dport, ttl }) => ({ proto, src, sport, dport, ttl, len }))(sentFrame(h, pr, o2, r, len, t)); // len：IP 封包
+    const tr = kind === 'connect' || kind === 'arp' ? null : (({ proto, src, sport, dport, ttl }) => ({ proto, src, sport, dport, ttl, len, ...(o2.nmx ? { nmx: o2.nmx } : {}) }))(sentFrame(h, pr, o2, r, len, t)); // len：IP 封包
     return { ...r, rtt: Math.max(0.00002, (r.rtt || 0.05) / 1000), tr };
   };
 

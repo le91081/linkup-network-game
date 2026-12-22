@@ -18377,6 +18377,10 @@ console.log('\nnmap 的 tls.lua（ui/nmap-nse.js）：client_hello 的選項與�
 }
 console.log('\nTLS 伺服器（ui/nmap-srv.js）：各家程式照自己的設定挑版本、加密套件、群組與 ALPN；ssl-date、tls-alpn、tls-nextprotoneg、sslv2');
 {
+  // 伺服器的處理時間、延遲與握手的亂數都是 Math.random（和真的一樣會變）：ssl-date 兩次取樣偶爾剛好跨過整秒，伺服器的時間就不是 stagnant。
+  // 這一段用固定的亂數種子（mulberry32），每一次跑的結果都一樣；段落結束時還原
+  const rnd0 = Math.random;
+  Math.random = ((a) => () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; })(0x55da7e);
   const { srvAt, tlsServerFlight } = await import('../src/ui/nmap-srv.js');
   const N = await import('../src/ui/nmap-nse.js');
   const { nmapRun } = await import('../src/ui/term-nmap.js');
@@ -18505,6 +18509,7 @@ console.log('\nTLS 伺服器（ui/nmap-srv.js）：各家程式照自己的設�
     '-sV 對 slapd：SSLSessionReq（SSLv3）沒有回應，TLSSessionReq 才拿到 ServerHello，之後在 SSL 裡認出 OpenLDAP');
   ok(N.fmtTable(Object.assign(['SSLv2 supported'], { ciphers: ['SSL2_DES_192_EDE3_CBC_WITH_MD5', 'SSL2_RC4_128_WITH_MD5'] }))
     === '\n  SSLv2 supported\n  ciphers: \n    SSL2_DES_192_EDE3_CBC_WITH_MD5\n    SSL2_RC4_128_WITH_MD5', 'sslv2 的輸出（陣列加上字串鍵的 Lua table）：先排陣列的元素、再排字串鍵');
+  Math.random = rnd0;
 }
 console.log('\nip-https-discover 與 sstp-discover（ui/nmap-nse.js）：comm.tryssl 送 Content-Length 2^64 - 1 的要求；nginx、Apache、Go 讀完標頭就回 400 關掉');
 {
@@ -20107,6 +20112,55 @@ console.log('\n沒有 DHCP 時的 169.254（engine/sim.js：Ubuntu 24.04 的 Net
   s.down = {};
   settle(s);
   ok(e1().src === 'dhcp' && sameNet(e1().ip, parseIp('192.168.1.0'), 24), 'DHCP 伺服器回來了：dhcpcd 照樣在背景，位址換成 DHCP 給的');
+}
+console.log('\nnmap 照原始碼補的細節（第 65 階段：nmap.cc 的 validate_scan_lists、scan_engine_raw.cc 的 sport_encode 與 seq32_encode）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line, more = {}) => {
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      ...more,
+    });
+    return { out, code };
+  };
+
+  // ── (j2) -6 的預設主機探索：DEFAULT_IPV6_PING_TYPES 沒有 ICMP Timestamp ──
+  const a = await run(lv('l20'), 'hq-pc', '-6 ::1'), b = await run(lv('l20'), 'hq-pc', '-6 -PB ::1');
+  ok(!a.out.some((l) => /ICMP Timestamp/.test(l)) && a.out.some((l) => /^H:.*還沒有做：-6/.test(l)),
+    '-6：root 沒指定 -P 的時候用 IPv6 的那一組（沒有 ICMP Timestamp），不會先因為 Timestamp 結束');
+  ok(b.out.includes('E:ICMP Timestamp and Address Mask pings are only valid for IPv4.') && b.out.includes('E:QUITTING!'), '-PB 照樣是 IPv4 的那一組（nmap.cc 的 DEFAULT_IPV4_PING_TYPES）：配 -6 就結束');
+
+  // ── (j3) 來源埠是 base_port + opaque、序號是 seq32_encode ──
+  const TR = /^(SENT|RCVD) \(\S+s\) TCP \[(\S+):(\d+) > (\S+):(\d+) (\w+) seq=(\d+) ack=(\d+) /;
+  const tr = (out) => out.map((l) => TR.exec(l)).filter(Boolean).map((m) => ({ dir: m[1], sport: +m[3], dport: +m[5], fl: m[6], seq: +m[7], ack: +m[8] }));
+  const s1 = tr((await run(lv('l20'), 'hq-pc', '-sS -Pn -n -p 22,80 -d3 --packet-trace 10.1.0.10')).out);
+  const syn = s1.filter((x) => x.dir === 'SENT'), back = s1.filter((x) => x.dir === 'RCVD');
+  ok(syn.length === 2 && syn[0].sport === syn[1].sport && syn[0].seq === syn[1].seq && syn.every((x) => x.fl === 'S' && x.ack === 0)
+    && back.length === 2 && back.every((x) => x.ack === syn[0].seq + 1 && x.dport === syn[0].sport),
+  '-sS：第一次送的探測同一個來源埠、同一個序號（tryno 0）；對方回的 SYN-ACK 與 RST 的確認號是那個序號 + 1');
+  const s2 = (await run(lv('l20'), 'hq-pc', '-sS -Pn -n -p 9999 --packet-trace 10.1.0.1')).out;
+  const P2 = /^SENT \(\S+s\) TCP \S+:(\d+) > \S+:9999 S .* seq=(\d+) win=1024/;
+  const re = s2.map((l) => P2.exec(l)).filter(Boolean).map((m) => ({ sport: +m[1], seq: +m[2] }));
+  ok(re.length === 2 && re[1].sport === re[0].sport + 2 && ((re[0].seq ^ re[1].seq) >>> 0) === 0x20002 && s2.includes('9999/tcp filtered abyss'),
+    '-sS 重送（防火牆丟掉）：sport_encode 是 base + 2 × 第幾次；seq32_encode 是 opaque 鏡射到上下兩半再 XOR 同一個 seqmask（兩次差 0x00020002）');
+  const s3 = tr((await run(lv('l20'), 'hq-pc', '-sA -Pn -n -p 22 -d3 --packet-trace 10.1.0.10')).out);
+  ok(s3.length === 2 && s3[0].fl === 'A' && s3[0].seq === 0 && s3[0].ack > 0 && s3[1].fl === 'R' && s3[1].seq === s3[0].ack && s3[1].ack === 0,
+    '-sA：探測有 ACK 旗標，序號是 0、seq32_encode 放在確認號；對方回的 RST 的序號就是那個確認號');
+  const s4 = (await run(lv('l20'), 'hq-pc', '-sU -Pn -n -p 9999 --packet-trace 10.1.0.1')).out;
+  const u = s4.map((l) => /^SENT \(\S+s\) UDP \S+:(\d+) > \S+:9999 /.exec(l)).filter(Boolean).map((m) => +m[1]);
+  ok(u.length >= 2 && u[1] === u[0] + 2, '-sU 重送：來源埠一樣是 base + 2 × 第幾次');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
