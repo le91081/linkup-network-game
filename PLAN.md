@@ -11,7 +11,7 @@
 | --- | --- |
 | 正在做 | 第 65 階段：第 64 階段查到的 18 項（下面的 (j1) – (j19)） |
 | 做好的 | 第 1 – 64 階段（第 64 階段最後做的是主機的 `lsof`、`nmap` 與沒有 DHCP 時的 169.254）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (j4)、(j7)、(j9) 時查到的三項（第 65 階段的表，❓） |
+| 等你決定 | 做 (j4)、(j7)、(j9)、(j10) 時查到的四項（第 65 階段的表，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -50,13 +50,10 @@
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
 | nmap -d3 的 pcap stats | ❓ | 做 (j4) 時查到的（scan_engine.cc 的 ultra_scan 最後）：-d3 的時候 raw 的掃描（有開 pcap 的）結束時還會印 `pcap stats: N packets received by filter, 0 dropped by kernel.`（libnetutil 的 pcap_print_stats，N 是過濾條件收到的封包數）。遊戲現在沒有印。要不要照原始碼補上 | 很小 |
-| (j7) 先打招呼的伺服器先回答了 | 🔨 | 做 (f4d1) 時查到的：Postfix、vsftpd 這類一連上就送歡迎訊息的伺服器（nmap-srv.js 的 lineSrv），用戶端一連上就送資料的話（`shortport.ssl` 的探測就是這樣），回應（Postfix 的 `502`）比 `220` 早到；真的程式是送完歡迎訊息才讀指令。改成歡迎訊息送出去之前收到的資料等送完再處理 | 小 |
+| nmap --stats-every 的 -sU 測試偶爾失敗 | ❓ | 做 (j10) 跑 npm test 時查到的（跟 (j1) 同一類）：「-sU：從程式開始每 10 秒一行 Stats」要求每一行的完成比例都比前一行大；掃描最後在等 UDP 重送的時候比例停在 99.99%（nmap 的 getCompletionFraction 最多 0.9999，真的也會連印兩行 99.99%），剛好跨過 10 秒就會連續兩行一樣。換 12 個亂數種子有 3 個不過，跟這次的修改無關。建議：測試改成「變大，或兩行都是 99.99%」（遊戲不用改） | 很小 |
 | MySQL 的歡迎封包之前收到的資料 | ❓ | 做 (j7) 時查到的：MySQL（nmap-srv.js 的 mysqlSrv）也是一連上就先送歡迎封包（Initial Handshake），真的 mysqld 送完才讀用戶端的封包；遊戲裡在那之前收到的資料（例如 `shortport.ssl` 的探測）馬上就回錯誤（Got packets out of order），會比歡迎封包早到。它不是 lineSrv，不在 (j7) 裡。要不要一起改成送完歡迎封包才處理 | 很小 |
-| (j8) 網際網路上的郵件伺服器的 STARTTLS | ⬜ | 做 (f4d2) 時查到的：網際網路上的郵件主機的 EHLO 也列了 STARTTLS，但遊戲沒有給它們憑證，STARTTLS 現在回 `502 5.5.2 Error: command not recognized`。跟網際網路上的網站一樣給公開 CA 簽的憑證（名稱是 MX 的名稱），TLS 照 Postfix 的設定 | 小 |
-| (j9) Postfix 的 TLS 1.3 只送一張 NewSessionTicket | ⬜ | 做 (f4d2) 時查到的：Postfix 的 tls_server.c 呼叫 `SSL_CTX_set_num_tickets(ctx, 1)`，TLS 1.3 交握之後只送一張 NewSessionTicket；遊戲的 465 與 STARTTLS 之後現在都送兩張（OpenSSL 的預設）。照真的改 | 小 |
 | Go 的 TLS 1.3 也只送一張 NewSessionTicket | ❓ | 準備 (j9) 時查到的：Go 的 crypto/tls（handshake_server_tls13.go 的 sendSessionTickets）TLS 1.3 交握之後只送一張；遊戲裡的 Portainer（nmap-srv.js 設了 `tickets: 1`）現在照 OpenSSL 的預設送兩張。(j9) 用另一個欄位做，不會動到它。要不要照真的改成一張（做的時候再查證） | 很小 |
-| (j10) IOS XE 的網頁沒有 X25519 | ⬜ | 做 (f4d2) 時查到的：遊戲裡 IOS XE 網頁的 TLS 群組只有 secp256r1；nmap（OpenSSL 3.0）只送 X25519 的 key_share，真的會多一趟 HelloRetryRequest，遊戲的 nsock 交握現在沒有。照 (f4d2a) 的作法改 | 小 |
-| (j11) IOS 的 sysDescr 只有一行 | ⬜ | 做 (f5h) 時查到的：遊戲裡 IOS / IOS XE 的 sysDescr（engine/disc.js 的 versionOf，CDP 的軟體版本也是這一串）只有一行（例如 `Cisco IOS XE Software, Version 17.9.5a`）；真的是 show version 開頭那四行，用 \r\n 接起來（`Cisco IOS Software [Cupertino], ... Version 17.9.5a, RELEASE SOFTWARE (fc1)`、`Technical Support: http://www.cisco.com/techsupport`、`Copyright (c) 1986-2024 by Cisco Systems, Inc.`、`Compiled ...`）。照真的改：snmpget、snmp-sysdescr、show cdp neighbors detail 的 Version 都會跟著變；每個型號的字串做的時候再查證 | 小 |
+| (j11) IOS 的 sysDescr 只有一行 | 🔨 | 做 (f5h) 時查到的：遊戲裡 IOS / IOS XE 的 sysDescr（engine/disc.js 的 versionOf，CDP 的軟體版本也是這一串）只有一行（例如 `Cisco IOS XE Software, Version 17.9.5a`）；真的是 show version 開頭那四行，用 \r\n 接起來（`Cisco IOS Software [Cupertino], ... Version 17.9.5a, RELEASE SOFTWARE (fc1)`、`Technical Support: http://www.cisco.com/techsupport`、`Copyright (c) 1986-2024 by Cisco Systems, Inc.`、`Compiled ...`）。照真的改：snmpget、snmp-sysdescr、show cdp neighbors detail 的 Version 都會跟著變；每個型號的字串做的時候再查證 | 小 |
 | (j12) Asterisk 回陌生來源的 OPTIONS 是 401 | ⬜ | 做 (f5g) 時查到的（Asterisk 20 的 res_pjsip 原始碼）：認不出是哪個 endpoint 的要求（來源 IP 沒有 identify、From 的使用者不是 endpoint 的名稱，nmap 的 -sV 探測與 sip-methods 都是）交給 artificial endpoint，一律要驗證，回 `401 Unauthorized`（`WWW-Authenticate: Digest realm="asterisk",nonce="<時間>/<md5>",opaque="<16 個十六進位>",algorithm=MD5,qop="auth"`，沒有 Allow），不是遊戲現在回的 200 OK；200 OK 的 Accept-Encoding 也該是 `identity`（遊戲是 `text/plain`）。照真的改（engine/udpsrv.js 的 pjsipOptions，UDP 與 TCP 共用）：401 有沒有帶 `Server: Asterisk PBX <版本>`、nmap-service-probes 對它的那一行，做的時候再查證。改了以後 sip-methods 只會把埠改成 open、沒有輸出；-sV 的 SIPOptions 探測看到的回應也跟著換 | 小 |
 | (j13) 終端機的 ftp 連的 vsftpd 有三處跟原始碼不一樣 | ⬜ | 做 (f5a1)、(f5a2) 時查到的（engine/hostftp.js，主機的 ftp 用戶端連的 vsftpd）：一、登入之後 FEAT 列了 ` UTF8`；Debian / Ubuntu 的 0007-utf8 修補讓 UTF8 只有在 utf8_filesystem=YES 時才列，Ubuntu 預設的設定沒有開，真的 FEAT 是 EPRT、EPSV、MDTM、PASV、REST STREAM、SIZE、TVFS。二、EPSV 的回應是 `229 Entering Extended Passive Mode (\|\|\|埠\|).`，postlogin.c 寫的是 `(\|\|\|埠\|)` 後面沒有句點（PASV 的 227 才有）。三、被動模式的埠在 1024–65535 之間挑，tunables.c 的 pasv_min_port 預設是 5001，真的是 5001–65535。tnftp 不印這些，只有封包擷取與 ftp -d 看得到。三個都照原始碼改（nmap 的模型已經是照原始碼的） | 小 |
 | (j14) 網際網路的 DNS 沒有 www.wikipedia.org | ⬜ | 做 (f5d) 時查到的：dns-recursion 問的是 www.wikipedia.org 的 A，遊戲的網際網路只認得少數幾個名稱（www.example.com 這些），公共 DNS 與轉送的伺服器都回 NXDOMAIN，腳本就不會說「Recursion appears to be enabled」（真的 8.8.8.8、會遞迴的公司 DNS 都會說）。網際網路的 DNS 加上 www.wikipedia.org（CNAME dyna.wikimedia.org 與台灣拿到的 A 位址，做的時候再查證）；這也會讓終端機的 `dig`、`ping www.wikipedia.org` 查得到 | 小 |

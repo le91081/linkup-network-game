@@ -20240,5 +20240,114 @@ console.log('\nNSE 的 SSL 錯誤訊息（第 65 階段：nsock 的 handle_conne
   const f1 = (await run(lv('l143'), 'pc1', '--script ssl-cert -d -Pn -n -p 21 10.10.99.30')).out;
   ok(!f1.some((l) => /handle_connect_result/.test(l)), '-d 不印 nsock 的紀錄（handle_connect_result 也沒有）');
 }
+console.log('\n先打招呼的伺服器（第 65 階段：ui/nmap-srv.js 的 lineSrv，vsftpd 與 Postfix 送完歡迎訊息才讀指令）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line, more = {}) => {
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      ...more,
+    });
+    return { out, code };
+  };
+  const { srvAt } = await import('../src/ui/nmap-srv.js');
+
+  // ── (j7) 伺服器模型：歡迎訊息送出去之前到的資料，等送完才處理 ──
+  const s147 = lv('l147');
+  const pf = srvAt(s147, Object.values(s147.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp('172.16.1.25'))).id, parseIp('172.16.1.25'), 25, { now: () => NOW }).raw();
+  const g0 = pf.open(10)[0], early = pf.data('HELP\r\n', 10.0001)[0];
+  ok(/^220 /.test(g0.d) && /^502 /.test(early.d) && 10.0001 + early.dt > 10 + g0.dt,
+    'Postfix：一連上就送的指令在核心的緩衝區裡等，送完 220 才讀，回應（502）比 220 晚');
+  const late = pf.data('HELP\r\n', 10 + g0.dt + 0.01)[0];
+  ok(/^502 /.test(late.d) && late.dt < 0.001, '220 送出去之後才到的：照常馬上處理');
+  const s143 = lv('l143');
+  const vs = srvAt(s143, Object.values(s143.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp('10.10.99.30'))).id, parseIp('10.10.99.30'), 21, { now: () => NOW, src: parseIp('10.10.10.21') }).raw();
+  const v0 = vs.open(5)[0], ve = vs.data('SYST\r\n', 5.00001)[0];
+  ok(/^220 \(vsFTPd /.test(v0.d) && /^530 /.test(ve.d) && 5.00001 + ve.dt > 5 + v0.dt, 'vsftpd：一樣先送 220 才讀（還沒登入的 SYST 是 530）');
+
+  // ── NSE：shortport.ssl 自己去探（連上就送 ClientHello）先收到的是 220 ──
+  const TR = (out, ipp) => out.filter((l) => l.includes(` ${ipp} | `)).map((l) => l.replace(/^NSE: TCP \S+ ([<>]) \S+ \| /, '$1 '));
+  const a = TR((await run(lv('l147'), 'amy', '--script ssl-cert --script-trace -Pn -n -p 25 172.16.1.25')).out, '172.16.1.25:25');
+  ok(a[0] === '> CONNECT' && /^> 00000000: 16 03 00 00 69 01 /.test(a[1]) && a[2] === '> SEND' && /^< 220 mx\.corp\.com\.tw ESMTP Postfix \(Ubuntu\)\r?$/.test(a[3]) && a[4] === '> CLOSE',
+    'ssl-cert 對 25：shortport.ssl 的探測（ClientHello 裡有 0x0a，Postfix 當成一行）收到的第一筆是 220，不是 502 —— 不是 TLS，規則對不上，接著走 STARTTLS');
+  const b = TR((await run(lv('l143'), 'pc1', '--script ssl-cert --script-trace -Pn -n -p 21 10.10.99.30')).out, '10.10.99.30:21');
+  ok(/^< 00000000: 32 32 30 20 28 76 73 46 54 50 64 20 /.test(b[3]) && b[4] === '> CLOSE', 'ssl-cert 對 21：vsftpd 也是先收到 220');
+}
+console.log('\n網際網路上的郵件主機的 STARTTLS（第 65 階段：ui/nmap-srv.js 的 srvAt，公開 CA 簽的憑證）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const run = async (s, from, line, more = {}) => {
+    const out = [];
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: from,
+      out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (t) => NOW + t * 1000,
+      strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => { if (t > (s.clock || 0)) s.clock = t; return {}; },
+      yieldUI: async () => {},
+      readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+      ...more,
+    });
+    return { out, code };
+  };
+  const c = (await run(lv('l147'), 'amy', '--script ssl-cert -Pn -n -p 25 198.51.100.25')).out;
+  const i = c.findIndex((l) => /^25\/tcp +open +smtp$/.test(l));
+  ok(i >= 0 && c[i + 1] === '| ssl-cert: Subject: commonName=mx.partner.com' && c[i + 2] === '| Subject Alternative Name: DNS:mx.partner.com' && /^\| Issuer: commonName=DigiCert /.test(c[i + 3]),
+    'ssl-cert 對 mx.partner.com 的 25：STARTTLS 之後拿到公開 CA 簽的憑證，名稱是 MX 的名稱（跟網際網路上的網站一樣）');
+  const t = (await run(lv('l147'), 'amy', '--script ssl-cert --script-trace -Pn -n -p 25 198.51.100.25')).out.filter((l) => / 198\.51\.100\.25:25 \| /.test(l));
+  const st = t.findIndex((l) => /> 198\.51\.100\.25:25 \| 00000000: 53 54 41 52 54 54 4c 53 0d 0a {19}STARTTLS {2}$/.test(l));
+  ok(st >= 0 && /< 198\.51\.100\.25:25 \| 00000000: 32 32 30 20 32 2e 30 2e 30 20 52 65 61 64 79 20 220 2\.0\.0 Ready $/.test(t[st + 2]) && /> 198\.51\.100\.25:25 \| SSL RECONNECT$/.test(t[st + 3]),
+    'STARTTLS 回 220 2.0.0 Ready to start TLS（不再是 502 command not recognized），接著 reconnect_ssl');
+}
+console.log('\nPostfix 的 TLS 1.3 只送一張 NewSessionTicket（第 65 階段：Postfix 的 tls_server.c 呼叫 SSL_CTX_set_num_tickets(ctx, 1)）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const { srvAt, tlsShake } = await import('../src/ui/nmap-srv.js');
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const recs = (b) => { const out = []; for (let i = 0; i + 5 <= b.length;) { const n = (b.charCodeAt(i + 3) << 8) | b.charCodeAt(i + 4); out.push({ type: b.charCodeAt(i), body: b.slice(i + 5, i + 5 + n) }); i += 5 + n; } return out; };
+  const at = (s, ip, port) => srvAt(s, Object.values(s.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp(ip)) || (d.inet && (d.inet.hosts || []).some((h) => h.ip === ip))).id, parseIp(ip), port, { now: () => NOW });
+  const starttls = (m) => { const c = m.raw(); c.open(0); c.data('EHLO x\r\n', 1); c.data('STARTTLS\r\n', 2); return c.starttls(); };
+  const s147 = lv('l147');
+  const pf = starttls(at(s147, '172.16.1.25', 25)), mx = starttls(at(s147, '198.51.100.25', 25));
+  const t1 = recs(tlsShake(pf, 'x').tk), t2 = recs(tlsShake(mx, 'x').tk);
+  ok(pf && pf.prog === 'postfix' && t1.length === 1 && t1[0].type === 0x17 && t1[0].body.length === 233, '公司的 Postfix：STARTTLS 之後的 TLS 1.3 交握，伺服器只送一張 NewSessionTicket');
+  ok(mx && mx.prog === 'postfix' && t2.length === 1, '網際網路上的郵件主機（一樣是 Postfix）也只送一張');
+  const s123 = lv('l123'), ngx = at(s123, '192.168.20.10', 443).tls;
+  ok(ngx.prog === 'nginx' && recs(tlsShake(ngx, 'x').tk).length === 2, 'nginx 沒有改 num_tickets：照 OpenSSL 的預設送兩張');
+}
+console.log('\nIOS XE 的網頁沒有 X25519（第 65 階段：nsock 的交握多一趟 HelloRetryRequest）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const { srvAt, tlsShake } = await import('../src/ui/nmap-srv.js');
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const recs = (b) => { const out = []; for (let i = 0; b && i + 5 <= b.length;) { const n = (b.charCodeAt(i + 3) << 8) | b.charCodeAt(i + 4); out.push({ type: b.charCodeAt(i), body: b.slice(i + 5, i + 5 + n) }); i += 5 + n; } return out; };
+  const at = (s, ip, port) => srvAt(s, Object.values(s.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp(ip))).id, parseIp(ip), port, { now: () => NOW });
+  const xe = at(lv('l08'), '192.168.10.1', 443).tls, hs = tlsShake(xe, 'x');
+  const hr = recs(hs.hrr), c2 = recs(hs.ch2), sr = recs(hs.sf);
+  ok(xe.prog === 'iosxe' && hr.length === 2 && hr[0].type === 0x16 && hr[0].body.length === 88 && hr[1].type === 0x14 && c2[0].type === 0x14 && c2[1].body.length - recs(hs.ch)[0].body.length === 33,
+    'IOS XE 的網頁：群組只有 secp256r1，OpenSSL 的用戶端只送 X25519 的 key_share —— 先 HelloRetryRequest + ChangeCipherSpec，用戶端再送 ChangeCipherSpec + 第二個 ClientHello（P-256 的金鑰 65 個位元組）');
+  ok(sr[0].type === 0x16 && sr[1].type === 0x17 && hs.tk === '', '之後的 ServerHello 後面沒有 ChangeCipherSpec；IOS XE 的網頁不送 NewSessionTicket（照舊）');
+  const fg = at(lv('l09'), '203.0.113.18', 443).tls;
+  ok(!tlsShake(fg, 'x').hrr, 'FortiGate 的管理網頁有 X25519：沒有 HelloRetryRequest');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

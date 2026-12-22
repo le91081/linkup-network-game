@@ -210,6 +210,10 @@
 
 做 `nmap`、dhcpcd 與改 169.254 時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
 
+- (j10) IOS XE 的網頁沒有 X25519（2026-12-22）：IOS XE 網頁的 TLS 群組只有 secp256r1，nmap（OpenSSL 3.0）的 nsock 只送 X25519 的 key_share，交握先收到 HelloRetryRequest + ChangeCipherSpec，再送第二個 ClientHello（P-256 的金鑰），多一趟來回 —— 和 MySQL、PostgreSQL 一樣
+- (j9) Postfix 的 TLS 1.3 只送一張 NewSessionTicket（2026-12-22）：Postfix 的 tls_server.c 呼叫 SSL_CTX_set_num_tickets(ctx, 1)，465 與 STARTTLS 之後的 TLS 1.3 交握，伺服器只送一張（伺服器設定新的 `nst` 欄位；其他照 OpenSSL 的預設兩張）
+- (j8) 網際網路上的郵件伺服器的 STARTTLS（2026-12-22）：網際網路上的郵件主機跟網站一樣有公開 CA 簽的憑證（名稱是 MX 的名稱），STARTTLS 回 `220 2.0.0 Ready to start TLS`、照 Postfix 的 TLS 設定交握，不再是 `502 5.5.2 Error: command not recognized`；`--script ssl-cert -p 25` 拿得到憑證
+- (j7) 先打招呼的伺服器先回答了（2026-12-22）：vsftpd、Postfix 這類一連上就送歡迎訊息的伺服器（nmap-srv.js 的 lineSrv）送完歡迎訊息才讀指令：在那之前到的資料（例如 `shortport.ssl` 的探測、ClientHello 裡的 0x0a 被 Postfix 當成一行）在核心的緩衝區裡等，回應排在 220 後面。順便修正有 TLS 的 Postfix 收到資料時沒有把時刻傳下去
 - (j6) sslcert 自己交握失敗時多一行（2026-12-22）：getCertificate 的最後一步（連上之後自己送 TLSv1.2 的 ClientHello）失敗時，照 sslcert.lua 只把 status 當成失敗，不印 handshake_cert 的錯誤（`Server did not handshake`）；handshake_cert 自己的 `no record: …` 照樣印
 - (j5) NSE 的 SSL 連線失敗時少一行（2026-12-22）：`socket:connect(…, "ssl")` 失敗時，nsock 的 handle_connect_result 先印 OpenSSL 的錯誤（`EID 73 error:0A00010B:SSL routines::wrong version number`，`-d2` 或 `--packet-trace`），接著才是 SSL-CONNECT ERROR 的 callback —— 和 `-sV`、`reconnect_ssl` 一樣
 - (j4) nmap -d 少印的兩種掃描統計（2026-12-22）：照 scan_engine.cc，`-d` 在每個掃描階段的 Completed 後面印 `Overall sending rates: … packets / s, … bytes / s.`（log_overall_rates，connect() 掃描沒有位元組只印封包）；`-d3` 每一圈印 printAnyStats：`**TIMING STATS**`、整組的 Groupstats（在途、壅塞視窗 / ssthresh、逾時 / srtt / rttvar）、現在與整體的送出速率，`-d4` 再加每台還沒完成的主機一行

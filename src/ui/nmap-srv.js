@@ -49,13 +49,21 @@ export { VERS };
 // ───────────────────────── 一行一行的文字協定（FTP、SMTP、rsync…） ─────────────────────────
 /** greet：連上就送的；line(那一行, 伺服器處理到這一行的時間) → 回應（字串、{ d, dt, close }、事件的陣列，或 null 不回） */
 function lineSrv(greet, line, o = {}) {
-  let buf = '';
+  let buf = '', ready = 0;
   return {
-    open: () => (greet == null ? [] : [ev(greet, o.greetDt ?? work(0.0008))]),
+    // 先送歡迎訊息（vsftpd 的 ftp_greeting、Postfix 的 smtpd_proto 一開始的 220）才開始讀：ready 是送出去的時刻
+    open: (t = 0) => {
+      if (greet == null) return [];
+      const dt = o.greetDt ?? work(0.0008);
+      ready = t + dt;
+      return [ev(greet, dt)];
+    },
     data(b, t = 0) {
       buf += b;
       const out = [];
-      const at = () => t + out.reduce((a, e) => a + (e.dt || 0), 0);
+      // 歡迎訊息送出去之前就到的（用戶端一連上就送的）：在核心的緩衝區裡等，程式送完歡迎訊息才讀
+      const wait = Math.max(0, ready - t);
+      const at = () => t + wait + out.reduce((a, e) => a + (e.dt || 0), 0);
       let k;
       while ((k = buf.indexOf('\n')) >= 0) {
         const l = buf.slice(0, k).replace(/\r$/, '');
@@ -71,6 +79,7 @@ function lineSrv(greet, line, o = {}) {
       }
       // 一行太長還沒有換行：照程式的上限處理（vsftpd 4096、Postfix line_length_limit 2048）
       if (o.max && buf.length > o.max) { buf = ''; const r = line(null, at()); if (r) out.push(ev(r.d, work(), r.close)); }
+      if (wait && out.length) out[0] = { ...out[0], dt: (out[0].dt || 0) + wait };
       return out;
     },
   };
@@ -317,7 +326,7 @@ function postfixSrv(host, o = {}) {
     return '502 5.5.2 Error: command not recognized\r\n';
   }, { max: 2048 });
   if (!g) return base;
-  return { open: base.open, data: (b) => (g.waiting ? g.feed(b) : base.data(b)), starttls: () => g.starttls() };
+  return { open: base.open, data: (b, t) => (g.waiting ? g.feed(b) : base.data(b, t)), starttls: () => g.starttls() };
 }
 
 // ───────────────────────── HTTP ─────────────────────────
@@ -690,6 +699,7 @@ const TLS_HRR_RANDOM = '\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65
  *   alpn：{ list（伺服器的順序）, miss：'alert'（no_application_protocol）、'http/1.1'（還是回 http/1.1）、'ignore'（不回） }；沒有是程式沒有設 ALPN
  *   sid：TLS 1.2 的 session ID 長度；tickets：有開 session ticket；time：亂數的前 4 個位元組是伺服器的時間；quiet：交握失敗不送 alert 直接關
  *   dh：固定的 DH 質數（沒有就照憑證的強度自動挑）；certReq：一定要求用戶端憑證（CertificateRequest）
+ *   nst：TLS 1.3 交握之後送幾張 NewSessionTicket（SSL_CTX_set_num_tickets；沒有是 OpenSSL 的預設 2）
  */
 const TLS_LIB = {
   openssl: { vers: [0x0303, 0x0304], tls13: OSSL_TLS13, ciphers: OSSL_ORDER, groups: OSSL_GROUPS, sid: 32, tickets: true },
@@ -703,8 +713,8 @@ const TLS_PROGS = {
   nginx: { lib: 'openssl', prefer: true, alpn: { list: ['http/1.1', 'http/1.0', 'http/0.9'], miss: 'alert' } },
   // Apache 2.4.58（ssl.conf：SSLHonorCipherOrder 沒開、SSLSessionTickets off；DH 參數自動；ALPN 對不到也回 http/1.1；沒有 mod_http2）
   apache2: { lib: 'openssl', dhe: true, tickets: false, alpn: { list: ['http/1.1'], miss: 'http/1.1' } },
-  // Postfix 3.8 的 smtpd（tls_preempt_cipherlist = no、medium 的清單加 @STRENGTH、DH 參數自動；沒有 ALPN）
-  postfix: { lib: 'openssl', dhe: true, strength: true, groups: [29, 30, 23, 25, 24, 256, 257] },
+  // Postfix 3.8 的 smtpd（tls_preempt_cipherlist = no、medium 的清單加 @STRENGTH、DH 參數自動；沒有 ALPN；tls_server.c 的 SSL_CTX_set_num_tickets(ctx, 1)）
+  postfix: { lib: 'openssl', dhe: true, strength: true, groups: [29, 30, 23, 25, 24, 256, 257], nst: 1 },
   // Mosquitto 2.0.18（SSL_OP_CIPHER_SERVER_PREFERENCE、DEFAULT:…:@STRENGTH、DH 參數自動；沒有 ALPN）
   mosquitto: { lib: 'openssl', prefer: true, dhe: true, strength: true },
   // 網際網路上的網站（CDN 的邊緣伺服器）：TLS 的設定查不到，照 OpenSSL 的預設加上 h2
@@ -713,8 +723,8 @@ const TLS_PROGS = {
   fortigui: { lib: 'openssl', prefer: true, ciphers: [0x003d, 0xc030, 0xc028, 0x003c, 0xc02f, 0xc027] },
   fortivpn: { lib: 'openssl', prefer: true, ciphers: [0xc030, 0xc02f, 0xcca8] },
   // IOS XE 17.9 的網頁（nginx 加 Cisco 的 OpenSSL；ip http secure-ciphersuite 的預設只剩 SHA-2 與 AEAD；ECDHE 只有 secp256r1）
-  // （群組沒有 X25519，nsock 的交握真的會多一趟 HelloRetryRequest；要不要照真的改是 PLAN 的 ❓，先關著）
-  iosxe: { lib: 'openssl', dhe: true, groups: [23], tls13: [0x1301, 0x1302, 0x1303], hrrOff: true,
+  // （群組沒有 X25519：nsock 的交握先 HelloRetryRequest 要 secp256r1，多一趟來回）
+  iosxe: { lib: 'openssl', dhe: true, groups: [23], tls13: [0x1301, 0x1302, 0x1303],
     ciphers: [0x003c, 0x003d, 0x009c, 0x009d, 0x0067, 0x006b, 0x009e, 0x009f, 0xc027, 0xc028, 0xc02f, 0xc030, 0xc02b, 0xc02c], alpn: { list: ['http/1.1'], miss: 'alert' } },
   // IOS 15.2(7)E（2960-CX）：TLS 1.0 – 1.2、照用戶端的順序；預設的套件與亂數裡有沒有時間查不到
   ios: { lib: 'cisco', dhe: true, groups: [23], ciphers: [0x002f, 0x0035, 0x0033, 0xc014, 0xc013], time: true },
@@ -887,7 +897,7 @@ export function tlsServerFlight(t, hs, cv) {
 /**
  * nmap（nsock 的 SSL 連線，OpenSSL 3.0）與伺服器的 TLS 交握：各段在線路上的大小（內容是加密過的，看起來是亂數）。
  * TLS 1.3：ClientHello → ServerHello + ChangeCipherSpec + 加密的（EncryptedExtensions、（CertificateRequest、）Certificate、CertificateVerify、Finished）→
- * ChangeCipherSpec +（空的 Certificate +）Finished；伺服器之後再送兩張 NewSessionTicket（OpenSSL 的預設）。
+ * ChangeCipherSpec +（空的 Certificate +）Finished；伺服器之後再送 NewSessionTicket（OpenSSL 的預設兩張，程式的設定見 nst）。
  * 伺服器的群組沒有 X25519（OpenSSL 的用戶端只送 X25519 的 key_share）：先回 HelloRetryRequest + ChangeCipherSpec（hrr），
  * 用戶端再送 ChangeCipherSpec + 第二個 ClientHello（ch2，key_share 換成伺服器要的群組），之後的 ServerHello 後面就沒有 ChangeCipherSpec。
  * o.hrr = false：不管群組（腳本自己送 ClientHello 的時候，用它的後半段）
@@ -895,7 +905,7 @@ export function tlsServerFlight(t, hs, cv) {
 export function tlsShake(t, seed, o = {}) {
   const P = t.prog ? tlsProf(t) : null;
   // HelloRetryRequest 挑的群組：OpenSSL 用戶端預設的 supported_groups 裡伺服器也有的（伺服器優先的照伺服器的順序）
-  const hrrG = o.hrr === false || !P || P.hrrOff || P.vers[1] < 0x0304 || !P.groups || P.groups.includes(29) ? null
+  const hrrG = o.hrr === false || !P || P.vers[1] < 0x0304 || !P.groups || P.groups.includes(29) ? null
     : P.prefer ? P.groups.find((g) => OSSL_GROUPS.includes(g)) : OSSL_GROUPS.find((g) => P.groups.includes(g));
   const share = hrrG != null ? GROUP_KEY[hrrG] || 65 : 32;
   const certReq = !!(P && P.certReq);
@@ -918,7 +928,8 @@ export function tlsShake(t, seed, o = {}) {
     + rec(0x17, 0x0303, noiseBytes('ee' + seed, 27 + 17)) + cr + rec(0x17, 0x0303, noiseBytes('ct' + seed, cert + 17)) + rec(0x17, 0x0303, noiseBytes('cv' + seed, cv + 17)) + rec(0x17, 0x0303, noiseBytes('fn' + seed, 52 + 17));
   // 用戶端：ChangeCipherSpec（HelloRetryRequest 之後已經送過了）、沒有憑證就回空的 Certificate（標頭 4 + context 1 + 清單長度 3）、Finished
   const cf = (hrr ? '' : rec(0x14, 0x0303, C(1))) + (certReq ? rec(0x17, 0x0303, noiseBytes('cc' + seed, 8 + 17)) : '') + rec(0x17, 0x0303, noiseBytes('cf' + seed, 52 + 17));
-  const tk = t.tickets === 0 ? '' : rec(0x17, 0x0303, noiseBytes('t1' + seed, 233)) + rec(0x17, 0x0303, noiseBytes('t2' + seed, 233));
+  const nst = t.tickets === 0 ? 0 : (P && P.nst) || 2;
+  const tk = ['t1', 't2'].slice(0, nst).map((k) => rec(0x17, 0x0303, noiseBytes(k + seed, 233))).join('');
   return { ch, sf, cf, tk, hrr, ch2 };
 }
 /** TLS 1.3 的應用資料在線路上：每一筆紀錄是 5 個位元組的標頭＋內容＋1（內容的種類）＋16（AEAD 的標籤） */
@@ -1445,7 +1456,11 @@ export function srvAt(state, respId, dst, port, env) {
     if (port === 80) return plain('edge', () => edgeSrv(x, { now, ip, port }));
     // 名稱（h.name）是給人看的；沒有 SNI 的話是 DNS 裡指到這個位址的名稱，沒有就是 IP 的憑證（公開 CA 也簽 IP，例如 1.1.1.1）
     if (port === 443) return tls('edge', withCert({ lib: 'openssl', prog: 'edge' }, certOf(d, sni || certName(state, null, ip))), () => edgeSrv(x, { now, ip, port, https: true }));
-    if (port === 25 && h.mail) return plain('postfix', () => postfixSrv(h.name && /\./.test(h.name) ? h.name : `mx.${h.mail.domain}`));
+    if (port === 25 && h.mail) {
+      // 郵件主機的憑證也是公開 CA 簽的，名稱是 MX 的名稱；EHLO 列了 STARTTLS，答應了就照 Postfix 的設定交握
+      const fq = h.name && /\./.test(h.name) ? h.name : `mx.${h.mail.domain}`;
+      return plain('postfix', () => postfixSrv(fq, { tls: stls(withCert({ lib: 'openssl', prog: 'postfix' }, certOf(d, fq))) }));
+    }
     if (port === 5201) return plain('iperf3', iperfSrv);
     if (port === 21 && h.ftp) return plain('vsftpd', () => vsftpdSrv({ state, devId: respId, ip: dst, env, seed: seed + '/' + now() }));
     if (port === 22) return plain('sshd', () => opensshSrv({ id: `${d.id}/${ip}`, kind: 'internet' }, 'SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.13', seed + '/' + now()));
