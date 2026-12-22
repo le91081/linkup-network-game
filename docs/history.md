@@ -210,6 +210,7 @@
 
 做 `nmap`、dhcpcd 與改 169.254 時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
 
+- (j11) IOS 的 sysDescr 只有一行（2026-12-22）：2960-CX、ISR 4300、Catalyst 9300 的 sysDescr 與 CDP 的版本照真的設備，是 show version 開頭那四行（`Cisco IOS Software [Cupertino], ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version 17.9.5a, RELEASE SOFTWARE (fc1)`、Technical Support、Copyright、Compiled），用 \r\n 接起來；每個映像的 fc、年份與編譯時間照 Shodan 收的 SNMP 回應、LibreNMS 的測試資料與 Cisco 的文件。SNMP 的 sysDescr 截在 255 個位元組（ISR 的 17.9.5a 剩「by m」），`snmpget` 照原樣印成四行，nmap 的 `snmp-sysdescr` 每行後面是 `\x0D`；`show cdp neighbors detail` 的 Version 與 `show lldp neighbors detail` 的 System Description 一行一行印
 - (j14) 網際網路的 DNS 沒有 www.wikipedia.org（2026-12-22）：照 Wikimedia 的 operations/dns，網際網路的 DNS 加上 `www.wikipedia.org. 86400 IN CNAME dyna.wikimedia.org.`；dyna 是依地區回答的（TTL 180 秒），台灣排第一的是新加坡的 eqsin：`103.102.166.224`（有 IPv6 的網際網路也有 AAAA `2001:df2:e500:ed1a::1`）。網際網路的 DNS 多了有 CNAME、每筆紀錄自己的 TTL 的名稱（inet.rr），dig 的 CNAME 用它自己的 TTL；`dns-recursion` 對公共 DNS、會遞迴的公司 DNS 都說 Recursion appears to be enabled，`dig`、`ping www.wikipedia.org` 也查得到
 - (j13) 終端機的 ftp 連的 vsftpd 有三處跟原始碼不一樣（2026-12-22）：主機的 ftp 連的 vsftpd 照原始碼：FEAT 沒有 UTF8（Debian 的 0007-utf8 修補，Ubuntu 預設沒開 utf8_filesystem）、EPSV 的 229 是 `(|||埠|)` 後面沒有句點、被動模式的埠在 5001–65535（pasv_min_port 的預設），和 nmap 那邊的模型一樣
 - (j10) IOS XE 的網頁沒有 X25519（2026-12-22）：IOS XE 網頁的 TLS 群組只有 secp256r1，nmap（OpenSSL 3.0）的 nsock 只送 X25519 的 key_share，交握先收到 HelloRetryRequest + ChangeCipherSpec，再送第二個 ClientHello（P-256 的金鑰），多一趟來回 —— 和 MySQL、PostgreSQL 一樣

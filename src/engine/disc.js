@@ -12,7 +12,7 @@
 // state.dyn.ndCnt[設備]    = { cdpOut, cdpIn, lldpOut, lldpIn }                       show cdp / lldp traffic
 import { CATALOG, linkInfo } from './model.js';
 import { fmtIp } from './ip.js';
-import { isCiscoOs, PLATFORM } from './files.js';
+import { factoryVer, iosBanner, isCiscoOs, PLATFORM } from './files.js';
 
 const isPhone = (d) => !!(CATALOG[d.model] || {}).phone;
 
@@ -74,9 +74,14 @@ function lldpCaps(d) {
 }
 const longName = (s) => String(s).replace(/^Gi(?=\d)/, 'GigabitEthernet').replace(/^Te(?=\d)/, 'TenGigabitEthernet').replace(/^Eth(?=\d)/, 'Ethernet');
 
-/** CDP 通告裡的版本字串；SNMP 的 sysDescr 也是這一串 */
+/**
+ * CDP 通告裡的版本字串；SNMP 的 sysDescr、LLDP 的 System Description 也是這一串。IOS / IOS XE 是 show version 開頭那四行，用 \r\n 接起來
+ * （SNMP 的 sysDescr 最多 255 個位元組，engine/snmp.js 截掉後面的；CDP 不截）
+ */
 export function versionOf(d) {
   const v = (d.fw && d.fw.ver) || '';
+  const ios = ['c2960cx', 'isr4300', 'cat9k'].includes(PLATFORM[d.model]) && iosBanner(PLATFORM[d.model], v || factoryVer(PLATFORM[d.model]));
+  if (ios) return ios.join('\r\n');
   if (isPhone(d)) return CATALOG[d.model].vendor === 'Cisco' ? 'sip88xx.14-2-1-0101-27' : 'Yealink SIP-T54W 96.86.0.70';
   if (PLATFORM[d.model] === 'n9k') return `Cisco Nexus Operating System (NX-OS) Software, Version ${v || '10.3(4a)'}`;
   if (PLATFORM[d.model] === 'c2960cx') return `Cisco IOS Software, C2960CX Software (C2960c405ex-UNIVERSALK9-M), Version ${v || '15.2(7)E10'}, RELEASE SOFTWARE (fc2)`;

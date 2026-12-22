@@ -56,6 +56,34 @@ export const IMAGES = Object.fromEntries([
   ['FGT_100F-v7.4.7.F-build2731-FORTINET.out', 'FGT_100F', '7.4.7', 117440512],
 ].map(([name, platform, ver, size]) => [name, { platform, ver, size, md5: md5Of('image:' + name) }]));
 
+/**
+ * 每個 IOS / IOS XE 映像的編譯資訊（[fc, 版權的最後一年, 編譯的時間]）：show version 開頭那幾行，SNMP 的 sysDescr、CDP 與 LLDP 的版本也是這幾行。
+ * 照真的設備的 sysDescr（Shodan 收的 SNMP 回應、LibreNMS 的測試資料、Cisco 的文件）；同一個版本每個平台各編一次，時間不一樣（17.6.5 的 ISR 16:08、Catalyst 16:15）。
+ * 2960-CX 的 15.2(7)E8、E10 找不到這個型號的輸出：fc、年份與時間用同一版 2960-X 的（E8 02:30、E10 08:54）；15.2(7)E 中間開始編譯的帳號從 prod_rel_team 換成 mcpre
+ */
+const IOS_BUILD = {
+  'c2960cx 15.2(7)E8': ['fc1', 2023, 'Thu 09-Mar-23 02:30'], 'c2960cx 15.2(7)E10': ['fc3', 2024, 'Tue 12-Mar-24 08:54'],
+  'isr4300 16.12.4': ['fc5', 2020, 'Thu 09-Jul-20 21:44'], 'isr4300 17.3.4a': ['fc3', 2021, 'Tue 20-Jul-21 05:06'],
+  'isr4300 17.6.5': ['fc2', 2023, 'Wed 25-Jan-23 16:08'], 'isr4300 17.9.5a': ['fc1', 2024, 'Mon 12-Feb-24 12:05'], 'isr4400 17.9.5a': ['fc1', 2024, 'Mon 12-Feb-24 12:05'],
+  'cat9k 17.6.5': ['fc2', 2023, 'Wed 25-Jan-23 16:15'], 'cat9k 17.9.5': ['fc1', 2024, 'Tue 30-Jan-24 15:48'], 'cat9k 17.12.4': ['fc3', 2024, 'Tue 23-Jul-24 09:40'],
+};
+/** IOS XE 每一版的代號（Cisco IOS Software [代號]） */
+const XE_TRAIN = { '16.12': 'Gibraltar', '17.3': 'Amsterdam', '17.6': 'Bengaluru', '17.9': 'Cupertino', '17.12': 'Dublin' };
+/**
+ * show version 開頭的四行（IOS XE 的 show version 前面還有一行「Cisco IOS XE Software, Version 17.09.05a」，sysDescr 與 CDP 沒有）：
+ * 平台的軟體名稱、Technical Support、Copyright、Compiled；沒有這個映像的編譯資訊回傳 null
+ */
+export function iosBanner(p, ver) {
+  const b = IOS_BUILD[`${p} ${ver}`];
+  if (!b) return null;
+  const [fc, year, at] = b;
+  const sw = p === 'c2960cx' ? 'Cisco IOS Software, C2960CX Software (C2960CX-UNIVERSALK9-M)'
+    : `Cisco IOS Software [${XE_TRAIN[String(ver).split('.').slice(0, 2).join('.')]}], ${p === 'cat9k' ? 'Catalyst L3 Switch Software (CAT9K_IOSXE)' : 'ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M)'}`;
+  return [`${sw}, Version ${ver}, RELEASE SOFTWARE (${fc})`, 'Technical Support: http://www.cisco.com/techsupport', `Copyright (c) 1986-${year} by Cisco Systems, Inc.`, `Compiled ${at} by mcpre`];
+}
+/** 沒有 d.fw 的設備（還沒用到 flash）：出廠的版本 */
+export const factoryVer = (p) => (FACTORY[p] ? IMAGES[FACTORY[p]].ver : null);
+
 /** 出廠時裝的版本 */
 const FACTORY = {
   c2960cx: 'c2960c405ex-universalk9-mz.152-7.E10.bin', isr4300: 'isr4300-universalk9.17.09.05a.SPA.bin', cat9k: 'cat9k_iosxe.17.09.05.SPA.bin',

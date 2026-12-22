@@ -170,7 +170,8 @@ export function mibRows(state, d) {
   const add = (oid, name, type, val, set) => rows.push({ oid, name, type, val, ...(set ? { set } : {}) });
   const str = (obj, key) => (t, v) => { if (t !== 's') return 'wrongType'; if (v) obj[key] = v; else delete obj[key]; return null; };
   const ent = isIos(d) ? '9.1' : d.kind === 'firewall' ? '12356.101.1' : '8072.3.2.10';
-  add(SYS + '.1.0', 'SNMPv2-MIB::sysDescr.0', 'STRING', isIos(d) ? versionOf(d) : w.sys.descr);
+  // IOS 的 sysDescr：show version 開頭那四行（\r\n 接起來），DisplayString 最多 255 個位元組，超過的截掉（ISR 的 17.9.5a 截在「by m」）
+  add(SYS + '.1.0', 'SNMPv2-MIB::sysDescr.0', 'STRING', isIos(d) ? versionOf(d).slice(0, 255) : w.sys.descr);
   add(SYS + '.2.0', 'SNMPv2-MIB::sysObjectID.0', 'OID', 'SNMPv2-SMI::enterprises.' + ent);
   add(SYS + '.3.0', 'DISMAN-EVENT-MIB::sysUpTimeInstance', 'Timeticks', timeticks(w.sys.uptime));
   add(SYS + '.4.0', 'SNMPv2-MIB::sysContact.0', 'STRING', w.sys.contact, str(m, 'contact'));
@@ -255,13 +256,14 @@ export function snmpAsk(state, fromId, req) {
     if (cred.ver === 'v3' && /decryption/.test(no)) return { ok: false, lines: [`${cmd}: Decryption error`], why: no, res };
     return timeout(no);
   }
-  const rows = mibRows(state, d), fmt = (r) => `${r.name} = ${r.type}: ${r.val}`;
+  // net-snmp 照原樣印字串：裡面的 \r\n 在終端機上就是換行（每一行後面留著 \r）
+  const rows = mibRows(state, d), fmt = (r) => `${r.name} = ${r.type}: ${r.val}`.split('\n');
   if (req.op === 'walk') {
     const base = req.oids[0] || '1.3.6.1.2.1', hit = rows.filter((r) => r.oid === base || r.oid.startsWith(base + '.'));
-    return { ok: true, lines: hit.length ? hit.map(fmt) : [`${nameOf(base)} = No Such Object available on this agent at this OID`], res, dev: d.id };
+    return { ok: true, lines: hit.length ? hit.flatMap(fmt) : [`${nameOf(base)} = No Such Object available on this agent at this OID`], res, dev: d.id };
   }
   if (req.op === 'get') {
-    return { ok: true, res, dev: d.id, lines: req.oids.map((oid) => {
+    return { ok: true, res, dev: d.id, lines: req.oids.flatMap((oid) => {
       const r = rows.find((x) => x.oid === oid);
       if (r) return fmt(r);
       return `${nameOf(oid)} = ${rows.some((x) => x.oid.startsWith(oid.replace(/\.\d+$/, '') + '.')) ? 'No Such Instance currently exists at this OID' : 'No Such Object available on this agent at this OID'}`;
@@ -290,7 +292,7 @@ export function snmpAsk(state, fromId, req) {
     }
   }
   const after = mibRows(state, d);
-  return { ok: true, res, dev: d.id, changed: true, lines: todo.map(([r]) => fmt(after.find((x) => x.oid === r.oid) || r)) };
+  return { ok: true, res, dev: d.id, changed: true, lines: todo.flatMap(([r]) => fmt(after.find((x) => x.oid === r.oid) || r)) };
 }
 
 /** show snmp 的統計 */

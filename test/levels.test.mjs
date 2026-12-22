@@ -9849,8 +9849,9 @@ console.log('\nSNMP 的 MIB 查詢');
   recompute(s);
   const ask = (op, community, oids, sets = []) => snmpAsk(s, 'nms', { op, ip, ver: 'v2c', community, oids: oids.map(oidOf), sets: sets.map(([o, t, v]) => [oidOf(o), t, v]) });
   const sys = ask('walk', 'public', ['system']).lines;
-  if (sys.length !== 7 || sys[4] !== 'SNMPv2-MIB::sysName.0 = STRING: SW-Core' || !/^DISMAN-EVENT-MIB::sysUpTimeInstance = Timeticks: \(\d+\) /.test(sys[2])) fail('snmpwalk system：' + sys.join(' | '));
-  else console.log('  ✔ snmpwalk system → ' + sys[4]);
+  // IOS 的 sysDescr 是四行（show version 的開頭，\r\n 接起來）
+  if (sys.length !== 10 || sys[7] !== 'SNMPv2-MIB::sysName.0 = STRING: SW-Core' || !/^DISMAN-EVENT-MIB::sysUpTimeInstance = Timeticks: \(\d+\) /.test(sys[5]) || sys[3] !== 'Compiled Tue 12-Mar-24 08:54 by mcpre') fail('snmpwalk system：' + sys.join(' | '));
+  else console.log('  ✔ snmpwalk system → ' + sys[7]);
   if (timeticks(273600) !== '(27360000) 3 days, 4:00:00.00' || timeticks(83.45) !== '(8345) 0:01:23.45') fail('Timeticks 的寫法：' + timeticks(273600) + ' / ' + timeticks(83.45));
   if (oidOf('IF-MIB::ifDescr.2') !== '1.3.6.1.2.1.2.2.1.2.2' || oidOf('.1.3.6.1.2.1.1.5.0') !== oidOf('sysName.0') || oidOf('noSuchThing.0') !== null) fail('OID 的名稱對照');
   const got = ask('get', 'public', ['ifDescr.1', 'ifDescr.99', '.1.3.6.1.4.1.9.2.1.58.0']).lines;
@@ -19444,14 +19445,14 @@ console.log('\nsnmp-sysdescr（ui/nmap-nse.js 的 snmp.lua：buildGetRequest、H
 
   const s65 = lv('l65');
   const a = await run(s65, 'pc-m', '-sU -p 161 -Pn --script snmp-sysdescr --script-trace 10.0.30.1');
-  const i = a.indexOf('| snmp-sysdescr: Cisco IOS XE Software, Version 17.9.5a');
-  ok(i > 0 && /^\|_ {2}System uptime: \dd\d\dh\d\dm\d{1,2}\.\d\ds \(\d+ timeticks\)$/.test(a[i + 1])
+  const i = a.indexOf('| snmp-sysdescr: Cisco IOS Software [Cupertino], ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version 17.9.5a, RELEASE SOFTWARE (fc1)\\x0D');
+  ok(i > 0 && /^\|_ {2}System uptime: \dd\d\dh\d\dm\d{1,2}\.\d\ds \(\d+ timeticks\)$/.test(a[i + 4])
     && hexOf(a).startsWith('30 27 02 01 00 04 06 70 75 62 6c 69 63 a0 1a 02 02 6f 0c 02 01 00 02 01 00 30 0e 30 0c 06 08 2b 06 01 02 01 01 01 00 05 00 ')
     && hexOf(a).includes(' 30 27 02 01 00 04 06 70 75 62 6c 69 63 a0 1a 02 02 6f 0c 02 01 00 02 01 00 30 0e 30 0c 06 08 2b 06 01 02 01 01 03 00 05 00'),
     'IOS（snmp-server community public）：v1 的 GetRequest，request-id 都是 28428，varbind 的值是 NULL；先問 sysDescr、再問 sysUpTime，印成 datetime.format_time 的樣子');
   const b = await run(s65, 'pc-m', '-sU -p 161 -Pn --script snmp-sysdescr --script-args creds.snmp=:private 10.0.30.1');
   const c = await run(s65, 'pc-m', '-sU -p 161 -Pn --script snmp-sysdescr --script-args snmp.version=v2c,creds.global=public --script-trace 10.0.30.1');
-  ok(!has(b, /snmp-sysdescr/) && has(b, /scanned in 5\.\d\d seconds$/) && has(c, /^\| snmp-sysdescr: Cisco IOS XE/) && hexOf(c).startsWith('30 27 02 01 01 04 06 70 75 62 6c 69 63'),
+  ok(!has(b, /snmp-sysdescr/) && has(b, /scanned in 5\.\d\d seconds$/) && has(c, /^\| snmp-sysdescr: Cisco IOS Software \[Cupertino\]/) && hexOf(c).startsWith('30 27 02 01 01 04 06 70 75 62 6c 69 63'),
     'community 從 creds 來（creds.snmp=:private 用密碼的部分）：不對的 IOS 不回，等 5 秒沒有輸出；snmp.version=v2c 的版本欄位是 1');
   const s19 = lv('l19');
   const d = await run(s19, 'adm', '-sU -p 161 -Pn --script snmp-sysdescr 10.0.99.2');
@@ -20401,6 +20402,36 @@ console.log('\n網際網路的 DNS 有 www.wikipedia.org（第 65 階段：engin
     resolve: () => ({ addrs: [], eai: 'Name or service not known' }), rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
   });
   ok(out.includes('|_dns-recursion: Recursion appears to be enabled'), 'dns-recursion 對 8.8.8.8：問 www.wikipedia.org 查得到（RA、NOERROR），說 Recursion appears to be enabled');
+}
+console.log('\nIOS 的 sysDescr 是 show version 開頭的四行（第 65 階段：engine/files.js 的 iosBanner、engine/disc.js 的 versionOf、engine/snmp.js）');
+{
+  const { versionOf } = await import('../src/engine/disc.js');
+  const { snmpAsk, oidOf } = await import('../src/engine/snmp.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const s = lv('l116'), v = (id) => versionOf(s.devices[id]).split('\r\n');
+  ok(v('sw1').join('\n') === 'Cisco IOS Software, C2960CX Software (C2960CX-UNIVERSALK9-M), Version 15.2(7)E10, RELEASE SOFTWARE (fc3)\nTechnical Support: http://www.cisco.com/techsupport\nCopyright (c) 1986-2024 by Cisco Systems, Inc.\nCompiled Tue 12-Mar-24 08:54 by mcpre',
+    '2960-CX（出廠的 15.2(7)E10）：C2960CX-UNIVERSALK9-M、fc3、Copyright 到 2024、mcpre 編譯；四行用 \\r\\n 接起來');
+  ok(v('core')[0] === 'Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.5, RELEASE SOFTWARE (fc1)' && v('core')[3] === 'Compiled Tue 30-Jan-24 15:48 by mcpre',
+    'Catalyst 9300（17.9.5）：[Cupertino]、Catalyst L3 Switch Software (CAT9K_IOSXE)；沒有 IOS XE 的 show version 前面那一行「Cisco IOS XE Software, Version」');
+  const r = { model: 'isr4331', kind: 'router', fw: { ver: '17.6.5' } }, c = { model: 'c9300', kind: 'l3switch', fw: { ver: '17.6.5' } };
+  ok(versionOf(r).split('\r\n')[3] === 'Compiled Wed 25-Jan-23 16:08 by mcpre' && versionOf(c).split('\r\n')[3] === 'Compiled Wed 25-Jan-23 16:15 by mcpre'
+    && versionOf({ model: 'isr4321', kind: 'router', fw: { ver: '16.12.4' } }).split('\r\n')[0] === 'Cisco IOS Software [Gibraltar], ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version 16.12.4, RELEASE SOFTWARE (fc5)',
+  '同一個版本每個平台各編一次：17.6.5 的 ISR 是 16:08、Catalyst 是 16:15；16.12.4 是 Gibraltar 的 fc5');
+  // SNMP：DisplayString 最多 255 個位元組
+  const s65 = lv('l65'), d = s65.devices.r1 || Object.values(s65.devices).find((x) => x.model === 'isr4331' || x.model === 'isr4321');
+  const full = versionOf(d), got = snmpAsk(s65, 'pc-m', { op: 'get', ip: parseIp('10.0.30.1'), ver: 'v2c', community: 'public', oids: [oidOf('sysDescr.0')], sets: [] });
+  ok(full.length > 255 && got.ok && got.lines.length === 4 && got.lines[0] === 'SNMPv2-MIB::sysDescr.0 = STRING: Cisco IOS Software [Cupertino], ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version 17.9.5a, RELEASE SOFTWARE (fc1)\r'
+    && got.lines[3] === 'Compiled Mon 12-Feb-24 12:05 by m' && got.lines.join('\n').length - 'SNMPv2-MIB::sysDescr.0 = STRING: '.length === 255,
+  'snmpget sysDescr.0（ISR 的 17.9.5a）：四行、每行後面留著 \\r（net-snmp 照原樣印），超過 255 個位元組截掉，最後一行剩「by m」');
+  const S = iosSession(() => s.devices.sw1, () => s), out = [];
+  s.clock = (s.clock || 0) + 200; settle(s);
+  iosRun({ state: s, showTrace() {} }, 'sw1', S, 'show cdp neighbors detail', (x) => out.push(x));
+  const k = out.indexOf('Version :');
+  ok(k > 0 && out[k + 1] === 'Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.5, RELEASE SOFTWARE (fc1)' && out[k + 4] === 'Compiled Tue 30-Jan-24 15:48 by mcpre' && out[k + 5] === '' && out[k + 6] === 'advertisement version: 2',
+    'show cdp neighbors detail：Version 底下是對面的四行（CDP 不截），空一行再 advertisement version: 2');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

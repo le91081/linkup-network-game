@@ -1465,7 +1465,7 @@ function cdpDetail(st, d) {
     const i = r.info;
     o.push('-------------------------', `Device ID: ${i.id}`, 'Entry address(es): ', ...(i.ip ? [`  IP address: ${i.ip}`] : []),
       `Platform: ${/^Cisco/.test(i.platform) ? i.platform : 'cisco ' + i.platform},  Capabilities: ${cdpCapText(i.caps)} `,
-      `Interface: ${longIf(r.label)},  Port ID (outgoing port): ${i.port}`, `Holdtime : ${r.left} sec`, '', 'Version :', i.ver, '', 'advertisement version: 2',
+      `Interface: ${longIf(r.label)},  Port ID (outgoing port): ${i.port}`, `Holdtime : ${r.left} sec`, '', 'Version :', ...String(i.ver).split(/\r?\n/), '', 'advertisement version: 2',
       ...(i.voice ? [`Appliance VLAN-ID TLV: 語音 VLAN ${i.voice}`] : []), ...(i.power ? [`Power drawn: ${i.power.toFixed(3)} Watts`] : []),
       ...(i.native != null ? ["VTP Management Domain: ''", `Native VLAN: ${i.native}`] : []), `Duplex: ${i.duplex}`, 'Management address(es): ', ...(i.ip ? [`  IP address: ${i.ip}`] : []), '');
   }
@@ -1489,7 +1489,7 @@ function lldpDetail(st, d) {
     const i = r.info, x = st.devices[r.dev];
     const mac = x && ((x.ifaces.find((y) => y.rt && y.rt.mac) || {}).rt || {}).mac;
     o.push('------------------------------------------------', `Local Intf: ${r.label}`, `Chassis id: ${mac ? dotMac(mac) : i.id}`, `Port id: ${i.port}`, `Port Description: ${longIf(i.port)}`, `System Name: ${i.id}`, '',
-      'System Description: ', i.ver, '', `Time remaining: ${r.left} seconds`, `System Capabilities: ${i.caps.join(',')}`, `Enabled Capabilities: ${i.caps.join(',')}`,
+      'System Description: ', ...String(i.ver).split(/\r?\n/), '', `Time remaining: ${r.left} seconds`, `System Capabilities: ${i.caps.join(',')}`, `Enabled Capabilities: ${i.caps.join(',')}`,
       'Management Addresses:', i.ip ? `    IP: ${i.ip}` : '    （沒有）', 'Auto Negotiation - supported, enabled', 'Physical media capabilities:', '    1000baseT(FD)', '    100base-TX(FD)', 'Media Attachment Unit type: 30',
       ...(i.native != null ? [`Vlan ID: ${i.native}`] : []),
       ...(i.med ? ['', 'MED Information:', '', '    MED Codes:', '          (NP) Network Policy, (LI) Location Identification', '          (PS) Power Source Entity, (PD) Power Device', '          (IN) Inventory', '',
