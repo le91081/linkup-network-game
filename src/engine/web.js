@@ -83,6 +83,17 @@ export function mysqlCerts(ver, keySeed, from = SIM_EPOCH - 400 * DAY) {
   const ca = { cn: name('CA'), san: [], issuer: 'self', from, to, serial: '01', profile: 'mysql-ca', keySeed: keySeed + ':ca' };
   return { ca, server: { cn: name('Server'), san: [], issuer: ca.cn, from, to, serial: '02', profile: 'mysql', keySeed } };
 }
+/** FortiSandbox 的序號：型號的代碼（1000F 是 FSA1KF）、T、9 個數字（像 3000E 的 FSA3KET321000049） */
+export const fsaSerial = (d) => `FSA1KFT${String(idNum(d.id) % 1000000000).padStart(9, '0')}`;
+/**
+ * FortiSandbox 的 OFTP（TCP 514）出示的裝置憑證：5.0.6 起預設是 Fortinet 的 CA2（fortinet-subca2001）簽的，CN 是這台的序號（FortiGate 從這裡讀出序號、存成 set cn）。
+ * 主旨照 FortiGate 的出廠憑證（OU 換成 FortiSandbox）；OU、效期與延伸欄位都沒有查證
+ */
+export function fsaCert(d) {
+  const sn = fsaSerial(d);
+  return { cn: sn, dn: [['C', 'US'], ['ST', 'California'], ['L', 'Sunnyvale'], ['O', 'Fortinet'], ['OU', 'FortiSandbox'], ['CN', sn], ['emailAddress', 'support@fortinet.com']],
+    san: [], issuer: 'fortinet-subca2001', from: SIM_EPOCH - 400 * DAY, to: Date.UTC(2038, 0, 19, 3, 14, 7), factory: true, keySeed: 'fsa:' + d.id };
+}
 /** Ubuntu 的 ssl-cert-snakeoil.pem：make-ssl-cert 在裝套件的時候產生，CN 與 SAN 是 hostname -f，10 年 */
 export function snakeoilCert(d) {
   const h = hostOf(d), from = SIM_EPOCH - 400 * DAY;

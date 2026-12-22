@@ -20466,5 +20466,31 @@ console.log('\nAsterisk 回陌生來源的 SIP 要求是 401（第 65 階段：e
   });
   ok(out.includes(`5060/udp open  sip-proxy Asterisk PBX ${VERS.asterisk}`) && out.includes('Service Info: Device: PBX'), 'nmap -sV：401 也帶 Server: Asterisk PBX，nmap-service-probes 的 sip-proxy 那一行照樣認得出版本');
 }
+console.log('\nFortiSandbox 的 514 是 TLS 的 OFTP（第 65 階段：ui/nmap-srv.js 的 oftpd、engine/web.js 的 fsaCert）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { srvAt } = await import('../src/ui/nmap-srv.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const L = LEVELS.find((l) => l.id === 'l214'), s = L.setup(); L.solve(s); settle(s);
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const run = async (line) => {
+    const out = [];
+    await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: 'pc1', out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: (h) => out.push('H:' + h),
+      msAt: (x) => NOW + x * 1000, strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (x) => { if (x > (s.clock || 0)) s.clock = x; return {}; }, yieldUI: async () => {}, readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }), rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    return out;
+  };
+  const m = srvAt(s, 'fsa', parseIp('192.168.1.50'), 514, { now: () => NOW });
+  const raw = m.raw(), first = raw.open(), junk = raw.data('USER anonymous\r\n');
+  ok(m.key === 'oftpd' && !!m.tls && first.length === 0 && junk.length === 1 && !junk[0].d,
+    '連上之後什麼都不送（沒有 220 的歡迎訊息）；送來的不像 TLS 的紀錄（FTP 的 USER）就關掉，不送 alert（OpenSSL 的 WRONG_VERSION_NUMBER）');
+  const a = await run('-sV -Pn -n -p 514 --script ssl-cert 192.168.1.50'), sn = (a.find((l) => /^\| ssl-cert: Subject: /.test(l)) || '').match(/commonName=(FSA1KFT\d{9})\//);
+  ok(a.includes('514/tcp open  ssl/shell?') && sn && a.includes('| Issuer: commonName=fortinet-subca2001/organizationName=Fortinet/stateOrProvinceName=California/countryName=US')
+    && !a.some((l) => /ftp|oftpd/i.test(l)),
+  `-sV：NULL 探測沒有東西、SSL 交握成功，裡面的 OFTP 不回 nmap 的探測，認不出是什麼（ssl/shell?）；憑證是 Fortinet 的 CA2（fortinet-subca2001）簽的，CN 是序號 ${sn ? sn[1] : ''}；ftp-anon、ftp-syst 不再跑`);
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

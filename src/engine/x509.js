@@ -77,6 +77,8 @@ const CA_DN = {
   'DigiCert Global Root G2': [['C', 'US'], ['O', 'DigiCert Inc'], ['OU', 'www.digicert.com'], ['CN', 'DigiCert Global Root G2']],
   'DigiCert Global G2 TLS RSA SHA256 2020 CA1': [['C', 'US'], ['O', 'DigiCert Inc'], ['CN', 'DigiCert Global G2 TLS RSA SHA256 2020 CA1']],
   'GlobalSign Root R3': [['OU', 'GlobalSign Root CA - R3'], ['O', 'GlobalSign'], ['CN', 'GlobalSign']],
+  // Fortinet 簽裝置憑證的中繼 CA（FortiGate、FortiSandbox 的出廠憑證）
+  'fortinet-subca2001': [['C', 'US'], ['ST', 'California'], ['L', 'Sunnyvale'], ['O', 'Fortinet'], ['OU', 'Certificate Authority'], ['CN', 'fortinet-subca2001'], ['emailAddress', 'support@fortinet.com']],
 };
 /** 中繼 CA 自己的效期（真的那幾張） */
 const CA_LIFE = {

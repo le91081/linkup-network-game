@@ -12,7 +12,7 @@ import { httpReply, containerReply, serverSoft, httpDate } from './term-curl.js'
 import { isIos } from '../engine/ios.js';
 import { CATALOG } from '../engine/model.js';
 import { vtyMode } from '../engine/remote.js';
-import { certOf, snakeoilCert, portainerCert, mysqlCerts } from '../engine/web.js';
+import { certOf, snakeoilCert, portainerCert, mysqlCerts, fsaCert } from '../engine/web.js';
 import { certChain, certInfo, certDer } from '../engine/x509.js';
 import { zoneRecords } from '../engine/dns.js';
 import { hash } from '../engine/sim/core.js';
@@ -1545,7 +1545,9 @@ export function srvAt(state, respId, dst, port, env) {
     case 'mosquitto': return port === 8883 ? tls('mosquitto', withCert({ lib: 'openssl', prog: 'mosquitto' }, snakeoilCert(d)), mqttSrv) : plain('mosquitto', mqttSrv);
     case 'iperf3': return plain('iperf3', iperfSrv);
     case 'mediamtx': return plain('mediamtx', rtspSrv);
-    case 'oftpd': return plain('oftpd', oftpdSrv);
+    // FortiSandbox 的 OFTP（FortiGate 送檔案來）：Fortinet 自己的 oftpd，一開始就是 TLS（OpenSSL 3；5.x 預設最高 TLS 1.3、也收 1.2），連上之後不先送任何東西；
+    // 第一個紀錄不像 TLS 就關掉、不送 alert（OpenSSL 的 WRONG_VERSION_NUMBER）。交握完等 FortiGate 的 OFTP 登入：格式沒有公開，這裡什麼都不回
+    case 'oftpd': return /^fsa/.test(d.model) ? tls('oftpd', withCert({ lib: 'openssl' }, fsaCert(d)), silent) : plain('oftpd', oftpdSrv);
     case 'p910nd': return plain('p910nd', silent);
     default: return plain(k || 'unknown', silent);
   }
