@@ -20484,7 +20484,7 @@ console.log('\nAsterisk 回陌生來源的 SIP 要求是 401（第 65 階段：e
   ok(t[1] === 'Via: SIP/2.0/TCP nm;received=10.2.0.50;branch=foo' && t[0] === 'SIP/2.0 401 Unauthorized', 'TCP 的探測：要求沒有 rport，Via 只加 received');
   const ack = pjsipOptions('ACK sip:nm SIP/2.0\r\nVia: SIP/2.0/UDP nm;branch=foo\r\nCall-ID: 1\r\nCSeq: 1 ACK\r\n\r\n', '10.2.0.50', 40123, VERS.asterisk, at);
   const reg = pjsipOptions(probe('UDP').replace('OPTIONS sip:nm', 'REGISTER sip:nm').replace('CSeq: 42 OPTIONS', 'CSeq: 42 REGISTER'), '10.2.0.50', 40123, VERS.asterisk, at).split('\r\n');
-  const okk = pjsipOptions(probe('UDP'), '10.2.0.50', 40123, VERS.asterisk, at, true).split('\r\n');
+  const okk = pjsipOptions(probe('UDP'), '10.2.0.50', 40123, VERS.asterisk, at, { pjsip: { endpoints: [{ name: 'br', identify: ['10.2.0.0/24'] }] } }).split('\r\n');
   ok(ack === null && reg[0] === 'SIP/2.0 401 Unauthorized' && reg[5] === 'CSeq: 42 REGISTER' && okk[0] === 'SIP/2.0 200 OK' && okk.includes('Accept-Encoding: identity') && okk.some((l) => /^Allow: /.test(l)),
     'ACK 不回；REGISTER 也是 401；認得的 endpoint 的 OPTIONS 才是 200 OK（Accept-Encoding: identity，有 Allow）');
   // nmap -sV：401 也有 Server，sip-proxy 那一行照樣認得出版本
@@ -21020,6 +21020,115 @@ console.log('\nGo 的 TLS 1.3 只送一張 NewSessionTicket（第 66 階段：cr
   const f0 = fl(false), f1 = fl(true);
   ok(f0[0].type === 0x16 && f0.filter((r) => r.type === 0x17).length === 4 && f1.filter((r) => r.type === 0x17).length === 5 && f1.at(-1).body.length === 139,
     'tls.lua 自己組的 ClientHello 沒有 psk_key_exchange_modes：Go 不送票；加上 psk_dhe_ke 就多一筆 139 個位元組的紀錄');
+}
+console.log('\nAsterisk 的 endpoint（第 66 階段 (k9)：engine/udpsrv.js 的 pjsipOptions；res_pjsip 的 identify、digest 驗證、pjsip_options.c、res_pjsip_registrar.c）');
+{
+  const { pjsipOptions, pjsipCfg, VERS } = await import('../src/engine/udpsrv.js');
+  const { srvAt } = await import('../src/ui/nmap-srv.js');
+  const { md5, toHex } = await import('../src/engine/hash.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const h5 = (x) => toHex(md5(x));
+  const V = VERS.asterisk, T0 = Date.UTC(2026, 0, 5, 1, 0, 7, 400), at = (dt = 0) => ({ ms: T0 + dt, host: 'pbx' });
+  // 一個 SIP 要求：m 方法、ruri、from / to 的使用者、其他標頭
+  const req = (m, ruri, from, to, more = [], cseq = 1) => [`${m} ${ruri} SIP/2.0`, 'Via: SIP/2.0/UDP 10.2.0.60:5060;rport;branch=z9hG4bKabc' + cseq, 'Max-Forwards: 70',
+    `From: <sip:${from}@10.1.0.20>;tag=ft1`, `To: <sip:${to}@10.1.0.20>`, 'Call-ID: k9call@10.2.0.60', `CSeq: ${cseq} ${m}`, ...more, 'Content-Length: 0', '', ''].join('\r\n');
+  const lines = (x) => (x == null ? null : x.split('\r\n'));
+  const hdr = (x, k) => (lines(x) || []).filter((l) => l.toLowerCase().startsWith(k.toLowerCase() + ':'));
+  // nmap 的 sip.lua 那樣算 digest（qop=auth）
+  const authz = (chal, m, uri, user, pw, o = {}) => {
+    const realm = /realm="([^"]*)"/.exec(chal)[1], nonce = o.nonce || /nonce="([^"]*)"/.exec(chal)[1], nc = '00000001', cn = 'deadbeef';
+    const ha1 = h5(`${user}:${realm}:${pw}`), ha2 = h5(`${m}:${uri}`), resp = h5(`${ha1}:${nonce}:${nc}:${cn}:auth:${ha2}`);
+    return `Authorization: Digest username="${user}",realm="${o.realm || realm}",nonce="${nonce}",uri="${uri}",response="${resp}",algorithm=MD5,cnonce="${cn}",qop=auth,nc=${nc}`;
+  };
+  const L95 = LEVELS.find((l) => l.id === 'l95'), s = L95.setup();
+  const pj = s.devices.pbx.pjsip;
+  ok(pj && pj.endpoints.map((e) => e.name).join() === '1001,1002,2001,2002' && pj.endpoints.every((e) => e.auth && e.aors[0] === e.name && !e.identify)
+    && pj.aors['2001'].maxContacts === 1 && pj.aors['2001'].removeExisting === true,
+  'l95 的電話系統：pjsip.conf 有 1001、1002、2001、2002 四支分機，每支 endpoint 都要帳號密碼（沒有 identify），aor 一支電話一個 Contact、重新註冊換掉舊的');
+  const PW = { 2001: 'Hc8nB3ds' };
+
+  // ── 用來源位址認（type=identify）──
+  const cfgT = { pjsip: { endpoints: [{ name: 'br-trunk', context: 'from-br', identify: ['10.2.0.0/24'] }], contexts: { 'from-br': ['1001'] } } };
+  const o1 = lines(pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', 'user', 'user'), '10.2.0.50', 40123, V, at(), cfgT));
+  ok(o1[0] === 'SIP/2.0 200 OK' && o1[1] === 'Via: SIP/2.0/UDP 10.2.0.60:5060;rport=40123;received=10.2.0.50;branch=z9hG4bKabc1' && o1[4] === 'To: <sip:user@10.1.0.20>;tag=z9hG4bKabc1'
+    && /^Accept: application\/sdp, /.test(o1[6]) && /^Allow: OPTIONS, REGISTER, /.test(o1[7]) && /^Supported: /.test(o1[8]) && o1[9] === 'Accept-Encoding: identity' && o1[10] === 'Accept-Language: en'
+    && o1[11] === `Server: Asterisk PBX ${V}` && o1[12] === 'Content-Length:  0' && !hdr(o1.join('\r\n'), 'WWW-Authenticate').length,
+  'identify 的 match 是 10.2.0.0/24：10.2.0.50 的 OPTIONS 是 200 OK（沒有 auth 不用驗）；To 的 tag 是 Via 的 branch（pjsip_endpt_create_response），Accept、Allow、Supported、Accept-Encoding、Accept-Language，最後 Server');
+  const o2 = lines(pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', 'user', 'user'), '10.3.0.50', 40123, V, at(), cfgT));
+  const o3 = lines(pjsipOptions(req('OPTIONS', 'sip:3000@10.1.0.20', 'user', '3000'), '10.2.0.50', 40123, V, at(), cfgT));
+  const o4 = lines(pjsipOptions(req('OPTIONS', 'sip:1001@10.1.0.20', 'user', '1001'), '10.2.0.50', 40123, V, at(), cfgT));
+  ok(o2[0] === 'SIP/2.0 401 Unauthorized' && o3[0] === 'SIP/2.0 404 Not Found' && /^Allow: /.test(o3[7]) && o4[0] === 'SIP/2.0 200 OK',
+    '　網段外的 10.3.0.50 還是 artificial endpoint 的 401；Request-URI 的分機 context 裡沒有（3000）回 404 Not Found（一樣帶 Allow 這些），有的（1001）200 OK');
+  const cfgP = { pjsip: { endpoints: [{ name: 'gw', identify: ['10.2.0.50:5060'] }, { name: 'gw2', identify: ['10.4.0.0/255.255.0.0'] }] } };
+  const p1 = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', 'user', 'user'), '10.2.0.50', 40123, V, at(), cfgP).split('\r\n')[0];
+  const p2 = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', 'user', 'user'), '10.2.0.50', 5060, V, at(), cfgP).split('\r\n')[0];
+  const p3 = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', 'user', 'user'), '10.4.9.9', 5060, V, at(), cfgP).split('\r\n')[0];
+  ok(p1 === 'SIP/2.0 401 Unauthorized' && p2 === 'SIP/2.0 200 OK' && p3 === 'SIP/2.0 200 OK', '　match 帶埠（10.2.0.50:5060）的連來源埠一起比；網段也可以寫成 /255.255.0.0');
+
+  // ── 用 From 的使用者認、digest 驗證 ──
+  const cfg = { pjsip: pj, reg: {} };
+  const c1 = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', '2001', '2001'), '10.9.9.9', 5060, V, at(), cfg);
+  const wa = hdr(c1, 'WWW-Authenticate')[0] || '';
+  ok(lines(c1)[0] === 'SIP/2.0 401 Unauthorized' && /^WWW-Authenticate: Digest realm="asterisk",nonce="\d+\/[0-9a-f]{32}",opaque="[0-7][0-9a-f]{7}[0-7][0-9a-f]{7}",algorithm=MD5,qop="auth"$/.test(wa),
+    'From 是 2001：認得是 2001 這個 endpoint（從哪裡來都一樣），它有 auth，OPTIONS 也要驗（allow_unauthenticated_options 預設 no）：401，realm 是預設的 asterisk');
+  const good = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', '2001', '2001', [authz(wa, 'OPTIONS', 'sip:10.1.0.20', '2001', PW[2001])], 2), '10.9.9.9', 5060, V, at(800), cfg);
+  const bad = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', '2001', '2001', [authz(wa, 'OPTIONS', 'sip:10.1.0.20', '2001', 'guess')], 2), '10.9.9.9', 5060, V, at(800), cfg);
+  const stale = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', '2001', '2001', [authz(wa, 'OPTIONS', 'sip:10.1.0.20', '2001', PW[2001])], 2), '10.9.9.9', 5060, V, at(33000), cfg);
+  const moved = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', '2001', '2001', [authz(wa, 'OPTIONS', 'sip:10.1.0.20', '2001', PW[2001])], 2), '10.9.9.8', 5060, V, at(800), cfg);
+  ok(lines(good)[0] === 'SIP/2.0 200 OK' && lines(bad)[0] === 'SIP/2.0 401 Unauthorized' && !/stale/.test(hdr(bad, 'WWW-Authenticate')[0])
+    && /",opaque="[0-9a-f]{16}",stale=true,algorithm=MD5,qop="auth"$/.test(hdr(stale, 'WWW-Authenticate')[0] || '') && /stale=true/.test(hdr(moved, 'WWW-Authenticate')[0] || ''),
+  '　帶上 Authorization：密碼對的 200 OK；錯的再一次 401（沒有 stale）；密碼對但 nonce 超過 32 秒（nonce_lifetime）、或換了來源位址，401 帶 stale=true（在 opaque 與 algorithm 中間）');
+  const cfgI = { pjsip: { endpoints: [{ ...pj.endpoints[2], identifyBy: ['ip'] }] } };
+  const i1 = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', '2001', '2001', [authz(wa, 'OPTIONS', 'sip:10.1.0.20', '2001', PW[2001])], 2), '10.9.9.9', 5060, V, at(800), cfgI).split('\r\n')[0];
+  const cfgU = { pjsip: { endpoints: [{ ...pj.endpoints[2], allowUnauthOptions: true }], aors: pj.aors } };
+  const u1 = pjsipOptions(req('OPTIONS', 'sip:10.1.0.20', '2001', '2001'), '10.9.9.9', 5060, V, at(), cfgU).split('\r\n')[0];
+  const u2 = pjsipOptions(req('REGISTER', 'sip:10.1.0.20', '2001', '2001', ['Contact: <sip:2001@10.2.0.60:5060>']), '10.9.9.9', 5060, V, at(), cfgU).split('\r\n')[0];
+  ok(i1 === 'SIP/2.0 401 Unauthorized' && u1 === 'SIP/2.0 200 OK' && u2 === 'SIP/2.0 401 Unauthorized',
+    '　endpoint 的 identify_by 只有 ip 的話 From 認不出它（交給 artificial endpoint，密碼對也是 401）；allow_unauthenticated_options = yes 只有 OPTIONS 不用驗，REGISTER 照樣 401');
+
+  // ── REGISTER（res_pjsip_registrar.c）──
+  const reg = (to, contact, more = [], dt = 0, c = cfg, from = '2001', pw = PW[2001]) => {
+    const base = ['Contact: ' + contact, ...more].filter((x) => x !== 'Contact: ');
+    const ch = pjsipOptions(req('REGISTER', 'sip:10.1.0.20', from, to, base), '10.2.0.60', 5060, V, at(dt), c);
+    const w = hdr(ch, 'WWW-Authenticate')[0];
+    return w ? pjsipOptions(req('REGISTER', 'sip:10.1.0.20', from, to, [...base, authz(w, 'REGISTER', 'sip:10.1.0.20', from, pw)], 2), '10.2.0.60', 5060, V, at(dt + 300), c) : ch;
+  };
+  const r1 = lines(reg('2001', '<sip:2001@10.2.0.60:5060>', ['Expires: 3600']));
+  ok(r1[0] === 'SIP/2.0 200 OK' && r1[4] === 'To: <sip:2001@10.1.0.20>;tag=z9hG4bKabc2' && r1[6] === 'Date: Mon, 05 Jan 2026 01:00:07 GMT' && r1[7] === 'Contact: <sip:2001@10.2.0.60:5060>;expires=3599'
+    && r1[8] === 'Expires: 3600' && r1[9] === `Server: Asterisk PBX ${V}` && cfg.reg['2001'].length === 1,
+  'REGISTER：先 401，帶帳號密碼再送一次是 200 OK —— Date（GMT）、這個 aor 的 Contact（;expires=3599：剩下的秒數）、要求有 Expires 才回 Expires，記在 aor 2001 底下');
+  const r2 = lines(reg('2001', '<sip:2001@10.2.0.61:5060>', [], 1000));
+  const r3 = lines(reg('2001', '', [], 2000));
+  ok(r2[0] === 'SIP/2.0 200 OK' && hdr(r2.join('\r\n'), 'Contact').join() === 'Contact: <sip:2001@10.2.0.61:5060>;expires=3599' && !hdr(r2.join('\r\n'), 'Expires').length
+    && hdr(r3.join('\r\n'), 'Contact').join() === 'Contact: <sip:2001@10.2.0.61:5060>;expires=3598',
+  '　換了位置的電話再註冊：max_contacts 1、remove_existing，舊的 Contact 被換掉；沒有 Expires 就用 default_expiration 3600、不回 Expires；不帶 Contact 的 REGISTER 只是查詢（剩下的秒數變少）');
+  const r4 = lines(reg('2001', '<sip:2001@10.2.0.61:5060>', ['Expires: 30'], 3000));
+  const r5 = lines(reg('2001', '<sip:2001@10.2.0.61:5060>;expires=90000', [], 4000));
+  const r6 = lines(reg('2001', '<sip:2001@10.2.0.61:5060>', ['Expires: 0'], 5000));
+  ok(hdr(r4.join('\r\n'), 'Contact').join() === 'Contact: <sip:2001@10.2.0.61:5060>;expires=59' && hdr(r4.join('\r\n'), 'Expires').join() === 'Expires: 60'
+    && hdr(r5.join('\r\n'), 'Contact').join() === 'Contact: <sip:2001@10.2.0.61:5060>;expires=7199' && r6[0] === 'SIP/2.0 200 OK' && !hdr(r6.join('\r\n'), 'Contact').length && hdr(r6.join('\r\n'), 'Expires').join() === 'Expires: 0',
+  '　到期時間夾在 minimum_expiration 60 與 maximum_expiration 7200 之間（Contact 的 expires 比 Expires 標頭優先）；Expires: 0 是取消註冊，200 OK 沒有 Contact');
+  reg('2001', '<sip:2001@10.2.0.61:5060>', [], 6000);
+  const r7 = lines(reg('2001', '*', ['Expires: 0'], 7000)), r8 = lines(reg('2001', '*', ['Expires: 3600'], 8000)), r9 = lines(reg('2001', 'mailto:a@b', [], 9000));
+  ok(r7[0] === 'SIP/2.0 200 OK' && !cfg.reg['2001'].length && r8[0] === 'SIP/2.0 400 Bad Request' && r9[0] === 'SIP/2.0 400 Bad Request', '　Contact: * 加 Expires: 0 全部取消；* 而 Expires 不是 0、不是 sip 的網址回 400 Bad Request');
+  const n1 = lines(reg('1001', '<sip:1001@10.2.0.60:5060>', [], 10000));
+  const cfgN = { pjsip: { endpoints: [{ name: '2001', auth: pj.endpoints[2].auth, aors: [] }, { name: '2002', auth: { username: '2002', password: 'x' }, aors: ['2002'] }], aors: { 2002: { maxContacts: 0 } } }, reg: {} };
+  const n2 = lines(reg('2001', '<sip:2001@10.2.0.60:5060>', [], 0, cfgN)), n3 = lines(reg('2002', '<sip:2002@10.2.0.60:5060>', [], 0, cfgN, '2002', 'x'));
+  const cfgX = { pjsip: { endpoints: [pj.endpoints[2]], aors: { 2001: { maxContacts: 1 } } }, reg: {} };
+  reg('2001', '<sip:2001@10.2.0.60:5060>', [], 0, cfgX);
+  const n4 = lines(reg('2001', '<sip:2001@10.2.0.61:5060>', [], 1000, cfgX));
+  ok(n1[0] === 'SIP/2.0 404 Not Found' && n2[0] === 'SIP/2.0 403 Forbidden' && n3[0] === 'SIP/2.0 403 Forbidden' && n4[0] === 'SIP/2.0 403 Forbidden' && cfgX.reg['2001'][0].uri === 'sip:2001@10.2.0.60:5060',
+    '　2001 要註冊 1001（不在它的 aors）404 Not Found；endpoint 沒有 aors、aor 的 max_contacts 是 0（預設）都是 403 Forbidden；超過 max_contacts 又沒有 remove_existing 是 403，舊的留著');
+
+  // ── TCP 5060 與 UDP 都用主機上的設定、記在同一個地方 ──
+  const tcp = srvAt(s, 'pbx', parseIp('10.1.0.20'), 5060, { src: parseIp('10.2.0.60'), sport: 40001, now: () => T0 }).raw();
+  tcp.open(0);
+  const ch = (tcp.data(req('REGISTER', 'sip:10.1.0.20', '2002', '2002', ['Contact: <sip:2002@10.2.0.60:5060;transport=tcp>']).replace('SIP/2.0/UDP', 'SIP/2.0/TCP').replace(';rport', ''), 0)[0] || {}).d || '';
+  const w2 = hdr(ch, 'WWW-Authenticate')[0] || '';
+  const fin = (tcp.data(req('REGISTER', 'sip:10.1.0.20', '2002', '2002', ['Contact: <sip:2002@10.2.0.60:5060;transport=tcp>', authz(w2, 'REGISTER', 'sip:10.1.0.20', '2002', 'Zt5yK6wa')], 2).replace('SIP/2.0/UDP', 'SIP/2.0/TCP').replace(';rport', ''), 1)[0] || {}).d || '';
+  ok(/^SIP\/2\.0 401 /.test(ch) && /^SIP\/2\.0 200 OK\r\n/.test(fin) && hdr(fin, 'Contact').join() === 'Contact: <sip:2002@10.2.0.60:5060;transport=tcp>;expires=3599'
+    && pjsipCfg(s, s.devices.pbx).reg['2002'].length === 1,
+  'TCP 5060 也一樣：l95 的電話系統認得 2002，帳號密碼對了註冊成功（Contact 的 ;transport=tcp 在 <> 裡），結果記在主機上（state.pjsipReg）');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

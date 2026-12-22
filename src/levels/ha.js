@@ -12,6 +12,15 @@ function fresh(s) {
 }
 const ipOf = (s, id) => dev(s, id).ifaces[0].rt.ip;
 
+// l95 電話系統的 /etc/asterisk/pjsip.conf（engine/udpsrv.js 的 pjsipOptions）：總公司 1001、1002，分公司 2001、2002，每支分機一組 endpoint、auth、aor；
+// 分機都要帳號密碼（沒有用來源位址認的 identify），aor 一支電話一個 Contact（max_contacts 1），重新註冊換掉舊的（remove_existing）
+const PBX_EXT = { 1001: 'q7Rk2vTz', 1002: 'Lm4xW9pe', 2001: 'Hc8nB3ds', 2002: 'Zt5yK6wa' };
+const pbxPjsip = () => ({
+  endpoints: Object.entries(PBX_EXT).map(([n, pw]) => ({ name: n, context: 'internal', aors: [n], auth: { username: n, password: pw } })),
+  aors: Object.fromEntries(Object.keys(PBX_EXT).map((n) => [n, { maxContacts: 1, removeExisting: true }])),
+  contexts: { internal: Object.keys(PBX_EXT) },
+});
+
 export const LEVELS24 = [
   // ─────────────────────────────────────────────── BFD
   {
@@ -39,6 +48,7 @@ export const LEVELS24 = [
         D('tower', 'pbx', { name: '電話系統', pos: [-7, 3.5], ip: '10.1.0.20', gw: '10.1.0.1', services: [{ proto: 'udp', port: 5060, name: 'SIP' }, { proto: 'tcp', port: 5060, name: 'SIP（TCP）' }] }),
         D('pc', 'bpc', { name: '分公司的電腦', pos: [7, 3.5], ip: '10.2.0.50', gw: '10.2.0.1' }),
       ], [['inet:line1', 'hq:Gi0/0/0'], ['inet:line2', 'br:Gi0/0/0'], ['hq:Gi0/0/2', 'carrier:1'], ['carrier:2', 'br:Gi0/0/2'], ['pbx:eth0', 'hq:Gi0/0/1'], ['bpc:eth0', 'br:Gi0/0/1']]);
+      s.devices.pbx.pjsip = pbxPjsip();
       recompute(s);
       const side = (id, wan, gw, lan, metro, t4, peer, rid) => typeIn(s, id, ['configure terminal',
         'interface Gi0/0/0', `ip address ${wan} 255.255.255.252`, 'no shutdown', 'interface Gi0/0/1', `ip address ${lan} 255.255.255.0`, 'no shutdown',

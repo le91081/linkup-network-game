@@ -17,7 +17,7 @@ import { certChain, certInfo, certDer } from '../engine/x509.js';
 import { zoneRecords } from '../engine/dns.js';
 import { hash } from '../engine/sim/core.js';
 import { deviceTime, SIM_EPOCH } from '../engine/ops.js';
-import { VERS, hostOf, bindAnswer, dnsLookup, pjsipOptions } from '../engine/udpsrv.js';
+import { VERS, hostOf, bindAnswer, dnsLookup, pjsipOptions, pjsipCfg } from '../engine/udpsrv.js';
 import { rpcDaemonAt, rpcTcpSession } from '../engine/oncrpc.js';
 import { hostKeyBlob } from '../engine/sshkeys.js';
 import { PLATFORM, xe1710, iosSshVer } from '../engine/files.js';
@@ -1343,8 +1343,8 @@ function iperfSrv() {
   let n = 0, done = false;
   return { open: () => [], data(b) { if (done) return []; n += b.length; if (n < 37) return []; done = true; return [ev('\t', work())]; } };
 }
-/** Asterisk 20（chan_pjsip 的 TCP 5060）：SIP 的 OPTIONS 回 200 OK；不是 SIP 的內容不理 */
-function asteriskSrv(ver, src, sport, clock, host) {
+/** Asterisk 20（chan_pjsip 的 TCP 5060）：跟 UDP 一樣回 SIP 的要求；不是 SIP 的內容不理 */
+function asteriskSrv(ver, src, sport, clock, host, cfg) {
   let buf = '';
   return {
     open: () => [],
@@ -1354,8 +1354,8 @@ function asteriskSrv(ver, src, sport, clock, host) {
       if (end < 0) return [];
       const req = buf.slice(0, end + 4);
       buf = buf.slice(end + 4);
-      // 回答和 UDP 一樣（engine/udpsrv.js 的 pjsipOptions：陌生的來源回 401，PJSIP 的 Via 參數順序）；要求沒有 rport，Via 只加 received
-      const r = pjsipOptions(req, src, sport, ver, { ms: clock(), host });
+      // 回答和 UDP 一樣（engine/udpsrv.js 的 pjsipOptions：endpoint、驗證、OPTIONS 與 REGISTER，PJSIP 的 Via 參數順序）；要求沒有 rport，Via 只加 received
+      const r = pjsipOptions(req, src, sport, ver, { ms: clock(), host }, cfg);
       return r == null ? [] : [ev(r, work(0.0008))];
     },
   };
@@ -1609,7 +1609,7 @@ export function srvAt(state, respId, dst, port, env) {
     case 'rsync': return plain('rsync', rsyncSrv);
     case 'cupsd': return plain('cupsd', () => cupsSrv({ now }));
     case 'java': return plain('tomcat', () => tomcatSrv({ now }));
-    case 'asterisk': return plain('asterisk', () => asteriskSrv(VERS.asterisk, env.src != null ? fmtIp(env.src) : ip, env.sport || 0, clock, respId));
+    case 'asterisk': return plain('asterisk', () => asteriskSrv(VERS.asterisk, env.src != null ? fmtIp(env.src) : ip, env.sport || 0, clock, respId, pjsipCfg(state, d)));
     case 'mosquitto': return port === 8883 ? tls('mosquitto', withCert({ lib: 'openssl', prog: 'mosquitto' }, snakeoilCert(d)), mqttSrv) : plain('mosquitto', mqttSrv);
     case 'iperf3': return plain('iperf3', iperfSrv);
     case 'mediamtx': return plain('mediamtx', rtspSrv);

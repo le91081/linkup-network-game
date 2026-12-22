@@ -606,7 +606,8 @@ function sipReq(b) {
   const m = req.match(/^([A-Z]+) (\S+) SIP\/2\.0\r\n/);
   if (!m) return null;
   const h = (k) => ((req.match(new RegExp(`^${k}:[ \\t]*(.*)$`, 'im')) || [])[1] || '').replace(/\r$/, '');
-  return { method: m[1], uri: m[2], h };
+  const all = (k) => Array.from(req.matchAll(new RegExp(`^${k}:[ \\t]*(.*)$`, 'gim')), (x) => x[1].replace(/\r$/, ''));
+  return { method: m[1], uri: m[2], h, all };
 }
 /**
  * PJSIP 的 Via：sent-by 之後依序是 rport、received、branch、其他參數（pjsip_via_hdr_print）。
@@ -620,37 +621,179 @@ export function pjsipVia(via, src, sport) {
   const rest = ps.filter((p) => !['rport', 'received', 'branch'].includes(p.split('=')[0].toLowerCase()));
   return m[1] + (rport != null ? `;rport=${sport}` : '') + `;received=${src}` + (branch ? ';' + branch : '') + rest.map((p) => ';' + p).join('');
 }
+// res_pjsip 的預設值：config_global.c（default_realm）、config_auth.c（nonce_lifetime）、location.c（aor 的到期時間；max_contacts 0、remove_existing no）
+const PJ = { realm: 'asterisk', nonceLife: 32, exp: 3600, minExp: 60, maxExp: 7200 };
+// 200 OK / 404 都帶的（pjsip_options.c 的 send_options_response：模組登記的 Accept、Allow、Supported，再加 Accept-Encoding、Accept-Language）
+const PJ_CAPS = ['Accept: application/sdp, application/dialog-info+xml, application/simple-message-summary, application/xpidf+xml, application/cpim-pidf+xml, application/pidf+xml, application/pidf+xml, application/dialog-info+xml, application/simple-message-summary, message/sipfrag;version=2.0',
+  'Allow: OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, MESSAGE, REFER', 'Supported: 100rel, timer, replaces, norefersub, histinfo', 'Accept-Encoding: identity', 'Accept-Language: en'];
+/** SIP 網址（Request-URI，或 From / To 的 name-addr）的使用者部分；沒有 @ 的是空的 */
+export function sipUser(v) {
+  const m = /sips?:([^@>;\s]+)@/i.exec(String(v || ''));
+  return m ? m[1].split(':')[0] : '';
+}
+/** ast_uuid_generate_str：res_pjsip_authenticator_digest 載入時產生的 entity id（隨機的第 4 版 UUID，小寫） */
+function pjsipEid(host) {
+  const e = Array.from(noise(`pjsip-eid/${host}`, 16), (c) => c.charCodeAt(0));
+  e[6] = (e[6] & 15) | 0x40; e[8] = (e[8] & 63) | 0x80;
+  const hx = e.map((x) => x.toString(16).padStart(2, '0')).join('');
+  return [hx.slice(0, 8), hx.slice(8, 12), hx.slice(12, 16), hx.slice(16, 20), hx.slice(20)].join('-');
+}
+const md5hex = (x) => toHex(md5(x));
+const pjNonce = (ts, src, eid, realm) => `${ts}/${md5hex(`${ts}:${src}:${eid}:${realm}`)}`;
+/** type=identify 的一個 match：位址、網段（/24 或 /255.255.255.0），可以帶 :埠（ast_append_ha_with_port；有埠的連來源埠一起比） */
+function pjMatch(m, src, sport) {
+  const x = /^([\d.]+)(?:\/([\d.]+))?(?::(\d+))?$/.exec(String(m).trim());
+  if (!x) return false;
+  const net = parseIp(x[1]), ip = parseIp(src);
+  if (net == null || ip == null) return false;
+  const bits = x[2] == null ? 32 : x[2].includes('.') ? (parseIp(x[2]) >>> 0).toString(2).replace(/0+$/, '').length : +x[2];
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  return ((ip & mask) >>> 0) === ((net & mask) >>> 0) && (x[3] == null || +x[3] === +sport);
+}
 /**
- * Asterisk 20（res_pjsip，Ubuntu 的套件用 pjproject 2.13.1）收到 SIP 的要求：
- * 認不出是哪個 endpoint 的（來源位址沒有 identify、From 的使用者不是 endpoint 的名稱；遊戲裡的 Asterisk 沒有設定 endpoint，所以一律是這種）
- * 交給 artificial endpoint，它一律要驗證（allow_unauthenticated_options 預設 no，OPTIONS 也一樣）：pjsip_distributor.c 的 authenticate()
- * 無狀態地回 401 Unauthorized。pjsip_endpt_create_response 依序抄 Via、Call-ID、From、To、CSeq，To 沒有 tag 的話拿 Via 的 branch 當 tag；
- * 驗證模組只加 WWW-Authenticate（realm 是預設的 asterisk；nonce 是「秒數/md5(秒數:來源位址:模組載入時產生的 UUID:asterisk)」，不含埠；
- * opaque 是 pjsip 的 pj_create_random_string：兩個 rand() 各寫成 8 個十六進位，所以第 1、9 個字是 0–7；algorithm 是 2.12 起的大寫 MD5），
- * 送出去之前 global_headers 在最後加上 Server。沒有 Allow、Supported、Accept；ACK 不回。
- * endpoint：認得的來源（遊戲裡還沒有）的 OPTIONS 回 200 OK（pjsip_options.c）。at：{ ms（這台主機的時鐘，毫秒）, host（主機的代號，產生 UUID 用）}
+ * ast_sip_identify_endpoint：照全域的 endpoint_identifier_order（預設 ip,username,anonymous）一個一個試，第一個找到的就是。
+ * ip：type=identify 的 match 對得上來源（不看 endpoint 的 identify_by）；username：From 的使用者是 endpoint 的名稱，endpoint 的 identify_by（預設 username,ip）要有 username
  */
-export function pjsipOptions(b, src, sport, ver, at, endpoint = false) {
-  const r = sipReq(b);
-  if (!r || r.method === 'ACK') return null;
-  if (endpoint && r.method === 'OPTIONS') return pjsipOk(r, src, sport, ver);
+function pjIdentify(eps, r, src, sport) {
+  for (const ep of eps) if ((ep.identify || []).some((m) => pjMatch(m, src, sport))) return ep;
+  const u = sipUser(r.h('From')), ep = u && eps.find((e) => e.name === u);
+  return ep && (ep.identifyBy || ['username', 'ip']).includes('username') ? ep : null;
+}
+/** Authorization: Digest 的參數（名稱小寫） */
+function digestOf(v) {
+  const m = /^Digest\s+([\s\S]*)$/i.exec(String(v || '').trim());
+  if (!m) return null;
+  const o = {};
+  for (const x of m[1].matchAll(/([A-Za-z-]+)\s*=\s*(?:"([^"]*)"|([^,\s]*))/g)) o[x[1].toLowerCase()] = x[2] != null ? x[2] : x[3];
+  return o;
+}
+/** check_nonce：「秒數/md5」要是這台、這個來源發的，而且沒有超過 nonce_lifetime */
+function pjNonceOk(nonce, src, at, realm) {
+  const ts = String(nonce || '').split('/')[0];
+  if (!/^\d+$/.test(ts) || Math.floor(at.ms / 1000) - +ts > PJ.nonceLife) return false;
+  return nonce === pjNonce(ts, src, pjsipEid(at.host), realm);
+}
+/**
+ * res_pjsip_authenticator_digest.c 的 verify：沒有 realm 對得上的 Authorization 是 noauth；pjsip_auth_srv_verify 算 digest
+ * （HA1 = md5(使用者:realm:密碼)、HA2 = md5(方法:Authorization 的 uri)，有 qop 的再加 nc、cnonce、qop）—— 使用者或 response 不對是 fail；
+ * 對了但是沒有一個 nonce 過得了 check_nonce 是 stale，否則 ok
+ */
+function pjVerify(r, auth, realm, src, at) {
+  const cs = r.all('Authorization').map(digestOf).filter((c) => c && c.realm === realm);
+  if (!cs.length) return 'noauth';
+  const c = cs[0];
+  if (!auth || c.username !== auth.username) return 'fail';
+  const ha1 = md5hex(`${c.username}:${realm}:${auth.password}`), ha2 = md5hex(`${r.method}:${c.uri || ''}`);
+  const want = c.qop ? md5hex(`${ha1}:${c.nonce}:${c.nc}:${c.cnonce}:${c.qop}:${ha2}`) : md5hex(`${ha1}:${c.nonce}:${ha2}`);
+  if (want !== String(c.response || '').toLowerCase()) return 'fail';
+  return cs.some((x) => pjNonceOk(x.nonce, src, at, realm)) ? 'ok' : 'stale';
+}
+/**
+ * pjsip_endpt_create_response：依序抄 Via（PJSIP 的參數順序）、Call-ID、From、To、CSeq，To 沒有 tag 的話拿 Via 的 branch 當 tag；
+ * 中間是這個回應自己的標頭，最後是 global_headers 的 Server（user_agent：Asterisk PBX 加版本）
+ */
+function pjResp(r, src, sport, ver, code, text, extra = []) {
   const via = r.h('Via'), branch = (via.match(/;branch=([^;\s]+)/i) || [])[1] || '', to = r.h('To');
-  const ts = Math.floor(at.ms / 1000), e = Array.from(noise(`pjsip-eid/${at.host}`, 16), (c) => c.charCodeAt(0));
-  e[6] = (e[6] & 15) | 0x40; e[8] = (e[8] & 63) | 0x80; // ast_uuid_generate_str：隨機的第 4 版 UUID（小寫）
-  const hx = e.map((x) => x.toString(16).padStart(2, '0')).join(''), eid = [hx.slice(0, 8), hx.slice(8, 12), hx.slice(12, 16), hx.slice(16, 20), hx.slice(20)].join('-');
-  const nonce = `${ts}/${toHex(md5(`${ts}:${src}:${eid}:asterisk`))}`;
+  return [`SIP/2.0 ${code} ${text}`, `Via: ${pjsipVia(via, src, sport)}`, `Call-ID: ${r.h('Call-ID')}`, `From: ${r.h('From')}`,
+    `To: ${/;tag=/i.test(to) || !branch ? to : `${to};tag=${branch}`}`, `CSeq: ${r.h('CSeq')}`, ...extra, `Server: Asterisk PBX ${ver}`, 'Content-Length:  0', '', ''].join('\r\n');
+}
+/** challenge 的 WWW-Authenticate（pjsip 的 print_digest_challenge：realm、nonce、opaque、stale、algorithm、qop）；opaque 是 pj_create_random_string：兩個 rand() 各寫成 8 個十六進位，第 1、9 個字是 0–7 */
+function pjChallenge(r, src, at, realm, stale) {
+  const nonce = pjNonce(Math.floor(at.ms / 1000), src, pjsipEid(at.host), realm);
   const rnd = Array.from(noise(`pjsip-opaque/${r.h('Call-ID')}/${src}/${at.ms}`, 8), (c) => c.charCodeAt(0));
   const opaque = [rnd.slice(0, 4), rnd.slice(4)].map((q) => [q[0] & 0x7f, q[1], q[2], q[3]].map((x) => x.toString(16).padStart(2, '0')).join('')).join('');
-  return ['SIP/2.0 401 Unauthorized', `Via: ${pjsipVia(via, src, sport)}`, `Call-ID: ${r.h('Call-ID')}`, `From: ${r.h('From')}`, `To: ${/;tag=/i.test(to) || !branch ? to : `${to};tag=${branch}`}`, `CSeq: ${r.h('CSeq')}`,
-    `WWW-Authenticate: Digest realm="asterisk",nonce="${nonce}",opaque="${opaque}",algorithm=MD5,qop="auth"`, `Server: Asterisk PBX ${ver}`, 'Content-Length:  0', '', ''].join('\r\n');
+  return `WWW-Authenticate: Digest realm="${realm}",nonce="${nonce}",opaque="${opaque}"${stale ? ',stale=true' : ''},algorithm=MD5,qop="auth"`;
 }
-/** 認得的 endpoint 的 OPTIONS：200 OK，帶 endpoint 的 Accept、Allow、Supported，Accept-Encoding 是 identity、Accept-Language 是 en（pjsip_options.c 的預設） */
-function pjsipOk(r, src, sport, ver) {
-  const tag = [8, 4, 4, 4, 12].map((n, k) => Array.from(noise(`tag/${r.h('Call-ID')}/${k}`, n), (c) => (c.charCodeAt(0) & 15).toString(16)).join('')).join('-');
-  return ['SIP/2.0 200 OK', `Via: ${pjsipVia(r.h('Via'), src, sport)}`, `Call-ID: ${r.h('Call-ID')}`, `From: ${r.h('From')}`, `To: ${r.h('To')};tag=${tag}`, `CSeq: ${r.h('CSeq')}`,
-    'Accept: application/sdp, application/dialog-info+xml, application/simple-message-summary, application/xpidf+xml, application/cpim-pidf+xml, application/pidf+xml, application/pidf+xml, application/dialog-info+xml, application/simple-message-summary, message/sipfrag;version=2.0',
-    'Allow: OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, MESSAGE, REFER', 'Supported: 100rel, timer, replaces, norefersub, histinfo', 'Accept-Encoding: identity', 'Accept-Language: en',
-    `Server: Asterisk PBX ${ver}`, 'Content-Length:  0', '', ''].join('\r\n');
+/**
+ * Asterisk 20.6（res_pjsip，Ubuntu 的套件用 pjproject 2.13.1）收到 SIP 的要求。cfg：{ pjsip（主機的 pjsip.conf：endpoints、aors、contexts）, reg（註冊的結果：aor → Contact）}
+ * 1. 找 endpoint（pjIdentify）；認不出的交給 artificial endpoint，它一律要驗證（帳號密碼是亂數，永遠過不了）。
+ * 2. pjsip_distributor.c 的 authenticate：ACK 不驗也不回；有 inbound auth 的（allow_unauthenticated_options 預設 no，OPTIONS 也要驗）照 Authorization 驗，
+ *    沒帶、錯了都回 401（realm 是 auth 的 realm，空的用 default_realm 的 asterisk；nonce 是「秒數/md5(秒數:來源位址:entity id:realm)」，不含埠），
+ *    帳號密碼對、nonce 卻過期（32 秒）或不是這台發的，401 帶 stale=true；沒有 auth 的 endpoint 直接放行。
+ * 3. OPTIONS（pjsip_options.c）：Request-URI 的使用者是 context 裡沒有的分機回 404 Not Found，其他 200 OK；REGISTER 交給 registrar（pjRegister）。
+ *    其他方法（INVITE 這些通話）這個模擬沒有做：回 null。at：{ ms（這台主機的時鐘，毫秒）, host（主機的代號，產生 entity id 用）}
+ */
+/** 主機的 pjsip.conf（d.pjsip）與註冊的結果（記在 state.pjsipReg 裡，這台主機一份） */
+export function pjsipCfg(state, d) {
+  const all = state.pjsipReg || (state.pjsipReg = {});
+  return { pjsip: d.pjsip, reg: all[d.id] || (all[d.id] = {}) };
+}
+export function pjsipOptions(b, src, sport, ver, at, cfg = {}) {
+  const r = sipReq(b);
+  if (!r || r.method === 'ACK') return null;
+  const pj = cfg.pjsip || {}, ep = pjIdentify(pj.endpoints || [], r, src, sport);
+  const out = (code, text, extra) => pjResp(r, src, sport, ver, code, text, extra);
+  if (!ep || (ep.auth && !(ep.allowUnauthOptions && r.method === 'OPTIONS'))) {
+    const realm = (ep && ep.auth.realm) || PJ.realm, v = ep ? pjVerify(r, ep.auth, realm, src, at) : 'fail';
+    if (v !== 'ok') return out(401, 'Unauthorized', [pjChallenge(r, src, at, realm, v === 'stale')]);
+  }
+  if (r.method === 'OPTIONS') {
+    const ext = sipUser(r.uri), ctx = (pj.contexts || {})[ep.context || 'default'] || [];
+    return ext && !ctx.includes(ext) ? out(404, 'Not Found', PJ_CAPS) : out(200, 'OK', PJ_CAPS);
+  }
+  if (r.method === 'REGISTER') return pjRegister(r, ep, pj, cfg.reg || {}, at, out);
+  return null;
+}
+/** Contact 標頭裡逗號分開的每一個（逗號不能在 <> 或引號裡）：{ star } 或 { uri, expires } */
+function contactsOf(r) {
+  const res = [];
+  for (const v of r.all('Contact')) {
+    let depth = 0, q = false, cur = '';
+    for (const ch of v + ',') {
+      if (ch === '"') q = !q;
+      if (!q && ch === '<') depth++;
+      if (!q && ch === '>') depth--;
+      if (ch === ',' && !q && depth === 0) { if (cur.trim()) res.push(cur.trim()); cur = ''; } else cur += ch;
+    }
+  }
+  return res.map((c) => {
+    if (c === '*') return { star: true };
+    const m = /^[^<]*<([^>]*)>(.*)$/.exec(c) || /^([^;]*)(.*)$/.exec(c);
+    const e = /;\s*expires\s*=\s*(\d+)/i.exec(m[2] || '');
+    return { uri: m[1].trim(), expires: e ? +e[1] : null };
+  });
+}
+/**
+ * res_pjsip_registrar.c 的 register_on_rx_request：endpoint 沒有 aors 回 403；To 不是 sip / sips 回 416；To 的使用者不在 endpoint 的 aors 回 404；
+ * aor 的 max_contacts 是 0 回 403。register_aor_core：Contact 不對（* 混著別的、* 而 Expires 不是 0、不是 sip 網址）回 400；
+ * 每個 Contact 的到期時間是它的 expires、沒有就看 Expires 標頭、都沒有用 default_expiration（3600），0 是取消，其他夾在 60 與 7200 之間；
+ * 加完超過 max_contacts：remove_existing 的話拿掉這次沒有更新、最快到期的，否則 403。
+ * 200 OK：Date、這個 aor 全部的 Contact（;expires= 剩下的秒數，ast_tvdiff_ms 除以 1000），要求有 Expires 才回 Expires
+ */
+function pjRegister(r, ep, pj, reg, at, out) {
+  const names = ep.aors || [];
+  if (!names.length) return out(403, 'Forbidden');
+  if (!/^\s*(?:"[^"]*"\s*)?<?\s*sips?:/i.test(r.h('To'))) return out(416, 'Unsupported URI Scheme');
+  const user = sipUser(r.h('To')), name = names.find((n) => n === user);
+  if (!name || !(pj.aors || {})[name]) return out(404, 'Not Found');
+  const aor = { maxContacts: 0, removeExisting: false, exp: PJ.exp, minExp: PJ.minExp, maxExp: PJ.maxExp, ...pj.aors[name] };
+  if (!aor.maxContacts) return out(403, 'Forbidden');
+  const now = at.ms, cs = contactsOf(r), eh = r.h('Expires').trim(), hdrExp = /^\d+$/.test(eh) ? +eh : null;
+  const expOf = (c) => {
+    const e = c.expires != null ? c.expires : hdrExp;
+    if (e == null) return aor.exp;
+    return Math.min(aor.maxExp, e > 0 && e < aor.minExp ? aor.minExp : e);
+  };
+  if (cs.some((c) => c.star) && (cs.length > 1 || hdrExp !== 0)) return out(400, 'Bad Request');
+  if (cs.some((c) => !c.star && !/^sips?:/i.test(c.uri))) return out(400, 'Bad Request');
+  const list = (reg[name] || []).filter((c) => c.exp > now).map((c) => ({ ...c })), touched = new Set();
+  if (cs.some((c) => c.star)) list.length = 0;
+  for (const c of cs) {
+    if (c.star) continue;
+    const e = expOf(c), i = list.findIndex((x) => x.uri === c.uri);
+    touched.add(c.uri);
+    if (i >= 0) { if (e === 0) list.splice(i, 1); else list[i].exp = now + e * 1000; } else if (e !== 0) list.push({ uri: c.uri, exp: now + e * 1000 });
+  }
+  if (list.length > aor.maxContacts) {
+    if (!aor.removeExisting) return out(403, 'Forbidden');
+    const old = list.filter((x) => !touched.has(x.uri)).sort((x, y) => x.exp - y.exp);
+    while (list.length > aor.maxContacts && old.length) list.splice(list.indexOf(old.shift()), 1);
+    if (list.length > aor.maxContacts) return out(403, 'Forbidden');
+  }
+  reg[name] = list;
+  // 回應是加進去之後一點點才產生的：剛註冊的 3600 秒算出來是 3599
+  const left = (c) => Math.floor((c.exp - now - 0.5) / 1000);
+  return out(200, 'OK', [`Date: ${new Date(now).toUTCString()}`, ...list.map((c) => `Contact: <${c.uri}>;expires=${left(c)}`), ...(hdrExp != null ? [`Expires: ${expOf({ expires: null })}`] : [])]);
 }
 /** 雲端總機業者的 SBC：OPTIONS 回 200 OK（拿來當保活），不帶 Server 標頭；Via 照 RFC 3581 把 rport 填上、後面加 received */
 function sbcOptions(b, src, sport) {
@@ -794,7 +937,7 @@ export function udpServe(state, devId, dst, port, data, env = {}) {
       if (port === 138) return { key: 'nmbd', silent: 'nmbd 的 138 埠是 NetBIOS 資料包服務（瀏覽清單的公告）：收到的不是給它的資料包，丟掉 —— 名稱查詢要送 137' };
       return { key: 'nmbd', ...nmbdStatus(d, data, src) };
     case 'asterisk':
-      if (port === 5060) return out('asterisk', pjsipOptions(data, srcS, e.sport, VERS.asterisk, { ms: deviceTime(state, d).ms, host: d.id }), 'Asterisk 收到的不是 SIP 的要求（或是 ACK，不用回），丟掉');
+      if (port === 5060) return out('asterisk', pjsipOptions(data, srcS, e.sport, VERS.asterisk, { ms: deviceTime(state, d).ms, host: d.id }, pjsipCfg(state, d)), 'Asterisk 收到的不是 SIP 的要求（或是 ACK，不用回；通話的 INVITE 這些這個模擬還沒有做），丟掉');
       return { key: 'asterisk', silent: 'Asterisk 的 RTP 埠：沒有在通話中，收到的封包丟掉' };
     case 'vdaemon': return { key: 'vdaemon', ...vdaemonDtls(d, data, e) };
     case 'rsyslogd': return { key: 'rsyslogd', silent: 'rsyslogd 只收 syslog 訊息，從來不回（收到的內容當成一筆紀錄）' };
