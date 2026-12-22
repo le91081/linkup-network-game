@@ -496,7 +496,7 @@ export const fhrpMac = (v) => {
 export const answerMac = (e, ip) => e.aciMac || (e.iface.rt.ip !== ip && e.iface.vrrp && e.iface.vrrp.on && parseIp(e.iface.vrrp.vip || '') === ip ? fhrpMac(e.iface.vrrp) : e.iface.rt.mac);
 export const arpRows = (state, dev) => Object.entries((state.dyn && state.dyn.arp[dev.id]) || {})
   .filter(([, e]) => state.clock - e.t < arpTtl(dev))
-  .map(([ip, e]) => ({ ip: +ip, mac: e.mac, age: Math.floor(state.clock - e.t), left: Math.ceil(arpTtl(dev) - (state.clock - e.t)) }));
+  .map(([ip, e]) => ({ ip: +ip, mac: e.mac, age: Math.floor(state.clock - e.t), left: Math.ceil(arpTtl(dev) - (state.clock - e.t)), iface: e.i }));
 /**
  * 問了沒有人回答的位址（Linux 的主機）：開始問的 3 秒內是 INCOMPLETE（每秒再問一次），之後是 FAILED。
  * 回傳 [{ ip, state, iface }]

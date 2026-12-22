@@ -20851,13 +20851,14 @@ console.log('\n還沒做的 default 腳本（第 65 階段：ui/nmap-nse.js 的 
   for (const l of ['configure terminal', 'interface GigabitEthernet0/0/0', 'no shutdown', 'end']) sess.exec(l);
   settle(s41);
   const walk = (o) => snmpAsk(s41, 'adm', { op: 'walk', ip: IP('10.0.99.1'), ver: 'v2c', community: s41.devices.rt.mgmt.community, oids: [oidOf(o)], sets: [] }).lines;
-  const ipw = walk('ip');
-  ok(ipw.length === 10 && ipw[0] === 'IP-MIB::ipAdEntAddr.10.0.99.1 = IpAddress: 10.0.99.1' && ipw[3] === 'IP-MIB::ipAdEntIfIndex.203.0.113.2 = INTEGER: 1' && ipw[4] === 'IP-MIB::ipAdEntNetMask.10.0.99.1 = IpAddress: 255.255.255.0'
-    && ipw[6] === 'IP-MIB::ipAdEntBcastAddr.10.0.99.1 = INTEGER: 1' && ipw[9] === 'IP-MIB::ipAdEntReasmMaxSize.203.0.113.2 = INTEGER: 18024',
-    'snmpwalk ip：ipAddrTable 以位址為索引，一欄走完再下一欄；IOS 的 ipAdEntBcastAddr 是 1、ipAdEntReasmMaxSize 是 18024');
-  const m2 = walk('mib-2'), a = m2.findIndex((l) => /^IP-MIB::/.test(l));
-  ok(a > 0 && /^IF-MIB::ifOutErrors\.4 = /.test(m2[a - 1]) && /^UDP-MIB::udpLocalAddress\./.test(m2[a + 10]) && /^IF-MIB::ifName\.1 = /.test(m2[a + 14]),
-    '　snmpwalk mib-2：照 OID 排，ipAddrTable（4.20）在 ifTable 之後、udpTable（7.5）與 ifXTable 之前');
+  // ip 群組：ipForwarding、ipDefaultTTL、ipReasmTimeout（第 66 階段 (k13)）在 ipAddrTable 之前，ipNetToMediaTable 在後面
+  const ipw = walk('ip'), ad = ipw.slice(3, 13);
+  ok(ipw[0] === 'IP-MIB::ipForwarding.0 = INTEGER: forwarding(1)' && ad.length === 10 && ad[0] === 'IP-MIB::ipAdEntAddr.10.0.99.1 = IpAddress: 10.0.99.1' && ad[3] === 'IP-MIB::ipAdEntIfIndex.203.0.113.2 = INTEGER: 1' && ad[4] === 'IP-MIB::ipAdEntNetMask.10.0.99.1 = IpAddress: 255.255.255.0'
+    && ad[6] === 'IP-MIB::ipAdEntBcastAddr.10.0.99.1 = INTEGER: 1' && ad[9] === 'IP-MIB::ipAdEntReasmMaxSize.203.0.113.2 = INTEGER: 18024' && /^IP-MIB::ipNetToMediaIfIndex\./.test(ipw[13]),
+    'snmpwalk ip：ipAddrTable 以位址為索引，一欄走完再下一欄；IOS 的 ipAdEntBcastAddr 是 1、ipAdEntReasmMaxSize 是 18024（前面是 ipForwarding 等三個純量，後面是 ipNetToMediaTable）');
+  const m2 = walk('mib-2'), a = m2.findIndex((l) => /^IP-MIB::/.test(l)), u = m2.findIndex((l) => /^UDP-MIB::udpLocalAddress\./.test(l)), x = m2.findIndex((l) => /^IF-MIB::ifName\.1 = /.test(l));
+  ok(a > 0 && /^IF-MIB::ifOutErrors\.4 = /.test(m2[a - 1]) && /^IP-MIB::ipForwarding\.0 = /.test(m2[a]) && /^IP-MIB::ipNetToMediaType\./.test(m2[u - 1]) && a < u && u < x && /^UDP-MIB::udpLocalPort\./.test(m2[x - 1]),
+    '　snmpwalk mib-2：照 OID 排，ip 群組（4.1 – 4.22）在 ifTable 之後、udpTable（7.5）與 ifXTable 之前');
   // ── (j17e) snmp-netstat：TCP-MIB 的 tcpConnTable 與 UDP-MIB 的 udpTable ──
   srvReset();
   const rem = await import('../src/engine/remote.js');
@@ -21211,6 +21212,34 @@ console.log('\nSNMP 的虛擬介面（第 66 階段 (k12)：ifIndex 照各廠商
   const set2 = ask([['ifAdminStatus.33', 'i', '2']]);
   ok(set1.ok && v99.shut === true && v99.desc === 'users' && !set2.ok && /inconsistentValue/.test(set2.lines.join(' ')),
     'snmpset：ifAdminStatus.40 = 2 把 Vlan99 關掉、ifAlias.40 改它的 description；Null0（設備自己的）回 inconsistentValue');
+}
+// ── 第 66 階段 (k13)：IP-MIB 的 ipForwarding、ipDefaultTTL、ipReasmTimeout 與 ipNetToMediaTable（IOS / IOS XE） ──
+console.log('\nSNMP 的 IP-MIB 其他物件（第 66 階段 (k13)：ipForwarding、ipDefaultTTL、ipReasmTimeout、ipNetToMediaTable）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { mibRows, snmpAsk, oidOf } = await import('../src/engine/snmp.js');
+  const at = (id) => { const s = LEVELS.find((l) => l.id === id).setup(); recompute(s); return s; };
+  const val = (s, dev, oid) => (mibRows(s, s.devices[dev]).find((r) => r.oid === oid) || {}).val;
+  const s95 = at('l95'), R = mibRows(s95, s95.devices.hq), n2m = R.filter((r) => r.oid.startsWith('1.3.6.1.2.1.4.22.1.'));
+  ok(val(s95, 'hq', '1.3.6.1.2.1.4.1.0') === 'forwarding(1)' && val(s95, 'hq', '1.3.6.1.2.1.4.2.0') === '255' && val(s95, 'hq', '1.3.6.1.2.1.4.13.0') === '30',
+    'ISR 4331（有路由）：ipForwarding 是 forwarding(1)、ipDefaultTTL 255、ipReasmTimeout 30（Catalyst 9300 的 snmpwalk）');
+  ok(n2m.length === 16 && n2m[0].name === 'IP-MIB::ipNetToMediaIfIndex.1.203.0.113.1' && n2m[0].val === '1'
+    && val(s95, 'hq', '1.3.6.1.2.1.4.22.1.4.1.203.0.113.1') === 'dynamic(3)' && val(s95, 'hq', '1.3.6.1.2.1.4.22.1.4.1.203.0.113.2') === 'static(4)'
+    && val(s95, 'hq', '1.3.6.1.2.1.4.22.1.3.2.10.1.0.1') === '10.1.0.1' && /^[0-9a-f]{1,2}(:[0-9a-f]{1,2}){5}$/.test(val(s95, 'hq', '1.3.6.1.2.1.4.22.1.2.1.203.0.113.1'))
+    && !n2m.some((r) => /10\.255\.0\.1$/.test(r.oid)),
+  '　ipNetToMediaTable：索引是「ifIndex.位址」，學到的上游 203.0.113.1 是 dynamic(3)、自己介面的位址是 static(4)；Tunnel0 的位址不在（沒有 ARP）');
+  const s43 = at('l43');
+  ok(val(s43, 'core', '1.3.6.1.2.1.4.1.0') === 'notForwarding(2)' && val(s43, 'core', '1.3.6.1.2.1.4.22.1.1.1.10.0.50.2') === '1' && val(s43, 'core', '1.3.6.1.2.1.4.22.1.4.1.10.0.50.2') === 'static(4)',
+    '2960-CX（沒開路由）：ipForwarding 是 notForwarding(2)；管理介面 Vlan1 的位址在 ipNetToMediaTable（ifIndex 1、static）');
+  ok(val(at('l202'), 'l1', '1.3.6.1.2.1.4.2.0') === undefined && val(at('l20'), 'hq', '1.3.6.1.2.1.4.2.0') === undefined, 'NX-OS 與 FortiOS 沒有這些物件（實機的值沒有查到）');
+  // 主機的 snmpget / snmpset：名字認得；ipDefaultTTL 寫不進去
+  const sw = s43.devices.core, ip = sw.ifaces.find((i) => i.rt.ip != null).rt.ip;
+  Object.assign(sw.mgmt, { snmp: 'v2c', community: 'public', snmpRw: true }); recompute(s43);
+  const ask = (op, oids, sets = []) => snmpAsk(s43, 'nms', { op, ip, ver: 'v2c', community: 'public', oids: oids.map(oidOf), sets: sets.map(([o, t, v]) => [oidOf(o), t, v]) });
+  const g = ask('get', ['ipForwarding.0', 'ipDefaultTTL.0', 'IP-MIB::ipReasmTimeout.0']).lines, w = ask('walk', ['ipNetToMediaType']).lines, st = ask('set', [], [['ipDefaultTTL.0', 'i', '64']]);
+  ok(g.join(' | ') === 'IP-MIB::ipForwarding.0 = INTEGER: notForwarding(2) | IP-MIB::ipDefaultTTL.0 = INTEGER: 255 | IP-MIB::ipReasmTimeout.0 = INTEGER: 30'
+    && w.join(' | ') === 'IP-MIB::ipNetToMediaType.1.10.0.50.2 = INTEGER: static(4) | IP-MIB::ipNetToMediaType.1.10.0.50.30 = INTEGER: dynamic(3)' && !st.ok && st.lines[2] === 'Failed object: IP-MIB::ipDefaultTTL.0' && /notWritable/.test(st.lines[1]),
+  'snmpget ipForwarding.0 ipDefaultTTL.0 ipReasmTimeout.0、snmpwalk ipNetToMediaType（問過的網管伺服器 10.0.50.30 是 dynamic）；snmpset ipDefaultTTL.0 → notWritable');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

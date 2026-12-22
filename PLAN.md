@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k13) SNMP 的 IP-MIB 其他物件 | ⬜ | 做 (j17d) 時查到的（同一份 snmpwalk）：ip 群組除了 ipAddrTable 還有 ipForwarding（那台交換器是 2，沒開路由）、ipDefaultTTL（255）、ipReasmTimeout（30）與 ipRouteTable / ipNetToMediaTable 等；遊戲的代理只有 ipAddrTable，`snmpwalk ip` 只看得到這張表。照各廠商補上（值先查證） | 中等 |
 | (k14) Wikipedia 的網頁與反查 | ⬜ | 做 (j14) 時查到的：網際網路上加了 Wikimedia 新加坡 eqsin 的 103.102.166.224（ping 得到），但它現在 80 / 443 都沒有開（連線被拒），反查也查不到；真的是開著的網站（憑證、HTTP 的回應要再查證），反查應該是 text-lb.eqsin.wikimedia.org（還沒查證）。查證之後補上：80 / 443 開著（憑證與 HTTP 的回應照真的）、反查 | 小 |
 | (k15) `dig` 的輸出補齊 | ⬜ | 做 (j19) 在瀏覽器上試 `dig www.wikipedia.org` 時查到的（BIND 9.18 的 dig.c）：真的 dig 最後一行一定是 `;; MSG SIZE  rcvd: <位元組>`，遊戲沒有；flags 那一行寫 `ADDITIONAL: 1`（EDNS 的 OPT），但沒有印 `;; OPT PSEUDOSECTION:` 與 `; EDNS: version: 0, flags:; udp: …`；NXDOMAIN 沒有 AUTHORITY 的 SOA；`;; WHEN:` 的日期照 ctime 寫成 `Jan  5`，9.18 是 strftime 的 `%d`（`Jan 05`，要查證）。照 9.18 補齊（訊息大小照遊戲組的封包算） | 小 |
 | (k16) `nmcli device` 的排列順序 | ⬜ | 做 (j18) 時想到的（還要查證 nmcli 的 devices.c）：nmcli 的裝置清單好像是照狀態排（connected 在前面），網卡要不到位址的時候 `lo` 應該排在 `eth0` 前面；遊戲一律網卡在前、`lo` 最後。查證 nmcli 的原始碼之後照真的排（查到遊戲已經對了就只記下來） | 小 |
@@ -62,6 +61,10 @@
 | Cisco 的 sysObjectID | ❓ | 做 (k11) 時查到的：遊戲裡所有 Cisco 設備的 sysObjectID 都是 `enterprises.9.1`；真的每個機型不一樣（LibreNMS 收的：Catalyst 8300-1N1S 是 `9.1.2989`、Nexus 93180YC-FX3 是 `9.12.3.1.3.2193`、93240YC-FX2 是 `9.12.3.1.3.2010`），nmap 與網管軟體靠它認機型。建議：照 CISCO-PRODUCTS-MIB 給每個型號查證過的值 | 小 |
 | Catalyst 9800 的 sysDescr | ❓ | 做 (k11) 時查到的：C9800（無線控制器）的 CDP 版本跟 Catalyst 8300 原本一樣是一行的 `Cisco IOS XE Software, Version 17.09.05a`，SNMP 的 sysDescr 更只是型號代號 `c9800`（它不算 IOS 的設備，走一般主機那一條）；真的兩個都是 IOS XE 的四行（軟體名稱是 C9800 的映像）。建議：查實機的 sysDescr（LibreNMS 有 iosxe_c9800 的資料）再改 sysDescr 與 CDP | 小 |
 | NX-OS 與 FortiGate 的 ifName / ifDescr | ❓ | 做 (k12) 時查到的：Nexus 的實體埠在 ifName 也是 `Ethernet1/1`（跟 ifDescr 一樣；遊戲的 ifName 是 `Eth1/1`）；FortiGate 的是 `wan1`、`internal1` 這種介面名稱（遊戲用面板上的 `WAN1`、`1`）。建議：照實機改 | 小 |
+| SNMP 的路由表 | ❓ | 做 (k13) 時查到的：遊戲的代理沒有路由表。真的 IOS / IOS XE 有 RFC 1213 的 ipRouteTable（4.21）與 IP-FORWARD-MIB 的 inetCidrRouteTable（4.24.7；那台 9300 有 IPv6 的兩列），網管軟體（LibreNMS 的 route 模組）用後者。查到的資料只有沒開路由的 9300，欄位的值（ipRouteProto、ipRouteMetric1 等）要再找有開路由的實機 snmpwalk 查證。建議：查到再做 | 中等 |
+| NX-OS 與 FortiOS 的 IP-MIB | ❓ | 做 (k13) 時查到的：IOS 的 ipForwarding、ipDefaultTTL、ipReasmTimeout 與 ipNetToMediaTable 查證過了，NX-OS（Nexus 9000）與 FortiOS 的沒有查到實機的值（LibreNMS 的 FortiGate 60F 只有 ipNetToPhysAddress 一欄）。建議：查到實機的 snmpwalk 再做 | 小 |
+| IP-MIB 的計數器與新的表 | ❓ | 做 (k13) 時查到的：真的 IOS XE 的 ip 群組還有 ipInReceives、ipInDelivers、ipOutRequests 等計數器（4.3 – 4.19、4.23）、ipv4InterfaceTable（4.28，每個介面的 ipv4InterfaceReasmMaxSize 18024、EnableStatus、RetransmitTime 14400000）、ipSystemStatsTable（4.31）；遊戲的代理沒有。建議：計數器照遊戲裡經過設備的封包算，表照 9300 的 snmpwalk 補 | 中等 |
+| IOS 的 show ip arp | ❓ | 做 (k13) 時查到的：遊戲的 `show ip arp` 把 Loopback、Tunnel 的位址也列成 ARP 的項目，而且沒有最後的 Interface 欄；真的 IOS 只列跑 ARP 的介面（乙太網路、SVI、子介面）上的位址，每一列最後是介面名稱（`Internet  10.1.1.1  -  aabb.cc00.0100  ARPA   GigabitEthernet0/0`）。建議：照實機改 | 小 |
 | (k19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡

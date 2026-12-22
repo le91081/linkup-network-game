@@ -16,6 +16,7 @@ import { isIos } from './ios.js';
 import { sysDescrOf } from './disc.js';
 import { PLATFORM } from './files.js';
 import { tunOverhead } from './sim/gre.js';
+import { arpRows } from './sim/l2.js';
 
 export const POLL = 60; // 網管伺服器每 60 秒輪詢一次
 const HIST = 30;
@@ -331,6 +332,27 @@ export function mibRows(state, d) {
       add(`${IPA}.5.${ip}`, `IP-MIB::ipAdEntReasmMaxSize.${ip}`, 'INTEGER', String(reasm));
     }
   }
+  // IP-MIB 的 ip 群組的其他物件（第 66 階段 (k13)，照一台 Catalyst 9300、IOS XE 16.6.2 的 snmpwalk）：IOS / IOS XE 才有（NX-OS 與 FortiOS 的值沒有查到）。
+  // ipForwarding 沒開路由是 notForwarding(2)；ipDefaultTTL 255、ipReasmTimeout 30。ipRouteTable 不做（那台 9300 的是空的，有開路由的 IOS XE 列什麼沒有查到）
+  if (isIos(d) && !nx) {
+    const IP = '1.3.6.1.2.1.4', N2M = IP + '.22.1';
+    add(IP + '.1.0', 'IP-MIB::ipForwarding.0', 'INTEGER', d.routing ? 'forwarding(1)' : 'notForwarding(2)');
+    add(IP + '.2.0', 'IP-MIB::ipDefaultTTL.0', 'INTEGER', '255');
+    add(IP + '.13.0', 'IP-MIB::ipReasmTimeout.0', 'INTEGER', '30');
+    // ipNetToMediaTable：ARP 表，索引是「ifIndex.位址」；自己介面的位址也在（static(4)），學到的是 dynamic(3)（9300、2960-X 的 snmpwalk）。
+    // 只有跑 ARP 的介面（乙太網路、SVI、子介面）：Loopback、Tunnel、Dialer 沒有 ARP
+    const idxOf = new Map();
+    for (const e of IF) if ([6, 53, 135].includes(e.type)) for (const i of e.l3) idxOf.set(i.id, e.idx);
+    const n2m = (k, ip, mac, type) => {
+      const a = fmtIp(ip >>> 0), x = `${k}.${a}`;
+      add(`${N2M}.1.${x}`, `IP-MIB::ipNetToMediaIfIndex.${x}`, 'INTEGER', String(k));
+      add(`${N2M}.2.${x}`, `IP-MIB::ipNetToMediaPhysAddress.${x}`, 'STRING', hexMac(mac));
+      add(`${N2M}.3.${x}`, `IP-MIB::ipNetToMediaNetAddress.${x}`, 'IpAddress', a);
+      add(`${N2M}.4.${x}`, `IP-MIB::ipNetToMediaType.${x}`, 'INTEGER', type);
+    };
+    for (const i of d.ifaces) if (i.rt && i.rt.ip != null && idxOf.has(i.id)) n2m(idxOf.get(i.id), i.rt.ip, i.rt.mac, 'static(4)');
+    for (const r of arpRows(state, d)) if (idxOf.has(r.iface)) n2m(idxOf.get(r.iface), r.ip, r.mac, 'dynamic(3)');
+  }
   // TCP-MIB 的 tcpConnTable 與 UDP-MIB 的 udpTable（RFC 1213 的舊表，只有 IPv4）：IOS / IOS XE 才有（NX-OS 與 FortiOS 列什麼沒有查到）。
   // 照 Catalyst 9300（IOS XE 16.6.2）的 snmpwalk：tcpConnTable 沒有在聽的埠（listen），只有建立好的連線（遊戲裡是 vty 的 SSH / Telnet）；
   // udpTable 的本機位址是設備自己的位址、不是 0.0.0.0（那台只有一個位址；多個位址的時候用哪個沒有查到，遊戲用第一個有位址的介面）。
@@ -377,7 +399,9 @@ const NAMES = {
   ifIndex: IFT + '.1', ifDescr: IFT + '.2', ifType: IFT + '.3', ifMtu: IFT + '.4', ifSpeed: IFT + '.5', ifPhysAddress: IFT + '.6', ifAdminStatus: IFT + '.7', ifOperStatus: IFT + '.8',
   ifInOctets: IFT + '.10', ifInErrors: IFT + '.14', ifOutOctets: IFT + '.16', ifOutErrors: IFT + '.20',
   ifName: IFX + '.1', ifHCInOctets: IFX + '.6', ifHCOutOctets: IFX + '.10', ifHighSpeed: IFX + '.15', ifAlias: IFX + '.18',
-  ip: '1.3.6.1.2.1.4', ipAddrTable: '1.3.6.1.2.1.4.20', ipAddrEntry: '1.3.6.1.2.1.4.20.1', ipAdEntAddr: '1.3.6.1.2.1.4.20.1.1', ipAdEntIfIndex: '1.3.6.1.2.1.4.20.1.2',
+  ip: '1.3.6.1.2.1.4', ipForwarding: '1.3.6.1.2.1.4.1', ipDefaultTTL: '1.3.6.1.2.1.4.2', ipReasmTimeout: '1.3.6.1.2.1.4.13',
+  ipNetToMediaTable: '1.3.6.1.2.1.4.22', ipNetToMediaEntry: '1.3.6.1.2.1.4.22.1', ipNetToMediaIfIndex: '1.3.6.1.2.1.4.22.1.1', ipNetToMediaPhysAddress: '1.3.6.1.2.1.4.22.1.2',
+  ipNetToMediaNetAddress: '1.3.6.1.2.1.4.22.1.3', ipNetToMediaType: '1.3.6.1.2.1.4.22.1.4', ipAddrTable: '1.3.6.1.2.1.4.20', ipAddrEntry: '1.3.6.1.2.1.4.20.1', ipAdEntAddr: '1.3.6.1.2.1.4.20.1.1', ipAdEntIfIndex: '1.3.6.1.2.1.4.20.1.2',
   ipAdEntNetMask: '1.3.6.1.2.1.4.20.1.3', ipAdEntBcastAddr: '1.3.6.1.2.1.4.20.1.4', ipAdEntReasmMaxSize: '1.3.6.1.2.1.4.20.1.5',
   tcp: '1.3.6.1.2.1.6', tcpConnTable: '1.3.6.1.2.1.6.13', tcpConnEntry: '1.3.6.1.2.1.6.13.1', tcpConnState: '1.3.6.1.2.1.6.13.1.1', tcpConnLocalAddress: '1.3.6.1.2.1.6.13.1.2',
   tcpConnLocalPort: '1.3.6.1.2.1.6.13.1.3', tcpConnRemAddress: '1.3.6.1.2.1.6.13.1.4', tcpConnRemPort: '1.3.6.1.2.1.6.13.1.5',
@@ -394,11 +418,11 @@ export function oidOf(text) {
 const nameOf = (oid) => {
   let best = null;
   for (const [n, o] of Object.entries(NAMES)) if ((oid === o || oid.startsWith(o + '.')) && (!best || o.length > best[1].length)) best = [n, o];
-  if (!best || ['system', 'interfaces', 'ifTable', 'ifEntry', 'ifXTable', 'ifXEntry', 'mib-2', 'ip', 'ipAddrTable', 'ipAddrEntry', 'tcp', 'tcpConnTable', 'tcpConnEntry', 'udp', 'udpTable', 'udpEntry'].includes(best[0])) {
+  if (!best || ['system', 'interfaces', 'ifTable', 'ifEntry', 'ifXTable', 'ifXEntry', 'mib-2', 'ip', 'ipAddrTable', 'ipAddrEntry', 'ipNetToMediaTable', 'ipNetToMediaEntry', 'tcp', 'tcpConnTable', 'tcpConnEntry', 'udp', 'udpTable', 'udpEntry'].includes(best[0])) {
     for (const [root, name] of [['1.3.6.1.2.1', 'SNMPv2-SMI::mib-2'], ['1.3.6.1.4.1', 'SNMPv2-SMI::enterprises'], ['1', 'iso']]) if (oid === root || oid.startsWith(root + '.')) return name + oid.slice(root.length);
     return '.' + oid;
   }
-  return `${best[0].startsWith('sys') ? 'SNMPv2-MIB' : best[0].startsWith('ipAd') ? 'IP-MIB' : best[0].startsWith('tcp') ? 'TCP-MIB' : best[0].startsWith('udp') ? 'UDP-MIB' : 'IF-MIB'}::${best[0]}${oid.slice(best[1].length)}`;
+  return `${best[0].startsWith('sys') ? 'SNMPv2-MIB' : /^ip[A-Z]/.test(best[0]) ? 'IP-MIB' : best[0].startsWith('tcp') ? 'TCP-MIB' : best[0].startsWith('udp') ? 'UDP-MIB' : 'IF-MIB'}::${best[0]}${oid.slice(best[1].length)}`;
 };
 
 /**
