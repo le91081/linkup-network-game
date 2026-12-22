@@ -21,6 +21,16 @@ async function typeCmd(page, ...cmds) {
   for (const cmd of cmds) { await input.click(); await input.fill(cmd); await input.press('Enter'); }
 }
 const out = (page) => page.locator('#panel .term-out');
+const tick = (page, n) => page.evaluate((n) => window.linkup.tick(n), n);
+/** 一直讓模擬時間往前走，直到畫面上出現 re（每次 step 秒，最多 max 秒）；回傳走了幾秒 */
+async function tickUntil(page, re, step = 0.25, max = 120) {
+  let t = 0;
+  for (; t < max; t += step) {
+    if (await out(page).evaluate((e, s) => new RegExp(s).test(e.textContent), re.source)) return t;
+    await tick(page, step);
+  }
+  return t;
+}
 /** 終端機裡的每一行（clear 之後打的指令的輸出） */
 const lines = (page) => page.locator('#panel .term-out > *').evaluateAll((es) => es.map((e) => e.textContent));
 /** nmcli device 的 DEVICE 欄，照印出來的順序 */
@@ -49,8 +59,11 @@ test('nmcli device 的順序：有連線的在前（自己啟用的 > 外部的 
   await pick(page, 'pc-a', '終端機');
   await typeCmd(page, 'clear', 'nmcli d');
   expect(await devOrder(page)).toEqual(['lo', 'eth0']);
-  // 重新啟用（connecting）：有連線了，回到 lo 前面
-  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0', 'nmcli device status');
+  // 重新啟用（connecting）：有連線了，回到 lo 前面（connection up 會等 DHCP：Ctrl+C 不等）
+  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0');
+  await tick(page, 0.5);
+  await page.locator('#panel .term-input').press('Control+c');
+  await typeCmd(page, 'clear', 'nmcli device status');
   expect(await devOrder(page)).toEqual(['eth0', 'lo']);
   // GPU 伺服器：持有預設路由的 eth0 最前面，其他連著的照名稱，lo，最後是沒接線的照名稱
   await open(page, 'l193');
@@ -96,4 +109,52 @@ test('nmcli 的連線名稱照 netplan：netplan-eth0、Wi-Fi 是 netplan-wlan0-
   const w = await lines(page);
   expect(w.some((l) => /^netplan-wlan0-MyHome {2}[0-9a-f-]{36} {2}wifi {6}wlan0$/.test(l))).toBe(true);
   expect(w.some((l) => /^wlan0 {3}wifi {6}connected {15}netplan-wlan0-MyHome$/.test(l))).toBe(true);
+});
+
+test('nmcli connection up 等這一次啟用有結果才回來：DHCP 逾時 45 秒是錯誤與 Hint（4），Ctrl+C 是 130，拿到租約、沒接線、不是 root、找不到連線', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l26', false);
+  await pick(page, 'pc-a', '終端機');
+  // 要不到位址：等這一次的 DHCP 逾時（45 秒），等的時候什麼都不印
+  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0; echo "exit=$?"');
+  await tick(page, 44);
+  await expect(out(page)).not.toContainText('Error:');
+  await expect(out(page)).not.toContainText('exit=');
+  await tickUntil(page, /exit=/);
+  const ls = await lines(page);
+  expect(ls).toContain('Error: Connection activation failed: IP configuration could not be reserved (no available address, timeout, etc.)');
+  expect(ls.some((l) => /^Hint: use 'journalctl -xe NM_CONNECTION=[0-9a-f-]{36} \+ NM_DEVICE=eth0' to get more details\.$/.test(l))).toBe(true);
+  expect(ls).toContain('exit=4');
+  // Ctrl+C：nmcli 自己接住 SIGINT，bash 照樣做分號後面的
+  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0; echo "exit=$?"');
+  await tick(page, 3);
+  await page.locator('#panel .term-input').press('Control+c');
+  await expect(out(page)).toContainText('Error: nmcli terminated by signal Interrupt (2)');
+  await expect(out(page)).toContainText('exit=130');
+  // 修好 DHCP Relay：等的時候拿到租約就印成功
+  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0; echo "exit=$?"');
+  await tick(page, 2);
+  await page.evaluate(() => { const app = window.linkup; app.level.solve(app.state); app.changed(); });
+  expect(await tickUntil(page, /exit=/)).toBeLessThan(40);
+  await expect(out(page)).toContainText('Connection successfully activated (D-Bus active path: /org/freedesktop/NetworkManager/ActiveConnection/');
+  await expect(out(page)).toContainText('exit=0');
+  // DHCP 本來就拿得到：DORA 那一秒之後
+  await open(page, 'l04');
+  await pick(page, 'pc-1', '終端機');
+  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0; echo "exit=$?"');
+  const t = await tickUntil(page, /exit=0/, 0.1);
+  expect(t).toBeGreaterThan(0.9);
+  expect(t).toBeLessThan(1.6);
+  await typeCmd(page, 'clear', 'nmcli connection up netplan-eth0; echo "exit=$?"');
+  await expect(out(page)).toContainText('Error: Connection activation failed: Not authorized to control networking.');
+  await expect(out(page)).toContainText('exit=4');
+  await typeCmd(page, 'clear', 'sudo nmcli connection up nosuch; echo "exit=$?"');
+  await expect(out(page)).toContainText("Error: unknown connection 'nosuch'.");
+  await expect(out(page)).toContainText('exit=10');
+  // 沒有接線：馬上失敗，沒有 Hint
+  await page.evaluate(() => { const app = window.linkup; app.state.cables = app.state.cables.filter((c) => !(c.a.dev === 'pc-1' || c.b.dev === 'pc-1')); app.changed(); app.settleNow(); });
+  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0; echo "exit=$?"');
+  await expect(out(page)).toContainText('Error: Connection activation failed: No suitable device found for this connection (device eth0 not available because device has no carrier).');
+  await expect(out(page)).toContainText('exit=4');
+  await expect(out(page)).not.toContainText('Hint:');
 });

@@ -22,11 +22,11 @@ export const NM_FAIL = 0.015;
 /** failed 到下一次的 beginning transaction：policy: auto-activating 在 0.041 秒後，再 0.012 秒到 ip-config */
 export const NM_NEXT = 0.0534;
 /** 開始啟用（policy: auto-activating）到 beginning transaction */
-const NM_LEAD = 0.0123;
+export const NM_LEAD = 0.0123;
 /** DISCOVER 送出到拿到租約（OFFER、REQUEST、ACK） */
 export const NM_DORA = 1.01;
 /** IPv6 的設定好（RA、SLAAC 的 DAD）：從這次嘗試開始算（推的） */
-const NM_V6 = 1.6;
+export const NM_V6 = 1.6;
 const PERIOD = NM_DHCP_TIMEOUT + NM_FAIL + NM_NEXT;
 const CYCLE = (NM_TRIES - 1) * PERIOD + NM_DHCP_TIMEOUT + NM_FAIL + NM_RESET + NM_NEXT;
 

@@ -98,8 +98,12 @@ test('NetworkManager 要不到位址：nmcli 的狀態跟著時間（封鎖 30�
   await expect(L.filter({ hasText: /^lo {6}loopback {2}connected \(externally\) {2}lo$/ })).toHaveCount(1);
   await typeCmd(page, 'clear', 'nmcli connection show | cat');
   await expect(L.filter({ hasText: /^netplan-eth0 .* ethernet {2}--$/ })).toHaveCount(1);
-  // 馬上重試：重新啟用一次，這一輪的第 1 次
-  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0', 'nmcli device | cat');
+  // 馬上重試：重新啟用一次，這一輪的第 1 次（nmcli connection up 等到這一次有結果才回來：Ctrl+C 不等，啟用照樣在 NetworkManager 裡繼續）
+  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0');
+  await tick(page, 0.5);
+  await page.locator('#panel .term-input').press('Control+c');
+  await expect(out(page)).toContainText('Error: nmcli terminated by signal Interrupt (2)');
+  await typeCmd(page, 'nmcli device | cat');
   await expect(L.filter({ hasText: /^eth0 {4}ethernet {2}connecting \(getting IP configuration\) {2}netplan-eth0$/ })).toHaveCount(1);
   await expect(out(page)).toContainText('這是這一輪的第 1 次');
   // 設好 DHCP Relay：還要等下一個 DISCOVER

@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k18) `nmcli connection up` 等連好才回來 | ⬜ | 做 (j18) 時查到的：真的 `nmcli connection up` 會等到這一次啟用完成（預設 `--wait` 90 秒）才印 `Connection successfully activated`；DHCP 要不到的話逾時之後印 `Error: Connection activation failed: …` 的錯誤（確切的字與結束狀態要查證）。遊戲一律馬上印成功。先查證錯誤訊息與結束狀態，再照真的等（模擬時鐘），Ctrl+C 中斷 | 中等 |
 | vsftpd 的 P@SW 與 EPRT | ❓ | 做 (k5) 時查到的（vsftpd 3.0 的 postlogin.c）：`P@SW` 是 PASV 的別名（同一個分支，EPSV ALL 之後不在 550 的清單裡，回 `500 Unknown command.`）；EPRT 走 handle_eprt（不看 epsv_all，成功是 `200 EPRT command successful. Consider using EPSV.`）。nmap 的 vsftpd 模型兩個都回 `500 Unknown command.`。建議：照原始碼補上（EPRT 的檢查照 handle_eprt 查證） | 小 |
 | Postfix 一行太長 | ❓ | 做 (k6) 時查到的（Postfix 3.8.6 的 smtpd_chat.c 的 smtpd_chat_query_limit）：超過 line_length_limit 的一行不回錯誤、不算次數，前面的部分照一般的指令處理、後面的丟掉（記一筆 warning：request longer than）；遊戲的 Postfix 模型回 `500 5.5.0 Error: line too long`。建議：照原始碼改（smtp_get 的 SKIP 與 limit 的值再查證） | 小 |
 | SIP 的用戶端工具 | ❓ | 做 (k9) 時查到的：Asterisk 的 endpoint 與 REGISTER 做好了，但遊戲裡沒有會註冊或帶帳號密碼的用戶端：nmap 的 sip-enum-users（REGISTER 一個一個分機試）、sip-brute（REGISTER 猜密碼）、SIPVicious 的 svwar 都還沒有，l95 也沒有真的電話。建議：先做 nmap 的 sip-enum-users 與 sip-brute（照 sip.lua 與腳本的原始碼） | 中等 |
@@ -73,6 +72,9 @@
 | nmcli 的 lo | ❓ | 做 (k16)、(k17) 時讀 devices.c 查到的：NetworkManager 1.42 之後 `lo` 有一個外部的連線，`nmcli connection show` 也列得出來（`lo  <UUID>  loopback  lo`，排在 netplan-eth0 這些後面）；沒有指定介面的 `nmcli device show` 會列出所有的裝置（nmc_get_devices_sorted），NetworkManager 1.42 之後 `lo` 也在（GENERAL.TYPE loopback、GENERAL.STATE 100 (connected (externally))、IP4.ADDRESS[1] 127.0.0.1/8、IP6.ADDRESS[1] ::1/128 這些）；遊戲只列網卡，`nmcli device show lo` 也是 `Error: Device 'lo' not found.`，`nmcli connection show` 也沒有 lo。要不要補上 `lo`（欄位、值與 UUID 要查證）？ | 小 |
 | 沒連上的 Wi-Fi 網卡 | ❓ | 做 (k16) 時在瀏覽器看到的：筆電的 wlan0 沒有連上任何基地台時，遊戲的 `nmcli device` 印 `unavailable`；真的 NetworkManager 是 `disconnected`（30），只有關掉無線電（`nmcli radio wifi off`、rfkill）才是 `unavailable`。另外 Ubuntu 的 wpa_supplicant 支援 P2P 的網卡還會多一個 `p2p-dev-wlan0  wifi-p2p  disconnected  --`（跟驅動有關，要查證）。要不要照真的改？ | 小 |
 | 只剩數字的主機名稱 | ❓ | 做 (k16) 時在瀏覽器看到的：主機名稱是從設備的中文名字去掉非英數字得來的，12 台（l15 的訪客手機、l86 的 1201 / 1202 號房、l196 的備份伺服器、l219 的工程師 1 – 6）只剩下數字，提示字元變成 `user@1:~$`。要不要讓這種的改用設備的代號（bak1、eng1 這些）？ | 小 |
+| journal 的 NetworkManager 欄位 | ❓ | 做 (k18) 時查到的：logging.backend 是 journal 的時候，NetworkManager 的每一筆紀錄帶 NM_DEVICE、NM_CONNECTION 這些欄位（nmcli 啟用失敗的 Hint 就是叫你 `journalctl -xe NM_CONNECTION=<UUID> + NM_DEVICE=eth0`）；遊戲的 journal 沒有這些欄位，照 Hint 打會是 `-- No entries --`。要不要補上（欄位名稱與哪些訊息帶哪些欄位要查證 nm-logging.c）？ | 小 |
+| Wi-Fi 的 `nmcli connection up` | ❓ | 做 (k18) 時查到的：Wi-Fi 的連線找不到基地台、密碼錯的時候，真的 `nmcli connection up` 會等到失敗，原因是 `The Wi-Fi network could not be found`、`Secrets were required, but not provided` 這些（等多久、確切的字要查證）；遊戲的 Wi-Fi 網卡沒有連上的時候照舊馬上印成功。要不要照真的做？ | 小 |
+| nmcli 的 D-Bus active path 編號 | ❓ | 做 (k18) 時查到的：每一次啟用（開機、每一次自動重試、每一次 `nmcli connection up`）NetworkManager 都產生新的 ActiveConnection 物件，編號一直加（`/org/freedesktop/NetworkManager/ActiveConnection/7` 這種）；遊戲一律是 2 加上網卡的順序。要不要照啟用的次數算？ | 小 |
 | (k19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡

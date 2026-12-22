@@ -47,7 +47,7 @@ import { dmesgRun, dmesgFollow, kmsgOf, kmsgClear } from './term-dmesg.js';
 import { pagerKey, pagerPaint, pagerStart } from './term-pager.js';
 import { jrAdd, jrEvents } from '../engine/jrlog.js';
 import { bootsOf } from '../engine/journal.js';
-import { nmUp, nmView } from '../engine/netman.js';
+import { nmUp, nmView, nmCur, nmPhase, nmGrant, NM_LEAD, NM_DORA, NM_V6 } from '../engine/netman.js';
 import { bootIdOf, dmiOf, machineIdOf, uuidDashed } from '../engine/dmi.js';
 import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
@@ -1664,7 +1664,7 @@ export function buildTerminal(ctx, body) {
         if (r.ok && !args.includes('--dry-run')) { ctx.commit(false); print('（新的憑證已經放好，nginx 由 deploy hook 重新載入）', 'hint'); }
       } else print('用法：sudo certbot certificates | sudo certbot renew [--dry-run]', 'warn');
     } else if (c === 'nmcli') {
-      nmcli(args, sudo);
+      if ((await nmcli(args, sudo)) === 'aborted') return stop();
     } else if (c === 'iw') {
       iwCmd(app.state, dev, args, print);
     } else if (hasFc(dev) && fcHostCmd(app.state, dev, c, args, print)) {
@@ -1926,7 +1926,7 @@ export function buildTerminal(ctx, body) {
    * NetworkManager 的 nmcli：nmcli con mod 只改連線設定檔，nmcli con up 才套用到網卡（NM 的連線設定 = 網卡上的 i.nm，還沒套用的）
    * ipv4.addresses 沒寫 /長度 就是 /32（閘道會不在同一個網段）
    */
-  function nmcli(argv, su) {
+  async function nmcli(argv, su) {
     const maskLen = (m) => parseMask(m || '') ?? 0;
     /** NetworkManager 要不到位址的那段期間：現在在等第幾次、封鎖還要多久（engine/netman.js） */
     const nmTell = (i, nv) => {
@@ -1939,6 +1939,37 @@ export function buildTerminal(ctx, body) {
     const nics = d.ifaces.filter((i) => i.bind.t === 'port' || i.bind.t === 'wlan');
     // 有連線設定檔的網卡（沒有設 SSID 的 Wi-Fi 沒有）；打網卡名稱也認得（PLAN 定的：真的 nmcli 只認連線名稱、UUID）
     const cons = nics.filter((i) => nmConName(i));
+    /**
+     * 照模擬時鐘等 nmcli connection up 的這一次啟用（engine/netman.js 的時間表）：
+     * 拿到租約（本來就拿得到的也要 DHCP 的 DORA 那一秒）或 IPv6 設定好（ipv4.may-fail）是 ok；這一次的 DHCP 逾時是 fail；等的時候拔線是 carrier；Ctrl+C 是 aborted。
+     * 最多等 1 秒就再看一次（中間可能有人修好 DHCP、拔掉線）
+     */
+    const nmWait = async (i, t0) => {
+      const ck = d.id + '/' + i.id, onAbort = [{ t: 'Error: nmcli terminated by signal Interrupt (2)', c: 'bad stderr' }];
+      let n0 = null;
+      for (let k = 0; k < 1000; k++) {
+        const S = app.state, D = S.devices[d.id], I = D && D.ifaces.find((x) => x.id === i.id);
+        if (!I) return 'fail';
+        if (!I.rt.link) return 'carrier';
+        const now = S.clock || 0, r = nmCur(S, D, I);
+        let next;
+        if (!r) {
+          // 有位址了：照 DHCP 交易的時間（beginning transaction 之後 1 毫秒送 DISCOVER，再 DORA）才算連好
+          const done = t0 + NM_LEAD + 0.001 + NM_DORA;
+          if (now >= done - 1e-6) return I.rt.ip != null ? 'ok' : 'fail';
+          next = done;
+        } else {
+          const ph = nmPhase(r, now);
+          if (n0 == null) n0 = ph.n;
+          if (ph.kind === 'v6') return 'ok';
+          if (ph.kind !== 'try' || ph.n !== n0) return 'fail';
+          const grant = r.fix != null ? nmGrant(r, ck) : Infinity, v6 = r.v6at != null ? Math.max(ph.b + NM_V6, r.v6at) : Infinity;
+          next = Math.min(ph.f + 1e-4, grant + 1e-4, v6 + 1e-4);
+        }
+        if ((await sleepSim(Math.max(0.001, Math.min(1, next - now)), onAbort, 130)).aborted) return 'aborted';
+      }
+      return 'fail';
+    };
     const conOf = (name) => cons.find((i) => nmConName(i) === name || nmConUuid(d, i) === name) || cons.find((i) => i.label === name || i.id === name);
     // 真的 nmcli 找不到：connection show 是 `Error: <名稱> - no such connection profile.`，modify / up 是 get_connection 的 `Error: unknown connection '<名稱>'.`（結束狀態 10）
     const byIf = (name, i, show) => { if (i && nmConName(i) !== name && nmConUuid(d, i) !== name) print(`  ↳ ${i.id} 的連線叫 ${nmConName(i)}（netplan 產生的）：真的 nmcli 要打連線的名稱，打 ${name} 是 ${show ? `Error: ${name} - no such connection profile.` : `Error: unknown connection '${name}'.`}；模擬照樣認得`, 'hint'); };
@@ -2060,15 +2091,41 @@ export function buildTerminal(ctx, body) {
       return;
     }
     if (isObj(verb, 'up')) {
+      // NetworkManager 1.46 的 nmcli connection up（connections.c）：等到這一次啟用有結果才回來（預設 --wait 90 秒；預設的輸出不是 pretty，等的時候什麼都不印）。
+      // 錯誤印在 stderr；結束狀態：找不到連線 10、啟用失敗 4、Ctrl+C 130（nmcli 自己接住 SIGINT）
       const i = conOf(rest[0] || '');
-      if (!i) { print(`Error: unknown connection '${rest[0] || ''}'.`, 'bad'); return; }
-      if (!su) { print('Error: Connection activation failed: Insufficient privileges', 'bad'); print('  ↳ 前面加 sudo', 'hint'); return; }
+      if (!i) { print(`Error: unknown connection '${rest[0] || ''}'.`, 'bad stderr'); setCode(10); return; }
+      // polkit 的 network-control：不是 root 是 nm-active-connection.c 的 Not authorized to control networking.
+      if (!su) { print('Error: Connection activation failed: Not authorized to control networking.', 'bad stderr'); print('  ↳ 啟用連線要 root 權限：前面加 sudo', 'hint'); setCode(4); return; }
       const p = prof(i);
+      // DHCP（ipv4.method auto、ipv6.method auto）的連線要 carrier：沒有接線的網卡不能啟用（nm-device.c 的 check_connection_available），馬上失敗、沒有 Hint
+      if (p.method === 'auto' && i.bind.t !== 'wlan' && !i.rt.link) {
+        print(`Error: Connection activation failed: No suitable device found for this connection (device ${i.id} not available because device has no carrier).`, 'bad stderr');
+        print(`  ↳ ${i.id} 沒有接線（no carrier）：自動取得位址的連線要網卡接上線才能啟用`, 'hint');
+        byIf(rest[0], i);
+        setCode(4); return;
+      }
+      const t0 = st.clock || 0;
       if (p.method === 'auto') { if (i.mode === 'dhcp') nmUp(st, d, i); Object.assign(i, { mode: 'dhcp' }); }
       else { const [ip, len] = p.addresses.split('/'); Object.assign(i, { mode: 'static', ip, mask: fmtIp(maskOf(+len)), gateway: p.gateway || '', dns: p.dns || '' }); }
       ctx.commit(false);
+      if (p.method === 'auto' && i.bind.t !== 'wlan') {
+        const res = await nmWait(i, t0);
+        if (res === 'aborted') return 'aborted';
+        if (res !== 'ok') {
+          const I = app.state.devices[d.id].ifaces.find((x) => x.id === i.id) || i;
+          if (res === 'carrier') print('Error: Connection activation failed: Carrier/link changed', 'bad stderr');
+          else print('Error: Connection activation failed: IP configuration could not be reserved (no available address, timeout, etc.)', 'bad stderr');
+          print(`Hint: use 'journalctl -xe NM_CONNECTION=${nmConUuid(d, i)} + NM_DEVICE=${i.id}' to get more details.`, 'bad stderr');
+          if (res === 'carrier') print(`  ↳ 等的時候 ${i.id} 的線被拔掉了：這一次啟用失敗`, 'hint');
+          else print(`  ↳ 這一次 DHCP 等了 45 秒（ipv4.dhcp-timeout）還是沒拿到位址，IPv6 也沒有：這一次啟用失敗${I.rt && I.rt.note ? '（' + I.rt.note + '）' : ''}。遊戲的 journal 還沒有 NM_CONNECTION 這些欄位，用 journalctl -u NetworkManager 看`, 'hint');
+          byIf(rest[0], i);
+          setCode(4); return;
+        }
+      }
       print('Connection successfully activated (D-Bus active path: /org/freedesktop/NetworkManager/ActiveConnection/' + (2 + nics.indexOf(i)) + ')', 'ok');
       byIf(rest[0], i);
+      setCode(0);
       return;
     }
     print(`Error: argument '${verb}' not understood. Try passing --help instead.`, 'bad');
