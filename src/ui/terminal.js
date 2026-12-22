@@ -10,7 +10,7 @@ import { NEIGH_FAIL, SYN_GIVE_UP, connHangs, connStart, neighHangs, synScheduleO
 import { jobOf, jobStop } from './jobs.js';
 import { linkInfo, portSpeed } from '../engine/model.js';
 import { FEC_HOST, fecApplies, fecOper } from '../engine/fec.js';
-import { lookupRoute } from '../engine/sim.js';
+import { lookupRoute, ipv4llAddr } from '../engine/sim.js';
 import { redirectRows, redirectRoute, clearRedirects } from '../engine/redirect.js';
 import { pmtu4Rows, clearPmtu4 } from '../engine/pmtu4.js';
 import { cacheRows, cacheFlush, ptrName } from '../engine/dns.js';
@@ -1928,7 +1928,7 @@ export function buildTerminal(ctx, body) {
           (v6.dns || []).forEach((x, k) => kv(`IP6.DNS[${k + 1}]`, fmtIp6(x)));
           if (v6.dhcp && v6.dhcp.ok) { kv('DHCP6.OPTION[1]', `dhcp6_client_id = ${duidOf(i)}`); kv('DHCP6.OPTION[2]', `iaid = ${iaidOf(i)}`); }
         }
-        if (rt.src === 'apipa') print(`  ↳ ${i.id} 向 DHCP 要不到位址，只有自己編的 169.254.x.x（IPv4 link-local）${rt.note ? '：' + rt.note : ''}`, 'hint');
+        if (rt.src === 'apipa') print(`  ↳ ${i.id} 向 DHCP 要不到位址，只有 dhcpcd 的 IPv4LL 位址 169.254.x.x（NetworkManager 自己不會用）${rt.note ? '：' + rt.note : ''}`, 'hint');
         else if (up && rt.ip == null && rt.note) print(`  ↳ ${i.id} 沒有 IPv4 位址：${rt.note}`, 'hint');
         if (rt.held) print(`  ↳ ${i.id} 目前連不到 DHCP 伺服器，先繼續用還沒到期的租約`, 'hint');
       });
@@ -2490,7 +2490,7 @@ export function buildTerminal(ctx, body) {
       const i = L.iface;
       if (i && !doLink && fam2 !== 'link') {
         const rt = i.rt || {}, v6 = v6Of(i);
-        if (rt.src === 'apipa') notes.push(`${i.id} 的 169.254.x.x 是 IPv4 link-local 位址（Windows 叫 APIPA）：向 DHCP 要不到位址，自己編了一個。沒有閘道，只能和同網段裡同樣情況的主機互通${rt.note ? '（' + rt.note + '）' : ''}`);
+        if (rt.src === 'apipa') notes.push(`${i.id} 的 169.254.x.x 是 dhcpcd 的 IPv4LL 位址（RFC 3927，Windows 叫 APIPA）：向 DHCP 要不到位址，dhcpcd 自己挑了一個。沒有閘道，只能和同網段裡同樣情況的主機互通${rt.note ? '（' + rt.note + '）' : ''}`);
         else if (rt.link && rt.ip == null && !only6) notes.push(`${i.id} 沒有 IPv4 位址${rt.note ? '：' + rt.note : ''}`);
         if (rt.held) notes.push(`${i.id} 目前連不到 DHCP 伺服器，先繼續用還沒到期的租約（valid_lft 是剩下的秒數）`);
         if (v6 && v6.dhcp && !v6.dhcp.ok) notes.push(`${i.id} 的 DHCPv6 失敗：${v6.dhcp.why}`);
@@ -3123,7 +3123,7 @@ export function buildTerminal(ctx, body) {
     const B = () => ((st().dyn.dhcpcd ||= {})[dev.id] ||= {});
     // /run 是 tmpfs：重新開機之後沒有在跑的 dhcpcd，/run/dhcpcd 也不見了（/var/lib/dhcpcd 的 DUID 還在）
     const boot = bootOf(st(), dev.id);
-    if (B().boot !== boot) Object.assign(B(), { boot, run: false, d: {} });
+    if (B().boot !== boot) Object.assign(B(), { boot, run: false, d: {}, left: {} });
     const R = () => B().d, key = keyOf(o, r.ifs), manager = r.ifs.length !== 1;
     if (o.pidfile) { out(pidPath(key)); setCode(0); return; }
     if (o.test) { print('  ↳ 模擬沒有做 -T（測試模式：要一次位址、把變數交給 hook，不改網卡）', 'hint'); setCode(1); return; }
@@ -3137,7 +3137,7 @@ export function buildTerminal(ctx, body) {
     const dropLater = (pid) => { const L = jrEvents(st(), dev.id), now = st().clock || 0; for (let k = L.length - 1; k >= 0; k--) if (L[k].k === 'msg' && L[k].id === 'dhcpcd' && L[k].pid === pid && L[k].t > now) L.splice(k, 1); };
     /** 停掉某幾張網卡（stop_interface：removing interface；-k 再加上歸還租約、刪掉 dhcpcd 加的路由）。回傳還剩幾張 */
     const drop = (rec, names, release) => {
-      let t = (st().clock || 0) + 0.001;
+      let t = (st().clock || 0) + 0.001, llGone = false;
       const rel = [];
       for (const n of names) {
         J(rec.pid, `${n}: removing interface`, 6, t);
@@ -3149,11 +3149,13 @@ export function buildTerminal(ctx, body) {
           rel.push(n);
         }
         if (release && ll != null) { J(rec.pid, `${n}: deleting route to 169.254.0.0/16`, 6, t); if (!rec.nogw) J(rec.pid, `${n}: deleting default route`, 6, t); }
+        const lx = ifOf(n); if (ll != null || (lx && lx.rt && lx.rt.src === 'apipa')) llGone = true;
         t += 0.001;
         rec.ifs = rec.ifs.filter((x) => x !== n);
         delete rec.lease[n]; delete rec.ll[n];
       }
       if (rel.length) { dhcpRelease(st(), dev.id, rel); ctx.commit(false); dev = st().devices[dev.id] || dev; }
+      else if (llGone) { ctx.commit(false); dev = st().devices[dev.id] || dev; } // IPv4LL 的位址跟著 dhcpcd 拿掉
       return rec.ifs.length;
     };
     const exitRec = (k, rec, t) => { J(rec.pid, 'dhcpcd exited', 6, t ?? (st().clock || 0) + 0.004); delete R()[k]; };
@@ -3259,7 +3261,7 @@ export function buildTerminal(ctx, body) {
       const v = go4.some((x) => x.id === i.id) ? v4Of(i) : null;
       return {
         id: nameOf(i), mac: i.rt.mac, link: !!(i.rt.link && i.rt.active), duid: B().duid,
-        v4: go4.some((x) => x.id === i.id) ? (v ? { ok: true, ...v, had: had.get(i.id) } : { ok: false, ll: i.rt.src === 'apipa' ? i.rt.ip : null }) : null,
+        v4: go4.some((x) => x.id === i.id) ? (v ? { ok: true, ...v, had: had.get(i.id) } : { ok: false, ll: i.rt.link && i.rt.active && i.mode === 'dhcp' ? ipv4llAddr(dev, i) : null }) : null,
         v6: o.v4only ? null : v6Facts(i, DHCP6_PREF, DHCP6_VALID),
       };
     });
@@ -3291,7 +3293,12 @@ export function buildTerminal(ctx, body) {
     const rest = plan.ev.filter((e) => e.t > when.at);
     const finish = (lines, code) => { lines.forEach(([m, p], k) => { J(mpid, m, p, tEnd + 0.001 * (k + 1)); if (!(o.quiet && p >= 6)) say(m, p); }); setCode(code); };
     if (when.why === 'timeout' && !manager) { finish([['timed out', 3], ['dhcpcd exited', 6]], 1); return; }
-    if (when.why === 'ip' && o.oneshot) { finish([['exiting due to oneshot', 6], ['dhcpcd exited', 6]], 0); return; }
+    if (when.why === 'ip' && o.oneshot) {
+      const ll1 = o.noll ? [] : facts.filter((f) => f.v4 && f.v4.ll != null && plan.ev.some((e) => e.t <= when.at && e.m === `${f.id}: using IPv4LL address ${fmtIp(f.v4.ll)}`));
+      if (ll1.length) { for (const f of ll1) (B().left ||= {})[f.id] = true; ctx.commit(false); dev = st().devices[dev.id] || dev; }
+      finish([['exiting due to oneshot', 6], ['dhcpcd exited', 6]], 0);
+      return;
+    }
     if (when.why === 'timeout') finish([['timed out', 3]], 0);
     else if (when.why === 'carrier') finish([['no interfaces have a carrier', 4]], 0);
     else setCode(0);
@@ -3299,7 +3306,14 @@ export function buildTerminal(ctx, body) {
     for (const e of rest) J(e.mgr ? mpid : pid, e.m, e.p, t0 + e.t);
     const lease = {}, ll = {};
     for (const f of facts) { if (f.v4 && f.v4.ok) lease[f.id] = { ip: f.v4.ip, bits: f.v4.bits, gw: f.v4.gw, dns: f.v4.dns, srv: f.v4.srv, len: f.v4.len, reason: 'BOUND' }; else if (f.v4 && f.v4.ll != null && !o.noll) ll[f.id] = f.v4.ll; }
-    R()[key] = { pid: mpid, ifs: facts.map((f) => f.id), since: t0, lease, ll, nogw: !!o.nogw, v6dhcp: facts.some((f) => f.v6 && f.v6.dhcp && f.v6.dhcp.stateful && f.v6.dhcp.ok) };
+    const llAt = {};
+    for (const f of facts) {
+      const e = !o.noll && f.v4 && f.v4.ll != null && plan.ev.find((x) => x.m === `${f.id}: using IPv4LL address ${fmtIp(f.v4.ll)}`);
+      if (e) llAt[f.id] = t0 + e.t;
+    }
+    R()[key] = { pid: mpid, ifs: facts.map((f) => f.id), since: t0, lease, ll, llAt, ll4: !o.noll && !o.v6only, nogw: !!o.nogw, v6dhcp: facts.some((f) => f.v6 && f.v6.dhcp && f.v6.dhcp.stateful && f.v6.dhcp.ok) };
+    for (const f of facts) if (B().left) delete B().left[f.id];
+    if (Object.keys(ll).length) { ctx.commit(false); dev = st().devices[dev.id] || dev; }
     if (when.why === 'ip' && !o.quiet && !o.bg && !app.dhcpcdTold) { app.dhcpcdTold = true; print('  ↳ 拿到第一個能用的位址就回到提示字元了：dhcpcd 留在背景，之後的訊息在 journalctl -t dhcpcd 看得到（停掉：sudo dhcpcd -x）', 'hint'); }
   }
 

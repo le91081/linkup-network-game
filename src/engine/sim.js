@@ -72,6 +72,24 @@ export { dirKeyOf, linkCap, linkUtil, throughput } from './sim/bandwidth.js';
 // 關卡一開始的狀態當作已經運作很久（全部收斂完成），之後的變動才需要等待。
 
 /** 讓模擬時間前進 secs 秒，再重新計算網路的狀態 */
+/** dhcpcd 的 IPv4LL 挑的位址（169.254.1.0 – 169.254.254.255，RFC 3927 前後各 256 個保留；同一張網卡每次挑一樣的） */
+export const ipv4llAddr = (d, i) => { const h = hash(d.id + i.id); return parseIp(`169.254.${(h % 254) + 1}.${((h >>> 8) % 254) + 1}`); };
+/**
+ * 這張網卡從什麼時候開始用 dhcpcd 的 IPv4LL 位址（null：沒有）。ui/terminal.js 記在 state.dyn.dhcpcd[設備]，重新開機之後就沒有了：
+ * 還在背景跑的 dhcpcd（沒有 -L）照它印 using IPv4LL address 的時間；之後 DHCP 又要不到（包括租約過期）馬上用；-1 用過就結束的位址留在網卡上
+ */
+const ipv4llFrom = (state, d, i) => {
+  const B = state.dyn.dhcpcd && state.dyn.dhcpcd[d.id];
+  if (!B || B.boot !== (((state.dyn.clk || {})[d.id] || {}).boot ?? null)) return null;
+  let at = B.left && B.left[i.id] ? 0 : null;
+  for (const r of Object.values(B.d || {})) {
+    if (!r || !(r.ifs || []).includes(i.id)) continue;
+    const t = r.llAt && r.llAt[i.id] != null ? r.llAt[i.id] : (r.ll4 ?? (r.ll && r.ll[i.id] != null)) ? 0 : null;
+    if (t != null && (at == null || t < at)) at = t;
+  }
+  return at;
+};
+
 export function advance(state, secs) {
   state.clock = (state.clock || 0) + Math.max(0, secs);
   return recompute(state);
@@ -322,8 +340,12 @@ function computePass(state, auth) {
       }
       delete state.dyn.lease[ck];
       if (d.kind !== 'host' || CATALOG[d.model].phone) continue;
-      const h = hash(d.id + i.id);
-      Object.assign(i.rt, { ip: parseIp(`169.254.${(h % 254) + 1}.${((h >>> 8) % 254) + 1}`), bits: 16, src: 'apipa' });
+      // Ubuntu 24.04 的 NetworkManager 1.46：ipv4.link-local 預設是 default，沒有全域設定就當 auto，auto 只有 ipv4.method 是 link-local
+      // 才打開（nm-device.c 的 _prop_get_ipv4_link_local）—— DHCP 要不到就沒有 IPv4 位址。手動跑的 dhcpcd（預設有 IPv4LL）還在的話才有 169.254
+      const llAt = ipv4llFrom(state, d, i);
+      if (llAt == null) continue;
+      if (llAt > now) { state.rt.pending.push({ at: llAt, dev: d.id, kind: 'ipv4ll', text: `${d.name}：dhcpcd 正在探測 ${i.id} 的 IPv4LL 位址` }); continue; }
+      Object.assign(i.rt, { ip: ipv4llAddr(d, i), bits: 16, src: 'apipa' });
       again = true;
     }
   }

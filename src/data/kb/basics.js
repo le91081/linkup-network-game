@@ -57,15 +57,15 @@ export const BASICS = [
     sum: '10.0.0.0/8、172.16.0.0/12、192.168.0.0/16 只能在內部使用，網際網路上不會轉送，出去之前要 NAT 成公用位址。',
     body: [
       '公用位址全世界唯一，由 ISP 分配；私有位址每間公司、每個家庭都可以重複使用。內部的設備上網時，出口的路由器或防火牆用 NAT 把來源換成公用位址。',
-      '另外幾個特別的範圍：127.0.0.0/8 是本機迴路、169.254.0.0/16 是 DHCP 失敗時的自動位址（APIPA）、100.64.0.0/10 是電信業者的 CGNAT。',
+      '另外幾個特別的範圍：127.0.0.0/8 是本機迴路、169.254.0.0/16 是 IPv4 link-local（Windows 在 DHCP 失敗時自己編的 APIPA 位址）、100.64.0.0/10 是電信業者的 CGNAT。',
     ],
     pit: ['少了 NAT：私有位址的封包送到 ISP 就被丟掉，追蹤會寫「私有 IP，ISP 直接丟棄」。'],
     see: ['nat', 'apipa', 'ip-address'],
   },
   {
     id: 'apipa', t: 'APIPA', en: 'Automatic Private IP Addressing', cat: 'basics', keys: ['APIPA', '169.254'],
-    sum: '電腦用 DHCP 要不到位址時，自己挑一個 169.254.x.x：只能和同一條線上同樣失敗的設備溝通，代表 DHCP 出了問題。',
-    body: ['看到 169.254 開頭的位址，就往回查 DHCP：伺服器有沒有開、位址池是不是用完了、中間的 VLAN 或 Trunk 對不對、跨網段有沒有 DHCP Relay。'],
+    sum: 'Windows 與 macOS 用 DHCP 要不到位址時，自己挑一個 169.254.x.x：只能和同一條線上同樣失敗的設備溝通，代表 DHCP 出了問題。Ubuntu 的 NetworkManager 預設不會，要不到就是沒有 IPv4 位址。',
+    body: ['看到 169.254 開頭的位址（Ubuntu 上是 ip addr 沒有 inet 那一行），就往回查 DHCP：伺服器有沒有開、位址池是不是用完了、中間的 VLAN 或 Trunk 對不對、跨網段有沒有 DHCP Relay。'],
     see: ['dhcp', 'dhcp-relay'],
   },
   {

@@ -1,5 +1,5 @@
 // 第 64 階段：模擬更接近真的設備。主機的 ping（一直送到 Ctrl+C）與 SNMP 工具、改網卡的 MAC、
-// 家目錄的子目錄（cd、scp -r、sftp / ftp 的目錄指令）、MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP、主機的 tcpdump、ss、lsof 與 nmap。兩種螢幕大小都跑
+// 家目錄的子目錄（cd、scp -r、sftp / ftp 的目錄指令）、MAC 位址表決定訊框送到哪裡、FHRP 的驗證、傳統的 PVST+（listening / learning / max age）與擷取到的 BPDU、IPv6 的鄰居快取與擷取得到的 IPv6 封包、ICMP / ICMPv6 的錯誤訊息（真的封包）與 IOS / FortiGate 的 IPv6 ping、IPv6 的 MTU（Packet Too Big、來源分段、路徑 MTU）、traceroute（真的探測封包、Time Exceeded、Port Unreachable、路由迴圈）、ACL 的埠條件、IPv6 的業者骨幹、主機的 tracepath 與 mtr、TCP 的 RST / FIN / SYN 重送、主機的 scp / sftp / tftp、Null0 與 NX-OS 的 ICMP unreachable、主機的 ftp 與設備的 copy ftp://、FortiGate 的 SCP、主機的 tcpdump、ss、lsof 與 nmap，沒有 DHCP 時的 169.254。兩種螢幕大小都跑
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
 async function open(page, id, solve = true) {
@@ -3786,4 +3786,40 @@ test('nmap 7.94：一般帳號是 connect() 掃描（conn-refused）；sudo -sV 
   await typeCmd(page, 'echo $?');
   await expect(page.locator('#panel .term-out > *').filter({ hasText: /^130$/ })).toHaveCount(1);
   expect(await scan(page, '#panel', 'nmap')).toEqual([]);
+});
+
+test('沒有 DHCP 時的 169.254：Ubuntu 的 NetworkManager 要不到位址就沒有 IPv4 位址（場景寫「要不到 IP」）；手動跑的 dhcpcd 照樣用 IPv4LL，-k 停掉就拿掉', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l26', false);
+  await page.evaluate(() => { window.linkup.paused = true; });
+  // 還沒設定 DHCP Relay：場景上的電腦是琥珀色的「要不到 IP」，不是 169.254
+  await expect(page.locator('.dev-label[data-dev="pc-a"]')).toHaveAttribute('data-s', 'warn');
+  await expect(page.locator('.dev-label[data-dev="pc-a"] .sub')).toHaveText('要不到 IP（DHCP 沒有回應）');
+  await pick(page, 'pc-a', '終端機');
+  await typeCmd(page, 'ip addr show eth0');
+  await expect(out(page)).toContainText('link/ether');
+  await expect(out(page)).not.toContainText('inet 169.254.');
+  await expect(out(page)).toContainText('eth0 沒有 IPv4 位址：DHCP 沒有回應');
+  await typeCmd(page, 'clear', 'nmcli device show eth0');
+  await expect(out(page)).toContainText('70 (connecting (getting IP configuration))');
+  await expect(out(page)).not.toContainText('IP4.ADDRESS[1]');
+  // 手動跑 dhcpcd：DISCOVER 沒有回應，5 秒後開始 IPv4LL，ARP 探測過才用
+  await typeCmd(page, 'clear', 'sudo dhcpcd -4 eth0');
+  await tickUntil(page, 'probing for an IPv4LL address', 60);
+  await expect(out(page)).not.toContainText('using IPv4LL address');
+  await tickUntil(page, 'dhcpcd 留在背景', 60);
+  await expect(out(page)).toContainText(/eth0: using IPv4LL address 169\.254\.\d+\.\d+/);
+  await expect(out(page)).toContainText('eth0: adding route to 169.254.0.0/16');
+  const ll = await out(page).evaluate((e) => e.textContent.match(/using IPv4LL address (169\.254\.\d+\.\d+)/)[1]);
+  await typeCmd(page, 'clear', 'ip -4 -br addr show eth0');
+  await expect(out(page)).toContainText(`${ll}/16`);
+  await expect(page.locator('.dev-label[data-dev="pc-a"] .sub')).toHaveText(ll);
+  await expect(page.locator('.dev-label[data-dev="pc-a"]')).toHaveAttribute('data-s', 'warn');
+  // 停掉（-k 歸還、刪掉 dhcpcd 加的路由）：169.254 跟著拿掉，又回到沒有 IPv4 位址
+  await typeCmd(page, 'clear', 'sudo dhcpcd -4 -k eth0'); // 跑的是 -4：pidfile 是 eth0-4.pid
+  for (let k = 0; k < 4; k++) await tick(page, 0.25);
+  await typeCmd(page, 'clear', 'ip -4 -br addr show eth0');
+  await expect(out(page)).not.toContainText(ll);
+  await expect(page.locator('.dev-label[data-dev="pc-a"] .sub')).toHaveText('要不到 IP（DHCP 沒有回應）');
+  await scan(page);
 });

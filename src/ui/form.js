@@ -89,7 +89,7 @@ export function ifaceNote(ctx, i) {
       return note('ok', `已套用 ${fmtIp(rt.ip)}/${rt.bits}`);
     }
     if (rt.ip == null) return note('warn', rt.note || '尚未取得 IP 位址');
-    const src = { dhcp: 'DHCP', pppoe: 'PPPoE', apipa: 'APIPA（找不到 DHCP 伺服器）' }[rt.src];
+    const src = { dhcp: 'DHCP', pppoe: 'PPPoE', apipa: 'IPv4 link-local（dhcpcd 的 IPv4LL，找不到 DHCP 伺服器）' }[rt.src];
     return [h('div', { class: 'kv ' + (rt.src === 'apipa' ? 'warn' : 'ok') },
       kv('IP 位址', `${fmtIp(rt.ip)} / ${rt.bits}`), kv('子網路遮罩', fmtMask(rt.bits)),
       kv('預設閘道', rt.gw != null ? fmtIp(rt.gw) : '—'), kv('DNS', rt.dns.length ? rt.dns.map(fmtIp).join(', ') : '—'),

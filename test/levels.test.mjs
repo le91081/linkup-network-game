@@ -573,10 +573,10 @@ console.log('\nCLI 設定指令');
   advance(s, 600);
   say(pc.rt.ip === ip0 && !!pc.rt.held && transact(s, 'pc-1', { proto: 'icmp', dst: parseIp('192.168.1.10') }).ok, 'DHCP 伺服器關機後，電腦沿用還沒到期的租約，區域網路內照樣能通');
   advance(s, 3001);
-  say(pc.rt.src === 'apipa', '租約到期還是續不到約：電腦失去位址，退回 APIPA');
+  say(pc.rt.ip == null && pc.rt.src !== 'apipa', '租約到期還是續不到約：電腦失去位址（Ubuntu 的 NetworkManager 不會退回 169.254）');
   s.down = {};
   recomputeNow(s);
-  say(s.rt.booting.rt === 180 && pc.rt.src === 'apipa' && pendingOf(s).some((p) => p.kind === 'boot'), '路由器按下電源後要 180 秒才開完機，這段時間還是要不到位址');
+  say(s.rt.booting.rt === 180 && pc.rt.ip == null && pendingOf(s).some((p) => p.kind === 'boot'), '路由器按下電源後要 180 秒才開完機，這段時間還是要不到位址');
   advance(s, 180);
   say(pc.rt.src === 'dhcp' && pc.rt.ip === ip0, '伺服器開完機之後重新要到位址');
   // 過了一半的時間會自動續約
@@ -1845,7 +1845,7 @@ console.log('\n無線控制器與無線環境：CAPWAP、option 43、Local / Fle
   advance(s, 26); recomputeNow(s);
   ok(rec().joined && rec().how === 'DHCP option 43' && s.devices.ap1.rt.rrm && s.devices.ap1.rt.rrm.ch24 !== s.devices.ap2.rt.rrm.ch24, '大約 25 秒後加入控制器；RRM 把兩台 AP 分在不同的 2.4 GHz 頻道');
   const nb = () => s.devices.nb1.ifaces.find((i) => i.bind.t === 'wlan').rt;
-  ok(nb().assoc && nb().assoc.via === 'wlc' && nb().src === 'apipa' && /DHCP 沒有回應/.test(nb().note), 'Local 模式：筆電連上了（掛在 WLC 上），但控制器的 Trunk 不允許 VLAN 30，DHCP 沒有回應、退回 169.254 的 APIPA');
+  ok(nb().assoc && nb().assoc.via === 'wlc' && nb().ip == null && /DHCP 沒有回應/.test(nb().note), 'Local 模式：筆電連上了（掛在 WLC 上），但控制器的 Trunk 不允許 VLAN 30，DHCP 沒有回應、沒有 IPv4 位址');
   run(s, 'sw', 'configure terminal', 'interface gi0/10', 'switchport trunk allowed vlan 10,30', 'end');
   recompute(s);
   const mac = nb().mac.replace(/:/g, '');
@@ -20065,6 +20065,48 @@ console.log('\nnmap --stats-every 之後的階段（ui/term-nmap.js、nmap-sv.js
   ok(yy.length === 3 && yy.map(({ i }) => /About (\d+\.\d\d)% done/.exec(y.out[i + 1])?.[1]).join() === '12.50,50.00,87.50'
     && yy.every(({ i }) => y.out[i + 1].startsWith('System DNS resolution of 8 hosts. Timing: ')),
   '--system-dns：一台一台問，問之前看（第幾台 ÷ 8：12.50、50.00、87.50）；還在主機探索裡，所以是 undergoing ARP Ping Scan');
+}
+console.log('\n沒有 DHCP 時的 169.254（engine/sim.js：Ubuntu 24.04 的 NetworkManager 1.46 預設不用 IPv4 link-local；只有手動跑的 dhcpcd 會）');
+{
+  const { ipv4llAddr } = await import('../src/engine/sim.js');
+  const { bootOf } = await import('../src/engine/procs.js');
+  const { noRouteReason } = await import('../src/engine/sim/forward.js');
+  const { sameNet } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const L = LEVELS.find((l) => l.id === 'l36'), s = L.setup(); L.solve(s); settle(s);
+  // 路由器（DHCP 伺服器）關機、手上的租約都清掉：兩台電腦都要不到位址
+  s.leases = {}; s.dyn.hold = {}; s.dyn.lease = {}; s.down = { rt: true };
+  recomputeNow(s);
+  const P1 = s.devices['pc-1'], P2 = s.devices['pc-2'], e1 = () => P1.ifaces[0].rt, e2 = () => P2.ifaces[0].rt;
+  ok(e1().link && e1().ip == null && e1().src !== 'apipa' && /DHCP/.test(e1().note || '') && e2().ip == null,
+    'DHCP 要不到：網卡上沒有 IPv4 位址（不像 Windows 自己編 169.254），原因照樣記著');
+  const r0 = transact(s, 'pc-1', { proto: 'icmp', dst: parseIp('192.168.1.1') });
+  ok(!r0.ok && /向 DHCP 要不到 IP 位址（.+）/.test(noRouteReason(s, P1, parseIp('192.168.1.1'))), '送不出去的原因：向 DHCP 要不到 IP 位址（還有為什麼）');
+  // 手動跑 dhcpcd：照它印 using IPv4LL address 的時間才把位址放上去（ui/terminal.js 寫的紀錄）
+  const rec = (dev, at) => ({ boot: bootOf(s, dev.id), run: true, d: { eth0: { pid: 900, ifs: [dev.ifaces[0].id], since: s.clock, lease: {}, ll: { [dev.ifaces[0].id]: ipv4llAddr(dev, dev.ifaces[0]) }, llAt: { [dev.ifaces[0].id]: at }, ll4: true, nogw: false } } });
+  s.dyn.dhcpcd = { 'pc-1': rec(P1, s.clock + 9.5), 'pc-2': rec(P2, s.clock + 9.5) };
+  recomputeNow(s);
+  ok(e1().ip == null && pendingOf(s).some((p) => p.kind === 'ipv4ll' && p.dev === 'pc-1' && Math.abs(p.at - s.clock - 9.5) < 1e-9), 'dhcpcd 還在探測（RFC 5227）：位址還沒放上去，排在等待的清單裡');
+  advance(s, 9.5);
+  const ll = ipv4llAddr(P1, P1.ifaces[0]);
+  ok(e1().src === 'apipa' && e1().ip === ll && e1().bits === 16 && (ll >>> 16) === 0xa9fe && ((ll >>> 8) & 255) >= 1 && ((ll >>> 8) & 255) <= 254 && e1().gw == null,
+    '時間到了：169.254.1.0 – 169.254.254.255 裡的一個 /16，沒有閘道');
+  ok(transact(s, 'pc-1', { proto: 'icmp', dst: e2().ip }).ok && !transact(s, 'pc-1', { proto: 'icmp', dst: parseIp('8.8.8.8') }).ok, '兩台都用 IPv4LL：彼此通得了，出不了這個網段');
+  // dhcpcd -k / -x：紀錄拿掉，位址跟著不見
+  delete s.dyn.dhcpcd['pc-2'];
+  recomputeNow(s);
+  ok(e2().ip == null && e1().src === 'apipa', 'pc-2 的 dhcpcd 停掉：IPv4LL 的位址跟著拿掉；pc-1 的還在');
+  // -1：結束之後位址留著；重新開機（開機的編號換了）就沒有了
+  s.dyn.dhcpcd['pc-2'] = { boot: bootOf(s, 'pc-2'), run: false, d: {}, left: { [P2.ifaces[0].id]: true } };
+  recomputeNow(s);
+  ok(e2().src === 'apipa' && e2().ip === ipv4llAddr(P2, P2.ifaces[0]), 'dhcpcd -1 用了 IPv4LL 就結束：位址留在網卡上');
+  s.dyn.dhcpcd['pc-2'].boot = 'old';
+  recomputeNow(s);
+  ok(e2().ip == null, '重新開機之後：/run 的紀錄沒了，網卡上也沒有 169.254');
+  // 背景的 dhcpcd 一直在：之後 DHCP 又要得到就用 DHCP 的位址
+  s.down = {};
+  settle(s);
+  ok(e1().src === 'dhcp' && sameNet(e1().ip, parseIp('192.168.1.0'), 24), 'DHCP 伺服器回來了：dhcpcd 照樣在背景，位址換成 DHCP 給的');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

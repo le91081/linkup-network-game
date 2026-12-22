@@ -559,6 +559,9 @@ export function refreshDevice(g, dev, led, off) {
     } else if (i) {
       if (i.rt.src === 'apipa') { c = PALETTE.amber; e = 1.0; }
       else { c = u.screen ? 0x3f7df0 : PALETTE.green; e = u.screen ? 1.1 : 1.8; }
+    } else if (dev.kind === 'host' && dev.ifaces.some((x) => x.mode === 'dhcp' && x.rt && x.rt.link && x.rt.ip == null && x.rt.note)) {
+      // DHCP 要不到位址（沒有 IPv4 位址）：跟只有 169.254 的時候一樣是琥珀色
+      c = PALETTE.amber; e = 1.0;
     }
     if (lamp.material.userData.c !== c) {
       lamp.material = glow(c, e);

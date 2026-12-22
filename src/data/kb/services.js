@@ -4,7 +4,7 @@ export const SERVICES = [
     id: 'dhcp', t: 'DHCP', en: 'Dynamic Host Configuration Protocol', cat: 'services', keys: ['DHCP 伺服器', '位址池', 'DHCP 租約', '租約', 'DORA', 'DHCP 保留'], tags: ['DHCP', 'DHCP 保留', 'Scope'],
     sum: '自動發給電腦 IP 位址、遮罩、閘道與 DNS：用戶端廣播 Discover，伺服器 Offer，用戶端 Request，伺服器 Ack（DORA）。',
     body: [
-      '位址有租期：過了一半用戶端會向原來的伺服器續約；伺服器暫時連不到，手上的租約到期之前都還能用，到期才放棄（退回 169.254.x.x）。',
+      '位址有租期：過了一半用戶端會向原來的伺服器續約；伺服器暫時連不到，手上的租約到期之前都還能用，到期才放棄（Windows 退回 169.254.x.x；Ubuntu 的 NetworkManager 就沒有 IPv4 位址了）。',
       '伺服器發位址之前通常會先 ping 一下，發現有人在用（手動設定的固定 IP）就跳過。固定 IP 最好放在位址池之外，或用保留（依 MAC 永遠發同一個位址）。',
       'DHCP 是廣播，路由器不會轉送：伺服器不在同一個網段，要在閘道上設 DHCP Relay（ip helper-address）。',
     ],

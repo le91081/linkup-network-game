@@ -9,7 +9,7 @@
 | 項目 | 現況 |
 | --- | --- |
 | 內容 | 22 章 231 關、知識庫 210 則（12 類）、題庫 297 題、證照對照表 7 種 |
-| 測試 | 引擎測試、ESLint、998 個瀏覽器端測試全部通過 |
+| 測試 | 引擎測試、ESLint、1000 個瀏覽器端測試全部通過 |
 
 ## 這份文件的寫法
 
@@ -120,7 +120,7 @@
 | DHCP 四步驟與 Relay | Discover → Offer → Request → Ack 的動畫，經由 Relay 會顯示轉送 | 1-3、8-4 |
 | DHCP 租約 | 租約長度、過半續約、`sudo dhcpcd -k eth0` / `sudo dhcpcd -n eth0`（Ubuntu 24.04 沒有 `dhclient`）、到期、伺服器失聯時沿用舊租約 | 1-3、10-1 |
 | 衝突偵測 | 伺服器發放前先 ping；IP 位址衝突會標示出來 | 10-1 |
-| APIPA | 拿不到租約時退回 169.254.x.x | 1-3 |
+| APIPA 與 IPv4LL | 拿不到租約時沒有 IPv4 位址（照 Ubuntu 24.04 的 NetworkManager，場景寫「要不到 IP」）；手動跑的 `dhcpcd` 才用 169.254.x.x | 1-3 |
 | DNS 查詢 | 自己架的 DNS 伺服器（A / CNAME / MX / PTR、每筆的 TTL）、用戶端依 TTL 快取（`resolvectl show-cache` / `flush-caches`）、`nslookup` 直接問伺服器不看快取、`-type=mx` 與反查、家用路由器的 DNS 代理；AAAA、轉送器、遞迴查詢 | 3-7、9-7、10-8 |
 | DNS 的次要伺服器與 DNSSEC | 主要 / 次要伺服器：SOA（serial、refresh、retry、expire）、次要伺服器照 refresh 用 UDP 53 問 serial、比較大才用 TCP 53 做 AXFR（改了記錄沒加 serial 就永遠是舊的），allow-transfer 比對主要伺服器看到的來源（NAT 之後），NOTIFY，retry，超過 expire 回 SERVFAIL；公共 resolver 遞迴查詢委派出去的區域（問不到或驗證失敗換下一台權威伺服器）；DNSSEC：簽章的有效期間、自動重新簽章、KSK 與父網域 DS 的對應，會驗證的 resolver（Google、Cloudflare）bogus 就回 SERVFAIL 加 EDE，不驗證的照常回答；`dig @伺服器`、`soa`、`axfr`、`dnskey`、`+dnssec`（RRSIG、ad）、`+cd`、`delv`；BIND 的 `rndc zonestatus \| refresh \| retransfer \| notify \| sign \| signing -list`；DNS 分頁的 SOA、區域轉送、DNSSEC 與次要伺服器的卡片 | 11-18、6-23 |
 | NAT | PAT、一對一靜態 NAT、連接埠轉發、用 ACL 指定範圍、NAT 例外；可以查看轉換表 | 1-4、2-1、18-5 |
@@ -420,7 +420,7 @@
 | --- | --- | --- |
 | 引擎測試 | 關卡重播、負面案例、故障情境、CLI 來回驗證、時鐘、頻寬、資料檢查 | — |
 | 建置 | `vite build` | — |
-| 瀏覽器端測試 | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 998 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 998 個約 15 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
+| 瀏覽器端測試 | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 1000 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 1000 個約 15 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
 | 靜態檢查 | ESLint 9（`npm run lint`）：`eslint.config.js` 用 recommended 的規則，瀏覽器、Node、Service Worker 各自的全域變數；沒用到的參數不算（面板函式的介面一致），中文的全形空白與比對命令列輸出的多個空白是故意的。第一次跑抓到的真正問題：Linux 終端機的 `sudo ip link set … mtu` 與 `sudo ip route flush cache` 用到另一個函式裡的 `sudo`（一執行就 ReferenceError）、`show cdp neighbors` 定義了兩次（前面那個舊的從來沒有用到）、return 之後到不了的程式、六十幾個沒用到的 import 與變數，都已經修好 | — |
 | 模組拆分 | `sim.js` 原本 3200 行，依層級拆成 `engine/sim/` 底下的模組（拆開時 12 個：core、phys、l2、wifi、l3、tunnels、auth、forward、transact、resolve、objectives、bandwidth；後來多了 gre、mcast，現在 14 個）；`sim.js` 只留重新計算與模擬時鐘（現在約 370 行），拆開時匯出和之前一模一樣的 71 個公開名稱，其他程式不用改 | — |
 | 打包體積 | 分成 three.js、引擎、題庫與知識庫、介面幾個檔案，nmap 的 OS 資料庫用到 `-O` 才載入，關卡一章一個分塊（見「延遲載入」）；改關卡時不用重新下載 three.js 與引擎 | — |

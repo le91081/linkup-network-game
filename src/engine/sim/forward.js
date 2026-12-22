@@ -160,10 +160,12 @@ export function noRouteReason(state, dev, dst) {
         const cb = state.cables.find((c) => (c.a.dev === dev.id && c.a.port === cfg.bind.port) || (c.b.dev === dev.id && c.b.port === cfg.bind.port));
         return cb ? `${dev.name} 的網路孔沒有燈號：${state.rt.why[cb.id] || '對端的連接埠被停用，或對端設備沒有電'}` : `${dev.name} 的網路線沒有接上`;
       }
-      const n = dev.ifaces.map((x) => x.rt.note).find(Boolean);
+      const n = dev.ifaces.map((x) => x.rt.note).find(Boolean), dh = dev.ifaces.find((x) => x.mode === 'dhcp' && x.rt.link && x.rt.note);
+      // DHCP 要不到：Ubuntu 的 NetworkManager 不會自己編 169.254，網卡上就是沒有 IPv4 位址
+      if (dh) return `${dev.name} 向 DHCP 要不到 IP 位址（${dh.rt.note}），網卡上沒有 IPv4 位址`;
       return `${dev.name} 還沒有 IP 位址${n ? '（' + n + '）' : ''}`;
     }
-    if (i.rt.src === 'apipa') return `${dev.name} 只拿到 APIPA 位址 ${fmtIp(i.rt.ip)}，代表 DHCP 沒有成功${i.rt.note ? '（' + i.rt.note + '）' : ''}`;
+    if (i.rt.src === 'apipa') return `${dev.name} 只有 dhcpcd 的 IPv4 link-local 位址 ${fmtIp(i.rt.ip)}，代表 DHCP 沒有成功${i.rt.note ? '（' + i.rt.note + '）' : ''}`;
     if (bad) return `${dev.name} 的${bad.bad}`;
     return `${fmtIp(dst)} 不在 ${dev.name} 自己的子網路內，而且沒有設定預設閘道`;
   }

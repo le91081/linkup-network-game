@@ -168,7 +168,7 @@
 | BGP 鄰居失聯 | hold time 180 秒 | 介面斷線立刻知道；線路沒斷、只是 TCP 179 被 ACL 擋住時，要等 hold time 過了才斷，這段時間還顯示 Established |
 | VRRP 接手 | 3 秒（三個通告間隔） | Backup 連續沒聽到通告才成為 Master；原本的 Master 回來時立刻搶回。`vrrp <g> timers advertise <秒>` 改間隔，兩台要一樣（或 Backup 設 `timers learn`） |
 | HSRP / GLBP 接手 | holdtime 10 秒 | Hello 3 秒、Hold 10 秒；`standby <g> timers 1 3`（或 `msec 200 msec 700`）只要設在 Active，其他台照它的 Hello 用 |
-| DHCP 租約 | 預設 1 天 | 過一半時間自動續約；伺服器連不到時，到期前繼續使用，到期後退回 169.254.x.x |
+| DHCP 租約 | 預設 1 天 | 過一半時間自動續約；伺服器連不到時，到期前繼續使用，到期後網卡上沒有 IPv4 位址（Ubuntu 的 NetworkManager 不用 169.254；手動跑的 `dhcpcd` 會用 IPv4LL） |
 | ARP 快取 | 主機 2 分鐘、防火牆與家用路由器 5 分鐘、Cisco 4 小時 | 逐筆計時，用到就更新；介面斷線時清掉 |
 | MAC 位址表 | 300 秒 | 交換器收到訊框才學到來源 MAC，太久沒看到就忘記；斷線或生成樹拓撲改變時清掉。不認得目的 MAC 時會把訊框送往整個 VLAN。HSRP / VRRP 的虛擬 MAC 由 Active 的 Hello 持續更新，換手之後馬上指到新的那一台 |
 | NAT 轉換與連線表 | ICMP 60 秒、UDP 3 – 5 分鐘、TCP 關閉後 1 – 2 分鐘 | 依設備種類不同（IOS、FortiGate、家用路由器），可以調整 |

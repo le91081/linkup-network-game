@@ -1,6 +1,6 @@
 # LinkUp 規劃
 
-最後更新：2026-12-21
+最後更新：2026-12-22
 
 這份文件只寫還要做的事：正在做的、排好要做的、等你決定的、暫時不做的。做好的功能在 [docs/status.md](docs/status.md)（功能總表），每個階段做了什麼在 [docs/history.md](docs/history.md)（實作紀錄），行為細節、指令與簡化的地方在 [docs/](docs/) 的其他文件。
 開始做一項、做完一步、加新的項目時，都先更新這裡。
@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 64 階段（模擬更接近真的設備）：沒有 DHCP 時的 169.254 照 Ubuntu 改（下面的 (i1) – (i4)） |
-| 做好的 | 第 1 – 63 階段；第 64 階段做好的部分（主機的 `lsof`，`nmap` 的掃描、-sV、-O、--traceroute 與 (f1) – (f4c) 的腳本、(f4d) STARTTLS 的用戶端、伺服器與腳本）、主機的 DHCP 用戶端改成 dhcpcd見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (f4d1)、(f4d2)、(f5)、(g2)、(g3) 與收尾時查到的十七項（第 64 階段的表，❓） |
+| 正在做 | 沒有：第 64 階段做完了，等你決定下面 ❓ 的項目 |
+| 做好的 | 第 1 – 64 階段（第 64 階段最後做的是主機的 `lsof`、`nmap` 與沒有 DHCP 時的 169.254）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
+| 等你決定 | 做 `nmap` 時查到的十七項（第 64 階段的表）、改 169.254 時查到的一項（主機的 DHCP 用戶端的表），都是 ❓ |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -45,15 +45,11 @@
 
 ### 主機的 DHCP 用戶端
 
-改成 dhcpcd 10.0.6 的 (h1) – (h4) 做好了（[docs/history.md](docs/history.md)）；下面是做的時候查到、你決定要改的。
+改成 dhcpcd 10.0.6 的 (h1) – (h4) 與沒有 DHCP 時的 169.254 做好了（[docs/history.md](docs/history.md)）；下面是做的時候查到、等你決定的。
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| 沒有 DHCP 時的 169.254 | 🔨 | 你決定照 Ubuntu 改（2026-12-21）：DHCP 失敗的主機現在自己用 169.254（APIPA，Windows 的作法，`sim.js`）。查證（2026-12-22）：Ubuntu 24.04 的 NetworkManager 1.46.0，nm-device.c 的 _prop_get_ipv4_link_local：`ipv4.link-local` 預設是 default，沒有全域設定就當 auto，auto 只有 `ipv4.method` 是 link-local 才打開；DHCP（method auto）要不到位址時網卡上沒有 169.254（Ubuntu Server 的 netplan 預設 link-local 也只有 IPv6）。所以照下面四步改 | 中等 |
-| (i1) 引擎 | ⬜ | DHCP 失敗的網卡不再自己設 169.254：沒有 IPv4 位址，原因照樣記著；用到 APIPA 的地方跟著改（轉送失敗的說明、場景的顏色與標籤、設定頁、匯出的文件、Catalyst Center 的統計、挑主要介面） | 中等 |
-| (i2) 終端機 | ⬜ | `ip addr`、`ip route`（沒有 169.254.0.0/16）、`nmcli` 與提示照沒有位址改；手動跑 `dhcpcd` 照樣用 IPv4LL（dhcpcd 預設會） | 小 |
-| (i3) 內容 | ⬜ | 1-3 的新觀念卡、知識庫的 APIPA（Windows、macOS 會；Ubuntu 的 NetworkManager 預設不會）與其他講到 169.254 的地方、題庫、證照對照表的文字 | 小 |
-| (i4) 測試與文件 | ⬜ | 單元測試、瀏覽器端測試（照新的行為改舊的）、features / limits / status / history、完整的測試、commit | 中等 |
+| DHCP 失敗時 NetworkManager 的狀態 | ❓ | 改 169.254 時查到的（NetworkManager 1.46 的說明文件）：DHCP 要不到位址時，遊戲的 `nmcli` 一直是 `70 (connecting (getting IP configuration))`。真的會等 `ipv4.dhcp-timeout`（預設 45 秒）逾時；`ipv4.may-fail` 預設 yes，IPv6 拿到位址的話照樣是 connected，IPv6 也沒有的話這次連線失敗、回到 `30 (disconnected)` 再自動重試（`autoconnect-retries` 預設 4 次，用完之後過一段時間才再試）。要不要照這樣做：`nmcli` 的狀態與 journal 的訊息跟著時間變，DHCP 修好之後要等到下一次重試才拿到位址 | 中等 |
 
 ### 第 64 階段：主機的終端機
 

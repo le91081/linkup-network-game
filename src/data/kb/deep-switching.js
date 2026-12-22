@@ -132,7 +132,7 @@ export const DEEP_SWITCHING = {
       h: 'PortFast 做了什麼、沒做什麼',
       p: ['PortFast 讓埠一 up 就直接進 Forwarding，跳過 Listening 與 Learning 的 30 秒。它不會關掉生成樹：這個埠照樣送 BPDU，收到 BPDU 的話會失去 PortFast 的身分、回到正常的生成樹流程。在 RSTP 裡它就是 Edge 埠，另外的好處是上下線不觸發拓撲變更。'],
       list: [
-        '為什麼需要：電腦開機要 DHCP，等 30 秒就逾時了，拿到 169.254 的位址；PXE 開機、802.1X 也一樣會失敗。',
+        '為什麼需要：電腦開機馬上要 DHCP，埠還在等 30 秒就逾時了（Windows 先用 169.254 的位址，Ubuntu 是沒有位址）；PXE 開機、802.1X 也一樣會失敗。',
         '只能用在接終端設備的埠。接了交換器的埠開 PortFast，會在生成樹算好之前就開始轉送，短暫形成迴圈。',
         'Trunk 埠預設不吃 PortFast，接虛擬化主機、路由器的 Trunk 要寫 spanning-tree portfast trunk（新版是 portfast edge trunk）。',
         '全域的 spanning-tree portfast default 會套在所有 access 埠上；個別的埠可以用 spanning-tree portfast disable 排除。',

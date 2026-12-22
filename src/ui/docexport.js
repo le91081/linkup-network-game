@@ -78,7 +78,7 @@ export function exportTopoDialog(app, svg) {
 }
 
 // ── IP 位址規劃表 ──
-const SRC = { static: '固定', dhcp: 'DHCP', apipa: 'APIPA', slaac: 'SLAAC' };
+const SRC = { static: '固定', dhcp: 'DHCP', apipa: 'IPv4LL', slaac: 'SLAAC' };
 /** 所有設備的 L3 位址：[{ dev, model, iface, addr, net, src, gw, vlan, desc }] */
 export function ipPlanRows(state) {
   const rows = [];
