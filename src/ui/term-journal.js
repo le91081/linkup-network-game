@@ -625,7 +625,10 @@ export function journalCtx(state, dev, w) {
   const boots = bootsOf(state, dev);
   const byKey = new Map(boots.map((b) => [b.key, b]));
   const es = journalOf(state, dev, { ...w, wall, tzOff: (ms) => tzAt(ms).off, stamp: (ms) => fmtFull(ms, tzAt(ms), true) });
-  const entries = es.map((e, k) => ({ ...e, rt: wall(e.t), bootId: (byKey.get(e.boot) || boots[boots.length - 1]).id, seq: k + 1 }));
+  // journalOf 每次都是新產生的物件：直接加上欄位（一次幾萬筆的時候，複製一份很慢）
+  const last = boots[boots.length - 1];
+  const entries = es;
+  for (let k = 0; k < es.length; k++) { const e = es[k]; e.rt = wall(e.t); e.bootId = (byKey.get(e.boot) || last).id; e.seq = k + 1; }
   const list = [];
   for (const b of boots) {
     const mine = entries.filter((e) => e.boot === b.key);

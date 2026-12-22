@@ -578,7 +578,12 @@ console.log('\nCLI 設定指令');
   recomputeNow(s);
   say(s.rt.booting.rt === 180 && pc.rt.ip == null && pendingOf(s).some((p) => p.kind === 'boot'), '路由器按下電源後要 180 秒才開完機，這段時間還是要不到位址');
   advance(s, 180);
-  say(pc.rt.src === 'dhcp' && pc.rt.ip === ip0, '伺服器開完機之後重新要到位址');
+  // NetworkManager（engine/netman.js）：租約到期之後每次等 45 秒，這 180 秒裡四次都失敗了，正在封鎖自動連線
+  const nmw = pendingOf(s).find((p) => p.kind === 'nm' && p.dev === 'pc-1');
+  say(pc.rt.ip == null && !!nmw && nmw.at - s.clock > 250, '伺服器開完機了：電腦的 NetworkManager 這段期間四次都要不到、正在封鎖 5 分鐘，要等下一次送 DHCPDISCOVER');
+  settle(s);
+  const nmr = s.dyn.nm['pc-1/eth0'];
+  say(pc.rt.src === 'dhcp' && pc.rt.ip === ip0 && nmr[nmr.length - 1].got === nmw.at, '封鎖結束、下一次的第一個 DISCOVER 就重新要到位址');
   // 過了一半的時間會自動續約
   const exp0 = pc.rt.exp;
   advance(s, 1700);
@@ -20815,6 +20820,118 @@ console.log('\n還沒做的 default 腳本（第 65 階段：ui/nmap-nse.js 的 
   delete s17.devices.fs.docker;
   ok(has(nb2, /^[|]     192\.168\.1\.10$/) && has(nb2, /^[|]_    172\.17\.0\.1$/),
     '　主機上有 docker0（172.17.0.1/16）：nmbd 每個廣播子網路一個位址；sort_query_replies 把跟查詢者（192.168.1.21）開頭相同的位元多的排前面');
+}
+console.log('\nNetworkManager 要不到位址的那段期間（第 65 階段：engine/netman.js 的時間表；DHCP 修好之後等下一次送 DHCPDISCOVER，nmcli 的狀態與 journal 跟著時間）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NMm = await import('../src/engine/netman.js');
+  const { journalOf } = await import('../src/engine/journal.js');
+  const { dhcpRenew } = await import('../src/engine/sim/l3.js');
+  const near = (a, b, e = 1e-6) => Math.abs(a - b) < e;
+  // ── 時間表 ──
+  const r0 = { e: 100 }, ph = (t) => NMm.nmPhase(r0, t);
+  ok(ph(100).kind === 'try' && ph(145.014).kind === 'try' && ph(145.016).kind === 'gap' && ph(145.07).kind === 'try' && ph(145.07).n === 1
+    && ph(235.21).n === 3 && ph(280.23).kind === 'block' && near(ph(280.23).until, 580.2736) && ph(580.28).kind === 'try' && ph(580.28).n === 4,
+  '時間表：每次等 45 秒（ipv4.dhcp-timeout），失敗 0.0534 秒後自動再試；第四次（autoconnect-retries 的全域預設）失敗之後封鎖 300 秒再從頭');
+  const tx = [];
+  for (let t = 99, k = 0; k < 6; k++) { t = NMm.nmNextTx('pc/eth0', r0, t); tx.push(t - 100); }
+  ok(near(tx[0], 0.001) && tx[1] - tx[0] >= 2 && tx[1] - tx[0] < 3 && tx[2] - tx[1] >= 4 && tx[2] - tx[1] < 5 && tx[3] - tx[2] >= 8 && tx[3] - tx[2] < 9
+    && tx[4] - tx[3] >= 16 && tx[4] - tx[3] < 17 && tx[4] < 45 && near(tx[5], 45.0694),
+  'DISCOVER：1 毫秒後就送，之後隔 2、4、8、16 秒（加上不到 1 秒的亂數）；再下一次已經逾時了，接著是下一次嘗試的第一個');
+  const r6 = { e: 100, v6at: 100 };
+  ok(NMm.nmPhase(r6, 100000).kind === 'v6' && NMm.nmNextTx('x', r6, 100000) - 100000 <= 65, 'IPv6 有位址：這次啟用不會失敗，DHCPv4 每 64 秒左右再送一次');
+
+  // ── 開機時就要不到：l26 的研發 PC（還沒設 DHCP Relay） ──
+  const lv = LEVELS.find((l) => l.id === 'l26');
+  const s = lv.setup(); settle(s);
+  const pa = s.devices['pc-a'], ea = pa.ifaces[0], ck = 'pc-a/' + ea.id;
+  const r1 = NMm.nmCur(s, pa, ea), v0 = NMm.nmView(s, pa, ea), boot = s.dyn.clk['pc-a'].boot;
+  ok(r1 && r1.atBoot && r1.boot === boot && near(r1.e, boot + NMm.nmBootMono(pa, boot, 0)), '開場：研發 PC 從開機（三天多以前）NetworkManager 第一次要位址就要不到，從開機紀錄裡的那一刻算起');
+  ok(v0 && v0.code === 30 && v0.text === 'disconnected' && !v0.active && v0.kind === 'block' && v0.until > s.clock && v0.until - s.clock <= 300,
+    '現在是四次都失敗之後的封鎖期：nmcli 是 30 (disconnected)，CONNECTION 是 --');
+  const t0 = s.clock;
+  lv.solve(s); recomputeNow(s);
+  const pa1 = pendingOf(s).filter((p) => p.kind === 'nm' && p.dev === 'pc-a');
+  ok(ea.rt.ip == null && pa1.length === 1 && near(pa1[0].at, v0.until + 0.001 + NMm.NM_DORA) && /下一次送 DHCPDISCOVER/.test(ea.rt.note),
+    '設好 DHCP Relay：馬上還拿不到，要等封鎖結束、下一次嘗試送出第一個 DISCOVER（再加上 DORA）');
+  ok(NMm.nmView(s, pa, ea).grant === pa1[0].at, 'nmcli 看得到什麼時候拿得到（給說明用）');
+  settle(s);
+  const r2 = s.dyn.nm[ck][s.dyn.nm[ck].length - 1];
+  ok(ea.rt.ip != null && r2 === r1 && near(r2.got, pa1[0].at) && r2.fix === t0 && NMm.nmView(s, pa, ea) === null, '收斂之後拿到位址；這一段在拿到的那一刻結束');
+  advance(s, 1);
+  const jo = { ip: () => (ea.rt.ip != null ? '10.0.10.100/24' : null), dhcp: () => true, gw: () => true, carrier: () => true };
+  const J = journalOf(s, pa, jo).filter((e) => e.comm === 'NetworkManager' && e.boot === boot).map((e) => ({ t: e.t, p: e.p, m: e.m.replace(/^<\w+> +\[[-\d.]+\] /, '') }));
+  const fails = NMm.nmTries(r1.e, r2.got).filter((a) => a.f != null);
+  ok(J.filter((e) => e.m === "device (eth0): Activation: failed for connection 'netplan-eth0'" && e.p === 4).length === fails.length && fails.length > 2000,
+    `journal：每一次失敗都有一行 warn 的 Activation: failed（開機到現在 ${fails.length} 次）`);
+  const f1 = fails[fails.length - 1].f, at = (t) => J.filter((e) => near(e.t, t, 5e-5)).map((e) => e.m);
+  ok(JSON.stringify(at(f1)) === JSON.stringify(["device (eth0): state change: ip-config -> failed (reason 'ip-config-unavailable', sys-iface-state: 'managed')"])
+    && at(f1 + 0.001)[0] === 'manager: NetworkManager state is now DISCONNECTED' && at(f1 + 0.0028)[0] === "device (eth0): state change: failed -> disconnected (reason 'none', sys-iface-state: 'managed')"
+    && at(f1 + 0.0098)[0] === 'dhcp4 (eth0): canceled DHCP transaction'
+    && JSON.stringify(at(f1 + 0.0099)) === JSON.stringify(['dhcp4 (eth0): activation: beginning transaction (timeout in 45 seconds)', 'dhcp4 (eth0): state changed no lease']),
+  '失敗的那幾行照 1.46 的順序：ip-config -> failed、DISCONNECTED、Activation: failed、failed -> disconnected、canceled DHCP transaction、重新開始的那一對');
+  const b1 = v0.until;
+  ok(/^policy: auto-activating connection 'netplan-eth0' \([0-9a-f-]{36}\)$/.test(at(b1 - 0.0123)[0] || '') && at(b1)[0] === 'dhcp4 (eth0): activation: beginning transaction (timeout in 45 seconds)'
+    && J.filter((e) => e.t > f1 + 0.01 && e.t < b1 - 0.02).length === 0,
+  '第四次失敗之後 300 秒沒有任何訊息（封鎖），時間到了 policy: auto-activating 再開始');
+  const nl = J.findIndex((e) => e.m === 'dhcp4 (eth0): state changed new lease, address=10.0.10.100');
+  ok(nl > 0 && near(J[nl].t, r2.got) && J[nl + 1].m === "policy: set 'netplan-eth0' (eth0) as default for IPv4 routing and DNS"
+    && J.slice(nl + 2).map((e) => e.m).join('|') === ["device (eth0): state change: ip-config -> ip-check (reason 'none', sys-iface-state: 'managed')", "device (eth0): state change: ip-check -> secondaries (reason 'none', sys-iface-state: 'managed')",
+      "device (eth0): state change: secondaries -> activated (reason 'none', sys-iface-state: 'managed')", 'manager: NetworkManager state is now CONNECTED_SITE', 'device (eth0): Activation: successful, device activated.', 'manager: NetworkManager state is now CONNECTED_GLOBAL'].join('|'),
+  '拿到租約：new lease、預設路由，再 0.02 秒 activated（開機那一段沒有租約）');
+  ok(!J.some((e) => e.m === 'manager: startup complete') && J.filter((e) => /new lease/.test(e.m)).length === 1, '開機那一段沒有租約，也沒有 startup complete');
+
+  // ── dhcpcd 自己送 DISCOVER：不用等 ──
+  const s2 = lv.setup(); settle(s2);
+  lv.solve(s2); recomputeNow(s2);
+  const e2 = s2.devices['pc-a'].ifaces[0];
+  dhcpRenew(s2, 'pc-a'); recomputeNow(s2);
+  const r3 = s2.dyn.nm[ck][s2.dyn.nm[ck].length - 1];
+  ok(e2.rt.ip != null && r3.by === 'dhcpcd' && r3.got === s2.clock, 'sudo dhcpcd -n eth0：dhcpcd 現在就送 DISCOVER，馬上拿到（journal 不印 NetworkManager 的 new lease）');
+
+  // ── nmcli connection up：重新啟用，次數從頭算 ──
+  const s3 = lv.setup(); settle(s3);
+  const p3 = s3.devices['pc-a'], e3 = p3.ifaces[0];
+  advance(s3, 2);
+  ok(NMm.nmUp(s3, p3, e3), 'sudo nmcli connection up eth0：還在要不到位址的那一段結束，開始新的一段');
+  recomputeNow(s3);
+  const v3 = NMm.nmView(s3, p3, e3), r4 = NMm.nmCur(s3, p3, e3);
+  ok(v3.code === 70 && v3.kind === 'try' && v3.tries === 1 && r4.manual && near(r4.e, s3.clock + 0.0123), '狀態是 70 (connecting (getting IP configuration))，這一輪的第 1 次');
+  const tu = s3.clock;
+  advance(s3, 0.5);
+  const J3 = journalOf(s3, p3, jo).filter((e) => e.comm === 'NetworkManager' && e.t >= tu - 1e-9).map((e) => e.m.replace(/^<\w+> +\[[-\d.]+\] /, ''));
+  ok(!J3.some((m) => /policy: auto-activating/.test(m)) && /^device \(eth0\): Activation: starting connection 'netplan-eth0' \([0-9a-f-]{36}\)$/.test(J3[0] || '')
+    && J3[J3.length - 1] === 'dhcp4 (eth0): activation: beginning transaction (timeout in 45 seconds)', '手動啟用沒有 policy: auto-activating 那一行，從 Activation: starting 開始');
+  lv.solve(s3); recomputeNow(s3);
+  const g3 = pendingOf(s3).find((p) => p.kind === 'nm' && p.dev === 'pc-a');
+  ok(g3 && g3.at - s3.clock < 3.1 && e3.rt.ip == null, '這時候修好：等這一次的下一個 DISCOVER（2 秒多之後）');
+  advance(s3, 3.1);
+  ok(e3.rt.ip != null, '過了 3 秒拿到位址');
+
+  // ── 拔線、關機重開 ──
+  const s4 = lv.setup(); settle(s4);
+  const p4 = s4.devices['pc-a'], e4 = p4.ifaces[0], cab = s4.cables.find((c) => c.a.dev === 'pc-a' || c.b.dev === 'pc-a');
+  s4.cables = s4.cables.filter((c) => c !== cab); advance(s4, 1);
+  ok(NMm.nmCur(s4, p4, e4) === null && s4.dyn.nm[ck][0].end === s4.clock && NMm.nmView(s4, p4, e4) === null, '拔線：這一段結束（nmcli 照原本的 20 (unavailable)）');
+  s4.cables.push(cab); advance(s4, 1);
+  const r5 = NMm.nmCur(s4, p4, e4);
+  ok(r5 && !r5.atBoot && near(r5.e, s4.clock + 0.0123) && NMm.nmView(s4, p4, e4).tries === 1, '接回去：從接上的那一刻重新算（不是開機時就要不到的那一段）');
+  const { markReboot } = await import('../src/engine/ops.js');
+  markReboot(s4, 'pc-a'); settle(s4, 120);
+  const r6b = NMm.nmCur(s4, p4, e4);
+  ok(r6b && r6b.atBoot && r6b.boot === s4.dyn.clk['pc-a'].boot && r6b.boot > boot, '重新開機：這一次開機又從開機時算起');
+
+  // ── IPv6 有位址：照樣是 connected ──
+  const lv6 = LEVELS.find((l) => l.id === 'l51');
+  const s6 = lv6.setup(); settle(s6);
+  const d6 = s6.devices.pc1, i6 = d6.ifaces[0];
+  i6.mode = 'dhcp'; settle(s6);
+  const v60 = NMm.nmView(s6, d6, i6);
+  advance(s6, 2);
+  const v6 = NMm.nmView(s6, d6, i6);
+  ok(i6.rt.ip == null && i6.rt.v6.addrs.length && v60.code === 70 && v6 && v6.code === 100 && v6.kind === 'v6' && v6.active, 'l51 的 pc1 改成 DHCP（那裡沒有 DHCP 伺服器）：SLAAC 有位址，IPv6 設定好（1.6 秒）之後連線照樣是 100 (connected)（ipv4.may-fail）');
+  advance(s6, 400);
+  ok(NMm.nmView(s6, d6, i6).kind === 'v6', '過了 400 秒也不會失敗');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

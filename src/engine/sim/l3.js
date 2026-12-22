@@ -76,12 +76,16 @@ export function dhcpRenew(state, devId) {
     delete i.released;
     const L = state.dyn.lease[d.id + '/' + i.id], h = L && L.key && (state.dyn.hold[L.key] || {})[d.id + '/' + i.id];
     if (h) h.t0 = -1e9; // 讓伺服器把這次請求當成續約
+    // dhcpcd 現在就送 DISCOVER：NetworkManager 還在等下一次送的那段期間（engine/netman.js），這一次照樣要得到
+    const runs = state.dyn.nm && state.dyn.nm[d.id + '/' + i.id], r = runs && runs[runs.length - 1];
+    if (r && r.got == null && r.end == null) r.kick = state.clock;
   }
 }
 
-export function leaseFrom(state, old, key, start, end, exclude, clientKey, busy = []) {
-  if (start == null || end == null || end < start) return null;
-  const tbl = (state.leases[key] ||= {});
+/** 不改任何東西：這個用戶端現在會拿到哪個位址（ip 是 null：沒有），seen：同一個網段上手動設定、位址池裡的位址（伺服器 ping 得到） */
+export function leasePick(state, old, key, start, end, exclude, clientKey, busy = []) {
+  if (start == null || end == null || end < start) return { ip: null, seen: [] };
+  const tbl = state.leases[key] || {};
   const cnt = useCount(state, key), mine0 = tbl[clientKey];
   const ex = new Set([].concat(exclude ?? []));
   // 別人還沒到期的租約不能動（計數扣掉自己手上的那一個）
@@ -93,10 +97,17 @@ export function leaseFrom(state, old, key, start, end, exclude, clientKey, busy 
     const taken = new Set(busy);
     for (let c = start; c <= end && c - start < 4096; c++) if (!used.has(c) && !taken.has(c) && !reserved.has(c)) { ip = c; break; }
     if (ip == null) for (let c = start; c <= end && c - start < 4096; c++) if (!used.has(c) && !taken.has(c)) { ip = c; break; }
-    if (busy.length && state.rt) {
-      const seen = ((state.rt.dhcpConflict ||= {})[key] ||= []);
-      for (const c of busy) if (c >= start && c <= end && !used.has(c) && (ip == null || c < ip) && !seen.includes(c)) seen.push(c);
-    }
+    return { ip, seen: busy.filter((c) => c >= start && c <= end && !used.has(c) && (ip == null || c < ip)) };
+  }
+  return { ip, seen: [] };
+}
+export function leaseFrom(state, old, key, start, end, exclude, clientKey, busy = []) {
+  if (start == null || end == null || end < start) return null;
+  state.leases[key] ||= {};
+  const { ip, seen: s } = leasePick(state, old, key, start, end, exclude, clientKey, busy);
+  if (s.length && state.rt) {
+    const seen = ((state.rt.dhcpConflict ||= {})[key] ||= []);
+    for (const c of s) if (!seen.includes(c)) seen.push(c);
   }
   if (ip == null) { putLease(state, key, clientKey, undefined); return null; }
   putLease(state, key, clientKey, ip);
@@ -132,7 +143,8 @@ function snoopBlock(state, path) {
   return null;
 }
 
-export function acquire(state, old, d, i) {
+/** dry：不改任何東西，只回答這一次要不要得到（engine/netman.js：NetworkManager 還在等下一次送 DISCOVER 的時候問） */
+export function acquire(state, old, d, i, dry = false) {
   const eps = (i.mode === 'dhcp' && hostDomain(state, d, i)) || l2Explore(state, d.id, i);
   const set = (ip, bits, gw, dns, src, server) => {
     Object.assign(i.rt, { ip, bits, gw, dns, src, server, note: '' });
@@ -144,6 +156,7 @@ export function acquire(state, old, d, i) {
     if (!e) { i.rt.note = 'PPPoE 沒有回應：對面不是 PPPoE 線路，或線還沒接'; return false; }
     const ln = e.iface.line;
     if ((i.user || '').trim() !== ln.user || (i.pass || '') !== ln.pass) { i.rt.note = 'PPPoE 驗證失敗：帳號或密碼錯誤'; return false; }
+    if (dry) return true;
     return set(parseIp(ln.assign), e.iface.rt.bits, e.iface.rt.ip, dnsList(ln.dns), 'pppoe', e.dev);
   }
   let snooped = null;
@@ -155,6 +168,7 @@ export function acquire(state, old, d, i) {
     const blk = snoopBlock(state, e.path);
     if (blk) { snooped = { by: blk, server: sd }; continue; }
     if (s.line) {
+      if (dry) return true;
       // ISP 配發的位址：租約一天，過了一半會自動續約
       const prev = state.dyn.lease[d.id + '/' + i.id], t0 = prev && prev.isp && state.clock < prev.t0 + DEFAULT_LEASE / 2 ? prev.t0 : state.clock;
       set(parseIp(s.line.assign), s.rt.bits, s.rt.ip, dnsList(s.line.dns), 'dhcp', sd.id);
@@ -169,13 +183,15 @@ export function acquire(state, old, d, i) {
       .filter((r) => r.mac && r.ip != null && sameNet(r.ip, s.rt.ip, s.rt.bits));
     const mine = rsv.find((r) => r.mac === i.rt.mac);
     let ip;
-    if (mine) { ip = mine.ip; putLease(state, sd.id + '/' + s.id, d.id + '/' + i.id, ip); }
+    if (mine) { ip = mine.ip; if (!dry) putLease(state, sd.id + '/' + s.id, d.id + '/' + i.id, ip); }
     else {
       // 同一個網段上手動設定了 IP 的設備：伺服器 ping 得到它們，不會把這些位址發出去
       const busy = eps.filter((x) => x.iface !== s && x.iface.rt.ip != null && x.iface.rt.src !== 'dhcp' && x.iface.rt.src !== 'apipa').map((x) => x.iface.rt.ip);
-      ip = inNet ? leaseFrom(state, old, sd.id + '/' + s.id, start, end, [s.rt.ip, ...rsv.map((r) => r.ip)], d.id + '/' + i.id, busy) : null;
+      const args = [state, old, sd.id + '/' + s.id, start, end, [s.rt.ip, ...rsv.map((r) => r.ip)], d.id + '/' + i.id, busy];
+      ip = !inNet ? null : dry ? leasePick(...args).ip : leaseFrom(...args);
     }
     if (ip == null) { i.rt.note = `${sd.name} 的 DHCP 位址池設定有誤或已用完`; continue; }
+    if (dry) return true;
     let dns = dnsList(s.dhcp.dns);
     if (!dns.length && sd.dnsProxy) dns = [s.rt.ip];
     set(ip, s.rt.bits, parseIp(s.dhcp.gw) ?? s.rt.ip, dns, 'dhcp', sd.id);
@@ -215,33 +231,42 @@ export function acquire(state, old, d, i) {
 /** 透過 DHCP Relay (ip helper-address) 向遠端的 DHCP 伺服器要位址。需要路由表，所以排在後面做 */
 export function relayPass(state, old) {
   let changed = false;
+  const gate = state.rt.nmGate;
   for (const d of Object.values(state.devices)) {
     for (const i of d.ifaces) {
       if (!i.rt.active || i.rt.ip != null || i.mode !== 'dhcp' || !i.rt.link) continue;
-      const eps = l2Explore(state, d.id, i);
-      if (eps.storm) continue;
-      for (const e of eps) {
-        const r = e.iface, rd = state.devices[e.dev];
-        const helper = parseIp(r.helper || '');
-        if (helper == null || r.rt.ip == null) continue;
-        const res = transact(state, rd.id, { proto: 'udp', dst: helper, dport: 67, srcIp: r.rt.ip, quiet: true });
-        if (!res.ok) { i.rt.note = `DHCP Relay：${rd.name} 連不到 DHCP 伺服器 ${fmtIp(helper)} — ${res.reason}`; continue; }
-        const sd = state.devices[res.responder];
-        const sc = (sd.dhcpScopes || []).find((s) => {
-          const a = parseIp(s.start), b = parseIp(s.end);
-          return a != null && b != null && a <= b && sameNet(a, r.rt.ip, r.rt.bits) && sameNet(b, r.rt.ip, r.rt.bits);
-        });
-        if (!sc) { i.rt.note = `${sd.name} 沒有適用於 ${fmtIp(netOf(r.rt.ip, r.rt.bits))}/${r.rt.bits} 的位址範圍 (Scope)`; continue; }
-        const ip = leaseFrom(state, old, sd.id + '/scope/' + sc.start, parseIp(sc.start), parseIp(sc.end), null, d.id + '/' + i.id);
-        if (ip == null) { i.rt.note = `${sd.name} 的位址範圍已經用完`; continue; }
-        Object.assign(i.rt, { ip, bits: r.rt.bits, gw: parseIp(sc.gw) ?? r.rt.ip, dns: dnsList(sc.dns), tftp: dnsList(sc.tftp), wlc: dnsList(sc.wlc), src: 'dhcp', server: sd.id, relay: rd.id, note: '' });
-        rememberLease(state, d, i, sd.id + '/scope/' + sc.start, touchLease(state, sd.id + '/scope/' + sc.start, d.id + '/' + i.id, ip));
-        changed = true;
-        break;
-      }
+      if (gate && gate.has(d.id + '/' + i.id)) continue;
+      if (relayTry(state, old, d, i, false)) changed = true;
     }
   }
   return changed;
+}
+/** 不改任何東西：經過 DHCP Relay 這一次要不要得到 */
+export const relayProbe = (state, old, d, i) => relayTry(state, old, d, i, true);
+function relayTry(state, old, d, i, dry) {
+  const eps = l2Explore(state, d.id, i);
+  if (eps.storm) return false;
+  for (const e of eps) {
+    const r = e.iface, rd = state.devices[e.dev];
+    const helper = parseIp(r.helper || '');
+    if (helper == null || r.rt.ip == null) continue;
+    const res = transact(state, rd.id, { proto: 'udp', dst: helper, dport: 67, srcIp: r.rt.ip, quiet: true });
+    if (!res.ok) { i.rt.note = `DHCP Relay：${rd.name} 連不到 DHCP 伺服器 ${fmtIp(helper)} — ${res.reason}`; continue; }
+    const sd = state.devices[res.responder];
+    const sc = (sd.dhcpScopes || []).find((s) => {
+      const a = parseIp(s.start), b = parseIp(s.end);
+      return a != null && b != null && a <= b && sameNet(a, r.rt.ip, r.rt.bits) && sameNet(b, r.rt.ip, r.rt.bits);
+    });
+    if (!sc) { i.rt.note = `${sd.name} 沒有適用於 ${fmtIp(netOf(r.rt.ip, r.rt.bits))}/${r.rt.bits} 的位址範圍 (Scope)`; continue; }
+    const args = [state, old, sd.id + '/scope/' + sc.start, parseIp(sc.start), parseIp(sc.end), null, d.id + '/' + i.id];
+    const ip = dry ? leasePick(...args).ip : leaseFrom(...args);
+    if (ip == null) { i.rt.note = `${sd.name} 的位址範圍已經用完`; continue; }
+    if (dry) return true;
+    Object.assign(i.rt, { ip, bits: r.rt.bits, gw: parseIp(sc.gw) ?? r.rt.ip, dns: dnsList(sc.dns), tftp: dnsList(sc.tftp), wlc: dnsList(sc.wlc), src: 'dhcp', server: sd.id, relay: rd.id, note: '' });
+    rememberLease(state, d, i, sd.id + '/scope/' + sc.start, touchLease(state, sd.id + '/scope/' + sc.start, d.id + '/' + i.id, ip));
+    return true;
+  }
+  return false;
 }
 
 

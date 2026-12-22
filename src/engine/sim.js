@@ -18,7 +18,8 @@ import { ndMaintain } from './ndp.js';
 import { setCdpCheck } from './qos.js';
 import { slaTick, trackTick } from './track.js';
 import { syncVsw } from './virt.js';
-import { acquire, computeEigrp6, computeRipng, fhrpAnnounce, leaseLen, prepVrrp, putLease, relayPass, routesAll } from './sim/l3.js';
+import { acquire, computeEigrp6, computeRipng, fhrpAnnounce, leaseLen, prepVrrp, putLease, relayPass, relayProbe, routesAll } from './sim/l3.js';
+import { NM_RESET, nmAfter, nmBegin, nmFail, nmGates } from './netman.js';
 import { capwapTick, prepWifi, wlcVlans } from './sim/wifi.js';
 import { computeAuth } from './sim/auth.js';
 import { dnsList, hash, ifaceMac, isVlanSw, vrfOf } from './sim/core.js';
@@ -96,13 +97,16 @@ export function advance(state, secs) {
 }
 /** 還沒走完的收斂計時（STP、OSPF、VRRP），最快完成的排在前面 */
 export const pendingOf = (state) => ((state.rt && state.rt.pending) || []).slice().sort((a, b) => a.at - b.at);
-/** 重新計算，並讓時間前進到網路穩定為止（最多前進 max 秒） */
+/**
+ * 重新計算，並讓時間前進到網路穩定為止（最多前進 max 秒）。
+ * NetworkManager 在等下一次送 DHCPDISCOVER 的（四次都失敗之後封鎖 5 分鐘）另外多等 NM_RESET 再加 10 秒
+ */
 export function settle(state, max = 300) {
   recompute(state);
-  const end = state.clock + max;
+  const end = state.clock + max, endNm = end + NM_RESET + 10;
   for (let n = 0; n < 400; n++) {
-    const p = pendingOf(state)[0];
-    if (!p || p.at > end) break;
+    const p = pendingOf(state).find((x) => x.at <= (x.kind === 'nm' ? endNm : end));
+    if (!p) break;
     state.clock = Math.max(state.clock, p.at);
     recompute(state);
   }
@@ -129,6 +133,7 @@ function slaProbe(state, d, op) {
 export function recompute(state) {
   if (typeof state.clock !== 'number') state.clock = 0;
   if (!state.dyn) state.dyn = { boot: true }; // 第一次計算：目前的狀態當作已經運作很久
+  nmBegin(state);
   for (const k of ['port', 'adj', 'lsa', 'vrrp', 'lease', 'hold', 'arp', 'mac', 'ct', 'sa', 'clk', 'log', 'syslog', 'ev', 'vty', 'login']) state.dyn[k] ||= {};
   // 擷取到的封包、命令列上的輸出可能很多，而且和這次計算無關：先拿出來，算完再放回去
   const side = {};
@@ -164,6 +169,7 @@ export function recompute(state) {
     dnsXferTick(state); // DNS 的次要伺服器：照 refresh / NOTIFY 向主要伺服器拿區域
     fsbTick(state, (from, spec) => transact(state, from, spec)); // FortiGate 連不連得到 FortiSandbox
     if (state.v6) recompute6(state, logEvent, computeEigrp6, computeRipng);
+    nmAfter(state, Object.values(state.devices), CATALOG); // NetworkManager：拿到位址、拔線的結束那一段要不到位址的期間（IPv6 算好之後）
     state.rt.booting = booting;
     ucsWatch(state, transact); // UCS 的 FI 或刀鋒正在重新開機：監看服務設定檔的位址通不通
     for (const id of ids) if (isFinite(booting[id])) state.rt.pending.push({ at: state.clock + booting[id], dev: id, kind: 'boot', text: `${state.devices[id].name}：開機中` });
@@ -316,11 +322,14 @@ function computePass(state, auth) {
     }
     for (const ck of Object.keys(hold)) if (!(ck in tbl)) delete hold[ck];
   }
-  const dyn = (i) => i.rt.active && i.rt.ip == null && !i.released && (i.mode === 'dhcp' || i.mode === 'pppoe');
+  const dyn0 = (i) => i.rt.active && i.rt.ip == null && !i.released && (i.mode === 'dhcp' || i.mode === 'pppoe');
+  // NetworkManager 要不到位址的那段期間：只有送 DHCPDISCOVER 的那一刻要得到（engine/netman.js），還沒到的這一次不要
+  const gate = (state.rt.nmGate = nmGates(state, devs, CATALOG));
+  const dyn = (i, d) => dyn0(i) && !gate.has(d.id + '/' + i.id);
   state.rt.l2fast = true; // 這一段拓撲不會變：同一台交換器、同一個 VLAN 的 DHCP 用戶端共用一次泛洪（sim/l2.js 的 hostDomain）
   for (let pass = 0; pass < 4; pass++) {
     let changed = false;
-    for (const d of devs) for (const i of d.ifaces) if (dyn(i) && acquire(state, old, d, i)) changed = true;
+    for (const d of devs) for (const i of d.ifaces) if (dyn(i, d) && acquire(state, old, d, i)) changed = true;
     if (!changed) break;
   }
   delete state.rt.l2fast; delete state.rt.l2dom; delete state.rt.macSens;
@@ -329,7 +338,7 @@ function computePass(state, auth) {
   let again = relayPass(state, old);
   for (const d of devs) {
     for (const i of d.ifaces) {
-      if (!dyn(i) || i.mode !== 'dhcp' || !i.rt.link) continue;
+      if (!dyn0(i) || i.mode !== 'dhcp' || !i.rt.link) continue;
       // 這一次沒有要到位址。手上的租約還沒到期的話繼續用（伺服器暫時連不到並不會讓電腦馬上斷線）
       const ck = d.id + '/' + i.id, L = state.dyn.lease[ck];
       if (L && L.exp > now && state.devices[L.server]) {
@@ -340,6 +349,8 @@ function computePass(state, auth) {
       }
       delete state.dyn.lease[ck];
       if (d.kind !== 'host' || CATALOG[d.model].phone) continue;
+      // NetworkManager：記下這段要不到位址的期間；還在等下一個 DISCOVER 的話，問問看伺服器現在有沒有回應（不改任何東西）
+      nmFail(state, d, i, gate, () => acquire(state, old, d, i, true) || relayProbe(state, old, d, i));
       // Ubuntu 24.04 的 NetworkManager 1.46：ipv4.link-local 預設是 default，沒有全域設定就當 auto，auto 只有 ipv4.method 是 link-local
       // 才打開（nm-device.c 的 _prop_get_ipv4_link_local）—— DHCP 要不到就沒有 IPv4 位址。手動跑的 dhcpcd（預設有 IPv4LL）還在的話才有 169.254
       const llAt = ipv4llFrom(state, d, i);

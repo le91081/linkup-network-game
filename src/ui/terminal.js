@@ -47,6 +47,7 @@ import { dmesgRun, dmesgFollow, kmsgOf, kmsgClear } from './term-dmesg.js';
 import { pagerKey, pagerPaint, pagerStart } from './term-pager.js';
 import { jrAdd, jrEvents } from '../engine/jrlog.js';
 import { bootsOf } from '../engine/journal.js';
+import { nmUp, nmView } from '../engine/netman.js';
 import { bootIdOf, dmiOf, machineIdOf, uuidDashed } from '../engine/dmi.js';
 import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
@@ -1918,6 +1919,13 @@ export function buildTerminal(ctx, body) {
    */
   function nmcli(argv, su) {
     const maskLen = (m) => parseMask(m || '') ?? 0;
+    /** NetworkManager 要不到位址的那段期間：現在在等第幾次、封鎖還要多久（engine/netman.js） */
+    const nmTell = (i, nv) => {
+      const left = (t) => fmtDur(Math.max(1, Math.round(t - app.state.clock)));
+      if (nv.kind === 'try') print(`  ↳ ${i.id}：NetworkManager 在等 DHCP（每次最多 45 秒，這是這一輪的第 ${nv.tries} 次，四次都失敗會暫停自動連線 5 分鐘）`, 'hint');
+      else if (nv.kind === 'block') print(`  ↳ ${i.id}：四次都要不到位址，NetworkManager 暫停自動連線，再 ${left(nv.until)}後才重試（馬上重試：sudo nmcli connection up ${i.id}）`, 'hint');
+      else if (nv.kind === 'v6') print(`  ↳ ${i.id}：IPv6 有位址，連線照樣是 connected（ipv4.may-fail 預設 yes）；DHCPv4 還在背景每隔一段時間送 DISCOVER`, 'hint');
+    };
     const st = app.state, d = st.devices[dev.id];
     const nics = d.ifaces.filter((i) => i.bind.t === 'port' || i.bind.t === 'wlan');
     const conOf = (name) => nics.find((i) => i.label === name || i.id === name);
@@ -1929,14 +1937,14 @@ export function buildTerminal(ctx, body) {
       if (rest[0] && !one) { print(`Error: Device '${rest[0]}' not found.`, 'bad'); return; }
       const kv = (k, v) => print(`${(k + ':').padEnd(40)}${v}`, 'pre');
       (one ? [one] : nics).forEach((i, n) => {
-        const rt = i.rt || {}, v6 = rt.v6 && rt.v6.ll != null ? rt.v6 : null, up = !!rt.link;
+        const rt = i.rt || {}, v6 = rt.v6 && rt.v6.ll != null ? rt.v6 : null, up = !!rt.link, nv = up ? nmView(st, d, i) : null;
         if (n) print('');
         kv('GENERAL.DEVICE', i.id);
         kv('GENERAL.TYPE', i.bind.t === 'wlan' ? 'wifi' : 'ethernet');
         kv('GENERAL.HWADDR', String(rt.mac || '').toUpperCase());
         kv('GENERAL.MTU', String(ipMtu(st, d, i)));
-        kv('GENERAL.STATE', !up ? '20 (unavailable)' : rt.ip != null && rt.src !== 'apipa' ? '100 (connected)' : '70 (connecting (getting IP configuration))');
-        kv('GENERAL.CONNECTION', up ? i.id : '--');
+        kv('GENERAL.STATE', !up ? '20 (unavailable)' : nv ? `${nv.code} (${nv.text})` : rt.ip != null && rt.src !== 'apipa' ? '100 (connected)' : '70 (connecting (getting IP configuration))');
+        kv('GENERAL.CONNECTION', up && (!nv || nv.active) ? i.id : '--');
         if (i.bind.t !== 'wlan') kv('WIRED-PROPERTIES.CARRIER', up ? 'on' : 'off');
         if (rt.ip != null) kv('IP4.ADDRESS[1]', `${fmtIp(rt.ip)}/${rt.bits}`);
         kv('IP4.GATEWAY', rt.gw != null ? fmtIp(rt.gw) : '--');
@@ -1954,15 +1962,22 @@ export function buildTerminal(ctx, body) {
           if (v6.dhcp && v6.dhcp.ok) { kv('DHCP6.OPTION[1]', `dhcp6_client_id = ${duidOf(i)}`); kv('DHCP6.OPTION[2]', `iaid = ${iaidOf(i)}`); }
         }
         if (rt.src === 'apipa') print(`  ↳ ${i.id} 向 DHCP 要不到位址，只有 dhcpcd 的 IPv4LL 位址 169.254.x.x（NetworkManager 自己不會用）${rt.note ? '：' + rt.note : ''}`, 'hint');
-        else if (up && rt.ip == null && rt.note) print(`  ↳ ${i.id} 沒有 IPv4 位址：${rt.note}`, 'hint');
+        else if (up && rt.ip == null && rt.note) print(`  ↳ ${i.id} 沒有 IPv4 位址：${rt.note}${nv && nv.grant != null && nv.grant > st.clock ? `（再 ${fmtDur(Math.max(1, Math.round(nv.grant - st.clock)))}）` : ''}`, 'hint');
+        if (nv) nmTell(i, nv);
         if (rt.held) print(`  ↳ ${i.id} 目前連不到 DHCP 伺服器，先繼續用還沒到期的租約`, 'hint');
       });
       return;
     }
     if (isObj(obj, 'device')) {
-      print('DEVICE  TYPE      STATE         CONNECTION', 'pre');
-      for (const i of nics) print(`${i.id.padEnd(8)}${(i.bind.t === 'wlan' ? 'wifi' : 'ethernet').padEnd(10)}${(!i.rt.link ? 'unavailable' : i.rt.ip != null ? 'connected' : 'connecting').padEnd(14)}${i.rt.link ? i.id : '--'}`, 'pre');
-      print('lo      loopback  connected (externally)  lo', 'pre');
+      const rows = nics.map((i) => {
+        const nv = i.rt.link ? nmView(st, d, i) : null;
+        const state = !i.rt.link ? 'unavailable' : nv ? nv.text : i.rt.ip != null && i.rt.src !== 'apipa' ? 'connected' : 'connecting (getting IP configuration)';
+        return [i.id, i.bind.t === 'wlan' ? 'wifi' : 'ethernet', state, i.rt.link && (!nv || nv.active) ? i.id : '--'];
+      });
+      rows.push(['lo', 'loopback', 'connected (externally)', 'lo']);
+      const all = [['DEVICE', 'TYPE', 'STATE', 'CONNECTION'], ...rows], w = [0, 1, 2].map((k) => Math.max(...all.map((r) => r[k].length)) + 2);
+      for (const r of all) print(r.slice(0, 3).map((x, k) => x.padEnd(w[k])).join('') + r[3], 'pre');
+      for (const i of nics) { const nv = i.rt.link ? nmView(st, d, i) : null; if (nv) nmTell(i, nv); }
       return;
     }
     if (!isObj(obj, 'connection')) { print('用法：nmcli device status | nmcli device show [介面] | nmcli connection show [名稱] | sudo nmcli connection modify <名稱> ipv4.method manual ipv4.addresses <IP/長度> ipv4.gateway <閘道> ipv4.dns <DNS> | sudo nmcli connection up <名稱>', 'warn'); return; }
@@ -1971,7 +1986,7 @@ export function buildTerminal(ctx, body) {
       if (rest[0] && !i) { print(`Error: ${rest[0]} - no such connection profile.`, 'bad'); return; }
       if (!i) {
         print('NAME  UUID                                  TYPE      DEVICE', 'pre');
-        for (const x of nics) print(`${x.id.padEnd(6)}${('5fb06bd0-0bb0-7ffb-45f1-' + (x.rt.mac || '000000000000').replace(/:/g, '')).slice(0, 36).padEnd(38)}${(x.bind.t === 'wlan' ? 'wifi' : 'ethernet').padEnd(10)}${x.rt.link ? x.id : '--'}`, 'pre');
+        for (const x of nics) { const nv = x.rt.link ? nmView(st, d, x) : null; print(`${x.id.padEnd(6)}${('5fb06bd0-0bb0-7ffb-45f1-' + (x.rt.mac || '000000000000').replace(/:/g, '')).slice(0, 36).padEnd(38)}${(x.bind.t === 'wlan' ? 'wifi' : 'ethernet').padEnd(10)}${x.rt.link && (!nv || nv.active) ? x.id : '--'}`, 'pre'); }
         return;
       }
       const p = prof(i);
@@ -2011,7 +2026,7 @@ export function buildTerminal(ctx, body) {
       if (!i) { print(`Error: unknown connection '${rest[0] || ''}'.`, 'bad'); return; }
       if (!su) { print('Error: Connection activation failed: Insufficient privileges', 'bad'); print('  ↳ 前面加 sudo', 'hint'); return; }
       const p = prof(i);
-      if (p.method === 'auto') Object.assign(i, { mode: 'dhcp' });
+      if (p.method === 'auto') { if (i.mode === 'dhcp') nmUp(st, d, i); Object.assign(i, { mode: 'dhcp' }); }
       else { const [ip, len] = p.addresses.split('/'); Object.assign(i, { mode: 'static', ip, mask: fmtIp(maskOf(+len)), gateway: p.gateway || '', dns: p.dns || '' }); }
       ctx.commit(false);
       print('Connection successfully activated (D-Bus active path: /org/freedesktop/NetworkManager/ActiveConnection/' + (2 + nics.indexOf(i)) + ')', 'ok');

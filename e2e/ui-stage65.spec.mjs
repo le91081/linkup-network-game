@@ -1,4 +1,4 @@
-// 第 65 階段：第 64 階段查到的 18 項。nmap 執行中按鍵（nmap_tty.cc：v / V、d / D、p / P、?，其他鍵印進度；按的鍵不顯示、
+// 第 65 階段：第 64 階段查到的 18 項。NetworkManager 要不到位址的狀態與重試（engine/netman.js）、nmap 執行中按鍵（nmap_tty.cc：v / V、d / D、p / P、?，其他鍵印進度；按的鍵不顯示、
 // nmap 結束後還沒讀的交給 bash）
 import { test, expect, boot, scan, waitScene } from './helpers.mjs';
 
@@ -79,4 +79,45 @@ test('nmap 執行中按鍵：v / V、d / D、p / P、? 改設定或印說明，�
   await expect(lines.filter({ hasText: /^hi$/ })).toHaveCount(1);
   await expect(input).toHaveValue('ls');
   expect(await scan(page, '#panel', 'nmap 執行中按鍵')).toEqual([]);
+});
+
+test('NetworkManager 要不到位址：nmcli 的狀態跟著時間（封鎖 30、重試 70），DHCP 修好之後等下一次送 DISCOVER；journal 有每一次的失敗與拿到租約', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l26', false);
+  await page.evaluate(() => { window.linkup.paused = true; });
+  await pick(page, 'pc-a', '終端機');
+  // 開機（三天多以前）就要不到：現在是四次都失敗之後的封鎖期
+  await typeCmd(page, 'nmcli device show eth0');
+  await expect(out(page)).toContainText(/GENERAL\.STATE: +30 \(disconnected\)/);
+  await expect(out(page)).toContainText(/GENERAL\.CONNECTION: +--/);
+  await expect(out(page)).toContainText(/eth0：四次都要不到位址，NetworkManager 暫停自動連線，再 \d+ 分 \d+ 秒後才重試/);
+  await typeCmd(page, 'clear', 'nmcli device | cat');
+  const L = page.locator('#panel .term-out > *');
+  await expect(L.filter({ hasText: /^DEVICE {2}TYPE {6}STATE {19}CONNECTION$/ })).toHaveCount(1);
+  await expect(L.filter({ hasText: /^eth0 {4}ethernet {2}disconnected {12}--$/ })).toHaveCount(1);
+  await expect(L.filter({ hasText: /^lo {6}loopback {2}connected \(externally\) {2}lo$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'nmcli connection show | cat');
+  await expect(L.filter({ hasText: /^eth0 .* ethernet {2}--$/ })).toHaveCount(1);
+  // 馬上重試：重新啟用一次，這一輪的第 1 次
+  await typeCmd(page, 'clear', 'sudo nmcli connection up eth0', 'nmcli device | cat');
+  await expect(L.filter({ hasText: /^eth0 {4}ethernet {2}connecting \(getting IP configuration\) {2}eth0$/ })).toHaveCount(1);
+  await expect(out(page)).toContainText('這是這一輪的第 1 次');
+  // 設好 DHCP Relay：還要等下一個 DISCOVER
+  await page.evaluate(() => { const app = window.linkup; app.level.solve(app.state); app.changed(); });
+  await typeCmd(page, 'clear', 'nmcli device show eth0');
+  await expect(out(page)).toContainText(/GENERAL\.STATE: +70 \(connecting \(getting IP configuration\)\)/);
+  await expect(out(page)).toContainText(/eth0 沒有 IPv4 位址：DHCP 伺服器現在有回應了：NetworkManager 下一次送 DHCPDISCOVER 才拿得到位址（再 \d+ 秒）/);
+  await expect(out(page)).not.toContainText('IP4.ADDRESS[1]');
+  for (let k = 0; k < 16; k++) await tick(page, 0.25);
+  await typeCmd(page, 'clear', 'nmcli device show eth0');
+  await expect(out(page)).toContainText(/GENERAL\.STATE: +100 \(connected\)/);
+  await expect(out(page)).toContainText(/IP4\.ADDRESS\[1\]: +10\.0\.10\.\d+\/24/);
+  // journal：開機那一段的失敗、手動啟用、拿到租約
+  await typeCmd(page, 'clear', 'journalctl -u NetworkManager -o cat --no-pager | grep -c "Activation: failed for connection"');
+  await expect(L.filter({ hasText: /^2\d{3}$/ })).toHaveCount(1);
+  await typeCmd(page, 'clear', 'journalctl -u NetworkManager -o cat --no-pager -n 12');
+  await expect(L.filter({ hasText: /^device \(eth0\): Activation: starting connection 'netplan-eth0' \([0-9a-f-]{36}\)$/ })).toHaveCount(1);
+  await expect(L.filter({ hasText: /^dhcp4 \(eth0\): state changed new lease, address=10\.0\.10\.\d+$/ })).toHaveCount(1);
+  await expect(L.filter({ hasText: /^device \(eth0\): Activation: successful, device activated\.$/ })).toHaveCount(1);
+  expect(await scan(page, '#panel', 'nmcli')).toEqual([]);
 });

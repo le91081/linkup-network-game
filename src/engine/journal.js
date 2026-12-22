@@ -12,6 +12,7 @@ import { fmtIp6 } from './ip6.js';
 import { ramOf } from './proctab.js';
 import { bootIdAt, dmiOf, machineIdOf, uuidDashed } from './dmi.js';
 import { jrEvents } from './jrlog.js';
+import { nmLog, nmRunsOf } from './netman.js';
 
 const UPTIME0 = 273600; // 關卡開始時已經開機多久（engine/ops.js 的 UPTIME0；不 import ops.js，免得循環）
 const LOG = { kern: 0, user: 1, mail: 2, daemon: 3, auth: 4, syslog: 5, cron: 9, authpriv: 10 };
@@ -24,8 +25,11 @@ export const K_BUILD = {
 export const SD_FEATURES = '+PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified';
 
 /** 程式的名稱與執行檔：/usr/lib/systemd/systemd-resolved → systemd-resolved（dbus 的 cmd 開頭有 @） */
-const exeOf = (cmd) => { const w = String(cmd || '').split(' ')[0].replace(/^@/, ''); return w.startsWith('/') ? w : w ? '/usr/bin/' + w : null; };
-const progOf = (cmd) => { const w = String(cmd || '').split(' ')[0].replace(/^@/, ''); return w ? w.split('/').pop() : null; };
+const exe1 = (cmd) => { const w = String(cmd || '').split(' ')[0].replace(/^@/, ''); return w.startsWith('/') ? w : w ? '/usr/bin/' + w : null; };
+const prog1 = (cmd) => { const w = String(cmd || '').split(' ')[0].replace(/^@/, ''); return w ? w.split('/').pop() : null; };
+// 同一個程式寫的每一行都要算一次：記下來（NetworkManager 一直要不到位址的時候一次幾萬行）
+const memo = (fn) => { const m = new Map(); return (cmd) => { if (!m.has(cmd)) m.set(cmd, fn(cmd)); return m.get(cmd); }; };
+const exeOf = memo(exe1), progOf = memo(prog1);
 /** 這台的網路卡用哪個驅動（核心印的訊息照驅動不同）：虛擬機器 vmxnet3、Dell 伺服器板載的 BCM5720 是 tg3、桌機與筆電是 Intel 的 e1000e */
 function nicDrv(dev, dmi) {
   if (dmi.virt) return { drv: 'vmxnet3', bus: (k) => `0000:${(0x0b + k * 8).toString(16).padStart(2, '0')}:00.0`, speed: 10000 };
@@ -70,7 +74,8 @@ export function journalOf(state, dev, o = {}) {
   }
   out.sort((a, b) => a.t - b.t || a.seq - b.seq);
   // 每一筆的 _HOSTNAME：記錄的那一刻核心的主機名稱
-  for (const e of out) { e.host = o.host ? o.host(e.t, e.boot) : 'localhost'; delete e.seq; }
+  // seq 不留（delete 會讓物件變成字典模式，一次幾萬筆的時候之後每一次讀都變慢）
+  for (const e of out) { e.host = o.host ? o.host(e.t, e.boot) : 'localhost'; e.seq = undefined; }
   return out;
 }
 
@@ -242,11 +247,15 @@ function bootEntries(state, dev, bt, end, o, out) {
     // 整體的狀態只在改變的時候印：第一張卡開始連線是 CONNECTING，連好是 CONNECTED_SITE，有預設路由才是 CONNECTED_GLOBAL
     let nmSt = 'DISCONNECTED', lastAct = null;
     const nmState = (t, v) => { if (nmSt !== v) { nmSt = v; N(t, `manager: NetworkManager state is now ${v}`); } };
+    // DHCP 要不到位址的那幾段（engine/netman.js）：開機時就要不到的，開機紀錄裡沒有租約，之後的失敗、重試、拿到位址接在後面
+    const fails = [];
     eths.forEach((i, k) => {
       const t = nm.t + 0.12 + k * 0.01;
       N(t, `manager: (eth${k}): new Ethernet device (/org/freedesktop/NetworkManager/Devices/${k + 2})`);
       N(t, `device (eth${k}): state change: unmanaged -> unavailable (reason 'managed', sys-iface-state: 'external')`);
-      const up = !!(o.carrier && o.carrier(i.id, at(t)));
+      const runs = nmRunsOf(state, dev, i, bt.key), boot0 = !!(runs[0] && runs[0].atBoot);
+      const up = boot0 || !!(o.carrier && o.carrier(i.id, at(t)));
+      if (runs.length) fails.push({ i, k, runs, boot0 });
       if (!up) return;
       const lt = t + 2.2 + g('lk' + k, 1.2);
       if (nic.drv === 'tg3') { K(lt - 0.01, `tg3 ${nic.bus(k)} eth${k}: Link is up at 1000 Mbps, full duplex`); K(lt - 0.01, `tg3 ${nic.bus(k)} eth${k}: Flow control is on for TX and on for RX`); K(lt - 0.01, `tg3 ${nic.bus(k)} eth${k}: EEE is enabled`); }
@@ -261,16 +270,16 @@ function bootEntries(state, dev, bt, end, o, out) {
       if (nmSt === 'DISCONNECTED') nmState(lt, 'CONNECTING');
       N(lt, `device (eth${k}): state change: prepare -> config (reason 'none', sys-iface-state: 'managed')`);
       N(lt, `device (eth${k}): state change: config -> ip-config (reason 'none', sys-iface-state: 'managed')`);
-      const ip = o.ip && o.ip(i.id, at(lt)), gw = !!(o.gw && o.gw(i.id));
-      if (o.dhcp && o.dhcp(i.id)) {
+      const ip = boot0 ? null : o.ip && o.ip(i.id, at(lt)), gw = !!(o.gw && o.gw(i.id)), dh = boot0 || !!(o.dhcp && o.dhcp(i.id));
+      if (dh) {
         N(lt + 0.01, `dhcp4 (eth${k}): activation: beginning transaction (timeout in 45 seconds)`);
         if (ip) {
           N(lt + 1.02, `dhcp4 (eth${k}): state changed new lease, address=${ip.split('/')[0]}`);
           if (gw) N(lt + 1.02, `policy: set 'netplan-eth${k}' (eth${k}) as default for IPv4 routing and DNS`);
         }
       } else if (ip && gw) N(lt + 0.02, `policy: set 'netplan-eth${k}' (eth${k}) as default for IPv4 routing and DNS`);
-      if (ip || !(o.dhcp && o.dhcp(i.id))) {
-        const a = lt + (o.dhcp && o.dhcp(i.id) ? 1.04 : 0.04);
+      if (ip || !dh) {
+        const a = lt + (dh ? 1.04 : 0.04);
         N(a, `device (eth${k}): state change: ip-config -> ip-check (reason 'none', sys-iface-state: 'managed')`);
         N(a, `device (eth${k}): state change: ip-check -> secondaries (reason 'none', sys-iface-state: 'managed')`);
         N(a, `device (eth${k}): state change: secondaries -> activated (reason 'none', sys-iface-state: 'managed')`);
@@ -282,6 +291,14 @@ function bootEntries(state, dev, bt, end, o, out) {
     });
     // 每張卡都處理過了（有線的都連好、沒插線的等著）
     if (lastAct != null) N(lastAct + 0.005, 'manager: startup complete');
+    // 整體的狀態（DISCONNECTED / CONNECTING）只有開機時沒有別張卡連好的才印，而且只印第一張要不到位址的
+    fails.forEach(({ i, k, runs, boot0 }, n) => {
+      const v6 = i.rt && i.rt.v6, o2 = {
+        dev: `eth${k}`, con: `netplan-eth${k}`, uuid: uuidDashed(machineIdOf({ id: dev.id + '#nm' + k, model: '', name: '' })),
+        glob: lastAct == null && n === 0, gw6: !!(v6 && v6.gw != null), fmt: fmtIp,
+      };
+      runs.forEach((r, m) => nmLog(r, end, { ...o2, skip: m === 0 && boot0 }, (t, msg, pr) => N(t - bt.b, msg, pr)));
+    });
   }
   const pk = by.polkitd;
   unit(pk, 'Authorization Manager');

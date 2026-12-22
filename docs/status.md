@@ -121,6 +121,7 @@
 | DHCP 租約 | 租約長度、過半續約、`sudo dhcpcd -k eth0` / `sudo dhcpcd -n eth0`（Ubuntu 24.04 沒有 `dhclient`）、到期、伺服器失聯時沿用舊租約 | 1-3、10-1 |
 | 衝突偵測 | 伺服器發放前先 ping；IP 位址衝突會標示出來 | 10-1 |
 | APIPA 與 IPv4LL | 拿不到租約時沒有 IPv4 位址（照 Ubuntu 24.04 的 NetworkManager，場景寫「要不到 IP」）；手動跑的 `dhcpcd` 才用 169.254.x.x | 1-3 |
+| NetworkManager 的重試 | 照 1.46：每次等 45 秒、四次都失敗之後封鎖 300 秒，DHCP 修好之後等下一次送 DISCOVER；`nmcli` 的狀態（70 / 30 / 只有 IPv6 時 100）與 journal 的每一次失敗跟著時間；`sudo nmcli connection up` 馬上重試 | 1-3、8-4 |
 | DNS 查詢 | 自己架的 DNS 伺服器（A / CNAME / MX / PTR、每筆的 TTL）、用戶端依 TTL 快取（`resolvectl show-cache` / `flush-caches`）、`nslookup` 直接問伺服器不看快取、`-type=mx` 與反查、家用路由器的 DNS 代理；AAAA、轉送器、遞迴查詢 | 3-7、9-7、10-8 |
 | DNS 的次要伺服器與 DNSSEC | 主要 / 次要伺服器：SOA（serial、refresh、retry、expire）、次要伺服器照 refresh 用 UDP 53 問 serial、比較大才用 TCP 53 做 AXFR（改了記錄沒加 serial 就永遠是舊的），allow-transfer 比對主要伺服器看到的來源（NAT 之後），NOTIFY，retry，超過 expire 回 SERVFAIL；公共 resolver 遞迴查詢委派出去的區域（問不到或驗證失敗換下一台權威伺服器）；DNSSEC：簽章的有效期間、自動重新簽章、KSK 與父網域 DS 的對應，會驗證的 resolver（Google、Cloudflare）bogus 就回 SERVFAIL 加 EDE，不驗證的照常回答；`dig @伺服器`、`soa`、`axfr`、`dnskey`、`+dnssec`（RRSIG、ad）、`+cd`、`delv`；BIND 的 `rndc zonestatus \| refresh \| retransfer \| notify \| sign \| signing -list`；DNS 分頁的 SOA、區域轉送、DNSSEC 與次要伺服器的卡片 | 11-18、6-23 |
 | NAT | PAT、一對一靜態 NAT、連接埠轉發、用 ACL 指定範圍、NAT 例外；可以查看轉換表 | 1-4、2-1、18-5 |

@@ -11,7 +11,7 @@
 | --- | --- |
 | 正在做 | 第 65 階段：第 64 階段查到的 18 項（下面的 (j1) – (j19)） |
 | 做好的 | 第 1 – 64 階段（第 64 階段最後做的是主機的 `lsof`、`nmap` 與沒有 DHCP 時的 169.254）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (j4)、(j7)、(j9)、(j10)、(j11)、(j12)、(j14)、(j15)、(j17) 時查到的十四項（第 65 階段的表，❓） |
+| 等你決定 | 做 (j4)、(j7)、(j9)、(j10)、(j11)、(j12)、(j14)、(j15)、(j17)、(j18) 時查到的十七項（第 65 階段的表，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -63,7 +63,9 @@
 | Postfix 錯太多次的時機 | ❓ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：錯誤次數在讀下一個指令之前檢查，第 20 次錯的那個指令照常回它的錯誤（502、503、501…），接著馬上送 `421 4.7.0 <主機名稱> Error: too many errors` 關掉；遊戲的 Postfix 模型只在不認得的指令檢查，第 20 次的回應直接換成 421（STARTTLS 的 501 / 554、AUTH 的 503 有算次數，但不會在那一次就送 421）。要不要照原始碼改 | 小 |
 | SNMP 的介面表沒有虛擬介面 | ❓ | 做 (j17d) 時查到的（Catalyst 9300、IOS XE 16.6.2 的 snmpwalk）：真的 IOS 的 ifTable 有 SVI（Vlan1、Vlan228…）、Loopback、Null0 等，ipAddrTable 裡的位址常常就在 SVI 上（那台交換器只有 Vlan228 一列）；遊戲的代理的 ifTable 只有實體埠，所以 SVI、Loopback、子介面、Tunnel、Port-channel 的位址都不在 ipAddrTable 裡（snmp-interfaces 也看不到）。要不要把虛擬介面加進 ifTable（ifIndex 接在實體埠後面、ifType 照 IANA：propVirtual 53、softwareLoopback 24、tunnel 131、ieee8023adLag 161、l2vlan 135…） | 中等 |
 | SNMP 的 IP-MIB 其他物件 | ❓ | 做 (j17d) 時查到的（同一份 snmpwalk）：ip 群組除了 ipAddrTable 還有 ipForwarding（那台交換器是 2，沒開路由）、ipDefaultTTL（255）、ipReasmTimeout（30）與 ipRouteTable / ipNetToMediaTable 等；遊戲的代理只有 ipAddrTable，`snmpwalk ip` 只看得到這張表。要不要照各廠商補上（值要再查） | 中等 |
-| (j18) DHCP 失敗時 NetworkManager 的狀態 | ⬜ | 改 169.254 時查到的（NetworkManager 1.46 的說明文件）：DHCP 要不到位址時，遊戲的 `nmcli` 一直是 `70 (connecting (getting IP configuration))`。真的會等 `ipv4.dhcp-timeout`（預設 45 秒）逾時；`ipv4.may-fail` 預設 yes，IPv6 拿到位址的話照樣是 connected，IPv6 也沒有的話這次連線失敗、回到 `30 (disconnected)` 再自動重試（`autoconnect-retries` 預設 4 次，用完之後過一段時間才再試）。照這樣做：`nmcli` 的狀態與 journal 的訊息跟著時間變，DHCP 修好之後要等到下一次重試才拿到位址 | 中等 |
+| nmcli 的連線名稱 | ❓ | 做 (j18) 時查到的：Ubuntu 24.04 用 netplan 設定的網卡，NetworkManager 的連線叫 `netplan-eth0`（journal 裡已經是這個名稱），遊戲的 `nmcli connection show`、`nmcli device` 的 CONNECTION 與 `nmcli connection up` 用的是 `eth0`。建議：連線名稱改成 `netplan-eth0`（`eth0` 照樣認得、說明提醒）；UUID 跟 journal 用同一個 | 小 |
+| `nmcli connection up` 要等連好才回來 | ❓ | 做 (j18) 時查到的：真的 `nmcli connection up` 會等到這一次啟用完成（預設 `--wait` 90 秒）才印 `Connection successfully activated`；DHCP 要不到的話逾時之後印 `Error: Connection activation failed: …` 的錯誤（確切的字與結束狀態要查證）。遊戲一律馬上印成功。建議：照真的等（模擬時鐘），Ctrl+C 中斷 | 中等 |
+| `nmcli device` 的排列順序 | ❓ | 做 (j18) 時想到的（還要查證 nmcli 的 devices.c）：nmcli 的裝置清單好像是照狀態排（connected 在前面），網卡要不到位址的時候 `lo` 應該排在 `eth0` 前面；遊戲一律網卡在前、`lo` 最後。建議：查證之後照真的排 | 小 |
 | (j19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡

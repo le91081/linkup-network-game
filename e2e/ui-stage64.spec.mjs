@@ -3800,8 +3800,9 @@ test('沒有 DHCP 時的 169.254：Ubuntu 的 NetworkManager 要不到位址就�
   await expect(out(page)).toContainText('link/ether');
   await expect(out(page)).not.toContainText('inet 169.254.');
   await expect(out(page)).toContainText('eth0 沒有 IPv4 位址：DHCP 沒有回應');
+  // NetworkManager 從開機（三天多以前）就要不到：現在是四次都失敗之後的封鎖期（engine/netman.js）
   await typeCmd(page, 'clear', 'nmcli device show eth0');
-  await expect(out(page)).toContainText('70 (connecting (getting IP configuration))');
+  await expect(out(page)).toContainText('30 (disconnected)');
   await expect(out(page)).not.toContainText('IP4.ADDRESS[1]');
   // 手動跑 dhcpcd：DISCOVER 沒有回應，5 秒後開始 IPv4LL，ARP 探測過才用
   await typeCmd(page, 'clear', 'sudo dhcpcd -4 eth0');

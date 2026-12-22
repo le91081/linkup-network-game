@@ -1073,7 +1073,11 @@ export class Scene3D {
           sub = t.length > 22 ? t.slice(0, 12) + '…' + t.slice(-8) : t;
           cls = 'on';
         }
-        else if (!i && d.ifaces.some((x) => x.mode === 'dhcp' && x.rt.link && x.rt.ip == null && x.rt.note)) { sub = '要不到 IP（DHCP 沒有回應）'; cls = 'warn'; }
+        else if (!i && d.ifaces.some((x) => x.mode === 'dhcp' && x.rt.link && x.rt.ip == null && x.rt.note)) {
+          // DHCP 伺服器已經有回應、NetworkManager 還在等下一次送 DISCOVER（engine/netman.js）
+          const wait = d.ifaces.some((x) => x.mode === 'dhcp' && x.rt.link && x.rt.ip == null && /下一次送 DHCPDISCOVER/.test(x.rt.note || ''));
+          sub = wait ? '要不到 IP（等下一次 DHCPDISCOVER）' : '要不到 IP（DHCP 沒有回應）'; cls = 'warn';
+        }
         else if (!i) { sub = wl && wl.wifi.ssid && !wl.rt.assoc ? 'Wi-Fi 未連線' : '未設定 IP'; cls = 'off'; }
         else if (!i.rt.link) { sub = fmtIp(i.rt.ip) + ' · 未連線'; cls = 'off'; }
         else if (victims.has(d.id)) { sub = fmtIp(i.rt.ip) + ' · 被 SYN flood 塞滿'; cls = 'warn'; }
