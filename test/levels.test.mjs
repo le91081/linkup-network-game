@@ -20463,6 +20463,16 @@ console.log('\nIOS 的 sysDescr 是 show version 開頭的四行（第 65 階段
   const k = out.indexOf('Version :');
   ok(k > 0 && out[k + 1] === 'Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.5, RELEASE SOFTWARE (fc1)' && out[k + 4] === 'Compiled Tue 30-Jan-24 15:48 by mcpre' && out[k + 5] === '' && out[k + 6] === 'advertisement version: 2',
     'show cdp neighbors detail：Version 底下是對面的四行（CDP 不截），空一行再 advertisement version: 2');
+  // ── 第 66 階段 (k10)：show version 的開頭也是這四行；2960-CX 的映像檔是 c2960cx-universalk9-mz ──
+  const sv = (st, id) => { const o = [], Q = iosSession(() => st.devices[id], () => st); iosRun({ state: st, showTrace() {} }, id, Q, 'show version', (x) => o.push(x)); return o; };
+  const a1 = sv(s, 'sw1'), a2 = sv(s, 'core'), s95 = lv('l95'), a3 = sv(s95, 'hq');
+  ok(a1.slice(0, 5).join('\n') === v('sw1').join('\n') + '\n' && a1.includes('System image file is "flash:c2960cx-universalk9-mz.152-7.E10.bin"'),
+    '　2960-CX 的 show version：開頭就是 sysDescr 那四行（C2960CX-UNIVERSALK9-M、fc3、Copyright、Compiled），空一行；映像檔是 c2960cx-universalk9-mz.152-7.E10.bin（c2960c405ex 是 2960-C 的）');
+  ok(a2[0] === 'Cisco IOS XE Software, Version 17.09.05' && a2.slice(1, 5).join('\n') === v('core').join('\n') && a2[5] === ''
+    && a3[0] === 'Cisco IOS XE Software, Version 17.09.05a' && a3[1] === 'Cisco IOS Software [Cupertino], ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version 17.9.5a, RELEASE SOFTWARE (fc1)' && a3[4] === 'Compiled Mon 12-Feb-24 12:05 by mcpre',
+  '　IOS XE（Catalyst 9300、ISR 4331）：先一行 Cisco IOS XE Software, Version，接著同樣的四行（9300 是 CAT9K_IOSXE，不是 X86_64_LINUX_IOSD；fc 照映像，不是一律 fc3）');
+  const { IMAGES } = await import('../src/engine/files.js');
+  ok(IMAGES['c2960cx-universalk9-mz.152-7.E8.bin'] && IMAGES['c2960cx-universalk9-mz.152-7.E10.bin'] && !Object.keys(IMAGES).some((k) => /c2960c405ex/.test(k)), '　原廠映像的清單：2960-CX 的 E8、E10 都是 c2960cx-universalk9-mz');
 }
 console.log('\nAsterisk 回陌生來源的 SIP 要求是 401（第 65 階段：engine/udpsrv.js 的 pjsipOptions，res_pjsip 的 artificial endpoint）');
 {

@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k10) show version 的開頭與映像名稱 | ⬜ | 做 (j11) 時查到的：show version 開頭沒有 Copyright 與 Compiled 兩行；2960-CX 的軟體名稱寫成 `C2960c405ex-UNIVERSALK9-M`、fc 都是 fc2（真的是 `C2960CX-UNIVERSALK9-M`，E8 是 fc1、E10 是 fc3；c2960c405 是 2960-C 的映像，2960-CX 的映像檔是 `c2960cx-universalk9-mz.152-7.E10.bin`）；Catalyst 9300 寫成 `X86_64_LINUX_IOSD-UNIVERSALK9-M`（真的是 `CAT9K_IOSXE`）。照 (j11) 查到的改 show version（Copyright 與 Compiled 兩行、軟體名稱、fc 號碼）；映像檔名也改，關卡與測試裡的檔名跟著改 | 小 |
 | (k11) Nexus 與 SD-WAN Edge 的 sysDescr | ⬜ | 做 (j11) 時查到的：Nexus 9000 的 sysDescr 與 CDP 的版本還是一行的 `Cisco Nexus Operating System (NX-OS) Software, Version …`，Catalyst 8300（SD-WAN）是 `Cisco IOS XE Software, Version 17.09.05a`，都沒有查證過。查真的字串再改（sysDescr 與 CDP 的版本） | 小 |
 | (k12) SNMP 的介面表加上虛擬介面 | ⬜ | 做 (j17d) 時查到的（Catalyst 9300、IOS XE 16.6.2 的 snmpwalk）：真的 IOS 的 ifTable 有 SVI（Vlan1、Vlan228…）、Loopback、Null0 等，ipAddrTable 裡的位址常常就在 SVI 上（那台交換器只有 Vlan228 一列）；遊戲的代理的 ifTable 只有實體埠，所以 SVI、Loopback、子介面、Tunnel、Port-channel 的位址都不在 ipAddrTable 裡（snmp-interfaces 也看不到）。把虛擬介面加進 ifTable（ifIndex 照各廠商的編法、ifType 照 IANA：propVirtual 53、softwareLoopback 24、tunnel 131、ieee8023adLag 161、l2vlan 135…），它們的位址進 ipAddrTable，snmp-interfaces 也看得到 | 中等 |
 | (k13) SNMP 的 IP-MIB 其他物件 | ⬜ | 做 (j17d) 時查到的（同一份 snmpwalk）：ip 群組除了 ipAddrTable 還有 ipForwarding（那台交換器是 2，沒開路由）、ipDefaultTTL（255）、ipReasmTimeout（30）與 ipRouteTable / ipNetToMediaTable 等；遊戲的代理只有 ipAddrTable，`snmpwalk ip` 只看得到這張表。照各廠商補上（值先查證） | 中等 |
@@ -61,6 +60,7 @@
 | vsftpd 的 P@SW 與 EPRT | ❓ | 做 (k5) 時查到的（vsftpd 3.0 的 postlogin.c）：`P@SW` 是 PASV 的別名（同一個分支，EPSV ALL 之後不在 550 的清單裡，回 `500 Unknown command.`）；EPRT 走 handle_eprt（不看 epsv_all，成功是 `200 EPRT command successful. Consider using EPSV.`）。nmap 的 vsftpd 模型兩個都回 `500 Unknown command.`。建議：照原始碼補上（EPRT 的檢查照 handle_eprt 查證） | 小 |
 | Postfix 一行太長 | ❓ | 做 (k6) 時查到的（Postfix 3.8.6 的 smtpd_chat.c 的 smtpd_chat_query_limit）：超過 line_length_limit 的一行不回錯誤、不算次數，前面的部分照一般的指令處理、後面的丟掉（記一筆 warning：request longer than）；遊戲的 Postfix 模型回 `500 5.5.0 Error: line too long`。建議：照原始碼改（smtp_get 的 SKIP 與 limit 的值再查證） | 小 |
 | SIP 的用戶端工具 | ❓ | 做 (k9) 時查到的：Asterisk 的 endpoint 與 REGISTER 做好了，但遊戲裡沒有會註冊或帶帳號密碼的用戶端：nmap 的 sip-enum-users（REGISTER 一個一個分機試）、sip-brute（REGISTER 猜密碼）、SIPVicious 的 svwar 都還沒有，l95 也沒有真的電話。建議：先做 nmap 的 sip-enum-users 與 sip-brute（照 sip.lua 與腳本的原始碼） | 中等 |
+| NX-OS 的 show version 開頭 | ❓ | 做 (k10) 時查到的：遊戲的 Nexus 的 show version 是 `Cisco Nexus Operating System (NX-OS) Software`、`  NXOS: version …`、`  NXOS image file is: …` 再接 IOS 的 `Technical Support:` 那一行；真的 NX-OS 開頭是 `TAC support: http://www.cisco.com/tac`、Copyright（2002 起）與授權的說明，接著 Software 區塊（BIOS、NXOS 的版本、映像檔、編譯時間）、Hardware 區塊。建議：查真的 10.3 的輸出再照著改 | 小 |
 | (k19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡

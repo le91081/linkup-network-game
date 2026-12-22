@@ -25,7 +25,7 @@ import { iosClock, deviceTime, ntpInfo, ntpNums, logRows, clearLog, syslogStats,
 import { quietLeft } from '../engine/remote.js';
 import { counters, clearCounters, clearedAt, spanDest, rspanReach, debugOf, setDebug, consoleRows } from '../engine/wire.js';
 import { DEBUG_KINDS } from '../engine/debug.js';
-import { ensureFlash, IMAGES, PLATFORM, fsName, flashUsed, buildOf, installedImgs, imgTag, xe1710, iosSshVer } from '../engine/files.js';
+import { ensureFlash, IMAGES, PLATFORM, fsName, flashUsed, buildOf, installedImgs, imgTag, xe1710, iosSshVer, iosHead } from '../engine/files.js';
 import { hostKey, vtyMode, sshMethods } from '../engine/remote.js';
 import { pubLine } from '../engine/sshkeys.js';
 import { iosSshProf } from './ssh-wire.js';
@@ -2090,13 +2090,11 @@ function versionLines(st, d) {
   ensureFlash(d);
   const p = PLATFORM[d.model], fw = d.fw || {}, fs = fsName(d);
   const xeVer = (fw.image || '').match(/\.(\d+\.\d+\.\d+\w*)\.SPA/) || (fw.mode === 'install' && d.flash && d.flash.files['packages.conf'] ? [0, imgTag(d.flash.files['packages.conf'].img)] : null);
-  const codename = { '16.12': 'Gibraltar', '17.3': 'Amsterdam', '17.6': 'Bengaluru', '17.9': 'Cupertino', '17.12': 'Dublin' }[String(fw.ver).split('.').slice(0, 2).join('.')] || 'Cupertino';
+  // 開頭：IOS XE 先一行「Cisco IOS XE Software, Version 17.09.05a」，接著跟 IOS 一樣是 sysDescr 那四行（軟體名稱、Technical Support、Copyright、Compiled：engine/files.js 的 iosBanner）
   const head = p === 'n9k'
-    ? ['Cisco Nexus Operating System (NX-OS) Software', `  NXOS: version ${fw.ver}`, `  NXOS image file is: bootflash:///${fw.image}`]
-    : xeVer
-      ? [`Cisco IOS XE Software, Version ${xeVer[1]}`, `Cisco IOS Software [${codename}], ${p === 'isr4300' ? 'ISR' : 'Catalyst L3 Switch'} Software (X86_64_LINUX_IOSD-UNIVERSALK9-M), Version ${fw.ver}, RELEASE SOFTWARE (fc3)`]
-      : [`Cisco IOS Software, C2960CX Software (C2960c405ex-UNIVERSALK9-M), Version ${fw.ver}, RELEASE SOFTWARE (fc2)`];
-  return [...head, 'Technical Support: http://www.cisco.com/techsupport', '', `${host(d)} uptime is ${upText(uptimeOf(st, d))}`, 'System returned to ROM by reload',
+    ? ['Cisco Nexus Operating System (NX-OS) Software', `  NXOS: version ${fw.ver}`, `  NXOS image file is: bootflash:///${fw.image}`, 'Technical Support: http://www.cisco.com/techsupport']
+    : [...(xeVer ? [`Cisco IOS XE Software, Version ${xeVer[1]}`] : []), ...iosHead(p, fw.ver)];
+  return [...head, '', `${host(d)} uptime is ${upText(uptimeOf(st, d))}`, 'System returned to ROM by reload',
     `System image file is "${fs}:${fw.image}"`, '', `cisco ${CATALOG[d.model].title.replace(/^Cisco /, '')} processor with 4194304K bytes of memory.`,
     `${d.ports.length} Gigabit Ethernet interfaces`, ...(d.flash ? [`${Math.round(d.flash.size / 1024)}K bytes of ${fs === 'flash' ? 'flash-simulated non-volatile configuration memory' : 'flash memory at bootflash:'}.`] : []), '',
     confregLine(st, d), ...(p === 'cat9k' ? ['', 'Switch Ports Model              SW Version        SW Image              Mode', '------ ----- -----              ----------        ----------            ----',

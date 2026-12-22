@@ -12,7 +12,7 @@
 // state.dyn.ndCnt[設備]    = { cdpOut, cdpIn, lldpOut, lldpIn }                       show cdp / lldp traffic
 import { CATALOG, linkInfo } from './model.js';
 import { fmtIp } from './ip.js';
-import { factoryVer, iosBanner, isCiscoOs, PLATFORM } from './files.js';
+import { factoryVer, iosBanner, iosHead, isCiscoOs, PLATFORM } from './files.js';
 
 const isPhone = (d) => !!(CATALOG[d.model] || {}).phone;
 
@@ -84,7 +84,7 @@ export function versionOf(d) {
   if (ios) return ios.join('\r\n');
   if (isPhone(d)) return CATALOG[d.model].vendor === 'Cisco' ? 'sip88xx.14-2-1-0101-27' : 'Yealink SIP-T54W 96.86.0.70';
   if (PLATFORM[d.model] === 'n9k') return `Cisco Nexus Operating System (NX-OS) Software, Version ${v || '10.3(4a)'}`;
-  if (PLATFORM[d.model] === 'c2960cx') return `Cisco IOS Software, C2960CX Software (C2960c405ex-UNIVERSALK9-M), Version ${v || '15.2(7)E10'}, RELEASE SOFTWARE (fc2)`;
+  if (PLATFORM[d.model] === 'c2960cx') return iosHead('c2960cx', v || '15.2(7)E10').join('\r\n');
   if (ciscoAp(d)) return 'Cisco AP Software, (ap1g7), C9120, RELEASE SOFTWARE, Version 17.9.5.47';
   if (d.kind === 'ap') return 'UniFi U6-Lite 6.6.77';
   return `Cisco IOS XE Software, Version ${v || '17.09.05a'}`;

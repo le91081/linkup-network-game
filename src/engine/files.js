@@ -35,10 +35,10 @@ function hex(s, n) {
 /** 檔案的 MD5（模擬：由內容推導，同樣的內容永遠得到同樣的值） */
 export const md5Of = (content) => hex(String(content), 32);
 
-/** 原廠的映像檔。md5 是原廠公布的值，下載回來的檔案要和它一樣才是完整的 */
+/** 原廠的映像檔（2960-CX 是 c2960cx-universalk9-mz，c2960c405ex 是 2960-C 的）。md5 是原廠公布的值，下載回來的檔案要和它一樣才是完整的 */
 export const IMAGES = Object.fromEntries([
-  ['c2960c405ex-universalk9-mz.152-7.E8.bin', 'c2960cx', '15.2(7)E8', 26117632],
-  ['c2960c405ex-universalk9-mz.152-7.E10.bin', 'c2960cx', '15.2(7)E10', 26183168],
+  ['c2960cx-universalk9-mz.152-7.E8.bin', 'c2960cx', '15.2(7)E8', 26117632],
+  ['c2960cx-universalk9-mz.152-7.E10.bin', 'c2960cx', '15.2(7)E10', 26183168],
   ['isr4300-universalk9.16.12.04.SPA.bin', 'isr4300', '16.12.4', 594305024],
   ['isr4300-universalk9.17.03.04a.SPA.bin', 'isr4300', '17.3.4a', 648017920],
   ['isr4300-universalk9.17.06.05.SPA.bin', 'isr4300', '17.6.5', 689143808],
@@ -81,12 +81,20 @@ export function iosBanner(p, ver) {
     : `Cisco IOS Software [${XE_TRAIN[String(ver).split('.').slice(0, 2).join('.')]}], ${p === 'cat9k' ? 'Catalyst L3 Switch Software (CAT9K_IOSXE)' : 'ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M)'}`;
   return [`${sw}, Version ${ver}, RELEASE SOFTWARE (${fc})`, 'Technical Support: http://www.cisco.com/techsupport', `Copyright (c) 1986-${year} by Cisco Systems, Inc.`, `Compiled ${at} by mcpre`];
 }
+/** iosBanner；沒有這個映像的編譯資訊（不知道 fc 與編譯時間）的話，只有軟體名稱那一行與 Technical Support */
+export function iosHead(p, ver) {
+  const b = iosBanner(p, ver);
+  if (b) return b;
+  const sw = p === 'c2960cx' ? 'Cisco IOS Software, C2960CX Software (C2960CX-UNIVERSALK9-M)'
+    : `Cisco IOS Software [${XE_TRAIN[String(ver).split('.').slice(0, 2).join('.')] || 'Cupertino'}], ${p === 'cat9k' ? 'Catalyst L3 Switch Software (CAT9K_IOSXE)' : 'ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M)'}`;
+  return [`${sw}, Version ${ver}, RELEASE SOFTWARE`, 'Technical Support: http://www.cisco.com/techsupport'];
+}
 /** 沒有 d.fw 的設備（還沒用到 flash）：出廠的版本 */
 export const factoryVer = (p) => (FACTORY[p] ? IMAGES[FACTORY[p]].ver : null);
 
 /** 出廠時裝的版本 */
 const FACTORY = {
-  c2960cx: 'c2960c405ex-universalk9-mz.152-7.E10.bin', isr4300: 'isr4300-universalk9.17.09.05a.SPA.bin', cat9k: 'cat9k_iosxe.17.09.05.SPA.bin',
+  c2960cx: 'c2960cx-universalk9-mz.152-7.E10.bin', isr4300: 'isr4300-universalk9.17.09.05a.SPA.bin', cat9k: 'cat9k_iosxe.17.09.05.SPA.bin',
   n9k: 'nxos64-cs.10.3.4a.M.bin', FGT_60F: 'FGT_60F-v7.4.7.F-build2731-FORTINET.out', FGT_100F: 'FGT_100F-v7.4.7.F-build2731-FORTINET.out',
 };
 /** flash 的容量（位元組，格式化之後可以用的空間） */
