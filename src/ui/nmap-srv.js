@@ -973,6 +973,7 @@ function mysqlTls(ver, certs, sni) {
 }
 /**
  * MySQL 8.0：連上就送 Handshake v10（版本、連線編號、20 個位元組的 salt、caching_sha2_password）；收到不是 HandshakeResponse 的東西回錯誤關掉。
+ * 跟 lineSrv 一樣送完 Handshake 才讀（server_mpvio_write_packet 之後才 read_packet）：在那之前到的資料在核心的緩衝區裡等，回應比 Handshake 晚。
  * o.tls：SSL request（32 個位元組、能力旗標有 CLIENT_SSL）之後 SSL_accept（parse_client_handshake_packet），之後的封包在 TLS 裡、序號從 2 起
  */
 function mysqlSrv(ver, seed, o = {}) {
@@ -982,26 +983,31 @@ function mysqlSrv(ver, seed, o = {}) {
   // generate_user_salt（crypt_genhash_impl.cc）：亂數的每個位元組 & 0x7f，0 變 1、$ 變 %（要是合法的 UTF-8）
   const salt = noiseBytes('salt' + seed + id, 20, 0, 0x7f).replace(/[\0$]/g, (c) => (c === '\0' ? '\x01' : '%'));
   const p = C(10) + ver + '\0' + le32(id) + salt.slice(0, 8) + '\0' + '\xff\xff' + C(0xff) + '\x02\0' + '\xff\xdf' + C(21) + '\0'.repeat(10) + salt.slice(8) + '\0' + 'caching_sha2_password\0';
-  let buf = '', done = false, want = 1;
+  let buf = '', done = false, want = 1, ready = 0;
   const g = o.tls ? tlsGate(o.tls) : null;
+  const step = (b) => {
+    if (g && g.waiting) return g.feed(b);
+    if (done) return [];
+    buf += b;
+    if (buf.length < 4) return [];
+    const seq = buf.charCodeAt(3), len = buf.charCodeAt(0) | (buf.charCodeAt(1) << 8) | (buf.charCodeAt(2) << 16);
+    if (g && !g.on && seq === 1 && len >= 32 && buf.length >= 4 + len && (buf.charCodeAt(5) & 0x08)) {
+      const rest = buf.slice(4 + len);
+      buf = ''; want = 2; g.pend();
+      return rest ? g.feed(rest) : [];
+    }
+    done = true;
+    // 序號不對：Got packets out of order（ER_NET_PACKETS_OUT_OF_ORDER 1156）；序號對、內容太短：Bad handshake（1043）
+    const msg = seq !== want ? '\xff' + le16(1156) + '#08S01Got packets out of order' : '\xff' + le16(1043) + '#08S01Bad handshake';
+    return [ev(le16(msg.length) + '\0' + C(seq !== want ? want : want + 1) + msg, work()), fin()];
+  };
   return {
-    open: () => [ev(le16(p.length) + '\0' + '\0' + p, work(0.0009))],
+    open: (t = 0) => { const dt = work(0.0009); ready = t + dt; return [ev(le16(p.length) + '\0' + '\0' + p, dt)]; },
     starttls: () => (g ? g.starttls() : null),
-    data(b) {
-      if (g && g.waiting) return g.feed(b);
-      if (done) return [];
-      buf += b;
-      if (buf.length < 4) return [];
-      const seq = buf.charCodeAt(3), len = buf.charCodeAt(0) | (buf.charCodeAt(1) << 8) | (buf.charCodeAt(2) << 16);
-      if (g && !g.on && seq === 1 && len >= 32 && buf.length >= 4 + len && (buf.charCodeAt(5) & 0x08)) {
-        const rest = buf.slice(4 + len);
-        buf = ''; want = 2; g.pend();
-        return rest ? g.feed(rest) : [];
-      }
-      done = true;
-      // 序號不對：Got packets out of order（ER_NET_PACKETS_OUT_OF_ORDER 1156）；序號對、內容太短：Bad handshake（1043）
-      const msg = seq !== want ? '\xff' + le16(1156) + '#08S01Got packets out of order' : '\xff' + le16(1043) + '#08S01Bad handshake';
-      return [ev(le16(msg.length) + '\0' + C(seq !== want ? want : want + 1) + msg, work()), fin()];
+    data(b, t = 0) {
+      const out = step(b), wait = Math.max(0, ready - t);
+      if (wait && out.length) out[0] = { ...out[0], dt: (out[0].dt || 0) + wait };
+      return out;
     },
   };
 }

@@ -234,5 +234,6 @@
 
 做第 65 階段時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
 
+- (k3) MySQL 送完歡迎封包才讀（2026-12-22）：跟 (j7) 的 lineSrv 一樣，MySQL 的模型（nmap-srv.js 的 mysqlSrv）送完 Handshake v10 才讀用戶端的封包：在那之前到的（`shortport.ssl` 一連上就送的 ClientHello）在核心的緩衝區裡等，Got packets out of order 比 Handshake 晚到；ssl-cert 對 3306 先收到的是 Handshake，接著走 MySQL 的 STARTTLS
 - (k2) nmap -d3 的 pcap stats（2026-12-22）：照 scan_engine.cc 的 ultra_scan 最後與 tcpip.cc 的 pcap_print_stats：`-d3` 的時候每個有開 pcap 的掃描階段（ARP ping、raw 的主機探索與埠掃描；connect() 與一般帳號的 ping 沒有）在 Overall sending rates 後面印 `pcap stats: N packets received by filter, 0 dropped by kernel.`（LOG_PLAIN，`-oN` 也有）；N 從 begin_sniffer 開 pcap 那一刻算到這一階段結束，各階段加起來就是 Raw packets 的 Rcvd
 - (k1) nmap --stats-every 的 -sU 測試偶爾失敗（2026-12-22）：nmap 的 getCompletionFraction 最多 0.9999，掃描最後在等 UDP 重送的時候真的也會連印兩行 99.99%；遊戲照這樣印，測試卻要求每一行都比前一行大。測試改成「變大，或兩行都是 99.99%」，16 個亂數種子都過（原本的條件有 4 個不過）；遊戲的行為不變

@@ -20303,6 +20303,19 @@ console.log('\n先打招呼的伺服器（第 65 階段：ui/nmap-srv.js 的 lin
     'ssl-cert 對 25：shortport.ssl 的探測（ClientHello 裡有 0x0a，Postfix 當成一行）收到的第一筆是 220，不是 502 —— 不是 TLS，規則對不上，接著走 STARTTLS');
   const b = TR((await run(lv('l143'), 'pc1', '--script ssl-cert --script-trace -Pn -n -p 21 10.10.99.30')).out, '10.10.99.30:21');
   ok(/^< 00000000: 32 32 30 20 28 76 73 46 54 50 64 20 /.test(b[3]) && b[4] === '> CLOSE', 'ssl-cert 對 21：vsftpd 也是先收到 220');
+
+  // ── 第 66 階段 (k3)：MySQL 也是送完 Handshake v10 才讀 ──
+  const s11 = lv('l11');
+  const my = () => srvAt(s11, Object.values(s11.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp('10.10.200.11'))).id, parseIp('10.10.200.11'), 3306, { now: () => NOW }).raw();
+  const CH = '\x16\x03\x00\x00\x69\x01\x00\x00\x65\x03\x03';
+  const m1 = my(), h0 = m1.open(20)[0], me = m1.data(CH, 20.00001);
+  ok(h0.d.charCodeAt(4) === 10 && me.length === 2 && me[0].d.includes('Got packets out of order') && 20.00001 + me[0].dt > 20 + h0.dt && me[1].close === 'fin',
+    'MySQL：一連上就送的 ClientHello（序號 0）在緩衝區裡等，送完 Handshake 才讀：Got packets out of order 比 Handshake 晚，接著關掉');
+  const m2 = my(), h2 = m2.open(30)[0], ml = m2.data(CH, 30 + h2.dt + 0.01);
+  ok(ml[0].d.includes('Got packets out of order') && ml[0].dt < 0.001, 'Handshake 送出去之後才到的：照常馬上處理');
+  const c = TR((await run(lv('l11'), 'web-1', '--script ssl-cert --script-trace -Pn -n -p 3306 10.10.200.11')).out, '10.10.200.11:3306');
+  ok(c[0] === '> CONNECT' && /^> 00000000: 16 03 00 00 69 01 /.test(c[1]) && c[2] === '> SEND' && /^< 00000000: [0-9a-f]{2} 00 00 00 0a 38 2e /.test(c[3]),
+    'ssl-cert 對 3306：shortport.ssl 的探測收到的第一筆是 Handshake v10（0a、版本 8.…），不是錯誤封包');
 }
 console.log('\n網際網路上的郵件主機的 STARTTLS（第 65 階段：ui/nmap-srv.js 的 srvAt，公開 CA 簽的憑證）');
 {
