@@ -5,17 +5,18 @@
 // 用戶端：d.trust = [信任的 CA]（加入公司網域的電腦會自動裝好公司的根憑證），公開的 CA 每台都信任
 // 驗證的順序和瀏覽器、curl 一樣：誰簽的（信不信任）→ 有效期間（用「用戶端自己的時鐘」判斷）→ 名稱對不對
 import { parseIp, fmtIp } from './ip.js';
-import { deviceTime, SIM_EPOCH } from './ops.js';
+import { deviceTime, SIM_EPOCH, INET_WIKI } from './ops.js';
 import { hostOf } from './udpsrv.js';
 import { PLATFORM } from './files.js';
 
-export const PUBLIC_CAS = ['DigiCert Global Root G2', 'ISRG Root X1', 'GlobalSign Root R3'];
+// Ubuntu 24.04 的 ca-certificates 也有 ISRG Root X2（Let's Encrypt 的 ECDSA 根憑證）
+export const PUBLIC_CAS = ['DigiCert Global Root G2', 'ISRG Root X1', 'GlobalSign Root R3', 'ISRG Root X2'];
 export const CORP_CA = 'Corp Root CA';
 /**
  * 中繼 CA：根 CA 平常離線保管，實際簽發網站憑證的是它簽出來的中繼 CA。
  * 網站要把中繼憑證一起送出去（完整的憑證鏈 fullchain），用戶端才接得到自己信任的根憑證
  */
-export const INTERMEDIATES = { 'Corp Issuing CA': CORP_CA, 'DigiCert Global G2 TLS RSA SHA256 2020 CA1': 'DigiCert Global Root G2', "Let's Encrypt R11": 'ISRG Root X1' };
+export const INTERMEDIATES = { 'Corp Issuing CA': CORP_CA, 'DigiCert Global G2 TLS RSA SHA256 2020 CA1': 'DigiCert Global Root G2', "Let's Encrypt R11": 'ISRG Root X1', "Let's Encrypt E8": 'ISRG Root X2' };
 /**
  * 沒有瀏覽器的主機（自動化、容器、備份用的伺服器）：上面驗證憑證的是程式（curl、OpenSSL），不會自己去下載缺少的中繼憑證、也不查撤銷。
  * 一般電腦的「開網頁」目標代表使用者用瀏覽器：瀏覽器會照憑證裡的 AIA 網址補上中繼憑證，也會查 CRL / OCSP。
@@ -34,6 +35,19 @@ export function nameMatch(pattern, host) {
 
 /** 網際網路上的網站用的憑證：公開 CA 簽的，前後都還有很久 */
 const PUBLIC_CERT = (host) => ({ cn: host, san: [host], issuer: PUBLIC_CAS[0], from: SIM_EPOCH - 60 * DAY, to: SIM_EPOCH + 300 * DAY });
+/**
+ * Wikimedia（www.wikipedia.org）在遊戲的日期（2026-01-05）送的憑證：crt.sh 上 Let's Encrypt E8 簽的那一張（2025-12-08 簽發、90 天）。
+ * ECDSA P-256、E8 用 P-384 簽（ecdsa-with-SHA384）；SAN 是 Wikimedia 所有計畫的網域；中繼 E8 跟著一起送。CT 的 SCT 沒有做
+ */
+export const WIKI_SAN = ['*.m.mediawiki.org', '*.m.wikibooks.org', '*.m.wikidata.org', '*.m.wikimedia.org', '*.m.wikinews.org', '*.m.wikipedia.org', '*.m.wikiquote.org', '*.m.wikisource.org',
+  '*.m.wikiversity.org', '*.m.wikivoyage.org', '*.m.wiktionary.org', '*.mediawiki.org', '*.planet.wikimedia.org', '*.wikibooks.org', '*.wikidata.org', '*.wikifunctions.org', '*.wikimedia.org',
+  '*.wikimediafoundation.org', '*.wikinews.org', '*.wikipedia.org', '*.wikiquote.org', '*.wikisource.org', '*.wikiversity.org', '*.wikivoyage.org', '*.wiktionary.org', '*.wmfusercontent.org',
+  'mediawiki.org', 'w.wiki', 'wikibooks.org', 'wikidata.org', 'wikifunctions.org', 'wikimedia.org', 'wikimediafoundation.org', 'wikinews.org', 'wikipedia.org', 'wikiquote.org', 'wikisource.org',
+  'wikiversity.org', 'wikivoyage.org', 'wiktionary.org', 'wmfusercontent.org'];
+export const WIKI_CERT = { cn: '*.wikipedia.org', san: WIKI_SAN, issuer: "Let's Encrypt E8", from: Date.UTC(2025, 11, 8, 22, 27, 50), to: Date.UTC(2026, 2, 8, 22, 27, 49),
+  serial: '054604f19accfa089f2215f0e2f2a4708c82', key: { type: 'ec', bits: 256 }, sig: 'ecdsa-with-SHA384', policy: '2.23.140.1.2.1', crl: 'http://e8.c.lencr.org/3.crl', chain: true, keySeed: 'wmf' };
+/** 連的是 Wikimedia：位址是 eqsin 的那一個，或名稱在它的憑證上 */
+export const isWikiHost = (host) => { const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, ''); return h === INET_WIKI.ip || h === INET_WIKI.ip6 || WIKI_SAN.some((n) => nameMatch(n, h)); };
 
 /**
  * 用戶端 client 連到 server 的 HTTPS（網址的主機名稱是 host）：憑證可不可以接受
@@ -47,7 +61,7 @@ const PUBLIC_CERT = (host) => ({ cn: host, san: [host], issuer: PUBLIC_CAS[0], f
  * - 其他沒有特別設定的網站：當作已經裝好正確的憑證
  */
 export function certOf(server, host) {
-  if (server.kind === 'internet') return PUBLIC_CERT(host);
+  if (server.kind === 'internet') return isWikiHost(host) ? WIKI_CERT : PUBLIC_CERT(host);
   // 有開 HTTPS 的埠卻沒有安裝憑證：Ubuntu 的 snakeoil（ssl-cert 套件裝好就有，nginx 的 snippets/snakeoil.conf 用的就是它）
   if (server.web) return server.web.cert || (httpsListens(server) ? snakeoilCert(server) : null);
   if (server.kind !== 'host') {
@@ -111,7 +125,7 @@ export function tlsCheck(state, client, server, host, deepBy, opts = {}) {
   const root = !cert.resigned && INTERMEDIATES[cert.issuer];
   if (root) {
     if (!trust.has(root)) return { ok: false, cert, code: 60, msg: 'SSL certificate problem: unable to get local issuer certificate', why: `${server.name} 的憑證是中繼 CA「${cert.issuer}」簽的，它的根憑證「${root}」不在 ${client.name} 的信任清單裡` };
-    const sent = !!(server.web && server.web.chain);
+    const sent = !!((server.web && server.web.chain) || cert.chain);
     if (!sent && !(opts.aia ?? !isHeadless(client))) return { ok: false, cert, code: 60, msg: 'SSL certificate problem: unable to get local issuer certificate', why: `${server.name} 只送出網站自己的憑證，沒有附上中繼 CA「${cert.issuer}」的憑證：${client.name} 接不上信任鏈（瀏覽器會照 AIA 自己去下載，所以看起來正常；curl、Java、手機 App 這些用 OpenSSL 的程式就會失敗）。網站要安裝完整的憑證鏈 (fullchain)` };
   } else if (!trust.has(cert.issuer)) return { ok: false, cert, code: 60, msg: 'SSL certificate problem: unable to get local issuer certificate', why: cert.resigned ? `${cert.resigned} 做 SSL deep inspection：連線被它解密，電腦收到的是 FortiGate 用「Fortinet_CA_SSL」重新簽發的憑證，${client.name}沒有安裝這張 CA（要用群組原則發給每台電腦，或改用 certificate-inspection）` : `${server.name} 的憑證是「${cert.issuer}」簽的，${client.name} 的信任清單裡沒有這個 CA` };
   const now = deviceTime(state, client).ms;
@@ -120,7 +134,9 @@ export function tlsCheck(state, client, server, host, deepBy, opts = {}) {
   // 已經被撤銷：瀏覽器會查 CRL / OCSP；curl (OpenSSL) 預設不查
   if (cert.revoked && !(opts.aia === false || isHeadless(client))) return { ok: false, cert, code: 60, msg: 'SSL certificate problem: certificate revoked', why: `${server.name} 的憑證已經被 CA 撤銷（${cert.revoked}），${client.name} 查 CRL / OCSP 發現了。要重新申請一張新的憑證` };
   const names = cert.san && cert.san.length ? cert.san : [cert.cn];
-  if (!names.some((n) => nameMatch(n, host))) return { ok: false, cert, code: 60, msg: `SSL: no alternative certificate subject name matches target host name '${host}'`, why: `憑證上的名稱是 ${names.join('、')}，網址用的是 ${host}` };
+  // 名稱很多（Wikimedia 的 41 個）的時候說明只列前五個
+  const shown = names.length > 6 ? `${names.slice(0, 5).join('、')} 等 ${names.length} 個` : names.join('、');
+  if (!names.some((n) => nameMatch(n, host))) return { ok: false, cert, code: 60, msg: `SSL: no alternative certificate subject name matches target host name '${host}'`, why: `憑證上的名稱是 ${shown}，網址用的是 ${host}` };
   return { ok: true, cert };
 }
 

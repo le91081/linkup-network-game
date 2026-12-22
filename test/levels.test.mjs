@@ -21241,5 +21241,81 @@ console.log('\nSNMP 的 IP-MIB 其他物件（第 66 階段 (k13)：ipForwarding
     && w.join(' | ') === 'IP-MIB::ipNetToMediaType.1.10.0.50.2 = INTEGER: static(4) | IP-MIB::ipNetToMediaType.1.10.0.50.30 = INTEGER: dynamic(3)' && !st.ok && st.lines[2] === 'Failed object: IP-MIB::ipDefaultTTL.0' && /notWritable/.test(st.lines[1]),
   'snmpget ipForwarding.0 ipDefaultTTL.0 ipReasmTimeout.0、snmpwalk ipNetToMediaType（問過的網管伺服器 10.0.50.30 是 dynamic）；snmpset ipDefaultTTL.0 → notWritable');
 }
+console.log('\nWikipedia 的網頁與反查（第 66 階段 (k14)：engine/ops.js 的 ensureInetWiki、engine/web.js 的 WIKI_CERT、engine/x509.js、ui/wmf-web.js、ui/term-curl.js、ui/nmap-srv.js）');
+{
+  const { dnsQuery, resolveName, transact } = await import('../src/engine/sim.js');
+  const { serverFor, replyFor, sslUsing, connLine } = await import('../src/ui/term-curl.js');
+  const { tlsCheck, certOf, PUBLIC_CAS } = await import('../src/engine/web.js');
+  const { certChain, certInfo } = await import('../src/engine/x509.js');
+  const { wmfReply, HAPROXY_400 } = await import('../src/ui/wmf-web.js');
+  const { X509Certificate } = await import('node:crypto');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const s = lv('l20'), W = parseIp('103.102.166.224'), NOW = Date.UTC(2026, 0, 5, 1);
+  // ── 反查與正查 ──
+  const p = dnsQuery(s, 'hq-pc', '224.166.102.103.in-addr.arpa', 'PTR'), g = dnsQuery(s, 'hq-pc', '8.8.8.8.in-addr.arpa', 'PTR');
+  ok(p.ok && p.records[0].value === 'text-lb.eqsin.wikimedia.org' && p.records[0].ttl === 3600 && g.ok && g.records[0].value === 'dns.google',
+    '反查 103.102.166.224 是 text-lb.eqsin.wikimedia.org（TTL 3600）；網際網路的反查不再自己多帶一個點（dig、host 原本印成 dns.google..）');
+  const a = resolveName(s, 'hq-pc', 'text-lb.eqsin.wikimedia.org', 0, { nocache: true });
+  ok(a.ok && a.ip === W && a.ttl === 300, '正查 text-lb.eqsin.wikimedia.org 也是這個位址（TTL 300）');
+  // ── 80 與 443 開著；Wikimedia 看到的是 NAT 之後的位址 ──
+  const t80 = transact(s, 'hq-pc', { proto: 'tcp', dst: W, dport: 80 }), t443 = transact(s, 'hq-pc', { proto: 'tcp', dst: W, dport: 443 });
+  ok(t80.ok && t443.ok, 'TCP 80 與 443 連得上（原本兩個都被拒）');
+  const x = serverFor(s, t443, 443, W, 'www.wikipedia.org');
+  const req = (path, host = 'www.wikipedia.org', ua = 'curl/8.5.0', m = 'GET') => [`${m} ${path} HTTP/1.1`, ...(host ? [`Host: ${host}`] : []), ...(ua ? [`User-Agent: ${ua}`] : []), 'Accept: */*'].join('\r\n');
+  const ask = (path, o = {}) => replyFor(x, { host: 'www.wikipedia.org', port: o.https === false ? 80 : 443, path, https: o.https !== false, method: o.m || 'GET', now: NOW, plain443: !!o.plain, req: req(path, o.host, o.ua === undefined ? 'curl/8.5.0' : o.ua, o.m || 'GET') });
+  const names = (r) => r.headers.map(([k]) => k).join(',');
+  const hv = (r, k) => (r.headers.find(([n]) => n === k) || [])[1];
+  const r80 = ask('/wiki/Test', { https: false });
+  ok(r80.code === 301 && r80.reason === 'Moved Permanently' && names(r80) === 'content-length,location,server,x-cache,x-cache-status,connection' && hv(r80, 'location') === 'https://www.wikipedia.org/wiki/Test'
+    && hv(r80, 'content-length') === '0' && hv(r80, 'server') === 'HAProxy' && hv(r80, 'x-cache') === 'cp5026 int' && r80.body.length === 0 && connLine(r80, 'www.wikipedia.org') === '* Closing connection',
+  '80（HAProxy）：301 轉到 https://<Host><路徑>，小寫的六個標頭、沒有內容、connection: close（curl -v 最後印 * Closing connection）');
+  const p80 = ask('/', { https: false, m: 'POST' });
+  ok(p80.code === 403 && hv(p80, 'content-type') === 'text/html' && p80.body.some((l) => l.includes('Insecure request forbidden, use HTTPS instead.')) && +hv(p80, 'content-length') === p80.bytes,
+    '80 收到 GET / HEAD 以外的方法：403 的 Wikimedia 錯誤頁（Insecure request forbidden）');
+  const home = ask('/');
+  ok(home.code === 200 && names(home) === 'date,cache-control,server,etag,last-modified,content-type,age,accept-ranges,x-cache,x-cache-status,strict-transport-security,report-to,nel,set-cookie,set-cookie,x-client-ip,set-cookie,set-cookie,set-cookie,content-length,x-request-id,x-analytics,server-timing'
+    && hv(home, 'server') === 'ATS/9.2.17' && hv(home, 'content-length') === String(home.bytes) && hv(home, 'etag') === `W/"${home.bytes.toString(16)}-646420364fdc0"` && hv(home, 'last-modified') === 'Thu, 18 Dec 2025 23:06:39 GMT'
+    && Date.parse(hv(home, 'date')) === NOW - +hv(home, 'age') * 1000 && hv(home, 'x-client-ip') === '203.0.113.18' && hv(home, 'x-analytics') === '' && /^cp5018 miss, cp5018 hit\/\d+$/.test(hv(home, 'x-cache'))
+    && home.body.includes('<title>Wikipedia</title>'),
+  '443 的首頁：ATS 快取的 200，標頭的名稱與順序照真的；etag 是長度與修改時間（微秒）的十六進位，date 是快取拿到的時刻（現在減 age），x-client-ip 是 NAT 之後的公用位址');
+  const ck = home.headers.filter(([k]) => k === 'set-cookie').map(([, v]) => v);
+  ok(ck[0] === 'WMF-Last-Access=05-Jan-2026;Path=/;HttpOnly;secure;Expires=Fri, 06 Feb 2026 12:00:00 GMT' && ck[2] === 'GeoIP=TW:TPE:Taipei:25.05:121.53:v4; Path=/; secure; Domain=.wikipedia.org'
+    && /^WMF-Uniq=[A-Za-z0-9_-]{22}Q-AAAAAFvd[A-Za-z0-9_-]{32};Domain=\.wikipedia\.org;Path=\/;HttpOnly;secure;SameSite=None;Expires=Tue, 05 Jan 2027 00:00:00 GMT$/.test(ck[4])
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(hv(home, 'x-request-id')),
+  'cookie：最後造訪日（32 天後的中午到期）、GeoIP（台北）、WMF-Uniq（一年後到期）；x-request-id 是 UUID v4');
+  const mw = ask('/nonexistent-xyz');
+  ok(mw.code === 301 && hv(mw, 'location') === 'https://en.wikipedia.org/nonexistent-xyz' && hv(mw, 'content-length') === '288' && /^mw-web\.codfw\.main-/.test(hv(mw, 'server'))
+    && hv(mw, 'content-type') === 'text/html; charset=iso-8859-1' && mw.body[0] === '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">' && hv(mw, 'vary') === 'X-Forwarded-Proto,User-Agent',
+  '首頁以外的路徑：MediaWiki 轉到 en.wikipedia.org 的 301（Apache 的 301 頁，這個路徑真的是 288 個位元組）');
+  const post = ask('/', { m: 'POST' });
+  ok(post.code === 200 && hv(post, 'x-cache') === 'cp5018 miss, cp5018 pass' && /^mw-web/.test(hv(post, 'server')) && hv(post, 'etag') === `"${post.bytes.toString(16)}-646420364fdc0"`, 'POST 首頁：不查快取直接交給 MediaWiki（pass、強的 etag）');
+  const ip = ask('/', { host: '103.102.166.224' }), noua = ask('/', { ua: null });
+  ok(ip.code === 400 && ip.reason === 'Bad request' && hv(ip, 'content-length') === '90' && hv(ip, 'x-request-id') === '' && noua.code === 403 && hv(noua, 'content-length') === '126' && hv(noua, 'content-type') === 'text/plain'
+    && noua.body[0].startsWith('Please set a user-agent and respect our robot policy'), 'Host 是 IP：HAProxy 的 400（90 個位元組）；沒有 User-Agent：403（機器人政策，126 個位元組）');
+  const pl = ask('/', { https: false, plain: true });
+  ok(pl.fail && pl.fail.code === 52 && pl.fail.msg === 'Empty reply from server', '443 收到明文：什麼都不回就關掉（curl 的 (52) Empty reply from server、wget 的 No data received.）');
+  ok(HAPROXY_400.startsWith('HTTP/1.1 400 Bad request\r\nContent-length: 90\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n') && HAPROXY_400.length === 207
+    && wmfReply({ https: true, host: null, path: '/', method: 'OPTIONS', now: NOW, client: '' }).code === 400, '看不懂的要求是 HAProxy 內建的 400（大寫開頭的標頭）；nmap 的 OPTIONS / RTSP/1.0 沒有 Host，443 回 400');
+  // ── 憑證：遊戲的日期那時候真的送的那一張（E8 簽的），中繼一起送 ──
+  const pc = s.devices['hq-pc'], inet = Object.values(s.devices).find((d) => d.kind === 'internet');
+  const t = tlsCheck(s, pc, inet, 'www.wikipedia.org', null, { aia: false }), tip = tlsCheck(s, pc, inet, '103.102.166.224', null, { aia: false });
+  ok(t.ok && t.cert.issuer === "Let's Encrypt E8" && PUBLIC_CAS.includes('ISRG Root X2') && !tip.ok && /no alternative certificate subject name matches target host name '103\.102\.166\.224'/.test(tip.msg) && /等 41 個/.test(tip.why),
+    'curl 驗得過 www.wikipedia.org（E8 → ISRG Root X2，Ubuntu 的信任清單有 X2）；用 IP 連名稱對不上（說明只列前幾個名稱）');
+  ok(sslUsing(x, t.cert) === '* SSL connection using TLSv1.3 / TLS_AES_128_GCM_SHA256 / X25519 / id-ecPublicKey' && sslUsing({}, { cn: 'a' }) === '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS',
+    'curl -v：Wikimedia 挑 AES_128_GCM、憑證是 ECDSA（id-ecPublicKey）；其他網站照舊');
+  const ch = certChain(certOf(inet, 'www.wikipedia.org')), X = (d) => new X509Certificate(Buffer.from(d, 'latin1'));
+  const leaf = X(ch[0]), e8 = X(ch[1]), li = certInfo(ch[0]), ei = certInfo(ch[1]);
+  ok(ch.length === 2 && leaf.subject === 'CN=*.wikipedia.org' && leaf.issuer === "C=US\nO=Let's Encrypt\nCN=E8" && leaf.serialNumber === '054604F19ACCFA089F2215F0E2F2A4708C82'
+    && leaf.validFrom === 'Dec  8 22:27:50 2025 GMT' && leaf.validTo === 'Mar  8 22:27:49 2026 GMT' && leaf.subjectAltName.split(', ').length === 41 && leaf.subjectAltName.includes('DNS:*.wikipedia.org')
+    && li.pubkey.type === 'ec' && li.pubkey.bits === 256 && li.sig_algorithm === 'ecdsa-with-SHA384'
+    && li.extensions.map((e) => e.name).join('|') === 'X509v3 Key Usage|X509v3 Extended Key Usage|X509v3 Basic Constraints|X509v3 Subject Key Identifier|X509v3 Authority Key Identifier|Authority Information Access|X509v3 Subject Alternative Name|X509v3 Certificate Policies|X509v3 CRL Distribution Points'
+    && li.extensions[0].value === 'Digital Signature' && li.extensions[8].value === 'Full Name:\n  URI:http://e8.c.lencr.org/3.crl',
+  '網站的憑證（crt.sh 上 2025-12-08 那一張）：*.wikipedia.org、41 個 SAN、ECDSA P-256、ecdsa-with-SHA384、序號與效期照真的；延伸欄位照順序，ECDSA 的 Key Usage 只有 Digital Signature');
+  ok(e8.subject === "C=US\nO=Let's Encrypt\nCN=E8" && e8.issuer === 'C=US\nO=Internet Security Research Group\nCN=ISRG Root X2' && e8.serialNumber === '7E8F145F87B159332D7FD4082B826B69' && e8.ca
+    && ei.pubkey.bits === 384 && ei.pubkey.ecdhparams.curve_params.curve === 'secp384r1' && ei.sig_algorithm === 'ecdsa-with-SHA384' && ei.extensions[2].value === 'CA:TRUE, pathlen:0'
+    && ei.extensions[1].value === 'TLS Web Client Authentication, TLS Web Server Authentication' && leaf.checkIssued(e8),
+  '中繼 E8（letsencrypt.org 的那一張）：ISRG Root X2 簽的、P-384、pathlen:0、EKU 用戶端在前；網站憑證的簽發者對得上它');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

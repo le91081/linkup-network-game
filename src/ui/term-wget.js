@@ -221,7 +221,7 @@ export function wgetHttpTool(env, h) {
         }
         // ── 要求與回應 ──
         const plain443 = !https && port === 443 && x.kind !== 'block' && x.kind !== 'ctr' && x.kind !== 'reset';
-        rep = replyFor(x, { host: U.v6lit ? `[${host}]` : host, port, path: U.path, https, method, now: SIM_EPOCH + (st().clock || 0) * 1000, plain443 });
+        rep = replyFor(x, { host: U.v6lit ? `[${host}]` : host, port, path: U.path, https, method, now: SIM_EPOCH + (st().clock || 0) * 1000, plain443, req: wgetRequest(o, U, method) });
         if (conn) {
           // 要求與回應真的送：回應比一個區段大才會卡在 PMTUD 黑洞；回的不是 HTTP 就只有要求，接著關掉
           const ex = httpExchange(st(), dev().id, { ...conn, at: { sent: conn.sent, got: conn.got }, open: !rep.fail, req: wgetRequest(o, U, method), rsp: rep.fail ? '' : httpText(rep, method) });

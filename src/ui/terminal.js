@@ -81,10 +81,10 @@ import { sshAuthOpts } from './term-sshkey.js';
 import { fcHostCmd, FC_HOST_HELP, hasFc } from '../engine/fc.js';
 import { isDnsServer } from '../engine/dns.js';
 import { rdmaNics } from '../engine/roce.js';
-import { tlsCheck, fmtDate, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft, portainerCert } from '../engine/web.js';
+import { tlsCheck, fmtDate, CORP_CA, PUBLIC_CAS, acmeRenew, certDaysLeft, portainerCert, nameMatch } from '../engine/web.js';
 import { dnLine, subjectDn, issuerDn } from '../engine/x509.js';
 import { SIM_EPOCH } from '../engine/ops.js';
-import { parseCurl, parseUrl, replyFor, loopServe, loopWhy, serverFor, absLocation, ctrSpeaks, headLines, httpText, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS, RETRY_SLEEP_DEFAULT, RETRY_SLEEP_MAX, retryWhy, voutf } from './term-curl.js';
+import { parseCurl, parseUrl, replyFor, loopServe, loopWhy, serverFor, sslUsing, connLine, absLocation, ctrSpeaks, headLines, httpText, writeOut, curlMeter, meterHead, asn1Date, CURL_UA, CURL_VERSION, CURL_HELP, MAX_REDIRS, RETRY_SLEEP_DEFAULT, RETRY_SLEEP_MAX, retryWhy, voutf } from './term-curl.js';
 import { ipMtu, jumboCapable } from '../engine/mtu.js';
 
 // ── 電腦與伺服器都是 Linux（終端機是 bash）──
@@ -4174,7 +4174,7 @@ export function buildTerminal(ctx, body) {
         if (verbose && /no alternative/.test(t.msg) && t.cert) {
           // 憑證鏈本身沒問題、交握完成了，curl 才比對名稱：先印出憑證的內容，比對不到就關掉連線
           ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):',
-            '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS', '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
+            sslUsing(x, t.cert), '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
             `*  subjectAltName does not match ${host}`, `* ${t.msg}`, '* Closing connection'].forEach((l) => print(l, 'dim'));
         } else if (verbose) {
           // 憑證鏈驗證失敗（過期、不認得的 CA、自簽）：OpenSSL 在交握中途就送出 alert
@@ -4188,9 +4188,10 @@ export function buildTerminal(ctx, body) {
       if (verbose && t.cert) {
         const X509 = /expired/.test(t.msg || '') ? 'certificate has expired (10)' : /self-signed certificate in/.test(t.msg || '') ? 'self-signed certificate in certificate chain (19)' : /self-signed/.test(t.msg || '') ? 'self-signed certificate (18)' : /revoked/.test(t.msg || '') ? 'certificate revoked (23)' : 'unable to get local issuer certificate (20)';
         ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):',
-          '* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519 / RSASSA-PSS', '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
-          // curl 的 ossl_verifyhost：名稱比對到印出 SAN 裡那個名稱，IP 比對到（SAN 的 iPAddress）印「matched cert's IP address!」
-          ...((t.cert.san || [t.cert.cn]).some((n) => n.toLowerCase() === host) ? [/^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? `*  subjectAltName: host "${host}" matched cert's IP address!` : `*  subjectAltName: host "${host}" matched cert's "${host}"`] : []), `*  issuer: ${dnLine(issuerDn(t.cert))}`,
+          sslUsing(x, t.cert), '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
+          // curl 的 ossl_verifyhost：名稱比對到印出 SAN 裡比對到的那一個（萬用字元就是 *.wikipedia.org 這樣），IP 比對到（SAN 的 iPAddress）印「matched cert's IP address!」
+          ...((san) => (san ? [/^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? `*  subjectAltName: host "${host}" matched cert's IP address!` : `*  subjectAltName: host "${host}" matched cert's "${san}"`] : []))(
+            /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? (t.cert.san || [t.cert.cn]).find((n) => n === host) : (t.cert.san || [t.cert.cn]).find((n) => nameMatch(n, host))), `*  issuer: ${dnLine(issuerDn(t.cert))}`,
           t.ok ? '*  SSL certificate verify ok.' : `*  SSL certificate verify result: ${X509}, continuing anyway.`].forEach((l) => print(l, 'dim'));
       }
       if (!t.ok) print(`（-k：略過憑證檢查。真正的問題還在：${t.why}）`, 'hint');
@@ -4210,7 +4211,7 @@ export function buildTerminal(ctx, body) {
       ...(data != null ? [`Content-Length: ${new TextEncoder().encode(data).length}`, ...(has('Content-Type') ? [] : ['Content-Type: application/x-www-form-urlencoded'])] : [])];
     if (verbose) { req.forEach((l) => print('> ' + l, 'dim')); print('> ', 'dim'); }
     // ── 回應 ──
-    const rep = replyFor(x, { host: shownHost, port, path, https, method, now: ctx0.now(), plain443 });
+    const rep = replyFor(x, { host: shownHost, port, path, https, method, now: ctx0.now(), plain443, req: req.join('\r\n') });
     if (cid && res.ok) {
       // 要求（請求列、標頭、空行、-d 的資料）與回應（狀態列、標頭、空行、本體）都是真的封包：tcpdump -A、封包擷取看得到這些文字。
       // 回應比一個區段大才會卡在 PMTUD 黑洞（小的網頁過得去）；回的不是 HTTP（資料庫）的話只有要求，接著就關掉
@@ -4245,14 +4246,14 @@ export function buildTerminal(ctx, body) {
     if (verbose) { heads.forEach((l) => print('< ' + l, 'dim')); }
     const vars = {
       code: rep.code, headers: rep.headers, remote_ip: remoteIp, remote_port: port, local_ip: '', local_port: res.sport || 0, size_download: method === 'HEAD' ? 0 : bytes, size_header: heads.reduce((a, l) => a + l.length + 2, 0),
-      size_request: req.reduce((a, l) => a + l.length + 2, 2), content_type: (rep.headers.find(([k]) => k === 'Content-Type') || [])[1] || '', num_headers: rep.headers.length, num_redirects: acc.redirs,
+      size_request: req.reduce((a, l) => a + l.length + 2, 2), content_type: (rep.headers.find(([k]) => k.toLowerCase() === 'content-type') || [])[1] || '', num_headers: rep.headers.length, num_redirects: acc.redirs,
       redirect_url: rep.location || '', time_namelookup: t0, time_connect: tConn, time_appconnect: tApp, time_pretransfer: tPre, time_starttransfer: tStart, time_total: tTotal, speed_download: bytes / Math.max(tTotal, 0.0001), https,
     };
     // -L：跟著 301 / 302 轉過去（前一個回應的內容不印；-I 的話每一個的標頭都印 —— curl -IL 看得到整串轉址）
     if (rep.location && o.follow) {
       if (o.include || method === 'HEAD') heads.forEach((l) => print(l, 'pre'));
       if (acc.redirs >= (+o.maxRedirs >= 0 && o.maxRedirs != null ? +o.maxRedirs : MAX_REDIRS)) { print(`curl: (47) Maximum (${o.maxRedirs != null ? +o.maxRedirs : MAX_REDIRS}) redirects followed`, 'bad'); return done(vars); }
-      if (verbose) { if (method !== 'HEAD') print('* Ignoring the response-body', 'dim'); print(`* Connection #0 to host ${host} left intact`, 'dim'); print(`* Issue another request to this URL: '${rep.location}'`, 'dim'); }
+      if (verbose) { if (method !== 'HEAD') print('* Ignoring the response-body', 'dim'); print(connLine(rep, host), 'dim'); print(`* Issue another request to this URL: '${rep.location}'`, 'dim'); }
       acc.redirs++;
       return curlOne(rep.location, o, ctx0, hop + 1, acc);
     }
@@ -4269,7 +4270,7 @@ export function buildTerminal(ctx, body) {
       if (meterOn && !acc.line) { acc.line = true; curlMeter(bytes, tTotal, o.bar).forEach((l) => print(l, 'pre')); }
     }
     if (failed) print(`curl: (22) The requested URL returned error: ${rep.code}`, 'bad');
-    if (verbose) print(`* Connection #0 to host ${host} left intact`, 'dim');
+    if (verbose) print(connLine(rep, host), 'dim');
     if (x.note) print(x.note, 'hint');
     if (x.kind === 'block') print('  ↳ ' + x.reason, 'hint');
     if (rep.location && !o.follow && !o.silent) print(x.redirect && !https ? `（網站把 HTTP 轉到 HTTPS（${rep.code} → ${rep.location}）：curl 不會自己跟過去，印出來的是轉址那一頁；加 -L 才會跟著轉，-I 看得到 Location）` : `（伺服器回 ${rep.code} ${rep.reason}，要你改去 ${rep.location}：curl 不會自己跟過去；加 -L 才會跟著轉）`, 'hint');

@@ -3,6 +3,11 @@
 import { CURL_HEAD, curlMeterLine } from './term-ftpget.js';
 import { dockerDeliver, imagePorts, imageBase } from '../engine/docker.js';
 import { FG_CATS } from '../engine/utm.js';
+import { INET_WIKI } from '../engine/ops.js';
+import { isWikiHost } from '../engine/web.js';
+import { parseIp, fmtIp } from '../engine/ip.js';
+import { fmtIp6 } from '../engine/ip6.js';
+import { wmfReply } from './wmf-web.js';
 
 export const CURL_UA = 'curl/8.5.0';
 export const CURL_TRY = "curl: try 'curl --help' or 'curl --manual' for more information";
@@ -307,9 +312,10 @@ export function containerReply(x) {
 // ───────────────────────── 連上之後是誰回答（curl 與 wget 共用） ─────────────────────────
 
 /** 那台設備的網站：網際網路上的範例網站、或關卡裡的網站伺服器（d.web） */
-const webOf = (srv, host) => {
+const webOf = (srv, host, wmf) => {
   const web = (srv && srv.web) || {};
-  return { kind: srv && srv.kind === 'internet' ? 'internet' : 'web', server: web.server, title: web.title || (srv && srv.name) || host, name: (srv && srv.name) || host, status: web.status, redirect: web.redirect, srv, hsts: !!web.cert };
+  return { kind: srv && srv.kind === 'internet' ? 'internet' : 'web', server: web.server, title: web.title || (srv && srv.name) || host, name: (srv && srv.name) || host, status: web.status, redirect: web.redirect, srv, hsts: !!web.cert,
+    ...(wmf ? { wmf } : {}) };
 };
 
 /**
@@ -337,8 +343,16 @@ export function serverFor(state, res, port, src, host) {
   const srv = state.devices[res.responder];
   const dk = srv && srv.docker ? dockerDeliver(srv, { proto: 'tcp', dport: port, src: src || 0 }) : null;
   if (dk && dk.ok) return { kind: 'ctr', image: dk.ctr.image };
-  return webOf(srv, host);
+  // 網際網路上的 Wikimedia（ui/wmf-web.js）：x-client-ip 是它看到的來源（中間有 NAT 的話是轉換後的）
+  const wmf = srv && srv.kind === 'internet' && (src === parseIp(INET_WIKI.ip) || isWikiHost(host)) ? { seen: res.seenSrc ?? res.srcIp } : null;
+  return webOf(srv, host, wmf);
 }
+/** 要求裡的一個標頭（名稱不分大小寫；沒有是 null） */
+const reqHead = (req, name) => { for (const l of String(req || '').split(/\r?\n/).slice(1)) { const m = /^([^:\s]+):\s*(.*)$/.exec(l); if (m && m[1].toLowerCase() === name) return m[2]; } return null; };
+/** curl -v 的「SSL connection using」：Wikimedia 照伺服器的順序挑 AES_128_GCM；最後一欄是伺服器簽章的種類（ECDSA 的憑證是 id-ecPublicKey） */
+export const sslUsing = (x, cert) => `* SSL connection using TLSv1.3 / ${x && x.wmf ? 'TLS_AES_128_GCM_SHA256' : 'TLS_AES_256_GCM_SHA384'} / X25519 / ${cert && cert.key && cert.key.type === 'ec' ? 'id-ecPublicKey' : 'RSASSA-PSS'}`;
+/** 回應之後連線還在不在：送了 connection: close（或回應本身要關）curl -v 印 Closing connection */
+export const connLine = (rep, host) => (rep.close || rep.headers.some(([k, v]) => k.toLowerCase() === 'connection' && /close/i.test(v)) ? '* Closing connection' : `* Connection #0 to host ${host} left intact`);
 
 /**
  * 送出要求之後的回應。x 是誰回答（serverFor / loopServe，或 { kind: 'block', cat }：FortiGate 的網頁過濾），
@@ -348,6 +362,13 @@ export function replyFor(x, q) {
   if (x.kind === 'block') {
     const body = ['<html><body>', '<h1>Web Page Blocked!</h1>', `<p>The page you have requested has been blocked because the URL is categorized as ${FG_CATS[x.cat] || x.cat}.</p>`, '</body></html>'];
     return { code: 403, reason: 'Forbidden', headers: [['Content-Type', 'text/html'], ['Content-Length', String(bytesOf(body))], ['Connection', 'close']], body, location: null, bytes: bytesOf(body) };
+  }
+  if (x.wmf) {
+    // Wikimedia 的 443 收到明文：HAProxy 什麼都不回就把連線關掉
+    if (q.plain443) return { fail: { code: 52, msg: 'Empty reply from server', v: 'Empty reply from server', why: 'Wikimedia 的 443 是 TLS（HAProxy），收到明文的 HTTP 一個位元組都不回就關掉連線；網址要用 https://' } };
+    const seen = x.wmf.seen, v6 = typeof seen === 'bigint';
+    return wmfReply({ https: q.https, host: q.req != null ? reqHead(q.req, 'host') : q.host, path: q.path, method: q.method, ua: q.req != null ? reqHead(q.req, 'user-agent') : 'curl/8.5.0', now: q.now,
+      client: v6 ? fmtIp6(seen) : seen != null ? fmtIp(seen >>> 0) : '', v6 });
   }
   if (q.plain443) {
     const soft = serverSoft(x), body = ['<html>', '<head><title>400 The plain HTTP request was sent to HTTPS port</title></head>', '<body>', '<center><h1>400 Bad Request</h1></center>', '<center>The plain HTTP request was sent to HTTPS port</center>', `<hr><center>${soft.name}</center>`, '</body>', '</html>'];

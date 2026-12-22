@@ -16,7 +16,8 @@ import { certOf, snakeoilCert, portainerCert, mysqlCerts, fsaCert } from '../eng
 import { certChain, certInfo, certDer } from '../engine/x509.js';
 import { zoneRecords } from '../engine/dns.js';
 import { hash } from '../engine/sim/core.js';
-import { deviceTime, SIM_EPOCH } from '../engine/ops.js';
+import { deviceTime, SIM_EPOCH, INET_WIKI } from '../engine/ops.js';
+import { wmfReply, HAPROXY_400 } from './wmf-web.js';
 import { VERS, hostOf, bindAnswer, dnsLookup, pjsipOptions, pjsipCfg } from '../engine/udpsrv.js';
 import { rpcDaemonAt, rpcTcpSession } from '../engine/oncrpc.js';
 import { hostKeyBlob } from '../engine/sshkeys.js';
@@ -405,7 +406,7 @@ function parseReq(buf, strictNginx) {
   if (!m) return { bad: true };
   if (!m[3]) return m[1] === 'GET' ? { method: 'GET', uri: m[2], ver: '0.9', headers: {} } : { bad: true };
   const v = m[3].match(/^HTTP\/(\d)\.(\d)$/);
-  if (!v) return { bad: true, proto: m[3] };
+  if (!v) return { bad: true, proto: m[3], rline: { method: m[1], uri: m[2] } };
   const end = s.search(/\r?\n\r?\n/);
   if (end < 0) return { need: true };
   const headers = {};
@@ -758,6 +759,10 @@ const TLS_PROGS = {
   mosquitto: { lib: 'openssl', prefer: true, dhe: true, strength: true },
   // 網際網路上的網站（CDN 的邊緣伺服器）：TLS 的設定查不到，照 OpenSSL 的預設加上 h2
   edge: { lib: 'openssl', prefer: true, alpn: { list: ['h2', 'http/1.1'], miss: 'ignore' } },
+  // Wikimedia 的邊緣節點（HAProxy 解 TLS；2026-12-23 用 openssl s_client 量的）：TLS 1.2、1.3（1.1 交握失敗）；1.3 照伺服器的順序 AES_128_GCM、CHACHA20、AES_256_GCM，
+  // 1.2 只有 ECDSA 的三個 AEAD（AES_256_GCM、CHACHA20、AES_128_GCM）；群組 X25519、P-256、P-384（沒有 P-521；1.2 挑哪一個量不出規則，這裡照這個順序）；
+  // ALPN h2、http/1.1，對不到就不回。用戶端第一個放 CHACHA20 的時候真的會挑 CHACHA20（PRIORITIZE_CHACHA），這裡沒有做
+  wmf: { lib: 'openssl', prefer: true, tls13: [0x1301, 0x1303, 0x1302], ciphers: [0xc02c, 0xcca9, 0xc02b], groups: [29, 23, 24], alpn: { list: ['h2', 'http/1.1'], miss: 'ignore' } },
   // FortiOS 7.4 的管理網頁（strong-crypto：只有 TLS 1.2、1.3，TLS 1.2 沒有 SHA-1 的套件；sslscan 看到的順序）與 SSL-VPN（banned-cipher SHA1 SHA256 SHA384：只剩 AEAD）
   fortigui: { lib: 'openssl', prefer: true, ciphers: [0x003d, 0xc030, 0xc028, 0x003c, 0xc02f, 0xc027] },
   fortivpn: { lib: 'openssl', prefer: true, ciphers: [0xc030, 0xc02f, 0xcca8] },
@@ -1520,6 +1525,21 @@ export function srvAt(state, respId, dst, port, env) {
   // 網際網路上的主機
   if (d.kind === 'internet') {
     const h = (d.inet.hosts || []).find((x) => parseIp(x.ip) === dst) || {};
+    // Wikimedia（ui/wmf-web.js）：80 是 HAProxy（轉到 HTTPS），443 解開 TLS 之後同樣的規則；看不懂的要求 HAProxy 回 400
+    if (h.ip === INET_WIKI.ip && (port === 80 || port === 443)) {
+      const client = typeof env.src === 'number' ? fmtIp(env.src >>> 0) : String(env.src ?? '');
+      const wiki = (https) => {
+        const out = (r, m) => head(`HTTP/1.1 ${r.code} ${r.reason}`, r.headers) + (m === 'HEAD' ? '' : u8(r.body.map((l) => l + '\n').join('')));
+        return httpSrv((q) => {
+          const r = wmfReply({ https, host: q.headers.host ?? null, path: q.uri.replace(/^https?:\/\/[^/]*/i, '') || '/', method: q.method, ua: q.headers['user-agent'] ?? null, now: now(), client });
+          return { text: out(r, q.method), close: r.close };
+        }, (q) => (q && q.rline
+          // 版本不是 HTTP（nmap 的 OPTIONS / RTSP/1.0）：HAProxy 照樣當成一個要求（沒有 Host）；其他看不懂的回內建的 400
+          ? out(wmfReply({ https, host: null, path: q.rline.uri, method: q.rline.method, ua: null, now: now(), client }), q.rline.method) : HAPROXY_400));
+      };
+      if (port === 80) return plain('haproxy', () => wiki(false));
+      return tls('wmf', withCert({ lib: 'openssl', prog: 'wmf' }, certOf(d, sni || ip)), () => wiki(true));
+    }
     const x = { kind: 'internet', title: h.name || ip, name: h.name || ip };
     if (port === 80) return plain('edge', () => edgeSrv(x, { now, ip, port }));
     // 名稱（h.name）是給人看的；沒有 SNI 的話是 DNS 裡指到這個位址的名稱，沒有就是 IP 的憑證（公開 CA 也簽 IP，例如 1.1.1.1）

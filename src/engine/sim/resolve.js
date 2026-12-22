@@ -360,7 +360,7 @@ export function dnsQuery(state, devId, name, type, depth = 0, srv = null) {
   r.q = m.q;
   return r;
 }
-/** 網際網路上的反查：公共 DNS 的名稱、224.0.0.x（IANA 的 mcast.net），還有關卡裡網際網路主機的名稱 */
+/** 網際網路上的反查：公共 DNS 的名稱、224.0.0.x（IANA 的 mcast.net），還有關卡裡網際網路主機的名稱（主機有 ptr 的照它，例如 Wikimedia 的 text-lb.eqsin.wikimedia.org） */
 const PUBLIC_PTR = {
   '8.8.8.8': 'dns.google', '8.8.4.4': 'dns.google', '1.1.1.1': 'one.one.one.one', '1.0.0.1': 'one.one.one.one', '9.9.9.9': 'dns9.quad9.net',
   '224.0.0.1': 'all-systems.mcast.net', '224.0.0.2': 'all-routers.mcast.net', '224.0.0.5': 'ospf-all.mcast.net', '224.0.0.6': 'ospf-dsig.mcast.net',
@@ -373,8 +373,10 @@ function inetPtr(sd, name) {
   const ip = `${m[4]}.${m[3]}.${m[2]}.${m[1]}`;
   const own = Object.entries((sd.inet && sd.inet.dns) || {}).find(([, v]) => v === ip);
   const host = (sd.inet && sd.inet.hosts || []).find((h) => h.ip === ip && h.name && h.name.includes('.'));
-  const v = (own && own[0]) || (host && host.name) || PUBLIC_PTR[ip];
-  return v ? [{ name: String(name).replace(/\.$/, ''), type: 'PTR', value: v + '.', ttl: 3600 }] : null;
+  const ptrOf = (sd.inet && sd.inet.hosts || []).find((h) => h.ip === ip && h.ptr);
+  const v = (ptrOf && ptrOf.ptr) || (own && own[0]) || (host && host.name) || PUBLIC_PTR[ip];
+  // 名稱跟區域裡的記錄一樣不帶最後的點（dig、host 印的時候自己加）
+  return v ? [{ name: String(name).replace(/\.$/, ''), type: 'PTR', value: String(v).replace(/\.$/, ''), ttl: 3600 }] : null;
 }
 function dnsQuery0(state, devId, name, type, depth, srv) {
   const dev = state.devices[devId];

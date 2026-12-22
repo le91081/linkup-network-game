@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k14) Wikipedia 的網頁與反查 | ⬜ | 做 (j14) 時查到的：網際網路上加了 Wikimedia 新加坡 eqsin 的 103.102.166.224（ping 得到），但它現在 80 / 443 都沒有開（連線被拒），反查也查不到；真的是開著的網站（憑證、HTTP 的回應要再查證），反查應該是 text-lb.eqsin.wikimedia.org（還沒查證）。查證之後補上：80 / 443 開著（憑證與 HTTP 的回應照真的）、反查 | 小 |
 | (k15) `dig` 的輸出補齊 | ⬜ | 做 (j19) 在瀏覽器上試 `dig www.wikipedia.org` 時查到的（BIND 9.18 的 dig.c）：真的 dig 最後一行一定是 `;; MSG SIZE  rcvd: <位元組>`，遊戲沒有；flags 那一行寫 `ADDITIONAL: 1`（EDNS 的 OPT），但沒有印 `;; OPT PSEUDOSECTION:` 與 `; EDNS: version: 0, flags:; udp: …`；NXDOMAIN 沒有 AUTHORITY 的 SOA；`;; WHEN:` 的日期照 ctime 寫成 `Jan  5`，9.18 是 strftime 的 `%d`（`Jan 05`，要查證）。照 9.18 補齊（訊息大小照遊戲組的封包算） | 小 |
 | (k16) `nmcli device` 的排列順序 | ⬜ | 做 (j18) 時想到的（還要查證 nmcli 的 devices.c）：nmcli 的裝置清單好像是照狀態排（connected 在前面），網卡要不到位址的時候 `lo` 應該排在 `eth0` 前面；遊戲一律網卡在前、`lo` 最後。查證 nmcli 的原始碼之後照真的排（查到遊戲已經對了就只記下來） | 小 |
 | (k17) nmcli 的連線名稱 | ⬜ | 做 (j18) 時查到的：Ubuntu 24.04 用 netplan 設定的網卡，NetworkManager 的連線叫 `netplan-eth0`（journal 裡已經是這個名稱），遊戲的 `nmcli connection show`、`nmcli device` 的 CONNECTION 與 `nmcli connection up` 用的是 `eth0`。連線名稱改成 `netplan-eth0`（`eth0` 照樣認得、說明提醒）；UUID 跟 journal 用同一個 | 小 |
@@ -65,6 +64,9 @@
 | NX-OS 與 FortiOS 的 IP-MIB | ❓ | 做 (k13) 時查到的：IOS 的 ipForwarding、ipDefaultTTL、ipReasmTimeout 與 ipNetToMediaTable 查證過了，NX-OS（Nexus 9000）與 FortiOS 的沒有查到實機的值（LibreNMS 的 FortiGate 60F 只有 ipNetToPhysAddress 一欄）。建議：查到實機的 snmpwalk 再做 | 小 |
 | IP-MIB 的計數器與新的表 | ❓ | 做 (k13) 時查到的：真的 IOS XE 的 ip 群組還有 ipInReceives、ipInDelivers、ipOutRequests 等計數器（4.3 – 4.19、4.23）、ipv4InterfaceTable（4.28，每個介面的 ipv4InterfaceReasmMaxSize 18024、EnableStatus、RetransmitTime 14400000）、ipSystemStatsTable（4.31）；遊戲的代理沒有。建議：計數器照遊戲裡經過設備的封包算，表照 9300 的 snmpwalk 補 | 中等 |
 | IOS 的 show ip arp | ❓ | 做 (k13) 時查到的：遊戲的 `show ip arp` 把 Loopback、Tunnel 的位址也列成 ARP 的項目，而且沒有最後的 Interface 欄；真的 IOS 只列跑 ARP 的介面（乙太網路、SVI、子介面）上的位址，每一列最後是介面名稱（`Internet  10.1.1.1  -  aabb.cc00.0100  ARPA   GigabitEthernet0/0`）。建議：照實機改 | 小 |
+| curl 的 HTTP/2 | ❓ | 做 (k14) 時查到的：真的 curl 8.5 連 https://www.wikipedia.org 會用 ALPN 談成 h2（`* ALPN: server accepted h2`、`* using HTTP/2`、`[HTTP/2] [1] …` 那幾行、`> GET / HTTP/2`、回應是 `HTTP/2 200`），遊戲的 curl 一律是 HTTP/1.1（`--http2`、`--http1.1` 也沒有差別）。要不要做 curl 的 HTTP/2（只有 ALPN 有 h2 的伺服器才會用到，遊戲裡目前只有 Wikipedia 與網際網路上的範例網站）？ | 中等 |
+| Wikipedia 的其他名稱 | ❓ | 做 (k14) 時查到的：www.wikipedia.org 首頁以外的路徑會轉到 `https://en.wikipedia.org/…`，但遊戲的 DNS 沒有 en.wikipedia.org（真的也是 CNAME 到 dyna.wikimedia.org、同一個位址），`curl -L` 會查不到名稱。要不要加上 en.wikipedia.org 等名稱與文章頁的回應？ | 小 |
+| curl -v 的 NewSessionTicket | ❓ | 做 (k14) 時查到的：真的 curl（OpenSSL 3）連 TLS 1.3 的網站，送出要求之後會印伺服器送來的 session ticket（`* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):`，OpenSSL 的伺服器預設送兩張，Wikimedia 也是兩張）；遊戲的 curl -v 不管連哪個網站都沒有這幾行。要不要照伺服器送幾張補上？ | 小 |
 | (k19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡

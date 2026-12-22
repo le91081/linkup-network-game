@@ -4,7 +4,8 @@
 //
 // 憑證物件：{ cn, san, issuer, from, to, serial?, dn?, key?, sig?, profile? }
 //   dn：主旨的 RDN（[['C', 'US'], ['CN', 'x']]），沒有就是 CN=cn
-//   key：{ type: 'rsa', bits } 或 { type: 'ec', curve: 'prime256v1' }，預設 RSA 2048
+//   key：{ type: 'rsa', bits } 或 { type: 'ec', bits: 256 | 384 }（prime256v1、secp384r1），預設 RSA 2048
+//   policy：憑證政策的 OID（CA/B 的 2.23.140.1.2.1 是 DV）；crl：CRL 發布點的網址
 //   sig：簽章演算法（OpenSSL 的名稱），預設 sha256WithRSAEncryption
 //   profile：延伸欄位的樣式（'leaf' CA 簽的、'snakeoil' Ubuntu 的 ssl-cert、'ios' IOS 的自簽、'forti'、'ros'、'go'）
 import { md5, sha1 } from './hash.js';
@@ -73,6 +74,8 @@ const NAME = (dn) => SEQ(...dn.map(([k, v]) => SET(SEQ(OID(ATTR[k][0]), k === 'C
 /** 公開 CA 的名稱（真的根憑證與中繼憑證的主旨） */
 const CA_DN = {
   "Let's Encrypt R11": [['C', 'US'], ['O', "Let's Encrypt"], ['CN', 'R11']],
+  "Let's Encrypt E8": [['C', 'US'], ['O', "Let's Encrypt"], ['CN', 'E8']],
+  'ISRG Root X2': [['C', 'US'], ['O', 'Internet Security Research Group'], ['CN', 'ISRG Root X2']],
   'ISRG Root X1': [['C', 'US'], ['O', 'Internet Security Research Group'], ['CN', 'ISRG Root X1']],
   'DigiCert Global Root G2': [['C', 'US'], ['O', 'DigiCert Inc'], ['OU', 'www.digicert.com'], ['CN', 'DigiCert Global Root G2']],
   'DigiCert Global G2 TLS RSA SHA256 2020 CA1': [['C', 'US'], ['O', 'DigiCert Inc'], ['CN', 'DigiCert Global G2 TLS RSA SHA256 2020 CA1']],
@@ -83,9 +86,12 @@ const CA_DN = {
 /** 中繼 CA 自己的效期（真的那幾張） */
 const CA_LIFE = {
   "Let's Encrypt R11": [Date.UTC(2024, 2, 13), Date.UTC(2027, 2, 12, 23, 59, 59)],
+  "Let's Encrypt E8": [Date.UTC(2024, 2, 13), Date.UTC(2027, 2, 12, 23, 59, 59)],
   'DigiCert Global G2 TLS RSA SHA256 2020 CA1': [Date.UTC(2021, 2, 30), Date.UTC(2031, 2, 29, 23, 59, 59)],
 };
 const CA_BITS = { 'ISRG Root X1': 4096 };
+/** ECDSA 的 CA（Let's Encrypt 的 E 系列與 ISRG Root X2 都是 P-384） */
+const CA_EC = { "Let's Encrypt E8": 384, 'ISRG Root X2': 384 };
 export const caDn = (name) => CA_DN[name] || [['CN', name]];
 export const subjectDn = (c) => c.dn || [['CN', c.cn]];
 export const issuerDn = (c) => (certSelf(c) ? subjectDn(c) : c.issuerDn || caDn(c.issuer));
@@ -93,23 +99,26 @@ export const issuerDn = (c) => (certSelf(c) ? subjectDn(c) : c.issuerDn || caDn(
 export const dnLine = (dn) => dn.map(([k, v]) => `${k}=${v}`).join('; ');
 
 // ───── 公鑰與簽章 ─────
-// P-256 的點要真的在曲線上（OpenSSL 讀公鑰的時候會檢查）：x 照種子挑，y = √(x³ − 3x + b)（p ≡ 3 mod 4，平方根是 a^((p+1)/4)）
-const P256 = { p: 2n ** 256n - 2n ** 224n + 2n ** 192n + 2n ** 96n - 1n, b: 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn };
+// P-256 / P-384 的點要真的在曲線上（OpenSSL 讀公鑰的時候會檢查）：x 照種子挑，y = √(x³ − 3x + b)（兩條的 p ≡ 3 mod 4，平方根是 a^((p+1)/4)）
+const CURVES = {
+  256: { p: 2n ** 256n - 2n ** 224n + 2n ** 192n + 2n ** 96n - 1n, b: 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn, oid: '1.2.840.10045.3.1.7', name: 'prime256v1' },
+  384: { p: 2n ** 384n - 2n ** 128n - 2n ** 96n + 2n ** 32n - 1n, b: 0xb3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aefn, oid: '1.3.132.0.34', name: 'secp384r1' },
+};
 function modPow(a, e, m) { let r = 1n; a %= m; while (e > 0n) { if (e & 1n) r = (r * a) % m; a = (a * a) % m; e >>= 1n; } return r; }
-const big2bytes = (n) => n.toString(16).padStart(64, '0').match(/../g).map((h) => C(parseInt(h, 16))).join('');
-function p256Point(seed) {
-  const { p, b } = P256;
-  let x = BigInt('0x' + Array.from(noise(seed, 32), (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('')) % p;
+const big2bytes = (n, len) => n.toString(16).padStart(len * 2, '0').match(/../g).map((h) => C(parseInt(h, 16))).join('');
+function ecPoint(seed, bits) {
+  const { p, b } = CURVES[bits], len = bits / 8;
+  let x = BigInt('0x' + Array.from(noise(seed, len), (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('')) % p;
   for (;;) {
     const rhs = (((x * x % p) * x - 3n * x + b) % p + p) % p, y = modPow(rhs, (p + 1n) / 4n, p);
-    if (y * y % p === rhs) return '\x04' + big2bytes(x) + big2bytes(y);
+    if (y * y % p === rhs) return '\x04' + big2bytes(x, len) + big2bytes(y, len);
     x = (x + 1n) % p;
   }
 }
 function pubKey(seed, key) {
   if (key.type === 'ec') {
-    const pt = p256Point('ec:' + seed);
-    return { spki: SEQ(SEQ(OID('1.2.840.10045.2.1'), OID('1.2.840.10045.3.1.7')), BITS(pt)), raw: pt, type: 'ec', bits: 256 };
+    const bits = key.bits === 384 || key.curve === 'secp384r1' ? 384 : 256, pt = ecPoint('ec:' + seed, bits);
+    return { spki: SEQ(SEQ(OID('1.2.840.10045.2.1'), OID(CURVES[bits].oid)), BITS(pt)), raw: pt, type: 'ec', bits };
   }
   const n = key.bits / 8, r = noise('n:' + seed, n);
   const m = C(r.charCodeAt(0) | 0x80) + r.slice(1, -1) + C(r.charCodeAt(n - 1) | 1);
@@ -122,13 +131,14 @@ const SIG = {
 };
 const sigAlg = (name) => SEQ(OID(SIG[name]), /^ecdsa/.test(name) ? '' : NUL);
 function sigValue(seed, name, bits) {
-  if (/^ecdsa/.test(name)) return SEQ(INT(noise('r:' + seed, 32)), INT(noise('s:' + seed, 32)));
+  // ECDSA 的 r、s 跟簽的那把金鑰一樣長（P-384 簽的是 48 個位元組）
+  if (/^ecdsa/.test(name)) { const n = bits >= 384 ? 48 : 32; return SEQ(INT(noise('r:' + seed, n)), INT(noise('s:' + seed, n))); }
   const r = noise('sig:' + seed, bits / 8);
   return C(r.charCodeAt(0) & 0x7f) + r.slice(1);
 }
 const colonHex = (b) => Array.from(b, (c) => c.charCodeAt(0).toString(16).padStart(2, '0').toUpperCase()).join(':');
 /** CA 的金鑰（同一個 CA 簽的每一張憑證，授權金鑰識別碼都一樣） */
-const caKey = (name) => pubKey('ca:' + name, { type: 'rsa', bits: CA_BITS[name] || 2048 });
+const caKey = (name) => pubKey('ca:' + name, CA_EC[name] ? { type: 'ec', bits: CA_EC[name] } : { type: 'rsa', bits: CA_BITS[name] || 2048 });
 
 // ───── 延伸欄位 ─────
 const KU_NAMES = ['Digital Signature', 'Non Repudiation', 'Key Encipherment', 'Data Encipherment', 'Key Agreement', 'Certificate Sign', 'CRL Sign'];
@@ -145,14 +155,18 @@ function sanExt(names) {
   const der = SEQ(...names.map((n) => (isIp4(n) ? tlv(0x87, n.split('.').map((x) => C(+x)).join('')) : tlv(0x82, n))));
   return { oid: '2.5.29.17', name: 'X509v3 Subject Alternative Name', der, text: names.map((n) => (isIp4(n) ? `IP Address:${n}` : `DNS:${n}`)).join(', ') };
 }
-const bc = (ca, crit) => ({ oid: '2.5.29.19', name: 'X509v3 Basic Constraints', crit, der: SEQ(ca ? BOOL(true) : ''), text: ca ? 'CA:TRUE' : 'CA:FALSE' });
+const bc = (ca, crit, pathlen) => ({ oid: '2.5.29.19', name: 'X509v3 Basic Constraints', crit, der: SEQ(ca ? BOOL(true) : '', pathlen != null ? intN(pathlen) : ''), text: (ca ? 'CA:TRUE' : 'CA:FALSE') + (pathlen != null ? `, pathlen:${pathlen}` : '') });
+/** 憑證政策（只有 OID、沒有 CPS 的網址：Let's Encrypt 的 DV 是 2.23.140.1.2.1） */
+const policies = (oid) => ({ oid: '2.5.29.32', name: 'X509v3 Certificate Policies', der: SEQ(SEQ(OID(oid))), text: `Policy: ${oid}` });
+/** CRL 發布點：DistributionPoint 的 fullName 是一個網址 */
+const crlDp = (uri) => ({ oid: '2.5.29.31', name: 'X509v3 CRL Distribution Points', der: SEQ(SEQ(tlv(0xa0, tlv(0xa0, tlv(0x86, uri))))), text: `Full Name:\n  URI:${uri}` });
 const ku = (list, crit = true) => { const k = keyUsage(list); return { oid: '2.5.29.15', name: 'X509v3 Key Usage', crit, der: k.der, text: k.text }; };
 const eku = (...l) => ({ oid: '2.5.29.37', name: 'X509v3 Extended Key Usage', der: SEQ(...l.map((x) => OID(EKU[x][0]))), text: l.map((x) => EKU[x][1]).join(', ') });
 const ski = (id) => ({ oid: '2.5.29.14', name: 'X509v3 Subject Key Identifier', der: OCT(id), text: colonHex(id) });
 // OpenSSL 3.0 印授權金鑰識別碼不再加「keyid:」
 const aki = (id) => ({ oid: '2.5.29.35', name: 'X509v3 Authority Key Identifier', der: SEQ(tlv(0x80, id)), text: colonHex(id) });
 const aia = (ocsp, issuers) => ({ oid: '1.3.6.1.5.5.7.1.1', name: 'Authority Information Access', der: SEQ(...[ocsp && SEQ(OID('1.3.6.1.5.5.7.48.1'), tlv(0x86, ocsp)), issuers && SEQ(OID('1.3.6.1.5.5.7.48.2'), tlv(0x86, issuers))].filter(Boolean)), text: [ocsp && `OCSP - URI:${ocsp}`, issuers && `CA Issuers - URI:${issuers}`].filter(Boolean).join('\n') });
-const AIA = { "Let's Encrypt R11": [null, 'http://r11.i.lencr.org/'], 'DigiCert Global G2 TLS RSA SHA256 2020 CA1': ['http://ocsp.digicert.com', 'http://cacerts.digicert.com/DigiCertGlobalG2TLSRSASHA2562020CA1-1.crt'] };
+const AIA = { "Let's Encrypt R11": [null, 'http://r11.i.lencr.org/'], "Let's Encrypt E8": [null, 'http://e8.i.lencr.org/'], 'DigiCert Global G2 TLS RSA SHA256 2020 CA1': ['http://ocsp.digicert.com', 'http://cacerts.digicert.com/DigiCertGlobalG2TLSRSASHA2562020CA1-1.crt'] };
 
 function extensions(c, me, authId) {
   const san = (c.san || []).length ? [sanExt(c.san)] : [];
@@ -171,9 +185,10 @@ function extensions(c, me, authId) {
     // Go 的 crypto/x509 自己產生的（Portainer）
     case 'go': return [ku([0, 2, 5]), eku('serverAuth'), bc(true, true), ski(me), ...san];
     default: {
-      // CA 簽的伺服器憑證：Key Usage、EKU、CA:FALSE、兩個金鑰識別碼、AIA、SAN
+      // CA 簽的伺服器憑證：Key Usage（ECDSA 的金鑰不能加密，只有 Digital Signature）、EKU、CA:FALSE、兩個金鑰識別碼、AIA、SAN，有的再加憑證政策與 CRL 發布點
       const a = AIA[c.issuer];
-      return [ku([0, 2]), eku('serverAuth', 'clientAuth'), bc(false, true), ski(me), aki(authId), ...(a ? [aia(a[0], a[1])] : []), ...san];
+      return [ku(c.key && c.key.type === 'ec' ? [0] : [0, 2]), eku('serverAuth', 'clientAuth'), bc(false, true), ski(me), aki(authId), ...(a ? [aia(a[0], a[1])] : []), ...san,
+        ...(c.policy ? [policies(c.policy)] : []), ...(c.crl ? [crlDp(c.crl)] : [])];
     }
   }
 }
@@ -185,6 +200,15 @@ const CACHE = new Map();
 const b64 = (s) => btoa(s);
 export const pemOf = (der) => `-----BEGIN CERTIFICATE-----\n${b64(der).match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
 
+/** 序號：照寫好的十六進位（真的那張），沒有就是固定的亂數（最高位元是 0、最後一位元是 1） */
+const serialOf = (hex, seed, n) => (hex ? hex.replace(/[^0-9a-f]/gi, '').replace(/^(.)((..)*)$/, '0$1$2').match(/../g).map((h) => C(parseInt(h, 16))).join('')
+  : ((r) => C((r.charCodeAt(0) & 0x7f) | 0x01) + r.slice(1))(noise(seed, n)));
+/** nmap 的 cert.pubkey */
+const pubInfo = (pk) => (pk.type === 'rsa' ? { type: 'rsa', bits: pk.bits, modulus: Array.from(pk.modulus, (x) => x.charCodeAt(0).toString(16).padStart(2, '0')).join('').replace(/^0+/, '').toUpperCase(), exponent: '65537' }
+  : { type: 'ec', bits: pk.bits, ecdhparams: { curve_params: { ec_curve_type: 'namedcurve', curve: CURVES[pk.bits].name } } });
+/** 簽章演算法跟著簽的那把金鑰：P-384 是 ecdsa-with-SHA384 */
+const sigFor = (k) => (k.type === 'ec' ? (k.bits >= 384 ? 'ecdsa-with-SHA384' : 'ecdsa-with-SHA256') : 'sha256WithRSAEncryption');
+
 function build(c, issuerKeyName) {
   const self = certSelf(c);
   const key = c.key || { type: 'rsa', bits: 2048 };
@@ -194,8 +218,7 @@ function build(c, issuerKeyName) {
   const me = sha1(pk.raw);
   const signer = self ? pk : caKey(issuerKeyName || c.issuer);
   const authId = self ? me : sha1(signer.raw);
-  const serial = c.serial ? c.serial.replace(/[^0-9a-f]/gi, '').replace(/^(.)((..)*)$/, '0$1$2').match(/../g).map((h) => C(parseInt(h, 16))).join('')
-    : ((r) => C((r.charCodeAt(0) & 0x7f) | 0x01) + r.slice(1))(noise('serial:' + seed, c.profile === 'snakeoil' ? 20 : 16));
+  const serial = serialOf(c.serial, 'serial:' + seed, c.profile === 'snakeoil' ? 20 : 16);
   const exts = extensions(c, me, authId);
   const subj = subjectDn(c), iss = issuerDn(c);
   const tbs = SEQ(tlv(0xa0, intN(2)), INT(serial), sigAlg(sig), NAME(iss), SEQ(TIME(c.from), TIME(c.to)), NAME(subj), pk.spki,
@@ -203,8 +226,7 @@ function build(c, issuerKeyName) {
   const der = SEQ(tbs, sigAlg(sig), BITS(sigValue(seed + tbs.length, sig, signer.bits)));
   INFO.set(der, {
     subject: subj.map(([k, v]) => [ATTR[k][1], v]), issuer: iss.map(([k, v]) => [ATTR[k][1], v]),
-    pubkey: pk.type === 'rsa' ? { type: 'rsa', bits: pk.bits, modulus: Array.from(pk.modulus, (x) => x.charCodeAt(0).toString(16).padStart(2, '0')).join('').replace(/^0+/, '').toUpperCase(), exponent: '65537' }
-      : { type: 'ec', bits: 256, ecdhparams: { curve_params: { ec_curve_type: 'namedcurve', curve: 'prime256v1' } } },
+    pubkey: pubInfo(pk),
     extensions: exts.map((e) => ({ name: e.name, value: e.text, ...(e.crit ? { critical: true } : {}) })),
     sig_algorithm: sig, validity: { notBefore: c.from, notAfter: c.to }, pem: pemOf(der), der, md5: md5(der), sha1: sha1(der),
   });
@@ -216,6 +238,14 @@ export function certDer(c) {
   if (!CACHE.has(k)) CACHE.set(k, build(c));
   return CACHE.get(k);
 }
+/**
+ * 中繼 CA 寫好的內容（真的那張）：序號與延伸欄位。Let's Encrypt E8（crt.sh 與 letsencrypt.org/certs/2024/e8.pem）：
+ * Key Usage、EKU（用戶端在前）、CA:TRUE pathlen:0、兩個金鑰識別碼、AIA（只有 CA Issuers）、憑證政策、CRL 發布點
+ */
+const CA_SPEC = {
+  "Let's Encrypt E8": { serial: '7e8f145f87b159332d7fd4082b826b69', exts: (me, authId) => [ku([0, 5, 6]), eku('clientAuth', 'serverAuth'), bc(true, true, 0), ski(me), aki(authId),
+    aia(null, 'http://x2.i.lencr.org/'), policies('2.23.140.1.2.1'), crlDp('http://x2.c.lencr.org/')] },
+};
 /** 中繼 CA 自己的憑證（它的上一層是根憑證） */
 function caDer(name) {
   const k = 'ca:' + name;
@@ -225,16 +255,17 @@ function caDer(name) {
     // 中繼憑證的公鑰要和它簽給別人的那把一樣：直接用 caKey 的種子
     const pk = caKey(name), rootKey = caKey(root);
     const me = sha1(pk.raw), authId = sha1(rootKey.raw);
-    const serial = ((r) => C((r.charCodeAt(0) & 0x7f) | 0x01) + r.slice(1))(noise('serial:' + k, 16));
-    const exts = [ku([0, 5, 6]), eku('serverAuth', 'clientAuth'), bc(true, true), ski(me), aki(authId)];
-    const tbs = SEQ(tlv(0xa0, intN(2)), INT(serial), sigAlg('sha256WithRSAEncryption'), NAME(c.issuerDn), SEQ(TIME(from), TIME(to)), NAME(c.dn), pk.spki,
+    const spec = CA_SPEC[name] || {}, sig = sigFor(rootKey);
+    const serial = serialOf(spec.serial, 'serial:' + k, 16);
+    const exts = spec.exts ? spec.exts(me, authId) : [ku([0, 5, 6]), eku('serverAuth', 'clientAuth'), bc(true, true), ski(me), aki(authId)];
+    const tbs = SEQ(tlv(0xa0, intN(2)), INT(serial), sigAlg(sig), NAME(c.issuerDn), SEQ(TIME(from), TIME(to)), NAME(c.dn), pk.spki,
       tlv(0xa3, SEQ(...exts.map((e) => SEQ(OID(e.oid), e.crit ? BOOL(true) : '', OCT(e.der))))));
-    const der = SEQ(tbs, sigAlg('sha256WithRSAEncryption'), BITS(sigValue(k, 'sha256WithRSAEncryption', rootKey.bits)));
+    const der = SEQ(tbs, sigAlg(sig), BITS(sigValue(k, sig, rootKey.bits)));
     INFO.set(der, {
       subject: c.dn.map(([a, v]) => [ATTR[a][1], v]), issuer: c.issuerDn.map(([a, v]) => [ATTR[a][1], v]),
-      pubkey: { type: 'rsa', bits: pk.bits, modulus: Array.from(pk.modulus, (x) => x.charCodeAt(0).toString(16).padStart(2, '0')).join('').replace(/^0+/, '').toUpperCase(), exponent: '65537' },
+      pubkey: pubInfo(pk),
       extensions: exts.map((e) => ({ name: e.name, value: e.text, ...(e.crit ? { critical: true } : {}) })),
-      sig_algorithm: 'sha256WithRSAEncryption', validity: { notBefore: from, notAfter: to }, pem: pemOf(der), der, md5: md5(der), sha1: sha1(der),
+      sig_algorithm: sig, validity: { notBefore: from, notAfter: to }, pem: pemOf(der), der, md5: md5(der), sha1: sha1(der),
     });
     CACHE.set(k, der);
   }
@@ -244,7 +275,7 @@ function caDer(name) {
 export function certChain(c, sendChain) {
   if (!c) return [];
   const leaf = certDer(c);
-  return sendChain && !certSelf(c) && INTERMEDIATES[c.issuer] ? [leaf, caDer(c.issuer)] : [leaf];
+  return (sendChain || c.chain) && !certSelf(c) && INTERMEDIATES[c.issuer] ? [leaf, caDer(c.issuer)] : [leaf];
 }
 /** nmap 的 socket:get_ssl_certificate()（nse_ssl_cert.cc）看到的內容 */
 export const certInfo = (der) => INFO.get(der) || null;
