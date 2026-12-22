@@ -1894,8 +1894,9 @@ async function scanAll(A) {
     // UltraScanInfo 建好之後（Initiating … 已經印了）：raw 的 UDP 掃描先載入 UDP 的內容（init_payloads）
     if (extra.init) extra.init();
     if (o.verbose) out(`Scanning ${hosts.length === 1 ? nameIP(hosts[0]) : `${hosts.length} hosts`} [${nprobes} port${nprobes === 1 ? '' : 's'}${hosts.length > 1 ? '/host' : ''}]`);
-    // begin_sniffer：raw 的掃描（connect() 不用）開 pcap，-d 印過濾條件
-    if (o.debugging && hosts.length && kind !== 'connect' && !(kind === 'ping' && !o.root)) plain(`Packet capture filter (device ${hosts[0].ifname}): ${pcapFilter(kind, hosts, probesOf(hosts[0]))}`);
+    // begin_sniffer：raw 的掃描（connect() 不用）開 pcap，-d 印過濾條件；這一階段過濾條件收到的封包從這裡開始算（pcap_stats 的 ps_recv）
+    const pcap = hosts.length && kind !== 'connect' && !(kind === 'ping' && !o.root), rcvd0 = rcvdPk;
+    if (o.debugging && pcap) plain(`Packet capture filter (device ${hosts[0].ifname}): ${pcapFilter(kind, hosts, probesOf(hosts[0]))}`);
     const base = nextBase(), sc = { seqmask: Math.floor(Math.random() * 2 ** 32) >>> 0, pseq: new Map() };
     let sends = 0, timedOutHosts = 0;
     const U = {
@@ -1941,6 +1942,8 @@ async function scanAll(A) {
     const info = kind === 'arp' || kind === 'ping' ? `${hosts.length} total hosts` : `${hosts.length * nprobes} total ports`;
     sp.end(now, `${info}${timedOutHosts ? `, ${timedOutHosts} host${timedOutHosts === 1 ? '' : 's'} timed out` : ''}`);
     if (o.debugging) out(allRates(res.end));
+    // ultra_scan 的最後：-d3 再印 pcap_print_stats（LOG_PLAIN）。遊戲沒有別的流量，過濾條件收到的就是這一階段讀到的回應（掃描結束時還沒讀的不算）；核心不會丟
+    if (o.debugging > 2 && pcap) plain(`pcap stats: ${rcvdPk - rcvd0} packets received by filter, 0 dropped by kernel.`);
   };
 
   // ── 主機探索 ──

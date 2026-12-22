@@ -49,8 +49,7 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k2) nmap -d3 的 pcap stats | ⬜ | 做 (j4) 時查到的（scan_engine.cc 的 ultra_scan 最後）：-d3 的時候 raw 的掃描（有開 pcap 的）結束時還會印 `pcap stats: N packets received by filter, 0 dropped by kernel.`（libnetutil 的 pcap_print_stats，N 是過濾條件收到的封包數）。遊戲現在沒有印。照原始碼補上（N 照遊戲裡過濾條件收到的封包算） | 很小 |
-| (k3) MySQL 送完歡迎封包才讀 | ⬜ | 做 (j7) 時查到的：MySQL（nmap-srv.js 的 mysqlSrv）也是一連上就先送歡迎封包（Initial Handshake），真的 mysqld 送完才讀用戶端的封包；遊戲裡在那之前收到的資料（例如 `shortport.ssl` 的探測）馬上就回錯誤（Got packets out of order），會比歡迎封包早到。它不是 lineSrv，不在 (j7) 裡。改成送完歡迎封包才處理收到的資料（跟 (j7) 的 lineSrv 一樣） | 很小 |
+| (k3) MySQL 送完歡迎封包才讀 | 🔨 | 做 (j7) 時查到的：MySQL（nmap-srv.js 的 mysqlSrv）也是一連上就先送歡迎封包（Initial Handshake），真的 mysqld 送完才讀用戶端的封包；遊戲裡在那之前收到的資料（例如 `shortport.ssl` 的探測）馬上就回錯誤（Got packets out of order），會比歡迎封包早到。它不是 lineSrv，不在 (j7) 裡。改成送完歡迎封包才處理收到的資料（跟 (j7) 的 lineSrv 一樣） | 很小 |
 | (k4) Go 的 TLS 1.3 只送一張 NewSessionTicket | ⬜ | 準備 (j9) 時查到的：Go 的 crypto/tls（handshake_server_tls13.go 的 sendSessionTickets）TLS 1.3 交握之後只送一張；遊戲裡的 Portainer（nmap-srv.js 設了 `tickets: 1`）現在照 OpenSSL 的預設送兩張。(j9) 用另一個欄位做，不會動到它。查證 Go 的原始碼之後照真的改成一張 | 很小 |
 | (k5) vsftpd 在 EPSV ALL 之後的 PASV | ⬜ | 做 (j17a) 時查到的（vsftpd 的 postlogin.c）：EPSV ALL 之後 PASV 與 PORT 都走到最後的 550 Permission denied.（條件有 !p_sess->epsv_all）。(j17a) 照這個做了 PORT；nmap 的 vsftpd 模型（ui/nmap-srv.js）的 PASV 在 EPSV ALL 之後還是照樣給埠。nmap 的 vsftpd 模型的 PASV 在 EPSV ALL 之後也回 `550 Permission denied.`（終端機 ftp 連的 vsftpd 一起確認） | 小 |
 | (k6) Postfix 對非 SMTP 指令的回應 | ⬜ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：收到像 HTTP 標頭的行或 smtpd_forbidden_commands 裡的指令（CONNECT、GET、POST）回 `221 2.7.0 Error: I can break rules, too. Goodbye.` 就關掉，不算錯誤次數；遊戲的 Postfix 模型回的是 `421 4.7.0 <主機名稱> Error: I can break rules, too. Goodbye.`。照原始碼改（221、不算錯誤次數） | 小 |

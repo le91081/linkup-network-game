@@ -20210,6 +20210,19 @@ console.log('\nnmap -d 的掃描統計（第 65 階段：scan_engine.cc 的 log_
   const hl = d4.filter((l) => /^ {3}10\.1\.0\.1: \d+\/\d+\/\d+\/\d+\/\d+\/\d+ \d+\.\d\d\/\d+\/\d+ \d+\/-?\d+\/-?\d+$/.test(l));
   ok(!d3.some((l) => /^ {3}10\.1\.0\.1: /.test(l)) && hl.length >= 3 && hl.some((l) => / \d+\/\d+\/\d+\/\d+\/1\/\d+ /.test(l)),
     '-d4：每台還沒完成的主機一行（在途 / 新的埠 / 重送堆 / 送出去的 / 等重送 / 板凳、視窗 / ssthresh / 延遲、逾時 / srtt / rttvar），9999 被丟掉的時候看得到等重送的那一個');
+  // 第 66 階段 (k2)：ultra_scan 的最後 -d3 再印 pcap_print_stats（LOG_PLAIN）
+  const PS = /^pcap stats: (\d+) packets received by filter, 0 dropped by kernel\.$/;
+  // 每個階段的 Completed … Scan at、Overall sending rates 之後的那一行
+  const after = (out) => out.map((l, i) => (/^Completed .* Scan at /.test(l) && /^Overall sending rates: /.test(out[i + 1] || '') ? out[i + 2] ?? '' : null)).filter((l) => l != null);
+  const ps3 = after(d3).map((l) => PS.exec(l));
+  ok(ps3.length === 2 && ps3.every(Boolean) && +ps3[0][1] === 1 && d3.filter((l) => PS.test(l)).length === 2 && !d1.some((l) => PS.test(l)),
+    '-d3：每個 raw 掃描階段的 Overall sending rates 後面一行 pcap stats（ARP ping 收到 1 個回覆）；-d 不印');
+  const rc = /Rcvd: (\d+) /.exec(d3.find((l) => /Raw packets sent: /.test(l)) || '');
+  ok(rc && +ps3[0][1] + +ps3[1][1] === +rc[1], 'pcap 收到的加起來就是 Raw packets 的 Rcvd（遊戲沒有別的流量）');
+  const tf = {};
+  const ct = await run(lv('l20'), 'hq-pc', '-sT -n -p 22 -d3 -oN /tmp/t.nmap 10.1.0.1', { writeFile: (p, l, app) => { tf[p] = (app ? tf[p] || [] : []).concat(l); return ''; } });
+  ok(ct.out.filter((l) => PS.test(l)).length === 1 && after(ct.out).length === 2 && PS.test(after(ct.out)[0]) && !PS.test(after(ct.out)[1]) && (tf['/tmp/t.nmap'] || []).some((l) => PS.test(l)),
+    '-sT：connect() 的掃描沒有開 pcap，只有 ARP ping 那一段印；LOG_PLAIN 所以 -oN 也有');
 }
 console.log('\nNSE 的 SSL 錯誤訊息（第 65 階段：nsock 的 handle_connect_result、sslcert.lua 的 getCertificate）');
 {
