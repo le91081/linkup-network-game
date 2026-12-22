@@ -98,7 +98,7 @@ export function makeNet(connect, wire, modelFor) {
       const sslErr = e.d != null && e.d !== '' ? SSL_ERR.version : e.close === 'rst' ? SSL_ERR.none : SSL_ERR.eof;
       return { at: Math.max(errAt, t1 + rtt) + 0.0004, ok: false, status: 'ERROR', errno: 'EIO', sslErr };
     }
-    // nsock_connect_ssl：TCP 連上之後 OpenSSL 的 TLS 1.3 交握，之後伺服器送兩張 NewSessionTicket
+    // nsock_connect_ssl：TCP 連上之後 OpenSSL 的 TLS 1.3 交握，之後伺服器送 NewSessionTicket（OpenSSL 的伺服器兩張；Go 的一張，跟第一批一起）
     const t2 = shake(c, tlsShake(m.tls, c.seed), m.tls, t + rtt + 0.00004);
     c.tls = m.tls;
     c.sess = m.app();

@@ -20960,5 +20960,33 @@ console.log('\nNetworkManager 要不到位址的那段期間（第 65 階段：e
   advance(s6, 400);
   ok(NMm.nmView(s6, d6, i6).kind === 'v6', '過了 400 秒也不會失敗');
 }
+console.log('\nGo 的 TLS 1.3 只送一張 NewSessionTicket（第 66 階段：crypto/tls 的 handshake_server_tls13.go 的 sendSessionTickets）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { tlsShake, tlsServerFlight } = await import('../src/ui/nmap-srv.js');
+  const recs = (b) => { const out = []; for (let i = 0; b && i + 5 <= b.length;) { const n = (b.charCodeAt(i + 3) << 8) | b.charCodeAt(i + 4); out.push({ type: b.charCodeAt(i), body: b.slice(i + 5, i + 5 + n) }); i += 5 + n; } return out; };
+  const go = { lib: 'go', prog: 'portainer', tickets: 1, certLen: 900 };
+  // nsock 的 OpenSSL 用戶端：psk_key_exchange_modes 有 psk_dhe_ke
+  const hs = tlsShake(go, 'x'), sr = recs(hs.sf), enc = sr.filter((r) => r.type === 0x17);
+  ok(hs.tk === '' && enc.length === 5 && enc[4].body.length === 122 + 17 && enc[3].body.length === 52 + 17,
+    'Portainer（Go）：只送一張，跟伺服器的第一批一起（Finished 後面，不等用戶端的 Finished）；訊息 122 個位元組（票是 IV 16 + SessionState 57 + HMAC 32），紀錄再加 17');
+  const h0 = tlsShake(go, 'x', { psk: false });
+  ok(h0.tk === '' && recs(h0.sf).filter((r) => r.type === 0x17).length === 4, '用戶端沒有送 psk_dhe_ke：一張都不送（shouldSendSessionTickets）');
+  const ngx = tlsShake({ lib: 'openssl', prog: 'nginx', certLen: 900 }, 'x');
+  ok(recs(ngx.tk).length === 2 && recs(ngx.tk).every((r) => r.body.length === 233) && recs(ngx.sf).filter((r) => r.type === 0x17).length === 4,
+    'OpenSSL 的伺服器照舊：收到用戶端的 Finished 之後才送兩張（233）');
+  // 腳本自己組的 ClientHello（tls.lua 沒有 psk_key_exchange_modes）與加上 psk_dhe_ke 的
+  const C = String.fromCharCode, be16 = (n) => C((n >> 8) & 255, n & 255), be24 = (n) => C((n >> 16) & 255, (n >> 8) & 255, n & 255);
+  const ext = (t, d) => be16(t) + be16(d.length) + d;
+  const hello = (psk) => {
+    const e = ext(0x2b, '\x02\x03\x04') + ext(0x0a, be16(2) + be16(29)) + ext(0x0d, be16(2) + '\x08\x04') + ext(0x33, be16(36) + be16(29) + be16(32) + 'k'.repeat(32)) + (psk ? ext(0x2d, '\x01\x01') : '');
+    const b = '\x03\x03' + 'r'.repeat(32) + '\x00' + be16(2) + be16(0x1301) + '\x01\x00' + be16(e.length) + e;
+    return C(1) + be24(b.length) + b;
+  };
+  const fl = (psk) => recs(tlsServerFlight(go, hello(psk), 0x0303).map((x) => x.d || '').join(''));
+  const f0 = fl(false), f1 = fl(true);
+  ok(f0[0].type === 0x16 && f0.filter((r) => r.type === 0x17).length === 4 && f1.filter((r) => r.type === 0x17).length === 5 && f1.at(-1).body.length === 139,
+    'tls.lua 自己組的 ClientHello 沒有 psk_key_exchange_modes：Go 不送票；加上 psk_dhe_ke 就多一筆 139 個位元組的紀錄');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

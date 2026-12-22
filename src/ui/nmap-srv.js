@@ -717,12 +717,15 @@ const TLS_HRR_RANDOM = '\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65
  *   alpn：{ list（伺服器的順序）, miss：'alert'（no_application_protocol）、'http/1.1'（還是回 http/1.1）、'ignore'（不回） }；沒有是程式沒有設 ALPN
  *   sid：TLS 1.2 的 session ID 長度；tickets：有開 session ticket；time：亂數的前 4 個位元組是伺服器的時間；quiet：交握失敗不送 alert 直接關
  *   dh：固定的 DH 質數（沒有就照憑證的強度自動挑）；certReq：一定要求用戶端憑證（CertificateRequest）
- *   nst：TLS 1.3 交握之後送幾張 NewSessionTicket（SSL_CTX_set_num_tickets；沒有是 OpenSSL 的預設 2）
+ *   nst：TLS 1.3 交握之後送幾張 NewSessionTicket（SSL_CTX_set_num_tickets；沒有是 OpenSSL 的預設 2）；nstLen：一張的長度（handshake 訊息，含 4 個位元組的標頭）；
+ *   nstFirst：跟伺服器的第一批一起送（Finished 後面，不等用戶端的 Finished）；nstPsk：用戶端的 psk_key_exchange_modes 有 psk_dhe_ke 才送
  */
 const TLS_LIB = {
   openssl: { vers: [0x0303, 0x0304], tls13: OSSL_TLS13, ciphers: OSSL_ORDER, groups: OSSL_GROUPS, sid: 32, tickets: true },
   gnutls: { vers: [0x0303, 0x0304], tls13: [0x1302, 0x1303, 0x1301], ciphers: GNUTLS_NORMAL, groups: [23, 24, 25, 29, 30, 256, 257, 258, 259, 260], sid: 32 },
-  go: { vers: [0x0303, 0x0304], byClient: true, prefer: true, tls13: [0x1301, 0x1302, 0x1303], groups: [0x6399, 29, 23, 24, 25], sid: 0, tickets: true },
+  // Go 的 crypto/tls（handshake_server_tls13.go）：一次只送一張（shouldSendSessionTickets：用戶端要有 psk_dhe_ke）；沒有要求用戶端憑證的話在 sendServerFinished 裡
+  // 先算好用戶端的 Finished、跟第一批一起 flush。票是 IV 16 + SessionState 57 + HMAC 32，lifetime 604800、nonce 是空的 → 訊息 122 個位元組
+  go: { vers: [0x0303, 0x0304], byClient: true, prefer: true, tls13: [0x1301, 0x1302, 0x1303], groups: [0x6399, 29, 23, 24, 25], sid: 0, tickets: true, nst: 1, nstLen: 122, nstFirst: true, nstPsk: true },
   cisco: { vers: [0x0301, 0x0303], sid: 32 },
   ros: { vers: [0x0301, 0x0303], sid: 32 },
 };
@@ -839,7 +842,9 @@ export function tlsServerFlight(t, hs, cv) {
     // 對得上的 key_share：ServerHello、ChangeCipherSpec，之後的都加密了（長度照 nsock 那邊的模型）
     const e = exts([sv, tlsExt(0x33, be16(share) + be16(GROUP_KEY[share] || 32) + rndBytes(GROUP_KEY[share] || 32))]);
     const b = '\x03\x03' + rndBytes(32) + C(ch.sid.length) + ch.sid + be16(cs) + '\0' + be16(e.length) + e;
-    const rest = tlsShake(t, t.seed + ':' + Math.random(), { hrr: false }).sf.slice(5 + 4 + 118);
+    // psk_key_exchange_modes（1 個位元組的長度 + 模式）裡有 psk_dhe_ke（1）：Go 才送票
+    const km = ch.get(0x2d), psk = km != null && [...km.slice(1)].some((x) => x.charCodeAt(0) === 1);
+    const rest = tlsShake(t, t.seed + ':' + Math.random(), { hrr: false, psk }).sf.slice(5 + 4 + 118);
     return [ev(rec(0x16, 0x0303, C(2) + be24(b.length) + b) + rest, work(0.0012))];
   }
   // ── TLS 1.2 以前 ──
@@ -915,10 +920,10 @@ export function tlsServerFlight(t, hs, cv) {
 /**
  * nmap（nsock 的 SSL 連線，OpenSSL 3.0）與伺服器的 TLS 交握：各段在線路上的大小（內容是加密過的，看起來是亂數）。
  * TLS 1.3：ClientHello → ServerHello + ChangeCipherSpec + 加密的（EncryptedExtensions、（CertificateRequest、）Certificate、CertificateVerify、Finished）→
- * ChangeCipherSpec +（空的 Certificate +）Finished；伺服器之後再送 NewSessionTicket（OpenSSL 的預設兩張，程式的設定見 nst）。
+ * ChangeCipherSpec +（空的 Certificate +）Finished；伺服器之後再送 NewSessionTicket（OpenSSL 的預設兩張，程式的設定見 nst；Go 的跟第一批一起送）。
  * 伺服器的群組沒有 X25519（OpenSSL 的用戶端只送 X25519 的 key_share）：先回 HelloRetryRequest + ChangeCipherSpec（hrr），
  * 用戶端再送 ChangeCipherSpec + 第二個 ClientHello（ch2，key_share 換成伺服器要的群組），之後的 ServerHello 後面就沒有 ChangeCipherSpec。
- * o.hrr = false：不管群組（腳本自己送 ClientHello 的時候，用它的後半段）
+ * o.hrr = false：不管群組（腳本自己送 ClientHello 的時候，用它的後半段）；o.psk = false：用戶端沒有送 psk_dhe_ke（tls.lua 自己組的 ClientHello；nsock 的 OpenSSL 有）
  */
 export function tlsShake(t, seed, o = {}) {
   const P = t.prog ? tlsProf(t) : null;
@@ -946,8 +951,10 @@ export function tlsShake(t, seed, o = {}) {
     + rec(0x17, 0x0303, noiseBytes('ee' + seed, 27 + 17)) + cr + rec(0x17, 0x0303, noiseBytes('ct' + seed, cert + 17)) + rec(0x17, 0x0303, noiseBytes('cv' + seed, cv + 17)) + rec(0x17, 0x0303, noiseBytes('fn' + seed, 52 + 17));
   // 用戶端：ChangeCipherSpec（HelloRetryRequest 之後已經送過了）、沒有憑證就回空的 Certificate（標頭 4 + context 1 + 清單長度 3）、Finished
   const cf = (hrr ? '' : rec(0x14, 0x0303, C(1))) + (certReq ? rec(0x17, 0x0303, noiseBytes('cc' + seed, 8 + 17)) : '') + rec(0x17, 0x0303, noiseBytes('cf' + seed, 52 + 17));
-  const nst = t.tickets === 0 ? 0 : (P && P.nst) || 2;
-  const tk = ['t1', 't2'].slice(0, nst).map((k) => rec(0x17, 0x0303, noiseBytes(k + seed, 233))).join('');
+  const nst = t.tickets === 0 || (P && P.nstPsk && o.psk === false) ? 0 : (P && P.nst) || 2;
+  // 一張是一筆紀錄：handshake 訊息 + 內容的種類 1 + AEAD 的標籤 16（OpenSSL 的票 216）
+  const tk = ['t1', 't2'].slice(0, nst).map((k) => rec(0x17, 0x0303, noiseBytes(k + seed, ((P && P.nstLen) || 216) + 17))).join('');
+  if (P && P.nstFirst && !certReq) return { ch, sf: sf + tk, cf, tk: '', hrr, ch2 };
   return { ch, sf, cf, tk, hrr, ch2 };
 }
 /** TLS 1.3 的應用資料在線路上：每一筆紀錄是 5 個位元組的標頭＋內容＋1（內容的種類）＋16（AEAD 的標籤） */

@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (k4) Go 的 TLS 1.3 只送一張 NewSessionTicket | ⬜ | 準備 (j9) 時查到的：Go 的 crypto/tls（handshake_server_tls13.go 的 sendSessionTickets）TLS 1.3 交握之後只送一張；遊戲裡的 Portainer（nmap-srv.js 設了 `tickets: 1`）現在照 OpenSSL 的預設送兩張。(j9) 用另一個欄位做，不會動到它。查證 Go 的原始碼之後照真的改成一張 | 很小 |
 | (k5) vsftpd 在 EPSV ALL 之後的 PASV | ⬜ | 做 (j17a) 時查到的（vsftpd 的 postlogin.c）：EPSV ALL 之後 PASV 與 PORT 都走到最後的 550 Permission denied.（條件有 !p_sess->epsv_all）。(j17a) 照這個做了 PORT；nmap 的 vsftpd 模型（ui/nmap-srv.js）的 PASV 在 EPSV ALL 之後還是照樣給埠。nmap 的 vsftpd 模型的 PASV 在 EPSV ALL 之後也回 `550 Permission denied.`（終端機 ftp 連的 vsftpd 一起確認） | 小 |
 | (k6) Postfix 對非 SMTP 指令的回應 | ⬜ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：收到像 HTTP 標頭的行或 smtpd_forbidden_commands 裡的指令（CONNECT、GET、POST）回 `221 2.7.0 Error: I can break rules, too. Goodbye.` 就關掉，不算錯誤次數；遊戲的 Postfix 模型回的是 `421 4.7.0 <主機名稱> Error: I can break rules, too. Goodbye.`。照原始碼改（221、不算錯誤次數） | 小 |
 | (k7) Postfix 錯太多次的時機 | ⬜ | 做 (j17b) 時查到的（Postfix 3.8 的 smtpd.c 的 smtpd_proto）：錯誤次數在讀下一個指令之前檢查，第 20 次錯的那個指令照常回它的錯誤（502、503、501…），接著馬上送 `421 4.7.0 <主機名稱> Error: too many errors` 關掉；遊戲的 Postfix 模型只在不認得的指令檢查，第 20 次的回應直接換成 421（STARTTLS 的 501 / 554、AUTH 的 503 有算次數，但不會在那一次就送 421）。照原始碼改：每一種錯誤都算次數，讀下一個指令之前檢查 | 小 |
