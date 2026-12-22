@@ -115,9 +115,11 @@ test('NetworkManager 要不到位址：nmcli 的狀態跟著時間（封鎖 30�
   // journal：開機那一段的失敗、手動啟用、拿到租約
   await typeCmd(page, 'clear', 'journalctl -u NetworkManager -o cat --no-pager | grep -c "Activation: failed for connection"');
   await expect(L.filter({ hasText: /^2\d{3}$/ })).toHaveCount(1);
-  await typeCmd(page, 'clear', 'journalctl -u NetworkManager -o cat --no-pager -n 12');
-  await expect(L.filter({ hasText: /^device \(eth0\): Activation: starting connection 'netplan-eth0' \([0-9a-f-]{36}\)$/ })).toHaveCount(1);
-  await expect(L.filter({ hasText: /^dhcp4 \(eth0\): state changed new lease, address=10\.0\.10\.\d+$/ })).toHaveCount(1);
-  await expect(L.filter({ hasText: /^device \(eth0\): Activation: successful, device activated\.$/ })).toHaveCount(1);
+  // -o cat 印的是 NetworkManager 自己的訊息：開頭是等級與時間戳記（<info>  [秒.毫秒的四位]）
+  await typeCmd(page, 'clear', 'journalctl -u NetworkManager -o cat --no-pager -n 16');
+  await expect(L.filter({ hasText: /^<info>\s+\[\d+\.\d{4}\] device \(eth0\): Activation: starting connection 'netplan-eth0' \([0-9a-f-]{36}\)$/ })).toHaveCount(1);
+  await expect(L.filter({ hasText: /^<info>\s+\[\d+\.\d{4}\] dhcp4 \(eth0\): state changed new lease, address=10\.0\.10\.\d+$/ })).toHaveCount(1);
+  await expect(L.filter({ hasText: /^<info>\s+\[\d+\.\d{4}\] device \(eth0\): Activation: successful, device activated\.$/ })).toHaveCount(1);
+  await expect(L.filter({ hasText: /policy: auto-activating/ })).toHaveCount(0);
   expect(await scan(page, '#panel', 'nmcli')).toEqual([]);
 });

@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 65 階段：第 64 階段查到的 18 項（下面的 (j1) – (j19)） |
-| 做好的 | 第 1 – 64 階段（第 64 階段最後做的是主機的 `lsof`、`nmap` 與沒有 DHCP 時的 169.254）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做 (j4)、(j7)、(j9)、(j10)、(j11)、(j12)、(j14)、(j15)、(j17)、(j18) 時查到的十七項（第 65 階段的表，❓） |
+| 正在做 | —（第 65 階段做完了，下面的十八項等你決定） |
+| 做好的 | 第 1 – 65 階段（第 65 階段是第 64 階段查到的 18 項，最後做的是 NetworkManager 要不到位址時的重試）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
+| 等你決定 | 做第 65 階段時查到的十八項（下面的表，❓） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -43,9 +43,9 @@
 
 ## 還要做的
 
-### 第 65 階段：第 64 階段查到的 18 項
+### 等你決定：做第 65 階段時查到的 18 項
 
-做 `nmap`、dhcpcd 與改 169.254 時查到、和真的不一樣的地方，你決定照建議做（2026-12-22）。照下面的順序做，每一步都附單元測試；瀏覽器端測試與文件在最後的收尾一起做。
+做第 65 階段（第 64 階段查到的 18 項，2026-12-22 做完，見 [docs/history.md](docs/history.md)）時查到、和真的不一樣的地方。每一列都還沒做，等你決定要不要做、怎麼做；「做 (jN) 時查到的」的 (jN) 是第 65 階段的步驟編號。
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
@@ -66,7 +66,7 @@
 | nmcli 的連線名稱 | ❓ | 做 (j18) 時查到的：Ubuntu 24.04 用 netplan 設定的網卡，NetworkManager 的連線叫 `netplan-eth0`（journal 裡已經是這個名稱），遊戲的 `nmcli connection show`、`nmcli device` 的 CONNECTION 與 `nmcli connection up` 用的是 `eth0`。建議：連線名稱改成 `netplan-eth0`（`eth0` 照樣認得、說明提醒）；UUID 跟 journal 用同一個 | 小 |
 | `nmcli connection up` 要等連好才回來 | ❓ | 做 (j18) 時查到的：真的 `nmcli connection up` 會等到這一次啟用完成（預設 `--wait` 90 秒）才印 `Connection successfully activated`；DHCP 要不到的話逾時之後印 `Error: Connection activation failed: …` 的錯誤（確切的字與結束狀態要查證）。遊戲一律馬上印成功。建議：照真的等（模擬時鐘），Ctrl+C 中斷 | 中等 |
 | `nmcli device` 的排列順序 | ❓ | 做 (j18) 時想到的（還要查證 nmcli 的 devices.c）：nmcli 的裝置清單好像是照狀態排（connected 在前面），網卡要不到位址的時候 `lo` 應該排在 `eth0` 前面；遊戲一律網卡在前、`lo` 最後。建議：查證之後照真的排 | 小 |
-| (j19) 收尾 | ⬜ | 瀏覽器端測試、文件（features、limits、status、history）、完整的測試、commit | 中等 |
+| `dig` 的輸出少了幾段 | ❓ | 做 (j19) 在瀏覽器上試 `dig www.wikipedia.org` 時查到的（BIND 9.18 的 dig.c）：真的 dig 最後一行一定是 `;; MSG SIZE  rcvd: <位元組>`，遊戲沒有；flags 那一行寫 `ADDITIONAL: 1`（EDNS 的 OPT），但沒有印 `;; OPT PSEUDOSECTION:` 與 `; EDNS: version: 0, flags:; udp: …`；NXDOMAIN 沒有 AUTHORITY 的 SOA；`;; WHEN:` 的日期照 ctime 寫成 `Jan  5`，9.18 是 strftime 的 `%d`（`Jan 05`，要查證）。建議：照 9.18 補齊（訊息大小照遊戲組的封包算） | 小 |
 
 ### 關卡
 
