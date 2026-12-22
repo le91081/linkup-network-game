@@ -160,6 +160,7 @@ export function* ultraScan(U) {
     return g.cwnd >= g.active + 0.5;
   };
 
+  let laps = 0;
   for (;;) {
     // 1) 到了的回應（照到達的時間）
     const arrivals = [];
@@ -231,6 +232,9 @@ export function* ultraScan(U) {
     }
     // 3) 結束了的主機
     for (const hs of H) if (!hs.done && completed(hs)) finishHost(hs);
+    // keyWasPressed：ultra_scan 每一圈的最後（等過回應、processData 之後）；第一圈還沒等過
+    if (U.key && laps > 0) U.key(t);
+    laps++;
     if (H.every((hs) => hs.done)) break;
     // 4) 送（ultra_scan 的順序）：計時用的 ping、逾時的重送、重送堆疊、新的探測；每一種都是每台主機輪流一個，整組最多 50 個就要等回應
     g.sinceWait = 0;

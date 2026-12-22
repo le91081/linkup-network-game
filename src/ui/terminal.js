@@ -32,6 +32,7 @@ import { hostSockets } from '../engine/hostsock.js';
 import { ssRun } from './term-ss.js';
 import { lsofRun } from './term-lsof.js';
 import { nmapRun } from './term-nmap.js';
+import { ttyKey, ttyReader, readAhead, pasteKeys } from './term-tty.js';
 import { RPC_CMDS, RPC_HELP, rpcInstalled, rpcPkg, rpcinfoRun, showmountRun } from './term-rpc.js';
 import { procFiles, nodeOf, mountsOf } from '../engine/procfd.js';
 import { homeFiles } from '../engine/hostxfer.js';
@@ -333,6 +334,16 @@ export function buildTerminal(ctx, body) {
       draw(); // 指令還在跑：提示字元收起來，輸入框提示 Ctrl+C
     });
   };
+  /**
+   * 終端機的輸入佇列（tty 的 read buffer，ui/term-tty.js）：nmap 開著 /dev/tty 的時候（app.nmapTty）打的鍵不顯示、不進輸入框，照按下的模擬時間排在這裡；
+   * nmap 結束時還沒讀的留給下一個讀的人 —— 下一個 nmap，不然回到提示字元時 bash 讀（typeAhead）
+   */
+  const ttyQ = () => ((app.ttyQ ||= {})[dev.id] ||= []);
+  const ttyFor = (sudo) => ttyReader(ttyQ(), {
+    sudo,
+    onOpen: () => { (app.nmapTty ||= {})[dev.id] = true; draw(); },
+    onClose: () => { delete app.nmapTty[dev.id]; draw(); },
+  });
   /**
    * 接在同一行後面印：wget 的「Connecting to …... 」連線卡住時先印出來，有了結果再改成「… connected.」/「… failed: 原因.」。
    * 那一行可能在畫面上、管線裡（2>&1）或 2> 的檔案裡；找不到（2>/dev/null）就照一般的印
@@ -1202,7 +1213,21 @@ export function buildTerminal(ctx, body) {
   const run = async (line, chained, bare) => {
     const n0 = sudoOpen.length;
     try { return await run0(line, chained, bare); }
-    finally { while (sudoOpen.length > n0) jrAdd(st(), dev.id, { k: 'sudo-end', ...sudoOpen.pop() }); }
+    finally {
+      while (sudoOpen.length > n0) jrAdd(st(), dev.id, { k: 'sudo-end', ...sudoOpen.pop() });
+      if (!chained) await typeAhead();
+    }
+  };
+  // 回到提示字元：tty 的輸入佇列裡還沒讀的（nmap 跑的時候按的，它最後一次讀鍵之後才按）由 bash（readline）讀（readAhead）——
+  // 字接在這一行後面（排在 nmap 結束之後才打的前面），Enter 就執行，後面的留給下一個讀的人
+  const typeAhead = async () => {
+    const q = (app.ttyQ || {})[dev.id];
+    if (!q || !q.length || jobOf(app, dev.id)) return;
+    const r = readAhead(q, hist, hi);
+    hi = r.hi;
+    if (r.line != null) { hist.push(r.line); hi = hist.length; await run(r.line); return; }
+    input.value = r.buf + input.value;
+    draw();
   };
   const run0 = async (line, chained, bare) => {
     // 前一個指令（ping、卡住的連線）還在跑：真的終端機要先按 Ctrl+C。這裡直接幫忙停掉，再執行新的指令
@@ -2688,7 +2713,7 @@ export function buildTerminal(ctx, body) {
     const ERRNO = { 'No such file or directory': 2, 'Permission denied': 13, 'Is a directory': 21 };
     if (app.paused && !piped()) print('  ↳ 模擬時間暫停中：nmap 的探測照模擬時鐘送，按上方的繼續才會開始掃描', 'hint');
     const code = await nmapRun(words, {
-      root: sudo, env, user: USER, state: st, devId: dev.id,
+      root: sudo, env, user: USER, state: st, devId: dev.id, tty: ttyFor(sudo),
       out: (l) => print(l, 'pre stdout'), err: (l) => print(l, 'bad stderr'), hint: (t) => print('  ↳ ' + t, 'hint'),
       msAt: (t) => deviceTime(st(), dev).ms + (t - (st().clock || 0)) * 1000,
       strftime: (f, ms) => strftime(f, ms, zone),
@@ -4248,6 +4273,11 @@ export function buildTerminal(ctx, body) {
       draw();
       return;
     }
+    // nmap 開著 /dev/tty：字、Enter、Tab、Backspace、Esc 與方向鍵不回顯、不進這一行，排進 tty 的輸入佇列給 nmap 讀；Ctrl+C 還是中斷（Esc 照樣讓外層把焦點移開）
+    if ((app.nmapTty || {})[dev.id] && !remote()) {
+      const k = ttyKey(e);
+      if (k) { e.preventDefault(); ttyQ().push({ ...k, t: st().clock || 0 }); if (e.key !== 'Escape') e.stopPropagation(); return; }
+    }
     // ssh 還在本機問問題（要不要相信主機金鑰、密碼、金鑰的通關密語）：Ctrl+C 是送給本機 ssh 的 SIGINT，它直接結束 ——
     // 還沒登入，什麼都沒送到對方；接在管線裡的話整條管線一起結束（後面的 wc 也不會印 0）
     const r0 = remote();
@@ -4296,10 +4326,22 @@ export function buildTerminal(ctx, body) {
     }
     ownKeys(e);
   });
+  // nmap 開著 /dev/tty：沒有 keydown 的輸入（螢幕鍵盤、自動輸入的工具）一樣排進 tty 的輸入佇列、不進這一行（有 keydown 的已經在上面攔下來了）
+  input.addEventListener('beforeinput', (e) => {
+    if (!(app.nmapTty || {})[dev.id] || remote()) return;
+    if (e.inputType === 'insertText' && e.data) { e.preventDefault(); ttyQ().push(...pasteKeys(e.data, st().clock || 0)); }
+    else if (e.inputType === 'deleteContentBackward') { e.preventDefault(); ttyQ().push({ key: 'Backspace', c: 127, t: st().clock || 0 }); }
+  });
   // 一次貼上好幾行（例如 SSH 進設備之後貼整份設定）：一行一行送出
   input.addEventListener('paste', async (e) => {
     const t = (e.clipboardData && e.clipboardData.getData('text')) || '';
     if ((app.pager || {})[dev.id]) { e.preventDefault(); return; }
+    // nmap 開著 /dev/tty：貼上的字一樣排進 tty 的輸入佇列（換行是 Enter）
+    if ((app.nmapTty || {})[dev.id] && !remote()) {
+      e.preventDefault();
+      ttyQ().push(...pasteKeys(t, st().clock || 0));
+      return;
+    }
     if (!/\n/.test(t) || (remote() && (remote().stage === 'pass' || remote().stage === 'phrase')) || xfer.secret()) return;
     e.preventDefault();
     const lines = t.replace(/\r/g, '').split('\n');
@@ -4323,7 +4365,8 @@ export function buildTerminal(ctx, body) {
     // 自己的 shell 的提示字元照 Ubuntu 的 PS1 上色
     if (!busy && !x && !r && promptEl.textContent === PS()) { const ps = promptSpans(PS() + ' '); if (ps) promptEl.replaceChildren(...spansOf(ps)); }
     input.type =(r && (r.stage === 'pass' || r.stage === 'phrase' || sec)) || (x && xfer.secret()) ? 'password' : 'text';
-    input.placeholder = paging ? 'less：空白鍵 / b 翻頁、j / k 一行、/ 搜尋、q 離開' : busy ? 'Ctrl+C 停止' : r || x ? '' : 'ping 192.168.1.1';
+    input.placeholder = paging ? 'less：空白鍵 / b 翻頁、j / k 一行、/ 搜尋、q 離開' : busy && !r && (app.nmapTty || {})[dev.id] ? 'nmap 讀鍵（不顯示）：v / V 詳細、d / D 除錯、p / P 封包追蹤、? 說明、其他鍵看進度；Ctrl+C 停止'
+      : busy ? 'Ctrl+C 停止' : r || x ? '' : 'ping 192.168.1.1';
   };
   // 沒有在打字的時候，設備那一端也可能因為閒置太久而把連線切掉
   app.refreshers.push(() => {

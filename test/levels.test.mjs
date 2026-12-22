@@ -20492,5 +20492,117 @@ console.log('\nFortiSandbox 的 514 是 TLS 的 OFTP（第 65 階段：ui/nmap-s
     && !a.some((l) => /ftp|oftpd/i.test(l)),
   `-sV：NULL 探測沒有東西、SSL 交握成功，裡面的 OFTP 不回 nmap 的探測，認不出是什麼（ssl/shell?）；憑證是 Fortinet 的 CA2（fortinet-subca2001）簽的，CN 是序號 ${sn ? sn[1] : ''}；ftp-anon、ftp-syst 不再跑`);
 }
+console.log('\nnmap 執行中按鍵（第 65 階段：ui/term-nmap.js 的 keyWasPressed 與 tty_init、ui/term-tty.js 的 tty 輸入佇列）');
+{
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const { ttyKey, ttyReader, readAhead, pasteKeys } = await import('../src/ui/term-tty.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id) => LEVELS.find((l) => l.id === id);
+  // keys：「v@1,ENTER@2」（鍵@從開始算的秒）。回傳每一行與印的時候的模擬時間（從開始算）、tty 開了沒、結束時佇列裡剩下的
+  const run = async (L, dev, keys, line, opt = {}) => {
+    const s = L.setup(); L.solve(s); settle(s);
+    const T0 = s.clock || 0;
+    const q = keys ? keys.split(',').map((k) => {
+      const i = k.lastIndexOf('@'), ch = k.slice(0, i), t = T0 + Number(k.slice(i + 1));
+      return ch === 'ENTER' ? { key: 'Enter', c: 10, t } : { key: ch, c: ch.charCodeAt(0), t };
+    }) : [];
+    let opened = false, closed = false;
+    const tty = ttyReader(q, { sudo: !!opt.sudo, onOpen: () => { opened = true; }, onClose: () => { closed = true; } });
+    const out = [], at = [];
+    const put = (l) => { out.push(l); at.push((s.clock || 0) - T0); };
+    const code = await nmapRun(['nmap', ...line.split(' ')], {
+      root: true, env: {}, user: 'root', state: () => s, devId: dev, tty,
+      out: put, err: (l) => put('E:' + l), hint: () => {},
+      msAt: (t) => Date.UTC(2026, 0, 5, 1) + t * 1000, strftime: (f) => (f === '%H:%M' ? '09:00' : '2026-01-05 09:00 CST'),
+      sleepUntil: async (t) => {
+        if (opt.abortAt != null && t > T0 + opt.abortAt) { s.clock = Math.max(s.clock || 0, T0 + opt.abortAt); return { aborted: true }; }
+        if (t > (s.clock || 0)) s.clock = t;
+        return {};
+      },
+      yieldUI: async () => {}, writeFile: () => '',
+      readFile: (p) => (p === '/etc/resolv.conf' ? { text: 'nameserver 192.0.2.53\n' } : { errno: 'ENOENT' }),
+      resolve: () => ({ addrs: [], eai: 'Name or service not known' }),
+      rdns: () => (opt.deadDns ? { fail: 'dead' } : { name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+    });
+    const when = (l) => at[out.indexOf(l)];
+    return { out, at, code, opened, closed, left: q, when };
+  };
+  const L214 = lv('l214'), SLOW = '-n --scan-delay 100ms -p 1-40 192.168.1.50';
+  const HELP = ['Interactive keyboard commands:', '?               Display this information', 'v/V             Increase/decrease verbosity', 'd/D             Increase/decrease debugging',
+    'p/P             Enable/disable packet tracing', 'anything else   Print status', 'More help: https://nmap.org/book/man-runtime-interaction.html'];
+  const PKT = (l) => /^(SENT|RCVD) \(/.test(l);
+
+  const a = await run(L214, 'pc1', 'v@1,?@1.2,p@1.5,P@1.75,d@2.5,D@3,V@3.2', SLOW);
+  const help = a.out.indexOf(HELP[0]), pe = a.out.indexOf('Packet Tracing enabled.'), pd = a.out.indexOf('Packet Tracing disabled.');
+  const pk = a.out.map((l, i) => (PKT(l) ? i : -1)).filter((i) => i >= 0);
+  ok(a.opened && a.closed && a.out.includes('Verbosity Increased to 1.') && help > 0 && a.out.slice(help, help + 7).join('\n') === HELP.join('\n')
+    && a.out.includes('Debugging Increased to 1.') && a.out.includes('Debugging Decreased to 0.') && a.out.includes('Verbosity Decreased to 0.')
+    && !a.out.some((l) => /^Stats: /.test(l)) && pe > help && pd > pe && pk.length >= 4 && pk.every((i) => i > pe && i < pd),
+  'tty_init 打開 /dev/tty；v / V、d / D 各印一行，? 印說明（七行），p 打開封包追蹤、P 關掉（SENT / RCVD 只在中間）；這些鍵不印 Stats');
+  ok(a.when('Verbosity Increased to 1.') >= 1 && a.when('Verbosity Increased to 1.') < 1.1 && a.when('Packet Tracing disabled.') >= 1.75 && a.when('Packet Tracing disabled.') < 1.85,
+    'ultra_scan 在每一圈的最後（等過回應、processData 之後）讀鍵：按下之後的下一圈才讀到（--scan-delay 100ms 是每 0.1 秒一圈）');
+
+  const b = await run(L214, 'pc1', 'x@0.5,y@0.501,z@0.502,ENTER@2', `-d ${SLOW}`);
+  const sb = b.out.map((l, i) => (/^Stats: /.test(l) ? i : -1)).filter((i) => i >= 0);
+  ok(sb.length === 2 && /^Stats: 0:00:00 elapsed; 0 hosts completed \(1 up\), 1 undergoing SYN Stealth Scan$/.test(b.out[sb[0]]) && /^SYN Stealth Scan Timing: About [\d.]+% done; ETC: /.test(b.out[sb[0] + 1])
+    && /^Current sending rates: [\d.]+ packets \/ s, [\d.]+ bytes \/ s\.$/.test(b.out[sb[0] + 2]) && b.at[sb[0]] >= 0.5 && b.at[sb[0]] < 0.6 && b.at[sb[1]] >= 2 && b.at[sb[1]] < 2.1,
+  '其他鍵（Enter 也是）印 Stats 與這個階段的 Timing，-d 再印目前的速率；一次只讀一個，同一圈裡按的其他鍵丟掉（tty_flush 的 tcflush）');
+
+  const c = await run(L214, 'pc1', 'd@1,d@1.2,d@1.4,P@1.8', SLOW);
+  const d3 = c.out.indexOf('Debugging Increased to 3.'), pz = c.out.indexOf('Packet Tracing disabled.');
+  ok(d3 > 0 && pz > d3 && !c.out.slice(0, d3).some(PKT) && c.out.slice(d3, pz).some((l) => PKT(l) && / IP \[ver=4 ihl=5 /.test(l)) && c.out.slice(pz).some(PKT),
+    '-d 加到 3 就有封包追蹤、而且是最詳細的（NmapOps::packetTrace 是 debugging >= 3 或 pTrace）；之後按 P 只關掉 pTrace，封包照樣印');
+
+  const e = await run(L214, 'pc1', 'v@0.3,D@0.5', '-v10 -n --scan-delay 100ms -p 1-10 192.168.1.50');
+  ok(e.out.includes('Verbosity Increased to 10.') && e.out.includes('Debugging Decreased to 0.'), '詳細與除錯等級最多 10、最少 0：到頂了按 v、到底了按 D 還是印那一行');
+
+  const f = await run(L214, 'pc1', 'x@0.5,v@1', `--noninteractive ${SLOW}`);
+  ok(!f.opened && !f.closed && f.left.length === 2 && !f.out.some((l) => /^Stats: |^Verbosity /.test(l)), '--noninteractive：不打開 /dev/tty（tty_init 直接回去），按的鍵留在終端機');
+
+  // OS 偵測不讀鍵：最後一次讀鍵之後才按的留在終端機（sudo 跑的跟著 pty 關掉，Ctrl+C 清掉）
+  const OS = '-n -O -p 443,514 192.168.1.50';
+  const g = await run(L214, 'pc1', 'q@1.2', OS), g2 = await run(L214, 'pc1', 'q@1.2', OS, { sudo: true }), g3 = await run(L214, 'pc1', 'q@0.5', OS, { abortAt: 0.8 });
+  ok(g.code === 0 && g.closed && g.left.map((k) => k.key).join() === 'q' && !g.out.some((l) => /^Stats: /.test(l)) && g2.closed && g2.left.length === 0
+    && g3.code === 130 && g3.closed && g3.left.length === 0,
+  'OS 偵測的時候不讀鍵：按的鍵到結束都沒讀，留給下一個讀的人；用 sudo 跑的跟著 sudo 的 pty 關掉；Ctrl+C 中斷（130）的話 tty 把輸入佇列清掉');
+
+  const h = await run(L214, 'pc1', 'x@5', '-n -sV --version-trace -p 514 192.168.1.50');
+  const hi = h.out.findIndex((l) => /^Stats: /.test(l));
+  ok(hi > 0 && /Callback: WRITE SUCCESS for EID \d+ \[192\.168\.1\.50:514\]$/.test(h.out[hi - 1]) && h.out[hi + 1] === 'Service scan Timing: About 0.00% done',
+    '服務偵測：送出探測的時候（servicescan_write_handler 一開始）讀鍵，印 Stats 與 Service scan 的 Timing');
+
+  const n = await run(lv('l20'), 'hq-pc', 'd@0.6,d@0.7,x@1.0', '-sC -p 22,80,443,445 10.1.0.10');
+  const n2 = n.out.indexOf('Debugging Increased to 2.'), ns = n.out.findIndex((l) => /^Stats: .* undergoing Script Scan$/.test(l));
+  ok(n.when('Debugging Increased to 1.') >= 0.6 && n.when('Debugging Increased to 1.') < 0.65 && n2 > 0 && n.at[n2] >= 0.7 && n.at[n2] < 0.75
+    && ns > n2 && /^NSE: Active NSE Script Threads: \d+ \(\d+ waiting\)$/.test(n.out[ns + 1]) && /^NSE Timing: About [\d.]+% done/.test(n.out[ns + 2])
+    && !n.out.slice(0, n2).some((l) => /NSOCK INFO/.test(l)) && n.out.slice(n2).some((l) => /NSOCK INFO/.test(l)),
+  'NSE：每 50 毫秒一圈讀鍵；-d 加到 2 之後的 nsock_loop 就印 NSOCK INFO（每一圈都重設紀錄等級），其他鍵印執行緒數與 NSE 的 Timing');
+
+  const r = await run(L214, 'pc1', 'd@3,d@3.6', '-sn 192.168.1.50', { deadDns: true });
+  const r2 = r.out.indexOf('Debugging Increased to 2.'), wr = r.out.findIndex((l) => /nsock_write\(\): Write request/.test(l));
+  ok(r.when('Debugging Increased to 1.') >= 3 && r.when('Debugging Increased to 1.') <= 3.5 && r2 > 0 && /Callback: WRITE SUCCESS for EID/.test(r.out[r2 + 1]) && wr > r2 + 1,
+    'DNS 反查：每一圈（最多 0.5 秒）讀鍵；-d 加到 2 的那一圈先送查詢、才重設 nsock 的紀錄等級 —— 「Write request」不印、它的 WRITE SUCCESS 才印');
+
+  // ── ui/term-tty.js ──
+  const K = (key, m = {}) => ttyKey({ key, ...m });
+  ok(K('Enter').c === 10 && K('Tab').c === 9 && K('Backspace').c === 127 && K('Escape').c === 27 && K('ArrowUp').c === 27 && K('v').c === 0x76 && K('é').c === 0xc3
+    && K('c', { ctrlKey: true }) === null && K('F5') === null && K('Shift') === null && K('a', { isComposing: true }) === null,
+  '送進 tty 的第一個位元組：Enter 是 \\n、Backspace 是 DEL、Esc 與方向鍵是 ESC、é 是 UTF-8 的 0xC3；Ctrl 組合鍵、F5、Shift、組字中的不送');
+  const pq = pasteKeys('ab\r\ncd\n', 7);
+  ok(pq.map((k) => k.c).join() === '97,98,10,99,100,10' && pq.every((k) => k.t === 7), '貼上的字一個一個排進佇列，換行是 Enter');
+  const q4 = [{ key: 'a', c: 97, t: 1 }, { key: 'b', c: 98, t: 1.5 }, { key: 'c', c: 99, t: 3 }];
+  const R = ttyReader(q4);
+  const g1 = R.getchar(0.5), g4 = R.getchar(2);
+  R.flush(2);
+  ok(g1 === -1 && g4 === 97 && q4.length === 1 && !R.ready(2.9) && R.getchar(3) === 99, 'tty_getchar 只拿那一刻以前按的；tcflush 丟掉到那一刻為止的其他鍵，之後按的留著');
+  const q5 = [{ key: 'x', c: 120, t: 1 }], q6 = [{ key: 'x', c: 120, t: 1 }], q7 = [{ key: 'x', c: 120, t: 1 }];
+  ttyReader(q5).close(false); ttyReader(q6, { sudo: true }).close(false); ttyReader(q7).close(true);
+  ok(q5.length === 1 && q6.length === 0 && q7.length === 0, 'tty_done：沒讀的留著；sudo 跑的跟著 pty 關掉；被 Ctrl+C 中斷的清掉');
+  const hist = ['ping 10.0.0.1', 'ip a'];
+  const q8 = [...'ipx'].map((ch) => ({ key: ch })).concat([{ key: 'Backspace' }, { key: ' ' }, { key: 'r' }, { key: 'Enter' }, { key: 'l' }, { key: 's' }]);
+  const ra = readAhead(q8, hist, 2), q9 = [{ key: 'ArrowUp' }, { key: 'ArrowUp' }, { key: 'Tab' }, { key: 'Escape' }, { key: 'Enter' }, { key: 'Enter' }], rb = readAhead(q9, hist, 2);
+  ok(ra.line === 'ip r' && q8.map((k) => k.key).join('') === 'ls' && rb.line === 'ping 10.0.0.1' && rb.hi === 0 && q9.length === 1,
+    'bash 讀剩下的：Backspace 刪一個，Enter 執行那一行（後面的留給下一個讀的人）；方向鍵上是上一個指令，Tab、Esc 沒有作用');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

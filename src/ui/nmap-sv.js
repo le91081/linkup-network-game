@@ -246,10 +246,9 @@ export function* serviceScan(S) {
   const remaining = [...S.svcs], inprog = [], finished = [], iods = new Set();
   let iodSeq = 0, evSerial = 1, warnLow = true;
   const warn = (text) => S.err(now, text);
-  const limWarn = S.debugging || S.verbose > 1 ? (m) => warn(`Warning: Hit PCRE_ERROR_MATCHLIMIT when probing for service ${m.svc} with the regex '${m.re}'`) : null;
+  const limWarn = (m) => { if (S.debugging || S.verbose > 1) warn(`Warning: Hit PCRE_ERROR_MATCHLIMIT when probing for service ${m.svc} with the regex '${m.re}'`); };
   // nsock 的紀錄（--version-trace 或 -d2 以上：NSOCK INFO）；事件編號是 (序號 << 3) | 種類（CONNECT 0、SSL-CONNECT 1、READ 2、WRITE 3）
-  const trace = S.nsock || null;
-  const L = (fn, msg) => { if (trace) trace(now, fn, msg); };
+  const L = (fn, msg) => { const tr = S.nsock; if (tr) tr(now, fn, msg); };
   const CB = 'nsock_trace_handler_callback';
   const eid = (type) => (evSerial++ << 3) | type;
   const peer = (iod) => `${iod.svc.ip}:${iod.svc.port}`;
@@ -362,7 +361,12 @@ export function* serviceScan(S) {
     const e = eid(3);
     L('nsock_write', `Write request for ${probe.q.length} bytes to IOD #${iod.id} EID ${e} [${peer(iod)}]`);
     S.net.send(iod, probe.q, now);
-    at(now, () => { if (!iod.dead) L(CB, `Callback: WRITE SUCCESS for EID ${e} [${peer(iod)}]`); });
+    // servicescan_write_handler：一開始先看有沒有按鍵（printStats），成功就沒有別的事（iod 刪掉了的話事件安靜地取消，不會呼叫）
+    at(now, () => {
+      if (iod.dead) return;
+      L(CB, `Callback: WRITE SUCCESS for EID ${e} [${peer(iod)}]`);
+      if (S.key) S.key(now, finished.length / (remaining.length + inprog.length + finished.length));
+    });
   }
   function startNextProbe(svc, iod, always) {
     const initial = svc.state === PS.INITIAL;
@@ -421,7 +425,6 @@ export function* serviceScan(S) {
   }
   function onRead(iod, ev) {
     const svc = iod.svc, probe = currentProbe(svc);
-    if (S.key) S.key(now, finished.length / (remaining.length + inprog.length + finished.length)); // servicescan_read_handler 一開始
     if (S.timedOut(svc.host, now)) { svc.wrap = false; end(svc, PS.INCOMPLETE, iod); }
     else if (ev.status === 'SUCCESS') {
       svc.wrap = false;
@@ -461,7 +464,7 @@ export function* serviceScan(S) {
     if (k >= 0) inprog.splice(k, 1); else if ((k = remaining.indexOf(svc)) >= 0) remaining.splice(k, 1);
     finished.push(svc);
     // considerPrintingStats：先看要不要印（--stats-every），再看要不要照 -v 的規則印
-    if (S.key) S.key(now, finished.length / (remaining.length + inprog.length + finished.length));
+    if (S.key) S.key(now, finished.length / (remaining.length + inprog.length + finished.length), true);
     S.progress(finished.length / (remaining.length + inprog.length + finished.length), now);
     if (S.done) S.done(svc, now);
     if (iod) delIod(iod);

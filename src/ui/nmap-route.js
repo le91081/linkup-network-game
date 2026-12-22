@@ -48,9 +48,9 @@ export function probeSpec(pp) {
  * }
  */
 export function* traceRemote(E) {
-  const G = E.G, dbg = E.debugging || 0, say = (s) => E.stdout(s);
+  const G = E.G, say = (s) => E.stdout(s);
   // TracerouteState：先開 pcap（-d 印過濾條件）
-  if (dbg) say(`Packet capture filter (device ${E.dev}): (ip or ip6) and dst host ${E.srcS}\n`);
+  if (E.debugging) say(`Packet capture filter (device ${E.dev}): (ip or ip6) and dst host ${E.srcS}\n`);
   const hosts = E.hosts.map((T) => ({
     T, sent: new Array(MAX_TTL + 1).fill(false), cur: Math.min(Math.max(1, T.distance !== -1 && T.distance != null ? T.distance : G.initialTtl), MAX_TTL),
     up: false, reached: 0, ps: probeSpec(T.pingprobe), un: [], act: [], pend: [], hops: null,
@@ -96,7 +96,7 @@ export function* traceRemote(E) {
     while (p && p.ttl > ttl) { prev = p; p = p.parent; }
     if (p && p.ttl === ttl) {
       if (p.addr == null) { p.addr = addr; p.rtt = rtt; }
-      else if (dbg) say(`Found existing ${ipS(p.addr)} while inserting ${ipS(addr)} at TTL ${ttl} for ${H.T.ipS}\n`);
+      else if (E.debugging) say(`Found existing ${ipS(p.addr)} while inserting ${ipS(addr)} at TTL ${ttl} for ${H.T.ipS}\n`);
       return p;
     }
     const hop = { parent: p, tag: null, addr, ttl, rtt, name: '' };
@@ -115,7 +115,7 @@ export function* traceRemote(E) {
       else if (b.addr == null) { takeA = true; b = b.parent; }
       else if (a.addr == null) { takeA = false; a = a.parent; }
       else {
-        if (dbg) say(`Warning: ${ipS(a.addr)} doesn't match ${ipS(b.addr)} at TTL ${a.ttl}; arbitrarily discarding ${ipS(b.addr)}\n`);
+        if (E.debugging) say(`Warning: ${ipS(a.addr)} doesn't match ${ipS(b.addr)} at TTL ${a.ttl}; arbitrarily discarding ${ipS(b.addr)}\n`);
         takeA = true; b = b.parent;
       }
       const n = takeA ? a : b;
@@ -130,21 +130,21 @@ export function* traceRemote(E) {
     let prev = null, p = H.hops;
     while (p && p.ttl > hop.ttl) { prev = p; p = p.parent; }
     if (hop === p) return;
-    if (dbg > 1) say(`Merging traces below TTL ${hop.ttl} for ${ipS(hop.tag)} and ${H.T.ipS}\n`);
+    if (E.debugging > 1) say(`Merging traces below TTL ${hop.ttl} for ${ipS(hop.tag)} and ${H.T.ipS}\n`);
     const m = mergeHops(hop.tag, hop, p);
     if (!prev) H.hops = m; else prev.parent = m;
   };
   // TracerouteState::set_host_hop
   const setHop = (H, ttl, from, rtt) => {
-    if (dbg > 1) say(`Set hop ${H.T.ipS} TTL ${ttl} to ${ipS(from)} RTT ${rtt.toFixed(2)} ms\n`);
+    if (E.debugging > 1) say(`Set hop ${H.T.ipS} TTL ${ttl} to ${ipS(from)} RTT ${rtt.toFixed(2)} ms\n`);
     let hop = G.cache.get(`${ttl}|${from}`);
     if (!hop) { insertHop(H, ttl, from, rtt); return; }
-    if (dbg > 1) say(`Traceroute cache hit ${ipS(hop.addr)} TTL ${hop.ttl} while tracing ${H.T.ipS} TTL ${ttl}\n`);
+    if (E.debugging > 1) say(`Traceroute cache hit ${ipS(hop.addr)} TTL ${hop.ttl} while tracing ${H.T.ipS} TTL ${ttl}\n`);
     linkTo(H, hop);
     if (H.up) return;
     // 往下數的時候碰到快取：走到鏈的尾端（那幾個 TTL 不用再送）；尾端是自己的就繼續，不是的話改成往上數
     while (hop.parent) { hop = hop.parent; H.sent[hop.ttl] = true; }
-    if (hop.tag === H.T.ip) { if (dbg > 1) say(`${H.T.ipS} continuing trace from TTL ${H.cur}\n`); }
+    if (hop.tag === H.T.ip) { if (E.debugging > 1) say(`${H.T.ipS} continuing trace from TTL ${H.cur}\n`); }
     else { H.up = true; nActive -= cancelWhere(H, (x) => x < ttl); }
   };
   // decode_reply 認得的：Time Exceeded（傳送途中）、各種 Destination Unreachable、Echo / Timestamp Reply、TCP、UDP
@@ -184,7 +184,7 @@ export function* traceRemote(E) {
     for (const H of active) {
       while (H.act.length && Math.trunc((t - H.act[0].sentAt) * 1000 + 1e-6) > PROBE_TIMEOUT_MS) {
         const p = H.act.shift();
-        if (dbg > 1) say(`Traceroute probe to ${H.T.ipS} TTL ${p.ttl} timed out\n`);
+        if (E.debugging > 1) say(`Traceroute probe to ${H.T.ipS} TTL ${p.ttl} timed out\n`);
         insertHop(H, p.ttl, null, -1);
         nActive--;
         if (p.resends < Math.min(E.maxRetries, MAX_RESENDS)) H.pend.unshift(p);
@@ -220,7 +220,7 @@ export function* traceRemote(E) {
     G.initialTtl = Math.max(0, ...hosts.map((H) => H.T.h.trace.hops.length));
     const size = G.cache.size + G.timedout.length;
     if (size > MAX_HOP_CACHE) {
-      if (dbg) say(`Clearing hop cache that has grown to ${size}\n`);
+      if (E.debugging) say(`Clearing hop cache that has grown to ${size}\n`);
       G.cache.clear(); G.timedout.length = 0;
     }
   };

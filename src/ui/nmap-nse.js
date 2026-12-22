@@ -4544,8 +4544,7 @@ export function* nseScan(S) {
   let qs = 0, iodSeq = 0, evSerial = 1;
   const at = (t, fn) => { Q.push({ t: Math.max(t, now), s: qs++, fn }); };
   const rnd = S.random || Math.random;
-  const trace = S.nsock || null;
-  const L = (fn, msg) => { if (trace) trace(now, fn, msg); };
+  const L = (fn, msg) => { const tr = S.nsock; if (tr) tr(now, fn, msg); };
   const CB = 'nsock_trace_handler_callback';
   const eid = (type) => (evSerial++ << 3) | type;
   const peer = (k) => `${k.host.ip}:${k.port.number}`;

@@ -1212,6 +1212,8 @@ export async function nmapRun(argv, ctx) {
   const tmOf = (ms) => { const [y, mon, d, H, M, S] = ctx.strftime('%Y %m %d %H %M %S', ms).split(' ').map(Number); return { y, mon, d, H, M, S }; };
   const hm = (t) => ctx.strftime('%H:%M', ctx.msAt(t));
   const used = new Set();
+  // nmap_tty.cc：打開的 /dev/tty（ctx.tty；沒有 --noninteractive 才開）；被 Ctrl+C 中斷的話 tty 把還沒讀的鍵清掉
+  let tty = null, killed = false;
   try {
     if (argv.length < 2) { USAGE.forEach(out); return 255; }
     let root = !!ctx.root;
@@ -1219,6 +1221,8 @@ export async function nmapRun(argv, ctx) {
     else if (ctx.env && ctx.env.NMAP_UNPRIVILEGED != null) root = false;
     const { o, dl, rest } = parseOptions(argv, { root, out, err, tm: tmOf(ctx.msAt(T0)), readInput: ctx.readFile });
     LG.L.quiet = o.stdoutNull;
+    // tty_init（nmap_main：parse_options 之後）：打開 /dev/tty、關掉 ICANON 與 ECHO —— 按的鍵不顯示，掃描的時候一個一個讀（keyWasPressed）；結束時 tty_done 還原
+    if (!o.noninteractive && ctx.tty && ctx.tty.open()) tty = ctx.tty;
 
     // ── apply_delayed_options ──
     o.af = dl.af || 4;
@@ -1242,8 +1246,9 @@ export async function nmapRun(argv, ctx) {
     validateScanLists(o, err);
     validateOptions(o, err, out);
     if (o.verbose > 1) o.reason = true;
-    // NmapOps::packetTrace()：-d3 以上也算 --packet-trace
-    if (o.debugging >= 3) o.packetTrace = true;
+    // NmapOps::packetTrace()：-d3 以上也算 --packet-trace；setPacketTrace 改的是 pTrace（執行中按 d、p、P 馬上生效）
+    o.pTrace = !!o.packetTrace;
+    Object.defineProperty(o, 'packetTrace', { get: () => o.debugging >= 3 || o.pTrace, enumerable: true });
     // 這個模擬還沒有做的（真的 nmap 會照做；這裡在印 Starting 之前就說明，結束碼 1）
     if (o.af === 6) o.unsup.push('-6（IPv6 掃描）');
     if (o.windowscan || o.maimonscan) o.unsup.push('-sW / -sM');
@@ -1370,7 +1375,7 @@ export async function nmapRun(argv, ctx) {
       if (ports.tcp.length) randomPortCheat(shortfry(ports.tcp));
       if (ports.udp.length) shortfry(ports.udp);
     }
-    const code = await scanAll({ o, ports, rest, excludeText, dl, ctx, out, err, error, LG, stats, runstats, T0, hm, used });
+    const code = await scanAll({ o, ports, rest, excludeText, dl, ctx, out, err, error, LG, stats, runstats, T0, hm, used, tty });
     LG.close();
     return code;
   } catch (e) {
@@ -1388,11 +1393,24 @@ export async function nmapRun(argv, ctx) {
     }
     if (e instanceof Exit) { LG.close(); return e.code; }
     // Ctrl+C：nmap 被訊號結束，還沒 flush 的就沒寫進檔案
-    if (e instanceof Aborted) { if (LG.L.so) ctx.out(LG.L.so); return 130; }
+    if (e instanceof Aborted) { killed = true; if (LG.L.so) ctx.out(LG.L.so); return 130; }
     throw e;
+  } finally {
+    // tty_done（atexit；Ctrl+C 是 shutdown_clean）：終端機的設定還原
+    if (tty) tty.close(killed);
   }
 }
 class Aborted {}
+// keyWasPressed 的 ?
+const KEY_HELP = [
+  'Interactive keyboard commands:',
+  '?               Display this information',
+  'v/V             Increase/decrease verbosity',
+  'd/D             Increase/decrease debugging',
+  'p/P             Enable/disable packet tracing',
+  'anything else   Print status',
+  'More help: https://nmap.org/book/man-runtime-interaction.html',
+];
 
 /**
  * 排除清單（nbase_addrset.c 的 addrset_add_spec）：nmap 把 nbase 的 log_user 設成 fatal，所以寫錯的項目印了原因就結束（訊息帶換行，QUITTING! 前面有一行空白）。
@@ -1436,7 +1454,7 @@ function loadExclude(o, ctx, spec, text) {
 
 /** 掃描：目標一批一批（ping 一批 4096 個），連接埠掃描再分成小組 */
 async function scanAll(A) {
-  const { o, ports, rest, ctx, out, err, error, LG, stats, runstats, T0, hm, used } = A;
+  const { o, ports, rest, ctx, out, err, error, LG, stats, runstats, T0, hm, used, tty } = A;
   // LOG_PLAIN（螢幕與 -oN / -oS）、LOG_MACHINE（-oG）、--packet-trace 的行（螢幕與 -oN）、XML
   const plain = (l) => LG.lw(LOG_PLAIN, l + '\n'), mach = (t) => LG.lw(LOG_MACHINE, t), tro = (l) => LG.lw(LOG_STDOUT | LOG_NORMAL, l + '\n'), X = LG.x;
   const st = ctx.state, devId = ctx.devId, dev = () => st().devices[devId];
@@ -1503,21 +1521,43 @@ async function scanAll(A) {
       },
     };
   };
-  // ── --stats-every（nmap_tty.cc 的 keyWasPressed）：從程式開始算，每隔一段時間印一次 Stats（output.cc 的 printStatusMessage），呼叫的地方接著印這個階段的 Timing。
+  // ── 執行中按鍵與 --stats-every（nmap_tty.cc 的 keyWasPressed）：tty 有鍵就讀一個、把其他的丟掉（tcflush），v / V、d / D、p / P、? 改設定或印說明（不算要印進度），
+  // 其他鍵印 Stats（output.cc 的 printStatusMessage），呼叫的地方接著印這個階段的 Timing。沒有讀到「其他鍵」的話再看 --stats-every：
+  // 從程式開始算，每隔一段時間印一次 Stats。
   // 時間過了下一次還在過去（中間沒有檢查，例如 OS 偵測）的話改成現在加半秒。--noninteractive 就不檢查 ——
   // o.numhosts_scanned（做完的）、numhosts_up、numhosts_scanning（這一組有幾台）、current_scantype（scantype2str）
   let statsAt = null, scanning = 0, curType = 'Unknown Scan Type';
-  const statsDue = (t) => !o.noninteractive && !!o.statsInterval && t > (statsAt ?? T0 + o.statsInterval);
+  const statsDue = (t) => !o.noninteractive && ((!!o.statsInterval && t > (statsAt ?? T0 + o.statsInterval)) || !!(tty && tty.ready(t)));
+  const statusMessage = (t, put) => {
+    const s = Math.trunc(t - T0 + 1e-9);
+    put(`Stats: ${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')} elapsed; ${ipsScanned} hosts completed (${hostsUp} up), ${scanning} undergoing ${curType}`);
+  };
   const keyWasPressed = (t, put = out) => {
-    if (o.noninteractive || !o.statsInterval) return false;
+    if (o.noninteractive) return false;
+    const c = tty ? tty.getchar(t) : -1;
+    if (c >= 0) {
+      tty.flush(t);
+      if (c === 0x76) { if (o.verbose < 10) o.verbose++; put(`Verbosity Increased to ${o.verbose}.`); }
+      else if (c === 0x56) { if (o.verbose > 0) o.verbose--; put(`Verbosity Decreased to ${o.verbose}.`); }
+      else if (c === 0x64) { if (o.debugging < 10) o.debugging++; put(`Debugging Increased to ${o.debugging}.`); }
+      else if (c === 0x44) { if (o.debugging > 0) o.debugging--; put(`Debugging Decreased to ${o.debugging}.`); }
+      else if (c === 0x70) { o.pTrace = true; put('Packet Tracing enabled.'); }
+      else if (c === 0x50) { o.pTrace = false; put('Packet Tracing disabled.'); }
+      else if (c === 0x3f) KEY_HELP.forEach(put);
+      else { statusMessage(t, put); return true; }
+    }
+    if (!o.statsInterval) return false;
     if (statsAt == null) statsAt = T0 + o.statsInterval;
     if (!(t > statsAt)) return false;
     statsAt += o.statsInterval;
     if (t > statsAt) statsAt = t + 0.5;
-    const s = Math.trunc(t - T0 + 1e-9);
-    put(`Stats: ${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')} elapsed; ${ipsScanned} hosts completed (${hostsUp} up), ${scanning} undergoing ${curType}`);
+    statusMessage(t, put);
     return true;
   };
+  // nmap_adjust_loglevel（output.cc）：nsock 的紀錄等級是全域的，服務偵測開始與印 Stats 的時候重設 —— -d2 以上，或 --version-trace / --packet-trace 是 INFO
+  // （-d4 以上的 DEBUG 也包含 INFO；這個模擬只印 INFO 的紀錄）
+  let nsockInfo = false;
+  const adjustLog = (trace) => { nsockInfo = o.debugging >= 2 || !!trace; };
   // RateMeter（timing.cc）：「現在」的速率是最近 5 秒的移動平均（開始不到 5 秒的話從開始算）；update 是加上這一筆，0 就是把速率降到現在
   const rateMeter = (start, hist = 5) => {
     let last = null, cur = 0, total = 0;
@@ -1676,7 +1716,7 @@ async function scanAll(A) {
   const sameGroup = (a, b) => !(o.root && RawScan(o)) || (a.ifname === b.ifname && a.src === b.src && !!a.direct === !!b.direct && a.ip !== b.ip);
 
   // ── --packet-trace：PacketTrace::trace、traceArp、traceConnect（時間從程式啟動算；-d2 以上印得更詳細） ──
-  const DET = o.debugging >= 3 ? HIGH : o.debugging === 2 ? MEDIUM : LOW;
+  const det = () => (o.debugging >= 3 ? HIGH : o.debugging === 2 ? MEDIUM : LOW);
   const tsec = (t) => (t - T0).toFixed(4);
   const traceConn = (t, h, port, msg) => { if (o.packetTrace) tro(`CONN (${tsec(t)}s) TCP localhost > ${h.ipS}:${port} => ${msg}`); };
   // 送出去的探測（和 tcpdump、pcap 匯出的是同一個封包；訊框的 len 是整個乙太網路訊框，IP 封包加 14）
@@ -1719,7 +1759,7 @@ async function scanAll(A) {
     while (strays.length && strays[0].at <= t + 1e-12) {
       const x = strays.shift();
       rcvdPk++; rcvdB += x.bytes;
-      if (o.packetTrace) { const fr = replyFrame(x.h, x.pr, x.r, x.at); if (fr) tro(`RCVD (${tsec(x.at)}s) ${hdrInfo(ipBytes(fr), DET)}`); }
+      if (o.packetTrace) { const fr = replyFrame(x.h, x.pr, x.r, x.at); if (fr) tro(`RCVD (${tsec(x.at)}s) ${hdrInfo(ipBytes(fr), det())}`); }
       if (x.odd != null && o.debugging) error(`Received scan response with unexpected TCP flags: ${x.odd}`);
     }
   };
@@ -1730,7 +1770,7 @@ async function scanAll(A) {
     if (!o.packetTrace) return;
     if (pr.k === 'arp') { if (r.got === 'arp') tro(`RCVD (${tsec(t)}s) ARP ${arpInfo(false, h.ipS, null, r.mac)}`); return; }
     const fr = replyFrame(h, pr, r, t);
-    if (fr) tro(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes(fr), DET)}`);
+    if (fr) tro(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes(fr), det())}`);
   };
 
   // ── 送一個探測（engine/nmapscan.js），記下封包數 ──
@@ -1775,7 +1815,7 @@ async function scanAll(A) {
         noteSent(len, ti);
         if (r.got === 'eperm') { sendFail(h, pr, oi, r, len, ti); return; }
         sent++; sentPk++; sentB += len;
-        if (o.packetTrace) tro(`SENT (${tsec(ti)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, oi, r, len, ti)), DET)}`);
+        if (o.packetTrace) tro(`SENT (${tsec(ti)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, oi, r, len, ti)), det())}`);
         const tr = { proto: 'udp', src: srcFor(d, h.ip), sport: oi.sport, dport: pr.port, ttl: oi.ttl, len, data: { kind: 'raw', b: oi.payload }, ipid };
         if (r.stray) strays.push({ at: ti + Math.max(0.00002, (r.strayRtt || 0.05) / 1000), h, pr, r: { got: 'udp', ttl: r.stray.ttl, data: r.stray.d, rsport: r.stray.sport, rfrom: r.stray.src, tr }, bytes: 28 + r.stray.d.length });
         else if (r.got) got.push({ at: ti + Math.max(0.00002, (r.rtt || 0.05) / 1000), r: { ...r, tr } });
@@ -1795,7 +1835,7 @@ async function scanAll(A) {
       noteSent(40, t);
       if (r0.got === 'eperm') { sendFail(h, pr, o2, r0, 40, t); return null; }
       sentPk++; sentB += 40;
-      if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, o2, r0, 40, t)), DET)}`);
+      if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, o2, r0, 40, t)), det())}`);
       if (!r0.got) return null;
       const by = { osq: q, osr: r0, from: r0.from, by: r0.by }, fr = replyFrame(h, pr, by, t);
       if (!fr) return null;
@@ -1824,7 +1864,7 @@ async function scanAll(A) {
     if (kind === 'connect') traceConn(t, h, pr.port, 'Operation now in progress');
     else {
       sentPk++; sentB += len;
-      if (o.packetTrace) tro(kind === 'arp' ? `SENT (${tsec(t)}s) ARP ${arpInfo(true, h.ipS, ipStr(srcFor(d, h.ip)))}` : `SENT (${tsec(t)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, o2, r, len, t)), DET)}`);
+      if (o.packetTrace) tro(kind === 'arp' ? `SENT (${tsec(t)}s) ARP ${arpInfo(true, h.ipS, ipStr(srcFor(d, h.ip)))}` : `SENT (${tsec(t)}s) ${hdrInfo(ipBytes(sentFrame(h, pr, o2, r, len, t)), det())}`);
     }
     if (!r.got) return null;
     if (kind !== 'connect') { rcvdPk++; rcvdB += rcvdLen(h, r, len); }
@@ -1877,7 +1917,13 @@ async function scanAll(A) {
       } : null,
       finish: (h, pending, t) => { if (h.timedOutScan) timedOutHosts++; onFinish(h, pending, t); },
       log: (t, text, isPlain) => (isPlain ? plain(text) : out(text)),
-      verbose: o.verbose, ipStr: (h) => h.ipS, clock: clk,
+      // keyWasPressed（迴圈的最後）：printStats，-d 再印 log_current_rates（封包的速率不先降到現在，位元組的會：getCurrentByteRate 用預設的 update）
+      key: (t) => {
+        if (!keyWasPressed(t)) return;
+        sp.print(t, U.frac ? U.frac() : 0);
+        if (o.debugging) out(curRates(t, false));
+      },
+      get verbose() { return o.verbose; }, ipStr: (h) => h.ipS, clock: clk,
     };
     const gen = ultraScan(U);
     let res;
@@ -1886,11 +1932,6 @@ async function scanAll(A) {
       if (x.done) { res = x.value; break; }
       const t = x.value;
       if (U.frac) sp.maybe(t, U.frac);
-      // keyWasPressed：printStats，-d 再印 log_current_rates（封包的速率不先降到現在，位元組的會：getCurrentByteRate 用預設的 update）
-      if (keyWasPressed(t)) {
-        sp.print(t, U.frac ? U.frac() : 0);
-        if (o.debugging) out(curRates(t, false));
-      }
       if (t > (st().clock || 0)) { const w = await ctx.sleepUntil(t); if (w && w.aborted) throw new Aborted(); }
       if (sends > 1500) { sends = 0; await ctx.yieldUI(); }
     }
@@ -1990,7 +2031,9 @@ async function scanAll(A) {
   // NXDOMAIN、有 PTR：結束；SERVFAIL：當作逾時馬上重送；沒有答案（NOERROR）：nmap 處理不了，等逾時；連接埠不通（ICMP）：nsock 讀到錯誤，也等逾時
   const massRdns = async (ask, D) => {
     const SRV = D.servs, TO = SRV.length === 1 ? [4, 4, 5] : SRV.length === 2 ? [2.5, 4] : [2.5, 3], CB = 'nsock_trace_handler_callback';
-    const trace = o.packetTrace || o.debugging >= 2, start = now, lines = [];
+    // nmap_adjust_loglevel(o.packetTrace())：建立 nsock pool 的時候與每一圈（「Because this can change with runtime interaction」）
+    let trace = o.packetTrace || o.debugging >= 2;
+    const start = now, lines = [];
     const stat = { ok: 0, nx: 0, dr: 0, sf: 0, tr: 0 };
     let serial = 1, t = now, total = ask.length, closed = false;
     const ev = (type) => (serial++ << 3) | type;
@@ -2073,25 +2116,41 @@ async function scanAll(A) {
       sv.inProc.unshift(q);
       doWrites();
     };
+    // 每一圈的 nmap_adjust_loglevel 在 do_possible_writes 之後、nsock_loop 之前：這一圈讀鍵（adjAt）之後送的查詢還是舊的等級，之後的事件才是新的
+    let adjAt = null;
+    const adjust = () => { trace = o.packetTrace || o.debugging >= 2; adjAt = null; };
     // nmap_mass_rdns_core 的每一圈：deal_with_timedout_reads（先看要不要印進度），nsock_loop 跑滿它回傳的時間才回來 ——
     // 遊戲照事件走（逾時就在那一刻處理），進度只照那幾個時刻看
     let iterAt = null;
     const iterate = () => {
       keyAt();
+      adjAt = t;
       let mt = 500;
       for (const sv of S) for (const q of sv.inProc) { const tp = Math.trunc((q.timeoutAt - t) * 1000 + 1e-6); if (tp > 0 && tp < mt) mt = tp; }
       iterAt = t + mt / 1000;
+    };
+    // 印出到 tt 為止的行（照時間），等到那一刻：之後才讀鍵、問 DNS
+    const sync = async (tt) => {
+      while (lines.length && lines[0][0] <= tt + 1e-9) {
+        const [lt, text, f] = lines.shift();
+        if (lt > (st().clock || 0)) { const w = await ctx.sleepUntil(lt); if (w && w.aborted) throw new Aborted(); }
+        f(text);
+      }
+      if (tt > (st().clock || 0)) { const w = await ctx.sleepUntil(tt); if (w && w.aborted) throw new Aborted(); }
     };
     while (total > 0 && !closed) {
       if (iterAt == null) iterate();
       expire();
       doWrites();
+      if (adjAt != null) adjust();
       if (total <= 0) break;
       let tn = Infinity;
       for (const sv of S) { if (sv.busy) tn = Math.min(tn, sv.busy.done); for (const q of sv.inProc) tn = Math.min(tn, q.arr ?? Infinity, q.timeoutAt); }
       if (!isFinite(tn)) break;
-      while (iterAt <= tn + 1e-9) { t = Math.max(t, iterAt); iterate(); }
+      while (iterAt <= tn + 1e-9) { t = Math.max(t, iterAt); await sync(t); iterate(); }
       t = Math.max(t, tn);
+      await sync(t);
+      if (adjAt != null && t > adjAt + 1e-9) adjust();
       for (const sv of S) {
         if (!sv.conn) { sv.conn = true; L(CB, `Callback: CONNECT SUCCESS for EID ${sv.cE} [${sv.adr}]`); }
         const q = sv.inProc.filter((x) => x.arr != null && x.arr <= t + 1e-9).sort((x, y) => x.arr - y.arr)[0];
@@ -2117,10 +2176,10 @@ async function scanAll(A) {
     let ok = 0;
     const asked = new Set(want);
     for (const [i, h] of batch.entries()) {
-      if (statsDue(now)) {
+      // nmap_system_rdns_core：每一個之前 keyWasPressed（tty 開著就先等到這一刻，才知道之前按了什麼）
+      if (tty || statsDue(now)) {
         if (now > (st().clock || 0)) { const w = await ctx.sleepUntil(now); if (w && w.aborted) throw new Aborted(); }
-        keyWasPressed(now);
-        statsLine(name, start, now, i / want.length, out, (a) => { X.empty('taskprogress', a); X.nl(); });
+        if (keyWasPressed(now)) statsLine(name, start, now, i / want.length, out, (a) => { X.empty('taskprogress', a); X.nl(); });
       }
       if (!asked.has(h)) continue;
       const r = withClock(st(), now, () => ctx.sysRdns(h.ip));
@@ -2449,7 +2508,7 @@ async function scanAll(A) {
     for (const s of run) left.set(s.host, (left.get(s.host) || 0) + 1);
     const S = {
       db, svcs: run, start: now, intensity: o.versionIntensity, par: Math.max(minP, Math.min(maxP, desired)),
-      versionTrace: o.versionTrace || o.packetTrace, debugging: o.debugging, verbose: o.verbose,
+      get versionTrace() { return o.versionTrace || o.packetTrace; }, get debugging() { return o.debugging; }, get verbose() { return o.verbose; },
       net: gameNet(st, devId, ctx.msAt),
       plain: (t, s) => plain(s), err: (t, s) => error(s), out: (t, s) => out(s),
       // adjustPortStateIfNecessary：收到回應就表示 open|filtered 其實是開著的
@@ -2462,15 +2521,17 @@ async function scanAll(A) {
       },
       early: (h) => [...(h.early || new Map())],
       progress: (pd, t) => sp.maybe(t, pd),
-      key: (t, pd) => { if (keyWasPressed(t)) sp.print(t, pd); },
+      // servicescan_write_handler 與 considerPrintingStats（cps：end_svcprobe）的 keyWasPressed；considerPrintingStats 印之前先重設 nsock 的紀錄等級
+      key: (t, pd, cps) => { if (keyWasPressed(t)) { if (cps) adjustLog(o.versionTrace || o.packetTrace); sp.print(t, pd); } },
       // handleHostIfDone：這台主機的服務都做完了，時鐘停下來
       done: (svc, t) => { const n = left.get(svc.host) - 1; left.set(svc.host, n); if (n === 0) clk.stop(svc.host, t); },
       timedOut: (h, t) => timedOutAt(h, t),
       started: (h, t) => clk.start(h, t),
       epoch: (t) => ctx.msAt(t) / 1000,
       monthDay: (t) => ctx.strftime('%m %d', ctx.msAt(t)).split(' ').map(Number).join('/'),
-      nsock: o.versionTrace || o.packetTrace || o.debugging >= 2 ? nsockLine : null,
+      get nsock() { return nsockInfo ? nsockLine : null; },
     };
+    adjustLog(o.versionTrace || o.packetTrace); // service_scan 一開始
     const r = await drive(serviceScan(S));
     now = Math.max(now, r.end);
     const nTo = preTimedOut + [...left.keys()].filter((h) => h.timedOutScan).length;
@@ -2501,7 +2562,7 @@ async function scanAll(A) {
     }
     let sp = null;
     const S = {
-      net: gameNet(st, devId, ctx.msAt), start: now, intensity: o.versionIntensity, verbose: o.verbose, debugging: o.debugging, hosts, phase,
+      net: gameNet(st, devId, ctx.msAt), start: now, intensity: o.versionIntensity, get verbose() { return o.verbose; }, get debugging() { return o.debugging; }, hosts, phase,
       scripts: nse.scripts, args: nse.args, registry: nseRegistry, httpCache: nseHttpCache, http404opts: nseHttp404,
       // nmap.is_privileged（--privileged 也算）；真的不是 root 綁不到保留埠（nsock 的 NSOCK ERROR 一定印）
       privileged: !!o.root, realRoot: !!ctx.root,
@@ -2520,7 +2581,7 @@ async function scanAll(A) {
       progress: (pd, t) => sp.maybe(t, pd),
       // cnse.key_was_pressed：-v（或 -d）印幾個執行緒、幾個在等，接著是 NSE 的 Timing（還沒結束的占 total 多少；total 也算工作執行緒）；
       // 剛好 -d1 的話再印每個腳本幾個在跑、幾個在等（pairs 的順序；超過 5 個腳本就不印）
-      keyDue: (t) => statsDue(t),
+      keyDue: (t) => !!tty || statsDue(t),
       key: (t, counts) => {
         if (!keyWasPressed(t)) return;
         const { nr, nw, total, names } = counts();
@@ -2530,9 +2591,10 @@ async function scanAll(A) {
       },
       finish: (t) => sp.end(t, null),
       epoch: (t) => ctx.msAt(t) / 1000,
-      // NSE 的 nsock：--packet-trace 或 -d2 以上；腳本的 socket（NSE: TCP … | …）：--script-trace 或 --packet-trace
-      nsock: o.packetTrace || o.debugging >= 2 ? nsockLine : null,
-      scriptTrace: !!(o.packetTrace || o.scriptTrace),
+      // NSE 的 nsock：每一圈 nsock_loop 都重設紀錄等級（nmap_adjust_loglevel(o.scriptTrace())），-d2 以上或 --script-trace / --packet-trace；
+      // 腳本的 socket（NSE: TCP … | …）：--script-trace 或 --packet-trace
+      get nsock() { return o.debugging >= 2 || o.packetTrace || o.scriptTrace ? nsockLine : null; },
+      get scriptTrace() { return !!(o.packetTrace || o.scriptTrace); },
       timedOut: (H, t) => timedOutAt(H.h, t),
       hostStart: (H, t) => clk.start(H.h, t),
       hostDone: (H, t) => clk.stop(H.h, t),
@@ -2613,7 +2675,7 @@ async function scanAll(A) {
     if (!hosts.length) return;
     const E = {
       hosts, start: now, P, initialRtt: o.initialRtt, scanDelay: o.scanDelay, level: o.level, udpscan: !!o.udpscan, maxTries: o.maxOsTries, ttl: o.ttl, osscanLimit: o.osscanLimit,
-      verbose: o.verbose, debugging: o.debugging, magic: osMagic, magicSet: o.magicPort != null, version: NMAP_VERSION, platform: 'x86_64-pc-linux-gnu',
+      get verbose() { return o.verbose; }, get debugging() { return o.debugging; }, magic: osMagic, magicSet: o.magicPort != null, version: NMAP_VERSION, platform: 'x86_64-pc-linux-gnu',
       out, plain, err, noxlt: (s) => LG.lw(LOG_NORMAL | LOG_SKID | LOG_NOXLT | LOG_STDOUT, s), epoch: (t) => ctx.msAt(t) / 1000, when: osWhen,
       timedOut: (hs, t) => timedOutAt(hs.h, t), clockStart: (hs, t) => clk.start(hs.h, t), clockStop: (hs, t) => clk.stop(hs.h, t),
       sniffer: `Packet capture filter (device ${group[0].ifname}): dst host ${fmtIp(group[0].src >>> 0)} and (icmp or ${hosts.length <= 20 ? `(tcp and (${hosts.map((x) => `src host ${x.ipS}`).join(' or ')})))` : 'tcp)'}`,
@@ -2629,12 +2691,12 @@ async function scanAll(A) {
           return null;
         }
         sentPk++; sentB += len;
-        if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(fr), DET)}`);
+        if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(fr), det())}`);
         if (!r.got) return null;
         const rf = osReplyFrame(q, r, hs.src, hs.ip, quoteAll(h, r));
         return rf ? { at: t + Math.max(0.00002, (r.rtt || 0.05) / 1000), frame: rf } : null;
       },
-      rcvd: (hs, frame, t) => { rcvdPk++; rcvdB += frame.len - 14; if (o.packetTrace) tro(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes(frame), DET)}`); },
+      rcvd: (hs, frame, t) => { rcvdPk++; rcvdB += frame.len - 14; if (o.packetTrace) tro(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes(frame), det())}`); },
     };
     const r = await drive(osScan(E));
     now = Math.max(now, r.end);
@@ -2658,7 +2720,7 @@ async function scanAll(A) {
       return null;
     };
     const E = {
-      G: RG, start: now, scanDelay: (o.scanDelay || 0) / 1000, maxRetries: o.maxRetries, debugging: o.debugging, dev: remote[0].ifname, srcS: fmtIp(src), rand16: rnd16,
+      G: RG, start: now, scanDelay: (o.scanDelay || 0) / 1000, maxRetries: o.maxRetries, get debugging() { return o.debugging; }, dev: remote[0].ifname, srcS: fmtIp(src), rand16: rnd16,
       hosts: remote.map((h) => ({ h, ip: h.ip >>> 0, ipS: h.ipS, distance: h.os && h.os.F ? h.os.F.distance : -1, pingprobe: h.pingprobe ? h.pingprobe.pr : null })),
       stdout: (s) => LG.lw(LOG_STDOUT, s), begin: (t) => { sp = spm('Traceroute', t); curType = 'Traceroute'; }, end: (t) => sp.end(t),
       tick: (t, f) => { if (keyWasPressed(t)) sp.print(t, f); },
@@ -2699,12 +2761,12 @@ async function scanAll(A) {
           if (rf) back = { type: r.got === 'icmperr' ? (r.type === 11 ? 'timex' : 'unreach') : r.got === 'unreach' ? 'unreach' : r.got, from: r.got === 'tcp' || r.got === 'echo' ? h.ip >>> 0 : (r.from ?? h.ip) >>> 0, frame: { ...rf, clk: t } };
         }
         sentPk++; sentB += fr.len - 14;
-        if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(fr), DET)}`);
+        if (o.packetTrace) tro(`SENT (${tsec(t)}s) ${hdrInfo(ipBytes(fr), det())}`);
         if (!back) return null;
         const ms = ispHopMs(r.rtt || 0.05, r.res);
         return { ...back, ttl: back.frame.ttl, at: t + Math.max(0.00002, ms / 1000) };
       },
-      rcvd: (T, x, t) => { rcvdPk++; rcvdB += x.frame.len - 14; if (o.packetTrace) tro(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes({ ...x.frame, clk: t }), DET)}`); },
+      rcvd: (T, x, t) => { rcvdPk++; rcvdB += x.frame.len - 14; if (o.packetTrace) tro(`RCVD (${tsec(t)}s) ${hdrInfo(ipBytes({ ...x.frame, clk: t }), det())}`); },
     };
     const r = await drive(traceRemote(E));
     now = Math.max(now, r.end);
