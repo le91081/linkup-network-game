@@ -1276,7 +1276,7 @@ function iperfSrv() {
   return { open: () => [], data(b) { if (done) return []; n += b.length; if (n < 37) return []; done = true; return [ev('\t', work())]; } };
 }
 /** Asterisk 20（chan_pjsip 的 TCP 5060）：SIP 的 OPTIONS 回 200 OK；不是 SIP 的內容不理 */
-function asteriskSrv(ver, src, sport) {
+function asteriskSrv(ver, src, sport, clock, host) {
   let buf = '';
   return {
     open: () => [],
@@ -1286,8 +1286,8 @@ function asteriskSrv(ver, src, sport) {
       if (end < 0) return [];
       const req = buf.slice(0, end + 4);
       buf = buf.slice(end + 4);
-      // 回答和 UDP 一樣（engine/udpsrv.js 的 pjsipOptions：PJSIP 的 Via 參數順序、UUID 的 To tag）
-      const r = pjsipOptions(req, src, sport, ver);
+      // 回答和 UDP 一樣（engine/udpsrv.js 的 pjsipOptions：陌生的來源回 401，PJSIP 的 Via 參數順序）；要求沒有 rport，Via 只加 received
+      const r = pjsipOptions(req, src, sport, ver, { ms: clock(), host });
       return r == null ? [] : [ev(r, work(0.0008))];
     },
   };
@@ -1541,7 +1541,7 @@ export function srvAt(state, respId, dst, port, env) {
     case 'rsync': return plain('rsync', rsyncSrv);
     case 'cupsd': return plain('cupsd', () => cupsSrv({ now }));
     case 'java': return plain('tomcat', () => tomcatSrv({ now }));
-    case 'asterisk': return plain('asterisk', () => asteriskSrv(VERS.asterisk, env.src != null ? fmtIp(env.src) : ip, env.sport || 0));
+    case 'asterisk': return plain('asterisk', () => asteriskSrv(VERS.asterisk, env.src != null ? fmtIp(env.src) : ip, env.sport || 0, clock, respId));
     case 'mosquitto': return port === 8883 ? tls('mosquitto', withCert({ lib: 'openssl', prog: 'mosquitto' }, snakeoilCert(d)), mqttSrv) : plain('mosquitto', mqttSrv);
     case 'iperf3': return plain('iperf3', iperfSrv);
     case 'mediamtx': return plain('mediamtx', rtspSrv);

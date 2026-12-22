@@ -20,6 +20,7 @@ import { serialOf } from './ha.js';
 import { CATALOG } from './model.js';
 import { rpcDaemonAt, rpcAnswer, rpcCall } from './oncrpc.js';
 import { ikeV1Props } from './sim/tunnels.js';
+import { md5, toHex } from './hash.js';
 
 // ───────────────────────── 位元組 ─────────────────────────
 const C = String.fromCharCode;
@@ -597,14 +598,36 @@ export function pjsipVia(via, src, sport) {
   const rest = ps.filter((p) => !['rport', 'received', 'branch'].includes(p.split('=')[0].toLowerCase()));
   return m[1] + (rport != null ? `;rport=${sport}` : '') + `;received=${src}` + (branch ? ';' + branch : '') + rest.map((p) => ';' + p).join('');
 }
-/** Asterisk 20（chan_pjsip）回 OPTIONS：200 OK，To 加上 PJSIP 產生的 tag（Asterisk 的 UUID），Server 是 Asterisk PBX 與版本 */
-export function pjsipOptions(b, src, sport, ver) {
+/**
+ * Asterisk 20（res_pjsip，Ubuntu 的套件用 pjproject 2.13.1）收到 SIP 的要求：
+ * 認不出是哪個 endpoint 的（來源位址沒有 identify、From 的使用者不是 endpoint 的名稱；遊戲裡的 Asterisk 沒有設定 endpoint，所以一律是這種）
+ * 交給 artificial endpoint，它一律要驗證（allow_unauthenticated_options 預設 no，OPTIONS 也一樣）：pjsip_distributor.c 的 authenticate()
+ * 無狀態地回 401 Unauthorized。pjsip_endpt_create_response 依序抄 Via、Call-ID、From、To、CSeq，To 沒有 tag 的話拿 Via 的 branch 當 tag；
+ * 驗證模組只加 WWW-Authenticate（realm 是預設的 asterisk；nonce 是「秒數/md5(秒數:來源位址:模組載入時產生的 UUID:asterisk)」，不含埠；
+ * opaque 是 pjsip 的 pj_create_random_string：兩個 rand() 各寫成 8 個十六進位，所以第 1、9 個字是 0–7；algorithm 是 2.12 起的大寫 MD5），
+ * 送出去之前 global_headers 在最後加上 Server。沒有 Allow、Supported、Accept；ACK 不回。
+ * endpoint：認得的來源（遊戲裡還沒有）的 OPTIONS 回 200 OK（pjsip_options.c）。at：{ ms（這台主機的時鐘，毫秒）, host（主機的代號，產生 UUID 用）}
+ */
+export function pjsipOptions(b, src, sport, ver, at, endpoint = false) {
   const r = sipReq(b);
-  if (!r) return null;
+  if (!r || r.method === 'ACK') return null;
+  if (endpoint && r.method === 'OPTIONS') return pjsipOk(r, src, sport, ver);
+  const via = r.h('Via'), branch = (via.match(/;branch=([^;\s]+)/i) || [])[1] || '', to = r.h('To');
+  const ts = Math.floor(at.ms / 1000), e = Array.from(noise(`pjsip-eid/${at.host}`, 16), (c) => c.charCodeAt(0));
+  e[6] = (e[6] & 15) | 0x40; e[8] = (e[8] & 63) | 0x80; // ast_uuid_generate_str：隨機的第 4 版 UUID（小寫）
+  const hx = e.map((x) => x.toString(16).padStart(2, '0')).join(''), eid = [hx.slice(0, 8), hx.slice(8, 12), hx.slice(12, 16), hx.slice(16, 20), hx.slice(20)].join('-');
+  const nonce = `${ts}/${toHex(md5(`${ts}:${src}:${eid}:asterisk`))}`;
+  const rnd = Array.from(noise(`pjsip-opaque/${r.h('Call-ID')}/${src}/${at.ms}`, 8), (c) => c.charCodeAt(0));
+  const opaque = [rnd.slice(0, 4), rnd.slice(4)].map((q) => [q[0] & 0x7f, q[1], q[2], q[3]].map((x) => x.toString(16).padStart(2, '0')).join('')).join('');
+  return ['SIP/2.0 401 Unauthorized', `Via: ${pjsipVia(via, src, sport)}`, `Call-ID: ${r.h('Call-ID')}`, `From: ${r.h('From')}`, `To: ${/;tag=/i.test(to) || !branch ? to : `${to};tag=${branch}`}`, `CSeq: ${r.h('CSeq')}`,
+    `WWW-Authenticate: Digest realm="asterisk",nonce="${nonce}",opaque="${opaque}",algorithm=MD5,qop="auth"`, `Server: Asterisk PBX ${ver}`, 'Content-Length:  0', '', ''].join('\r\n');
+}
+/** 認得的 endpoint 的 OPTIONS：200 OK，帶 endpoint 的 Accept、Allow、Supported，Accept-Encoding 是 identity、Accept-Language 是 en（pjsip_options.c 的預設） */
+function pjsipOk(r, src, sport, ver) {
   const tag = [8, 4, 4, 4, 12].map((n, k) => Array.from(noise(`tag/${r.h('Call-ID')}/${k}`, n), (c) => (c.charCodeAt(0) & 15).toString(16)).join('')).join('-');
   return ['SIP/2.0 200 OK', `Via: ${pjsipVia(r.h('Via'), src, sport)}`, `Call-ID: ${r.h('Call-ID')}`, `From: ${r.h('From')}`, `To: ${r.h('To')};tag=${tag}`, `CSeq: ${r.h('CSeq')}`,
     'Accept: application/sdp, application/dialog-info+xml, application/simple-message-summary, application/xpidf+xml, application/cpim-pidf+xml, application/pidf+xml, application/pidf+xml, application/dialog-info+xml, application/simple-message-summary, message/sipfrag;version=2.0',
-    'Allow: OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, MESSAGE, REFER', 'Supported: 100rel, timer, replaces, norefersub, histinfo', 'Accept-Encoding: text/plain', 'Accept-Language: en',
+    'Allow: OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, MESSAGE, REFER', 'Supported: 100rel, timer, replaces, norefersub, histinfo', 'Accept-Encoding: identity', 'Accept-Language: en',
     `Server: Asterisk PBX ${ver}`, 'Content-Length:  0', '', ''].join('\r\n');
 }
 /** 雲端總機業者的 SBC：OPTIONS 回 200 OK（拿來當保活），不帶 Server 標頭；Via 照 RFC 3581 把 rport 填上、後面加 received */
@@ -749,7 +772,7 @@ export function udpServe(state, devId, dst, port, data, env = {}) {
       if (port === 138) return { key: 'nmbd', silent: 'nmbd 的 138 埠是 NetBIOS 資料包服務（瀏覽清單的公告）：收到的不是給它的資料包，丟掉 —— 名稱查詢要送 137' };
       return { key: 'nmbd', ...nmbdStatus(d, data) };
     case 'asterisk':
-      if (port === 5060) return out('asterisk', pjsipOptions(data, srcS, e.sport, VERS.asterisk), 'Asterisk 收到的不是 SIP 的要求，丟掉');
+      if (port === 5060) return out('asterisk', pjsipOptions(data, srcS, e.sport, VERS.asterisk, { ms: deviceTime(state, d).ms, host: d.id }), 'Asterisk 收到的不是 SIP 的要求（或是 ACK，不用回），丟掉');
       return { key: 'asterisk', silent: 'Asterisk 的 RTP 埠：沒有在通話中，收到的封包丟掉' };
     case 'vdaemon': return { key: 'vdaemon', ...vdaemonDtls(d, data, e) };
     case 'rsyslogd': return { key: 'rsyslogd', silent: 'rsyslogd 只收 syslog 訊息，從來不回（收到的內容當成一筆紀錄）' };

@@ -19382,17 +19382,16 @@ console.log('\nsip-methods（ui/nmap-nse.js 的 sip.lua：Session、Request 的 
     return out;
   };
   const has = (out, re) => out.some((l) => re.test(l));
-  const ALLOW = 'OPTIONS, REGISTER, SUBSCRIBE, NOTIFY, PUBLISH, INVITE, ACK, BYE, CANCEL, UPDATE, PRACK, MESSAGE, REFER';
 
   // --script-trace 看送出去的要求（十六進位的右半邊拼回來）
   const u = await run('l95', 'bpc', '-sU -Pn -p 5060 --script sip-methods --script-trace 10.1.0.20');
   const hex = u.join('\n').split('\n').filter((l) => /^(NSE: UDP \S+ > 10\.1\.0\.20:5060 \| )?[0-9a-f]{8}: /.test(l)).map((l) => l.replace(/^NSE: UDP \S+ > \S+ \| /, ''));
   const sent = hex.map((l) => l.slice(10, 58).trim().split(' ').map((h) => String.fromCharCode(parseInt(h, 16))).join('')).join('');
   const m = sent.match(/^OPTIONS sip:10\.1\.0\.20 SIP\/2\.0\r\nVia: SIP\/2\.0\/UDP 10\.2\.0\.50:(\d+);rport;branch=z9hG4bK[A-Za-z0-9_]{25}\r\nMax-Forwards: 70\r\nFrom: "Nmap NSE" <sip:user@10\.1\.0\.20>;tag=[A-Za-z0-9_]{20}\r\nTo: "Nmap NSE" <sip:user@10\.1\.0\.20>\r\nCall-ID: [A-Za-z0-9_]{60}\r\nCSeq: 1234 OPTIONS\r\nUser-Agent: Nmap NSE\r\nContact: "Nmap NSE" <sip:user@10\.2\.0\.50:(\d+)>\r\nExpires: 300\r\nAllow: PRACK, INVITE ,ACK, BYE, CANCEL, UPDATE, SUBSCRIBE,NOTIFY, REFER, MESSAGE, OPTIONS\r\nAccept: application\/sdp\r\nContent-Length: {2}0\r\n\r\n$/);
-  ok(m && m[1] === m[2] && +m[1] > 1024 && has(u, new RegExp(`^\\|_sip-methods: ${ALLOW}$`)),
-    'UDP：要求照 sip.lua 的 Request:__tostring（Via 與 Contact 是本機的位址與埠，branch、tag、Call-ID 是亂數），Asterisk（PJSIP）回 200 OK，印 Allow');
+  ok(m && m[1] === m[2] && +m[1] > 1024 && !has(u, /sip-methods:/) && has(u, /^5060\/udp open  sip$/) && /\nNSE: UDP \S+ < 10\.1\.0\.20:5060 \| SIP\/2\.0 401 Unauthorized\r?\n(?:(?!Allow:)[^\n]*\n)*?Server: Asterisk PBX /.test('\n' + u.join('\n')),
+    'UDP：要求照 sip.lua 的 Request:__tostring（Via 與 Contact 是本機的位址與埠，branch、tag、Call-ID 是亂數）；Asterisk（PJSIP）認不出來源，回 401 Unauthorized，沒有 Allow，腳本只把埠改成 open');
   const t = await run('l95', 'bpc', '-Pn -p 5060 --script sip-methods -oX - 10.1.0.20'), ts = t.join('\n');
-  ok(ts.includes(`<script id="sip-methods" output="${ALLOW}"><elem>OPTIONS</elem>\n<elem>REGISTER</elem>`) && ts.includes('<elem>REFER</elem>\n</script>'), 'TCP 也一樣（Via 是 SIP/2.0/TCP）；-oX 是逗號切開的每一個方法');
+  ok(!ts.includes('<script id="sip-methods"') && ts.includes('<port protocol="tcp" portid="5060"><state state="open"'), 'TCP 也一樣（Via 是 SIP/2.0/TCP）：401 沒有 Allow，-oX 裡沒有這個腳本');
   const sbc = await run('l117', 'pc-v', '-sU -Pn -p 5060 --script sip-methods 198.51.100.60');
   ok(has(sbc, /^5060\/udp open  sip$/) && !has(sbc, /sip-methods/), '雲端總機業者的 SBC：回 200 OK 但沒有 Allow，沒有輸出');
 
@@ -20432,6 +20431,40 @@ console.log('\nIOS 的 sysDescr 是 show version 開頭的四行（第 65 階段
   const k = out.indexOf('Version :');
   ok(k > 0 && out[k + 1] === 'Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.5, RELEASE SOFTWARE (fc1)' && out[k + 4] === 'Compiled Tue 30-Jan-24 15:48 by mcpre' && out[k + 5] === '' && out[k + 6] === 'advertisement version: 2',
     'show cdp neighbors detail：Version 底下是對面的四行（CDP 不截），空一行再 advertisement version: 2');
+}
+console.log('\nAsterisk 回陌生來源的 SIP 要求是 401（第 65 階段：engine/udpsrv.js 的 pjsipOptions，res_pjsip 的 artificial endpoint）');
+{
+  const { pjsipOptions, VERS } = await import('../src/engine/udpsrv.js');
+  const { nmapRun } = await import('../src/ui/term-nmap.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const probe = (t) => `OPTIONS sip:nm SIP/2.0\r\nVia: SIP/2.0/${t} nm;branch=foo${t === 'UDP' ? ';rport' : ''}\r\nFrom: <sip:nm@nm>;tag=root\r\nTo: <sip:nm2@nm2>\r\nCall-ID: 50000\r\nCSeq: 42 OPTIONS\r\nMax-Forwards: 70\r\nContent-Length: 0\r\nContact: <sip:nm@nm>\r\nAccept: application/sdp\r\n\r\n`;
+  const at = { ms: Date.UTC(2026, 0, 5, 1, 0, 7, 400), host: 'pbx' }, ts = Math.floor(at.ms / 1000);
+  const u = pjsipOptions(probe('UDP'), '10.2.0.50', 40123, VERS.asterisk, at).split('\r\n');
+  const wa = u[6].match(/^WWW-Authenticate: Digest realm="asterisk",nonce="(\d+)\/([0-9a-f]{32})",opaque="([0-9a-f]{16})",algorithm=MD5,qop="auth"$/);
+  ok(u[0] === 'SIP/2.0 401 Unauthorized' && u[1] === 'Via: SIP/2.0/UDP nm;rport=40123;received=10.2.0.50;branch=foo' && u[2] === 'Call-ID: 50000' && u[3] === 'From: <sip:nm@nm>;tag=root'
+    && u[4] === 'To: <sip:nm2@nm2>;tag=foo' && u[5] === 'CSeq: 42 OPTIONS' && wa && u[7] === `Server: Asterisk PBX ${VERS.asterisk}` && u[8] === 'Content-Length:  0' && u[9] === '' && u.length === 11,
+  'nmap 的 UDP SIPOptions 探測：401 Unauthorized；Via 照 PJSIP 的順序（rport 填來源埠、received、branch），To 的 tag 是 Via 的 branch；只多了 WWW-Authenticate 與最後的 Server，沒有 Allow');
+  const again = pjsipOptions(probe('UDP'), '10.2.0.50', 40999, VERS.asterisk, at).split('\r\n')[6].match(/nonce="([^"]+)"/)[1];
+  const other = pjsipOptions(probe('UDP'), '10.2.0.51', 40123, VERS.asterisk, at).split('\r\n')[6].match(/nonce="([^"]+)"/)[1];
+  ok(wa && +wa[1] === ts && again === `${wa[1]}/${wa[2]}` && other !== again && /^[0-7][0-9a-f]{7}[0-7][0-9a-f]{7}$/.test(wa[3]),
+    'nonce 是「秒數/md5」：md5 裡有來源位址、沒有埠（同一秒換個埠一樣，換個位址不一樣）；opaque 是兩個 rand() 寫成的 16 個十六進位，第 1、9 個字是 0–7');
+  const t = pjsipOptions(probe('TCP'), '10.2.0.50', 40123, VERS.asterisk, at).split('\r\n');
+  ok(t[1] === 'Via: SIP/2.0/TCP nm;received=10.2.0.50;branch=foo' && t[0] === 'SIP/2.0 401 Unauthorized', 'TCP 的探測：要求沒有 rport，Via 只加 received');
+  const ack = pjsipOptions('ACK sip:nm SIP/2.0\r\nVia: SIP/2.0/UDP nm;branch=foo\r\nCall-ID: 1\r\nCSeq: 1 ACK\r\n\r\n', '10.2.0.50', 40123, VERS.asterisk, at);
+  const reg = pjsipOptions(probe('UDP').replace('OPTIONS sip:nm', 'REGISTER sip:nm').replace('CSeq: 42 OPTIONS', 'CSeq: 42 REGISTER'), '10.2.0.50', 40123, VERS.asterisk, at).split('\r\n');
+  const okk = pjsipOptions(probe('UDP'), '10.2.0.50', 40123, VERS.asterisk, at, true).split('\r\n');
+  ok(ack === null && reg[0] === 'SIP/2.0 401 Unauthorized' && reg[5] === 'CSeq: 42 REGISTER' && okk[0] === 'SIP/2.0 200 OK' && okk.includes('Accept-Encoding: identity') && okk.some((l) => /^Allow: /.test(l)),
+    'ACK 不回；REGISTER 也是 401；認得的 endpoint 的 OPTIONS 才是 200 OK（Accept-Encoding: identity，有 Allow）');
+  // nmap -sV：401 也有 Server，sip-proxy 那一行照樣認得出版本
+  const L = LEVELS.find((l) => l.id === 'l95'), s = L.setup(); L.solve(s); settle(s);
+  const out = [];
+  await nmapRun(['nmap', ...'-sU -sV -Pn -n -p 5060 10.1.0.20'.split(' ')], {
+    root: true, env: {}, user: 'root', state: () => s, devId: 'bpc', out: (l) => out.push(l), err: (l) => out.push('E:' + l), hint: () => {},
+    msAt: (x) => Date.UTC(2026, 0, 5, 1) + x * 1000, strftime: (f) => (f === '%H:%M' ? '09:00' : f === '%m %d' ? '01 05' : '2026-01-05 09:00 CST'),
+    sleepUntil: async (x) => { if (x > (s.clock || 0)) s.clock = x; return {}; }, yieldUI: async () => {}, readFile: () => ({ errno: 'ENOENT' }), writeFile: () => '',
+    resolve: () => ({ addrs: [], eai: 'Name or service not known' }), rdns: () => ({ name: null, rcode: 3, ms: 2 }), sysRdns: () => ({ name: null, ms: 2 }),
+  });
+  ok(out.includes(`5060/udp open  sip-proxy Asterisk PBX ${VERS.asterisk}`) && out.includes('Service Info: Device: PBX'), 'nmap -sV：401 也帶 Server: Asterisk PBX，nmap-service-probes 的 sip-proxy 那一行照樣認得出版本');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
