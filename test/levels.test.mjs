@@ -21381,5 +21381,54 @@ console.log('\ndig 的 OPT、AUTHORITY 與 MSG SIZE（第 66 階段 (k15)：engi
   const ax = sh(s211, 'ns2', 'dig axfr corp.example @203.0.113.53');
   ok(ax.some((l) => /^;; XFR size: \d+ records \(messages 1, bytes \d+\)$/.test(l)) && ax.some((l) => /^;; WHEN: Mon Jan 05 /.test(l)) && !ax.some((l) => /MSG SIZE/.test(l)), 'AXFR：印 XFR size（位元組照整個區域的訊息算，加上 OPT），不印 MSG SIZE');
 }
+console.log('\nvsftpd 的 P@SW 與 EPRT（第 67 階段 (m1)：postlogin.c 的 handle_pasv / handle_eprt、ipaddrparse.c）');
+{
+  const { srvAt, srvReset } = await import('../src/ui/nmap-srv.js');
+  const IP = (await import('../src/engine/ip.js')).parseIp;
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const s41 = (() => { const L = LEVELS.find((l) => l.id === 'l41'), s = L.setup(); L.solve(s); settle(s); return s; })(), acct = s41.devices.srv.ftpUsers[0];
+  srvReset();
+  const sess = (login = true) => {
+    const x = srvAt(s41, 'srv', IP('10.0.99.30'), 21, { now: () => NOW, src: IP('10.0.99.10'), local: null }).raw();
+    let t = 0;
+    x.open(0);
+    const say = (line) => { t += 2; return (x.data(line + '\r\n', t) || []).map((e) => e.d || '').join(''); };
+    if (login) { say(`USER ${acct.user}`); say(`PASS ${acct.pass}`); }
+    return say;
+  };
+  const pre = sess(false), p = ['P@SW', 'EPRT |1|10.0.99.10|1025|'].map(pre);
+  ok(p.every((x) => x === '530 Please login with USER and PASS.\r\n'), '登入前 P@SW、EPRT 跟別的一樣是 530');
+  const a = sess(), r = ['p@sw', 'EPSV ALL', 'P@SW', 'PASV', 'EPRT |1|10.0.99.10|1025|', 'LIST'].map(a);
+  ok(/^227 Entering Passive Mode \(\d+,\d+,\d+,\d+,\d+,\d+\)\.\r\n$/.test(r[0]) && r[1] === '200 EPSV ALL ok.\r\n' && r[2] === '500 Unknown command.\r\n' && r[3] === '550 Permission denied.\r\n'
+    && r[4] === '200 EPRT command successful. Consider using EPSV.\r\n' && r[5] === '425 Failed to establish connection.\r\n',
+    'P@SW 是 PASV 的別名（227，大小寫不分）；EPSV ALL 之後 P@SW 是 500 Unknown command.（不在 550 的清單裡）、PASV 是 550；EPRT 不看 epsv_all，答應之後 LIST 連不上 425');
+  const b = sess(), cases = [
+    ['EPRT |1|10.0.99.10|1025', '200 EPRT command successful. Consider using EPSV.'],
+    ['EPRT |2|::ffff:10.0.99.10|1025|', '200 EPRT command successful. Consider using EPSV.'],
+    ['EPRT |2|0:0::FFFF:a00:630A|65535|', '200 EPRT command successful. Consider using EPSV.'],
+    ['EPRT |1| 10.0.99.+10x|1025|', '200 EPRT command successful. Consider using EPSV.'],
+    ['EPRT |1|10.0.99.11|1025|', '500 Illegal EPRT command.'],
+    ['EPRT |1|10.0.99.10|1023|', '500 Illegal EPRT command.'],
+    ['EPRT |2|2001:db8::10|1025|', '500 Illegal EPRT command.'],
+    ['EPRT |2|fe80::1%eth0|1025|', '500 Illegal EPRT command.'],
+    ['EPRT |3|10.0.99.10|1025|', '500 Bad EPRT protocol.'],
+    ['EPRT', '500 Bad EPRT protocol.'],
+    ['EPRT !1!10.0.99.10!1025!', '500 Bad EPRT command.'],
+    ['EPRT |1|10.0.99|1025|', '500 Bad EPRT command.'],
+    ['EPRT |1|10.0.99.256|1025|', '500 Bad EPRT command.'],
+    ['EPRT |1|10.0.99.10|70000|', '500 Bad EPRT command.'],
+    ['EPRT |1|10.0.99.10||', '500 Bad EPRT command.'],
+    ['EPRT |1|10.0.99.10|1025|x', '500 Bad EPRT command.'],
+    ['EPRT |2|1:2:3:4:5:6:7:8:9|1025|', '500 Bad EPRT command.'],
+    ['EPRT |2|12345::1|1025|', '500 Bad EPRT command.'],
+    ['EPRT |2|::ffff:10.0.99|1025|', '500 Bad EPRT command.'],
+    ['EPRT |2|a::b::c|1025|', '500 Bad EPRT command.'],
+  ].map(([l, want]) => ({ l, want, got: b(l).trim() }));
+  const bad = cases.filter((c) => c.got !== c.want);
+  ok(!bad.length, 'EPRT：控制連線的位址（|1| 或 |2| 的 ::ffff:）、1024 以上的埠是 200（最後的 | 可以省略、IPv4 每段是 atoi）；別的位址、1023、IPv6 的位址（scope 丟掉）是 Illegal；協定不是 1 / 2 是 Bad EPRT protocol.；分隔字元、段數、超過 255 / 65535、空的埠、多出來的、IPv6 超過 16 個位元組、一段超過 FFFF、內嵌的 IPv4 少一段、兩個 :: 都是 Bad EPRT command.' + (bad.length ? ' ✘ ' + JSON.stringify(bad) : ''));
+  const c = sess(), c1 = ['PASV', 'EPRT |1|10.0.99.11|1025|', 'LIST'].map(c);
+  ok(/^227 /.test(c1[0]) && c1[1] === '500 Illegal EPRT command.\r\n' && c1[2] === '425 Use PORT or PASV first.\r\n', 'EPRT 先清掉被動模式：被拒絕之後 LIST 是 425 Use PORT or PASV first.');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

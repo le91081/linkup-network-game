@@ -158,12 +158,63 @@ const perState = (wm, state) => { let m = wm.get(state); if (!m) wm.set(state, (
  *   算一次錯，第 11 次只回 500 Too many errors. 就關掉；PASS 失敗先等 delay_failed_login（1 秒）才回 530 Login incorrect.，第 3 次回完就關（max_login_fails）。
  * 帳號照 engine/hostftp.js 的規則（ftpServerAt）：公開的伺服器（local_enable=NO）只收 anonymous / ftp，別的帳號 USER 就回 530；
  * 區網的 Ubuntu（anonymous_enable=NO）anonymous 也只是一個本機的帳號。
- * 登入之後（postlogin.c）：SYST、STAT、PASV / EPSV、PORT、LIST、TYPE、PWD、NOOP、HELP、FEAT、OPTS、QUIT；其他的回 500 Unknown command.（見 docs/limits.md）。
+ * 登入之後（postlogin.c）：SYST、STAT、PASV / P@SW / EPSV、PORT / EPRT、LIST、TYPE、PWD、NOOP、HELP、FEAT、OPTS、QUIT；其他的回 500 Unknown command.（見 docs/limits.md）。
  * PORT（handle_port）：先清掉被動與主動模式；六個用逗號分開的數字（ipaddrparse.c：atoi，0–255），port_promiscuous=NO（預設）的話位址要是控制連線的對方、
  *   埠不能小於 1024（IPPORT_RESERVED），不然 500 Illegal PORT command.；EPSV ALL 之後是 550 Permission denied.。答應之後的主動模式資料連線沒有做：LIST 當成連不上（見 docs/limits.md）。
+ * EPRT（handle_eprt）：不看 epsv_all；|1|IPv4|埠| 或 |2|IPv6|埠|（listen_ipv6=YES，IPv4 的用戶端也是 AF_INET6，所以 2 也收），位址與埠的檢查跟 PORT 一樣。
  * 被動模式（privops.c 的 vsf_privop_pasv_listen）：在 5001–65535（pasv_min_port 的預設 5001）之間挑一個埠，資料連線只收控制連線那個位址連來的（pasv_promiscuous=NO）。
  * o = { state, devId, ip（連的位址）, env（srvAt 的：src 是對方看到的用戶端位址、local 是伺服器自己這端的位址）, seed }
  */
+/** C 的 atoi（vsftpd 的 str_atoi）：前面的空白、正負號，接著的數字；不是數字的部分是 0 */
+const vsfAtoi = (x) => { const m = /^[ \t\n\v\f\r]*([+-]?\d+)/.exec(x); return m ? parseInt(m[1], 10) : 0; };
+/** ipaddrparse.c 的 vsf_sysutil_parse_ipv4（parse_uchar_string_sep）：四段，前三段後面要還有東西、第四段後面不能有；每段 atoi 0 – 255。看不懂是 null */
+function vsfIp4(s) {
+  const out = [];
+  let tmp = s;
+  for (let i = 0; i < 4; i++) {
+    const j = tmp.indexOf('.'), f = j < 0 ? tmp : tmp.slice(0, j), rhs = j < 0 ? '' : tmp.slice(j + 1);
+    if ((i < 3 && rhs === '') || (i === 3 && rhs !== '')) return null;
+    const n = vsfAtoi(f);
+    if (n < 0 || n > 255) return null;
+    out.push(n);
+    tmp = rhs;
+  }
+  return out;
+}
+/**
+ * ipaddrparse.c 的 vsf_sysutil_parse_ipv6：切在第一個 ::，兩邊各自一段一段讀（每段 16 進位最多 FFFF，有句點的是內嵌的 IPv4：
+ * ipv4_parse_dotquad，正好三個句點、每段 0 – 255、只能是數字），加起來不能超過 16 個位元組，中間補 0。看不懂是 null。
+ * 沒有 :: 又不滿 16 個位元組的，真的 vsftpd 後面是緩衝區裡原本的東西；這裡當成 0
+ */
+function vsfIp6(s) {
+  const quad = (f) => {
+    const out = [];
+    let val = 0, seen = false;
+    for (const ch of f) {
+      if (ch === '.') { if (!seen || out.length === 3) return null; out.push(val); val = 0; seen = false; }
+      else if (ch >= '0' && ch <= '9') { val = val * 10 + (ch.charCodeAt(0) - 48); if (val > 255) return null; seen = true; }
+      else return null;
+    }
+    return out.length === 3 && seen ? [...out, val] : null;
+  };
+  const main = (x) => {
+    const out = [];
+    let cur = x;
+    while (cur !== '') {
+      const j = cur.indexOf(':'), f = j < 0 ? cur : cur.slice(0, j);
+      cur = j < 0 ? '' : cur.slice(j + 1);
+      if (f === '') return null;
+      if (f.includes('.')) { const q = quad(f); if (!q) return null; out.push(...q); continue; }
+      let v = 0;
+      for (const ch of f.toUpperCase()) { const d = '0123456789ABCDEF'.indexOf(ch); if (d < 0) return null; v = v * 16 + d; if (v > 0xffff) return null; }
+      out.push(v >> 8, v & 255);
+    }
+    return out;
+  };
+  const k = s.indexOf('::'), L = main(k < 0 ? s : s.slice(0, k)), R = main(k < 0 ? '' : s.slice(k + 2));
+  if (!L || !R || L.length + R.length > 16) return null;
+  return [...L, ...Array(16 - L.length - R.length).fill(0), ...R];
+}
 function vsftpdSrv(o = {}) {
   const srv = o.state ? ftpServerAt(o.state, o.devId, o.ip) : { pub: false, anon: () => false, login: () => false, list: () => [] };
   const env = o.env || {}, key = `${o.devId}/${o.ip}`, st = o.state || {}, ports = perState(ftpPasvPorts, st), kidsOf = perState(ftpKids, st);
@@ -245,10 +296,11 @@ function vsftpdSrv(o = {}) {
       case 'STAT': return ['211-FTP server status:', `     Connected to ${remote}`, `     Logged in as ${who.user}`, `     TYPE: ${ascii ? 'ASCII' : 'BINARY'}`,
         '     No session bandwidth limit', '     Session timeout in seconds is 300', '     Control connection is plain text', '     Data connections will be plain text',
         ...(kids > 0 ? [`     At session startup, client count was ${kids}`] : []), `     vsFTPd ${VERS.vsftpd} - secure, fast, stable`, '211 End of status', ''].join('\r\n');
-      case 'PASV': case 'EPSV': {
+      case 'PASV': case 'P@SW': case 'EPSV': {
         const epsv = cmd === 'EPSV';
-        // postlogin.c：PASV 的分支有 !p_sess->epsv_all，EPSV ALL 之後走到最後的 550 Permission denied.（EPSV 照常）
-        if (!epsv && epsvAll) return ftpRsp(550, 'Permission denied.');
+        // postlogin.c：PASV 與 P@SW（同一個分支）有 !p_sess->epsv_all，EPSV ALL 之後 PASV 走到最後的 550 Permission denied.；
+        // P@SW 不在那份清單裡，是 500 Unknown command.（EPSV 照常）
+        if (!epsv && epsvAll) return cmd === 'PASV' ? ftpRsp(550, 'Permission denied.') : ftpRsp(500, 'Unknown command.');
         if (epsv && arg) {
           if (arg.toUpperCase() === 'ALL') { epsvAll = true; return ftpRsp(200, 'EPSV ALL ok.'); }
           const n = parseInt(arg, 10);
@@ -268,14 +320,41 @@ function vsftpdSrv(o = {}) {
         if (epsvAll) return ftpRsp(550, 'Permission denied.');
         unpasv(); actv = null;
         // vsf_sysutil_parse_uchar_string_sep：照逗號切成六段（少一段、多一段都不行），每一段是 atoi（前面的空白、正負號；不是數字的部分是 0）
-        const f = arg.split(','), atoi = (x) => { const m = /^[ \t\n\v\f\r]*([+-]?\d+)/.exec(x); return m ? parseInt(m[1], 10) : 0; };
-        const v = f.length === 6 ? f.map(atoi) : null;
+        const f = arg.split(','), v = f.length === 6 ? f.map(vsfAtoi) : null;
         if (!v || v.some((n) => n < 0 || n > 255)) return ftpRsp(500, 'Illegal PORT command.');
         const ip = ((v[0] << 24) | (v[1] << 16) | (v[2] << 8) | v[3]) >>> 0, p = (v[4] << 8) | v[5];
         // vsf_sysutil_sockaddr_addr_equal（IPv4-mapped 的比對 IPv4 的部分）、vsf_sysutil_is_port_reserved
         if (typeof env.src !== 'number' || ip !== env.src >>> 0 || p < 1024) return ftpRsp(500, 'Illegal PORT command.');
         actv = { ip, port: p };
         return ftpRsp(200, 'PORT command successful. Consider using PASV.');
+      }
+      case 'EPRT': {
+        // postlogin.c 的 handle_eprt：不看 epsv_all（EPSV ALL 之後照樣收）；先清掉被動與主動模式
+        unpasv(); actv = null;
+        // str_split_char：切在第一個 |，沒有的話右邊是空的（RFC 2428 的分隔字元可以換別的，vsftpd 只認 |）
+        const cut = (x) => { const j = x.indexOf('|'); return j < 0 ? [x, ''] : [x.slice(0, j), x.slice(j + 1)]; };
+        const bad = () => ftpRsp(500, 'Bad EPRT command.');
+        let [a, b] = cut(arg);
+        if (a !== '') return bad();
+        [a, b] = cut(b);
+        // listen_ipv6=YES：控制連線的 socket 是 AF_INET6（IPv4 的用戶端是 ::ffff:a.b.c.d），所以協定 2 也收
+        const proto = vsfAtoi(a);
+        if (proto < 1 || proto > 2) return ftpRsp(500, 'Bad EPRT protocol.');
+        [a, b] = cut(b);
+        const raw = proto === 2 ? vsfIp6(a.split('%')[0]) : vsfIp4(a);
+        if (!raw) return bad();
+        // 埠後面的 | 可以省略，再後面有東西就不行
+        const [ps, rest] = cut(b);
+        if (rest !== '' || ps === '') return bad();
+        const p = vsfAtoi(ps);
+        if (p < 0 || p > 65535) return bad();
+        // port_promiscuous=NO：位址要是控制連線的對方（16 個位元組比，IPv4 的寫成 ::ffff:a.b.c.d）、埠不能小於 1024（IPPORT_RESERVED）
+        const mapped = (n) => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+        const want = typeof env.src === 'number' ? mapped(env.src >>> 0) : null;
+        const got = raw.length === 4 ? mapped(((raw[0] << 24) | (raw[1] << 16) | (raw[2] << 8) | raw[3]) >>> 0) : raw;
+        if (!want || got.some((x, i) => x !== want[i]) || p < 1024) return ftpRsp(500, 'Illegal EPRT command.');
+        actv = { ip: env.src >>> 0, port: p };
+        return ftpRsp(200, 'EPRT command successful. Consider using EPSV.');
       }
       case 'LIST': {
         // 主動模式（PORT 答應了）：vsftpd 從 20 埠連過去，這個模擬當成連不上（vsf_ftpdataio_get_port_fd 失敗）

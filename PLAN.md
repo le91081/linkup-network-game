@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (m1) vsftpd 的 P@SW 與 EPRT | ⬜ | 做 (k5) 時查到的（vsftpd 3.0 的 postlogin.c）：`P@SW` 是 PASV 的別名（同一個分支，EPSV ALL 之後不在 550 的清單裡，回 `500 Unknown command.`）；EPRT 走 handle_eprt（不看 epsv_all，成功是 `200 EPRT command successful. Consider using EPSV.`）。nmap 的 vsftpd 模型兩個都回 `500 Unknown command.`。照原始碼補上（EPRT 的檢查照 handle_eprt 查證） | 小 |
 | (m2) Postfix 一行太長 | ⬜ | 做 (k6) 時查到的（Postfix 3.8.6 的 smtpd_chat.c 的 smtpd_chat_query_limit）：超過 line_length_limit 的一行不回錯誤、不算次數，前面的部分照一般的指令處理、後面的丟掉（記一筆 warning：request longer than）；遊戲的 Postfix 模型回 `500 5.5.0 Error: line too long`。照原始碼改（smtp_get 的 SKIP 與 limit 的值先查證） | 小 |
 | (m3) curl -v 的 NewSessionTicket | ⬜ | 做 (k14) 時查到的：真的 curl（OpenSSL 3）連 TLS 1.3 的網站，送出要求之後會印伺服器送來的 session ticket（`* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):`，OpenSSL 的伺服器預設送兩張，Wikimedia 也是兩張）；遊戲的 curl -v 不管連哪個網站都沒有這幾行。照伺服器送幾張補上（OpenSSL 3 印的字與時機先查證） | 小 |
 | (m4) Wikipedia 的其他名稱 | ⬜ | 做 (k14) 時查到的：www.wikipedia.org 首頁以外的路徑會轉到 `https://en.wikipedia.org/…`，但遊戲的 DNS 沒有 en.wikipedia.org（真的也是 CNAME 到 dyna.wikimedia.org、同一個位址），`curl -L` 會查不到名稱。加上 en.wikipedia.org 等名稱（CNAME 到 dyna.wikimedia.org）與文章頁的回應（先真的連過去查證） | 小 |
@@ -75,6 +74,7 @@
 | (m24) nmcli 的 D-Bus active path 編號 | ⬜ | 做 (k18) 時查到的：每一次啟用（開機、每一次自動重試、每一次 `nmcli connection up`）NetworkManager 都產生新的 ActiveConnection 物件，編號一直加（`/org/freedesktop/NetworkManager/ActiveConnection/7` 這種）；遊戲一律是 2 加上網卡的順序。照啟用的次數算 | 小 |
 | (m25) journal 的 NetworkManager 欄位 | ⬜ | 做 (k18) 時查到的：logging.backend 是 journal 的時候，NetworkManager 的每一筆紀錄帶 NM_DEVICE、NM_CONNECTION 這些欄位（nmcli 啟用失敗的 Hint 就是叫你 `journalctl -xe NM_CONNECTION=<UUID> + NM_DEVICE=eth0`）；遊戲的 journal 沒有這些欄位，照 Hint 打會是 `-- No entries --`。補上（欄位名稱與哪些訊息帶哪些欄位先查證 nm-logging.c） | 小 |
 | (m26) Wi-Fi 的 `nmcli connection up` | ⬜ | 做 (k18) 時查到的：Wi-Fi 的連線找不到基地台、密碼錯的時候，真的 `nmcli connection up` 會等到失敗，原因是 `The Wi-Fi network could not be found`、`Secrets were required, but not provided` 這些（等多久、確切的字要查證）；遊戲的 Wi-Fi 網卡沒有連上的時候照舊馬上印成功。照真的做（等多久、確切的字先查證） | 小 |
+| vsftpd 的 PORT 最後多一個逗號 | ❓ | 做 (m1) 時讀 ipaddrparse.c 查到的：vsf_sysutil_parse_uchar_string_sep 只要求前五段後面還有東西、第六段後面沒有東西，所以 `PORT 10,0,99,10,4,1,`（最後多一個逗號）真的 vsftpd 收（200）；遊戲照逗號切成六段，多一個逗號就是 `500 Illegal PORT command.`。要不要照原始碼改？ | 小 |
 | (m27) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡
