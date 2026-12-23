@@ -165,7 +165,7 @@ test('dig 的 OPT、AUTHORITY 與 MSG SIZE：Google 512、HiNet 帶 COOKIE，查
   await pick(page, 'hq-pc', '終端機');
   await typeCmd(page, 'clear', 'dig www.example.com');
   let ls = await lines(page);
-  const h = ls.indexOf(';; flags: qr rd ra; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1');
+  const h = ls.indexOf(';; flags: qr rd ra ad; QUERY: 1, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 1');
   expect(h).toBeGreaterThan(0);
   // 標頭後面空一行才是 OPT PSEUDOSECTION，接著不空行就是 QUESTION
   expect(ls[h + 1].trim()).toBe('');
@@ -175,7 +175,7 @@ test('dig 的 OPT、AUTHORITY 與 MSG SIZE：Google 512、HiNet 帶 COOKIE，查
   // 名稱不存在：AUTHORITY 是根的 SOA（「.」）
   await typeCmd(page, 'clear', 'dig nosuch-k15.invalid');
   ls = await lines(page);
-  expect(ls).toContain(';; flags: qr rd ra; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1');
+  expect(ls).toContain(';; flags: qr rd ra ad; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1');
   expect(ls).toContain(';; AUTHORITY SECTION:');
   expect(ls.some((l) => /^\.\t+86400\tIN\tSOA\ta\.root-servers\.net\. nstld\.verisign-grs\.com\. \d{10} 1800 900 604800 86400$/.test(l))).toBe(true);
   // HiNet：udp 1232 加上伺服器的 COOKIE；查不到的網域是那個區域的 SOA，最多快取 3600 秒

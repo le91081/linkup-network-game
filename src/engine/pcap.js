@@ -157,15 +157,15 @@ function udpPayload(f, want) {
 const DNS_TYPE = { A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33, ANY: 255 };
 const lc = (n) => String(n || '').toLowerCase().replace(/\.$/, '');
 /**
- * DNS 的內容：查詢的名稱、種類與回答是 engine/sim/resolve.js 標在訊框上的 f.dns（{ name, qtype, ans, ns, rcode, aa }）；
- * 沒有標的（舊的擷取）照 qname 當成 A 的查詢。識別碼照兩邊的埠號算，查詢與回應一樣；回應的旗標：QR、RD、RA（權威的再加 AA），名稱和問題一樣的用壓縮指標
+ * DNS 的內容：查詢的名稱、種類與回答是 engine/sim/resolve.js 標在訊框上的 f.dns（{ name, qtype, ans, ns, rcode, aa, ra }）；
+ * 沒有標的（舊的擷取）照 qname 當成 A 的查詢。識別碼照兩邊的埠號算，查詢與回應一樣；回應的旗標：QR、RD、RA（不遞迴的伺服器沒有）、AA（權威的），名稱和問題一樣的用壓縮指標
  */
 export function dnsPayload(f) {
   const q = f.dns, name = q ? q.name : f.qname || 'unknown.example', qtype = DNS_TYPE[q ? q.qtype : 'A'] ?? 1;
   const id = ((f.sport ^ f.dport) * 97) & 0xffff, qn = dnsName(name);
   if (!f.reply) return [...u16(id), 0x01, 0x00, ...u16(1), 0, 0, 0, 0, 0, 0, ...qn, ...u16(qtype), 0, 1];
   const ans = (q && q.ans) || [], ns = (q && q.ns) || [];
-  const fl = 0x8180 | (q && q.aa ? 0x0400 : 0) | ((q && q.rcode) || 0);
+  const fl = 0x8100 | (q && q.ra === false ? 0 : 0x0080) | (q && q.aa ? 0x0400 : 0) | ((q && q.rcode) || 0);
   const out = [...u16(id), ...u16(fl), ...u16(1), ...u16(ans.length), ...u16(ns.length), 0, 0, ...qn, ...u16(qtype), 0, 1];
   const nm = (n) => (lc(n) === lc(name) ? [0xc0, 0x0c] : dnsName(n));
   for (const r of [...ans, ...ns]) {

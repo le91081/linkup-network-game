@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 67 階段：第 66 階段查到的 26 項（下面的 (m1) – (m27)；做好 7 項、拿掉 10 項，還剩 10 列） |
+| 正在做 | 第 67 階段：第 66 階段查到的 26 項（下面的 (m1) – (m27)；做好 12 項、拿掉 10 項，還剩 5 列） |
 | 做好的 | 第 1 – 66 階段（第 66 階段是第 65 階段查到的 18 項，最後做的是 `nmcli connection up` 等連好才回來）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做第 67 階段時查到的三項（下面的表，❓）：dig 的輸出選項與好幾個名稱、curl -v 的交握照伺服器的 TLS 版本、NX-OS 的 show ip arp |
+| 等你決定 | 做第 67 階段時查到的五項（下面的表，❓）：dig 的輸出選項與好幾個名稱、curl -v 的交握照伺服器的 TLS 版本、NX-OS 的 show ip arp、不遞迴的 BIND、nslookup / host 指定伺服器 |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -49,11 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (m15) `dig @伺服器 -x` | ⬜ | 做 (k15) 時查到的：`dig -x <IP> @<伺服器>`（指定伺服器的反查）交給 ui/term-dns.js，那裡不認得 `-x`，把 IP 當成名稱查 A，印出 `192.168.1.80.  undefined  IN  A  192.168.1.80` 這種錯的東西；真的 dig 是向那台伺服器查 PTR。照真的做（向那台伺服器查 PTR） | 小 |
-| (m16) dig 的兩個警告 | ⬜ | 做 (k15) 時讀 dig.c 查到的：名稱是 `.local` 的話 dig 在標頭先印 `;; WARNING: .local is reserved for Multicast DNS` 與 `;; You are currently testing what happens when an mDNS query is leaked to DNS`；問的伺服器不遞迴（flags 有 rd 沒有 ra，例如關卡裡只當權威的 BIND）印 `;; WARNING: recursion requested but not available`。遊戲都沒有印。照 dig.c 補上 | 小 |
-| (m17) 沒有區域名稱的 DNS 伺服器 | ⬜ | 做 (k15) 時查到的：13 台 DNS 伺服器裡有 9 台（l69、l71、l74、l93、l120、l132、l148、l176、l178）的記錄沒有設區域名稱（dnsZone.origin），它們查得到的回答有 aa，查不到的 NXDOMAIN 卻沒有 aa、AUTHORITY 也沒有 SOA（真的 BIND 每一筆記錄都在某個 zone 裡，自己的區域查不到一定是 aa 加上那個區域的 SOA）。照記錄推出區域（名稱的最後兩段，例如 corp.local；PTR 是 /24 的反查區域），查不到的時候照那個區域回 aa 與 SOA | 小 |
-| (m18) 一般 dig 的 NODATA 與 SERVFAIL | ⬜ | 做 (k15) 時在瀏覽器看到的：一般的 `dig <名稱>`（ui/terminal.js，問 resolv.conf 的伺服器）名稱存在但沒有那一種記錄（例如 l71 的 `dig www.corp.local aaaa`）印 `status: NXDOMAIN`，真的是 `NOERROR`、ANSWER 0（名稱是 CNAME 的話 ANSWER 是那一筆 CNAME），AUTHORITY 是區域的 SOA；伺服器回 SERVFAIL（例如 l212 簽章過期）印 `communications error to 8.8.8.8#53: timed out` 與 `no servers could be reached`，真的 dig 預設 +nofail，印 `status: SERVFAIL` 的回答（有 EDE 就帶著）。`dig @伺服器` 那一條已經是對的。照真的改 | 小 |
-| (m19) dig 的 ad 旗標 | ⬜ | 做 (k15) 時量到的：dig 9.18 的查詢預設設 AD，Google、Cloudflare 對有簽章、驗證過的回答回 `ad`（例如 example.com：`flags: qr rd ra ad`），HiNet 不驗證不回；遊戲一般的 `dig <名稱>` 從來不印 ad（只有 `dig @伺服器 +dnssec` 那一條有）。照 resolver 與區域有沒有簽章補上 | 小 |
 | (m22) 沒連上的 Wi-Fi 網卡 | ⬜ | 做 (k16) 時在瀏覽器看到的：筆電的 wlan0 沒有連上任何基地台時，遊戲的 `nmcli device` 印 `unavailable`；真的 NetworkManager 是 `disconnected`（30），只有關掉無線電（`nmcli radio wifi off`、rfkill）才是 `unavailable`。照真的改 | 小 |
 | (m23) 只剩數字的主機名稱 | ⬜ | 做 (k16) 時在瀏覽器看到的：主機名稱是從設備的中文名字去掉非英數字得來的，12 台（l15 的訪客手機、l86 的 1201 / 1202 號房、l196 的備份伺服器、l219 的工程師 1 – 6）只剩下數字，提示字元變成 `user@1:~$`。改用設備的代號（bak1、eng1 這些） | 小 |
 | (m25) journal 的 NetworkManager 欄位 | ⬜ | 做 (k18) 時查到的：logging.backend 是 journal 的時候，NetworkManager 的每一筆紀錄帶 NM_DEVICE、NM_CONNECTION 這些欄位（nmcli 啟用失敗的 Hint 就是叫你 `journalctl -xe NM_CONNECTION=<UUID> + NM_DEVICE=eth0`）；遊戲的 journal 沒有這些欄位，照 Hint 打會是 `-- No entries --`。補上（欄位名稱與哪些訊息帶哪些欄位先查證 nm-logging.c） | 小 |
@@ -61,6 +56,8 @@
 | dig 的輸出選項與好幾個名稱 | ❓ | 做 (m4) 時在瀏覽器上查到的：遊戲的 dig 只認得 `+short`，`+noall +answer`、`+nocmd`、`+nostats`、`+noquestion` 這些照樣印全部；`dig a.com b.com` 只查第一個（加 `+short` 也一樣）。真的 dig 9.18：`+noall +answer` 只印答案那幾行；一次好幾個名稱每一個都查（各自一段輸出，細節做的時候照 dig.c 查證）。建議：照 BIND 9.18 的 dig.c 做常用的輸出選項（+[no]all、+[no]answer、+[no]question、+[no]authority、+[no]additional、+[no]comments、+[no]cmd、+[no]stats）與好幾個名稱 | 中等 |
 | curl -v 的交握照伺服器的 TLS 版本 | ❓ | 做 (m5) 時查到的：遊戲的 curl -v 一律印 TLS 1.3 的交握（`TLSv1.3 (IN), TLS handshake, Server hello`… 與 `SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519`，Wikipedia 是 TLS_AES_128_GCM_SHA256），連只有 TLS 1.0 – 1.2 的伺服器也是（RouterOS 的 www-ssl、2960-CX 的 IOS 網頁）；(m3) 的 NewSessionTicket 也跟著印在 TLS 1.3 的位置。docs/limits.md 也寫了「curl 的交握沒有 TLS 版本與加密套件的協商」；nmap 那邊已經照每家程式挑版本、加密套件、群組（nmap-srv.js 的 TLS_PROGS）。建議：curl 的交握也用同一份設定挑，TLS 1.2 照 OpenSSL 的訊息順序印（ServerKeyExchange、ServerHelloDone、ClientKeyExchange…，票在交握中間），細節做的時候用真的 curl 8.5.0 查證 | 中等 |
 | NX-OS 的 show ip arp | ❓ | 做 (m7) 時查到的：遊戲的 Nexus 用 IOS 的格式；真的 NX-OS（ntc-templates 收的）開頭是 Flags 的說明、`IP ARP Table for context default`、`Total number of entries: 22`，欄位是 `Address         Age       MAC Address     Interface`，Age 寫成 `00:00:57`，而且只列學到的，不列自己的位址。EVPN 與資料中心的關卡會用到這個指令。建議：照實機改 | 小 |
+| 不遞迴的 BIND | ❓ | 做 (m16) 時查到的：關卡裡沒有開轉送的內部 DNS（l69、l71、l74、l93、l148、l176）：問它自己區域以外的名稱（例如 `dig www.example.com`），真的 BIND 不替人遞迴就回 `REFUSED`（ping 是 Temporary failure in name resolution），遊戲是 NXDOMAIN（Name or service not known）；真的 nslookup 每次查詢還會先印一行 `;; Got recursion not available from 10.0.2.53`（nslookup.c 的 check_ra）。會影響玩家在這些關卡看到的錯誤訊息。建議：兩個都照真的做 | 小 |
+| nslookup / host 指定伺服器 | ❓ | 做 (m15) 時查到的：`nslookup www.example.com 8.8.8.8`、`host www.example.com 8.8.8.8`（最後面寫要問哪一台）遊戲會忽略後面的伺服器，還是問 resolv.conf 的那一台，印出來的 Server 也是它。這是排除 DNS 問題很常用的寫法。建議：照真的問指定的那一台（host 前面多印 Using domain server: 那幾行） | 小 |
 | (m27) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history；history 記下拿掉的 10 項）、完整的測試、commit | 中等 |
 
 ### 關卡

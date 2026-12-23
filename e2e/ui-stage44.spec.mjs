@@ -30,7 +30,7 @@ test('11-18：NS2 還在回舊的位址；serial +1、allow-transfer、notify（
   await pick(page, 'adm', '終端機');
   await typeCmd(page, 'dig @198.51.100.53 corp.example soa', 'dig @198.51.100.53 www.corp.example');
   await expect(out(page)).toContainText('2026112801 3600 600 1209600 300');
-  await expect(out(page)).toContainText('www.corp.example.\t\t300\tIN\tA\t203.0.113.51');
+  await expect(out(page)).toContainText('www.corp.example.\t300\tIN\tA\t203.0.113.51');
   // NS1 的 DNS 分頁：serial +1、allow-transfer、notify
   await pick(page, 'ns1', 'DNS');
   const soa = page.locator('#panel .card', { hasText: 'SOA 與區域轉送' });

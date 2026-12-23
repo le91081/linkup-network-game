@@ -21368,13 +21368,13 @@ console.log('\ndig 的 OPT、AUTHORITY 與 MSG SIZE（第 66 階段 (k15)：engi
   // ── dig 印出來的樣子 ──
   const o1 = sh(s211, 'adm', 'dig @198.51.100.53 nosuch.corp.example');
   const at = (re) => o1.findIndex((l) => re.test(l));
-  ok(o1[at(/^;; flags:/)] === ';; flags: qr aa rd; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1' && o1[at(/^;; flags:/) + 1] === '' && o1[at(/^;; OPT PSEUDOSECTION:$/) + 1] === '; EDNS: version: 0, flags:; udp: 1232'
+  ok(o1[at(/^;; flags:/)] === ';; flags: qr aa rd; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1' && o1[at(/^;; flags:/) + 1] === ';; WARNING: recursion requested but not available' && o1[at(/^;; flags:/) + 2] === '' && o1[at(/^;; OPT PSEUDOSECTION:$/) + 1] === '; EDNS: version: 0, flags:; udp: 1232'
     && /^; COOKIE: [0-9a-f]{16}01000000[0-9a-f]{8}[0-9a-f]{16} \(good\)$/.test(o1[at(/^; COOKIE/)]) && o1[at(/^; COOKIE/) + 1] === ';; QUESTION SECTION:'
     && o1[at(/^;; AUTHORITY SECTION:$/) + 1] === 'corp.example.\t\t300\tIN\tSOA\tns1.corp.example. hostmaster.corp.example. 2026120201 3600 600 604800 300'
     && o1[at(/^;; WHEN:/)] === ';; WHEN: Mon Jan 05 09:00:00 CST 2026' && o1[at(/^;; MSG SIZE/)] === ';; MSG SIZE  rcvd: 127' && o1[at(/^;; MSG SIZE/) + 1] === '',
   'dig 9.18：標頭後空一行印 OPT PSEUDOSECTION（EDNS、COOKIE 的用戶端 8 + 伺服器 16 個位元組、(good)），不空行就接 QUESTION；AUTHORITY 的 SOA；WHEN 是 %d（Jan 05）；最後 MSG SIZE 再空一行');
   const o2 = sh(s20, 'hq-pc', 'dig @8.8.8.8 nosuch.invalid'), o3 = sh(s20, 'hq-pc', 'dig @1.1.1.1 example.com soa'), o4 = sh(s20, 'hq-pc', 'dig @8.8.8.8 www.example.com soa');
-  ok(o2.includes('.\t\t86400\tIN\tSOA\ta.root-servers.net. nstld.verisign-grs.com. 2026010301 1800 900 604800 86400') && !o2.some((l) => /COOKIE/.test(l)) && o2.includes('; EDNS: version: 0, flags:; udp: 512')
+  ok(o2.includes('.\t\t\t86400\tIN\tSOA\ta.root-servers.net. nstld.verisign-grs.com. 2026010301 1800 900 604800 86400') && !o2.some((l) => /COOKIE/.test(l)) && o2.includes('; EDNS: version: 0, flags:; udp: 512')
     && o3.some((l) => /status: NOERROR/.test(l)) && o3.includes('example.com.\t\t1800\tIN\tSOA\telliott.ns.cloudflare.com. dns.cloudflare.com. 2422151317 10000 2400 604800 1800')
     && o4.some((l) => /status: NOERROR/.test(l)) && o4.some((l) => /ANSWER: 0, AUTHORITY: 1/.test(l)),
   '根的 SOA 印成「.」、Google 沒有 COOKIE；dig soa 問公共 DNS：量過的區域回它的 SOA（原本是 NXDOMAIN），名稱存在但不是區域是 NODATA');
@@ -21596,6 +21596,68 @@ console.log('\nNX-OS 的 show version（第 67 階段 (m8)：engine/files.js 的
     'reload 之後：Last reset 是那一刻的時間，原因是 CLI 的 reload');
   const gx = makeDevice('n9332d', 'x'); ensureFlash(gx);
   ok(/Host NXOS: version 10\.3\(4a\)\n[\s\S]*NXOS boot mode: LXC\n[\s\S]*D-1633N @ 2\.50GHz with 32812668 kB/.test(nxosVersion(gx, { chassis: 'C9332D-GX2B', name: 'x', up: 60, last: null }).join('\n')), '9332D-GX2B：開機模式是 LXC，多 Host NXOS 與 NXOS boot mode 兩行');
+}
+console.log('\ndig、nslookup、host（第 67 階段 (m15) – (m19)：ui/term-dns.js、ui/dig-out.js、engine/dns.js 的 zonesOf、engine/sim/resolve.js）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const D = await import('../src/engine/dns.js');
+  const { dnsPayload } = await import('../src/engine/pcap.js');
+  const { dnsxCmd } = await import('../src/ui/term-dns.js');
+  const { gaiText } = await import('../src/ui/term-addrs.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id, solve = true) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); if (solve) L.solve(s); settle(s); return s; };
+  const sh = (s, dev, line) => { const out = []; const [c, ...args] = line.split(/\s+/); dnsxCmd({ state: s, showTrace() {} }, s.devices[dev], c, args, false, line, (l) => out.push(l), () => settle(s)); return out; };
+  const flags = (o) => o.find((l) => l.startsWith(';; flags:')), st = (o) => (o.join('\n').match(/status: (\w+)/) || [])[1];
+  const s71 = lv('l71'), s178 = lv('l178'), s20 = lv('l20'), s212 = lv('l212', false), s211 = lv('l211');
+  // ── (m15) 反查 ──
+  const x1 = sh(s71, 'pc-a', 'dig @10.0.2.53 -x 10.0.2.20'), x2 = sh(s178, 'pc-1', 'dig -x 192.168.1.80 @192.168.1.53');
+  ok(x1.includes(';20.2.0.10.in-addr.arpa.\t\tIN\tPTR') && x1.includes('20.2.0.10.in-addr.arpa.\t3600\tIN\tPTR\tweb.corp.local.') && st(x2) === 'NXDOMAIN' && x2.includes(';80.1.168.192.in-addr.arpa.\tIN\tPTR') && ![...x1, ...x2].some((l) => /undefined|IN\tA\t/.test(l)),
+    'dig @伺服器 -x：向那台伺服器查 PTR（-x 在前在後都可以），不會把 IP 當成名稱');
+  const lit = sh(s20, 'hq-pc', 'dig 192.168.1.80');
+  ok(st(lit) === 'NXDOMAIN' && lit.includes(';192.168.1.80.\t\t\tIN\tA') && /dig -x 192\.168\.1\.80/.test(lit.at(-1)), 'dig 192.168.1.80（忘了 -x）：查的是叫做 192.168.1.80 的名稱，NXDOMAIN；提示用 -x');
+  ok(sh(s71, 'pc-a', 'dig @10.0.2.53 corp.local mx').includes('corp.local.\t\t3600\tIN\tMX\t10 mail.corp.local.') && /支援的查詢類型/.test(sh(s71, 'pc-a', 'dig @10.0.2.53 corp.local txt')[0]), 'dig @伺服器 mx 是 MX（原本查成 A）；沒有做的類型說明，不會亂查');
+  // ── (m16) 兩個警告 ──
+  const w1 = sh(s71, 'pc-a', 'dig www.corp.local'), g = w1.indexOf(';; Got answer:'), f = w1.findIndex((l) => l.startsWith(';; flags:'));
+  ok(w1[g + 1] === ';; WARNING: .local is reserved for Multicast DNS' && w1[g + 2] === ';; You are currently testing what happens when an mDNS query is leaked to DNS' && w1[g + 3].startsWith(';; ->>HEADER<<-')
+    && w1[f] === ';; flags: qr aa rd; QUERY: 1, ANSWER: 2, AUTHORITY: 0, ADDITIONAL: 1' && w1[f + 1] === ';; WARNING: recursion requested but not available' && w1[f + 2] === '',
+  '.local 的兩行在 HEADER 前面；不遞迴的伺服器沒有 ra，flags 後面印 recursion requested but not available');
+  const w2 = sh(s178, 'pc-1', 'dig intranet.corp.local'), w3 = sh(s20, 'hq-pc', 'dig www.example.com');
+  ok(/flags: qr aa rd ra;/.test(flags(w2)) && !w2.some((l) => /recursion requested/.test(l)) && w2.some((l) => /Multicast DNS/.test(l)) && !w3.some((l) => /WARNING/.test(l)), '開了轉送的 BIND 有 ra、沒有遞迴的警告；公共 DNS 兩個警告都沒有');
+  const by = dnsPayload({ dns: sim.resolveName(s71, 'pc-a', 'www.corp.local', 0, { nocache: true }).wire, reply: true, sport: 40000, dport: 53 });
+  ok((by[2] & 4) && !(by[3] & 0x80), '線路上的回答也沒有 RA（tcpdump 印 *-）');
+  // ── (m17) 沒有設區域名稱的伺服器 ──
+  const z = (id, dev) => D.zonesOf(lv(id).devices[dev]).join();
+  ok(z('l71', 'dns') === 'corp.local,2.0.10.in-addr.arpa' && z('l132', 'dns') === 'example.org,corp.local' && z('l120', 'dns') === 'corp.example' && z('l211', 'ns1') === 'corp.example'
+    && D.zonesOf({ dnsZone: { records: [{ name: 'mail.corp.com.tw', type: 'A', value: '1.1.1.1' }, { name: 'x.corp.com.tw', type: 'A', value: '1.1.1.2' }] } }).join() === 'corp.com.tw',
+  '區域照記錄推：最後兩段、corp.com.tw 是三段、反查是 /24；設了 origin 的照設定');
+  const n1 = sh(s71, 'pc-a', 'dig nope.corp.local'), soa = sh(s71, 'pc-a', 'dig corp.local soa');
+  ok(st(n1) === 'NXDOMAIN' && /qr aa rd;/.test(flags(n1)) && n1.includes('corp.local.\t\t300\tIN\tSOA\tns1.corp.local. hostmaster.corp.local. 1 3600 600 604800 300') && soa.includes('corp.local.\t\t3600\tIN\tSOA\tns1.corp.local. hostmaster.corp.local. 1 3600 600 604800 300'),
+    '自己區域裡查不到：aa 加上那個區域的 SOA；dig soa 也認得');
+  const own = sim.resolveName(s178, 'pc-1', 'nope.corp.local', 0, { nocache: true });
+  ok(own.negAa && !own.log.some((l) => /轉送給上游/.test(l.text)) && sim.resolveName(s178, 'pc-1', 'www.example.com', 0, { nocache: true }).ok, '轉送器：自己區域裡的名稱不會轉送給上游，別的名稱照樣轉送');
+  // ── (m18) NODATA 與 SERVFAIL ──
+  const d1 = sh(s71, 'pc-a', 'dig www.corp.local aaaa'), d2 = sh(s71, 'pc-a', 'dig corp.local');
+  ok(st(d1) === 'NOERROR' && /ANSWER: 1, AUTHORITY: 1/.test(flags(d1)) && d1.includes('www.corp.local.\t\t300\tIN\tCNAME\tweb.corp.local.') && st(d2) === 'NOERROR' && /ANSWER: 0, AUTHORITY: 1/.test(flags(d2)) && !d2.includes(';; ANSWER SECTION:'),
+    'NODATA：NOERROR、Authority 是 SOA；名稱是別名的話 ANSWER 是那筆 CNAME；A 也一樣（corp.local 只有 MX）');
+  const e1 = sh(s212, 'cg', 'dig www.corp.example'), e2 = sh(s212, 'cg', 'dig www.corp.example +cd');
+  ok(st(e1) === 'SERVFAIL' && e1.includes('; EDE: 7 (Signature Expired)') && !e1.some((l) => /communications error|no servers/.test(l)) && st(e2) === 'NOERROR' && / cd;/.test(flags(e2)), 'SERVFAIL 是伺服器的回答（帶 EDE），不是逾時；+cd 拿得到');
+  ok(st(sh(s211, 'adm', 'dig corp.example mx')) === 'NOERROR' && sh(s211, 'adm', 'dig corp.example mx').some((l) => /IN\tMX\t10 mail\.corp\.example\.$/.test(l)), '公共 DNS 查委派出去的區域的 MX：去問權威伺服器');
+  const ns = sh(s71, 'pc-a', 'nslookup corp.local'), ns2 = sh(s20, 'hq-pc', 'nslookup -type=mx www.example.com'), ns3 = sh(s212, 'cg', 'nslookup www.corp.example');
+  ok(ns.includes("*** Can't find corp.local: No answer") && ns2.includes('Non-authoritative answer:') && ns2.includes("*** Can't find www.example.com: No answer") && ns2.includes('Authoritative answers can be found from:') && ns2.includes('\torigin = elliott.ns.cloudflare.com')
+    && ns3[0] === ';; Got SERVFAIL reply from 8.8.8.8' && ns3.includes("** server can't find www.corp.example: SERVFAIL"), 'nslookup：No answer、Authoritative answers can be found from、Got SERVFAIL reply');
+  ok(sh(s71, 'pc-a', 'nslookup www.corp.local').join('|') === 'Server:\t\t10.0.2.53|Address:\t10.0.2.53#53||www.corp.local\tcanonical name = web.corp.local.|Name:\tweb.corp.local|Address: 10.0.2.20' && sh(s71, 'pc-a', 'nslookup nope.corp.local').includes("** server can't find nope.corp.local: NXDOMAIN"), 'nslookup 一般的樣子不變');
+  ok(sh(s71, 'pc-a', 'host corp.local').join() === 'corp.local mail is handled by 10 mail.corp.local.' && sh(s71, 'pc-a', 'host -t mx www.corp.local')[1] === 'www.corp.local has no MX record' && sh(s212, 'cg', 'host www.corp.example')[0] === 'Host www.corp.example not found: 2(SERVFAIL)' && sh(s71, 'pc-a', 'host nope.corp.local')[0] === 'Host nope.corp.local not found: 3(NXDOMAIN)',
+    'host：預設也問 MX；has no MX record；2(SERVFAIL)、3(NXDOMAIN)');
+  const ga = sim.resolveAll(s71, 'pc-a', 'corp.local'), gb = sim.resolveAll(s71, 'pc-a', 'nope.corp.local');
+  ok(gaiText(ga) === 'No address associated with hostname' && gaiText(gb) === 'Name or service not known', 'getaddrinfo（ping、curl）：名稱存在、沒有位址是 No address associated with hostname');
+  // ── (m19) ad ──
+  const ad = (line, s = s20, dev = 'hq-pc') => / ad;/.test(flags(sh(s, dev, line)));
+  ok(ad('dig example.com') && ad('dig @1.1.1.1 www.example.com') && !ad('dig @168.95.1.1 www.example.com') && !ad('dig www.example.com +cd') && !ad('dig www.wikipedia.org') && ad('dig nosuch.invalid') && !ad('dig nosuch-m19.com') && ad('dig nosuch-m19.dev')
+    && ad('dig -x 9.9.9.9') && !ad('dig -x 8.8.8.8') && !ad('dig -x 192.168.1.1') && ad('dig example.com soa') && !ad('dig google.com soa'),
+  'ad：Google 與 Cloudflare 對有簽章的區域（example.com、根、dev）才有；HiNet、+cd、com 的 NXDOMAIN（opt-out）、沒有簽章的 wikipedia.org 沒有');
+  const s04 = lv('l04');
+  ok(!ad('dig www.example.com', s04, 'pc-1') && ad('dig www.example.com', s178, 'pc-1') && !ad('dig intranet.corp.local', s178, 'pc-1') && ad('dig www.corp.example', s211, 'adm') === !!sim.resolveName(s211, 'adm', 'www.corp.example', 0, { nocache: true }).ad,
+    '家用路由器的 dnsmasq 把 ad 清掉；BIND 轉送器自己驗證，有 ad；權威的回答沒有');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

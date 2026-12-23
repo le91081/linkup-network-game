@@ -186,6 +186,19 @@ export function dnsMsgSize(q, opt = null, extra = []) {
   return len;
 }
 
+// ── 有沒有簽章（回答的 ad 旗標）：2026-12-23 問 Google 與 Cloudflare 量的，兩家一樣 ──
+const SIGNED = ['example.com', 'example.org', 'dns.google', 'cloudflare-dns.com', 'one.one.one.one'];
+// 沒有簽章的區域；其他量過的區域自己的 SOA 都驗證得過
+const UNSIGNED = ['google.com', 'wikipedia.org', 'wikimedia.org', 'amazonaws.com', 'terraform.io', '64.100.in-addr.arpa'];
+// NXDOMAIN 也驗證得過的區域；com、tw 這些 TLD 用 NSEC3 opt-out，沒有委派的名稱驗證不了
+const SIGNED_NEG = [...SIGNED, '', 'arpa', 'in-addr.arpa', 'gov', 'google', 'dev', 'app', 'edu.tw', '192.in-addr.arpa', '198.in-addr.arpa', '203.in-addr.arpa'];
+/** 這個名稱的記錄有沒有簽章（反查只有 Quad9 的 9.9.9.9 與 IANA 的 224.0.0.x 有） */
+export const signedName = (n) => { const q = String(n).toLowerCase().replace(/\.$/, ''); return SIGNED.some((z) => q === z || q.endsWith('.' + z)) || /^(9\.9\.9\.9|\d+\.0\.0\.224)\.in-addr\.arpa$/.test(q); };
+/** 否定回答（AUTHORITY 是這個區域的 SOA）驗不驗證得過；沒有 SOA 的（私有位址的反查）不行 */
+export const signedNeg = (rec) => !!rec && SIGNED_NEG.includes(rec.name);
+/** 區域自己的 SOA 有沒有簽章 */
+export const signedSoa = (zone) => REAL_ZONES[zone] != null && !UNSIGNED.includes(zone);
+
 /** 量過的區域自己的 SOA（dig soa 問公共 DNS 的回答）：TTL 是區域裡的 SOA 的 TTL；沒有這個區域是 null */
 export function realSoa(zone, ms) {
   const k = String(zone).toLowerCase().replace(/\.$/, ''), z = REAL_ZONES[k];

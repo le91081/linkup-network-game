@@ -1,4 +1,4 @@
-// dig 9.18 共用的輸出（ui/terminal.js 的 dig 與 ui/term-dns.js 的 dig @伺服器 / +dnssec / soa）：
+// dig 9.18 的輸出（ui/term-dns.js 用）：記錄的欄位、
 // OPT PSEUDOSECTION（message.c 的 dns_message_pseudosectiontotext）、AUTHORITY SECTION、最後的統計（dig.c 的 received）
 import { cookieHex, dnsMsgSize } from '../engine/dnsneg.js';
 import { deviceTime, SIM_EPOCH } from '../engine/ops.js';
@@ -23,15 +23,32 @@ export function printOpt(print, o) {
 }
 /** 根是「.」，其他名稱後面加點 */
 const fq = (n) => (n === '' || n === '.' ? '.' : String(n).replace(/\.$/, '') + '.');
+/** masterdump.c 的 indent()：從第 from 欄補到第 to 欄，先用 Tab（8 欄）再用空格；已經超過的話至少空一格 */
+function indent(from, to) {
+  to = Math.max(to, from + 1);
+  const n = Math.floor(to / 8) - Math.floor(from / 8);
+  return n > 0 ? '\t'.repeat(n) + ' '.repeat(to % 8) : ' '.repeat(to - from);
+}
+/** 照欄位排好的一行：[[文字, 從第幾欄開始]…]（dig.c 的 dns_master_stylecreate：TTL 24、類別 32、類型 40、資料 48） */
+function columns(cells) {
+  let s = '', col = 0;
+  for (const [t, at] of cells) { if (at) { s += indent(col, at); col = Math.max(at, col + 1); } s += t; col += String(t).length; }
+  return s;
+}
+export const rrLine = (name, ttl, type, data) => columns([[fq(name), 0], [ttl, 24], ['IN', 32], [type, 40], [data, 48]]);
+/** QUESTION SECTION 的那一行（前面的分號不算在欄位裡） */
+export const questionLine = (name, type) => ';' + columns([[fq(name), 0], ['IN', 32], [type, 40]]);
+const soaText = (v) => `${fq(v.mname)} ${fq(v.rname)} ${v.serial} ${v.refresh} ${v.retry} ${v.expire} ${v.minimum}`;
+/** 線路上的一筆記錄（engine/sim/resolve.js 的 q.ans、q.ns）的資料欄 */
+export const rdText = (x) => (x.type === 'SOA' ? soaText(x.value) : x.type === 'MX' ? `${x.pref ?? 10} ${fq(x.value)}` : ['CNAME', 'PTR', 'NS'].includes(x.type) ? fq(x.value) : String(x.value));
+/** .local 是 mDNS 用的網域：dig 在標頭前面提醒（dig.c 的 isdotlocal） */
+export const isDotLocal = (name) => /(^|\.)local\.?$/i.test(name);
 /** AUTHORITY SECTION：查不到的時候的 SOA（q.ns） */
-export function printAuthority(print, ns, tabs = '\t') {
+export function printAuthority(print, ns) {
   if (!ns || !ns.length) return;
   print('');
   print(';; AUTHORITY SECTION:', 'dim');
-  for (const r of ns) {
-    const v = r.value;
-    print(`${fq(r.name)}${tabs}${r.ttl}\tIN\tSOA\t${fq(v.mname)} ${fq(v.rname)} ${v.serial} ${v.refresh} ${v.retry} ${v.expire} ${v.minimum}`, 'pre');
-  }
+  for (const r of ns) print(rrLine(r.name, r.ttl, r.type, rdText(r)), 'pre');
 }
 /** ;; WHEN:（strftime 的 %a %b %d %H:%M:%S %Z %Y：日期是兩位數，Jan 05） */
 export const digWhen = (st, dev) => { const t = deviceTime(st, dev); return strftime('%a %b %d %H:%M:%S %Z %Y', t.ms, t.tz); };

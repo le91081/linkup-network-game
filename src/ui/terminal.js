@@ -75,7 +75,6 @@ import { RDMA_CMDS, RDMA_HELP, envCmd, ipmiCmd, isEcnSysfs, isEnvLine, ncclEnv, 
 import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
 import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
 import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js';
-import { digOpt, printOpt, printAuthority, printStats, digSize } from './dig-out.js';
 import { IW_HELP, iwCmd } from './term-iw.js';
 import { PATH_CMDS, PATH_HELP, pathCmd } from './term-path.js';
 import { XFER_CMDS, XFER_HELP, xferTools } from './term-xfer.js';
@@ -1613,7 +1612,7 @@ export function buildTerminal(ctx, body) {
     // util-linux 2.39.3 的 dmesg（ui/term-dmesg.js）：這次開機核心寫的訊息；-H 交給 less、-w 一直等新的
     else if (c === 'dmesg' || c === '/usr/bin/dmesg' || c === '/bin/dmesg') { if ((await dmesgCmd(sudo, line, envOf(bashOf(), pwd(), cmdEnv))) === 'aborted') return stop(); }
     else if (isKernLine(c, args)) kernCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
-    else if (isDnsxLine(c, args)) dnsxCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
+    else if (isDnsxLine(c)) dnsxCmd(app, dev, c, args, sudo, line, print, () => ctx.commit(true));
     else if (c === 'ethtool') ethtool(args, sudo);
     else if (c === 'tcpdump') tcpdumpCmd(sudo, line, envOf(bashOf(), pwd(), cmdEnv), (pipeOf(app, dev.id) || {}).capturing);
     else if (c === 'resolvectl' || c === 'systemd-resolve') resolvectl(args, line);
@@ -1705,8 +1704,6 @@ export function buildTerminal(ctx, body) {
       pathCmd(app, dev, c, args, line, print, { host: HOST, cols: cols() });
     } else if (c === 'ping' || c === 'ping6') {
       pingCmd(c, args, line, sudo);
-    } else if (c === 'nslookup' || c === 'dig' || c === 'host') {
-      dnsTool(c, args, line);
     } else if (c === 'docker' && dev.docker) {
       dockerCmd(app, dev, args, print, () => ctx.commit(false));
     } else if (c === 'curl' && curlOpts(args).rest.some((x) => /^ftp:\/\//i.test(x))) {
@@ -2843,7 +2840,7 @@ export function buildTerminal(ctx, body) {
         const r = dnsQuery(st(), dev.id, ptrName(ip >>> 0), 'PTR', 0, server);
         const ms = r.hops && r.hops.length ? rttSamples(st(), r, 1)[0] : 1;
         if (r.ok) return { name: r.records[0] ? String(r.records[0].value).replace(/\.$/, '') : null, rcode: 0, q: r.q, ms };
-        if (r.server) return { name: null, rcode: r.servfail ? 2 : 3, q: r.q, ms };
+        if (r.server) return { name: null, rcode: r.servfail ? 2 : r.nodata ? 0 : 3, q: r.q, ms };
         return r.connRefused ? { refused: true, ms } : { fail: 'dead' };
       },
       // --system-dns：getnameinfo（和其他指令的 -r 一樣，經過 127.0.0.53）；問不到的話 glibc 等 5 秒、再試一次，一共 10 秒
@@ -3232,7 +3229,7 @@ export function buildTerminal(ctx, body) {
       if (!name) { print('用法：resolvectl query <網域>', 'warn'); return; }
       const r = resolveName(st(), dev.id, name);
       app.showTrace(`${dev.name}> ${line}`, r.log, r.hops, r);
-      if (!r.ok) { print(`${name}: resolve call failed: ${/NXDOMAIN|找不到/.test(r.reason || '') ? `'${name}' not found` : 'All attempts to contact name servers or networks failed'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+      if (!r.ok) { print(`${name}: resolve call failed: ${r.nodata ? `Name '${name}' does not have any RR of the requested type` : /NXDOMAIN|找不到/.test(r.reason || '') ? `'${name}' not found` : 'All attempts to contact name servers or networks failed'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
       const i0 = dev.ifaces.find((i) => i.rt && i.rt.link && i.rt.ip != null) || dev.ifaces[0];
       print(`${name}: ${fmtIp(r.ip)}${' '.repeat(Math.max(1, 32 - name.length - fmtIp(r.ip).length))}-- link: ${i0 ? i0.id : 'eth0'}`, 'ok');
       print('');
@@ -3726,102 +3723,6 @@ export function buildTerminal(ctx, body) {
       pre('search .'),
       ...(dns.length ? [] : [{ t: '  ↳ 沒有 nameserver：這台沒有設定 DNS 伺服器', c: 'hint' }]),
     ];
-  }
-
-  /**
-   * nslookup、dig、host：它們自己就是 DNS 用戶端，直接問 /etc/resolv.conf 裡的伺服器，不看、也不寫本機（systemd-resolved）的快取。
-   * ping、curl 這些程式才會用快取（resolvectl show-cache）
-   */
-  function dnsTool(c, args, line) {
-    let type = '', target = '', short = false;
-    if (c === 'nslookup') {
-      const tm = (args.find((a) => /^-(type|q|query|querytype)=/i.test(a)) || '').split('=')[1];
-      target = args.find((a) => !a.startsWith('-')) || '';
-      type = (tm || '').toUpperCase() || (parseIp(target) != null ? 'PTR' : 'A');
-    } else if (c === 'dig') {
-      const rest = args.filter((a) => !a.startsWith('@'));
-      short = rest.includes('+short');
-      const x = rest.indexOf('-x'), ti = rest.indexOf('-t');
-      const words = rest.filter((a, k) => !/^[+-]/.test(a) && k !== x + 1 - (x < 0 ? 1 : 0) && (ti < 0 || k !== ti + 1));
-      const ty = ti >= 0 ? rest[ti + 1] : words.find((w) => /^(a|aaaa|mx|ptr|ns|txt|cname|soa|any)$/i.test(w));
-      if (x >= 0) { type = 'PTR'; target = rest[x + 1] || ''; } else { type = (ty || 'A').toUpperCase(); target = words.find((w) => w !== ty) || ''; }
-    } else {
-      const ti = args.indexOf('-t');
-      target = args.find((a, k) => !a.startsWith('-') && (ti < 0 || k !== ti + 1)) || '';
-      type = ti >= 0 ? (args[ti + 1] || '').toUpperCase() : parseIp(target) != null ? 'PTR' : 'A';
-    }
-    if (!target) { print({ nslookup: '用法：nslookup <網域>、nslookup -type=mx <網域>、nslookup <IP>', dig: '用法：dig <網域> [a|aaaa|mx]、dig +short <網域>、dig -x <IP>', host: '用法：host <網域>、host -t mx <網域>、host <IP>' }[c], 'warn'); return; }
-    if (!['A', 'AAAA', 'MX', 'PTR'].includes(type) || (type === 'PTR' && parseIp(target) == null)) { print('這個模擬支援的查詢類型：A（預設）、AAAA、MX，以及用 IP 反查 (PTR)', 'warn'); return; }
-    // 查詢
-    let r, recs = [], qname = target, q6 = null;
-    if (type === 'A' || type === 'AAAA') {
-      r = resolveName(st(), dev.id, target, 0, { nocache: true, ...(type === 'AAAA' ? { type: 'AAAA' } : {}) });
-      if (r.ok) recs = [{ name: r.canonical || target, type, value: type === 'AAAA' ? fmtIp6(r.ip6) : fmtIp(r.ip), ttl: r.ttl ?? 300 }];
-      // nslookup 與 host 預設 A、AAAA 都問
-      if (r.ok && type === 'A' && c !== 'dig' && st().v6) q6 = resolveName(st(), dev.id, target, 0, { nocache: true, type: 'AAAA' });
-    } else {
-      qname = type === 'PTR' ? ptrName(parseIp(target)) : target;
-      r = dnsQuery(st(), dev.id, qname, type);
-      if (r.ok) recs = r.records.map((x) => ({ name: qname, type, value: type === 'MX' ? `${x.pref ?? 10} ${x.value}.` : `${x.value}.`, ttl: x.ttl ?? 300 }));
-    }
-    app.showTrace(`${dev.name}> ${line}`, r.log, r.hops, r);
-    const cfg = dev.ifaces.flatMap(dnsOf)[0] || '', srv = r.serverIp == null ? cfg : typeof r.serverIp === 'bigint' ? fmtIp6(r.serverIp) : fmtIp(r.serverIp);
-    // 伺服器有回答「沒有這個名稱」，和「根本問不到伺服器」是兩回事
-    const nx = !r.ok && /NXDOMAIN|Non-existent|沒有 IPv6 位址|找不到/.test(r.reason || '') && !/沒有設定 DNS/.test(r.reason || '');
-    const dead = !r.ok && !nx;
-    // 伺服器那台沒有在聽 UDP 53，回了 ICMP Port Unreachable：馬上就知道，不是等到逾時
-    const how = r.connRefused ? 'connection refused' : 'timed out', why = (r.reason || '') + (r.connRefused ? '（對方回了 ICMP Port Unreachable：馬上就知道那個埠沒有程式在聽，不用等到逾時）' : '');
-    const alias = r.ok && r.alias && r.canonical && r.canonical !== target ? r.canonical : null;
-    if (c === 'nslookup') {
-      if (dead) { if (cfg) print(`;; communications error to ${cfg}#53: ${how}`, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + why, 'hint'); return; }
-      print(`Server:\t\t${srv}`);
-      print(`Address:\t${srv}#53`);
-      print('');
-      if (!r.ok) { print(`** server can't find ${qname}: NXDOMAIN`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
-      if (type === 'A' || type === 'AAAA') {
-        if (!r.auth) print('Non-authoritative answer:');
-        if (alias) print(`${target}\tcanonical name = ${alias}.`);
-        print(`Name:\t${recs[0].name}`);
-        print(`Address: ${recs[0].value}`, 'ok');
-        if (q6 && q6.ok) { print(`Name:\t${recs[0].name}`); print(`Address: ${fmtIp6(q6.ip6)}`, 'ok'); }
-      } else for (const x of recs) print(type === 'MX' ? `${target}\tmail exchanger = ${x.value}` : `${qname}\tname = ${x.value}`, 'ok');
-      return;
-    }
-    if (c === 'host') {
-      if (dead) { print(';; communications error to ' + (cfg || '?') + '#53: ' + how, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + why, 'hint'); return; }
-      if (!r.ok) { print(`Host ${qname} not found: 3(NXDOMAIN)`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
-      if (alias) print(`${target} is an alias for ${alias}.`);
-      for (const x of recs) print(type === 'MX' ? `${target} mail is handled by ${x.value}` : type === 'PTR' ? `${qname} domain name pointer ${x.value}` : `${x.name} has ${type === 'AAAA' ? 'IPv6 ' : ''}address ${x.value}`, 'ok');
-      if (q6 && q6.ok) print(`${recs[0].name} has IPv6 address ${fmtIp6(q6.ip6)}`, 'ok');
-      return;
-    }
-    // dig
-    if (short) { if (dead) { print(';; communications error to ' + (cfg || '?') + '#53: ' + how, 'bad'); print('  ↳ ' + why, 'hint'); } else { if (alias) print(alias + '.', 'pre'); for (const x of recs) print(x.value, 'ok'); if (!r.ok) print('  ↳ ' + r.reason, 'hint'); } return; }
-    print('');
-    print(`; <<>> DiG 9.18.28-0ubuntu0.24.04.1-Ubuntu <<>> ${args.join(' ')}`, 'dim');
-    print(';; global options: +cmd', 'dim');
-    if (dead) { if (cfg) print(`;; communications error to ${cfg}#53: ${how}`, 'bad'); print(';; no servers could be reached', 'bad'); print('  ↳ ' + why, 'hint'); return; }
-    // CNAME 的 TTL：名稱解析給了它自己的（dnsChain.ttls）就用它的，不然跟位址一樣
-    const answers = [...(alias ? [{ name: target, type: 'CNAME', value: alias + '.', ttl: (r.dnsChain && r.dnsChain.ttls && r.dnsChain.ttls[0]) ?? recs[0].ttl }] : []), ...recs];
-    // 線路上的回答（engine/sim/resolve.js 標的）：AA、查不到的時候 Authority 的 SOA、算 MSG SIZE；伺服器回的 OPT（engine/dnsneg.js）
-    const w = r.wire || r.q || { name: qname, ans: answers.map((x) => ({ ...x, value: String(x.value).replace(/^\d+ /, '') })) }, ns = w.ns || [];
-    const o = digOpt(st(), dev, r.edns, { seed: qname });
-    print(';; Got answer:', 'dim');
-    print(`;; ->>HEADER<<- opcode: QUERY, status: ${r.ok ? 'NOERROR' : 'NXDOMAIN'}, id: ${10000 + (Math.floor(st().clock * 7) % 50000)}`, r.ok ? 'dim' : 'bad');
-    print(`;; flags: qr${(r.wire || r.q ? w.aa : r.auth) ? ' aa' : ''} rd ra; QUERY: 1, ANSWER: ${answers.length}, AUTHORITY: ${ns.length}, ADDITIONAL: ${o ? 1 : 0}`, 'dim');
-    print('');
-    printOpt(print, o);
-    print(';; QUESTION SECTION:', 'dim');
-    print(`;${qname}.\t\tIN\t${type}`, 'pre');
-    if (answers.length) {
-      print('');
-      print(';; ANSWER SECTION:', 'dim');
-      for (const x of answers) print(`${x.name}.\t${x.ttl}\tIN\t${x.type}\t${x.value}`, 'ok');
-    }
-    printAuthority(print, ns);
-    printStats(print, st(), dev, { ms: r.ok && r.auth ? 1 : 12, server: srv, size: digSize(w, o) });
-    if (!r.ok) print('  ↳ ' + r.reason, 'hint');
-    else print(`  ↳ 第二欄是 TTL（秒）：用戶端會把答案記在快取裡這麼久。${r.auth ? 'flags 裡的 aa 代表這台伺服器就是這個網域的權威伺服器' : '沒有 aa：這台伺服器是幫你去問別人再轉述的（遞迴查詢）'}`, 'hint');
   }
 
   /**

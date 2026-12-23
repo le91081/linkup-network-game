@@ -56,43 +56,53 @@ export function zoneRecords(d) {
   return [...out, ...legacy.filter((x) => !out.some((r) => norm(r.name) === norm(x.name)))];
 }
 export const isDnsServer = (d) => !!(d.dnsZone || d.dnsRecords || isSecondary(d));
+
+// ── 區域 ──
+const inZone = (n, z) => n === z || n.endsWith('.' + z);
+const SLD = /^(com|net|org|edu|gov|idv|co|ac|or|ne|go)$/;
+/** 一筆記錄應該放在哪個區域：名稱的最後兩段（corp.local），corp.com.tw 這種是三段；反查是 /24（2.0.10.in-addr.arpa），IPv6 的反查是 /64 */
+function zoneOfName(n) {
+  const l = n.split('.');
+  if (n.endsWith('.in-addr.arpa')) return l.slice(-5).join('.');
+  if (n.endsWith('.ip6.arpa')) return l.slice(-18).join('.');
+  return l.slice(l.length >= 3 && l.at(-1).length === 2 && SLD.test(l.at(-2)) ? -3 : -2).join('.');
+}
+/** 這台伺服器的區域：設定的 origin，加上不在裡面的記錄照名稱推出來的（BIND 的每一筆記錄都在某個區域裡） */
+export function zonesOf(d) {
+  const o = zoneOrigin(d), out = o ? [o] : [];
+  for (const r of zoneRecords(d)) { const n = norm(r.name); if (n && !out.some((z) => inZone(n, z))) out.push(zoneOfName(n)); }
+  return out;
+}
+/** 名稱落在這台伺服器的哪個區域（最深的那一個）；都不是就是 null */
+export const zoneFor = (d, name) => zonesOf(d).filter((z) => inZone(norm(name), z)).sort((a, b) => b.length - a.length)[0] || null;
+/** 名稱存在：有任何一種記錄、是區域本身（一定有 SOA 與 NS），或底下還有名稱 */
+const nameExists = (d, recs, q) => { const z = zoneFor(d, q); return !!z && (q === z || recs.some((r) => inZone(norm(r.name), q))); };
 export const ptrName = (ip) => fmtIp(ip).split('.').reverse().join('.') + '.in-addr.arpa';
 
 /**
  * 在這台伺服器上找答案（CNAME 會在同一台伺服器上一路追下去）。
- * 回傳 { ip, ttl, chain: [別名…], final } 或 { nx: true }；type 是 MX / PTR 時回傳 { records }
+ * 回傳 { ip（AAAA 是 ip6）, ttl, chain: [別名…], final }；type 是 MX / PTR 時回傳 { records, chain, final, cttl }。
+ * 沒有答案是 { nx: true, nodata（名稱存在，只是沒有這一種記錄）, chain, final, cttl（每一筆 CNAME 的 TTL）}
  */
 export function serverAnswer(d, name, type = 'A') {
-  const recs = zoneRecords(d);
+  const recs = zoneRecords(d), chain = [], cttl = [];
   let q = norm(name), ttl = Infinity;
-  const chain = [];
-  if (type === 'AAAA') {
-    // AAAA 也會沿著 CNAME 追下去；回傳 { ip6, ttl, chain, final }
-    for (let k = 0; k < 8; k++) {
-      const a = recs.find((r) => norm(r.name) === q && r.type === 'AAAA');
-      if (a) { const ip6 = parseIp6(a.value); return ip6 == null ? { nx: true } : { ip6, ttl: Math.min(ttl, +a.ttl || DNS_TTL), chain, final: q }; }
-      const c = recs.find((r) => norm(r.name) === q && r.type === 'CNAME');
-      if (!c) return { nx: true, nodata: recs.some((r) => norm(r.name) === q) };
-      chain.push(q);
-      ttl = Math.min(ttl, +c.ttl || DNS_TTL);
-      q = norm(c.value);
-    }
-    return { nx: true, loop: true };
-  }
-  if (type !== 'A') {
-    const rs = recs.filter((r) => norm(r.name) === q && r.type === type);
-    return rs.length ? { records: rs } : { nx: true };
-  }
   for (let k = 0; k < 8; k++) {
-    const a = recs.find((r) => norm(r.name) === q && r.type === 'A');
-    if (a) { const ip = parseIp(a.value); return ip == null ? { nx: true } : { ip, ttl: Math.min(ttl, +a.ttl || DNS_TTL), chain, final: q }; }
+    const rs = recs.filter((r) => norm(r.name) === q && r.type === type);
+    if (rs.length) {
+      if (type !== 'A' && type !== 'AAAA') return { records: rs, chain, final: q, cttl };
+      const ip = type === 'A' ? parseIp(rs[0].value) : parseIp6(rs[0].value);
+      return ip == null ? { nx: true, chain, final: q, cttl } : { [type === 'A' ? 'ip' : 'ip6']: ip, ttl: Math.min(ttl, +rs[0].ttl || DNS_TTL), chain, final: q };
+    }
     const c = recs.find((r) => norm(r.name) === q && r.type === 'CNAME');
-    if (!c) return { nx: true };
+    // 別名指到別人的區域：這台只給得出 CNAME，名稱本身存在
+    if (!c) return { nx: true, nodata: nameExists(d, recs, q) || (chain.length > 0 && !zoneFor(d, q)), chain, final: q, cttl };
     chain.push(q);
+    cttl.push(+c.ttl || DNS_TTL);
     ttl = Math.min(ttl, +c.ttl || DNS_TTL);
     q = norm(c.value);
   }
-  return { nx: true, loop: true };
+  return { nx: true, loop: true, chain: [], final: norm(name), cttl: [] };
 }
 
 /** 快取裡還有效的那一筆 */

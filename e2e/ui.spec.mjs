@@ -290,7 +290,7 @@ test('DNS：nslookup 不看快取、ping 用快取、resolvectl show-cache 與 f
   await expect(out).toContainText(/mail exchanger = \d+ mail\.corp\.local\./);
   await typeCmd(page, 'dig www.corp.local');
   await expect(out).toContainText(/web\.corp\.local\.\s+\d+\s+IN\s+A\s+10\.0\.2\.20/);
-  await expect(out).toContainText(/flags: qr aa rd ra/);
+  await expect(out).toContainText(/flags: qr aa rd; QUERY/);
   expect(await scan(page, '#panel', '終端機')).toEqual([]);
   // DNS 伺服器的記錄分頁
   await page.keyboard.press('Escape'); await page.keyboard.press('Escape');

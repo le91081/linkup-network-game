@@ -1106,7 +1106,7 @@ export function xferTools(env) {
     if (x.fam === 6 && parseIp(host) != null) { print(`tftp: ${host}: Address family for hostname not supported`, 'bad'); hint('加了 -6 只用 IPv6：IPv4 的位址要拿掉 -6（或改用 -4）'); return false; }
     // 名稱：tftp-hpa 只用 getaddrinfo 排在第一個的位址（有全域 IPv6 位址的電腦是 AAAA）。UDP 沒有「連不上就換下一個」
     const r = resolveAll(st(), dev().id, host, x.fam);
-    if (!r.ok) { print(`tftp: ${host}: ${gaiText(r)}`, 'bad'); hint(r.nodata ? `${r.reason}。加了 -6 只用 IPv6：拿掉 -6 就會改用 IPv4` : r.reason); return false; }
+    if (!r.ok) { print(`tftp: ${host}: ${gaiText(r)}`, 'bad'); hint(r.nodata && x.fam === 6 ? `${r.reason}。加了 -6 只用 IPv6：拿掉 -6 就會改用 IPv4` : r.reason); return false; }
     x.host = host; x.ip = r.addrs[0].ip;
     if (r.addrs.length > 1 && r.addrs[0].v6) hint(`${host} 有 IPv6 與 IPv4 兩個位址：tftp 只用第一個 ${addrText(r.addrs[0])}（${fam6Note(r)}）。要用 IPv4 就加 -4`);
     return true;

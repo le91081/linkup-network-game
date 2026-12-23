@@ -117,7 +117,7 @@ export function ftpTool(env, h) {
     const r0 = resolveAll(st(), d.id, host, x.fam);
     if (!r0.ok) {
       bad(`ftp: Can't lookup \`${host}:ftp': ${gaiText(r0)}`);
-      hint(r0.nodata ? `${r0.reason}。加了 -${x.fam} 只用 IPv${x.fam}：拿掉 -${x.fam} 就會改用 IPv4` : r0.reason);
+      hint(r0.nodata && x.fam ? `${r0.reason}。加了 -${x.fam} 只用 IPv${x.fam}：拿掉 -${x.fam} 就會改用 IPv4` : r0.reason);
       return undefined;
     }
     const many = r0.addrs.length > 1;
