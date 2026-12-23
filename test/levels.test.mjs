@@ -21541,5 +21541,26 @@ console.log('\nen.wikipedia.org 與 wikipedia.org（第 67 階段 (m4)：engine/
   ok(x.wmf && cr.code === 200 && cr.body.includes('<title>Ethernet - Wikipedia</title>') && hv(cr, 'x-client-ip') === '203.0.113.18', 'curl https://en.wikipedia.org/wiki/Ethernet：交給 Wikimedia 的模型，看到的是 NAT 之後的位址');
   wmfCacheClear();
 }
+console.log('\ncurl 的 HTTP/2（第 67 階段 (m5)：ui/nmap-srv.js 的 tlsAlpn、ui/term-curl.js 的 headLines 與 -w，照 curl 8.5.0 與真的連 Wikipedia 看到的）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { tlsAlpn } = await import('../src/ui/nmap-srv.js');
+  const C = await import('../src/ui/term-curl.js');
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const devAt = (s, ip) => Object.values(s.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp(ip)) || (d.inet && (d.inet.hosts || []).some((h) => h.ip === ip)));
+  const H2 = ['h2', 'http/1.1'], H1 = ['http/1.1'];
+  const a = (s, ip, port, offers) => tlsAlpn(s, devAt(s, ip).id, parseIp(ip), port, offers);
+  const s20 = lv('l20'), s123 = lv('l123'), s169 = lv('l169');
+  ok(a(s20, '103.102.166.224', 443, H2) === 'h2' && a(s20, '93.184.216.34', 443, H2) === 'h2', 'Wikimedia 與網際網路上的網站：curl 提 h2,http/1.1，伺服器挑 h2');
+  ok(a(s20, '103.102.166.224', 443, H1) === 'http/1.1', '--http1.1 只提 http/1.1：伺服器就挑 http/1.1');
+  ok(a(s123, '192.168.20.10', 443, H2) === 'http/1.1' && a(s123, '192.168.20.10', 443, ['h2']) === 'alert', 'nginx 照自己的清單（沒有 h2）挑 http/1.1；完全對不到是 no_application_protocol');
+  ok(a(s169, '192.168.88.1', 443, H2) === null, 'RouterOS 的 www-ssl 沒有 ALPN：不回（curl 印 server did not agree on a protocol）');
+  ok(a(s20, '103.102.166.224', 80, H2) === undefined && tlsAlpn(s20, 'nosuch', parseIp('103.102.166.224'), 443, H2) === undefined, '那個埠不講 TLS、找不到設備：undefined');
+  const r = { proto: 'HTTP/2', code: 200, reason: 'OK', headers: [['date', 'Mon, 05 Jan 2026 01:00:00 GMT'], ['server', 'ATS/9.2.17']] };
+  ok(C.headLines(r)[0] === 'HTTP/2 200 ' && C.headLines(r)[1] === 'date: Mon, 05 Jan 2026 01:00:00 GMT' && C.headLines({ ...r, proto: undefined })[0] === 'HTTP/1.1 200 OK',
+    'HTTP/2 的狀態列：「HTTP/2 200 」（後面一個空白、沒有原因片語）；HTTP/1.1 照舊');
+  const hv = (v) => C.writeOut('%{http_version}', v).out.join();
+  ok(hv({ code: 200, httpv: '2' }) === '2' && hv({ code: 200 }) === '1.1' && hv({ code: 0 }) === '0', '-w %{http_version}：HTTP/2 是 2、HTTP/1.1 是 1.1、沒有回應是 0');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

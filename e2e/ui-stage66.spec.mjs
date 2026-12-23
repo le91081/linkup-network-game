@@ -203,7 +203,7 @@ test('Wikipedia：80 是 HAProxy 轉到 https，443 是 ATS；反查是 text-lb.
   await typeCmd(page, 'clear', 'curl -sI https://www.wikipedia.org');
   await tickUntil(page, /^server: ATS\//, 0.1, 20);
   ls = await lines(page);
-  expect(ls).toContain('HTTP/1.1 200 OK');
+  expect(ls).toContain('HTTP/2 200 '); // ALPN 挑 h2（第 67 階段 (m5)）
   expect(ls.some((l) => /^server: ATS\/9\.2\.\d+$/.test(l))).toBe(true);
   await typeCmd(page, 'clear', 'dig +short www.wikipedia.org');
   ls = await lines(page);

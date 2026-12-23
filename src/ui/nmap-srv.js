@@ -1092,6 +1092,19 @@ export function tlsTickets(state, respId, dst, port) {
   if (!s || !s.tls) return null;
   return s.tls.tickets === 0 ? 0 : tlsProf(s.tls).nst || 2;
 }
+/**
+ * 用戶端提 offers（ALPN）的時候，那台的那個埠挑哪一個：跟 nmap 的 tls-alpn 用同一份設定（TLS_PROGS 的 alpn：照伺服器的順序挑第一個對得到的）。
+ * 回傳 'h2'、'http/1.1' 這些；null 是伺服器沒有設 ALPN（不回）；'alert' 是對不到、送 no_application_protocol；找不到程式或不講 TLS 是 undefined
+ */
+export function tlsAlpn(state, respId, dst, port, offers) {
+  if (!state || respId == null || typeof dst !== 'number') return undefined;
+  const s = srvAt(state, respId, dst, port, { now: () => SIM_EPOCH + (state.clock || 0) * 1000 });
+  if (!s || !s.tls) return undefined;
+  const P = tlsProf(s.tls);
+  if (!P.alpn) return null;
+  const p = P.alpn.list.find((x) => offers.includes(x));
+  return p || (P.alpn.miss === 'alert' ? 'alert' : P.alpn.miss === 'http/1.1' ? 'http/1.1' : null);
+}
 /** TLS 1.3 的應用資料在線路上：每一筆紀錄是 5 個位元組的標頭＋內容＋1（內容的種類）＋16（AEAD 的標籤） */
 export function tlsWrap(data, seed) {
   let out = '';

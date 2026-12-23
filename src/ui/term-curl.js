@@ -225,7 +225,8 @@ export function httpReply(x) {
 }
 
 /** 回應的狀態列與標頭（-i / -I / -v 的「<」）：每一行；最後一行是空的 */
-export const headLines = (r) => [`${r.proto || 'HTTP/1.1'} ${r.code} ${r.reason}`.trim(), ...r.headers.map(([k, v]) => `${k}: ${v}`), ''];
+// HTTP/2 的狀態列是 curl 自己湊的（lib/http2.c 的 on_header：「HTTP/2 」、狀態碼、一個空白，沒有原因片語）
+export const headLines = (r) => [r.proto === 'HTTP/2' ? `HTTP/2 ${r.code} ` : `${r.proto || 'HTTP/1.1'} ${r.code} ${r.reason}`.trim(), ...r.headers.map(([k, v]) => `${k}: ${v}`), ''];
 /** 回應在線路上的樣子（封包裡的文字）：狀態列、標頭、空行（都是 CRLF），再接本體（HEAD 沒有本體） */
 export const httpText = (r, method) => headLines(r).join('\r\n') + '\r\n' + (String(method).toUpperCase() === 'HEAD' ? '' : r.body.map((l) => l + '\n').join(''));
 
@@ -430,7 +431,7 @@ export function writeOut(fmt, v) {
         size_download: v.size_download || 0, size_upload: v.size_upload || 0, size_header: v.size_header || 0, size_request: v.size_request || 0,
         speed_download: Math.round(v.speed_download || 0), speed_upload: 0, remote_ip: v.remote_ip || '', remote_port: v.remote_port || 0, local_ip: v.local_ip || '', local_port: v.local_port || 0,
         url_effective: v.url_effective || '', url: v.url || '', content_type: v.content_type || '', num_redirects: v.num_redirects || 0, redirect_url: v.redirect_url || '', scheme: v.scheme || '',
-        method: v.method || 'GET', exitcode: v.exitcode || 0, errormsg: v.errormsg || '', http_version: v.code ? '1.1' : '0', num_connects: v.code ? 1 : 0, num_headers: v.num_headers || 0,
+        method: v.method || 'GET', exitcode: v.exitcode || 0, errormsg: v.errormsg || '', http_version: v.code ? v.httpv || '1.1' : '0', num_connects: v.code ? 1 : 0, num_headers: v.num_headers || 0,
         filename_effective: v.filename_effective || '', ssl_verify_result: 0, proxy_ssl_verify_result: 0, urlnum: 0, conn_id: 0, xfer_id: 0, num_certs: v.https ? 2 : 0, referer: v.referer || '',
         'url.scheme': v.scheme || '', 'url.host': v.host || '', 'url.port': String(v.remote_port || ''), 'url.path': v.path || '/',
       };

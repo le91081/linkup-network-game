@@ -32,7 +32,7 @@ import { hostSockets } from '../engine/hostsock.js';
 import { ssRun } from './term-ss.js';
 import { lsofRun } from './term-lsof.js';
 import { nmapRun } from './term-nmap.js';
-import { tlsTickets } from './nmap-srv.js';
+import { tlsTickets, tlsAlpn } from './nmap-srv.js';
 import { ttyKey, ttyReader, readAhead, pasteKeys } from './term-tty.js';
 import { RPC_CMDS, RPC_HELP, rpcInstalled, rpcPkg, rpcinfoRun, showmountRun } from './term-rpc.js';
 import { procFiles, nodeOf, mountsOf } from '../engine/procfd.js';
@@ -4238,12 +4238,20 @@ export function buildTerminal(ctx, body) {
     }
     const v6 = r.lo ? r.lo.includes(':') : r.ip6 != null, remoteIp = r.lo || (v6 ? fmtIp6(r.ip6) : fmtIp(r.ip));
     const speaks = x.kind === 'ctr' ? ctrSpeaks(x.image) : 'http';
+    // ALPN（lib/vtls/vtls.c、openssl.c）：https 預設提 h2 與 http/1.1，--http1.1 只提 http/1.1；伺服器照自己的順序挑（跟 nmap 的 tls-alpn 同一份設定），
+    // 沒有設 ALPN 的不回（curl 就用 HTTP/1.1）。容器裡只有 Portainer 講 TLS（net/http 關掉了 HTTP/2，只有 http/1.1）
+    const offers = o.http11 ? ['http/1.1'] : ['h2', 'http/1.1'], offerLine = `* ALPN: curl offers ${offers.join(',')}`;
+    const alpn0 = !https ? undefined : x.kind === 'ctr' ? 'http/1.1' : tlsAlpn(st(), res && res.responder, r && r.ip, port, offers);
+    const alpn = alpn0 === undefined || alpn0 === 'alert' ? 'http/1.1' : alpn0, h2 = https && alpn === 'h2';
+    const acceptLine = alpn ? `* ALPN: server accepted ${alpn}` : '* ALPN: server did not agree on a protocol. Uses default.';
+    // 交握完 cf-https-connect.c 印用哪一版（https 一定有這一行）
+    const usingLine = h2 ? '* using HTTP/2' : '* using HTTP/1.x';
     // ── 協定和連接埠對不上：明文的 HTTP 送到 443（nginx 回 400）、TLS 送到 80 ──
     let plain443 = false;
     if (!https && port === 443 && x.kind !== 'block' && x.kind !== 'ctr' && x.kind !== 'reset') plain443 = true;
     if (https && x.kind === 'ctr' && speaks !== 'https') {
       // TLS 送到不講 TLS 的程式：nginx 回的明文錯誤頁、MySQL 的問候封包都不是 TLS 的格式；PostgreSQL 直接關掉連線
-      if (verbose) ['* ALPN: curl offers h2,http/1.1', '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs'].forEach((l) => print(l, 'dim'));
+      if (verbose) [offerLine, '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs'].forEach((l) => print(l, 'dim'));
       print(speaks === 'postgres' ? `curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to ${host}:${port} ` : 'curl: (35) OpenSSL/3.0.13: error:0A00010B:SSL routines::wrong version number', 'bad');
       print(`  ↳ 容器 ${x.image} 在 ${port} 講的不是 TLS：${speaks === 'http' ? '要用 http://' : '它根本不是網頁伺服器'}`, 'hint');
       return done({ remote_ip: remoteIp, remote_port: port });
@@ -4253,7 +4261,7 @@ export function buildTerminal(ctx, body) {
     let tls13 = false;
     if (https && x.kind === 'ctr') {
       // Portainer 第一次啟動自己產生的憑證：自己簽給自己，系統的 CA 清單裡沒有它
-      if (verbose) ['* ALPN: curl offers h2,http/1.1', '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs', '* TLSv1.3 (IN), TLS handshake, Server hello (2):', '* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):', '* TLSv1.3 (IN), TLS handshake, Certificate (11):'].forEach((l) => print(l, 'dim'));
+      if (verbose) [offerLine, '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs', '* TLSv1.3 (IN), TLS handshake, Server hello (2):', '* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):', '* TLSv1.3 (IN), TLS handshake, Certificate (11):'].forEach((l) => print(l, 'dim'));
       if (!o.insecure) {
         if (verbose) ['* TLSv1.3 (OUT), TLS alert, unknown CA (560):', '* SSL certificate problem: self-signed certificate', '* Closing connection'].forEach((l) => print(l, 'dim'));
         print('curl: (60) SSL certificate problem: self-signed certificate', 'bad');
@@ -4261,21 +4269,21 @@ export function buildTerminal(ctx, body) {
         print('  ↳ Portainer 第一次啟動時自己產生的憑證（自己簽的）：瀏覽器也會警告。測試用 -k 略過，正式的做法是換成公司 CA 簽的憑證', 'hint');
         return done({ remote_ip: remoteIp, remote_port: port });
       }
-      if (verbose) ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):', '* SSL connection using TLSv1.3 / TLS_AES_128_GCM_SHA256 / X25519 / RSASSA-PSS', '* ALPN: server accepted h2', '* Server certificate:', `*  subject: ${dnLine(subjectDn(portainerCert()))}`, `*  start date: ${asn1Date(portainerCert().from)}`, `*  expire date: ${asn1Date(portainerCert().to)}`, `*  issuer: ${dnLine(issuerDn(portainerCert()))}`, '*  SSL certificate verify result: self-signed certificate (18), continuing anyway.'].forEach((l) => print(l, 'dim'));
+      if (verbose) ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):', '* SSL connection using TLSv1.3 / TLS_AES_128_GCM_SHA256 / X25519 / RSASSA-PSS', acceptLine, '* Server certificate:', `*  subject: ${dnLine(subjectDn(portainerCert()))}`, `*  start date: ${asn1Date(portainerCert().from)}`, `*  expire date: ${asn1Date(portainerCert().to)}`, `*  issuer: ${dnLine(issuerDn(portainerCert()))}`, '*  SSL certificate verify result: self-signed certificate (18), continuing anyway.', usingLine].forEach((l) => print(l, 'dim'));
       acc.t += 0.004;
       tls13 = true;
     }
     if (https && x.kind !== 'docker' && x.kind !== 'ctr' && x.kind !== 'reset' && x.srv !== undefined) {
       const t = tlsCheck(st(), dev, x.srv, host, res.deep && st().devices[res.deep.dev], { aia: false });
       if (verbose) {
-        ['* ALPN: curl offers h2,http/1.1', '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs', '* TLSv1.3 (IN), TLS handshake, Server hello (2):',
+        [offerLine, '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs', '* TLSv1.3 (IN), TLS handshake, Server hello (2):',
           '* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):', '* TLSv1.3 (IN), TLS handshake, Certificate (11):'].forEach((l) => print(l, 'dim'));
       }
       if (!t.ok && !o.insecure) {
         if (verbose && /no alternative/.test(t.msg) && t.cert) {
           // 憑證鏈本身沒問題、交握完成了，curl 才比對名稱：先印出憑證的內容，比對不到就關掉連線
           ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):',
-            sslUsing(x, t.cert), '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
+            sslUsing(x, t.cert), acceptLine, '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
             `*  subjectAltName does not match ${host}`, `* ${t.msg}`, '* Closing connection'].forEach((l) => print(l, 'dim'));
         } else if (verbose) {
           // 憑證鏈驗證失敗（過期、不認得的 CA、自簽）：OpenSSL 在交握中途就送出 alert
@@ -4289,11 +4297,11 @@ export function buildTerminal(ctx, body) {
       if (verbose && t.cert) {
         const X509 = /expired/.test(t.msg || '') ? 'certificate has expired (10)' : /self-signed certificate in/.test(t.msg || '') ? 'self-signed certificate in certificate chain (19)' : /self-signed/.test(t.msg || '') ? 'self-signed certificate (18)' : /revoked/.test(t.msg || '') ? 'certificate revoked (23)' : 'unable to get local issuer certificate (20)';
         ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):',
-          sslUsing(x, t.cert), '* ALPN: server accepted http/1.1', '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
+          sslUsing(x, t.cert), acceptLine, '* Server certificate:', `*  subject: ${dnLine(subjectDn(t.cert))}`, `*  start date: ${asn1Date(t.cert.from)}`, `*  expire date: ${asn1Date(t.cert.to)}`,
           // curl 的 ossl_verifyhost：名稱比對到印出 SAN 裡比對到的那一個（萬用字元就是 *.wikipedia.org 這樣），IP 比對到（SAN 的 iPAddress）印「matched cert's IP address!」
           ...((san) => (san ? [/^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? `*  subjectAltName: host "${host}" matched cert's IP address!` : `*  subjectAltName: host "${host}" matched cert's "${san}"`] : []))(
             /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? (t.cert.san || [t.cert.cn]).find((n) => n === host) : (t.cert.san || [t.cert.cn]).find((n) => nameMatch(n, host))), `*  issuer: ${dnLine(issuerDn(t.cert))}`,
-          t.ok ? '*  SSL certificate verify ok.' : `*  SSL certificate verify result: ${X509}, continuing anyway.`].forEach((l) => print(l, 'dim'));
+          t.ok ? '*  SSL certificate verify ok.' : `*  SSL certificate verify result: ${X509}, continuing anyway.`, usingLine].forEach((l) => print(l, 'dim'));
       }
       if (!t.ok) print(`（-k：略過憑證檢查。真正的問題還在：${t.why}）`, 'hint');
       acc.t += 0.004;
@@ -4304,13 +4312,24 @@ export function buildTerminal(ctx, body) {
     const custom = o.headers.map((hd) => hd.match(/^([^:\s]+):\s*(.*)$/)).filter(Boolean);
     const has = (n) => custom.some((m) => m[1].toLowerCase() === n.toLowerCase());
     const data = o.data.length && !o.get ? o.data.join('&') : null;
-    const req = [`${method} ${path} HTTP/1.1`,
+    const req = [`${method} ${path} HTTP/${h2 ? '2' : '1.1'}`,
       ...(has('Host') ? [] : [`Host: ${shownHost}${(https ? port !== 443 : port !== 80) ? ':' + port : ''}`]),
       ...(o.user ? [`Authorization: Basic ${btoa(unescape(encodeURIComponent(o.user.includes(':') ? o.user : o.user + ':')))}`] : []),
       ...(has('User-Agent') ? [] : [`User-Agent: ${o.ua || CURL_UA}`]), ...(has('Accept') ? [] : ['Accept: */*']),
       ...(o.compressed && !has('Accept-Encoding') ? ['Accept-Encoding: deflate, gzip, br, zstd'] : []), ...(o.referer ? [`Referer: ${o.referer}`] : []),
+      // 明文的 --http2：要求升級成 h2c（lib/http2.c 的 Curl_http2_request_upgrade；SETTINGS 是 nghttp2 的那三個值，base64url）
+      ...(o.http2 && !https ? ['Connection: Upgrade, HTTP2-Settings', 'Upgrade: h2c', 'HTTP2-Settings: AAMAAABkAAQAoAAAAAIAAAAA'] : []),
       ...custom.filter((m) => m[2] !== '').map((m) => `${m[1]}: ${m[2]}`),
       ...(data != null ? [`Content-Length: ${new TextEncoder().encode(data).length}`, ...(has('Content-Type') ? [] : ['Content-Type: application/x-www-form-urlencoded'])] : [])];
+    if (verbose && h2) {
+      // HTTP/2（lib/http2.c 的 h2_submit、lib/http.c 的 Curl_http_req_to_h2）：先列出這個串流送的標頭 —— 四個假標頭，
+      // 其他的名稱改小寫照順序，Host（變成 :authority）與 Connection、Upgrade 這些連線用的不送
+      const hd = req.slice(1).map((l) => { const i = l.indexOf(':'); return [l.slice(0, i).toLowerCase(), l.slice(i + 1).trim()]; });
+      const authority = (hd.find(([k]) => k === 'host') || [])[1] ?? shownHost;
+      print(`* [HTTP/2] [1] OPENED stream for ${U.url}`, 'dim');
+      [[':method', method], [':scheme', 'https'], [':authority', authority], [':path', path], ...hd.filter(([k]) => !/^(host|upgrade|connection|keep-alive|proxy-connection|transfer-encoding)$/.test(k))]
+        .forEach(([k, v]) => print(`* [HTTP/2] [1] [${k}: ${v}]`, 'dim'));
+    }
     if (verbose) { req.forEach((l) => print('> ' + l, 'dim')); print('> ', 'dim'); }
     // TLS 1.3 的 NewSessionTicket：伺服器交握完就送，curl 送出要求之後、讀回應的第一個 SSL_read 才處理（lib/vtls/openssl.c 的 ssl_msg_type）；
     // 張數照那個程式。ossl_new_session_cb：第二張起 session cache 裡已經有前一張，印 old SSL session ID is stale 換掉
@@ -4344,6 +4363,9 @@ export function buildTerminal(ctx, body) {
       print('  ↳ ' + rep.fail.why, 'hint');
       return done({ remote_ip: remoteIp, remote_port: port });
     }
+    // HTTP/2：標頭的名稱一律小寫，連線用的標頭（connection 這些）不能送；HAProxy 自己回的 400 在 HTTP/1.1 會關掉連線，
+    // HTTP/2 只是這個串流結束，連線還在（2026-12-23 用真的 curl 8.5.0 連 Wikipedia 量的：left intact）
+    if (h2) { rep.proto = 'HTTP/2'; rep.headers = rep.headers.filter(([k]) => !/^(connection|keep-alive|proxy-connection|transfer-encoding|upgrade)$/i.test(k)).map(([k, v]) => [k.toLowerCase(), v]); rep.close = false; }
     // 轉址的 Location 可以是相對的（Grafana 的 /login）：照目前的網址補成完整的
     if (rep.location) rep.location = absLocation(rep.location, U);
     const bytes = rep.body.reduce((a, l) => a + new TextEncoder().encode(l).length + 1, 0), heads = headLines(rep);
@@ -4355,7 +4377,7 @@ export function buildTerminal(ctx, body) {
     const vars = {
       code: rep.code, headers: rep.headers, remote_ip: remoteIp, remote_port: port, local_ip: '', local_port: res.sport || 0, size_download: method === 'HEAD' ? 0 : bytes, size_header: heads.reduce((a, l) => a + l.length + 2, 0),
       size_request: req.reduce((a, l) => a + l.length + 2, 2), content_type: (rep.headers.find(([k]) => k.toLowerCase() === 'content-type') || [])[1] || '', num_headers: rep.headers.length, num_redirects: acc.redirs,
-      redirect_url: rep.location || '', time_namelookup: t0, time_connect: tConn, time_appconnect: tApp, time_pretransfer: tPre, time_starttransfer: tStart, time_total: tTotal, speed_download: bytes / Math.max(tTotal, 0.0001), https,
+      redirect_url: rep.location || '', time_namelookup: t0, time_connect: tConn, time_appconnect: tApp, time_pretransfer: tPre, time_starttransfer: tStart, time_total: tTotal, speed_download: bytes / Math.max(tTotal, 0.0001), https, httpv: h2 ? '2' : '1.1',
     };
     // -L：跟著 301 / 302 轉過去（前一個回應的內容不印；-I 的話每一個的標頭都印 —— curl -IL 看得到整串轉址）
     if (rep.location && o.follow) {
