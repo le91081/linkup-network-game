@@ -3199,7 +3199,7 @@ test('tcpdump 4.99.4：要 sudo；-D 列網路卡；抓到別台 ping 過來的�
   await tick(page, 3);
   await pick(page, 'pc-a', '終端機');
   await expect(lines.filter({ hasText: / IP pc-a\.\d+ > 10\.0\.2\.53\.domain: \d+\+ PTR\? 22\.1\.0\.10\.in-addr\.arpa\. \(40\)$/ })).toHaveCount(1);
-  await expect(lines.filter({ hasText: / IP 10\.0\.2\.53\.domain > pc-a\.\d+: \d+ NXDomain 0\/0\/0 \(40\)$/ }).first()).toBeVisible();
+  await expect(lines.filter({ hasText: / IP 10\.0\.2\.53\.domain > pc-a\.\d+: \d+ NXDomain- 0\/0\/0 \(40\)$/ }).first()).toBeVisible(); // - 是沒有 RA：這台不替人遞迴
   await expect(lines.filter({ hasText: /ARP, Request who-has _gateway tell pc-a, length 28$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^8 packets captured$/ })).toHaveCount(1);
   // -w：檔案、Ctrl+C 的統計直接接在 ^C 後面（-w 不補換行）；-r 讀回來不用 sudo

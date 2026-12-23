@@ -9,8 +9,8 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 67 階段：第 66 階段查到的 26 項（下面的 (m1) – (m27)；做好 16 項、拿掉 10 項，還剩 1 列） |
-| 做好的 | 第 1 – 66 階段（第 66 階段是第 65 階段查到的 18 項，最後做的是 `nmcli connection up` 等連好才回來）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
+| 正在做 | —（第 67 階段做完了，下面的六項等你決定） |
+| 做好的 | 第 1 – 67 階段（第 67 階段是第 66 階段查到的 26 項：做了 16 項、拿掉 10 項）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
 | 等你決定 | 做第 67 階段時查到的六項（下面的表，❓）：dig 的輸出選項與好幾個名稱、curl -v 的交握照伺服器的 TLS 版本、NX-OS 的 show ip arp、不遞迴的 BIND、nslookup / host 指定伺服器、同一關裡一樣的主機名稱 |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
@@ -43,9 +43,9 @@
 
 ## 還要做的
 
-### 第 67 階段：第 66 階段查到的 26 項
+### 等你決定：做第 67 階段時查到的六項
 
-做第 66 階段（2026-12-23 做完，見 [docs/history.md](docs/history.md)）時查到、和真的不一樣的地方，你決定照建議做（2026-12-23）。照下面的順序做（服務與 curl、Cisco、dig 與 DNS、nmcli），每一步都附單元測試；瀏覽器端測試與文件在最後的收尾一起做。「做 (kN) 時查到的」的 (kN) 是第 66 階段的步驟編號；這一階段的編號用 (m)，跳過 l，免得跟關卡代號（l26 這些）搞混。2026-12-23 你決定拿掉關卡用不到的 10 項：(m6) SIP 的用戶端工具、(m9) – (m14) SNMP 與 Cisco 的細節、(m20) DNS 封包的 EDNS、(m21) nmcli 的 lo、(m24) nmcli 的 active path 編號（收尾時記到 docs/history.md）。
+做第 67 階段（第 66 階段查到的 26 項，2026-12-23 做完，見 [docs/history.md](docs/history.md)）時查到、和真的不一樣的地方，都會影響關卡或常用的指令。每一列都還沒做，等你決定要不要做；「做 (mN) 時查到的」的 (mN) 是第 67 階段的步驟編號。
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
@@ -55,7 +55,6 @@
 | 不遞迴的 BIND | ❓ | 做 (m16) 時查到的：關卡裡沒有開轉送的內部 DNS（l69、l71、l74、l93、l148、l176）：問它自己區域以外的名稱（例如 `dig www.example.com`），真的 BIND 不替人遞迴就回 `REFUSED`（ping 是 Temporary failure in name resolution），遊戲是 NXDOMAIN（Name or service not known）；真的 nslookup 每次查詢還會先印一行 `;; Got recursion not available from 10.0.2.53`（nslookup.c 的 check_ra）。會影響玩家在這些關卡看到的錯誤訊息。建議：兩個都照真的做 | 小 |
 | nslookup / host 指定伺服器 | ❓ | 做 (m15) 時查到的：`nslookup www.example.com 8.8.8.8`、`host www.example.com 8.8.8.8`（最後面寫要問哪一台）遊戲會忽略後面的伺服器，還是問 resolv.conf 的那一台，印出來的 Server 也是它。這是排除 DNS 問題很常用的寫法。建議：照真的問指定的那一台（host 前面多印 Using domain server: 那幾行） | 小 |
 | 同一關裡一樣的主機名稱 | ❓ | 做 (m23) 時查到的：主機名稱取設備名稱裡的英數字，「業務 PC」「研發 PC」都變成 `pc`，32 關裡有兩三台的提示字元都是 `user@pc:~$`，分不出是哪一台的終端機。要改的話：重複的改用設備的代號（pc-s、pc-r） | 小 |
-| (m27) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history；history 記下拿掉的 10 項）、完整的測試、commit | 中等 |
 
 ### 關卡
 

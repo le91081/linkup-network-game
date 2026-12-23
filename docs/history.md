@@ -5,7 +5,7 @@
 
 每個階段做了什麼、為了什麼做的。當初依「對真實度的幫助」與「相依關係」排列，前面的做完後面才做得起來。「關卡」欄是那個階段新增的關卡；「功能總表第 N 節」指 [status.md](status.md) 的各節，「設計紀錄」是 [design.md](design.md)。
 
-第 1 – 64 階段做完了。第 64 階段主機終端機的 `lsof` 與 `nmap`、沒有 DHCP 時的 169.254 做的步驟寫在表格下面；等你決定的在 [PLAN.md](../PLAN.md)。
+第 1 – 67 階段做完了。第 64 階段主機終端機的 `lsof` 與 `nmap`、沒有 DHCP 時的 169.254 做的步驟寫在表格下面；等你決定的在 [PLAN.md](../PLAN.md)。
 
 | 階段 | 內容 | 關卡 | 理由 |
 | --- | --- | --- | --- |
@@ -75,6 +75,7 @@
 | 64 | 模擬更接近真的設備（沒有新關卡，每一項都有單元測試）：主機的 ping 一直送到 Ctrl+C、`snmpget` / `snmpwalk` / `snmpset`、SFTP；SLAAC 的穩定隱私識別碼與暫時位址；NTP 的多台伺服器、金鑰驗證與時鐘漂移；PoE 的 802.3bt、UPOE 的模式與降級供電；`line con 0` 的登入與逾時、BREAK 進 ROMMON 的密碼復原；時間型 ACL 的 `absolute`，圖形介面可以編輯 established、reflect / evaluate 與 time-range；FortiGate 介面的 MTU 與 tcp-mss、政策的 tcp-mss、政策路由；封包擷取看得到背景的控制訊框（依時間排序、匯出成真的位元組）；FHRP 的驗證與計時器；MAC 位址表真的決定訊框送到哪裡（靜態項目指錯埠、冒用 MAC、MAC flapping）；傳統的 PVST+（listening / learning、max age、根橋的計時器、UplinkFast、BackboneFast、依模式的 BPDU）；IPv6 的鄰居快取（NS / NA、REACHABLE / STALE / DELAY）與擷取得到 IPv6 的封包（含定期的 RA）；ICMPv6 的 Destination Unreachable 與 IOS / FortiGate 的 IPv6 ping、traceroute；IPv4 的 Destination Unreachable 也是真的封包；IPv6 的 Packet Too Big、來源分段與路徑 MTU；traceroute 是真的探測封包（Time Exceeded、Port Unreachable，UDP / ICMP / TCP 三種探測，路由迴圈時 TTL 真的減到 0），`dig` 打到沒開的埠是 connection refused；ACL 的埠條件（`eq` 好幾個埠 / `neq` / `gt` / `lt` / `range`）與 `show access-lists <名稱>`、`clear access-list counters`，IPv6 ACL 的 ICMP 類型，IPv6 的 traceroute 也有業者骨幹那幾站；主機終端機的指令照 Ubuntu 24.04 的原始碼（`ip`、`grep`、`type`、`uname` / `id`、`hostname` / `getent`、`tcpdump`、`ss`、`ps` / `uptime` / `free` / `w` / `who`、`lsb_release` / `hostnamectl`、`journalctl`、`lsof`），主機的 `nmap`（主機探索、各種連接埠掃描、`-sV`、`-O`、`--traceroute`、68 個 NSE 腳本，探測都是真的封包），主機的防火牆（核心的 netfilter：封包真的經過 iptables 的鏈；`iptables` / `ip6tables` / `iptables-save` / `iptables-restore`、`nft`、`ufw` 改的是同一份規則，`dmesg` 看得到 LOG），curl / wget 的 HTTP 要求與回應是真的封包；DHCP 要不到位址時照 Ubuntu 的 NetworkManager 沒有 IPv4 位址（不再自己編 169.254，手動跑的 dhcpcd 才用 IPv4LL） | — | 很多行為原本是「一次算好、馬上完成」，和真的設備上看到的過程、訊息、封包對不起來；使用者要求能做的都盡量做到最真實 |
 | 65 | 第 64 階段查到的 18 項（沒有新關卡，每一項都有單元測試）：nmap 的 -6 主機探索、重送與計時 ping 的來源埠、-d 的掃描統計、執行中按鍵（v / d / p / ?）；NSE 的 SSL 失敗訊息、先打招呼的伺服器送完歡迎訊息才讀指令（vsftpd、Postfix）、default 類還沒做的腳本；網際網路郵件伺服器的 STARTTLS、Postfix 與 IOS XE 的 TLS 1.3 細節；IOS 的 sysDescr 與 CDP 版本四行；vsftpd 的 FEAT 與 EPSV；www.wikipedia.org；Asterisk 對陌生來源回 401；FortiSandbox 的 OFTP；NetworkManager 要不到位址時的 45 秒、四次、封鎖 300 秒與 DHCP 修好之後等下一次 DISCOVER | — | 做 nmap、dhcpcd 與 169.254 時查到和真的不一樣的地方；使用者決定照建議做 |
 | 66 | 第 65 階段查到的 18 項（沒有新關卡，每一項都有單元測試）：nmap 的 --stats-every 測試與 -d3 的 pcap stats；MySQL 送完歡迎封包才讀；Go 的 TLS 1.3 只送一張 NewSessionTicket；vsftpd 在 EPSV ALL 之後的 PASV；Postfix 對非 SMTP 指令的回應與錯太多次的時機；FortiSandbox 的 MAC；Asterisk 的 endpoint 與 digest 驗證；IOS / IOS XE 的 show version 開頭與映像名稱；Nexus 與 SD-WAN Edge 的 sysDescr；SNMP 介面表的虛擬介面與 IP-MIB 的其他物件；Wikipedia 的網頁與反查；dig 的 OPT、COOKIE、查不到時的 SOA 與 MSG SIZE；nmcli 的裝置順序、netplan 的連線名稱、`connection up` 等連好才回來 | — | 做第 65 階段時查到和真的不一樣的地方；使用者決定照建議做 |
+| 67 | 第 66 階段查到的 26 項，做了 16 項（沒有新關卡，每一項都有單元測試）：vsftpd 的 P@SW 與 EPRT；Postfix 一行太長；curl -v 的 NewSessionTicket 與 HTTP/2；en.wikipedia.org；IOS XE 的 show ip arp、NX-OS 的 show version；dig、nslookup、host 照線路上的回答印（反查、`.local` 與不遞迴的警告、推出來的區域、NODATA、ad）；Wi-Fi 的 `nmcli connection up` 等到真的有結果、journal 的 NetworkManager 欄位、只剩數字的主機名稱。拿掉關卡用不到的 10 項 | — | 做第 66 階段時查到和真的不一樣的地方；使用者決定照建議做，之後只留會影響關卡或常用指令的 |
 
 ## 文件整理（2026-12-18）
 
@@ -256,14 +257,16 @@
 
 ## 第 67 階段：第 66 階段查到的 26 項
 
-做第 66 階段時查到、和真的不一樣的地方，你決定照建議做（2026-12-23）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
+做第 66 階段時查到、和真的不一樣的地方，你決定照建議做（2026-12-23）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。收尾（2026-12-23）補上瀏覽器端測試（e2e/ui-stage67.spec.mjs：curl -v 與 Wikipedia 的轉址，dig、nslookup、host，Wi-Fi 的 `nmcli connection up` 與 Hint 的 journalctl，show ip arp 與 NX-OS 的 show version，主機名稱）與 [status.md](status.md)、[cli.md](cli.md) 的說明。
+
+26 項裡有 10 項關卡用不到、玩家也不會注意到，你決定拿掉不做（2026-12-23）：(m6) SIP 的用戶端工具、(m9) Cisco 的 sysObjectID、(m10) Catalyst 9800 的 sysDescr、(m11) NX-OS 與 FortiGate 的 ifName / ifDescr、(m12) IP-MIB 的計數器與新的表、(m13) NX-OS 與 FortiOS 的 IP-MIB、(m14) SNMP 的路由表、(m20) DNS 封包的 EDNS、(m21) nmcli 的 lo、(m24) nmcli 的 D-Bus active path 編號。從這一階段起，查到的差異只有會影響關卡或常用指令的才寫進 PLAN。做的時候查到、等你決定的在 [PLAN.md](../PLAN.md)。
 
 - (m22)、(m26) Wi-Fi 的 nmcli（2026-12-23）：照 NetworkManager 1.46.0 的 nm-device-wifi.c、nm-supplicant-config.c、nm-secret-agent-simple.c 與 nmcli 的 connections.c、common.c。沒有連上的 wlan0 是 `30 (disconnected)`（原本是 unavailable）。`nmcli connection up` 原本馬上印成功，現在先等連上基地台：engine/sim/wifi.js 記下沒有連上的原因（i.rt.miss），engine/netman.js 的 wifiFailAfter 是多久失敗 —— 找不到基地台 25 秒（`The Wi-Fi network could not be found`）；WPA2 的密碼錯是四向交握被斷線、約 6 秒，nmcli 沒加 --ask 所以 `Secrets were required, but not provided`；WPA3 的密碼錯停在 SAE，NetworkManager 沒有把它算成找到 SSID，25 秒後說的也是找不到網路；802.1X 沒過是 25 秒後要密碼。每一次啟用記在 state.dyn.nmw，journal 印得出來
 - (m25) journal 的 NetworkManager 欄位（2026-12-23）：照 nm-logging.c 與各檔案的 _NMLOG：`device (X)`、`dhcp4 (X)`、`manager: (X): new …` 帶 NM_DEVICE，policy 與整體狀態不帶；INFO 以上沒有任何一筆帶 NM_CONNECTION，所以 nmcli 的 Hint 是靠 `+ NM_DEVICE=` 那一半找到的。_TRANSPORT 改成 journal
 - (m23) 只剩數字的主機名稱（2026-12-23）：設備名稱裡沒有英文字母的（訪客手機 1、1201 號房、備份伺服器 1、工程師 1）用設備的代號（g1、r1201、bak1、eng1）；終端機與伺服器的程式共用 engine/udpsrv.js 的 nameHost
 - (m15) – (m19) dig、nslookup、host（2026-12-23）：照 BIND 9.18.28 的 dig.c、dighost.c、nslookup.c、host.c、masterdump.c，與問 Google、Cloudflare 量到的。原本一般的 `dig <名稱>`（ui/terminal.js）和 `dig @伺服器`（ui/term-dns.js）是兩份程式，這五項的差異大多是兩份不一樣來的；現在三個指令都在 ui/term-dns.js，照線路上的回答（engine/sim/resolve.js 的 q：ans、ns、rcode、aa、ra、ad）印，欄位照 dig 的樣式（TTL 24、類別 32、類型 40、資料 48 欄）
   - (m15) `dig @伺服器 -x <IP>` 向那台伺服器查 PTR（原本把 IP 當成名稱查 A，印出 undefined）；`dig @伺服器 <網域> mx` 是 MX（原本查成 A）；`dig 192.168.1.80`（忘了 -x）照真的是 NXDOMAIN，提示用 -x
-  - (m16) `.local` 的兩行警告在 HEADER 前面；回答有 rd 沒有 ra（沒有開轉送的 BIND）在 flags 後面印 `;; WARNING: recursion requested but not available`，擷取裡的 RA 也一樣
+  - (m16) `.local` 的兩行警告在 HEADER 前面；回答有 rd 沒有 ra（沒有開轉送的 BIND）在 flags 後面印 `;; WARNING: recursion requested but not available`，擷取裡的 RA 也一樣（tcpdump 印成 `NXDomain-`）
   - (m17) engine/dns.js 的 zonesOf：沒有設 origin 的 9 台照記錄推出區域，自己區域裡查不到是 aa 加上那個區域的 SOA，也不會再轉送給上游；dig soa 認得推出來的區域
   - (m18) NODATA：NOERROR、ANSWER 0（別名的話是那筆 CNAME）、Authority 是 SOA，A 記錄也一樣（只有 MX 的 corp.local）；SERVFAIL 是伺服器的回答（帶 EDE），不是逾時。nslookup 印 `*** Can't find …: No answer`、`;; Got SERVFAIL reply from …`，host 印 `has no MX record`、`not found: 2(SERVFAIL)`，預設也問 MX；ping、curl 是 No address associated with hostname。公共 DNS 查委派出去的區域的 MX 會去問權威伺服器，網際網路上有 MX 的網域（關卡的 partner.com）也查得到；轉送器的上游問不到，MX 與反查也是 SERVFAIL
   - (m19) ad：Google、Cloudflare 對有簽章的區域有（example.com、dns.google、根與 dev 這些 TLD 的 NXDOMAIN），HiNet、+cd、com 的 NXDOMAIN（NSEC3 opt-out）、沒有簽章的 google.com 沒有；dnsmasq 轉送時清掉，BIND 轉送器自己驗證
