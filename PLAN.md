@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (m4) Wikipedia 的其他名稱 | ⬜ | 做 (k14) 時查到的：www.wikipedia.org 首頁以外的路徑會轉到 `https://en.wikipedia.org/…`，但遊戲的 DNS 沒有 en.wikipedia.org（真的也是 CNAME 到 dyna.wikimedia.org、同一個位址），`curl -L` 會查不到名稱。加上 en.wikipedia.org 等名稱（CNAME 到 dyna.wikimedia.org）與文章頁的回應（先真的連過去查證） | 小 |
 | (m5) curl 的 HTTP/2 | ⬜ | 做 (k14) 時查到的：真的 curl 8.5 連 https://www.wikipedia.org 會用 ALPN 談成 h2（`* ALPN: server accepted h2`、`* using HTTP/2`、`[HTTP/2] [1] …` 那幾行、`> GET / HTTP/2`、回應是 `HTTP/2 200`），遊戲的 curl 一律是 HTTP/1.1（`--http2`、`--http1.1` 也沒有差別）。照 curl 8.5 做 ALPN 談成 h2 之後的輸出（`-v` 的 ALPN 與 `[HTTP/2]` 那幾行、`> GET / HTTP/2`、`HTTP/2 200`，`--http1.1` 與 `--http2`），只有 ALPN 有 h2 的伺服器才用 | 中等 |
 | (m6) SIP 的用戶端工具 | ⬜ | 做 (k9) 時查到的：Asterisk 的 endpoint 與 REGISTER 做好了，但遊戲裡沒有會註冊或帶帳號密碼的用戶端：nmap 的 sip-enum-users（REGISTER 一個一個分機試）、sip-brute（REGISTER 猜密碼）、SIPVicious 的 svwar 都還沒有，l95 也沒有真的電話。先做 nmap 的 sip-enum-users 與 sip-brute（照 sip.lua 與腳本的原始碼） | 中等 |
 | (m7) IOS 的 show ip arp | ⬜ | 做 (k13) 時查到的：遊戲的 `show ip arp` 把 Loopback、Tunnel 的位址也列成 ARP 的項目，而且沒有最後的 Interface 欄；真的 IOS 只列跑 ARP 的介面（乙太網路、SVI、子介面）上的位址，每一列最後是介面名稱（`Internet  10.1.1.1  -  aabb.cc00.0100  ARPA   GigabitEthernet0/0`）。照實機改 | 小 |
@@ -73,6 +72,8 @@
 | (m25) journal 的 NetworkManager 欄位 | ⬜ | 做 (k18) 時查到的：logging.backend 是 journal 的時候，NetworkManager 的每一筆紀錄帶 NM_DEVICE、NM_CONNECTION 這些欄位（nmcli 啟用失敗的 Hint 就是叫你 `journalctl -xe NM_CONNECTION=<UUID> + NM_DEVICE=eth0`）；遊戲的 journal 沒有這些欄位，照 Hint 打會是 `-- No entries --`。補上（欄位名稱與哪些訊息帶哪些欄位先查證 nm-logging.c） | 小 |
 | (m26) Wi-Fi 的 `nmcli connection up` | ⬜ | 做 (k18) 時查到的：Wi-Fi 的連線找不到基地台、密碼錯的時候，真的 `nmcli connection up` 會等到失敗，原因是 `The Wi-Fi network could not be found`、`Secrets were required, but not provided` 這些（等多久、確切的字要查證）；遊戲的 Wi-Fi 網卡沒有連上的時候照舊馬上印成功。照真的做（等多久、確切的字先查證） | 小 |
 | vsftpd 的 PORT 最後多一個逗號 | ❓ | 做 (m1) 時讀 ipaddrparse.c 查到的：vsf_sysutil_parse_uchar_string_sep 只要求前五段後面還有東西、第六段後面沒有東西，所以 `PORT 10,0,99,10,4,1,`（最後多一個逗號）真的 vsftpd 收（200）；遊戲照逗號切成六段，多一個逗號就是 `500 Illegal PORT command.`。要不要照原始碼改？ | 小 |
+| 其他語言的 Wikipedia | ❓ | 做 (m4) 時查到的：zh.wikipedia.org（台灣的玩家最可能打的）、ja、de… 真的也都是 `CNAME dyna.wikimedia.org`（TTL 86400），遊戲沒有這些名稱（查不到）。zh 的 MediaWiki 有字詞轉換：`/` 轉到 `/wiki/Wikipedia:%E9%A6%96%E9%A1%B5`、`/wiki/路由器` 是 200（`content-language: zh`、`vary` 多了 `Accept-Language`）、`/zh-tw/…` 這些變體路徑用 `s-maxage=3600`、不分 User-Agent，`content-security-policy-report-only` 少了 spenden.wikimedia.de。另外 wikipedia.org 本身真的還有 MX、NS、TXT，遊戲只有 A / AAAA。建議：加上 zh.wikipedia.org（`/wiki/` 與 `/zh-tw/` 這些變體路徑、繁簡標題都對到同一篇），其他語言先不做 | 中等 |
+| dig 的輸出選項與好幾個名稱 | ❓ | 做 (m4) 時在瀏覽器上查到的：遊戲的 dig 只認得 `+short`，`+noall +answer`、`+nocmd`、`+nostats`、`+noquestion` 這些照樣印全部；`dig a.com b.com` 只查第一個（加 `+short` 也一樣）。真的 dig 9.18：`+noall +answer` 只印答案那幾行；一次好幾個名稱每一個都查（各自一段輸出，細節做的時候照 dig.c 查證）。建議：照 BIND 9.18 的 dig.c 做常用的輸出選項（+[no]all、+[no]answer、+[no]question、+[no]authority、+[no]additional、+[no]comments、+[no]cmd、+[no]stats）與好幾個名稱 | 中等 |
 | (m27) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡

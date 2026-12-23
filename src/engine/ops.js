@@ -56,10 +56,12 @@ const skew = (d, secs, k = 1) => secs * ppmOf(d) * 1e-3 * k; // 秒 × ppm × 10
  * dyna.wikimedia.org 是 gdnsd 依地區回答的（DYNA geoip!text-addrs，TTL 180 秒），geo-maps 裡台灣排第一的是新加坡的 eqsin，
  * geo-resources 的 text-addrs：eqsin 是 103.102.166.224 與 2001:df2:e500:ed1a::1。
  * 這個位址反查是 text-lb.eqsin.wikimedia.org（PTR 的 TTL 3600；正查的 A 是 Netbox 產生的，公共 DNS 的快取看到的剩餘時間都在 300 以內，當作 300）；
- * 80 是 HAProxy（一律轉到 HTTPS）、443 是 HAProxy 解開 TLS 再交給 ATS 與 MediaWiki（ui/wmf-web.js）
+ * 80 是 HAProxy（一律轉到 HTTPS）、443 是 HAProxy 解開 TLS 再交給 ATS 與 MediaWiki（ui/wmf-web.js）。
+ * en.wikipedia.org 一樣是「1D IN CNAME dyna.wikimedia.org.」；wikipedia.org 本身是 DYNA（跟 dyna 一樣依地區回答，TTL 180）——
+ * 2026-12-23 問 ns0.wikimedia.org 查過
  */
 export const INET_WIKI = { ip: '103.102.166.224', ip6: '2001:df2:e500:ed1a::1', ptr: 'text-lb.eqsin.wikimedia.org' };
-/** 網際網路上要有 www.wikipedia.org（舊存檔裡沒有，這裡補上）：inet.rr 是有 CNAME、各自有 TTL 的名稱；有 IPv6 的網際網路（inet.dns6）也給 AAAA */
+/** 網際網路上要有 www.wikipedia.org、en.wikipedia.org 與 wikipedia.org（舊存檔裡沒有，這裡補上）：inet.rr 是有 CNAME、各自有 TTL 的名稱；有 IPv6 的網際網路（inet.dns6）也給 AAAA */
 export function ensureInetWiki(d) {
   if (!d.inet || d.inet.transit) return;
   let h = d.inet.hosts.find((x) => x.ip === INET_WIKI.ip);
@@ -67,10 +69,12 @@ export function ensureInetWiki(d) {
   for (const port of [80, 443]) if (!h.services.some((s) => s.proto === 'tcp' && +s.port === port)) h.services.push({ proto: 'tcp', port });
   h.ptr = INET_WIKI.ptr;
   const rr = (d.inet.rr ||= {});
-  if (!rr['www.wikipedia.org']) rr['www.wikipedia.org'] = { cname: 'dyna.wikimedia.org', ttl: 86400 };
+  for (const n of ['www.wikipedia.org', 'en.wikipedia.org']) if (!rr[n]) rr[n] = { cname: 'dyna.wikimedia.org', ttl: 86400 };
+  if (!rr['wikipedia.org']) rr['wikipedia.org'] = { a: INET_WIKI.ip, ttl: 180 };
   if (!rr['dyna.wikimedia.org']) rr['dyna.wikimedia.org'] = { a: INET_WIKI.ip, ttl: 180 };
   if (!rr[INET_WIKI.ptr]) rr[INET_WIKI.ptr] = { a: INET_WIKI.ip, ttl: 300 };
-  if (d.inet.dns6 && !h.ip6) { h.ip6 = INET_WIKI.ip6; rr['dyna.wikimedia.org'].aaaa = INET_WIKI.ip6; }
+  if (d.inet.dns6 && !h.ip6) h.ip6 = INET_WIKI.ip6;
+  if (h.ip6) for (const n of ['dyna.wikimedia.org', 'wikipedia.org']) if (!rr[n].aaaa) rr[n].aaaa = h.ip6;
   if (h.ip6 && !rr[INET_WIKI.ptr].aaaa) rr[INET_WIKI.ptr].aaaa = h.ip6;
 }
 

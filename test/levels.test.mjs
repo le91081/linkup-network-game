@@ -21464,5 +21464,82 @@ console.log('\ncurl -v 的 NewSessionTicket（第 67 階段 (m3)：ui/nmap-srv.j
   ok(n(s147, '172.16.1.25', 25) === null && tlsTickets(s147, 'nosuch', parseIp('172.16.1.25'), 443) === null && tlsTickets(s147, devAt(s147, '172.16.1.25').id, undefined, 443) === null,
     '那個埠不講 TLS（25 是明文、STARTTLS 才交握）、找不到設備、沒有 IPv4 位址：null（curl 照 OpenSSL 的預設）');
 }
+console.log('\nen.wikipedia.org 與 wikipedia.org（第 67 階段 (m4)：engine/ops.js 的 ensureInetWiki、ui/wmf-web.js 的 enWiki）');
+{
+  const { resolveName, transact } = await import('../src/engine/sim.js');
+  const { fmtIp6 } = await import('../src/engine/ip6.js');
+  const { serverFor, replyFor } = await import('../src/ui/term-curl.js');
+  const { wmfReply, wmfCacheClear } = await import('../src/ui/wmf-web.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const s = lv('l20'), W = parseIp('103.102.166.224'), NOW = Date.UTC(2026, 0, 5, 1, 30);
+  // ── DNS ──
+  const en = resolveName(s, 'hq-pc', 'en.wikipedia.org', 0, { nocache: true }), apex = resolveName(s, 'hq-pc', 'wikipedia.org', 0, { nocache: true });
+  ok(en.ok && en.ip === W && en.canonical === 'dyna.wikimedia.org' && en.dnsChain.ttls[0] === 86400 && en.ttl === 180 && apex.ok && apex.ip === W && apex.ttl === 180 && apex.alias == null && apex.canonical === 'wikipedia.org',
+    'en.wikipedia.org 是 dyna.wikimedia.org 的別名（TTL 1 天）；wikipedia.org 本身直接是 A（TTL 180，跟 dyna 一樣依地區回答）');
+  const v6 = lv('l118'), a6 = resolveName(v6, 'pc1', 'wikipedia.org', 0, { nocache: true, type: 'AAAA' }), e6 = resolveName(v6, 'pc1', 'en.wikipedia.org', 0, { nocache: true, type: 'AAAA' });
+  ok(a6.ok && fmtIp6(a6.ip6) === '2001:df2:e500:ed1a::1' && e6.ok && fmtIp6(e6.ip6) === '2001:df2:e500:ed1a::1', '網際網路有 IPv6 的關卡：兩個名稱都有 AAAA');
+  // ── en.wikipedia.org ──
+  wmfCacheClear();
+  const ask = (path, o = {}) => wmfReply({ https: true, host: o.host || 'en.wikipedia.org', path, method: o.m || 'GET', ua: 'curl/8.5.0', now: NOW + (o.t || 0) * 1000, client: '203.0.113.18' });
+  const names = (r) => r.headers.map(([k]) => k).join(',');
+  const hv = (r, k) => (r.headers.find(([n]) => n === k) || [])[1];
+  const EDGE = 'strict-transport-security,report-to,nel,set-cookie,set-cookie', COOK = 'set-cookie,set-cookie,set-cookie', TAIL = 'x-request-id,x-analytics,server-timing';
+  const root = ask('/');
+  ok(root.code === 301 && hv(root, 'location') === 'https://en.wikipedia.org/wiki/Main_Page' && hv(root, 'cache-control') === 's-maxage=1200, must-revalidate, max-age=0' && hv(root, 'content-length') === '0'
+    && names(root) === `date,server,x-content-type-options,cache-control,last-modified,location,content-length,content-type,age,vary,x-cache,x-cache-status,${EDGE},x-client-ip,${COOK},${TAIL}`
+    && hv(root, 'vary') === 'Accept-Encoding,X-Forwarded-Proto,Cookie,Authorization' && hv(root, 'x-cache-status') === 'hit-front' && +hv(root, 'age') < 1200 && hv(root, 'last-modified') === hv(root, 'date'),
+  '「/」：轉到 /wiki/Main_Page 的 301（CDN 放 20 分鐘、一直在快取裡），標頭的名稱與順序照真的');
+  const w1 = ask('/wiki'), w2 = ask('/wiki', { t: 30 });
+  ok(w1.code === 301 && hv(w1, 'x-cache') === 'cp5018 miss, cp5018 miss' && hv(w1, 'age') === '0' && hv(w2, 'x-cache') === 'cp5018 miss, cp5018 hit/1' && hv(w2, 'age') === '30' && hv(w2, 'date') === hv(w1, 'date') && hv(w2, 'server') === hv(w1, 'server'),
+    '「/wiki」也轉到首頁；很少人要的網址第一次是 miss，30 秒後再要是前端快取的 hit/1（age 30、date 與 Pod 不變）');
+  const lc = ask('/wiki/router'), sp = ask('/wiki/Main%20Page'), em = ask('/wiki/'), ix = ask('/w/index.php'), ixr = ask('/w/index.php?title=router');
+  ok(lc.code === 301 && hv(lc, 'location') === 'https://en.wikipedia.org/wiki/Router' && hv(lc, 'cache-control') === 'private, s-maxage=0, max-age=0, must-revalidate, no-transform'
+    && hv(lc, 'vary') === 'Accept-Encoding,X-Forwarded-Proto,Cookie,Authorization,User-Agent' && names(lc) === `date,server,x-content-type-options,last-modified,location,content-length,content-type,age,x-cache,x-cache-status,${EDGE},x-client-ip,cache-control,vary,${COOK},${TAIL}`
+    && hv(sp, 'location') === 'https://en.wikipedia.org/wiki/Main_Page' && hv(em, 'location') === 'https://en.wikipedia.org/wiki/Main_Page' && hv(ix, 'location') === 'https://en.wikipedia.org/wiki/Main_Page'
+    && hv(ixr, 'location') === 'https://en.wikipedia.org/wiki/Router',
+  '標題不是正規的寫法（第一個字小寫、%20 的空白、沒有標題）：301 到正規的網址（private 的 cache-control、vary 多了 User-Agent）');
+  const r1 = ask('/wiki/Router'), r2 = ask('/wiki/Router', { t: 60 });
+  const lm = Date.parse(hv(r1, 'last-modified')), d1 = Date.parse(hv(r1, 'date'));
+  ok(r1.code === 200 && hv(r1, 'x-cache') === 'cp5018 hit, cp5018 miss' && hv(r1, 'x-cache-status') === 'hit-local' && hv(r2, 'x-cache') === 'cp5018 hit, cp5018 hit/1' && hv(r2, 'x-cache-status') === 'hit-front'
+    && +hv(r2, 'age') === +hv(r1, 'age') + 60 && d1 === NOW - +hv(r1, 'age') * 1000 && lm <= d1 && lm >= d1 - 14 * 86400e3 && hv(r1, 'content-length') === String(r1.bytes)
+    && names(r1) === `date,server,x-content-type-options,content-language,accept-ch,reporting-endpoints,content-security-policy,content-security-policy-report-only,last-modified,content-type,age,accept-ranges,x-cache,x-cache-status,${EDGE},set-cookie,x-client-ip,cache-control,vary,${COOK},content-length,${TAIL}`
+    && /^WMF-DP=[0-9a-f]{3};Path=\/;HttpOnly;secure;Expires=Tue, 06 Jan 2026 00:00:00 GMT$/.test(r1.headers.filter(([k]) => k === 'set-cookie')[2][1])
+    && r1.body.includes('<title>Router - Wikipedia</title>') && r1.body.includes('<link rel="canonical" href="https://en.wikipedia.org/wiki/Router">'),
+  '文章：第一次是後端放了一陣子的那一份（hit-local），之後是前端的 hit/1；last-modified 不早於 14 天前（$wgCdnMaxAge）；當天午夜到期的 WMF-DP');
+  const csp = hv(r1, 'content-security-policy'), ro = hv(r1, 'content-security-policy-report-only');
+  ok(csp.length === 4541 && csp.startsWith("script-src 'unsafe-eval' blob: 'self' meta.wikimedia.org *.wikimedia.org *.wikipedia.org") && csp.endsWith("object-src 'none'; report-uri /w/api.php?action=cspreport&format=json; report-to csp-report-to-endpoint")
+    && ro.length === 2945 && ro.endsWith("script-src-attr 'none'") && ro.includes('spenden.wikimedia.de') && !csp.includes('spenden'),
+  '兩個 CSP 跟真的一樣長（4541 與 2945 個字元：真的送的網域清單）');
+  const dns = ask('/wiki/DNS'), main = ask('/wiki/Main_Page'), paren = ask('/w/index.php?title=Router_%28computing%29');
+  ok(dns.code === 200 && dns.body.includes('<title>Domain Name System - Wikipedia</title>') && dns.body.some((l) => l.includes('(Redirected from <a href="/w/index.php?title=DNS&amp;redirect=no" class="mw-redirect" title="DNS">DNS</a>)'))
+    && dns.body.includes('<link rel="canonical" href="https://en.wikipedia.org/wiki/Domain_Name_System">') && main.body.includes('<title>Wikipedia, the free encyclopedia</title>')
+    && hv(main, 'last-modified') === 'Mon, 05 Jan 2026 00:00:00 GMT' && hv(main, 'x-cache-status') === 'hit-front' && paren.code === 200 && paren.body.some((l) => l.includes(' page-Router_computing rootpage-Router_computing ')),
+  '重新導向的頁（DNS）回目標的文章、多一行 Redirected from；首頁每天 00:00 換、一直在快取裡；index.php?title= 直接回文章（body 的 class 照 escapeClass）');
+  const m1 = ask('/wiki/No_such_page'), m2 = ask('/wiki/No_such_page', { m: 'HEAD', t: 5 });
+  ok(m1.code === 404 && hv(m1, 'transfer-encoding') === 'chunked' && !hv(m1, 'content-length') && hv(m1, 'x-cache-status') === 'miss' && m1.body.includes('<b>Wikipedia does not have an article with this exact name.</b>')
+    && m1.body.includes('<title>No such page - Wikipedia</title>') && !hv(m1, 'last-modified') && m2.code === 404 && hv(m2, 'content-length') === String(m2.bytes) && hv(m2, 'x-cache') === 'cp5018 miss, cp5018 hit/1',
+  '沒有的文章：404（Wikipedia does not have an article with this exact name.），第一次 MediaWiki 一邊產生一邊送（chunked），之後在快取裡');
+  const f = ask('/foo'), ab = ask('/a/b?c=1');
+  ok(f.code === 404 && hv(f, 'cache-control') === 's-maxage=600' && hv(f, 'content-type') === 'text/html; charset=utf-8' && f.body.includes('<meta http-equiv="refresh" content="3;url=/wiki/foo" />')
+    && f.body.includes('<p>Redirecting to <a href="/wiki/foo">/wiki/foo</a>…</p>') && ab.body.includes('<p>Did you mean <a href="/wiki/a/b?c=1">/wiki/a/b?c=1</a>?</p>') && ab.body.includes('<a class="home" href="/">Go back home</a>')
+    && !ab.body.some((l) => l.includes('refresh')) && f.body[f.body.length - 1] === '<!-- 404.php -->',
+  '/wiki/ 以外的路徑：errorpages/404.php（沒有 . 與 / 的 3 秒後轉到 /wiki/路徑，不然問 Did you mean）');
+  const post = ask('/wiki/Router', { m: 'POST' });
+  ok(post.code === 200 && hv(post, 'x-cache') === 'cp5018 hit, cp5018 pass' && hv(post, 'transfer-encoding') === 'chunked', 'POST：不查前端快取直接往後送（pass）');
+  const again = ask('/wiki/Router', { t: -600 });
+  ok(hv(again, 'x-cache-status') === 'hit-local', '模擬時鐘倒退（重開關卡）：前端快取當作沒來過');
+  // ── wikipedia.org 與其他名稱 ──
+  const ap = ask('/', { host: 'wikipedia.org' }), ap2 = ask('/wiki/Router', { host: 'wikipedia.org' }), zh = ask('/', { host: 'zh.wikipedia.org' });
+  ok(ap.code === 301 && hv(ap, 'location') === 'https://www.wikipedia.org/' && hv(ap, 'content-length') === '274' && hv(ap, 'vary') === 'X-Forwarded-Proto' && hv(ap, 'content-type') === 'text/html; charset=iso-8859-1'
+    && names(ap) === `date,server,location,content-length,content-type,age,vary,x-cache,x-cache-status,${EDGE},x-client-ip,${COOK},${TAIL}` && hv(ap2, 'location') === 'https://www.wikipedia.org/wiki/Router'
+    && hv(ap2, 'content-length') === '285' && zh.code === 400,
+  'wikipedia.org：301 轉到 www 的同一個路徑（Apache 的 301 頁，真的是 274 / 285 個位元組）；遊戲沒有的名稱照舊是 HAProxy 的 400');
+  // ── curl 走到這裡 ──
+  const t443 = transact(s, 'hq-pc', { proto: 'tcp', dst: W, dport: 443 }), x = serverFor(s, t443, 443, W, 'en.wikipedia.org');
+  const cr = replyFor(x, { host: 'en.wikipedia.org', port: 443, path: '/wiki/Ethernet', https: true, method: 'GET', now: NOW });
+  ok(x.wmf && cr.code === 200 && cr.body.includes('<title>Ethernet - Wikipedia</title>') && hv(cr, 'x-client-ip') === '203.0.113.18', 'curl https://en.wikipedia.org/wiki/Ethernet：交給 Wikimedia 的模型，看到的是 NAT 之後的位址');
+  wmfCacheClear();
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
