@@ -267,11 +267,12 @@ export function prepWifi(state) {
     for (const i of d.ifaces) {
       if (i.bind.t !== 'wlan') continue;
       const w = i.wifi || {};
+      // i.rt.miss：為什麼沒有連上（nmcli 用）—— off（無線電關著）、ssid（找不到，或基地台不讓它連）、psk / sae / wep（密碼錯）、eap（802.1X 沒過）
       if (!w.ssid) { i.rt.note = '尚未選擇無線網路'; continue; }
       // 有線優先的設備（攝影機）：網路線接上、有連線，Wi-Fi 就自己關掉
-      if ((CATALOG[d.model] || {}).wiredFirst && d.ports.some((p) => rt.links[d.id + ':' + p.id])) { i.rt.note = '已經接了網路線：這台設備有線優先，Wi-Fi 自動關閉'; delete assocMem[d.id + '/' + i.id]; continue; }
+      if ((CATALOG[d.model] || {}).wiredFirst && d.ports.some((p) => rt.links[d.id + ':' + p.id])) { i.rt.note = '已經接了網路線：這台設備有線優先，Wi-Fi 自動關閉'; i.rt.miss = 'off'; delete assocMem[d.id + '/' + i.id]; continue; }
       const caps = CATALOG[d.model].wifiCaps || ['open', 'wep', 'wpa2', 'wpa3'];
-      let best = null, why = `找不到無線網路「${w.ssid}」— 不在任何基地台的訊號範圍內`;
+      let best = null, miss = 'ssid', why = `找不到無線網路「${w.ssid}」— 不在任何基地台的訊號範圍內`;
       const cands = [];
       for (const ap of aps) {
         if (!meshServes(state, ap)) {
@@ -294,10 +295,15 @@ export function prepWifi(state) {
           { const mf = macFilterWhy(s, i.rt.mac, d.name); if (mf) { why = mf; return; } }
           if (s.sec === 'wpa2ent') {
             const a = rt.auth.ent[d.id + '/' + i.id];
-            if (!a || !a.ok) { why = `「${s.name}」的 802.1X 驗證沒有通過：${(a && a.why) || '等待驗證'}`; return; }
+            if (!a || !a.ok) { why = `「${s.name}」的 802.1X 驗證沒有通過：${(a && a.why) || '等待驗證'}`; miss = 'eap'; return; }
           } else if (s.sec && s.sec !== 'open') {
             if ((s.pass || '').length < 8) { why = `「${s.name}」的密碼少於 8 個字元，基地台無法啟用加密`; return; }
-            if ((w.pass || '') !== s.pass) { why = `無線網路「${s.name}」的密碼錯誤`; return; }
+            if ((w.pass || '') !== s.pass) {
+              why = `無線網路「${s.name}」的密碼錯誤`;
+              // 基地台有 WPA3、用戶端也會的話，wpa_supplicant 優先用 SAE
+              miss = s.sec === 'wep' ? 'wep' : SEC_MODES[s.sec].includes('wpa3') && caps.includes('wpa3') ? 'sae' : 'psk';
+              return;
+            }
           }
           // 6 GHz：基地台與用戶端都支援、SSID 用 WPA3（用戶端也要會 WPA3）、訊號 -65 dBm 以上就優先用
           const six = has6(ap, state) && (CATALOG[d.model] || {}).band6 && on6(s) && caps.includes('wpa3') && rf.rssi6 >= -65;
@@ -309,7 +315,7 @@ export function prepWifi(state) {
           if (!best || rssi > best.rssi) best = c;
         });
       }
-      if (!best) { i.rt.note = why; delete assocMem[d.id + '/' + i.id]; continue; }
+      if (!best) { i.rt.note = why; i.rt.miss = miss; delete assocMem[d.id + '/' + i.id]; continue; }
       // 漫遊：用戶端不會一看到更好的基地台就換（sticky client）— 目前的訊號還有 -75 dBm 以上就繼續用。
       // WLAN 開了 802.11k/v，基地台會提供鄰近基地台的清單、建議用戶端換過去 (BSS Transition)：好 8 dB 以上就換
       const memKey = d.id + '/' + i.id, prev = assocMem[memKey];

@@ -271,6 +271,18 @@ function stamp(mode, e, ctx, prev) {
 }
 
 // ───────────── 欄位 ─────────────
+/**
+ * NetworkManager 1.46 直接寫 journal（libnm-log-core/nm-logging.c）：紀錄的等級、領域、單調時間，知道是哪張網卡的再加 NM_DEVICE。
+ * 哪些知道：nm-device-logging.h（device (X)）、nm-dhcp-client-logging.h（dhcp4 (X)）、nm-manager.c 的 _NMLOG2（manager: (X): new …）；
+ * policy、manager 的整體狀態、wpa_supplicant 的設定不知道。NM_CONNECTION 只有 debug 等級的 active-connection 帶
+ */
+function nmFields(e) {
+  const m = e.m.replace(/^<\w+>\s+\[[\d.]+\] /, ''), dev = /^(?:device|dhcp[46]|manager:) \(([^)]+)\)/.exec(m);
+  const dom = /^dhcp4 /.test(m) ? 'DHCP4' : /^dhcp6 /.test(m) ? 'DHCP6' : /^Config: /.test(m) ? 'SUPPLICANT' : /^device \(\w+\): (no secrets|link timed)/.test(m) ? 'WIFI'
+    : /^device \(\w+\): (Activation: \(wifi\)|supplicant )/.test(m) ? 'WIFI,DEVICE' : /^(device|manager:) \(|^policy: auto-activating/.test(m) ? 'DEVICE' : 'CORE';
+  const t = e.mono.toFixed(6);
+  return [['NM_LOG_LEVEL', e.p <= 4 ? 'WARN' : 'INFO'], ['NM_LOG_DOMAINS', dom], ['TIMESTAMP_MONOTONIC', t], ['TIMESTAMP_BOOTTIME', t], ['NM_DEVICE', dev && dev[1]]];
+}
 /** 一筆紀錄存著的欄位（照寫進檔案的先後：常見的值先被寫進去，sd_journal 照位置讀出來） */
 export function fieldsOf(e, ctx) {
   const f = [];
@@ -285,7 +297,9 @@ export function fieldsOf(e, ctx) {
   add('_TRANSPORT', e.tr);
   add('SYSLOG_IDENTIFIER', e.id);
   if (e.tr === 'kernel') { add('_KERNEL_SUBSYSTEM', /^(tg3|e1000e|igb|vmxnet3) /.test(e.m) ? 'pci' : null); }
-  if (e.tr === 'syslog' && e.pid != null) add('SYSLOG_PID', e.pid);
+  const nm = e.id === 'NetworkManager' && e.tr === 'journal' ? nmFields(e) : null;
+  if ((e.tr === 'syslog' || nm) && e.pid != null) add('SYSLOG_PID', e.pid);
+  if (nm) for (const [k, v] of nm) add(k, v);
   if (e.about) { add('UNIT', e.about); add('MESSAGE_ID', e.x && e.x.MESSAGE_ID || (/^Started /.test(e.m) || /^Finished /.test(e.m) ? '39f53479d3a045ac8e11786248231fbf' : /^Starting /.test(e.m) ? '7d4958e842da4a758f6c1cdc7b36dcc5' : null)); }
   else if (e.x && e.x.MESSAGE_ID) add('MESSAGE_ID', e.x.MESSAGE_ID);
   // syslog(3) 自己加的時間：glibc 的 "%h %e %T "（日期是空白補齊：Jan  5）

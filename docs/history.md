@@ -258,6 +258,9 @@
 
 做第 66 階段時查到、和真的不一樣的地方，你決定照建議做（2026-12-23）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
 
+- (m22)、(m26) Wi-Fi 的 nmcli（2026-12-23）：照 NetworkManager 1.46.0 的 nm-device-wifi.c、nm-supplicant-config.c、nm-secret-agent-simple.c 與 nmcli 的 connections.c、common.c。沒有連上的 wlan0 是 `30 (disconnected)`（原本是 unavailable）。`nmcli connection up` 原本馬上印成功，現在先等連上基地台：engine/sim/wifi.js 記下沒有連上的原因（i.rt.miss），engine/netman.js 的 wifiFailAfter 是多久失敗 —— 找不到基地台 25 秒（`The Wi-Fi network could not be found`）；WPA2 的密碼錯是四向交握被斷線、約 6 秒，nmcli 沒加 --ask 所以 `Secrets were required, but not provided`；WPA3 的密碼錯停在 SAE，NetworkManager 沒有把它算成找到 SSID，25 秒後說的也是找不到網路；802.1X 沒過是 25 秒後要密碼。每一次啟用記在 state.dyn.nmw，journal 印得出來
+- (m25) journal 的 NetworkManager 欄位（2026-12-23）：照 nm-logging.c 與各檔案的 _NMLOG：`device (X)`、`dhcp4 (X)`、`manager: (X): new …` 帶 NM_DEVICE，policy 與整體狀態不帶；INFO 以上沒有任何一筆帶 NM_CONNECTION，所以 nmcli 的 Hint 是靠 `+ NM_DEVICE=` 那一半找到的。_TRANSPORT 改成 journal
+- (m23) 只剩數字的主機名稱（2026-12-23）：設備名稱裡沒有英文字母的（訪客手機 1、1201 號房、備份伺服器 1、工程師 1）用設備的代號（g1、r1201、bak1、eng1）；終端機與伺服器的程式共用 engine/udpsrv.js 的 nameHost
 - (m15) – (m19) dig、nslookup、host（2026-12-23）：照 BIND 9.18.28 的 dig.c、dighost.c、nslookup.c、host.c、masterdump.c，與問 Google、Cloudflare 量到的。原本一般的 `dig <名稱>`（ui/terminal.js）和 `dig @伺服器`（ui/term-dns.js）是兩份程式，這五項的差異大多是兩份不一樣來的；現在三個指令都在 ui/term-dns.js，照線路上的回答（engine/sim/resolve.js 的 q：ans、ns、rcode、aa、ra、ad）印，欄位照 dig 的樣式（TTL 24、類別 32、類型 40、資料 48 欄）
   - (m15) `dig @伺服器 -x <IP>` 向那台伺服器查 PTR（原本把 IP 當成名稱查 A，印出 undefined）；`dig @伺服器 <網域> mx` 是 MX（原本查成 A）；`dig 192.168.1.80`（忘了 -x）照真的是 NXDOMAIN，提示用 -x
   - (m16) `.local` 的兩行警告在 HEADER 前面；回答有 rd 沒有 ra（沒有開轉送的 BIND）在 flags 後面印 `;; WARNING: recursion requested but not available`，擷取裡的 RA 也一樣

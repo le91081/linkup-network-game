@@ -12,7 +12,7 @@ import { fmtIp6 } from './ip6.js';
 import { ramOf } from './proctab.js';
 import { bootIdAt, dmiOf, machineIdOf, uuidDashed } from './dmi.js';
 import { jrEvents } from './jrlog.js';
-import { nmLog, nmRunsOf } from './netman.js';
+import { nmConName, nmConUuid, nmLog, nmRunsOf, nmWifiLog, nmWifiRunsOf } from './netman.js';
 
 const UPTIME0 = 273600; // 關卡開始時已經開機多久（engine/ops.js 的 UPTIME0；不 import ops.js，免得循環）
 const LOG = { kern: 0, user: 1, mail: 2, daemon: 3, auth: 4, syslog: 5, cron: 9, authpriv: 10 };
@@ -234,7 +234,7 @@ function bootEntries(state, dev, bt, end, o, out) {
   const nm = by.nm;
   unit(nm, 'Network Manager');
   if (nm) {
-    const N = (mono, m, pr = 6) => D(mono, nm, `<${pr <= 4 ? 'warn' : 'info'}>  [${((o.wall ? o.wall(at(mono)) : at(mono) * 1000) / 1000).toFixed(4)}] ${m}`, pr);
+    const N = (mono, m, pr = 6) => D(mono, nm, `<${pr <= 4 ? 'warn' : 'info'}>  [${((o.wall ? o.wall(at(mono)) : at(mono) * 1000) / 1000).toFixed(4)}] ${m}`, pr, 'journal');
     N(nm.t + 0.02, `NetworkManager (version 1.46.0) is starting... (boot:${uuidDashed(bt.id)})`);
     N(nm.t + 0.02, 'Read config: /etc/NetworkManager/NetworkManager.conf (lib: no-mac-addr-change.conf)');
     N(nm.t + 0.05, 'manager[0x5f0c2a1e6000]: monitoring kernel firmware directory \'/lib/firmware\'.'.replace('5f0c2a1e6000', (0x5600000000000 + (hash(dev.id + bt.key) >>> 0) * 4096).toString(16)));
@@ -299,6 +299,13 @@ function bootEntries(state, dev, bt, end, o, out) {
       };
       runs.forEach((r, m) => nmLog(r, end, { ...o2, skip: m === 0 && boot0 }, (t, msg, pr) => N(t - bt.b, msg, pr)));
     });
+    // Wi-Fi：沒有連上的時候打的 nmcli connection up（開機時的自動連線沒有寫）
+    for (const i of (dev.ifaces || []).filter((x) => x.bind && x.bind.t === 'wlan')) {
+      for (const r of nmWifiRunsOf(state, dev, i, bt.key)) {
+        const of = { ...i, wifi: { ...i.wifi, ssid: r.ssid } };
+        nmWifiLog(r, { dev: i.id, con: nmConName(of), uuid: nmConUuid(dev, of), glob: lastAct == null, fmt: fmtIp }, (t, msg, pr) => N(t - bt.b, msg, pr));
+      }
+    }
   }
   const pk = by.polkitd;
   unit(pk, 'Authorization Manager');
@@ -564,7 +571,7 @@ function shutdown(bt, end, E, S, K, by, o, lg, tab) {
     const t = mono - 0.2 + k * 0.03;
     S(t, `Stopping ${u} - ${d}...`, u);
     if (u === 'rsyslog.service' && by.rsyslog) E(t + 0.01, { id: 'rsyslogd', pid: by.rsyslog.pid, comm: 'rsyslogd', exe: '/usr/sbin/rsyslogd', unit: 'rsyslog.service', m: `[origin software="rsyslogd" swVersion="8.2312.0" x-pid="${by.rsyslog.pid}" x-info="https://www.rsyslog.com"] exiting on signal 15.` });
-    if (u === 'NetworkManager.service' && by.nm) E(t + 0.01, { id: 'NetworkManager', pid: by.nm.pid, comm: 'NetworkManager', exe: '/usr/sbin/NetworkManager', unit: 'NetworkManager.service', m: `<info>  [${(o.wall ? o.wall(bt.b + t + 0.01) / 1000 : 0).toFixed(4)}] caught SIGTERM, shutting down normally.` });
+    if (u === 'NetworkManager.service' && by.nm) E(t + 0.01, { id: 'NetworkManager', pid: by.nm.pid, comm: 'NetworkManager', exe: '/usr/sbin/NetworkManager', unit: 'NetworkManager.service', m: `<info>  [${(o.wall ? o.wall(bt.b + t + 0.01) / 1000 : 0).toFixed(4)}] caught SIGTERM, shutting down normally.`, tr: 'journal' });
     if (u === 'cron.service' && by.cron) E(t + 0.01, { id: 'cron', pid: by.cron.pid, comm: 'cron', exe: '/usr/sbin/cron', unit: 'cron.service', m: '(CRON) INFO (Shutting down)', f: LOG.cron });
     S(t + 0.02, `${u}: Deactivated successfully.`, u, 6, { x: { MESSAGE_ID: '7ad2d189f7e94e70a38c781354912448' } });
     S(t + 0.02, `Stopped ${u} - ${d}.`, u);

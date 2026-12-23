@@ -21659,5 +21659,57 @@ console.log('\ndig、nslookup、host（第 67 階段 (m15) – (m19)：ui/term-d
   ok(!ad('dig www.example.com', s04, 'pc-1') && ad('dig www.example.com', s178, 'pc-1') && !ad('dig intranet.corp.local', s178, 'pc-1') && ad('dig www.corp.example', s211, 'adm') === !!sim.resolveName(s211, 'adm', 'www.corp.example', 0, { nocache: true }).ad,
     '家用路由器的 dnsmasq 把 ad 清掉；BIND 轉送器自己驗證，有 ad；權威的回答沒有');
 }
+console.log('\nNetworkManager 的 Wi-Fi 與 journal 欄位、主機名稱（第 67 階段 (m22)、(m23)、(m25)、(m26)：engine/netman.js、engine/journal.js、ui/term-journal.js、engine/udpsrv.js 的 nameHost）');
+{
+  const N = await import('../src/engine/netman.js');
+  const { journalctlCmd, journalCtx } = await import('../src/ui/term-journal.js');
+  const { deviceTime, hostZone } = await import('../src/engine/ops.js');
+  const { hostOf, nameHost } = await import('../src/engine/udpsrv.js');
+  const { advance } = await import('../src/engine/sim.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id, solve = true) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); if (solve) L.solve(s); settle(s); return s; };
+  const wl = (s, d) => s.devices[d].ifaces.find((i) => i.bind.t === 'wlan');
+  // ── (m22)、(m26) 沒有連上的原因 ──
+  const s33 = lv('l33', false), nb = s33.devices.nb, w33 = wl(s33, 'nb'), s14 = lv('l14', false);
+  ok(w33.rt.miss === 'psk' && !w33.rt.link && wl(s14, 'nb1').rt.miss === 'ssid', 'WPA2 的密碼錯是 psk、不在範圍內是 ssid');
+  const s33b = lv('l33'); wl(s33b, 'nb').wifi.pass = 'nope'; settle(s33b);
+  const s13 = lv('l13'), sec = (sc, model) => { const s = structuredClone(s13), d = s.devices.nb, ap = Object.values(s.devices).find((x) => x.wifi && x.wifi.ssids); ap.wifi.ssids[0].sec = sc; d.model = model || d.model; wl(s, 'nb').wifi.pass = 'wrong-pass'; settle(s); return wl(s, 'nb').rt.miss; };
+  ok(wl(s33b, 'nb').rt.miss === 'eap' && wl(lv('l33'), 'nb').rt.miss === undefined, '802.1X 沒過是 eap；連上的沒有原因');
+  ok(sec('wpa2') === 'psk' && sec('wpa3') === 'sae' && sec('wpa2wpa3') === 'sae' && sec('wep') === 'wep', 'WPA3 與混合模式的密碼錯是 sae（wpa_supplicant 優先用 SAE）、WEP 另外算');
+  ok(Math.abs(N.wifiFailAfter('psk') - 6.3) < 1e-9 && N.wifiFailAfter('ssid') === 25 && N.wifiFailAfter('sae') === 25 && N.wifiFailAfter('eap') === 25 && N.wifiFailAfter('wep') > 48, '多久失敗：四向交握對不起來約 6 秒、關聯逾時 25 秒、WEP 等到 DHCP 逾時');
+  const con = N.nmConName(w33), uuid = N.nmConUuid(nb, w33);
+  ok(con === 'netplan-wlan0-Corp' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(uuid) && N.nmConName({ id: 'wlan0', bind: { t: 'wlan' }, wifi: { ssid: '' } }) === null, '連線的名稱與 UUID（沒有設 SSID 的 Wi-Fi 沒有連線）');
+  // ── journal ──
+  const J = (s, id, args) => { const d = s.devices[id]; return journalctlCmd(args.split(' '), { ...journalCtx(s, d, { nowMs: deviceTime(s, d).ms, zone: hostZone(d), host: () => hostOf(d), user: 'user', mac: () => '00:11:22:33:44:55', ip: () => null, dhcp: () => true, carrier: () => false, gw: () => false }), tty: false, cols: 200, env: {}, root: true, uid: 0 }).out; };
+  const hint = `-xe NM_CONNECTION=${uuid} + NM_DEVICE=wlan0 -o cat`, none = J(s33, 'nb', hint).length;
+  N.nmWifiStart(s33, nb, w33);
+  advance(s33, 10);
+  const lg = J(s33, 'nb', hint), at = (re) => lg.findIndex((l) => re.test(l));
+  ok(none === 0 && at(/Activation: starting connection 'netplan-wlan0-Corp'/) >= 0 && at(/access point 'netplan-wlan0-Corp' has security, but secrets are required\.$/) < at(/and secrets exist\. {2}No new secrets needed\.$/)
+    && at(/4way_handshake -> disconnected$/) < at(/disconnected during association, asking for new key$/) && at(/config -> need-auth \(reason 'supplicant-disconnect'/) < at(/<warn> .*no secrets: No agents were available for this request\.$/)
+    && at(/need-auth -> failed \(reason 'no-secrets'/) < at(/<warn> .*Activation: failed for connection 'netplan-wlan0-Corp'$/) && at(/failed -> disconnected/) === lg.length - 1,
+  '照 nmcli 的 Hint 打 journalctl 找得到這一次啟用：要密碼、四向交握斷線、no-secrets');
+  ok(!lg.some((l) => /policy:|Config:|NetworkManager state/.test(l)) && J(s33, 'nb', '-u NetworkManager -o cat').some((l) => /Config: added 'psk' value '<hidden>'$/.test(l)), 'policy、整體狀態、Config: added 沒有 NM_DEVICE（-u NetworkManager 才看得到）');
+  N.nmWifiStart(s14, s14.devices.nb1, wl(s14, 'nb1')); advance(s14, 26);
+  const l14 = J(s14, 'nb1', '-o cat NM_DEVICE=wlan0');
+  ok(l14.some((l) => /association took too long, failing activation$/.test(l)) && l14.some((l) => /config -> failed \(reason 'ssid-not-found'/.test(l)) && !l14.some((l) => /associating/.test(l)), '找不到基地台：25 秒後 ssid-not-found，沒有進到 associating');
+  // 被下一次啟用打斷；重新開機之後是另一次開機的紀錄
+  const s2 = lv('l33', false), n2 = s2.devices.nb; N.nmWifiStart(s2, n2, wl(s2, 'nb')); advance(s2, 2); N.nmWifiStart(s2, n2, wl(s2, 'nb')); advance(s2, 8);
+  const l2 = J(s2, 'nb', '-o cat NM_DEVICE=wlan0');
+  ok(l2.filter((l) => /starting connection/.test(l)).length === 2 && l2.some((l) => /config -> deactivating \(reason 'new-activation'/.test(l)) && l2.filter((l) => /no-secrets/.test(l)).length === 1, '還在等的時候再啟用一次：前一次是 new-activation');
+  // 連上而且拿到位址
+  const s3 = lv('l33', false), n3 = s3.devices.nb; N.nmWifiStart(s3, n3, wl(s3, 'nb')); advance(s3, 5); N.nmWifiEnd(s3, n3, wl(s3, 'nb'), { ok: 3.2, miss: null, f: null, got: 4.3, ip: 0xc0a80a32, gw: true });
+  const l3 = J(s3, 'nb', '-o cat NM_DEVICE=wlan0');
+  ok(l3.some((l) => /Stage 2 of 5 \(Device Configure\) successful\. Connected to wireless network "Corp"$/.test(l)) && l3.some((l) => /dhcp4 \(wlan0\): state changed new lease, address=192\.168\.10\.50$/.test(l)) && /Activation: successful, device activated\.$/.test(l3.at(-1)), '連得上的：Stage 2 successful、租約、device activated');
+  // ── (m25) 欄位 ──
+  const s71 = lv('l71'), v = J(s71, 'pc-a', '-u NetworkManager -o json --no-pager').map((l) => JSON.parse(l)).filter((e) => e.SYSLOG_IDENTIFIER === 'NetworkManager'), dv = v.filter((e) => /\] device \(eth0\)/.test(e.MESSAGE));
+  ok(dv.length && dv.every((e) => e.NM_DEVICE === 'eth0' && e.NM_LOG_DOMAINS === 'DEVICE' && e._TRANSPORT === 'journal' && e.SYSLOG_PID === e._PID && !e.SYSLOG_TIMESTAMP) && v.some((e) => /manager: \(eth0\): new Ethernet/.test(e.MESSAGE) && e.NM_DEVICE === 'eth0'),
+    'device、manager: (eth0): new 帶 NM_DEVICE；直接寫 journal（_TRANSPORT=journal）');
+  ok(v.filter((e) => /\] (policy|manager): (?!\()/.test(e.MESSAGE)).every((e) => !e.NM_DEVICE) && v.every((e) => !e.NM_CONNECTION && e.NM_LOG_LEVEL === (e.PRIORITY === '4' ? 'WARN' : 'INFO') && /^\d+\.\d{6}$/.test(e.TIMESTAMP_MONOTONIC)), 'policy 與整體狀態不帶；INFO 以上沒有 NM_CONNECTION；NM_LOG_LEVEL 照等級');
+  // ── (m23) 主機名稱 ──
+  const h = (id, d) => hostOf(lv(id, false).devices[d]);
+  ok(h('l15', 'g1') === 'g1' && h('l86', 'r1201') === 'r1201' && h('l196', 'bak1') === 'bak1' && h('l219', 'eng6') === 'eng6' && h('l33', 'nb') === 'nb' && h('l71', 'pc-a') === 'pc-a', '名稱裡只有數字的用設備的代號（bak1、eng6、r1201）');
+  ok(LEVELS.every((L) => Object.values(L.setup().devices).every((d) => d.kind !== 'host' || /[a-z]/.test(hostOf(d)))) && nameHost({ name: '自動化主機', id: 'x9', ansible: {} }) === 'ansible' && hostOf({ name: '工程師 1', id: 'eng1', sysHost: { stat: 'web01' } }) === 'web01', '每一關的主機名稱都有英文字母；hostnamectl 改過的照改過的');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

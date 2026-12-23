@@ -48,8 +48,9 @@ import { dmesgRun, dmesgFollow, kmsgOf, kmsgClear } from './term-dmesg.js';
 import { pagerKey, pagerPaint, pagerStart } from './term-pager.js';
 import { jrAdd, jrEvents } from '../engine/jrlog.js';
 import { bootsOf } from '../engine/journal.js';
-import { nmUp, nmView, nmCur, nmPhase, nmGrant, NM_LEAD, NM_DORA, NM_V6 } from '../engine/netman.js';
+import { nmConName, nmConUuid, nmUp, nmView, nmCur, nmPhase, nmGrant, nmWifiEnd, nmWifiStart, wifiFailAfter, NM_DHCP_TIMEOUT, NM_LEAD, NM_DORA, NM_V6, WIFI_JOIN, WIFI_SCAN } from '../engine/netman.js';
 import { bootIdOf, dmiOf, machineIdOf, uuidDashed } from '../engine/dmi.js';
+import { nameHost } from '../engine/udpsrv.js';
 import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu, DHCP6_PREF, DHCP6_VALID } from '../engine/sim6.js';
@@ -158,19 +159,11 @@ const HELP = [
 const SVC_NAME = { 20: 'ftp-data', 21: 'ftp', 22: 'ssh', 23: 'telnet', 25: 'smtp', 53: 'domain', 80: 'http', 88: 'kerberos', 110: 'pop3', 111: 'sunrpc', 143: 'imap2', 179: 'bgp', 389: 'ldap', 443: 'https', 445: 'microsoft-ds',
   465: 'submissions', 514: 'shell', 587: 'submission', 636: 'ldaps', 873: 'rsync', 993: 'imaps', 995: 'pop3s', 1433: 'ms-sql-s', 2049: 'nfs', 3306: 'mysql', 3389: 'ms-wbt-server', 5432: 'postgresql', 8080: 'http-alt' };
 
-/** netplan 產生的 NetworkManager 連線名稱（netplan 1.0 的 src/nm.c：沒有另外取名的叫 netplan-<網卡>，Wi-Fi 每個基地台一個 netplan-<網卡>-<SSID>；沒有設 SSID 的 Wi-Fi 沒有連線） */
-export const nmConName = (i) => (i.bind && i.bind.t === 'wlan' ? (i.wifi && i.wifi.ssid ? `netplan-${i.id}-${i.wifi.ssid}` : null) : `netplan-${i.id}`);
-/** 連線的 UUID：eth 網卡跟 journal（engine/journal.js）的 NetworkManager 開機紀錄用同一個算法，其他的照網卡名稱（Wi-Fi 再加上 SSID）算 */
-export function nmConUuid(d, i) {
-  const k = d.ifaces.filter((x) => /^eth\d+$/.test(x.id)).indexOf(i);
-  return uuidDashed(machineIdOf({ id: d.id + (k >= 0 ? '#nm' + k : '#nm-' + i.id + (i.bind && i.bind.t === 'wlan' ? '-' + i.wifi.ssid : '')), model: '', name: '' }));
-}
-
 export function buildTerminal(ctx, body) {
   const { app } = ctx;
   let dev = ctx.dev; // 卡住的連線等到結果的時候，設備的物件可能已經換過一個（復原 / 重做）：見 waitConn
   // 電腦與伺服器都是 Linux：提示字元是「使用者@主機名稱:~$」
-  const HOST = dev.git ? 'backup' : dev.name.replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase() || (dev.ansible ? 'ansible' : dev.id.replace(/[^\w-]+/g, '-').toLowerCase());
+  const HOST = nameHost(dev);
   const USER = dev.git || dev.ansible || dev.tf ? 'netops' : dev.docker ? 'admin' : 'user';
   /** 這一次開機的時間（模擬的時鐘；關卡開始以來沒有重新開機過是 null） */
   const bootT = () => { const c = (app.state.dyn && app.state.dyn.clk && app.state.dyn.clk[dev.id]) || {}; return c.boot ?? null; };
@@ -1948,10 +1941,14 @@ export function buildTerminal(ctx, body) {
       for (let k = 0; k < 1000; k++) {
         const S = app.state, D = S.devices[d.id], I = D && D.ifaces.find((x) => x.id === i.id);
         if (!I) return 'fail';
-        if (!I.rt.link) return 'carrier';
-        const now = S.clock || 0, r = nmCur(S, D, I);
+        const now = S.clock || 0, r = nmCur(S, D, I), air = I.bind.t === 'wlan' && !I.rt.link, late = t0 + NM_LEAD + NM_DHCP_TIMEOUT;
+        if (!I.rt.link && !air) return 'carrier';
         let next;
-        if (!r) {
+        if (air) {
+          // Wi-Fi 等位址的時候斷線：沒有 carrier 這回事，DHCP 照樣等到逾時（中間連回來就接著等）
+          if (now >= late - 1e-6) return 'fail';
+          next = late;
+        } else if (!r) {
           // 有位址了：照 DHCP 交易的時間（beginning transaction 之後 1 毫秒送 DISCOVER，再 DORA）才算連好
           const done = t0 + NM_LEAD + 0.001 + NM_DORA;
           if (now >= done - 1e-6) return I.rt.ip != null ? 'ok' : 'fail';
@@ -1968,6 +1965,22 @@ export function buildTerminal(ctx, body) {
       }
       return 'fail';
     };
+    /**
+     * Wi-Fi 先等 wpa_supplicant 連上基地台（掃描、驗證、關聯、四向交握）：{ t（連上的時刻） }、{ miss（沒有連上的原因） } 或 { aborted }。
+     * 等的時候基地台回來、密碼改對了就連得上
+     */
+    const NM_TOLD = 0.012; // 失敗之後 NetworkManager 改完狀態（也寫完 journal），nmcli 才知道
+    const nmAssoc = async (i, t0) => {
+      const onAbort = [{ t: 'Error: nmcli terminated by signal Interrupt (2)', c: 'bad stderr' }];
+      for (let k = 0; k < 1000; k++) {
+        const S = app.state, I = ((S.devices[d.id] || {}).ifaces || []).find((x) => x.id === i.id), now = S.clock || 0;
+        if (!I) return { miss: 'ssid' };
+        const lim = t0 + (I.rt.link ? WIFI_SCAN + WIFI_JOIN : wifiFailAfter(I.rt.miss));
+        if (now >= lim - 1e-6) return I.rt.link ? { t: now } : { miss: I.rt.miss || 'ssid', note: I.rt.note };
+        if ((await sleepSim(Math.max(0.001, Math.min(1, lim - now)), onAbort, 130)).aborted) return { aborted: true };
+      }
+      return { miss: 'ssid' };
+    };
     const conOf = (name) => cons.find((i) => nmConName(i) === name || nmConUuid(d, i) === name) || cons.find((i) => i.label === name || i.id === name);
     // 真的 nmcli 找不到：connection show 是 `Error: <名稱> - no such connection profile.`，modify / up 是 get_connection 的 `Error: unknown connection '<名稱>'.`（結束狀態 10）
     const byIf = (name, i, show) => { if (i && nmConName(i) !== name && nmConUuid(d, i) !== name) print(`  ↳ ${i.id} 的連線叫 ${nmConName(i)}（netplan 產生的）：真的 nmcli 要打連線的名稱，打 ${name} 是 ${show ? `Error: ${name} - no such connection profile.` : `Error: unknown connection '${name}'.`}；模擬照樣認得`, 'hint'); };
@@ -1977,7 +1990,8 @@ export function buildTerminal(ctx, body) {
     // 每張網卡在 nmcli 眼裡的樣子：狀態、有沒有連線 (active connection)
     const nmDev = (i) => {
       const nv = i.rt.link ? nmView(st, d, i) : null;
-      const state = !i.rt.link ? 'unavailable' : nv ? nv.text : i.rt.ip != null && i.rt.src !== 'apipa' ? 'connected' : 'connecting (getting IP configuration)';
+      // 沒有連上的 Wi-Fi 是 disconnected：只有無線電關著才是 unavailable（nm-device-wifi.c 的 is_available）
+      const state = !i.rt.link ? (i.bind.t === 'wlan' && i.rt.miss !== 'off' ? 'disconnected' : 'unavailable') : nv ? nv.text : i.rt.ip != null && i.rt.src !== 'apipa' ? 'connected' : 'connecting (getting IP configuration)';
       return { i, nv, state, code: { unavailable: 20, disconnected: 30, connected: 100 }[state] ?? 70, ac: !!i.rt.link && (!nv || nv.active) };
     };
     // nmcli 1.46 的 nmc_get_devices_sorted（devices.c 的 compare_devices 與 connections.c 的 nmc_active_connection_cmp）：
@@ -2010,7 +2024,7 @@ export function buildTerminal(ctx, body) {
         kv('GENERAL.TYPE', i.bind.t === 'wlan' ? 'wifi' : 'ethernet');
         kv('GENERAL.HWADDR', String(rt.mac || '').toUpperCase());
         kv('GENERAL.MTU', String(ipMtu(st, d, i)));
-        kv('GENERAL.STATE', !up ? '20 (unavailable)' : nv ? `${nv.code} (${nv.text})` : rt.ip != null && rt.src !== 'apipa' ? '100 (connected)' : '70 (connecting (getting IP configuration))');
+        kv('GENERAL.STATE', !up ? (i.bind.t === 'wlan' && rt.miss !== 'off' ? '30 (disconnected)' : '20 (unavailable)') : nv ? `${nv.code} (${nv.text})` : rt.ip != null && rt.src !== 'apipa' ? '100 (connected)' : '70 (connecting (getting IP configuration))');
         kv('GENERAL.CONNECTION', up && (!nv || nv.active) && nmConName(i) ? nmConName(i) : '--');
         if (i.bind.t !== 'wlan') kv('WIRED-PROPERTIES.CARRIER', up ? 'on' : 'off');
         if (rt.ip != null) kv('IP4.ADDRESS[1]', `${fmtIp(rt.ip)}/${rt.bits}`);
@@ -2097,30 +2111,72 @@ export function buildTerminal(ctx, body) {
       if (!su) { print('Error: Connection activation failed: Not authorized to control networking.', 'bad stderr'); print('  ↳ 啟用連線要 root 權限：前面加 sudo', 'hint'); setCode(4); return; }
       const p = prof(i);
       // DHCP（ipv4.method auto、ipv6.method auto）的連線要 carrier：沒有接線的網卡不能啟用（nm-device.c 的 check_connection_available），馬上失敗、沒有 Hint
-      if (p.method === 'auto' && i.bind.t !== 'wlan' && !i.rt.link) {
+      const air = i.bind.t === 'wlan';
+      if (air && i.rt.miss === 'off') {
+        print(`Error: Connection activation failed: No suitable device found for this connection (device ${i.id} not available because device is not available).`, 'bad stderr');
+        print(`  ↳ ${i.rt.note}`, 'hint');
+        byIf(rest[0], i);
+        setCode(4); return;
+      }
+      if (p.method === 'auto' && !air && !i.rt.link) {
         print(`Error: Connection activation failed: No suitable device found for this connection (device ${i.id} not available because device has no carrier).`, 'bad stderr');
         print(`  ↳ ${i.id} 沒有接線（no carrier）：自動取得位址的連線要網卡接上線才能啟用`, 'hint');
         byIf(rest[0], i);
         setCode(4); return;
       }
-      const t0 = st.clock || 0;
+      const t0 = st.clock || 0, hintLine = `Hint: use 'journalctl -xe NM_CONNECTION=${nmConUuid(d, i)} + NM_DEVICE=${i.id}' to get more details.`;
+      const wasOff = air && !i.rt.link;
+      if (wasOff) nmWifiStart(st, d, i);
       if (p.method === 'auto') { if (i.mode === 'dhcp') nmUp(st, d, i); Object.assign(i, { mode: 'dhcp' }); }
       else { const [ip, len] = p.addresses.split('/'); Object.assign(i, { mode: 'static', ip, mask: fmtIp(maskOf(+len)), gateway: p.gateway || '', dns: p.dns || '' }); }
       ctx.commit(false);
-      if (p.method === 'auto' && i.bind.t !== 'wlan') {
-        const res = await nmWait(i, t0);
+      const live = () => app.state.devices[d.id].ifaces.find((x) => x.id === i.id) || i;
+      // 沒有連上的 Wi-Fi：這一次啟用的結果記下來，journal 印得出來
+      const wEnd = (x) => { if (wasOff) nmWifiEnd(app.state, d, i, x); };
+      let t1 = t0;
+      if (air) {
+        const a = await nmAssoc(i, t0);
+        // Ctrl+C 只結束 nmcli，NetworkManager 照樣做完
+        if (a.aborted) { if (live().rt.link) wEnd({ ok: t0 + WIFI_SCAN + WIFI_JOIN, miss: null, f: null }); return 'aborted'; }
+        if (a.miss) {
+          wEnd({ miss: a.miss, f: app.state.clock });
+          await sleepSim(NM_TOLD);
+          const secret = { psk: '802-11-wireless-security.psk', eap: '802-1x.identity' }[a.miss];
+          if (secret) {
+            print(`Passwords or encryption keys are required to access the wireless network '${i.wifi.ssid}'.`);
+            print(`Warning: password for '${secret}' not given in 'passwd-file' and nmcli cannot ask without '--ask' option.`, 'bad stderr');
+          }
+          print(`Error: Connection activation failed: ${secret ? 'Secrets were required, but not provided' : a.miss === 'wep' ? 'IP configuration could not be reserved (no available address, timeout, etc.)' : 'The Wi-Fi network could not be found'}`, 'bad stderr');
+          print(hintLine, 'bad stderr');
+          print(`  ↳ ${a.note || '沒有連上基地台'}${{
+            psk: '。四向交握對不起來，基地台斷線，NetworkManager 要新的密碼（真的可以用 nmcli --ask 重新輸入；遊戲裡到「網路設定」改）',
+            sae: '。WPA3 在驗證的階段 (SAE) 就檢查密碼，NetworkManager 1.46 分不出是密碼錯，25 秒後說的是找不到網路',
+            wep: '。WEP 沒有檢查密碼這一步，照樣連得上，只是資料解不開，DHCP 等到逾時',
+            eap: '。NetworkManager 等了 25 秒還沒有通過 802.1X，當作帳號或密碼不對',
+          }[a.miss] || '。NetworkManager 最多等 25 秒，還沒有連上基地台就放棄'}`, 'hint');
+          byIf(rest[0], i);
+          setCode(4); return;
+        }
+        t1 = a.t;
+        wEnd({ ok: t1, miss: null, f: null, ...(p.method === 'auto' ? {} : { fixed: true }) });
+      }
+      if (p.method === 'auto') {
+        const res = await nmWait(i, t1);
         if (res === 'aborted') return 'aborted';
         if (res !== 'ok') {
-          const I = app.state.devices[d.id].ifaces.find((x) => x.id === i.id) || i;
+          const I = live();
+          wEnd({ miss: 'dhcp', f: app.state.clock });
+          await sleepSim(NM_TOLD);
           if (res === 'carrier') print('Error: Connection activation failed: Carrier/link changed', 'bad stderr');
           else print('Error: Connection activation failed: IP configuration could not be reserved (no available address, timeout, etc.)', 'bad stderr');
-          print(`Hint: use 'journalctl -xe NM_CONNECTION=${nmConUuid(d, i)} + NM_DEVICE=${i.id}' to get more details.`, 'bad stderr');
+          print(hintLine, 'bad stderr');
           if (res === 'carrier') print(`  ↳ 等的時候 ${i.id} 的線被拔掉了：這一次啟用失敗`, 'hint');
-          else print(`  ↳ 這一次 DHCP 等了 45 秒（ipv4.dhcp-timeout）還是沒拿到位址，IPv6 也沒有：這一次啟用失敗${I.rt && I.rt.note ? '（' + I.rt.note + '）' : ''}。遊戲的 journal 還沒有 NM_CONNECTION 這些欄位，用 journalctl -u NetworkManager 看`, 'hint');
+          else print(`  ↳ 這一次 DHCP 等了 45 秒（ipv4.dhcp-timeout）還是沒拿到位址，IPv6 也沒有：這一次啟用失敗${I.rt && I.rt.note ? '（' + I.rt.note + '）' : ''}`, 'hint');
           byIf(rest[0], i);
           setCode(4); return;
         }
       }
+      if (wasOff && live().rt.ip != null) { const { ip, gw } = live().rt; wEnd({ got: app.state.clock, ip, gw: gw != null }); await sleepSim(0.031); }
       print('Connection successfully activated (D-Bus active path: /org/freedesktop/NetworkManager/ActiveConnection/' + (2 + nics.indexOf(i)) + ')', 'ok');
       byIf(rest[0], i);
       setCode(0);

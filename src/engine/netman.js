@@ -13,6 +13,7 @@
  *   v6at（IPv6 有位址的那一刻）, fix（DHCP 伺服器開始有回應）, kick（dhcpcd 自己送了 DISCOVER）, open（不再等，照舊每次都要）,
  *   got（拿到租約）, ip / gw（拿到的位址、有沒有閘道）, by（'dhcpcd'：不是 NetworkManager 要到的）, end（拔線、改成手動、關機） }
  */
+import { machineIdOf, uuidDashed } from './dmi.js';
 import { hash } from './sim/core.js';
 import { hostProcs } from './procs.js';
 
@@ -32,6 +33,13 @@ const CYCLE = (NM_TRIES - 1) * PERIOD + NM_DHCP_TIMEOUT + NM_FAIL + NM_RESET + N
 
 /** 是 Ubuntu、網卡由 NetworkManager 管的主機（IP 電話、手機以外的主機） */
 export const nmHost = (d, catalog) => d.kind === 'host' && !(catalog[d.model] || {}).phone;
+/** netplan 產生的 NetworkManager 連線名稱（netplan 1.0 的 src/nm.c：沒有另外取名的叫 netplan-<網卡>，Wi-Fi 每個基地台一個 netplan-<網卡>-<SSID>；沒有設 SSID 的 Wi-Fi 沒有連線） */
+export const nmConName = (i) => (i.bind && i.bind.t === 'wlan' ? (i.wifi && i.wifi.ssid ? `netplan-${i.id}-${i.wifi.ssid}` : null) : `netplan-${i.id}`);
+/** 連線的 UUID：eth 網卡跟 journal（engine/journal.js）的 NetworkManager 開機紀錄用同一個算法，其他的照網卡名稱（Wi-Fi 再加上 SSID）算 */
+export function nmConUuid(d, i) {
+  const k = d.ifaces.filter((x) => /^eth\d+$/.test(x.id)).indexOf(i);
+  return uuidDashed(machineIdOf({ id: d.id + (k >= 0 ? '#nm' + k : '#nm-' + i.id + (i.bind && i.bind.t === 'wlan' ? '-' + i.wifi.ssid : '')), model: '', name: '' }));
+}
 const nmIface = (i) => !!i.bind && (i.bind.t === 'port' || i.bind.t === 'wlan');
 /** 開機紀錄裡的 eth<k>：第幾張有線網卡（不是 eth 開頭的回傳 -1） */
 export const ethIndex = (d, i) => (d.ifaces || []).filter((x) => /^eth\d+$/.test(x.id)).indexOf(i);
@@ -221,6 +229,118 @@ export function nmUp(state, d, i) {
   runs.push({ boot: r.boot, e: now + NM_LEAD, c: now, manual: true });
   if (runs.length > 20) runs.shift();
   return true;
+}
+
+// ───────────── Wi-Fi 的 nmcli connection up ─────────────
+/** wpa_supplicant 掃描兩個頻段（推的；真的大約 2 – 4 秒） */
+export const WIFI_SCAN = 3;
+/** 找到之後的驗證、關聯與四向交握（推的） */
+export const WIFI_JOIN = 0.2;
+/** 等 wpa_supplicant 連上的上限（nm-device.c 的 SUPPLICANT_DEFAULT_TIMEOUT，802-1x.auth-timeout 可以改） */
+export const WIFI_TIMEOUT = 25;
+/** WPA2 的密碼錯：第二個訊息的 MIC 不對，hostapd 隔 0.1、1、1、1 秒重送第一個訊息，之後斷線 */
+const WIFI_4WAY = 3.1;
+/** 沒有連上的原因（sim/wifi.js 的 i.rt.miss）：開始啟用之後多久失敗。WEP 的密碼錯照樣連得上，是 DHCP 逾時 */
+export const wifiFailAfter = (miss) => (miss === 'psk' ? WIFI_SCAN + WIFI_JOIN + WIFI_4WAY : miss === 'wep' ? WIFI_SCAN + WIFI_JOIN + NM_DHCP_TIMEOUT + NM_FAIL : WIFI_TIMEOUT);
+
+/**
+ * 沒有連上的 Wi-Fi 開始啟用：記在 state.dyn.nmw[設備/介面]，給 journal 用。
+ * { boot, t（開始）, ssid, sec（open / psk / wep / eap）, miss（失敗的原因）, f（失敗的時刻）, ok（連上的時刻）, got（拿到位址）, ip, gw, cut（被下一次啟用打斷） }
+ */
+export function nmWifiStart(state, d, i) {
+  const c = ((state.dyn && state.dyn.clk) || {})[d.id], now = state.clock || 0, w = i.wifi || {}, miss = i.rt.miss || 'ssid';
+  if (!c) return;
+  const runs = ((state.dyn.nmw ||= {})[d.id + '/' + i.id] ||= []), last = runs[runs.length - 1];
+  if (last && last.f != null && last.f > now) { last.cut = now; last.f = null; }
+  // 按 Ctrl+C 只有 nmcli 結束，NetworkManager 照樣做完：先把會失敗的時刻記下來
+  runs.push({ boot: c.boot, t: now, ssid: w.ssid, sec: miss === 'eap' || miss === 'wep' ? miss : w.pass ? 'psk' : 'open', miss, f: now + wifiFailAfter(miss) });
+  if (runs.length > 20) runs.shift();
+}
+/** 這一次啟用的結果：res 蓋在最後一筆上（ok：後來連上了；miss: 'dhcp'：連上了、DHCP 逾時） */
+export function nmWifiEnd(state, d, i, res) {
+  const runs = ((state.dyn && state.dyn.nmw) || {})[d.id + '/' + i.id], r = runs && runs[runs.length - 1];
+  if (r) Object.assign(r, res);
+}
+export const nmWifiRunsOf = (state, d, i, key) => (((state.dyn && state.dyn.nmw) || {})[d.id + '/' + i.id] || []).filter((r) => r.boot === key);
+
+/** 那一次啟用 NetworkManager 寫的紀錄（1.46 的 nm-device-wifi.c、nm-supplicant-config.c）。o 同 nmLog */
+export function nmWifiLog(r, o, emit) {
+  const D = (t, m, pr) => emit(t, `device (${o.dev}): ${m}`, pr);
+  const ch = (t, a, b, why = 'none') => D(t, `state change: ${a} -> ${b} (reason '${why}', sys-iface-state: 'managed')`);
+  const sup = (t, ...st) => st.slice(1).forEach((x, k) => D(t + k * 0.03, `supplicant interface state: ${st[k]} -> ${x}`));
+  const glob = (t, v) => { if (o.glob) emit(t, `manager: NetworkManager state is now ${v}`); };
+  const { t } = r, sec = r.sec !== 'open';
+  D(t, `Activation: starting connection '${o.con}' (${o.uuid})`);
+  ch(t + 0.0002, 'disconnected', 'prepare');
+  glob(t + 0.0008, 'CONNECTING');
+  ch(t + 0.001, 'prepare', 'config');
+  if (sec) {
+    // 套用的設定檔一開始不帶密碼：先說需要，從設定檔拿到之後重來一次
+    D(t + 0.0014, `Activation: (wifi) access point '${o.con}' has security, but secrets are required.`);
+    ch(t + 0.0015, 'config', 'need-auth');
+    ch(t + 0.003, 'need-auth', 'prepare');
+    ch(t + 0.0034, 'prepare', 'config');
+    D(t + 0.0038, `Activation: (wifi) connection '${o.con}' has security, and secrets exist.  No new secrets needed.`);
+  } else D(t + 0.0038, `Activation: (wifi) connection '${o.con}' requires no security.  No secrets needed.`);
+  const conf = [['ssid', r.ssid], ['scan_ssid', '1'], ['bgscan', r.sec === 'eap' ? 'simple:30:-65:300' : 'simple:30:-70:86400']];
+  conf.push(['key_mgmt', { open: 'NONE', wep: 'NONE', eap: 'WPA-EAP FT-EAP FT-EAP-SHA384 WPA-EAP-SHA256' }[r.sec] || 'WPA-PSK WPA-PSK-SHA256 FT-PSK SAE FT-SAE']);
+  if (r.sec === 'psk') conf.push(['psk', '<hidden>']);
+  if (r.sec === 'wep') conf.push(['wep_key0', '<hidden>'], ['wep_tx_keyidx', '0']);
+  for (const [k, v] of conf) emit(t + 0.004, `Config: added '${k}' value '${v}'`);
+  sup(t + 0.05, 'disconnected', 'scanning');
+  if (r.cut != null) { ch(r.cut, 'config', 'deactivating', 'new-activation'); ch(r.cut + 0.0005, 'deactivating', 'disconnected', 'new-activation'); return; }
+  const failed = (f, from, why) => {
+    ch(f, from, 'failed', why);
+    glob(f + 0.001, 'DISCONNECTED');
+    D(f + 0.0024, `Activation: failed for connection '${o.con}'`, 4);
+    ch(f + 0.0028, 'failed', 'disconnected');
+  };
+  const joined = (at) => {
+    sup(at - 0.12, 'scanning', 'authenticating', 'associating', ...(sec && r.sec !== 'wep' ? ['4way_handshake'] : []), 'completed');
+    D(at, `Activation: (wifi) Stage 2 of 5 (Device Configure) successful. Connected to wireless network "${r.ssid}"`);
+    ch(at + 0.0004, 'config', 'ip-config');
+    if (!r.fixed) emit(at + 0.001, `dhcp4 (${o.dev}): activation: beginning transaction (timeout in 45 seconds)`);
+  };
+  const noSecrets = (f) => { D(f, 'no secrets: No agents were available for this request.', 4); failed(f + 0.0003, 'need-auth', 'no-secrets'); };
+  const found = t + WIFI_SCAN, { f } = r;
+  if (r.ok != null) {
+    joined(r.ok);
+    if (r.got != null) {
+      const g = r.got;
+      if (!r.fixed) emit(g, `dhcp4 (${o.dev}): state changed new lease, address=${o.fmt(r.ip)}`);
+      if (r.gw) emit(g, `policy: set '${o.con}' (${o.dev}) as default for IPv4 routing and DNS`);
+      ch(g + 0.02, 'ip-config', 'ip-check'); ch(g + 0.02, 'ip-check', 'secondaries'); ch(g + 0.02, 'secondaries', 'activated');
+      glob(g + 0.02, 'CONNECTED_SITE');
+      D(g + 0.02, 'Activation: successful, device activated.');
+      if (r.gw) glob(g + 0.03, 'CONNECTED_GLOBAL');
+      return;
+    }
+  }
+  if (f == null) return;
+  if (r.miss === 'wep' || r.miss === 'dhcp') {
+    if (r.ok == null) joined(found + WIFI_JOIN);
+    failed(f, 'ip-config', 'ip-config-unavailable');
+    emit(f + 0.0098, `dhcp4 (${o.dev}): canceled DHCP transaction`);
+    emit(f + 0.0099, `dhcp4 (${o.dev}): state changed no lease`);
+  } else if (r.miss === 'psk') {
+    sup(f - WIFI_4WAY - 0.1, 'scanning', 'authenticating', 'associating', '4way_handshake');
+    sup(f, '4way_handshake', 'disconnected');
+    D(f + 0.0002, 'Activation: (wifi) disconnected during association, asking for new key');
+    ch(f + 0.0004, 'config', 'need-auth', 'supplicant-disconnect');
+    noSecrets(f + 0.004);
+  } else if (r.miss === 'eap') {
+    sup(found, 'scanning', 'authenticating', 'associating', 'associated');
+    sup(found + 0.9, 'associated', 'disconnected', 'scanning');
+    D(f, 'Activation: (wifi) association took too long', 4);
+    ch(f + 0.0002, 'config', 'need-auth');
+    D(f + 0.0004, 'Activation: (wifi) asking for new secrets', 4);
+    noSecrets(f + 0.004);
+  } else {
+    // WPA3 的密碼錯停在 authenticating（SAE）：NetworkManager 要到 associating 才算找到這個 SSID
+    if (r.miss === 'sae') sup(found, 'scanning', 'authenticating', 'disconnected', 'scanning');
+    D(f, 'Activation: (wifi) association took too long, failing activation', 4);
+    failed(f + 0.0002, 'config', 'ssid-not-found');
+  }
 }
 
 // ───────────── nmcli ─────────────
