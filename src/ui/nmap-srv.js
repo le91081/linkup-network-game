@@ -48,9 +48,13 @@ const work = (base = 0.0003) => base * (0.8 + Math.random() * 0.6);
 export { VERS };
 
 // ───────────────────────── 一行一行的文字協定（FTP、SMTP、rsync…） ─────────────────────────
-/** greet：連上就送的；line(那一行, 伺服器處理到這一行的時間) → 回應（字串、{ d, dt, close }、事件的陣列，或 null 不回） */
+/**
+ * greet：連上就送的；line(那一行, 伺服器處理到這一行的時間) → 回應（字串、{ d, dt, close }、事件的陣列，或 null 不回）。
+ * o.max：一行的上限；o.skip：照 Postfix 的 smtp_get（SMTP_GET_FLAG_SKIP）—— 一行最多讀 max 個字元，沒讀到換行的話後面的丟掉直到換行，
+ * 換行到了才把前面那 max 個字元當成一行處理；沒有 skip 的話超過 max 就是 line(null)
+ */
 function lineSrv(greet, line, o = {}) {
-  let buf = '', ready = 0;
+  let buf = '', ready = 0, head = null;
   return {
     // 先送歡迎訊息（vsftpd 的 ftp_greeting、Postfix 的 smtpd_proto 一開始的 220）才開始讀：ready 是送出去的時刻
     open: (t = 0) => {
@@ -65,10 +69,28 @@ function lineSrv(greet, line, o = {}) {
       // 歡迎訊息送出去之前就到的（用戶端一連上就送的）：在核心的緩衝區裡等，程式送完歡迎訊息才讀
       const wait = Math.max(0, ready - t);
       const at = () => t + wait + out.reduce((a, e) => a + (e.dt || 0), 0);
-      let k;
-      while ((k = buf.indexOf('\n')) >= 0) {
-        const l = buf.slice(0, k).replace(/\r$/, '');
-        buf = buf.slice(k + 1);
+      for (;;) {
+        let l;
+        if (head != null) {
+          // 跳過太長的那一行後面的部分：讀到換行才處理前面那段
+          const j = buf.indexOf('\n');
+          if (j < 0) { buf = ''; break; }
+          buf = buf.slice(j + 1);
+          l = head;
+          head = null;
+        } else {
+          const k = buf.indexOf('\n');
+          if (o.skip && (k < 0 ? buf.length >= o.max : k >= o.max)) {
+            // 前 max 個字元裡沒有換行。剛好停在 CR LF 中間（第 max 個字元是 CR）：再讀一個字元，是 LF 就是完整的一行
+            if (buf[o.max - 1] === '\r' && buf.length === o.max) break;
+            if (buf[o.max - 1] === '\r' && buf[o.max] === '\n') { l = buf.slice(0, o.max - 1); buf = buf.slice(o.max + 1); }
+            else { head = buf.slice(0, o.max); buf = buf.slice(o.max); continue; }
+          } else {
+            if (k < 0) break;
+            l = buf.slice(0, k).replace(/\r$/, '');
+            buf = buf.slice(k + 1);
+          }
+        }
         const r = line(l, at());
         if (r == null) continue;
         // 好幾個事件（vsftpd 的 LIST：150，資料送完才 226；Postfix 第 20 次錯的回應接著 421）：有關掉的，後面的不處理
@@ -78,8 +100,8 @@ function lineSrv(greet, line, o = {}) {
         // close：關掉；stop：之後的不是明文了（答應了 STARTTLS，同一次收到的明文丟掉）
         if (x.close || x.stop) { buf = ''; break; }
       }
-      // 一行太長還沒有換行：照程式的上限處理（vsftpd 4096、Postfix line_length_limit 2048）
-      if (o.max && buf.length > o.max) { buf = ''; const r = line(null, at()); if (r) out.push(ev(r.d, work(), r.close)); }
+      // 一行太長還沒有換行：照程式的上限處理（vsftpd 4096；Postfix 的 line_length_limit 2048 是上面的 skip）
+      if (o.max && !o.skip && buf.length > o.max) { buf = ''; const r = line(null, at()); if (r) out.push(ev(r.d, work(), r.close)); }
       if (wait && out.length) out[0] = { ...out[0], dt: (out[0].dt || 0) + wait };
       return out;
     },
@@ -402,7 +424,9 @@ function ftpDataSrv(pv, env) {
  * o.tls：TLS 的設定（Ubuntu 的 postinst 有 snakeoil 就加上 main.cf.tls：smtpd_tls_security_level = may）—— STARTTLS（smtpd.c 的 starttls_cmd）：
  * 有參數 501、已經是 TLS 554，不然回 220 再交握（同一次收到的明文丟掉）；交握之後 EHLO 不再列 STARTTLS。
  * AUTH：Ubuntu 預設沒有開 SASL（smtpd_sasl_auth_enable = no），smtpd_sasl_auth_cmd 回 503 5.5.1 Error: authentication not enabled，算一次錯；每一個錯都算（HELO / EHLO 沒有名稱、bad syntax、不認得的…），
- * 第 20 次錯的回應之後馬上 421，錯了 10 次以上每個回應先等 1 秒
+ * 第 20 次錯的回應之後馬上 421，錯了 10 次以上每個回應先等 1 秒。
+ * 一行太長（smtpd_chat_query_limit 用 SMTP_GET_FLAG_SKIP 讀）：只讀前 line_length_limit（2048）個字元，後面的丟掉直到換行，
+ * 前面那段照一般的指令處理（不回錯誤、不算錯；真的 Postfix 另外記一筆 warning：request longer than 2048）
  */
 /** is_header.c 的 is_header_buf：一個以上不是控制字元的 ASCII（空白與 Tab 之後不能再有字），接著 `:` */
 const isHeader = (s) => /^[\x21-\x39\x3b-\x7e]+[ \t]*:/.test(s || '');
@@ -421,7 +445,6 @@ function postfixSrv(host, o = {}) {
     return r;
   };
   const base = lineSrv(`220 ${host} ESMTP Postfix (Ubuntu)\r\n`, (l) => {
-    if (l == null) return { d: '500 5.5.0 Error: line too long\r\n' };
     if (!utf8ok(l)) return err('500 5.5.2 Error: bad UTF-8 syntax\r\n');
     const w = l.trim().split(/\s+/), cmd = (w[0] || '').toUpperCase();
     if (!cmd) return err('500 5.5.2 Error: bad syntax\r\n');
@@ -440,7 +463,7 @@ function postfixSrv(host, o = {}) {
     // 不認得的指令：像標頭（is_header）或在 smtpd_forbidden_commands 裡的，Postfix 當成攻擊（記一筆 warning：non-SMTP command）就關掉，不算錯
     if (isHeader(w[0]) || /^(CONNECT|GET|POST)$/.test(cmd) || /^[^A-Za-z]/.test(w[0])) return say('221 2.7.0 Error: I can break rules, too. Goodbye.\r\n', { close: 'fin' });
     return err('500 5.5.2 Error: command not recognized\r\n');
-  }, { max: 2048 });
+  }, { max: 2048, skip: true });
   if (!g) return base;
   return { open: base.open, data: (b, t) => (g.waiting ? g.feed(b) : base.data(b, t)), starttls: () => g.starttls() };
 }

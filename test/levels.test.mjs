@@ -21430,5 +21430,27 @@ console.log('\nvsftpd 的 P@SW 與 EPRT（第 67 階段 (m1)：postlogin.c 的 h
   const c = sess(), c1 = ['PASV', 'EPRT |1|10.0.99.11|1025|', 'LIST'].map(c);
   ok(/^227 /.test(c1[0]) && c1[1] === '500 Illegal EPRT command.\r\n' && c1[2] === '425 Use PORT or PASV first.\r\n', 'EPRT 先清掉被動模式：被拒絕之後 LIST 是 425 Use PORT or PASV first.');
 }
+console.log('\nPostfix 一行太長（第 67 階段 (m2)：smtpd_chat.c 的 smtpd_chat_query_limit、smtp_stream.c 的 smtp_get_noexcept 與 SMTP_GET_FLAG_SKIP）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const NOW = Date.UTC(2026, 0, 5, 1);
+  const { srvAt } = await import('../src/ui/nmap-srv.js');
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const s147 = lv('l147'), ip = parseIp('172.16.1.25'), dev = Object.values(s147.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === ip));
+  const conn = () => { const c = srvAt(s147, dev.id, ip, 25, { now: () => NOW }).raw(); c.open(0); let t = 1; return (b) => (c.data(b, t++) || []).map((e) => e.d || '').join(''); };
+  const A = 'a'.repeat(3000), ehloEnd = /250 CHUNKING\r\n$/;
+  const c1 = conn(), r1 = c1('EHLO ' + A + '\r\n'), r1b = c1('QUIT\r\n');
+  ok(r1.startsWith('250-') && ehloEnd.test(r1) && !/too long/.test(r1) && r1b === '221 2.0.0 Bye\r\n',
+    '一次收到超過 2048 個字元（line_length_limit）的一行：前 2048 個字元照一般的指令處理（EHLO 回 250），後面的丟掉到換行為止，下一個指令照常（原本是 500 5.5.0 Error: line too long）');
+  const c2 = conn(), p1 = c2('EHLO ' + A), p2 = c2('bbbb'), p3 = c2('cc\r\nHELO x\r\n');
+  ok(p1 === '' && p2 === '' && p3.startsWith('250-') && /250 CHUNKING\r\n250 \S+\r\n$/.test(p3),
+    '還沒換行就超過 2048 個字元：先不回（smtp_get 在跳過後面的，等換行），換行到了才回前 2048 個字元的那一行；換行後面的照常');
+  const c3 = conn(), h1 = c3('HELO' + ' '.repeat(2044) + 'name\r\n'), h2 = c3('HELO ' + 'b'.repeat(2042) + '\r'), h3 = c3('\n'), h4 = c3('QUIT\r\n');
+  ok(h1 === '501 Syntax: HELO hostname\r\n' && h2 === '' && /^250 \S+\r\n$/.test(h3) && h4 === '221 2.0.0 Bye\r\n',
+    '只看前 2048 個字元：名稱在 2048 個字元後面的 HELO 是沒有名稱（501）；2047 個字元加上 CR LF 剛好停在 CR：等下一個字元，是 LF 就是完整的一行（250）');
+  const c4 = conn(), u = c4('HELO ' + '\xc3\xa9'.repeat(1500) + '\r\n'), g = c4('GET /' + A + '\r\n');
+  ok(u === '500 5.5.2 Error: bad UTF-8 syntax\r\n' && g === '221 2.7.0 Error: I can break rules, too. Goodbye.\r\n',
+    '切在 2048 個位元組可能切斷一個 UTF-8 字元：bad UTF-8 syntax；太長的 GET 一樣是 221 關掉');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);
