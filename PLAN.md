@@ -49,7 +49,6 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (m3) curl -v 的 NewSessionTicket | 🔨 | 查證過 curl 8.5.0 的 lib/vtls/openssl.c（ssl_msg_type 的 `Newsession Ticket`、ossl_new_session_cb）：TLS 1.3 的票在送出要求之後、讀回應的第一個 SSL_read 才處理，所以印在 `> ` 那幾行後面、`< HTTP/1.1` 前面；每一張一行 `* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):`，第二張起 session cache 裡已經有前一張，再印 `* old SSL session ID is stale, removing`。張數照伺服器（ui/nmap-srv.js 的 TLS 設定：OpenSSL 的預設兩張，Postfix 一張，Go 一張（curl 的 OpenSSL 有 psk_dhe_ke），PostgreSQL、IOS 不送）；回應不是 HTTP 的時候一樣先印票。單元測試照 curl 的輸出 | 小 |
 | (m4) Wikipedia 的其他名稱 | ⬜ | 做 (k14) 時查到的：www.wikipedia.org 首頁以外的路徑會轉到 `https://en.wikipedia.org/…`，但遊戲的 DNS 沒有 en.wikipedia.org（真的也是 CNAME 到 dyna.wikimedia.org、同一個位址），`curl -L` 會查不到名稱。加上 en.wikipedia.org 等名稱（CNAME 到 dyna.wikimedia.org）與文章頁的回應（先真的連過去查證） | 小 |
 | (m5) curl 的 HTTP/2 | ⬜ | 做 (k14) 時查到的：真的 curl 8.5 連 https://www.wikipedia.org 會用 ALPN 談成 h2（`* ALPN: server accepted h2`、`* using HTTP/2`、`[HTTP/2] [1] …` 那幾行、`> GET / HTTP/2`、回應是 `HTTP/2 200`），遊戲的 curl 一律是 HTTP/1.1（`--http2`、`--http1.1` 也沒有差別）。照 curl 8.5 做 ALPN 談成 h2 之後的輸出（`-v` 的 ALPN 與 `[HTTP/2]` 那幾行、`> GET / HTTP/2`、`HTTP/2 200`，`--http1.1` 與 `--http2`），只有 ALPN 有 h2 的伺服器才用 | 中等 |
 | (m6) SIP 的用戶端工具 | ⬜ | 做 (k9) 時查到的：Asterisk 的 endpoint 與 REGISTER 做好了，但遊戲裡沒有會註冊或帶帳號密碼的用戶端：nmap 的 sip-enum-users（REGISTER 一個一個分機試）、sip-brute（REGISTER 猜密碼）、SIPVicious 的 svwar 都還沒有，l95 也沒有真的電話。先做 nmap 的 sip-enum-users 與 sip-brute（照 sip.lua 與腳本的原始碼） | 中等 |

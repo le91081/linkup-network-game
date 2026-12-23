@@ -32,6 +32,7 @@ import { hostSockets } from '../engine/hostsock.js';
 import { ssRun } from './term-ss.js';
 import { lsofRun } from './term-lsof.js';
 import { nmapRun } from './term-nmap.js';
+import { tlsTickets } from './nmap-srv.js';
 import { ttyKey, ttyReader, readAhead, pasteKeys } from './term-tty.js';
 import { RPC_CMDS, RPC_HELP, rpcInstalled, rpcPkg, rpcinfoRun, showmountRun } from './term-rpc.js';
 import { procFiles, nodeOf, mountsOf } from '../engine/procfd.js';
@@ -4249,6 +4250,7 @@ export function buildTerminal(ctx, body) {
     }
     if (https && port === 80 && x.kind !== 'ctr') { print('curl: (35) OpenSSL/3.0.13: error:0A00010B:SSL routines::wrong version number', 'bad'); print('  ↳ 80 是明文的 HTTP：要用 https:// 就連 443，或把網址改成 http://', 'hint'); return done({ remote_ip: remoteIp, remote_port: port }); }
     // ── TLS：交握、驗證憑證（-k 略過） ──
+    let tls13 = false;
     if (https && x.kind === 'ctr') {
       // Portainer 第一次啟動自己產生的憑證：自己簽給自己，系統的 CA 清單裡沒有它
       if (verbose) ['* ALPN: curl offers h2,http/1.1', '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs', '* TLSv1.3 (IN), TLS handshake, Server hello (2):', '* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):', '* TLSv1.3 (IN), TLS handshake, Certificate (11):'].forEach((l) => print(l, 'dim'));
@@ -4261,6 +4263,7 @@ export function buildTerminal(ctx, body) {
       }
       if (verbose) ['* TLSv1.3 (IN), TLS handshake, CERT verify (15):', '* TLSv1.3 (IN), TLS handshake, Finished (20):', '* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):', '* TLSv1.3 (OUT), TLS handshake, Finished (20):', '* SSL connection using TLSv1.3 / TLS_AES_128_GCM_SHA256 / X25519 / RSASSA-PSS', '* ALPN: server accepted h2', '* Server certificate:', `*  subject: ${dnLine(subjectDn(portainerCert()))}`, `*  start date: ${asn1Date(portainerCert().from)}`, `*  expire date: ${asn1Date(portainerCert().to)}`, `*  issuer: ${dnLine(issuerDn(portainerCert()))}`, '*  SSL certificate verify result: self-signed certificate (18), continuing anyway.'].forEach((l) => print(l, 'dim'));
       acc.t += 0.004;
+      tls13 = true;
     }
     if (https && x.kind !== 'docker' && x.kind !== 'ctr' && x.kind !== 'reset' && x.srv !== undefined) {
       const t = tlsCheck(st(), dev, x.srv, host, res.deep && st().devices[res.deep.dev], { aia: false });
@@ -4294,6 +4297,7 @@ export function buildTerminal(ctx, body) {
       }
       if (!t.ok) print(`（-k：略過憑證檢查。真正的問題還在：${t.why}）`, 'hint');
       acc.t += 0.004;
+      tls13 = true;
     }
     // ── 要求 ──
     const method = ctx0.method, path = U.path;
@@ -4308,6 +4312,12 @@ export function buildTerminal(ctx, body) {
       ...custom.filter((m) => m[2] !== '').map((m) => `${m[1]}: ${m[2]}`),
       ...(data != null ? [`Content-Length: ${new TextEncoder().encode(data).length}`, ...(has('Content-Type') ? [] : ['Content-Type: application/x-www-form-urlencoded'])] : [])];
     if (verbose) { req.forEach((l) => print('> ' + l, 'dim')); print('> ', 'dim'); }
+    // TLS 1.3 的 NewSessionTicket：伺服器交握完就送，curl 送出要求之後、讀回應的第一個 SSL_read 才處理（lib/vtls/openssl.c 的 ssl_msg_type）；
+    // 張數照那個程式。ossl_new_session_cb：第二張起 session cache 裡已經有前一張，印 old SSL session ID is stale 換掉
+    if (verbose && tls13) {
+      const n = tlsTickets(st(), res.responder, r.ip, port) ?? (x.kind === 'ctr' ? 1 : 2);
+      for (let k = 0; k < n; k++) { print('* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):', 'dim'); if (k) print('* old SSL session ID is stale, removing', 'dim'); }
+    }
     // ── 回應 ──
     const rep = replyFor(x, { host: shownHost, port, path, https, method, now: ctx0.now(), plain443, req: req.join('\r\n') });
     if (cid && res.ok) {

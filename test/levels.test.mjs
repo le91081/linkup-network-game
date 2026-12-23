@@ -21452,5 +21452,17 @@ console.log('\nPostfix 一行太長（第 67 階段 (m2)：smtpd_chat.c 的 smtp
   ok(u === '500 5.5.2 Error: bad UTF-8 syntax\r\n' && g === '221 2.7.0 Error: I can break rules, too. Goodbye.\r\n',
     '切在 2048 個位元組可能切斷一個 UTF-8 字元：bad UTF-8 syntax；太長的 GET 一樣是 221 關掉');
 }
+console.log('\ncurl -v 的 NewSessionTicket（第 67 階段 (m3)：ui/nmap-srv.js 的 tlsTickets，照 curl 8.5.0 的 lib/vtls/openssl.c）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { tlsTickets } = await import('../src/ui/nmap-srv.js');
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const devAt = (s, ip) => Object.values(s.devices).find((d) => (d.ifaces || []).some((i) => i.rt && i.rt.ip === parseIp(ip)) || (d.inet && (d.inet.hosts || []).some((h) => h.ip === ip)));
+  const n = (s, ip, port) => tlsTickets(s, devAt(s, ip).id, parseIp(ip), port);
+  const s123 = lv('l123'), s20 = lv('l20'), s147 = lv('l147');
+  ok(n(s123, '192.168.20.10', 443) === 2 && n(s20, '103.102.166.224', 443) === 2, 'nginx 與 Wikimedia（HAProxy 加 OpenSSL）：OpenSSL 的預設兩張');
+  ok(n(s147, '172.16.1.25', 25) === null && tlsTickets(s147, 'nosuch', parseIp('172.16.1.25'), 443) === null && tlsTickets(s147, devAt(s147, '172.16.1.25').id, undefined, 443) === null,
+    '那個埠不講 TLS（25 是明文、STARTTLS 才交握）、找不到設備、沒有 IPv4 位址：null（curl 照 OpenSSL 的預設）');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

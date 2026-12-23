@@ -1082,6 +1082,16 @@ export function tlsShake(t, seed, o = {}) {
   if (P && P.nstFirst && !certReq) return { ch, sf: sf + tk, cf, tk: '', hrr, ch2 };
   return { ch, sf, cf, tk, hrr, ch2 };
 }
+/**
+ * TLS 1.3 交握之後，respId 在 dst:port 的那個程式送幾張 NewSessionTicket（用戶端是 OpenSSL：psk_key_exchange_modes 有 psk_dhe_ke，
+ * Go 的伺服器也會送）：OpenSSL 的預設兩張、Postfix 與 Go 一張、關掉的（PostgreSQL、IOS）不送。找不到程式或那個埠不講 TLS 是 null
+ */
+export function tlsTickets(state, respId, dst, port) {
+  if (!state || respId == null || typeof dst !== 'number') return null;
+  const s = srvAt(state, respId, dst, port, { now: () => SIM_EPOCH + (state.clock || 0) * 1000 });
+  if (!s || !s.tls) return null;
+  return s.tls.tickets === 0 ? 0 : tlsProf(s.tls).nst || 2;
+}
 /** TLS 1.3 的應用資料在線路上：每一筆紀錄是 5 個位元組的標頭＋內容＋1（內容的種類）＋16（AEAD 的標籤） */
 export function tlsWrap(data, seed) {
   let out = '';
