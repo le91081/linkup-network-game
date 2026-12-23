@@ -91,11 +91,13 @@ export function versionOf(d) {
   if (d.kind === 'ap') return 'UniFi U6-Lite 6.6.77';
   return `Cisco IOS XE Software, Version ${v || '17.09.05a'}`;
 }
+/** Nexus 9000 的機型：C93180YC-FX 這種（型號去掉 N9K-） */
+export const nxChassis = (d) => 'C' + CATALOG[d.model].title.replace(/^Cisco Nexus /, '').split(/[\s（]/)[0];
 /**
  * SNMP 的 sysDescr：IOS / IOS XE 跟 CDP 一樣是 show version 開頭那四行；Nexus 9000 是 NX-OS 自己的一行（files.js 的 nxosSysDescr），跟 CDP 的「Cisco Nexus Operating System (NX-OS) Software, Version …」不一樣
  */
 export function sysDescrOf(d) {
-  if (PLATFORM[d.model] === 'n9k') return nxosSysDescr('C' + CATALOG[d.model].title.replace(/^Cisco Nexus /, '').split(/[\s（]/)[0], (d.fw && d.fw.ver) || factoryVer('n9k'));
+  if (PLATFORM[d.model] === 'n9k') return nxosSysDescr(nxChassis(d), (d.fw && d.fw.ver) || factoryVer('n9k'));
   return versionOf(d);
 }
 /** 通告裡的管理位址：交換器是管理用的 SVI，其他設備用送出的那個介面，沒有就用第一個有 IP 的介面 */

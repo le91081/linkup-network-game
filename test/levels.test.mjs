@@ -8026,8 +8026,8 @@ console.log('\n大型資料中心：BGP EVPN（Type-2 / Type-3、route-target、
       && /^ {2}address-family l2vpn evpn\n {4}retain route-target all\n/m.test(rc('s1')) && /^ {6}send-community extended\n {6}route-map NH-UNCHANGED out$/m.test(rc('s1')),
       'running-config：nv overlay evpn 在最前面，interface nve1、evpn、overlay 的鄰居（只有 l2vpn evpn）、Spine 的 retain route-target all 與 route-map');
     const sec = cli('l1', ['show running-config | section l2vpn']);
-    ok(/^router bgp 65101\n {4}address-family l2vpn evpn\n {6}send-community extended\n {4}address-family l2vpn evpn\n {6}send-community extended$/.test(sec) && /^Internet +10\.255\.1\.1 /m.test(cli('l1', ['show ip arp'])),
-      '| section：符合的那一行底下縮排更深的也列出來；show ip arp（NX-OS 的寫法）');
+    ok(/^router bgp 65101\n {4}address-family l2vpn evpn\n {6}send-community extended\n {4}address-family l2vpn evpn\n {6}send-community extended$/.test(sec) && ((t) => /^Internet .* ARPA {3}Ethernet1\/\d+$/m.test(t) && !/10\.255\.1\.1 |oopback/.test(t))(cli('l1', ['show ip arp'])),
+      '| section：符合的那一行底下縮排更深的也列出來；show ip arp（NX-OS 的寫法）沒有 Loopback');
     cli('l3', ['configure terminal', 'no nv overlay evpn', 'end']);
     ok(!s.devices.l3.nvEvpn && !s.devices.l3.evpn && !s.devices.l3.nve.hostBgp && s.devices.l3.nve.members.every((m) => m.ir == null) && s.devices.l3.bgp.neighbors.every((n) => !n.evpn) && !/l2vpn|host-reachability|^evpn/m.test(rc('l3')),
       'no nv overlay evpn：靠它的設定（evpn、l2vpn evpn、host-reachability、ingress-replication protocol bgp）跟著拿掉');
@@ -21561,6 +21561,41 @@ console.log('\ncurl 的 HTTP/2（第 67 階段 (m5)：ui/nmap-srv.js 的 tlsAlpn
     'HTTP/2 的狀態列：「HTTP/2 200 」（後面一個空白、沒有原因片語）；HTTP/1.1 照舊');
   const hv = (v) => C.writeOut('%{http_version}', v).out.join();
   ok(hv({ code: 200, httpv: '2' }) === '2' && hv({ code: 200 }) === '1.1' && hv({ code: 0 }) === '0', '-w %{http_version}：HTTP/2 是 2、HTTP/1.1 是 1.1、沒有回應是 0');
+}
+console.log('\nshow ip arp（第 67 階段 (m7)：ui/cli.js，照 IOS XE 的輸出）');
+{
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const arp = (id, dev) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); const out = []; iosRun({ state: s, showTrace() {} }, dev, iosSession(() => s.devices[dev], () => s), 'show ip arp', (x) => out.push(x)); return out; };
+  const pe = arp('l171', 'pe1'), sub = arp('l08', 'rt'), nx = arp('l202', 'l1');
+  ok(pe[0] === 'Protocol  Address          Age (min)  Hardware Addr   Type   Interface' && /^Internet {2}10\.0\.12\.1 {15}- {3}[0-9a-f.]{14} {2}ARPA {3}GigabitEthernet0\/0\/0$/.test(pe[1]) && /^Internet {2}10\.0\.12\.2 {15}\d {3}[0-9a-f.]{14} {2}ARPA {3}GigabitEthernet0\/0\/0$/.test(pe[2]),
+    '欄位照實機：Age 靠右（自己的位址是 -）、最後一欄是介面的全名，同一個介面的列在一起');
+  ok(sub.some((l) => /ARPA {3}GigabitEthernet0\/0\/1\.10$/.test(l)) && nx.some((l) => /ARPA {3}Ethernet1\/49$/.test(l)), '子介面與 Nexus 的埠也有介面欄');
+  ok(![pe, nx, arp('l89', 'hq'), arp('l150', 'rt')].flat().some((l) => /oopback|Tunnel|Dialer|管理/.test(l)) && !pe.some((l) => /undefined|NaN/.test(l)) && !arp('l89', 'hq').some((l) => /Internet {2}(172\.31|10\.255)\./.test(l)),
+    'Loopback、Tunnel、Dialer 不跑 ARP：它們的位址不列');
+}
+console.log('\nNX-OS 的 show version（第 67 階段 (m8)：engine/files.js 的 nxosVersion，照 10.2 – 10.4 的實機輸出）');
+{
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { nxosVersion, ensureFlash } = await import('../src/engine/files.js');
+  const { makeDevice } = await import('../src/engine/model.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const L = LEVELS.find((l) => l.id === 'l202'), s = L.setup(); L.solve(s); settle(s);
+  const show = (cmd) => { const out = []; iosRun({ state: s, showTrace() {} }, 'l1', iosSession(() => s.devices.l1, () => s), cmd, (x) => out.push(x)); return out; };
+  const v = show('show version'), t = v.join('\n');
+  ok(v[0] === 'Cisco Nexus Operating System (NX-OS) Software' && v[1] === 'TAC support: http://www.cisco.com/tac' && v[2] === 'Copyright (C) 2002-2023, Cisco and/or its affiliates.'
+    && /\nSoftware\n {2}BIOS: version \S+\n {2}NXOS: version 10\.3\(4a\) \[Maintenance Release\]\n {2}BIOS compile time: {2}\S+\n {2}NXOS image file is: bootflash:\/\/\/nxos64-cs\.10\.3\.4a\.M\.bin\n {2}NXOS compile time: {2}11\/2\/2023 12:00:00 \[/.test(t),
+    '開頭是 TAC support 與 2002 起的 Copyright，接著 Software 區塊（BIOS、NXOS、映像檔、編譯時間）');
+  ok(/\nHardware\n {2}cisco Nexus9000 C93180YC-FX Chassis \n {2}Intel\(R\) Xeon\(R\) CPU .* with \d+ kB of memory\.\n {2}Processor Board ID FDO23\d\d[0-9A-F]{4}\n {2}Device name: Leaf-1\n {2}bootflash: +\d+ kB\n/.test(t)
+    && /\nKernel uptime is 3 day\(s\), 4 hour\(s\), \d+ minute\(s\), \d+ second\(s\)\n\nLast reset \n {2}Reason: Unknown\n/.test(t) && !/Technical Support|Configuration register|System image file|processor with/.test(t),
+    'Hardware 區塊、Kernel uptime、沒有紀錄的 Last reset；沒有 IOS 的那幾行');
+  s.dyn.clk.l1.reload = true; settle(s); for (let k = 0; k < 40; k++) advance(s, 30);
+  ok(/^Last reset at \d+ usecs after Mon Jan {2}5 \d\d:\d\d:\d\d 2026\n {2}Reason: Reset Requested by CLI command reload$/m.test(show('show version').join('\n')) && show('show version | include uptime').join('') .startsWith('Kernel uptime is 0 day(s), 0 hour(s), '),
+    'reload 之後：Last reset 是那一刻的時間，原因是 CLI 的 reload');
+  const gx = makeDevice('n9332d', 'x'); ensureFlash(gx);
+  ok(/Host NXOS: version 10\.3\(4a\)\n[\s\S]*NXOS boot mode: LXC\n[\s\S]*D-1633N @ 2\.50GHz with 32812668 kB/.test(nxosVersion(gx, { chassis: 'C9332D-GX2B', name: 'x', up: 60, last: null }).join('\n')), '9332D-GX2B：開機模式是 LXC，多 Host NXOS 與 NXOS boot mode 兩行');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

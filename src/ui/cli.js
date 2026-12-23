@@ -12,7 +12,7 @@ import { acl6Text } from '../engine/ios.js';
 import { vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsOf, clearHits, fmtDur, portfastOn, macRows, clearMac, macAgeOf, sessionRows, clearSessions, saInfo, isTrunk, dtpSpeaker, unreachOf } from '../engine/sim.js';
 import { pingStats, iosMs } from '../engine/latency.js';
 import { traceroute, unrWhy } from '../engine/traceroute.js';
-import { cdpCfg, lldpCfg, cdpOn, lldpTxOn, lldpRxOn, neighbors, ndCounters, cdpCapText } from '../engine/disc.js';
+import { cdpCfg, lldpCfg, cdpOn, lldpTxOn, lldpRxOn, neighbors, ndCounters, cdpCapText, nxChassis } from '../engine/disc.js';
 import { dscpName, COS_DSCP_DEFAULT, portTrust, egressOf, QLIMIT } from '../engine/qos.js';
 import { ospfArea, ospfPassive, isLoopback, ospfProcs, ospfKeys, ospfAreaCfg, ospfAreaType } from '../engine/ospf.js';
 import { bgpCfg, fmtComm, BEST_REASON } from '../engine/bgp.js';
@@ -25,7 +25,7 @@ import { iosClock, deviceTime, ntpInfo, ntpNums, logRows, clearLog, syslogStats,
 import { quietLeft } from '../engine/remote.js';
 import { counters, clearCounters, clearedAt, spanDest, rspanReach, debugOf, setDebug, consoleRows } from '../engine/wire.js';
 import { DEBUG_KINDS } from '../engine/debug.js';
-import { ensureFlash, IMAGES, PLATFORM, fsName, flashUsed, buildOf, installedImgs, imgTag, xe1710, iosSshVer, iosHead } from '../engine/files.js';
+import { ensureFlash, IMAGES, PLATFORM, fsName, flashUsed, buildOf, installedImgs, imgTag, xe1710, iosSshVer, iosHead, nxosVersion } from '../engine/files.js';
 import { hostKey, vtyMode, sshMethods } from '../engine/remote.js';
 import { pubLine } from '../engine/sshkeys.js';
 import { iosSshProf } from './ssh-wire.js';
@@ -851,9 +851,14 @@ const SHOW = {
   },
   'show ip arp': (st, d) => SHOW['show arp'](st, d),
   'show arp': (st, d) => {
-    const o = [pad('Protocol', 10) + pad('Address', 18) + pad('Age (min)', 11) + pad('Hardware Addr', 17) + 'Type'];
-    for (const i of d.ifaces) if (i.rt && i.rt.ip != null) o.push(pad('Internet', 10) + pad(fmtIp(i.rt.ip), 18) + pad('-', 11) + pad(dotMac(i.rt.mac), 17) + 'ARPA');
-    for (const r of arpRows(st, d)) o.push(pad('Internet', 10) + pad(fmtIp(r.ip), 18) + pad(Math.floor(r.age / 60), 11) + pad(dotMac(r.mac), 17) + 'ARPA');
+    // 只有跑 ARP 的介面（乙太網路、SVI、子介面）：Loopback、Tunnel、Dialer 沒有。自己的位址 Age 是「-」；同一個介面的列在一起
+    const o = ['Protocol  Address          Age (min)  Hardware Addr   Type   Interface'], learned = arpRows(st, d);
+    for (const i of d.ifaces) {
+      if (['loop', 'gre', 'dialer'].includes(i.bind.t)) continue;
+      const rows = learned.filter((r) => r.iface === i.id).map((r) => [r.ip, String(Math.floor(r.age / 60)), r.mac]);
+      if (i.rt && i.rt.ip != null) rows.push([i.rt.ip, '-', i.rt.mac]);
+      for (const [ip, age, mac] of rows.sort((a, b) => a[0] - b[0])) o.push(`Internet  ${pad(fmtIp(ip), 15)}${age.padStart(10)}   ${dotMac(mac)}  ARPA   ${i.bind.t === 'svi' ? 'Vlan' + i.bind.vlan : longIf(i.label)}`);
+    }
     return o;
   },
   'show ip nat translations': (st, d) => natTable(st, d, false),
@@ -2089,11 +2094,16 @@ function confregLine(st, d) {
 function versionLines(st, d) {
   ensureFlash(d);
   const p = PLATFORM[d.model], fw = d.fw || {}, fs = fsName(d);
+  if (p === 'n9k') {
+    // Last reset：關卡開始之後 reload 過就有時間與原因；沒有（或斷電）是 Unknown
+    const up = uptimeOf(st, d), h = (((st.dyn && st.dyn.clk && st.dyn.clk[d.id]) || {}).hist || []).at(-1), t = deviceTime(st, d);
+    const x = h && h.clean ? new Date(t.ms + t.tz.off * 3600000 - ((st.clock || 0) - h.end) * 1000).toUTCString().match(/^(\w+), (\d+) (\w+) (\d+) ([\d:]+)/) : null;
+    return [...nxosVersion(d, { chassis: nxChassis(d), name: host(d), up, last: x && `${Math.round((h.end * 7919 % 1000) * 1000)} usecs after ${x[1]} ${x[3]} ${String(+x[2]).padStart(2)} ${x[5]} ${x[4]}` }),
+      ...(d.flash ? [`（${fs} 已經用了 ${Math.round(flashUsed(d) / 1048576)} MB / ${Math.round(d.flash.size / 1048576)} MB）`] : [])];
+  }
   const xeVer = (fw.image || '').match(/\.(\d+\.\d+\.\d+\w*)\.SPA/) || (fw.mode === 'install' && d.flash && d.flash.files['packages.conf'] ? [0, imgTag(d.flash.files['packages.conf'].img)] : null);
   // 開頭：IOS XE 先一行「Cisco IOS XE Software, Version 17.09.05a」，接著跟 IOS 一樣是 sysDescr 那四行（軟體名稱、Technical Support、Copyright、Compiled：engine/files.js 的 iosBanner）
-  const head = p === 'n9k'
-    ? ['Cisco Nexus Operating System (NX-OS) Software', `  NXOS: version ${fw.ver}`, `  NXOS image file is: bootflash:///${fw.image}`, 'Technical Support: http://www.cisco.com/techsupport']
-    : [...(xeVer ? [`Cisco IOS XE Software, Version ${xeVer[1]}`] : []), ...iosHead(p, fw.ver)];
+  const head = [...(xeVer ? [`Cisco IOS XE Software, Version ${xeVer[1]}`] : []), ...iosHead(p, fw.ver)];
   return [...head, '', `${host(d)} uptime is ${upText(uptimeOf(st, d))}`, 'System returned to ROM by reload',
     `System image file is "${fs}:${fw.image}"`, '', `cisco ${CATALOG[d.model].title.replace(/^Cisco /, '')} processor with 4194304K bytes of memory.`,
     `${d.ports.length} Gigabit Ethernet interfaces`, ...(d.flash ? [`${Math.round(d.flash.size / 1024)}K bytes of ${fs === 'flash' ? 'flash-simulated non-volatile configuration memory' : 'flash memory at bootflash:'}.`] : []), '',

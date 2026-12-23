@@ -70,10 +70,10 @@ const IOS_BUILD = {
   'c8000be 17.9.5a': ['fc1', 2024, 'Mon 12-Feb-24 12:05'],
 };
 /**
- * NX-OS 每一版的 [版權的最後一年, 編譯的時間]：SNMP 的 sysDescr 最後的 Compiled（show version 的 NXOS compile time 前半段）。
- * 10.3(4a) 找不到實機的輸出：年份照發行的 2023，時間用 Cisco 的發行說明上的發行日（2023-11-02）加上 NX-OS 常見的 12:00:00
+ * NX-OS 每一版的 [版權的最後一年, 編譯的時間, show version 在括號裡的實際編譯完成時間]：SNMP 的 sysDescr 最後的 Compiled（show version 的 NXOS compile time 前半段）。
+ * 10.3(4a) 找不到實機的輸出：年份照發行的 2023，時間用 Cisco 的發行說明上的發行日（2023-11-02）加上 NX-OS 常見的 12:00:00；括號裡的是推測的
  */
-const NXOS_BUILD = { '10.3(4a)': [2023, '11/2/2023 12:00:00'] };
+const NXOS_BUILD = { '10.3(4a)': [2023, '11/2/2023 12:00:00', '11/02/2023 06:31:13'] };
 /**
  * Nexus 9000 的 SNMP sysDescr：一行（LibreNMS 收的 10.2(2)、10.5(2)：「Cisco NX-OS(tm) Nexus9000 C93240YC-FX2, Software (NXOS 64-bit), Version 10.2(2), RELEASE SOFTWARE
  * Copyright (c) 2002-2021 by Cisco Systems, Inc. Compiled 12/14/2021 23:00:00」）；CDP 的版本是另一種寫法（disc.js 的 versionOf）。chassis：C93180YC-FX 這種（型號去掉 N9K-）
@@ -81,6 +81,34 @@ const NXOS_BUILD = { '10.3(4a)': [2023, '11/2/2023 12:00:00'] };
 export function nxosSysDescr(chassis, ver) {
   const b = NXOS_BUILD[ver];
   return `Cisco NX-OS(tm) Nexus9000 ${chassis}, Software (NXOS 64-bit), Version ${ver}, RELEASE SOFTWARE${b ? ` Copyright (c) 2002-${b[0]} by Cisco Systems, Inc. Compiled ${b[1]}` : ''}`;
+}
+/**
+ * NX-OS 的 show version 裡跟機型有關的：BIOS 版本與編譯日期、CPU、記憶體（kB）、lxc（開機模式是 LXC 的機型多 Host NXOS 與 NXOS boot mode 兩行）。
+ * 9332D-GX2B 照 genieparser 收的 10.2(3)、10.4(3)（兩版的 BIOS 一樣）。其他三個機型找不到 NX-OS 的實機輸出：
+ * CPU 照同一代的 D-1526、記憶體照 Cisco 規格表的大小（FX 24 GB、9332C 16 GB、9364C-GX 32 GB），BIOS 版本是推測的
+ */
+const NXOS_HW = {
+  n9332d: { bios: '01.10', biosAt: '05/13/2022', cpu: 'D-1633N @ 2.50GHz', mem: 32812668, lxc: true },
+  n93180: { bios: '05.47', biosAt: '04/28/2022', cpu: 'D-1526 @ 1.80GHz', mem: 24571632 },
+  n9332: { bios: '05.47', biosAt: '04/28/2022', cpu: 'D-1526 @ 1.80GHz', mem: 16368532 },
+  n9364: { bios: '05.47', biosAt: '04/28/2022', cpu: 'D-1526 @ 1.80GHz', mem: 32802700 },
+};
+/**
+ * NX-OS 的 show version（ntc-templates 收的 10.3(6)、10.4(5)）。o：{ chassis（C93180YC-FX）, name（主機名稱）, up（開機幾秒）, last（上一次重新開機的時間文字，null 是沒有紀錄）}。
+ * 授權的說明原文有十幾行，這裡只寫一行大意
+ */
+export function nxosVersion(d, o) {
+  const ver = d.fw.ver, img = d.fw.image, b = NXOS_BUILD[ver], h = NXOS_HW[d.model] || NXOS_HW.n93180, n = (s, u) => `${Math.floor(s)} ${u}(s)`;
+  return ['Cisco Nexus Operating System (NX-OS) Software', 'TAC support: http://www.cisco.com/tac', `Copyright (C) 2002-${b ? b[0] : 2023}, Cisco and/or its affiliates.`, 'All rights reserved.',
+    '（授權的說明：部分元件照 GPL 2.0、3.0 與 LGPL 2.0、2.1 授權，實機這裡有十幾行）', '',
+    'Software', `  BIOS: version ${h.bios}`, `  NXOS: version ${ver} [${/\.F\.bin$/.test(img) ? 'Feature' : 'Maintenance'} Release]`, ...(h.lxc ? [`  Host NXOS: version ${ver}`] : []),
+    `  BIOS compile time:  ${h.biosAt}`, `  NXOS image file is: bootflash:///${img}`, ...(b ? [`  NXOS compile time:  ${b[1]} [${b[2]}]`] : []), ...(h.lxc ? ['  NXOS boot mode: LXC'] : []), '',
+    'Hardware', `  cisco Nexus9000 ${o.chassis} Chassis `, `  Intel(R) Xeon(R) CPU ${h.cpu} with ${h.mem} kB of memory.`,
+    `  Processor Board ID FDO${2300 + 1 + (parseInt(md5Of('sn/' + d.id).slice(0, 4), 16) % 52)}${md5Of('sn2/' + d.id).slice(0, 4).toUpperCase()}`,
+    `  Device name: ${o.name}`, `  bootflash: ${String(Math.round(FLASH_SIZE.n9k / 1024)).padStart(10)} kB`, '',
+    `Kernel uptime is ${n(o.up / 86400, 'day')}, ${n((o.up % 86400) / 3600, 'hour')}, ${n((o.up % 3600) / 60, 'minute')}, ${n(o.up % 60, 'second')}`, '',
+    ...(o.last ? [`Last reset at ${o.last}`, '  Reason: Reset Requested by CLI command reload'] : ['Last reset ', '  Reason: Unknown']), `  System version: ${ver}`, '  Service: ', '',
+    'plugin', '  Core Plugin, Ethernet Plugin', '', 'Active Package(s):', ''];
 }
 /** IOS XE 各平台的軟體名稱（Cisco IOS Software [代號], 這一段, Version …） */
 const XE_SW = { cat9k: 'Catalyst L3 Switch Software (CAT9K_IOSXE)', isr4300: 'ISR Software (X86_64_LINUX_IOSD-UNIVERSALK9-M)', c8000be: 'c8000be Software (X86_64_LINUX_IOSD-UNIVERSALK9-M)' };
