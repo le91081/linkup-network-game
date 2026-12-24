@@ -38,6 +38,7 @@ import { ddosDrop } from '../ddos.js';
 import { sgaclCheck } from '../cts.js';
 import { cpWhy } from '../copp.js';
 import { hasNf, nfHook, nfWhy, natTo } from '../netfilter.js';
+import { isAuthIp } from '../dnsauth.js';
 
 // ───────────────────────────── 封包轉送 ─────────────────────────────
 
@@ -135,7 +136,7 @@ export function isLocal(dev, ip, vrf) {
   if (dev.ifaces.some((i) => (vrf == null || vrfOf(i) === vrf) && (i.rt.ip === ip || i.rt.vips.includes(ip)))) return true;
   if (dev.rt.tunnels.some((t) => t.vip === ip)) return true;
   if (dev.kind === 'cloud') return cloudOwns(dev, ip);
-  return dev.kind === 'internet' && dev.inet.hosts.some((h) => parseIp(h.ip) === ip);
+  return dev.kind === 'internet' && (dev.inet.hosts.some((h) => parseIp(h.ip) === ip) || isAuthIp(ip)); // 根、TLD 這些權威伺服器也在網際網路上（engine/dnsauth.js）
 }
 
 export function findOwner(state, ip) {
@@ -471,6 +472,7 @@ export function deliver(dev, inIf, pkt, state) {
     const h = dev.inet.hosts.find((x) => parseIp(x.ip) === pkt.dst);
     if (pkt.proto === 'icmp') return ok;
     if (h && hasPort(h.services, pkt.proto, pkt.dport)) return ok;
+    if (pkt.dport === 53 && isAuthIp(pkt.dst)) return ok; // 權威伺服器：UDP 與 TCP 53
     // 公開的 FTP 伺服器（engine/pubftp.js）：被動模式的資料連線連的是它暫時開的埠
     if (h && h.ftp && pkt.proto === 'tcp' && state && listening(state, dev, pkt.dport)) return ok;
     return refuse(`${h ? h.name : fmtIp(pkt.dst)} 沒有在 ${PROTO}/${pkt.dport} 提供服務`);

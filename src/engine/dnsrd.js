@@ -40,7 +40,7 @@ function cached(state, key, name, type) {
   return { ok: e.ok, nodata: e.nodata, fromCache: true, reason: e.reason, ...(e.dnssec ? { dnssec: e.dnssec } : {}), wireAns: { ans: dec(e.ans), ns: dec(e.ns), rcode: e.rcode, aa: false, ad: e.ad } };
 }
 /** 快取裡根或上層區域的 NS 還剩多久：HiNet 最多記一天，BIND 照原本的 */
-const cutNs = (state, zone, cap) => { const t = Math.min(TREE[zone].ttl, cap); return nsRecs(zone, t - (Math.floor(state.clock || 0) % Math.floor(t / 2))); };
+export const cutNs = (state, zone, cap) => { const t = Math.min(TREE[zone].ttl, cap); return nsRecs(zone, t - (Math.floor(state.clock || 0) % Math.floor(t / 2))); };
 const ZTXT = (z) => (z ? ` ${z} 的` : '根') + '伺服器';
 /** 公共 DNS 上這個名稱是不是一直都有人在查（照真的做的網域）：快取裡一定有 */
 const popular = (name) => { const z = cutOf(name); return z.includes('.') && z !== 'in-addr.arpa'; };

@@ -165,11 +165,11 @@ export function dnsPayload(f) {
   const id = ((f.sport ^ f.dport) * 97) & 0xffff, qn = dnsName(name);
   const rd0 = q && q.rd === false ? 0 : 1; // 不請伺服器遞迴的查詢（dig +norecurse）：查詢與回應都沒有 RD
   if (!f.reply) return [...u16(id), rd0, 0x00, ...u16(1), 0, 0, 0, 0, 0, 0, ...qn, ...u16(qtype), 0, 1];
-  const ans = (q && q.ans) || [], ns = (q && q.ns) || [];
+  const ans = (q && q.ans) || [], ns = (q && q.ns) || [], ar = (q && q.ar) || []; // ar：委派附的位址 (glue)
   const fl = 0x8000 | (rd0 << 8) | (q && q.ra === false ? 0 : 0x0080) | (q && q.aa ? 0x0400 : 0) | ((q && q.rcode) || 0);
-  const out = [...u16(id), ...u16(fl), ...u16(1), ...u16(ans.length), ...u16(ns.length), 0, 0, ...qn, ...u16(qtype), 0, 1];
+  const out = [...u16(id), ...u16(fl), ...u16(1), ...u16(ans.length), ...u16(ns.length), ...u16(ar.length), ...qn, ...u16(qtype), 0, 1];
   const nm = (n) => (lc(n) === lc(name) ? [0xc0, 0x0c] : dnsName(n));
-  for (const r of [...ans, ...ns]) {
+  for (const r of [...ans, ...ns, ...ar]) {
     const v = r.value;
     let rd;
     if (r.type === 'A') rd = String(v).split('.').map((x) => +x & 255);

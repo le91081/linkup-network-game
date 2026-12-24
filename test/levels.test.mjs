@@ -21915,5 +21915,99 @@ console.log('\ndig 的 +tcp 與 +norecurse（第 69 階段 (o2)：engine/dnsrd.j
   ok(cutOf('mx.partner.com') === 'com' && cutOf('www.example.com') === 'example.com' && cutOf('x.corp.example') === '' && nsRecs('', 60).length === 13 && Object.values(TREE).every((z) => z.ns.length && z.ns.every((n) => parseIp(n.ip) != null)), '委派的資料：每一個區域都有 NS 與位址，找得到最接近的區域');
 }
 
+console.log('\ndig 的 +trace 與網際網路上的權威伺服器（第 69 階段 (o3)：engine/dnsauth.js、engine/dnstree.js、ui/dig-trace.js）');
+{
+  const { dnsxCmd } = await import('../src/ui/term-dns.js');
+  const { digArgs } = await import('../src/ui/dig-args.js');
+  const { dnsPayload } = await import('../src/engine/pcap.js');
+  const { TREE, SIGNER } = await import('../src/engine/dnstree.js');
+  const { authReply, authSec, inetRr, nsAddr, nsec3Hash, fakeSig, isAuthIp } = await import('../src/engine/dnsauth.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id, solve = true) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); if (solve) L.solve(s); settle(s); return s; };
+  const run = (s, dev, line) => { const out = []; const [c, ...args] = line.split(/\s+/); dnsxCmd({ state: s, showTrace() {} }, s.devices[dev], c, args, false, line, (l) => out.push(l), () => settle(s)); return out; };
+  const has = (out, ...ls) => ls.every((l) => out.some((x) => (l instanceof RegExp ? l.test(x) : x === l)));
+  const recs = (out, t) => out.filter((l) => new RegExp(`\\sIN\\s+${t}\\s`).test(l)), got = (out) => out.map((l) => /^;; Received (\d+) bytes from ([\d.]+)#53\((.+)\) in \d+ ms$/.exec(l)).filter(Boolean), sizes = (out) => got(out).map((m) => +m[1]).join(',');
+  const inetOf = (s) => Object.values(s.devices).find((d) => d.kind === 'internet');
+  // ── 參數 ──
+  const a1 = digArgs(['+trace', 'a.com'], () => null).lookups[0], a2 = digArgs(['+trace', '+nodnssec', 'a.com'], () => null).lookups[0], a3 = digArgs(['+tra', 'a.com', '+notrace'], () => null).lookups[0];
+  ok(a1.trace && a1.dnssec && a1.recurse && !a1.comments && !a1.stats && !a1.question && !a1.additional && a1.authority && a2.trace && !a2.dnssec && !a3.trace && a3.dnssec, '+trace 打開 +dnssec、關掉標題與統計；後面的選項可以改回來');
+  // ── 一般的名稱：根 → com → example.com ──
+  const s20 = lv('l20'), t = run(s20, 'hq-pc', 'dig +trace www.example.com');
+  ok(t[1].endsWith('<<>> +trace www.example.com') && t[2] === ';; global options: +cmd' && t.filter((l) => /<<>> DiG/.test(l)).length === 1 && !has(t, /Got answer|SECTION|Query time|OPT PSEUDO/), '標頭只有一次，沒有各段的標題與統計');
+  ok(sizes(t) === '525,1175,510,167' && got(t)[0][2] === '8.8.8.8' && got(t)[0][3] === '8.8.8.8' && /^[a-m]\.root-servers\.net$/.test(got(t)[1][3]) && /^[a-m]\.gtld-servers\.net$/.test(got(t)[2][3]) && /\.ns\.cloudflare\.com$/.test(got(t)[3][3]), '每一段的 Received：位元組數和真的一樣，問的是上一段的 NS 其中一台');
+  ok(recs(t, 'NS').length === 28 && recs(t, 'NS')[13] === 'com.\t\t\t172800\tIN\tNS\ta.gtld-servers.net.' && recs(t, 'DS').length === 2 && recs(t, 'RRSIG').length === 4 && has(t, 'www.example.com.\t300\tIN\tA\t93.184.216.34', /^www\.example\.com\.\t300\tIN\tRRSIG\tA 13 3 300 \d{14} \d{14} 34505 example\.com\. \S{56} \S{32}$/), '每一層的 NS、DS 與簽章，最後是權威伺服器的答案');
+  ok(has(t, /RRSIG\tDS 8 1 86400 20260117170000 20260104160000 8763 \. /) && has(t, /↳ 根 → com → example\.com：/), '根的簽章一天換兩次、有效 13 天又 1 小時；說明列出走過的每一層');
+  ok(sizes(run(s20, 'hq-pc', 'dig +trace +nodnssec www.example.com')).endsWith(',131,60') && !has(run(s20, 'hq-pc', 'dig +trace +nodnssec www.example.com'), /RRSIG|\tDS\t/), '+nodnssec：只剩 NS 與答案');
+  const sh = run(s20, 'hq-pc', 'dig +trace +short www.example.com');
+  ok(sh[0] === 'NS a.root-servers.net. from server 8.8.8.8 in 12 ms.' && sh.length === 17 && /^A 93\.184\.216\.34 from server [\d.]+ in \d+ ms\.$/.test(sh[14]) && !has(sh, /Received/), '+short：每一筆答案寫明是哪一台回的');
+  ok(has(run(s20, 'hq-pc', 'dig +trace @1.1.1.1 www.example.com'), /from 1\.1\.1\.1#53\(1\.1\.1\.1\)/) && sizes(run(s20, 'hq-pc', 'dig +trace @168.95.1.1 www.example.com')).startsWith('1125,'), '@伺服器只用在第一步（HiNet 的回答還附位址，比較大）');
+  // ── 查不到 ──
+  const lo = run(s20, 'hq-pc', 'dig +trace erp.corp.local');
+  ok(got(lo).length === 2 && got(lo)[1][1] === '1036' && has(lo, 'loans.\t\t\t86400\tIN\tNSEC\tlocker. NS DS RRSIG NSEC', /^\.\t\t\t86400\tIN\tNSEC\taaa\. NS SOA/, /沒有 \.local 這個 TLD/), '內部的名稱：根伺服器就說沒有（NSEC 證明 loans 與 locker 之間沒有別的）');
+  const nx = run(s20, 'hq-pc', 'dig +trace nosuchzz.com');
+  ok(got(nx).length === 3 && recs(nx, 'NSEC3').length === 3 && has(nx, /^CK0POJMG874LJREF7EFN8430QVIT8BSM\.com\. 900 IN NSEC3 1 1 0 - CK0Q35HRS4H76G6CHNB9414CJN6S5UPL NS SOA RRSIG DNSKEY NSEC3PARAM$/) && recs(nx, 'SOA').length === 1, '沒有註冊的網域：com 回 SOA 與三筆 NSEC3');
+  ok(nsec3Hash('com') === 'CK0POJMG874LJREF7EFN8430QVIT8BSM' && nsec3Hash('google', '379B1838B7824DD7', 1).toLowerCase() === '6he6tlhuem7men6ma7i8ar5p3voop367' && nsec3Hash('hk', 'D2DF0155', 10).toLowerCase() === '9j8i22dgjirr272m33s1ee6un3u3pjqb', 'NSEC3 的雜湊（鹽、次數）算出來和真的一樣');
+  const rows3 = recs(nx, 'NSEC3').slice(1).map((l) => [l.split('.')[0], l.split(' - ')[1].slice(0, 32)]), h3 = ['nosuchzz.com', '*.com'].map((n) => nsec3Hash(n));
+  ok(rows3.every(([a, b], k) => a < h3[k] && h3[k] < b), 'NSEC3 真的夾住查的名稱與萬用字元');
+  // ── 反查 ──
+  const pr = run(s20, 'hq-pc', 'dig +trace -x 192.168.1.10'), g8 = run(s20, 'hq-pc', 'dig +trace -x 8.8.8.8');
+  ok(got(pr).length === 5 && got(pr)[4][1] === '131' && /^blackhole-\d\.iana\.org$/.test(got(pr)[4][3]) && has(pr, '168.192.in-addr.arpa.\t604800\tIN\tSOA\tprisoner.iana.org. hostmaster.root-servers.org. 1 604800 60 604800 604800', /AS112/), '私有位址的反查：走到 IANA 的黑洞伺服器，一律沒有');
+  ok(got(g8).length === 5 && has(g8, /^8\.8\.8\.8\.in-addr\.arpa\.\t3600\tIN\tPTR\tdns\.google\.$/), '公用位址的反查：in-addr.arpa → 8 → 8.8.8');
+  // ── 走不過去 ──
+  const s178 = lv('l178'), bl = run(s178, 'pc-1', 'dig +trace www.example.com'), bt = run(s178, 'pc-1', 'dig +trace +tcp www.example.com');
+  ok(got(bl).length === 1 && bl.filter((l) => /^;; communications error to [\d.]+#53: timed out$/.test(l)).length === 13 && has(bl, ';; no servers could be reached', /根伺服器一台都問不到/) && has(run(s178, 'pc-1', 'dig +short www.example.com'), '93.184.216.34'), '防火牆只讓內部的 DNS 出去：平常查得到，+trace 卡在根伺服器');
+  ok(bt.filter((l) => /^;; Connection to [\d.]+#53\([a-m]\.root-servers\.net\) for www\.example\.com failed: timed out\.$/.test(l)).length === 13, '+tcp +trace：13 台都連不上');
+  const ds = run(s178, 'dns', 'dig +trace www.example.com');
+  ok(sizes(ds).endsWith('1175,510,167'), 'DNS 伺服器自己跑就走得完');
+  const s71 = lv('l71'), rf = run(s71, 'pc-a', 'dig +trace www.example.com');
+  ok(got(rf).length === 1 && recs(rf, 'NS').length === 0 && has(rf, /REFUSED.*@8\.8\.8\.8$/), '內部的 DNS 不替人遞迴：連根的清單都拿不到');
+  ok(run(s20, 'hq-pc', 'dig +trace @9.9.9.99 www.example.com').slice(0, 1)[0] === ';; communications error to 9.9.9.99#53: timed out', '第一步的伺服器問不到');
+  // ── 關卡自己架的權威伺服器 ──
+  const s212 = lv('l212'), c = run(s212, 'cg', 'dig +trace www.corp.example');
+  ok(got(c).length === 4 && /^ns\d\.corp\.example$/.test(got(c)[3][3]) && /^203\.0\.113\.5[34]$/.test(got(c)[3][2]) && has(c, /^corp\.example\.\t\t3600\tIN\tDS\t31877 13 2 \S{56} \S{8}$/, /^www\.corp\.example\.\t300\tIN\tRRSIG\tA 13 3 300 \d+ \d+ 50123 corp\.example\. /, /^corp\.example\.\t\t3600\tIN\tRRSIG\tNS /), '委派給公司自己的 NS1 / NS2（經過防火牆的 VIP），DS 是關卡註冊商上的那一筆');
+  const s211 = lv('l211');
+  ok(has(run(s211, 'adm', 'dig +trace corp.example mx'), /\tIN\tMX\t10 mail\.corp\.example\.$/) && has(run(s211, 'adm', 'dig +trace corp.example soa'), /\tIN\tSOA\tns1\.corp\.example\./), 'MX、SOA 也可以');
+  const sdn = lv('l212'); // 沒有查過的：這台還沒有 NS 位址的快取
+  sdn.down = { ns1: true, ns2: true }; settle(sdn);
+  const f = run(sdn, 'cg', 'dig +trace www.corp.example www.example.com');
+  ok(has(f, "couldn't get address for 'ns1.corp.example': failure", "couldn't get address for 'ns2.corp.example': failure", "dig: couldn't get address for 'ns1.corp.example': no more") && got(f).length === 2 && !has(f, /93\.184/), 'NS 的名稱一個都查不到位址：整個 dig 結束，後面的名稱不查');
+  // ── DNS 過濾、別名 ──
+  const s133 = lv('l133'), df = run(s133, 'pc1', 'dig +trace login.micr0soft-verify.example');
+  ok(got(df).length === 2 && has(df, /60 IN\tA\t208\.91\.112\.55$/, /DNS 過濾/) && got(run(s133, 'pc1', 'dig +trace news.example')).length === 4, 'FortiGate 的 DNS 過濾連根伺服器的回答也改掉；放行的照樣走完');
+  const s112 = lv('l112'), sd112 = inetOf(s112);
+  ok(authReply(s112, sd112, parseIp('198.41.0.4'), 'www.example.com', 'A').referral === 'com' && authReply(s112, sd112, parseIp('8.8.8.8'), 'www.example.com', 'A') === null, '公共 DNS 不是權威伺服器');
+  // ── 直接問權威伺服器 ──
+  const d1 = run(s20, 'hq-pc', 'dig @a.root-servers.net www.example.com');
+  ok(has(d1, ';; flags: qr rd; QUERY: 1, ANSWER: 0, AUTHORITY: 13, ADDITIONAL: 14', ';; WARNING: recursion requested but not available', ';; ADDITIONAL SECTION:', 'a.gtld-servers.net.\t172800\tIN\tA\t192.5.6.30', ';; SERVER: 198.41.0.4#53(a.root-servers.net) (UDP)'), 'dig @根伺服器：回委派與 glue，不替人遞迴');
+  ok(has(run(s20, 'hq-pc', 'dig @hera.ns.cloudflare.com www.example.com'), /^;; flags: qr aa rd; QUERY: 1, ANSWER: 1/) && has(run(s20, 'hq-pc', 'dig @hera.ns.cloudflare.com nosuch.example.com'), /status: NXDOMAIN/) && has(run(s20, 'hq-pc', 'dig +dnssec @hera.ns.cloudflare.com nosuch.example.com'), /status: NOERROR/, /\tNSEC\t\\000\.nosuch\.example\.com\. RRSIG NSEC TYPE128$/), '自己的區域才有 aa；Cloudflare 有帶 DO 就用 NODATA 代替 NXDOMAIN');
+  ok(has(run(s20, 'hq-pc', 'dig @a.gtld-servers.net www.example.org'), /status: REFUSED/) && has(run(s20, 'hq-pc', 'nslookup www.example.com a.root-servers.net'), "*** Can't find www.example.com: No answer", /不替人遞迴/), '不是它的區域：REFUSED；nslookup 問根伺服器是 No answer');
+  const auth = (p, port, dst = '198.41.0.4') => transact(s20, 'hq-pc', { proto: p, dst: parseIp(dst), dport: port });
+  ok(auth('udp', 53).ok && auth('tcp', 53).ok && auth('icmp').ok && !auth('tcp', 443).ok && isAuthIp(parseIp('192.5.6.30')) && !isAuthIp(parseIp('8.8.8.8')), '權威伺服器：UDP 與 TCP 53、ping 會回，其他的埠沒有');
+  ok(run(s20, 'hq-pc', 'dig +short k.root-servers.net')[0] === '193.0.14.129' && nsAddr(inetOf(s20), 'ns1.news.example') === null, 'NS 的名稱查得到位址；這一關沒有的網域就沒有');
+  // ── 線路上的內容 ──
+  const w = authReply(s20, inetOf(s20), parseIp('192.5.6.30'), 'www.example.com', 'A').wireAns, pay = dnsPayload({ reply: true, sport: 53, dport: 40000, dns: { name: 'www.example.com', qtype: 'A', rd: false, ra: false, ...w } });
+  ok(pay[2] === 0x80 && pay[3] === 0 && pay[7] === 0 && pay[9] === 2 && pay[11] === 2, '擷取裡的委派：沒有 AA、RA，AUTHORITY 2 筆、ADDITIONAL 2 筆');
+  ok(fakeSig('x', 64).length === 89 && fakeSig('x', 64).endsWith('==') && fakeSig('x', 256).replace(/ /g, '').length === 344 && Object.keys(SIGNER).every((z) => z === '' || z === 'arpa' || z === 'example' || TREE[z] || z.endsWith('.tw')), '簽章的長度照演算法');
+  // ── 每一關的每一個公用名稱：從根走下來的答案和公共 DNS 的一樣 ──
+  const seen = new Set(), wrong = [];
+  for (const l of LEVELS) {
+    const st = l.setup(), sd = inetOf(st);
+    if (!sd) continue;
+    for (const n of new Set([...Object.keys(sd.inet.dns || {}), ...Object.keys(sd.inet.rr || {})])) {
+      if (seen.has(n)) continue;
+      seen.add(n);
+      let ip = parseIp('198.41.0.4'), r;
+      for (let k = 0; k < 9; k++) {
+        r = authReply(st, sd, ip, n, 'A');
+        if (!r || r.referral == null) break;
+        if (!(authSec(st, sd, r).size > 60)) wrong.push(n + ' size');
+        ip = TREE[r.referral] ? parseIp(TREE[r.referral].ns[0].ip) : parseIp(r.wireAns.ar[0].value);
+      }
+      const x = r && r.wireAns.ans.at(-1), rr = inetRr(sd, n);
+      if (!x || !(x.type === 'CNAME' || x.value === (rr ? rr.a : sd.inet.dns[n]))) wrong.push(n);
+    }
+  }
+  ok(seen.size >= 28 && !wrong.length, `每一關的公用名稱（${seen.size} 個）從根走下來都到得了${wrong.length ? '：' + wrong.join('、') : ''}`);
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

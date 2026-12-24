@@ -153,7 +153,7 @@ export function cookieHex(seed, sec) {
 }
 
 /**
- * 整個 DNS 回答的位元組數（dig 的 MSG SIZE rcvd）：標頭、問題、ANSWER 與 AUTHORITY（q.ans、q.ns：engine/sim/resolve.js 標在線路上的），最後是 OPT。
+ * 整個 DNS 回答的位元組數（dig 的 MSG SIZE rcvd）：標頭、問題、ANSWER、AUTHORITY 與 ADDITIONAL（q.ans、q.ns、q.ar：engine/sim/resolve.js 標在線路上的），最後是 OPT。
  * 名稱照真的伺服器壓縮（RFC 1035 4.1.4：後面一樣的部分用指標指回前面出現過的，不分大小寫；CNAME、PTR、NS、MX、SOA 的資料裡的名稱也壓）。
  * opt：{ udp, cookie, ede: { code, text }, nsid }；extra：沒有標在線路上的記錄（dig +dnssec 的 RRSIG、dnskey）各自的位元組數
  */
@@ -171,10 +171,11 @@ export function dnsMsgSize(q, opt = null, extra = []) {
     len += 1;
   };
   name(q.name); len += 4;
-  for (const r of [...(q.ans || []), ...(q.ns || [])]) {
+  for (const r of [...(q.ans || []), ...(q.ns || []), ...(q.ar || [])]) {
     name(r.name); len += 10;
     const v = r.value;
-    if (r.type === 'A') len += 4;
+    if (r.bytes != null) len += r.bytes; // DS、RRSIG、NSEC…（engine/dnsauth.js）：資料裡的名稱不壓縮
+    else if (r.type === 'A') len += 4;
     else if (r.type === 'AAAA') len += 16;
     else if (r.type === 'MX') { len += 2; name(v); }
     else if (r.type === 'TXT') len += 1 + Math.min(255, String(v).length);

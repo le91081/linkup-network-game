@@ -45,7 +45,7 @@ export const rdText = (x) => (x.type === 'SOA' ? soaText(x.value) : x.type === '
 const isDotLocal = (name) => /(^|\.)local\.?$/i.test(name);
 /**
  * 印一個回答（dig.c 的 printmessage、message.c 的 dns_message_sectiontotext）。L 是那一個名稱的開關（ui/dig-args.js）；
- * m：{ name, type, status, id, flags, noRa, rows: [{ name, ttl, type, data, cls }], ns, opt }。
+ * m：{ name, type, status, id, flags, noRa, rows: [{ name, ttl, type, data, cls }], ns, ar（委派附的位址，glue）, opt }。
  * +nocomments 的時候沒有標頭、OPT、各段的標題與空行，只剩記錄；AXFR 預設就是這樣
  */
 export function printMessage(print, L, m) {
@@ -54,7 +54,7 @@ export function printMessage(print, L, m) {
     print(';; Got answer:', 'dim');
     if (isDotLocal(m.name)) { print(';; WARNING: .local is reserved for Multicast DNS', 'warn'); print(';; You are currently testing what happens when an mDNS query is leaked to DNS', 'warn'); }
     print(`;; ->>HEADER<<- opcode: QUERY, status: ${m.status}, id: ${m.id}`, m.status === 'NOERROR' ? 'dim' : 'bad');
-    print(`;; flags: ${m.flags}; QUERY: 1, ANSWER: ${m.rows.length}, AUTHORITY: ${m.ns.length}, ADDITIONAL: ${m.opt ? 1 : 0}`, 'dim');
+    print(`;; flags: ${m.flags}; QUERY: 1, ANSWER: ${m.rows.length}, AUTHORITY: ${m.ns.length}, ADDITIONAL: ${(m.ar || []).length + (m.opt ? 1 : 0)}`, 'dim');
     if (m.noRa) print(';; WARNING: recursion requested but not available', 'warn');
     print('');
     printOpt(print, m.opt);
@@ -68,6 +68,7 @@ export function printMessage(print, L, m) {
   section(L.question, 'QUESTION', [[questionLine(m.name, m.type), 'pre']]);
   section(L.answer, 'ANSWER', m.rows.map((x) => [rrLine(x.name, x.ttl, x.type, x.data), x.cls]));
   section(L.authority, 'AUTHORITY', m.ns.map((x) => [rrLine(x.name, x.ttl, x.type, rdText(x)), 'pre']));
+  section(L.additional, 'ADDITIONAL', (m.ar || []).map((x) => [rrLine(x.name, x.ttl, x.type, rdText(x)), 'pre']));
 }
 /** ;; WHEN:（strftime 的 %a %b %d %H:%M:%S %Z %Y：日期是兩位數，Jan 05） */
 export const digWhen = (st, dev) => { const t = deviceTime(st, dev); return strftime('%a %b %d %H:%M:%S %Z %Y', t.ms, t.tz); };

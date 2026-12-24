@@ -9,8 +9,9 @@ import { transact, connErrno } from './transact.js';
 import { dnsfVerdict, DNS_BLOCK_IP } from '../utm.js';
 import { dnsSized } from '../wire.js';
 import { SIM_EPOCH } from '../ops.js';
-import { resolverOf, resolverEdns, BIND_EDNS, DNSMASQ_EDNS, dnsmasqPass, resolverNeg, bindEmptyNeg, bindNegCap, REAL_ZONES, realSoa, signedName, signedNeg, signedSoa } from '../dnsneg.js';
-import { nonRecursive, remember, zoneNs } from '../dnsrd.js';
+import { resolverOf, resolverEdns, BIND_EDNS, DNSMASQ_EDNS, dnsmasqPass, resolverNeg, bindEmptyNeg, bindNegCap, realSoa, signedName, signedNeg, signedSoa } from '../dnsneg.js';
+import { nonRecursive, remember, zoneNs, cutNs } from '../dnsrd.js';
+import { authReply, nsAddr, inetRr, inetHas, inetPtr, delegationOf } from '../dnsauth.js';
 
 /** 查詢送到了，但那台沒有在聽 UDP 53，而且它回的 ICMP Port Unreachable 送得回來：馬上就知道（connection refused），不用等到逾時 */
 const refusedBy = (r) => !!(r && r.closed && r.unr && r.unr.code === 'U');
@@ -34,35 +35,10 @@ function devDns6(dev) {
   return [];
 }
 
-/**
- * 網際網路上有完整紀錄的名稱（inet.rr = { 名稱: { cname, a, aaaa, ttl } }）：沿著 CNAME 走到最後。
- * 回傳 { chain（別名，依序）, ttls（每一筆 CNAME 的 TTL）, final, a, aaaa, ttl（最後那個名稱的 TTL）}；不是這種名稱回傳 null
- */
-function inetRr(sd, name) {
-  const rr = (sd.inet && sd.inet.rr) || {};
-  let n = dnsNorm(String(name));
-  if (!rr[n]) return null;
-  const chain = [], ttls = [];
-  for (let k = 0; rr[n] && rr[n].cname && k < 8; k++) { chain.push(n); ttls.push(rr[n].ttl ?? INET_TTL); n = dnsNorm(rr[n].cname); }
-  const x = rr[n] || {};
-  return { chain, ttls, final: n, a: x.a ?? sd.inet.dns[n] ?? null, aaaa: x.aaaa ?? (sd.inet.dns6 || {})[n] ?? null, ttl: x.ttl ?? INET_TTL };
-}
-
 const fnv = (s) => { let h = 0x811c9dc5; for (let n = 0; n < s.length; n++) { h ^= s.charCodeAt(n); h = Math.imul(h, 0x01000193) >>> 0; } return h >>> 0; };
-/** 網際網路上委派出去的區域（公司自己架權威伺服器的網域）：inet.zones = { 區域: { ns: [IP…], ds: { tag } | null } } */
-function delegationOf(inet, name) {
-  const q = dnsNorm(name);
-  const hit = Object.keys((inet.inet && inet.inet.zones) || {}).filter((z) => q === dnsNorm(z) || q.endsWith('.' + dnsNorm(z))).sort((a, b) => b.length - a.length)[0];
-  return hit ? { origin: dnsNorm(hit), ...inet.inet.zones[hit] } : null;
-}
 /** 會做 DNSSEC 驗證的公共 resolver（Google Public DNS、Cloudflare）；關卡可以用 inet.validate 改 */
 const validators = (inet) => (inet.inet.validate || ['8.8.8.8', '1.1.1.1']).map(parseIp);
 const validates = (inet, ip) => validators(inet).includes(ip) || (!inet.inet.validate && ['google', 'cloudflare'].includes(resolverOf(ip)));
-/** 網際網路上有沒有這個名稱（有任何一種位址、是量過的區域，或底下還有名稱）：有的話沒有那一種記錄是 NODATA，不是 NXDOMAIN */
-function inetHas(sd, name) {
-  const q = dnsNorm(String(name)), t = sd.inet || {};
-  return !!q && (!!REAL_ZONES[q] || [t.dns, t.dns6, t.rr, t.mx].some((o) => o && Object.keys(o).some((n) => n === q || n.endsWith('.' + q))));
-}
 /** 別名（CNAME）那幾筆：線路上的 ANSWER 用 */
 const cnames = (chain, final, ttls) => (chain || []).map((n, k) => ({ type: 'CNAME', name: n, value: chain[k + 1] ?? final, ttl: (ttls && ttls[k]) ?? INET_TTL }));
 /** 名稱不在自己的區域、這台又不替人遞迴：BIND 回 REFUSED，OPT 帶 EDE 18（query.c 的 query_checkcacheaccess） */
@@ -147,6 +123,8 @@ function dnsAnswer(state, q, r, six) {
   dnsSized(q);
 }
 
+/** 路上的防火牆做 DNS 過濾：這個名稱的判定 */
+function dnsfOf(state, r, name) { const fg = state.devices[r.dnsf.dev]; return fg ? dnsfVerdict(state, fg, fg.policies[r.dnsf.rule - 1], r.dnsf.rule, name) : null; }
 /** 名稱解析：回傳 { ok, ip, reason, failDev, log, hops }。opts.server：直接問這台（dig @伺服器）；opts.cd：不做 DNSSEC 驗證（dig +cd）；opts.raw：名稱長得像 IP 也照樣拿去問（dig 8.8.8.8 是查叫做 8.8.8.8 的名稱）；opts.at：查詢已經在這台伺服器上了（回傳多一個 wire）；opts.tcp：用 TCP 53 問；opts.rd === false：不請伺服器遞迴（engine/dnsrd.js） */
 export function resolveName(state, devId, name, depth = 0, opts = {}) {
   const six = opts.type === 'AAAA';
@@ -230,6 +208,16 @@ function resolveName0(state, devId, name, depth = 0, opts = {}) {
   if (!r.ok) return { ok: false, dead: true, reason: `DNS 查詢失敗：${r.reason}`, failDev: r.failDev, log, hops, serverIp: server, ...deadBy(r, devId, server, opts) };
   const sd = state.devices[r.responder], who = sd.kind === 'internet' ? resolverOf(server) : null;
   edns = ednsOf(sd, server); ra = raOf(sd); via = { dev: sd.id, ip: server };
+  // 網際網路上的權威伺服器（根、TLD、各網域的）：只回自己的區域或往下的委派（engine/dnsauth.js）
+  const au = authReply(state, sd, server, name, six ? 'AAAA' : 'A');
+  if (au) {
+    ({ edns, ra } = au);
+    const w = au.wireAns, hit = w.ans.find((x) => x.type === (six ? 'AAAA' : 'A')), ch = w.ans.filter((x) => x.type === 'CNAME'), v = r.dnsf && !six ? dnsfOf(state, r, name) : null;
+    log.push({ dev: sd.id, kind: au.ok || au.referral ? 'dns' : 'drop', text: au.reason || `${fmtIp(server)} 是 ${name} 的權威伺服器，自己回答` });
+    if (v) log.push({ dev: r.dnsf.dev, kind: v.block ? 'drop' : 'dns', text: v.note });
+    if (v && v.block) return { ok: true, ip: parseIp(DNS_BLOCK_IP), ttl: 60, canonical: name, filtered: r.dnsf.dev, wireAns: { ans: [{ type: 'A', name, value: DNS_BLOCK_IP, ttl: 60 }], ns: [], rcode: 0, aa: false, ad: false }, log, hops, serverIp: server, ...flags() };
+    return { ...au, ok: !!hit, ...(hit ? (six ? { ip6: parseIp6(hit.value) } : { ip: parseIp(hit.value) }) : ch.length ? { nodata: true, cnameOnly: ch.at(-1).value } : {}), ...(hit ? { ttl: hit.ttl, canonical: hit.name, alias: ch.length ? ch[0].name : null } : { failDev: sd.id }), cn: ch, log, hops, serverIp: server, ...flags() };
+  }
   // 不請伺服器遞迴的查詢：不是自己的區域的，只回快取裡有的（engine/dnsrd.js）
   const nr = opts.rd === false ? nonRecursive(state, sd, server, name, six ? 'AAAA' : 'A') : null;
   if (nr) { log.push({ dev: sd.id, kind: nr.ok ? 'dns' : 'drop', text: nr.reason || `${sd.name} 的快取裡有 ${name}` }); return { ...nr, failDev: sd.id, log, hops, serverIp: server, ...flags(), ad: nr.wireAns.ad }; }
@@ -246,7 +234,9 @@ function resolveName0(state, devId, name, depth = 0, opts = {}) {
     neg = zoneNeg(got.ad, a.final ?? name, who === 'hinet' ? 3600 : Infinity); // 公共 DNS 轉述權威伺服器的否定回答（不是 aa）
     signed = got.signed; ad = got.v.status === 'secure';
     sec = { status: got.v.status, sig: got.sig, ds: del.ds || null, ns: got.nsTxt, nsDev: got.ad.id };
-    if (a.nx) { nodata = !!a.nodata; cn = cnames(a.chain, a.final, a.cttl); }
+    // 區域裡沒有寫自己的 NS 的位址：公共 DNS 還有父區域給的 glue
+    if (a.nx && !six && !a.nodata && nsAddr(sd, name) != null) ip = nsAddr(sd, name);
+    else if (a.nx) { nodata = !!a.nodata; cn = cnames(a.chain, a.final, a.cttl); }
     else {
       ip = a.ip ?? null; ip6 = a.ip6 ?? null; ttl = a.ttl; canonical = a.final; if (a.chain.length) alias = a.chain[0];
       dnsChain = { chain: a.chain, final: a.final };
@@ -262,7 +252,7 @@ function resolveName0(state, devId, name, depth = 0, opts = {}) {
     if (w.chain.length) { alias = w.chain[0]; dnsChain = { chain: w.chain, final: w.final, ttls: w.ttls }; log.push({ dev: sd.id, kind: 'dns', text: `${w.chain.join(' → ')} 是 ${w.final} 的別名 (CNAME)` }); }
     if ((six ? ip6 : ip) == null) { neg = resolverNeg(who, w.final, simMs(state)); cn = cnames(w.chain, w.final, w.ttls); }
   } else if (sd.kind === 'internet') {
-    if (six) ip6 = parseIp6((sd.inet.dns6 || {})[name] || ''); else ip = parseIp(sd.inet.dns[name] || '');
+    if (six) ip6 = parseIp6((sd.inet.dns6 || {})[name] || ''); else ip = parseIp(sd.inet.dns[name] || '') ?? nsAddr(sd, name); // 權威伺服器的名稱（a.root-servers.net 這些）
     nodata = (six ? ip6 : ip) == null && inetHas(sd, name);
   } else if (sd.dnsProxy) {
     log.push({ dev: sd.id, kind: 'dns', text: `${sd.name} 代為向上游 DNS 查詢` });
@@ -329,8 +319,8 @@ function resolveName0(state, devId, name, depth = 0, opts = {}) {
     ad = signed && !opts.cd && validates(sd, server);
   }
   if (r.dnsf && !six && ip != null) {
-    const fg = state.devices[r.dnsf.dev], v = fg && dnsfVerdict(state, fg, fg.policies[r.dnsf.rule - 1], r.dnsf.rule, name);
-    if (v) { log.push({ dev: fg.id, kind: v.block ? 'drop' : 'dns', text: v.note }); if (v.block) { ip = parseIp(DNS_BLOCK_IP); ttl = 60; signed = ad = false; via = { dev: sd.id, ip: null }; } } // 改過的回答不是那台伺服器快取的
+    const v = dnsfOf(state, r, name);
+    if (v) { log.push({ dev: r.dnsf.dev, kind: v.block ? 'drop' : 'dns', text: v.note }); if (v.block) { ip = parseIp(DNS_BLOCK_IP); ttl = 60; signed = ad = false; via = { dev: sd.id, ip: null }; } } // 改過的回答不是那台伺服器快取的
   }
   if (six ? ip6 == null : ip == null) {
     if (upDead) return servfail(`${sd.name} 回 SERVFAIL：${upDead}`);
@@ -407,7 +397,7 @@ export function dnsSoa(state, devId, zone, opts = {}) {
   const r = dnsSoa0(state, devId, zone, opts), T = opts.type || 'SOA', name = dnsNorm(zone);
   // 線路上的回答：SOA 的記錄（DNSKEY 由 dig 自己加）、查不到的 Authority
   const q = r.wireAns ? { name, ...r.wireAns } : { name, ans: r.ok && T === 'SOA' ? [{ type: 'SOA', name: r.origin, ttl: r.ttl, value: { ...r.soa, serial: r.serial } }] : [], ns: r.neg ? [r.neg] : [], aa: !!r.auth && !r.refused && !r.servfail };
-  if (opts.rd === false && r.ok && q.aa) q.ns = zoneNs(state, state.devices[r.via.dev], name) || [];
+  if (opts.rd === false && r.ok && q.aa && !r.wireAns) q.ns = zoneNs(state, state.devices[r.via.dev], name) || [];
   Object.assign(q, { ra: r.ra !== false, ad: !!r.ad });
   if (opts.rd !== false && T === 'SOA') remember(state, devId, name, T, r, q);
   r.q = q;
@@ -421,6 +411,8 @@ function dnsSoa0(state, devId, zone, opts) {
   if (!r.ok) return { ok: false, dead: true, reason: `DNS 查詢失敗：${r.reason}`, log: r.log, hops: r.hops, serverIp: server, ...deadBy(r, devId, server, opts) };
   let sd = state.devices[r.responder], auth = true, ad = false, cap = Infinity;
   const base = { log: r.log, hops: r.hops, serverIp: server, edns: ednsOf(sd, server), ra: raOf(sd), via: { dev: sd.id, ip: server } };
+  const au = authReply(state, sd, server, name, opts.type || 'SOA');
+  if (au) return { ...base, ...au, auth: au.wireAns.aa };
   const nr = opts.rd === false ? nonRecursive(state, sd, server, name, opts.type || 'SOA') : null;
   if (nr) return { ...nr, ...base, ad: nr.wireAns.ad };
   if (sd.kind === 'internet') {
@@ -482,24 +474,6 @@ export function dnsQuery(state, devId, name, type, depth = 0, srv = null, opts =
   r.q = m.q;
   return r;
 }
-/** 網際網路上的反查：公共 DNS 的名稱、224.0.0.x（IANA 的 mcast.net），還有關卡裡網際網路主機的名稱（主機有 ptr 的照它，例如 Wikimedia 的 text-lb.eqsin.wikimedia.org） */
-const PUBLIC_PTR = {
-  '8.8.8.8': 'dns.google', '8.8.4.4': 'dns.google', '1.1.1.1': 'one.one.one.one', '1.0.0.1': 'one.one.one.one', '9.9.9.9': 'dns9.quad9.net',
-  '224.0.0.1': 'all-systems.mcast.net', '224.0.0.2': 'all-routers.mcast.net', '224.0.0.5': 'ospf-all.mcast.net', '224.0.0.6': 'ospf-dsig.mcast.net',
-  '224.0.0.9': 'rip2-routers.mcast.net', '224.0.0.10': 'igrp-routers.mcast.net', '224.0.0.13': 'pim-routers.mcast.net', '224.0.0.18': 'vrrp.mcast.net',
-  '224.0.0.22': 'igmp.mcast.net', '224.0.0.251': 'mdns.mcast.net',
-};
-function inetPtr(sd, name) {
-  const m = String(name).toLowerCase().match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)\.in-addr\.arpa\.?$/);
-  if (!m) return null;
-  const ip = `${m[4]}.${m[3]}.${m[2]}.${m[1]}`;
-  const own = Object.entries((sd.inet && sd.inet.dns) || {}).find(([, v]) => v === ip);
-  const host = (sd.inet && sd.inet.hosts || []).find((h) => h.ip === ip && h.name && h.name.includes('.'));
-  const ptrOf = (sd.inet && sd.inet.hosts || []).find((h) => h.ip === ip && h.ptr);
-  const v = (ptrOf && ptrOf.ptr) || (own && own[0]) || (host && host.name) || PUBLIC_PTR[ip];
-  // 名稱跟區域裡的記錄一樣不帶最後的點（dig、host 印的時候自己加）
-  return v ? [{ name: String(name).replace(/\.$/, ''), type: 'PTR', value: String(v).replace(/\.$/, ''), ttl: 3600 }] : null;
-}
 function dnsQuery0(state, devId, name, type, depth, srv, opts) {
   const dev = state.devices[devId];
   const servers = srv != null ? [srv] : devDns(dev);
@@ -510,6 +484,8 @@ function dnsQuery0(state, devId, name, type, depth, srv, opts) {
   let edns = ednsOf(sd, server), neg = null, negAa = false, signed = false, ad = false, a = { nx: true };
   const base = () => ({ server: sd.id, serverIp: server, via: { dev: sd.id, ip: server }, log: r.log, hops: r.hops, ...(edns ? { edns } : {}), ...(ra ? {} : { ra }), ...(signed ? { signed } : {}), ...(ad ? { ad } : {}) });
   const servfail = (reason, extra = {}) => { r.log.push({ dev: sd.id, kind: 'drop', text: reason }); return { ok: false, servfail: true, reason, ...base(), ...extra }; };
+  const au = authReply(state, sd, server, name, type);
+  if (au) return { ...base(), ...au, records: au.wireAns.ans.filter((x) => x.type === type) };
   const nr = opts.rd === false ? nonRecursive(state, sd, server, name, type) : null;
   if (nr) return { ...nr, records: nr.wireAns.ans.filter((x) => x.type === type), ...base(), ad: nr.wireAns.ad };
   if (sd.kind === 'internet') {
@@ -523,10 +499,11 @@ function dnsQuery0(state, devId, name, type, depth, srv, opts) {
       signed = g.got.signed; ad = g.got.v.status === 'secure';
     } else {
       const mx = type === 'MX' && (sd.inet.mx || {})[dnsNorm(name)], rs = type === 'PTR' ? inetPtr(sd, name) : mx ? [{ name, type: 'MX', value: dnsNorm(mx), pref: 10, ttl: INET_TTL }] : null, w = inetRr(sd, name);
-      if (rs) a = { records: rs };
+      if (type === 'NS' && !dnsNorm(name)) a = { records: cutNs(state, '', who === 'hinet' ? 86400 : 518400) }; // 根的 NS（dig +trace 的第一步）：每一家的快取裡都有
+      else if (rs) a = { records: rs };
       else if (w && w.chain.length) { a = { nx: true, nodata: true, chain: w.chain, final: w.final, cttl: w.ttls }; neg = resolverNeg(who, w.final, simMs(state)); }
       else a = { nx: true, nodata: inetHas(sd, name) };
-      signed = !a.nx || a.nodata ? [name, ...(a.chain ? [...a.chain, a.final] : [])].every(signedName) : signedNeg(neg);
+      signed = !a.nx || a.nodata ? [name, ...(a.chain ? [...a.chain, a.final] : [])].every((x) => !dnsNorm(x) || signedName(x)) : signedNeg(neg);
       ad = signed && !opts.cd && validates(sd, server);
     }
   } else if (isSecondary(sd) && secExpired(state, sd)) return servfail(`${sd.name} 回 SERVFAIL：它是次要伺服器，超過 expire 都沒有從主要伺服器轉送成功，資料不再有效`);
