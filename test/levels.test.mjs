@@ -21833,5 +21833,25 @@ console.log('\n同一關裡一樣的主機名稱（第 68 階段 (n5)：engine/h
   s20.devices['br-pc'].sysHost = { stat: 'web01' }; settle(s20);
   ok(hostOf(s20.devices['br-pc']) === 'web01', 'hostnamectl 改過的照改過的');
 }
+console.log('\nIOS 的 show ip arp 與 VRF（第 69 階段 (o1)：ui/cli.js 的 iosArp）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { parseIp: IP } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); L.solve(s); settle(s); return s; };
+  const show = (s, dev, cmd) => { const out = []; iosRun({ state: s, showTrace() {} }, dev, iosSession(() => s.devices[dev], () => s), cmd, (x) => out.push(x)); return out; };
+  const pe = lv('l171'), rt = lv('l72'), sw = lv('l142');
+  sim.transact(pe, 'pe1', { proto: 'icmp', dst: IP('10.0.12.2') });
+  const g = show(pe, 'pe1', 'show ip arp'), a = show(pe, 'pe1', 'show ip arp vrf CUST-A');
+  ok(g.some((l) => /^Internet {2}10\.0\.12\.1 .*GigabitEthernet0\/0\/0$/.test(l)) && !g.some((l) => /172\.16\./.test(l)) && /另外有 \d+ 筆在 VRF 裡/.test(g.at(-1)), '沒寫 vrf 只列全域路由表的介面，說明提醒 VRF 裡還有幾筆');
+  ok(a.length === 2 && a[0].startsWith('Protocol  Address') && /^Internet {2}172\.16\.1\.1 .*GigabitEthernet0\/0\/1$/.test(a[1]), 'show ip arp vrf CUST-A 只有那個 VRF 的');
+  const t = (v) => show(rt, 'rt', `show ip arp vrf ${v} 10.1.0.1`);
+  ok(/GigabitEthernet0\/0\/2\.10$/.test(t('TENANT-A')[1]) && /GigabitEthernet0\/0\/2\.20$/.test(t('TENANT-B')[1]) && show(rt, 'rt', 'show ip arp')[0].startsWith('Protocol'), '兩個租戶用一樣的位址：各自在自己的 VRF 裡看得到（VRF-Lite）');
+  ok(show(pe, 'pe1', 'show ip arp 10.0.12.2').length === 2 && /ARP 表裡沒有 10\.0\.12\.9/.test(show(pe, 'pe1', 'show ip arp 10.0.12.9')[0]) && /也可能在別的 VRF/.test(show(pe, 'pe1', 'show ip arp 172.16.1.1')[0]) && /沒有 NOPE 這個 VRF/.test(show(pe, 'pe1', 'show ip arp vrf NOPE')[0])
+    && show(pe, 'pe1', 'show ip arp 10.0.0.999')[0].startsWith('% Invalid input'), '可以只看一個位址；沒有的位址、沒有的 VRF 會說');
+  ok(show(sw, 'core', 'show arp vrf Mgmt-vrf').some((l) => /GigabitEthernet0\/0$/.test(l)) && !show(sw, 'core', 'show ip arp').some((l) => /GigabitEthernet0\/0$/.test(l)), '交換器的管理埠在 Mgmt-vrf 裡；show arp 也一樣');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

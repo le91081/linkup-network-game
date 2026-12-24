@@ -79,6 +79,24 @@ const RX_EVPN_VNI = /^sh(?:o(?:w)?)?\s+bgp\s+l2vpn\s+evpn\s+vni-id\s+(\d+)$/i;
 const RX_INT_NVE = /^sh(?:o(?:w)?)?\s+int(?:e(?:r(?:f(?:a(?:c(?:e)?)?)?)?)?)?\s+nve\s*1$/i;
 const RX_SNAP_COMPARE =/^sh(?:o(?:w)?)?\s+snap(?:s(?:h(?:o(?:t(?:s)?)?)?)?)?\s+comp(?:a(?:r(?:e)?)?)?\s+(\S+)\s+(\S+)(?:\s+(sum\w*))?$/i;
 /**
+ * IOS / IOS XE 的 show ip arp [<位址>]、show ip arp vrf <名稱> [<位址>]：沒寫 vrf 只有全域路由表的介面。
+ * 只有跑 ARP 的介面（乙太網路、SVI、子介面）：Loopback、Tunnel、Dialer 沒有。自己的位址 Age 是「-」；同一個介面的列在一起
+ */
+function iosArp(st, d, { vrf = '', ip = null } = {}) {
+  const o = [], learned = arpRows(st, d);
+  let other = 0;
+  for (const i of d.ifaces) {
+    if (['loop', 'gre', 'dialer'].includes(i.bind.t)) continue;
+    const rows = learned.filter((r) => r.iface === i.id).map((r) => [r.ip, String(Math.floor(r.age / 60)), r.mac]);
+    if (i.rt && i.rt.ip != null) rows.push([i.rt.ip, '-', i.rt.mac]);
+    if ((vrfOf(i) || '') !== vrf) { other += vrfOf(i) ? rows.length : 0; continue; }
+    for (const [a, age, mac] of rows.sort((x, y) => x[0] - y[0])) if (ip == null || a === ip) o.push(`Internet  ${pad(fmtIp(a), 15)}${age.padStart(10)}   ${dotMac(mac)}  ARPA   ${i.bind.t === 'svi' ? 'Vlan' + i.bind.vlan : longIf(i.label)}`);
+  }
+  const head = o.length || ip == null ? ['Protocol  Address          Age (min)  Hardware Addr   Type   Interface'] : [`（${vrf ? `VRF ${vrf} 的` : ''} ARP 表裡沒有 ${fmtIp(ip)}：要送過封包給它才會問它的 MAC${vrf || !other ? '' : '；也可能在別的 VRF'}）`.replace('（ ', '（')];
+  return [...head, ...o, ...(!vrf && ip == null && other ? [`（另外有 ${other} 筆在 VRF 裡：show ip arp vrf <名稱>，有哪些 VRF 看 show vrf）`] : [])];
+}
+
+/**
  * NX-OS 的 show ip arp [<位址>] [vrf <名稱> | all]：只有學到的，不列自己的位址；沒寫 vrf 是 default（管理介面與租戶的不在裡面）。
  * 欄位與 Flags 的說明照 Nexus 9000 7.0(3)I7 之後的輸出
  */
@@ -867,15 +885,7 @@ const SHOW = {
   'show ip arp': (st, d) => SHOW['show arp'](st, d),
   'show arp': (st, d) => {
     if (isNexus(d)) return nxArp(st, d);
-    // 只有跑 ARP 的介面（乙太網路、SVI、子介面）：Loopback、Tunnel、Dialer 沒有。自己的位址 Age 是「-」；同一個介面的列在一起
-    const o = ['Protocol  Address          Age (min)  Hardware Addr   Type   Interface'], learned = arpRows(st, d);
-    for (const i of d.ifaces) {
-      if (['loop', 'gre', 'dialer'].includes(i.bind.t)) continue;
-      const rows = learned.filter((r) => r.iface === i.id).map((r) => [r.ip, String(Math.floor(r.age / 60)), r.mac]);
-      if (i.rt && i.rt.ip != null) rows.push([i.rt.ip, '-', i.rt.mac]);
-      for (const [ip, age, mac] of rows.sort((a, b) => a[0] - b[0])) o.push(`Internet  ${pad(fmtIp(ip), 15)}${age.padStart(10)}   ${dotMac(mac)}  ARPA   ${i.bind.t === 'svi' ? 'Vlan' + i.bind.vlan : longIf(i.label)}`);
-    }
-    return o;
+    return iosArp(st, d);
   },
   'show ip nat translations': (st, d) => natTable(st, d, false),
   'show ip nat nvi translations': (st, d) => natTable(st, d, false),
@@ -3033,13 +3043,14 @@ function showOrPing(app, devId, line, print) {
     const m = line.trim().match(/^sh(?:o(?:w)?)?\s+vpc\s+consistency-parameters\s+vpc\s+(\d+)$/i);
     if (m) { showVpcConsistency(st, d, +m[1]).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre')); return true; }
   }
-  // NX-OS：show ip arp [<位址>] [vrf <名稱> | all]
+  // show ip arp [<位址>] [vrf <名稱>]（NX-OS 還有 vrf all、vrf default）；IOS 的 vrf 寫在位址前面，也可以是 show arp
   {
-    const m = isNexus(d) && line.trim().match(/^sh(?:o(?:w)?)?\s+ip\s+arp?(?:\s+(\d+\.\d+\.\d+\.\d+))?(?:\s+vrf\s+(\S+))?$/i);
-    if (m && (m[1] || m[2])) {
-      const v = !m[2] || m[2] === 'default' ? '' : m[2];
-      if (v && v !== 'all' && !(d.vrfs || {})[v]) { print(`（沒有 ${v} 這個 VRF：show vrf 看有哪些，大小寫要一樣）`, 'hint'); return true; }
-      nxArp(st, d, { vrf: v, ip: m[1] ? parseIp(m[1]) : null }).forEach((l) => print(l, 'pre'));
+    const nx = isNexus(d), W = '(\\d+\\.\\d+\\.\\d+\\.\\d+)', m = line.trim().match(new RegExp(`^sh(?:o(?:w)?)?\\s+${nx ? 'ip\\s+' : '(?:ip\\s+)?'}arp?(?:\\s+${W})?(?:\\s+vrf\\s+(\\S+)${nx ? '()' : `(?:\\s+${W})?`})?$`, 'i'));
+    if (m && (m[1] || m[2]) && !(m[1] && m[3])) {
+      const v = !m[2] || (nx && m[2] === 'default') ? '' : m[2], a = m[1] || m[3], o = { vrf: v, ip: a ? parseIp(a) : null };
+      if (a && o.ip == null) { print(`% Invalid input detected：${a}`, 'warn'); return true; }
+      if (v && !(nx && v === 'all') && !(d.vrfs || {})[v]) { print(`（沒有 ${v} 這個 VRF：show vrf 看有哪些，大小寫要一樣）`, 'hint'); return true; }
+      (nx ? nxArp : iosArp)(st, d, o).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
       return true;
     }
   }
