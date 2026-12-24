@@ -7,11 +7,13 @@ import { resolveName, eaiAgain, dnsQuery, dnsSoa, dnsAxfr, dnsXferTick, recomput
 import { isDnsServer, isSecondary, zoneOrigin, zoneSerial, sigOf, secExpired, ptrName, SIG_LIFE } from '../engine/dns.js';
 import { plainStamp } from '../engine/ops.js';
 import { BIND_EDNS } from '../engine/dnsneg.js';
-import { digOpt, printOpt, printAuthority, printStats, digSize, rrLine, questionLine, rdText, isDotLocal } from './dig-out.js';
+import { digOpt, printMessage, printStats, digSize, rrLine, rdText } from './dig-out.js';
+import { digArgs } from './dig-args.js';
 
 const TYPES = ['a', 'aaaa', 'soa', 'axfr', 'dnskey', 'ns', 'mx', 'ptr', 'txt', 'cname', 'any'];
 export const DNSX_HELP = [
   '  dig @<伺服器> <名稱> [mx|soa|axfr|dnskey] [+dnssec] [+cd]   直接問某一台（反查是 dig @<伺服器> -x <IP>）；+dnssec 看簽章、+cd 不做驗證；axfr 要整個區域',
+  '  dig +noall +answer <名稱> [<名稱>…]      只印答案那幾行，可以一次查好幾個；+[no]all、answer、question、authority、comments、cmd、stats 決定印哪幾段',
   '  delv @<伺服器> <名稱>                     DNSSEC 驗證的結果（fully validated / unsigned / resolution failed）',
 ];
 export const DNSX_SERVER_HELP = ['  sudo rndc zonestatus | refresh | retransfer | notify | sign | signing -list <區域>    BIND 的管理指令'];
@@ -41,121 +43,135 @@ export function dnsxCmd(app, dev, c, args, sudo, line, print, commit) {
   if (c === 'rndc') return rndc(app, dev, args, sudo, print, commit);
   if (c === 'nslookup') return nslookup(app, dev, args, line, print);
   if (c === 'host') return hostCmd(app, dev, args, line, print);
-  return dig(app, dev, c, args, line, print);
+  if (c === 'delv') return delvCmd(app, dev, args, line, print);
+  return dig(app, dev, args, line, print);
 }
 
 // ── dig 與 delv ──
-function dig(app, dev, c, args, line, print) {
-  const st = app.state, hint = (t) => print('  ↳ ' + t, 'hint');
-  // 參數：@伺服器、+選項、-x 反查、-t 類型、類型、名稱
-  let at = null, type = '', name = '', rev = null;
-  const flags = [];
-  for (let k = 0; k < args.length; k++) {
-    const a = args[k], lo = a.toLowerCase();
-    if (a.startsWith('@')) at = a;
-    else if (a.startsWith('+')) flags.push(lo);
-    else if (/^-x/.test(a)) rev = a.slice(2) || args[++k] || '';
-    else if (a === '-t') type = (args[++k] || 'a').toLowerCase();
-    else if (a.startsWith('-')) continue;
-    else if (!type && TYPES.includes(lo)) type = lo;
-    else name ||= a;
-  }
-  if (c === 'delv') type = 'a'; else if (rev != null) { type = 'ptr'; name = rev; }
-  type ||= 'a';
-  name = name.replace(/(.)\.$/, '$1');
-  if (!name) { print(c === 'delv' ? '用法：delv @<伺服器> <名稱>' : '用法：dig [@<伺服器>] <網域> [a|aaaa|mx|soa|axfr|dnskey] [+short] [+dnssec] [+cd]、dig [@<伺服器>] -x <IP>', 'warn'); return true; }
-  if (type === 'ptr' && parseIp(name) != null) name = ptrName(parseIp(name));
-  if (!['a', 'aaaa', 'mx', 'ptr', 'soa', 'axfr', 'dnskey'].includes(type) || (type === 'ptr' && !/\.in-addr\.arpa$/i.test(name))) { print(ONLY, 'warn'); return true; }
-  let server = null;
-  if (at) {
-    server = serverArg(st, dev, 'dig', at.slice(1), print, hint);
-    if (server == null) return true;
-  }
-  const cd = flags.includes('+cd'), dnssec = flags.includes('+dnssec') || c === 'delv', short = flags.includes('+short'), T = type.toUpperCase();
-  const srvOf = (r) => (server != null ? ipTxt(server) : r.serverIp != null ? ipTxt(r.serverIp) : dev.ifaces.flatMap((i) => (i.rt && i.rt.dns) || []).map(ipTxt)[0] || '');
-  const head = () => { if (short) return; print(''); print(`; <<>> DiG 9.18.28-0ubuntu0.24.04.1-Ubuntu <<>> ${args.join(' ')}`, 'dim'); print(';; global options: +cmd', 'dim'); };
-  const trace = (r) => app.showTrace(`${dev.name}> ${line}`, r.log || [], r.hops || [], r);
-  if (type === 'axfr') return axfr(st, dev, name, server, head, trace, print);
+const DIG_TYPES = ['A', 'AAAA', 'MX', 'PTR', 'SOA', 'AXFR', 'DNSKEY'];
+/** 設定的第一台 DNS 伺服器（還沒問就知道的） */
+const confServer = (dev) => dev.ifaces.flatMap((i) => (i.rt && i.rt.dns) || [])[0] ?? null;
 
-  // 查詢：回傳的 q 是線路上的回答
-  let r, q;
-  if (type === 'soa' || type === 'dnskey') {
-    r = dnsSoa(st, dev.id, name, { ...(server != null ? { server } : {}), cd, type: T });
-    q = { name, ans: r.ok && type === 'soa' ? [{ type: 'SOA', name: r.origin, ttl: r.ttl, value: { ...r.soa, serial: r.serial } }] : [], ns: r.neg ? [r.neg] : [], aa: !!r.auth && !r.refused && !r.servfail, ra: r.ra !== false, ad: !!r.ad };
-  } else if (type === 'mx' || type === 'ptr') { r = dnsQuery(st, dev.id, name, T, 0, server, { cd }); q = r.q; }
-  else { r = resolveName(st, dev.id, name, 0, { nocache: true, raw: true, ...(type === 'aaaa' ? { type: 'AAAA' } : {}), ...(server != null ? { server } : {}), ...(cd ? { cd: true } : {}) }); q = r.wire || { name, ans: [], ns: [], ra: true }; }
-  trace(r);
-  const srv = srvOf(r), sec = r.dnssec, sig = r.ok && sec && sec.sig;
-  if (c === 'delv') return delv(st, dev, name, r, print);
-  head();
-  if (r.dead) {
-    if (srv) print(`;; communications error to ${srv}#53: ${deadHow(r)}`, 'bad');
-    if (!short) print(';; no servers could be reached', 'bad');
-    hint(deadWhy(r));
-    return true;
-  }
-  const ans = q.ans || [], ns = q.ns || [], status = rcodeOf(r);
-  if (short) {
-    for (const x of ans) print(rdText(x), x.type === 'CNAME' ? 'pre' : 'ok');
-    if (!r.ok) hint(r.reason);
-    return true;
-  }
-  // 要另外加的列：+dnssec 的 RRSIG、dnskey 的 KSK 與 ZSK（不在線路上標的回答裡，大小另外算）
-  const rows = ans.map((x) => [rrLine(x.name, x.ttl, x.type, rdText(x)), 'ok']), extra = [];
-  if (dnssec && sig && ['a', 'aaaa'].includes(type)) {
-    const z = zoneOf(st, sec), x = ans.at(-1);
-    rows.push([rrLine(x.name, x.ttl, 'RRSIG', `${T} ${sig.alg} ${x.name.split('.').length} ${x.ttl} ${sigTime(st, dev, sig.until)} ${sigTime(st, dev, sig.until - SIG_LIFE)} ${sig.zsk} ${z}. ${b64(sig.zsk + name.length)}`), (st.clock || 0) > sig.until ? 'warn' : 'ok']);
-    extra.push(2 + 10 + 18 + z.length + 2 + 33); // 名稱壓縮 2、固定 10、資料 18 + 簽署者的名稱（不壓縮）+ 33 個位元組的簽章
-  }
-  if (type === 'dnskey' && r.ok && r.sig) for (const [fl, tag, n] of [[257, r.sig.ksk, 'KSK'], [256, r.sig.zsk, 'ZSK']]) {
-    rows.push([rrLine(r.origin, 3600, 'DNSKEY', `${fl} 3 ${r.sig.alg} ${b64(tag)} ; ${n}; key id = ${tag}`), 'ok']);
-    extra.push(2 + 10 + 4 + 33);
-  }
-  // 伺服器回的 OPT（ui/dig-out.js）：DO 照抄、驗證失敗的 EDE
-  const o = digOpt(st, dev, r.edns, { seed: name, dnssec, ede: !r.ok && r.ede ? { code: r.ede, text: r.edeText } : null });
-  print(';; Got answer:', 'dim');
-  if (isDotLocal(name)) { print(';; WARNING: .local is reserved for Multicast DNS', 'warn'); print(';; You are currently testing what happens when an mDNS query is leaked to DNS', 'warn'); }
-  print(`;; ->>HEADER<<- opcode: QUERY, status: ${status}, id: ${10000 + (Math.floor((st.clock || 0) * 7 + name.length * 131) % 50000)}`, status === 'NOERROR' ? 'dim' : 'bad');
-  print(`;; flags: qr${q.aa ? ' aa' : ''} rd${q.ra ? ' ra' : ''}${q.ad ? ' ad' : ''}${cd ? ' cd' : ''}; QUERY: 1, ANSWER: ${rows.length}, AUTHORITY: ${ns.length}, ADDITIONAL: ${o ? 1 : 0}`, 'dim');
-  if (!q.ra) print(';; WARNING: recursion requested but not available', 'warn');
-  print('');
-  printOpt(print, o);
-  print(';; QUESTION SECTION:', 'dim');
-  print(questionLine(name, T), 'pre');
-  if (rows.length) { print(''); print(';; ANSWER SECTION:', 'dim'); for (const [t, cls] of rows) print(t, cls); }
-  printAuthority(print, ns);
-  printStats(print, st, dev, { ms: q.aa ? 1 : at ? 24 : 12, server: srv, size: digSize(q, o, extra) });
-  // 說明
-  if (r.nodata) hint(nodataWhy(name, T) + (type === 'soa' ? '；它在別的區域裡，自己不是一個區域，Authority 是那個區域的 SOA' : ''));
-  else if (!r.ok && type === 'a' && parseIp(name) != null) hint(`dig 把 ${name} 當成名稱去查 A 記錄：要從 IP 查名稱（反查）是 dig -x ${name}`);
-  else if (!r.ok) hint(r.dnssecWhy ? `${r.dnssecWhy}。加 +cd（不驗證）再查一次：答案拿得到的話，就是 DNSSEC 驗證失敗，不是名稱不存在` : r.reason);
-  else if (type === 'soa') hint(`SOA 的數字依序是 serial ${r.serial}、refresh ${r.soa.refresh}、retry ${r.soa.retry}、expire ${r.soa.expire}、minimum ${r.soa.minimum}（秒）。主要和次要伺服器的 serial 一樣，資料才是一樣的`);
-  else if (type === 'dnskey' && !r.sig) hint('沒有 DNSKEY：這個區域沒有簽章');
-  else if (dnssec && sig) hint(`RRSIG 的兩個時間是簽章的到期與生效 (${sigTime(st, dev, sig.until)} / ${sigTime(st, dev, sig.until - SIG_LIFE)})。${q.ad ? 'flags 有 ad：resolver 驗證過整條信任鏈' : sec.status === 'auth' ? '直接問權威伺服器不會有 ad：它只負責回答，驗證是 resolver 的事' : 'flags 沒有 ad：這個 resolver 沒有驗證'}`);
-  else if (dnssec) hint(q.ad ? 'flags 有 ad：resolver 驗證過簽章（這個模擬沒有收真的網域的 RRSIG，所以沒有印）' : '沒有 RRSIG：這個區域沒有簽章');
-  else if (!at) hint(`第二欄是 TTL（秒）：用戶端會把答案記在快取裡這麼久。${q.aa ? 'flags 裡的 aa 代表這台伺服器就是這個網域的權威伺服器' : '沒有 aa：這台伺服器是幫你去問別人再轉述的（遞迴查詢）'}${q.ad ? '；ad 是 resolver 驗證過 DNSSEC 的簽章' : ''}`);
-  return true;
+/** 每一個名稱查一次、各自一段輸出（參數怎麼讀見 ui/dig-args.js）；給玩家看的說明放在全部的輸出後面 */
+function dig(app, dev, args, line, print) {
+  const st = app.state, hints = [], note = (t) => { if (!hints.includes(t)) hints.push(t); };
+  const o = digArgs(args, (v) => { const ip = serverArg(st, dev, 'dig', v, print, note); return ip == null ? null : { ip, named: v }; });
+  const flush = () => { for (const t of hints) print('  ↳ ' + t, 'hint'); return true; };
+  if (o.abort) return flush();
+  if (o.err) { for (const l of o.err) print(l, 'bad stderr'); return true; }
+  if (o.version) { print(o.version); return true; }
+  if (o.batch) { print('這個模擬沒有做 dig -f（從檔案讀要查的名稱）：一次查好幾個就直接寫在後面，dig <名稱> <名稱>', 'warn'); return true; }
+  if (o.help || !o.lookups.length) { print('用法：dig [@<伺服器>] <網域> [a|aaaa|mx|soa|axfr|dnskey] [+short] [+noall +answer] [+dnssec] [+cd]、dig [@<伺服器>] -x <IP>', 'warn'); return true; }
+  if (o.port !== 53) { print('這個模擬的 DNS 伺服器只聽 53：dig -p 只能是 53', 'warn'); return true; }
+  for (const w of o.warn) print(w, 'warn stderr');
+  const many = o.lookups.length > 1;
+  o.lookups.forEach((L, k) => digOne(app, dev, { ...o, greeting: k ? [] : o.greeting, many }, L, line, print, (t) => note(many && !t.includes(L.name) ? `${L.name}：${t}` : t)));
+  return flush();
 }
 
-/** dig axfr：整個區域（TCP 53） */
-function axfr(st, dev, name, server, head, trace, print) {
-  const hint = (t) => print('  ↳ ' + t, 'hint');
-  if (server == null) { print('; Transfer failed.', 'bad'); hint('dig axfr 要指定伺服器：dig axfr <區域> @<主要伺服器>'); return true; }
-  head();
-  const r = dnsAxfr(st, dev.id, name, server);
+/** 問一台伺服器：回傳 { r, q }，q 是線路上的回答 */
+function digAsk(st, dev, { name, type, cd }, server) {
+  const srv = server != null ? { server } : {};
+  if (type === 'SOA' || type === 'DNSKEY') {
+    const r = dnsSoa(st, dev.id, name, { ...srv, cd, type });
+    return { r, q: { name, ans: r.ok && type === 'SOA' ? [{ type: 'SOA', name: r.origin, ttl: r.ttl, value: { ...r.soa, serial: r.serial } }] : [], ns: r.neg ? [r.neg] : [], aa: !!r.auth && !r.refused && !r.servfail, ra: r.ra !== false, ad: !!r.ad } };
+  }
+  if (type === 'MX' || type === 'PTR') { const r = dnsQuery(st, dev.id, name, type, 0, server, { cd }); return { r, q: r.q }; }
+  const r = resolveName(st, dev.id, name, 0, { nocache: true, raw: true, ...(type === 'AAAA' ? { type } : {}), ...srv, ...(cd ? { cd: true } : {}) });
+  return { r, q: r.wire || { name, ans: [], ns: [], ra: true } };
+}
+
+/** 一個名稱：查、印。o 是整個指令的（short、cmd、標頭），L 是這個名稱的類型、伺服器與開關 */
+function digOne(app, dev, o, L, line, print, hint) {
+  const st = app.state, { name, type } = L;
+  if (L.cls !== 'IN' || L.rev6 || !DIG_TYPES.includes(type) || (type === 'PTR' && !/\.in-addr\.arpa$/i.test(name))) {
+    print(ONLY, 'warn');
+    if (type === 'PTR' && parseIp(name) != null) hint(`從 IP 查名稱（反查）是 dig -x ${name}`);
+    return;
+  }
+  const trace = (r) => app.showTrace(`${dev.name}> ${line}`, r.log || [], r.hops || [], r);
+  // 標頭（+cmd）在印第一個回答的時候才印；問不到伺服器的話，不管 +nocmd、+short 都會印（dighost.c 直接 printf）
+  const head = () => { for (const l of o.greeting) print(l, 'dim'); };
+  const dead = (cmd = true) => { if (cmd) head(); print(';; no servers could be reached', 'bad'); print(''); };
+  if (type === 'AXFR') return digAxfr(st, dev, o, L, { trace, head, dead, print, hint });
+
+  // 好幾個 @伺服器：前一台問不到才問下一台
+  let r, q, srv, named;
+  for (const s of L.servers.length ? L.servers : [null]) {
+    ({ r, q } = digAsk(st, dev, L, s && s.ip));
+    trace(r);
+    const ip = s ? s.ip : r.serverIp ?? confServer(dev);
+    srv = ip != null ? ipTxt(ip) : ''; named = s ? s.named : srv;
+    if (!r.dead) break;
+    if (srv) print(`;; communications error to ${srv}#53: ${deadHow(r)}`, 'bad');
+  }
+  if (r.dead) { dead(); hint(deadWhy(r)); return; }
+  const sec = r.dnssec, sig = r.ok && sec && sec.sig, ns = q.ns || [];
+  // 要另外加的列：+dnssec 的 RRSIG、dnskey 的 KSK 與 ZSK（不在線路上標的回答裡，大小另外算）
+  const rows = (q.ans || []).map((x) => ({ name: x.name, ttl: x.ttl, type: x.type, data: rdText(x), cls: 'ok' })), extra = [];
+  if (L.dnssec && sig && ['A', 'AAAA'].includes(type)) {
+    const z = zoneOf(st, sec), x = q.ans.at(-1);
+    rows.push({ name: x.name, ttl: x.ttl, type: 'RRSIG', data: `${type} ${sig.alg} ${x.name.split('.').length} ${x.ttl} ${sigTime(st, dev, sig.until)} ${sigTime(st, dev, sig.until - SIG_LIFE)} ${sig.zsk} ${z}. ${b64(sig.zsk + name.length)}`, cls: (st.clock || 0) > sig.until ? 'warn' : 'ok' });
+    extra.push(2 + 10 + 18 + z.length + 2 + 33); // 名稱壓縮 2、固定 10、資料 18 + 簽署者的名稱（不壓縮）+ 33 個位元組的簽章
+  }
+  if (type === 'DNSKEY' && r.ok && r.sig) for (const [fl, tag, n] of [[257, r.sig.ksk, 'KSK'], [256, r.sig.zsk, 'ZSK']]) {
+    rows.push({ name: r.origin, ttl: 3600, type, data: `${fl} 3 ${r.sig.alg} ${b64(tag)} ; ${n}; key id = ${tag}`, cls: 'ok' });
+    extra.push(2 + 10 + 4 + 33);
+  }
+  if (o.short) { if (L.answer) for (const x of rows) print(x.data, x.type === 'CNAME' ? 'pre' : x.cls); if (!r.ok) hint(r.reason); return; }
+  // 伺服器回的 OPT（ui/dig-out.js）：DO 照抄、驗證失敗的 EDE
+  const opt = digOpt(st, dev, r.edns, { seed: name, dnssec: L.dnssec, ede: !r.ok && r.ede ? { code: r.ede, text: r.edeText } : null });
+  if (o.cmd) head();
+  printMessage(print, L, { name, type, status: rcodeOf(r), id: digId(st, name), flags: `qr${q.aa ? ' aa' : ''} rd${q.ra ? ' ra' : ''}${q.ad ? ' ad' : ''}${L.cd ? ' cd' : ''}`, noRa: !q.ra, rows, ns, opt });
+  if (L.stats) printStats(print, st, dev, { ms: q.aa ? 1 : L.servers.length ? 24 : 12, server: srv, named, size: digSize(q, opt, extra) });
+  // 說明：查不到的一定說；看懂欄位與旗標的只在查一個名稱、而且印得出旗標的時候
+  if (r.nodata) return hint(nodataWhy(name, type) + (type === 'SOA' ? '；它在別的區域裡，自己不是一個區域，Authority 是那個區域的 SOA' : ''));
+  if (!r.ok && type === 'A' && parseIp(name) != null) return hint(`dig 把 ${name} 當成名稱去查 A 記錄：要從 IP 查名稱（反查）是 dig -x ${name}`);
+  if (!r.ok) return hint(r.dnssecWhy ? `${r.dnssecWhy}。加 +cd（不驗證）再查一次：答案拿得到的話，就是 DNSSEC 驗證失敗，不是名稱不存在` : r.reason);
+  if (type === 'DNSKEY' && !r.sig) return hint('沒有 DNSKEY：這個區域沒有簽章');
+  if (o.many || !L.comments) return;
+  if (type === 'SOA') hint(`SOA 的數字依序是 serial ${r.serial}、refresh ${r.soa.refresh}、retry ${r.soa.retry}、expire ${r.soa.expire}、minimum ${r.soa.minimum}（秒）。主要和次要伺服器的 serial 一樣，資料才是一樣的`);
+  else if (L.dnssec && sig) hint(`RRSIG 的兩個時間是簽章的到期與生效 (${sigTime(st, dev, sig.until)} / ${sigTime(st, dev, sig.until - SIG_LIFE)})。${q.ad ? 'flags 有 ad：resolver 驗證過整條信任鏈' : sec.status === 'auth' ? '直接問權威伺服器不會有 ad：它只負責回答，驗證是 resolver 的事' : 'flags 沒有 ad：這個 resolver 沒有驗證'}`);
+  else if (L.dnssec) hint(q.ad ? 'flags 有 ad：resolver 驗證過簽章（這個模擬沒有收真的網域的 RRSIG，所以沒有印）' : '沒有 RRSIG：這個區域沒有簽章');
+  else if (!L.servers.length) hint(`第二欄是 TTL（秒）：用戶端會把答案記在快取裡這麼久。${q.aa ? 'flags 裡的 aa 代表這台伺服器就是這個網域的權威伺服器' : '沒有 aa：這台伺服器是幫你去問別人再轉述的（遞迴查詢）'}${q.ad ? '；ad 是 resolver 驗證過 DNSSEC 的簽章' : ''}`);
+}
+const digId = (st, name) => 10000 + (Math.floor((st.clock || 0) * 7 + name.length * 131) % 50000);
+
+/** dig axfr：整個區域（TCP 53）。預設沒有註解（L.comments），記錄後面直接接統計 */
+function digAxfr(st, dev, o, L, { trace, head, dead, print, hint }) {
+  const { name } = L, s = L.servers[0], top = () => { if (o.cmd && !o.short) head(); };
+  if (!s) { top(); print('; Transfer failed.', 'bad'); hint('dig axfr 要指定伺服器：dig axfr <區域> @<主要伺服器>'); return; }
+  const r = dnsAxfr(st, dev.id, name, s.ip), srv = ipTxt(s.ip);
   trace(r);
-  if (!r.ok) { print(r.conn ? `;; communications error to ${fmtIp(server)}#53: connection refused` : '; Transfer failed.', 'bad'); hint(r.reason + (r.conn ? '（區域轉送用 TCP 53，不是 UDP：防火牆只開 UDP 53 的話，查詢會通、轉送不會通）' : '')); return true; }
-  const o = r.origin, soa = { type: 'SOA', name: o, ttl: 3600, value: { mname: `ns1.${o}`, rname: `hostmaster.${o}`, serial: r.serial, ...r.soa } };
-  const recs = [soa, ...r.records.map((x) => ({ type: x.type, name: x.name, value: x.value, pref: x.pref, ttl: x.ttl ?? 3600 })), soa];
-  recs.forEach((x, k) => {
-    if (r.sig && k === recs.length - 1) print(rrLine(o, 3600, 'DNSKEY', `257 3 ${r.sig.alg} ${b64(r.sig.ksk)}`), 'ok');
-    print(rrLine(x.name, x.ttl, x.type, rdText(x)), 'ok');
-  });
+  if (r.conn) {
+    print(`;; Connection to ${srv}#53(${srv}) for ${name} failed: ${r.connRefused ? 'connection refused' : 'timed out'}.`, 'bad');
+    dead(false);
+    hint(`${r.reason}（區域轉送用 TCP 53，不是 UDP：防火牆只開 UDP 53 的話，查詢會通、轉送不會通）`);
+    return;
+  }
+  const z = r.origin || name, soa = r.ok && { type: 'SOA', name: z, ttl: 3600, value: { mname: `ns1.${z}`, rname: `hostmaster.${z}`, serial: r.serial, ...r.soa } };
+  const recs = r.ok ? [soa, ...r.records.map((x) => ({ type: x.type, name: x.name, value: x.value, pref: x.pref, ttl: x.ttl ?? 3600 })), soa] : [];
+  const rows = recs.map((x) => ({ name: x.name, ttl: x.ttl, type: x.type, data: rdText(x), cls: 'ok' }));
+  if (r.ok && r.sig) rows.splice(-1, 0, { name: z, ttl: 3600, type: 'DNSKEY', data: `257 3 ${r.sig.alg} ${b64(r.sig.ksk)}`, cls: 'ok' });
   // 整個區域放在一個訊息裡：SOA、記錄、（DNSKEY）、SOA，加上 OPT（xfrout.c：查詢有 EDNS 就加，BIND 帶 COOKIE）
-  const bytes = digSize({ name, ans: recs }, digOpt(st, dev, BIND_EDNS, { seed: name }), r.sig ? [o.length + 2 + 10 + 4 + 33] : []);
-  printStats(print, st, dev, { ms: 1, server: fmtIp(server), proto: 'TCP', xfr: { records: recs.length + (r.sig ? 1 : 0), messages: 1, bytes } });
-  hint(`serial ${r.serial}：次要伺服器就是用 serial 判斷要不要重新拿 — 改了記錄沒有把 serial 加一，次要伺服器永遠是舊的`);
-  return true;
+  const opt = digOpt(st, dev, BIND_EDNS, { seed: name, dnssec: L.dnssec });
+  if (o.short) { if (L.answer) for (const x of rows) print(x.data, x.cls); }
+  else { top(); printMessage(print, L, { name, type: 'AXFR', status: r.ok ? 'NOERROR' : 'REFUSED', id: digId(st, name), flags: r.ok ? 'qr aa' : 'qr', noRa: false, rows, ns: [], opt }); }
+  if (!r.ok) { print('; Transfer failed.', 'bad'); hint(r.reason); return; }
+  if (L.stats && !o.short) printStats(print, st, dev, { ms: 1, server: srv, named: s.named, proto: 'TCP', xfr: { records: rows.length, messages: 1, bytes: digSize({ name, ans: recs }, opt, r.sig ? [z.length + 2 + 10 + 4 + 33] : []) } });
+  if (!o.many) hint(`serial ${r.serial}：次要伺服器就是用 serial 判斷要不要重新拿 — 改了記錄沒有把 serial 加一，次要伺服器永遠是舊的`);
+}
+
+/** delv [@伺服器] <名稱>：只看 A 記錄的驗證結果 */
+function delvCmd(app, dev, args, line, print) {
+  const st = app.state, hint = (t) => print('  ↳ ' + t, 'hint');
+  const at = args.find((a) => a.startsWith('@')), name = (args.find((a) => !/^[@+-]/.test(a) && !TYPES.includes(a.toLowerCase())) || '').replace(/(.)\.$/, '$1');
+  if (!name) { print('用法：delv @<伺服器> <名稱>', 'warn'); return true; }
+  const server = at ? serverArg(st, dev, 'delv', at.slice(1), print, hint) : null;
+  if (at && server == null) return true;
+  const r = resolveName(st, dev.id, name, 0, { nocache: true, raw: true, ...(server != null ? { server } : {}) });
+  app.showTrace(`${dev.name}> ${line}`, r.log || [], r.hops || [], r);
+  return delv(st, dev, name, r, print);
 }
 
 function delv(st, dev, name, r, print) {

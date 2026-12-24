@@ -1,5 +1,5 @@
 // dig 9.18 的輸出（ui/term-dns.js 用）：記錄的欄位、
-// OPT PSEUDOSECTION（message.c 的 dns_message_pseudosectiontotext）、AUTHORITY SECTION、最後的統計（dig.c 的 received）
+// OPT PSEUDOSECTION（message.c 的 dns_message_pseudosectiontotext）、整個回答（dig.c 的 printmessage）、最後的統計（received）
 import { cookieHex, dnsMsgSize } from '../engine/dnsneg.js';
 import { deviceTime, SIM_EPOCH } from '../engine/ops.js';
 import { strftime } from './term-date.js';
@@ -14,7 +14,7 @@ export function digOpt(st, dev, edns, { seed = '', dnssec = false, ede = null } 
  * 印 OPT PSEUDOSECTION：dig 在標頭後面先空一行，這一段後面不空行就接 QUESTION SECTION。
  * COOKIE 是用戶端的 8 個位元組接伺服器的 16 個位元組、(good)：用戶端的那一半跟送出去的一樣、伺服器的有 16 個位元組
  */
-export function printOpt(print, o) {
+function printOpt(print, o) {
   if (!o) return;
   print(';; OPT PSEUDOSECTION:', 'dim');
   print(`; EDNS: version: 0, flags:${o.do ? ' do' : ''}; udp: ${o.udp}`, 'dim');
@@ -37,26 +37,44 @@ function columns(cells) {
 }
 export const rrLine = (name, ttl, type, data) => columns([[fq(name), 0], [ttl, 24], ['IN', 32], [type, 40], [data, 48]]);
 /** QUESTION SECTION 的那一行（前面的分號不算在欄位裡） */
-export const questionLine = (name, type) => ';' + columns([[fq(name), 0], ['IN', 32], [type, 40]]);
+const questionLine = (name, type) => ';' + columns([[fq(name), 0], ['IN', 32], [type, 40]]);
 const soaText = (v) => `${fq(v.mname)} ${fq(v.rname)} ${v.serial} ${v.refresh} ${v.retry} ${v.expire} ${v.minimum}`;
 /** 線路上的一筆記錄（engine/sim/resolve.js 的 q.ans、q.ns）的資料欄 */
 export const rdText = (x) => (x.type === 'SOA' ? soaText(x.value) : x.type === 'MX' ? `${x.pref ?? 10} ${fq(x.value)}` : ['CNAME', 'PTR', 'NS'].includes(x.type) ? fq(x.value) : String(x.value));
 /** .local 是 mDNS 用的網域：dig 在標頭前面提醒（dig.c 的 isdotlocal） */
-export const isDotLocal = (name) => /(^|\.)local\.?$/i.test(name);
-/** AUTHORITY SECTION：查不到的時候的 SOA（q.ns） */
-export function printAuthority(print, ns) {
-  if (!ns || !ns.length) return;
-  print('');
-  print(';; AUTHORITY SECTION:', 'dim');
-  for (const r of ns) print(rrLine(r.name, r.ttl, r.type, rdText(r)), 'pre');
+const isDotLocal = (name) => /(^|\.)local\.?$/i.test(name);
+/**
+ * 印一個回答（dig.c 的 printmessage、message.c 的 dns_message_sectiontotext）。L 是那一個名稱的開關（ui/dig-args.js）；
+ * m：{ name, type, status, id, flags, noRa, rows: [{ name, ttl, type, data, cls }], ns, opt }。
+ * +nocomments 的時候沒有標頭、OPT、各段的標題與空行，只剩記錄；AXFR 預設就是這樣
+ */
+export function printMessage(print, L, m) {
+  const c = L.comments;
+  if (c) {
+    print(';; Got answer:', 'dim');
+    if (isDotLocal(m.name)) { print(';; WARNING: .local is reserved for Multicast DNS', 'warn'); print(';; You are currently testing what happens when an mDNS query is leaked to DNS', 'warn'); }
+    print(`;; ->>HEADER<<- opcode: QUERY, status: ${m.status}, id: ${m.id}`, m.status === 'NOERROR' ? 'dim' : 'bad');
+    print(`;; flags: ${m.flags}; QUERY: 1, ANSWER: ${m.rows.length}, AUTHORITY: ${m.ns.length}, ADDITIONAL: ${m.opt ? 1 : 0}`, 'dim');
+    if (m.noRa) print(';; WARNING: recursion requested but not available', 'warn');
+    print('');
+    printOpt(print, m.opt);
+  }
+  const section = (on, title, lines) => {
+    if (!on || !lines.length) return;
+    if (c) print(`;; ${title} SECTION:`, 'dim');
+    for (const [t, cls] of lines) print(t, cls);
+    if (c) print('');
+  };
+  section(L.question, 'QUESTION', [[questionLine(m.name, m.type), 'pre']]);
+  section(L.answer, 'ANSWER', m.rows.map((x) => [rrLine(x.name, x.ttl, x.type, x.data), x.cls]));
+  section(L.authority, 'AUTHORITY', m.ns.map((x) => [rrLine(x.name, x.ttl, x.type, rdText(x)), 'pre']));
 }
 /** ;; WHEN:（strftime 的 %a %b %d %H:%M:%S %Z %Y：日期是兩位數，Jan 05） */
 export const digWhen = (st, dev) => { const t = deviceTime(st, dev); return strftime('%a %b %d %H:%M:%S %Z %Y', t.ms, t.tz); };
-/** 最後的統計：Query time、SERVER、WHEN、MSG SIZE rcvd（AXFR 是 XFR size），再空一行 */
-export function printStats(print, st, dev, { ms, server, proto = 'UDP', size = null, xfr = null }) {
-  print('');
+/** 最後的統計：Query time、SERVER（括號裡是打的字）、WHEN、MSG SIZE rcvd（AXFR 是 XFR size），再空一行 */
+export function printStats(print, st, dev, { ms, server, named = server, proto = 'UDP', size = null, xfr = null }) {
   print(`;; Query time: ${ms} msec`, 'dim');
-  print(`;; SERVER: ${server}#53(${server}) (${proto})`, 'dim');
+  print(`;; SERVER: ${server}#53(${named}) (${proto})`, 'dim');
   print(`;; WHEN: ${digWhen(st, dev)}`, 'dim');
   if (xfr) print(`;; XFR size: ${xfr.records} records (messages ${xfr.messages}, bytes ${xfr.bytes})`, 'dim');
   else print(`;; MSG SIZE  rcvd: ${size}`, 'dim');

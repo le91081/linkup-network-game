@@ -9,7 +9,7 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | 第 68 階段：第 67 階段查到的 5 項（下面的 (n1) – (n6)；做好 2 項，還剩 4 列） |
+| 正在做 | 第 68 階段：第 67 階段查到的 5 項（下面的 (n1) – (n6)；做好 3 項，還剩 3 列，另有 1 列 ❓ 等你決定） |
 | 做好的 | 第 1 – 67 階段（第 67 階段是第 66 階段查到的 26 項：做了 16 項、拿掉 10 項）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
 | 等你決定 | 做第 68 階段時查到的（下面的表，❓；現在沒有） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
@@ -49,9 +49,9 @@
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| (n3) dig 的輸出選項與好幾個名稱 | 🔨 | 做 (m4) 時在瀏覽器上查到的：遊戲的 dig 只認得 `+short`，`+noall +answer`、`+nocmd`、`+nostats`、`+noquestion` 這些照樣印全部；`dig a.com b.com` 只查第一個（加 `+short` 也一樣）。真的 dig 9.18：`+noall +answer` 只印答案那幾行；一次好幾個名稱每一個都查（各自一段輸出，細節做的時候照 dig.c 查證）。建議：照 BIND 9.18 的 dig.c 做常用的輸出選項（+[no]all、+[no]answer、+[no]question、+[no]authority、+[no]additional、+[no]comments、+[no]cmd、+[no]stats）與好幾個名稱 | 中等 |
-| (n4) NX-OS 的 show ip arp | ⬜ | 做 (m7) 時查到的：遊戲的 Nexus 用 IOS 的格式；真的 NX-OS（ntc-templates 收的）開頭是 Flags 的說明、`IP ARP Table for context default`、`Total number of entries: 22`，欄位是 `Address         Age       MAC Address     Interface`，Age 寫成 `00:00:57`，而且只列學到的，不列自己的位址。EVPN 與資料中心的關卡會用到這個指令。建議：照實機改 | 小 |
+| (n4) NX-OS 的 show ip arp | 🔨 | 做 (m7) 時查到的：遊戲的 Nexus 用 IOS 的格式；真的 NX-OS（ntc-templates 收的）開頭是 Flags 的說明、`IP ARP Table for context default`、`Total number of entries: 22`，欄位是 `Address         Age       MAC Address     Interface`，Age 寫成 `00:00:57`，而且只列學到的，不列自己的位址。EVPN 與資料中心的關卡會用到這個指令。建議：照實機改 | 小 |
 | (n5) 同一關裡一樣的主機名稱 | ⬜ | 做 (m23) 時查到的：主機名稱取設備名稱裡的英數字，「業務 PC」「研發 PC」都變成 `pc`，32 關裡有兩三台的提示字元都是 `user@pc:~$`，分不出是哪一台的終端機。要改的話：重複的改用設備的代號（pc-s、pc-r） | 小 |
+| (n7) dig 的 +trace、+tcp、+norecurse | ❓ | 做 (n3) 時查到的：遊戲的 dig 認得這三個選項但不理它們，照一般的查詢（UDP、遞迴）印。真的 dig：`+trace` 從根伺服器一層一層往下問、每一層印委派；`+tcp` 用 TCP 53 問（防火牆只開 UDP 或只開 TCP 53 的時候，結果和一般的查詢不一樣）；`+norecurse` 不請伺服器遞迴，只拿它自己知道的。建議：做，都是查 DNS 問題常用的；`+trace` 要替根與 TLD 加上委派的回答，其他兩個小 | 中等 |
 | (n6) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡

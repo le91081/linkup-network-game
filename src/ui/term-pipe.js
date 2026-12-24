@@ -737,7 +737,7 @@ export function parseSleep(args) {
 
 /**
  * 從程式失敗時印的那一行看出結束狀態（`$?`）：照每個程式的慣例 —— curl: (7) 是 7、command not found 是 127、bash 的語法錯誤 2、
- * ssh 連不上 / 驗證失敗 255、ping 的錯誤 2、wget 連不上 4、HTTP 錯誤 8、dig 問不到 9；其他「程式名稱: …」的錯誤是 1。看不出來是 null
+ * ssh 連不上 / 驗證失敗 255、ping 的錯誤 2、wget 連不上 4、HTTP 錯誤 8、dig 問不到 9、選項打錯 1；其他「程式名稱: …」的錯誤是 1。看不出來是 null
  */
 export function exitOf(prog, t, c) {
   const s = String(t ?? '');
@@ -750,6 +750,7 @@ export function exitOf(prog, t, c) {
   if (prog === 'wget' && /ERROR \d{3}/.test(s)) return 8;
   if (prog === 'wget' && /^wget: unable to resolve|failed: |^Giving up/.test(s)) return 4;
   if (prog === 'dig' && /no servers could be reached/.test(s)) return 9;
+  if (prog === 'dig' && /^Invalid option: /.test(s)) return 1;
   if ((prog === 'nslookup' || prog === 'host') && /^\*\* server can't find|no servers could be reached|not found: \d/.test(s)) return 1;
   if ((prog === 'nc' || prog === 'netcat' || prog === 'ncat') && /^nc: |failed: /.test(s)) return 1;
   if (c !== 'bad' && c !== 'warn') return null;

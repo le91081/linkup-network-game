@@ -21749,5 +21749,57 @@ console.log('\nnslookup / host 指定伺服器、不遞迴的 DNS 回 REFUSED（
   ok(up(chain({})).every((x) => x.servfail && !x.refused) && up(chain({ dnsZone: null, dnsProxy: true })).slice(0, 2).every((x) => x.refused && !x.servfail), '上游回 REFUSED：轉送的 BIND 回 SERVFAIL、dnsmasq 照轉 REFUSED');
   ok(!up(s178b)[0].refused && !sim.eaiAgain({ ok: false, reason: '找不到 x (NXDOMAIN)' }) && sim.eaiAgain({ ok: false, refused: true, reason: 'x' }), '開了轉送就查得到；NXDOMAIN 不是 EAI_AGAIN，REFUSED 是');
 }
+console.log('\ndig 的輸出選項與好幾個名稱（第 68 階段 (n3)：ui/dig-args.js 照 dig.c 的 parse_args、ui/dig-out.js 的 printMessage、ui/term-dns.js）');
+{
+  const { digArgs } = await import('../src/ui/dig-args.js');
+  const { dnsxCmd } = await import('../src/ui/term-dns.js');
+  const { isErrLine, exitOf } = await import('../src/ui/term-pipe.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id, solve = true) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); if (solve) L.solve(s); settle(s); return s; };
+  const run = (s, dev, line) => { const out = [], traces = []; const [c, ...args] = line.split(/\s+/); dnsxCmd({ state: s, showTrace: (...a) => traces.push(a) }, s.devices[dev], c, args, false, line, (l, k) => out.push({ l, k: k || '' }), () => settle(s)); return { out, traces, text: out.filter((x) => x.k !== 'hint').map((x) => x.l), hints: out.filter((x) => x.k === 'hint').map((x) => x.l) }; };
+  const s20 = lv('l20'), dig = (line) => run(s20, 'hq-pc', line), J = (r) => r.text.join('|');
+  const A1 = 'www.example.com.\t300\tIN\tA\t93.184.216.34', A2 = 'example.com.\t\t300\tIN\tA\t93.184.216.34';
+  // ── 輸出選項 ──
+  ok(J(dig('dig +noall +answer www.example.com')) === A1 && J(dig('dig www.example.com +noall +answer')) === A1 && J(dig('dig www.example.com +NOALL +ans')) === A1, '+noall +answer 只剩記錄那幾行（寫在名稱前後都一樣，可以縮寫）');
+  const full = dig('dig www.example.com').text, i = (l) => full.indexOf(l);
+  ok(full[0] === '' && full[1].endsWith('<<>> www.example.com') && full[2] === ';; global options: +cmd' && full[3] === ';; Got answer:' && full[i(';; QUESTION SECTION:') + 2] === '' && full[i(A1) + 1] === '' && full[i(A1) + 2].startsWith(';; Query time:') && full.at(-1) === '', '沒有選項：每一段後面空一行、最後的統計後面也空一行');
+  ok(dig('dig +nocmd www.example.com').text[0] === ';; Got answer:' && dig('dig www.example.com +nocmd').text[0] === ';; Got answer:' && dig('dig +nocmd www.example.com +cmd').text[0] === ';; Got answer:', '+nocmd 不印標頭（標頭在看到第一個名稱的時候組好，後面的 +cmd 加不回來）');
+  const noc = dig('dig +nocomments www.example.com').text;
+  ok(noc.slice(3, 6).join('|') === `;www.example.com.\t\tIN\tA|${A1}|;; Query time: 12 msec`, '+nocomments：沒有標頭、OPT、各段的標題與空行，問題、記錄、統計直接相連');
+  ok(!dig('dig +nostats www.example.com').text.some((l) => /Query time|SERVER|WHEN|MSG SIZE/.test(l)) && !dig('dig +noquestion www.example.com').text.some((l) => /QUESTION SECTION|^;www/.test(l)) && !dig('dig +noanswer www.example.com').text.includes(A1)
+    && !dig('dig +noauthority nosuch.invalid').text.some((l) => /AUTHORITY SECTION/.test(l)) && dig('dig nosuch.invalid').text.includes(';; AUTHORITY SECTION:'), '+nostats、+noquestion、+noanswer、+noauthority 各拿掉自己的那一段');
+  const bad = dig('dig +anwser www.example.com');
+  ok(bad.text[0] === 'Invalid option: +anwser' && /^Usage: {2}dig \[@global-server\]/.test(bad.text[1]) && !bad.traces.length && bad.out.every((x) => isErrLine('dig', x.l, x.k)) && exitOf('dig', bad.out[0].l, bad.out[0].k) === 1
+    && dig('dig www.example.com +time').text[0] === 'Invalid option: +time' && J(dig('dig www.example.com +time=2 +tries=1 +noall +answer')) === A1 && dig('dig -t').text[0] === 'Invalid option: -t', '認不得的選項、少了值：Invalid option 與用法（寫到 stderr，$? 是 1），不會去查');
+  // ── 好幾個名稱 ──
+  ok(J(dig('dig +noall +answer www.example.com example.com')) === `${A1}|${A2}` && J(dig('dig www.example.com example.com +short')) === '93.184.216.34|93.184.216.34' && dig('dig www.example.com example.com').traces.length === 2, '好幾個名稱每一個都查；+short 是整個指令一份，寫在最後也一樣');
+  const two = dig('dig www.example.com +noall +answer example.com');
+  ok(two.text[0] === A1 && two.text[1] === ';; Got answer:' && two.text.filter((l) => /^;; Query time/.test(l)).length === 1, '名稱後面的 +noall +answer 只算前面那一個名稱，第二個照樣印全部');
+  const both = dig('dig www.example.com example.com').text;
+  ok(both.filter((l) => /<<>> DiG/.test(l)).length === 1 && both.filter((l) => l === ';; Got answer:').length === 2, '標頭只有第一個名稱有');
+  ok(dig('dig example.com mx www.example.com +noall +answer').text.at(-1) === A1 && digArgs(['mx', 'a.com', 'b.com'], () => null).lookups.every((x) => x.type === 'MX') && digArgs(['a.com', 'mx', 'b.com'], () => null).lookups.map((x) => x.type).join() === 'MX,A', '類型寫在第一個名稱前面是全部共用，寫在後面只算那一個');
+  const sv = digArgs(['@1.1.1.1', 'a.com', 'b.com', '@8.8.8.8'], (v) => ({ ip: v, named: v }));
+  ok(sv.lookups.map((x) => x.servers.map((y) => y.ip).join('+')).join() === '1.1.1.1,1.1.1.1+8.8.8.8' && sv.greeting[2] === '; (1 server found)' && !digArgs(['a.com', '@1.1.1.1'], (v) => ({ ip: v, named: v })).greeting.some((l) => /server found/.test(l)), '@伺服器也一樣；; (1 server found) 只有 @ 寫在名稱前面才印');
+  ok(digArgs(['-p', '53', '-b', '10.0.0.1', '-4x', '8.8.8.8', '-x', '1.1.1.1'], () => null).lookups.map((x) => `${x.name}/${x.type}`).join() === '8.8.8.8.in-addr.arpa/PTR,1.1.1.1.in-addr.arpa/PTR' && digArgs(['-t', 'mx', 'mx'], () => null).lookups[0].name === 'mx' && digArgs(['example.com', 'in', 'srv'], () => null).lookups.length === 1
+    && digArgs(['example.com', 'srv'], () => null).lookups[0].type === 'SRV', '-p、-b 的值不會當成名稱；-x 可以好幾個；用了 -t 之後的 mx 是名稱；類別與沒有做的類型也認得');
+  const named = dig('dig @dns.google example.com').text;
+  ok(named.includes(';; SERVER: 8.8.8.8#53(dns.google) (UDP)') && named[2] === '; (1 server found)', 'SERVER 的括號裡是打的字');
+  // ── 問不到伺服器 ──
+  const dead = dig('dig @9.9.9.99 www.example.com +short'), dead2 = dig('dig @9.9.9.99 +short www.example.com');
+  ok(dead.text[0] === ';; communications error to 9.9.9.99#53: timed out' && /^; <<>> DiG/.test(dead.text[2]) && dead.text.slice(-2).join('|') === ';; no servers could be reached|' && J(dead2) === ';; communications error to 9.9.9.99#53: timed out|;; no servers could be reached|', '問不到：先是 communications error，再印標頭與 no servers could be reached，+short 也印');
+  ok(J(dig('dig @9.9.9.99 @8.8.8.8 +noall +answer www.example.com')) === `;; communications error to 9.9.9.99#53: timed out|${A1}`, '好幾個 @伺服器：前一台問不到才問下一台');
+  // ── 說明 ──
+  const h2 = dig('dig +noall +answer www.example.com nosuch.invalid');
+  ok(J(h2) === A1 && h2.hints.length === 1 && /nosuch\.invalid/.test(h2.hints[0]) && !dig('dig +noall +answer www.example.com').hints.length && dig('dig www.example.com').hints.length === 1, '說明放在全部的輸出後面：查不到的一定說，看不到旗標的時候不說旗標');
+  // ── 區域轉送 ──
+  const s211 = lv('l211'), s211o = lv('l211', false), ax = run(s211, 'ns2', 'dig axfr corp.example @203.0.113.53').text, q = ax.findIndex((l) => /^;; Query time/.test(l));
+  ok(/\tSOA\t/.test(ax[q - 1]) && /\tSOA\t/.test(ax[3]) && !ax.some((l) => /Got answer|SECTION/.test(l)), 'axfr 預設沒有註解：標頭後面就是記錄，記錄後面直接接統計');
+  const ax2 = run(s211, 'ns2', 'dig axfr corp.example @203.0.113.53 +noall +answer').text, ax3 = run(s211, 'ns2', 'dig axfr corp.example @203.0.113.53 +all').text;
+  ok(ax2.length === ax.slice(3, q).length && ax2.every((l) => /\tIN\t/.test(l)) && ax3.includes(';; flags: qr aa; QUERY: 1, ANSWER: 6, AUTHORITY: 0, ADDITIONAL: 1') && ax3.includes(';corp.example.\t\t\tIN\tAXFR'), 'axfr +noall +answer 只有記錄；+all 印標頭與各段');
+  ok(J(run(s211o, 'ns2', 'dig axfr corp.example @203.0.113.53')) === ';; Connection to 203.0.113.53#53(203.0.113.53) for corp.example failed: timed out.|;; no servers could be reached|' && run(s211, 'adm', 'dig axfr corp.example @203.0.113.53').text.slice(-1)[0] === '; Transfer failed.', 'TCP 53 連不上是 Connection to … failed；伺服器不給是 Transfer failed');
+  // ── 其他 ──
+  const s212 = lv('l212');
+  ok(run(s212, 'cg', 'dig www.corp.example +short +dnssec').text.length === 2 && run(s212, 'cg', 'delv @8.8.8.8 www.corp.example').text[0] === '; fully validated', '+short +dnssec 也印 RRSIG 的資料；delv 照舊');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

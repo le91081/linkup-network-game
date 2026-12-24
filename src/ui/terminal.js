@@ -126,7 +126,7 @@ const HELP = [
   '  traceroute <IP 或網域>  顯示封包經過的每一台路由器',
   ...PATH_HELP,
   '  nslookup <網域>        直接向 DNS 伺服器查詢，不經過本機的快取（-type=mx 查郵件伺服器、-type=aaaa 查 IPv6 位址、nslookup <IP> 反查）',
-  '  dig <網域> [mx|aaaa]    同上，看得到 TTL 與旗標（dig +short 只印答案、dig -x <IP> 反查）',
+  '  dig <網域> [mx|aaaa]    同上，看得到 TTL 與旗標（dig +short 只印答案、+noall +answer 只印記錄、dig -x <IP> 反查）',
   '  resolvectl status       這台用哪幾台 DNS 伺服器（resolvectl show-cache 看快取、resolvectl flush-caches 清掉、resolvectl query <網域> 經過快取查詢）',
   '  curl http(s)://<主機>[:埠]   開網頁：HTTPS 會驗證憑證（-k 略過、-v 看憑證、-I 只看標頭、-L 跟著轉址）',
   '  curl -O ftp://<主機>/<路徑>  用 FTP 抓檔案（沒寫帳號是 anonymous；-u 帳號:密碼、-T <檔名> 上傳、網址最後是 / 列目錄、-v 看每一句指令）',

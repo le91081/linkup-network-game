@@ -424,7 +424,7 @@ export function dnsSoa(state, devId, zone, opts = {}) {
 export function dnsAxfr(state, devId, zone, server) {
   const dev = state.devices[devId], name = dnsNorm(zone);
   const r = transact(state, devId, { proto: 'tcp', dst: server, dport: 53, quiet: true });
-  if (!r.ok) return { ok: false, conn: true, reason: `TCP 53 連不上：${r.reason}`, log: r.log, hops: r.hops };
+  if (!r.ok) return { ok: false, conn: true, connRefused: !!r.rst, reason: `TCP 53 連不上：${r.reason}`, log: r.log, hops: r.hops };
   const sd = state.devices[r.responder];
   if (!isDnsServer(sd) || !zonesOf(sd).includes(name)) return { ok: false, refused: true, reason: `${sd.name} 不是 ${zone} 的權威伺服器`, log: r.log, hops: r.hops };
   const src = r.seenSrc ?? r.srcIp ?? dev.ifaces.map((i) => i.rt && i.rt.ip).find((v) => v != null);
