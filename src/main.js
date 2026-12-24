@@ -97,21 +97,18 @@ const app = {
   },
   renderMissionNow() { hud.renderMission(app); },
   /**
-   * 時間前進時要重畫任務面板（測試結果過期了），但使用者正在面板裡打字（輸入框有焦點）：等離開輸入框再畫 ——
-   * 立刻重畫會把輸入框換掉，打到一半的字就不見了（自由模式的關卡名稱、說明、提示）
+   * 不是使用者自己按出來的重畫（時間前進、測試的結果出來了、設定變更讓結果過期），正在用面板的時候先等一下：
+   * - 正在打字（輸入框有焦點）：立刻重畫會把輸入框換掉，焦點與選字中的字就不見了（自由模式的關卡名稱、說明、提示）
+   * - 正按著滑鼠：按鈕在按下與放開之間被換掉，那一下就不算點到
+   * 離開輸入框、放開滑鼠之後補畫（missionFlush）
    */
   renderMissionIdle() {
     const a = document.activeElement;
-    if (a && a.closest && a.closest('#mission') && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) {
-      if (!app.missionLater) {
-        app.missionLater = true;
-        a.addEventListener('blur', () => { if (app.missionLater) setTimeout(() => app.renderMissionIdle(), 0); }, { once: true });
-      }
-      return;
-    }
-    app.missionLater = false;
-    hud.renderMission(app);
+    app.missionLater = !!app.missionPress || !!(a && a.closest && a.closest('#mission') && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+    if (!app.missionLater) hud.renderMission(app);
   },
+  /** 補畫剛才延後的重畫。等這一下的事件都處理完再畫：Tab 之後焦點已經到下一格，放開滑鼠之後按鈕已經收到點擊 */
+  missionFlush() { if (app.missionLater) setTimeout(() => { if (app.missionLater) app.renderMissionIdle(); }, 0); },
 
   openLevel(lv, { fresh = false } = {}) {
     if (!isLoaded(lv)) return app.loadThen(lv, () => app.openLevel(lv, { fresh }));
@@ -206,22 +203,34 @@ const app = {
     hud.updateClock(app);
     app.render2d();
     tutorialTick(app);
-    const now = snapOf(app.state);
-    if (now !== app.snap) {
-      if (!app.restoring) {
-        if (app.attempt) app.attempt.changes++;
-        app.undoStack.push(app.snap);
-        if (app.undoStack.length > 80) app.undoStack.shift();
-        app.redoStack = [];
-      }
-      app.snap = now;
-      hud.updateHistory(app);
-    }
+    app.remember();
     let marked = false;
     for (const r of app.results) if (r && r !== 'running' && !r.stale) { r.stale = true; marked = true; }
-    if (marked) hud.renderMission(app);
+    if (marked) app.renderMissionIdle();
     for (const f of app.refreshers) f();
-    if (app.level.sandbox && document.activeElement?.closest?.('#mission') == null) hud.renderMission(app);
+    if (app.level.sandbox && document.activeElement?.closest?.('#mission') == null) app.renderMissionIdle();
+    app.saveSoon();
+  },
+  /** 變更的不是網路（觀察題的答案、關卡設計的文字）：可以復原、跟著存檔，但不用重算，測試的結果也照舊 */
+  edited() {
+    app.remember();
+    app.saveSoon();
+  },
+  /** 和上一次不一樣就記下來：可以復原，也算進作答紀錄 */
+  remember() {
+    const now = snapOf(app.state);
+    if (now === app.snap) return;
+    if (!app.restoring) {
+      if (app.attempt) app.attempt.changes++;
+      app.undoStack.push(app.snap);
+      if (app.undoStack.length > 80) app.undoStack.shift();
+      app.redoStack = [];
+    }
+    app.snap = now;
+    hud.updateHistory(app);
+  },
+  /** 停下來 0.4 秒之後存檔（連續改好幾次只存一次） */
+  saveSoon() {
     clearTimeout(app.saveTimer);
     app.saveTimer = setTimeout(() => {
       app.store.saves[app.level.id] = saveOf(app.state);
@@ -390,7 +399,7 @@ const app = {
       const o = objs[i];
       if (!o) continue;
       app.results[i] = 'running';
-      hud.renderMission(app);
+      app.renderMissionIdle();
       const r = runObjective(app.state, o);
       app.con.group(`目標 ${i + 1}　${o.label}`);
       app.con.lines(r.log, app.state);
@@ -403,13 +412,13 @@ const app = {
       (r.pass ? sfx.ok : sfx.bad)(app);
       app.results[i] = r;
       app.con.result(r.pass, r.pass ? '✔ 通過' : '✘ 未通過' + (o.expect === false ? '：這條連線應該被擋下來' : r.reason ? '：' + r.reason : ''));
-      hud.renderMission(app);
+      app.renderMissionIdle();
       // 觀察題沒有動畫，不用停頓（停頓期間還算「測試中」，馬上點下一題會被擋）
       if (!app.scene.fast && o.type !== 'ask') await sleep(r.hops.length ? 480 : 200);
     }
     app.running = false;
     app.scene.fast = false;
-    hud.renderMission(app);
+    app.renderMissionIdle();
     tutorialTick(app);
     const all = objs.every((_, i) => app.results[i] && app.results[i].pass && !app.results[i].stale);
     if (all && lv.sandbox) toast(`${objs.length} 個目標全部通過 ✔`, 'ok');
@@ -443,17 +452,7 @@ const app = {
     const o = app.objectives()[i];
     if (!o || o.type !== 'ask' || app.running) return;
     app.state.answers = { ...(app.state.answers || {}), [o.id]: value };
-    const now = snapOf(app.state);
-    if (now !== app.snap) {
-      if (app.attempt) app.attempt.changes++;
-      app.undoStack.push(app.snap);
-      if (app.undoStack.length > 80) app.undoStack.shift();
-      app.redoStack = [];
-      app.snap = now;
-      hud.updateHistory(app);
-    }
-    clearTimeout(app.saveTimer);
-    app.saveTimer = setTimeout(() => { app.store.saves[app.level.id] = saveOf(app.state); app.saveStore(); }, 400);
+    app.edited();
     // 馬上判定（不播動畫、不佔用「測試中」的狀態：答完一題可以立刻點下一題）
     const r = runObjective(app.state, o);
     app.results[i] = r;
@@ -653,6 +652,10 @@ setInterval(() => {
 
 // 先讓畫布量到新的大小再對焦（畫布自己的 ResizeObserver 比 resize 事件晚，對焦會用到舊的寬高）
 window.addEventListener('resize', () => { updateInsets(); app.scene.resize(); app.scene.fit(); app.render2d(); });
+// 正在任務面板裡打字、按著滑鼠的時候，重畫會延後（renderMissionIdle）：離開輸入框、放開滑鼠就補畫
+app.el.mission.addEventListener('focusout', () => app.missionFlush());
+app.el.mission.addEventListener('pointerdown', () => { app.missionPress = true; }, true);
+for (const t of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(t, (e) => { if (e.type === 'blur' && e.target !== window) return; app.missionPress = false; app.missionFlush(); }, true);
 // 兩側面板的寬度變了（版面斷點、縮放）也要重新對齊時鐘與場景邊界
 if (typeof ResizeObserver === 'function') {
   const ro = new ResizeObserver(() => updateInsets());

@@ -298,3 +298,11 @@
 - (o3) dig 的 +trace（2026-12-24）：原本照一般的查詢印。照 dig.c 的 plus_option、printmessage、received 與 dighost.c 的 followup_lookup 做（新的 ui/dig-trace.js）：先向自己的 DNS（或 @指定的）要根的 NS，之後每一層用系統的 DNS 把 NS 換成位址、RD=0 直接問其中一台，印那一層的 NS、DS、RRSIG（沒有簽章的子區域是 NSEC / NSEC3）與 `;; Received … bytes from 位址#53(名稱) in … ms`，有答案或拿到 SOA 就停；`+short` 每一筆寫明是誰回的，NS 一個都查不到位址就 `couldn't get address for …: no more` 整個結束。網際網路上多了權威伺服器（新的 engine/dnsauth.js）：根、26 個 TLD、真的網域與反查（資料在 engine/dnstree.js，從根一層一層問到的，連委派的位元組數都一樣），直接 `dig @a.root-servers.net` 也回委派與 glue；NS 的名稱查得到位址、ping 得到；虛構的網域用編的委派，l211、l212 自己架的 NS1 / NS2 接在最後一層。每一步都是真的封包：防火牆只讓內部 DNS 出去就卡在根伺服器，只當權威的內部 DNS 第一步就 REFUSED，FortiGate 的 DNS 過濾連根伺服器的回答也改掉。NSEC3 的雜湊照 RFC 5155 算，和真的一樣。單元測試多 32 項（其中一項把每一關的 29 個公用名稱都從根走一遍）
 - (o2) dig 的 +tcp、+norecurse（2026-12-24）：原本兩個都照一般的查詢印。照 dighost.c（tcp_connected）、BIND 9.18.28 的 query.c、dnsmasq 2.80 / 2.89 的 rfc1035.c 與實際問到的公共 DNS 做：`+tcp`（`+vc`）真的用 TCP 53 問，統計那一行是 `(TCP)`，連不上是 `;; Connection to 位址#53(名稱) for … failed: connection refused / timed out.`，不印標頭；DNS 伺服器（BIND、dnsmasq、公共 DNS）一律同時聽 UDP 與 TCP 53（關卡只寫 UDP 的也算，nmap 掃得到），FortiGate 的 DNS 過濾對兩種都有效。`+norecurse`（`+nordflag`）的旗標沒有 rd，伺服器只回自己的區域（AUTHORITY 多附上 NS）與快取裡有的（新的 engine/dnsrd.js：每一台公共 DNS、有轉送的 BIND 各記自己查過的，TTL 是還剩幾秒）；沒有的話 Google 回 SERVFAIL、Cloudflare 回 SERVFAIL 加上 `EDE: 0 (Other): (no local cache to fulfill non recursive (RD=0) request)`、HiNet 回最接近的委派、BIND 回根的 NS、dnsmasq 照樣轉給上游。委派的資料在新的 engine/dnstree.js（2026-12-24 從根一層一層問到的）。抓到的封包裡 RD 也是 0。單元測試多 21 項
 - (o1) IOS 的 show ip arp 與 VRF（2026-12-24）：原本把 VRF 裡的位址也一起列出來。改成沒寫 vrf 只有全域路由表的介面，VRF 的要寫 `show ip arp vrf <名稱>`（別的 VRF 還有的話說明會提醒），也認得 `show ip arp <位址>`；`show arp` 一樣。交換器的管理埠在 Mgmt-vrf 裡，不會再出現在 `show ip arp`
+
+## 自由模式的關卡名稱偶爾沒存到（2026-12-25）
+
+做 dhcpcd 時查到的（完整的瀏覽器端測試裡，自由模式那一個測試 2026-12-19 與 2026-12-24 各有一次重跑才過），你決定修：
+
+- 原因：測試的結果出來半秒後，任務面板會再重畫一次，不管有沒有在打字。舊的輸入框被移除的時候才觸發儲存，名稱存進去了，畫面換上的卻是重畫前做好的內容：輸入框空白、「關卡設計」收起來、「還沒有關卡名稱」還在。每一次設定變更也會這樣重畫，所以填完名稱按 Tab 焦點會不見，填完直接按「存成自訂關卡」第一下沒有反應（按鈕在按下與放開之間被換掉）
+- 改法（main.js 的 renderMissionIdle、missionFlush）：不是使用者自己按出來的重畫，正在面板裡打字或正按著滑鼠就先等，離開輸入框、放開滑鼠之後補畫。關卡設計（ui/editor.js）的文字邊打邊存，只更新「還不能做成關卡」那一行，不重算網路、不讓測試的結果過期；「關卡設計」打開或收起來過就照舊；復原一次是一整格
+- e2e/modes.spec.mjs 多 3 項：測試還在跑的時候填名稱、用 Tab 一格一格填、填完直接按存。用修正前的程式跑都會失敗

@@ -820,6 +820,7 @@ textarea.code:focus { outline: none; border-color: var(--accent); }
 .ed-box { border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; background: rgba(6, 10, 22, 0.35); display: flex; flex-direction: column; gap: 8px; }
 .ed-box[open] { gap: 8px; }
 .ed-box summary { cursor: pointer; font-size: 12.5px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.ed-warn { display: contents; }
 .ed-box .field, .ed-box .sbx-row, .ed-box .chips, .ed-box .f-label, .ed-box .tip, .ed-box .note, .ed-box .ed-hint { margin-top: 8px; }
 textarea.inp.ed-brief { height: auto; min-height: 80px; padding: 7px 10px; line-height: 1.5; resize: vertical; font-family: var(--sans); }
 .ed-hint { display: grid; grid-template-columns: 18px 1fr 26px; gap: 6px; align-items: center; font-size: 12px; }

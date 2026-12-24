@@ -165,9 +165,97 @@ test('自由模式：在任務面板打字的時候，時間前進不會把輸�
   await expect(title).toHaveValue('打到一半');
   expect(await page.evaluate(() => window.linkup.missionLater)).toBe(true);
   await page.keyboard.type('的名稱');
+  // Tab 到任務說明：還在打字，繼續等；離開輸入框才補畫
   await title.press('Tab');
+  await expect(box.locator('textarea')).toBeFocused();
+  expect(await page.evaluate(() => window.linkup.missionLater)).toBe(true);
+  await page.locator('#topbar .crumb').click();
   await expect.poll(() => page.evaluate(() => window.linkup.missionLater)).toBe(false);
   await expect(box.locator('input').first()).toHaveValue('打到一半的名稱');
   await expect(page.locator('#mission details.ed-box .note.warn')).toContainText('還沒有任何目標');
   await expect(page.locator('#mission details.ed-box .note.warn')).not.toContainText('還沒有關卡名稱');
+});
+
+/** 自由模式：兩台電腦（沒有接線）、一個「應該不通」的目標（會通過）；關卡設計打開 */
+async function designer(page) {
+  await boot(page);
+  await openMenu(page);
+  await page.locator('#modal-root .sbx-card').click();
+  await expect(page.locator('#topbar .crumb')).toContainText('自由模式');
+  const pal = page.locator('#mission .palette');
+  await pal.locator('.k-host').first().click();
+  await pal.locator('.k-host').first().click();
+  await waitScene(page);
+  await page.locator('#mission button', { hasText: '應該不通' }).click();
+  await expect(page.locator('#mission .goal')).toHaveCount(1);
+  const box = page.locator('#mission details.ed-box');
+  await box.locator('summary').click();
+  return { box, title: box.locator('input').first(), warn: box.locator('.note.warn'), brief: box.locator('textarea') };
+}
+const meta = (page) => page.evaluate(() => window.linkup.state.meta);
+
+test('自由模式：測試還在跑的時候填關卡名稱，結果出來也不會把輸入框換掉', async ({ page }) => {
+  const { box, title, warn } = await designer(page);
+  await expect(warn).toContainText('還沒有關卡名稱');
+  await page.locator('#mission .m-foot button', { hasText: '執行全部目標' }).click();
+  await title.click();
+  await page.keyboard.type('分公司');
+  // 結果出來、測試結束（結束的時候還會再重畫一次）：都在打字的途中
+  await expect.poll(() => page.evaluate(() => window.linkup.running), { timeout: 30000 }).toBe(false);
+  await page.evaluate(() => new Promise((r) => { setTimeout(r, 100); }));
+  await expect(title).toBeFocused();
+  await page.keyboard.type('斷線了');
+  await expect(title).toHaveValue('分公司斷線了');
+  await expect(warn).toHaveCount(0);
+  // 離開之後補畫：看得到測試的結果，名稱與「關卡設計」照舊；填名稱不會讓結果過期
+  await page.locator('#topbar .crumb').click();
+  await expect(page.locator('#mission .goal .obj.pass')).toHaveCount(1);
+  await expect(page.locator('#mission .goal .obj.old')).toHaveCount(0);
+  await expect(title).toHaveValue('分公司斷線了');
+  expect(await box.evaluate((e) => e.open)).toBe(true);
+  expect((await meta(page)).title).toBe('分公司斷線了');
+});
+
+test('自由模式：關卡設計用 Tab 一格一格填，焦點不會不見；重畫、復原之後內容都對', async ({ page }) => {
+  const { box, title, warn, brief } = await designer(page);
+  // 還沒有名稱的時候按「新增提示」會重畫：「關卡設計」還是打開的
+  await box.locator('button', { hasText: '新增提示' }).click();
+  await expect(box.locator('.ed-hint')).toHaveCount(1);
+  expect(await box.evaluate((e) => e.open)).toBe(true);
+  await title.click();
+  await page.keyboard.type('連不上總部');
+  await expect(warn).toHaveCount(0);
+  await page.keyboard.press('Tab');
+  await expect(brief).toBeFocused();
+  await page.keyboard.type('把它修好');
+  await page.keyboard.press('Tab');
+  await expect(box.locator('.ed-hint input')).toBeFocused();
+  await page.keyboard.type('先看線');
+  // 正在打字的時候硬是重畫一次（例如視窗變窄）：打的字都在
+  await page.evaluate(() => window.linkup.renderMissionNow());
+  await expect(title).toHaveValue('連不上總部');
+  await expect(brief).toHaveValue('把它修好');
+  await expect(box.locator('.ed-hint input')).toHaveValue('先看線');
+  expect(await meta(page)).toMatchObject({ title: '連不上總部', brief: '把它修好', hints: ['先看線'] });
+  // 復原一次是一整格，不是一個字
+  await page.locator('#topbar .crumb').click();
+  await page.keyboard.press('Control+z');
+  await expect(box.locator('.ed-hint input')).toHaveValue('');
+  await expect(brief).toHaveValue('把它修好');
+});
+
+test('自由模式：填完關卡名稱直接按「存成自訂關卡」，第一下就存', async ({ page }) => {
+  const { box, title } = await designer(page);
+  await title.click();
+  await page.keyboard.type('一次就存');
+  // 還有一次延後的重畫在等：不能在按下與放開之間把按鈕換掉
+  await page.evaluate(() => window.linkup.renderMissionIdle());
+  const b = await box.locator('button', { hasText: '存成自訂關卡' }).boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+  await page.mouse.down();
+  await page.evaluate(() => { window.linkup.tick(1); return new Promise((r) => { setTimeout(r, 120); }); });
+  await page.mouse.up();
+  await expect(page.locator('#toasts')).toContainText('已存成自訂關卡「一次就存」');
+  expect(await page.evaluate(() => window.linkup.store.custom.map((c) => c.title))).toEqual(['一次就存']);
+  await expect.poll(() => page.evaluate(() => window.linkup.missionLater)).toBe(false);
 });

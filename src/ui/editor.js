@@ -1,6 +1,6 @@
 // 關卡編輯器：在自由模式擺好拓撲與目標之後，寫上任務說明與提示、指定哪些設備不能改，就成了一個關卡。
 // 可以自己試玩、存成自訂關卡、匯出成檔案分享，也可以匯入別人做的關卡。
-import { h, icon, button, toast, ownKeys } from './dom.js';
+import { h, fill, icon, button, toast, ownKeys } from './dom.js';
 import { modal, closeModal } from './hud.js';
 import { saveJson } from './save.js';
 import { cloneState } from '../engine/model.js';
@@ -49,16 +49,23 @@ function problems(app) {
 /** 自由模式的「關卡設計」區塊 */
 export function editorSection(app) {
   const st = app.state, m = metaOf(st);
-  const commit = () => app.changed();
+  // 這裡改的都不是網路：不重算、測試的結果照舊，也不用重畫整個面板（重畫會把正在打字的輸入框換掉）
+  const commit = () => app.edited();
+  const warn = h('div', { class: 'ed-warn' });
+  const check = () => { const bad = problems(app); fill(warn, bad.length ? h('div', { class: 'note warn', text: '還不能做成關卡：' + bad.join('；') }) : null); };
+  /** 可以做成關卡才做；不行就說第一個原因 */
+  const ready = (go) => () => { const bad = problems(app); if (bad.length) toast(bad[0], 'bad'); else go(); };
   const txt = (get, set, ph, multi) => {
     const el = h(multi ? 'textarea' : 'input', { class: 'inp' + (multi ? ' ed-brief' : ''), value: get(), placeholder: ph, spellcheck: 'false', rows: multi ? 4 : undefined });
-    el.addEventListener('change', () => { set(el.value); commit(); });
+    el.addEventListener('input', () => { set(el.value); check(); }); // 邊打邊存：什麼時候重畫、離開都不會掉字
+    el.addEventListener('change', commit); // 打完了才算一次變更（復原一次就是整段）
     el.addEventListener('keydown', ownKeys);
     return el;
   };
   const devs = Object.values(st.devices);
-  const bad = problems(app);
-  return h('details', { class: 'ed-box', open: !!(m.title || m.brief) },
+  const folds = (app.secFold ||= {}); // 打開、收起來過就照舊，重畫不會變
+  check();
+  return h('details', { class: 'ed-box', open: folds.design ?? !!(m.title || m.brief), ontoggle: (e) => { folds.design = e.target.open; } },
     h('summary', null, icon('edit', 13), ' 關卡設計：把這個拓撲做成關卡'),
     h('label', { class: 'field' }, h('span', { class: 'f-label', text: '關卡名稱' }), txt(() => m.title, (v) => { m.title = v; }, '例如：分公司連不上總部')),
     h('label', { class: 'field' }, h('span', { class: 'f-label', text: '任務說明（玩家一開始看到的情境）' }), txt(() => m.brief, (v) => { m.brief = v; }, '描述需求與限制，例如：分公司的電腦要能開總部的 ERP，但不能連到研發網段。', true)),
@@ -71,11 +78,10 @@ export function editorSection(app) {
       const on = m.lock.includes(d.id);
       return h('button', { type: 'button', class: 'chip btnchip' + (on ? ' on' : ''), onclick: () => { m.lock = on ? m.lock.filter((x) => x !== d.id) : [...m.lock, d.id]; commit(); app.renderMissionNow(); } }, on ? icon('lock', 11) : null, d.name);
     })),
-    bad.length ? h('div', { class: 'note warn', text: '還不能做成關卡：' + bad.join('；') }) : null,
+    warn,
     h('div', { class: 'sbx-row' },
-      button('試玩', { ic: 'play', small: true, onclick: () => { if (bad.length) return toast(bad[0], 'bad'); app.openCustom(snapshot(app), { test: true }); } }),
-      button('存成自訂關卡', { ic: 'save', small: true, onclick: () => {
-        if (bad.length) return toast(bad[0], 'bad');
+      button('試玩', { ic: 'play', small: true, onclick: ready(() => app.openCustom(snapshot(app), { test: true })) }),
+      button('存成自訂關卡', { ic: 'save', small: true, onclick: ready(() => {
         const c = snapshot(app);
         m.id = c.id;
         const list = (app.store.custom ||= []);
@@ -84,8 +90,8 @@ export function editorSection(app) {
         app.saveStore();
         commit();
         toast(`已存成自訂關卡「${c.title}」：在關卡選單的「自訂關卡」裡`, 'ok', 4500);
-      } }),
-      button('匯出關卡', { ic: 'download', small: true, onclick: () => { if (bad.length) return toast(bad[0], 'bad'); downloadLevel(snapshot(app)); } })),
+      }) }),
+      button('匯出關卡', { ic: 'download', small: true, onclick: ready(() => downloadLevel(snapshot(app))) })),
     h('p', { class: 'tip', text: '建議做法：先把網路做到「全部目標都通過」，再故意改壞幾個地方，玩家的任務就是把它修好。設定改好之後記得再存一次。' }));
 }
 
