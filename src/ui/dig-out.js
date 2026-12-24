@@ -19,7 +19,7 @@ function printOpt(print, o) {
   print(';; OPT PSEUDOSECTION:', 'dim');
   print(`; EDNS: version: 0, flags:${o.do ? ' do' : ''}; udp: ${o.udp}`, 'dim');
   if (o.cookie) print(`; COOKIE: ${o.cookie.client}${o.cookie.server} (good)`, 'dim');
-  if (o.ede) print(`; EDE: ${o.ede.code} (${o.ede.text})`, 'bad');
+  if (o.ede) print(`; EDE: ${o.ede.code} (${o.ede.text})${o.ede.extra ? `: (${o.ede.extra})` : ''}`, 'bad');
 }
 /** 根是「.」，其他名稱後面加點 */
 const fq = (n) => (n === '' || n === '.' ? '.' : String(n).replace(/\.$/, '') + '.');

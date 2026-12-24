@@ -99,6 +99,9 @@ export function daemonOf(dev, proto, port) {
     636: 'slapd', 873: 'rsync', 2049: 'nfsd', 3306: 'mysqld', 3389: 'xrdp', 5001: 'nginx', 5060: 'asterisk', 5201: 'iperf3', 5432: 'postgres', 8080: 'java', 8443: web, 8883: 'mosquitto', 9100: 'p910nd', 57500: 'telegraf' }[port] ?? 'python3';
 }
 
+/** 這個埠有沒有服務在聽。DNS 伺服器（BIND、公共 DNS）一定同時聽 UDP 與 TCP 53：關卡只寫 UDP 的也算 */
+export const hasPort = (services, proto, port) => (services || []).some((s) => +s.port === port && (s.proto === proto || (port === 53 && proto === 'tcp' && s.proto === 'udp')));
+
 /** 這台主機上有哪些服務程式（照 dev.services 第一次出現的順序；Samba 的 smbd 帶著 nmbd、NFS 帶著 rpcbind） */
 export function daemonsOf(dev) {
   const out = [];

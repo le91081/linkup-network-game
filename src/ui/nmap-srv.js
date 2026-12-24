@@ -6,7 +6,7 @@
 //   [{ dt（從這一刻算起幾秒之後）, d（送出去的位元組，latin1 字串）, close: 'fin' | 'rst' }]
 // srvAt() 回傳 { key（程式）, tls（這個埠先講 TLS：{ lib, cert, … }）, app()（TLS 之後 / 明文的那個 session）, raw()（還沒 TLS 交握時收到的東西） }
 import { parseIp, fmtIp } from '../engine/ip.js';
-import { daemonOf } from '../engine/procs.js';
+import { daemonOf, hasPort } from '../engine/procs.js';
 import { dockerDeliver, imageBase } from '../engine/docker.js';
 import { httpReply, containerReply, serverSoft, httpDate } from './term-curl.js';
 import { isIos } from '../engine/ios.js';
@@ -18,7 +18,7 @@ import { zoneRecords } from '../engine/dns.js';
 import { hash } from '../engine/sim/core.js';
 import { deviceTime, SIM_EPOCH, INET_WIKI } from '../engine/ops.js';
 import { wmfReply, HAPROXY_400 } from './wmf-web.js';
-import { VERS, bindAnswer, dnsLookup, pjsipOptions, pjsipCfg } from '../engine/udpsrv.js';
+import { VERS, bindAnswer, dnsLookup, pjsipOptions, pjsipCfg, udpServe } from '../engine/udpsrv.js';
 import { hostOf } from '../engine/hostname.js';
 import { rpcDaemonAt, rpcTcpSession } from '../engine/oncrpc.js';
 import { hostKeyBlob } from '../engine/sshkeys.js';
@@ -1445,7 +1445,9 @@ function xrdpSrv(o = {}) {
 
 // ───────────────────────── 其他 ─────────────────────────
 /** named（BIND 9.18）走 TCP：每個訊息前面兩個位元組的長度；回答和 UDP 一樣（engine/udpsrv.js 的 bindAnswer）。看不懂的訊息就關掉連線 */
-function bindSrv(ver, host, ctx) {
+const bindSrv = (ver, host, ctx) => dnsTcpSrv((q) => (q.length < 12 ? null : bindAnswer(q, ver, host, ctx)));
+/** DNS over TCP：每個訊息前面有 2 個位元組的長度；answer(查詢) 回傳回答，null 是看不懂（關掉連線） */
+function dnsTcpSrv(answer) {
   let buf = '';
   return {
     open: () => [],
@@ -1457,7 +1459,7 @@ function bindSrv(ver, host, ctx) {
         if (buf.length < 2 + n) break;
         const q = buf.slice(2, 2 + n);
         buf = buf.slice(2 + n);
-        const r = q.length < 12 ? null : bindAnswer(q, ver, host, ctx);
+        const r = answer(q);
         if (r == null) return [...out, fin(work())];
         out.push(ev(be16(r.length) + r, work()));
       }
@@ -1648,6 +1650,9 @@ export function srvAt(state, respId, dst, port, env) {
   const tls = (key, t, app, plainApp) => ({ key, tls: { seed, sni, ...t }, app, raw: () => tlsRaw({ seed, sni, now, clock, ...t }, plainApp || app) });
   // STARTTLS 之後的 TLS 設定（伺服器模型的 tlsGate 用）
   const stls = (t) => () => ({ seed, sni, now, clock, ...t });
+  // 公共 DNS 與家用路由器的 dnsmasq 用 TCP 53 回答的內容和 UDP 的一樣（engine/udpsrv.js）
+  const overUdp = (q) => { const r = udpServe(state, respId, dst, 53, q, env); return (r && r.d) || null; };
+  if (port === 53 && d.dnsProxy) return plain('dnsmasq', () => dnsTcpSrv(overUdp));
   // 網際網路上的主機
   if (d.kind === 'internet') {
     const h = (d.inet.hosts || []).find((x) => parseIp(x.ip) === dst) || {};
@@ -1675,6 +1680,7 @@ export function srvAt(state, respId, dst, port, env) {
       const fq = h.name && /\./.test(h.name) ? h.name : `mx.${h.mail.domain}`;
       return plain('postfix', () => postfixSrv(fq, { tls: stls(withCert({ lib: 'openssl', prog: 'postfix' }, certOf(d, fq))) }));
     }
+    if (port === 53) return plain('resolver', () => dnsTcpSrv(overUdp));
     if (port === 5201) return plain('iperf3', iperfSrv);
     if (port === 21 && h.ftp) return plain('vsftpd', () => vsftpdSrv({ state, devId: respId, ip: dst, env, seed: seed + '/' + now() }));
     if (port === 22) return plain('sshd', () => opensshSrv({ id: `${d.id}/${ip}`, kind: 'internet' }, 'SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.13', seed + '/' + now()));
@@ -1718,7 +1724,7 @@ export function srvAt(state, respId, dst, port, env) {
   if (port === 5201 && d.kind === 'host' && !(d.services || []).some((s) => s.proto === 'tcp' && +s.port === 5201)) return plain('iperf3', iperfSrv);
   const rw = d.kind === 'host' ? rpcDaemonAt(d, 'tcp', port) : null;
   if (rw) return plain(rw, () => rpcSrv(rw, { dev: d, state, netid: 'tcp', src: env.src || 0, sport: env.sport || 0, nowMs: now() }));
-  if (!(d.services || []).some((s) => s.proto === 'tcp' && +s.port === port)) return plain('unknown', silent);
+  if (!hasPort(d.services, 'tcp', port)) return plain('unknown', silent);
   const k = daemonOf(d, 'tcp', port), host = hostOf(d);
   const domain = (d.mail && d.mail.domain) || '';
   switch (k) {

@@ -182,7 +182,7 @@ export function dnsMsgSize(q, opt = null, extra = []) {
     else name(v); // CNAME、PTR、NS
   }
   for (const n of extra) len += n;
-  if (opt) len += 11 + (opt.cookie ? 4 + 8 + 16 : 0) + (opt.ede ? 4 + 2 : 0) + (opt.nsid ? 4 + opt.nsid.length : 0);
+  if (opt) len += 11 + (opt.cookie ? 4 + 8 + 16 : 0) + (opt.ede ? 4 + 2 + (opt.ede.extra || '').length : 0) + (opt.nsid ? 4 + opt.nsid.length : 0);
   return len;
 }
 

@@ -21853,5 +21853,67 @@ console.log('\nIOS 的 show ip arp 與 VRF（第 69 階段 (o1)：ui/cli.js 的 
     && show(pe, 'pe1', 'show ip arp 10.0.0.999')[0].startsWith('% Invalid input'), '可以只看一個位址；沒有的位址、沒有的 VRF 會說');
   ok(show(sw, 'core', 'show arp vrf Mgmt-vrf').some((l) => /GigabitEthernet0\/0$/.test(l)) && !show(sw, 'core', 'show ip arp').some((l) => /GigabitEthernet0\/0$/.test(l)), '交換器的管理埠在 Mgmt-vrf 裡；show arp 也一樣');
 }
+console.log('\ndig 的 +tcp 與 +norecurse（第 69 階段 (o2)：engine/dnsrd.js、engine/dnstree.js、ui/term-dns.js）');
+{
+  const { dnsxCmd } = await import('../src/ui/term-dns.js');
+  const { digArgs } = await import('../src/ui/dig-args.js');
+  const { dnsPayload } = await import('../src/engine/pcap.js');
+  const { srvAt } = await import('../src/ui/nmap-srv.js');
+  const { cutOf, nsRecs, TREE } = await import('../src/engine/dnstree.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id, solve = true) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); if (solve) L.solve(s); settle(s); return s; };
+  const run = (s, dev, line) => { const out = []; const [c, ...args] = line.split(/\s+/); dnsxCmd({ state: s, showTrace() {} }, s.devices[dev], c, args, false, line, (l) => out.push(l), () => settle(s)); return out; };
+  const has = (out, ...ls) => ls.every((l) => out.some((x) => (l instanceof RegExp ? l.test(x) : x === l)));
+  const flags = (out) => (/^;; flags: ([a-z ]*);/.exec(out.find((l) => /^;; flags/.test(l)) || '') || [])[1], status = (out) => (/status: (\w+)/.exec(out.join('\n')) || [])[1];
+  const recs = (out, t) => out.filter((l) => new RegExp(`\\sIN\\t${t}\\t`).test(l));
+  // ── +tcp ──
+  const s20 = lv('l20');
+  const t1 = run(s20, 'hq-pc', 'dig +tcp www.example.com');
+  ok(has(t1, ';; SERVER: 8.8.8.8#53(8.8.8.8) (TCP)', 'www.example.com.\t300\tIN\tA\t93.184.216.34') && has(run(s20, 'hq-pc', 'dig +vc www.example.com'), /\(TCP\)$/) && has(run(s20, 'hq-pc', 'dig +tcp +notcp www.example.com'), /\(UDP\)$/), '+tcp（+vc）用 TCP 53 問，統計那一行是 (TCP)；+notcp 改回來');
+  ok(run(s20, 'hq-pc', 'dig +tcp @93.184.216.34 example.com').slice(0, 3).join('|') === ';; Connection to 93.184.216.34#53(93.184.216.34) for example.com failed: connection refused.|;; no servers could be reached|'
+    && run(s20, 'hq-pc', 'dig +tcp @9.9.9.99 example.com')[0] === ';; Connection to 9.9.9.99#53(9.9.9.99) for example.com failed: timed out.', '連不上：Connection to … failed，不印標頭');
+  const dnsHosts = ['8.8.8.8', '1.1.1.1', '168.95.1.1'];
+  ok(dnsHosts.every((ip) => transact(s20, 'hq-pc', { proto: 'tcp', dst: parseIp(ip), dport: 53 }).ok) && srvAt(s20, Object.values(s20.devices).find((d) => d.kind === 'internet').id, parseIp('8.8.8.8'), 53, { now: () => 0 }).key === 'resolver', '公共 DNS 也聽 TCP 53，回答的是同一個 DNS');
+  const s178 = lv('l178');
+  ok(!s178.devices.dns.services.some((x) => x.proto === 'tcp' && +x.port === 53) && has(run(s178, 'pc-1', 'dig +tcp intranet.corp.local'), /\(TCP\)$/, /\t192\.168\.1\.80$/) && !transact(s178, 'pc-1', { proto: 'tcp', dst: parseIp('192.168.1.80'), dport: 53 }).ok, '關卡只寫了 UDP 53 的 BIND 一樣聽 TCP 53；沒有 DNS 的主機沒有');
+  const s4 = lv('l04');
+  ok(has(run(s4, 'pc-1', 'dig +tcp www.example.com'), ';; SERVER: 192.168.50.1#53(192.168.50.1) (TCP)', /\t93\.184\.216\.34$/), '家用路由器的 dnsmasq 也聽 TCP 53，再用 TCP 問上游');
+  const s133 = lv('l133'), bad = 'login.micr0soft-verify.example', ip = (o) => (recs(o, 'A')[0] || '').split('\t').pop();
+  const u = ip(run(s133, 'pc1', `dig ${bad}`)), t = ip(run(s133, 'pc1', `dig +tcp ${bad}`));
+  ok(u === '208.91.112.55' && u === t && !(s133.dyn.dnsSrv || {})['ip:8.8.8.8'], 'FortiGate 的 DNS 過濾對 TCP 53 的查詢一樣有效（換過的位址不算公共 DNS 的快取）');
+  // ── +norecurse：公共 DNS ──
+  ok(digArgs(['+norecurse', 'a.com'], () => null).lookups[0].recurse === false && digArgs(['+nordflag', 'a.com'], () => null).lookups[0].recurse === false && digArgs(['+norec', '+rec', 'a.com'], () => null).lookups[0].recurse, '+norecurse（+nordflag）認得，可以縮寫');
+  const q = (o) => run(s20, 'hq-pc', `dig +norecurse ${o}`), g = q('@8.8.8.8 mx.partner.com'), cf = q('@1.1.1.1 mx.partner.com'), hn = q('@168.95.1.1 mx.partner.com');
+  ok(status(g) === 'SERVFAIL' && flags(g) === 'qr ra' && !has(g, /EDE/), 'Google：快取裡沒有是 SERVFAIL，旗標沒有 rd');
+  ok(status(cf) === 'SERVFAIL' && has(cf, '; EDE: 0 (Other): (no local cache to fulfill non recursive (RD=0) request)', ';; MSG SIZE  rcvd: 103'), 'Cloudflare：SERVFAIL 加上 EDE 0 的說明（算進大小）');
+  ok(status(hn) === 'NOERROR' && flags(hn) === 'qr ra' && recs(hn, 'NS').length === 13 && recs(hn, 'NS')[0] === 'com.\t\t\t86400\tIN\tNS\ta.gtld-servers.net.' && has(hn, /^ {2}↳ .*最接近的委派/), 'HiNet：最接近的委派（com 的 13 台 NS，TTL 最多一天），狀態是 NOERROR');
+  ok(status(q('@8.8.8.8 www.example.com')) === 'NOERROR' && recs(q('@8.8.8.8 www.example.com'), 'A').length === 1, '一直有人在查的名稱：快取裡就有');
+  // 請它遞迴查過一次之後有答案，TTL 照過的時間減少，到期就沒有了
+  const nx = run(s20, 'hq-pc', 'dig @8.8.8.8 mx.partner.com');
+  advance(s20, 100);
+  const c1 = q('@8.8.8.8 mx.partner.com'), ttlOf = (o) => +(/\t(\d+)\tIN\tSOA/.exec(o.join('\n')) || [])[1];
+  ok(status(nx) === 'NXDOMAIN' && status(c1) === 'NXDOMAIN' && ttlOf(nx) - ttlOf(c1) === 100 && status(q('@1.1.1.1 mx.partner.com')) === 'SERVFAIL', '查過一次就進了那一台的快取（別台沒有），TTL 是還剩幾秒');
+  advance(s20, 900);
+  ok(status(q('@8.8.8.8 mx.partner.com')) === 'SERVFAIL', 'TTL 到了，快取裡就沒有了');
+  // ── BIND ──
+  const d = (o) => run(s178, 'pc-1', `dig +norecurse ${o}`), own = d('intranet.corp.local'), ref = d('www.example.com');
+  ok(flags(own) === 'qr aa ra' && recs(own, 'NS').join() === 'corp.local.\t\t3600\tIN\tNS\tns1.corp.local.' && !recs(run(s178, 'pc-1', 'dig intranet.corp.local'), 'NS').length, 'BIND 自己的區域照樣回答，AUTHORITY 多了區域的 NS（請它遞迴的時候沒有）');
+  ok(status(d('nosuch.corp.local')) === 'NXDOMAIN' && recs(d('nosuch.corp.local'), 'SOA').length === 1 && !recs(d('nosuch.corp.local'), 'NS').length, '自己的區域裡沒有的名稱：NXDOMAIN 與 SOA，沒有 NS');
+  ok(status(ref) === 'NOERROR' && flags(ref) === 'qr ra' && recs(ref, 'NS').length === 13 && recs(ref, 'NS')[0] === '.\t\t\t518400\tIN\tNS\ta.root-servers.net.', '有轉送的 BIND，快取裡沒有：不轉送，回根的 NS');
+  run(s178, 'pc-1', 'dig www.example.com');
+  const hit = d('www.example.com');
+  ok(recs(hit, 'A').length === 1 && recs(hit, 'NS').length === 13 && !recs(d('www.example.com mx'), 'MX').length, '查過一次之後回快取裡的答案；別的類型還是沒有');
+  const s211 = lv('l211'), ns2 = run(s211, 'adm', 'dig +norecurse @192.168.20.53 www.corp.example');
+  ok(flags(ns2) === 'qr aa' && recs(ns2, 'NS').length === 2 && !has(ns2, /recursion requested/) && status(run(s211, 'adm', 'dig +norecurse @192.168.20.53 www.example.com')) === 'REFUSED', '只做權威的 BIND：沒有 ra 也不警告（沒有請它遞迴），區域外的照樣 REFUSED');
+  // ── dnsmasq：照樣轉給上游 ──
+  const pm = run(s4, 'pc-1', 'dig +norecurse nope.partner.com');
+  run(s4, 'pc-1', 'dig nope.partner.com');
+  ok(recs(pm, 'NS').length === 13 && has(pm, /照原樣轉給上游/) && status(run(s4, 'pc-1', 'dig +norecurse nope.partner.com')) === 'NXDOMAIN', '家用路由器的 dnsmasq 把不遞迴的查詢轉給上游：上游回什麼就是什麼');
+  // ── 線路上的旗標、委派的資料 ──
+  const wire = (o) => dnsPayload({ sport: 40000, dport: 53, dns: { name: 'a.com', qtype: 'A', ans: [], ns: [], rcode: 0, aa: false, ra: true, ...o } })[2];
+  ok(wire({}) === 1 && wire({ rd: false }) === 0 && (dnsPayload({ sport: 53, dport: 40000, reply: true, dns: { name: 'a.com', qtype: 'A', ans: [], ns: [], rcode: 0, ra: true, rd: false } })[2] & 1) === 0, '抓到的封包：查詢與回應的 RD 都是 0');
+  ok(cutOf('mx.partner.com') === 'com' && cutOf('www.example.com') === 'example.com' && cutOf('x.corp.example') === '' && nsRecs('', 60).length === 13 && Object.values(TREE).every((z) => z.ns.length && z.ns.every((n) => parseIp(n.ip) != null)), '委派的資料：每一個區域都有 NS 與位址，找得到最接近的區域');
+}
+
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

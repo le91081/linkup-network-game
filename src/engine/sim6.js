@@ -17,6 +17,7 @@ import { l2Explore, learnPath } from './sim.js';
 import { onHop } from './wire.js';
 import { solicited, ndResolve, ndFail, ndConfirm, dataFrame6, len6, fragments6, fragCount6, piece6 } from './ndp.js';
 import { ip6Mtu, mssClamp6Of } from './mtu.js';
+import { hasPort } from './procs.js';
 import { portSpecHit, portSpecText } from './aclport.js';
 import { computeOspf6 } from './ospf.js';
 
@@ -469,15 +470,15 @@ function deliver6(state, dev, pkt, inIf, quiet) {
   if (pkt.reply || pkt.proto === 'icmp') return '';
   const h = inetHost6(dev, pkt.dst);
   if (h) {
-    if ((h.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return '';
+    if (hasPort(h.services, pkt.proto, pkt.dport)) return '';
     // 公開的 FTP 伺服器：EPSV 暫時開的埠
     if (h.ftp && pkt.proto === 'tcp' && (((state.dyn || {}).listen || {})[dev.id] || []).some((x) => x.port === pkt.dport && (state.clock || 0) < x.until)) return '';
     return `${h.name} 沒有在 ${pkt.proto.toUpperCase()}/${pkt.dport} 提供服務（連線被拒絕）`;
   }
   if (pkt.proto === 'udp' && pkt.dport === 547 && dev.ifaces.some((i) => i.dhcp6)) return '';
-  if (pkt.proto === 'udp' && pkt.dport === 53 && (dev.dnsZone || dev.dnsRecords || dev.dnsProxy)) return ''; // DNS 伺服器也用 IPv6 回答
+  if ((pkt.proto === 'udp' || pkt.proto === 'tcp') && pkt.dport === 53 && (dev.dnsZone || dev.dnsRecords || dev.dnsProxy)) return ''; // DNS 伺服器也用 IPv6 回答
   if (pkt.proto === 'tcp' && pkt.dport === 5201 && dev.kind === 'host') return '';
-  if ((dev.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return '';
+  if (hasPort(dev.services, pkt.proto, pkt.dport)) return '';
   if (pkt.proto === 'tcp' && dev.mgmt && (pkt.dport === 22 || pkt.dport === 23)) return mgmt6(dev, inIf, pkt, quiet);
   // FTP 的資料連線（EPSV 開的埠、EPRT 叫伺服器連回來的埠）：這個埠是暫時開的
   if (pkt.proto === 'tcp' && (((state.dyn || {}).listen || {})[dev.id] || []).some((x) => x.port === pkt.dport && (state.clock || 0) < x.until)) return '';

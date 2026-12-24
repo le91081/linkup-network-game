@@ -9,7 +9,7 @@ import { CATALOG } from '../model.js';
 import { IPSEC_OVERHEAD, MTU_DEF, WIFI_MTU, icmpTypeMatch, ipMtu, isNexus, l2Mtu, mssClampOf, rxMtu } from '../mtu.js';
 import { portSpecHit } from '../aclport.js';
 import { agentOn } from '../snmp.js';
-import { daemonsOf } from '../procs.js';
+import { daemonsOf, hasPort } from '../procs.js';
 import { rpcDaemonAt } from '../oncrpc.js';
 import { bgpAccepts } from '../bgp.js';
 import { cloudOwns, cloudStep } from '../cloud.js';
@@ -470,7 +470,7 @@ export function deliver(dev, inIf, pkt, state) {
   if (dev.kind === 'internet') {
     const h = dev.inet.hosts.find((x) => parseIp(x.ip) === pkt.dst);
     if (pkt.proto === 'icmp') return ok;
-    if (h && h.services.some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return ok;
+    if (h && hasPort(h.services, pkt.proto, pkt.dport)) return ok;
     // 公開的 FTP 伺服器（engine/pubftp.js）：被動模式的資料連線連的是它暫時開的埠
     if (h && h.ftp && pkt.proto === 'tcp' && state && listening(state, dev, pkt.dport)) return ok;
     return refuse(`${h ? h.name : fmtIp(pkt.dst)} 沒有在 ${PROTO}/${pkt.dport} 提供服務`);
@@ -489,9 +489,9 @@ export function deliver(dev, inIf, pkt, state) {
     if (dev.kind !== 'firewall' && owner && owner.ping === false && inIf === owner) return no(`${dev.name} 的 ${owner.label} 介面不回應來自外部的 ping（安全性預設值）`);
     return ok;
   }
+  if (pkt.dport === 53 && dev.dnsProxy && !fromWan) return ok; // dnsmasq：UDP 與 TCP 53 都聽
   if (pkt.proto === 'tcp' && pkt.dport === 49 && dev.tacacsServer) return ok; // TACACS+
   if (pkt.proto === 'udp') {
-    if (pkt.dport === 53 && dev.dnsProxy && !fromWan) return ok;
     if (pkt.dport === 67 && dev.dhcpScopes) return ok;
     if ((pkt.dport === 1812 || pkt.dport === 1813) && dev.radiusServer) return ok;
     if ((pkt.dport === 500 || pkt.dport === 4500) && dev.vpns && (dev.vpns.length || dev.ifaces.some((x) => isTun(x) && x.tun && x.tun.prot))) return ok;
@@ -537,7 +537,7 @@ export function deliver(dev, inIf, pkt, state) {
   if ((pkt.proto === 'tcp' || pkt.proto === 'udp') && dev.kind === 'host' && rpcDaemonAt(dev, pkt.proto, pkt.dport)) return ok;
   if (dev.docker) { const dk = dockerDeliver(dev, pkt); if (dk) return dk.ok ? ok : dk.reset ? { ...no(dk.reason), reset: true } : refuse(dk.reason); }
   if (pkt.proto === 'tcp' && pkt.dport === 5201 && dev.kind === 'host') return ok; // 每台主機都當作有跑 iperf3 -s，可以拿來測速
-  if ((dev.services || []).some((s) => s.proto === pkt.proto && s.port === pkt.dport)) return ok;
+  if (hasPort(dev.services, pkt.proto, pkt.dport)) return ok;
   // 家用路由器 / 光纖數據機：從網際網路連進來、又沒有對應的連接埠轉發，到這裡就被擋下
   if (fromWan && dev.kind === 'homerouter') return no(`${dev.name} 沒有 ${PROTO} ${pkt.dport} 的連接埠轉發：從網際網路連進來的連線到了它這裡就被擋下${dev.ont ? '，轉不到後面的路由器（兩層 NAT：後面那台設的連接埠轉發根本收不到）' : ''}`);
   // closed：到了目的地，那個埠沒有程式在聽 —— TCP 是對方回 RST，UDP 是對方回 ICMP Port Unreachable（traceroute 靠它知道到了）。防火牆對自己的位址默默丟掉
@@ -1016,7 +1016,7 @@ export function forward(state, ctx, startId, pkt) {
         if (efr.drop) { T('fw_forward_handler', `emailfilter block, policy-${v.rule}`); ctx.l7 = true; return drop(efr.drop); }
         if (efr.tag) ctx.mailTag = { ...efr.tag, dev: dev.id };
         const pol = dev.policies[v.rule - 1];
-        if (pol && pol.utm && pol.dnsf && pkt.proto === 'udp' && pkt.dport === 53 && !pkt.reply) ctx.dnsf = { dev: dev.id, rule: v.rule };
+        if (pol && pol.utm && pol.dnsf && (pkt.proto === 'udp' || pkt.proto === 'tcp') && pkt.dport === 53 && !pkt.reply) ctx.dnsf = { dev: dev.id, rule: v.rule };
         // 要過安全檢查引擎的連線：傳輸速率受這台 FortiGate 的 Threat Protection 規格限制（Active-Active 分給兩台）
         if (utmHeavy(pol) && !pkt.reply && !(ctx.utm || []).some((u) => u.dev === dev.id)) (ctx.utm ||= []).push({ dev: dev.id, rule: v.rule });
       }

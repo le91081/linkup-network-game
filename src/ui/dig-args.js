@@ -39,11 +39,11 @@ const reverseOf = (v) => (v.includes(':') ? null : parseIp(v) != null ? ptrName(
 /**
  * 讀參數。addServer(文字) 回傳 { ip, named } 或 null（查不到那台伺服器：已經印了錯誤，整個指令結束）。回傳
  * { lookups, short, cmd, greeting, warn, port } 或 { err: [行…] }、{ version }、{ help }、{ abort }。
- * lookups 的每一筆：{ name, type, cls, servers, question, answer, authority, additional, comments, stats, dnssec, cd }
+ * lookups 的每一筆：{ name, type, cls, servers, question, answer, authority, additional, comments, stats, dnssec, cd, tcp, recurse }
  */
 export function digArgs(args, addServer) {
   const g = { lookups: [], short: false, cmd: true, greeting: [], warn: [], port: 53 };
-  const def = { name: '', type: 'A', typeSet: false, cls: 'IN', clsSet: false, servers: [], question: true, answer: true, authority: true, additional: true, comments: true, stats: true, dnssec: false, cd: false };
+  const def = { name: '', type: 'A', typeSet: false, cls: 'IN', clsSet: false, servers: [], question: true, answer: true, authority: true, additional: true, comments: true, stats: true, dnssec: false, cd: false, tcp: false, recurse: true };
   let cur = def, open = true, first = true, found = 0, plusQuestion = false, plusComments = false;
   const add = (name, over = {}) => {
     cur = { ...def, servers: [...def.servers], ...over, name: name === '.' ? name : name.replace(/\.$/, '') };
@@ -69,6 +69,8 @@ export function digArgs(args, addServer) {
     } else if (name === 'cmd') g.cmd = on;
     else if (['question', 'answer', 'authority', 'additional', 'comments', 'stats', 'dnssec'].includes(name)) cur[name] = on;
     else if (name === 'cdflag') cur.cd = on;
+    else if (name === 'tcp' || name === 'vc') cur.tcp = on;
+    else if (name === 'recurse' || name === 'rdflag') cur.recurse = on;
     if (cur === def && name === 'question') plusQuestion = on;
     if (cur === def && name === 'comments') plusComments = on;
     return true;

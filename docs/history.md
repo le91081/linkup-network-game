@@ -293,4 +293,5 @@
 
 做第 68 階段時查到、會影響關卡或常用指令的差異，你決定兩項都做（2026-12-24）。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
 
+- (o2) dig 的 +tcp、+norecurse（2026-12-24）：原本兩個都照一般的查詢印。照 dighost.c（tcp_connected）、BIND 9.18.28 的 query.c、dnsmasq 2.80 / 2.89 的 rfc1035.c 與實際問到的公共 DNS 做：`+tcp`（`+vc`）真的用 TCP 53 問，統計那一行是 `(TCP)`，連不上是 `;; Connection to 位址#53(名稱) for … failed: connection refused / timed out.`，不印標頭；DNS 伺服器（BIND、dnsmasq、公共 DNS）一律同時聽 UDP 與 TCP 53（關卡只寫 UDP 的也算，nmap 掃得到），FortiGate 的 DNS 過濾對兩種都有效。`+norecurse`（`+nordflag`）的旗標沒有 rd，伺服器只回自己的區域（AUTHORITY 多附上 NS）與快取裡有的（新的 engine/dnsrd.js：每一台公共 DNS、有轉送的 BIND 各記自己查過的，TTL 是還剩幾秒）；沒有的話 Google 回 SERVFAIL、Cloudflare 回 SERVFAIL 加上 `EDE: 0 (Other): (no local cache to fulfill non recursive (RD=0) request)`、HiNet 回最接近的委派、BIND 回根的 NS、dnsmasq 照樣轉給上游。委派的資料在新的 engine/dnstree.js（2026-12-24 從根一層一層問到的）。抓到的封包裡 RD 也是 0。單元測試多 21 項
 - (o1) IOS 的 show ip arp 與 VRF（2026-12-24）：原本把 VRF 裡的位址也一起列出來。改成沒寫 vrf 只有全域路由表的介面，VRF 的要寫 `show ip arp vrf <名稱>`（別的 VRF 還有的話說明會提醒），也認得 `show ip arp <位址>`；`show arp` 一樣。交換器的管理埠在 Mgmt-vrf 裡，不會再出現在 `show ip arp`

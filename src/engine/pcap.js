@@ -163,9 +163,10 @@ const lc = (n) => String(n || '').toLowerCase().replace(/\.$/, '');
 export function dnsPayload(f) {
   const q = f.dns, name = q ? q.name : f.qname || 'unknown.example', qtype = DNS_TYPE[q ? q.qtype : 'A'] ?? 1;
   const id = ((f.sport ^ f.dport) * 97) & 0xffff, qn = dnsName(name);
-  if (!f.reply) return [...u16(id), 0x01, 0x00, ...u16(1), 0, 0, 0, 0, 0, 0, ...qn, ...u16(qtype), 0, 1];
+  const rd0 = q && q.rd === false ? 0 : 1; // 不請伺服器遞迴的查詢（dig +norecurse）：查詢與回應都沒有 RD
+  if (!f.reply) return [...u16(id), rd0, 0x00, ...u16(1), 0, 0, 0, 0, 0, 0, ...qn, ...u16(qtype), 0, 1];
   const ans = (q && q.ans) || [], ns = (q && q.ns) || [];
-  const fl = 0x8100 | (q && q.ra === false ? 0 : 0x0080) | (q && q.aa ? 0x0400 : 0) | ((q && q.rcode) || 0);
+  const fl = 0x8000 | (rd0 << 8) | (q && q.ra === false ? 0 : 0x0080) | (q && q.aa ? 0x0400 : 0) | ((q && q.rcode) || 0);
   const out = [...u16(id), ...u16(fl), ...u16(1), ...u16(ans.length), ...u16(ns.length), 0, 0, ...qn, ...u16(qtype), 0, 1];
   const nm = (n) => (lc(n) === lc(name) ? [0xc0, 0x0c] : dnsName(n));
   for (const r of [...ans, ...ns]) {
