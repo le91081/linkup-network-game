@@ -35,6 +35,7 @@ function columns(cells) {
   for (const [t, at] of cells) { if (at) { s += indent(col, at); col = Math.max(at, col + 1); } s += t; col += String(t).length; }
   return s;
 }
+const LONG = new Set(['DS', 'RRSIG', 'NSEC', 'NSEC3']);
 export const rrLine = (name, ttl, type, data) => columns([[fq(name), 0], [ttl, 24], ['IN', 32], [type, 40], [data, 48]]);
 /** QUESTION SECTION 的那一行（前面的分號不算在欄位裡） */
 const questionLine = (name, type) => ';' + columns([[fq(name), 0], ['IN', 32], [type, 40]]);
@@ -67,7 +68,8 @@ export function printMessage(print, L, m) {
   };
   section(L.question, 'QUESTION', [[questionLine(m.name, m.type), 'pre']]);
   section(L.answer, 'ANSWER', m.rows.map((x) => [rrLine(x.name, x.ttl, x.type, x.data), x.cls]));
-  section(L.authority, 'AUTHORITY', m.ns.map((x) => [rrLine(x.name, x.ttl, x.type, rdText(x)), 'pre']));
+  // 簽章那幾種很長：在面板裡折行（真的終端機也會折），其他的照欄位排好不折
+  section(L.authority, 'AUTHORITY', m.ns.map((x) => [rrLine(x.name, x.ttl, x.type, rdText(x)), LONG.has(x.type) ? '' : 'pre']));
   section(L.additional, 'ADDITIONAL', (m.ar || []).map((x) => [rrLine(x.name, x.ttl, x.type, rdText(x)), 'pre']));
 }
 /** ;; WHEN:（strftime 的 %a %b %d %H:%M:%S %Z %Y：日期是兩位數，Jan 05） */
