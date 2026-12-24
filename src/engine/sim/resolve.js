@@ -55,6 +55,9 @@ function inetHas(sd, name) {
 }
 /** 別名（CNAME）那幾筆：線路上的 ANSWER 用 */
 const cnames = (chain, final, ttls) => (chain || []).map((n, k) => ({ type: 'CNAME', name: n, value: chain[k + 1] ?? final, ttl: (ttls && ttls[k]) ?? INET_TTL }));
+/** 名稱不在自己的區域、這台又不替人遞迴：BIND 回 REFUSED，OPT 帶 EDE 18（query.c 的 query_checkcacheaccess） */
+const REFUSED = { refused: true, ede: 18, edeText: 'Prohibited' };
+const refusedWhy = (sd, name) => { const z = zonesOf(sd); return `${sd.name} 拒絕查詢 ${name} (REFUSED)：${z.length ? `它只回答自己的區域（${z.join('、')}）` : '它沒有任何區域的資料'}，沒有開轉送 (forwarder)，不替人查別的名稱`; };
 /** 這台會不會替用戶端遞迴（回答的 ra）：公共 DNS、家用路由器的 dnsmasq 會，BIND 開了轉送才會 */
 const raOf = (sd) => sd.kind === 'internet' || !isDnsServer(sd) || !!sd.dnsForward;
 
@@ -126,8 +129,8 @@ function dnsAnswer(state, q, r, six) {
     q.ans.push({ type: six ? 'AAAA' : 'A', name: seq[seq.length - 1], value: six ? fmtIp6(r.ip6) : fmtIp(r.ip), ttl });
     q.aa = !!r.auth;
   } else if (!r.ok) {
-    q.rcode = r.servfail ? 2 : r.nodata ? 0 : /NXDOMAIN|找不到/.test(r.reason || '') ? 3 : 2;
-    if (q.rcode !== 2) negAuth(q, r);
+    q.rcode = r.servfail ? 2 : r.refused ? 5 : r.nodata ? 0 : /NXDOMAIN|找不到/.test(r.reason || '') ? 3 : 2;
+    if (q.rcode === 0 || q.rcode === 3) negAuth(q, r);
   }
   dnsSized(q);
 }
@@ -194,7 +197,9 @@ function resolveName0(state, devId, name, depth = 0, opts = {}) {
     log.push({ dev: devId, kind: 'dns', text: `${name} 的 ${six ? 'AAAA' : 'A'} 在 DNS 快取裡：${show(hit)}（還有 ${Math.ceil(hit.exp - state.clock)} 秒才到期，不會向伺服器查詢）` });
     return { ok: true, ip: hit.ip, ...(six ? { ip6: hit.ip6 } : {}), cached: true, alias: hit.alias, canonical: hit.canonical || name, log, hops };
   }
-  const servers = opts.server != null ? [opts.server] : devDns(dev), servers6 = servers.length ? [] : devDns6(dev);
+  // opts.server 可以是 IPv6 位址（BigInt）
+  const srv6 = typeof opts.server === 'bigint';
+  const servers = opts.server != null ? (srv6 ? [] : [opts.server]) : devDns(dev), servers6 = srv6 ? [opts.server] : servers.length ? [] : devDns6(dev);
   if (!servers.length && !servers6.length) {
     // 沒有 DNS 伺服器可問（systemd-resolved 沒有上游）：getaddrinfo 回 EAI_AGAIN（Temporary failure in name resolution），不是「找不到」
     const up4 = dev.ifaces.some((i) => i.rt.ip != null && i.rt.link && i.rt.src !== 'apipa'), up6 = hasGlobal6(state, dev);
@@ -209,7 +214,7 @@ function resolveName0(state, devId, name, depth = 0, opts = {}) {
   // opts.at：查詢已經送到這台了（nmap 的腳本自己組的 DNS 封包，engine/udpsrv.js 的 dnsLookup），不再走一次用戶端到伺服器的路
   const r = opts.at != null ? { ok: true, log: [], hops: [], responder: opts.at } : v6t ? transact6(state, devId, server, { proto: 'udp', dport: 53 }) : transact(state, devId, { proto: 'udp', dst: server, dport: 53, qname: name });
   log.push(...r.log); hops.push(...r.hops);
-  if (!r.ok) return { ok: false, dead: true, reason: `DNS 查詢失敗：${r.reason}`, failDev: r.failDev, log, hops, ...(refusedBy(r) ? { connRefused: true, serverIp: server } : {}) };
+  if (!r.ok) return { ok: false, dead: true, reason: `DNS 查詢失敗：${r.reason}`, failDev: r.failDev, log, hops, serverIp: server, ...(refusedBy(r) ? { connRefused: true } : {}) };
   const sd = state.devices[r.responder], who = sd.kind === 'internet' ? resolverOf(server) : null;
   edns = ednsOf(sd, server); ra = raOf(sd);
   if (sd.kind === 'internet') neg = resolverNeg(who, name, simMs(state));
@@ -250,12 +255,13 @@ function resolveName0(state, devId, name, depth = 0, opts = {}) {
     // dnsmasq：快取裡有的自己回答（它自己的 OPT），轉送的回答照上游的原樣（OPT、Authority 都是上游的）
     edns = up.cached ? DNSMASQ_EDNS : dnsmasqPass(up.edns); neg = up.neg || null; negAa = false; cn = up.cn || null;
     signed = !!up.signed; // ad 會被 dnsmasq 清掉（forward.c：沒有 --proxy-dnssec）
-    // 上游問不到（不是 NXDOMAIN / 沒有 AAAA 這種真的回答）：代理回給用戶端的是 SERVFAIL
-    if (!up.ok) return { ok: false, reason: up.reason, failDev: up.failDev, log, hops, nodata: up.nodata, ...(upServfail(up) ? { servfail: true } : {}), ...more() };
+    // 上游問不到（不是 NXDOMAIN / 沒有 AAAA 這種真的回答）：代理回給用戶端的是 SERVFAIL；上游回的 REFUSED 照轉（forward.c 的 process_reply）
+    if (!up.ok) return { ok: false, reason: up.reason, failDev: up.failDev, log, hops, nodata: up.nodata, ...(up.refused ? { refused: true, ...(up.ede ? { ede: up.ede, edeText: up.edeText } : {}) } : upServfail(up) ? { servfail: true } : {}), ...more() };
     ip = up.ip; ip6 = up.ip6 ?? null; dnsChain = up.dnsChain || null;
   } else if (isDnsServer(sd)) {
     // 名稱在自己的區域裡：自己就是權威，沒有就是沒有（NXDOMAIN 或 NODATA），不會轉送給上游
     const a = serverAnswer(sd, name, six ? 'AAAA' : 'A'), own = zoneFor(sd, name);
+    if (!own && !sd.dnsForward) { const f = fail(refusedWhy(sd, name), sd.id); return { ...f, serverIp: server, ...REFUSED }; }
     neg = zoneNeg(sd, a.final ?? name); negAa = !!own;
     if (!a.nx) {
       ip = a.ip ?? null; ip6 = a.ip6 ?? null; ttl = a.ttl; auth = true;
@@ -403,9 +409,9 @@ export function dnsSoa(state, devId, zone, opts = {}) {
   const own = isDnsServer(sd) ? zoneFor(sd, name) : null;
   if (!own && (sd.dnsForward || sd.dnsProxy) && depth < 3) {
     const up = dnsSoa(state, sd.id, name, { type: opts.type, depth: depth + 1 });
-    return { ...up, ...(up.dead ? { dead: false, servfail: true } : {}), auth: false, ad: !!up.ad && !sd.dnsProxy, neg: sd.dnsProxy ? up.neg : bindNegCap(up.neg), ...base, log: [...r.log, ...up.log], hops: [...r.hops, ...up.hops], edns: sd.dnsProxy ? dnsmasqPass(up.edns) : base.edns };
+    return { ...up, ...(up.dead || (up.refused && !sd.dnsProxy) ? { dead: false, refused: false, servfail: true } : {}), auth: false, ad: !!up.ad && !sd.dnsProxy, neg: sd.dnsProxy ? up.neg : bindNegCap(up.neg), ...base, log: [...r.log, ...up.log], hops: [...r.hops, ...up.hops], edns: sd.dnsProxy ? dnsmasqPass(up.edns) : base.edns };
   }
-  if (!own) return { ok: false, refused: true, reason: `${sd.name} 不是 ${zone} 的權威伺服器`, ...base };
+  if (!own) return { ok: false, reason: refusedWhy(sd, zone), ...REFUSED, ...base };
   if (secExpired(state, sd)) return { ok: false, servfail: true, reason: `${sd.name} 是次要伺服器，資料已經過了 expire`, ...base };
   if (own !== name) {
     const nodata = !!serverAnswer(sd, name, 'SOA').nodata;
@@ -439,7 +445,7 @@ export function dnsQuery(state, devId, name, type, depth = 0, srv = null, opts =
   try { r = dnsQuery0(state, devId, name, type, depth, srv, opts); } finally { m.done(); }
   m.q.ra = r.ra !== false; m.q.ad = !!r.ad;
   if (r.ok) { m.q.ans = [...(r.cn || []), ...r.records.map((x) => ({ type: x.type || type, name: dnsNorm(String(x.name || name)), value: x.value, ttl: +x.ttl || INET_TTL, ...(x.pref != null ? { pref: x.pref } : {}) }))]; m.q.aa = !!r.auth; }
-  else { m.q.rcode = r.servfail ? 2 : r.nodata ? 0 : 3; if (!r.servfail) negAuth(m.q, r); }
+  else { m.q.rcode = r.servfail ? 2 : r.refused ? 5 : r.nodata ? 0 : 3; if (!r.servfail && !r.refused) negAuth(m.q, r); }
   dnsSized(m.q);
   r.q = m.q;
   return r;
@@ -466,7 +472,7 @@ function dnsQuery0(state, devId, name, type, depth, srv, opts) {
   const dev = state.devices[devId];
   const servers = srv != null ? [srv] : devDns(dev);
   if (!servers.length) return { ok: false, dead: true, noServer: true, reason: `${dev.name} 沒有設定 DNS 伺服器`, log: [], hops: [] };
-  const server = servers[0], r = transact(state, devId, { proto: 'udp', dst: server, dport: 53 });
+  const server = servers[0], r = typeof server === 'bigint' ? transact6(state, devId, server, { proto: 'udp', dport: 53 }) : transact(state, devId, { proto: 'udp', dst: server, dport: 53 });
   if (!r.ok) return { ok: false, dead: true, reason: `DNS 查詢失敗：${r.reason}`, log: r.log, hops: r.hops, serverIp: server, ...(refusedBy(r) ? { connRefused: true } : {}) };
   const sd = state.devices[r.responder], ra = raOf(sd), own = isDnsServer(sd) ? zoneFor(sd, name) : null;
   let edns = ednsOf(sd, server), neg = null, negAa = false, signed = false, ad = false, a = { nx: true };
@@ -492,6 +498,7 @@ function dnsQuery0(state, devId, name, type, depth, srv, opts) {
   } else if (isSecondary(sd) && secExpired(state, sd)) return servfail(`${sd.name} 回 SERVFAIL：它是次要伺服器，超過 expire 都沒有從主要伺服器轉送成功，資料不再有效`);
   else if (isDnsServer(sd)) {
     a = serverAnswer(sd, name, type);
+    if (!own && !sd.dnsForward && !sd.dnsProxy) { const reason = refusedWhy(sd, name); r.log.push({ dev: sd.id, kind: 'drop', text: reason }); return { ok: false, reason, ...base(), ...REFUSED }; }
     if (a.nx) { neg = zoneNeg(sd, a.final ?? name); negAa = !!own; } else a.auth = true;
   }
   // BIND 有遞迴（設了轉送）的時候私有位址、CGNAT、文件用位址的反查由它內建的空區域回答（aa），不轉送（server.c 的 empty_zones）
@@ -506,7 +513,8 @@ function dnsQuery0(state, devId, name, type, depth, srv, opts) {
     signed = !!up.signed; ad = signed && !sd.dnsProxy && !opts.cd; // dnsmasq 把 ad 清掉；BIND 自己驗證
     cn = up.cn || [];
     if (up.ok) a = { records: up.records };
-    else if (up.dead || up.servfail) return servfail(`${sd.name} 回 SERVFAIL：${up.reason}`);
+    else if (up.refused && sd.dnsProxy) return { ok: false, reason: up.reason, ...base(), ...REFUSED };
+    else if (up.dead || up.servfail || up.refused) return servfail(`${sd.name} 回 SERVFAIL：${up.reason}`);
     else { a.nodata = !!up.nodata; neg = sd.dnsProxy ? up.neg || null : bindNegCap(up.neg); }
   }
   const more = { ...base(), ...(cn.length ? { cn } : {}), ...(a.nx && neg ? { neg } : {}), ...(a.nx && (neg || negAa) ? { negAa } : {}) };
@@ -518,10 +526,10 @@ function dnsQuery0(state, devId, name, type, depth, srv, opts) {
 /** 上游的失敗是不是「問不到」（轉送 / 代理的伺服器這時回 SERVFAIL），而不是 NXDOMAIN 或沒有 AAAA 這種真的回答 */
 const upServfail = (up) => !up.nodata && !/NXDOMAIN|沒有 IPv6 位址/.test(up.reason || '');
 /**
- * getaddrinfo 會不會回 EAI_AGAIN（Temporary failure in name resolution）：沒有 DNS 伺服器、DNS 伺服器問不到或拒絕、回了 SERVFAIL。
+ * getaddrinfo 會不會回 EAI_AGAIN（Temporary failure in name resolution）：沒有 DNS 伺服器、DNS 伺服器問不到、回了 SERVFAIL 或 REFUSED。
  * 其他的失敗（NXDOMAIN）是 EAI_NONAME（Name or service not known）
  */
-export const eaiAgain = (r) => !!r && !r.ok && !r.nodata && (!!r.dead || !!r.noServer || !!r.servfail || !!r.connRefused || /逾時|沒有回應|連不到|失敗/.test(r.reason || ''));
+export const eaiAgain = (r) => !!r && !r.ok && !r.nodata && (!!r.dead || !!r.noServer || !!r.servfail || !!r.refused || !!r.connRefused || /逾時|沒有回應|連不到|失敗/.test(r.reason || ''));
 export const hasGlobal6 = (state, dev) => !!state.v6 && dev.ifaces.some((i) => i.rt.v6 && i.rt.v6.addrs.some((a) => !a.rogue));
 
 /**
@@ -545,7 +553,7 @@ export function resolveAll(state, devId, name, fam = 0) {
   const addrs = has6 ? [...a6, ...a4] : [...a4, ...a6];
   if (addrs.length) return { ok: true, addrs, has6, log, hops };
   const why = fam === 6 ? r6 : r4 || r6;
-  return { ok: false, reason: why ? why.reason : '找不到 ' + name, noServer: !!(why && why.noServer), servfail: !!(why && why.servfail), nodata: !!(why && why.nodata), dead: !!dead || (fam === 6 && !!r6 && /^DNS 查詢失敗/.test(r6.reason || '')), connRefused: !!(why && why.connRefused), failDev: why && why.failDev, log, hops };
+  return { ok: false, reason: why ? why.reason : '找不到 ' + name, noServer: !!(why && why.noServer), servfail: !!(why && why.servfail), refused: !!(why && why.refused), nodata: !!(why && why.nodata), dead: !!dead || (fam === 6 && !!r6 && /^DNS 查詢失敗/.test(r6.reason || '')), connRefused: !!(why && why.connRefused), failDev: why && why.failDev, log, hops };
 }
 
 /**

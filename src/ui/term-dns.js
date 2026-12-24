@@ -2,8 +2,8 @@
 // 它們自己就是 DNS 用戶端，直接問 /etc/resolv.conf 裡的伺服器，不看、也不寫本機（systemd-resolved）的快取；ping、curl 這些才會用快取。
 // dig 印的都是線路上的回答（engine/sim/resolve.js 標的 q：ans、ns、rcode、aa、ra、ad），不管是問 resolv.conf 的伺服器還是 @指定的
 import { fmtIp, parseIp } from '../engine/ip.js';
-import { fmtIp6 } from '../engine/ip6.js';
-import { resolveName, dnsQuery, dnsSoa, dnsAxfr, dnsXferTick, recompute } from '../engine/sim.js';
+import { fmtIp6, parseIp6 } from '../engine/ip6.js';
+import { resolveName, eaiAgain, dnsQuery, dnsSoa, dnsAxfr, dnsXferTick, recompute } from '../engine/sim.js';
 import { isDnsServer, isSecondary, zoneOrigin, zoneSerial, sigOf, secExpired, ptrName, SIG_LIFE } from '../engine/dns.js';
 import { plainStamp } from '../engine/ops.js';
 import { BIND_EDNS } from '../engine/dnsneg.js';
@@ -68,17 +68,11 @@ function dig(app, dev, c, args, line, print) {
   if (!['a', 'aaaa', 'mx', 'ptr', 'soa', 'axfr', 'dnskey'].includes(type) || (type === 'ptr' && !/\.in-addr\.arpa$/i.test(name))) { print(ONLY, 'warn'); return true; }
   let server = null;
   if (at) {
-    const v = at.slice(1);
-    if (v === 'localhost' || v === '127.0.0.1') server = dev.ifaces.map((i) => i.rt && i.rt.ip).find((x) => x != null);
-    else server = parseIp(v);
-    if (server == null) {
-      const r = resolveName(st, dev.id, v, 0, { nocache: true });
-      if (!r.ok) { print(`dig: couldn't get address for '${v}': not found`, 'bad'); hint(r.reason); return true; }
-      server = r.ip;
-    }
+    server = serverArg(st, dev, 'dig', at.slice(1), print, hint);
+    if (server == null) return true;
   }
   const cd = flags.includes('+cd'), dnssec = flags.includes('+dnssec') || c === 'delv', short = flags.includes('+short'), T = type.toUpperCase();
-  const srvOf = (r) => (server != null ? fmtIp(server) : r.serverIp != null ? ipTxt(r.serverIp) : dev.ifaces.flatMap((i) => (i.rt && i.rt.dns) || []).map(ipTxt)[0] || '');
+  const srvOf = (r) => (server != null ? ipTxt(server) : r.serverIp != null ? ipTxt(r.serverIp) : dev.ifaces.flatMap((i) => (i.rt && i.rt.dns) || []).map(ipTxt)[0] || '');
   const head = () => { if (short) return; print(''); print(`; <<>> DiG 9.18.28-0ubuntu0.24.04.1-Ubuntu <<>> ${args.join(' ')}`, 'dim'); print(';; global options: +cmd', 'dim'); };
   const trace = (r) => app.showTrace(`${dev.name}> ${line}`, r.log || [], r.hops || [], r);
   if (type === 'axfr') return axfr(st, dev, name, server, head, trace, print);
@@ -181,30 +175,56 @@ function delv(st, dev, name, r, print) {
 }
 
 // ── nslookup 與 host ──
+/**
+ * 指定要問的伺服器（dig 的 @、nslookup 與 host 的第二個參數）：IP 或名稱。名稱走系統的解析（getaddrinfo）；
+ * 查不到印 bind9_getaddresses 的錯誤（EAI_NONAME 是 not found，其他是 failure）、回傳 null
+ */
+function serverArg(st, dev, prog, v, print, hint) {
+  if (v === 'localhost' || v === '127.0.0.1') return dev.ifaces.map((i) => i.rt && i.rt.ip).find((x) => x != null) ?? parseIp('127.0.0.1');
+  const lit = parseIp(v) ?? parseIp6(v);
+  if (lit != null) return lit;
+  const r = resolveName(st, dev.id, v, 0, { nocache: true });
+  if (r.ok) return r.ip;
+  print(`${prog}: couldn't get address for '${v}': ${eaiAgain(r) ? 'failure' : 'not found'}`, 'bad');
+  hint(prog !== 'dig' && TYPES.includes(v.toLowerCase()) ? `最後面的「${v}」是要問的伺服器，不是類型：類型寫在前面，${prog === 'host' ? `host -t ${v} <名稱>` : `nslookup -type=${v} <名稱>`}` : r.reason);
+  return null;
+}
+
 /** 兩個指令共用的查詢：type 是 A / AAAA / MX / PTR；qname 是真的拿去問的名稱（反查是 in-addr.arpa） */
-function lookup(st, dev, target, type) {
-  if (type === 'A' || type === 'AAAA') { const r = resolveName(st, dev.id, target, 0, { nocache: true, ...(type === 'AAAA' ? { type } : {}) }); return { r, qname: target, q: r.wire || { ans: r.ok ? [{ type, name: target, value: ipTxt(type === 'AAAA' ? r.ip6 : r.ip) }] : [], ns: [] } }; }
-  const qname = type === 'PTR' ? ptrName(parseIp(target)) : target, r = dnsQuery(st, dev.id, qname, type);
+function lookup(st, dev, target, type, server = null) {
+  if (type === 'A' || type === 'AAAA') { const r = resolveName(st, dev.id, target, 0, { nocache: true, ...(type === 'AAAA' ? { type } : {}), ...(server != null ? { server } : {}) }); return { r, qname: target, q: r.wire || { ans: r.ok ? [{ type, name: target, value: ipTxt(type === 'AAAA' ? r.ip6 : r.ip) }] : [], ns: [] } }; }
+  const qname = type === 'PTR' ? ptrName(parseIp(target)) : target, r = dnsQuery(st, dev.id, qname, type, 0, server);
   return { r, qname, q: r.q || { ans: [], ns: [] } };
 }
 const badType = (type, target) => !['A', 'AAAA', 'MX', 'PTR'].includes(type) || (type === 'PTR' && parseIp(target) == null);
 /** 走過 CNAME 之後的名稱：nslookup 與 host 接下來問 AAAA（與 MX）用的是它 */
 const chased = (q, name) => { const c = (q.ans || []).filter((x) => x.type === 'CNAME').at(-1); return c ? c.value : name; };
 
+const NO_RA = 'recursion not available：這台 DNS 伺服器只回答自己的區域，不替人去問別的名稱（遞迴）。它自己的名稱照樣查得到，不是錯誤';
+
 function nslookup(app, dev, args, line, print) {
   const st = app.state, hint = (t) => print('  ↳ ' + t, 'hint');
-  const tm = (args.find((a) => /^-(type|q|query|querytype)=/i.test(a)) || '').split('=')[1], target = args.find((a) => !a.startsWith('-')) || '';
+  const tm = (args.find((a) => /^-(type|q|query|querytype)=/i.test(a)) || '').split('=')[1], [target = '', named, more] = args.filter((a) => !a.startsWith('-'));
   // 沒有指定類型：A 之後再問 AAAA（nslookup.c 的 default_lookups）
   const dflt = !tm, type = (tm || '').toUpperCase() || (parseIp(target) != null ? 'PTR' : 'A');
-  if (!target) { print('用法：nslookup <網域>、nslookup -type=mx <網域>、nslookup <IP>', 'warn'); return true; }
+  if (!target) { print('用法：nslookup <網域> [<伺服器>]、nslookup -type=mx <網域>、nslookup <IP>', 'warn'); return true; }
+  if (more != null) {
+    for (const l of ['Usage:', '   nslookup [-opt ...]             # interactive mode using default server', "   nslookup [-opt ...] - server    # interactive mode using 'server'", "   nslookup [-opt ...] host        # just look up 'host' using default server", "   nslookup [-opt ...] host server # just look up 'host' using 'server'"]) print(l, 'bad');
+    return true;
+  }
+  // 第二個參數：要問的伺服器（parse_args 的 set_nameserver）
+  const server = named != null ? serverArg(st, dev, 'nslookup', named, print, hint) : null;
+  if (named != null && server == null) return true;
   if (badType(type, target)) { print(ONLY.replace('、SOA', ''), 'warn'); return true; }
-  const { r, qname, q } = lookup(st, dev, target, type);
+  const { r, qname, q } = lookup(st, dev, target, type, server);
   app.showTrace(`${dev.name}> ${line}`, r.log, r.hops, r);
   const srv = r.serverIp != null ? ipTxt(r.serverIp) : dev.ifaces.flatMap((i) => (i.rt && i.rt.dns) || []).map(ipTxt)[0] || '';
   if (r.dead) { if (srv) print(`;; communications error to ${srv}#53: ${deadHow(r)}`, 'bad'); print(';; no servers could be reached', 'bad'); hint(deadWhy(r)); return true; }
-  // 伺服器回 SERVFAIL：沒有下一台可以問，先說一聲再印結果（dighost.c）
+  // 伺服器回 SERVFAIL、或回答沒有 RA（check_ra：沒有指定伺服器的時候才看）：沒有下一台可以問，先說一聲再印結果（dighost.c）
+  const noRa = named == null && r.ra === false && !r.servfail, got = () => { if (noRa) print(`;; Got recursion not available from ${srv}`, 'warn'); };
   if (r.servfail) print(`;; Got SERVFAIL reply from ${srv}`, 'bad');
-  print(`Server:\t\t${srv}`);
+  got();
+  print(`Server:\t\t${named ?? srv}`);
   print(`Address:\t${srv}#53`);
   print('');
   if (!r.ok && !r.nodata) { print(`** server can't find ${qname}: ${rcodeOf(r)}`, 'bad'); hint(r.dnssecWhy || r.reason); return true; }
@@ -215,9 +235,11 @@ function nslookup(app, dev, args, line, print) {
   const fin = chased(q, target);
   if (type === 'A' || type === 'AAAA') {
     if (r.ok) addr(fin, ipTxt(type === 'AAAA' ? r.ip6 : r.ip));
-    const r6 = dflt && st.v6 ? resolveName(st, dev.id, fin, 0, { nocache: true, type: 'AAAA' }) : null;
+    const r6 = dflt && st.v6 ? resolveName(st, dev.id, fin, 0, { nocache: true, type: 'AAAA', ...(server != null ? { server } : {}) }) : null;
+    if (dflt) got(); // AAAA 的那一次也沒有 RA
     if (r6 && r6.ok) addr(fin, fmtIp6(r6.ip6));
     else if (!r.ok) { print(`*** Can't find ${dflt ? fin : target}: No answer`, 'bad'); hint(nodataWhy(fin, dflt ? 'A 與 AAAA' : type)); }
+    else if (noRa) hint(NO_RA);
     return true;
   }
   for (const x of r.ok ? r.records : []) print(type === 'MX' ? `${fin}\tmail exchanger = ${x.pref ?? 10} ${x.value}.` : `${qname}\tname = ${x.value}.`, 'ok');
@@ -232,21 +254,25 @@ function nslookup(app, dev, args, line, print) {
 
 function hostCmd(app, dev, args, line, print) {
   const st = app.state, hint = (t) => print('  ↳ ' + t, 'hint');
-  const ti = args.indexOf('-t'), target = args.find((a, k) => !a.startsWith('-') && (ti < 0 || k !== ti + 1)) || '';
+  const ti = args.indexOf('-t'), [target = '', named] = args.filter((a, k) => !a.startsWith('-') && (ti < 0 || k !== ti + 1));
   // 沒有指定類型：A 之後再問 AAAA 與 MX（host.c 的 default_lookups）；反查不算
   const type = ti >= 0 ? (args[ti + 1] || '').toUpperCase() : parseIp(target) != null ? 'PTR' : 'A', dflt = ti < 0 && type === 'A';
-  if (!target) { print('用法：host <網域>、host -t mx <網域>、host <IP>', 'warn'); return true; }
+  if (!target) { print('用法：host <網域> [<伺服器>]、host -t mx <網域>、host <IP>', 'warn'); return true; }
+  const server = named != null ? serverArg(st, dev, 'host', named, print, hint) : null;
+  if (named != null && server == null) return true;
   if (badType(type, target)) { print(ONLY.replace('、SOA', ''), 'warn'); return true; }
-  const { r, qname, q } = lookup(st, dev, target, type);
+  const { r, qname, q } = lookup(st, dev, target, type, server);
   app.showTrace(`${dev.name}> ${line}`, r.log, r.hops, r);
   if (r.dead) { print(`;; communications error to ${r.serverIp != null ? ipTxt(r.serverIp) : '?'}#53: ${deadHow(r)}`, 'bad'); print(';; no servers could be reached', 'bad'); hint(deadWhy(r)); return true; }
+  // 指定了伺服器：第一個回答前面先說問的是哪一台（host.c 的 listed_server）
+  if (named != null) for (const l of ['Using domain server:', `Name: ${named}`, `Address: ${ipTxt(server)}#53`, 'Aliases: ', '']) print(l);
   if (!r.ok && !r.nodata) { const rc = rcodeOf(r); print(`Host ${qname} not found: ${{ SERVFAIL: 2, NXDOMAIN: 3, REFUSED: 5 }[rc]}(${rc})`, 'bad'); hint(r.dnssecWhy || r.reason); return true; }
   let n = 0;
   const show = (x) => { n++; print(x.type === 'CNAME' ? `${x.name} is an alias for ${x.value}.` : x.type === 'MX' ? `${x.name} mail is handled by ${x.pref ?? 10} ${x.value}.` : x.type === 'PTR' ? `${x.name} domain name pointer ${x.value}.` : `${x.name} has ${x.type === 'AAAA' ? 'IPv6 ' : ''}address ${x.value}`, x.type === 'CNAME' ? '' : 'ok'); };
   for (const x of q.ans || []) show(x);
   const fin = chased(q, target);
   if (dflt) {
-    const r6 = st.v6 ? resolveName(st, dev.id, fin, 0, { nocache: true, type: 'AAAA' }) : null, mx = dnsQuery(st, dev.id, fin, 'MX');
+    const r6 = st.v6 ? resolveName(st, dev.id, fin, 0, { nocache: true, type: 'AAAA', ...(server != null ? { server } : {}) }) : null, mx = dnsQuery(st, dev.id, fin, 'MX', 0, server);
     if (r6 && r6.ok) show({ type: 'AAAA', name: fin, value: fmtIp6(r6.ip6) });
     for (const x of mx.ok ? mx.records : []) show({ ...x, type: 'MX', name: fin });
     if (!n) hint(`${target} 這個名稱存在，但 A、AAAA、MX 都沒有記錄（NODATA）：真的 host 這時什麼都不印`);

@@ -2891,12 +2891,12 @@ export function buildTerminal(ctx, body) {
         return { addrs, eai: eaiAgain(resolveName(st(), dev.id, nm)) ? 'Temporary failure in name resolution' : 'Name or service not known' };
       },
       // nmap 的 DNS 用戶端：答得出來（或 NXDOMAIN）很快；上游連不到是 systemd-resolved 也問不到，nmap 等到逾時（4、4、5 秒）
-      // nmap 的 DNS 用戶端問一台伺服器（一個 PTR 查詢、一個封包）：{ name, rcode（0、2 SERVFAIL、3 NXDOMAIN）, q（DNS 的內容）, ms } | { refused: true（ICMP 連接埠不通）, ms } | { fail: 'dead' }
+      // nmap 的 DNS 用戶端問一台伺服器（一個 PTR 查詢、一個封包）：{ name, rcode（0、2 SERVFAIL、3 NXDOMAIN、5 REFUSED）, q（DNS 的內容）, ms } | { refused: true（ICMP 連接埠不通）, ms } | { fail: 'dead' }
       rdns: (ip, server) => {
         const r = dnsQuery(st(), dev.id, ptrName(ip >>> 0), 'PTR', 0, server);
         const ms = r.hops && r.hops.length ? rttSamples(st(), r, 1)[0] : 1;
         if (r.ok) return { name: r.records[0] ? String(r.records[0].value).replace(/\.$/, '') : null, rcode: 0, q: r.q, ms };
-        if (r.server) return { name: null, rcode: r.servfail ? 2 : r.nodata ? 0 : 3, q: r.q, ms };
+        if (r.server) return { name: null, rcode: r.servfail ? 2 : r.refused ? 5 : r.nodata ? 0 : 3, q: r.q, ms };
         return r.connRefused ? { refused: true, ms } : { fail: 'dead' };
       },
       // --system-dns：getnameinfo（和其他指令的 -r 一樣，經過 127.0.0.53）；問不到的話 glibc 等 5 秒、再試一次，一共 10 秒
@@ -3285,7 +3285,7 @@ export function buildTerminal(ctx, body) {
       if (!name) { print('用法：resolvectl query <網域>', 'warn'); return; }
       const r = resolveName(st(), dev.id, name);
       app.showTrace(`${dev.name}> ${line}`, r.log, r.hops, r);
-      if (!r.ok) { print(`${name}: resolve call failed: ${r.nodata ? `Name '${name}' does not have any RR of the requested type` : /NXDOMAIN|找不到/.test(r.reason || '') ? `'${name}' not found` : 'All attempts to contact name servers or networks failed'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
+      if (!r.ok) { print(`${name}: resolve call failed: ${r.nodata ? `Name '${name}' does not have any RR of the requested type` : /NXDOMAIN|找不到/.test(r.reason || '') ? `Name '${name}' not found` : r.servfail || r.refused ? `Could not resolve '${name}', server or network returned error ${r.refused ? 'REFUSED' : 'SERVFAIL'}` : 'All attempts to contact name servers or networks failed'}`, 'bad'); print('  ↳ ' + r.reason, 'hint'); return; }
       const i0 = dev.ifaces.find((i) => i.rt && i.rt.link && i.rt.ip != null) || dev.ifaces[0];
       print(`${name}: ${fmtIp(r.ip)}${' '.repeat(Math.max(1, 32 - name.length - fmtIp(r.ip).length))}-- link: ${i0 ? i0.id : 'eth0'}`, 'ok');
       print('');

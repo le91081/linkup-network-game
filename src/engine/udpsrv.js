@@ -191,7 +191,8 @@ export function bindAnswer(q, ver, host, ctx = null) {
     if (zone) return bindChaos(h, zone, name, zone === 'version.bind' ? ver : zone === 'hostname.bind' ? host : null, opt);
   } else if (h.qclass === 1 && ctx) {
     const r = ctx.lookup(name, h.qtype);
-    if (r) return inReply(h, r, opt);
+    // 不是自己的區域、又不替人遞迴：REFUSED，OPT 帶 EDE 18（query.c 的 query_checkcacheaccess）
+    if (r) return inReply(h, r, h.edns && r.rcode === 5 ? optRR(1232, h, be16(15) + be16(2) + be16(18)) : opt);
   }
   return bare(h, 0x80 | h.rd, h.cd | 5, opt); // REFUSED
 }

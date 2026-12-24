@@ -1,6 +1,6 @@
 # LinkUp 規劃
 
-最後更新：2026-12-23
+最後更新：2026-12-24
 
 這份文件只寫還要做的事：正在做的、排好要做的、等你決定的、暫時不做的。做好的功能在 [docs/status.md](docs/status.md)（功能總表），每個階段做了什麼在 [docs/history.md](docs/history.md)（實作紀錄），行為細節、指令與簡化的地方在 [docs/](docs/) 的其他文件。
 開始做一項、做完一步、加新的項目時，都先更新這裡。
@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | —（第 67 階段做完了，下面的六項等你決定） |
+| 正在做 | 第 68 階段：第 67 階段查到的 5 項（下面的 (n1) – (n6)；做好 2 項，還剩 4 列） |
 | 做好的 | 第 1 – 67 階段（第 67 階段是第 66 階段查到的 26 項：做了 16 項、拿掉 10 項）、主機的 DHCP 用戶端改成 dhcpcd，見 [docs/history.md](docs/history.md) |
-| 等你決定 | 做第 67 階段時查到的六項（下面的表，❓）：dig 的輸出選項與好幾個名稱、curl -v 的交握照伺服器的 TLS 版本、NX-OS 的 show ip arp、不遞迴的 BIND、nslookup / host 指定伺服器、同一關裡一樣的主機名稱 |
+| 等你決定 | 做第 68 階段時查到的（下面的表，❓；現在沒有） |
 | 暫時不做 | 遊戲系統的五項；dhcpcd 時查到的三項（⏸） |
 
 ## 目標與原則
@@ -43,18 +43,16 @@
 
 ## 還要做的
 
-### 等你決定：做第 67 階段時查到的六項
+### 第 68 階段：第 67 階段查到的 5 項
 
-做第 67 階段（第 66 階段查到的 26 項，2026-12-23 做完，見 [docs/history.md](docs/history.md)）時查到、和真的不一樣的地方，都會影響關卡或常用的指令。每一列都還沒做，等你決定要不要做；「做 (mN) 時查到的」的 (mN) 是第 67 階段的步驟編號。
+做第 67 階段（2026-12-23 做完，見 [docs/history.md](docs/history.md)）時查到、和真的不一樣的地方，都會影響關卡或常用的指令；你決定照建議做（2026-12-24），curl -v 照伺服器的 TLS 版本印那一項不做。照下面的順序做，每一步都附單元測試；瀏覽器端測試與文件在最後的收尾一起做。「做 (mN) 時查到的」的 (mN) 是第 67 階段的步驟編號，這一階段的編號用 (n)。
 
 | 項目 | 狀態 | 要做的 | 份量 |
 | --- | --- | --- | --- |
-| dig 的輸出選項與好幾個名稱 | ❓ | 做 (m4) 時在瀏覽器上查到的：遊戲的 dig 只認得 `+short`，`+noall +answer`、`+nocmd`、`+nostats`、`+noquestion` 這些照樣印全部；`dig a.com b.com` 只查第一個（加 `+short` 也一樣）。真的 dig 9.18：`+noall +answer` 只印答案那幾行；一次好幾個名稱每一個都查（各自一段輸出，細節做的時候照 dig.c 查證）。建議：照 BIND 9.18 的 dig.c 做常用的輸出選項（+[no]all、+[no]answer、+[no]question、+[no]authority、+[no]additional、+[no]comments、+[no]cmd、+[no]stats）與好幾個名稱 | 中等 |
-| curl -v 的交握照伺服器的 TLS 版本 | ❓ | 做 (m5) 時查到的：遊戲的 curl -v 一律印 TLS 1.3 的交握（`TLSv1.3 (IN), TLS handshake, Server hello`… 與 `SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519`，Wikipedia 是 TLS_AES_128_GCM_SHA256），連只有 TLS 1.0 – 1.2 的伺服器也是（RouterOS 的 www-ssl、2960-CX 的 IOS 網頁）；(m3) 的 NewSessionTicket 也跟著印在 TLS 1.3 的位置。docs/limits.md 也寫了「curl 的交握沒有 TLS 版本與加密套件的協商」；nmap 那邊已經照每家程式挑版本、加密套件、群組（nmap-srv.js 的 TLS_PROGS）。建議：curl 的交握也用同一份設定挑，TLS 1.2 照 OpenSSL 的訊息順序印（ServerKeyExchange、ServerHelloDone、ClientKeyExchange…，票在交握中間），細節做的時候用真的 curl 8.5.0 查證 | 中等 |
-| NX-OS 的 show ip arp | ❓ | 做 (m7) 時查到的：遊戲的 Nexus 用 IOS 的格式；真的 NX-OS（ntc-templates 收的）開頭是 Flags 的說明、`IP ARP Table for context default`、`Total number of entries: 22`，欄位是 `Address         Age       MAC Address     Interface`，Age 寫成 `00:00:57`，而且只列學到的，不列自己的位址。EVPN 與資料中心的關卡會用到這個指令。建議：照實機改 | 小 |
-| 不遞迴的 BIND | ❓ | 做 (m16) 時查到的：關卡裡沒有開轉送的內部 DNS（l69、l71、l74、l93、l148、l176）：問它自己區域以外的名稱（例如 `dig www.example.com`），真的 BIND 不替人遞迴就回 `REFUSED`（ping 是 Temporary failure in name resolution），遊戲是 NXDOMAIN（Name or service not known）；真的 nslookup 每次查詢還會先印一行 `;; Got recursion not available from 10.0.2.53`（nslookup.c 的 check_ra）。會影響玩家在這些關卡看到的錯誤訊息。建議：兩個都照真的做 | 小 |
-| nslookup / host 指定伺服器 | ❓ | 做 (m15) 時查到的：`nslookup www.example.com 8.8.8.8`、`host www.example.com 8.8.8.8`（最後面寫要問哪一台）遊戲會忽略後面的伺服器，還是問 resolv.conf 的那一台，印出來的 Server 也是它。這是排除 DNS 問題很常用的寫法。建議：照真的問指定的那一台（host 前面多印 Using domain server: 那幾行） | 小 |
-| 同一關裡一樣的主機名稱 | ❓ | 做 (m23) 時查到的：主機名稱取設備名稱裡的英數字，「業務 PC」「研發 PC」都變成 `pc`，32 關裡有兩三台的提示字元都是 `user@pc:~$`，分不出是哪一台的終端機。要改的話：重複的改用設備的代號（pc-s、pc-r） | 小 |
+| (n3) dig 的輸出選項與好幾個名稱 | 🔨 | 做 (m4) 時在瀏覽器上查到的：遊戲的 dig 只認得 `+short`，`+noall +answer`、`+nocmd`、`+nostats`、`+noquestion` 這些照樣印全部；`dig a.com b.com` 只查第一個（加 `+short` 也一樣）。真的 dig 9.18：`+noall +answer` 只印答案那幾行；一次好幾個名稱每一個都查（各自一段輸出，細節做的時候照 dig.c 查證）。建議：照 BIND 9.18 的 dig.c 做常用的輸出選項（+[no]all、+[no]answer、+[no]question、+[no]authority、+[no]additional、+[no]comments、+[no]cmd、+[no]stats）與好幾個名稱 | 中等 |
+| (n4) NX-OS 的 show ip arp | ⬜ | 做 (m7) 時查到的：遊戲的 Nexus 用 IOS 的格式；真的 NX-OS（ntc-templates 收的）開頭是 Flags 的說明、`IP ARP Table for context default`、`Total number of entries: 22`，欄位是 `Address         Age       MAC Address     Interface`，Age 寫成 `00:00:57`，而且只列學到的，不列自己的位址。EVPN 與資料中心的關卡會用到這個指令。建議：照實機改 | 小 |
+| (n5) 同一關裡一樣的主機名稱 | ⬜ | 做 (m23) 時查到的：主機名稱取設備名稱裡的英數字，「業務 PC」「研發 PC」都變成 `pc`，32 關裡有兩三台的提示字元都是 `user@pc:~$`，分不出是哪一台的終端機。要改的話：重複的改用設備的代號（pc-s、pc-r） | 小 |
+| (n6) 收尾 | ⬜ | 瀏覽器端測試、文件（features、cli、limits、status、history）、完整的測試、commit | 中等 |
 
 ### 關卡
 

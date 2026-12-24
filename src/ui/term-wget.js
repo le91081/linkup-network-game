@@ -293,7 +293,7 @@ export function wgetHttpTool(env, h) {
     }
     const r0 = resolveAll(st(), d.id, host, k.fam);
     if (!lit) {
-      if (!r0.ok) { k.out(`Resolving ${nameShown}... failed: ${r0.nodata ? 'No address associated with hostname' : r0.servfail || r0.noServer ? 'Temporary failure in name resolution' : 'Name or service not known'}.`); k.err(`wget: unable to resolve host address ‘${host}’`); hint(r0.reason); return { fail: true, code: 4 }; }
+      if (!r0.ok) { k.out(`Resolving ${nameShown}... failed: ${r0.nodata ? 'No address associated with hostname' : r0.servfail || r0.refused || r0.noServer ? 'Temporary failure in name resolution' : 'Name or service not known'}.`); k.err(`wget: unable to resolve host address ‘${host}’`); hint(r0.reason); return { fail: true, code: 4 }; }
       if (!k.seen.has(host)) k.out(`Resolving ${nameShown}... ${r0.addrs.slice(0, 3).map((a) => (a.v6 ? fmtIp6(a.ip) : fmtIp(a.ip))).join(', ')}${r0.addrs.length > 3 ? ', ...' : ''}`);
       k.seen.add(host);
     }

@@ -6436,7 +6436,7 @@ console.log('\n觀察題與封包實驗室');
   const s = lv.setup(); recompute(s);
   const res = () => { recompute(s); return evaluate(s, lv.objectives); };
   let r = res();
-  ok(r.map((x) => x.pass).join() === 'true,false,false,true,true' && /NXDOMAIN/.test(r[1].reason), '3-7 開場：內部的名稱查得到，外面的名稱 DNS 伺服器回 NXDOMAIN（沒有開轉送）');
+  ok(r.map((x) => x.pass).join() === 'true,false,false,true,true' && /REFUSED/.test(r[1].reason), '3-7 開場：內部的名稱查得到，外面的名稱 DNS 伺服器回 REFUSED（沒有開轉送）');
   s.devices.dns.dnsForward = true; r = res();
   ok(!r[1].pass && /DNS 伺服器 沒有設定 DNS 伺服器/.test(r[1].reason), '開了轉送：伺服器自己沒有設上游的 DNS，還是問不出去');
   s.devices.dns.ifaces[0].dns = '8.8.8.8'; r = res();
@@ -21645,7 +21645,7 @@ console.log('\ndig、nslookup、host（第 67 階段 (m15) – (m19)：ui/term-d
   const ns = sh(s71, 'pc-a', 'nslookup corp.local'), ns2 = sh(s20, 'hq-pc', 'nslookup -type=mx www.example.com'), ns3 = sh(s212, 'cg', 'nslookup www.corp.example');
   ok(ns.includes("*** Can't find corp.local: No answer") && ns2.includes('Non-authoritative answer:') && ns2.includes("*** Can't find www.example.com: No answer") && ns2.includes('Authoritative answers can be found from:') && ns2.includes('\torigin = elliott.ns.cloudflare.com')
     && ns3[0] === ';; Got SERVFAIL reply from 8.8.8.8' && ns3.includes("** server can't find www.corp.example: SERVFAIL"), 'nslookup：No answer、Authoritative answers can be found from、Got SERVFAIL reply');
-  ok(sh(s71, 'pc-a', 'nslookup www.corp.local').join('|') === 'Server:\t\t10.0.2.53|Address:\t10.0.2.53#53||www.corp.local\tcanonical name = web.corp.local.|Name:\tweb.corp.local|Address: 10.0.2.20' && sh(s71, 'pc-a', 'nslookup nope.corp.local').includes("** server can't find nope.corp.local: NXDOMAIN"), 'nslookup 一般的樣子不變');
+  ok(sh(s71, 'pc-a', 'nslookup www.corp.local 10.0.2.53').join('|') === 'Server:\t\t10.0.2.53|Address:\t10.0.2.53#53||www.corp.local\tcanonical name = web.corp.local.|Name:\tweb.corp.local|Address: 10.0.2.20' && sh(s71, 'pc-a', 'nslookup nope.corp.local').includes("** server can't find nope.corp.local: NXDOMAIN"), 'nslookup 一般的樣子不變');
   ok(sh(s71, 'pc-a', 'host corp.local').join() === 'corp.local mail is handled by 10 mail.corp.local.' && sh(s71, 'pc-a', 'host -t mx www.corp.local')[1] === 'www.corp.local has no MX record' && sh(s212, 'cg', 'host www.corp.example')[0] === 'Host www.corp.example not found: 2(SERVFAIL)' && sh(s71, 'pc-a', 'host nope.corp.local')[0] === 'Host nope.corp.local not found: 3(NXDOMAIN)',
     'host：預設也問 MX；has no MX record；2(SERVFAIL)、3(NXDOMAIN)');
   const ga = sim.resolveAll(s71, 'pc-a', 'corp.local'), gb = sim.resolveAll(s71, 'pc-a', 'nope.corp.local');
@@ -21710,6 +21710,44 @@ console.log('\nNetworkManager 的 Wi-Fi 與 journal 欄位、主機名稱（第 
   const h = (id, d) => hostOf(lv(id, false).devices[d]);
   ok(h('l15', 'g1') === 'g1' && h('l86', 'r1201') === 'r1201' && h('l196', 'bak1') === 'bak1' && h('l219', 'eng6') === 'eng6' && h('l33', 'nb') === 'nb' && h('l71', 'pc-a') === 'pc-a', '名稱裡只有數字的用設備的代號（bak1、eng6、r1201）');
   ok(LEVELS.every((L) => Object.values(L.setup().devices).every((d) => d.kind !== 'host' || /[a-z]/.test(hostOf(d)))) && nameHost({ name: '自動化主機', id: 'x9', ansible: {} }) === 'ansible' && hostOf({ name: '工程師 1', id: 'eng1', sysHost: { stat: 'web01' } }) === 'web01', '每一關的主機名稱都有英文字母；hostnamectl 改過的照改過的');
+}
+console.log('\nnslookup / host 指定伺服器、不遞迴的 DNS 回 REFUSED（第 68 階段 (n1)、(n2)：ui/term-dns.js 的 serverArg、engine/sim/resolve.js 的 REFUSED）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { dnsPayload } = await import('../src/engine/pcap.js');
+  const { bindAnswer, dnsLookup } = await import('../src/engine/udpsrv.js');
+  const { dnsxCmd } = await import('../src/ui/term-dns.js');
+  const { gaiText } = await import('../src/ui/term-addrs.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const lv = (id, solve = true) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); if (solve) L.solve(s); settle(s); return s; };
+  const sh = (s, dev, line) => { const out = []; const [c, ...args] = line.split(/\s+/); dnsxCmd({ state: s, showTrace() {} }, s.devices[dev], c, args, false, line, (l) => out.push(l), () => settle(s)); return out; };
+  const s71 = lv('l71'), s20 = lv('l20'), s178 = lv('l178', false), s178b = lv('l178'), s212 = lv('l212', false);
+  // ── (n1) 第二個參數是伺服器 ──
+  ok(sh(s20, 'hq-pc', 'nslookup www.example.com 1.1.1.1').join('|') === 'Server:\t\t1.1.1.1|Address:\t1.1.1.1#53||Non-authoritative answer:|Name:\twww.example.com|Address: 93.184.216.34'
+    && sh(s20, 'hq-pc', 'nslookup -type=mx example.com dns.google').slice(0, 2).join('|') === 'Server:\t\tdns.google|Address:\t8.8.8.8#53', 'nslookup：Server 是打的字（IP 或名稱），Address 是查到的 IP#53');
+  const h = sh(s20, 'hq-pc', 'host www.example.com dns.google');
+  ok(h.slice(0, 6).join('|') === 'Using domain server:|Name: dns.google|Address: 8.8.8.8#53|Aliases: ||www.example.com has address 93.184.216.34' && sh(s212, 'cg', 'host -t a www.corp.example 1.1.1.1')[5] === 'Host www.corp.example not found: 2(SERVFAIL)' && !sh(s20, 'hq-pc', 'host www.example.com').includes('Using domain server:'), 'host：第一個回答前面先印 Using domain server');
+  ok(sh(s20, 'hq-pc', 'nslookup www.example.com nosuch.example')[0] === "nslookup: couldn't get address for 'nosuch.example': not found" && sh(s178, 'pc-1', 'host www.example.com dns.google')[0] === "host: couldn't get address for 'dns.google': failure"
+    && /-type=mx/.test(sh(s20, 'hq-pc', 'nslookup example.com mx')[1]) && sh(s20, 'hq-pc', 'nslookup a b c')[0] === 'Usage:', '伺服器的名稱查不到是 not found、問不到是 failure；把類型寫在後面的話說明會提醒');
+  ok(sh(s178, 'pc-1', 'nslookup www.example.com 8.8.8.8')[0] === ';; communications error to 8.8.8.8#53: timed out' && sh(s178, 'pc-1', 'host www.example.com 8.8.8.8')[0] === ';; communications error to 8.8.8.8#53: timed out', '真的問指定的那一台：防火牆擋掉就是逾時');
+  const s6 = lv('l123'), g6 = sim.resolveName(s6, 'pc1', 'www.example.com', 0, { nocache: true, server: 0x20014860486000000000000000008888n });
+  ok(g6.serverIp === 0x20014860486000000000000000008888n && !g6.ok && sh(s6, 'pc1', 'nslookup www.example.com 2001:4860:4860::8888')[0] === ';; communications error to 2001:4860:4860::8888#53: timed out', '伺服器可以是 IPv6 位址');
+  // ── (n2) 自己區域以外的名稱：REFUSED ──
+  const d = sh(s71, 'pc-a', 'dig www.example.com'), p = sh(s71, 'pc-a', 'dig -x 10.0.1.22'), so = sh(s71, 'pc-a', 'dig soa example.com');
+  ok([d, p, so].every((o) => o.some((l) => /status: REFUSED/.test(l)) && o.includes(';; flags: qr rd; QUERY: 1, ANSWER: 0, AUTHORITY: 0, ADDITIONAL: 1') && o.includes('; EDE: 18 (Prohibited)')) && d.includes(';; MSG SIZE  rcvd: 78'), 'dig：A、反查、SOA 都是 REFUSED，沒有 aa 與 Authority，OPT 帶 EDE 18 (Prohibited)');
+  const n = sh(s71, 'pc-a', 'nslookup www.example.com'), n2 = sh(s71, 'pc-a', 'nslookup www.corp.local'), ra = ';; Got recursion not available from 10.0.2.53';
+  ok(n[0] === ra && n.includes("** server can't find www.example.com: REFUSED") && n2.filter((l) => l === ra).length === 2 && n2[0] === ra && n2[7] === ra && !sh(s71, 'pc-a', 'nslookup www.corp.local 10.0.2.53').includes(ra) && !sh(s178b, 'pc-1', 'nslookup www.example.com').some((l) => /recursion/.test(l))
+    && sh(s71, 'pc-a', 'host www.example.com')[0] === 'Host www.example.com not found: 5(REFUSED)', 'nslookup：沒有指定伺服器的時候說 Got recursion not available（A 與 AAAA 各一次）；host 是 5(REFUSED)');
+  const r = sim.resolveName(s71, 'pc-a', 'www.example.com', 0, { nocache: true }), q = sim.dnsQuery(s71, 'pc-a', 'example.com', 'MX'), ga = sim.resolveAll(s71, 'pc-a', 'www.example.com');
+  ok(r.refused && r.wire.rcode === 5 && !r.wire.ns && q.refused && q.q.rcode === 5 && gaiText(ga) === 'Temporary failure in name resolution' && /DNS 伺服器/.test(r.reason) && /corp\.local/.test(r.reason), 'ping、curl 這些（getaddrinfo）是 Temporary failure in name resolution；說明寫它負責哪些區域');
+  const pkt = dnsPayload({ dns: r.wire, reply: true, sport: 53, dport: 40000 });
+  const qry = (nm) => 'ab\x01\x00\0\x01\0\0\0\0\0\x01' + nm.split('.').map((l) => String.fromCharCode(l.length) + l).join('') + '\0\0\x01\0\x01' + '\0\0\x29\x10\0\0\0\0\0\0\0', dns = s71.devices.dns;
+  const raw = bindAnswer(qry('www.example.com'), '9.18', 'dns', { lookup: dnsLookup(s71, dns, dns.ifaces[0].rt.ip, 'pc-a', false) });
+  ok((pkt[3] & 15) === 5 && !(pkt[3] & 0x80) && (raw.charCodeAt(3) & 15) === 5 && raw.endsWith('\0\x06\0\x0f\0\x02\0\x12'), '擷取與 nmap 看到的位元組：RCODE 5、沒有 RA、OPT 的 EDE 18');
+  const chain = (d) => { const s = lv('l178'), web = s.devices.web; web.dnsZone = { records: [{ name: 'x.lab.local', type: 'A', value: '10.9.9.9' }] }; web.services = [...web.services, { proto: 'udp', port: 53, name: 'DNS' }]; s.devices.dns.ifaces[0].dns = '192.168.1.80'; Object.assign(s.devices.dns, d); settle(s); return s; };
+  const up = (s) => [sim.resolveName(s, 'pc-1', 'www.example.com', 0, { nocache: true }), sim.dnsQuery(s, 'pc-1', 'example.com', 'MX'), sim.dnsSoa(s, 'pc-1', 'example.com')];
+  ok(up(chain({})).every((x) => x.servfail && !x.refused) && up(chain({ dnsZone: null, dnsProxy: true })).slice(0, 2).every((x) => x.refused && !x.servfail), '上游回 REFUSED：轉送的 BIND 回 SERVFAIL、dnsmasq 照轉 REFUSED');
+  ok(!up(s178b)[0].refused && !sim.eaiAgain({ ok: false, reason: '找不到 x (NXDOMAIN)' }) && sim.eaiAgain({ ok: false, refused: true, reason: 'x' }), '開了轉送就查得到；NXDOMAIN 不是 EAI_AGAIN，REFUSED 是');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

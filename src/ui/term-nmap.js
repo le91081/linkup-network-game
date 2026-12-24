@@ -2031,7 +2031,7 @@ async function scanAll(A) {
   };
   // nsock：事件編號是 (序號 << 3) | 種類（CONNECT 0、READ 2、WRITE 3），一個 pool 從 1 起算；IOD 也從 1 起算
   // 每台伺服器：一次一個寫入、線上最多 capacity 個（10 起，答一個加 2，逾時乘 0.9，換伺服器再乘 0.7）；逾時照 read_timeouts（一台 4、4、5 秒；兩台 2.5、4；三台以上 2.5、3）
-  // NXDOMAIN、有 PTR：結束；SERVFAIL：當作逾時馬上重送；沒有答案（NOERROR）：nmap 處理不了，等逾時；連接埠不通（ICMP）：nsock 讀到錯誤，也等逾時
+  // NXDOMAIN、有 PTR：結束；SERVFAIL：當作逾時馬上重送；沒有答案（NOERROR）與 REFUSED：nmap 處理不了，等逾時；連接埠不通（ICMP）：nsock 讀到錯誤，也等逾時
   const massRdns = async (ask, D) => {
     const SRV = D.servs, TO = SRV.length === 1 ? [4, 4, 5] : SRV.length === 2 ? [2.5, 4] : [2.5, 3], CB = 'nsock_trace_handler_callback';
     // nmap_adjust_loglevel(o.packetTrace())：建立 nsock pool 的時候與每一圈（「Because this can change with runtime interaction」）
