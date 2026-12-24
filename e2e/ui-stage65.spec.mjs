@@ -75,7 +75,7 @@ test('nmap 執行中按鍵：v / V、d / D、p / P、? 改設定或印說明，�
     app.ttyQ['hq-pc'].push(...[...'echo hi'].map((k) => ({ key: k, c: k.charCodeAt(0), t })), { key: 'Enter', c: 10, t }, { key: 'l', c: 108, t }, { key: 's', c: 115, t });
   });
   await typeCmd(page, 'true');
-  await expect(lines.filter({ hasText: /^user@pc:~\$ echo hi$/ })).toHaveCount(1);
+  await expect(lines.filter({ hasText: /^user@hq-pc:~\$ echo hi$/ })).toHaveCount(1);
   await expect(lines.filter({ hasText: /^hi$/ })).toHaveCount(1);
   await expect(input).toHaveValue('ls');
   expect(await scan(page, '#panel', 'nmap 執行中按鍵')).toEqual([]);

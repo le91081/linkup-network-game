@@ -6,7 +6,7 @@
 // 驗證的順序和瀏覽器、curl 一樣：誰簽的（信不信任）→ 有效期間（用「用戶端自己的時鐘」判斷）→ 名稱對不對
 import { parseIp, fmtIp } from './ip.js';
 import { deviceTime, SIM_EPOCH, INET_WIKI } from './ops.js';
-import { hostOf } from './udpsrv.js';
+import { hostOf } from './hostname.js';
 import { PLATFORM } from './files.js';
 
 // Ubuntu 24.04 的 ca-certificates 也有 ISRG Root X2（Let's Encrypt 的 ECDSA 根憑證）

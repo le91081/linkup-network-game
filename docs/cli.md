@@ -35,7 +35,7 @@
 - **STP 的模式與計時器**：`spanning-tree mode pvst | rapid-pvst | mst`（NX-OS 沒有 pvst）、`spanning-tree vlan <清單> hello-time | forward-time | max-age <秒>`（清單寫 1-4094 是全部的 VLAN）、`spanning-tree uplinkfast`、`spanning-tree backbonefast`；`show spanning-tree [vlan <n>] [detail]`、`show spanning-tree summary | root | bridge | uplinkfast | backbonefast | inconsistentports`。
 - **Console 與密碼復原**：`line con 0` 底下的 `password`、`login`、`login local`、`exec-timeout <分> [秒]`、`privilege level`；開機時按 BREAK 進 ROMMON：路由器是 `confreg 0x2142` → `reset`，交換器是 `flash_init` → `rename flash:config.text flash:config.old` → `boot`。
 - **DHCP 租約長度**：位址池裡的 `lease <天> [小時] [分鐘]` 或 `lease infinite`。
-- **跟時間有關的查看指令**：`show clock`、`show spanning-tree`（LSN / LRN / FWD）、`show ip ospf neighbor`（Dead Time）、`show ip dhcp binding`（到期時間）、`show arp`（Age）、`show ip arp`（照 IOS XE：Age 靠右、最後一欄是介面的全名，SVI 是 Vlan10；Loopback、Tunnel、Dialer 不列）、`clear arp`。
+- **跟時間有關的查看指令**：`show clock`、`show spanning-tree`（LSN / LRN / FWD）、`show ip ospf neighbor`（Dead Time）、`show ip dhcp binding`（到期時間）、`show arp`（Age）、`show ip arp`（照 IOS XE：Age 靠右、最後一欄是介面的全名，SVI 是 Vlan10；Loopback、Tunnel、Dialer 不列；Nexus 照 NX-OS：先是 Flags 的說明，只列學到的，`show ip arp [<位址>] [vrf <名稱> | all]`，沒寫 vrf 只看 default）、`clear arp`。
 - **存檔**：`write memory` / `copy running-config startup-config`、`show startup-config`、`reload`。
 - **MAC 位址表**：`show mac address-table`、`show mac address-table aging-time`、`mac address-table aging-time <秒>`、`clear mac address-table dynamic`。
 - **NAT 轉換表**：`show ip nat translations [verbose]`、`show ip nat statistics`（位址池的 total / allocated / misses）、`ip nat translation icmp-timeout | udp-timeout | tcp-timeout | … <秒>`、`clear ip nat translation *`。

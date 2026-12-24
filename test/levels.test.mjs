@@ -8026,7 +8026,7 @@ console.log('\n大型資料中心：BGP EVPN（Type-2 / Type-3、route-target、
       && /^ {2}address-family l2vpn evpn\n {4}retain route-target all\n/m.test(rc('s1')) && /^ {6}send-community extended\n {6}route-map NH-UNCHANGED out$/m.test(rc('s1')),
       'running-config：nv overlay evpn 在最前面，interface nve1、evpn、overlay 的鄰居（只有 l2vpn evpn）、Spine 的 retain route-target all 與 route-map');
     const sec = cli('l1', ['show running-config | section l2vpn']);
-    ok(/^router bgp 65101\n {4}address-family l2vpn evpn\n {6}send-community extended\n {4}address-family l2vpn evpn\n {6}send-community extended$/.test(sec) && ((t) => /^Internet .* ARPA {3}Ethernet1\/\d+$/m.test(t) && !/10\.255\.1\.1 |oopback/.test(t))(cli('l1', ['show ip arp'])),
+    ok(/^router bgp 65101\n {4}address-family l2vpn evpn\n {6}send-community extended\n {4}address-family l2vpn evpn\n {6}send-community extended$/.test(sec) && ((t) => /^10\.0\.\S+ .* Ethernet1\/\d+ +$/m.test(t) && !/10\.255\.1\.1 |oopback/.test(t.split('IP ARP Table')[1]))(cli('l1', ['show ip arp'])),
       '| section：符合的那一行底下縮排更深的也列出來；show ip arp（NX-OS 的寫法）沒有 Loopback');
     cli('l3', ['configure terminal', 'no nv overlay evpn', 'end']);
     ok(!s.devices.l3.nvEvpn && !s.devices.l3.evpn && !s.devices.l3.nve.hostBgp && s.devices.l3.nve.members.every((m) => m.ir == null) && s.devices.l3.bgp.neighbors.every((n) => !n.evpn) && !/l2vpn|host-reachability|^evpn/m.test(rc('l3')),
@@ -21571,7 +21571,7 @@ console.log('\nshow ip arp（第 67 階段 (m7)：ui/cli.js，照 IOS XE 的輸�
   const pe = arp('l171', 'pe1'), sub = arp('l08', 'rt'), nx = arp('l202', 'l1');
   ok(pe[0] === 'Protocol  Address          Age (min)  Hardware Addr   Type   Interface' && /^Internet {2}10\.0\.12\.1 {15}- {3}[0-9a-f.]{14} {2}ARPA {3}GigabitEthernet0\/0\/0$/.test(pe[1]) && /^Internet {2}10\.0\.12\.2 {15}\d {3}[0-9a-f.]{14} {2}ARPA {3}GigabitEthernet0\/0\/0$/.test(pe[2]),
     '欄位照實機：Age 靠右（自己的位址是 -）、最後一欄是介面的全名，同一個介面的列在一起');
-  ok(sub.some((l) => /ARPA {3}GigabitEthernet0\/0\/1\.10$/.test(l)) && nx.some((l) => /ARPA {3}Ethernet1\/49$/.test(l)), '子介面與 Nexus 的埠也有介面欄');
+  ok(sub.some((l) => /ARPA {3}GigabitEthernet0\/0\/1\.10$/.test(l)) && nx.some((l) => /^10\.0\.1\.0 .* Ethernet1\/49 +$/.test(l)), '子介面與 Nexus 的埠也有介面欄');
   ok(![pe, nx, arp('l89', 'hq'), arp('l150', 'rt')].flat().some((l) => /oopback|Tunnel|Dialer|管理/.test(l)) && !pe.some((l) => /undefined|NaN/.test(l)) && !arp('l89', 'hq').some((l) => /Internet {2}(172\.31|10\.255)\./.test(l)),
     'Loopback、Tunnel、Dialer 不跑 ARP：它們的位址不列');
 }
@@ -21659,12 +21659,12 @@ console.log('\ndig、nslookup、host（第 67 階段 (m15) – (m19)：ui/term-d
   ok(!ad('dig www.example.com', s04, 'pc-1') && ad('dig www.example.com', s178, 'pc-1') && !ad('dig intranet.corp.local', s178, 'pc-1') && ad('dig www.corp.example', s211, 'adm') === !!sim.resolveName(s211, 'adm', 'www.corp.example', 0, { nocache: true }).ad,
     '家用路由器的 dnsmasq 把 ad 清掉；BIND 轉送器自己驗證，有 ad；權威的回答沒有');
 }
-console.log('\nNetworkManager 的 Wi-Fi 與 journal 欄位、主機名稱（第 67 階段 (m22)、(m23)、(m25)、(m26)：engine/netman.js、engine/journal.js、ui/term-journal.js、engine/udpsrv.js 的 nameHost）');
+console.log('\nNetworkManager 的 Wi-Fi 與 journal 欄位、主機名稱（第 67 階段 (m22)、(m23)、(m25)、(m26)：engine/netman.js、engine/journal.js、ui/term-journal.js、engine/hostname.js）');
 {
   const N = await import('../src/engine/netman.js');
   const { journalctlCmd, journalCtx } = await import('../src/ui/term-journal.js');
   const { deviceTime, hostZone } = await import('../src/engine/ops.js');
-  const { hostOf, nameHost } = await import('../src/engine/udpsrv.js');
+  const { hostOf, nameHost } = await import('../src/engine/hostname.js');
   const { advance } = await import('../src/engine/sim.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
   const lv = (id, solve = true) => { const L = LEVELS.find((l) => l.id === id), s = L.setup(); if (solve) L.solve(s); settle(s); return s; };
@@ -21800,6 +21800,38 @@ console.log('\ndig 的輸出選項與好幾個名稱（第 68 階段 (n3)：ui/d
   // ── 其他 ──
   const s212 = lv('l212');
   ok(run(s212, 'cg', 'dig www.corp.example +short +dnssec').text.length === 2 && run(s212, 'cg', 'delv @8.8.8.8 www.corp.example').text[0] === '; fully validated', '+short +dnssec 也印 RRSIG 的資料；delv 照舊');
+}
+console.log('\nNX-OS 的 show ip arp（第 68 階段 (n4)：ui/cli.js 的 nxArp，照 Nexus 9000 的輸出）');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { parseIp: IP } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const L = LEVELS.find((l) => l.id === 'l204'), s = L.setup(); L.solve(s); settle(s);
+  sim.transact(s, 'l1', { proto: 'icmp', dst: IP('10.1.1.10'), vrf: 'TENANT-A' });
+  const show = (cmd) => { const out = []; iosRun({ state: s, showTrace() {} }, 'l1', iosSession(() => s.devices.l1, () => s), cmd, (x) => out.push(x)); return out; };
+  const v = show('show ip arp'), h = v.indexOf('IP ARP Table for context default');
+  ok(v[0] === '' && v[1] === 'Flags: * - Adjacencies learnt on non-active FHRP router' && h === 9 && v[8] === '' && v[h + 1] === 'Total number of entries: 2' && v[h + 2] === 'Address         Age       MAC Address     Interface       Flags', '開頭是 Flags 的說明，接著 context default、筆數與欄位');
+  ok(/^10\.0\.1\.0 {8}00:00:\d\d {2}[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4} {2}Ethernet1\/49 +$/.test(v[h + 3]) && !v.some((l) => /^10\.0\.1\.1 |ARPA|Internet/.test(l)), 'Age 是 時:分:秒，介面是全名；只有學到的，不列自己的位址');
+  const t = show('show ip arp vrf TENANT-A'), all = show('sh ip arp vrf all'), num = (x) => +(/: (\d+)$/.exec(x.find((l) => /^Total number/.test(l))) || [])[1];
+  ok(t.includes('IP ARP Table for context TENANT-A') && num(t) === 1 && /^10\.1\.1\.10 .* Vlan11 +$/.test(t.at(-1)) && !v.some((l) => /Vlan11/.test(l)) && /別的 VRF：show ip arp vrf all/.test(v.at(-1)), '沒寫 vrf 只有 default；租戶的在 vrf TENANT-A（說明會提醒還有幾筆）');
+  ok(all.includes('IP ARP Table for all contexts') && num(all) === num(v) + num(t) + num(show('show ip arp vrf TENANT-B')) + num(show('show ip arp vrf management')) && num(show('show ip arp 10.0.1.0')) === 1 && num(show('show ip arp 10.9.9.9')) === 0 && /沒有 NOPE 這個 VRF/.test(show('show ip arp vrf NOPE')[0]), 'vrf all 是全部；可以只看一個位址；沒有的 VRF 會說');
+}
+console.log('\n同一關裡一樣的主機名稱（第 68 階段 (n5)：engine/hostname.js）');
+{
+  const { hostOf, nameHost } = await import('../src/engine/hostname.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const hosts = (s) => Object.values(s.devices).filter((d) => d.kind === 'host'), of = (id) => { const s = LEVELS.find((l) => l.id === id).setup(); settle(s); return s; };
+  const s8 = of('l08'), s20 = of('l20'), s187 = of('l187');
+  ok(hostOf(s8.devices['pc-s']) === 'pc-s' && hostOf(s8.devices['pc-r']) === 'pc-r' && hostOf(s20.devices['hq-pc']) === 'hq-pc' && hostOf(s187.devices.a2) === 'a2', '「業務 PC」與「研發 PC」原本都是 pc：重複的用設備的代號（pc-s、pc-r）');
+  ok(hostOf(of('l71').devices['pc-a']) === 'pc-a' && hosts(of('l118')).some((d) => hostOf(d) === 'pc'), '沒有重複的照舊（設備名稱裡的英數字）');
+  const dup = LEVELS.filter((L) => { const s = L.setup(); settle(s); const n = hosts(s).filter((d) => !d.git).map(hostOf); return new Set(n).size !== n.length; }).map((L) => L.id);
+  ok(!dup.length, `每一關的主機名稱都不一樣${dup.length ? '：' + dup.join() : ''}`);
+  s8.devices['pc-r'].name = 'RD-PC'; settle(s8);
+  ok(nameHost(s8.devices['pc-r']) === 'rd-pc' && nameHost(s8.devices['pc-s']) === 'pc', '改了設備的名稱、不再重複：回到設備的名稱');
+  s20.devices['br-pc'].sysHost = { stat: 'web01' }; settle(s20);
+  ok(hostOf(s20.devices['br-pc']) === 'web01', 'hostnamectl 改過的照改過的');
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

@@ -18,6 +18,7 @@ import { agentOn, authorize, mibRows } from './snmp.js';
 import { ntpInfo, deviceTime, uptimeOf, SIM_EPOCH, INET_NTP, NTP_POLL } from './ops.js';
 import { serialOf } from './ha.js';
 import { CATALOG } from './model.js';
+import { hostOf } from './hostname.js';
 import { rpcDaemonAt, rpcAnswer, rpcCall } from './oncrpc.js';
 import { ikeV1Props } from './sim/tunnels.js';
 import { md5, toHex } from './hash.js';
@@ -43,15 +44,6 @@ export const VERS = {
 };
 /** 家用路由器（ASUS 的 388 版韌體）與光纖數據機的 dnsmasq */
 const DNSMASQ = { homerouter: '2.89', ont: '2.80' };
-
-/** 裝系統的時候取的主機名稱：設備名稱裡的英數字；沒有英文字母的（工程師 1、1201 號房、分店）用設備的代號 */
-export function nameHost(d) {
-  if (d.git) return 'backup';
-  const s = d.name.replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
-  return /[a-z]/.test(s) ? s : d.ansible ? 'ansible' : d.id.replace(/[^\w-]+/g, '-').toLowerCase();
-}
-/** 主機名稱（/etc/hostname；hostnamectl 改過的照改過的） */
-export const hostOf = (d) => (d.sysHost && d.sysHost.stat) || nameHost(d);
 
 // ───────────────────────── DNS ─────────────────────────
 /** 名稱（標籤格式）→ 文字（小寫的照原樣，沒有最後的點） */

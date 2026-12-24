@@ -18,7 +18,8 @@ import { zoneRecords } from '../engine/dns.js';
 import { hash } from '../engine/sim/core.js';
 import { deviceTime, SIM_EPOCH, INET_WIKI } from '../engine/ops.js';
 import { wmfReply, HAPROXY_400 } from './wmf-web.js';
-import { VERS, hostOf, bindAnswer, dnsLookup, pjsipOptions, pjsipCfg } from '../engine/udpsrv.js';
+import { VERS, bindAnswer, dnsLookup, pjsipOptions, pjsipCfg } from '../engine/udpsrv.js';
+import { hostOf } from '../engine/hostname.js';
 import { rpcDaemonAt, rpcTcpSession } from '../engine/oncrpc.js';
 import { hostKeyBlob } from '../engine/sshkeys.js';
 import { PLATFORM, xe1710, iosSshVer } from '../engine/files.js';
@@ -44,7 +45,7 @@ const fin = (dt = 0.0002) => ({ dt, close: 'fin' });
 const work = (base = 0.0003) => base * (0.8 + Math.random() * 0.6);
 
 // ───────────────────────── 版本（Ubuntu 24.04 noble 的套件） ─────────────────────────
-// VERS（各套件的版本）與 hostOf 和 UDP 的伺服器模型共用（engine/udpsrv.js）
+// VERS（各套件的版本）和 UDP 的伺服器模型共用（engine/udpsrv.js）
 export { VERS };
 
 // ───────────────────────── 一行一行的文字協定（FTP、SMTP、rsync…） ─────────────────────────

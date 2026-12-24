@@ -46,6 +46,7 @@ import { aciApply, computeAci } from './aci.js';
 import { sessionTtl } from './sim/forward.js';
 import { scriptTick } from './script.js';
 import { prepHa, haIdle, haMacs } from './ha.js';
+import { markHosts } from './hostname.js';
 import { prepVtp } from './vtp.js';
 import { prepPower } from './power.js';
 export { portalPending, portalAccept } from './portal.js';
@@ -171,6 +172,7 @@ export function recompute(state) {
     if (state.v6) recompute6(state, logEvent, computeEigrp6, computeRipng);
     nmAfter(state, Object.values(state.devices), CATALOG); // NetworkManager：拿到位址、拔線的結束那一段要不到位址的期間（IPv6 算好之後）
     state.rt.booting = booting;
+    markHosts(state);
     ucsWatch(state, transact); // UCS 的 FI 或刀鋒正在重新開機：監看服務設定檔的位址通不通
     for (const id of ids) if (isFinite(booting[id])) state.rt.pending.push({ at: state.clock + booting[id], dev: id, kind: 'boot', text: `${state.devices[id].name}：開機中` });
     state.rt.rommon = Object.fromEntries(ids.filter((id) => !isFinite(booting[id])).map((id) => [id, state.dyn.clk[id].rommon.why]));

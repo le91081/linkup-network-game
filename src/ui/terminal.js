@@ -50,7 +50,7 @@ import { jrAdd, jrEvents } from '../engine/jrlog.js';
 import { bootsOf } from '../engine/journal.js';
 import { nmConName, nmConUuid, nmUp, nmView, nmCur, nmPhase, nmGrant, nmWifiEnd, nmWifiStart, wifiFailAfter, NM_DHCP_TIMEOUT, NM_LEAD, NM_DORA, NM_V6, WIFI_JOIN, WIFI_SCAN } from '../engine/netman.js';
 import { bootIdOf, dmiOf, machineIdOf, uuidDashed } from '../engine/dmi.js';
-import { nameHost } from '../engine/udpsrv.js';
+import { nameHost } from '../engine/hostname.js';
 import { synFloodOn } from '../engine/dos.js';
 import { fortiRun } from './forticli.js';
 import { transact6, dhcp6Trace, duidOf, iaidOf, addrs6, lft6, privacy6, lookup6, src6For, pmtuRows, clearPmtu, DHCP6_PREF, DHCP6_VALID } from '../engine/sim6.js';

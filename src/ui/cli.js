@@ -78,6 +78,21 @@ const RX_ROUTING_HASH = /^sh(?:o(?:w)?)?\s+routing\s+(?:ip\s+)?hash(?:\s+(.*))?$
 const RX_EVPN_VNI = /^sh(?:o(?:w)?)?\s+bgp\s+l2vpn\s+evpn\s+vni-id\s+(\d+)$/i;
 const RX_INT_NVE = /^sh(?:o(?:w)?)?\s+int(?:e(?:r(?:f(?:a(?:c(?:e)?)?)?)?)?)?\s+nve\s*1$/i;
 const RX_SNAP_COMPARE =/^sh(?:o(?:w)?)?\s+snap(?:s(?:h(?:o(?:t(?:s)?)?)?)?)?\s+comp(?:a(?:r(?:e)?)?)?\s+(\S+)\s+(\S+)(?:\s+(sum\w*))?$/i;
+/**
+ * NX-OS 的 show ip arp [<位址>] [vrf <名稱> | all]：只有學到的，不列自己的位址；沒寫 vrf 是 default（管理介面與租戶的不在裡面）。
+ * 欄位與 Flags 的說明照 Nexus 9000 7.0(3)I7 之後的輸出
+ */
+function nxArp(st, d, { vrf = '', ip = null } = {}) {
+  const all = vrf === 'all', of = (r) => d.ifaces.find((i) => i.id === r.iface);
+  const rows = arpRows(st, d).filter((r) => of(r) && (all || (vrfOf(of(r)) || '') === vrf) && (ip == null || r.ip === ip));
+  rows.sort((a, b) => d.ifaces.indexOf(of(a)) - d.ifaces.indexOf(of(b)) || a.ip - b.ip);
+  const name = (i) => (i.bind.t === 'svi' ? 'Vlan' + i.bind.vlan : longIf(i.label)), other = vrf || ip != null ? 0 : arpRows(st, d).filter((r) => of(r) && vrfOf(of(r))).length;
+  return ['', 'Flags: * - Adjacencies learnt on non-active FHRP router', '       + - Adjacencies synced via CFSoE', '       # - Adjacencies Throttled for Glean', '       CP - Added via L2RIB, Control plane Adjacencies', '       PS - Added via L2RIB, Peer Sync',
+    '       RO - Re-Originated Peer Sync Entry', '       D - Static Adjacencies attached to down interface', '',
+    `IP ARP Table for ${all ? 'all contexts' : 'context ' + (vrf || 'default')}`, `Total number of entries: ${rows.length}`, pad('Address', 16) + pad('Age', 10) + pad('MAC Address', 16) + pad('Interface', 16) + 'Flags',
+    ...rows.map((r) => pad(fmtIp(r.ip), 16) + pad(hms(r.age), 10) + pad(dotMac(r.mac), 16) + pad(name(of(r)), 16)),
+    ...(other ? [`（另外有 ${other} 筆在別的 VRF：show ip arp vrf all）`] : [])];
+}
 const hms = (s) => { s = Math.max(0, Math.floor(s)); return [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60].map((n) => String(n).padStart(2, '0')).join(':'); };
 /** OSPF 鄰居表的 Dead Time：00:00:38、00:01:54（120 秒的 point-to-multipoint） */
 const deadT = (v) => hms(Math.max(0, Math.ceil(v)));
@@ -851,6 +866,7 @@ const SHOW = {
   },
   'show ip arp': (st, d) => SHOW['show arp'](st, d),
   'show arp': (st, d) => {
+    if (isNexus(d)) return nxArp(st, d);
     // 只有跑 ARP 的介面（乙太網路、SVI、子介面）：Loopback、Tunnel、Dialer 沒有。自己的位址 Age 是「-」；同一個介面的列在一起
     const o = ['Protocol  Address          Age (min)  Hardware Addr   Type   Interface'], learned = arpRows(st, d);
     for (const i of d.ifaces) {
@@ -3016,6 +3032,16 @@ function showOrPing(app, devId, line, print) {
   {
     const m = line.trim().match(/^sh(?:o(?:w)?)?\s+vpc\s+consistency-parameters\s+vpc\s+(\d+)$/i);
     if (m) { showVpcConsistency(st, d, +m[1]).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre')); return true; }
+  }
+  // NX-OS：show ip arp [<位址>] [vrf <名稱> | all]
+  {
+    const m = isNexus(d) && line.trim().match(/^sh(?:o(?:w)?)?\s+ip\s+arp?(?:\s+(\d+\.\d+\.\d+\.\d+))?(?:\s+vrf\s+(\S+))?$/i);
+    if (m && (m[1] || m[2])) {
+      const v = !m[2] || m[2] === 'default' ? '' : m[2];
+      if (v && v !== 'all' && !(d.vrfs || {})[v]) { print(`（沒有 ${v} 這個 VRF：show vrf 看有哪些，大小寫要一樣）`, 'hint'); return true; }
+      nxArp(st, d, { vrf: v, ip: m[1] ? parseIp(m[1]) : null }).forEach((l) => print(l, 'pre'));
+      return true;
+    }
   }
   // show ip route vrf <名稱> [connected | static | ospf | bgp | <位址> [遮罩]]
   let rvrf = '';
