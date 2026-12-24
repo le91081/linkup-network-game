@@ -76,6 +76,7 @@
 | 65 | 第 64 階段查到的 18 項（沒有新關卡，每一項都有單元測試）：nmap 的 -6 主機探索、重送與計時 ping 的來源埠、-d 的掃描統計、執行中按鍵（v / d / p / ?）；NSE 的 SSL 失敗訊息、先打招呼的伺服器送完歡迎訊息才讀指令（vsftpd、Postfix）、default 類還沒做的腳本；網際網路郵件伺服器的 STARTTLS、Postfix 與 IOS XE 的 TLS 1.3 細節；IOS 的 sysDescr 與 CDP 版本四行；vsftpd 的 FEAT 與 EPSV；www.wikipedia.org；Asterisk 對陌生來源回 401；FortiSandbox 的 OFTP；NetworkManager 要不到位址時的 45 秒、四次、封鎖 300 秒與 DHCP 修好之後等下一次 DISCOVER | — | 做 nmap、dhcpcd 與 169.254 時查到和真的不一樣的地方；使用者決定照建議做 |
 | 66 | 第 65 階段查到的 18 項（沒有新關卡，每一項都有單元測試）：nmap 的 --stats-every 測試與 -d3 的 pcap stats；MySQL 送完歡迎封包才讀；Go 的 TLS 1.3 只送一張 NewSessionTicket；vsftpd 在 EPSV ALL 之後的 PASV；Postfix 對非 SMTP 指令的回應與錯太多次的時機；FortiSandbox 的 MAC；Asterisk 的 endpoint 與 digest 驗證；IOS / IOS XE 的 show version 開頭與映像名稱；Nexus 與 SD-WAN Edge 的 sysDescr；SNMP 介面表的虛擬介面與 IP-MIB 的其他物件；Wikipedia 的網頁與反查；dig 的 OPT、COOKIE、查不到時的 SOA 與 MSG SIZE；nmcli 的裝置順序、netplan 的連線名稱、`connection up` 等連好才回來 | — | 做第 65 階段時查到和真的不一樣的地方；使用者決定照建議做 |
 | 67 | 第 66 階段查到的 26 項，做了 16 項（沒有新關卡，每一項都有單元測試）：vsftpd 的 P@SW 與 EPRT；Postfix 一行太長；curl -v 的 NewSessionTicket 與 HTTP/2；en.wikipedia.org；IOS XE 的 show ip arp、NX-OS 的 show version；dig、nslookup、host 照線路上的回答印（反查、`.local` 與不遞迴的警告、推出來的區域、NODATA、ad）；Wi-Fi 的 `nmcli connection up` 等到真的有結果、journal 的 NetworkManager 欄位、只剩數字的主機名稱。拿掉關卡用不到的 10 項 | — | 做第 66 階段時查到和真的不一樣的地方；使用者決定照建議做，之後只留會影響關卡或常用指令的 |
+| 68 | 第 67 階段查到的 5 項（沒有新關卡，每一項都有單元測試）：nslookup / host 指定要問的伺服器；沒有開轉送的 DNS 對別的名稱回 REFUSED；dig 的輸出選項（`+noall +answer` 這些）與一次查好幾個名稱；NX-OS 的 show ip arp（Flags、context、`vrf all`）；同一關裡重複的主機名稱改用設備的代號 | — | 做第 67 階段時查到和真的不一樣、會影響關卡或常用指令的地方；使用者決定照建議做 |
 
 ## 文件整理（2026-12-18）
 
@@ -280,7 +281,7 @@
 
 ## 第 68 階段：第 67 階段查到的 5 項
 
-做第 67 階段時查到、會影響關卡或常用指令的差異，你決定照建議做（2026-12-24）；第六項（curl -v 的交握照伺服器的 TLS 版本印）只有對 RouterOS 與 2960-CX 的管理網頁打 curl -v 才看得到，決定不做。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。
+做第 67 階段時查到、會影響關卡或常用指令的差異，你決定照建議做（2026-12-24）；第六項（curl -v 的交握照伺服器的 TLS 版本印）只有對 RouterOS 與 2960-CX 的管理網頁打 curl -v 才看得到，決定不做。做好的步驟寫在這裡（編號和 PLAN 一樣，新的在上面），每一步都有單元測試。收尾（2026-12-24）補上瀏覽器端測試（e2e/ui-stage68.spec.mjs：4 個測試、兩種螢幕）。
 
 - (n5) 同一關裡一樣的主機名稱（2026-12-24）：主機名稱取設備名稱裡的英數字，「業務 PC」「研發 PC」都是 `pc`，32 關裡有兩三台的提示字元一樣。重複的改用設備的代號（pc-s、pc-r、hq-pc、br-pc），沒有重複的照舊；提示字元、/etc/hostname、SNMP 的 sysName、憑證與各種歡迎訊息都跟著變。程式從 udpsrv.js 搬到新的 engine/hostname.js，每次重新計算的時候標出重複的
 - (n4) NX-OS 的 show ip arp（2026-12-24）：Nexus 原本用 IOS 的格式。照 Cisco 文件 213962（Nexus 9000，7.0(3)I7）與 ntc-templates 收的輸出改：七行 Flags 的說明、`IP ARP Table for context default`、`Total number of entries`，Age 是 00:00:57，只列學到的、不列自己的位址。沒寫 vrf 只有 default，租戶與 mgmt0 的要寫 `vrf <名稱>` 或 `vrf all`（別的 VRF 還有的話說明會提醒），也認得 `show ip arp <位址>`
