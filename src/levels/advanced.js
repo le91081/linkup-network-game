@@ -671,7 +671,7 @@ export const LEVELS2 = [
     learn: [
       { t: 'EtherChannel', d: '把多條實體線綁成一條邏輯線 (Port-channel)。STP 把它當成一條線看待，所以不會封鎖任何一條，頻寬可以全部用上。' },
       { t: 'LACP 模式', d: 'active 會主動協商，passive 只會回應。active–active 與 active–passive 可以成功，passive–passive 誰也不開口，就建不起來。' },
-      { t: '成員設定要一致', d: '同一個 Port-channel 的成員，模式、VLAN、Trunk 設定都必須相同，否則會被暫停 (suspended)。' },
+      { t: '成員設定要一致', d: '同一個 Port-channel 的成員，模式、VLAN、Trunk 設定與速率都必須相同。不一樣的那一個會被停用 (suspended)，其他的照常：網路還是通的，只是少了一條，所以不容易發現。show etherchannel summary 的 (P) 是在用、(s) 是停用；show logging 的 %EC-5-CANNOT_BUNDLE2 寫著是哪一項不同。要改設定就下在 interface port-channel 1，會一起套用到每個成員。' },
     ],
     setup: () => {
       const sw = (id, name, pos, init) => D('c2960', id, {

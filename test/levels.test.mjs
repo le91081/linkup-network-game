@@ -2722,6 +2722,8 @@ console.log('\n故障演練與模擬考');
     ['l78', 'br', 'rt-ospf-pass', ['router ospf 1', 'no passive-interface Gi0/0/0']],
     ['l64', 'gw-a', 'rt-vip', ['interface Gi0/0/1', 'standby 1 ip 10.0.10.1']],
     ['l24', 'sw-a', 'sw-lag', ['interface range Gi0/9 - 10', 'no channel-group', 'channel-group 1 mode active']],
+    ['l24', 'sw-a', 'sw-lag-member', ['interface Gi0/9', 'switchport trunk native vlan 1']],
+    ['l24', 'sw-a', 'sw-trunk-mode', ['interface port-channel 1', 'switchport mode trunk']],
     ['l08', 'sw', 'sw-native', ['interface Gi0/9', 'switchport trunk native vlan 1']],
     ['l84', 'swa', 'sw-ps', ['interface Gi0/1', 'no switchport port-security']],
     ['l91', 's1', 'vpn-psk', ['no crypto isakmp key Dmvpn!20261 address 0.0.0.0', 'crypto isakmp key Dmvpn!2026 address 0.0.0.0']],
@@ -21326,7 +21328,10 @@ console.log('\nSNMP 的虛擬介面（第 66 階段 (k12)：ifIndex 照各廠商
     && a.ift(2, 1) === 'Vlan1' && a.ifx(1, 1) === 'Vl1' && a.ift(3, 1) === 'propVirtual(53)' && a.ift(2, 10101) === 'GigabitEthernet0/1' && a.ift(2, 5001) === 'Port-channel1' && a.ift(3, 5001) === 'propVirtual(53)'
     && a.ift(2, 10501) === 'Null0' && a.ifx(1, 10501) === 'Nu0' && a.ift(3, 10501) === 'other(1)' && a.ift(5, 10501) === '4294967295' && a.ifx(15, 10501) === '10000' && a.ift(6, 10501) === '',
   '2960-CX：ifIndex 是 Vlan1 = 1、Port-channel1 = 5001、Gi0/1 – 12 = 10101 – 10112、Null0 = 10501（ifType other、10 Gbps、沒有 MAC）；ifNumber 15');
-  ok(a.ifx(15, 5001) === '2000' && a.ift(8, 5001) === 'up(1)', '　Port-channel 的速率是 up 的成員加起來（兩條 1 Gbps → ifHighSpeed 2000）');
+  LEVELS.find((l) => l.id === 'l155').solve(s155); recompute(s155);
+  const a2 = tab(s155, 'acc1');
+  ok(a.ifx(15, 5001) === '1000' && a.ift(8, 5001) === 'up(1)' && [a.ift(8, 10111), a.ift(8, 10112)].filter((x) => x === 'down(2)').length === 1 && a2.ifx(15, 5001) === '2000' && a2.ift(8, 10112) === 'up(1)',
+    '　Port-channel 的速率是在用的成員加起來（一條被停用 → ifHighSpeed 1000，都綁好 → 2000）；停用的成員 ifOperStatus 是 down');
 
   // Catalyst 9300（IOS XE 17）：照開機建立的順序連號
   const s116 = at('l116'), c = tab(s116, 'core');
@@ -23563,6 +23568,64 @@ console.log('\n常用的指令：show vlan、show ip cef、show ip dhcp pool、s
     ok(/Invalid input/.test(sh('show feature')) && /Invalid input/.test(sh('show hsrp brief')), 'NX-OS 的指令在 IOS 上不認得');
     const x = contextDiff(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], ['a', 'b', 'c', 'D', 'e', 'f', 'g', 'h', 'i']).join('|');
     ok(x.includes('! d') && x.includes('! D') && x.includes('+ i') && x.includes('*** 1,8 ****'), '差異的格式：改過的行兩邊都是 !，新增的是 +');
+  }
+}
+
+// ── Port-channel 只停用設定不一樣的那一個成員（第 72 階段） ──
+console.log('\nPort-channel 只停用設定不一樣的那一個成員（第 72 階段）');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { iosSession } = await import('../src/engine/ios.js');
+  await import('../src/ui/cli.js');
+  const { showLines } = await import('../src/engine/automation.js');
+  const { cloneState } = await import('../src/engine/model.js');
+  const box = (id) => {
+    const lv = LEVELS.find((l) => l.id === id), s = lv.setup(); settle(s); lv.solve(s); settle(s);
+    const ses = {}, on = (d) => { if (!ses[d]) { ses[d] = iosSession(() => s.devices[d], () => s); ses[d].exec('enable'); } return ses[d]; };
+    return {
+      s, lv, lag: (d, p) => s.devices[d].rt.lag[p],
+      conf: (d, ...c) => { for (const x of ['configure terminal', ...c, 'end']) on(d).exec(x); settle(s); },
+      sh: (d, c) => showLines(s, d, on(d), c).map((x) => (typeof x === 'string' ? x : x.t ?? x.text ?? '')).join('\n'),
+      goals: () => evaluate(s, lv.objectives).map((r) => r.pass),
+    };
+  };
+  {
+    const { s, conf, sh, goals, lag } = box('l24');
+    // 改的是埠號比較小的那一個：照樣是它停用，不是 Gi0/10
+    conf('sw-a', 'interface Gi0/9', 'switchport trunk native vlan 10');
+    ok(/Po1\(SU\) +LACP +Gi0\/9\(s\) Gi0\/10\(P\)/.test(sh('sw-a', 'show etherchannel summary')) && goals().join() === 'true,false,true', 'Gi0/9 的 native VLAN 不一樣：只有 Gi0/9 停用，網路照通，少一條成員的目標失敗');
+    ok(/native VLAN 是 10，Po1 是 1/.test(lag('sw-a', 'Gi0/9').why) && /收不到對端的 LACP/.test(lag('sw-c', 'Gi0/9').why) && lag('sw-c', 'Gi0/10').state === 'bundled', '這一端說得出是哪一項不同，對端是收不到 LACP');
+    const log = sh('sw-a', 'show logging'), far = sh('sw-c', 'show logging');
+    ok(/%EC-5-CANNOT_BUNDLE2: Gi0\/9 is not compatible with Po1 and will be suspended \(native vlan of Gi0\/9 is 10, Po1 id 1\)/.test(log) && /%LINEPROTO-5-UPDOWN: Line protocol on Interface GigabitEthernet0\/9, changed state to down/.test(log)
+      && /%ETC-5-L3DONTBNDL2: Gi0\/9 suspended: LACP currently not enabled on the remote port\./.test(far), '紀錄：%EC-5-CANNOT_BUNDLE2 寫出原因，對端是 %ETC-5-L3DONTBNDL2');
+    ok(/^Gi0\/9 .* suspended +trunk/m.test(sh('sw-a', 'show interfaces status')) && /^GigabitEthernet0\/9 is up, line protocol is down \(suspended\)/.test(sh('sw-a', 'show interfaces Gi0/9'))
+      && /^GigabitEthernet0\/9 .* up +down$/m.test(sh('sw-a', 'show ip interface brief')), 'show interfaces status、show interfaces、show ip interface brief：suspended、up / down');
+    ok(![sh('sw-a', 'show interfaces trunk'), sh('sw-a', 'show spanning-tree')].some((x) => /^Gi0\/9 /m.test(x)) && /Gi0\/9 和 Port-channel 不相容/.test(sh('sw-a', 'show lacp neighbor')), '停用的埠不在 show interfaces trunk、show spanning-tree 裡，也不收發 LACP');
+    const t = cloneState(s); settle(t);
+    ok(t.devices['sw-a'].rt.lag['Gi0/9'].state === 'suspended' && t.devices['sw-a'].rt.lag['Gi0/10'].state === 'bundled', '存檔再載入：停用的還是 Gi0/9');
+    conf('sw-a', 'interface Gi0/9', 'no switchport trunk native vlan');
+    ok(goals().every(Boolean) && /%EC-5-COMPATIBLE: Gi0\/9 is compatible with port-channel members/.test(sh('sw-a', 'show logging')), '改回來就重新加入（%EC-5-COMPATIBLE）');
+    // 一個一個改成新的設定：全部改完就等於改了 Port-channel
+    conf('sw-a', 'interface Gi0/10', 'switchport trunk allowed vlan 10');
+    ok(/vlan mask is different/.test(sh('sw-a', 'show logging')) && lag('sw-a', 'Gi0/10').state === 'suspended', '允許的 VLAN 不一樣：vlan mask is different');
+    conf('sw-a', 'interface Gi0/9', 'switchport trunk allowed vlan 10');
+    ok(goals().every(Boolean), '另一個成員也改成一樣：兩條都回來');
+    conf('sw-a', 'interface Gi0/9', 'switchport access vlan 10');
+    ok(goals().every(Boolean), 'Trunk 的成員 access VLAN 不同沒有關係（用不到）');
+    conf('sw-a', 'interface port-channel 1', 'switchport trunk allowed vlan 1-4094', 'interface Gi0/9', 'switchport trunk allowed vlan all');
+    ok(goals().every(Boolean), '1-4094 和 all 是一樣的設定');
+    conf('sw-a', 'interface Gi0/9', 'speed 100');
+    ok(lag('sw-a', 'Gi0/9').state === 'suspended' && lag('sw-c', 'Gi0/9').state === 'suspended' && lag('sw-a', 'Gi0/10').state === 'bundled' && /speed of Gi0\/9 is 100M, Gi0\/10 is 1000M/.test(sh('sw-c', 'show logging')), '速率不一樣：那一條在兩端都停用');
+    conf('sw-a', 'interface Gi0/9', 'speed auto', 'interface port-channel 1', 'switchport mode access', 'switchport access vlan 10');
+    ok(goals()[1] && !goals()[0], 'interface port-channel 1 改整組：成員還是一致，兩條都綁著，但是改錯了就整組不通');
+  }
+  {
+    // 靜態 (on)：對面不知道這一端停用了，照樣當成在用
+    const { s, conf, sh, goals, lag } = box('l160');
+    conf('sw', 'interface Gi0/12', 'switchport trunk native vlan 10');
+    const esx = Object.values(s.devices).find((d) => d.rt.lag.vmnic1);
+    ok(lag('sw', 'Gi0/12').state === 'suspended' && lag('sw', 'Gi0/11').state === 'bundled' && esx.rt.lag.vmnic1.state === 'bundled' && !esx.rt.lag.vmnic1.carrier && goals()[0], 'mode on：只有自己這一端停用，ESXi 那一端不會知道');
+    ok(/%EC-5-CANNOT_BUNDLE2: Gi0\/12/.test(sh('sw', 'show logging')), '　紀錄一樣寫得出原因');
   }
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');

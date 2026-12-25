@@ -14,6 +14,7 @@
 //   從 peer-link 收到的訊框，不會再從「兩邊都有成員」的 vPC 埠送出去（對方已經送過了）：vPC 的防迴圈規則
 import { parseIp, sameNet, parseMask } from './ip.js';
 import { macOf } from './sim/core.js';
+import { memberConf } from './pochan.js';
 
 export const VPC_PRIO = 32667;
 export const vpcOn = (d) => !!(d && d.features && d.features.vpc && d.vpc && d.vpc.domain != null && d.vpc.domain !== '');
@@ -87,7 +88,8 @@ export function prepVpc(state) {
     for (const n of new Set(Object.values(d.sw.ports).filter((pc) => +pc.vpc > 0).map((pc) => +pc.vpc))) {
       const a = memberPorts(d, n), b = memberPorts(peer, n);
       if (!b.length) { r.bad[n] = `${peer.name} 沒有 vPC ${n}`; continue; }
-      const sig = (D, pid) => { const pc = D.sw.ports[pid]; return `${pc.mode}/${pc.mode === 'trunk' ? pc.native + '/' + (pc.allowed || 'all') : pc.vlan}`; };
+      // 比的是兩邊 Port-channel 的設定；自己這邊有一個成員不一樣，只停用那一個成員（見 pochan.js）
+      const sig = (D, pid) => { const po = (D.rt.po || {})[+D.sw.ports[pid].lag], c = po ? po.conf : memberConf(D.sw.ports[pid]); return `${c.mode}/${c.mode === 'trunk' ? c.native + '/' + c.allowed : c.vlan}`; };
       if (sig(d, a[0]) !== sig(peer, b[0])) r.bad[n] = `兩邊的成員埠設定不一致（${d.name}：${sig(d, a[0])}；${peer.name}：${sig(peer, b[0])}）`;
     }
   }

@@ -188,7 +188,7 @@ export const DEEP_SWITCHING = {
         '都是 access 而且同一個 VLAN，或都是 Trunk 而且允許的 VLAN、native VLAN、封裝一樣。',
         '生成樹的設定（cost、PortFast、guard）一樣。',
         '不能是 SPAN 的目的埠。',
-        '設定要下在 interface Port-channel 上，它會套用到所有成員。直接改單一成員會讓那一條和其他的不一致而被停用 (suspended)。',
+        '設定要下在 interface Port-channel 上，它會套用到所有成員。直接改單一成員會讓那一條和其他的不一致而被停用 (suspended)，其他的照常在用：show interfaces status 印 suspended，紀錄裡的 %EC-5-CANNOT_BUNDLE2 寫著是哪一項不同。',
       ],
     },
     {

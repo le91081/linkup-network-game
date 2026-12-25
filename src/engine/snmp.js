@@ -77,7 +77,7 @@ function walk(state, d) {
   for (const p of d.ports) {
     const up = !!state.rt.links[d.id + ':' + p.id];
     const li = up && linkInfo(state, d.id, p.id), c = counters(state, d.id, p.id);
-    ifs[p.id] = { name: p.label, up, speed: li ? li.speed : 0, duplex: li ? li.duplex : '', in: c.ib, out: c.ob, inErr: c.crc + c.runts, outErr: c.late };
+    ifs[p.id] = { name: p.label, up, susp: ((d.rt.lag || {})[p.id] || {}).state === 'suspended', speed: li ? li.speed : 0, duplex: li ? li.duplex : '', in: c.ib, out: c.ob, inErr: c.crc + c.runts, outErr: c.late };
   }
   return { sys: { name: d.name, uptime: uptimeOf(state, d), descr: `${d.model} ${d.fw ? d.fw.ver : ''}`.trim(), location: d.mgmt.location || '', contact: d.mgmt.contact || '' }, ifs };
 }
@@ -191,7 +191,7 @@ function ifEntries(state, d, w) {
   const phys = (p) => {
     const x = w.ifs[p.id], l3 = d.ifaces.filter((i) => i.bind.t === 'port' && i.bind.port === p.id), i = l3[0], pc = d.sw && d.sw.ports[p.id], sp = x.speed || portSpeed(d, p);
     return { descr: longIf(p.label), name: p.label, type: 6, mtu: (i && +i.mtu) || 1500, bps: sp * 1e6, hs: sp, mac: i ? ifaceMac(d, i) : macOf(d.id, p.id, d.model),
-      adm: portShut(d, p.id) ? 2 : 1, oper: x.up ? 1 : 2, in: x.in, out: x.out, inErr: x.inErr, outErr: x.outErr, l3, shutObjs: [pc, i].filter(Boolean), descObj: descHost(d, p.id) };
+      adm: portShut(d, p.id) ? 2 : 1, oper: x.up && !x.susp ? 1 : 2, in: x.in, out: x.out, inErr: x.inErr, outErr: x.outErr, l3, shutObjs: [pc, i].filter(Boolean), descObj: descHost(d, p.id) };
   };
   if (!sch) { d.ports.forEach((p, k) => out.push({ idx: k + 1, ...phys(p) })); return out; }
   // 設備自己就有的（沒有對應的設定）：Null0、VoIP-Null0、unrouted VLAN、StackPort、FortiGate 的 ssl.root……
@@ -217,7 +217,7 @@ function ifEntries(state, d, w) {
   // Port-channel：成員埠在 channel-group N 裡就有；速率是 up 的成員加起來，MAC 是第一個成員的；ifAdminStatus 改的是全部成員（interface port-channel 的設定套用到成員）
   const lags = d.sw ? [...new Set(d.ports.map((p) => +(d.sw.ports[p.id] || {}).lag).filter((n) => n > 0))].sort((a, b) => a - b) : [];
   const po = (n) => {
-    const mem = d.ports.filter((p) => +((d.sw.ports[p.id] || {}).lag) === n), up = mem.filter((p) => w.ifs[p.id].up), sp = up.reduce((s, p) => s + (w.ifs[p.id].speed || portSpeed(d, p)), 0);
+    const mem = d.ports.filter((p) => +((d.sw.ports[p.id] || {}).lag) === n), up = mem.filter((p) => w.ifs[p.id].up && !w.ifs[p.id].susp), sp = up.reduce((s, p) => s + (w.ifs[p.id].speed || portSpeed(d, p)), 0);
     return { descr: (nx ? 'port-channel' : 'Port-channel') + n, name: (nx ? 'port-channel' : 'Po') + n, type: nx ? 161 : 53, mtu: 1500, bps: sp * 1e6, hs: sp, mac: macOf(d.id, mem[0].id, d.model),
       adm: mem.every((p) => portShut(d, p.id)) ? 2 : 1, oper: up.length ? 1 : 2, ...zero, l3: [], shutObjs: mem.map((p) => d.sw.ports[p.id]).filter(Boolean), descObj: null };
   };

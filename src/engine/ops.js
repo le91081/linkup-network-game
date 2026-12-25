@@ -11,6 +11,7 @@ import { mgmtSpec } from './mgmtsrc.js';
 import { parseIp, fmtIp } from './ip.js';
 import { transact, macsBehind, closeFlow, poeTable } from './sim.js';
 import { isIos, archiveRunning } from './ios.js';
+import { isNexus } from './mtu.js';
 import { eemOnLog } from './eem.js';
 import { linkInfo, CATALOG } from './model.js';
 import { ensureFlash, bootPick, isCiscoOs, IMAGES } from './files.js';
@@ -650,7 +651,9 @@ export function routerId(d) {
 }
 
 function snapshot(state, d) {
-  const s = { port: {}, errN: {}, nbr: {}, nbr6: {}, norid6: false, vrrp: {}, vbad: {}, tun: {}, gre: {}, dup: {}, dupIp: {}, pool: [], auth: {}, psv: {}, stormF: {}, poe: {}, loopinc: {} };
+  const s = { port: {}, errN: {}, nbr: {}, nbr6: {}, norid6: false, vrrp: {}, vbad: {}, tun: {}, gre: {}, dup: {}, dupIp: {}, pool: [], auth: {}, psv: {}, stormF: {}, poe: {}, loopinc: {}, lag: {} };
+  // Port-channel 的成員：綁好的 P、和 Port-channel 不相容的（x: 加上原因）、收不到 LACP 的、其他原因停用的
+  for (const [pid, l] of Object.entries(d.rt.lag || {})) s.lag[pid] = l.state === 'bundled' ? 'P' : l.state !== 'suspended' ? 'D' : l.ios ? `x:${l.vs}|${l.ios}` : l.noLacp ? 'nolacp' : 's';
   // Loop Guard 擋下的埠（每個 VLAN 各記一筆）
   for (const [pid, vl] of Object.entries((d.rt.stp && d.rt.stp.loopinc) || {})) for (const v of vl) s.loopinc[pid + '|' + v] = true;
   const shutIf = (pid) => d.ifaces.some((i) => i.shut && i.bind.t === 'port' && i.bind.port === pid);
@@ -786,6 +789,15 @@ function diffDevice(state, d, a, b) {
     if (now === 'on') { ev(7, 'ILPOWER-7-DETECT', `Interface ${label(pid)}: Power Device detected: IEEE PD`); ev(5, 'ILPOWER-5-POWER_GRANTED', `Interface ${label(pid)}: Power granted`); }
     else if (now === 'denied') ev(5, 'ILPOWER-5-ILPOWER_POWER_DENY', `Interface ${label(pid)}: inline power denied. Reason: insufficient power`);
     else if (was === 'on' && !now) ev(5, 'ILPOWER-5-IEEE_DISCONNECT', `Interface ${label(pid)}: PD removed`);
+  }
+  // EtherChannel 的成員停用與恢復（舊的快照沒有 lag）。NX-OS 的訊息不一樣，不記
+  if (ios && a.lag && !isNexus(d)) for (const pid of new Set([...Object.keys(a.lag), ...Object.keys(b.lag)])) {
+    const was = a.lag[pid], now = b.lag[pid], S = label(pid), bad = (x) => !!x && !['P', 'D'].includes(x);
+    if (was === now) continue;
+    if (now && now.startsWith('x:')) { const [vs, text] = now.slice(2).split('|'); ev(5, 'EC-5-CANNOT_BUNDLE2', `${S} is not compatible with ${vs} and will be suspended (${text})`); }
+    else if (was && was.startsWith('x:') && b.port[pid] === 'up') ev(5, 'EC-5-COMPATIBLE', `${S} is compatible with port-channel members`);
+    if (now === 'nolacp') ev(5, 'ETC-5-L3DONTBNDL2', `${S} suspended: LACP currently not enabled on the remote port.`);
+    if (b.port[pid] === 'up' && bad(now) !== bad(was) && (bad(now) || a.port[pid] === 'up')) ev(5, 'LINEPROTO-5-UPDOWN', `Line protocol on Interface ${longIf(S)}, changed state to ${bad(now) ? 'down' : 'up'}`);
   }
   // Tunnel 介面
   for (const [id, now] of Object.entries(b.gre || {})) {

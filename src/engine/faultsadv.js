@@ -76,6 +76,11 @@ export function advancedFaults(state, d, add, bump) {
     for (const [n, g] of groups) {
       const bad = g.mode === 'on' ? 'active' : 'on';
       add('sw-lag', d, 'EtherChannel', `${d.name} 往 ${g.to} 的 Port-channel ${n} 被改成 mode ${bad}（應該是 ${g.mode}）：一端用 LACP 協商、另一端是固定綁定，兩端綁不起來`, (s) => { for (const id of g.ports) dev(s).sw.ports[id].lagMode = bad; });
+      // 只有一個成員的設定不一樣：那一條被停用，其他的照常。要看成員數的目標才會發現（NX-OS 的成員不能單獨改，不會有這種事）
+      if (g.ports.length > 1 && !isNexus(d)) for (const id of g.ports) {
+        const pc = d.sw.ports[id], wrong = pc.mode === 'trunk' && d.sw.vlans.map((v) => v.id).find((v) => v !== +pc.native && v !== 1);
+        if (wrong) add('sw-lag-member', d, 'EtherChannel', `${d.name} 的 ${id}（Port-channel ${n} 的成員）的 Native VLAN 被改成 ${wrong}（應該是 ${pc.native}）：和 Port-channel 不一樣，只有這一條被停用`, (s) => { dev(s).sw.ports[id].native = wrong; });
+      }
     }
   }
 

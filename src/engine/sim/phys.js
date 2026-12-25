@@ -2,6 +2,7 @@
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { patchThrough } from '../patch.js';
 import { prepVpc, lagIdentity } from '../vpc.js';
+import { mostCommon, preparePo, rememberPo } from '../pochan.js';
 import { stackPortDown } from '../stack.js';
 import { stpPrio, stpMode, stpTimersCfg, uplinkFast, backboneFast, isMst, mstKey, bpduFilterIf, bpduGuardOn, loopGuardOn , udldOn } from '../stpcfg.js';
 import { CABLES, CATALOG, DAC_MARGIN, DTP_MODELS, POE_CLASS_W, poeMax, cableDist, cableKind, cableMax, linkInfo, fiberLink, looseNext, portOf, portSpeed } from '../model.js';
@@ -433,32 +434,53 @@ export function prepVoice(state) {
 }
 
 export function prepLag(state) {
-  prepVpc(state); // Nexus 的 vPC：先決定對端、peer-link、keepalive 與角色
   const rt = state.rt, groups = new Map();
   const lagOf = (D, pid) => (isVlanSw(D) && isBridgePort(D, pid) && +D.sw.ports[pid].lag > 0 ? D.sw.ports[pid] : null);
+  const labelOf = (D, pid) => (portOf(D, pid) || {}).label || pid;
   for (const d of Object.values(state.devices)) {
     if (!isVlanSw(d)) continue;
-    for (const [pid, pc] of Object.entries(d.sw.ports)) if (+pc.lag > 0) d.rt.lag[pid] = { state: 'down', why: '沒有連線', id: +pc.lag };
-  }
-  const suspend = (c, why) => {
-    for (const e of [c.a, c.b]) {
-      const D = state.devices[e.dev];
-      if (lagOf(D, e.port)) D.rt.lag[e.port] = { state: 'suspended', why, id: +D.sw.ports[e.port].lag };
+    const mem = [];
+    for (const [pid, pc] of Object.entries(d.sw.ports)) {
+      if (!(+pc.lag > 0)) continue;
+      d.rt.lag[pid] = { state: 'down', why: '沒有連線', id: +pc.lag };
+      if (lagOf(d, pid)) mem.push([pid, pc, !!rt.links[d.id + ':' + pid]]);
     }
+    preparePo(state, d, mem); // 每個 Port-channel 的設定，以及和它不一樣的成員
+  }
+  prepVpc(state); // Nexus 的 vPC：先決定對端、peer-link、keepalive 與角色
+  const mark = (e, x) => { const D = state.devices[e.dev], pc = lagOf(D, e.port); if (pc) D.rt.lag[e.port] = { ...x, id: +pc.lag }; };
+  const isOn = (pc) => (pc.lagMode || 'active') === 'on';
+  // noLacp：這一端用 LACP，對面沒有送（IOS 記的是 %ETC-5-L3DONTBNDL2）；vs、ios：和誰不相容、原因（%EC-5-CANNOT_BUNDLE2）
+  const suspend = (c, why, noLacp) => {
+    for (const e of [c.a, c.b]) { const pc = lagOf(state.devices[e.dev], e.port); mark(e, { state: 'suspended', why, ...(noLacp && pc && !isOn(pc) ? { noLacp: true } : {}) }); }
     rt.cable[c.id] = 'susp';
   };
+  const lone = [];
   for (const c of state.cables) {
     if (rt.cable[c.id] !== 'up') continue;
     const A = state.devices[c.a.dev], B = state.devices[c.b.dev];
     const la = lagOf(A, c.a.port), lb = lagOf(B, c.b.port);
     if (!la && !lb) continue;
-    if (!la || !lb) { suspend(c, `對端 ${(la ? B : A).name} 的連接埠沒有加入 Port-channel`); continue; }
+    // 成員的設定和自己的 Port-channel 不一樣：只有這一條停用。停用的埠不送 LACP，對面用 LACP 的也跟著停用；
+    // 對面是靜態 (on) 的話不會知道，照樣當成在用
+    const oa = la && A.rt.po[+la.lag].odd[c.a.port], ob = lb && B.rt.po[+lb.lag].odd[c.b.port];
+    if (oa || ob) {
+      for (const [e, pc, mine, o, X, theirs] of [[c.a, la, oa, c.b, B, ob], [c.b, lb, ob, c.a, A, oa]]) {
+        if (!pc) continue;
+        if (mine) mark(e, { state: 'suspended', why: `${labelOf(state.devices[e.dev], e.port)} 的設定和 Port-channel 不一樣：${mine.zh}`, vs: `Po${+pc.lag}`, ios: mine.ios });
+        else if (isOn(pc)) { mark(e, { state: 'bundled', carrier: false }); lone.push(e); }
+        else mark(e, { state: 'suspended', why: `收不到對端的 LACP：${X.name} 的 ${labelOf(X, o.port)} 被停用了（${theirs.zh}）`, noLacp: true });
+      }
+      rt.cable[c.id] = 'susp';
+      continue;
+    }
+    if (!la || !lb) { suspend(c, `對端 ${(la ? B : A).name} 的連接埠沒有加入 Port-channel`, true); continue; }
     const ma = la.lagMode || 'active', mb = lb.lagMode || 'active';
-    if ((ma === 'on') !== (mb === 'on')) { suspend(c, '一端是靜態 (on)、另一端是 LACP，模式不相容'); continue; }
+    if ((ma === 'on') !== (mb === 'on')) { suspend(c, '一端是靜態 (on)、另一端是 LACP，模式不相容', true); continue; }
     // vPC 被暫停（secondary 在 peer-link 斷線時、或設定不一致）：這一端的成員埠不參與協商
     const vs = [[A, c.a.port, la], [B, c.b.port, lb]].map(([D, pid, l]) => (+l.vpc > 0 && D.rt.vpc && (D.rt.vpc.susp || (D.rt.vpc.role === 'secondary' && D.rt.vpc.bad[+l.vpc])) ? `${D.name} 的 vPC ${+l.vpc} 被暫停：${D.rt.vpc.susp ? D.rt.vpc.why : D.rt.vpc.bad[+l.vpc]}` : null)).find(Boolean);
-    if (vs) { suspend(c, vs); continue; }
-    if (ma === 'passive' && mb === 'passive') { suspend(c, '兩端都是 LACP passive，沒有任何一端主動發起協商'); continue; }
+    if (vs) { suspend(c, vs, true); continue; }
+    if (ma === 'passive' && mb === 'passive') { suspend(c, '兩端都是 LACP passive，沒有任何一端主動發起協商', true); continue; }
     const sa = lagIdentity(state, A, c.a.port), sb = lagIdentity(state, B, c.b.port); // vPC：兩台 Nexus 報出同一個身分
     const key = sa < sb ? sa + '|' + sb : sb + '|' + sa;
     if (!groups.has(key)) groups.set(key, []);
@@ -468,22 +490,28 @@ export function prepLag(state) {
   for (const key of groups.keys()) for (const s of key.split('|')) (owner[s] ||= []).push(key);
   // LACP：成員接到不同的對端（system ID 不一樣）時，只留先協商好的那一個對端，其他的 suspended；已經綁好的不會因為另一條線接上來就換掉
   const was = (state.dyn && state.dyn.lagPeer) || {}, keep = {}, now = {};
-  const lacp = (key) => groups.get(key).every((c) => [c.a, c.b].every((e) => (state.devices[e.dev].sw.ports[e.port].lagMode || 'active') !== 'on'));
+  const lacp = (key) => groups.get(key).every((c) => [c.a, c.b].every((e) => !isOn(state.devices[e.dev].sw.ports[e.port])));
+  const wasPhy = (state.dyn && state.dyn.lagPhy) || {}, nowPhy = {};
   for (const [s, keys] of Object.entries(owner)) if (keys.length > 1 && keys.every(lacp)) keep[s] = keys.includes(was[s]) ? was[s] : keys[0];
-  for (const [key, list] of groups) {
-    let why = key.split('|').some((s) => (keep[s] ? keep[s] !== key : owner[s].length > 1)) ? '同一個 Port-channel 的成員接到了不同的對端' + (lacp(key) ? '（LACP 的 system ID 不一樣）：只留先協商好的那一個' : '') : '';
-    if (!why) {
-      const sig = {};
-      for (const c of list) {
-        for (const e of [c.a, c.b]) {
-          const pc = state.devices[e.dev].sw.ports[e.port];
-          (sig[e.dev] ||= new Set()).add(`${pc.mode}/${pc.vlan}/${pc.native}/${pc.allowed}`);
-        }
-      }
-      if (Object.values(sig).some((s) => s.size > 1)) why = '成員埠的模式或 VLAN 設定不一致';
-    }
-    if (why) { list.forEach((c) => suspend(c, why)); continue; }
+  for (const [key, all] of groups) {
+    const why = key.split('|').some((s) => (keep[s] ? keep[s] !== key : owner[s].length > 1)) ? '同一個 Port-channel 的成員接到了不同的對端' + (lacp(key) ? '（LACP 的 system ID 不一樣）：只留先協商好的那一個' : '') : '';
+    if (why) { all.forEach((c) => suspend(c, why)); continue; }
     for (const s of key.split('|')) now[s] = key;
+    // 速率、雙工也要一樣：和已經綁好的不同的那一條停用（兩端看到的都一樣）
+    const phy = all.map((c) => { const li = linkInfo(state, c.a.dev, c.a.port) || {}; return { c, speed: li.speed, half: li.duplex === 'half' || li.peerDuplex === 'half', key: `${li.speed}/${li.duplex === 'half' || li.peerDuplex === 'half' ? 'half' : 'full'}` }; });
+    const ref = phy.find((x) => x.key === wasPhy[key]) || phy.find((x) => x.key === mostCommon(phy.map((y) => y.key)));
+    nowPhy[key] = ref.key;
+    for (const x of phy) {
+      if (x.key === ref.key) continue;
+      for (const s of ['a', 'b']) {
+        const D = state.devices[x.c[s].dev], me = labelOf(D, x.c[s].port), re = [ref.c.a, ref.c.b].find((e) => e.dev === D.id), po = re ? labelOf(D, re.port) : `Po${+D.sw.ports[x.c[s].port].lag}`;
+        const sp = x.speed !== ref.speed, dup = (h) => (h ? 'half' : 'full');
+        mark(x.c[s], { state: 'suspended', why: sp ? `${me} 的速率是 ${x.speed} Mbps，其他成員是 ${ref.speed} Mbps` : `${me} 是${x.half ? '半' : '全'}雙工，其他成員是${ref.half ? '半' : '全'}雙工`,
+          vs: po, ios: sp ? `speed of ${me} is ${x.speed}M, ${po} is ${ref.speed}M` : `duplex of ${me} is ${dup(x.half)}, ${po} is ${dup(ref.half)}` });
+      }
+      rt.cable[x.c.id] = 'susp';
+    }
+    const list = phy.filter((x) => x.key === ref.key).map((x) => x.c);
     list.forEach((c, n) => {
       for (const e of [c.a, c.b]) {
         const D = state.devices[e.dev];
@@ -492,7 +520,9 @@ export function prepLag(state) {
       if (n > 0) rt.cable[c.id] = 'lag';
     });
   }
-  if (Object.keys(now).length) (state.dyn ||= {}).lagPeer = now; else if (state.dyn) delete state.dyn.lagPeer;
+  for (const e of lone) { const D = state.devices[e.dev], l = D.rt.lag[e.port]; l.size = Object.values(D.rt.lag).filter((x) => x.id === l.id && x.state === 'bundled').length; }
+  for (const [k, v] of [['lagPeer', now], ['lagPhy', nowPhy]]) if (Object.keys(v).length) (state.dyn ||= {})[k] = v; else if (state.dyn) delete state.dyn[k];
+  rememberPo(state);
 }
 
 /** 每個 VLAN 各算一棵生成樹（近似 Rapid PVST+） */

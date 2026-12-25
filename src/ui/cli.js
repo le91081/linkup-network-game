@@ -89,6 +89,8 @@ function ifDesc(st, d, p) {
 const BADCMD = ["% Invalid command at '^' marker."], BADNX = ['% Invalid input detected（這是 NX-OS 的指令）'];
 const isTunIf = (i) => i.bind && i.bind.t === 'gre';
 const isSw = (d) => !!d.sw && d.sw.mode === 'vlan';
+/** Port-channel 停用的成員：有燈號，line protocol 是 down */
+const poSusp = (d, pid) => ((d.rt.lag || {})[pid] || {}).state === 'suspended';
 const dotMac = (m) => m.replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
 const RX_ROUTING_HASH = /^sh(?:o(?:w)?)?\s+routing\s+(?:ip\s+)?hash(?:\s+(.*))?$/i;
 const RX_EVPN_VNI = /^sh(?:o(?:w)?)?\s+bgp\s+l2vpn\s+evpn\s+vni-id\s+(\d+)$/i;
@@ -263,7 +265,7 @@ const SHOW = {
         if (!isBridgePort(d, p.id)) continue;
         const up = !!st.rt.links[d.id + ':' + p.id];
         if (!up && !d.sw.ports[p.id].shut) continue;
-        o.push(pad(longIf(p.label), 24) + pad('unassigned', 16) + pad('YES unset', 11) + pad(d.sw.ports[p.id].shut ? 'administratively down' : 'up', 22) + (up ? 'up' : 'down'));
+        o.push(pad(longIf(p.label), 24) + pad('unassigned', 16) + pad('YES unset', 11) + pad(d.sw.ports[p.id].shut ? 'administratively down' : 'up', 22) + (up && !poSusp(d, p.id) ? 'up' : 'down'));
       }
     }
     return o;
@@ -720,7 +722,8 @@ const SHOW = {
     for (const [pid, l] of e) proto[l.id] ??= ((d.sw && d.sw.ports[pid]) || {}).lagMode === 'on' ? (isNexus(d) ? 'NONE' : '-') : 'LACP';
     for (const [pid, l] of e) (by[l.id] ||= []).push(`${pid}(${l.state === 'bundled' ? 'P' : l.state === 'suspended' ? 's' : 'D'})`);
     return ['Flags:  P - bundled in port-channel   s - suspended   D - down', '', pad('Group', 7) + pad('Port-channel', 14) + pad('Protocol', 10) + 'Ports',
-      ...Object.entries(by).map(([id, ps]) => pad(id, 7) + pad(`Po${id}(S${ps.some((x) => x.endsWith('(P)')) ? 'U' : 'D'})`, 14) + pad(proto[id], 10) + ps.join(' '))];
+      ...Object.entries(by).map(([id, ps]) => pad(id, 7) + pad(`Po${id}(S${ps.some((x) => x.endsWith('(P)')) ? 'U' : 'D'})`, 14) + pad(proto[id], 10) + ps.join(' ')),
+      ...e.filter(([, l]) => l.state === 'suspended').map(([pid, l]) => `（${l.why.startsWith(pid) ? '' : pid + ' 被停用：'}${l.why}）`)];
   },
   'show port-security': (st, d) => {
     if (!isSw(d)) return ['% 這個指令只適用於交換器'];
@@ -1162,7 +1165,7 @@ const SHOW = {
       const pc = d.sw && d.sw.ports[p.id];
       const up = !!st.rt.links[d.id + ':' + p.id];
       const li = up && linkInfo(st, d.id, p.id);
-      const status = pc && pc.shut ? 'disabled' : d.rt.err[p.id] ? 'err-disabled' : d.sw && spanDest(d, p.id) ? 'monitoring' : up ? 'connected' : 'notconnect';
+      const status = pc && pc.shut ? 'disabled' : d.rt.err[p.id] ? 'err-disabled' : d.sw && spanDest(d, p.id) ? 'monitoring' : up ? (poSusp(d, p.id) ? 'suspended' : 'connected') : 'notconnect';
       const vlan = !pc || pc.mode === 'routed' ? 'routed' : isTrunk(d, p.id) ? 'trunk' : pc.vlan;
       // 前面有 a- 的是自動協商出來的結果，沒有的是手動寫死的設定
       const cfg = phyConfig(d, p.id);
@@ -2334,7 +2337,7 @@ function ifaceDetail(st, d, p) {
   const admin = (pc && pc.shut) || (i && i.shut);
   const L = longIf(p.label);
   const state = admin ? 'is administratively down, line protocol is down (disabled)' : err ? 'is down, line protocol is down (err-disabled)'
-    : d.sw && spanDest(d, p.id) ? `is up, line protocol is down (monitoring)` : up ? `is up, line protocol is up${pc ? ' (connected)' : ''}` : `is down, line protocol is down${pc ? ' (notconnect)' : ''}`;
+    : d.sw && spanDest(d, p.id) ? `is up, line protocol is down (monitoring)` : up && poSusp(d, p.id) ? 'is up, line protocol is down (suspended)' : up ? `is up, line protocol is up${pc ? ' (connected)' : ''}` : `is down, line protocol is down${pc ? ' (notconnect)' : ''}`;
   const mac = (i && i.rt && i.rt.mac) || (d.ifaces.find((x) => x.rt && x.rt.mac) || { rt: {} }).rt.mac || '0000.0000.0000';
   const li = up && linkInfo(st, d.id, p.id), cfg = phyConfig(d, p.id);
   const c = counters(st, d.id, p.id), clr = clearedAt(st, d.id, p.id);

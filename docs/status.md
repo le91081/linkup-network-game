@@ -74,7 +74,7 @@
 | STP | 每個 VLAN 一棵樹（近似 Rapid PVST+）、根橋優先權、阻擋埠 | 8-1、10-6 |
 | STP 計時 | 邊緣埠 listening + learning 共 30 秒、PortFast、交換器之間 2 秒；傳統的 PVST+（`spanning-tree mode pvst`，圖形介面的模式選單）：交換器之間的線、備援的埠接手都要 listening、learning，直接的故障 30 秒、間接的故障先等 max age 共 50 秒，`show spanning-tree` 的 `protocol ieee`、Altn BLK → LSN → LRN → FWD；Rapid PVST+ 接到傳統的鄰居（P2p Peer(STP)）Designated 埠退回用計時器；每個 VLAN 的 `hello-time`、`forward-time`、`max-age`（根橋的值才有用）；UplinkFast、BackboneFast；`show spanning-tree root`、`bridge`、`uplinkfast`、`backbonefast` | 8-1、10-11 |
 | BPDU Guard、Root Guard | 違規的埠會被擋下並說明原因；Root Guard 比的是每個 VLAN 的 root ID（只調某一個 VLAN 的優先權也判斷得對），記錄寫得出是哪一個 VLAN | 6-6、10-6 |
-| EtherChannel | LACP active / passive、on；兩端模式不相容、成員接到不同對端都會偵測；成員接到不同對端時先協商好的那一個留著，其他的 suspended；綁好之後 `show spanning-tree`、`show interfaces trunk` 只列 Port-channel | 8-2、19-4 |
+| EtherChannel | LACP active / passive、on；兩端模式不相容、成員接到不同對端都會偵測；成員接到不同對端時先協商好的那一個留著，其他的 suspended；成員的模式、VLAN、速率或雙工和 Port-channel 不一樣，只停用那一個，其他的照常（`%EC-5-CANNOT_BUNDLE2` 寫出原因，`show interfaces status` 印 suspended）；綁好之後 `show spanning-tree`、`show interfaces trunk` 只列 Port-channel | 8-2、19-4 |
 | ARP | 廣播詢問、快取、逐筆逾時、介面斷線時清除、`clear arp` | 1-1、6-5、18-1 |
 | MAC 位址表 | 從實際的流量學習、300 秒過期（可調整）、斷線與生成樹拓撲改變時清除、不認得的目的 MAC 會泛洪；`show mac address-table`、`clear mac address-table dynamic`；表真的決定訊框送到哪裡：靜態項目指到別的埠、同一個 VLAN 兩張網卡用同一個 MAC（主機的 `sudo ip link set dev eth0 address`、`ethtool -P`）時送錯地方，`%SW_MATM-4-MACFLAP_NOTIF`；HSRP / VRRP 的虛擬 MAC 由 Active 的 Hello 更新 | 11-9、18-2 |
 | 靜態 MAC 項目 | `mac address-table static <MAC> vlan <V> interface <埠> \| drop`：不會老化、不會被動態學習蓋掉（MAC 偽造搬不走它），drop 丟掉那個 MAC 的訊框；MAC 位址表有容量（2960 8,192 筆、9300 32K、Nexus 92K），`show mac address-table count \| static \| interface` | 6-10 |
@@ -391,7 +391,7 @@
 | 參考解法 | 提示看完之後可以看參考解法改了哪些地方（Cisco 設備是 running-config 的差異，其他設備列出改了哪些欄位、接了哪些線），也可以讓它示範一次（重置、套用、自動跑測試，不計星） | — |
 | 關卡編輯 | 自由模式的「關卡設計」：名稱、任務說明、提示、鎖定設備，試玩、存成自訂關卡、匯出與匯入關卡檔；學習卡、已知資訊、設定檢查目標還沒做（暫時不做，見 PLAN） | — |
 | 評分 | 實際作答時間（對照依目標數估計的標準時間）、提示、完整測試次數 → S / A / B / C；設定變更次數只供參考 | — |
-| 隨機故障 | 故障演練：從做好的網路隨機改壞 1 – 3 個地方（51 種故障：主機、交換、路由、BGP / EIGRP / OSPF、HSRP / VRRP、EtherChannel、VPN、IPv6、MPLS、VXLAN、雲端、Wi-Fi；在副本上驗證會讓目標失敗），238 關裡有 219 關可以練、可以限時、揭曉答案 | — |
+| 隨機故障 | 故障演練：從做好的網路隨機改壞 1 – 3 個地方（52 種故障：主機、交換、路由、BGP / EIGRP / OSPF、HSRP / VRRP、EtherChannel、VPN、IPv6、MPLS、VXLAN、雲端、Wi-Fi；在副本上驗證會讓目標失敗），238 關裡有 219 關可以練、可以限時、揭曉答案 | — |
 | 模擬考模式 | CCNA / Network+，限時、依領域比重抽題、交卷後依領域計分與逐題解說；實作題用限時的故障演練練習 | — |
 | 題庫進階 | 錯題本：測驗、小考、模擬考答錯的題目照間隔重複排程（1 → 3 → 7 → 14 → 30 天，答錯回到第一盒），頂端列顯示到期題數 | — |
 | 名詞表 | 知識庫（K 鍵或任務面板的「知識庫」：寬的閱讀視窗，可以「釘在左側」變回側邊欄）：214 則觀念 / 技術 / 演算法，12 類（其中 83 則有「深入了解」：原理細節、設定範例、驗證指令、常見考點，閱讀視窗有每一篇的小節目錄），每則有摘要、說明、流程或演算法步驟、圖（欄位、訊息往來、表格、子網路位元）、常見錯誤、指令、相關觀念與練習的關卡；搜尋；這一關會用到的觀念；關卡說明、學習筆記與提示裡的名詞連結（滑鼠移上去看摘要、點一下開文章）。名詞連結看上下文（`src/data/kb/context.js`：同一個詞不同意思時不連或改連，連字號接起來的名稱裡的縮寫不連），「這一關用到的觀念」要標籤、學習卡標題或多段內文對得上才列，有歧義的標籤要內文佐證；測試裡有 38 個連錯過的例子與 25 個關卡的對照 | — |

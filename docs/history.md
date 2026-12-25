@@ -5,7 +5,7 @@
 
 每個階段做了什麼、為了什麼做的。當初依「對真實度的幫助」與「相依關係」排列，前面的做完後面才做得起來。「關卡」欄是那個階段新增的關卡；「功能總表第 N 節」指 [status.md](status.md) 的各節，「設計紀錄」是 [design.md](design.md)。
 
-第 1 – 67 階段做完了。第 64 階段主機終端機的 `lsof` 與 `nmap`、沒有 DHCP 時的 169.254 做的步驟寫在表格下面；等你決定的在 [PLAN.md](../PLAN.md)。
+第 1 – 72 階段做完了。第 64 階段主機終端機的 `lsof` 與 `nmap`、沒有 DHCP 時的 169.254 做的步驟寫在表格下面；等你決定的在 [PLAN.md](../PLAN.md)。
 
 | 階段 | 內容 | 關卡 | 理由 |
 | --- | --- | --- | --- |
@@ -80,6 +80,7 @@
 | 69 | 第 68 階段查到的 2 項（沒有新關卡，每一項都有單元測試）：IOS / IOS XE 的 show ip arp 沒寫 vrf 只列全域路由表、可以指定 vrf 與位址；dig 的 `+tcp`、`+norecurse`、`+trace`，網際網路上多了根、TLD 與各網域的權威伺服器 | — | 做第 68 階段時查到和真的不一樣、會影響關卡或常用指令的地方；使用者決定兩項都做 |
 | 70 | 再檢查一次之後的建議：關卡選單搜尋內文；故障演練多 28 種故障、多 32 關可以練；複選題與 56 題新題目；NX-OS 的排程與設備上的 Python、MDS 的升級與安全、UCS 的帳號與角色；第 20 章三關總驗收 | 4-15、4-16、4-17、20-3、20-4、20-5、21-11 | 你要再檢查一次並提建議，決定指令留到最後、先做其他的 |
 | 71 | 工作上最常打的指令：Catalyst、路由器與 Nexus 的查看指令，NX-OS 的 OSPF 寫法，`clear line` | — | 上一批刻意留到最後的一項 |
+| 72 | Port-channel 只停用設定不一樣的那一個成員，不再整組停用；紀錄與查看指令說得出是哪一個、為什麼 | — | 你決定照真機改 |
 
 ## 文件整理（2026-12-18）
 
@@ -398,3 +399,13 @@
 - 做的時候看到的一個小錯：(f4) `show inventory` 的說明印兩次廠牌（Cisco Cisco ISR 4331）
 - 新的 19 個查看指令在 238 關的每一台 Cisco 設備上各跑一次（約一萬次），沒有當掉、沒有印出 undefined
 - 測試：單元測試新的一段（19 項）；瀏覽器端測試多一個檔（e2e/ui-stage73.spec.mjs，3 項）。完整的測試：單元測試 4778 項、瀏覽器端測試 1111 項全部通過
+
+## 第 72 階段：Port-channel 只停用設定不一樣的那一個成員（2026-12-25）
+
+以前有一個成員的設定不一樣，整個 Port-channel 都停用。真的 Catalyst 只停用那一個，其他的照常轉送，你決定照真機改：
+
+- (q1) 新的 engine/pochan.js：每個成員各自和 Port-channel 比，模式、access VLAN、native VLAN、允許的 VLAN 不一樣就停用那一個；Trunk 的成員不看 access VLAN，`all` 和 `1-4094` 算一樣。速率與雙工也要一樣，不同的那一條在兩端都停用。停用的埠不送 LACP，對面用 LACP 的也跟著停用；對面是靜態 (on) 的不知道，照樣當成在用。Nexus 的 vPC 比的是兩邊 Port-channel 的設定
+- (q2) 紀錄照 IOS 印：`%EC-5-CANNOT_BUNDLE2: Gi0/9 is not compatible with Po1 and will be suspended (native vlan of Gi0/9 is 10, Po1 id 1)`、改回來的 `%EC-5-COMPATIBLE`、對端的 `%ETC-5-L3DONTBNDL2`。`show interfaces status` 印 suspended，`show interfaces` 印 `is up, line protocol is down (suspended)`；`show etherchannel summary` 底下、連接埠的進階設定、點那條線的選單都寫出原因。停用的埠不再出現在 `show spanning-tree`、`show interfaces trunk`，SNMP 的 ifOperStatus 是 down、Port-channel 的速率只加在用的成員
+- (q3) 故障演練的 Trunk 故障改在整個 Port-channel 上，不然只少一條線、目標不會失敗；多一種「只有一個成員的 native VLAN 不一樣」，給要看成員數的關卡用（51 → 52 種）。8-2 的學習卡與知識庫照新的行為寫
+- 238 關的開場與解完兩種狀態，每一台的 Port-channel 成員和改之前完全一樣
+- 測試：單元測試新的一段（15 項）、故障演練多兩種；瀏覽器端測試多一個檔（e2e/ui-stage74.spec.mjs，1 項）。完整的測試：單元測試 4793 項、瀏覽器端測試 1113 項全部通過

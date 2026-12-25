@@ -404,6 +404,11 @@ export function closeModal() { if (modalClose) modalClose(); }
 export const modalOpen = () => !!modalClose;
 
 let popover = null;
+/** 這條線為什麼在 Port-channel 裡被停用：先看設定不相容的那一端，對端只是跟著停用 */
+function suspWhy(st, c) {
+  const l = [c.a, c.b].map((e) => ((st.devices[e.dev].rt.lag || {})[e.port])).filter((x) => x && x.state === 'suspended');
+  return (l.find((x) => x.ios) || l[0] || {}).why || '兩端的設定不相容';
+}
 function onDocDown(e) { if (popover && !popover.contains(e.target)) closePopover(); }
 export function closePopover() {
   if (!popover) return;
@@ -518,7 +523,7 @@ export function openCableMenu(app, cableId, x, y) {
     st.rt.why[c.id] && h('span', { class: 'note warn', text: '沒有燈號：' + st.rt.why[c.id] }),
     st.rt.cable[c.id] === 'blocked' && h('span', { class: 'note muted', text: '這條線被 STP 封鎖當作備援，其他路徑斷掉時會自動啟用。' }),
     fiberBox(app, c, A, B, x, y),
-    st.rt.cable[c.id] === 'susp' && h('span', { class: 'note warn', text: 'Port-channel 兩端的設定不相容，成員被暫停。' }),
+    st.rt.cable[c.id] === 'susp' && h('span', { class: 'note warn', text: `這條線在 Port-channel 裡被停用：${suspWhy(st, c)}` }),
     button('拔除這條線', { ic: 'unplug', small: true, onclick: () => { removeCable(st, cableId); closePopover(); toast('已拔除網路線'); app.changed(); app.renderPanel(); } }));
   document.body.append(popover);
   // 光纖的選單比較高：超出視窗下緣就往上移

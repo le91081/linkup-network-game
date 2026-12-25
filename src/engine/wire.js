@@ -1101,8 +1101,9 @@ export function background(state, { isBridge, uptime0, explore }) {
         send(d, p.id, { proto: 'dtp', smac, dmac: CDP_MAC, dtp: { mode: pc.mode === 'trunk' ? 'trunk' : pc.mode.replace('dynamic-', ''), status: d.rt.dtp && d.rt.dtp[p.id] ? d.rt.dtp[p.id].oper : '' } }, 30, 'dtp');
       }
       // LACP：active 的成員埠每 30 秒送一個 LACPDU（slow）；passive 要先聽到對方的才會回
-      if (+pc.lag > 0 && (pc.lagMode || 'active') !== 'on') {
-        const o = state.devices[l.dev], opc = o && o.sw && o.sw.ports && o.sw.ports[l.port], peer = opc && +opc.lag > 0 && (opc.lagMode || 'active') !== 'on' ? opc : null;
+      const odd = (x, pid) => !!((x.rt.lag || {})[pid] || {}).ios; // 和 Port-channel 不相容、被停用的成員不送 LACP
+      if (+pc.lag > 0 && (pc.lagMode || 'active') !== 'on' && !odd(d, p.id)) {
+        const o = state.devices[l.dev], opc = o && o.sw && o.sw.ports && o.sw.ports[l.port], peer = opc && +opc.lag > 0 && (opc.lagMode || 'active') !== 'on' && !odd(o, l.port) ? opc : null;
         const mode = pc.lagMode || 'active';
         if (mode === 'active' || (peer && (peer.lagMode || 'active') === 'active')) {
           const idx = (x, pid) => Math.max(1, x.ports.findIndex((q) => q.id === pid) + 1);

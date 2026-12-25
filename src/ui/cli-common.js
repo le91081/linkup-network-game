@@ -72,8 +72,10 @@ export function lacpNeighbor(st, d) {
     if (((d.sw.ports[pid] || {}).lagMode || '') === 'on') continue;
     const k = st.rt.links[d.id + ':' + pid], o = k && st.devices[k.dev], pc = o && o.sw && o.sw.ports[k.port];
     // 對方要真的在送 LACP 才有資料：靜態 on、沒有綁成一組的埠都不會送
-    const talks = o && (pc ? +pc.lag > 0 && pc.lagMode !== 'on' : l.state === 'bundled');
-    if (!talks) { notes.push(`（${pid} 沒有收到對方的 LACP：${!k ? '線沒有接好' : '對方那個埠沒有設成 LACP（active 或 passive）'}）`); continue; }
+    if (l.ios) { notes.push(`（${pid} 和 Port-channel 不相容，被停用：不收發 LACP）`); continue; }
+    const off = o && ((o.rt.lag || {})[k.port] || {}).ios;
+    const talks = o && !off && (pc ? +pc.lag > 0 && pc.lagMode !== 'on' : l.state === 'bundled');
+    if (!talks) { notes.push(`（${pid} 沒有收到對方的 LACP：${!k ? '線沒有接好' : off ? `${o.name} 的 ${k.port} 被停用了` : '對方那個埠沒有設成 LACP（active 或 passive）'}）`); continue; }
     (by[l.id] ||= []).push({ pid, label: (d.ports.find((p) => p.id === pid) || {}).label || pid, flag: pc && pc.lagMode === 'passive' ? 'SP' : 'SA', mac: baseMac(o), port: portNo(o, k.port), key: pc ? +pc.lag : 1, up: l.state === 'bundled' });
   }
   const age = Math.floor((st.clock || 0) % 30);

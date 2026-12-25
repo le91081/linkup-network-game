@@ -116,6 +116,7 @@ src/engine/   模擬引擎（不依賴瀏覽器，可直接用 Node 測試）
   stack.js        交換器堆疊：成員、Active / Standby、成員故障
   mesh.js         Wi-Fi mesh：Root / Mesh 基地台、無線回程、無線橋接
   vpc.js          Nexus 的 vPC：peer-link、peer-keepalive、角色、一致性檢查
+  pochan.js       Port-channel 的成員相容檢查：哪一個成員和 Port-channel 不一樣、哪一項不同
   roce.js         無損乙太網路（RoCEv2）：分類、no-drop、PFC、ECN 的逐跳檢查，訓練流量的分配，PFC storm 與 watchdog，計數器
   nxqos.js        NX-OS 的 QoS 指令表（type qos / network-qos / queuing、system qos、埠上的 PFC）與 running-config
   ecmp.js         ECMP 的雜湊（NX-OS 的 ip load-sharing：看哪些欄位、每台的種子）與動態負載平衡 (DLB) 的設定

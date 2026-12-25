@@ -54,13 +54,17 @@ export function faultCandidates(state) {
         }
         if (pc.mode === 'trunk' && (other.sw || other.kind === 'router' || other.kind === 'l3switch')) {
           const used = vlans.filter((v) => v !== 1);
+          // Port-channel：設定是整組的（interface Port-channel）。只改一個成員只會停用那一條，網路照樣通（見 faultsadv.js 的 sw-lag-member）
+          const po = +pc.lag > 0 ? d.ports.filter((x) => +(d.sw.ports[x.id] || {}).lag === +pc.lag).map((x) => x.id) : [p.id];
+          if (po[0] !== p.id) continue;
+          const where = +pc.lag > 0 ? `Port-channel ${+pc.lag}` : p.label;
           const allowed = pc.allowed === 'all' || !pc.allowed ? used : String(pc.allowed).split(',').map(Number).filter((v) => used.includes(v));
           if (allowed.length >= 2) {
             const drop = allowed[allowed.length - 1];
             const keep = allowed.filter((v) => v !== drop).join(',');
-            add('sw-trunk', d, 'Trunk', `${d.name} 的 ${p.label}（往 ${other.name} 的 Trunk）允許的 VLAN 被改成 ${keep}，少了 VLAN ${drop}`, (s) => { s.devices[d.id].sw.ports[p.id].allowed = keep; });
+            add('sw-trunk', d, 'Trunk', `${d.name} 的 ${where}（往 ${other.name} 的 Trunk）允許的 VLAN 被改成 ${keep}，少了 VLAN ${drop}`, (s) => { for (const id of po) s.devices[d.id].sw.ports[id].allowed = keep; });
           }
-          add('sw-trunk-mode', d, 'Trunk', `${d.name} 的 ${p.label}（往 ${other.name}）被改成 access 模式（應該是 Trunk）`, (s) => { Object.assign(s.devices[d.id].sw.ports[p.id], { mode: 'access', vlan: 1 }); });
+          add('sw-trunk-mode', d, 'Trunk', `${d.name} 的 ${where}（往 ${other.name}）被改成 access 模式（應該是 Trunk）`, (s) => { for (const id of po) Object.assign(s.devices[d.id].sw.ports[id], { mode: 'access', vlan: 1 }); });
         }
       }
       const inUse = d.sw.vlans.filter((v) => v.id !== 1 && Object.values(d.sw.ports).some((pc) => pc.mode === 'access' && pc.vlan === v.id));

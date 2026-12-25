@@ -27,7 +27,8 @@ export function stpRootCost(st, d, v) {
 // 綁成功的 EtherChannel 在 STP 裡是一個埠（Port-channel），個別的成員不會出現。
 // 模擬裡由其中一個成員（carrier）代表整條線跑 STP，其他成員跳過
 const lagSt = (d, pid) => { const l = d.rt.lag && d.rt.lag[pid]; return l && l.state === 'bundled' ? l : null; };
-export const stpMember = (d, pid) => { const l = lagSt(d, pid); return !!l && !l.carrier; };
+// 停用 (suspended) 的成員 line protocol 是 down，也不在 STP 裡
+export const stpMember = (d, pid) => { const l = lagSt(d, pid); return l ? !l.carrier : ((d.rt.lag || {})[pid] || {}).state === 'suspended'; };
 export const stpPortName = (d, pid) => { const l = lagSt(d, pid); return l ? 'Po' + l.id : (d.ports.find((p) => p.id === pid) || {}).label || pid; };
 /** 埠號：實體埠照順序，Port-channel 排在實體埠後面 */
 export const stpPortNo = (d, pid) => { const l = lagSt(d, pid); return l ? d.ports.length + l.id : d.ports.findIndex((p) => p.id === pid) + 1; };
