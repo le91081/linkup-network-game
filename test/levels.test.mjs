@@ -22009,5 +22009,111 @@ console.log('\ndig 的 +trace 與網際網路上的權威伺服器（第 69 階�
   }
   ok(seen.size >= 28 && !wrong.length, `每一關的公用名稱（${seen.size} 個）從根走下來都到得了${wrong.length ? '：' + wrong.join('、') : ''}`);
 }
+console.log('\ndhcpcd 的舊租約與歸還之後的 NetworkManager：租約檔、INIT-REBOOT（rebinding）、NAK、沒有回應、-n；歸還之後什麼時候會再要位址');
+{
+  const D = await import('../src/ui/term-dhcpcd.js');
+  const { dhcpRelease, dhcpRenew, dhcpTrace, dhcpLost } = await import('../src/engine/sim.js');
+  const { nmUp } = await import('../src/engine/netman.js');
+  const { setCapture, captureOf } = await import('../src/engine/wire.js');
+  const { frameBytes } = await import('../src/engine/pcap.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { fmtIp } = await import('../src/engine/ip.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const L4 = LEVELS.find((l) => l.id === 'l04');
+  const mk = () => { const s = L4.setup(); L4.solve(s); settle(s); return s; };
+  const nic = (s) => s.devices['pc-1'].ifaces[0], A = parseIp('192.168.50.100'), B = parseIp('192.168.50.150'), GW = parseIp('192.168.50.1');
+
+  // ── 歸還之後：NetworkManager 那一次啟用不會自己再要；重新啟用、重新接線、重新開機、改成手動再改回來才會 ──
+  let s = mk();
+  dhcpRelease(s, 'pc-1', ['eth0']); recompute(s); advance(s, 3600);
+  const why = transact(s, 'pc-1', { proto: 'icmp', dst: GW }).reason;
+  ok(nic(s).rt.ip == null && /已經用 dhcpcd -k 歸還/.test(nic(s).rt.note) && /已經用 dhcpcd -k 歸還/.test(why) && !/要不到/.test(why), '歸還一個小時之後還是沒有位址，原因寫的是「已經歸還」，不是「要不到」');
+  nmUp(s, s.devices['pc-1'], nic(s)); settle(s);
+  ok(nic(s).rt.ip === A && !nic(s).released, 'sudo nmcli connection up：重新啟用連線，會再要位址');
+  dhcpRelease(s, 'pc-1'); recompute(s);
+  const c = s.cables.splice(s.cables.findIndex((x) => x.a.dev === 'pc-1' || x.b.dev === 'pc-1'), 1)[0];
+  recompute(s); const cut = nic(s).rt.ip;
+  s.cables.push(c); settle(s);
+  ok(cut == null && nic(s).rt.ip === A, '網路線拔掉再接上：carrier 回來，NetworkManager 重新要位址');
+  dhcpRelease(s, 'pc-1'); recompute(s);
+  s.down = { 'pc-1': true }; recompute(s); s.down = {}; settle(s);
+  ok(nic(s).rt.ip === A, '重新開機：重新要位址');
+  dhcpRelease(s, 'pc-1'); recompute(s);
+  nic(s).mode = 'static'; recompute(s); nic(s).mode = 'dhcp'; settle(s);
+  ok(nic(s).rt.ip === A, '改成手動再改回自動：重新要位址');
+  s = mk(); dhcpRelease(s, 'pc-1'); nic(s).released = true; recompute(s); // 舊的存檔記的是 true
+  const old1 = nic(s).rt.ip; nmUp(s, s.devices['pc-1'], nic(s)); settle(s);
+  ok(old1 == null && nic(s).rt.ip === A, '舊的存檔（released: true）照樣是歸還的，也一樣要得回來');
+
+  // ── 過程（dhcp.c）：有還沒過期的舊租約就先 INIT-REBOOT ──
+  const lease = { ip: A, bits: 24, gw: GW, dns: [GW], srv: GW, len: 86400 };
+  const run = (v, o = {}) => { const ev = []; D.dhcpcdV4((t, m, p = 6, more = {}) => ev.push({ t, m: m.replace('eth0: ', ''), p, ...more }), 'eth0', v, { reboot: 5, ...o }, 'x', 0); return ev.sort((a, b) => a.t - b.t); };
+  const say = (ev) => ev.map((e) => e.m).join('|'), NET = '192.168.50.0/24';
+  const r1 = run({ ok: true, ...lease, had: A, old: lease });
+  ok(say(r1) === `rebinding lease of 192.168.50.100|leased 192.168.50.100 for 86400 seconds|adding route to ${NET}|adding default route via 192.168.50.1` && r1[1].bind === 'REBOOT' && r1[1].t < 0.05,
+    '伺服器同意：rebinding lease of → leased，沒有 soliciting 與 offered；reason 是 REBOOT');
+  const r2 = run({ ok: true, ...lease, had: null, old: lease });
+  ok(/^rebinding lease of 192\.168\.50\.100\|probing address 192\.168\.50\.100\/24\|leased /.test(say(r2)) && r2[2].bind === 'BOUND', '網卡上沒有那個位址：先做 ARP 探測；探測過的 reason 是 BOUND');
+  ok(say(run({ ok: true, ...lease, had: A, old: lease }, { reboot: 0 })).startsWith('soliciting a DHCP lease|offered '), '-y 0：不試舊租約，直接 soliciting');
+  const r3 = run({ ok: true, ...lease, ip: B, had: B, old: lease });
+  ok(/^rebinding lease of 192\.168\.50\.100\|NAK: from 192\.168\.50\.1\|soliciting a DHCP lease\|offered 192\.168\.50\.150 from 192\.168\.50\.1\|leased 192\.168\.50\.150 /.test(say(r3)) && r3[1].p === 4 && r3[1].lost && !r3[1].drop && r3.find((e) => e.bind).bind === 'BOUND',
+    '伺服器拒絕：NAK: from（警告）→ 刪掉租約檔 → 馬上從 soliciting 重來');
+  const r4 = run({ ok: false, ll: 0xa9fe0a0b, had: A, old: lease }), x4 = r4.find((e) => e.m === 'DHCP lease expired');
+  ok(/^rebinding lease of 192\.168\.50\.100\|probing for an IPv4LL address\|DHCP lease expired\|soliciting a DHCP lease\|using IPv4LL address 169\.254\.10\.11\|/.test(say(r4)) && x4.p === 3 && x4.lost && x4.drop && Math.abs(x4.t - 5) < 0.01,
+    '沒有回應：5 秒之後 probing for an IPv4LL address、DHCP lease expired（錯誤）、soliciting；IPv4LL 只探測一次');
+  ok(!/IPv4LL/.test(say(run({ ok: false, ll: 0xa9fe0a0b, had: A, old: lease }, { noll: true }))) && Math.abs(run({ ok: false, ll: null, had: A, old: lease }, { reboot: 2 }).find((e) => e.drop).t - 2) < 0.01, '-L 沒有 IPv4LL 那幾行；-y 2 只等 2 秒');
+  const r5 = run({ ok: true, ...lease, had: A, old: lease, running: true });
+  ok(say(r5) === 'rebinding lease of 192.168.50.100|leased 192.168.50.100 for 86400 seconds' && r5[1].bind === 'RENEW', '在跑的時候 -n：同一個位址不用重加路由，reason 是 RENEW');
+  ok(say(run({ ok: true, ...lease, ip: B, had: B, old: lease, running: true })).includes(`NAK: from 192.168.50.1|deleting route to ${NET}|deleting default route via 192.168.50.1|soliciting`), '在跑的時候 -n 被拒絕：舊的路由先刪掉');
+
+  // ── 租約檔 ──
+  ok(D.leaseName({ id: 'eth0', bind: { t: 'port' } }) === 'eth0' && D.leaseName({ id: 'wlan0', bind: { t: 'wlan' }, wifi: { ssid: 'Corp' } }) === 'wlan0-Corp', '檔名：eth0.lease；Wi-Fi 是 wlan0-<SSID>.lease');
+  const file = {}, rec = { fkey: { eth0: 'eth0' }, fops: [{ t: 10, k: 'eth0', v: lease }] };
+  D.leaseSync(file, rec, 5, () => true); const f0 = file.eth0;
+  D.leaseSync(file, rec, 11, () => true); const f1 = file.eth0.t;
+  D.leaseSync(file, rec, 10 + 43200 * 2 + 5, () => true);
+  ok(!f0 && f1 === 10 && file.eth0.t === 10 + 43200 * 2 && !rec.fops.length, '拿到的那一刻才寫；之後每過租期的一半（T1）續約、重寫一次');
+  D.leaseSync(file, rec, 10 + 43200 * 5, () => false);
+  ok(file.eth0.t === 10 + 43200 * 2 && D.leaseLive(file, 'eth0', file.eth0.t + 86000) && !D.leaseLive(file, 'eth0', file.eth0.t + 86400) && !D.leaseLive(file, 'wlan0', 0), '連不到伺服器就沒有續約；租期過了的檔案不能用');
+  rec.fops = [{ t: 0, k: 'eth0', v: null }]; D.leaseSync(file, rec, 1e6, () => false);
+  ok(!file.eth0, '被拒絕或過期：檔案刪掉');
+
+  // ── 線路上：REQUEST（option 50 是舊的位址）→ ACK；NAK 是廣播、yiaddr 是 0 ──
+  s = mk();
+  const cap = (asks, strict) => { setCapture(s, 'pc-1', true); const t = dhcpTrace(s, 'pc-1', { only: ['eth0'], asks, strict }); return { t, f: captureOf(s, 'pc-1').frames.map((x) => x.f || x).filter((x) => x.proto === 'dhcp') }; };
+  const types = (x) => x.f.map((y) => y.dhcp.type).join();
+  const full = cap({}), same = cap({ eth0: A }), nak = cap({ eth0: B });
+  ok(types(full) === 'discover,offer,request,ack' && types(same) === 'request,ack' && types(nak) === 'request,nak,discover,offer,request,ack' && same.t.ok && nak.t.ok,
+    '封包：平常是 DORA 四個；舊租約是 REQUEST、ACK；被拒絕是 REQUEST、NAK 再加四個');
+  const opt = (b) => { const o = {}; let k = 42 + 240; while (b[k] !== 255 && k < b.length) { o[b[k]] = b.slice(k + 2, k + 2 + b[k + 1]); k += 2 + b[k + 1]; } return o; };
+  const bq = frameBytes(nak.f[0]), bn = frameBytes(nak.f[1]), oq = opt(bq), on = opt(bn);
+  ok(oq[53][0] === 3 && [...oq[50]].join('.') === '192.168.50.150' && on[53][0] === 6 && [...on[54]].join('.') === '192.168.50.1' && !on[51] && [...bn.slice(0, 6)].every((x) => x === 255) && [...bn.slice(58, 62)].join('.') === '0.0.0.0',
+    'pcap：REQUEST 有 option 50（要求的位址）；NAK 是 type 6、廣播、yiaddr 是 0.0.0.0，只有伺服器識別、沒有租期');
+
+  // ── 沒有回應：舊的租約 NetworkManager 還沿用著，dhcpcd 不能當成要到了；放棄之後網卡上沒有位址 ──
+  for (const i of s.devices.rt.ifaces) if (i.dhcp && i.dhcp.start) i.dhcp.on = false;
+  recompute(s);
+  const held = nic(s).rt, t1 = cap({ eth0: A }, true), wasHeld = held.ip === A && !!held.held;
+  ok(wasHeld && !t1.t.ok && types(t1) === 'request,discover' && dhcpTrace(s, 'pc-1').ok, '伺服器不回應：REQUEST 之後只有 DISCOVER，沒有人回（平常的檢查照舊：沿用的租約還是有效的）');
+  dhcpLost(s, 'pc-1', ['eth0']); recompute(s);
+  ok(nic(s).rt.ip == null, 'DHCP lease expired：網卡上的位址拿掉');
+  s = mk(); for (const i of s.devices.rt.ifaces) if (i.dhcp && i.dhcp.start) i.dhcp.on = false;
+  recompute(s);
+  const boot = ((s.dyn.clk || {})['pc-1'] || {}).boot ?? null;
+  s.dyn.dhcpcd = { 'pc-1': { boot, run: true, left: {}, d: { eth0: { pid: 9, ifs: ['eth0'], lease: {}, ll: {}, dropAt: { eth0: s.clock + 5 } } } } };
+  recomputeNow(s); const h1 = nic(s).rt.ip; advance(s, 6); const h2 = nic(s).rt.ip;
+  ok(h1 === A && h2 == null && !s.dyn.dhcpcd['pc-1'].d.eth0.dropAt.eth0, '背景的 dhcpcd（-n）：等滿 5 秒才拿掉，之前位址還在');
+
+  // ── 路由器的 debug：從 DISCOVER 開始的印整個過程，試舊租約的只有 REQUEST / ACK ──
+  s = LEVELS.find((l) => l.id === 'l08').setup(); LEVELS.find((l) => l.id === 'l08').solve(s); settle(s);
+  const S = iosSession(() => s.devices.rt, () => s);
+  iosRun({ state: s, showTrace() {} }, 'rt', S, 'debug ip dhcp server packet', () => {}); settle(s);
+  const log = () => ((s.dyn.log || {}).rt || []).map((x) => x.line), pc = () => s.devices['pc-s'].ifaces.find((x) => x.rt.src === 'dhcp');
+  const ask = (fresh) => { const n = log().length; dhcpRenew(s, 'pc-s', [pc().id], fresh ? [pc().id] : []); recompute(s); return log().slice(n).join('\n'); };
+  advance(s, 30); const d1 = ask(false); advance(s, 30); const d2 = ask(true); advance(s, 30); const d3 = ask(false);
+  ok(/DHCPREQUEST received/.test(d1) && !/DISCOVER/.test(d1) && /DHCPDISCOVER received[\s\S]*DHCPOFFER[\s\S]*DHCPREQUEST received[\s\S]*DHCPACK/.test(d2) && !/DISCOVER/.test(d3), '路由器的 debug ip dhcp server packet：rebinding 只有 REQUEST / ACK，soliciting 有 DISCOVER / OFFER');
+  ok(fmtIp(pc().rt.ip).startsWith('192.168.10.'), '重新要之後還是同一個網段的位址');
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

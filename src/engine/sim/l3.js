@@ -57,7 +57,12 @@ function rememberLease(state, d, i, key, exp) {
   state.dyn.lease[d.id + '/' + i.id] = { ip: i.rt.ip, bits: i.rt.bits, gw: i.rt.gw, dns: i.rt.dns, tftp: i.rt.tftp || [], wlc: i.rt.wlc || [], server: i.rt.server, relay: i.rt.relay || null, key, exp };
   i.rt.exp = exp;
 }
-/** dhcpcd -k：歸還位址，之後要再跑一次 dhcpcd 才會再去要（only：只歸還這幾張網卡） */
+/** 這台現在這一次開機的時刻（沒有的話 null） */
+const bootAt = (state, id) => ((state.dyn.clk || {})[id] || {}).boot ?? null;
+/**
+ * dhcpcd -k：歸還位址（only：只歸還這幾張網卡）。NetworkManager 那一次啟用已經要完位址了，不會自己再要；
+ * 再跑一次 dhcpcd、重新啟用連線、線斷掉再接上、重新開機才會（keepReleased）。i.released = { b：歸還的時候是哪一次開機 }
+ */
 export function dhcpRelease(state, devId, only) {
   const d = state.devices[devId];
   for (const i of d.ifaces) {
@@ -65,17 +70,39 @@ export function dhcpRelease(state, devId, only) {
     const ck = d.id + '/' + i.id, L = state.dyn.lease[ck];
     if (L && L.key) { if (state.leases[L.key]) delete state.leases[L.key][ck]; if (state.dyn.hold[L.key]) delete state.dyn.hold[L.key][ck]; }
     delete state.dyn.lease[ck];
-    i.released = true;
+    i.released = { b: bootAt(state, devId) };
   }
 }
-/** dhcpcd：馬上向伺服器續約（或重新要一個位址） */
-export function dhcpRenew(state, devId) {
+/**
+ * 歸還過的網卡，每次重新計算時看看還算不算：線斷了（NetworkManager 1.46 的 carrier_changed：6 秒之內接回來是 interface got carrier、
+ * 重新跑 DHCP；更久的連線先斷開，接上之後自動重新啟用）、重新開機、不是自動取得了，都會再要位址
+ */
+export function keepReleased(state, d, i) {
+  const b = bootAt(state, d.id);
+  if (i.released === true) i.released = { b }; // 舊的存檔
+  if (i.mode !== 'dhcp' || !i.rt.active || !i.rt.link || i.released.b !== b) { delete i.released; return; }
+  i.rt.note = '位址已經用 dhcpcd -k 歸還。NetworkManager 不會自己再要：重新啟用連線（sudo nmcli connection up）、重新接線或重新開機才會';
+}
+/** dhcpcd 拿舊租約去問、沒有伺服器回應（dhcp.c 的 dhcp_expire → dhcp_drop）：網卡上的那個位址拿掉，不再沿用 */
+export function dhcpLost(state, devId, only) { for (const n of only) delete state.dyn.lease[devId + '/' + n]; }
+/** 背景的 dhcpcd 還沒等到伺服器回應的（state.dyn.dhcpcd[設備].d[…].dropAt[網卡]）：到了那一刻才拿掉 */
+export function dhcpcdDrops(state, d) {
+  const B = state.dyn.dhcpcd && state.dyn.dhcpcd[d.id];
+  if (!B || B.boot !== bootAt(state, d.id)) return;
+  for (const r of Object.values(B.d || {})) for (const [n, at] of Object.entries(r.dropAt || {})) {
+    if (at > state.clock) { state.rt.pending.push({ at, dev: d.id, kind: 'ipv4ll', text: `${d.name}：dhcpcd 拿 ${n} 的舊租約去問，還在等 DHCP 伺服器回應` }); continue; }
+    delete r.dropAt[n];
+    dhcpLost(state, d.id, [n]);
+  }
+}
+/** dhcpcd：馬上向伺服器續約（或重新要一個位址）。only：只有這幾張網卡；fresh：從 DISCOVER 開始要的（伺服器的 debug 印整個過程，不是只有 REQUEST / ACK） */
+export function dhcpRenew(state, devId, only, fresh = []) {
   const d = state.devices[devId];
   for (const i of d.ifaces) {
-    if (i.mode !== 'dhcp') continue;
+    if (i.mode !== 'dhcp' || (only && !only.includes(i.id))) continue;
     delete i.released;
     const L = state.dyn.lease[d.id + '/' + i.id], h = L && L.key && (state.dyn.hold[L.key] || {})[d.id + '/' + i.id];
-    if (h) h.t0 = -1e9; // 讓伺服器把這次請求當成續約
+    if (h) { h.t0 = -1e9; if (fresh.includes(i.id)) h.disc = true; } // 讓伺服器把這次請求當成續約
     // dhcpcd 現在就送 DISCOVER：NetworkManager 還在等下一次送的那段期間（engine/netman.js），這一次照樣要得到
     const runs = state.dyn.nm && state.dyn.nm[d.id + '/' + i.id], r = runs && runs[runs.length - 1];
     if (r && r.got == null && r.end == null) r.kick = state.clock;
@@ -198,7 +225,8 @@ export function acquire(state, old, d, i, dry = false) {
     i.rt.tftp = dnsList(s.dhcp.tftp); // option 150：IP 電話去哪裡下載設定檔
     i.rt.wlc = dnsList(s.dhcp.wlc); // option 43：Cisco 的 AP 去哪裡找無線控制器
     const lk = sd.id + '/' + s.id, ck = d.id + '/' + i.id;
-    const h0 = (state.dyn.hold[lk] || {})[ck], renew = !!h0 && h0.ip === ip;
+    const h0 = (state.dyn.hold[lk] || {})[ck], renew = !!h0 && h0.ip === ip && !h0.disc;
+    if (h0) delete h0.disc;
     rememberLease(state, d, i, lk, touchLease(state, lk, ck, ip));
     // 這一刻真的有 DHCP 封包在走（新的租約或續約）：沿路的交換器學到用戶端與伺服器的 MAC
     const hd = state.dyn.hold[lk][ck], sig = state.clock + '|' + e.path.map((x) => x.cable || x.to).join(',') + '#' + eps.length;
@@ -612,22 +640,33 @@ export function routesAll(state) {
     if (Object.keys(now).length) since[d.id] = now; else delete since[d.id];
   }
 }
-/** DHCP 的四個步驟 (DORA)：依目前的租約重建過程，給動畫與終端機的 dhcpcd 用 */
-export function dhcpTrace(state, devId) {
+/**
+ * DHCP 的四個步驟 (DORA)：依目前的租約重建過程，給動畫與終端機的 dhcpcd 用。
+ * only：只看這幾張網卡；asks[網卡]：先拿這個位址的舊租約去問（INIT-REBOOT：直接 REQUEST，伺服器回 ACK 就好，回 NAK 才從 DISCOVER 開始）；
+ * strict：伺服器現在要有回應才算（還沒到期、先沿用的租約不算）
+ */
+export function dhcpTrace(state, devId, { only = null, asks = {}, strict = false } = {}) {
   const d = state.devices[devId];
   const log = [], hops = [];
-  const i = d.ifaces.find((x) => x.rt.src === 'dhcp') || d.ifaces.find((x) => x.mode === 'dhcp' && x.rt.active && x.rt.link) || d.ifaces.find((x) => x.mode === 'dhcp');
+  const ifs = only ? d.ifaces.filter((x) => only.includes(x.id)) : d.ifaces;
+  const i = ifs.find((x) => x.rt.src === 'dhcp') || ifs.find((x) => x.mode === 'dhcp' && x.rt.active && x.rt.link) || ifs.find((x) => x.mode === 'dhcp');
   if (!i) return { ok: false, reason: `${d.name} 沒有設成「自動取得 IP (DHCP)」`, log, hops };
   const eps = i.rt.link ? l2Explore(state, d.id, i) : [];
   const wave = buildWave(eps);
-  log.push({ dev: d.id, kind: 'dhcp', text: 'DHCP Discover（廣播）：我需要一個 IP，有 DHCP 伺服器嗎？' });
-  if (wave.length) hops.push({ wave, proto: 'dhcp' });
   // 線路上真正的 DHCP 訊框（計數器、封包擷取）
   const xid = hash(d.id + '/' + i.id + '@' + Math.floor(state.clock)).toString(16).padStart(8, '0');
-  const bcast = (type) => ({ proto: 'dhcp', smac: i.rt.mac, dmac: BCAST, src: 0, dst: 0xffffffff, sport: 68, dport: 67, dhcp: { type, xid } });
-  for (const lvl of wave) for (const x of lvl) onHop(state, x, bcast('discover'), null);
-  if (i.rt.src !== 'dhcp') {
-    const reason = i.rt.note || 'DHCP 沒有回應';
+  const bcast = (text, dhcp) => {
+    log.push({ dev: d.id, kind: 'dhcp', text });
+    if (wave.length) hops.push({ wave, proto: 'dhcp' });
+    for (const lvl of wave) for (const x of lvl) onHop(state, x, { proto: 'dhcp', smac: i.rt.mac, dmac: BCAST, src: 0, dst: 0xffffffff, sport: 68, dport: 67, dhcp: { ...dhcp, xid } }, null);
+  };
+  const discover = () => bcast('DHCP Discover（廣播）：我需要一個 IP，有 DHCP 伺服器嗎？', { type: 'discover' });
+  const ask = asks[i.id] ?? null, got = i.rt.src === 'dhcp' && !(strict && i.rt.held);
+  if (ask != null) bcast(`DHCP Request（廣播）：上次租到的是 ${fmtIp(ask)}，還可以用嗎？（有還沒到期的舊租約，不用先 Discover）`, { type: 'request', req: ask });
+  if (!got) {
+    if (ask != null) log.push({ dev: d.id, kind: 'dhcp', text: '沒有伺服器回答：放棄舊租約，從 Discover 重來' });
+    discover();
+    const reason = i.rt.held || i.rt.note || 'DHCP 沒有回應';
     log.push({ dev: d.id, kind: 'drop', text: reason });
     return { ok: false, reason, log, hops, iface: i };
   }
@@ -635,17 +674,25 @@ export function dhcpTrace(state, devId) {
   const via = i.rt.relay ? state.devices[i.rt.relay] : sd;
   const e = eps.find((x) => x.dev === via.id && (i.rt.relay ? x.iface.helper : x.iface.line || (x.iface.dhcp && x.iface.dhcp.on))) || eps.find((x) => x.dev === via.id);
   const back = e ? [...e.path].reverse().map((h) => ({ cable: h.cable, wifi: h.wifi, from: h.to, to: h.from, tag: h.tag, reply: true, proto: 'dhcp' })) : [];
-  if (i.rt.relay) log.push({ dev: via.id, kind: 'dhcp', text: `DHCP Relay：${via.name} 把廣播改成單點傳送，轉交給 ${sd.name}` });
-  log.push({ dev: sd.id, kind: 'dhcp', text: `DHCP Offer：${sd.name} 提供 ${fmtIp(i.rt.ip)}` });
-  hops.push(...back);
-  const uni = (type) => ({ proto: 'dhcp', smac: e ? e.iface.rt.mac : '', dmac: i.rt.mac, src: e ? e.iface.rt.ip : 0, dst: i.rt.ip, sport: 67, dport: 68, dhcp: { type, xid, ip: i.rt.ip } });
-  if (e) for (const x of reversed(e.path)) onHop(state, x, uni('offer'), null);
-  log.push({ dev: d.id, kind: 'dhcp', text: `DHCP Request（廣播）：我要使用 ${fmtIp(i.rt.ip)}` });
-  if (wave.length) hops.push({ wave, proto: 'dhcp' });
-  for (const lvl of wave) for (const x of lvl) onHop(state, x, bcast('request'), null);
+  const relayed = () => { if (i.rt.relay) log.push({ dev: via.id, kind: 'dhcp', text: `DHCP Relay：${via.name} 把廣播改成單點傳送，轉交給 ${sd.name}` }); };
+  if (ask != null) relayed();
+  const uni = (type, ip = i.rt.ip) => {
+    hops.push(...back);
+    if (e) for (const x of reversed(e.path)) onHop(state, x, { proto: 'dhcp', smac: e.iface.rt.mac, dmac: ip == null ? BCAST : i.rt.mac, src: e.iface.rt.ip, dst: ip ?? 0xffffffff, sport: 67, dport: 68, dhcp: { type, xid, ip, chaddr: i.rt.mac } }, null);
+  };
+  if (ask !== i.rt.ip) {
+    if (ask != null) {
+      log.push({ dev: sd.id, kind: 'dhcp', text: `DHCP Nak：${sd.name} 不讓它再用 ${fmtIp(ask)}（換了網段，或已經給別人了）` });
+      uni('nak', null);
+    }
+    discover();
+    if (ask == null) relayed();
+    log.push({ dev: sd.id, kind: 'dhcp', text: `DHCP Offer：${sd.name} 提供 ${fmtIp(i.rt.ip)}` });
+    uni('offer');
+    bcast(`DHCP Request（廣播）：我要使用 ${fmtIp(i.rt.ip)}`, { type: 'request', req: i.rt.ip });
+  }
   log.push({ dev: sd.id, kind: 'ok', text: `DHCP Ack：租約成立 — ${fmtIp(i.rt.ip)}/${i.rt.bits}、閘道 ${i.rt.gw != null ? fmtIp(i.rt.gw) : '無'}、DNS ${i.rt.dns.map(fmtIp).join(', ') || '無'}` });
-  hops.push(...back);
-  if (e) for (const x of reversed(e.path)) onHop(state, x, uni('ack'), null);
+  uni('ack');
   return { ok: true, log, hops, iface: i };
 }
 /** 給「狀態」分頁用的路由表文字 */

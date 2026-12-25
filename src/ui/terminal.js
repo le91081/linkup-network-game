@@ -1,7 +1,7 @@
 // 主機上的終端機（Linux 的 bash）：ip / ping / traceroute / nslookup / dig / curl …
 import { h, ownKeys, escLine } from './dom.js';
 import { fmtIp, parseIp, maskOf, parseMask, sameNet, netOf } from '../engine/ip.js';
-import { transact, resolveName, resolveAll, eaiAgain, hasGlobal6, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpRelease, dhcpRenew, leaseLen, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR, httpExchange } from '../engine/sim.js';
+import { transact, resolveName, resolveAll, eaiAgain, hasGlobal6, dualStack, dnsQuery, dhcpTrace, arpRows, arpFailRows, clearArp, dhcpLost, dhcpRelease, dhcpRenew, leaseLen, fmtDur, throughput, ifaceMac, connErrno, CONN_ERR, httpExchange } from '../engine/sim.js';
 import { traceroute, unrWhy, ADMIN_UNR } from '../engine/traceroute.js';
 import { pingStart, pingStep, pingEnd, pingExit, pingOver } from '../engine/pingjob.js';
 import { PING_VERSION, parsePing } from './term-ping.js';
@@ -38,7 +38,7 @@ import { RPC_CMDS, RPC_HELP, rpcInstalled, rpcPkg, rpcinfoRun, showmountRun } fr
 import { procFiles, nodeOf, mountsOf } from '../engine/procfd.js';
 import { homeFiles } from '../engine/hostxfer.js';
 import { allocPid, bootOf, daemonsOf, hostProcs, loginOf } from '../engine/procs.js';
-import { DHCPCD_USAGE, DHCPCD_VERSION, dhcpcdParse, dhcpcdPlan, dhcpcdWhen, dhcpcdDump, duidLlt, keyOf, pidPath, v6Facts } from './term-dhcpcd.js';
+import { DHCPCD_USAGE, DHCPCD_VERSION, dhcpcdParse, dhcpcdPlan, dhcpcdV4, dhcpcdWhen, dhcpcdDump, duidLlt, keyOf, leaseLive, leaseName, leaseSync, pidPath, v6Facts } from './term-dhcpcd.js';
 import { loadAvg, loadText, meminfoLines, memInfo, procTable } from '../engine/proctab.js';
 import { psCmd } from './term-ps.js';
 import { PROCPS_PROGS, procpsRun } from './term-procps.js';
@@ -1991,7 +1991,7 @@ export function buildTerminal(ctx, body) {
     const nmDev = (i) => {
       const nv = i.rt.link ? nmView(st, d, i) : null;
       // 沒有連上的 Wi-Fi 是 disconnected：只有無線電關著才是 unavailable（nm-device-wifi.c 的 is_available）
-      const state = !i.rt.link ? (i.bind.t === 'wlan' && i.rt.miss !== 'off' ? 'disconnected' : 'unavailable') : nv ? nv.text : i.rt.ip != null && i.rt.src !== 'apipa' ? 'connected' : 'connecting (getting IP configuration)';
+      const state = !i.rt.link ? (i.bind.t === 'wlan' && i.rt.miss !== 'off' ? 'disconnected' : 'unavailable') : nv ? nv.text : (i.rt.ip != null && i.rt.src !== 'apipa') || i.released ? 'connected' : 'connecting (getting IP configuration)';
       return { i, nv, state, code: { unavailable: 20, disconnected: 30, connected: 100 }[state] ?? 70, ac: !!i.rt.link && (!nv || nv.active) };
     };
     // nmcli 1.46 的 nmc_get_devices_sorted（devices.c 的 compare_devices 與 connections.c 的 nmc_active_connection_cmp）：
@@ -2024,7 +2024,7 @@ export function buildTerminal(ctx, body) {
         kv('GENERAL.TYPE', i.bind.t === 'wlan' ? 'wifi' : 'ethernet');
         kv('GENERAL.HWADDR', String(rt.mac || '').toUpperCase());
         kv('GENERAL.MTU', String(ipMtu(st, d, i)));
-        kv('GENERAL.STATE', !up ? (i.bind.t === 'wlan' && rt.miss !== 'off' ? '30 (disconnected)' : '20 (unavailable)') : nv ? `${nv.code} (${nv.text})` : rt.ip != null && rt.src !== 'apipa' ? '100 (connected)' : '70 (connecting (getting IP configuration))');
+        kv('GENERAL.STATE', !up ? (i.bind.t === 'wlan' && rt.miss !== 'off' ? '30 (disconnected)' : '20 (unavailable)') : nv ? `${nv.code} (${nv.text})` : (rt.ip != null && rt.src !== 'apipa') || i.released ? '100 (connected)' : '70 (connecting (getting IP configuration))');
         kv('GENERAL.CONNECTION', up && (!nv || nv.active) && nmConName(i) ? nmConName(i) : '--');
         if (i.bind.t !== 'wlan') kv('WIRED-PROPERTIES.CARRIER', up ? 'on' : 'off');
         if (rt.ip != null) kv('IP4.ADDRESS[1]', `${fmtIp(rt.ip)}/${rt.bits}`);
@@ -3311,27 +3311,41 @@ export function buildTerminal(ctx, body) {
     const t0 = st().clock || 0;
     // 每次都從 st() 拿（存檔、復原之後狀態的物件會換掉）
     const B = () => ((st().dyn.dhcpcd ||= {})[dev.id] ||= {});
-    // /run 是 tmpfs：重新開機之後沒有在跑的 dhcpcd，/run/dhcpcd 也不見了（/var/lib/dhcpcd 的 DUID 還在）
+    // 租約檔（/var/lib/dhcpcd/eth0.lease）：在跑的 dhcpcd 拿到、續約就寫一次；歸還、過期、被伺服器拒絕才刪掉
+    const file = () => (B().file ||= {});
+    const syncLease = (rec, until = st().clock || 0) => leaseSync(file(), rec, until, (n, f) => { const i = ifOf(n), l = rec.lease[n]; return !!(l && i && i.rt && i.rt.src === 'dhcp' && !i.rt.held && i.rt.ip === f.ip); });
+    // /run 是 tmpfs：重新開機之後沒有在跑的 dhcpcd，/run/dhcpcd 也不見了（/var/lib/dhcpcd 的 DUID 與租約檔還在）
     const boot = bootOf(st(), dev.id);
-    if (B().boot !== boot) Object.assign(B(), { boot, run: false, d: {}, left: {} });
+    if (B().boot !== boot) {
+      const c = (st().dyn.clk || {})[dev.id] || {}, last = [...(c.hist || []), c.prev].find((x) => x && x.b === B().boot);
+      for (const rec of Object.values(B().d || {})) syncLease(rec, last ? last.end : boot ?? t0);
+      Object.assign(B(), { boot, run: false, d: {}, left: {} });
+    }
     const R = () => B().d, key = keyOf(o, r.ifs), manager = r.ifs.length !== 1;
     if (o.pidfile) { out(pidPath(key)); setCode(0); return; }
     if (o.test) { print('  ↳ 模擬沒有做 -T（測試模式：要一次位址、把變數交給 hook，不改網卡）', 'hint'); setCode(1); return; }
-    const J = (pid, m, p = 6, t) => jrAdd(st(), dev.id, { k: 'msg', id: 'dhcpcd', pid, comm: 'dhcpcd', exe: '/usr/sbin/dhcpcd', unit: 'session-1.scope', p, tr: 'syslog', m, ...(t != null ? { t } : {}) });
+    const J = (pid, m, p = 6, t, v4) => jrAdd(st(), dev.id, { k: 'msg', id: 'dhcpcd', ...(v4 ? { v4 } : {}), pid, comm: 'dhcpcd', exe: '/usr/sbin/dhcpcd', unit: 'session-1.scope', p, tr: 'syslog', m, ...(t != null ? { t } : {}) });
     const nameOf = (i) => i.id;
     const v4Of = (i) => {
       const rt = i.rt || {}, L = st().dyn.lease[dev.id + '/' + i.id];
       return rt.src === 'dhcp' ? { ip: rt.ip, bits: rt.bits, gw: rt.gw, dns: rt.dns || [], srv: dhcpServerIp(rt) ?? rt.gw ?? 0, len: L && L.key ? leaseLen(st(), L.key) : Math.max(1, Math.round((rt.exp || 0) - (st().clock || 0))) } : null;
     };
-    // 已經排進 journal、還沒發生的那幾行（dhcpcd 結束了就不會發生）
-    const dropLater = (pid) => { const L = jrEvents(st(), dev.id), now = st().clock || 0; for (let k = L.length - 1; k >= 0; k--) if (L[k].k === 'msg' && L[k].id === 'dhcpcd' && L[k].pid === pid && L[k].t > now) L.splice(k, 1); };
+    // 已經排進 journal、還沒發生的那幾行（dhcpcd 結束了就不會發生；v4：只有這幾張網卡 IPv4 的，重新要的時候）
+    const dropLater = (pid, v4) => { const L = jrEvents(st(), dev.id), now = st().clock || 0; for (let k = L.length - 1; k >= 0; k--) if (L[k].k === 'msg' && L[k].id === 'dhcpcd' && L[k].pid === pid && L[k].t > now && (!v4 || v4.includes(L[k].v4))) L.splice(k, 1); };
+    /** 手上的租約（送出去問、伺服器沒有回應的，過了那幾秒就沒有了） */
+    const leaseOf = (rec, n) => { const l = rec.lease[n]; return l && !(l.till <= (st().clock || 0)) ? l : null; };
     /** 停掉某幾張網卡（stop_interface：removing interface；-k 再加上歸還租約、刪掉 dhcpcd 加的路由）。回傳還剩幾張 */
     const drop = (rec, names, release) => {
       let t = (st().clock || 0) + 0.001, llGone = false;
       const rel = [];
+      syncLease(rec);
       for (const n of names) {
         J(rec.pid, `${n}: removing interface`, 6, t);
-        const l = rec.lease[n], ll = rec.ll[n];
+        const l = leaseOf(rec, n), ll = rec.ll[n], fk = (rec.fkey || {})[n];
+        // dhcp_drop：歸還的話租約檔也刪掉（-x、Ctrl+C 留著，下次先試這一份）
+        if (release && fk) delete file()[fk];
+        if (fk) { rec.fops = (rec.fops || []).filter((x) => x.k !== fk); delete rec.fkey[n]; }
+        if (rec.dropAt) delete rec.dropAt[n];
         if (release && l) {
           J(rec.pid, `${n}: releasing lease of ${fmtIp(l.ip)}`, 6, t);
           J(rec.pid, `${n}: deleting route to ${fmtIp(netOf(l.ip, l.bits))}/${l.bits}`, 6, t);
@@ -3349,19 +3363,47 @@ export function buildTerminal(ctx, body) {
       return rec.ifs.length;
     };
     const exitRec = (k, rec, t) => { J(rec.pid, 'dhcpcd exited', 6, t ?? (st().clock || 0) + 0.004); delete R()[k]; };
-    /** 重新要一次（-n：INIT-REBOOT 的 rebinding lease of；-N：續約，訊息都是 debug） */
+    /** 這張網卡現在向 DHCP 伺服器要得到的（伺服器沒有回應、先沿用的舊租約不算） */
+    const v4Got = (i) => { const v = v4Of(i); return v && !i.rt.held ? v : null; };
+    /** 照 dhcpcdV4 的事件記下來：租約檔的寫入與刪除、網卡上的位址什麼時候拿掉、什麼時候開始用 IPv4LL */
+    const note4 = (rec, e, t, v) => {
+      const k = (rec.fkey ||= {})[e.n];
+      if (e.bind) { const { ip, bits, gw, dns, srv, len } = v; (rec.fops ||= []).push({ t, k, v: { ip, bits, gw, dns, srv, len } }); }
+      if (e.lost) (rec.fops ||= []).push({ t, k, v: null });
+      if (e.drop) (rec.dropAt ||= {})[e.n] = t;
+      if (e.ll) { rec.ll[e.n] = ipv4llAddr(dev, ifOf(e.n)); (rec.llAt ||= {})[e.n] = t; }
+    };
+    /** 重新要一次（-n：dhcp_reboot，跟重新執行一樣先試手上的租約；-N：續約，訊息都是 debug） */
     const again = (rec, names, how) => {
-      dhcpRenew(st(), dev.id); ctx.commit(false); dev = st().devices[dev.id] || dev;
-      const t = (st().clock || 0) + 0.001;
+      const opt = rec.opt || { reboot: 5, noll: !rec.ll4, nogw: rec.nogw }, now = st().clock || 0;
+      syncLease(rec);
+      names = names.filter((n) => { const i = ifOf(n); return i && i.mode === 'dhcp' && i.rt.link && !opt.v6only; });
+      const olds = new Map(names.map((n) => [n, leaseOf(rec, n)])), had = new Map(names.map((n) => { const { rt } = ifOf(n); return [n, rt.src === 'dhcp' ? rt.ip : null]; }));
+      if (how === 'HUP') dropLater(rec.pid, names);
+      dhcpRenew(st(), dev.id, names, how === 'HUP' ? names.filter((n) => !olds.get(n) || !opt.reboot) : []); ctx.commit(false); dev = st().devices[dev.id] || dev;
       for (const n of names) {
-        const i = ifOf(n), old = rec.lease[n];
-        if (!i || !old) continue;
-        if (how === 'HUP') J(rec.pid, `${n}: rebinding lease of ${fmtIp(old.ip)}`, 6, t);
-        const v = v4Of(i);
-        if (!v) continue;
-        if (how === 'HUP' || v.ip !== old.ip) J(rec.pid, `${n}: leased ${fmtIp(v.ip)} for ${v.len} seconds`, 6, t + 0.011);
-        rec.lease[n] = { ...v, reason: how === 'HUP' ? 'REBOOT' : 'RENEW' };
+        const i = ifOf(n), old = olds.get(n), v = v4Got(i), t = now + 0.001;
+        (rec.fkey ||= {})[n] ||= leaseName(i);
+        if (how !== 'HUP') {
+          if (!old || !v) continue;
+          if (v.ip !== old.ip) J(rec.pid, `${n}: leased ${fmtIp(v.ip)} for ${v.len} seconds`, 6, t + 0.011);
+          rec.lease[n] = { ...v, reason: 'RENEW' };
+          note4(rec, { n, bind: true }, t + 0.011, v);
+          continue;
+        }
+        rec.fops = (rec.fops || []).filter((x) => x.k !== rec.fkey[n]);
+        if (rec.dropAt) delete rec.dropAt[n];
+        const ev = [];
+        dhcpcdV4((dt, m, p = 6, more = {}) => ev.push({ t: t + dt, m, p, n, ...more }), n,
+          { ...(v || {}), ok: !!v, had: had.get(n), old, ll: v ? null : ipv4llAddr(dev, i), llOn: rec.ll[n] != null, running: true }, opt, `${dev.id}|${Math.round(now * 10)}`, 0);
+        ev.sort((a, b) => a.t - b.t);
+        for (const e of ev) { J(rec.pid, e.m, e.p, e.t, n); note4(rec, e, e.t, v); }
+        const bound = ev.find((e) => e.bind), gone = ev.find((e) => e.drop);
+        if (bound) { rec.lease[n] = { ...v, reason: bound.bind }; delete rec.ll[n]; if (rec.llAt) delete rec.llAt[n]; }
+        else if (old && gone) rec.lease[n] = { ...old, till: gone.t };
+        else delete rec.lease[n];
       }
+      if (how === 'HUP') { ctx.commit(false); dev = st().devices[dev.id] || dev; }
     };
 
     // ── 1. 照 pidfile 送訊號：kill 失敗（一般帳號送給 root 的程式）是 kill: Operation not permitted ──
@@ -3391,7 +3433,7 @@ export function buildTerminal(ctx, body) {
       J(rec.pid, `control command: ${['dhcpcd', ...words].join(' ')}`);
       if (o.dump) {
         const names = r.ifs.length ? r.ifs : rec.ifs;
-        for (const n of names) { const l = rec.lease[n]; if (l && !o.v6only) dhcpcdDump({ ...l, iface: n }).forEach(out); }
+        for (const n of names) { const l = leaseOf(rec, n); if (l && !o.v6only) dhcpcdDump({ ...l, iface: n }).forEach(out); }
         if (rec.v6dhcp && !o.v4only) print('  ↳ DHCPv6 的租約（protocol=dhcp6 那一段）沒有模擬', 'hint');
         setCode(0);
         return;
@@ -3409,7 +3451,7 @@ export function buildTerminal(ctx, body) {
     if (eacces) say('main: control_open: Permission denied', 3);
     if (o.dump || o.sig === 'ALRM' || o.sig === 'TERM') {
       if (!eacces) say('dhcpcd is not running', 3);
-      if (!eacces && !o.dump) print('  ↳ 沒有在跑的 dhcpcd 可以停：Ubuntu 的網卡平常是 NetworkManager 管的（nmcli device disconnect / connect）', 'hint');
+      if (!eacces && !o.dump) print('  ↳ 沒有在跑的 dhcpcd 可以停：Ubuntu 的網卡平常是 NetworkManager 管的（要重新要位址：sudo nmcli connection up <連線的名稱>，名稱看 nmcli device）', 'hint');
       setCode(1);
       return;
     }
@@ -3438,9 +3480,12 @@ export function buildTerminal(ctx, body) {
     // 引擎：IPv4 重新要一次（和 NetworkManager 共用同一份租約）；場景裡播 DHCP / DHCPv6 的封包
     const go4 = ifs.filter((i) => !o.v6only && auto4(i));
     const had = new Map(go4.map((i) => [i.id, i.rt && i.rt.src === 'dhcp' ? i.rt.ip : null]));
-    if (go4.length) { dhcpRenew(st(), dev.id); ctx.commit(false); dev = st().devices[dev.id] || dev; }
+    // 上次的租約檔還沒過期：先問那個位址還能不能用（INIT-REBOOT）；-y 0 是不試
+    for (const rec of Object.values(R())) syncLease(rec);
+    const olds = new Map(go4.map((i) => [i.id, o.reboot > 0 && i.rt && i.rt.link ? leaseLive(file(), leaseName(i), t0) : null]));
+    if (go4.length) { dhcpRenew(st(), dev.id, go4.map((i) => i.id), go4.filter((i) => !olds.get(i.id)).map((i) => i.id)); ctx.commit(false); dev = st().devices[dev.id] || dev; }
     const live = ifs.map((i) => ifOf(i.id) || i);
-    const tr4 = go4.length ? dhcpTrace(st(), dev.id) : null;
+    const tr4 = go4.length ? dhcpTrace(st(), dev.id, { only: go4.map((i) => i.id), asks: Object.fromEntries([...olds].filter(([, x]) => x).map(([n, x]) => [n, x.ip])), strict: true }) : null;
     const tr6 = !o.v4only && live.some((i) => i.rt.v6 && i.rt.v6.ra && (i.rt.v6.ra.M || i.rt.v6.ra.O)) ? dhcp6Trace(st(), dev.id) : null;
     if (tr4 || tr6) app.showTrace(`${dev.name}> ${line}`, [...(tr4 ? tr4.log : []), ...(tr6 ? tr6.log : [])], tr4 ? tr4.hops : [], { ok: (tr4 || tr6).ok, reason: (tr4 || tr6).reason, failDev: dev.id });
     if (!B().duid) {
@@ -3448,10 +3493,10 @@ export function buildTerminal(ctx, body) {
       B().duid = duidLlt(Math.floor(SIM_EPOCH / 1000 + t0) - 946684800, first && first.rt.mac);
     }
     const facts = live.map((i) => {
-      const v = go4.some((x) => x.id === i.id) ? v4Of(i) : null;
+      const v = go4.some((x) => x.id === i.id) ? v4Got(i) : null, old = olds.get(i.id) || null;
       return {
         id: nameOf(i), mac: i.rt.mac, link: !!(i.rt.link && i.rt.active), duid: B().duid,
-        v4: go4.some((x) => x.id === i.id) ? (v ? { ok: true, ...v, had: had.get(i.id) } : { ok: false, ll: i.rt.link && i.rt.active && i.mode === 'dhcp' ? ipv4llAddr(dev, i) : null }) : null,
+        v4: go4.some((x) => x.id === i.id) ? (v ? { ok: true, ...v, had: had.get(i.id), old } : { ok: false, had: had.get(i.id), old, ll: i.rt.link && i.rt.active && i.mode === 'dhcp' ? ipv4llAddr(dev, i) : null }) : null,
         v6: o.v4only ? null : v6Facts(i, DHCP6_PREF, DHCP6_VALID),
       };
     });
@@ -3468,6 +3513,15 @@ export function buildTerminal(ctx, body) {
     }
     const when = dhcpcdWhen(plan.ev, o, manager, facts.some((f) => f.link));
     let shown = 0;
+    const byId = new Map(facts.map((f) => [f.id, f])), rec = { pid: mpid, ifs: facts.map((f) => f.id), since: t0, lease: {}, ll: {}, llAt: {}, fkey: Object.fromEntries(live.filter((i) => byId.get(i.id).v4).map((i) => [i.id, leaseName(i)])) };
+    /** 前景的時候發生的：馬上做（租約檔、網卡上的位址拿掉） */
+    const happen = (e) => {
+      if (!e.bind && !e.lost) return;
+      note4(rec, e, t0 + e.t, byId.get(e.n).v4);
+      leaseSync(file(), { fops: rec.fops }, Infinity, () => false);
+      rec.fops = [];
+      if (e.drop) { delete rec.dropAt[e.n]; dhcpLost(st(), dev.id, [e.n]); ctx.commit(false); dev = st().devices[dev.id] || dev; }
+    };
     const stopLines = ['received SIGINT, stopping', ...facts.map((f) => `${f.id}: removing interface`), 'dhcpcd exited'];
     const onAbort = o.quiet ? [] : stopLines.map((t) => ({ t, c: 'pre stderr' }));
     const abort = () => { const t = st().clock || 0; stopLines.forEach((m, k) => J(mpid, m, 6, t + 0.001 * (k + 1))); return 'aborted'; };
@@ -3476,6 +3530,7 @@ export function buildTerminal(ctx, body) {
       if (e.t - shown >= 0.05) { if ((await sleepSim(e.t - shown, onAbort, 1)).aborted) return abort(); shown = e.t; }
       J(e.mgr ? mpid : pid, e.m, e.p, t0 + e.t);
       if (!(o.quiet && e.p >= 6) && !(o.bg && e.mgr)) say(e.m, e.p);
+      happen(e);
     }
     if (when.at === Infinity) { await sleepSim(Infinity, onAbort, 1); return abort(); }
     if (when.at > shown) { if ((await sleepSim(when.at - shown, onAbort, 1)).aborted) return abort(); }
@@ -3493,17 +3548,27 @@ export function buildTerminal(ctx, body) {
     else if (when.why === 'carrier') finish([['no interfaces have a carrier', 4]], 0);
     else setCode(0);
     // 背景的 manager：之後的事寫進 journal（到了那一刻才看得到）
-    for (const e of rest) J(e.mgr ? mpid : pid, e.m, e.p, t0 + e.t);
-    const lease = {}, ll = {};
-    for (const f of facts) { if (f.v4 && f.v4.ok) lease[f.id] = { ip: f.v4.ip, bits: f.v4.bits, gw: f.v4.gw, dns: f.v4.dns, srv: f.v4.srv, len: f.v4.len, reason: 'BOUND' }; else if (f.v4 && f.v4.ll != null && !o.noll) ll[f.id] = f.v4.ll; }
-    const llAt = {};
+    for (const e of rest) { J(e.mgr ? mpid : pid, e.m, e.p, t0 + e.t, e.n); if (e.bind || e.lost) note4(rec, e, t0 + e.t, byId.get(e.n).v4); }
+    const { lease, ll, llAt } = rec;
+    for (const f of facts) {
+      const why = plan.ev.find((e) => e.n === f.id && e.bind);
+      if (f.v4 && f.v4.ok) lease[f.id] = { ip: f.v4.ip, bits: f.v4.bits, gw: f.v4.gw, dns: f.v4.dns, srv: f.v4.srv, len: f.v4.len, reason: why ? why.bind : 'BOUND' };
+      else if (f.v4 && f.v4.ll != null && !o.noll) ll[f.id] = f.v4.ll;
+    }
     for (const f of facts) {
       const e = !o.noll && f.v4 && f.v4.ll != null && plan.ev.find((x) => x.m === `${f.id}: using IPv4LL address ${fmtIp(f.v4.ll)}`);
       if (e) llAt[f.id] = t0 + e.t;
     }
-    R()[key] = { pid: mpid, ifs: facts.map((f) => f.id), since: t0, lease, ll, llAt, ll4: !o.noll && !o.v6only, nogw: !!o.nogw, v6dhcp: facts.some((f) => f.v6 && f.v6.dhcp && f.v6.dhcp.stateful && f.v6.dhcp.ok) };
+    R()[key] = { ...rec, ll4: !o.noll && !o.v6only, nogw: !!o.nogw, opt: { reboot: o.reboot, noll: !!o.noll, noarp: !!o.noarp, nogw: !!o.nogw, v6only: !!o.v6only }, v6dhcp: facts.some((f) => f.v6 && f.v6.dhcp && f.v6.dhcp.stateful && f.v6.dhcp.ok) };
     for (const f of facts) if (B().left) delete B().left[f.id];
-    if (Object.keys(ll).length) { ctx.commit(false); dev = st().devices[dev.id] || dev; }
+    if (Object.keys(ll).length || Object.keys(rec.dropAt || {}).length) { ctx.commit(false); dev = st().devices[dev.id] || dev; }
+    // 第一次看到 rebinding：說明舊租約從哪裡來、結果怎麼了
+    const told = !o.quiet && !o.bg && facts.find((f) => f.v4 && f.v4.old);
+    if (told && !app.dhcpcdOldTold) {
+      const { ok, ip, old } = told.v4, k = `/var/lib/dhcpcd/${rec.fkey[told.id]}.lease`;
+      app.dhcpcdOldTold = true;
+      print(`  ↳ rebinding：${k} 裡還有上次的租約，先問伺服器 ${fmtIp(old.ip)} 還能不能用（INIT-REBOOT）。${ok && ip === old.ip ? '伺服器同意，所以沒有 soliciting 和 offered。sudo dhcpcd -k 歸還的話，這個檔案才會刪掉' : ok ? '伺服器回 NAK 不同意，所以放棄舊租約、從 soliciting 重來' : `${o.reboot} 秒都沒有伺服器回應，所以放棄舊租約、從 soliciting 重來`}`, 'hint');
+    }
     if (when.why === 'ip' && !o.quiet && !o.bg && !app.dhcpcdTold) { app.dhcpcdTold = true; print('  ↳ 拿到第一個能用的位址就回到提示字元了：dhcpcd 留在背景，之後的訊息在 journalctl -t dhcpcd 看得到（停掉：sudo dhcpcd -x）', 'hint'); }
   }
 

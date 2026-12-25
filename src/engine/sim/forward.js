@@ -163,6 +163,7 @@ export function noRouteReason(state, dev, dst) {
       }
       const n = dev.ifaces.map((x) => x.rt.note).find(Boolean), dh = dev.ifaces.find((x) => x.mode === 'dhcp' && x.rt.link && x.rt.note);
       // DHCP 要不到：Ubuntu 的 NetworkManager 不會自己編 169.254，網卡上就是沒有 IPv4 位址
+      if (dh && dh.released) return `${dev.name} 的網卡上沒有 IPv4 位址：${dh.rt.note}`;
       if (dh) return `${dev.name} 向 DHCP 要不到 IP 位址（${dh.rt.note}），網卡上沒有 IPv4 位址`;
       return `${dev.name} 還沒有 IP 位址${n ? '（' + n + '）' : ''}`;
     }

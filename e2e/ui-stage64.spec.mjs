@@ -3824,3 +3824,94 @@ test('沒有 DHCP 時的 169.254：Ubuntu 的 NetworkManager 要不到位址就�
   await expect(page.locator('.dev-label[data-dev="pc-a"] .sub')).toHaveText('要不到 IP（DHCP 沒有回應）');
   await scan(page);
 });
+
+test('dhcpcd 的舊租約：第二次執行、重新開機之後先 rebinding（沒有 soliciting、offered）；-n 是 RENEW；伺服器拒絕是 NAK 再重來，沒有回應就放棄、改用 IPv4LL', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  await pick(page, 'pc-1', '終端機');
+  const pool = (fn) => page.evaluate((src) => { const app = window.linkup; for (const i of app.state.devices.rt.ifaces) if (i.dhcp && i.dhcp.start) Object.assign(i.dhcp, src); app.changed(); }, fn);
+  await typeCmd(page, 'sudo dhcpcd -4 eth0');
+  await tickUntil(page, 'dhcpcd 留在背景', 20);
+  await expect(out(page)).toContainText('eth0: soliciting a DHCP lease');
+  await expect(out(page)).toContainText('eth0: offered 192.168.50.100 from 192.168.50.1');
+  // -x 留著 /var/lib/dhcpcd/eth0.lease：下一次先問舊的位址還能不能用
+  await typeCmd(page, 'sudo dhcpcd -4 -x eth0');
+  await tick(page, 0.5);
+  await typeCmd(page, 'clear', 'sudo dhcpcd -4 eth0');
+  await tickUntil(page, '↳ rebinding', 20);
+  await expect(out(page)).toContainText('eth0: rebinding lease of 192.168.50.100');
+  await expect(out(page)).toContainText('eth0: leased 192.168.50.100 for 86400 seconds');
+  await expect(out(page)).toContainText('/var/lib/dhcpcd/eth0.lease 裡還有上次的租約');
+  await expect(out(page)).not.toContainText('soliciting a DHCP lease');
+  await expect(out(page)).not.toContainText('eth0: offered');
+  await typeCmd(page, 'clear', 'dhcpcd -4 -U eth0');
+  await expect(out(page)).toContainText('reason=REBOOT');
+  await typeCmd(page, 'clear', 'sudo dhcpcd -4 -n eth0');
+  await tick(page, 0.5);
+  await typeCmd(page, 'dhcpcd -4 -U eth0', 'journalctl -t dhcpcd --no-pager -n 5');
+  await expect(out(page)).toContainText('reason=RENEW');
+  await expect(out(page)).toContainText('received SIGHUP, rebinding');
+  // 重新開機：/run 清掉了（沒有在跑的），租約檔還在
+  await page.evaluate(() => { const a = window.linkup; a.togglePower('pc-1', true); a.tick(2); a.togglePower('pc-1', true); for (let k = 0; k < 60; k++) a.tick(1); });
+  await pick(page, 'pc-1', '終端機');
+  await typeCmd(page, 'clear', 'sudo dhcpcd -4 -x eth0', 'sudo dhcpcd -4 eth0');
+  await tickUntil(page, 'adding default route via', 20);
+  await tick(page, 0.25); // 印完最後一行、回到提示字元
+  await expect(out(page)).toContainText('dhcpcd is not running');
+  await expect(out(page)).toContainText('eth0: rebinding lease of 192.168.50.100');
+  // 位址池改了：伺服器不讓它用舊的位址
+  await typeCmd(page, 'sudo dhcpcd -4 -x eth0');
+  await tick(page, 0.5);
+  await pool({ start: '192.168.50.150', end: '192.168.50.180' });
+  await typeCmd(page, 'clear', 'sudo dhcpcd -4 eth0');
+  await tickUntil(page, 'adding default route via', 40);
+  await tick(page, 0.25);
+  await expect(out(page)).toContainText('eth0: NAK: from 192.168.50.1');
+  await expect(out(page)).toContainText('eth0: soliciting a DHCP lease');
+  await expect(out(page)).toContainText('eth0: leased 192.168.50.150 for 86400 seconds');
+  // 伺服器不回應：5 秒之後放棄，網卡上的位址也拿掉，改用 169.254
+  await typeCmd(page, 'sudo dhcpcd -4 -x eth0');
+  await tick(page, 0.5);
+  await pool({ on: false });
+  await typeCmd(page, 'clear', 'sudo dhcpcd -4 eth0');
+  await tickUntil(page, 'eth0: DHCP lease expired', 40);
+  await expect(out(page)).toContainText('eth0: probing for an IPv4LL address');
+  await tickUntil(page, 'adding default route', 60);
+  await expect(out(page)).toContainText(/eth0: using IPv4LL address 169\.254\./);
+  await typeCmd(page, 'clear', 'ip -4 -br addr show eth0');
+  await expect(out(page)).toContainText(/169\.254\.\d+\.\d+\/16/);
+  await expect(out(page)).not.toContainText('192.168.50.');
+  expect(await scan(page, '#panel', 'dhcpcd rebinding')).toEqual([]);
+});
+
+test('dhcpcd -k 歸還之後：場景寫「已經歸還」、nmcli device 還是 connected；nmcli connection up 或重新接線，NetworkManager 會再要位址', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l04');
+  await page.evaluate(() => { window.linkup.paused = true; });
+  await pick(page, 'pc-1', '終端機');
+  const sub = page.locator('.dev-label[data-dev="pc-1"] .sub');
+  const release = async () => {
+    await typeCmd(page, 'clear', 'sudo dhcpcd -4 eth0');
+    await tickUntil(page, 'adding default route via', 40);
+    await tick(page, 0.25); // 印完最後一行、回到提示字元
+    await typeCmd(page, 'sudo dhcpcd -4 -k eth0');
+    await tick(page, 0.5);
+    await expect(sub).toHaveText('沒有 IP（已經歸還）');
+  };
+  await release();
+  await tick(page, 600);
+  await typeCmd(page, 'clear', 'ip addr show eth0', 'nmcli device');
+  await expect(out(page)).toContainText('位址已經用 dhcpcd -k 歸還');
+  await expect(out(page)).toContainText(/eth0 +ethernet +connected +netplan-eth0/);
+  await expect(sub).toHaveText('沒有 IP（已經歸還）');
+  await typeCmd(page, 'clear', 'sudo nmcli connection up netplan-eth0');
+  await tickUntil(page, 'Connection successfully activated', 20);
+  await expect(sub).toHaveText('192.168.50.100');
+  await release();
+  await page.evaluate(() => {
+    const a = window.linkup, s = a.state, k = s.cables.findIndex((c) => c.a.dev === 'pc-1' || c.b.dev === 'pc-1'), c = s.cables.splice(k, 1)[0];
+    a.changed(); a.tick(1); s.cables.push(c); a.changed(); a.settleNow();
+  });
+  await expect(sub).toHaveText('192.168.50.100');
+});

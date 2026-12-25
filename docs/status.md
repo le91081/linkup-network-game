@@ -9,7 +9,7 @@
 | 項目 | 現況 |
 | --- | --- |
 | 內容 | 22 章 231 關、知識庫 210 則（12 類）、題庫 297 題、證照對照表 7 種 |
-| 測試 | 引擎測試、ESLint、1047 個瀏覽器端測試全部通過 |
+| 測試 | 引擎測試、ESLint、1051 個瀏覽器端測試全部通過 |
 
 ## 這份文件的寫法
 
@@ -118,7 +118,7 @@
 | --- | --- | --- |
 | DHCP 伺服器 | 位址池、排除位址、閘道、DNS、保留位址（依 MAC） | 1-3、8-4 |
 | DHCP 四步驟與 Relay | Discover → Offer → Request → Ack 的動畫，經由 Relay 會顯示轉送 | 1-3、8-4 |
-| DHCP 租約 | 租約長度、過半續約、`sudo dhcpcd -k eth0` / `sudo dhcpcd -n eth0`（Ubuntu 24.04 沒有 `dhclient`）、到期、伺服器失聯時沿用舊租約 | 1-3、10-1 |
+| DHCP 租約 | 租約長度、過半續約、`sudo dhcpcd -k eth0` / `sudo dhcpcd -n eth0`（Ubuntu 24.04 沒有 `dhclient`）、到期、伺服器失聯時沿用舊租約；歸還之後 `nmcli connection up`、重新接線、重新開機會再要 | 1-3、10-1 |
 | 衝突偵測 | 伺服器發放前先 ping；IP 位址衝突會標示出來 | 10-1 |
 | APIPA 與 IPv4LL | 拿不到租約時沒有 IPv4 位址（照 Ubuntu 24.04 的 NetworkManager，場景寫「要不到 IP」）；手動跑的 `dhcpcd` 才用 169.254.x.x | 1-3 |
 | NetworkManager 的重試 | 照 1.46：每次等 45 秒、四次都失敗之後封鎖 300 秒，DHCP 修好之後等下一次送 DISCOVER；`nmcli` 的狀態（70 / 30 / 只有 IPv6 時 100）與 journal 的每一次失敗跟著時間；`sudo nmcli connection up` 馬上重試（Wi-Fi 先等連上基地台：找不到 25 秒、WPA2 密碼錯約 6 秒，錯誤照 nmcli），等到這一次有結果才回來（拿到位址印成功，這一次的 DHCP 逾時是 `Connection activation failed` 與 Hint，Ctrl+C 是 130）；連線名稱照 netplan（`netplan-eth0`、`netplan-wlan0-<SSID>`，UUID 跟 journal 一樣），裝置照 nmcli 的順序（沒有連線的排在 `lo` 後面） | 1-3、8-4 |
@@ -318,7 +318,7 @@
 | 設定可以整份貼回 | 測試對 490 台 Cisco 設備、32 台 FortiGate 逐一驗證（每一關解答裡的每一台） | — |
 | running / startup-config | `write memory`、`reload`、未存檔的提示、斷電後回到上一次存檔 | 11-1 |
 | FortiOS CLI | `config` / `edit` / `set` / `next` / `end`、`show`、`get`、`diagnose`、`execute ping` | — |
-| 主機終端機 | Linux 的 bash：`ip addr / route / neigh / -s link / maddr`、`ethtool`、`nmcli`、`dhcpcd`（照 10.0.6 的原始碼：選項與錯誤、pidfile 與控制 socket、DHCP、IPv4LL、RA、DHCPv6 的過程與時間、`-U`）、`ping`、`traceroute`、`nslookup` / `dig` / `host`、`resolvectl`、`curl`、`nc`、`timedatectl`、`update-ca-certificates`、`iperf3`；Windows 的指令會提示 Linux 上對應的寫法；`ping` 一秒一個、一直送到 Ctrl+C（`-c`、`-i`、`-w`），每個封包用當下的網路真的走一次、最後印統計；`snmpget` / `snmpwalk` / `snmpset`；`sudo ip link set dev eth0 address <MAC>`、`ethtool -P`；`traceroute` 送真的探測封包（預設 UDP、`-I` ICMP Echo、`sudo traceroute -T -p <埠>` TCP SYN，`-n` / `-q` / `-m` / `-f`），`ping -t <TTL>` | 11-16 |
+| 主機終端機 | Linux 的 bash：`ip addr / route / neigh / -s link / maddr`、`ethtool`、`nmcli`、`dhcpcd`（照 10.0.6 的原始碼：選項與錯誤、pidfile 與控制 socket、DHCP、IPv4LL、RA、DHCPv6 的過程與時間、存起來的舊租約、`-U`）、`ping`、`traceroute`、`nslookup` / `dig` / `host`、`resolvectl`、`curl`、`nc`、`timedatectl`、`update-ca-certificates`、`iperf3`；Windows 的指令會提示 Linux 上對應的寫法；`ping` 一秒一個、一直送到 Ctrl+C（`-c`、`-i`、`-w`），每個封包用當下的網路真的走一次、最後印統計；`snmpget` / `snmpwalk` / `snmpset`；`sudo ip link set dev eth0 address <MAC>`、`ethtool -P`；`traceroute` 送真的探測封包（預設 UDP、`-I` ICMP Echo、`sudo traceroute -T -p <埠>` TCP SYN，`-n` / `-q` / `-m` / `-f`），`ping -t <TTL>` | 11-16 |
 | 封包追蹤 | 每一段的 MAC、IP、TTL、埠號、TCP 旗標都可以打開看 | 18-1 |
 | 封包擷取 | 主機上的 Wireshark：顯示篩選、逐層標頭；FortiGate 的 `diagnose sniffer packet`；匯出 .pcap（真正的封包位元組與檢查碼，用 Wireshark 打得開）；IOS XE 的 Embedded Packet Capture（`monitor capture <名稱> interface … both \| in \| out`、`match any \| ipv4 [protocol] <來源> <目的>`、`start` / `stop`、`show monitor capture [<名稱>] [buffer brief \| detailed]`、`export flash:<檔名>.pcap` 再 `copy` 到 TFTP 伺服器，伺服器的檔案分頁可以下載）；背景的控制訊框也擷取得到（同一個 VLAN 的 OSPF / EIGRP / RIP / HSRP / VRRP / GLBP / PIM 的 Hello 與 IGMP，線上的 LACP、UDLD、VTP，依模式的設定 BPDU / RST BPDU / MST BPDU），依時間排序，匯出的位元組帶著驗證與計時器的欄位；IPv6 的封包（ICMPv6 Echo、NS / NA、定期的 Router Advertisement、TCP / UDP），篩選 `ipv6`、`icmpv6`、`ipv6.addr`，追蹤紀錄的「封包檢視」也有 IPv6 的標頭；來源分段的 IPv6 封包是好幾片（Fragment 標頭，`ipv6.fraghdr`，pcap 可以重組）、Packet Too Big（`icmpv6.type == 2`）、TCP 的 MSS 與資料區段；traceroute 的探測封包與每一站回的 Time Exceeded、目的地回的 Port Unreachable（`icmp.type == 11`、`ip.ttl == 1`、`udp.dstport == 33434`、`ipv6.hlim == 1`）；TCP 的旗標（`tcp.flags.reset == 1`、`tcp.flags.syn == 1`、`tcp.flags.fin == 1`…），連線結束的 FIN 也擷取得到 | 6-9、19-7 |
 | FortiGate 的 debug flow | `diagnose debug flow`：收到封包、找路由、符合哪一條政策、SNAT / DNAT、進 VPN、沒有符合的連線 | — |

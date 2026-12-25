@@ -8,6 +8,7 @@
 //   - 只有一張網卡時 pidfile 是 /run/dhcpcd/eth0.pid（-4 是 eth0-4.pid）、控制 socket 是 eth0.sock 與 eth0.unpriv.sock（給 -U）；
 //     沒有寫網卡（或寫了好幾張）是 manager：/run/dhcpcd/pid、sock
 //   - -n / -N / -k / -x 先照 pidfile 送訊號（sending signal），找不到再走控制 socket（sending commands to dhcpcd process）
+//   - 租約存在 /var/lib/dhcpcd/<網卡>.lease：下次執行還沒過期的話先 INIT-REBOOT（dhcp_start1 → dhcp_reboot）
 // 模擬：位址、租約與路由都是 NetworkManager 那一份（engine 只有一份租約）；debug 訊息（-d）沒有模擬
 import { fmtIp, netOf, fmtMask, bcastOf } from '../engine/ip.js';
 import { fmtIp6, net6 } from '../engine/ip6.js';
@@ -152,10 +153,91 @@ export const iaidOf = (mac) => String(mac || '00:00:00:00:00:00').toLowerCase().
 export const keyOf = (o, ifs) => (ifs.length === 1 ? ifs[0] + (o.v4only ? '-4' : o.v6only ? '-6' : '') : '');
 export const pidPath = (key) => `/run/dhcpcd/${key ? key + '.' : ''}pid`;
 
+/** 租約檔的名字（dhcp-common.c 的 dhcp_set_leasefile，在 /var/lib/dhcpcd/ 底下，後面接 .lease）：Wi-Fi 的後面再接 -<SSID> */
+export const leaseName = (i) => i.id + (i.bind && i.bind.t === 'wlan' && i.wifi && i.wifi.ssid ? '-' + i.wifi.ssid : '');
+/**
+ * 租約檔到 until 為止的樣子。file[名字] = { ip, bits, gw, dns, srv, len, t（寫入的時刻） }；
+ * rec.fops：排好的寫入與刪除 [{ t, k（名字）, v（null 是刪除） }]；rec.fkey[網卡]：名字。
+ * renews(網卡, 檔案)：這張網卡還在正常續約 —— 每過租期的一半（T1）續約一次、重寫一次
+ */
+export function leaseSync(file, rec, until, renews) {
+  const put = (x) => { if (x.v) file[x.k] = { ...x.v, t: x.t }; else delete file[x.k]; };
+  const fops = rec.fops || [];
+  fops.filter((x) => x.t <= until).forEach(put);
+  rec.fops = fops.filter((x) => x.t > until);
+  for (const [n, k] of Object.entries(rec.fkey || {})) {
+    const f = file[k], half = f ? Math.floor(f.len / 2) : 0;
+    if (half > 0 && until > f.t && renews(n, f)) f.t += half * Math.floor((until - f.t) / half);
+  }
+}
+/** 還可以拿來 INIT-REBOOT 的舊租約：檔案還在、還沒過期（dhcp_start1 拿檔案的修改時間比；開始之前最多等 1 秒） */
+export const leaseLive = (file, k, now) => (file[k] && file[k].t + file[k].len > now + 1.01 ? file[k] : null);
+
+/**
+ * IPv4 的過程（dhcp.c），從 ts 開始。E(時刻, 訊息, 優先度, 其他)：
+ *   bind：綁定的理由（-U 的 reason），那一刻寫租約檔；lost：刪掉租約檔；drop：網卡上的位址也拿掉；ready4：有能用的位址了
+ * v = { ok, ip, bits, gw, srv, len, had（網卡上原本的位址）, ll（IPv4LL 位址）, old（還沒過期的舊租約）, running（已經在跑，-n）, llOn（正在用 IPv4LL） }
+ */
+export function dhcpcdV4(E, n, v, o, seed, ts) {
+  const R = (k) => rnd(`${seed}|${n}|${k}`), old = o.reboot > 0 ? v.old : null;
+  const routes = (t, l, verb = 'adding route to', def = 'adding default route via') => {
+    E(t, `${n}: ${verb} ${fmtIp(netOf(l.ip, l.bits))}/${l.bits}`);
+    if (l.gw != null && !o.nogw) E(t, `${n}: ${def} ${fmtIp(l.gw)}`);
+  };
+  const unroute = (t) => { if (v.running && old) routes(t, old, 'deleting route to', 'deleting default route via'); };
+  // ACK 到了：網卡上已經有這個位址（NetworkManager 放的）就沒辦法做 ARP 的重複位址偵測，馬上 bind（dhcp_arp_address）
+  const bind = (t, why) => {
+    const on = v.had === v.ip;
+    let tl = t;
+    if (!on && !o.noarp) {
+      E(tl, `${n}: probing address ${fmtIp(v.ip)}/${v.bits}`);
+      // RFC 5227：PROBE_WAIT 0 – 1 秒，三個探測之間 1 – 2 秒，最後 ANNOUNCE_WAIT 2 秒
+      tl += R('p0') + (1 + R('p1')) + (1 + R('p2')) + 2;
+    }
+    // 探測過的，state 變成 DHS_PROBE，理由就不是 REBOOT 了
+    E(tl, `${n}: leased ${fmtIp(v.ip)} for ${v.len} seconds`, 6, { ready4: true, bind: on || o.noarp ? why : 'BOUND' });
+    if (!(v.running && old && old.ip === v.ip)) routes(tl, v);
+  };
+  const ipv4ll = (tp) => {
+    if (v.ll == null || o.noll || v.llOn) return;
+    // 照 RFC 3927 / 5227 探測過才用
+    E(tp, `${n}: probing for an IPv4LL address`);
+    const tu = tp + R('l0') + (1 + R('l1')) + (1 + R('l2')) + 2;
+    E(tu, `${n}: using IPv4LL address ${fmtIp(v.ll)}`, 6, { ready4: true, ll: true });
+    E(tu, `${n}: adding route to 169.254.0.0/16`);
+    if (!o.nogw) E(tu, `${n}: adding default route`);
+  };
+  const discover = (t, first = true) => {
+    E(t, `${n}: soliciting a DHCP lease`);
+    if (v.ok) {
+      const to = t + 0.004 + R('off') * 0.01;
+      E(to, `${n}: offered ${fmtIp(v.ip)} from ${fmtIp(v.srv)}`);
+      bind(to + 0.012, 'BOUND');
+    } else if (first) ipv4ll(t + o.reboot); // DISCOVER 沒有回應：ifo->reboot（預設 5 秒）之後開始 IPv4LL
+  };
+  if (!old) { discover(ts); return; }
+  // INIT-REBOOT：有還沒過期的舊租約，直接送 DHCPREQUEST
+  E(ts, `${n}: rebinding lease of ${fmtIp(old.ip)}`);
+  const tr = ts + 0.004 + R('off') * 0.01;
+  if (v.ok && v.ip === old.ip) bind(tr, v.running ? 'RENEW' : 'REBOOT');
+  else if (v.ok) {
+    E(tr, `${n}: NAK: from ${fmtIp(v.srv)}`, 4, { lost: true });
+    unroute(tr);
+    discover(tr + 0.001);
+  } else {
+    // 沒有回應：同一刻排了 ipv4ll_start 與 dhcp_expire，先排的先做；之後的 dhcp_discover 再排一次 IPv4LL，但已經在跑了
+    const te = ts + o.reboot;
+    ipv4ll(te);
+    E(te + 0.0002, `${n}: DHCP lease expired`, 3, { lost: true, drop: true });
+    unroute(te + 0.0002);
+    discover(te + 0.0004, false);
+  }
+}
+
 /**
  * 要位址的過程（相對秒數的事件）：
- * x = { ifaces: [{ id, mac, link, v4: { ok, ip, bits, gw, srv, len, had, ll（IPv4LL 位址） } | null, v6: { ll, ra, routers, slaac, prefixes, dhcp } | null }], o, seed }
- * 回傳 { ev: [{ t, m, p（6 info、4 warning、3 err）, mgr（manager 寫的）, ready4, ready6 }] }
+ * x = { ifaces: [{ id, mac, link, v4: dhcpcdV4 的 v | null, v6: { ll, ra, routers, slaac, prefixes, dhcp } | null }], o, seed }
+ * 回傳 { ev: [{ t, m, p（6 info、4 warning、3 err）, mgr（manager 寫的）, n（哪張網卡的 IPv4）, ready4, ready6, bind, lost, drop }] }
  */
 export function dhcpcdPlan(x) {
   const { o, seed } = x, ev = [];
@@ -171,30 +253,7 @@ export function dhcpcdPlan(x) {
     const R = (k) => rnd(`${seed}|${n}|${k}`);
     // IPv4：DHCPCD_INITIAL_DELAY 先等 0 – 1 秒，再 DISCOVER
     if (!o.v6only && i.v4) {
-      const v = i.v4, ts = 0.01 + R('d4');
-      E(ts, `${n}: soliciting a DHCP lease`);
-      if (v.ok) {
-        const to = ts + 0.004 + R('off') * 0.01;
-        E(to, `${n}: offered ${fmtIp(v.ip)} from ${fmtIp(v.srv)}`);
-        // 網卡上已經有這個位址（NetworkManager 放的）：沒辦法做 ARP 的重複位址偵測，ACK 一到就 bind（dhcp_arp_address）
-        let tl = to + 0.012;
-        if (v.had !== v.ip && !o.noarp) {
-          E(tl, `${n}: probing address ${fmtIp(v.ip)}/${v.bits}`);
-          // RFC 5227：PROBE_WAIT 0 – 1 秒，三個探測之間 1 – 2 秒，最後 ANNOUNCE_WAIT 2 秒
-          tl += R('p0') + (1 + R('p1')) + (1 + R('p2')) + 2;
-        }
-        E(tl, `${n}: leased ${fmtIp(v.ip)} for ${v.len} seconds`, 6, { ready4: true });
-        E(tl, `${n}: adding route to ${fmtIp(netOf(v.ip, v.bits))}/${v.bits}`);
-        if (v.gw != null && !o.nogw) E(tl, `${n}: adding default route via ${fmtIp(v.gw)}`);
-      } else if (v.ll != null && !o.noll) {
-        // DISCOVER 沒有回應：ifo->reboot（預設 5 秒）之後開始 IPv4LL，照 RFC 3927 / 5227 探測過才用
-        const tp = ts + o.reboot;
-        E(tp, `${n}: probing for an IPv4LL address`);
-        const tu = tp + R('l0') + (1 + R('l1')) + (1 + R('l2')) + 2;
-        E(tu, `${n}: using IPv4LL address ${fmtIp(v.ll)}`, 6, { ready4: true });
-        E(tu, `${n}: adding route to 169.254.0.0/16`);
-        if (!o.nogw) E(tu, `${n}: adding default route`);
-      }
+      dhcpcdV4((t, m, p, more) => E(t, m, p, { n, ...more }), n, i.v4, o, seed, 0.01 + R('d4'));
     }
     // IPv6：Router Solicitation 先等 0 – 1 秒（MAX_RTR_SOLICITATION_DELAY），之後每 4 秒一次，第四次之後放棄
     if (!o.v4only && i.v6) {

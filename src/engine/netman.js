@@ -219,8 +219,9 @@ export function nmAfter(state, devs, catalog) {
   }
 }
 
-/** sudo nmcli connection up：還在要不到位址的話，重新啟用一次（從第一次嘗試開始算） */
+/** sudo nmcli connection up：還在要不到位址的話，重新啟用一次（從第一次嘗試開始算）；用 dhcpcd -k 歸還過的，這一次啟用會再要位址 */
 export function nmUp(state, d, i) {
+  delete i.released;
   const r = nmCur(state, d, i);
   if (!r) return false;
   const now = state.clock || 0;

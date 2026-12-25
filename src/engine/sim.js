@@ -18,7 +18,7 @@ import { ndMaintain } from './ndp.js';
 import { setCdpCheck } from './qos.js';
 import { slaTick, trackTick } from './track.js';
 import { syncVsw } from './virt.js';
-import { acquire, computeEigrp6, computeRipng, fhrpAnnounce, leaseLen, prepVrrp, putLease, relayPass, relayProbe, routesAll } from './sim/l3.js';
+import { acquire, computeEigrp6, computeRipng, dhcpcdDrops, fhrpAnnounce, keepReleased, leaseLen, prepVrrp, putLease, relayPass, relayProbe, routesAll } from './sim/l3.js';
 import { NM_RESET, nmAfter, nmBegin, nmFail, nmGates } from './netman.js';
 import { capwapTick, prepWifi, wlcVlans } from './sim/wifi.js';
 import { computeAuth } from './sim/auth.js';
@@ -58,7 +58,7 @@ export { macVendor } from './oui.js';
 export { MAC_AGE, VRRP_MAC, arpFailRows, arpRows, clearArp, clearMac, ifaceActive, isBridgePort, l2Explore, learnPath, macAgeOf, macRows, macsBehind, reversed, vlanAllowed } from './sim/l2.js';
 export { ERR_CAUSES, ERR_RECOVERY_DEFAULT, bouncePort, dtpSpeaker, errRecoverSecs, errdisRows, poeTable, portfastOn } from './sim/phys.js';
 export { CAPWAP_JOIN, WALL_MATS, WIFI_SEC, apRange, rfAt, ssidsOf, visibleSsids, wallsBetween, wlansOf, CH5, DFS, blockOf, apChannel, CH6, on6, has6, airOf, lowRate, MIN_RATES, wifiEff, fairShare, crowdOf } from './sim/wifi.js';
-export { DEFAULT_LEASE, dhcpRelease, dhcpRenew, dhcpTrace, leaseLen, lookupRoute, ospfOn, routeRows, routesTo, setOspf } from './sim/l3.js';
+export { DEFAULT_LEASE, dhcpLost, dhcpRelease, dhcpRenew, dhcpTrace, leaseLen, lookupRoute, ospfOn, routeRows, routesTo, setOspf } from './sim/l3.js';
 export { IKE_TIME, P1, P2, ikeVer, pskOf, saInfo } from './sim/tunnels.js';
 export { GRE_OVERHEAD, MODE_TEXT, NHRP_HOLD, isTun, nhrpCache, tunMode, tunOverhead } from './sim/gre.js';
 export { REJECT_CODE, SERVICE_NAMES, SYN_RTO, accessOf, buildWave, clearSessions, forward, ftpAlg, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
@@ -324,6 +324,8 @@ function computePass(state, auth) {
     }
     for (const ck of Object.keys(hold)) if (!(ck in tbl)) delete hold[ck];
   }
+  for (const d of devs) for (const i of d.ifaces) if (i.released) keepReleased(state, d, i);
+  for (const d of devs) dhcpcdDrops(state, d);
   const dyn0 = (i) => i.rt.active && i.rt.ip == null && !i.released && (i.mode === 'dhcp' || i.mode === 'pppoe');
   // NetworkManager 要不到位址的那段期間：只有送 DHCPDISCOVER 的那一刻要得到（engine/netman.js），還沒到的這一次不要
   const gate = (state.rt.nmGate = nmGates(state, devs, CATALOG));

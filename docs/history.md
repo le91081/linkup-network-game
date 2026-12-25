@@ -94,7 +94,7 @@
 - (h3) 要位址的過程照模擬時間一行一行印，訊息也寫進 journal（`journalctl -t dhcpcd`，背景的 dhcpcd 之後才寫的到了那一刻才看得到）：DUID-LLT、IAID；DHCP 的 0 – 1 秒延遲、`offered … from …`、ARP 探測（網卡上已經有那個位址時照 dhcp_arp_address 不探測）、`leased … for … seconds`、路由；DHCP 沒有回應 5 秒之後 IPv4LL；RS 每 4 秒一次、四次之後 `no IPv6 Routers available`；RA、SLAAC 的位址與路由，M / O 旗標的 DHCPv6（ADV、REPLY6、renew / rebind / expire、refresh）；拿到第一個能用的位址就回到提示字元（WAITIP，`--waitip=4/6`），`-t` 秒數到了 `timed out`；沒接線 `waiting for carrier`；Ctrl+C 時 dhcpcd 接住 SIGINT，停掉網卡才結束（`$?` 是 1）；`-k` 只歸還指定的網卡（engine 的 dhcpRelease 多一個參數）
 - (h4) 單元測試、瀏覽器端測試；features.md、status.md、cli.md 與 limits.md（和 NetworkManager 共用同一份租約、沒有模擬的部分）
 - 做的時候順手修正：nmap `-O` 的單元測試大約 5% 的時候失敗（ISN 是亂數，有時只符合 Linux 5.0 - 5.5、兩個都符合、或五次都沒有完全符合，真的 nmap 也會這樣），這一段測試改用固定的亂數種子，每次跑的結果都一樣；遊戲的行為沒變
-- 做的時候查到、寫進 PLAN 等你決定的三項：歸還之後 NetworkManager 不會再要位址（`nmcli connection up`、重新接線、重新開機都一樣）；dhcpcd 第二次執行先試存起來的舊租約；完整的瀏覽器端測試裡自由模式的那一個有一次重跑才過（關卡名稱沒存到）
+- 做的時候查到、寫進 PLAN 等你決定的三項：歸還之後 NetworkManager 不會再要位址（`nmcli connection up`、重新接線、重新開機都一樣）；dhcpcd 第二次執行先試存起來的舊租約；完整的瀏覽器端測試裡自由模式的那一個有一次重跑才過（關卡名稱沒存到）。三項之後都做了，見這份文件的最後
 - 之後修正（2026-12-19，你同意的）：dhcpcd 的瀏覽器端測試偶爾失敗，因為它沒有暫停模擬，真的時間跑得慢的機器上，檢查「還沒拿到租約」之前位址已經拿到了；改成打 `sudo dhcpcd eth0` 之前先暫停、之後全部用 tick 推時間，只改測試
 
 ## 第 64 階段：主機的 lsof 與 nmap
@@ -314,3 +314,14 @@
 - 原因：自由模式按「應該要通」「應該不通」之後，ui/sandbox.js 的 addGoal 只重畫了面板的內容，最上面的「任務／知識庫」那一列沒有跟著畫，要等下一次重畫（例如加設備）才回來
 - 改法：改成整個面板重畫（main.js 的 renderMissionNow）
 - e2e/modes.spec.mjs 放設備、存目標的那一項多檢查新增目標前後面板的各個部分都在，用修正前的程式跑會失敗；「填完直接按存」那一項改成先捲到按鈕再按（分頁列回來之後，按鈕的位置在畫面外）
+
+## 歸還之後的 NetworkManager 與 dhcpcd 的舊租約（2026-12-25）
+
+做 dhcpcd 時查到、原本暫時不做的兩項，你決定做。照 NetworkManager 1.46（nm-device.c、nm-dhcp-nettools.c）與 dhcpcd 10.0.6（dhcp.c、dhcpcd.c、ipv4ll.c）的原始碼：
+
+- (p1) 歸還之後 NetworkManager 會再要位址：原本 `sudo dhcpcd -k` 之後怎麼做都要不到位址，只有再跑一次 `dhcpcd` 才行。現在「已經歸還」只算到這一次啟用為止：`nmcli connection up`、網路線（或 Wi-Fi）斷掉再接上、重新開機、改成手動再改回自動，都會再要（sim/l3.js 的 keepReleased）。還沒再要的時候，`ip addr`、`nmcli device show`、面板與連線失敗的原因都寫「已經用 dhcpcd -k 歸還」，場景的標籤是「沒有 IP（已經歸還）」，`nmcli device` 是 connected。`dhcpcd eth0` 只重新要 eth0，不會動到別張網卡
+- (p2) 第二次執行先試舊租約：拿到租約的那一刻寫 `/var/lib/dhcpcd/eth0.lease`（Wi-Fi 是 `wlan0-<SSID>.lease`），續約就更新；`-k`、過期、伺服器拒絕才刪掉，重新開機還在。下次執行還沒過期的話印 `rebinding lease of …`，伺服器同意就是 `leased`，沒有 `soliciting` 與 `offered`；`-y 0` 不試。場景的動畫、封包擷取（REQUEST 帶 option 50）與路由器的 `debug ip dhcp server packet` 也只有 REQUEST / ACK；從 `soliciting` 開始的，路由器的 debug 照樣有 DISCOVER / OFFER。第一次看到 rebinding 會說明舊租約從哪裡來
+- (p3) 舊租約不能用的時候：伺服器拒絕是 `NAK: from …`（封包擷取看得到 NAK），馬上從 `soliciting` 重來；沒有回應是 5 秒（`-y`）之後 `probing for an IPv4LL address`、`DHCP lease expired`、`soliciting a DHCP lease`，網卡上的舊位址拿掉，之後用 IPv4LL。原本伺服器連不到、NetworkManager 還沿用舊租約的時候，dhcpcd 照樣印 offered、leased，也一起改對
+- (p4) 在跑的時候 `-n`：結果照 (p2)、(p3) 寫進 journal，`-U` 的 reason 是 RENEW（原本是 REBOOT）；沒有租約的從 `soliciting` 開始。`received SIGHUP, rebinding` 那一行與還沒發生的 IPv6 訊息都留著
+- 順便修的 bug：`dhcpcd is not running` 的提示叫人用 `nmcli device disconnect / connect`，遊戲沒有做這兩個指令，改成 `sudo nmcli connection up`
+- (p5) 測試：單元測試新的一段 25 項，瀏覽器端測試 2 項（e2e/ui-stage64.spec.mjs，兩種螢幕大小）。完整的測試：單元測試 4401 項、瀏覽器端測試 1051 項全部通過

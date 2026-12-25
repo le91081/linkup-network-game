@@ -490,7 +490,7 @@ function thInfo(f) {
   return `${f.sport} → ${f.dport} [${thFlags(t)}] Seq=${rel.s ?? (syn ? 0 : 1)}${t.flags & 16 ? ` Ack=${rel.a ?? t.ack >>> 0}` : ''} Win=${t.win}${t.flags & 32 ? ` Urg=${t.urp || 0}` : ''} Len=0${thOptInfo(t.opts)}`;
 }
 const flags = (f) => (f.proto !== 'tcp' ? '' : f.rst ? '[RST, ACK]' : f.fin ? '[FIN, ACK]' : f.data ? '[PSH, ACK]' : f.ack ? '[ACK]' : f.reply ? '[SYN, ACK]' : '[SYN]');
-const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK' };
+const DHCP_TYPE = { discover: 'Discover', offer: 'Offer', request: 'Request', ack: 'ACK', nak: 'NAK' };
 
 /** LACP 的狀態旗標，照 Wireshark 的寫法：Activity、Timeout（F = 每秒送）、Aggregation、Synchronization、Collecting、Distributing */
 const lacpFlags = (active, sync) => `${active ? 'A' : '*'}*G${sync ? 'SCD' : '***'}`;

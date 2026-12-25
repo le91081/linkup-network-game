@@ -303,7 +303,7 @@ function layers(f) {
   if (f.proto === 'udp' || f.proto === 'dhcp') out.push(L('User Datagram Protocol', [['埠', `${f.sport} → ${f.dport}`]]));
   const hello = helloLayers(f, L);
   if (hello) return [...out, ...hello];
-  if (f.proto === 'dhcp') out.push(L('Dynamic Host Configuration Protocol', [['Message type', { discover: 'Discover (1)', offer: 'Offer (2)', request: 'Request (3)', ack: 'ACK (5)' }[f.dhcp.type]], ['Transaction ID', '0x' + f.dhcp.xid], f.dhcp.ip != null && ['Your IP', fmtIp(f.dhcp.ip)]]));
+  if (f.proto === 'dhcp') out.push(L('Dynamic Host Configuration Protocol', [['Message type', { discover: 'Discover (1)', offer: 'Offer (2)', request: 'Request (3)', ack: 'ACK (5)', nak: 'NAK (6)' }[f.dhcp.type]], ['Transaction ID', '0x' + f.dhcp.xid], f.dhcp.req != null && ['Requested IP Address', fmtIp(f.dhcp.req)], f.dhcp.ip != null && ['Your IP', fmtIp(f.dhcp.ip)]]));
   if (f.proto === 'esp' || f.natt) out.push(L(f.ssl ? 'TLS（SSL-VPN）' : 'Encapsulating Security Payload', [f.natt && ['NAT-T', 'ESP 包在 UDP 4500 裡（中間有 NAT，PAT 要靠 UDP 的埠號才能轉換）'], ['內容', '加密過的資料：看不到裡面原本的 IP、埠號與內容'], !f.ssl && ['SPI', '0x' + (f.spi || 0).toString(16)]]));
   if (f.proto === 'gre') {
     const q = (f.gre && f.gre.inner) || {};

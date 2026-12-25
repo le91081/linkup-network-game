@@ -185,10 +185,12 @@ export function dnsPayload(f) {
 
 /** DHCP（BOOTP 加上 magic cookie 與 option 53） */
 function dhcpPayload(f) {
-  const t = { discover: 1, offer: 2, request: 3, ack: 5 }[f.dhcp.type] || 1, reply = t === 2 || t === 5;
-  const b = [reply ? 2 : 1, 1, 6, 0, ...u32(parseInt(f.dhcp.xid, 16) || 0), 0, 0, 0x80, 0, 0, 0, 0, 0, ...ip4(reply ? f.dhcp.ip : 0), ...ip4(reply ? f.src : 0), 0, 0, 0, 0];
-  b.push(...pad(macBytes(reply ? f.dmac : f.smac), 16), ...new Array(192).fill(0), 0x63, 0x82, 0x53, 0x63, 53, 1, t);
-  if (reply) b.push(54, 4, ...ip4(f.src), 51, 4, ...u32(86400), 1, 4, 255, 255, 255, 0);
+  const t = { discover: 1, offer: 2, request: 3, ack: 5, nak: 6 }[f.dhcp.type] || 1, reply = t === 2 || t >= 5;
+  const b = [reply ? 2 : 1, 1, 6, 0, ...u32(parseInt(f.dhcp.xid, 16) || 0), 0, 0, 0x80, 0, 0, 0, 0, 0, ...ip4(reply ? f.dhcp.ip ?? 0 : 0), ...ip4(reply && t !== 6 ? f.src : 0), 0, 0, 0, 0];
+  b.push(...pad(macBytes(reply ? f.dhcp.chaddr || f.dmac : f.smac), 16), ...new Array(192).fill(0), 0x63, 0x82, 0x53, 0x63, 53, 1, t);
+  if (f.dhcp.req != null) b.push(50, 4, ...ip4(f.dhcp.req)); // option 50：要求的位址
+  if (t === 6) b.push(54, 4, ...ip4(f.src));
+  else if (reply) b.push(54, 4, ...ip4(f.src), 51, 4, ...u32(86400), 1, 4, 255, 255, 255, 0);
   b.push(255);
   return pad(b, 300);
 }

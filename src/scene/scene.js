@@ -1076,7 +1076,8 @@ export class Scene3D {
         else if (!i && d.ifaces.some((x) => x.mode === 'dhcp' && x.rt.link && x.rt.ip == null && x.rt.note)) {
           // DHCP 伺服器已經有回應、NetworkManager 還在等下一次送 DISCOVER（engine/netman.js）
           const wait = d.ifaces.some((x) => x.mode === 'dhcp' && x.rt.link && x.rt.ip == null && /下一次送 DHCPDISCOVER/.test(x.rt.note || ''));
-          sub = wait ? '要不到 IP（等下一次 DHCPDISCOVER）' : '要不到 IP（DHCP 沒有回應）'; cls = 'warn';
+          const gone = d.ifaces.some((x) => x.released && x.rt.link); // sudo dhcpcd -k：歸還了，NetworkManager 不會自己再要
+          sub = gone ? '沒有 IP（已經歸還）' : wait ? '要不到 IP（等下一次 DHCPDISCOVER）' : '要不到 IP（DHCP 沒有回應）'; cls = 'warn';
         }
         else if (!i) { sub = wl && wl.wifi.ssid && !wl.rt.assoc ? 'Wi-Fi 未連線' : '未設定 IP'; cls = 'off'; }
         else if (!i.rt.link) { sub = fmtIp(i.rt.ip) + ' · 未連線'; cls = 'off'; }
