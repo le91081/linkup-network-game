@@ -351,6 +351,8 @@ console.log('\nCLI 設定指令');
       if (lv.reelect) { for (const x of Object.values(s2.devices).filter((y) => y.rt && y.rt.ospf)) type(s2, x.id, ['clear ip ospf process', 'yes']); recompute(s2); }
       // 有些設定要存檔、重新開機才生效（Catalyst 2960 的 system mtu jumbo）：工程師貼完也會這樣做
       if ((lv.pasteReload || []).includes(d.id)) { type(s2, d.id, ['write memory', 'reload', '']); recompute(s2); }
+      // 每隔幾分鐘跑一次的排程：剛貼上去還沒輪到，等它跑過一次（Nexus 的 scheduler）
+      if (lv.pasteWait) { settle(s2); advance(s2, lv.pasteWait); }
       // 把設備換成全新的那一刻，經過它的連線當然會斷：那是這個測試自己造成的，不算在關卡的「有沒有切斷連線」裡
       delete s2.dyn.outages;
       const got = runningConfig(s2, s2.devices[d.id]);
@@ -2687,7 +2689,7 @@ console.log('\n雲端：VPC、IGW 與 EIP、NAT 閘道、安全群組、網路 A
 
 console.log('\n故障演練與模擬考');
 {
-  const { injectFaults, drillable, faultCandidates } = await import('../src/engine/faults.js');
+  const { injectFaults, drillable, drillGoals, faultCandidates } = await import('../src/engine/faults.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
   const solvedOf = (id) => { const lv = LEVELS.find((l) => l.id === id); const s = lv.setup(); recompute(s); lv.solve(s); settle(s); return { lv, s }; };
   let all = true, kinds = new Set(), n = 0;
@@ -2706,13 +2708,101 @@ console.log('\n故障演練與模擬考');
   const one = injectFaults(s7, l7.objectives, { count: 1, seed: 3 }).faults[0];
   const fixed = solvedOf('l07').s;
   ok(one && faultCandidates(fixed).some((f) => f.text === one.text), '故障的說明可以對回原本的設定（揭曉答案時用）');
-  ok(!drillable(LEVELS.find((l) => l.id === 'l57')) && drillable(LEVELS.find((l) => l.id === 'l07')), '依賴移動或等待的關卡不拿來做演練');
+  ok(!drillable(LEVELS.find((l) => l.id === 'l57')) && drillable(LEVELS.find((l) => l.id === 'l07')), '重點是走動漫遊的關卡不拿來做演練');
+
+  const { applySnap, iosSession, snapshot } = await import('../src/engine/ios.js');
+  // 進階故障：每一種都真的讓目標失敗，而且在命令列修得好
+  const FIX = [
+    ['l216', 'r1', 'rt-bgp-as', ['router bgp 65010', 'neighbor 203.0.113.1 remote-as 64500']],
+    ['l216', 'r1', 'rt-bgp-shut', ['router bgp 65010', 'no neighbor 203.0.113.1 shutdown']],
+    ['l129', 'hq', 'rt-eigrp-net', ['router eigrp 100', 'network 10.0.12.0 0.0.0.3']],
+    ['l52', 'r1', 'rt-ospf6', ['interface Gi0/0/0', 'ipv6 ospf 1 area 0']],
+    ['l78', 'br', 'rt-ospf-area', ['interface Gi0/0/0', 'ip ospf 1 area 0']],
+    ['l78', 'br', 'rt-ospf-hello', ['interface Gi0/0/0', 'no ip ospf hello-interval']],
+    ['l78', 'br', 'rt-ospf-pass', ['router ospf 1', 'no passive-interface Gi0/0/0']],
+    ['l64', 'gw-a', 'rt-vip', ['interface Gi0/0/1', 'standby 1 ip 10.0.10.1']],
+    ['l24', 'sw-a', 'sw-lag', ['interface range Gi0/9 - 10', 'no channel-group', 'channel-group 1 mode active']],
+    ['l08', 'sw', 'sw-native', ['interface Gi0/9', 'switchport trunk native vlan 1']],
+    ['l84', 'swa', 'sw-ps', ['interface Gi0/1', 'no switchport port-security']],
+    ['l91', 's1', 'vpn-psk', ['no crypto isakmp key Dmvpn!20261 address 0.0.0.0', 'crypto isakmp key Dmvpn!2026 address 0.0.0.0']],
+    ['l91', 's1', 'vpn-p1', ['crypto isakmp policy 10', 'group 14']],
+    ['l88', 'tpe', 'rt-tun', ['interface Tunnel0', 'tunnel destination 198.51.100.2']],
+    ['l35', 'r1', 'rt-route6', ['ipv6 route 2001:db8:2::/64 2001:db8:12::2']],
+    ['l35', 'r1', 'rt-ra', ['interface Gi0/0/0', 'no ipv6 nd ra suppress']],
+    ['l171', 'pe1', 'rt-mpls', ['interface Gi0/0/0', 'mpls ip']],
+    ['l171', 'pe1', 'rt-rt', ['vrf definition CUST-A', 'address-family ipv4', 'no route-target import 64500:19', 'route-target import 64500:1']],
+    ['l202', 'l1', 'nx-nve', ['interface nve1', 'no shutdown']],
+    ['l202', 'l1', 'nx-vni', ['vlan 50', 'no vn-segment', 'vn-segment 10050']],
+    ['l194', 'r1', 'nx-pfc', ['interface Eth1/1', 'priority-flow-control mode on']],
+  ];
+  const wrong = [];
+  for (const [id, devId, kind, cmds] of FIX) {
+    const { s, lv } = solvedOf(id), goals = drillGoals(lv), f = faultCandidates(s).find((x) => x.kind === kind && x.dev === devId);
+    if (!f) { wrong.push(`${id} ${kind}：沒有這個故障`); continue; }
+    f.apply(s); settle(s);
+    if (evaluate(s, goals).every((r) => r.pass)) { wrong.push(`${id} ${kind}：改壞了，目標卻沒有失敗`); continue; }
+    const ses = iosSession(() => s.devices[devId], () => s);
+    for (const c of ['conf t', ...cmds, 'end']) ses.exec(c);
+    settle(s);
+    const left = evaluate(s, goals).filter((r) => !r.pass);
+    if (left.length) wrong.push(`${id} ${kind}：修好了還是失敗（${left[0].reason}）`);
+  }
+  ok(!wrong.length, `進階故障 ${FIX.length} 種（BGP、EIGRP、OSPF、HSRP、EtherChannel、IPsec、IPv6、MPLS、VXLAN…）：都會讓目標失敗，在命令列修得好${wrong.length ? '\n      ' + wrong.join('\n      ') : ''}`);
+
+  // 有觀察題的關卡：觀察題以外的目標拿來演練；專家情境可以演練；看過程的 Ansible 上線不行
+  const L = (id) => LEVELS.find((l) => l.id === id);
+  ok(drillable(L('l202')) && !drillGoals(L('l202')).some((o) => o.type === 'ask') && drillable(L('l184')) && !drillable(L('l201')), '有觀察題的關卡拿掉觀察題來演練；專家情境可以演練');
+  // 每一種只出一次、兩個故障不會互相抵銷、改回來一定全部通過（看過程的目標不會害人修對了還過不了關）
+  let combo = true;
+  for (const [id, seed] of [['l87', 1234], ['l199', 7], ['l25', 7], ['l121', 7]]) {
+    const { s, lv } = solvedOf(id), good = solvedOf(id).s, goals = drillGoals(lv), { faults } = injectFaults(s, goals, { count: 3, seed });
+    settle(s);
+    const down = evaluate(s, goals).some((r) => !r.pass);
+    for (const f of faults) { applySnap(s.devices[f.dev], snapshot(good.devices[f.dev])); if (good.devices[f.dev].startup != null) s.devices[f.dev].startup = good.devices[f.dev].startup; }
+    settle(s);
+    const back = evaluate(s, goals).every((r) => r.pass);
+    if (!faults.length || !down || !back) { combo = false; console.log('      ' + id, down, back, faults.map((f) => f.text)); }
+  }
+  ok(combo, '好幾個故障一起出：有目標失敗，全部改回來之後全部通過');
+  // 原本就存好檔的設備，改壞的設定也存了檔：只打 write memory 過不了關
+  {
+    const { s, lv } = solvedOf('l143'), { faults } = injectFaults(s, drillGoals(lv), { count: 1, seed: 5 });
+    settle(s);
+    const d = s.devices[faults[0].dev], ses = d.startup != null && iosSession(() => d, () => s);
+    if (ses) ses.exec('write memory');
+    settle(s);
+    ok(evaluate(s, drillGoals(lv)).some((r) => !r.pass), '故障演練：不會只因為「還沒存檔」而失敗');
+  }
+  // 演練記得當時壞的地方：重新整理頁面後照存下來的那一份
+  {
+    const { makeDrill } = await import('../src/ui/drill.js');
+    const d = makeDrill(L('l216'), { count: 1, seed: 9 }), s = d.setup();
+    ok(d.objectives.every((o) => o.type !== 'ask') && d.drill.faults.length === 1 && d.recap[0].includes(d.faults[0].text) && s.devices.r1, '演練的關卡沒有觀察題，壞的地方記在演練裡');
+    d.describe([{ name: 'R9', area: '測試', text: 'R9 壞了' }]);
+    ok(d.recap.join() === '被改壞的地方：R9 壞了' && d.hints.length === 2 && d.hints[1].includes('R9'), '提示與答案照存下來的那一份');
+  }
+
+  // 作答規則：複選題要全部選對；選滿了不能再加；選項打亂之後答案仍然對得上
+  {
+    const A = await import('../src/ui/answer.js'), { QUESTIONS } = await import('../src/data/quiz.js');
+    const q = { q: 'x', a: ['a', 'b', 'c', 'd', 'e'], c: [1, 3] }, one = { q: 'y', a: ['a', 'b', 'c', 'd'], c: 2 };
+    let a = A.toggle(q, null, 3);
+    const half = !A.answered(q, a) && !A.isRight(q, a);
+    a = A.toggle(q, a, 1);
+    ok(half && A.answered(q, a) && A.isRight(q, a) && A.toggle(q, a, 0) === a && !A.isRight(q, [0, 1]) && A.toggle(q, [3], 3) === null, '複選題：少選不算、選滿了不能再加、再點一次取消');
+    ok(A.toggle(one, 0, 2) === 2 && A.isRight(one, 2) && !A.isRight(one, null) && A.answerText(q, [1, 3]) === 'B. b、D. d' && A.answerText(one, null) === '（沒有作答）' && A.needText(q) === '選兩項' && A.needText(one) === '', '單選題照舊；答案的文字與題型的標示');
+    const all = Object.values(QUESTIONS).flat();
+    ok(all.every((x) => { const y = A.shuffled(x); return A.chosen(y.c).map((i) => y.a[i]).sort().join('|') === A.chosen(x.c).map((i) => x.a[i]).sort().join('|'); }), '打亂選項之後，正確答案還是同樣的文字');
+    const at = [0, 0, 0, 0];
+    for (let k = 0; k < 4000; k++) at[A.shuffled(one).c]++;
+    ok(at.every((n) => n > 800 && n < 1200), `正確答案平均落在四個位置（${at.join(' / ')}）`);
+  }
 
   const { buildExam, EXAMS } = await import('../src/ui/exam.js');
   const ex = buildExam('ccna', 20);
   const per = {};
   for (const q of ex) per[q.dom] = (per[q.dom] || 0) + 1;
-  ok(ex.length === 20 && JSON.stringify(per) === JSON.stringify({ 1: 4, 2: 4, 3: 5, 4: 2, 5: 3, 6: 2 }) && ex.every((q) => q.a.length >= 2 && q.c >= 0 && q.c < q.a.length), 'CCNA 模擬考依領域比重配題（20 題：4/4/5/2/3/2），選項打亂之後正確答案仍然對得上');
+  ok(ex.length === 20 && JSON.stringify(per) === JSON.stringify({ 1: 4, 2: 4, 3: 5, 4: 2, 5: 3, 6: 2 }) && ex.every((q) => q.a.length >= 2 && [].concat(q.c).every((c) => c >= 0 && c < q.a.length)), 'CCNA 模擬考依領域比重配題（20 題：4/4/5/2/3/2），選項打亂之後正確答案仍然對得上');
   const np = buildExam('netplus', 40);
   ok(np.length === 40 && EXAMS.netplus.domains.every(([d]) => np.some((q) => q.dom === d)) && new Set(np.map((q) => q.q)).size >= 36, 'Network+ 模擬考：40 題、五個領域都有、題目幾乎不重複');
 }
@@ -9616,7 +9706,7 @@ console.log('\nCisco ACI：Fabric Membership、access policy 與 F0467、EPG 與
     const { s, sh, ev, tx, reg, re, A, C, epg } = fresh();
     const ch21 = LEVELS.filter((l) => l.chapter === 21);
     const fnv = sh('apic', 'acidiag fnvread'), dis = sh('lf2', 'show discoveryissues'), cfg = sh('lf1', 'configure terminal'), p0 = tx('web2', '10.10.10.11');
-    ok(ch21.indexOf(lv) === ch21.length - 1 && ev() === '000000' && A().pending.length === 1 && A().pending[0].serial === aciSerial(s.devices.lf2)
+    ok(ch21.indexOf(lv) === 9 && ev() === '000000' && A().pending.length === 1 && A().pending[0].serial === aciSerial(s.devices.lf2)
       && /^ +101 +1 +leaf101 +FDO\w+ +10\.0\.\d+\.\d+\/32 +leaf +active/m.test(fnv) && /Total 3 nodes/.test(fnv) && /registered\.+FAILED/.test(dis)
       && /Invalid command/.test(cfg) && !p0.ok && /Leaf-102 還沒有加入 ACI fabric/.test(p0.reason),
     '21-10 開場：Leaf-102 在 Nodes Pending Registration（fnvread 只有 3 台、show discoveryissues 是 FAILED），Web-2 不通；ACI 模式的 Leaf 不能 configure terminal');
@@ -12236,8 +12326,10 @@ console.log('\nIPv6 的 MTU：路由器不分段、Packet Too Big、來源分段
   for (const t of TOPICS) {
     for (const q of QUESTIONS[t.id] || []) {
       nq++;
-      if (q.a.length !== 4 || new Set(q.a).size !== 4) fail(`題目選項必須是 4 個不重複的答案：${q.q}`);
-      if (!(q.c >= 0 && q.c < 4)) fail(`題目的正確答案索引不合法：${q.q}`);
+      const multi = Array.isArray(q.c), n = multi ? 5 : 4;
+      if (q.a.length !== n || new Set(q.a).size !== n) fail(`題目選項必須是 ${n} 個不重複的答案：${q.q}`);
+      if (multi ? !(q.c.length >= 2 && q.c.length <= 3 && new Set(q.c).size === q.c.length && q.c.every((c) => c >= 0 && c < n)) : !(q.c >= 0 && q.c < n)) fail(`題目的正確答案索引不合法：${q.q}`);
+      if (/選項 ?[A-E]|[（(]選[兩三]項/.test(q.q + q.e)) fail(`題目不要寫選項的代號或「選兩項」（選項會打亂、題型由畫面標出來）：${q.q}`);
       if (!q.e || !q.r) fail(`題目缺少解說或考試條目：${q.q}`);
     }
   }
@@ -23287,6 +23379,128 @@ console.log('\n再檢查一次查到的 9 個錯：NAT 的 running-config、舊�
     const a = /^vtp pruning$/m.test(x.cfg('core'));
     x.say('core', 'configure terminal', 'vtp mode transparent', 'end');
     ok(a && /^vtp mode transparent$/m.test(x.cfg('core')) && !/^vtp pruning$/m.test(x.cfg('core')), 'VTP 版本 3 切到 transparent：running-config 不再印 vtp pruning（貼回去會被拒絕）');
+  }
+}
+console.log('\n第 70 階段（一）：NX-OS 的 scheduler、Bash 與設備上的 Python；DHCP relay 遇到 snooping');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { showLines } = await import('../src/engine/automation.js');
+  const { putScript } = await import('../src/engine/nxshell.js');
+  await import('../src/ui/cli.js');
+  await import('../src/engine/python.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const L = (id) => LEVELS.find((l) => l.id === id);
+  const at = (id, solve) => { const s = L(id).setup(); recompute(s); if (solve) L(id).solve(s); settle(s); return s; };
+  const marks = (s, id) => sim.evaluate(s, L(id).objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const shell = (s, id) => { const S = iosSession(() => s.devices[id], () => s); return (...ls) => ls.map((l) => { const o = showLines(s, id, S, l) || []; recompute(s); return o.join('\n'); }).join('\n'); };
+  {
+    const s = at('l232'), t = shell(s, 'l1'), leaf = s.devices.l1;
+    ok(/^[01]+$/.test(marks(s, 'l232')) && !marks(s, 'l232').includes('1') && !marks(at('l232', true), 'l232').includes('0'), '每天凌晨兩點的備份：一開始每個目標都沒過，照參考解法全部過');
+    t('conf t', 'scheduler job name T1', 'copy running-config bootflash:$(SWITCHNAME)-$(TIMESTAMP).cfg', 'exit', 'scheduler job name T2', 'copy running-config tftp://10.99.0.50/x.cfg', 'exit',
+      'scheduler schedule name EVERY', 'job name T1', 'job name T2', 'time start now repeat 0:0:2', 'exit', 'scheduler schedule name NOTIME', 'job name T1', 'end');
+    const plan = () => t('show scheduler schedule');
+    const a = plan();
+    sim.advance(s, 130);
+    const b = plan(), log = t('show scheduler logfile');
+    ok(/Schedule Name\s+: EVERY[\s\S]*Execution count\s+: 1/.test(a) && /Schedule Name\s+: EVERY[\s\S]*Execution count\s+: 2/.test(b), 'scheduler：start now repeat 0:0:2 馬上跑一次，兩分鐘後再跑一次');
+    ok(/T1\s+Success \(0\)/.test(b) && /T2\s+Failed \(1\)/.test(b) && /Enter vrf \(If no input/.test(log), '沒有寫 vrf 的 copy 停在 Enter vrf：那個 job 是 Failed (1)，紀錄檔看得到停在哪裡');
+    const files = Object.keys(leaf.flash.files).filter((f) => /^Leaf-1-2026-\d\d-\d\d-\d\d\.\d\d\.\d\d\.cfg$/.test(f));
+    ok(files.length === 2, `$(SWITCHNAME)、$(TIMESTAMP) 展開成交換器的名稱與時間：兩次是兩個檔案（${files.length}）`);
+    ok(/Schedule Name\s+: NOTIME[\s\S]{0,300}(Yet to be executed|not configured|Not|沒有)/i.test(b), 'schedule 沒有設 time 就不會跑');
+    const cfg = [].concat(runningConfig(s, leaf)).join('\n');
+    ok(/^feature scheduler$/m.test(cfg) && /^scheduler job name T1$/m.test(cfg), 'running-config 有 feature scheduler 與 job');
+  }
+  {
+    const s = at('l232'), t = shell(s, 'l1');
+    putScript(s.devices.l1, 't.py', 'import json\nfrom cli import *\nd = json.loads(clid("show ip bgp summary"))\nr = d["TABLE_vrf"]["ROW_vrf"]["TABLE_af"]["ROW_af"]["TABLE_saf"]["ROW_saf"]["TABLE_neighbor"]["ROW_neighbor"]\nprint(isinstance(r, dict))\nprint("up" in cli("show interface mgmt0"))\n');
+    const o = t('python bootflash:t.py');
+    ok(/^True$/m.test(o) && (o.match(/^True$/gm) || []).length === 2, 'clid() 是 JSON：只有一個 BGP 鄰居時 ROW_neighbor 是 dict；cli() 是文字');
+    ok(/TypeError|Traceback/.test(t('python bootflash:bgpcheck.py')), '拿只有一筆的 ROW_ 直接跑迴圈：印出 Traceback');
+    const no = t('run bash');
+    t('conf t', 'feature bash-shell', 'end');
+    const sh = t('run bash', 'whoami', 'cd /bootflash', 'ls backup-2024*.cfg | wc -l', 'exit');
+    ok(/feature bash-shell|Invalid|not enabled|disabled/i.test(no) && /^admin$/m.test(sh) && /^\s*24$/m.test(sh), 'Bash：沒有 feature bash-shell 進不去；進去之後 ls | wc -l 數得出 24 個舊備份');
+    const S = iosSession(() => s.devices.l1, () => s);
+    showLines(s, 'l1', S, 'run bash');
+    const p = S.prompt();
+    showLines(s, 'l1', S, 'exit');
+    ok(/bash|\$/.test(p) && /^Leaf-1#/.test(S.prompt()), 'run bash 之後提示字元換成 shell 的，exit 回到 NX-OS');
+  }
+  {
+    // 經過 relay 轉回來的 DHCP 回應也要過 snooping
+    const s = at('l236'), note = s.devices.pc10.ifaces[0].rt;
+    const say = (id, ...ls) => { const S = iosSession(() => s.devices[id], () => s); for (const l of ['enable', 'conf t', ...ls, 'end']) S.exec(l); settle(s); };
+    const before = note.ip, why = note.note;
+    say('asw1', 'interface range Gi0/9 - 10', 'ip dhcp snooping trust');
+    ok(before == null && /DHCP Snooping 擋下/.test(why) && s.devices.pc10.ifaces[0].rt.server === 'dhcp', 'DHCP relay 的回應從沒有 trust 的上行進來：snooping 丟掉；trust 之後就拿得到');
+  }
+  // 三個綜合情境：一開始要修的都沒過、照參考解法全部過；每張工單各自獨立
+  for (const [id, open] of [['l236', '0000000'], ['l237', '0000001'], ['l238', '0000000']]) {
+    const a = marks(at(id), id), b = marks(at(id, true), id);
+    ok(a === open && !b.includes('0'), `${L(id).title}：開始 ${a}，照參考解法 ${b}`);
+  }
+}
+
+console.log('\n第 70 階段（二）：MDS 的不中斷升級、port security、fabric binding、角色；UCS 的角色與 AD 群組');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { mdsSession } = await import('../src/engine/fc.js');
+  const { ucsLogin } = await import('../src/engine/ucsaaa.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const L = (id) => LEVELS.find((l) => l.id === id);
+  const at = (id, solve) => { const s = L(id).setup(); recompute(s); if (solve) L(id).solve(s); settle(s); return s; };
+  const marks = (s, id) => sim.evaluate(s, L(id).objectives).map((r) => (r.pass ? 1 : 0)).join('');
+  const mds = (s, id) => { const M = mdsSession(() => s.devices[id], () => s), f = (...ls) => ls.map((l) => { const r = M.exec(l); recompute(s); if (r.wait) sim.advance(s, r.wait); return r.out.join('\n'); }).join('\n'); f.prompt = () => M.prompt(); return f; };
+  const K = 'kickstart bootflash:m9148-s6ek9-kickstart-mz.9.4.1a.bin system bootflash:m9148-s6ek9-mz.9.4.1a.bin';
+  for (const id of ['l233', 'l234', 'l235']) ok(!marks(at(id), id).includes('1') && !marks(at(id, true), id).includes('0'), `${L(id).title}：一開始都沒過，照參考解法全部過`);
+  {
+    const s = at('l233'), t = mds(s, 'mb'), paths = () => new Set((s.rt.fc.paths.db1 || []).map((p) => p.hba)).size;
+    const row = (o) => (/^\s*1\s+yes\s+(\S+)/m.exec(o) || [])[1], n0 = paths();
+    const impA = mds(s, 'ma')(`show install all impact ${K}`), impB = t(`show install all impact ${K}`);
+    ok(row(impA) === 'non-disruptive' && /incompatible with the system image/.test(impA) && row(impB) === 'disruptive' && /ISSU is not supported/.test(impB), 'show install all impact：8.4(2c) 是 non-disruptive（但列出不相容的功能），8.4(2b) 不在升級路徑上是 disruptive');
+    ok(paths() === n0 && !s.devices.mb.mfw.job && !s.devices.ma.mfw.job, 'impact 只檢查，沒有開始升級');
+    const S = mdsSession(() => s.devices.mb, () => s);
+    S.exec(`install all ${K}`);
+    const v0 = s.devices.mb.mfw.ver;
+    S.exec('n');
+    ok(s.devices.mb.mfw.ver === v0 && !s.devices.mb.mfw.job, 'install all 問 (y/n)：回答 n 就不升級');
+  }
+  {
+    const s = at('l234'), t = mds(s, 'm1');
+    t('configure terminal', 'feature port-security', 'port-security activate vsan 10');
+    const learn = Object.keys(s.rt.fc.flogi).length;
+    t('no port-security auto-learn vsan 10', 'end');
+    const old = s.rt.fc.flogi.m1.find((r) => r.dev === 'old1');
+    ok(learn && old && t('show port-security database active vsan 10').includes(old.pwwn), 'port-security activate 會打開 auto-learn：現在登入的都學進去，包括不該在的那一台');
+    t('configure terminal', 'port-security database copy vsan 10', 'port-security database vsan 10', `no pwwn ${old.pwwn} interface fc1/3`, 'exit', 'port-security activate vsan 10 force no-auto-learn', 'end');
+    ok(!s.rt.fc.flogi.m1.some((r) => r.dev === 'old1') && /fc1\/3/.test(t('show port-security violations')), '從清單拿掉再 activate force：那台登入不了，show port-security violations 有紀錄');
+  }
+  {
+    const s = at('l234', true), t = mds(s, 'm2');
+    t('configure terminal', 'role name t-ops', 'rule 1 permit show', 'rule 2 permit config feature zone', 'vsan policy deny', 'permit vsan 10', 'exit', 'exit', 'username tt password Test#2026 role t-ops', 'end');
+    t('exit', 'tt', 'wrong');
+    const no = t.prompt();
+    t('tt', 'Test#2026');
+    const yes = t.prompt(), z10 = t('configure terminal', 'zone name T10 vsan 10', 'exit'), z20 = t('zone name T20 vsan 20'), i = t('interface fc1/1');
+    ok(/login/i.test(no) && /#/.test(yes), 'MDS 登出再登入：密碼錯進不去');
+    ok(!/denied/i.test(z10) && /denied/i.test(z20) && /denied/i.test(i), `自訂角色：permit 的 VSAN 能改 zone，別的 VSAN 與介面都是 Permission denied`);
+  }
+  {
+    const run = (f) => { const s = at('l235', true); f(s.devices.fia.ucsm.aaa, s); recompute(s); return marks(s, 'l235'); };
+    const good = run(() => {});
+    const bad = [
+      ['Filter 寫成 cn=$userid', (A) => { A.ldap.providers[0].filter = 'cn=$userid'; }],
+      ['沒有開 Group Authorization', (A) => { A.ldap.providers[0].groupAuth = false; }],
+      ['沒有加密', (A) => { A.ldap.providers[0].ssl = false; }],
+      ['沒對應到的人給 read-only', (A) => { A.remote = 'assign-default-role'; }],
+      ['Group Map 少了 locale', (A) => { A.ldap.maps[2].locales = []; }],
+      ['Console 也改成 LDAP', (A) => { A.con = { realm: 'ldap', group: 'AD-Corp' }; }],
+      ['Bind 的密碼錯', (A) => { A.ldap.providers[0].pass = 'x'; }],
+    ].filter(([, f]) => !run(f).includes('0')).map(([n]) => n);
+    ok(!good.includes('0') && !bad.length, `UCS 的 AD 登入：七種常見的設錯都抓得到${bad.length ? '。沒抓到：' + bad.join('、') : ''}`);
+    const s = at('l235', true);
+    ok(ucsLogin(s, s.devices.fia, 'admin', 'x').ok === false && ucsLogin(s, s.devices.fia, 'nobody', 'x').ok === false, '不存在的帳號與錯的密碼都登入不了');
   }
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');

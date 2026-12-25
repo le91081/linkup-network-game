@@ -18,7 +18,8 @@ export const levelsOf = (mod) => Object.values(mod).filter(Array.isArray).flat()
 
 export async function buildManifest() {
   const { LEVELS, CHAPTERS } = await import('../src/levels/index.js');
-  const { drillable, faultCandidates } = await import('../src/engine/faults.js');
+  const { drillable, drillGoals, injectFaults } = await import('../src/engine/faults.js');
+  const { recompute, settle } = await import('../src/engine/sim.js');
   const { CONCEPTS, KB_INDEX } = await import('../src/data/kb/index.js');
   const { conceptLevels } = await import('../src/data/kb/match.js');
 
@@ -36,9 +37,15 @@ export async function buildManifest() {
 
   const levels = LEVELS.map((lv) => {
     if (!modOf.has(lv.id)) throw new Error(`關卡 ${lv.id} 不在 src/levels/ 的任何一個檔案的匯出裡`);
-    // 故障演練：要有參考解法、兩個以上的目標，而且網路裡挑得到可以改壞的地方
+    // 故障演練：要有參考解法、兩個以上的目標，而且真的挑得到會讓目標失敗的故障（只看機櫃、標籤或設定內容的關卡挑不到）
     let canDrill = false;
-    if (drillable(lv)) { try { canDrill = faultCandidates(lv.setup()).length > 0; } catch { canDrill = false; } }
+    if (drillable(lv)) {
+      const s = lv.setup();
+      recompute(s);
+      lv.solve(s);
+      settle(s);
+      canDrill = injectFaults(s, drillGoals(lv), { count: 1, seed: 1 }).faults.length > 0;
+    }
     return { id: lv.id, chapter: lv.chapter, title: lv.title, subtitle: lv.subtitle || '', tags: lv.tags || [], goals: lv.objectives.length, mod: modOf.get(lv.id), canDrill, kbIds: kb.get(lv.id) };
   });
   // 分塊：一章一個（vite.config.js 照這個打包）。一個檔案有好幾章的關卡時，跟著關卡最多的那一章（一樣多就跟前面的那一章）

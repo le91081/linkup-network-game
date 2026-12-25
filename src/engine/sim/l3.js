@@ -278,6 +278,9 @@ function relayTry(state, old, d, i, dry) {
     const r = e.iface, rd = state.devices[e.dev];
     const helper = parseIp(r.helper || '');
     if (helper == null || r.rt.ip == null) continue;
+    // relay 轉回來的 OFFER / ACK 也是從上行進來：沒有信任那個埠的 DHCP snooping 照樣丟掉
+    const blk = snoopBlock(state, e.path);
+    if (blk) { i.rt.note = `${rd.name} 轉回來的 DHCP 回應被 ${blk.name} 的 DHCP Snooping 擋下（進來的埠不是信任埠）`; continue; }
     const res = transact(state, rd.id, { proto: 'udp', dst: helper, dport: 67, srcIp: r.rt.ip, quiet: true });
     if (!res.ok) { i.rt.note = `DHCP Relay：${rd.name} 連不到 DHCP 伺服器 ${fmtIp(helper)} — ${res.reason}`; continue; }
     const sd = state.devices[res.responder];

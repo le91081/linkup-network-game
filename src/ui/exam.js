@@ -3,6 +3,7 @@ import { h, icon, button, fill } from './dom.js';
 import { noteAnswer } from './review.js';
 import { QUESTIONS } from '../data/quiz.js';
 import { subnetQuestion } from './quiz.js';
+import { answered, answerText, chosen, isMulti, isRight, LETTERS, needText, shuffled, toggle } from './answer.js';
 
 /** 兩種考試：領域、比重、計分方式（換算後的分數只是參考） */
 export const EXAMS = {
@@ -55,7 +56,7 @@ export function buildExam(exam, n) {
   while (out.length < n && rest.length) { const q = rest.shift(); out.push({ ...q, dom: domainOf(exam, q) }); }
   while (out.length < n) out.push({ ...subnetQuestion(), dom: '1' });
   // 選項也打亂（記住正確答案換到哪裡）
-  return shuffle(out).map((q) => { const order = shuffle(q.a.map((_, i) => i)); return { ...q, a: order.map((i) => q.a[i]), c: order.indexOf(q.c) }; });
+  return shuffle(out).map((q) => shuffled(q));
 }
 
 export function openExamPicker(app, { modal, closeModal }) {
@@ -100,10 +101,10 @@ function runExam(app, ui, exam, n, mins) {
   const draw = () => {
     const q = qs[cur];
     fill(dlg, 
-      h('div', { class: 'qhead' }, h('b', { text: `${E.short} 模擬考` }), h('span', { class: 'muted', text: `第 ${cur + 1} / ${qs.length} 題 · 已作答 ${ans.filter((x) => x != null).length}` }), clock),
-      h('div', { class: 'exam-grid' }, qs.map((_, i) => h('button', { type: 'button', class: `eg ${i === cur ? 'cur' : ''} ${ans[i] != null ? 'ans' : ''} ${flag.has(i) ? 'flag' : ''}`, onclick: () => { cur = i; draw(); } }, String(i + 1)))),
-      h('h2', { class: 'qq', text: q.q }),
-      h('div', { class: 'qopts' }, q.a.map((t, i) => h('button', { type: 'button', class: 'qopt' + (ans[cur] === i ? ' picked' : ''), onclick: () => { ans[cur] = i; draw(); } }, h('span', { class: 'ql', text: 'ABCD'[i] }), h('span', { text: t })))),
+      h('div', { class: 'qhead' }, h('b', { text: `${E.short} 模擬考` }), h('span', { class: 'muted', text: `第 ${cur + 1} / ${qs.length} 題 · 已作答 ${ans.filter((x, i) => answered(qs[i], x)).length}` }), clock),
+      h('div', { class: 'exam-grid' }, qs.map((_, i) => h('button', { type: 'button', class: `eg ${i === cur ? 'cur' : ''} ${answered(qs[i], ans[i]) ? 'ans' : ''} ${flag.has(i) ? 'flag' : ''}`, onclick: () => { cur = i; draw(); } }, String(i + 1)))),
+      h('h2', { class: 'qq' }, q.q, isMulti(q) && h('span', { class: 'chip qmulti', text: needText(q) })),
+      h('div', { class: 'qopts' }, q.a.map((t, i) => h('button', { type: 'button', class: 'qopt' + (chosen(ans[cur]).includes(i) ? ' picked' : ''), 'aria-pressed': String(chosen(ans[cur]).includes(i)), onclick: () => { ans[cur] = toggle(q, ans[cur], i); draw(); } }, h('span', { class: 'ql', text: LETTERS[i] }), h('span', { text: t })))),
       h('div', { class: 'd-actions' },
         button(flag.has(cur) ? '取消標記' : '標記稍後檢查', { ic: 'flag', kind: 'ghost', onclick: () => { if (flag.has(cur)) flag.delete(cur); else flag.add(cur); draw(); } }),
         button('上一題', { kind: 'ghost', onclick: () => { if (cur > 0) { cur--; draw(); } } }),
@@ -111,16 +112,16 @@ function runExam(app, ui, exam, n, mins) {
     tick();
   };
   const confirmSubmit = () => {
-    const blank = ans.filter((x) => x == null).length;
+    const blank = qs.filter((q, i) => !answered(q, ans[i])).length;
     if (!blank && !flag.size) return submit(false);
     fill(dlg, h('h2', { text: '確定要交卷嗎？' }),
-      h('p', { class: 'muted', text: `${blank ? `還有 ${blank} 題沒有作答（算錯）。` : ''}${flag.size ? `有 ${flag.size} 題標記了稍後檢查。` : ''}` }),
+      h('p', { class: 'muted', text: `${blank ? `還有 ${blank} 題沒有作答，或複選題沒有選滿（算錯）。` : ''}${flag.size ? `有 ${flag.size} 題標記了稍後檢查。` : ''}` }),
       h('div', { class: 'd-actions' }, button('回去檢查', { kind: 'ghost', onclick: draw }), button('交卷', { ic: 'check', kind: 'primary', onclick: () => submit(false) })));
   };
   const submit = (timeout) => {
     clearInterval(timer);
     const secs = Math.min(limit, Math.round((Date.now() - t0) / 1000));
-    const ok = qs.map((q, i) => ans[i] === q.c);
+    const ok = qs.map((q, i) => isRight(q, ans[i]));
     // 答錯（或沒作答）的題目放進錯題本；原本就在錯題本裡、這次答對的往下一盒移
     qs.forEach((q, i) => noteAnswer(app, q, ok[i]));
     const correct = ok.filter(Boolean).length;
@@ -142,7 +143,7 @@ function runExam(app, ui, exam, n, mins) {
       h('details', { class: 'exam-review' }, h('summary', { text: `看答案與解說（答錯 ${qs.length - correct} 題）` }),
         ...qs.map((q, i) => h('div', { class: 'qexp ' + (ok[i] ? 'ok' : 'bad') },
           h('b', { text: `${i + 1}. ${q.q}` }),
-          h('p', { text: `你的答案：${ans[i] == null ? '（沒有作答）' : 'ABCD'[ans[i]] + '. ' + q.a[ans[i]]}${ok[i] ? '' : `　正確答案：${'ABCD'[q.c]}. ${q.a[q.c]}`}` }),
+          h('p', { text: `你的答案：${answerText(q, ans[i])}${ok[i] ? '' : `　正確答案：${answerText(q, q.c)}`}` }),
           h('p', { text: q.e }), q.r && h('span', { class: 'chip cert', text: q.r })))),
       h('div', { class: 'd-actions' }, button('關閉', { kind: 'ghost', onclick: ui.closeModal }), button('再考一次', { ic: 'reset', kind: 'primary', onclick: () => openExamPicker(app, ui) })));
   };

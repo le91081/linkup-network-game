@@ -12,6 +12,10 @@
 import { restconf } from './restconf.js';
 import { Conn, showLines } from './automation.js';
 import { hostName } from './ios.js';
+import { logEvent } from './ops.js';
+import { isNexus } from './mtu.js';
+import { cliBatch, nxPyStore, setNxPython } from './nxshell.js';
+import { nxJson } from './nxjson.js';
 
 // ───────────────────────── 錯誤與控制流程 ─────────────────────────
 
@@ -43,6 +47,10 @@ cls('urllib3.exceptions.InsecureRequestWarning', ['Warning']);
 cls('netmiko.exceptions.NetmikoTimeoutException', ['Exception']);
 cls('netmiko.exceptions.NetmikoAuthenticationException', ['Exception']);
 cls('netmiko.exceptions.ReadTimeout', ['Exception']);
+// NX-OS 的 cli 模組（設備上的 Python）
+cls('errors.cmd_exec_error', ['Exception']);
+cls('errors.cli_syntax_error', ['Exception']);
+cls('errors.structured_output_not_supported_error', ['Exception']);
 
 /** 例外的值（except … as e 拿到的那一個） */
 class PyExc {
@@ -1259,6 +1267,8 @@ class Interp {
     if (!m) {
       const top = name.split('.')[0];
       const known = { paramiko: 'paramiko', ncclient: 'ncclient', yaml: 'PyYAML', pandas: 'pandas', napalm: 'napalm', jinja2: 'Jinja2', textfsm: 'textfsm' };
+      if (onNexus(this.host)) throw this.raise(new PyExc(C.ModuleNotFoundError, `No module named '${name}'`, { hint: '交換器自己的 Python 只有標準的模組，加上 cli、cisco.vrf：要裝別的套件用 guest shell' }));
+      if (['cli', 'cisco', 'syslog'].includes(top)) throw this.raise(new PyExc(C.ModuleNotFoundError, `No module named '${name}'`, { hint: top === 'syslog' ? '' : `${top} 這個模組在 Nexus 交換器上才有（設備自己的 Python）` }));
       throw this.raise(new PyExc(C.ModuleNotFoundError, `No module named '${name}'`, { hint: known[top] ? `這台工作站沒有裝 ${known[top]}（pip list 看得到裝了哪些）` : '' }));
     }
     this.modules[name] = m;
@@ -1360,15 +1370,60 @@ function jsonLoads(s, c = C['json.decoder.JSONDecodeError'], hint) {
   }
 }
 
+/** NX-OS 的 cli 模組：cli() 回傳文字、clid() 回傳 JSON 字串、clip() 直接印出來。每一次呼叫都是新的工作階段：要連續下的指令用「 ; 」接在同一個字串裡 */
+function nxCliModule(I) {
+  const H = I.host, d = H.state.devices[H.devId];
+  const run = (cmd) => {
+    const cmds = str(cmd).split(';').map((x) => x.trim()).filter(Boolean);
+    const r = cliBatch(H.state, d, cmds, { user: H.user || 'admin', priv: H.priv ?? 15, line: 'python', stop: true });
+    H.secs += r.secs + 0.1;
+    if (r.changed) H.changed = true;
+    const lines = r.out.filter((l) => !/^\s*（/.test(l)), text = lines.join('\n') + (lines.length ? '\n' : '');
+    if (!r.ok) {
+      const bad = lines.filter((l) => /^%/.test(l)).pop() || lines[lines.length - 1] || '', why = r.out.find((l) => /^\s*（/.test(l)) || '';
+      throw new Raise(err(/Invalid|Incomplete/i.test(bad) ? 'errors.cli_syntax_error' : 'errors.cmd_exec_error', bad + '\n\nCmd exec error.\n', `交換器不接受「${r.failed[0]}」${why}`), null);
+    }
+    return text;
+  };
+  return new Module('cli', {
+    cli: B('cli', (a) => run(a[0])),
+    clip: B('clip', (a) => { H.write(run(a[0])); return null; }),
+    clid: B('clid', (a) => {
+      const cmd = str(a[0]).trim(), j = nxJson(H.state, d, cmd);
+      H.secs += 0.1;
+      if (!j) { run(cmd); throw new Raise(err('errors.structured_output_not_supported_error', `${cmd}: structured output unsupported`, '這個指令沒有結構化輸出（這個模擬的 clid 有：show ip bgp summary、show interface status、show version、show clock、show hostname）。改用 cli() 拿文字，再用 re 找'), null); }
+      return JSON.stringify(j);
+    }),
+    cmd_exec_error: C['errors.cmd_exec_error'], cli_syntax_error: C['errors.cli_syntax_error'], structured_output_not_supported_error: C['errors.structured_output_not_supported_error'],
+  });
+}
+
+/** 腳本跑在交換器自己的 Python 上（不是工作站） */
+const onNexus = (H) => { const d = H.state.devices[H.devId]; return !!d && isNexus(d); };
 function makeModule(name, I) {
   const H = I.host;
+  if (onNexus(H)) {
+    if (name === 'cli') return nxCliModule(I);
+    if (name === 'cisco') return new Module('cisco', { vrf: I.importMod('cisco.vrf') });
+    if (name === 'cisco.vrf') return new Module('cisco.vrf', { set_global_vrf: B('set_global_vrf', (a) => { H.vrf = str(a[0]) === 'default' ? '' : str(a[0]); return null; }), get_global_vrf: B('get_global_vrf', () => H.vrf || 'default') });
+    if (name === 'syslog') return new Module('syslog', {
+      ...Object.fromEntries(['LOG_EMERG', 'LOG_ALERT', 'LOG_CRIT', 'LOG_ERR', 'LOG_WARNING', 'LOG_NOTICE', 'LOG_INFO', 'LOG_DEBUG'].map((k, n) => [k, n])),
+      syslog: B('syslog', (a) => {
+        const sev = a.length > 1 ? num(a[0]) & 7 : 6;
+        logEvent(H.state, H.state.devices[H.devId], sev, `USER-${sev}-SYSTEM_MSG`, `${str(a[a.length > 1 ? 1 : 0])} - python3`);
+        H.changed = true;
+        return null;
+      }),
+    });
+    if (/^(requests|netmiko)\b/.test(name)) return null;
+  }
   switch (name) {
     case 'json': return new Module('json', {
       dumps: B('dumps', (a, kw) => pyJsonDumps(a[0], kw)),
       loads: B('loads', (a) => jsonLoads(a[0])),
       JSONDecodeError: C['json.decoder.JSONDecodeError'],
     });
-    case 'sys': return new Module('sys', { argv: [H.file], exit: B('exit', (a) => { throw new Raise(new PyExc(C.SystemExit, a[0] == null ? '' : str(a[0]), { args: a.length ? [a[0]] : [] }), null); }), version: '3.12.3 (main, Nov  6 2024, 18:32:19) [GCC 13.2.0]', platform: 'linux' });
+    case 'sys': return new Module('sys', { argv: [H.file, ...(H.args || [])], exit: B('exit', (a) => { throw new Raise(new PyExc(C.SystemExit, a[0] == null ? '' : str(a[0]), { args: a.length ? [a[0]] : [] }), null); }), version: '3.12.3 (main, Nov  6 2024, 18:32:19) [GCC 13.2.0]', platform: 'linux' });
     case 'time': return new Module('time', { sleep: B('sleep', (a) => { H.secs += num(a[0]); return null; }), time: B('time', () => new Float(1764633600 + (H.state.clock || 0) + H.secs)) });
     case 're': return reModule();
     case 'urllib3': return new Module('urllib3', { disable_warnings: B('disable_warnings', () => { H.noWarn = true; return null; }), exceptions: I.importMod('urllib3.exceptions') });
@@ -1559,7 +1614,7 @@ export function runPython(state, devId, file, src, o = {}) {
   const lines = [];
   let partial = '';
   const host = {
-    state, devId, file, quiet: !!o.quiet, secs: 0, calls: [], warned: new Set(), noWarn: false, lastRes: null, opened: [],
+    state, devId, file, args: o.args || [], user: o.user, priv: o.priv, changed: false, quiet: !!o.quiet, secs: 0, calls: [], warned: new Set(), noWarn: false, lastRes: null, opened: [],
     out: (t, c = '') => { if (partial) { lines.push({ t: partial, c: '' }); partial = ''; } lines.push({ t, c }); },
     write: (s) => { const parts = (partial + s).split('\n'); partial = parts.pop(); for (const p of parts) lines.push({ t: p, c: '' }); },
   };
@@ -1598,7 +1653,7 @@ export function runPython(state, devId, file, src, o = {}) {
   }
   flush();
   for (const close of host.opened) close();
-  return { lines, rc, calls: host.calls, secs: host.secs, res: host.lastRes, exc };
+  return { lines, rc, calls: host.calls, secs: host.secs, res: host.lastRes, exc, changed: host.changed };
 }
 
 /**
@@ -1606,8 +1661,11 @@ export function runPython(state, devId, file, src, o = {}) {
  * { file, rc, at, out: [每一行], calls: [{ method, url, status, dev }], exc }
  */
 export function runPyFile(state, devId, file, o = {}) {
-  const p = state.devices[devId].py;
-  const r = runPython(state, devId, file, p.files[file] ?? '', o);
+  const d = state.devices[devId], p = d.py || nxPyStore(d);
+  const r = runPython(state, devId, d.py ? file : '/bootflash/' + file, p.files[file] ?? '', o);
   p.last = { file, rc: r.rc, at: state.clock || 0, out: r.lines.map((l) => l.t), calls: r.calls.map((c) => ({ method: c.method, url: c.url, status: c.status, dev: c.dev || null })), exc: r.exc };
   return r;
 }
+
+// NX-OS 的 python bootflash:<檔名>（CLI、Bash、guest shell、排程的工作）：和「Python」分頁的「執行」是同一件事
+setNxPython((state, devId, file, src, o) => { void src; return runPyFile(state, devId, file, o); });

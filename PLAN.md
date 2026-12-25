@@ -9,9 +9,9 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 正在做 | — |
-| 做好的 | 第 1 – 69 階段（第 69 階段是第 68 階段查到的 2 項）、主機的 DHCP 用戶端改成 dhcpcd、自由模式的關卡名稱偶爾沒存到、新增目標之後任務面板的分頁列不見了、歸還之後的 NetworkManager 與 dhcpcd 的舊租約、逐關檢查模擬有沒有錯、照真機改的 10 項、再檢查一次查到的 9 個錯，見 [docs/history.md](docs/history.md) |
-| 等你決定 | — |
+| 正在做 | 第 71 階段：常用的指令（f1），做完再測試與 commit |
+| 做好的 | 第 1 – 70 階段（第 70 階段是再檢查一次之後的建議：七個新關卡、進階的故障演練、複選題、搜尋內文）、主機的 DHCP 用戶端改成 dhcpcd、自由模式的關卡名稱偶爾沒存到、新增目標之後任務面板的分頁列不見了、歸還之後的 NetworkManager 與 dhcpcd 的舊租約、逐關檢查模擬有沒有錯、照真機改的 10 項、再檢查一次查到的 9 個錯，見 [docs/history.md](docs/history.md) |
+| 等你決定 | (q1) Port-channel 有一個成員的設定不一樣時，要不要照真的 Catalyst 只停用那一個 |
 | 暫時不做 | 遊戲系統的五項（⏸） |
 
 ## 目標與原則
@@ -42,6 +42,15 @@
 | ⏸ | 暫時不做（依你的決定，之後再評估） |
 
 ## 還要做的
+
+### 第 71 階段：常用的指令
+
+| 項目 | 狀態 | 要做的 | 份量 |
+| --- | --- | --- | --- |
+| (q1) Port-channel 有一個成員的設定不一樣 | ❓ 要你決定 | 真的 Catalyst 只停用那一個成員，其他的照常；遊戲現在把整組都停用。會影響 EtherChannel 的關卡與故障演練 | 小 |
+| (f1) Catalyst 與路由器 | 🔨 正在做 | `show vlan`、`show vlan id 10`、`show mac address-table dynamic`、`show authentication sessions`、`show lacp neighbor`；`show ip dhcp pool`、`show ip cef`、`show line`、`show privilege`、`clear line`。冷門的（`show platform`、`show dtp interface`）不做 | 中等 |
+| (f2) Nexus 的查看指令 | 🔨 正在做 | `show vlan`、`show feature`、`show bgp ipv4 unicast summary`、`show running-config diff`、`bgp`、`ospf`、`show logging last 20`、`show module`、`show ip ospf neighbors`、`show hsrp brief`、`clear ip arp` | 中等 |
+| (f3) Nexus 的 OSPF 寫法 | 🔨 正在做 | 知識庫教的 `ip router ospf 1 area 0` 在遊戲裡打不進去：介面底下的 `ip router ospf` 與 `ip ospf passive-interface`、running-config 照 NX-OS 印 | 小 |
 
 ### 關卡
 

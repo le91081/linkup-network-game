@@ -20,6 +20,8 @@ import { debugTick } from './debug.js';
 import { dlbCfg } from './ecmp.js';
 import { powerOff } from './power.js';
 import { girTick } from './nxgir.js';
+import { schedTick } from './nxsched.js';
+import { mdsTick } from './mdsfw.js';
 import { ensureInetFtp } from './pubftp.js';
 import { ensureInetBlock } from './utm.js';
 import { zone } from './tz.js';
@@ -531,7 +533,7 @@ export function markReboot(state, devId) {
 
 /** 從按下電源（或 reload）到可以開始工作要多久（秒） */
 const BOOT_TIME = {
-  hub4: 2, sw5: 5, sw8: 5, homerouter: 60, ap: 60, erx: 60, c2960: 120, c2960p: 120, isr4321: 180, isr4331: 180, c9300: 240, c9300u: 240, n93180: 240, n9332: 240, n9364: 240, n9332d: 240,
+  hub4: 2, sw5: 5, sw8: 5, homerouter: 60, ap: 60, erx: 60, c2960: 120, c2960p: 120, isr4321: 180, isr4331: 180, c9300: 240, c9300u: 240, n93180: 240, n9332: 240, n9364: 240, n9332d: 240, mds9148t: 240, mds9132t: 240,
   fg60f: 70, fg100f: 90, pc: 30, laptop: 20, phone: 20, printer: 30, wprinter: 30, nas: 90, tower: 90, rack1u: 150, gpusrv: 240, gpusrv8: 300, stornode: 180, ipphone: 90,
   c9800: 360, c9120: 150, // 9800-L 開機大約六分鐘；AP 開機之後還要再花半分鐘找 WLC、加入
   ucs6454: 600, ucs6454i: 600, ucsb200: 300, ucsx210c: 300, ucsc220: 300, // FI 升級時重新開機大約十分鐘；刀鋒與機架式伺服器開機要先跑 BIOS 與 VIC 的初始化
@@ -923,6 +925,8 @@ export function opsAfter(state) {
   archiveTick(state, boot);
   discTick(state);
   girTick(state); // NX-OS 的維護模式：離開之後 120 秒拍 after_maintenance 快照
+  mdsTick(state); // MDS 的 install all：升級進行到哪裡
+  schedTick(state, boot); // NX-OS 的排程（feature scheduler）：時間到了的工作排隊，這一輪算完才執行
   for (const d of Object.values(state.devices)) {
     if (!d.mgmt || !(isIos(d) || d.kind === 'firewall')) continue;
     const c = (dyn.clk[d.id] ||= {});

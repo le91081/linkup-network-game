@@ -54,7 +54,7 @@ export function nxCopy(x, text, out) {
     else bad = true;
   }
   const one = isRemote(src) !== isRemote(dst);
-  if (!one && !bad && vrf == null && !sif) return null;
+  if (!one && !bad && vrf == null && !sif) return dst.kind === 'flash' && !isRemote(src) ? toFlash(x, src, dst, out) : null;
   // vrf 與 source-interface 只有一邊是遠端的時候才有（兩個不能一起寫）
   if (!one || bad) { out.push(BAD); return { out, changed: false }; }
   let si = null;
@@ -65,6 +65,28 @@ export function nxCopy(x, text, out) {
   }
   const job = { src, dst, rem: isRemote(src) ? src : dst, get: isRemote(src), vrf, si, tries: 0 };
   return step(x, job, out);
+}
+
+/** 本機 → bootflash：copy running-config bootflash:<檔名>、bootflash: 之間。檔案已經有了會先問（terminal dont-ask 之後不問） */
+function toFlash(x, src, dst, out) {
+  const st = x.st(), d = x.dev(), res = (changed) => ({ out, changed });
+  ensureFlash(d);
+  if (src.kind === 'flash' && !d.flash.files[src.file]) { out.push(`Copy failed: bootflash:${src.file || ''}: No such file or directory`); return res(false); }
+  if (!dst.file) {
+    const def = src.kind === 'flash' ? baseName(src.file) : `${x.host()}-${src.kind === 'run' ? 'running' : 'startup'}-config`;
+    x.S.pending = { prompt: `Enter destination filename: [${def}]`, fn: (ans, o) => { x.S.pending = null; return toFlash(x, src, { ...dst, file: ans.trim() || def }, o); } };
+    return res(false);
+  }
+  const f = src.kind === 'flash' ? { ...JSON.parse(JSON.stringify(d.flash.files[src.file])), t: st.clock } : configFile(src.kind === 'run' ? x.runLines() : x.startLines(), st.clock);
+  const put = (o) => {
+    if (f.size > flashFree(d) + ((d.flash.files[dst.file] || {}).size || 0)) { o.push('Copy failed: No space left on device'); return { out: o, changed: false }; }
+    d.flash.files[dst.file] = f;
+    o.push(...DONE);
+    return { out: o, changed: true };
+  };
+  if (!d.flash.files[dst.file] || x.S.dontAsk) return put(out);
+  x.S.pending = { prompt: 'Warning: There is already a file existing with this name. Do you want to overwrite (y/n)?[n]', fn: (ans, o) => { x.S.pending = null; return /^y/i.test(ans.trim()) ? put(o) : { out: o, changed: false }; } };
+  return res(false);
 }
 
 /** 問一題：提示就是輸入列本身（回答接在同一行），secret 的話不顯示打的字 */

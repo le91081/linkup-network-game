@@ -8,8 +8,8 @@
 
 | 項目 | 現況 |
 | --- | --- |
-| 內容 | 22 章 231 關、知識庫 210 則（12 類）、題庫 297 題、證照對照表 7 種 |
-| 測試 | 引擎測試、ESLint、1075 個瀏覽器端測試全部通過 |
+| 內容 | 22 章 238 關、知識庫 214 則（12 類）、題庫 353 題、證照對照表 7 種 |
+| 測試 | 引擎測試、ESLint、1105 個瀏覽器端測試全部通過 |
 
 ## 這份文件的寫法
 
@@ -24,23 +24,23 @@
 
 | 領域 | 項目 |
 | --- | --- |
-| 1. 實體層與接線 | 16 |
+| 1. 實體層與接線 | 17 |
 | 2. 第二層：交換 | 17 |
 | 3. 第三層：路由 | 22 |
 | 4. IP 服務 | 75 |
-| 5. 網路安全 | 22 |
+| 5. 網路安全 | 24 |
 | 6. VPN 與廣域網路 | 14 |
 | 7. 無線網路 | 12 |
 | 8. IPv6 | 10 |
 | 9. 高可用 | 16 |
 | 10. 時間、效能與流量 | 12 |
 | 11. 設備管理與維運 | 19 |
-| 12. 自動化、雲端與虛擬化 | 9 |
+| 12. 自動化、雲端與虛擬化 | 10 |
 | 13. 設備型錄 | 14 |
 | 14. 遊戲系統 | 20 |
 | 15. 介面與體驗 | 18 |
 | 16. 工程品質 | 9 |
-| **合計** | **305** |
+| **合計** | **309** |
 
 ## 1. 實體層與接線
 
@@ -62,6 +62,7 @@
 | err-disabled 自動復原 | `errdisable recovery cause` / `interval`，見第 5 節 | 6-2、6-6 |
 | 機櫃與配線架視圖 | 配線架（24 埠 Cat6）：被動元件，前後同一孔直接相通、對網路是透明的（交換器直接連到另一面的設備）、只接一面沒有燈號、整條通道（跳線 + 水平佈線）超過 100 公尺不通；「配線」分頁貼標籤、看前後各接到哪裡。機櫃立面圖（頂端列的「實體配置」）：42U、U1 在最下面，點設備再點空格裝上去、搬動、下架，自動上架（配線架與交換器在上、UPS 在最下面），桌上型設備放層板；檢查 UPS 的位置（太重要放下面）、每個機櫃佔 16 A PDU 的幾 %、跨機櫃的線。樓層平面圖：牆依材質上色、設備、線路依線材上色、機櫃的位置、5 GHz / 2.4 GHz 的訊號熱圖（含穿牆衰減），滑鼠移上去量那一點的訊號 | 10-14、22-6 |
 | Fibre Channel（儲存網路） | 獨立於乙太網路的模型（engine/fc.js）：FC 的埠（32G、光纖）、MDS 交換器（VSAN、F / E / NP 埠、shutdown 預設）、主機的 HBA 與陣列的目標埠登入 (FLOGI)、FCID、同一個 VSAN 的 fabric 與 FCNS、ISL 兩端 VSAN 不同就 isolated；NPV（邊緣交換器把登入用 FDISC 轉給核心，核心要 feature npiv）；zoning（zone、zoneset、zoneset activate、default-zone permit、device-alias）；陣列的 LUN masking（igroup）；主機的 `multipath -ll`、`lsblk`、`/sys/class/fc_host`；MDS 的 CLI（`show flogi database`、`show fcns database`、`show zoneset active`、`show npv status` 等）、「Fibre Channel」分頁、主機的 HBA 卡片、陣列的 LUN 分頁 | 4-11 |
+| MDS 的軟體更新 | bootflash 上的映像檔（kickstart 與 system 要同一版）、`show install all impact`、`show incompatibility system`、`install all`（檢查、問 y/n）、`show install all status`；升級路徑支援的是不中斷（控制平面重新啟動大約 80 秒，資料照樣轉送，這段時間不能登入也收不了新的 FLOGI），不支援或有不相容的功能就是整台重新開機；關卡記錄升級期間有沒有主機一條路徑都不剩 | 4-15 |
 
 ## 2. 第二層：交換
 
@@ -218,6 +219,8 @@
 | MACsec 與 TrustSec | Catalyst 9300：`key chain … macsec`（CKN、cryptographic-algorithm、CAK）、`mka policy`（加密套件、key server 優先權）、交換埠的 `macsec network-link` / `mka policy` / `mka pre-shared-key`；兩端一致 MKA 才 Secured，must-secure 的那一端沒建立就丟掉所有資料（ARP、DHCP 的說明寫出原因）；TrustSec 的 SGT 分類（VLAN / IP 的靜態對應）、SGACL 沒有連線的狀態（回覆的封包也比對）、Trunk 的 inline tagging（`cts manual`、`policy static sgt … trusted`、`propagate sgt`）、role-based ACL、`cts role-based permissions` 與 `enforcement`（在路由出去的 VLAN 介面比對來源 SGT → 目的 SGT）；`show mka sessions`、`show macsec summary`、`show cts role-based sgt-map all \| permissions \| counters`；「安全」分頁的狀態卡片 | 6-27 |
 | IPv6 安全 | IPv6 ACL（見第 8 節）；冒牌的 Router Advertisement（主機用每一個 RA 的前綴各產生一個位址、預設閘道選 Router Preference 最高的）與 RA Guard（`ipv6 nd raguard policy` / `device-role host \| router` / `attach-policy`、`show ipv6 nd raguard policy`）；`ipv6 nd raguard` 不帶政策就是預設政策、政策裡的 `trusted-port`；主機的 `ip -6 route` 看得到冒牌 RA 的 `pref high` | 9-5、9-6 |
 | 憑證與 PKI | 公開 CA 與公司內部的 CA（公開 CA 不簽 .local、效期上限）、用戶端的信任清單（加入網域的電腦自動有公司的根憑證，`update-ca-certificates` 匯入）、有效期間用用戶端自己的時鐘判斷（`timedatectl`、自動設定時間）、SAN 與萬用字元；中繼 CA（公司的 Corp Issuing CA、公開 CA 的中繼）：網站要送出完整的憑證鏈，瀏覽器會照 AIA 自己補、OpenSSL（curl、程式）不會；憑證撤銷（瀏覽器查 CRL / OCSP 會擋下，Linux 的 curl 預設不查）、ACME（Let's Encrypt R11 → ISRG Root X1，`sudo certbot certificates`、`sudo certbot renew [--dry-run]`：HTTP-01 驗證真的從網際網路連 TCP 80，失敗時是 certbot 的錯誤訊息，成功換成 90 天的新憑證），用在 802.1X 的 EAP-TLS與 IOS 的 IKEv2 rsa-sig（trustpoint、SCEP、revocation-check） | 6-13、7-12、11-6、11-14、11-17 |
+| 儲存網路的安全 | MDS 的 port security（config 與 active 兩份資料庫、activate 打開 auto-learn、不合的登入把埠關掉、`show port-security violations`）、fabric binding（只有列出來的 sWWN 能用 ISL 加入）、使用者與自訂角色（規則照編號套用、`vsan policy deny`），登入的人只能做角色允許的事 | 4-16 |
+| UCS Manager 的帳號與角色 | 本機帳號、內建與自訂角色、locale（限制組織）；LDAP 的 Provider（真的連到 AD 驗證，SSL 檢查憑證）、Provider Group、Group Map；登入的網域、Native Authentication、Console、沒有對應到角色的人要不要讓他登入；「試登入」看得到拿到哪些角色、能改哪些東西 | 4-17 |
 
 ## 6. VPN 與廣域網路
 
@@ -315,7 +318,7 @@
 | 圖形介面 | 每一種設備都有對應的設定頁面與即時狀態 | — |
 | IOS CLI | 模式切換（巢狀的子模式 `exit` 一次回一層，不認得的指令先往上一層找）、縮寫、`no`、Tab 補齊、`?` 說明、`do show`、管線過濾（include / exclude / begin / section / count）、一次貼上多行 | — |
 | IOS 的查看指令 | 兩百八十多個 `show` 指令，包含 MAC 位址表、NAT 轉換表、IPsec SA、時鐘、NTP、紀錄、介面計數器、SPAN、登入的使用者、flash、開機設定、SSH、SNMP | 10-2 |
-| 設定可以整份貼回 | 測試對 490 台 Cisco 設備、32 台 FortiGate 逐一驗證（每一關解答裡的每一台） | — |
+| 設定可以整份貼回 | 測試對 503 台 Cisco 設備、32 台 FortiGate 逐一驗證（每一關解答裡的每一台） | — |
 | running / startup-config | `write memory`、`reload`、未存檔的提示、斷電後回到上一次存檔 | 11-1 |
 | FortiOS CLI | `config` / `edit` / `set` / `next` / `end`、`show`、`get`、`diagnose`、`execute ping` | — |
 | 主機終端機 | Linux 的 bash：`ip addr / route / neigh / -s link / maddr`、`ethtool`、`nmcli`、`dhcpcd`（照 10.0.6 的原始碼：選項與錯誤、pidfile 與控制 socket、DHCP、IPv4LL、RA、DHCPv6 的過程與時間、存起來的舊租約、`-U`）、`ping`、`traceroute`、`nslookup` / `dig` / `host`、`resolvectl`、`curl`、`nc`、`timedatectl`、`update-ca-certificates`、`iperf3`；Windows 的指令會提示 Linux 上對應的寫法；`ping` 一秒一個、一直送到 Ctrl+C（`-c`、`-i`、`-w`），每個封包用當下的網路真的走一次、最後印統計；`snmpget` / `snmpwalk` / `snmpset`；`sudo ip link set dev eth0 address <MAC>`、`ethtool -P`；`traceroute` 送真的探測封包（預設 UDP、`-I` ICMP Echo、`sudo traceroute -T -p <埠>` TCP SYN，`-n` / `-q` / `-m` / `-f`），`ping -t <TTL>`；`nmcli device reapply`、`timedatectl set-time`（沒有網路的電腦打開自動校時也對不了時，要先手動改） | 11-16 |
@@ -339,6 +342,7 @@
 | REST API / RESTCONF / NETCONF | IOS XE 的 RESTCONF（介面、主機名稱、VLAN、靜態路由）、Basic 驗證、JSON / XML、狀態碼、自簽憑證；NETCONF（`netconf-yang`、SSH 的 830 埠要有 RSA 金鑰、<hello> 的 capabilities、running 的 <get-config> / <edit-config>、<rpc-error>）；主機的 API 分頁、curl 與 netconf-console2 | 15-1、15-4 |
 | 設定檔與批次部署 | Ansible：inventory、YAML、network_cli、cisco.ios 資源模組、ios_config / ios_command、--check、冪等。Terraform：main.tf（HCL，aws_security_group 的 inline 規則）、init / validate / plan / apply（要回答 yes）、組態漂移 (drift)、import、apply -refresh-only、terraform.tfstate | 15-2、15-6、16-5、21-6 |
 | Python 腳本 | 自動化工作站的「Python」分頁與 `python3`：Python 3 的子集（資料型態、流程、函式、例外、f-string、推導式），Traceback 照 Python 的格式；`requests` 真的走網路到 RESTCONF（SSLError、InsecureRequestWarning、XML 與 `.json()`、`raise_for_status()`、ConnectionError），`netmiko` 用 SSH 登入 IOS 下指令；`json`、`urllib.parse`、`re` | 15-7 |
+| NX-OS 的排程、Bash 與設備上的 Python | `feature scheduler`：工作與排程（daily、weekly、monthly、start … repeat）、照設備自己的時鐘執行、`show scheduler logfile` 看得到每一次的輸出與失敗，會停下來問問題的指令不能放進去；`feature bash-shell` 的 `run bash`（sudo、`vsh -c`、bootflash 的檔案）、guest shell（`dohost`、`chvrf`、enable / disable / destroy）；設備上的 `python`：`cli()`、`clid()`（結構化的 JSON，一筆是 dict、好幾筆是 list）、`clip()`、`cisco.vrf`、`syslog` | 21-11 |
 | 控制器式網路 | Catalyst Center：Token 驗證的北向 API、SNMP / SSH 輪詢的設備清單、AI 驅動的問題清單；範本（Velocity 變數、草稿與提交的版本、用 SSH 部署到選取的設備、每台的 SUCCESS / FAILURE 與失敗的那一行；部署成功的設備存進 startup-config，失敗的不存）；API 只能讀取，範本只能在圖形介面部署 | 15-3、15-5 |
 | SD-Access | Catalyst 9300 的 `router lisp`（locator-set、`service ipv4`、instance-id 與 `eid-table vrf`、dynamic-eid、CP 的 site 與 eid-record）、anycast gateway（VLAN 介面的 `mac-address 0000.0c9f.f341` 與 `lisp mobility`）；edge 用 device-tracking 學到端點，經過 TCP 4342 的 session 向 control plane 註冊（金鑰不對是 Authentication failure、範圍外是 Not valid site eid prefix）；map-cache：查到是 complete、查不到先送 border（PETR）、Negative Map-Reply 是不重疊的最大區塊；VXLAN（UDP 4789，VNI 是 instance-id）帶著 SGT，在出口的 edge 照 `cts role-based permissions` 執行；border 的 IP pool 是 LISP 的 Null0 路由，交接 VLAN 接 fusion router；edge 的 `show lisp instance-id … map-cache` 列出自己的 dynamic-EID 網段（`via dynamic-EID, send-map-request`），項目照 EID 排；Catalyst Center 的「SD-Access」分頁：Fabric 的角色與狀態、重新佈建（SSH 推整份設定，成功就 `write memory`；送到一半失敗的不存檔）、Host Onboarding、Group-Based Access Control 的矩陣 | 15-8 |
 | Cisco ACI | APIC 的物件模型：Fabric Membership（LLDP 探索、Nodes Pending Registration、Node ID 與名稱、TEP）、Access Policies（VLAN pool → physical domain → AAEP → interface policy group → interface profile → switch profile）、Tenant（VRF 的 enforced / unenforced、BD 與 pervasive gateway、Application Profile、EPG 的 domain 與 static port、contract 的 subject 與 filter）；static port 整條解析，F0467 的 invalid-vlan、invalid-path、encap-already-in-use 照原文；Leaf 學端點（埠 + encap → EPG、只學 BD subnet 裡的位址）、跨 Leaf 經過 Spine 的 iVXLAN（同一個 BD 橋接：ARP 不泛洪、BD 的 VNID、TTL 不變；不同的 BD 在入口的 Leaf 路由、VRF 的 VNID）、一台 Spine 斷線改走另一台；zoning rule（pcTag、fully_qual(7)、implicit deny 的 any_any_any(21)、packet-log deny）。ACI 模式的 Leaf / Spine 只能 show（`show lldp neighbors`、`show discoveryissues`、`show isis dteps vrf overlay-1`、`show vlan extended`、`show endpoint`、`show zoning-rule`、`show ip route vrf`、`show logging ip access-list internal packet-log deny`），APIC 的 CLI 有 `acidiag fnvread`、`moquery -c fvCEp`、`moquery -c faultInst` | 21-10 |
@@ -371,12 +375,12 @@
 
 | 功能 | 說明 | 關卡 |
 | --- | --- | --- |
-| 關卡 | 22 章 231 關（清單見 [levels.md](levels.md)） | — |
+| 關卡 | 22 章 238 關（清單見 [levels.md](levels.md)） | — |
 | 任務目標 | ping、TCP、UDP、DHCP、設定檢查、故障演練、IPv6 ping、傳輸速率、遠端登入（SSH / Telnet 帳號密碼）、IP 電話註冊、通話品質 (MOS)、HTTPS（連得上之後還要通過憑證驗證）、路徑（一定要經過 / 不能經過某台設備）、HTTP（狀態碼）、寄信、漫遊、RDMA、過一段時間之後再測、同一個測試做好幾次（每一次都要通過）；TCP 的目標交握完還會送一個裝滿的資料區段（設了 DF），MTU 的問題才看得出來 | — |
 | 觀察題 | 任務目標的一種（`type: 'ask'`，engine/ask.js）：玩家觀察之後作答，不是把網路弄通。單選、複選、填空（MAC、IP、埠名、數字，比對前先正規化）；正確答案由關卡給的函式從目前的網路算出來（換了接線、VLAN，答案跟著變）；每個錯的選項有自己的說明，填空題可以針對常見的錯誤答案給回饋；答案存在 `state.answers`（存檔、復原、參考解法都看得到）。作答馬上判定，不影響其他目標的結果 | 18-1 – 18-5 |
 | 提示與星等 | 每關 2 – 6 個提示（大多是 3 個），看一個少一顆星（最少留一顆） | — |
 | 學習卡 | 每關 2 到 8 張觀念說明（大多是 3 – 5 張） | — |
-| 題庫 | 297 題觀念題（含 CCNA 5.2 安全計畫的要素、封裝、TCP 的可靠傳輸、DNS 轉送器、DoS、零信任、VXLAN、RPO / RTO）、隨機產生的子網路計算題、過關後的小考 | — |
+| 題庫 | 353 題觀念題，其中 14 題是複選題（選兩項、選三項，全部選對才算對）；選項的順序每次打亂（含 CCNA 5.2 安全計畫的要素、封裝、TCP 的可靠傳輸、DNS 轉送器、DoS、零信任、VXLAN、RPO / RTO）、隨機產生的子網路計算題、過關後的小考 | — |
 | 證照地圖 | 七種考試的條目與關卡對照、完成進度：CCNA、Network+、Security+，加上 CCNP ENCOR（350-401 v1.2）、CCNP ENARSI（300-410 v1.1）、CCIE Enterprise Infrastructure（v1.1 實作，整理到第二層）、CCNP Data Center DCCOR（350-601） | — |
 | 學習路線 | 九條依目的排好順序的路線（src/data/paths.js）：新手入門、CCNA 重點、故障排除實戰、網路安全、廣域網路與 VPN、資料中心與雲端、無線網路、維運與自動化、CCNP / CCIE 進階；每條分階段、有進度與「接著做」，共用到 194 關 | — |
 | 故障排除章 | 網路已經設定好但被改壞，要自己找出原因 | 10-1 – 10-17 |
@@ -387,10 +391,10 @@
 | 參考解法 | 提示看完之後可以看參考解法改了哪些地方（Cisco 設備是 running-config 的差異，其他設備列出改了哪些欄位、接了哪些線），也可以讓它示範一次（重置、套用、自動跑測試，不計星） | — |
 | 關卡編輯 | 自由模式的「關卡設計」：名稱、任務說明、提示、鎖定設備，試玩、存成自訂關卡、匯出與匯入關卡檔；學習卡、已知資訊、設定檢查目標還沒做（暫時不做，見 PLAN） | — |
 | 評分 | 實際作答時間（對照依目標數估計的標準時間）、提示、完整測試次數 → S / A / B / C；設定變更次數只供參考 | — |
-| 隨機故障 | 故障演練：從做好的網路隨機改壞 1 – 3 個地方（23 種故障，在副本上驗證會讓目標失敗）、可以限時、揭曉答案 | — |
+| 隨機故障 | 故障演練：從做好的網路隨機改壞 1 – 3 個地方（51 種故障：主機、交換、路由、BGP / EIGRP / OSPF、HSRP / VRRP、EtherChannel、VPN、IPv6、MPLS、VXLAN、雲端、Wi-Fi；在副本上驗證會讓目標失敗），238 關裡有 219 關可以練、可以限時、揭曉答案 | — |
 | 模擬考模式 | CCNA / Network+，限時、依領域比重抽題、交卷後依領域計分與逐題解說；實作題用限時的故障演練練習 | — |
 | 題庫進階 | 錯題本：測驗、小考、模擬考答錯的題目照間隔重複排程（1 → 3 → 7 → 14 → 30 天，答錯回到第一盒），頂端列顯示到期題數 | — |
-| 名詞表 | 知識庫（K 鍵或任務面板的「知識庫」：寬的閱讀視窗，可以「釘在左側」變回側邊欄）：210 則觀念 / 技術 / 演算法，12 類（其中 83 則有「深入了解」：原理細節、設定範例、驗證指令、常見考點，閱讀視窗有每一篇的小節目錄），每則有摘要、說明、流程或演算法步驟、圖（欄位、訊息往來、表格、子網路位元）、常見錯誤、指令、相關觀念與練習的關卡；搜尋；這一關會用到的觀念；關卡說明、學習筆記與提示裡的名詞連結（滑鼠移上去看摘要、點一下開文章）。名詞連結看上下文（`src/data/kb/context.js`：同一個詞不同意思時不連或改連，連字號接起來的名稱裡的縮寫不連），「這一關用到的觀念」要標籤、學習卡標題或多段內文對得上才列，有歧義的標籤要內文佐證；測試裡有 38 個連錯過的例子與 25 個關卡的對照 | — |
+| 名詞表 | 知識庫（K 鍵或任務面板的「知識庫」：寬的閱讀視窗，可以「釘在左側」變回側邊欄）：214 則觀念 / 技術 / 演算法，12 類（其中 83 則有「深入了解」：原理細節、設定範例、驗證指令、常見考點，閱讀視窗有每一篇的小節目錄），每則有摘要、說明、流程或演算法步驟、圖（欄位、訊息往來、表格、子網路位元）、常見錯誤、指令、相關觀念與練習的關卡；搜尋；這一關會用到的觀念；關卡說明、學習筆記與提示裡的名詞連結（滑鼠移上去看摘要、點一下開文章）。名詞連結看上下文（`src/data/kb/context.js`：同一個詞不同意思時不連或改連，連字號接起來的名稱裡的縮寫不連），「這一關用到的觀念」要標籤、學習卡標題或多段內文對得上才列，有歧義的標籤要內文佐證；測試裡有 38 個連錯過的例子與 25 個關卡的對照 | — |
 
 ## 15. 介面與體驗
 
@@ -409,7 +413,7 @@
 | 面板排版 | 逐關、逐台設備、逐個分頁量過（1024 × 768）再整理：設備標頭改成兩列（種類與按鈕在上、名稱與型號佔滿整列）；卡片標題放不下時按鈕換到下一行（不再截成「封…」）；名稱與值放不下時值整個換到下一行，不從中間斷開；路由表的位址不斷開、窄的時候下一站換到第二行；DNS 記錄、靜態路由、負載平衡的成員、AD 帳號、配線架這些欄位多的表格，欄位放不下的時候每一格自己帶標籤、兩格一行（ui/tables.js 從表頭複製標籤，ui/fit.js 量過內容決定排法）；已知資訊改成名稱在上、值在下；太長的設備說明改短；第 63 階段再逐關量過三種寬度（1440 預設、1024、加寬），窄的面板 ACL 的埠號與位址各自換行、路由表的下一站與出口在第二行、QoS 套用介面與追蹤物件分兩行、終端機的提示字元太長時輸入框換到下一行、選項按鈕的字在按鈕裡換行、已知資訊的長網址可以斷開；修完再量一輪，補上卡片標題與終端機的快速指令放不下就換行（指令一個參數一個參數換）、OSPFv3 鄰居的 link-local 位址自己一行、VRF 靜態路由的路由表與出口各佔一行、任務目標裡的長網址可以斷開、封包擷取的篩選提示改短；設備的面板圖（連接埠）跟著面板的寬度縮小、一排放不下的群組換到下一排（以前要往右捲才看得到上行埠與管理埠，卻看不出來可以捲），「選擇連接埠」的視窗加寬到放得下 24 埠 + 上行埠 + 管理埠；負載平衡器的 Send String 與 API 的網址一樣會換行；快捷鍵清單的說明對齊；下拉選單目前的選項連整列都放不下時，完整的文字寫在選單下面（不用靠滑鼠移上去；表格裡的寫在那一列的下面），IPv6 ACL 的協定選單在最窄的面板也看得到全部、OSPF 區域種類的選項改短；上方列的關卡名稱一行放不下就排成兩行、故障演練的名稱不再重複三次、「測驗」的到期題數掛在按鈕的角上不蓋住字；測驗的主題清單一頁放得下；樓層平面圖放在正中間、跟著視窗的高度縮放；有視窗開著時通知移到最上面，不蓋住視窗的標題與分頁 | — |
 | 鍵盤操作 | Esc、空白鍵、Ctrl + Z / Y；? 顯示快捷鍵清單、Ctrl + Enter 執行測試、[ ] 選上一台 / 下一台設備、1 – 9 切換分頁、/ 跳到終端機或 CLI、T 切換 2D 拓撲圖、W 加寬設定面板、B 收起任務面板、H 提示、K 知識庫、L 關卡清單、M 音效。接線還是要用滑鼠 | — |
 | 邏輯拓撲圖 | 2D 檢視：每台設備用網路圖的符號加上位址、線上兩端的埠與 VLAN（Access / Trunk）、Access 埠的線照 VLAN 上色與圖例（可以關掉）、Trunk 畫粗、平行的線錯開、線路狀態（通、斷、STP 封鎖）、無線與虛擬連線、建立好的 VPN 通道、最近一次測試走過的路徑；執行測試時封包動畫與到站的閃光也畫在 2D 圖上；滾輪縮放、拖曳平移，空間小的時候自動改成精簡的方塊；工具列放不下會換行 | — |
-| 關卡選單 | 左邊是章節（或學習路線）的導覽與進度，右邊是卡片；搜尋、只看未完成或已完成、「下一關」的捷徑（學習路線裡是「接著做」）、每關估計的時間；打開時捲到目前這一章 | — |
+| 關卡選單 | 左邊是章節（或學習路線）的導覽與進度，右邊是卡片；搜尋（標題、副標題、標籤；說明、學習卡與目標裡提到的也找得到，排在後面並標出「內文」）、只看未完成或已完成、「下一關」的捷徑（學習路線裡是「接著做」）、每關估計的時間；打開時捲到目前這一章 | — |
 | 收合學習筆記 | 右邊的學習筆記可以收成一條窄邊（記在進度裡），場景與封包追蹤變寬、鏡頭重新對焦；點設備時設定頁面照樣展開 | — |
 | 標註 | 設備面板的鉛筆：註解（設備右上方的便利貼）與群組框（同一群組的設備用虛線框起來，左上角寫名稱、自動配色），3D 場景與 2D 拓撲圖都畫；存在狀態裡，可以復原、跟著存檔與匯出 | — |
 | 音效 | Web Audio 即時合成的短音（不需要音檔）：目標通過、沒過、接上網路線、過關；音量很小，M 鍵開關（記在進度裡）；使用者操作過頁面之後才會發聲 | — |

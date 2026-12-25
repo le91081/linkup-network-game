@@ -34,7 +34,7 @@ test('一開始只載入第一關所在的章節，其他章節一次一個在�
   const dlg = page.locator('#modal-root .dialog.lvp');
   await expect(dlg).toBeVisible();
   await expect(dlg.locator('.lvp-row[data-ch]')).toHaveCount(22);
-  await expect(dlg.locator('.lvp-row[data-ch="4"] .c')).toHaveText('0/14');
+  await expect(dlg.locator('.lvp-row[data-ch="4"] .c')).toHaveText('0/17');
   await expect(dlg.locator('.lvp-row[data-ch="22"] .c')).toHaveText('0/9');
   // 搜尋還沒載入的關卡，點下去：先顯示載入中，分塊到了才打開
   await dlg.locator('.lvp-q').fill('4-14');

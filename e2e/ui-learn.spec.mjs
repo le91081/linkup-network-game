@@ -76,11 +76,11 @@ test('錯題本：答錯的題目放進來、頂端列顯示到期題數、複�
   await quiz.click();
   const dlg = page.locator('#modal-root .dialog');
   await expect(dlg.locator('.review-card')).toContainText('還沒有錯題');
-  await dlg.locator('button.lv', { hasText: 'IP 與交換基礎' }).click();
+  await dlg.locator('button.lv', { hasText: 'SLAAC' }).click(); // IPv6：這個主題都是單選題
   // 找出這一題的正確答案，故意選錯
   const qText = await dlg.locator('.qq').innerText();
-  const item = QUESTIONS.basics.find((x) => x.q === qText);
-  await dlg.locator('.qopt').nth((item.c + 1) % 4).click();
+  const item = QUESTIONS.ipv6.find((x) => x.q === qText);
+  await dlg.locator('.qopt', { has: page.getByText(item.a[(item.c + 1) % 4], { exact: true }) }).click();
   await expect(dlg.locator('.qsched')).toContainText('已放進錯題本');
   await closeDialog(page);
   await expect(quiz.locator('.rv-dot')).toHaveText('1');
@@ -89,7 +89,7 @@ test('錯題本：答錯的題目放進來、頂端列顯示到期題數、複�
   await expect(dlg.locator('.review-card')).toContainText('1 題到期');
   await dlg.locator('.review-card').click();
   await expect(dlg.locator('.qq')).toHaveText(qText);
-  await dlg.locator('.qopt').nth(item.c).click();
+  await dlg.locator('.qopt', { has: page.getByText(item.a[item.c], { exact: true }) }).click();
   await expect(dlg.locator('.qsched')).toContainText('1 天後再複習');
   expect(await scan(page, '#modal-root', '錯題本')).toEqual([]);
   await closeDialog(page);

@@ -1,7 +1,7 @@
 // 故障演練：拿一個已經完成的關卡，把網路隨機改壞幾個地方，玩家要自己找出來修好
 import { h, icon, button, fill } from './dom.js';
 import { LEVELS, CHAPTERS } from '../levels/catalog.js';
-import { injectFaults } from '../engine/faults.js';
+import { injectFaults, drillGoals } from '../engine/faults.js';
 import { recompute, settle } from '../engine/sim.js';
 
 const COUNT_NAME = { 1: '一個', 2: '兩個', 3: '三個' };
@@ -9,7 +9,7 @@ const COUNT_NAME = { 1: '一個', 2: '兩個', 3: '三個' };
 /** 建立一個演練用的「關卡」：設定好之後的網路 + 隨機的故障 */
 export function makeDrill(base, { count = 2, seed = 1, timed = 0 } = {}) {
   const lv = {
-    ...base, id: 'drill', base, drill: { base: base.id, count, seed, timed }, faults: [],
+    ...base, objectives: drillGoals(base), id: 'drill', base, drill: { base: base.id, count, seed, timed }, faults: [],
     title: `故障演練：${base.title}`, subtitle: `有人改壞了${COUNT_NAME[count] || count + ' 個'}地方`,
     tags: ['故障演練', ...base.tags.slice(0, 3)],
     brief: `這是「${base.title}」完成之後的網路，本來每一個目標都通過。剛剛有人動了設定，壞了${COUNT_NAME[count] || count + ' 個'}地方，現在有些服務斷了。找出被改壞的地方並修好，讓所有目標再次通過。${timed ? `限時 ${timed} 分鐘。` : ''}`,
@@ -20,17 +20,22 @@ export function makeDrill(base, { count = 2, seed = 1, timed = 0 } = {}) {
       { t: '由下往上', d: '實體層（燈號、線）→ 資料鏈結層（VLAN、Trunk）→ 網路層（IP、閘道、路由）→ 傳輸層以上（ACL、防火牆、服務）。一層一層排除，不要同時改好幾個地方。' },
       ...base.learn.slice(0, 1),
     ],
-    hints: [`一共有 ${count} 個地方被改壞。先按「執行測試」，看哪些目標失敗、封包卡在哪一台設備。`],
+    hints: [`有 ${count} 個地方被改壞。先按「執行測試」，看哪些目標失敗、封包卡在哪一台設備。`],
     recap: [],
+    /** 壞的地方：提示與答案照這份寫 */
+    describe(faults) {
+      lv.faults = faults;
+      lv.hints = [lv.hints[0], ...faults.map((f) => `其中一個問題在 ${f.name}（${f.area}）。`)];
+      lv.recap = faults.map((f) => '被改壞的地方：' + f.text);
+    },
     setup() {
       const s = base.setup();
       recompute(s);
       base.solve(s);
       settle(s);
-      const { faults } = injectFaults(s, base.objectives, { count, seed });
-      lv.faults = faults;
-      lv.hints = [lv.hints[0], ...faults.map((f) => `其中一個問題在 ${f.name}（${f.area}）。`)];
-      lv.recap = faults.map((f) => '被改壞的地方：' + f.text);
+      const { faults } = injectFaults(s, lv.objectives, { count, seed });
+      lv.drill.faults = faults;
+      lv.describe(faults);
       recompute(s);
       return s;
     },
@@ -51,7 +56,7 @@ export function openDrillPicker(app, { modal, closeModal, levelNo }) {
     const doneList = pool.filter((l) => done[l.id]);
     fill(dlg, 
       h('div', { class: 'hero' }, h('div', { class: 'hero-ic' }, icon('bolt', 30)),
-        h('div', null, h('h1', { text: '故障演練' }), h('p', { text: '從一個已經做好的網路開始，系統隨機改壞幾個地方：可能是閘道打錯、埠被放錯 VLAN、Trunk 少了 VLAN、介面被關、路由被刪、多了一條 ACL…。每次都不一樣，最接近真實的維運工作。' }))),
+        h('div', null, h('h1', { text: '故障演練' }), h('p', { text: '從一個已經做好的網路開始，系統隨機改壞幾個地方：可能是閘道打錯、埠被放錯 VLAN、Trunk 少了 VLAN、介面被關、路由被刪、多了一條 ACL，也可能是 BGP 的 AS、VPN 的金鑰、HSRP 的虛擬 IP…。每次都不一樣，最接近真實的維運工作。' }))),
       h('div', { class: 'drill-opts' },
         h('div', null, h('div', { class: 'f-label', text: '壞幾個地方' }), h('div', { class: 'seg' }, [1, 2, 3].map((n) => h('button', { type: 'button', class: count === n ? 'on' : '', onclick: () => { count = n; draw(); } }, `${n} 個`)))),
         h('div', null, h('div', { class: 'f-label', text: '時間限制' }), h('div', { class: 'seg' }, [[0, '不限時'], [10, '10 分鐘'], [20, '20 分鐘']].map(([n, t]) => h('button', { type: 'button', class: timed === n ? 'on' : '', onclick: () => { timed = n; draw(); } }, t))))),

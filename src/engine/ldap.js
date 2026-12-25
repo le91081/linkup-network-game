@@ -26,14 +26,14 @@ export function ldapCheck(state, fg, cfg, user, pass, group) {
   const ip = parseIp(cfg.server || '');
   if (ip == null) return { ok: false, why: 'LDAP 伺服器的位址不正確' };
   const ldaps = cfg.secure === 'ldaps', port = +cfg.port || (ldaps ? 636 : 389);
-  const res = transact(state, fg.id, { proto: 'tcp', dst: ip, dport: port, quiet: true });
+  const res = transact(state, fg.id, { proto: 'tcp', dst: ip, dport: port, quiet: true, ...(cfg.vrf ? { vrf: cfg.vrf } : {}) });
   if (!res.ok) return { ok: false, why: `連不到 LDAP 伺服器 ${fmtIp(ip)} 的 TCP ${port}：${res.reason}` };
   const srv = findOwner(state, ip), ad = srv && srv.ad;
   if (!ad) return { ok: false, why: `${fmtIp(ip)} 不是 LDAP / AD 伺服器` };
-  if (ldaps && !ad.ldaps) return { ok: false, why: `${srv.name} 沒有 LDAPS 用的憑證：TLS 交握失敗` };
+  if ((ldaps || cfg.secure === 'starttls') && !ad.ldaps) return { ok: false, why: `${srv.name} 沒有 LDAPS 用的憑證：TLS 交握失敗` };
   // 服務帳號 bind
   const svc = (ad.users || []).find((u) => u.user.toLowerCase() === acctOf(cfg.username));
-  if (!cfg.username) return { ok: false, why: 'FortiGate 的 LDAP 設定沒有 username（bind 用的服務帳號）：AD 不允許匿名查詢' };
+  if (!cfg.username) return { ok: false, why: 'LDAP 的設定沒有 bind 用的服務帳號（FortiGate 的 username、UCS 的 Bind DN）：AD 不允許匿名查詢' };
   if (!svc || svc.pass !== (cfg.password || '') || svc.disabled) return { ok: false, why: `LDAP bind 失敗 (Invalid credentials)：服務帳號 ${cfg.username} 的帳號或密碼不對${svc && svc.disabled ? '（帳號已停用）' : ''}` };
   // dn：要在 AD 的網域底下找
   const base = String(ad.base || '').toLowerCase().replace(/\s+/g, ''), dn = String(cfg.dn || '').toLowerCase().replace(/\s+/g, '');

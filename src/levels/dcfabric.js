@@ -667,7 +667,7 @@ export const LEVELS98 = [
     recap: ['BGP EVPN 是 VXLAN 的控制層：VTEP 用 BGP 告訴彼此有哪些 VNI（Type-3）、哪些 MAC 在自己後面（Type-2）；route-target 對得上才會匯入，每台 Leaf 一個 AS 的時候要手動指定。', '閘道只放一台，別的機櫃換網段都要繞過去。anycast gateway 讓每台 Leaf 用同一個 IP、同一個虛擬 MAC 就地當閘道：流量不繞路、任何一台壞了不影響別的機櫃、虛擬機搬家不必重新學閘道。'],
   },
   {
-    id: 'l201', chapter: 21, title: '一次上線八台 Leaf', subtitle: '設定從資料與範本產生：先 --check、先套一台再全部、上線前自動驗證、再跑一次應該什麼都不改',
+    id: 'l201', chapter: 21, noDrill: true, title: '一次上線八台 Leaf', subtitle: '設定從資料與範本產生：先 --check、先套一台再全部、上線前自動驗證、再跑一次應該什麼都不改',
     tags: ['Ansible', '範本', 'Jinja2', 'NX-OS', '自動化', 'ZTP', 'Spine-Leaf', 'BGP'],
     brief: '新的一排機櫃到貨，八台 Leaf 已經上架、接好線。一台一台登入打設定要兩天，而且一定有人打錯。控制主機上已經有同事寫好的 Ansible：資料、範本、playbook 都在。請照變更流程把八台一次上線 —— 同事提醒過：他寫完還沒有實際跑過。',
     given: [

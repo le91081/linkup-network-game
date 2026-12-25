@@ -13,6 +13,8 @@
 // 交換器：d.fc = { npv, npiv, vsans: { 編號: 名稱 }, ports: { 埠: { vsan, shut, mode } }, zoning: { VSAN: { zones, zonesets, active, permit } }, alias: { 名稱: pWWN } }
 // 主機與陣列：埠的 fc: true；陣列另有 d.luns = [{ id, name, gb, igroup: [pWWN] }]
 import { hash } from './sim/core.js';
+import { mdsBusy, mdsDir, mdsFwShow, mdsInstall } from './mdsfw.js';
+import { SEC_PROMPT, bindCheck, clearPortErr, mdsAllowed, portErr, psecLogin, secConfig, secExec, secLines, secShow, swwnOf } from './fcsec.js';
 
 export const FC_MODES = ['auto', 'F', 'E', 'NP'];
 export const isFcSw = (d) => !!d && (d.kind === 'fcswitch' || !!(d.fc && d.fc.fi)); // UCS 的 FI 也是（NPV 的 FC 交換器）
@@ -73,6 +75,13 @@ export function computeFc(state) {
         if (c.mode === 'E' || c.mode === 'NP') { st.why = `接的是 ${peer.name} 的 HBA / 目標埠（N_Port），這個埠設成了 ${c.mode}`; continue; }
         st.role = 'F';
       }
+      // port security：登入被拒絕過的埠是關的，改好之後要自己 no shutdown
+      const err = portErr(state, s, p.id);
+      if (err) { st.why = `${err}。這個埠關掉了：修好之後 interface ${p.id} → no shutdown`; st.role = ''; continue; }
+      if (st.role === 'F') {
+        const no = psecLogin(state, s, +c.vsan, p.id, pwwnOf(peer, l.port));
+        if (no) { st.why = `${no}。這個埠關掉了：修好之後 interface ${p.id} → no shutdown`; st.role = ''; continue; }
+      }
       st.up = true;
       ends.push({ s, pid: p.id, vsan: +c.vsan, peer, peerPort: l.port, role: st.role });
     }
@@ -84,6 +93,13 @@ export function computeFc(state) {
       ends.push({ s, pid: v.pid, vsan: v.vsan, peer: B, peerPort: v.vhba, role: 'F' });
     }
   }
+  // ISL：兩端都要通過 port security（sWWN + 介面）與 fabric binding（sWWN、domain）；有一端不收，兩端都隔離
+  for (const e of ends.filter((x) => x.role === 'E')) {
+    const why = bindCheck(state, e.s, e.vsan, e.pid, e.peer, domainOf(e.peer, e.vsan)) || psecLogin(state, e.s, e.vsan, e.pid, swwnOf(e.peer), { sw: true, soft: true });
+    if (!why) continue;
+    for (const [sw, pid, t] of [[e.s, e.pid, why], [e.peer, e.peerPort, `${e.s.name} 不收這條 ISL（${why}）`]]) { const st = (out.ports[sw.id] || {})[pid]; if (st && !st.iso) { st.iso = true; st.up = false; st.why = `${t}：VSAN ${e.vsan} 隔離 (isolated)`; } }
+  }
+  for (let k = ends.length - 1; k >= 0; k--) if ((out.ports[ends[k].s.id][ends[k].pid] || {}).iso) ends.splice(k, 1);
   // 2. FLOGI：一般交換器的 F 埠收下 N_Port 的登入；NPV 交換器的 F 埠把登入轉給 NP 上行（FDISC）
   const loginAt = (s, pid, vsan, who, port, npiv) => {
     const list = out.flogi[s.id], n = list.filter((x) => x.port === pid).length;
@@ -107,6 +123,8 @@ export function computeFc(state) {
     const u = ups[hash(key) % ups.length];
     if (u.coreVsan !== e.vsan) { out.why[key] = `NP 上行在核心是 VSAN ${u.coreVsan}，主機的埠是 VSAN ${e.vsan}`; continue; }
     if (!u.peer.fc.npiv) { out.why[key] = `${e.s.name}（NPV）把 FDISC 轉給 ${u.peer.name} 的 ${u.peerPort}，可是 ${u.peer.name} 沒有 feature npiv：一個埠上只收一筆登入（NP 埠自己的），主機的登入被拒絕`; continue; }
+    const no = psecLogin(state, u.peer, e.vsan, u.peerPort, pwwnOf(e.peer, e.peerPort), { soft: true }); // FDISC 也要通過核心的 port security
+    if (no) { out.why[key] = `${u.peer.name} 拒絕了登入（${no}）`; continue; }
     const rec = loginAt(u.peer, u.peerPort, e.vsan, e.peer, e.peerPort, true);
     (out.npv[e.s.id] ||= []).push({ port: e.pid, vsan: e.vsan, pwwn: rec.pwwn, up: u.pid, core: u.peer.id, fcid: rec.fcid });
   }
@@ -172,30 +190,67 @@ export function hbaWhy(state, d, pid) {
 
 // ───────────────────────── MDS 的 CLI（NX-OS）─────────────────────────
 const NX = '% Invalid command at \'^\' marker.';
-/** 一個工作階段：mode = exec | config | vsandb | if | zone | zoneset | alias */
+/** 一個工作階段：mode = exec | config | vsandb | if | zone | zoneset | alias | psdb | fbdb | role | rolevsan；S.user 是登入的帳號 */
 export function mdsSession(getDev, getState) {
-  const S = { mode: 'exec', cur: null };
+  const S = { mode: 'exec', cur: null, user: 'admin' };
   const dev = () => getDev(), st = () => getState();
-  const prompt = () => `${dev().host || dev().name}${{ exec: '#', config: '(config)#', vsandb: '(config-vsan-db)#', if: '(config-if)#', zone: '(config-zone)#', zoneset: '(config-zoneset)#', alias: '(config-device-alias-db)#' }[S.mode]}`;
+  const prompt = () => S.pending ? S.pending.prompt : `${dev().host || dev().name}${{ exec: '#', config: '(config)#', vsandb: '(config-vsan-db)#', if: '(config-if)#', zone: '(config-zone)#', zoneset: '(config-zoneset)#', alias: '(config-device-alias-db)#', ...SEC_PROMPT }[S.mode]}`;
   const zoningOf = (v) => ((dev().fc.zoning ||= {})[v] ||= { zones: {}, zonesets: {}, active: null, permit: false });
   const ifName = (x) => { const m = String(x).match(/^fc\s*(\d+\/\d+)$/i); return m ? 'fc' + m[1] : null; };
   const wwnOk = (w) => /^([0-9a-f]{2}:){7}[0-9a-f]{2}$/i.test(w);
+  /** 登出之後重新登入：login: → Password: */
+  const login = () => {
+    S.mode = 'exec'; S.cur = null;
+    S.pending = { prompt: `${dev().host || dev().name} login:`, fn: (who) => {
+      if (!who) { login(); return { out: [] }; }
+      S.pending = { prompt: 'Password:', secret: true, fn: (pw) => {
+        const u = (dev().fc.users || []).find((x) => x.user === who);
+        if (who === 'admin' || (u && u.pass === pw)) { S.pending = null; S.user = who; return { out: ['Cisco Nexus Operating System (NX-OS) Software', 'TAC support: http://www.cisco.com/tac'] }; }
+        login();
+        return { out: ['Login incorrect'] };
+      } };
+      return { out: [] };
+    } };
+  };
+  /** 特權模式的指令（NX-OS 在設定模式也可以直接打）；不是的話回傳 null */
+  const execCmd = (d, t, lw) => {
+    if (/^copy run(ning-config)? start(up-config)?$/.test(lw)) return { out: ['[########################################] 100%', 'Copy complete.'] };
+    if (/^dir( bootflash:\/*)?$/.test(lw)) return { out: mdsDir(d) };
+    return secExec(d, lw) || mdsInstall(st(), d, S, t);
+  };
   function exec(line) {
     const out = [], t = line.trim();
     const lw = t.toLowerCase();
     const d = dev();
     let changed = false;
+    // 正在重新開機，或不中斷升級的時候控制平面重新啟動：連不上
+    const busy = mdsBusy(st(), d);
+    if (busy) { S.mode = 'exec'; S.cur = null; S.pending = null; return { out: [`（${busy.boot ? '交換器正在重新開機' : '控制平面正在重新啟動：連不上 CLI，Fibre Channel 的資料照樣在傳'}，還要 ${busy.left} 秒）`], prompt: prompt() }; }
+    // 正在等一個回答（y / n）
+    if (S.pending) { const r = S.pending.fn(t); return { ...r, prompt: prompt() }; }
     if (!t) return { out, prompt: prompt() };
     if (lw === 'end') { S.mode = 'exec'; S.cur = null; return { out, prompt: prompt() }; }
-    if (lw === 'exit') { S.mode = S.mode === 'exec' ? 'exec' : ['if', 'zone', 'zoneset', 'vsandb', 'alias'].includes(S.mode) ? 'config' : 'exec'; S.cur = null; return { out, prompt: prompt() }; }
+    if (lw === 'exit' && S.mode === 'exec') { login(); return { out: ['  ↳ 登出了：可以換一個帳號登入（username 設定的帳號）。要回到 admin：login 打 admin，密碼直接按 Enter'], prompt: prompt() }; }
+    if (lw === 'exit' && S.mode === 'rolevsan') { S.mode = 'role'; return { out, prompt: prompt() }; }
+    if (lw === 'exit') { S.mode = S.mode === 'config' ? 'exec' : 'config'; S.cur = null; return { out, prompt: prompt() }; }
+    // 角色：這個帳號能不能打這一行（子模式裡的指令算在那個 zone / 介面的 VSAN 上）
+    if (S.user !== 'admin') {
+      const ip = /^interface (fc\s*\d+\/\d+)/i.exec(t), pc = d.fc.ports[ip ? ifName(ip[1]) : S.mode === 'if' ? S.cur[0] : ''], v = pc ? +pc.vsan : S.cur && S.cur.vsan != null ? S.cur.vsan : null;
+      if (!mdsAllowed(d, S.user, S.mode, t, v)) return { out: ['% Permission denied for the role', `  ↳ ${S.user} 的角色不能做這件事（show role、show user-account ${S.user}）`], prompt: prompt() };
+    }
     if (/^sh(ow)?\s/.test(lw) || lw === 'show') { out.push(...mdsShow(st(), d, t.replace(/^sh(ow)?\s*/i, ''))); return { out, prompt: prompt() }; }
     if (S.mode === 'exec') {
       if (/^conf(igure)?( t(erminal)?)?$/.test(lw)) { S.mode = 'config'; return { out, prompt: prompt() }; }
-      if (/^copy run(ning-config)? start(up-config)?$/.test(lw)) { out.push('[########################################] 100%', 'Copy complete.'); return { out, prompt: prompt() }; }
-      out.push(NX, '  ↳ 先 configure terminal；查看用 show flogi database、show fcns database、show zoneset active、show vsan membership、show npv status');
+      const x = execCmd(d, t, lw);
+      if (x) return { ...x, prompt: prompt() };
+      out.push(NX, '  ↳ 先 configure terminal；查看用 show flogi database、show fcns database、show zoneset active、show vsan membership、show npv status；軟體更新用 show install all impact、install all');
       return { out, prompt: prompt() };
     }
+    const xc = execCmd(d, t, lw);
+    if (xc) return { ...xc, prompt: prompt() };
     // 子模式
+    const sec = secConfig(st(), d, S, t);
+    if (sec) { out.push(...sec.out); changed = sec.changed; return done(); }
     if (S.mode === 'vsandb') {
       let m;
       if ((m = lw.match(/^vsan (\d+)(?: name (\S+))?$/))) { const v = +m[1]; if (v < 1 || v > 4093) out.push('% VSAN 是 1 – 4093'); else { d.fc.vsans[v] = (m[2] ? t.split(/\s+/)[3] : d.fc.vsans[v]) || `VSAN${String(v).padStart(4, '0')}`; changed = true; } return done(); }
@@ -210,7 +265,7 @@ export function mdsSession(getDev, getState) {
     }
     if (S.mode === 'if') {
       const ports = S.cur.map((p) => d.fc.ports[p]);
-      if (lw === 'no shutdown' || lw === 'no shut') { ports.forEach((p) => { p.shut = false; }); changed = true; return done(); }
+      if (lw === 'no shutdown' || lw === 'no shut') { ports.forEach((p) => { p.shut = false; }); S.cur.forEach((p) => clearPortErr(st(), d, p)); changed = true; return done(); }
       if (lw === 'shutdown' || lw === 'shut') { ports.forEach((p) => { p.shut = true; }); changed = true; return done(); }
       const m = lw.match(/^switchport mode (auto|f|e|np)$/);
       if (m) { const md = m[1] === 'auto' ? 'auto' : m[1].toUpperCase(); if (md === 'NP' && !d.fc.npv) { out.push('% NP 模式只能用在 NPV 模式的交換器（feature npv）'); return done(); } ports.forEach((p) => { p.mode = md; }); changed = true; return done(); }
@@ -243,6 +298,7 @@ export function mdsSession(getDev, getState) {
     let m;
     if (lw === 'feature npiv') { d.fc.npiv = true; changed = true; S.mode = 'config'; return done(); }
     if (lw === 'no feature npiv') { d.fc.npiv = false; changed = true; S.mode = 'config'; return done(); }
+    if (lw === 'feature analytics' || lw === 'no feature analytics') { if (lw[0] === 'n') delete d.fc.analytics; else d.fc.analytics = true; changed = true; S.mode = 'config'; return done(); }
     if (lw === 'feature npv') { if (d.fc.npv) return done(); out.push('Verify that boot variables are set and the changes are saved. Changing to npv mode erases the current configuration and reboots the switch in npv mode. Do you want to continue? (y/n):y'); d.fc.npv = true; d.fc.zoning = {}; changed = true; S.mode = 'config'; return done(); }
     if (lw === 'no feature npv') { d.fc.npv = false; for (const p of Object.values(d.fc.ports)) if (p.mode === 'NP') p.mode = 'auto'; changed = true; S.mode = 'config'; return done(); }
     if (lw === 'vsan database') { S.mode = 'vsandb'; return done(); }
@@ -266,11 +322,11 @@ export function mdsSession(getDev, getState) {
       return done();
     }
     if ((m = t.match(/^(no )?zone default-zone permit vsan (\d+)$/i))) { zoningOf(+m[2]).permit = !m[1]; changed = true; return done(); }
-    out.push(NX, '  ↳ 這個模擬認得：feature npiv | npv、vsan database（vsan N、vsan N interface fcX/Y）、interface fcX/Y（switchport mode F | E | NP、no shutdown）、zone name … vsan N（member pwwn | device-alias）、zoneset name … vsan N（member <zone>）、zoneset activate name … vsan N、device-alias database');
+    out.push(NX, '  ↳ 這個模擬認得：feature npiv | npv、vsan database（vsan N、vsan N interface fcX/Y）、interface fcX/Y（switchport mode F | E | NP、no shutdown）、zone name … vsan N（member pwwn | device-alias）、zoneset name … vsan N（member <zone>）、zoneset activate name … vsan N、device-alias database、feature port-security（port-security activate vsan N）、feature fabric-binding（fabric-binding database vsan N）、role name …、username … password … role …');
     return { out, prompt: prompt() };
     function done() { return { out, prompt: prompt(), changed }; }
   }
-  return { exec, prompt, S };
+  return { exec, prompt, S, get pending() { return S.pending || null; } };
 }
 
 /** MDS 的 show 指令 */
@@ -304,7 +360,7 @@ export function mdsShow(state, d, what) {
   if (base === 'interface brief') {
     const P = fc.ports[d.id] || {};
     return ['-'.repeat(72), pad('Interface', 11) + pad('Vsan', 6) + pad('Admin Mode', 12) + pad('Status', 12) + pad('Oper Mode', 11) + 'Oper Speed', '-'.repeat(72),
-      ...fcPorts(d).map((p) => { const c = d.fc.ports[p.id], s = P[p.id] || {}; return pad(p.id, 11) + pad(c.vsan, 6) + pad(c.mode, 12) + pad(s.up ? (s.role === 'NP' || s.role === 'F' || s.role === 'E' ? 'up' : 'up') : c.shut ? 'down' : s.why && /VSAN|isolated/.test(s.why) ? 'isolated' : 'notConnected', 12) + pad(s.up ? s.role : '--', 11) + (s.up ? '32G' : '--'); })];
+      ...fcPorts(d).map((p) => { const c = d.fc.ports[p.id], s = P[p.id] || {}; return pad(p.id, 11) + pad(c.vsan, 6) + pad(c.mode, 12) + pad(s.up ? (s.role === 'NP' || s.role === 'F' || s.role === 'E' ? 'up' : 'up') : c.shut || portErr(state, d, p.id) ? 'down' : s.why && /VSAN|isolated/.test(s.why) ? 'isolated' : 'notConnected', 12) + pad(s.up ? s.role : '--', 11) + (s.up ? '32G' : '--'); })];
   }
   if (base === 'npv status' || base === 'npv flogi-table') {
     if (!d.fc.npv) return ['% NPV 沒有啟用（這台不是 NPV 交換器）'];
@@ -318,11 +374,14 @@ export function mdsShow(state, d, what) {
   }
   if (base === 'device-alias database') return Object.entries(d.fc.alias || {}).map(([n, wwn]) => `device-alias name ${n} pwwn ${wwn}`).concat([`\nTotal number of entries = ${Object.keys(d.fc.alias || {}).length}`]);
   if (base === 'running-config') return mdsConfig(d);
-  return ['% Invalid command（這個模擬認得：show flogi database、show fcns database、show zoneset active、show zone、show zoneset、show vsan membership、show interface brief、show npv status、show npv flogi-table、show device-alias database、show running-config）'];
+  if (base === 'feature') return [pad('Feature Name', 22) + pad('Instance', 10) + 'State', '-'.repeat(20) + '  ' + '-'.repeat(8) + '  ' + '-'.repeat(8), ...[['analytics', d.fc.analytics], ['fabric-binding', (d.fc.fbind || {}).on], ['npiv', d.fc.npiv], ['npv', d.fc.npv], ['port-security', (d.fc.psec || {}).on]].map(([n, on]) => pad(n, 22) + pad(1, 10) + (on ? 'enabled' : 'disabled'))];
+  const more = secShow(state, d, what) || mdsFwShow(state, d, what);
+  if (more) return more;
+  return ['% Invalid command（這個模擬認得：show flogi database、show fcns database、show zoneset active、show zone、show zoneset、show vsan membership、show interface brief、show npv status、show npv flogi-table、show device-alias database、show running-config、show wwn switch、show port-security database active | violations | status、show fabric-binding database active | violations、show role、show user-account、show feature、show version、show boot、show install all impact kickstart <檔案> system <檔案>、show install all status、show incompatibility system <檔案>）'];
 }
 
 export function mdsConfig(d) {
-  const o = ['!Command: show running-config', `hostname ${d.host || d.name}`, ...(d.fc.npv ? ['feature npv'] : []), ...(d.fc.npiv ? ['feature npiv'] : []), '', 'vsan database'];
+  const o = ['!Command: show running-config', `hostname ${d.host || d.name}`, ...(d.fc.npv ? ['feature npv'] : []), ...(d.fc.npiv ? ['feature npiv'] : []), ...(d.fc.analytics ? ['feature analytics'] : []), ...((d.fc.psec || {}).on ? ['feature port-security'] : []), ...((d.fc.fbind || {}).on ? ['feature fabric-binding'] : []), ...secLines(d).filter((x) => /^\s*(role|username|rule|description|vsan policy|permit)/.test(x)), '', 'vsan database'];
   for (const [v, n] of Object.entries(d.fc.vsans)) if (+v !== 1) o.push(`  vsan ${v} name ${n}`);
   for (const [p, c] of Object.entries(d.fc.ports)) if (+c.vsan !== 1) o.push(`  vsan ${c.vsan} interface ${p}`);
   if (Object.keys(d.fc.alias || {}).length) o.push('device-alias database', ...Object.entries(d.fc.alias).map(([n, w]) => `  device-alias name ${n} pwwn ${w}`), 'device-alias commit');
@@ -332,6 +391,7 @@ export function mdsConfig(d) {
     for (const [n, l] of Object.entries(z.zonesets)) o.push(`zoneset name ${n} vsan ${v}`, ...l.map((x) => `    member ${x}`));
     if (z.active) o.push(`zoneset activate name ${z.active.name} vsan ${v}`);
   }
+  o.push(...secLines(d).filter((x) => !/^\s*(role|username|rule|description|vsan policy|permit)/.test(x)));
   for (const [p, c] of Object.entries(d.fc.ports)) if (!c.shut || c.mode !== 'auto') o.push('', `interface ${p}`, ...(c.mode !== 'auto' ? [`  switchport mode ${c.mode}`] : []), c.shut ? '  shutdown' : '  no shutdown');
   return o;
 }

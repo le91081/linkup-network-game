@@ -147,3 +147,29 @@
 - **SD-Access**：instance-id 4097 是 INFRA_VN，使用者的 VN 從 4099 開始；VN 的名稱就是 VRF 的名稱；IP pool 各一個 L2 instance-id（從 8188 開始），VLAN 從 1021 開始；VXLAN 的 VNI 就是 instance-id，SGT 放在 VXLAN-GPO。Catalyst Center 推到 edge 的設定：`interface Vlan1026` 有 `mac-address 0000.0c9f.f341`、`vrf forwarding`、`lisp mobility <名稱>`；`router lisp` 底下 `locator-set`（`IPv4-interface Loopback0 priority 10 weight 10`）、`service ipv4` 的 `encapsulation vxlan`、`itr map-resolver`、`etr map-server <CP> key 7 …`、`use-petr <border>`、`instance-id 4099` → `dynamic-eid` → `database-mapping`、`service ipv4` → `eid-table vrf <VN>`、`map-cache 0.0.0.0/0 map-request`。CP 的 `site` 底下 `authentication-key` 與 `eid-record instance-id 4099 <網段> accept-more-specifics`。`show lisp site` 的表頭（Site Name / Last Register / Up / Who Last Registered / Inst ID / EID Prefix，沒註冊的是 `never no --`）、`show lisp instance-id 4099 ipv4 map-cache` 的 `send-map-request + Encapsulating to proxy ETR`、`complete`、Negative cache entry、`show lisp session` 的 `Sessions for VRF default, total: 2, established: 2`、`show device-tracking database` 的欄位、`show cts role-based counters` 的表頭都照實際的輸出
 - **ACI**：F0467（`fltFvNwIssuesConfig-failed`，minor）的三種訊息原文：`Invalid VLAN Configuration, debug message: invalid-vlan: vlan-421 :Either the EpG is not associated with a domain or the domain does not have this vlan assigned to it;`、`Invalid Path Configuration, debug message: invalid-path:Either the EpG/L3Out is not associated with a domain or the domain does not have this interface assigned to it;`、`Encap Already Used in Another EPG, debug message: encap-already-in-use: Encap (vlan-420) is already in use by …`，在 EPG 底下顯示成 `Fault delegate: …`；VRF 預設 enforced；pcTag 16385 – 65535 是 VRF 內的；zoning rule 的優先權 `fully_qual(7)`、`any_any_filter(17)`（implarp）、`any_any_any(21)`（implicit deny,log）；fabric 的探索（LLDP → infra VLAN 3967 → DHCP 拿 TEP → 下載設定）、Fabric Membership 的狀態（Undiscovered、Discovering、Active…）；`acidiag fnvread`、`show vlan encap-id … extended`、`show endpoint` 的圖例與欄位、`show zoning-rule` 的欄位、`show isis dteps`、`moquery -c fvCEp`
 - **Intersight 與 UCS**：FI 初始設定的提示（`Enter the management mode [ucsm/intersight]?`）、claim 用 Device ID 與 Claim Code、Domain Profile 的步驟（VLAN & VSAN Configuration → Ports Configuration → UCS Domain Configuration → Deploy）、Port Policy 的埠角色（Unconfigured、Server、Ethernet Uplink、FC Uplink）、VLAN 2 – 4093（3915 – 4042 等保留）、Server Profile 的 LAN Connectivity（vNIC 的 Switch ID、Ethernet Network Group 的 VLAN 與 Native VLAN、Failover）、Boot Order 的 SAN 開機（Interface Name 是 vHBA、Target WWPN、LUN）、部署狀態（Not Assigned、OK、In Progress、Failed、Inconsistent）；VLAN 不在上行時 Veth 是 `ENM Source Pin Fail`；C220 的 VIC 1457 要接埠 1 與 3；Auto Install 的順序（subordinate FI 先自動重開，primary 等 Pending Activities 的確認）、維護政策（Immediate、User Ack、Timer Automatic、On Next Boot）；備份的四種（Full state、All configuration、System configuration、Logical configuration）、匯入的 Merge / Replace 與 Preserve Identities、4.2(3d) 之後要 Password Encryption Key；UCSM 的故障碼 F0327、F0466
+
+## 3. DCCOR 缺口與總驗收的設計
+
+第 70 階段做的七關：DCCOR 沒有對應關卡的六條（3.3、4.1.b、4.1.c、4.1.e、5.2、5.3）各自有會壞、會修好的網路；第 20 章的三關只用既有的功能，把前面各章學到的放在同一張拓撲。
+
+### 關卡
+
+| 關卡 | 情境 | 學到什麼 | 引擎功能 |
+| --- | --- | --- | --- |
+| 21-11 每天凌晨兩點的備份 | Leaf 換了主機板要還原設定時，才發現備份伺服器上根本沒有檔案：排程有設，沒有人看過它有沒有成功；BGP 的檢查腳本在一台上會當掉 | 排程不互動（要寫 vrf）、bootflash 滿了、失敗要有地方看；`clid()` 只有一筆時是 dict | nxsched.js、nxshell.js、nxjson.js、python.js |
+| 4-15 儲存交換器也要升級 | 安全公告要求兩台 MDS 升級，儲存網路不能停，變更單只寫了「install all」三個字 | 升級路徑、`show install all impact`、不相容的功能、一次做一個 fabric | mdsfw.js |
+| 4-16 誰可以接上儲存網路 | 稽核發現報廢的主機還登入著、實驗室的交換器自己加入了正式的 fabric | port security、fabric binding 與 zoning 各管哪一段；auto-learn 會學到不該在的；角色的規則 | fcsec.js |
+| 4-17 不要再共用 admin | 五個人共用 admin，有人改到別人的服務設定檔，紀錄上只看得到「admin」；改成用各自的 AD 帳號登入 | 群組對應到角色、locale 限制組織、沒有對應到的人不准登入、console 留在 Local | ucsaaa.js、ldap.js |
+| 20-3、20-4、20-5 | 園區網路、資安、資料中心各一次上線前的總驗收 | 工單互相獨立，另外有一個「不能違反 / 不能弄壞」的目標 | — |
+
+### 總驗收關卡的原則
+
+1. **每一張工單各自獨立**：單獨修好一張只有它自己過，少修一張只有它不過（寫關卡時逐一試過）；會互相遮住的（例如 MTU 擋住別張的 TCP）就換一種測法。
+2. **限制也要驗**：最後一個目標檢查「不能這樣修」與「原本正常的不能弄壞」，不是只看會不會通。
+
+### 查證過的語法與輸出
+
+- **NX-OS 的 scheduler、Bash、guest shell、Python**：Nexus 9000 NX-OS 10.x 的 System Management 與 Programmability Guide。工作裡會停下來問問題的指令不會執行；工作定義好之後不能改內容；`clid()` 的值多半是字串，只有一筆時 ROW_x 是 dict。
+- **MDS 的 ISSU**：MDS 9000 的 Software Upgrade and Downgrade Guide 9.x。單一 supervisor 的機型控制平面重新啟動大約 80 秒，資料照樣轉送；到 9.4(1a) 可以從 9.4(1)、9.3(x)、9.2(x)、8.5(1)、8.4(2c) – 8.4(2f) 直接升，更舊的先到 8.4(2c) – 8.4(2f)。
+- **port security 與 fabric binding**：MDS 9000 的 Security Configuration Guide 9.x。activate 會打開 auto-learn，把現在登入中的全部學進去；fabric binding 要每一台自己設，不會自動學。
+- **UCS Manager 的使用者**：UCS Manager 的 Administration Management Guide 4.2。locale 不能配給有 admin、aaa、operations 角色的人；Role Policy for Remote Users 決定沒有對應到角色的人拿 read-only 還是不准登入。

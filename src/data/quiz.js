@@ -1,5 +1,8 @@
 // 觀念測驗題庫（自行編寫的練習題，不是任何考試的實際試題）
 // { q: 題目, a: [四個選項], c: 正確選項的索引, e: 解說, r: 對應的考試條目 }
+// 複選題：a 是五個選項，c 是索引的陣列（「選兩項」由畫面標出來，題目裡不用寫）。選項每次都打亂，解說不要寫「選項 A」
+
+import { MORE } from './quiz2.js';
 
 export const TOPICS = [
   { id: 'basics', name: 'IP 與交換基礎', desc: '子網路、私有位址、APIPA、MAC 位址表' },
@@ -34,6 +37,7 @@ export const LEVEL_TOPIC = {
   l63: 'routing', l64: 'routing', l65: 'ops', l66: 'routing', l67: 'switching', l68: 'vpn', l69: 'security', l71: 'services',
   l70: 'auto', l72: 'routing', l73: 'auto', l74: 'security', l75: 'switching', l76: 'vpn', l77: 'routing', l78: 'routing', l79: 'routing', l80: 'routing', l81: 'routing', l82: 'routing', l83: 'security', l84: 'security', l85: 'switching', l86: 'security', l87: 'ipv6', l88: 'vpn', l89: 'vpn', l90: 'vpn', l91: 'vpn', l92: 'vpn', l93: 'ipv6', l94: 'ipv6', l95: 'routing', l96: 'routing', l97: 'ops', l98: 'switching', l99: 'ops', l100: 'ops', l101: 'vpn', l102: 'security', l103: 'switching', l104: 'wireless', l105: 'wireless', l106: 'wireless', l107: 'wireless', l108: 'wireless', l109: 'auto', l110: 'auto', l111: 'auto', l112: 'auto', l113: 'auto', l114: 'auto', l115: 'basics', l116: 'security', l117: 'vpn', l118: 'ipv6', l119: 'ipv6', l120: 'ipv6', l121: 'routing', l122: 'switching', l123: 'security', l124: 'security', l125: 'basics', l126: 'ops', l128: 'basics', l127: 'security', l129: 'routing', l130: 'routing', l131: 'services', l132: 'services', l133: 'security', l134: 'vpn', l135: 'switching', l136: 'security', l137: 'basics', l138: 'switching', l139: 'switching', l140: 'wireless', l141: 'security', l142: 'ops', l143: 'ops', l144: 'switching', l145: 'routing', l146: 'vpn', l147: 'security', l148: 'ops', l149: 'security', l150: 'routing', l151: 'switching', l152: 'services', l153: 'switching', l154: 'wireless', l155: 'switching', l156: 'basics', l157: 'ops', l158: 'auto', l159: 'ops', l160: 'switching', l161: 'switching', l162: 'ops', l163: 'vpn', l164: 'basics', l165: 'security', l166: 'switching', l167: 'switching', l168: 'vpn', l169: 'basics', l170: 'switching', l171: 'vpn', l172: 'vpn',
   l173: 'basics', l174: 'basics', l175: 'basics', l176: 'basics', l177: 'services', l178: 'services', l179: 'security',
+  l232: 'auto', l235: 'security', l236: 'switching', l237: 'security',
 };
 
 export const QUESTIONS = {
@@ -355,3 +359,5 @@ export const QUESTIONS = {
     { q: '資料庫容器用 -p 127.0.0.1:3306:3306 發佈，結果是？', a: ['任何人都連得到 3306', '只有 Docker 主機自己連得到', '只有同一個網段的電腦連得到', '容器無法啟動'], c: 1, e: '綁在 127.0.0.1 的埠只接受主機本身的連線。只給內部用的服務不要發佈，或只綁 127.0.0.1；Docker 發佈的埠是直接寫 iptables，主機的 ufw 擋不住。', r: 'Security+ 2.2' },
   ],
 };
+// 第二部分的題目（quiz2.js）接在各主題後面
+for (const [topic, list] of Object.entries(MORE)) QUESTIONS[topic].push(...list);

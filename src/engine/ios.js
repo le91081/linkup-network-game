@@ -20,6 +20,8 @@ import { logEvent, markReboot, transitFlows, setClock, SEVERITY, bootTime, longI
 import { debugOf } from './wire.js';
 import { nxCopy } from './nxcopy.js';
 import { girCommands, inMaint } from './nxgir.js';
+import { schedCommands, schedLines, nxExpand, nxStamp, localMs } from './nxsched.js';
+import { nxShell, setNxSession } from './nxshell.js';
 import { isNexus, isCat2960, isCat9300, ICMP_TYPES } from './mtu.js';
 import { portSpecText, readPortSpec } from './aclport.js';
 import { NXQ_PROMPT, NXQ_HELP, NXQ_UP, nxqCommands, nxqLines, nxqPortLines, nxqPortSet } from './nxqos.js';
@@ -79,7 +81,7 @@ export const isIos = (dev) => !dev.locked && CATALOG[dev.model].vendor === 'Cisc
 // upoeBt（UPOE 交換器的 802.3bt 模式）存在硬體裡，也不跟著 startup-config 走
 // confreg（config-register）、ignoreStartup（9300 的 SWITCH_IGNORE_STARTUP_CFG）、cfgFile / cfgOld（2960 的 config.text 被改名）也都不在設定檔裡
 const KEEP = new Set(['id', 'model', 'kind', 'pos', 'ports', 'rt', 'startup', 'locked', 'note', 'fw', 'flash', 'fwNext', 'install', 'snapshots', 'snapDue', 'upoeBt', 'confreg', 'ignoreStartup', 'cfgFile', 'cfgOld']);
-const snapshot = (dev) => JSON.stringify(Object.fromEntries(Object.entries(dev).filter(([k]) => !KEEP.has(k))), (k, v) => (k === 'rt' ? undefined : v));
+export const snapshot = (dev) => JSON.stringify(Object.fromEntries(Object.entries(dev).filter(([k]) => !KEEP.has(k))), (k, v) => (k === 'rt' ? undefined : v));
 /** write memory：把目前的設定存成 startup-config */
 export function saveStartup(dev) {
   // Catalyst 2960：config.text 被改名成 config.old 的時候存檔，寫出來的是一份新的 config.text，舊的那一份還在
@@ -195,6 +197,7 @@ const PROMPT = {
   ...NXV_PROMPT,
   ...NXEV_PROMPT,
   ...NXL3_PROMPT,
+  schedjob: '(config-job)#', schedplan: '(config-schedule)#',
   eigrp: '(config-router)#', eigrpn: '(config-router)#', eigrpaf: '(config-router-af)#', eigrpafif: '(config-router-af-interface)#', eigrptopo: '(config-router-af-topology)#', eigrp6: '(config-rtr)#', ripng: '(config-rtr)#', rip: '(config-router)#', trange: '(config-time-range)#', mstcfg: '(config-mst)#', keychain: '(config-keychain)#', kckey: '(config-keychain-key)#',
   zone: '(config-sec-zone)#', zpair: '(config-sec-zone-pair)#', icmap: '(config-cmap)#', ipmap: '(config-pmap)#', ipmapc: '(config-pmap-c)#',
   exec: '#', config: '(config)#', if: '(config-if)#', null0: '(config-if)#', vlan: '(config-vlan)#', vlans: '(config-vlan)#', raguard: '(config-ra-guard)#', router: '(config-router)#', dhcp: '(dhcp-config)#',
@@ -762,6 +765,8 @@ const HELP = {
   ...NXV_HELP,
   ...NXEV_HELP,
   ...NXL3_HELP,
+  schedjob: ['（每一行都是這個工作要執行的指令，一行可以用「 ;」隔開好幾個，例如 copy running-config tftp://10.0.0.5/$(SWITCHNAME)-$(TIMESTAMP).cfg vrf management）', '（會停下來問問題的指令不能放；定義好之後不能改，要刪掉重建）'],
+  schedplan: ['job name <工作的名稱>（可以放好幾個）', 'no job name <名稱>', 'time daily <HH:MM>', 'time weekly [[<星期>:]<HH>:]<MM>（星期 1 – 7，1 是星期日，或 Sun、Mon…）', 'time monthly [[<日>:]<HH>:]<MM>', 'time start now repeat <[[天:]時:]分>', 'time start +<[[天:]時:]分> [repeat <間隔>]', '（沒有設時間的排程不會執行）'],
   exec: ['configure terminal    進入設定模式', 'show ...              查看狀態（輸入 show ? 列出全部）', 'ping <IP>             測試連線',
     'write memory          把 running-config 存成 startup-config（沒存檔的設定重新開機後會消失）', 'reload                重新開機，回到 startup-config'],
   config: ['hostname <名稱>', 'interface <介面> | interface range <介面> - <n> | interface vlan <ID>', 'vlan <ID>', 'ip route <網段> <遮罩> <下一站> [距離] [track <物件>]', 'system mtu jumbo <1500-9000>（2960，重新開機後生效）| system mtu <1500-9198>（9300）', 'hw-module switch 1 upoe-plus（9300 的 UPOE 機種切到 802.3bt 模式，交換器會斷電重開）', 'vrf definition <名稱> → rd / address-family ipv4；介面上 vrf forwarding <名稱>；ip route vrf <名稱> …', 'track <編號> interface <介面> line-protocol | track <編號> ip sla <操作> reachability', 'ip sla <編號> → icmp-echo <IP> source-interface <介面> → frequency <秒>；ip sla schedule <編號> life forever start-time now',
@@ -996,6 +1001,9 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
   const NXE = nxeCommands({ dev, err, enter: (m, c) => enter(m, c) });
   // NX-OS 的維護模式（GIR）：system mode maintenance 與 BGP 的 isolate（指令表在 nxgir.js）
   const GIR = girCommands({ dev, err, S, getState });
+  // NX-OS 的排程（指令表在 nxsched.js），以及 Bash、guest shell、設備上的 Python（nxshell.js）
+  const SCH = schedCommands({ dev, err, S, getState, who, enter: (m, c) => enter(m, c) });
+  const NXSH = nxShell({ S, dev, getState, who });
   // NX-OS 的 VXLAN：vn-segment、interface nve1（指令表在 nxvxlan.js）
   const NXV = nxvCommands({ dev, err, S, enter: (m, c) => enter(m, c) });
   // NX-OS 的 BGP EVPN：nv overlay evpn、address-family l2vpn evpn、evpn → vni、anycast gateway（指令表在 nxevpn.js）
@@ -2077,6 +2085,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ...LISP.config,
     ...NXE.config,
     ...GIR.config,
+    ...SCH.config,
     ...NXV.config,
     ...NXEV.config,
     ['hostname <name>', ([name]) => {
@@ -2411,11 +2420,11 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['feature <...>', ([f]) => {
       if (!isNexus(dev())) return err('% Invalid input detected：feature 是 NX-OS 的指令（Nexus）');
       const k = f.trim().toLowerCase();
-      if (!['vpc', 'lacp', 'interface-vlan', 'ospf', 'hsrp', 'lldp', 'bgp', 'nv overlay', 'vn-segment-vlan-based', 'fabric forwarding', 'scp-server', 'sftp-server'].includes(k)) return err(`% 這個模擬沒有 feature ${k}`);
+      if (!['vpc', 'lacp', 'interface-vlan', 'ospf', 'hsrp', 'lldp', 'bgp', 'nv overlay', 'vn-segment-vlan-based', 'fabric forwarding', 'scp-server', 'sftp-server', 'scheduler', 'bash-shell'].includes(k)) return err(`% 這個模擬沒有 feature ${k}`);
       (dev().features ||= {})[k] = true;
       return undefined;
     }],
-    ['no feature <...>', ([f]) => { const k = f.trim().toLowerCase(); if (dev().features) delete dev().features[k]; nxvFeatureOff(dev(), k); return undefined; }],
+    ['no feature <...>', ([f]) => { const k = f.trim().toLowerCase(); if (dev().features) delete dev().features[k]; if (k === 'scheduler') delete dev().sched; nxvFeatureOff(dev(), k); return undefined; }],
     ['vrf context <v>', ([v]) => {
       if (!isNexus(dev())) return err('% Invalid input detected：vrf context 是 NX-OS 的指令（IOS 用 vrf definition）');
       const vs = (dev().vrfs ||= {});
@@ -4709,6 +4718,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       // 在 peer 底下直接輸入下一個 peer：和 IOS 一樣回到 keyring 那一層
       ['peer <name>', ([n]) => { const kr = S.cur.kr; dev().ikev2.krs[kr].peers[n] ||= {}; S.cur = { kr, peer: n }; return undefined; }],
     ],
+    schedjob: [],
+    schedplan: SCH.plan,
     eem: [
       ['event syslog pattern <...>', ([p]) => {
         const v = String(p).trim().replace(/^"(.*)"$/, '$1');
@@ -5612,7 +5623,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     const cut = transitFlows(getState(), dev().id), was = hostName(dev());
     const blank = bootConfig(dev(), getState()); // 平常是回到 startup-config；config-register 是 0x2142 之類的時候用空白的設定開機
     markReboot(getState(), dev().id); // 記憶體裡的表（ARP、MAC、紀錄…）全部消失，時鐘也重新開始
-    S.mode = 'exec'; S.cur = null; S.pending = null; S.reboot = true;
+    S.mode = 'exec'; S.cur = null; S.pending = null; S.sh = null; S.reboot = true;
     out.push('', '*** 設備重新開機中 ***', '', `${was} 大約 ${bootTime(dev())} 秒後開機完成，${blank ? '這一次開機不會讀 startup-config（用出廠的空白設定開機）' : '設定會從 startup-config 載入'}。這段時間它和關機沒有兩樣。`);
     if (cut.length) out.push(`（重開機的那一刻還有 ${cut.length} 條流量正從這台經過，被切斷了：${cut.slice(0, 4).join('、')}${cut.length > 4 ? '…' : ''}。維護之前要先把流量引走，確認沒有流量再動手）`);
     return { out, changed: true, reloaded: true };
@@ -5716,7 +5727,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     if (elapsed > BREAK_WINDOW) { out.push(`（已經開機 ${Math.round(elapsed)} 秒，作業系統開始載入了，現在${how}沒有作用。要在開機的前 ${BREAK_WINDOW} 秒內按）`); return res(false); }
     c.rommon = { why: d.kind === 'router' ? '開機的時候按了 BREAK，停在 ROMMON' : '開機的時候按住了 Mode 按鈕，停在開機程式（switch:）', brk: true };
     c.up = Infinity;
-    S.mode = 'exec'; S.cur = null; S.pending = null; S.reboot = true;
+    S.mode = 'exec'; S.cur = null; S.pending = null; S.sh = null; S.reboot = true;
     if (d.kind === 'router') out.push('', 'monitor: command "boot" aborted due to user interrupt');
     else out.push('', 'The system has been interrupted prior to initializing the', 'flash filesystem.  The following commands will initialize', 'the flash filesystem, and finish loading the operating', 'system software:', '', '    flash_init', '    boot', '');
     recompute(st);
@@ -5734,7 +5745,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       return { ...r, out: [...pre, ...r.out] };
     }
     const text = line.trim();
-    if (!gated && !S.pending && S.mode === 'exec' && !clkOf().rommon && /^(exit|ex|logout|logo|logou|lo|quit)$/i.test(text)) {
+    if (!gated && !S.pending && !S.sh && S.mode === 'exec' && !clkOf().rommon && /^(exit|ex|logout|logo|logou|lo|quit)$/i.test(text)) {
       const out = [];
       conIdle(out);
       S.last = getState().clock;
@@ -5745,7 +5756,9 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     return r;
   }
 
-  function execInner(line) {
+  function execInner(raw) {
+    // NX-OS 的 CLI 變數：$(SWITCHNAME)、$(TIMESTAMP) 與 cli var name 訂的（工作的內容要到執行的時候才換）
+    const line = raw.includes('$(') && isNexus(dev()) && !S.pending && !S.sh && S.mode !== 'schedjob' ? nxExpand(raw, { SWITCHNAME: hostName(dev()), TIMESTAMP: nxStamp(localMs(getState(), dev())), ...S.vars }) : raw;
     const text = line.trim();
     const tok = text.split(/\s+/).filter(Boolean);
     const out = [];
@@ -5755,6 +5768,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     if (clk.rommon) return rommon(text, tok, out);
     // copy、delete 的一連串問題
     if (S.pending && typeof S.pending === 'object') return S.pending.fn(text, out);
+    // 在 Bash 或 guest shell 裡：這一行是給 Linux 的
+    if (S.sh) return NXSH.shell(text);
     // reload 的兩個確認問題
     if (S.pending === 'save') {
       if (/^y/i.test(text)) { saveStartup(dev()); out.push('Building configuration...', '[OK]'); } else if (!/^n/i.test(text)) { out.push("% Please answer 'yes' or 'no'.", 'System configuration has been modified. Save? [yes/no]:'); return done(false); }
@@ -5802,6 +5817,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     }
     // 特權模式的指令。設定模式的 do（NX-OS 不用加 do）也走這裡
     const execCmd = (tok, text, t0) => {
+      const nx = NXSH.exec(tok, text, out);
+      if (nx) return nx;
       if (match(tok, 'disable')) { S.priv = 1; return done(false); }
       if (tok[0] === 'clear' && (tok[1] || '') === 'ip' && (tok[2] || '').startsWith('bg') && tok[3]) {
         // clear ip bgp *：重設所有鄰居（要重新建立）；加上 soft 只重新套用政策
@@ -5969,9 +5986,18 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       S.mode = top ? 'exec' : 'config'; S.cur = null;
       return top ? leave() : done(false);
     }
+    // 排程的工作：每一行都是工作的內容，原樣記下來
+    if (S.mode === 'schedjob') {
+      if (t0 === 'end-job') { S.mode = 'config'; S.cur = null; return done(false); }
+      const e = SCH.jobLine(text);
+      if (e) { out.push(e); return done(false); }
+      S.touched = true;
+      logCfg(text, true);
+      return done(true);
+    }
     // NX-OS 在設定模式可以直接打 exec 的指令，不用加 do（加了也可以）
     const isExec = (w, n) => w.startsWith(t0) && t0.length >= n;
-    const nxExec = isNexus(dev()) && ((tok.length >= 2 && isExec('show', 2)) || isExec('ping6', 4) || isExec('traceroute6', 5) || isExec('copy', 3) || isExec('clear', 4) || isExec('terminal', 4) || t0 === 'dir');
+    const nxExec = isNexus(dev()) && ((tok.length >= 2 && isExec('show', 2)) || isExec('ping6', 4) || isExec('traceroute6', 5) || isExec('copy', 3) || isExec('clear', 4) || isExec('terminal', 4) || t0 === 'dir' || t0 === 'python' || t0 === 'python3' || t0 === 'guestshell' || (t0 === 'run' && tok.length > 1));
     if (t0 === 'do' || nxExec) {
       // 在設定模式下也可以 do copy …、do dir、do write
       const inner = nxExec ? tok : tok.slice(1);
@@ -6116,6 +6142,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
    * extra 是顯示層提供的指令（show …）。回傳 { line: 補齊後的整行或 null, options: 候選字 }
    */
   function complete(line, extra = []) {
+    if (S.sh) return { line: null, options: [] };
     const tok = line.trim().split(/\s+/).filter(Boolean);
     const partial = /\s$/.test(line) || !tok.length ? '' : tok.pop().toLowerCase();
     const own = S.mode === 'exec'
@@ -6540,7 +6567,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     const reboot = (note) => {
       const blank = bootConfig(d, st);
       markReboot(st, d.id);
-      S.mode = 'exec'; S.cur = null; S.pending = null; S.reboot = true;
+      S.mode = 'exec'; S.cur = null; S.pending = null; S.sh = null; S.reboot = true;
       out.push(note, ...(blank ? ['（這一次開機不會讀 startup-config：設備會用出廠的空白設定開機，原本的設定還留在 NVRAM 裡）'] : []));
       return res(true, { reloaded: true });
     };
@@ -6610,7 +6637,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       d.fw = { image: name, ver: img.ver };
       delete c.rommon;
       c.up = st.clock + bootTime(d);
-      S.mode = 'exec'; S.cur = null; S.pending = null; S.reboot = true;
+      S.mode = 'exec'; S.cur = null; S.pending = null; S.sh = null; S.reboot = true;
       out.push(`Loading ${fsName(d)}:${name}...`, '', `${hostName(d)} 開機中，大約 ${bootTime(d)} 秒後完成。（boot system 沒有改：下次 reload 還是會照原本的順序找映像檔）`,
         ...(blank ? ['（這一次開機不會讀 startup-config：設備會用出廠的空白設定開機，原本的設定還留在 NVRAM 裡）'] : []));
       return res(true, { reloaded: true });
@@ -6629,10 +6656,14 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     complete: (...a) => (S.hop && S.hop.sess && S.hop.sess.complete ? S.hop.sess.complete(...a) : complete(...a)),
     poll,
     sendBreak,
-    prompt: () => S.hop ? S.hop.prompt() : ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? (dev().kind === 'router' ? 'rommon 1 >' : 'switch:') : conOn() && ((getState().rt && getState().rt.booting) || {})[dev().id] > 0 ? '' : S.pending ? (S.pending.prompt || '') : hostName(dev()) + (inMaint(dev()) ? '(maint-mode)' : '') + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : typeof PROMPT[S.mode] === 'function' ? PROMPT[S.mode](S.cur, dev()) : PROMPT[S.mode])),
+    prompt: () => S.hop ? S.hop.prompt() : ((((getState().dyn || {}).clk || {})[dev().id] || {}).rommon ? (dev().kind === 'router' ? 'rommon 1 >' : 'switch:') : conOn() && ((getState().rt && getState().rt.booting) || {})[dev().id] > 0 ? '' : S.pending ? (S.pending.prompt || '') : S.sh ? NXSH.prompt() : hostName(dev()) + (inMaint(dev()) ? '(maint-mode)' : '') + (S.mode === 'exec' && S.priv < 15 ? '>' : S.mode === 'bgp' && S.bgpAf ? '(config-router-af)#' : typeof PROMPT[S.mode] === 'function' ? PROMPT[S.mode](S.cur, dev()) : PROMPT[S.mode])),
     get pending() { return S.hop ? S.hop.pending : S.pending; },
     help: () => (S.hop && S.hop.sess ? S.hop.sess.help() : HELP[S.mode] || []),
-    get mode() { return S.hop ? 'hop' : S.mode; },
+    get mode() { return S.hop ? 'hop' : S.sh ? 'sh' : S.mode; },
+    /** 在 NX-OS 的 Bash 或 guest shell 裡（engine/nxshell.js） */
+    get sh() { return S.hop ? null : S.sh || null; },
+    /** 放棄正在等的回答（沒有人在的工作階段：排程、vsh -c） */
+    abort: () => { S.pending = null; },
     /** 從這台連出去的那一段（ssh / telnet，ui/ioshop.js）；null 是沒有 */
     get hop() { return S.hop || null; },
     set hop(v) { S.hop = v || null; },
@@ -7530,6 +7561,7 @@ export function runningConfig(state, dev) {
       for (const x of eemActions(a)) o.push(` action ${x.id} ${x.t === 'cli' ? 'cli command' : 'syslog msg'} "${x.v}"`);
       o.push('!');
     }
+    o.push(...schedLines(dev)); // NX-OS 的 scheduler
     if (dev.copp) o.push('control-plane', ` service-policy input ${dev.copp}`, '!');
     {
       // Console：預設不用驗證、閒置 10 分鐘自動登出
@@ -7607,3 +7639,6 @@ setEemRunner((state, d, lines, name) => {
   for (const l of lines) { const bad = ((S.exec(l) || {}).out || []).find((o) => String(o).startsWith('%')); if (bad && !error) error = `${l} → ${bad}`; }
   return { error };
 });
+
+// NX-OS 不互動地執行指令（排程、vsh -c、dohost、Python 的 cli()）：每一次都是一個新的工作階段
+setNxSession((state, d, o) => iosSession(() => d, () => state, { priv: o.priv ?? 15, user: o.user || 'admin', line: o.line || 'vsh', ip: 'cli' }));

@@ -6,6 +6,7 @@
 // 這個檔案留下「重新計算」與模擬時鐘，並匯出各模組對外公開的函式：其他程式一律 import 這裡。
 import { CATALOG } from './model.js';
 import { UPTIME0, logEvent, opsAfter, opsBefore } from './ops.js';
+import { schedDrain } from './nxsched.js';
 import { background } from './wire.js';
 import { cdpOn } from './disc.js';
 import { fmtIp, hostAddrProblem, netOf, parseIp, parseMask, sameNet } from './ip.js';
@@ -216,6 +217,8 @@ export function recompute(state) {
       try { recompute(state); } finally { if (depth) state.dyn.eemDepth = depth; else delete state.dyn.eemDepth; }
     }
   }
+  // NX-OS 的排程：這一次計算發現時間到了的工作，現在執行；它改了什麼就再算一次
+  if ((state.dyn.schedQ || []).length && schedDrain(state)) recompute(state);
   return state;
 }
 

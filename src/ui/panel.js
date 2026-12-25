@@ -10,6 +10,7 @@ import { consoleTab, remoteOnlyInfo, needsConsole } from './panel-console.js';
 import { hasPsuSlots } from '../engine/power.js';
 import { breakoutCard } from './panel-breakout.js';
 import { nxQosTab, hostRoceField } from './panel-roce.js';
+import { nxPyStore } from '../engine/nxshell.js';
 import { nfsTab, hasNfsTab } from './panel-nfs.js';
 import { openAnnot } from './annot.js';
 import { wideButton } from './layout.js';
@@ -835,7 +836,7 @@ function baseTabs(dev) {
     case 'cloud': return dev.tgw ? [['tgw', 'Transit Gateway', CL.tgwTab]] : [['vpc', 'VPC', CL.vpcTab], ['sub', '子網路', CL.subnetTab], ['rtb', '路由表', CL.rtTab], ['ec2', 'EC2', CL.ec2Tab], ['sg', '安全群組', CL.sgTab], ['nacl', '網路 ACL', CL.naclTab], ['nat', 'NAT 閘道', CL.natTab], ['alb', '負載平衡器', CL.lbTab], ['pcx', 'Peering', CL.peeringTab], ['cvpn', 'VPN', CL.cloudVpnTab]];
     case 'wlc': return [['wlan', 'WLAN', W.wlanTab], ['aps', 'AP', W.apsTab], ['wcl', '用戶端', W.wlcClientsTab], ['wmi', '管理介面', W.wmiTab], T.swports];
     case 'mswitch': return [T.swports, T.vlan, T.sec, T.mgmt, T.status];
-    case 'l3switch': return [T.swports, isStack(dev) && ['stack', '堆疊', stackTab], T.vlan, T.l3, T.route, T.sec, ['qos', 'QoS', /^n9/.test(dev.model) ? nxQosTab : V.qosTab], T.mgmt, T.status].filter(Boolean); // Nexus 的 QoS 是 NX-OS 的三種政策
+    case 'l3switch': return [T.swports, isStack(dev) && ['stack', '堆疊', stackTab], T.vlan, T.l3, T.route, T.sec, ['qos', 'QoS', /^n9/.test(dev.model) ? nxQosTab : V.qosTab], nxPyStore(dev) && ['py', 'Python', AUTO.pythonTab], T.mgmt, T.status].filter(Boolean); // Nexus 的 QoS 是 NX-OS 的三種政策
     case 'router': return [T.ifs, T.route, T.nat, T.acl, T.vpn, ['qos', 'QoS', V.qosTab], T.mgmt, T.status];
     case 'homerouter': return [['wan', '網際網路 (WAN)', hrWan], ['lan', '區域網路 (LAN)', hrLan], ['wifi', '無線網路', X.ssidTab], ['nat', '連接埠轉發', forwardsTab], T.status];
     case 'firewall': return [['if', '介面', fwIfaces], ['sdwan', 'SD-WAN', sdwanTab], ['pol', '政策', fwPolicies], ['utm', '安全設定檔', utmTab], ['nat', '虛擬 IP', forwardsTab], T.vpn, T.route, ['ha', 'HA', haTab], T.mgmt, ['log', '紀錄', M.logTab], T.status, ['fcli', 'CLI', buildFortiCli]];

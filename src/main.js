@@ -84,8 +84,11 @@ const app = {
       for (let k = 0; k < 4; k++) { lv.setup(); if (lv.faults.length) break; m = { ...m, seed: m.seed + 7919 }; lv = makeDrill(base, m); }
       if (!lv.faults.length) { toast(`「${base.title}」找不到適合的故障，換一個網路試試`, 'bad'); return; }
     }
-    app.store.drill = m;
+    const kept = resume && app.store.saves.drill ? meta.faults || [] : null;
+    app.store.drill = lv.drill;
     app.openLevel(lv, { fresh: !resume });
+    // 接著做上次的：壞的地方照存下來的那一份（同一個種子在不同版本挑到的可能不一樣，存檔裡的網路是當時改壞的）
+    if (kept && app.level === lv) { lv.describe(kept); lv.drill.faults = kept; app.saveStore(); hud.renderMission(app); }
   },
   openSandbox(opts) { app.openLevel(SANDBOX, opts); },
   /** 自訂關卡（自由模式做的、或匯入的）。test 是從自由模式按「試玩」 */

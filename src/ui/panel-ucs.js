@@ -4,9 +4,11 @@ import { note, cardHead, badge, kv, del, seg, sel, inp, field, toggle } from './
 import { ucsDom, bladesOf, spIfaces, associate, isBlade, fisOf } from '../engine/ucs.js';
 import { BACKUP_TYPES, MAINT, leadOf, startInfra, ackPrimary, ackServer, setHostFw, setFailover, runBackup, defaultBackupFile } from '../engine/ucsfw.js';
 import { transfer } from '../engine/files.js';
+import { aaaSec } from './panel-ucsaaa.js';
 import { fmtDur } from '../engine/sim.js';
 
-const SECS = [['eq', '設備'], ['sp', '服務設定檔'], ['lan', 'LAN'], ['san', 'SAN'], ['fw', '韌體'], ['bk', '備份']];
+const SECS = [['eq', '設備'], ['sp', '服務設定檔'], ['lan', 'LAN'], ['san', 'SAN'], ['fw', '韌體'], ['bk', '備份'], ['aaa', '使用者']];
+const from = (boot) => (boot.local ? '從本機的磁碟開機' : `從 SAN 開機（${boot.paths} 條路徑）`);
 
 export function ucsmTab(ctx, body) {
   const { app, dev, state } = ctx;
@@ -15,9 +17,10 @@ export function ucsmTab(ctx, body) {
   const u = dom.ucsm, ui = ((app.ucsUi ||= {})[dom.id] ||= { sec: 'eq' });
   body.append(h('p', { class: 'tip', text: `UCS Manager（網域 ${u.domain || dom.name}，FI-A 與 FI-B 共用一份設定）：伺服器的 MAC、WWPN、VLAN、VSAN 與開機方式都寫在服務設定檔裡，設定檔關聯到哪一片刀鋒，那一片就是那台伺服器。` }));
   const nPend = (u.fw && u.fw.ai && u.fw.ai.step === 'ack' ? 1 : 0) + (u.pending || []).length;
-  body.append(h('div', { class: 'card ucs-nav' }, seg(ctx, () => ui.sec, (v) => { ui.sec = v; }, SECS.filter(([k]) => (k !== 'fw' || u.fw) && (k !== 'bk' || u.backup)).map(([k, t]) => [k, k === 'fw' && nPend ? `${t}（${nPend}）` : t]))));
+  body.append(h('div', { class: 'card ucs-nav' }, seg(ctx, () => ui.sec, (v) => { ui.sec = v; }, SECS.filter(([k]) => (k !== 'fw' || u.fw) && (k !== 'bk' || u.backup) && (k !== 'aaa' || u.aaa)).map(([k, t]) => [k, k === 'fw' && nPend ? `${t}（${nPend}）` : t]))));
   if (ui.sec === 'fw' && u.fw) { fwSec(ctx, body, dom); return; }
   if (ui.sec === 'bk' && u.backup) { backupSec(ctx, body, dom); return; }
+  if (ui.sec === 'aaa' && u.aaa) { aaaSec(ctx, body, dom); return; }
   const blades = bladesOf(state, dom);
   const bName = (id) => (state.devices[id] ? state.devices[id].name : id);
   if (ui.sec === 'eq') {
@@ -29,7 +32,7 @@ export function ucsmTab(ctx, body) {
       c.append(h('div', { class: 'ucs-row' },
         h('div', { class: 'ucs-name' }, h('b', { text: B.name }), h('span', { class: 'mono muted', text: `FI-A ${b.ports.A || '—'} · FI-B ${b.ports.B || '—'}` })),
         badge(status[0], status[1]),
-        note(sp ? 'muted' : 'warn', sp ? `服務設定檔 ${sp.name}${off ? '（刀鋒沒有電：設定檔要移到別片）' : boot.ok ? `· 從 SAN 開機（${boot.paths} 條路徑）` : ` · ${boot.why || ''}`}` : '沒有服務設定檔：這片刀鋒沒有身分（沒有 vNIC、vHBA，不會開機）')));
+        note(sp ? 'muted' : 'warn', sp ? `服務設定檔 ${sp.name}${off ? '（刀鋒沒有電：設定檔要移到別片）' : boot.ok ? ` · ${from(boot)}` : ` · ${boot.why || ''}`}` : '沒有服務設定檔：這片刀鋒沒有身分（沒有 vNIC、vHBA，不會開機）')));
     }
     if (!blades.length) c.append(note('muted', '兩台 FI 的伺服器埠上沒有接任何刀鋒。'));
     body.append(c);
@@ -46,8 +49,8 @@ export function ucsmTab(ctx, body) {
       for (const v of io.vnics) c.append(h('div', { class: 'ucs-line mono' }, h('b', { text: v.name }), h('span', { text: v.missing ? `範本 ${v.tpl} 不存在` : `Fabric ${v.fabric} · ${v.tpl} · VLAN ${v.vlans.length ? v.vlans.map((x) => (x === v.native ? `${x}（native）` : x)).join(', ') : '（沒有）'}` }), h('span', { class: 'muted', text: (sp.ids && sp.ids.mac && sp.ids.mac[v.name]) || '尚未分配 MAC' })));
       c.append(h('div', { class: 'ucs-sub', text: 'vHBA' }));
       for (const v of io.vhbas) c.append(h('div', { class: 'ucs-line mono' }, h('b', { text: v.name }), h('span', { text: v.missing ? `範本 ${v.tpl} 不存在` : `Fabric ${v.fabric} · VSAN ${v.vsan ?? '—'}` }), h('span', { class: 'muted', text: (sp.ids && sp.ids.wwpn && sp.ids.wwpn[v.name]) || '尚未分配 WWPN' })));
-      c.append(h('div', { class: 'ucs-sub', text: '開機順序（SAN）' }), ...(sp.boot || []).map((t) => h('div', { class: 'ucs-line mono' }, h('b', { text: t.vhba }), h('span', { text: `目標 ${t.target}` }), h('span', { class: 'muted', text: `LUN ${t.lun}` }))));
-      c.append(note(boot.ok ? 'ok' : 'warn', boot.ok ? `從 SAN 開機（${boot.paths} 條路徑）：作業系統的位址 ${Object.entries(sp.os || {}).map(([k, x]) => `${k} ${x.ip}`).join('、')}` : boot.why || '沒有開機'));
+      c.append(h('div', { class: 'ucs-sub', text: sp.localBoot ? '開機順序：本機的磁碟（Local Disk）' : '開機順序（SAN）' }), ...(sp.boot || []).map((t) => h('div', { class: 'ucs-line mono' }, h('b', { text: t.vhba }), h('span', { text: `目標 ${t.target}` }), h('span', { class: 'muted', text: `LUN ${t.lun}` }))));
+      c.append(note(boot.ok ? 'ok' : 'warn', boot.ok ? `${from(boot)}：作業系統的位址 ${Object.entries(sp.os || {}).map(([k, x]) => `${k} ${x.ip}`).join('、')}` : boot.why || '沒有開機'));
       body.append(c);
     }
     return;

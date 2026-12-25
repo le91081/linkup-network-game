@@ -6,6 +6,9 @@
 import { cloneState, peerOf } from './model.js';
 import { settle, evaluate, setOspf, ospfOn } from './sim.js';
 import { parseIp, fmtIp, parseMask } from './ip.js';
+import { advancedFaults } from './faultsadv.js';
+import { applySnap, iosDirty, saveStartup, snapshot } from './ios.js';
+import { isCiscoOs } from './files.js';
 
 /** 可以重現的亂數（同一個種子，壞的地方一樣） */
 export function rng(seed) {
@@ -103,6 +106,8 @@ export function faultCandidates(state) {
       v.sgs.forEach((g, k) => (g.in || []).forEach((x, n) => add('cl-sg', d, '安全群組', `${d.name} 的安全群組 ${g.name} 少了輸入規則 ${x.proto.toUpperCase()} ${x.port || '全部'} ← ${x.src}`, (s) => { s.devices[d.id].vpc.sgs[k].in.splice(n, 1); })));
       v.instances.forEach((x, n) => { if (x.eip) add('cl-eip', d, '彈性 IP', `${d.name} 的 ${x.name} 的彈性 IP ${x.eip} 被解除關聯`, (s) => { s.devices[d.id].vpc.instances[n].eip = ''; }); });
     }
+    // ── 路由協定、備援、VPN、IPv6、資料中心：faultsadv.js ──
+    advancedFaults(state, d, add, bump);
     if (d.wifi && (d.wifi.ssids || []).length) {
       d.wifi.ssids.forEach((x, n) => {
         if (!x.pass || x.sec === 'open') return;
@@ -127,26 +132,51 @@ export function injectFaults(state, objectives, { count = 2, seed = 1, maxTries 
   for (const k of kinds) shuffle(byKind.get(k));
   const cands = [];
   for (let round = 0; cands.length < [...byKind.values()].reduce((n, l) => n + l.length, 0); round++) for (const k of kinds) if (byKind.get(k)[round]) cands.push(byKind.get(k)[round]);
-  const chosen = [], usedDev = new Set(), usedKind = new Map();
-  let tries = 0;
-  for (const f of cands) {
-    if (chosen.length >= count || tries >= maxTries) break;
-    if (usedDev.has(f.dev)) continue;
-    tries++;
+  const chosen = [], usedDev = new Set(), usedKind = new Set();
+  // 改壞設定的人有存檔：原本就存好檔的設備，改壞之後一樣是存好檔的。不然「設定有存檔」這種目標會因為任何改動而失敗，
+  // 只要 write memory 就過關，真正的故障反而沒有人發現
+  const clean = new Map(), saved = (id) => { if (!clean.has(id)) { const d = state.devices[id]; clean.set(id, isCiscoOs(d) && d.startup != null && !iosDirty(state, d)); } return clean.get(id); };
+  const put = (s, f) => { f.apply(s); if (saved(f.dev)) saveStartup(s.devices[f.dev]); };
+  const failing = (s) => evaluate(s, objectives).map((x, n) => (x.pass ? -1 : n)).filter((n) => n >= 0);
+  // 這幾個故障放在一起試一次：要有目標失敗，而且全部改回來之後要全部通過。
+  // 有些目標看的是過程（OSPF 已經選過 DR、維護期間斷過線），玩家修對了也過不了關；也有兩個故障剛好互相抵銷的（位址和閘道改成同一個）
+  const works = (list) => {
     const t = cloneState(state);
-    f.apply(t);
+    for (const f of list) put(t, f);
     settle(t);
-    const res = evaluate(t, objectives);
-    const breaks = res.map((x, n) => (x.pass ? -1 : n)).filter((n) => n >= 0);
-    if (!breaks.length) continue;
+    const breaks = failing(t);
+    if (!breaks.length) return null;
+    for (const f of list) {
+      const d = t.devices[f.dev], was = state.devices[f.dev];
+      applySnap(d, snapshot(was));
+      if (was.startup != null) d.startup = was.startup;
+    }
+    settle(t);
+    return failing(t).length ? null : breaks;
+  };
+  // 第一輪每一種只挑一個（主機的位址、遮罩、閘道、DNS 算同一種），不夠才挑重複的：不會兩個故障都是遮罩打錯
+  const family = (f) => (/^h(ost|6)-/.test(f.kind) ? 'host' : f.kind), later = [];
+  let tries = 0;
+  const pick = (f, again) => {
+    if (usedDev.has(f.dev)) return;
+    if (!again && usedKind.has(family(f))) { later.push(f); return; }
+    tries++;
+    const breaks = works([f]);
+    if (!breaks || (chosen.length && !works([...chosen, f]))) return;
     chosen.push({ kind: f.kind, dev: f.dev, name: f.name, area: f.area, text: f.text, breaks, apply: f.apply });
     usedDev.add(f.dev);
-    usedKind.set(f.kind, (usedKind.get(f.kind) || 0) + 1);
-  }
-  for (const f of chosen) f.apply(state);
+    usedKind.add(family(f));
+  };
+  // 試了 maxTries 次就停（關卡很大的時候不要讓人等），但至少要找到一個
+  const enough = () => chosen.length >= count || (tries >= maxTries && chosen.length > 0);
+  for (const f of cands) { if (enough()) break; pick(f, false); }
+  for (const f of later) { if (enough()) break; pick(f, true); }
+  for (const f of chosen) saved(f.dev); // 先看完誰存過檔，再一起改
+  for (const f of chosen) put(state, f);
   return { faults: chosen.map(({ apply, ...x }) => x) };
 }
 
-/** 這一關能不能拿來做故障演練：參考解法要能讓目標全部通過，而且目標不能依賴「做過什麼操作」 */
-export const drillable = (lv) => !lv.noDrill && !lv.sandbox && typeof lv.solve === 'function' && lv.objectives.length >= 2
-  && !lv.objectives.some((o) => o.type === 'roam' || o.type === 'after' || o.type === 'ask');
+/** 演練用的目標：觀察題的答案、走動、等待都是「做過什麼操作」，不是網路通不通，拿掉 */
+export const drillGoals = (lv) => lv.objectives.filter((o) => !['roam', 'after', 'ask'].includes(o.type));
+/** 這一關能不能拿來做故障演練：參考解法要能讓目標全部通過，而且要有兩個以上看網路狀態的目標（重點是走動漫遊的關卡不算） */
+export const drillable = (lv) => !lv.noDrill && !lv.sandbox && typeof lv.solve === 'function' && !lv.objectives.some((o) => o.type === 'roam') && drillGoals(lv).length >= 2;

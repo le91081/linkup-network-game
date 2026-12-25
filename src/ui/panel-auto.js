@@ -11,6 +11,7 @@ import { inventory, tplVars, tplLatest, tplCommit, tplDeploy } from '../engine/d
 import { iosRun } from './cli.js';
 import { parseHcl, terraform, tfApplyConfirmed, tfStateJson } from '../engine/terraform.js';
 import { runPyFile, pyCheck } from '../engine/python.js';
+import { nxPyStore } from '../engine/nxshell.js';
 
 const YANG = 'application/yang-data+json';
 const CTYPES = [[YANG, YANG], ['application/yang-data+xml', 'application/yang-data+xml'], ['application/json', 'application/json'], ['', '（不指定）']];
@@ -461,10 +462,11 @@ const PY_CLS = { '': '', bad: 'bad', warn: 'warn', hint: 'hint' };
 
 export function pythonTab(ctx, body) {
   const { app, dev } = ctx;
-  const p = dev.py, files = Object.keys(p.files);
+  const nx = !dev.py; // Nexus：腳本在 bootflash，跑在交換器自己的 Python 上
+  const p = dev.py || nxPyStore(dev), files = Object.keys(p.files), cmdOf = (f) => (nx ? `python bootflash:${f}` : `python3 ${f}`), sh = nx ? '#' : '$';
   const ui = ((app.pyUi ||= {})[dev.id] ||= { file: p.main || files[0], out: null });
   if (!files.includes(ui.file)) ui.file = p.main || files[0];
-  body.append(h('p', { class: 'tip', text: '工作站上的 Python 3：「執行」等於在終端機輸入 python3 <檔名>。requests 的請求、netmiko 的 SSH 都真的走網路到設備；出錯時照 Python 的格式印出 Traceback，最後一行是例外的種類與訊息。' }));
+  body.append(h('p', { class: 'tip', text: nx ? '交換器自己的 Python：腳本在 bootflash 上，「執行」等於在 CLI 輸入 python bootflash:<檔名>。cli 模組的 cli() 拿到指令的文字輸出、clid() 拿到 JSON 字串；腳本用的是你登入的帳號的權限。' : '工作站上的 Python 3：「執行」等於在終端機輸入 python3 <檔名>。requests 的請求、netmiko 的 SSH 都真的走網路到設備；出錯時照 Python 的格式印出 Traceback，最後一行是例外的種類與訊息。' }));
   const area = h('textarea', { class: 'code ans-edit py-edit', rows: 18, spellcheck: 'false', wrap: 'off', value: p.files[ui.file] });
   // 行號：Traceback 說的是第幾行
   const gutter = h('pre', { class: 'py-gutter', 'aria-hidden': 'true' });
@@ -480,19 +482,19 @@ export function pythonTab(ctx, body) {
   const run = () => {
     save();
     const r = pythonRun(app, dev.id, ui.file);
-    ui.out = { cmd: `python3 ${ui.file}`, lines: r.lines, rc: r.rc };
+    ui.out = { cmd: cmdOf(ui.file), lines: r.lines, rc: r.rc };
     ui.scrollToOut = true;
     ctx.commit(false);
     app.renderPanel();
   };
   const orig = (p.orig || {})[ui.file];
   const restore = orig != null && orig !== p.files[ui.file] ? button('還原成原本的內容', { small: true, onclick: () => { p.files[ui.file] = orig; ctx.commit(false); app.renderPanel(); } }) : null;
-  const bar = h('div', { class: 'ans-bar' }, h('div', { class: 'api-curl mono', text: `$ python3 ${ui.file}` }), restore, button('執行', { ic: 'play', kind: 'primary', small: true, onclick: run }));
+  const bar = h('div', { class: 'ans-bar' }, h('div', { class: 'api-curl mono', text: `${sh} ${cmdOf(ui.file)}` }), restore, button('執行', { ic: 'play', kind: 'primary', small: true, onclick: run }));
   body.append(h('div', { class: 'card' }, files.length > 1 ? h('div', { class: 'seg' }, ...files.map(fileBtn)) : cardHead(ui.file), bar, h('div', { class: 'py-wrap' }, gutter, area), lint));
   doLint();
   if (ui.out) {
     const outCard = h('div', { class: 'card' }, cardHead('輸出', badge(ui.out.rc === 0 ? 'on' : 'off', `結束代碼 ${ui.out.rc}`)),
-      h('div', { class: 'term ans-out py-out' }, h('div', { class: 'term-out' }, h('div', { class: 'tl cmd', text: '$ ' + ui.out.cmd }), ...ui.out.lines.map((l) => h('div', { class: `tl ${PY_CLS[l.c] ?? ''}`, text: l.t || ' ' })))));
+      h('div', { class: 'term ans-out py-out' }, h('div', { class: 'term-out' }, h('div', { class: 'tl cmd', text: sh + ' ' + ui.out.cmd }), ...ui.out.lines.map((l) => h('div', { class: `tl ${PY_CLS[l.c] ?? ''}`, text: l.t || ' ' })))));
     body.append(outCard);
     if (ui.scrollToOut) { ui.scrollToOut = false; requestAnimationFrame(() => { body.scrollTop += outCard.getBoundingClientRect().top - body.getBoundingClientRect().top - 12; }); }
   }
@@ -502,11 +504,19 @@ export function pythonTab(ctx, body) {
       '流程：if / elif / else、for、while、break、continue、def、return、try / except / finally、with',
       '字串：f"{x}"、"{}".format(x)、"%s" % x、split() strip() replace() join() startswith() …',
       'json          dumps(obj, indent=2)、loads(text)',
+      ...(nx ? [
+        'cli           cli("show …") → 文字　clid("show …") → JSON 字串　clip("show …") → 直接印出來；連續的指令用「 ; 」接在同一個字串裡',
+        '              clid 有：show ip bgp summary、show interface status、show version、show clock、show hostname',
+        'syslog        syslog(3, "訊息")（寫進交換器的紀錄，0 – 7 是嚴重程度）',
+        'cisco.vrf     set_global_vrf("management")',
+        'sys           argv[1] …（python bootflash:x.py <參數>）、exit(1)',
+      ] : [
       'requests      get / post / put / patch / delete(url, auth=(帳號, 密碼), headers={…}, json=…, verify=False)',
       '              回應：.status_code .ok .text .json() .raise_for_status()',
       'urllib3       disable_warnings()        urllib.parse  quote(text, safe="")',
       'netmiko       ConnectHandler(device_type="cisco_ios", host=…, username=…, password=…)',
       '              .send_command("show …")  .send_config_set([...])  .save_config()  .disconnect()',
+      ]),
       're            search / match / findall / sub        sys.exit()   time.sleep()',
     ].join('\n') })));
 }

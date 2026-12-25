@@ -61,6 +61,8 @@ import { showNvePeers, showNveVni, showNveIr, showNveInterface, showVxlan, showI
 import { showEvpnSummary, showEvpnTable, showL2routeMac, showL2routeMacIp, showArpSuppression } from './cli-evpn.js';
 import { registerShow } from '../engine/automation.js';
 import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
+import { schedShow } from '../engine/nxsched.js';
+import { guestShow } from '../engine/nxshell.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
 import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs, aclCatalog } from '../engine/ios.js';
 import { ipMtu, ip6Mtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
@@ -1252,6 +1254,14 @@ const SHOW = {
   'show hardware profile dlb': (st, d) => showDlb(st, d),
   'show system config reload-pending': (st, d) => showReloadPending(st, d),
   'show system mode': (st, d) => showSystemMode(st, d),
+  'show hostname': (st, d) => (isNexus(d) ? [host(d) + ' '] : ["% Invalid input detected at '^' marker."]),
+  // NX-OS 的排程與 guest shell
+  'show scheduler config': (st, d) => schedShow(st, d, 'config'),
+  'show scheduler job': (st, d) => schedShow(st, d, 'job'),
+  'show scheduler schedule': (st, d) => schedShow(st, d, 'schedule'),
+  'show scheduler logfile': (st, d) => schedShow(st, d, 'logfile'),
+  'show guestshell detail': (st, d) => guestShow(d, 'detail'),
+  'show virtual-service list': (st, d) => guestShow(d, 'list'),
   'show nve peers': (st, d) => showNvePeers(st, d),
   // SD-Access 的 LISP
   'show lisp session': (st, d) => lispShow(st, d, 'session'),
@@ -2953,6 +2963,16 @@ function showOrPing(app, devId, line, print) {
     // show bgp l2vpn evpn vni-id <VNI>：只看某一個 VNI
     const ev = line.trim().match(RX_EVPN_VNI);
     if (ev) { showEvpnTable(st, d, +ev[1]).forEach(hint); return true; }
+    // show scheduler job | schedule name <名稱>、show file bootflash:<檔名>
+    const sj = line.trim().match(/^sh(?:o(?:w)?)?\s+sched(?:u(?:l(?:e(?:r)?)?)?)?\s+(job|schedule)\s+name\s+(\S+)$/i);
+    if (sj) { schedShow(st, d, sj[1].toLowerCase(), sj[2]).forEach(hint); return true; }
+    const sf = isNexus(d) && line.trim().match(/^sh(?:o(?:w)?)?\s+file\s+(?:bootflash:)?\/*(\S+)$/i);
+    if (sf) {
+      ensureFlash(d);
+      const f = d.flash.files[sf[1]];
+      if (!f) print('No such file or directory', 'warn'); else if (!f.lines) print(`（${sf[1]} 不是文字檔）`, 'hint'); else f.lines.forEach((l) => print(l, 'dim'));
+      return true;
+    }
     const sc = line.trim().match(RX_SNAP_COMPARE);
     if (sc) { showSnapCompare(st, d, sc[1], sc[2], !!sc[3]).forEach(hint); return true; }
   }
@@ -3383,6 +3403,13 @@ export function iosRun(app, devId, sess, line, print) {
   const booting = (app.state.rt.booting || {})[devId], rom = (app.state.rt.rommon || {})[devId];
   if (booting > 0 && !rom) { print(`% 設備還在開機中，還要 ${Math.ceil(booting)} 秒才能下指令`, 'warn'); return {}; }
   const before = app.state.devices[devId].name;
+  // NX-OS 的 Bash、guest shell 裡面：整行都是給 Linux 的（? 和 | 也是）
+  if (sess.sh && !sess.pending) {
+    if (low === 'clear') return { clear: true };
+    const r = sess.exec(text);
+    r.out.forEach((l) => print(l, 'dim'));
+    return { changed: !!r.changed, wait: r.wait || 0 };
+  }
   if (text.length > 1 && text.endsWith('?')) {
     // 指令打到一半加上 ?：列出接下來可以輸入的字
     const r = sess.complete(text.slice(0, -1), CMDS);

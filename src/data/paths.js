@@ -18,7 +18,7 @@ export const PATHS = [
     steps: [
       { t: '兩台電腦怎麼對話', d: 'IP 位址、子網路遮罩、ARP、Hub 與交換器的差別', ids: ['l01', 'l02', 'l174', 'l175'] },
       { t: '連上網際網路', d: 'DHCP、預設閘道、NAT、DNS；封包經過路由器時發生了什麼事', ids: ['l03', 'l04', 'l173', 'l177'] },
-      { t: '資料怎麼送到對的程式', d: 'TCP 的三向交握、埠號、TCP 與 UDP', ids: ['l176', 'l05', 'l69'] },
+      { t: '資料怎麼送到對的程式', d: 'TCP 的三向交握、埠號、TCP 與 UDP', ids: ['l176', 'l05'] },
       { t: '辦公室的網路', d: 'VLAN、Trunk、跨 VLAN 路由、子網路切割', ids: ['l06', 'l07', 'l08', 'l28'] },
       { t: '無線與安全的第一步', d: 'Wi-Fi 的加密、防火牆政策與 DMZ、靜態路由', ids: ['l13', 'l09', 'l10'] },
       { t: '自己找問題', d: '從症狀一路查到原因：位址、VLAN、路由、NAT、ACL、DNS', ids: ['l36', 'l37', 'l38'] },
@@ -82,6 +82,7 @@ export const PATHS = [
     steps: [
       { t: '機房的實體', d: '光纖、收發器、breakout、雙電源、UPS', ids: ['l11', 'l30', 'l115', 'l128', 'l125', 'l157'] },
       { t: '架構與備援', d: 'Spine-Leaf、vPC、堆疊、Jumbo Frame、負載平衡、Fibre Channel', ids: ['l12', 'l155', 'l153', 'l75', 'l152', 'l222'] },
+      { t: '儲存交換器與 UCS 的維運', d: 'MDS 不中斷的升級、port security 與 fabric binding、UCS 的角色與 AD 群組、NX-OS 的排程與設備上的 Python', ids: ['l233', 'l234', 'l235', 'l232'] },
       { t: '大型機房與 GPU 叢集', d: '用 eBGP 當 underlay 的 Clos 架構、每一條上行都要用到、超額訂閱與加上行、維護一台 Spine 之前先把流量引走、用 VXLAN 讓兩個機櫃在同一個網段、BGP EVPN 與每台 Leaf 都是閘道；GPU 叢集的四張網路、rail 的接法、RDMA 需要的無損乙太網路（PFC 與 ECN）、大象流遇上 ECMP 的雜湊，寫 checkpoint 的儲存網路，以及兩個團隊共用一個叢集時怎麼用 VRF 隔開', ids: ['l191', 'l196', 'l199', 'l202', 'l203', 'l221', 'l201', 'l192', 'l193', 'l194', 'l195', 'l198', 'l197', 'l220', 'l200', 'l204'] },
       { t: '虛擬化', d: 'vSwitch、NIC teaming、vMotion、VRF、容器', ids: ['l70', 'l151', 'l160', 'l158', 'l72', 'l73'] },
       { t: '公有雲', d: 'VPC、子網路、安全群組、負載平衡、Transit Gateway、Terraform', ids: ['l60', 'l61', 'l109', 'l110', 'l112'] },
@@ -106,7 +107,7 @@ export const PATHS = [
       { t: '日常維運', d: '備份與還原、韌體升級、SSH、Console', ids: ['l40', 'l41', 'l42', 'l126', 'l143'] },
       { t: '看得見才管得了', d: 'SNMP、NetFlow、NTP 與 Syslog、CDP / LLDP 畫拓撲', ids: ['l43', 'l97', 'l99', 'l103'] },
       { t: '權限與稽核', d: 'AAA、設定封存、帶外管理', ids: ['l116', 'l65', 'l142'] },
-      { t: '自動化', d: 'RESTCONF、NETCONF、Ansible、控制器範本、Git、用範本一次上線一整排機櫃', ids: ['l58', 'l111', 'l59', 'l62', 'l113', 'l114', 'l201'] },
+      { t: '自動化', d: 'RESTCONF、NETCONF、Ansible、控制器範本、Git、用範本一次上線一整排機櫃、交換器自己的排程與 Python', ids: ['l58', 'l111', 'l59', 'l62', 'l113', 'l114', 'l201', 'l232'] },
     ],
   },
   {
@@ -121,7 +122,7 @@ export const PATHS = [
       { t: 'VRF 與 MPLS L3VPN', d: 'VRF-Lite、路由洩漏、LDP、VPNv4、route-target、PE-CE、共用服務', ids: ['l72', 'l82', 'l171', 'l134', 'l182'] },
       { t: '園區的高可用', d: 'MST、STP 的防護、FHRP 與追蹤、GLBP 的權重、EtherChannel、多播、防火牆叢集', ids: ['l138', 'l139', 'l64', 'l96', 'l218', 'l183', 'l145', 'l219'] },
       { t: '看得見、守得住、自己會處理', d: 'SPAN 與 RSPAN 的側錄、CoPP 保護設備自己的 CPU、EEM 在事件發生時自動下指令、MACsec 與 TrustSec', ids: ['l188', 'l189', 'l190', 'l217'] },
-      { t: '多張工單的總驗收', d: '先讀圖、由下往上查，修好一個地方再回頭確認沒有弄壞別的', ids: ['l184', 'l187'] },
+      { t: '多張工單的總驗收', d: '先讀圖、由下往上查，修好一個地方再回頭確認沒有弄壞別的', ids: ['l184', 'l187', 'l236', 'l237', 'l238'] },
     ],
   },
 ];

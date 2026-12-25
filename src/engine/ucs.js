@@ -20,7 +20,7 @@
 //     上行埠（全部的 VLAN、protected：上行之間不轉送，就是 end-host mode）；FI 的 FC 埠是 NPV 的 NP 上行，刀鋒的 vHBA 是它底下的虛擬登入（fc.js）；
 //     刀鋒的網卡 MAC、vHBA 的 WWPN 用集區分到的位址
 //   ucsBoot（FC 算好之後）：SAN 開機的路徑在不在：在的話作業系統起來（網卡套上 os 的位址），不在就停在「找不到開機裝置」
-// 韌體升級（Auto Install）、備份、維護政策在 engine/ucsfw.js。
+// 韌體升級（Auto Install）、備份、維護政策在 engine/ucsfw.js；帳號、角色、LDAP 在 engine/ucsaaa.js。
 // 沒有做的：IOM 與機箱（刀鋒直接接 FI 的伺服器埠）、上行的 port-channel、server pool、UCSM 的 CLI；Intersight 在 engine/imm.js。
 import { parseIp } from './ip.js';
 

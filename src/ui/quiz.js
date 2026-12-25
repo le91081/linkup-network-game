@@ -1,10 +1,11 @@
 // 測驗模式（觀念題、子網路速算）與證照地圖
-import { h, icon, button } from './dom.js';
+import { h, icon, button, fill } from './dom.js';
 import { modal, closeModal, levelNo } from './hud.js';
 import { TOPICS, QUESTIONS, LEVEL_TOPIC } from '../data/quiz.js';
 import { CERTS } from '../data/certs.js';
 import { LEVELS } from '../levels/catalog.js';
 import { fmtIp, fmtMask, netOf, bcastOf } from '../engine/ip.js';
+import { answered, answerText, chosen, isMulti, isRight, LETTERS, needText, shuffled, toggle } from './answer.js';
 import { noteAnswer, dueItems, reviewStats, fmtWait, INTERVAL_DAYS } from './review.js';
 
 const rnd = (n) => Math.floor(Math.random() * n);
@@ -76,28 +77,40 @@ function runQuiz(app, { title, key, total, next }) {
       h('div', { class: 'd-actions' }, button('關閉', { kind: 'ghost', onclick: closeModal }), button('回到測驗選單', { ic: 'book', kind: 'primary', onclick: () => openQuiz(app) })));
   };
   const ask = () => {
-    const item = next(n);
-    if (!item) return finish();
+    const src = next(n);
+    if (!src) return finish();
+    const item = shuffled(src); // 選項的順序每次都不一樣：記的是答案，不是位置
     n++;
-    const opts = item.a.map((t, i) => h('button', { type: 'button', class: 'qopt', onclick: () => pick(i) }, h('span', { class: 'ql', text: 'ABCD'[i] }), h('span', { text: t })));
+    let ans = null;
+    const opts = item.a.map((t, i) => h('button', { type: 'button', class: 'qopt', onclick: () => choose(i) }, h('span', { class: 'ql', text: LETTERS[i] }), h('span', { text: t })));
+    // 複選題：選滿了才能對答案
+    const submit = isMulti(item) && button('對答案', { ic: 'check', kind: 'primary', onclick: () => check() });
+    if (submit) submit.disabled = true;
     const after = h('div', { class: 'qafter' });
-    function pick(i) {
+    function choose(i) {
       if (after.childNodes.length) return;
-      const ok = i === item.c;
+      ans = toggle(item, ans, i);
+      if (!submit) { check(); return; }
+      opts.forEach((b, k) => { b.classList.toggle('picked', chosen(ans).includes(k)); b.setAttribute('aria-pressed', String(chosen(ans).includes(k))); });
+      submit.disabled = !answered(item, ans);
+    }
+    function check() {
+      const ok = isRight(item, ans);
+      if (submit) submit.parentNode.remove();
       if (ok) score++;
-      const sched = noteAnswer(app, item, ok);
+      const sched = noteAnswer(app, src, ok);
       updateReviewBadge(app);
-      opts.forEach((b, k) => { b.disabled = true; if (k === item.c) b.classList.add('right'); else if (k === i) b.classList.add('wrong'); });
+      opts.forEach((b, k) => { b.disabled = true; b.classList.remove('picked'); if (chosen(item.c).includes(k)) b.classList.add('right'); else if (chosen(ans).includes(k)) b.classList.add('wrong'); });
       after.append(
-        h('div', { class: 'qexp ' + (ok ? 'ok' : 'bad') }, h('b', { text: ok ? '答對了！' : '答錯了' }), h('p', { text: item.e }), item.r && h('span', { class: 'chip cert', text: item.r }),
+        h('div', { class: 'qexp ' + (ok ? 'ok' : 'bad') }, h('b', { text: ok ? '答對了！' : '答錯了' }), !ok && submit && h('p', { text: `要全部選對才算對。正確答案：${answerText(item, item.c)}` }), h('p', { text: item.e }), item.r && h('span', { class: 'chip cert', text: item.r }),
           h('p', { class: 'qsched', text: !ok ? '已放進錯題本：之後會再考你一次。' : sched ? `錯題本：答對了，${INTERVAL_DAYS[sched.box - 1] || 1} 天後再複習一次（第 ${sched.box} 盒）。` : key === 'review' ? '錯題本：連續答對，這一題畢業了。' : '' })),
         h('div', { class: 'd-actions' },
           !total && button('結束練習', { kind: 'ghost', onclick: finish }),
           button(total && n >= total ? '看結果' : '下一題', { ic: 'chevron', kind: 'primary', onclick: () => (total && n >= total ? finish() : ask()) })));
     }
-    dlg.replaceChildren(
+    fill(dlg,
       h('div', { class: 'qhead' }, h('b', { text: title }), h('span', { class: 'muted', text: total ? `第 ${n} / ${total} 題` : `第 ${n} 題 · 答對 ${score}` })),
-      h('h2', { class: 'qq', text: item.q }), h('div', { class: 'qopts' }, opts), after);
+      h('h2', { class: 'qq' }, item.q, submit && h('span', { class: 'chip qmulti', text: needText(item) })), h('div', { class: 'qopts' }, opts), submit && h('div', { class: 'd-actions' }, submit), after);
   };
   ask();
 }

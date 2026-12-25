@@ -78,6 +78,7 @@
 | 67 | 第 66 階段查到的 26 項，做了 16 項（沒有新關卡，每一項都有單元測試）：vsftpd 的 P@SW 與 EPRT；Postfix 一行太長；curl -v 的 NewSessionTicket 與 HTTP/2；en.wikipedia.org；IOS XE 的 show ip arp、NX-OS 的 show version；dig、nslookup、host 照線路上的回答印（反查、`.local` 與不遞迴的警告、推出來的區域、NODATA、ad）；Wi-Fi 的 `nmcli connection up` 等到真的有結果、journal 的 NetworkManager 欄位、只剩數字的主機名稱。拿掉關卡用不到的 10 項 | — | 做第 66 階段時查到和真的不一樣的地方；使用者決定照建議做，之後只留會影響關卡或常用指令的 |
 | 68 | 第 67 階段查到的 5 項（沒有新關卡，每一項都有單元測試）：nslookup / host 指定要問的伺服器；沒有開轉送的 DNS 對別的名稱回 REFUSED；dig 的輸出選項（`+noall +answer` 這些）與一次查好幾個名稱；NX-OS 的 show ip arp（Flags、context、`vrf all`）；同一關裡重複的主機名稱改用設備的代號 | — | 做第 67 階段時查到和真的不一樣、會影響關卡或常用指令的地方；使用者決定照建議做 |
 | 69 | 第 68 階段查到的 2 項（沒有新關卡，每一項都有單元測試）：IOS / IOS XE 的 show ip arp 沒寫 vrf 只列全域路由表、可以指定 vrf 與位址；dig 的 `+tcp`、`+norecurse`、`+trace`，網際網路上多了根、TLD 與各網域的權威伺服器 | — | 做第 68 階段時查到和真的不一樣、會影響關卡或常用指令的地方；使用者決定兩項都做 |
+| 70 | 再檢查一次之後的建議：關卡選單搜尋內文；故障演練多 28 種故障、多 32 關可以練；複選題與 56 題新題目；NX-OS 的排程與設備上的 Python、MDS 的升級與安全、UCS 的帳號與角色；第 20 章三關總驗收 | 4-15、4-16、4-17、20-3、20-4、20-5、21-11 | 你要再檢查一次並提建議，決定指令留到最後、先做其他的 |
 
 ## 文件整理（2026-12-18）
 
@@ -370,3 +371,18 @@
 - (v8) VTP 版本 3 切到 transparent 之後，running-config 還印 `vtp pruning`，貼回去會被拒絕：不再印
 - (v9) 介面分頁的子介面改成照編號排（以前照 VLAN，還沒設 VLAN 的會讓順序亂掉）
 - 測試：單元測試新的一段（11 項），瀏覽器端測試在 e2e/ui-stage71.spec.mjs 多一項。完整的測試：單元測試 4723 項、瀏覽器端測試 1075 項全部通過
+
+## 第 70 階段：再檢查一次之後的建議（2026-12-25）
+
+再檢查一次之後提的建議，照你的意思先做指令以外的五類，常用的指令留在 PLAN。多了 7 關（231 → 238）：
+
+- (a1) 關卡選單的搜尋看得到內文：說明、學習卡、目標裡提到的也找得到，標題與標籤符合的排前面，卡片標出「內文：」。(a2) 要改 ACL 的 6-9 從「新手入門」路線拿掉，留在「網路安全」
+- (b1)–(b3) 故障演練多了 28 種故障（engine/faultsadv.js）：OSPF、EIGRP、BGP、HSRP / VRRP、Native VLAN、EtherChannel、Port Security、VPN、IPv6、MPLS、VXLAN 與 EVPN、fabric 的 MTU 與 PFC。(b4) 有觀察題的關卡拿觀察題以外的目標來演練，可以練的從 187 關變成 219 關
+- (c1) 複選題：模擬考、測驗、過關小考、錯題本都能出「選兩項 / 選三項」，全部選對才算對；選項的順序每次打亂（以前正確答案有八成五是第二個選項，「測驗」又不打亂）。(c2) 題庫 297 → 353 題（data/quiz2.js），補 CCNA 的 IP 連線與 Network+ 的安全、故障排除
+- (d1) 21-11 每天凌晨兩點的備份：NX-OS 的 scheduler（engine/nxsched.js）、Bash 與 guest shell（nxshell.js）、設備上的 Python 與結構化輸出（python.js、nxjson.js）
+- (d2) 4-15 儲存交換器也要升級：MDS 的 install all、升級路徑、不相容的功能（mdsfw.js）
+- (d3) 4-16 誰可以接上儲存網路：port security、fabric binding、使用者與角色（fcsec.js）；4-17 不要再共用 admin：UCS Manager 的帳號、角色、locale 與 LDAP（ucsaaa.js、ui/panel-ucsaaa.js）。DCCOR 的 38 條全部有對應的關卡了
+- (e1) 第 20 章的三關總驗收：20-3 園區網路、20-4 資安、20-5 資料中心，各六張互相獨立的工單 —— 每一張單獨修好只有它自己過，少修一張只有它不過
+- 做的時候發現的三個遊戲自己的錯，直接修好：(e2) DHCP relay 的回覆沒有檢查 DHCP snooping，上行沒有 trust 照樣拿得到 IP；(e3) UCS Manager 裡從本機磁碟開機的刀鋒寫成「從 SAN 開機（0 條路徑）」；(e4) MDS 登入時打的密碼直接顯示在輸入框
+- 知識庫多四則（設備上的自動化、MDS 的升級、儲存網路的安全、UCS 的帳號與角色），證照對照表與學習路線登記了新的關卡
+- 測試：單元測試新的兩段（26 項）；瀏覽器端測試多一個檔（e2e/ui-stage72.spec.mjs，8 項）。完整的測試：單元測試 4759 項、瀏覽器端測試 1105 項全部通過

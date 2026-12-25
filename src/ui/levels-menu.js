@@ -1,6 +1,6 @@
 // 關卡選單：左邊是章節（或學習路線）的導覽與進度，右邊是關卡卡片；上方可以搜尋、只看還沒完成的
 import { h, icon, button, fill } from './dom.js';
-import { LEVELS, CHAPTERS } from '../levels/catalog.js';
+import { LEVELS, CHAPTERS, allLoaded, isLoaded } from '../levels/catalog.js';
 import { PATHS, pathIds } from '../data/paths.js';
 import { parOf } from './score.js';
 import { openDrillPicker } from './drill.js';
@@ -10,6 +10,23 @@ import { startTutorial } from './tutorial.js';
 
 const gradeOf = (score) => (score >= 950 ? 'S' : score >= 850 ? 'A' : score >= 700 ? 'B' : 'C');
 const byId = (id) => LEVELS.find((l) => l.id === id);
+/**
+ * 關鍵字是不是只在內文（說明、已知資訊、學習卡、目標）裡提到：回傳那幾個字；有一個字找不到、或關卡的內容還沒載入就是空字串。
+ * 英文從字首比對（ap 不會找到 map），中文直接比對；「4-14」這種關卡編號不看內文
+ */
+const bodyOf = new WeakMap();
+function bodyHits(lv, head, words) {
+  if (!isLoaded(lv)) return '';
+  if (!bodyOf.has(lv)) bodyOf.set(lv, [lv.brief, ...(lv.given || []).flat(), ...(lv.learn || []).flatMap((l) => [l.t, l.d]), ...lv.objectives.map((o) => o.label)].join(' ').replace(/<[^>]+>/g, '').toLowerCase());
+  const text = bodyOf.get(lv), found = [];
+  const has = (w) => { for (let i = text.indexOf(w); i >= 0; i = text.indexOf(w, i + 1)) if (!/^[a-z0-9]/.test(w) || !/[a-z0-9]/.test(text[i - 1] || '')) return true; return false; };
+  for (const w of words) {
+    if (head.includes(w)) continue;
+    if (w.length < 2 || /^\d+-\d*$/.test(w) || !has(w)) return '';
+    found.push(w);
+  }
+  return found.join(' ');
+}
 /** 路線裡真的存在的關卡（依順序、不重複） */
 const pathLevels = (p) => pathIds(p).map(byId).filter(Boolean);
 
@@ -30,7 +47,7 @@ export function openLevelMenu(app, ctx) {
   const done = app.store.done;
   // 上一次看的是章節還是路線、有沒有只看未完成：下次打開時照舊
   const ui = (app.menuUi ||= { view: 'chapters', path: null, filter: 'all' });
-  let query = '';
+  let query = '', waited = false;
 
   const enter = (lv) => {
     closeModal();
@@ -40,7 +57,7 @@ export function openLevelMenu(app, ctx) {
     return undefined;
   };
 
-  const card = (lv, ord, words) => {
+  const card = (lv, ord, words, inBody) => {
     const d = done[lv.id];
     // 搜尋時把符合關鍵字的標籤排到前面（卡片只放得下三個）
     const hit = (t) => words && words.some((w) => t.toLowerCase().includes(w));
@@ -50,7 +67,7 @@ export function openLevelMenu(app, ctx) {
         h('span', { class: 'no' }, ord, levelNo(lv) + (d ? '  ✓' : '') + (d && d.best ? `  ${gradeOf(d.best)}` : '')),
         h('span', { class: 'stars' }, [1, 2, 3].map((s) => { const i = icon('star', 13); if (d && d.stars >= s) i.classList.add('on'); return i; }))),
       h('b', { text: lv.title }), h('p', { text: lv.subtitle }),
-      h('div', { class: 'chips' }, h('span', { class: 'lv-tags' }, tags.slice(0, 3).map((t) => h('span', { class: 'chip' + (hit(t) ? ' hit' : ''), text: t }))),
+      h('div', { class: 'chips' }, h('span', { class: 'lv-tags' }, inBody && h('span', { class: 'chip hit', text: `內文：${inBody}` }), tags.slice(0, inBody ? 2 : 3).map((t) => h('span', { class: 'chip' + (hit(t) ? ' hit' : ''), text: t }))),
         h('span', { class: 'lv-min', title: '依任務目標的數量估計的標準時間', text: `約 ${Math.round(parOf(lv) / 60)} 分` })));
   };
   const keep = (lv) => ui.filter === 'all' || (ui.filter === 'done') === !!done[lv.id];
@@ -140,15 +157,24 @@ export function openLevelMenu(app, ctx) {
   }
   main.addEventListener('scroll', spy, { passive: true });
 
-  function drawMain() {
+  function drawMain(keepPos) {
+    const top = keepPos ? main.scrollTop : 0;
     main.scrollTop = 0;
     filterSeg.style.visibility = ui.view === 'paths' && !query ? 'hidden' : '';
     // 搜尋：不分章節，直接列出符合的關卡
     if (query) {
       const words = query.split(/\s+/);
-      const hit = LEVELS.filter((lv) => { const t = `${levelNo(lv)} ${lv.title} ${lv.subtitle} ${lv.tags.join(' ')}`.toLowerCase(); return words.every((w) => t.includes(w)); }).filter(keep);
-      fill(main, h('div', { class: 'lvp-note', text: hit.length ? `找到 ${hit.length} 關` : '沒有符合的關卡。試試別的關鍵字（例如 VLAN、NAT、OSPF、Wi-Fi、憑證），或把「未完成 / 已完成」改回「全部」。' }),
-        h('div', { class: 'lv-grid' }, hit.map((lv) => card(lv, null, words))));
+      // 標題、副標題、標籤符合的在前面；只有內文提到的另外列在後面，卡片上標出是哪個字
+      const list = LEVELS.filter(keep), head = (lv) => `${levelNo(lv)} ${lv.title} ${lv.subtitle} ${lv.tags.join(' ')}`.toLowerCase();
+      const hit = list.filter((lv) => { const t = head(lv); return words.every((w) => t.includes(w)); });
+      const body = list.filter((lv) => !hit.includes(lv)).map((lv) => [lv, bodyHits(lv, head(lv), words)]).filter(([, w]) => w);
+      // 其他章節還在背景載入：先列出現在找得到的，載入完再重列一次
+      const wait = !allLoaded() && !waited;
+      if (wait) app.ready.then(() => { waited = true; if (query && main.isConnected) drawMain(true); });
+      fill(main, h('div', { class: 'lvp-note', text: hit.length || body.length || wait ? `找到 ${hit.length + body.length} 關${wait ? '（其他關卡的內文還在載入…）' : ''}` : '沒有符合的關卡。試試別的關鍵字（例如 VLAN、NAT、OSPF、Wi-Fi、憑證），或把「未完成 / 已完成」改回「全部」。' }),
+        hit.length ? h('div', { class: 'lv-grid' }, hit.map((lv) => card(lv, null, words))) : null,
+        body.length ? h('section', { class: 'chapter' }, h('h2', null, '內文提到的', h('small', { text: '標題與標籤裡沒有，說明、學習卡或目標提到的關卡' })), h('div', { class: 'lv-grid' }, body.map(([lv, w]) => card(lv, null, words, w)))) : null);
+      main.scrollTop = top;
       spy();
       return;
     }

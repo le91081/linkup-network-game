@@ -54,8 +54,10 @@ test('模擬考：作答每一題、交卷、看成績與各領域分析', async
   await dlg.locator('button', { hasText: '開始作答' }).click();
   await expect(dlg.locator('.exam-clock')).toHaveText(/\d+:\d\d/);
   for (let k = 0; k < 200; k++) {
-    await dlg.locator('.qopt').nth(k % 4 === 3 ? 1 : 0).click();
-    await expect(dlg.locator('.qopt.picked')).toHaveCount(1);
+    // 複選題（標著「選兩項」「選三項」）：選滿了就不能再加
+    const multi = await dlg.locator('.qmulti').count() ? { 選兩項: 2, 選三項: 3 }[await dlg.locator('.qmulti').innerText()] : 0;
+    if (multi) for (let i = 0; i <= multi; i++) await dlg.locator('.qopt').nth(i).click(); else await dlg.locator('.qopt').nth(k % 4 === 3 ? 1 : 0).click();
+    await expect(dlg.locator('.qopt.picked')).toHaveCount(multi || 1);
     expect(await scan(page, '#modal-root', `第 ${k + 1} 題`)).toEqual([]);
     const next = dlg.locator('.d-actions button', { hasText: '下一題' });
     if (await next.count()) { await next.click(); continue; }

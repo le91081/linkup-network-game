@@ -2,6 +2,7 @@
 import { h, escLine, button, toast } from './dom.js';
 import { note, cardHead, badge, kv, del } from './form.js';
 import { mdsSession, fcPorts, pwwnOf, hbaWhy, isArray } from '../engine/fc.js';
+import { ensureMfw, mdsBusy } from '../engine/mdsfw.js';
 
 /** MDS 的 CLI（NX-OS） */
 export function buildMdsCli(ctx, body) {
@@ -14,17 +15,22 @@ export function buildMdsCli(ctx, body) {
   const out = h('div', { class: 'term-out' });
   const input = h('input', { class: 'term-input', spellcheck: 'false', autocomplete: 'off', placeholder: 'show flogi database' });
   const promptEl = h('span', { class: 'prompt', text: sess.prompt() + ' ' });
-  const draw = () => { out.replaceChildren(...logs.map((l) => h('div', { class: 'tl ' + (l.c || ''), text: l.t || ' ' }))); out.scrollTop = out.scrollHeight; promptEl.textContent = sess.prompt() + ' '; };
+  const draw = () => { out.replaceChildren(...logs.map((l) => h('div', { class: 'tl ' + (l.c || ''), text: l.t || ' ' }))); out.scrollTop = out.scrollHeight; promptEl.textContent = sess.prompt() + ' '; input.type = sess.pending && sess.pending.secret ? 'password' : 'text'; };
   input.addEventListener('keydown', (e) => {
     if (escLine(e, input)) return;
     if (e.key === 'Enter') {
       const line = input.value.trim(); input.value = '';
-      if (!line) return;
-      hist.push(line); hi = hist.length;
-      logs.push({ t: sess.prompt() + ' ' + line, c: 'cmd' });
+      if (!line && !sess.pending) return; // y / n 的問題可以直接按 Enter（預設是 n）
+      if (line) hist.push(line);
+      hi = hist.length;
+      const secret = sess.pending && sess.pending.secret; // 密碼不會顯示在畫面上
+      if (secret) hist.pop();
+      hi = hist.length;
+      logs.push({ t: sess.prompt() + ' ' + (secret ? '' : line), c: 'cmd' });
       const r = sess.exec(line);
-      for (const t of r.out) logs.push({ t, c: /^\s*↳/.test(t) ? 'hint' : /^%/.test(t) ? 'bad' : '' });
+      for (const t of r.out) logs.push({ t, c: /^\s*↳/.test(t) ? 'hint' : /^(%|Activation rejected|Login incorrect)/.test(t) ? 'bad' : '' });
       if (r.changed) ctx.commit(false);
+      if (r.wait > 0) app.tick(Math.ceil(r.wait)); // install all 要花時間：模擬時間跟著往前走
       draw();
     } else if (e.key === 'ArrowUp' && hi > 0) { hi--; input.value = hist[hi] || ''; e.preventDefault(); }
     else if (e.key === 'ArrowDown') { hi = Math.min(hist.length, hi + 1); input.value = hist[hi] || ''; e.preventDefault(); }
@@ -40,6 +46,9 @@ export function fcSwTab(ctx, body) {
   body.append(h('div', { class: 'card fc-card' }, cardHead('模式', badge(dev.fc.npv ? 'warn' : 'on', dev.fc.npv ? 'NPV（邊緣）' : 'Fabric 交換器')),
     kv('feature npiv', dev.fc.npiv ? '啟用（一個 F 埠可以收好幾筆登入）' : '沒有啟用'),
     kv('VSAN', Object.entries(dev.fc.vsans).map(([v, n]) => `${v}（${n}）`).join('、'))));
+  const F = ensureMfw(dev), busy = mdsBusy(state, dev);
+  body.append(h('div', { class: 'card' }, cardHead('軟體', badge(F.job || busy ? 'warn' : 'on', F.job || busy ? '升級中' : F.ver)), kv('NX-OS', F.ver), kv('bootflash 上的版本', [...new Set(Object.values(F.files).map((f) => f.ver))].join('、')),
+    ...(F.job ? [note('warn', `${F.job.from} → ${F.job.to}（${F.job.disr ? 'disruptive：整台重新開機' : 'non-disruptive：控制平面重新啟動，資料照樣轉送'}）`)] : [])));
   const ports = fcPorts(dev).filter((p) => state.rt.links[dev.id + ':' + p.id] || !dev.fc.ports[p.id].shut);
   body.append(h('div', { class: 'card' }, cardHead('有接線或開著的埠'),
     ...(ports.length ? ports.map((p) => { const c = dev.fc.ports[p.id], s = P[p.id] || {}; return note(s.up ? 'ok' : 'warn', `${p.id} · VSAN ${c.vsan} · ${s.up ? `${s.role} 埠` : s.why || '沒有起來'}`); }) : [note('muted', '所有的埠都是 shutdown（MDS 出廠的預設）。')])));
