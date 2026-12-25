@@ -72,7 +72,7 @@ export const LEVELS121 = [
       { t: 'LISP：控制平面', d: 'Edge 用 device-tracking 學到端點（ARP、DHCP），只要位址在 dynamic-eid 的範圍裡，就用 Map-Register 向 map-server 註冊 /32（TCP 4342 的 session）。註冊要帶 etr map-server 的 key，和 CP 的 site 的 authentication-key 不一樣就被拒絕（Authentication failure）。要送資料時，edge 向 map-resolver 查（Map-Request），拿到 RLOC（對方 edge 的 Loopback0）放進 map-cache；查不到的回 Negative Map-Reply。' },
       { t: 'VXLAN：資料平面', d: '封包用 VXLAN（UDP 4789）包起來，外層是兩台 edge 的 RLOC，VNI 就是 instance-id（4099）。VXLAN 標頭（Group Policy Option）裡還帶著來源的 SGT，到了出口的 edge 才檢查政策。外層多 50 bytes，所以 underlay 的 MTU 要開大（system mtu 9100）。' },
       { t: 'Anycast gateway 與 Host Onboarding', d: '每台 edge 上都有一樣的 VLAN 介面：同一個 IP、同一個 MAC（0000.0c9f.f341），端點搬到哪一台 edge 都不用改閘道。Host Onboarding 是把 edge 的埠指定給某個 IP pool（VLAN），沒有指定的埠留在 VLAN 1，接上去什麼都沒有。' },
-      { t: 'Group-Based Access Control', d: 'VN 是大的隔離（不同 VRF，完全不通）；同一個 VN 裡再用群組（SGT）做微分段。政策是有方向的矩陣：來源群組 → 目的群組，Deny 或 Permit，沒寫的格子照預設（這裡是 Permit）。政策在出口的 edge 執行（show cts role-based permissions），所以同一台 edge 底下的兩台電腦也擋得住。' },
+      { t: 'Group-Based Access Control', d: 'VN 是大的隔離（不同 VRF，完全不通）；同一個 VN 裡再用群組（SGT）做微分段。政策是有方向的矩陣：來源群組 → 目的群組，Deny 或 Permit，沒寫的格子照預設（這裡是 Permit）。政策在出口的 edge 執行（show cts role-based permissions），所以同一台 edge 底下的兩台電腦也擋得住。SGACL 沒有連線的狀態：Contractors → Employees 設成 Deny 之後，員工主動連外包的電腦也不會通 —— 去程放行了，外包回覆的封包又被這一格擋下。要讓員工連得到外包，得改用防火牆，或在 contract 裡只擋外包該擋的目的埠。' },
     ],
     setup() {
       const s = makeState([
@@ -170,7 +170,7 @@ export const LEVELS121 = [
     recap: [
       'SD-Access 的控制平面是 LISP：edge 向 control plane 註冊端點（金鑰要和 site 的 authentication-key 一樣），要送的時候再查；查不到的先送 border（PETR）。資料平面是 VXLAN，VNI 是 instance-id，標頭帶著 SGT。',
       'Catalyst Center 管的設備不要用 CLI 改（out-of-band 的修改會和控制器的設定不一致）；換機、改錯了就重新佈建。',
-      'Host Onboarding 決定埠在哪個 pool；Group-Based Access Control 是有方向的群組矩陣，在出口的 edge 執行，同一台 edge 底下也擋得住。',
+      'Host Onboarding 決定埠在哪個 pool；Group-Based Access Control 是有方向的群組矩陣，在出口的 edge 執行，同一台 edge 底下也擋得住。它沒有連線的狀態：擋了外包 → 員工，員工主動連外包也收不到回覆。',
     ],
   },
 ];

@@ -347,11 +347,6 @@ export function natPoolPick(state, dev, outIf, pkt) {
   return null;
 }
 
-/** NVI 的 ip nat source list <ACL>：ACL 放行的來源才轉換（list 1 沒有定義時是全部） */
-function nviPermits(dev, pkt) {
-  const acl = dev.nviSrc.acl, rules = acl && aclRules(dev, acl);
-  return !rules || !rules.length || aclCheck(rules, pkt) === null;
-}
 function natPermits(dev, outIf, pkt) {
   if (selMatch(cidrList(outIf.natSkip), pkt.dst)) return false;
   // ip nat inside source route-map <名稱>：由上往下找第一個符合的，permit 才轉換；沒有 match 的那一條全部符合，都不符合就不轉換
@@ -477,21 +472,28 @@ const listening = (state, dev, port) => (((state.dyn || {}).listen || {})[dev.id
 /** 這台設備的連線表裡，那條控制連線的紀錄（沒有就是 null：控制連線沒有經過它，或它不記連線） */
 function relCtl(state, ctx, dev) {
   if (!ctx.rel) return null;
+  if (ctx.rel.tftp) return ctx.rel.ctl[dev.id] || null; // TFTP：送到 UDP 69 的那個要求
   return (((state.dyn || {}).ct || {})[dev.id] || []).find((x) => x.cid === ctx.rel.ctl && x.st !== 'fin' && state.clock - x.t < sessionTtl(dev, x)) || null;
 }
 /** 這台設備會不會改寫 FTP 控制連線裡的位址、替資料連線做同樣的位址轉換（ALG）。家用路由器的「FTP ALG」可以關掉（dev.ftpAlgOff） */
 export const ftpAlg = (dev) => (dev.kind === 'firewall' || dev.kind === 'homerouter' || dev.kind === 'router' || dev.kind === 'l3switch') && !dev.ftpAlgOff;
+/**
+ * TFTP 也一樣（ctx.rel.tftp）：要求送到 UDP 69，伺服器從新的埠回來（engine/sim/tftp.js），不是同一條 UDP 連線的回覆。FortiGate 的 session helper（預設就有 tftp）、
+ * IOS 與家用路由器的 NAT 認得；ZBF 的 class-map 要有 match protocol tftp。ctx.rel.ctl 是 { 設備: 它替那個要求記的紀錄 }
+ */
+const relAlg = (ctx, dev) => (ctx.rel.tftp ? ftpAlg({ kind: dev.kind }) : ftpAlg(dev));
+const relName = (ctx) => (ctx.rel && ctx.rel.tftp ? 'TFTP' : 'FTP');
 /** 這台設備會不會替這條控制連線的資料連線開洞（不用另外的政策 / zone-pair） */
-function ftpPinhole(dev, e) {
+function ftpPinhole(dev, e, ctx) {
   if (dev.kind === 'firewall') return true;
   if (!e.zp || e.zbfPass) return false;
   const cm = dev.zbf && dev.zbf.cmaps[e.zcls];
-  return !!cm && cm.match.some((m) => m.t === 'protocol' && m.v === 'ftp');
+  return !!cm && cm.match.some((m) => m.t === 'protocol' && m.v === relName(ctx).toLowerCase());
 }
 /** 資料連線的目的位址要不要照控制連線的位址轉換改掉：主動模式是伺服器連到用戶端轉換後的位址，被動模式是用戶端連到伺服器對外的位址 */
 function relDnat(state, ctx, dev, pkt) {
   const e = relCtl(state, ctx, dev);
-  if (!e || !ftpAlg(dev)) return null;
+  if (!e || !relAlg(ctx, dev)) return null;
   if (ctx.rel.rev) return e.nSrc !== e.src && pkt.dst === e.nSrc ? { ip: e.src, port: pkt.dport, alg: true } : null;
   return e.nDst !== e.dst && pkt.dst === e.dst ? { ip: e.nDst, port: pkt.dport, alg: true } : null;
 }
@@ -518,6 +520,7 @@ export function deliver(dev, inIf, pkt, state) {
   const no = (reason) => ({ ok: false, dev: dev.id, reason });
   // 那個埠沒有程式在聽（或程式不接受這個來源）：TCP 回 RST、UDP 回 ICMP Port Unreachable —— 送的人馬上就知道，不用等到逾時
   const refuse = (reason) => ({ ...no(reason), closed: true });
+  if (pkt.toSock) return ok; // 送到用戶端正在等的那個 UDP 埠（TFTP 伺服器從新的埠回來的封包）
   if (pkt.proto === 'esp' || (pkt.proto === 'udp' && pkt.natt)) {
     // 同一個對端可能有好幾個 SA（crypto map、VTI、DMVPN）：用 SPI 找出是哪一個
     const cand = dev.rt.tunnels.filter((x) => x.up && x.peerIp === pkt.src);
@@ -747,11 +750,10 @@ export function forward(state, ctx, startId, pkt) {
         ftpFix(dev, pkt, e.nDst, e.dst, log);
         pkt.src = e.dst; pkt.sport = e.dport; pkt.dst = e.src; pkt.dport = e.sport;
       } else if (!pkt.reply) {
-        // NVI（ip nat source static）：從 ip nat enable 的介面進來就轉換，不分 inside / outside，所以 hairpin 也通
-        const sn = (dev.staticNat || []).find((x) => parseIp(x.pub || '') === pkt.dst && parseIp(x.priv || '') != null && (!x.nvi || (inIf && inIf.nvi)) && (!x.extIf || (inIf && inIf.id === x.extIf)));
-        if (sn && !sn.nvi && dev.kind === 'router' && inIf && !inIf.nat && !inIf.natOut) {
+        const sn = (dev.staticNat || []).find((x) => parseIp(x.pub || '') === pkt.dst && parseIp(x.priv || '') != null && (!x.extIf || (inIf && inIf.id === x.extIf)));
+        if (sn && dev.kind === 'router' && inIf && !inIf.nat && !inIf.natOut) {
           // 從 inside 進來、要找靜態 NAT 的公用位址（NAT hairpin / loopback）：IOS 不轉換，封包到不了伺服器
-          return drop(`${dev.name} 從 inside 介面 ${inIf.label} 收到要給 ${sn.pub} 的封包：傳統的 inside / outside NAT 只轉換「從 outside 介面進來」的封包，這個位址只是路由器替靜態 NAT 回應 ARP 的別名，封包到不了伺服器（NAT hairpin 不通）。內部的人要用內部位址連（內部 DNS 回私有位址：split DNS），或改用 NVI（介面上 ip nat enable、ip nat source static），不分 inside / outside 都會轉換`);
+          return drop(`${dev.name} 從 inside 介面 ${inIf.label} 收到要給 ${sn.pub} 的封包：傳統的 inside / outside NAT 只轉換「從 outside 介面進來」的封包，這個位址只是路由器替靜態 NAT 回應 ARP 的別名，封包到不了伺服器（NAT hairpin 不通）。內部的人要用內部位址連（內部 DNS 回私有位址：split DNS）`);
         }
         dnat = sn ? { ip: parseIp(sn.priv), port: pkt.dport, stat: true } : matchPortForward(dev, inIf, pkt) || relDnat(state, ctx, dev, pkt) || nattMap(state, dev, pkt) || ltmPick(state, dev, pkt);
         // 負載平衡器：virtual server 沒有可用的成員（連線被重設）。ctx.vsHold：用戶端交握的 ACK 到了（BIG-IP 先收下連線，接著才回 RST）
@@ -764,6 +766,7 @@ export function forward(state, ctx, startId, pkt) {
         if (dnat) {
           sess(dev, { act: 'dnat', proto: pkt.proto, src: pkt.src, sport: pkt.sport, dst: pkt.dst, dport: pkt.dport, ndst: dnat.ip, ndport: dnat.port });
           log.push({ dev: dev.id, kind: 'nat', text: dnat.lb ? pickText(dnat, pkt) : dnat.stat ? `靜態 NAT：目的位址 ${fmtIp(pkt.dst)} 換成 ${fmtIp(dnat.ip)}` : dnat.natt ? `NAT 還原（NAT-T）：UDP 4500 的轉換一直有 IPsec 的封包在用，${fmtIp(pkt.dst)}:4500 轉回裡面的 ${fmtIp(dnat.ip)}:4500`
+            : dnat.alg && ctx.rel.tftp ? `TFTP：${dev.name} 看過送到 UDP 69 的要求（${dev.kind === 'firewall' ? 'session helper' : 'NAT 的 ALG'}），知道伺服器會從新的埠回來，照那個要求的位址轉換把 ${fmtIp(pkt.dst)}:${pkt.dport} 轉給 ${fmtIp(dnat.ip)}:${dnat.port}`
             : dnat.alg ? `FTP 的資料連線：${dev.name} 看得懂 FTP 的控制連線（${dev.kind === 'firewall' ? 'session helper' : 'NAT 的 ALG'}），知道這個埠是剛才講好的資料連線，照控制連線的位址轉換把 ${fmtIp(pkt.dst)}:${pkt.dport} 轉給 ${fmtIp(dnat.ip)}:${dnat.port}` : `連接埠轉發：${fmtIp(pkt.dst)}:${pkt.dport} → ${fmtIp(dnat.ip)}:${dnat.port}` });
           pkt.dst = dnat.ip; pkt.dport = dnat.port;
         }
@@ -779,7 +782,7 @@ export function forward(state, ctx, startId, pkt) {
       // 業者的 DDoS 防護：客戶送來的 Flowspec 規則、清洗中心
       if (dev.kind === 'internet' && dev.inet.ddos) { const why = ddosDrop(state, dev, pkt); if (why) return drop(why); }
       if (isLocal(dev, pkt.dst, vrfOf(inIf))) {
-        if (dev.kind === 'router' && !pkt.reply && zbfActive(dev)) {
+        if (dev.kind === 'router' && !pkt.reply && !pkt.toSock && zbfActive(dev)) {
           const z = zbfCheck(dev, inIf, null, pkt, zbfAcl(dev));
           if (!z.ok) return drop(z.reason);
         }
@@ -847,7 +850,7 @@ export function forward(state, ctx, startId, pkt) {
       T('vf_ip_route_input_common', `find a route: flag=04000000 gw-${fmtIp(tun.peerIp)} via ${tun.name}`);
       if (inIf && !established) {
         const relT = !pkt.reply ? relCtl(state, ctx, dev) : null; // FTP 的資料連線：session helper 已經替它開好洞
-        const v = relT && ftpPinhole(dev, relT) ? { ok: true, helper: true, rule: relT.rule || 0 } : filter(dev, inIf, tun.iface, pkt, dnat);
+        const v = relT && ftpPinhole(dev, relT, ctx) ? { ok: true, helper: true, rule: relT.rule || 0 } : filter(dev, inIf, tun.iface, pkt, dnat);
         T('fw_forward_handler', v.ok ? `Allowed by Policy-${v.rule || 0}:` : `Denied by forward policy check (policy ${v.rule || 0})`);
         if (stateful) sess(dev, { act: v.ok ? 'allow' : 'deny', proto: pkt.proto, ...o, rule: v.rule || 0, inIf: inIf.label, outIf: tun.iface.label });
         if (!v.ok) { denyLog(state, dev, pkt, o, inIf, tun.iface, v.rule); return drop(v.reason); }
@@ -996,7 +999,7 @@ export function forward(state, ctx, startId, pkt) {
         sda: { iid: L.iid, sgt, inner: { proto: pkt.proto, src: pkt.src, dst: pkt.dst, sport: pkt.sport, dport: pkt.dport, reply: !!pkt.reply } } });
       if (!r.ok) return r;
       if (r.dev !== pe.id) return drop(`VXLAN 的封包到了 ${state.devices[r.dev].name}，不是 ${pe.name}`);
-      ctx.sgtIn = { dev: pe.id, sgt, how: `${dev.name} 分類，放在 VXLAN-GPO 裡帶過來` };
+      ctx.sgtIn = { dev: pe.id, sgt, reply: !!pkt.reply, how: `${dev.name} 分類，放在 VXLAN-GPO 裡帶過來` };
       dev = pe;
       inIf = { id: 'lisp:' + L.iid, label: `LISP0.${L.iid}`, vrf: vrfNow, bind: { t: 'lisp' }, rt: { ip: L.rloc, vips: [], link: true } };
       log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 拆開 VXLAN：VNI ${L.iid} 是 VN ${vrfNow}，用它的路由表繼續轉送` });
@@ -1064,13 +1067,13 @@ export function forward(state, ctx, startId, pkt) {
         return drop(`${dev.name} 的連線表滿了（${fmtCount(floodSessions(state, dev))} / ${fmtCount(SESSION_MAX[dev.model] || 700000)} 筆，幾乎都是 SYN flood 留下的半開連線）：新的連線一律建立不起來，經過這台的每一個人都受影響`);
       }
       // FTP 的資料連線：這台設備看得懂它的控制連線（FortiGate 的 session helper、ZBF 的 match protocol ftp），已經替它開好洞 —— 不再比對政策
-      const rel = !pkt.reply ? relCtl(state, ctx, dev) : null, pin = !!rel && ftpPinhole(dev, rel);
-      const v = pin ? { ok: true, helper: true, rule: rel.rule || 0, nat: dev.kind === 'firewall' ? !ctx.rel.rev && rel.nSrc !== rel.src : outIf.nat, ...(rel.zp ? { zbf: { pair: rel.zp, cls: rel.zcls, act: 'inspect', ftp: true } } : {}) }
+      const rel = !pkt.reply ? relCtl(state, ctx, dev) : null, pin = !!rel && ftpPinhole(dev, rel, ctx);
+      const v = pin ? { ok: true, helper: true, rule: rel.rule || 0, nat: dev.kind === 'firewall' ? !ctx.rel.rev && rel.nSrc !== rel.src : outIf.nat, ...(rel.zp ? { zbf: { pair: rel.zp, cls: rel.zcls, act: 'inspect', ftp: relName(ctx) } } : {}) }
         : filter(dev, inIf, outIf, pkt, dnat);
       T('fw_forward_handler', v.ok ? `Allowed by Policy-${v.rule || 0}:${v.nat ? ' SNAT' : ''}` : `Denied by forward policy check (policy ${v.rule || 0})`);
       if (stateful && !ctx.mid) sess(dev, { act: v.ok ? 'allow' : 'deny', proto: pkt.proto, ...o, rule: v.rule || 0, inIf: inIf.label, outIf: outIf.label });
       if (!v.ok) { denyLog(state, dev, pkt, o, inIf, outIf, v.rule); return drop(v.reason); }
-      if (v.helper && dev.kind === 'firewall') log.push({ dev: dev.id, kind: 'fwd', text: `FTP 的資料連線：${dev.name} 的 session helper 在控制連線${v.rule ? `（政策 #${v.rule}）` : ''}裡看到了這條資料連線的位址與埠，先開好了洞（expectation）—— 不用另外的政策就放行（${inIf.label} → ${outIf.label}）` });
+      if (v.helper && dev.kind === 'firewall') log.push({ dev: dev.id, kind: 'fwd', text: ctx.rel.tftp ? `TFTP：${dev.name} 的 session helper 看過送到 UDP 69 的要求${v.rule ? `（政策 #${v.rule}）` : ''}，知道伺服器會從新的埠（${pkt.sport}）回來，先開好了洞（expectation）—— 不用另外的政策就放行（${inIf.label} → ${outIf.label}）` : `FTP 的資料連線：${dev.name} 的 session helper 在控制連線${v.rule ? `（政策 #${v.rule}）` : ''}裡看到了這條資料連線的位址與埠，先開好了洞（expectation）—— 不用另外的政策就放行（${inIf.label} → ${outIf.label}）` });
       else if (v.rule) log.push({ dev: dev.id, kind: 'fwd', text: `符合政策 #${v.rule}，放行（${inIf.label} → ${outIf.label}）` });
       policyMss(ctx, dev, v.rule, pkt, log);
       // 安全設定檔（網頁過濾、SSL 檢查）
@@ -1102,28 +1105,24 @@ export function forward(state, ctx, startId, pkt) {
         if (z.note) log.push({ dev: dev.id, kind: 'info', text: z.note });
       }
       // TrustSec：目的地接在這台的 VLAN 上（出去的這一台）時，比對「來源 SGT → 目的 SGT」的 SGACL
-      if (dev.cts && dev.cts.enforce && outIf && outIf.bind.t === 'svi' && !pkt.reply) {
-        const sg = sgaclCheck(state, dev, ctx.hops, pkt, outIf.bind.vlan, ctx.sgtIn && ctx.sgtIn.dev === dev.id ? ctx.sgtIn : null);
+      // SGACL 沒有連線的狀態：回覆的封包一樣要比對（方向相反的那一格）
+      if (dev.cts && dev.cts.enforce && outIf && outIf.bind.t === 'svi') {
+        const sg = sgaclCheck(state, dev, ctx.hops, pkt, outIf.bind.vlan, ctx.sgtIn && ctx.sgtIn.dev === dev.id && ctx.sgtIn.reply === !!pkt.reply ? ctx.sgtIn : null);
         if (sg.note) log.push({ dev: dev.id, kind: 'info', text: sg.note });
         if (sg.drop) return drop(sg.drop);
       }
-      if (v.zbf && v.zbf.ftp) log.push({ dev: dev.id, kind: 'fwd', text: `ZBF：zone-pair ${v.zbf.pair} 的 class ${v.zbf.cls} 有 match protocol ftp（inspect）—— 路由器看得懂 FTP 的控制連線，替它的資料連線（埠 ${pkt.dport}）開了洞，不用另外的 zone-pair` });
+      if (v.zbf && v.zbf.ftp) log.push({ dev: dev.id, kind: 'fwd', text: `ZBF：zone-pair ${v.zbf.pair} 的 class ${v.zbf.cls} 有 match protocol ${v.zbf.ftp.toLowerCase()}（inspect）—— ${v.zbf.ftp === 'TFTP' ? `路由器看過送到 UDP 69 的要求，替伺服器從新的埠（${pkt.sport}）回來的資料開了洞` : `路由器看得懂 FTP 的控制連線，替它的資料連線（埠 ${pkt.dport}）開了洞`}，不用另外的 zone-pair` });
       else if (v.zbf) log.push({ dev: dev.id, kind: 'fwd', text: `ZBF：zone-pair ${v.zbf.pair} 的 class ${v.zbf.cls} → ${v.zbf.act}${pkt.reply ? '' : v.zbf.act === 'inspect' ? '（記下連線，回程自動放行）' : '（無狀態：回程要另外放行）'}` });
       if (!pkt.reply) {
         let nSrc = pkt.src;
-        // NVI：兩個介面都是 ip nat enable 才轉換（ip nat source static / ip nat source list … overload）
-        const nviOn = !!(inIf.nvi && outIf.nvi);
-        const st = (dev.staticNat || []).find((x) => parseIp(x.priv || '') === pkt.src && (x.nvi ? nviOn : outIf.rt.vips.includes(parseIp(x.pub || ''))));
+        const st = (dev.staticNat || []).find((x) => parseIp(x.priv || '') === pkt.src && outIf.rt.vips.includes(parseIp(x.pub || '')));
         const pp = !st && outIf !== inIf ? natPoolPick(state, dev, outIf, pkt) : null;
         if (pp && pp.drop) return drop(pp.drop);
         if (st) nSrc = parseIp(st.pub); // 靜態 NAT 的主機固定用自己的公用 IP 出去
-        else if (rel && ctx.rel.rev && ftpAlg(dev) && rel.nDst !== rel.dst && pkt.src === rel.nDst) nSrc = rel.dst; // FTP 主動模式：伺服器在這台的 NAT 後面，它連出去的資料連線來源換成用戶端當初連的那個位址
+        else if (rel && ctx.rel.rev && relAlg(ctx, dev) && rel.nDst !== rel.dst && pkt.src === rel.nDst) nSrc = rel.dst; // FTP 主動模式：伺服器在這台的 NAT 後面，它連出去的資料連線來源換成用戶端當初連的那個位址
         else if (pp) {
           if (pp.pat && pkt.proto === 'esp' && !pkt.ssl) return drop(`${dev.name} 用位址池 ${pp.pool} 做 PAT（overload）：ESP 封包沒有連接埠號碼，沒辦法轉換。兩端要用 NAT-T`);
           nSrc = pp.ip;
-        } else if (nviOn && dev.nviSrc && nviPermits(dev, pkt)) {
-          const wi = dev.ifaces.find((x) => x.id === dev.nviSrc.iface);
-          if (wi && wi.rt.ip != null) nSrc = wi.rt.ip;
         } else if (v.lbSnat && outIf.rt.ip != null) {
           nSrc = outIf.rt.ip; // BIG-IP 的 SNAT Automap：換成出去那個 VLAN 的 self IP
         } else if (v.nat && (outIf !== inIf || dev.kind === 'firewall') && outIf.rt.ip != null && natPermits(dev, outIf, pkt)) {

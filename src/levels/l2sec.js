@@ -233,7 +233,7 @@ export const LEVELS21 = [
     learn: [
       { t: '同一個網段，卻彼此看不到', d: 'Private VLAN 把一個 VLAN（primary）再切成幾個 secondary VLAN，大家用同一個網段與同一個閘道，但第二層彼此隔離。飯店、宿舍、機房的租戶伺服器常用。' },
       { t: '三種埠', d: 'isolated（secondary）：彼此完全不通，只能和 promiscuous 埠通。community（secondary）：同一組互通，和其他組、isolated 都不通。promiscuous：接閘道、共用伺服器，誰都通。' },
-      { t: '設定的步驟', d: 'vlan 101 → private-vlan isolated；vlan 102 → private-vlan community；vlan 100 → private-vlan primary → private-vlan association 101,102。房間的埠 switchport mode private-vlan host + switchport private-vlan host-association 100 101；閘道的埠 switchport mode private-vlan promiscuous + switchport private-vlan mapping 100 101,102。' },
+      { t: '設定的步驟', d: '先 vtp mode transparent（VTP 版本 1、2 不認得 Private VLAN，出廠的 server 模式會拒絕）。vlan 101 → private-vlan isolated；vlan 102 → private-vlan community；vlan 100 → private-vlan primary → private-vlan association 101,102。房間的埠 switchport mode private-vlan host + switchport private-vlan host-association 100 101；閘道的埠 switchport mode private-vlan promiscuous + switchport private-vlan mapping 100 101,102。' },
       { t: '哪些交換器有', d: 'Catalyst 9300、Nexus 這類有完整的 Private VLAN；2960 只有 switchport protected（同一台的 protected 埠彼此不通）。' },
     ],
     setup() {
@@ -284,17 +284,17 @@ export const LEVELS21 = [
       },
     ],
     hints: [
-      '先建立 secondary：SW-Hotel → vlan 101 → private-vlan isolated → vlan 102 → private-vlan community → vlan 100 → private-vlan primary → private-vlan association 101,102。',
+      '先 vtp mode transparent（不然 private-vlan 會被拒絕：這台是出廠的 VTP 版本 1 server）。再建立 secondary：SW-Hotel → vlan 101 → private-vlan isolated → vlan 102 → private-vlan community → vlan 100 → private-vlan primary → private-vlan association 101,102。',
       '房間：interface range gi1/0/1 - 2 → switchport mode private-vlan host → switchport private-vlan host-association 100 101。會議室：interface range gi1/0/3 - 4 → 同樣的模式，host-association 100 102。',
-      '閘道的埠：interface gi1/0/24 → switchport mode private-vlan promiscuous → switchport private-vlan mapping 100 101,102。show vlan private-vlan 看得到每個 secondary 對應到哪些埠（圖形介面：「VLAN」分頁設定種類，「連接埠」的進階設定選 Private VLAN 的模式）。',
+      '閘道的埠：interface gi1/0/24 → switchport mode private-vlan promiscuous → switchport private-vlan mapping 100 101,102。show vlan private-vlan 看得到每個 secondary 對應到哪些埠（圖形介面：「VLAN」分頁的 VTP 卡片選 Transparent、再設定每個 VLAN 的種類，「連接埠」的進階設定選 Private VLAN 的模式）。',
     ],
     solve(s) {
-      typeIn(s, 'sw', ['configure terminal', 'vlan 101', 'name ROOMS', 'private-vlan isolated', 'vlan 102', 'name MEETING', 'private-vlan community', 'vlan 100', 'private-vlan primary', 'private-vlan association 101,102', 'exit',
+      typeIn(s, 'sw', ['configure terminal', 'vtp mode transparent', 'vlan 101', 'name ROOMS', 'private-vlan isolated', 'vlan 102', 'name MEETING', 'private-vlan community', 'vlan 100', 'private-vlan primary', 'private-vlan association 101,102', 'exit',
         'interface range gi1/0/1 - 2', 'switchport mode private-vlan host', 'switchport private-vlan host-association 100 101', 'exit',
         'interface range gi1/0/3 - 4', 'switchport mode private-vlan host', 'switchport private-vlan host-association 100 102', 'exit',
         'interface gi1/0/24', 'switchport mode private-vlan promiscuous', 'switchport private-vlan mapping 100 101,102', 'end', 'write memory']);
     },
-    recap: ['Private VLAN：同一個網段、同一個閘道，第二層卻彼此隔離。isolated 誰都不通、community 同組互通、promiscuous 接閘道。', '2960 沒有 Private VLAN，只有 switchport protected。'],
+    recap: ['Private VLAN：同一個網段、同一個閘道，第二層卻彼此隔離。isolated 誰都不通、community 同組互通、promiscuous 接閘道。', 'VTP 版本 1、2 要在 transparent（或 off）模式才能建立 Private VLAN。', '2960 沒有 Private VLAN，只有 switchport protected。'],
   },
 
   // ─────────────────────────────────────────────── RA Guard

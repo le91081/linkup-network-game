@@ -260,7 +260,11 @@ function classMapsCard(ctx) {
   return h('div', { class: 'card' }, cardHead('Class-map（分類）'),
     Object.entries(dev.classMaps).map(([name, m]) => h('div', { class: 'qos-cm' },
       h('div', { class: 'line' }, h('b', { class: 'mono', text: name }), sel(ctx, () => (m.any ? 'any' : 'all'), (v) => { m.any = v === 'any'; }, [['any', 'match-any（符合任一條）'], ['all', 'match-all（全部符合）']]),
-        del(() => { delete dev.classMaps[name]; for (const pm of Object.values(dev.policyMaps)) for (let n = pm.length - 1; n >= 0; n--) if (pm[n].cls === name) pm.splice(n, 1); ctx.commit(true); })),
+        del(() => {
+          const used = Object.entries(dev.policyMaps).find(([, pm]) => pm.some((c) => c.cls === name));
+          if (used) { toast(`Class-map ${name} is being used：policy-map ${used[0]} 還在用它，先把那個 class 拿掉`, 'bad'); return; }
+          delete dev.classMaps[name]; ctx.commit(true);
+        })),
       inp(ctx, () => m.rules.map(ruleText).join('; '), (v) => { const rs = v.split(';').map(parseRule); if (rs.every(Boolean)) m.rules = rs; else toast('看不懂的條件：寫法例如 dscp ef; protocol rtp; access-group VOICE-ACL', 'bad'); },
         { ph: 'dscp ef; protocol rtp; access-group 名稱', mono: true }))),
     h('div', { class: 'addrow' }, inp({ commit() {} }, ...bind(draft, 'name'), { ph: '新的 class-map 名稱，例如 VOICE' }),

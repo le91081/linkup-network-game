@@ -443,7 +443,7 @@ console.log('\nCLI 設定指令');
     const many = sess.complete('show ip ', shows);
     ok(many.line === null && many.options.join() === 'interface,route', '補齊：有多個候選時列出來');
     sess.exec('conf t'); sess.exec('int gi0/0/1');
-    ok(sess.complete('ip na').line === 'ip nat ' && sess.complete('ip nat ').options.join() === 'enable,inside,outside,pool,source,translation' && sess.complete('do sh', shows).line === 'do show ', '補齊：介面模式與 do show');
+    ok(sess.complete('ip na').line === 'ip nat ' && sess.complete('ip nat ').options.join() === 'inside,outside,pool,translation' && sess.complete('do sh', shows).line === 'do show ', '補齊：介面模式與 do show');
   }
 
   // 站對站 VPN：分公司換成 Cisco 路由器，整台用指令設定，和總公司的 FortiGate 互通
@@ -5322,30 +5322,20 @@ console.log('\nReflexive ACL 與 established');
   ok(reflexLists(s, s.devices.rt)[0].rows.every((e) => e.timeout === 120) && /^ip reflexive-list timeout 120$/m.test(rc) && /ip access-list extended TO-ISP\n permit tcp any any reflect MIRROR\n/.test(rc) && /ip access-list extended FROM-ISP\n evaluate MIRROR\n deny ip any any/.test(rc), 'ip reflexive-list timeout 與 running-config（reflect、evaluate）');
   ok(/只能寫在具名的延伸 ACL/.test(R('configure terminal', 'access-list 150 permit ip any any reflect X', 'end')), '編號的 ACL 不能用 reflect');
 }
-console.log('\nNAT NVI：ip nat enable 讓 hairpin 也轉換');
+console.log('\nIOS XE 沒有 NAT Virtual Interface：hairpin 用 split DNS');
 {
   const { iosSession, runningConfig } = await import('../src/engine/ios.js');
   const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
-  const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); const out = []; for (const l of lines) out.push(...S.exec(l).out); return out; };
+  const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); const out = []; for (const l of lines) out.push(...S.exec(l).out); return out.join('\n'); };
   const lv = LEVELS.find((x) => x.id === 'l132');
   const s = lv.setup(); settle(s);
-  const PUB = parseIp('203.0.113.11');
-  ok(!transact(s, 'pc1', { proto: 'tcp', dst: PUB, dport: 443 }).ok, '傳統的 inside / outside：辦公室連公用位址失敗（hairpin）');
-  typeIn(s, 'rt', ['enable', 'configure terminal', 'no ip nat inside source static 192.168.20.10 203.0.113.11', 'no ip nat inside source list 1 interface Gi0/0/0 overload',
-    'interface Gi0/0/0', 'no ip nat outside', 'ip nat enable', 'interface Gi0/0/1', 'ip nat enable', 'interface Gi0/0/2', 'ip nat enable', 'exit',
-    'ip nat source static 192.168.20.10 203.0.113.11', 'ip nat source list 1 interface Gi0/0/0 overload', 'end']);
-  settle(s);
-  const a = transact(s, 'pc1', { proto: 'tcp', dst: PUB, dport: 443 });
-  ok(a.ok && a.log.some((l) => /靜態 NAT：目的位址 203\.0\.113\.11 換成 192\.168\.20\.10/.test(l.text)) && a.log.some((l) => /來源位址 192\.168\.10\.51 換成 203\.0\.113\.10/.test(l.text)), 'NVI：辦公室連 203.0.113.11 → 目的換成 192.168.20.10、來源換成路由器的 203.0.113.10（伺服器的回應才會回到路由器）');
-  ok(transact(s, 'inet', { proto: 'tcp', dst: PUB, dport: 443 }).ok, '外面的人照樣連得到公用位址');
-  const b = transact(s, 'pc1', { proto: 'tcp', dst: parseIp('93.184.216.34'), dport: 443 });
-  ok(b.ok && b.log.some((l) => /來源位址 192\.168\.10\.51 換成 203\.0\.113\.10/.test(l.text)), '上網：ip nat source list 1 interface Gi0/0/0 overload');
+  const PUB = parseIp('203.0.113.11'), a = transact(s, 'pc1', { proto: 'tcp', dst: PUB, dport: 443 });
+  ok(!a.ok && /傳統的 inside \/ outside NAT 只轉換/.test(a.reason) && transact(s, 'inet', { proto: 'tcp', dst: PUB, dport: 443 }).ok, '辦公室連公用位址失敗（hairpin），外面的人連得到');
+  const out = typeIn(s, 'rt', ['enable', 'configure terminal', 'interface Gi0/0/1', 'ip nat enable', 'exit', 'ip nat source static 192.168.20.10 203.0.113.11', 'ip nat source list 1 interface Gi0/0/0 overload', 'end']);
   const rc = runningConfig(s, s.devices.rt).join('\n');
-  ok(/interface GigabitEthernet0\/0\/1\n[^!]* ip nat enable/.test(rc) && /^ip nat source static 192\.168\.20\.10 203\.0\.113\.11$/m.test(rc) && /^ip nat source list 1 interface GigabitEthernet0\/0\/0 overload$/m.test(rc) && !/ip nat inside source/.test(rc), 'running-config：ip nat enable、ip nat source static、ip nat source list … overload');
-  // 只有一邊 ip nat enable：不轉換
-  typeIn(s, 'rt', ['enable', 'configure terminal', 'interface Gi0/0/1', 'no ip nat enable', 'end']);
-  settle(s);
-  ok(!transact(s, 'pc1', { proto: 'tcp', dst: parseIp('93.184.216.34'), dport: 443 }).ok, '辦公室的介面拿掉 ip nat enable：不轉換，私有位址出不去');
+  ok((out.match(/Invalid input detected/g) || []).length === 3 && /IOS XE 沒有 NAT Virtual Interface.*split DNS/.test(out) && !/ip nat enable|ip nat source/.test(rc), 'ip nat enable 與 ip nat source 都被拒絕，說明改用 split DNS；設定裡沒有留下東西');
+  lv.solve(s); settle(s);
+  ok(evaluate(s, lv.objectives).every((r) => r.pass) && !transact(s, 'pc1', { proto: 'tcp', dst: PUB, dport: 443 }).ok, 'split DNS 之後用名稱連得到（直接打公用位址還是不通）');
 }
 console.log('\nFortiGate 的 VIP：extintf 與 hairpin');
 {
@@ -8084,8 +8074,8 @@ console.log('\n大型資料中心：BGP EVPN（Type-2 / Type-3、route-target、
     cli('l2', ['configure terminal', 'router bgp 65102', 'neighbor 10.255.0.9', 'address-family ipv4 unicast', 'end']);
     const v4 = n9().v4 === undefined && /^ {2}neighbor 10\.255\.0\.9\n {4}remote-as 65000\n {4}address-family l2vpn evpn\n {6}send-community extended\n {4}address-family ipv4 unicast$/m.test(rc('l2'));
     cli('l2', ['configure terminal', 'router bgp 65102', 'neighbor 10.255.0.8', 'remote-as 65000', 'end']);
-    ok(only && v4 && s.devices.l2.bgp.neighbors.find((n) => n.ip === '10.255.0.8').v4 === undefined && /^ {2}neighbor 10\.255\.0\.8\n {4}remote-as 65000\n {4}address-family ipv4 unicast$/m.test(rc('l2')),
-      '剛建立的鄰居第一個進的是 address-family l2vpn evpn：這個鄰居只交換 EVPN 的路由；再進 ipv4 unicast 才兩種都有；沒有進過任何一個的照舊');
+    ok(only && v4 && s.devices.l2.bgp.neighbors.find((n) => n.ip === '10.255.0.8').afNone === true && /^ {2}neighbor 10\.255\.0\.8\n {4}remote-as 65000\n(?! {4}address-family)/m.test(rc('l2')),
+      '剛建立的鄰居第一個進的是 address-family l2vpn evpn：這個鄰居只交換 EVPN 的路由；再進 ipv4 unicast 才兩種都有；沒有進過任何一個的什麼都不交換（Idle）');
     ok(/先在全域設定 anycast gateway 的 MAC/.test(cli('l2', ['configure terminal', 'interface vlan 10', 'fabric forwarding mode anycast-gateway'])) && /用法：fabric forwarding anycast-gateway-mac/.test(cli('l2', ['fabric forwarding anycast-gateway-mac 12345']))
       && /不能用群播/.test(cli('l2', ['fabric forwarding anycast-gateway-mac 0100.5e00.0001'])) && cli('l2', ['fabric forwarding anycast-gateway-mac 0000.2222.3333']) === '' && /不是 VLAN 介面/.test(cli('l2', ['interface ethernet 1/1', 'fabric forwarding mode anycast-gateway']))
       && cli('l2', ['interface vlan 10', 'ip address 10.10.0.1/24', 'fabric forwarding mode anycast-gateway', 'end']) === '' && /^fabric forwarding anycast-gateway-mac 0000\.2222\.3333$/m.test(rc('l2')) && /^interface Vlan10\n ip address 10\.10\.0\.1\/24\n fabric forwarding mode anycast-gateway$/m.test(rc('l2')),
@@ -8716,7 +8706,7 @@ console.log('\nVTP 版本 3 與 pruning');
   const { iosRun } = await import('../src/ui/cli.js');
   const say = (id, ...lines) => { const S = (sess[id] ||= iosSession(() => s.devices[id], () => s)); const out = []; for (const l of lines) iosRun({ state: s }, id, S, l, (x) => out.push(x)); settle(s); return out.join('\n'); };
   const ev = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
-  ok(ev() === '1100001' && s.devices.core.rt.vtp.pruned.size === 0, '開場：版本 2、沒有 pruning：掃描器的下載被 40 Mbps 的廣播拖到 54 Mbps，陌生的交換器會蓋掉大樓的 VLAN');
+  ok(ev() === '11000010' && s.devices.core.rt.vtp.pruned.size === 0, '開場：版本 2、沒有 pruning：掃描器的下載被 40 Mbps 的廣播拖到 54 Mbps，陌生的交換器會蓋掉大樓的 VLAN');
   {
     const d = s.devices.acc2, keep = d.sw.vtp.domain;
     d.sw.vtp.domain = '';
@@ -8732,9 +8722,11 @@ console.log('\nVTP 版本 3 與 pruning');
   ok(['acc1', 'acc2', 'wh'].every((id) => s.devices[id].sw.vlans.some((v) => v.id === 70 && v.name === 'CAMERA') && s.devices[id].sw.vlans.some((v) => v.id === 2000)), 'primary 新增的 VLAN 70 與擴充範圍的 VLAN 2000 都同步到每一台（版本 3 才有擴充範圍）');
   ok(ev().slice(3, 6) === '111', '版本 3 + primary：陌生的 primary（revision 999）蓋不過來');
   say('core', 'configure terminal', 'vtp pruning', 'end');
+  ok(ev()[7] === '0' && !s.devices.wh.rt.vtp.pruning && s.devices.core.rt.vtp.pruning, '版本 3 的 vtp pruning 只管自己這一台：只開 Core 時，倉庫沒有跟著開，第 8 個目標不過');
+  for (const id of ['acc1', 'acc2', 'wh']) say(id, 'configure terminal', 'vtp pruning', 'end');
   const tr = say('core', 'show interfaces trunk');
-  ok(ev() === '1111111' && s.devices.core.rt.vtp.pruned.has('Gi1/0/3|60') && !s.devices.core.rt.vtp.pruned.has('Gi1/0/1|60') && /Gi1\/0\/3\s+1,40\n/.test(tr + '\n') && s.devices.wh.rt.vtp.pruning,
-    'vtp pruning：倉庫與 ACC2 沒有 VLAN 60 的埠，Core 不再把它送過去（show interfaces trunk 只剩 1,40），掃描器回到 80 Mbps 以上');
+  ok(ev() === '11111111' && s.devices.core.rt.vtp.pruned.has('Gi1/0/3|60') && !s.devices.core.rt.vtp.pruned.has('Gi1/0/1|60') && /Gi1\/0\/3\s+1,40,2000\n/.test(tr + '\n') && s.devices.wh.rt.vtp.pruning,
+    'vtp pruning：倉庫與 ACC2 沒有 VLAN 60 的埠，Core 不再把它送過去（show interfaces trunk 只剩 1,40 與擴充範圍的 2000：1005 以上的不會 prune），掃描器回到 80 Mbps 以上');
   // 倉庫接上一台 VLAN 60 的設備：WH-SW 開始需要 VLAN 60，Core 不再 prune 它
   s.devices.wh.sw.ports['Gi0/2'] = { ...s.devices.wh.sw.ports['Gi0/2'], mode: 'access', vlan: 60 };
   s.devices.hvac2 = makeDevice('tower', 'hvac2', { name: '倉庫的空調', pos: [12, 6], ip: '10.10.60.30', gw: '10.10.60.1' });
@@ -23009,6 +23001,201 @@ console.log('\n逐關檢查 E：交換、備援、NAT 與故障排除');
   x = await tried('l24', [['sw-c', 'show spanning-tree', 'show interfaces trunk']], { solve: true });
   ok(/^Po1 +Desg +FWD/m.test(x.out) && /^Po1 +on +802\.1q/m.test(x.out) && !/^Gi0\/(9|10)\b/m.test(x.out), 'l24：綁成 EtherChannel 之後，show spanning-tree 與 show interfaces trunk 只列 Po1');
   { const { haStatusLines } = await import('../src/engine/ha.js'); ok(['l219'].every((id) => { const { s } = solved(id); return haStatusLines(s, s.devices.fga).includes('Mode: HA A-A'); }), 'l219：get system ha status 寫的是 HA A-A'); }
+}
+
+console.log('\n照真機改的 10 項（一）：Private VLAN 與 VTP、Port Security 的動態埠、Nexus 的設定模式與 BGP address-family、子介面、AD 255、SGACL 的回覆');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { migrateState, SAVE_VER } = await import('../src/engine/migrate.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const mk = (id, solve) => {
+    const lv = LEVELS.find((x) => x.id === id), s = lv.setup(), sess = {};
+    settle(s);
+    if (solve) { lv.solve(s); settle(s); }
+    const say = (d, ...ls) => { const S = (sess[d] ||= iosSession(() => s.devices[d], () => s)), o = []; for (const l of ls) iosRun({ state: s, showTrace() {} }, d, S, l, (x) => o.push(x)); settle(s); return o.join('\n'); };
+    return { lv, s, say, res: () => sim.evaluate(s, lv.objectives), ev: () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join(''), cfg: (d) => [].concat(runningConfig(s, s.devices[d])).join('\n') };
+  };
+
+  // Private VLAN 與 VTP
+  {
+    const x = mk('l86');
+    const a = x.say('sw', 'configure terminal', 'vlan 101', 'private-vlan isolated', 'end');
+    ok(/vtp mode transparent/.test(a) && !/private-vlan isolated/.test(x.cfg('sw')), 'VTP 版本 1 / 2 的 server：private-vlan 被拒絕，要先 vtp mode transparent');
+    const b = x.say('sw', 'configure terminal', 'vtp mode transparent', 'vlan 101', 'private-vlan isolated', 'end');
+    const c = x.say('sw', 'configure terminal', 'vtp mode server', 'end');
+    ok(!/Invalid|rejected/i.test(b) && /private-vlan isolated/.test(x.cfg('sw')) && c.trim() && x.s.devices.sw.sw.vtp.mode === 'transparent', 'transparent 之後設得進去；有 Private VLAN 時不能切回 server');
+    ok(/^1+$/.test(mk('l86', true).ev()), '6-12 的參考解法（多了 vtp mode transparent）過關');
+  }
+  // 動態模式的埠不能開 Port Security
+  {
+    const x = mk('l17');
+    const a = x.say('sw', 'configure terminal', 'interface gi0/3', 'switchport mode dynamic auto', 'switchport port-security', 'end');
+    ok(a.includes('Command rejected: GigabitEthernet0/3 is a dynamic port.') && !/switchport port-security$/m.test(x.cfg('sw').split('interface GigabitEthernet0/3')[1].split('!')[0]), 'switchport port-security：動態模式的埠是 Command rejected: … is a dynamic port.');
+    const b = x.say('sw', 'configure terminal', 'interface gi0/3', 'switchport mode access', 'switchport port-security', 'end');
+    ok(!/rejected/.test(b) && /interface GigabitEthernet0\/3\n[^!]*switchport port-security\n/.test(x.cfg('sw') + '\n'), '先 switchport mode access 就打得開');
+    const c = x.say('sw', 'configure terminal', 'interface gi0/3', 'switchport mode dynamic auto', 'end');
+    ok(/rejected/i.test(c) && x.s.devices.sw.sw.ports['Gi0/3'].mode === 'access', '開著 Port Security 時不能改回動態模式');
+  }
+  // Nexus：設定模式直接打 show / ping / copy；鄰居底下沒有 address-family 就停在 Idle
+  {
+    const x = mk('l191', true);
+    const a = x.say('l1', 'enable', 'configure terminal', 'show ip interface brief', 'interface eth1/1', 'show running-config | include hostname', 'ping 10.0.1.0', 'end');
+    ok(!/Invalid/.test(a) && /^Ethernet1\/49 +10\.0\.1\.1/m.test(a) && /^hostname /m.test(a) && /64 bytes from 10\.0\.1\.0/.test(a), 'NX-OS 在設定模式（和介面底下）不用 do 就能 show 與 ping');
+    const i = mk('l17').say('sw', 'enable', 'configure terminal', 'show vlan');
+    ok(/Invalid input|do show/.test(i), 'IOS 還是要 do show');
+    x.say('l1', 'configure terminal', 'router bgp 65101', 'no neighbor 10.0.2.0', 'neighbor 10.0.2.0', 'remote-as 65000', 'end');
+    sim.advance(x.s, 90);
+    const n = x.say('l1', 'show ip bgp neighbors 10.0.2.0'), m = x.say('l1', 'show ip bgp summary');
+    ok(/No address family configured/.test(n) && /10\.0\.2\.0：No address family configured/.test(m) && /BGP state = Idle/.test(n) && x.ev().includes('0'), '鄰居底下沒有 address-family ipv4 unicast：停在 Idle，show ip bgp neighbors 印 No address family configured，21-1 不過關');
+    x.say('l1', 'configure terminal', 'router bgp 65101', 'neighbor 10.0.2.0', 'address-family ipv4 unicast', 'end');
+    sim.advance(x.s, 90);
+    ok(/^1+$/.test(x.ev()), '補上 address-family ipv4 unicast 之後鄰居起來，21-1 過關');
+  }
+  // 子介面要先 encapsulation dot1Q；AD 255 不進路由表；do copy 也存得了檔；show interfaces 看得到子介面
+  {
+    const x = mk('l22'), d = x.s.devices.rt;
+    const a = x.say('rt', 'enable', 'configure terminal', 'interface gi0/0/2.10', 'ip address 10.9.0.1 255.255.255.0', 'end');
+    const sub = () => d.ifaces.find((i) => i.id === 'Gi0/0/2.10');
+    ok(/only allowed if that subinterface is already configured.*先 encapsulation dot1Q/.test(a) && !sub().ip, '還沒有 encapsulation dot1Q 的子介面不收 IP 位址');
+    const b = x.say('rt', 'configure terminal', 'interface gi0/0/2.10', 'encapsulation dot1Q 77', 'ip address 10.9.0.1 255.255.255.0', 'end');
+    ok(!/only allowed/.test(b) && sub().ip === '10.9.0.1', '先寫 encapsulation dot1Q 77 就設得進去');
+    x.say('rt', 'configure terminal', 'ip route 172.31.0.0 255.255.0.0 198.51.100.1 255', 'ip route 172.30.0.0 255.255.0.0 198.51.100.1 254', 'end');
+    const r = x.say('rt', 'show ip route static');
+    ok(!/172\.31\.0\.0/.test(r) && /172\.30\.0\.0/.test(r) && /ip route 172\.31\.0\.0 255\.255\.0\.0 198\.51\.100\.1 255/.test(x.cfg('rt')), 'AD 255 的靜態路由留在設定裡、不進路由表；254 的會');
+    const y = mk('l163', true), s1 = y.say('hq', 'show interfaces gi0/0/0.100'), all = y.say('hq', 'show interfaces');
+    ok(/^GigabitEthernet0\/0\/0\.100 is up, line protocol is up\n/.test(s1) && /Internet address is 172\.16\.100\.1\/30/.test(s1) && /Encapsulation 802\.1Q Virtual LAN, Vlan ID +100\./.test(s1) && /^GigabitEthernet0\/0\/0\.100 is up/m.test(all), 'show interfaces <子介面>：位址、Encapsulation 802.1Q、Vlan ID；不寫介面時也列出來');
+    const v = mk('l210').say('core', 'enable', 'show interfaces vlan 10');
+    ok(/^Vlan10 is up, line protocol is up/m.test(v) && /Internet address is/.test(v), 'show interfaces vlan 10：VLAN 介面也看得到');
+    const c = mk('l17');
+    const w = c.say('sw', 'enable', 'configure terminal', 'do copy running-config startup-config', '');
+    ok(!/Invalid/.test(w) && c.s.devices.sw.startup, '設定模式的 do copy running-config startup-config 真的存檔');
+  }
+  // NVI 的舊存檔（版本 3）：拿掉 NVI 的設定，其他的 NAT 留著
+  {
+    const lv = LEVELS.find((x) => x.id === 'l132'), st = lv.setup(), rt = st.devices.rt;
+    rt.ifaces[0].nvi = true; rt.nviSrc = { acl: '1', iface: 'Gi0/0/0' };
+    rt.staticNat = [{ priv: '192.168.20.10', pub: '203.0.113.11', nvi: true }, { priv: '192.168.20.11', pub: '203.0.113.12' }];
+    rt.startup = JSON.stringify({ ifaces: [{ id: 'Gi0/0/0', nvi: true }], nviSrc: { acl: '1' } });
+    st.ver = 3;
+    const out = migrateState(st), d = (out.state || st).devices.rt;
+    ok(SAVE_VER === 4 && !d.ifaces.some((i) => 'nvi' in i) && !d.nviSrc && d.staticNat.length === 1 && d.staticNat[0].pub === '203.0.113.12' && !/nvi/.test(d.startup), '舊的存檔：NVI 的介面、規則與 startup-config 裡的都拿掉，其他的靜態 NAT 留著');
+  }
+  // SGACL 沒有連線的狀態：回覆也要比對
+  {
+    const x = mk('l228', true), P = (f, ip, o = { proto: 'icmp' }) => transact(x.s, f, { dst: parseIp(ip), ...o });
+    const a = P('emp1', '10.51.0.31'), b = P('ctr', '10.50.0.22'), c = P('emp1', '10.50.0.22');
+    ok(/^1+$/.test(x.ev()) && !a.ok && a.phase === 'reply' && /擋下了回覆的封包（SGACL 沒有連線的狀態/.test(a.reason) && !b.ok && c.ok, '15-8：員工 ping 外包，要求到得了、回覆被 SGACL 擋下；外包 → 員工一開始就被擋；員工之間通');
+  }
+}
+
+console.log('\n照真機改的 10 項（二）：TFTP 的資料走伺服器的新埠（NAT、FortiGate、家用路由器、ZBF、無狀態的 ACL、IPv6、ufw）');
+{
+  const { makeDevice: D, makeState } = await import('../src/engine/model.js');
+  const { transfer } = await import('../src/engine/files.js');
+  const { transact6 } = await import('../src/engine/sim6.js');
+  const { parseIp6 } = await import('../src/engine/ip6.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const X = await import('../src/engine/hostxfer.js');
+  const W = await import('../src/engine/wire.js');
+  const sim = await import('../src/engine/sim.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const g = (d, id) => d.ifaces.find((i) => i.id === id), WAN = '203.0.113.1', SRV = '203.0.113.30';
+  const pol = (name, srcIf, dstIf, o = {}) => ({ name, srcIf, dstIf, src: 'all', dst: 'all', service: 'TFTP', action: 'accept', ...o });
+  const FILES = () => ({ 'a.cfg': { size: 3000, md5: 'a', kind: 'config', lines: ['!'], t: -1 }, 's.cfg': { size: 100, md5: 's', kind: 'config', lines: ['!'], t: -1 } });
+  const lab = (kind, inside) => {
+    const net = kind === 'home' ? '192.168.50' : '192.168.1', gw = `${net}.1`, services = [{ proto: 'udp', port: 69, name: 'TFTP' }];
+    const srv = D('tower', 'srv', { name: 'TFTP 伺服器', ...(inside === 'srv' ? { ip: `${net}.30`, gw } : { ip: SRV, gw: WAN }), services, init(d) { d.files = FILES(); } });
+    const pc = inside === 'pc' ? D('pc', 'pc', { name: 'PC', ip: `${net}.21`, gw }) : D('pc', 'pc', { name: '外面的 PC', ip: '203.0.113.50', gw: WAN });
+    const fwd = { proto: 'udp', port: 69, toIp: `${net}.30`, toPort: 69 }, o = inside === 'pc' ? 'srv' : 'pc', out = inside === 'srv';
+    const [model, wan, lan] = { ios: ['isr4321', 'Gi0/0/0', 'Gi0/0/1'], fg: ['fg60f', 'wan1', 'internal'], home: ['homerouter', 'wan', ''] }[kind];
+    const nat = D(model, 'nat', { name: 'NAT', init(d) {
+      Object.assign(g(d, wan), { ip: WAN, mask: '255.255.255.0' }, kind === 'ios' ? { nat: true } : {}, kind === 'home' ? { mode: 'static' } : {});
+      if (lan) Object.assign(g(d, lan), { ip: gw, mask: '255.255.255.0' });
+      if (out) d.portForwards.push(fwd);
+      if (kind === 'fg') d.policies.push(out ? pol('TFTP 進來', 'wan1', 'internal') : pol('TFTP 出去', 'internal', 'wan1', { nat: true }));
+    } });
+    const st = makeState([pc, nat, srv], [[`${inside}:eth0`, `nat:${{ ios: 'Gi0/0/1', fg: '1', home: 'lan1' }[kind]}`], [`${o}:eth0`, `nat:${{ ios: 'Gi0/0/0', fg: 'wan1', home: 'wan' }[kind]}`]]);
+    settle(st);
+    return st;
+  };
+  const get = (st, ip, file, more = {}) => transfer(st, 'pc', { proto: 'tftp', server: parseIp(ip), file, dir: 'get', ...more });
+  const put = (st, ip) => transfer(st, 'pc', { proto: 'tftp', server: parseIp(ip), file: 'up.cfg', dir: 'put', bytes: 900, put: { size: 900, md5: 'u', kind: 'config', lines: ['!'] } });
+  for (const [kind, name] of [['ios', 'IOS 的 NAT'], ['fg', 'FortiGate'], ['home', '家用路由器']]) {
+    for (const inside of ['pc', 'srv']) {
+      const st = lab(kind, inside), ip = inside === 'pc' ? SRV : WAN, a = get(st, ip, 'a.cfg'), b = put(st, ip), c = get(st, ip, 'nope');
+      ok(a.ok && b.ok && st.devices.srv.files['up.cfg'] && !c.ok && c.err === 'No such file or directory', `${name}，${inside === 'pc' ? '用戶端' : '伺服器'}在裡面：下載、上傳都通，沒有的檔案是 File not found`);
+    }
+  }
+  {
+    const st = lab('fg', 'pc'), a = get(st, SRV, 'a.cfg');
+    ok(a.res.log.some((l) => l.dev === 'nat' && /session helper 看過送到 UDP 69 的要求/.test(l.text)), 'FortiGate 的追蹤紀錄說明 session helper 替伺服器的新埠開洞（政策只有 TFTP）');
+    W.setCapture(st, 'pc', true);
+    st.clock += 5;
+    get(st, SRV, 'a.cfg'); get(st, SRV, 'nope');
+    const f = W.captureOf(st, 'pc').frames.filter((x) => x.proto === 'udp'), info = f.map((x) => W.infoOf(x));
+    ok(f[0].dport === 69 && f[1].sport >= 32768 && f[1].dport === f[0].sport && f[2].dport === f[1].sport && f.every((x) => W.protoName(x) === 'TFTP')
+      && /^Read Request, File: a\.cfg/.test(info[0]) && info.includes('Data Packet, Block: 1') && info.includes('Acknowledgement, Block: 1') && info.some((t) => /^Error Code, Code: File not found/.test(t)),
+    `擷取：要求送到 69，資料從 ${f[1].sport} 回來、確認也送到 ${f[2].dport}；Data Packet / Acknowledgement / Error Code 都認得`);
+    st.clock += 5;
+    const t = transact(st, 'pc', { proto: 'udp', dst: parseIp(SRV), dport: 69 });
+    ok(t.ok && t.tftp && t.tftp.port !== 69, '連線測試的 UDP 69 走的也是同一段');
+  }
+  // 無狀態的 ACL：6-9 只放行 eq tftp 時，要求到得了、資料到不了
+  {
+    const lv = LEVELS.find((x) => x.id === 'l69'), s = lv.setup(), sess = {};
+    settle(s);
+    const say = (d, ...ls) => { const S = (sess[d] ||= iosSession(() => s.devices[d], () => s)), o = []; for (const l of ls) iosRun({ state: s, showTrace() {} }, d, S, l, (x) => o.push(x)); settle(s); return o.join('\n'); };
+    const ev = () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join('');
+    say('rt', 'configure terminal', 'ip access-list extended TO-SERVERS', 'permit udp 10.10.10.0 0.0.0.255 host 10.10.20.53 eq domain', 'permit udp host 10.10.10.2 host 10.10.20.69 eq tftp', 'permit udp host 10.10.10.2 host 10.10.20.14 eq syslog', 'end');
+    const r = sim.evaluate(s, lv.objectives).find((x) => !x.pass), c = say('sw', 'copy running-config tftp://10.10.20.69/sw-confg', '');
+    ok(ev() === '111011' && /新的埠/.test(r.reason) && /%Error writing tftp:\/\/10\.10\.20\.69\/sw-confg \(Timed out\)/.test(c), '6-9 只放行 eq tftp：備份的目標不過（原因寫伺服器的新埠），copy 是 %Error writing … (Timed out)');
+    say('rt', 'configure terminal', 'ip access-list extended TO-SERVERS', 'permit udp host 10.10.10.2 host 10.10.20.69 gt 1023', 'end');
+    const d = say('sw', 'copy running-config tftp://10.10.20.69/sw-confg', ''), e = say('sw', 'copy tftp://10.10.20.69/nope flash:', '', '');
+    ok(ev() === '111111' && /bytes copied/.test(d) && /%Error opening tftp:\/\/10\.10\.20\.69\/nope \(No such file or directory\)/.test(e), '再放行 gt 1023 就過關，備份成功；沒有的檔案是 %Error opening … (No such file or directory)');
+  }
+  // ZBF：match protocol tftp 才會替新的埠開洞（IPv4 與 IPv6）
+  {
+    for (const how of ['tftp', 'udp']) {
+      const lv = LEVELS.find((x) => x.id === 'l123'), s = lv.setup(), S = iosSession(() => s.devices.r1, () => s, null, { console: true });
+      const run = (...ls) => { for (const l of ls) S.exec(l); settle(s); };
+      s.v6 = true; settle(s); lv.solve(s); settle(s);
+      run('enable', 'configure terminal', 'ipv6 unicast-routing', 'interface gi0/0/1', 'ipv6 address 2001:db8:10::1/64', 'exit', 'interface gi0/0/2', 'ipv6 address 2001:db8:20::1/64', 'exit', 'class-map type inspect match-any IN-DMZ-CM', 'match protocol ' + how, 'end');
+      Object.assign(s.devices.pc1.ifaces[0], { mode6: 'static', ip6: '2001:db8:10::21/64', gw6: '2001:db8:10::1' });
+      Object.assign(s.devices.web.ifaces[0], { mode6: 'static', ip6: '2001:db8:20::10/64', gw6: '2001:db8:20::1' });
+      s.devices.web.services.push({ proto: 'udp', port: 69, name: 'TFTP' }); s.devices.web.files = FILES(); settle(s);
+      const a = transfer(s, 'pc1', { proto: 'tftp', server: parseIp('192.168.20.10'), file: 'a.cfg', dir: 'get' }), b = transact6(s, 'pc1', parseIp6('2001:db8:20::10'), { proto: 'udp', dport: 69 });
+      if (how === 'tftp') ok(a.ok && b.ok && [a.res, b].every((r) => r.log.some((l) => /match protocol tftp/.test(l.text))), 'ZBF 的 match protocol tftp：替伺服器的新埠開洞，IPv4 與 IPv6 都通');
+      else ok(!a.ok && !b.ok && b.delivered && [a.res, b].every((r) => /DMZ → INSIDE/.test(r.reason)), `ZBF 只有 match protocol udp：要求到得了，伺服器從新的埠回來時沒有 zone-pair（${b.reason.slice(0, 60)}…）`);
+    }
+  }
+  // IPv6：無狀態的 ACL 與 FortiGate
+  {
+    const lv = LEVELS.find((x) => x.id === 'l34'), st = lv.setup(), V = parseIp6('2001:db8:a::10');
+    lv.solve(st); st.devices.srv.services = [...(st.devices.srv.services || []), { proto: 'udp', port: 69, name: 'TFTP' }]; st.devices.srv.files = FILES(); settle(st);
+    const S = iosSession(() => st.devices.rt, () => st), bIf = st.devices.rt.ifaces.find((i) => i.rt.v6 && i.rt.v6.addrs.some((a) => fmtOk(a.ip)));
+    function fmtOk(ip) { return ip >> 64n === parseIp6('2001:db8:b::') >> 64n; }
+    const run = (...ls) => { for (const l of ls) S.exec(l); settle(st); };
+    const a = X.hostTftp(st, 'pc-b', { server: V, dir: 'get', name: 'a.cfg', mode: 'octet' });
+    run('enable', 'configure terminal', 'ipv6 access-list T', 'permit udp any any eq 69', 'permit icmp any any', 'exit', `interface ${bIf.label}`, 'ipv6 traffic-filter T in', 'end');
+    const b = X.hostTftp(st, 'pc-b', { server: V, dir: 'get', name: 'a.cfg', mode: 'octet' }), s1 = X.hostTftp(st, 'pc-b', { server: V, dir: 'get', name: 's.cfg', mode: 'octet' });
+    run('configure terminal', 'ipv6 access-list T', 'permit udp any any gt 1023', 'end');
+    const c = X.hostTftp(st, 'pc-b', { server: V, dir: 'get', name: 'a.cfg', mode: 'octet' });
+    ok(a.ok && !b.ok && b.mid && s1.ok && c.ok, 'IPv6 的 ACL 只放行 eq 69：第一塊收得到、確認送不到伺服器的新埠（只有一塊的小檔案例外）；再放行 gt 1023 就通');
+  }
+  // 用戶端開著 ufw：伺服器從新的埠送來的資料是新的連線
+  {
+    const st = lab('ios', 'pc'), { ufwMain } = await import('../src/ui/term-ufw.js');
+    const U = (...a) => ufwMain(['ufw', ...a], { dev: st.devices.pc, state: st, root: true, stdin: null, stamp: () => 'x', listen: () => ({ socks: [], ifs: [] }) });
+    U('enable');
+    settle(st);
+    const a = get(st, SRV, 'a.cfg');
+    ok(!a.ok && a.err === 'Timed out' && /sudo ufw allow proto udp from 203\.0\.113\.30/.test(a.reason), '用戶端開著 ufw：伺服器從新的埠送來的資料是新的連線，被擋下、逾時；提示照來源放行');
+    U('allow', 'proto', 'udp', 'from', SRV); settle(st);
+    ok(get(st, SRV, 'a.cfg').ok, '照提示 sudo ufw allow proto udp from <伺服器> 之後下載成功');
+  }
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

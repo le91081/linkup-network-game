@@ -458,7 +458,7 @@ export function tftpSchedule(rexmt = TFTP_REXMT, timeout = TFTP_TIMEOUT) {
  * tftp 的 get / put。o = { server（IP 數值）, dir: 'get' | 'put', name（伺服器那邊的檔名）, file（put：本機的檔案）, mode（'netascii'（tftp-hpa 的預設）| 'octet'：只影響擷取裡看到的要求）, sport（重送的要求用同一個來源埠） }
  * 回傳 files.js transfer 的結果，加上 sport 與 err：
  *   'nofile'：伺服器回了錯誤（Error code 1: File not found）；'sendto'：自己就沒有路由可以送（sendto: Network is unreachable）；
- *   'timeout'：什麼都沒收到（tftp 不管 ICMP 的錯誤訊息，一律等到逾時），或傳到一半掉太多封包（mid）
+ *   'timeout'：什麼都沒收到（tftp 不管 ICMP 的錯誤訊息，一律等到逾時），或傳到一半才斷（mid）：掉太多封包，或送往伺服器那個新的埠的封包被擋
  */
 export function hostTftp(state, devId, o) {
   const r = transfer(state, devId, { proto: 'tftp', server: o.server, file: o.name, dir: o.dir, mode: o.mode || 'netascii', bytes: o.file ? o.file.size || 0 : 0, put: o.file ? clone(o.file) : undefined, spec: o.sport ? { sport: o.sport } : null });
@@ -466,7 +466,7 @@ export function hostTftp(state, devId, o) {
   if (r.ok) return { ...r, sport };
   if (r.err === 'No such file or directory') return { ...r, err: 'nofile', sport };
   if (!res.ok && res.failDev === devId && res.phase === 'request' && res.failCode === 'N') return { ...r, err: 'sendto', sport };
-  return { ...r, err: 'timeout', sport, ...(res.ok ? { mid: true } : {}) };
+  return { ...r, err: 'timeout', sport, ...(res.ok || r.mid ? { mid: true } : {}) };
 }
 /** 送出去的要求什麼都沒收到：tftp 停在那裡重送（伺服器有回、傳到一半才斷的不算） */
 export const tftpHangs = (r) => !!r && !r.ok && r.err === 'timeout' && !r.mid;

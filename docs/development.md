@@ -20,7 +20,7 @@
 安裝套件時可以設 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`。測試會先建置一份（`vite build --mode e2e` → `dist-e2e/`，附 source map、不註冊 service worker），再開一個 4519 埠的伺服器提供它（Windows 把 4519 保留起來的時候會是 `EACCES: permission denied`，用 `PW_PORT=<別的埠>` 換一個；`PW_DEV=1` 改用開發伺服器直接測原始碼；`PW_WORKERS=4` 指定平行數，預設是邏輯核心數的一半、最多 8 個；失敗的測試會自動重跑一次並錄下 trace，重跑才過的一樣算失敗），
 和平常玩的 5173 是不同的來源，所以不會動到你的遊戲進度。
 
-`e2e/` 底下現在有 59 個檔、1063 個測試，主要的幾個：
+`e2e/` 底下現在有 60 個檔、1073 個測試，主要的幾個：
 
 - `e2e/levels.spec.mjs`：每一關都打開、每台設備的每個分頁都畫一次，執行目標、套用參考解法、再執行到跳出過關視窗；
   畫面上不能出現 `undefined`、`NaN`、`[object Object]`，面板不能擠出水平捲軸，頁面不能有例外。1024×768 再檢查一次版面。
@@ -94,6 +94,7 @@ src/engine/   模擬引擎（不依賴瀏覽器，可直接用 Node 測試）
   sim/auth.js       802.1X / RADIUS、Dynamic ARP Inspection
   sim/forward.js    逐站轉送：服務、ACL、NAT、防火牆政策、交給本機的服務、MTU、連線表
   sim/transact.js   一次請求 + 回應：TCP 交握、資料區段與 PMTUD、長時間保持的連線
+  sim/tftp.js       TFTP 的埠與封包：伺服器替每次傳輸開新的埠，傳輸的兩個封包各裝什麼
   sim/resolve.js    名稱解析（DNS 查詢、用戶端快取、CNAME）
   sim/objectives.js 任務目標的檢查
   sim/bandwidth.js  每段線路的速率、背景流量的分配、傳輸速率 (throughput)

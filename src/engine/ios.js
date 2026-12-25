@@ -40,7 +40,7 @@ import { iosKeyString, fpMd5Hex, parsePub, pubLine, keyOfFile, IOS_KEYS_PER_USER
 import { fhrpProto, fhrpGroup, fhrpPreempt, fhrpTimers, fhrpTimeText } from './track.js';
 import { setEemRunner, eemActions } from './eem.js';
 import { archiveNow, archiveLines, cfgLog, cfgDiff, ARCH_MAX_DEFAULT } from './archive.js';
-import { vtpCapable, vtpOf, vtpSet, vtpPrimary } from './vtp.js';
+import { vtpCapable, vtpOf, vtpSet, vtpPrimary, pvlanVtpErr, vtpPvlanErr } from './vtp.js';
 import { ZBF_PROTO, newZbf, zbfConfigLines } from './zbf.js';
 import { breakoutPort, unbreakoutPort, breakoutLines, BREAKOUT_MAPS } from './breakout.js';
 // EIGRP 的設定小工具（不從 eigrp.js 匯入：那邊會拉進整個模擬引擎，造成循環匯入）
@@ -587,7 +587,7 @@ function resolveIf(dev, text) {
     if (dev.kind !== 'router') return err('只有路由器可以建立子介面');
     const id = `${p.id}.${+m[3]}`;
     let i = dev.ifaces.find((x) => x.bind.t === 'sub' && x.id === id);
-    if (!i) { i = newIface(id, `${p.label}.${+m[3]}`, { t: 'sub', port: p.id, vlan: +m[3] }); dev.ifaces.push(i); }
+    if (!i) { i = newIface(id, `${p.label}.${+m[3]}`, { t: 'sub', port: p.id }); dev.ifaces.push(i); } // 編號只是名稱：VLAN 由 encapsulation dot1Q 決定
     return { name: i.label, iface: i, sub: true };
   }
   return { name: p.label, port: p, pc: isSw(dev) ? dev.sw.ports[p.id] : null, iface: dev.ifaces.find((x) => x.bind.t === 'port' && x.bind.port === p.id) || null };
@@ -816,6 +816,13 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
   // 帶外管理埠（Gi0/0）不是交換埠
   const mgmtL2 = (t) => (t.port && isMgmtPort(dev(), t.port.id) ? err(`% ${t.name} 是帶外管理埠（Mgmt-vrf），不能設定成交換埠`) : null);
   const onL2 = (fn) => each((t) => l2(t) || mgmtL2(t) || fn(t.pc, t));
+  const PS_DYN = (t) => `Command rejected: ${longIf(t.name)} 開了 Port Security，不能改成動態模式（先 no switchport port-security）`;
+  /** 真的 IOS 不認得、但值得說明原因的指令：? 與 Tab 不列出來 */
+  const HIDE = 1;
+  const NO_NVI = "% Invalid input detected at '^' marker.（IOS XE 沒有 NAT Virtual Interface：只有 ip nat inside / outside。內部的人要連自己的公用位址，讓內部 DNS 回私有位址：split DNS）";
+  // 子介面要先有 encapsulation dot1Q 才能設位址
+  const noEncap = (t) => (t.sub && t.iface.bind.vlan == null ? err(`% Configuring IP routing on a LAN subinterface is only allowed if that subinterface is already configured as part of an IEEE 802.10, IEEE 802.1Q, or ISL vLAN.（${t.name} 還不知道自己是哪個 VLAN：先 encapsulation dot1Q <VLAN>）`) : null);
+  const onL3Addr = (fn) => onL3((i, t) => noEncap(t) || fn(i, t));
   let ipAddrCmd = null; // ip address <ip> <mask> 的處理函式（NX-OS 的 ip address <ip>/<長度> 轉過來用）
   // vpc N / vpc peer-link：要在 interface port-channel 底下、feature vpc 啟用之後
   const vpcIf = (fn) => (!(dev().features || {}).vpc ? err('% Invalid command at \'^\' marker.（先啟用 feature vpc）') : S.cur.some((t) => !t.po) ? err('% vpc 要在 interface port-channel <N> 底下設定') : onL2(fn));
@@ -1004,11 +1011,11 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ...NXEV.svi.map(([pat, fn]) => [pat, () => each((t) => (t.iface && t.iface.bind.t === 'svi' ? fn(t.iface) : err(`${t.name} 不是 VLAN 介面：fabric forwarding mode anycast-gateway 要設在 interface vlan <編號> 底下`)))]),
     ['description <...>', ([t]) => each((x) => { if (x.pc) x.pc.desc = t; else if (x.iface) x.iface.desc = t; })],
     ['no description [...]', () => each((x) => { if (x.pc) delete x.pc.desc; else if (x.iface) delete x.iface.desc; })],
-    ['ip address dhcp', () => onL3((i) => { i.mode = 'dhcp'; })],
+    ['ip address dhcp', () => onL3Addr((i) => { i.mode = 'dhcp'; })],
     ['ip address <ip> <mask>', ipAddrCmd = ([ip, mask]) => {
       if (parseIp(ip) == null) return err('IP 位址的格式不正確');
       if (maskBits(mask) == null) return err('子網路遮罩的格式不正確，例如 255.255.255.0');
-      const r = onL3((i, t) => {
+      const r = onL3Addr((i, t) => {
         // 同一個 VRF（或都在全域）裡，兩個介面的網段不能重疊；放進不同的 VRF 就可以用一樣的位址
         const v = i.vrf || '', a = parseIp(ip), b = maskBits(mask);
         const vd = v && (dev().vrfs || {})[v];
@@ -1094,9 +1101,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['no ip nat outside', () => { syncNat(); return onL3((i) => { i.natOut = false; setNat(i); }); }],
     ['ip nat inside', () => onL3(() => {})],
     ['no ip nat inside', () => onL3(() => {})],
-    // NVI (NAT Virtual Interface)：不分 inside / outside，進出這些介面的都照 ip nat source … 轉換
-    ['ip nat enable', () => onL3((i) => { i.nvi = true; })],
-    ['no ip nat enable', () => onL3((i) => { delete i.nvi; })],
+    ['ip nat enable', () => err(NO_NVI), HIDE],
     ['ip helper-address <ip>', ([ip]) => (parseIp(ip) == null ? err('IP 位址的格式不正確') : onL3((i) => { i.helper = ip; }))],
     ['no ip helper-address [...]', () => onL3((i) => { i.helper = ''; })],
     ['ip ospf cost <n>', ([n]) => (+n >= 1 && +n <= 65535 ? onL3((i) => { i.ospfCost = String(+n); }) : err('cost 必須是 1 – 65535'))],
@@ -1338,13 +1343,13 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       ];
     }),
 
-    ['ipv6 address <ll> link-local', ([a]) => (parseIp6(a) != null && isLinkLocal(parseIp6(a)) ? onL3((i) => { i.ll6 = fmtIp6(parseIp6(a)); }) : err('link-local 位址要在 FE80::/10 裡，例如 ipv6 address FE80::1 link-local'))],
+    ['ipv6 address <ll> link-local', ([a]) => (parseIp6(a) != null && isLinkLocal(parseIp6(a)) ? onL3Addr((i) => { i.ll6 = fmtIp6(parseIp6(a)); }) : err('link-local 位址要在 FE80::/10 裡，例如 ipv6 address FE80::1 link-local'))],
     ['no ipv6 address <ll> link-local', () => onL3((i) => { delete i.ll6; })],
     // WAN 用 SLAAC 取得位址；加 default 才會把送 RA 的路由器當成預設路由
     ['ipv6 address autoconfig [...]', ([rest]) => {
       const t = String(rest || '').trim().toLowerCase();
       if (t && t !== 'default') return err('用法：ipv6 address autoconfig [default]');
-      return onL3((i) => { i.mode6 = 'auto'; if (t) i.v6default = true; else delete i.v6default; });
+      return onL3Addr((i) => { i.mode6 = 'auto'; if (t) i.v6default = true; else delete i.v6default; });
     }],
     ['no ipv6 address autoconfig [...]', () => onL3((i) => { delete i.mode6; delete i.v6default; })],
     // 用 DHCPv6 PD 拿到的一般前綴寫位址：ipv6 address HOME ::1:0:0:0:1/64
@@ -1352,13 +1357,13 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (parseIp6(name) != null || parseCidr6(name) != null) return err('用法：ipv6 address <位址/前綴長度>，或 ipv6 address <一般前綴名稱> <後面的位址/前綴長度>');
       const x = parseCidr6(sfx);
       if (!x) return err(`用法：ipv6 address ${name} ::1:0:0:0:1/64（一般前綴後面接的位址：子網路編號與主機的部分）`);
-      return onL3((i) => { if (!i.ip6 && !i.gp6) i.ra = true; i.gp6 = { name, suffix: sfx.toLowerCase() }; });
+      return onL3Addr((i) => { if (!i.ip6 && !i.gp6) i.ra = true; i.gp6 = { name, suffix: sfx.toLowerCase() }; });
     }],
     ['ipv6 address <cidr>', ([c]) => {
       const x = parseCidr6(c);
       if (x == null) return err('IPv6 位址要帶前綴長度，例如 2001:db8:a::1/64');
       if (isLinkLocal(x.ip)) return err('FE80:: 開頭的是 link-local 位址：要手動指定請用 ipv6 address FE80::1 link-local');
-      return onL3((i) => { if (!i.ip6) i.ra = true; i.ip6 = c; });
+      return onL3Addr((i) => { if (!i.ip6) i.ra = true; i.ip6 = c; });
     }],
     ['no ipv6 address [...]', ([rest]) => onL3((i) => {
       const t = String(rest || '').trim().split(/\s+/)[0] || '';
@@ -1472,7 +1477,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['nat64 enable', () => onL3((i) => { i.nat64 = true; })],
     ['no nat64 enable', () => onL3((i) => { delete i.nat64; })],
     ['no ipv6 dhcp client pd [...]', () => onL3((i) => { delete i.pd6; })],
-    ['ipv6 enable', () => onL3(() => {})],
+    ['ipv6 enable', () => onL3Addr(() => {})],
     ['no ipv6 enable', () => onL3(() => {})],
     ['ipv6 nd ra suppress [...]', () => onL3((i) => { i.ra = false; })],
     ['no ipv6 nd ra suppress [...]', () => onL3((i) => { i.ra = true; })],
@@ -1549,13 +1554,13 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       const mode = ['auto', 'desirable'].find((x) => x.startsWith(m.toLowerCase()));
       if (!mode) return err('用法：switchport mode dynamic auto | desirable');
       if (!DTP_OK(dev())) return err('這台交換器不支援 DTP（Nexus 沒有 dynamic 模式），請用 switchport mode access 或 trunk');
-      return onL2((pc, t) => (pc.noneg ? err(`Conflict between 'nonegotiate' and 'dynamic' status on this interface: ${t.name}`) : void (pc.mode = 'dynamic-' + mode)));
+      return onL2((pc, t) => (pc.noneg ? err(`Conflict between 'nonegotiate' and 'dynamic' status on this interface: ${t.name}`) : pc.ps && pc.ps.on ? err(PS_DYN(t)) : void (pc.mode = 'dynamic-' + mode)));
     }],
     ['switchport mode <m>', ([m]) => {
       const mode = ['access', 'trunk'].find((x) => x.startsWith(m.toLowerCase()));
       return mode ? onL2((pc) => { pc.mode = mode; }) : err('模式必須是 access、trunk、dynamic auto 或 dynamic desirable');
     }],
-    ['no switchport mode', () => onL2((pc, t) => (pc.noneg && DTP_OK(dev()) ? err(`Conflict between 'nonegotiate' and 'dynamic' status on this interface: ${t.name}`) : void (pc.mode = defaultPortMode(dev().model))))],
+    ['no switchport mode', () => onL2((pc, t) => (pc.noneg && DTP_OK(dev()) ? err(`Conflict between 'nonegotiate' and 'dynamic' status on this interface: ${t.name}`) : pc.ps && pc.ps.on && defaultPortMode(dev().model) !== 'access' ? err(PS_DYN(t)) : void (pc.mode = defaultPortMode(dev().model))))],
     ['switchport voice vlan <id>', ([id], out) => {
       if (!(+id >= 1 && +id <= 4094)) return err('VLAN ID 必須是 1 – 4094（也可以用 dot1p、untagged、none，但這裡只支援 VLAN 編號）');
       return onL2((pc) => {
@@ -1647,7 +1652,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       return undefined;
     })],
     ['switchport', () => onL2((pc) => { if (pc.mode === 'routed') pc.mode = defaultPortMode(dev().model); })], // onL2 擋掉帶外管理埠
-    ['switchport port-security', () => onL2((pc) => { (pc.ps ||= { on: false, macs: '', mode: 'shutdown' }).on = true; })],
+    ['switchport port-security', () => onL2((pc, t) => { if (/^dynamic/.test(pc.mode)) return err(`Command rejected: ${longIf(t.name)} is a dynamic port.（先 switchport mode access，或 trunk）`); (pc.ps ||= { on: false, macs: '', mode: 'shutdown' }).on = true; return undefined; })],
     ['no switchport port-security', () => onL2((pc) => { if (pc.ps) pc.ps.on = false; })],
     ['switchport port-security maximum <n> [...]', ([n]) => {
       if (!/^\d+$/.test(n) || +n < 1 || +n > 8192) return err('用法：switchport port-security maximum <1-8192>');
@@ -2002,6 +2007,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     if (r.tag != null) e.tag = r.tag; else delete e.tag;
     if (r.name) e.name = r.name; else delete e.name;
     if (!cur) d.routes.push(e);
+    return +r.ad === 255 ? '（管理距離 255 代表這個來源不可信：這條路由留在設定裡，但永遠不會放進路由表。浮動靜態路由用 2 到 254）' : undefined;
   };
   /**
    * NX-OS 的 ip route（全域與 vrf context 底下都一樣）：<網段>/<長度> 或 <網段> <遮罩>，接 [出口介面] <下一站> [name <名稱>] [tag <數字>] [管理距離]。
@@ -2022,8 +2028,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     if (!tail.length) return err(NX);
     const r = routeCmd(net, mask, tail[0], tail.slice(1).join(' '), v);
     if (isErr(r)) return r;
-    putRoute(v, net, mask, r);
-    return undefined;
+    return putRoute(v, net, mask, r);
   };
   /** no ip route … 後面的 [出口介面] [下一站]：沒寫下一站就刪掉這個網段所有的靜態路由 */
   const routeHit = (v, net, mask, rest) => {
@@ -2149,7 +2154,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       enter('qcmap', name);
       return undefined;
     }],
-    ['no class-map <...>', ([rest]) => { const name = rest.split(/\s+/).pop(); const d = dev(); if (!(d.classMaps || {})[name]) return err(`class-map ${name} not configured`); delete d.classMaps[name]; return undefined; }],
+    ['no class-map <...>', ([rest]) => { const name = rest.split(/\s+/).pop(); const d = dev(); if (!(d.classMaps || {})[name]) return err(`class-map ${name} not configured`); const pm = Object.entries(d.policyMaps || {}).find(([, cs]) => cs.some((c) => c.cls === name)); if (pm) return err(`% Class-map ${name} is being used（policy-map ${pm[0]} 還在用它：先在裡面 no class ${name}）`); delete d.classMaps[name]; return undefined; }],
     ['policy-map <name>', ([name]) => { if (isNexus(dev())) return NXQ.pmap('qos', name); const d = dev(); (d.policyMaps ||= {})[name] ||= []; enter('pmap', { pm: name }); return undefined; }],
     ['no policy-map <name>', ([name]) => {
       const d = dev();
@@ -2291,6 +2296,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (!k) return err('用法：vtp mode server | client | transparent | off');
       const name = { server: 'Server', client: 'Client', transparent: 'Transparent', off: 'Off' }[k];
       if (vtpOf(dev()).mode === k) { out.push(`Device mode already VTP ${name} for VLANS.`); return undefined; }
+      const pe = vtpPvlanErr(dev(), { mode: k });
+      if (pe) return err(pe);
       vtpSet(dev(), { mode: k });
       out.push(`Setting device to VTP ${name} mode for VLANS.`);
       return undefined;
@@ -2319,13 +2326,17 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (!vtpCapable(dev())) return err('這台交換器沒有 VTP');
       if (n !== '1' && n !== '2' && n !== '3') return err('用法：vtp version 1 | 2 | 3');
       if (n === '3' && !vtpOf(dev()).domain) return err('Cannot set the version to 3 because domain name is not configured');
+      const pe = vtpPvlanErr(dev(), { ver: +n });
+      if (pe) return err(pe);
       vtpSet(dev(), { ver: +n });
       return undefined;
     }],
     ['vtp pruning', (_a, out) => {
       const e0 = needSw(); if (e0) return e0;
       if (!vtpCapable(dev())) return err('這台交換器沒有 VTP');
-      if (vtpOf(dev()).mode !== 'server') return err('% VTP pruning 要在 server 上開：整個網域的交換器從 server 的通告得知（這台是 ' + vtpOf(dev()).mode + '）');
+      const v = vtpOf(dev()), pe = vtpPvlanErr(dev(), { pruning: true });
+      if (pe) return err(pe);
+      if (+v.ver === 3 ? !['server', 'client'].includes(v.mode) : v.mode !== 'server') return err(+v.ver === 3 ? `% VTP pruning 在 ${v.mode} 模式沒有作用（server 與 client 才會做）` : `% VTP pruning 要在 server 上開：整個網域的交換器從 server 的通告得知（這台是 ${v.mode}）`);
       vtpSet(dev(), { pruning: true });
       out.push('Pruning switched on');
       return undefined;
@@ -2377,8 +2388,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (!(dev().vrfs || {})[v]) return err(`% VRF ${v} not configured.`);
       const r = routeCmd(net, mask, via, rest, v);
       if (isErr(r)) return r;
-      putRoute(v, net, mask, r);
-      return undefined;
+      return putRoute(v, net, mask, r);
     }],
     ['no ip route vrf <v> <net> <mask> [...]', ([v, net, mask, rest]) => {
       const d = dev(), n = d.routes.length, hit = routeHit(v, net, mask, rest);
@@ -2393,8 +2403,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       // 後面可以接：管理距離、name <名稱>、track <物件編號>、permanent；下一站前面可以先寫出口介面
       const rc = routeCmd(net, mask, via, rest);
       if (isErr(rc)) return rc;
-      putRoute('', net, mask, rc);
-      return undefined;
+      return putRoute('', net, mask, rc);
     }],
     ['feature <...>', ([f]) => {
       if (!isNexus(dev())) return err('% Invalid input detected：feature 是 NX-OS 的指令（Nexus）');
@@ -2891,20 +2900,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       syncNat(); i.natRule = false; setNat(i); delete i.natMap;
       return undefined;
     }],
-    ['ip nat source list <acl> interface <if> [...]', ([acl, name]) => {
-      const i = ifByName(name); if (isErr(i)) return i;
-      dev().nviSrc = { acl: acl === '1' && !(dev().aclDefs || {})['1'] ? '' : acl.toUpperCase(), iface: i.id };
-      return i.nvi ? undefined : `（NVI：${i.label} 與 inside 的介面都要 ip nat enable 才會轉換）`;
-    }],
-    ['no ip nat source list [...]', () => { delete dev().nviSrc; }],
-    ['ip nat source static <priv> <pub>', ([priv, pub]) => {
-      const d = dev();
-      if (!d.staticNat) return err('這台設備不支援靜態 NAT');
-      if (parseIp(priv) == null || parseIp(pub) == null) return err('用法：ip nat source static <內部 IP> <公用 IP>');
-      addUnique(d.staticNat, { pub, priv, nvi: true });
-      return undefined;
-    }],
-    ['no ip nat source static <priv> <pub>', ([priv, pub]) => { const d = dev(); if (d.staticNat) d.staticNat = d.staticNat.filter((n) => !(n.nvi && n.priv === priv && n.pub === pub)); }],
+    ['ip nat source <...>', () => err(NO_NVI), HIDE],
     ['no ip nat inside source list <acl> interface <if> [...]', ([, name]) => { const i = ifByName(name); if (isErr(i)) return i; syncNat(); i.natRule = false; setNat(i); return undefined; }],
     ['ip nat pool <name> <start> <end> <...>', ([name, a, b, rest]) => {
       const d = dev();
@@ -4022,6 +4018,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
         const v = ['primary', 'isolated', 'community'].find((x) => x.startsWith(t.toLowerCase()));
         if (!v) return err('用法：private-vlan primary | isolated | community');
         if (S.cur.id === 1) return err('% VLAN 1 不能當成 private VLAN');
+        const ve = pvlanVtpErr(dev());
+        if (ve) return err(ve);
         S.cur.pvlan = v;
         if (v !== 'primary') delete S.cur.assoc;
         return undefined;
@@ -4928,7 +4926,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     nxbgpnbr: [
       ...NXEV.nbr,
       ['address-family ipv4 [...]', () => { const n = (dev().bgp.neighbors || []).find((x) => x.ip === S.cur); if (n) { delete n.afNone; delete n.v4; } S.mode = 'nxbgpnbraf'; return undefined; }],
-      // 剛建立的鄰居先記著「還沒有進過 address-family」：第一個進的是 l2vpn evpn 的話，這個鄰居就只交換 EVPN 的路由
+      // 剛建立的鄰居還沒有 address-family：連線不會建立（停在 Idle）；第一個進的是 l2vpn evpn 的話，這個鄰居就只交換 EVPN 的路由
       ['remote-as <asn>', ([asn]) => { const had = (dev().bgp.neighbors || []).some((x) => x.ip === S.cur); const r = viaBgp(['neighbor', S.cur, 'remote-as', asn]); const n = (dev().bgp.neighbors || []).find((x) => x.ip === S.cur); if (!had && n) n.afNone = true; return r; }],
       ...['remote-as <asn>', 'description <...>', 'update-source <...>', 'ebgp-multihop <n>', 'shutdown', 'allowas-in [...]', 'next-hop-self', 'route-reflector-client', 'send-community [...]', 'default-originate', 'route-map <name> <dir>', 'prefix-list <name> <dir>', 'weight <n>']
         .map((pat) => [pat, (args) => viaBgp(['neighbor', S.cur, ...pat.split(' ').filter((w) => !/^[<[]/.test(w)), ...args.filter((x) => x != null && x !== '').flatMap((x) => String(x).split(/\s+/))])]),
@@ -5585,6 +5583,17 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
   }
 
   SUB.nxbgpnbraf = SUB.nxbgpnbr; // neighbor 底下的 address-family：同一組指令，只是提示字元不同
+  /** write、write memory、copy running-config startup-config（特權模式與設定模式的 do 共用）；不是這幾個指令是 null */
+  const saveCfg = (tok, out) => {
+    const cp = match(tok, 'copy running-config startup-config');
+    if (!cp && !match(tok, 'write') && !match(tok, 'write memory')) return null;
+    saveStartup(dev());
+    // NX-OS 的 copy running-config startup-config：進度條與 Copy complete（IOS 是 Building configuration... [OK]）
+    if (isNexus(dev()) && cp) out.push('[########################################] 100%', 'Copy complete, now saving to disk (please wait)...', 'Copy complete.');
+    else out.push('Building configuration...', '[OK]');
+    if (dev().archive && dev().archive.wm) { const r = archiveRunning(getState(), dev()); if (r.err) out.push(r.err); }
+    return { out, changed: true };
+  };
   const run = (rules, tok, out) => {
     for (const [pattern, fn] of rules) {
       const args = match(tok, pattern);
@@ -5867,14 +5876,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (match(tok, 'configure terminal') || match(tok, 'configure')) { S.mode = 'config'; out.push('Enter configuration commands, one per line.  End with CNTL/Z.'); return done(false); }
       if (t0 === 'config-transaction' && isEdge(dev())) { S.mode = 'config'; out.push('（真的設備會先把這一段的設定收著，commit 才一起生效；這個模擬每一行都立刻生效）'); return done(false); }
       if (match(tok, 'enable') || match(tok, 'disable') || match(tok, 'end') || match(tok, 'terminal <...>')) return done(false);
-      if (match(tok, 'write') || match(tok, 'write memory') || match(tok, 'copy running-config startup-config')) {
-        saveStartup(dev());
-        // NX-OS 的 copy running-config startup-config：進度條與 Copy complete（IOS 是 Building configuration... [OK]）
-        if (isNexus(dev()) && match(tok, 'copy running-config startup-config')) out.push('[########################################] 100%', 'Copy complete, now saving to disk (please wait)...', 'Copy complete.');
-        else out.push('Building configuration...', '[OK]');
-        if (dev().archive && dev().archive.wm) { const r = archiveRunning(getState(), dev()); if (r.err) out.push(r.err); }
-        return done(true);
-      }
+      const saved = saveCfg(tok, out);
+      if (saved) return saved;
       if (match(tok, 'install <...>') || t0 === 'install') return installExec(tok, out);
       const fileCmd = fileExec(tok, text, out);
       if (fileCmd) return fileCmd;
@@ -5959,14 +5962,17 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       S.mode = top ? 'exec' : 'config'; S.cur = null;
       return top ? leave() : done(false);
     }
-    if (t0 === 'do') {
+    // NX-OS 在設定模式可以直接打 exec 的指令，不用加 do（加了也可以）
+    const isExec = (w, n) => w.startsWith(t0) && t0.length >= n;
+    const nxExec = isNexus(dev()) && ((tok.length >= 2 && isExec('show', 2)) || isExec('ping6', 4) || isExec('traceroute6', 5) || isExec('copy', 3) || isExec('clear', 4) || isExec('terminal', 4) || t0 === 'dir');
+    if (t0 === 'do' || nxExec) {
       // 在設定模式下也可以 do copy …、do dir、do write
-      const inner = tok.slice(1);
+      const inner = nxExec ? tok : tok.slice(1);
       if (inner.length && /^(copy|dir|del|verify|wr|show)$/i.test(inner[0].replace(/^(cop|cop?y|del(e(te?)?)?|veri(fy?)?|wri(te?)?|wr)$/i, (m) => ({ cop: 'copy', copy: 'copy', del: 'del', dele: 'del', delet: 'del', delete: 'del', veri: 'verify', verif: 'verify', verify: 'verify', wr: 'wr', wri: 'wr', writ: 'wr', write: 'wr' }[m.toLowerCase()] || m)))) {
-        const r = fileExec(inner, inner.join(' '), out) || (/^wr/i.test(inner[0]) ? (saveStartup(dev()), out.push('Building configuration...', '[OK]'), done(true)) : null);
+        const r = saveCfg(inner, out) || fileExec(inner, inner.join(' '), out);
         if (r) return r;
       }
-      return { out, changed: false, pass: true, doLine: tok.slice(1).join(' ') };
+      return { out, changed: false, pass: true, doLine: inner.join(' ') };
     }
     // 介面模式裡單獨一個 sh 是 shutdown；後面還有字（sh ip int br）才是想看 show
     if (tok.length >= 2 && 'show'.startsWith(t0) && t0.length >= 2) { out.push('% 在設定模式要查看狀態請在前面加 do，例如 do show ip interface brief'); return done(false); }
@@ -6104,7 +6110,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     const partial = /\s$/.test(line) || !tok.length ? '' : tok.pop().toLowerCase();
     const own = S.mode === 'exec'
       ? ['configure terminal', 'write memory', 'copy running-config startup-config', 'reload', 'ping <ip>', ...extra]
-      : [...(SUB[S.mode] || []).map((r) => r[0]), ...CONFIG.map((r) => r[0]), 'end', 'exit', 'permit <...>', 'deny <...>', ...extra.map((c) => 'do ' + c)];
+      : [...(SUB[S.mode] || []).filter((r) => r[2] !== HIDE).map((r) => r[0]), ...CONFIG.filter((r) => r[2] !== HIDE).map((r) => r[0]), 'end', 'exit', 'permit <...>', 'deny <...>', ...(isNexus(dev()) ? ['copy running-config startup-config', 'ping <ip>', ...extra] : []), ...extra.map((c) => 'do ' + c)];
     const words = new Set();
     for (const pattern of own) {
       const pt = pattern.split(' ');
@@ -6429,7 +6435,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
         if (!put) { out.push(`%Error opening ${fsName(d)}:/${src.file} (No such file or directory)`); return { out, changed: false }; }
       }
       const r = transfer(st, d.id, { proto: rem.kind, server: ip, file: rem.file, dir: 'put', bytes: put.size, put, blksize: d.tftpBlk, ...creds });
-      if (!r.ok) return failed(r, 'opening');
+      if (!r.ok) return failed(r, r.mid ? 'writing' : 'opening');
       out.push(bang(r.bytes), copied(r));
       return { out, changed: true, wait: r.secs, xfer: r.res };
     }
@@ -6441,7 +6447,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       const go = (o) => {
         out = o;
         const r = transfer(st, d.id, { proto: rem.kind, server: ip, file: rem.file, dir: 'get', blksize: d.tftpBlk, ...creds });
-        if (!r.ok) return failed(r, 'opening');
+        if (!r.ok) return failed(r, r.mid ? 'reading' : 'opening');
         const need = r.bytes - (exists ? exists.size : 0);
         if (need > flashFree(d)) {
           out.push(`Accessing ${url}...`, `%Error copying ${url} (Not enough space on device)`,
@@ -6456,7 +6462,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       return go(out);
     }
     const r = transfer(st, d.id, { proto: rem.kind, server: ip, file: rem.file, dir: 'get', blksize: d.tftpBlk, ...creds });
-    if (!r.ok) return failed(r, 'opening');
+    if (!r.ok) return failed(r, r.mid ? 'reading' : 'opening');
     if (r.file.kind !== 'config') {
       out.push(`Accessing ${url}...`, `%Error: ${rem.file} 不是設定檔`);
       return { out, changed: false, wait: r.secs, xfer: r.res };
@@ -6662,7 +6668,7 @@ function nxBgpLines(dev) {
     if (n.bfd) o.push('    bfd');
     if (n.shut) o.push('    shutdown');
     o.push(...nbrEvpnLines(n));
-    if (n.v4 === false) continue; // 只有 l2vpn evpn 的鄰居（overlay 專用）
+    if (n.v4 === false || n.afNone) continue; // 只有 l2vpn evpn 的鄰居（overlay 專用），或還沒有任何 address-family
     o.push('    address-family ipv4 unicast');
     if (n.allowAs) o.push(`      allowas-in ${n.allowAs}`);
     if (n.nhSelf) o.push('      next-hop-self');
@@ -6993,7 +6999,6 @@ export function runningConfig(state, dev) {
     if (i.ipFwd) l.push(' ip forward');
     if (i.mpls) l.push(' mpls ip');
     if (i.noLdpAuto) l.push(' no mpls ldp igp autoconfig');
-    if (i.nvi) l.push(' ip nat enable');
     else if (anyNat) l.push(natOut(i) ? ' ip nat outside' : i.ip || i.mode !== 'static' ? ' ip nat inside' : null);
     if (i.helper) l.push(` ip helper-address ${i.helper}`);
     if (i.policyRm) l.push(` ip policy route-map ${i.policyRm}`);
@@ -7204,7 +7209,7 @@ export function runningConfig(state, dev) {
         ...(nd.cdp === false ? [' no cdp enable'] : []), ...(nd.tx === false ? [' no lldp transmit'] : []), ...(nd.rx === false ? [' no lldp receive'] : []),
         i.shut ? ' shutdown' : ' no shutdown', '!');
       for (const s of dev.ifaces.filter((x) => x.bind.t === 'sub' && x.bind.port === p.id)) {
-        o.push(`interface ${longIf(s.label)}`, ...(s.desc ? [` description ${s.desc}`] : []), ` encapsulation dot1Q ${s.bind.vlan}`, ...l3lines(s), '!');
+        o.push(`interface ${longIf(s.label)}`, ...(s.desc ? [` description ${s.desc}`] : []), ...(s.bind.vlan == null ? [] : [` encapsulation dot1Q ${s.bind.vlan}`]), ...l3lines(s), '!');
       }
     }
   }
@@ -7390,8 +7395,7 @@ export function runningConfig(state, dev) {
   for (const i of out) o.push(`ip nat inside source ${i.natMap ? 'route-map ' + i.natMap : 'list ' + natList(i)} interface ${i.mode === 'pppoe' && i.bind.t === 'port' ? 'Dialer1' : longIf(i.label)} overload`);
   for (const [name, p] of Object.entries(dev.natPools || {})) o.push(`ip nat pool ${name} ${p.start} ${p.end} netmask ${fmtMask(p.bits)}`);
   for (const r of dev.natPoolRules || []) o.push(`ip nat inside source list ${r.acl} pool ${r.pool}${r.overload ? ' overload' : ''}`);
-  for (const n of dev.staticNat || []) if (n.pub && n.priv) o.push(`ip nat ${n.nvi ? '' : 'inside '}source static ${n.priv} ${n.pub}`);
-  if (dev.nviSrc) { const wi = dev.ifaces.find((x) => x.id === dev.nviSrc.iface); if (wi) o.push(`ip nat source list ${dev.nviSrc.acl || '1'} interface ${longIf(wi.label)} overload`); }
+  for (const n of dev.staticNat || []) if (n.pub && n.priv) o.push(`ip nat inside source static ${n.priv} ${n.pub}`);
   for (const f of dev.portForwards || []) {
     if (f.port && f.toIp && out[0]) o.push(`ip nat inside source static ${f.proto || 'tcp'} ${f.toIp} ${f.toPort || f.port} interface ${longIf(out[0].label)} ${f.port}`);
   }

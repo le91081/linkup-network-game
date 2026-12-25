@@ -116,7 +116,7 @@ export const LEVELS98 = [
       { type: 'failover', label: 'Spine-1 整台故障：Web 伺服器照樣連得到資料庫', down: ['s1'], test: { type: 'tcp', from: 'web', to: 'db', port: 443 } },
     ],
     hints: [
-      'Leaf-2：show ip bgp summary。兩個鄰居都是 Established，但 10.0.1.2（Spine-1）只給 1 筆（Leaf-1 的）、10.0.2.2（Spine-2）是 0 筆，Leaf-3 的 10.1.3.0/24 不見了；Spine-1 的 show ip bgp 卻有 10.1.3.0/24，AS path 是 65102 —— 和 Leaf-2 自己一樣，被迴圈偵測丟掉。Leaf-3：no router bgp 65102，改用 65103 重建（router-id、address-family ipv4 unicast → network 10.1.3.0/24、maximum-paths 4、兩個 neighbor）；兩台 Spine 上 neighbor 10.0.x.5 的 remote-as 也要改成 65103。',
+      'Leaf-2：show ip bgp summary。兩個鄰居都是 Established，但 10.0.1.2（Spine-1）只給 1 筆（Leaf-1 的）、10.0.2.2（Spine-2）是 0 筆，Leaf-3 的 10.1.3.0/24 不見了；Spine-1 的 show ip bgp 卻有 10.1.3.0/24，AS path 是 65102 —— 和 Leaf-2 自己一樣，被迴圈偵測丟掉。Leaf-3：no router bgp 65102，改用 65103 重建（router-id、address-family ipv4 unicast → network 10.1.3.0/24、maximum-paths 4、兩個 neighbor，每個底下 remote-as 65000 之後都要 address-family ipv4 unicast，不然停在 Idle）；兩台 Spine 上 neighbor 10.0.x.5 的 remote-as 也要改成 65103。',
       'Leaf-1：show ip bgp summary，10.0.2.0 停在 Idle —— remote-as 寫成 65001，Spine-2 是 65000。router bgp 65101 → neighbor 10.0.2.0 → remote-as 65000。',
       '三台 Leaf 都要：router bgp <AS> → address-family ipv4 unicast → maximum-paths 4。show ip bgp 會出現 *m 的那一筆，show ip route bgp 同一個網段有兩個下一站。',
     ],

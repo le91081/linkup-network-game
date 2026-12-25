@@ -136,7 +136,7 @@ const l3IfByName = (d, text) => {
   const hit = m && d.ifaces.find((i) => { const l = split(longIf(i.label)); return l && l[2] === m[2] && l[1].toLowerCase().startsWith(m[1].toLowerCase()); });
   if (hit) return hit;
   const p = portByName(d, name.replace(/\.\d+$/, '')), sub = name.match(/\.(\d+)$/);
-  return p ? d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port')) : undefined;
+  return p ? d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.id === `${p.id}.${+sub[1]}` : x.bind.t === 'port')) : undefined;
 };
 /** 站對站通道（有設定的那種），連同它從哪個介面出去 */
 const cryptoTunnels = (d) => (d.rt.tunnels || []).filter((t) => t.cfg).map((t) => ({ t, iface: t.tif ? d.ifaces.find((i) => i.id === t.tif) : d.ifaces.find((i) => i.rt && i.rt.ip != null && i.rt.ip === t.localIp) }));
@@ -971,7 +971,6 @@ const SHOW = {
     return iosArp(st, d);
   },
   'show ip nat translations': (st, d) => natTable(st, d, false),
-  'show ip nat nvi translations': (st, d) => natTable(st, d, false),
   'show ip nat translations verbose': (st, d) => natTable(st, d, true),
   'show nat64 translations': (st, d) => {
     const rows = nat64Rows(st, d);
@@ -1066,11 +1065,11 @@ const SHOW = {
       `${b.table.length} path entries using ${b.table.length * 136} bytes of memory`, '',
       pad('Neighbor', 16) + pad('V', 5) + pad('AS', 9) + pad('MsgRcvd', 8) + pad('MsgSent', 8) + pad('TblVer', 9) + pad('InQ', 5) + pad('OutQ', 5) + pad('Up/Down', 9) + 'State/PfxRcd'];
     const msgs = (p) => Math.max(1, Math.floor(p.up / 60)) + 3;
-    for (const p of b.peers.filter((x) => x.v4 !== false)) o.push(pad(p.ip, 16) + pad(4, 5) + pad(p.remoteAs, 9) + pad(p.state === 'Established' ? msgs(p) : 0, 8) + pad(p.state === 'Established' ? msgs(p) + 1 : 0, 8) + pad(10 + b.table.length, 9) + pad(0, 5) + pad(0, 5)
+    for (const p of b.peers.filter((x) => x.v4 !== false && !x.noAf)) o.push(pad(p.ip, 16) + pad(4, 5) + pad(p.remoteAs, 9) + pad(p.state === 'Established' ? msgs(p) : 0, 8) + pad(p.state === 'Established' ? msgs(p) + 1 : 0, 8) + pad(10 + b.table.length, 9) + pad(0, 5) + pad(0, 5)
       + pad(p.state === 'Established' ? hms(p.up) : 'never', 9) + (p.state === 'Established' ? String(p.pfx) : p.state));
-    const bad = b.peers.filter((p) => p.state !== 'Established' && p.why && p.v4 !== false);
+    const bad = b.peers.filter((p) => p.state !== 'Established' && p.why && (p.v4 !== false || p.noAf));
     if (bad.length) o.push('', ...bad.map((p) => `（${p.ip}：${p.why}）`));
-    if (b.peers.some((p) => p.v4 === false)) o.push('', `（${b.peers.filter((p) => p.v4 === false).map((p) => p.ip).join('、')} 底下只有 address-family l2vpn evpn，不交換 IPv4 的路由：看 show bgp l2vpn evpn summary）`);
+    if (b.peers.some((p) => p.v4 === false && !p.noAf)) o.push('', `（${b.peers.filter((p) => p.v4 === false && !p.noAf).map((p) => p.ip).join('、')} 底下只有 address-family l2vpn evpn，不交換 IPv4 的路由：看 show bgp l2vpn evpn summary）`);
     const loop = b.peers.filter((p) => p.state === 'Established' && p.loops);
     if (loop.length) o.push('', ...loop.map((p) => `（${p.ip} 送來的 ${p.loops} 筆路，AS_PATH 裡已經有自己的 AS ${b.asn}，當成迴圈丟掉了 (AS_PATH loop)。MPLS VPN 的據點用同一個 AS 時要 neighbor ${p.ip} allowas-in，或請業者 as-override）`));
     return o;
@@ -2340,6 +2339,27 @@ function ifaceDetail(st, d, p) {
     ...(c.crc || c.late ? ['', `（${c.crc ? 'CRC 錯誤與 runts 代表收到的訊框是壞的' : ''}${c.crc && c.late ? '；' : ''}${c.late ? 'late collision 代表這一端是半雙工，卻在訊框送到一半之後才撞到' : ''} — 典型的 duplex mismatch 或線路品質問題）`] : [])];
 }
 
+/** show interfaces <子介面 | VLAN 介面 | Loopback>：沒有自己的實體埠，狀態跟著底下的埠 / VLAN 走 */
+const isVirtIf = (i) => ['sub', 'svi', 'loop'].includes(i.bind.t) && !!i.rt && i.rt.active !== false;
+function virtIfDetail(st, d, i) {
+  const t = i.bind.t, up = !!i.rt.link, L = t === 'svi' ? 'Vlan' + i.bind.vlan : longIf(i.label);
+  const pp = t === 'sub' && d.ports.find((p) => p.id === i.bind.port), par = t === 'sub' && d.ifaces.find((x) => x.bind.t === 'port' && x.bind.port === i.bind.port);
+  const adm = i.shut || (par && par.shut);
+  const mac = i.rt.mac || (d.ifaces.find((x) => x.rt && x.rt.mac) || { rt: {} }).rt.mac || '0000.0000.0000';
+  const hw = t === 'loop' ? 'Loopback' : t === 'svi' ? 'Ethernet SVI' : pp && pp.media === 'rj45' ? 'Gigabit Ethernet' : 'Ten Gigabit Ethernet';
+  return [`${L} is ${adm ? 'administratively down' : up ? 'up' : 'down'}, line protocol is ${!adm && up ? 'up' : 'down'}`,
+    `  Hardware is ${hw}${t === 'loop' ? '' : `, address is ${dotMac(mac)} (bia ${dotMac(mac)})`}`,
+    ...(i.desc ? [`  Description: ${i.desc}`] : []),
+    ...(i.rt.ip != null ? [`  Internet address is ${fmtIp(i.rt.ip)}/${i.rt.bits}`] : []),
+    `  MTU ${t === 'loop' ? 1514 : ipMtu(st, d, i)} bytes, BW ${eigrpBw(st, d, i)} Kbit/sec, DLY ${eigrpDly(st, d, i)} usec,`,
+    '     reliability 255/255, txload 1/255, rxload 1/255',
+    t === 'loop' ? '  Encapsulation LOOPBACK, loopback not set' : t === 'svi' ? '  Encapsulation ARPA, loopback not set' : i.bind.vlan == null ? '  Encapsulation ARPA, loopback not set' : `  Encapsulation 802.1Q Virtual LAN, Vlan ID  ${i.bind.vlan}.`,
+    ...(t === 'loop' ? ['  Keepalive set (10 sec)'] : ['  ARP type: ARPA, ARP Timeout 04:00:00', '  Keepalive not supported']),
+    '  Last clearing of "show interface" counters never',
+    ...(t === 'sub' && i.bind.vlan == null ? ['（還沒有 encapsulation dot1Q：這個子介面不知道自己是哪個 VLAN，不能設 IP 位址，也收不到封包）'] : []),
+    ...(t === 'sub' && !adm && !up && i.bind.vlan != null ? [`（子介面跟著實體埠走：${longIf(pp ? pp.label : i.bind.port)} 沒有 up）`] : [])];
+}
+
 /** 這台設備能不能送 IPv6：有介面啟用了 IPv6 才行。不行的話印出 IOS 的錯誤訊息 */
 function v6Ready(st, d, print) {
   if (st.v6 && d.ifaces.some((i) => i.rt && i.rt.v6 && i.rt.v6.ll != null)) return true;
@@ -2362,7 +2382,7 @@ function ping6Lines(app, d, target, print, line) {
     const p = a == null && portByName(d, nm.replace(/\.\d+$/, ''));
     const si = a != null ? d.ifaces.find((x) => x.rt && x.rt.v6 && (x.rt.v6.ll === a || x.rt.v6.addrs.some((y) => y.ip === a)))
       : /^lo/i.test(nm) ? d.ifaces.find((x) => isLoopback(x) && x.bind.n === +(nm.match(/(\d+)$/) || [])[1])
-        : p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port'));
+        : p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.id === `${p.id}.${+sub[1]}` : x.bind.t === 'port'));
     const v = si && si.rt && si.rt.v6;
     if (!v || v.ll == null) { print('% Invalid source. Must use IPv6 address or full interface name without spaces (e.g. Serial0/1)', 'warn'); return; }
     src = a != null ? a : v.addrs[0] ? v.addrs[0].ip : v.ll;
@@ -2410,7 +2430,7 @@ function sourceIface(d, nm, v6) {
   const p = a == null && portByName(d, nm.replace(/\.\d+$/, ''));
   if (a != null) return d.ifaces.find((x) => x.rt && (v6 ? x.rt.v6 && (x.rt.v6.ll === a || x.rt.v6.addrs.some((y) => y.ip === a)) : x.rt.ip === a)) || null;
   if (/^lo/i.test(nm)) return d.ifaces.find((x) => isLoopback(x) && x.bind.n === +(nm.match(/(\d+)$/) || [])[1]) || null;
-  return (p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port'))) || null;
+  return (p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.id === `${p.id}.${+sub[1]}` : x.bind.t === 'port'))) || null;
 }
 
 /**
@@ -2839,7 +2859,7 @@ function showOrPing(app, devId, line, print) {
       const sub = nm.match(/\.(\d+)$/);
       const si2 = parseIp(nm) != null ? d.ifaces.find((x) => x.rt && x.rt.ip === parseIp(nm))
         : /^lo/i.test(nm) ? d.ifaces.find((x) => isLoopback(x) && x.bind.n === +(nm.match(/(\d+)$/) || [])[1])
-          : p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port'));
+          : p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.id === `${p.id}.${+sub[1]}` : x.bind.t === 'port'));
       if (!si2 || !si2.rt || si2.rt.ip == null) { print(`% Invalid source address- IP address not on any of our up interfaces`, 'warn'); return true; }
       srcIp = si2.rt.ip;
     }
@@ -3097,16 +3117,20 @@ function showOrPing(app, devId, line, print) {
       tunnelDetail(st, d, tu).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
       return true;
     }
+    // 子介面、VLAN 介面、Loopback
+    const vi = name && !portByName(d, name) ? l3IfByName(d, name) : null;
+    if (vi && isVirtIf(vi)) { virtIfDetail(st, d, vi).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre')); return true; }
     const ports = name ? [portByName(d, name)] : d.ports.filter((p) => st.rt.links[d.id + ':' + p.id] || (d.sw && d.sw.ports[p.id] && d.sw.ports[p.id].shut));
     if (name && !ports[0]) { print(`% 找不到介面「${tok.slice(2).join(' ')}」`, 'warn'); return true; }
     for (const p of ports) ifaceDetail(st, d, p).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
+    if (!name) for (const i of d.ifaces.filter(isVirtIf)) virtIfDetail(st, d, i).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     if (!name) for (const i of d.ifaces.filter(isTunIf)) tunnelDetail(st, d, i).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     return true;
   }
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && (tok[1] || '').length >= 3 && 'policy-map'.startsWith(tok[1]) && tok[2] && tok[2].length >= 3 && 'interface'.startsWith(tok[2]) && tok[3]) {
     const p = portByName(d, tok.slice(3).join('').replace(/\.\d+$/, ''));
     const sub = tok.slice(3).join('').match(/\.(\d+)$/);
-    const i = p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port'));
+    const i = p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.id === `${p.id}.${+sub[1]}` : x.bind.t === 'port'));
     if (!i) { print(`% 找不到介面「${tok.slice(3).join(' ')}」`, 'warn'); return true; }
     const lines = policyIfLines(st, d, i);
     (lines.length ? lines : [`（${i.label} 上沒有套用任何 service-policy）`]).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
@@ -3255,7 +3279,7 @@ function showOrPing(app, devId, line, print) {
       for (const x of peer ? [peer] : b.peers) {
         const nc = ((d.bgp || {}).neighbors || []).find((n) => n.ip === x.ip) || {}, us = nc.updSrc && d.ifaces.find((i) => i.id === nc.updSrc);
         [`BGP neighbor is ${x.ip},  remote AS ${x.remoteAs}, ${x.ibgp ? 'internal' : 'external'} link`, ...(x.desc ? [` Description: ${x.desc}`] : []), `  BGP version 4, remote router ID ${x.state === 'Established' ? (() => { const o = Object.values(st.devices).find((y) => y.ifaces.some((i) => i.rt && fmtIp(i.rt.ip) === x.ip)); return o && o.rt.bgp ? fmtIp(o.rt.bgp.rid) : '0.0.0.0'; })() : '0.0.0.0'}`,
-          `  BGP state = ${x.state}${x.state === 'Established' ? `, up for ${hms(x.up)}` : ''}`, '  Last read 00:00:12, last write 00:00:21, hold time is 180, keepalive interval is 60 seconds',
+          `  BGP state = ${x.state}${x.state === 'Established' ? `, up for ${hms(x.up)}` : ''}`, ...(x.noAf ? ['  No address family configured'] : []), '  Last read 00:00:12, last write 00:00:21, hold time is 180, keepalive interval is 60 seconds',
           ...(nc.rrClient ? ['  Route-Reflector Client'] : []), ...(nc.nhSelf ? ['  NEXT_HOP is always this router for eBGP paths'] : []), ...(nc.sendComm ? ['  Community attribute sent to this neighbor'] : []),
           ...(us ? [`  Interface associated: ${longIf(us.label)}（update-source：TCP 179 從這個介面的位址送出）`] : []),
           ...(!x.ibgp ? [`  External BGP neighbor ${nc.multihop ? `may be up to ${nc.multihop} hops away` : 'configured for connected checks (single-hop no-disable-connected-check)'}`] : []),
@@ -3368,7 +3392,7 @@ export function iosRun(app, devId, sess, line, print) {
   if (low === '?' || low === 'help') {
     print(sess.mode === 'exec' ? '可用指令（可以縮寫，例如 conf t、sh ip int br）：' : '這個模式可用的指令（可以縮寫；前面加 no 是取消）：', 'dim');
     sess.help().forEach((c) => print('  ' + c, 'dim'));
-    if (sess.mode !== 'exec') print('  exit 回上一層　end 回到最外層　do show … 在設定模式下查看狀態', 'dim');
+    if (sess.mode !== 'exec') print(`  exit 回上一層　end 回到最外層　${isNexus(app.state.devices[devId]) ? 'show …（NX-OS 在設定模式可以直接打，不用加 do）' : 'do show … 在設定模式下'}查看狀態`, 'dim');
     return {};
   }
   if (low === 'cls' || low === 'clear') return { clear: true };

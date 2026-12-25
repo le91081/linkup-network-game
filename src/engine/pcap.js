@@ -129,6 +129,13 @@ function glbpBytes(x, smac) {
 /** RIP Response：每一筆路由 20 個位元組（v1 不帶遮罩） */
 const ripBytes = (x) => [2, x.ver, 0, 0, ...x.routes.flatMap((r) => [...u16(2), ...u16(0), ...ip4(r.net), ...(x.ver === 2 ? ip4(maskOf(r.bits)) : [0, 0, 0, 0]), 0, 0, 0, 0, ...u32(r.metric)])];
 
+/** TFTP（RFC 1350）：要求（檔名、模式）、資料（區塊編號與內容）、確認、錯誤 */
+function tftpBytes(d) {
+  if (d.op === 'DATA') return [0, 3, ...u16(d.block), ...noise(d.block * 131 + 69, d.n)];
+  if (d.op === 'ACK') return [0, 4, ...u16(d.block)];
+  if (d.op === 'ERROR') return [0, 5, ...u16(d.code), ...ascii(d.msg), 0];
+  return [0, d.op === 'RRQ' ? 1 : 2, ...ascii(d.file || 'file'), 0, ...ascii(d.mode || 'octet'), 0];
+}
 /** UDP 的內容（依埠號） */
 function udpPayload(f, want) {
   const p = (n) => f.sport === n || f.dport === n;
@@ -149,7 +156,7 @@ function udpPayload(f, want) {
     }
   }
   if (f.natt) return [...u32(f.spi || 0x1001), ...u32(1), ...noise(f.spi || 7, Math.max(0, want - 8))];
-  if (p(69) && f.data && f.data.kind === 'tftp') return [0, f.data.op === 'RRQ' ? 1 : 2, ...ascii(f.data.file || 'file'), 0, ...ascii(f.data.mode || 'octet'), 0];
+  if (f.data && f.data.kind === 'tftp') return tftpBytes(f.data);
   if (p(514)) return ascii(`<189>${f.data && f.data.text ? f.data.text : '%SYS-5-CONFIG_I: Configured from console'}`);
   return new Array(Math.max(0, want)).fill(0);
 }

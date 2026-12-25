@@ -461,6 +461,7 @@ function buildRoutes(state, d) {
   for (const s of d.routes || []) {
     const dst = parseIp(s.dst), bits = parseMask(s.mask), via = parseIp(s.via);
     if (dst == null || bits == null) continue;
+    if (+s.ad >= 255 && d.kind !== 'firewall' && !d.junos) continue; // 管理距離 255：不可信，永遠不放進路由表（FortiGate 與 Junos 的數字意思不一樣）
     if (s.track != null && s.track !== '' && !trackUp(state, d, s.track).up) continue; // 追蹤的物件 Down：這條路由從路由表撤掉
     if (via == null) {
       // ip route <網段> <遮罩> Null0：丟棄路由（配合 BGP 的 network、彙總，或把不要的流量丟掉）

@@ -242,6 +242,9 @@ export const configFile = (lines, t) => ({ size: lines.join('\n').length + 1, md
 const WRITE = { c2960cx: 2_200_000, isr4300: 28_000_000, cat9k: 45_000_000, n9k: 60_000_000, FGT_60F: 18_000_000, FGT_100F: 25_000_000 };
 export const writeRate = (d) => WRITE[PLATFORM[d.model]] || 50_000_000;
 
+/** 上傳的檔名裡的目錄（沒有就是空字串） */
+const putDir = (f) => (String(f).includes('/') && !String(f).startsWith('/') ? String(f).slice(0, String(f).lastIndexOf('/')) : '');
+const hasDir = (srv, dir) => Object.prototype.hasOwnProperty.call(srv.fileDirs || {}, dir);
 /**
  * 和 TFTP / FTP 伺服器之間傳一個檔案。
  * o: { proto: 'tftp' | 'ftp' | 'scp' | 'sftp', server（IP 數值）, file, dir: 'get' | 'put', bytes（put 的大小）, user, pass, blksize, put（要寫入的檔案物件）,
@@ -256,9 +259,16 @@ export function transfer(state, devId, o) {
   const data = tftp ? { kind: 'tftp', op: o.dir === 'get' ? 'RRQ' : 'WRQ', file: o.file, ...(o.mode ? { mode: o.mode } : {}) } : { kind: 'out' };
   // ip tftp source-interface：從那個介面（和它的 VRF，例如帶外管理埠的 Mgmt-vrf）送出去
   // server 是 BigInt：IPv6 的伺服器（主機的 tftp 2001:db8::10）
-  const res = typeof o.server === 'bigint' ? transact6(state, devId, o.server, { proto: tftp ? 'udp' : 'tcp', dport: tftp ? 69 : 22, data, ...mgmtSrc6(d, tftp ? 'tftp' : 'scp'), ...(o.spec || {}) })
-    : transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : 22, data, ...mgmtSpec(d, tftp ? 'tftp' : 'scp'), ...(o.spec || {}) });
-  const fail = (err, reason) => ({ ok: false, err, reason, res, secs: tftp ? 30 : 0 });
+  // TFTP 伺服器怎麼回這個要求：沒有那個檔案（或上傳的目錄）就是 ERROR，不然是檔案的大小（決定第一塊裝多少）
+  const tf = tftp ? { tftp: (s) => {
+    const files = s.files || {}, f = files[o.file], par = o.dir === 'get' ? '' : putDir(o.file);
+    if (o.dir === 'get' ? !f : par && !hasDir(s, par)) return { nak: [1, 'File not found'] };
+    return { size: o.dir === 'get' ? f.size : o.bytes || 0, blk: o.blksize };
+  } } : {};
+  const res = typeof o.server === 'bigint' ? transact6(state, devId, o.server, { proto: tftp ? 'udp' : 'tcp', dport: tftp ? 69 : 22, data, ...tf, ...mgmtSrc6(d, tftp ? 'tftp' : 'scp'), ...(o.spec || {}) })
+    : transact(state, devId, { proto: tftp ? 'udp' : 'tcp', dst: o.server, dport: tftp ? 69 : 22, data, ...tf, ...mgmtSpec(d, tftp ? 'tftp' : 'scp'), ...(o.spec || {}) });
+  // mid：要求有回，傳到一半才斷
+  const fail = (err, reason) => ({ ok: false, err, reason, res, secs: tftp ? 30 : 0, ...(res.mid ? { mid: true } : {}) });
   if (!res.ok) return fail(tftp ? 'Timed out' : connErrno(res, devId) === 'refused' ? 'Connection refused' : 'Timed out', res.reason);
   const srv = state.devices[res.responder];
   if (scp && !srv.files) return fail('Connection refused', `${srv.name} 有 SSH，但不是放檔案的伺服器（沒有開 SCP / SFTP 伺服器的角色）`);
@@ -269,10 +279,10 @@ export function transfer(state, devId, o) {
     file = files[o.file];
     if (!file) return fail('No such file or directory', `${srv.name} 上沒有 ${o.file} 這個檔案（有：${Object.keys(files).join('、') || '沒有任何檔案'}）`);
     bytes = file.size;
-  } else if (String(o.file).includes('/') && !String(o.file).startsWith('/')) {
+  } else {
     // 檔名帶著目錄（backup/r1-confg）：伺服器上要先有那個目錄，TFTP / SCP 不會替你建（/ 開頭的是伺服器自己設好的位置，例如 UCS 的 /backups）
-    const parent = String(o.file).slice(0, String(o.file).lastIndexOf('/'));
-    if (parent && !Object.prototype.hasOwnProperty.call(srv.fileDirs || {}, parent)) return fail('No such file or directory', `${srv.name} 上沒有 ${parent} 這個目錄：先在伺服器上建好（電腦上 sftp 進去 mkdir，或 scp -r 整個目錄傳上去）`);
+    const parent = putDir(o.file);
+    if (parent && !hasDir(srv, parent)) return fail('No such file or directory', `${srv.name} 上沒有 ${parent} 這個目錄：先在伺服器上建好（電腦上 sftp 進去 mkdir，或 scp -r 整個目錄傳上去）`);
   }
   // 傳輸要多久：TFTP 一次只送一個區塊（預設 512 位元組），等對方確認才送下一個，所以很慢；FTP 走 TCP，跑得到線路的速度
   const m = throughput(state, res.hops);

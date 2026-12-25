@@ -2,6 +2,7 @@
 import { h, button, toast } from './dom.js';
 import { inp, sel, field, note, del, cardHead, grid2, bind, badge, isIp, isNum, toggle } from './form.js';
 import { fmtIp, parseIp, parseCidr } from '../engine/ip.js';
+import { nbrNoAf } from '../engine/bgp.js';
 
 const fmtNet = (n) => `${fmtIp(n.net)}/${n.bits}`;
 const OWN = 'OWN-PREFIXES';
@@ -60,6 +61,7 @@ export function bgpCard(ctx) {
         h('span', { style: { marginLeft: 'auto' } }, ctx.live(() => { const p = ((dev.rt.bgp || {}).peers || []).find((x) => x.ip === n.ip); return p ? badge(p.state === 'Established' ? 'on' : 'warn', p.state === 'Established' ? (p.v4 === false ? 'Established · 只有 l2vpn evpn' : `Established · 收到 ${p.pfx} 筆`) : p.state) : null; })),
         del(() => { b.neighbors.splice(k, 1); ctx.commit(true); })),
       ctx.live(() => { const p = ((dev.rt.bgp || {}).peers || []).find((x) => x.ip === n.ip); return p && p.state !== 'Established' && p.why ? note('warn', p.why) : null; }),
+      nbrNoAf(n) && button('加上 address-family ipv4 unicast', { small: true, onclick: () => { delete n.afNone; delete n.v4; ctx.commit(true); } }),
       grid2(
         // 改 remote-as 就像在 CLI 重打一次 neighbor … remote-as：鄰居關係會重新建立
         field('對方的 AS (remote-as)', inp(ctx, () => String(n.remoteAs), (v) => {

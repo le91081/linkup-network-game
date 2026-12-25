@@ -821,7 +821,8 @@ function ufwWhy(dev, v) {
   const a = v.at, fam = a.fam || v.fam, p = fam === 'ip6' ? 'ufw6' : 'ufw';
   if (a.table !== 'filter' || !chainOf(tableOf(nfOf(dev), fam, 'filter'), `${p}-user-input`)) return '';
   const F = v.F || {}, proto = F.pnum === 6 ? 'tcp' : F.pnum === 17 ? 'udp' : null, port = proto && F.dport != null ? `${F.dport}/${proto}` : null;
-  const allow = port ? `sudo ufw allow ${port}` : 'sudo ufw allow …';
+  // TFTP 伺服器從新的埠送來的資料：這台收的埠每次都不一樣，放行一個埠沒有用，要照來源放行
+  const allow = F.pkt && F.pkt.toSock ? `sudo ufw allow proto udp from ${fam === 'ip6' ? fmtIp6(F.src) : fmtIp(F.src)}（TFTP 的資料是伺服器從新的埠連過來，這台收的埠每次都不一樣，所以照來源放行）` : port ? `sudo ufw allow ${port}` : 'sudo ufw allow …';
   if (a.chain === `${p}-user-limit`) return `。這是 ufw limit 的規則：同一個來源 30 秒內第 6 次連進來就被拒絕（ufw-user-limit 的 REJECT），過一陣子再連就好`;
   if (a.chain.startsWith(`${p}-user-`)) return `。這是 ufw 的規則（sudo ufw status numbered 看得到是哪一條，sudo ufw delete 編號 刪掉）`;
   if (a.chain.startsWith(`${p}-reject-`)) return `。這台的 ufw 啟用中，Default 的政策是 reject：沒有放行它的規則，就由 ${a.chain} 拒絕。要放行：${allow}`;

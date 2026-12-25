@@ -228,12 +228,13 @@ export const classify = (d, ip, vlan) => ipSgt(d, ip) ?? (vlan != null ? vlanSgt
 /**
  * 封包到了執行的那一台 E 時，來源的 SGT：E 自己有這個來源的 IP 對應就用它；
  * 不然看訊框是從哪個埠進來的：兩端都 cts manual（對面 propagate、這一端 trusted），訊框帶著對面分類出的 SGT；
- * 這一端沒有 trusted 就換成 policy static sgt。都沒有就是 0（Unknown）
+ * 這一端沒有 trusted 就換成 policy static sgt。都沒有就是 0（Unknown）。reply：這是回覆的封包，只看回程走過的那幾段
  */
-export function srcSgt(state, E, hops, src) {
+export function srcSgt(state, E, hops, src, reply = false) {
+  const same = (h) => !!h.reply === !!reply;
   const own = ipSgt(E, src);
   if (own != null) return { sgt: own, how: `${E.name} 自己的 IP 對應` };
-  const last = [...hops].reverse().find((h) => h.to === E.id && h.cable && !h.reply);
+  const last = [...hops].reverse().find((h) => h.to === E.id && h.cable && same(h));
   if (!last) return { sgt: 0, how: '' };
   // 主機直接接在 E 的 access 埠上：照那個埠的 VLAN 分類（cts role-based sgt-map vlan-list）
   const host = state.devices[last.from], av = host && host.kind === 'host' ? accessVlan(E, last.toPort) : null;
@@ -243,16 +244,16 @@ export function srcSgt(state, E, hops, src) {
   if (!mine.cts.trusted && mine.cts.sgt) return { sgt: mine.cts.sgt, how: `${E.name} 的 ${last.toPort} 不信任對面，一律當成 SGT ${mine.cts.sgt}` };
   if (!(theirs && theirs.cts && theirs.cts.propagate !== false)) return { sgt: 0, how: `${P ? P.name : '對面'} 的 ${last.fromPort} 沒有 cts manual（或 no propagate sgt）：送過來的訊框沒有帶 SGT` };
   // 對面替來源分類（它自己的 IP 對應，或來源進到它的那個 VLAN）
-  const firstIn = hops.find((h) => h.to === P.id && h.cable && !h.reply);
+  const firstIn = hops.find((h) => h.to === P.id && h.cable && same(h));
   const sg = classify(P, src, firstIn ? firstIn.tag ?? accessVlan(P, firstIn.toPort) : null);
   return sg != null ? { sgt: sg, how: `${P.name} 分類成 SGT ${sg}，用 inline tagging 帶過來` } : { sgt: 0, how: `${P.name} 沒有替這個來源分類` };
 }
 const accessVlan = (d, pid) => { const pc = d.sw && d.sw.ports[pid]; return pc && pc.mode !== 'trunk' ? +pc.vlan || 1 : null; };
-/** SGACL：在 E 上，從 src 送往 dst（dst 在 E 的 VLAN outVlan 上）。回傳 { drop, note } */
+/** SGACL：在 E 上，從 src 送往 dst（dst 在 E 的 VLAN outVlan 上）。沒有連線的狀態：回覆的封包也照「回覆方的 SGT → 收的人的 SGT」比對。回傳 { drop, note } */
 export function sgaclCheck(state, E, hops, pkt, outVlan, given) {
   const c = E.cts;
   if (!c || !c.enforce) return {};
-  const s = given || srcSgt(state, E, hops, pkt.src), dSgt = classify(E, pkt.dst, outVlan) ?? 0;
+  const s = given || srcSgt(state, E, hops, pkt.src, pkt.reply), dSgt = classify(E, pkt.dst, outVlan) ?? 0;
   const perm = c.perms.find((p) => p.from === s.sgt && p.to === dSgt);
   const cnt = ((state.dyn ||= {}).ctsCnt ||= {}), key = `${E.id}|${s.sgt}|${dSgt}`;
   if (!perm) { (cnt[key] ||= { permit: 0, deny: 0 }).permit++; return { note: `TrustSec：來源 SGT ${s.sgt || '0 (Unknown)'}${s.how ? `（${s.how}）` : ''} → 目的 SGT ${dSgt || '0 (Unknown)'}：沒有對應的 SGACL，照預設放行` }; }
@@ -261,7 +262,7 @@ export function sgaclCheck(state, E, hops, pkt, outVlan, given) {
       const hit = (a.proto === 'ip' || a.proto === pkt.proto) && (a.port == null || a.port === pkt.dport);
       if (!hit) continue;
       const c2 = (cnt[key] ||= { permit: 0, deny: 0 });
-      if (a.act === 'deny') { c2.deny++; return { drop: `${E.name} 的 TrustSec：來源 SGT ${s.sgt}（${s.how}）→ 目的 SGT ${dSgt}，SGACL ${name} 的「deny ${a.proto}${a.port ? ' dst eq ' + a.port : ''}」擋下` }; }
+      if (a.act === 'deny') { c2.deny++; return { drop: `${E.name} 的 TrustSec：來源 SGT ${s.sgt}（${s.how}）→ 目的 SGT ${dSgt}，SGACL ${name} 的「deny ${a.proto}${a.port ? ' dst eq ' + a.port : ''}」擋下${pkt.reply ? '了回覆的封包（SGACL 沒有連線的狀態：去程放行，回覆還是要照這一格再比對一次）' : ''}` }; }
       c2.permit++;
       return { note: `TrustSec：SGT ${s.sgt} → ${dSgt}，SGACL ${name} 的「permit ${a.proto}${a.port ? ' dst eq ' + a.port : ''}」放行` };
     }

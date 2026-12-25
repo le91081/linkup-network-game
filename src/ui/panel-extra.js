@@ -378,7 +378,7 @@ export function portAdvanced(ctx, p, pc) {
       toggle(ctx, () => loopGuardOn(dev, p.id), (v) => { pc.loopguard = v; if (v) pc.rootguard = false; }, 'Loop Guard（原本的 Root / Alternate 埠收不到 BPDU 時擋下來，不會變成 Designated）'),
       toggle(ctx, () => pc.bpdufilter === true, (v) => { if (v) pc.bpdufilter = true; else delete pc.bpdufilter; }, 'BPDU Filter（不送也不收 BPDU，等於這個埠沒有 STP：接到交換器會形成迴圈）'),
       toggle(ctx, ...bind(pc, 'dot1x'), '802.1X（通過 RADIUS 驗證才放行）'),
-      toggle(ctx, ...bind(ps, 'on'), 'Port Security（限制這個埠後面最多幾個 MAC）', { rerender: true })),
+      toggle(ctx, () => !!ps.on, (v) => { if (v && /^dynamic/.test(pc.mode)) { toast(`${dev.name} ${p.label} 是動態模式（DTP）：Port Security 只能開在 Access 或 Trunk 的埠，先把上面的「模式」改成 Access`, 'bad'); return; } ps.on = v; }, 'Port Security（限制這個埠後面最多幾個 MAC）', { rerender: true })),
     ctx.live(() => [
       errdisCard(ctx, p),
       dev.rt.err[p.id] === 'root' && note('warn', 'root-inconsistent：對面的交換器宣稱自己是更優先的根橋，Root Guard 把這個埠擋下了。對方不再搶根橋之後會自動恢復。'),

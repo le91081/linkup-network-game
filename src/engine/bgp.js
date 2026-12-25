@@ -25,6 +25,10 @@ import { parseIp, fmtIp, sameNet } from './ip.js';
 import { plHit, aclRouteHit, rmRoute, ospfInternal } from './policy.js';
 import { bfdDetect } from './ospf.js';
 
+/** NX-OS：鄰居底下一個 address-family 都沒有，不會去建立連線（show 會寫 No address family configured） */
+export const nbrNoAf = (n) => !!n.afNone || (n.v4 === false && !n.evpn);
+export const NO_AF = 'No address family configured：這個鄰居底下還沒有 address-family，NX-OS 不會建立連線。在 neighbor 底下加上 address-family ipv4 unicast（只交換 EVPN 的鄰居是 address-family l2vpn evpn）';
+
 export const BGP_UP = 10; // 設定好之後：TCP 三向交握、OPEN、KEEPALIVE，大約十秒進到 Established
 export const BGP_HOLD = 180; // 對方沒有消息（線路沒斷，只是路上不通）：hold time 到了才斷
 const AD_EBGP = 20, AD_IBGP = 200;
@@ -200,6 +204,7 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
     const ip = parseIp(n.ip), ibgp = peer.ibgp;
     if (ip == null) { peer.why = '鄰居的 IP 位址不正確'; return; }
     if (n.shut) { peer.state = 'Idle (Admin)'; peer.why = 'neighbor shutdown'; return; }
+    if (nbrNoAf(n)) { peer.noAf = true; peer.why = NO_AF; return; }
     // eBGP：TTL 1，對方要在直連的網段上（ebgp-multihop、disable-connected-check 例外）
     if (!ibgp && !n.multihop && !n.dcc && !connIf(d, ip)) {
       peer.why = `沒有直連的介面通往 ${n.ip}：eBGP 預設只和直連的鄰居建立關係（TTL 1）。用 Loopback 建立 eBGP 要 neighbor ${n.ip} ebgp-multihop 2，再加上 update-source 與往對方 Loopback 的路由`;
@@ -215,6 +220,7 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
     if (!back) { peer.state = 'Active'; peer.why = `${o.name} 沒有把這台（${fmtIp(src.ip)}）設成鄰居，拒絕了連線`; return; }
     const key = [d.id + '>' + n.ip, o.id + '>' + back.ip].sort().join('|');
     const rec = tbl[key];
+    if (nbrNoAf(back)) { peer.state = 'Active'; peer.why = `${o.name} 的鄰居 ${back.ip} 底下沒有 address-family，不會和這一端建立連線（NX-OS：No address family configured）`; if (rec) delete tbl[key]; return; }
     if (+n.remoteAs !== +co.asn) { peer.state = 'Idle'; peer.why = `對方的 AS 是 ${co.asn}，不是設定的 ${n.remoteAs}（OPEN 訊息裡的 AS 不符：Bad Peer AS）`; if (rec) delete tbl[key]; return; }
     if (+back.remoteAs !== +c.asn) { peer.state = 'Idle'; peer.why = `${o.name} 以為這一端是 AS ${back.remoteAs}，但這一端是 AS ${c.asn}`; if (rec) delete tbl[key]; return; }
     // 兩個方向任何一個連得起來就行：這一端主動連（從 src 到 n.ip，對面要認得 src），或對面主動連過來（對面的來源要剛好是 n.ip）

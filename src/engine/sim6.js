@@ -23,6 +23,7 @@ import { computeOspf6 } from './ospf.js';
 
 import { raBlocked } from './l2sec.js';
 import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO, ephPort, httpConv, REJECT_CODE, selfReject } from './sim.js';
+import { tftpPlan, tftpText } from './sim/tftp.js';
 import { fmtIp } from './ip.js';
 import { CATALOG } from './model.js';
 import { polOn } from './sdwan.js';
@@ -551,6 +552,22 @@ function zbf6(state, ctx, dev, inIf, outIf, pkt) {
     if (pkt.reply && !pkt.ack && !pkt.fin) say(`ZBF：zone-pair ${e.zp} 的 class ${e.zcls} inspect 記下了這條連線，回程自動放行`);
     return '';
   }
+  const add = (zp, zcls) => {
+    const rec = { proto: pkt.proto, src: a, sport: ap, dst: b, dport: bp, zp, zcls, st: pkt.proto === 'tcp' ? 'syn' : 'open', t0: now, t: now, inIf: lab(inIf), outIf: lab(outIf) };
+    if (ctx.quiet) { (ctx.zs ||= []).push({ ...rec, dev: dev.id, q: true }); return; }
+    const tbl = (((state.dyn ||= {}).zbf6 ||= {})[dev.id] = zbf6Rows(state, dev));
+    tbl.push(rec);
+    if (tbl.length > 200) tbl.shift();
+  };
+  // TFTP：伺服器從新的埠回來。送到 UDP 69 的要求是 match protocol tftp（inspect）的 class 記下的，才認得
+  if (pkt.rel6 && pkt.rel6.tftp && !pkt.reply) {
+    const c = live.find((x) => x.proto === 'udp' && x.src === b && x.sport === bp && x.dst === a && x.dport === 69);
+    if (c && ((dev.zbf.cmaps[c.zcls] || {}).match || []).some((m) => m.t === 'protocol' && m.v === 'tftp')) {
+      add(c.zp, c.zcls);
+      say(`ZBF：zone-pair ${c.zp} 的 class ${c.zcls} 有 match protocol tftp（inspect）—— 路由器看過送到 UDP 69 的要求，替伺服器從新的埠（${ap}）回來的資料開了洞`);
+      return '';
+    }
+  }
   const z = zbfCheck(dev, inIf, outIf, pkt, zbfAcl6(dev, ctx.quiet), ctx.quiet);
   if (!z.ok) {
     if (!z.pair) return z.reason + '。IPv6 也一樣：介面加進 zone 之後，IPv4 與 IPv6 都照 zone-pair 走';
@@ -568,13 +585,7 @@ function zbf6(state, ctx, dev, inIf, outIf, pkt) {
       const zn = (i) => (i ? i.zone : 'self');
       return `${dev.name} 的 zone-pair ${z.pair}（${zn(inIf)} → ${zn(outIf)}）用 class ${z.cls} inspect，但是 inspect 的連線表裡沒有這條連線：${what}會被丟掉 —— 只有新連線的第一個封包能建立紀錄；記下的連線閒置太久也會被移除（TCP 3600 秒、UDP 30 秒、ICMP 10 秒）${pkt.reply ? '。去程如果是 pass（無狀態），回程要用 pass 放行；去程用 inspect 的話回程會自動放行' : ''}`;
     }
-    const rec = { proto: pkt.proto, src: a, sport: ap, dst: b, dport: bp, zp: z.pair, zcls: z.cls, st: pkt.proto === 'tcp' ? 'syn' : 'open', t0: now, t: now, inIf: lab(inIf), outIf: lab(outIf) };
-    if (ctx.quiet) (ctx.zs ||= []).push({ ...rec, dev: dev.id, q: true });
-    else {
-      const tbl = (((state.dyn ||= {}).zbf6 ||= {})[dev.id] = zbf6Rows(state, dev));
-      tbl.push(rec);
-      if (tbl.length > 200) tbl.shift();
-    }
+    add(z.pair, z.cls);
     say(`ZBF：zone-pair ${z.pair} 的 class ${z.cls} → inspect（記下連線，回程自動放行）`);
   } else if (first || (pkt.reply && !pkt.ack)) say(`ZBF：zone-pair ${z.pair} 的 class ${z.cls} → pass${pkt.reply ? '' : '（無狀態：回程要另外放行）'}`);
   return '';
@@ -616,7 +627,7 @@ function forward6(state, ctx, startId, pkt) {
     }
     if (isLocal6(dev, pkt.dst)) {
       // 給路由器自己的（self zone）：有指向 self 的 zone-pair 才檢查，和 IPv4 一樣
-      if (inIf && dev.kind === 'router' && !pkt.reply && zbfActive(dev)) {
+      if (inIf && dev.kind === 'router' && !pkt.reply && !pkt.toSock && zbfActive(dev)) {
         const why = zbf6(state, ctx, dev, inIf, null, pkt);
         if (why) return drop(why);
       }
@@ -678,9 +689,9 @@ function forward6(state, ctx, startId, pkt) {
     if (inIf && dev.kind === 'firewall' && !pkt.reply && !pkt.ack) {
       // FTP 的資料連線：session helper 看得懂控制連線上的 EPSV / EPRT，照放行控制連線（TCP 21）的那一條政策開洞；
       // 主動模式是伺服器連回來（rev），方向和控制連線相反
-      const v = pkt.rel6 ? (pkt.rel6.rev ? fw6Filter(dev, r.iface, inIf, { ...pkt, src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: 21 }) : fw6Filter(dev, inIf, r.iface, { ...pkt, dport: 21 })) : fw6Filter(dev, inIf, r.iface, pkt);
-      if (!v.ok) return drop(pkt.rel6 ? `${dev.name} 沒有放行這條 FTP 資料連線：${v.reason}` : v.reason);
-      ctx.log.push({ dev: dev.id, kind: 'info', text: pkt.rel6 ? `${dev.name} 的 FTP session helper 看過控制連線上的 ${pkt.rel6.rev ? 'EPRT' : 'EPSV'}，認得這條資料連線（${fmtIp6(pkt.src)} 埠 ${pkt.sport} → 埠 ${pkt.dport}）：跟著允許控制連線的政策 #${v.rule} 放行` : `${dev.name} 的政策 #${v.rule} 允許這個 IPv6 連線` });
+      const v = pkt.rel6 ? (pkt.rel6.rev ? fw6Filter(dev, r.iface, inIf, { ...pkt, src: pkt.dst, dst: pkt.src, sport: pkt.dport, dport: pkt.rel6.tftp ? 69 : 21 }) : fw6Filter(dev, inIf, r.iface, { ...pkt, dport: 21 })) : fw6Filter(dev, inIf, r.iface, pkt);
+      if (!v.ok) return drop(pkt.rel6 ? `${dev.name} 沒有放行這條 ${pkt.rel6.tftp ? 'TFTP 伺服器從新的埠回來的' : 'FTP '}資料連線：${v.reason}` : v.reason);
+      ctx.log.push({ dev: dev.id, kind: 'info', text: pkt.rel6 && pkt.rel6.tftp ? `${dev.name} 的 TFTP session helper 看過送到 UDP 69 的要求，認得伺服器從新的埠（${pkt.sport}）回來的封包：跟著允許那個要求的政策 #${v.rule} 放行` : pkt.rel6 ? `${dev.name} 的 FTP session helper 看過控制連線上的 ${pkt.rel6.rev ? 'EPRT' : 'EPSV'}，認得這條資料連線（${fmtIp6(pkt.src)} 埠 ${pkt.sport} → 埠 ${pkt.dport}）：跟著允許控制連線的政策 #${v.rule} 放行` : `${dev.name} 的政策 #${v.rule} 允許這個 IPv6 連線` });
     }
     // IOS 的 Zone-Based Firewall 也管 IPv6：同一套 zone 與 zone-pair（路由器自己送出的不檢查，和 IPv4 一樣）
     if (inIf && dev.kind === 'router' && zbfActive(dev)) {
@@ -959,6 +970,34 @@ function ispPath6(net, dst, rxIf) {
  * 回傳 { ok, reason, failDev, failCode, unr（收到的 ICMPv6 錯誤）, log, hops, l3, responder, rxIf, phase, srcIp（這台選的來源位址） }
  */
 let seq6 = 0;
+/** TFTP 的要求到了伺服器之後（和 sim/transact.js 的 tftpRun 一樣）：伺服器從新的埠送第一個封包，用戶端再回到那個新的埠 */
+function tftpRun6(state, ctx, { spec, req, target, fromId, rxIf }) {
+  const src = state.devices[fromId], q = req.data && req.data.kind === 'tftp' ? req.data : null;
+  const plan = tftpPlan(state, target, `${fmtIp6(req.src)}.${req.sport}`, q, spec.tftp ? spec.tftp(target) : null), Y = plan.port;
+  const c2 = { ...ctx, hops: [], l3: [], rttl: undefined };
+  const fin = (r) => { ctx.hops.push(...c2.hops.map((h) => ({ ...h, reply: !h.reply, ...(h.port === req.sport ? { port: Y } : {}) }))); return { responder: target.id, rxIf, sport: req.sport, tftp: { port: Y, op: plan.first.data.op }, ...r }; };
+  const mk = (p) => ({ proto: 'udp', data: p.data, len: 48 + p.pay, toSock: true, rel6: { tftp: true, rev: true } });
+  const one = { ...mk(plan.first), src: req.dst, dst: req.src, sport: Y, dport: req.sport, hl: 64 - (ctx.isp ? ctx.isp.hops.length + 1 : 0), reply: false };
+  ctx.log.push({ dev: target.id, kind: 'rx', text: `收到 TFTP 的要求。${target.name} 替這次傳輸另外開一個新的埠 ${Y}（不是從 69 回），送出 ${tftpText(plan.first.data)} 到 [${fmtIp6(one.dst)}]:${one.dport}` });
+  const a = forward6(state, c2, target.id, one);
+  if (!a.ok || a.dev !== fromId) {
+    return fin({ ok: false, delivered: true, phase: 'data', failDev: a.dev, reason: `要求到了 ${target.name} 的 UDP 69，但是它從新的埠 ${Y} 送回來的封包到不了 ${src.name}：${a.ok ? `被送到 ${state.devices[a.dev].name}` : a.reason}` });
+  }
+  if (plan.nak) {
+    ctx.log.push({ dev: fromId, kind: 'info', text: `收到 ${tftpText(plan.first.data)}` });
+    return fin({ ok: true, nak: plan.nak });
+  }
+  const two = { ...mk(plan.second), src: one.dst, dst: one.src, sport: one.dport, dport: Y, hl: 64, reply: true };
+  ctx.log.push({ dev: fromId, kind: 'tx', text: `收到 ${tftpText(plan.first.data)}，送出 ${tftpText(plan.second.data)} 到 [${fmtIp6(two.dst)}]:${Y}（伺服器的新埠）` });
+  const b = forward6(state, c2, fromId, two);
+  if (!b.ok || b.dev !== target.id) {
+    if (plan.whole) { ctx.log.push({ dev: fromId, kind: 'ok', text: '檔案只有一塊：用戶端已經收完了，最後的確認沒有送到，只有伺服器不知道' }); return fin({ ok: true }); }
+    return fin({ ok: false, delivered: true, mid: true, phase: 'data', failDev: b.dev, reason: `${target.name} 收下要求之後改用新的埠 ${Y}，${src.name} 送往那個埠的${plan.put ? '資料' : '確認'}到不了：${b.ok ? `被送到 ${state.devices[b.dev].name}` : b.reason}` });
+  }
+  ctx.log.push({ dev: target.id, kind: 'ok', text: `${target.name} 收到${plan.put ? '第一塊資料' : '確認'}：TFTP 的傳輸走得通（用戶端的埠 ${two.sport} ↔ 伺服器的新埠 ${Y}）` });
+  return fin({ ok: true });
+}
+
 export function transact6(state, fromId, dst, spec = {}) {
   const ctx = { log: [], hops: [], l3: [], quiet: !!spec.quiet };
   const src = state.devices[fromId];
@@ -1072,6 +1111,7 @@ export function transact6(state, fromId, dst, spec = {}) {
     }
     return done(res);
   }
+  if (proto === 'udp' && req.dport === 69) return done(tftpRun6(state, ctx, { spec, req, target, fromId, rxIf: a.rxIf }));
   // 回應方從哪個介面回（Echo reply 和請求一樣大；SYN-ACK 帶著自己的 MSS）
   const peerIf = (lookup6(target, from, dst) || {}).iface || a.rxIf || null;
   const rep = { src: dst, dst: from, hl: 64, reply: true, proto, sport: req.dport, dport: sport, icmp: proto === 'icmp' ? 'echo-reply' : undefined, ...echo,

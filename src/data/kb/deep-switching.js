@@ -256,7 +256,7 @@ export const DEEP_SWITCHING = {
       h: '設定與限制',
       list: [
         '一個主要 VLAN 可以有很多個 community VLAN，但只能有一個 isolated VLAN。',
-        'VTP 要是 transparent（或版本 3）才能建立 Private VLAN。',
+        'VTP 版本 1、2 要是 transparent（或 off）才能建立 Private VLAN；版本 3 可以，但不能是 client，也不能開 pruning。',
         '跨交換器時，Trunk 上要同時帶主要與次要 VLAN。',
         '閘道那一端如果是路由器的 SVI，要把次要 VLAN 對應到主要 VLAN 的 SVI（private-vlan mapping）。',
         '只需要「同一台交換器上的埠互相不通」的話，switchport protected 是比較輕量的替代方案。',

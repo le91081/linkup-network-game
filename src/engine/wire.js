@@ -336,6 +336,8 @@ function snmpRawInfo(b) {
   } catch { return null; }
 }
 const NTP_MODE = ['reserved', 'symmetric active', 'symmetric passive', 'client', 'server', 'broadcast', 'reserved for NTP control message', 'reserved for private use'];
+const tftpInfo = (d) => (d.op === 'DATA' ? `Data Packet, Block: ${d.block}${d.last ? ' (last)' : ''}` : d.op === 'ACK' ? `Acknowledgement, Block: ${d.block}` : d.op === 'ERROR' ? `Error Code, Code: ${TFTP_ERR[d.code] || 'Unknown (' + d.code + ')'}, Message: ${d.msg}`
+  : `${d.op === 'RRQ' ? 'Read' : 'Write'} Request, File: ${d.file}, Transfer type: ${d.mode || 'octet'}`);
 const TFTP_OP = { 1: 'Read Request', 2: 'Write Request', 3: 'Data Packet', 4: 'Acknowledgement', 5: 'Error Code', 6: 'Option Acknowledgement' };
 const TFTP_ERR = { 0: 'Not defined', 1: 'File not found', 2: 'Access violation', 3: 'Disk full or allocation exceeded', 4: 'Illegal TFTP Operation', 5: 'Unknown transfer ID', 6: 'File already exists', 7: 'No such user', 8: 'Option negotiation failed' };
 /** NetBIOS 名稱（第一層編碼：每個位元組拆成兩個 'A' + 半個位元組） */
@@ -573,7 +575,7 @@ export function infoOf(f) {
   if (f.proto === 'tcp' && f.rst) return `${f.sport} → ${f.dport} [RST, ACK] Seq=${f.seq ?? 1} Ack=${f.ackno ?? 1} Win=0 Len=0`;
   if (f.proto === 'tcp') return `${f.retx ? '[TCP Retransmission] ' : ''}${f.sport} → ${f.dport} ${flags(f)} Seq=${f.seq ?? (f.ack ? 1 : 0)}${f.ack || f.reply ? ` Ack=${f.ackno ?? 1}` : ''} Win=${winOf(f)} Len=0${f.mss && !f.ack ? ` MSS=${f.mss}` : ''}`;
   if (name === 'DNS') return f.reply ? 'Standard query response A' : 'Standard query A';
-  if (name === 'TFTP') return f.data && f.data.kind === 'tftp' ? `${f.data.op === 'RRQ' ? 'Read' : 'Write'} Request, File: ${f.data.file}, Transfer type: ${f.data.mode || 'octet'}` : 'Acknowledgement, Block: 1';
+  if (name === 'TFTP') return f.data && f.data.kind === 'tftp' ? tftpInfo(f.data) : 'Acknowledgement, Block: 1';
   if (name === 'SNMP') return snmpInfo(f);
   return `${f.sport} → ${f.dport} Len=${payload(f, f.v6 ? 62 : 42)}`;
 }

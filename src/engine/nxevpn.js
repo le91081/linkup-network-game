@@ -72,7 +72,7 @@ function delRt(list, v) {
 /** 關掉 nv overlay evpn 的時候，跟著拿掉靠它的設定 */
 export function nxevOff(d) {
   delete d.nvEvpn; delete d.evpn;
-  if (d.bgp) { delete d.bgp.evpn; for (const n of d.bgp.neighbors || []) { delete n.evpn; if (n.v4 === false) delete n.v4; } }
+  if (d.bgp) { delete d.bgp.evpn; for (const n of d.bgp.neighbors || []) delete n.evpn; } // 只有 l2vpn evpn 的鄰居從此沒有 address-family，會停在 Idle
   if (d.nve) { delete d.nve.hostBgp; for (const m of d.nve.members || []) { if (m.ir === 'bgp') m.ir = null; delete m.arpSup; } }
 }
 

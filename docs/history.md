@@ -338,3 +338,20 @@
 - 模擬本身的錯：Root Guard 只看全域的優先權（改看每個 VLAN）、GLBP 的權重和實際分配無關（改成照 ARP 的先後加權輪流）、`ip dhcp excluded-address` 對設好的位址池沒有作用、PPPoE 的線路固定 IP 也上得了網、單向光纖收不到的那一端還在計數、`ping` 的 size 少算 28 個位元組、FortiGate 設定檔回頭改一欄會被丟掉、三相電的相電壓（415 ÷ √3 = 240 V）、DNS 過濾的封鎖頁面連不到、第二組 HSRP 默默蓋掉第一組
 - 文字和畫面不符：提示說看得到的紀錄開場沒有、筆數不對、繞路的其實是 1 樓（10-6）、Rocky 其實是 Ubuntu，以實際的輸出為準改寫
 - 測試：單元測試新的九段（逐關檢查，照領域分），大多數的修正都有一個「以前會過、現在不會過」或「以前不會過、現在會過」的例子；瀏覽器端測試多一個檔（e2e/ui-stage70.spec.mjs，6 項）。完整的測試：單元測試 4680 項、瀏覽器端測試 1063 項全部通過
+
+## 照真機改的 10 項（2026-12-25）
+
+逐關檢查查到、和真實設備不一樣的 10 項，你決定全部照真機改。關卡的解法、提示、說明、測驗與知識庫一起改，每一步都有單元測試：
+
+- (w1) Nexus 的設定模式直接打 `show`、`ping`、`traceroute`、`copy`、`clear`、`terminal`、`dir` 就會執行，不用加 `do`（加了也可以），`?` 也列得出來；IOS 照舊要 `do`
+- (w2) SGACL 沒有連線的狀態：回覆的封包也照「回覆方的 SGT → 收的人的 SGT」比對（engine/cts.js、sim/forward.js）。15-8 擋了「外包 → 員工」之後，員工主動連外包也收不到回覆，失敗的原因寫得出是回覆被擋
+- (w3) VTP 版本 1 / 2 的 server、client 模式不能設 Private VLAN，要先 `vtp mode transparent`（或 off）；版本 3 不能是 client、不能開 pruning。反過來有 Private VLAN 時不能切回去、不能開 pruning。6-12 的解法多了這一步，圖形介面用同一個檢查
+- (w4) TFTP 的資料走新的埠：要求送到 UDP 69，伺服器替這次傳輸另外開一個埠回來，確認（或上傳的資料）也送到那個埠（新的 engine/sim/tftp.js，IPv4 與 IPv6 都是）。只放行 `eq tftp` 的 ACL 擋得住資料，6-9 的解法多放行 `gt 1023`；FortiGate 的 session helper、IOS 與家用路由器的 NAT、ZBF 的 `match protocol tftp` 會自己開洞，主機的 ufw 不會。封包擷取看得到 Data Packet、Acknowledgement、Error Code，copy 失敗分得出 `%Error opening`（要求到不了）與 `%Error writing / reading … (Timed out)`（資料到不了）。主機的 ufw 擋下時提示照來源放行，因為收的埠每次都不一樣
+- (w5) Nexus 的 BGP 鄰居底下一個 address-family 都沒有就停在 Idle，`show ip bgp neighbors` 印 `No address family configured`；路由分頁有按鈕可以補上
+- (w6) 動態模式（DTP）的埠不能開 Port Security（`Command rejected: … is a dynamic port.`），開了之後也不能改回動態；policy-map 還在用的 class-map 不能刪
+- (w7) 拿掉 NVI（`ip nat enable`、`ip nat source …`）：遊戲裡的路由器都是 IOS XE，沒有這個功能。指令回 Invalid input 並說明改用 split DNS；存檔格式升到版本 4，舊存檔裡的 NVI 設定載入時拿掉，其他的 NAT 不動
+- (w8) 子介面沒有 `encapsulation dot1Q` 不收 IP 位址，編號只是名稱、VLAN 由 encapsulation 決定；介面分頁標出「還沒有 VLAN」，可以直接補
+- (w9) 管理距離 255 的靜態路由留在設定裡，不放進路由表（FortiGate 與 Junos 的數字意思不同，不受影響）
+- (w10) VTP 版本 3 的 pruning 每一台各自開（server、client 都可以），對面沒有開的 Trunk 照送，擴充範圍的 VLAN 不 prune；10-17 多一個目標看四台都開了
+- 做的時候看到的兩個遊戲自己的錯，一起修好：(w11) 設定模式的 `do copy running-config startup-config` 回「不認識的指令」；(w12) `show interfaces` 認不得子介面、VLAN 介面與 Loopback
+- 測試：單元測試新的兩段，瀏覽器端測試多一個檔（e2e/ui-stage71.spec.mjs，5 項）、改了 10-17 的那一項。完整的測試：單元測試 4712 項、瀏覽器端測試 1073 項全部通過

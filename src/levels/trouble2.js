@@ -239,6 +239,7 @@ export const LEVELS15 = [
       { t: 'TCP：先建立連線', d: '傳資料之前先三向交握（SYN → SYN-ACK → ACK），每一段資料都要對方確認 (ACK)，掉了就重送，還會依對方的處理速度調整（流量控制）。適合不能出錯的傳輸：網頁、檔案、SSH、資料庫。' },
       { t: 'UDP：送出去就算了', d: '沒有交握、沒有確認、沒有重送，標頭只有 8 個位元組。適合一問一答、或寧可丟掉也不要等的東西：DNS 查詢、DHCP、TFTP、Syslog、SNMP、NTP、語音與視訊 (RTP)。' },
       { t: '埠號是分開的', d: 'TCP 53 和 UDP 53 是兩個不同的埠。ACL 寫 permit tcp … eq 53，UDP 53 的 DNS 查詢一樣會被最後那條隱含的 deny 擋下。DNS 平常用 UDP，回應太大或區域轉送時才改用 TCP。' },
+      { t: 'TFTP 的資料不走 69', d: 'UDP 69 只收「我要讀 / 寫哪個檔案」的那一個要求。伺服器收下之後替這次傳輸另外開一個新的埠（1024 以上，每次都不一樣），從那裡送資料，用戶端的資料與確認也要送到那個新的埠。FortiGate 這種有狀態的防火牆看得懂 TFTP（session helper），會自己開洞；ACL 是無狀態的，只放行 eq tftp 的話，要求到得了，後面全部被擋 —— 要另外放行往伺服器 1024 以上的 UDP 埠。' },
       { t: '用封包擷取看差別', d: '在 PC 的「封包擷取」分頁開始擷取，再分別 nslookup 和開網頁：TCP 會先看到 SYN、SYN-ACK、ACK，UDP 只有一個查詢和一個回應。' },
     ],
     setup() {
@@ -272,7 +273,7 @@ export const LEVELS15 = [
       { type: 'tcp', from: 'pc1', name: 'intranet.corp.local', port: 443, label: 'PC-1 用網址打開內部網站（https://intranet.corp.local）' },
       { type: 'tcp', from: 'pc2', name: 'intranet.corp.local', port: 443, label: 'PC-2 也可以' },
       { type: 'udp', from: 'sw', to: 'log', port: 514, label: 'SW-Floor 的紀錄送得到 Syslog 伺服器 (UDP 514)' },
-      { type: 'udp', from: 'sw', to: 'tftp', port: 69, label: 'SW-Floor 可以把設定備份到 TFTP 伺服器 (UDP 69)' },
+      { type: 'udp', from: 'sw', to: 'tftp', port: 69, label: 'SW-Floor 可以把設定備份到 TFTP 伺服器（要求與後面的資料都到得了）' },
       { type: 'tcp', from: 'pc1', to: 'dns', port: 22, expect: false, label: '使用者不能 SSH 到 DNS 伺服器（ACL 仍然是最小權限）' },
       { type: 'udp', from: 'pc1', to: 'tftp', port: 69, expect: false, label: '使用者不能用 TFTP 碰備份伺服器' },
     ],
@@ -280,13 +281,14 @@ export const LEVELS15 = [
       'PC-1 的「封包擷取」開始擷取，再到終端機 nslookup intranet.corp.local：送出去的是 UDP 53，沒有 SYN / SYN-ACK / ACK。R1 的 show access-lists TO-SERVERS：放行的是 TCP 53。',
       'DNS 查詢、TFTP、Syslog 都是 UDP。TCP 53 和 UDP 53 是兩個不同的埠；這些 UDP 的封包被 ACL 最後那條隱含的 deny 擋掉了。',
       'R1：ip access-list extended TO-SERVERS → permit udp 10.10.10.0 0.0.0.255 host 10.10.20.53 eq domain、permit udp host 10.10.10.2 host 10.10.20.69 eq tftp、permit udp host 10.10.10.2 host 10.10.20.14 eq syslog。TCP 53 可以留著（區域轉送、大的回應）。',
+      'TFTP 放行了 69 還是逾時：在 SW-Floor 試 copy running-config tftp:，封包追蹤看得到伺服器改用一個新的埠（1024 以上），SW-Floor 送往那個埠的資料被 ACL 擋掉。再加一行 permit udp host 10.10.10.2 host 10.10.20.69 gt 1023，只開給 SW-Floor。',
     ],
     solve(s) {
       recompute(s);
       typeIn(s, 'rt', ['configure terminal', 'ip access-list extended TO-SERVERS',
-        'permit udp 10.10.10.0 0.0.0.255 host 10.10.20.53 eq domain', 'permit udp host 10.10.10.2 host 10.10.20.69 eq tftp', 'permit udp host 10.10.10.2 host 10.10.20.14 eq syslog', 'end', 'write memory']);
+        'permit udp 10.10.10.0 0.0.0.255 host 10.10.20.53 eq domain', 'permit udp host 10.10.10.2 host 10.10.20.69 eq tftp', 'permit udp host 10.10.10.2 host 10.10.20.69 gt 1023', 'permit udp host 10.10.10.2 host 10.10.20.14 eq syslog', 'end', 'write memory']);
     },
-    recap: ['TCP 先交握、會確認與重送；UDP 不建立連線，送出去就算了。', '寫 ACL 時，每個服務要先查清楚是 TCP、UDP 還是兩個都用。'],
+    recap: ['TCP 先交握、會確認與重送；UDP 不建立連線，送出去就算了。', '寫 ACL 時，每個服務要先查清楚是 TCP、UDP 還是兩個都用，還有它會不會另外開埠：TFTP 只有第一個要求走 UDP 69，資料走伺服器臨時開的埠。'],
   },
 
   // ─────────────────────────────────────────────── DNS 的 TTL 與快取

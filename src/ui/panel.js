@@ -280,6 +280,7 @@ function swPorts(ctx, body) {
     const voiceOpts = () => [['', '（不使用）'], ...vlanOpts(pc.voice || 1).filter(([id]) => id !== 1 || pc.voice === 1)];
     const ri = dev.ifaces.find((i) => i.bind.t === 'port' && i.bind.port === p.id);
     const setMode = (v) => {
+      if (/^dynamic/.test(v) && pc.ps && pc.ps.on) { toast(`${dev.name} ${p.label} 開了 Port Security：不能改成動態模式（先把 Port Security 關掉）`, 'bad'); return; }
       pc.mode = v;
       if (v === 'routed' && !ri) dev.ifaces.push(newIface(p.id, p.label, { t: 'port', port: p.id }));
     };
@@ -409,16 +410,18 @@ function rtIfaces(ctx, body) {
     }));
     const subs = dev.ifaces.filter((x) => x.bind.t === 'sub' && x.bind.port === p.id).sort((a, b) => a.bind.vlan - b.bind.vlan);
     for (const s of subs) {
+      const drop = () => { dev.ifaces = dev.ifaces.filter((x) => x !== s); ctx.commit(true); };
+      if (s.bind.vlan == null) { body.append(subNoVlan(ctx, s, subs, drop)); continue; }
       body.append(ifaceCard(ctx, s, {
         title: s.label, nested: true, dhcp: true, helper: true, vrrp: true, v6: true, badge: h('span', { class: 'chip tiny', text: '802.1Q VLAN ' + s.bind.vlan }),
-        onDelete: () => { dev.ifaces = dev.ifaces.filter((x) => x !== s); ctx.commit(true); },
+        onDelete: drop,
       }));
     }
     const vidInp = h('input', { class: 'inp mono', placeholder: 'VLAN ID', style: { width: '96px' } });
     const add = () => {
       const v = +vidInp.value.trim();
       if (!Number.isInteger(v) || v < 1 || v > 4094) return toast('VLAN ID 必須是 1 – 4094 的整數', 'bad');
-      if (subs.some((s) => s.bind.vlan === v)) return toast(`${p.label}.${v} 已經存在`, 'bad');
+      if (subs.some((s) => s.bind.vlan === v || s.id === `${p.id}.${v}`)) return toast(`${p.label}.${v} 已經存在`, 'bad');
       dev.ifaces.push(newIface(`${p.id}.${v}`, `${p.label}.${v}`, { t: 'sub', port: p.id, vlan: v }));
       ctx.commit(true);
     };
@@ -430,6 +433,22 @@ function rtIfaces(ctx, body) {
   if (pools6) body.append(pools6);
   loopbackCards(ctx, body);
   tunnelCards(ctx, body, ifaceCard);
+}
+
+/** 用 CLI 建立、還沒有 encapsulation dot1Q 的子介面：不知道是哪個 VLAN，也不能設位址 */
+function subNoVlan(ctx, s, subs, drop) {
+  const vid = h('input', { class: 'inp mono', placeholder: 'VLAN ID', 'aria-label': `${s.label} 的 VLAN ID`, style: { width: '96px' } });
+  const set = () => {
+    const v = +vid.value.trim();
+    if (!Number.isInteger(v) || v < 1 || v > 4094) return toast('VLAN ID 必須是 1 – 4094 的整數', 'bad');
+    if (subs.some((x) => x !== s && x.bind.vlan === v)) return toast(`這個埠已經有 VLAN ${v} 的子介面`, 'bad');
+    s.bind.vlan = v;
+    ctx.commit(true);
+  };
+  vid.addEventListener('keydown', (e) => { if (e.key === 'Enter') set(); });
+  return h('div', { class: 'card nested' }, cardHead(s.label, h('span', { class: 'chip tiny', text: '還沒有 VLAN' }), del(drop)),
+    note('warn', '這個子介面還沒有 encapsulation dot1Q：不知道自己是哪個 VLAN，不能設 IP 位址，也收不到封包。'),
+    h('div', { class: 'addrow' }, vid, button('設定 VLAN', { small: true, onclick: set })));
 }
 
 /** Loopback：不靠任何實體線路、永遠是 up 的虛擬介面，常拿來當 Router ID 與管理位址 */
@@ -481,7 +500,7 @@ function routesTab(ctx, body) {
       del(() => { dev.routes.splice(n, 1); ctx.commit(true); })));
   });
   card.append(h('div', { class: 'addrow' }, button('新增路由', { ic: 'plus', small: true, onclick: () => { dev.routes.push({ dst: '', mask: '', via: '', ad: '' }); ctx.commit(true); } }),
-    h('span', { class: 'muted', text: vr ? '預設路由：0.0.0.0 / 0.0.0.0。距離越小越優先。VRF 之間的路由洩漏：出口選另一個 VRF 的介面，或選「下一站在全域的路由表」。' : '預設路由：0.0.0.0 / 0.0.0.0。距離越小越優先。' })));
+    h('span', { class: 'muted', text: vr ? '預設路由：0.0.0.0 / 0.0.0.0。距離越小越優先。VRF 之間的路由洩漏：出口選另一個 VRF 的介面，或選「下一站在全域的路由表」。' : '預設路由：0.0.0.0 / 0.0.0.0。距離越小越優先' + (dev.kind === 'firewall' || dev.junos ? '。' : '；255 代表不可信，永遠不會放進路由表。') })));
   body.append(card);
   if (dev.kind === 'l3switch' || dev.kind === 'router') body.append(TR.trackCard(ctx));
   if (dev.kind === 'router') body.append(vrfCard(ctx));

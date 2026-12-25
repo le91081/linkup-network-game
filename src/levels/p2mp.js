@@ -35,7 +35,7 @@ export const LEVELS102 = [
         ...[1, 2, 3].flatMap((n) => [[`br${n}:Gi0/0/0`, `etree:Gi1/0/${n}`], [`br${n}:Gi0/0/1`, `pc${n}:eth0`]])]);
       recompute(s);
       // 業者的 E-Tree：用 Private VLAN 做出 root / leaf（leaf 是 isolated，root 是 promiscuous）
-      typeIn(s, 'etree', ['configure terminal', 'vlan 101', 'name LEAF', 'private-vlan isolated', 'vlan 100', 'name ETREE', 'private-vlan primary', 'private-vlan association 101', 'exit',
+      typeIn(s, 'etree', ['configure terminal', 'vtp mode transparent', 'vlan 101', 'name LEAF', 'private-vlan isolated', 'vlan 100', 'name ETREE', 'private-vlan primary', 'private-vlan association 101', 'exit',
         'interface range gi1/0/1 - 3', 'switchport mode private-vlan host', 'switchport private-vlan host-association 100 101', 'exit',
         'interface gi1/0/24', 'switchport mode private-vlan promiscuous', 'switchport private-vlan mapping 100 101', 'end', 'write memory']);
       const rt = (id, rid, wan, lan) => typeIn(s, id, ['configure terminal', 'interface Gi0/0/0', `ip address ${wan} 255.255.255.0`, 'no shutdown', 'interface Gi0/0/1', `ip address ${lan} 255.255.255.0`, 'no shutdown', 'exit',

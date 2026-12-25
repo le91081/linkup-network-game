@@ -52,7 +52,7 @@ export function phoneTick(state) {
     const manual = parseIp(d.phone.tftp || '');
     const tftp = manual ?? (i.rt.tftp || [])[0];
     if (tftp == null) { put({ st: 'tftp', why: 'DHCP 沒有提供 TFTP 伺服器（option 150），電話不知道去哪裡下載設定檔', vlan: v }); continue; }
-    const t = transact(state, d.id, { proto: 'udp', dst: tftp, dport: 69, quiet: true, data: { kind: 'tftp' } });
+    const t = transact(state, d.id, { proto: 'udp', dst: tftp, dport: 69, quiet: true, data: { kind: 'tftp', op: 'RRQ', file: configName(d) } });
     if (!t.ok) { put({ st: 'tftp', why: `TFTP 逾時（${fmtIp(tftp)}）：${t.reason}`, vlan: v }); continue; }
     const srv = state.devices[t.responder];
     if (!isCucm(srv)) { put({ st: 'tftp', why: `${srv.name}（${fmtIp(tftp)}）上沒有 ${configName(d)}：它只是一台 TFTP 伺服器，不是 CUCM`, vlan: v }); continue; }

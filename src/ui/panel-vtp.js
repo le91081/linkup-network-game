@@ -1,7 +1,7 @@
-// 交換器的 VTP 卡片（放在 VLAN 分頁最上面）：網域、模式、密碼、版本（3 的 primary server）、pruning，以及目前的 revision 與同步來源
+// 交換器的 VTP 卡片（放在 VLAN 分頁最上面）：網域、模式、密碼、版本（3 的 primary server）、pruning（版本 3 每台各自開），以及目前的 revision 與同步來源
 import { h, button, toast } from './dom.js';
 import { inp, field, note, cardHead, badge, grid2, seg, kv, toggle } from './form.js';
-import { vtpCapable, vtpOf, vtpSet, vtpPrimary } from '../engine/vtp.js';
+import { vtpCapable, vtpOf, vtpSet, vtpPrimary, vtpPvlanErr } from '../engine/vtp.js';
 import { logEvent } from '../engine/ops.js';
 
 const MODE = { server: 'Server', client: 'Client', transparent: 'Transparent', off: 'Off' };
@@ -13,15 +13,17 @@ export function vtpCard(ctx) {
   const by = v.from && v.from !== dev.id && state.devices[v.from];
   const sync = ['server', 'client'].includes(v.mode);
   const prim = v.pid && state.devices[v.pid];
+  // 有 Private VLAN 的時候，不能改成放不下它的模式、版本，也不能開 pruning
+  const put = (o) => { const e = vtpPvlanErr(dev, o); if (e) toast(e, 'bad'); else vtpSet(dev, o); };
   const c = h('div', { class: 'card vtp' }, cardHead('VTP（VLAN 資料庫同步）', badge(v.domain && sync ? 'on' : 'off', v.domain ? `網域 ${v.domain}` : '沒有網域')),
-    field('模式', seg(ctx, () => v.mode, (m) => vtpSet(dev, { mode: m }), Object.entries(MODE))),
+    field('模式', seg(ctx, () => v.mode, (m) => put({ mode: m }), Object.entries(MODE))),
     grid2(
       field('網域名稱 (vtp domain)', inp(ctx, () => v.domain, (x) => vtpSet(dev, { domain: x }), { ph: '空白 = NULL', rerender: true })),
       field('密碼 (vtp password)', inp(ctx, () => v.pass, (x) => vtpSet(dev, { pass: x }), { ph: '網域裡要一樣', rerender: true })),
     ),
     field('版本', seg(ctx, () => String(v.ver), (x) => {
       if (x === '3' && !v.domain) { toast('Cannot set the version to 3 because domain name is not configured（先設網域名稱）', 'bad'); return; }
-      vtpSet(dev, { ver: +x });
+      put({ ver: +x });
     }, [['1', '1'], ['2', '2'], ['3', '3']])),
     kv('Configuration Revision', sync ? String(v.rev) : '0（transparent / off 不同步）'),
   );
@@ -38,8 +40,8 @@ export function vtpCard(ctx) {
     }
   }
   if (sync && v.domain) {
-    c.append(h('div', { class: 'toggles' }, v.mode === 'server'
-      ? toggle(ctx, () => !!v.pruning, (x) => vtpSet(dev, { pruning: x }), 'VTP pruning（整個網域一起開：Trunk 不送對面沒有人用的 VLAN）', { rerender: true })
+    c.append(h('div', { class: 'toggles' }, v.mode === 'server' || +v.ver === 3
+      ? toggle(ctx, () => !!v.pruning, (x) => put({ pruning: x }), `VTP pruning（${+v.ver === 3 ? '版本 3 每一台各自開' : '整個網域一起開'}：Trunk 不送對面沒有人用的 VLAN）`, { rerender: true })
       : h('span', { class: 'muted', text: `VTP pruning：${r.pruning ? '開（server 開的，整個網域一起）' : '關'}` })));
     if (r.pruned && r.pruned.size) {
       const by2 = {};

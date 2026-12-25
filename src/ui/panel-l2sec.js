@@ -6,6 +6,7 @@ import { macRows, macsBehind, macAgeOf, clearMac } from '../engine/sim.js';
 import { psMax, psMode, camSize, stormLimit } from '../engine/l2sec.js';
 import { linkInfo } from '../engine/model.js';
 import { isCat9300, isNexus } from '../engine/mtu.js';
+import { pvlanVtpErr } from '../engine/vtp.js';
 
 const nameOf = (ctx, id) => (ctx.state.devices[id] || {}).name || id;
 const macs = (s) => String(s || '').toLowerCase().split(/[,\s]+/).filter(Boolean);
@@ -152,6 +153,6 @@ export function pvlanField(ctx, v) {
   if (!pvlanOk(dev) || v.id === 1) return null;
   const secs = dev.sw.vlans.filter((x) => x.pvlan === 'isolated' || x.pvlan === 'community');
   return h('div', { class: 'addrow tight' },
-    sel(ctx, () => v.pvlan || '', (t) => { if (t) v.pvlan = t; else delete v.pvlan; if (t !== 'primary') delete v.assoc; }, [['', '一般 VLAN'], ['primary', 'Private VLAN：primary'], ['isolated', 'secondary：isolated（彼此不通）'], ['community', 'secondary：community（同組互通）']], { rerender: true }),
+    sel(ctx, () => v.pvlan || '', (t) => { const e = t && pvlanVtpErr(dev); if (e) { toast(e, 'bad'); return; } if (t) v.pvlan = t; else delete v.pvlan; if (t !== 'primary') delete v.assoc; }, [['', '一般 VLAN'], ['primary', 'Private VLAN：primary'], ['isolated', 'secondary：isolated（彼此不通）'], ['community', 'secondary：community（同組互通）']], { rerender: true }),
     v.pvlan === 'primary' && inp(ctx, () => (v.assoc || []).join(','), (t) => { const l = String(t).split(/[,\s]+/).filter(Boolean).map(Number).filter((x) => secs.some((y) => y.id === x)); if (l.length) v.assoc = l; else delete v.assoc; }, { ph: `關聯的 secondary（${secs.map((x) => x.id).join(',') || '先建立 isolated / community'}）`, w: '12em' }));
 }

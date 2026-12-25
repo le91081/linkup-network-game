@@ -6,7 +6,7 @@
 import { DNS_TTL } from './dns.js';
 import { legacyMac, macOf } from './sim/core.js';
 
-export const SAVE_VER = 3;
+export const SAVE_VER = 4;
 
 /** 從第 n 版升到第 n + 1 版 */
 const STEPS = {
@@ -43,6 +43,20 @@ const STEPS = {
       }
     };
     walk(st.devices, 0);
+  },
+  // 3 → 4：拿掉 NVI（ip nat enable、ip nat source …）：遊戲裡的路由器都是 IOS XE，沒有這個功能
+  3(st) {
+    const strip = (d) => {
+      for (const i of Array.isArray(d.ifaces) ? d.ifaces : []) if (i) delete i.nvi;
+      if (Array.isArray(d.staticNat)) d.staticNat = d.staticNat.filter((n) => !(n && n.nvi));
+      delete d.nviSrc;
+    };
+    for (const d of Object.values(st.devices || {})) {
+      if (!d) continue;
+      strip(d);
+      // startup-config 是整份設定的 JSON
+      if (typeof d.startup === 'string' && /"nvi(Src)?"/.test(d.startup)) { try { const x = JSON.parse(d.startup); strip(x); d.startup = JSON.stringify(x); } catch { /* 看不懂的留著 */ } }
+    }
   },
 };
 

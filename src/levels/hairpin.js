@@ -18,7 +18,7 @@ export const LEVELS52 = [
     learn: [
       { t: 'NAT hairpin', d: `內部的電腦去連「自己公司伺服器的公用位址」：封包從 inside 介面進到路由器，目的地卻是 ${PUB}。傳統的 inside / outside NAT 只轉換「從 outside 介面進來」的封包，這個封包不會被換成內部位址，連線就失敗了。這種情況叫 NAT hairpin（或 NAT loopback）。` },
       { t: 'split DNS', d: '最乾淨的解法：同一個名稱，內部的 DNS 回內部位址、外部的 DNS 回公用位址。內部的人直接連 DMZ，不用繞 NAT；外面的人照舊。很多公司的內部 DNS 本來就要放 AD、內部系統的名稱。' },
-      { t: '其他做法', d: 'IOS 可以改用 NAT Virtual Interface（ip nat enable、ip nat source static），讓 hairpin 也能轉換；FortiGate 要讓 VIP 也套用在內部介面、再加一條 internal → internal 的政策。這些做法讓內部流量繞一圈 NAT，也比較難查。' },
+      { t: '其他做法', d: 'FortiGate 可以讓 VIP 也套用在內部介面，再加一條 internal → internal 的政策；這樣內部流量會繞一圈 NAT，也比較難查。舊的 IOS 有 NAT Virtual Interface（ip nat enable）能轉換 hairpin，但 IOS XE（這台 ISR 4331）沒有這個功能。' },
       { t: 'DNS 快取', d: '改了 DNS 記錄之後，電腦上已經記住的舊答案要等 TTL 到期才會更新；用 resolvectl flush-caches 立刻清掉。' },
     ],
     setup() {

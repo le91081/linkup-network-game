@@ -87,7 +87,7 @@ export function ipPlanRows(state) {
     for (const i of d.ifaces || []) {
       const r = i.rt || {};
       if (r.ip == null) continue;
-      const vlan = i.bind && i.bind.t === 'svi' ? i.bind.vlan : i.bind && i.bind.t === 'sub' ? i.bind.vlan : '';
+      const vlan = i.bind && i.bind.t === 'svi' ? i.bind.vlan : i.bind && i.bind.t === 'sub' ? i.bind.vlan ?? '' : '';
       rows.push({
         dev: d.name, model: (CATALOG[d.model] || {}).title || d.model, iface: i.label, addr: `${fmtIp(r.ip)}/${r.bits}`, net: `${fmtIp(netOf(r.ip, r.bits))}/${r.bits}`,
         src: SRC[r.src] || '固定', gw: r.gw != null ? fmtIp(r.gw) : '', vlan: vlan === '' || vlan == null ? '' : String(vlan), vrf: i.vrf || '', desc: i.desc || '',

@@ -1151,7 +1151,7 @@ export function xferTools(env) {
     if (w.aborted) { blank(); return false; }
     r = w.res;
     if (!r.ok) {
-      if (r.mid) spend(r.secs);
+      if (r.mid) spend(r.res && r.res.mid ? sch.giveUp : r.secs); // 伺服器有回，之後就卡住：一樣等到 timeout
       print(r.err === 'nofile' ? 'Error code 1: File not found' : 'Transfer timed out.', 'bad');
       if (r.err !== 'nofile') print('');
       hint(w.note || r.reason);

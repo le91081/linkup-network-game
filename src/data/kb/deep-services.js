@@ -197,7 +197,7 @@ export const DEEP_SERVICES = {
     {
       h: '處理的順序',
       p: ['從 inside 到 outside：先查路由表決定出口，再做轉換。從 outside 到 inside：先把目的位址轉回來，再查路由表。所以路由器要有「往公用位址池」的路讓回應進得來（池子不在介面的網段上時，上游要有路由指過來），而 inside 介面上的 ACL 看到的是轉換前的位址、outside 介面的 inbound ACL 看到的是轉換前（公用）的目的位址。'],
-      list: ['和 IPsec 一起用：要走 VPN 的流量要先從 NAT 排除（NAT 的 ACL 裡 deny），不然來源被改掉就不符合加密的範圍了。', '同一台路由器上，內部主機連自己的公用位址（hairpin）：傳統的 inside / outside 做不到，要用 NVI（ip nat enable）或 split DNS。', '有些協定把位址寫在內容裡（FTP 主動模式、SIP），NAT 要有對應的 ALG 去改內容，否則控制連線通、資料連線不通。'],
+      list: ['和 IPsec 一起用：要走 VPN 的流量要先從 NAT 排除（NAT 的 ACL 裡 deny），不然來源被改掉就不符合加密的範圍了。', '同一台路由器上，內部主機連自己的公用位址（hairpin）：inside / outside NAT 做不到，用 split DNS：內部 DNS 回私有位址。舊的 IOS 可以用 NVI（ip nat enable），IOS XE 沒有這個功能。', '有些協定把位址寫在內容裡（FTP 主動模式、SIP），NAT 要有對應的 ALG 去改內容，否則控制連線通、資料連線不通。'],
     },
     {
       h: '排錯',

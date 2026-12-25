@@ -254,7 +254,7 @@ export const LEVELS2 = [
     given: [['檔案伺服器', '192.168.1.10（Gi0/1）'], ['PC-2 與私人筆電', '都接在 Hub 上，Hub 接到 Gi0/3'], ['不明筆電', '接在 Gi0/8（會議室）'], ['不明筆電、私人筆電', '不是公司的設備，無法設定']],
     learn: [
       { t: '停用閒置連接埠', d: '沒在用的連接埠一律 shutdown。這是最簡單也最有效的實體安全措施。' },
-      { t: 'Port Security', d: '限制一個埠只接受特定的 MAC 位址。違規時可以只丟棄封包 (restrict)，或直接把整個埠關掉 (shutdown / err-disabled)。' },
+      { t: 'Port Security', d: '限制一個埠只接受特定的 MAC 位址。違規時可以只丟棄封包 (restrict)，或直接把整個埠關掉 (shutdown / err-disabled)。只能開在 Access 或 Trunk 的埠：2960 出廠是動態模式（DTP），要先 switchport mode access，不然會被拒絕（Command rejected: … is a dynamic port）。' },
       { t: 'MAC 位址表', d: '交換器會記錄每個埠後面看到哪些 MAC。一個接使用者的埠出現兩個以上的 MAC，通常代表有人私接設備。' },
     ],
     setup: () => makeState([
@@ -293,12 +293,13 @@ export const LEVELS2 = [
     ],
     hints: [
       '不明筆電：到交換器「連接埠」分頁，展開 Gi0/8 的進階設定，把它停用。再到「安全」分頁按「停用所有未接線的連接埠」。',
-      'Gi0/3 後面有兩台設備，不能直接關掉。展開 Gi0/3 的進階設定，開啟 Port Security，違規動作選 Restrict。',
+      'Gi0/3 後面有兩台設備，不能直接關掉。先把 Gi0/3 的模式改成 Access（動態模式的埠不能開 Port Security），再展開進階設定，開啟 Port Security，違規動作選 Restrict。',
       '「允許的 MAC」只留下 PC-2 的 MAC。PC-2 的 MAC 可以在它的「網路設定」看到，交換器的「狀態」分頁也有 MAC 位址表。',
     ],
     solve(s) {
       const d = dev(s, 'sw');
       d.sw.ports['Gi0/8'].shut = true;
+      d.sw.ports['Gi0/3'].mode = 'access'; // 動態模式的埠不能開 Port Security
       d.sw.ports['Gi0/3'].ps = { on: true, macs: macOf('pc-2', 'eth0', 'pc'), mode: 'restrict' };
       for (const p of d.ports) if (!s.cables.some((c) => (c.a.dev === 'sw' && c.a.port === p.id) || (c.b.dev === 'sw' && c.b.port === p.id))) d.sw.ports[p.id].shut = true;
     },
@@ -569,7 +570,7 @@ export const LEVELS2 = [
     ],
     learn: [
       { t: '管理距離 (AD)', d: '同一個目的地有多條路由時，路由器選管理距離最小的。直連 0、靜態 1、OSPF 110。' },
-      { t: '浮動靜態路由', d: '替備援路由設一個比較大的管理距離（例如 10）。平常它被主要路由蓋過，主要線路的介面斷線時才「浮」上來接手。' },
+      { t: '浮動靜態路由', d: '替備援路由設一個比較大的管理距離（例如 10）。平常它被主要路由蓋過，主要線路的介面斷線時才「浮」上來接手。最大用到 254：255 代表不可信，永遠不會放進路由表。' },
       { t: '兩條線都要 NAT', d: '備援線路的 IP 不一樣，所以那個介面也要開 NAT，否則改道後封包出得去卻回不來。' },
     ],
     setup: () => makeState([
@@ -593,7 +594,7 @@ export const LEVELS2 = [
         type: 'check', label: '備援的預設路由是浮動靜態路由（管理距離大於 1）',
         test(s) {
           const r = dev(s, 'rt').rt.routes.find((x) => x.bits === 0 && x.via === parseIp('198.51.100.1'));
-          if (!r) return '還沒有經由 ISP-B (198.51.100.1) 的預設路由';
+          if (!r) return dev(s, 'rt').routes.some((x) => x.via === '198.51.100.1' && +x.ad >= 255) ? '經由 ISP-B 的路由管理距離是 255：代表不可信，永遠不會放進路由表，斷線時也不會接手。改成 2 到 254' : '還沒有經由 ISP-B (198.51.100.1) 的預設路由';
           if (r.bad) return '經由 ISP-B 的預設路由目前無效：' + r.bad;
           return r.ad > 1 || '兩條預設路由的管理距離相同，路由器會把流量分散到兩條線上，搭配 NAT 會讓連線錯亂。請把備援路由的距離調大。';
         },

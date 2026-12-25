@@ -11,8 +11,9 @@
 // - 版本 3：整個網域只有一台 primary server 能改 VLAN（vtp primary 是 exec 指令，做一次 takeover），其他 server 是 secondary。
 //   每台記得這個資料庫的 primary 是誰 (Primary ID)：只接受同一個 primary 的更新，revision 再大、primary 不一樣的交換器（從實驗室拿回來的）
 //   不會蓋掉網域的 VLAN（primary server conflict）。擴充範圍的 VLAN 也一起同步。要先有網域名稱才能切到版本 3。版本不同的交換器不互相同步
-// - pruning（在 server 上 vtp pruning，整個網域一起開）：Trunk 對面（以及它後面）沒有人用到的 VLAN，不從這條 Trunk 送出去
-//   （廣播、未知的單播、多點傳送都不會流過去）。VLAN 1 不能 prune；switchport trunk pruning vlan 可以改哪些 VLAN 能被 prune
+// - pruning（版本 1 / 2 在 server 上 vtp pruning，整個網域一起開；版本 3 不會帶過去，每一台各自 vtp pruning）：Trunk 對面（以及它後面）沒有人用到的 VLAN，不從這條 Trunk 送出去
+//   （廣播、未知的單播、多點傳送都不會流過去）。VLAN 1 與擴充範圍的不能 prune（版本 3 也是）；switchport trunk pruning vlan 可以改哪些 VLAN 能被 prune
+// - Private VLAN：版本 1 / 2 不認得，要 transparent 或 off 才能設；版本 3 會一起同步，client 不能設、開了 pruning 也不能設
 //
 // d.sw.vtp = { mode, domain, pass, ver, rev, sig, from, at, pruning, pid, prim, tk }（沒有這個物件 = 原廠預設：server、網域空白、revision 0）
 //   pid：版本 3 的 Primary ID（primary server 的設備 id）；prim：這台是 primary server；tk：剛做完 takeover，這一輪傳給整個網域
@@ -28,9 +29,24 @@ export const vtpOf = (d) => ({ ...VTP_DEF, ...((d.sw && d.sw.vtp) || {}) });
 /** 要同步的 VLAN：版本 1 / 2 是 2 – 1001，版本 3 連擴充範圍一起（1002 – 1005 是保留的） */
 const syncs = (d) => (vtpOf(d).ver === 3 ? (v) => v.id >= 2 && !(v.id >= 1002 && v.id <= 1005) : (v) => v.id >= 2 && v.id <= 1001);
 /** VLAN 資料庫的指紋：判斷有沒有改過（server 每改一次 revision 加一） */
-export const vtpSig = (d) => d.sw.vlans.filter(syncs(d)).sort((a, b) => a.id - b.id).map((v) => `${v.id}:${v.name}`).join('|');
+export const vtpSig = (d) => d.sw.vlans.filter(syncs(d)).sort((a, b) => a.id - b.id).map((v) => `${v.id}:${v.name}${v.pvlan ? `:${v.pvlan}:${(v.assoc || []).join(',')}` : ''}`).join('|');
 /** 版本 3：這台是不是這個資料庫的 primary server（只有它能改 VLAN） */
 export const vtpPrimary = (d) => { const v = vtpOf(d); return v.ver === 3 && v.mode === 'server' && !!v.prim && v.pid === d.id; };
+/** Private VLAN 能不能和這樣的 VTP 設定並存 */
+const pvOk = (v) => (+v.ver === 3 ? v.mode !== 'client' && !v.pruning : v.mode === 'transparent' || v.mode === 'off');
+/** 這台現在能不能設 Private VLAN（可以是空字串，不行是 IOS 的訊息加上原因） */
+export function pvlanVtpErr(d) {
+  if (!vtpCapable(d)) return '';
+  const v = vtpOf(d);
+  if (pvOk(v)) return '';
+  return '%Private VLANs can only be configured when VTP is in transparent/off modes in VTP version 1 or 2 and in server/transparent/off modes in VTP version 3 when pruning is turned off'
+    + `（這台是版本 ${v.ver} 的 ${v.mode}${+v.ver === 3 ? (v.pruning ? '，而且開了 pruning：先 no vtp pruning' : '：先改成 server 或 transparent') : '：先 vtp mode transparent'}）`;
+}
+/** 已經有 Private VLAN 的交換器，VTP 能不能改成 o（可以是空字串） */
+export function vtpPvlanErr(d, o) {
+  if (!d.sw.vlans.some((v) => v.pvlan) || pvOk({ ...vtpOf(d), ...o })) return '';
+  return o.pruning ? 'Private VLANs are configured, cannot enable VTP Pruning' : '% 這台有 Private VLAN：版本 1 / 2 的 VTP 要留在 transparent 或 off，版本 3 不能是 client（先把 VLAN 的 private-vlan 拿掉）';
+}
 const set = (d, o) => { d.sw.vtp = { ...vtpOf(d), ...o }; };
 /**
  * 改 VTP 的設定（CLI 與圖形介面共用）：改網域名稱、切到 transparent / off，revision 歸零。
@@ -45,6 +61,9 @@ export function vtpSet(d, o) {
   // 改網域、改版本、離開 server：不再是 primary（Primary ID 留著，那是資料庫的一部分）
   if ((o.domain != null && o.domain !== cur.domain) || (o.ver != null && +o.ver !== +cur.ver) || (o.mode && o.mode !== 'server')) delete next.prim;
   if ((o.domain != null && o.domain !== cur.domain) || (o.ver != null && +o.ver !== 3)) delete next.pid;
+  // 換成版本 3：原本跟著網域開的 pruning 留在這一台；換回版本 1 / 2：只有 server 的算數
+  if (+next.ver === 3 && +cur.ver !== 3 && d.rt && d.rt.vtp && d.rt.vtp.pruning) next.pruning = true;
+  if (+next.ver !== 3 && next.mode !== 'server') delete next.pruning;
   if (next.mode === 'server' && !next.domain && !next.pass && +next.ver === 1 && !next.rev && !next.pruning) delete d.sw.vtp;
   else d.sw.vtp = next;
 }
@@ -141,11 +160,12 @@ export function prepVtp(state) {
     if (src !== d && vtpOf(src).rev > me.rev) adopt(d, src);
   }
   for (const t of takeovers) if (t.sw.vtp) delete t.sw.vtp.tk;
-  // 5. pruning：網域裡有 server 開了 vtp pruning，整個網域（server / client）都 prune
+  // 5. pruning：版本 1 / 2 是網域裡有 server 開了 vtp pruning，整個網域（server / client）都 prune；版本 3 只看這一台自己有沒有開
   const pruneOn = new Map(sws.map((d) => {
     const me = vtpOf(d);
     if (!takes(d) || !me.domain) return [d.id, false];
-    const on = (me.mode === 'server' && me.pruning) || reach(d).some((y) => vtpOf(y).mode === 'server' && vtpOf(y).pruning && vtpOf(y).domain === me.domain && passOk(y, d));
+    if (v3(d)) return [d.id, !!me.pruning];
+    const on = (me.mode === 'server' && me.pruning) || reach(d).some((y) => !v3(y) && vtpOf(y).mode === 'server' && vtpOf(y).pruning && vtpOf(y).domain === me.domain && passOk(y, d));
     return [d.id, on];
   }));
   for (const d of sws) d.rt.vtp.pruning = pruneOn.get(d.id);
@@ -196,7 +216,7 @@ export function prepVtp(state) {
       if (!l || !isTrunk(a, pid)) continue;
       const b = state.devices[l.dev];
       if (!pruneOn.get(b.id) || !isTrunk(b, l.port)) continue;
-      const elig = parseVlanList(pc.pruneVlans || (v3(a) ? '2-1001,1006-4094' : '2-1001')) || [];
+      const elig = (parseVlanList(pc.pruneVlans || '2-1001') || []).filter((x) => x <= 1001);
       const need = needs(b, a);
       for (const x of a.sw.vlans) if (x.id !== 1 && elig.includes(x.id) && allowedOn(pc, x.id) && exists(a, x.id) && !need.has(x.id)) a.rt.vtp.pruned.add(pid + '|' + x.id);
     }
@@ -220,7 +240,7 @@ export function vtpStatusLines(state, d, mac) {
     'VTP Version capable             : 1 to 3',
     `VTP version running             : ${v.ver}`,
     `VTP Domain Name                 : ${v.domain}`,
-    `VTP Pruning Mode                : ${r.pruning || v.pruning ? 'Enabled' : 'Disabled'}`,
+    `VTP Pruning Mode                : ${r.pruning || (v.pruning && (v.ver === 3 || v.mode === 'server')) ? 'Enabled' : 'Disabled'}`,
     'VTP Traps Generation            : Disabled',
     `Device ID                       : ${mac}`,
     v.mode === 'transparent' || v.mode === 'off' ? 'Configuration last modified by 0.0.0.0 at 0-0-00 00:00:00'

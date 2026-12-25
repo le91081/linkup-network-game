@@ -13,6 +13,7 @@ import { lookupRoute } from './l3.js';
 import { pmtu4Learn, pmtu4Plan } from '../pmtu4.js';
 import { closeFlow6, flowBulk6, flowPush6, flowSend6, httpExchange6 } from '../sim6.js';
 import { sockAccepted, sockEstab, sockFin, sockTimeWait } from '../socks.js';
+import { tftpPlan, tftpText } from './tftp.js';
 import { osEcho, osTcp, osUnreach, rejectReset, TH } from '../osstack.js';
 
 let pktSeq = 0;
@@ -337,6 +338,42 @@ export function httpExchange(state, fromId, flow) {
   return { ...r, log: ctx.log, hops: ctx.hops, l3: ctx.l3 };
 }
 
+/**
+ * TFTP 的要求到了伺服器之後（engine/sim/tftp.js）：伺服器從新的埠送第一個封包給用戶端，用戶端再回到那個新的埠。兩個都是真的封包：
+ * 對路上的設備來說，伺服器送來的是另一條 UDP 連線的第一個封包（不是要求的回覆）—— 有狀態的設備要看得懂 TFTP 才認得（ctx.rel）
+ */
+function tftpRun(state, ctx, { spec, pkt, rv, resp, fromId, srcIp }) {
+  const src = state.devices[fromId], q = pkt.data && pkt.data.kind === 'tftp' ? pkt.data : null;
+  const plan = tftpPlan(state, resp, `${rv.dst}:${rv.dport}`, q, spec.tftp ? spec.tftp(resp) : null), Y = plan.port;
+  const ctl = Object.fromEntries(Object.entries(ctx.ct).map(([k, l]) => [k, l.filter((x) => x.proto === 'udp').pop()]));
+  const c2 = { ct: ctx.ct, log: ctx.log, hops: [], l3: [], cid: null, vrf: '', vrfDev: null, rel: { tftp: true, rev: true, ctl } };
+  // 動畫與吞吐量照「要求往伺服器、資料往用戶端」看：伺服器送出的算回程
+  const fin = (r) => { ctx.hops.push(...c2.hops.map((h) => ({ ...h, reply: !h.reply, ...(h.port === rv.dport ? { port: Y } : {}) }))); return { responder: resp.id, srcIp, seenSrc: rv.dst, tftp: { port: Y, op: plan.first.data.op }, ...r }; };
+  const deep = ctx.isp ? ctx.isp.hops.length + 1 : 0;
+  const mk = (p) => ({ proto: 'udp', data: p.data, len: 28 + p.pay });
+  const one = { ...mk(plan.first), src: rv.src, dst: rv.dst, sport: Y, dport: rv.dport, ttl: initTtl(resp, rv.src, 'udp') - deep, reply: false, toSock: true };
+  ctx.log.push({ dev: resp.id, kind: 'rx', text: `收到 TFTP 的要求。${resp.name} 替這次傳輸另外開一個新的埠 ${Y}（不是從 69 回），送出 ${tftpText(plan.first.data)}：${fmtIp(one.src)}:${Y} → ${fmtIp(one.dst)}:${one.dport}` });
+  const a = forward(state, c2, resp.id, one);
+  if (!a.ok || a.dev !== fromId) {
+    const why = a.ok ? `被送到 ${state.devices[a.dev].name}，不是 ${src.name}` : a.reason;
+    return fin({ ok: false, delivered: true, phase: 'data', failDev: a.dev, reason: `要求到了 ${resp.name} 的 UDP 69，但是它從新的埠 ${Y} 送回來的封包到不了 ${src.name}：${why}` });
+  }
+  if (plan.nak) {
+    ctx.log.push({ dev: fromId, kind: 'info', text: `收到 ${tftpText(plan.first.data)}` });
+    return fin({ ok: true, nak: plan.nak });
+  }
+  const two = { ...mk(plan.second), src: one.dst, dst: one.src, sport: one.dport, dport: one.sport, ttl: initTtl(src, null, 'udp'), reply: true, toSock: true };
+  ctx.log.push({ dev: fromId, kind: 'tx', text: `收到 ${tftpText(plan.first.data)}，送出 ${tftpText(plan.second.data)} 到 ${fmtIp(two.dst)}:${two.dport}（伺服器的新埠）` });
+  const b = forward(state, c2, fromId, two);
+  if (!b.ok || b.dev !== resp.id) {
+    if (plan.whole) { ctx.log.push({ dev: fromId, kind: 'ok', text: '檔案只有一塊：用戶端已經收完了，最後的確認沒有送到，只有伺服器不知道' }); return fin({ ok: true }); }
+    const why = b.ok ? `被送到 ${state.devices[b.dev].name}，不是 ${resp.name}` : b.reason;
+    return fin({ ok: false, delivered: true, mid: true, phase: 'data', failDev: b.dev, reason: `${resp.name} 收下要求之後改用新的埠 ${Y}，${src.name} 送往那個埠的${plan.put ? '資料' : '確認'}到不了：${why}` });
+  }
+  ctx.log.push({ dev: resp.id, kind: 'ok', text: `${resp.name} 收到${plan.put ? '第一塊資料' : '確認'}：TFTP 的傳輸走得通（用戶端的埠 ${two.sport} ↔ 伺服器的新埠 ${Y}）` });
+  return fin({ ok: true });
+}
+
 /** 訪客入口：還沒同意的 Wi-Fi 用戶端只能連入口網頁與認證前允許的位址 */
 import { portalGate } from '../portal.js';
 function transactInner(state, fromId, spec) {
@@ -605,6 +642,8 @@ function transactInner(state, fromId, spec) {
     ctx.log.push({ dev: a.dev, kind: 'info', text: why });
     return done({ ok: false, delivered: true, silentApp: true, responder: a.dev, phase: 'reply', reason: why });
   }
+  // TFTP：伺服器收下 UDP 69 的要求之後，從新的埠回來
+  if (pkt.proto === 'udp' && pkt.dport === 69 && !spec.serve && !spec.nm && !(pkt.data && pkt.data.kind === 'raw')) return done(tftpRun(state, ctx, { spec, pkt, rv, resp, fromId, srcIp }));
   // UDP 伺服器真的回的內容（spec.serve(收到的設備, 封包)，engine/udpsrv.js）：{ silent: 原因 } 不回；{ d } 從同一個埠回；{ d, sport } 從另一個埠回（tftpd 的子程序）
   const served = spec.serve && spec.proto === 'udp' ? spec.serve(resp, pkt) : null;
   if (served && served.silent) {

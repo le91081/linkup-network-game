@@ -28,7 +28,7 @@ export const LEVELS103 = [
       { t: 'VTP 版本 3 的 primary server', d: '版本 3 的 server 預設都是 secondary：不能改 VLAN（% VTP VLAN configuration not allowed when device is not the primary server）。要改的那一台在特權模式（不是設定模式）下 vtp primary vlan，做一次 takeover：整個網域記住它是這個 VLAN 資料庫的 primary (Primary ID)。之後只接受同一個 primary 送出的更新 — 從實驗室拿回來、自己當 primary 的交換器，revision 再大也蓋不過來（primary server conflict）。' },
       { t: '升級的步驟', d: '每一台先確認網域名稱（沒有網域名稱不能切到版本 3），再 vtp version 3；模式與密碼照舊。全部切好之後，在要當 primary 的那一台 vtp primary vlan（會問你要不要繼續，Enter 就是 yes）。版本 3 也同步擴充範圍的 VLAN（1006 – 4094）。show vtp status 看得到 Primary ID 與 Primary Description。' },
       { t: '廣播會流到每一條 Trunk', d: 'Trunk 預設允許所有 VLAN：一個 VLAN 的廣播、未知的單播、沒有 IGMP snooping 的多點傳送，會沿著每一條允許它的 Trunk 送到每一台交換器，就算那台交換器上根本沒有這個 VLAN 的埠。慢的上行就這樣被不相干的 VLAN 佔掉。' },
-      { t: 'VTP pruning', d: '在 server 上 vtp pruning，整個網域一起開：每台交換器告訴鄰居自己（和自己後面）有哪些 VLAN 的埠在用，鄰居就不把其他 VLAN 送過去（VLAN 1 不能 prune）。和手動改 allowed 清單不一樣，新增 VLAN、搬埠的時候會自己跟著變。show interfaces trunk 的最後一段是 Vlans in spanning tree forwarding state and not pruned。' },
+      { t: 'VTP pruning', d: '每台交換器告訴鄰居自己（和自己後面）有哪些 VLAN 的埠在用，鄰居就不把其他 VLAN 送過去（VLAN 1 與 1006 以上的不能 prune）。版本 1 / 2 在 server 上 vtp pruning，整個網域一起開；版本 3 不會帶過去，每一台都要自己 vtp pruning：只開一台的話，鄰居沒有告訴它需要哪些 VLAN，照樣全部送過去。和手動改 allowed 清單不一樣，新增 VLAN、搬埠的時候會自己跟著變。show interfaces trunk 的最後一段是 Vlans in spanning tree forwarding state and not pruned。' },
     ],
     setup() {
       const svi = (d, v, ip) => d.ifaces.push(newIface('vlan' + v, 'Vlan' + v, { t: 'svi', vlan: v }, { ip, mask: '255.255.255.0' }));
@@ -119,22 +119,30 @@ export const LEVELS103 = [
           return pc.storm ? 'ACC1 的 Gi0/2（BACnet 控制器）設了 storm-control：BACnet 靠廣播運作，限制它會讓自控系統找不到設備' : true;
         },
       },
+      {
+        type: 'check', label: '四台交換器都開了 VTP pruning（以後哪一條 Trunk 都不會再送對面用不到的 VLAN）',
+        test(s) {
+          const off = SW.filter((id) => !(dev(s, id).rt.vtp || {}).pruning);
+          return off.length ? `${off.map((id) => dev(s, id).name).join('、')} 沒有開 pruning（show vtp status 的 VTP Pruning Mode）${+vtpOf(dev(s, 'core')).ver === 3 ? '：版本 3 不會從 server 帶過去，每一台都要自己 vtp pruning' : ''}` : true;
+        },
+      },
     ],
     hints: [
       'WH-SW：show interfaces trunk 的最後一段，VLAN 60 也在倉庫的上行上；掃描器傳檔時用流量熱圖看，100 Mbps 的線被 VLAN 60 的廣播佔掉四成。',
       `四台交換器都 configure terminal → vtp version 3（網域與密碼不用動）。Core 回到特權模式：vtp primary vlan，按 Enter 確認。show vtp status：Operating Mode 是 Primary Server，其他台的 Primary ID 是 Core。`,
       'Core（primary）：vlan 70 → name CAMERA。在 ACC1 上試著建 VLAN 會被拒絕（不是 primary）。',
-      'Core：configure terminal → vtp pruning（整個網域一起開）。WH-SW 與 ACC2 沒有 VLAN 60 的埠：Core 不再把 VLAN 60 送過去，show interfaces trunk 的最後一段看得到。',
+      '四台都要 configure terminal → vtp pruning（版本 3 每一台各自開，client 也可以下；版本 1 / 2 才是 server 開了整個網域一起開）。WH-SW 與 ACC2 沒有 VLAN 60 的埠：Core 不再把 VLAN 60 送過去，show interfaces trunk 的最後一段看得到。',
     ],
     solve(s) {
       for (const id of SW) typeIn(s, id, ['configure terminal', 'vtp version 3', 'end']);
       recompute(s);
-      typeIn(s, 'core', ['vtp primary vlan', '', 'configure terminal', 'vlan 70', 'name CAMERA', 'exit', 'vtp pruning', 'end']);
+      typeIn(s, 'core', ['vtp primary vlan', '', 'configure terminal', 'vlan 70', 'name CAMERA', 'exit', 'end']);
+      for (const id of SW) typeIn(s, id, ['configure terminal', 'vtp pruning', 'end']);
       recompute(s);
     },
     recap: [
       'VTP 版本 3：只有 primary server 能改 VLAN（vtp primary vlan 是特權模式的指令），整個網域只接受同一個 primary 的更新，revision 再大的陌生交換器也蓋不過來；擴充範圍的 VLAN 也會同步。',
-      '一個 VLAN 的廣播會沿著每一條允許它的 Trunk 送到每一台交換器。VTP pruning 讓沒有人用到那個 VLAN 的 Trunk 不送它，不必手動維護 allowed 清單。',
+      '一個 VLAN 的廣播會沿著每一條允許它的 Trunk 送到每一台交換器。VTP pruning 讓沒有人用到那個 VLAN 的 Trunk 不送它，不必手動維護 allowed 清單；版本 3 要每一台各自開。',
     ],
   },
 ];
