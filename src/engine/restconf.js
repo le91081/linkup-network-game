@@ -59,6 +59,7 @@ function applyIface(x, body, replace) {
   if (v4 && x.kind === 'l2') return '這是第二層的 switchport，不能設定 IP（要先改成 routed port）';
   const addr = v4 && Array.isArray(v4.address) ? v4.address[0] : null;
   if (addr && (parseIp(addr.ip || '') == null || parseMask(addr.netmask || '') == null)) return 'ietf-ip:ipv4 的 address 要有 ip 與 netmask，例如 {"ip": "10.0.0.1", "netmask": "255.255.255.0"}';
+  if (addr && x.kind === 'sub' && x.i.bind.vlan == null) return `${x.name} 還沒有 802.1Q 的封裝，不能設定 IP：先在 CLI 的子介面底下 encapsulation dot1Q <VLAN>`;
   const t = x.kind === 'l2' ? x.pc : x.i;
   if (desc === null) delete t.desc; else if (desc !== undefined) t.desc = desc;
   if (enabled != null) { if (x.kind === 'l3' && x.pc) x.pc.shut = !enabled; t.shut = !enabled; }

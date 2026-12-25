@@ -281,6 +281,7 @@ function swPorts(ctx, body) {
     const ri = dev.ifaces.find((i) => i.bind.t === 'port' && i.bind.port === p.id);
     const setMode = (v) => {
       if (/^dynamic/.test(v) && pc.ps && pc.ps.on) { toast(`${dev.name} ${p.label} 開了 Port Security：不能改成動態模式（先把 Port Security 關掉）`, 'bad'); return; }
+      if (v === 'routed' || pc.mode === 'routed') delete pc.ps; // 第二層的設定回到預設，和 no switchport 一樣
       pc.mode = v;
       if (v === 'routed' && !ri) dev.ifaces.push(newIface(p.id, p.label, { t: 'port', port: p.id }));
     };
@@ -408,7 +409,7 @@ function rtIfaces(ctx, body) {
       title: p.label, port: p.id, gateway: true, nat: true, dhcp: true, ospf: true, helper: true, vrrp: true, v6: true, shut: true, phy: p.media === 'rj45', mtu: true,
       modes: [['static', '固定 IP'], ['dhcp', '自動取得 (DHCP)'], ['pppoe', 'PPPoE 撥接']],
     }));
-    const subs = dev.ifaces.filter((x) => x.bind.t === 'sub' && x.bind.port === p.id).sort((a, b) => a.bind.vlan - b.bind.vlan);
+    const subs = dev.ifaces.filter((x) => x.bind.t === 'sub' && x.bind.port === p.id).sort((a, b) => a.id.split('.').pop() - b.id.split('.').pop()); // 照編號排：還沒有 encapsulation 的沒有 VLAN
     for (const s of subs) {
       const drop = () => { dev.ifaces = dev.ifaces.filter((x) => x !== s); ctx.commit(true); };
       if (s.bind.vlan == null) { body.append(subNoVlan(ctx, s, subs, drop)); continue; }

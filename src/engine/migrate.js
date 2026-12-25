@@ -44,9 +44,17 @@ const STEPS = {
     };
     walk(st.devices, 0);
   },
-  // 3 → 4：拿掉 NVI（ip nat enable、ip nat source …）：遊戲裡的路由器都是 IOS XE，沒有這個功能
+  // 3 → 4：
+  //   - 拿掉 NVI（ip nat enable、ip nat source …）：遊戲裡的路由器都是 IOS XE，沒有這個功能
+  //   - Nexus 的 BGP 鄰居：以前沒有 address-family 也會建立連線（設定裡印得出 address-family ipv4 unicast），現在會停在 Idle：當成有
+  //   - VTP 版本 3 的 pruning：以前 server 開了整個網域都有，現在每一台各自開：幫同一個網域的都開好
   3(st) {
+    const vtp3 = (d) => { const v = d && d.sw && d.sw.vtp; return v && +v.ver === 3 && ['server', 'client'].includes(v.mode) && v.domain ? v : null; };
+    const pruned = new Set(Object.values(st.devices || {}).map(vtp3).filter((v) => v && v.mode === 'server' && v.pruning).map((v) => v.domain));
     const strip = (d) => {
+      for (const n of (d.bgp && Array.isArray(d.bgp.neighbors) && d.bgp.neighbors) || []) if (n) delete n.afNone;
+      const v = vtp3(d);
+      if (v && pruned.has(v.domain) && !(d.sw.vlans || []).some((x) => x && x.pvlan)) v.pruning = true;
       for (const i of Array.isArray(d.ifaces) ? d.ifaces : []) if (i) delete i.nvi;
       if (Array.isArray(d.staticNat)) d.staticNat = d.staticNat.filter((n) => !(n && n.nvi));
       delete d.nviSrc;
@@ -54,8 +62,10 @@ const STEPS = {
     for (const d of Object.values(st.devices || {})) {
       if (!d) continue;
       strip(d);
-      // startup-config 是整份設定的 JSON
-      if (typeof d.startup === 'string' && /"nvi(Src)?"/.test(d.startup)) { try { const x = JSON.parse(d.startup); strip(x); d.startup = JSON.stringify(x); } catch { /* 看不懂的留著 */ } }
+      // 存起來的設定（startup-config、2960 的 config.old、封存檔）都是整份設定的 JSON
+      const json = (o, k) => { if (o && typeof o[k] === 'string' && /"(nvi|nviSrc|afNone|vtp)"/.test(o[k])) { try { const x = JSON.parse(o[k]); strip(x); o[k] = JSON.stringify(x); } catch { /* 看不懂的留著 */ } } };
+      json(d, 'startup'); json(d, 'cfgOld');
+      for (const f of Object.values((d.flash && d.flash.files) || {})) json(f, 'snap');
     }
   },
 };

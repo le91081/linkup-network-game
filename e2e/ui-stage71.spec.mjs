@@ -82,6 +82,30 @@ test('子介面沒有 encapsulation dot1Q：不收 IP 位址，面板顯示「�
   await expect(out(page)).toContainText('Encapsulation 802.1Q Virtual LAN, Vlan ID  77.');
 });
 
+test('子介面照編號排；同一個 VLAN 用兩次會被拒絕；改成 Routed 再改回來，Port Security 不會留著', async ({ page }) => {
+  await boot(page);
+  await open(page, 'l22');
+  await pick(page, 'rt', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'interface gi0/0/2.30', 'encapsulation dot1Q 30', 'interface gi0/0/2.20', 'encapsulation dot1Q 30');
+  await expect(out(page)).toContainText('same VID (30) is not permitted. This VID is already configured on GigabitEthernet0/0/2.30.');
+  await typeCmd(page, 'interface gi0/0/2.5', 'encapsulation dot1Q 5', 'end');
+  await pick(page, 'rt', '介面');
+  const names = await page.locator('#panel .card.nested').allInnerTexts();
+  const order = names.map((t) => (t.match(/Gi0\/0\/2\.(\d+)/) || [])[1]).filter(Boolean);
+  expect(order).toEqual(['5', '20', '30']);
+  await open(page, 'l86');
+  await pick(page, 'sw', 'CLI');
+  await typeCmd(page, 'enable', 'configure terminal', 'interface gi1/0/1', 'switchport mode access', 'switchport port-security', 'end');
+  await pick(page, 'sw', '連接埠');
+  const ps = () => page.evaluate(() => window.linkup.state.devices.sw.sw.ports['Gi1/0/1'].ps || null);
+  expect((await ps()).on).toBe(true);
+  const mode = page.locator('#panel .card', { hasText: 'Gi1/0/1' }).first().locator('select', { has: page.locator('option', { hasText: 'Routed (L3)' }) }).first();
+  await mode.selectOption('routed');
+  await mode.selectOption('dynamic-auto');
+  await expect(mode).toHaveValue('dynamic-auto');
+  expect(await ps()).toBe(null);
+});
+
 test('Nexus：設定模式不用 do；鄰居沒有 address-family 就停在 Idle，BGP 分頁的按鈕補上', async ({ page }) => {
   await boot(page);
   await open(page, 'l191', true);

@@ -23197,5 +23197,97 @@ console.log('\n照真機改的 10 項（二）：TFTP 的資料走伺服器的�
     ok(get(st, SRV, 'a.cfg').ok, '照提示 sudo ufw allow proto udp from <伺服器> 之後下載成功');
   }
 }
+console.log('\n再檢查一次查到的 9 個錯：NAT 的 running-config、舊存檔、NX-OS 的順序、設定模式的特權指令、子介面、Port Security、VTP');
+{
+  const sim = await import('../src/engine/sim.js');
+  const { makeDevice: D, makeState } = await import('../src/engine/model.js');
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { restconf } = await import('../src/engine/restconf.js');
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { migrateState } = await import('../src/engine/migrate.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const wrap = (s, lv) => {
+    const sess = {};
+    const say = (d, ...ls) => { const S = (sess[d] ||= iosSession(() => s.devices[d], () => s)), o = []; for (const l of ls) iosRun({ state: s, showTrace() {} }, d, S, l, (x) => o.push(x)); settle(s); return o.join('\n'); };
+    return { lv, s, say, ev: () => sim.evaluate(s, lv.objectives).map((r) => (r.pass ? 1 : 0)).join(''), cfg: (d) => [].concat(runningConfig(s, s.devices[d])).join('\n') };
+  };
+  const mk = (id, solve) => { const lv = LEVELS.find((x) => x.id === id), s = lv.setup(); settle(s); if (solve) { lv.solve(s); settle(s); } return wrap(s, lv); };
+  const block = (cfg, name) => (cfg.split('\n!\n').find((b) => b.includes('interface ' + name + '\n')) || '');
+
+  // v1：介面同時有 no mpls ldp igp autoconfig，NAT 的那一行照印
+  {
+    const s = makeState([D('isr4321', 'r1', { name: 'R1' }), D('pc', 'pc', { ip: '10.0.0.2', gw: '10.0.0.1' }), D('pc', 'p2', { ip: '203.0.113.2', gw: '203.0.113.1' })], [['pc:eth0', 'r1:Gi0/0/1'], ['p2:eth0', 'r1:Gi0/0/0']]);
+    settle(s);
+    const x = wrap(s);
+    x.say('r1', 'configure terminal', 'interface gi0/0/1', 'ip address 10.0.0.1 255.255.255.0', 'ip nat inside', 'no shutdown', 'interface gi0/0/0', 'ip address 203.0.113.1 255.255.255.0', 'ip nat outside', 'no mpls ldp igp autoconfig', 'no shutdown', 'exit',
+      'access-list 1 permit 10.0.0.0 0.0.0.255', 'ip nat inside source list 1 interface gi0/0/0 overload', 'end');
+    const b = block(x.cfg('r1'), 'GigabitEthernet0/0/0');
+    ok(/no mpls ldp igp autoconfig/.test(b) && /^ ip nat outside$/m.test(b), 'running-config：no mpls ldp igp autoconfig 與 ip nat outside 兩行都在');
+
+    // v5：RESTCONF 不能替還沒有 encapsulation 的子介面設位址
+    x.say('r1', 'configure terminal', 'interface gi0/0/0.10', 'exit', 'username admin privilege 15 secret x', 'ip http secure-server', 'ip http authentication local', 'restconf', 'end');
+    const patch = () => restconf(s, 'pc', { method: 'PATCH', url: 'https://10.0.0.1/restconf/data/ietf-interfaces:interfaces/interface=GigabitEthernet0%2F0%2F0.10', user: 'admin', pass: 'x', contentType: 'application/yang-data+json', accept: 'application/yang-data+json',
+      body: JSON.stringify({ 'ietf-interfaces:interface': { name: 'GigabitEthernet0/0/0.10', 'ietf-ip:ipv4': { address: [{ ip: '10.9.9.1', netmask: '255.255.255.0' }] } } }) });
+    const a = patch(), ip0 = s.devices.r1.ifaces.find((i) => i.id === 'Gi0/0/0.10').ip;
+    x.say('r1', 'configure terminal', 'interface gi0/0/0.10', 'encapsulation dot1Q 10', 'end');
+    const c = patch();
+    ok(a.status === 400 && /encapsulation dot1Q/.test(a.text) && !ip0 && c.status === 204 && s.devices.r1.ifaces.find((i) => i.id === 'Gi0/0/0.10').ip === '10.9.9.1', 'RESTCONF：還沒有 encapsulation 的子介面不收位址（400），設了 VLAN 之後才收（204）');
+
+    // v6：同一個埠不能有兩個子介面用同一個 VLAN
+    const d = x.say('r1', 'configure terminal', 'interface gi0/0/0.20', 'encapsulation dot1Q 10', 'end'), e = x.say('r1', 'configure terminal', 'interface gi0/0/0.20', 'encapsulation dot1Q 20', 'interface gi0/0/0.10', 'encapsulation dot1Q 10', 'interface gi0/0/1.10', 'encapsulation dot1Q 10', 'end');
+    ok(/same VID \(10\) is not permitted\. This VID is already configured on GigabitEthernet0\/0\/0\.10/.test(d) && !/not permitted/.test(e), '同一個埠的第二個子介面用同一個 VLAN → 拒絕；自己再打一次、別的埠用同一個 VLAN 都可以');
+  }
+
+  // v2：舊存檔（版本 3）
+  {
+    const x = mk('l191', true), n = x.s.devices.l1.bgp.neighbors;
+    n[0].afNone = true; x.s.devices.l1.startup = JSON.stringify({ bgp: { asn: 65101, neighbors: [{ ip: n[0].ip, remoteAs: 65000, afNone: true }] } });
+    x.s.ver = 3;
+    migrateState(x.s); settle(x.s);
+    ok(!n.some((k) => 'afNone' in k) && !/afNone/.test(x.s.devices.l1.startup) && /^1+$/.test(x.ev()), '舊存檔的 Nexus BGP 鄰居：以前沒有 address-family 也連得起來，升級之後照樣是 Established');
+    const y = mk('l210', true), sw = ['acc1', 'acc2', 'wh'];
+    for (const id of sw) delete y.s.devices[id].sw.vtp.pruning;
+    settle(y.s);
+    const before = y.ev();
+    y.s.ver = 3; migrateState(y.s); settle(y.s);
+    ok(/0/.test(before) && /^1+$/.test(y.ev()) && sw.every((id) => y.s.devices[id].sw.vtp.pruning === true), '舊存檔的 VTP 版本 3：server 開的 pruning 以前整個網域都有，升級之後每一台都開著');
+    const z = mk('l132', true), rt = z.s.devices.rt, old = JSON.stringify({ ifaces: [{ id: 'Gi0/0/0', nvi: true }], staticNat: [{ priv: '192.168.20.10', pub: '203.0.113.11', nvi: true }] });
+    ((rt.flash ||= {}).files ||= {})['cfg-1'] = { kind: 'config', lines: [], snap: old }; rt.cfgOld = old;
+    z.s.ver = 3; migrateState(z.s);
+    ok(!/nvi/.test(rt.flash.files['cfg-1'].snap) && !/nvi/.test(rt.cfgOld), '封存檔與 config.old 裡的 NVI 也一起拿掉');
+  }
+
+  // v3：address-family 和 remote-as 的先後
+  {
+    const x = mk('l191', true), st = () => x.s.devices.l1.bgp.neighbors.find((n) => n.ip === '10.0.1.0');
+    x.say('l1', 'configure terminal', 'router bgp 65101', 'no neighbor 10.0.1.0', 'neighbor 10.0.1.0', 'address-family ipv4 unicast', 'exit', 'remote-as 65000', 'end');
+    sim.advance(x.s, 60);
+    const a = !st().afNone && /^1+$/.test(x.ev());
+    x.say('l1', 'configure terminal', 'router bgp 65101', 'no neighbor 10.0.1.0', 'neighbor 10.0.1.0', 'address-family ipv4 unicast', 'no neighbor 10.0.1.0', 'neighbor 10.0.1.0', 'remote-as 65000', 'end');
+    ok(a && st().afNone === true, 'NX-OS：先打 address-family ipv4 unicast 再打 remote-as，一樣會建立連線；整個鄰居拿掉重來的不算');
+  }
+
+  // v4：設定模式裡的特權模式指令
+  {
+    const x = mk('l191', true);
+    const a = x.say('l1', 'configure terminal', 'interface ethernet1/49', 'terminal length 0', 'terminal monitor', 'clear ip bgp *', 'clear cdp table', 'clear lldp counters', 'show clock', 'description UP', 'end');
+    ok(!/Invalid/.test(a) && /description UP/.test(block(x.cfg('l1'), 'Ethernet1/49')), 'NX-OS 的設定模式：terminal、clear 直接打就有用，打完還在原來的介面底下');
+    const y = mk('l47', true);
+    const b = y.say('c1', 'configure terminal', 'interface gi0/0/0', 'do terminal length 0', 'do clear ip ospf process', 'yes', 'description AFTER', 'terminal length 0', 'end');
+    ok(/Reset ALL OSPF processes\? \[no\]:/.test(b) && (b.match(/Invalid/g) || []).length === 1 && /description AFTER/.test(block(y.cfg('c1'), 'GigabitEthernet0/0/0')), 'IOS 的設定模式：do clear ip ospf process 會問、答 yes 就做；不加 do 的 terminal length 0 還是 Invalid input');
+  }
+
+  // v7：第三層的埠改回第二層；v8：transparent 不印 vtp pruning
+  {
+    const x = mk('l210', true), port = () => x.s.devices.core.sw.ports['Gi1/0/5'];
+    x.say('core', 'configure terminal', 'interface gi1/0/5', 'switchport mode access', 'switchport port-security', 'end');
+    const on = port().ps && port().ps.on;
+    x.say('core', 'configure terminal', 'interface gi1/0/5', 'no switchport', 'switchport', 'end');
+    ok(on && !port().ps && !/port-security/.test(block(x.cfg('core'), 'GigabitEthernet1/0/5')), 'no switchport 再 switchport：第二層的設定回到預設，不會變成動態模式還開著 Port Security');
+    const a = /^vtp pruning$/m.test(x.cfg('core'));
+    x.say('core', 'configure terminal', 'vtp mode transparent', 'end');
+    ok(a && /^vtp mode transparent$/m.test(x.cfg('core')) && !/^vtp pruning$/m.test(x.cfg('core')), 'VTP 版本 3 切到 transparent：running-config 不再印 vtp pruning（貼回去會被拒絕）');
+  }
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

@@ -355,3 +355,18 @@
 - (w10) VTP 版本 3 的 pruning 每一台各自開（server、client 都可以），對面沒有開的 Trunk 照送，擴充範圍的 VLAN 不 prune；10-17 多一個目標看四台都開了
 - 做的時候看到的兩個遊戲自己的錯，一起修好：(w11) 設定模式的 `do copy running-config startup-config` 回「不認識的指令」；(w12) `show interfaces` 認不得子介面、VLAN 介面與 Loopback
 - 測試：單元測試新的兩段，瀏覽器端測試多一個檔（e2e/ui-stage71.spec.mjs，5 項）、改了 10-17 的那一項。完整的測試：單元測試 4712 項、瀏覽器端測試 1073 項全部通過
+
+## 再檢查一次查到的 9 個錯（2026-12-25）
+
+你要再檢查一次。六種逐關檢查在 231 關全部重跑，和上次比對沒有新的錯；改過的四關（6-9、6-12、10-17、15-8）在瀏覽器裡照說明玩過；上一次的改動另外從頭審查一次，查到 9 個遊戲自己的錯，全部修好，每一個都有測試：
+
+- (v1) `show running-config`：介面同時有 `no mpls ldp igp autoconfig` 的時候，漏印 `ip nat inside` / `ip nat outside`（拿掉 NVI 的時候弄壞的），貼回去 NAT 就不見了
+- (v2) 舊存檔的升級（engine/migrate.js 的 3 → 4）：Nexus 的 BGP 鄰居以前沒有 address-family 也連得起來，升級之後照樣連得起來；VTP 版本 3 的 pruning 以前 server 開了整個網域都有，升級之後幫每一台開好；封存檔與 2960 的 config.old 裡的 NVI 也一起拿掉
+- (v3) NX-OS 在 neighbor 底下先打 `address-family ipv4 unicast` 再打 `remote-as`，鄰居一直停在 Idle：順序不再影響結果
+- (v4) 設定模式裡的特權模式指令：`terminal length 0`、`clear ip bgp *`、`clear cdp table`、`clear ip ospf process` 這些，NX-OS 直接打、IOS 用 `do` 都說不認識。現在和在特權模式打一樣，打完留在原來的模式
+- (v5) RESTCONF 與 NETCONF 不能替還沒有 encapsulation 的子介面設 IP 位址（和 CLI 一樣拒絕）
+- (v6) CLI 讓同一個埠的兩個子介面用同一個 VLAN，只有先建的收得到封包：照 IOS 拒絕，訊息說是哪一個子介面在用（圖形介面本來就會拒絕）
+- (v7) 開了 Port Security 的埠改成 Routed 再改回第二層，變成「動態模式卻開著 Port Security」：改成第三層的時候第二層的設定回到預設，CLI 與圖形介面都是
+- (v8) VTP 版本 3 切到 transparent 之後，running-config 還印 `vtp pruning`，貼回去會被拒絕：不再印
+- (v9) 介面分頁的子介面改成照編號排（以前照 VLAN，還沒設 VLAN 的會讓順序亂掉）
+- 測試：單元測試新的一段（11 項），瀏覽器端測試在 e2e/ui-stage71.spec.mjs 多一項。完整的測試：單元測試 4723 項、瀏覽器端測試 1075 項全部通過

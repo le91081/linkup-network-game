@@ -155,7 +155,7 @@ export function nxevCommands({ dev, err, S, enter, colonMac }) {
     nbr: [
       ['address-family l2vpn evpn', enterNbrAf],
       ['no address-family l2vpn evpn', () => { const n = cur(); if (n) delete n.evpn; }],
-      ['no address-family ipv4 [...]', () => { const n = cur(); if (n) n.v4 = false; }],
+      ['no address-family ipv4 [...]', () => { const n = cur(); if (n) n.v4 = false; else S.nxAf4 = null; }],
       // multi-site：這個鄰居是其他站點的 BGW（nxmsite.js）
       ['peer-type fabric-external', () => { const n = cur(); if (!n) return err('% 先設定這個鄰居的 remote-as'); n.peerType = 'fabric-external'; return dev().msBgw ? undefined : '（這台不是 Border Gateway：peer-type fabric-external 只在 BGW 上有作用）'; }],
       ['no peer-type [...]', () => { const n = cur(); if (n) delete n.peerType; }],
