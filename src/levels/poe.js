@@ -3,7 +3,7 @@ import { makeDevice as D, makeState, newIface } from '../engine/model.js';
 import { iosSession } from '../engine/ios.js';
 import { recompute } from '../engine/sim.js';
 import { cdpOn, lldpTxOn } from '../engine/disc.js';
-import { dev } from './util.js';
+import { dev, oldLogs } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
 function fresh(s) {
@@ -74,7 +74,12 @@ export const LEVELS26 = [
       recompute(s);
       // 上個月的稽核：整台關掉 CDP（LLDP 在 IOS 本來就沒開）
       typeIn(s, 'sw', ['configure terminal', 'no cdp run', 'end', 'write memory']);
-      return fresh(s);
+      fresh(s);
+      // 早上把新的 AP 插上 Gi0/5 的時候留下的
+      return oldLogs(s, [
+        { dev: 'sw', ago: 1500, sev: 7, tag: 'ILPOWER-7-DETECT', msg: 'Interface Gi0/5: Power Device detected: IEEE PD' },
+        { dev: 'sw', ago: 1499, sev: 5, tag: 'ILPOWER-5-ILPOWER_POWER_DENY', msg: 'Interface Gi0/5: inline power denied. Reason: insufficient power' },
+      ]);
     },
     objectives: [
       {

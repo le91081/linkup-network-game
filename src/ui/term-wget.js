@@ -210,7 +210,7 @@ export function wgetHttpTool(env, h) {
           ({ x, res, ip: ipShown, conn } = c);
           // ── TLS ──（交握失敗、憑證驗證不過都不再試）
           if (https) {
-            const t = tls(x, res, host, port, o);
+            const t = tls(x, res, host, port, o, ipShown);
             if (t.fail) {
               for (const l of t.lines) err(l);
               if (t.why) hint(t.why);
@@ -347,7 +347,7 @@ export function wgetHttpTool(env, h) {
   }
 
   /** TLS 交握與憑證：回傳 {}（過了）、{ warn }（--no-check-certificate 照樣連）或 { fail, lines, why, code } */
-  function tls(x, res, host, port, o) {
+  function tls(x, res, host, port, o, ip) {
     const sp = x.kind === 'ctr' ? ctrSpeaks(x.image) : 'http';
     if (x.kind === 'ctr' && sp !== 'https') {
       // 對方不講 TLS：nginx 回的明文錯誤頁、MySQL 的問候封包都不是 TLS 的格式；PostgreSQL 直接關掉
@@ -358,12 +358,12 @@ export function wgetHttpTool(env, h) {
       if (o.insecure) return { warn: lines };
       return { fail: true, code: 5, lines: [...lines, `To connect to ${host} insecurely, use \`--no-check-certificate'.`], why: 'Portainer 第一次啟動時自己產生的憑證（自己簽的）：測試用 --no-check-certificate 略過，正式的做法是換成公司 CA 簽的憑證' };
     }
-    if (x.kind === 'reset' || x.kind === 'block') return {};
+    if (x.kind === 'reset' || (x.kind === 'block' && !x.srv)) return {};
     // 80 是明文的 HTTP：TLS 的 Client Hello 換來 nginx 的 400 錯誤頁，不是 TLS 的格式
     if (port === 80) return { fail: true, code: 4, lines: ['OpenSSL: error:0A00010B:SSL routines::wrong version number', 'Unable to establish SSL connection.'], why: '80 是明文的 HTTP：要用 https:// 就連 443，或把網址改成 http://' };
     const srv = x.srv;
     if (!srv) return {};
-    const t = tlsCheck(st(), dev(), srv, host, res.deep && st().devices[res.deep.dev], { aia: false });
+    const t = tlsCheck(st(), dev(), srv, host, res.deep && st().devices[res.deep.dev], { aia: false, ip });
     if (t.ok) return {};
     if (t.code === 35) return { fail: true, code: 4, lines: ['Unable to establish SSL connection.'], why: t.why };
     const sev = o.insecure ? 'WARNING' : 'ERROR';

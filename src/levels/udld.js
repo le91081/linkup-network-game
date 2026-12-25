@@ -32,9 +32,12 @@ export const LEVELS86 = [
     objectives: [
       { type: 'tcp', from: 'pc', to: 'srv', port: 443, label: 'PC 連得到伺服器（沒有廣播風暴）' },
       {
-        type: 'check', label: 'Dist-A 和 Dist-B 的光纖埠都開了 UDLD，單向的光纖被關掉 (err-disabled)',
+        type: 'check', label: 'Dist-A 和 Dist-B 的光纖埠都開了 UDLD，單向的光纖被關掉（err-disabled；光纖換新了就不用）',
         test(s) {
           for (const id of ['dsa', 'dsb']) if (!udldOn(dev(s, id), 'Gi0/11')) return `${dev(s, id).name} 的 Gi0/11 沒有開 UDLD（兩端都要開才偵測得到）`;
+          const c = s.cables.find((x) => [x.a, x.b].some((e) => e.dev === 'dsa' && e.port === 'Gi0/11') && [x.a, x.b].some((e) => e.dev === 'dsb' && e.port === 'Gi0/11'));
+          if (!c) return 'Dist-A 和 Dist-B 的 Gi0/11 之間沒有光纖了：要留著，換新之後才有備援';
+          if (!c.uni) return true; // 光纖已經換新、兩個方向都通，兩端也都開了 UDLD
           const e = ((s.dyn && s.dyn.errdis) || {})['dsb:Gi0/11'];
           return (e && e.cause === 'udld') || '單向的光纖還沒有被 UDLD 關掉';
         },

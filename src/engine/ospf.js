@@ -120,6 +120,7 @@ export function ospfCost(state, d, i) {
   return Math.max(1, Math.floor((+(ospfProcOf(d, i) || {}).ospfRefBw || 100) / bwOf(state, d, i)));
 }
 /** 驗證：介面的設定優先，不然看區域的設定 */
+export const ospfAuthOf = (d, i, area) => authOf(d, i, area);
 function authOf(d, i, area) {
   const t = i.ospfAuth === 'null' ? 'none' : i.ospfAuth || (((ospfProcOf(d, i) || {}).ospfAreaAuth || {})[area]) || 'none';
   const k = t === 'none' ? '' : t === 'md5' ? `${(i.ospfKey || {}).id || ''}:${(i.ospfKey || {}).key || ''}` : (i.ospfKey || {}).key || '';
@@ -373,7 +374,9 @@ function computeOspfAf(state, af) {
         seenPair.add(k);
         if (af.passive(x.dev, j)) continue; // 對面不送 Hello
         const why = e.oneWay || af.mismatch(d.dev, i, x.dev, j, af.area(d.dev, i), af.area(x.dev, j)) || (rid[d.id] === rid[x.id] ? `Router ID 重複（兩台都是 ${fmtIp(rid[d.id])}）` : '');
-        pairs.push({ a: { d, i }, b: { d: x, i: j }, area: af.area(d.dev, i), why, k });
+        // 「這一端」「對面」要從各自的角度說：b 那一端看到的原因另外算
+        const whyB = why && !e.oneWay ? af.mismatch(x.dev, j, d.dev, i, af.area(x.dev, j), af.area(d.dev, i)) : '';
+        pairs.push({ a: { d, i }, b: { d: x, i: j }, area: af.area(d.dev, i), why, whyB, k });
       }
     }
   }
@@ -467,10 +470,11 @@ function computeOspfAf(state, af) {
       const inf = O(s.d).ifs[s.i.id];
       inf.nbrs++;
       if (p.why) {
-        inf.why.push(`${o.d.name}：${p.why}`);
+        const why = (s === b && p.whyB) || p.why;
+        inf.why.push(`${o.d.name}：${why}`);
         // debug ip ospf adj / hello 要用的細節：兩端的參數（R = 收到的，C = 自己設定的）
         const ai = af.area(s.d.dev, s.i), aj = af.area(o.d.dev, o.i);
-        inf.bad.push({ first: s === a, dev: o.d.dev.id, ip: af.addr(o.i), rid: rid[o.d.id], why: p.why, area: ai, oArea: aj, hello: af.hello(s.i), oHello: af.hello(o.i), dead: af.dead(s.i), oDead: af.dead(o.i),
+        inf.bad.push({ first: s === a, dev: o.d.dev.id, ip: af.addr(o.i), rid: rid[o.d.id], why, area: ai, oArea: aj, hello: af.hello(s.i), oHello: af.hello(o.i), dead: af.dead(s.i), oDead: af.dead(o.i),
           bits: s.i.rt.bits, oBits: o.i.rt.bits, ...(af.ns ? {} : { auth: authOf(s.d.dev, s.i, ai).t, oAuth: authOf(o.d.dev, o.i, aj).t, keyId: (s.i.ospfKey || {}).id }) });
       }
     }
@@ -620,9 +624,10 @@ function computeOspfAf(state, af) {
     for (const r of Object.values(t)) {
       if (r.area === 0) continue;
       const rg = D ? ranges(D, r.area).find((x) => af.netOf(r.net, x.bits) === x.net && r.bits >= x.bits) : null;
+      if (rg && rg.noAdv) continue; // area x range … not-advertise：這個範圍的網段都不送出去
       const k = rg ? rg.net + '/' + rg.bits : r.net + '/' + r.bits;
-      const cur = s0[k];
-      if (!cur || r.metric > cur.cost) s0[k] = { net: rg ? rg.net : r.net, bits: rg ? rg.bits : r.bits, cost: r.metric, range: !!rg };
+      const cur = s0[k], cost = rg && rg.cost != null ? rg.cost : r.metric;
+      if (!cur || cost > cur.cost) s0[k] = { net: rg ? rg.net : r.net, bits: rg ? rg.bits : r.bits, cost, range: !!rg };
     }
   }
   // 骨幹裡的路由器（包括 ABR）：從其他 ABR 的 summary 算出區域間的路由

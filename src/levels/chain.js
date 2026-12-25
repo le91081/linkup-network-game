@@ -17,7 +17,7 @@ export const LEVELS68 = [
     learn: [
       { t: '中繼 CA', d: '根 CA 的私密金鑰最重要，平常離線保管；日常簽發憑證的是根 CA 簽出來的中繼 CA。用戶端只安裝根憑證，所以驗證時要把「網站憑證 → 中繼憑證 → 根憑證」整條鏈接起來。' },
       { t: '完整的憑證鏈 (fullchain)', d: '網站在 TLS 交握時要把自己的憑證和中繼憑證一起送出去。只裝了網站自己的憑證，用戶端就接不到根憑證。' },
-      { t: '為什麼瀏覽器沒事', d: '瀏覽器（Chrome、Edge）會照憑證裡的 AIA 網址自己去下載缺少的中繼憑證，所以看起來正常；OpenSSL（curl、Python、Java、手機 App）不會，就失敗了 — 在業務的電腦上打 curl 一樣會失敗。不能用「瀏覽器打得開」判斷憑證裝對了：用 curl -v，或 openssl s_client -connect 看伺服器送出幾張。' },
+      { t: '為什麼瀏覽器沒事', d: '瀏覽器（Chrome、Edge）會照憑證裡的 AIA 網址自己去下載缺少的中繼憑證，所以看起來正常；OpenSSL（curl、Python、Java、手機 App）不會，就失敗了 — 在業務的電腦上打 curl 一樣會失敗。不能用「瀏覽器打得開」判斷憑證裝對了：用 Linux 上的 curl 測，錯誤是 unable to get local issuer certificate 就是少送了中繼憑證。' },
     ],
     setup() {
       const s = makeState([
@@ -41,14 +41,14 @@ export const LEVELS68 = [
       },
     ],
     hints: [
-      `出貨伺服器的終端機：curl -v https://${API} — 憑證的簽發者是 Corp Issuing CA，但它信任的只有 Corp Root CA，中間少了一張。`,
+      `出貨伺服器的終端機：curl -kv https://${API}（-k 只是為了看憑證的內容）— issuer 是 Corp Issuing CA，但它信任的只有 Corp Root CA，中間少了一張。`,
       '訂單 API →「網站」分頁：簽發者是中繼 CA，下面有「一起送出中繼憑證（安裝完整的憑證鏈 fullchain）」— 現在沒打開。',
       '打開它（等於把 cert.pem 換成 fullchain.pem、重新載入網站），出貨伺服器就能把鏈接到 Corp Root CA。',
     ],
     solve(s) { dev(s, 'api').web.chain = true; },
     recap: [
       '網站要送出完整的憑證鏈（自己的憑證＋中繼憑證）；用戶端只需要信任根憑證。',
-      '瀏覽器會自己補中繼憑證，程式不會：測試憑證要用 curl / openssl，不要只看瀏覽器。',
+      '瀏覽器會自己補中繼憑證，程式不會：測試憑證要用 curl 這類程式，不要只看瀏覽器。',
     ],
   },
 ];

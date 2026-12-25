@@ -60,7 +60,9 @@ function probe(state, d, pool, m) {
   const srv = state.devices[r.responder];
   const s = mon.type === 'http' && port === 443 ? { code: 400, line: 'HTTP/1.1 400 Bad Request' } : httpStatus(srv);
   const body = `${s.line}\r\n\r\n<title>${(srv && srv.web && srv.web.title) || (srv && srv.name) || ''}</title>`;
-  if (mon.recv && !body.includes(mon.recv)) return { st: 'down', why: `${mon.name}：回應是「${s.line}」，不符合 Receive String「${mon.recv}」` };
+  // Receive String 是正規表示式；語法寫錯的時候當成一般的文字比對
+  const seen = (re) => { try { return new RegExp(re).test(body); } catch { return body.includes(re); } };
+  if (mon.recv && !seen(mon.recv)) return { st: 'down', why: `${mon.name}：回應是「${s.line}」，不符合 Receive String「${mon.recv}」` };
   return { st: 'up', why: `${mon.name}：回應「${s.line}」${mon.recv ? `，符合「${mon.recv}」` : '（Receive String 是空的：有回應就算活著）'}` };
 }
 

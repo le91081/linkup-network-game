@@ -68,6 +68,15 @@ export const LEVELS19 = [
         },
       },
       { type: 'ping', from: 'pc', to: 'labpc', expect: false, label: '實驗室的網段不會被送進 OSPF（使用者連不到 192.168.99.0/24）' },
+      {
+        type: 'check', label: 'R-Edge 到實驗室的靜態路由還在，而且沒有被重分配出去',
+        test(s) {
+          const e = dev(s, 'edge'), lab = parseIp('192.168.99.0');
+          if (!(e.rt.routes || []).some((r) => r.net === lab && r.bits === 24 && r.type === 'S')) return 'R-Edge 到實驗室的靜態路由不見了：路要留著，只是不要送進 OSPF';
+          const x = (((s.rt.ospf || {}).exts || {}).edge || []).find((r) => netOf(lab, r.bits) === r.net);
+          return x ? 'R-Edge 把實驗室的 192.168.99.0/24 也送進 OSPF 了（Core 的 show ip ospf database 看得到那筆 Type-5）：要在重分配的時候挑，不是在別的地方擋' : true;
+        },
+      },
     ],
     hints: [
       'Core 的 CLI：show ip route 裡沒有 10.50.0.0/16。R-Edge 是用靜態路由連到工廠，靜態路由不會自己出現在 OSPF 裡。',
@@ -146,6 +155,14 @@ export const LEVELS19 = [
           const r = outPort(s, 'nas', '10.1.0.10', 443, 'br');
           if (!r.ok) return `NAS 連不到 ERP：${r.reason}`;
           return r.port === 'Gi0/0/0' || 'NAS 往 ERP 的流量也走了寬頻：ACL 只要選「NAS → 備份伺服器」這一種流量';
+        },
+      },
+      {
+        type: 'check', label: '同事的電腦連備份伺服器也照樣走專線（只有 NAS 改道）',
+        test(s) {
+          const r = outPort(s, 'pc', '10.1.0.20', 445, 'br');
+          if (!r.ok) return `同事的電腦連不到備份伺服器：${r.reason}`;
+          return r.port === 'Gi0/0/0' || '同事的電腦往備份伺服器也走了寬頻：路由表只看目的地，靜態路由會把每個人都帶過去。要依「來源」分流，用政策路由';
         },
       },
     ],

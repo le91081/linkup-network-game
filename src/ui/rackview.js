@@ -46,7 +46,7 @@ export function openRacks(app, tab = 'rack') {
       h('b', { text: `${f} 路` }),
       h('span', { class: 'mono', text: x.tripped ? '斷路器跳脫' : `${kw(x.load)} / ${kw(x.cap)} kW · ${x.pct}%` }),
       // 每一相的電流（有指定插座的 PDU）：三相要平均，任何一相超過每相的額定一樣會跳
-      x.explicit && x.phA ? h('span', { class: 'mono r-ph', title: `每一相 ${x.amps} A（230 V）；插座 1–8 是 L1、9–16 是 L2、17–24 是 L3`, text: PHASES.map((L) => `${L} ${x.phA[L]}A`).join(' · ') }) : null,
+      x.explicit && x.phA ? h('span', { class: 'mono r-ph', title: `每一相 ${x.amps} A（240 V）；插座 1–8 是 L1、9–16 是 L2、17–24 是 L3`, text: PHASES.map((L) => `${L} ${x.phA[L]}A`).join(' · ') }) : null,
       x.tripped ? h('button', { type: 'button', class: 'btn sm', onclick: () => {
         resetBreaker(st(), r.id, f);
         app.changed();

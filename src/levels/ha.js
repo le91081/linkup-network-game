@@ -11,6 +11,7 @@ function fresh(s) {
   return s;
 }
 const ipOf = (s, id) => dev(s, id).ifaces[0].rt.ip;
+const allPc = [1, 2, 3, 4].map((n) => ({ type: 'tcp', from: 'pc' + n, to: 'srv', port: 443 })); // l96：故障演練四台都要測
 
 // l95 電話系統的 /etc/asterisk/pjsip.conf（engine/udpsrv.js 的 pjsipOptions）：總公司 1001、1002，分公司 2001、2002，每支分機一組 endpoint、auth、aor；
 // 分機都要帳號密碼（沒有用來源位址認的 identify），aor 一支電話一個 Contact（max_contacts 1），重新註冊換掉舊的（remove_existing）
@@ -141,8 +142,8 @@ export const LEVELS24 = [
           return used.has('R1') && used.has('R2') ? true : `所有電腦都經過 ${[...used].join('、')}（${Object.entries(via).map(([k, v]) => `${k} → ${v}`).join('，')}）`;
         },
       },
-      { type: 'failover', down: ['r1'], label: 'R1 壞掉：大家照樣連得到總部（R2 接手）', test: { type: 'tcp', from: 'pc1', to: 'srv', port: 443 } },
-      { type: 'failover', down: ['r2'], label: 'R2 壞掉：大家照樣連得到總部（R1 接手）', test: { type: 'tcp', from: 'pc2', to: 'srv', port: 443 } },
+      { type: 'failover', down: ['r1'], label: 'R1 壞掉：大家照樣連得到總部（R2 接手）', test: allPc[0], also: allPc.slice(1) },
+      { type: 'failover', down: ['r2'], label: 'R2 壞掉：大家照樣連得到總部（R1 接手）', test: allPc[0], also: allPc.slice(1) },
     ],
     hints: [
       'R1：show standby brief，R1 是 Active、R2 是 Standby — HSRP 同一個群組只有 Active 在轉送。PC 的 ip neigh：10.10.0.1 的 MAC 是 00:00:0c:07:ac:01（HSRP 的虛擬 MAC）。',

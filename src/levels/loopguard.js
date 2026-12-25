@@ -65,13 +65,16 @@ export const LEVELS59 = [
         },
       },
       {
-        type: 'check', label: '接電腦的埠改用 PortFast + BPDU Guard，不再用 BPDU Filter',
+        type: 'check', label: '接電腦的埠（Gi0/1 – 0/8）改用 PortFast + BPDU Guard，不再用 BPDU Filter',
         test(s) {
           const sw2 = dev(s, 'sw2'), left = Object.keys(sw2.sw.ports).filter((p) => bpduFilterIf(sw2, p));
           if (left.length) return `SW-2F 還有埠開著 spanning-tree bpdufilter enable：${left.join('、')}`;
-          const pc = sw2.sw.ports['Gi0/1'];
-          if (!portfastOn(sw2, pc, 'Gi0/1')) return 'SW-2F 接電腦的 Gi0/1 要保留 PortFast（開機後立刻能用）';
-          return bpduGuardOn(sw2, 'Gi0/1', true) || 'SW-2F 接電腦的埠沒有 BPDU Guard：有人在辦公桌接了一台交換器也不會被擋（spanning-tree portfast bpduguard default）';
+          // 接電腦的是 Gi0/1 – 8：現在空著的埠，明天就有人插上去
+          const desk = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => 'Gi0/' + n);
+          const pf = desk.filter((p) => !portfastOn(sw2, sw2.sw.ports[p], p));
+          if (pf.length) return `SW-2F 接電腦的 ${pf.join('、')} 要保留 PortFast（開機後立刻能用）`;
+          const bg = desk.filter((p) => !bpduGuardOn(sw2, p, true));
+          return !bg.length || `SW-2F 的 ${bg.join('、')} 沒有 BPDU Guard：有人在辦公桌接了一台交換器也不會被擋（spanning-tree portfast bpduguard default）`;
         },
       },
       {

@@ -12,7 +12,7 @@ import { computeRip } from '../rip.js';
 import { fmtIp, netOf, parseIp, parseMask, sameNet } from '../ip.js';
 import { logEvent } from '../ops.js';
 import { buildWave } from './forward.js';
-import { NULL0, cmp, dnsList, hash, isVlanSw, vrfOf } from './core.js';
+import { NULL0, cmp, dhcpSnoopOn, dnsList, hash, isVlanSw, portVlan, vrfOf } from './core.js';
 import { fhrpMac, hostDomain, l2Explore, learnPath, reversed } from './l2.js';
 
 /**
@@ -165,7 +165,7 @@ function snoopBlock(state, path) {
   for (const h of path) {
     if (h.wifi) continue;
     const d = state.devices[h.from];
-    if (isVlanSw(d) && d.sw.snoop && d.sw.snoop.on && !d.sw.ports[h.fromPort].trust) return d;
+    if (isVlanSw(d) && d.sw.ports[h.fromPort] && !d.sw.ports[h.fromPort].trust && dhcpSnoopOn(d, portVlan(d, h.fromPort, h.tag))) return d;
   }
   return null;
 }
@@ -308,12 +308,15 @@ export function prepVrrp(state) {
       if (!v || !v.on) continue;
       const vip = parseIp(v.vip || ''), proto = fhrpProto(v), grp = fhrpGroup(v);
       // tm：計時器。VRRP 大約三個通告間隔沒聽到 Master（Master_Down_Interval），HSRP 是 holdtime 沒聽到 Active，才會接手
-      const base = { proto, grp, cfgPrio: +v.prio || 100, pre: fhrpPreempt(v), tm: fhrpTimers(v), sig: fhrpAuthSig(d, v), learn: proto === 'vrrp' && !!v.learn,
+      // VRRP：虛擬 IP 就是自己介面的位址（address owner）：優先權固定 255、一定當 Master（RFC 5798），設定的 priority 與 track 都不算
+      const owner = proto === 'vrrp' && vip != null && vip === i.rt.ip;
+      const base = { proto, grp, cfgPrio: owner ? 255 : +v.prio || 100, pre: owner || fhrpPreempt(v), tm: fhrpTimers(v), sig: fhrpAuthSig(d, v), learn: proto === 'vrrp' && !!v.learn,
         own: proto === 'vrrp' ? !v.learn : +v.hello > 0 };
       if (i.rt.ip == null || !i.rt.link) { i.rt.vrrp = { ...base, state: 'init', why: '介面沒有 IP 或沒有連線' }; continue; }
       if (vip == null || !sameNet(vip, i.rt.ip, i.rt.bits)) { i.rt.vrrp = { ...base, state: 'init', why: '虛擬 IP 必須和介面位於同一個子網路' }; continue; }
       // track 的物件 Down：優先權扣掉 decrement（最低到 1）
-      const dec = fhrpDecrement(state, d, v), prio = Math.max(1, base.cfgPrio - dec.total);
+      const dec = owner ? { total: 0, down: [] } : fhrpDecrement(state, d, v), prio = Math.max(1, base.cfgPrio - dec.total);
+      if (dec.shut != null) { i.rt.vrrp = { ...base, prio, dec, state: 'init', why: `track ${dec.shut} 是 Down（standby ${grp} track ${dec.shut} shutdown）：這台停下來，不參加選舉` }; continue; }
       c.push({ ...base, d, i, vip, prio, dec, key: d.id + '/' + i.id, k: [prio, i.rt.ip] });
     }
   }
@@ -446,6 +449,8 @@ function buildRoutes(state, d) {
   if (sdw) r.push(...sdwanRoutes(state, d));
   for (const i of d.ifaces) {
     if (!up(i) || i.rt.gw == null || (sdw && sdw.has(i.id))) continue;
+    // IOS 的 Dialer：撥接成功不會自己加預設路由，要寫 ip route 0.0.0.0 0.0.0.0 Dialer1，或在 Dialer 底下 ppp ipcp route default
+    if (i.viaDialer) { const di = d.ifaces.find((x) => x.id === i.viaDialer); if (!(di && di.dialer && di.dialer.ipcpRoute)) continue; }
     const ok = sameNet(i.rt.gw, i.rt.ip, i.rt.bits) && i.rt.gw !== i.rt.ip;
     r.push({
       // FortiGate 的管理距離：靜態路由預設 10，DHCP / PPPoE 學到的預設閘道是 5（SD-WAN 區域的預設路由是 1）

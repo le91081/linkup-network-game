@@ -18,7 +18,8 @@ const telCfg = (vrf) => ['feature telemetry', 'telemetry', ...(vrf ? ['destinati
   'sensor-group 1', 'data-source DME', 'path sys/intf depth unbounded', 'path sys/bgp depth unbounded', 'path sys/eps depth unbounded', 'exit',
   'subscription 1', 'dst-grp 1', 'snsr-grp 1 sample-interval 30000', 'exit', 'exit'];
 const ndOf = (s) => dev(s, 'nd');
-const big = (s) => transact(s, 'h1', { proto: 'icmp', dst: parseIp('10.10.0.12'), size: 1472, df: true, quiet: true });
+/** 主機送得出的最大封包：ping -M do -s 1472（加上 IP 與 ICMP 的標頭是 1500） */
+const big = (s) => transact(s, 'h1', { proto: 'icmp', dst: parseIp('10.10.0.12'), size: 1500, df: true, quiet: true });
 
 export const LEVELS117 = [
   {

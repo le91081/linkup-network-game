@@ -282,7 +282,7 @@ export function roceRun(state, flows, send, opt = {}) {
           cap[l.key] = li && !li.down ? li.speed / 1000 : 0;
           linkOf[l.key] = l;
           // 這一段一直有 CRC 錯誤（銅纜太長、光太弱、接觸不良）：壞掉的訊框被丟掉
-          if (li && !li.down && li.crcAt) crcLinks[l.key] = { dev: li.crcAt.dev, port: li.crcAt.port, why: li.longDac ? `被動銅纜拉了 ${li.longDac.meters} 公尺，這個速率最長 ${li.longDac.max} 公尺，訊號太弱` : li.copperCrc ? '線材接觸不良' : '收到的光太弱' };
+          if (li && !li.down && li.crcAt) crcLinks[l.key] = { ...(li.crcBoth ? { dev: l.to, port: l.toPort } : { dev: li.crcAt.dev, port: li.crcAt.port }), why: li.longDac ? `被動銅纜拉了 ${li.longDac.meters} 公尺，這個速率最長 ${li.longDac.max} 公尺，訊號太弱` : li.copperCrc ? '線材接觸不良' : '收到的光太弱' };
         }
         const nic = links[0].fromPort, rc = hostRoce(S, nic), last = links[links.length - 1];
         subs.push({ id: `${f.id}#${n}${parts.length > 1 ? '.' + parts.indexOf(p) : ''}`, conn: out, qp: n, from: f.from, to: f.to, label: f.label, dst, ok: true, gbps: 0, ideal: 0, state: 'full', why: '', failDev: f.from,
@@ -521,6 +521,12 @@ export function roceRun(state, flows, send, opt = {}) {
       gbps: sum(subs, 'gbps'), ideal: sum(subs, 'ideal'), state: worst.state, failDev: worst.failDev, where: worst.where, at: worst.at, ecnWhy: worst.ecnWhy, victimOf: worst.victimOf,
       markPps: sum(subs, 'markPps'), dropPps: sum(subs, 'dropPps'), pauseHz: sum(subs, 'pauseHz'), oosPps: sum(subs, 'oosPps'),
     });
+    if (!worst.why) {
+      // 沒有塞車、沒有掉封包，只是分到的頻寬少：說是和誰擠在哪一條線上（關卡的目標用）
+      const slow = subs.reduce((a, b) => (b.gbps < a.gbps ? b : a)), n = (l) => live.filter((x) => x.links.some((y) => y.key === l.key)).length;
+      const l = slow.links.map((x) => [x, n(x)]).sort((a, b) => cap[a[0].key] / a[1] - cap[b[0].key] / b[1])[0];
+      if (l && l[1] > 1) c.share = `有 ${l[1]} 條流擠在 ${nm(state, l[0].from)} 的 ${l[0].fromPort}（往 ${nm(state, l[0].to)}，${cap[l[0].key]} Gbps），平分下來就是這麼多；看看別的上行是不是空的`;
+    }
     c.why = worst.why && c.qps.length > 1 ? `${c.qps.length} 個 QP 一共 ${gb(c.gbps)} Gbps。其中 UDP 來源埠 ${c.qps[worst.qp].sport} 的那一個：${worst.why}` : worst.why;
     c.qps.forEach((q, n) => {
       const mine = subs.filter((x) => x.qp === n);

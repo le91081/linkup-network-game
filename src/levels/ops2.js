@@ -62,6 +62,7 @@ export const LEVELS25 = [
           advance(s2, 10);
           const top = nfTop(s2, dev(s2, 'nms'));
           if (!top.length) return '網管伺服器還沒有收到任何 NetFlow：BR-RT 要在流量進來的介面收集（ip flow ingress 或 ip flow monitor），再匯出到 10.10.0.50 的 UDP 2055';
+          if (!top.some((x) => x.via.has('br'))) return '網管伺服器收到的 NetFlow 不是 BR-RT 送的：流量大戶在分公司，要在 BR-RT 上收集和匯出';
           return true;
         },
       },

@@ -64,7 +64,11 @@ export const LEVELS111 = [
           const n1 = Object.values(via).filter((v) => v === 'R1').length, n2 = Object.values(via).filter((v) => v === 'R2').length;
           const txt = Object.entries(via).map(([k, v]) => `${k} → ${v}`).join('，');
           if (!n2) return `所有電腦都經過 R1（${txt}）：R2 也要分一些`;
-          return n1 >= 2 * n2 || `R1 帶 ${n1} 台、R2 帶 ${n2} 台（${txt}）：R1 的線路快三倍，應該帶大約四分之三`;
+          if (n1 < 2 * n2) return `R1 帶 ${n1} 台、R2 帶 ${n2} 台（${txt}）：R1 的線路快三倍，應該帶大約四分之三`;
+          // 剛好分成這樣不算：要真的照權重分
+          const [a, b] = ['r1', 'r2'].map((id) => dev(s, id).ifaces.find((i) => i.id === 'Gi0/0/1').vrrp || {}), w = (v) => (v.weight || {}).max || 100;
+          if ((a.lb || 'round-robin') !== 'weighted') return `R1（AVG）的負載分配方式是 ${a.lb || 'round-robin'}，不是 weighted`;
+          return w(a) >= 2 * w(b) || `R1 的權重是 ${w(a)}、R2 是 ${w(b)}：R1 的線路快三倍，權重也要照這個比例`;
         },
       },
       {

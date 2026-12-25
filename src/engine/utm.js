@@ -7,6 +7,10 @@
 //   deep-inspection 解密整個連線，但 FortiGate 用自己的 CA (Fortinet_CA_SSL) 重新簽發憑證 → 電腦沒裝這張 CA 就跳憑證錯誤
 // 網際網路上的主機用 inet.hosts[].cat 標示類別（沒有的算 Unrated）
 
+import { fmtIp, netOf, parseCidr, parseIp, parseMask, fmtMask } from './ip.js';
+
+/** 10.0.0.0/24 → 10.0.0.0 255.255.255.0（FortiOS 印網段的寫法） */
+const cidrMask = (s) => { const c = parseCidr(s); return c ? `${fmtIp(c.net)} ${fmtMask(c.bits)}` : s; };
 export const FG_CATS = {
   11: 'Gambling', 14: 'Pornography', 20: 'Games', 23: 'Web-based Email', 24: 'File Sharing and Storage', 25: 'Streaming Media and Download',
   26: 'Malicious Websites', 31: 'Finance and Banking', 36: 'News and Media', 37: 'Social Networking', 41: 'Search Engines and Portals', 42: 'Shopping',
@@ -89,22 +93,31 @@ export function wfConfigLines(d) {
   return o;
 }
 
+const ENTRY404 = 'entry not found in datasource';
+/** 依類別的清單（filters）：編號 → { cat, act }。設定檔裡只有「封鎖的類別」，編號照 show 印出來的順序 */
+const blockRows = (block) => new Map((block || []).map((cat, k) => [String(k + 1), { cat, act: 'block' }]));
+const rowsBlock = (rows) => [...new Set([...rows.values()].filter((r) => r.act === 'block' && r.cat != null).map((r) => r.cat))];
+const putRow = (rows, f) => {
+  if (f.cat == null) return;
+  for (const [k, r] of rows) if (k !== f.k && r.cat === f.cat) rows.delete(k); // 同一個類別只有一筆
+  rows.set(f.k, { cat: f.cat, act: f.act });
+};
 /** 套用 config webfilter profile 的內容（edit / delete / next；filters 裡的 category 與 action）。回傳錯誤訊息或 null */
 export function applyWfCli(d, lines) {
   const wf = JSON.parse(JSON.stringify(d.wf || {}));
-  let cur = null, filt = null, inFilters = false;
+  let cur = null, filt = null, inFilters = false, rows = null;
   const tok = (l) => (l.match(/"[^"]*"|\S+/g) || []).map((x) => x.replace(/^"|"$/g, ''));
   for (const l of lines) {
     const t = tok(l), w = (t[0] || '').toLowerCase();
     if (w === 'edit' && !inFilters) { cur = (wf[t[1]] ||= { block: [] }); continue; }
     if (w === 'delete' && !inFilters) { delete wf[t[1]]; continue; }
     if (!cur) return `command parse error before '${t[0]}'`;
-    if (w === 'config') { if ((t[1] || '').toLowerCase() === 'filters') inFilters = true; continue; }
-    if (w === 'end') { if (inFilters) { inFilters = false; if (filt) commit(); } continue; }
+    if (w === 'config') { if ((t[1] || '').toLowerCase() === 'filters') { inFilters = true; rows = blockRows(cur.block); } continue; }
+    if (w === 'end') { if (inFilters) { inFilters = false; if (filt) commit(); cur.block = rowsBlock(rows); } continue; }
     if (inFilters) {
-      if (w === 'edit') { if (filt) commit(); filt = { k: t[1], cat: null, act: 'block' }; continue; }
+      if (w === 'edit') { if (filt) commit(); filt = { k: t[1], ...(rows.get(t[1]) || { cat: null, act: 'block' }) }; continue; }
       if (w === 'next') { if (filt) commit(); continue; }
-      if (w === 'delete') continue;
+      if (w === 'delete') { if (!rows.delete(t[1])) return ENTRY404; continue; }
       if (w === 'set' && t[1] === 'category') { if (!(+t[2] in FG_CATS) || !/^\d+$/.test(t[2])) return `value parse error before '${t[2]}'（這個模擬認得的類別：${Object.keys(FG_CATS).filter((x) => x !== '0').join('、')}）`; filt.cat = +t[2]; continue; }
       if (w === 'set' && t[1] === 'action') { if (!['block', 'monitor', 'warning', 'authenticate'].includes(t[2])) return `value parse error before '${t[2]}'`; filt.act = t[2]; continue; }
       continue;
@@ -112,7 +125,7 @@ export function applyWfCli(d, lines) {
     if (w === 'set' && t[1] === 'comment') { cur.comment = t.slice(2).join(' '); continue; }
     if (w === 'next') { cur = null; continue; }
   }
-  function commit() { if (filt && filt.cat != null) { cur.block = cur.block.filter((c) => c !== filt.cat); if (filt.act === 'block') cur.block.push(filt.cat); } filt = null; }
+  function commit() { if (filt) putRow(rows, filt); filt = null; }
   if (Object.keys(wf).length) d.wf = wf; else delete d.wf;
   return null;
 }
@@ -199,26 +212,36 @@ export function appIpsConfigLines(d) {
 export function applyAppIpsCli(d, kind, lines) {
   const key = kind === 'app' ? 'appList' : 'ips', field = kind === 'app' ? 'block' : 'sev';
   const all = JSON.parse(JSON.stringify(d[key] || {}));
-  let cur = null, ent = null, inEnt = false;
+  let cur = null, ent = null, inEnt = false, rows = null;
   const tok = (l) => (l.match(/"[^"]*"|\S+/g) || []).map((x) => x.replace(/^"|"$/g, ''));
-  const commit = () => {
-    if (!ent || !cur) return;
-    if (ent.vals && ent.act === 'block') cur[field] = [...new Set([...(cur[field] || []), ...ent.vals])];
-    if (ent.vals && ent.act !== 'block') cur[field] = (cur[field] || []).filter((x) => !ent.vals.includes(x));
-    if (ent.ids && ent.act === 'block') cur.apps = [...new Set([...(cur.apps || []), ...ent.ids])];
-    if (ent.ids && ent.act !== 'block') { cur.apps = (cur.apps || []).filter((x) => !ent.ids.includes(x)); if (!cur.apps.length) delete cur.apps; }
-    ent = null;
+  // 編號照 show 印出來的：整個類別（或嚴重程度）一筆、指定的應用程式一筆
+  const load = () => {
+    rows = new Map(); let k = 0;
+    if ((cur[field] || []).length) rows.set(String(++k), { vals: [...cur[field]], act: 'block' });
+    if ((cur.apps || []).length) rows.set(String(++k), { ids: [...cur.apps], act: 'block' });
+  };
+  const commit = () => { if (ent) { const { k, ...e } = ent; rows.set(k, e); } ent = null; };
+  // 由上往下，先符合的那一筆決定：前面放行的，後面再封鎖也沒有用
+  const store = () => {
+    for (const [key2, f] of [['vals', field], ['ids', 'apps']]) {
+      const seen = new Map();
+      for (const r of rows.values()) for (const x of r[key2] || []) if (!seen.has(x)) seen.set(x, r.act);
+      cur[f] = [...seen].filter(([, a]) => a === 'block').map(([x]) => x);
+    }
+    if (!cur.apps.length) delete cur.apps;
   };
   for (const l of lines) {
     const t = tok(l), w = (t[0] || '').toLowerCase();
     if (!inEnt && w === 'edit') { cur = (all[t[1]] ||= { [field]: [] }); continue; }
     if (!inEnt && w === 'delete') { delete all[t[1]]; continue; }
     if (!cur) return `command parse error before '${t[0]}'`;
-    if (w === 'config') { if ((t[1] || '').toLowerCase() === 'entries') inEnt = true; continue; }
-    if (w === 'end') { if (inEnt) { commit(); inEnt = false; } continue; }
+    if (w === 'config') { if ((t[1] || '').toLowerCase() === 'entries') { inEnt = true; load(); } continue; }
+    if (w === 'end') { if (inEnt) { commit(); store(); inEnt = false; } continue; }
     if (inEnt) {
-      if (w === 'edit') { commit(); ent = { vals: null, act: 'block' }; continue; }
+      if (w === 'edit') { commit(); const old = rows.get(t[1]); ent = old ? { ...old, k: t[1] } : { k: t[1], act: 'block' }; continue; }
       if (w === 'next') { commit(); continue; }
+      if (w === 'delete') { if (!rows.delete(t[1])) return ENTRY404; continue; }
+      if (!ent) return `command parse error before '${t[0]}'`;
       if (w === 'set' && kind === 'app' && t[1] === 'category') {
         const bad = t.slice(2).find((x) => !(x in APP_CATS));
         if (bad) return `value parse error before '${bad}'（這個模擬認得的應用程式類別：${Object.entries(APP_CATS).map(([k, v]) => `${k} ${v}`).join('、')}）`;
@@ -247,6 +270,12 @@ export function applyAppIpsCli(d, kind, lines) {
 // d.dnsf = { 名稱: { block: [類別編號] } }；政策 p.dnsf（dnsfilter-profile）
 // 不用解密：HTTPS 的網站也擋得住（查不到真正的位址）；可是電腦改用 DoH（DNS over HTTPS）或直接打 IP 就繞過了
 export const DNS_BLOCK_IP = '208.91.112.55'; // FortiGuard 的封鎖頁面
+/** 網際網路上那一台封鎖頁面的伺服器（有 FortiGate 設了 DNS 過濾才放）：查到這個位址的電腦真的連得上，看到的是封鎖頁面 */
+export function ensureInetBlock(d) {
+  if (!d.inet || d.inet.transit || d.inet.hosts.some((h) => h.ip === DNS_BLOCK_IP)) return;
+  d.inet.hosts.push({ ip: DNS_BLOCK_IP, name: 'FortiGuard 封鎖頁面', services: [{ proto: 'tcp', port: 80 }, { proto: 'tcp', port: 443 }] });
+}
+export const isBlockIp = (ip) => ip != null && ip === ipOf(DNS_BLOCK_IP);
 /** 開了 IPS、防毒或應用程式控管的政策，一台最多處理多少（原廠規格的 Threat Protection Throughput，Mbps） */
 export const TP_MBPS = { fg60f: 700, fg100f: 1000 };
 /** 這條政策是不是要過安全檢查引擎（IPS、防毒、應用程式控管） */
@@ -325,6 +354,8 @@ export function avCheck(state, dev, p, n, pkt) {
   if (!v && !z) return {};
   if (pkt.dport === 443 && (p.ssl || 'no-inspection') !== 'deep-inspection') return { note: `FortiGate 防毒：HTTPS 下載是加密的，政策 #${n} 的 SSL 檢查是 ${p.ssl || 'no-inspection'}，防毒設定檔「${p.av}」看不到檔案內容（要 deep-inspection 才掃得到）` };
   if (!(prof.scan || []).includes('http')) return { note: `FortiGate 防毒：設定檔「${p.av}」沒有掃描 HTTP（config http → set av-scan block）` };
+  const mon = (prof.mon || []).includes('http');
+  if (mon && v) return { note: `FortiGate 防毒：下載的檔案裡有病毒「${v}」，可是設定檔「${p.av}」的 HTTP 是 av-scan monitor —— 只記錄，檔案照樣給使用者` };
   if (z) return sandboxCheck(state, dev, p, n, prof, z);
   return { drop: `FortiGate 防毒：下載的檔案裡有病毒「${v}」，被政策 #${n} 的設定檔「${p.av}」擋下（使用者看到一頁「High Security Alert」的替換訊息）` };
 }
@@ -347,8 +378,7 @@ export function dnsfAvConfigLines(d) {
     for (const [n, p] of av) {
       o.push(`    edit "${n}"`);
       if (p.sandbox) o.push(`        set fortisandbox-mode ${p.sandbox}`);
-      if ((p.scan || []).includes('http')) o.push('        config http', '            set av-scan block', '        end');
-      if ((p.scan || []).includes('ftp')) o.push('        config ftp', '            set av-scan block', '        end');
+      for (const x of ['http', 'ftp']) if ((p.scan || []).includes(x)) o.push(`        config ${x}`, `            set av-scan ${(p.mon || []).includes(x) ? 'monitor' : 'block'}`, '        end');
       o.push('    next');
     }
     o.push('end');
@@ -359,9 +389,9 @@ export function dnsfAvConfigLines(d) {
 export function applyDnsfAvCli(d, kind, lines) {
   const key = kind === 'dnsf' ? 'dnsf' : 'av';
   const all = JSON.parse(JSON.stringify(d[key] || {}));
-  let cur = null, filt = null, sub = null, depth = 0;
+  let cur = null, filt = null, sub = null, depth = 0, rows = null;
   const tok = (l) => (l.match(/"[^"]*"|\S+/g) || []).map((x) => x.replace(/^"|"$/g, ''));
-  const commit = () => { if (filt && filt.cat != null) { cur.block = cur.block.filter((c) => c !== filt.cat); if (filt.act === 'block') cur.block.push(filt.cat); } filt = null; };
+  const commit = () => { if (filt) putRow(rows, filt); filt = null; };
   for (const l of lines) {
     const t = tok(l), w = (t[0] || '').toLowerCase();
     if (!depth && w === 'edit') { cur = (all[t[1]] ||= kind === 'dnsf' ? { block: [] } : { scan: [] }); continue; }
@@ -372,11 +402,13 @@ export function applyDnsfAvCli(d, kind, lines) {
       if (w === 'unset') { delete cur.sandbox; continue; }
       if (w === 'set') { if (!FSB_MODES.includes(t[2])) return `value parse error before '${t[2] || ''}'（fortisandbox-mode：${FSB_MODES.join('、')}）`; cur.sandbox = t[2]; continue; }
     }
-    if (w === 'config') { depth++; sub = (t[1] || '').toLowerCase(); continue; }
-    if (w === 'end') { if (filt) commit(); depth = Math.max(0, depth - 1); sub = depth ? sub : null; continue; }
+    if (w === 'config') { depth++; sub = (t[1] || '').toLowerCase(); if (kind === 'dnsf' && sub === 'filters') rows = blockRows(cur.block); continue; }
+    if (w === 'end') { if (filt) commit(); if (rows) { cur.block = rowsBlock(rows); rows = null; } depth = Math.max(0, depth - 1); sub = depth && sub !== 'filters' ? sub : null; continue; }
     if (kind === 'dnsf' && sub === 'filters') {
-      if (w === 'edit') { if (filt) commit(); filt = { cat: null, act: 'block' }; continue; }
+      if (w === 'edit') { if (filt) commit(); filt = { k: t[1], ...(rows.get(t[1]) || { cat: null, act: 'block' }) }; continue; }
       if (w === 'next') { commit(); continue; }
+      if (w === 'delete') { if (!rows.delete(t[1])) return ENTRY404; continue; }
+      if (!filt) return `command parse error before '${t[0]}'`;
       if (w === 'set' && t[1] === 'category') { if (!/^\d+$/.test(t[2] || '') || !(+t[2] in FG_CATS)) return `value parse error before '${t[2]}'（這個模擬認得的類別：${Object.keys(FG_CATS).filter((x) => x !== '0').join('、')}）`; filt.cat = +t[2]; continue; }
       if (w === 'set' && t[1] === 'action') { if (!['block', 'monitor'].includes(t[2])) return `value parse error before '${t[2]}'`; filt.act = t[2]; continue; }
       continue;
@@ -384,6 +416,8 @@ export function applyDnsfAvCli(d, kind, lines) {
     if (kind === 'av' && (sub === 'http' || sub === 'ftp') && w === 'set' && t[1] === 'av-scan') {
       if (!['block', 'monitor', 'disable'].includes(t[2])) return `value parse error before '${t[2]}'`;
       cur.scan = (cur.scan || []).filter((x) => x !== sub); if (t[2] !== 'disable') cur.scan.push(sub);
+      cur.mon = (cur.mon || []).filter((x) => x !== sub); if (t[2] === 'monitor') cur.mon.push(sub); // monitor：掃得到、只記錄，檔案照樣下載
+      if (!cur.mon.length) delete cur.mon;
       continue;
     }
   }
@@ -393,7 +427,7 @@ export function applyDnsfAvCli(d, kind, lines) {
 
 // ── 郵件過濾（config emailfilter profile）：從網際網路進來的 SMTP（TCP 25），依 FortiGuard 與黑名單判斷是不是垃圾信 ──
 // d.ef = { 名稱: { on（spam-filtering）, opts: ['spamfsip', 'spamfsurl', 'spamfsphish', 'spamrbl', 'spambal'], action: 'tag' | 'discard' | 'pass', tagMsg, bal: 清單編號 } }
-// d.efBal = { 編號: { name, entries: [{ pattern: '*@example.com', action: 'clear' | 'spam' | 'reject' }] } }（config emailfilter block-allow-list）
+// d.efBal = { 編號: { name, entries: [{ pattern: '*@example.com', action: 'clear' | 'spam' | 'reject' }（type ip 的是 { ip: true, pattern: '198.51.100.0/24' }）] } }（config emailfilter block-allow-list）
 // 政策：p.ef（emailfilter-profile）。信的內容：網際網路上寄件的郵件主機 inet.hosts[].mail.spam = { fsip, url, urlKind: 'spam' | 'phish', rbl }
 export const EF_OPTS = {
   spamfsip: 'FortiGuard 的寄件 IP 信譽',
@@ -418,10 +452,11 @@ export function emailCheck(state, dev, p, n, pkt) {
   if (!prof.on) return { note: `郵件過濾「${p.ef}」沒有打開 spam-filtering：信直接放行` };
   const opts = prof.opts || [];
   if (opts.includes('spambal') && prof.bal != null) {
-    const t = (dev.efBal || {})[prof.bal], e = t && (t.entries || []).find((x) => globMatch(x.pattern, m.from));
-    if (e && e.action === 'clear') return { note: `郵件過濾：寄件者 ${m.from} 符合允許清單「${t.name || prof.bal}」的 ${e.pattern}（clear）：不再做其他檢查，放行` };
-    if (e && e.action === 'reject') return { drop: `郵件過濾：寄件者 ${m.from} 符合封鎖清單「${t.name || prof.bal}」的 ${e.pattern}：拒收 (550)` };
-    if (e && e.action === 'spam') return verdict(prof, n, p, `寄件者 ${m.from} 符合封鎖清單「${t.name || prof.bal}」的 ${e.pattern}`);
+    const t = (dev.efBal || {})[prof.bal], from = parseIp(m.ip || ''), e = t && (t.entries || []).find((x) => { if (!x.ip) return globMatch(x.pattern, m.from); const c = parseCidr(x.pattern); return !!c && from != null && netOf(from, c.bits) === c.net; });
+    const who = e && e.ip ? `寄件的郵件主機 ${m.ip}` : `寄件者 ${m.from}`;
+    if (e && e.action === 'clear') return { note: `郵件過濾：${who} 符合允許清單「${t.name || prof.bal}」的 ${e.pattern}（clear）：不再做其他檢查，放行` };
+    if (e && e.action === 'reject') return { drop: `郵件過濾：${who} 符合封鎖清單「${t.name || prof.bal}」的 ${e.pattern}：拒收 (550)` };
+    if (e && e.action === 'spam') return verdict(prof, n, p, `${who} 符合封鎖清單「${t.name || prof.bal}」的 ${e.pattern}`);
   }
   const hit = [];
   if (opts.includes('spamfsip') && sp.fsip) hit.push(`FortiGuard 的 IP 信譽把寄件的郵件主機 ${m.ip} 列為垃圾信來源`);
@@ -440,7 +475,7 @@ export function efConfigLines(d) {
     o.push('config emailfilter block-allow-list');
     for (const [id, t] of bal) {
       o.push(`    edit ${id}`, `        set name "${t.name || 'list' + id}"`, '        config entries');
-      (t.entries || []).forEach((e, k) => o.push(`            edit ${k + 1}`, '                set type email', `                set email-pattern "${e.pattern}"`, `                set action ${e.action}`, '            next'));
+      (t.entries || []).forEach((e, k) => o.push(`            edit ${k + 1}`, `                set type ${e.ip ? 'ip' : 'email'}`, e.ip ? `                set ip4-subnet ${cidrMask(e.pattern)}` : `                set email-pattern "${e.pattern}"`, `                set action ${e.action}`, '            next'));
       o.push('        end', '    next');
     }
     o.push('end');
@@ -463,9 +498,9 @@ export function efConfigLines(d) {
 export function applyEfCli(d, kind, lines) {
   const key = kind === 'ef' ? 'ef' : 'efBal';
   const all = JSON.parse(JSON.stringify(d[key] || {}));
-  let cur = null, ent = null, sub = null, depth = 0;
+  let cur = null, ent = null, sub = null, depth = 0, rows = null;
   const tok = (l) => (l.match(/"[^"]*"|\S+/g) || []).map((x) => x.replace(/^"|"$/g, ''));
-  const commit = () => { if (ent && cur && ent.pattern) { cur.entries = (cur.entries || []).filter((x) => x.pattern !== ent.pattern); cur.entries.push({ pattern: ent.pattern, action: ent.action || 'spam' }); } ent = null; };
+  const commit = () => { if (ent && ent.pattern) { const { k, ...e } = ent; rows.set(k, { ...e, action: e.action || 'spam' }); } ent = null; };
   for (const l of lines) {
     const t = tok(l), w = (t[0] || '').toLowerCase();
     if (!depth && w === 'edit') {
@@ -475,8 +510,8 @@ export function applyEfCli(d, kind, lines) {
     if (!depth && w === 'delete') { delete all[t[1]]; continue; }
     if (!depth && w === 'next') { cur = null; continue; }
     if (!cur) return `command parse error before '${t[0]}'`;
-    if (w === 'config') { depth++; sub = (t[1] || '').toLowerCase(); continue; }
-    if (w === 'end') { if (ent) commit(); depth = Math.max(0, depth - 1); if (!depth) sub = null; continue; }
+    if (w === 'config') { depth++; sub = (t[1] || '').toLowerCase(); if (kind === 'efbal' && sub === 'entries') rows = new Map((cur.entries || []).map((e, k) => [String(k + 1), e])); continue; }
+    if (w === 'end') { if (ent) commit(); if (rows) { cur.entries = [...rows.entries()].sort((a, b) => a[0] - b[0]).map(([, e]) => e); rows = null; } depth = Math.max(0, depth - 1); if (!depth) sub = null; continue; }
     if (kind === 'ef') {
       if (!depth && w === 'set' && t[1] === 'spam-filtering') { cur.on = t[2] === 'enable'; continue; }
       if (!depth && w === 'set' && t[1] === 'options') {
@@ -492,9 +527,17 @@ export function applyEfCli(d, kind, lines) {
     }
     if (!depth && w === 'set' && t[1] === 'name') { cur.name = t[2] || ''; continue; }
     if (sub === 'entries') {
-      if (w === 'edit') { if (ent) commit(); ent = { pattern: '', action: 'spam' }; continue; }
+      if (w === 'edit') { if (ent) commit(); ent = { ...(rows.get(t[1]) || { pattern: '', action: 'spam' }), k: t[1] }; continue; }
       if (w === 'next') { commit(); continue; }
-      if (w === 'set' && t[1] === 'email-pattern') { ent.pattern = (t[2] || '').toLowerCase(); continue; }
+      if (w === 'delete') { if (!rows.delete(t[1])) return ENTRY404; continue; }
+      if (!ent) return `command parse error before '${t[0]}'`;
+      if (w === 'set' && t[1] === 'type') { if (!['ip', 'email'].includes(t[2])) return `value parse error before '${t[2] || ''}'（type：ip 比對寄件主機的位址、email 比對寄件者）`; if (t[2] === 'ip') ent.ip = true; else delete ent.ip; if (!!ent.ip !== /^\d/.test(ent.pattern)) ent.pattern = ''; continue; }
+      if (w === 'set' && t[1] === 'ip4-subnet') {
+        const m = t[3] != null ? parseMask(t[3]) : null, c = parseCidr(m != null ? `${t[2]}/${m}` : String(t[2] || '').includes('/') ? t[2] : `${t[2]}/32`);
+        if (!ent.ip || !c) return `value parse error before '${t[2] || ''}'（先 set type ip，再 set ip4-subnet <網段> <遮罩>）`;
+        ent.pattern = `${fmtIp(c.net)}/${c.bits}`; continue;
+      }
+      if (w === 'set' && t[1] === 'email-pattern') { if (ent.ip) return `command parse error before 'email-pattern'（這一筆是 type ip：用 set ip4-subnet）`; ent.pattern = (t[2] || '').toLowerCase(); continue; }
       if (w === 'set' && t[1] === 'action') { if (!['clear', 'spam', 'reject'].includes(t[2])) return `value parse error before '${t[2] || ''}'（action：clear、spam、reject）`; ent.action = t[2]; continue; }
       continue;
     }

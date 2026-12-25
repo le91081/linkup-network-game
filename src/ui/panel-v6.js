@@ -61,6 +61,7 @@ export function routerV6(ctx, i) {
     h('div', { class: 'toggles' },
       toggle(ctx, ...bind(i, 'ra'), '發送 Router Advertisement（主機從這裡知道網段前綴與預設閘道）', { rerender: true }),
       i.ra && flag('raNoAuto', 'A 旗標：主機可以用 SLAAC 自己產生位址', true),
+      i.ra && i.raNoPfx && flag('raNoPfx', '公告前綴（關掉的是 no-advertise：RA 裡沒有前綴，主機不能自己產生位址）', true),
       i.ra && flag('raM', 'M 旗標：位址向 DHCPv6 要（stateful · managed-config-flag）'),
       i.ra && flag('raO', 'O 旗標：DNS 等其他設定向 DHCPv6 要（other-config-flag）')),
     grid2(

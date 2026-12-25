@@ -230,7 +230,7 @@ export const LEVELS20 = [
     given: [
       ['R-A', 'Gi0/0/0 203.0.113.2/30 → ISP-A（AS 64500）· Loopback0 10.255.0.1'], ['R-B', 'Gi0/0/0 198.51.100.2/30 → ISP-B（AS 64510）· Loopback0 10.255.0.2'],
       ['Core', 'Loopback0 10.255.0.3 · 員工 192.0.2.0/24'], ['OSPF area 0', 'R-A ↔ Core 10.0.1.0/30 · Core ↔ R-B 10.0.2.0/30 · 三台的 Loopback'],
-      ['雲端服務', 'ISP-A：203.0.113.80 · ISP-B：198.51.100.80（HTTPS）'],
+      ['雲端服務', 'ISP-A：203.0.113.80 · ISP-B：198.51.100.80（HTTPS）'], ['送給 ISP 的路由', '兩台都已經用 prefix-list OURS 只送 192.0.2.0/24（不替 ISP 當過路的）'],
     ],
     learn: [
       { t: 'iBGP', d: '同一個 AS 裡的路由器之間也用 BGP 交換從外面學到的路（remote-as 和自己一樣）。iBGP 不要求直連，所以通常用 Loopback 建立鄰居：只要 IGP 有路，任何一條實體線斷了都不影響。' },
@@ -254,7 +254,8 @@ export const LEVELS20 = [
         init(d) {
           ip4(d, 'Gi0/0/0', wan, '255.255.255.252'); ip4(d, 'Gi0/0/1', lan, '255.255.255.252'); loop(d, 0, lo);
           ospf(d, [lanNet, 0], [lo + '/32', 0]);
-          d.bgp = { asn: 65010, neighbors: [{ ip: wanPeer, remoteAs: ispAs, desc }, { ip: other, remoteAs: 65010, desc: 'iBGP' }], networks: [net('192.0.2.0/24')] };
+          d.prefixLists = { OURS: [{ seq: 5, action: 'permit', ...net('192.0.2.0/24') }] }; // 只把自己的網段告訴 ISP，不替兩家 ISP 當過路的
+          d.bgp = { asn: 65010, neighbors: [{ ip: wanPeer, remoteAs: ispAs, desc, plOut: 'OURS' }, { ip: other, remoteAs: 65010, desc: 'iBGP' }], networks: [net('192.0.2.0/24')] };
         },
       });
       const s = makeState([
@@ -319,6 +320,27 @@ export const LEVELS20 = [
       {
         type: 'failover', label: 'ISP-A 的線斷了，員工照樣連得到 ISP-A 的服務（改走 R-B → ISP-B → 網際網路）', cut: [['ra', 'Gi0/0/0']],
         test: { type: 'tcp', from: 'pc', ip: '203.0.113.80', port: 443 },
+      },
+      {
+        type: 'check', label: 'R-A 從 iBGP 學到 ISP-B 的網段、R-B 學到 ISP-A 的',
+        test(s) {
+          for (const [id, p, isp] of [['ra', '198.51.100.0', 'ISP-B'], ['rb', '203.0.113.0', 'ISP-A']]) {
+            const d = dev(s, id), r = (d.rt.routes || []).find((x) => x.net === parseIp(p) && x.bits === 24 && x.type === 'B' && !x.bad);
+            if (!r || !r.ibgp) return `${d.name} 往 ${isp} 的 ${p}/24 ${r ? '繞到自己的 ISP 去了' : '沒有 BGP 的路'}：沒有從 iBGP 學到另一台邊界路由器的路（兩台直接建立 iBGP，或由 Core 當 route reflector 轉送；兩台都要 next-hop-self）`;
+          }
+          return true;
+        },
+      },
+      {
+        type: 'check', label: '公司沒有變成兩家 ISP 之間的過路站',
+        test(s) {
+          for (const id of ['ra', 'rb']) for (const n of (dev(s, id).bgp || {}).neighbors || []) if (+n.remoteAs !== 65010 && !n.plOut && !n.rmOut && !n.flOut && !n.dlOut) return `${dev(s, id).name} 對 ${n.ip} 沒有過濾送出去的路由：會把另一家 ISP 的路也送給它`;
+          for (const [id, p] of [['ispa', '198.51.100.0'], ['ispb', '203.0.113.0']]) {
+            const r = (dev(s, id).rt.routes || []).find((x) => x.net === parseIp(p) && x.bits === 24 && x.type === 'B' && !x.bad);
+            if (r && (r.aspath || []).some((a) => +a === 65010)) return `${dev(s, id).name} 往 ${p}/24 會經過公司（AS 65010）：送給 ISP 的只能有自己的網段（prefix-list OURS）`;
+          }
+          return true;
+        },
       },
     ],
     hints: [
@@ -399,6 +421,17 @@ export const LEVELS20 = [
       { type: 'tcp', from: 'apc', to: 'upd', port: 443, label: 'A 公司連得到更新伺服器' },
       { type: 'tcp', from: 'bpc', to: 'upd', port: 443, label: 'B 公司連得到更新伺服器' },
       { type: 'ping', from: 'apc', to: 'bpc', expect: false, label: 'A 公司和 B 公司還是彼此連不到' },
+      { type: 'ping', from: 'bpc', to: 'apc', expect: false, label: '反過來也一樣（B 公司 ✕ A 公司）' },
+      {
+        type: 'check', label: '兩個 VRF 的路由表裡都沒有對方的網段',
+        test(s) {
+          for (const [vrf, ip, who] of [['TENANT-A', '10.2.0.50', 'B 公司'], ['TENANT-B', '10.1.0.50', 'A 公司']]) {
+            const r = (dev(s, 'pe').rt.routes || []).find((x) => (x.vrf || '') === vrf && !x.bad && netOf(parseIp(ip), x.bits) === x.net);
+            if (r) return `VRF ${vrf} 裡有一條路可以到 ${who}（${r.bits ? '連到 ' + ip.replace(/\.0\.50$/, '.0.0/16') + ' 的路由' : '預設路由'}）：只要洩漏共用服務的 10.99.0.0/24`;
+          }
+          return true;
+        },
+      },
       {
         type: 'check', label: 'CE-A、CE-B 是從 OSPF 學到共用服務的網段（不是手動加的）',
         test(s) {

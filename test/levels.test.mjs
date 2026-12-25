@@ -1,7 +1,7 @@
 // 自動驗證：每個關卡「初始狀態不會過關」且「套用參考解法後全部目標通過」
 import { LEVELS } from '../src/levels/index.js';
 import '../src/ui/cli.js'; // show 指令的輸出在 UI 那一層：先載入，Ansible 的 nxos_command 才拿得到（和在瀏覽器裡一樣）
-import { recompute as recomputeNow, settle, advance, pendingOf, evaluate, transact } from '../src/engine/sim.js';
+import { recompute as recomputeNow, settle, advance, pendingOf, evaluate, transact, runObjective } from '../src/engine/sim.js';
 
 // 引擎有模擬時鐘：改完設定之後，STP、OSPF、VRRP 都需要時間收斂。
 // 測試裡的 recompute 一律「等到網路穩定」再往下；要測計時本身的地方才用 recomputeNow / advance。
@@ -32,6 +32,14 @@ for (const lv of LEVELS) {
     }
   });
   console.log(`  解法：${after.filter((r) => r.pass).length}/${after.length} 通過`);
+  after.forEach((r, i) => { for (const why of pathProblems(s, lv.objectives[i], r)) fail(`「${lv.objectives[i].label}」通過了，但是${why}`); });
+  // 把連接埠轉發拿掉：還是連得到同一個公用位址的話，回答的是路由器自己的管理網頁，不是伺服器 → 目標要寫 to 與 exact
+  const fwd = Object.values(s.devices).flatMap((d) => (d.portForwards || []).map((f) => +f.port));
+  if (fwd.length) {
+    const t = cloneState(s); for (const d of Object.values(t.devices)) if (d.portForwards) d.portForwards = [];
+    recompute(t);
+    for (const o of lv.objectives) if (o.type === 'tcp' && o.ip && o.expect !== false && fwd.includes(+o.port) && runObjective(t, o).pass) fail(`「${o.label}」沒有做連接埠轉發也通過`);
+  }
 
   // 序列化後再讀回，結果必須一致（存檔 / 讀檔）
   const s2 = cloneState(s);
@@ -41,6 +49,40 @@ for (const lv of LEVELS) {
 }
 
 // ── 幾個負面案例：確定引擎真的會擋 ──
+/** 真正的封包（不是 ARP、DNS、無線的示意）走過的每一段 */
+function realHops(r) { return (r.hops || []).filter((h) => !h.wave && !h.leak && !['arp', 'dns', 'nd'].includes(h.proto)); }
+/**
+ * 目標通過了，原因對不對：不用引擎算出來的結果，拿封包走過的每一段對照原始設定 ——
+ * 線真的接在那兩個埠、埠沒有關、那台沒有關機、帶標籤的 VLAN 在 Trunk 上有放行也建立了、最後回答的就是目標寫的那一台
+ */
+function pathProblems(s, o, r) {
+  if (!r.ok || o.expect === false || !['tcp', 'udp', 'ping', 'https', 'http', 'speed'].includes(o.type)) return [];
+  const bad = new Set(), cab = Object.fromEntries(s.cables.map((c) => [c.id, c]));
+  const allows = (list, v) => list == null || list === 'all' || String(list).split(',').some((p) => { const [a, b] = p.split('-').map(Number); return v >= a && v <= (b || a); });
+  for (const h of realHops(r)) {
+    if (!h.cable) continue;
+    const c = cab[h.cable];
+    if (!c) { bad.add(`封包走了不存在的線 ${h.cable}`); continue; }
+    const ends = [c.a.dev, c.b.dev];
+    if (ends.some((id) => s.devices[id].kind === 'patch')) continue; // 中間隔著配線架：一段路是好幾條線
+    if (!ends.includes(h.from) || !ends.includes(h.to)) bad.add(`線 ${h.cable} 沒有接 ${h.from} 和 ${h.to}`);
+    if (!h.fromPort) continue;
+    for (const [dv, pt] of [[h.from, h.fromPort], [h.to, h.toPort]]) {
+      const d = s.devices[dv], p = d.sw && d.sw.ports && d.sw.ports[pt];
+      if (![c.a, c.b].some((e) => e.dev === dv && e.port === pt)) bad.add(`線 ${h.cable} 沒有接在 ${dv} ${pt}`);
+      if ((s.down || {})[dv]) bad.add(`封包經過關機的 ${dv}`);
+      if (!p) continue;
+      if (p.shut) bad.add(`封包經過關掉的埠 ${dv} ${pt}`);
+      if (h.tag == null || d.ifaces.some((i) => i.bind && i.bind.t === 'port' && i.bind.port === pt && i.ip)) continue; // 路由埠的標籤是子介面的
+      if (p.mode === 'access') bad.add(`access 埠 ${dv} ${pt} 收送了帶標籤 VLAN ${h.tag} 的訊框`);
+      else if (p.mode === 'trunk' && !allows(p.allowed, +h.tag)) bad.add(`Trunk ${dv} ${pt} 沒有放行 VLAN ${h.tag}`);
+      if (d.sw.vlans && !d.sw.vlans.some((v) => +v.id === +h.tag)) bad.add(`${dv} 沒有建立 VLAN ${h.tag}`);
+    }
+  }
+  if (o.to && !o.exact) { const e = runObjective(s, { ...o, exact: true }); if (!e.pass) bad.add(`回答的不是 ${o.to}：${e.reason}`); }
+  return [...bad];
+}
+
 console.log('\n負面案例');
 {
   const lv = LEVELS.find((l) => l.id === 'l05');
@@ -97,6 +139,26 @@ const expectFail = (title, r, idx, must = '') => {
   if (x.pass || (must && !String(x.reason).includes(must))) fail(`${title}：應該失敗${must ? `且原因包含「${must}」` : ''}，實際 pass=${x.pass} reason=${x.reason}`);
   else console.log(`  ✔ ${title} → ${x.reason}`);
 };
+/** 正確的另一種做法：整關（或指定的目標）都要過 */
+const expectPass = (title, r, idx = null) => {
+  const k = r.res.findIndex((x, n) => !x.pass && (idx == null || n === idx));
+  if (k >= 0) fail(`${title}：應該過關，目標 ${k + 1}「${r.lv.objectives[k].label}」說 ${r.res[k].reason}`); else console.log(`  ✔ ${title}`);
+};
+/** 在設備上打指令（Cisco IOS / NX-OS、FortiGate），一行一個；回傳畫面上印出來的字 */
+const typeOn = async (s, id, ...lines) => {
+  const { iosRun } = await import('../src/ui/cli.js'), { iosSession } = await import('../src/engine/ios.js');
+  const { fortiRun } = await import('../src/ui/forticli.js'), { fortiSession } = await import('../src/engine/fortios.js');
+  const fg = s.devices[id].kind === 'firewall', S = (fg ? fortiSession : iosSession)(() => s.devices[id], () => s), out = [], app = { state: s, showTrace() {}, refreshLive() {}, toast() {}, changed() {} };
+  for (const l of fg ? lines : ['enable', ...lines]) { (fg ? fortiRun : iosRun)(app, id, S, l, (x) => out.push(x)); recompute(s); }
+  return out.join('\n');
+};
+/** 從開場（或解完，opt.solve）開始打指令再評分 */
+const tried = async (id, steps, opt = {}) => {
+  const lv = LEVELS.find((l) => l.id === id), s = lv.setup(); if (opt.solve) lv.solve(s); if (opt.tweak) opt.tweak(s);
+  recompute(s); let out = '';
+  for (const [d, ...lines] of steps) out += await typeOn(s, d, ...lines) + '\n';
+  return { s, lv, out, res: evaluate(s, lv.objectives) };
+};
 expectFail('純 WPA3 時舊印表機連不上', solved('l13', (s) => { s.devices.rt.wifi.ssids[0].sec = 'wpa3'; }), 2, '不支援');
 expectFail('Wi-Fi 密碼錯誤', solved('l13', (s) => { s.devices.ph.ifaces[0].wifi.pass = 'wrong-password'; }), 0, '密碼錯誤');
 expectFail('AP 接在沒有 PoE 的埠', solved('l14', (s) => { s.cables.find((c) => c.a.dev === 'ap1').b.port = 'Gi0/10'; }), 0, '沒有電');
@@ -105,7 +167,7 @@ expectFail('AP 上行不是 Trunk 時訪客拿不到 IP', solved('l15', (s) => {
 expectFail('沒開用戶端隔離', solved('l15', (s) => { s.devices.ap.wifi.ssids[1].isolate = false; }), 4);
 expectFail('Snooping 沒有信任埠', solved('l16', (s) => { s.devices.sw.sw.ports['Gi0/10'].trust = false; }), 0, 'Snooping');
 expectFail('Port Security 用 shutdown 會連 PC-2 一起斷線', solved('l17', (s) => { s.devices.sw.sw.ports['Gi0/3'].ps.mode = 'shutdown'; }), 1);
-expectFail('ACL 少了最後的 permit any', solved('l18', (s) => { s.devices.rt.ifaces[2].aclOut.pop(); }), 0, '隱含拒絕');
+expectFail('ACL 少了最後的 permit any：伺服器連外的回程被擋', solved('l18', (s) => { s.devices.rt.ifaces[2].aclOut.pop(); }), 5, '隱含拒絕');
 expectFail('ACL 順序錯誤（permit any 放最前面）', solved('l18', (s) => { const a = s.devices.rt.ifaces[2].aclOut; a.unshift(a.pop()); }), 3);
 expectFail('管理來源沒有限制', solved('l19', (s) => { s.devices.rt.mgmt.allow = ''; }), 3);
 expectFail('VPN 的 PSK 不一致', solved('l20', (s) => { s.devices.br.vpns[0].psk = 'oops'; }), 0, 'PSK');
@@ -348,7 +410,7 @@ console.log('\nCLI 設定指令');
   ]);
   cliSolve('l18', '只用指令完成 ACL 關卡（具名 ACL 與 access-group）', (s) => type(s, 'rt', ['conf t',
     'ip access-list extended SERVERS', 'deny ip 10.0.20.0 0.0.0.255 10.0.30.0 0.0.0.255', 'permit tcp host 10.0.10.5 host 10.0.30.10 eq 22',
-    'deny tcp any host 10.0.30.10 eq ssh', 'permit ip any any', 'int gi0/0/2', 'ip access-group SERVERS out', 'end']));
+    'permit tcp 10.0.10.0 0.0.0.255 host 10.0.30.10 eq 443', 'deny ip 10.0.10.0 0.0.0.255 10.0.30.0 0.0.0.255', 'permit ip any any', 'int gi0/0/2', 'ip access-group SERVERS out', 'end']));
 
   cliSolve('l37', '只用指令完成 10-2（no shutdown、VLAN、Trunk 允許清單與 Native VLAN）', (s) => type(s, 'sw2', ['conf t',
     'int gi0/1', 'no shut', 'int gi0/2', 'sw acc vlan 20', 'int gi0/9', 'switchport trunk allowed vlan 10,20', 'switchport trunk native vlan 1', 'end']));
@@ -2996,13 +3058,20 @@ console.log('\nTunnel 介面：GRE、keepalive、recursive routing、GRE over IP
   // recursive routing
   const g4 = CS(g); settle(g4);
   cli(g4, 'r2')('configure terminal', 'router ospf 1', 'network 198.51.100.0 0.0.0.3 area 0', 'end');
+  sim.advance(g4, 6);
+  ok(tun(g4, 'r1').rt.link && /^O +198\.51\.100\.0/m.test(cli(g4, 'r1')('show ip route')), '剛學到經過 Tunnel 自己的路：路由表先看得到，Tunnel 還是 up');
   sim.advance(g4, 10);
   const rc = tun(g4, 'r1').rt.tun;
   ok(rc.recur && !tun(g4, 'r1').rt.link && /O 198\.51\.100\.0\/30/.test(rc.why) && /TUN-5-RECURDOWN: Tunnel0 temporarily disabled due to recursive routing/.test(cli(g4, 'r1')('show logging')), 'R2 把 WAN 也放進 OSPF：R1 從 Tunnel 學到 tunnel destination 的網段 → recursive routing，Tunnel0 被暫停');
-  sim.advance(g4, 31);
-  const up = tun(g4, 'r1').rt.link;
-  sim.advance(g4, 10);
-  ok(up && !tun(g4, 'r1').rt.link && g4.dyn.greRecur['r1/Tu0'].n >= 2, '暫停時間到了又起來、OSPF 學到路之後又被關掉：一直 flapping');
+  // 逐秒看：暫停 30 秒 → 起來 → 鄰居重新 FULL（要等下一個 Hello）→ 學到路之後又被關掉
+  let ups = 0, downs = 0;
+  for (let k = 0, was = false; k < 150; k++) {
+    sim.advance(g4, 1);
+    const now = tun(g4, 'r1').rt.link;
+    if (now && !was) ups++; else if (!now && was) downs++;
+    was = now;
+  }
+  ok(ups >= 2 && downs >= 2, '暫停時間到了又起來、OSPF 學到路之後又被關掉：一直 flapping');
   cli(g4, 'r2')('configure terminal', 'router ospf 1', 'no network 198.51.100.0 0.0.0.3 area 0', 'end');
   sim.advance(g4, 60); settle(g4);
   ok(tun(g4, 'r1').rt.link && ping(g4, 'pc1', '10.2.0.10').ok, '拿掉 WAN 的 network 敘述：Tunnel 穩定、恢復通訊');
@@ -4352,7 +4421,7 @@ console.log('\nFortiGate 的應用程式控管與 IPS');
   cli(['config firewall policy', 'edit 2', 'set utm-status enable', 'set application-list "corp-app"', 'next', 'end']);
   ok(!run(1).pass, '應用程式控管掛錯政策（#2 是客戶連進來的方向）：員工的 BitTorrent 照樣通');
   cli(['config firewall policy', 'edit 2', 'unset utm-status', 'next', 'edit 1', 'set utm-status enable', 'set application-list "corp-app"', 'next', 'end']);
-  ok(run(1).pass && /BitTorrent/.test(run(1).reason) && run(2).pass && run(0).pass, '掛在 #1：BitTorrent 與 Tor 被擋，一般上網照常');
+  ok(run(1).pass && /BitTorrent/.test(transact(s, 'pc2', { proto: 'tcp', dst: parseIp('198.51.100.120'), dport: 6881 }).reason) && run(2).pass && run(0).pass, '掛在 #1：BitTorrent 與 Tor 被擋，一般上網照常');
   cli(['config ips sensor', 'edit "watch"', 'config entries', 'edit 1', 'set severity medium', 'set action block', 'next', 'end', 'next', 'end']);
   cli(['config firewall policy', 'edit 2', 'set utm-status enable', 'set ips-sensor "watch"', 'next', 'end']);
   const w = run(4);
@@ -4727,7 +4796,10 @@ console.log('\nFortiGate 的 DNS 過濾與防毒');
   ok(!d1.ok && /病毒「EICAR_TEST_FILE」/.test(d1.reason), '防毒：HTTP 下載到 EICAR 測試檔被擋下');
   const d2 = sim.transact(s, 'pc2', { proto: 'tcp', dst: parseIp('198.51.100.24'), dport: 443, host: 'files.share-now.example', quiet: true });
   ok(d2.ok && d2.log.some((x) => /HTTPS 下載是加密的/.test(x.text)), 'HTTPS 的下載：no-inspection 看不到檔案內容，防毒掃不到');
-  ok(lv.objectives.every((o) => sim.runObjective(s, o).pass), '五個目標都過');
+  ok(!sim.runObjective(s, lv.objectives[5]).pass && lv.objectives.slice(0, 5).every((o) => sim.runObjective(s, o).pass), '只擋釣魚（61）：惡意網站（26）還打得開，沒有過關');
+  fg('config dnsfilter profile', 'edit "corp-dns"', 'config ftgd-dns', 'config filters', 'edit 2', 'set category 26', 'set action block', 'next', 'end', 'end', 'next', 'end');
+  settle(s); flush();
+  ok(lv.objectives.every((o) => sim.runObjective(s, o).pass), '六個目標都過');
   const cfg = fortiConfig(s, s.devices.fg).join('\n');
   ok(/set dnsfilter-profile "corp-dns"/.test(cfg) && /set av-profile "corp-av"/.test(cfg) && /config dnsfilter profile\n    edit "corp-dns"\n        config ftgd-dns\n            config filters\n                edit 1\n                    set category 61\n                    set action block/.test(cfg) && /config antivirus profile\n    edit "corp-av"\n        config http\n            set av-scan block/.test(cfg),
     '設定檔：政策的 dnsfilter-profile、av-profile 與兩種設定檔（印在政策前面）');
@@ -5728,7 +5800,8 @@ console.log('\nNexus 的 vPC');
   ok(/Destination\s+: 10\.255\.255\.5/.test(N2('show vpc peer-keepalive')), 'show vpc peer-keepalive：目的位址打錯成 10.255.255.5');
   N2('configure terminal', 'interface port-channel 20', 'vpc 20', 'end');
   ok(acc1.rt.lag['Gi0/11'].state === 'bundled' && acc1.rt.lag['Gi0/12'].state === 'bundled', 'vpc 20 對上了：ACC-1 兩條都綁進 Port-channel');
-  ok(!runObjective(s, lv.objectives[3]).pass, 'keepalive 還不通：peer-link 斷了就兩邊各做各的 (dual-active)，使用者斷線');
+  { const s3 = cloneState(s); s3.cut = Object.fromEntries(s3.cables.filter((c) => [c.a, c.b].some((e) => e.dev === 'n1' && /^Eth1\/(49|50)$/.test(e.port))).map((c) => [c.id, true])); settle(s3);
+    ok(['n1', 'n2'].every((id) => !s3.devices[id].rt.vpc.susp && !s3.devices[id].rt.vpc.keepalive && /都斷了|keepalive 也找不到對方/.test(s3.devices[id].rt.vpc.why)) && lv.objectives[4].test(s) !== true, 'keepalive 還不通：peer-link 斷了就兩邊各做各的 (dual-active)，沒有人暫停 vPC；這個目標不過關'); }
   N2('configure terminal', 'vpc domain 10', 'peer-keepalive destination 10.255.255.1 source 10.255.255.2 vrf default', 'end');
   ok(n1.rt.vpc.keepalive && n2.rt.vpc.keepalive && /peer is alive/.test(N2('show vpc')), 'keepalive 修好：peer is alive');
   // peer-link 斷線：secondary 暫停 vPC
@@ -6436,7 +6509,7 @@ console.log('\n觀察題與封包實驗室');
   const s = lv.setup(); recompute(s);
   const res = () => { recompute(s); return evaluate(s, lv.objectives); };
   let r = res();
-  ok(r.map((x) => x.pass).join() === 'true,false,false,true,true' && /REFUSED/.test(r[1].reason), '3-7 開場：內部的名稱查得到，外面的名稱 DNS 伺服器回 REFUSED（沒有開轉送）');
+  ok(r.map((x) => x.pass).join() === 'true,false,false,true,true,true' && /REFUSED/.test(r[1].reason), '3-7 開場：內部的名稱查得到，外面的名稱 DNS 伺服器回 REFUSED（沒有開轉送）');
   s.devices.dns.dnsForward = true; r = res();
   ok(!r[1].pass && /DNS 伺服器 沒有設定 DNS 伺服器/.test(r[1].reason), '開了轉送：伺服器自己沒有設上游的 DNS，還是問不出去');
   s.devices.dns.ifaces[0].dns = '8.8.8.8'; r = res();
@@ -7329,7 +7402,7 @@ console.log('\n資料中心：BGP 多路徑、NX-OS 的 BGP 語法、GPU 伺服�
       ok(flows() === '25/crc X' && passes() === '000000' && /Spine-1 的 Eth1\/1 一直有 CRC 錯誤（被動銅纜拉了 3\.5 公尺，這個速率最長 3 公尺，訊號太弱）/.test(s.rt.roce.flows[0].why) && /PFC 與 ECN 管的是塞車，救不了線路本身的錯誤/.test(s.rt.roce.flows[0].why) && /兩端的 FEC 不一致/.test(s.rt.roce.flows[1].why),
         '22-5 開場：唯一亮著的上行有 CRC 錯誤，GPU-1 的流量只剩四分之一；GPU-2 的網路卡因為 FEC 不一致沒有連線');
       const st = cli('l1', ['show interface status']);
-      ok(/^Eth1\/29 +connected/m.test(st) && /^Eth1\/30 +notconnect/m.test(st) && /^Eth1\/31 +notconnect/m.test(st) && /^Eth1\/1\/2 +notconnect/m.test(st), 'show interface status：三條上行只有一條 connected');
+      ok(/^Eth1\/29 .* connected/m.test(st) && /^Eth1\/30 .* notconnect/m.test(st) && /^Eth1\/31 .* notconnect/m.test(st) && /^Eth1\/1\/2 .* notconnect/m.test(st), 'show interface status：三條上行只有一條 connected');
       sim.advance(s, 20);
       ok(+(/(\d+) CRC/.exec(cli('s1', ['show interface ethernet 1/1'])) || [0, 0])[1] > 100, 'Spine-1 那一端的 CRC 計數器一直在增加');
       const ev = sim.evaluate(s, lv.objectives);
@@ -7395,7 +7468,7 @@ console.log('\n資料中心：維護模式（GIR）、BGP isolate、連線有沒
   {
     // 沒有引流就重開機：連線被切斷
     const { s, cli, passes, why } = fresh();
-    const out = cli('s2', ['reload', '']);
+    const out = cli('s2', ['reload', 'y']);
     ok(/重開機的那一刻還有 2 條流量正從這台經過，被切斷了：交易連線 Web-1 → DB-2、交易連線 Web-2 → DB-1/.test(out) && cuts(s) === 'tx12:boot@s2 tx21:boot@s2' && via(s) === 's1,s1,s1,s1',
       '直接 reload：CLI 提醒有兩條流量被切斷；state.dyn.outages 記下那兩條（另外兩條本來就走 Spine-1，沒事）；之後 ECMP 改走 Spine-1');
     ok(/Spine-2 還在開機/.test(why(1)) && /Spine-2 重新開機的那一刻，還有 2 條連線正走那條路，被切斷了：交易連線 Web-1 → DB-2、交易連線 Web-2 → DB-1。.*按「重置」重新來過/.test(why(2)), '關卡的說明：哪兩條、什麼時候被切斷的');
@@ -7443,7 +7516,7 @@ console.log('\n資料中心：維護模式（GIR）、BGP isolate、連線有沒
       && s.devices.l1.rt.routes.filter((r) => r.type === 'B' && !r.bad).map((r) => r.iface.id).join() === 'Eth1/49',
       'Leaf-1 看到的 Spine-2：鄰居關係還在，收到 0 筆；流量全部改走 Spine-1，沒有切斷；Spine-2 自己還是收得到路由');
     ok(passes() === '00000', '還沒重開機：目標都還沒過');
-    const out = cli('s2', ['reload', 'no', '']);
+    const out = cli('s2', ['reload', 'y']);
     ok(!/被切斷/.test(out) && !cuts(s) && s.rt.booting.s2 === 240 && passes() === '00100', '引流之後才 reload：沒有流量經過，沒有切斷（第三個目標先過了）');
     boot(s); relogin('s2');
     ok(!s.devices.s2.mmode && !s.devices.s2.bgp.isolate && prompt('s2') === 'Spine-2#' && /System Mode: Normal/.test(cli('s2', ['show system mode'])) && via(s) === 's1,s2,s2,s1' && !cuts(s) && s.dyn.clk.s2.boots === 1
@@ -7457,7 +7530,7 @@ console.log('\n資料中心：維護模式（GIR）、BGP isolate、連線有沒
   {
     // 比較穩的做法：存檔，開機回來還在維護模式，檢查過再放流量
     const { s, cli, prompt, relogin, passes, why } = fresh();
-    cli('s2', ['configure terminal', 'system mode maintenance', 'y', 'end', 'copy running-config startup-config', 'reload', '']);
+    cli('s2', ['configure terminal', 'system mode maintenance', 'y', 'end', 'copy running-config startup-config', 'reload', 'y']);
     boot(s); relogin('s2');
     ok(s.devices.s2.mmode && prompt('s2') === 'Spine-2(maint-mode)#' && via(s) === 's1,s1,s1,s1' && !cuts(s) && s.devices.s2.rt.bgp.peers.every((p) => p.state === 'Established') && /Spine-2 還在維護模式/.test(why(4)),
       '存檔之後 reload：開機回來還是 Maintenance，鄰居都連上了但沒有流量');
@@ -8683,7 +8756,7 @@ console.log('\nDNS：次要伺服器的區域轉送（serial、TCP 53、allow-tr
   {
     const { s, ev } = mk('l211');
     const X = () => s.dyn.dnsX.ns2;
-    ok(ev() === '1001' && zoneSerial(s.devices.ns2) === zoneSerial(s.devices.ns1) && /203\.0\.113\.51/.test(sh(s, 'adm', 'dig @198.51.100.53 www.corp.example')), '開場：serial 一樣（NS1 改了記錄沒有加 serial），NS2 還在回舊的位址');
+    ok(ev() === '1000' && zoneSerial(s.devices.ns2) === zoneSerial(s.devices.ns1) && /203\.0\.113\.51/.test(sh(s, 'adm', 'dig @198.51.100.53 www.corp.example')), '開場：serial 一樣（NS1 改了記錄沒有加 serial），NS2 還在回舊的位址');
     ok(/AXFR 失敗（TCP 53）/.test(sh(s, 'ns2', 'rndc retransfer corp.example', true)) && /permission denied/.test(sh(s, 'ns2', 'rndc zonestatus corp.example')), '強制轉送：FortiGate 的 VIP 只轉了 UDP 53，AXFR 連不上；rndc 沒有 sudo 讀不到金鑰');
     s.devices.fg.portForwards.push({ name: 'NS1-AXFR', proto: 'tcp', port: 53, toIp: '192.168.20.53', toPort: 53, extIp: '203.0.113.53' });
     settle(s);
@@ -8834,7 +8907,7 @@ console.log('\nFortiGate 的郵件過濾：IP 信譽、釣魚網址、DNSBL、�
   {
     const s = mk();
     const sup = send(s, 'supplier.example'), sch = send(s, 'school.example');
-    ok(ev(s) === '011010' && !sup.ok && /以為信已經送到了（SMTP 回 250 OK，不會有退信）/.test(sup.reason) && /DNSBL/.test(sup.reason), '開場：請款單被 DNSBL 判定、discard —— 寄件人以為送到了');
+    ok(ev(s) === '0110101' && !sup.ok && /以為信已經送到了（SMTP 回 250 OK，不會有退信）/.test(sup.reason) && /DNSBL/.test(sup.reason), '開場：請款單被 DNSBL 判定、discard —— 寄件人以為送到了');
     ok(sch.ok && !sch.tagged && /沒有勾 spamfsphish/.test(sch.log.map((l) => l.text).join('\n')), '釣魚信的 IP 乾淨：沒有勾 spamfsphish 就原封不動地進了信箱');
   }
   {
@@ -8853,7 +8926,7 @@ console.log('\nFortiGate 的郵件過濾：IP 信譽、釣魚網址、DNSBL、�
   {
     const s = mk(); lv.solve(s); settle(s);
     const cfg = fortiConfig(s, s.devices.fw).join('\n');
-    ok(ev(s) === '111111' && /set email-pattern "\*@supplier\.example"\n {16}set action clear/.test(cfg) && /set spam-bwl-table 1/.test(cfg) && /set emailfilter-profile "corp-mail"/.test(cfg), '解法：允許清單（clear）、spamfsphish、tag；六個目標通過，設定印得出來');
+    ok(ev(s) === '1111111' && /set email-pattern "\*@supplier\.example"\n {16}set action clear/.test(cfg) && /set spam-bwl-table 1/.test(cfg) && /set emailfilter-profile "corp-mail"/.test(cfg), '解法：允許清單（clear）、spamfsphish、tag；七個目標通過，設定印得出來');
     ok(/符合允許清單「partners」/.test(send(s, 'supplier.example').log.map((l) => l.text).join('\n')), '請款單符合允許清單，不再做其他檢查');
   }
 }
@@ -8872,16 +8945,16 @@ console.log('\nDDoS：業者的 Flowspec 與清洗中心、FortiGate 的連線�
   {
     const s = mk();
     const st = fgx(s, 'diagnose sys session stat');
-    ok(ev(s) === '0001' && /session_count=700000/.test(st) && /已經滿了/.test(st), '開場：每秒 8 萬個 SYN × 10 秒 = 80 萬筆，連線表的 70 萬筆滿了：外面連不到 API、辦公室開不了新網頁');
+    ok(ev(s) === '00011' && /session_count=700000/.test(st) && /已經滿了/.test(st), '開場：每秒 8 萬個 SYN × 10 秒 = 80 萬筆，連線表的 70 萬筆滿了：外面連不到 API、辦公室開不了新網頁');
     const r = sim.runObjective(s, lv.objectives[2]);
     ok(/連線表滿了/.test(r.reason), '辦公室的新連線被丟的原因是連線表滿了（不是被打的那台）');
   }
   {
     const s = mk(fs1('192.0.2.20/32'));
     const amp = s.rt.dos.list.find((e) => e.id === 'amp');
-    ok(!amp.reach && amp.dropAt === 'inet' && /Flowspec 規則「192\.0\.2\.20\/32 UDP 來源埠 53 → 丟棄」/.test(amp.why) && ev(s) === '0001', 'Flowspec 丟掉反射放大：專線空了，可是連線表還是滿的');
+    ok(!amp.reach && amp.dropAt === 'inet' && /Flowspec 規則「192\.0\.2\.20\/32 UDP 來源埠 53 → 丟棄」/.test(amp.why) && ev(s) === '00011', 'Flowspec 丟掉反射放大：專線空了，可是連線表還是滿的');
     dosOn(s); settle(s);
-    ok(ev(s) === '1111' && !/已經滿了/.test(fgx(s, 'diagnose sys session stat')), '再加上 wan1 的 DoS 政策（block）：SYN 在進來的介面就被丟掉，四個目標通過');
+    ok(ev(s) === '11111' && !/已經滿了/.test(fgx(s, 'diagnose sys session stat')), '再加上 wan1 的 DoS 政策（block）：SYN 在進來的介面就被丟掉，五個目標通過');
   }
   {
     const s = mk((x) => { fs1('192.0.2.0/24')(x); dosOn(x); });
@@ -8899,11 +8972,11 @@ console.log('\nDDoS：業者的 Flowspec 與清洗中心、FortiGate 的連線�
   }
   {
     const s = mk((x) => { x.devices.inet.inet.ddos.scrub.on = true; });
-    ok(ev(s) === '1111' && s.rt.dos.list.every((e) => !e.reach && /清洗中心/.test(e.why)), '清洗中心：兩種攻擊都在業者那邊濾掉，四個目標通過（另一條要付費的路）');
+    ok(ev(s) === '11111' && s.rt.dos.list.every((e) => !e.reach && /清洗中心/.test(e.why)), '清洗中心：兩種攻擊都在業者那邊濾掉，五個目標通過（另一條要付費的路）');
   }
   {
     const s = mk((x) => lv.solve(x));
-    ok(ev(s) === '1111' && sim.evaluate(s, lv.objectives).every((r) => r.pass), '解法：Flowspec + DoS 政策，所有目標通過');
+    ok(ev(s) === '11111' && sim.evaluate(s, lv.objectives).every((r) => r.pass), '解法：Flowspec + DoS 政策，所有目標通過');
   }
 }
 
@@ -9046,15 +9119,15 @@ console.log('\n八卡 GPU 節點（XE9680）與三相 PDU 的每一相電流');
     const g = s.devices.ga;
     ok(CATALOG.gpusrv8.ports.filter((p) => /^rdma/.test(p.id)).length === 8 && g.psu.length === 6 && psuNeed(s, g) === 3, 'XE9680：八張後端網路卡、六個 2800 W 電源供應器，訓練中 8.2 kW 要三個');
     const pa = s.rt.pdus['A:A'], pb = s.rt.pdus['A:B'];
-    ok(ev(s) === '00000' && pa.tripped && /L1 相 36\.2 A，超過每相的 32 A/.test(pa.why) && /總負載 8\.6 kW，只有額定的 37%/.test(pa.why) && pb.tripped && /L1 相 72\.5 A/.test(pb.why), '開場：A 路的 L1 相 36 A 先跳（總負載才 37%），B 路接著扛全部、L1 72 A 也跳');
+    ok(ev(s) === '00000' && pa.tripped && /L1 相 34\.7 A，超過每相的 32 A/.test(pa.why) && /總負載 8\.6 kW，只有額定的 37%/.test(pa.why) && pb.tripped && /L1 相 69\.5 A/.test(pb.why), '開場：A 路的 L1 相 35 A 先跳（總負載才 37%），B 路接著扛全部、L1 70 A 也跳');
   }
   {
     const s = lv.setup();
     plug(s, 'A', (k, n) => 1 + k + n * 8); reset(s);
-    ok(ev(s) === '01010', '只把 A 路分到三相：B 路平常就在 L1 跳脫，A 路單獨扛還撐得住（74%），可是 A 路一斷就全黑');
+    ok(ev(s) === '01010', '只把 A 路分到三相：B 路平常就在 L1 跳脫，A 路單獨扛還撐得住，可是 A 路一斷就全黑');
     plug(s, 'B', (k, n) => 1 + k + n * 8); reset(s);
     const pw = rackPower(s, 'A');
-    ok(ev(s) === '11111' && pw.pdu.A.explicit && pw.pdu.A.phA.L1 === 12.5 && pw.pdu.A.outlets.length === 6 && Object.values(aloneProjection(s, CATALOG)).every((a) => a.pct <= 80), '兩路都分到 L1 / L2 / L3：每相 12.5 A，一路單獨扛每相約 25 A（78%），五個目標通過；機櫃看得到每一相與每個插座');
+    ok(ev(s) === '11111' && pw.pdu.A.explicit && pw.pdu.A.phA.L1 === 12 && pw.pdu.A.outlets.length === 6 && Object.values(aloneProjection(s, CATALOG)).every((a) => a.pct <= 80), '兩路都分到 L1 / L2 / L3：每相 12 A，一路單獨扛每相約 24 A（75%），五個目標通過；機櫃看得到每一相與每個插座');
     s.devices.ga.psu.forEach((p) => { if (p.feed === 'A') p.outlet = 9; });
     s.devices.gb.psu.forEach((p) => { if (p.feed === 'A') p.outlet = 10; });
     settle(s);
@@ -9079,11 +9152,11 @@ console.log('\nEVPN 的 ESI 多重歸屬：ethernet-segment、system-mac、DF �
   const show = (s, id, cmd) => { const out = []; const S = iosSession(() => s.devices[id], () => s); S.exec('enable'); iosRun({ state: s }, id, S, cmd, (l) => out.push(l)); return out.join('\n'); };
   {
     const s = lv.setup(); settle(s);
-    ok(ev(s) === '00110' && /不同的對端/.test(s.devices.acc.rt.lag['Gi0/11'].why), '開場：兩台 Leaf 各報自己的 LACP 身分，ACC 的 Port-channel 起不來，Client 連不到伺服器');
+    ok(ev(s) === '10110' && /不同的對端/.test(s.devices.acc.rt.lag['Gi0/12'].why) && s.devices.acc.rt.lag['Gi0/11'].state === 'bundled', '開場：兩台 Leaf 各報自己的 LACP 身分，ACC 只綁得起一條，另一條 suspended');
     conf(s, 'l1', 'evpn esi multihoming', 'interface port-channel 10', 'ethernet-segment 2011', 'system-mac 0000.0000.2011');
-    ok(ev(s) === '00110', '只設 Leaf-1：兩邊的身分還是不一樣');
+    ok(ev(s) === '10110', '只設 Leaf-1：兩邊的身分還是不一樣');
     conf(s, 'l2', 'evpn esi multihoming', 'interface port-channel 10', 'ethernet-segment 2011', 'system-mac 0000.0000.2012');
-    ok(ev(s) === '00110', 'Leaf-2 的 system-mac 打錯（…2012）：還是兩個不同的對端');
+    ok(ev(s) === '10110', 'Leaf-2 的 system-mac 打錯（…2012）：還是兩個不同的對端');
     conf(s, 'l2', 'interface port-channel 10', 'ethernet-segment 2011', 'system-mac 0000.0000.2011');
     const m = esMembers(s, { id: 2011, mac: '0000.0000.2011' }), g = show(s, 'l2', 'show nve ethernet-segment');
     ok(ev(s) === '11111' && m.length === 2 && m[0].dev === 'l1' && /DF: Leaf-1/.test(g) && /Active VTEPs: 10\.255\.1\.1, 10\.255\.1\.2\*/.test(g), '兩台一樣：ACC 兩條都綁起來、五個目標通過；Leaf-1（VTEP 位址小）是 DF');
@@ -9233,7 +9306,7 @@ console.log('\nNexus Dashboard：NX-OS 的 streaming telemetry、Insights 的異
     const { s, cli, ev, prompt, why, nd } = fresh();
     const sw = ndSwitches(s, nd());
     ok(LEVELS.filter((l) => l.chapter === 21).indexOf(lv) === 7 && sw.map((x) => `${x.name}:${x.tel ? 1 : 0}`).join() === 'Spine-1:1,Spine-2:1,Leaf-1:1,Leaf-2:0' && ndAnomalies(s, nd()).length === 0
-      && /從 VRF default 連不到 10\.99\.0\.50:57500/.test(sw[3].telWhy) && ev() === '00000' && /Leaf-2 沒有送遙測資料/.test(why(1)) && /清單乾淨不代表沒事/.test(why(2)) && /收到 1536 位元組的訊框，超過它能收的 MTU 1500/.test(why(3)),
+      && /從 VRF default 連不到 10\.99\.0\.50:57500/.test(sw[3].telWhy) && ev() === '00000' && /Leaf-2 沒有送遙測資料/.test(why(1)) && /清單乾淨不代表沒事/.test(why(2)) && /收到 1564 位元組的訊框，超過它能收的 MTU 1500/.test(why(3)),
     '21-8 開場：三台在送、Leaf-2 沒有（從 default 連不到 ND）；異常清單是空的 —— 因為看不到 Leaf-2；大封包在 Leaf-2 的上行被丟掉');
     const t1 = cli('l1', ['show telemetry transport']), t2 = cli('l2', ['show telemetry transport', 'show telemetry transport 0 detail']), rc = cli('l1', ['show running-config telemetry']);
     ok(/^0 {15}10\.99\.0\.50 {6}57500 {6}GPB {8}gRPC {7}Connected$/m.test(t1) && /Transient Failure/.test(t2) && /Use-vrf: +default/.test(t2) && /Leaf-2 的路由表裡沒有通往 10\.99\.0\.50 的路由/.test(t2)
@@ -9405,9 +9478,9 @@ console.log('\nCisco SD-WAN：控制連線、錯誤碼、BFD、OMP、服務 VPN 
     const c2 = cli('b3', ['show sdwan control connections']);
     valid();
     const c3 = cli('b3', ['show sdwan control connections']), b3 = cli('b3', ['show sdwan bfd sessions']), r3 = ping('pc3', '10.1.0.10');
-    ok(p1 === 'Branch-3(config-system)#' && p2 === 'Branch-3(config-interface-GigabitEthernet0/0/0)#' && /CRTREJSER —— 序號 \S+ 在 SD-WAN Manager 的清單裡是 staging/.test(c2)
+    ok(p1 === 'Branch-3(config-system)#' && p2 === 'Branch-3(config-interface-GigabitEthernet0/0/0)#' && /CRTREJSER —— 序號 \S+ 在 SD-WAN Manager 的清單裡是 invalid/.test(c2)
       && /^vsmart +dtls +10\.255\.255\.102/m.test(c3) && /^vmanage +dtls/m.test(c3) && /^10\.255\.255\.1 +1 +up +biz-internet/m.test(b3) && /^10\.255\.255\.11 +11 +up/m.test(b3) && !r3.ok && ev() === '01100',
-    'organization-name 改對 → CRTREJSER（Manager 的清單裡還是 staging）→ 改成 valid：三種控制連線、兩條 BFD 都起來；可是 LAN 在 VPN 0，還是不通');
+    'organization-name 改對 → CRTREJSER（Manager 的清單裡還是 invalid）→ 改成 valid：三種控制連線、兩條 BFD 都起來；可是 LAN 在 VPN 0，還是不通');
     cli('b3', ['configure terminal', 'interface GigabitEthernet0/0/1', 'vrf forwarding 10', 'ip address 10.13.0.1 255.255.255.0', 'end']);
     const r4 = ping('pc3', '10.1.0.10'), omp = cli('hq', ['show sdwan omp routes']);
     s.answers = { first: 'val' };
@@ -10374,9 +10447,9 @@ console.log('\nFortiGate：介面 MTU、tcp-mss 與政策路由');
   F('config firewall policy', 'edit 0', 'set name "上網-專線"', 'set srcintf internal', 'set dstintf wan2', 'set srcaddr all', 'set dstaddr all', 'set service ALL', 'set action accept', 'set nat enable', 'next', 'end');
   ok(/要有 output-device 或 gateway/.test(F('config router policy', 'edit 1', 'set input-device internal', 'next', 'end')) && /要先 set protocol 6/.test(F('config router policy', 'edit 1', 'set output-device wan2', 'set start-port 443', 'next', 'end'))
     && /entry not found/.test(F('config router policy', 'edit 1', 'set output-device wan9', 'next', 'end')) && !fg.proutes, '政策路由的錯誤：沒有出口、沒有協定就寫埠、不存在的介面');
-  F('config router policy', 'edit 1', 'set input-device internal', 'set src 192.168.10.22/255.255.255.255', 'set protocol 6', 'set start-port 443', 'set end-port 443', 'set gateway 192.0.2.1', 'set output-device wan2', 'next', 'end');
+  F('config router policy', 'edit 1', 'set input-device internal', 'set src 192.168.10.21/255.255.255.255', 'set protocol 6', 'set start-port 443', 'set end-port 443', 'set gateway 192.0.2.1', 'set output-device wan2', 'next', 'end');
   const c1 = cfg();
-  ok(/config router policy\n +edit 1\n +set input-device "internal"\n +set src "192\.168\.10\.22\/255\.255\.255\.255"\n +set protocol 6\n +set start-port 443\n +set end-port 443\n +set gateway 192\.0\.2\.1\n +set output-device "wan2"\n +next\nend/.test(c1), 'show：config router policy 的內容和打進去的一樣');
+  ok(/config router policy\n +edit 1\n +set input-device "internal"\n +set src "192\.168\.10\.21\/255\.255\.255\.255"\n +set protocol 6\n +set start-port 443\n +set end-port 443\n +set gateway 192\.0\.2\.1\n +set output-device "wan2"\n +next\nend/.test(c1), 'show：config router policy 的內容和打進去的一樣');
   // wan2 沒有任何路由：政策路由不算數
   const r1 = tcp();
   ok(r1.ok && egress(r1) === 'wan1' && r1.log.some((l) => /政策路由 1：符合，但是路由表裡沒有經過 wan2/.test(l.text)) && prouteRows(fg)[0].state === 'skip' && /現在不算數：路由表裡沒有經過 wan2/.test(F('diagnose firewall proute list')),
@@ -10389,9 +10462,9 @@ console.log('\nFortiGate：介面 MTU、tcp-mss 與政策路由');
   const n = fg.routes.length;
   F('config router static', `edit ${1 + n}`, 'unset distance', 'next', 'end');
   const r3 = tcp(), r3v = tcp(null, 'pc-v'), r3d = sim.transact(s, 'pc-w', { proto: 'udp', dst: parseIp('8.8.8.8'), dport: 53 });
-  ok(r3.ok && egress(r3) === 'wan2' && r3.log.some((l) => /政策路由 1：符合（從 internal 進來）.*從 wan2 出去、交給 192\.0\.2\.1/.test(l.text)) && r3.log.some((l) => /NAT：來源位址 192\.168\.10\.22 換成 192\.0\.2\.2/.test(l.text)),
+  ok(r3.ok && egress(r3) === 'wan2' && r3.log.some((l) => /政策路由 1：符合（從 internal 進來）.*從 wan2 出去、交給 192\.0\.2\.1/.test(l.text)) && r3.log.some((l) => /NAT：來源位址 192\.168\.10\.21 換成 192\.0\.2\.2/.test(l.text)),
     'wan2 的預設路由 distance 和 wan1 一樣：一般 PC 的 HTTPS 照政策路由走 wan2，用 wan2 的位址做 NAT');
-  ok(prouteRows(fg)[0].state === 'on' && /id=1 .*protocol=6 sport=0-65535 iif=\d+\(internal\) dport=443-443 path\(1\) oif=\d+\(wan2\) gwy=192\.0\.2\.1\nsource wildcard\(1\): 192\.168\.10\.22\/255\.255\.255\.255\ndestination wildcard\(1\): 0\.0\.0\.0\/0\.0\.0\.0\nhit_count=[1-9]/.test(F('diagnose firewall proute list')),
+  ok(prouteRows(fg)[0].state === 'on' && /id=1 .*protocol=6 sport=0-65535 iif=\d+\(internal\) dport=443-443 path\(1\) oif=\d+\(wan2\) gwy=192\.0\.2\.1\nsource wildcard\(1\): 192\.168\.10\.21\/255\.255\.255\.255\ndestination wildcard\(1\): 0\.0\.0\.0\/0\.0\.0\.0\nhit_count=[1-9]/.test(F('diagnose firewall proute list')),
     'diagnose firewall proute list：條件、出口與命中次數');
   ok(r3d.ok && r3d.hops.every((h) => !(h.from === 'fg' && h.fromPort === 'wan2' && !h.reply)) === (egress(r3d) !== 'wan2') && !r3d.log.some((l) => /政策路由 1：符合/.test(l.text)) && r3v.ok && !r3v.log.some((l) => /政策路由 1：符合/.test(l.text)),
     '不符合的流量（同一台的 DNS、另一台 PC 的 HTTPS）不受政策路由影響');
@@ -21370,7 +21443,7 @@ console.log('\ndig 的 OPT、AUTHORITY 與 MSG SIZE（第 66 階段 (k15)：engi
   const at = (re) => o1.findIndex((l) => re.test(l));
   ok(o1[at(/^;; flags:/)] === ';; flags: qr aa rd; QUERY: 1, ANSWER: 0, AUTHORITY: 1, ADDITIONAL: 1' && o1[at(/^;; flags:/) + 1] === ';; WARNING: recursion requested but not available' && o1[at(/^;; flags:/) + 2] === '' && o1[at(/^;; OPT PSEUDOSECTION:$/) + 1] === '; EDNS: version: 0, flags:; udp: 1232'
     && /^; COOKIE: [0-9a-f]{16}01000000[0-9a-f]{8}[0-9a-f]{16} \(good\)$/.test(o1[at(/^; COOKIE/)]) && o1[at(/^; COOKIE/) + 1] === ';; QUESTION SECTION:'
-    && o1[at(/^;; AUTHORITY SECTION:$/) + 1] === 'corp.example.\t\t300\tIN\tSOA\tns1.corp.example. hostmaster.corp.example. 2026120201 3600 600 604800 300'
+    && o1[at(/^;; AUTHORITY SECTION:$/) + 1] === 'corp.example.\t\t300\tIN\tSOA\tns1.corp.example. hostmaster.corp.example. 2026010501 3600 600 604800 300'
     && o1[at(/^;; WHEN:/)] === ';; WHEN: Mon Jan 05 09:00:00 CST 2026' && o1[at(/^;; MSG SIZE/)] === ';; MSG SIZE  rcvd: 127' && o1[at(/^;; MSG SIZE/) + 1] === '',
   'dig 9.18：標頭後空一行印 OPT PSEUDOSECTION（EDNS、COOKIE 的用戶端 8 + 伺服器 16 個位元組、(good)），不空行就接 QUESTION；AUTHORITY 的 SOA；WHEN 是 %d（Jan 05）；最後 MSG SIZE 再空一行');
   const o2 = sh(s20, 'hq-pc', 'dig @8.8.8.8 nosuch.invalid'), o3 = sh(s20, 'hq-pc', 'dig @1.1.1.1 example.com soa'), o4 = sh(s20, 'hq-pc', 'dig @8.8.8.8 www.example.com soa');
@@ -22114,6 +22187,828 @@ console.log('\ndhcpcd 的舊租約與歸還之後的 NetworkManager：租約檔�
   advance(s, 30); const d1 = ask(false); advance(s, 30); const d2 = ask(true); advance(s, 30); const d3 = ask(false);
   ok(/DHCPREQUEST received/.test(d1) && !/DISCOVER/.test(d1) && /DHCPDISCOVER received[\s\S]*DHCPOFFER[\s\S]*DHCPREQUEST received[\s\S]*DHCPACK/.test(d2) && !/DISCOVER/.test(d3), '路由器的 debug ip dhcp server packet：rebinding 只有 REQUEST / ACK，soliciting 有 DISCOVER / OFFER');
   ok(fmtIp(pc().rt.ip).startsWith('192.168.10.'), '重新要之後還是同一個網段的位址');
+}
+console.log('\n逐關檢查：以前沒做完也過關的，現在會被抓到');
+{
+  const { iosRun } = await import('../src/ui/cli.js');
+  const { iosSession } = await import('../src/engine/ios.js');
+  const sim = await import('../src/engine/sim.js');
+  const { replyFor, serverFor } = await import('../src/ui/term-curl.js');
+  const { tlsCheck } = await import('../src/engine/web.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const cli = (s, id, ...lines) => { const S = iosSession(() => s.devices[id], () => s), out = []; for (const l of ['enable', ...lines]) iosRun({ state: s, showTrace() {}, refreshLive() {} }, id, S, l, (x) => out.push(x)); settle(s); return { out: out.join('\n'), S }; };
+
+  expectFail('l05 沒有連接埠轉發：回答的是路由器自己的管理網頁', solved('l05', (s) => { s.devices.rt.portForwards = []; }), 4, '回答的是 Router 自己');
+  expectFail('l12 只接一台 Spine 能走的路', solved('l12', (s) => { s.down = { spine1: true }; }), 5);
+  expectFail('l23 SW-Core 靠 MAC 當上根橋，不算指定', solved('l23', (s) => { s.devices['sw-c'].sw.stp.prio = 32768; }), 2, 'MAC 位址剛好最小');
+  expectFail('l86 1202 號房的埠沒有關聯：租約還在也不算', solved('l86', (s) => { delete s.devices.sw.sw.ports['Gi1/0/2'].pvHost; }), 5, '連不到閘道');
+  expectFail('l117 沒有 SD-WAN 規則：電話走到塞車的光世代', solved('l117', (s) => { s.devices.fg.sdwan.rules = []; }), 0, 'MOS');
+  expectFail('l181 R2 沒有 send-community：主線斷掉時實驗室的網段漏出去', solved('l181', (s) => { delete s.devices.r2.bgp.neighbors.find((n) => n.ip === '203.0.113.5').sendComm; }), 2, '主線一斷');
+  { const lv = LEVELS.find((l) => l.id === 'l143'), s = lv.setup(); settle(s); const r = sim.runObjective(s, lv.objectives[1]); ok(!r.pass && /17\.9\.5/.test(r.reason), 'l143 開場：還沒有換版本，不算已經 commit'); }
+
+  // 802.11r 要兩台都開；802.11k 的鄰居清單由原本連著的那一台給
+  const roam = (ap, k) => solved('l140', (s) => { s.devices[ap].wifi.ssids[0][k] = false; });
+  expectFail('l140 只有新的那一台開 802.11r', roam('apa', 'ft'), 2, '沒有開，兩台都開才帶得過去');
+  expectFail('l140 只有舊的那一台開 802.11r', roam('apb', 'ft'), 2, '新的這一台沒有開');
+  expectFail('l140 舊的那一台沒有 802.11k', roam('apa', 'kv'), 2, '逐一掃描每個頻道');
+  ok(roam('apb', 'kv').res[2].pass, 'l140 新的那一台沒有 802.11k：清單是跟舊的要的，不影響這一次漫遊');
+
+  // DNS 過濾的封鎖頁面真的連得到
+  {
+    const { s, res, lv } = solved('l133'), B = parseIp('208.91.112.55'), bad = 'login.micr0soft-verify.example';
+    const r = transact(s, 'pc1', { proto: 'tcp', dst: B, dport: 443, host: bad });
+    ok(r.ok && r.responder === 'inet' && res[0].pass && /封鎖頁面的位址 208\.91\.112\.55/.test(res[0].reason) && res[5].pass, `封鎖頁面會回應；目標擋下的原因是「${res[0].reason.slice(0, 40)}…」`);
+    const x = serverFor(s, r, 443, B, bad), t = tlsCheck(s, s.devices.pc1, x.srv, bad, null, { aia: false, ip: '208.91.112.55' });
+    ok(x.kind === 'block' && x.cat === 61 && /Web Page Blocked[\s\S]*Phishing/.test(replyFor(x, { host: bad, port: 80, path: '/', method: 'GET' }).body.join ? replyFor(x, { host: bad, port: 80, path: '/', method: 'GET' }).body.join('\n') : replyFor(x, { host: bad, port: 80, path: '/', method: 'GET' }).body), 'curl http://：拿到「Web Page Blocked」，寫出類別 Phishing');
+    ok(!t.ok && t.code === 60 && /封鎖頁面/.test(t.why) && t.cert.cn !== bad, 'curl https://：憑證是封鎖頁面自己的，不是那個網站的');
+    const s0 = lv.setup(); settle(s0);
+    ok(!s0.devices.inet.inet.hosts.some((h) => h.ip === '208.91.112.55'), '沒有設 DNS 過濾的網路不會多出這一台');
+  }
+  // 撥接解除之後，從 Dialer 複製來的設定不留在實體介面
+  {
+    const { s } = solved('l150'), i = s.devices.rt.ifaces.find((x) => x.id === 'Gi0/0/0');
+    const had = i.viaDialer && i.natOut && +i.mtu === 1492 && +i.adjMss === 1452;
+    const { out } = cli(s, 'rt', 'configure terminal', 'interface gi0/0/0', 'no pppoe-client dial-pool-number 1', 'end', 'show running-config interface gi0/0/0');
+    ok(had && !i.viaDialer && !i.natOut && i.mtu == null && i.adjMss == null && !/nat outside|mtu|adjust-mss/.test(out), 'no pppoe-client：實體介面沒有留下 ip nat outside、ip mtu、adjust-mss');
+    cli(s, 'rt', 'configure terminal', 'interface gi0/0/0', 'pppoe-client dial-pool-number 1', 'end');
+    ok(evaluate(s, LEVELS.find((l) => l.id === 'l150').objectives).every((r) => r.pass), '再加回去：撥接、NAT、MSS 都恢復');
+  }
+  // 整份 crypto ACL 刪掉
+  {
+    const { s, lv } = solved('l68');
+    const a = cli(s, 'br', 'configure terminal', 'no ip access-list extended VPN-HQ', 'end', 'show access-lists').out, r = evaluate(s, lv.objectives);
+    ok(!/VPN-HQ/.test(a) && !r[0].pass && !r[2].pass && r[3].pass, '刪掉 crypto map 引用的 ACL：show access-lists 沒有它了，VPN 不通，上網照常');
+    cli(s, 'br', 'configure terminal', 'ip access-list extended VPN-HQ', 'permit ip 10.2.0.0 0.0.0.255 10.1.0.0 0.0.0.255', 'permit ip 10.2.1.0 0.0.0.255 10.1.0.0 0.0.0.255', 'end');
+    ok(evaluate(s, lv.objectives).every((x) => x.pass), '重新寫一份：VPN 恢復');
+  }
+  // evpn esi multihoming 是一個子模式
+  {
+    const lv = LEVELS.find((l) => l.id === 'l221'), s = lv.setup(); settle(s);
+    const S = iosSession(() => s.devices.l1, () => s), P = []; for (const l of ['enable', 'configure terminal', 'evpn esi multihoming', 'exit', 'interface port-channel 10', 'ethernet-segment 2011', 'exit', 'exit', 'evpn esi multihoming', 'interface port-channel 10', 'end']) { iosRun({ state: s, showTrace() {}, refreshLive() {} }, 'l1', S, l, () => {}); P.push(S.prompt().replace(/^[^(#]*/, '').trim()); }
+    ok(P.join(' ') === '# (config)# (config-evpn-esi)# (config)# (config-if)# (config-if-es)# (config-if)# (config)# (config-evpn-esi)# (config-if)# #', `每一層的提示字元與 exit：${P.join(' ')}`);
+  }
+}
+console.log('\n逐關檢查 A：PPPoE、防火牆政策、QoS、PoE、雲端');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { terraform, tfFmt } = await import('../src/engine/terraform.js');
+  const { rosRun, rosSession } = await import('../src/ui/roscli.js');
+  const W = (s) => s.devices.rt.ifaces.find((i) => i.id === 'wan');
+  expectFail('l04 沒有撥接，自己填業者配發的固定 IP', solved('l04', (s) => Object.assign(W(s), { mode: 'static', ip: '203.0.113.25', mask: '255.255.255.0', gateway: '203.0.113.1', dns: '8.8.8.8' })), 0, '要用 PPPoE 撥接');
+  {
+    const r = await tried('l150', [['rt', 'configure terminal', 'no ip route 0.0.0.0 0.0.0.0 Dialer1', 'end']], { solve: true });
+    expectFail('l150 撥接成功、沒有寫預設路由', r, 0, '沒有通往 8.8.8.8 的路由');
+    const a = await typeOn(r.s, 'rt', 'configure terminal', 'interface dialer1', 'dialer-group 1', 'dialer idle-timeout 0', 'ppp ipcp route default', 'exit', 'dialer-list 1 protocol ip permit', 'end', 'show ip route', 'show running-config');
+    ok(evaluate(r.s, r.lv.objectives).every((x) => x.pass) && /S\* +0\.0\.0\.0\/0 \[1\/0\] via 203\.0\.113\.1/.test(a) && / dialer idle-timeout 0\n dialer-group 1\n/.test(a) && / ppp ipcp route default/.test(a) && /dialer-list 1 protocol ip permit/.test(a), 'ppp ipcp route default：由 IPCP 加預設路由；dialer-group、dialer-list 也收');
+    const b = await tried('l150', [['rt', 'show ip route', 'show pppoe session']], { solve: true });
+    ok(/S\* +0\.0\.0\.0\/0 is directly connected, Dialer1/.test(b.out) && /C +203\.0\.113\.88 is directly connected, Dialer1/.test(b.out) && !/沒有放進路由表/.test(b.out) && /1 client session/.test(b.out), 'show ip route：預設路由與兩端的位址都在 Dialer1；show pppoe session');
+  }
+  expectFail('l09 留著全部放行的政策', solved('l09', (s) => { const p = s.devices.fw.policies; p.unshift({ name: 'DENY', srcIf: 'dmz', dstIf: 'internal', src: 'any', dst: 'any', service: 'ALL', action: 'deny', nat: false }); p.push({ name: 'ALLOW-ALL', srcIf: 'any', dstIf: 'any', src: 'any', dst: 'any', service: 'ALL', action: 'accept', nat: true }); }), 6, 'ALLOW-ALL');
+  expectFail('l09 只擋 ping，TCP 照樣放行', solved('l09', (s) => { s.devices.fw.policies.push({ name: 'DMZ-IN', srcIf: 'dmz', dstIf: 'internal', src: 'any', dst: 'any', service: 'SMB,HTTPS,RDP', action: 'accept', nat: false }); }), 5, '封包沒有被擋下');
+  expectFail('l100 主線也整形到 10 Mbps', await tried('l100', [['brt', 'configure terminal', 'policy-map WAN-OUT', 'class class-default', 'shape average 10m', 'interface gi0/0/2', 'service-policy output WAN-OUT', 'end']]), 3, '白白浪費');
+  expectPass('l100 shape average 10m（後面加 m）', await tried('l100', [['brt', 'configure terminal', 'policy-map WAN-BACKUP', 'class class-default', 'shape average 10m', 'service-policy VOICE-PRI', 'interface gi0/0/2', 'service-policy output WAN-BACKUP', 'end']]));
+  expectPass('l100 shape average percent 1（1 Gbps 的 1%）', await tried('l100', [['brt', 'configure terminal', 'policy-map WAN-BACKUP', 'class class-default', 'shape average percent 1', 'service-policy VOICE-PRI', 'interface gi0/0/2', 'service-policy output WAN-BACKUP', 'end']]));
+  expectFail('l104 頻道 36 開 160 MHz：後半段是 DFS', solved('l104', (s) => { Object.assign(s.devices.apA.wifi, { ch5: 36, width5: 160 }); }), 1, '那一段是 DFS');
+  {
+    const { s, lv } = solved('l109'), v = s.devices.aws.vpc; for (const x of v.instances) x.sgs.push('sg-0alb'); settle(s);
+    expectFail('l109 網站主機也掛上 alb 的安全群組', { res: evaluate(s, lv.objectives) }, 2, '安全群組 alb 對 0.0.0.0/0');
+    for (const x of v.instances) x.sgs = ['sg-0web']; v.sgs.find((g) => g.id === 'sg-0web').in.push({ proto: 'tcp', port: '443', src: '0.0.0.0/1' }, { proto: 'tcp', port: '443', src: '128.0.0.0/1' }); settle(s);
+    expectFail('l109 拆成兩半的 0.0.0.0/1', { res: evaluate(s, lv.objectives) }, 2, '0.0.0.0/1');
+  }
+  expectFail('l112 8443 開給全世界', solved('l112', (s) => { s.devices.aws.vpc.sgs.find((g) => g.id === 'sg-0web').in.push({ proto: 'tcp', port: '8443', src: '0.0.0.0/0' }); }), 5, '應該要被擋下');
+  expectFail('l178 DNS 和 HTTPS 寫在同一條、來源是所有人', solved('l178', (s) => { s.devices.fw.policies[0].service = 'HTTPS,DNS'; }), 4, '所有的電腦');
+  expectPass('l178 停用的政策不算放行', solved('l178', (s) => { s.devices.fw.policies.push({ name: '舊的 DNS', srcIf: 'internal', dstIf: 'wan1', src: 'any', dst: 'any', service: 'DNS', action: 'accept', nat: true, off: true }); }));
+  expectPass('l44 會議室電話的埠直接放在 access VLAN 110', await tried('l44', [['sw', 'configure terminal', 'interface gi0/2', 'no switchport voice vlan', 'switchport access vlan 110', 'end']], { solve: true }));
+  expectPass('l44 option 66 ip', await tried('l44', [['rt', 'configure terminal', 'ip dhcp pool VOICE', 'no option 150', 'option 66 ip 10.10.100.10', 'end']], { solve: true }));
+  {
+    const a = await tried('l98', [['sw', 'show logging', 'show power inline']]);
+    ok(/%ILPOWER-5-ILPOWER_POWER_DENY: Interface Gi0\/5: inline power denied/.test(a.out) && /Gi0\/5 +auto +faulty/.test(a.out), 'l98 開場的 show logging 就有拒絕供電的紀錄');
+    const b = await tried('l98', [['sw', 'configure terminal', 'interface range gi0/1 - 5', 'power inline consumption 20900', 'end', 'show power inline', 'show running-config interface gi0/5']]);
+    ok(/Used:104\.5\(w\)/.test(b.out) && / power inline consumption 20900/.test(b.out) && b.res[0].pass, 'power inline consumption 20900：每台只保留 20.9 W，五台都分得到');
+    const c = await tried('l98', [['sw', 'configure terminal', 'interface gi0/1', 'power inline auto max 15400', 'interface gi0/2', 'power inline static', 'end', 'show power inline', 'show running-config']]);
+    ok(/Gi0\/1 +auto +faulty.* 15\.4/.test(c.out) && /Gi0\/2 +static +on +30\.0/.test(c.out) && /power inline auto max 15400/.test(c.out) && /power inline static/.test(c.out) && /max 設定的還多/.test(c.out), 'power inline auto max：等級比上限高就不供電；static 保留設定的上限');
+  }
+  {
+    const lv = LEVELS.find((l) => l.id === 'l147'), s = lv.setup(); recompute(s); const was = (await typeOn(s, Object.values(s.devices).find((d) => d.kind === 'firewall').id, 'show firewall policy')).match(/dstaddr "[^"]*"/g).join();
+    lv.solve(s); recompute(s); const f = Object.values(s.devices).find((d) => d.kind === 'firewall'), now = (await typeOn(s, f.id, 'show firewall policy')).match(/dstaddr "[^"]*"/g).join();
+    const bad = f.policies.filter((p) => p.srcIf !== 'any' && !/^wan/.test(p.srcIf)).length;
+    ok(bad > 0 && was.split(',').slice(0, 2).every((x) => now.includes(x)), `l147 沒有動過的政策，目的位址還是原來的名稱（${was} → ${now}）`);
+  }
+  {
+    const s = LEVELS.find((l) => l.id === 'l169').setup(); recompute(s); const S = rosSession(), out = [];
+    for (const l of ['/ip address add address=192.168.88.1/24 interface=ether2', '/ip dhcp-client add interface=ether1', '/ip firewall nat add chain=srcnat action=masquerade', '/ip firewall nat print']) rosRun(s, s.devices.mt, S, l, (x) => out.push(x));
+    recompute(s); expectPass('l169 masquerade 不寫 out-interface', { res: evaluate(s, LEVELS.find((l) => l.id === 'l169').objectives), lv: LEVELS.find((l) => l.id === 'l169') });
+  }
+  {
+    const { s, res } = solved('l108', (x) => { for (const d of Object.values(x.devices)) for (const w of (d.wifi && d.wifi.ssids) || []) if (w.portal) w.portal.preauth = String(w.portal.preauth || '').split(/[,\s]+/).filter(Boolean).map((y) => y + '/32').join(', '); });
+    void s; ok(res.every((x) => x.pass), 'l108 認證前可以連的位址寫成 8.8.8.8/32 也看得懂');
+  }
+  {
+    const lv = LEVELS.find((l) => l.id === 'l112'), s = lv.setup(); recompute(s); const tf = s.devices.tf.tf, T = (...a) => terraform(s, 'tf', a), txt = (r) => r.lines.map((x) => x.t).join('\n');
+    const keep = lv.setup(); lv.solve(keep); tf.main = keep.devices.tf.tf.main; T('init');
+    const a = T('plan', '-out=tfplan'), none = T('apply', 'nofile'), b = T('apply', 'tfplan'); recompute(s);
+    ok(/Saved the plan to: tfplan/.test(txt(a)) && none.rc === 1 && b.rc === 0 && /Apply complete/.test(txt(b)) && evaluate(s, lv.objectives).every((x) => x.pass), 'terraform plan -out=tfplan → terraform apply tfplan：照存好的計畫套用');
+    ok(T('apply', 'tfplan').rc === 1 && /stale/.test(txt(T('apply', 'tfplan'))), '套用過一次之後，存好的計畫就過期了');
+    const messy = 'resource "a" "b" {\nname = "x"\n    description    = "y"\ningress {\nfrom_port = 1\nto_port = 2\n}\n}\n';
+    ok(tfFmt(messy) === 'resource "a" "b" {\n  name        = "x"\n  description = "y"\n  ingress {\n    from_port = 1\n    to_port   = 2\n  }\n}\n' && tfFmt(tfFmt(messy)) === tfFmt(messy), 'terraform fmt：縮排與等號對齊');
+  }
+}
+console.log('\n逐關檢查 G：路由與自動化');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { restconf, netconf } = await import('../src/engine/restconf.js');
+  const { git, merge3 } = await import('../src/engine/git.js');
+  const L = (id) => LEVELS.find((l) => l.id === id), J = 'application/yang-data+json';
+  {
+    const RC = { user: 'netauto', pass: 'Aut0mate!26', accept: J, contentType: J }, U = 'https://10.20.0.1/restconf/data/ietf-interfaces:interfaces';
+    const { s, lv } = solved('l58'), put = (n, o) => { const r = restconf(s, 'auto', { ...RC, method: 'PUT', url: `${U}/interface=${encodeURIComponent(n)}`, body: JSON.stringify({ 'ietf-interfaces:interface': { name: n, ...o } }) }); return r; };
+    const a = put('Loopback7', { description: 'x', 'ietf-ip:ipv4': { address: [{ ip: '10.9.9.9', netmask: '255.255.255.255' }] } }), b = put('Loopback7', { description: 'y' });
+    ok(a.status === 201 && b.status === 204 && s.devices.rt.ifaces.some((i) => i.label === 'Loopback7' && i.desc === 'y' && !i.ip), 'RESTCONF PUT：沒有的 Loopback 建立 (201)，已經有的整個取代 (204)');
+    ok(put('GigabitEthernet0/0/9', {}).status === 404, 'PUT 不存在的實體介面還是 404');
+    put('GigabitEthernet0/0/0', { description: 'WAN-to-ISP' });
+    expectFail('l58 用 PUT 改 WAN 埠，把位址也清掉了', { res: evaluate(s, lv.objectives) }, 5, '');
+  }
+  {
+    const s = L('l111').setup(), lv = L('l111'); recompute(s);
+    await typeOn(s, 'rt', 'configure terminal', 'no restconf', 'no ip http secure-server', 'ip domain name corp.local', 'crypto key generate rsa modulus 2048', 'netconf-yang', 'interface loopback100', 'ip address 10.255.255.1 255.255.255.255', 'description MGMT', 'end');
+    const xml = (n) => `<config><interfaces xmlns="urn:ietf:params:xml:ns:yang:ietf-interfaces"><interface><name>Loopback${n}</name><description>MGMT</description></interface></interfaces></config>`;
+    const go = (n) => netconf(s, 'auto', { host: '10.20.0.1', user: 'netauto', pass: 'Aut0mate!26', op: 'edit-config', config: xml(n) });
+    const r = go(99); recompute(s);
+    if (!r.ok) fail('NETCONF 建立 Loopback99：' + (r.error || r.xml));
+    expectFail('l111 用 NETCONF 建別的 Loopback，要的那個在命令列建', { res: evaluate(s, lv.objectives) }, 2, '在命令列建立');
+    go(100); recompute(s); expectPass('l111 用 <edit-config> 動過 Loopback100', { lv, res: evaluate(s, lv.objectives) });
+  }
+  {
+    const { runPlaybook } = await import('../src/engine/automation.js');
+    const lv = L('l59'), done = lv.setup(); lv.solve(done); const good = done.devices.ctl.ansible, s = lv.setup(); recompute(s);
+    await typeOn(s, 'swc', 'configure terminal', 'username netadmin privilege 15 secret Ans1ble!Net', 'end');
+    for (const id of ['core', 'swa', 'swb', 'swc']) await typeOn(s, id, 'configure terminal', 'vlan 50', 'name IOT', 'exit', ...(id === 'core' ? ['interface range gi0/1 - 3 , gi0/9', 'switchport trunk allowed vlan add 50'] : ['interface gi0/5', 'switchport mode access', 'switchport access vlan 50', 'interface gi0/9', 'switchport trunk allowed vlan add 50']), 'end');
+    runPlaybook(s, 'ctl', { inventory: good.inventory, playbook: good.playbook, file: 'vlan50.yml' }); recompute(s);
+    expectFail('l59 四台都手動設好，playbook 什麼都沒改', { res: evaluate(s, lv.objectives) }, 4, '從來沒有改過');
+  }
+  expectFail('l77 全部重分配，再到 Core 上用 ACL 擋', await tried('l77', [['edge', 'configure terminal', 'router ospf 1', 'redistribute static subnets', 'end'], ['core', 'configure terminal', 'ip access-list extended NOLAB', 'deny ip any 192.168.99.0 0.0.0.255', 'permit ip any any', 'interface gi0/0/1', 'ip access-group NOLAB in', 'end']]), 3, '也送進 OSPF');
+  expectFail('l77 直接刪掉實驗室的靜態路由', await tried('l77', [['edge', 'configure terminal', 'router ospf 1', 'redistribute static subnets', 'exit', 'no ip route 192.168.99.0 255.255.255.0 10.0.99.2', 'end']]), 3, '靜態路由不見了');
+  {
+    const r = await tried('l77', [['edge', 'configure terminal', 'ip prefix-list FACTORY seq 5 permit 10.50.0.0/16', 'router ospf 1', 'redistribute static subnets', 'distribute-list prefix FACTORY out static', 'end', 'show running-config', 'show ip protocols']]);
+    expectPass('l77 改用 distribute-list prefix … out static', r);
+    ok(/ distribute-list prefix FACTORY out static/.test(r.out) && /static filtered by \(prefix-list\) FACTORY/.test(r.out), 'distribute-list … out 寫進 running-config 與 show ip protocols');
+    await typeOn(r.s, 'edge', 'configure terminal', 'router ospf 1', 'no distribute-list prefix FACTORY out static', 'end');
+    expectFail('拿掉 distribute-list 之後實驗室又被送出去', { res: evaluate(r.s, r.lv.objectives) }, 3, '也送進 OSPF');
+  }
+  expectFail('l78 只加一條 /32 的靜態路由', await tried('l78', [['br', 'configure terminal', 'ip route 10.1.0.20 255.255.255.255 10.255.2.1', 'end']]), 3, '同事的電腦往備份伺服器也走了寬頻');
+  expectFail('l113 SW-C 的 vty 開給 10.0.0.0/8', solved('l113', (s) => { s.devices.swc.mgmt.allow = '10.0.0.0/8'; s.devices.swc.stdAcls.MGMT = ['10.0.0.0/8']; }), 2, '開得太大');
+  expectFail('l113 部署完又把控制器拿掉', solved('l113', (s) => { s.devices.swc.mgmt.allow = '10.1.99.0/24'; s.devices.swc.stdAcls.MGMT = ['10.1.99.0/24']; }), 2, '不允許控制器');
+  {
+    const only = [['ra', 'configure terminal', 'router bgp 65010', 'no neighbor 10.255.0.2', 'end'], ['rb', 'configure terminal', 'router bgp 65010', 'no neighbor 10.255.0.1', 'end']];
+    expectFail('l81 R-A 和 R-B 之間沒有 iBGP，Core 也不轉送', await tried('l81', only, { solve: true }), 5, 'route reflector');
+    expectPass('l81 由 Core 當 route reflector', await tried('l81', [...only, ['core', 'configure terminal', 'router bgp 65010', 'neighbor 10.255.0.1 route-reflector-client', 'neighbor 10.255.0.2 route-reflector-client', 'end']], { solve: true }));
+    expectFail('l81 拿掉往 ISP 的 prefix-list：公司變成過路站', await tried('l81', ['ra', 'rb'].map((id) => [id, 'configure terminal', 'router bgp 65010', `no neighbor ${id === 'ra' ? '203.0.113.1' : '198.51.100.1'} prefix-list OURS out`, 'end']), { solve: true }), 6, '沒有過濾');
+  }
+  expectFail('l82 只有 B 公司的 VRF 漏了 A 公司的路', await tried('l82', [['pe', 'configure terminal', 'ip route vrf TENANT-B 10.1.0.0 255.255.0.0 GigabitEthernet0/0/0 10.0.1.2', 'end']], { solve: true }), 5, '可以到 A 公司');
+  {
+    const r = await tried('l129', [['br', 'configure terminal', 'key chain EIGRP-KEY', 'key 1', 'key-string Lnk#2026', 'exit', 'exit', 'no router eigrp 100', 'router eigrp BR', 'address-family ipv4 unicast autonomous-system 100', 'network 10.0.12.0 0.0.0.3', 'network 10.0.23.0 0.0.0.3', 'network 10.2.0.0 0.0.0.255', 'af-interface gi0/0/0', 'end', 'show ip eigrp interfaces']]);
+    ok(/Gi0\/0\/0：HQ-RT：只有 HQ-RT.*authentication failure/.test(r.out), 'l129 show ip eigrp interfaces 寫出鄰居起不來的原因 (authentication failure)');
+    await typeOn(r.s, 'br', 'configure terminal', 'router eigrp BR', 'address-family ipv4 unicast autonomous-system 100', 'af-interface gi0/0/0', 'authentication mode md5', 'authentication key-chain EIGRP-KEY', 'end');
+    expectPass('l129 改用 named mode，MD5 寫在 af-interface', { lv: r.lv, res: evaluate(r.s, r.lv.objectives) }, 1);
+  }
+  {
+    const order = async (ids) => { const r = await tried('l47', []); await typeOn(r.s, 'c1', 'configure terminal', 'interface loopback0', 'ip address 10.255.0.1 255.255.255.255', 'interface gi0/0/0', 'ip ospf priority 100', 'router ospf 1', 'network 10.255.0.1 0.0.0.0 area 0', 'passive-interface gi0/0/1', 'end'); await typeOn(r.s, 'c2', 'configure terminal', 'interface loopback0', 'ip address 10.255.0.2 255.255.255.255', 'interface gi0/0/0', 'ip ospf priority 50', 'router ospf 1', 'network 10.255.0.2 0.0.0.0 area 0', 'passive-interface gi0/0/1', 'end'); await typeOn(r.s, 'lab', 'configure terminal', 'interface gi0/0/0', 'ip ospf priority 0', 'router ospf 1', 'passive-interface gi0/0/1', 'end'); for (const id of ids) { await typeOn(r.s, id, 'clear ip ospf process', 'yes'); settle(r.s, 120); } return { lv: r.lv, s: r.s, res: evaluate(r.s, r.lv.objectives) }; };
+    expectPass('l47 照提示的順序清（Core-1、Lab-RT、Core-2），每台中間隔兩分鐘', await order(['c1', 'lab', 'c2']));
+    expectFail('l47 現任的 DR 不是最後才清', await order(['lab', 'c2', 'c1']), 3, '最後再到 Core-2 上');
+  }
+  {
+    const a = await tried('l50', [['r1', 'configure terminal', 'access-list 10 permit 192.0.2.0 0.0.0.255', 'router bgp 65010', 'no neighbor 203.0.113.1 prefix-list OWN out', 'neighbor 203.0.113.1 distribute-list 10 out', 'end', 'show running-config']], { solve: true });
+    expectPass('l50 用 neighbor … distribute-list 10 out 過濾', a); ok(/ neighbor 203\.0\.113\.1 distribute-list 10 out/.test(a.out), 'distribute-list 寫進 running-config');
+    await typeOn(a.s, 'r1', 'configure terminal', 'router bgp 65010', 'no neighbor 203.0.113.1 distribute-list 10 out', 'end');
+    if (evaluate(a.s, a.lv.objectives).every((x) => x.pass)) fail('l50 沒有過濾也過關'); else console.log('  ✔ l50 拿掉 distribute-list 就不過');
+  }
+  {
+    const s = L('l114').setup(); recompute(s); const g = s.devices.bk.git, n = g.commits.length, T = (...a) => git(s, 'bk', a).map((x) => x.t).join('\n');
+    const o = T('revert', 'HEAD', '--no-edit'), last = g.commits[g.commits.length - 1];
+    ok(g.commits.length === n + 1 && /^\[main [0-9a-f]{7}\] Revert "/.test(o) && /This reverts commit [0-9a-f]{40}\./.test(last.msg) && last.files['core.cfg'] === g.commits[n - 2].files['core.cfg'] && /nothing to commit/.test(T('status')), 'git revert HEAD：多一筆反過來的提交，工作目錄是乾淨的');
+    ok(/bad revision/.test(T('revert', 'nope')), 'git revert 不存在的提交');
+    ok(merge3(['a', 'b', 'c', 'd'], ['a', 'b', 'c', 'D'], ['A', 'b', 'c', 'd']).join('') === 'AbcD' && merge3(['a', 'b'], ['x', 'b'], ['y', 'b']) === null && merge3(['a'], ['a', 'n'], ['a', 'n']).join('') === 'an', '三方合併：改在不同地方就合起來，改到同一行就是衝突');
+  }
+  {
+    const r = await tried('l79', [['br1', 'configure terminal', 'router ospf 1', 'area 10 stub', 'end']]);
+    const why = Object.values(r.s.devices).flatMap((d) => Object.values((d.rt.ospf || {}).ifs || {}).flatMap((f) => f.why.map((w) => [d.name, w]))).filter(([, w]) => /區域種類不一致/.test(w));
+    ok(why.length >= 2 && why.every(([n, w]) => (/^BR/.test(n) ? /這一端是 stub，在對面是 一般區域/ : /這一端是 一般區域，在對面是 stub/).test(w)), `區域種類不一致：兩端各自從自己的角度說（${why.map((x) => x[0]).join('、')}）`);
+  }
+  {
+    const a = await tried('l207', [['hub1', 'show logging']]);
+    ok(/%DUAL-3-SIA: Route 10\.9\.0\.0\/24 stuck-in-active/.test(a.out) && /10\.0\.100\.13 \(GigabitEthernet0\/0\/1\) is down: stuck in active/.test(a.out), 'l207 Hub-1 的 show logging 有上週五的 %DUAL-3-SIA');
+  }
+  {
+    const lv = L('l228'), s = lv.setup(); recompute(s); const cp = Object.values(s.devices).find((d) => d.lisp && d.lisp.v4.ms), n = async () => +(await typeOn(s, cp.id, 'show lisp service ipv4 statistics')).match(/Authentication failures: +(\d+)/)[1];
+    const a = await n(); advance(s, 300); const b = await n();
+    ok(a > 100 && b > a, `l228 Authentication failures 一直在增加（${a} → 五分鐘後 ${b}）`);
+  }
+  {
+    const a = await tried('l145', [['hq', 'show ip mroute', 'show ip pim neighbor'], ['br', 'show ip mroute', 'show ip pim neighbor']], { solve: true });
+    const dr = a.out.match(/1 \/ (DR )?S P G/g) || [];
+    ok(!/Incoming interface: Null/.test(a.out) && dr.length === 2 && dr.filter((x) => /DR/.test(x)).length === 1, 'l145 show ip mroute 有真正的入介面；PIM 鄰居只有一台是 DR');
+  }
+  {
+    const lv = L('l49'), s = lv.setup(); lv.solve(s); settle(s);
+    const abr = Object.values(s.devices).find((d) => d.rt.ospf && Object.values(d.rt.ospf.ifs).some((f) => f.area === 10) && Object.values(d.rt.ospf.ifs).some((f) => f.area === 0));
+    const far = Object.values(s.devices).find((d) => d.rt.ospf && d.rt.routes.some((r) => r.sub === 'IA'));
+    const ia = far.rt.routes.filter((r) => r.sub === 'IA').length, r0 = (abr.ospfRanges || [])[0], net = r0 ? [r0.net, r0.bits] : [parseIp('10.0.0.0'), 8], IP = (await import('../src/engine/ip.js'));
+    const o = await typeOn(s, abr.id, 'configure terminal', 'router ospf 1', `area 10 range ${IP.fmtIp(net[0])} ${IP.fmtMask(net[1])} not-advertise`, 'end', 'show running-config', 'show ip ospf');
+    settle(s);
+    ok(/ area 10 range [\d.]+ [\d.]+ not-advertise/.test(o) && /DoNotAdvertise/.test(o) && far.rt.routes.filter((r) => r.sub === 'IA').length < ia, 'area 10 range … not-advertise：這個範圍不送進骨幹');
+  }
+}
+
+console.log('\n逐關檢查 C：資安與存取控制');
+{
+  const { runningConfig } = await import('../src/engine/ios.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const why = (x, k) => (x.res[k].pass ? '過關了' : x.res[k].reason);
+  const portOf = (s, d, p) => s.devices[d].sw.ports[p];
+  const g = (s, id, o) => transact(s, id, { quiet: true, ...o, dst: parseIp(o.dst) });
+
+  // u1：全域的 BPDU Guard
+  let x = await tried('l32', [['sw-a', 'enable', 'conf t', 'spanning-tree portfast bpduguard default', 'interface gi0/5', 'spanning-tree portfast', 'end']]);
+  ok(x.res.every((r) => r.pass), `l32：spanning-tree portfast bpduguard default 加上 PortFast 也過關（${x.res.map((r) => r.reason || '✔').join('；')}）`);
+  x = await tried('l32', [['sw-a', 'enable', 'conf t', 'spanning-tree portfast bpduguard default', 'no spanning-tree portfast default', 'end']]);
+  ok(/只對有 PortFast 的埠生效/.test(why(x, 3)), 'l32：沒有 PortFast 的埠，全域的 default 不生效，原因說得出來');
+
+  // u2 / y3：編號 ACL 的 access-class
+  const num = ['conf t', 'access-list 10 deny host 10.0.99.77', 'access-list 10 permit 10.0.99.0 0.0.0.255', 'line vty 0 4', 'access-class 10 in', 'end'];
+  x = await tried('l19', [['rt', 'enable', ...num], ['sw', 'enable', ...num]], { solve: true, tweak: (s) => { for (const id of ['rt', 'sw']) { s.devices[id].mgmt.allow = ''; delete s.devices[id].mgmt.aclName; } } });
+  ok(x.res.every((r) => r.pass), `l19：access-list 10 加 access-class 10 in，兩台都過關（${x.res.map((r) => r.reason || '✔').join('；')}）`);
+  ok(/access-class 10 in/.test(runningConfig(x.s, x.s.devices.rt).join('\n')) && !/ip access-list standard 10/.test(runningConfig(x.s, x.s.devices.rt).join('\n')), '編號 ACL：running-config 有 access-class 10 in，不會變成具名的 ACL');
+  ok(!g(x.s, 'usr', { proto: 'tcp', dst: '10.0.99.2', dport: 22 }).ok, '編號 ACL：不在清單裡的使用者 SSH 不進去');
+  await typeOn(x.s, 'rt', 'enable', 'conf t', 'no access-list 10', 'end');
+  ok(g(x.s, 'usr', { proto: 'tcp', dst: '10.0.10.1', dport: 22 }).ok, '把 access-list 10 整個刪掉：access-class 指到不存在的 ACL，等於全部放行（和 IOS 一樣）');
+  x = await tried('l19', [], { solve: true, tweak: (s) => { s.devices.sw.mgmt.allow = '10.0.0.0/8'; } });
+  ok(/太寬/.test(why(x, 5)), 'l19：交換器放行 10.0.0.0/8 → 說太寬');
+
+  // u3：回頭改設定檔的一筆、delete
+  x = await tried('l127', [['fg', 'config application list', 'edit "corp-app"', 'config entries', 'edit 1', 'set action pass', 'next', 'end', 'next', 'end']], { solve: true });
+  ok(!(x.s.devices.fg.appList['corp-app'].block || []).length, 'FortiGate：edit 1 只改 action pass，原本的類別還在、變成放行');
+  await typeOn(x.s, 'fg', 'config application list', 'edit "corp-app"', 'config entries', 'edit 1', 'set category 2 6 8', 'next', 'edit 2', 'set application 47816', 'next', 'end', 'next', 'end');
+  ok(JSON.stringify(x.s.devices.fg.appList['corp-app']) === JSON.stringify({ block: [2, 6, 8], apps: [47816] }), 'FortiGate：再加類別與指定的應用程式');
+  await typeOn(x.s, 'fg', 'config application list', 'edit "corp-app"', 'config entries', 'delete 2', 'end', 'next', 'end');
+  ok(!x.s.devices.fg.appList['corp-app'].apps, 'FortiGate：delete 2 把那一筆拿掉');
+  x = await tried('l133', [['fg', 'config dnsfilter profile', 'edit "corp-dns"', 'config ftgd-dns', 'config filters', 'edit 1', 'set category 36', 'next', 'delete 2', 'end', 'end', 'next', 'end']], { solve: true });
+  ok(JSON.stringify(x.s.devices.fg.dnsf['corp-dns'].block) === '[36]', 'FortiGate 的 DNS 過濾：edit 1 改類別、delete 2');
+  ok(/entry not found/.test(await typeOn(x.s, 'fg', 'config dnsfilter profile', 'edit "corp-dns"', 'config ftgd-dns', 'config filters', 'delete 9', 'end', 'end', 'next', 'end')), 'FortiGate：delete 不存在的編號 → entry not found');
+
+  // u4：雙重標籤
+  x = await tried('l84', [['swa', 'enable', 'conf t', 'interface gi0/5', 'shutdown', 'end']]);
+  ok(/Native VLAN 還是 10/.test(why(x, 3)), 'l84：只把筆電的埠關掉不算，下一台電腦照樣可以');
+  x = await tried('l84', [['swa', 'enable', 'conf t', 'interface gi0/9', 'switchport trunk allowed vlan remove 10', 'end']]);
+  ok(portOf(x.s, 'swa', 'Gi0/9').allowed === '1-9,11-4094' && x.res[0].pass && x.res[3].pass, 'l84：Trunk 不放行 VLAN 10（allowed vlan remove 10）也擋得住');
+  await typeOn(x.s, 'swa', 'enable', 'conf t', 'interface gi0/9', 'switchport trunk allowed vlan except 10,20', 'switchport trunk allowed vlan add 20', 'end');
+  ok(portOf(x.s, 'swa', 'Gi0/9').allowed === '1-9,11-4094', 'switchport trunk allowed vlan except 10,20 再 add 20 → 1-9,11-4094');
+
+  // u5 / u6：擋下來的要是該用的那個功能
+  x = await tried('l127', [], { solve: true, tweak: (s) => { const p = s.devices.fg.policies[0]; p.service = 'WEB'; delete p.app; } });
+  ok(!x.res[1].pass && !/過關/.test(why(x, 1)), `l127：只限制服務、沒有用應用程式控管 → 不過關（${why(x, 1).slice(0, 40)}…）`);
+  x = await tried('l127', [['fg', 'config ips sensor', 'edit "protect-web"', 'config entries', 'edit 1', 'set severity critical', 'next', 'end', 'next', 'end']], { solve: true });
+  ok(/沒有封鎖 high/.test(why(x, 5)), 'l127：IPS 只封鎖 critical → 說缺 high');
+  x = await tried('l133', [['fg', 'config antivirus profile', 'edit "corp-av"', 'config http', 'set av-scan monitor', 'end', 'next', 'end']], { solve: true });
+  ok(!x.res[1].pass && /set av-scan monitor/.test(await typeOn(x.s, 'fg', 'show antivirus profile')), 'l133：av-scan monitor 只記錄，病毒照樣下載得到');
+  x = await tried('l133', [], { solve: true, tweak: (s) => { const f = s.devices.fg; f.dnsf['corp-dns'].block.push(24); delete f.policies[0].av; } });
+  ok(/擋它的不是防毒/.test(why(x, 1)), 'l133：把整個檔案分享類別擋掉、沒有防毒 → 不過關，說擋它的不是防毒');
+
+  // u7：DMZ → 辦公室
+  x = await tried('l123', [['r1', 'enable', 'conf t', 'class-map type inspect match-any D-CM', 'match protocol icmp', 'exit', 'policy-map type inspect D-PM', 'class type inspect D-CM', 'inspect', 'exit', 'exit', 'zone-pair security D-IN source DMZ destination INSIDE', 'service-policy type inspect D-PM', 'end']], { solve: true });
+  ok(/送得到辦公室的 PC-1（ping）/.test(why(x, 5)), 'l123：DMZ → INSIDE 放行 ping → 不過關');
+
+  // u8：薪資伺服器的 ACL
+  x = await tried('l18', [], { solve: true, tweak: (s) => { s.devices.rt.ifaces[2].aclOut = [{ action: 'deny', proto: 'ip', src: '10.0.20.0/24', dst: '10.0.30.0/24', port: '' }, { action: 'permit', proto: 'tcp', src: '10.0.10.5', dst: '10.0.30.10', port: '22' }, { action: 'deny', proto: 'tcp', src: 'any', dst: '10.0.30.10', port: '22' }, { action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' }]; } });
+  ok(!x.res[6].pass && x.res.filter((r) => !r.pass).length === 1, 'l18：舊的解法放得過 HTTP → 只有新的那一項不過');
+
+  // u9：Snooping / DAI 的 VLAN 清單、兩種信任
+  x = await tried('l16', [['sw', 'enable', 'conf t', 'ip dhcp snooping', 'interface gi0/10', 'ip dhcp snooping trust', 'end']]);
+  ok(/還沒有指定要檢查的 VLAN/.test(x.out) && /沒有對 VLAN 1 生效/.test(why(x, 3)), 'l16：只打 ip dhcp snooping、沒有列 VLAN → 沒有作用，提示說得出來');
+  x = await tried('l16', [['sw', 'enable', 'conf t', 'ip dhcp snooping', 'ip dhcp snooping vlan 20', 'interface gi0/10', 'ip dhcp snooping trust', 'end']]);
+  ok(/沒有對 VLAN 1 生效/.test(why(x, 3)), 'l16：VLAN 列錯了 → 不生效');
+  x = await tried('l16', [['sw', 'enable', 'conf t', 'ip dhcp snooping', 'ip dhcp snooping vlan 1', 'interface gi0/10', 'ip dhcp snooping trust', 'end']]);
+  ok(x.res.every((r) => r.pass), 'l16：兩個都打、上行埠信任 → 過關');
+  const cfg16 = runningConfig(x.s, x.s.devices.sw).join('\n');
+  ok(/^ip dhcp snooping vlan 1$/m.test(cfg16) && /^ip dhcp snooping$/m.test(cfg16) && !/arp inspection/.test(cfg16), 'running-config：ip dhcp snooping vlan 1、ip dhcp snooping，沒有多出 arp inspection');
+  const bind = await typeOn(x.s, 'sw', 'show ip dhcp snooping binding');
+  ok(/Total number of bindings: 2/.test(bind) && /192\.168\.10\.\d+ +\d+ +dhcp-snooping +1 +GigabitEthernet0\/[13]/.test(bind), 'show ip dhcp snooping binding：兩台電腦的 MAC、IP、VLAN、埠');
+  ok(/DHCP snooping is enabled[\s\S]*operational on following VLANs:\n1\n[\s\S]*GigabitEthernet0\/10 +yes/.test(await typeOn(x.s, 'sw', 'show ip dhcp snooping')), 'show ip dhcp snooping：開著、VLAN 1、信任埠 Gi0/10');
+  const dai = ['enable', 'conf t', 'ip dhcp snooping', 'ip dhcp snooping vlan 1', 'ip arp inspection vlan 1', 'interface gi0/10', 'ip dhcp snooping trust'];
+  x = await tried('l31', [['sw', ...dai, 'end']]);
+  ok(!x.res[0].pass && /ARP Inspection 的信任埠/.test(why(x, 2)), 'l31：只設了 dhcp snooping trust，路由器的 ARP 照樣被丟');
+  x = await tried('l31', [['sw', ...dai, 'ip arp inspection trust', 'end']]);
+  ok(x.res.every((r) => r.pass) && /Gi0\/10 +Trusted/.test(await typeOn(x.s, 'sw', 'show ip arp inspection interfaces')) && /1 +Enabled +Active/.test(await typeOn(x.s, 'sw', 'show ip arp inspection')), 'l31：兩種信任都設 → 過關；show ip arp inspection 看得到');
+
+  // u10 / u14：時間型 ACL
+  x = await tried('l136', [['rt', 'enable', 'conf t', 'time-range LUNCH', 'no periodic weekdays 12:00 to 13:00', 'periodic daily 12:00 to 16:00', 'end']], { solve: true });
+  ok(!x.res[4].pass && !x.res[5].pass, 'l136：時段放寬成每天 12:00 – 16:00 → 下午、星期六兩項不過');
+  x = await tried('l136', []);
+  ok(/Clock is synchronized/.test(await typeOn(x.s, 'rt', 'show ntp status')) && !/^\*/m.test(await typeOn(x.s, 'rt', 'show clock')), 'l136：開場就已經和 NTP 同步（只是時區是 UTC）');
+
+  // u11
+  x = await tried('l215', [['fw', 'config emailfilter profile', 'edit "corp-mail"', 'set options spamfsip spamfsphish spambal', 'next', 'end', 'config emailfilter block-allow-list', 'edit 1', 'config entries', 'edit 2', 'set type email', 'set email-pattern "*@open-relay.example"', 'set action spam', 'next', 'end', 'next', 'end']], { solve: true });
+  ok(x.res.slice(0, 6).every((r) => r.pass) && /沒有檢查 DNSBL/.test(why(x, 6)), 'l215：關掉 DNSBL、改用封鎖清單擋 → 前面都過，最後一項擋下');
+  x = await tried('l215', [['fw', 'config emailfilter block-allow-list', 'edit 1', 'config entries', 'edit 1', 'set type ip', 'set ip4-subnet 198.51.100.25 255.255.255.255', 'set action clear', 'next', 'end', 'next', 'end']], { solve: true });
+  ok(x.res.every((r) => r.pass) && /set type ip\n\s+set ip4-subnet 198\.51\.100\.25 255\.255\.255\.255/.test((await typeOn(x.s, 'fw', 'show emailfilter block-allow-list')).replace(/ +$/gm, '')), 'l215：允許清單用寄件主機的 IP（set type ip）也可以');
+  x = await tried('l17', [], { solve: true, tweak: (s) => { portOf(s, 'sw', 'Gi0/3').ps = { on: false }; s.cables = s.cables.filter((c) => ![c.a.dev, c.b.dev].includes('byod')); } });
+  ok(/還沒有開 Port Security/.test(why(x, 5)), 'l17：只把私人筆電的線拔掉 → 不過關');
+  x = await tried('l216', [['fw', 'config firewall DoS-policy', 'edit 1', 'config anomaly', 'edit "tcp_syn_flood"', 'set threshold 1', 'next', 'end', 'next', 'end']], { solve: true });
+  ok(x.res.some((r) => /門檻是每秒 1 個/.test(r.reason || '')), 'l216：門檻設 1 → 正常的客人也會被丟，不過關');
+
+  // u12 / u13 / u15
+  x = await tried('l217', [['b', 'enable', 'conf t', 'interface te1/1/1', 'no cts manual', 'end']], { solve: true });
+  g(x.s, 'cam', { proto: 'tcp', dst: '10.10.10.10', dport: 443 });
+  ok(/^0 +10 +0 +0 +0 +[1-9]/m.test(await typeOn(x.s, 'a', 'show cts role-based counters')), 'l217：SGT 帶不過來的流量在 counters 看得到（0 → 10，預設放行）');
+  x = await tried('l214', [], { solve: true, tweak: (s) => { s.devices.fg.policies.unshift({ name: '擋', srcIf: 'internal', dstIf: 'wan1', src: 'any', dst: '198.51.100.49', service: 'HTTP', action: 'deny', nat: false }); } });
+  ok(/擋它的不是沙箱/.test(why(x, 2)) && !/事後分析/.test(why(x, 2)), 'l214：用政策擋掉 → 說擋它的不是沙箱');
+  const { replyFor, serverFor } = await import('../src/ui/term-curl.js');
+  const s214 = tried('l214', []); const st = (await s214).s, web = parseIp('198.51.100.49');
+  const page = (path) => replyFor(serverFor(st, { responder: 'inet' }, 80, web, 'dl.partner-supply.example'), { host: 'dl.partner-supply.example', port: 80, path, https: false, method: 'GET', now: 0 });
+  ok(page('/Shipping_Notice_1128.zip').code === 200 && page('/Shipping_Notice_1128.zip').binary && page('/nope.zip').code === 404, 'l214：題目給的下載網址真的有那個檔案，其他路徑還是 404');
+
+  // u16：沒有網路就對不了時
+  const { issueCert, CORP_CA } = await import('../src/engine/web.js'), { deviceTime, parseHostTime, setHostTime } = await import('../src/engine/ops.js');
+  x = await tried('l102', [], { tweak: (s) => { s.devices.nps.radiusServer.cert = issueCert(s, { cn: 'nps.corp.local', issuer: CORP_CA, days: 730 }); s.devices.nb.clock.sync = true; } });
+  ok(!x.res[1].pass && deviceTime(x.s, x.s.devices.nb).ms < Date.UTC(2024, 0, 1), 'l102：只打開自動校時 → 沒通過 802.1X 就沒有網路，時鐘還是錯的，登不進去');
+  setHostTime(x.s, x.s.devices.nb, parseHostTime(x.s, x.s.devices.nb, '2026-01-05 09:10:00')); settle(x.s); advance(x.s, 5); settle(x.s);
+  ok(evaluate(x.s, x.lv.objectives).every((r) => r.pass) && !x.s.devices.nb.clock.skew, 'l102：先手動把時間改對 → 通過，接著自動校時對好，差距歸零');
+
+  // u17
+  x = await tried('l205', [['r1', 'enable', 'conf t', 'ip route 192.0.2.10 255.255.255.255 Null0', 'route-map RTBH permit 10', 'set community 65535:666', 'exit', 'router bgp 65010', 'network 192.0.2.10 mask 255.255.255.255 route-map RTBH', 'neighbor 203.0.113.1 send-community', 'end']]);
+  ok(x.res[1].pass && /network 192\.0\.2\.10 mask 255\.255\.255\.255 route-map RTBH/.test(runningConfig(x.s, x.s.devices.r1).join('\n')), `l205：network … route-map 帶 community 65535:666，業者黑洞那個 /32（${why(x, 1)}）`);
+  x = await tried('l149', [['rt', 'enable', 'conf t', 'no enable secret', 'enable algorithm-type scrypt secret Enable#Secret2026', 'end']], { solve: true });
+  ok(x.res.every((r) => r.pass), 'l149：enable algorithm-type scrypt secret 和 enable secret 一樣');
+}
+
+console.log('\n逐關檢查 H：資料中心');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { runningConfig } = await import('../src/engine/ios.js'), { runPlaybook } = await import('../src/engine/automation.js'), { resetBreaker } = await import('../src/engine/power.js');
+  const why = (x, k) => (x.res[k].pass ? '過關了' : x.res[k].reason);
+
+  // v1：ping 的 size 是資料的長度，封包再多 28
+  let x = await tried('l192', [['r4', 'conf t', 'interface ethernet 1/2', 'mtu 8980', 'end']], { solve: true });
+  ok(x.res.some((r) => !r.pass && /MTU 只有 8980|MTU 8980/.test(r.reason)), 'l192：交換器的埠只開 mtu 8980 → ping -s 8972（封包 9000）過不去，不過關');
+  // v2
+  x = await tried('l229', [], { solve: true, tweak: (s) => { s.devices.apic.apic.tenants.flatMap((t) => t.filters || []).find((f) => f.name === 'tcp-8080').entries[0].dport = ''; } });
+  ok(/TCP 22 也送得到 App-1/.test(why(x, 5)), `l229：filter 放寬成所有 TCP → 不過關（${why(x, 5)}）`);
+  // v3
+  x = await tried('l220', [], { solve: true, tweak: (s) => { for (const id of ['ga', 'gb']) s.devices[id].psu.forEach((p) => delete p.outlet); resetBreaker(s, 'A', 'A'); resetBreaker(s, 'A', 'B'); } });
+  ok(/沒有指定插座/.test(why(x, 5)), 'l220：不指定插座 → 不過關');
+  x = await tried('l220', [], { solve: true, tweak: (s) => { s.devices.gb.psu.forEach((p, n) => { p.outlet = s.devices.ga.psu[n].outlet; }); } });
+  ok(/一個插座只能插一條電源線/.test(why(x, 5)), 'l220：兩台插同一個插座 → 不過關');
+  // v4
+  const play = async (steps) => {
+    const lv = LEVELS.find((l) => l.id === 'l201'), s = lv.setup(), a = s.devices.ctl.ansible; settle(s);
+    a.inventory = a.inventory.split('10.99.0.71').join('10.99.0.17');
+    const fix = () => { a.files['templates/leaf.j2'] = a.files['templates/leaf.j2'].split('    network 10.1.{{ id }}.0/24\n').join('    network 10.1.{{ id }}.0/24\n    maximum-paths 4\n'); };
+    for (const o of steps) if (o === 'fix') fix(); else runPlaybook(s, 'ctl', { inventory: a.inventory, playbook: o.book ? a.files[o.book] : a.playbook, file: o.book || a.file, files: a.files, check: !!o.check, limit: o.limit || '' });
+    settle(s); return evaluate(s, lv.objectives)[1];
+  };
+  const V = { book: 'validate.yml' }, one = { limit: 'leaf1' };
+  let r = await play([{ check: true }, one, {}]);
+  ok(!r.pass && /還沒有通過 validate\.yml/.test(r.reason), 'l201：第一台沒驗證就對八台套用 → 不過關');
+  r = await play([{ check: true }, one, { ...V, ...one }, {}]);
+  ok(!r.pass, 'l201：驗證了但沒有通過（範本少一行）就放大 → 不過關');
+  r = await play([{ check: true }, one, { ...V, ...one }, 'fix', one, { ...V, ...one }, {}]);
+  ok(r.pass, 'l201：照提示的順序（套一台、驗證失敗、改範本、再套再驗證）→ 過關');
+  // v5
+  x = await tried('l191', [['l3', 'conf t', 'no router bgp 65102', 'router bgp 65103', 'router-id 10.255.1.3', 'neighbor 10.0.1.4 remote-as 65000', 'address-family ipv4 unicast', 'exit', 'exit', 'neighbor 10.0.2.4 remote-as 65000', 'address-family ipv4 unicast', 'exit', 'exit', 'address-family ipv4 unicast', 'network 10.1.3.0/24', 'maximum-paths 4', 'end']]);
+  const nb3 = x.s.devices.l3.bgp.neighbors;
+  ok(nb3.length === 2 && nb3.every((n) => +n.remoteAs === 65000 && n.v4 !== false) && !/Invalid input/.test(x.out), 'Nexus：neighbor X remote-as Y 一行打完就在 neighbor 底下，兩個鄰居都設得起來');
+  x = await tried('l191', [['l3', 'conf t', 'router bgp 65102', 'address-family ipv4 unicast', 'redistribute connected route-map X', 'redistribute direct', 'redistribute direct route-map X', 'end']]);
+  ok(/connected 是 IOS 的寫法/.test(x.out) && /一定要接 route-map/.test(x.out) && /^ {4}redistribute direct route-map X$/m.test(runningConfig(x.s, x.s.devices.l3).join('\n')), 'Nexus：redistribute direct route-map X；connected 會說是 IOS 的寫法，少了 route-map 也會說');
+  await typeOn(x.s, 'l3', 'conf t', 'router bgp 65102', 'address-family ipv4 unicast', 'no redistribute direct', 'end');
+  ok(!/redistribute/.test(runningConfig(x.s, x.s.devices.l3).join('\n')), 'Nexus：no redistribute direct');
+  // v6
+  x = await tried('l221', [['acc', 'show etherchannel summary']]);
+  ok(/Gi0\/11\(P\) Gi0\/12\(s\)/.test(x.out), 'l221：開場 ACC 只綁得起接 Leaf-1 的那條，另一條 suspended（和標題一樣）');
+  await typeOn(x.s, 'acc', 'conf t', 'interface gi0/11', 'shutdown', 'end'); settle(x.s);
+  await typeOn(x.s, 'acc', 'conf t', 'interface gi0/11', 'no shutdown', 'end'); settle(x.s);
+  ok(/Gi0\/11\(s\) Gi0\/12\(P\)/.test(await typeOn(x.s, 'acc', 'show etherchannel summary')), 'LACP：Gi0/11 斷過再接回來，已經綁好的 Gi0/12 不會被換掉');
+  // v7
+  const lv8 = LEVELS.find((l) => l.id === 'l198'), s8 = lv8.setup(); settle(s8); advance(s8, 60);
+  ok(((s8.dyn.ifc.l1 || {})['Eth1/29'] || {}).crc > 0 && ((s8.dyn.ifc.s1 || {})['Eth1/1'] || {}).crc > 0, 'l198：銅纜太長，兩端的 CRC 都增加（提示看的是 Leaf-1）');
+  // v8
+  const mtus = (m) => [['l1', '1/49-50'], ['l2', '1/49-50'], ['s1', '1/1-2'], ['s2', '1/1-2']].map(([d, p]) => [d, 'conf t', `interface ethernet ${p}`, `mtu ${m}`, 'end']);
+  x = await tried('l202', mtus(1550), { solve: true });
+  ok(x.res.filter((q) => !q.pass).length === 1 && x.res.some((q) => /規範是 fabric 的每一條線都 mtu 9216/.test(q.reason || '')), 'l202：mtu 1550 封包過得去，但不符合規範的 9216');
+  x = await tried('l204', [['l1', 'conf t', 'vrf context TENANT-A', 'address-family ipv4 unicast', 'route-target import 65000:50002 evpn', 'end']], { solve: true });
+  ok(x.res.filter((q) => !q.pass).length === 1 && x.res.some((q) => /匯入了另一個團隊的 route-target 65000:50002/.test(q.reason || '')), 'l204：單向匯入別人的 route-target → 不過關');
+  const lsh = ['conf t', 'ip load-sharing address source-destination port source-destination', 'end'];
+  x = await tried('l195', ['l1', 'l2', 'l3'].map((d) => [d, ...lsh]));
+  ok(/有 \d 條流擠在 Leaf-1 的 Eth1\/\d+（往 Spine-\d，100 Gbps）/.test(why(x, 3)), `l195：只改雜湊的時候，原因說得出擠在哪一條（${why(x, 3).slice(0, 80)}…）`);
+  // v9
+  x = await tried('l199', [['s2', 'reload', '']]);
+  ok(/This command will reboot the system\. \(y\/n\)\? {2}\[n\]/.test(x.out) && !x.s.rt.booting?.s2, 'NX-OS 的 reload：(y/n)? [n]，直接按 Enter 是取消');
+  await typeOn(x.s, 's2', 'reload', 'y');
+  ok(x.s.dyn.clk.s2.boots === 1, 'NX-OS 的 reload：回答 y 才重新開機');
+  x = await tried('l174', []); transact(x.s, 'pc-a', { proto: 'icmp', dst: parseIp('192.168.10.50') });
+  await typeOn(x.s, 'sw', 'clear mac address-table dynamic');
+  ok(transact(x.s, 'pc-a', { proto: 'icmp', dst: parseIp('192.168.10.50') }).log.some((l) => /剛剛清除過/.test(l.text)), 'l174：清除 MAC 表之後 ping，說明寫「剛剛清除過」，不是「已經過期」');
+}
+console.log('\n逐關檢查 B：核心、資料中心與硬體');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { mdsSession } = await import('../src/engine/fc.js'), { ltmHealth } = await import('../src/engine/ltm.js'), { bgpCompare, BEST_REASON } = await import('../src/engine/bgp.js');
+  const why = (x, k) => (x.res[k].pass ? '過關了' : x.res[k].reason);
+  const psuB = (...ids) => (s) => { for (const id of ids) s.devices[id].psu = [{ on: true, feed: 'B' }, { on: true, feed: 'B' }]; };
+
+  // x1：停電演練測的是「過了 10 分鐘的那一刻」
+  let x = await tried('l157', [], { tweak: psuB('lab') });
+  expectPass('l157：只把 ESXi 移到 B 路（撐 11 分鐘）→ 過關', x);
+  x = await tried('l157', [], { tweak: psuB('bak') });
+  expectPass('l157：只把備份伺服器移到 B 路（890 W，剛好撐 10 分鐘）→ 過關', x);
+  x = await tried('l157', []);
+  ok(!x.res[1].pass && !x.res[2].pass, 'l157：什麼都不改 → 停電 10 秒、10 分鐘都不過關');
+  // x2
+  const dcFix = [['core', 'conf t', 'router ospf 1', 'no area 10 nssa', 'area 10 stub no-summary', 'end']];
+  x = await tried('l184', [['dc', 'conf t', 'ip access-list extended DC-IN', 'no 25', '25 deny tcp 10.20.0.0 0.3.255.255 any eq 22', 'end']], { solve: true });
+  ok(/80 埠/.test(why(x, 6)), `l184：只擋 SSH → 不過關（${why(x, 6)}）`);
+  x = await tried('l184', [...dcFix, ['dc', 'conf t', 'ip access-list extended DC-IN', '5 permit tcp 10.20.0.0 0.3.255.255 host 10.50.1.10 eq 443', 'end']]);
+  ok(/沒有加入：和第 20 條完全一樣/.test(x.out), 'l184：插入和第 20 條一樣的規則 → 說明沒有加入');
+  // x3
+  const gi = ['interface gi0/0/0', 'ip access-group NOPING in', 'exit'], acl = ['ip access-list extended NOPING', 'deny icmp host 10.10.0.66 any', 'permit ip any any', 'exit'];
+  x = await tried('l189', [['core', 'conf t', ...acl, ...gi, 'policy-map COPP', 'exit', 'control-plane', 'service-policy input COPP', 'end']]);
+  ok(!x.res[2].pass, `l189：介面 ACL ＋ 空的 policy-map → 不過關（${why(x, 2)}）`);
+  // x4
+  x = await tried('l185', [['br', 'conf t', 'interface gi0/0/1', 'bandwidth 100000', 'exit', 'router eigrp 100', 'no variance', 'end'], ['hq', 'conf t', 'interface gi0/0/1', 'bandwidth 100000', 'exit', 'router eigrp 100', 'no variance', 'end']], { solve: true });
+  ok(/不是大約 2：1/.test(why(x, 2)), `l185：兩條一比一 → 不過關（${why(x, 2)}）`);
+  // x5
+  x = await tried('l183', [['asw1', 'conf t', 'interface gi0/10', 'shutdown', 'end']], { solve: true });
+  ok(x.res.slice(5, 7).some((r) => !r.pass), 'l183：ASW-1 往 DSW-2 的上行關掉 → DSW-1 故障就斷網，不過關');
+  // x6
+  x = await tried('l188', [['fin', 'conf t', 'monitor session 1 source interface gi0/5 - 6', 'end']], { solve: true });
+  ok(/鏡像來源還有 Gi0\/6/.test(why(x, 1)), 'l188：多鏡像財務 PC 的埠 → 不過關');
+  // x7
+  for (const [re, up] of [['HTTP/1\\.[01] 200', true], ['(200|301)', true], ['200 OK', true], ['(200', false], ['^HTTP/1.1 3', false]]) {
+    x = await tried('l152', [], { solve: true, tweak: (s) => { s.devices[Object.keys(s.devices).find((k) => s.devices[k].ltm)].ltm.monitors.find((m) => m.name === 'http_erp').recv = re; } });
+    const lb = Object.values(x.s.devices).find((d) => d.ltm), st = Object.values(ltmHealth(x.s, lb).pools).flat().filter((m) => m.st === 'up').length;
+    ok(st > 0 === up, `l152：Receive String「${re}」→ ${up ? '有成員是 up' : '全部 down'}`);
+  }
+  // x8
+  x = await tried('l115', []);
+  ok(!/A 棟 ↔ B 棟|另外，A 棟交換器 ↔ B 棟/.test(why(x, 1)), `l115：倉庫不通的原因不提 B 棟那條線（${why(x, 1)}）`);
+  // x10
+  const mds = (s, id, lines) => { const S = mdsSession(() => s.devices[id], () => s); for (const l of ['configure terminal', ...lines]) S.exec(l); recompute(s); };
+  x = await tried('l222', [], { tweak: (s) => { recompute(s); mds(s, 'ma', ['zoneset name ZS_NEW vsan 10', 'member DB01_A', 'exit', 'zoneset activate name ZS_NEW vsan 10']); mds(s, 'mb', ['feature npiv']); } });
+  ok(x.res[2].pass && /OLD_BACKUP/.test(why(x, 3)), 'l222：新的 zoneset 把 OLD_BACKUP 踢掉 → 不過關');
+  x = await tried('l115', [], { solve: true, tweak: (s) => { const c = s.cables.find((y) => [y.a.dev, y.b.dev].sort().join() === 'core,sw-r'); c.dirty = 'b'; c.optics = { a: 'GLC-SX-MMD', b: 'GLC-SX-MMD' }; } });
+  ok(!x.res[3].pass, `l115：研發那條降成 1G → 不過關（${why(x, 3)}）`);
+  x = await tried('l181', [['r1', 'conf t', 'route-map TO-ISP permit 5', 'set metric 100', 'end'], ['r2', 'conf t', 'route-map TO-ISP permit 5', 'set metric 10', 'end']], { solve: true });
+  ok(/往實驗室的封包/.test(why(x, 1)), `l181：實驗室的進線走備援 → 不過關（${why(x, 1).slice(0, 50)}…）`);
+  x = await tried('l190', [['rt', 'conf t', 'event manager applet LTE-UP', 'action 7.0 syslog msg "again"', 'exit', 'event manager applet LTE-DOWN', 'no action 6.0', 'end']], { solve: true });
+  ok(/恢復的那一次沒有/.test(why(x, 3)), 'l190：恢復的那一次沒有留紀錄 → 不過關');
+  x = await tried('l230', [], { solve: true, tweak: (s) => { s.devices.fw.policies.find((p) => /Intersight/.test(p.name)).src = '10.99.0.11'; } });
+  ok(/FI-B 的 Device Connector|fib|FI-B/.test(why(x, 1)), `l230：只放行 FI-A → 不過關（${why(x, 1).slice(0, 60)}…）`);
+  x = await tried('l231', [], { solve: true, tweak: (s) => { s.devices.fia.ucsm.hostFw.ver = '4.3(4c)'; } });
+  ok(/主機韌體套件/.test(why(x, 3)), 'l231：主機韌體套件也改了 → 不過關');
+  // x11
+  x = await tried('l186', [1, 2].map((n) => ['r' + n, 'conf t', `ip route 192.168.50.0 255.255.255.0 ${LEVELS.find((l) => l.id === 'l186').setup().devices.r3.ifaces.find((i) => i.id === 'Gi0/0/' + (n - 1)).ip}`, 'router ospf 1', 'no redistribute eigrp 100', `redistribute static subnets metric ${n === 1 ? 20 : 100}`, 'end']), { solve: true });
+  ok(x.res[1].pass, `l186：兩台都用靜態路由指向 FAB-Core → 這個目標過關（${why(x, 1)}）`);
+  // x12
+  x = await tried('l11', [['tor-a', 'conf t', 'vlan 100,200', 'name X', 'exit', 'vlan 110-112', 'exit', 'no vlan 111', 'vlan 5000', 'end']]);
+  const vl = x.s.devices['tor-a'].sw.vlans.map((v) => v.id);
+  ok([100, 200, 110, 112].every((n) => vl.includes(n)) && !vl.includes(111) && /不能取名稱/.test(x.out) && /1 – 4094/.test(x.out), 'vlan 100,200 與 vlan 110-112 一次建立好幾個；no vlan 也可以');
+  x = await tried('l155', [['n1', 'conf t', 'vpc domain 10', 'peer-keepalive destination 10.255.255.2 vrf default', 'end'], ['n2', 'conf t', 'vpc domain 10', 'peer-keepalive destination 10.255.255.1 vrf default', 'end', 'show vpc peer-keepalive']], { solve: true });
+  expectPass('l155：peer-keepalive 不寫 source → 用同網段的介面位址，照樣通', x);
+  ok(/source IP\s+: 10\.255\.255\.2/.test(x.out), 'l155：show vpc peer-keepalive 印出自己選的來源位址');
+  { const lv = LEVELS.find((l) => l.id === 'l128'), s = lv.setup(); recompute(s);
+    const o = await typeOn(s, 'tor', 'conf t', 'interface breakout module 1 port 27-28 map 25g-4x', 'end', 'show running-config | include breakout');
+    ok(/port 27 map 25g-4x/.test(o) && /port 28 map 25g-4x/.test(o), 'l128：interface breakout module 1 port 27-28 一次拆兩個'); }
+  // x13
+  { const lv = LEVELS.find((l) => l.id === 'l190'), s = lv.setup(); lv.solve(s); settle(s); s.devices.isp.inet = { ...s.devices.isp.inet, fault: true }; settle(s);
+    const o = await typeOn(s, 'rt', 'show logging');
+    ok(/Configured from console by {2}on vty0 \(EEM:LTE-UP\)/.test(o) && !/undefined/.test(o), 'l190：EEM 改設定的紀錄寫 by  on vty0 (EEM:LTE-UP)'); }
+  const p = { aspath: [], origin: 'i', ibgp: true, igp: 1, peerRid: 5, peerIp: 5 };
+  ok(bgpCompare({ ...p, originator: 1, peerRid: 9 }, { ...p, originator: 2, peerRid: 3 }) < 0 && bgpCompare({ ...p, originator: 1, cluster: [1, 2] }, { ...p, originator: 1, cluster: [1] }) > 0
+    && BEST_REASON({ ...p, originator: 1, cluster: [1] }, { ...p, originator: 1, cluster: [2], peerIp: 9 }) === '鄰居的位址比較小', 'BGP 平手：先比 Originator，再比 cluster list 長度，最後是鄰居的位址');
+}
+
+console.log('\n逐關檢查 F：維運、虛擬化與疑難排解');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { runningConfig } = await import('../src/engine/ios.js'), { acmeRenew } = await import('../src/engine/web.js'), { syslogRows } = await import('../src/engine/ops.js');
+  const why = (x, k) => (x.res[k].pass ? '過關了' : x.res[k].reason), all = (x) => x.res.every((r) => r.pass);
+  const cfg = (x, id) => runningConfig(x.s, x.s.devices[id]).join('\n');
+
+  // y1：ISE 掛掉的時候，指令授權的清單也要有 local
+  let x = await tried('l116', [['sw1', 'conf t', 'aaa authorization commands 15 default group tacacs+', 'end']], { solve: true });
+  ok(!x.res[2].pass && /configure terminal 會被拒絕/.test(why(x, 2)), `l116：aaa authorization commands 15 沒有 local → 不過關（${why(x, 2)}）`);
+  // y2：看不到接線的關卡，設定檔和 show 都不能把答案寫出來
+  x = await tried('l103', [['sw', 'show running-config', 'show interfaces status', 'show interfaces description']]);
+  ok(!/description to|AP-|SW-2F|\bR1\b/.test(x.out) && /^Interface +Status +Protocol Description$/m.test(x.out) && /^Port +Name +Status +Vlan/m.test(x.out), 'l103：show running-config、show interfaces status / description 都看不到對面是誰');
+  const every = Object.values(x.s.devices).filter((d) => d.id !== 'sw').map((d) => d.name).join(' ');
+  x = await tried('l103', [['sw', 'conf t', ...['Gi0/1', 'Gi0/2', 'Gi0/4', 'Gi0/5', 'Gi0/7', 'Gi0/9', 'Gi0/10'].flatMap((p) => ['interface ' + p, 'description ' + every]), 'end']]);
+  ok(x.res.every((r) => !r.pass) && /不只一台設備/.test(why(x, 0)), 'l103：每個埠都寫上全部設備的名稱 → 不過關');
+  x = await tried('l103', [['sw', 'show interfaces description']], { solve: true });
+  ok(all(x) && /^Gi0\/9 +up +up +R1$/m.test(x.out), 'l103：寫對的 → 過關，show interfaces description 看得到');
+  x = await tried('l11', [['core', 'show interfaces status']]);
+  ok(/^\S+ +to \S+ +connected/m.test(x.out), '看得到接線的關卡：Name 欄是「to 對端」，和 running-config 一樣');
+  // y4：class 裡的 shape 只整形那個 class
+  const sync = ['ip access-list extended SYNC', 'permit ip host 10.20.0.33 any', 'exit', 'class-map match-all SYNC', 'match access-group name SYNC', 'exit'];
+  x = await tried('l97', [['br', 'conf t', ...sync, 'policy-map SH', 'class SYNC', 'shape average 10000000', 'exit', 'exit', 'interface Gi0/0/0', 'service-policy output SH', 'end']]);
+  ok(x.res[1].pass && x.res[2].pass, 'l97：class SYNC 裡 shape average 10 Mbps → 只限制 PC-3 的同步，ERP 照樣快');
+  // y5
+  const nf = (i, w) => ['conf t', 'interface ' + i, w, 'exit', 'ip flow-export version 9', 'ip flow-export destination 10.10.0.50 2055', 'end'];
+  x = await tried('l97', [['br', ...nf('Gi0/0/0', 'ip flow egress')]]);
+  ok(x.res[0].pass, 'l97：BR-RT 在往專線的介面 ip flow egress → 也收集得到');
+  x = await tried('l97', [['hq', ...nf('Gi0/0/0', 'ip flow ingress')]]);
+  ok(!x.res[0].pass && /不是 BR-RT/.test(why(x, 0)), 'l97：只在 HQ-RT 收集 → 不過關');
+  // y6：上行換到別的埠
+  x = await tried('l43', [], { solve: true, tweak: (s) => { const c = s.cables.find((k) => [k.a, k.b].some((e) => e.dev === 'dsg' && e.port === 'Gi0/9')), e = c.a.dev === 'dsg' ? c.a : c.b; e.port = 'Gi0/10'; s.devices.dsg.sw.ports['Gi0/10'] = { ...s.devices.dsg.sw.ports['Gi0/9'] }; } });
+  ok(x.res[1].pass, `l43：新的線改接 SW-Design 的 Gi0/10 → 過關（${why(x, 1)}）`);
+  // y7：資料庫換一個埠發佈
+  x = await tried('l73', [], { solve: true, tweak: (s) => { s.devices.dk.docker.containers.find((c) => c.name === 'db').publish = [{ hostIp: '0.0.0.0', host: 13306, ctr: 3306, proto: 'tcp' }]; } });
+  ok(!x.res[4].pass, `l73：資料庫改用 13306 發佈 → 不過關（${why(x, 4)}）`);
+  // y8：TCP 80 要轉到 nginx 明碼的 80
+  x = await tried('l165', [], { tweak: (s) => { s.devices.rt.portForwards.push({ proto: 'tcp', port: 80, toIp: '192.168.50.10', toPort: 443 }); } });
+  const r = acmeRenew(x.s, x.s.devices.web, transact, { dry: true });
+  ok(!x.res[1].pass && /400/.test(r.why) && /authenticator: nginx/.test(r.lines.join('\n')), 'l165：TCP 80 轉到 443 → certbot 說 Invalid response … 400，不過關');
+  ok(x.s.devices.web.web.cert.to > Date.UTC(2026, 0, 4, 16) && x.s.devices.web.web.cert.to < Date.UTC(2026, 0, 5, 1), 'l165：憑證是今天早上才過期的');
+  // y9：NX-OS 的 ip route
+  x = await tried('l159', [['leaf', 'conf t', 'vrf context management', 'ip route 0.0.0.0 0.0.0.0 mgmt0 10.99.0.1 name OOB', 'exit', 'ip route 10.8.0.0/16 10.0.0.1 tag 5 200', 'ip route 10.7.0.0 255.255.0.0 10.0.0.1', 'logging server 10.99.1.20 6 use-vrf management', 'end', 'show logging server']]);
+  ok(all(x) && /^vrf context management\n(?: .*\n)* ip route 0\.0\.0\.0\/0 mgmt0 10\.99\.0\.1 name OOB$/m.test(cfg(x, 'leaf')) && /^ip route 10\.8\.0\.0\/16 10\.0\.0\.1 tag 5 200\nip route 10\.7\.0\.0\/16 10\.0\.0\.1$/m.test(cfg(x, 'leaf')), 'l159：vrf context 底下寫遮罩、介面、name，全域寫 /長度 → 都進到對的路由表');
+  ok(/^\{10\.99\.1\.20\}$/m.test(x.out) && /server VRF: +management/.test(x.out), 'l159：show logging server');
+  x = await tried('l159', [['leaf', 'conf t', 'ip route 10.8.0.0/16 10.0.0.1', 'no ip route 10.8.0.0/16', 'end']]);
+  ok(!/10\.8\.0\.0/.test(cfg(x, 'leaf')), 'no ip route <網段>/<長度>');
+  // y11
+  x = await tried('l211', [], { solve: true, tweak: (s) => { s.devices.ns1.dnsZone.xfer.push('198.51.100.35'); } });
+  ok(!x.res[3].pass && /還留著 198\.51\.100\.35/.test(why(x, 3)), 'l211：allow-transfer 留著舊 ISP 的位址 → 不過關');
+  x = await tried('l211', [], { solve: true, tweak: (s) => { delete s.devices.ns2.dnsSecondary; } });
+  ok(!x.res[2].pass && /不是次要伺服器/.test(why(x, 2)), 'l211：NS2 改成主要伺服器 → 說明原因，不會壞掉');
+  // y12
+  x = await tried('l99', [['hq', 'show logging'], ['br', 'show logging']]);
+  const sl = syslogRows(x.s, x.s.devices.log);
+  ok(/^\*Jan  4 14:4\d:\d\d\.\d{3}: %LINK-3-UPDOWN: Interface GigabitEthernet0\/0\/0, changed state to down$/m.test(x.out) && /^Jan  4 14:40:43\.000: %LINK-3-UPDOWN/m.test(x.out) && sl.some((r2) => r2.dev === 'hq') && sl.some((r2) => r2.dev === 'br') && !sl.some((r2) => r2.dev === 'sw'), `l99：昨晚專線斷線的紀錄都在，Syslog 伺服器收到 ${sl.length} 筆（HQ-SW 沒有）`);
+  x = await tried('l65', [['rt', 'show logging']]);
+  ok(/Jan  4 15:\d\d:.*bob/.test(x.out) && !/Jan  5 .*bob/.test(x.out), 'l65：bob 的登入時間是昨天深夜');
+  // y13
+  x = await tried('l160', [['sw', 'show etherchannel summary']], { solve: true });
+  ok(/^1 +Po1\(SU\) +- +Gi0\/11\(P\) Gi0\/12\(P\)$/m.test(x.out), 'l160：mode on → Protocol 是 -');
+  // y15
+  const vrfB = ['conf t', 'vrf definition TENANT-B', 'rd 65000:2', 'address-family ipv4', 'exit-address-family', 'interface gi0/0/1', 'vrf forwarding TENANT-B', 'ip address 192.168.1.1 255.255.255.0', 'no shutdown', 'interface gi0/0/2.20', 'vrf forwarding TENANT-B', 'ip address 10.1.0.1 255.255.255.0', 'end'];
+  x = await tried('l72', [['rt', 'conf t', 'vrf definition TENANT-A', 'rd 65000:1', 'address-family ipv4', 'exit-address-family', 'interface gi0/0/0', 'vrf forwarding TENANT-A', 'ip address 192.168.1.1 255.255.255.0', 'interface gi0/0/2.10', 'vrf forwarding TENANT-A', 'ip address 10.1.0.1 255.255.255.0', 'end'], ['rt', ...vrfB]]);
+  ok(!x.res[1].pass && /B-Server/.test(why(x, 1)) && !/A-Server/.test(why(x, 1)), `l72：Trunk 沒放行 VLAN 20 → 說的是 B 公司的伺服器（${why(x, 1)}）`);
+  // y16
+  x = await tried('l42', [['sw', 'conf t', 'line vty 5 15', 'transport input none', 'end']], { solve: true });
+  ok(all(x) && /^line vty 0 4\n transport input ssh\n[^]*^line vty 5 15\n transport input none$/m.test(cfg(x, 'sw')), 'l42：vty 5 15 設成 none → 不影響 0 4，照樣過關');
+  x = await tried('l42', [['sw', 'conf t', 'line vty 5 15', 'transport input telnet', 'ip domain name abc.test', 'end']], { solve: true });
+  ok(!x.res[1].pass && !x.res[2].pass, 'l42：vty 5 15 還收 Telnet、網域不對 → 不過關');
+  x = await tried('l41', [['rt', 'conf t', 'boot system flash isr4300-x.bin', 'end']]);
+  ok(/^boot system bootflash:isr4300-x\.bin$/m.test(cfg(x, 'rt')), 'l41：boot system flash <檔名>');
+  x = await tried('l151', [['swb', 'conf t', 'interface Gi0/11', 'switchport trunk allowed vlan 10-20,40,99', 'end']], { solve: true });
+  ok(!x.res[5].pass && /不需要的 VLAN/.test(why(x, 5)), `l151：多放行別的 VLAN → 不過關`);
+}
+
+console.log('\n逐關檢查 D：WAN、VPN 與 IPv6');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { runningConfig } = await import('../src/engine/ios.js'), { fmtIp } = await import('../src/engine/ip.js');
+  const why = (x, k) => (x.res[k].pass ? '過關了' : x.res[k].reason), all = (x) => x.res.every((r) => r.pass);
+  const only = (x, k) => !x.res[k].pass && x.res.every((r, n) => n === k || r.pass); // 只有這一個目標沒過
+  const cfg = (x, id) => runningConfig(x.s, x.s.devices[id]).join('\n');
+  const vpn = (s, d, n) => s.devices[d].vpns.find((v) => v.name === n);
+
+  // z1：VPN 的已知資料（演算法、PFS）真的有檢查；自動產生的 NAT ACL 可以接著改
+  let x = await tried('l54', [], { solve: true, tweak: (s) => { for (const v of [vpn(s, 'hq', 'Taichung'), vpn(s, 'tc', 'HQ')]) Object.assign(v, { enc: 'aes128', hash: 'sha1', dh: '5' }); } });
+  ok(only(x, 0), `l54：台中兩端都降成 AES128 / SHA1 / DH5 → 不過關（${why(x, 0)}）`);
+  x = await tried('l54', [], { solve: true, tweak: (s) => { vpn(s, 'hq', 'Kaohsiung').pfs = ''; vpn(s, 'kh', 'HQ').pfs = ''; } });
+  ok(only(x, 0) && /PFS/.test(why(x, 0)), `l54：高雄兩端都不用 PFS → 不過關（${why(x, 0)}）`);
+  x = await tried('l54', [['kh', 'conf t', 'ip access-list extended NAT-GI0_0_0', '15 deny ip any 10.2.0.0 0.0.0.255', 'end', 'show ip access-lists NAT-GI0_0_0']], { solve: true, tweak: (s) => { s.devices.kh.ifaces[0].natSkip = '10.1.0.0/24'; } });
+  ok(all(x) && (cfg(x, 'kh').match(/^ip access-list extended NAT-GI0_0_0$/gm) || []).length === 1 && /10 deny.*10\.1\.0\.0[\s\S]*15 deny.*10\.2\.0\.0[\s\S]*20 permit/.test(x.out), 'l54：在既有的 NAT ACL 加一行 15 deny → 原本的規則還在，過關');
+  // z12：一條政策可以選好幾個介面
+  x = await tried('l54', [['hq', 'config firewall policy', 'delete 6', 'delete 7', 'edit 20', 'set name branch', 'set srcintf "Taichung" "Kaohsiung"', 'set dstintf "Taichung" "Kaohsiung"', 'set srcaddr all', 'set dstaddr all', 'set action accept', 'set schedule always', 'set service ALL', 'next', 'end', 'show firewall policy 20', 'show firewall policy 99']], { solve: true });
+  ok(all(x) && /set srcintf "Taichung" "Kaohsiung"/.test(x.out), 'l54：兩個方向寫成一條政策（來源、目的各兩個介面）→ 過關，show 看得到兩個');
+  // z16
+  ok(/^config firewall policy\n +edit 20\n/m.test(x.out) && /entry is not found in table/.test(x.out), 'FortiGate：show firewall policy <編號> 只印那一條，沒有的編號會說');
+
+  // z2：不加密、降級的加密
+  const gre = ['conf t', 'interface Tunnel0', 'tunnel mode gre ip', 'no tunnel protection ipsec profile VTI', 'end'];
+  x = await tried('l90', [['hq', ...gre], ['br', ...gre]], { solve: true });
+  ok(!x.res[2].pass, `l90：Tunnel0 改成不加密的 GRE → 不過關（${why(x, 2)}）`);
+  x = await tried('l90', [['hq', 'conf t', 'crypto ipsec transform-set TS esp-aes esp-sha-hmac', 'router ospf 1', 'network 10.255.2.0 0.0.0.3 area 0', 'end']]);
+  ok(!x.res[2].pass, `l90：總公司降成 AES128 / SHA1 去配合門市 → 不過關（${why(x, 2)}）`);
+  const bare = ['conf t', 'interface Tunnel0', 'no tunnel protection ipsec profile DMVPN', 'end'];
+  x = await tried('l91', [['hub', 'show running-config interface Tunnel0'], ...['hub', 's1', 's2'].map((d) => [d, ...bare])], { solve: true, tweak: (s) => { for (const d of ['hub', 's1', 's2']) delete s.devices[d].ifaces.find((i) => i.id === 'Tu0').tun.prot; } });
+  ok(!x.res[4].pass, `l91：三台都拿掉 tunnel protection → 不過關（${why(x, 4)}）`);
+  x = await tried('l94', [...[['hq', 'br', '198.51.100.2', 1], ['br', 'hq', '203.0.113.2', 2]].map(([d, , dst, n]) => [d, 'conf t', 'interface Tunnel1', `ipv6 address 2001:db8:fff1::${n}/64`, 'tunnel source Gi0/0/0', `tunnel destination ${dst}`, 'tunnel mode ipv6ip', 'ipv6 ospf 1 area 0', 'end'])]);
+  ok(!x.res[2].pass, `l94：IPv6 另外走沒加密的 6in4 → 不過關（${why(x, 2)}）`);
+  // z3
+  const psk = (peer) => ['conf t', 'crypto ikev2 keyring KR', 'peer P', `address ${peer}`, 'pre-shared-key abc123', 'exit', 'exit', 'crypto ikev2 profile P2', `match identity remote address ${peer} 255.255.255.255`, 'authentication remote pre-share', 'authentication local pre-share', 'keyring local KR', 'exit', 'crypto ipsec profile VTI', 'set ikev2-profile P2', 'end'];
+  const wan = (s, d) => fmtIp(s.devices[d].ifaces[0].rt.ip);
+  { const { s } = solved('l101'); x = await tried('l101', [['hq', ...psk(wan(s, 'br'))], ['br', ...psk(wan(s, 'hq'))]], { solve: true }); }
+  ok(!x.res[3].pass && /預先共用|pre-share|憑證/.test(why(x, 3)), `l101：Tunnel0 改用預先共用金鑰的 profile → 不過關（${why(x, 3)}）`);
+  // z5
+  x = await tried('l146', [['hq', 'config user group', 'edit "vpn-users"', 'config match', 'edit 1', 'set group-name "CN=Accounting,OU=Groups,DC=corp,DC=local"', 'next', 'end', 'next', 'end']], { solve: true });
+  ok(!x.res[4].pass, `l146：群組綁成 Accounting → 不過關（${why(x, 4)}）`);
+  // z6：PE 自己發的 ping vrf / traceroute vrf
+  x = await tried('l171', [['pe1', 'ping vrf CUST-A 10.2.0.50', 'traceroute vrf CUST-A 10.2.0.50'], ['pe2', 'ping vrf CUST-A 10.1.0.10']], { solve: true });
+  ok(all(x) && (x.out.match(/Success rate is 100 percent \(5\/5\)/g) || []).length === 2 && !/^ +\d+ +\* +\* +\*/m.test(x.out), 'l171：兩台 PE 的 ping vrf 都是 5/5，traceroute vrf 每一站都有回應');
+  x = await tried('l171', [['p1', 'conf t', 'router ospf 1', 'mpls ldp autoconfig', 'end', 'show mpls interfaces']]);
+  ok(/mpls ldp autoconfig/.test(cfg(x, 'p1')), 'l171：router ospf 底下的 mpls ldp autoconfig 可以用，running-config 看得到');
+  // z7：NAT 後面的對端，兩邊都起不來、都說得出原因
+  x = await tried('l92', [['br', 'show crypto session'], ['hq', 'show crypto session']]);
+  ok((x.out.match(/Session status: DOWN/g) || []).length >= 2 && !/UP-ACTIVE/.test(x.out.split('HQ')[0].split('Session status')[1] || ''), 'l92：一開始兩端的 show crypto session 都是 DOWN');
+  x = await tried('l92', [['hq', 'conf t', 'ip access-list extended EDGE', '5 permit ip any any', 'end']], { solve: true });
+  ok(!x.res[2].pass, `l92：外部的 ACL 整個打開 → 不過關（${why(x, 2)}）`);
+  // z8
+  x = await tried('l172', [['hq', 'config firewall policy', 'edit 3', 'set dstintf any', 'next', 'end']], { solve: true });
+  ok(!x.res[3].pass, `l172：VPN 上網的政策目的介面寫 any → 不過關（${why(x, 3)}）`);
+
+  // z9：帶介面名稱的 OSPF 介面指令
+  x = await tried('l91', [['hub', 'show ip ospf interface tunnel 0', 'show ip ospf interface tu0', 'show ip interface Tunnel0']]);
+  ok((x.out.match(/^Tunnel0 is up/gm) || []).length === 3 && /ip nhrp map multicast dynamic/.test(x.out) && !/找不到介面/.test(x.out), 'l91：show ip ospf interface tunnel 0 / tu0 都認得，寫著沒有鄰居的原因');
+  x = await tried('l52', [['r1', 'show ipv6 ospf interface', 'show ipv6 ospf interface Lo9'], ['r2', 'show ipv6 ospf interface Gi0/0/1']], { solve: true });
+  ok(/^GigabitEthernet\S+ is up, line protocol is up\n  Link Local Address FE80::/m.test(x.out) && /Timer intervals configured, Hello 10, Dead 40/.test(x.out) && /Adjacent with neighbor/.test(x.out) && /找不到介面「lo9」/i.test(x.out), 'l52：show ipv6 ospf interface [介面] 有計時器與鄰居');
+  x = await tried('l52', [['r1', 'show ipv6 ospf interface']], { solve: true, tweak: (s) => { s.devices.r2.ifaces[1].ospf6Hello = '5'; } });
+  ok(/沒有成為鄰居：.*Hello/.test(x.out), 'l52：R2 的 Hello 還是 5 秒時，看得到為什麼沒有成為鄰居');
+  // z10：一下通一下斷
+  {
+    const lv = LEVELS.find((l) => l.id === 'l88'), s = lv.setup(), seen = { ok: 0, no: 0, rt: 0, flip: 0 }; let last = null;
+    settle(s);
+    for (let k = 0; k < 60; k++) {
+      const pass = transact(s, 'tpc', { proto: 'tcp', dst: parseIp('10.2.0.20'), dport: 445, quiet: true }).ok;
+      seen[pass ? 'ok' : 'no']++; if (last != null && last !== pass) seen.flip++; last = pass;
+      if (s.devices.tpe.rt.routes.some((r) => r.type === 'O' && fmtIp(r.net) === '198.51.100.0' && r.iface.id === 'Tu0')) seen.rt++;
+      advance(s, 2);
+    }
+    ok(seen.ok >= 10 && seen.no >= 10 && seen.flip >= 4 && seen.rt >= 10, `l88：兩分鐘內真的一下通一下斷（通 ${seen.ok}、斷 ${seen.no}、切換 ${seen.flip} 次），OSPF 學到的 198.51.100.0/30 看得到幾秒`);
+  }
+  // z11
+  x = await tried('l134', [['pe', 'show ip bgp neighbors 172.16.2.2 advertised-routes']]);
+  ok(/10\.1\.0\.0\/24 .*64500 65010 i/.test(x.out) && /Total number of prefixes 1/.test(x.out), 'l134：PE 的 advertised-routes 看得到送出去的路，不管對方有沒有當成迴圈丟掉');
+
+  // z13
+  x = await tried('l51', [['rt', 'conf t', 'interface Gi0/0/1', 'ipv6 nd prefix default no-advertise', 'end']], { solve: true });
+  ok(x.res[1].pass && x.res[2].pass && / ipv6 nd prefix default no-advertise/.test(cfg(x, 'rt')) && !/no-autoconfig/.test(cfg(x, 'rt')), 'l51：實驗室那一邊改用 no-advertise → 只剩 DHCPv6 的位址，照樣通');
+  x = await tried('l87', [['sw', 'conf t', 'interface range Gi0/1 - 8', 'ipv6 nd raguard', 'end', 'show ipv6 nd raguard policy']]);
+  ok(all(x) && /RA guard policy default configuration/.test(x.out) && /^ ipv6 nd raguard$/m.test(cfg(x, 'sw')), 'l87：不帶政策的 ipv6 nd raguard（預設政策，host）→ 過關');
+  const up = (n, l) => ['conf t', `ipv6 nd raguard policy ${n}`, l, 'exit'];
+  x = await tried('l87', [['sw', ...up('UP', 'trusted-port'), 'interface Gi0/9', 'ipv6 nd raguard attach-policy UP', 'end']], { solve: true });
+  ok(all(x) && /^ trusted-port$/m.test(cfg(x, 'sw')), 'l87：上行掛 trusted-port 的政策 → R1 的 RA 照樣進得來');
+  x = await tried('l87', [['sw', ...up('UP', 'trusted-port'), 'interface range Gi0/1 - 8', 'ipv6 nd raguard attach-policy UP', 'end']], { solve: true });
+  ok(!x.res[3].pass && x.s.devices.pc1.ifaces[0].rt.v6.ra.prio === 'high', `l87：電腦的埠用 trusted-port → 不過關（${why(x, 3)}）`);
+  // z14
+  x = await tried('l63', []);
+  ok(/沒有用 IP SLA 追蹤/.test(why(x, 3)), `l63：完全沒設時，第 4 個目標說的是沒有追蹤（${why(x, 3)}）`);
+  const sla = (src) => ['conf t', 'ip sla 1', `icmp-echo 1.1.1.1 ${src}`, 'frequency 10', 'exit', 'ip sla schedule 1 life forever start-time now', 'track 1 ip sla 1 reachability', 'no ip route 0.0.0.0 0.0.0.0 203.0.113.1', 'ip route 0.0.0.0 0.0.0.0 203.0.113.1 track 1'];
+  x = await tried('l63', [['rt', ...sla('source-ip 203.0.113.2'), 'end', 'show track 1', 'show track 7']]);
+  ok(only(x, 4) && /主機路由/.test(why(x, 4)) && /^Track 1$/m.test(x.out) && /Track object 7 not found/.test(x.out) && / icmp-echo 1\.1\.1\.1 source-ip 203\.0\.113\.2$/m.test(cfg(x, 'rt')), `l63：沒有主機路由 → 說得出原因（${why(x, 4)}）；source-ip、show track 1 都認得`);
+  x = await tried('l63', [['rt', ...sla('source-ip 203.0.113.2'), 'ip route 1.1.1.1 255.255.255.255 203.0.113.1', 'end']]);
+  ok(all(x), 'l63：source-ip 加上主機路由 → 過關');
+  x = await tried('l120', []);
+  const u = transact(x.s, 'pc1', { proto: 'icmp', dst: parseIp('203.0.113.80') });
+  ok(/只有 IPv6 位址/.test(u.reason) && !/無線/.test(u.reason), `l120：只有 IPv6 的筆電到不了 IPv4，不會說成沒有選無線網路（${u.reason}）`);
+  // z15
+  const pol = (o) => (s) => Object.assign(s.devices.hq.policies.find((p) => p.srcIf === 'vpn:remote'), o);
+  x = await tried('l21', [], { solve: true, tweak: pol({ dst: 'any' }) });
+  ok(only(x, 4), `l21：VPN 政策的目的寫 any → 不過關（${why(x, 4)}）`);
+  x = await tried('l21', [], { solve: true, tweak: pol({ service: 'ALL' }) });
+  ok(only(x, 3), `l21：VPN 政策的服務寫 ALL → 不過關（${why(x, 3)}）`);
+  x = await tried('l119', [], { solve: true, tweak: (s) => { s.devices.fg.policies.push({ name: 'x', srcIf: 'wan1', dstIf: 'internal', src: 'any', dst: 'any', service: 'ALL', action: 'accept', nat: false, src6: 'all', dst6: 'all' }); } });
+  ok(only(x, 4), `l119：另外開 wan1 → internal 的 IPv6 → 不過關（${why(x, 4)}）`);
+  x = await tried('l53', [['rt', 'conf t', 'no ipv6 access-list GUEST6', 'ipv6 access-list GUEST6', 'deny tcp any any eq 22', 'deny ipv6 any 2001:db8:20::/64', 'permit ipv6 any any', 'exit', 'interface Gi0/0/0', 'ipv6 traffic-filter GUEST6 in', 'end']]);
+  ok(only(x, 5), `l53：只擋 SSH 和員工網段、其他全開 → 不過關（${why(x, 5)}）`);
+  x = await tried('l53', [], { solve: true });
+  ok(all(x) && !transact(x.s, 'guest', { proto: 'icmp', dst: parseIp('10.10.0.10') }).ok && transact(x.s, 'guest', { proto: 'tcp', dst: parseIp('10.10.0.10'), dport: 80 }).ok, 'l53：IPv4 的 ACL 也只放行網站');
+  x = await tried('l34', [], { solve: true, tweak: (s) => { s.devices.rt.ifaces[1].ip6 = '2001:db8:c::1/64'; } });
+  ok(only(x, 4), `l34：B 網段用了別的前綴 → 不過關（${why(x, 4)}）`);
+  x = await tried('l227', [['b3', 'config-transaction', 'interface GigabitEthernet0/0/1', 'description LAN', 'commit', 'end', 'show sdwan control connections']], { solve: true, tweak: (s) => { s.devices.mgr.sdwc.edges.find((e) => e.state && e.serial === s.devices.mgr.sdwc.edges[2].serial).state = 'staging'; } });
+  ok(x.res[1].pass && !x.res[2].pass && !x.res[3].pass && /Commit complete\./.test(x.out) && /^vsmart/m.test(x.out), 'l227：staging → 控制連線起得來、沒有 BFD；config-transaction / commit 可以用');
+}
+console.log('\n逐關檢查 E：交換、備援、NAT 與故障排除');
+{
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const { runningConfig } = await import('../src/engine/ios.js');
+  const { noMacWhy } = await import('../src/ui/term-path.js');
+  const { counters } = await import('../src/engine/wire.js');
+  const { applyJunos, commitCheck } = await import('../src/engine/junos.js');
+  const why = (x, k) => (x.res[k].pass ? '過關了' : x.res[k].reason), all = (x) => x.res.every((r) => r.pass);
+  const only = (x, k) => !x.res[k].pass && x.res.every((r, n) => n === k || r.pass); // 只有這一個目標沒過
+  const cfg = (x, id) => runningConfig(x.s, x.s.devices[id]).join('\n');
+  const conf = (id, ...l) => [id, 'configure terminal', ...l, 'end'];
+  let x;
+
+  // e1：GLBP 的 weighted 照權重比例輪流
+  const wt = (a, b) => tried('l218', [conf('r1', 'interface Gi0/0/1', `glbp 1 weighting ${a}`), conf('r2', 'interface Gi0/0/1', `glbp 1 weighting ${b}`)], { solve: true });
+  const good = [], bad = [];
+  for (const [a, b] of [[75, 25], [120, 40], [3, 1], [240, 80]]) good.push((await wt(a, b)).res[0].pass);
+  for (const [a, b] of [[100, 100], [60, 100], [50, 150]]) bad.push((await wt(a, b)).res[0].pass);
+  ok(good.every(Boolean) && !bad.some(Boolean), 'l218：75/25、120/40、3/1、240/80 都是三比一 → 過關；100/100、60/100、50/150 → 不過關');
+
+  // e2：Root Guard 看每個 VLAN 的優先權
+  const guard = ['f1', 'f2'].map((d) => conf(d, 'interface Gi0/10', 'spanning-tree guard root'));
+  x = await tried('l67', [conf('core', 'spanning-tree vlan 1 priority 4096'), conf('lab', 'spanning-tree vlan 1 priority 32768'), ...guard]);
+  ok(all(x), 'l67：只對 VLAN 1 設優先權，加上 Root Guard → 過關');
+  x = await tried('l67', [conf('core', 'spanning-tree vlan 1 priority 8192'), ...guard, ['f1', 'show logging']]);
+  ok(!x.res[3].pass && x.s.devices.f1.rt.err['Gi0/10'] === 'root' && /ROOTGUARD_BLOCK: Root guard blocking port GigabitEthernet0\/10 on VLAN0001\./.test(x.out), 'l67：實驗室的優先權（4096）還是比較小 → Root Guard 把它擋在外面');
+  x = await tried('l67', []);
+  ok(x.res[1].pass && !x.res[2].pass && /實驗室|Lab/.test(why(x, 2)) && /1 樓連伺服器特別慢/.test(LEVELS.find((l) => l.id === 'l67').brief), 'l67：一開始繞經實驗室的是 1 樓，題目也這樣寫');
+
+  // e3：excluded-address 對預先設好的位址池也有用
+  x = await tried('l36', [conf('rt', 'ip dhcp excluded-address 192.168.1.1 192.168.1.99')]);
+  ok(x.res[0].pass && x.res[5].pass && x.s.devices.rt.ifaces[1].dhcp.start === '192.168.1.100' && x.s.devices.rt.ifaces[1].dhcp.end === '192.168.1.200' && /^ip dhcp excluded-address 192\.168\.1\.1 192\.168\.1\.99$/m.test(cfg(x, 'rt')), 'l36：ip dhcp excluded-address 192.168.1.1 192.168.1.99 → 位址池從 .100 開始，衝突消失');
+  x = await tried('l36', [conf('rt', 'no ip dhcp excluded-address 192.168.1.201 192.168.1.254')]);
+  ok(x.s.devices.rt.ifaces[1].dhcp.end === '192.168.1.254' && x.s.devices.rt.ifaces[1].dhcp.start === '192.168.1.10', 'no ip dhcp excluded-address：拿掉一段，位址池跟著變大');
+  x = await tried('l36', [], { solve: true, tweak: (s) => { const d = s.devices.rt.ifaces[1].dhcp; d.start = '192.168.1.10'; Object.assign(s.devices['pc-1'].ifaces[0], { mode: 'static', ip: '192.168.1.77', mask: '255.255.255.0', gateway: '192.168.1.1' }); } });
+  ok(!x.res[5].pass, `l36：位址池還是從 .10 開始 → 不過關（${why(x, 5)}）`);
+
+  // e4：故障演練四台都測；第二組 HSRP 不會默默蓋掉第一組
+  x = await tried('l96', [], { tweak: (s) => { for (const n of [3, 4]) s.devices['pc' + n].ifaces[0].gateway = '10.10.0.3'; } });
+  ok(x.res[0].pass && !x.res[2].pass, `l96：一半的電腦直接指 R2 的實體位址 → 不過關（${why(x, 2)}）`);
+  x = await tried('l96', [conf('r2', 'interface Gi0/0/1', 'standby 2 ip 10.10.0.254')]);
+  ok(/已經有 standby 1/.test(x.out) && / standby 1 ip 10\.10\.0\.1/.test(cfg(x, 'r2')) && !/standby 2/.test(cfg(x, 'r2')), 'standby 2 ip：說明一個介面只能有一組，原本的 standby 1 還在');
+
+  // e5、e15：同一組備援；位址擁有者
+  const gwVip = (s) => { for (const id of ['pc-1', 'pc-2']) s.devices[id].ifaces[0].gateway = '10.0.10.1'; };
+  x = await tried('l25', [conf('gw-a', 'interface Gi0/0/1', 'vrrp 1 ip 10.0.10.1', 'vrrp 1 priority 110'), conf('gw-b', 'interface Gi0/0/1', 'vrrp 2 ip 10.0.10.1')], { tweak: gwVip });
+  ok(!x.res[4].pass && /群組號碼卻不一樣/.test(why(x, 4)), `l25：vrrp 1 和 vrrp 2 → 不過關（${why(x, 4)}）`);
+  x = await tried('l25', [conf('gw-a', 'interface Gi0/0/1', 'vrrp 1 ip 10.0.10.1', 'vrrp 1 priority 110'), conf('gw-b', 'interface Gi0/0/1', 'vrrp 1 ip 10.0.10.1')], { tweak: gwVip });
+  ok(all(x), 'l25：用 CLI 設同一組 → 過關');
+  x = await tried('l25', [conf('gw-a', 'interface Gi0/0/1', 'vrrp 1 ip 10.0.10.2'), conf('gw-b', 'interface Gi0/0/1', 'vrrp 1 ip 10.0.10.2', 'vrrp 1 priority 200'), ['gw-a', 'show vrrp brief']]);
+  { const a = x.s.devices['gw-a'].ifaces[1].rt.vrrp, b = x.s.devices['gw-b'].ifaces[1].rt.vrrp; ok(a.state === 'master' && a.prio === 255 && b.state === 'backup' && /1 +255 +\d+ +Y +Y +Master/.test(x.out), 'VRRP：虛擬 IP 是自己的實體位址 → 優先權 255、一定是 Master'); }
+
+  // e6：換一個埠插也擋得住；密碼要一致
+  const noPw = ['core', 'acc1', 'acc2'].map((d) => conf(d, 'no vtp password'));
+  x = await tried('l122', [...noPw, conf('acc2', 'interface Gi0/10', 'shutdown')], { solve: true });
+  ok(only(x, 4) && /ACC2 的 Gi0\/8/.test(why(x, 4)), `l122：只關掉 SW-LAB 那個埠、沒有密碼 → 不過關（${why(x, 4)}）`);
+  x = await tried('l122', [conf('acc2', 'vtp password OTHER')], { solve: true });
+  ok(!x.res[4].pass && /密碼不一樣/.test(why(x, 4)), `l122：ACC2 的密碼不同 → 不過關（${why(x, 4)}）`);
+  x = await tried('l122', ['core', 'acc1', 'acc2'].map((d) => conf(d, 'no vtp password', 'vtp mode transparent')), { solve: true });
+  ok(all(x), 'l122：大樓的交換器全部改成 transparent → 過關');
+
+  // e7
+  x = await tried('l26', [conf('core', 'interface vlan 10', 'no ip helper-address 10.0.99.10', 'exit', 'interface vlan 20', 'no ip helper-address 10.0.99.10', 'exit', 'ip dhcp pool A', 'network 10.0.10.0 /24', 'exit', 'ip dhcp pool B', 'network 10.0.20.0 /24')], { solve: true });
+  advance(x.s, 90000); settle(x.s); x.res = evaluate(x.s, x.lv.objectives);
+  ok(!x.res[0].pass && /Core 發的/.test(why(x, 0)), `l26：Core 自己發位址 → 不過關（${why(x, 0)}）`);
+  x = await tried('l26', [], { solve: true, tweak: (s) => { for (const c of s.devices.dhcp.dhcpScopes) { c.start = c.start.replace('.100', '.2'); c.end = c.end.replace('.199', '.50'); } } });
+  ok(!x.res[0].pass && /發放範圍/.test(why(x, 0)), `l26：範圍設成 .2 – .50 → 不過關（${why(x, 0)}）`);
+  x = await tried('l27', ['r-tpe', 'r-khh'].map((d) => conf(d, 'interface Gi0/0/1', 'ip ospf cost 2')), { solve: true });
+  ok(!x.res[3].pass && /兩條一樣好/.test(why(x, 3)), `l27：微波的 Cost 設 2 → 不過關（${why(x, 3)}）`);
+  x = await tried('l28', [conf('rt', 'ip dhcp excluded-address 172.20.8.1 172.20.8.100')], { solve: true });
+  ok(only(x, 5), `l28：研發部的位址池只剩 26 個 → 不過關（${why(x, 5)}）`);
+  // e14：network <網段> /<長度>
+  x = await tried('l28', [conf('rt', 'interface Gi0/0/1', 'ip address 172.20.8.129 255.255.255.192', 'no shutdown', 'exit', 'ip dhcp pool S', 'network 172.20.8.128 /26'), conf('rt', 'ip dhcp pool T', 'network 172.20.8.128 /33')]);
+  ok(/ip dhcp pool S\n network 172\.20\.8\.128 255\.255\.255\.192/.test(cfg(x, 'rt')) && /用法：network/.test(x.out), 'DHCP 位址池：network 172.20.8.128 /26 收得進去，/33 說明用法');
+
+  // e8
+  x = await tried('l37', [conf('sw1', 'interface Gi0/2', 'switchport access vlan 10'), conf('sw2', 'interface Gi0/1', 'no shutdown', 'interface Gi0/9', 'switchport trunk native vlan 1')]);
+  ok(only(x, 3) && /VLAN 20/.test(why(x, 3)), `l37：把一樓研發搬進 VLAN 10 → 不過關（${why(x, 3)}）`);
+  x = await tried('l37', ['sw1', 'sw2'].map((d) => conf(d, 'interface Gi0/9', 'switchport trunk native vlan 99')), { solve: true });
+  ok(!x.res[2].pass && /應該是 1/.test(why(x, 2)), `l37：兩端的 Native VLAN 都是 99 → 不過關（${why(x, 2)}）`);
+
+  // e9
+  x = await tried('l66', [...['hq', 'br1'].map((d) => conf(d, 'interface Gi0/0/0', 'no ip ospf message-digest-key 1')), ['hq', 'show ip ospf interface Gi0/0/0', 'show ip ospf interface Gi0/0/2']], { solve: true });
+  ok(only(x, 3) && /沒有金鑰/.test(why(x, 3)) && /No key configured, using default key id 0/.test(x.out) && /Cryptographic authentication enabled\n +Youngest key id is 1/.test(x.out), `l66：兩端都沒有金鑰 → 鄰居起得來，但不過關（${why(x, 3)}）；show ip ospf interface 看得到驗證`);
+  x = await tried('l66', [conf('br2', 'interface Gi0/0/0', 'no ip ospf authentication'), conf('hq', 'interface Gi0/0/2', 'no ip ospf authentication')], { solve: true });
+  ok(only(x, 3), `l66：HQ 和 BR-2 之間把驗證拿掉 → 不過關（${why(x, 3)}）`);
+
+  // e10
+  x = await tried('l71', [], { tweak: (s) => { delete s.down.old; for (const r of s.devices.dns.dnsZone.records) r.ttl = 300; } });
+  ok(only(x, 4) && /10\.0\.2\.10/.test(why(x, 4)), `l71：把舊主機開回來、快取沒清 → 不過關（${why(x, 4)}）`);
+
+  // e11：UDLD
+  const udld = ['dsa', 'dsb'].map((d) => conf(d, 'udld aggressive'));
+  x = await tried('l166', [...udld, ['dsb', 'show logging']]);
+  ok(all(x) && /%UDLD-4-UDLD_PORT_DISABLED: UDLD disabled interface Gi0\/11, unidirectional link detected/.test(x.out) && /udld error detected on Gi0\/11/.test(x.out) && !/PSECURE/.test(x.out), 'l166：UDLD 關埠的記錄是 UDLD_PORT_DISABLED，不是 Port Security');
+  x = await tried('l166', []);
+  { const a = counters(x.s, 'dsb', 'Gi0/11').ip, b = counters(x.s, 'dsa', 'Gi0/11').ip; advance(x.s, 60); ok(counters(x.s, 'dsb', 'Gi0/11').ip === a && counters(x.s, 'dsa', 'Gi0/11').ip > b, 'l166：收不到光的那一端，packets input 停著不動；對面的照樣增加'); }
+  x = await tried('l166', udld, { tweak: (s) => { delete s.cables.find((c) => c.uni).uni; } });
+  ok(all(x), 'l166：先把光纖換好再開 UDLD → 也過關');
+
+  // e12
+  x = await tried('l23', [conf('sw-c', 'spanning-tree vlan 1-4094 root primary')]);
+  ok(/spanning-tree vlan 1-4094 priority 24576/.test(cfg(x, 'sw-c')), 'STP 還沒開時下 root primary → 優先權 24576（不是 Infinity）');
+
+  // e13
+  { const { s } = solved('l38'), d = s.devices['br-pc']; ok(/要先交給閘道 10\.2\.0\.1，/.test(noMacWhy(d, parseIp('10.1.0.10'), false)) && /同一個網段/.test(noMacWhy(d, parseIp('10.2.0.77'), false)), 'traceroute 的 !H：目的地在別的網段時，說的是問不到閘道的 MAC'); }
+
+  // e14：其他常見的寫法
+  x = await tried('l85', [['sw', 'show interfaces counters']], { tweak: (s) => { settle(s); advance(s, 60); } });
+  { const m = x.out.match(/^Gi0\/3 +(\d+) +(\d+) +(\d+) +(\d+)$/m), n = x.out.match(/^Gi0\/1 +(\d+) +(\d+) +(\d+) +(\d+)$/m); ok(/InOctets +InUcastPkts +InMcastPkts +InBcastPkts/.test(x.out) && +m[4] > 1000 * (1 + +n[4]), 'show interfaces counters：Gi0/3 收到的廣播多了好幾個數量級'); }
+  x = await tried('l68', [conf('br', 'no ip nat inside source list NAT interface Gi0/0/0 overload', 'route-map NONAT permit 10', 'match ip address NAT', 'exit', 'ip nat inside source route-map NONAT interface Gi0/0/0 overload')], { solve: true });
+  ok(all(x) && /^ip nat inside source route-map NONAT interface GigabitEthernet0\/0\/0 overload$/m.test(cfg(x, 'br')), 'l68：NAT 例外用 route-map 寫 → 過關');
+  x = await tried('l68', [conf('br', 'no ip nat inside source route-map NONAT interface Gi0/0/0 overload')], { solve: true, tweak: (s) => { const i = s.devices.br.ifaces[0]; i.natMap = 'NONAT'; i.natAcl = ''; } });
+  ok(!x.res[3].pass && !/route-map NONAT/.test(cfg(x, 'br')), 'no ip nat inside source route-map：規則拿掉，分公司就上不了網');
+  { const { s } = solved('l161'), ex = s.devices.ex; const l = ex.junos.active.filter((c) => !/ge-0\/0\/0 unit 0 family ethernet-switching vlan members/.test(c)).concat('set interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members all');
+    const e = commitCheck(ex, l); ex.junos.active = l; applyJunos(ex); settle(s);
+    ok(!e.length && evaluate(s, LEVELS.find((v) => v.id === 'l161').objectives).every((r) => r.pass), 'l161：trunk 用 vlan members all → commit 得過，也過關'); }
+  const trk = (c) => [conf('gw-a', 'track 1 ip route 0.0.0.0 0.0.0.0 reachability', 'exit', 'interface Gi0/0/1', c), conf('gw-b', 'interface Gi0/0/1', 'standby 1 preempt'), ['gw-a', 'show track 1']];
+  x = await tried('l64', trk('standby 1 track 1 shutdown'));
+  ok(all(x) && /IP route 0\.0\.0\.0 0\.0\.0\.0 reachability\n +Reachability is Up/.test(x.out) && /^track 1 ip route 0\.0\.0\.0 0\.0\.0\.0 reachability$/m.test(cfg(x, 'gw-a')) && /^ standby 1 track 1 shutdown$/m.test(cfg(x, 'gw-a')), 'l64：track … ip route … reachability 加 standby … track … shutdown → 過關');
+  { const c = x.s.cables.find((k) => [k.a, k.b].some((e) => e.dev === 'gw-a' && e.port === 'Gi0/0/0')); x.s.cut = { [c.id]: true }; settle(x.s); const v = x.s.devices['gw-a'].ifaces[1].rt.vrrp; ok(v.state === 'init' && /track 1/.test(v.why), 'track shutdown：路由不見了，GW-A 那一組停在 Init'); }
+  x = await tried('l64', trk('standby 1 track 1 decrement 20'));
+  ok(all(x), 'l64：track … ip route … 加 decrement 20 → 也過關');
+
+  // e15
+  x = await tried('l139', [conf('sw2', 'no spanning-tree portfast bpduguard default', 'interface Gi0/1', 'spanning-tree bpduguard enable')], { solve: true });
+  ok(only(x, 3) && /Gi0\/2、/.test(why(x, 3)), `l139：只有 Gi0/1 有 BPDU Guard → 不過關（${why(x, 3)}）`);
+  x = await tried('l85', [conf('sw', 'interface range gi0/1 - 4', 'storm-control broadcast level 0'), conf('sw', 'interface gi0/1', 'storm-control broadcast level bps 10m')]);
+  ok(!x.res[2].pass && /0%/.test(why(x, 2)) && /只收百分比/.test(x.out), `l85：上限 0% → 不過關（${why(x, 2)}）；bps 的寫法說明只收百分比`);
+  x = await tried('l24', [['sw-c', 'show spanning-tree', 'show interfaces trunk']], { solve: true });
+  ok(/^Po1 +Desg +FWD/m.test(x.out) && /^Po1 +on +802\.1q/m.test(x.out) && !/^Gi0\/(9|10)\b/m.test(x.out), 'l24：綁成 EtherChannel 之後，show spanning-tree 與 show interfaces trunk 只列 Po1');
+  { const { haStatusLines } = await import('../src/engine/ha.js'); ok(['l219'].every((id) => { const { s } = solved(id); return haStatusLines(s, s.devices.fga).includes('Mode: HA A-A'); }), 'l219：get system ha status 寫的是 HA A-A'); }
 }
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

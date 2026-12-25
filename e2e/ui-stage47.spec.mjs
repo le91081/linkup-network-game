@@ -26,7 +26,7 @@ test('6-26：連線表滿了、專線被反射放大灌滿；業者入口送 Flo
   await boot(page);
   await open(page, 'l216');
   await expect(page.locator('#topbar')).toContainText('6-26');
-  expect(await runAll(page)).toEqual([false, false, false, true]);
+  expect(await runAll(page)).toEqual([false, false, false, true, true]);
   await pick(page, 'fw', 'CLI');
   await typeCmd(page, 'diagnose sys session stat');
   await expect(out(page)).toContainText('session_count=700000');
@@ -49,12 +49,12 @@ test('6-26：連線表滿了、專線被反射放大灌滿；業者入口送 Flo
   await expect(rule).not.toContainText('業者不接受');
   await expect(page.locator('#panel')).toContainText('在業者這裡就處理掉了');
   expect(await scan(page, '#panel', '業者的 DDoS 防護入口（Flowspec、清洗中心、攻擊清單）')).toEqual([]);
-  expect(await runAll(page)).toEqual([false, false, false, true]);
+  expect(await runAll(page)).toEqual([false, false, false, true, true]);
   // FortiGate：wan1 的 DoS 政策把 SYN flood 擋在進來的介面
   await pick(page, 'fw', 'CLI');
   await typeCmd(page, 'config firewall DoS-policy', 'edit 1', 'set interface "wan1"', 'config anomaly', 'edit "tcp_syn_flood"', 'set status enable', 'set action block', 'set threshold 2000', 'next', 'end', 'next', 'end', 'diagnose sys session stat');
   await expect(out(page)).toContainText('session_count=0');
-  expect(await runAll(page)).toEqual([true, true, true, true]);
+  expect(await runAll(page)).toEqual([true, true, true, true, true]);
 });
 
 test('6-26：另一條路 —— 打開清洗中心，兩種攻擊都在業者那裡濾掉', async ({ page }) => {
@@ -65,5 +65,5 @@ test('6-26：另一條路 —— 打開清洗中心，兩種攻擊都在業者�
   await sc.getByText('啟用清洗').click();
   await expect(sc).toContainText('清洗中');
   await expect(page.locator('#panel')).toContainText('清洗中心濾掉了');
-  expect(await runAll(page)).toEqual([true, true, true, true]);
+  expect(await runAll(page)).toEqual([true, true, true, true, true]);
 });

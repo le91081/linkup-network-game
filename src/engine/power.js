@@ -6,7 +6,7 @@
 // 兩個 PSU 都接在同一路，看起來有備援，那一路一跳照樣全黑
 //
 // UPS：d.ups = { feed: 'A', ext: 外接電池組的數量 } 這台 UPS 供應 A 路（沒有 UPS 的那一路就是直接接市電）
-// state.utility === false 代表市電中斷（state.utilityAt 是開始的時間）：有 UPS 的那一路靠電池撐，沒有 UPS 的那一路馬上斷電
+// state.utility === false 代表市電中斷（state.utilityAt 是開始的時間；停電演練用 state.utilityEl 直接指定已經停了多久）：有 UPS 的那一路靠電池撐，沒有 UPS 的那一路馬上斷電
 // 電池撐多久：電池的能量 (Wh) × 0.9（換流器的效率）÷ 這一路的負載 (W)。負載是接在這一路的每個電源供應器分到的耗電：
 // 兩個 PSU 都有電時各分一半，另一路斷了就全部壓在這一路。負載超過 UPS 的額定瓦數就過載，直接停止輸出
 //
@@ -58,11 +58,11 @@ export const PDU_AMPS = [16, 32, 63];
 /** 三相 PDU 的額定功率（W）：√3 × 線電壓 × 電流 */
 export const pduWatts = (amps) => Math.round(1.732 * PDU_VOLTS * (+amps || 0));
 export const pduKey = (rackId, f) => rackId + ':' + f;
-// 三相 PDU 的插座：1 – 8 接 L1、9 – 16 接 L2、17 – 24 接 L3（每一相對中性線 230 V）。電源供應器指定插在第幾個插座（psu.outlet）時，
+// 三相 PDU 的插座：1 – 8 接 L1、9 – 16 接 L2、17 – 24 接 L3（415 V 的三相電，每一相對中性線是 415 ÷ √3 = 240 V）。電源供應器指定插在第幾個插座（psu.outlet）時，
 // 每一相各自算電流：任何一相超過每相的額定，斷路器一樣跳（總負載可能還不到一半）。沒有指定插座的，當成平均分在三相上
 export const OUTLETS = 24;
 export const PHASES = ['L1', 'L2', 'L3'];
-export const PHASE_V = 230;
+export const PHASE_V = 240;
 export const phaseOf = (n) => PHASES[Math.min(2, Math.floor((Math.max(1, +n) - 1) / (OUTLETS / 3)))];
 const amp = (w) => Math.round((w / PHASE_V) * 10) / 10;
 const kw = (w) => (Math.round(w / 100) / 10).toFixed(1);
@@ -84,7 +84,7 @@ export const upsWh = (spec, u) => spec.wh * (1 + (+u.ext || 0));
  */
 export function powerStatus(state, CATALOG, opt = {}) {
   const feeds = state.feeds || {}, out = {};
-  const util = state.utility !== false, el = util ? 0 : Math.max(0, (state.clock || 0) - (state.utilityAt ?? state.clock ?? 0));
+  const util = state.utility !== false, el = util ? 0 : state.utilityEl ?? Math.max(0, (state.clock || 0) - (state.utilityAt ?? state.clock ?? 0));
   // 斷掉的那一路就一直是斷的（記下斷掉的原因與當時的負載）；活著的那幾路再重算負載，直到不再有新的一路斷掉
   const dead = {};
   for (const f of FEEDS) if (feeds[f] === false) dead[f] = { up: false, src: 'none', ups: null, load: 0, runtime: null, left: null, why: `${f} 路斷電（PDU 或電箱跳脫）` };
@@ -151,7 +151,8 @@ export function powerStatus(state, CATALOG, opt = {}) {
       if (u && load[f] > spec.watts) o.why = `${u.name} 過載（${Math.round(load[f])} W，額定 ${spec.watts} W）：市電一斷就撐不住`;
       if (util) continue;
       o.left = Math.round((o.runtime - el / 60) * 10) / 10;
-      if (o.left <= 0) { dead[f] = { ...o, up: false, src: 'none', why: `${u.name} 的電池用完了：負載 ${Math.round(load[f])} W 只撐 ${o.runtime} 分鐘` }; changed = true; }
+      // 有沒有用完看沒有四捨五入的時間（畫面上寫「撐 10 分鐘」的，停電滿 10 分鐘的那一刻還在供電）
+      if (el * load[f] >= upsWh(spec, u.ups) * 0.9 * 3600) { dead[f] = { ...o, up: false, src: 'none', why: `${u.name} 的電池用完了：負載 ${Math.round(load[f])} W 只撐 ${o.runtime} 分鐘` }; changed = true; }
     }
     if (!changed) break;
   }

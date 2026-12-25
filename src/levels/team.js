@@ -1,6 +1,7 @@
 // 第十七章補充：ESXi 的第二張上行接到另一台交換器（NIC teaming）— 每台 VM 固定走一張上行，兩邊交換器的 VLAN 要一模一樣
 import { makeDevice as D, makeState, newIface } from '../engine/model.js';
 import { isTrunk, vlanAllowed } from '../engine/sim.js';
+import { parseVlanList } from '../engine/ip.js';
 import { dev, swp, WEB, DB } from './util.js';
 
 const sub = (d, port, vlan, ip) => d.ifaces.push(newIface(`${port}.${vlan}`, `${port}.${vlan}`, { t: 'sub', port, vlan }, { ip, mask: '255.255.255.0' }));
@@ -81,8 +82,8 @@ export const LEVELS71 = [
             if (!isTrunk(d, 'Gi0/11')) return `${d.name} 的 Gi0/11 不是 Trunk`;
             const miss = NEED.filter((v) => !vlanAllowed(pc, v) || !d.sw.vlans.some((x) => x.id === v));
             if (miss.length) return `${d.name} 的 Gi0/11 還沒有帶 VLAN ${miss.join('、')}（Trunk 沒放行，或交換器上根本沒有這個 VLAN）`;
-            const extra = [1, 30].filter((v) => vlanAllowed(pc, v) && v !== +(pc.native || 1));
-            if (String(pc.allowed || 'all') === 'all' || extra.length) return `${d.name} 的 Gi0/11 放行了不需要的 VLAN：只放 10、20、99（switchport trunk allowed vlan 10,20,99）`;
+            const list = parseVlanList(pc.allowed), extra = (list || []).filter((v) => !NEED.includes(v));
+            if (!list || extra.length) return `${d.name} 的 Gi0/11 放行了不需要的 VLAN${!list || extra.length > 6 ? '' : ' ' + extra.join('、')}：只放 10、20、99（switchport trunk allowed vlan 10,20,99）`;
           }
           return true;
         },

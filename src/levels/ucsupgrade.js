@@ -105,7 +105,7 @@ export const LEVELS124 = [
       },
       { type: 'check', label: '升級前，備份伺服器上有 UCS-TPE 的 Full state 備份', test: (s) => backupOk(s, 'full-state', 'Full state') },
       { type: 'check', label: '升級前，備份伺服器上有 UCS-TPE 的 All configuration 備份', test: (s) => backupOk(s, 'config-all', 'All configuration') },
-      { type: 'check', label: 'default 維護政策改成 User Ack（主機韌體套件改了，伺服器不會立刻重新開機）', test: (s) => ucsm(s).maint === 'user-ack' || `default 維護政策是 ${ucsm(s).maint === 'immediate' ? 'Immediate：改了主機韌體套件，伺服器會立刻重新開機' : ucsm(s).maint}` },
+      { type: 'check', label: 'default 維護政策改成 User Ack（主機韌體套件改了，伺服器不會立刻重新開機），主機韌體套件維持原來的版本', test: (s) => ucsm(s).hostFw && ucsm(s).hostFw.ver !== FROM ? `主機韌體套件 ${ucsm(s).hostFw.name} 改成 ${ucsm(s).hostFw.ver} 了：伺服器的韌體這次不升級，改回 ${FROM}` : ucsm(s).maint === 'user-ack' || `default 維護政策是 ${ucsm(s).maint === 'immediate' ? 'Immediate：改了主機韌體套件，伺服器會立刻重新開機' : ucsm(s).maint}` },
       {
         type: 'check', label: `兩台 FI 都升級到 ${TO}（Auto Install 完成）`,
         test(s) {

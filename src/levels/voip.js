@@ -72,7 +72,8 @@ export const LEVELS6 = [
         test(s) {
           for (const id of ['ph-a', 'ph-b']) {
             const d = dev(s, id), v = d.rt && d.rt.voice;
-            if (!v || v.vlan !== 110) return `${d.name} 不在語音 VLAN：${v ? `它在 VLAN ${v.vlan}` : '它沒有學到語音 VLAN（交換器的埠沒有 voice vlan，或電話和交換器之間沒有 CDP / LLDP-MED）'}`;
+            // 埠直接放在 access VLAN 110 的電話也在語音 VLAN 裡：它不必學，看拿到的位址就知道
+            if ((!v || v.vlan !== 110) && !inNet(d.ifaces[0].rt.ip, '10.10.110.0/24')) return `${d.name} 不在語音 VLAN：${v ? `它在 VLAN ${v.vlan}` : '它沒有學到語音 VLAN（交換器的埠沒有 voice vlan，或電話和交換器之間沒有 CDP / LLDP-MED）'}`;
             if (!inNet(d.ifaces[0].rt.ip, '10.10.110.0/24')) return `${d.name} 的位址不是語音網段 10.10.110.0/24 的`;
           }
           const ip = dev(s, 'pc-a').ifaces[0].rt.ip;

@@ -2,6 +2,8 @@
 import { makeDevice as D, makeState, setLine } from '../engine/model.js';
 import { fortiSession } from '../engine/fortios.js';
 import { recompute } from '../engine/sim.js';
+import { polIfs } from '../engine/sdwan.js';
+import { dev, stoppedBy } from './util.js';
 
 const allow = (name, srcIf, dstIf, o = {}) => ({ name, srcIf, dstIf, src: 'any', dst: 'any', service: 'ALL', action: 'accept', nat: false, ...o });
 const typeFg = (s, id, lines) => { const F = fortiSession(() => s.devices[id], () => s); for (const l of lines) F.exec(l); };
@@ -48,10 +50,19 @@ export const LEVELS47 = [
     },
     objectives: [
       { type: 'tcp', from: 'pc1', name: 'www.example.com', port: 443, label: '員工照樣上網（https://www.example.com）' },
-      { type: 'tcp', from: 'pc2', ip: PEER, port: 6881, expect: false, label: '工讀生筆電的 BitTorrent 被擋下' },
-      { type: 'tcp', from: 'pc2', ip: RELAY, port: 9001, expect: false, label: '連 Tor 中繼站被擋下' },
+      stoppedBy('工讀生筆電的 BitTorrent 被應用程式控管擋下', { type: 'tcp', from: 'pc2', ip: PEER, port: 6881 }, /應用程式控管/, '應用程式控管（用埠號或位址擋，程式換個埠就繞過了）'),
+      stoppedBy('連 Tor 中繼站被應用程式控管擋下', { type: 'tcp', from: 'pc2', ip: RELAY, port: 9001 }, /應用程式控管/, '應用程式控管（中繼站有幾千台，位址和埠擋不完）'),
       { type: 'tcp', from: 'inet', ip: WAN, port: 8080, label: `客戶照樣連得到訂單系統（${WAN}:8080）` },
       { type: 'tcp', from: 'inet', ip: WAN, port: 8080, attack: 'log4j', expect: false, label: 'Log4Shell 攻擊在進到訂單系統之前就被 IPS 擋下' },
+      {
+        type: 'check', label: '訂單系統的 IPS 感測器封鎖 high 與 critical',
+        test(s) {
+          const d = dev(s, 'fg'), p = d.policies.find((x) => polIfs(x.dstIf).includes('dmz') && x.utm && x.ips), sev = (p && (d.ips || {})[p.ips] || {}).sev || [];
+          if (!p) return '往 dmz 的政策還沒有掛 IPS 感測器';
+          const miss = ['high', 'critical'].filter((x) => !sev.includes(x));
+          return !miss.length || `IPS 感測器「${p.ips}」沒有封鎖 ${miss.join('、')} 的攻擊`;
+        },
+      },
     ],
     hints: [
       'FortiGate →「安全設定檔」分頁：新增應用程式控管清單（例如 corp-app），勾選「點對點下載（P2P）」與「代理 / 匿名網路（Proxy）」。',

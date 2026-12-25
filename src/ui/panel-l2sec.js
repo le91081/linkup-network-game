@@ -62,7 +62,7 @@ export function portGuards(ctx, p, pc) {
     }),
     h('div', { class: 'toggles' },
       toggle(ctx, () => !!pc.protected, (v) => { if (v) pc.protected = true; else delete pc.protected; }, 'Protected port（switchport protected）：和這台的其他 protected 埠彼此不通，只能往上行走')),
-    field('RA Guard（IPv6）', sel(ctx, () => pc.raGuard || '', (v) => { if (v) pc.raGuard = v; else delete pc.raGuard; }, [['', '不檢查'], ...pols.map((n) => [n, `${n}（device-role ${dev.sw.raPolicies[n].role}）`])]),
+    field('RA Guard（IPv6）', sel(ctx, () => String(pc.raGuard || ''), (v) => { if (v) pc.raGuard = v === 'true' ? true : v; else delete pc.raGuard; }, [['', '不檢查'], ...(pc.raGuard === true ? [['true', '預設政策（device-role host）']] : []), ...pols.map((n) => [n, `${n}（device-role ${dev.sw.raPolicies[n].role}）`])]),
       pols.length ? 'device-role host：從這個埠進來的 Router Advertisement 一律丟掉' : '先在「安全」分頁建立 RA Guard 政策'));
 }
 

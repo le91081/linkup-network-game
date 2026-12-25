@@ -3,7 +3,7 @@ import { makeDevice as D, makeState, setLine } from '../engine/model.js';
 import { iosSession } from '../engine/ios.js';
 import { recompute, dualStack } from '../engine/sim.js';
 import { fmtIp6 } from '../engine/ip6.js';
-import { dev } from './util.js';
+import { dev, saBad } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
 function fresh(s) {
@@ -131,11 +131,15 @@ export const LEVELS23 = [
       {
         type: 'check', label: 'OSPFv3 在 Tunnel0 上是 FULL，而且兩地之間還是加密的（IPsec SA 還在）',
         test(s) {
-          if (!(dev(s, 'hq').rt.nbrs6 || []).some((n) => n.dev === 'br' && n.state === 'full')) return 'HQ-RT 和 BR-RT 沒有 OSPFv3 的 FULL 鄰居';
+          const nb = (dev(s, 'hq').rt.nbrs6 || []).filter((n) => n.dev === 'br' && n.state === 'full');
+          if (!nb.length) return 'HQ-RT 和 BR-RT 沒有 OSPFv3 的 FULL 鄰居';
+          const other = nb.find((n) => n.iface !== 'Tu0');
+          if (other) return `OSPFv3 的鄰居建在 ${dev(s, 'hq').ifaces.find((i) => i.id === other.iface).label} 上：IPv6 要走原本那條加密的 Tunnel0`;
           for (const id of ['hq', 'br']) {
             const t = dev(s, id).ifaces.find((i) => i.id === 'Tu0');
             if (!t || !t.tun.prot) return `${dev(s, id).name} 的 Tunnel0 沒有 tunnel protection：兩地之間的流量要加密`;
-            if (!dev(s, id).rt.tunnels.some((x) => x.tif === 'Tu0' && x.up)) return `${dev(s, id).name} 的 Tunnel0 沒有建立 IPsec SA`;
+            const bad = saBad(dev(s, id), dev(s, id).rt.tunnels.find((x) => x.tif === 'Tu0'), { p1: 'AES256 / SHA256 / DH 14', p2: 'AES256 / SHA256' });
+            if (bad) return bad;
           }
           return true;
         },

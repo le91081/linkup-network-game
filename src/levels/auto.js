@@ -6,6 +6,8 @@ import { runPlaybook } from '../engine/automation.js';
 import { inventory, issues, newTemplate, tplCommit, tplDeploy } from '../engine/dnac.js';
 import { recompute } from '../engine/sim.js';
 import { newRepo, cfgText, runBackup, git, repoInSync } from '../engine/git.js';
+import { parseIp } from '../engine/ip.js';
+import { vtyAllows, vtyLimited } from '../engine/policy.js';
 import { dev, levelDefaults } from './util.js';
 
 export const CHAPTERS9 = [
@@ -282,7 +284,7 @@ export const LEVELS11 = [
         type: 'check', label: '用 API 建立 Loopback100（10.255.0.1/32，說明 Router-ID）',
         test(s) {
           const lo = dev(s, 'rt').ifaces.find((x) => x.bind.t === 'loop' && x.bind.n === 100);
-          const used = apiLog(s, 'auto', 'rt').some((x) => x.method === 'POST' && x.status === 201);
+          const used = apiLog(s, 'auto', 'rt').some((x) => x.status === 201 && (x.ifaces || []).includes('Loopback100'));
           if (!lo) return '還沒有 Loopback100';
           if (!used) return 'Loopback100 要用 API 的 POST 建立（回應 201 Created）';
           if (lo.ip !== '10.255.0.1' || !['255.255.255.255', '32', '/32'].includes(String(lo.mask))) return `Loopback100 的位址是 ${lo.ip || '（沒有）'} ${lo.mask || ''}，要是 10.255.0.1 255.255.255.255`;
@@ -290,6 +292,7 @@ export const LEVELS11 = [
         },
       },
       { type: 'ping', from: 'auto', ip: '10.255.0.1', label: '自動化工作站 ping 得到 10.255.0.1' },
+      { type: 'ping', from: 'pc1', ip: '8.8.8.8', label: '業務 PC 照樣上得了網（改說明不能動到 Gi0/0/0 的位址）' },
     ],
     hints: [
       `RESTCONF 要 HTTPS 與本機帳號：在 R1 的 CLI 輸入 configure terminal → ip http secure-server → ip http authentication local → restconf；再 no ip http server 把未加密的 HTTP 關掉。`,
@@ -386,9 +389,12 @@ export const LEVELS11 = [
           const runs = ansibleRuns(s);
           if (!runs.length) return '還沒有執行過 ansible-playbook（--check 不算）';
           const ids = SWITCHES.map((x) => x[0]);
-          if (runs.some((r) => { const c = cleanOn(r, ids); return !c.miss.length && !c.bad.length; })) return true;
-          const c = cleanOn(runs[runs.length - 1], ids);
           const nm = (id) => SWITCHES.find((x) => x[0] === id)[1];
+          if (runs.some((r) => { const c = cleanOn(r, ids); return !c.miss.length && !c.bad.length; })) {
+            const never = ids.filter((id) => !runs.some((r) => (cleanOn(r, [id]).byDev[id] || {}).changed));
+            return !never.length || `playbook 從來沒有改過 ${never.map(nm).join('、')}（每次都是 changed=0）：設定不是 Ansible 做的。把手動加的拿掉，讓 playbook 去設定`;
+          }
+          const c = cleanOn(runs[runs.length - 1], ids);
           return c.bad.length ? `最近一次執行，${c.bad.map(nm).join('、')} 失敗了（看 PLAY RECAP 的 failed / unreachable）` : `最近一次執行沒有成功登入 ${c.miss.map(nm).join('、')}`;
         },
       },
@@ -577,7 +583,7 @@ export const LEVELS11 = [
           if (!i) return 'R1 還沒有 Loopback100';
           if (i.ip !== '10.255.255.1' || i.mask !== '255.255.255.255') return `Loopback100 的位址是 ${i.ip || '（沒有）'} ${i.mask || ''}，要 10.255.255.1 255.255.255.255`;
           if ((i.desc || '') !== 'MGMT') return 'Loopback100 的說明不是 MGMT';
-          return apiLog(s, 'auto', 'rt').some((x) => x.method === 'NETCONF' && x.path === 'edit-config' && x.status === 200) || 'Loopback100 是在命令列建立的：這一關要用 NETCONF 的 <edit-config> 從自動化工作站建立';
+          return apiLog(s, 'auto', 'rt').some((x) => x.method === 'NETCONF' && x.path === 'edit-config' && x.status === 200 && (x.ifaces || []).includes('Loopback100')) || 'Loopback100 是在命令列建立的：這一關要用 NETCONF 的 <edit-config> 從自動化工作站建立';
         },
       },
     ],
@@ -672,9 +678,13 @@ export const LEVELS11 = [
       {
         type: 'check', label: 'SW-C 的 vty 仍然有 access-class（只開放管理網段與控制器）',
         test(s) {
-          const m = dev(s, 'swc').mgmt, a = String(m.allow || '').trim();
-          if (!a) return 'SW-C 的 vty 沒有 access-class 了：管理存取限制要保留，改成也允許控制器的網段就好';
-          return !/(^|[,\s])(any|0\.0\.0\.0\/0)\b/.test(a) || 'SW-C 的 access-class 允許了所有來源 (any)';
+          const C = dev(s, 'swc'), m = C.mgmt, a = String(m.allow || '').trim() || 'access-class ' + m.aclName;
+          if (!vtyLimited(C)) return 'SW-C 的 vty 沒有 access-class 了：管理存取限制要保留，改成也允許控制器的網段就好';
+          const ok = (ip) => vtyAllows(C, parseIp(ip));
+          const open = ['10.1.10.50', '10.1.97.10', '10.1.100.10', '172.16.0.10', '8.8.8.8'].find(ok);
+          if (open) return `SW-C 的 access-class 開得太大，連 ${open} 都可以登入（現在允許 ${a}）：只要管理網段 10.1.99.0/24 和控制器那一段`;
+          if (!ok('10.1.99.50')) return 'SW-C 的 access-class 不允許管理網段 10.1.99.0/24 了';
+          return ok(TPL_DNAC) || `SW-C 的 access-class 不允許控制器 ${TPL_DNAC}：下次部署又會失敗`;
         },
       },
       {
@@ -696,7 +706,7 @@ export const LEVELS11 = [
     hints: [
       '選取 Catalyst Center →「Catalyst Center」分頁。範本已提交的版本是 v1，編輯框裡是同事改到一半、還沒提交的草稿（多了 logging host）。部署永遠送出最新提交的版本。',
       '每台設備填好 $hostname 與 $location，把草稿「提交」成 v2，再按「部署到選取的設備」。',
-      '三台都在「ntp sever」那一行 FAILURE？那是草稿裡的錯字。改成 ntp server、再提交一次 (v3)，重新部署。',
+      'SW-A、SW-B 在「ntp sever」那一行 FAILURE？那是草稿裡的錯字。改成 ntp server、再提交一次 (v3)，重新部署。',
       'SW-C 的 SSH 被拒絕：它的 vty 用 access-class MGMT 只允許 10.1.99.0/24，控制器在 10.1.98.0/24。到 SW-C 的 CLI：configure terminal → ip access-list standard MGMT → permit 10.1.98.0 0.0.0.255。',
     ],
     solve(s) {

@@ -14,7 +14,7 @@ import { lookupRoute, ipv4llAddr } from '../engine/sim.js';
 import { redirectRows, redirectRoute, clearRedirects } from '../engine/redirect.js';
 import { pmtu4Rows, clearPmtu4 } from '../engine/pmtu4.js';
 import { cacheRows, cacheFlush, ptrName } from '../engine/dns.js';
-import { deviceTime, hostZone } from '../engine/ops.js';
+import { deviceTime, hostZone, hostOnline, hostSkew, parseHostTime, setHostTime } from '../engine/ops.js';
 import { dateCmd, strftime } from './term-date.js';
 import { SEQ_MAX, seqCmd } from './term-text.js';
 import { dircolorsRun } from './term-dircolors.js';
@@ -77,7 +77,7 @@ import { NFS_HELP, isNfsLine, nfsCmd } from './term-nfs.js';
 import { KERN_HELP, isKernLine, kernCmd } from './term-kern.js';
 import { DNSX_HELP, DNSX_SERVER_HELP, isDnsxLine, dnsxCmd } from './term-dns.js';
 import { IW_HELP, iwCmd } from './term-iw.js';
-import { PATH_CMDS, PATH_HELP, pathCmd } from './term-path.js';
+import { PATH_CMDS, PATH_HELP, noMacWhy, pathCmd } from './term-path.js';
 import { XFER_CMDS, XFER_HELP, xferTools } from './term-xfer.js';
 import { sshAuthOpts } from './term-sshkey.js';
 import { fcHostCmd, FC_HOST_HELP, hasFc } from '../engine/fc.js';
@@ -137,7 +137,7 @@ const HELP = [
   '  ssh <帳號>@<IP> "<指令>"  只在對方執行這一條、印出結果就回來（加 > 檔名 存成本機的檔案，例如 ssh admin@10.0.99.1 "show running-config" > sw1.cfg）',
   '  snmpwalk -v2c -c <community> <IP> [OID]   用 SNMP 問設備（snmpget 問幾個物件、snmpset 改值；OID 例如 system、ifDescr、sysName.0）',
   '  iperf3 -c <IP 或名稱> [-t 秒] [-R] [-4|-6]   量測到另一台主機的實際傳輸速率（預設跑 10 秒、每秒印一行；-R 反過來：對方送、這台收，也就是下載的方向）',
-  '  date / timedatectl      這台電腦的時間、NTP 同步的狀態（sudo timedatectl set-ntp true 打開自動校時）',
+  '  date / timedatectl      這台電腦的時間、NTP 同步的狀態（sudo timedatectl set-ntp true 打開自動校時；關著的時候 set-time "2026-01-05 09:10:00" 手動改）',
   '  sudo cp corp-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates   安裝公司的根憑證（ls /etc/ssl/certs 看信任哪些）',
   '  指令 | grep 字 | wc -l   管線：grep [-i -v -c -n -o -w -E -P -e 樣式 -f 檔案 -A/-B/-C 行數]（grep 是 grep --color=auto 的別名：比對到的字是紅色）、head / tail -n、wc -l、sort [-n -r -u -k -V]、uniq -c、cut -d -f、awk \'{print $2}\'、tee、tr',
   '  ip addr | grep -oP \'inet \\K[\\d.]+\'   只印出比對到的那一段（-P 是 Perl 的樣式：\\d、\\S、(?<=…)、\\K 前面的不算在比對到的字裡）',
@@ -1485,7 +1485,7 @@ export function buildTerminal(ctx, body) {
     }
     else if (c === 'date') {
       // GNU coreutils 9.4 的 date（ui/term-date.js）：+FORMAT、-d、-u、-I、-R、-s …；引號由 bash 先處理
-      const t = deviceTime(st(), dev), off = dev.clock && !dev.clock.sync, argv = shellWords(line, shVars()).slice(sudo ? 2 : 1);
+      const t = deviceTime(st(), dev), off = !!dev.clock && (dev.clock.sync === false || !hostOnline(st(), dev)), argv = shellWords(line, shVars()).slice(sudo ? 2 : 1);
       const env = envOf(bashOf(), pwd(), cmdEnv), zone = env.TZ != null ? tzEnv(env.TZ) : hostZone(dev);
       const r = dateCmd(argv, {
         now: t.ms + (app.subSec ? app.subSec() * 1000 + Math.random() * 0.1 : 0), tz: zone, root: sudo, fileTime: (n) => xfer.statTime(n),
@@ -1496,11 +1496,11 @@ export function buildTerminal(ctx, body) {
       for (const h of r.hints) print('  ↳ ' + h, 'hint');
       if (r.set != null) {
         // sudo date -s：自動校時關著的話，時鐘就一直差這麼多；開著的話 systemd-timesyncd 對時又改回正確的時間（這裡馬上就改回來）
-        if (off) { dev.clock = { ...dev.clock, skew: (r.set - (SIM_EPOCH + (st().clock || 0) * 1000)) / 1000 }; ctx.commit(true); }
-        print(off ? '  ↳ 時鐘改好了：這台電腦的自動校時是關的，時間會一直照這樣走（timedatectl、HTTPS 憑證的有效期間都用這個時間）' : '  ↳ 自動校時（systemd-timesyncd）開著：下一次對時就會把時間改回正確的（這裡馬上就改回來了）。要固定在這個時間，先 sudo timedatectl set-ntp false', 'hint');
+        if (off) { setHostTime(st(), dev, r.set); ctx.commit(true); }
+        print(off && dev.clock.sync !== false ? '  ↳ 時鐘改好了。自動校時開著，等這台有網路的時候會再對一次時' : off ? '  ↳ 時鐘改好了：這台電腦的自動校時是關的，時間會一直照這樣走（timedatectl、HTTPS 憑證的有效期間都用這個時間）' : '  ↳ 自動校時（systemd-timesyncd）開著：下一次對時就會把時間改回正確的（這裡馬上就改回來了）。要固定在這個時間，先 sudo timedatectl set-ntp false', 'hint');
       }
       if (r.code === 0 && !app.dateFmtTold && !argv.length) { app.dateFmtTold = true; print('  ↳ 指定格式：date +%F（2026-01-05）、date +%s（從 1970 年起的秒數）、date -Iseconds、date -d yesterday、date -u（UTC）', 'hint'); }
-      if (off && r.set == null && r.code === 0 && !r.info && !(app.dateOffTold ||= {})[dev.id] && (app.dateOffTold[dev.id] = true)) print('  ↳ 這台電腦的自動校時是關的（timedatectl 看得到）：時間可能不準，HTTPS 憑證的有效期間也是用這個時間判斷。sudo timedatectl set-ntp true 打開，或到「網路設定」分頁打開自動校時', 'hint');
+      if (off && r.set == null && r.code === 0 && !r.info && !(app.dateOffTold ||= {})[dev.id] && (app.dateOffTold[dev.id] = true)) print(dev.clock.sync !== false ? '  ↳ 自動校時開著，可是這台現在沒有網路，對不了時：時間可能不準。先用 sudo timedatectl set-time 手動改' : '  ↳ 這台電腦的自動校時是關的（timedatectl 看得到）：時間可能不準，HTTPS 憑證的有效期間也是用這個時間判斷。sudo timedatectl set-ntp true 打開，或到「網路設定」分頁打開自動校時', 'hint');
     }
     else if (HOSTNAME_PROGS.includes(c) || c === 'getent') {
       // hostname 3.23（dnsdomainname、domainname、nisdomainname、ypdomainname 是同一支程式）與 glibc 的 getent（ui/term-id.js）
@@ -1663,8 +1663,16 @@ export function buildTerminal(ctx, body) {
     } else if (hasFc(dev) && fcHostCmd(app.state, dev, c, args, print)) {
       // FC：multipath -ll、lsblk、/sys/class/fc_host
     } else if (c === 'timedatectl') {
-      const off = !!(dev.clock && dev.clock.sync === false);
-      if (args[0] === 'set-ntp') {
+      const off = !!(dev.clock && dev.clock.sync === false), late = !off && !!hostSkew(st(), dev); // late：開著，可是沒有網路，還沒對到時
+      if (args[0] === 'set-time') {
+        // systemd-timedated：NTP 服務開著的時候不給手動改
+        const w = shellWords(line, shVars()).slice(sudo ? 3 : 2), ms = parseHostTime(st(), dev, w.join(' '));
+        if (!w.length) { print('Too few arguments.', 'bad'); setCode(1); }
+        else if (ms == null) { print(`Failed to parse time specification '${w[0]}': Invalid argument`, 'bad'); setCode(1); print('  ↳ 格式：sudo timedatectl set-time "2026-01-05 09:10:00"（日期和時間要用引號包在一起）', 'hint'); }
+        else if (!sudo) { print('Failed to set time: Interactive authentication required.', 'bad'); setCode(1); print('  ↳ 改系統的時間要 root 權限：前面加 sudo', 'hint'); }
+        else if (!off) { print('Failed to set time: Automatic time synchronization is enabled', 'bad'); setCode(1); print('  ↳ 自動校時開著：要手動改，先 sudo timedatectl set-ntp false', 'hint'); }
+        else { setHostTime(st(), dev, ms); ctx.commit(true); }
+      } else if (args[0] === 'set-ntp') {
         if (!sudo) { print('Failed to set ntp: Interactive authentication required.', 'bad'); print('  ↳ 改系統的時間設定要 root 權限：前面加 sudo', 'hint'); }
         else { dev.clock = { ...(dev.clock || {}), sync: /^(true|yes|on|1)$/i.test(args[1] || '') }; ctx.commit(true); }
       } else if (args[0] === 'set-timezone') {
@@ -1680,13 +1688,15 @@ export function buildTerminal(ctx, body) {
         zoneNames().forEach((x) => print(x, 'pre'));
       } else if (args[0] === 'timesync-status') {
         if (off) { print('Failed to query server: The name org.freedesktop.timesync1 was not provided by any .service files', 'bad'); print('  ↳ 時間同步的服務沒有在跑：sudo timedatectl set-ntp true', 'hint'); }
+        else if (late) { ['       Server: n/a (ntp.ubuntu.com)', 'Poll interval: 0 (min: 32s; max 34min 8s)', ' Packet count: 0'].forEach((x) => print(x, 'pre')); print('  ↳ 還沒有收到任何回應：這台現在沒有網路', 'hint'); }
         else ['       Server: 185.125.190.56 (ntp.ubuntu.com)', 'Poll interval: 34min 8s (min: 32s; max 34min 8s)', '         Leap: normal', '      Version: 4', '      Stratum: 2', '    Precision: 1us (-25)', 'Root distance: 1.220ms (max: 5s)', '       Offset: +412us', '        Delay: 11.874ms', '       Jitter: 1.013ms'].forEach((x) => print(x, 'pre'));
       } else {
         // systemd 255 的 print_status_info：Local time 用系統的時區（不管 TZ 環境變數）；RTC time 這裡跟著系統的時鐘
         const t = deviceTime(st(), dev), z = hostZone(dev), U = { name: 'UTC', off: 0 };
         [`               Local time: ${strftime('%a %Y-%m-%d %H:%M:%S %Z', t.ms, z)}`, `           Universal time: ${strftime('%a %Y-%m-%d %H:%M:%S UTC', t.ms, U)}`, `                 RTC time: ${strftime('%a %Y-%m-%d %H:%M:%S', t.ms, U)}`,
-          `                Time zone: ${zoneLine(dev.tz || 'Asia/Taipei', t.ms)}`, `System clock synchronized: ${off ? 'no' : 'yes'}`, `              NTP service: ${off ? 'inactive' : 'active'}`, '          RTC in local TZ: no'].forEach((x) => print(x, x.includes(': no') && off ? 'warn' : 'pre'));
+          `                Time zone: ${zoneLine(dev.tz || 'Asia/Taipei', t.ms)}`, `System clock synchronized: ${off || late ? 'no' : 'yes'}`, `              NTP service: ${off ? 'inactive' : 'active'}`, '          RTC in local TZ: no'].forEach((x) => print(x, x.includes(': no') && off ? 'warn' : 'pre'));
         if (off) print('  ↳ NTP 沒有開，時間不會自動校正：sudo timedatectl set-ntp true', 'hint');
+        if (late) print('  ↳ NTP 開著，可是這台現在沒有網路，對不了時。先關掉自動校時手動把時間改對（set-ntp false，再 set-time "2026-01-05 09:10:00"），連上網路之後再打開', 'hint');
       }
     } else if (c === 'snmpget' || c === 'snmpwalk' || c === 'snmpset') {
       snmpCmd(c, args, line);
@@ -1985,6 +1995,12 @@ export function buildTerminal(ctx, body) {
     // 真的 nmcli 找不到：connection show 是 `Error: <名稱> - no such connection profile.`，modify / up 是 get_connection 的 `Error: unknown connection '<名稱>'.`（結束狀態 10）
     const byIf = (name, i, show) => { if (i && nmConName(i) !== name && nmConUuid(d, i) !== name) print(`  ↳ ${i.id} 的連線叫 ${nmConName(i)}（netplan 產生的）：真的 nmcli 要打連線的名稱，打 ${name} 是 ${show ? `Error: ${name} - no such connection profile.` : `Error: unknown connection '${name}'.`}；模擬照樣認得`, 'hint'); };
     const prof = (i) => (i.nm ||= { method: i.mode === 'dhcp' ? 'auto' : 'manual', addresses: i.ip && i.mask ? `${i.ip}/${maskLen(i.mask)}` : '', gateway: i.gateway || '', dns: i.dns || '' });
+    /** 把連線設定檔的內容套用到網卡（connection up、device reapply） */
+    const nmApply = (i) => {
+      const p = prof(i);
+      if (p.method === 'auto') { if (i.mode === 'dhcp') nmUp(st, d, i); Object.assign(i, { mode: 'dhcp' }); }
+      else { const [ip, len] = p.addresses.split('/'); Object.assign(i, { mode: 'static', ip, mask: fmtIp(maskOf(+len)), gateway: p.gateway || '', dns: p.dns || '' }); }
+    };
     const [obj = '', verb = '', ...rest] = argv;
     const isObj = (x, full) => x && full.startsWith(x);
     // 每張網卡在 nmcli 眼裡的樣子：狀態、有沒有連線 (active connection)
@@ -2047,6 +2063,25 @@ export function buildTerminal(ctx, body) {
         if (nv) nmTell(i, nv);
         if (rt.held) print(`  ↳ ${i.id} 目前連不到 DHCP 伺服器，先繼續用還沒到期的租約`, 'hint');
       });
+      return;
+    }
+    if (isObj(obj, 'device') && verb && isObj(verb, 'reapply')) {
+      // nmcli device reapply：不重新啟用連線，把設定檔現在的內容直接套用到網卡（man nmcli）
+      const i = rest[0] && nics.find((x) => x.id === rest[0]);
+      if (!rest[0]) { print('Error: No interface specified.', 'bad stderr'); setCode(2); return; }
+      if (!i) { print(`Error: Device '${rest[0]}' not found.`, 'bad stderr'); setCode(10); return; }
+      if (!su) { print(`Error: Reapplying connection to device '${i.id}' failed: Not authorized to reapply configuration to device.`, 'bad stderr'); print('  ↳ 改網路設定要 root 權限：前面加 sudo', 'hint'); setCode(4); return; }
+      if (!i.rt.link) { print(`Error: Reapplying connection to device '${i.id}' failed: Device is not activated.`, 'bad stderr'); setCode(4); return; }
+      nmApply(i);
+      ctx.commit(false);
+      print(`Connection successfully reapplied to device '${i.id}'.`, 'ok');
+      setCode(0);
+      return;
+    }
+    if (isObj(obj, 'device') && verb && !isObj(verb, 'status')) {
+      const real = ['set', 'connect', 'up', 'down', 'disconnect', 'modify', 'delete', 'monitor', 'wifi', 'lldp', 'checkpoint'].find((x) => x.startsWith(verb));
+      if (real) print(`（這個模擬沒有 nmcli device ${real}：改 IP 用 sudo nmcli connection modify <名稱> …，再 sudo nmcli connection up <名稱> 或 sudo nmcli device reapply <介面>）`, 'warn');
+      else { print(`Error: argument '${verb}' not understood. Try passing --help instead.`, 'bad stderr'); setCode(2); }
       return;
     }
     if (isObj(obj, 'device')) {
@@ -2127,8 +2162,7 @@ export function buildTerminal(ctx, body) {
       const t0 = st.clock || 0, hintLine = `Hint: use 'journalctl -xe NM_CONNECTION=${nmConUuid(d, i)} + NM_DEVICE=${i.id}' to get more details.`;
       const wasOff = air && !i.rt.link;
       if (wasOff) nmWifiStart(st, d, i);
-      if (p.method === 'auto') { if (i.mode === 'dhcp') nmUp(st, d, i); Object.assign(i, { mode: 'dhcp' }); }
-      else { const [ip, len] = p.addresses.split('/'); Object.assign(i, { mode: 'static', ip, mask: fmtIp(maskOf(+len)), gateway: p.gateway || '', dns: p.dns || '' }); }
+      nmApply(i);
       ctx.commit(false);
       const live = () => app.state.devices[d.id].ifaces.find((x) => x.id === i.id) || i;
       // 沒有連上的 Wi-Fi：這一次啟用的結果記下來，journal 印得出來
@@ -2182,7 +2216,9 @@ export function buildTerminal(ctx, body) {
       setCode(0);
       return;
     }
-    print(`Error: argument '${verb}' not understood. Try passing --help instead.`, 'bad');
+    const real = ['add', 'clone', 'delete', 'down', 'edit', 'export', 'import', 'load', 'migrate', 'monitor', 'reload'].find((x) => x.startsWith(verb));
+    if (real) print(`（這個模擬沒有 nmcli connection ${real}：有 show、modify、up。改 IP 用 sudo nmcli connection modify <名稱> …，再 sudo nmcli connection up <名稱>）`, 'warn');
+    else { print(`Error: argument '${verb}' not understood. Try passing --help instead.`, 'bad stderr'); setCode(2); }
   }
 
   // ───────────────────── Linux 的網路指令 ─────────────────────
@@ -2396,7 +2432,7 @@ export function buildTerminal(ctx, body) {
           if (!v || v.ll == null) continue;
           for (const a of v.addrs) if (a.bits < 128) add({ t: 'main', v6: true, dst: `${fmtIp6(net6(a.ip, a.bits))}/${a.bits}`, dev: i.id, proto: a.src === 'slaac' ? 'ra' : 'kernel', metric: a.src === 'slaac' ? 100 : 256, pref: true });
           add({ t: 'main', v6: true, dst: 'fe80::/64', dev: i.id, proto: 'kernel', metric: 1024, pref: true });
-          if (v.gw != null) add({ t: 'main', v6: true, dst: 'default', via: fmtIp6(v.gw), dev: i.id, proto: v.ra ? 'ra' : 'static', metric: 100, pref: true });
+          if (v.gw != null) add({ t: 'main', v6: true, dst: 'default', via: fmtIp6(v.gw), dev: i.id, proto: v.ra ? 'ra' : 'static', metric: 100, pref: v.ra ? v.ra.prio || 'medium' : true }); // RA 的 Router Preference
         }
         rows.sort((a, b) => (a.dst === 'default') - (b.dst === 'default'));
       } else {
@@ -2438,7 +2474,7 @@ export function buildTerminal(ctx, body) {
         if (r.src) p.push('src ' + famC(false, r.src + ' '));
         if (r.metric != null) p.push(`metric ${r.metric} `);
         if (r.linkdown) p.push('linkdown ');
-        if (r.pref) p.push('pref medium ');
+        if (r.pref) p.push(`pref ${r.pref === true ? 'medium' : r.pref} `);
         print(p.join(''), 'pre');
       }
       if (!only6 && f.table === 'main' && !f.dev && f.dst == null && !f.proto && !f.scope && !dev.ifaces.some((i) => i.rt && i.rt.ip != null && i.rt.gw != null)) {
@@ -3173,7 +3209,7 @@ export function buildTerminal(ctx, body) {
       return out;
     };
     const mask = (name) => { const x = ifs.find((i) => i.name === name), rt = x && x.iface && x.iface.rt; return rt && rt.ip != null ? maskOf(rt.bits) : null; };
-    const skew = dev.clock && dev.clock.sync === false ? +dev.clock.skew || 0 : 0;
+    const skew = hostSkew(st(), dev);
     const zone = e.TZ != null ? tzEnv(e.TZ) : hostZone(dev);
     const told = (app.tdTold ||= new Set());
     const r = tcpdumpStart({
@@ -3968,7 +4004,7 @@ export function buildTerminal(ctx, body) {
     if (local && !res.silent && (v6 ? res.failCode === 'H' : /^ARP 沒有回應/.test(res.reason || ''))) {
       const me = v6 ? (res.srcIp != null ? fmtIp6(res.srcIp) : a) : fmtIp(mine);
       row(first, ` ${numeric ? me : `${dev.name.replace(/\s+/g, '-')} (${me})`}  3052.345 ms !H  3052.312 ms !H  3052.284 ms !H`, 'bad');
-      print(`  ↳ !H：${a} 和這台電腦在同一個網段，但是問不到它的 MAC（${v6 ? '鄰居探索' : 'ARP'} 等了 3 秒沒有回應），核心自己回報 Host Unreachable`, 'hint');
+      print('  ↳ ' + noMacWhy(dev, dst, v6), 'hint');
       print('  ↳ ' + res.reason, 'hint');
       return;
     }
@@ -4296,7 +4332,7 @@ export function buildTerminal(ctx, body) {
       tls13 = true;
     }
     if (https && x.kind !== 'docker' && x.kind !== 'ctr' && x.kind !== 'reset' && x.srv !== undefined) {
-      const t = tlsCheck(st(), dev, x.srv, host, res.deep && st().devices[res.deep.dev], { aia: false });
+      const t = tlsCheck(st(), dev, x.srv, host, res.deep && st().devices[res.deep.dev], { aia: false, ip: remoteIp });
       if (verbose) {
         [offerLine, '* TLSv1.3 (OUT), TLS handshake, Client hello (1):', '*  CAfile: /etc/ssl/certs/ca-certificates.crt', '*  CApath: /etc/ssl/certs', '* TLSv1.3 (IN), TLS handshake, Server hello (2):',
           '* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):', '* TLSv1.3 (IN), TLS handshake, Certificate (11):'].forEach((l) => print(l, 'dim'));
@@ -4418,6 +4454,9 @@ export function buildTerminal(ctx, body) {
         const e = xfer.writeText(name, rep.body, false);
         if (e) { print(`Warning: Failed to open the file ${name}: ${e}`, 'bad'); print('curl: (23) Failure writing output to destination', 'bad'); return done(vars); }
         curlLast.wrote = bytes;
+      } else if (!name && rep.binary && !piped() && ctx0.out !== '-') {
+        print('Warning: Binary output can mess up your terminal. Use "--output -" to tell curl ', 'bad'); print('Warning: to output it to your terminal anyway, or consider "--output <FILE>" to ', 'bad'); print('Warning: save to a file.', 'bad');
+        setCode(23); print(`  ↳ 這是一個檔案（${rep.type}），下載成功了：加 -O 存成同名的檔案`, 'hint');
       } else if (!name) rep.body.forEach((l) => print(l, 'pre'));
       if (meterOn && !acc.line) { acc.line = true; curlMeter(bytes, tTotal, o.bar).forEach((l) => print(l, 'pre')); }
     }

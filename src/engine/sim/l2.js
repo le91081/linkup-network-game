@@ -482,7 +482,7 @@ export function macRows(state, d) {
   return rows;
 }
 /** clear mac address-table dynamic */
-export function clearMac(state, d) { if (state.dyn && state.dyn.mac) delete state.dyn.mac[d.id]; if (state.dyn && state.dyn.cam) delete state.dyn.cam[d.id]; }
+export function clearMac(state, d) { if (state.dyn && state.dyn.mac) delete state.dyn.mac[d.id]; if (state.dyn && state.dyn.cam) delete state.dyn.cam[d.id]; if (state.dyn) (state.dyn.macClr ||= {})[d.id] = state.clock; }
 
 // ── ARP 快取 ──
 /** ARP 項目多久沒用到就會被清掉：個人電腦大約兩分鐘，防火牆五分鐘，路由器與交換器四小時 */

@@ -83,11 +83,11 @@ export const LEVELS16 = [
         },
       },
       {
-        type: 'check', label: '每個連接埠群組都在正確的 VLAN（DB 20、管理 99）',
+        type: 'check', label: '每個連接埠群組都用標籤放在正確的 VLAN（DB 20、管理 99）',
         test(s) {
           const d = dev(s, 'esx');
           if (pgVlan(pgOf(d, 'DB')) !== 20) return '連接埠群組「DB」的 VLAN ID 不是 20';
-          if (pgVlan(pgOf(d, d.vsw.vmkPg)) !== 99) return `vmk0 所在的連接埠群組「${d.vsw.vmkPg}」的 VLAN ID 不是 99`;
+          if (pgVlan(pgOf(d, d.vsw.vmkPg)) !== 99) return `vmk0 所在的連接埠群組「${d.vsw.vmkPg}」的 VLAN ID 不是 99${+pgOf(d, d.vsw.vmkPg).vlan === 0 ? '（0 是不加標籤，要靠交換器的 native VLAN；這裡規定用標籤）' : ''}`;
           return true;
         },
       },
@@ -234,7 +234,7 @@ export const LEVELS16 = [
     objectives: [
       { type: 'tcp', from: 'pc', ip: '10.0.50.20', port: 8080, label: '同事打得開內部網站 http://10.0.50.20:8080' },
       { type: 'tcp', from: 'pc', ip: '10.0.50.20', port: 3000, label: '同事打得開 Grafana http://10.0.50.20:3000' },
-      { type: 'tcp', from: 'pc', ip: '10.0.50.20', port: 3306, expect: false, label: '資料庫的 3306 從辦公室連不到' },
+      { type: 'tcp', from: 'pc', ip: '10.0.50.20', port: 3306, expect: false, refuse: true, label: '資料庫的 3306 從辦公室連不到' },
       {
         type: 'check', label: '三個容器（web、grafana、db）都在執行，而且用的是原本的映像檔',
         test(s) {
@@ -248,12 +248,19 @@ export const LEVELS16 = [
           return true;
         },
       },
+      {
+        type: 'check', label: '資料庫沒有用別的埠發佈到外面',
+        test(s) {
+          const c = findCtr(dev(s, 'dk'), 'db'), p = c && c.publish.find((x) => !/^127\./.test(x.hostIp));
+          return p ? `容器 db 發佈了 ${p.hostIp}:${p.host}->${p.ctr}/${p.proto}：換一個埠，辦公室的人照樣連得到` : true;
+        },
+      },
     ],
     hints: [
       'docker-01 的終端機：docker ps 看 PORTS 欄。web 是 0.0.0.0:8080->8080/tcp，可是 nginx 在容器裡聽的是 80（curl http://localhost:8080 會 Connection reset by peer）。',
       '發佈的埠改不了，要重建：docker rm -f web，再 docker run -d --name web -p 8080:80 nginx。',
       'grafana 是 127.0.0.1:3000->3000/tcp：只有主機自己連得到。docker rm -f grafana → docker run -d --name grafana -p 3000:3000 grafana/grafana。',
-      'db 不應該發佈到外面：docker rm -f db → docker run -d --name db mysql（不加 -p，或只綁 -p 127.0.0.1:3306:3306）。也可以在「Docker」分頁刪掉再建立。',
+      'db 不應該發佈到外面：docker rm -f db → docker run -d --name db -e MYSQL_ROOT_PASSWORD=… mysql（不加 -p，或只綁 -p 127.0.0.1:3306:3306；官方的 mysql 映像檔沒有給密碼的變數就不會啟動）。也可以在「Docker」分頁刪掉再建立。',
     ],
     solve(s) {
       const d = dev(s, 'dk');

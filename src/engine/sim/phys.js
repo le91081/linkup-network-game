@@ -58,7 +58,10 @@ export function poeTable(state, isDead) {
       const cdp = speaksCdp(x) && !isDead(x.id) && cdpOn(d, p.id) && cdpOn(x, o.port); // 還在開機的電話還沒送 CDP，先依等級保留
       // Cisco 的 AP 也會用 LLDP 的 Power via MDI 協商（802.3at 的 DLL 分級）：兩邊的 LLDP 都要能送能收
       const lldp = !cdp && xm.lwap && xm.vendor === 'Cisco' && !isDead(x.id) && lldpTxOn(d, p.id) && lldpRxOn(d, p.id) && lldpTxOn(x, o.port) && lldpRxOn(x, o.port);
-      const alloc = cdp || lldp ? watts : POE_CLASS_W[cls];
+      // power inline static：不管接了什麼都保留設定的上限；consumption：用設定的值代替等級的上限；auto max：等級比上限高就不供電
+      const lim = pc && pc.poeLim ? pc.poeLim / 1000 : null, fixed = pc && pc.poe === 'static';
+      const alloc = fixed ? lim ?? max : cdp || lldp ? watts : pc && pc.poeCons ? pc.poeCons / 1000 : POE_CLASS_W[cls];
+      if (lim != null && (fixed ? watts : pc.poeCons ? alloc : POE_CLASS_W[cls]) > lim + 1e-9) { out[key] = { pd: x.id, state: 'denied', over: true, watts: 0, alloc, cls, need, max, cdp, lldp }; continue; }
       if (sum + alloc > budget + 1e-9) { out[key] = { pd: x.id, state: 'denied', watts: 0, alloc, cls, need, max, cdp, lldp }; continue; }
       sum += alloc;
       out[key] = { pd: x.id, state: 'on', watts, alloc, cls, need, max, cdp, lldp, ...(demoted ? { low: true } : {}) };
@@ -244,10 +247,25 @@ export function prepPhysical(state) {
   // 埠就進入 root-inconsistent 而被擋下。擋下之後拓撲改變，所以要重複檢查到穩定為止。
   {
     const swOn = (x) => isVlanSw(x) && !(x.sw.stp && x.sw.stp.on === false) && !down[x.id];
-    const bridgeId = (x) => { const s = x.sw.stp || {}; return [s.prio == null || s.prio === '' ? 32768 : +s.prio, macOf(x.id, 'br', x.model)]; };
+    // 優先權和生成樹用同一套（每個 VLAN 各自的、MST 的 instance、UplinkFast），一個 VLAN 一個 VLAN 比
+    const stpSws = Object.values(state.devices).filter(swOn), region = stpSws.length > 0 && stpSws.every((d) => isMst(d) && mstKey(d) === mstKey(stpSws[0]));
+    const bridgeId = (x, v) => [stpPrio(x, v, region), macOf(x.id, 'br', x.model)];
     const better = (a, b) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+    // 這個時候 DTP 還沒算：照兩端的模式先看會不會變成 Trunk
+    const trunkNow = (D, pid) => {
+      const m = D.sw.ports[pid].mode, l = rt.links[D.id + ':' + pid], mine = DYN[m];
+      if (m === 'trunk' || !mine || !l || !dtpSpeaker(D)) return m === 'trunk';
+      const p = dtpOf(state.devices[l.dev], l.port);
+      return p === 'trunk' || p === 'desirable' || (mine === 'desirable' && p === 'auto');
+    };
+    const carries = (D, pid, v) => { const pc = D.sw.ports[pid]; return vlanExists(D, v) && (trunkNow(D, pid) ? vlanAllowed(pc, v) : +pc.vlan === +v || +pc.voice === +v); };
+    /** 這條線兩端都有的 VLAN；一個都沒有（兩端的 VLAN 不一樣）就只看不帶標籤的那一個，線不分 VLAN */
+    const vlansOn = (d, pid, x, xp) => {
+      const vl = d.sw.vlans.map((y) => y.id).filter((v) => carries(d, pid, v) && carries(x, xp, v)), pc = d.sw.ports[pid];
+      return vl.length ? vl.map((v) => [v, (D, p) => carries(D, p, v)]) : [[+(trunkNow(d, pid) ? pc.native : pc.vlan) || 1, () => true]];
+    };
     /** 從 start 出發、不經過 skipDev 這台交換器，能走到的所有交換器 */
-    const reach = (start, skipDev) => {
+    const reach = (start, skipDev, on) => {
       const seen = new Map([[start.id, start]]), todo = [start];
       while (todo.length) {
         const x = todo.pop();
@@ -255,14 +273,14 @@ export function prepPhysical(state) {
           const l = rt.links[x.id + ':' + p.id];
           if (!l || l.dev === skipDev || seen.has(l.dev)) continue;
           const y = state.devices[l.dev];
-          if (!swOn(y) || !isBridgePort(x, p.id) || !isBridgePort(y, l.port)) continue;
+          if (!swOn(y) || !isBridgePort(x, p.id) || !isBridgePort(y, l.port) || !on(x, p.id) || !on(y, l.port)) continue;
           seen.set(y.id, y); todo.push(y);
         }
       }
       return seen;
     };
     /** 從 start 走到 target 最少要經過幾段交換器之間的線（不經過 skipDev）；走不到是 Infinity */
-    const hops = (start, skipDev, target) => {
+    const hops = (start, skipDev, target, on) => {
       if (start.id === target) return 0;
       const dist = new Map([[start.id, 0]]), q = [start];
       while (q.length) {
@@ -271,7 +289,7 @@ export function prepPhysical(state) {
           const l = rt.links[x.id + ':' + p.id];
           if (!l || l.dev === skipDev || dist.has(l.dev)) continue;
           const y = state.devices[l.dev];
-          if (!swOn(y) || !isBridgePort(x, p.id) || !isBridgePort(y, l.port)) continue;
+          if (!swOn(y) || !isBridgePort(x, p.id) || !isBridgePort(y, l.port) || !on(x, p.id) || !on(y, l.port)) continue;
           dist.set(y.id, dist.get(x.id) + 1);
           if (y.id === target) return dist.get(y.id);
           q.push(y);
@@ -288,27 +306,38 @@ export function prepPhysical(state) {
           if (!l || !pc.rootguard || !isBridgePort(d, pid)) continue;
           const x = state.devices[l.dev];
           if (!swOn(x) || !isBridgePort(x, l.port)) continue;
-          let root = d;
-          for (const y of reach(d, null).values()) if (better(bridgeId(y), bridgeId(root))) root = y;
-          if (root === d || !reach(x, d.id).has(root.id)) continue; // 自己就是根橋，或對面不會送來根橋的 BPDU
-          // 對面送來的是「更好的」BPDU 才算（這個埠會變成 Root Port）：環狀的拓撲裡，根橋也可能從別的埠更近
-          const viaX = 1 + hops(x, d.id, root.id);
-          let best = Infinity, bestNb = null;
-          for (const p of d.ports) {
-            if (p.id === pid) continue;
-            const l2 = rt.links[d.id + ':' + p.id];
-            if (!l2 || !isBridgePort(d, p.id)) continue;
-            const y = state.devices[l2.dev];
-            if (!swOn(y) || !isBridgePort(y, l2.port)) continue;
-            const c = 1 + hops(y, d.id, root.id);
-            if (c < best || (c === best && bestNb && better(bridgeId(y), bridgeId(bestNb)))) { best = c; bestNb = y; }
+          // 真的只擋出事的那個 VLAN；這裡只要有一個 VLAN 被搶，就把整個埠擋下
+          const vl = vlansOn(d, pid, x, l.port);
+          let hit = null;
+          for (const [v, on] of vl) {
+            const bid = (y) => bridgeId(y, v);
+            let root = d;
+            for (const y of reach(d, null, on).values()) if (better(bid(y), bid(root))) root = y;
+            if (root === d || !reach(x, d.id, on).has(root.id)) continue; // 自己就是根橋，或對面不會送來根橋的 BPDU
+            // 對面送來的是「更好的」BPDU 才算（這個埠會變成 Root Port）：環狀的拓撲裡，根橋也可能從別的埠更近
+            const viaX = 1 + hops(x, d.id, root.id, on);
+            let best = Infinity, bestNb = null;
+            for (const p of d.ports) {
+              if (p.id === pid) continue;
+              const l2 = rt.links[d.id + ':' + p.id];
+              if (!l2 || !isBridgePort(d, p.id) || !on(d, p.id)) continue;
+              const y = state.devices[l2.dev];
+              if (!swOn(y) || !isBridgePort(y, l2.port) || !on(y, l2.port)) continue;
+              const c = 1 + hops(y, d.id, root.id, on);
+              if (c < best || (c === best && bestNb && better(bid(y), bid(bestNb)))) { best = c; bestNb = y; }
+            }
+            if (viaX > best || (viaX === best && bestNb && better(bid(bestNb), bid(x)))) continue;
+            hit = { v, root };
+            break;
           }
-          if (viaX > best || (viaX === best && bestNb && better(bridgeId(bestNb), bridgeId(x)))) continue;
+          if (!hit) continue;
+          const root = hit.root;
           d.rt.err[pid] = 'root';
+          (d.rt.rootInc ||= {})[pid] = hit.v;
           delete rt.links[d.id + ':' + pid];
           delete rt.links[l.dev + ':' + l.port];
           rt.cable[l.cable] = 'down';
-          rt.why[l.cable] = `${d.name} 的 ${pid} 啟用了 Root Guard，卻從這個埠收到更優先的根橋 BPDU（${root.name}），連接埠已被擋下 (root-inconsistent)`;
+          rt.why[l.cable] = `${d.name} 的 ${pid} 啟用了 Root Guard，卻從這個埠收到更優先的根橋 BPDU（${root.name}${vl.length > 1 ? `，VLAN ${hit.v}` : ''}），連接埠已被擋下 (root-inconsistent)`;
           again = true;
           break scan;
         }
@@ -437,8 +466,12 @@ export function prepLag(state) {
   }
   const owner = {};
   for (const key of groups.keys()) for (const s of key.split('|')) (owner[s] ||= []).push(key);
+  // LACP：成員接到不同的對端（system ID 不一樣）時，只留先協商好的那一個對端，其他的 suspended；已經綁好的不會因為另一條線接上來就換掉
+  const was = (state.dyn && state.dyn.lagPeer) || {}, keep = {}, now = {};
+  const lacp = (key) => groups.get(key).every((c) => [c.a, c.b].every((e) => (state.devices[e.dev].sw.ports[e.port].lagMode || 'active') !== 'on'));
+  for (const [s, keys] of Object.entries(owner)) if (keys.length > 1 && keys.every(lacp)) keep[s] = keys.includes(was[s]) ? was[s] : keys[0];
   for (const [key, list] of groups) {
-    let why = key.split('|').some((s) => owner[s].length > 1) ? '同一個 Port-channel 的成員接到了不同的對端' : '';
+    let why = key.split('|').some((s) => (keep[s] ? keep[s] !== key : owner[s].length > 1)) ? '同一個 Port-channel 的成員接到了不同的對端' + (lacp(key) ? '（LACP 的 system ID 不一樣）：只留先協商好的那一個' : '') : '';
     if (!why) {
       const sig = {};
       for (const c of list) {
@@ -450,6 +483,7 @@ export function prepLag(state) {
       if (Object.values(sig).some((s) => s.size > 1)) why = '成員埠的模式或 VLAN 設定不一致';
     }
     if (why) { list.forEach((c) => suspend(c, why)); continue; }
+    for (const s of key.split('|')) now[s] = key;
     list.forEach((c, n) => {
       for (const e of [c.a, c.b]) {
         const D = state.devices[e.dev];
@@ -458,6 +492,7 @@ export function prepLag(state) {
       if (n > 0) rt.cable[c.id] = 'lag';
     });
   }
+  if (Object.keys(now).length) (state.dyn ||= {}).lagPeer = now; else if (state.dyn) delete state.dyn.lagPeer;
 }
 
 /** 每個 VLAN 各算一棵生成樹（近似 Rapid PVST+） */

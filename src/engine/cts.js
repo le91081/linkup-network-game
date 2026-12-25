@@ -255,7 +255,7 @@ export function sgaclCheck(state, E, hops, pkt, outVlan, given) {
   const s = given || srcSgt(state, E, hops, pkt.src), dSgt = classify(E, pkt.dst, outVlan) ?? 0;
   const perm = c.perms.find((p) => p.from === s.sgt && p.to === dSgt);
   const cnt = ((state.dyn ||= {}).ctsCnt ||= {}), key = `${E.id}|${s.sgt}|${dSgt}`;
-  if (!perm) return { note: `TrustSec：來源 SGT ${s.sgt || '0 (Unknown)'}${s.how ? `（${s.how}）` : ''} → 目的 SGT ${dSgt || '0 (Unknown)'}：沒有對應的 SGACL，照預設放行` };
+  if (!perm) { (cnt[key] ||= { permit: 0, deny: 0 }).permit++; return { note: `TrustSec：來源 SGT ${s.sgt || '0 (Unknown)'}${s.how ? `（${s.how}）` : ''} → 目的 SGT ${dSgt || '0 (Unknown)'}：沒有對應的 SGACL，照預設放行` }; }
   for (const name of perm.acls) {
     for (const a of (E.rbacl || {})[name] || []) {
       const hit = (a.proto === 'ip' || a.proto === pkt.proto) && (a.port == null || a.port === pkt.dport);
@@ -266,6 +266,7 @@ export function sgaclCheck(state, E, hops, pkt, outVlan, given) {
       return { note: `TrustSec：SGT ${s.sgt} → ${dSgt}，SGACL ${name} 的「permit ${a.proto}${a.port ? ' dst eq ' + a.port : ''}」放行` };
     }
   }
+  (cnt[key] ||= { permit: 0, deny: 0 }).permit++;
   return { note: `TrustSec：SGT ${s.sgt} → ${dSgt}，SGACL ${perm.acls.join(' ')} 沒有符合的項目，照預設放行` };
 }
 

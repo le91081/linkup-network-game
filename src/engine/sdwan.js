@@ -25,6 +25,13 @@ export const sdwanOn = (d) => !!(d && d.kind === 'firewall' && d.sdwan && d.sdwa
 export const isMember = (d, ifId) => sdwanOn(d) && d.sdwan.members.some((m) => m.iface === ifId);
 /** 政策的介面欄位是不是指到這個介面（any、介面本身、或介面所在的 SD-WAN 區域） */
 export const zoneHas = (d, name, i) => name === ZONE && !!i && isMember(d, i.id);
+/** 防火牆政策的來源 / 目的介面：可以是好幾個（逗號分開） */
+export const polIfs = (spec) => String(spec || '').split(',').map((x) => x.trim()).filter(Boolean);
+/** 介面 i 在不在政策寫的介面裡（any、介面本身、或所屬的 SD-WAN zone） */
+export function polOn(d, spec, i) {
+  const one = (x) => x === 'any' || x === i.id || zoneHas(d, x, i);
+  return String(spec).includes(',') ? polIfs(spec).some(one) : one(spec);
+}
 
 /** 一個埠接到 ISP 的那條線路：{ inet, port, q（線路品質）, ok（線路有沒有通） }；不是接到 ISP 回傳 null */
 export function lineAt(state, devId, pid) {
@@ -216,7 +223,7 @@ export function applySdwanCli(d, lines) {
       if (!m) s.members.push((m = { seq: +e.key, iface: '', gw: '' }));
       const iface = one(e, 'interface') ?? m.iface;
       if (!d.ifaces.some((i) => i.id === iface)) return `members ${e.key}：沒有 ${iface || '（沒寫）'} 這個介面`;
-      const inUse = iface !== m.iface ? (d.policies || []).findIndex((p) => p.srcIf === iface || p.dstIf === iface) : -1;
+      const inUse = iface !== m.iface ? (d.policies || []).findIndex((p) => [...polIfs(p.srcIf), ...polIfs(p.dstIf)].includes(iface)) : -1;
       if (inUse >= 0) return `members ${e.key}：${iface} 正被防火牆政策 ${inUse + 1} 使用（interface is in use）：先把政策的介面改成 ${ZONE}`;
       m.iface = iface;
       if (one(e, 'gateway') != null) m.gw = one(e, 'gateway');

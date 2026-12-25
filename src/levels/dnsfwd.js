@@ -1,6 +1,8 @@
 // 第三章補充：公司自己的 DNS 伺服器。內部的名稱它自己答，外面的名稱要「轉送」給上游去查，
 // 而且防火牆要讓它（也只讓它）問得到外面的 DNS。
 import { makeDevice as D, makeState, setLine } from '../engine/model.js';
+import { svcMatch } from '../engine/sim.js';
+import { polIfs } from '../engine/sdwan.js';
 import { dev, WEB } from './util.js';
 
 const ZONE = [{ name: 'intranet.corp.local', type: 'A', value: '192.168.1.80', ttl: 3600 }, { name: 'dns.corp.local', type: 'A', value: '192.168.1.53', ttl: 3600 }];
@@ -52,10 +54,11 @@ export const LEVELS94 = [
       {
         type: 'check', label: '防火牆沒有對所有人放行 DNS：來源只有 DNS 伺服器',
         test(s) {
-          const bad = dev(s, 'fw').policies.find((p) => p.action === 'accept' && (p.dstIf === 'wan1' || p.dstIf === 'any') && (p.service === 'ALL' || p.service === 'DNS') && !/^192\.168\.1\.53(\/32)?$/.test(String(p.src).trim()));
-          return bad ? `政策「${bad.name}」讓${bad.src === 'any' ? '所有的電腦' : ' ' + bad.src + ' '}都可以對外送 ${bad.service === 'ALL' ? '任何流量' : 'DNS 查詢'}。來源只要寫 DNS 伺服器的位址（192.168.1.53）` : true;
+          const bad = dev(s, 'fw').policies.find((p) => !p.off && p.action === 'accept' && polIfs(p.dstIf).some((x) => x === 'wan1' || x === 'any') && svcMatch(p.service, { proto: 'udp', dport: 53 }) && !/^192\.168\.1\.53(\/32)?$/.test(String(p.src).trim()));
+          return bad ? `政策「${bad.name}」讓${bad.src === 'any' ? '所有的電腦' : ' ' + bad.src + ' '}都可以對外送 ${/^(ALL)?$/i.test(bad.service || '') ? '任何流量' : 'DNS 查詢'}。來源只要寫 DNS 伺服器的位址（192.168.1.53）` : true;
         },
       },
+      { type: 'udp', from: 'pc-2', ip: '8.8.8.8', port: 53, expect: false, label: 'PC-2 也不能自己問外面的 DNS' },
     ],
     hints: [
       '在 PC-1 的終端機輸入 nslookup www.example.com 與 nslookup intranet.corp.local 比較：回答的都是 192.168.1.53，只是外面的名稱它回 REFUSED（拒絕：它只負責 corp.local，不替你去問別人）。點「DNS 伺服器」→「DNS」分頁，把「轉送查不到的名稱 (forwarder)」打開。',

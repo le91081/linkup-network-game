@@ -11,6 +11,9 @@ const sub = (d, port, vlan, ip) => d.ifaces.push(newIface(`${port}.${vlan}`, `${
 /** 用某個人的身分在 R1 上打指令（who 是 null 就是 console） */
 const typeAs = (s, who, lines) => { const S = iosSession(() => s.devices.rt, () => s, who); for (const l of lines) S.exec(l); recompute(s); };
 
+/** 模擬的時鐘從 1 月 5 日 09:00（台灣時間）開始：昨天的 00:00 是 33 小時前 */
+const YDAY = -33 * 3600;
+
 export const LEVELS14 = [
   {
     id: 'l65', kbAdd: ['change-mgmt'], chapter: 11, title: '是誰動了設定？', subtitle: '設定封存、變更紀錄與精準還原', tags: ['archive', 'archive log config', 'Syslog', 'configure replace'], noDrill: true,
@@ -54,18 +57,18 @@ export const LEVELS14 = [
         D('tower', 'log', { name: 'Syslog 伺服器', pos: [10, 3.4], ip: SYSLOG, gw: '10.0.99.1', services: [{ proto: 'udp', port: 514, name: 'Syslog' }] }),
       ], [['rt:Gi0/0/1', 'sw:Gi0/9'], ['pc-r:eth0', 'sw:Gi0/1'], ['pc-s:eth0', 'sw:Gi0/2'], ['pc-m:eth0', 'sw:Gi0/3'], ['erp:eth0', 'sw:Gi0/4'], ['log:eth0', 'sw:Gi0/5']]);
       // ── 事情的經過（真的在 CLI 上打過一遍，封存檔、變更紀錄與 Syslog 都是這樣產生的） ──
-      s.clock = -2 * 86400;
+      s.clock = -3 * 86400;
       recompute(s);
       typeAs(s, null, ['configure terminal', 'archive', 'path flash:archive', 'write-memory', 'log config', 'logging enable', 'notify syslog contenttype plaintext', 'hidekeys', 'exit', 'exit',
         ...Object.entries(ADMINS).map(([u, p]) => `username ${u} privilege 15 secret ${p}`), 'end', 'write memory']);
       // 昨天下午：alice 替新的會議室開了 VLAN 30 的閘道（正常的維護）
-      s.clock = -86400 + 14 * 3600;
+      s.clock = YDAY + 14 * 3600;
       typeAs(s, { user: 'alice', line: 'vty 0', ip: '10.0.10.51' }, ['configure terminal', 'interface Gi0/0/1.30', 'encapsulation dot1Q 30', 'ip address 10.0.30.1 255.255.255.0', 'end', 'write memory']);
       // 昨天傍晚：carol 補上 SNMP 的位置資訊（正常的維護，沒有存檔）
-      s.clock = -86400 + 17 * 3600;
+      s.clock = YDAY + 17 * 3600;
       typeAs(s, { user: 'carol', line: 'vty 1', ip: '10.0.10.52' }, ['configure terminal', 'snmp-server location 3F-IDF-Rack2', 'end']);
       // 昨天深夜：bob 在業務部的子介面上套了一條 ACL，擋掉了 ERP，還存了檔
-      s.clock = -86400 + 23 * 3600 + 12 * 60;
+      s.clock = YDAY + 23 * 3600 + 12 * 60;
       typeAs(s, { user: 'bob', line: 'vty 0', ip: '10.0.20.66' }, ['configure terminal', 'ip access-list extended SALES-IN', `deny tcp any host ${ERP} eq 443`, 'permit ip any any', 'exit',
         'interface Gi0/0/1.20', 'ip access-group SALES-IN in', 'end', 'write memory']);
       // 關卡從「今天早上」開始：留下紀錄與封存檔，其他執行期的狀態重新開始

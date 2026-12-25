@@ -195,7 +195,7 @@ export function haStatusLines(state, d) {
   const up = Math.max(0, Math.floor(state.clock - (m.since || 0)));
   const dur = `${Math.floor(up / 86400)} days ${Math.floor((up % 86400) / 3600)}:${String(Math.floor((up % 3600) / 60)).padStart(2, '0')}:${String(up % 60).padStart(2, '0')}`;
   const byText = { monitor: 'it has the largest value of monitored interfaces', uptime: 'it has the largest value of uptime', priority: 'it has the largest value of override priority', serial: 'it has the largest value of serialno' };
-  const o = [`HA Health Status: ${both.length === 2 ? 'OK' : `ERROR（${r.why || (r.lost ? '收不到對方的 heartbeat' : '沒有組成叢集')}）`}`, `Model: FortiGate-${modelName(d)}`, 'Mode: HA A-P', `Group Name: ${d.ha.group}`, `Group ID: ${d.ha.gid}`, 'Debug: 0',
+  const o = [`HA Health Status: ${both.length === 2 ? 'OK' : `ERROR（${r.why || (r.lost ? '收不到對方的 heartbeat' : '沒有組成叢集')}）`}`, `Model: FortiGate-${modelName(d)}`, `Mode: HA ${d.ha.mode === 'a-a' ? 'A-A' : 'A-P'}`, `Group Name: ${d.ha.group}`, `Group ID: ${d.ha.gid}`, 'Debug: 0',
     `Cluster Uptime: ${dur}`];
   if (both.length === 2) o.push('Primary selected using:', `    vcluster-1: ${serialOf(pri)} is selected as the primary because ${byText[r.by] || byText.serial}.`);
   o.push(`ses_pickup: ${d.ha.pickup ? 'enable' : 'disable'}, ses_pickup_delay=disable`, `override: ${d.ha.override ? 'enable' : 'disable'}`);

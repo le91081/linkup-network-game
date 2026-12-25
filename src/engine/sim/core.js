@@ -10,6 +10,14 @@ export const vrfOf = (i) => (i && i.vrf) || '';
 
 export const DROP = Symbol('drop');
 export const isVlanSw = (d) => !!d.sw && d.sw.mode === 'vlan';
+/** DHCP Snooping / DAI 有沒有對這個 VLAN 生效：vlans 沒有寫（圖形介面打開的）＝全部的 VLAN；用指令要自己列出 VLAN，沒列到的不檢查 */
+const vlanGuard = (g, v) => !!(g && g.on && (!g.vlans || g.vlans.includes(+v)));
+export const dhcpSnoopOn = (d, v) => isVlanSw(d) && vlanGuard(d.sw.snoop, v);
+export const daiOn = (d, v) => isVlanSw(d) && vlanGuard(d.sw.dai, v);
+/** 這個埠的 ARP 可不可信（ip arp inspection trust）：舊存檔只有一個 trust，兩種檢查共用 */
+export const arpTrusted = (pc) => !!(pc.arpTrust ?? pc.trust);
+/** 線上帶著這個標籤（null＝沒有）的訊框，在這個埠屬於哪一個 VLAN */
+export const portVlan = (d, pid, tag) => { const pc = d.sw.ports[pid]; return tag != null && tag !== 0 ? tag : isTrunk(d, pid) ? pc.native : pc.vlan; };
 /** 這個埠「現在」是不是 Trunk：dynamic auto / desirable 要看 DTP 協商的結果 */
 export const isTrunk = (d, pid) => {
   const t = d.rt && d.rt.dtp && d.rt.dtp[pid];

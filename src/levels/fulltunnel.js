@@ -49,6 +49,7 @@ export const LEVELS92 = [
         type: 'check', label: 'SSL-VPN 還是全通道（稽核要求）',
         test(s) { return !!dev(s, 'hq').vpnServer.full || 'SSL-VPN 被改回分割通道了：稽核要求上網也要經過公司的防火牆'; },
       },
+      { type: 'tcp', from: 'nb', to: 'erp', port: 80, expect: false, label: 'Amy 只用得了 ERP 的 HTTPS：其他服務（HTTP）照舊擋下來' },
     ],
     hints: [
       '先看 Amy 打不開網站的封包追蹤：封包進了 VPN 通道，到了 HQ-FW 要從 wan1 出去，卻沒有符合的政策（隱含拒絕）。',

@@ -4,6 +4,7 @@ import { iosSession } from '../engine/ios.js';
 import { vpnConfig } from '../engine/cloud.js';
 import { terraform, tfPlan, addTfHosts, newTf, ruleHcl } from '../engine/terraform.js';
 import { recompute } from '../engine/sim.js';
+import { parseCidr } from '../engine/ip.js';
 import { dev } from './util.js';
 
 export const CHAPTERS10 = [
@@ -274,8 +275,11 @@ export const LEVELS12 = [
         test(s) {
           const v = dev(s, 'aws').vpc;
           for (const x of v.instances) if (x.eip) return `${x.name} 有公用 IP ${x.eip}：網站伺服器只能經過 ALB`;
-          const web = v.sgs.find((g) => g.id === 'sg-0web');
-          if (web && web.in.some((r) => (r.src || '') === '0.0.0.0/0')) return '安全群組 web 對 0.0.0.0/0 開放：只要允許 ALB（來源用安全群組 alb）';
+          // 主機上掛的每一個安全群組都算；拆成兩半的 0.0.0.0/1 + 128.0.0.0/1 也是對全世界開放
+          for (const x of v.instances) for (const g of v.sgs.filter((y) => (x.sgs || []).includes(y.id))) {
+            const r = g.in.find((y) => { const c = parseCidr(String(y.src || '')); return c && c.bits < 8; });
+            if (r) return `${x.name} 掛的安全群組 ${g.name} 對 ${r.src} 開放：只要允許 ALB（來源用安全群組 alb）`;
+          }
           return true;
         },
       },
@@ -408,6 +412,7 @@ export const LEVELS12 = [
           return `terraform plan 還有要改的：${c.addr} ${c.d.map(([dir, r, sg]) => `${sg === '+' ? '加上' : '拿掉'}${dir === 'in' ? '輸入' : '輸出'}規則 ${ruleHcl(r, dir)}`).join('；')}`;
         },
       },
+      { type: 'tcp', from: 'inet', ip: WEB_EIP, port: 8443, expect: false, label: '8443 只開給合作夥伴，其他人連不進去' },
     ],
     hints: [
       '自動化工作站 →「Terraform」分頁（或終端機）：先 terraform init 下載 AWS provider，再 terraform plan 看看。',

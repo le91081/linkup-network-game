@@ -17,6 +17,19 @@ export const PATH_HELP = [
   '  mtr -r <IP 或網域>      traceroute 加 ping：每一站送 10 輪，列出掉包率與來回時間（-c 幾輪、-n、-w 不截斷名稱、-u 用 UDP、-T -P 443 用 TCP）',
 ];
 
+/** !H 是這台電腦自己回報的：問不到下一站的 MAC。目的地不在同一個網段的話，下一站是閘道，不是目的地 */
+export function noMacWhy(dev, dst, v6) {
+  const a = v6 ? fmtIp6(dst) : fmtIp(dst), how = `（${v6 ? '鄰居探索' : 'ARP'} 等了 3 秒沒有回應），核心自己回報 Host Unreachable`;
+  let gw = null;
+  if (v6) {
+    const ifs = dev.ifaces.filter((i) => i.rt && i.rt.v6), same = (x) => x.bits > 0 && (x.ip >> BigInt(128 - x.bits)) === (dst >> BigInt(128 - x.bits));
+    if ((dst >> 118n) !== 0x3fan && !ifs.some((i) => (i.rt.v6.addrs || []).some(same))) gw = (ifs.find((i) => i.rt.v6.gw != null) || { rt: { v6: {} } }).rt.v6.gw;
+  } else { const r = lookupRoute(dev, dst); if (r && r.via != null) gw = r.via; }
+  return gw != null
+    ? `!H：${a} 不在這台電腦的網段，要先交給閘道 ${v6 ? fmtIp6(gw) : fmtIp(gw)}，可是問不到閘道的 MAC${how}`
+    : `!H：${a} 和這台電腦在同一個網段，但是問不到它的 MAC${how}`;
+}
+
 /**
  * 目的地：位址，或名稱（這台電腦有全域的 IPv6 位址、名稱又有 AAAA 記錄時優先用 IPv6；-4 / -6 可以指定）。
  * 回傳 { v6, dst, named, pre（查名稱的追蹤紀錄）, viaAAAA } 或 { err（getaddrinfo 的錯誤訊息）, why }
@@ -169,7 +182,7 @@ function tracepathCmd(app, dev, c, args, line, print, env) {
   }
   if (t.stop) {
     const m = [...t.rows].reverse().find((x) => x.code);
-    if (m && m.self) hint(`!H：${a} 和這台電腦在同一個網段，但是問不到它的 MAC（${v6 ? '鄰居探索' : 'ARP'} 等了 3 秒沒有回應），核心自己回報 Host Unreachable`);
+    if (m && m.self) hint(noMacWhy(dev, dst, v6));
     else {
       const ERRNO = { '!H': 'EHOSTUNREACH', '!N': 'ENETUNREACH', '!A': 'EACCES' }, mk = MARK[t.stop];
       // tracepath 不看 ICMP 的種類、只看核心轉成的 errno：被擋掉的（IPv4 的 13、10）和找不到主機一樣是 !H

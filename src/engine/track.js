@@ -3,17 +3,21 @@
 // track 物件把「某件事是不是正常」變成 Up / Down，給別的功能參考：
 //   track 1 interface GigabitEthernet0/0/0 line-protocol    介面的線路協定
 //   track 2 ip sla 1 reachability                             IP SLA 探測的結果
+//   track 3 ip route 0.0.0.0 0.0.0.0 reachability             路由表裡有沒有這一條路由（每 15 秒看一次）
 // 用的地方：HSRP / VRRP 的 track（Down 就把優先權扣掉一些，讓別台接手）、靜態路由的 track（Down 就把那條路由撤掉）。
 // IP SLA 每隔 frequency 秒（預設 60）送一次 ICMP Echo。網路變了，要等到下一次探測才知道，所以切換不是即時的。
 //
-// 設定：d.track = { [n]: { type: 'iface', iface: 介面 id } | { type: 'sla', sla: n } }
+// 設定：d.track = { [n]: { type: 'iface', iface: 介面 id } | { type: 'sla', sla: n } | { type: 'route', net, bits } }
 //       d.sla   = { [n]: { dst: 'A.B.C.D', src: 介面 id 或 '', freq: 秒, sched: 有沒有 ip sla schedule } }
-// 狀態：state.dyn.sla['設備/n']   = { ok, t0（排程開始）, last（上一次探測）, rtt, okN, failN, code }
+// 狀態：state.dyn.sla['rt:設備/n'] = 路由追蹤上一次看到的結果 { ok, t0, last }
+//       state.dyn.sla['設備/n']   = { ok, t0（排程開始）, last（上一次探測）, rtt, okN, failN, code }
 //       state.dyn.track['設備/n'] = { up, n（變過幾次）, at（上次改變） }
 import { longIf } from './ops.js';
+import { fmtIp, fmtMask } from './ip.js';
 
 export const SLA_FREQ = 60;
 export const HSRP_HOLD = 10; // HSRP 的 holdtime：10 秒沒聽到 Active 的 Hello，Standby 才接手
+export const TRACK_RT_FREQ = 15; // track timer ip route：路由每 15 秒看一次
 export const FHRP_DEC = 10; // track 沒寫 decrement 時預設扣 10
 export const slaKey = (d, n) => d.id + '/' + n;
 
@@ -51,8 +55,12 @@ const ifLabelOf = (d, id) => { const i = d.ifaces.find((x) => x.id === id); retu
 /** track 物件的說明文字（show track 的第二行、running-config 的寫法） */
 export function trackText(d, t) {
   if (!t) return '';
+  if (t.type === 'route') return `IP route ${fmtIp(t.net)} ${fmtMask(t.bits)} reachability`;
   return t.type === 'sla' ? `IP SLA ${t.sla} reachability` : `Interface ${ifLabelOf(d, t.iface)} line-protocol`;
 }
+
+/** 路由表裡追蹤的那一條（網段與長度要完全一樣） */
+export const trackedRoute = (d, t) => ((d.rt && d.rt.routes) || []).find((r) => !r.bad && !(r.vrf || '') && r.net === t.net && r.bits === t.bits) || null;
 
 /** track n 現在是 Up 還是 Down：{ up, why } */
 export function trackUp(state, d, n) {
@@ -65,6 +73,10 @@ export function trackUp(state, d, n) {
     const up = i ? !!(i.rt && i.rt.link && i.rt.active !== false && !i.shut) : !!(pc && !pc.shut && state.rt && state.rt.links && state.rt.links[d.id + ':' + t.iface]);
     return { up, why: up ? '' : `${i ? longIf(i.label) : t.iface} 的線路協定 down` };
   }
+  if (t.type === 'route') {
+    const r = ((state.dyn && state.dyn.sla) || {})['rt:' + slaKey(d, n)];
+    return { up: !!(r && r.ok), why: r && !r.ok ? `路由表裡沒有 ${fmtIp(t.net)}/${t.bits}` : '' };
+  }
   const op = (d.sla || {})[t.sla];
   if (!op) return { up: false, why: `IP SLA ${t.sla} 沒有定義` };
   if (!op.sched) return { up: false, why: `IP SLA ${t.sla} 還沒有排程（ip sla schedule ${t.sla} life forever start-time now）` };
@@ -72,17 +84,19 @@ export function trackUp(state, d, n) {
   return { up: !!(r && r.ok), why: r && !r.ok ? `IP SLA ${t.sla} 探測 ${op.dst} 失敗（${r.code}）` : '' };
 }
 
-/** HSRP / VRRP 的 track：Down 的物件扣掉的優先權 */
+/** HSRP / VRRP 的 track：Down 的物件扣掉的優先權；shut：有一個 track … shutdown 的物件 Down（整組停下來，HSRP 才有） */
 export function fhrpDecrement(state, d, v) {
   let total = 0;
   const down = [];
+  let shut = null;
   for (const t of (v && v.track) || []) {
     if (trackUp(state, d, t.obj).up) continue;
+    if (t.shut) { shut = t.obj; continue; }
     const dec = t.dec != null && t.dec !== '' ? +t.dec : FHRP_DEC;
     total += dec;
     down.push({ obj: t.obj, dec });
   }
-  return { total, down };
+  return { total, down, ...(shut != null ? { shut } : {}) };
 }
 
 /**
@@ -95,8 +109,17 @@ export function slaTick(state, probe) {
   const live = new Set();
   let flipped = false;
   for (const d of Object.values(state.devices)) {
-    if (!d.sla || down[d.id]) continue; // 關機、重新開機：探測停止，開機後重新開始
-    for (const [n, op] of Object.entries(d.sla)) {
+    if (down[d.id]) continue; // 關機、重新開機：探測停止，開機後重新開始
+    for (const [n, t] of Object.entries(d.track || {})) {
+      if (t.type !== 'route') continue;
+      const k = 'rt:' + slaKey(d, n), ok = !!trackedRoute(d, t), s = S[k];
+      live.add(k);
+      if (!s || dyn.boot) { S[k] = { ok, t0: now, last: now }; if (ok) flipped = true; continue; }
+      const due = s.t0 + Math.floor((now - s.t0) / TRACK_RT_FREQ + 1e-9) * TRACK_RT_FREQ;
+      if (due > s.last + 1e-9) { if (ok !== s.ok) flipped = true; Object.assign(s, { ok, last: due }); }
+      else if (ok !== s.ok) state.rt.pending.push({ at: s.last + TRACK_RT_FREQ, dev: d.id, kind: 'sla', text: `${d.name}：track ${n} 下一次檢查路由 ${fmtIp(t.net)}/${t.bits}` });
+    }
+    for (const [n, op] of Object.entries(d.sla || {})) {
       if (!op.sched || !op.dst) continue;
       const k = slaKey(d, n), freq = +op.freq > 0 ? +op.freq : SLA_FREQ;
       live.add(k);
@@ -134,7 +157,7 @@ export function trackTick(state, logEvent) {
       if (!rec) { T[k] = { up, n: 0, at: state.clock }; continue; }
       if (rec.up === up) continue;
       if (!state.dyn.boot) {
-        const what = t.type === 'sla' ? `ip sla ${t.sla} reachability` : `interface ${(d.ifaces.find((x) => x.id === t.iface) || { label: t.iface }).label} line-protocol`;
+        const what = t.type === 'route' ? `ip route ${fmtIp(t.net)}/${t.bits} reachability` : t.type === 'sla' ? `ip sla ${t.sla} reachability` : `interface ${(d.ifaces.find((x) => x.id === t.iface) || { label: t.iface }).label} line-protocol`;
         logEvent(state, d, 6, 'TRACK-6-STATE', `${n} ${what} ${rec.up ? 'Up' : 'Down'} -> ${up ? 'Up' : 'Down'}`);
       }
       Object.assign(rec, { up, n: rec.n + 1, at: state.clock });
@@ -149,7 +172,7 @@ export function trackUsers(d, n) {
   for (const r of d.routes || []) if (+r.track === +n) out.push('Static IP Routing 0');
   for (const i of d.ifaces) {
     const v = i.vrrp;
-    if (v && v.on && (v.track || []).some((t) => +t.obj === +n)) out.push(`${fhrpProto(v) === 'hsrp' ? 'HSRP' : 'VRRP'} ${longIf(i.label)} ${fhrpGroup(v)}`);
+    if (v && v.on && [...(v.track || []), ...(v.proto === 'glbp' ? v.wtrack || [] : [])].some((t) => +t.obj === +n)) out.push(`${fhrpProto(v).toUpperCase()} ${longIf(i.label)} ${fhrpGroup(v)}`);
   }
   return [...new Set(out)];
 }

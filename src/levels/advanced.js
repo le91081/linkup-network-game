@@ -1,9 +1,11 @@
 // 第五 ~ 八章：無線網路、網路安全、VPN 與廣域備援、高可用與進階路由
 import { makeDevice as D, makeState, setLine, newIface, newSsid } from '../engine/model.js';
 import { parseIp, fmtIp, parseCidr, netOf } from '../engine/ip.js';
-import { macOf } from '../engine/sim.js';
+import { dhcpSnoopOn, macOf, routesTo } from '../engine/sim.js';
 import { ntpServers } from '../engine/ops.js';
-import { dev, ifc, link, setIp, swp, addVlan, joinWifi, WEB, SSH } from './util.js';
+import { vtyAllows, vtyLimited } from '../engine/policy.js';
+import { stpPrio } from '../engine/stpcfg.js';
+import { dev, ifc, link, setIp, swp, addVlan, joinWifi, WEB, SSH, stoppedBy } from './util.js';
 
 const STRONG = ['wpa2', 'wpa2wpa3', 'wpa3'];
 /** 檢查所有啟用中的 SSID 都有夠強的加密 */
@@ -227,6 +229,7 @@ export const LEVELS2 = [
         test(s) {
           const sw = dev(s, 'sw').sw;
           if (!sw.snoop || !sw.snoop.on) return '交換器還沒有啟用 DHCP Snooping（只是把分享器的線拔掉，下次還會再發生）';
+          if (!dhcpSnoopOn(dev(s, 'sw'), 1)) return 'DHCP Snooping 沒有對 VLAN 1 生效：電腦都在 VLAN 1，還要 ip dhcp snooping vlan 1（沒有列到的 VLAN 不會檢查）';
           if (!sw.ports['Gi0/10'].trust) return '接往合法 DHCP 伺服器的 Gi0/10 要設成信任埠，否則連合法的回應也會被擋下';
           const extra = Object.entries(sw.ports).find(([p, c]) => c.trust && p !== 'Gi0/10');
           return !extra || `${extra[0]} 不應該是信任埠 — 只有通往合法 DHCP 伺服器的埠才能信任`;
@@ -237,6 +240,7 @@ export const LEVELS2 = [
       '點 PC-1 看它拿到的 IP：192.168.50.x，來源是「不明的分享器」。',
       '點交換器 →「安全」分頁，開啟 DHCP Snooping。開啟後所有埠預設都不信任，連合法的 Router 也會被擋。',
       '在「連接埠」分頁找到 Gi0/10，展開進階設定，勾選「DHCP Snooping 信任埠」。',
+      '用 CLI：ip dhcp snooping（全域的開關）→ ip dhcp snooping vlan 1（要檢查的 VLAN，兩個都要）→ interface gi0/10 → ip dhcp snooping trust。show ip dhcp snooping 看得到哪些 VLAN 生效。',
     ],
     solve(s) {
       dev(s, 'sw').sw.snoop.on = true;
@@ -273,6 +277,17 @@ export const LEVELS2 = [
           const d = dev(s, 'sw');
           const open = d.ports.filter((p) => !s.cables.some((c) => (c.a.dev === 'sw' && c.a.port === p.id) || (c.b.dev === 'sw' && c.b.port === p.id)) && !d.sw.ports[p.id].shut);
           return !open.length || `還有 ${open.length} 個閒置的連接埠是啟用的（例如 ${open[0].id}）`;
+        },
+      },
+      {
+        type: 'check', label: 'Gi0/3 用 Port Security 只允許 PC-2 一個 MAC（只把私人筆電的線拔掉，明天又會插回來）',
+        test(s) {
+          const ps = dev(s, 'sw').sw.ports['Gi0/3'].ps, mac = macOf('pc-2', 'eth0', 'pc'), bad = macOf('byod', 'eth0', 'laptop');
+          if (!ps || !ps.on) return 'Gi0/3 還沒有開 Port Security';
+          if (+ps.max > 1) return `Gi0/3 允許 ${+ps.max} 個 MAC：Hub 後面多接一台照樣能用`;
+          const now = ((dev(s, 'sw').rt.psec || {})['Gi0/3'] || {}).allowed || new Set();
+          if (now.has(bad)) return 'Gi0/3 現在記住的是私人筆電的 MAC';
+          return now.has(mac) || 'Gi0/3 還沒有允許 PC-2 的 MAC';
         },
       },
     ],
@@ -334,17 +349,20 @@ export const LEVELS2 = [
       { type: 'tcp', from: 'gst', to: 'srv', port: 443, expect: false, label: '訪客連不到薪資伺服器（訪客 ✕ 伺服器）' },
       { type: 'ping', from: 'gst', ip: '8.8.8.8', label: '訪客仍然可以上網' },
       { type: 'ping', from: 'srv', ip: '8.8.8.8', label: '薪資伺服器仍然可以連外更新' },
+      { type: 'tcp', from: 'emp', to: 'srv', port: 80, expect: false, label: '員工只能用 HTTPS：明文的 HTTP 也不行' },
+      { type: 'tcp', from: 'gst', to: 'srv', port: 22, expect: false, label: '訪客完全不能連：SSH 也不行' },
     ],
     hints: [
       '把 ACL 掛在最靠近伺服器的地方：路由器 →「ACL」分頁 → Gi0/0/2 的「離開方向」，所有要送給伺服器網段的封包都會經過這裡。',
-      '順序：① 拒絕 ip 10.0.20.0/24 → 10.0.30.0/24　② 允許 tcp 10.0.10.5 → 10.0.30.10 埠 22　③ 拒絕 tcp any → 10.0.30.10 埠 22。',
-      '最後一定要加 ④ 允許 ip any → any。否則隱含拒絕會把 HTTPS 和伺服器上網的回程封包一起擋掉。',
+      '順序：① 拒絕 ip 10.0.20.0/24 → 10.0.30.0/24　② 允許 tcp 10.0.10.5 → 10.0.30.10 埠 22　③ 允許 tcp 10.0.10.0/24 → 10.0.30.10 埠 443　④ 拒絕 ip 10.0.10.0/24 → 10.0.30.0/24。',
+      '最後一定要加 ⑤ 允許 ip any → any。否則隱含拒絕會把伺服器上網的回程封包一起擋掉。',
     ],
     solve(s) {
       ifc(s, 'rt', 'Gi0/0/2').aclOut = [
         { action: 'deny', proto: 'ip', src: '10.0.20.0/24', dst: '10.0.30.0/24', port: '' },
         { action: 'permit', proto: 'tcp', src: '10.0.10.5', dst: '10.0.30.10', port: '22' },
-        { action: 'deny', proto: 'tcp', src: 'any', dst: '10.0.30.10', port: '22' },
+        { action: 'permit', proto: 'tcp', src: '10.0.10.0/24', dst: '10.0.30.10', port: '443' },
+        { action: 'deny', proto: 'ip', src: '10.0.10.0/24', dst: '10.0.30.0/24', port: '' },
         { action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' },
       ];
     },
@@ -388,11 +406,11 @@ export const LEVELS2 = [
       { type: 'tcp', from: 'usr', ip: '10.0.10.1', port: 22, expect: false, label: '使用者網段連不到路由器的管理介面' },
       { type: 'tcp', from: 'adm', ip: '10.0.99.1', port: 23, expect: false, label: '路由器的 Telnet 已關閉' },
       {
-        type: 'check', label: '關閉 Telnet / HTTP、改掉預設密碼、SNMP 用 v3，Syslog 與 NTP 指向 10.0.99.20',
+        type: 'check', label: '兩台都關閉 Telnet / HTTP、只允許管理網段、改掉預設密碼、SNMP 用 v3，Syslog 與 NTP 指向 10.0.99.20',
         test(s) {
           for (const id of ['sw', 'rt']) {
             const d = dev(s, id), m = d.mgmt;
-            if (m.telnet) return `${d.name} 的 Telnet 還開著`;
+            if (m.telnet || (m.vty5 && m.vty5.telnet)) return `${d.name} 的 Telnet 還開著${m.telnet ? '' : '（line vty 5 15）'}`;
             if (m.http) return `${d.name} 的 HTTP 管理頁面還開著（請只留 HTTPS / SSH）`;
             if (!m.ssh) return `${d.name} 的 SSH 被關掉了，這樣就沒辦法遠端管理`;
             if ((m.syslog || '').trim() !== '10.0.99.20') return `${d.name} 的 Syslog 伺服器還沒指向 10.0.99.20`;
@@ -400,6 +418,10 @@ export const LEVELS2 = [
             const p = m.pass || 'admin';
             if (p === 'admin' || p.length < 12 || !/[a-z]/.test(p) || !/[A-Z]/.test(p) || !/\d/.test(p)) return `${d.name} 的管理密碼太弱：不能用預設值，至少 12 個字元，並包含大小寫字母與數字`;
             if ((m.snmp || 'v2c') === 'v2c') return `${d.name} 的 SNMP 還在用 v2c（Community 是明文），請改用 v3 或關閉`;
+            if (!vtyLimited(d)) return `${d.name} 還沒有限制管理的來源：任何網段都能嘗試登入`;
+            if (!vtyAllows(d, parseIp('10.0.99.10'))) return `${d.name} 允許管理的來源不包含管理網段 10.0.99.0/24`;
+            const open = ['10.0.10.50', '10.0.30.10', '172.16.0.10', '8.8.8.8'].find((ip) => vtyAllows(d, parseIp(ip)));
+            if (open) return `${d.name} 允許管理的來源太寬，連 ${open} 都可以：只要管理網段 10.0.99.0/24`;
           }
           return true;
         },
@@ -428,7 +450,7 @@ export const LEVELS2 = [
     brief: '專線太貴，公司決定把分公司改用網際網路上的 IPsec VPN 連回總公司。總公司的防火牆已經設定完成，IT 主管寄來一張參數表，請完成分公司這一端，讓兩邊的內部網路互通。',
     given: [
       ['總公司公用 IP', '203.0.113.18'], ['分公司公用 IP', '198.51.100.34'], ['預先共用金鑰', 'Tw!S2S#2026'],
-      ['加密提案', 'AES256 / SHA256 / DH 14'], ['總公司內網', '10.1.0.0/24'], ['分公司內網', '10.2.0.0/24'],
+      ['加密提案', 'AES256 / SHA256 / DH 14 · 第二階段的 PFS 關閉'], ['總公司內網', '10.1.0.0/24'], ['分公司內網', '10.2.0.0/24'],
     ],
     learn: [
       { t: 'IPsec 通道', d: '兩台防火牆在網際網路上建立加密通道。內部封包整個被包進 ESP，外面的人只看得到兩個公用 IP 在互傳亂碼。' },
@@ -521,7 +543,9 @@ export const LEVELS2 = [
     objectives: [
       { type: 'tcp', from: 'nb', to: 'erp', port: 443, label: 'Amy 在家可以經由 VPN 使用 ERP (HTTPS)' },
       { type: 'ping', from: 'nb', to: 'hq-pc', expect: false, label: 'VPN 用戶碰不到其他內部電腦（筆電 ✕ 總公司 PC）' },
-      { type: 'ping', from: 'nb', ip: '8.8.8.8', label: 'Amy 平常上網不受影響（分割通道）' },
+      { type: 'ping', from: 'nb', ip: '8.8.8.8', avoid: 'hq', label: 'Amy 平常上網不受影響，也不繞經總公司（分割通道）' },
+      { type: 'tcp', from: 'nb', to: 'erp', port: 80, expect: false, label: 'VPN 用戶只能用 HTTPS（筆電 ✕ ERP 的 HTTP 80）' },
+      stoppedBy('VPN 用戶用 HTTPS 也連不到 ERP 以外的電腦（HQ-FW 擋下）', { type: 'tcp', from: 'nb', to: 'hq-pc', port: 443 }, /政策|policy/i, ' HQ-FW 的政策'),
     ],
     hints: [
       'HQ-FW →「VPN」分頁下方的「遠端存取 VPN」：開啟，位址池 10.99.0.10 – 10.99.0.50，可存取網段 10.1.0.0/24，新增使用者 amy / Vpn#Amy2026。',
@@ -622,7 +646,8 @@ export const LEVELS2 = [
           for (const id of ['sw-c', 'sw-a', 'sw-b']) if (dev(s, id).sw.stp.on === false) return `${dev(s, id).name} 的 STP 還是關閉的`;
           const root = dev(s, 'sw-c').rt.stp.root[1];
           if (!root) return '三台交換器之間的連線不完整，無法選出根橋';
-          return root === 'sw-c' || `目前的根橋是 ${dev(s, root).name}，請把 SW-Core 的優先權調小`;
+          if (root !== 'sw-c') return `目前的根橋是 ${dev(s, root).name}，請把 SW-Core 的優先權調小`;
+          return ['sw-a', 'sw-b'].every((id) => stpPrio(dev(s, 'sw-c'), 1, true) < stpPrio(dev(s, id), 1, true)) || 'SW-Core 現在是根橋，只是因為三台的優先權一樣、它的 MAC 位址剛好最小：換一台交換器就可能變成別台。把 SW-Core 的優先權調小（例如 4096）';
         },
       },
       { type: 'failover', cut: [['sw-a', 'Gi0/9']], label: 'SW-A 到 Core 的線斷掉時，PC-A 仍然連得到伺服器', test: { type: 'ping', from: 'pc-a', to: 'srv' } },
@@ -743,6 +768,19 @@ export const LEVELS2 = [
       { type: 'failover', down: ['gw-a'], label: 'GW-A 故障時，PC-1 仍然可以上網', test: { type: 'ping', from: 'pc-1', ip: '8.8.8.8' } },
       { type: 'failover', down: ['gw-a'], label: 'GW-A 故障時，PC-2 仍然可以開啟網站', test: { type: 'tcp', from: 'pc-2', name: 'www.example.com', port: 443 } },
       { type: 'failover', down: ['gw-b'], label: 'GW-B 故障時，PC-2 也不受影響', test: { type: 'ping', from: 'pc-2', ip: '8.8.8.8' } },
+      {
+        type: 'check', label: '兩台是同一組備援：虛擬 IP 都是 10.0.10.1，一台 Master、一台 Backup',
+        test(s) {
+          for (const id of ['gw-a', 'gw-b']) {
+            const i = ifc(s, id, 'Gi0/0/1'), v = i.rt.vrrp, name = dev(s, id).name;
+            if (!i.vrrp || !i.vrrp.on || !v) return `${name} 的 Gi0/0/1 還沒有設定虛擬閘道`;
+            if (i.vrrp.vip !== '10.0.10.1') return `${name} 的虛擬 IP 是 ${i.vrrp.vip || '（沒有填）'}，應該是 10.0.10.1`;
+            if (v.odd) return `${name} 和 ${dev(s, v.odd.dev).name} 用同一個虛擬 IP，協定或群組號碼卻不一樣：兩台聽不懂對方，都以為自己是 Master，會搶同一個位址`;
+          }
+          const st = ['gw-a', 'gw-b'].map((id) => ifc(s, id, 'Gi0/0/1').rt.vrrp.state).sort().join();
+          return st === 'backup,master' || '兩台不是一台 Master、一台 Backup：看一下驗證、計時器、群組號碼是不是一樣';
+        },
+      },
     ],
     hints: [
       'GW-A →「介面」→ Gi0/0/1：開啟 VRRP，虛擬 IP 填 10.0.10.1，優先權 110。',
@@ -781,8 +819,8 @@ export const LEVELS2 = [
       D('tower', 'dhcp', { name: 'DHCP 伺服器', pos: [6.5, 2.5], init(d) { d.dhcpScopes = []; } }),
     ], [['pc-a:eth0', 'core:Gi1/0/1'], ['pc-b:eth0', 'core:Gi1/0/2'], ['dhcp:eth0', 'core:Gi1/0/24']]),
     objectives: [
-      { type: 'dhcp', dev: 'pc-a', subnet: '10.0.10.0/24', label: '業務 PC 取得 10.0.10.x' },
-      { type: 'dhcp', dev: 'pc-b', subnet: '10.0.20.0/24', label: '研發 PC 取得 10.0.20.x' },
+      { type: 'dhcp', dev: 'pc-a', subnet: '10.0.10.0/24', server: 'dhcp', range: ['10.0.10.100', '10.0.10.199'], label: '業務 PC 從 DHCP 伺服器取得 10.0.10.100 – .199' },
+      { type: 'dhcp', dev: 'pc-b', subnet: '10.0.20.0/24', server: 'dhcp', range: ['10.0.20.100', '10.0.20.199'], label: '研發 PC 從 DHCP 伺服器取得 10.0.20.100 – .199' },
       { type: 'ping', from: 'pc-a', to: 'pc-b', label: '業務 PC 可以 ping 到研發 PC' },
     ],
     hints: [
@@ -835,6 +873,17 @@ export const LEVELS2 = [
       { type: 'tcp', from: 'pc', to: 'srv', port: 443, via: 'r-txg', label: '台北 PC 經由台中的光纖連到高雄伺服器' },
       { type: 'ping', from: 'srv', to: 'pc', via: 'r-txg', label: '高雄往台北的回程也走台中的光纖' },
       { type: 'failover', cut: [['r-tpe', 'Gi0/0/0']], label: '台北–台中光纖斷線時，自動改走微波', test: { type: 'tcp', from: 'pc', to: 'srv', port: 443 } },
+      {
+        type: 'check', label: '平常只走光纖：微波不在最佳路徑裡（連一半的流量都不走）',
+        test(s) {
+          for (const [id, net, to] of [['r-tpe', '10.3.0.0', '高雄'], ['r-khh', '10.1.0.0', '台北']]) {
+            const rs = routesTo(dev(s, id), parseIp(net) + 1);
+            if (!rs.length) return `${dev(s, id).name} 的路由表裡沒有往${to}的路由`;
+            if (rs.some((r) => r.iface && r.iface.id === 'Gi0/0/1')) return `${dev(s, id).name} 往${to}的最佳路徑${rs.length > 1 ? '有兩條一樣好的，其中一條' : ''}走微波（Gi0/0/1）：Cost 要比繞台中的光纖大`;
+          }
+          return true;
+        },
+      },
     ],
     hints: [
       '台北與高雄的路由器 →「介面」：三個介面都勾選 OSPF（可以參考台中的設定）。',
@@ -893,6 +942,17 @@ export const LEVELS2 = [
       { type: 'dhcp', dev: 'sales', label: '業務 PC 透過 DHCP 取得 IP' },
       { type: 'dhcp', dev: 'guest', label: '訪客筆電透過 DHCP 取得 IP' },
       { type: 'ping', from: 'rd', to: 'guest', label: '研發 PC 可以 ping 到訪客筆電' },
+      {
+        type: 'check', label: 'DHCP 的位址池夠大：研發 100、業務 50、訪客 20 個位址以上',
+        test(s) {
+          for (const [id, n, name] of [['Gi0/0/0', 100, '研發部'], ['Gi0/0/1', 50, '業務部'], ['Gi0/0/2', 20, '訪客']]) {
+            const c = ifc(s, 'rt', id).dhcp, a = parseIp(c.start), b = parseIp(c.end);
+            if (!c.on || a == null || b == null) return `${name}的介面 ${id} 還沒有開 DHCP`;
+            if (b - a + 1 < n) return `${name}的位址池 ${c.start} – ${c.end} 只有 ${Math.max(0, b - a + 1)} 個位址，不夠 ${n} 台用`;
+          }
+          return true;
+        },
+      },
     ],
     hints: [
       '先算遮罩：100 台要 /25（255.255.255.128，126 個位址）；50 台要 /26（255.255.255.192，62 個）；20 台要 /27（255.255.255.224，30 個）。',

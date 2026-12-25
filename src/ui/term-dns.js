@@ -5,7 +5,7 @@ import { fmtIp, parseIp } from '../engine/ip.js';
 import { fmtIp6, parseIp6 } from '../engine/ip6.js';
 import { resolveName, eaiAgain, dnsQuery, dnsSoa, dnsAxfr, dnsXferTick, recompute } from '../engine/sim.js';
 import { isDnsServer, isSecondary, zoneOrigin, zoneSerial, sigOf, secExpired, ptrName, SIG_LIFE } from '../engine/dns.js';
-import { plainStamp } from '../engine/ops.js';
+import { SIM_EPOCH } from '../engine/ops.js';
 import { BIND_EDNS, resolverOf } from '../engine/dnsneg.js';
 import { authSec, authMs, rootNsSig } from '../engine/dnsauth.js';
 import { digOpt, printMessage, printStats, digSize, rrLine, rdText } from './dig-out.js';
@@ -25,11 +25,9 @@ const DNS_PROGS = ['dig', 'delv', 'nslookup', 'host', 'rndc'];
 export const isDnsxLine = (c) => DNS_PROGS.includes(c);
 const ONLY = '這個模擬支援的查詢類型：A（預設）、AAAA、MX、SOA，以及用 IP 反查 (PTR)';
 
-/** RRSIG 的時間：20261231235959 */
+/** RRSIG 的到期與生效時間：20261231235959，一律是 UTC（RFC 4034），和看的人在哪個時區無關 */
 function sigTime(st, dev, at) {
-  const now = plainStamp(st, dev);
-  const base = Date.UTC(now.yyyy, ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'].indexOf(now.mon), now.dd, ...now.time.split(':').map(Number));
-  const x = new Date(base + (at - (st.clock || 0)) * 1000);
+  const x = new Date(SIM_EPOCH + at * 1000);
   const two = (n) => String(n).padStart(2, '0');
   return `${x.getUTCFullYear()}${two(x.getUTCMonth() + 1)}${two(x.getUTCDate())}${two(x.getUTCHours())}${two(x.getUTCMinutes())}${two(x.getUTCSeconds())}`;
 }

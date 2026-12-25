@@ -1,7 +1,7 @@
 // 第十章：故障排除。網路都已經「設定好了」，只是有人改壞了 — 找出問題並修正。
 import { makeDevice as D, makeState, setLine, removeCable, newSsid } from '../engine/model.js';
 import { parseIp, fmtIp } from '../engine/ip.js';
-import { transact, macOf } from '../engine/sim.js';
+import { transact, macOf, vlanAllowed } from '../engine/sim.js';
 import { dev, ifc, swp, link, WEB } from './util.js';
 
 export const CHAPTERS4 = [
@@ -76,6 +76,18 @@ export const LEVELS4 = [
       },
       { type: 'tcp', from: 'nb', to: 'nas', port: 445, label: '新同事的筆電可以開啟 NAS 的共用資料夾' },
       { type: 'dhcp', dev: 'pc-2', subnet: '192.168.1.0/24', label: 'PC-2 仍然能自動取得 IP' },
+      {
+        type: 'check', label: 'DHCP 的位址池避開了所有固定 IP 的設備',
+        test(s) {
+          const c = ifc(s, 'rt', 'Gi0/0/1').dhcp, a = parseIp(c.start), b = parseIp(c.end);
+          if (!c.on || a == null || b == null) return 'Router 的 DHCP 伺服器沒有在發位址';
+          for (const d of Object.values(s.devices)) {
+            const i = d.ifaces.find((x) => x.mode === 'static' && x.rt.ip != null && x.rt.ip >= a && x.rt.ip <= b);
+            if (i) return `${d.name} 的固定 IP ${fmtIp(i.rt.ip)} 還在位址池 ${c.start} – ${c.end} 裡：它哪天關機，這個位址又會被發給別人`;
+          }
+          return true;
+        },
+      },
     ],
     hints: [
       '點 PC-1 或印表機，設定頁面會出現「IP 位址衝突」的警告。再看 Router →「介面」→ Gi0/0/1 的 DHCP 範圍：它從 192.168.1.10 開始發。印表機送修的那幾天，192.168.1.10 就被發給了 PC-1。',
@@ -130,11 +142,27 @@ export const LEVELS4 = [
       { type: 'ping', from: 'pc-s1', to: 'pc-s2', label: '一樓業務可以 ping 到二樓業務' },
       { type: 'ping', from: 'pc-r1', to: 'pc-r2', label: '一樓研發可以 ping 到二樓研發' },
       {
-        type: 'check', label: '上行埠兩端的 Trunk 設定一致（模式與 Native VLAN）',
+        type: 'check', label: '上行埠兩端都是 Trunk，Native VLAN 都是 1',
         test(s) {
           const a = swp(s, 'sw1', 'Gi0/9'), b = swp(s, 'sw2', 'Gi0/9');
           if (a.mode !== 'trunk' || b.mode !== 'trunk') return '上行埠 Gi0/9 兩端都要是 Trunk';
-          return a.native === b.native || `Native VLAN 不一致：SW-1F 是 ${a.native}，SW-2F 是 ${b.native}`;
+          if (a.native !== b.native) return `Native VLAN 不一致：SW-1F 是 ${a.native}，SW-2F 是 ${b.native}`;
+          return +a.native === 1 || `兩端的 Native VLAN 都是 ${a.native}，應該是 1`;
+        },
+      },
+      {
+        type: 'check', label: '業務部都在 VLAN 10、研發部都在 VLAN 20，上行埠兩個 VLAN 都放行',
+        test(s) {
+          for (const [id, v] of [['pc-s1', 10], ['pc-s2', 10], ['pc-r1', 20], ['pc-r2', 20]]) {
+            const l = s.rt.links[id + ':eth0'], pc = l && dev(s, l.dev).sw && swp(s, l.dev, l.port);
+            if (!pc) return `${dev(s, id).name} 沒有接到交換器`;
+            if (+pc.vlan !== v) return `${dev(s, id).name} 接的 ${dev(s, l.dev).name} ${l.port} 在 VLAN ${pc.vlan}，應該是 VLAN ${v}`;
+          }
+          for (const id of ['sw1', 'sw2']) {
+            const no = [10, 20].filter((v) => !vlanAllowed(swp(s, id, 'Gi0/9'), v));
+            if (no.length) return `${dev(s, id).name} 的上行埠 Gi0/9 沒有放行 VLAN ${no.join('、')}`;
+          }
+          return true;
         },
       },
     ],

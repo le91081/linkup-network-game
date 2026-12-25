@@ -40,7 +40,7 @@ export const LEVELS122 = [
   {
     id: 'l229', chapter: 21, title: '新的應用上了 ACI', subtitle: 'Cisco ACI：APIC、Fabric Membership、access policy 與 F0467、Tenant / VRF / BD / EPG、contract 與 zoning rule',
     tags: ['ACI', 'APIC', 'EPG', 'contract', '資料中心', 'VXLAN'],
-    brief: '資料中心的新 pod 是 Cisco ACI：兩台 Spine、兩台 Leaf，全部由 APIC 管理。網購系統的 Web 與 App 伺服器今天上線，設定是另一個團隊在 APIC 上做的：Web-1 接 Leaf-101，Web-2 與 App-1 接 Leaf-102。結果 Leaf-102 上的伺服器全都連不到，Web 也呼叫不到 App 的 API（TCP 8080），APIC 的 Faults 還有紅字。請讓 Web 的兩台都呼叫得到 App 的 API；公司的規範是 EPG 之間只開需要的埠。',
+    brief: '資料中心的新 pod 是 Cisco ACI：兩台 Spine、兩台 Leaf，全部由 APIC 管理。網購系統的 Web 與 App 伺服器今天上線，設定是另一個團隊在 APIC 上做的：Web-1 接 Leaf-101，Web-2 與 App-1 接 Leaf-102。結果 Leaf-102 上的伺服器全都連不到，Web 也呼叫不到 App 的 API（TCP 8080）。請讓 Web 的兩台都呼叫得到 App 的 API；公司的規範是 EPG 之間只開需要的埠。',
     given: [
       ['APIC', 'APIC 叢集有三台，這裡只畫出 apic1（在哪一台設定都一樣）·「Fabric」「Tenants」「Access Policies」「Faults」分頁 · CLI 有 acidiag fnvread、moquery'],
       ['Fabric', 'Spine-201（node 201）、Spine-202（node 202）、Leaf-101（node 101）、Leaf-102（應該是 node 102，名稱 leaf102）· pod 1 · TEP pool 10.0.0.0/16'],
@@ -110,12 +110,16 @@ export const LEVELS122 = [
       { type: 'tcp', from: 'web1', to: 'app1', port: 8080, label: 'Web-1（Leaf-101）呼叫得到 App-1 的 API（TCP 8080，經過 Spine 的 iVXLAN）' },
       { type: 'tcp', from: 'web2', to: 'app1', port: 8080, label: 'Web-2（和 App-1 在同一台 Leaf-102）也呼叫得到 App 的 API' },
       {
-        type: 'check', label: 'EPG 之間只開需要的：Web-1 ping 不到 App-1（ICMP 不在 contract 裡），兩台 Web 之間互通（同一個 EPG）',
+        type: 'check', label: 'EPG 之間只開需要的：Web-1 ping 不到 App-1、連不到 8080 以外的埠（不在 contract 裡），兩台 Web 之間互通（同一個 EPG）',
         test(s) {
           const a = transact(s, 'web1', { proto: 'tcp', dst: parseIp('10.10.20.11'), dport: 8080, quiet: true });
           if (!a.ok) return 'Web-1 還連不到 App-1 的 TCP 8080';
           const p = transact(s, 'web1', { proto: 'icmp', dst: parseIp('10.10.20.11'), quiet: true });
           if (p.ok) return 'Web-1 ping 得到 App-1：contract 放行了 TCP 8080 以外的東西（filter 只要 tcp-8080）';
+          for (const port of [22, 443]) {
+            const q = transact(s, 'web1', { proto: 'tcp', dst: parseIp('10.10.20.11'), dport: port, quiet: true });
+            if (q.ok || q.closed || q.phase === 'reply') return `Web-1 的 TCP ${port} 也送得到 App-1：filter 要只放行目的埠 8080，不是所有的 TCP`;
+          }
           const w = transact(s, 'web2', { proto: 'icmp', dst: parseIp('10.10.10.11'), quiet: true });
           return w.ok || `Web-2 ping 不到 Web-1：${w.reason}`;
         },

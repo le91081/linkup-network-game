@@ -1,7 +1,7 @@
 // FortiGate 的 SD-WAN 分頁：成員、效能 SLA（即時的量測結果）、SD-WAN 規則
 import { h, button, icon } from './dom.js';
 import { inp, sel, toggle, field, note, cardHead, badge, del, grid2, bind } from './form.js';
-import { ZONE, newSdwan, memberHealth } from '../engine/sdwan.js';
+import { ZONE, newSdwan, memberHealth, polIfs } from '../engine/sdwan.js';
 import { parseIp } from '../engine/ip.js';
 
 const isNum = (lo, hi) => (v) => /^\d+(\.\d+)?$/.test(v) && +v >= lo && +v <= hi;
@@ -19,7 +19,7 @@ export function sdwanTab(ctx, body) {
   const s = dev.sdwan;
   const H = memberHealth(state, dev);
   const wans = dev.ifaces.filter((i) => i.bind.t === 'port');
-  const usedBy = (id) => (dev.policies || []).map((p, n) => [p, n]).filter(([p]) => p.srcIf === id || p.dstIf === id).map(([p, n]) => `#${n + 1}「${p.name || '未命名'}」`);
+  const usedBy = (id) => (dev.policies || []).map((p, n) => [p, n]).filter(([p]) => [...polIfs(p.srcIf), ...polIfs(p.dstIf)].includes(id)).map(([p, n]) => `#${n + 1}「${p.name || '未命名'}」`);
   const label = (seq) => { const m = s.members.find((x) => x.seq === seq); const i = m && dev.ifaces.find((x) => x.id === m.iface); return i ? i.label : `成員 ${seq}`; };
   // 區域
   body.append(h('div', { class: 'card' }, cardHead(`SD-WAN 區域 · ${ZONE}`, badge(s.on ? 'on' : 'off', s.on ? '啟用' : '停用')),

@@ -89,7 +89,7 @@ export const LEVELS38 = [
       },
     ],
     hints: [
-      'R1 的 CLI：show ipv6 interface brief、ping 一下網站的 IPv6 位址。辦公室用的是舊業者的前綴：封包出得去，回程卻沒有路（新業者不知道這段前綴在你這裡）。',
+      'R1 的 CLI：show ipv6 route 沒有 ::/0，ping 網站的 IPv6 位址是 % No valid route for destination：IPv6 還沒有預設路由。辦公室用的也還是舊業者的前綴，就算補上預設路由，封包出得去，回程卻沒有路（新業者不知道這段前綴在你這裡）。兩件事都要處理。',
       'WAN：interface gi0/0/0 → ipv6 address autoconfig default（用業者的 RA 自動取得位址與預設路由）→ ipv6 dhcp client pd ISP-PD（向業者要前綴，存成 ISP-PD）。show ipv6 general-prefix 看看拿到哪一段。',
       `辦公室：interface gi0/0/1 → no ipv6 address ${OLD} → ipv6 address ISP-PD ::1:0:0:0:1/64（子網路 1）。`,
       '訪客：interface gi0/0/2 → ipv6 address ISP-PD ::2:0:0:0:1/64（子網路 2）。電腦會依路由器的 RA 自己產生位址 (SLAAC)。',

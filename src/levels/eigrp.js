@@ -1,6 +1,7 @@
 // 第十三章補充：EIGRP（鄰居條件、MD5 驗證、metric 與 feasible successor）
 import { makeDevice as D, makeState } from '../engine/model.js';
 import { parseIp } from '../engine/ip.js';
+import { eigrpAuthKey } from '../engine/eigrp.js';
 import { iosSession } from '../engine/ios.js';
 import { recompute } from '../engine/sim.js';
 import { dev, WEB } from './util.js';
@@ -56,7 +57,7 @@ export const LEVELS49 = [
         test(s) {
           const b = dev(s, 'br'), h = dev(s, 'hq');
           if ((b.routes || []).some((r) => /^10\.1\./.test(r.dst || '') || r.dst === '0.0.0.0')) return 'BR-RT 上有往總公司的靜態路由：規定是要讓 EIGRP 自己學到';
-          const isMd5 = (d) => { const i = d.ifaces.find((x) => x.id === 'Gi0/0/0'); return !!(i && i.eigrpAuth && i.eigrpAuth.md5 && i.eigrpAuth.chain); };
+          const isMd5 = (d) => { const i = d.ifaces.find((x) => x.id === 'Gi0/0/0'), k = i && d.eigrp && eigrpAuthKey(d, i); return !!(k && k.mode === 'md5' && k.str); }; // 傳統模式寫在介面上，named mode 寫在 af-interface
           if (!isMd5(h)) return 'HQ-RT 光纖介面上的 MD5 驗證被拿掉了：總公司規定光纖上的 EIGRP 一定要驗證';
           const e = b.rt && b.rt.eigrp;
           if (!e) return 'BR-RT 沒有在跑 EIGRP';

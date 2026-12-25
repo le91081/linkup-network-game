@@ -228,10 +228,11 @@ export const LEVELS5 = [
       { type: 'login', from: 'adm', ip: '10.0.98.2', proto: 'ssh', user: 'netadmin', pass: 'Sw!tch-Admin-2026', label: '管理員可以用 SSH 登入交換器（netadmin）' },
       { type: 'tcp', from: 'adm', ip: '10.0.98.2', port: 23, expect: false, label: 'Telnet 連不進去' },
       {
-        type: 'check', label: '主機名稱 SW-Floor3、只用 SSH 第 2 版、金鑰至少 2048 位元',
+        type: 'check', label: '主機名稱 SW-Floor3、網域 corp.local、只用 SSH 第 2 版、金鑰至少 2048 位元',
         test(s) {
           const d = dev(s, 'sw'), m = d.mgmt;
           if (d.name !== 'SW-Floor3') return `主機名稱是 ${d.name}，規定是 SW-Floor3`;
+          if (m.domain !== 'corp.local') return `網域名稱是「${m.domain || '（沒有設定）'}」，規定是 corp.local（ip domain name corp.local）`;
           if (!m.sshKey) return '還沒有 RSA 金鑰';
           if (m.sshKey.bits < 2048) return `RSA 金鑰只有 ${m.sshKey.bits} 位元，規定至少 2048`;
           return m.sshVer === 2 ? true : '還要 ip ssh version 2（不接受舊的 SSH 1）';
@@ -309,7 +310,9 @@ export const LEVELS5 = [
       {
         type: 'check', label: '找出並排除瓶頸：設計部的上行線路不再滿載（使用率低於 80%）',
         test(s) {
-          const u = linkUtil(s, 'dsg', 'Gi0/9');
+          // 上行可以換到別的埠：找實際接到 SW-Core、有燈號的那一條（好幾條的話看最忙的）
+          const ports = s.cables.flatMap((c) => (c.a.dev === 'dsg' && c.b.dev === 'core' ? [c.a.port] : c.b.dev === 'dsg' && c.a.dev === 'core' ? [c.b.port] : []));
+          const u = ports.map((p) => linkUtil(s, 'dsg', p)).filter(Boolean).sort((a, b) => b.util - a.util)[0];
           if (!u) return 'SW-Design 的上行線路沒有連線';
           return u.util < 80 ? true : `SW-Design ↔ SW-Core 的使用率 ${Math.round(u.util)}%（${u.note}）`;
         },

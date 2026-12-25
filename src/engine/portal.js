@@ -5,10 +5,9 @@
 // 其他的 HTTP / HTTPS 會被導向入口網頁 (302)，別的流量直接丟掉。
 // 作業系統偵測「需不需要登入」要先查 DNS（captive.apple.com、www.msftconnecttest.com）：DNS 不在 preauth 裡，就不會跳出登入頁面。
 // state.dyn.webauth[設備] = { at（同意的時間）, ssid }；session 逾時 8 小時要重新同意
-import { fmtIp, parseIp } from './ip.js';
+import { fmtIp, netOf, parseCidr, parseIp } from './ip.js';
 
 export const WEBAUTH_TTL = 8 * 3600;
-const ipList = (s) => String(s || '').split(/[,\s]+/).map(parseIp).filter((x) => x != null);
 
 /** 這台設備連著的 Wi-Fi 是不是有訪客入口、而且還沒同意：回傳 { assoc, iface, portal } 或 null */
 export function portalPending(state, d) {
@@ -28,7 +27,7 @@ export function portalGate(state, d, spec) {
   if (!p) return null;
   const portalIp = parseIp(p.portal.ip || '');
   if (spec.dst === portalIp) return null;
-  if (ipList(p.portal.preauth).includes(spec.dst)) return null;
+  if (String(p.portal.preauth || '').split(/[,\s]+/).filter(Boolean).some((x) => { const c = parseCidr(x); return c ? netOf(spec.dst, c.bits) === c.net : parseIp(x) === spec.dst; })) return null; // 可以寫位址，也可以寫網段（8.8.8.8/32）
   const web = spec.proto === 'tcp' && (spec.dport === 80 || spec.dport === 443);
   return web
     ? { redirect: portalIp, reason: `被導向訪客入口網頁${portalIp != null ? ` http://${fmtIp(portalIp)}/` : ''}：還沒有在入口網頁按下同意（HTTP 302）` }

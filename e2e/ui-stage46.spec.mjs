@@ -59,7 +59,7 @@ test('6-25：釣魚信照樣進來、請款單被 DNSBL 丟掉；釣魚網址、
   await boot(page);
   await open(page, 'l215');
   await expect(page.locator('#topbar')).toContainText('6-25');
-  expect(await runAll(page)).toEqual([false, true, true, false, true, false]);
+  expect(await runAll(page)).toEqual([false, true, true, false, true, false, true]);
   await pick(page, 'fw', '安全設定檔');
   const ef = page.locator('#panel .card.ef-prof', { hasText: 'corp-mail' });
   await ef.getByText('FortiGuard 的釣魚網址（信裡的連結）（spamfsphish）').click();
@@ -74,7 +74,7 @@ test('6-25：釣魚信照樣進來、請款單被 DNSBL 丟掉；釣魚網址、
   expect(await page.evaluate(() => { const d = window.linkup.state.devices.fw, p = d.ef['corp-mail']; return [p.action, p.bal, p.opts.includes('spamfsphish'), p.opts.includes('spambal'), d.efBal[1].entries]; }))
     .toEqual(['tag', 1, true, true, [{ pattern: '*@supplier.example', action: 'clear' }]]);
   expect(await scan(page, '#panel', 'HQ-FW 的郵件過濾與允許清單')).toEqual([]);
-  expect(await runAll(page)).toEqual([true, true, true, true, true, true]);
+  expect(await runAll(page)).toEqual([true, true, true, true, true, true, true]);
   await pick(page, 'mx', '郵件伺服器');
   await expect(panel(page)).toContainText('Spam 恭喜中獎');
   await expect(panel(page)).toContainText('被標記的原因');

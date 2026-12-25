@@ -4,7 +4,7 @@
 //
 // 設定：
 //   路由器介面：i.ip6、i.ll6（手動指定的 link-local）、i.ra（送 RA）、i.raM / i.raO（RA 的 M / O 旗標）、
-//     i.raNoAuto（前綴的 A 旗標關掉：ipv6 nd prefix default no-autoconfig）、i.dhcp6（ipv6 dhcp server <位址池>）、
+//     i.raNoAuto（前綴的 A 旗標關掉：ipv6 nd prefix default no-autoconfig）、i.raNoPfx（RA 不放前綴：… no-advertise）、i.dhcp6（ipv6 dhcp server <位址池>）、
 //     i.relay6（ipv6 dhcp relay destination <位址>）、i.acl6In / i.acl6Out（ipv6 traffic-filter <名稱> in | out）
 //   設備：d.routes6 = [{ dst, via, ad }]、d.dhcp6Pools = { 名稱: { prefix, dns: [位址], domain } }、
 //     d.acl6 = { 名稱: [{ seq, action, proto, src, dst, sport, port, icmp }] }（src / dst：'any'、'host <位址>'、'<前綴>/<長度>'）
@@ -25,9 +25,9 @@ import { raBlocked } from './l2sec.js';
 import { forward, isTun, tunMode, GRE_OVERHEAD, svcMatch, transact, SYN_RTO, ephPort, httpConv, REJECT_CODE, selfReject } from './sim.js';
 import { fmtIp } from './ip.js';
 import { CATALOG } from './model.js';
-import { zoneHas } from './sdwan.js';
+import { polOn } from './sdwan.js';
 import { zbfActive, zbfCheck } from './zbf.js';
-import { aclRules } from './policy.js';
+import { aclRules, vtyLimited, mgmtOn } from './policy.js';
 import { sockAccepted, sockEstab, sockTimeWait } from './socks.js';
 import { hasNf, nfHook, nfWhy } from './netfilter.js';
 
@@ -205,7 +205,7 @@ function raOf(state, d, i) {
     const guard = raGuarded(state, e.path);
     if (rd.routing && (rd.v6routing || rd.kind === 'internet' || rd.kind === 'firewall') && r.ra && r.rt.v6 && r.rt.v6.addrs.length) {
       const pfx = r.rt.v6.addrs.find((a) => a.bits === 64) || r.rt.v6.addrs[0];
-      cands.push({ dev: rd.id, iface: r, M: !!r.raM, O: !!r.raO, A: !r.raNoAuto, prefix: net6(pfx.ip, pfx.bits), bits: pfx.bits, ll: r.rt.v6.ll, prio: 'medium', guard, mtu: ip6Mtu(state, rd, r) });
+      cands.push({ dev: rd.id, iface: r, M: !!r.raM, O: !!r.raO, A: !r.raNoAuto && !r.raNoPfx, ...(r.raNoPfx ? { noPfx: true } : {}), prefix: net6(pfx.ip, pfx.bits), bits: pfx.bits, ll: r.rt.v6.ll, prio: 'medium', guard, mtu: ip6Mtu(state, rd, r) });
     } else if (r.rogueRa && r.rt.v6 && r.rt.v6.ll != null) {
       const c = parseCidr6(r.rogueRa.prefix || '');
       if (c) cands.push({ dev: rd.id, iface: r, M: false, O: false, A: true, prefix: net6(c.ip, c.bits), bits: c.bits, ll: r.rt.v6.ll, prio: r.rogueRa.prio || 'high', rogue: true, guard });
@@ -254,7 +254,7 @@ export function recompute6(state, logEvent = () => {}, computeEigrp6 = () => {},
       if (mode6(d, i) !== 'auto' || v.ll == null) continue;
       const ra = raOf(state, d, i);
       if (!ra) { v.note = '沒有收到 Router Advertisement — 路由器要啟用 IPv6 路由，並在這個網段的介面上開啟 RA'; continue; }
-      v.ra = { dev: ra.dev, M: ra.M, O: ra.O, A: ra.A, prefix: ra.prefix, bits: ra.bits, rogue: !!ra.rogue, prio: ra.prio, ...(ra.mtu ? { mtu: ra.mtu } : {}) }; // mtu：RA 的 MTU 選項（路由器那個介面的 ipv6 mtu）
+      v.ra = { dev: ra.dev, M: ra.M, O: ra.O, A: ra.A, prefix: ra.prefix, bits: ra.bits, rogue: !!ra.rogue, prio: ra.prio, ...(ra.noPfx ? { noPfx: true } : {}), ...(ra.mtu ? { mtu: ra.mtu } : {}) }; // mtu：RA 的 MTU 選項（路由器那個介面的 ipv6 mtu）
       // 每一個收到的 RA 都產生一個 SLAAC 位址（同一張網卡同時有合法與冒牌的前綴）
       for (const x of ra.all) if (x.A && x.bits === 64 && !v.addrs.some((a) => net6(a.ip, 64) === x.prefix)) v.addrs.push({ ip: privacy6(d) ? x.prefix | stableIid(d, i, x.prefix) : eui64(x.prefix, i.rt.mac), bits: 64, src: 'slaac', ...(x.rogue ? { rogue: true } : {}) });
       // 路由器要寫 ipv6 address autoconfig default 才會把 RA 的路由器當成預設路由
@@ -300,7 +300,7 @@ export function recompute6(state, logEvent = () => {}, computeEigrp6 = () => {},
         const v = i.rt.v6;
         for (const a of v.addrs) if (a.src !== 'dhcp6') r.push({ net: net6(a.ip, a.bits), bits: a.bits, via: null, iface: i, type: 'C', ad: 0, metric: 0 });
         // RA 公告的前綴是「在這條鏈路上」(on-link)：A 旗標關掉、只有 DHCPv6 的 /128 位址時，同網段照樣直接送
-        if (v.ra && !r.some((x) => x.type === 'C' && x.iface === i && x.net === v.ra.prefix && x.bits === v.ra.bits)) r.push({ net: v.ra.prefix, bits: v.ra.bits, via: null, iface: i, type: 'C', ad: 0, metric: 0, onlink: true });
+        if (v.ra && !v.ra.noPfx && !r.some((x) => x.type === 'C' && x.iface === i && x.net === v.ra.prefix && x.bits === v.ra.bits)) r.push({ net: v.ra.prefix, bits: v.ra.bits, via: null, iface: i, type: 'C', ad: 0, metric: 0, onlink: true });
         if (v.gw != null && v.ll != null) r.push({ net: 0n, bits: 0, via: v.gw, iface: i, type: 'S', ad: 1, metric: 0, nd: v.ra != null });
       }
       for (const s of d.routes6 || []) {
@@ -496,7 +496,7 @@ function mgmt6(dev, inIf, pkt, quiet) {
     const acc = Array.isArray(inIf.access6) ? inIf.access6 : [];
     return acc.includes(k) ? '' : `${dev.name} 的 ${inIf.label} 介面沒有開放 IPv6 的 ${name} 管理：IPv6 要在介面的 config ipv6 底下設 ip6-allowaccess（現在是${acc.length ? '「' + acc.join(' ') + '」' : '空的'}；IPv4 的 allowaccess 不管 IPv6）`;
   }
-  if (!m[k]) return `${dev.name} 沒有開啟 ${name} 管理服務（連線被拒絕）`;
+  if (!mgmtOn(dev, k)) return `${dev.name} 沒有開啟 ${name} 管理服務（連線被拒絕）`;
   const cisco = !dev.locked && (CATALOG[dev.model] || {}).vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind);
   if (k === 'ssh' && cisco && !(m.sshKey && m.sshKey.bits >= 768)) return `${dev.name} 的 SSH 沒有啟用（連線被拒絕）：${m.sshKey ? 'RSA 金鑰只有 ' + m.sshKey.bits + ' 位元，SSH 2 至少要 768' : '還沒有 RSA 金鑰。先設定 ip domain name，再 crypto key generate rsa modulus 2048'}`;
   if (m.acl6Vty) {
@@ -778,7 +778,7 @@ function fw6Filter(dev, inIf, outIf, pkt) {
     if (s === 'all' || s === 'any') return true;
     return s.split(/[,\s]+/).some((x) => { const c = parseCidr6(x.includes('/') ? x : x + '/128'); return c && net6(ip, c.bits) === net6(c.ip, c.bits); });
   };
-  const ifOk = (p) => (p.srcIf === 'any' || p.srcIf === inIf.id || zoneHas(dev, p.srcIf, inIf)) && (p.dstIf === 'any' || p.dstIf === outIf.id || zoneHas(dev, p.dstIf, outIf));
+  const ifOk = (p) => polOn(dev, p.srcIf, inIf) && polOn(dev, p.dstIf, outIf);
   const list = dev.policies || [];
   for (let n = 0; n < list.length; n++) {
     const p = list[n];
@@ -1046,7 +1046,7 @@ export function transact6(state, fromId, dst, spec = {}) {
   }
   const refuse = deliver6(state, target, req, a.rxIf, ctx.quiet);
   // 只限制了 IPv4 的管理來源（access-class / trusted hosts）：IPv6 的連線不受它限制
-  if (!refuse && proto === 'tcp' && target.mgmt && target.kind !== 'firewall' && (req.dport === 22 || req.dport === 23) && String(target.mgmt.allow || '').trim() && !target.mgmt.acl6Vty) {
+  if (!refuse && proto === 'tcp' && target.mgmt && target.kind !== 'firewall' && (req.dport === 22 || req.dport === 23) && vtyLimited(target) && !target.mgmt.acl6Vty) {
     ctx.log.push({ dev: a.dev, kind: 'info', text: `${target.name} 的 line vty 只有 access-class（IPv4）：它不管 IPv6 的連線，所以 ${fmtIp6(from)} 連得進來。要限制 IPv6 的來源，line vty 底下還要設 ipv6 access-class <IPv6 ACL> in` });
   }
   if (refuse) {

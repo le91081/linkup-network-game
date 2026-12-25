@@ -1,9 +1,9 @@
 // 第 10 章補充：故障排除（OSPF 鄰居、STP 根橋、VPN 通了卻不通）
 import { makeDevice as D, makeState, setLine } from '../engine/model.js';
-import { parseIp, netOf } from '../engine/ip.js';
+import { fmtIp, parseIp, netOf } from '../engine/ip.js';
 import { iosSession } from '../engine/ios.js';
-import { recompute } from '../engine/sim.js';
-import { ospfPassive } from '../engine/ospf.js';
+import { recompute, resolveName } from '../engine/sim.js';
+import { ospfAuthOf, ospfPassive } from '../engine/ospf.js';
 import { dev, ifc, swp, WEB } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
@@ -19,7 +19,7 @@ export const LEVELS15 = [
     id: 'l66', chapter: 10, title: '分公司的 OSPF 鄰居起不來', subtitle: '驗證金鑰、被動介面與 network 敘述', tags: ['OSPF', '鄰居', 'MD5 驗證', 'passive-interface'],
     brief: '週末換了兩家分公司的路由器，週一早上兩邊都連不到總公司的 ERP。三台路由器都「有設 OSPF」，可是總公司的路由表裡一筆分公司的路由也沒有。請從鄰居關係開始查，讓兩家分公司都回到線上；公司規定 WAN 上的 OSPF 一定要驗證。',
     given: [
-      ['HQ ↔ BR-1', '10.255.1.0/30（MD5 驗證，key 1）'], ['HQ ↔ BR-2', '10.255.2.0/30'], ['ERP', '10.0.0.10（總公司）'],
+      ['HQ ↔ BR-1', '10.255.1.0/30（MD5 驗證，key 1）'], ['HQ ↔ BR-2', '10.255.2.0/30（MD5 驗證，key 1）'], ['ERP', '10.0.0.10（總公司）'],
       ['BR-1 / BR-2 的網段', '10.1.0.0/24 / 10.2.0.0/24'], ['OSPF 金鑰', 'key 1：Br@nch#1'],
     ],
     learn: [
@@ -34,7 +34,7 @@ export const LEVELS15 = [
         rtr('isr4331', 'hq', 'HQ-RT', [0, -5], (d) => {
           ip4(d, 'Gi0/0/0', '10.255.1.1', '255.255.255.252'); ip4(d, 'Gi0/0/1', '10.0.0.1'); ip4(d, 'Gi0/0/2', '10.255.2.1', '255.255.255.252');
           d.ospfNets = [ospfNet('10.0.0.0/8', 0)]; d.ospfPassive = ['Gi0/0/1'];
-          Object.assign(d.ifaces.find((i) => i.id === 'Gi0/0/0'), { ospfAuth: 'md5', ospfKey: { id: 1, key: 'Br@nch#1' } });
+          for (const p of ['Gi0/0/0', 'Gi0/0/2']) Object.assign(d.ifaces.find((i) => i.id === p), { ospfAuth: 'md5', ospfKey: { id: 1, key: 'Br@nch#1' } });
         }),
         rtr('isr4321', 'br1', 'BR-1', [-8, 1], (d) => {
           ip4(d, 'Gi0/0/0', '10.255.1.2', '255.255.255.252'); ip4(d, 'Gi0/0/1', '10.1.0.1');
@@ -46,6 +46,7 @@ export const LEVELS15 = [
           ip4(d, 'Gi0/0/0', '10.255.2.2', '255.255.255.252'); ip4(d, 'Gi0/0/1', '10.2.0.1');
           // 新的範本：所有介面預設被動，但忘了打開 WAN；LAN 的 network 敘述也漏了
           d.ospfNets = [ospfNet('10.255.2.0/30', 0)]; d.ospfPassiveDefault = true; d.ospfNoPassive = [];
+          Object.assign(d.ifaces.find((i) => i.id === 'Gi0/0/0'), { ospfAuth: 'md5', ospfKey: { id: 1, key: 'Br@nch#1' } });
         }),
         D('tower', 'erp', { name: 'ERP 伺服器', pos: [0, 1.5], ip: '10.0.0.10', gw: '10.0.0.1', services: WEB }),
         D('pc', 'pc1', { name: 'BR-1 的 PC', pos: [-8, 6], ip: '10.1.0.10', gw: '10.1.0.1' }),
@@ -64,8 +65,15 @@ export const LEVELS15 = [
         },
       },
       {
-        type: 'check', label: 'HQ ↔ BR-1 的 OSPF 仍然有 MD5 驗證',
-        test: (s) => (['hq', 'br1'].every((id) => ifc(s, id, 'Gi0/0/0').ospfAuth === 'md5') ? true : 'WAN 上的 OSPF 驗證被拿掉了：公司規定要驗證，請把金鑰改成一樣，而不是關掉驗證'),
+        type: 'check', label: '兩條 WAN 上的 OSPF 都仍然有 MD5 驗證，而且有設金鑰',
+        test(s) {
+          for (const [id, p, who] of [['hq', 'Gi0/0/0', 'HQ-RT 往 BR-1'], ['br1', 'Gi0/0/0', 'BR-1'], ['hq', 'Gi0/0/2', 'HQ-RT 往 BR-2'], ['br2', 'Gi0/0/0', 'BR-2']]) {
+            const i = ifc(s, id, p);
+            if (ospfAuthOf(dev(s, id), i, 0).t !== 'md5') return `${who}（${p}）的 OSPF 驗證被拿掉了：公司規定要驗證，請把金鑰改成一樣，而不是關掉驗證`;
+            if (!(i.ospfKey || {}).key) return `${who}（${p}）開了 MD5 驗證，卻沒有金鑰（用的是編號 0 的空金鑰）：和沒有驗證一樣`;
+          }
+          return true;
+        },
       },
       { type: 'check', label: 'BR-2 接使用者的 LAN 仍然是被動介面', test: (s) => (ospfPassive(dev(s, 'br2'), ifc(s, 'br2', 'Gi0/0/1')) ? true : 'BR-2 的 Gi0/0/1 接的是使用者，應該保持被動（不送 Hello）') },
     ],
@@ -85,7 +93,7 @@ export const LEVELS15 = [
   // ─────────────────────────────────────────────── STP 根橋
   {
     id: 'l67', chapter: 10, title: '流量為什麼繞去實驗室', subtitle: 'STP 根橋位置與 Root Guard', tags: ['STP', '根橋', 'Root Guard', '橋接器優先權'],
-    brief: '這週大家都說 2 樓連伺服器特別慢。追蹤之後發現 2 樓到機房的流量竟然繞經實驗室那台測試用的交換器——它前幾天被人接上了 1 樓和 2 樓的交換器。實驗室的交換器同事還要用，不能拔掉；請讓根橋回到核心交換器，並確保以後實驗室再怎麼設定，也搶不走根橋。',
+    brief: '這週大家都說 1 樓連伺服器特別慢。追蹤之後發現 1 樓到機房的流量竟然繞經實驗室那台測試用的交換器——它前幾天被人接上了 1 樓和 2 樓的交換器。實驗室的交換器同事還要用，不能拔掉；請讓根橋回到核心交換器，並確保以後實驗室再怎麼設定，也搶不走根橋。',
     given: [
       ['SW-Core', '核心交換器（機房），應該是根橋'], ['Lab 測試交換器', '接在 SW-1F 與 SW-2F 的 Gi0/10，設定可以改，但不能拔'],
       ['伺服器', '192.168.1.10（接在 SW-Core）'], ['網段', '192.168.1.0/24'],
@@ -114,8 +122,8 @@ export const LEVELS15 = [
     },
     objectives: [
       { type: 'check', label: 'SW-Core 是根橋', test: (s) => { const r = (dev(s, 'core').rt.stp || { root: {} }).root[1]; return r === 'core' || `目前的根橋是 ${r ? dev(s, r).name : '（沒有）'}`; } },
-      { type: 'tcp', from: 'pc2', to: 'srv', port: 443, avoid: 'lab', label: '2F PC 到伺服器不再繞經實驗室' },
-      { type: 'tcp', from: 'pc1', to: 'srv', port: 443, avoid: 'lab', label: '1F PC 到伺服器不經過實驗室' },
+      { type: 'tcp', from: 'pc2', to: 'srv', port: 443, avoid: 'lab', label: '2F PC 到伺服器不經過實驗室' },
+      { type: 'tcp', from: 'pc1', to: 'srv', port: 443, avoid: 'lab', label: '1F PC 到伺服器不再繞經實驗室' },
       { type: 'tcp', from: 'labpc', to: 'srv', port: 443, label: '實驗室的筆電還是連得到伺服器' },
       {
         type: 'check', label: 'SW-1F、SW-2F 接實驗室的埠都開了 Root Guard',
@@ -335,7 +343,17 @@ export const LEVELS15 = [
           return !bad.length || `${bad.map((r) => `${r.name} (${r.type}) 的 TTL 是 ${r.ttl} 秒`).join('、')}：超過 300 秒`;
         },
       },
-      { type: 'tcp', from: 'pc-c', name: 'www.corp.local', port: 443, via: 'new', label: '大家連到的是新主機' },
+      {
+        type: 'check', label: '三台電腦連到的都是新主機',
+        test(s) {
+          for (const id of ['pc-a', 'pc-b', 'pc-c']) {
+            const q = resolveName(s, id, 'www.corp.local');
+            if (!q.ok) return `${dev(s, id).name} 查不到 www.corp.local：${q.reason}`;
+            if (q.ip !== parseIp('10.0.2.20')) return `${dev(s, id).name} 連的還是 ${fmtIp(q.ip)}，不是新主機 10.0.2.20（看一下它的 DNS 快取）`;
+          }
+          return true;
+        },
+      },
     ],
     hints: [
       'PC-A 的終端機：nslookup www.corp.local 回答的是 10.0.2.20（新的），可是 ping www.corp.local 卻是 10.0.2.10。nslookup 直接問伺服器；ping 和瀏覽器用的是本機的 DNS 快取。',

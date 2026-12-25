@@ -254,7 +254,7 @@ function frameBytes6(f, eth, tag) {
       // RA：16 個位元組的標頭，加上三個選項（來源的 MAC、MTU、前綴）
       const [p, bits] = String(m.prefix || '::/64').split('/');
       l4 = [134, 0, 0, 0, 64, (m.m ? 0x80 : 0) | (m.o ? 0x40 : 0) | (m.pref === 'high' ? 0x08 : m.pref === 'low' ? 0x18 : 0), ...u16(m.life ?? 1800), ...u32(0), ...u32(0),
-        1, 1, ...macBytes(m.lla), 5, 1, 0, 0, ...u32(m.mtu || 1500), 3, 4, +bits || 64, 0x80 | (m.a ? 0x40 : 0), ...u32(2592000), ...u32(604800), 0, 0, 0, 0, ...ip6Bytes(p)];
+        1, 1, ...macBytes(m.lla), 5, 1, 0, 0, ...u32(m.mtu || 1500), ...(m.prefix === null ? [] : [3, 4, +bits || 64, 0x80 | (m.a ? 0x40 : 0), ...u32(2592000), ...u32(604800), 0, 0, 0, 0, ...ip6Bytes(p)])];
     } else if (m.type === 'na') l4 = [136, 0, 0, 0, (m.r ? 0x80 : 0) | (m.s ? 0x40 : 0) | (m.o ? 0x20 : 0), 0, 0, 0, ...ip6Bytes(m.target), 2, 1, ...macBytes(m.lla)];
     else if (m.type === 'unreach' || m.type === 'timex' || m.type === 'toobig') {
       // 錯誤訊息：type、code、檢查碼、4 個位元組（Packet Too Big 放的是下一段的 MTU，其他的沒用到），後面接著原本的封包（從 IPv6 標頭開始，放得下多少就放多少）

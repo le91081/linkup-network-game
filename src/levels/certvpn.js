@@ -102,11 +102,15 @@ export const LEVELS29 = [
         },
       },
       {
-        type: 'check', label: 'VPN 仍然用憑證驗證（兩端的 ikev2 profile 都是 rsa-sig）',
+        type: 'check', label: 'VPN 仍然用憑證驗證（兩端 Tunnel0 用的 ikev2 profile 都是 rsa-sig）',
         test(s) {
           for (const id of ['hq', 'br']) {
-            const p = ((dev(s, id).ikev2 || {}).profs || {}).PROF || {};
-            if (p.authL !== 'rsa-sig' || p.authR !== 'rsa-sig') return `${dev(s, id).name} 的 ikev2 profile PROF 不是 authentication local / remote rsa-sig：不能改回預先共用金鑰`;
+            // 看 Tunnel0 實際引用的那一個：另外建一個預先共用金鑰的 profile、換上去也不行
+            const d = dev(s, id), i = d.ifaces.find((x) => x.id === 'Tu0'), ip = i && i.tun && (d.ipsecProfiles || {})[i.tun.prot];
+            if (!ip) return `${d.name} 的 Tunnel0 沒有 tunnel protection`;
+            if (!ip.ikev2) return `${d.name} 的 IPsec profile ${i.tun.prot} 沒有 set ikev2-profile：會退回 IKEv1 的預先共用金鑰`;
+            const p = ((d.ikev2 || {}).profs || {})[ip.ikev2] || {};
+            if (p.authL !== 'rsa-sig' || p.authR !== 'rsa-sig') return `${d.name} 的 Tunnel0 用的 ikev2 profile ${ip.ikev2} 不是 authentication local / remote rsa-sig：不能改回預先共用金鑰`;
           }
           return true;
         },

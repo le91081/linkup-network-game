@@ -1,6 +1,6 @@
 // VPN 通道：IKE 的兩個階段、提案與金鑰比對、SA 的壽命與 DPD、封包要走哪一條通道
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
-import { fmtIp, netOf, parseIp } from '../ip.js';
+import { fmtIp, isPrivate, netOf, parseIp } from '../ip.js';
 import { cidrList, selMatch } from './core.js';
 import { findOwner } from './forward.js';
 import { leaseFrom, lookupRoute } from './l3.js';
@@ -55,7 +55,7 @@ const p1set = (d, t) => {
       return pr ? pr.encs.flatMap((e) => pr.hashes.flatMap((hh) => pr.dhs.map((g) => `${e.toUpperCase()} / ${hh.toUpperCase()} / DH ${g}`))) : [];
     })))];
   }
-  if (ikeVer(d, t) === 1 && d.isakmp && d.isakmp.length) return d.isakmp.map(P1);
+  if (ikeVer(d, t) === 1 && d.isakmp && d.isakmp.length) return [...d.isakmp].sort((a, b) => a.n - b.n).map(P1);
   const props = t.props && t.props.length ? t.props.map((x) => x.split('-')) : [[t.enc || 'aes128', t.hash || 'sha1']];
   const dhs = t.dhs && t.dhs.length ? t.dhs : [t.dh || '2'];
   return props.flatMap(([e, h]) => dhs.map((g) => `${e.toUpperCase()} / ${h.toUpperCase()} / DH ${g}`));
@@ -115,6 +115,15 @@ function certAuth(state, A, ta, B, tb, ipA, ipB) {
     }
   }
   return null;
+}
+/**
+ * 兩端實際談成的參數（照這一端的優先順序，第一個兩邊都有的）：{ ver, p1, p2, pfs, psk, auth }。
+ * pfs 是 '14' 這種群組、'' 是不做 PFS、null 是兩端不同（IKEv2 第一次重新協商才會失敗）
+ */
+function agreed(da, ta, db, tb) {
+  const pick = (a, b) => a.find((x) => b.includes(x)) || '';
+  const full = pick(p2set(ta), p2set(tb)), bare = pick(strip6(p2set(ta)), strip6(p2set(tb)));
+  return { ver: ikeVer(da, ta), p1: pick(p1set(da, ta), p1set(db, tb)), p2: strip6([full || bare])[0], pfs: full ? (/ \/ PFS (\d+)$/.exec(full) || ['', ''])[1] : null, psk: needsPsk(da, ta) ? pskOf(da, ta) : null, auth: [authL(da, ta), authR(da, ta)] };
 }
 function pskMatch(da, ta, db, tb) {
   const a = pskOf(da, ta), b = pskOf(db, tb);
@@ -272,7 +281,8 @@ export function prepTunnels(state) {
   for (const T of all) {
     if (T.why || T.responder) continue;
     const pd = findOwner(state, T.peerIp);
-    if (pd && all.some((x) => x.dev === pd.id && x.peerIp === T.localIp)) continue;
+    // 對端設定的就是這一端自己的公用位址：不用試（私有位址就算寫得一樣，中間還是可能有 NAT）
+    if (pd && !isPrivate(T.localIp) && all.some((x) => x.dev === pd.id && x.peerIp === T.localIp)) continue;
     const r = transact(state, T.dev, { proto: 'udp', dst: T.peerIp, dport: 500, sport: 500, quiet: true });
     if (r.ok && r.seenSrc != null && r.seenSrc !== T.localIp) {
       const by = findOwner(state, r.seenSrc);
@@ -282,7 +292,7 @@ export function prepTunnels(state) {
   for (const T of all) {
     if (T.why) continue;
     let pd = findOwner(state, T.peerIp);
-    let P = pd && (all.find((x) => x.dev === pd.id && x.peerIp === T.localIp && !!x.vti === !!T.vti) || all.find((x) => x.dev === pd.id && x.peerIp === T.localIp));
+    let P = pd && !T.nat && (all.find((x) => x.dev === pd.id && x.peerIp === T.localIp && !!x.vti === !!T.vti) || all.find((x) => x.dev === pd.id && x.peerIp === T.localIp));
     // 這一端在 NAT 後面：對端的設定要指向 NAT 之後的位址
     if (!P && T.nat) { const Q = all.find((x) => x.dev === T.nat.peerDev && x.peerIp === T.nat.seen); if (Q) { P = Q; pd = state.devices[Q.dev]; } }
     // 對端在 NAT 後面：設定的對端位址是那台 NAT 設備的公用位址，真正的對端由它主動來連
@@ -290,7 +300,8 @@ export function prepTunnels(state) {
     if (!P) { const Q = all.find((x) => x.nat && x.nat.seen === T.peerIp && x.peerIp === T.localIp && x.nat.peerDev === T.dev); if (Q) { P = Q; pd = state.devices[Q.dev]; viaNat = Q.nat; } }
     const nat = T.nat || viaNat;
     if (!pd) { T.why = `對端 ${fmtIp(T.peerIp)} 沒有回應`; T.dead = true; }
-    else if (!P && T.nat) T.why = `這一端在 NAT 後面：${pd.name} 看到的來源位址是 ${fmtIp(T.nat.seen)}（不是 ${fmtIp(T.localIp)}），它那一端的通道設定要指向 ${fmtIp(T.nat.seen)}`;
+    else if (!P && T.nat) T.why = `這一端在 NAT 後面：${state.devices[T.nat.peerDev].name} 看到的來源位址是 ${fmtIp(T.nat.seen)}（不是 ${fmtIp(T.localIp)}），它那一端的通道設定要指向 ${fmtIp(T.nat.seen)}`;
+    else if (P && !viaNat && P.nat && P.nat.seen !== T.peerIp) T.why = `${pd.name} 在 NAT 後面：它送來的 IKE 封包來源是 ${fmtIp(P.nat.seen)}，這裡設定的對端卻是 ${fmtIp(T.peerIp)}（找不到 ${fmtIp(P.nat.seen)} 的金鑰與 peer）`;
     else if (!P) T.why = `${pd.name} 上沒有指向 ${fmtIp(T.localIp)} 的通道設定`;
     else if (P.cfg.off) T.why = `${pd.name} 那一端的通道已停用`;
     else if (ikeVer(state.devices[T.dev], T.cfg) !== ikeVer(pd, P.cfg)) {
@@ -320,6 +331,7 @@ export function prepTunnels(state) {
       else if (!r2.ok) { T.why = `偵測到 NAT（對端看到的來源是 ${fmtIp(nat.seen)}），IKE 改用 UDP 4500 (NAT-T)，但 UDP 4500 過不去：${r2.reason}`; T.dead = true; }
       else {
         T.peer = P;
+        T.sa = agreed(state.devices[T.dev], T.cfg, pd, P.cfg);
         if (nat) T.natInfo = { seen: nat.seen, by: nat.by, natT: !!natT, behind: !!T.nat };
         if (natT) T.natT = true;
         // IKEv2：兩端的 PFS 不同時，現在建得起來，第一次重新協商才會失敗

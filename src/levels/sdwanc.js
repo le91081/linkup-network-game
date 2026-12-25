@@ -62,8 +62,8 @@ export const LEVELS120 = [
           'system', `system-ip ${e.sys}`, `site-id ${e.site}`, `organization-name ${b3 ? 'Linkup-Lab' : ORG}`, `vbond ${VBOND}`, 'exit',
           'sdwan', 'interface GigabitEthernet0/0/0', 'tunnel-interface', 'encapsulation ipsec', 'color biz-internet', 'allow-service all', 'exit', 'exit', 'omp', 'no shutdown', 'exit', 'exit']);
       }
-      // Manager 的 WAN Edge 清單：Branch-3 的序號上傳了，但還在 staging（還沒有改成 valid）
-      s.devices.mgr.sdwc.edges = [['hq', 'valid'], ['b1', 'valid'], ['b3', 'staging']].map(([id, st]) => ({ serial: serialOf(s.devices[id]), model: 'C8300-1N1S-4T2X', state: st }));
+      // Manager 的 WAN Edge 清單：Branch-3 的序號上傳了，但還是 invalid（還沒有改成 valid）
+      s.devices.mgr.sdwc.edges = [['hq', 'valid'], ['b1', 'valid'], ['b3', 'invalid']].map(([id, st]) => ({ serial: serialOf(s.devices[id]), model: 'C8300-1N1S-4T2X', state: st }));
       recompute(s);
       return s;
     },
@@ -110,7 +110,7 @@ export const LEVELS120 = [
     ],
     hints: [
       'Branch-3：show sdwan control connection-history，錯誤碼 CTORGNMMIS 是憑證的 organization-name 對不上。system → organization-name LinkUp-Lab（大小寫要一樣）。',
-      '再看一次是 CRTREJSER：Validator 拒絕了這個序號。點 Manager →「WAN Edge 清單」，把 Branch-3 的序號從 staging 改成 valid。',
+      '再看一次是 CRTREJSER：Validator 拒絕了這個序號。點 Manager →「WAN Edge 清單」，把 Branch-3 的序號從 invalid 改成 valid。',
       '控制連線與 BFD 都起來了，可是總部學不到 10.13.0.0/24：Branch-3 的 LAN 還在 VPN 0。interface GigabitEthernet0/0/1 → vrf forwarding 10 → ip address 10.13.0.1 255.255.255.0（改 VRF 會清掉位址）。',
     ],
     solve(s) {

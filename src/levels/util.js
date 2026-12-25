@@ -2,6 +2,9 @@
 import { addCable, peerOf } from '../engine/model.js';
 import { isCiscoOs } from '../engine/files.js';
 import { iosDirty, saveStartup } from '../engine/ios.js';
+import { logEvent } from '../engine/ops.js';
+import { recompute, runObjective, transact } from '../engine/sim.js';
+import { fmtIp } from '../engine/ip.js';
 
 /**
  * 每一關的設備都已經由「前任管理員」設好的東西（index.js 在每一關的 setup() 之後套用；
@@ -25,6 +28,48 @@ export function levelDefaults(s) {
 }
 
 export const dev = (s, id) => s.devices[id];
+/** 關卡開始之前就有的紀錄：rows 是 [{ dev, ago: 幾秒前, sev, tag, msg }]，照時間先後寫進設備的緩衝區（有設 Syslog 的也送過去），其他執行期的狀態重新開始 */
+export function oldLogs(s, rows, { sent = null } = {}) {
+  delete s.dyn; delete s.rt;
+  s.clock = -Math.max(...rows.map((r) => r.ago)) - 60;
+  recompute(s);
+  delete s.dyn.log; delete s.dyn.syslog;
+  s.dyn.log = {};
+  for (const r of rows) { s.clock = -r.ago; logEvent(s, s.devices[r.dev], r.sev, r.tag, r.msg); }
+  // sent(r)：這一筆當時有送到 Syslog 伺服器（路由還通的時候）
+  if (sent) {
+    for (const m of (s.dyn.outbox || []).filter((x, k) => sent(rows[k]))) {
+      const r = transact(s, m.dev, { proto: 'udp', dst: m.srv, dport: 514, quiet: true }), at = rows[(s.dyn.outbox || []).indexOf(m)];
+      if (r.ok) ((s.dyn.syslog ||= {})[r.responder] ||= []).push({ n: m.n, t: -at.ago, ip: fmtIp(r.seenSrc ?? r.srcIp), dev: m.dev, sev: m.sev, line: `<${184 + m.sev}>${m.n}: ${m.line}` });
+    }
+  }
+  const { log, logSeq, syslog } = s.dyn;
+  s.dyn = { boot: true, log, logSeq, ...(syslog ? { syslog } : {}) };
+  delete s.rt; s.clock = 0;
+  for (const d of Object.values(s.devices)) delete d.rt;
+  return s;
+}
+/** 目標：這條連線要被擋下來，而且擋它的要是 by（原因的文字符合 re）—— 別的設定順便擋掉的不算 */
+export const stoppedBy = (label, spec, re, by) => ({
+  type: 'check', label,
+  test(s) {
+    const r = runObjective(s, { ...spec, expect: false });
+    return !r.pass ? r.reason : re.test(r.reason) || `連線是被擋下了，可是擋它的不是${by}：${r.reason}`;
+  },
+});
+/**
+ * 目標：這條 IPsec 通道（s.devices[…].rt.tunnels 裡的一筆）實際談成的加密要符合規定，不符合就回傳原因。
+ * want：{ p1: 'AES256 / SHA256 / DH 14', p2: 'AES256 / SHA256', pfs: '14', psk: '…', psk 不符時的說明不印金鑰 }
+ */
+export function saBad(d, T, want) {
+  const where = `${d.name}${T ? ' 的 ' + T.name : ''}`;
+  if (!T || !T.up || !T.sa) return `${where} 沒有建立 IPsec SA${T && T.why ? '：' + T.why : ''}`;
+  if (want.p1 && T.sa.p1 !== want.p1) return `${where} 的 IKE 談成的是 ${T.sa.p1}，規定是 ${want.p1}`;
+  if (want.p2 && T.sa.p2 !== want.p2) return `${where} 的 IPsec 談成的是 ${T.sa.p2}，規定是 ${want.p2}`;
+  if (want.pfs != null && T.sa.pfs !== want.pfs) return T.sa.pfs == null ? `${where}：兩端的 PFS 設定不同，規定是 DH ${want.pfs}` : `${where} ${T.sa.pfs ? `的 PFS 是 DH ${T.sa.pfs}` : '沒有開 PFS'}，規定是 DH ${want.pfs}`;
+  if (want.psk && T.sa.psk && (T.sa.psk.loc !== want.psk || T.sa.psk.rem !== want.psk)) return `${where} 用的預先共用金鑰不是規定的那一把`;
+  return '';
+}
 export const ifc = (s, id, iid) => dev(s, id).ifaces.find((i) => i.id === iid);
 export const link = (s, a, b, kind) => {
   const [ad, ap] = a.split(':'), [bd, bp] = b.split(':');

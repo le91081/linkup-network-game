@@ -45,7 +45,7 @@ export function eemDrain(state, logEvent) {
     const H = ((state.dyn.eemHist ||= {})[d.id] ||= []);
     if (done.has(e.dev + '/' + e.name)) continue;
     done.add(e.dev + '/' + e.name);
-    const acts = eemActions(a), out = runner(state, d, acts.filter((x) => x.t === 'cli').map((x) => x.v));
+    const acts = eemActions(a), out = runner(state, d, acts.filter((x) => x.t === 'cli').map((x) => x.v), e.name);
     H.push({ at: state.clock, name: e.name, why: e.why, ...(out && out.error ? { error: out.error } : {}) });
     if (H.length > 40) H.shift();
     for (const x of acts) if (x.t === 'syslog') logEvent(state, d, 6, 'HA_EM-6-LOG', `${e.name}: ${x.v}`);

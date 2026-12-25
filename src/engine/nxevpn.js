@@ -41,12 +41,13 @@
 // L3VNI（member vni … associate-vrf）與 Type-5 在 nxl3vni.js，多重歸屬 (ESI) 在 vpc.js。
 import { isNexus } from './mtu.js';
 
-export const NXEV_PROMPT = { nxes: '(config-if-es)#', evpn: '(config-evpn)#', evpnvni: '(config-evpn-evi)#', nxbgpevpn: '(config-router-af)#', nxbgpnbrevpn: '(config-router-neighbor-af)#' };
+export const NXEV_PROMPT = { nxesi: '(config-evpn-esi)#', nxes: '(config-if-es)#', evpn: '(config-evpn)#', evpnvni: '(config-evpn-evi)#', nxbgpevpn: '(config-router-af)#', nxbgpnbrevpn: '(config-router-neighbor-af)#' };
 /** exit 回到哪一層 */
-export const NXEV_EXIT = { evpnvni: ['evpn', () => null], nxbgpevpn: ['bgp', () => null], nxbgpnbrevpn: ['nxbgpnbr', (c) => c] };
+export const NXEV_EXIT = { nxes: ['if', (c) => c.ifs], evpnvni: ['evpn', () => null], nxbgpevpn: ['bgp', () => null], nxbgpnbrevpn: ['nxbgpnbr', (c) => c] };
 /** 這一層不認得的指令往哪一層找（貼設定的時候，neighbor 的 address-family 後面接著的是下一個 neighbor） */
 export const NXEV_UP = { nxes: ['if', (c) => c.ifs], evpnvni: ['evpn', () => null], nxbgpevpn: ['bgp', () => null], nxbgpnbrevpn: ['bgp', () => null] };
 export const NXEV_HELP = {
+  nxesi: ['（全域的開關，底下不用再設定；接著 interface port-channel <N> → ethernet-segment <編號> → system-mac <MAC>）'],
   evpn: ['vni <VNI> l2（這個 VNI 的 EVPN 實例：底下設定 rd 與 route-target）', 'no vni <VNI> l2'],
   evpnvni: ['rd auto | rd <Router ID:編號>', 'route-target import | export | both auto（AS:VNI，每台的 AS 都一樣才對得上）', 'route-target import | export | both <AS:編號>（每台 Leaf 的 AS 不一樣時，手動指定同一個值）'],
   nxbgpevpn: ['retain route-target all（自己沒有對應的 VNI 也把路由留著：Spine 要設，不然收到就丟）', 'nexthop route-map <名稱>', 'maximum-paths <n>'],
@@ -128,7 +129,7 @@ export function nxevCommands({ dev, err, S, enter, colonMac }) {
       ['nv overlay evpn', () => { if (!isNexus(dev())) return err(NOT_NX); dev().nvEvpn = true; return undefined; }],
       ['no nv overlay evpn', () => { nxevOff(dev()); }],
       // ESI 多重歸屬（vpc.js 的 esOf / esBlocks）
-      ['evpn esi multihoming', () => { if (!isNexus(dev())) return err(NOT_NX); dev().esiMh = true; return undefined; }],
+      ['evpn esi multihoming', () => { if (!isNexus(dev())) return err(NOT_NX); dev().esiMh = true; enter('nxesi', null); return undefined; }],
       ['no evpn esi multihoming', () => { delete dev().esiMh; return undefined; }],
       ['fabric forwarding anycast-gateway-mac <mac>', ([mac]) => {
         if (!isNexus(dev())) return err(NOT_NX);
@@ -186,6 +187,7 @@ export function nxevCommands({ dev, err, S, enter, colonMac }) {
         ['maximum-paths <n>', ([n]) => (/^\d+$/.test(n) && +n >= 1 && +n <= 64 ? void (dev().bgp.evpn.maxPaths = +n) : err('用法：maximum-paths <1-64>'))],
         ['no maximum-paths [...]', () => { delete dev().bgp.evpn.maxPaths; delete dev().bgp.evpn.maxPathsIbgp; }],
       ],
+      nxesi: [], // evpn esi multihoming 底下沒有要設定的東西
       nxbgpnbrevpn: [
         ...nbrAf,
         ['address-family l2vpn evpn', () => undefined],

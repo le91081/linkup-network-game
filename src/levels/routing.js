@@ -73,7 +73,7 @@ export const LEVELS7 = [
         test(s) {
           const r1 = ospfIf(s, 'c1', 'Gi0/0/0').state, r2 = ospfIf(s, 'c2', 'Gi0/0/0').state, lab = dev(s, 'lab').ifaces.find((i) => i.id === 'Gi0/0/0');
           if (!(lab.ospfPrio === 0)) return 'Lab-RT 的 Gi0/0/0 還會參加選舉：ip ospf priority 0';
-          if (r1 !== 'DR' || r2 !== 'BDR') return `現在 Core-1 是 ${r1 || '—'}、Core-2 是 ${r2 || '—'}${ospfIf(s, 'lab', 'Gi0/0/0').state === 'DR' || ospfIf(s, 'lab', 'Gi0/0/0').state === 'BDR' ? `、Lab-RT 還是 ${ospfIf(s, 'lab', 'Gi0/0/0').state}（DR 不會被搶，要讓它重新選）` : ''}`;
+          if (r1 !== 'DR' || r2 !== 'BDR') return `現在 Core-1 是 ${r1 || '—'}、Core-2 是 ${r2 || '—'}${ospfIf(s, 'lab', 'Gi0/0/0').state === 'DR' || ospfIf(s, 'lab', 'Gi0/0/0').state === 'BDR' ? `、Lab-RT 還是 ${ospfIf(s, 'lab', 'Gi0/0/0').state}（DR 不會被搶，要讓它重新選）` : r1 === 'BDR' && r2 === 'DR' ? '：Core-1 重新啟動 OSPF 的時候 Core-2 補上去了，之後就不會讓位。最後再到 Core-2 上 clear ip ospf process 一次' : ''}`;
           return true;
         },
       },
@@ -88,13 +88,13 @@ export const LEVELS7 = [
     hints: [
       'Core-1：interface loopback0 → ip address 10.255.0.1 255.255.255.255；interface gi0/0/0 → ip ospf priority 100。Core-2 一樣，Loopback 10.255.0.2、priority 50。Lab-RT 的 gi0/0/0 → ip ospf priority 0。',
       '三台的 router ospf 1 → passive-interface gi0/0/1（網段還是會被通告，只是不送 Hello）。',
-      'Router ID 和 DR 都不會自己換：在三台上 clear ip ospf process（回答 yes），之後等 Wait timer，就會照新的 priority 重新選。',
+      'Router ID 和 DR 都不會自己換，要 clear ip ospf process（回答 yes）。順序有差：DR 不見了是現任的 BDR 升上來，不是重新比 priority。先清 Core-1（換 Router ID），再清 Lab-RT（priority 0，退出選舉），最後才清 Core-2：它讓位的時候 Core-1 升成 DR。每清一台等鄰居回到 FULL 再清下一台。',
     ],
     solve(s) {
       typeIn(s, 'c1', ['configure terminal', 'interface loopback0', 'ip address 10.255.0.1 255.255.255.255', 'interface gi0/0/0', 'ip ospf priority 100', 'router ospf 1', 'network 10.255.0.1 0.0.0.0 area 0', 'passive-interface gi0/0/1', 'end']);
       typeIn(s, 'c2', ['configure terminal', 'interface loopback0', 'ip address 10.255.0.2 255.255.255.255', 'interface gi0/0/0', 'ip ospf priority 50', 'router ospf 1', 'network 10.255.0.2 0.0.0.0 area 0', 'passive-interface gi0/0/1', 'end']);
       typeIn(s, 'lab', ['configure terminal', 'interface gi0/0/0', 'ip ospf priority 0', 'router ospf 1', 'passive-interface gi0/0/1', 'end']);
-      for (const id of ['lab', 'c2', 'c1']) typeIn(s, id, ['clear ip ospf process', 'yes']);
+      for (const id of ['c1', 'lab', 'c2']) typeIn(s, id, ['clear ip ospf process', 'yes']);
     },
     recap: ['DR 是「先上任的就不讓位」：改了 priority 之後要讓現任的重新選。', 'Router ID 用 Loopback 最穩定；換 Router ID 要 clear ip ospf process。', '接使用者的介面設成被動，網段照樣通告。'],
   },

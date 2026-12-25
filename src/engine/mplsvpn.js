@@ -3,6 +3,7 @@
 // 設定（IOS）：
 //   d.vrfs[名稱] = { rd, rtImp: ['64500:1'], rtExp: ['64500:1'] }        vrf definition / route-target import|export|both
 //   介面 i.mpls = true                                                    mpls ip（LDP）
+//   d.ldpAuto = true | [區域…]                                            router ospf → mpls ldp autoconfig [area <n>]：跑 OSPF 的介面都開 LDP（i.noLdpAuto：介面上 no mpls ldp igp autoconfig）
 //   d.bgp.neighbors[n].vpnv4 = true                                       address-family vpnv4 → neighbor <ip> activate
 //   d.bgp.neighbors[n].vpnNoExt = true                                    no neighbor <ip> send-community extended（RT 跟著不見）
 //   d.bgp.neighbors[n].vpnRr = true                                       address-family vpnv4 → neighbor <ip> route-reflector-client
@@ -17,10 +18,13 @@
 // 轉送（sim/forward.js）：VRF 的路由帶著 mpls 的話，封包貼上 VPN 標籤、在全域的路由表走到對面的 PE；
 //   路上每一段兩端都要有 mpls ip（LDP 才有標籤），不然在那一站被丟掉。
 import { parseIp, fmtIp, netOf } from './ip.js';
+import { ospfArea } from './ospf.js';
 
 const RT_RE = /^(\d+|\d+\.\d+\.\d+\.\d+):\d+$/;
 export const validRt = (s) => RT_RE.test(String(s || ''));
-export const mplsOn = (i) => !!(i && i.mpls);
+/** 介面有沒有跑 LDP：自己設了 mpls ip，或 OSPF 的 autoconfig 涵蓋到它 */
+export const mplsOn = (d, i) => !!i && (!!i.mpls || (!!d.ldpAuto && !i.noLdpAuto && !i.vrf && i.bind.t !== 'loop' && autoOn(d.ldpAuto, ospfArea(d, i))));
+const autoOn = (auto, area) => area != null && (auto === true || auto.includes(area));
 /** VPN 標籤：每個 VRF 一個（per-VRF label），從 16 開始 */
 export const vpnLabel = (d, vrf) => 16 + Object.keys(d.vrfs || {}).sort().indexOf(vrf) * 3 + 1;
 /** LDP 的 router ID：最大的 Loopback 位址，沒有就是最大的實體介面位址 */
@@ -35,7 +39,7 @@ export function ldpId(d) {
 export function ldpNeighbors(state, d) {
   const out = [];
   for (const i of d.ifaces) {
-    if (!mplsOn(i) || i.vrf || !i.rt || i.rt.ip == null || !i.rt.link) continue;
+    if (!mplsOn(d, i) || i.vrf || !i.rt || i.rt.ip == null || !i.rt.link) continue;
     const b = i.bind;
     if (b.t !== 'port' && b.t !== 'sub') continue;
     const l = state.rt.links[d.id + ':' + b.port];
@@ -43,7 +47,7 @@ export function ldpNeighbors(state, d) {
     const o = state.devices[l.dev];
     const oi = o && o.ifaces.find((x) => (x.bind.t === 'port' || x.bind.t === 'sub') && x.bind.port === l.port && (b.t !== 'sub' || x.bind.vlan === b.vlan));
     if (!oi || !oi.rt || oi.rt.ip == null) continue;
-    out.push({ iface: i, dev: o, oiface: oi, up: mplsOn(oi) && !oi.vrf });
+    out.push({ iface: i, dev: o, oiface: oi, up: mplsOn(o, oi) && !oi.vrf });
   }
   return out;
 }

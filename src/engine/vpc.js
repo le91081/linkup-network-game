@@ -32,6 +32,15 @@ function ownerOf(state, d, ip) {
   return { iface: i, up };
 }
 
+/** peer-keepalive 沒有寫 source 的時候，用那個 VRF 裡和目的位址同一個網段的介面位址（預設的 VRF management 就是 mgmt0） */
+export function kaSrcOf(d) {
+  const ka = d.vpc.keepalive || {}, dst = parseIp(ka.dst || '');
+  if (ka.src || dst == null) return ka.src || '';
+  const vrf = !ka.vrf || ka.vrf === 'default' ? '' : ka.vrf;
+  const i = d.ifaces.find((x) => parseIp(x.ip || '') != null && parseIp(x.ip) !== dst && x.mask && sameNet(parseIp(x.ip), dst, parseMask(x.mask)) && (vrf === 'management' ? x.id === 'mgmt0' || x.vrf === 'management' : (x.vrf || '') === vrf && x.id !== 'mgmt0'));
+  return i ? i.ip : '';
+}
+
 /**
  * 在 Port-channel 協商之前：找出每台 Nexus 的 vPC 對端、peer-link 與 keepalive 的狀態、誰是 primary
  * d.rt.vpc = { peer, domain, role, peerLink, keepalive, why, susp（secondary 把 vPC 暫停了）, bad: { 編號: 不一致的原因 } }
@@ -56,11 +65,11 @@ export function prepVpc(state) {
     if (+peer.vpc.domain !== +d.vpc.domain) { r.why = `vPC domain 不一樣（${d.vpc.domain} / ${peer.vpc.domain}）`; continue; }
     r.peerLink = !!peerDev && pl.some((pid) => { const e = state.rt.links[d.id + ':' + pid]; return e && e.dev === peer.id; });
     // keepalive：兩端的位址都設定在活著的介面上，而且在同一個網段（通常是一條直接的線或管理網路）
-    const pka = peer.vpc.keepalive || {}, me = ownerOf(state, d, ka.src), them = ownerOf(state, peer, ka.dst);
-    const mutual = parseIp(pka.dst || '') === parseIp(ka.src || '') && parseIp(pka.src || '') === parseIp(ka.dst || '');
-    const sub = me && them && me.iface.mask && sameNet(parseIp(ka.src), parseIp(ka.dst), parseMask(me.iface.mask));
+    const pka = peer.vpc.keepalive || {}, src = kaSrcOf(d), psrc = kaSrcOf(peer), me = ownerOf(state, d, src), them = ownerOf(state, peer, ka.dst);
+    const mutual = parseIp(pka.dst || '') === parseIp(src || '') && parseIp(psrc || '') === parseIp(ka.dst || '');
+    const sub = me && them && me.iface.mask && sameNet(parseIp(src), parseIp(ka.dst), parseMask(me.iface.mask));
     r.keepalive = !!(me && them && me.up && them.up && mutual && sub && !(state.down || {})[peer.id]);
-    r.kaWhy = !ka.dst ? '沒有設定 peer-keepalive' : !them ? `目的位址 ${ka.dst} 不在 ${peer.name} 上` : !me ? `來源位址 ${ka.src || '（沒有指定）'} 不在 ${d.name} 自己的介面上` : !mutual ? `兩端的 peer-keepalive 沒有互相指向對方（${peer.name} 設的是 destination ${pka.dst || '?'} source ${pka.src || '?'}）` : !sub ? '兩端的 keepalive 位址不在同一個網段' : !(me.up && them.up) ? 'keepalive 的介面沒有連線' : '';
+    r.kaWhy = !ka.dst ? '沒有設定 peer-keepalive' : !them ? `目的位址 ${ka.dst} 不在 ${peer.name} 上` : !me ? `來源位址 ${src || '（沒有指定）'} 不在 ${d.name} 自己的介面上` : !mutual ? `兩端的 peer-keepalive 沒有互相指向對方（${peer.name} 設的是 destination ${pka.dst || '?'} source ${psrc || '?'}）` : !sub ? '兩端的 keepalive 位址不在同一個網段' : !(me.up && them.up) ? 'keepalive 的介面沒有連線' : '';
     // 角色：role priority 小的當 primary；一樣就看系統 MAC
     const p1 = +d.vpc.prio || VPC_PRIO, p2 = +peer.vpc.prio || VPC_PRIO;
     r.role = p1 < p2 || (p1 === p2 && sysMac(d) < sysMac(peer)) ? 'primary' : 'secondary';

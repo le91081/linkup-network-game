@@ -2,7 +2,7 @@
 // -w 的變數、進度表的時機。連線本身（DNS、三向交握、逾時、憑證）在 ui/terminal.js 的 webCurl；ftp:// 在 ui/term-ftpget.js
 import { CURL_HEAD, curlMeterLine } from './term-ftpget.js';
 import { dockerDeliver, imagePorts, imageBase } from '../engine/docker.js';
-import { FG_CATS } from '../engine/utm.js';
+import { FG_CATS, isBlockIp, rate, catName } from '../engine/utm.js';
 import { INET_WIKI } from '../engine/ops.js';
 import { isWikiHost } from '../engine/web.js';
 import { parseIp, fmtIp } from '../engine/ip.js';
@@ -191,6 +191,9 @@ function indexPage(x) {
   return ['<!DOCTYPE html>', '<html lang="zh-Hant">', '<head>', '<meta charset="utf-8">', `<title>${x.title}</title>`, '</head>', '<body>', `<h1>${x.title}</h1>`, `<p>${x.name}</p>`, '</body>', '</html>'];
 }
 
+/** 網際網路上的主機放的檔案（關卡用 hosts[].zeroday.file 標示）：ZIP 的開頭是 PK，內容是壓縮過的 */
+const zipBody = (name) => { let h = 7, s = `PK\u0003\u0004\u0014${name.replace(/\.zip$/, '.exe')}`; while (s.length < 2300) { h = Math.imul(h ^ (h >>> 13), 0x5bd1e995) + s.length | 0; s += String.fromCharCode(33 + ((h >>> 5) % 94)); } return [s + `PK\u0005\u0006${name}`]; };
+const fileAt = (srv, host, path) => { const t = srv && srv.kind === 'internet' && srv.inet.hosts.find((o) => o.zeroday && (o.name === host || o.ip === host)); return t && decodeURIComponent(path.replace(/^\/|\?.*$/g, '')) === t.zeroday.file ? t.zeroday.file : null; };
 const bytesOf = (lines) => lines.reduce((a, l) => a + new TextEncoder().encode(l).length + 1, 0);
 export const httpDate = (ms) => new Date(ms).toUTCString();
 
@@ -203,6 +206,7 @@ export function httpReply(x) {
   let code = 200, body = null, location = null, type = 'text/html';
   if (x.redirect && !x.https) { code = 301; location = `https://${x.host}${x.path}`; }
   else if (/^\/(health|healthz)\/?$/.test(path) && x.kind === 'web') { code = +x.status || 200; if (code === 200) { body = ['OK']; type = 'text/plain'; } }
+  else if (x.file) { body = zipBody(x.file); type = 'application/zip'; }
   else if (path !== '/' && path !== '/index.html') code = 404;
   else if (method !== 'GET' && method !== 'HEAD') code = 405; // 靜態網頁：POST / PUT / DELETE 都不收
   else code = +x.status || 200;
@@ -221,7 +225,7 @@ export function httpReply(x) {
     if (code === 200 && soft.fam === 'nginx') headers.push(['ETag', `"6744e2b1-${len.toString(16)}"`], ['Accept-Ranges', 'bytes']);
   }
   if (x.https && x.hsts) headers.push(['Strict-Transport-Security', 'max-age=31536000']);
-  return { code, reason, headers, body, location, bytes: len, type };
+  return { code, reason, headers, body, location, bytes: len, type, ...(x.file && code === 200 ? { binary: true } : {}) };
 }
 
 /** 回應的狀態列與標頭（-i / -I / -v 的「<」）：每一行；最後一行是空的 */
@@ -344,6 +348,8 @@ export function serverFor(state, res, port, src, host) {
   const srv = state.devices[res.responder];
   const dk = srv && srv.docker ? dockerDeliver(srv, { proto: 'tcp', dport: port, src: src || 0 }) : null;
   if (dk && dk.ok) return { kind: 'ctr', image: dk.ctr.image };
+  // DNS 過濾換成的封鎖頁面：回答的是 FortiGuard 的伺服器（TLS 的憑證也是它的，所以留著 srv）
+  if (srv && srv.kind === 'internet' && isBlockIp(src)) { const cat = rate(state, host, null); return { kind: 'block', srv, cat, reason: `查到的位址是 FortiGuard 的封鎖頁面：FortiGate 的 DNS 過濾把 ${host} 的答案換掉了（${catName(cat)}）` }; }
   // 網際網路上的 Wikimedia（ui/wmf-web.js）：x-client-ip 是它看到的來源（中間有 NAT 的話是轉換後的）
   const wmf = srv && srv.kind === 'internet' && (src === parseIp(INET_WIKI.ip) || isWikiHost(host)) ? { seen: res.seenSrc ?? res.srcIp } : null;
   return webOf(srv, host, wmf);
@@ -377,7 +383,7 @@ export function replyFor(x, q) {
   }
   if (x.kind === 'ctr') return containerReply({ image: x.image, host: q.host, port: q.port, path: q.path, https: q.https, method: q.method, now: q.now });
   if (x.kind === 'reset') return { fail: { code: 56, msg: 'Recv failure: Connection reset by peer', v: 'Recv failure: Connection reset by peer', why: x.reason, reset: true } };
-  return httpReply({ ...x, host: q.host, port: q.port, path: q.path, https: q.https, method: q.method, now: q.now });
+  return httpReply({ ...x, file: fileAt(x.srv, q.host, q.path), host: q.host, port: q.port, path: q.path, https: q.https, method: q.method, now: q.now });
 }
 /** 轉址的 Location 可以是相對的（Grafana 的 /login）：照目前的網址補成完整的 */
 export function absLocation(loc, U) {

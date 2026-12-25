@@ -87,6 +87,21 @@ export function cpWhy(state, dev, pkt) {
   return null;
 }
 
+/**
+ * 打向這台設備自己的洪水，照現在的 CoPP 會剩下多少（不管介面上的 ACL 有沒有先擋掉）：[{ label, cls, pps, passed }]
+ */
+export function coppFlood(state, d) {
+  const own = new Set((d.ifaces || []).filter((i) => i.rt && i.rt.ip != null).map((i) => i.rt.ip)), out = [];
+  for (const a of state.attacks || []) {
+    const dst = a && a.cp && a.on !== false ? parseIp(a.ip || '') : null, from = a && state.devices[a.from];
+    if (dst == null || !from || !own.has(dst)) continue;
+    const srcIf = from.ifaces.find((i) => i.rt && i.rt.ip != null), pps = +a.pps || 0;
+    const c = classOf(d, { proto: KIND_PROTO[a.kind || 'icmp'] || 'icmp', src: srcIf ? srcIf.rt.ip : 0, dst, sport: 40000, dport: a.port || 0, dscp: 0 });
+    out.push({ label: a.label || '', cls: c ? c.cls : 'class-default', pps, passed: Math.min(pps, classRate(c)) });
+  }
+  return out;
+}
+
 /** 路由協定的封包（proto：'ospf' / 'eigrp'）會不會被這台的 CoPP 丟掉。回傳原因或 '' */
 export function coppRoutingWhy(d, proto, src, dst) {
   const c = classOf(d, { proto, src, dst, sport: 0, dport: 0, dscp: 48 });

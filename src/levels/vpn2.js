@@ -1,6 +1,6 @@
 // 第七章補充：三個據點的 Hub-and-Spoke VPN 與 IKEv2
 import { makeDevice as D, makeState, setLine } from '../engine/model.js';
-import { dev } from './util.js';
+import { dev, saBad } from './util.js';
 
 const allow = (name, srcIf, dstIf, o = {}) => ({ name, srcIf, dstIf, src: 'any', dst: 'any', service: 'ALL', action: 'accept', nat: false, ...o });
 const threeLines = [{ id: 'line1', label: '線路 1', media: 'rj45' }, { id: 'line2', label: '線路 2', media: 'rj45' }, { id: 'line3', label: '線路 3', media: 'rj45' }];
@@ -77,7 +77,7 @@ export const LEVELS9 = [
     },
     objectives: [
       {
-        type: 'check', label: '總公司往台中、往高雄的兩條通道都已建立，而且兩端都是 IKEv2',
+        type: 'check', label: '總公司往台中、往高雄的兩條通道都已建立：兩端都是 IKEv2，加密與 PFS 照規定',
         test(s) {
           for (const [id, name] of [['hq', 'Taichung'], ['hq', 'Kaohsiung'], ['tc', 'HQ'], ['kh', 'HQ']]) {
             const d = dev(s, id), t = d.vpns.find((x) => x.name === name);
@@ -85,6 +85,8 @@ export const LEVELS9 = [
             const r = t.rt || {};
             if (!r.up) return `${d.name} 的通道「${name}」沒有建立：${r.why || '設定中'}`;
             if (r.ver !== 2) return `${d.name} 的通道「${name}」還在用 IKEv1`;
+            const bad = saBad(d, d.rt.tunnels.find((x) => x.cfg === t), { p1: 'AES256 / SHA256 / DH 14', p2: 'AES256 / SHA256', pfs: '14', psk: PSK });
+            if (bad) return bad;
           }
           return true;
         },
@@ -109,15 +111,15 @@ export const LEVELS9 = [
     hints: [
       '先把四個通道端點都改成 IKEv2：HQ-FW 的 Taichung、TC-FW 的 HQ（「VPN」分頁的「IKE 版本」），高雄 KH-RT 也一樣（或用 CLI 建 crypto ikev2 proposal / policy / keyring / profile，再在 crypto map 裡 set ikev2-profile）。只改一端的話，會看到「IKE 版本不一致」。',
       '分公司互通：TC-FW 的遠端網段加上 10.3.0.0/24、HQ-FW 往台中的本地網段加上 10.3.0.0/24；KH-RT 的遠端加上 10.2.0.0/24、HQ-FW 往高雄的本地加上 10.2.0.0/24。HQ-FW 還要兩條政策：VPN Taichung ↔ VPN Kaohsiung。KH-RT 的 Gi0/0/0「NAT 例外」也要加上 10.2.0.0/24（路由器先 NAT 再加密）。',
-      '高雄的通道建起來了，但一小時後會斷？總公司往高雄開了 PFS（DH 14），KH-RT 沒有：IKEv2 的第一個 CHILD_SA 不做 PFS，所以一開始通，第一次重新協商才失敗。KH-RT 的「PFS」選 DH 14（CLI：crypto map VPN 10 → set pfs group14）。',
+      '規定裡還有 PFS（DH 14）：總公司和台中之間的通道兩端都還沒開。高雄的通道建起來了，但一小時後會斷？總公司往高雄開了 PFS（DH 14），KH-RT 沒有：IKEv2 的第一個 CHILD_SA 不做 PFS，所以一開始通，第一次重新協商才失敗。KH-RT 的「PFS」選 DH 14（CLI：crypto map VPN 10 → set pfs group14）。',
     ],
     solve(s) {
       const hq = dev(s, 'hq'), tc = dev(s, 'tc'), kh = dev(s, 'kh');
       const t = (d, n) => d.vpns.find((x) => x.name === n);
-      Object.assign(t(hq, 'Taichung'), { ike: 2, local: '10.1.0.0/24, 10.3.0.0/24' });
+      Object.assign(t(hq, 'Taichung'), { ike: 2, pfs: '14', local: '10.1.0.0/24, 10.3.0.0/24' });
       Object.assign(t(hq, 'Kaohsiung'), { local: '10.1.0.0/24, 10.2.0.0/24' });
       hq.policies.push(allow('台中 → 高雄', 'vpn:Taichung', 'vpn:Kaohsiung'), allow('高雄 → 台中', 'vpn:Kaohsiung', 'vpn:Taichung'));
-      Object.assign(t(tc, 'HQ'), { ike: 2, remote: '10.1.0.0/24, 10.3.0.0/24' });
+      Object.assign(t(tc, 'HQ'), { ike: 2, pfs: '14', remote: '10.1.0.0/24, 10.3.0.0/24' });
       Object.assign(t(kh, 'HQ'), { ike: 2, remote: '10.1.0.0/24, 10.2.0.0/24', pfs: '14' });
       kh.ifaces[0].natSkip = '10.1.0.0/24, 10.2.0.0/24';
     },

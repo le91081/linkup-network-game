@@ -12,6 +12,8 @@ function kv(toks) { const o = {}, rest = []; for (const t of toks) { const m = t
 const statics = (d) => d.ifaces.filter((i) => i.bind.t === 'port' && i.mode === 'static' && i.ip && i.mask);
 const cidr = (i) => `${i.ip}/${parseMask(i.mask)}`;
 
+const natFlags = (d) => { for (const i of d.ifaces) i.nat = d.ros.nat.some((y) => !y.out || y.out === i.id); };
+
 /** 執行一行：回傳 { changed } */
 export function rosRun(state, d, S, line, print) {
   let toks = line.trim().split(/\s+/).filter(Boolean);
@@ -85,13 +87,15 @@ export function rosRun(state, d, S, line, print) {
     if (verb === 'print') { print('Flags: X - disabled, I - invalid, D - dynamic'); d.ros.nat.forEach((x, n) => print(` ${pad(n, 3)} chain=${x.chain} action=${x.action}${x.out ? ' out-interface=' + x.out : ''}`)); return r; }
     if (verb === 'add') {
       if (o.chain !== 'srcnat' || o.action !== 'masquerade') return bad('（這個模擬只支援 chain=srcnat action=masquerade out-interface=<介面>）');
-      const i = ifOf(d, o['out-interface'] || '');
-      if (!i) return bad('input does not match any value of out-interface');
-      d.ros.nat.push({ chain: 'srcnat', action: 'masquerade', out: i.id });
-      i.nat = true;
+      if (o['out-interface-list']) return bad('input does not match any value of out-interface-list（這台沒有建立介面清單，寫 out-interface=<介面>）');
+      // 不寫 out-interface：從每個介面出去的都轉換
+      const i = o['out-interface'] ? ifOf(d, o['out-interface']) : null;
+      if (o['out-interface'] && !i) return bad('input does not match any value of out-interface');
+      d.ros.nat.push({ chain: 'srcnat', action: 'masquerade', out: i ? i.id : '' });
+      natFlags(d);
       return ok();
     }
-    if (verb === 'remove') { const n = +(o.numbers ?? rest[0]), x = d.ros.nat[n]; if (!x) return bad('no such item'); d.ros.nat.splice(n, 1); const i = ifOf(d, x.out); if (i && !d.ros.nat.some((y) => y.out === i.id)) i.nat = false; return ok(); }
+    if (verb === 'remove') { const n = +(o.numbers ?? rest[0]), x = d.ros.nat[n]; if (!x) return bad('no such item'); d.ros.nat.splice(n, 1); natFlags(d); return ok(); }
   }
   // ── /ip dns ──
   if (p === 'ip dns') {
@@ -125,7 +129,7 @@ export function rosRun(state, d, S, line, print) {
     const dc = d.ifaces.filter((i) => i.mode === 'dhcp' && i.bind.t === 'port');
     if (dc.length) print('/ip dhcp-client', ...dc.map((i) => `add interface=${i.id}`));
     if (d.ros.dns || d.dnsProxy) print('/ip dns', `set allow-remote-requests=${d.dnsProxy ? 'yes' : 'no'}${d.ros.dns ? ' servers=' + d.ros.dns : ''}`);
-    if ((d.ros.nat || []).length) print('/ip firewall nat', ...d.ros.nat.map((x) => `add action=masquerade chain=srcnat out-interface=${x.out}`));
+    if ((d.ros.nat || []).length) print('/ip firewall nat', ...d.ros.nat.map((x) => `add action=masquerade chain=srcnat${x.out ? ' out-interface=' + x.out : ''}`));
     if (d.routes.length) print('/ip route', ...d.routes.map((x) => `add dst-address=${x.dst}/${parseMask(x.mask)} gateway=${x.via}`));
     print('/system identity', `set name=${d.ros.identity}`);
     return r;

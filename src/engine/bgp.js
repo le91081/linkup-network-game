@@ -1,7 +1,7 @@
 // BGP-4：鄰居關係（TCP 179）、eBGP 與 iBGP、路徑向量的傳遞、最佳路徑選擇、route-map / prefix-list / as-path / community 過濾、route reflector
 //
 // 設定（IOS 路由器）：
-//   d.bgp = { asn, rid, redistInternal?, neighbors: [...], networks: [{ net, bits }], redist: [{ src: 'connected' | 'static' | 'ospf', metric?, rm? }] }
+//   d.bgp = { asn, rid, redistInternal?, neighbors: [...], networks: [{ net, bits, rm? }], redist: [{ src: 'connected' | 'static' | 'ospf', metric?, rm? }] }
 //     neighbor = { ip, remoteAs, desc, rmIn, rmOut, plIn, plOut, flIn, flOut, shut, defOrig, weight,
 //                  updSrc（update-source 的介面 id）, nhSelf（next-hop-self）, rrClient（route-reflector-client）,
 //                  multihop（ebgp-multihop 的 TTL）, dcc（disable-connected-check）, sendComm（send-community）,
@@ -135,8 +135,10 @@ export function bgpCompare(a, b) {
     || a.aspath.length - b.aspath.length || ORIGIN[a.origin] - ORIGIN[b.origin]
     || (firstAs(a) === firstAs(b) ? (a.med || 0) - (b.med || 0) : 0)
     || (a.ibgp ? 1 : 0) - (b.ibgp ? 1 : 0) || (a.igp || 0) - (b.igp || 0)
-    || ((a.peerRid >>> 0) - (b.peerRid >>> 0));
+    || (ridOf(a) - ridOf(b)) || ((a.cluster || []).length - (b.cluster || []).length) || (((a.peerIp || 0) >>> 0) - ((b.peerIp || 0) >>> 0));
 }
+/** 反射過的路用 ORIGINATOR_ID 代替鄰居的 Router ID 來比（RFC 4456） */
+const ridOf = (r) => (r.originator ?? r.peerRid ?? 0) >>> 0;
 export const BEST_REASON = (a, b) => {
   if ((a.weight || 0) !== (b.weight || 0)) return 'weight 比較大';
   if ((a.lp ?? 100) !== (b.lp ?? 100)) return `local-preference 比較高（${a.lp ?? 100} 對 ${b.lp ?? 100}）`;
@@ -146,7 +148,9 @@ export const BEST_REASON = (a, b) => {
   if (firstAs(a) === firstAs(b) && (a.med || 0) !== (b.med || 0)) return 'MED 比較小';
   if (!!a.ibgp !== !!b.ibgp) return 'eBGP 學到的比 iBGP 優先';
   if ((a.igp || 0) !== (b.igp || 0)) return `往下一站的 IGP metric 比較小（${a.igp || 0} 對 ${b.igp || 0}）`;
-  return 'Router ID 比較小';
+  if (ridOf(a) !== ridOf(b)) return a.originator != null || b.originator != null ? 'Router ID 比較小（反射過的路用 Originator 比）' : 'Router ID 比較小';
+  if ((a.cluster || []).length !== (b.cluster || []).length) return 'Cluster list 比較短';
+  return '鄰居的位址比較小';
 };
 
 // ───────────────────────── 主要的計算 ─────────────────────────
@@ -282,6 +286,7 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
     sessions.push({ a: d, b: o, na: n, nb: back, key, ibgp, aIp: parseIp(back.ip), bIp: parseIp(n.ip) });
   }
   const exchange = () => {
+  const commVals = (l) => l.map(parseComm).filter((v) => v != null && v !== 0);
   // 2. 每台自己發出的路由（network 敘述要在路由表裡有一模一樣的網段才會送出去）
   const local = {};
   for (const d of speakers) {
@@ -289,7 +294,9 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
     for (const n of c.networks || []) {
       // network：路由表裡要有一模一樣的網段；MED 是那條路在路由表裡的 metric（直連、靜態是 0，OSPF 的是 cost）
       const hit = isInet(d) ? { metric: 0 } : d.rt.routes.filter((r) => !r.vrf && r.net === n.net && r.bits === n.bits && !r.bad && r.type !== 'B').sort((a, b) => a.ad - b.ad)[0];
-      if (hit) out.push({ net: n.net, bits: n.bits, aspath: [], origin: 'i', local: true, weight: 32768, nh: 0, from: null, valid: true, med: hit.metric || 0 });
+      if (!hit) continue;
+      const st = n.rm ? rmRoute(d, n.rm, hit) : {};
+      if (st) out.push({ net: n.net, bits: n.bits, aspath: [], origin: 'i', local: true, weight: 32768, nh: 0, from: null, valid: true, med: st.med != null ? +st.med : hit.metric || 0, ...(st.comm ? { comm: commVals(st.comm) } : {}) });
     }
     // redistribute：路由表裡那一種的路全部送出去（origin 是 ?，incomplete）；預設路由不會跟著出去
     for (const rd of (!isInet(d) && c.redist) || []) {
@@ -298,7 +305,7 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
         if (!(rd.src === 'static' ? r.type === 'S' : rd.src === 'connected' ? r.type === 'C' : rd.src === 'ospf' ? ospfInternal(r) || (r.type === 'C' && r.iface && ospfOn(d, r.iface)) : false)) continue; // 跑 OSPF 的直連網段也算 OSPF 的路（和 IOS 一樣）
         let med = rd.metric != null ? +rd.metric : rd.src === 'ospf' ? r.metric : 0; // 從 OSPF 來的路，MED 是原本的 cost
         let comm = null;
-        if (rd.rm) { const st = rmRoute(d, rd.rm, r); if (!st) continue; if (st.med != null) med = +st.med; if (st.comm) comm = st.comm.map(parseComm).filter((v) => v != null && v !== 0); }
+        if (rd.rm) { const st = rmRoute(d, rd.rm, r); if (!st) continue; if (st.med != null) med = +st.med; if (st.comm) comm = commVals(st.comm); }
         out.push({ net: r.net, bits: r.bits, aspath: [], origin: '?', local: true, weight: 32768, nh: 0, from: null, med, redist: rd.src, valid: true, ...(comm ? { comm } : {}) });
       }
     }
@@ -342,25 +349,28 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
             med: ib ? r.med : r.local ? r.med : undefined, lp: ib ? r.lp ?? 100 : undefined,
             ...(reflect ? { originator: r.originator ?? r.peerRid, cluster: [bgpRid(A), ...(r.cluster || [])] } : r.originator != null && ib ? { originator: r.originator, cluster: r.cluster } : {}) };
           if (nA.plOut && !plHit(A, nA.plOut, x)) continue;
+          if (nA.dlOut && !aclRouteHit(A, nA.dlOut, x)) continue;
           if (nA.flOut && !flHit(A, nA.flOut, x)) continue;
           if (nA.rmOut) { x = applyRm(A, nA.rmOut, x); if (!x) continue; if (!nA.sendComm) x.comm = []; }
           if (cA.isolate) { if (ib) x.lp = 0; else x.med = 4294967295; }
           sent.push(x);
         }
         // 送出去之前：eBGP 加上自己的 AS（再加上 route-map 指定的 prepend）；iBGP 不加
-        const recv = [];
+        const recv = [], adv = [];
         const ridB = bgpRid(B);
         (s.loops ||= {})[A.id] = []; // 這一輪被當成迴圈丟掉的網段（丟掉之後自己就沒有路的，show ip bgp summary 會提到）
         for (const r of sent) {
           let path = ib ? [...(r.prepend || []), ...r.aspath] : [cA.asn, ...(r.prepend || []), ...r.aspath];
           // as-override（MPLS 業者的 PE）：送給客戶之前，把路徑裡客戶自己的 AS 換成業者的 AS
           if (!ib && nA.asOverride) path = path.map((a) => (+a === +cB.asn ? cA.asn : a));
+          adv.push({ net: r.net, bits: r.bits, aspath: path, origin: r.origin, med: r.med });
           // 路徑裡已經有自己的 AS：迴圈，丟掉（allowas-in n：最多允許出現 n 次）
           if (!ib && path.filter((a) => +a === +cB.asn).length > (+nB.allowAs || 0)) { s.loops[A.id].push(r.net + '/' + r.bits); continue; }
           if (ib && (r.originator === ridB || (r.cluster || []).includes(ridB))) continue; // 反射回來的：ORIGINATOR_ID 或 CLUSTER_LIST 裡有自己
           let x = { net: r.net, bits: r.bits, aspath: path, origin: r.origin, med: r.med, lp: ib ? r.lp ?? 100 : 100, weight: 0, nh: r.nh, from: A.id, peerRid: bgpRid(A), peerIp: aIp, comm: r.comm || [],
             ...(ib ? { ibgp: true, fromClient: !!nB.rrClient } : {}), ...(r.originator != null ? { originator: r.originator, cluster: r.cluster } : {}) };
           if (nB.plIn && !plHit(B, nB.plIn, x)) continue;
+          if (nB.dlIn && !aclRouteHit(B, nB.dlIn, x)) continue;
           if (nB.flIn && !flHit(B, nB.flIn, x)) continue;
           if (isInet(B) && nB.role === 'customer') x.lp = 200; // ISP 偏好從客戶學來的路由
           if (nB.rmIn) { x = applyRm(B, nB.rmIn, x); if (!x) continue; }
@@ -375,6 +385,7 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
         ribIn[B.id][rk] = recv;
         if (prev !== JSON.stringify(recv)) changed = true;
         s.sent = s.sent || {}; s.sent[A.id] = sent.length;
+        (s.adv ||= {})[A.id] = adv;
       }
     }
     for (const d of speakers) best[d.id] = pick(d);
@@ -421,6 +432,7 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
       const o = s ? (s.a === d ? s.b : s.a) : null;
       p.pfx = o && p.state === 'Established' ? ((ribIn[d.id] || {})[o.id + '>' + parseIp(p.ip)] || []).length : 0;
       p.sent = s && s.sent ? s.sent[d.id] || 0 : 0;
+      p.adv = (s && p.state === 'Established' && s.adv && s.adv[d.id]) || []; // show ip bgp neighbors x advertised-routes
       // 被當成迴圈丟掉、而且自己也沒有別條路的網段（Spine-Leaf 裡 Leaf 把另一台 Spine 的路送回來被丟掉是正常的：自己本來就有路，不用提）
       p.loops = o && s.loops ? (s.loops[o.id] || []).filter((k) => !b[k]).length : 0;
       if (o) p.peerRid = bgpRid(o);
@@ -445,7 +457,7 @@ export function computeBgp(state, { transact, logEvent, ospfOn = () => false, lo
       second = false;
       if (sessions.length > before) {
         for (const d of speakers) { d.rt.routes = d.rt.routes.filter((r) => r.type !== 'B'); d.rt.bgp.table = []; }
-        for (const x of sessions) { delete x.loops; delete x.sent; }
+        for (const x of sessions) { delete x.loops; delete x.sent; delete x.adv; }
         exchange();
       }
     }

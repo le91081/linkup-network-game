@@ -85,7 +85,7 @@ export const LEVELS36 = [
         },
       },
       {
-        type: 'check', label: 'ISE 掛了的時候，還能用 SW-1 的本機帳號 admin 登入',
+        type: 'check', label: 'ISE 掛了的時候，還能用 SW-1 的本機帳號 admin 登入，而且改得了設定',
         test(s) {
           if (!(dev(s, 'sw1').aaa && dev(s, 'sw1').aaa.on)) return 'SW-1 還沒有 aaa new-model';
           const s2 = cloneState(s);
@@ -93,7 +93,10 @@ export const LEVELS36 = [
           recompute(s2);
           const r = aaaLogin(s2, s2.devices.sw1, LOCAL.user, LOCAL.pass);
           if (!r.ok) return `把 ISE 關機之後，admin 登不進 SW-1：${tell(r)}`;
-          return r.priv === 15 || `ISE 掛了改用本機帳號登入，但只有 ${r.priv} 級：aaa authorization exec 的清單也要有 local`;
+          if (r.priv !== 15) return `ISE 掛了改用本機帳號登入，但只有 ${r.priv} 級：aaa authorization exec 的清單也要有 local`;
+          // 登得進去還不夠：每一行指令都要問 ISE 的話，它掛了就什麼都不能打
+          const no = aaaAuthorize(s2, s2.devices.sw1, LOCAL.user, 15, 'configure terminal');
+          return !no || `把 ISE 關機之後，admin 登得進 SW-1，可是打 configure terminal 會被拒絕（${no}）：aaa authorization commands 15 的清單也要有 local`;
         },
       },
       {

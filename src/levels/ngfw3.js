@@ -64,7 +64,8 @@ export const LEVELS107 = [
         test(s) {
           const r = runObjective(s, { type: 'tcp', from: 'pc1', name: SUPPLY, port: 80, expect: false });
           if (!r.pass) return `會計 PC 下載得到 http://${SUPPLY}/${FILE}：${(r.log || []).map((l) => l.text).filter((t) => /防毒|FortiSandbox/.test(t)).pop() || r.reason}`;
-          return /inline/.test(r.reason) ? true : `這次擋下了，可是靠的是事後分析的結果：第一個下載的人已經中毒了（${r.reason}）`;
+          if (/inline/.test(r.reason)) return true;
+          return /FortiSandbox/.test(r.reason) ? `這次擋下了，可是靠的是事後分析的結果：第一個下載的人已經中毒了（${r.reason}）` : `下載是被擋下了，可是擋它的不是沙箱：${r.reason}。供應商的網站要能用，只擋這個檔案`;
         },
       },
       { type: 'https', from: 'pc2', name: SUPPLY, label: `供應商的下單網站 https://${SUPPLY} 照常` },

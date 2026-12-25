@@ -136,6 +136,7 @@ export function prepMcast(state) {
     const l = (rt.mroutes[d.id] ||= []);
     let m = l.find((x) => x.group === o.group && x.src === o.src);
     if (!m) { m = { group: o.group, src: o.src, iif: o.iif, rpf: o.rpf ?? null, oil: [], mode: o.mode }; l.push(m); }
+    if (m.iif == null && o.iif != null) { m.iif = o.iif; m.rpf = o.rpf ?? null; } // 先記了出介面、後來才知道從哪裡進來
     for (const x of o.oil || []) if (!m.oil.includes(x)) m.oil.push(x);
   };
 

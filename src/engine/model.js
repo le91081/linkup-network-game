@@ -773,7 +773,7 @@ export function linkInfo(state, devId, pid) {
     if (fw) return { down: fw, fec: true };
     // 被動銅纜超過上限一點點：燈會亮，但訊號太弱，錯誤多到 FEC 修不完（CRC 錯誤）
     const kind = cab ? cableKind(cab) : 'dac', lim = cableMax(kind, max), meters = cab ? cableDist(state, cab) : 0;
-    return kind === 'dac' && meters > lim ? { ...done(max, 'full', 'full'), crcAt: { dev: cab.b.dev, port: cab.b.port }, longDac: { meters, max: lim } } : done(max, 'full', 'full');
+    return kind === 'dac' && meters > lim ? { ...done(max, 'full', 'full'), crcAt: { dev: cab.b.dev, port: cab.b.port }, crcBoth: true, longDac: { meters, max: lim } } : done(max, 'full', 'full');
   }
   const ca = phyConfig(A, pid), cb = phyConfig(B, peer.port);
   if (broken && (ca.speed === 1000 || cb.speed === 1000)) return { down: '速率被寫死成 1000 Mbps，但這條網路線有線對斷了（1000BASE-T 要四對線都正常），連線建立不起來' };

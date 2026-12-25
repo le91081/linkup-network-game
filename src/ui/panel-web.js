@@ -2,7 +2,7 @@
 import { h, button, toast } from './dom.js';
 import { inp, sel, field, note, cardHead, badge, toggle, kv } from './form.js';
 import { certSelf, certDaysLeft, fmtDate, issueCert, PUBLIC_CAS, CORP_CA, INTERMEDIATES } from '../engine/web.js';
-import { plainStamp } from '../engine/ops.js';
+import { plainStamp, hostSkew, parseHostTime, setHostTime } from '../engine/ops.js';
 
 const isName = (v) => /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i.test(v);
 const splitNames = (v) => String(v || '').split(/[,\s]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
@@ -74,5 +74,7 @@ export function clientTlsCard(ctx) {
       '安裝 FortiGate 的 SSL 檢查憑證「Fortinet_CA_SSL」（防火牆做 deep inspection 時才需要）', { rerender: true }),
     h('div', { class: 'acl-h' }, h('span', { text: '日期與時間' }), h('em', { text: `${t.date} ${t.time}` })),
     toggle(ctx, () => sync, (v) => { dev.clock = { ...(clk || {}), sync: v }; }, '自動設定時間（與 time.windows.com 同步）', { rerender: true }),
+    (!sync || !!hostSkew(state, dev)) && field('手動改日期與時間', inp(ctx, () => '', (v) => { const ms = parseHostTime(state, dev, v); if (ms != null) setHostTime(state, dev, ms); }, { ph: '例如 2026-01-05 09:10', check: (v) => parseHostTime(state, dev, v) != null, rerender: true }), '等於 sudo timedatectl set-time "2026-01-05 09:10:00"'),
+    sync && !!hostSkew(state, dev) && note('warn', `自動校時開著，可是這台現在沒有網路，連不到時間伺服器：時鐘還差 ${Math.round(Math.abs(hostSkew(state, dev)) / 86400)} 天。先手動把時間改對，連上網路之後它會自己對時。`),
     !sync && note('warn', `自動校時關著，這台的時鐘差了 ${Math.round(Math.abs(+(clk && clk.skew) || 0) / 86400)} 天：憑證的有效期間是用這個時間判斷的。`));
 }

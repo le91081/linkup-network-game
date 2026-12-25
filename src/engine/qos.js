@@ -144,6 +144,10 @@ export function markAlong(state, hops, start) {
  * 從 h.from 經過 h 送出時的出口設定：實體速率、整形 (shape)、營運商的合約頻寬 (CIR)、輸出政策。
  * 回傳 { rate: 可以用的速率 Mbps, phys, shape, cir, policy, child, iface }
  */
+/** 整形的速率（Mbps）：shape average percent 是介面速度的幾成 */
+export const shapeMbps = (c, phys) => (c.shape.pct ? (phys * c.shape.pct) / 100 : c.shape.bps / 1e6);
+/** 整形整個介面的那個 class：政策裡只有 class-default，而且有 shape。沒有就是 null */
+export const wholeShape = (policy) => (policy && policy.length === 1 && policy[0].cls === 'class-default' && policy[0].shape ? policy[0] : null);
 export function egressOf(state, h) {
   const d = state.devices[h.from];
   const li = linkInfo(state, h.from, h.fromPort);
@@ -155,9 +159,9 @@ export function egressOf(state, h) {
   const policy = i && i.qosOut ? policyOf(d, i.qosOut) : null;
   let shape = null, queues = policy;
   if (policy) {
-    // 階層式：parent 的 class-default 做 shape，child 政策負責排隊
-    const top = policy.find((c) => c.shape);
-    if (top) { shape = top.shape.bps / 1e6; queues = top.child ? policyOf(d, top.child) : null; }
+    // 階層式：parent 只有 class-default，由它做 shape，child 政策負責排隊。別的 class 裡的 shape 只管那個 class 的流量（sim/bandwidth.js 的 cons）
+    const top = wholeShape(policy);
+    if (top) { shape = shapeMbps(top, phys); queues = top.child ? policyOf(d, top.child) : null; }
   }
   const rate = Math.min(phys, shape ?? Infinity);
   return { rate, phys, shape, cir, policy, queues, iface: i, dev: d };

@@ -2,6 +2,7 @@
 import { makeDevice as D, makeState, setLine } from '../engine/model.js';
 import { inet6, WEB6 } from './ipv6pd.js';
 import { dev } from './util.js';
+import { transact6, globalIp6 } from '../engine/sim6.js';
 
 const PD = '2001:db8:61c0:2200::/56';
 const one = [{ id: 'line1', label: '線路 1', media: 'rj45' }];
@@ -50,6 +51,20 @@ export const LEVELS39 = [
       { type: 'ping6', from: 'pc1', ip6: WEB6, port: 443, label: '辦公室 PC 用 IPv6 開得了網站（TCP 443）' },
       { type: 'ping6', from: 'pc2', ip6: WEB6, label: '訪客筆電用 IPv6 ping 得到 www.example.com' },
       { type: 'ping6', from: 'pc2', to: 'pc1', expect: false, label: '訪客筆電用 IPv6 連不進辦公室（防火牆擋下）' },
+      {
+        type: 'check', label: '網際網路上的人用 IPv6 連不進辦公室與訪客的電腦（沒有 NAT 擋著，靠防火牆政策）',
+        test(s) {
+          for (const id of ['pc1', 'pc2']) {
+            const d = dev(s, id), ip = globalIp6(d);
+            if (ip == null) return `${d.name} 還沒有 IPv6 位址`;
+            for (const p of [{ proto: 'icmp' }, { proto: 'tcp', dport: 22 }, { proto: 'tcp', dport: 443 }]) {
+              const r = transact6(s, 'inet', ip, { ...p, quiet: true });
+              if (r.ok || r.responder === id || !/政策|policy/i.test(r.reason || '')) return `從網際網路碰得到 ${d.name} 的 ${p.dport ? 'TCP ' + p.dport : 'ping'}${r.ok ? '' : `：${r.reason}`}`;
+            }
+          }
+          return true;
+        },
+      },
     ],
     hints: [
       '辦公室 PC 的終端機：ping 2606:2800:220:1:248:1893:25c8:1946，封包追蹤會看到 FortiGate 的隱含拒絕：政策「辦公室上網」只寫了 IPv4 的位址。',

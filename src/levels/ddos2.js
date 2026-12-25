@@ -3,6 +3,7 @@ import { makeDevice as D, makeState } from '../engine/model.js';
 import { fortiSession } from '../engine/fortios.js';
 import { recompute } from '../engine/sim.js';
 import { parseIp } from '../engine/ip.js';
+import { anomalyOf } from '../engine/dos.js';
 import { dev } from './util.js';
 
 const AMP_MBPS = 3000, SYN_PPS = 80000;
@@ -19,6 +20,7 @@ export const LEVELS109 = [
       ['FortiGate 60F', 'wan1 192.0.2.130/30（R1 是 192.0.2.129）· dmz 192.0.2.1/25：API 伺服器 192.0.2.20（HTTPS）· internal 192.168.1.0/24，員工上網 NAT 成 wan1 的位址；連線表最多 700,000 筆'],
       ['攻擊', `DNS 反射放大 → 192.0.2.20（UDP 來源埠 53，約 ${AMP_MBPS / 1000} Gbps）· SYN flood → 192.0.2.20:443（每秒 ${SYN_PPS.toLocaleString('en-US')} 個）`],
       ['業者的 DDoS 防護', '「業者與網際網路」→「DDoS 防護」分頁：Flowspec 規則（目的位址要是你自己發布的網段）、清洗中心'],
+      ['平常的流量', 'API 尖峰時每秒大約 300 個新連線'],
       ['驗收', '外面連得上 API；辦公室能開新的網頁、下載要有 300 Mbps 以上'],
     ],
     learn: [
@@ -91,6 +93,16 @@ export const LEVELS109 = [
         test(s) {
           const r = ((dev(s, 'inet').rt || {}).routes || []).find((x) => x.rtbh);
           return !r || `業者把 ${(r.net >>> 24)}.${(r.net >>> 16) & 255}.${(r.net >>> 8) & 255}.${r.net & 255}/${r.bits} 黑洞了：這次被打的是 API 本身，黑洞等於幫攻擊者把它打掛`;
+        },
+      },
+      {
+        type: 'check', label: 'DoS 政策的門檻沒有低到連正常的客人也丟（有用 DoS 政策的話）',
+        test(s) {
+          for (const p of dev(s, 'fw').dos || []) {
+            const a = anomalyOf(p, 'tcp_syn_flood');
+            if (p.on !== false && a.on && a.action === 'block' && +a.threshold < 500) return `DoS 政策 ${p.id} 的 tcp_syn_flood 門檻是每秒 ${a.threshold} 個：API 尖峰時每秒就有 300 個新連線，正常的客人也會被丟掉`;
+          }
+          return true;
         },
       },
       {

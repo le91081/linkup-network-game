@@ -1,7 +1,7 @@
 // 第六章補充：IOS 的 Zone-Based Firewall
 import { makeDevice as D, makeState, setLine } from '../engine/model.js';
 import { iosSession } from '../engine/ios.js';
-import { recompute } from '../engine/sim.js';
+import { recompute, transact } from '../engine/sim.js';
 import { dev } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
@@ -48,7 +48,16 @@ export const LEVELS43 = [
       { type: 'tcp', from: 'pc2', ip: '192.168.20.10', port: 22, label: '網管筆電可以 SSH 到 DMZ 的網站伺服器' },
       { type: 'tcp', from: 'inet', ip: WEBPUB, port: 443, label: `外面的人開得了 https://${WEBPUB}` },
       { type: 'tcp', from: 'inet', ip: WEBPUB, port: 22, expect: false, label: '外面的人 SSH 不到 DMZ 的伺服器' },
-      { type: 'tcp', from: 'web', ip: '192.168.10.21', port: 445, expect: false, label: 'DMZ 的伺服器連不進辦公室（被入侵了也一樣）' },
+      {
+        type: 'check', label: 'DMZ 的伺服器連不進辦公室（被入侵了也一樣）：ping、檔案分享、SSH、遠端桌面、DNS 都不行',
+        test(s) {
+          for (const [name, id] of [['PC-1', 'pc1'], ['網管筆電', 'pc2']]) for (const [what, q] of [['ping', { proto: 'icmp' }], ...[445, 22, 80, 443, 3389].map((p) => [`TCP ${p}`, { proto: 'tcp', dport: p }]), ['UDP 53', { proto: 'udp', dport: 53 }]]) {
+            const r = transact(s, 'web', { ...q, dst: dev(s, id).ifaces[0].rt.ip, quiet: true });
+            if (r.ok || r.phase === 'reply' || r.closed) return `DMZ 的伺服器送得到辦公室的 ${name}（${what}）${r.closed ? '：只是那個埠沒有程式在聽' : ''}：DMZ → INSIDE 不要有放行的 zone-pair`;
+          }
+          return true;
+        },
+      },
       {
         type: 'check', label: '三個介面都在 zone 裡（INSIDE、DMZ、OUTSIDE），不同 zone 之間只靠 zone-pair 放行',
         test(s) {

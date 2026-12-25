@@ -133,12 +133,13 @@ export const LEVELS28 = [
         },
       },
       {
-        type: 'check', label: '主線的 QoS 沒有被改壞：BR-RT 的 Gi0/0/0 仍然整形到 50 Mbps 以內',
+        type: 'check', label: '主線的 QoS 沒有被改壞：BR-RT 的 Gi0/0/0 仍然整形到合約的 50 Mbps',
         test(s) {
           const eg = hopOut(primaryDown(s, true), 'brt', 'Gi0/0/0');
           if (!eg) return 'BR-RT 的主線 Gi0/0/0 沒有連線';
           if (!eg.shape) return 'BR-RT 的 Gi0/0/0 沒有整形了：主線也要保留 WAN-OUT';
-          return eg.shape <= eg.cir ? true : `主線整形到 ${eg.shape} Mbps，超過合約的 ${eg.cir} Mbps`;
+          if (eg.shape > eg.cir) return `主線整形到 ${eg.shape} Mbps，超過合約的 ${eg.cir} Mbps`;
+          return eg.shape >= eg.cir * 0.9 ? true : `主線整形到 ${eg.shape} Mbps，合約有 ${eg.cir} Mbps：多出來的頻寬白白浪費了（備援的整形要另外寫一份，不要改到主線用的）`;
         },
       },
     ],

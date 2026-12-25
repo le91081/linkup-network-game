@@ -10,7 +10,7 @@
 //   Cisco-IOS-XE-native:native/vlan                   GET、PATCH、POST（交換器）
 //   Cisco-IOS-XE-native:native/ip/route               GET（靜態路由）
 import { parseIp, fmtIp, fmtMask, parseMask } from './ip.js';
-import { transact, connErrno, CONN_ERR } from './sim.js';
+import { transact, connErrno, CONN_ERR, recompute } from './sim.js';
 import { IOS_XE } from './ios.js';
 import { logEvent, localUsers } from './ops.js';
 import { CATALOG, newIface } from './model.js';
@@ -86,7 +86,7 @@ export function restconf(state, fromId, req) {
     const text = r.body == null ? '' : json ? JSON.stringify(r.body, null, 2) : toXml(r.body);
     if (!req.quiet) {
       const log = ((state.dyn ||= {}).api ||= []);
-      log.push({ t: state.clock, from: fromId, dev: d.id, method, path, status: r.status });
+      log.push({ t: state.clock, from: fromId, dev: d.id, method, path, status: r.status, ...(r.iface ? { ifaces: [r.iface] } : {}) });
       if (log.length > 40) log.splice(0, log.length - 40);
     }
     return { ...r, statusText: r.statusText || STATUS[r.status] || '', res, dev: d.id, text, ctype: r.body == null ? '' : forceJson ? 'application/json' : json ? 'application/yang-data+json' : 'application/yang-data+xml' };
@@ -135,7 +135,7 @@ export function toXml(o, ind = '') {
 }
 
 let txn = 0;
-const changed = (state, d, user) => logEvent(state, d, 5, 'DMI-5-CONFIG_I', `${d.name} nesd: Configured from NETCONF/RESTCONF by ${user}, transaction-id ${++txn + 100}`);
+const changed = (state, d, user) => { recompute(state); logEvent(state, d, 5, 'DMI-5-CONFIG_I', `${d.name} nesd: Configured from NETCONF/RESTCONF by ${user}, transaction-id ${++txn + 100}`); }; // 設定馬上生效：同一支程式的下一個請求就看得到新的介面
 
 function route(state, d, method, rest, body, user) {
   const not = () => reply(405, errBody('operation-not-supported', `method ${method} not supported on this resource`, 'protocol'));
@@ -155,7 +155,7 @@ function route(state, d, method, rest, body, user) {
       const e = applyIface({ name: o.name, kind: 'loop', i }, o, false);
       if (e) { d.ifaces.pop(); return reply(400, errBody('invalid-value', e), e); }
       changed(state, d, user);
-      return reply(201, null);
+      return { ...reply(201, null), iface: `Loopback${+lm[1]}` };
     }
     return not();
   }
@@ -163,6 +163,12 @@ function route(state, d, method, rest, body, user) {
   if (im) {
     const name = keyOf(im[1]);
     const x = ifaceList(d).find((y) => y.name.toLowerCase() === name.toLowerCase());
+    // PUT：有就整個取代，沒有就建立（201 Created）；PATCH 只能改已經有的
+    if (!x && method === 'PUT' && /^Loopback\d+$/i.test(name)) {
+      const v = body['ietf-interfaces:interface'], o = Array.isArray(v) ? v[0] : v;
+      if (o && o.name && o.name.toLowerCase() !== name.toLowerCase()) return reply(400, errBody('invalid-value', 'key leaf in body does not match uri'), '內容裡的 name 和網址上的介面不一樣');
+      return route(state, d, 'POST', 'ietf-interfaces:interfaces', o ? { 'ietf-interfaces:interface': { ...o, name: o.name || name } } : {}, user);
+    }
     if (!x) return reply(404, errBody('invalid-value', 'uri keypath not found'), `${d.name} 沒有 ${name}${/\//.test(im[1]) ? '：名稱裡的「/」在網址裡要寫成 %2F，例如 GigabitEthernet0%2F0%2F1' : ''}`);
     if (method === 'GET') return reply(200, { 'ietf-interfaces:interface': ifaceJson(x) });
     if (method === 'PATCH' || method === 'PUT') {
@@ -173,7 +179,7 @@ function route(state, d, method, rest, body, user) {
       const e = applyIface(x, o, method === 'PUT');
       if (e) return reply(400, errBody('invalid-value', e), e);
       changed(state, d, user);
-      return reply(204, null);
+      return { ...reply(204, null), iface: x.name };
     }
     if (method === 'DELETE') {
       if (x.kind === 'loop' || x.kind === 'sub') { d.ifaces = d.ifaces.filter((y) => y !== x.i); changed(state, d, user); return reply(204, null); }
@@ -267,10 +273,11 @@ export function netconf(state, fromId, req) {
   const d = state.devices[res.responder];
   if (!d.mgmt || !IOS_XE.has(d.model)) return { ok: false, error: `${d.name} 不支援 NETCONF（不是 IOS XE）`, res, dev: d.id };
   if (!localUsers(d.mgmt).some((u) => u.user === (req.user || '') && u.pass === (req.pass || ''))) return { ok: false, error: 'ncclient.transport.errors.AuthenticationError: AuthenticationException(\'Authentication failed.\')', why: 'NETCONF 走 SSH，用 username … privilege 15 建立的帳號登入', res, dev: d.id };
+  const touched = [];
   const done = (xml, ok = true) => {
     if (!req.quiet) {
       const log = ((state.dyn ||= {}).api ||= []);
-      log.push({ t: state.clock, from: fromId, dev: d.id, method: 'NETCONF', path: op, status: ok ? 200 : 400 });
+      log.push({ t: state.clock, from: fromId, dev: d.id, method: 'NETCONF', path: op, status: ok ? 200 : 400, ...(touched.length ? { ifaces: touched } : {}) });
       if (log.length > 40) log.splice(0, log.length - 40);
     }
     return { ok, xml, res, dev: d.id };
@@ -304,6 +311,7 @@ export function netconf(state, fromId, req) {
     }
     const e = applyIface(x, body, false);
     if (e) return done(rpcErr('invalid-value', e), false);
+    touched.push(x.name);
   }
   changed(state, d, req.user || 'admin');
   return done(`<rpc-reply message-id="101" xmlns="${NC}">\n  <ok/>\n</rpc-reply>`);

@@ -87,6 +87,13 @@ export const LEVELS108 = [
           return (prof.action || 'discard') === 'tag' || `郵件過濾「${p.ef}」的動作是 ${prof.action || 'discard'}：誤判的信會直接消失，收件人與寄件人都不知道`;
         },
       },
+      {
+        type: 'check', label: '郵件過濾仍然檢查 DNSBL（沒有因為一封誤判就關掉）',
+        test(s) {
+          const p = dev(s, 'fw').policies.find((x) => x.name === '收信'), prof = p && p.ef && (dev(s, 'fw').ef || {})[p.ef];
+          return !!(prof && prof.on && (prof.opts || []).includes('spamrbl')) || '郵件過濾沒有檢查 DNSBL (spamrbl) 了：open-relay.example 這種 FortiGuard 還沒收錄的，下次換個網域就進來了。誤判的寄件者加進允許清單就好';
+        },
+      },
     ],
     hints: [
       '郵件伺服器的「郵件伺服器」分頁看 Amy 的信箱；對每一封按測試，看 HQ-FW 的郵件過濾說了什麼：釣魚信「沒有命中任何檢查」（信裡有 login.micr0soft-verify.example，可是沒有檢查釣魚網址）；請款單是寄件主機 198.51.100.25 列在 DNSBL 上，被丟掉。',

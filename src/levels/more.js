@@ -2,7 +2,7 @@
 import { makeDevice as D, makeState, setLine, newSsid, removeCable } from '../engine/model.js';
 import { parseIp } from '../engine/ip.js';
 import { parseCidr6, net6 } from '../engine/ip6.js';
-import { transact } from '../engine/sim.js';
+import { portfastOn, arpTrusted, daiOn, dhcpSnoopOn, transact } from '../engine/sim.js';
 import { dev, ifc, link, swp, WEB } from './util.js';
 
 export const CHAPTERS3 = [
@@ -120,7 +120,7 @@ export const LEVELS3 = [
     learn: [
       { t: 'ARP 欺騙', d: 'ARP 沒有任何驗證，誰回答就信誰。攻擊者只要搶先回應「我是閘道」，就能攔截整個網段的流量，進行竊聽或竄改（中間人攻擊）。' },
       { t: 'Dynamic ARP Inspection', d: '交換器拿 DHCP Snooping 記下的「IP ↔ MAC ↔ 埠」綁定表來核對 ARP。不信任的埠送來的 ARP 如果對不上紀錄，就直接丟掉。' },
-      { t: '固定 IP 的設備', d: '路由器、伺服器這類不是用 DHCP 的設備沒有綁定紀錄，所以它們所在的埠要設成信任埠。' },
+      { t: '固定 IP 的設備', d: '路由器、伺服器這類不是用 DHCP 的設備沒有綁定紀錄，所以它們所在的埠要設成 ARP Inspection 的信任埠。它和 DHCP Snooping 的信任埠是兩個各自獨立的設定。' },
     ],
     setup: () => makeState([
       setLine(D('internet', 'inet', { name: '網際網路', pos: [-8, -8] }), 'line1', { type: 'static', gw: '203.0.113.9', mask: '255.255.255.248', assign: '203.0.113.10' }),
@@ -146,8 +146,11 @@ export const LEVELS3 = [
           const sw = dev(s, 'sw').sw;
           if (!sw.snoop.on) return 'DAI 要靠 DHCP Snooping 的綁定表才能運作，請先啟用 DHCP Snooping';
           if (!sw.dai || !sw.dai.on) return '還沒有啟用 Dynamic ARP Inspection';
-          if (!sw.ports['Gi0/10'].trust) return '路由器是固定 IP，沒有 DHCP 綁定紀錄，Gi0/10 必須是信任埠';
-          const extra = Object.entries(sw.ports).find(([p, c]) => c.trust && p !== 'Gi0/10');
+          if (!dhcpSnoopOn(dev(s, 'sw'), 1)) return 'DHCP Snooping 沒有對 VLAN 1 生效：ip dhcp snooping vlan 1（沒有列到的 VLAN 不會檢查，也不會有綁定紀錄）';
+          if (!daiOn(dev(s, 'sw'), 1)) return 'Dynamic ARP Inspection 沒有對 VLAN 1 生效：ip arp inspection vlan 1';
+          if (!arpTrusted(sw.ports['Gi0/10'])) return '路由器是固定 IP，沒有 DHCP 綁定紀錄，Gi0/10 必須是 ARP Inspection 的信任埠 (ip arp inspection trust)';
+          if (!sw.ports['Gi0/10'].trust) return '合法的 DHCP 伺服器在 Gi0/10 後面，這個埠也要是 DHCP Snooping 的信任埠 (ip dhcp snooping trust)，否則電腦續約的時候會失敗';
+          const extra = Object.entries(sw.ports).find(([p, c]) => (c.trust || arpTrusted(c)) && p !== 'Gi0/10');
           return !extra || `${extra[0]} 不應該是信任埠`;
         },
       },
@@ -155,12 +158,13 @@ export const LEVELS3 = [
     hints: [
       '先按「執行測試」看封包追蹤：ARP 找到兩台都自稱 192.168.10.1 的設備，封包被送到不明筆電。',
       '交換器 →「安全」分頁：開啟 DHCP Snooping，再開啟 Dynamic ARP Inspection。',
-      '到「連接埠」分頁展開 Gi0/10 的進階設定，勾選信任埠。否則連合法路由器的 ARP 也會被丟掉。',
+      '到「連接埠」分頁展開 Gi0/10 的進階設定，把「DHCP Snooping 信任埠」和「ARP Inspection 信任埠」都勾起來。否則連合法路由器的 DHCP 回應和 ARP 也會被丟掉。',
+      '用 CLI：ip dhcp snooping、ip dhcp snooping vlan 1、ip arp inspection vlan 1；interface gi0/10 → ip dhcp snooping trust、ip arp inspection trust（兩種信任是分開的）。show ip dhcp snooping binding 看綁定表。',
     ],
     solve(s) {
       const sw = dev(s, 'sw').sw;
       sw.snoop.on = true; sw.dai.on = true;
-      sw.ports['Gi0/10'].trust = true;
+      Object.assign(sw.ports['Gi0/10'], { trust: true, arpTrust: true });
     },
     recap: ['DHCP Snooping 建立綁定表，DAI 用它來驗證 ARP，兩者是一組的。', '信任埠只給上行連線與固定 IP 的基礎設備。'],
   },
@@ -198,7 +202,9 @@ export const LEVELS3 = [
         test(s) {
           const p = swp(s, 'sw-a', 'Gi0/5');
           if (p.shut) return 'Gi0/5 被手動停用了，但這個網路孔之後還要給同事使用';
-          return !!p.bpduguard || 'Gi0/5 還沒有啟用 BPDU Guard';
+          // 全域的 spanning-tree portfast bpduguard default：對有 PortFast 的埠生效，效果一樣
+          if (p.bpduguard || (dev(s, 'sw-a').sw.stp.bpduguardDefault && portfastOn(dev(s, 'sw-a'), p, 'Gi0/5'))) return true;
+          return dev(s, 'sw-a').sw.stp.bpduguardDefault ? 'SW-A 的 bpduguard default 只對有 PortFast 的埠生效，Gi0/5 還沒有 PortFast' : 'Gi0/5 還沒有啟用 BPDU Guard';
         },
       },
     ],
@@ -206,6 +212,7 @@ export const LEVELS3 = [
       '點 SW-Core →「安全」分頁，可以看到目前的根橋是那台不明的交換器。',
       '點 SW-A →「連接埠」，展開 Gi0/5 的進階設定。',
       '勾選「BPDU Guard」。交換器一收到對面送來的 BPDU，就會把這個埠關掉。',
+      '也可以全域打開：spanning-tree portfast bpduguard default，對所有有 PortFast 的埠生效（Gi0/5 要有 spanning-tree portfast）。',
     ],
     solve(s) { swp(s, 'sw-a', 'Gi0/5').bpduguard = true; },
     recap: ['BPDU Guard 保護的是 STP 的拓撲，也順便擋掉私接的交換器。', '對面換回一般電腦之後，把埠重新啟用就能恢復。'],
@@ -303,6 +310,14 @@ export const LEVELS3 = [
       { type: 'ping6', from: 'pc-a', ip6: '2001:db8:a::10', label: 'PC-A 可以 ping 到伺服器 2001:db8:a::10' },
       { type: 'ping6', from: 'pc-b', ip6: '2001:db8:a::10', label: 'PC-B 可以跨網段 ping 到伺服器' },
       { type: 'ping6', from: 'srv', to: 'pc-b', label: '伺服器可以 ping 到 PC-B' },
+      {
+        type: 'check', label: 'PC-B 透過 SLAAC 自動取得 2001:db8:b::/64 的位址',
+        test(s) {
+          const v = dev(s, 'pc-b').ifaces[0].rt.v6, a = v.addrs.find((x) => x.src === 'slaac');
+          if (!a) return 'PC-B 還沒有自動產生位址：' + (v.note || '沒有收到 RA');
+          return net6(a.ip, 64) === parseCidr6('2001:db8:b::/64').ip || 'PC-B 拿到的前綴不是 2001:db8:b::/64';
+        },
+      },
     ],
     hints: [
       'Router →「介面」：Gi0/0/0 的 IPv6 位址填 2001:db8:a::1/64，Gi0/0/1 填 2001:db8:b::1/64，兩個介面都開啟「發送 RA」。',

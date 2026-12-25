@@ -19,7 +19,7 @@ export function sdwCtlTab(ctx, body) {
         h('div', { class: 'sdw-name' }, h('b', { text: d ? d.name : '（還沒有接上的設備）' }), h('span', { class: 'mono muted', text: `${ent.model || ''} · ${ent.serial}` })),
         sel(ctx, () => ent.state, (v) => { ent.state = v; }, [['valid', 'valid'], ['staging', 'staging'], ['invalid', 'invalid']], { rerender: true })));
     }
-    card.append(note('muted', 'valid 才能上線；staging 是還在準備（Validator 會拒絕）；invalid 是停用。'));
+    card.append(note('muted', 'valid 才能上線；staging 是還在準備（控制連線建得起來，但沒有 BFD、學不到路由）；invalid 是停用（Validator 會拒絕）。'));
     body.append(card);
   }
   const st = h('div', { class: 'card sdw-edges' }, cardHead('WAN Edge 的控制連線'));

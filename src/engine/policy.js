@@ -35,6 +35,28 @@ const addrHit = (spec, ip) => {
   return !!c && netOf(ip, c.bits) === c.net;
 };
 
+/**
+ * line vty 的 access-class：mgmt.allow 是具名標準 ACL（只有 permit）或圖形介面填的來源清單；
+ * 編號的 ACL（access-list 10 …）放在 aclDefs，照規則一條一條比，最後是隱含的 deny。寫了一個不存在（或是空的）ACL 等於全部放行
+ */
+export function vtyRules(d) {
+  const m = d.mgmt, n = m && m.aclName;
+  if (!n || (d.stdAcls || {})[n] || String(m.allow || '').trim()) return null;
+  const l = aclRules(d, n);
+  return l && l.length ? l : null;
+}
+/** 這台開了哪些管理協定（ssh、telnet、http、https）：vty 5 – 15 另外開的也算（連線會找一條收這個協定的線） */
+export const mgmtOn = (d, k) => !!(d.mgmt && (d.mgmt[k] || (d.mgmt.vty5 && (k === 'ssh' || k === 'telnet') && d.mgmt.vty5[k])));
+/** 遠端管理有沒有限制來源 */
+export const vtyLimited = (d) => !!(d.mgmt && (String(d.mgmt.allow || '').trim() || vtyRules(d)));
+/** 這個來源可不可以遠端管理這台 */
+export function vtyAllows(d, src) {
+  const rules = vtyRules(d);
+  if (rules) { const x = rules.find((r) => /^(ip|tcp)$/.test(r.proto || 'ip') && addrHit(r.src, src)); return !!x && x.action === 'permit'; }
+  const l = String((d.mgmt || {}).allow || '').split(/[,\s]+/).filter(Boolean);
+  return !l.length || l.some((c) => addrHit(c, src));
+}
+
 /** 重分配與 BGP 用的 ACL 比對：標準 ACL 比的是網段的位址；不存在的 ACL 當作全部符合（和 IOS 一樣） */
 export function aclRouteHit(d, name, r) {
   const std = (d.stdAcls || {})[name] || (d.stdAcls || {})[String(name).toUpperCase()];
@@ -85,6 +107,8 @@ export function ospfExternals(d, ospfOn, vrf = '') {
     for (const r of (d.rt && d.rt.routes) || []) {
       // 預設路由不會跟著 redistribute 出去：要用 default-information originate
       if (r.bad || (r.vrf || '') !== vrf || r.bits === 0 || !pick(r) || out.some((x) => x.net === r.net && x.bits === r.bits)) continue;
+      // distribute-list … out [來源]：重分配的時候再濾一次（只對這台自己重分配進來的路有用）
+      if (((c && c.ospfDistOut) || []).some((f) => (!f.src || f.src === rd.src) && !(f.pl ? plHit(d, f.pl, r) : aclRouteHit(d, f.acl, r)))) continue;
       // 路由標籤：來源的路本來就有的標籤會跟著帶過去；redistribute … tag 或 route-map 的 set tag 可以改掉。match tag 比的是來源那筆路的標籤
       const e = { net: r.net, bits: r.bits, metric: rd.metric != null ? +rd.metric : SEED[rd.src], type: +rd.type === 1 ? 1 : 2, tag: +rd.tag || +r.tag || 0, src: rd.src };
       if (rd.rm) {

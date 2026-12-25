@@ -1,7 +1,7 @@
 // 備援進階：IP SLA 追蹤業者內部故障（第 7 章）、HSRP 追蹤上行（第 8 章）
 import { makeDevice as D, makeState, setLine, cloneState } from '../engine/model.js';
 import { parseIp } from '../engine/ip.js';
-import { settle, advance, runObjective } from '../engine/sim.js';
+import { settle, advance, runObjective, lookupRoute } from '../engine/sim.js';
 import { dev, ifc } from './util.js';
 
 const ISP_A = '203.0.113.1', ISP_B = '198.51.100.1';
@@ -71,6 +71,7 @@ export const LEVELS13 = [
           const s2 = cloneState(s);
           settle(s2);
           const r = primary(s2), t = r && (dev(s2, 'rt').track || {})[r.track], op = t && (dev(s2, 'rt').sla || {})[t.sla];
+          if (!op) return '主要預設路由還沒有用 IP SLA 追蹤：ISP-A 的介面一直是 up，這條路由永遠不會撤掉';
           const f = (op && +op.freq) || 60;
           for (let k = 0; k < 3; k++) {
             advance(s2, f); settle(s2, f);
@@ -90,7 +91,7 @@ export const LEVELS13 = [
           const r = primary(s2), t = r && (dev(s2, 'rt').track || {})[r.track], op = t && (dev(s2, 'rt').sla || {})[t.sla];
           advance(s2, ((op && +op.freq) || 60) + 1); settle(s2);
           const d = dflt(s2);
-          if (!d || d.via !== parseIp(ISP_A)) return 'ISP-A 恢復之後，預設路由沒有切回 ISP-A';
+          if (!d || d.via !== parseIp(ISP_A)) return `ISP-A 恢復之後，預設路由沒有切回 ISP-A${op && op.dst && (lookupRoute(dev(s2, 'rt'), parseIp(op.dst)) || {}).via !== parseIp(ISP_A) ? `：探測 ${op.dst} 的封包現在走 ISP-B，用的卻是 ISP-A 那邊的來源位址，ISP-B 回不來，所以一直失敗。替探測目標加一條綁在 ISP-A 的主機路由` : ''}`;
           const p = runObjective(s2, { type: 'ping', from: 'pc-1', ip: '8.8.8.8', via: 'isp-a' });
           return p.pass || '切回 ISP-A 之後 PC-1 上不了網：' + p.reason;
         },

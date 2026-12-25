@@ -194,7 +194,7 @@ export function tfPlan(state, d) {
 }
 
 /** 計畫印出來的樣子（terraform plan 的輸出）：[{ t, c }] */
-function planLines(p, applyMode) {
+function planLines(p, applyMode, file = '') {
   const out = [], P = (t, c = '') => out.push({ t, c });
   const sign = { '+': 'ok', '-': 'bad', '~': 'warn' };
   for (const l of p.refresh) P(l);
@@ -259,7 +259,8 @@ function planLines(p, applyMode) {
   const n = (f) => p.changes.filter(f).length;
   P('');
   P(`Plan: ${n((c) => c.create)} to add, ${n((c) => !c.create && !c.destroy)} to change, ${n((c) => c.destroy)} to destroy.`, 'head');
-  if (!applyMode) { P(''); P('─'.repeat(60), 'dim'); P(''); P('Note: You didn\'t use the -out option to save this plan, so Terraform can\'t guarantee to take exactly these actions if you run "terraform apply" now.', 'dim'); }
+  if (!applyMode && file) { P(''); P('─'.repeat(60), 'dim'); P(''); P(`Saved the plan to: ${file}`); P(''); P('To perform exactly these actions, run the following command to apply:'); P(`    terraform apply "${file}"`); }
+  else if (!applyMode) { P(''); P('─'.repeat(60), 'dim'); P(''); P('Note: You didn\'t use the -out option to save this plan, so Terraform can\'t guarantee to take exactly these actions if you run "terraform apply" now.', 'dim'); }
   return out;
 }
 
@@ -299,7 +300,7 @@ export function terraform(state, devId, args) {
   const done = (rc, extra = {}) => ({ lines: out, rc, ...extra });
   const fail = (lines) => { out.push(...box(lines)); return done(1); };
   if (!sub || sub === '-help' || sub === '--help' || sub === 'help') {
-    ['Usage: terraform [global options] <subcommand> [args]', '', 'Main commands:', '  init          Prepare your working directory for other commands', '  validate      Check whether the configuration is valid', '  plan          Show changes required by the current configuration', '  apply         Create or update infrastructure', '', 'All other commands:', '  import        Associate existing infrastructure with a Terraform resource', '  state list    List resources in the state', '  version       Show the current Terraform version'].forEach((l) => P(l));
+    ['Usage: terraform [global options] <subcommand> [args]', '', 'Main commands:', '  init          Prepare your working directory for other commands', '  validate      Check whether the configuration is valid', '  plan          Show changes required by the current configuration', '  apply         Create or update infrastructure', '', 'All other commands:', '  fmt           Reformat your configuration in the standard style', '  import        Associate existing infrastructure with a Terraform resource', '  state list    List resources in the state', '  version       Show the current Terraform version'].forEach((l) => P(l));
     return done(sub ? 0 : 127);
   }
   if (sub === 'version' || sub === '-version' || sub === '--version') { P('Terraform v1.6.6'); P('on linux_amd64'); if (tf.inited) P('+ provider registry.terraform.io/hashicorp/aws v5.31.0'); return done(0); }
@@ -322,6 +323,7 @@ export function terraform(state, devId, args) {
     P('Terraform has been successfully initialized!', 'ok');
     return done(0);
   }
+  if (sub === 'fmt') { const t = tfFmt(tf.main); if (t !== tf.main) { if (!flags.includes('-check')) tf.main = t; P('main.tf'); return done(flags.includes('-check') ? 3 : 0); } return done(0); }
   if (!['validate', 'plan', 'apply', 'import', 'state', 'show'].includes(sub)) { P(`Terraform has no command named "${sub}".`, 'bad'); P(''); P('To see all of Terraform\'s top-level commands, run:'); P('  terraform -help'); return done(1); }
   if (!tf.inited) return fail(NOT_INITED);
   if (sub === 'state') {
@@ -330,7 +332,16 @@ export function terraform(state, devId, args) {
     return done(0);
   }
   if (sub === 'show') { if (!Object.keys(tf.state).length) P('No state.'); else stateIds(tf).forEach((l) => P(l)); return done(0); }
+  // terraform apply <存好的計畫>：照存檔那時候的 .tf 套用，不再問一次；state 之後被改過，計畫就過期了
+  const outAt = flags.findIndex((f) => /^--?out(=|$)/.test(f)), outFile = outAt < 0 ? '' : flags[outAt].includes('=') ? flags[outAt].split('=').slice(1).join('=') : flags[outAt + 1] || '';
+  if (sub === 'plan' && outAt >= 0 && !outFile) return fail(['Error: Failed to parse command-line flags', '', 'flag needs an argument: -out']);
+  const planFile = sub === 'apply' ? flags.find((f) => !f.startsWith('-')) : null, saved = planFile ? (tf.plans || {})[planFile.replace(/^"|"$/g, '')] : null;
+  if (planFile && !saved) return fail([`Error: Failed to load "${planFile}" as a plan file`, '', `Error: stat ${planFile}: no such file or directory`]);
+  if (saved && saved.state !== JSON.stringify(tf.state)) return fail(['Error: Saved plan is stale', '', 'The given plan file can no longer be applied because the state was changed by another operation after the plan was created.']);
+  const now = tf.main;
+  if (saved) tf.main = saved.main;
   const p = tfPlan(state, d);
+  tf.main = now;
   if (p.err) return fail(p.err);
   if (sub === 'validate') { P('Success! The configuration is valid.', 'ok'); return done(0); }
   const api = reach(state, devId, 'ec2.ap-northeast-1.amazonaws.com');
@@ -356,7 +367,11 @@ export function terraform(state, devId, args) {
     tf.state[addr] = { id, in: copyRules(sg.in), out: copyRules(sg.out) };
     return done(0);
   }
-  if (sub === 'plan') { out.push(...planLines(p, false)); return done(0, { changes: p.changes.length }); }
+  if (sub === 'plan') {
+    if (outFile) (tf.plans ||= {})[outFile] = { main: tf.main, state: JSON.stringify(tf.state) };
+    out.push(...planLines(p, false, outFile)); return done(0, { changes: p.changes.length });
+  }
+  if (saved) return p.changes.length ? applyChanges(state, d, p, out) : (P('Apply complete! Resources: 0 added, 0 changed, 0 destroyed.', 'ok'), done(0));
   // apply
   const auto = flags.includes('-auto-approve') || flags.includes('--auto-approve');
   if (flags.includes('-refresh-only')) {
@@ -385,6 +400,22 @@ export function terraform(state, devId, args) {
     return done(0, { ask: true });
   }
   return applyChanges(state, d, p, out);
+}
+
+/** terraform fmt：每一層縮排兩格，連續的「名稱 = 值」把等號對齊 */
+export function tfFmt(text) {
+  const out = [];
+  let depth = 0, run = [];
+  const flush = () => { const w = Math.max(0, ...run.map((r) => r[1].length)); for (const [k, a, b] of run) out[k] = out[k] + a.padEnd(w) + ' = ' + b; run = []; };
+  for (const raw of String(text).split('\n')) {
+    const t = raw.trim(), code = t.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/(#|\/\/).*$/, '');
+    const n = (re) => (code.match(re) || []).length, close = /^[}\])]/.test(code) ? 1 : 0;
+    const m = /^([\w.-]+)\s*=\s*([^=].*)$/.exec(t), pad = '  '.repeat(Math.max(0, depth - close));
+    if (m && !close) { run.push([out.length, m[1], m[2]]); out.push(pad); if (n(/[{[(]/g) > n(/[}\])]/g)) flush(); } else { flush(); out.push(t ? pad + t : ''); }
+    depth += n(/[{[(]/g) - n(/[}\])]/g);
+  }
+  flush();
+  return out.join('\n');
 }
 
 /** 照計畫改雲端（apply 確認之後） */

@@ -72,7 +72,11 @@ export const LEVELS63 = [
           return d.fw.mode === 'install' || 'Core-SW 是從 .bin 開機（BUNDLE 模式）：要用 install add file … activate commit';
         },
       },
-      { type: 'check', label: '新版本已經確認 (commit)', test: (s) => !(dev(s, 'core').install && dev(s, 'core').install.pending) || '新版本啟用了但還沒 commit（show install summary 是 U）：install commit，不然計時器到了會自動退回舊版本' },
+      { type: 'check', label: '新版本已經確認 (commit)', test(s) {
+        const d = dev(s, 'core');
+        if (!d.fw || d.fw.ver !== '17.12.4') return `還沒有換到新版本（現在跑的是 ${d.fw ? d.fw.ver : '?'}）：activate 之後才有東西可以 commit`;
+        return !(d.install && d.install.pending) || '新版本啟用了但還沒 commit（show install summary 是 U）：install commit，不然計時器到了會自動退回舊版本';
+      } },
       { type: 'ping', from: 'pc3', ip: '10.10.30.1', label: '升級之後，會議室照樣連得到閘道（VLAN 30 還在）' },
       {
         type: 'check', label: 'flash 裡沒有沒在用的舊套件與映像檔',

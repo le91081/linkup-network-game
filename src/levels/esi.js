@@ -13,7 +13,7 @@ const ES = ['evpn esi multihoming', 'interface port-channel 10', 'ethernet-segme
 export const LEVELS114 = [
   {
     id: 'l221', chapter: 21, title: '拿掉 peer-link 之後，伺服器只剩一條線', subtitle: 'EVPN 的 ESI 多重歸屬：ethernet-segment、system-mac、DF 與 split horizon', tags: ['EVPN', 'ESI', 'LACP', 'VXLAN', 'Nexus'],
-    brief: '新的 fabric 規範不再用 vPC：Leaf 之間不拉 peer-link，所有的雙歸都改用 EVPN 的 ESI 多重歸屬。機櫃交換器 ACC 用兩條線分別接 Leaf-1 與 Leaf-2，綁成一個 Port-channel；兩台 Leaf 上也都建好了 Port-channel 10。結果 ACC 的 Port-channel 根本起不來：兩條都是 suspended，Leaf-3 底下的 Client 連不到伺服器。',
+    brief: '新的 fabric 規範不再用 vPC：Leaf 之間不拉 peer-link，所有的雙歸都改用 EVPN 的 ESI 多重歸屬。機櫃交換器 ACC 用兩條線分別接 Leaf-1 與 Leaf-2，綁成一個 Port-channel；兩台 Leaf 上也都建好了 Port-channel 10。結果 ACC 的 Port-channel 只綁得起一條：接 Leaf-2 的那條是 suspended，平常一個封包都不走，頻寬少一半，Leaf-1 重開時還要等另一條重新協商。',
     given: [
       ['fabric', 'Spine（AS 65000）· Leaf-1 / 2 / 3（AS 65101 / 65102 / 65103）· overlay：loopback 之間的 eBGP，address-family l2vpn evpn · VLAN 10 ↔ VNI 10010（route-target 65000:10010）'],
       ['ACC（Catalyst 2960）', 'Gi0/11 → Leaf-1 Eth1/2、Gi0/12 → Leaf-2 Eth1/2，channel-group 1 mode active（Trunk）· 伺服器 10.10.0.21 接在 Gi0/1（VLAN 10）'],
@@ -22,7 +22,7 @@ export const LEVELS114 = [
       ['ES 的規範', 'ES 編號 2011、system-mac 0000.0000.2011'],
     ],
     learn: [
-      { t: '為什麼只綁得起一條', d: 'LACP 只把「對端是同一台」的線綁在一起：對端的身分是 LACP 封包裡的 system ID。Leaf-1 和 Leaf-2 各報自己的，ACC 看到同一個 Port-channel 的成員接到兩個不同的對端，當成設定錯誤，成員都是 suspended。vPC 的做法是兩台用 peer-link 同步、報出同一個身分；ESI 的做法是兩台都設同一個 ethernet-segment 與 system-mac。' },
+      { t: '為什麼只綁得起一條', d: 'LACP 只把「對端是同一台」的線綁在一起：對端的身分是 LACP 封包裡的 system ID。Leaf-1 和 Leaf-2 各報自己的，ACC 看到同一個 Port-channel 的成員接到兩個不同的對端，只留先協商好的那一個，另一條是 suspended。vPC 的做法是兩台用 peer-link 同步、報出同一個身分；ESI 的做法是兩台都設同一個 ethernet-segment 與 system-mac。' },
       { t: 'ESI 多重歸屬', d: 'evpn esi multihoming（全域），interface port-channel 10 → ethernet-segment 2011 → system-mac 0000.0000.2011，兩台一模一樣。兩台不需要任何直接的線：它們用 EVPN 的路由（Type-4 宣告「我在這個 ES 上」、Type-1 宣告「這個 ES 可以到」）互相知道，遠端的 VTEP 也知道這台伺服器從兩台都到得了（aliasing），一台壞了馬上改走另一台（mass withdrawal）。' },
       { t: 'DF 與 split horizon', d: '兩台都接著同一個 ES，從 VXLAN 收到的廣播如果兩台都送下去，ACC 會收到兩份（還可能形成迴圈）。所以同一個 ES 的成員要選出一台 DF（designated forwarder），只有它把廣播送進 ES；從同一個 ES 的另一台收到的廣播也不再送回 ES（split horizon）。show nve ethernet-segment 看得到誰是 DF。' },
       { t: '和 vPC 比', d: 'vPC 要 peer-link、peer-keepalive、兩台設定一致性檢查，而且只能兩台；ESI 不需要 peer-link，最多可以四台，靠的是 EVPN 的控制平面。代價是一定要有 EVPN，而且有些平台只支援其中一種。' },
@@ -87,7 +87,7 @@ export const LEVELS114 = [
       },
     ],
     hints: [
-      'ACC：show etherchannel summary —— Gi0/11、Gi0/12 都是 (s) suspended，原因是兩條線的對端（LACP 的 system ID）不一樣。',
+      'ACC：show etherchannel summary —— Gi0/11 是 (P)，Gi0/12 是 (s) suspended，原因是兩條線的對端（LACP 的 system ID）不一樣。',
       '兩台 Leaf 都要：evpn esi multihoming；interface port-channel 10 → ethernet-segment 2011 → system-mac 0000.0000.2011。',
       '設好之後：show nve ethernet-segment 看兩台都是 Active VTEP，其中一台是 DF；ACC 的兩條都是 P。',
     ],

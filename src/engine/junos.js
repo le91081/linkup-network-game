@@ -41,6 +41,8 @@ function parse(lines) {
   }
   return cfg;
 }
+/** vlan members all：這台上面所有的 VLAN */
+const membersOf = (cfg, f) => f.members.flatMap((m) => (m === 'all' ? Object.values(cfg.vlans).filter((v) => v.id >= 1).map((v) => String(v.id)) : [m]));
 const vlanId = (cfg, m) => (/^\d+$/.test(m) ? +m : cfg.vlans[m] ? cfg.vlans[m].id : null);
 
 /** commit check：回傳錯誤訊息的陣列（Junos 的格式） */
@@ -54,11 +56,12 @@ export function commitCheck(d, lines) {
   }
   for (const [name, f] of Object.entries(cfg.ifs)) {
     if (!portOf(d, name)) { errs.push(`interfaces ${name}: 這台交換器沒有這個介面`); continue; }
-    for (const m of f.members) if (vlanId(cfg, m) == null || !Object.values(cfg.vlans).some((v) => v.id === vlanId(cfg, m))) errs.push(`interfaces ${name} unit 0 family ethernet-switching vlan members ${m}: VLAN「${m}」沒有定義（set vlans ${m} vlan-id …）`);
-    if (f.mode !== 'trunk' && f.members.length > 1) errs.push(`interfaces ${name}: access 模式只能有一個 VLAN（要多個 VLAN 改成 interface-mode trunk）`);
+    const mem = membersOf(cfg, f);
+    for (const m of mem) if (vlanId(cfg, m) == null || !Object.values(cfg.vlans).some((v) => v.id === vlanId(cfg, m))) errs.push(`interfaces ${name} unit 0 family ethernet-switching vlan members ${m}: VLAN「${m}」沒有定義（set vlans ${m} vlan-id …）`);
+    if (f.mode !== 'trunk' && (mem.length > 1 || f.members.includes('all'))) errs.push(`interfaces ${name}: access 模式只能有一個 VLAN（要多個 VLAN 改成 interface-mode trunk）`);
     if (f.native != null) {
       if (f.mode !== 'trunk') errs.push(`interfaces ${name}: native-vlan-id 只用在 trunk`);
-      else if (!f.members.some((m) => vlanId(cfg, m) === f.native)) errs.push(`interfaces ${name}: native-vlan-id ${f.native} 也要放進 vlan members`);
+      else if (!mem.some((m) => vlanId(cfg, m) === f.native)) errs.push(`interfaces ${name}: native-vlan-id ${f.native} 也要放進 vlan members`);
     }
   }
   for (const [n, v] of Object.entries(cfg.vlans)) if (v.l3 && !cfg.irb[String(v.l3).replace(/^irb\./, '')]) errs.push(`vlans ${n}: l3-interface ${v.l3} 沒有設定位址`);
@@ -73,7 +76,7 @@ export function applyJunos(d) {
   if (!d.sw.vlans.some((v) => v.id === 1)) d.sw.vlans.unshift({ id: 1, name: 'default' });
   for (const p of d.ports) {
     const f = cfg.ifs[p.id] || { members: [] }, pc = d.sw.ports[p.id];
-    const ids = f.members.map((m) => vlanId(cfg, m)).filter((x) => x != null);
+    const ids = membersOf(cfg, f).map((m) => vlanId(cfg, m)).filter((x) => x != null);
     if (f.mode === 'trunk') Object.assign(pc, { mode: 'trunk', allowed: ids.length ? ids.join(',') : '0', native: f.native ?? 0, vlan: 1 });
     else Object.assign(pc, { mode: 'access', vlan: ids[0] || 1, native: 1, allowed: 'all' });
     pc.shut = !!f.disable;

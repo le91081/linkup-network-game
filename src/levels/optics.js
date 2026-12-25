@@ -54,10 +54,11 @@ export const LEVELS35 = [
       { type: 'ping', from: 'pc-w', to: 'srv', label: '倉庫 PC 可以 ping 到伺服器' },
       { type: 'speed', from: 'pc-r', to: 'srv', min: 500, label: '研發 PC 到伺服器至少 500 Mbps' },
       {
-        type: 'check', label: '研發那條光纖收到的光功率正常（沒有 CRC 錯誤）',
+        type: 'check', label: '研發那條光纖收到的光功率正常（沒有 CRC 錯誤），而且跑 10G',
         test(s) {
           const f = fiberLink(s, cableOf(s, 'core', 'sw-r'));
           if (!f || f.link.down) return `A 棟到研發機房的光纖沒有連線${f && f.link.down ? '：' + f.link.down : ''}`;
+          if (!f.link.marginal && Object.values(f.optics).some((pn) => (OPTICS[pn] || {}).speed !== 10000)) return '研發那條光纖換成 1G 的收發器了：兩端都是 10G 的 SFP+ 埠，要維持 10G（把接頭清乾淨就好）';
           return !f.link.marginal || `研發那條光纖有一端收到的光太弱（${f.link.rx[f.link.marginal]} dBm）：訊框會有 CRC 錯誤`;
         },
       },
@@ -77,7 +78,7 @@ export const LEVELS35 = [
       '先看哪條沒有燈號：點一下 A 棟到 B 棟那條黃色的光纖。B 棟交換器的 CLI：show interfaces status 會看到 Te1/1/1 是 err-disabled，show logging 有 %PHY-4-UNSUPPORTED_TRANSCEIVER — 插的是第三方的收發器。',
       '點那條光纖，把 B 棟那一端換成原廠的 SFP-10G-LR，再到 B 棟交換器：interface te1/1/1 → shutdown → no shutdown（err-disabled 不會自己恢復）。',
       '倉庫那條：A 棟插的是 10G 的 SFP-10G-SR，倉庫的 Gi0/11 只有 1G、插的是 GLC-SX-MMD。兩端速率要一樣：把 A 棟那一端也換成 GLC-SX-MMD（10G 的 SFP+ 埠可以插 1G 的收發器）。',
-      '研發那條燈有亮，但研發機房的 show interfaces te1/1/1 的 CRC 一直增加，show interfaces transceiver 的 Rx Power 標著 --：收到的光太弱。點那條光纖，按「清潔兩端的光纖接頭」。',
+      '研發那條燈有亮，但研發機房的 show interfaces te1/1/1 已經累積了好幾百個 CRC（大量傳檔的時候還會再增加），show interfaces transceiver 的 Rx Power 標著 --：收到的光太弱。點那條光纖，按「清潔兩端的光纖接頭」。',
     ],
     solve(s) {
       swap(s, 'core', 'sw-b', 'sw-b', 'SFP-10G-LR');

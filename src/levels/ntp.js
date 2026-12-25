@@ -3,14 +3,9 @@ import { makeDevice as D, makeState, cloneState } from '../engine/model.js';
 import { iosSession } from '../engine/ios.js';
 import { advance, recompute, settle } from '../engine/sim.js';
 import { ntpInfo, ntpServers, stampCfg, logEvent, syslogRows, SIM_EPOCH } from '../engine/ops.js';
-import { dev } from './util.js';
+import { dev, oldLogs } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
-function fresh(s) {
-  delete s.dyn; delete s.rt; s.clock = 0;
-  for (const d of Object.values(s.devices)) delete d.rt;
-  return s;
-}
 const NET = ['hq', 'br', 'sw'];
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const two = (n) => String(n).padStart(2, '0');
@@ -54,7 +49,12 @@ export const LEVELS27 = [
       typeIn(s, 'br', ['configure terminal', 'interface Gi0/0/0', 'ip address 10.0.0.2 255.255.255.252', 'no shutdown', 'interface Gi0/0/1', 'ip address 10.20.0.1 255.255.255.0', 'no shutdown', 'exit',
         'ip route 0.0.0.0 0.0.0.0 10.0.0.1', 'clock timezone TST 8', 'ntp server 10.10.0.5', 'logging host 10.10.0.6', 'end', 'write memory']);
       typeIn(s, 'sw', ['configure terminal', 'interface vlan 1', 'ip address 10.10.0.2 255.255.255.0', 'no shutdown', 'exit', 'ip default-gateway 10.10.0.1', 'end', 'write memory']);
-      return fresh(s);
+      // 昨晚 22:41（台灣時間）專線斷了四分鐘：兩台路由器各自留下紀錄，送到 Syslog 伺服器（HQ-SW 沒有設定 logging host）
+      const down = 10 * 3600 + 19 * 60 + 18, up = down - 247, wan = 'GigabitEthernet0/0/0';
+      const rows = ['hq', 'br'].flatMap((d, k) => [
+        { ago: down - k, dev: d, sev: 3, tag: 'LINK-3-UPDOWN', msg: `Interface ${wan}, changed state to down` }, { ago: down - k - 1, dev: d, sev: 5, tag: 'LINEPROTO-5-UPDOWN', msg: `Line protocol on Interface ${wan}, changed state to down` },
+        { ago: up - k, dev: d, sev: 3, tag: 'LINK-3-UPDOWN', msg: `Interface ${wan}, changed state to up` }, { ago: up - k - 1, dev: d, sev: 5, tag: 'LINEPROTO-5-UPDOWN', msg: `Line protocol on Interface ${wan}, changed state to up` }]);
+      return oldLogs(s, rows.sort((a, b) => b.ago - a.ago), { sent: (r) => r.dev === 'hq' || r.ago <= up });
     },
     objectives: [
       {

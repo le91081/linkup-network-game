@@ -25,7 +25,7 @@ test('22-9：電源線全插在 L1，PDU 才 37% 就跳；電源分頁選插座�
   await pick(page, 'ga', '電源');
   const card = page.locator('#panel .card.power');
   await expect(card.locator('.psu-row')).toHaveCount(6);
-  await expect(card).toContainText('L1 相 36.2 A，超過每相的 32 A');
+  await expect(card).toContainText('L1 相 34.7 A，超過每相的 32 A');
   for (const [n, outlet] of [[0, '1'], [1, '9'], [2, '17']]) await card.locator('.psu-row').nth(n).locator('.field', { hasText: '插座' }).locator('select').selectOption(outlet);
   expect(await page.evaluate(() => window.linkup.state.devices.ga.psu.map((p) => p.outlet).join(','))).toBe('1,9,17,1,2,3');
   expect(await scan(page, '#panel', 'XE9680 的電源分頁（六個電源供應器與插座）')).toEqual([]);

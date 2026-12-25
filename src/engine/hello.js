@@ -101,7 +101,7 @@ export function l3Hellos(state, d, i) {
       icmp6: { type: 'ra', lla: mac, prefix: `${fmtIp6(prefix)}/${bits}`, life: 1800, mtu: i.rogueRa && !(d.routing && i.ra) ? 1500 : ip6Mtu(state, d, i), a: true, ...more } });
     if (d.routing && (d.v6routing || d.kind === 'internet' || d.kind === 'firewall') && i.ra && v6.addrs.length) {
       const p = v6.addrs.find((a) => a.bits === 64) || v6.addrs[0];
-      out.push({ every: 200, ra: true, f: raf(net6(p.ip, p.bits), p.bits, { m: !!i.raM, o: !!i.raO, a: !i.raNoAuto, pref: 'medium' }) });
+      out.push({ every: 200, ra: true, f: raf(net6(p.ip, p.bits), p.bits, { m: !!i.raM, o: !!i.raO, a: !i.raNoAuto, pref: 'medium', ...(i.raNoPfx ? { prefix: null } : {}) }) });
     } else if (i.rogueRa) {
       // 冒牌的 RA（私接的家用路由器、攻擊工具）：優先權通常設成 high，主機就把它當成預設閘道
       const c = parseCidr6(i.rogueRa.prefix || '');

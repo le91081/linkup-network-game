@@ -55,8 +55,8 @@ export const LEVELS31 = [
       test(s) {
         const pc = dev(s, 'sw').sw.ports[p] || {}, d = dev(s, id), desc = String(pc.desc || '').toLowerCase();
         if (!desc) return `${p} 還沒有 description`;
-        if (names(d).some((n) => n && desc.includes(n))) return true;
-        const other = Object.values(s.devices).find((x) => x.id !== id && x.id !== 'sw' && names(x).some((n) => n && n.length > 2 && desc.includes(n)));
+        const mine = names(d), other = Object.values(s.devices).find((x) => x.id !== id && x.id !== 'sw' && names(x).some((n) => n.length > 2 && desc.includes(n) && !mine.some((m) => m.includes(n))));
+        if (mine.some((n) => desc.includes(n))) return !other || `${p} 的 description 寫了不只一台設備（還有 ${other.name}）：交接的人分不出是哪一台，只寫接在這個埠的那一台`;
         return other ? `${p} 寫的是 ${other.name}，可是它不是接在這個埠` : `${p} 的 description「${pc.desc}」看不出接的是哪一台`;
       },
     })),

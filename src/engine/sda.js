@@ -261,6 +261,9 @@ const siteFor = (C, iid, ip) => {
   return null;
 };
 
+/** 到現在為止收到的 Map-Register：每個端點每分鐘一個 */
+const regCount = (a, now) => { const n = 1 + Math.floor(Math.max(0, now - a.since) / 60); return Object.fromEntries(['reg', 'auth', 'novalid'].map((k) => [k, a.base[k] + (a.rate[k] || 0) * n])); };
+
 export function computeSda(state) {
   const out = (state.rt.sda = { nodes: {}, regs: {}, cnt: {} });
   const nodes = Object.values(state.devices).filter((d) => d.lisp && alive(state, d));
@@ -303,6 +306,12 @@ export function computeSda(state) {
         (out.regs[C.id] ||= []).push({ site: site.name, rec: site.rec, iid: ep.iid, ip: ep.ip, mac: ep.mac, rloc: R.rloc, by: N.id, sgt: ep.sgt });
       }
     }
+  }
+  // 每台 edge 每 60 秒重新註冊一次：show lisp service ipv4 statistics 的數字會一直往上加（開場時已經跑了兩個小時）
+  const now = state.clock, acc = ((state.dyn ||= {}).sdaCnt ||= {});
+  for (const [id, c] of Object.entries(out.cnt)) {
+    const a = (acc[id] ||= { since: now - 7200, rate: { ...c }, base: { reg: 0, auth: 0, novalid: 0 } });
+    if (JSON.stringify(a.rate) !== JSON.stringify(c)) Object.assign(a, { base: regCount(a, now), rate: { ...c }, since: now });
   }
   // 3. map-cache：查得到的 EID 放進 VN 的路由表；查不到的走 PETR
   for (const N of nodes) {
@@ -425,7 +434,7 @@ export function lispShow(state, d, what, arg) {
     return o;
   }
   if (what === 'statistics') {
-    const c = S.cnt[d.id] || { reg: 0, auth: 0, novalid: 0 };
+    const a = ((state.dyn || {}).sdaCnt || {})[d.id], c = a ? regCount(a, state.clock) : { reg: 0, auth: 0, novalid: 0 };
     return ['LISP EID Statistics for instance ID 0 - last cleared: never', 'Control Packets:', `  Map-Registers in/out:                     ${c.reg}/0`, `    Authentication failures:                ${c.auth}`, `    Not valid site eid prefix:              ${c.novalid}`, `  Map-Requests in/out:                      ${Object.values(S.nodes).length * 3}/0`, '  Map-Notify in/out:                        0/0'];
   }
   const I = d.lisp.iids[+arg];

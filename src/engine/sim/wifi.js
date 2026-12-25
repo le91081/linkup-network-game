@@ -74,17 +74,20 @@ export function wifiEff(state, ap, band) {
  * 802.11k 的鄰近基地台清單讓用戶端只掃清單上的頻道；802.11r (Fast Transition) 讓金鑰在重新關聯時一起帶過去，
  * 不必重做四向交握，WPA2-Enterprise 更不必重做整個 802.1X（EAP 與 RADIUS 來回好幾趟）。
  * 用戶端也要支援 802.11r（CATALOG 的 ft: false 是不支援的舊設備）
+ * old：原本連著的那一台的 { ft, kv, name }（沒寫就當作和新的一樣）。金鑰是第一次連上舊的那一台時建立、再帶到新的這一台，所以 802.11r 兩台都要開；
+ * 鄰近清單是還連著舊的那一台時跟它要的，新的這一台開不開都一樣
  */
-export function roamTime(model, c, caps) {
-  const ft = c.ft && (CATALOG[model] || {}).ft !== false;
-  const scan = c.kv ? 20 : 120, parts = [`掃描 ${scan} ms${c.kv ? '（802.11k 的鄰近清單，只掃幾個頻道）' : '（沒有 802.11k，逐一掃描每個頻道）'}`, '重新關聯 5 ms'];
+export function roamTime(model, c, caps, old = c) {
+  const can = (CATALOG[model] || {}).ft !== false, ft = c.ft && old.ft && can;
+  const half = !ft && can && (c.ft || old.ft) ? `（只有一台開了 802.11r：${c.ft ? `${old.name || '原本的基地台'} 沒有開` : '新的這一台沒有開'}，兩台都開才帶得過去）` : '';
+  const scan = old.kv ? 20 : 120, parts = [`掃描 ${scan} ms${old.kv ? '（802.11k 的鄰近清單，只掃幾個頻道）' : `（${old.kv !== c.kv && old.name ? old.name : ''}沒有 802.11k，逐一掃描每個頻道）`}`, '重新關聯 5 ms'];
   const sae = c.sec === 'wpa3' || (c.sec === 'wpa2wpa3' && (caps || []).includes('wpa3'));
   let key = 0;
   if (c.sec === 'open') key = 0;
   else if (ft) { key = 5; parts.push('802.11r：金鑰在重新關聯時一起帶過去 5 ms'); }
-  else if (c.sec === 'wpa2ent') { key = 420; parts.push(`完整的 802.1X（EAP 與 RADIUS 來回好幾趟）＋ 四向交握 420 ms${c.ft ? '（這台用戶端不支援 802.11r）' : ''}`); }
+  else if (c.sec === 'wpa2ent') { key = 420; parts.push(`完整的 802.1X（EAP 與 RADIUS 來回好幾趟）＋ 四向交握 420 ms${half || (c.ft ? '（這台用戶端不支援 802.11r）' : '')}`); }
   else if (sae) { key = 60; parts.push('WPA3 的 SAE ＋ 四向交握 60 ms'); }
-  else { key = 25; parts.push('四向交握 25 ms'); }
+  else { key = 25; parts.push(`四向交握 25 ms${half}`); }
   return { ms: scan + 5 + key, parts };
 }
 const distOf = (a, b) => Math.hypot(a.pos[0] - b.pos[0], a.pos[1] - b.pos[1]);
@@ -221,7 +224,7 @@ export function prepWifi(state) {
     if (r.pending) {
       // 雷達只影響正在用 DFS 頻道的基地台：換到附近沒人用的非 DFS 頻道
       const cur = +(ap.rt.rrm ? ap.rt.rrm.ch5 : ap.wifi.ch5) || 36;
-      if (!DFS.has(cur)) { delete radar[ap.id]; continue; }
+      if (!blockOf(cur, +ap.wifi.width5 || 20).some((c) => DFS.has(c))) { delete radar[ap.id]; continue; } // 綁成 160 MHz 的時候，主頻道不是 DFS 也會佔到 DFS 的頻譜
       const used = new Set(aps.filter((o) => o !== ap).map((o) => +(o.rt.rrm ? o.rt.rrm.ch5 : o.wifi.ch5) || 36));
       r.from = cur; r.to = CH5.find((c) => !DFS.has(c) && c !== 165 && !used.has(c)) || 36;
       delete r.pending;
@@ -248,6 +251,7 @@ export function prepWifi(state) {
     const taken = near.get(ap.id).flatMap((o) => { const c = chOf(o, '5GHz'); return +o.wifi.width5 ? blockOf(c, fitWidth(c, +o.wifi.width5)) : [c]; });
     ap.rt.width5 = pref ? fitWidth(ch, pref) : [80, 40, 20].find((w) => !blockOf(ch, fitWidth(ch, w)).some((c) => taken.includes(c))) || 20;
     ap.rt.width5 = fitWidth(ch, ap.rt.width5);
+    if (ap.rt.dfs && blockOf(ch, ap.rt.width5).some((c) => DFS.has(c))) ap.rt.width5 = fitWidth(ch, 80); // 剛避開雷達：不再綁到有 DFS 的那一半
   }
   for (let i = 0; i < aps.length; i++) {
     for (const b of near.get(aps[i].id)) {
@@ -325,7 +329,10 @@ export function prepWifi(state) {
         else { stay.sticky = { ap: best.ap, rssi: best.rssi }; best = stay; }
       } else if (prev && prev.ap !== best.ap) best.roamed = { from: prev.ap, rssi: stay ? stay.rssi : null, why: stay ? '原本的訊號低於 -75 dBm' : '原本的基地台收不到了' };
       // 漫遊花了多久：記在用戶端的連線狀態上，下次重算還看得到最近一次漫遊
-      if (best.roamed) Object.assign(best.roamed, roamTime(d.model, best, caps), { at: state.clock });
+      if (best.roamed) {
+        const was = state.devices[prev.ap], ws = was && was.wifi && (was.wifi.ssids || []).find((x) => x.name === best.ssid);
+        Object.assign(best.roamed, roamTime(d.model, best, caps, ws ? { ft: !!ws.ft, kv: !!ws.kv, name: was.name } : undefined), { at: state.clock });
+      }
       assocMem[memKey] = { ap: best.ap, roam: best.roamed || (prev && prev.ap === best.ap ? prev.roam : null) };
       best.lastRoam = assocMem[memKey].roam || null;
       // 訊號強度、頻段與速率（依距離與牆的衰減估算）：5GHz 比較快但傳不遠、穿牆也比較差，訊號弱時退回 2.4GHz

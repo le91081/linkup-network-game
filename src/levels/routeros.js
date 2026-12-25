@@ -29,7 +29,7 @@ export const LEVELS89 = [
         test(s) {
           const d = dev(s, 'mt'), w = d.ifaces.find((i) => i.id === 'ether1');
           if (w.mode !== 'dhcp' || w.rt.ip == null) return 'ether1 還沒有用 DHCP 拿到位址（/ip dhcp-client add interface=ether1）';
-          return (d.ros.nat || []).some((x) => x.out === 'ether1') || '沒有 masquerade（/ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade）';
+          return (d.ros.nat || []).some((x) => !x.out || x.out === 'ether1') || '沒有 masquerade（/ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade）';
         },
       },
     ],

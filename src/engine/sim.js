@@ -53,6 +53,7 @@ export { portalPending, portalAccept } from './portal.js';
 import { transact } from './sim/transact.js';
 setCdpCheck((d, pid, x, xp) => cdpOn(d, pid) && cdpOn(x, xp));
 
+export { arpTrusted, daiOn, dhcpSnoopOn, isVlanSw, portVlan } from './sim/core.js';
 export { clearHits, clearSessionLog, ephPort, fmtDur, hitsOf, ifaceMac, initTtl, isTrunk, legacyMac, macOf, osOf, pbrHits, sessionLog, vrfOf } from './sim/core.js';
 export { macVendor } from './oui.js';
 export { MAC_AGE, VRRP_MAC, arpFailRows, arpRows, clearArp, clearMac, ifaceActive, isBridgePort, l2Explore, learnPath, macAgeOf, macRows, macsBehind, reversed, vlanAllowed } from './sim/l2.js';
@@ -61,7 +62,7 @@ export { CAPWAP_JOIN, WALL_MATS, WIFI_SEC, apRange, rfAt, ssidsOf, visibleSsids,
 export { DEFAULT_LEASE, dhcpLost, dhcpRelease, dhcpRenew, dhcpTrace, leaseLen, lookupRoute, ospfOn, routeRows, routesTo, setOspf } from './sim/l3.js';
 export { IKE_TIME, P1, P2, ikeVer, pskOf, saInfo } from './sim/tunnels.js';
 export { GRE_OVERHEAD, MODE_TEXT, NHRP_HOLD, isTun, nhrpCache, tunMode, tunOverhead } from './sim/gre.js';
-export { REJECT_CODE, SERVICE_NAMES, SYN_RTO, accessOf, buildWave, clearSessions, forward, ftpAlg, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
+export { REJECT_CODE, SERVICE_NAMES, SYN_RTO, accessOf, aclPasses, buildWave, clearSessions, forward, ftpAlg, sessionRows, sessionTtl, svcMatch, unreachOf } from './sim/forward.js';
 export { CONN_ERR, NEIGH_FAIL, closeFlow, connErrno, connHangs, flowBulk, flowPush, flowSend, httpConv, httpExchange, neighHangs, selfReject, transact } from './sim/transact.js';
 export { dnsQuery, dualStack, eaiAgain, hasGlobal6, resolveAll, resolveName, dnsXferTick, dnsSoa, dnsAxfr } from './sim/resolve.js';
 import { dnsXferTick } from './sim/resolve.js';
@@ -124,7 +125,7 @@ function slaProbe(state, d, op) {
   let srcIp;
   if (op.src) {
     const i = d.ifaces.find((x) => x.id === op.src);
-    if (!i || i.rt.ip == null || !i.rt.link) return { ok: false, rtt: 0, code: 'No connection' };
+    if (!i || i.rt.ip == null || !i.rt.link || (op.srcIp && parseIp(op.srcIp) !== i.rt.ip)) return { ok: false, rtt: 0, code: 'No connection' };
     srcIp = i.rt.ip;
   }
   const r = transact(state, d.id, { proto: 'icmp', dst, srcIp, quiet: true });

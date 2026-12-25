@@ -20,10 +20,18 @@ export function nfIn(d, i) {
   const m = c.ifMon && c.ifMon[i.id] && c.ifMon[i.id].in;
   return m && (c.monitors || {})[m] ? m : null;
 }
+/** 出去的方向：傳統的 ip flow egress，或 ip flow monitor … output */
+export function nfOut(d, i) {
+  const c = d.nf;
+  if (!c || !i) return null;
+  if ((c.egress || []).includes(i.id)) return 'egress';
+  const m = c.ifMon && c.ifMon[i.id] && c.ifMon[i.id].out;
+  return m && (c.monitors || {})[m] ? m : null;
+}
 /** 匯出到哪裡：傳統的 ip flow-export，或監控用的 exporter */
 export function nfExport(d, mon) {
   const c = d.nf || {};
-  if (mon && mon !== 'ingress') { const m = (c.monitors || {})[mon], e = m && (c.exporters || {})[m.exporter]; return e && e.ip ? e : null; }
+  if (mon && mon !== 'ingress' && mon !== 'egress') { const m = (c.monitors || {})[mon], e = m && (c.exporters || {})[m.exporter]; return e && e.ip ? e : null; }
   return c.export && c.export.ip ? c.export : null;
 }
 
@@ -36,15 +44,10 @@ export function nfAccount(state, items, dt, deliverable) {
   for (const x of items) {
     if (!(x.rate > 0) || !x.hops.length) continue;
     const bytes = (x.rate * 1e6 * dt) / 8;
-    x.hops.forEach((h, idx) => {
-      const d = state.devices[h.to];
-      if (!d || !d.nf || !d.routing) return;
-      const i = d.ifaces.find((y) => (y.bind.t === 'port' && y.bind.port === h.toPort) || (y.bind.t === 'sub' && y.bind.port === h.toPort && y.bind.vlan === h.tag));
-      const mon = nfIn(d, i);
-      if (!mon) return;
-      const nx = x.hops[idx + 1], oi = nx && nx.from === h.to ? d.ifaces.find((y) => (y.bind.t === 'port' || y.bind.t === 'sub') && y.bind.port === nx.fromPort) : null;
-      const k = `${x.src}|${x.ip}|tcp|${x.sport}|${x.dport}|${i.id}`;
-      const e = ((tbl[d.id] ||= {})[k] ||= { src: x.src, dst: x.ip, proto: 'tcp', sport: x.sport, dport: x.dport, inIf: i.id, outIf: oi ? oi.id : null, bytes: 0, pkts: 0, first: now, mon });
+    const at = (d, port, tag) => d.ifaces.find((y) => (y.bind.t === 'port' && y.bind.port === port) || (y.bind.t === 'sub' && y.bind.port === port && y.bind.vlan === tag));
+    const count = (d, mon, i, oi, dir) => {
+      const k = `${x.src}|${x.ip}|tcp|${x.sport}|${x.dport}|${i ? i.id : ''}${dir}`;
+      const e = ((tbl[d.id] ||= {})[k] ||= { src: x.src, dst: x.ip, proto: 'tcp', sport: x.sport, dport: x.dport, inIf: i ? i.id : null, outIf: oi ? oi.id : null, bytes: 0, pkts: 0, first: now, mon });
       e.bytes += bytes; e.pkts += Math.max(1, Math.round(bytes / 1400)); e.last = now; e.mon = mon;
       const ex = nfExport(d, mon);
       const cid = ex && dt > 0 ? deliverable(d, ex) : null;
@@ -53,6 +56,15 @@ export function nfAccount(state, items, dt, deliverable) {
         const ce = (c[k] ||= { ...e, bytes: 0, pkts: 0 });
         ce.bytes += bytes; ce.pkts += Math.max(1, Math.round(bytes / 1400)); ce.last = now;
       }
+    };
+    // 每一台有開 NetFlow 的路由器：進來的介面、出去的介面各看各的（兩邊都開的話同一條流量記兩筆，和實機一樣）
+    x.hops.forEach((h, idx) => {
+      const d = state.devices[h.to], nx = x.hops[idx + 1];
+      if (!d || !d.nf || !d.routing) return;
+      const i = at(d, h.toPort, h.tag), oi = nx && nx.from === h.to ? at(d, nx.fromPort, nx.tag) || d.ifaces.find((y) => (y.bind.t === 'port' || y.bind.t === 'sub') && y.bind.port === nx.fromPort) : null;
+      const a = nfIn(d, i), b = nfOut(d, oi);
+      if (a) count(d, a, i, oi, '');
+      if (b) count(d, b, i, oi, '|out');
     });
   }
   // 太久沒有新封包的項目：從快取拿掉

@@ -116,7 +116,7 @@ export const LEVELS98 = [
       { type: 'failover', label: 'Spine-1 整台故障：Web 伺服器照樣連得到資料庫', down: ['s1'], test: { type: 'tcp', from: 'web', to: 'db', port: 443 } },
     ],
     hints: [
-      'Leaf-2：show ip bgp summary。兩個鄰居都是 Established，但各只收到 1 筆（Leaf-1 的），Leaf-3 的 10.1.3.0/24 不見了；Spine-1 的 show ip bgp 卻有 10.1.3.0/24，AS path 是 65102 —— 和 Leaf-2 自己一樣，被迴圈偵測丟掉。Leaf-3：no router bgp 65102，改用 65103 重建（router-id、address-family ipv4 unicast → network 10.1.3.0/24、maximum-paths 4、兩個 neighbor）；兩台 Spine 上 neighbor 10.0.x.5 的 remote-as 也要改成 65103。',
+      'Leaf-2：show ip bgp summary。兩個鄰居都是 Established，但 10.0.1.2（Spine-1）只給 1 筆（Leaf-1 的）、10.0.2.2（Spine-2）是 0 筆，Leaf-3 的 10.1.3.0/24 不見了；Spine-1 的 show ip bgp 卻有 10.1.3.0/24，AS path 是 65102 —— 和 Leaf-2 自己一樣，被迴圈偵測丟掉。Leaf-3：no router bgp 65102，改用 65103 重建（router-id、address-family ipv4 unicast → network 10.1.3.0/24、maximum-paths 4、兩個 neighbor）；兩台 Spine 上 neighbor 10.0.x.5 的 remote-as 也要改成 65103。',
       'Leaf-1：show ip bgp summary，10.0.2.0 停在 Idle —— remote-as 寫成 65001，Spine-2 是 65000。router bgp 65101 → neighbor 10.0.2.0 → remote-as 65000。',
       '三台 Leaf 都要：router bgp <AS> → address-family ipv4 unicast → maximum-paths 4。show ip bgp 會出現 *m 的那一筆，show ip route bgp 同一個網段有兩個下一站。',
     ],
@@ -374,13 +374,13 @@ export const LEVELS98 = [
     ],
     hints: [
       'Spine-2 的 CLI：enable → configure terminal → system mode maintenance → y。命令列的提示會多出 (maint-mode)，show system mode 是 Maintenance。這時 Leaf-1 上 show ip bgp summary 的 10.0.2.0 還連著（最後一欄是數字），但數字是 0；show ip route 10.1.2.0 只剩 10.0.1.0（Spine-1）一個下一站。2D 拓撲圖的流量熱圖上，往 Spine-2 的線已經沒有流量。',
-      '確認沒有流量之後，在 Spine-2 上 end → copy running-config startup-config（讓它開機回來還在維護模式）→ reload → 按 Enter 確認。開機大約四分鐘，可以按時鐘旁的快轉。',
+      '確認沒有流量之後，在 Spine-2 上 end → copy running-config startup-config（讓它開機回來還在維護模式）→ reload → y。開機大約四分鐘，可以按時鐘旁的快轉。',
       '開機回來之後 show system mode（Maintenance）、show ip bgp summary（兩個鄰居都連上了）。確認之後 configure terminal → no system mode maintenance → y → end → copy running-config startup-config。兩分鐘後 show snapshots compare before_maintenance after_maintenance 可以對照維護前後有沒有少東西；熱圖上兩台 Spine 都有流量才算結束。',
     ],
     solve(s) {
       typeIn(s, 's2', ['enable', 'configure terminal', 'system mode maintenance', 'y', 'end', 'copy running-config startup-config']);
       settle(s);
-      typeIn(s, 's2', ['enable', 'reload', '']);
+      typeIn(s, 's2', ['enable', 'reload', 'y']);
       settle(s); settle(s);
       typeIn(s, 's2', ['enable', 'configure terminal', 'no system mode maintenance', 'y', 'end', 'copy running-config startup-config']);
       settle(s);
@@ -477,7 +477,8 @@ export const LEVELS98 = [
         type: 'check', label: 'fabric 的每一條線都放得下 VXLAN：兩台 Leaf 的上行與兩台 Spine 的埠都是 mtu 9216',
         test(s) {
           for (const [id, ports] of [['l1', ['Eth1/49', 'Eth1/50']], ['l2', ['Eth1/49', 'Eth1/50']], ['s1', ['Eth1/1', 'Eth1/2']], ['s2', ['Eth1/1', 'Eth1/2']]]) {
-            const d = dev(s, id), bad = ports.find((p) => (+((d.sw.ports[p] || {}).mtu) || 1500) < 1550);
+            const d = dev(s, id), bad = ports.find((p) => (+((d.sw.ports[p] || {}).mtu) || 1500) !== 9216), m = bad && (+((d.sw.ports[bad] || {}).mtu) || 1500);
+            if (bad && m >= 1550) return `${d.name} 的 ${bad} 是 MTU ${m}：現在的封包過得去，但規範是 fabric 的每一條線都 mtu 9216（之後主機改用 Jumbo Frame 就不必再動）`;
             if (bad) return `${d.name} 的 ${bad} 還是 MTU ${+((d.sw.ports[bad] || {}).mtu) || 1500}：裝滿的封包封裝之後是 1550，從這裡過不去。現在沒走到這條線，換一台 Spine（或另一條流）就會走到：fabric 的每一條線都要開（interface ethernet ${ports.map((p) => p.slice(3)).join(', ethernet ')} → mtu 9216）`;
           }
           return true;
@@ -498,7 +499,7 @@ export const LEVELS98 = [
     ],
     hints: [
       'Leaf-2 的 CLI，照 Leaf-1 的設定做一遍（Leaf-1：show running-config）：configure terminal → feature nv overlay → feature vn-segment-vlan-based → vlan 50 → vn-segment 10050 → exit → interface nve1 → no shutdown → source-interface loopback0 → member vni 10050 → ingress-replication protocol static → peer-ip 10.255.1.1。',
-      '設完之後 show nve peers 還是空的，下面會說原因：underlay 到不了對端。Leaf-1 的 show ip route 10.255.1.2 沒有這條路 —— Leaf-2 的 loopback0 沒有發布進 BGP。Leaf-2：router bgp 65102 → address-family ipv4 unicast → network 10.255.1.2/32。等十秒左右兩邊的 show nve peers 都是 Up，DB-1 就 ping 得到 DB-2 了。',
+      '設完之後 Leaf-1 的 show nve peers 還是空的，下面會說原因：underlay 到不了對端。Leaf-1 的 show ip route 10.255.1.2 沒有這條路 —— Leaf-2 的 loopback0 沒有發布進 BGP。Leaf-2：router bgp 65102 → address-family ipv4 unicast → network 10.255.1.2/32。等十秒左右兩邊的 show nve peers 都是 Up，DB-1 就 ping 得到 DB-2 了。',
       '一般的 ping 會通，ping -M do -s 1472 不通：封裝之後是 1550，fabric 的線還是 1500。四台都要改：Leaf-1、Leaf-2 的 interface ethernet 1/49-50 → mtu 9216；Spine-1、Spine-2 的 interface ethernet 1/1-2 → mtu 9216。',
     ],
     solve(s) {
@@ -745,12 +746,13 @@ export const LEVELS98 = [
         explain: '檢查模式下 Ansible 還是會登入每一台（所以連不上的、位址打錯的會現形），但只做比對。changed=1 是預告，不是結果。加上 --diff 可以看到每台會多出哪幾行。',
       },
       {
-        type: 'check', label: '照變更流程：第一次真的套用之前跑過 --check，而且第一次只套用一台',
+        type: 'check', label: '照變更流程：第一次真的套用之前跑過 --check、第一次只套用一台，驗證通過才放大',
         test(s) {
           const a = (s.dyn || {}).ansible || {}, f = a.firstApply;
           if (!f) return a.checked ? '已經用 --check 試過了。下一步：--limit 填 leaf1，只套用一台' : '還沒有開始：先加 --check 跑一次 site.yml，看它打算改什麼';
           if (!f.checked) return '第一次真的套用之前沒有先跑 --check：不知道它會改什麼就直接改了。變更流程規定先試再做 —— 按「重置」重新來過';
           if (f.hosts > 1) return `第一次真的套用就是 ${f.hosts} 台一起：範本如果有錯，${f.hosts} 台會錯在同一個地方。變更流程規定第一次只套用一台（--limit leaf1），驗證過再放大 —— 按「重置」重新來過`;
+          if (a.firstWide && !a.firstWide.validated) return `第一台還沒有通過 validate.yml（failed=0）就套用到 ${a.firstWide.hosts} 台：範本的錯會一次出現在每一台。變更流程規定驗證過才能放大 —— 按「重置」重新來過`;
           return true;
         },
       },
@@ -1205,16 +1207,20 @@ export const LEVELS98 = [
       },
       { type: 'rdma', min: 40, label: '八條連線都跑到 40 Gbps 以上（平分是每條 50 Gbps）' },
       {
-        type: 'check', label: '符合規範：三台 Leaf 的負載分擔一致（雜湊有算進第四層的埠，或上行交給 DLB 的 flowlet 模式）',
+        type: 'check', label: '符合規範：三台 Leaf 用同一種負載分擔（雜湊有算進第四層的埠，或上行交給 DLB 的 flowlet 模式）',
         test(s) {
+          const how = [];
           for (const n of [1, 2, 3]) {
             const d = dev(s, 'l' + n), run = dlbRunning(s, d), want = dlbCfg(d);
             if (want && want.mode === 'per-packet') return `${d.name} 的 DLB 設成 per-packet：同一條流的封包會分散到好幾條路、到達的順序會亂，RDMA 會把它當成掉封包。規範要求不能亂序（用 flowlet）`;
             if (want && dlbPending(s, d)) return `${d.name} 的 hardware profile dlb 還沒有生效：要 copy running-config startup-config 之後 reload（show hardware profile dlb 的 Applied 還是舊的）`;
-            if (run && UP4.every((p) => run.ifs.includes(p))) continue;
+            if (run && UP4.every((p) => run.ifs.includes(p))) { how.push([d.name, 'DLB']); continue; }
             if (run && run.ifs.length) return `${d.name} 的 dlb-interface 只有 ${run.ifs.join('、')}：四條上行（Eth1/49 – 1/52）都要在清單裡，才是同一個 DLB 的群組`;
             if (lshOf(d).mode !== 'sdp') return `${d.name} 的負載分擔模式還是 ${LSH_TEXT[lshOf(d).mode]}：雜湊沒有把第四層的埠算進去（ip load-sharing address source-destination port source-destination）`;
+            how.push([d.name, '含第四層埠的雜湊']);
           }
+          const odd = how.find((x) => x[1] !== how[0][1]);
+          if (odd) return `${how[0][0]} 用的是${how[0][1]}，${odd[0]} 用的是${odd[1]}：同一個 fabric 要一致，之後才好除錯`;
           return true;
         },
       },
@@ -1688,6 +1694,11 @@ export const LEVELS98 = [
       {
         type: 'check', label: '兩個團隊完全隔開：A 的每一台都連不到 B 的每一台，反過來也一樣（共用儲存不能變成後門）；A 團隊自己照常互通',
         test(s) {
+          for (const id of ['l1', 'l2']) {
+            for (const [vrf, rt] of [['TENANT-A', '65000:50002'], ['TENANT-B', '65000:50001']]) {
+              if ((((((dev(s, id).vrfs || {})[vrf] || {}).evpn || {}).imp) || []).includes(rt)) return `${dev(s, id).name} 的 VRF ${vrf} 匯入了另一個團隊的 route-target ${rt}：就算對方還沒有匯入回來、ping 不通，${vrf} 的封包也已經送得到對方的節點。拿掉它（vrf context ${vrf} → address-family ipv4 unicast → no route-target import ${rt} evpn）`;
+            }
+          }
           const c = cloneState(s); recompute(c);
           const ip = { a1: '10.1.1.10', a2: '10.1.2.10', b1: '10.2.1.10', b2: '10.2.2.10' };
           const ok = (from, to) => transact(c, from, { proto: 'icmp', dst: parseIp(ip[to]) }).ok;

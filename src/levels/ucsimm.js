@@ -3,7 +3,7 @@
 import { makeDevice as D, makeState, setLine } from '../engine/model.js';
 import { recompute, settle, transact } from '../engine/sim.js';
 import { iosSession } from '../engine/ios.js';
-import { INTERSIGHT_IP, INTERSIGHT_HOST, newIntersight, intersightOf, immDomains, claimTarget, deployDomain, deployServer, dpStatus, spStatus } from '../engine/imm.js';
+import { INTERSIGHT_IP, INTERSIGHT_HOST, newIntersight, intersightOf, immDomains, claimTarget, connectorStatus, deployDomain, deployServer, dpStatus, spStatus } from '../engine/imm.js';
 import { dev } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
@@ -94,10 +94,13 @@ export const LEVELS123 = [
         explain: 'Device Connector 從 FI 的 mgmt0 主動用 HTTPS 連 Intersight，所以只要防火牆讓它出去就好，不用開任何進來的埠。claim 時輸入 Device ID（兩台 FI 的序號用 & 連起來）與當下的 Claim Code，Intersight 就把這一對 FI 加進帳號。',
       },
       {
-        type: 'check', label: 'UCS-DC1 已經 claim 進 Intersight（Targets 看得到）',
+        type: 'check', label: 'UCS-DC1 已經 claim 進 Intersight（Targets 看得到），兩台 FI 都連得到 Intersight',
         test(s) {
           const I = intersightOf(s), dom = immDomains(s)[0];
-          return I.targets.some((t) => t.deviceId === dom.deviceId) || 'Intersight 的 Targets 還沒有 UCS-DC1：先確認 Device Connector 連得上，再用 Device ID 與 Claim Code claim';
+          if (!I.targets.some((t) => t.deviceId === dom.deviceId)) return 'Intersight 的 Targets 還沒有 UCS-DC1：先確認 Device Connector 連得上，再用 Device ID 與 Claim Code claim';
+          // 兩台 FI 各有自己的 Device Connector：primary 換成 FI-B 的時候，它也要連得出去
+          const b = connectorStatus(s, { ...dom, A: dom.B }, transact);
+          return b.ok || `${dom.B.name} 的 Device Connector 沒有連上 Intersight：${b.why}。兩台 FI 都要放行，FI-A 故障的時候 Intersight 才管得到`;
         },
       },
       {

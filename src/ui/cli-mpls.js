@@ -12,7 +12,7 @@ const NO_MPLS = (d) => (d.kind === 'router' ? null : ['% Invalid input detected 
 export function showLdpNeighbor(st, d) {
   const no = NO_MPLS(d); if (no) return no;
   const me = ldpId(d), up = ldpNeighbors(st, d).filter((n) => n.up);
-  if (!d.ifaces.some(mplsOn)) return ['（沒有任何介面啟用 mpls ip：LDP 沒有在跑）'];
+  if (!d.ifaces.some((i) => mplsOn(d, i))) return ['（沒有任何介面啟用 mpls ip：LDP 沒有在跑）'];
   if (!up.length) return ['（沒有 LDP 鄰居：直連的線兩端都要 mpls ip）'];
   const o = [];
   for (const n of up) {
@@ -31,7 +31,7 @@ export function showLdpNeighbor(st, d) {
 
 export function showMplsInterfaces(st, d) {
   const no = NO_MPLS(d); if (no) return no;
-  const ifs = d.ifaces.filter(mplsOn);
+  const ifs = d.ifaces.filter((i) => mplsOn(d, i));
   if (!ifs.length) return ['（沒有任何介面啟用 mpls ip）'];
   return [pad('Interface', 23) + pad('IP', 14) + pad('Tunnel', 9) + pad('BGP', 4) + pad('Static', 7) + 'Operational',
     ...ifs.map((i) => pad(longIf(i.label), 23) + pad('Yes (ldp)', 14) + pad('No', 9) + pad('No', 4) + pad('No', 7) + (i.rt && i.rt.link ? 'Yes' : 'No'))];
@@ -53,7 +53,7 @@ const ownsNet = (dev, net, bits) => dev.ifaces.some((i) => i.rt && i.rt.ip != nu
 
 export function showMplsForwarding(st, d) {
   const no = NO_MPLS(d); if (no) return no;
-  if (!d.ifaces.some(mplsOn)) return ['（沒有任何介面啟用 mpls ip：沒有標籤轉送表）'];
+  if (!d.ifaces.some((i) => mplsOn(d, i))) return ['（沒有任何介面啟用 mpls ip：沒有標籤轉送表）'];
   const nbrs = ldpNeighbors(st, d).filter((n) => n.up);
   const o = [pad('Local', 11) + pad('Outgoing', 11) + pad('Prefix', 17) + pad('Bytes Label', 14) + pad('Outgoing', 11) + 'Next Hop',
     pad('Label', 11) + pad('Label', 11) + pad('or Tunnel Id', 17) + pad('Switched', 14) + 'interface'];

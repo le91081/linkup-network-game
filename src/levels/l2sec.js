@@ -2,8 +2,9 @@
 // 飯店房間的 Private VLAN、IPv6 的冒牌路由器與 RA Guard
 import { makeDevice as D, makeState, newIface, setLine } from '../engine/model.js';
 import { iosSession } from '../engine/ios.js';
-import { recompute, transact, macAgeOf } from '../engine/sim.js';
+import { recompute, transact, macAgeOf, vlanAllowed } from '../engine/sim.js';
 import { camFull, psMax } from '../engine/l2sec.js';
+import { parseIp } from '../engine/ip.js';
 import { dev, WEB } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
@@ -86,7 +87,7 @@ export const LEVELS21 = [
     brief: '伺服器 VLAN 的入侵偵測系統收到奇怪的 UDP 封包：來源是使用者 VLAN 的筆電，卻沒有經過 R1 的 ACL，直接出現在伺服器 VLAN 裡。那台筆電接的埠早就設成 access + nonegotiate，DTP 那一招沒用。問題出在 SW-3F 和 SW-DC 之間的 Trunk：前任為了讓舊的基地台不用設 VLAN，把 Native VLAN 設成使用者的 VLAN 10。請讓雙重標籤的封包再也跳不過去，使用者照樣能用資料庫的網頁介面。',
     given: [
       ['VLAN', '10 使用者 10.30.10.0/24 · 20 伺服器 10.30.20.0/24'], ['SW-3F ↔ SW-DC', 'Gi0/9 Trunk · Native VLAN 10'], ['SW-3F ↔ R1', 'Gi0/10 Trunk（R1 子介面 Gi0/0/1.10、.20）'],
-      ['資料庫伺服器', 'SW-DC Gi0/2 · 10.30.20.10 · 網頁 443、MySQL 3306'], ['可疑的筆電', 'SW-3F Gi0/5（VLAN 10，無法設定它）'], ['R1 的 ACL', '使用者只能用 443 連伺服器 VLAN'],
+      ['資料庫伺服器', 'SW-DC Gi0/11 · 10.30.20.10 · 網頁 443、MySQL 3306'], ['可疑的筆電', 'SW-3F Gi0/5（VLAN 10，無法設定它）'], ['R1 的 ACL', '使用者只能用 443 連伺服器 VLAN'],
     ],
     learn: [
       { t: '雙重標籤', d: '攻擊者在 Native VLAN 的 Access 埠送出帶兩層 802.1Q 標籤的訊框：外層是 Native VLAN、裡面是目標 VLAN。第一台交換器拿掉外層，從 Trunk 送出去時因為是 Native VLAN 不加標籤，對面的交換器看到的就是裡面那層，訊框直接進了目標 VLAN。' },
@@ -144,9 +145,12 @@ export const LEVELS21 = [
       { type: 'tcp', from: 'pc1', to: 'db', port: 443, label: '同事照樣能用資料庫的網頁介面 (HTTPS)' },
       { type: 'tcp', from: 'pc2', to: 'db', port: 3306, expect: false, label: '同事連不到 MySQL (3306)：R1 的 ACL 照樣有效' },
       {
-        type: 'check', label: 'SW-3F 和 SW-DC 之間 Trunk 的 Native VLAN 兩端一致',
+        type: 'check', label: 'SW-3F 和 SW-DC 之間 Trunk 的 Native VLAN 兩端一致，而且不是使用者在用的 VLAN（或是連 Native VLAN 也加標籤）',
         test(s) {
-          const a = dev(s, 'swa').sw.ports['Gi0/9'].native, b = dev(s, 'swb').sw.ports['Gi0/9'].native;
+          const A = dev(s, 'swa'), pa = A.sw.ports['Gi0/9'], a = pa.native, b = dev(s, 'swb').sw.ports['Gi0/9'].native;
+          // 只把那台筆電的埠關掉不算：同一個 VLAN 的下一台電腦照樣可以這樣做
+          const user = Object.entries(A.sw.ports).find(([p, c]) => c.mode === 'access' && c.vlan === a && s.cables.some((x) => [x.a, x.b].some((e) => e.dev === 'swa' && e.port === p)));
+          if (user && !A.sw.tagNative && vlanAllowed(pa, a)) return `SW-3F 的 Gi0/9 的 Native VLAN 還是 ${a}，而 ${user[0]} 的使用者就在 VLAN ${a}：同一個 VLAN 裡的任何一台電腦都還能送雙重標籤的封包進來`;
           return a === b || `兩端的 Native VLAN 不一樣（SW-3F ${a}、SW-DC ${b}）：沒有標籤的訊框兩邊認定的 VLAN 不同，CDP 會一直報 Native VLAN mismatch`;
         },
       },
@@ -200,6 +204,7 @@ export const LEVELS21 = [
           for (const p of ['Gi0/1', 'Gi0/2', 'Gi0/3', 'Gi0/4']) {
             const st = sw.ports[p].storm;
             if (!st || st.bcast == null) return `${p} 還沒有設定 storm-control broadcast level`;
+            if (!(+st.bcast > 0)) return `${p} 的上限是 0%：所有的廣播都會被丟掉，連正常的 ARP、DHCP 都過不去`;
             if (+st.bcast > 5) return `${p} 的上限 ${st.bcast}% 太高了：1 Gbps 的 5% 就是 50 Mbps 的廣播，一般電腦用不到 1%`;
           }
           return sw.ports['Gi0/3'].shut ? 'Gi0/3 被手動關掉了：這次是找到了，下次換別台呢？讓 storm-control 自動處理' : true;
@@ -264,12 +269,15 @@ export const LEVELS21 = [
       { type: 'tcp', from: 'ca', to: 'cb', port: 445, label: 'A 廳和 B 廳互通' },
       { type: 'tcp', from: 'ca', to: 'r1201', port: 445, expect: false, label: '會議室看不到房間的電腦' },
       {
-        type: 'check', label: '網段與閘道沒有改（大家還是 10.50.0.0/24、閘道 10.50.0.1，用 DHCP 拿位址）',
+        type: 'check', label: '網段與閘道沒有改（大家還是 10.50.0.0/24，用 DHCP 拿位址，四台都連得到閘道 10.50.0.1）',
         test(s) {
           for (const id of ['r1201', 'r1202', 'ca', 'cb']) {
             const i = dev(s, id).ifaces[0];
             if (i.mode !== 'dhcp') return `${dev(s, id).name} 改成手動設定了：規定是照樣用 DHCP`;
             if (i.rt.src !== 'dhcp') return `${dev(s, id).name} 拿不到 DHCP 的位址：${i.rt.note || '（沒有回應）'}`;
+            // 位址可能是改設定之前拿到的，租約還沒到期：真的連得到閘道才算
+            const r = transact(s, id, { proto: 'icmp', dst: parseIp('10.50.0.1'), quiet: true });
+            if (!r.ok) return `${dev(s, id).name} 的位址還在，可是連不到閘道 10.50.0.1：${r.reason}`;
           }
           return true;
         },
@@ -343,12 +351,13 @@ export const LEVELS21 = [
         test(s) {
           const sw = dev(s, 'sw').sw;
           for (let n = 1; n <= 8; n++) {
-            const p = sw.ports['Gi0/' + n], pol = p.raGuard && (sw.raPolicies || {})[p.raGuard];
+            const p = sw.ports['Gi0/' + n], pol = p.raGuard === true ? { role: 'host' } : p.raGuard && (sw.raPolicies || {})[p.raGuard];
             if (!pol) return `Gi0/${n} 沒有掛 RA Guard 的政策：今天是 Gi0/6，明天可能是任何一個網路孔`;
+            if (pol.trusted) return `Gi0/${n} 的政策是 trusted-port：從這裡進來的 RA 全部放行`;
             if ((pol.role || 'host') !== 'host') return `Gi0/${n} 的政策是 device-role ${pol.role}：接電腦的埠要用 host`;
           }
-          const up = sw.ports['Gi0/9'].raGuard && (sw.raPolicies || {})[sw.ports['Gi0/9'].raGuard];
-          return !up || up.role === 'router' || 'Gi0/9 接的是 R1，掛了 host 的政策會連 R1 的 RA 都擋掉';
+          const g = sw.ports['Gi0/9'].raGuard, up = g === true ? { role: 'host' } : g && (sw.raPolicies || {})[g];
+          return !up || up.role === 'router' || up.trusted || 'Gi0/9 接的是 R1，掛了 host 的政策會連 R1 的 RA 都擋掉';
         },
       },
     ],

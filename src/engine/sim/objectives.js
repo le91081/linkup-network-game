@@ -12,6 +12,7 @@ import { fmtDur } from './core.js';
 import { recompute, settle } from '../sim.js';
 import { sendMail } from '../mail.js';
 import { resolveName } from './resolve.js';
+import { isBlockIp } from '../utm.js';
 import { throughput } from './bandwidth.js';
 import { transact, flowSend } from './transact.js';
 import { httpStatus } from '../ltm.js';
@@ -25,7 +26,7 @@ import { roceRun, flowLine } from '../roce.js';
  *  { type:'ping'|'tcp'|'udp', from, to | ip | name, port, expect:true|false, via?:devId }
  *  { type:'dhcp', dev, subnet? }
  *  { type:'check', test(state) → true | '原因' }
- *  { type:'failover', down?:[devId], cut?:[[devId, portId]], test:{...} }
+ *  { type:'failover', down?:[devId], cut?:[[devId, portId]], test:{...}, also?:[{...}] }
  *    member:[[devId, 成員編號]] 堆疊的某一台成員故障（它的埠全部斷線，Active 換 Standby 接手）
  *    utility:true 市電中斷（有 UPS 的那一路靠電池撐）；wait: 秒數，停電之後過多久再測
  *    feed:['A'] 某一路電斷了（設備的電源供應器接在哪一路，見 engine/power.js）
@@ -100,7 +101,8 @@ export function runObjective(state, o) {
     }
     // port 有值時測的是 TCP / UDP 連線（例如 IPv6 的 SSH、HTTP），不然是 ICMPv6 Echo
     const r = transact6(state, o.from, dst, o.port ? { proto: o.proto || 'tcp', dport: o.port } : {});
-    const what = o.port ? `${(o.proto || 'tcp').toUpperCase()}/${o.port} 的連線` : 'ping ';
+    const what = o.port ? `${(o.proto || 'tcp').toUpperCase()}/${o.port} 的連線` : 'ping ', leak = !r.ok && !expect && leaked(state, o, r);
+    if (leak) return { pass: false, ok: false, reason: leak, failDev: r.failDev, log: [...r.log, { dev: r.failDev, kind: 'drop', text: leak }], hops: r.hops };
     return { pass: r.ok === expect, ok: r.ok, reason: r.ok === expect ? '' : expect ? r.reason : `${what}成功了，但這應該要被擋下`, failDev: r.failDev, log: r.log, hops: r.hops };
   }
   if (o.type === 'dhcp') {
@@ -111,6 +113,9 @@ export function runObjective(state, o) {
     else if (i.rt.src !== 'dhcp') reason = `${d.name} 沒有拿到 DHCP 租約${i.rt.note ? '：' + i.rt.note : ''}`;
     else if (o.subnet) {
       const c = parseCidr(o.subnet);
+      const by = state.devices[i.rt.server];
+      if (o.server && i.rt.server !== o.server) reason = `${d.name} 的位址 ${fmtIp(i.rt.ip)} 是 ${by ? by.name : '別台'} 發的，不是 ${state.devices[o.server].name}`;
+      else if (o.range && !(i.rt.ip >= parseIp(o.range[0]) && i.rt.ip <= parseIp(o.range[1]))) reason = `${d.name} 拿到 ${fmtIp(i.rt.ip)}，不在規定的發放範圍 ${o.range[0]} – ${o.range[1]}`;
       if (netOf(i.rt.ip, c.bits) !== c.net) reason = `${d.name} 拿到 ${fmtIp(i.rt.ip)}（由 ${state.devices[i.rt.server].name} 發出），不在 ${o.subnet} 裡`;
     }
     const tr = dhcpTrace(state, o.dev); // 播放 Discover → Offer → Request → Ack
@@ -198,7 +203,8 @@ export function runObjective(state, o) {
     recompute(s2);
     if (o.wait) { s2.clock += o.wait; recompute(s2); }
     const t0 = s2.clock;
-    if (o.utility) settle(s2, 60); else
+    // 演練問的是「停電過了這麼久的那一刻」：等網路收斂的時間不算進電池（不然 10 分鐘會變成 11 分鐘）
+    if (o.utility) { s2.utilityEl = s2.clock - s2.utilityAt; settle(s2, 60); } else
     settle(s2);
     const took = Math.round(s2.clock - t0);
     let r;
@@ -206,7 +212,10 @@ export function runObjective(state, o) {
       const f = flowSend(s2, o.keep.from, keep);
       r = { pass: f.ok, ok: f.ok, reason: f.ok ? '' : `進行中的連線（${o.keep.ip}:${o.keep.port}）斷了：${f.reason}`, failDev: f.failDev, log: f.log, hops: f.hops };
       if (f.ok) r.log.push({ dev: o.keep.from, kind: 'ok', text: `故障之前建立的連線（${o.keep.ip}:${o.keep.port}）照常收送資料` });
-    } else r = runObjective(s2, o.test);
+    } else {
+      r = runObjective(s2, o.test);
+      for (const t of o.also || []) { if (!r.pass) break; r = runObjective(s2, t); } // also：同一次故障還要一起測的
+    }
     r.log.unshift({ dev: (o.down || [])[0] || (o.cut || [[]])[0][0], kind: 'info', text: `故障演練：${what.join('、')}${took ? `；${fmtDur(took)}後網路重新收斂，再進行測試` : ''}` });
     if (!r.pass && r.reason) r.reason = `故障演練（${what.join('、')}）：${r.reason}`;
     return r;
@@ -223,7 +232,7 @@ export function runObjective(state, o) {
     if ((o.storm || []).length) log.push({ dev: o.storm[0].split(':')[0], kind: 'info', text: `故障演練：${o.storm.map((x) => { const [d, n] = x.split(':'); return `${state.devices[d].name} 的 ${n} 故障，一直送 PFC pause`; }).join('、')}` });
     for (const f of run.flows) log.push({ dev: f.ok && f.gbps + 1e-6 >= need(f) ? f.from : f.failDev || f.from, kind: !want.includes(f) ? 'info' : f.ok && f.gbps + 1e-6 >= need(f) ? 'ok' : 'drop', text: flowLine(state, f) + (f.why && want.includes(f) && !(f.ok && f.gbps + 1e-6 >= need(f)) ? '。' + f.why : '') });
     const name = (f) => f.label || `${state.devices[f.from].name} → ${state.devices[f.to].name}`;
-    const reason = !bad ? '' : !bad.ok ? `「${name(bad)}」不通：${bad.why}` : `「${name(bad)}」只有 ${Math.round(bad.gbps * 10) / 10} Gbps（要 ${Math.round(need(bad) * 10) / 10} Gbps 以上）：${bad.why}`;
+    const reason = !bad ? '' : !bad.ok ? `「${name(bad)}」不通：${bad.why}` : `「${name(bad)}」只有 ${Math.round(bad.gbps * 10) / 10} Gbps（要 ${Math.round(need(bad) * 10) / 10} Gbps 以上）：${bad.why || bad.share || '分到的頻寬不夠'}`;
     return { pass: !bad, ok: !bad, reason, failDev: bad ? bad.failDev || bad.from : null, log, hops: [], rdma: run };
   }
   const from = state.devices[o.from];
@@ -252,7 +261,7 @@ export function runObjective(state, o) {
   }
   const srcIp = o.srcIp ? parseIp(o.srcIp) : from.kind === 'internet' ? parseIp(from.inet.client) : undefined;
   const proto = o.type === 'ping' ? 'icmp' : o.type === 'speed' || o.type === 'https' || o.type === 'http' ? 'tcp' : o.type;
-  const r = transact(state, o.from, { proto, dst, dport: o.type === 'speed' ? o.port ?? 5201 : o.type === 'http' ? o.port ?? 80 : o.port ?? 443, srcIp, ...(o.size ? { size: o.size } : {}), ...(o.df ? { df: true } : {}), ...(o.bulk != null ? { bulk: o.bulk } : o.type === 'speed' ? { bulk: 'up' } : {}), ...(o.name ? { host: o.name } : {}), ...(o.attack ? { attack: o.attack } : {}), obj: true });
+  const r = transact(state, o.from, { proto, dst, dport: o.type === 'speed' ? o.port ?? 5201 : o.type === 'http' ? o.port ?? 80 : o.port ?? 443, srcIp, ...(o.size ? { size: proto === 'icmp' ? +o.size + 28 : o.size } : {}), ...(o.df ? { df: true } : {}), ...(o.bulk != null ? { bulk: o.bulk } : o.type === 'speed' ? { bulk: 'up' } : {}), ...(o.name ? { host: o.name } : {}), ...(o.attack ? { attack: o.attack } : {}), obj: true });
   log.push(...r.log); hops.push(...r.hops);
   if (r.ok && o.type === 'speed') {
     // 傳輸速率測試（iperf3）：連得上之後，看路徑上最慢的那一段
@@ -260,6 +269,12 @@ export function runObjective(state, o) {
     log.push({ dev: pass ? o.from : t.dev || o.from, kind: pass ? 'ok' : 'drop', text: `iperf3：${t.mbps} Mbps${t.retr ? `，重傳 ${t.retr} 次` : ''}。最慢的一段是 ${t.where}${r.mss ? `（MSS ${r.mss}）` : ''}` });
     if (!pass) return { pass: false, ok: true, reason: `只跑得到 ${t.mbps} Mbps（目標 ${min} Mbps 以上）。最慢的一段：${t.where}`, failDev: t.dev || o.from, log, hops, speed: t };
     return { pass: true, ok: true, reason: '', failDev: null, log, hops, speed: t };
+  }
+  // DNS 過濾把答案換成封鎖頁面：連線會成功，可是看到的是「Web Page Blocked」，不是要去的那個網站
+  if (r.ok && o.name && isBlockIp(dst) && proto === 'tcp') {
+    const why = `${o.name} 查到的是封鎖頁面的位址 ${fmtIp(dst)}（FortiGate 的 DNS 過濾把答案換掉了）：打開看到的是${o.type === 'https' || o.port === 443 ? '憑證警告和' : ''}「Web Page Blocked」，到不了真正的網站`;
+    log.push({ dev: o.from, kind: 'drop', text: why });
+    return finish(false, why, o.from);
   }
   if (r.ok && o.type === 'https') {
     // HTTPS：TCP 連得上之後還要 TLS 交握，用戶端用自己的信任清單與時鐘驗證憑證
@@ -283,7 +298,9 @@ export function runObjective(state, o) {
   // exact：連到的一定要是 o.to 那一台（同一個位址可能有另一台，例如兩家公司重疊的網段混在一起）
   if (r.ok && o.exact && o.to && r.responder && r.responder !== o.to) {
     const got = state.devices[r.responder], want = state.devices[o.to];
-    const reason = `連線是通的，但連到的是 ${got ? got.name : r.responder}（同一個位址 ${fmtIp(dst)} 的另一台設備），不是 ${want.name}`;
+    const own = o.ip && got && got.kind !== 'host' && got.ifaces.some((i) => i.rt.ip === dst);
+    const reason = own ? `連線是通的，但回答的是 ${got.name} 自己（${fmtIp(dst)} 是它的位址，它的管理網頁也在 TCP ${o.port}），不是 ${want.name}：還沒有把這個埠轉給 ${want.name}`
+      : `連線是通的，但連到的是 ${got ? got.name : r.responder}（同一個位址 ${fmtIp(dst)} 的另一台設備），不是 ${want.name}`;
     log.push({ dev: r.responder, kind: 'drop', text: reason });
     return { pass: false, ok: true, reason, failDev: r.responder, log, hops };
   }
@@ -298,7 +315,20 @@ export function runObjective(state, o) {
       return { pass: false, ok: true, reason, failDev: o.avoid && seen.has(o.avoid) ? o.avoid : o.from, log, hops };
     }
   }
+  // 封包其實到了對方，只是沒有連成：不算擋住
+  const leak = !r.ok && !expect && leaked(state, o, r);
+  if (leak) { log.push({ dev: r.failDev, kind: 'drop', text: leak }); return { pass: false, ok: false, reason: leak, failDev: r.failDev, log, hops }; }
   return finish(r.ok, r.reason, r.failDev);
+}
+/**
+ * 「應該連不到」要的是封包在路上被擋下。封包其實到了對方、只是那個埠沒有程式在聽，或回應回不來：不算擋住（回傳原因）。
+ * refuse：這個目標要的就是「對方不提供這個服務」（例如資料庫只聽 127.0.0.1）；網路設備關掉自己的管理服務也算
+ */
+function leaked(state, o, r) {
+  if (o.refuse || !(r.closed || r.phase === 'reply')) return '';
+  const got = state.devices[r.closed ? r.failDev : r.responder || o.to] || null;
+  if (r.closed && got && got.kind !== 'host') return '';
+  return `封包沒有被擋下，已經到了${got ? ' ' + got.name : '對方那裡'}：${r.closed ? '只是那個埠沒有程式在聽' : '只是回應回不來'}（${r.reason}）`;
 }
 export function evaluate(state, objectives) {
   return objectives.map((o) => runObjective(state, o));

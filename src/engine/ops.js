@@ -21,6 +21,7 @@ import { dlbCfg } from './ecmp.js';
 import { powerOff } from './power.js';
 import { girTick } from './nxgir.js';
 import { ensureInetFtp } from './pubftp.js';
+import { ensureInetBlock } from './utm.js';
 import { zone } from './tz.js';
 
 export const SIM_EPOCH = Date.UTC(2026, 0, 5, 1, 0, 0); // 模擬世界開始的那一刻：2026-01-05 09:00（UTC+8）
@@ -90,6 +91,32 @@ export function ensureInetNtp(d) {
 /** 電腦與伺服器的系統時區（/etc/localtime）：區域物件（engine/tz.js） */
 export const hostZone = (d) => zone(d.tz || 'Asia/Taipei') || zone('Asia/Taipei');
 
+/** 這台電腦現在有沒有網路（有位址，而且接的埠沒有被 802.1X 擋著）：自動校時要連得到時間伺服器 */
+export function hostOnline(state, d) {
+  if ((state.down || {})[d.id]) return false;
+  const rt = state.rt || {};
+  return (d.ifaces || []).some((i) => {
+    if (!i.rt || i.rt.ip == null || (i.rt.ip >>> 16) === 0xa9fe || i.rt.ip >>> 24 === 127) return false;
+    if (i.bind.t !== 'port') return true;
+    const l = rt.links && rt.links[d.id + ':' + i.bind.port], a = l && rt.auth && rt.auth.dot1x && rt.auth.dot1x[l.dev + ':' + l.port];
+    return !!l && !(a && !a.ok);
+  });
+}
+/** 電腦的時鐘還差多少秒：自動校時關著，或開著但還沒有網路可以對時。對好了是 0 */
+export const hostSkew = (state, d) => (d.clock && +d.clock.skew && (d.clock.sync === false || !hostOnline(state, d)) ? +d.clock.skew : 0);
+/** 手動改時間（timedatectl set-time、date -s、「網路設定」分頁）：ms 是要設成的時刻 */
+export const setHostTime = (state, d, ms) => { d.clock = { ...(d.clock || { sync: true }), skew: Math.round((ms - SIM_EPOCH) / 1000 - (state.clock || 0)) }; };
+/** 「2026-01-05 09:10[:00]」「09:10」「2026-01-05」，照這台的時區 → 毫秒；格式不對是 null */
+export function parseHostTime(state, d, text) {
+  const m = String(text || '').trim().match(/^(?:(\d{4})-(\d{1,2})-(\d{1,2}))?(?:(?:^|[ T])(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (!m || (m[1] == null && m[4] == null)) return null;
+  const now = deviceTime(state, d).ms, off = hostZone(d).at(now).off * 3600000, t = new Date(now + off);
+  const [Y, M, D] = m[1] != null ? [+m[1], +m[2], +m[3]] : [t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate()], [hh, mi, ss] = [+(m[4] || 0), +(m[5] || 0), +(m[6] || 0)];
+  if (M < 1 || M > 12 || D < 1 || D > 31 || hh > 23 || mi > 59 || ss > 59) return null;
+  const x = Date.UTC(Y, M - 1, D, hh, mi, ss);
+  return x - hostZone(d).at(x - off).off * 3600000;
+}
+
 /**
  * 這台設備「以為」現在幾點。回傳 { ms, src, auth, sync, tz }
  *  src：ntp（已對時）、manual（clock set）、rtc（硬體時鐘）、boot（從開機算起）、os（電腦與伺服器）
@@ -102,7 +129,7 @@ export function deviceTime(state, d, depth = 0) {
   const tz = d.mgmt ? d.mgmt.tz || { name: 'UTC', off: 0 } : null;
   const out = (ms, src, auth, sync) => ({ ms, src, auth, sync, tz: tz || hostZone(d).at(ms) });
   // 一般的電腦：作業系統自動校時；關掉自動校時（或主機板電池沒電）的電腦，時鐘差多少就是多少
-  if (!d.mgmt) return d.clock && !d.clock.sync ? out(wall + (+d.clock.skew || 0) * 1000, 'os', true, false) : out(wall, 'os', true, true);
+  if (!d.mgmt) { const sk = hostSkew(state, d); return out(wall + sk * 1000, 'os', true, !sk && !(d.clock && d.clock.sync === false)); }
   const n = c.ntp;
   if (n && n.synced && depth < 6) {
     // 對時對的是「上游那一台的時間」：上游自己的時鐘是錯的，下游就跟著錯
@@ -295,7 +322,8 @@ function ntpRound(state, boot, round) {
     d.rt.ntpServe = !dead(d) && isIos(d) && !!(+d.mgmt.ntpMaster > 0 || (n && n.synced));
   }
   for (const d of devs) {
-    if (!d.mgmt) continue;
+    // 電腦：自動校時開著、也有網路 → 對好了，之後就算斷線時間也是對的
+    if (!d.mgmt) { if (d.clock && d.clock.skew && !hostSkew(state, d)) delete d.clock.skew; continue; }
     const c = (state.dyn.clk[d.id] ||= {});
     const servers = ntpServers(d);
     if (!servers.length || dead(d)) { delete c.ntp; continue; }
@@ -539,6 +567,7 @@ function wipe(state, d) {
 export function opsBefore(state) {
   const dyn = state.dyn, down = state.down || {}, first = !!dyn.boot, now = state.clock;
   const booting = {};
+  const sdns = Object.values(state.devices).some((d) => d.dnsf && Object.keys(d.dnsf).length); // 有 FortiGate 設了 DNS 過濾：封鎖頁面的伺服器要連得到
   // 電源供應器沒有電的設備和關機一樣：電回來之後要重新開機（第一次計算時的狀態當作早就這樣了）
   const noPower = powerOff(state, CATALOG);
   for (const d of Object.values(state.devices)) {
@@ -576,7 +605,7 @@ export function opsBefore(state) {
       }
       else booting[d.id] = c.up - now;
     }
-    if (d.kind === 'internet') { ensureInetNtp(d); ensureInetFtp(d); ensureInetWiki(d); }
+    if (d.kind === 'internet') { ensureInetNtp(d); ensureInetFtp(d); ensureInetWiki(d); if (sdns) ensureInetBlock(d); }
   }
   // 用 PoE 供電的設備（IP 電話、基地台）：交換器開始供電之後才開機。交換器重新開機，它們也跟著斷電重開
   const tbl = poeTable(state, (id) => !!down[id] || booting[id] > 0);
@@ -627,7 +656,8 @@ function snapshot(state, d) {
     const pc = d.sw && d.sw.ports[p.id], err = d.rt.err && d.rt.err[p.id];
     const ed = state.dyn.errdis && state.dyn.errdis[d.id + ':' + p.id];
     if (ed) s.errN[p.id] = ed.n || 1; // 第幾次被關：recovery 打開之後馬上又被關，前後的狀態一樣，要靠這個看出來
-    s.port[p.id] = (pc && pc.shut) || shutIf(p.id) ? 'admin' : err === 'root' ? 'rootinc' : err === 'bpdu' ? 'bpdu' : err === 'storm' ? 'storm' : err === 'gbic' ? 'gbic' : err ? 'psec' : state.rt.links[d.id + ':' + p.id] ? 'up' : 'down';
+    s.port[p.id] = (pc && pc.shut) || shutIf(p.id) ? 'admin' : err === 'root' ? 'rootinc' : err === 'bpdu' ? 'bpdu' : err === 'storm' ? 'storm' : err === 'gbic' ? 'gbic' : err === 'udld' ? 'udld' : err ? 'psec' : state.rt.links[d.id + ':' + p.id] ? 'up' : 'down';
+    if (s.port[p.id] === 'rootinc') (s.riV ||= {})[p.id] = (d.rt.rootInc || {})[p.id] || 1; // Root Guard：哪個 VLAN 被搶
     // Port Security 的 restrict：每次有新的違規 MAC 記一筆
     const pr = state.dyn.psec && state.dyn.psec[d.id + ':' + p.id];
     if (pr && pr.viol && pc && pc.ps && pc.ps.on && pc.ps.mode === 'restrict') s.psv[p.id] = pr.last;
@@ -693,7 +723,8 @@ function diffDevice(state, d, a, b) {
     const all = macsOn(pid), m = all.find((x) => !ok.includes(x)) || all[0];
     return m ? dotMac(m) : 'unknown';
   };
-  const ERR_TXT = { bpdu: 'bpduguard', psec: 'psecure-violation', storm: 'storm-control', gbic: 'gbic-invalid' };
+  const ERR_TXT = { bpdu: 'bpduguard', psec: 'psecure-violation', storm: 'storm-control', gbic: 'gbic-invalid', udld: 'udld' };
+  const vlName = (s, pid) => 'VLAN' + String((s.riV || {})[pid] || 1).padStart(4, '0');
   for (const [pid, now] of Object.entries(b.port)) {
     let was = a.port[pid];
     const L = longIf(label(pid)), S = label(pid);
@@ -706,7 +737,7 @@ function diffDevice(state, d, a, b) {
     if (was === now || was == null) continue;
     const wasUp = was === 'up';
     if (now === 'up') {
-      if (was === 'rootinc') { ev(2, 'SPANTREE-2-ROOTGUARD_UNBLOCK', `Root guard unblocking port ${L} on VLAN0001.`); continue; }
+      if (was === 'rootinc') { ev(2, 'SPANTREE-2-ROOTGUARD_UNBLOCK', `Root guard unblocking port ${L} on ${vlName(a, pid)}.`); continue; }
       linkMsg(pid, true);
     } else if (now === 'admin') {
       ev(5, 'LINK-5-CHANGED', `Interface ${L}, changed state to administratively down`,
@@ -714,7 +745,7 @@ function diffDevice(state, d, a, b) {
       if (ios && wasUp) ev(5, 'LINEPROTO-5-UPDOWN', `Line protocol on Interface ${L}, changed state to down`);
       if (wasUp) queueTrap(state, d, 'linkDown', { ifName: L, admin: true }); // ifAdminStatus = down
     } else if (now === 'rootinc') {
-      ev(2, 'SPANTREE-2-ROOTGUARD_BLOCK', `Root guard blocking port ${L} on VLAN0001.`);
+      ev(2, 'SPANTREE-2-ROOTGUARD_BLOCK', `Root guard blocking port ${L} on ${vlName(b, pid)}.`);
     } else if (now === 'bpdu') {
       ev(2, 'SPANTREE-2-BLOCK_BPDUGUARD', `Received BPDU on port ${S} with BPDU Guard enabled. Disabling port.`);
       ev(4, 'PM-4-ERR_DISABLE', `bpduguard error detected on ${S}, putting ${S} in err-disable state`);
@@ -722,6 +753,10 @@ function diffDevice(state, d, a, b) {
     } else if (now === 'psec') {
       ev(4, 'PM-4-ERR_DISABLE', `psecure-violation error detected on ${S}, putting ${S} in err-disable state`);
       ev(2, 'PORT_SECURITY-2-PSECURE_VIOLATION', `Security violation occurred, caused by MAC address ${badMac(pid)} on port ${L}.`);
+      if (wasUp) linkMsg(pid, false);
+    } else if (now === 'udld') {
+      ev(4, 'UDLD-4-UDLD_PORT_DISABLED', `UDLD disabled interface ${S}, unidirectional link detected`);
+      ev(4, 'PM-4-ERR_DISABLE', `udld error detected on ${S}, putting ${S} in err-disable state`);
       if (wasUp) linkMsg(pid, false);
     } else if (now === 'gbic') {
       ev(4, 'PHY-4-UNSUPPORTED_TRANSCEIVER', `Unsupported transceiver found in ${S}`);

@@ -7,7 +7,7 @@ import { SERVICE_NAMES, accessOf, sessionLog, routeRows, sessionRows, clearSessi
 import { ntpInfo, ntpServers, plainStamp, logRows, clearLog, syslogStats, vtyRows, markReboot, bootTime } from './ops.js';
 import { counters, startSniff, bpf, dflowOf, fgIfName } from './wire.js';
 import { linkInfo, cloneState, makeDevice } from './model.js';
-import { ZONE, sdwanOn, diagHealth, diagService, sdwanConfigLines, applySdwanCli } from './sdwan.js';
+import { ZONE, sdwanOn, polIfs, diagHealth, diagService, sdwanConfigLines, applySdwanCli } from './sdwan.js';
 import { recompute } from './sim.js';
 import { transfer, configFile, IMAGES, PLATFORM, PLATFORM_NAME, ensureFlash } from './files.js';
 import { newHa, haOn, haStatusLines } from './ha.js';
@@ -117,10 +117,12 @@ function rangeList(o) {
   if (a == null || b == null || b < a || b - a > 255) return null;
   return Array.from({ length: b - a + 1 }, (_, n) => fmtIp(a + n));
 }
+/** SSL-VPN 的位址池也是一個位址物件（內建的名稱是 SSLVPN_TUNNEL_ADDR1） */
+const poolObj = (d, name) => { const vs = d.vpnServer; return vs && vs.start && vs.end && poolName(vs) === name ? { start: vs.start, end: vs.end } : null; };
 /** 物件名稱（位址、位址群組、VIP）→ 位址常值的清單；找不到回傳 null */
 function addrResolve(d, name, seen = new Set()) {
   if (name === 'all' || name === 'any') return ['any'];
-  const o = (d.addrObjs || {})[name];
+  const o = (d.addrObjs || {})[name] || poolObj(d, name);
   if (o) return o.cidr ? [o.cidr] : rangeList(o);
   const g = (d.addrGrps || {})[name];
   if (g && !seen.has(name)) {
@@ -135,14 +137,23 @@ function addrResolve(d, name, seen = new Set()) {
   const n = normCidr(name);
   return n ? [n] : null;
 }
-const specNames = (d, spec, isDst) => {
-  const items = list(spec);
+const specNames = (d, spec, isDst, srcIf = 'any') => {
+  // 目的位址寫成 VIP 的名稱：只有真的會經過那個 VIP 的政策（從它的 extintf 進來的）才是，其他政策只是剛好用到同一台主機的位址
+  const from = polIfs(srcIf);
+  const via = (x) => from.some((i) => (!x.extIf ? /^(any|wan\d*)$/.test(i) : i === 'any' || i === x.extIf));
+  let items = list(spec);
   if (!items.length || items.some((x) => x === 'any' || x === 'all')) return ['all'];
-  return items.map((x) => {
-    const vip = isDst && ((d.portForwards || []).find((f) => f.toIp === x) || null);
-    const sn = isDst && !vip && (d.staticNat || []).find((n) => n.priv === x);
+  // 整段範圍都在裡面：寫回範圍物件的名稱（一段範圍在模擬裡是展開成一個一個位址存的）
+  const names = [];
+  for (const [n, o] of [...Object.entries(d.addrObjs || {}), ...(d.vpnServer ? [[poolName(d.vpnServer), poolObj(d, poolName(d.vpnServer))]] : [])]) {
+    const r = o && !o.cidr && rangeList(o);
+    if (r && r.length > 1 && r.every((x) => items.includes(x))) { names.push(n); items = items.filter((x) => !r.includes(x)); }
+  }
+  return [...names, ...items.map((x) => {
+    const vip = isDst && ((d.portForwards || []).find((f) => f.toIp === x && via(f)) || null);
+    const sn = isDst && !vip && (d.staticNat || []).find((n) => n.priv === x && via(n));
     return vip ? vipName(vip) : sn ? natName(sn) : addrName(d, x);
-  });
+  })];
 };
 function resolveSpec(d, toks) {
   const out = [];
@@ -218,6 +229,11 @@ function fg6Write(d, i, e) {
 }
 const FG6_ACCESS = ['ping', 'https', 'ssh', 'http', 'telnet', 'snmp', 'fgfm'];
 
+/** 有好幾層 config 的區段（引擎整段收下來再套用）：區段名稱 → 種類 */
+const RAW = {
+  'system sdwan': 'sdwan', 'system virtual-wan-link': 'sdwan', 'webfilter profile': 'webfilter', 'application list': 'app', 'ips sensor': 'ips', 'dnsfilter profile': 'dnsf',
+  'antivirus profile': 'av', 'emailfilter profile': 'ef', 'emailfilter block-allow-list': 'efbal', 'firewall dos-policy': 'dos',
+};
 const SEC = {
   'system global': {
     single: true, fields: { hostname: 'q', admintimeout: 'b', 'admin-scp': 'b' },
@@ -734,7 +750,7 @@ const SEC = {
     },
     remove(d, key) {
       if (!tunnels(d).some((t) => t.name === key)) return notFound(`沒有名為 ${key} 的通道`);
-      const n = (d.policies || []).filter((p) => p.srcIf === 'vpn:' + key || p.dstIf === 'vpn:' + key).length;
+      const n = (d.policies || []).filter((p) => [...polIfs(p.srcIf), ...polIfs(p.dstIf)].includes('vpn:' + key)).length;
       if (n) return ERR(`The entry is used by other ${n} entries\n（還有 ${n} 條政策在使用這個通道介面，先刪掉政策）`);
       d.vpns = d.vpns.filter((t) => t.name !== key);
       return undefined;
@@ -830,8 +846,8 @@ const SEC = {
         key: String(p.id),
         f: {
           ...(p.name ? { name: [p.name] } : {}),
-          srcintf: [intfName(d, p.srcIf)], dstintf: [intfName(d, p.dstIf)],
-          ...(String(p.src || '').trim() ? { srcaddr: specNames(d, p.src, false), dstaddr: specNames(d, p.dst, true) } : {}),
+          srcintf: polIfs(p.srcIf).map((x) => intfName(d, x)), dstintf: polIfs(p.dstIf).map((x) => intfName(d, x)),
+          ...(String(p.src || '').trim() ? { srcaddr: specNames(d, p.src, false), dstaddr: specNames(d, p.dst, true, p.srcIf) } : {}),
           ...(p.src6 ? { srcaddr6: list(p.src6), dstaddr6: list(p.dst6 || 'all') } : {}),
           action: [p.action === 'accept' ? 'accept' : 'deny'], schedule: ['always'], service: list(p.service || 'ALL'),
           ...(p.utm ? { 'utm-status': ['enable'], 'ssl-ssh-profile': [p.ssl || 'no-inspection'], ...(p.wf ? { 'webfilter-profile': [p.wf] } : {}), ...(p.app ? { 'application-list': [p.app] } : {}), ...(p.ips ? { 'ips-sensor': [p.ips] } : {}), ...(p.dnsf ? { 'dnsfilter-profile': [p.dnsf] } : {}), ...(p.av ? { 'av-profile': [p.av] } : {}), ...(p.ef ? { 'emailfilter-profile': [p.ef] } : {}) } : {}),
@@ -848,8 +864,10 @@ const SEC = {
       if (!(has('srcaddr') && has('dstaddr')) && !(has('srcaddr6') && has('dstaddr6'))) return ERR('政策要有 IPv4 的 srcaddr / dstaddr，或 IPv6 的 srcaddr6 / dstaddr6（兩種都可以同時寫）');
       const bad6 = [...(f.srcaddr6 || []), ...(f.dstaddr6 || [])].find((x) => !/^(all|any)$/i.test(x) && !parseCidr6(x.includes('/') ? x : x + '/128'));
       if (bad6) return notFound(`IPv6 位址「${bad6}」不正確：用 all，或 IPv6 的網段（例如 2001:db8::/32）`);
-      const srcIf = intfId(d, f.srcintf[0]), dstIf = intfId(d, f.dstintf[0]);
-      if (!srcIf || !dstIf) return notFound(`沒有 ${!srcIf ? f.srcintf[0] : f.dstintf[0]} 這個介面；可用的介面：any、${d.ifaces.map((i) => i.id).join('、')}${tunnels(d).length ? '、' + tunnels(d).map((t) => t.name).join('、') : ''}${d.vpnServer ? '、' + sslIntf : ''}`);
+      const badIf = [...f.srcintf, ...f.dstintf].find((x) => !intfId(d, x));
+      const ifSpec = (l) => { const ids = uniq(l.map((x) => intfId(d, x))); return ids.includes('any') ? 'any' : ids.join(', '); };
+      const srcIf = badIf ? '' : ifSpec(f.srcintf), dstIf = badIf ? '' : ifSpec(f.dstintf);
+      if (badIf) return notFound(`沒有 ${badIf} 這個介面；可用的介面：any、${d.ifaces.map((i) => i.id).join('、')}${tunnels(d).length ? '、' + tunnels(d).map((t) => t.name).join('、') : ''}${d.vpnServer ? '、' + sslIntf : ''}`);
       const src = has('srcaddr') ? resolveSpec(d, f.srcaddr) : '', dst = has('dstaddr') ? resolveSpec(d, f.dstaddr) : '';
       if (src == null || dst == null) return notFound(`找不到位址物件 ${(src == null ? f.srcaddr : f.dstaddr).find((x) => !addrResolve(d, x))}：先用 config firewall address 建立，或使用 "all"`);
       const svc = f.service.map((s) => s.toUpperCase());
@@ -1291,17 +1309,8 @@ export function fortiSession(getDev, getState) {
     if (cmd === 'config') {
       const name = tok.slice(1).join(' ').toLowerCase();
       if (!t) {
-        // SD-WAN 的設定有好幾層（members、health-check 底下的 sla…）：整段收下來，最後的 end 再一次套用
-        if (name === 'system sdwan' || name === 'system virtual-wan-link') { stack.push({ t: 'raw', label: 'sdwan', depth: 1, lines: [] }); return res(); }
-        // 網頁過濾設定檔也有兩層（ftgd-wf → filters）：同樣整段收下來
-        if (name === 'webfilter profile') { stack.push({ t: 'raw', label: 'webfilter', depth: 1, lines: [] }); return res(); }
-        if (name === 'application list') { stack.push({ t: 'raw', label: 'app', depth: 1, lines: [] }); return res(); }
-        if (name === 'ips sensor') { stack.push({ t: 'raw', label: 'ips', depth: 1, lines: [] }); return res(); }
-        if (name === 'dnsfilter profile') { stack.push({ t: 'raw', label: 'dnsf', depth: 1, lines: [] }); return res(); }
-        if (name === 'antivirus profile') { stack.push({ t: 'raw', label: 'av', depth: 1, lines: [] }); return res(); }
-        if (name === 'emailfilter profile') { stack.push({ t: 'raw', label: 'ef', depth: 1, lines: [] }); return res(); }
-        if (name === 'emailfilter block-allow-list') { stack.push({ t: 'raw', label: 'efbal', depth: 1, lines: [] }); return res(); }
-        if (name === 'firewall dos-policy') { stack.push({ t: 'raw', label: 'dos', depth: 1, lines: [] }); return res(); }
+        // 有好幾層的區段（SD-WAN、各種過濾設定檔）：整段收下來，最後的 end 再一次套用
+        if (RAW[name]) { stack.push({ t: 'raw', label: RAW[name], depth: 1, lines: [] }); return res(); }
         const sec = SEC[name];
         if (!sec || (sec.only && !sec.only(d))) return fail([...parseErr(tok[1] || ''), '（輸入 ? 可以看到有哪些設定區段）']);
         if (sec.single) stack.push({ t: 'edit', single: true, sec, label: label(name), name, key: '', ...clone({ f: {}, sub: {}, ...sec.read(d, st())[0] }) });
@@ -1396,9 +1405,22 @@ export function fortiSession(getDev, getState) {
       const name = tok.slice(1).join(' ').toLowerCase();
       if (!name || name === 'full-configuration') { out.push(...fortiConfig(st(), d)); return res(); }
       if (name === 'firewall dos-policy') { const l = dosConfigLines(d); out.push(...(l.length ? l : ['config firewall DoS-policy', 'end'])); return res(); }
-      const sec = SEC[name];
+      if (RAW[name]) {
+        const all = fortiConfig(st(), d), at = all.findIndex((l) => l.toLowerCase() === `config ${name}`);
+        out.push(...(at < 0 ? [`config ${name}`, 'end'] : all.slice(at, all.indexOf('end', at) + 1)));
+        return res();
+      }
+      // show firewall policy 9、show firewall address "ERP"：只看那一筆
+      const path = tok.slice(1, -1).join(' ').toLowerCase(), one = !SEC[name] && tok.length > 3 && SEC[path] && !SEC[path].single ? SEC[path] : null, sec = one || SEC[name];
       if (!sec || (sec.only && !sec.only(d))) return fail(parseErr(tok[1]));
-      out.push(...block(name, sec, sec.read(d, st())));
+      const rows = sec.read(d, st());
+      if (one) {
+        const e = rows.find((x) => String(x.key) === tok[tok.length - 1]);
+        if (!e) return fail([`entry is not found in table`, 'Command fail. Return code -3', `（${path} 裡沒有「${tok[tok.length - 1]}」：打 show ${path} 看全部）`]);
+        out.push(...block(path, sec, [e]));
+        return res();
+      }
+      out.push(...block(name, sec, rows));
       return res();
     }
     if (cmd === 'get') {
@@ -1492,7 +1514,7 @@ export function fortiSession(getDev, getState) {
     const first = (tok[0] || '').toLowerCase();
     if (!tok.length) cand = !t ? ['config', 'show', 'get', 'diagnose', 'execute'] : t.t === 'cfg' ? ['edit', 'delete', 'show', 'end', ...(t.sec && t.sec.move ? ['move'] : [])] : ['set', 'unset', 'append', 'unselect', 'show', 'get', 'end', 'abort', ...(t.single ? [] : ['next']), ...(!t.nested && t.sec.subs ? ['config'] : [])];
     else if (first === 'config' || (first === 'show' && !t)) {
-      const names = t ? Object.keys((t.sec && t.sec.subs) || {}) : ORDER.filter((n) => !SEC[n].only || SEC[n].only(d));
+      const names = t ? Object.keys((t.sec && t.sec.subs) || {}) : [...ORDER.filter((n) => !SEC[n].only || SEC[n].only(d)), ...Object.keys(RAW).filter((n) => n !== 'system virtual-wan-link')];
       const pre = tok.slice(1).join(' ').toLowerCase();
       cand = uniq(names.filter((n) => n.startsWith(pre ? pre + ' ' : '')).map((n) => n.slice(pre ? pre.length + 1 : 0).split(' ')[0]).filter(Boolean));
     } else if ((first === 'set' || first === 'unset') && t && t.t === 'edit' && tok.length === 1) cand = Object.keys(spec(t).fields);

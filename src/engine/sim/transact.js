@@ -2,7 +2,7 @@
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { fmtIp, isPrivate, parseIp } from '../ip.js';
 import { ipMtu } from '../mtu.js';
-import { QUIET, ephPort, hash, initTtl, ipLen, osOf, selMatch, setQuiet } from './core.js';
+import { QUIET, ephPort, hash, initTtl, ipLen, osOf, selMatch, setQuiet, vrfOf } from './core.js';
 // initTtl 的第三個參數：這個封包是哪一種（有些設備的 TCP / UDP 與 ICMP 不是同一套堆疊送的）
 const ttlKind = (proto) => (proto === 'icmp' ? 'echo' : proto === 'udp' ? 'udp' : 'tcp');
 import { dropCode, forward, isLocal, mutedWhy, noRouteReason, pktDesc, portUnreachMuted, REJECT_CODE, sessionTtl, SYN_RTO, unreachWould, UNREACH_CODE, UNREACH_NAME } from './forward.js';
@@ -34,7 +34,7 @@ function ispPath(resp, dst, back) {
 
 /**
  * 模擬一次「請求 + 回應」。spec: { proto:'icmp'|'tcp'|'udp', dst:number, dport?, srcIp? }
- * 回傳 { ok, reason, failDev, phase, responder, srcIp, seenSrc, log, hops, l3 }
+ * 回傳 { ok, reason, failDev, phase, responder, srcIp, seenSrc, seenPort, log, hops, l3 }（seenSrc、seenPort：對方看到的來源與埠，路上的 NAT 轉換過）
  */
 export function transact(state, fromId, spec) {
   const prev = setQuiet(QUIET || !!spec.quiet);
@@ -364,7 +364,9 @@ function transactInner(state, fromId, spec) {
       ctx.log.push({ dev: fromId, kind: 'drop', text: reason });
       return done({ ok: false, reason, failDev: fromId, phase: 'request', failCode: 'N' });
     }
-    srcIp = t ? t.vip : r.iface.rt.ip;
+    // VPNv4 的路由出口是骨幹的介面：來源用這個 VRF 自己的介面位址（對面的客戶才回得來）
+    const own = !t && r.mpls && spec.vrf ? src.ifaces.find((i) => vrfOf(i) === spec.vrf && i.rt && i.rt.ip != null && i.rt.link) : null;
+    srcIp = t ? t.vip : (own || r.iface).rt.ip;
   }
   const gate = portalGate(state, src, spec);
   if (gate) {
@@ -710,10 +712,10 @@ function transactInner(state, fromId, spec) {
       sockEstab(state, a.dev, { cid: spec.keep, l: { ip: rv.src, port: rv.sport }, r: { ip: rv.dst, port: rv.dport }, server: true, login: spec.login || null });
     }
     // back：對方看到的這條連線（路上的 NAT 改過之後的位址與埠）—— 對方先開口的時候（FTP 伺服器的回應、主動關閉）要從這一組位址送
-    return done({ ok: true, responder: a.dev, srcIp, seenSrc, sport: sp, ...(mss ? { mss } : {}), ...(clamp ? { clamp } : {}), ...(spec.keep ? { back: rv } : {}) });
+    return done({ ok: true, responder: a.dev, srcIp, seenSrc, seenPort: pkt.dport, sport: sp, ...(mss ? { mss } : {}), ...(clamp ? { clamp } : {}), ...(spec.keep ? { back: rv } : {}) });
   }
   ctx.log.push({ dev: fromId, kind: 'ok', text: '收到回應，連線成功' });
-  return done({ ok: true, responder: a.dev, srcIp, seenSrc });
+  return done({ ok: true, responder: a.dev, srcIp, seenSrc, seenPort: pkt.dport });
 }
 
 /**

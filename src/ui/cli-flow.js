@@ -9,7 +9,7 @@ const ifl = (d, id) => (d.ifaces.find((x) => x.id === id) || { label: id }).labe
 
 /** show ip cache flow */
 export function cacheFlowLines(st, d) {
-  if (!d.nf || !((d.nf.ingress || []).length || Object.keys(d.nf.ifMon || {}).length)) return ['（這台沒有任何介面在收集 NetFlow：介面上 ip flow ingress，或 ip flow monitor <名稱> input）'];
+  if (!d.nf || !((d.nf.ingress || []).length || (d.nf.egress || []).length || Object.keys(d.nf.ifMon || {}).length)) return ['（這台沒有任何介面在收集 NetFlow：介面上 ip flow ingress / egress，或 ip flow monitor <名稱> input | output）'];
   const rows = nfRows(st, d);
   const total = rows.reduce((a, r) => a + r.pkts, 0);
   const o = ['IP packet size distribution (' + total + ' total packets):', '', 'IP Flow Switching Cache, 278544 bytes', `  ${rows.length} active, ${4096 - rows.length} inactive, ${rows.length} added`, `  ${rows.length} ager polls, 0 flow alloc failures`, '  Active flows timeout in 30 minutes', '  Inactive flows timeout in 15 seconds', '',
@@ -28,7 +28,7 @@ export function flowMonitorLines(st, d, name) {
     pad('IPV4 SRC ADDR', 18) + pad('IPV4 DST ADDR', 18) + pad('TRNS SRC PORT', 15) + pad('TRNS DST PORT', 15) + pad('INTF INPUT', 13) + pad('IP PROT', 9) + 'bytes long',
     '================  ================  =============  =============  ===========  =======  ==========='];
   for (const r of rows) o.push(pad(fmtIp(r.src), 18) + pad(fmtIp(r.dst), 18) + pad(r.sport, 15) + pad(r.dport, 15) + pad(ifl(d, r.inIf), 13) + pad(6, 9) + Math.round(r.bytes));
-  if (!rows.length) o.push('（快取是空的：介面上要 ip flow monitor ' + name + ' input，而且要有流量經過）');
+  if (!rows.length) o.push('（快取是空的：介面上要 ip flow monitor ' + name + ' input（或 output），而且要有流量經過）');
   return o;
 }
 

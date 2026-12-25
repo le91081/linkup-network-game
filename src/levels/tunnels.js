@@ -1,9 +1,9 @@
 // 第七章補充：GRE 與 recursive routing、GRE over IPsec、從 crypto map 換成 VTI、DMVPN phase 2、IPsec 穿過 NAT（NAT-T）
 import { makeDevice as D, makeState, setLine, cloneState } from '../engine/model.js';
 import { iosSession } from '../engine/ios.js';
-import { advance, recompute, settle, transact } from '../engine/sim.js';
+import { aclPasses, advance, recompute, settle, transact } from '../engine/sim.js';
 import { fmtIp, parseIp } from '../engine/ip.js';
-import { dev } from './util.js';
+import { dev, saBad } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
 const lines = (n) => Array.from({ length: n }, (_, k) => ({ id: 'line' + (k + 1), label: '線路 ' + (k + 1), media: 'rj45' }));
@@ -24,6 +24,9 @@ function fresh(s) {
   for (const d of Object.values(s.devices)) delete d.rt;
   return s;
 }
+/** Tunnel 介面的 IPsec SA（mGRE 可能有好幾條） */
+const sasOf = (s, id, tif = 'Tu0') => dev(s, id).rt.tunnels.filter((t) => t.tif === tif);
+const STRONG = { p1: 'AES256 / SHA256 / DH 14', p2: 'AES256 / SHA256' };
 const IKE = ['crypto isakmp policy 10', 'encryption aes 256', 'hash sha256', 'authentication pre-share', 'group 14', 'exit'];
 
 export const LEVELS22 = [
@@ -149,13 +152,11 @@ export const LEVELS22 = [
       },
       { type: 'check', label: 'OSPF 在 Tunnel0 上照常運作（FULL）', test: (s) => fullOn(s, 'hq', 'fac') || 'HQ-RT 和 FAC-RT 在 Tunnel0 上不是 OSPF 的 FULL 鄰居' },
       {
-        type: 'check', label: '加密符合規定：IKE 用 AES-256 / SHA-256 / DH 14，IPsec 用 AES-256 / SHA-256',
+        type: 'check', label: '加密符合規定：IKE 用 AES-256 / SHA-256 / DH 14，IPsec 用 AES-256 / SHA-256，金鑰是規定的那一把',
         test(s) {
           for (const id of ['hq', 'fac']) {
-            const d = dev(s, id), T = d.rt.tunnels.find((t) => t.prot && t.up);
-            if (!T) return `${d.name} 沒有建立 tunnel protection 的 IPsec SA`;
-            if (!(d.isakmp || []).length || !d.isakmp.every((p) => p.enc === 'aes256' && p.hash === 'sha256' && String(p.dh) === '14')) return `${d.name} 的 crypto isakmp policy 不符合規定（要 encryption aes 256、hash sha256、group 14）`;
-            if (T.cfg.enc2 !== 'aes256' || T.cfg.hash2 !== 'sha256') return `${d.name} 的 transform-set 不是 esp-aes 256 esp-sha256-hmac`;
+            const bad = saBad(dev(s, id), sasOf(s, id)[0], { ...STRONG, psk: 'Fac!Gre#2026' });
+            if (bad) return bad;
           }
           return true;
         },
@@ -225,12 +226,17 @@ export const LEVELS22 = [
       { type: 'tcp', from: 'bpc', to: 'fs', port: 445, label: '門市辦公室存取得到總公司的檔案伺服器' },
       { type: 'tcp', from: 'till', to: 'pos', port: 443, label: '收銀機連得到總公司的 POS 主機' },
       {
-        type: 'check', label: '兩邊的網段都是 OSPF 經過 VTI 學到的（沒有往對方內網的靜態路由）',
+        type: 'check', label: '兩邊的網段都是 OSPF 經過 VTI 學到的（沒有往對方內網的靜態路由），VTI 的加密照規定',
         test(s) {
           if (!tun(s, 'hq').rt.link) return `HQ-RT 的 Tunnel0 是 line protocol down：${tun(s, 'hq').rt.tun.why}`;
           for (const id of ['hq', 'br']) if ((dev(s, id).routes || []).some((r) => r.dst && r.dst.startsWith('10.'))) return `${dev(s, id).name} 有往 10.x 的靜態路由：規定是用 OSPF 學`;
           if (!ospfVia(s, 'hq', '10.2.50.0', 24)) return 'HQ-RT 沒有從 Tunnel0 用 OSPF 學到 10.2.50.0/24';
           if (!ospfVia(s, 'br', '10.1.0.0', 24)) return 'BR-RT 沒有從 Tunnel0 用 OSPF 學到 10.1.0.0/24';
+          for (const id of ['hq', 'br']) {
+            if (tun(s, id).rt.tun.mode !== 'ipsec') return `${dev(s, id).name} 的 Tunnel0 不是 VTI（tunnel mode ipsec ipv4）`;
+            const bad = saBad(dev(s, id), sasOf(s, id)[0], STRONG);
+            if (bad) return bad;
+          }
           return true;
         },
       },
@@ -313,6 +319,19 @@ export const LEVELS22 = [
           return true;
         },
       },
+      {
+        type: 'check', label: '三台之間的流量都還是加密的（IPsec AES-256 / SHA-256）',
+        test(s) {
+          for (const id of ['hub', 's1', 's2']) {
+            const d = dev(s, id), i = tun(s, id);
+            if (!i || !i.tun.prot) return `${d.name} 的 Tunnel0 沒有 tunnel protection：GRE 本身不加密，網際網路上看得到內容`;
+            const up = sasOf(s, id).filter((t) => t.up);
+            const bad = up.length ? up.map((T) => saBad(d, T, STRONG)).find(Boolean) : saBad(d, sasOf(s, id)[0], STRONG);
+            if (bad) return bad;
+          }
+          return true;
+        },
+      },
     ],
     hints: [
       'STORE1：show dmvpn 看得到 hub 是 UP，代表 NHRP 註冊與 IPsec 都沒問題；可是 show ip ospf neighbor 是空的。HUB-RT：show ip ospf interface tunnel 0 或「狀態」分頁的 OSPF，寫著只收得到 spoke 的 Hello。',
@@ -379,7 +398,10 @@ export const LEVELS22 = [
           if (!T.natT) return 'HQ-RT 的通道沒有用 NAT-T';
           const i = dev(s, 'hq').ifaces.find((x) => x.id === 'Gi0/0/0');
           if (!(i.aclIn || []).length) return 'Gi0/0/0 進入方向的 ACL 被拿掉了：外部介面一定要有 ACL';
-          if (i.aclIn.some((r) => r.action === 'permit' && r.proto === 'ip' && r.src === 'any')) return 'EDGE 放行了所有的 ip：只要放 IPsec 需要的就好';
+          // 從網際網路送幾種 IPsec 用不到的封包（一個是大樓的公用位址、一個是不相干的位址）：都要被擋下來
+          for (const src of ['198.51.100.66', '8.8.4.4']) for (const [proto, dport, name] of [['tcp', 22, 'SSH (TCP 22)'], ['tcp', 443, 'TCP 443'], ['udp', 161, 'SNMP (UDP 161)'], ['udp', 53, 'UDP 53'], ['gre', 0, 'GRE']]) {
+            for (const dst of ['203.0.113.2', '10.1.0.10']) if (aclPasses(i.aclIn, { proto, src: parseIp(src), dst: parseIp(dst), sport: 40000, dport })) return `EDGE 開得太寬：${src} 送往 ${dst} 的 ${name} 也進得來。只要放 IPsec 需要的（UDP 500、UDP 4500、ESP）`;
+          }
           return true;
         },
       },

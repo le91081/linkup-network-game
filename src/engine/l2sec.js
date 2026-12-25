@@ -107,5 +107,5 @@ export function raBlocked(d, pid) {
   const pc = d.sw && d.sw.ports[pid];
   if (!pc || !pc.raGuard) return false;
   const pol = ((d.sw.raPolicies || {})[pc.raGuard]) || (pc.raGuard === true ? { role: 'host' } : null);
-  return !!pol && (pol.role || 'host') === 'host';
+  return !!pol && !pol.trusted && (pol.role || 'host') === 'host';
 }

@@ -187,7 +187,7 @@ export const LEVELS1 = [
         type: 'check', label: 'Web 伺服器使用固定 IP 192.168.10.5',
         test: (s) => dev(s, 'web').ifaces.some((i) => i.mode === 'static' && i.rt.ip === parseIp('192.168.10.5')) || 'Web 伺服器目前不是固定 IP 192.168.10.5',
       },
-      { type: 'tcp', from: 'inet', ip: '203.0.113.10', port: 443, label: '外部使用者可以開啟 https://203.0.113.10' },
+      { type: 'tcp', from: 'inet', ip: '203.0.113.10', port: 443, to: 'web', exact: true, label: '外部使用者可以開啟 https://203.0.113.10' },
     ],
     hints: [
       '接線：網際網路 ↔ Router eth0（當 WAN）、Router eth1 ↔ Switch，其餘設備接到 Switch。',
@@ -386,6 +386,14 @@ export const LEVELS1 = [
       { type: 'tcp', from: 'inet', ip: '203.0.113.18', port: 443, label: '外部使用者可以開啟 https://203.0.113.18' },
       { type: 'ping', from: 'web', ip: '8.8.8.8', label: 'Web 伺服器可以連外（下載更新）' },
       { type: 'ping', from: 'web', to: 'pc-1', expect: false, label: 'DMZ 不能主動連到內部（Web ✕ PC-1）' },
+      { type: 'tcp', from: 'web', to: 'pc-1', port: 445, expect: false, label: '換成 TCP 也一樣（Web ✕ PC-1 的 445 埠）' },
+      {
+        type: 'check', label: '沒有「全部放行」的政策：每一條都寫清楚從哪個介面到哪個介面',
+        test(s) {
+          const p = dev(s, 'fw').policies.find((x) => !x.off && x.action === 'accept' && (x.srcIf === 'any' || x.dstIf === 'any'));
+          return p ? `政策「${p.name || '沒有名稱'}」是 ${p.srcIf} → ${p.dstIf} 放行：沒有寫明介面，等於每個方向都開` : true;
+        },
+      },
     ],
     hints: [
       '先把「ALLOW-ALL」那條政策刪掉，再按來源 → 目的一條一條建立：internal → wan1、internal → dmz、dmz → wan1、wan1 → dmz。',
@@ -579,6 +587,7 @@ export const LEVELS1 = [
       { type: 'tcp', from: 'inet', ip: '203.0.113.50', port: 443, label: '外部使用者可以開啟 https://203.0.113.50' },
       { type: 'ping', from: 'web-1', ip: '8.8.8.8', label: 'web-1 可以連外（8.8.8.8）' },
       { type: 'ping', from: 'db-1', ip: '8.8.8.8', expect: false, label: '資料庫不可以直接上網（db-1 ✕ 8.8.8.8）' },
+      { type: 'failover', down: ['spine2'], label: 'Spine-2 故障時也一樣', test: { type: 'tcp', from: 'web-2', to: 'db-1', port: 3306 } },
     ],
     hints: [
       'Leaf-2：把 Eth1/49 改成 Routed 並設 10.0.1.6/30、勾 OSPF；建立 VLAN 20、Eth1/1 設為 VLAN 20；新增 Vlan20 介面 10.1.20.1/24 並勾 OSPF。db-1 設 10.1.20.11，閘道 10.1.20.1。',

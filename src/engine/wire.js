@@ -620,6 +620,8 @@ export function clearCounters(state, devId, pid) {
 }
 export const clearedAt = (state, devId, pid) => { const c = ((state.dyn.ifc || {})[devId] || {})[pid]; return (c && c.cleared) ?? (state.dyn.ifcClr || {})[devId] ?? null; };
 
+/** 哪幾端會收到壞的訊框 */
+const crcEnds = (li, h) => (li.crcBoth ? [{ dev: h.from, port: h.fromPort }, { dev: h.to, port: h.toPort }] : [li.crcAt]);
 function linkErrors(state, from, fromPort, to, toPort, frames) {
   const li = linkInfo(state, from, fromPort);
   if (!li || li.down || !(li.half || li.mismatch || li.crcAt)) return;
@@ -628,8 +630,9 @@ function linkErrors(state, from, fromPort, to, toPort, frames) {
   acc[key] = before + frames;
   const hits = (every) => Math.floor(acc[key] / every) - Math.floor(before / every);
   // 光纖收到的光太弱（接頭髒了、太長、彎太多）：那一端收到的訊框有一部分位元錯誤，就是 CRC 錯誤（大約每 15 個一個）
+  // 銅纜太長：兩個方向的訊號都太弱，兩端都收得到壞的訊框 (crcBoth)
   if (li.crcAt) {
-    if (to === li.crcAt.dev && toPort === li.crcAt.port) { const n = hits(15); if (n > 0) ctr(state, to, toPort).crc += n; }
+    if (li.crcBoth || (to === li.crcAt.dev && toPort === li.crcAt.port)) { const n = hits(15); if (n > 0) ctr(state, to, toPort).crc += n; }
     if (!li.half && !li.mismatch) return;
   }
   if (li.mismatch) {
@@ -655,7 +658,8 @@ function countFrame(state, from, fromPort, to, toPort, f, n = 1, bytes = null, n
     a.op += n; a.ob += len; a.lastOut = now;
     if (f.dmac === BCAST) a.obc += n; else if (multi) a.omc += n;
   }
-  if (toPort != null) {
+  // 單向的光纖：收不到的那一端什麼都沒進來，接收的計數停著不動
+  if (toPort != null && !(state.rt && state.rt.deaf && state.rt.deaf.has(to + ':' + toPort))) {
     const b = ctr(state, to, toPort);
     b.ip += n; b.ib += len; b.lastIn = now;
     if (f.dmac === BCAST) b.ibc += n; else if (multi) b.imc += n;
@@ -880,7 +884,7 @@ export function countBytes(state, h, bytes) {
   countFrame(state, h.from, h.fromPort, h.to, h.toPort, { dmac: '' }, pk, bytes, true);
   countFrame(state, h.to, h.toPort, h.from, h.fromPort, { dmac: '' }, Math.ceil(pk / 2), Math.ceil(pk / 2) * 66, true);
   const li = linkInfo(state, h.from, h.fromPort);
-  if (li && !li.down && li.crcAt) ctr(state, li.crcAt.dev, li.crcAt.port).crc += Math.max(1, Math.round(pk * (li.crcAt.dev === h.to ? 0.002 : 0.0005)));
+  if (li && !li.down && li.crcAt) for (const e of crcEnds(li, h)) ctr(state, e.dev, e.port).crc += Math.max(1, Math.round(pk * (e.dev === h.to ? 0.002 : 0.0005)));
 }
 
 /** 狂送廣播的設備：只算計數器，單一方向 */
@@ -910,7 +914,7 @@ export function onBulk(state, hops, mbps, secs, retr) {
       const a = ctr(state, half[0], half[1]), b = ctr(state, full[0], full[1]);
       a.late += Math.round(retr * 0.7); a.coll += retr; b.crc += Math.round(retr * 0.8); b.runts += Math.round(retr * 0.5);
     } else if (li && li.half) ctr(state, h.from, h.fromPort).coll += Math.round(pk * 0.03);
-    if (li && li.crcAt) ctr(state, li.crcAt.dev, li.crcAt.port).crc += Math.max(1, Math.round(pk * (li.crcAt.dev === h.to ? 0.02 : 0.004)));
+    if (li && li.crcAt) for (const e of crcEnds(li, h)) ctr(state, e.dev, e.port).crc += Math.max(1, Math.round(pk * (e.dev === h.to ? 0.02 : 0.004)));
   }
 }
 

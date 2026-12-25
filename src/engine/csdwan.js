@@ -172,7 +172,7 @@ export function computeSdwan(state) {
     if (c.org !== V.sdwc.org) { Object.assign(vrec, { state: 'tear_down', err: 'CTORGNMMIS', why: `憑證的 organization-name 對不上：這台是「${c.org}」，控制器是「${V.sdwc.org}」（大小寫也要一樣）` }); e.history.push(vrec); e.why = vrec.why; continue; }
     const sn = serialOf(E), ent = list.find((x) => x.serial === sn);
     if (!ent) { Object.assign(vrec, { state: 'tear_down', err: 'CRTREJSER', why: `序號 ${sn} 不在 SD-WAN Manager 的 WAN Edge 清單裡：Validator 拒絕了這台` }); e.history.push(vrec); e.why = vrec.why; continue; }
-    if (ent.state !== 'valid') { Object.assign(vrec, { state: 'tear_down', err: 'CRTREJSER', why: `序號 ${sn} 在 SD-WAN Manager 的清單裡是 ${ent.state}，不是 valid：Validator 拒絕了這台` }); e.history.push(vrec); e.why = vrec.why; continue; }
+    if (ent.state === 'invalid') { Object.assign(vrec, { state: 'tear_down', err: 'CRTREJSER', why: `序號 ${sn} 在 SD-WAN Manager 的清單裡是 invalid，不是 valid：Validator 拒絕了這台` }); e.history.push(vrec); e.why = vrec.why; continue; }
     const dup = edges.find((x) => x !== E && x.sdw.sysIp === c.sysIp);
     if (dup) { Object.assign(vrec, { state: 'tear_down', err: 'SYSIPCHNG', why: `system-ip ${c.sysIp} 和 ${dup.name} 重複：每台 Edge 的 system-ip 要不一樣` }); e.history.push(vrec); e.why = vrec.why; continue; }
     Object.assign(vrec, { state: 'up', sysIp: V.sdwc.sysIp || '0.0.0.0' });
@@ -188,9 +188,11 @@ export function computeSdwan(state) {
     const vs = e.control.filter((x) => x.type === 'vsmart');
     e.up = vs.some((x) => x.state === 'up');
     if (!e.up) e.why = vs.length ? vs[0].why : '沒有 Controller（vSmart）';
+    // staging：控制連線照樣建立（可以先推設定、升級），但不加入資料平面：沒有 BFD、沒有 OMP 的路由
+    else if (ent.state === 'staging') { e.staging = true; e.why = `序號 ${sn} 在 SD-WAN Manager 的清單裡是 staging：控制連線可以建立，但還沒有加入資料平面（沒有 BFD 與 OMP 的路由），要改成 valid`; }
   }
   // 3. BFD：控制連線起來的 Edge 之間，每一對 TLOC
-  const live = edges.filter((E) => out.edges[E.id].up);
+  const live = edges.filter((E) => out.edges[E.id].up && !out.edges[E.id].staging);
   for (let a = 0; a < live.length; a++) {
     for (let b = a + 1; b < live.length; b++) {
       const A = live[a], B = live[b];

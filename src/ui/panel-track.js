@@ -89,7 +89,7 @@ export function fhrpBlock(ctx, i) {
     v.on && h('div', { class: 'acl-h' }, h('span', { text: '追蹤 (track)' }), h('em', { text: '追蹤的物件 Down 時扣掉優先權，讓別台接手' })),
     v.on && (v.track || []).map((t, n) => h('div', { class: 'trow c-trk' },
       sel(ctx, () => String(t.obj), (x) => { t.obj = +x; }, objs.map((o) => [o, `track ${o}：${trackText(dev, dev.track[o])}`]).concat(objs.includes(String(t.obj)) ? [] : [[String(t.obj), `track ${t.obj}（不存在）`]])),
-      inp(ctx, () => (t.dec != null ? String(t.dec) : ''), (x) => { if (x === '' || +x === FHRP_DEC) delete t.dec; else t.dec = +x; }, { ph: '扣 10', check: isNum(1, 255) }),
+      t.shut ? h('span', { class: 'muted', text: 'Down 就整組停下來（shutdown）' }) : inp(ctx, () => (t.dec != null ? String(t.dec) : ''), (x) => { if (x === '' || +x === FHRP_DEC) delete t.dec; else t.dec = +x; }, { ph: '扣 10', check: isNum(1, 255) }),
       del(() => { v.track.splice(n, 1); if (!v.track.length) delete v.track; ctx.commit(true); }))),
     v.on && h('div', { class: 'addrow' }, objs.length
       ? button('加入追蹤', { ic: 'plus', small: true, onclick: () => { (v.track ||= []).push({ obj: +objs[0] }); ctx.commit(true); } })
@@ -138,15 +138,15 @@ export function trackCard(ctx) {
       h('div', { class: 'card-h' }, h('b', { class: 'mono', text: `ip sla ${n}` }), ctx.live(() => slaBadge(state, dev, n, op)), del(() => { delete dev.sla[n]; if (!Object.keys(dev.sla).length) delete dev.sla; ctx.commit(true); })),
       grid2(
         field('目標 IP', inp(ctx, ...bind(op, 'dst'), { ph: '例如 203.0.113.1', check: isIp })),
-        field('來源介面', sel(ctx, () => op.src || '', (x) => { op.src = x; }, [['', '依路由表'], ...ifs.map((i) => [i.id, i.label])])),
+        field('來源介面', sel(ctx, () => op.src || '', (x) => { op.src = x; delete op.srcIp; }, [['', '依路由表'], ...ifs.map((i) => [i.id, i.label])])),
         field('頻率（秒）', inp(ctx, () => String(+op.freq || SLA_FREQ), (x) => { op.freq = +x || SLA_FREQ; }, { ph: '60', check: isNum(1, 604800) }))),
       h('div', { class: 'toggles' }, toggle(ctx, () => !!op.sched, (on) => { op.sched = on; if (on) op.life = 'forever'; }, '開始探測（ip sla schedule … life forever start-time now）')))),
     h('div', { class: 'addrow' }, button('新增 IP SLA', { ic: 'plus', small: true, onclick: () => { (dev.sla ||= {})[nextNo(dev.sla)] = { dst: '', src: '', freq: SLA_FREQ, sched: false }; ctx.commit(true); } })),
     h('div', { class: 'acl-h' }, h('span', { text: '追蹤物件 (track)' }), h('em', { text: '靜態路由與 VRRP / HSRP 用編號參考' })),
     objs.map(([n, t]) => h('div', { class: 'trow c-trkobj' },
       h('b', { class: 'mono', text: `track ${n}` }),
-      sel(ctx, () => t.type, (x) => { if (x === 'sla') { delete t.iface; t.type = 'sla'; t.sla = +(Object.keys(dev.sla || {})[0] || 1); } else { delete t.sla; t.type = 'iface'; t.iface = (ifs[0] || {}).id; } }, [['iface', '介面線路'], ['sla', 'IP SLA']], { rerender: true }),
-      t.type === 'sla'
+      t.type === 'route' ? h('span', { class: 'muted', text: '路由' }) : sel(ctx, () => t.type, (x) => { if (x === 'sla') { delete t.iface; t.type = 'sla'; t.sla = +(Object.keys(dev.sla || {})[0] || 1); } else { delete t.sla; t.type = 'iface'; t.iface = (ifs[0] || {}).id; } }, [['iface', '介面線路'], ['sla', 'IP SLA']], { rerender: true }),
+      t.type === 'route' ? h('span', { class: 'mono', text: `${fmtIp(t.net)}/${t.bits}`, title: 'CLI 設定的 track … ip route … reachability：路由表裡有這一條就是 Up' }) : t.type === 'sla'
         ? sel(ctx, () => String(t.sla), (x) => { t.sla = +x; }, Object.keys(dev.sla || {}).map((k) => [k, `ip sla ${k}`]).concat((dev.sla || {})[t.sla] ? [] : [[String(t.sla), `ip sla ${t.sla}（不存在）`]]))
         : sel(ctx, () => t.iface, (x) => { t.iface = x; }, ifs.map((i) => [i.id, i.label])),
       ctx.live(() => { const u = trackUp(state, dev, n); return h('span', { title: u.why || '' }, badge(u.up ? 'on' : 'warn', u.up ? 'Up' : 'Down')); }),

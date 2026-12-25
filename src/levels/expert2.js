@@ -50,7 +50,7 @@ export const LEVELS97 = [
       { t: '兩個出口的預設路由', d: 'default-information originate 送出來的是 Type-5 的 E2 路由：E2 的 metric 不會沿路累加，所以全網只看「誰送出來的 metric 比較小」，和距離遠近無關。主線設小的、備援設大的。沒有加 always 的話，自己的預設路由不見了就會停止送出，流量自動換到另一台。' },
       { t: '備援要真的測過', d: '主線正常的時候，備援線上的錯誤不會有任何症狀：NAT 少一行、ACL 少一條，都要等主線斷了才發現。每次變更之後把主線拔掉測一次，是唯一可靠的方法。' },
       { t: 'DMVPN 的三層', d: '由下往上查：① 底層到得了 hub 的公用位址嗎（ping）；② IPsec 的第一階段起得來嗎（show crypto isakmp sa：金鑰、提案）；③ NHRP 註冊了嗎（show dmvpn）；④ 路由協定的鄰居起來了嗎（show ip ospf neighbor）。下面一層沒好，上面的都不用看。' },
-      { t: 'ACL 的順序', d: 'ACL 由上往下比對，第一條符合的就決定了。「先拒絕整個網段、再允許其中一種流量」永遠不會允許到：範圍小的例外要寫在前面。用序號插入（ip access-list extended 名稱 → 5 permit …）或 no 10 刪掉重排。' },
+      { t: 'ACL 的順序', d: 'ACL 由上往下比對，第一條符合的就決定了。「先拒絕整個網段、再允許其中一種流量」永遠不會允許到：範圍小的例外要寫在前面。用序號插入（ip access-list extended 名稱 → 5 permit …）或 no 10 刪掉重排；清單裡已經有一模一樣的那一條時插不進去，要先把舊的 no 掉。' },
     ],
     setup() {
       const s = makeState([
@@ -118,11 +118,15 @@ export const LEVELS97 = [
       { type: 'tcp', from: 'pc2', to: 'erp', port: 443, label: '工單四：高雄分公司連得到 ERP（通道起來了）' },
       { type: 'tcp', from: 'pos1', to: 'erp', port: 443, label: '工單五：台中的 POS 連得到 ERP（HTTPS）' },
       {
-        type: 'check', label: '工單六：分公司只能用 HTTPS 連 ERP（SSH 不行），總公司的管理者照樣 SSH 得進去',
+        type: 'check', label: '工單六：分公司只能用 HTTPS 連 ERP（SSH、HTTP 等其他埠都不行），總公司的管理者照樣 SSH 得進去',
         test(s) {
           const c = cloneState(s); recompute(c);
           const ssh = (from) => transact(c, from, { proto: 'tcp', dst: parseIp('10.50.1.10'), dport: 22 });
-          for (const id of ['pos1', 'pc2']) if (ssh(id).ok) return `${c.devices[id].name} 可以 SSH 到 ERP：分公司只允許 HTTPS（443）`;
+          const http = (from) => transact(c, from, { proto: 'tcp', dst: parseIp('10.50.1.10'), dport: 80 });
+          for (const id of ['pos1', 'pc2']) {
+            if (ssh(id).ok) return `${c.devices[id].name} 可以 SSH 到 ERP：分公司只允許 HTTPS（443）`;
+            if (http(id).ok) return `${c.devices[id].name} 連得到 ERP 的 80 埠：分公司只允許 HTTPS（443），其他的埠都要擋`;
+          }
           const a = ssh('hqpc');
           return a.ok || `總公司的 PC SSH 不到 ERP 了：${a.reason}`;
         },

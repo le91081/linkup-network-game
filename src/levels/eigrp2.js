@@ -2,7 +2,7 @@
 import { makeDevice as D, makeState, cloneState } from '../engine/model.js';
 import { iosSession } from '../engine/ios.js';
 import { advance, recompute, settle, transact } from '../engine/sim.js';
-import { dev } from './util.js';
+import { dev, oldLogs } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
 function fresh(s) {
@@ -88,7 +88,16 @@ export const LEVELS100 = [
         'ip hello-interval eigrp 100 60', 'ip hold-time eigrp 100 300', 'exit',
         'router eigrp 100', 'eigrp router-id 13.13.13.13', 'network 10.0.0.0 0.255.255.255', 'passive-interface Gi0/0/1', 'end', 'write memory']);
       typeIn(s, 'posfw', ['configure terminal', ...IFS([['Gi0/0/0', '10.11.0.254', C], ['Gi0/0/1', '10.11.50.1', C]]), 'ip route 0.0.0.0 0.0.0.0 10.11.0.1', 'end', 'write memory']);
-      return fresh(s);
+      fresh(s);
+      // 上週五下午的那三分鐘：Hub-1 留下的紀錄
+      const T = 3 * 86400 - 6 * 3600, nbr = (ago, msg) => ({ dev: 'hub1', ago, sev: 5, tag: 'DUAL-5-NBRCHANGE', msg: `EIGRP-IPv4 100: Neighbor ${msg}` });
+      return oldLogs(s, [
+        nbr(T, '10.0.1.1 (GigabitEthernet0/0/0) is down: interface down'),
+        { dev: 'hub1', ago: T - 180, sev: 3, tag: 'DUAL-3-SIA', msg: 'Route 10.9.0.0/24 stuck-in-active state in IP-EIGRP(0) 100.  Cleaning up' },
+        nbr(T - 180, '10.0.100.13 (GigabitEthernet0/0/1) is down: stuck in active'),
+        nbr(T - 2400, '10.0.1.1 (GigabitEthernet0/0/0) is up: new adjacency'),
+        nbr(T - 5400, '10.0.100.13 (GigabitEthernet0/0/1) is up: new adjacency'),
+      ]);
     },
     objectives: [
       { type: 'tcp', from: 'hqpc', to: 'srv', port: 443, label: '總部的電腦連得到機房的 ERP' },

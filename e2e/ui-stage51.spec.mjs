@@ -21,11 +21,11 @@ const runAll = async (page) => page.evaluate(async () => {
 });
 const out = (page) => page.locator('#panel .term-out');
 
-test('21-7：ACC 的 Port-channel 起不來；兩台 Leaf 設同一個 ethernet-segment 與 system-mac，show nve ethernet-segment 看到 DF', async ({ page }) => {
+test('21-7：ACC 的 Port-channel 只綁得起一條；兩台 Leaf 設同一個 ethernet-segment 與 system-mac，show nve ethernet-segment 看到 DF', async ({ page }) => {
   await boot(page);
   await open(page, 'l221');
   await expect(page.locator('#topbar')).toContainText('21-7');
-  expect(await runAll(page)).toEqual([false, false, true, true, false]);
+  expect(await runAll(page)).toEqual([true, false, true, true, false]); // 平常只有一條在用，頻寬少一半
   await pick(page, 'acc', 'CLI');
   await typeCmd(page, 'enable', 'show etherchannel summary');
   await expect(out(page)).toContainText('(s)');

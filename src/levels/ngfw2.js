@@ -2,11 +2,11 @@
 import { makeDevice as D, makeState, setLine } from '../engine/model.js';
 import { fortiSession } from '../engine/fortios.js';
 import { recompute } from '../engine/sim.js';
-import { dev } from './util.js';
+import { dev, stoppedBy } from './util.js';
 
 const allow = (name, srcIf, dstIf, o = {}) => ({ name, srcIf, dstIf, src: 'any', dst: 'any', service: 'ALL', action: 'accept', nat: false, ...o });
 const typeFg = (s, id, lines) => { const F = fortiSession(() => s.devices[id], () => s); for (const l of lines) F.exec(l); };
-const PHISH = 'login.micr0soft-verify.example', FILES = 'files.share-now.example', NEWS = 'news.example';
+const PHISH = 'login.micr0soft-verify.example', FILES = 'files.share-now.example', NEWS = 'news.example', MAL = 'free-invoice-tool.example';
 const web = [{ proto: 'tcp', port: 80 }, { proto: 'tcp', port: 443 }];
 
 export const LEVELS53 = [
@@ -30,8 +30,9 @@ export const LEVELS53 = [
         { ip: '198.51.100.61', name: PHISH, cat: 61, services: web },
         { ip: '198.51.100.24', name: FILES, cat: 24, virus: 'EICAR_TEST_FILE', services: web },
         { ip: '198.51.100.90', name: NEWS, cat: 36, services: web },
+        { ip: '198.51.100.26', name: MAL, cat: 26, services: web },
       );
-      Object.assign(inet.inet.dns, { [PHISH]: '198.51.100.61', [FILES]: '198.51.100.24', [NEWS]: '198.51.100.90' });
+      Object.assign(inet.inet.dns, { [PHISH]: '198.51.100.61', [FILES]: '198.51.100.24', [NEWS]: '198.51.100.90', [MAL]: '198.51.100.26' });
       return makeState([
         inet,
         D('fg60f', 'fg', {
@@ -49,7 +50,7 @@ export const LEVELS53 = [
     },
     objectives: [
       { type: 'https', from: 'pc1', name: PHISH, expect: false, label: `釣魚網站 https://${PHISH} 打不開（DNS 這一關就擋下）` },
-      { type: 'tcp', from: 'pc2', name: FILES, port: 80, expect: false, label: `從 http://${FILES} 下載「發票」被防毒擋下` },
+      stoppedBy(`從 http://${FILES} 下載「發票」被防毒擋下`, { type: 'tcp', from: 'pc2', name: FILES, port: 80 }, /防毒/, '防毒（擋掉整個檔案分享的網站，下一個放病毒的網站照樣下載得到）'),
       { type: 'https', from: 'pc2', name: NEWS, label: `一般的網站照常：https://${NEWS}` },
       { type: 'https', from: 'pc1', name: 'www.example.com', label: 'https://www.example.com 照常，沒有憑證錯誤' },
       {
@@ -59,6 +60,7 @@ export const LEVELS53 = [
           return !p || !p.utm || (p.ssl || 'no-inspection') === 'no-inspection' || `政策 #1 的 SSL 檢查是 ${p.ssl}：老闆規定不解密 HTTPS（BYOD 的筆電沒有安裝 FortiGate 的 CA）`;
         },
       },
+      { type: 'https', from: 'pc2', name: MAL, expect: false, label: `惡意網站 https://${MAL} 也打不開（FortiGuard 類別 26）` },
     ],
     hints: [
       'FortiGate →「安全設定檔」分頁：新增 DNS 過濾設定檔（例如 corp-dns），勾選「網路釣魚（61）」與「惡意網站（26）」。',

@@ -211,7 +211,7 @@ export const LEVELS8 = [
           init(d) {
             d.v6routing = true;
             rif(d, 0, { ip: '10.50.0.1', mask: '255.255.255.0', ip6: '2001:db8:50::1/64', ra: true,
-              aclIn: [{ action: 'deny', proto: 'tcp', src: '10.50.0.0/24', dst: '10.10.0.0/24', port: '22' }, { action: 'deny', proto: 'ip', src: '10.50.0.0/24', dst: '10.20.0.0/24', port: '' }, { action: 'permit', proto: 'ip', src: 'any', dst: 'any', port: '' }],
+              aclIn: [{ action: 'permit', proto: 'tcp', src: '10.50.0.0/24', dst: '10.10.0.10/32', port: '80' }, { action: 'deny', proto: 'ip', src: 'any', dst: 'any', port: '' }],
               aclNames: { in: 'GUEST-IN' } });
             rif(d, 1, { ip: '10.10.0.1', mask: '255.255.255.0', ip6: '2001:db8:10::1/64', ra: true });
             rif(d, 2, { ip: '10.20.0.1', mask: '255.255.255.0', ip6: '2001:db8:20::1/64', ra: true });
@@ -238,6 +238,7 @@ export const LEVELS8 = [
       { type: 'ping6', from: 'guest', ip6: '2001:db8:10::10', proto: 'tcp', port: 80, label: 'IPv6：訪客開得了伺服器的網站' },
       { type: 'ping6', from: 'guest', to: 'staff', expect: false, label: 'IPv6：訪客連不到員工電腦' },
       { type: 'ping6', from: 'staff', ip6: '2001:db8:10::10', proto: 'tcp', port: 22, label: 'IPv6：員工可以 SSH 管理伺服器' },
+      { type: 'ping6', from: 'guest', ip6: '2001:db8:10::10', expect: false, label: 'IPv6：網站以外的都不通（訪客 ping 不到伺服器，和 IPv4 一樣）' },
     ],
     hints: [
       'R1 →「介面」：Gi0/0/0 的 IPv6 區塊，「IPv6 ACL：進入」選 GUEST6（CLI：interface gi0/0/0 → ipv6 traffic-filter GUEST6 in）。',

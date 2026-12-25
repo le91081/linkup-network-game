@@ -9,13 +9,13 @@ const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () 
 const VIDEO = 'tube.video.example', VIP = '198.51.100.50';
 const web = [{ proto: 'tcp', port: 80 }, { proto: 'tcp', port: 443 }];
 
-/** 複製一份狀態，讓時間走到台北時間星期一到五的 hh:mm（關卡從星期一 09:00 開始），再看業務 PC 連不連得到影音網站 */
-function videoAt(s, hh, mm) {
+/** 複製一份狀態，讓時間走到台北時間星期一到五（week 是 true 的話是星期六）的 hh:mm（關卡從星期一 09:00 開始），再看業務 PC 連不連得到影音網站 */
+function videoAt(s, hh, mm, week = false) {
   const t = cloneState(s);
   recompute(t);
   const off = (hh * 60 + mm - 9 * 60) * 60;
   let at = null;
-  for (let day = 0; day < 14 && at == null; day++) if (day % 7 < 5 && day * 86400 + off >= t.clock) at = day * 86400 + off;
+  for (let day = 0; day < 14 && at == null; day++) if ((week ? day % 7 === 5 : day % 7 < 5) && day * 86400 + off >= t.clock) at = day * 86400 + off;
   advance(t, at - t.clock);
   recompute(t);
   return transact(t, 'pc', { proto: 'tcp', dst: parseIp(VIP), dport: 443, host: VIDEO, quiet: true });
@@ -58,6 +58,9 @@ export const LEVELS56 = [
       typeIn(s, 'rt', ['configure terminal', `ntp server ${INET_NTP}`, 'time-range LUNCH', 'periodic weekdays 12:00 to 13:00', 'exit',
         'ip access-list extended LAN-IN', `permit tcp any host ${VIP} eq 443 time-range LUNCH`, `deny tcp any host ${VIP} eq 443`, 'permit ip any any', 'exit',
         'interface Gi0/0/1', 'ip access-group LAN-IN in', 'end', 'write memory']);
+      // 這些設定是前任早就做好的：重新開場，NTP 已經對時很久了
+      delete s.dyn; delete s.rt; s.clock = 0;
+      for (const d of Object.values(s.devices)) delete d.rt;
       recompute(s);
       return s;
     },
@@ -66,6 +69,8 @@ export const LEVELS56 = [
       { type: 'check', label: '午休（台北 12:30）可以看', test(s) { const r = videoAt(s, 12, 30); return r.ok || `台北 12:30 打不開 ${VIDEO}：${r.reason}`; } },
       { type: 'check', label: '晚上（台北 20:30）不能看：只有午休開放', test(s) { const r = videoAt(s, 20, 30); return !r.ok || `台北 20:30 打得開 ${VIDEO}：規則在錯的時間生效了`; } },
       { type: 'tcp', from: 'pc', name: 'www.example.com', port: 443, label: '其他網站照常（https://www.example.com）' },
+      { type: 'check', label: '下午（台北 15:00）不能看：開放的時段沒有被放寬', test(s) { const r = videoAt(s, 15, 0); return !r.ok || `台北 15:00 打得開 ${VIDEO}：只有 12:00 – 13:00 開放`; } },
+      { type: 'check', label: '星期六中午（台北 12:30）不能看：規定只有平日', test(s) { const r = videoAt(s, 12, 30, true); return !r.ok || `星期六 12:30 打得開 ${VIDEO}：規定是平日 (weekdays)`; } },
     ],
     hints: [
       'Edge-RT 的 CLI：show time-range 看 LUNCH 現在是 active 還是 inactive；show access-lists 的第一條後面也有標。',

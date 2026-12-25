@@ -4,12 +4,15 @@ import { acl6Cards } from './panel-v6.js';
 import { zbfCard } from './panel-zbf.js';
 import { ICMP_TYPES, isNexus } from '../engine/mtu.js';
 import { portSpecOk, portSpecText } from '../engine/aclport.js';
+import { vtyLimited, vtyRules } from '../engine/policy.js';
+import { polIfs } from '../engine/sdwan.js';
 import { h, icon, button, toast } from './dom.js';
 import {
   inp, sel, toggle, field, note, kv, del, cardHead, badge, grid2, bind, linkBadge, ifaceNote,
   isIp, isMask, isIpList, isAddr, isCidrList, isPortNo, isNum,
 } from './form.js';
-import { fmtIp } from '../engine/ip.js';
+import { fmtIp, parseVlanList } from '../engine/ip.js';
+import { vlanRanges } from '../engine/ios.js';
 import { parsePub, keyLabel, fpSha256 } from '../engine/sshkeys.js';
 import { newGuestCode } from '../engine/portal.js';
 import { loopGuardOn, stpMode, stpTimersCfg, STP_TIMERS } from '../engine/stpcfg.js';
@@ -18,7 +21,7 @@ import { meshRole, meshHopMbps, MESH_MIN } from '../engine/mesh.js';
 import { peerOf, portOf, newSsid, cableAt, linkInfo, CATALOG } from '../engine/model.js';
 import { wifiEff } from '../engine/sim.js';
 import { ctsUsed } from '../engine/cts.js';
-import { airOf, visibleSsids, WIFI_SEC, isBridgePort, hitsOf, P1, accessOf, portfastOn, macRows, clearMac, macAgeOf, saInfo, fmtDur, isTrunk, dtpSpeaker, WALL_MATS, errdisRows, bouncePort, ERR_CAUSES, ERR_RECOVERY_DEFAULT, CH5, DFS, blockOf, CH6, on6, has6, portalPending, portalAccept, transact } from '../engine/sim.js';
+import { arpTrusted, airOf, visibleSsids, WIFI_SEC, isBridgePort, hitsOf, P1, accessOf, portfastOn, macRows, clearMac, macAgeOf, saInfo, fmtDur, isTrunk, dtpSpeaker, WALL_MATS, errdisRows, bouncePort, ERR_CAUSES, ERR_RECOVERY_DEFAULT, CH5, DFS, blockOf, CH6, on6, has6, portalPending, portalAccept, transact } from '../engine/sim.js';
 import { cdpCfg, lldpCfg, portNd, setPortNd, neighbors, speaksCdp, speaksLldp } from '../engine/disc.js';
 import { ntpInfo, deviceTime, plainStamp, logRows, clearLog, syslogStats, NTP_POLL } from '../engine/ops.js';
 import { rangeActive, rangeLine, addRangeLine } from '../engine/timerange.js';
@@ -367,7 +370,8 @@ export function portAdvanced(ctx, p, pc) {
       speaksCdp(dev) && toggle(ctx, () => portNd(dev, p.id).cdp !== false, (v) => setPortNd(dev, p.id, 'cdp', v), `CDP${cdpCfg(dev).run ? '' : '（整台的 CDP 已關閉）'}`),
       speaksLldp(dev) && toggle(ctx, () => portNd(dev, p.id).tx !== false, (v) => setPortNd(dev, p.id, 'tx', v), `LLDP 送出${lldpCfg(dev).run ? '' : '（整台的 LLDP 沒有開）'}`),
       speaksLldp(dev) && toggle(ctx, () => portNd(dev, p.id).rx !== false, (v) => setPortNd(dev, p.id, 'rx', v), 'LLDP 接收'),
-      toggle(ctx, ...bind(pc, 'trust'), 'DHCP Snooping 信任埠（通往合法 DHCP 伺服器）'),
+      toggle(ctx, () => !!pc.trust, (v) => { pc.arpTrust ??= !!pc.trust; pc.trust = v; }, 'DHCP Snooping 信任埠（ip dhcp snooping trust：通往合法 DHCP 伺服器）'),
+      toggle(ctx, () => arpTrusted(pc), (v) => { pc.arpTrust = v; }, 'ARP Inspection 信任埠（ip arp inspection trust：對面是固定 IP 的設備、沒有 DHCP 綁定紀錄）'),
       toggle(ctx, () => portfastOn(dev, pc, p.id), (v) => { pc.portfast = v; }, 'PortFast（接終端設備的埠：連線後立刻轉送，不等 30 秒）'),
       toggle(ctx, ...bind(pc, 'bpduguard'), 'BPDU Guard（對面是交換器就關閉此埠）'),
       toggle(ctx, ...bind(pc, 'rootguard'), 'Root Guard（不允許這個埠後面的交換器成為根橋）'),
@@ -459,6 +463,9 @@ function stpAdv(ctx, stp) {
     }));
 }
 
+/** Snooping / DAI 要檢查哪些 VLAN：留空＝全部 */
+const vlanField = (ctx, g, label, cmd) => field(label, inp(ctx, () => (g.vlans ? vlanRanges(g.vlans) : ''), (v) => { if (String(v || '').trim()) g.vlans = parseVlanList(v); else delete g.vlans; }, { ph: '留空＝全部', check: (v) => /^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(String(v).replace(/\s+/g, '')) }), `${cmd} <清單>，例如 10,20；沒列到的 VLAN 不檢查`);
+
 export function secTab(ctx, body) {
   const { dev, state } = ctx;
   const sw = dev.sw;
@@ -497,9 +504,12 @@ export function secTab(ctx, body) {
   const dai = (sw.dai ||= { on: false });
   body.append(h('div', { class: 'card' }, cardHead('DHCP Snooping 與 ARP 檢查'),
     h('div', { class: 'toggles' },
-      toggle(ctx, ...bind(snoop, 'on'), '啟用 DHCP Snooping（擋掉不合法的 DHCP 伺服器）'),
-      toggle(ctx, ...bind(dai, 'on'), 'Dynamic ARP Inspection（用綁定表驗證 ARP，防止 ARP 欺騙）')),
-    ctx.live(() => (dai.on && !snoop.on ? note('warn', 'DAI 要靠 DHCP Snooping 記錄的綁定表才能判斷，請一併啟用 DHCP Snooping。')
+      toggle(ctx, () => !!snoop.on, (v) => { snoop.on = v; if (v && snoop.vlans && !snoop.vlans.length) delete snoop.vlans; }, '啟用 DHCP Snooping（擋掉不合法的 DHCP 伺服器）', { rerender: true }),
+      toggle(ctx, () => !!dai.on, (v) => { dai.on = v; if (!v) delete dai.vlans; }, 'Dynamic ARP Inspection（用綁定表驗證 ARP，防止 ARP 欺騙）', { rerender: true })),
+    (snoop.on || dai.on) && grid2(
+      snoop.on && vlanField(ctx, snoop, 'Snooping 檢查的 VLAN', 'ip dhcp snooping vlan'),
+      dai.on && vlanField(ctx, dai, 'ARP 檢查的 VLAN', 'ip arp inspection vlan')),
+    ctx.live(() => (snoop.on && snoop.vlans && !snoop.vlans.length ? note('warn', '還沒有指定要檢查的 VLAN（ip dhcp snooping vlan …）：Snooping 沒有對任何 VLAN 生效。') : dai.on && !snoop.on ? note('warn', 'DAI 要靠 DHCP Snooping 記錄的綁定表才能判斷，請一併啟用 DHCP Snooping。')
       : dai.on ? note('muted', 'DAI 已啟用：不信任的埠送來的 ARP，如果和 DHCP 綁定紀錄對不上就會被丟棄。固定 IP 的設備要接在信任埠。') : null)),
     ctx.live(() => {
       if (!snoop.on) return note('muted', '未啟用：任何一個埠接上 DHCP 伺服器，都可以發 IP 給同網段的電腦。');
@@ -609,7 +619,7 @@ export function mgmtTab(ctx, body) {
         toggle(ctx, ...bind(m, 'https'), 'HTTPS 管理頁面（TCP 443）'),
         toggle(ctx, ...bind(m, 'telnet'), 'Telnet（TCP 23，帳號密碼明文傳送）'),
         toggle(ctx, ...bind(m, 'http'), 'HTTP 管理頁面（TCP 80，明文傳送）')),
-    field('允許管理的來源', inp(ctx, ...bind(m, 'allow'), { ph: '留空＝任何位址都能連，例如 10.0.99.0/24', check: isCidrList })),
+    field('允許管理的來源', inp(ctx, () => m.allow || '', (v) => { m.allow = v; if (!String(v || '').trim() || (dev.aclDefs || {})[m.aclName]) delete m.aclName; }, { ph: '留空＝任何位址都能連，例如 10.0.99.0/24', check: isCidrList })),
     // FortiGate 的 SCP：電腦上用 scp -O 抓設定檔（sys_config）、還原（fgt-restore-config）、傳韌體（fgt-image）；出廠是關的
     fw && h('div', { class: 'toggles' }, toggle(ctx, () => !!m.adminScp, (on) => { if (on) m.adminScp = true; else delete m.adminScp; }, 'SCP（config system global 的 set admin-scp enable）')),
     // 管理員的 SSH 公鑰（config system admin 的 set ssh-public-key1 ~ 3）：用 CLI 貼進來，這裡看得到、刪得掉
@@ -625,7 +635,8 @@ export function mgmtTab(ctx, body) {
       const w = [];
       if (!fw && m.telnet) w.push('Telnet 是明文協定，應該關閉。');
       if (!fw && m.http) w.push('HTTP 管理頁面是明文傳送，應該關閉，只留 HTTPS。');
-      if (!String(m.allow || '').trim()) w.push('沒有限制來源，任何網段都能嘗試登入。');
+      if (!vtyLimited(dev)) w.push('沒有限制來源，任何網段都能嘗試登入。');
+      else if (vtyRules(dev)) return [...w.map((x) => note('warn', x)), note('muted', `來源由 line vty 的 access-class ${m.aclName} in 限制（show access-lists ${m.aclName} 看內容）。`)];
       return w.length ? w.map((x) => note('warn', x)) : note('ok', '管理介面已加固：只開放加密協定，並限制了來源網段。');
     })));
   body.append(M.accountCard(ctx));
@@ -811,8 +822,7 @@ export function vpnTab(ctx, body) {
       const from = 'vpn:' + (t.name || 'VPN');
       t.name = v || 'VPN';
       for (const p of dev.policies || []) {
-        if (p.srcIf === from) p.srcIf = 'vpn:' + t.name;
-        if (p.dstIf === from) p.dstIf = 'vpn:' + t.name;
+        for (const k of ['srcIf', 'dstIf']) p[k] = polIfs(p[k]).map((x) => (x === from ? 'vpn:' + t.name : x)).join(', ');
       }
     };
     body.append(h('div', { class: 'card' },

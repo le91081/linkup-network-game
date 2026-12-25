@@ -24,13 +24,21 @@ export function stpRootCost(st, d, v) {
   return cost;
 }
 
+// 綁成功的 EtherChannel 在 STP 裡是一個埠（Port-channel），個別的成員不會出現。
+// 模擬裡由其中一個成員（carrier）代表整條線跑 STP，其他成員跳過
+const lagSt = (d, pid) => { const l = d.rt.lag && d.rt.lag[pid]; return l && l.state === 'bundled' ? l : null; };
+export const stpMember = (d, pid) => { const l = lagSt(d, pid); return !!l && !l.carrier; };
+export const stpPortName = (d, pid) => { const l = lagSt(d, pid); return l ? 'Po' + l.id : (d.ports.find((p) => p.id === pid) || {}).label || pid; };
+/** 埠號：實體埠照順序，Port-channel 排在實體埠後面 */
+export const stpPortNo = (d, pid) => { const l = lagSt(d, pid); return l ? d.ports.length + l.id : d.ports.findIndex((p) => p.id === pid) + 1; };
+
 export function stpDetailLines(st, d, only) {
   const s = d.rt.stp, o = [];
   const vl = (Object.keys(s.root).length ? Object.keys(s.root).map(Number) : [1]).filter((v) => only == null || v === only);
   if (!vl.length) return [`Spanning tree instance(s) for vlan ${only} does not exist.`];
   const tcs = (st.dyn.tc || {})[d.id] || {}, now = st.clock;
-  const lab = (pid) => longIf((d.ports.find((p) => p.id === pid) || {}).label || pid);
-  const num = (pid) => d.ports.findIndex((p) => p.id === pid) + 1;
+  const lab = (pid) => longIf(stpPortName(d, pid));
+  const num = (pid) => stpPortNo(d, pid);
   for (const v of vl) {
     const root = st.devices[s.root[v] || d.id], rs = root.rt.stp, me = (s.vp || {})[v] ?? s.prio, rp = (rs.vp || {})[v] ?? rs.prio, ext = s.region ? 0 : v;
     const rootPort = Object.keys(s.roles).find((p) => s.roles[p][v] === 'root');
@@ -47,7 +55,7 @@ export function stpDetailLines(st, d, only) {
       `  Timers: hello 0, topology change ${recent ? Math.ceil(TC_WHILE - (now - tc.at)) : 0}, notification 0, aging 300`);
     for (const p of d.ports) {
       const pc = d.sw.ports[p.id], l = st.rt.links[d.id + ':' + p.id], rootInc = d.rt.err[p.id] === 'root';
-      if ((!l && !rootInc) || pc.mode === 'routed' || !portVlans(d, p.id).includes(v)) continue;
+      if ((!l && !rootInc) || stpMember(d, p.id) || pc.mode === 'routed' || !portVlans(d, p.id).includes(v)) continue;
       const r = (s.roles[p.id] || {})[v], w = d.rt.wait && d.rt.wait[p.id], tr = s.trans[p.id + '|' + v];
       // 傳統的 STP：原本被擋下的埠改成轉送，要先等 max age（間接的故障）、再 listening、learning
       const state = r === 'altn' || r === 'back' || (tr && tr.phase === 'age') ? 'blocking' : tr ? (tr.phase === 'lsn' ? 'listening' : 'learning') : w > 0 ? (s.phase[p.id] === 'lsn' ? 'listening' : 'learning') : 'forwarding';

@@ -13,12 +13,12 @@ import { vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsO
 import { pingStats, iosMs } from '../engine/latency.js';
 import { traceroute, unrWhy } from '../engine/traceroute.js';
 import { cdpCfg, lldpCfg, cdpOn, lldpTxOn, lldpRxOn, neighbors, ndCounters, cdpCapText, nxChassis } from '../engine/disc.js';
-import { dscpName, COS_DSCP_DEFAULT, portTrust, egressOf, QLIMIT } from '../engine/qos.js';
-import { ospfArea, ospfPassive, isLoopback, ospfProcs, ospfKeys, ospfAreaCfg, ospfAreaType } from '../engine/ospf.js';
+import { dscpName, COS_DSCP_DEFAULT, portTrust, egressOf, shapeMbps, QLIMIT } from '../engine/qos.js';
+import { ospfArea, ospfAuthOf, ospfPassive, isLoopback, ospfProcs, ospfKeys, ospfAreaCfg, ospfAreaType } from '../engine/ospf.js';
 import { bgpCfg, fmtComm, BEST_REASON } from '../engine/bgp.js';
 import { ikeVer, errdisRows, ERR_CAUSES, vrfOf, pbrHits } from '../engine/sim.js';
 import { ERR_RECOVERY_CAUSES } from '../engine/ios.js';
-import { fhrpProto, fhrpGroup, fhrpAuth, fhrpTimers, trackUp, trackText, trackUsers, slaKey, SLA_FREQ } from '../engine/track.js';
+import { fhrpProto, fhrpGroup, fhrpAuth, fhrpTimers, trackUp, trackText, trackedRoute, trackUsers, slaKey, SLA_FREQ } from '../engine/track.js';
 import { archiveFiles, nextArchiveName, cfgDiff, ARCH_MAX_DEFAULT } from '../engine/archive.js';
 import { psMax, psMode, psConfigured, camSize, stormLimit } from '../engine/l2sec.js';
 import { iosClock, deviceTime, ntpInfo, ntpNums, logRows, clearLog, syslogStats, uptimeOf, routerId, longIf, SEVERITY, NTP_POLL, vtyRows, idleLimit, localUsers } from '../engine/ops.js';
@@ -64,13 +64,25 @@ import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
 import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs, aclCatalog } from '../engine/ios.js';
 import { ipMtu, ip6Mtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
+import { tunMode } from '../engine/sim/gre.js';
 import { tunByName, tunnelDetail, dmvpnLines, nhrpLines, nhsLines, ipsecProfileLines, cryptoSessionLines, transformSetLines, bfdLines, pkiCertLines, pkiTrustpointLines } from './cli-tun.js';
 import { cacheFlowLines, flowMonitorLines, flowExporterLines } from './cli-flow.js';
-import { stpDetailLines, stpRootCost } from './cli-stp.js';
+import { stpDetailLines, stpRootCost, stpMember, stpPortName, stpPortNo } from './cli-stp.js';
 import { reflexLists } from '../engine/reflex.js';
-import { snoopOn, querierOf } from '../engine/sim.js';
+import { snoopOn, querierOf, arpTrusted, dhcpSnoopOn, isVlanSw, l2Explore, portVlan } from '../engine/sim.js';
+import { guardVlans, vlanRanges } from '../engine/ios.js';
 
 const pad = (s, n) => String(s).padEnd(n);
+/** 介面說明用的短名稱：Vlan10 → Vl10、Loopback0 → Lo0 */
+const shortIf = (l) => String(l).replace(/^Vlan/, 'Vl').replace(/^Loopback/, 'Lo').replace(/^Tunnel/, 'Tu').replace(/^Dialer/, 'Di');
+/** 一個埠的說明：自己寫的 description；沒寫的話是 running-config 自動產生的「to 對端」（看不到接線的關卡沒有） */
+function ifDesc(st, d, p) {
+  const pc = d.sw && d.sw.ports[p.id], pi = d.ifaces.find((x) => x.bind.t === 'port' && x.bind.port === p.id);
+  if ((pc && pc.desc) || (pi && pi.desc)) return (pc && pc.desc) || pi.desc;
+  const c = st.hideCables ? null : st.cables.find((x) => (x.a.dev === d.id && x.a.port === p.id) || (x.b.dev === d.id && x.b.port === p.id));
+  const o = c && st.devices[c.a.dev === d.id ? c.b.dev : c.a.dev];
+  return o ? 'to ' + (o.kind === 'internet' ? 'ISP' : host(o)) : '';
+}
 const isTunIf = (i) => i.bind && i.bind.t === 'gre';
 const isSw = (d) => !!d.sw && d.sw.mode === 'vlan';
 const dotMac = (m) => m.replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
@@ -118,6 +130,14 @@ const upText = (s) => {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return [d && `${d} day${d > 1 ? 's' : ''}`, (d || h) && `${h} hour${h === 1 ? '' : 's'}`, `${m} minute${m === 1 ? '' : 's'}`].filter(Boolean).join(', ');
 };
+/** 第三層介面的名稱（Gi0/0/1、Gi0/0/1.10、Vlan10、Lo0、Tunnel 0、tu0、Dialer1）→ 介面；找不到是 undefined */
+const l3IfByName = (d, text) => {
+  const name = String(text || '').replace(/\s+/g, ''), split = (x) => x.replace(/\s+/g, '').match(/^([a-z-]+)(\d.*)$/i), m = split(name);
+  const hit = m && d.ifaces.find((i) => { const l = split(longIf(i.label)); return l && l[2] === m[2] && l[1].toLowerCase().startsWith(m[1].toLowerCase()); });
+  if (hit) return hit;
+  const p = portByName(d, name.replace(/\.\d+$/, '')), sub = name.match(/\.(\d+)$/);
+  return p ? d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port')) : undefined;
+};
 /** 站對站通道（有設定的那種），連同它從哪個介面出去 */
 const cryptoTunnels = (d) => (d.rt.tunnels || []).filter((t) => t.cfg).map((t) => ({ t, iface: t.tif ? d.ifaces.find((i) => i.id === t.tif) : d.ifaces.find((i) => i.rt && i.rt.ip != null && i.rt.ip === t.localIp) }));
 
@@ -135,7 +155,7 @@ const SHOW = {
       ...(ifs.length ? [] : ['（沒有任何介面開 PIM：interface … → ip pim sparse-mode）']), ...(!d.mcastRouting && ifs.length ? ['（沒有 ip multicast-routing：PIM 不會轉送多點傳送）'] : [])];
   },
   'show ip pim neighbor': (st, d) => {
-    const rows = d.ifaces.filter((i) => i.pim && i.rt && i.rt.ip != null).flatMap((i) => pimNbrs(st, d, i).map((n) => pad(fmtIp(n.ip), 17) + pad(longIf(i.label), 25) + pad('00:12:41/00:01:33', 18) + pad('v2', 5) + '1 / DR S P G'));
+    const rows = d.ifaces.filter((i) => i.pim && i.rt && i.rt.ip != null).flatMap((i) => pimNbrs(st, d, i).map((n) => pad(fmtIp(n.ip), 17) + pad(longIf(i.label), 25) + pad('00:12:41/00:01:33', 18) + pad('v2', 5) + `1 / ${n.ip > i.rt.ip && pimNbrs(st, d, i).every((x) => x.ip <= n.ip) ? 'DR ' : ''}S P G`));
     return ['PIM Neighbor Table', 'Mode: B - Bidir Capable, DR - Designated Router, N - Default DR Priority,', '      P - Proxy Capable, S - State Refresh Capable, G - GenID Capable', 'Neighbor          Interface                Uptime/Expires    Ver   DR', 'Address                                                            Prio/Mode', ...rows];
   },
   'show ip pim rp mapping': (st, d) => (d.pimRp ? ['PIM Group-to-RP Mappings', '', 'Group(s): 224.0.0.0/4, Static', `    RP: ${d.pimRp} (?)`] : ['PIM Group-to-RP Mappings', '', '（沒有設定 RP：sparse-mode 的群組加入不了）']),
@@ -209,6 +229,18 @@ const SHOW = {
     const m = d.mgmt || {}, k = m.sshKey;
     if (!k) return ['% No Signature RSA Keys found in configuration.'];
     return [`% Key pair was generated at: ${iosClock(st, d)}`, `Key name: ${host(d)}.${m.domain || ''}`, 'Key type: RSA KEYS', ` Storage Device: private-config`, ' Usage: General Purpose Key', ' Key is not exportable.', ' Key Data:', `  30820122 300D0609 2A864886 F70D0101 ${[...hostKey(d).slice(7, 19)].map((c) => c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join('').match(/.{8}/g).join(' ')} ...（${k.bits} 位元）`];
+  },
+  'show pppoe session': (st, d) => {
+    const on = d.ifaces.filter((i) => i.rt && i.rt.src === 'pppoe' && i.rt.ip != null && i.rt.link);
+    const trying = d.ifaces.filter((i) => i.mode === 'pppoe' && !on.includes(i));
+    const why = trying.map((i) => `（${longIf(i.label)} 還沒有撥接成功：${(i.rt && i.rt.note) || '線路沒有連線'}）`);
+    if (!on.length) return why.length ? why : ['（沒有 PPPoE 的連線：實體介面要 pppoe-client dial-pool-number，Dialer 介面要 ip address negotiated、dialer pool）'];
+    const o = [`     ${on.length} client session${on.length > 1 ? 's' : ''} `, '', 'Uniq ID  PPPoE  RemMAC          Port                    VT  VA         State', '           SID  LocMAC                                      VA-st      Type'];
+    on.forEach((i, n) => {
+      const di = d.ifaces.find((x) => x.id === i.viaDialer), peer = Object.values(st.devices).flatMap((x) => x.ifaces || []).find((x) => x.line && x.rt && x.rt.ip === i.rt.gw), dot = (m) => String(m || '0000.0000.0000').replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
+      o.push(`${String('N/A').padStart(7)}${String(16 + n).padStart(7)}  ${dot(peer && peer.rt.mac).padEnd(16)}${pad(i.label, 24)}${pad(di ? `Di${di.bind.n}` : 'Di1', 4)}${pad('Vi2', 11)}UP`, `${' '.repeat(16)}${dot(i.rt.mac).padEnd(44)}UP`);
+    });
+    return [...o, ...why];
   },
   'show ip interface brief': (st, d) => {
     const o = [pad('Interface', 24) + pad('IP-Address', 16) + pad('OK? Method', 11) + pad('Status', 22) + 'Protocol'];
@@ -344,6 +376,7 @@ const SHOW = {
       ...n.map((x) => pad(fmtIp(x.rid), 16) + pad(x.prio ?? 1, 6) + pad(`${ST[x.state] || 'INIT'}/${role(x)}`, 16) + pad(deadT(x.state === 'dying' ? x.left : x.dead), 12) + pad(ifId(x), 16) + longIf((d.ifaces.find((i) => i.id === x.iface) || {}).label || '')),
       ...(n.length ? [] : ['（沒有鄰居。OSPFv3 用 link-local 位址互相認識：兩端的全域前綴不一樣也能成為鄰居，但區域與 Hello / Dead 要一致）']), ...notes];
   },
+  'show ipv6 ospf interface': (st, d) => ospf6IfLines(st, d, null),
   'show ipv6 ospf interface brief': (st, d) => {
     const o = d.rt.ospf6;
     if (!o || !Object.keys(o.ifs).length) return ['（沒有任何介面啟用 OSPFv3）'];
@@ -447,7 +480,8 @@ const SHOW = {
   },
   'show interfaces trunk': (st, d) => {
     if (!isSw(d)) return ['% 這個指令只適用於交換器'];
-    const tr = d.ports.filter((p) => isTrunk(d, p.id));
+    // 綁成功的 EtherChannel 是一個埠：只列 Po，不列成員
+    const tr = d.ports.filter((p) => isTrunk(d, p.id) && !stpMember(d, p.id)).map((p) => ({ id: p.id, label: stpPortName(d, p.id) }));
     if (!tr.length) return ['沒有任何 Trunk 埠（dynamic auto 的埠要對面主動要求才會變成 Trunk）'];
     const mode = (pc) => (pc.mode === 'trunk' ? 'on' : pc.mode.replace('dynamic-', ''));
     const o = [pad('Port', 14) + pad('Mode', 13) + pad('Encapsulation', 15) + pad('Status', 12) + 'Native vlan'];
@@ -516,9 +550,11 @@ const SHOW = {
   'show ipv6 nd raguard policy': (st, d) => {
     if (!isSw(d)) return ['% 這個指令只適用於交換器'];
     const all = Object.entries(d.sw.raPolicies || {});
+    // 介面上只寫 ipv6 nd raguard（沒有指定政策）：套用預設的政策 default（device-role host）
+    if (Object.values(d.sw.ports).some((x) => x.raGuard === true)) all.unshift([true, { role: 'host' }]);
     if (!all.length) return ['（沒有任何 RA Guard 政策）'];
-    return all.flatMap(([n, p]) => [`RA guard policy ${n} configuration:`, `  device-role ${p.role || 'host'}`, 'Policy ' + n + ' is applied on the following targets:', pad('Target', 18) + pad('Type', 6) + pad('Policy', 16) + pad('Feature', 12) + 'Target range',
-      ...d.ports.filter((x) => d.sw.ports[x.id].raGuard === n).map((x) => pad(x.label, 18) + pad('PORT', 6) + pad(n, 16) + pad('RA guard', 12) + 'vlan all'), '']);
+    return all.flatMap(([k, p]) => { const n = k === true ? 'default' : k; return [`RA guard policy ${n} configuration:`, `  device-role ${p.role || 'host'}`, ...(p.trusted ? ['  trusted-port'] : []), 'Policy ' + n + ' is applied on the following targets:', pad('Target', 18) + pad('Type', 6) + pad('Policy', 16) + pad('Feature', 12) + 'Target range',
+      ...d.ports.filter((x) => d.sw.ports[x.id].raGuard === k).map((x) => pad(x.label, 18) + pad('PORT', 6) + pad(n, 16) + pad('RA guard', 12) + 'vlan all'), '']; });
   },
   'show mac address-table aging-time': (st, d) => (isSw(d) ? [`Global Aging Time:  ${macAgeOf(d)}`] : ['% 這個指令只適用於交換器']),
   'show spanning-tree mst configuration': (st, d) => {
@@ -552,10 +588,10 @@ const SHOW = {
     for (const v of vl) {
       const root = st.devices[s.root[v] || d.id];
       // 計時器：Root ID 那一段是根橋的值（整棵樹實際在用的），Bridge ID 那一段是這台自己設定的（當上根橋才有用）
-      const rp = Object.keys(s.roles).find((p) => s.roles[p][v] === 'root'), rpn = rp ? d.ports.findIndex((p) => p.id === rp) + 1 : 0;
+      const rp = Object.keys(s.roles).find((p) => s.roles[p][v] === 'root');
       o.push(`VLAN${String(v).padStart(4, '0')}`, `  Spanning tree enabled protocol ${s.region ? 'mstp' : s.mode === 'pvst' ? 'ieee' : 'rstp'}`,
         `  Root ID    Priority    ${((root.rt.stp.vp || {})[v] ?? root.rt.stp.prio) + (s.region ? 0 : +v)}`, `             Address     ${dotMac(root.rt.stp.mac)}`,
-        ...(root === d ? ['             This bridge is the root'] : rp ? [`             Cost        ${stpRootCost(st, d, v)}`, `             Port        ${rpn} (${longIf((d.ports[rpn - 1] || {}).label || rp)})`] : []),
+        ...(root === d ? ['             This bridge is the root'] : rp ? [`             Cost        ${stpRootCost(st, d, v)}`, `             Port        ${stpPortNo(d, rp)} (${longIf(stpPortName(d, rp))})`] : []),
         stpTimeLine(stpTimersCfg(root, +v)), '',
         `  Bridge ID  Priority    ${((s.vp || {})[v] ?? s.prio) + (s.region ? 0 : +v)}  (priority ${(s.vp || {})[v] ?? s.prio} sys-id-ext ${s.region ? 0 : v})`, `             Address     ${dotMac(s.mac)}`,
         stpTimeLine(stpTimersCfg(d, +v)), `             Aging Time  ${macAgeOf(d)} sec`, ...(uplinkFast(d) ? ['  Uplinkfast enabled'] : []), '', pad('Interface', 16) + pad('Role', 6) + pad('Sts', 5) + 'Type');
@@ -566,15 +602,15 @@ const SHOW = {
         // 傳統的 STP 還在等原本記著的 BPDU 過期 (max age)：這個埠還以為自己是備援
         const tr = s.trans[pid + '|' + v], waiting = tr && tr.phase === 'age';
         const legacy = s.mode !== 'pvst' && (s.nb[pid] || []).some((id) => st.devices[id] && st.devices[id].rt.stp && st.devices[id].rt.stp.mode === 'pvst');
-        o.push(pad(pid, 16) + pad(waiting ? 'Altn' : { root: 'Root', desg: 'Desg', altn: 'Altn', back: 'Back', loopinc: 'Desg' }[r], 6) + pad(r === 'altn' || r === 'back' ? 'BLK' : r === 'loopinc' ? 'BKN*' : stpState(d, pid, v), 5)
+        o.push(pad(stpPortName(d, pid), 16) + pad(waiting ? 'Altn' : { root: 'Root', desg: 'Desg', altn: 'Altn', back: 'Back', loopinc: 'Desg' }[r], 6) + pad(r === 'altn' || r === 'back' ? 'BLK' : r === 'loopinc' ? 'BKN*' : stpState(d, pid, v), 5)
           + (r === 'loopinc' ? 'P2p *LOOP_Inc' : legacy ? 'P2p Peer(STP)' : 'P2p'));
       }
       // 接終端設備的埠：一律是 Designated；還沒走完 listening / learning 的會顯示 LSN / LRN
       for (const p of d.ports) {
         const pc = d.sw.ports[p.id];
-        if (!st.rt.links[d.id + ':' + p.id] || pc.mode === 'routed' || (s.roles[p.id] && s.roles[p.id][v])) continue;
+        if (!st.rt.links[d.id + ':' + p.id] || pc.mode === 'routed' || (s.roles[p.id] && s.roles[p.id][v]) || stpMember(d, p.id)) continue;
         if (!isTrunk(d, p.id) && pc.vlan !== +v && pc.voice !== +v) continue;
-        o.push(pad(p.label, 16) + pad('Desg', 6) + pad(stpState(d, p.id), 5) + (portfastOn(d, pc, p.id) ? 'P2p Edge' : 'P2p'));
+        o.push(pad(stpPortName(d, p.id), 16) + pad('Desg', 6) + pad(stpState(d, p.id), 5) + (portfastOn(d, pc, p.id) ? 'P2p Edge' : 'P2p'));
       }
       // Root Guard 擋下的埠
       for (const p of d.ports) if (d.rt.err[p.id] === 'root' && stpVlans(d, p.id).includes(+v)) o.push(pad(p.label, 16) + pad('Desg', 6) + pad('BKN*', 5) + 'P2p *ROOT_Inc');
@@ -591,7 +627,7 @@ const SHOW = {
     for (const v of Object.keys(s.root).length ? Object.keys(s.root) : ['1']) {
       const root = st.devices[s.root[v] || d.id], t = stpTimersCfg(root, +v), rp = Object.keys(s.roles).find((p) => s.roles[p][v] === 'root');
       o.push(pad('VLAN' + String(v).padStart(4, '0'), 17) + String(((root.rt.stp.vp || {})[v] ?? root.rt.stp.prio) + (s.region ? 0 : +v)).padStart(5) + ' ' + dotMac(root.rt.stp.mac)
-        + String(root === d ? 0 : stpRootCost(st, d, v)).padStart(10) + String(t.hello).padStart(5) + String(t.age).padStart(5) + String(t.fwd).padStart(4) + '  ' + (rp || ''));
+        + String(root === d ? 0 : stpRootCost(st, d, v)).padStart(10) + String(t.hello).padStart(5) + String(t.age).padStart(5) + String(t.fwd).padStart(4) + '  ' + (rp ? stpPortName(d, rp) : ''));
     }
     return o;
   },
@@ -661,7 +697,7 @@ const SHOW = {
       const n = [0, 0, 0, 0];
       for (const p of d.ports) {
         if (!st.rt.links[d.id + ':' + p.id] && d.rt.err[p.id] !== 'root') continue;
-        if (d.sw.ports[p.id].mode === 'routed' || !stpVlans(d, p.id).includes(v)) continue;
+        if (d.sw.ports[p.id].mode === 'routed' || !stpVlans(d, p.id).includes(v) || stpMember(d, p.id)) continue;
         const tr = s.trans[p.id + '|' + v], blk = d.rt.err[p.id] === 'root' || (s.blocked.has(p.id + '|' + v) && !tr), w = stpState(d, p.id, v);
         n[blk || w === 'BLK' ? 0 : w === 'LSN' ? 1 : w === 'LRN' ? 2 : 3]++;
       }
@@ -676,10 +712,11 @@ const SHOW = {
   'show etherchannel summary': (st, d) => {
     const e = Object.entries(d.rt.lag || {});
     if (!e.length) return ['沒有設定任何 Port-channel'];
-    const by = {};
+    const by = {}, proto = {};
+    for (const [pid, l] of e) proto[l.id] ??= ((d.sw && d.sw.ports[pid]) || {}).lagMode === 'on' ? (isNexus(d) ? 'NONE' : '-') : 'LACP';
     for (const [pid, l] of e) (by[l.id] ||= []).push(`${pid}(${l.state === 'bundled' ? 'P' : l.state === 'suspended' ? 's' : 'D'})`);
     return ['Flags:  P - bundled in port-channel   s - suspended   D - down', '', pad('Group', 7) + pad('Port-channel', 14) + pad('Protocol', 10) + 'Ports',
-      ...Object.entries(by).map(([id, ps]) => pad(id, 7) + pad(`Po${id}(S${ps.some((x) => x.endsWith('(P)')) ? 'U' : 'D'})`, 14) + pad('LACP', 10) + ps.join(' '))];
+      ...Object.entries(by).map(([id, ps]) => pad(id, 7) + pad(`Po${id}(S${ps.some((x) => x.endsWith('(P)')) ? 'U' : 'D'})`, 14) + pad(proto[id], 10) + ps.join(' '))];
   },
   'show port-security': (st, d) => {
     if (!isSw(d)) return ['% 這個指令只適用於交換器'];
@@ -788,6 +825,44 @@ const SHOW = {
     }
     return o.length > 1 ? o : ['沒有任何租約'];
   },
+  // DHCP Snooping：全域有沒有開、哪些 VLAN、哪些埠是信任的
+  'show ip dhcp snooping': (st, d) => {
+    if (!isVlanSw(d)) return ['% 這個指令只適用於交換器'];
+    const g = d.sw.snoop || {}, v = g.on || g.vlans ? guardVlans(d, g) : [], tr = d.ports.filter((p) => d.sw.ports[p.id] && d.sw.ports[p.id].trust);
+    const act = g.on ? v.filter((x) => d.sw.vlans.some((y) => y.id === x)) : [];
+    return [`Switch DHCP snooping is ${g.on ? 'enabled' : 'disabled'}`, 'Switch DHCP gleaning is disabled', 'DHCP snooping is configured on following VLANs:', vlanRanges(v) || 'none', 'DHCP snooping is operational on following VLANs:', vlanRanges(act) || 'none',
+      'Insertion of option 82 is enabled', 'Verification of hwaddr field is enabled', 'DHCP snooping trust/rate is configured on the following Interfaces:', '',
+      pad('Interface', 27) + pad('Trusted', 11) + pad('Allow option', 16) + 'Rate limit (pps)', pad('-----------------------', 27) + pad('-------', 11) + pad('------------', 16) + '----------------',
+      ...tr.map((p) => pad(longIf(p.label), 27) + pad('yes', 11) + pad('yes', 16) + 'unlimited')];
+  },
+  // 綁定表：從不信任的埠拿到位址的用戶端（MAC、IP、VLAN、埠）。DAI 就是用這張表核對 ARP
+  'show ip dhcp snooping binding': (st, d) => {
+    if (!isVlanSw(d)) return ['% 這個指令只適用於交換器'];
+    const rows = [];
+    for (const [key, tbl] of Object.entries(st.leases || {})) for (const [ck, ip] of Object.entries(tbl)) {
+      const [cid, iid] = ck.split('/'), c = st.devices[cid], i = c && c.ifaces.find((x) => x.id === iid);
+      if (!i || i.rt.src !== 'dhcp' || i.rt.ip !== ip) continue; // 重新租到別的位址：舊的綁定（例如冒牌的 DHCP 發的）就換掉了
+      const l = (l2Explore(st, cid, i, { trace: true }).links || []).find((x) => x.to === d.id && d.sw.ports[x.toPort]);
+      if (!l || d.sw.ports[l.toPort].trust) continue;
+      const v = portVlan(d, l.toPort, l.tag), h = ((st.dyn.hold || {})[key] || {})[ck];
+      if (dhcpSnoopOn(d, v)) rows.push({ mac: i.rt.mac.toUpperCase(), ip, left: h ? Math.max(0, Math.round(h.exp - st.clock)) : 86400, v, port: longIf((d.ports.find((p) => p.id === l.toPort) || {}).label || l.toPort) });
+    }
+    rows.sort((a, b) => a.ip - b.ip);
+    return [pad('MacAddress', 20) + pad('IpAddress', 17) + pad('Lease(sec)', 12) + pad('Type', 15) + pad('VLAN', 6) + 'Interface', pad('------------------', 20) + pad('---------------', 17) + pad('----------', 12) + pad('-------------', 15) + pad('----', 6) + '--------------------',
+      ...rows.map((r) => pad(r.mac, 20) + pad(fmtIp(r.ip), 17) + pad(r.left, 12) + pad('dhcp-snooping', 15) + pad(r.v, 6) + r.port), `Total number of bindings: ${rows.length}`];
+  },
+  'show ip arp inspection': (st, d) => {
+    if (!isVlanSw(d)) return ['% 這個指令只適用於交換器'];
+    const g = d.sw.dai || {}, v = g.on ? guardVlans(d, g) : [], num = (x) => String(x).padStart(5);
+    return ['Source Mac Validation      : Disabled', 'Destination Mac Validation : Disabled', 'IP Address Validation      : Disabled', '',
+      ' Vlan     Configuration    Operation   ACL Match          Static ACL', ' ----     -------------    ---------   ---------          ----------',
+      ...v.map((x) => num(x) + '     ' + pad('Enabled', 17) + (d.sw.vlans.some((y) => y.id === x) ? 'Active' : 'Inactive'))];
+  },
+  'show ip arp inspection interfaces': (st, d) => {
+    if (!isVlanSw(d)) return ['% 這個指令只適用於交換器'];
+    return [' Interface        Trust State     Rate (pps)    Burst Interval', ' ---------------  -----------     ----------    --------------',
+      ...d.ports.filter((p) => d.sw.ports[p.id] && d.sw.ports[p.id].mode !== 'routed').map((p) => { const t = arpTrusted(d.sw.ports[p.id]); return ' ' + pad(p.label, 17) + pad(t ? 'Trusted' : 'Untrusted', 16) + (t ? 'None' : '15').padStart(10) + (t ? 'N/A' : '1').padStart(18); })];
+  },
   'show ip dhcp conflict': (st, d) => {
     const hit = Object.entries(st.rt.dhcpConflict || {}).filter(([k]) => k.startsWith(d.id + '/')).flatMap(([, v]) => v);
     return hit.length ? [pad('IP address', 18) + pad('Detection method', 19) + 'Detection time', ...hit.map((ip) => pad(fmtIp(ip), 18) + pad('Ping', 19) + 'now')] : ['沒有偵測到位址衝突'];
@@ -846,6 +921,14 @@ const SHOW = {
         ...(!p.key && n.auth ? ['（開了 ntp authenticate，但這一行 ntp server 沒有寫 key：這一台不會被驗證，照樣採信）'] : []), '');
     }
     return o.slice(0, -1);
+  },
+  // NX-OS：Syslog 伺服器的設定（IOS 沒有這個指令，看 show logging 開頭那幾行）
+  'show logging server': (st, d) => {
+    if (!isNexus(d)) return ['% Invalid input detected（show logging server 是 NX-OS 的指令；IOS 用 show logging）'];
+    const m = d.mgmt || {}, s = syslogStats(st, d);
+    if (!m.syslog) return ['Logging server:                 disabled'];
+    return ['Logging server:                 enabled', `{${m.syslog}}`, ...(s.why ? ['        This server is temporarily unreachable'] : []), `        server severity:        ${['emergencies', 'alerts', 'critical', 'errors', 'warnings', 'notifications', 'information', 'debugging'][m.logTrap == null || m.logTrap === '' ? 6 : +m.logTrap]}`,
+      '        server facility:        local7', `        server VRF:             ${m.syslogVrf || 'default'}`, '        server port:            514', ...(s.why ? [`（送不到：${s.why}）`] : [])];
   },
   'show logging': (st, d) => {
     const rows = logRows(st, d), s = syslogStats(st, d), m = d.mgmt || {};
@@ -929,6 +1012,14 @@ const SHOW = {
     });
     return [`Total active translations: ${dyn + stat + one} (${stat} static, ${dyn + one} dynamic; ${dyn} extended)`, 'Outside interfaces:', '  ' + (outIf.join(', ') || '(none)'), 'Inside interfaces:', '  ' + (inIf.join(', ') || '(none)'),
       ...(pools.length ? ['Dynamic mappings:', '-- Inside Source', ...pools] : [])];
+  },
+  // 每個埠收送的位元組數，以及單播 / 群播 / 廣播各幾個：找誰在狂送廣播就看 InBcastPkts
+  'show interfaces counters': (st, d) => {
+    const ports = d.ports.filter((p) => st.rt.links[d.id + ':' + p.id] || ((st.dyn.ifc || {})[d.id] || {})[p.id]);
+    const n = (v) => String(v).padStart(15), head = (l) => pad('Port', 10) + l.map((x) => x.padStart(15)).join('');
+    const C = ports.map((p) => [p.label, counters(st, d.id, p.id)]);
+    return [head(['InOctets', 'InUcastPkts', 'InMcastPkts', 'InBcastPkts']), ...C.map(([l, c]) => pad(l, 10) + n(c.ib) + n(Math.max(0, c.ip - c.imc - c.ibc)) + n(c.imc) + n(c.ibc)), '',
+      head(['OutOctets', 'OutUcastPkts', 'OutMcastPkts', 'OutBcastPkts']), ...C.map(([l, c]) => pad(l, 10) + n(c.ob) + n(Math.max(0, c.op - c.omc - c.obc)) + n(c.omc) + n(c.obc))];
   },
   'show interfaces counters errors': (st, d) => {
     const ports = d.ports.filter((p) => st.rt.links[d.id + ':' + p.id] || ((st.dyn.ifc || {})[d.id] || {})[p.id]);
@@ -1065,7 +1156,7 @@ const SHOW = {
       q ? `     Router presently in Quiet-Mode.\n     Will remain in Quiet-Mode for ${q} seconds.` : '     Router presently in Normal-Mode.', `     Present login failure count ${fails}.`].join('\n').split('\n');
   },
   'show interfaces status': (st, d) => {
-    const o = [pad('Port', 14) + pad('Status', 14) + pad('Vlan', 8) + pad('Duplex', 9) + pad('Speed', 9) + 'Type'];
+    const o = [pad('Port', 14) + pad('Name', 19) + pad('Status', 14) + pad('Vlan', 8) + pad('Duplex', 9) + pad('Speed', 9) + 'Type'];
     for (const p of d.ports) {
       const pc = d.sw && d.sw.ports[p.id];
       const up = !!st.rt.links[d.id + ':' + p.id];
@@ -1076,8 +1167,26 @@ const SHOW = {
       const cfg = phyConfig(d, p.id);
       const dup = cfg.duplex || (li ? 'a-' + li.duplex : 'auto'), spd = cfg.speed != null ? String(cfg.speed) : li ? 'a-' + li.speed : 'auto';
       const x = xcvrAt(st, d, p.id, fiberLink);
-      o.push(pad(p.label, 14) + pad(status, 14) + pad(vlan, 8) + pad(dup, 9) + pad(spd, 9) + (x ? MEDIA_TYPE[x.pn] || x.pn : p.media === 'rj45' ? '10/100/1000BaseTX' : MEDIA[p.media].name));
+      o.push(pad(p.label, 14) + pad(ifDesc(st, d, p).slice(0, 18) || (isNexus(d) ? '--' : ''), 19) + pad(status, 14) + pad(vlan, 8) + pad(dup, 9) + pad(spd, 9) + (x ? MEDIA_TYPE[x.pn] || x.pn : p.media === 'rj45' ? '10/100/1000BaseTX' : MEDIA[p.media].name));
     }
+    return o;
+  },
+  // IOS 的四欄：狀態是 up / down / admin down；有寫 description 的才有最後一欄。NX-OS 是 Port / Type / Speed / Description
+  'show interfaces description': (st, d) => {
+    if (isNexus(d)) {
+      const sp = (p) => { const c = phyConfig(d, p.id), l = st.rt.links[d.id + ':' + p.id] && linkInfo(st, d.id, p.id), m = c.speed != null ? c.speed : l ? l.speed : null; return m == null ? 'auto' : m >= 1000 ? m / 1000 + 'G' : String(m); };
+      return ['-------------------------------------------------------------------------------', pad('Port', 14) + pad('Type', 7) + pad('Speed', 8) + 'Description', '-------------------------------------------------------------------------------',
+        ...d.ports.map((p) => pad(p.label, 14) + pad('eth', 7) + pad(sp(p), 8) + (ifDesc(st, d, p) || '--'))];
+    }
+    const row = (lab, shut, up, desc) => (pad(shortIf(lab), 31) + pad(shut ? 'admin down' : up ? 'up' : 'down', 15) + pad(up && !shut ? 'up' : 'down', 9) + desc).trimEnd();
+    const o = [pad('Interface', 31) + pad('Status', 15) + pad('Protocol', 9) + 'Description'];
+    for (const i of d.ifaces) if (i.bind.t === 'svi' || i.bind.t === 'bridge') o.push(row(i.bind.vlan ? 'Vlan' + i.bind.vlan : i.label, i.shut, i.rt && i.rt.link, i.desc || ''));
+    for (const p of d.ports) {
+      const pc = d.sw && d.sw.ports[p.id], pi = d.ifaces.find((x) => x.bind.t === 'port' && x.bind.port === p.id);
+      o.push(row(p.label, (pc && pc.shut) || (pi && pi.shut), !!st.rt.links[d.id + ':' + p.id] && !d.rt.err[p.id], ifDesc(st, d, p)));
+      for (const i of d.ifaces) if (i.bind.t === 'sub' && i.bind.port === p.id) o.push(row(i.label, i.shut, i.rt && i.rt.link, i.desc || ''));
+    }
+    for (const i of d.ifaces) if (i.bind.t === 'loop' || i.bind.t === 'gre' || i.bind.t === 'dialer') o.push(row(i.label, i.shut, i.rt && (i.rt.link || i.bind.t === 'gre'), i.desc || ''));
     return o;
   },
   'show system mtu': (st, d) => {
@@ -1313,7 +1422,7 @@ const SHOW = {
         if (c.fq) o.push('      fair-queue');
         if (c.set) o.push(`      set dscp ${dscpName(c.set.dscp)}`);
         if (c.police) o.push(`      police cir ${c.police.bps} bc 1500`, '        conform-action transmit ', '        exceed-action drop ');
-        if (c.shape) o.push(`      Average Rate Traffic Shaping`, `      cir ${c.shape.bps} (bps)`);
+        if (c.shape) o.push(`      Average Rate Traffic Shaping`, `      cir ${c.shape.pct ? c.shape.pct + ' %' : c.shape.bps + ' (bps)'}`);
         if (c.child) o.push(`      service-policy ${c.child}`);
       }
     }
@@ -1356,7 +1465,7 @@ const SHOW = {
       return [`${longIf(i.label)} - Group ${g}`, `  State is ${{ master: 'Master', backup: 'Backup', init: 'Init' }[r.state]}`, `  Virtual IP address is ${i.vrrp.vip || 'unknown'}`,
         `  Virtual MAC address is 0000.5e00.01${g.toString(16).padStart(2, '0')}`, `  Advertisement interval is ${own.hello.toFixed(3)} sec`,
         `  Preemption ${r.pre ? 'enabled' : 'disabled'}`, `  Priority is ${pri}`,
-        ...(i.vrrp.track || []).map((t) => { const u = trackUp(st, d, t.obj); return `    Track object ${t.obj} state ${u.up ? 'Up' : 'Down'} decrement ${t.dec != null ? t.dec : 10}`; }),
+        ...(i.vrrp.track || []).map((t) => { const u = trackUp(st, d, t.obj); return `    Track object ${t.obj} state ${u.up ? 'Up' : 'Down'} ${t.shut ? 'shutdown' : `decrement ${t.dec != null ? t.dec : 10}`}`; }),
         ...fhrpAuthLines(d, i),
         `  Master Router is ${m.active ? (m.active === 'local' ? fmtIp(i.rt.ip) + ' (local)' : m.active) : 'unknown'}, priority is ${r.state === 'master' ? pri : mst ? mst.prio : 'unknown'}`,
         `  Master Advertisement interval is ${tm.hello.toFixed(3)} sec${r.learned ? ' (learned)' : ''}`,
@@ -1427,7 +1536,7 @@ const SHOW = {
         `  Active virtual MAC address is 0000.0c07.ac${g.toString(16).padStart(2, '0')}`, fhrpTimeLine(i), ...fhrpAuthLines(d, i),
         `  Preemption ${r.pre ? 'enabled' : 'disabled'}`, `  Active router is ${m.active || 'unknown'}`, `  Standby router is ${m.standby || 'unknown'}`,
         `  Priority ${pri} (configured ${+i.vrrp.prio || 100})`,
-        ...(i.vrrp.track || []).map((t) => { const u = trackUp(st, d, t.obj); return `    Track object ${t.obj} state ${u.up ? 'Up' : 'Down'} decrement ${t.dec != null ? t.dec : 10}`; }),
+        ...(i.vrrp.track || []).map((t) => { const u = trackUp(st, d, t.obj); return `    Track object ${t.obj} state ${u.up ? 'Up' : 'Down'} ${t.shut ? 'shutdown' : `decrement ${t.dec != null ? t.dec : 10}`}`; }),
         ...(r.why ? [`（${r.why}）`] : []), ...fhrpBadLines(st, i), ...(m.odd ? [m.odd] : []), ''];
     });
   },
@@ -1439,9 +1548,10 @@ const SHOW = {
       const u = trackUp(st, d, n), rec = ((st.dyn && st.dyn.track) || {})[slaKey(d, n)] || { n: 0, at: now };
       const ago = Math.max(0, Math.round(now - rec.at)), hms = [Math.floor(ago / 3600), Math.floor(ago / 60) % 60, ago % 60].map((x) => String(x).padStart(2, '0')).join(':');
       const sla = t.type === 'sla' ? ((st.dyn && st.dyn.sla) || {})[slaKey(d, t.sla)] : null;
-      const users = trackUsers(d, n);
-      return [`Track ${n}`, `  ${trackText(d, t)}`, `  ${t.type === 'sla' ? 'Reachability' : 'Line protocol'} is ${u.up ? 'Up' : 'Down'}`,
+      const users = trackUsers(d, n), rr = t.type === 'route' && u.up ? trackedRoute(d, t) : null;
+      return [`Track ${n}`, `  ${trackText(d, t)}`, `  ${t.type === 'iface' ? 'Line protocol' : 'Reachability'} is ${u.up ? 'Up' : 'Down'}${rr ? ` (${{ S: 'static', C: 'connected', O: 'OSPF', B: 'BGP', D: 'EIGRP', R: 'RIP' }[String(rr.type)[0]] || rr.type})` : ''}`,
         `    ${rec.n} change${rec.n === 1 ? '' : 's'}, last change ${hms}`,
+        ...(t.type === 'route' ? [`  First-hop interface is ${rr && rr.iface ? longIf(rr.iface.label) : 'unknown'}`] : []),
         ...(t.type === 'sla' ? [`  Latest operation return code: ${sla ? sla.code : 'Unknown'}`, ...(sla && sla.ok ? [`  Latest RTT (millisecs) ${sla.rtt}`] : [])] : []),
         ...(users.length ? ['Tracked by:', ...users.map((x) => '  ' + x)] : []), ...(u.why && !u.up ? [`（${u.why}）`] : [])];
     });
@@ -1618,7 +1728,9 @@ const routeCode = (r) => { const t = r.type === 'D' ? 'S' : r.type === 'E' ? 'D'
  * 沒放進去的（下一站不通的靜態路由、管理距離比較大的備援路由）另外列出來，畫面上用提示說明原因
  */
 function ribOf(d, vrf = '') {
-  const all = (d.rt.routes || []).filter((r) => (r.vrf || '') === vrf), key = (r) => r.net + '/' + r.bits, best = {};
+  // PPPoE 撥接的路由都掛在 Dialer 上：兩端的位址各一條 /32，寫出口介面的靜態路由是 directly connected
+  const dial = (r) => { const di = r.iface && r.iface.viaDialer && d.ifaces.find((x) => x.id === r.iface.viaDialer); if (!di) return [r]; return r.type === 'C' ? [r.iface.rt.gw, r.iface.rt.ip].map((net) => ({ ...r, net, bits: 32, iface: di })) : [{ ...r, iface: di, ...(r.exitIf ? { via: null } : {}) }]; };
+  const all = (d.rt.routes || []).filter((r) => (r.vrf || '') === vrf).flatMap(dial), key = (r) => r.net + '/' + r.bits, best = {};
   for (const r of all) {
     if (r.bad) continue;
     const b = best[key(r)];
@@ -1626,7 +1738,7 @@ function ribOf(d, vrf = '') {
   }
   const rib = [], out = [];
   for (const r of all) { const b = best[key(r)]; (!r.bad && b && b.ad === r.ad && b.metric === r.metric && b.type === r.type ? rib : out).push(r); }
-  for (const i of d.ifaces) if (i.rt && i.rt.ip != null && i.rt.link && i.rt.bits < 32 && vrfOf(i) === vrf) rib.push({ net: i.rt.ip, bits: 32, via: null, iface: i, type: 'L', ad: 0, metric: 0 });
+  for (const i of d.ifaces) if (i.rt && i.rt.ip != null && i.rt.link && i.rt.bits < 32 && !i.viaDialer && vrfOf(i) === vrf) rib.push({ net: i.rt.ip, bits: 32, via: null, iface: i, type: 'L', ad: 0, metric: 0 });
   rib.sort((a, b) => a.net - b.net || a.bits - b.bits); // 穩定排序：等價的路維持原本的順序
   return { rib, out };
 }
@@ -1844,7 +1956,7 @@ function ipv6IfLines(st, d, i) {
     ...(d.routing ? ['  ND advertised reachable time is 0 (unspecified)', '  ND advertised retransmit interval is 0 (unspecified)',
       ...(i.ra && d.v6routing ? ['  ND router advertisements are sent every 200 seconds', '  ND router advertisements live for 1800 seconds', '  ND advertised default router preference is Medium', ...hosts.split('\n').map((x) => '  ' + x.trim()).map((x) => x)]
         : ['  ND RAs are suppressed (periodic)']),
-      ...(i.raNoAuto ? ['（前綴的 A 旗標關掉了：主機不能用 SLAAC 自己產生位址）'] : [])] : []),
+      ...(i.raNoPfx ? ['（RA 裡沒有放前綴 (no-advertise)：主機不能用 SLAAC 自己產生位址，也不知道這個網段就在同一條鏈路上）'] : i.raNoAuto ? ['（前綴的 A 旗標關掉了：主機不能用 SLAAC 自己產生位址）'] : [])] : []),
   ];
 }
 
@@ -1855,10 +1967,9 @@ function bgpTable(st, d, only) {
   let rows = b.table;
   if (only && !only.adv) rows = rows.filter((r) => r.peerIp != null && fmtIp(r.peerIp) === only.ip);
   if (only && only.adv) {
-    // 送給這個鄰居的：自己最佳路徑裡、不是從它學來的那些（過濾與 prepend 之後的樣子看對方收到的）
-    const o = Object.values(st.devices).find((y) => y.ifaces.some((i) => i.rt && fmtIp(i.rt.ip) === only.ip));
-    const mine = d.ifaces.find((i) => i.rt && i.rt.ip != null && o && o.rt.bgp && o.rt.bgp.table.some((r) => r.peerIp === i.rt.ip));
-    rows = o && o.rt.bgp && mine ? o.rt.bgp.table.filter((r) => r.peerIp === mine.rt.ip).map((r) => ({ ...r, best: true, nh: 0, aspath: r.aspath.slice(1), lp: undefined, weight: 0, adv: true, sentPath: r.aspath })) : [];
+    // 送給這個鄰居的：以這一台送出去的為準（對方因為 AS_PATH 迴圈或 inbound 的過濾丟掉的也算）
+    const p = b.peers.find((x) => x.ip === only.ip);
+    rows = ((p && p.adv) || []).map((r) => ({ ...r, best: true, nh: 0, lp: undefined, weight: 0, adv: true, sentPath: r.aspath })).sort((x, y) => (x.net >>> 0) - (y.net >>> 0) || x.bits - y.bits);
   }
   const o = [`BGP table version is ${10 + b.table.length}, local router ID is ${fmtIp(b.rid)}`, 'Status codes: s suppressed, d damped, h history, * valid, > best, i - internal,', '              r RIB-failure, S Stale, m multipath, b backup-path, f RT-Filter,',
     '              x best-external, a additional-path, c RIB-compressed,', 'Origin codes: i - IGP, e - EGP, ? - incomplete', 'RPKI validation codes: V valid, I invalid, N Not found', '',
@@ -1910,6 +2021,15 @@ function bgpEntry(st, d, ip, bits) {
 }
 
 // ───────────────────────── OSPF ─────────────────────────
+/** 介面的 OSPF 驗證：沒有設定就不印；有開驗證卻沒有金鑰，用的是編號 0 的空金鑰 */
+function ospfAuthLines(d, i, area) {
+  const a = ospfAuthOf(d, i, area);
+  if (a.t === 'none') return [];
+  if (a.t !== 'md5') return ['  Simple password authentication enabled'];
+  const k = i.ospfKey || {};
+  return ['  Cryptographic authentication enabled', k.key ? `    Youngest key id is ${k.id}` : '      No key configured, using default key id 0'];
+}
+
 /** show ip ospf interface [介面] */
 function ospfIfLines(st, d, only) {
   const o = [];
@@ -1928,15 +2048,39 @@ function ospfIfLines(st, d, only) {
       if (f.type === 'broadcast' && bdr) o.push(`  Backup Designated router (ID) ${fmtIp(bdr.rid)}, Interface address ${fmtIp(bdr.ip)}`);
       o.push(`  Timer intervals configured, Hello ${f.hello}, Dead ${f.dead}, Wait ${f.dead}, Retransmit 5`);
       if (f.passive) o.push('    No Hellos (Passive interface)');
-      else o.push(`    Hello due in 00:00:0${(st.clock % f.hello) | 0}`);
+      else o.push(`    Hello due in ${hms(f.hello - (st.clock % f.hello))}`);
       o.push(`  Neighbor Count is ${nb.length}, Adjacent neighbor count is ${full.length}`,
         ...full.map((n) => `    Adjacent with neighbor ${fmtIp(n.rid ?? n.ip)}${n.role === 'DR' ? '  (Designated Router)' : n.role === 'BDR' ? '  (Backup Designated Router)' : ''}`),
-        ...(i.mtu ? [`  （ip mtu ${i.mtu}：兩端的 MTU 要一樣，不然資料庫交換會卡在 EXSTART）`] : []),
+        ...ospfAuthLines(d, i, f.area), ...(i.mtu ? [`  （ip mtu ${i.mtu}：兩端的 MTU 要一樣，不然資料庫交換會卡在 EXSTART）`] : []),
         ...f.why.map((w) => `  （沒有成為鄰居：${w}）`), '');
     }
   }
   if (!o.length) return [only ? `%OSPF: OSPF not enabled on ${only.label}` : '（沒有任何介面啟用 OSPF）'];
   return o;
+}
+
+/** show ipv6 ospf interface [介面] */
+function ospf6IfLines(st, d, only) {
+  const p = d.rt.ospf6;
+  if (!d.ospf6 || !p) return ['% 這台設備沒有在跑 OSPFv3'];
+  if (p.norid) return ['%OSPFv3-4-NORTRID: Process 1 could not pick a router-id, please configure manually'];
+  const o = [], TYPE = { 'point-to-point': 'POINT_TO_POINT', 'point-to-multipoint': 'POINT_TO_MULTIPOINT', loopback: 'LOOPBACK' };
+  const who = (k) => { const [id, iid] = String(k || '').split('/'), x = st.devices[id], i = x && x.ifaces.find((y) => y.id === iid); return i && x.rt.ospf6 ? { rid: x.rt.ospf6.rid, ll: i.rt.v6.ll } : null; };
+  for (const i of d.ifaces.filter((x) => p.ifs[x.id] && (!only || x === only))) {
+    const f = p.ifs[i.id], nb = (d.rt.nbrs6 || []).filter((n) => n.iface === i.id), full = nb.filter((n) => n.state === 'full'), dr = who(f.dr), bdr = who(f.bdr);
+    o.push(`${longIf(i.label)} is up, line protocol is up`, `  Link Local Address ${fmtIp6(i.rt.v6.ll).toUpperCase()}, Interface ID ${d.ifaces.indexOf(i) + 1}`,
+      `  Area ${f.area}, Process ID 1, Instance ID 0, Router ID ${fmtIp(p.rid)}`, `  Network Type ${TYPE[f.type] || 'BROADCAST'}, Cost: ${f.cost}`);
+    if (f.type === 'loopback') { o.push('  Loopback interface is treated as a stub Host', ''); continue; }
+    o.push(`  Transmit Delay is 1 sec, State ${f.state === 'P2P' ? 'POINT_TO_POINT' : f.state === 'P2MP' ? 'POINT_TO_MULTIPOINT' : f.state === 'PASSIVE' ? 'DR' : f.state}${f.type === 'broadcast' ? `, Priority ${f.prio}` : ''}`);
+    if (f.type === 'broadcast' && dr) o.push(`  Designated Router (ID) ${fmtIp(dr.rid)}, local address ${fmtIp6(dr.ll).toUpperCase()}`);
+    if (f.type === 'broadcast' && bdr) o.push(`  Backup Designated router (ID) ${fmtIp(bdr.rid)}, local address ${fmtIp6(bdr.ll).toUpperCase()}`);
+    o.push(`  Timer intervals configured, Hello ${f.hello}, Dead ${f.dead}, Wait ${f.dead}, Retransmit 5`, f.passive ? '    No Hellos (Passive interface)' : `    Hello due in ${hms(f.hello - (st.clock % f.hello))}`,
+      `  Neighbor Count is ${nb.length}, Adjacent neighbor count is ${full.length}`,
+      ...full.map((n) => `    Adjacent with neighbor ${fmtIp(n.rid)}${n.role === 'DR' ? '  (Designated Router)' : n.role === 'BDR' ? '  (Backup Designated Router)' : ''}`),
+      ...f.why.map((w) => `  （沒有成為鄰居：${w}）`),
+      ...(isTunIf(i) && tunMode(i) === 'ipsec' && !nb.length ? ['  （tunnel mode ipsec ipv4 只載送 IPv4 的封包：OSPFv3 的 Hello 是 IPv6，送不出去）'] : []), '');
+  }
+  return o.length ? o : [only ? `%OSPFv3: OSPF not enabled on ${only.label}` : '（沒有任何介面啟用 OSPFv3：介面上 ipv6 ospf 1 area <區域>）'];
 }
 
 /** 這台設備的每一個 IPv4 OSPF 程序：設定、執行狀態、鄰居、資料庫（全域的排第一個） */
@@ -1974,7 +2118,7 @@ function ospfProcLines(st, d, v) {
           ...(o2.abr && (ac.noSum || ac.nssaDef) ? [`          generates NSSA default route with cost ${ac.cost ?? 1}`] : [])] : [];
       return [`    Area ${a === 0 ? 'BACKBONE(0)' : a}`, `        Number of interfaces in this area is ${n}`, ...kind,
         `        Area has ${(c.ospfAreaAuth || {})[a] === 'md5' ? 'message digest authentication' : (c.ospfAreaAuth || {})[a] === 'plain' ? 'simple password authentication' : 'no authentication'}`,
-        ...(c.ospfRanges || []).filter((r) => +r.area === a).map((r) => `        Area ranges are\n           ${fmtIp(r.net)}/${r.bits} Active Advertise`).join('\n').split('\n').filter(Boolean)];
+        ...(c.ospfRanges || []).filter((r) => +r.area === a).map((r) => `        Area ranges are\n           ${fmtIp(r.net)}/${r.bits} Active ${r.noAdv ? 'DoNotAdvertise' : 'Advertise'}`).join('\n').split('\n').filter(Boolean)];
     })];
 }
 /** show ip ospf database：一個程序 */
@@ -2048,6 +2192,7 @@ function protocolLines(st, d, vrf) {
     ...((c.ospfRedist || []).length ? [`  Redistributing: ${(c.ospfRedist || []).map((r) => r.src + (r.as != null ? ' ' + r.as : '')).join(', ')}`] : []),
     '  Routing Information Sources:', '    Gateway         Distance      Last Update',
     ...v.nbrs.filter((n) => n.state === 'full').map((n) => `    ${pad(fmtIp(n.rid ?? n.ip), 16)}${pad((c.ospfDist || {}).intra || 110, 14)}${hms(Math.min(st.clock, 3600))}`),
+    ...((c.ospfDistOut || []).length ? ['  Outgoing update filter list for all interfaces is not set', ...c.ospfDistOut.map((f) => `    ${f.src || 'redistributed routes'} filtered by ${f.pl ? '(prefix-list) ' + f.pl : f.acl}`)] : []),
     ...(c.ospfDistIn ? [`  Incoming routes filtered by ${c.ospfDistIn.rm ? 'route-map ' + c.ospfDistIn.rm : 'prefix-list ' + c.ospfDistIn.pl}（distribute-list … in）`] : []),
     c.ospfDist ? `  Distance: intra-area ${c.ospfDist.intra || 110} inter-area ${c.ospfDist.inter || 110} external ${c.ospfDist.ext || 110}` : '  Distance: (default is 110)'];
 }
@@ -2073,8 +2218,8 @@ function policyIfLines(st, d, i) {
     const drops = (st.dyn && st.dyn.qdrop) || {}, dk = h ? h.cable + '>' + h.to : '';
     const classLines = (list, ind, base) => {
       for (const c of list) {
-        // 有 shape 的 parent：整個介面的量；其他 class：分到這個 class 的 TCP 速率加上語音
-        const by = c.shape || (!eg || !eg.queues) ? { n: q ? q.elastic.length : 0, fixed: q ? q.fixed : 0, rate: q ? q.rate : 0 } : (q && q.byCls[c.cls]) || { n: 0, fixed: 0, rate: 0 };
+        // 整形整個介面的 parent：整個介面的量；其他 class：分到這個 class 的 TCP 速率加上語音
+        const by = (c.shape && eg && eg.shape != null) || (!eg || !eg.queues) ? { n: q ? q.elastic.length : 0, fixed: q ? q.fixed : 0, rate: q ? q.rate : 0 } : (q && q.byCls[c.cls]) || { n: 0, fixed: 0, rate: 0 };
         const off = by.rate + by.fixed / 1000;
         const p = c.fq ? 0.002 : Math.min(0.12, 0.02 + 0.015 * by.n);
         const drop = cong && by.n && !c.priority && !c.shape ? by.rate * p : 0;
@@ -2091,8 +2236,8 @@ function policyIfLines(st, d, i) {
           o.push('');
         }
         if (c.set) o.push(`${ind}  QoS Set`, `${ind}    dscp ${dscpName(c.set.dscp)}`, '');
-        if (c.shape) o.push(`${ind}  shape (average) cir ${c.shape.bps}, bc ${Math.round(c.shape.bps / 250)}, be ${Math.round(c.shape.bps / 250)}`, `${ind}  target shape rate ${c.shape.bps}`, '');
-        if (c.child && (d.policyMaps || {})[c.child]) { o.push(`${ind}  Service-policy : ${c.child}`, ''); classLines(d.policyMaps[c.child], ind + '    ', c.shape ? c.shape.bps / 1e6 : base); }
+        if (c.shape) { const cir = Math.round(shapeMbps(c, eg ? eg.phys : 1000) * 1e6); o.push(`${ind}  shape (average) cir ${cir}, bc ${Math.round(cir / 250)}, be ${Math.round(cir / 250)}`, `${ind}  target shape rate ${cir}`, ''); }
+        if (c.child && (d.policyMaps || {})[c.child]) { o.push(`${ind}  Service-policy : ${c.child}`, ''); classLines(d.policyMaps[c.child], ind + '    ', c.shape ? shapeMbps(c, eg ? eg.phys : 1000) : base); }
       }
     };
     classLines(pm, '    ', dir === 'output' ? rate : offered);
@@ -2934,7 +3079,7 @@ function showOrPing(app, devId, line, print) {
     switchportLines(st, d, p).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     return true;
   }
-  if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] && tok[1].length >= 3 && 'interfaces'.startsWith(tok[1]) && !(tok[2] && ['status', 'trunk', 'counters', 'switchport', 'transceiver'].some((w) => tok[2].length >= 2 && w.startsWith(tok[2])))) {
+  if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] && tok[1].length >= 3 && 'interfaces'.startsWith(tok[1]) && !(tok[2] && ['status', 'trunk', 'counters', 'switchport', 'transceiver', 'description'].some((w) => tok[2].length >= 2 && w.startsWith(tok[2])))) {
     const name = tok.slice(2).join('');
     // Null0：永遠是 up 的丟棄介面（IOS）。被丟棄路由丟掉的封包走 CEF，不會算進這裡的計數器
     if (/^null0$/i.test(name) && !isNexus(d) && (d.kind === 'router' || d.kind === 'l3switch')) {
@@ -2985,17 +3130,14 @@ function showOrPing(app, devId, line, print) {
     const name = tok.slice(3).join('');
     // Null0 沒有位址
     if (/^null0$/i.test(name) && !isNexus(d) && (d.kind === 'router' || d.kind === 'l3switch')) { print('Null0 is up, line protocol is up', 'pre'); print('  Internet protocol processing disabled', 'pre'); return true; }
-    const lo = name.match(/^lo[a-z]*(\d+)$/i), vl = name.match(/^vl[a-z]*(\d+)$/i);
-    const i = lo ? d.ifaces.find((x) => isLoopback(x) && x.bind.n === +lo[1]) : vl ? d.ifaces.find((x) => x.bind.t === 'svi' && x.bind.vlan === +vl[1])
-      : (() => { const p = portByName(d, name.replace(/\.\d+$/, '')); const sub = name.match(/\.(\d+)$/); return p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port')); })();
+    const i = l3IfByName(d, name);
     if (!i) { print(`% 找不到介面「${tok.slice(3).join(' ')}」`, 'warn'); return true; }
     ipIfLines(st, d, i).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     return true;
   }
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] === 'ipv6' && (tok[2] || '').length >= 3 && 'interface'.startsWith(tok[2]) && tok[3] && !'brief'.startsWith(tok[3])) {
     const name = tok.slice(3).join('');
-    const lo = name.match(/^lo[a-z]*(\d+)$/i);
-    const i = lo ? d.ifaces.find((x) => isLoopback(x) && x.bind.n === +lo[1]) : (() => { const p = portByName(d, name.replace(/\.\d+$/, '')); const sub = name.match(/\.(\d+)$/); return p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port')); })();
+    const i = l3IfByName(d, name);
     if (!i) { print(`% 找不到介面「${tok.slice(3).join(' ')}」`, 'warn'); return true; }
     ipv6IfLines(st, d, i).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     return true;
@@ -3126,13 +3268,21 @@ function showOrPing(app, devId, line, print) {
       return true;
     }
   }
-  if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] === 'ip' && tok[2] && 'ospf'.startsWith(tok[2]) && tok[2].length >= 2 && tok[3] && tok[3].length >= 3 && 'interface'.startsWith(tok[3]) && tok[4] && !'brief'.startsWith(tok[4])) {
-    const name = tok.slice(4).join('');
-    const lo = name.match(/^lo[a-z]*(\d+)$/);
-    const i = lo ? d.ifaces.find((x) => isLoopback(x) && x.bind.n === +lo[1]) : (() => { const p = portByName(d, name.replace(/\.\d+$/, '')); const sub = name.match(/\.(\d+)$/); return p && d.ifaces.find((x) => x.bind.port === p.id && (sub ? x.bind.t === 'sub' && x.bind.vlan === +sub[1] : x.bind.t === 'port')); })();
+  if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && /^ip(v6)?$/.test(tok[1] || '') && tok[2] && 'ospf'.startsWith(tok[2]) && tok[2].length >= 2 && tok[3] && tok[3].length >= 3 && 'interface'.startsWith(tok[3]) && tok[4] && !'brief'.startsWith(tok[4])) {
+    const i = l3IfByName(d, tok.slice(4).join(''));
     if (!i) { print(`% 找不到介面「${tok.slice(4).join(' ')}」`, 'warn'); return true; }
-    ospfIfLines(st, d, i).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
+    (tok[1] === 'ipv6' ? ospf6IfLines(st, d, i) : ospfIfLines(st, d, i)).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     return true;
+  }
+  // show track <編號>、show ip sla statistics | configuration <編號>：只看那一個
+  {
+    const m = tok.join(' ').match(/^sh(?:ow?)? (?:(track)|ip sla (st[a-z]*|c[a-z]*)) (\d+)$/), key = m && (m[1] ? 'track' : 'sla');
+    if (m && (d.kind === 'router' || d.kind === 'l3switch')) {
+      if (!(d[key] || {})[m[3]]) { print(m[1] ? `% Track object ${m[3]} not found` : `% Entry ${m[3]} not configured`, 'warn'); return true; }
+      const one = { ...d, [key]: { [m[3]]: d[key][m[3]] } };
+      SHOW[m[1] ? 'show track' : m[2].startsWith('s') ? 'show ip sla statistics' : 'show ip sla configuration'](st, one).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
+      return true;
+    }
   }
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] === 'mls' && tok[2] && 'qos'.startsWith(tok[2]) && tok[3] && 'interface'.startsWith(tok[3]) && tok[4]) {
     const p = portByName(d, tok.slice(4).join(''));

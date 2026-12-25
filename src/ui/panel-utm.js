@@ -1,5 +1,6 @@
 // FortiGate 的安全設定檔：網頁過濾（FortiGuard 類別）、應用程式控管、IPS 感測器、DNS 過濾、防毒，與政策上的 SSL 檢查
 import { h, button, toast } from './dom.js';
+import { fmtIp, parseCidr } from '../engine/ip.js';
 import { sel, toggle, field, note, cardHead, badge, del, inp, isNum, grid2 } from './form.js';
 import { ANOMALIES, anomalyOf, newDosPolicy, floodSessions, fmtCount, SESSION_MAX, HALFOPEN } from '../engine/dos.js';
 import { FG_CATS, CAT_ZH, SSL_PROFILES, APP_CATS, APP_CAT_ZH, IPS_SEV, APP_IDS, FSB_MODES, FSB_TIME, EF_OPTS, EF_ACTIONS } from '../engine/utm.js';
@@ -79,6 +80,7 @@ export function utmTab(ctx, body) {
   profileCards(ctx, body, {
     key: 'av', title: '防毒', field: 'scan', used: 'av', unit: '種協定', verb: '掃描', items: [['http', 'HTTP 下載', 'config http → set av-scan block'], ['ftp', 'FTP 下載', 'config ftp → set av-scan block']],
     extra: (name, prof) => [
+      (prof.mon || []).length > 0 && note('warn', `${prof.mon.map((x) => x.toUpperCase()).join('、')} 是 av-scan monitor：掃到病毒只記錄，檔案照樣給使用者。要擋下來用 CLI 的 set av-scan block。`),
       field('FortiSandbox (fortisandbox-mode)', sel(ctx, () => prof.sandbox || '', (v) => { if (v) prof.sandbox = v; else delete prof.sandbox; }, [['', '（不送沙箱）'], ...FSB_MODES.map((m) => [m, { inline: 'inline（檔案先留住，等沙箱的結果）', 'analytics-suspicious': 'analytics-suspicious（事後分析可疑的檔案）', 'analytics-everything': 'analytics-everything（事後分析所有支援的檔案）' }[m]])], { rerender: true })),
       prof.sandbox && prof.sandbox !== 'inline' && note('muted', `事後分析：檔案照樣先給使用者，同時送去 FortiSandbox；結果大約 ${FSB_TIME / 60} 分鐘後出來，之後的下載才擋得住。`),
       prof.sandbox === 'inline' && !(ctx.dev.fsb && ctx.dev.fsb.inline) && note('warn', 'inline 模式還要在下面的「FortiSandbox」卡片打開 inline 掃描 (inline-scan)。'),
@@ -114,8 +116,8 @@ function efCards(ctx, body) {
     card.append(h('div', { class: 'line' }, h('b', { text: `清單 ${id}` }), inp(ctx, () => t.name || '', (v) => { t.name = v; }, { ph: '清單名稱', mono: false })));
     (t.entries || []).forEach((e, k) => card.append(h('div', { class: 'line' }, h('span', { class: 'mono', text: e.pattern }),
       sel(ctx, () => e.action, (v) => { e.action = v; }, Object.entries(BAL_ACT_TEXT)), del(() => { t.entries.splice(k, 1); ctx.commit(true); }, `刪除 ${e.pattern}`))));
-    const pi = h('input', { class: 'inp mono', placeholder: '寄件者，例如 *@partner.example', spellcheck: 'false' });
-    const add = () => { const v = pi.value.trim().toLowerCase(); if (!/^[^\s@]*@[^\s@]+$/.test(v)) return toast('寄件者的格式：*@網域 或 帳號@網域', 'bad'); (t.entries ||= []).push({ pattern: v, action: 'clear' }); ctx.commit(true); };
+    const pi = h('input', { class: 'inp mono', placeholder: '寄件者 *@partner.example，或寄件主機 198.51.100.25/32', spellcheck: 'false' });
+    const add = () => { const v = pi.value.trim().toLowerCase(), c = parseCidr(v); if (!c && !/^[^\s@]*@[^\s@]+$/.test(v)) return toast('格式：*@網域、帳號@網域，或寄件主機的 IP / 網段', 'bad'); (t.entries ||= []).push({ ...(c ? { ip: true, pattern: `${fmtIp(c.net)}/${c.bits}` } : { pattern: v }), action: 'clear' }); ctx.commit(true); };
     pi.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') add(); });
     card.append(h('div', { class: 'addrow' }, pi, button('加入', { ic: 'plus', small: true, onclick: add })));
   }

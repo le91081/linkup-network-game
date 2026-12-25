@@ -24,7 +24,7 @@ function pdName(state, e) {
   return m.vendor === 'Cisco' && (e.cdp || e.lldp || m.phone) ? m.title.replace(/^Cisco /, '') : 'Ieee PD';
 }
 const operOf = (e) => (!e ? 'off' : poeFeeding(e) ? 'on' : e.state === 'denied' ? 'faulty' : 'off');
-const adminOf = (pc) => (pc.poe === 'never' ? 'off' : 'auto');
+const adminOf = (pc) => (pc.poe === 'never' ? 'off' : pc.poe === 'static' ? 'static' : 'auto');
 
 /** 降級供電的說明（交換器的指令後面附的那一行） */
 function demoteNotes(state, d, rows) {
@@ -53,9 +53,10 @@ export function powerInlineLines(state, d, only) {
   o.push('Interface Admin  Oper       Power   Device              Class Max', '                           (Watts)                            ', '--------- ------ ---------- ------- ------------------- ----- ----');
   for (const { p, pc, e } of rows) {
     o.push(pad(p.label, 10) + pad(adminOf(pc), 7) + pad(operOf(e), 11) + pad(poeFeeding(e) ? w1(e.alloc) : '0.0', 8)
-      + pad(e ? pdName(state, e).slice(0, 19) : 'n/a', 20) + pad(e ? String(e.cls) : 'n/a', 6) + w1(poeMax(p)));
+      + pad(e ? pdName(state, e).slice(0, 19) : 'n/a', 20) + pad(e ? String(e.cls) : 'n/a', 6) + w1(pc.poeLim ? pc.poeLim / 1000 : poeMax(p)));
   }
-  const denied = rows.filter((r) => r.e && r.e.state === 'denied');
+  const denied = rows.filter((r) => r.e && r.e.state === 'denied' && !r.e.over), over = rows.filter((r) => r.e && r.e.over);
+  if (over.length) o.push('', `（${over.map((r) => r.p.label).join('、')} 不供電：受電設備的等級要保留的電，比 power inline 的 max 設定的還多）`);
   if (denied.length) o.push('', `（${denied.map((r) => r.p.label).join('、')} 被拒絕供電：PoE 預算 ${budget} W 已經用完）`);
   const dn = demoteNotes(state, d, rows);
   if (dn.length) o.push('', ...dn);
@@ -91,7 +92,7 @@ export function powerInlineDetail(state, d, p) {
   o.push(` IEEE Class${bt ? ' (Alt-A,B)' : ''}: ${e ? e.cls : 'n/a'}`);
   if (bt) o.push(` Physical Assigned Class (Alt-A,B): ${on ? e.cls : 'n/a'}`);
   o.push(' Discovery mechanism used/configured: Ieee and Cisco', ' Police: off', '',
-    ' Power Allocated ', ` Admin Value: ${w1(poeMax(p))}`, ` Power drawn from the source: ${on ? w1(e.alloc) : '0.0'}`, ` Power available to the device: ${on ? w1(e.alloc) : '0.0'}`,
+    ' Power Allocated ', ` Admin Value: ${w1(pc.poeLim ? pc.poeLim / 1000 : poeMax(p))}`, ` Power drawn from the source: ${on ? w1(e.alloc) : '0.0'}`, ` Power available to the device: ${on ? w1(e.alloc) : '0.0'}`,
     ...(bt ? [` Allocated Power (Alt-A,B): ${on ? w1(e.alloc) : '0.0'}`] : []), '',
     ' Actual consumption', ` Measured at the port${bt ? '(watts) (Alt-A,B)' : ''}: ${on ? w1(e.watts) : '0.0'}`, ` Maximum Power drawn by the device since powered on: ${on ? w1(e.watts) : '0.0'}`, '',
     ' Absent Counter: 0', ' Over Current Counter: 0', ' Short Current Counter: 0', ' Invalid Signature Counter: 0', ` Power Denied Counter: ${e && e.state === 'denied' ? 1 : 0}`, '',

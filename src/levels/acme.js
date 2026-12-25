@@ -35,8 +35,9 @@ export const LEVELS85 = [
           name: 'web-01', pos: [3.5, 2], ip: '192.168.50.10', gw: '192.168.50.1', dns: '8.8.8.8',
           services: [{ proto: 'tcp', port: 80, name: 'HTTP（nginx、ACME 驗證）' }, { proto: 'tcp', port: 443, name: 'HTTPS（網路商店）' }],
           init(d) {
+            // 今天早上 08:12（台灣時間）到期
             d.os = 'linux';
-            d.web = { title: '網路商店', chain: true, acme: { domain: SITE, publicIp: PUB }, cert: { cn: SITE, san: [SITE], issuer: "Let's Encrypt R11", from: SIM_EPOCH - 92 * DAY, to: SIM_EPOCH - 2 * DAY } };
+            d.web = { title: '網路商店', chain: true, acme: { domain: SITE, publicIp: PUB }, cert: { cn: SITE, san: [SITE], issuer: "Let's Encrypt R11", from: SIM_EPOCH - 48 * 60000 - 90 * DAY, to: SIM_EPOCH - 48 * 60000 } };
           },
         }),
       ], [['inet:line1', 'rt:wan'], ['rt:lan1', 'web:eth0']]);

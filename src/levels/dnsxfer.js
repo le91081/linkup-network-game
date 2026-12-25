@@ -21,13 +21,13 @@ export const LEVELS104 = [
     given: [
       ['區域', `${ZONE} · NS1 ${NS1}（總部 FortiGate 的 VIP → DMZ 的 192.168.20.53）· NS2 ${NS2}（分公司路由器的靜態 NAT → 192.168.60.53）`],
       ['官網', `新的 ${NEW}（192.168.20.80）· 舊的 ${OLD}（192.168.20.70，還開著，下個月才關）`],
-      ['NS1', `主要伺服器，SOA serial 2026112801 · allow-transfer 是分公司以前的位址 198.51.100.35（分公司上個月換了 ISP）`],
+      ['NS1', `主要伺服器，SOA serial 2025112801 · allow-transfer 是分公司以前的位址 198.51.100.35（分公司上個月換了 ISP）`],
       ['NS2', '次要伺服器 · 主要伺服器 203.0.113.53 · refresh 1 小時、retry 10 分鐘'],
       ['規定', 'allow-transfer 只能給 NS2，不可以寫 any（區域轉送會把整個區域的名稱都交出去）'],
     ],
     learn: [
       { t: '主要與次要伺服器', d: '一個網域至少要有兩台權威伺服器，最好在不同的網路。記錄只在主要伺服器 (primary) 上改；次要伺服器 (secondary) 從主要伺服器整份拿過來（區域轉送）。resolver 問的時候隨便挑一台，所以兩台的內容不一樣，就會有「一半的人看到舊的」。' },
-      { t: 'SOA 的 serial', d: 'SOA 記錄裡的 serial 是這份區域的版本號。次要伺服器每過 refresh 秒來問一次 SOA：serial 比自己的大才轉送，一樣就不動 — 改了記錄卻忘記把 serial 加一，次要伺服器永遠是舊的。常見的寫法是日期加序號 (2026112802)。retry 是失敗之後多久再試，expire 是一直失敗多久之後次要伺服器乾脆不回答。' },
+      { t: 'SOA 的 serial', d: 'SOA 記錄裡的 serial 是這份區域的版本號。次要伺服器每過 refresh 秒來問一次 SOA：serial 比自己的大才轉送，一樣就不動 — 改了記錄卻忘記把 serial 加一，次要伺服器永遠是舊的。常見的寫法是日期加序號 (2025112802)。retry 是失敗之後多久再試，expire 是一直失敗多久之後次要伺服器乾脆不回答。' },
       { t: '區域轉送 (AXFR)', d: 'SOA 的查詢走 UDP 53，區域轉送走 TCP 53：防火牆或 VIP 只開了 UDP 53，查詢會通、轉送不會通。主要伺服器上的 allow-transfer 要列出次要伺服器的位址 — 中間有 NAT 的話，是主要伺服器看到的那個位址。不要寫 any：誰都能把你整個區域的名稱拿走。' },
       { t: 'NOTIFY', d: '主要伺服器開了 notify，serial 一變就通知次要伺服器（UDP 53），次要伺服器馬上來問 SOA、做轉送，不用等 refresh。排查時：dig @NS1 與 dig @NS2 各問一次 soa 比 serial；在 NS2 上 dig axfr corp.example @203.0.113.53 看轉送會不會被拒絕；sudo rndc zonestatus 看上一次的結果，sudo rndc retransfer 立刻再拿一次。' },
     ],
@@ -56,7 +56,7 @@ export const LEVELS104 = [
         D('tower', 'ns1', {
           name: 'NS1（主要）', pos: [-10.5, 3], ip: '192.168.20.53', gw: '192.168.20.1', dns: '8.8.8.8', services: DNS,
           init(d) {
-            d.dnsZone = { origin: ZONE, serial: 2026112801, xfer: ['198.51.100.35'], records: [rec('www.' + ZONE, 'A', NEW), rec(ZONE, 'A', NEW), rec('mail.' + ZONE, 'A', '203.0.113.55'), rec(ZONE, 'MX', 'mail.' + ZONE)] };
+            d.dnsZone = { origin: ZONE, serial: 2025112801, xfer: ['198.51.100.35'], records: [rec('www.' + ZONE, 'A', NEW), rec(ZONE, 'A', NEW), rec('mail.' + ZONE, 'A', '203.0.113.55'), rec(ZONE, 'MX', 'mail.' + ZONE)] };
             d.dnsZone.records[3].pref = 10;
           },
         }),
@@ -67,7 +67,7 @@ export const LEVELS104 = [
         D('tower', 'ns2', {
           name: 'NS2（次要）', pos: [7, 0], ip: '192.168.60.53', gw: '192.168.60.1', dns: '8.8.8.8', services: DNS,
           init(d) {
-            d.dnsSecondary = { origin: ZONE, master: NS1, zone: { serial: 2026112801, at: -2000, refresh: 3600, retry: 600, expire: 1209600,
+            d.dnsSecondary = { origin: ZONE, master: NS1, zone: { serial: 2025112801, at: -2000, refresh: 3600, retry: 600, expire: 1209600,
               records: [rec('www.' + ZONE, 'A', OLD), rec(ZONE, 'A', OLD), rec('mail.' + ZONE, 'A', '203.0.113.55'), { ...rec(ZONE, 'MX', 'mail.' + ZONE), pref: 10 }] } };
           },
         }),
@@ -102,6 +102,7 @@ export const LEVELS104 = [
           z.serial = zoneSerial(t.devices.ns1) + 1;
           recompute(t);
           advance(t, 10);
+          if (!t.devices.ns2.dnsSecondary) return 'NS2 不是次要伺服器了：兩台各改各的，以後 NS1 改了記錄 NS2 不會知道';
           const has = ((t.devices.ns2.dnsSecondary.zone || {}).records || []).some((r) => r.name === 'shop.' + ZONE);
           const x = (t.dyn.dnsX || {}).ns2 || {};
           return has || `NS1 加了 shop.${ZONE}、serial 加一，10 秒後 NS2 還沒有：${!z.notify ? 'NS1 沒有開 notify，NS2 要等 refresh（一小時）才會來問' : x.err || '（NS2 沒有收到 NOTIFY）'}`;
@@ -112,19 +113,23 @@ export const LEVELS104 = [
         test(s) {
           const l = dev(s, 'ns1').dnsZone.xfer || [];
           if (l.includes('any')) return 'allow-transfer 寫了 any：任何人都能用 dig axfr 把整個區域拿走（內部主機的名稱、測試機…）';
-          return l.length ? true : 'allow-transfer 是空的：NS2 也拿不到';
+          const at = l.map((x) => String(x).trim().replace(/\/32$/, ''));
+          if (!at.length) return 'allow-transfer 是空的：NS2 也拿不到';
+          if (!at.includes(NS2)) return `allow-transfer 裡沒有 NS2 的位址 ${NS2}（NS1 看到的是分公司路由器 NAT 之後的位址）`;
+          const more = at.filter((x) => x !== NS2 && x !== '192.168.60.53');
+          return !more.length || `allow-transfer 還留著 ${more.join('、')}：那已經不是我們的位址，現在用它的人拿得走整個區域，要刪掉`;
         },
       },
     ],
     hints: [
-      `管理員的電腦：dig @${NS1} ${ZONE} soa 與 dig @${NS2} ${ZONE} soa — 兩台的 serial 一樣（2026112801），可是 dig @${NS2} www.${ZONE} 回答的是 ${OLD}：NS1 改了記錄，serial 沒有加。`,
+      `管理員的電腦：dig @${NS1} ${ZONE} soa 與 dig @${NS2} ${ZONE} soa — 兩台的 serial 一樣（2025112801），可是 dig @${NS2} www.${ZONE} 回答的是 ${OLD}：NS1 改了記錄，serial 沒有加。`,
       'NS1 的「DNS」分頁：serial 按 +1。NS2 的終端機：sudo rndc retransfer corp.example → AXFR 失敗（TCP 53）：總部 FortiGate 的 VIP 只轉了 UDP 53，再加一條 TCP 53 的 VIP（外部 203.0.113.53 → 192.168.20.53）。',
       `再拿一次 → 被拒絕：NS1 看到的來源是 ${NS2}（分公司路由器的靜態 NAT），allow-transfer 還是以前的 198.51.100.35。改成 ${NS2}，再 sudo rndc retransfer corp.example。`,
       'NS1 的「DNS」分頁打開 notify：以後 serial 一變，NS2 幾秒內就來拿。',
     ],
     solve(s) {
       const z = dev(s, 'ns1').dnsZone;
-      z.serial = 2026120201; z.xfer = [NS2]; z.notify = true;
+      z.serial = 2026010501; z.xfer = [NS2]; z.notify = true;
       dev(s, 'fg').portForwards.push({ name: 'NS1-AXFR', proto: 'tcp', port: 53, toIp: '192.168.20.53', toPort: 53, extIp: NS1 });
       recompute(s);
       dnsXferTick(s, { force: 'ns2', axfr: true });

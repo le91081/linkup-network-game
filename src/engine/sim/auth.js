@@ -2,7 +2,7 @@
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { fmtIp, parseIp } from '../ip.js';
 import { apsOf, rfAt, ssidsOf } from './wifi.js';
-import { isVlanSw } from './core.js';
+import { arpTrusted, daiOn, dhcpSnoopOn, isVlanSw, portVlan } from './core.js';
 import { transact } from './transact.js';
 import { deviceTime } from '../ops.js';
 import { CORP_CA, fmtDate } from '../web.js';
@@ -75,13 +75,21 @@ export function computeAuth(state) {
 
 /** DAI：交換器在不信任的埠上，只接受和 DHCP Snooping 綁定表相符的 ARP */
 export function daiBlock(state, path, srcIf, dstIf) {
-  const on = (d) => isVlanSw(d) && d.sw.dai && d.sw.dai.on;
-  const bound = (i) => i.rt.src === 'dhcp';
+  // 綁定表是 DHCP Snooping 記下來的：這個 VLAN 沒有開 Snooping，表就是空的
+  const bad = (d, pid, tag, i) => {
+    const pc = isVlanSw(d) && d.sw.ports[pid];
+    if (!pc || arpTrusted(pc)) return null;
+    const v = portVlan(d, pid, tag);
+    if (!daiOn(d, v)) return null;
+    if (!dhcpSnoopOn(d, v)) return `${pid} 不是信任埠，而綁定表是空的（VLAN ${v} 沒有啟用 DHCP Snooping）`;
+    return i.rt.src === 'dhcp' ? null : `${pid} 不是信任埠，而且`;
+  };
   for (const h of path) {
     if (h.wifi) continue;
     const a = state.devices[h.to], b = state.devices[h.from];
-    if (on(a) && !a.sw.ports[h.toPort].trust && !bound(srcIf)) return `ARP 被 ${a.name} 的 Dynamic ARP Inspection 丟棄：${h.toPort} 不是信任埠，而且來源沒有 DHCP 綁定紀錄`;
-    if (on(b) && !b.sw.ports[h.fromPort].trust && !bound(dstIf)) return `${state.devices[path[path.length - 1].to].name} 的 ARP 回應被 ${b.name} 的 Dynamic ARP Inspection 丟棄：${h.fromPort} 不是信任埠，而且它沒有 DHCP 綁定紀錄`;
+    const x = bad(a, h.toPort, h.tag, srcIf), y = bad(b, h.fromPort, h.tag, dstIf);
+    if (x) return `ARP 被 ${a.name} 的 Dynamic ARP Inspection 丟棄：${x}${x.endsWith('而且') ? '來源沒有 DHCP 綁定紀錄' : ''}`;
+    if (y) return `${state.devices[path[path.length - 1].to].name} 的 ARP 回應被 ${b.name} 的 Dynamic ARP Inspection 丟棄：${y}${y.endsWith('而且') ? '它沒有 DHCP 綁定紀錄' : ''}`;
   }
   return null;
 }

@@ -2,12 +2,12 @@
 // （不能用全網狀、流量要走指定的出口、任何一台壞掉都不能斷…），用 check 目標驗證。
 // 設備的設定全部用 CLI 打進去（typeIn），和玩家在 CLI 分頁看到的 running-config 一致。
 import { makeDevice as D, makeState, setLine, cloneState } from '../engine/model.js';
-import { parseIp, netOf } from '../engine/ip.js';
+import { parseIp, fmtIp, netOf } from '../engine/ip.js';
 import { iosSession } from '../engine/ios.js';
 import { recompute, settle, transact } from '../engine/sim.js';
 import { dev, WEB } from './util.js';
 import { setCapture, captureOf, rspanReach } from '../engine/wire.js';
-import { coppRoutingWhy } from '../engine/copp.js';
+import { coppRoutingWhy, coppFlood, CP_CAPACITY } from '../engine/copp.js';
 
 export const CHAPTERS13 = [
   { id: 19, title: '進階實作', desc: 'CCNP 等級：路由反射器、BGP 的流量工程、EIGRP 與 OSPF 的進階設計、MPLS 的共用服務、園區核心的對齊。除了會通，還要符合設計上的要求。' },
@@ -140,7 +140,7 @@ export const LEVELS96 = [
     ],
     hints: [
       'Dist-1：show ip bgp summary，鄰居 10.255.0.11 是 Established，可是 PfxRcd 是 0。Core-1：show ip bgp 有 ISP 的路，show running-config | section bgp 裡四個 neighbor 都沒有 route-reflector-client — 從 non-client 學到的路不會反射給 non-client。router bgp 65010 → neighbor 10.255.0.1 route-reflector-client（.2、.21、.22 也要）。',
-      'PC-2 往 ISP-B 還是繞路：Dist-2 的 show ip bgp 198.51.100.0，從 Edge-B 來的那一條下一站是 198.51.100.1（ISP 那一端），不在路由表裡，不能用。Edge-B：neighbor 10.255.0.11 next-hop-self。在反射器上設沒有用，反射不會改下一站。',
+      'PC-2 往 ISP-B 還是繞路：Core-1 的 show ip bgp 198.51.100.0，從 Edge-B 來的那一條下一站是 198.51.100.1（ISP 那一端），不在路由表裡，不能用；反射器只反射最佳路徑，所以 Dist-2 只看得到經過 Edge-A 的那一條。Edge-B：neighbor 10.255.0.11 next-hop-self。在反射器上設沒有用，反射不會改下一站。',
       'Core-2：router bgp 65010，四台各 neighbor <Loopback> remote-as 65010、update-source Loopback0、route-reflector-client，再加上往 Core-1（10.255.0.11）的一般 iBGP；Core-1 也要補上往 10.255.0.12 的鄰居。',
       '四台 client 各加一組往 10.255.0.12 的鄰居（remote-as 65010、update-source Loopback0），兩台邊界對 Core-2 一樣要 next-hop-self。完成後 show ip bgp 每個網段會有兩條路（兩台反射器各一份）。',
     ],
@@ -155,7 +155,7 @@ export const LEVELS96 = [
   },
   {
     id: 'l181', chapter: 19, title: '備援線路比主線還忙', subtitle: 'BGP 流量工程：local-preference 管出去、MED 與 community 管進來', tags: ['BGP', 'local-preference', 'MED', 'community', 'no-export', 'send-community'],
-    brief: '公司（AS 65020）向同一家 ISP（AS 64500）租了兩條線：R1 的 1 Gbps 是主線，R2 的 100 Mbps 只是備援。上個月有人「整理」過兩台的 route-map，從那之後下載只剩一百出頭 Mbps，而且資安發現實驗室的網段出現在網際網路的路由表上。請讓進出的流量都走主線（主線斷了才走備援），實驗室的網段只讓 ISP 自己的網路看到。ISP 的三台路由器你不能改。',
+    brief: '公司（AS 65020）向同一家 ISP（AS 64500）租了兩條線：R1 的 1 Gbps 是主線，R2 的 100 Mbps 只是備援。上個月有人「整理」過兩台的 route-map，從那之後下載只剩九十幾 Mbps，而且資安發現實驗室的網段出現在網際網路的路由表上。請讓進出的流量都走主線（主線斷了才走備援），實驗室的網段只讓 ISP 自己的網路看到。ISP 的三台路由器你不能改。',
     given: [
       ['AS 65020', 'R1 Lo0 10.255.0.1（主線，往 PE1 203.0.113.1）· R2 Lo0 10.255.0.2（備援 100 Mbps，往 PE2 203.0.113.5）· Core Lo0 10.255.0.3 · 三台之間是 iBGP 全網狀'],
       ['網段', '辦公室 192.0.2.0/25（PC .50）· 實驗室 192.0.2.128/25（Core 的 Loopback1 .129）'],
@@ -227,13 +227,16 @@ export const LEVELS96 = [
     objectives: [
       { type: 'speed', from: 'pc', ip: '93.184.216.34', min: 300, bulk: 'down', label: '辦公室 PC 從網際網路下載跑得到 300 Mbps 以上（去回都走 1G 的主線）' },
       {
-        type: 'check', label: '從 ISP 進來的流量走主線（PE1 → R1），不走 100 Mbps 的備援',
+        type: 'check', label: '從 ISP 進來的流量走主線（PE1 → R1），不走 100 Mbps 的備援（辦公室與實驗室都是）',
         test(s) {
           const c = cloneState(s); recompute(c);
-          const r = transact(c, 'cdn', { proto: 'icmp', dst: parseIp('192.0.2.50') });
-          if (!r.ok) return `ISP 的 CDN ping 不到辦公室 PC：${r.reason}`;
-          const via = r.hops.filter((h) => !h.reply && !h.wave && h.proto !== 'arp').map((h) => h.to);
-          return via.includes('r2') ? `進來的封包走的是 ${via.map((x) => c.devices[x].name).join(' → ')}：ISP 覺得 R2 那一條比較好（在 ISP-P 上看不到，從自己送出去的 MED 或 community 找原因）` : true;
+          for (const [ip, who] of [['192.0.2.50', '辦公室 PC'], ['192.0.2.129', '實驗室']]) {
+            const r = transact(c, 'cdn', { proto: 'icmp', dst: parseIp(ip) });
+            if (!r.ok) return `ISP 的 CDN ping 不到${who}（${ip}）：${r.reason}`;
+            const via = r.hops.filter((h) => !h.reply && !h.wave && h.proto !== 'arp').map((h) => h.to);
+            if (via.includes('r2')) return `進來往${who}的封包走的是 ${via.map((x) => c.devices[x].name).join(' → ')}：ISP 覺得 R2 那一條比較好（在 ISP-P 上看不到，從自己送出去的 MED 或 community 找原因）`;
+          }
+          return true;
         },
       },
       {
@@ -245,13 +248,18 @@ export const LEVELS96 = [
           if (!has('ispp', '192.0.2.128/25')) return 'ISP 自己也沒有 192.0.2.128/25 了：它還是要送給 ISP，只是不讓 ISP 再往外送';
           const c = cloneState(s); recompute(c);
           const r = transact(c, 'cdn', { proto: 'icmp', dst: parseIp('192.0.2.129') });
-          return r.ok || `ISP 的 CDN 連不到實驗室（192.0.2.129）：${r.reason}`;
+          if (!r.ok) return `ISP 的 CDN 連不到實驗室（192.0.2.129）：${r.reason}`;
+          // 平常 ISP 選的是 R1 那一條；主線斷掉的時候換成 R2 送的，R2 也要帶著 no-export
+          const main = c.cables.find((x) => [x.a, x.b].some((e) => e.dev === 'r1' && e.port === 'Gi0/0/0'));
+          if (!main) return true;
+          c.cut = { ...(c.cut || {}), [main.id]: true }; settle(c);
+          return !((((c.devices.net.rt || {}).bgp || {}).table || []).some((x) => x.net === net('192.0.2.128/25').net && x.bits === 25)) || '平常沒有問題，可是主線一斷，網際網路（AS 64999）就看得到 192.0.2.128/25：那時候 ISP 用的是 R2 送的路由，R2 對 ISP 的鄰居也要 send-community';
         },
       },
       { type: 'failover', label: '主線斷了，辦公室照樣連得到網際網路（自動改走備援）', cut: [['r1', 'Gi0/0/0']], test: { type: 'tcp', from: 'pc', ip: '93.184.216.34', port: 443 } },
     ],
     hints: [
-      '先看出去的方向。Core：show ip bgp 93.184.216.0，兩條路裡被選中的那一條下一站是 10.255.0.2（R2），LocPrf 200。R2 的 show running-config | section route-map：FROM-ISP 把收進來的路由設成 local-preference 200 — 這段應該在 R1。R2：router bgp 65020 → no neighbor 203.0.113.5 route-map FROM-ISP in；R1：建一樣的 route-map，neighbor 203.0.113.1 route-map FROM-ISP in。',
+      '先看出去的方向。Core：show ip bgp 93.184.216.0 只有一條路，下一站是 10.255.0.2（R2），LocPrf 200（R1 自己也選了 R2 這一條，所以沒有把從 PE1 學到的送進來）。R2 的 show running-config | section route-map：FROM-ISP 把收進來的路由設成 local-preference 200 — 這段應該在 R1。R2：router bgp 65020 → no neighbor 203.0.113.5 route-map FROM-ISP in；R1：建一樣的 route-map，neighbor 203.0.113.1 route-map FROM-ISP in。',
       '再看進來的方向。R1 的 route-map TO-ISP 是 set metric 100，R2 是 set metric 10：MED 越小越好，ISP 當然選 R2。把兩台對調（R1 兩個序號都改成 set metric 10，R2 改成 100）。',
       '實驗室的網段：route-map TO-ISP permit 5 已經 set community no-export，可是 R1、R2 的 show running-config | section bgp 裡，往 ISP 的鄰居沒有 send-community，標籤根本沒有送出去。兩台都加 neighbor <ISP 的位址> send-community。',
       '另一種做法：備援那一台送出去的路由加上 ISP 的 community 64500:80（set community 64500:80，實驗室那一條要寫成 set community 64500:80 no-export），ISP 就會把它的 local-preference 降成 80。兩種都可以，重點是 ISP 要「看得到」你的意思。',
@@ -421,6 +429,8 @@ export const LEVELS96 = [
       },
       { type: 'failover', label: 'DSW-1 的上行斷了，PC-10 照樣連得到 ERP（閘道讓給 DSW-2）', cut: [['dsw1', 'Gi1/0/24']], test: { type: 'tcp', from: 'pc10', to: 'erp', port: 443 } },
       { type: 'failover', label: 'DSW-2 的上行斷了，PC-20 照樣連得到 ERP（閘道讓給 DSW-1）', cut: [['dsw2', 'Gi1/0/24']], test: { type: 'tcp', from: 'pc20', to: 'erp', port: 443 } },
+      { type: 'failover', label: 'DSW-1 整台故障，PC-10 照樣連得到 ERP（DSW-2 接手閘道）', down: ['dsw1'], test: { type: 'tcp', from: 'pc10', to: 'erp', port: 443 } },
+      { type: 'failover', label: 'DSW-2 整台故障，PC-20 照樣連得到 ERP（DSW-1 接手閘道）', down: ['dsw2'], test: { type: 'tcp', from: 'pc20', to: 'erp', port: 443 } },
     ],
     hints: [
       'ASW-1：show spanning-tree vlan 10，Root ID 是 DSW-2、往 DSW-1 的 Gi0/9 被擋（Altn BLK）。DSW-1 卻是 VLAN 10 的 HSRP Active（show standby brief），所以訊框要先到 DSW-2 再過核心之間的線。DSW-1：spanning-tree vlan 10 priority 4096；DSW-2：spanning-tree vlan 10 priority 28672（當備援）。VLAN 20 的根橋留在 DSW-2。',
@@ -501,12 +511,18 @@ export const LEVELS96 = [
         },
       },
       {
-        type: 'check', label: '兩條專線都有流量：兩個方向的路由都有兩個下一站（A 線與 B 線）',
+        type: 'check', label: '兩條專線都有流量，比例約 2：1：兩個方向的路由都有兩個下一站（A 線與 B 線）',
         test(s) {
           const hops = (id, net, bits) => new Set((dev(s, id).rt.routes || []).filter((x) => !x.bad && x.net === parseIp(net) && x.bits === bits && x.iface).map((x) => x.iface.id));
           const a = hops('br', '10.1.0.0', 24), b = hops('hq', '10.2.0.0', 22);
           if (a.size < 2) return `BR-RT 往 ERP 的網段（10.1.0.0/24）只走 ${[...a].join('、') || '？'}：B 線的 metric 大約是 A 線的兩倍，要 variance 2 才會一起用`;
           if (b.size < 2) return `HQ-RT 往分公司（10.2.0.0/22）只走 ${[...b].join('、') || '？'}：HQ-RT 也要設 variance（兩個方向各自決定）`;
+          // 依頻寬的比例：A 線（Gi0/0/0）的 traffic share count 要是 B 線（Gi0/0/1）的兩倍左右
+          for (const [id, ip, bits] of [['br', '10.1.0.0', 24], ['hq', '10.2.0.0', 22]]) {
+            const sh = (p) => ((dev(s, id).rt.routes || []).find((x) => !x.bad && x.net === parseIp(ip) && x.bits === bits && x.iface && x.iface.id === p) || {}).share || 1;
+            const q = sh('Gi0/0/0') / sh('Gi0/0/1');
+            if (q < 1.5 || q > 3) return `${dev(s, id).name} 往 ${ip}/${bits} 的 traffic share count 是 ${sh('Gi0/0/0')}：${sh('Gi0/0/1')}（A 線：B 線），不是大約 2：1：B 線的 bandwidth 要照實際的 50 Mbps 寫（bandwidth 50000），用 variance 讓兩條一起用`;
+          }
           return true;
         },
       },
@@ -583,6 +599,9 @@ export const LEVELS96 = [
             const d = dev(s, id), all = (d.rt.routes || []).filter((x) => !x.bad && x.net === parseIp('192.168.50.0') && x.bits === 24);
             if (!all.length) return `${d.name} 的路由表裡沒有 192.168.50.0/24`;
             const best = all.reduce((a, b) => (b.ad < a.ad ? b : a));
+            // 直接交給 FAB-Core 就對了（不管是 EIGRP、還是自己寫的靜態路由）
+            if (best.via != null && dev(s, 'r3').ifaces.some((i) => i.rt && i.rt.ip === best.via)) continue;
+            if (best.type !== 'O') return `${d.name} 往 192.168.50.0/24 的下一站${best.via != null ? '是 ' + fmtIp(best.via) + '，' : ''}不是 FAB-Core`;
             if (best.type !== 'E') return `${d.name} 往 192.168.50.0/24 用的是 OSPF 的外部路由（管理距離 ${best.ad}，從另一台邊界路由器倒進 OSPF 的那一份），EIGRP 的外部路由（${(all.find((x) => x.type === 'E') || { ad: 170 }).ad}）輸了：封包被送回資料中心`;
           }
           return true;
@@ -686,11 +705,13 @@ export const LEVELS96 = [
         },
       },
       {
-        type: 'check', label: '其他人的流量不會送到感測器：一般 PC 連檔案伺服器的封包不在鏡像裡',
+        type: 'check', label: '只鏡像財務伺服器那一個埠：一般 PC 連檔案伺服器、財務 PC 連別台主機的封包都不會送到感測器',
         test(s) {
           const f = spanSeen(s, 'ndr', [['gen', '10.10.20.10', 443]]);
           const a = parseIp('10.10.20.50'), b = parseIp('10.10.20.10');
           if (f.some((x) => (x.src === a && x.dst === b) || (x.src === b && x.dst === a))) return '一般 PC 連檔案伺服器的封包也被送到感測器：來源不要用整個上行埠，只鏡像財務伺服器那一個埠';
+          const more = Object.values(dev(s, 'fin').sw.span || {}).flatMap((x) => Object.keys(x.src || {})).find((p) => p !== 'Gi0/5');
+          if (more) return `SW-FIN 的鏡像來源還有 ${more}：那個埠上的流量（財務 PC 上網、連其他主機）也全部送到感測器，來源只要 Gi0/5`;
           return true;
         },
       },
@@ -757,6 +778,9 @@ export const LEVELS96 = [
           const d = dev(s, 'core'), cp = (s.rt.copp || {}).core;
           if (!d.copp) return cp ? 'control-plane 底下沒有 service-policy：只靠介面的 ACL 擋，攻擊換一個方向進來就沒用了' : 'control-plane 底下沒有 service-policy（資安規範要求一定要有 CoPP，就算洪水已經被別的方法擋掉）';
           if (!(d.policyMaps || {})[d.copp]) return `policy-map ${d.copp} 還沒有建立`;
+          // 介面的 ACL 先擋掉洪水的時候也要看：CoPP 自己壓不壓得住
+          const f = coppFlood(s, d).find((x) => x.passed > CP_CAPACITY);
+          if (f && !(cp && cp.hog)) return `policy-map ${d.copp} 沒有限制住 ICMP 洪水：它會落在 ${f.cls}，那裡沒有 police（也沒有 drop）。現在是別的方法先擋掉了，攻擊換一個方向進來就沒用了`;
           if (cp && cp.hog) return `Core-RT 的 CPU 還是忙不過來（${cp.cpu}%）：每秒還有 ${Math.round(cp.passed)} 個封包通過 CoPP 交給 CPU。洪水分到的那個 class 限速要更緊（幾十到幾百 pps）`;
           return true;
         },
@@ -838,17 +862,20 @@ export const LEVELS96 = [
       {
         type: 'check', label: '主線恢復之後，4G 的介面自動關回去，而且兩次切換都有留下紀錄',
         test(s) {
-          const c = cloneState(s);
+          const c = cloneState(s), em = (x) => ((x.dyn.log || {}).rt || []).filter((y) => /HA_EM-6-LOG/.test(y.line)).length;
           settle(c);
+          const before = em(c);
           c.devices.isp.inet = { ...c.devices.isp.inet, fault: true };
           settle(c);
+          const mid = em(c);
           const g = () => c.devices.rt.ifaces.find((x) => x.id === 'Gi0/0/1');
           if (g().shut) return '模擬主線故障：track 1 變成 Down 之後，Gi0/0/1 沒有被打開（show event manager history events 看 applet 有沒有被觸發、第一步是不是 enable）';
           c.devices.isp.inet = { ...c.devices.isp.inet, fault: false };
           settle(c);
           if (!g().shut) return '模擬主線恢復：track 1 回到 Up 之後，Gi0/0/1 還開著。「好了就關掉」要另外寫一個 applet（event track 1 state up）';
-          const logs = ((c.dyn.log || {}).rt || []).filter((x) => /HA_EM-6-LOG/.test(x.line));
-          if (logs.length < 2) return `切換的時候沒有留下紀錄（只看到 ${logs.length} 筆 %HA_EM-6-LOG）：兩個 applet 都要有 action … syslog msg "…"`;
+          // 開的那一次、關的那一次各要有一筆：看兩個時間點之間多了幾筆，而不是總數
+          const back = em(c) - mid;
+          if (!(mid > before) || !(back > 0)) return `切換的時候沒有留下紀錄（${mid > before ? '恢復的那一次' : back > 0 ? '主線故障的那一次' : '兩次都'}沒有 %HA_EM-6-LOG）：兩個 applet 都要有 action … syslog msg "…"`;
           return true;
         },
       },

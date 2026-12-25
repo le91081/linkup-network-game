@@ -26,7 +26,7 @@ export const LEVELS115 = [
       ['陣列', 'NetApp AFF A400：控制器 A、B 各有一個埠在 Fabric A（0g、1g → MDS-A fc1/2、fc1/3）、一個在 Fabric B（0h、1h → MDS-B fc1/2、fc1/3）· LUN 0「ORADATA」1 TB，igroup 已經有 DB-01 的兩張 HBA'],
       ['Fabric A', 'MDS-A（MDS 9148T），VSAN 10 · zone DB01_A、zoneset ZS_FABRIC_A 都建好了'],
       ['Fabric B', 'MDS-B（MDS 9148T，核心）VSAN 20 · MDS-B-ToR（MDS 9132T，NPV 模式），fc1/31 是 NP 上行 → MDS-B fc1/31 · zone DB01_B 已經在生效中的 zoneset 裡'],
-      ['規範', '不能用 zone default-zone permit（每台主機都看得到每個目標埠）'],
+      ['規範', '不能用 zone default-zone permit（每台主機都看得到每個目標埠）· MDS-A 生效中的 OLD_BACKUP 是備份主機在用的，要留著'],
     ],
     learn: [
       { t: 'FC 怎麼連起來', d: '主機的 HBA 與陣列的目標埠插上交換器就會登入（FLOGI），拿到一個 FCID，記在 show flogi database。同一個 VSAN、用 ISL 連在一起的交換器組成一個 fabric，共用一份名單（FCNS，show fcns database）。實務上一定是兩個完全分開的 fabric（A、B），每台主機與陣列兩邊各接一條：任何一個 fabric 整個壞掉都還有路。' },
@@ -69,8 +69,11 @@ export const LEVELS115 = [
       },
       { type: 'check', label: 'DB-01 的 multipath -ll 看到 ORADATA，兩個 fabric 都有路徑', test(s) { const a = viaHba(s, 'hba0').length, b = viaHba(s, 'hba1').length; return (a > 0 && b > 0) || `Fabric A ${a} 條、Fabric B ${b} 條路徑`; } },
       {
-        type: 'check', label: '沒有用 default-zone permit（兩個 fabric 都維持 deny）',
-        test(s) { for (const id of ['ma', 'mb']) for (const [v, z] of Object.entries(dev(s, id).fc.zoning || {})) if (z.permit) return `${dev(s, id).name} 的 VSAN ${v} 開了 zone default-zone permit：每台主機都看得到每個目標埠，改用 zone`; return true; },
+        type: 'check', label: '沒有用 default-zone permit（兩個 fabric 都維持 deny），原本生效的 OLD_BACKUP zone 也還在',
+        test(s) {
+          const az = ((dev(s, 'ma').fc.zoning || {})[10] || {}).active;
+          if (!az || !az.zones.OLD_BACKUP) return 'MDS-A 生效中的 zoneset 裡沒有 OLD_BACKUP 了：備份主機看不到儲存。新的 zoneset 會整個取代原本的，原本的 zone 都要留著';
+          for (const id of ['ma', 'mb']) for (const [v, z] of Object.entries(dev(s, id).fc.zoning || {})) if (z.permit) return `${dev(s, id).name} 的 VSAN ${v} 開了 zone default-zone permit：每台主機都看得到每個目標埠，改用 zone`; return true; },
       },
       { type: 'check', label: '演練：MDS-A 整台維護，DB-01 照樣看得到 ORADATA（走 Fabric B）', test(s) { const s2 = cloneState(s); s2.down = { ...(s2.down || {}), ma: true }; recompute(s2); return pathsOf(s2).length > 0 || 'MDS-A 一停，DB-01 就沒有任何路徑了'; } },
       { type: 'check', label: '演練：Fabric B 的上行斷了，DB-01 照樣看得到 ORADATA（走 Fabric A）', test(s) { return after(s, [['mbe', 'fc1/31']]).length > 0 || 'Fabric B 的上行一斷，DB-01 就沒有任何路徑了'; } },
@@ -78,7 +81,7 @@ export const LEVELS115 = [
     hints: [
       'DB-01 的終端機：multipath -ll 什麼都沒有，下面寫著兩張 HBA 各自的原因。MDS-A：show zone vsan 10 有 DB01_A，可是 show zoneset active vsan 10 裡沒有 —— zoneset 改了沒有重新 activate。',
       'MDS-A：configure terminal → zoneset activate name ZS_FABRIC_A vsan 10。',
-      'MDS-B-ToR：show npv status，Server Interfaces 是 Waiting for FDISC response；MDS-B：show flogi database 只有 ToR 的 NP 埠。MDS-B 少了 feature npiv（一個 F 埠收好幾筆登入）：configure terminal → feature npiv。',
+      'MDS-B-ToR：show npv status，Server Interfaces 是 Waiting for FDISC response；MDS-B：show flogi database 的 fc1/31 只有 ToR 自己的那一筆登入，沒有 DB-01。MDS-B 少了 feature npiv（一個 F 埠收好幾筆登入）：configure terminal → feature npiv。',
     ],
     solve(s) {
       typeMds(s, 'ma', ['zoneset activate name ZS_FABRIC_A vsan 10']);

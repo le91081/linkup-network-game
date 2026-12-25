@@ -26,10 +26,10 @@ test('11-18：NS2 還在回舊的位址；serial +1、allow-transfer、notify（
   await boot(page);
   await open(page, 'l211');
   await expect(page.locator('#topbar')).toContainText('11-18');
-  expect(await runAll(page)).toEqual([true, false, false, true]);
+  expect(await runAll(page)).toEqual([true, false, false, false]); // allow-transfer 只有分公司以前的位址
   await pick(page, 'adm', '終端機');
   await typeCmd(page, 'dig @198.51.100.53 corp.example soa', 'dig @198.51.100.53 www.corp.example');
-  await expect(out(page)).toContainText('2026112801 3600 600 1209600 300');
+  await expect(out(page)).toContainText('2025112801 3600 600 1209600 300');
   await expect(out(page)).toContainText('www.corp.example.\t300\tIN\tA\t203.0.113.51');
   // NS1 的 DNS 分頁：serial +1、allow-transfer、notify
   await pick(page, 'ns1', 'DNS');
@@ -39,7 +39,7 @@ test('11-18：NS2 還在回舊的位址；serial +1、allow-transfer、notify（
   await xfer.fill('198.51.100.53');
   await xfer.press('Enter');
   await soa.getByText('改了 serial 就送 NOTIFY').click();
-  expect(await page.evaluate(() => { const z = window.linkup.state.devices.ns1.dnsZone; return [z.serial, z.xfer, z.notify]; })).toEqual([2026112802, ['198.51.100.53'], true]);
+  expect(await page.evaluate(() => { const z = window.linkup.state.devices.ns1.dnsZone; return [z.serial, z.xfer, z.notify]; })).toEqual([2025112802, ['198.51.100.53'], true]);
   expect(await scan(page, '#panel', 'NS1 的 DNS 分頁（SOA 與區域轉送、DNSSEC）')).toEqual([]);
   // NS2：轉送還是失敗（TCP 53 沒有轉）
   await pick(page, 'ns2', '終端機');
@@ -49,7 +49,7 @@ test('11-18：NS2 還在回舊的位址；serial +1、allow-transfer、notify（
   await page.evaluate(() => { const app = window.linkup; app.state.devices.fg.portForwards.push({ name: 'NS1-AXFR', proto: 'tcp', port: 53, toIp: '192.168.20.53', toPort: 53, extIp: '203.0.113.53' }); app.settleNow(); });
   await typeCmd(page, 'sudo rndc retransfer corp.example', 'sudo rndc zonestatus corp.example');
   await expect(out(page)).toContainText('Transfer status: success');
-  await expect(out(page)).toContainText('serial: 2026112802');
+  await expect(out(page)).toContainText('serial: 2025112802');
   await pick(page, 'ns2', 'DNS');
   await expect(panel(page)).toContainText('次要伺服器 · corp.example');
   await expect(panel(page)).toContainText('轉送來的記錄');

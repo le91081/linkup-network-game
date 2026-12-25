@@ -321,7 +321,7 @@ export function v6Facts(i, pref, valid) {
   const routers = (v.routers && v.routers.length ? v.routers.map((r) => r.ll) : [fmtIp6(v.gw)]).filter(Boolean);
   const slaac = v.addrs.filter((a) => a.src === 'slaac').map((a) => `${fmtIp6(a.ip)}/${a.bits}`);
   const pfx = new Set(v.addrs.filter((a) => a.src === 'slaac').map((a) => `${fmtIp6(net6(a.ip, 64))}/64`));
-  if (v.ra.prefix != null && v.ra.bits) pfx.add(`${fmtIp6(net6(v.ra.prefix, v.ra.bits))}/${v.ra.bits}`);
+  if (v.ra.prefix != null && v.ra.bits && !v.ra.noPfx) pfx.add(`${fmtIp6(net6(v.ra.prefix, v.ra.bits))}/${v.ra.bits}`);
   let dhcp = null;
   if (v.ra.M || v.ra.O) {
     const by = v.dhcp && (v.dhcp.relay || v.dhcp.server), r = (v.routers || []).find((x) => x.dev === by);

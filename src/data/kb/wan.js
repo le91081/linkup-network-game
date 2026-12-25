@@ -61,7 +61,7 @@ export const WAN = [
       'TLOC（transport locator）= system-ip + color + encapsulation，是一台 Edge 在一種線路上的端點。Edge 之間每一對 TLOC 用 BFD 檢查、建 IPsec 通道；color 加上 restrict 就只和同色的 TLOC 建通道（例如 MPLS 只和 MPLS）。OMP 把服務 VPN 的網段送到 Controller，再發給其他 Edge：路由表裡是 code m，下一站是對面的 system-ip。',
     ],
     fig: { type: 'table', head: ['VPN', '用途', 'IOS XE 的寫法'], rows: [['VPN 0', '傳輸：網際網路、MPLS 的 WAN 介面（TLOC 在這裡）', '全域的路由表'], ['VPN 512', '帶外管理', 'vrf Mgmt-intf'], ['VPN 1 – 511…', '服務：分公司的 LAN、伺服器', 'vrf definition 10 + vrf forwarding 10']] },
-    pit: ['organization-name 大小寫不同：Validator 拒絕（CTORGNMMIS）。', '序號沒有上傳到 Manager，或還是 staging：Validator 拒絕（CRTREJSER）。', 'LAN 介面留在 VPN 0：OMP 不會發布，別的據點學不到。', 'color restrict 的兩端顏色不同：那一對 TLOC 不會建通道。', 'system-ip 重複：控制連線一直斷。'],
+    pit: ['organization-name 大小寫不同：Validator 拒絕（CTORGNMMIS）。', '序號沒有上傳到 Manager，或是 invalid：Validator 拒絕（CRTREJSER）。staging 則是控制連線建得起來，但沒有 BFD、學不到路由。', 'LAN 介面留在 VPN 0：OMP 不會發布，別的據點學不到。', 'color restrict 的兩端顏色不同：那一對 TLOC 不會建通道。', 'system-ip 重複：控制連線一直斷。'],
     cmd: [{ v: 'IOS XE（controller mode）', c: ['system', ' system-ip 10.255.255.13', ' site-id 13', ' organization-name LinkUp-Lab', ' vbond 100.64.10.10', 'sdwan', ' interface GigabitEthernet0/0/0', '  tunnel-interface', '   encapsulation ipsec', '   color biz-internet', '', 'show sdwan control connections', 'show sdwan control connection-history', 'show sdwan control local-properties', 'show sdwan bfd sessions', 'show sdwan omp routes', 'show ip route vrf 10'] }],
     see: ['sdwan', 'ipsec', 'vrf', 'mpls'],
   },

@@ -738,7 +738,15 @@ export function runPlaybook(state, fromId, opts) {
   // 變更的流程（關卡可以檢查「有沒有先試再做」）：跑過 --check 沒有、第一次真的改到設備時是對幾台下手
   const A = state.dyn.ansible;
   if (opts.check) A.checked = true;
-  else if (!A.firstApply && Object.values(recap).some((r) => r.changed)) A.firstApply = { t: state.clock, file, hosts: Object.keys(recap).length, checked: !!A.checked };
+  else if (Object.values(recap).some((r) => r.changed)) {
+    const hosts = Object.keys(recap);
+    if (!A.firstApply) A.firstApply = { t: state.clock, file, hosts: hosts.length, checked: !!A.checked, first: hosts[0] };
+    else if (!A.firstWide && file === A.firstApply.file && hosts.length > A.firstApply.hosts) {
+      // 放大到多台之前，第一台最後一次套用之後有沒有用另一份 playbook 驗證通過
+      const h = A.firstApply.first, past = runs.slice(0, -1).filter((r) => !r.check && r.recap[h]), last = past.map((r) => r.file === file && r.recap[h].changed > 0).lastIndexOf(true);
+      A.firstWide = { t: state.clock, hosts: hosts.length, validated: past.slice(last + 1).some((r) => r.file !== file && !r.recap[h].failed && !r.recap[h].unreachable) };
+    }
+  }
   recompute(state);
   return { lines: out, recap, secs: Math.round(secs), rc, traces, waited };
 }

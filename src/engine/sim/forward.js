@@ -4,7 +4,7 @@ import { isEdge, tlocsOf } from '../csdwan.js';
 import { rlocOf, sdaArpProxy, sdaArpWhy, sdaSgt, nmrPrefix } from '../sda.js';
 import { aciArpProxy, aciArpWhy, aciZoning, aciDenyLog, fabricPath, epgOfIf } from '../aci.js';
 import { BCAST, countGiant, debugOf, flowTraceStart, onHop, thFlags } from '../wire.js';
-import { sdwanPick, zoneHas, isMember, ZONE } from '../sdwan.js';
+import { sdwanPick, polOn, isMember, ZONE } from '../sdwan.js';
 import { CATALOG } from '../model.js';
 import { IPSEC_OVERHEAD, MTU_DEF, WIFI_MTU, icmpTypeMatch, ipMtu, isNexus, l2Mtu, mssClampOf, rxMtu } from '../mtu.js';
 import { portSpecHit } from '../aclport.js';
@@ -16,9 +16,9 @@ import { cloudOwns, cloudStep } from '../cloud.js';
 import { debugLog, longIf } from '../ops.js';
 import { dockerDeliver } from '../docker.js';
 import { fmtIp, isPrivate, parseIp, sameNet } from '../ip.js';
-import { aclRules } from '../policy.js';
+import { aclRules, vtyAllows, mgmtOn } from '../policy.js';
 import { NULL0, TR_OFF } from './core.js';
-import { PBR_HITS, PROTO_NUM, QUIET, cidrList, denyLog, fmtDur, hash, hit, ipLen, selMatch, sess, sessId, vrfOf, isVlanSw, isTrunk } from './core.js';
+import { PBR_HITS, PROTO_NUM, QUIET, cidrList, denyLog, fmtDur, hash, hit, ipLen, selMatch, sess, sessId, setQuiet, vrfOf, isVlanSw, isTrunk } from './core.js';
 import { answerMac, arpTtl, floodPorts, l2Explore, learnPath, learns, macAgeOf, macKnown, macTwin, reversed, staticStray } from './l2.js';
 import { arpSuppressed, evpnVrfWhy } from '../evpn.js';
 import { daiBlock } from './auth.js';
@@ -81,6 +81,18 @@ function addrMatch(spec, ip) {
   return selMatch(cidrList(s), ip);
 }
 
+/** 剛剛出現 recursive routing、還沒被 IOS 關掉的 Tunnel：外層的封包照原本的路走（不然會一直包進自己裡面） */
+const loopedTun = (dev) => dev.kind === 'router' && dev.ifaces.some((i) => i.rt && i.rt.tun && i.rt.tun.recurSeen);
+function lookupNoTun(dev, ip, vrf) {
+  const all = dev.rt.routes;
+  dev.rt.routes = all.filter((r) => !(r.iface && isTun(r.iface)));
+  try { return lookupRoute(dev, ip, undefined, vrf); } finally { dev.rt.routes = all; }
+}
+/** 關卡的檢查用：這份 ACL 會不會讓這個封包過（不累加命中次數） */
+export function aclPasses(list, pkt) {
+  const prev = setQuiet(true);
+  try { return aclCheck(list, pkt) === null; } finally { setQuiet(prev); }
+}
 /**
  * 無狀態 ACL：回傳 null 代表放行，否則回傳被拒絕的原因。
  * rx = { state, dev }：套在介面上的 ACL 才有，給 Reflexive ACL 記下 / 比對暫時規則
@@ -144,6 +156,22 @@ export function findOwner(state, ip) {
   return null;
 }
 
+/** 好幾台設備都用這個 IP（VRF 隔開的不同客戶）的時候，錯誤訊息要說同一個 VLAN 的那一台，不是別的客戶的 */
+function nearOwner(state, dev, outIf, ip) {
+  const all = Object.values(state.devices).filter((d) => isLocal(d, ip));
+  if (all.length < 2) return all[0] || null;
+  const vlan = outIf.bind.vlan || null;
+  const inVlan = (d) => d.ifaces.some((i) => {
+    if (!i.rt || i.rt.ip !== ip) return false;
+    if (i.bind.vlan) return i.bind.vlan === vlan;
+    const c = state.cables.find((x) => (x.a.dev === d.id && x.a.port === i.bind.port) || (x.b.dev === d.id && x.b.port === i.bind.port)), o = c && (c.a.dev === d.id ? c.b : c.a);
+    if (o && o.dev === dev.id) return o.port === outIf.bind.port;
+    const sw = o && state.devices[o.dev], pc = sw && sw.sw && sw.sw.ports[o.port];
+    return !!pc && vlan != null && +pc.vlan === +vlan;
+  });
+  return all.find(inVlan) || all[0];
+}
+
 /** 這台設備身上如果有一條「有原因的」斷線（被 shutdown、對面關機、線太長），附在錯誤訊息後面 */
 function deadLink(state, dev) {
   const c = state.cables.find((x) => (x.a.dev === dev.id || x.b.dev === dev.id) && state.rt.why[x.id]);
@@ -165,6 +193,8 @@ export function noRouteReason(state, dev, dst) {
       // DHCP 要不到：Ubuntu 的 NetworkManager 不會自己編 169.254，網卡上就是沒有 IPv4 位址
       if (dh && dh.released) return `${dev.name} 的網卡上沒有 IPv4 位址：${dh.rt.note}`;
       if (dh) return `${dev.name} 向 DHCP 要不到 IP 位址（${dh.rt.note}），網卡上沒有 IPv4 位址`;
+      // 只有 IPv6 的網路（NAT64 / DNS64）：不是沒有連上，是 IPv4 的目的地本來就到不了
+      if (state.v6 && dev.ifaces.some((x) => x.rt.v6 && x.rt.v6.addrs.some((a) => !a.rogue))) return `${dev.name} 只有 IPv6 位址，到不了 IPv4 的 ${fmtIp(dst)}（名稱只有 A 記錄的話，要靠 DNS64 與 NAT64）`;
       return `${dev.name} 還沒有 IP 位址${n ? '（' + n + '）' : ''}`;
     }
     if (i.rt.src === 'apipa') return `${dev.name} 只有 dhcpcd 的 IPv4 link-local 位址 ${fmtIp(i.rt.ip)}，代表 DHCP 沒有成功${i.rt.note ? '（' + i.rt.note + '）' : ''}`;
@@ -178,10 +208,31 @@ export function noRouteReason(state, dev, dst) {
   return `${dev.name} 的路由表裡沒有通往 ${fmtIp(dst)} 的路由${wan ? `（${wan.label}：${wan.rt.note}）` : deadLink(state, dev)}`;
 }
 
+/** 第二層從 from 走到 to，非經過不可的線裡第一條沒有燈號的（能靠有燈號的線走到的話就沒有）。中間只能經過會轉送訊框的設備 */
+function deadOnPath(state, from, to) {
+  const bridges = (id) => { const d = state.devices[id]; return !!d && (!!d.sw || ['switch', 'hub', 'patch', 'ap', 'homerouter', 'hypervisor'].includes(d.kind)); };
+  // 0-1 BFS：有燈號的線不用錢，沒有燈號的算 1
+  const cost = { [from]: 0 }, first = {}, q = [from];
+  while (q.length) {
+    const u = q.shift();
+    if (u === to) return first[u] || null;
+    if (u !== from && !bridges(u)) continue;
+    for (const c of state.cables) {
+      const v = c.a.dev === u ? c.b.dev : c.b.dev === u ? c.a.dev : null;
+      if (v == null || !state.devices[v]) continue;
+      const bad = !!state.rt.why[c.id], n = cost[u] + (bad ? 1 : 0);
+      if (n >= (cost[v] ?? Infinity)) continue;
+      cost[v] = n; first[v] = first[u] || (bad ? c : null);
+      if (bad) q.push(v); else q.unshift(v);
+    }
+  }
+  return null;
+}
+
 function arpFail(state, dev, outIf, nh, viaGw, eps) {
   const b = outIf.bind;
   if ((b.t === 'port' || b.t === 'sub') && !state.rt.links[dev.id + ':' + b.port]) return `${dev.name} 的 ${outIf.label} 沒有連線`;
-  const owner = findOwner(state, nh);
+  const owner = nearOwner(state, dev, outIf, nh);
   const who = viaGw ? `下一站（閘道）${fmtIp(nh)}` : fmtIp(nh);
   if (eps.dot1x) return `ARP 沒有回應：連接埠還沒有通過 802.1X 驗證（${eps.dot1x}）`;
   if (eps.macsec) return `ARP 沒有回應：${eps.macsec}（燈號是亮的，可是資料過不去）`;
@@ -212,7 +263,7 @@ function arpFail(state, dev, outIf, nh, viaGw, eps) {
   const svi = owner.ifaces.find((i) => i.bind.t === 'svi' && parseIp(i.ip || '') === nh && noVlan(owner, i.bind.vlan));
   if (svi) return `ARP 沒有回應：${owner.name} 的 ${svi.label} 沒有作用 — ${owner.name} 的 VLAN 資料庫裡沒有 VLAN ${svi.bind.vlan}`;
   // 路徑上如果有沒燈號的線，把原因一起說出來
-  const dead = state.cables.find((c) => state.rt.why[c.id]);
+  const dead = deadOnPath(state, dev.id, owner.id);
   const extra = dead ? `。另外，${state.devices[dead.a.dev].name} ↔ ${state.devices[dead.b.dev].name} 的連線沒有燈號：${state.rt.why[dead.id]}` : '';
   return `ARP 沒有回應：${owner.name} 是 ${fmtIp(nh)}，但從 ${dev.name} 的第二層（接線 / VLAN / 無線）到不了它${extra}`;
 }
@@ -303,6 +354,15 @@ function nviPermits(dev, pkt) {
 }
 function natPermits(dev, outIf, pkt) {
   if (selMatch(cidrList(outIf.natSkip), pkt.dst)) return false;
+  // ip nat inside source route-map <名稱>：由上往下找第一個符合的，permit 才轉換；沒有 match 的那一條全部符合，都不符合就不轉換
+  if (outIf.natMap) {
+    for (const e of (dev.routeMaps || {})[outIf.natMap] || []) {
+      if (e.match.pl || e.match.fl) continue; // 封包沒有 prefix-list、AS path 可以比
+      const l = e.match.acl && aclRules(dev, e.match.acl);
+      if (!l || !l.length || aclCheck(l, pkt) === null) return e.action === 'permit';
+    }
+    return false;
+  }
   const rules = outIf.natAcl && (dev.aclDefs || {})[outIf.natAcl];
   return !rules || !rules.length || aclCheck(rules, pkt) === null;
 }
@@ -333,8 +393,7 @@ function filter(dev, inIf, outIf, pkt, dnat) {
       const p = list[n];
       if (p.off) continue;
       if (p.src6 && !String(p.src || '').trim()) continue; // 只有 IPv6 位址的政策
-      if (p.srcIf !== 'any' && p.srcIf !== inIf.id && !zoneHas(dev, p.srcIf, inIf)) continue;
-      if (p.dstIf !== 'any' && p.dstIf !== outIf.id && !zoneHas(dev, p.dstIf, outIf)) continue;
+      if (!polOn(dev, p.srcIf, inIf) || !polOn(dev, p.dstIf, outIf)) continue;
       if (!addrMatch(p.src, pkt.src) || !addrMatch(p.dst, pkt.dst)) continue;
       if (!svcMatch(p.service, pkt)) continue;
       hit(p);
@@ -361,6 +420,19 @@ function nattMap(state, dev, pkt) {
   return m ? { ip: m.local, port: 4500, natt: true } : null;
 }
 
+/** 加權輪流：第 n 個（從 0 算）來問的分給誰。每一輪每個人加上自己的權重，最多的那個拿走、再扣掉總和 —— 150/50 就是 A A B A、A A B A… */
+function wrrPick(list, n) {
+  const g = list.reduce((a, y) => { let [p, q] = [a, y.w]; while (q) [p, q] = [q, p % q]; return p; }, 0);
+  const w = list.map((y) => y.w / g), tot = w.reduce((a, x) => a + x, 0), cur = w.map(() => 0);
+  let pick = 0;
+  for (let k = n % tot; k >= 0; k--) {
+    w.forEach((x, j) => { cur[j] += x; });
+    pick = cur.indexOf(Math.max(...cur));
+    cur[pick] -= tot;
+  }
+  return list[pick];
+}
+
 function glbpPick(state, dev, outIf, nh, cands, known, eps) {
   const m = cands.find((e) => e.iface.rt.vrrp && e.iface.rt.vrrp.glbp && e.iface.vrrp && parseIp(e.iface.vrrp.vip || '') === nh);
   if (!m) return null;
@@ -375,20 +447,17 @@ function glbpPick(state, dev, outIf, nh, cands, known, eps) {
     if (!live.length) return { drop: `GLBP 群組 ${k.split('|')[1]} 沒有任何 AVF 在轉送` };
     const as = (tbl.assign ||= {});
     if (lb === 'host-dependent') f = live[hash(H + '|' + k) % live.length];
-    else if (lb === 'weighted') {
-      // 依 AVF 的權重比例分配：只分給還在轉送自己虛擬 MAC 的 AVF（權重太低、被別人接手的不再分給新的主機）
-      const prim = live.filter((x) => !x.low && x.prim === x.owner).map((x) => ({ x, w: ((G.w || {})[x.owner] || { w: 100 }).w })).filter((y) => y.w > 0);
-      const tot = prim.reduce((a, y) => a + y.w, 0);
-      if (!tot) f = live[hash(H + '|' + k) % live.length];
-      else { let r = hash(H + '|' + k) % tot; f = prim.find((y) => (r -= y.w) < 0).x; }
-    }
-    else if (as[H] != null) f = live[as[H] % live.length];
     else {
-      // round-robin：依主機第一次來問 ARP 的順序輪流分配；引擎內部的試算不改紀錄，用這個網段上主機的固定順序
-      const order = [...new Set([...eps.map((e) => e.iface.rt.mac), H])].filter((x) => !cands.some((c) => c.iface.rt.mac === x)).sort();
-      const idx = QUIET ? order.indexOf(H) : (tbl.rr = (tbl.rr ?? -1) + 1);
-      if (!QUIET) as[H] = idx;
-      f = live[Math.max(0, idx) % live.length];
+      // round-robin / weighted：依主機第一次來問 ARP 的順序輪流分配；引擎內部的試算不改紀錄，用這個網段上主機的固定順序
+      let idx = as[H];
+      if (idx == null) {
+        const order = [...new Set([...eps.map((e) => e.iface.rt.mac), H])].filter((x) => !cands.some((c) => c.iface.rt.mac === x)).sort();
+        idx = QUIET ? order.indexOf(H) : (tbl.rr = (tbl.rr ?? -1) + 1);
+        if (!QUIET) as[H] = idx;
+      }
+      // weighted：照權重的比例輪流，只分給還在轉送自己虛擬 MAC 的 AVF（權重太低、被別人接手的不再分給新的主機）
+      const prim = lb !== 'weighted' ? [] : live.filter((x) => !x.low && x.prim === x.owner).map((x) => ({ x, w: ((G.w || {})[x.owner] || { w: 100 }).w })).filter((y) => y.w > 0);
+      f = prim.length ? wrrPick(prim, Math.max(0, idx)).x : live[Math.max(0, idx) % live.length];
     }
   }
   if (!f.owner) return { drop: `GLBP：負責虛擬 MAC ${f.mac} 的 AVF（${f.prev ? state.devices[f.prev.split('/')[0]].name : '?'}）失聯了，其他 AVF 還要 ${Math.ceil(f.wait)} 秒才接手（holdtime 10 秒）` };
@@ -515,7 +584,7 @@ export function deliver(dev, inIf, pkt, state) {
   if (pkt.proto === 'tcp' && pkt.dport === 830 && dev.mgmt && dev.kind !== 'firewall' && dev.kind !== 'host') {
     if (!dev.mgmt.netconf) return refuse(`${dev.name} 沒有啟用 NETCONF（netconf-yang），830 埠沒有在聽（連線被拒絕）`);
     if (!(dev.mgmt.sshKey && dev.mgmt.sshKey.bits >= 768)) return refuse(`${dev.name} 沒有 RSA 金鑰，SSH（NETCONF 的 830 埠）沒有在聽（連線被拒絕）`);
-    if (!addrMatch(String(dev.mgmt.allow || '').replace(/[,\s]+/g, ','), pkt.src)) return refuse(`來源 ${fmtIp(pkt.src)} 不在 ${dev.name} 允許管理的位址範圍內`);
+    if (!vtyAllows(dev, pkt.src)) return refuse(`來源 ${fmtIp(pkt.src)} 不在 ${dev.name} 允許管理的位址範圍內`);
     return ok;
   }
   if (pkt.proto === 'tcp' && dev.mgmt && MGMT[pkt.dport]) {
@@ -523,7 +592,7 @@ export function deliver(dev, inIf, pkt, state) {
     if (dev.kind === 'firewall' && inIf) {
       if (!accessOf(dev, inIf).includes(k)) return no(`${dev.name} 的 ${inIf.label} 介面沒有開放 ${name} 管理（allowaccess 裡沒有 ${k}）`);
     } else {
-      if (!dev.mgmt[k]) return refuse(`${dev.name} 沒有開啟 ${name} 管理服務（連線被拒絕）`);
+      if (!mgmtOn(dev, k)) return refuse(`${dev.name} 沒有開啟 ${name} 管理服務（連線被拒絕）`);
       if (fromWan) return no(`${dev.name} 的管理介面不對 WAN 開放`);
       // IOS 沒有 RSA 金鑰就沒有 SSH 伺服器在聽
       const cisco = !dev.locked && CATALOG[dev.model].vendor === 'Cisco' && ['router', 'mswitch', 'l3switch'].includes(dev.kind);
@@ -532,7 +601,7 @@ export function deliver(dev, inIf, pkt, state) {
       }
     }
     // 來源不在允許的範圍：IOS 的 access-class 回 RST（Connection refused）；FortiGate 的 trusted hosts 默默丟掉（逾時）
-    if (!addrMatch(String(dev.mgmt.allow || '').replace(/[,\s]+/g, ','), pkt.src)) return (dev.kind === 'firewall' ? no : refuse)(`來源 ${fmtIp(pkt.src)} 不在 ${dev.name} 允許管理的位址範圍內`);
+    if (!vtyAllows(dev, pkt.src)) return (dev.kind === 'firewall' ? no : refuse)(`來源 ${fmtIp(pkt.src)} 不在 ${dev.name} 允許管理的位址範圍內`);
     return ok;
   }
   if (pkt.proto === 'tcp' && state && listening(state, dev, pkt.dport)) return ok; // FTP 的資料連線：這個埠是暫時開的
@@ -836,7 +905,8 @@ export function forward(state, ctx, startId, pkt) {
 
     // 自己送出的封包：ping vrf X 指定的 VRF 只套用在發出 ping 的那一台（回應的那一台用它自己的全域路由表）
     const srcIf = !inIf && dev.id !== ctx.vrfDev && dev.routing ? dev.ifaces.find((i) => i.rt && i.rt.ip === pkt.src && vrfOf(i)) : null;
-    const vrfNow = inIf ? vrfOf(inIf) : dev.id === ctx.vrfDev ? ctx.vrf : srcIf ? vrfOf(srcIf) : '';
+    // 貼了標籤的外層封包（mpls）走全域的路由表：ping vrf 從 PE 自己送出去時，ctx.vrf 說的是裡面那一層
+    const vrfNow = inIf ? vrfOf(inIf) : pkt.proto === 'mpls' ? '' : dev.id === ctx.vrfDev ? ctx.vrf : srcIf ? vrfOf(srcIf) : '';
     // 政策路由：介面上的 ip policy route-map（路由器自己送出的封包看 ip local policy route-map）先決定下一站，沒有符合才查路由表
     const pbrName = cloud ? null : inIf ? inIf.policyRm : dev.localPolicy;
     // 主機的目的地快取：之前收到 ICMP Redirect 的目的地，直接送給 Redirect 指定的下一站
@@ -845,7 +915,7 @@ export function forward(state, ctx, startId, pkt) {
     // FortiGate 的政策路由（config router policy）：比路由表、SD-WAN 規則都先看
     const fgPr = !cloud && dev.kind === 'firewall' && (dev.proutes || []).length && !vrfNow ? prouteLookup(dev, inIf, pkt, (text) => log.push({ dev: dev.id, kind: 'info', text })) : null;
     if (fgPr) hit(fgPr.e);
-    let route = (fgPr && fgPr.route) || (pbrName && pbrRoute(dev, pbrName, pkt, vrfNow, log)) || (cloud ? cloud.out : rdRoute || (!inIf && pkt.oif && lookupRouteOn(dev, pkt.dst, pkt.oif, vrfNow)) || lookupRoute(dev, pkt.dst, pkt.src, vrfNow, true, pkt));
+    let route = (fgPr && fgPr.route) || (pbrName && pbrRoute(dev, pbrName, pkt, vrfNow, log)) || (cloud ? cloud.out : rdRoute || (!inIf && pkt.oif && lookupRouteOn(dev, pkt.dst, pkt.oif, vrfNow)) || (!inIf && pkt.outer && loopedTun(dev) && lookupNoTun(dev, pkt.dst, vrfNow)) || lookupRoute(dev, pkt.dst, pkt.src, vrfNow, true, pkt));
     // SD-WAN：查到的是 SD-WAN 的預設路由，就由 SD-WAN 規則挑成員（沒有符合的規則：照來源位址分散）
     if (route && route.sdwan != null) {
       const pk = sdwanPick(state, dev, pkt);
@@ -890,7 +960,9 @@ export function forward(state, ctx, startId, pkt) {
       if (!r.ok) return r;
       if (r.dev !== pe.id) return drop(`帶著 VPN 標籤 ${L.label} 的封包到了 ${state.devices[r.dev].name}，不是送出這條路的 ${pe.name}`);
       dev = pe;
-      inIf = { id: 'mpls:' + L.vrf, label: `MPLS（VPN 標籤 ${L.label}）`, vrf: L.vrf, bind: { t: 'mpls' }, rt: { ip: L.nh, vips: [], link: true } };
+      // 對面的 PE 自己要回 ICMP 錯誤（TTL 用完、沒有路）時，用的是這個 VRF 往目的地那個介面的位址（traceroute 上看到的就是它）
+      const face = (lookupRoute(pe, pkt.dst, undefined, L.vrf) || {}).iface || pe.ifaces.find((i) => vrfOf(i) === L.vrf && i.rt && i.rt.ip != null);
+      inIf = { id: 'mpls:' + L.vrf, label: `MPLS（VPN 標籤 ${L.label}）`, vrf: L.vrf, bind: { t: 'mpls' }, rt: { ip: face && vrfOf(face) === L.vrf && face.rt ? face.rt.ip : L.nh, vips: [], link: true } };
       log.push({ dev: dev.id, kind: 'vpn', text: `${pe.name} 收到：外層標籤在上一站已經拿掉（PHP），看 VPN 標籤 ${L.label} 知道是 VRF ${L.vrf}，用 ${L.vrf} 的路由表繼續轉送` });
       continue;
     }
@@ -1137,7 +1209,11 @@ export function forward(state, ctx, startId, pkt) {
 
     const eps = l2Explore(state, dev.id, outIf);
     if (eps.storm) return drop(`廣播風暴！${state.devices[eps.storm].name} 所在的網段形成了迴圈，訊框不斷繞圈把網路塞爆`);
-    const cands = eps.filter((e) => e.iface.rt.ip === nh || e.iface.rt.vips.includes(nh));
+    const all = eps.filter((e) => e.iface.rt.ip === nh || e.iface.rt.vips.includes(nh));
+    // PPPoE 的 ISP 線路只理撥接成功的連線：沒有撥接、自己填一個位址的介面，送出去的乙太網路封包沒有人收
+    const undialed = (line, x) => !!line.line && line.line.type === 'pppoe' && x.rt.src !== 'pppoe';
+    const cands = all.filter((e) => !undialed(e.iface, outIf) && !undialed(outIf, e.iface));
+    if (all.length && !cands.length) return drop(outIf.line ? `${dev.name} 送不到 ${fmtIp(nh)}：用戶端還沒有用 PPPoE 撥接` : `ARP 沒有回應：這條 ISP 線路要用 PPPoE 撥接（帳號、密碼）才會通，直接在 ${outIf.label} 填固定 IP 沒有用`);
     // SD-Access：同網段的主機在別台 edge 底下 → 這台 edge 用 anycast gateway 的 MAC 代答
     // ACI：同一個 BD 的端點在別台 Leaf → 這台 Leaf 的 pervasive gateway 代答
     const lispPx = !cands.length ? sdaArpProxy(state, eps, nh) || aciArpProxy(state, eps, nh) : null;
@@ -1183,9 +1259,9 @@ export function forward(state, ctx, startId, pkt) {
     if (!tgt) return drop(dai || sdaArpWhy(state, eps, nh) || aciArpWhy(state, eps, nh, dev, outIf) || arpFail(state, dev, outIf, nh, route.via != null, eps));
     if (lispPx && tgt === lispPx && needArp && state.devices[lispPx.dev].aciNode) log.push({ dev: lispPx.dev, kind: 'arp', text: `ACI：BD ${lispPx.iface.aci.bd} 沒有開 ARP flooding（hardware proxy），ARP 不在 BD 裡泛洪。${state.devices[lispPx.dev].name} 的端點表（Spine 的 COOP）知道 ${fmtIp(nh)} 在 ${state.devices[lispPx.aciEp.leaf].name}，把 ARP 請求以 unicast 包進 iVXLAN 送過去，由 ${state.devices[lispPx.aciEp.host].name} 自己回覆` });
     else if (lispPx && tgt === lispPx && needArp) log.push({ dev: lispPx.dev, kind: 'arp', text: `SD-Access：${state.devices[lispPx.dev].name} 的 map-cache 知道 ${fmtIp(nh)} 在別台 edge 底下，用 anycast gateway 的 MAC 代答（封包先交給這台 edge，再包進 VXLAN 送過去）` });
-    if (pkt.mpls && !(mplsOn(outIf) && mplsOn(tgt.iface))) {
+    if (pkt.mpls && !(mplsOn(dev, outIf) && mplsOn(state.devices[tgt.dev], tgt.iface))) {
       const nx = state.devices[tgt.dev];
-      const where = !mplsOn(outIf) ? `${dev.name} 的 ${outIf.label}` : `${nx.name} 的 ${tgt.iface.label}`;
+      const where = !mplsOn(dev, outIf) ? `${dev.name} 的 ${outIf.label}` : `${nx.name} 的 ${tgt.iface.label}`;
       return drop(`${where} 沒有 mpls ip：${dev.name} 和 ${nx.name} 之間沒有 LDP 鄰居，${dev.name} 沒有往 ${fmtIp(pkt.dst)} 的標籤可以換（LFIB 是 No Label）。拿掉外層標籤之後只剩 VPN 標籤，${nx.name} 不認得這個標籤，封包被丟掉。骨幹的每一段線，兩端都要 mpls ip`);
     }
     const tmac = gl ? gl.mac : answerMac(tgt, nh);
@@ -1275,7 +1351,7 @@ export function forward(state, ctx, startId, pkt) {
         if (extra.length) leak = [...(leak || []), ...extra];
         if (!flooded) {
           flooded = true;
-          log.push({ dev: sw.id, kind: 'info', text: `${sw.name} 的 MAC 位址表裡沒有 ${tmac}（超過 ${macAgeOf(sw)} 秒沒看到它送出的訊框，項目已經過期）：不知道它在哪個埠，只好送往這個 VLAN 的每一個埠 (unknown unicast flooding)。對方一回覆，交換器就會重新學起來` });
+          log.push({ dev: sw.id, kind: 'info', text: `${sw.name} 的 MAC 位址表裡沒有 ${tmac}（${state.clock - ((state.dyn.macClr || {})[sw.id] ?? -Infinity) < macAgeOf(sw) ? '剛剛清除過，之後還沒看到它送出訊框' : `超過 ${macAgeOf(sw)} 秒沒看到它送出的訊框，項目已經過期`}）：不知道它在哪個埠，只好送往這個 VLAN 的每一個埠 (unknown unicast flooding)。對方一回覆，交換器就會重新學起來` });
         }
       }
       if (hub && !leaked) {

@@ -1,5 +1,5 @@
 // NX-OS 的 vPC：show vpc、show vpc brief、show vpc peer-keepalive
-import { vpcOn, vpcDown, vpcMembers, VPC_PRIO } from '../engine/vpc.js';
+import { kaSrcOf, vpcOn, vpcDown, vpcMembers, VPC_PRIO } from '../engine/vpc.js';
 import { vlanAllowed } from '../engine/sim.js';
 import { isNexus } from '../engine/mtu.js';
 
@@ -77,7 +77,7 @@ export function showVpcKeepalive(st, d) {
     '--Send status                   : ' + (ka.dst ? 'Success' : 'Failed'),
     '--Receive status                : ' + (r.keepalive ? 'Success' : 'Failed'), '',
     `--Destination                   : ${ka.dst || '-'}`,
-    `--Keepalive source IP           : ${ka.src || '-'}`,
+    `--Keepalive source IP           : ${kaSrcOf(d) || '-'}`,
     `--Keepalive vrf                 : ${ka.vrf || 'management'}`,
     '--Keepalive interval            : 1000 msec', '--Keepalive timeout             : 5 seconds', '--Keepalive hold timeout        : 3 seconds',
     ...(r.kaWhy ? ['', `（${r.kaWhy}）`] : []),

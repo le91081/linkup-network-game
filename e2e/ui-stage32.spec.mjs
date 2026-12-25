@@ -65,7 +65,7 @@ test('21-3：維護模式把流量引走、存檔後重開機、回來檢查過�
   await expect(page.locator('#panel .term-out')).not.toContainText('* 10.0.2.0, from 10.0.2.0');
   // 存檔、重開機：沒有流量經過，不會提醒有連線被切斷
   await pick(page, 's2');
-  await typeCmd(page, 'copy running-config startup-config', 'reload', '');
+  await typeCmd(page, 'copy running-config startup-config', 'reload', 'y');
   await expect(page.locator('#panel .term-out')).toContainText('設備重新開機中');
   await expect(page.locator('#panel .term-out')).not.toContainText('被切斷');
   expect(await runAll(page)).toEqual([false, false, true, false, false]);
@@ -96,7 +96,7 @@ test('21-3：沒有引流就重開機，CLI 與任務面板都說出哪兩條連
   await boot(page);
   await open(page, 'l199');
   await pick(page, 's2');
-  await typeCmd(page, 'enable', 'reload', '');
+  await typeCmd(page, 'enable', 'reload', 'y');
   await expect(page.locator('#panel .term-out')).toContainText('重開機的那一刻還有 2 條流量正從這台經過，被切斷了：交易連線 Web-1 → DB-2、交易連線 Web-2 → DB-1');
   expect(await cuts(page)).toBe('tx12:boot tx21:boot');
   await forward(page);

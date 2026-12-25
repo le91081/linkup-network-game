@@ -8,6 +8,7 @@ import { parseIp, fmtIp } from './ip.js';
 import { deviceTime, SIM_EPOCH, INET_WIKI } from './ops.js';
 import { hostOf } from './hostname.js';
 import { PLATFORM } from './files.js';
+import { DNS_BLOCK_IP } from './utm.js';
 
 // Ubuntu 24.04 的 ca-certificates 也有 ISRG Root X2（Let's Encrypt 的 ECDSA 根憑證）
 export const PUBLIC_CAS = ['DigiCert Global Root G2', 'ISRG Root X1', 'GlobalSign Root R3', 'ISRG Root X2'];
@@ -49,6 +50,9 @@ export const WIKI_CERT = { cn: '*.wikipedia.org', san: WIKI_SAN, issuer: "Let's 
 /** 連的是 Wikimedia：位址是 eqsin 的那一個，或名稱在它的憑證上 */
 export const isWikiHost = (host) => { const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, ''); return h === INET_WIKI.ip || h === INET_WIKI.ip6 || WIKI_SAN.some((n) => nameMatch(n, h)); };
 
+/** FortiGuard 封鎖頁面（208.91.112.55）的憑證：名稱是封鎖頁面自己的，不是使用者要去的網站（Fortinet 的說明 TA-227243）；簽發的 CA 不在公開的信任清單裡 */
+const blockCert = () => ({ cn: 'FortiGuard SDNS Blocked Page', san: [], issuer: 'Fortinet', from: SIM_EPOCH - 400 * DAY, to: SIM_EPOCH + 1000 * DAY, keySeed: 'fg-sdns' });
+
 /**
  * 用戶端 client 連到 server 的 HTTPS（網址的主機名稱是 host）：憑證可不可以接受
  * 回傳 { ok, cert, code（curl 的錯誤號碼）, msg（curl 的訊息）, why（中文說明）}
@@ -61,7 +65,7 @@ export const isWikiHost = (host) => { const h = String(host || '').toLowerCase()
  * - 其他沒有特別設定的網站：當作已經裝好正確的憑證
  */
 export function certOf(server, host) {
-  if (server.kind === 'internet') return isWikiHost(host) ? WIKI_CERT : PUBLIC_CERT(host);
+  if (server.kind === 'internet') return host === DNS_BLOCK_IP ? blockCert() : isWikiHost(host) ? WIKI_CERT : PUBLIC_CERT(host);
   // 有開 HTTPS 的埠卻沒有安裝憑證：Ubuntu 的 snakeoil（ssl-cert 套件裝好就有，nginx 的 snippets/snakeoil.conf 用的就是它）
   if (server.web) return server.web.cert || (httpsListens(server) ? snakeoilCert(server) : null);
   if (server.kind !== 'host') {
@@ -115,11 +119,13 @@ export function snakeoilCert(d) {
 }
 
 export function tlsCheck(state, client, server, host, deepBy, opts = {}) {
-  const real = certOf(server, host);
+  // opts.ip：實際連到的位址。名稱被 DNS 過濾換成封鎖頁面的話，出示的是封鎖頁面的憑證
+  const portal = server.kind === 'internet' && opts.ip === DNS_BLOCK_IP, real = portal ? blockCert() : certOf(server, host);
   // SSL deep inspection：FortiGate 先和網站完成 TLS，再用自己的 CA 簽一張同名的憑證給電腦
   const cert = deepBy && real ? { cn: host, san: [host], issuer: 'Fortinet_CA_SSL', from: real.from, to: real.to, resigned: deepBy.name } : real;
   if (!cert) return { ok: false, code: 35, msg: 'OpenSSL SSL_connect: SSL_ERROR_SYSCALL', why: `${server.name} 的 443 有在聽，但沒有設定 HTTPS 憑證，TLS 交握失敗` };
   const trust = new Set([...PUBLIC_CAS, ...(client.trust || [])]);
+  if (portal && !cert.resigned) return { ok: false, cert, code: 60, msg: 'SSL certificate problem: unable to get local issuer certificate', why: `連到的是 FortiGuard 的封鎖頁面 ${DNS_BLOCK_IP}：它的憑證是「${cert.cn}」，不是 ${host} 的，瀏覽器會跳憑證警告` };
   if (certSelf(cert)) return { ok: false, cert, code: 60, msg: 'SSL certificate problem: self-signed certificate', why: `${server.name} 的憑證是自簽的（簽發者就是它自己），${client.name} 不信任${cert.factory ? '。網路設備的管理網頁出廠都是自簽憑證，正式環境要換成內部 CA 簽的' : ''}` };
   // 中繼 CA 簽的：要接得到信任的根憑證，伺服器又要把中繼憑證一起送出來（或用戶端自己去 AIA 抓）
   const root = !cert.resigned && INTERMEDIATES[cert.issuer];
@@ -159,11 +165,13 @@ export function acmeRenew(state, server, transact, { dry = false } = {}) {
   if (!a) return { ok: false, lines: ['No certificates found.'] };
   const inet = Object.values(state.devices).find((d) => d.kind === 'internet');
   const head = [`Processing /etc/letsencrypt/renewal/${a.domain}.conf`, dry ? `Simulating renewal of an existing certificate for ${a.domain}` : `Renewing an existing certificate for ${a.domain}`];
-  const fail = (type, detail) => ({ ok: false, why: detail, lines: [...head, '', 'Certbot failed to authenticate some domains (authenticator: standalone). The Certificate Authority reported these problems:', `  Domain: ${a.domain}`, `  Type:   ${type}`, `  Detail: ${a.publicIp}: Fetching http://${a.domain}/.well-known/acme-challenge/kZb3yJ7p: ${detail}`, '', 'Hint: The Certificate Authority failed to download the challenge files from the temporary standalone webserver started by Certbot on port 80. Ensure that the listed domains point to this machine and that it can accept inbound connections from the internet.'] });
+  const fail = (type, detail) => ({ ok: false, why: detail, lines: [...head, '', 'Certbot failed to authenticate some domains (authenticator: nginx). The Certificate Authority reported these problems:', `  Domain: ${a.domain}`, `  Type:   ${type}`, `  Detail: ${a.publicIp}: Fetching http://${a.domain}/.well-known/acme-challenge/kZb3yJ7p: ${detail}`, '', 'Hint: The Certificate Authority failed to download the challenge files from the temporary standalone webserver started by Certbot on port 80. Ensure that the listed domains point to this machine and that it can accept inbound connections from the internet.'] });
   if (!inet) return fail('dns', 'DNS problem: NXDOMAIN looking up A for ' + a.domain);
   const r = transact(state, inet.id, { proto: 'tcp', dst: parseIp(a.publicIp), dport: 80, srcIp: parseIp(inet.inet.client), quiet: true, bulk: false });
   if (!r.ok) return fail('connection', r.rst ? 'Connection refused' : 'Timeout during connect (likely firewall problem)');
   if (r.responder !== server.id) return fail('unauthorized', 'Invalid response from http://' + a.domain + '/.well-known/acme-challenge/kZb3yJ7p: 404（連到的是別台機器）');
+  // 一定要轉到 nginx 用明碼聽的 80：轉到 443 的話，nginx 對沒有加密的要求回 400
+  if (r.seenPort !== 80) return fail('unauthorized', `Invalid response from http://${a.domain}/.well-known/acme-challenge/kZb3yJ7p: ${r.seenPort === 443 ? '400（TCP 80 被轉到 443：那個埠只收 HTTPS，CA 送的是明碼的 HTTP）' : `404（TCP 80 被轉到 ${r.seenPort}，不是 nginx 的 80）`}`);
   if (!dry) { server.web.cert = issueCert(state, { cn: a.domain, san: [a.domain], issuer: "Let's Encrypt R11", days: 90 }); server.web.chain = true; }
   return { ok: true, lines: [...head, '', dry ? 'Congratulations, all simulated renewals succeeded:' : 'Congratulations, all renewals succeeded:', `  /etc/letsencrypt/live/${a.domain}/fullchain.pem (success)`] };
 }

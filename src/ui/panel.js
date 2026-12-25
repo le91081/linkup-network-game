@@ -16,7 +16,7 @@ import { wideButton } from './layout.js';
 import { eigrpCard } from './panel-eigrp.js';
 import * as CAM from './panel-cam.js';
 import { ripCard } from './panel-rip.js';
-import { ZONE, sdwanOn } from '../engine/sdwan.js';
+import { ZONE, sdwanOn, polIfs } from '../engine/sdwan.js';
 import * as CL from './panel-cloud.js';
 import * as W from './panel-wlc.js';
 import { h, icon, button, faceplate, toast } from './dom.js';
@@ -172,7 +172,9 @@ function ifaceCard(ctx, i, o = {}) {
   ].filter(Boolean);
   if (toggles.length) parts.push(h('div', { class: 'toggles' }, toggles));
   if (o.nat && i.nat && ctx.dev.kind === 'router') {
-    parts.push(i.natAcl
+    parts.push(i.natMap
+      ? note('muted', `哪些流量要做 NAT 由 route-map「${i.natMap}」決定（用 CLI 的 ip nat inside source route-map 設定）。`)
+      : i.natAcl
       ? note('muted', `哪些流量要做 NAT 由 ACL「${i.natAcl}」決定（用 CLI 的 ip nat inside source list 設定）。`)
       : field('NAT 例外（往這些網段不轉換位址）', inp(ctx, ...bind(i, 'natSkip'), { ph: '例如站對站 VPN 的遠端網段 10.1.0.0/24', check: isCidrList }),
         '路由器會先做 NAT 再判斷要不要走 VPN。往對端內網的流量如果被 NAT，就不會進加密通道。'));
@@ -258,7 +260,7 @@ function swPorts(ctx, body) {
   const pinned = (app.pinned[dev.id] ||= new Set());
   body.append(faceplate(state, dev, { onPick: (p) => { pinned.add(p.id); app.renderPanel(); } }),
     h('p', { class: 'tip', text: '下方列出已接線或已調整過的連接埠；點面板上的埠可以把它加入清單預先設定。' }));
-  const adv = (pc) => pc.shut || pc.trust || +pc.lag > 0 || (pc.ps && pc.ps.on) || pc.bpduguard || pc.rootguard || pc.bpdufilter != null || pc.loopguard != null || pc.dot1x || (pc.speed && pc.speed !== 'auto') || (pc.duplex && pc.duplex !== 'auto');
+  const adv = (pc) => pc.shut || pc.trust || pc.arpTrust || +pc.lag > 0 || (pc.ps && pc.ps.on) || pc.bpduguard || pc.rootguard || pc.bpdufilter != null || pc.loopguard != null || pc.dot1x || (pc.speed && pc.speed !== 'auto') || (pc.duplex && pc.duplex !== 'auto');
   const isDefault = (pc) => pc.mode === defaultPortMode(dev.model) && pc.vlan === 1 && !pc.voice && !adv(pc);
   const shown = dev.ports.filter((p) => peerOf(state, dev.id, p.id) || !isDefault(sw.ports[p.id]) || pinned.has(p.id));
   if (!shown.length) body.append(note('muted', `所有連接埠都是預設值（${defaultPortMode(dev.model) === 'access' ? 'Access' : 'Dynamic Auto'} · VLAN 1）。`));
@@ -700,7 +702,9 @@ function fwPolicies(ctx, body) {
   const ifOpts = [['any', 'any（任何介面）'], ...dev.ifaces.map((i) => [i.id, i.label]),
     ...(sdwanOn(dev) ? [[ZONE, `${ZONE}（SD-WAN）`]] : []), ...(dev.vpns || []).map((t) => ['vpn:' + (t.name || 'VPN'), 'VPN ' + (t.name || 'VPN')])];
   if (dev.vpnServer) ifOpts.push(['vpn:remote', '遠端使用者 VPN']);
-  const withCur = (cur) => (ifOpts.some((o) => o[0] === cur) ? ifOpts : [...ifOpts, [cur, cur + '（不存在）']]);
+  // 用 CLI 設的好幾個介面（set srcintf "a" "b"）：照原樣列出來，改選別的才會變成一個
+  const ifLabel = (x) => (ifOpts.find((o) => o[0] === x) || [x, x + '（不存在）'])[1];
+  const withCur = (cur) => (ifOpts.some((o) => o[0] === cur) ? ifOpts : [...ifOpts, [cur, polIfs(cur).map(ifLabel).join('、') || '（沒有介面）']]);
   body.append(h('p', { class: 'tip', text: '由上往下比對，第一條符合的政策決定放行或拒絕。回程封包會自動放行，只需要為「發起連線的方向」寫政策。' }));
   dev.policies.forEach((p, n) => {
     const move = (d) => { const [x] = dev.policies.splice(n, 1); dev.policies.splice(n + d, 0, x); ctx.commit(true); };

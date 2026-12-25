@@ -2,7 +2,7 @@
 // （從 sim.js 拆出來的一部分；其他程式一律從 engine/sim.js 引入，不直接引入這裡）
 import { meshHopMbps } from '../mesh.js';
 import { callsTick } from '../voice.js';
-import { classify, egressOf, markAlong, policyOf } from '../qos.js';
+import { classify, egressOf, markAlong, policyOf, shapeMbps } from '../qos.js';
 import { nfAccount } from '../netflow.js';
 import { findOwner } from './forward.js';
 import { countBytes, countBcast, countFlood } from '../wire.js';
@@ -142,6 +142,8 @@ export function flowsTick(state) {
       const eg = egressOf(state, h);
       const co = eg && eg.policy && classify(eg.dev, eg.policy, p0);
       if (co && co.police) cons.push({ key: `pout|${eg.dev.id}|${eg.iface.id}|${co.cls}`, mbps: co.police.bps / 1e6, where: `${eg.dev.name} 的 ${eg.iface.label} 出去時被管制（class ${co.cls} police ${co.police.bps} bps）` });
+      // class 裡的 shape：只有這個 class 的流量排隊延後送，其他的照介面的速率
+      if (co && co.shape && eg.shape == null) { const mb = shapeMbps(co, eg.phys); cons.push({ key: `pshape|${eg.dev.id}|${eg.iface.id}|${co.cls}`, mbps: mb * 0.95, where: `${eg.dev.name} 的 ${eg.iface.label} 出去時被整形（class ${co.cls} shape average 到 ${Math.round(mb * 100) / 100} Mbps）` }); }
     }
     // 經過無線的那一段：送的這一端是用戶端的話，它的連線速率決定同樣的資料要佔掉多少空中時間
     let air = null;

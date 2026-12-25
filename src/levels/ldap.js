@@ -2,6 +2,7 @@
 import { makeDevice as D, makeState, setLine } from '../engine/model.js';
 import { fortiSession } from '../engine/fortios.js';
 import { recompute } from '../engine/sim.js';
+import { vpnLogin } from '../engine/ldap.js';
 import { dev, WEB } from './util.js';
 
 const allow = (name, srcIf, dstIf, o = {}) => ({ name, srcIf, dstIf, src: 'any', dst: 'any', service: 'ALL', action: 'accept', nat: false, ...o });
@@ -18,8 +19,8 @@ export const LEVELS66 = [
       ['HQ-FW', 'SSL-VPN 已經開著（203.0.113.18:10443），本機帳號 amy、chen'],
       ['AD 網域控制站', '10.1.0.5 · corp.local（DC=corp,DC=local）· LDAP TCP 389'],
       ['服務帳號', `${SVC} / ${SVCPW}（給 FortiGate 查詢 AD 用）`],
-      ['AD 群組', 'CN=VPN-Users,OU=Groups,DC=corp,DC=local（amy 在裡面；bob 是業務，不在裡面；chen 已經停用）'],
-      ['在家的筆電', 'Amy、Bob、陳先生都用 AD 的帳號密碼試著連 VPN'],
+      ['AD 群組', 'CN=VPN-Users,OU=Groups,DC=corp,DC=local（amy 在裡面；業務 bob、會計 dana 不在裡面；chen 已經停用）'],
+      ['在家的筆電', 'Amy、Bob 用 AD 的帳號密碼試著連 VPN；陳先生用的還是他以前的 VPN 密碼'],
     ],
     learn: [
       { t: '帳號集中管理', d: '每個系統各自建帳號，離職時一定會漏掉某一處。VPN、Wi-Fi (802.1X)、設備的管理都改用 AD（或 RADIUS / TACACS+ 再接 AD），人資在 AD 停用一次，全部一起失效。' },
@@ -51,6 +52,7 @@ export const LEVELS66 = [
               { user: SVC, name: 'FortiGate LDAP', pass: SVCPW, groups: ['Service Accounts'] },
               { user: 'amy', name: 'Amy Lin', pass: 'Amy#AD2026', groups: ['VPN-Users', 'Accounting'] },
               { user: 'bob', name: 'Bob Wang', pass: 'Bob#AD2026', groups: ['Sales'] },
+              { user: 'dana', name: 'Dana Wu', pass: 'Dana#AD2026', groups: ['Accounting'] },
               { user: 'chen', name: 'Chen Ming', pass: 'Chen#AD2025', groups: ['VPN-Users'], disabled: true },
             ] };
           },
@@ -69,6 +71,16 @@ export const LEVELS66 = [
       { type: 'tcp', from: 'chen', to: 'erp', port: 443, expect: false, label: '離職的陳先生連不上（AD 帳號已停用，本機帳號也不在了）' },
       { type: 'tcp', from: 'bob', to: 'erp', port: 443, expect: false, label: 'Bob 不在 VPN-Users 群組：連不上' },
       { type: 'check', label: 'FortiGate 上不再留本機的 VPN 帳號', test: (s) => { const u = dev(s, 'hq').vpnServer.users.filter((x) => x.user); return !u.length || `HQ-FW 還有本機帳號：${u.map((x) => x.user).join('、')}（config user local → delete）`; } },
+      {
+        type: 'check', label: 'AD 裡其他不在 VPN-Users 群組的人（會計的 dana…）也都連不上',
+        test(s) {
+          for (const u of dev(s, 'dc').ad.users) {
+            if (u.groups.includes('VPN-Users') && !u.disabled) continue;
+            if (vpnLogin(s, dev(s, 'hq'), u.user, u.pass).ok) return `${u.name}（${u.user}，AD 群組 ${u.groups.join('、')}）登入得了 VPN：群組的 match 要指定 VPN-Users，不是別的群組`;
+          }
+          return true;
+        },
+      },
     ],
     hints: [
       '點 Amy 的筆電 →「VPN」分頁看連線失敗的原因：她用的是 AD 的新密碼，FortiGate 只認得本機帳號的舊密碼。',

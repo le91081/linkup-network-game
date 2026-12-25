@@ -1,6 +1,6 @@
 // 第五章補充：頻道寬度與 DFS — 三台 AP 都開 80 MHz 互相干擾，會議室那台用 DFS 頻道，雷達一來就斷線
 import { makeDevice as D, makeState, newSsid, setLine, cloneState } from '../engine/model.js';
-import { DFS, portalAccept, transact, runObjective, settle } from '../engine/sim.js';
+import { DFS, blockOf, portalAccept, transact, runObjective, settle } from '../engine/sim.js';
 import { dev } from './util.js';
 
 const SSID = () => [newSsid({ name: 'Office', sec: 'wpa2wpa3', pass: 'Office#Wifi2026' })];
@@ -55,7 +55,7 @@ export const LEVELS32 = [
       {
         type: 'check', label: '三台 AP 都不用 DFS 頻道（不會被雷達打斷）',
         test(s) {
-          for (const id of APS) { const d = dev(s, id); if (DFS.has(+d.wifi.ch5)) return `${d.name} 用的是 DFS 頻道 ${d.wifi.ch5}：雷達一來就要換頻道，用戶端會斷線`; }
+          for (const id of APS) { const d = dev(s, id); const ch = +d.wifi.ch5, dfs = blockOf(ch, d.rt.width5 || 20).filter((c) => DFS.has(c)); if (dfs.length && !DFS.has(ch)) return `${d.name} 的主頻道 ${ch} 不是 DFS，可是 ${d.rt.width5} MHz 會佔到 ${dfs[0]} – ${dfs[dfs.length - 1]}，那一段是 DFS：雷達一來照樣要換頻道`; if (dfs.length) return `${d.name} 用的是 DFS 頻道 ${d.wifi.ch5}：雷達一來就要換頻道，用戶端會斷線`; }
           return true;
         },
       },

@@ -16,6 +16,7 @@ import { lookupRoute } from './l3.js';
 
 export const GRE_OVERHEAD = 24; // 外層 IP 20 + GRE 4
 export const NHRP_HOLD = 7200; // ip nhrp holdtime 的預設值
+export const RECUR_SEE = 10; // 路由表裡出現「經過 Tunnel 自己」的路之後，過多久 IOS 才發現、把 Tunnel 關掉（這段時間路由看得到，流量也還照原本的外層路徑走）
 export const RECUR_HOLD = 30; // 偵測到 recursive routing 之後，Tunnel 暫停多久才再試一次
 export const isTun = (i) => !!i && !!i.bind && i.bind.t === 'gre';
 export const tunMode = (i) => (i.tun && i.tun.mode) || 'gre';
@@ -245,8 +246,9 @@ export function greReach(state, list) {
     const rt = i.rt.tun;
     if (!rt.ok1 || rt.mode !== 'mgre') continue;
     const t = regs[kOf(d, i)] || {};
-    const dyn = ((i.nhrp && i.nhrp.mcast) || []).includes('dynamic');
+    const mc = (i.nhrp && i.nhrp.mcast) || [];
     for (const [sip, e] of Object.entries(t)) {
+      const dyn = mc.includes('dynamic') || mc.includes(fmtIp(e.nbma)); // 也可以一個一個寫：ip nhrp map multicast <spoke 的公用位址>
       const sd = state.devices[e.dev], si = sd && sd.ifaces.find((x) => x.id === e.iface);
       if (!si) continue;
       rt.peers.push({ ip: parseIp(sip), nbma: e.nbma, dev: e.dev, iface: e.iface, mcast: dyn, ok: true, kind: 'dyn', since: e.since, exp: e.since + e.hold });
@@ -298,19 +300,28 @@ export function greRecursion(state, list) {
   const recur = (state.dyn.greRecur ||= {}), now = state.clock;
   let hit = false;
   for (const { d, i } of list) {
-    const rt = i.rt.tun;
+    const rt = i.rt.tun, k = kOf(d, i);
     if (!rt.up) continue;
+    let looped = false;
     const dsts = rt.mode === 'mgre' ? rt.nhs.map((n) => n.nbma).filter((x) => x != null) : [rt.dst];
     for (const dst of dsts) {
       const r = lookupRoute(d, dst);
       if (!r || !isTun(r.iface)) continue;
-      const k = kOf(d, i), old = recur[k];
+      looped = true;
+      let old = recur[k];
+      if (!state.dyn.boot) {
+        if (!old || old.until != null) old = recur[k] = { seen: now, n: old ? old.n : 0 };
+        const at = old.seen + RECUR_SEE;
+        if (now < at) { rt.recurSeen = true; state.rt.pending.push({ at, dev: d.id, kind: 'tun', text: `${d.name}：往 ${i.label} 對端的路變成經過 ${r.iface.label} 自己` }); break; }
+      }
       recur[k] = { at: now, until: now + RECUR_HOLD, n: (old ? old.n : 0) + 1, via: r.iface.label, net: `${fmtIp(r.net)}/${r.bits}`, type: r.type };
       Object.assign(rt, { up: false, ok1: false, base: false, recur: true, why: `temporarily disabled due to recursive routing：往 ${fmtIp(dst)} 的最佳路由（${r.type} ${fmtIp(r.net)}/${r.bits}）走的是 ${r.iface.label}` });
       state.rt.pending.push({ at: now + RECUR_HOLD, dev: d.id, kind: 'tun', text: `${d.name}：${i.label} 因為 recursive routing 暫停中` });
       hit = true;
       break;
     }
+    // 還沒被關掉，路就先恢復正常了
+    if (!looped && recur[k] && recur[k].until == null) { if (recur[k].n) recur[k].until = -1; else delete recur[k]; }
   }
   return hit;
 }

@@ -174,6 +174,8 @@ function authKey(af, d, i) {
   const k = keys.slice().sort((x, y) => x.id - y.id)[0];
   return { mode: 'md5', id: k.id, str: k.str, chain: a.chain };
 }
+/** 介面實際生效的驗證（傳統模式與 named mode 都算）：{ mode: 'md5' | 'sha', id, str, chain }，沒有就是 null */
+export const eigrpAuthKey = (d, i) => authKey(V4, d, i);
 function authWhy(af, d, i, x, j) {
   const a = authKey(af, d, i), b = authKey(af, x, j);
   if (!a && !b) return '';
@@ -633,6 +635,8 @@ export function eigrpIfLines(state, d, longIf, { af = 4 } = {}) {
     const i = d.ifaces.find((x) => x.id === id);
     o.push(`${(i ? i.label : id).padEnd(23)}${String(f.peers).padStart(5)}        0/0       0/0           1       0/0           50           0`);
   }
+  // 沒有鄰居的介面：為什麼（真的設備要另外看 debug eigrp packets）
+  for (const [id, f] of Object.entries(e.ifs)) if (!f.passive) for (const w of f.why) o.push(`（${(d.ifaces.find((x) => x.id === id) || {}).label || id}：${w}）`);
   return o;
 }
 

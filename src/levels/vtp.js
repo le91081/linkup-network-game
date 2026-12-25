@@ -1,11 +1,11 @@
 // 第十章補充：VTP 的 revision 把整棟樓的 VLAN 蓋掉
 import { makeDevice as D, makeState, newIface } from '../engine/model.js';
 import { iosSession } from '../engine/ios.js';
-import { recompute, transact } from '../engine/sim.js';
+import { recompute, settle, transact } from '../engine/sim.js';
 import { cloneState } from '../engine/model.js';
 import { vtpOf, vtpSig } from '../engine/vtp.js';
 import { parseIp } from '../engine/ip.js';
-import { dev } from './util.js';
+import { dev, link } from './util.js';
 
 const typeIn = (s, id, lines) => { const S = iosSession(() => s.devices[id], () => s); for (const l of lines) S.exec(l); };
 const BLDG = [[10, 'SALES'], [20, 'RD'], [30, 'GUEST'], [100, 'SERVERS']];
@@ -96,17 +96,33 @@ export const LEVELS42 = [
       {
         type: 'check', label: '再接上一台網域也叫 CORP、revision 999 的交換器，大樓的 VLAN 也不會被蓋掉',
         test(s) {
-          const s2 = cloneState(s);
-          recompute(s2);
-          const x = s2.devices.lab;
-          x.sw.vlans = [{ id: 1, name: 'default' }, { id: 99, name: 'LAB' }];
-          x.sw.vtp = { mode: 'server', domain: 'CORP', pass: '', ver: 1, rev: 999 };
-          x.sw.vtp.sig = vtpSig(x);
-          recompute(s2);
-          const c = s2.devices.core;
-          if (!c.sw.vlans.some((v) => v.id === 10)) return `Core 的 VLAN 被 revision 999 的通告整份取代了（Core 現在的 revision ${vtpOf(c).rev}）：網域要設 VTP 密碼，不知道密碼的交換器才改寫不了`;
-          const t = transact(s2, 'pcs', { proto: 'icmp', dst: parseIp('10.10.100.10'), quiet: true });
-          return t.ok || `業務 PC 連不到伺服器：${t.reason}`;
+          const bldg = ['core', 'acc1', 'acc2'];
+          // 插在 SW-LAB 現在的位置，或 ACC2 上另一個空的埠
+          for (const other of [false, true]) {
+            const s2 = cloneState(s);
+            recompute(s2);
+            const x = s2.devices.lab, at = (c) => [c.a, c.b].find((e) => e.dev === 'acc2'), used = new Set(s2.cables.map(at).filter(Boolean).map((e) => e.port));
+            let where = 'SW-LAB 現在接的埠';
+            if (other) {
+              const free = s2.devices.acc2.ports.filter((p) => p.media === 'rj45').map((p) => p.id).filter((p) => !used.has(p)).pop();
+              if (!free) break;
+              where = `ACC2 的 ${free}`;
+              s2.cables = s2.cables.filter((c) => ![c.a, c.b].some((e) => e.dev === 'lab' && e.port === 'Gi0/10'));
+              link(s2, 'acc2:' + free, 'lab:Gi0/10');
+            }
+            Object.assign(x.sw.ports['Gi0/10'], { mode: 'trunk', allowed: 'all', native: 1, shut: false });
+            x.sw.vlans = [{ id: 1, name: 'default' }, { id: 99, name: 'LAB' }];
+            x.sw.vtp = { mode: 'server', domain: 'CORP', pass: '', ver: 1, rev: 999 };
+            x.sw.vtp.sig = vtpSig(x);
+            settle(s2);
+            const hit = bldg.map((id) => s2.devices[id]).find((d) => BLDG.some(([v]) => !d.sw.vlans.some((y) => y.id === v)));
+            if (hit) return `接在${other ? ' ' : ''}${where}：${hit.name} 的 VLAN 被 revision 999 的通告整份取代了（現在的 revision ${vtpOf(hit).rev}）。網域要設 VTP 密碼，不知道密碼的交換器才改寫不了`;
+            const t = transact(s2, 'pcs', { proto: 'icmp', dst: parseIp('10.10.100.10'), quiet: true });
+            if (!t.ok) return `接在${other ? ' ' : ''}${where}之後，業務 PC 連不到伺服器：${t.reason}`;
+          }
+          // 大樓的交換器彼此還要能同步：密碼要一樣（全部改成 transparent 或 off 就不用）
+          const on = bldg.map((id) => dev(s, id)).filter((d) => !['transparent', 'off'].includes(vtpOf(d).mode)), odd = on.find((d) => vtpOf(d).pass !== vtpOf(on[0]).pass);
+          return !odd || `${on[0].name} 和 ${odd.name} 的 VTP 密碼不一樣：以後在 Core 新增 VLAN，${odd.name} 不會跟著更新`;
         },
       },
     ],

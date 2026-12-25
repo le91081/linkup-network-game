@@ -54,6 +54,30 @@ export function lineDiff(A, B) {
   return out;
 }
 
+/** 三方合併：base → ours 和 base → theirs 的修改放在一起；改到同一個地方（而且改法不同）就是衝突，回傳 null */
+export function merge3(base, ours, theirs) {
+  // 每一邊的修改：base 的 [a, z) 換成 text
+  const edits = (to) => {
+    const out = [];
+    let cur = null;
+    for (const x of lineDiff(base, to)) {
+      if (x.op === ' ') { cur = null; continue; }
+      if (!cur) out.push((cur = { a: x.a, z: x.a, text: [] }));
+      if (x.op === '-') cur.z = x.a + 1; else cur.text.push(x.text);
+    }
+    return out;
+  };
+  const A = edits(ours), B = edits(theirs), all = [...A];
+  for (const e of B) {
+    const hit = A.find((x) => x.a <= e.z && e.a <= x.z);
+    if (!hit) all.push(e); else if (!(hit.a === e.a && hit.z === e.z && hit.text.join('\n') === e.text.join('\n'))) return null;
+  }
+  const out = [];
+  let k = 0;
+  for (const e of all.sort((x, y) => x.a - y.a)) { out.push(...base.slice(k, e.a), ...e.text); k = e.z; }
+  return [...out, ...base.slice(k)];
+}
+
 /** unified diff 的區塊（前後各 3 行）：[{ head, rows }] */
 function hunks(A, B) {
   const d = lineDiff(A, B), out = [];
@@ -206,7 +230,7 @@ export function git(state, devId, args) {
   const H = head(g);
   switch (sub) {
     case undefined: case 'help': case '--help':
-      ['usage: git <command> [<args>]', '', '這個模擬支援：', '   status     顯示工作目錄的狀態', '   diff       顯示差異（git diff、git diff --staged、git diff HEAD~1 HEAD、-- <檔名>）', '   add        把變更加進暫存區（git add core.cfg、git add -A）', '   commit     提交（git commit -m "說明"，-a 自動加入已追蹤的檔案）', '   restore    放棄工作目錄的修改（git restore <檔名>、--staged）', '   log        提交紀錄（--oneline、-p、-n 3、-- <檔名>）', '   show       顯示一筆提交與它的差異（git show HEAD~1、git show <編號>:<檔名>）', '   blame      每一行最後是哪一筆提交、誰改的'].forEach((l) => P(l));
+      ['usage: git <command> [<args>]', '', '這個模擬支援：', '   status     顯示工作目錄的狀態', '   diff       顯示差異（git diff、git diff --staged、git diff HEAD~1 HEAD、-- <檔名>）', '   add        把變更加進暫存區（git add core.cfg、git add -A）', '   commit     提交（git commit -m "說明"，-a 自動加入已追蹤的檔案）', '   restore    放棄工作目錄的修改（git restore <檔名>、--staged）', '   revert     用一筆新的提交退回某一筆的修改（git revert HEAD、git revert <編號>）', '   log        提交紀錄（--oneline、-p、-n 3、-- <檔名>）', '   show       顯示一筆提交與它的差異（git show HEAD~1、git show <編號>:<檔名>）', '   blame      每一行最後是哪一筆提交、誰改的'].forEach((l) => P(l));
       return out;
     case '--version': case 'version': P('git version 2.43.0'); return out;
     case 'status': {
@@ -258,6 +282,31 @@ export function git(state, devId, args) {
       const c = makeCommit(g, { ...USER, t: state.clock, msg: String(msg).trim(), files: { ...g.index } });
       P(`[main ${short(c.id)}] ${c.msg.split('\n')[0]}`);
       statLines(staged).slice(-1).forEach((l) => P(l.t));
+      return out;
+    }
+    case 'revert': {
+      const r = pos[0];
+      if (!r) { P('usage: git revert [--[no-]edit] [-n] [-m <parent-number>] [-s] [-S[<keyid>]] <commit>...', 'bad'); return out; }
+      const c = rev(g, r);
+      if (!c) { P(`fatal: bad revision '${r}'`, 'bad'); return out; }
+      const from = c.files, to = (parentOf(g, c) || { files: {} }).files, next = { ...g.index };
+      const touched = [...new Set([...Object.keys(from), ...Object.keys(to)])].filter((f) => from[f] !== to[f]).sort();
+      const dirty = touched.filter((f) => g.index[f] !== H.files[f] || g.wt[f] !== g.index[f]);
+      if (dirty.length) { P('error: Your local changes to the following files would be overwritten by merge:', 'bad'); for (const f of dirty) P('\t' + f, 'bad'); P('Please commit your changes or stash them before you merge.', 'bad'); P('Aborting', 'bad'); P('fatal: revert failed', 'bad'); return out; }
+      for (const f of touched) {
+        const m = merge3(lines(from[f]), lines(H.files[f]), lines(to[f]));
+        if (!m) { P(`Auto-merging ${f}`); P(`CONFLICT (content): Merge conflict in ${f}`, 'bad'); P(`error: could not revert ${short(c.id)}... ${c.msg.split('\n')[0]}`, 'bad'); P('（後來的提交又改過同一個地方，沒辦法自動退回；這個模擬不會留下衝突標記，檔案維持原狀）', 'hint'); return out; }
+        if (to[f] == null && !m.length) delete next[f]; else next[f] = m.join('\n') + '\n';
+      }
+      const staged = statFiles(H.files, next);
+      if (!staged.length) { P('On branch main'); P('nothing to commit, working tree clean'); return out; }
+      for (const f of touched) if (next[f] == null) delete g.wt[f]; else g.wt[f] = next[f];
+      g.index = next;
+      if (flags.some((x) => x === '-n' || x === '--no-commit')) return out;
+      const subj = c.msg.split('\n')[0], n = makeCommit(g, { ...USER, t: state.clock, msg: `Revert "${subj}"\n\nThis reverts commit ${c.id}.`, files: { ...g.index } });
+      P(`[main ${short(n.id)}] Revert "${subj}"`);
+      statLines(staged).slice(-1).forEach((l) => P(l.t));
+      P('（退回的只有 Git 裡的檔案：設備上的設定不會跟著改，要自己登入改回去）', 'hint');
       return out;
     }
     case 'log': {
