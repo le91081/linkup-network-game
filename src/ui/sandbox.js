@@ -91,7 +91,7 @@ export function renderSandbox(app) {
     (app.state.goals ||= []).push({ ...splitTest(sbx.type), from: sbx.from, to: sbx.to, expect, ...(sbx.type === 'speed' ? { min: 100 } : {}) });
     app.results = [];
     app.changed();
-    renderSandbox(app);
+    app.renderMissionNow(); // 整個面板重畫，連最上面的「任務／知識庫」
   };
   const file = h('input', { type: 'file', accept: '.json,application/json', style: { display: 'none' } });
   file.addEventListener('change', () => {

@@ -115,9 +115,13 @@ test('自由模式：放設備、拖曳接線、設定 IP、存目標並通過�
   }
   expect(await scan(page, '#panel', '自由模式的設備面板')).toEqual([]);
 
-  // 存成「應該要通」的目標，再一鍵執行
+  // 存成「應該要通」的目標，再一鍵執行；最上面的「任務／知識庫」要還在
+  const parts = () => page.locator('#mission').evaluate((e) => [...e.children].map((c) => c.classList[c.classList.length - 1]));
+  const before = await parts();
+  expect(before).toContain('m-tabs');
   await page.locator('#mission button', { hasText: '應該要通' }).click();
   await expect(page.locator('#mission .goal')).toHaveCount(1);
+  expect(await parts()).toEqual(before);
   await page.locator('#mission .m-foot button', { hasText: '執行全部目標' }).click();
   await expect(page.locator('#mission .goal .obj.pass')).toHaveCount(1, { timeout: 30000 });
 
@@ -250,7 +254,9 @@ test('自由模式：填完關卡名稱直接按「存成自訂關卡」，第�
   await page.keyboard.type('一次就存');
   // 還有一次延後的重畫在等：不能在按下與放開之間把按鈕換掉
   await page.evaluate(() => window.linkup.renderMissionIdle());
-  const b = await box.locator('button', { hasText: '存成自訂關卡' }).boundingBox();
+  const save = box.locator('button', { hasText: '存成自訂關卡' });
+  await save.scrollIntoViewIfNeeded(); // 下面直接用座標按，要先捲到看得到的地方
+  const b = await save.boundingBox();
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
   await page.mouse.down();
   await page.evaluate(() => { window.linkup.tick(1); return new Promise((r) => { setTimeout(r, 120); }); });
