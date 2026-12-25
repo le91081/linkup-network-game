@@ -79,6 +79,7 @@
 | 68 | 第 67 階段查到的 5 項（沒有新關卡，每一項都有單元測試）：nslookup / host 指定要問的伺服器；沒有開轉送的 DNS 對別的名稱回 REFUSED；dig 的輸出選項（`+noall +answer` 這些）與一次查好幾個名稱；NX-OS 的 show ip arp（Flags、context、`vrf all`）；同一關裡重複的主機名稱改用設備的代號 | — | 做第 67 階段時查到和真的不一樣、會影響關卡或常用指令的地方；使用者決定照建議做 |
 | 69 | 第 68 階段查到的 2 項（沒有新關卡，每一項都有單元測試）：IOS / IOS XE 的 show ip arp 沒寫 vrf 只列全域路由表、可以指定 vrf 與位址；dig 的 `+tcp`、`+norecurse`、`+trace`，網際網路上多了根、TLD 與各網域的權威伺服器 | — | 做第 68 階段時查到和真的不一樣、會影響關卡或常用指令的地方；使用者決定兩項都做 |
 | 70 | 再檢查一次之後的建議：關卡選單搜尋內文；故障演練多 28 種故障、多 32 關可以練；複選題與 56 題新題目；NX-OS 的排程與設備上的 Python、MDS 的升級與安全、UCS 的帳號與角色；第 20 章三關總驗收 | 4-15、4-16、4-17、20-3、20-4、20-5、21-11 | 你要再檢查一次並提建議，決定指令留到最後、先做其他的 |
+| 71 | 工作上最常打的指令：Catalyst、路由器與 Nexus 的查看指令，NX-OS 的 OSPF 寫法，`clear line` | — | 上一批刻意留到最後的一項 |
 
 ## 文件整理（2026-12-18）
 
@@ -386,3 +387,14 @@
 - 做的時候發現的三個遊戲自己的錯，直接修好：(e2) DHCP relay 的回覆沒有檢查 DHCP snooping，上行沒有 trust 照樣拿得到 IP；(e3) UCS Manager 裡從本機磁碟開機的刀鋒寫成「從 SAN 開機（0 條路徑）」；(e4) MDS 登入時打的密碼直接顯示在輸入框
 - 知識庫多四則（設備上的自動化、MDS 的升級、儲存網路的安全、UCS 的帳號與角色），證照對照表與學習路線登記了新的關卡
 - 測試：單元測試新的兩段（26 項）；瀏覽器端測試多一個檔（e2e/ui-stage72.spec.mjs，8 項）。完整的測試：單元測試 4759 項、瀏覽器端測試 1105 項全部通過
+
+## 第 71 階段：常用的指令（2026-12-25）
+
+真的設備上天天打、遊戲裡卻說不認識的指令。先列清單再做，冷門的（`show platform`、`show dtp interface`）不做：
+
+- (f1) Catalyst 與路由器（ui/cli-common.js）：`show vlan`、`show vlan id <N>`、`show mac address-table dynamic`（可以再加 vlan、address、interface）、`show authentication sessions`、`show lacp neighbor`、`show ip dhcp pool`、`show ip cef [<位址>]`、`show line`、`show privilege`、`clear line`。被 `clear line` 清掉的 SSH，另一端打下一行才發現斷線
+- (f2) Nexus：`show vlan`、`show feature`、`show module`、`show ip ospf neighbors`、`show bgp ipv4 unicast summary`、`show hsrp brief`、`show logging last <N>`、`show running-config diff | bgp | ospf`、`clear ip arp`。`show ip bgp summary` 與 `show ip ospf neighbor` 在 Nexus 上改成 NX-OS 的格式
+- (f3) NX-OS 的 OSPF 寫在介面底下：`ip router ospf <程序> area <區域>`、`ip ospf passive-interface`；running-config 照這個格式印（以前印的是 IOS 的 `network … area`）。打 IOS 的寫法會說明 NX-OS 怎麼寫
+- 做的時候看到的一個小錯：(f4) `show inventory` 的說明印兩次廠牌（Cisco Cisco ISR 4331）
+- 新的 19 個查看指令在 238 關的每一台 Cisco 設備上各跑一次（約一萬次），沒有當掉、沒有印出 undefined
+- 測試：單元測試新的一段（19 項）；瀏覽器端測試多一個檔（e2e/ui-stage73.spec.mjs，3 項）。完整的測試：單元測試 4778 項、瀏覽器端測試 1111 項全部通過

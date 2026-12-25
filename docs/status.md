@@ -9,7 +9,7 @@
 | 項目 | 現況 |
 | --- | --- |
 | 內容 | 22 章 238 關、知識庫 214 則（12 類）、題庫 353 題、證照對照表 7 種 |
-| 測試 | 引擎測試、ESLint、1105 個瀏覽器端測試全部通過 |
+| 測試 | 引擎測試、ESLint、1111 個瀏覽器端測試全部通過 |
 
 ## 這份文件的寫法
 
@@ -94,7 +94,7 @@
 | 管理距離與浮動靜態路由 | 同一個目的地有好幾個來源時，管理距離小的進路由表；AD 比較大的靜態路由平常不用，主線的介面斷了才接手；AD 255 是「不可信」，永遠不會放進路由表 | 7-3、19-6 |
 | 回程路由檢查 | 去程通、回程不通時會分開說明 | 3-2、10-3 |
 | 跨 VLAN 路由 | 子介面 (router-on-a-stick，要先 `encapsulation dot1Q` 才能設 IP 位址)、SVI、routed port (`no switchport`) | 2-4、4-1 |
-| OSPF 單一區域 | `network` 敘述或介面上的 `ip ospf … area`、cost、`default-information originate`；鄰居建立（乙太網路要等 40 秒的 Wait timer、點對點約 4 秒）、Dead timer 40 秒 | 4-2、8-5 |
+| OSPF 單一區域 | `network` 敘述或介面上的 `ip ospf … area`（Nexus 是 `ip router ospf … area`，被動介面也寫在介面底下）、cost、`default-information originate`；鄰居建立（乙太網路要等 40 秒的 Wait timer、點對點約 4 秒）、Dead timer 40 秒 | 4-2、8-5 |
 | TTL 與路徑追蹤 | TTL 逐站遞減，起始值依作業系統（Linux 64、Cisco / FortiGate 255），ping 顯示回應真正剩下的值；主機有 `traceroute`，網際網路上的目的地在業者的閘道之後還有幾站；TTL 在路上用完的那一站回 ICMP Time Exceeded（真的封包），`ping -t <TTL>`；路由迴圈時 TTL 真的一圈一圈減到 0，`ping` 印 `Time to live exceeded`（IOS 是 `&`） | 10-3、18-1 |
 | OSPF 進階 | DR / BDR 選舉（priority、Router ID、不搶位、BDR 升上來、`clear ip ospf process`）、Router ID 在程序啟動時決定（Loopback）、Router ID 重複、`passive-interface [default]`、Hello / Dead 可調、network type（broadcast、point-to-point、point-to-multipoint：不選 DR、每個鄰居一條點對點、只通告自己的 /32、Hello / Dead 30 / 120；部分互通的網段（E-Tree、Private VLAN）上 broadcast 的 DR 選到聽不到的那一台、下一站是到不了的鄰居）、明文與 MD5 驗證、MTU 不一致卡在 EXSTART、參考頻寬、多區域與 ABR、`area range` 彙總、O IA 與 O*E2；stub / totally stubby / NSSA / totally NSSA（Hello 的選項位元要一致、ABR 送預設的 Summary LSA、`default-cost`、Type-7 的 O N1 / N2、Router ID 最大的 NSSA ABR 轉成 Type-5 並帶 forwarding address、`default-information-originate`、`no-redistribution`）；`show ip ospf` / `neighbor` / `interface` / `database` | 13-1 – 13-3、13-7、13-8、13-15 |
 | ECMP（等價多路徑） | cost 一樣的路最多 `maximum-paths` 條（預設 4）一起放進路由表；依來源與目的位址雜湊（CEF 的 per-destination），同一對位址永遠走同一條 | 13-2、21-1、22-4 |
@@ -317,7 +317,7 @@
 | --- | --- | --- |
 | 圖形介面 | 每一種設備都有對應的設定頁面與即時狀態 | — |
 | IOS CLI | 模式切換（巢狀的子模式 `exit` 一次回一層，不認得的指令先往上一層找）、縮寫、`no`、Tab 補齊、`?` 說明、`do show`、管線過濾（include / exclude / begin / section / count）、一次貼上多行 | — |
-| IOS 的查看指令 | 兩百八十多個 `show` 指令，包含 MAC 位址表、NAT 轉換表、IPsec SA、時鐘、NTP、紀錄、介面計數器、SPAN、登入的使用者、flash、開機設定、SSH、SNMP | 10-2 |
+| IOS 的查看指令 | 三百一十多個 `show` 指令，包含 VLAN、MAC 位址表、CEF、DHCP 位址池、LACP 的鄰居、Nexus 的 feature 與 running-config diff、NAT 轉換表、IPsec SA、時鐘、NTP、紀錄、介面計數器、SPAN、登入的使用者、flash、開機設定、SSH、SNMP | 10-2 |
 | 設定可以整份貼回 | 測試對 503 台 Cisco 設備、32 台 FortiGate 逐一驗證（每一關解答裡的每一台） | — |
 | running / startup-config | `write memory`、`reload`、未存檔的提示、斷電後回到上一次存檔 | 11-1 |
 | FortiOS CLI | `config` / `edit` / `set` / `next` / `end`、`show`、`get`、`diagnose`、`execute ping` | — |
@@ -426,7 +426,7 @@
 | --- | --- | --- |
 | 引擎測試 | 關卡重播、負面案例、故障情境、CLI 來回驗證、時鐘、頻寬、資料檢查；逐關檢查：每一關常見的「其實沒解好」與「正確但不同的寫法」各跑一次 | — |
 | 建置 | `vite build` | — |
-| 瀏覽器端測試 | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 1075 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 1000 個約 15 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
+| 瀏覽器端測試 | Playwright（用電腦上已裝的 Chrome，不下載瀏覽器）：每一關每台設備的每個分頁、解完到過關視窗、真的點擊與打字、各種模式，1440×900 與 1024×768，共 1111 個測試。測的是打包好的版本（`vite build --mode e2e` → `dist-e2e/`，附 source map）：開發伺服器每頁要抓 280 多個檔、又是單一執行緒，平行數開再多都卡在它；平行數跟著 CPU（邏輯核心數的一半，最多 8 個），trace 只在重試時錄，重跑才過的測試一樣算失敗。8 核心 16 執行緒的電腦上整套從 27 分鐘（3 個平行、開發伺服器、每個測試都錄 trace）降到 8 分鐘（當時 687 個測試；現在 1000 個約 15 分鐘）。`PW_DEV=1` 改用開發伺服器、`PW_WORKERS` 指定平行數。測試要呼叫引擎或介面的函式時走 `window.linkup.engine` / `window.linkup.hud`，不在頁面裡 import 原始檔 | — |
 | 靜態檢查 | ESLint 9（`npm run lint`）：`eslint.config.js` 用 recommended 的規則，瀏覽器、Node、Service Worker 各自的全域變數；沒用到的參數不算（面板函式的介面一致），中文的全形空白與比對命令列輸出的多個空白是故意的。第一次跑抓到的真正問題：Linux 終端機的 `sudo ip link set … mtu` 與 `sudo ip route flush cache` 用到另一個函式裡的 `sudo`（一執行就 ReferenceError）、`show cdp neighbors` 定義了兩次（前面那個舊的從來沒有用到）、return 之後到不了的程式、六十幾個沒用到的 import 與變數，都已經修好 | — |
 | 模組拆分 | `sim.js` 原本 3200 行，依層級拆成 `engine/sim/` 底下的模組（拆開時 12 個：core、phys、l2、wifi、l3、tunnels、auth、forward、transact、resolve、objectives、bandwidth；後來多了 gre、mcast，現在 14 個）；`sim.js` 只留重新計算與模擬時鐘（現在約 370 行），拆開時匯出和之前一模一樣的 71 個公開名稱，其他程式不用改 | — |
 | 打包體積 | 分成 three.js、引擎、題庫與知識庫、介面幾個檔案，nmap 的 OS 資料庫用到 `-O` 才載入，關卡一章一個分塊（見「延遲載入」）；改關卡時不用重新下載 three.js 與引擎 | — |

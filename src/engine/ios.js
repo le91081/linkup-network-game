@@ -10,7 +10,7 @@ import { ICMP6_TYPES } from './sim6.js';
 import { newIface, cloneState, CATALOG, makeDevice, defaultPortMode } from './model.js';
 import { cdpCfg, lldpCfg, portNd, setPortNd, speaksCdp, clearNeighbors, CDP_TIMER, CDP_HOLD, LLDP_TIMER, LLDP_HOLD } from './disc.js';
 import { parseDscp, dscpName, COS_DSCP_DEFAULT } from './qos.js';
-import { clearOspfProcess, clearOspfAll, ospfProc, ospfKeys, ospfProcs } from './ospf.js';
+import { clearOspfProcess, clearOspfAll, ospfArea, ospfProc, ospfKeys, ospfProcs } from './ospf.js';
 import { parseComm } from './bgp.js';
 import { transfer as transferFile, configFile, ensureFlash, flashFree, flashPath, fsName, IMAGES, PLATFORM, PLATFORM_NAME, fmtBytes, pkgFiles, pkgConfFile, pkgNames, buildOf, installedImgs, iosSshVer } from './files.js';
 import { recompute, ospfOn, ikeVer, isTun, tunMode, transact } from './sim.js';
@@ -168,6 +168,11 @@ export function startupConfig(state, dev) {
   restoreStartup(s2.devices[dev.id]);
   recompute(s2);
   return runningConfig(s2, s2.devices[dev.id]);
+}
+/** no feature ospf：OSPF 的設定全部拿掉（介面底下的也是） */
+function dropOspf(d) {
+  for (const k of Object.keys(d)) if (/^ospf(?!6)/.test(k)) delete d[k];
+  for (const i of d.ifaces) { i.ospf = false; for (const k of Object.keys(i)) if (/^ospf(?!6)./.test(k)) delete i[k]; }
 }
 /** running-config 有沒有還沒存檔的變更 */
 export function iosDirty(state, dev) {
@@ -830,6 +835,30 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
   const onL3Addr = (fn) => onL3((i, t) => noEncap(t) || fn(i, t));
   let ipAddrCmd = null; // ip address <ip> <mask> 的處理函式（NX-OS 的 ip address <ip>/<長度> 轉過來用）
   // vpc N / vpc peer-link：要在 interface port-channel 底下、feature vpc 啟用之後
+  /** 介面底下啟用 OSPF（IOS：ip ospf <程序> area <區域>；NX-OS：ip router ospf <程序> area <區域>，區域也可以寫 0.0.0.0） */
+  const ospfArea1 = (pid, a) => {
+    const area = /^\d+$/.test(a) ? +a : parseIp(a);
+    if (area == null) return err('區域請寫數字，例如 area 0');
+    return onL3((i) => {
+      // 介面在 VRF 裡：程序要是那個 VRF 的（router ospf <pid> vrf <名稱>）；全域的介面不能用 VRF 的程序
+      const d = dev(), mine = i.vrf ? (d.ospfVrf || {})[i.vrf] : null;
+      const owner = Object.entries(d.ospfVrf || {}).find(([, c]) => +c.pid === +pid);
+      if (i.vrf && !mine) return err(`% ${i.label} 在 VRF ${i.vrf} 裡：先用 router ospf <程序> vrf ${i.vrf} 建立這個 VRF 的 OSPF 程序`);
+      if (i.vrf && +mine.pid !== +pid) return err(`% ${i.label} 在 VRF ${i.vrf} 裡，那個 VRF 的 OSPF 程序是 ${mine.pid}，不是 ${pid}`);
+      if (!i.vrf && owner) return err(`% OSPF 程序 ${pid} 屬於 VRF ${owner[0]}，${i.label} 在全域的路由表`);
+      i.ospf = true; i.ospfArea = area;
+      return undefined;
+    });
+  };
+  /** 這個介面是不是 OSPF 的被動介面（NX-OS 寫在介面底下） */
+  const setPassive = (i, on) => {
+    const d = dev(), c = i.vrf ? (d.ospfVrf || {})[i.vrf] : d;
+    if (!c) return err(`% ${i.label} 在 VRF ${i.vrf} 裡，那個 VRF 還沒有 OSPF 程序`);
+    const key = c.ospfPassiveDefault ? 'ospfNoPassive' : 'ospfPassive', add = c.ospfPassiveDefault ? !on : on;
+    c[key] = (c[key] || []).filter((x) => x !== i.id);
+    if (add) c[key].push(i.id);
+    return undefined;
+  };
   const vpcIf = (fn) => (!(dev().features || {}).vpc ? err('% Invalid command at \'^\' marker.（先啟用 feature vpc）') : S.cur.some((t) => !t.po) ? err('% vpc 要在 interface port-channel <N> 底下設定') : onL2(fn));
   // 已經加密 / 雜湊過的輸入（type 5、7、9：貼回設定檔時）量不出長度，不檢查
   const minLenErr = (p, t) => { const n = +((dev().mgmt || {}).minLen || 0); if (t && t.length >= 2 && /^[579]$/.test(t[0])) return null; return n && String(p).length < n ? err(`% Password too short - must be at least ${n} characters. Password configuration failed`) : null; };
@@ -1114,16 +1143,12 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ['no ip helper-address [...]', () => onL3((i) => { i.helper = ''; })],
     ['ip ospf cost <n>', ([n]) => (+n >= 1 && +n <= 65535 ? onL3((i) => { i.ospfCost = String(+n); }) : err('cost 必須是 1 – 65535'))],
     ['no ip ospf cost', () => onL3((i) => { i.ospfCost = ''; })],
-    ['ip ospf <pid> area <a>', ([pid, a]) => (/^\d+$/.test(a) ? onL3((i) => {
-      // 介面在 VRF 裡：程序要是那個 VRF 的（router ospf <pid> vrf <名稱>）；全域的介面不能用 VRF 的程序
-      const d = dev(), mine = i.vrf ? (d.ospfVrf || {})[i.vrf] : null;
-      const owner = Object.entries(d.ospfVrf || {}).find(([, c]) => +c.pid === +pid);
-      if (i.vrf && !mine) return err(`% ${i.label} 在 VRF ${i.vrf} 裡：先用 router ospf <程序> vrf ${i.vrf} 建立這個 VRF 的 OSPF 程序`);
-      if (i.vrf && +mine.pid !== +pid) return err(`% ${i.label} 在 VRF ${i.vrf} 裡，那個 VRF 的 OSPF 程序是 ${mine.pid}，不是 ${pid}`);
-      if (!i.vrf && owner) return err(`% OSPF 程序 ${pid} 屬於 VRF ${owner[0]}，${i.label} 在全域的路由表`);
-      i.ospf = true; i.ospfArea = +a;
-      return undefined;
-    }) : err('區域請寫數字，例如 area 0'))],
+    ['ip router ospf <pid> area <a>', ([pid, a]) => (isNexus(dev()) ? ospfArea1(pid, a) : err('% Invalid input detected：ip router ospf 是 NX-OS 的指令（IOS 用 ip ospf <程序> area <區域>）'))],
+    ['no ip router ospf <pid> area <a>', () => (isNexus(dev()) ? onL3((i) => { i.ospf = false; delete i.ospfArea; }) : err('% Invalid input detected：ip router ospf 是 NX-OS 的指令'))],
+    // NX-OS：被動介面寫在介面底下（router ospf 底下只有 passive-interface default）
+    ['ip ospf passive-interface', () => (isNexus(dev()) ? onL3((i) => setPassive(i, true)) : err('% Invalid input detected：這是 NX-OS 的寫法（IOS 在 router ospf 底下 passive-interface <介面>）'))],
+    ['no ip ospf passive-interface', () => (isNexus(dev()) ? onL3((i) => setPassive(i, false)) : err('% Invalid input detected：這是 NX-OS 的寫法（IOS 在 router ospf 底下 no passive-interface <介面>）'))],
+    ['ip ospf <pid> area <a>', ([pid, a]) => (isNexus(dev()) ? err(`% Invalid command at '^' marker.（NX-OS 是 ip router ospf ${pid} area ${a}）`) : ospfArea1(pid, a))],
     ['no ip ospf <pid> area <a>', () => onL3((i) => { i.ospf = false; delete i.ospfArea; })],
     ['ip ospf priority <n>', ([n]) => (+n >= 0 && +n <= 255 && /^\d+$/.test(n) ? onL3((i) => { if (+n === 1) delete i.ospfPrio; else i.ospfPrio = +n; }) : err('priority 的範圍是 0 – 255（0 表示永遠不當 DR / BDR）'))],
     ['no ip ospf priority [...]', () => onL3((i) => { delete i.ospfPrio; })],
@@ -2424,7 +2449,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       (dev().features ||= {})[k] = true;
       return undefined;
     }],
-    ['no feature <...>', ([f]) => { const k = f.trim().toLowerCase(); if (dev().features) delete dev().features[k]; if (k === 'scheduler') delete dev().sched; nxvFeatureOff(dev(), k); return undefined; }],
+    ['no feature <...>', ([f]) => { const k = f.trim().toLowerCase(); if (dev().features) delete dev().features[k]; if (k === 'scheduler') delete dev().sched; if (k === 'ospf') dropOspf(dev()); nxvFeatureOff(dev(), k); return undefined; }],
     ['vrf context <v>', ([v]) => {
       if (!isNexus(dev())) return err('% Invalid input detected：vrf context 是 NX-OS 的指令（IOS 用 vrf definition）');
       const vs = (dev().vrfs ||= {});
@@ -4062,6 +4087,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
     ],
     router: [
       ['network <ip> <wild> area <a>', ([ip, wild, a]) => {
+        if (isNexus(dev())) return err(`% Invalid command at '^' marker.（NX-OS 的 OSPF 沒有 network 敘述：在介面底下 ip router ospf 1 area ${a}）`);
         const net = parseIp(ip), bits = wildBits(wild);
         if (net == null || bits == null) return err('用法：network <網段> <萬用遮罩> area 0，例如 network 10.0.0.0 0.0.0.255 area 0');
         const d = dev(), c = oc(), area = +(a || 0);
@@ -4136,8 +4162,8 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       ['no mpls ldp autoconfig [...]', () => { delete dev().ldpAuto; }],
       ['no bfd all-interfaces', () => { delete oc().bfdAll; }],
       ['no passive-interface default', () => { const c = oc(); delete c.ospfPassiveDefault; delete c.ospfNoPassive; }],
-      ['passive-interface <...>', ([t]) => { const i = ifByName(t); if (isErr(i)) return i; const c = oc(); if (c.ospfPassiveDefault) c.ospfNoPassive = (c.ospfNoPassive || []).filter((x) => x !== i.id); else if (!(c.ospfPassive ||= []).includes(i.id)) c.ospfPassive.push(i.id); return undefined; }],
-      ['no passive-interface <...>', ([t]) => { const i = ifByName(t); if (isErr(i)) return i; const c = oc(); if (c.ospfPassiveDefault) { if (!(c.ospfNoPassive ||= []).includes(i.id)) c.ospfNoPassive.push(i.id); } else c.ospfPassive = (c.ospfPassive || []).filter((x) => x !== i.id); return undefined; }],
+      ['passive-interface <...>', ([t]) => { if (isNexus(dev())) return err(`% Invalid command at '^' marker.（NX-OS 寫在介面底下：interface ${t} → ip ospf passive-interface）`); const i = ifByName(t); if (isErr(i)) return i; const c = oc(); if (c.ospfPassiveDefault) c.ospfNoPassive = (c.ospfNoPassive || []).filter((x) => x !== i.id); else if (!(c.ospfPassive ||= []).includes(i.id)) c.ospfPassive.push(i.id); return undefined; }],
+      ['no passive-interface <...>', ([t]) => { if (isNexus(dev())) return err(`% Invalid command at '^' marker.（NX-OS 寫在介面底下：interface ${t} → no ip ospf passive-interface）`); const i = ifByName(t); if (isErr(i)) return i; const c = oc(); if (c.ospfPassiveDefault) { if (!(c.ospfNoPassive ||= []).includes(i.id)) c.ospfNoPassive.push(i.id); } else c.ospfPassive = (c.ospfPassive || []).filter((x) => x !== i.id); return undefined; }],
       ['auto-cost reference-bandwidth <n>', ([n]) => (+n >= 1 && +n <= 4294967 ? void (oc().ospfRefBw = +n === 100 ? undefined : +n) || '% OSPF: Reference bandwidth is changed.\n        Please ensure reference bandwidth is consistent across all routers.' : err('reference-bandwidth 的單位是 Mbps，範圍 1 – 4294967'))], // eslint-disable-line no-constant-binary-expression
       ['no auto-cost reference-bandwidth [...]', () => { delete oc().ospfRefBw; }],
       ['maximum-paths <n>', ([n]) => (+n >= 1 && +n <= 32 ? void (oc().ospfMaxPaths = +n === 4 ? undefined : +n) : err('maximum-paths 的範圍是 1 – 32'))],
@@ -5792,6 +5818,7 @@ export function iosSession(getDev, getState, who = null, opts = {}) {
       if (deny) { out.push(deny); return done(false); }
       aaaAccount(getState(), dev(), who, S.priv, text);
     }
+    if (S.mode === 'exec' && !isNexus(dev()) && /^sh(o|ow)?\s+priv(i(l(e(ge?)?)?)?)?$/i.test(text)) { out.push(`Current privilege level is ${S.priv}`); return done(false); }
     if (S.mode === 'exec' && S.priv < 15) {
       if (match(tok, 'enable') || match(tok, 'enable 15')) {
         if (who && who.eem) { S.priv = 15; return done(false); } // EEM 的工作階段：enable 不問密碼
@@ -6747,7 +6774,9 @@ export function runningConfig(state, dev) {
   if (isStack(dev)) o.push(...dev.stack.members.map((m) => `switch ${m.num} provision c9300-24t`), '!'); // 堆疊：每台成員的型號
   o.push(...sdwSystemLines(dev)); // SD-WAN 的 WAN Edge：system 區塊
   // NX-OS：feature 與 vPC domain
-  const feats = Object.keys(dev.features || {}).filter((k) => dev.features[k]).sort();
+  // 有 OSPF 的設定就一定有 feature ospf（圖形介面勾選 OSPF 的時候自動打開）
+  const nxOspf = isNexus(dev) && (dev.ifaces.some((i) => ospfOn(dev, i)) || (dev.ospfRedist || []).length);
+  const feats = [...new Set([...Object.keys(dev.features || {}).filter((k) => dev.features[k]), ...(nxOspf ? ['ospf'] : [])])].sort();
   if (dev.nvEvpn) o.push('nv overlay evpn');
   if (dev.esiMh) o.push('evpn esi multihoming');
   o.push(...msGlobalLines(dev));
@@ -7066,6 +7095,12 @@ export function runningConfig(state, dev) {
     if (i.ospfBfdOff) l.push(' ip ospf bfd disable');
     if (i.bfd) l.push(` bfd interval ${i.bfd.tx} min_rx ${i.bfd.rx} multiplier ${i.bfd.mult}`);
     if (ospfOn(dev, i) && i.ospfCost) l.push(` ip ospf cost ${i.ospfCost}`);
+    // NX-OS 的 OSPF 寫在介面底下（沒有 network 敘述，被動介面也在這裡）
+    if (isNexus(dev) && ospfOn(dev, i)) {
+      const c = i.vrf ? (dev.ospfVrf || {})[i.vrf] || {} : dev;
+      l.push(` ip router ospf ${i.vrf ? c.pid : 1} area ${fmtIp(ospfArea(dev, i))}`);
+      if (c.ospfPassiveDefault ? (c.ospfNoPassive || []).includes(i.id) : (c.ospfPassive || []).includes(i.id)) l.push(c.ospfPassiveDefault ? ' no ip ospf passive-interface' : ' ip ospf passive-interface');
+    }
     // 掛著的 ACL 是空的（還沒建、或被 no access-list 刪掉了）：那一行還在，只是等於全部放行
     if (i.aclIn && (i.aclIn.length || (i.aclNames && i.aclNames.in))) l.push(` ip access-group ${aclName(i, 'in')} in`);
     if (i.aclOut && (i.aclOut.length || (i.aclNames && i.aclNames.out))) l.push(` ip access-group ${aclName(i, 'out')} out`);
@@ -7291,6 +7326,7 @@ export function runningConfig(state, dev) {
     const os = dev.ifaces.filter((i) => (i.vrf || '') === vrf && i.ospf && i.rt && i.rt.ip != null && !stmts.some((n) => netOf(i.rt.ip, n.bits) === n.net))
       .sort((a, b) => netOf(a.rt.ip, a.rt.bits) - netOf(b.rt.ip, b.rt.bits));
     if (!vrf && !(os.length || stmts.length || (c.ospfRedist || []).length)) continue;
+    const nx = isNexus(dev); // NX-OS：介面與被動介面都寫在介面底下
     o.push(vrf ? `router ospf ${pid} vrf ${vrf}` : 'router ospf 1');
     if (c.ospfRid) o.push(` router-id ${c.ospfRid}`);
     for (const r of c.ospfRedist || []) o.push(redistLine(isNexus(dev) && r.src === 'connected' ? { ...r, src: 'direct' } : r, 'ospf'));
@@ -7305,10 +7341,10 @@ export function runningConfig(state, dev) {
     const ifl = (id) => longIf((dev.ifaces.find((x) => x.id === id) || { label: id }).label);
     if (c.bfdAll) o.push(' bfd all-interfaces');
     if (!vrf && dev.ldpAuto) o.push(...(dev.ldpAuto === true ? [' mpls ldp autoconfig'] : dev.ldpAuto.map((a) => ` mpls ldp autoconfig area ${a}`)));
-    if (c.ospfPassiveDefault) { o.push(' passive-interface default'); for (const id of c.ospfNoPassive || []) o.push(` no passive-interface ${ifl(id)}`); }
-    else for (const id of c.ospfPassive || []) o.push(` passive-interface ${ifl(id)}`);
-    for (const n of stmts) o.push(` network ${fmtIp(n.net)} ${wild(n.bits)} area ${+(n.area || 0)}`);
-    for (const i of os) o.push(i.bind.t === 'loop' ? ` network ${fmtIp(i.rt.ip)} 0.0.0.0 area ${+(i.ospfArea || 0)}` : ` network ${fmtIp(netOf(i.rt.ip, i.rt.bits))} ${wild(i.rt.bits)} area ${+(i.ospfArea || 0)}`);
+    if (c.ospfPassiveDefault) { o.push(' passive-interface default'); if (!nx) for (const id of c.ospfNoPassive || []) o.push(` no passive-interface ${ifl(id)}`); }
+    else if (!nx) for (const id of c.ospfPassive || []) o.push(` passive-interface ${ifl(id)}`);
+    if (!nx) for (const n of stmts) o.push(` network ${fmtIp(n.net)} ${wild(n.bits)} area ${+(n.area || 0)}`);
+    if (!nx) for (const i of os) o.push(i.bind.t === 'loop' ? ` network ${fmtIp(i.rt.ip)} 0.0.0.0 area ${+(i.ospfArea || 0)}` : ` network ${fmtIp(netOf(i.rt.ip, i.rt.bits))} ${wild(i.rt.bits)} area ${+(i.ospfArea || 0)}`);
     if (c.ospfMaxPaths) o.push(` maximum-paths ${c.ospfMaxPaths}`);
     for (const f of c.ospfDistOut || []) o.push(` distribute-list ${f.pl ? 'prefix ' + f.pl : f.acl} out${f.src ? ' ' + f.src + (f.pid ? ' ' + f.pid : '') : ''}`);
     if (c.ospfDistIn) o.push(c.ospfDistIn.rm ? ` distribute-list route-map ${c.ospfDistIn.rm} in` : ` distribute-list prefix ${c.ospfDistIn.pl} in`);

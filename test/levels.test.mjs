@@ -23503,5 +23503,67 @@ console.log('\n第 70 階段（二）：MDS 的不中斷升級、port security�
     ok(ucsLogin(s, s.devices.fia, 'admin', 'x').ok === false && ucsLogin(s, s.devices.fia, 'nobody', 'x').ok === false, '不存在的帳號與錯的密碼都登入不了');
   }
 }
+console.log('\n常用的指令：show vlan、show ip cef、show ip dhcp pool、show feature、Nexus 的 OSPF 寫法（第 71 階段）');
+{
+  const { iosSession, runningConfig } = await import('../src/engine/ios.js');
+  const { showLines } = await import('../src/engine/automation.js');
+  const { contextDiff } = await import('../src/ui/cli-common.js');
+  const ok = (cond, title) => (cond ? console.log('  ✔ ' + title) : fail(title));
+  const at = (id) => { const lv = LEVELS.find((l) => l.id === id), s = lv.setup(); recompute(s); lv.solve(s); settle(s); return s; };
+  const box = (s, id) => { const S = iosSession(() => s.devices[id], () => s); return { sh: (c) => showLines(s, id, S, c).map((x) => (typeof x === 'string' ? x : x.t ?? '')).join('\n'), t: (...ls) => ls.map((l) => { const r = S.exec(l); recompute(s); return r.out.join('\n'); }).join('\n') }; };
+  const goals = (s, id) => evaluate(s, LEVELS.find((l) => l.id === id).objectives).every((r) => r.pass);
+  {
+    const s = at('l236'), d = Object.values(s.devices).find((x) => x.model === 'c9300'), { sh } = box(s, d.id), all = sh('show vlan'), one = sh('show vlan id 10');
+    ok(/^10 +USERS/m.test(all) && /^10 +enet +100010 +1500/m.test(all) && /Remote SPAN VLANs/.test(all) && !/^20 /m.test(one) && /Gi1\/0\/21/.test(one) && /VLAN id 99 not found/.test(sh('show vlan id 99')), 'show vlan 多了型態的表；show vlan id 10 只列一個，帶得到它的 Trunk 也列出來');
+    ok(/Channel group 1 neighbors/.test(sh('show lacp neighbor')) && (sh('show lacp neighbor').match(/ SA /g) || []).length === 2, 'show lacp neighbor：兩個成員都看得到對方');
+    const a = s.devices[d.id], mac = (o) => o.split('\n').filter((l) => /^ *\d+ +[0-9a-f.]{14}/.test(l));
+    for (const h of Object.values(s.devices).filter((x) => x.kind === 'host').slice(0, 4)) transact(s, h.id, { proto: 'icmp', dst: parseIp('10.10.10.1') });
+    const dyn = mac(sh('show mac address-table dynamic')), v10 = mac(sh('show mac address-table dynamic vlan 10'));
+    ok(a && dyn.length && dyn.every((l) => /dynamic/i.test(l)) && v10.every((l) => /^ *10 /.test(l)) && v10.length <= dyn.length, 'show mac address-table dynamic [vlan 10]：只列學到的，可以再縮小到一個 VLAN');
+  }
+  {
+    const s = at('l102'), d = Object.values(s.devices).find((x) => x.sw && Object.values(x.sw.ports).some((p) => p.dot1x)), o = box(s, d.id).sh('show authentication sessions');
+    ok(/ dot1x +DATA +Auth /.test(o) && /Session count = \d/.test(o), 'show authentication sessions：通過 802.1X 的埠是 Auth');
+  }
+  {
+    const s = at('l29'), d = Object.values(s.devices).find((x) => x.kind === 'router'), { sh, t } = box(s, d.id), pool = sh('show ip dhcp pool'), cef = sh('show ip cef');
+    ok(/Total addresses +: 254/.test(pool) && /Leased addresses +: 1/.test(pool), 'show ip dhcp pool：總共幾個、發出去幾個');
+    ok(/^0\.0\.0\.0\/0 +203\.0\.113\.9 +GigabitEthernet0\/0\/0/m.test(cef) && /^192\.168\.10\.0\/24 +attached/m.test(cef) && /^192\.168\.10\.1\/32 +receive/m.test(cef) && /nexthop 203\.0\.113\.9 GigabitEthernet0\/0\/0/.test(sh('show ip cef 8.8.8.8')), 'show ip cef：預設路由的下一站、直連的 attached、自己的位址 receive；查一個位址看走哪裡');
+    ok(/Current privilege level is 15/.test(t('show privilege')) && /^\* +0 +0 CTY/m.test(sh('show line')) && /VTY/.test(sh('show line')), 'show privilege、show line');
+    s.dyn.vty = { [d.id]: [{ cid: 'x1', user: 'admin', proto: 'ssh', ip: '192.168.10.100', at: s.clock, last: s.clock }] };
+    ok(/^\* +2 +2 VTY/m.test(sh('show line')), 'show line：有人登入的 vty 前面有 *');
+  }
+  {
+    const s = at('l12'), { sh, t } = box(s, 'leaf1'), cfg0 = runningConfig(s, s.devices.leaf1);
+    ok(/ip router ospf 1 area 0\.0\.0\.0/.test(cfg0.join('\n')) && cfg0.includes('feature ospf') && !cfg0.some((l) => /^ network .* area /.test(l)), 'Nexus 的 running-config：OSPF 寫在介面底下，有 feature ospf，沒有 network 敘述');
+    ok(/沒有 network 敘述/.test(t('configure terminal', 'router ospf 1', 'network 10.0.0.0 0.0.0.255 area 0')) && /ip router ospf 1 area 0/.test(t('interface ethernet1/49', 'ip ospf 1 area 0')), 'IOS 的寫法在 Nexus 上不行，說明 NX-OS 怎麼寫');
+    t('no ip router ospf 1 area 0'); settle(s);
+    const nb = sh('show ip ospf neighbors');
+    t('ip router ospf 1 area 0.0.0.0', 'end'); settle(s);
+    ok(/Total number of neighbors: 1/.test(nb) && /Total number of neighbors: 2/.test(sh('show ip ospf neighbors')) && goals(s, 'l12'), `no ip router ospf 少一個鄰居，加回來（區域寫 0.0.0.0 也可以）又是兩個，關卡照樣通過`);
+    t('configure terminal', 'interface ethernet1/49', 'ip ospf passive-interface', 'end'); settle(s);
+    const p1 = sh('show ip ospf neighbors'), c1 = sh('show running-config interface ethernet1/49');
+    t('configure terminal', 'router ospf 1', 'passive-interface default', 'interface ethernet1/49', 'no ip ospf passive-interface', 'interface ethernet1/50', 'no ip ospf passive-interface', 'end'); settle(s);
+    ok(/neighbors: 1/.test(p1) && /ip ospf passive-interface/.test(c1) && /neighbors: 2/.test(sh('show ip ospf neighbors')) && / no ip ospf passive-interface/.test(sh('show running-config ospf')), 'ip ospf passive-interface：不再建立鄰居；passive-interface default 之後用 no ip ospf passive-interface 一個一個打開');
+    ok(/^ospf +1 +enabled/m.test(sh('show feature')) && /^interface-vlan +1 +enabled/m.test(sh('show feature')) && /^bgp +1 +disabled/m.test(sh('show feature')) && /^1 +54 +48x10\/25G/m.test(sh('show module')), 'show feature、show module');
+    t('write memory');
+    const same = sh('show running-config diff');
+    t('configure terminal', 'interface ethernet1/49', 'ip ospf cost 50', 'end');
+    ok(/都存檔了/.test(same) && /^\+ {2}ip ospf cost 50$/m.test(sh('show running-config diff')) && /^\*\*\* Startup-config/.test(sh('show running-config diff')), 'show running-config diff：存檔之後沒有差異；改了一行，那一行前面是 +');
+    t('configure terminal', 'no feature ospf', 'end'); settle(s);
+    ok(!runningConfig(s, s.devices.leaf1).some((l) => /ospf/.test(l)), 'no feature ospf：OSPF 的設定全部不見');
+  }
+  {
+    const s = at('l238'), { sh } = box(s, Object.values(s.devices).find((x) => x.name === 'Leaf-1').id);
+    ok(/IPv4 Unicast config peers 2, capable peers 2/.test(sh('show bgp ipv4 unicast summary')) && sh('show bgp ipv4 unicast summary') === sh('show ip bgp summary') && /^router bgp 65101/m.test(sh('show running-config bgp')) && !/^interface/m.test(sh('show running-config bgp')), 'show bgp ipv4 unicast summary 與 show running-config bgp');
+    ok(sh('show logging last 1').split('\n').length === 1, 'show logging last <N> 只印最後幾行');
+  }
+  {
+    const s = at('l29'), d = Object.values(s.devices).find((x) => x.kind === 'router'), { sh } = box(s, d.id);
+    ok(/Invalid input/.test(sh('show feature')) && /Invalid input/.test(sh('show hsrp brief')), 'NX-OS 的指令在 IOS 上不認得');
+    const x = contextDiff(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], ['a', 'b', 'c', 'D', 'e', 'f', 'g', 'h', 'i']).join('|');
+    ok(x.includes('! d') && x.includes('! D') && x.includes('+ i') && x.includes('*** 1,8 ****'), '差異的格式：改過的行兩邊都是 !，新增的是 +');
+  }
+}
 console.log(failed ? `\n${failed} 個問題` : '\n全部通過 ✔');
 process.exit(failed ? 1 : 0);

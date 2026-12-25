@@ -9,7 +9,7 @@ import { fmtIp, parseIp, parseMask, netOf } from '../engine/ip.js';
 import { fmtIp6, parseIp6, parseCidr6, net6 } from '../engine/ip6.js';
 import { dhcp6Bindings, hits6Of, clearHits6, DHCP6_PREF, DHCP6_VALID, transact6, pmtuRows, clearPmtu } from '../engine/sim6.js';
 import { acl6Text } from '../engine/ios.js';
-import { vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsOf, clearHits, fmtDur, portfastOn, macRows, clearMac, macAgeOf, sessionRows, clearSessions, saInfo, isTrunk, dtpSpeaker, unreachOf } from '../engine/sim.js';
+import { closeFlow, vlanAllowed as vlanOk, transact, isBridgePort, arpRows, clearArp, hitsOf, clearHits, fmtDur, portfastOn, macRows, clearMac, macAgeOf, sessionRows, clearSessions, saInfo, isTrunk, dtpSpeaker, unreachOf } from '../engine/sim.js';
 import { pingStats, iosMs } from '../engine/latency.js';
 import { traceroute, unrWhy } from '../engine/traceroute.js';
 import { cdpCfg, lldpCfg, cdpOn, lldpTxOn, lldpRxOn, neighbors, ndCounters, cdpCapText, nxChassis } from '../engine/disc.js';
@@ -63,6 +63,7 @@ import { registerShow } from '../engine/automation.js';
 import { showSystemMode, showMaintProfile, showSnapshots, showSnapCompare } from './cli-gir.js';
 import { schedShow } from '../engine/nxsched.js';
 import { guestShow } from '../engine/nxshell.js';
+import { authSessions, bgpNotes, cefLines, dhcpPoolLines, featureLines, hsrpBrief, lacpNeighbor, lineLines, moduleLines, nxBgpSummary, nxOspfNeighbors, runDiff, runSection, vlanLines } from './cli-common.js';
 import { showLdpNeighbor, showMplsInterfaces, showMplsForwarding, showVpnv4, showVrfDetail } from './cli-mpls.js';
 import { iosSession, runningConfig, startupConfig, hostName as host, aclName, aclLine, aclSeqs, aclCatalog } from '../engine/ios.js';
 import { ipMtu, ip6Mtu, l2Mtu, jumboNow, isCat2960, isCat9300, isNexus } from '../engine/mtu.js';
@@ -85,6 +86,7 @@ function ifDesc(st, d, p) {
   const o = c && st.devices[c.a.dev === d.id ? c.b.dev : c.a.dev];
   return o ? 'to ' + (o.kind === 'internet' ? 'ISP' : host(o)) : '';
 }
+const BADCMD = ["% Invalid command at '^' marker."], BADNX = ['% Invalid input detected（這是 NX-OS 的指令）'];
 const isTunIf = (i) => i.bind && i.bind.t === 'gre';
 const isSw = (d) => !!d.sw && d.sw.mode === 'vlan';
 const dotMac = (m) => m.replace(/:/g, '').replace(/(.{4})(?=.)/g, '$1.');
@@ -808,6 +810,7 @@ const SHOW = {
     return o;
   },
   'show ip ospf neighbor': (st, d) => {
+    if (isNexus(d)) return nxOspfNeighbors(st, d, ospfViews(st, d));
     const n = ospfViews(st, d).flatMap((v) => v.nbrs);
     if (!n.length) return ['沒有 OSPF 鄰居'];
     const rid = (x) => fmtIp(x.rid ?? routerId(st.devices[x.dev]) ?? x.ip);
@@ -1060,6 +1063,7 @@ const SHOW = {
   'show ip ospf interface': (st, d) => ospfIfLines(st, d, null),
   'show ip bgp': (st, d) => bgpTable(st, d, null),
   'show ip bgp summary': (st, d) => {
+    if (isNexus(d)) return nxBgpSummary(st, d);
     const b = d.rt.bgp;
     if (!b) return ['% BGP not active'];
     const o = [`BGP router identifier ${fmtIp(b.rid)}, local AS number ${b.asn}`, `BGP table version is ${10 + b.table.length}, main routing table version ${10 + b.table.length}`,
@@ -1069,11 +1073,7 @@ const SHOW = {
     const msgs = (p) => Math.max(1, Math.floor(p.up / 60)) + 3;
     for (const p of b.peers.filter((x) => x.v4 !== false && !x.noAf)) o.push(pad(p.ip, 16) + pad(4, 5) + pad(p.remoteAs, 9) + pad(p.state === 'Established' ? msgs(p) : 0, 8) + pad(p.state === 'Established' ? msgs(p) + 1 : 0, 8) + pad(10 + b.table.length, 9) + pad(0, 5) + pad(0, 5)
       + pad(p.state === 'Established' ? hms(p.up) : 'never', 9) + (p.state === 'Established' ? String(p.pfx) : p.state));
-    const bad = b.peers.filter((p) => p.state !== 'Established' && p.why && (p.v4 !== false || p.noAf));
-    if (bad.length) o.push('', ...bad.map((p) => `（${p.ip}：${p.why}）`));
-    if (b.peers.some((p) => p.v4 === false && !p.noAf)) o.push('', `（${b.peers.filter((p) => p.v4 === false && !p.noAf).map((p) => p.ip).join('、')} 底下只有 address-family l2vpn evpn，不交換 IPv4 的路由：看 show bgp l2vpn evpn summary）`);
-    const loop = b.peers.filter((p) => p.state === 'Established' && p.loops);
-    if (loop.length) o.push('', ...loop.map((p) => `（${p.ip} 送來的 ${p.loops} 筆路，AS_PATH 裡已經有自己的 AS ${b.asn}，當成迴圈丟掉了 (AS_PATH loop)。MPLS VPN 的據點用同一個 AS 時要 neighbor ${p.ip} allowas-in，或請業者 as-override）`));
+    o.push(...bgpNotes(b));
     return o;
   },
   'show ip prefix-list': (st, d) => {
@@ -1321,8 +1321,8 @@ const SHOW = {
   'show redundancy': (st, d) => showRedundancy(st, d),
   'show inventory': (st, d) => {
     const m = CATALOG[d.model] || {};
-    const sk = stackChassis(st, d);
-    const o = sk ? sk.flatMap((n) => [`NAME: "Switch ${n} Chassis", DESCR: "${m.vendor || ''} ${m.title || d.model}"`, `PID: ${(PID_OF[d.model] || d.model.toUpperCase()).padEnd(18)}, VID: V02  , SN: ${xcvrSerial(d.model, d.id + n)}`, '']) : [`NAME: "Chassis", DESCR: "${m.vendor || ''} ${m.title || d.model}"`, `PID: ${(PID_OF[d.model] || d.model.toUpperCase()).padEnd(18)}, VID: V02  , SN: ${xcvrSerial(d.model, d.id)}`, ''];
+    const sk = stackChassis(st, d), title = m.title || d.model, descr = !m.vendor || title.startsWith(m.vendor) ? title : `${m.vendor} ${title}`;
+    const o = sk ? sk.flatMap((n) => [`NAME: "Switch ${n} Chassis", DESCR: "${descr}"`, `PID: ${(PID_OF[d.model] || d.model.toUpperCase()).padEnd(18)}, VID: V02  , SN: ${xcvrSerial(d.model, d.id + n)}`, '']) : [`NAME: "Chassis", DESCR: "${descr}"`, `PID: ${(PID_OF[d.model] || d.model.toUpperCase()).padEnd(18)}, VID: V02  , SN: ${xcvrSerial(d.model, d.id)}`, ''];
     for (const p of d.ports) {
       const x = xcvrAt(st, d, p.id, fiberLink);
       if (!x) continue;
@@ -1590,6 +1590,21 @@ const SHOW = {
         `   Life (seconds): ${op.sched ? 'Forever' : '3600'}`, `   Entry Ageout (seconds): never`, ''];
     });
   },
+  // 工作上最常打的幾個（ui/cli-common.js）。放在最後：縮寫的比對先找到前面的，原本能打的縮寫不會變
+  'show vlan': (st, d) => vlanLines(st, d, SHOW['show vlan brief'](st, d)),
+  'show authentication sessions': (st, d) => (isNexus(d) ? BADCMD : authSessions(st, d)),
+  'show lacp neighbor': (st, d) => lacpNeighbor(st, d),
+  'show ip dhcp pool': (st, d) => (isNexus(d) ? BADCMD : dhcpPoolLines(st, d)),
+  'show ip cef': (st, d) => (isNexus(d) ? BADCMD : cefLines(st, d, d.routing ? ribOf(d).rib : [])),
+  'show line': (st, d) => (isNexus(d) ? BADCMD : lineLines(st, d)),
+  'show feature': (st, d) => (isNexus(d) ? featureLines(st, d) : BADNX),
+  'show bgp ipv4 unicast summary': (st, d) => SHOW['show ip bgp summary'](st, d),
+  'show running-config diff': (st, d) => (isNexus(d) ? runDiff(st, d) : BADNX),
+  'show running-config bgp': (st, d) => (isNexus(d) ? runSection(st, d, 'bgp') : BADNX),
+  'show running-config ospf': (st, d) => (isNexus(d) ? runSection(st, d, 'ospf') : BADNX),
+  'show module': (st, d) => (isNexus(d) ? moduleLines(st, d) : ['% Invalid input detected（遊戲裡只有 Nexus 有這個指令；這台的型號與序號看 show version、show inventory）']),
+  'show ip ospf neighbors': (st, d) => (isNexus(d) ? nxOspfNeighbors(st, d, ospfViews(st, d)) : BADNX),
+  'show hsrp brief': (st, d) => (isNexus(d) ? hsrpBrief(st, d, fhrpIfs(d, 'hsrp'), (i) => fhrpView(st, d, i)) : BADNX),
 };
 // ───────────────────────── CDP / LLDP / switchport ─────────────────────────
 /** CDP 表格裡的介面寫法：Gig 0/1、Ten 1/1/1、Eth 1/49 */
@@ -2834,6 +2849,23 @@ function nxPing(app, d, line, print) {
   if (r.reason) print('  ↳ ' + r.reason, 'hint');
 }
 
+/** show mac address-table 後面的條件：dynamic、vlan <N>、address <MAC>、interface <埠>，可以一起用；看不懂回傳 null */
+function macFilter(st, d, w) {
+  const f = {};
+  for (let k = 0; k < w.length; k++) {
+    if ('dynamic'.startsWith(w[k])) f.dyn = true;
+    else if ('vlan'.startsWith(w[k]) && /^\d+$/.test(w[k + 1] || '')) f.vlan = +w[++k];
+    else if ('address'.startsWith(w[k]) && w[k + 1]) f.mac = w[++k].replace(/[.:-]/g, '');
+    else if (w[k].length >= 3 && 'interface'.startsWith(w[k]) && w[k + 1]) { const q = portByName(d, w.slice(k + 1).join('')); if (!q) return [`% 找不到介面「${w.slice(k + 1).join(' ')}」`]; f.port = q.id; break; } else return null;
+  }
+  const all = macRows(st, d), bg = all.bogus, one = !f.mac && (f.vlan == null || (bg && bg.vlan === f.vlan)) && (!f.port || (bg && bg.port === f.port)) ? bg : null;
+  const rows = all.filter((r) => (!f.dyn || /^dynamic$/i.test(r.type)) && (f.vlan == null || r.vlan === f.vlan) && (!f.mac || r.mac.replace(/:/g, '') === f.mac) && (!f.port || r.port === f.port));
+  return ['          Mac Address Table', '-------------------------------------------', '', pad('Vlan', 8) + pad('Mac Address', 18) + pad('Type', 12) + 'Ports', pad('----', 8) + pad('-----------', 18) + pad('--------', 12) + '-----',
+    ...rows.map((r) => pad(String(r.vlan).padStart(4), 8) + pad(dotMac(r.mac), 18) + pad(r.type, 12) + r.label),
+    ...(one ? [...one.sample.map((m) => pad(String(one.vlan).padStart(4), 8) + pad(dotMac(m), 18) + pad('DYNAMIC', 12) + one.label), `（… 另外還有 ${(one.n - one.sample.length).toLocaleString('en')} 筆，全部學在 ${one.label}）`] : []),
+    `Total Mac Addresses for this criterion: ${rows.length + (one ? one.n : 0)}`];
+}
+
 function showOrPing(app, devId, line, print) {
   const tok = line.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const st = app.state, d = st.devices[devId];
@@ -3061,6 +3093,22 @@ function showOrPing(app, devId, line, print) {
     if (!p) { print(`% 找不到介面「${tok.slice(2).join(' ')}」`, 'warn'); return true; }
     stormLines(st, d, p).forEach((l) => print(l, l.startsWith('（') ? 'hint' : 'pre'));
     return true;
+  }
+  // show vlan id <N>、show ip dhcp pool <名稱>、show ip cef <位址>、show logging last <N>
+  if (tok[0].length >= 2 && 'show'.startsWith(tok[0])) {
+    const raw = line.trim().split(/\s+/), p = (l) => { l.forEach((x) => print(x, x.startsWith('（') ? 'hint' : 'pre')); return true; };
+    if (tok.length === 4 && 'vlan'.startsWith(tok[1]) && tok[1].length >= 2 && tok[2] === 'id' && /^\d+$/.test(tok[3])) return p(vlanLines(st, d, SHOW['show vlan brief'](st, d), +tok[3]));
+    if (tok.length === 5 && tok[1] === 'ip' && tok[2] === 'dhcp' && tok[3] === 'pool' && !isNexus(d)) return p(dhcpPoolLines(st, d, raw[4]));
+    if (tok.length === 4 && tok[1] === 'ip' && tok[2] === 'cef' && !isNexus(d) && parseIp(tok[3]) != null) return p(cefLines(st, d, d.routing ? ribOf(d).rib : [], parseIp(tok[3])));
+    if (tok.length === 4 && tok[1].length >= 3 && 'logging'.startsWith(tok[1]) && 'last'.startsWith(tok[2]) && isNexus(d)) {
+      if (!/^\d+$/.test(tok[3]) || +tok[3] < 1 || +tok[3] > 9999) { print("% Invalid number, range is (1:9999)", 'warn'); return true; }
+      return p(logRows(st, d).slice(-tok[3]).map((r) => r.line));
+    }
+    // show mac address-table dynamic | static | vlan <N> | address <MAC> [vlan <N>] [interface <埠>]
+    if (tok[1] === 'mac' && tok[2] && 'address-table'.startsWith(tok[2]) && tok.length >= 4 && isSw(d) && ('dynamic'.startsWith(tok[3]) || (tok.length >= 5 && ['vlan', 'address'].some((k) => k.startsWith(tok[3]))))) {
+      const lines = macFilter(st, d, tok.slice(3));
+      if (lines) return p(lines);
+    }
   }
   // show mac address-table interface <埠>
   if (tok[0].length >= 2 && 'show'.startsWith(tok[0]) && tok[1] === 'mac' && tok[2] && 'address-table'.startsWith(tok[2]) && tok[3] && tok[3].length >= 3 && 'interface'.startsWith(tok[3]) && tok[4]) {
@@ -3364,6 +3412,15 @@ function showOrPing(app, devId, line, print) {
       if (want && !all.length) { print(`% 這台設備沒有叫「${want.toUpperCase()}」的 IPv6 ACL（show ipv6 access-list 可以列出全部）`, 'warn'); return true; }
       for (const [, l] of all) l.forEach(clearHits6);
     }
+    else if (/^line\b/.test(rest) && !isNexus(d)) {
+      // clear line <n> | clear line vty <n>：把遠端登入的人踢掉（console 是 0、AUX 是 1，vty 從 2 開始）
+      const m = /^line (vty )?(\d+)$/.exec(rest), v = vtyRows(st, d), k = m ? +m[2] - (m[1] ? 0 : 2) : -1;
+      if (!m) { print('% Incomplete command.（clear line <編號> 或 clear line vty <編號>，編號看 show line 或 show users）', 'warn'); return true; }
+      print('[confirm]');
+      print(' [OK]');
+      if (v[k]) { closeFlow(st, v[k].cid); st.dyn.vty[d.id] = v.filter((x) => x !== v[k]); }
+    }
+    else if (/^ip arp\b/.test(rest) && isNexus(d)) clearArp(st, d);
     else if (/^ipv6 nei/.test(rest)) clearNd(st, d);
     else if (/^ipv6 mtu/.test(rest)) clearPmtu(st, d);
     else if (/^mac/.test(rest)) clearMac(st, d);

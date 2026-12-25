@@ -165,4 +165,6 @@ FortiGate 的 `execute ssh`：連上時 Warning 那一行的金鑰種類一律�
 - ESI 多重歸屬只做 LACP 身分、DF（VTEP 位址最小的成員，不分 VLAN）與 split horizon；沒有真的 Type-1 / Type-4 路由、aliasing 的負載分擔、core isolation（上行斷了把 ES 的埠關掉）與 ES 的一致性檢查。
 - Fibre Channel 只做登入、VSAN、fabric、zoning 與 LUN masking：沒有 FSPF 的路由、port channel 與 trunking（ISL 只能帶一個 VSAN）、buffer credit 與 slow drain、IVR、FCoE、zone 的 enhanced mode 與 CFS 的鎖定；同一個 fabric 裡用的是第一台有生效中 zoneset 的交換器（實際上 activate 會發給整個 fabric）。主機看到的 LUN 只有一個多路徑裝置（mpatha），沒有 ALUA 的優先順序。
 - MDS 的軟體更新只有固定式的交換器（9148T、9132T，一個 supervisor），升級的時間是固定的（準備四分鐘、控制平面重新啟動 80 秒、收尾 40 秒），沒有 EPLD、SMU、BIOS 的更新與降級的檢查；映像檔已經放在 bootflash 上。port security 與 fabric binding 沒有 CFS 的發布與 commit，角色只有 show、exec、config、debug、clear 幾類與 feature 名稱。
+- `show ip cef` 只有整張表與查一個位址，沒有 `detail`、`exact-route` 與 `vrf`；`show module` 只有 Nexus 有；`show platform`、`show dtp interface` 這類冷門的指令沒有做。
+- Nexus 的 SVI、LACP、HSRP、VRRP 不強制先打 `feature`（BGP、vPC、VXLAN、telemetry、scheduler、Bash 要先打）；設定裡用到了，`show feature` 就列成 enabled。
 - NX-OS 的 scheduler 沒有 `scheduler aaa-authentication` 與 supervisor 的切換。`run bash` 與 guest shell 只有常用的指令（看檔案、看介面、`vsh -c`、`dohost`），不能改 Linux 的介面與路由，沒有互動式的 python、vi、dnf。`clid()` 只有 `show ip bgp summary`、`show interface status`、`show version`、`show clock`、`show hostname` 有結構化的輸出。

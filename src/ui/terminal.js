@@ -641,7 +641,7 @@ export function buildTerminal(ctx, body) {
     } else {
       const lim = why.limit;
       endRemote(c.proto === 'ssh' ? `Connection to ${r.ip} closed by remote host.` : 'Connection closed by foreign host.', 'warn',
-        d && lim > 0 ? `${d.name} 把這條登入連線結束了：閒置超過 ${fmtDur(lim)} 就會自動登出（${r.kind === 'ios' ? 'line vty 的 exec-timeout' : 'config system global 的 admintimeout'}），或是設備重新開機了。` : '設備那一端已經把這條登入連線結束了。');
+        d && lim > 0 ? `${d.name} 把這條登入連線結束了：閒置超過 ${fmtDur(lim)} 就會自動登出（${r.kind === 'ios' ? 'line vty 的 exec-timeout' : 'config system global 的 admintimeout'}），或是設備重新開機${r.kind === 'ios' ? '、有人在那台打 clear line 把這條登入清掉' : ''}了。` : '設備那一端已經把這條登入連線結束了。');
     }
   };
 
